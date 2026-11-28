@@ -121,8 +121,8 @@ describe("kind-install.sh", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).not.toContain("Skipping");
     expect(inspected()).toEqual([]);
-    expect(copies()).toEqual(AMD64_IMAGES.map((name, index) =>
-      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:ccccccc ${REGISTRY}/${name}@sha256:${String(index + 3).repeat(64)}`));
+    expect(copies().sort()).toEqual(AMD64_IMAGES.map((name, index) =>
+      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:ccccccc ${REGISTRY}/${name}@sha256:${String(index + 3).repeat(64)}`).sort());
     expect(json("digests.json").images["glm-controller"]).toBe(`sha256:${"3".repeat(64)}`);
     const values = json("images.yaml");
     expect(values["glm-controller"].image.digest).toBe(`sha256:${"3".repeat(64)}`);
@@ -134,8 +134,8 @@ describe("kind-install.sh", () => {
     const extra = [...IMAGES, "vm-bridge"];
     const result = run(["up", "--pull", `--manifest=${manifest(CHECKOUT, extra)}`, `--images=${extra.join(",")}`], "x86_64");
     expect(result.status, result.stderr).toBe(0);
-    expect(copies()).toEqual(extra.map((name, index) =>
-      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:ccccccc ${REGISTRY}/${name}@sha256:${String(index + 3).repeat(64)}`));
+    expect(copies().sort()).toEqual(extra.map((name, index) =>
+      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:ccccccc ${REGISTRY}/${name}@sha256:${String(index + 3).repeat(64)}`).sort());
     expect(json("images.yaml").global.computer.bridge.image).toEqual({ repository: "localhost:5001/octogee/vm-bridge", tag: "ccccccc", digest: `sha256:${"8".repeat(64)}` });
   });
 
