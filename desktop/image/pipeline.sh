@@ -92,16 +92,19 @@ preload_gateway_image() {
   source "$PAYLOAD/registry.sh"
   local registry
   registry="$(desktop_registry)" || die "invalid gateway image registry"
-  local image="${OCTOGEE_DESKTOP_GATEWAY_IMAGE:?immutable Builder gateway image is required}"
-  desktop_registry_image octogee-gateway-builder "Builder gateway" "$image" "$registry" || die "invalid immutable Builder gateway image"
-  local edge="${OCTOGEE_DESKTOP_EDGE_IMAGE:?immutable gateway-edge image is required}"
-  desktop_registry_image gateway-edge "gateway-edge" "$edge" "$registry" || die "invalid immutable gateway-edge image"
   guest_ssh 'sudo -n systemctl stop docker.service docker.socket' || die "gateway preload could not stop factory Docker"
   guest_ssh 'sudo -n bash -s -- --initialize-factory' < "$PAYLOAD/rootfs/usr/local/bin/octo-scratch-storage" || die "gateway preload could not bound disposable scratch"
   guest_ssh 'sudo -n systemctl start docker.service' || die "gateway preload could not start Docker"
   guest_ssh 'sudo -n install -D -m 0755 /dev/stdin /usr/local/bin/docker-credential-octogee' < "$PAYLOAD/rootfs/usr/local/bin/docker-credential-octogee" || die "gateway preload could not install the registry credential helper"
   desktop_docker_config "$registry" | guest_ssh 'sudo -n install -D -m 0644 /dev/stdin /root/.docker/config.json' || die "gateway preload could not route the registry to its credential helper"
-  if ! gcloud auth print-access-token | guest_ssh "sudo -n sh -c 'set -eu; export OCTOGEE_REGISTRY_TOKEN=\"\$(cat)\"; docker pull --quiet $image >/dev/null; docker pull --quiet $edge >/dev/null; docker image inspect $image $edge >/dev/null; printf \"%s\\n\" $image > /etc/octogee-gateway-image; printf \"%s\\n\" $edge > /etc/octogee-gateway-edge-image'"; then
+  if [[ "${BASE_ONLY:-0}" == 1 ]]; then
+    return 0
+  fi
+  local image="${OCTOGEE_DESKTOP_GATEWAY_IMAGE:?immutable Builder gateway image is required}"
+  desktop_registry_image octogee-gateway-builder "Builder gateway" "$image" "$registry" || die "invalid immutable Builder gateway image"
+  local edge="${OCTOGEE_DESKTOP_EDGE_IMAGE:?immutable gateway-edge image is required}"
+  desktop_registry_image gateway-edge "gateway-edge" "$edge" "$registry" || die "invalid immutable gateway-edge image"
+  if ! gcloud auth print-access-token | guest_ssh "sudo -n sh -c 'set -eu; export OCTOGEE_REGISTRY_TOKEN=\"\$(cat)\"; docker pull --quiet $image >/dev/null & p1=\$!; docker pull --quiet $edge >/dev/null & p2=\$!; wait \"\$p1\"; wait \"\$p2\"; docker image inspect $image $edge >/dev/null; printf \"%s\\n\" $image > /etc/octogee-gateway-image; printf \"%s\\n\" $edge > /etc/octogee-gateway-edge-image'"; then
     die "gateway preload failed"
   fi
 }
@@ -111,7 +114,7 @@ customize_guest() {
   preload_gateway_image
   tar -C "$PAYLOAD" -czf "$WORK/customize-payload.tgz" customize.sh rootfs desktop-rootfs
   guest_scp "$WORK/customize-payload.tgz" "octo@127.0.0.1:/tmp/customize-payload.tgz"
-  guest_ssh 'rm -rf /tmp/customize && mkdir -p /tmp/customize && tar -C /tmp/customize -xzf /tmp/customize-payload.tgz && sudo -n env OMARCHY_VERSION='"$OMARCHY_VERSION"' IMAGE_NAME='"$IMAGE_NAME"' bash /tmp/customize/customize.sh' 2>&1 | sed -u 's/^/  [guest] /'
+  guest_ssh 'rm -rf /tmp/customize && mkdir -p /tmp/customize && tar -C /tmp/customize -xzf /tmp/customize-payload.tgz && sudo -n env BASE_ONLY='"${BASE_ONLY:-0}"' OMARCHY_VERSION='"$OMARCHY_VERSION"' IMAGE_NAME='"$IMAGE_NAME"' bash /tmp/customize/customize.sh' 2>&1 | sed -u 's/^/  [guest] /'
 }
 
 guest_started=0

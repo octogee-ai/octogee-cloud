@@ -1,0 +1,203 @@
+import { spawnSync } from 'node:child_process';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+
+const repoRoot = path.resolve(__dirname, '../..');
+const buildScript = path.join(repoRoot, 'desktop/image/build.sh');
+const fingerprintScript = path.join(repoRoot, 'desktop/image/base-fingerprint.py');
+const registry = 'us-central1-docker.pkg.dev/octogee/octogee';
+const gatewayImage = `${registry}/octogee-gateway-builder@sha256:${'a'.repeat(64)}`;
+const edgeImage = `${registry}/gateway-edge@sha256:${'b'.repeat(64)}`;
+
+const tempDirs: string[] = [];
+afterEach(() => {
+  for (const dir of tempDirs.splice(0)) rmSync(dir, { recursive: true, force: true });
+});
+
+function expectedBaseFingerprint(): string {
+  const result = spawnSync(
+    'bash',
+    [
+      '-c',
+      `set -euo pipefail
+payload="$(mktemp -d)"
+trap 'rm -rf "$payload"' EXIT
+cp "${repoRoot}/desktop/image/pipeline.sh" "${repoRoot}/desktop/image/customize.sh" "${repoRoot}/desktop/image/registry.sh" "$payload/"
+cp -R "${repoRoot}/desktop/image/cidata" "${repoRoot}/desktop/image/rootfs" "$payload/"
+cp -R "${repoRoot}/desktop/rootfs" "$payload/desktop-rootfs"
+python3 "${fingerprintScript}" "$payload" "4.5.0" "5d6288bc57f96f6231719830457582c846a2291985201c36a9a7d1216978b00f" "40"`,
+    ],
+    { encoding: 'utf8' },
+  );
+  expect(result.status, result.stderr).toBe(0);
+  return result.stdout.trim();
+}
+
+interface RunOptions {
+  baseStatus?: 'absent' | 'ready' | 'pending' | 'mismatched';
+  baseCreateRace?: 'none' | 'already-exists-ready' | 'hard-fail';
+  extraArgs?: string[];
+}
+
+function runBuild(options: RunOptions) {
+  const dir = mkdtempSync(path.join(tmpdir(), 'desktop-base-cache-'));
+  tempDirs.push(dir);
+  const gcloudLog = path.join(dir, 'gcloud.log');
+  const sshKey = path.join(dir, 'key');
+  const fp = expectedBaseFingerprint();
+  writeFileSync(sshKey, 'private');
+  writeFileSync(`${sshKey}.pub`, 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAItest test@example');
+  writeFileSync(gcloudLog, '');
+  writeFileSync(path.join(dir, 'base-fp'), fp);
+
+  const gcloud = path.join(dir, 'gcloud');
+  writeFileSync(
+    gcloud,
+    `#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\\n' "$*" >> "${gcloudLog}"
+if [[ "$*" == *"storage ls"* ]]; then exit 0; fi
+if [[ "$*" == *"compute images describe octogee-computer-base-"* ]]; then
+  fp="$(cat "${dir}/base-fp")"
+  if [[ -f "${dir}/base-created" ]]; then
+    printf 'READY\\t%s\\t%s\\n' "\${fp:0:32}" "\${fp:32:32}"
+    exit 0
+  fi
+  case "${options.baseStatus ?? 'absent'}" in
+    ready)
+      printf 'READY\\t%s\\t%s\\n' "\${fp:0:32}" "\${fp:32:32}"
+      exit 0
+      ;;
+    pending)
+      printf 'PENDING\\t%s\\t%s\\n' "\${fp:0:32}" "\${fp:32:32}"
+      exit 0
+      ;;
+    mismatched)
+      printf 'READY\\t%s\\t%s\\n' "00000000000000000000000000000000" "\${fp:32:32}"
+      exit 0
+      ;;
+    *) exit 1 ;;
+  esac
+fi
+if [[ "$*" == *"compute images create octogee-computer-base-"* ]]; then
+  case "${options.baseCreateRace ?? 'none'}" in
+    already-exists-ready)
+      touch "${dir}/base-created"
+      echo "ERROR: already exists" >&2
+      exit 1
+      ;;
+    hard-fail)
+      echo "ERROR: permission denied" >&2
+      exit 1
+      ;;
+    *)
+      touch "${dir}/base-created"
+      echo "base READY 40"
+      exit 0
+      ;;
+  esac
+fi
+if [[ "$*" == *"compute images create "* ]]; then
+  echo "candidate READY 40"
+  exit 0
+fi
+if [[ "$*" == *"compute instances describe "* ]]; then
+  exit 1
+fi
+if [[ "$*" == *"compute ssh "* ]]; then
+  if [[ "$*" == *"cat ~/image-build/omarchy-version"* ]]; then echo "4.5.0-1"; exit 0; fi
+  if [[ "$*" == *"omarchy version"* ]]; then echo "4.5.0-1"; exit 0; fi
+  if [[ "$*" == *"tail -n +"* ]]; then echo "PIPELINE_DONE"; exit 0; fi
+  if [[ "$*" == *"kill -0"* ]]; then echo "done"; exit 0; fi
+  exit 0
+fi
+if [[ "$*" == *"auth print-access-token"* ]]; then
+  echo "fake-token"
+  exit 0
+fi
+exit 0
+`,
+  );
+  chmodSync(gcloud, 0o755);
+
+  const result = spawnSync(
+    'bash',
+    [
+      buildScript,
+      '--candidate',
+      '--base-cache',
+      '--project',
+      'octogee-test',
+      '--zone',
+      'us-central1-a',
+      '--builder-name',
+      'octogee-image-ci-1-1',
+      '--image-name',
+      'octogee-computer-candidate',
+      ...(options.extraArgs ?? []),
+    ],
+    {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${dir}:${process.env.PATH}`,
+        OCTOGEE_GCE_SSH_KEY: sshKey,
+        OCTOGEE_DESKTOP_REGISTRY: registry,
+        OCTOGEE_DESKTOP_GATEWAY_IMAGE: gatewayImage,
+        OCTOGEE_DESKTOP_EDGE_IMAGE: edgeImage,
+        OCTOGEE_IMAGE_RUN_ID: '1-1',
+      },
+    },
+  );
+
+  return {
+    fp,
+    result,
+    gcloudCalls: readFileSync(gcloudLog, 'utf8').trim().split('\n').filter(Boolean),
+  };
+}
+
+describe('desktop image two-stage base cache', () => {
+  it('reuses a READY cached base image via gcloud compute ssh and skips nested virtualization', () => {
+    const { fp, result, gcloudCalls } = runBuild({ baseStatus: 'ready' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(gcloudCalls.some(line => line.includes('--enable-nested-virtualization'))).toBe(false);
+    expect(gcloudCalls.some(line => line.includes('compute instances create octogee-image-ci-1-1') && line.includes(`--image octogee-computer-base-${fp.slice(0, 24)}`))).toBe(true);
+    expect(gcloudCalls.some(line => line.includes('compute ssh octo@octogee-image-ci-1-1') && line.includes(`docker pull --quiet ${gatewayImage}`) && line.includes(`docker pull --quiet ${edgeImage}`))).toBe(true);
+    expect(gcloudCalls.some(line => line.includes('compute images create octogee-computer-candidate') && line.includes('--source-disk octogee-image-ci-1-1'))).toBe(true);
+  });
+
+  it.each(['absent', 'pending', 'mismatched'] as const)(
+    'rebuilds the cached base image with BASE_ONLY=1 when base is %s, then preloads from it',
+    baseStatus => {
+      const { fp, result, gcloudCalls } = runBuild({ baseStatus });
+      expect(result.status, result.stderr).toBe(0);
+      expect(gcloudCalls.some(line => line.includes('--enable-nested-virtualization') && line.includes('octogee-image-ci-1-1-base'))).toBe(true);
+      expect(gcloudCalls.some(line => line.includes("BASE_ONLY='1'"))).toBe(true);
+      expect(gcloudCalls.some(line => line.includes(`compute images create octogee-computer-base-${fp.slice(0, 24)}`) && line.includes(`base-a=${fp.slice(0, 32)},base-b=${fp.slice(32)}`))).toBe(true);
+      expect(gcloudCalls.some(line => line.includes('compute instances delete octogee-image-ci-1-1-base'))).toBe(true);
+      expect(gcloudCalls.some(line => line.includes('compute instances create octogee-image-ci-1-1') && line.includes(`--image octogee-computer-base-${fp.slice(0, 24)}`))).toBe(true);
+    },
+  );
+
+  it('tolerates a concurrent base image creation race when the image becomes READY with matching labels', () => {
+    const { result, gcloudCalls } = runBuild({ baseStatus: 'absent', baseCreateRace: 'already-exists-ready' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(gcloudCalls.some(line => line.includes('compute images create octogee-computer-candidate'))).toBe(true);
+  });
+
+  it('cleans up the -base builder VM when base image registration fails permanently', () => {
+    const { result, gcloudCalls } = runBuild({ baseStatus: 'absent', baseCreateRace: 'hard-fail' });
+    expect(result.status).not.toBe(0);
+    expect(gcloudCalls.at(-1)).toContain('compute instances delete octogee-image-ci-1-1-base');
+  });
+
+  it('supports --no-base-cache to run the single-stage nested build directly', () => {
+    const { result, gcloudCalls } = runBuild({ baseStatus: 'ready', extraArgs: ['--no-base-cache'] });
+    expect(result.status, result.stderr).toBe(0);
+    expect(gcloudCalls.some(line => line.includes('--enable-nested-virtualization') && line.includes('compute instances create octogee-image-ci-1-1 '))).toBe(true);
+    expect(gcloudCalls.some(line => line.includes("BASE_ONLY='0'"))).toBe(true);
+  });
+});

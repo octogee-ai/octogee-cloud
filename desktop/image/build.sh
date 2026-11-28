@@ -14,6 +14,7 @@ BUCKET=""
 BUILDER="octogee-computer-image-builder"
 KEEP_BUILDER=0
 CANDIDATE=0
+USE_BASE_CACHE=0
 REQUESTED_IMAGE_NAME=""
 SERVICE_ACCOUNT=""
 FAMILY="octogee-computer"
@@ -55,6 +56,8 @@ while [[ $# -gt 0 ]]; do
     --builder-name) BUILDER="$2"; shift 2 ;;
     --keep-builder) KEEP_BUILDER=1; shift ;;
     --candidate) CANDIDATE=1; shift ;;
+    --base-cache) USE_BASE_CACHE=1; shift ;;
+    --no-base-cache) USE_BASE_CACHE=0; shift ;;
     --image-name) REQUESTED_IMAGE_NAME="$2"; shift 2 ;;
     --service-account) SERVICE_ACCOUNT="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
@@ -94,13 +97,188 @@ SSH_KEY="${OCTOGEE_GCE_SSH_KEY:-$HOME/.ssh/octogee_gce_ed25519}"
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ) [build]" "$*"; }
 gssh() { gcloud compute ssh "imagebuilder@$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet --ssh-key-file "$SSH_KEY" --command "$1" 2>/dev/null; }
 
+ACTIVE_BUILDER=""
 cleanup() {
-  if [[ "$KEEP_BUILDER" == 1 ]]; then
-    log "keeping builder $BUILDER"
-  else
-    gcloud compute instances delete "$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet >/dev/null 2>&1 || true
-    log "builder deleted"
+  local target="${ACTIVE_BUILDER:-$BUILDER}"
+  if [[ -z "$target" ]]; then
+    return 0
   fi
+  if [[ "$KEEP_BUILDER" == 1 ]]; then
+    log "keeping builder $target"
+  else
+    gcloud compute instances delete "$target" --zone "$ZONE" --project "$PROJECT" --quiet >/dev/null 2>&1 || true
+    log "builder deleted: $target"
+  fi
+}
+
+compute_base_fingerprint() {
+  python3 "$HERE/base-fingerprint.py" "$1" "$OMARCHY_VERSION" "$ISO_SHA256" "$IMAGE_DISK_GB"
+}
+
+base_image_ready() {
+  local name="$1" fp="$2" info status base_a base_b
+  info="$(gcloud compute images describe "$name" --project "$PROJECT" \
+    --format='value(status,labels.base-a,labels.base-b)' 2>/dev/null || true)"
+  IFS=$'\t' read -r status base_a base_b <<< "$info"
+  [[ "$status" == READY && "${base_a}${base_b}" == "$fp" ]]
+}
+
+run_nested_build() {
+  local target_image="$1" base_only="$2" extra_labels="$3" register_family="$4"
+  local builder_name="$BUILDER"
+  if [[ "$base_only" == 1 ]]; then
+    builder_name="${BUILDER:0:57}-base"
+  fi
+  local disk_name="${builder_name}-image"
+  local orig_builder="$BUILDER"
+  BUILDER="$builder_name"
+  ACTIVE_BUILDER="$builder_name"
+
+  log "builder ${BUILDER} (base_only=${base_only}) for ${target_image}"
+  if ! gcloud compute instances describe "$BUILDER" --zone "$ZONE" --project "$PROJECT" >/dev/null 2>&1; then
+    create_instance_in_first_available_zone "$BUILDER" --project "$PROJECT" \
+      --machine-type n2-standard-8 --enable-nested-virtualization \
+      --image-family debian-12 --image-project debian-cloud \
+      --boot-disk-size 150GB --boot-disk-type pd-ssd \
+      --create-disk "name=${disk_name},device-name=${IMAGE_DEVICE_NAME},size=${IMAGE_DISK_GB}GB,type=pd-ssd,auto-delete=yes" \
+      --scopes storage-rw,logging-write \
+      --labels "purpose=octogee-computer-image-build,octogee-image-run=${run_label}" \
+      --metadata enable-oslogin=false --metadata-from-file "ssh-keys=$payload/ssh-keys" ${service_account_args[@]+"${service_account_args[@]}"} ${ci_lifetime_args[@]+"${ci_lifetime_args[@]}"}
+  else
+    gcloud compute instances start "$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet
+  fi
+  for _ in $(seq 1 30); do gssh true && break; sleep 6; done
+  gssh true || { echo "builder never answered ssh" >&2; exit 1; }
+
+  gcloud compute scp --zone "$ZONE" --project "$PROJECT" --quiet --ssh-key-file "$SSH_KEY" "$payload.tgz" "imagebuilder@$BUILDER:~/image-payload.tgz" 2>/dev/null
+  gssh "rm -rf ~/image-payload && mkdir -p ~/image-payload && tar -C ~/image-payload -xzf ~/image-payload.tgz && chmod +x ~/image-payload/*.sh"
+  gssh "rm -f ~/pipeline.log; nohup env BASE_ONLY='$base_only' OCTOGEE_DESKTOP_REGISTRY='$REGISTRY' OCTOGEE_DESKTOP_GATEWAY_IMAGE='$GATEWAY_IMAGE' OCTOGEE_DESKTOP_EDGE_IMAGE='$EDGE_IMAGE' OMARCHY_VERSION='$OMARCHY_VERSION' OMARCHY_ISO_SHA256='$ISO_SHA256' IMAGE_NAME='$target_image' IMAGE_BUCKET='$BUCKET' IMAGE_DEVICE='/dev/disk/by-id/google-${IMAGE_DEVICE_NAME}' DISK_GB='$IMAGE_DISK_GB' ~/image-payload/pipeline.sh >~/pipeline.log 2>&1 </dev/null & echo \$! > ~/pipeline.pid; echo started"
+
+  log "pipeline running on ${BUILDER}; log follows"
+  local seen=0 out="" liveness=""
+  relay_pipeline_log() {
+    out="$(gssh "tail -n +$((seen + 1)) ~/pipeline.log" || true)"
+    [[ -n "$out" ]] || return 0
+    printf '%s\n' "$out" | sed 's/^/  /'
+    seen=$((seen + $(printf '%s\n' "$out" | wc -l)))
+  }
+  while :; do
+    relay_pipeline_log
+    if printf '%s' "$out" | grep -q "PIPELINE_DONE"; then break; fi
+    liveness="$(gssh "if kill -0 \$(cat ~/pipeline.pid) 2>/dev/null; then echo alive; elif grep -q PIPELINE_DONE ~/pipeline.log; then echo done; else echo dead; fi" || true)"
+    case "$liveness" in
+      alive) ;;
+      done) relay_pipeline_log; break ;;
+      dead)
+        relay_pipeline_log
+        echo "pipeline exited without PIPELINE_DONE; see ~/pipeline.log on $BUILDER (use --keep-builder to inspect)" >&2
+        exit 1
+        ;;
+      *) log "builder ssh unavailable; retrying" ;;
+    esac
+    sleep 20
+  done
+
+  installed_omarchy="$(gssh 'cat ~/image-build/omarchy-version')"
+  [[ "${installed_omarchy%-*}" == "$OMARCHY_VERSION" && "$installed_omarchy" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || { echo "unexpected installed Omarchy version: $installed_omarchy" >&2; exit 1; }
+  log "installed Omarchy ${installed_omarchy} from ISO ${OMARCHY_VERSION}"
+  local labels="${extra_labels},omarchy=${installed_omarchy//./-}"
+  local family_args=()
+  if [[ "$register_family" == 1 ]]; then family_args=(--family "$FAMILY"); fi
+  log "stopping builder to release ${disk_name}"
+  gcloud compute instances stop "$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet
+  log "registering image ${target_image}"
+  if [[ "$base_only" == 1 ]]; then
+    if ! gcloud compute images create "$target_image" --project "$PROJECT" \
+      --source-disk "$disk_name" --source-disk-zone "$ZONE" \
+      --guest-os-features UEFI_COMPATIBLE,VIRTIO_SCSI_MULTIQUEUE \
+      --labels "$labels" \
+      --format='value(name,status,diskSizeGb)'; then
+      base_image_ready "$target_image" "$BASE_FINGERPRINT" || exit 1
+    fi
+    if [[ "$KEEP_BUILDER" == 0 ]]; then
+      gcloud compute instances delete "$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet >/dev/null 2>&1 || true
+      ACTIVE_BUILDER=""
+    fi
+  else
+    gcloud compute images create "$target_image" --project "$PROJECT" \
+      --source-disk "$disk_name" --source-disk-zone "$ZONE" \
+      ${family_args[@]+"${family_args[@]}"} \
+      --guest-os-features UEFI_COMPATIBLE,VIRTIO_SCSI_MULTIQUEUE \
+      --labels "$labels" \
+      --format='value(name,status,diskSizeGb)'
+  fi
+  BUILDER="$orig_builder"
+}
+
+run_preload_from_base() {
+  local base_image="$1"
+  ACTIVE_BUILDER="$BUILDER"
+  printf 'octo:%s\n' "$(cat "$SSH_KEY.pub")" > "$payload/preload-ssh-keys"
+  log "preloading ${IMAGE_NAME} directly from cached base image ${base_image}"
+  create_instance_in_first_available_zone "$BUILDER" --project "$PROJECT" \
+    --machine-type n2-standard-4 \
+    --image "$base_image" --image-project "$PROJECT" \
+    --boot-disk-size "${IMAGE_DISK_GB}GB" --boot-disk-type pd-ssd \
+    --scopes storage-rw,logging-write \
+    --labels "purpose=octogee-computer-image-build,octogee-image-run=${run_label}" \
+    --metadata "enable-oslogin=false,block-project-ssh-keys=true" \
+    --metadata-from-file "ssh-keys=$payload/preload-ssh-keys" \
+    ${service_account_args[@]+"${service_account_args[@]}"} ${ci_lifetime_args[@]+"${ci_lifetime_args[@]}"}
+
+  pssh() { gcloud compute ssh "octo@$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet --ssh-key-file "$SSH_KEY" --command "$1" 2>/dev/null; }
+
+  local deadline=$(( $(date +%s) + 300 ))
+  while (( $(date +%s) < deadline )); do
+    pssh true && break
+    sleep 3
+  done
+  pssh true || { echo "preload VM never answered ssh" >&2; exit 1; }
+  log "preload VM ready; pulling gateway and edge images"
+
+  pssh 'sudo -n systemctl stop octo-metadata-ssh-keys.timer octo-metadata-ssh-keys.service >/dev/null 2>&1 || true'
+  pssh 'sudo -n systemctl start docker.service'
+  desktop_docker_config "$REGISTRY" | pssh 'sudo -n install -D -m 0644 /dev/stdin /root/.docker/config.json'
+  if ! gcloud auth print-access-token | pssh "sudo -n sh -c 'set -eu; export OCTOGEE_REGISTRY_TOKEN=\"\$(cat)\"; docker pull --quiet $GATEWAY_IMAGE >/dev/null & p1=\$!; docker pull --quiet $EDGE_IMAGE >/dev/null & p2=\$!; wait \"\$p1\"; wait \"\$p2\"; docker image inspect $GATEWAY_IMAGE $EDGE_IMAGE >/dev/null; printf \"%s\\n\" $GATEWAY_IMAGE > /etc/octogee-gateway-image; printf \"%s\\n\" $EDGE_IMAGE > /etc/octogee-gateway-edge-image'"; then
+    echo "preload VM failed to pull gateway/edge images" >&2
+    exit 1
+  fi
+
+  installed_omarchy="$(pssh 'omarchy version')"
+  [[ "${installed_omarchy%-*}" == "$OMARCHY_VERSION" && "$installed_omarchy" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || { echo "unexpected installed Omarchy version: $installed_omarchy" >&2; exit 1; }
+  image_labels+=",omarchy=${installed_omarchy//./-}"
+
+  log "enabling runtime units, recording identity, and sealing preload VM"
+  pssh "sudo -n env IMAGE_NAME='$IMAGE_NAME' OMARCHY_VERSION='$OMARCHY_VERSION' INSTALLED_OMARCHY='$installed_omarchy' bash -s" <<'SEAL'
+set -euo pipefail
+rm -f /etc/systemd/system/sshd.service.d/10-octogee-preload-keys.conf
+for dropin in docker.service.d/10-octogee-home.conf sshd.service.d/10-octogee-home-authorization.conf user@1000.service.d/10-octogee-home.conf; do
+  install -d "/etc/systemd/system/$(dirname "$dropin")"
+  mv "/usr/share/octogee-image-stage/systemd/$dropin" "/etc/systemd/system/$dropin"
+done
+rm -rf /usr/share/octogee-image-stage
+systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-gateway-agent.service
+printf '%s\n' "$IMAGE_NAME" > /etc/octogee-computer-image
+printf 'OMARCHY_ISO_VERSION=%s\nOMARCHY_VERSION=%s\nIMAGE_NAME=%s\n' "$OMARCHY_VERSION" "$INSTALLED_OMARCHY" "$IMAGE_NAME" > /etc/octogee-computer.env
+systemctl stop docker.service docker.socket >/dev/null 2>&1 || true
+rm -f /home/octo/.ssh/authorized_keys /root/.ssh/authorized_keys
+: > /etc/machine-id
+rm -f /var/lib/dbus/machine-id /etc/ssh/ssh_host_*
+rm -rf /var/log/journal/* /home/octo/.cache/hyprland /home/octo/.local/state/octo-desktop
+sync
+SEAL
+
+  log "stopping preload VM to release boot disk ${BUILDER}"
+  gcloud compute instances stop "$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet
+  local family_args=()
+  if [[ "$CANDIDATE" == 0 ]]; then family_args=(--family "$FAMILY"); fi
+  log "registering image ${IMAGE_NAME}"
+  gcloud compute images create "$IMAGE_NAME" --project "$PROJECT" \
+    --source-disk "$BUILDER" --source-disk-zone "$ZONE" \
+    ${family_args[@]+"${family_args[@]}"} \
+    --guest-os-features UEFI_COMPATIBLE,VIRTIO_SCSI_MULTIQUEUE \
+    --labels "$image_labels" \
+    --format='value(name,status,diskSizeGb)'
 }
 
 log "image ${IMAGE_NAME} (omarchy ${OMARCHY_VERSION}, source ${SOURCE_SHA}) via ${IMAGE_DISK}"
@@ -114,69 +292,24 @@ trap 'rm -rf "$payload"' EXIT
 cp "$HERE/pipeline.sh" "$HERE/customize.sh" "$HERE/registry.sh" "$payload/"
 cp -R "$HERE/cidata" "$HERE/rootfs" "$payload/"
 cp -R "$HERE/../rootfs" "$payload/desktop-rootfs"
+BASE_FINGERPRINT="$(compute_base_fingerprint "$payload")"
+BASE_IMAGE_NAME="octogee-computer-base-${BASE_FINGERPRINT:0:24}"
 COPYFILE_DISABLE=1 tar -C "$payload" -czf "$payload.tgz" .
 
 printf 'imagebuilder:%s\n' "$(cat "$SSH_KEY.pub")" > "$payload/ssh-keys"
-log "builder ${BUILDER}"
-if ! gcloud compute instances describe "$BUILDER" --zone "$ZONE" --project "$PROJECT" >/dev/null 2>&1; then
-  create_instance_in_first_available_zone "$BUILDER" --project "$PROJECT" \
-    --machine-type n2-standard-8 --enable-nested-virtualization \
-    --image-family debian-12 --image-project debian-cloud \
-    --boot-disk-size 150GB --boot-disk-type pd-ssd \
-    --create-disk "name=${IMAGE_DISK},device-name=${IMAGE_DEVICE_NAME},size=${IMAGE_DISK_GB}GB,type=pd-ssd,auto-delete=yes" \
-    --scopes storage-rw,logging-write \
-    --labels "purpose=octogee-computer-image-build,octogee-image-run=${run_label}" \
-    --metadata enable-oslogin=false --metadata-from-file "ssh-keys=$payload/ssh-keys" ${service_account_args[@]+"${service_account_args[@]}"} ${ci_lifetime_args[@]+"${ci_lifetime_args[@]}"}
-else
-  gcloud compute instances start "$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet
-fi
 trap 'cleanup; rm -rf "$payload" "$payload.tgz"' EXIT
-for _ in $(seq 1 30); do gssh true && break; sleep 6; done
-gssh true || { echo "builder never answered ssh" >&2; exit 1; }
 
-gcloud compute scp --zone "$ZONE" --project "$PROJECT" --quiet --ssh-key-file "$SSH_KEY" "$payload.tgz" "imagebuilder@$BUILDER:~/image-payload.tgz" 2>/dev/null
-gssh "rm -rf ~/image-payload && mkdir -p ~/image-payload && tar -C ~/image-payload -xzf ~/image-payload.tgz && chmod +x ~/image-payload/*.sh"
-gssh "rm -f ~/pipeline.log; nohup env OCTOGEE_DESKTOP_REGISTRY='$REGISTRY' OCTOGEE_DESKTOP_GATEWAY_IMAGE='$GATEWAY_IMAGE' OCTOGEE_DESKTOP_EDGE_IMAGE='$EDGE_IMAGE' OMARCHY_VERSION='$OMARCHY_VERSION' OMARCHY_ISO_SHA256='$ISO_SHA256' IMAGE_NAME='$IMAGE_NAME' IMAGE_BUCKET='$BUCKET' IMAGE_DEVICE='/dev/disk/by-id/google-${IMAGE_DEVICE_NAME}' DISK_GB='$IMAGE_DISK_GB' ~/image-payload/pipeline.sh >~/pipeline.log 2>&1 </dev/null & echo \$! > ~/pipeline.pid; echo started"
-
-log "pipeline running on ${BUILDER}; log follows"
-seen=0
-relay_pipeline_log() {
-  out="$(gssh "tail -n +$((seen + 1)) ~/pipeline.log" || true)"
-  [[ -n "$out" ]] || return 0
-  printf '%s\n' "$out" | sed 's/^/  /'
-  seen=$((seen + $(printf '%s\n' "$out" | wc -l)))
-}
-while :; do
-  relay_pipeline_log
-  if printf '%s' "$out" | grep -q "PIPELINE_DONE"; then break; fi
-  liveness="$(gssh "if kill -0 \$(cat ~/pipeline.pid) 2>/dev/null; then echo alive; elif grep -q PIPELINE_DONE ~/pipeline.log; then echo done; else echo dead; fi" || true)"
-  case "$liveness" in
-    alive) ;;
-    done) relay_pipeline_log; break ;;
-    dead)
-      relay_pipeline_log
-      echo "pipeline exited without PIPELINE_DONE; see ~/pipeline.log on $BUILDER (use --keep-builder to inspect)" >&2
-      exit 1
-      ;;
-    *) log "builder ssh unavailable; retrying" ;;
-  esac
-  sleep 20
-done
-
-installed_omarchy="$(gssh 'cat ~/image-build/omarchy-version')"
-[[ "${installed_omarchy%-*}" == "$OMARCHY_VERSION" && "$installed_omarchy" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || { echo "unexpected installed Omarchy version: $installed_omarchy" >&2; exit 1; }
-image_labels+=",omarchy=${installed_omarchy//./-}"
-log "installed Omarchy ${installed_omarchy} from ISO ${OMARCHY_VERSION}"
-family_args=()
-if [[ "$CANDIDATE" == 0 ]]; then family_args=(--family "$FAMILY"); fi
-log "stopping builder to release ${IMAGE_DISK}"
-gcloud compute instances stop "$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet
-log "registering image"
-gcloud compute images create "$IMAGE_NAME" --project "$PROJECT" \
-  --source-disk "$IMAGE_DISK" --source-disk-zone "$ZONE" \
-  ${family_args[@]+"${family_args[@]}"} \
-  --guest-os-features UEFI_COMPATIBLE,VIRTIO_SCSI_MULTIQUEUE \
-  --labels "$image_labels" \
-  --format='value(name,status,diskSizeGb)'
+if [[ "$USE_BASE_CACHE" == 1 ]]; then
+  if base_image_ready "$BASE_IMAGE_NAME" "$BASE_FINGERPRINT"; then
+    log "reusing cached base image ${BASE_IMAGE_NAME}"
+  else
+    log "cached base image ${BASE_IMAGE_NAME} not found; building base OS image first"
+    base_labels="omarchy-iso=${OMARCHY_VERSION//./-},source=${SOURCE_SHA},purpose=octogee-computer-base,base-a=${BASE_FINGERPRINT:0:32},base-b=${BASE_FINGERPRINT:32:32}"
+    run_nested_build "$BASE_IMAGE_NAME" 1 "$base_labels" 0
+  fi
+  run_preload_from_base "$BASE_IMAGE_NAME"
+else
+  run_nested_build "$IMAGE_NAME" 0 "$image_labels" "$((1 - CANDIDATE))"
+fi
 log "IMAGE ${IMAGE_NAME}"
 printf '%s\n' "$IMAGE_NAME"
