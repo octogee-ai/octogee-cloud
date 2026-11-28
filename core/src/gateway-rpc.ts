@@ -1488,11 +1488,16 @@ async function openAndConnect(params: OpenAndConnectParams): Promise<WebSocket> 
   return ws;
 }
 
-export function provisionDefaultAgentAutomation(
-  rpc: Pick<GatewayRpcClient, "cronAdd">,
+export async function provisionDefaultAgentAutomation(
+  rpc: Pick<GatewayRpcClient, "cronAdd" | "cronRequest">,
   user: { slug: string; coachChannelId: string | null },
 ): Promise<CronAddResult> {
-  return rpc.cronAdd(defaultAgentAutomationDefinition(user));
+  const job = await rpc.cronAdd(defaultAgentAutomationDefinition(user));
+  const written = await rpc.cronRequest("cron.scratch.set", { id: job.id, content: "", expectedRevision: 0 });
+  const result = written && typeof written === "object" ? written as { ok?: unknown; reason?: unknown } : null;
+  if (result?.ok === true) return job;
+  if (job.created !== true && result?.ok === false && result.reason === "revision-conflict") return job;
+  throw new OpenclawWireError(INVALID_RESPONSE, `cron.scratch.set did not seed an empty scratch for ${job.id}`);
 }
 
 export function defaultAgentAutomationDefinition(user: { slug: string; coachChannelId: string | null }): CronAddSpec {
