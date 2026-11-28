@@ -32,6 +32,8 @@ function buildApp(opts: {
   verifyIdToken?: (token: string) => Promise<{ uid: string }>;
   verifyBearer?: IdentityProvider["verifyBearer"];
   store: Seed;
+  storeInstance?: Pick<PlatformStateStore, "users">;
+  accountsInstance?: Pick<UserAccountReader, "get">;
 }): Express {
   const app = express();
   app.use(
@@ -43,8 +45,8 @@ function buildApp(opts: {
           return { ownerId: uid, email: null, operator: false };
         }),
       },
-      store: seededStore(opts.store),
-      accounts: seededAccounts(opts.store),
+      store: opts.storeInstance ?? seededStore(opts.store),
+      accounts: opts.accountsInstance ?? seededAccounts(opts.store),
       log: vi.fn(),
     }),
   );
@@ -128,28 +130,19 @@ describe("createRequireAdmin", () => {
   });
 
   it("refuses a non-operator identity from an operator-only provider without reading user records", async () => {
-    const app = express();
     const seed: Seed = {
       users: { "grace@example.com": { email: "grace@example.com" } },
       configs: { "grace@example.com": { role: "admin" } },
     };
-    const store = seededStore(seed);
-    const accounts = seededAccounts(seed);
-    const storeGet = vi.spyOn(store.users.records, "get");
-    const accountGet = vi.spyOn(accounts, "get");
-    app.use(
-      createRequireAdmin({
-        identity: {
-          issuers: [],
-          verifyBearer: async () => ({ ownerId: "grace@example.com", email: "grace@example.com", operator: false, operatorOnly: true }),
-        },
-        store,
-        accounts,
-        log: vi.fn(),
-      }),
-    );
-    app.get("/probe", (_req, res) => {
-      res.json({ ok: true });
+    const storeInstance = seededStore(seed);
+    const accountsInstance = seededAccounts(seed);
+    const storeGet = vi.spyOn(storeInstance.users.records, "get");
+    const accountGet = vi.spyOn(accountsInstance, "get");
+    const app = buildApp({
+      verifyBearer: async () => ({ ownerId: "grace@example.com", email: "grace@example.com", operator: false, operatorOnly: true }),
+      store: seed,
+      storeInstance,
+      accountsInstance,
     });
 
     const res = await request(app).get("/probe").set("Authorization", "Bearer ok");
