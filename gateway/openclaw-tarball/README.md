@@ -274,6 +274,96 @@ Record what the path held, then replace the pod. Remove each diagnostic once
 the selected base names the path, or logs the stack and cause of a reload
 failure, natively.
 
+### November 28 main refresh
+
+The operator selected OpenClaw main
+`d0cd34f366effa2a570676db326d668c11a1085c` for independent qualification.
+The [exact-tip push run](https://github.com/openclaw/openclaw/actions/runs/46155195670)
+passed `security-fast` and skipped the other 40 jobs, including preflight, core
+and extension lint and typechecks, PostgreSQL conformance, and the UI and
+platform lanes.
+The [latest successful scheduled full run](https://github.com/openclaw/openclaw/actions/runs/43129347832)
+used `cda0b61ac4d23fb0a5fa5530e37f9e74ce3face5` on November 12 UTC.
+It passed 151 jobs and skipped 11, including Control UI localization, the
+plan-only job, shared SDK declarations, mobile release E2E and screenshot jobs,
+Node 24 compatibility, PR failure reporting, and release evidence sealing.
+
+OpenClaw `v2026.11.11` is an annotated tag at
+`5a26c34824d26fd1c42a3133c3112da543218f13`, peeled to
+`a257c0f4d6bcc313d116427963d884add5aad17f`. It uses the same Node and pnpm
+requirements, with agent schema 42 and state schema 40. The current Gateway pin
+and the selected main commit both use agent schema 45 and state schema 42.
+
+The replay adopts upstream's retired-agent deletion and its recorded path
+selection. Detach still preserves the registration and store. A completed
+keep-files deletion settles without another config write, and a later explicit
+delete uses the recorded paths under the native deletion journal and shared-path
+ownership checks. The CLI keeps its refusal for a pending detach. Retired stores
+stay fenced against ordinary descriptor lookups. An explicit delete can hold the matching
+physical descriptor only through its live cleanup owner, the same boundary that
+checks the target and journal before committing. Both the writer reservation and
+the native worker broker use that scoped authority.
+
+The overlay adopts upstream's shared-state migration error formatting and
+healthy-store Doctor planning. The live plan detects retained cron tables and
+sends those stores to the existing offline repair owner for digest verification
+and conversion. The bounded-state repairs and backup boundaries remain in
+force.
+
+Retained roster restore now uses the native agent config mutation owner. The
+same config snapshot comparison, physical anchor check, and creation claim
+still guard publication. All four roster restore tests passed and the native
+policy lane passed.
+
+The signed overlay source is `5850b4f4b51bcb3be63a3ce1ba2f55dbe71d4c88`
+on `codex/gateway-refresh-20261128`. The range-diff pairs the November 27
+Mattermost title and both diagnostic commits exactly. The base overlay was
+reconciled with the new native owners, and the final commits carry generated
+output, Doctor planning, and cleanup admission integration.
+
+The [unpatched Linux build](https://console.cloud.google.com/cloud-build/builds;region=us-central1/28ff64f3-ee50-45f2-92dc-cdc562a72212)
+passed production typechecks, channel and protocol generation checks, the full
+package build, clean-source verification and build-info identity. Its
+aggregate run included a SQLite worker check failure because the worker lacked
+`rg`. A separate native run exercised the Doctor planner, Gateway config
+readiness, membership and suspension, with 42 tests passing.
+
+The [native aggregate rerun](https://console.cloud.google.com/cloud-build/builds;region=us-central1/cb4f94c3-4ab3-4385-979e-193dd65b9ddf)
+passed preflight and typechecks and stopped at full-tree lint. Comparable native
+and overlay lint runs reported errors in the same 25 files. The overlay reduced
+the counted length of `run-attempt-dispatch.ts` from 709 to 708 lines.
+
+The signed overlay passed 93 focused membership, reload, and Mattermost
+tests. The [Linux package run](https://console.cloud.google.com/cloud-build/builds;region=us-central1/b37a99ad-d7ad-46dd-8a4e-160c7d7c27cd)
+passed both end-to-end retired-agent cleanup cases. The broker regression
+also covers ordinary access refusal and an expired cleanup lease.
+
+The Linux run used Node 24.22.2 and pnpm 12.15.0 with the frozen lockfile.
+Production and script typechecks, generated-output checks and the native
+policy lane passed. The full package build matched build-info to the clean
+source. Root and Mattermost packed sequentially. Root integrity, the installed
+pair, patched npm distribution controls, bundled trust, Codex and Parallel
+source matches, and all three Codex native hooks passed in the Linux build and
+full-plugin-installer target. The Browser projection uses the same source.
+
+The [PostgreSQL run](https://console.cloud.google.com/cloud-build/builds;region=us-central1/fe5780cc-7cb4-4487-8248-26a8c7d9429e)
+passed 24 conformance tests. Installed state rolled forward from the oldest
+retained pin `e9c9cd30` on disposable PostgreSQL 16 with pgvector 0.8.7 under
+the restricted role. The regenerated routine catalog changed its source SHA.
+
+The [hosted island build](https://console.cloud.google.com/cloud-build/builds;region=us-central1/550690b8-7a78-4376-9df0-ce57f45f5acb)
+passed 43 tests. The archive at generation `1795881488805408` read back with
+SHA-256 `de6b44191764243789e2a2b053bde520bae49dc2fabeca9778cc117b553c8de9`.
+
+The package objects were read back at their exact generations and verified with
+full SHA-256 hashes. The root was created with a generation-zero precondition.
+The identical Mattermost archive uses its existing generation.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-8f6dbc1c.tgz` | `1795883605414427` | `8f6dbc1c7e2ca49e09547686b4346aee7602a8467b6bc608f2e21db7d298948c` |
+| `openclaw-mattermost-f81f4c75.tgz` | `1795803393276976` | `f81f4c75faff59db3ae1ed2dd76bdfa19d768af1248e6ffa2cd089edecc045fc` |
+
 ### November 27 main refresh
 
 The operator selected OpenClaw main `f7eb46290c31aa629464e75bdb8c2e447d94ff9d`
