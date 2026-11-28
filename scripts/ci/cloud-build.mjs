@@ -263,6 +263,27 @@ function docker(args) {
   return result.stdout;
 }
 
+async function dockerAsync(args) {
+  // eslint-disable-next-line sonarjs/no-os-command-from-path -- docker is the build runner's own tool.
+  const child = spawn("docker", args, { stdio: ["ignore", "pipe", "inherit"] });
+  const stdout = collect(child.stdout);
+  await exited(child, `docker ${args.slice(0, 3).join(" ")}`);
+  return stdout();
+}
+
+async function mapConcurrent(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const runWorker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await worker(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runWorker));
+  return results;
+}
+
 function options(argv) {
   return Object.fromEntries(argv.filter(arg => arg.startsWith("--")).map(arg => {
     const [key, ...value] = arg.slice(2).split("=");
@@ -321,32 +342,41 @@ export function copyPublished({ registry, sha, platform, tagPrefix, manifest, im
   return { platform, images: digests };
 }
 
+export async function copyPublishedAsync({ registry, sha, platform, tagPrefix, manifest, images }) {
+  if (!tagPrefix) throw new Error("A tag prefix is required to copy published images");
+  const digests = resolvePublished({ registry, sha, platform, manifest, images });
+  await mapConcurrent(Object.entries(digests), 4, ([name, digest]) =>
+    dockerAsync(["buildx", "imagetools", "create", "--prefer-index=false", `--tag=${tagPrefix}${name}:${sha.slice(0, 7)}`, `${registry}/${name}@${digest}`]));
+  return { platform, images: digests };
+}
+
 const selectedImages = opts => (typeof opts.images === "string" ? { images: opts.images.split(",") } : {});
 
 async function tripwire(opts) {
   const root = opts.root ?? ".";
   const { platform, images: pushed } = JSON.parse(readFileSync(opts.digests, "utf8"));
-  const checked = [];
-  const failures = [];
-  for (const [name, digest] of Object.entries(pushed)) {
+  const outcomes = await mapConcurrent(Object.entries(pushed), 4, async ([name, digest]) => {
     const image = `${opts.registry}/${name}@${digest}`;
-    if (opts.pull === true && opts.buildkit !== true) docker(["pull", "--quiet", image]);
+    if (opts.pull === true && opts.buildkit !== true) await dockerAsync(["pull", "--quiet", image]);
     const paths = await (opts.buildkit === true ? buildkitImagePaths(image, platform) : imagePaths(image));
     const findings = productFindings(paths, path => existsSync(join(root, path)));
-    if (findings.length) failures.push(`${image} carries files that are not platform source:\n${findings.slice(0, 50).join("\n")}`);
-    checked.push(image);
-  }
+    return {
+      image,
+      failure: findings.length ? `${image} carries files that are not platform source:\n${findings.slice(0, 50).join("\n")}` : null,
+    };
+  });
+  const failures = outcomes.map(outcome => outcome.failure).filter(Boolean);
   if (failures.length) throw new Error(failures.join("\n"));
-  return { checked };
+  return { checked: outcomes.map(outcome => outcome.image) };
 }
 
-function publish(opts) {
+async function publish(opts) {
   const digests = readDigestDirectory(opts.digests);
-  for (const args of mergeCommands({ registry: opts.registry, sha: opts.sha, digests })) docker(args);
-  const indexes = Object.fromEntries(PLATFORM_IMAGES.map(name => [
-    name, JSON.parse(docker(["buildx", "imagetools", "inspect", `${opts.registry}/${name}:${opts.sha}`, "--format", "{{json .Manifest}}"])).digest,
-  ]));
-  return imageManifest({ registry: opts.registry, sha: opts.sha, digests, indexes });
+  await mapConcurrent(mergeCommands({ registry: opts.registry, sha: opts.sha, digests }), 4, args => dockerAsync(args));
+  const indexEntries = await mapConcurrent(PLATFORM_IMAGES, 4, async name => [
+    name, JSON.parse(await dockerAsync(["buildx", "imagetools", "inspect", `${opts.registry}/${name}:${opts.sha}`, "--format", "{{json .Manifest}}"])).digest,
+  ]);
+  return imageManifest({ registry: opts.registry, sha: opts.sha, digests, indexes: Object.fromEntries(indexEntries) });
 }
 
 const COMMANDS = {
@@ -359,7 +389,7 @@ const COMMANDS = {
     return { platform: opts.platform, images: digestsFromMetadata(JSON.parse(readFileSync(opts.metadata, "utf8")), selectedImages(opts).images ?? imagesFor(opts.platform)) };
   },
   resolve: opts => ({ platform: opts.platform, sha: opts.sha, images: resolvePublished({ registry: opts.registry, sha: opts.sha, platform: opts.platform, manifest: opts.manifest, ...selectedImages(opts) }) }),
-  copy: opts => copyPublished({ registry: opts.registry, sha: opts.sha, platform: opts.platform, tagPrefix: opts["tag-prefix"], manifest: opts.manifest, ...selectedImages(opts) }),
+  copy: opts => copyPublishedAsync({ registry: opts.registry, sha: opts.sha, platform: opts.platform, tagPrefix: opts["tag-prefix"], manifest: opts.manifest, ...selectedImages(opts) }),
   publish,
   tripwire,
 };

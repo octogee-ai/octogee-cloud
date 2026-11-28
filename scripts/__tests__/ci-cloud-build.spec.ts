@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { buildkitImagePaths, cloudBakePlan, copyPublished, digestsFromMetadata, imageManifest, imagePaths, mergeCommands, productFindings, resolvePublished } from "../ci/cloud-build.mjs";
+import { buildkitImagePaths, cloudBakePlan, copyPublished, copyPublishedAsync, digestsFromMetadata, imageManifest, imagePaths, mergeCommands, productFindings, resolvePublished } from "../ci/cloud-build.mjs";
 import { IMAGE_BUILDS } from "../ci/image-build.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
@@ -263,6 +263,10 @@ describe("published image copy", () => {
       const copied = await withTools({ docker }, () => copyPublished({ registry, sha, platform: "linux/amd64", tagPrefix: "x/" })) as { images: Record<string, string> };
       expect(Object.keys(copied.images)).toEqual(amd64Images);
       expect(readFileSync(calls, "utf8")).toContain(`--tag=x/octogee-gateway-builder:aaaaaaa ${registry}/octogee-gateway-builder@${digest(1)}`);
+
+      const copiedAsync = await withTools({ docker }, () => copyPublishedAsync({ registry, sha, platform: "linux/amd64", tagPrefix: "y/" })) as { images: Record<string, string> };
+      expect(Object.keys(copiedAsync.images)).toEqual(amd64Images);
+      expect(readFileSync(calls, "utf8")).toContain(`--tag=y/octogee-gateway-builder:aaaaaaa ${registry}/octogee-gateway-builder@${digest(1)}`);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }

@@ -111,20 +111,32 @@ jobs:
             'Signed-By: /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc' | sudo tee /etc/apt/sources.list.d/pgdg.sources
           sudo apt-get -o Acquire::Retries=3 update
           sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y --no-install-recommends postgresql-16 'postgresql-16-pgvector=0.8.7-*'
+      - name: Cache pinned OpenClaw checkout for core qualification
+        if: matrix.name == 'core'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/openclaw-native-cache
+          key: openclaw-native-${{ runner.os }}-node24-${{ hashFiles('gateway/openclaw-tarball/current.json') }}
       - name: Install dependencies
         env:
           INSTALLS: ${{ matrix.installs }}
           BUILDS: ${{ matrix.builds }}
         run: |
-          for directory in $INSTALLS; do
-            npm ci --prefix "$directory" --no-audit --no-fund
-            case " $BUILDS " in
-              *" $directory "*) npm run build --prefix "$directory" ;;
-            esac
-          done
+          if [[ -n "$BUILDS" ]]; then
+            for directory in $INSTALLS; do
+              npm ci --prefix "$directory" --no-audit --no-fund
+              case " $BUILDS " in
+                *" $directory "*) npm run build --prefix "$directory" ;;
+              esac
+            done
+          else
+            # shellcheck disable=SC2086
+            printf '%s\0' $INSTALLS | xargs -0 -P 4 -I{} npm ci --prefix {} --no-audit --no-fund
+          fi
       - name: Typecheck and test
         env:
           PACKAGE_CHECK: ${{ matrix.name }}
+          OCTOGEE_CI_NATIVE_CACHE_DIR: ${{ matrix.name == 'core' && format('{0}/openclaw-native-cache', runner.temp) || '' }}
         run: node scripts/ci/check-packages.mjs --run "$PACKAGE_CHECK"
 
   checks:

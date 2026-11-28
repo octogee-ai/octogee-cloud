@@ -1,11 +1,51 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, realpathSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const specifications = ["src/agent-store-postgres.integration.spec.ts", "src/agent-store-recovery.integration.spec.ts", "src/agent-store-handoff.integration.spec.ts", "src/agent-store-credential-retirement.integration.spec.ts", "src/agent-store-reset.integration.spec.ts", "src/platform-state/postgres/__tests__/migrate.integration.spec.ts", "src/platform-state/postgres/__tests__/neutral-stored-names.integration.spec.ts", "src/platform-state/postgres/__tests__/transaction.integration.spec.ts", "src/platform-state/postgres/__tests__/records.integration.spec.ts", "src/platform-state/postgres/__tests__/journal.integration.spec.ts", "src/platform-state/postgres/__tests__/watch.integration.spec.ts", "src/platform-state/postgres/__tests__/expiry.integration.spec.ts", "src/platform-state/postgres/__tests__/users.integration.spec.ts", "src/platform-state/postgres/__tests__/user-fences.integration.spec.ts", "src/platform-state/postgres/__tests__/diskless-shared-recovery.integration.spec.ts", "src/platform-state/postgres/__tests__/user-queries.integration.spec.ts", "src/platform-state/postgres/__tests__/user-subcollections.integration.spec.ts", "src/platform-state/postgres/__tests__/user-accounts.integration.spec.ts", "src/platform-state-user-accounts.integration.spec.ts", "src/platform-user-admin.integration.spec.ts", "src/platform-state/postgres/__tests__/users-watch.integration.spec.ts", "src/platform-state/postgres/__tests__/workspaces.integration.spec.ts", "src/platform-state/postgres/__tests__/secrets.integration.spec.ts", "src/platform-state/postgres/__tests__/runtime-secret-store.integration.spec.ts", "src/model-broker-usage-ledger.integration.spec.ts", "src/platform-state/postgres/__tests__/jobs.integration.spec.ts", "src/platform-state/postgres/__tests__/gateways.integration.spec.ts", "src/platform-state/postgres/__tests__/fleet-registry.integration.spec.ts", "src/platform-state/postgres/__tests__/controller-state.integration.spec.ts", "src/platform-state/postgres/__tests__/migration-tasks.integration.spec.ts", "src/platform-state/postgres/__tests__/config.integration.spec.ts", "src/admin-placement-shared-router.integration.spec.ts", "src/isolated-gateway-lifecycle/owner-fence.integration.spec.ts", "src/admin-placement-isolated-router.integration.spec.ts", "src/placement-automation-handoff.integration.spec.ts", "src/provisioning-sync.integration.spec.ts"];
+
+function isValidNativeCheckout(checkout) {
+  return existsSync(join(checkout, "package.json"))
+    && existsSync(join(checkout, "node_modules"))
+    && existsSync(join(checkout, "node_modules/.modules.yaml"));
+}
+
+function prepareNativeCheckout(directory, sourceSha, run, env) {
+  const nativeCacheDir = process.env.OCTOGEE_CI_NATIVE_CACHE_DIR?.trim() || "";
+  const cachedCheckout = nativeCacheDir ? join(nativeCacheDir, sourceSha) : "";
+  if (cachedCheckout && isValidNativeCheckout(cachedCheckout)) {
+    return cachedCheckout;
+  }
+  const staging = cachedCheckout ? join(nativeCacheDir, `.staging-${sourceSha}-${process.pid}`) : "";
+  const checkout = staging || join(directory, "native");
+  if (staging) {
+    mkdirSync(nativeCacheDir, { recursive: true });
+    rmSync(staging, { recursive: true, force: true });
+  }
+  try {
+    run("git", ["init", "--quiet", checkout]);
+    run("git", ["-C", checkout, "fetch", "--depth=1", "https://github.com/ceckert/openclaw.git", sourceSha], {
+      env: { ...env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+    });
+    run("git", ["-C", checkout, "checkout", "--detach", sourceSha]);
+    run("corepack", ["pnpm", "--filter", ".", "install", "--frozen-lockfile", "--ignore-scripts"], { cwd: checkout, env });
+    if (staging) {
+      if (!isValidNativeCheckout(staging)) {
+        throw new Error("Prepared Native checkout is incomplete");
+      }
+      rmSync(cachedCheckout, { recursive: true, force: true });
+      renameSync(staging, cachedCheckout);
+      return cachedCheckout;
+    }
+    return checkout;
+  } catch (error) {
+    if (staging) rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
+}
 
 export function runCorePostgresChecks() {
   const bin = "/usr/lib/postgresql/16/bin";
@@ -46,13 +86,7 @@ export function runCorePostgresChecks() {
     if (preflight.trim() !== "t") throw new Error("Core PostgreSQL CI requires a non-superuser CREATEROLE database owner and pgvector 0.8.7");
     const { sourceSha } = JSON.parse(readFileSync(join(root, "gateway/openclaw-tarball/current.json"), "utf8"));
     if (!/^[a-f0-9]{40}$/.test(sourceSha)) throw new Error("Invalid pinned Native source SHA");
-    const checkout = join(directory, "native");
-    run("git", ["init", "--quiet", checkout]);
-    run("git", ["-C", checkout, "fetch", "--depth=1", "https://github.com/ceckert/openclaw.git", sourceSha], {
-      env: { ...env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
-    });
-    run("git", ["-C", checkout, "checkout", "--detach", sourceSha]);
-    run("corepack", ["pnpm", "--filter", ".", "install", "--frozen-lockfile", "--ignore-scripts"], { cwd: checkout, env });
+    const checkout = prepareNativeCheckout(directory, sourceSha, run, env);
     run(process.execPath, [join(root, "core/qualify-agent-store-routines.mjs"), checkout], { env });
     const failures = [];
     try { run("git", ["diff", "--exit-code", "--", "core/src/agent-store-routines.json"]); }
