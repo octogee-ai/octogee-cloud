@@ -14,7 +14,7 @@ BUCKET=""
 BUILDER="octogee-computer-image-builder"
 KEEP_BUILDER=0
 CANDIDATE=0
-USE_BASE_CACHE=1
+USE_BASE_CACHE=0
 REQUESTED_IMAGE_NAME=""
 SERVICE_ACCOUNT=""
 FAMILY="octogee-computer"
@@ -56,6 +56,7 @@ while [[ $# -gt 0 ]]; do
     --builder-name) BUILDER="$2"; shift 2 ;;
     --keep-builder) KEEP_BUILDER=1; shift ;;
     --candidate) CANDIDATE=1; shift ;;
+    --base-cache) USE_BASE_CACHE=1; shift ;;
     --no-base-cache) USE_BASE_CACHE=0; shift ;;
     --image-name) REQUESTED_IMAGE_NAME="$2"; shift 2 ;;
     --service-account) SERVICE_ACCOUNT="$2"; shift 2 ;;
@@ -111,30 +112,7 @@ cleanup() {
 }
 
 compute_base_fingerprint() {
-  python3 - "$1" "$OMARCHY_VERSION" "$ISO_SHA256" "$IMAGE_DISK_GB" <<'PYTHON'
-import hashlib, os, stat, sys
-root, omarchy, iso_sha, disk_gb = sys.argv[1:5]
-h = hashlib.sha256()
-for part in (omarchy, iso_sha, disk_gb):
-    h.update(part.encode()); h.update(b"\0")
-files = []
-for dirpath, _, filenames in os.walk(root):
-    for name in filenames:
-        full = os.path.join(dirpath, name)
-        rel = os.path.relpath(full, root).replace(os.sep, "/")
-        files.append((rel, full))
-for rel, full in sorted(files):
-    mode = stat.S_IMODE(os.lstat(full).st_mode) & 0o111
-    h.update(rel.encode()); h.update(b"\0")
-    h.update(str(mode).encode()); h.update(b"\0")
-    if os.path.islink(full):
-        h.update(b"L"); h.update(os.readlink(full).encode())
-    else:
-        with open(full, "rb") as f:
-            h.update(f.read())
-    h.update(b"\0")
-print(h.hexdigest())
-PYTHON
+  python3 "$HERE/base-fingerprint.py" "$1" "$OMARCHY_VERSION" "$ISO_SHA256" "$IMAGE_DISK_GB"
 }
 
 base_image_ready() {
@@ -242,27 +220,23 @@ run_preload_from_base() {
     --machine-type n2-standard-4 \
     --image "$base_image" --image-project "$PROJECT" \
     --boot-disk-size "${IMAGE_DISK_GB}GB" --boot-disk-type pd-ssd \
-    --create-disk "device-name=octogee-home,size=30GB,type=pd-ssd,auto-delete=yes" \
     --scopes storage-rw,logging-write \
     --labels "purpose=octogee-computer-image-build,octogee-image-run=${run_label}" \
-    --metadata "enable-oslogin=false,block-project-ssh-keys=true,octogee-computer-desktop=x11" \
+    --metadata "enable-oslogin=false,block-project-ssh-keys=true" \
     --metadata-from-file "ssh-keys=$payload/preload-ssh-keys" \
     ${service_account_args[@]+"${service_account_args[@]}"} ${ci_lifetime_args[@]+"${ci_lifetime_args[@]}"}
 
-  local ip
-  ip="$(gcloud compute instances describe "$BUILDER" --zone "$ZONE" --project "$PROJECT" --format='value(networkInterfaces[0].accessConfigs[0].natIP)')"
-  local pssh_opts=(-i "$SSH_KEY" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR -o ConnectTimeout=5)
-  pssh() { ssh "${pssh_opts[@]}" "octo@$ip" "$@"; }
+  pssh() { gcloud compute ssh "octo@$BUILDER" --zone "$ZONE" --project "$PROJECT" --quiet --ssh-key-file "$SSH_KEY" --command "$1" 2>/dev/null; }
 
   local deadline=$(( $(date +%s) + 300 ))
   while (( $(date +%s) < deadline )); do
-    pssh true 2>/dev/null && break
+    pssh true && break
     sleep 3
   done
   pssh true || { echo "preload VM never answered ssh" >&2; exit 1; }
-  log "preload VM ready at ${ip}; pulling gateway and edge images"
+  log "preload VM ready; pulling gateway and edge images"
 
-  pssh 'sudo -n systemctl stop octo-gateway-agent.service octo-desktop-lifecycle.service octo-metadata-ssh-keys.timer octo-metadata-ssh-keys.service >/dev/null 2>&1 || true'
+  pssh 'sudo -n systemctl stop octo-metadata-ssh-keys.timer octo-metadata-ssh-keys.service >/dev/null 2>&1 || true'
   pssh 'sudo -n systemctl start docker.service'
   desktop_docker_config "$REGISTRY" | pssh 'sudo -n install -D -m 0644 /dev/stdin /root/.docker/config.json'
   if ! gcloud auth print-access-token | pssh "sudo -n sh -c 'set -eu; export OCTOGEE_REGISTRY_TOKEN=\"\$(cat)\"; docker pull --quiet $GATEWAY_IMAGE >/dev/null & p1=\$!; docker pull --quiet $EDGE_IMAGE >/dev/null & p2=\$!; wait \"\$p1\"; wait \"\$p2\"; docker image inspect $GATEWAY_IMAGE $EDGE_IMAGE >/dev/null; printf \"%s\\n\" $GATEWAY_IMAGE > /etc/octogee-gateway-image; printf \"%s\\n\" $EDGE_IMAGE > /etc/octogee-gateway-edge-image'"; then
@@ -274,13 +248,20 @@ run_preload_from_base() {
   [[ "${installed_omarchy%-*}" == "$OMARCHY_VERSION" && "$installed_omarchy" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || { echo "unexpected installed Omarchy version: $installed_omarchy" >&2; exit 1; }
   image_labels+=",omarchy=${installed_omarchy//./-}"
 
-  log "recording identity and sealing preload VM"
+  log "enabling runtime units, recording identity, and sealing preload VM"
   pssh "sudo -n env IMAGE_NAME='$IMAGE_NAME' OMARCHY_VERSION='$OMARCHY_VERSION' INSTALLED_OMARCHY='$installed_omarchy' bash -s" <<'SEAL'
 set -euo pipefail
+rm -f /etc/systemd/system/sshd.service.d/10-octogee-preload-keys.conf
+for dropin in docker.service.d/10-octogee-home.conf sshd.service.d/10-octogee-home-authorization.conf user@1000.service.d/10-octogee-home.conf; do
+  install -d "/etc/systemd/system/$(dirname "$dropin")"
+  mv "/usr/share/octogee-image-stage/systemd/$dropin" "/etc/systemd/system/$dropin"
+done
+rm -rf /usr/share/octogee-image-stage
+systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-gateway-agent.service
 printf '%s\n' "$IMAGE_NAME" > /etc/octogee-computer-image
 printf 'OMARCHY_ISO_VERSION=%s\nOMARCHY_VERSION=%s\nIMAGE_NAME=%s\n' "$OMARCHY_VERSION" "$INSTALLED_OMARCHY" "$IMAGE_NAME" > /etc/octogee-computer.env
 systemctl stop docker.service docker.socket >/dev/null 2>&1 || true
-rm -f /home/octo/.ssh/authorized_keys /root/.ssh/authorized_keys /var/lib/octogee/limine-enrolled
+rm -f /home/octo/.ssh/authorized_keys /root/.ssh/authorized_keys
 : > /etc/machine-id
 rm -f /var/lib/dbus/machine-id /etc/ssh/ssh_host_*
 rm -rf /var/log/journal/* /home/octo/.cache/hyprland /home/octo/.local/state/octo-desktop
