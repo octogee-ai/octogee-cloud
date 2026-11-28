@@ -32,9 +32,8 @@ async function sharedCrossGatewayAgentAnchorScope(tx: PlatformStateRepositories,
   const operationId = migrationId.slice(4);
   const operation: StoredFields = (await tx.journal.operations.get(operationId)) ?? {};
   const input = operation.input ?? {};
-  const claimStartedAt = migrationClaimStartedAt(operation, input, gatewayId);
-  if (claimStartedAt === null || !migrationOperationCurrent(operation, input, gatewayId, operationId) ||
-      heldNativeReturnBlocksDestination({ input, schedulerHandoff: operation.schedulerHandoff }, gatewayId)) return null;
+  const claimStartedAt = activeMigrationClaimStartedAt(operation, input, gatewayId, operationId);
+  if (claimStartedAt === null) return null;
   const sourceGatewayId: string = input.fromGatewayId, targetGatewayId: string = input.toGatewayId, uid: string = input.uid;
   const sourceRequest = gatewayId === sourceGatewayId;
   if (await nativeCrossGatewayTargetExcluded(tx, uid, gatewayId, sourceRequest)) return null;
@@ -193,6 +192,12 @@ function migrationClaimStartedAt(operation: StoredFields, input: StoredFields, g
     if (Number.isSafeInteger(candidate) && candidate > 0) return candidate;
   }
   return null;
+}
+
+function activeMigrationClaimStartedAt(operation: StoredFields, input: StoredFields, gatewayId: string, operationId: string): number | null {
+  if (!migrationOperationCurrent(operation, input, gatewayId, operationId) ||
+      heldNativeReturnBlocksDestination({ input, schedulerHandoff: operation.schedulerHandoff }, gatewayId)) return null;
+  return migrationClaimStartedAt(operation, input, gatewayId);
 }
 
 function migrationOperationCurrent(operation: StoredFields, input: StoredFields, gatewayId: string, operationId: string): boolean {
