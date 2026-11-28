@@ -1353,6 +1353,27 @@ describe("createHttpServer — admin gateway routes", () => {
     expect(res.body).toEqual({ error: "invalid_request", message: expect.any(String) });
     expect(deps.log).toHaveBeenCalledWith(expect.stringContaining("POST /api/admin/users/u1/explode failed"));
   });
+
+  it("trusts two proxy hops so rate limiting keys on the GCLB client IP rather than the load balancer or spoofed headers", async () => {
+    const deps = buildDeps(store, {
+      addProductAdminRoutes: (router) => {
+        router.get("/client-ip", (req, res) => {
+          res.json({ ip: req.ip });
+        });
+      },
+    });
+    const app = createHttpServer(deps);
+
+    expect(app.get("trust proxy")).toBe(2);
+
+    const res = await request(app)
+      .get("/api/admin/client-ip")
+      .set("Authorization", "Bearer admin-token")
+      .set("X-Forwarded-For", "6.6.6.6, 203.0.113.9, 130.211.0.10");
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ ip: "203.0.113.9" });
+  });
 });
 
 describe("createHttpServer — fleet-events watcher sharing", () => {

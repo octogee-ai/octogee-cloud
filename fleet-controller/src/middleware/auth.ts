@@ -59,6 +59,10 @@ export function createRequireAdmin(
       next();
       return;
     }
+    if (identity.operatorOnly) {
+      res.status(403).json({ error: "Admin access required" });
+      return;
+    }
 
     let userRecord: Stored<PlatformUserRecord> | null;
     let account: UserAccount | null;

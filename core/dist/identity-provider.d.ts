@@ -2,6 +2,7 @@ export interface VerifiedIdentity {
     readonly ownerId: string;
     readonly email: string | null;
     readonly operator: boolean;
+    readonly operatorOnly?: boolean;
 }
 export interface IdentityProvider {
     readonly issuers: readonly string[];

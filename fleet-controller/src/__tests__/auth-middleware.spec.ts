@@ -127,6 +127,38 @@ describe("createRequireAdmin", () => {
     expect(res.status).toBe(403);
   });
 
+  it("refuses a non-operator identity from an operator-only provider without reading user records", async () => {
+    const app = express();
+    const seed: Seed = {
+      users: { "grace@example.com": { email: "grace@example.com" } },
+      configs: { "grace@example.com": { role: "admin" } },
+    };
+    const store = seededStore(seed);
+    const accounts = seededAccounts(seed);
+    const storeGet = vi.spyOn(store.users.records, "get");
+    const accountGet = vi.spyOn(accounts, "get");
+    app.use(
+      createRequireAdmin({
+        identity: {
+          issuers: [],
+          verifyBearer: async () => ({ ownerId: "grace@example.com", email: "grace@example.com", operator: false, operatorOnly: true }),
+        },
+        store,
+        accounts,
+        log: vi.fn(),
+      }),
+    );
+    app.get("/probe", (_req, res) => {
+      res.json({ ok: true });
+    });
+
+    const res = await request(app).get("/probe").set("Authorization", "Bearer ok");
+    expect(res.status).toBe(403);
+    expect(res.body).toEqual({ error: "Admin access required" });
+    expect(storeGet).not.toHaveBeenCalled();
+    expect(accountGet).not.toHaveBeenCalled();
+  });
+
   it("returns 403 when role is not 'admin'", async () => {
     const app = buildApp({
       verifyIdToken: async () => ({ uid: "alice" }),

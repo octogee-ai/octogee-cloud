@@ -41,7 +41,7 @@ export function createGoogleIdentityProvider(options) {
                 throw new Error("the Google token has no verified email");
             }
             const email = claims.email.toLowerCase();
-            return { ownerId: email, email, operator: operators.has(email) };
+            return { ownerId: email, email, operator: operators.has(email), operatorOnly: true };
         },
     };
 }
@@ -52,7 +52,7 @@ export function createOperatorKeyIdentityProvider(options) {
         issuers: [OPERATOR_KEY_ISSUER],
         verifyBearer: async (token) => {
             const subject = verifyOperatorToken(token, key, now());
-            return { ownerId: `operator:${subject}`, email: null, operator: true };
+            return { ownerId: `operator:${subject}`, email: null, operator: true, operatorOnly: true };
         },
     };
 }

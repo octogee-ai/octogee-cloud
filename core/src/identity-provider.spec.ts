@@ -50,13 +50,13 @@ describe("Google sign-in", () => {
 
   it("grants the operator role to a listed verified email, whatever its case", async () => {
     const { identity, verify } = google({ email: "ADA@example.com", email_verified: true });
-    await expect(identity.verifyBearer("token")).resolves.toEqual({ ownerId: "ada@example.com", email: "ada@example.com", operator: true });
+    await expect(identity.verifyBearer("token")).resolves.toEqual({ ownerId: "ada@example.com", email: "ada@example.com", operator: true, operatorOnly: true });
     expect(verify).toHaveBeenCalledWith("token", "client-id");
   });
 
   it("does not grant the operator role to an email that is not listed", async () => {
     const { identity } = google({ email: "grace@example.com", email_verified: true });
-    await expect(identity.verifyBearer("token")).resolves.toMatchObject({ operator: false });
+    await expect(identity.verifyBearer("token")).resolves.toEqual({ ownerId: "grace@example.com", email: "grace@example.com", operator: false, operatorOnly: true });
   });
 
   it.each([
@@ -112,7 +112,7 @@ describe("operator key sign-in", () => {
   }
 
   it("grants the operator role to a token signed by the operator key", async () => {
-    await expect(identity.verifyBearer(sign())).resolves.toEqual({ ownerId: "operator:ada", email: null, operator: true });
+    await expect(identity.verifyBearer(sign())).resolves.toEqual({ ownerId: "operator:ada", email: null, operator: true, operatorOnly: true });
   });
 
   it("is reached through the combined providers by its issuer", async () => {
