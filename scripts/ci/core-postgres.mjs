@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, realpathSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, realpathSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -7,28 +7,41 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const specifications = ["src/agent-store-postgres.integration.spec.ts", "src/agent-store-recovery.integration.spec.ts", "src/agent-store-handoff.integration.spec.ts", "src/agent-store-credential-retirement.integration.spec.ts", "src/agent-store-reset.integration.spec.ts", "src/platform-state/postgres/__tests__/migrate.integration.spec.ts", "src/platform-state/postgres/__tests__/neutral-stored-names.integration.spec.ts", "src/platform-state/postgres/__tests__/transaction.integration.spec.ts", "src/platform-state/postgres/__tests__/records.integration.spec.ts", "src/platform-state/postgres/__tests__/journal.integration.spec.ts", "src/platform-state/postgres/__tests__/watch.integration.spec.ts", "src/platform-state/postgres/__tests__/expiry.integration.spec.ts", "src/platform-state/postgres/__tests__/users.integration.spec.ts", "src/platform-state/postgres/__tests__/user-fences.integration.spec.ts", "src/platform-state/postgres/__tests__/diskless-shared-recovery.integration.spec.ts", "src/platform-state/postgres/__tests__/user-queries.integration.spec.ts", "src/platform-state/postgres/__tests__/user-subcollections.integration.spec.ts", "src/platform-state/postgres/__tests__/user-accounts.integration.spec.ts", "src/platform-state-user-accounts.integration.spec.ts", "src/platform-user-admin.integration.spec.ts", "src/platform-state/postgres/__tests__/users-watch.integration.spec.ts", "src/platform-state/postgres/__tests__/workspaces.integration.spec.ts", "src/platform-state/postgres/__tests__/secrets.integration.spec.ts", "src/platform-state/postgres/__tests__/runtime-secret-store.integration.spec.ts", "src/model-broker-usage-ledger.integration.spec.ts", "src/platform-state/postgres/__tests__/jobs.integration.spec.ts", "src/platform-state/postgres/__tests__/gateways.integration.spec.ts", "src/platform-state/postgres/__tests__/fleet-registry.integration.spec.ts", "src/platform-state/postgres/__tests__/controller-state.integration.spec.ts", "src/platform-state/postgres/__tests__/migration-tasks.integration.spec.ts", "src/platform-state/postgres/__tests__/config.integration.spec.ts", "src/admin-placement-shared-router.integration.spec.ts", "src/isolated-gateway-lifecycle/owner-fence.integration.spec.ts", "src/admin-placement-isolated-router.integration.spec.ts", "src/placement-automation-handoff.integration.spec.ts", "src/provisioning-sync.integration.spec.ts"];
 
+function isValidNativeCheckout(checkout) {
+  return existsSync(join(checkout, "package.json"))
+    && existsSync(join(checkout, "node_modules"))
+    && existsSync(join(checkout, "node_modules/.modules.yaml"));
+}
+
 function prepareNativeCheckout(directory, sourceSha, run, env) {
   const nativeCacheDir = process.env.OCTOGEE_CI_NATIVE_CACHE_DIR?.trim() || "";
   const cachedCheckout = nativeCacheDir ? join(nativeCacheDir, sourceSha) : "";
-  if (cachedCheckout && existsSync(join(cachedCheckout, "package.json")) && existsSync(join(cachedCheckout, "node_modules"))) {
+  if (cachedCheckout && isValidNativeCheckout(cachedCheckout)) {
     return cachedCheckout;
   }
-  const checkout = join(directory, "native");
-  run("git", ["init", "--quiet", checkout]);
-  run("git", ["-C", checkout, "fetch", "--depth=1", "https://github.com/ceckert/openclaw.git", sourceSha], {
-    env: { ...env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
-  });
-  run("git", ["-C", checkout, "checkout", "--detach", sourceSha]);
-  run("corepack", ["pnpm", "--filter", ".", "install", "--frozen-lockfile", "--ignore-scripts"], { cwd: checkout, env });
-  if (cachedCheckout && existsSync(checkout)) {
+  const staging = cachedCheckout ? join(nativeCacheDir, `.staging-${sourceSha}-${process.pid}`) : "";
+  const checkout = staging || join(directory, "native");
+  if (staging) {
     mkdirSync(nativeCacheDir, { recursive: true });
-    const staging = join(nativeCacheDir, `.staging-${sourceSha}-${process.pid}`);
     rmSync(staging, { recursive: true, force: true });
-    cpSync(checkout, staging, { recursive: true });
-    rmSync(cachedCheckout, { recursive: true, force: true });
-    renameSync(staging, cachedCheckout);
   }
-  return checkout;
+  try {
+    run("git", ["init", "--quiet", checkout]);
+    run("git", ["-C", checkout, "fetch", "--depth=1", "https://github.com/ceckert/openclaw.git", sourceSha], {
+      env: { ...env, GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null" },
+    });
+    run("git", ["-C", checkout, "checkout", "--detach", sourceSha]);
+    run("corepack", ["pnpm", "--filter", ".", "install", "--frozen-lockfile", "--ignore-scripts"], { cwd: checkout, env });
+    if (staging && isValidNativeCheckout(staging)) {
+      rmSync(cachedCheckout, { recursive: true, force: true });
+      renameSync(staging, cachedCheckout);
+      return cachedCheckout;
+    }
+    return checkout;
+  } catch (error) {
+    if (staging) rmSync(staging, { recursive: true, force: true });
+    throw error;
+  }
 }
 
 export function runCorePostgresChecks() {

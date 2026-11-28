@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -130,6 +130,7 @@ describe("required core PostgreSQL CI", () => {
       const cached = join(cacheDir, sourceSha);
       mkdirSync(join(cached, "node_modules"), { recursive: true });
       writeFileSync(join(cached, "package.json"), "{}");
+      writeFileSync(join(cached, "node_modules/.modules.yaml"), "hoistedDependencies: {}\n");
       vi.stubEnv("OCTOGEE_CI_NATIVE_CACHE_DIR", cacheDir);
 
       runCorePostgresChecks();
@@ -143,7 +144,7 @@ describe("required core PostgreSQL CI", () => {
     }
   });
 
-  it("populates OCTOGEE_CI_NATIVE_CACHE_DIR after a cache miss and skips caching on preparation failure", () => {
+  it("populates OCTOGEE_CI_NATIVE_CACHE_DIR atomically with intact pnpm symlinks and cleans staging on failure", () => {
     const cacheDir = mkdtempSync(join(tmpdir(), "oc-native-cache-miss-"));
     try {
       const { sourceSha } = JSON.parse(readFileSync(new URL("../../gateway/openclaw-tarball/current.json", import.meta.url), "utf8"));
@@ -152,20 +153,24 @@ describe("required core PostgreSQL CI", () => {
       exec.mockImplementation((command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv }) => {
         const result = baseImpl(command, args, options);
         if (command === "corepack" && options.cwd) {
-          mkdirSync(join(options.cwd, "node_modules"), { recursive: true });
+          mkdirSync(join(options.cwd, "node_modules/.pnpm/pkg@1/node_modules/pkg"), { recursive: true });
+          writeFileSync(join(options.cwd, "node_modules/.pnpm/pkg@1/node_modules/pkg/index.js"), "export default 1;\n");
+          symlinkSync(".pnpm/pkg@1/node_modules/pkg", join(options.cwd, "node_modules/pkg"));
+          writeFileSync(join(options.cwd, "node_modules/.modules.yaml"), "hoistedDependencies: {}\n");
           writeFileSync(join(options.cwd, "package.json"), "{}");
         }
         return result;
       });
 
       runCorePostgresChecks();
-      expect(existsSync(join(cacheDir, sourceSha, "package.json"))).toBe(true);
-      expect(existsSync(join(cacheDir, sourceSha, "node_modules"))).toBe(true);
+      const cached = join(cacheDir, sourceSha);
+      expect(existsSync(join(cached, "package.json"))).toBe(true);
+      expect(existsSync(join(cached, "node_modules/pkg/index.js"))).toBe(true);
 
-      rmSync(join(cacheDir, sourceSha), { recursive: true, force: true });
+      rmSync(cached, { recursive: true, force: true });
       preparationFails = true;
       expect(() => runCorePostgresChecks()).toThrow("frozen dependency preparation failed");
-      expect(existsSync(join(cacheDir, sourceSha))).toBe(false);
+      expect(existsSync(cached)).toBe(false);
     } finally {
       rmSync(cacheDir, { recursive: true, force: true });
     }

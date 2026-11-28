@@ -239,7 +239,9 @@ run_preload_from_base() {
   pssh 'sudo -n systemctl stop octo-metadata-ssh-keys.timer octo-metadata-ssh-keys.service >/dev/null 2>&1 || true'
   pssh 'sudo -n systemctl start docker.service'
   desktop_docker_config "$REGISTRY" | pssh 'sudo -n install -D -m 0644 /dev/stdin /root/.docker/config.json'
-  if ! gcloud auth print-access-token | pssh "sudo -n sh -c 'set -eu; export OCTOGEE_REGISTRY_TOKEN=\"\$(cat)\"; docker pull --quiet $GATEWAY_IMAGE >/dev/null & p1=\$!; docker pull --quiet $EDGE_IMAGE >/dev/null & p2=\$!; wait \"\$p1\"; wait \"\$p2\"; docker image inspect $GATEWAY_IMAGE $EDGE_IMAGE >/dev/null; printf \"%s\\n\" $GATEWAY_IMAGE > /etc/octogee-gateway-image; printf \"%s\\n\" $EDGE_IMAGE > /etc/octogee-gateway-edge-image'"; then
+  local registry_token
+  registry_token="$(gcloud auth print-access-token)"
+  if ! pssh "sudo -n sh -c 'set -eu; export OCTOGEE_REGISTRY_TOKEN=\"\$(cat)\"; docker pull --quiet $GATEWAY_IMAGE >/dev/null & p1=\$!; docker pull --quiet $EDGE_IMAGE >/dev/null & p2=\$!; wait \"\$p1\"; wait \"\$p2\"; docker image inspect $GATEWAY_IMAGE $EDGE_IMAGE >/dev/null; printf \"%s\\n\" $GATEWAY_IMAGE > /etc/octogee-gateway-image; printf \"%s\\n\" $EDGE_IMAGE > /etc/octogee-gateway-edge-image'" <<< "$registry_token"; then
     echo "preload VM failed to pull gateway/edge images" >&2
     exit 1
   fi

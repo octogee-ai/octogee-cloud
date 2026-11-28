@@ -4,8 +4,8 @@ import { pathToFileURL } from "node:url";
 const matrix = JSON.parse(readFileSync(new URL("../../.github/check-packages.json", import.meta.url), "utf8"));
 const services = new Set(["gateway-supervisor", "gateway-edge", "llm-broker", "platform-api", "fleet-controller", "provisioning-service"]);
 const scopedExtras = new Map([
-  ["desktop", ["gateway-supervisor"]],
-  ["charts", []],
+  ["desktop", ["gateway-supervisor", "fleet-controller"]],
+  ["charts", ["gateway-edge"]],
   ["terraform", []],
   ["vm-bridge", []],
 ]);

@@ -122,20 +122,16 @@ jobs:
           INSTALLS: ${{ matrix.installs }}
           BUILDS: ${{ matrix.builds }}
         run: |
-          build_dirs=()
-          other_dirs=()
-          for directory in $INSTALLS; do
-            case " $BUILDS " in
-              *" $directory "*) build_dirs+=("$directory") ;;
-              *) other_dirs+=("$directory") ;;
-            esac
-          done
-          for directory in "${build_dirs[@]}"; do
-            npm ci --prefix "$directory" --no-audit --no-fund
-            npm run build --prefix "$directory"
-          done
-          if (( ${#other_dirs[@]} > 0 )); then
-            printf '%s\0' "${other_dirs[@]}" | xargs -0 -P 4 -I{} npm ci --prefix {} --no-audit --no-fund
+          if [[ -n "$BUILDS" ]]; then
+            for directory in $INSTALLS; do
+              npm ci --prefix "$directory" --no-audit --no-fund
+              case " $BUILDS " in
+                *" $directory "*) npm run build --prefix "$directory" ;;
+              esac
+            done
+          else
+            # shellcheck disable=SC2086
+            printf '%s\0' $INSTALLS | xargs -0 -P 4 -I{} npm ci --prefix {} --no-audit --no-fund
           fi
       - name: Typecheck and test
         env:
