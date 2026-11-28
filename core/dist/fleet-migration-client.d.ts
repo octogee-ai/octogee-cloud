@@ -1,4 +1,4 @@
-import { type ScheduleCheckRequestBody, type ScheduleCheckResult, type ScheduleRemoveRequestBody, type ScheduleRemoveResult, type ScheduleRestoreRequestBody, type ScheduleRestoreResult, type ScheduleSnapshotRequestBody, type ScheduleSnapshotResult, type ScheduleTransferRequestBody, type SchedulerMigrationRequestBody, type SchedulerMigrationResult, type FlushGatewayResponse, type HeldNativeSourceBinding, type HeldNativeSourceReconcileProof, type ImportResponse, type MigrationProgressRequestBody, type QuiesceResponse, type RestoreMigrationResponse, type UnmountResponse, type VerifyMigrationResponse } from "@octogee/shared/types/fleet-controller";
+import { type ScheduleCheckRequestBody, type ScheduleCheckResult, type ScheduleRemoveRequestBody, type ScheduleRemoveResult, type ScheduleRestoreRequestBody, type ScheduleRestoreResult, type ScheduleSnapshotRequestBody, type ScheduleSnapshotResult, type ScheduleTransferRequestBody, type SchedulerMigrationRequestBody, type SchedulerMigrationResult, type ExportPathsResponse, type FlushGatewayResponse, type HeldNativeSourceBinding, type HeldNativeSourceReconcileProof, type ImportResponse, type MigrationProgressRequestBody, type MigrationTransferMode, type QuiesceResponse, type RestoreMigrationResponse, type UnmountResponse, type VerifyMigrationResponse } from "@octogee/shared/types/fleet-controller";
 import type { FleetBrokerProjectCheckoutScope, FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import type { MigrationSyncMode } from "./fleet-migration.js";
 export interface MigrationClientTimeouts {
@@ -49,6 +49,11 @@ export interface MigrationClient {
         role?: "target";
         requireExactAcknowledgement?: boolean;
     }): Promise<void>;
+    listExportPaths(opts: GatewayAddress & {
+        migrationId: string;
+        slug: string;
+        mode: MigrationTransferMode;
+    }): Promise<ExportPathsResponse["sources"]>;
     quiesce(opts: {
         stopMattermost?: boolean;
         schedulerHandoff?: boolean;

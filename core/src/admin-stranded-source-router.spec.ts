@@ -73,6 +73,9 @@ interface Gateway {
 function harness(records: Records, gateway: Gateway = {}) {
   const resumeSourceIngress = vi.fn(gateway.resume ?? (async () => undefined));
   const restoreSourceSchedules = vi.fn(gateway.schedules ?? (async () => "none" as const));
+  const readSourceHome = vi.fn(async () => "present" as const);
+  const discardTargetCopy = vi.fn(async () => ({ wasMounted: false }));
+  const settleSchedulesWithoutHome = vi.fn(async () => "none" as const);
   const log = vi.fn();
   const store = createDocumentFixtureStore(records, { serializeTransactions: true, beforeTransaction: gateway.beforeTransaction });
   const app = express();
@@ -82,7 +85,7 @@ function harness(records: Records, gateway: Gateway = {}) {
     next();
   });
   addAdminStrandedSourceRoutes(app, {
-    store, journal: createAdminFleetMutationRunner(store), resumeSourceIngress, restoreSourceSchedules, log, now: () => 5_000,
+    store, journal: createAdminFleetMutationRunner(store), resumeSourceIngress, restoreSourceSchedules, readSourceHome, discardTargetCopy, settleSchedulesWithoutHome, log, now: () => 5_000,
   });
   app.use(respondToAdminFleetMutationError);
   app.use((error: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
@@ -100,7 +103,7 @@ describe("POST /users/:uid/restore-serving", () => {
 
     expect(res.body).toEqual({
       uid: UID, slug: SLUG, gatewayId: SOURCE, state: "serving", failedMoveId: OP, targetGatewayId: TARGET,
-      operationId: expect.stringMatching(/^audit-/), schedulesRestored: "none", sourceDraining: false,
+      operationId: expect.stringMatching(/^audit-/), schedulesRestored: "none", sourceDraining: false, sourceIngress: "resumed", endedPendingMove: false,
     });
     expect(Object.keys(res.body).filter((field) => field.endsWith("OperationId"))).toEqual([]);
     expect(h.resumeSourceIngress.mock.calls).toEqual([[{ operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
@@ -342,7 +345,10 @@ describe("the fleet routes", () => {
       listGatewayBuilds: async () => [],
       suspendAuthUser: async () => undefined,
       revokeConnectorGrantsForUser: async () => undefined,
-      ...(resumeSourceIngress ? { strandedSource: { resumeSourceIngress, restoreSourceSchedules } } : {}),
+      ...(resumeSourceIngress ? { strandedSource: {
+        resumeSourceIngress, restoreSourceSchedules, readSourceHome: async () => "present" as const,
+        discardTargetCopy: async () => ({ wasMounted: false }), settleSchedulesWithoutHome: restoreSourceSchedules,
+      } } : {}),
     });
     return app;
   }

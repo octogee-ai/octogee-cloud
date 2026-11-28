@@ -1,6 +1,6 @@
 import { FleetMutationRefusedError } from "./normal-fleet-mutation.js";
 import { PlacementPreconditionFailed } from "./placement-refusal.js";
-import { StrandedSourceResumeFailed, readStrandedSource, restoreStrandedSourceServing, strandedSourceRestoreOutcome, } from "./stranded-source-restore.js";
+import { StrandedSourceGatewayCallFailed, readStrandedSource, restoreStrandedSourceServing, strandedSourceRestoreOutcome, } from "./stranded-source-restore.js";
 const GATEWAY_ANSWERED_WITH_ERROR = 502;
 const GATEWAY_UNREACHABLE = 503;
 function refusalOf(error) {
@@ -15,6 +15,9 @@ export function addAdminStrandedSourceRoutes(router, deps) {
         store,
         resumeSourceIngress: deps.resumeSourceIngress,
         restoreSourceSchedules: deps.restoreSourceSchedules,
+        readSourceHome: deps.readSourceHome,
+        discardTargetCopy: deps.discardTargetCopy,
+        settleSchedulesWithoutHome: deps.settleSchedulesWithoutHome,
         log: deps.log,
         ...(clock ? { now: () => new Date(clock()) } : {}),
     };
@@ -25,7 +28,7 @@ export function addAdminStrandedSourceRoutes(router, deps) {
                 res.status(404).json({ error: "user not found", uid });
                 return;
             }
-            const source = await readStrandedSource(store, uid);
+            const source = await readStrandedSource(store, uid, clock ? clock() : Date.now());
             const { gatewayId, operationId: failedMoveId } = source;
             const restored = await journal({
                 req,
@@ -55,9 +58,9 @@ export function addAdminStrandedSourceRoutes(router, deps) {
                 res.status(409).json({ code: "precondition-failed", error: refusal.message, reasonCode: refusal.reasonCode, uid });
                 return;
             }
-            if (error instanceof StrandedSourceResumeFailed) {
+            if (error instanceof StrandedSourceGatewayCallFailed) {
                 res.status(error.gatewayAnswered ? GATEWAY_ANSWERED_WITH_ERROR : GATEWAY_UNREACHABLE).json({
-                    code: "source-resume-failed", error: error.message, uid, gatewayId: error.gatewayId, failedMoveId: error.operationId,
+                    code: error.code, error: error.message, uid, gatewayId: error.gatewayId, failedMoveId: error.operationId,
                 });
                 return;
             }

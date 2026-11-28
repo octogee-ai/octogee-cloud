@@ -4,7 +4,7 @@ import { FleetMutationRefusedError } from "./normal-fleet-mutation.js";
 import { PlacementPreconditionFailed } from "./placement-refusal.js";
 import type { PlatformStateStore } from "./platform-state/store.js";
 import {
-  StrandedSourceResumeFailed,
+  StrandedSourceGatewayCallFailed,
   readStrandedSource,
   restoreStrandedSourceServing,
   strandedSourceRestoreOutcome,
@@ -35,6 +35,9 @@ export function addAdminStrandedSourceRoutes(router: Router, deps: AdminStranded
     store,
     resumeSourceIngress: deps.resumeSourceIngress,
     restoreSourceSchedules: deps.restoreSourceSchedules,
+    readSourceHome: deps.readSourceHome,
+    discardTargetCopy: deps.discardTargetCopy,
+    settleSchedulesWithoutHome: deps.settleSchedulesWithoutHome,
     log: deps.log,
     ...(clock ? { now: () => new Date(clock()) } : {}),
   };
@@ -46,7 +49,7 @@ export function addAdminStrandedSourceRoutes(router: Router, deps: AdminStranded
         res.status(404).json({ error: "user not found", uid });
         return;
       }
-      const source = await readStrandedSource(store, uid);
+      const source = await readStrandedSource(store, uid, clock ? clock() : Date.now());
       const { gatewayId, operationId: failedMoveId } = source;
       const restored = await journal({
         req,
@@ -73,9 +76,9 @@ export function addAdminStrandedSourceRoutes(router: Router, deps: AdminStranded
         res.status(409).json({ code: "precondition-failed", error: refusal.message, reasonCode: refusal.reasonCode, uid });
         return;
       }
-      if (error instanceof StrandedSourceResumeFailed) {
+      if (error instanceof StrandedSourceGatewayCallFailed) {
         res.status(error.gatewayAnswered ? GATEWAY_ANSWERED_WITH_ERROR : GATEWAY_UNREACHABLE).json({
-          code: "source-resume-failed", error: error.message, uid, gatewayId: error.gatewayId, failedMoveId: error.operationId,
+          code: error.code, error: error.message, uid, gatewayId: error.gatewayId, failedMoveId: error.operationId,
         });
         return;
       }

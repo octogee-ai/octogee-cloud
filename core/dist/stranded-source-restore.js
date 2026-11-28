@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from "node:util";
 import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
+import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { readWorkspaceMigrationMarker } from "@octogee/shared/types/workspace-migration";
 import { MigrationRpcError } from "./fleet-migration-client.js";
-import { restoreScheduleTransfer } from "./fleet-migration-runner.js";
+import { restoreScheduleTransfer, scheduleRestoreRecord } from "./fleet-migration-runner.js";
 import { markAssignmentStateInTransaction } from "./fleet-state.js";
+import { OPERATION_AUDIT_RETENTION_MS } from "./operation-audit.js";
 import { PlacementPreconditionFailed } from "./placement-refusal.js";
 const MIGRATE_USER_KIND = "migrate-user";
 const SOURCE_HELD_STEP = "quiesce-source";
@@ -11,7 +13,11 @@ const TARGET_UNMOUNTED_STEP = "rollback:unmount-target";
 const INGRESS_RESUMED_STEP = "rollback:resume-ingress";
 const ROLLBACK_STEP_PREFIX = "rollback:";
 const STORE_HANDOFF_STEP = "final-sync-state";
-const FAILURES_BEFORE_STORE_HANDOFF = new Set([SOURCE_HELD_STEP, "flush-source"]);
+const SOURCE_FLUSHED_STEP = "flush-source";
+const FORWARD_RETRY_STEP = "keys-sync-state";
+const FAILURES_BEFORE_STORE_HANDOFF = new Set([SOURCE_HELD_STEP, SOURCE_FLUSHED_STEP]);
+const SOURCE_KEYS_PATH_PREFIX = "customer-keys/";
+const CLEAR = { clear: true };
 const NOT_STRANDED = "source-not-stranded";
 const IN_FLIGHT = "migration-in-flight";
 const NOT_PROVEN = "rollback-not-proven";
@@ -19,17 +25,26 @@ const STATE_CHANGED = "fleet-state-changed";
 const ACCOUNT_NOT_ACTIVE = "account-not-active";
 const SOURCE_RETIRED = "source-gateway-retired";
 const SOURCE_PAUSED = "source-gateway-paused";
-export class StrandedSourceResumeFailed extends Error {
+export class StrandedSourceGatewayCallFailed extends Error {
     gatewayId;
     operationId;
     gatewayAnswered;
+    code;
+    constructor(input) {
+        super(input.message, { cause: input.cause });
+        this.name = "StrandedSourceGatewayCallFailed";
+        this.gatewayId = input.gatewayId;
+        this.operationId = input.operationId;
+        this.code = input.code;
+        this.gatewayAnswered = input.cause instanceof MigrationRpcError;
+    }
+}
+export class StrandedSourceResumeFailed extends StrandedSourceGatewayCallFailed {
     constructor(source, cause) {
         const reason = cause instanceof Error ? cause.message : String(cause);
-        super(`source ingress on ${source.gatewayId} not resumed for ${source.slug}: ${reason}`, { cause });
+        super({ gatewayId: source.gatewayId, operationId: source.operationId, code: "source-resume-failed", cause,
+            message: `source ingress on ${source.gatewayId} not resumed for ${source.slug}: ${reason}` });
         this.name = "StrandedSourceResumeFailed";
-        this.gatewayId = source.gatewayId;
-        this.operationId = source.operationId;
-        this.gatewayAnswered = cause instanceof MigrationRpcError;
     }
 }
 function firstRefusal(checks) {
@@ -107,30 +122,111 @@ function movesUserOutOf(operation, stranded) {
         typeof input.toGatewayId === "string" && input.toGatewayId !== "" && input.toGatewayId !== stranded.gatewayId,
     ].every(Boolean);
 }
+const SHARED_FINAL_COPY = "shared-final-copy";
+function shapeOf(operation) {
+    return operation.schedulerHandoff?.forwardRecovery === undefined ? "rollback-left-source-closed" : SHARED_FINAL_COPY;
+}
 function ownerRefusal(operation, stranded) {
     const operationId = stranded.updatedByOperationId;
     if (operation === null)
         return [NOT_PROVEN, `operation ${operationId} that closed ${stranded.gatewayId} is not in the journal`];
+    const endablePending = shapeOf(operation) === SHARED_FINAL_COPY && operation.status === "pending" && operation.startedAt === null;
     return firstRefusal([
         [!movesUserOutOf(operation, stranded), NOT_STRANDED, `operation ${operationId} is not a user move of ${stranded.uid} out of ${stranded.gatewayId}`],
-        [operation.status === "pending" || operation.status === "running", IN_FLIGHT, `operation ${operationId} is ${operation.status}`],
-        [operation.status !== "failed", NOT_PROVEN, `operation ${operationId} is ${operation.status}, not failed`],
+        [(operation.status === "pending" && !endablePending) || operation.status === "running", IN_FLIGHT, `operation ${operationId} is ${operation.status}`],
+        [operation.status !== "failed" && !endablePending, NOT_PROVEN, `operation ${operationId} is ${operation.status}, not failed`],
     ]);
 }
-function forwardStateRefusal(operation, stranded) {
+function commonForwardStateChecks(operation, stranded) {
     const { id } = operation;
-    return firstRefusal([
+    return [
         [operation.cutoverCommittedAt !== undefined, NOT_PROVEN, `operation ${id} committed its cutover`],
         [operation.userMigrationV2 !== undefined, NOT_PROVEN, `operation ${id} holds forward migration state`],
-        [operation.schedulerHandoff?.forwardRecovery !== undefined, NOT_PROVEN, `operation ${id} holds a forward recovery checkpoint`],
         [operation.sourceTransferExecution !== undefined, NOT_PROVEN, `operation ${id} holds a source transfer`],
         [operation.cancellationRequestedAt !== undefined, NOT_PROVEN, `operation ${id} has a cancellation pending`],
         [moveInput(operation).recoverSourceOnly === true, NOT_PROVEN, `operation ${id} is a source-only recovery`],
         [stranded.sharedSurgeForwardRecovery !== undefined, NOT_PROVEN,
             `the assignment of ${stranded.uid} on ${stranded.gatewayId} carries a forward recovery marker`],
+    ];
+}
+function forwardStateRefusal(operation, stranded) {
+    const { id } = operation;
+    return firstRefusal([
+        ...commonForwardStateChecks(operation, stranded),
         [!Array.isArray(operation.steps) || !rollbackLeftSourceClosed(operation.steps), NOT_PROVEN,
             `the recorded steps of operation ${id} do not show its target unmounted and its source ingress left to resume`],
         [earlierAttempts(operation).some(leftRollbackUnfinished), NOT_PROVEN, `an earlier attempt of operation ${id} did not finish its rollback`],
+    ]);
+}
+function sourceFlushedCheckpointHolds(operation, stranded) {
+    const handoff = operation.schedulerHandoff;
+    const checkpoint = handoff?.forwardRecovery;
+    if (!handoff || !checkpoint)
+        return false;
+    return [
+        checkpoint.schemaVersion === 1, checkpoint.phase === "source-flushed", checkpoint.sourceEpoch === stranded.epoch,
+        checkpoint.sourceReconcile === undefined, checkpoint.offlineSourceRecovery === undefined, checkpoint.sharedTargetImportHold === undefined,
+        handoff.uid === stranded.uid, handoff.slug === stranded.slug, handoff.fromGatewayId === stranded.gatewayId,
+        handoff.toGatewayId === moveInput(operation).toGatewayId, handoff.stageAfterCutover === undefined, handoff.sourceRecovery === undefined,
+        operation.schedulerHandoffReleased !== true,
+    ].every(Boolean);
+}
+function recordedAttempts(operation) {
+    const history = operation.attemptHistory ?? [];
+    const last = history.at(-1);
+    const recordsCurrentClaim = last !== undefined && last.attempt === operation.attempts && last.startedAt === operation.startedAt;
+    const current = !recordsCurrentClaim && Array.isArray(operation.steps) && operation.steps.length > 0 ? [operation.steps] : [];
+    return [...history.map((attempt) => Array.isArray(attempt.steps) ? attempt.steps : undefined), ...current];
+}
+function failedFinalCopy(steps) {
+    const final = steps.at(-1), flushed = steps.at(-2), before = steps.slice(0, -1);
+    return [
+        final?.name === STORE_HANDOFF_STEP && final.status === "failed",
+        flushed?.name === SOURCE_FLUSHED_STEP && flushed.status === "done",
+        before.every((step) => step.status === "done" && !step.name.startsWith(ROLLBACK_STEP_PREFIX)),
+        steps.filter((step) => step.name === SOURCE_HELD_STEP).length === 1,
+        new Set(steps.map((step) => step.name)).size === steps.length,
+    ].every(Boolean);
+}
+function forwardRetryOnly(steps) {
+    return steps.length > 0 && steps.every((step) => step.name === FORWARD_RETRY_STEP && step.status === "failed");
+}
+function oneFailedFinalCopy(operation) {
+    const attempts = recordedAttempts(operation);
+    if (attempts.some((steps) => steps === undefined))
+        return false;
+    const recorded = attempts;
+    const handoffs = recorded.flatMap((steps, index) => steps.some((step) => step.name === STORE_HANDOFF_STEP) ? [index] : []);
+    if (handoffs.length !== 1)
+        return false;
+    const [handoff] = handoffs;
+    return failedFinalCopy(recorded[handoff]) &&
+        recorded.slice(handoff + 1).every(forwardRetryOnly) &&
+        recorded.slice(0, handoff).every((steps) => steps.every((step) => !step.name.startsWith(ROLLBACK_STEP_PREFIX) || step.status === "done"));
+}
+function sharedFinalCopyRefusal(operation, stranded) {
+    const { id } = operation;
+    return firstRefusal([
+        ...commonForwardStateChecks(operation, stranded),
+        [!sourceFlushedCheckpointHolds(operation, stranded), NOT_PROVEN,
+            `operation ${id} holds a forward recovery checkpoint that is not a flushed source at epoch ${stranded.epoch} on ${stranded.gatewayId}`],
+        [!oneFailedFinalCopy(operation), NOT_PROVEN,
+            `operation ${id} holds a forward recovery checkpoint, but its recorded attempts do not show one failed final copy after a completed flush`],
+    ]);
+}
+function sharedGatewaysRefusal(gateways, stranded, targetGatewayId, now) {
+    const heartbeat = gateways.targetRuntime?.heartbeat;
+    const observedAt = heartbeat?.lastHeartbeatAt;
+    const current = typeof observedAt === "number" && now - observedAt <= GATEWAY_UNREACHABLE_AFTER_MS;
+    const holds = (slugs) => (slugs ?? []).includes(stranded.slug);
+    return firstRefusal([
+        [gateways.source.gatewayClass !== "shared", NOT_PROVEN,
+            `gateway ${stranded.gatewayId} is not a shared gateway; only a move between shared gateways keeps its agent stores with one owner`],
+        [gateways.target?.gatewayClass !== "shared", NOT_PROVEN,
+            `gateway ${targetGatewayId} is not a shared gateway; only a move between shared gateways keeps its agent stores with one owner`],
+        [!current, NOT_PROVEN, `no current heartbeat from ${targetGatewayId} shows whether it mounts ${stranded.slug}`],
+        [current && (holds(heartbeat?.mountedCustomers) || holds(heartbeat?.migratingIn)), STATE_CHANGED,
+            `${targetGatewayId} reports ${stranded.slug} mounted`],
     ]);
 }
 function inFlightRefusal(active, stranded) {
@@ -153,7 +249,14 @@ function quiescingAssignment(uid, assignments) {
     }
     return stranded;
 }
-async function inspectStrandedSource(tx, uid) {
+async function readSharedGateways(tx, source, targetGatewayId) {
+    const [target, targetRuntime] = await Promise.all([
+        tx.gateways.roots.get(targetGatewayId),
+        tx.fleetRegistry.get(targetGatewayId),
+    ]);
+    return { source, target, targetRuntime };
+}
+async function inspectStrandedSource(tx, uid, now) {
     const [user, assignments] = await Promise.all([
         tx.users.records.get(uid),
         tx.gateways.assignments.listForUid(uid),
@@ -167,9 +270,18 @@ async function inspectStrandedSource(tx, uid) {
         tx.journal.operations.listByStatus(["pending", "running"]),
         tx.gateways.roots.get(stranded.gatewayId),
     ]);
-    const refusal = ownerRefusal(operation, stranded)
-        ?? forwardStateRefusal(operation, stranded)
+    const owned = ownerRefusal(operation, stranded);
+    if (owned !== null)
+        refuse(owned);
+    const move = operation;
+    const shape = shapeOf(move);
+    const targetGatewayId = moveInput(move).toGatewayId;
+    const shapeRefusal = shape === SHARED_FINAL_COPY ? sharedFinalCopyRefusal(move, stranded) : forwardStateRefusal(move, stranded);
+    const gateways = shapeRefusal === null && root !== null && gatewayRefusal(root, stranded) === null && shape === SHARED_FINAL_COPY
+        ? await readSharedGateways(tx, root, targetGatewayId) : null;
+    const refusal = shapeRefusal
         ?? gatewayRefusal(root, stranded)
+        ?? (gateways ? sharedGatewaysRefusal(gateways, stranded, targetGatewayId, now) : null)
         ?? userRefusal(user, stranded, assignments.filter((assignment) => assignment !== stranded))
         ?? inFlightRefusal(active.filter((candidate) => candidate.id !== operationId), stranded);
     if (refusal !== null)
@@ -182,25 +294,57 @@ async function inspectStrandedSource(tx, uid) {
             epoch: stranded.epoch,
             assignmentUpdatedAt: stranded.updatedAt,
             operationId,
-            targetGatewayId: moveInput(operation).toGatewayId,
+            targetGatewayId,
         },
         sourceDraining: root.desiredStatus === "draining",
-        failedStep: operation.steps.at(-3).name,
+        failedStep: shape === SHARED_FINAL_COPY ? STORE_HANDOFF_STEP : move.steps.at(-3).name,
+        shape,
+        movePending: move.status === "pending",
+        moveRevision: move.revision,
+        moveError: move.error,
     };
 }
-function inspect(store, uid) {
-    return store.transaction({ label: "stranded-source.read", readOnly: true }, (tx) => inspectStrandedSource(tx, uid));
+function inspect(store, uid, now) {
+    return store.transaction({ label: "stranded-source.read", readOnly: true }, (tx) => inspectStrandedSource(tx, uid, now));
 }
-export async function readStrandedSource(store, uid) {
-    return (await inspect(store, uid)).source;
+export async function readStrandedSource(store, uid, now) {
+    return (await inspect(store, uid, now)).source;
+}
+function clock(deps) {
+    return deps.now ? deps.now().getTime() : Date.now();
+}
+async function inspectUnchanged(tx, source, now, during) {
+    const current = await inspectStrandedSource(tx, source.uid, now);
+    if (!isDeepStrictEqual(current.source, source)) {
+        refuse([STATE_CHANGED, `the quiescing assignment of ${source.uid} on ${source.gatewayId} changed while ${during}`]);
+    }
+    return current;
+}
+async function endPendingMove(deps, source) {
+    const now = clock(deps);
+    await deps.store.transaction({ label: "stranded-source.end-pending-move" }, async (tx) => {
+        const current = await inspectUnchanged(tx, source, now, "the pending move was ended");
+        if (!current.movePending)
+            refuse([STATE_CHANGED, `operation ${source.operationId} is no longer the pending move this repair read`]);
+        await tx.journal.operations.patch(source.operationId, {
+            status: "failed",
+            completedAt: now,
+            expireAt: now + OPERATION_AUDIT_RETENTION_MS,
+            rolledBack: false,
+            error: `${current.moveError ?? "forward recovery pending"}; ended by restore-serving so ${source.gatewayId} serves ${source.slug} again`,
+            nextAttemptAt: CLEAR,
+            waitingOn: CLEAR,
+            queuedAt: CLEAR,
+        }, { revision: current.moveRevision, status: ["pending"], startedAt: null });
+    });
+    deps.log(`[stranded-source] ended pending operation ${source.operationId} for uid=${source.uid} slug=${source.slug} before reopening ${source.gatewayId}`);
 }
 async function markSourceServing(deps, source) {
-    const now = deps.now ? deps.now().getTime() : Date.now();
+    const now = clock(deps);
     return deps.store.transaction({ label: "stranded-source.restore-serving" }, async (tx) => {
-        const current = await inspectStrandedSource(tx, source.uid);
-        if (!isDeepStrictEqual(current.source, source)) {
-            refuse([STATE_CHANGED, `the quiescing assignment of ${source.uid} on ${source.gatewayId} changed while its ingress resumed`]);
-        }
+        const current = await inspectUnchanged(tx, source, now, "its ingress resumed");
+        if (current.movePending)
+            refuse([IN_FLIGHT, `operation ${source.operationId} is pending`]);
         await markAssignmentStateInTransaction(tx, {
             gatewayId: source.gatewayId,
             uid: source.uid,
@@ -216,7 +360,7 @@ async function markSourceServing(deps, source) {
 function errorText(error) {
     return error instanceof Error ? error.message : String(error);
 }
-async function restoreSchedules(deps, { source, failedStep }) {
+async function restoreSchedules(deps, { source, failedStep }, restore) {
     const { uid, slug, gatewayId, operationId } = source;
     const unrestored = (reason) => {
         deps.log(`[stranded-source] ❌ the schedules operation ${operationId} took off ${gatewayId} were not restored for uid=${uid} slug=${slug}: ${reason}; ` +
@@ -225,7 +369,7 @@ async function restoreSchedules(deps, { source, failedStep }) {
     };
     let restored;
     try {
-        restored = await deps.restoreSourceSchedules({ uid, operationId, gatewayId, slug });
+        restored = await restore({ uid, operationId, gatewayId, slug });
     }
     catch (error) {
         return unrestored(errorText(error));
@@ -239,13 +383,8 @@ async function restoreSchedules(deps, { source, failedStep }) {
     }
     return restored;
 }
-export async function restoreStrandedSourceServing(deps, expected) {
-    const { uid, slug, gatewayId, operationId, targetGatewayId } = expected;
-    const inspected = await inspect(deps.store, uid);
-    const { source } = inspected;
-    if (!isDeepStrictEqual(source, expected)) {
-        refuse([STATE_CHANGED, `the quiescing assignment of ${uid} is no longer the one on ${gatewayId} left by operation ${operationId}`]);
-    }
+async function resumeSourceIngress(deps, source) {
+    const { uid, slug, gatewayId, operationId } = source;
     try {
         await deps.resumeSourceIngress({ operationId, gatewayId, slug });
     }
@@ -254,7 +393,67 @@ export async function restoreStrandedSourceServing(deps, expected) {
         deps.log(`[stranded-source] ❌ ${failure.message}; uid=${uid} stays quiescing under operation ${operationId}`);
         throw failure;
     }
-    const schedulesRestored = await restoreSchedules(deps, inspected);
+}
+async function discardTargetCopy(deps, source) {
+    const { uid, slug, operationId, targetGatewayId } = source;
+    let discarded;
+    try {
+        discarded = await deps.discardTargetCopy({ operationId, gatewayId: targetGatewayId, slug });
+    }
+    catch (cause) {
+        const failure = new StrandedSourceGatewayCallFailed({
+            gatewayId: targetGatewayId, operationId, code: "target-discard-failed", cause,
+            message: `the copy of ${slug} that operation ${operationId} staged on ${targetGatewayId} was not discarded: ${errorText(cause)}`,
+        });
+        deps.log(`[stranded-source] ❌ ${failure.message}; uid=${uid} stays quiescing under operation ${operationId}`);
+        throw failure;
+    }
+    if (discarded.wasMounted) {
+        deps.log(`[stranded-source] ⚠ ${targetGatewayId} still had ${slug} mounted under operation ${operationId}; the unmount removed it before the source reopens`);
+    }
+}
+async function readSourceHome(deps, source) {
+    const { uid, slug, gatewayId, operationId } = source;
+    try {
+        return await deps.readSourceHome({ operationId, gatewayId, slug });
+    }
+    catch (cause) {
+        const failure = new StrandedSourceResumeFailed(source, cause);
+        deps.log(`[stranded-source] ❌ ${failure.message}; its home could not be read; uid=${uid} stays quiescing under operation ${operationId}`);
+        throw failure;
+    }
+}
+async function reopenAfterFinalCopy(deps, inspected) {
+    const { source } = inspected;
+    const { uid, slug, gatewayId, operationId } = source;
+    const home = await readSourceHome(deps, source);
+    if (home === "partial") {
+        refuse([STATE_CHANGED, `${gatewayId} holds part of the home of ${slug} without the rest; it can neither resume nor mount it from durable state`]);
+    }
+    if (inspected.movePending)
+        await endPendingMove(deps, source);
+    await discardTargetCopy(deps, source);
+    if (home === "absent") {
+        deps.log(`[stranded-source] ${gatewayId} holds no home for uid=${uid} slug=${slug} after operation ${operationId}; ` +
+            `no ingress to resume, the gateway mounts the user from durable state once it serves again`);
+        return "remounts-from-durable-state";
+    }
+    await resumeSourceIngress(deps, source);
+    return "resumed";
+}
+export async function restoreStrandedSourceServing(deps, expected) {
+    const { uid, slug, gatewayId, operationId, targetGatewayId } = expected;
+    const inspected = await inspect(deps.store, uid, clock(deps));
+    const { source } = inspected;
+    if (!isDeepStrictEqual(source, expected)) {
+        refuse([STATE_CHANGED, `the quiescing assignment of ${uid} is no longer the one on ${gatewayId} left by operation ${operationId}`]);
+    }
+    let sourceIngress = "resumed";
+    if (inspected.shape === SHARED_FINAL_COPY)
+        sourceIngress = await reopenAfterFinalCopy(deps, inspected);
+    else
+        await resumeSourceIngress(deps, source);
+    const schedulesRestored = await restoreSchedules(deps, inspected, sourceIngress === "resumed" ? deps.restoreSourceSchedules : deps.settleSchedulesWithoutHome);
     let sourceDraining;
     try {
         ({ sourceDraining } = await markSourceServing(deps, source));
@@ -268,7 +467,10 @@ export async function restoreStrandedSourceServing(deps, expected) {
         deps.log(`[stranded-source] ⚠ uid=${uid} slug=${slug} serves again on ${gatewayId}, which is draining; ` +
             `operation ${operationId} stays failed and is not re-armed, so the user needs an operator move off ${gatewayId}`);
     }
-    return { uid, slug, gatewayId, operationId, targetGatewayId, state: "serving", schedulesRestored, sourceDraining };
+    return {
+        uid, slug, gatewayId, operationId, targetGatewayId, state: "serving", schedulesRestored, sourceDraining,
+        sourceIngress, endedPendingMove: inspected.movePending,
+    };
 }
 export function strandedSourceRestoreOutcome(restored) {
     const { slug, gatewayId, schedulesRestored, sourceDraining } = restored;
@@ -284,7 +486,9 @@ export function strandedSourceRestoreOutcome(restored) {
         partialOutcome: { summary: `${slug} serves again on ${gatewayId}; ${left.join("; ")}`, details: { schedulesRestored, sourceDraining } },
     };
 }
+const TARGET_IMPORT_MODES = ["keys", "pre", "final"];
 export function strandedSourceGatewayCalls(deps) {
+    const now = deps.now ?? Date.now;
     return {
         resumeSourceIngress: async ({ operationId, gatewayId, slug }) => {
             const client = await deps.clientFor(gatewayId);
@@ -305,6 +509,41 @@ export function strandedSourceGatewayCalls(deps) {
                 recordScheduleRestore: (id, restore) => deps.store.users.scheduleTransfers.patch(uid, id, restore),
             }, { migrationId, slug, gatewayId, doc: transfer });
             return failures.length === 0;
+        },
+        readSourceHome: async ({ operationId, gatewayId, slug }) => {
+            const client = await deps.clientFor(gatewayId);
+            const migrationId = deps.migrationIdFor(operationId);
+            const [keys, rest] = await Promise.all([
+                client.listExportPaths({ migrationId, gatewayId, slug, mode: "keys" }),
+                client.listExportPaths({ migrationId, gatewayId, slug, mode: "pre" }),
+            ]);
+            const holdsKey = keys.some((source) => source.path === `${SOURCE_KEYS_PATH_PREFIX}${slug}`);
+            if (holdsKey && rest.length > 0)
+                return "present";
+            return !holdsKey && rest.length === 0 ? "absent" : "partial";
+        },
+        discardTargetCopy: async ({ operationId, gatewayId, slug }) => {
+            const client = await deps.clientFor(gatewayId);
+            const migrationId = deps.migrationIdFor(operationId);
+            for (const mode of TARGET_IMPORT_MODES)
+                await client.abortImport({ migrationId, gatewayId, slug, mode });
+            const { unmounted } = await client.unmount({ migrationId, gatewayId, slug });
+            return { wasMounted: unmounted };
+        },
+        settleSchedulesWithoutHome: async ({ uid, operationId, gatewayId, slug }) => {
+            const migrationId = deps.migrationIdFor(operationId);
+            const transfer = await deps.store.users.scheduleTransfers.get(uid, migrationId);
+            if (transfer === null)
+                return "none";
+            if (transfer.restoredTo !== undefined)
+                return true;
+            if (transfer.records.length > 0) {
+                deps.log(`[stranded-source] ❌ ${transfer.records.length} schedules of ${slug} held by ${migrationId} stay unrestored: ` +
+                    `${gatewayId} holds no home for the user to restore them into`);
+                return false;
+            }
+            await deps.store.users.scheduleTransfers.patch(uid, migrationId, scheduleRestoreRecord(gatewayId, now(), [], true));
+            return true;
         },
     };
 }

@@ -92,7 +92,12 @@ function harness(records: Records, gatewayDown = true) {
     transactions.push(label);
     gateway.beforeTransaction?.(label);
   } });
-  const retry = createStrandedSourceRetry({ store, resumeSourceIngress, restoreSourceSchedules, log: (line) => logs.push(line), now: () => clock.now });
+  const readSourceHome = vi.fn(async () => "present" as const);
+  const discardTargetCopy = vi.fn(async () => ({ wasMounted: false }));
+  const settleSchedulesWithoutHome = vi.fn(async () => "none" as const);
+  const retry = createStrandedSourceRetry({
+    store, resumeSourceIngress, restoreSourceSchedules, readSourceHome, discardTargetCopy, settleSchedulesWithoutHome, log: (line) => logs.push(line), now: () => clock.now,
+  });
   const tick = () => runStuckOpReaperTick({ store, log: (line) => logs.push(line), now: () => clock.now, stalenessMs: 15 * MINUTE, restoreStrandedSources: retry.start });
   const pass = async () => {
     await tick();

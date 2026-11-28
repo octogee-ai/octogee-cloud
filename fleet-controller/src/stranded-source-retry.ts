@@ -66,6 +66,9 @@ export function createStrandedSourceRetry(deps: StrandedSourceRetryDeps): Strand
     store: deps.store,
     resumeSourceIngress: deps.resumeSourceIngress,
     restoreSourceSchedules: deps.restoreSourceSchedules,
+    readSourceHome: deps.readSourceHome,
+    discardTargetCopy: deps.discardTargetCopy,
+    settleSchedulesWithoutHome: deps.settleSchedulesWithoutHome,
     log: deps.log,
     now: () => new Date(deps.now()),
   };
@@ -107,7 +110,7 @@ export function createStrandedSourceRetry(deps: StrandedSourceRetryDeps): Strand
   const stranded = async (operation: Stored<OperationRecord>): Promise<StrandedSource | null> => {
     let source: StrandedSource;
     try {
-      source = await readStrandedSource(deps.store, operation.input.uid as string);
+      source = await readStrandedSource(deps.store, operation.input.uid as string, deps.now());
     } catch (error) {
       const refusal = refusalOf(error);
       if (refusal === null) throw error;
