@@ -25,7 +25,18 @@ const root = (gatewayId: string, gatewayClass: "shared" | "isolated") => ({
     : { ownerUid: null, builderSlug: null }),
 });
 
-async function sourceMoving(target: { gatewayId: string; gatewayClass: "shared" | "isolated" }, { quiesced = false } = {}) {
+async function sourceMoving(
+  target: { gatewayId: string; gatewayClass: "shared" | "isolated" },
+  {
+    quiesced = false,
+    callerGatewayId = SOURCE,
+    operationPatch = {},
+  }: {
+    quiesced?: boolean;
+    callerGatewayId?: string;
+    operationPatch?: Record<string, unknown>;
+  } = {},
+) {
   const store = createDocumentFixtureStore({
     [`gateways/${SOURCE}`]: root(SOURCE, "shared"),
     [`gateways/${target.gatewayId}`]: root(target.gatewayId, target.gatewayClass),
@@ -40,6 +51,7 @@ async function sourceMoving(target: { gatewayId: string; gatewayClass: "shared" 
     id: OPERATION, kind: "migrate-user", status: "running", origin: "automatic", createdBy: "glm-controller-placement-policy",
     createdAt: NOW - 100, startedAt: NOW - 40, completedAt: null, steps: [],
     input: { fromGatewayId: SOURCE, toGatewayId: target.gatewayId, uid: UID, userSlug: "alice", source: "continuous-placement-policy" },
+    ...operationPatch,
   });
   for (const anchor of [COACH, SHELVED]) {
     await store.users.agentStores.put(UID, { kind: "agent", ...anchor, gatewayId: SOURCE, generation: null, assignmentEpoch: 3, recordedAt: NOW });
@@ -47,12 +59,16 @@ async function sourceMoving(target: { gatewayId: string; gatewayClass: "shared" 
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    req.boundTenant = { kind: "gateway", gatewayId: SOURCE, podName: POD_NAME, podUid: POD_UID };
+    req.boundTenant = { kind: "gateway", gatewayId: callerGatewayId, podName: POD_NAME, podUid: POD_UID };
     next();
   });
   app.use("/internal/fleet", createFleetBrokerRoutes({ store, now: () => NOW }));
-  return (body: Record<string, unknown>) => request(app).post("/internal/fleet/agent-anchors/read")
-    .send({ gatewayId: SOURCE, revisionId: SOURCE, slug: "alice", ...body });
+  const post = (endpoint: "read" | "report", body: Record<string, unknown>) =>
+    request(app).post(`/internal/fleet/agent-anchors/${endpoint}`)
+      .send({ gatewayId: callerGatewayId, revisionId: callerGatewayId, slug: "alice", ...body });
+  return Object.assign((body: Record<string, unknown>) => post("read", body), {
+    report: (body: Record<string, unknown>) => post("report", body),
+  });
 }
 
 describe.each([
@@ -77,5 +93,77 @@ describe.each([
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(response.body.anchors).toEqual([COACH, SHELVED]);
     expect(response.body.assignment).toEqual({ uid: UID, epoch: 3, state: "serving" });
+  });
+});
+
+describe("a stranded shared source resuming after a failed non-cutover move", () => {
+  const target = { gatewayId: "shared-target", gatewayClass: "shared" as const };
+
+  it("reads its own anchors while quiescing when the move failed without rolling back", async () => {
+    const read = await sourceMoving(target, {
+      quiesced: true,
+      operationPatch: { status: "failed", rolledBack: false, completedAt: NOW - 10 },
+    });
+    const withMigration = await read({ uid: UID, migrationId: MIGRATION });
+    expect(withMigration.status, JSON.stringify(withMigration.body)).toBe(200);
+    expect(withMigration.body.anchors).toEqual([COACH, SHELVED]);
+    expect(withMigration.body.migration).toEqual({
+      migrationId: MIGRATION,
+      claimStartedAt: NOW - 40,
+      sourceGatewayId: SOURCE,
+      sourceEpoch: 3,
+    });
+    const assigned = await read({ uid: UID });
+    expect(assigned.status, JSON.stringify(assigned.body)).toBe(200);
+    expect(assigned.body.anchors).toEqual([COACH, SHELVED]);
+    const reported = await read.report({
+      uid: UID,
+      assignmentEpoch: 3,
+      assignmentState: "quiescing",
+      anchors: [COACH],
+      configuredAgentIds: [COACH.agentId],
+      migration: withMigration.body.migration,
+    });
+    expect(reported.status, JSON.stringify(reported.body)).toBe(204);
+  });
+
+  it("derives claimStartedAt when restore-serving ended a pending move with startedAt null", async () => {
+    const read = await sourceMoving(target, {
+      quiesced: true,
+      operationPatch: {
+        status: "failed",
+        startedAt: null,
+        firstStartedAt: NOW - 60,
+        completedAt: NOW - 10,
+        rolledBack: false,
+        attemptHistory: [{ attempt: 1, startedAt: NOW - 50, completedAt: NOW - 20, steps: [] }],
+      },
+    });
+    const response = await read({ uid: UID, migrationId: MIGRATION });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(response.body.migration.claimStartedAt).toBe(NOW - 50);
+  });
+
+  it("still refuses the target gateway when the move has failed", async () => {
+    const read = await sourceMoving(target, {
+      quiesced: true,
+      callerGatewayId: target.gatewayId,
+      operationPatch: { status: "failed", rolledBack: false, completedAt: NOW - 10 },
+    });
+    const response = await read({ uid: UID, migrationId: MIGRATION });
+    expect(response.status).toBe(403);
+  });
+
+  it.each([
+    ["rolled back", { status: "failed", rolledBack: true, completedAt: NOW - 10 }],
+    ["failed without rolledBack=false", { status: "failed", completedAt: NOW - 10 }],
+    ["failed with handoff released", { status: "failed", rolledBack: false, schedulerHandoffReleased: true, completedAt: NOW - 10 }],
+    ["failed with no claim startedAt", { status: "failed", rolledBack: false, startedAt: null, completedAt: NOW - 10 }],
+    ["committed cutover", { status: "failed", rolledBack: false, cutoverCommittedAt: NOW - 15, completedAt: NOW - 10 }],
+    ["pending", { status: "pending", startedAt: null }],
+  ])("still refuses the source gateway when the move %s", async (_label, operationPatch) => {
+    const read = await sourceMoving(target, { quiesced: true, operationPatch });
+    const response = await read({ uid: UID, migrationId: MIGRATION });
+    expect(response.status).toBe(403);
   });
 });

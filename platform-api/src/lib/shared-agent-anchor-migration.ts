@@ -32,8 +32,8 @@ async function sharedCrossGatewayAgentAnchorScope(tx: PlatformStateRepositories,
   const operationId = migrationId.slice(4);
   const operation: StoredFields = (await tx.journal.operations.get(operationId)) ?? {};
   const input = operation.input ?? {};
-  if (!migrationOperationCurrent(operation, input, gatewayId, operationId) ||
-      heldNativeReturnBlocksDestination({ input, schedulerHandoff: operation.schedulerHandoff }, gatewayId)) return null;
+  const claimStartedAt = activeMigrationClaimStartedAt(operation, input, gatewayId, operationId);
+  if (claimStartedAt === null) return null;
   const sourceGatewayId: string = input.fromGatewayId, targetGatewayId: string = input.toGatewayId, uid: string = input.uid;
   const sourceRequest = gatewayId === sourceGatewayId;
   if (await nativeCrossGatewayTargetExcluded(tx, uid, gatewayId, sourceRequest)) return null;
@@ -51,7 +51,7 @@ async function sharedCrossGatewayAgentAnchorScope(tx: PlatformStateRepositories,
     operationId, operation, input, user, sourceEpoch: assignment.epoch, targetRoot: gateway, target });
   if (!migrationCustodyCurrent({ sourceRequest, sourceRoot, target, operationId, operation, input, slug, assigned: assignment, sourceTargetCurrent,
     isolatedTargetAdmitted, targetAssigned: targetAssignment !== null, user, migrationId, sourceGatewayId, targetGatewayId })) return null;
-  const migration: FleetBrokerAgentAnchorMigration = { migrationId, claimStartedAt: operation.startedAt, sourceGatewayId, sourceEpoch: assignment.epoch };
+  const migration: FleetBrokerAgentAnchorMigration = { migrationId, claimStartedAt, sourceGatewayId, sourceEpoch: assignment.epoch };
   if (!migrationAuthorityMatches(migration, expected)) return null;
   return {
     gatewayId, uid, slug, assignmentEpoch: assignment.epoch, assignmentState: "quiescing" as const, migration,
@@ -180,11 +180,32 @@ function sharedSurgeUserCurrent(user: Stored<PlatformUserRecord> | null, { gatew
     Number.isSafeInteger(marker?.startedAt), (marker?.startedAt ?? 0) > 0].every(Boolean);
 }
 
+function isStrandedSourceResume(operation: StoredFields, input: StoredFields, gatewayId: string): boolean {
+  return gatewayId === input.fromGatewayId &&
+    operation.status === "failed" &&
+    operation.rolledBack === false &&
+    operation.schedulerHandoffReleased !== true;
+}
+
+function migrationClaimStartedAt(operation: StoredFields, input: StoredFields, gatewayId: string): number | null {
+  if (Number.isSafeInteger(operation.startedAt) && operation.startedAt > 0) return operation.startedAt;
+  if (!isStrandedSourceResume(operation, input, gatewayId)) return null;
+  const lastAttemptStartedAt = Array.isArray(operation.attemptHistory) ? operation.attemptHistory.at(-1)?.startedAt : undefined;
+  return Number.isSafeInteger(lastAttemptStartedAt) && lastAttemptStartedAt > 0 ? lastAttemptStartedAt : null;
+}
+
+function activeMigrationClaimStartedAt(operation: StoredFields, input: StoredFields, gatewayId: string, operationId: string): number | null {
+  if (!migrationOperationCurrent(operation, input, gatewayId, operationId) ||
+      heldNativeReturnBlocksDestination({ input, schedulerHandoff: operation.schedulerHandoff }, gatewayId)) return null;
+  return migrationClaimStartedAt(operation, input, gatewayId);
+}
+
 function migrationOperationCurrent(operation: StoredFields, input: StoredFields, gatewayId: string, operationId: string): boolean {
+  const statusAllowed = operation.status === "running" || isStrandedSourceResume(operation, input, gatewayId);
   return [
-    operation.kind === "migrate-user", operation.status === "running",
+    operation.kind === "migrate-user", statusAllowed,
     operation.cancellationRequestedAt === undefined || migrationCancellationDeferred(operation, operationId),
-    operation.cutoverCommittedAt === undefined, Number.isSafeInteger(operation.startedAt), operation.startedAt > 0,
+    operation.cutoverCommittedAt === undefined,
     validDocumentId(input.uid), validDocumentId(input.fromGatewayId), validDocumentId(input.toGatewayId),
     input.fromGatewayId !== input.toGatewayId, gatewayId === input.toGatewayId || gatewayId === input.fromGatewayId,
   ].every(Boolean);
