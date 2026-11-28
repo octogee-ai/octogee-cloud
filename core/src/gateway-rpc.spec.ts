@@ -2450,8 +2450,11 @@ describe("initial agent automation", () => {
     expect(cronRequest.mock.calls).toEqual([["cron.scratch.set", { id: "monitor", content: "", expectedRevision: 0 }]]);
   });
 
-  it("leaves the scratch of an existing job that already has scratch history", async () => {
-    const cronAdd = vi.fn(async (_job: CronAddSpec) => ({ id: "monitor", created: false }));
+  it.each([
+    { name: "an existing job", added: { id: "monitor", created: false } },
+    { name: "a job from a scheduler that does not report creation", added: { id: "monitor" } },
+  ])("leaves the scratch of $name that already has scratch history", async ({ added }) => {
+    const cronAdd = vi.fn(async (_job: CronAddSpec) => added);
     const cronRequest = scratchRequest({ ok: false, reason: "revision-conflict", currentRevision: 3 });
     await expect(provisionDefaultAgentAutomation({ cronAdd, cronRequest }, { slug: "test", coachChannelId: "c".repeat(26) }))
       .resolves.toMatchObject({ id: "monitor" });

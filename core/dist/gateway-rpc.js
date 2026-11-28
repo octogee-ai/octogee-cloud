@@ -973,7 +973,7 @@ export async function provisionDefaultAgentAutomation(rpc, user) {
     const result = written && typeof written === "object" ? written : null;
     if (result?.ok === true)
         return job;
-    if (job.created === false && result?.ok === false && result.reason === "revision-conflict")
+    if (job.created !== true && result?.ok === false && result.reason === "revision-conflict")
         return job;
     throw new OpenclawWireError(INVALID_RESPONSE, `cron.scratch.set did not seed an empty scratch for ${job.id}`);
 }

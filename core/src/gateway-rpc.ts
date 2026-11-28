@@ -1496,7 +1496,7 @@ export async function provisionDefaultAgentAutomation(
   const written = await rpc.cronRequest("cron.scratch.set", { id: job.id, content: "", expectedRevision: 0 });
   const result = written && typeof written === "object" ? written as { ok?: unknown; reason?: unknown } : null;
   if (result?.ok === true) return job;
-  if (job.created === false && result?.ok === false && result.reason === "revision-conflict") return job;
+  if (job.created !== true && result?.ok === false && result.reason === "revision-conflict") return job;
   throw new OpenclawWireError(INVALID_RESPONSE, `cron.scratch.set did not seed an empty scratch for ${job.id}`);
 }
 
