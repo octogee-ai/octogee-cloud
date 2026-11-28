@@ -456,6 +456,7 @@ function jsonErrorHandler(log: (msg: string) => void) {
 
 export function createHttpServer(deps: HttpServerDeps): Express {
   const app = express();
+  app.set("trust proxy", 2);
   app.use(corsMiddleware);
   app.use(express.json());
 
