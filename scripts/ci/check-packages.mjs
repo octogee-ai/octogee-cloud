@@ -3,6 +3,12 @@ import { pathToFileURL } from "node:url";
 
 const matrix = JSON.parse(readFileSync(new URL("../../.github/check-packages.json", import.meta.url), "utf8"));
 const services = new Set(["gateway-supervisor", "gateway-edge", "llm-broker", "platform-api", "fleet-controller", "provisioning-service"]);
+const scopedExtras = new Map([
+  ["desktop", ["gateway-supervisor"]],
+  ["charts", []],
+  ["terraform", []],
+  ["vm-bridge", []],
+]);
 const repositoryChecks = new Set(["scripts", "tests", "release-artifacts"]);
 const documentation = /^(?:docs\/.*\.md|(?:README|AGENTS|CONTRIBUTING|SHIP|SECURITY|CODE_OF_CONDUCT)\.md)$/;
 
@@ -12,8 +18,14 @@ export function checkPackages(paths, full = false) {
   for (const path of paths) {
     if (documentation.test(path)) continue;
     const component = path.split("/")[0];
-    if (!services.has(component) || /(?:^|\/)package(?:-lock)?\.json$/.test(path)) return matrix;
-    changed.add(component);
+    if (/(?:^|\/)package(?:-lock)?\.json$/.test(path)) return matrix;
+    if (services.has(component)) {
+      changed.add(component);
+      continue;
+    }
+    const extra = scopedExtras.get(component);
+    if (!extra) return matrix;
+    for (const target of extra) changed.add(target);
   }
   return {
     include: matrix.include.filter(job => repositoryChecks.has(job.name)

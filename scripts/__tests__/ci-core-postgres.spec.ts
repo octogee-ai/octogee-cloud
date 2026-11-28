@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -120,5 +121,53 @@ describe("required core PostgreSQL CI", () => {
     expect(calls.some(call => call.command === "git" && call.args.includes("restore"))).toBe(false);
     expect(calls.at(-1)?.args).toContain("stop");
     expect(existsSync(directory)).toBe(false);
+  });
+
+  it("reuses a cached pinned OpenClaw checkout when OCTOGEE_CI_NATIVE_CACHE_DIR already holds it", () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "oc-native-cache-"));
+    try {
+      const { sourceSha } = JSON.parse(readFileSync(new URL("../../gateway/openclaw-tarball/current.json", import.meta.url), "utf8"));
+      const cached = join(cacheDir, sourceSha);
+      mkdirSync(join(cached, "node_modules"), { recursive: true });
+      writeFileSync(join(cached, "package.json"), "{}");
+      vi.stubEnv("OCTOGEE_CI_NATIVE_CACHE_DIR", cacheDir);
+
+      runCorePostgresChecks();
+
+      expect(calls.some(call => call.command === "git" && call.args.includes("fetch"))).toBe(false);
+      expect(calls.some(call => call.command === "corepack")).toBe(false);
+      const qualifier = calls.find(call => call.args.some(arg => arg.endsWith("qualify-agent-store-routines.mjs")));
+      expect(qualifier?.args[1]).toBe(cached);
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it("populates OCTOGEE_CI_NATIVE_CACHE_DIR after a cache miss and skips caching on preparation failure", () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "oc-native-cache-miss-"));
+    try {
+      const { sourceSha } = JSON.parse(readFileSync(new URL("../../gateway/openclaw-tarball/current.json", import.meta.url), "utf8"));
+      vi.stubEnv("OCTOGEE_CI_NATIVE_CACHE_DIR", cacheDir);
+      const baseImpl = exec.getMockImplementation()!;
+      exec.mockImplementation((command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv }) => {
+        const result = baseImpl(command, args, options);
+        if (command === "corepack" && options.cwd) {
+          mkdirSync(join(options.cwd, "node_modules"), { recursive: true });
+          writeFileSync(join(options.cwd, "package.json"), "{}");
+        }
+        return result;
+      });
+
+      runCorePostgresChecks();
+      expect(existsSync(join(cacheDir, sourceSha, "package.json"))).toBe(true);
+      expect(existsSync(join(cacheDir, sourceSha, "node_modules"))).toBe(true);
+
+      rmSync(join(cacheDir, sourceSha), { recursive: true, force: true });
+      preparationFails = true;
+      expect(() => runCorePostgresChecks()).toThrow("frozen dependency preparation failed");
+      expect(existsSync(join(cacheDir, sourceSha))).toBe(false);
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
   });
 });

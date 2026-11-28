@@ -31,6 +31,13 @@ describe("package checks selected before runner allocation", () => {
     expect(names(["templates/shared/AGENTS.md"])).toEqual(names([], true));
   });
 
+  it("scopes desktop, charts, terraform, and vm-bridge changes without running core or unrelated services", () => {
+    expect(names(["desktop/image/build.sh"])).toEqual(["scripts", "gateway-supervisor", "tests", "release-artifacts"]);
+    expect(names(["charts/octogee/values.yaml"])).toEqual(always);
+    expect(names(["terraform/modules/gke/main.tf"])).toEqual(always);
+    expect(names(["vm-bridge/Dockerfile"])).toEqual(always);
+  });
+
   it.each([
     [], ["new-component/index.ts"], ["core/src/platform-state.ts"], ["shared/types/user.ts"],
     ["core-testing/src/index.ts"], ["scripts/ops/sync-local-file-deps.mjs"],
