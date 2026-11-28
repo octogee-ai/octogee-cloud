@@ -24,13 +24,14 @@ Adopt OpenClaw's canonical schemas and migration owners rather than maintaining
 an Octogee schema fork. Keep these decisions and consumer adaptations in the
 canonical recut, not a parallel runtime update path.
 
-1. Fetch upstream in a clean OpenClaw checkout (`origin`: `openclaw/openclaw`,
-   `ceckert`: the fork). For a tag, record the annotated tag object and peeled
-   commit. For main, inspect the jobs of the most recent successful **full** CI
-   run, not just a green fast/security-only push run. Record its exact head SHA,
-   run URL and skipped jobs. A newer tip is not automatically a better candidate.
-   An operator may instead select a newer main for independent qualification;
-   record that exception and its CI limitations explicitly.
+1. Start from current Octogee main in an isolated worktree. Fetch upstream
+   OpenClaw (`origin` is `openclaw/openclaw` and `ceckert` is the overlay fork).
+   Use separate OpenClaw worktrees for the native baseline and the overlay.
+   For a tag, record the annotated tag object and peeled commit. For a main
+   refresh, record the selected tip's exact SHA, CI run URL and job coverage.
+   Check the most recent successful full CI run for context. When the operator
+   selects latest main and the exact tip ran only fast checks, independently
+   qualify the frozen tip and record the missing lanes.
 2. Lock that full SHA before starting. Rebase only the justified overlay onto it,
    checking each changed boundary. Do not chase a moving tip during the build. Drop
    adopted behavior, unused capabilities and optimizations that change upstream
@@ -75,8 +76,10 @@ cat dist/build-info.json
 ```
 
 Record incomplete or inherited failing checks precisely; never describe a
-partial run as aggregate `pnpm check` success. Keep single-purpose patches
-and concise evidence in the PR, not historical benchmark diaries here.
+partial run as aggregate `pnpm check` success. Install `rg` on the Linux
+qualification worker for the native SQLite worker check. If full-tree lint
+fails, compare failures on the clean native and overlay trees and record
+the remaining gaps. Keep single-purpose patches and concise evidence in the PR.
 
 ## Package and publish
 
@@ -160,10 +163,10 @@ gcloud storage cp --if-generation-match=0 "$MATTERMOST_TGZ" \
 Never overwrite an object or use retired `*-main.tgz` names. If an object
 already exists, verify its complete hash before reuse; an eight-character
 name is not proof. Read back published generations and hashes. Set
-`upstreamRef`, `sourceSha`, `openclawObject` and `mattermostObject` in
-`current.json`. Push the
-exact overlay branch; use `--force-with-lease` only when rewriting a previously
-published branch.
+the source SHA, object names, full hashes and release coordinates in
+`current.json`. Verify the mirror assets against the same full hashes and the
+release tag against the exact overlay commit. Push the exact overlay branch.
+Use `--force-with-lease` only when rewriting a previously published branch.
 
 After changing the source pin, regenerate `core/src/agent-store-routines.json`
 with `core/qualify-agent-store-routines.mjs` against disposable PostgreSQL
@@ -183,6 +186,11 @@ adapter files in `gateway-edge/openclaw-browser-resources/`.
 bundle names a source other than `sourceSha`, or when those files changed
 without a rebuild.
 
+For hosted consumers, regenerate the islands from the same clean OpenClaw
+checkout. Qualify them against the complete pinned Octogee tree so the hosted
+adapter tests resolve their platform imports. Record the verified generation
+and full SHA-256 of the generated archive in the refresh evidence.
+
 Once `current.json` names the new build, run the state pin-roll ceremony.
 
 - **Who runs it.** It is a manual step: whoever prepares the roll PR runs it before
@@ -190,7 +198,7 @@ Once `current.json` names the new build, run the state pin-roll ceremony.
   bucket, and PR jobs have no cloud credentials.
 - **Install.** Install two root objects, each in its own npm prefix:
   - the root object of the oldest pin that created any state store still retained
-    in the fleet (for the roll to `92373b3c`, that is `e9c9cd30`)
+    in the fleet (for the November 28 roll to `5850b4f4`, that was `e9c9cd30`)
   - the new root object
 - **Run.** Run `tests/specs/openclaw-state-pin-roll.spec.ts` with:
   - `OCTOGEE_TEST_OPENCLAW_PREVIOUS_BIN` and `OCTOGEE_TEST_OPENCLAW_PREVIOUS_SHA`:
@@ -211,8 +219,15 @@ Its `pin_roll_*` schemas are dropped afterwards.
 
 Update the Current overlay assessment below in the same Octogee PR. This README
 is deliberately a gateway build input, including for artifact-only recuts.
-Run focused artifact/base-image tests, evaluate feedback and wait for final-head
-CI. After merge, Build main produces images, not a deployment. Environment
+Run focused artifact and base-image tests. Build Shared and Builder from the
+final Octogee PR head using the image plan from `scripts/ci/cloud-build.mjs`
+and the generation-pinned packages. Check each complete image against its
+real config writer, the strict isolated Doctor comparison, installed plugins
+and native hooks, and the Memory and Skills workers. Record the published
+image digests in the PR and verify them directly in the registry.
+
+Merge after final-head CI and both image qualifications pass. Verify the
+merge commit on main and track its Build main run separately. Environment
 selection and rollout are a separate operator step.
 
 ## Current Gateway overlay
@@ -363,6 +378,21 @@ The identical Mattermost archive uses its existing generation.
 | --- | --- | --- |
 | `openclaw-fork-8f6dbc1c.tgz` | `1795883605414427` | `8f6dbc1c7e2ca49e09547686b4346aee7602a8467b6bc608f2e21db7d298948c` |
 | `openclaw-mattermost-f81f4c75.tgz` | `1795803393276976` | `f81f4c75faff59db3ae1ed2dd76bdfa19d768af1248e6ffa2cd089edecc045fc` |
+
+[PR #575](https://github.com/octogee-ai/octogee-cloud/pull/575) merged as
+`b48c70474382c0da309d061f95c0f92d75fc97ad` after final-head CI and
+[Shared and Builder qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/438de9cb-bb81-45ee-abc5-0cd56726642c)
+passed on `edf86196a529a59ada86574335dfd2e239b680a7`. The checks used the
+real writers and generated agents, strict isolated Doctor comparisons,
+installed plugins, native hooks, and Memory and Skills workers.
+
+| Published qualification image | Verified Artifact Registry digest |
+| --- | --- |
+| Shared | `sha256:4402e038e3c8b2c3d4284ff8d9553c0c504cd12274512c3330f5bb42595143aa` |
+| Builder | `sha256:d8989f1bb2d8e9b6d344a9c21bf9792b87bf00b530ec947e44fe2fcb61a59547` |
+
+[Build main for the merge commit](https://github.com/octogee-ai/octogee-cloud/actions/runs/46167619734)
+tracks the post-merge images separately.
 
 ### November 27 main refresh
 

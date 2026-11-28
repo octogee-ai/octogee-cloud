@@ -26,14 +26,18 @@ image, most visibly when users move between gateways.
 
 ## What octogee-cloud needs from OpenClaw
 
-These families support features the platform depends on. The table reflects
-the November 16, 2026 refresh. "No pull request" means the fix exists only in
-the overlay.
+These families support features the platform depends on. The
+[November 28 assessment](../gateway/openclaw-tarball/README.md#november-28-main-refresh)
+records the native retired-agent deletion, retained-roster config writer and
+healthy-store Doctor planning adopted in that refresh. "No pull request"
+means the fix exists only in the overlay.
 
 | Capability | octogee-cloud feature | On stock OpenClaw | Upstream | The patch can go when |
 | --- | --- | --- | --- | --- |
 | Detach an agent and reattach it on another gateway, keeping its PostgreSQL store, identity and history | Moving a user between a shared and an isolated gateway | No public transfer that keeps store identity and history; a move would recreate the agent | [#178755](https://github.com/openclaw/openclaw/pull/178755), open, needs PostgreSQL reattachment work and review. Empty recreation of retained stores ([#188350](https://github.com/openclaw/openclaw/pull/188350)) and keeping a held store apart until it is restored ([#198180](https://github.com/openclaw/openclaw/pull/198180)) are now native, both merged | Native transfer keeps namespace, history and rollback custody |
 | Keep no descriptor on a detached agent's database | Moving a user back to a shared gateway they left | Session maintenance reopens the departed agent's database and holds it until restart, so the return can fail as "still held open" | Issue [#195523](https://github.com/openclaw/openclaw/issues/195523) (config-reload variant), open; [#196215](https://github.com/openclaw/openclaw/pull/196215), open, refuses every retention and would also refuse re-creating a returning PostgreSQL agent | The selected base keeps no descriptor for a detached agent and still re-admits a returning one |
+| Authorize explicit cleanup of a retired agent store through its live cleanup owner | Retained agents can be deleted while ordinary readers stay fenced out | Native deletion supplies the cleanup journal and path checks. Shared worker admission still needs the overlay's scoped owner and lease checks before descriptor publication | No pull request | Native deletion and worker admission enforce the same owner, path and lease checks |
+| Route recognized retained cron tables through offline Doctor repair | Recovering retained agent state | Native Doctor supplies healthy-store planning. The overlay retains the offline digest and row-ID checks before conversion | No pull request | Native repair owns the retained format or that format is retired |
 | Recreate an agent during a live import onto a reused home | Moving a user back to an isolated gateway | `agents.create` fails in config preflight when the retained store is replaced | No pull request | The selected base carries an equivalent fix |
 | Refuse to retire an agent while it has unfinished outbound deliveries | Pending deliveries survive a move | Queued replies can be lost or sent from the wrong gateway | No dedicated pull request; related fix [#163685](https://github.com/openclaw/openclaw/pull/163685) merged | Native detach and deletion fence the same queue |
 | Hand over scheduled jobs with hold, export, activation, rollback and drain | Schedules move once and only once | Plain cron create and delete; no two-gateway handoff | No pull request | Native migration offers equivalent activation, rollback and drain |
