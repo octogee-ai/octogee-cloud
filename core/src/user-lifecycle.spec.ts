@@ -392,7 +392,7 @@ describe("addUserToGateway — first-time provisioning", () => {
     const cronAdd = vi.fn(async () => ({ id: "initial-monitor" }));
     adapter.provisionMattermostUser = async () => ({ "mattermost.userId": "a".repeat(26), "mattermost.channelId": channelId });
     adapter.provisionDefaultAgentAutomation = async (user) => {
-      await provisionDefaultAgentAutomation({ cronAdd }, user);
+      await provisionDefaultAgentAutomation({ cronAdd, cronRequest: async () => ({ ok: true, currentRevision: 1 }) }, user);
     };
     await addUserToGateway(adapter, "uid-test");
     expect(cronAdd).toHaveBeenCalledWith(expect.objectContaining({

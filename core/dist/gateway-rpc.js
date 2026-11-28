@@ -967,8 +967,15 @@ async function openAndConnect(params) {
     }
     return ws;
 }
-export function provisionDefaultAgentAutomation(rpc, user) {
-    return rpc.cronAdd(defaultAgentAutomationDefinition(user));
+export async function provisionDefaultAgentAutomation(rpc, user) {
+    const job = await rpc.cronAdd(defaultAgentAutomationDefinition(user));
+    const written = await rpc.cronRequest("cron.scratch.set", { id: job.id, content: "", expectedRevision: 0 });
+    const result = written && typeof written === "object" ? written : null;
+    if (result?.ok === true)
+        return job;
+    if (job.created === false && result?.ok === false && result.reason === "revision-conflict")
+        return job;
+    throw new OpenclawWireError(INVALID_RESPONSE, `cron.scratch.set did not seed an empty scratch for ${job.id}`);
 }
 export function defaultAgentAutomationDefinition(user) {
     if (!user.coachChannelId || !/^[a-z0-9]{26}$/u.test(user.coachChannelId)) {

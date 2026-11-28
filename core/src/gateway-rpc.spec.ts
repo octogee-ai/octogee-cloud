@@ -2393,9 +2393,12 @@ await new Promise((r) => setTimeout(r, 50));
 });
 
 describe("initial agent automation", () => {
+  const seeded = { ok: true, currentRevision: 1, scratch: { content: "", revision: 1, updatedAtMs: 1 } };
+  const scratchRequest = (response: unknown = seeded) => vi.fn(async (_method: string, _params: Record<string, unknown>) => response);
+
   it("uses the upstream proactive job contract through the existing scheduler", async () => {
     const cronAdd = vi.fn(async (_job: CronAddSpec) => ({ id: "monitor" }));
-    await provisionDefaultAgentAutomation({ cronAdd }, { slug: "test", coachChannelId: "c".repeat(26) });
+    await provisionDefaultAgentAutomation({ cronAdd, cronRequest: scratchRequest() }, { slug: "test", coachChannelId: "c".repeat(26) });
     expect(cronAdd).toHaveBeenCalledWith({
       declarationKey: "octogee:coach-monitor:octogee-test-coach",
       name: "Proactive check (octogee-test-coach)",
@@ -2417,18 +2420,58 @@ describe("initial agent automation", () => {
 
   it("binds each agent job to its workspace's verified private agent channel", async () => {
     const cronAdd = vi.fn(async (_job: CronAddSpec) => ({ id: "monitor" }));
-    await provisionDefaultAgentAutomation({ cronAdd }, { slug: "alice", coachChannelId: "a".repeat(26) });
-    await provisionDefaultAgentAutomation({ cronAdd }, { slug: "bob", coachChannelId: "b".repeat(26) });
+    const cronRequest = scratchRequest();
+    await provisionDefaultAgentAutomation({ cronAdd, cronRequest }, { slug: "alice", coachChannelId: "a".repeat(26) });
+    await provisionDefaultAgentAutomation({ cronAdd, cronRequest }, { slug: "bob", coachChannelId: "b".repeat(26) });
     expect(cronAdd.mock.calls.map(([job]) => job.delivery)).toEqual([
       { mode: "announce", channel: "mattermost", accountId: "alice-coach", to: `channel:${"a".repeat(26)}` },
       { mode: "announce", channel: "mattermost", accountId: "bob-coach", to: `channel:${"b".repeat(26)}` },
     ]);
   });
 
-  it("refuses initial monitoring without a canonical user destination", () => {
+  it("refuses initial monitoring without a canonical user destination", async () => {
     const cronAdd = vi.fn();
-    expect(() => provisionDefaultAgentAutomation({ cronAdd }, { slug: "alice", coachChannelId: null }))
-      .toThrow("requires its workspace's private agent channel ID");
+    const cronRequest = scratchRequest();
+    await expect(provisionDefaultAgentAutomation({ cronAdd, cronRequest }, { slug: "alice", coachChannelId: null }))
+      .rejects.toThrow("requires its workspace's private agent channel ID");
     expect(cronAdd).not.toHaveBeenCalled();
+    expect(cronRequest).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "a created job", added: { id: "monitor", created: true } },
+    { name: "a job created by a scheduler that does not report creation", added: { id: "monitor" } },
+    { name: "an existing job that never had scratch", added: { id: "monitor", created: false } },
+  ])("seeds an explicitly empty scratch at revision 0 for $name", async ({ added }) => {
+    const cronAdd = vi.fn(async (_job: CronAddSpec) => added);
+    const cronRequest = scratchRequest();
+    await expect(provisionDefaultAgentAutomation({ cronAdd, cronRequest }, { slug: "test", coachChannelId: "c".repeat(26) }))
+      .resolves.toMatchObject({ id: "monitor" });
+    expect(cronRequest.mock.calls).toEqual([["cron.scratch.set", { id: "monitor", content: "", expectedRevision: 0 }]]);
+  });
+
+  it("leaves the scratch of an existing job that already has scratch history", async () => {
+    const cronAdd = vi.fn(async (_job: CronAddSpec) => ({ id: "monitor", created: false }));
+    const cronRequest = scratchRequest({ ok: false, reason: "revision-conflict", currentRevision: 3 });
+    await expect(provisionDefaultAgentAutomation({ cronAdd, cronRequest }, { slug: "test", coachChannelId: "c".repeat(26) }))
+      .resolves.toMatchObject({ id: "monitor" });
+    expect(cronRequest.mock.calls).toEqual([["cron.scratch.set", { id: "monitor", content: "", expectedRevision: 0 }]]);
+  });
+
+  it.each([
+    { name: "a revision conflict on a newly created job", response: { ok: false, reason: "revision-conflict", currentRevision: 1 } },
+    { name: "an unconfirmed write", response: { ok: false } },
+    { name: "a non-object reply", response: null },
+  ])("rejects when the scratch seed fails with $name", async ({ response }) => {
+    const cronAdd = vi.fn(async (_job: CronAddSpec) => ({ id: "monitor", created: true }));
+    await expect(provisionDefaultAgentAutomation({ cronAdd, cronRequest: scratchRequest(response) }, { slug: "test", coachChannelId: "c".repeat(26) }))
+      .rejects.toMatchObject({ code: "invalid-response" });
+  });
+
+  it("rejects when the scratch write call itself fails", async () => {
+    const cronAdd = vi.fn(async (_job: CronAddSpec) => ({ id: "monitor", created: true }));
+    const cronRequest = vi.fn(async () => { throw new Error("cron.scratch.set failed"); });
+    await expect(provisionDefaultAgentAutomation({ cronAdd, cronRequest }, { slug: "test", coachChannelId: "c".repeat(26) }))
+      .rejects.toThrow("cron.scratch.set failed");
   });
 });
