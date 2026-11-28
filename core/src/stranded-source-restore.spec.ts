@@ -7,19 +7,21 @@ import { MigrationRpcError, MigrationTransportError, type MigrationClient } from
 import { setWorkspaceMigrationPhase } from "./fleet-state.js";
 import { PlacementPreconditionFailed } from "./placement-refusal.js";
 import {
+  StrandedSourceGatewayCallFailed,
   StrandedSourceResumeFailed,
   readStrandedSource,
   restoreStrandedSourceServing,
   strandedSourceGatewayCalls,
   strandedSourceRestoreOutcome,
   type ScheduleTransferRestored,
+  type SourceHome,
 } from "./stranded-source-restore.js";
 
 type Row = Record<string, unknown>;
 type Records = Map<string, Row>;
 type Step = [name: string, status: string];
 
-const UID = "uid-ada", SLUG = "ada", SOURCE = "shared-a", TARGET = "shared-b", OP = "op-move-1";
+const UID = "uid-ada", SLUG = "ada", SOURCE = "shared-a", TARGET = "shared-b", OP = "op-move-1", NOW = 5_000;
 const ASSIGNMENT = `gateways/${SOURCE}/assignments/${UID}`;
 const USER = `users/${UID}`;
 const OPERATION = `${GLM_OPERATIONS_COLLECTION}/${OP}`;
@@ -79,14 +81,22 @@ function harness(
   records: Records,
   resume: () => Promise<void> = async () => undefined,
   schedules: () => Promise<ScheduleTransferRestored> = async () => "none",
+  sourceHome: () => Promise<SourceHome> = async () => "present",
+  discardTarget: () => Promise<{ wasMounted: boolean }> = async () => ({ wasMounted: false }),
 ) {
   const resumeSourceIngress = vi.fn(resume);
   const restoreSourceSchedules = vi.fn(schedules);
+  const readSourceHome = vi.fn(sourceHome);
+  const discardTargetCopy = vi.fn(discardTarget);
+  const settleSchedulesWithoutHome = vi.fn(async (): Promise<ScheduleTransferRestored> => "none");
   const log = vi.fn();
   const store = createDocumentFixtureStore(records, { serializeTransactions: true });
-  const deps = { store, resumeSourceIngress, restoreSourceSchedules, log, now: () => new Date(5_000) };
-  const restore = async () => restoreStrandedSourceServing(deps, await readStrandedSource(store, UID));
-  return { deps, store, resumeSourceIngress, restoreSourceSchedules, log, restore };
+  const deps = {
+    store, resumeSourceIngress, restoreSourceSchedules, readSourceHome, discardTargetCopy, settleSchedulesWithoutHome,
+    log, now: () => new Date(NOW),
+  };
+  const restore = async () => restoreStrandedSourceServing(deps, await readStrandedSource(store, UID, NOW));
+  return { deps, store, resumeSourceIngress, restoreSourceSchedules, readSourceHome, discardTargetCopy, settleSchedulesWithoutHome, log, restore };
 }
 
 function snapshot(records: Records): string {
@@ -107,13 +117,15 @@ describe("a source left closed by a move whose rollback could not resume its ing
     const restored = await h.restore();
 
     expect(h.resumeSourceIngress.mock.calls).toEqual([[{ operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
+    expect(h.discardTargetCopy).not.toHaveBeenCalled();
+    expect(h.readSourceHome).not.toHaveBeenCalled();
     expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving", epoch: 3, updatedByOperationId: OP, updatedAt: 5_000 });
     expect(openclaw(records).migration).toBeUndefined();
     expect(openclaw(records).gatewayId).toBe(SOURCE);
     expect(records.get(OPERATION)).toEqual(stranded().get(OPERATION));
     expect(restored).toEqual({
       uid: UID, slug: SLUG, gatewayId: SOURCE, operationId: OP, targetGatewayId: TARGET, state: "serving",
-      schedulesRestored: "none", sourceDraining: false,
+      schedulesRestored: "none", sourceDraining: false, sourceIngress: "resumed", endedPendingMove: false,
     });
   });
 
@@ -325,7 +337,7 @@ describe("a precondition that does not hold", () => {
     const records = stranded();
     violate(records);
 
-    const refused = await refusal(readStrandedSource(createDocumentFixtureStore(records), UID));
+    const refused = await refusal(readStrandedSource(createDocumentFixtureStore(records), UID, NOW));
 
     expect(refused.reasonCode).toBe(reasonCode);
   });
@@ -334,7 +346,7 @@ describe("a precondition that does not hold", () => {
     const records = stranded();
     const before = snapshot(records);
 
-    await expect(readStrandedSource(createDocumentFixtureStore(records), UID)).resolves.toEqual({
+    await expect(readStrandedSource(createDocumentFixtureStore(records), UID, NOW)).resolves.toEqual({
       uid: UID, slug: SLUG, gatewayId: SOURCE, epoch: 3, assignmentUpdatedAt: 1_500, operationId: OP, targetGatewayId: TARGET,
     });
     expect(snapshot(records)).toBe(before);
@@ -352,7 +364,7 @@ describe("a repair started for a source that has changed since the caller read i
   ])("refuses without resuming when %s", async (_name, change) => {
     const records = stranded();
     const h = harness(records);
-    const journaled = await readStrandedSource(h.store, UID);
+    const journaled = await readStrandedSource(h.store, UID, NOW);
     change(records);
     const before = snapshot(records);
 
@@ -458,16 +470,29 @@ describe("the calls the repair makes to the source gateway", () => {
     migrationId: `mig-${OP}`, slug: SLUG, sourceGatewayId: SOURCE, targetGatewayId: TARGET, records: RECORDS, skipped: [], snapshotAt: 1_400, ...fields,
   });
 
-  function gateway(records: Records, restore: () => Promise<unknown> = async () => ({ created: 1, existing: 0, failed: [] })) {
+  type Listed = Array<{ cwd: string; path: string }>;
+  const KEY: Listed = [{ cwd: "/home/node/.octogee", path: `customer-keys/${SLUG}` }];
+  const HOME: Listed = [{ cwd: "/home/node/.openclaw", path: `agents/octogee-${SLUG}-coach` }, { cwd: "/home/node/.octogee", path: `customers/${SLUG}` }];
+
+  function gateway(
+    records: Records,
+    restore: () => Promise<unknown> = async () => ({ created: 1, existing: 0, failed: [] }),
+    listed: { keys?: Listed; pre?: Listed } = {},
+    unmounted = false,
+  ) {
     const resume = vi.fn(async () => undefined);
     const schedules = vi.fn(restore);
-    const clientFor = vi.fn(async () => ({ resume, schedules }) as unknown as MigrationClient);
+    const listExportPaths = vi.fn(async ({ mode }: { mode: "keys" | "pre" | "final" }) => (mode === "keys" ? listed.keys : listed.pre) ?? []);
+    const abortImport = vi.fn(async () => undefined);
+    const unmount = vi.fn(async () => ({ migrationId: `mig-${OP}`, slug: SLUG, unmounted }));
+    const clientFor = vi.fn(async () => ({ resume, schedules, listExportPaths, abortImport, unmount }) as unknown as MigrationClient);
     const log = vi.fn();
     const calls = strandedSourceGatewayCalls({
       store: createDocumentFixtureStore(records), clientFor, migrationIdFor: (operationId) => `mig-${operationId}`, log, now: () => 5_000,
     });
     const restoreSchedules = () => calls.restoreSourceSchedules({ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG });
-    return { calls, resume, schedules, clientFor, log, restoreSchedules };
+    const settleWithoutHome = () => calls.settleSchedulesWithoutHome({ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG });
+    return { calls, resume, schedules, listExportPaths, abortImport, unmount, clientFor, log, restoreSchedules, settleWithoutHome };
   }
 
   it("resume the ingress under the failed move's migration id", async () => {
@@ -523,6 +548,69 @@ describe("the calls the repair makes to the source gateway", () => {
     const stored = records.get(TRANSFER)!;
     expect(stored.restoredTo).toBeUndefined();
     expect(stored).toMatchObject({ restoreAttemptedTo: SOURCE, restoreFailures: [expect.objectContaining({ name: "daily digest", error: expect.stringContaining(error) })] });
+  });
+  it.each<[string, { keys?: Listed; pre?: Listed }, string]>([
+    ["its key and its home", { keys: KEY, pre: HOME }, "present"],
+    ["nothing", {}, "absent"],
+    ["its home without its key", { pre: HOME }, "partial"],
+    ["its key without its home", { keys: KEY }, "partial"],
+  ])("read the source home as the gateway lists it when it holds %s", async (_name, listed, home) => {
+    const g = gateway(stranded(), undefined, listed);
+
+    await expect(g.calls.readSourceHome({ operationId: OP, gatewayId: SOURCE, slug: SLUG })).resolves.toBe(home);
+
+    expect(g.clientFor.mock.calls).toEqual([[SOURCE]]);
+    expect(g.listExportPaths.mock.calls).toEqual([
+      [{ migrationId: `mig-${OP}`, gatewayId: SOURCE, slug: SLUG, mode: "keys" }],
+      [{ migrationId: `mig-${OP}`, gatewayId: SOURCE, slug: SLUG, mode: "pre" }],
+    ]);
+  });
+
+  it.each([false, true])("discard the target copy by aborting every import mode, then unmounting (still mounted=%s)", async (mounted) => {
+    const g = gateway(stranded(), undefined, {}, mounted);
+
+    await expect(g.calls.discardTargetCopy({ operationId: OP, gatewayId: TARGET, slug: SLUG })).resolves.toEqual({ wasMounted: mounted });
+
+    expect(g.clientFor.mock.calls).toEqual([[TARGET]]);
+    expect(g.abortImport.mock.calls).toEqual(["keys", "pre", "final"].map((mode) => [{ migrationId: `mig-${OP}`, gatewayId: TARGET, slug: SLUG, mode }]));
+    expect(g.unmount.mock.calls).toEqual([[{ migrationId: `mig-${OP}`, gatewayId: TARGET, slug: SLUG }]]);
+    expect(g.unmount.mock.invocationCallOrder[0]).toBeGreaterThan(g.abortImport.mock.invocationCallOrder[2]);
+  });
+
+  it("record an empty transfer restored to the homeless source without calling the gateway", async () => {
+    const records = stranded();
+    records.set(TRANSFER, transfer({ records: [] }));
+    const g = gateway(records);
+
+    await expect(g.settleWithoutHome()).resolves.toBe(true);
+
+    expect(g.clientFor).not.toHaveBeenCalled();
+    expect(records.get(TRANSFER)).toMatchObject({ restoredTo: SOURCE, restoredAt: 5_000, restoreAttemptedTo: SOURCE, restoreFailures: [] });
+  });
+
+  it("leave a transfer that holds schedules unrestored when the source has no home for them", async () => {
+    const records = stranded();
+    records.set(TRANSFER, transfer());
+    const g = gateway(records);
+
+    await expect(g.settleWithoutHome()).resolves.toBe(false);
+
+    expect(g.clientFor).not.toHaveBeenCalled();
+    expect(records.get(TRANSFER)!.restoredTo).toBeUndefined();
+    expect(g.log).toHaveBeenCalledWith(expect.stringContaining(`1 schedules of ${SLUG} held by mig-${OP} stay unrestored`));
+  });
+
+  it.each<[string, Row | null, ScheduleTransferRestored]>([
+    ["stored no transfer", null, "none"],
+    ["already restored the transfer", { restoredTo: SOURCE, restoredAt: 1_900 }, true],
+  ])("settle without the gateway when the move %s", async (_name, fields, settled) => {
+    const records = stranded();
+    if (fields !== null) records.set(TRANSFER, transfer(fields));
+    const g = gateway(records);
+
+    await expect(g.settleWithoutHome()).resolves.toBe(settled);
+
+    expect(g.clientFor).not.toHaveBeenCalled();
   });
 });
 
@@ -622,5 +710,213 @@ describe("the next move of a user whose source was stranded", () => {
 
     await expect(startNextMove(records)).resolves.toBeUndefined();
     expect(openclaw(records).migration).toMatchObject({ state: "preparing", phase: "preparing", operationId: next });
+  });
+});
+
+describe("a move between shared gateways that failed at its final copy after the source flushed", () => {
+  const TARGET_ROOT = `gateways/${TARGET}`;
+  const TARGET_RUNTIME = `glmGateways/${TARGET}`;
+  const TARGET_ASSIGNMENT = `gateways/${TARGET}/assignments/${UID}`;
+  const FLUSHED: Step[] = [...QUIESCED, ["flush-source", "done"]];
+  const FINAL_COPY_FAILED: Step[] = [...FLUSHED, ["final-sync-state", "failed"]];
+  const FORWARD_RETRY: Step[] = [["keys-sync-state", "failed"]];
+  const handoff = (fields: Row = {}): Row => ({
+    schedulerHandoff: {
+      migrationId: `mig-${OP}:scheduler:1:claim:1000`, uid: UID, slug: SLUG, fromGatewayId: SOURCE, toGatewayId: TARGET, scheduleTransfer: true,
+      forwardRecovery: { schemaVersion: 1, phase: "source-flushed", sourceEpoch: 3 }, ...fields,
+    },
+    schedulerHandoffReleased: false,
+  });
+
+  function sharedGateways(records: Records): Records {
+    patch(records, ROOT, { gatewayClass: "shared" });
+    records.set(TARGET_ROOT, { gatewayId: TARGET, desiredRelease: 1, latestRelease: 1, desiredStatus: "running", gatewayClass: "shared" });
+    records.set(TARGET_RUNTIME, {
+      docKind: "runtime", gatewayId: TARGET, release: 1, lifecycle: "serving",
+      heartbeat: { status: "ready", lastHeartbeatAt: 4_000, mountedCustomers: ["bo"], migratingIn: [] },
+    });
+    return records;
+  }
+
+  function failedAtFinalCopy(): Records {
+    const records = sharedGateways(stranded());
+    records.set(OPERATION, move(OP, {
+      ...handoff(), steps: steps(FINAL_COPY_FAILED), attempts: 1,
+      attemptHistory: [{ attempt: 1, startedAt: 1_000, steps: steps(FINAL_COPY_FAILED) }],
+      error: `migration forward recovery pending: status 503: /finish-rsync-import/${TARGET}: 500 import failed`,
+    }));
+    return records;
+  }
+
+  function retryingWithoutSourceHome(): Records {
+    const records = sharedGateways(stranded());
+    const { rolledBack: _rolledBack, ...failed } = move(OP);
+    records.set(OPERATION, {
+      ...failed, ...handoff(), status: "pending", startedAt: null, completedAt: null, steps: [], attempts: 3, nextAttemptAt: 9_000,
+      error: `attempt 3 failed (transient): migration forward recovery pending: status 503: /push-rsync-state/${SOURCE}: 404 no export paths`,
+      attemptHistory: [
+        { attempt: 1, startedAt: 1_000, steps: steps(FINAL_COPY_FAILED) },
+        { attempt: 2, startedAt: 2_000, steps: steps(FORWARD_RETRY) },
+        { attempt: 3, startedAt: 3_000, steps: steps(FORWARD_RETRY) },
+      ],
+    });
+    return records;
+  }
+
+  it("ends a pending retry, discards the target's copy and lets the source mount the user from durable state when the source has no home for it", async () => {
+    const records = retryingWithoutSourceHome();
+    const order: string[] = [];
+    const h = harness(records, async () => undefined, async () => "none", async () => {
+      order.push(`home read while the move is ${String(records.get(OPERATION)!.status)}`);
+      return "absent";
+    }, async () => {
+      order.push(`target discarded while the move is ${String(records.get(OPERATION)!.status)}`);
+      return { wasMounted: false };
+    });
+
+    const restored = await h.restore();
+
+    expect(order).toEqual(["target discarded while the move is failed", "home read while the move is failed"]);
+    expect(h.discardTargetCopy.mock.calls).toEqual([[{ operationId: OP, gatewayId: TARGET, slug: SLUG }]]);
+    expect(h.readSourceHome.mock.calls).toEqual([[{ operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
+    expect(h.resumeSourceIngress).not.toHaveBeenCalled();
+    expect(h.restoreSourceSchedules).not.toHaveBeenCalled();
+    expect(h.settleSchedulesWithoutHome.mock.calls).toEqual([[{ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
+    const ended = records.get(OPERATION)!;
+    expect(ended).toMatchObject({ status: "failed", completedAt: NOW, rolledBack: false });
+    expect(ended.nextAttemptAt).toBeUndefined();
+    expect(ended.error).toContain("ended by restore-serving");
+    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving", epoch: 3, updatedByOperationId: OP, updatedAt: NOW });
+    expect(openclaw(records).migration).toBeUndefined();
+    expect(restored).toEqual({
+      uid: UID, slug: SLUG, gatewayId: SOURCE, operationId: OP, targetGatewayId: TARGET, state: "serving",
+      schedulesRestored: "none", sourceDraining: false, sourceIngress: "remounts-from-durable-state", endedPendingMove: true,
+    });
+  });
+
+  it("resumes the source's ingress under the failed move when the source still holds the user's home", async () => {
+    const records = failedAtFinalCopy();
+    const before = records.get(OPERATION);
+    const order: string[] = [];
+    const h = harness(
+      records,
+      async () => { order.push("resume"); },
+      async () => { order.push("schedules"); return true; },
+      async () => { order.push("home"); return "present"; },
+      async () => { order.push("discard target"); return { wasMounted: false }; },
+    );
+
+    const restored = await h.restore();
+
+    expect(order).toEqual(["discard target", "home", "resume", "schedules"]);
+    expect(h.resumeSourceIngress.mock.calls).toEqual([[{ operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
+    expect(h.restoreSourceSchedules.mock.calls).toEqual([[{ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
+    expect(h.settleSchedulesWithoutHome).not.toHaveBeenCalled();
+    expect(records.get(OPERATION)).toEqual(before);
+    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving", updatedByOperationId: OP });
+    expect(openclaw(records).migration).toBeUndefined();
+    expect(restored).toMatchObject({ state: "serving", schedulesRestored: true, sourceIngress: "resumed", endedPendingMove: false });
+  });
+
+  it("leaves the user quiescing under the ended move when the target copy cannot be discarded, so a repeat can finish it", async () => {
+    const records = retryingWithoutSourceHome();
+    const h = harness(records, async () => undefined, async () => "none", async () => "absent", async () => {
+      throw new MigrationTransportError(`/unmount/${TARGET} transport failed: connect ECONNREFUSED`);
+    });
+
+    const error = await h.restore().then(() => null, (caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(StrandedSourceGatewayCallFailed);
+    expect(error).toMatchObject({ gatewayId: TARGET, operationId: OP, gatewayAnswered: false, code: "target-discard-failed" });
+    expect(h.readSourceHome).not.toHaveBeenCalled();
+    expect(records.get(OPERATION)).toMatchObject({ status: "failed" });
+    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "quiescing" });
+
+    const repeat = harness(records, async () => undefined, async () => "none", async () => "absent");
+    await repeat.restore();
+    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving" });
+  });
+
+  it("refuses a source that holds part of the user's home without the user's key", async () => {
+    const records = failedAtFinalCopy();
+    const h = harness(records, async () => undefined, async () => "none", async () => "partial");
+
+    const refused = await refusal(h.restore());
+
+    expect(refused).toMatchObject({ reasonCode: "fleet-state-changed" });
+    expect(refused.message).toContain("part of the home");
+    expect(h.resumeSourceIngress).not.toHaveBeenCalled();
+    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "quiescing" });
+  });
+
+  const refusals: Array<[string, () => Records, (records: Records) => void, string, string]> = [
+    ["the target is not a shared gateway", failedAtFinalCopy, (r) => patch(r, TARGET_ROOT, { gatewayClass: "isolated" }), "rollback-not-proven", `${TARGET} is not a shared gateway`],
+    ["the source is not a shared gateway", failedAtFinalCopy, (r) => patch(r, ROOT, { gatewayClass: "isolated" }), "rollback-not-proven", `${SOURCE} is not a shared gateway`],
+    ["the target has no root", failedAtFinalCopy, (r) => { r.delete(TARGET_ROOT); }, "rollback-not-proven", `${TARGET} is not a shared gateway`],
+    ["the target holds an assignment for the user", failedAtFinalCopy, (r) => r.set(TARGET_ASSIGNMENT, {
+      uid: UID, slug: SLUG, gatewayId: TARGET, source: "migrate-user", state: "serving", epoch: 4, createdAt: 1_900, updatedAt: 1_900, updatedByOperationId: OP,
+    }), "fleet-state-changed", `also holds an assignment on ${TARGET}`],
+    ["the target reports the user mounted", failedAtFinalCopy, (r) => patch(r, TARGET_RUNTIME, {
+      heartbeat: { status: "ready", lastHeartbeatAt: 4_000, mountedCustomers: ["bo", SLUG], migratingIn: [] },
+    }), "fleet-state-changed", `${TARGET} reports ${SLUG} mounted`],
+    ["the target reports the user migrating in", failedAtFinalCopy, (r) => patch(r, TARGET_RUNTIME, {
+      heartbeat: { status: "ready", lastHeartbeatAt: 4_000, mountedCustomers: ["bo"], migratingIn: [SLUG] },
+    }), "fleet-state-changed", `${TARGET} reports ${SLUG} mounted`],
+    ["the target's last heartbeat is too old to show what it mounts", failedAtFinalCopy, (r) => patch(r, TARGET_RUNTIME, {
+      heartbeat: { status: "ready", lastHeartbeatAt: NOW - 3 * 60_000 - 1, mountedCustomers: ["bo"], migratingIn: [] },
+    }), "rollback-not-proven", `no current heartbeat from ${TARGET}`],
+    ["the target has no runtime record", failedAtFinalCopy, (r) => { r.delete(TARGET_RUNTIME); }, "rollback-not-proven", `no current heartbeat from ${TARGET}`],
+    ["the move is running", retryingWithoutSourceHome, (r) => patch(r, OPERATION, { status: "running", startedAt: 4_000 }), "migration-in-flight", `${OP} is running`],
+    ["the pending move has been claimed", retryingWithoutSourceHome, (r) => patch(r, OPERATION, { startedAt: 4_000 }), "migration-in-flight", `${OP} is pending`],
+    ["the checkpoint names another source epoch", failedAtFinalCopy, (r) => patch(r, OPERATION, handoff({
+      forwardRecovery: { schemaVersion: 1, phase: "source-flushed", sourceEpoch: 2 },
+    })), "rollback-not-proven", "forward recovery checkpoint"],
+    ["the checkpoint carries a held return repair", failedAtFinalCopy, (r) => patch(r, OPERATION, handoff({
+      forwardRecovery: { schemaVersion: 1, phase: "source-flushed", sourceEpoch: 3, sharedTargetImportHold: { gatewayId: TARGET, maintenanceAttemptId: "m-1" } },
+    })), "rollback-not-proven", "forward recovery checkpoint"],
+    ["the scheduler handoff names another target", failedAtFinalCopy, (r) => patch(r, OPERATION, handoff({ toGatewayId: "shared-c" })), "rollback-not-proven", "forward recovery checkpoint"],
+    ["the scheduler handoff was released to the target", failedAtFinalCopy, (r) => patch(r, OPERATION, { schedulerHandoffReleased: true }), "rollback-not-proven", "forward recovery checkpoint"],
+    ["the final copy completed", failedAtFinalCopy, (r) => {
+      const shape = steps([...FLUSHED, ["final-sync-state", "done"], ["verify-target", "failed"]]);
+      patch(r, OPERATION, { steps: shape, attemptHistory: [{ attempt: 1, startedAt: 1_000, steps: shape }] });
+    }, "rollback-not-proven", "final copy"],
+    ["the cutover committed", failedAtFinalCopy, (r) => patch(r, OPERATION, { cutoverCommittedAt: 1_900 }), "rollback-not-proven", "committed its cutover"],
+    ["the flush never finished", failedAtFinalCopy, (r) => {
+      const shape = steps([...QUIESCED, ["flush-source", "failed"], ["final-sync-state", "failed"]]);
+      patch(r, OPERATION, { steps: shape, attemptHistory: [{ attempt: 1, startedAt: 1_000, steps: shape }] });
+    }, "rollback-not-proven", "final copy"],
+    ["a retry after the final copy got past the key sync", retryingWithoutSourceHome, (r) => patch(r, OPERATION, { attemptHistory: [
+      { attempt: 1, startedAt: 1_000, steps: steps(FINAL_COPY_FAILED) },
+      { attempt: 2, startedAt: 2_000, steps: steps([["keys-sync-state", "done"], ["cutover-firestore", "failed"]]) },
+    ] }), "rollback-not-proven", "final copy"],
+    ["the final copy was tried twice", retryingWithoutSourceHome, (r) => patch(r, OPERATION, { attemptHistory: [
+      { attempt: 1, startedAt: 1_000, steps: steps(FINAL_COPY_FAILED) },
+      { attempt: 2, startedAt: 2_000, steps: steps(FINAL_COPY_FAILED) },
+    ] }), "rollback-not-proven", "final copy"],
+  ];
+
+  it.each(refusals)("refuses and changes nothing when %s", async (_name, shape, violate, reasonCode, message) => {
+    const records = shape();
+    violate(records);
+    const before = snapshot(records);
+    const h = harness(records);
+
+    const refused = await refusal(h.restore());
+
+    expect(refused).toMatchObject({ reasonCode });
+    expect(refused.message).toContain(message);
+    expect(h.discardTargetCopy).not.toHaveBeenCalled();
+    expect(h.readSourceHome).not.toHaveBeenCalled();
+    expect(h.resumeSourceIngress).not.toHaveBeenCalled();
+    expect(snapshot(records)).toBe(before);
+  });
+
+  it("refuses a pending move whose recorded steps show the older rollback shape", async () => {
+    const records = sharedGateways(stranded());
+    patch(records, OPERATION, { status: "pending", startedAt: null, completedAt: null });
+
+    const refused = await refusal(harness(records).restore());
+
+    expect(refused).toMatchObject({ reasonCode: "migration-in-flight" });
   });
 });

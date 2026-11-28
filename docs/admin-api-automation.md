@@ -972,59 +972,126 @@ assignment and no operation in flight.
 
 ## `POST /users/<uid>/restore-serving`
 
-No body. Finishes the rollback of a failed move that unmounted its target but
-could not resume the user's ingress on the source gateway. Such a move ends
-`failed` and leaves the user's assignment `quiescing` and the user's migration
-fence naming the failed operation, so the user gets no answer and a new move
-is refused. This route works whoever owns placement, and only on a fleet
-controller: a host that cannot call a gateway does not mount it.
+No body. Puts a user back on the source gateway of a move that left the
+user's assignment `quiescing` there and cannot finish. It covers two shapes:
+
+- **Rollback left the source closed.** The move unmounted its target but could
+  not resume the user's ingress on the source. It ends `failed` and leaves the
+  user's migration fence naming it, so the user gets no answer and a new move
+  is refused.
+- **Final copy failed between shared gateways.** A move from one shared
+  gateway to another flushed the source, then failed at `final-sync-state`,
+  and recorded a `source-flushed` forward recovery checkpoint. Forward recovery
+  retries only the key copy, so when the source can no longer export the
+  user's home (for example after its pod was replaced) the move stays
+  `pending` and retries without end; when it ran out of attempts it is
+  `failed` without a rollback. Both shared gateways use the same database role
+  for agent stores, so the final copy never handed the stores to another
+  owner and the source can serve them again.
+
+This route works whoever owns placement, and only on a fleet controller: a
+host that cannot call a gateway does not mount it.
 
 It restores the source only when all of this holds, checked in one read-only
-transaction and again in the transaction that writes:
+transaction and again in each transaction that writes:
 
 - The user has exactly one assignment. It is `quiescing` on the gateway the
   user is assigned to, carries the user's slug, and names the operation that
   closed it.
-- That operation is a `migrate-user` of this user out of this gateway and is
-  `failed`. It has no committed cutover, no forward migration state, no forward
-  recovery checkpoint, no source transfer and no cancellation request, and it
-  is not a source-only recovery.
-- The operation's recorded steps end with one failed step, then
-  `rollback:unmount-target` `done`, then `rollback:resume-ingress` `failed` or
-  `done`. The failed step is `quiesce-source` or `flush-source`, every step
-  before it is `done`, `quiesce-source` appears once and no step repeats. A
-  move that failed at `final-sync-state` or later is refused: from the final
-  copy on, the user's agent stores can belong to the target's database role,
-  and only the move's own rollback hands them back.
-- Every earlier attempt of the operation that its attempt history records
-  finished its rollback: none has a `rollback:` step that is not `done`, and
-  none reached `final-sync-state` without `rollback:resume-ingress` `done`.
-  The last history entry counts as the attempt that failed only when it
-  carries the operation's attempt number and claim time; after a reaped
-  attempt, which records no history, every entry is an earlier attempt.
+- That operation is a `migrate-user` of this user out of this gateway. It has
+  no committed cutover, no forward migration state, no source transfer and no
+  cancellation request, and it is not a source-only recovery. The assignment
+  has no forward recovery marker.
+- For a rollback that left the source closed:
+  - The operation is `failed` and holds no forward recovery checkpoint.
+  - Its recorded steps end with one failed step, then
+    `rollback:unmount-target` `done`, then `rollback:resume-ingress` `failed`
+    or `done`. The failed step is `quiesce-source` or `flush-source`, every
+    step before it is `done`, `quiesce-source` appears once and no step
+    repeats. Such a move that failed at `final-sync-state` or later is
+    refused: from the final copy on, the user's agent stores can belong to
+    the target's database role, and only the move's own rollback hands them
+    back.
+  - Every earlier attempt that its attempt history records finished its
+    rollback: none has a `rollback:` step that is not `done`, and none reached
+    `final-sync-state` without `rollback:resume-ingress` `done`. The last
+    history entry counts as the attempt that failed only when it carries the
+    operation's attempt number and claim time; after a reaped attempt, which
+    records no history, every entry is an earlier attempt.
+- For a final copy that failed between shared gateways:
+  - The operation is `failed`, or `pending` and not claimed (`startedAt` is
+    null). A `running` operation, or a claimed `pending` one, is refused with
+    `migration-in-flight`.
+  - Its checkpoint is schema 1, phase `source-flushed`, at the assignment's
+    epoch, with no source reconcile, offline source recovery or shared target
+    import hold. Its scheduler handoff names this user, slug, source and
+    target, has no post-cutover stage or source recovery, and is not
+    released.
+  - Across the attempts its history and current steps record, exactly one
+    reached `final-sync-state`. In that attempt `final-sync-state` is the last
+    step and `failed`, directly after `flush-source` `done`; every earlier step
+    is `done`, none is a `rollback:` step, `quiesce-source` appears once and
+    no step repeats. Every later attempt holds only a failed
+    `keys-sync-state`. No attempt reached `verify-target` or
+    `cutover-firestore`, and every earlier attempt finished any rollback it
+    began.
+  - Both the source and the target are shared gateways.
+  - The target's heartbeat is no older than three minutes and lists the user
+    in neither its mounted nor its migrating-in users. The user has no
+    assignment on the target.
 - The source gateway has a root whose desired status is `running` or
   `draining`. A `paused` gateway is refused with `source-gateway-paused`, a
   `retired` or missing one with `source-gateway-retired`.
 - The user's account is active.
-- The assignment has no forward recovery marker. The user has no restore
-  fence and no source transfer fence, and the user's migration fence names that
-  operation or is absent.
+- The user has no restore fence and no source transfer fence, and the user's
+  migration fence names that operation or is absent.
 - No other operation for the user, and no operation on the source gateway, is
   `pending` or `running`.
 
-It then asks the source gateway to resume the user's ingress under the failed
-move's migration id. This is the gateway's `/resume` call alone. It does not
-hand database ownership of the user's agent stores back to the source, which
-is why only failures before the final copy are admitted. When the gateway
-confirms, the route restores the schedules the move took off the source at
-`quiesce-source`, if the move stored a schedule transfer that is not yet
-restored. Then it marks the assignment `serving` under the failed operation,
-which clears the migration fence. The route acts on the source it read before
-it journaled; if that source has changed by the time it acts, it refuses with
-`fleet-state-changed` and does not call the gateway.
+For a rollback that left the source closed, it asks the source gateway to
+resume the user's ingress under the failed move's migration id. This is the
+gateway's `/resume` call alone. It does not hand database ownership of the
+user's agent stores back to the source, which is why only failures before the
+final copy are admitted. When the gateway confirms, the route restores the
+schedules the move took off the source at `quiesce-source`, if the move stored
+a schedule transfer that is not yet restored.
+
+For a final copy that failed between shared gateways, it first ends a
+`pending` move in its own transaction: the move becomes `failed` with
+`rolledBack: false`, its next attempt and wait are cleared, and its error
+records that restore-serving ended it. The transaction is fenced on the
+move still being unclaimed, so the move runner cannot claim it meanwhile.
+Then, under the move's migration id:
+
+1. It discards the copy the move staged on the target: it aborts the target's
+   `keys`, `pre` and `final` imports and unmounts the user there. A target
+   that still had the user mounted is logged as a warning.
+2. It asks the source which of the user's home it holds, through the
+   gateway's export path listing.
+   - **The home is present** (the user's key and the rest of the home): it
+     resumes the ingress with `/resume`. The final copy released the user's
+     agents from the source's roster and kept a rollback activation manifest
+     on the source; `/resume` re-activates the user from that manifest, which
+     re-attaches the released agents to their stores, and turns the user's
+     channels back on. It then restores the move's schedule transfer exactly
+     as above.
+   - **No home**: it does not call `/resume`. The user's agent stores, repos
+     and files are durable, and the source mounts the user from them once the
+     assignment serves again. A schedule transfer that holds no schedules is
+     recorded restored to the source; one that holds schedules stays
+     unrestored and is logged as an error.
+   - **Part of the home**: it refuses with `fleet-state-changed`; the source
+     can neither resume nor remount the user.
+
+In both shapes it then marks the assignment `serving` under the failed
+operation, which clears the migration fence. The route acts on the source it
+read before it journaled; if that source has changed by the time it acts, it
+refuses with `fleet-state-changed` and does not call the gateway. If the move
+is `pending` again when the assignment is written, it refuses with
+`migration-in-flight`.
 
 The answer is
-`{uid, slug, gatewayId, targetGatewayId, state: "serving", failedMoveId, operationId, schedulesRestored, sourceDraining}`.
+`{uid, slug, gatewayId, targetGatewayId, state: "serving", failedMoveId, operationId, schedulesRestored, sourceDraining, sourceIngress, endedPendingMove}`.
 `operationId` is the journal audit of the repair and `failedMoveId` the
 operation of the failed move.
 
@@ -1033,8 +1100,8 @@ operation of the failed move.
   | Value | Meaning |
   |---|---|
   | `true` | The move's schedule transfer is restored on the source, by this call or already by the move's rollback. |
-  | `false` | The transfer is stored and restoring it failed. It stays stored under the user, unrestored, with its failures. |
-  | `"none"` | The move failed at `flush-source` and stored no transfer. Its schedule snapshot had finished by then, and a finished snapshot of a move between gateways always stores a transfer, so this value is not expected. |
+  | `false` | The transfer is stored and restoring it failed, or it holds schedules and the source holds no home to restore them into. It stays stored under the user, unrestored. |
+  | `"none"` | The move stored no transfer. After a failure at `flush-source` this is not expected: its schedule snapshot had finished by then, and a finished snapshot of a move between gateways always stores a transfer. |
   | `"unknown"` | The move failed at `quiesce-source` and stored no transfer. That step is the quiesce call followed by the schedule snapshot, and the snapshot disables each schedule before it answers, so a failure inside it can leave schedules disabled on the source with no record of which. |
 
   Neither `false` nor `"unknown"` holds the repair back: the user serves
@@ -1044,6 +1111,10 @@ operation of the failed move.
   and the failed move stays terminal: a placement request for the same source,
   target and assignment epoch names the same operation and is refused with
   `migration-terminal`. Move the user with an operator move.
+- `sourceIngress` is `resumed` when the source resumed the user's ingress, and
+  `remounts-from-durable-state` when the source held no home and mounts the
+  user from durable state.
+- `endedPendingMove` is `true` when the repair ended a `pending` move.
 
 The journal audit of a repair ends `completed`. Its outcome is `partial`, with
 a `partialOutcome` whose `details` are `{schedulesRestored, sourceDraining}`,
@@ -1051,8 +1122,10 @@ when `schedulesRestored` is `false` or `"unknown"` or `sourceDraining` is
 `true`; otherwise it is `completed`.
 
 The call answers after the gateway calls it makes: a resume and, when a
-transfer is stored, a schedule restore, each with a 60 second timeout. A
-request can therefore take about two minutes. The fleet controller's HTTP
+transfer is stored, a schedule restore, each with a 60 second timeout; after a
+failed final copy also the target's three import aborts and unmount and the
+source's two export path listings. A request can therefore take several
+minutes. The fleet controller's HTTP
 server sets no response timeout. The charts route `/api/admin/users/*` to the
 fleet controller and set a backend timeout only for a Google Cloud load
 balancer: the fleet controller's `backendConfig.timeoutSec`, 3600 seconds by
@@ -1061,9 +1134,14 @@ default. With another ingress class the proxy's own timeout applies.
 | Answer | Meaning |
 |---|---|
 | `404` | The user does not exist. Nothing is journaled. |
-| `409` `precondition-failed` | A check above does not hold; `reasonCode` is `source-not-stranded`, `migration-in-flight`, `rollback-not-proven`, `fleet-state-changed`, `account-not-active`, `source-gateway-retired`, `source-gateway-paused` or `user-missing`. No record changed. A repeat after a repair answers `source-not-stranded`. |
-| `502` `source-resume-failed` | The source gateway answered the resume with an error. No record changed. |
-| `503` `source-resume-failed` | The source gateway could not be reached. No record changed. |
+| `409` `precondition-failed` | A check above does not hold; `reasonCode` is `source-not-stranded`, `migration-in-flight`, `rollback-not-proven`, `fleet-state-changed`, `account-not-active`, `source-gateway-retired`, `source-gateway-paused` or `user-missing`. No record changed, except a `pending` move the repair had already ended. A repeat after a repair answers `source-not-stranded`. |
+| `502` `source-resume-failed` | The source gateway answered the resume, or the listing of the user's home, with an error. The assignment did not change. |
+| `503` `source-resume-failed` | The source gateway could not be reached. The assignment did not change. |
+| `502` `target-discard-failed` | The target gateway answered an import abort or the unmount with an error. The assignment did not change. |
+| `503` `target-discard-failed` | The target gateway could not be reached. The assignment did not change. |
+
+A `pending` move that the repair ended stays `failed` when a later step fails
+or is refused; repeat the call once the cause is gone.
 
 A refusal found before the journal entry is not journaled. A failed resume,
 and a refusal found after the journal entry, are journaled as a failed audit.
@@ -1079,9 +1157,10 @@ audit, every time, and never calls the gateway again. That holds after a `502`
 or `503` too. To try again, send the call without the header or with a new
 key.
 
-The fleet controller also makes this repair itself. Once a minute its stuck
-operation reaper starts a pass over the failed moves whose rollback reached
-the source ingress, leaving out any move it re-armed in that tick. The pass
+The fleet controller also makes the first repair itself; a final copy that
+failed between shared gateways is restored only by this route. Once a minute
+its stuck operation reaper starts a pass over the failed moves whose rollback
+reached the source ingress, leaving out any move it re-armed in that tick. The pass
 applies the same checks and journals each repair as an audit of its own under
 the actor `fleet-controller`. It runs beside the reaper and does not hold it.
 

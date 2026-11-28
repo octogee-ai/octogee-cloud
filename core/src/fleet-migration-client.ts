@@ -20,11 +20,13 @@ import {
   type ScheduleTransferRequestBody,
   type SchedulerMigrationRequestBody,
   type SchedulerMigrationResult,
+  type ExportPathsResponse,
   type FlushGatewayResponse,
   type HeldNativeSourceBinding,
   type HeldNativeSourceReconcileProof,
   type ImportResponse,
   type MigrationProgressRequestBody,
+  type MigrationTransferMode,
   type QuiesceResponse,
   type RestoreMigrationResponse,
   type UnmountResponse,
@@ -78,6 +80,7 @@ export interface MigrationClient {
   schedules(opts: ScheduleTransferRequestBody & GatewayAddress): Promise<ScheduleTransferResult>;
   sourceActivationReadiness(opts: GatewayAddress & { migrationId: string; slug: string }): Promise<"ready" | "unavailable" | "unsupported">;
   resume(opts: { migrationId: string; gatewayId: string; transportId?: string; slug: string; role?: "target"; requireExactAcknowledgement?: boolean }): Promise<void>;
+  listExportPaths(opts: GatewayAddress & { migrationId: string; slug: string; mode: MigrationTransferMode }): Promise<ExportPathsResponse["sources"]>;
   quiesce(opts: {
     stopMattermost?: boolean;
     schedulerHandoff?: boolean;
@@ -429,6 +432,23 @@ export function createMigrationClient(deps: MigrationClientDeps): MigrationClien
       if (requireExactAcknowledgement && (response.migrationId !== migrationId || response.slug !== slug))
         throw new Error("source ingress resume acknowledgement did not match");
 
+    },
+
+    async listExportPaths({ migrationId, gatewayId, transportId, slug, mode }) {
+      const path = `/export-paths/${gatewayId}`;
+      const response = await postSigned({
+        transportId: transportId ?? gatewayId, path, gatewayId, migrationId, body: { migrationId, slug, mode }, timeoutMs: quiesceMs,
+      });
+      if (!response.ok) {
+        const error = await migrationRpcError(path, response);
+        if (error.status === 404 && (error.details as { error?: unknown }).error === "no export paths") return [];
+        throw error;
+      }
+      const result = await readSignedJsonResponse<ExportPathsResponse>(response, path);
+      if (result.migrationId !== migrationId || result.slug !== slug || !Array.isArray(result.sources)) {
+        throw new Error("export paths acknowledgement mismatch");
+      }
+      return result.sources;
     },
 
     async quiesce({ migrationId, gatewayId, transportId, slug, timeoutMs, stopMattermost, schedulerHandoff, schedulerMigrationId, retainNonportable }) {

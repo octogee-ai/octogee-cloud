@@ -231,6 +231,23 @@ export function createMigrationClient(deps) {
             if (requireExactAcknowledgement && (response.migrationId !== migrationId || response.slug !== slug))
                 throw new Error("source ingress resume acknowledgement did not match");
         },
+        async listExportPaths({ migrationId, gatewayId, transportId, slug, mode }) {
+            const path = `/export-paths/${gatewayId}`;
+            const response = await postSigned({
+                transportId: transportId ?? gatewayId, path, gatewayId, migrationId, body: { migrationId, slug, mode }, timeoutMs: quiesceMs,
+            });
+            if (!response.ok) {
+                const error = await migrationRpcError(path, response);
+                if (error.status === 404 && error.details.error === "no export paths")
+                    return [];
+                throw error;
+            }
+            const result = await readSignedJsonResponse(response, path);
+            if (result.migrationId !== migrationId || result.slug !== slug || !Array.isArray(result.sources)) {
+                throw new Error("export paths acknowledgement mismatch");
+            }
+            return result.sources;
+        },
         async quiesce({ migrationId, gatewayId, transportId, slug, timeoutMs, stopMattermost, schedulerHandoff, schedulerMigrationId, retainNonportable }) {
             const handoff = schedulerHandoff
                 ? { schedulerHandoff: true, schedulerMigrationId: schedulerMigrationId ?? migrationId, ...(retainNonportable ? { retainNonportable: true } : {}) }

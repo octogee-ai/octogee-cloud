@@ -12,6 +12,7 @@ export interface StrandedSource {
 }
 export type ScheduleTransferRestored = boolean | "none";
 export type SchedulesRestored = ScheduleTransferRestored | "unknown";
+export type SourceIngress = "resumed" | "remounts-from-durable-state";
 export interface StrandedSourceRestored {
     uid: string;
     slug: string;
@@ -21,34 +22,53 @@ export interface StrandedSourceRestored {
     state: "serving";
     schedulesRestored: SchedulesRestored;
     sourceDraining: boolean;
+    sourceIngress: SourceIngress;
+    endedPendingMove: boolean;
 }
-export type ResumeSourceIngress = (input: {
+export type SourceHome = "present" | "absent" | "partial";
+type GatewayUserCall = {
     operationId: string;
     gatewayId: string;
     slug: string;
-}) => Promise<void>;
-export type RestoreSourceSchedules = (input: {
+};
+type ScheduleCall = GatewayUserCall & {
     uid: string;
-    operationId: string;
-    gatewayId: string;
-    slug: string;
-}) => Promise<ScheduleTransferRestored>;
+};
+export type ResumeSourceIngress = (input: GatewayUserCall) => Promise<void>;
+export type RestoreSourceSchedules = (input: ScheduleCall) => Promise<ScheduleTransferRestored>;
+export type ReadSourceHome = (input: GatewayUserCall) => Promise<SourceHome>;
+export type DiscardTargetCopy = (input: GatewayUserCall) => Promise<{
+    wasMounted: boolean;
+}>;
 export interface StrandedSourceGatewayCalls {
     resumeSourceIngress: ResumeSourceIngress;
     restoreSourceSchedules: RestoreSourceSchedules;
+    readSourceHome: ReadSourceHome;
+    discardTargetCopy: DiscardTargetCopy;
+    settleSchedulesWithoutHome: RestoreSourceSchedules;
 }
 export interface StrandedSourceRestoreDeps extends StrandedSourceGatewayCalls {
     store: PlatformStateStore;
     log: (message: string) => void;
     now?: () => Date;
 }
-export declare class StrandedSourceResumeFailed extends Error {
+export declare class StrandedSourceGatewayCallFailed extends Error {
     readonly gatewayId: string;
     readonly operationId: string;
     readonly gatewayAnswered: boolean;
+    readonly code: "source-resume-failed" | "target-discard-failed";
+    constructor(input: {
+        gatewayId: string;
+        operationId: string;
+        code: StrandedSourceGatewayCallFailed["code"];
+        message: string;
+        cause: unknown;
+    });
+}
+export declare class StrandedSourceResumeFailed extends StrandedSourceGatewayCallFailed {
     constructor(source: StrandedSource, cause: unknown);
 }
-export declare function readStrandedSource(store: PlatformStateStore, uid: string): Promise<StrandedSource>;
+export declare function readStrandedSource(store: PlatformStateStore, uid: string, now: number): Promise<StrandedSource>;
 export declare function restoreStrandedSourceServing(deps: StrandedSourceRestoreDeps, expected: StrandedSource): Promise<StrandedSourceRestored>;
 export declare function strandedSourceRestoreOutcome(restored: Pick<StrandedSourceRestored, "slug" | "gatewayId" | "schedulesRestored" | "sourceDraining">): NormalFleetMutationResult;
 export interface StrandedSourceGatewayDeps {
@@ -59,3 +79,4 @@ export interface StrandedSourceGatewayDeps {
     now?: () => number;
 }
 export declare function strandedSourceGatewayCalls(deps: StrandedSourceGatewayDeps): StrandedSourceGatewayCalls;
+export {};

@@ -90,6 +90,7 @@ function happyClient(): MigrationClient & { calls: string[] } {
   const calls: string[] = [];
   return {
     abortImport: vi.fn(async () => undefined),
+    listExportPaths: vi.fn(async () => { throw new Error("happyClient does not list export paths"); }),
     scheduler: vi.fn(async ({ migrationId, phase }) => ({ operationId: migrationId, phase, agentIds: ["octogee-alice-coach"], drained: true, snapshot: { retainedJobIds: [] } })),
     schedules: vi.fn(async (request: Parameters<MigrationClient["schedules"]>[0]) => {
       calls.push(`schedules:${request.gatewayId}:${request.op}`);

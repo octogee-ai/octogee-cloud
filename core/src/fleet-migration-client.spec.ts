@@ -445,6 +445,41 @@ describe("MigrationClient.unmount", () => {
   });
 });
 
+describe("MigrationClient.listExportPaths", () => {
+  const client = (handler: () => Response) => {
+    const captured = captureFetch(handler);
+    return { ...captured, client: createMigrationClient({ transferState: transferNotUnderTest, privateKey: PRIVATE_KEY, resolveGatewayUrl: () => "https://fleet.example.com", fetch: captured.fakeFetch }) };
+  };
+  const list = (c: ReturnType<typeof createMigrationClient>) => c.listExportPaths({ migrationId: "m1", gatewayId: "gw-source", slug: "alice", mode: "keys" });
+
+  it("POSTs the signed mode to /export-paths/{gatewayId} and answers the listed sources", async () => {
+    const sources = [{ cwd: "/home/node/.octogee", path: "customer-keys/alice" }];
+    const { calls, client: c } = client(() => Response.json({ migrationId: "m1", slug: "alice", sources }));
+
+    await expect(list(c)).resolves.toEqual(sources);
+
+    expect(calls[0].url).toBe("https://fleet.example.com/export-paths/gw-source");
+    expect(JSON.parse(calls[0].body!)).toEqual({ migrationId: "m1", slug: "alice", mode: "keys" });
+    expect(calls[0].headers[SIGNATURE_HEADER.toLowerCase()]).toBe(signFleetRequest(PRIVATE_KEY, gatewayScopedJobId("m1", "gw-source"), calls[0].body!));
+  });
+
+  it("answers no sources when the gateway has nothing to export", async () => {
+    const { client: c } = client(() => Response.json({ error: "no export paths", message: "nothing to export" }, { status: 404 }));
+
+    await expect(list(c)).resolves.toEqual([]);
+  });
+
+  it.each<[string, () => Response, string]>([
+    ["a 404 from a route the gateway does not serve", () => Response.json({ error: "not found" }, { status: 404 }), "404"],
+    ["a failed listing", () => Response.json({ error: "export-paths failed" }, { status: 500 }), "500"],
+    ["an answer for another migration", () => Response.json({ migrationId: "m2", slug: "alice", sources: [] }), "acknowledgement mismatch"],
+  ])("throws on %s", async (_name, handler, message) => {
+    const { client: c } = client(handler);
+
+    await expect(list(c)).rejects.toThrow(message);
+  });
+});
+
 describe("MigrationClient verification errors", () => {
   it("retains structured readiness details for scoped recovery without parsing error messages", async () => {
     const details = {
