@@ -1056,18 +1056,23 @@ final copy are admitted. When the gateway confirms, the route restores the
 schedules the move took off the source at `quiesce-source`, if the move stored
 a schedule transfer that is not yet restored.
 
-For a final copy that failed between shared gateways, it first ends a
-`pending` move in its own transaction: the move becomes `failed` with
-`rolledBack: false`, its next attempt and wait are cleared, and its error
-records that restore-serving ended it. The transaction is fenced on the
-move still being unclaimed, so the move runner cannot claim it meanwhile.
-Then, under the move's migration id:
+For a final copy that failed between shared gateways, it first asks the
+source, under the move's migration id, which of the user's home it holds,
+through the gateway's export path listing. A source that holds part of the
+home (the user's key without the rest, or the reverse) is refused with
+`fleet-state-changed` before anything changes: the move, the target's copy and
+the assignment stay as they are. Otherwise:
 
-1. It discards the copy the move staged on the target: it aborts the target's
-   `keys`, `pre` and `final` imports and unmounts the user there. A target
-   that still had the user mounted is logged as a warning.
-2. It asks the source which of the user's home it holds, through the
-   gateway's export path listing.
+1. It ends a `pending` move in its own transaction: the move becomes `failed`
+   with `rolledBack: false`, its next attempt and wait are cleared, and its
+   error records that restore-serving ended it. The transaction is fenced on
+   the move still being unclaimed, so the move runner cannot claim it
+   meanwhile.
+2. It discards the copy the move staged on the target: it aborts the target's
+   `keys`, `pre` and `final` imports and unmounts the user there, under the
+   move's migration id. A target that still had the user mounted is logged as
+   a warning.
+3. It reopens the source:
    - **The home is present** (the user's key and the rest of the home): it
      resumes the ingress with `/resume`. The final copy released the user's
      agents from the source's roster and kept a rollback activation manifest
@@ -1080,8 +1085,6 @@ Then, under the move's migration id:
      assignment serves again. A schedule transfer that holds no schedules is
      recorded restored to the source; one that holds schedules stays
      unrestored and is logged as an error.
-   - **Part of the home**: it refuses with `fleet-state-changed`; the source
-     can neither resume nor remount the user.
 
 In both shapes it then marks the assignment `serving` under the failed
 operation, which clears the migration fence. The route acts on the source it

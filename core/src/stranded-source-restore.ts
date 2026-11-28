@@ -543,12 +543,12 @@ async function readSourceHome(deps: StrandedSourceRestoreDeps, source: StrandedS
 async function reopenAfterFinalCopy(deps: StrandedSourceRestoreDeps, inspected: InspectedSource): Promise<SourceIngress> {
   const { source } = inspected;
   const { uid, slug, gatewayId, operationId } = source;
-  if (inspected.movePending) await endPendingMove(deps, source);
-  await discardTargetCopy(deps, source);
   const home = await readSourceHome(deps, source);
   if (home === "partial") {
     refuse([STATE_CHANGED, `${gatewayId} holds part of the home of ${slug} without the rest; it can neither resume nor mount it from durable state`]);
   }
+  if (inspected.movePending) await endPendingMove(deps, source);
+  await discardTargetCopy(deps, source);
   if (home === "absent") {
     deps.log(
       `[stranded-source] ${gatewayId} holds no home for uid=${uid} slug=${slug} after operation ${operationId}; ` +

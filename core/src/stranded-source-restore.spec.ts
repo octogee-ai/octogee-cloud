@@ -776,7 +776,7 @@ describe("a move between shared gateways that failed at its final copy after the
 
     const restored = await h.restore();
 
-    expect(order).toEqual(["target discarded while the move is failed", "home read while the move is failed"]);
+    expect(order).toEqual(["home read while the move is pending", "target discarded while the move is failed"]);
     expect(h.discardTargetCopy.mock.calls).toEqual([[{ operationId: OP, gatewayId: TARGET, slug: SLUG }]]);
     expect(h.readSourceHome.mock.calls).toEqual([[{ operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
     expect(h.resumeSourceIngress).not.toHaveBeenCalled();
@@ -808,7 +808,7 @@ describe("a move between shared gateways that failed at its final copy after the
 
     const restored = await h.restore();
 
-    expect(order).toEqual(["discard target", "home", "resume", "schedules"]);
+    expect(order).toEqual(["home", "discard target", "resume", "schedules"]);
     expect(h.resumeSourceIngress.mock.calls).toEqual([[{ operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
     expect(h.restoreSourceSchedules.mock.calls).toEqual([[{ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
     expect(h.settleSchedulesWithoutHome).not.toHaveBeenCalled();
@@ -828,7 +828,7 @@ describe("a move between shared gateways that failed at its final copy after the
 
     expect(error).toBeInstanceOf(StrandedSourceGatewayCallFailed);
     expect(error).toMatchObject({ gatewayId: TARGET, operationId: OP, gatewayAnswered: false, code: "target-discard-failed" });
-    expect(h.readSourceHome).not.toHaveBeenCalled();
+    expect(h.readSourceHome).toHaveBeenCalledTimes(1);
     expect(records.get(OPERATION)).toMatchObject({ status: "failed" });
     expect(records.get(ASSIGNMENT)).toMatchObject({ state: "quiescing" });
 
@@ -837,16 +837,19 @@ describe("a move between shared gateways that failed at its final copy after the
     expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving" });
   });
 
-  it("refuses a source that holds part of the user's home without the user's key", async () => {
-    const records = failedAtFinalCopy();
+  it("refuses a source that holds part of the user's home before it ends the move or touches the target", async () => {
+    const records = retryingWithoutSourceHome();
+    const before = snapshot(records);
     const h = harness(records, async () => undefined, async () => "none", async () => "partial");
 
     const refused = await refusal(h.restore());
 
     expect(refused).toMatchObject({ reasonCode: "fleet-state-changed" });
     expect(refused.message).toContain("part of the home");
+    expect(h.discardTargetCopy).not.toHaveBeenCalled();
     expect(h.resumeSourceIngress).not.toHaveBeenCalled();
-    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "quiescing" });
+    expect(h.settleSchedulesWithoutHome).not.toHaveBeenCalled();
+    expect(snapshot(records)).toBe(before);
   });
 
   const refusals: Array<[string, () => Records, (records: Records) => void, string, string]> = [

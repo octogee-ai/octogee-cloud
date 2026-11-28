@@ -426,13 +426,13 @@ async function readSourceHome(deps, source) {
 async function reopenAfterFinalCopy(deps, inspected) {
     const { source } = inspected;
     const { uid, slug, gatewayId, operationId } = source;
-    if (inspected.movePending)
-        await endPendingMove(deps, source);
-    await discardTargetCopy(deps, source);
     const home = await readSourceHome(deps, source);
     if (home === "partial") {
         refuse([STATE_CHANGED, `${gatewayId} holds part of the home of ${slug} without the rest; it can neither resume nor mount it from durable state`]);
     }
+    if (inspected.movePending)
+        await endPendingMove(deps, source);
+    await discardTargetCopy(deps, source);
     if (home === "absent") {
         deps.log(`[stranded-source] ${gatewayId} holds no home for uid=${uid} slug=${slug} after operation ${operationId}; ` +
             `no ingress to resume, the gateway mounts the user from durable state once it serves again`);
