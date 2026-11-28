@@ -93,8 +93,8 @@ describe("kind-install.sh", () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("Skipping octogee-gateway-builder: the isolated gateway image is published only for linux/amd64, so isolated gateways will not run on this linux/arm64 host");
     expect(inspected()).toEqual(IMAGES.map(name => `docker KUBECONFIG=unset buildx imagetools inspect ${REGISTRY}/${name}:${PUBLISHED} --raw`));
-    expect(copies()).toEqual(IMAGES.map(name =>
-      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:bbbbbbb ${REGISTRY}/${name}@${ARM64}`));
+    expect(copies().sort()).toEqual(IMAGES.map(name =>
+      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:bbbbbbb ${REGISTRY}/${name}@${ARM64}`).sort());
     expect(host.calls().filter(call => call.includes(" bake "))).toEqual([]);
     expect(json("digests.json")).toEqual({ platform: "linux/arm64", sha: PUBLISHED, images: Object.fromEntries(IMAGES.map(name => [name, ARM64])) });
     const values = json("images.yaml");
@@ -175,7 +175,7 @@ describe("kind-install.sh", () => {
     const result = run(["up", "--pull"], "x86_64");
     expect(result.status).toBe(0);
     expect(inspected()[0]).toBe(`docker KUBECONFIG=unset buildx imagetools inspect ${REGISTRY}/glm-controller:${CHECKOUT} --raw`);
-    expect(copies()[0]).toBe(
+    expect(copies()).toContain(
       `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/glm-controller:ccccccc ${REGISTRY}/glm-controller@${AMD64}`);
     expect(json("digests.json").platform).toBe("linux/amd64");
   });

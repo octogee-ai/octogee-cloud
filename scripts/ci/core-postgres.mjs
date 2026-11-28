@@ -32,7 +32,10 @@ function prepareNativeCheckout(directory, sourceSha, run, env) {
     });
     run("git", ["-C", checkout, "checkout", "--detach", sourceSha]);
     run("corepack", ["pnpm", "--filter", ".", "install", "--frozen-lockfile", "--ignore-scripts"], { cwd: checkout, env });
-    if (staging && isValidNativeCheckout(staging)) {
+    if (staging) {
+      if (!isValidNativeCheckout(staging)) {
+        throw new Error("Prepared Native checkout is incomplete");
+      }
       rmSync(cachedCheckout, { recursive: true, force: true });
       renameSync(staging, cachedCheckout);
       return cachedCheckout;

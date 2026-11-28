@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -170,7 +170,12 @@ describe("required core PostgreSQL CI", () => {
       rmSync(cached, { recursive: true, force: true });
       preparationFails = true;
       expect(() => runCorePostgresChecks()).toThrow("frozen dependency preparation failed");
-      expect(existsSync(cached)).toBe(false);
+      expect(readdirSync(cacheDir)).toEqual([]);
+
+      preparationFails = false;
+      exec.mockImplementation(baseImpl);
+      expect(() => runCorePostgresChecks()).toThrow("Prepared Native checkout is incomplete");
+      expect(readdirSync(cacheDir)).toEqual([]);
     } finally {
       rmSync(cacheDir, { recursive: true, force: true });
     }
