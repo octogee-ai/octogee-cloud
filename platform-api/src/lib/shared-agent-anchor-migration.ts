@@ -181,17 +181,17 @@ function sharedSurgeUserCurrent(user: Stored<PlatformUserRecord> | null, { gatew
 }
 
 function isStrandedSourceResume(operation: StoredFields, input: StoredFields, gatewayId: string): boolean {
-  return gatewayId === input.fromGatewayId && operation.status === "failed" && operation.rolledBack !== true;
+  return gatewayId === input.fromGatewayId &&
+    operation.status === "failed" &&
+    operation.rolledBack === false &&
+    operation.schedulerHandoffReleased !== true;
 }
 
 function migrationClaimStartedAt(operation: StoredFields, input: StoredFields, gatewayId: string): number | null {
   if (Number.isSafeInteger(operation.startedAt) && operation.startedAt > 0) return operation.startedAt;
   if (!isStrandedSourceResume(operation, input, gatewayId)) return null;
   const lastAttemptStartedAt = Array.isArray(operation.attemptHistory) ? operation.attemptHistory.at(-1)?.startedAt : undefined;
-  for (const candidate of [lastAttemptStartedAt, operation.firstStartedAt, operation.completedAt]) {
-    if (Number.isSafeInteger(candidate) && candidate > 0) return candidate;
-  }
-  return null;
+  return Number.isSafeInteger(lastAttemptStartedAt) && lastAttemptStartedAt > 0 ? lastAttemptStartedAt : null;
 }
 
 function activeMigrationClaimStartedAt(operation: StoredFields, input: StoredFields, gatewayId: string, operationId: string): number | null {

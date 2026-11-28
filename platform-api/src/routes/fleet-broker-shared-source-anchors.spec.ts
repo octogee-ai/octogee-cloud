@@ -156,6 +156,9 @@ describe("a stranded shared source resuming after a failed non-cutover move", ()
 
   it.each([
     ["rolled back", { status: "failed", rolledBack: true, completedAt: NOW - 10 }],
+    ["failed without rolledBack=false", { status: "failed", completedAt: NOW - 10 }],
+    ["failed with handoff released", { status: "failed", rolledBack: false, schedulerHandoffReleased: true, completedAt: NOW - 10 }],
+    ["failed with no claim startedAt", { status: "failed", rolledBack: false, startedAt: null, completedAt: NOW - 10 }],
     ["committed cutover", { status: "failed", rolledBack: false, cutoverCommittedAt: NOW - 15, completedAt: NOW - 10 }],
     ["pending", { status: "pending", startedAt: null }],
   ])("still refuses the source gateway when the move %s", async (_label, operationPatch) => {
