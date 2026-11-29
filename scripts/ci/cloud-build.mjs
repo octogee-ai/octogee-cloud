@@ -80,7 +80,27 @@ function cacheFor(cache, name, platform) {
   return { "cache-from": [`type=gha,scope=${scope}`], "cache-to": [`type=gha,scope=${scope},mode=max`] };
 }
 
-function outputFor({ name, registry, push, load, tagPrefix, short }) {
+function resolvedBaseTags({ load, push, tagPrefix, baseTag, isolatedBaseTag }, wanted) {
+  if (!baseTag && !isolatedBaseTag) return {};
+  if (!load && !push) throw new Error("Base image tags require load or push");
+  if (!tagPrefix) throw new Error("A tag prefix is required to load or push tagged images");
+  const tags = {};
+  if (baseTag) {
+    if (!/^inputs-[a-f0-9]{64}$/.test(baseTag)) throw new Error("An immutable gateway base tag is required");
+    if (!wanted.has(GATEWAY_BASE)) throw new Error(`${GATEWAY_BASE} is not in this build plan`);
+    tags[GATEWAY_BASE] = baseTag;
+  }
+  if (isolatedBaseTag) {
+    if (!/^inputs-[a-f0-9]{64}-builder-[a-f0-9]{12}$/.test(isolatedBaseTag)) throw new Error("An immutable isolated gateway base tag is required");
+    if (baseTag && !isolatedBaseTag.startsWith(`${baseTag}-`)) throw new Error("Isolated gateway base tag must derive from the gateway base tag");
+    if (!wanted.has(ISOLATED_BASE)) throw new Error(`${ISOLATED_BASE} is not in this build plan`);
+    tags[ISOLATED_BASE] = isolatedBaseTag;
+  }
+  return tags;
+}
+
+function outputFor({ name, registry, push, load, tagPrefix, short, baseTags }) {
+  if (baseTags?.[name]) return { output: [load ? "type=docker" : "type=image,push=true"], tags: [`${tagPrefix}${name}:${baseTags[name]}`] };
   if (unpublished.includes(name)) return { output: ["type=cacheonly"] };
   if (load || push) {
     if (!tagPrefix) throw new Error("A tag prefix is required to load or push tagged images");
@@ -90,8 +110,9 @@ function outputFor({ name, registry, push, load, tagPrefix, short }) {
 }
 
 const planOptions = ({
-  registry, sha, platform, root = ".", context = root, load = false, push = false, tagPrefix = "", cache = "", images = imagesFor(platform),
-}) => ({ registry, sha, platform, root, context, load, push, tagPrefix, cache, images });
+  registry, sha, platform, root = ".", context = root, load = false, push = false, tagPrefix = "", cache = "",
+  baseTag = "", isolatedBaseTag = "", images = imagesFor(platform),
+}) => ({ registry, sha, platform, root, context, load, push, tagPrefix, cache, baseTag, isolatedBaseTag, images });
 
 const revisionLabel = sha => ({ labels: { "org.opencontainers.image.revision": sha } });
 
@@ -122,9 +143,10 @@ export function cloudBakePlan(input) {
   checkImages(images, platform);
   const wanted = new Set(images);
   for (const image of images) (stagesOf[image] ?? []).forEach(stage => wanted.add(stage));
+  const baseTags = resolvedBaseTags(options, wanted);
   const gateway = [...wanted].some(name => name.startsWith("octogee-gateway") || name === "gateway-edge") ? gatewayTargets(registry, sha, root, wanted) : {};
-  const target = Object.fromEntries([...wanted].map(name => [name, bakeTarget(name, sourceFor(name, gateway, options), options)]));
-  return { group: { default: { targets: images } }, target };
+  const target = Object.fromEntries([...wanted].map(name => [name, bakeTarget(name, sourceFor(name, gateway, options), { ...options, baseTags })]));
+  return { group: { default: { targets: [...Object.keys(baseTags), ...images] } }, target };
 }
 
 export function digestsFromMetadata(metadata, images = PLATFORM_IMAGES) {
@@ -382,7 +404,10 @@ async function publish(opts) {
 const COMMANDS = {
   plan: opts => cloudBakePlan({
     registry: opts.registry, sha: opts.sha, platform: opts.platform, root: opts.root, context: opts.context ?? opts.root,
-    load: opts.load === true, push: opts.push === true, tagPrefix: opts["tag-prefix"], cache: opts.cache, ...selectedImages(opts),
+    load: opts.load === true, push: opts.push === true, tagPrefix: opts["tag-prefix"], cache: opts.cache,
+    baseTag: typeof opts["base-tag"] === "string" ? opts["base-tag"] : "",
+    isolatedBaseTag: typeof opts["isolated-base-tag"] === "string" ? opts["isolated-base-tag"] : "",
+    ...selectedImages(opts),
   }),
   digests: opts => {
     if (!PLATFORMS.includes(opts.platform)) throw new Error(`Unsupported platform: ${opts.platform}`);
