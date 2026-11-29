@@ -304,6 +304,123 @@ Record what the path held, then replace the pod. Remove each diagnostic once
 the selected base names the path, or logs the stack and cause of a reload
 failure, natively.
 
+### November 29 main refresh
+
+The operator selected OpenClaw main
+`153168fd09e4d74b508a71cf966aecf1e5d6753b` (256 commits ahead of November 28
+afternoon selection `c384d2919a1`) for independent qualification. The
+[exact-tip push run](https://github.com/openclaw/openclaw/actions/runs/46267461594)
+passed `security-fast` and skipped the other 40 jobs, including preflight, core
+and extension lint and typechecks, PostgreSQL conformance, and the UI and
+platform lanes. The [latest successful scheduled full run](https://github.com/openclaw/openclaw/actions/runs/43129347832)
+remains the November 12 UTC run on `cda0b61ac4d23fb0a5fa5530e37f9e74ce3face5`
+(151 passed, 11 skipped). The nearest completed scheduled run
+([46267421168](https://github.com/openclaw/openclaw/actions/runs/46267421168)
+on `8802e8885de144e87474db36dec1116355d82344`) had 143 passes, 10 skips, and
+15 failures (`checks-ui-e2e-real-gateway (2/2)`, `checks-windows-node-test-1`,
+`checks-ui-e2e (1,2,4,5,6,7,8,9/10)`, `ios-build (tests)`, `check-dependencies`,
+`checks-node-compact-large-9`, `published-driver-update / Published driver update`,
+and `openclaw/ci-gate`). Octogee qualifies the frozen tip independently.
+
+The signed overlay is `a5df6d26a79f21bb2f12e56ddcd1c7dcd18a5006` on
+`ceckert/openclaw:codex/gateway-refresh-20261129`. Comparing with
+`c384d2919a1..gateway-9b8821279d95-20261128` via `git range-diff` preserves
+every retained commit including the Mattermost display-name session title
+commit and both [retained diagnostics](#retained-failure-diagnostics), with
+generated outputs (`packages/gateway-protocol/src/compiled/protocol.generated/predicates.js`,
+`docs/.generated/config-baseline.{counts.json,sha256}`, and
+`docs/reference/database-schemas/worker-access-inventory.md`) regenerated via
+their native generators, plus two targeted additions:
+
+- **Returning detached agent reader revival & tombstone ordering (`4f6f1238af9`):**
+  Returning a detached multi-agent user (`agents.restoreMany` or `agents.create`)
+  to a shared gateway that had previously detached their agents failed
+  `config:reload` with `SQLite worker database path must identify a regular file:
+  .../openclaw-agent.sqlite (found regular file)`. `publishRetainedAgentRoster`
+  and `createAgent` notified `config-reload` before clearing retired-reader
+  fences (`readers.deleted`), and cleared `agent_deletion_journal` tombstones
+  before calling `reviveAgentDatabasesAfterConfigCommit`, letting reload's
+  `loadAdmittedAuthStores` see `isDeleted() === false` while `readers.deleted`
+  still fenced the agent's database. Post-commit bookkeeping now attaches via a
+  private `WeakMap` (`attachConfigWriteAfterCommit` in
+  `src/config/runtime-write-application.ts`, zero public SDK surface expansion)
+  so both `agents.restoreMany` and `agents.create` revive retired readers first,
+  then settle tombstones, and only then notify reload listeners (and exact
+  replay preserves the same revive-before-settle order). `prepareSqliteWorkerDatabaseAdmission`
+  also reports a clear retired-agent fence error before falling through to
+  `createNonRegularDatabasePathError`. Remove once upstream fixes this ordering
+  and error boundary natively.
+- **Plugin SDK declaration ratchet (`a5df6d26a79`):** Upstream `153168fd09e`
+  added 372 lines of `src/plugin-sdk/embedding-native-{bedrock,google,runtime}.ts`,
+  growing `dist/plugin-sdk/*.d.ts` from `5,380,222` bytes (Nov 28 pm) to
+  `5,385,881` bytes (+345 bytes over the `5,385,536`-byte ceiling enforced
+  outside GitHub Actions). Raised `MAX_PUBLIC_PLUGIN_SDK_DECLARATION_BYTES` from
+  `5_320_000` to `5_330_000` (`scripts/lib/plugin-sdk-declaration-budget.mts`).
+  Remove once upstream updates the ratchet.
+
+All necessary authorization, membership, strict-stop, retired-agent cleanup
+custody, Doctor planning, cron migration/rebind, and recovery boundaries remain
+intact. None of the seven open upstream PRs
+([#167431](https://github.com/openclaw/openclaw/pull/167431),
+[#178755](https://github.com/openclaw/openclaw/pull/178755),
+[#186891](https://github.com/openclaw/openclaw/pull/186891),
+[#186893](https://github.com/openclaw/openclaw/pull/186893),
+[#189418](https://github.com/openclaw/openclaw/pull/189418),
+[#193636](https://github.com/openclaw/openclaw/pull/193636),
+[#196215](https://github.com/openclaw/openclaw/pull/196215)) merged into this
+base.
+
+#### Checks and qualification
+
+- **Focused local checks:** `pnpm install --frozen-lockfile` (pinned pnpm
+  `12.15.0` on Node `24.22.2`), `pnpm tsgo:prod`, `pnpm tsgo:scripts`,
+  `pnpm config:channels:check`, `pnpm gateway:validators:check`,
+  `pnpm config:docs:check`, `pnpm db:worker-inventory:check`, and
+  `pnpm check --stage policy` passed. New regression tests in
+  `src/gateway/server.agents.config-readiness.test.ts` (7/7),
+  `src/gateway/server-methods/agents-restore-many.test.ts` (5/5), and
+  `src/infra/sqlite-database-admission.retired-custody.test.ts` (2/2) failed red
+  before the fix and passed green after, alongside focused suites covering
+  `sqlite-worker-identity`, `config-reload-candidates`,
+  `server-reload-agent-databases`, `runtime-snapshot`, `mutate`, `agent-create`,
+  `plugin-sdk-declaration-budget`, Mattermost, and `chat-pane-participants`.
+- **Lint:** Direct `oxlint` on all 14 files touched by the returning-agent fix
+  and ratchet bump reported 0 warnings and 0 errors, with zero new
+  `check-line-cap-ratchet` growth (`agent-create.ts` and `mutate.ts` remain
+  within baseline). Across all 450 overlay-modified files, `oxlint` reported 0
+  warnings and inherited `max-lines` errors (`run-attempt-dispatch.ts`,
+  `packages/gateway-protocol/src/schema/cron.ts`, `server-methods/cron.ts`, and
+  `server-plugins.session-facts.test.ts`).
+- **Linux package and installer builds:**
+  [94714e8a-cc82-46b3-a231-f3819fcd2d80](https://console.cloud.google.com/cloud-build/builds;region=us-central1/94714e8a-cc82-46b3-a231-f3819fcd2d80)
+  passed `build-and-pack`, `checkpoint-verified-archive-outputs`, and
+  `verify-installed-pair` (production and script typechecks, generated-output
+  checks, policy stage, focused retired-custody/roster/readiness tests including
+  the new returning-agent regression test, `pnpm build package`, clean-source
+  checks, matching `dist/build-info.json`, sequential root + Mattermost packing,
+  `scripts/check-openclaw-package-tarball.mjs`, all 25 patched npm distribution
+  controls, installed pair matching, and Browser resource projection); its
+  Docker step omitted `DOCKER_BUILDKIT=1`, so
+  [e7dbf680-63a5-43ff-8fa5-962ecd8fa556](https://console.cloud.google.com/cloud-build/builds;region=us-central1/e7dbf680-63a5-43ff-8fa5-962ecd8fa556)
+  verified `linux-full-plugin-installer` on `gateway/Dockerfile.base` with
+  BuildKit against the exact SHA-256-verified checkpointed archives (bundled
+  trust, Codex/Parallel source matches, and three Codex native hooks passed).
+- **PostgreSQL 16 + pgvector 0.8.7 qualification (parallelized):**
+  [ab314762-eeca-4969-8402-6fc13cb28968](https://console.cloud.google.com/cloud-build/builds;region=us-central1/ab314762-eeca-4969-8402-6fc13cb28968)
+  ran in parallel with packaging and passed routine-catalog regeneration, 24/24
+  native conformance tests, and the installed pin-roll from `e9c9cd30` using the
+  restricted gateway role.
+
+The [GitHub prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-a5df6d26a79f-20261129)
+uses the published write-once object names. Readback verified each complete
+SHA-256 at its exact GCS generation, and the mirror assets match the exact same
+hashes.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-de5dcc92.tgz` | `1795973189010535` | `de5dcc922442ae8cabd9d43803b5b8d2b41b0eadd5e06fbcbd745dbbf435d7fe` |
+| `openclaw-mattermost-6839a292.tgz` | `1795973191637379` | `6839a292a9cbcb0764ac65d75787343350ff8c64e67feb72420275e6693d0dff` |
+
 ### November 28 afternoon main refresh
 
 The operator selected OpenClaw main
