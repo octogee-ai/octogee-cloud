@@ -1,12 +1,18 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
+import type { FundedBudget } from "./budget.js";
 import type { OwnerModelBrokerGrant } from "./limits.js";
 import {
   CHARGE_AT_COST,
   createModelBrokerRailRegistry,
+  FUNDED_BUDGET_RAIL_ID,
   operatorRail,
   operatorRailRegistry,
+  platformBalanceLedger,
+  platformRailRegistry,
+  PREPAID_BALANCE_RAIL_ID,
   requireSpendWindowAllowance,
+  SPEND_WINDOW_RAIL_ID,
   UnknownModelBrokerRailError,
   type ModelBrokerRail,
 } from "./rails.js";
@@ -218,5 +224,234 @@ describe("operator rail spend throttle", () => {
 
   it("ignores spend on the owner's own credential", () => {
     expect(operatorRail.throttle({ ...under, weekCostUsd: 20, onOwnerCredential: true }).blocked).toBe(false);
+  });
+});
+
+describe("platform rail registry", () => {
+  const registry = platformRailRegistry();
+
+  it("registers operator, spend_window, prepaid_balance, and funded_budget rails", () => {
+    expect(registry.defaultRailId).toBe("operator");
+    expect(registry.railIds).toEqual([
+      "operator",
+      SPEND_WINDOW_RAIL_ID,
+      PREPAID_BALANCE_RAIL_ID,
+      FUNDED_BUDGET_RAIL_ID,
+    ]);
+    expect(registry.balanceLedger("u1")).toEqual(platformBalanceLedger("u1"));
+  });
+
+  describe("spend_window rail", () => {
+    const rail = registry.rail(SPEND_WINDOW_RAIL_ID);
+
+    it("degrades house-only grants onto the house model and 429s when the window is exhausted", async () => {
+      const usageStore = new InMemoryModelBrokerUsageStore();
+      const houseGrant = grant({
+        rail: SPEND_WINDOW_RAIL_ID,
+        limits: { spendWindowUsd: 5, spendWeekUsd: 20, requestsPerMinute: null },
+        policy: { freeTier: true, houseFallback: true },
+      });
+      const ctx = { grant: houseGrant, gatewayId: "g1", ownerUid: "u1", usageStore, now: () => 1_000 };
+
+      expect(rail.requiresGate(houseGrant, "u1")).toBe(true);
+      expect(await rail.gate(ctx, { spendWindowUsd: 5, spendWeekUsd: 20 })).toMatchObject({
+        kind: "state",
+        degrade: true,
+        degradeReason: "house_only",
+        houseModelDial: true,
+      });
+
+      await usageStore.recordUsage({
+        eventId: "e1",
+        requestId: "r1",
+        provider: "anthropic",
+        gatewayId: "g1",
+        ownerUid: "u1",
+        model: "claude-haiku-4-5",
+        usage: { inputTokens: 0, outputTokens: 0, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+        method: "POST",
+        path: "/v1/messages",
+        upstreamStatus: 200,
+        now: 1_000,
+        chargeUsd: 6,
+      });
+
+      const denied = await rail.gate(ctx, { spendWindowUsd: 5, spendWeekUsd: 20 });
+      expect(denied).toMatchObject({ kind: "denied", decision: { allowed: false, status: 429 } });
+    });
+
+    it("falls back to prepaid balance on exhaustion when houseFallback is false and applies priceMultiplier", async () => {
+      const usageStore = new InMemoryModelBrokerUsageStore();
+      usageStore.setBalance(platformBalanceLedger("u1"), 12);
+      const paidGrant = grant({
+        rail: SPEND_WINDOW_RAIL_ID,
+        policy: { freeTier: false, houseFallback: false },
+        priceMultiplier: 1.25,
+      });
+      const ctx = { grant: paidGrant, gatewayId: "g1", ownerUid: "u1", usageStore, now: () => 1_000 };
+
+      const outcome = await rail.budgetExhausted(ctx);
+      expect(outcome).toEqual({
+        kind: "state",
+        degrade: false,
+        degradeReason: null,
+        windowCostUsd: null,
+        weekCostUsd: null,
+        balanceUsd: 12,
+      });
+      expect(rail.meter({ grant: paidGrant, gate: { ...allowed, balanceUsd: 12 }, ownerUid: "u1" })).toEqual({
+        countsTowardSpendWindow: false,
+        charge: { priceMultiplier: 1.25, balanceDebit: platformBalanceLedger("u1") },
+      });
+
+      usageStore.setBalance(platformBalanceLedger("u1"), 0);
+      expect(await rail.budgetExhausted(ctx)).toMatchObject({
+        kind: "denied",
+        decision: { allowed: false, status: 402 },
+      });
+    });
+  });
+
+  describe("prepaid_balance rail", () => {
+    const rail = registry.rail(PREPAID_BALANCE_RAIL_ID);
+
+    it("forwards when balance is positive and bills with grant priceMultiplier", async () => {
+      const usageStore = new InMemoryModelBrokerUsageStore();
+      usageStore.setBalance(platformBalanceLedger("u1"), 5);
+      const prepaidGrant = grant({
+        rail: PREPAID_BALANCE_RAIL_ID,
+        policy: { freeTier: false, houseFallback: false },
+        priceMultiplier: 1.4,
+      });
+      const ctx = { grant: prepaidGrant, gatewayId: "g1", ownerUid: "u1", usageStore, now: () => 1_000 };
+
+      expect(rail.requiresGate(prepaidGrant, "u1")).toBe(true);
+      expect(await rail.gate(ctx, { spendWindowUsd: null, spendWeekUsd: null })).toMatchObject({
+        kind: "state",
+        degrade: false,
+        balanceUsd: 5,
+      });
+      expect(rail.meter({ grant: prepaidGrant, gate: { ...allowed, balanceUsd: 5 }, ownerUid: "u1" })).toEqual({
+        countsTowardSpendWindow: false,
+        charge: { priceMultiplier: 1.4, balanceDebit: platformBalanceLedger("u1") },
+      });
+    });
+
+    it("degrades to house model when empty and houseFallback is true, or denies 402 when false", async () => {
+      const usageStore = new InMemoryModelBrokerUsageStore();
+      const withFallback = grant({
+        rail: PREPAID_BALANCE_RAIL_ID,
+        policy: { freeTier: false, houseFallback: true },
+      });
+      const withoutFallback = grant({
+        rail: PREPAID_BALANCE_RAIL_ID,
+        policy: { freeTier: false, houseFallback: false },
+      });
+
+      expect(await rail.gate(
+        { grant: withFallback, gatewayId: "g1", ownerUid: "u1", usageStore, now: () => 1_000 },
+        { spendWindowUsd: null, spendWeekUsd: null },
+      )).toMatchObject({ kind: "state", degrade: true, degradeReason: "house_only" });
+
+      expect(await rail.gate(
+        { grant: withoutFallback, gatewayId: "g1", ownerUid: "u1", usageStore, now: () => 1_000 },
+        { spendWindowUsd: null, spendWeekUsd: null },
+      )).toMatchObject({ kind: "denied", decision: { allowed: false, status: 402 } });
+    });
+  });
+
+  describe("funded_budget rail", () => {
+    const rail = registry.rail(FUNDED_BUDGET_RAIL_ID);
+    const budget: FundedBudget = {
+      ownerUid: "u1",
+      ledgerCollection: "model_broker_funded_budgets",
+      ledgerKey: "fb-1",
+      ledgerBinding: { grantId: "g-1" },
+      ledgerRetentionMs: 60_000,
+      expiresAtMs: 500_000,
+      capUsd: 2,
+      hardCapUsd: 6,
+      nextCapIncreaseAtMs: null,
+      unlockSchedule: [
+        { atMs: 0, capUsd: 2 },
+        { atMs: 100_000, capUsd: 6 },
+      ],
+      logFields: { campaign: "promo" },
+    };
+
+    function storeWithFunded(chargeUsd: number, balanceUsd = 0) {
+      const usageStore = new InMemoryModelBrokerUsageStore();
+      usageStore.fundedBudgetLedgers.set("fb-1", {
+        ownerUid: "u1",
+        grantId: "g-1",
+        chargeUsd,
+        requestCount: 1,
+        totalTokens: 100,
+        updatedAt: 1_000,
+      });
+      if (balanceUsd > 0) usageStore.setBalance(platformBalanceLedger("u1"), balanceUsd);
+      return usageStore;
+    }
+
+    it("serves funded budget, transitions across unlockSchedule, falls back to prepaid balance, and reports interruptions", async () => {
+      const fundedGrant = grant({
+        rail: FUNDED_BUDGET_RAIL_ID,
+        fundedBudget: budget,
+        priceMultiplier: 1.3,
+      });
+
+      const activeStore = storeWithFunded(1.5);
+      expect(await rail.gate(
+        { grant: fundedGrant, gatewayId: "g1", ownerUid: "u1", usageStore: activeStore, now: () => 10_000 },
+        { spendWindowUsd: null, spendWeekUsd: null },
+      )).toMatchObject({ kind: "state", degrade: false, budgetFunded: true, budgetChargeUsd: 1.5 });
+
+      const waitingStore = storeWithFunded(2);
+      expect(await rail.gate(
+        { grant: fundedGrant, gatewayId: "g1", ownerUid: "u1", usageStore: waitingStore, now: () => 40_000 },
+        { spendWindowUsd: null, spendWeekUsd: null },
+      )).toMatchObject({
+        kind: "denied",
+        decision: {
+          allowed: false,
+          status: 402,
+          budgetInterruption: "awaiting_increase",
+          retryAfterSeconds: 60,
+        },
+      });
+
+      expect(await rail.gate(
+        { grant: fundedGrant, gatewayId: "g1", ownerUid: "u1", usageStore: waitingStore, now: () => 100_000 },
+        { spendWindowUsd: null, spendWeekUsd: null },
+      )).toMatchObject({ kind: "state", degrade: false, budgetFunded: true });
+
+      const fallbackStore = storeWithFunded(6, 9);
+      expect(await rail.gate(
+        { grant: fundedGrant, gatewayId: "g1", ownerUid: "u1", usageStore: fallbackStore, now: () => 120_000 },
+        { spendWindowUsd: null, spendWeekUsd: null },
+      )).toMatchObject({
+        kind: "state",
+        degrade: false,
+        decision: "balance",
+        balanceUsd: 9,
+        budgetFunded: false,
+      });
+      expect(rail.meter({ grant: fundedGrant, gate: { ...allowed, balanceUsd: 9 }, ownerUid: "u1" })).toEqual({
+        countsTowardSpendWindow: false,
+        charge: { priceMultiplier: 1.3, balanceDebit: platformBalanceLedger("u1") },
+      });
+
+      const onBudgetInterruption = vi.fn();
+      const exhaustedStore = storeWithFunded(6, 0);
+      await expect(rail.allowance({
+        usageStore: exhaustedStore,
+        grant: fundedGrant,
+        gatewayId: "g1",
+        ownerUid: "u1",
+        now: 120_000,
+        onBudgetInterruption,
+      })).rejects.toMatchObject({ code: "allowance_exhausted", status: 402 });
+      expect(onBudgetInterruption).toHaveBeenCalledWith({ uid: "u1", reason: "exhausted" });
+    });
   });
 });

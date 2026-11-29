@@ -1,8 +1,14 @@
 import { signingKey } from "../test-setup/signature-keys.js";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as crypto from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import {
+  installDefaultUserEntitlements,
+  installUserEntitlements,
+  staticUserEntitlements,
+  type UserPolicy,
+} from "@octogee/shared/types/user-entitlements";
 
 const internalFetchSpy = vi.fn();
 
@@ -33,6 +39,7 @@ const {
 const userData = {
   byotActive: true,
   username: "smile-wring-011b",
+  planInputs: {},
   provisioning: { openclaw: { status: "complete" } },
   systemConfig: { byot: { provider: "openai", model: "openai/gpt-5" } },
 };
@@ -61,6 +68,10 @@ describe("model credential sync trigger", () => {
     delete process.env.GATEWAY_EDGE_INTERNAL_URL_TEMPLATE;
     delete process.env.INTERNAL_SERVICE_KEY;
     delete process.env.BYOT_SYNC_INTERNAL_SIGNING_SECRET;
+  });
+
+  afterEach(() => {
+    installDefaultUserEntitlements();
   });
 
   it("builds the per-instance gateway-edge URL, never the round-robin gateway alias", () => {
@@ -115,14 +126,13 @@ describe("model credential sync trigger", () => {
       userData,
       env: { K8S_NAMESPACE: "octogee-test", BYOT_SYNC_INTERNAL_SIGNING_SECRET: signingKey },
     });
-    // No dial doc → the compiled defaults ride along; the pod-side derive must
-    // never fall back to its constant on a push while the fleet is dialed away.
     const enriched = {
       freeTierModelRef: "platform-openai/gpt-6-luna",
       builderAgentDefault: {
         primary: "platform-openai/gpt-6.1-terra",
         fallbacks: ["platform-openrouter/z-ai/glm-5.2"],
       },
+      resolvedPolicy: staticUserEntitlements.policy(userData.planInputs),
       ...userData,
     };
     expect(internalFetchSpy).toHaveBeenCalledWith(
@@ -243,6 +253,30 @@ describe("model credential sync trigger", () => {
       }),
     ).not.toThrow();
     await vi.waitFor(() => expect(warn).toHaveBeenCalledWith(expect.stringContaining("503 nope")));
+  });
+
+  it("stamps resolvedPolicy from the installed entitlement resolver onto the signed payload", async () => {
+    const customPolicy: UserPolicy = {
+      modelAccess: "house-only",
+      spendWeekUsd: 25,
+      spendWindowUsd: 5,
+      toolAccess: false,
+      houseFallback: true,
+    };
+    const policySpy = vi.fn(() => customPolicy);
+    installUserEntitlements({ ...staticUserEntitlements, policy: policySpy });
+    internalFetchSpy.mockResolvedValue(new Response("{}", { status: 200 }));
+    const payload = { ...userData, planInputs: { tier: "starter" } };
+
+    await postGatewayModelCredentialSync({
+      gatewayId: "walter",
+      userData: payload,
+      env: { K8S_NAMESPACE: "octogee-test", BYOT_SYNC_INTERNAL_SIGNING_SECRET: signingKey },
+    });
+
+    expect(policySpy).toHaveBeenCalledWith({ tier: "starter" });
+    const body = JSON.parse(internalFetchSpy.mock.calls[0][1].body as string);
+    expect(body.resolvedPolicy).toEqual(customPolicy);
   });
 
   it.each([

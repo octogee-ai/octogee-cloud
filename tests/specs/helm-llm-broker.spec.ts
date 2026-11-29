@@ -15,13 +15,23 @@ interface BrokerContainer {
   image: string;
   command: string[];
   env: EnvVar[];
+  volumeMounts: { name: string; mountPath: string; readOnly?: boolean }[];
 }
 
-function brokerContainer(sets: Record<string, string> = {}): BrokerContainer {
-  const deployment = findDoc(chart.helmTemplate({ sets }), "Deployment", "llm-broker");
+interface BrokerPod {
+  containers: BrokerContainer[];
+  volumes: { name: string; projected?: unknown }[];
+}
+
+function brokerPod(opts: { sets?: Record<string, string>; extraValues?: string } = {}): BrokerPod {
+  const deployment = findDoc(chart.helmTemplate(opts), "Deployment", "llm-broker");
   expect(deployment, "the kind values render the llm-broker Deployment").not.toBeNull();
-  const parsed = parse(deployment!) as { spec: { template: { spec: { containers: BrokerContainer[] } } } };
-  return parsed.spec.template.spec.containers[0];
+  const parsed = parse(deployment!) as { spec: { template: { spec: BrokerPod } } };
+  return parsed.spec.template.spec;
+}
+
+function brokerContainer(sets: Record<string, string> = {}, extraValues?: string): BrokerContainer {
+  return brokerPod({ sets, extraValues }).containers[0];
 }
 
 function env(container: BrokerContainer, name: string): EnvVar | undefined {
@@ -51,5 +61,43 @@ describe("the LLM broker on a platform-only install", () => {
     expect(env(brokerContainer(), "PLATFORM_CREDIT_MARKUP_MULTIPLIER")).toBeUndefined();
     expect(env(brokerContainer({ "llmBroker.prepaidCreditMarkupMultiplier": "1.25" }), "PLATFORM_CREDIT_MARKUP_MULTIPLIER"))
       .toEqual({ name: "PLATFORM_CREDIT_MARKUP_MULTIPLIER", value: "1.25" });
+  });
+
+  it("passes budget interruption webhook and control auth settings only when set", () => {
+    const defaultPod = brokerPod();
+    expect(env(defaultPod.containers[0], "LLM_BROKER_BUDGET_INTERRUPTION_WEBHOOK_URL")).toBeUndefined();
+    expect(env(defaultPod.containers[0], "LLM_BROKER_CONTROL_ALLOWED_SAS")).toBeUndefined();
+    expect(env(defaultPod.containers[0], "LLM_BROKER_CONTROL_TOKEN_AUDIENCE")).toBeUndefined();
+    expect(defaultPod.volumes.map((volume) => volume.name)).not.toContain("kubernetes-api-identity");
+
+    const configuredPod = brokerPod({
+      extraValues: [
+        "llmBroker:",
+        "  budgetInterruptionWebhookUrl: http://product-api:3002/internal/budget-interruption",
+        "  controlAllowedServiceAccounts:",
+        "    - octogee-api",
+        "    - octogee-product-api",
+        "  controlTokenAudience: llm-broker-control",
+      ].join("\n"),
+    });
+    expect(env(configuredPod.containers[0], "LLM_BROKER_BUDGET_INTERRUPTION_WEBHOOK_URL"))
+      .toEqual({ name: "LLM_BROKER_BUDGET_INTERRUPTION_WEBHOOK_URL", value: "http://product-api:3002/internal/budget-interruption" });
+    expect(env(configuredPod.containers[0], "LLM_BROKER_CONTROL_ALLOWED_SAS"))
+      .toEqual({ name: "LLM_BROKER_CONTROL_ALLOWED_SAS", value: "octogee-api,octogee-product-api" });
+    expect(env(configuredPod.containers[0], "LLM_BROKER_CONTROL_TOKEN_AUDIENCE"))
+      .toEqual({ name: "LLM_BROKER_CONTROL_TOKEN_AUDIENCE", value: "llm-broker-control" });
+    expect(configuredPod.containers[0].volumeMounts).toContainEqual({
+      name: "kubernetes-api-identity",
+      mountPath: "/var/run/secrets/kubernetes-api",
+      readOnly: true,
+    });
+    expect(configuredPod.volumes.map((volume) => volume.name)).toContain("kubernetes-api-identity");
+
+    const stringSas = brokerContainer({}, [
+      "llmBroker:",
+      "  controlAllowedServiceAccounts: octogee-api,custom-control-sa",
+    ].join("\n"));
+    expect(env(stringSas, "LLM_BROKER_CONTROL_ALLOWED_SAS"))
+      .toEqual({ name: "LLM_BROKER_CONTROL_ALLOWED_SAS", value: "octogee-api,custom-control-sa" });
   });
 });

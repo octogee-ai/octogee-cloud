@@ -552,9 +552,6 @@ export class InMemoryModelBrokerUsageStore {
 export function createLedgerModelBrokerUsageStore(ledger) {
     return {
         async recordUsage(input) {
-            if (input.balanceDebit || input.fundedBudget) {
-                throw new Error("the platform usage ledger keeps no balance or funded budget");
-            }
             const now = input.now ?? Date.now();
             const cacheWriteTtl = input.cacheWriteTtl ?? "5m";
             const cost = resolveRecordedCost(input, cacheWriteTtl);
@@ -573,6 +570,17 @@ export function createLedgerModelBrokerUsageStore(ledger) {
                 spendPeriods: input.countsTowardSpendWindow === false
                     ? []
                     : [{ period: "window", startMs: windowStartMs }, { period: "week", startMs: weekWindowStartMs(now) }],
+                ...(input.balanceDebit ? { balanceDebitOwnerUid: input.balanceDebit.ownerUid } : {}),
+                ...(input.fundedBudget
+                    ? {
+                        fundedBudget: {
+                            ledgerKey: input.fundedBudget.ledgerKey,
+                            ownerUid: input.fundedBudget.ownerUid,
+                            binding: input.fundedBudget.ledgerBinding,
+                            expiresAtMs: now + input.fundedBudget.ledgerRetentionMs,
+                        },
+                    }
+                    : {}),
             });
         },
         async readWindowUsage(input) {
@@ -589,6 +597,22 @@ export function createLedgerModelBrokerUsageStore(ledger) {
             const windowStartMs = rateWindowStartMs(input.now ?? Date.now());
             const ownerKey = rateWindowOwnerKey(input);
             return { ownerKey, windowStartMs, requestCount: await ledger.reserveRequest(ownerKey, windowStartMs) };
+        },
+        async readBalance(ref) {
+            return ledger.readBalance(ref.ownerUid);
+        },
+        async readFundedBudgetLedger(ref) {
+            const stored = await ledger.readFundedBudgetLedger(ref.ledgerKey);
+            if (!stored)
+                return null;
+            return parseFundedBudgetLedger({
+                ...stored.binding,
+                ownerUid: stored.ownerUid,
+                chargeUsd: stored.chargeUsd,
+                requestCount: stored.requestCount,
+                totalTokens: stored.totalTokens,
+                updatedAt: stored.updatedAt,
+            }, ref);
         },
     };
 }

@@ -235,6 +235,26 @@ describe("reassertConvergedContextFiles under a product-supplied policy", () => 
 
     expect(() => reassertConvergedContextFiles("alice", customerDir(), { planInputs: {} })).toThrow(/tiers\/absent/);
   });
+
+  it("honors wire-supplied contextFilePolicy even when staticUserEntitlements is installed", () => {
+    installUserEntitlements(staticUserEntitlements);
+    seedCustomTemplate("custom-tier");
+    const dir = customerDir();
+    fs.writeFileSync(path.join(dir, "BOOTSTRAP.md"), "retired\n", "utf-8");
+
+    const changed = reassertConvergedContextFiles(
+      "alice",
+      dir,
+      {
+        planInputs: {},
+        contextFilePolicy: { templateKey: "custom-tier", removedFiles: ["BOOTSTRAP.md"] },
+      },
+    );
+
+    expect(changed.sort()).toEqual(["AGENTS.md", "BOOTSTRAP.md", "TOOLS.md"]);
+    expect(fs.readFileSync(path.join(dir, "AGENTS.md"), "utf-8")).toBe("# custom-tier AGENTS\n");
+    expect(fs.existsSync(path.join(dir, "BOOTSTRAP.md"))).toBe(false);
+  });
 });
 
 describe("reassertConvergedContextFilesForSlug", () => {

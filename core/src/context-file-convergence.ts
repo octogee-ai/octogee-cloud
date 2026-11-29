@@ -2,7 +2,7 @@ import * as fs from "fs";
 import { parseTimeZone } from "@octogee/shared/types/time-zone";
 import * as path from "path";
 
-import { userEntitlements } from "@octogee/shared/types/user-entitlements";
+import { userEntitlements, type ContextFilePolicy } from "@octogee/shared/types/user-entitlements";
 import {
   USER_OWNED_CONTEXT_FILES,
   PLATFORM_CONVERGED_CONTEXT_FILES,
@@ -53,6 +53,7 @@ export function reassertUserTimeZoneLine(customerDir: string, timeZone: string |
 
 export interface ConvergedContextFileInputs {
   planInputs: Record<string, unknown>;
+  contextFilePolicy?: ContextFilePolicy;
   timeZone?: unknown;
 }
 
@@ -62,7 +63,7 @@ export function reassertConvergedContextFiles(
   userData: ConvergedContextFileInputs,
   vars: Record<string, string> = {},
 ): string[] {
-  const policy = userEntitlements().contextFilePolicy(userData.planInputs);
+  const policy = userData.contextFilePolicy ?? userEntitlements().contextFilePolicy(userData.planInputs);
   const userOwned = policy.removedFiles.filter((file) => USER_OWNED_CONTEXT_FILES.has(file));
   if (userOwned.length > 0) {
     throw new Error(`[context-files] ${slug}: policy may not remove user-owned ${userOwned.join(", ")}`);

@@ -314,7 +314,7 @@ export function platformProjectAgentModelForUser(slug, userData) {
 // anyway; pinning keeps the config
 // honest so /status and the agent's self-report agree with the wire.
 function houseModelDefaultAgentModelInput(slug, userData) {
-    const policy = userEntitlements().policy(userData.planInputs);
+    const policy = userData.resolvedPolicy ?? userEntitlements().policy(userData.planInputs);
     return policy.modelAccess === "house_only"
         ? { slug, model: houseModelRefFrom(userData.freeTierModelRef), source: "house-model" }
         : null;

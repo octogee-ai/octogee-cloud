@@ -137,6 +137,34 @@ spec:
             - name: PROVISIONING_SERVICE_TOKEN_PATH
               value: /var/run/secrets/provisioning-service/token
             {{- end }}
+            {{- with .Values.placeholderEmailDomain }}
+            - name: OCTOGEE_PLACEHOLDER_EMAIL_DOMAIN
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.productApiServiceAccount }}
+            - name: PRODUCT_API_SERVICE_ACCOUNT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.internalUpstreamRoutes }}
+            - name: INTERNAL_UPSTREAM_ROUTES
+              {{- if kindIs "string" . }}
+              value: {{ . | quote }}
+              {{- else }}
+              value: {{ . | toJson | quote }}
+              {{- end }}
+            {{- end }}
+            {{- with .Values.internalProxySigningKeySecretName }}
+            - name: INTERNAL_PROXY_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: {{ $.Values.internalProxySigningKeySecretKey | default "signing-key" | quote }}
+                  optional: false
+            {{- end }}
+            {{- with .Values.productEventsWebhookUrl }}
+            - name: PRODUCT_EVENTS_WEBHOOK_URL
+              value: {{ . | quote }}
+            {{- end }}
             {{- $secretEnv := .Values.secrets }}
             {{- range $path, $_ := .Files.Glob "**/secret-env.yaml" }}
             {{- $secretEnv = concat $secretEnv ($.Files.Get $path | fromYamlArray) }}

@@ -1,3 +1,4 @@
+import type { UserPolicy } from "@octogee/shared/types/user-entitlements";
 import {
   applyByotState,
   byosDefaultAgentConfigPatch,
@@ -26,6 +27,7 @@ type ModelCredentialSystemConfig = LegacyByotSystemConfig & {
 
 export type ModelCredentialSyncUserData = Omit<LegacyByotSyncUserData, "systemConfig"> & {
   systemConfig?: ModelCredentialSystemConfig;
+  resolvedPolicy?: UserPolicy;
 };
 
 export type ModelCredentialSyncInput = ByotInput;

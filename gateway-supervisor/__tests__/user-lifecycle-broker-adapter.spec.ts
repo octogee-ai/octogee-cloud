@@ -7688,3 +7688,45 @@ it("purges a retired configured user PostgreSQL project without deleting importe
     expect(agentsDetach).not.toHaveBeenCalled();
   });
 });
+
+it("threads wire-resolved resolvedPolicy and contextFilePolicy from the cached broker snapshot into reassert calls", async () => {
+  modelCredentialMocks.syncModelCredentialsForUser.mockClear();
+  contextFileConvergenceMocks.reassertConvergedContextFilesForSlug.mockClear();
+  const resolvedPolicy = {
+    modelAccess: "house_only" as const,
+    spendWeekUsd: 1,
+    spendWindowUsd: 1,
+    toolAccess: false,
+    houseFallback: true,
+  };
+  const contextFilePolicy = {
+    templateKey: "compact",
+    removedFiles: ["BOOTSTRAP.md"],
+  };
+  const snapshot = aliceSnapshot({ resolvedPolicy, contextFilePolicy });
+  const adapter = buildBrokeredLifecycleAdapter({
+    client: mkClient({ userSnapshot: vi.fn(async () => snapshot) }),
+    rpc: {} as unknown as GatewayRpcClient,
+    log: vi.fn(),
+  });
+
+  await adapter.loadUserSnapshot(snapshot.uid);
+
+  const userData = {
+    username: snapshot.slug,
+    timeZone: null,
+    planInputs: {},
+    byotActive: false,
+    provisioning: { openclaw: { status: "complete" as const } },
+  };
+  await adapter.reassertByotForUser(userData);
+  await adapter.reassertConvergedContextFilesForUser(userData);
+
+  expect(modelCredentialMocks.syncModelCredentialsForUser).toHaveBeenCalledWith(
+    expect.objectContaining({ ...userData, resolvedPolicy }),
+    expect.objectContaining({ applyConfigPatch: expect.any(Function) }),
+  );
+  expect(contextFileConvergenceMocks.reassertConvergedContextFilesForSlug).toHaveBeenCalledWith(
+    expect.objectContaining({ ...userData, contextFilePolicy }),
+  );
+});

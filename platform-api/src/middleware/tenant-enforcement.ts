@@ -77,13 +77,22 @@ function logAccess(record: TenantAccessRecord): void {
   });
 }
 
+function matchesPolicyRoute(path: string, entry: string): boolean {
+  const normalizedPath = normalizeTenantPolicyPath(path);
+  const normalizedEntry = normalizeTenantPolicyPath(entry);
+  return normalizedPath === normalizedEntry || normalizedPath.startsWith(`${normalizedEntry}/`);
+}
+
 function platformBindingAuthorized(bound: PlatformBinding, path: string, productRoutes: ProductTenantRoutes): boolean {
-  if (productRoutes.platformActorRoutes[bound.actor]?.includes(path)) return true;
+  if (productRoutes.platformActorRoutes[bound.actor]?.some((entry) => matchesPolicyRoute(path, entry))) return true;
   if (bound.actor === "artifact-worker") {
     return path === "/internal/chat-artifacts" || path.startsWith("/internal/chat-artifacts/");
   }
   if (bound.actor === "npm-cache-proxy") {
     return path === "/internal/fleet/npm-cache-authorize";
+  }
+  if (bound.actor === "product-api") {
+    return matchesPolicyRoute(path, "/internal/platform");
   }
   return false;
 }
@@ -155,7 +164,7 @@ export const FINAL_HOME_CHECKPOINT_ROUTES = new Set([
 
 function isSelfScopedInternalBrokerRoute(path: string, productRoutes: ProductTenantRoutes): boolean {
   return SELF_SCOPED_INTERNAL_BROKER_ROUTES.has(path) ||
-    productRoutes.selfScopedBrokerRoutes.includes(path) ||
+    productRoutes.selfScopedBrokerRoutes.some((entry) => matchesPolicyRoute(path, entry)) ||
     path === "/internal/agent-imports" || path.startsWith("/internal/agent-imports/");
 }
 
@@ -281,7 +290,8 @@ function routeRequiresTargetUser(req: Request, productRoutes: ProductTenantRoute
 }
 
 function routeIsPlatformOnly(req: Request, productRoutes: ProductTenantRoutes): boolean {
-  return productRoutes.platformOnlyRoutes.includes(normalizeTenantPolicyPath(req.path));
+  return matchesPolicyRoute(req.path, "/internal/platform") ||
+    productRoutes.platformOnlyRoutes.some((entry) => matchesPolicyRoute(req.path, entry));
 }
 
 async function slugAllowedForRequest(

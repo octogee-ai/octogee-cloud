@@ -109,6 +109,9 @@ describe("gateway-edge sidecar surface", () => {
     const app = createApp();
 
     expect((await request(app).get("/api/g/gw-walter/workspace/git/status")).status).toBe(401);
+    expect((await request(app).get("/api/g/gw-walter/chat-model")).status).toBe(401);
+    expect((await request(app).post("/api/g/gw-walter/chat-model").send({})).status).toBe(401);
+    expect((await request(app).get("/api/g/gw-walter/workspace/agent-profile")).status).toBe(404);
     expect((await request(app).get("/api/g/gw-walter/byosub/health")).status).toBe(401);
     expect((await request(app).get("/api/g/gw-walter/agent-imports/sources/github")).status).toBe(401);
     expect(

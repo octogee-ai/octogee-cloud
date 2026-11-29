@@ -1,10 +1,12 @@
-import { generateKeyPairSync } from "node:crypto";
+import { generateKeyPairSync, sign as cryptoSign, type KeyObject } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
   combineIdentityProviders,
   createGoogleIdentityProvider,
+  createJwksOidcIdentityProvider,
   createOperatorKeyIdentityProvider,
   googleIdentityFromEnvironment,
+  oidcIdentityFromEnvironment,
   operatorKeyIdentityFromEnvironment,
   type IdentityProvider,
 } from "./identity-provider.js";
@@ -148,5 +150,272 @@ describe("operator key sign-in", () => {
   it("is configured by FLEET_OPERATOR_PUBLIC_KEY and absent without it", () => {
     expect(operatorKeyIdentityFromEnvironment({})).toBeNull();
     expect(operatorKeyIdentityFromEnvironment({ FLEET_OPERATOR_PUBLIC_KEY: operator.publicKey })?.issuers).toEqual(["octogee-operator-key"]);
+  });
+});
+
+describe("JWKS OIDC sign-in", () => {
+  const ISSUER = "https://oidc.example/tenant";
+  const AUDIENCE = "fleet-client";
+  const JWKS_URI = "https://oidc.example/tenant/.well-known/jwks.json";
+  const BASE_NOW = 1_800_000_000_000;
+  const BASE_NOW_SEC = Math.floor(BASE_NOW / 1000);
+
+  function rsaKey(kid: string) {
+    const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const jwk = { ...publicKey.export({ format: "jwk" }), kid, use: "sig", alg: "RS256" };
+    return { kid, jwk, privateKey };
+  }
+
+  function ecKey(kid: string) {
+    const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+    const jwk = { ...publicKey.export({ format: "jwk" }), kid, use: "sig", alg: "ES256" };
+    return { kid, jwk, privateKey };
+  }
+
+  function signJwt(
+    alg: "RS256" | "ES256",
+    privateKey: KeyObject,
+    claims: Record<string, unknown>,
+    headerOverrides: Record<string, unknown> = {},
+  ): string {
+    const header = Buffer.from(JSON.stringify({ typ: "JWT", alg, ...headerOverrides })).toString("base64url");
+    const payload = Buffer.from(JSON.stringify(claims)).toString("base64url");
+    const signingInput = Buffer.from(`${header}.${payload}`, "utf8");
+    const sig = alg === "RS256"
+      ? cryptoSign("sha256", signingInput, privateKey)
+      : cryptoSign("sha256", signingInput, { key: privateKey, dsaEncoding: "ieee-p1363" });
+    return `${header}.${payload}.${sig.toString("base64url")}`;
+  }
+
+  function validClaims(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      iss: ISSUER,
+      aud: AUDIENCE,
+      sub: "uid-ada",
+      email: "Ada@Example.com",
+      email_verified: true,
+      iat: BASE_NOW_SEC - 60,
+      exp: BASE_NOW_SEC + 3600,
+      ...overrides,
+    };
+  }
+
+  function jwksFetch(jwksList: Array<{ keys: unknown[]; cacheControl?: string }>) {
+    let call = 0;
+    return vi.fn(async () => {
+      const entry = jwksList[Math.min(call, jwksList.length - 1)]!;
+      call += 1;
+      const headers = new Headers({ "content-type": "application/json" });
+      if (entry.cacheControl !== undefined) headers.set("cache-control", entry.cacheControl);
+      return new Response(JSON.stringify({ keys: entry.keys }), { status: 200, headers });
+    });
+  }
+
+  it("verifies a valid RS256 token and normalizes a verified email", async () => {
+    const k1 = rsaKey("rsa-1");
+    const fetchImpl = jwksFetch([{ keys: [k1.jwk], cacheControl: "public, max-age=600" }]);
+    const oidc = createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: JWKS_URI,
+      fetchImpl,
+      now: () => BASE_NOW,
+    });
+
+    const token = signJwt("RS256", k1.privateKey, validClaims(), { kid: k1.kid });
+    await expect(oidc.verifyBearer(token)).resolves.toEqual({
+      ownerId: "uid-ada",
+      email: "ada@example.com",
+      operator: false,
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledWith(JWKS_URI);
+
+    await expect(combineIdentityProviders([oidc]).verifyBearer(token)).resolves.toMatchObject({
+      ownerId: "uid-ada",
+      email: "ada@example.com",
+    });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("verifies a valid ES256 token with array audience and omits unverified email", async () => {
+    const k1 = ecKey("ec-1");
+    const fetchImpl = jwksFetch([{ keys: [k1.jwk] }]);
+    const oidc = createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: JWKS_URI,
+      fetchImpl,
+      now: () => BASE_NOW,
+    });
+
+    const unverifiedToken = signJwt(
+      "ES256",
+      k1.privateKey,
+      validClaims({ aud: ["other", AUDIENCE], email: "ada@example.com", email_verified: false }),
+      { kid: k1.kid },
+    );
+    await expect(oidc.verifyBearer(unverifiedToken)).resolves.toEqual({
+      ownerId: "uid-ada",
+      email: null,
+      operator: false,
+    });
+
+    const noEmailToken = signJwt(
+      "ES256",
+      k1.privateKey,
+      { iss: ISSUER, aud: AUDIENCE, sub: "uid-no-email", exp: BASE_NOW_SEC + 300 },
+      { kid: k1.kid },
+    );
+    await expect(oidc.verifyBearer(noEmailToken)).resolves.toEqual({
+      ownerId: "uid-no-email",
+      email: null,
+      operator: false,
+    });
+  });
+
+  it("refuses wrong issuer, wrong audience, expired, future nbf, missing sub, bad signature, and unsupported alg", async () => {
+    const k1 = rsaKey("rsa-1");
+    const other = rsaKey("rsa-1");
+    const fetchImpl = jwksFetch([{ keys: [k1.jwk], cacheControl: "max-age=600" }]);
+    const oidc = createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: JWKS_URI,
+      fetchImpl,
+      now: () => BASE_NOW,
+    });
+
+    await expect(oidc.verifyBearer(signJwt("RS256", k1.privateKey, validClaims({ iss: "https://other.example" }), { kid: k1.kid })))
+      .rejects.toThrow("wrong issuer");
+    await expect(oidc.verifyBearer(signJwt("RS256", k1.privateKey, validClaims({ aud: "other-aud" }), { kid: k1.kid })))
+      .rejects.toThrow("wrong audience");
+    await expect(oidc.verifyBearer(signJwt("RS256", k1.privateKey, validClaims({ exp: BASE_NOW_SEC - 1 }), { kid: k1.kid })))
+      .rejects.toThrow("expired");
+    await expect(oidc.verifyBearer(signJwt("RS256", k1.privateKey, validClaims({ nbf: BASE_NOW_SEC + 10 }), { kid: k1.kid })))
+      .rejects.toThrow("not yet valid");
+    await expect(oidc.verifyBearer(signJwt("RS256", k1.privateKey, validClaims({ sub: "   " }), { kid: k1.kid })))
+      .rejects.toThrow("no subject");
+    await expect(oidc.verifyBearer(signJwt("RS256", other.privateKey, validClaims(), { kid: k1.kid })))
+      .rejects.toThrow("signature is invalid");
+
+    const noneHeader = Buffer.from(JSON.stringify({ alg: "none", typ: "JWT" })).toString("base64url");
+    const payload = Buffer.from(JSON.stringify(validClaims())).toString("base64url");
+    await expect(oidc.verifyBearer(`${noneHeader}.${payload}.sig`)).rejects.toThrow("unsupported OIDC signing algorithm");
+  });
+
+  it("refreshes JWKS on key rotation (kid miss) after cooldown and when Cache-Control max-age expires", async () => {
+    const k1 = rsaKey("key-v1");
+    const k2 = ecKey("key-v2");
+    let currentNow = BASE_NOW;
+    const fetchImpl = jwksFetch([
+      { keys: [k1.jwk], cacheControl: "public, max-age=60" },
+      { keys: [k1.jwk, k2.jwk], cacheControl: "public, max-age=60" },
+      { keys: [k2.jwk], cacheControl: "public, max-age=60" },
+    ]);
+    const oidc = createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: JWKS_URI,
+      fetchImpl,
+      now: () => currentNow,
+    });
+
+    const t1 = signJwt("RS256", k1.privateKey, validClaims(), { kid: k1.kid });
+    await expect(oidc.verifyBearer(t1)).resolves.toMatchObject({ ownerId: "uid-ada" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    currentNow += 30_000;
+    const t2 = signJwt("ES256", k2.privateKey, validClaims({ sub: "uid-rotated" }), { kid: k2.kid });
+    await expect(oidc.verifyBearer(t2)).resolves.toMatchObject({ ownerId: "uid-rotated" });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+
+    currentNow += 61_000;
+    await expect(oidc.verifyBearer(t2)).resolves.toMatchObject({ ownerId: "uid-rotated" });
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+
+    await expect(oidc.verifyBearer(t1)).rejects.toThrow("no matching signing key");
+  });
+
+  it("rate-limits forced JWKS refreshes on unknown kid within the cooldown window and refetches once cooldown elapses", async () => {
+    const k1 = rsaKey("key-v1");
+    const k2 = ecKey("key-v2");
+    let currentNow = BASE_NOW;
+    const fetchImpl = jwksFetch([
+      { keys: [k1.jwk], cacheControl: "public, max-age=600" },
+      { keys: [k1.jwk, k2.jwk], cacheControl: "public, max-age=600" },
+    ]);
+    const oidc = createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: JWKS_URI,
+      fetchImpl,
+      now: () => currentNow,
+      forcedRefreshCooldownMs: 30_000,
+    });
+
+    const t1 = signJwt("RS256", k1.privateKey, validClaims(), { kid: k1.kid });
+    await expect(oidc.verifyBearer(t1)).resolves.toMatchObject({ ownerId: "uid-ada" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    const unknown1 = signJwt("ES256", k2.privateKey, validClaims({ sub: "uid-a" }), { kid: "unknown-1" });
+    const unknown2 = signJwt("ES256", k2.privateKey, validClaims({ sub: "uid-b" }), { kid: "unknown-2" });
+    const rotated = signJwt("ES256", k2.privateKey, validClaims({ sub: "uid-rotated" }), { kid: k2.kid });
+
+    await expect(oidc.verifyBearer(unknown1)).rejects.toThrow("no matching signing key");
+    currentNow += 10_000;
+    await expect(oidc.verifyBearer(unknown2)).rejects.toThrow("no matching signing key");
+    currentNow += 19_999;
+    await expect(oidc.verifyBearer(rotated)).rejects.toThrow("no matching signing key");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    currentNow += 1;
+    await expect(oidc.verifyBearer(rotated)).resolves.toMatchObject({ ownerId: "uid-rotated" });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects plain http JWKS URIs for non-loopback hosts and accepts https and loopback http", () => {
+    expect(() => createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: "http://example.com/jwks",
+    })).toThrow("must use https");
+    expect(() => createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: "http://localhost.evil.example/jwks",
+    })).toThrow("must use https");
+    expect(() => createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: "https://oidc.example/jwks",
+    })).not.toThrow();
+    expect(() => createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: "http://127.0.0.1:8080/jwks",
+    })).not.toThrow();
+    expect(() => createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: "http://localhost:8080/jwks",
+    })).not.toThrow();
+    expect(() => createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: "http://[::1]:8080/jwks",
+    })).not.toThrow();
+  });
+
+  it("reads FLEET_OIDC_* settings and refuses partial configuration", () => {
+    expect(oidcIdentityFromEnvironment({})).toBeNull();
+    expect(oidcIdentityFromEnvironment({
+      FLEET_OIDC_ISSUER: ISSUER,
+      FLEET_OIDC_AUDIENCE: AUDIENCE,
+      FLEET_OIDC_JWKS_URI: JWKS_URI,
+    })?.issuers).toEqual([ISSUER]);
+    expect(() => oidcIdentityFromEnvironment({ FLEET_OIDC_ISSUER: ISSUER })).toThrow("must all be set together");
+    expect(() => oidcIdentityFromEnvironment({ FLEET_OIDC_ISSUER: ISSUER, FLEET_OIDC_AUDIENCE: AUDIENCE }))
+      .toThrow("must all be set together");
   });
 });

@@ -908,7 +908,15 @@ function agentIdsFromEntries(entries: ReadonlyArray<Record<string, unknown>>): s
   return entries.flatMap((entry) => (typeof entry.id === "string" ? [entry.id] : []));
 }
 
-function initialHouseDefaultAgentPatch(snapshot: UserSnapshot) {
+type PolicySnapshot = UserSnapshot & Pick<FleetBrokerUserSnapshot, "resolvedPolicy">;
+
+function snapshotWithResolvedPolicy(snapshot: UserSnapshot, brokerSnapshot: FleetBrokerUserSnapshot): PolicySnapshot {
+  return brokerSnapshot.resolvedPolicy
+    ? { ...snapshot, resolvedPolicy: brokerSnapshot.resolvedPolicy }
+    : snapshot;
+}
+
+function initialHouseDefaultAgentPatch(snapshot: PolicySnapshot) {
   return byosDefaultAgentConfigPatch(platformDefaultAgentModelInputForUser(snapshot.slug, snapshot));
 }
 
@@ -923,7 +931,7 @@ function userModelCredentialsActive(snapshot: UserSnapshot): boolean {
   return snapshot.byotActive === true && !sharedByosubSuppressed(snapshot);
 }
 
-function initialDefaultAgentModelSelection(snapshot: UserSnapshot): UserAgentModelDefault | null {
+function initialDefaultAgentModelSelection(snapshot: PolicySnapshot): UserAgentModelDefault | null {
   if (userModelCredentialsActive(snapshot)) return null;
   const housePatch = initialHouseDefaultAgentPatch(snapshot);
   if (housePatch) return housePatch.agents.list[0].model as UserAgentModelDefault;
@@ -932,7 +940,7 @@ function initialDefaultAgentModelSelection(snapshot: UserSnapshot): UserAgentMod
     ?? parseUserAgentModelDefault(snapshot.builderAgentDefault);
 }
 
-function initialDefaultAgentTools(snapshot: UserSnapshot, current: unknown) {
+function initialDefaultAgentTools(snapshot: PolicySnapshot, current: unknown) {
   if (userModelCredentialsActive(snapshot)) return current;
   const tools = initialHouseDefaultAgentPatch(snapshot)?.agents.list[0].tools;
   return tools ? convergedDefaultAgentToolsValue(current, tools) : current;
@@ -1235,7 +1243,7 @@ async function requiredDefaultAgentMattermostAccount(
 function projectMountPolicy(
   current: unknown,
   patch: Record<string, unknown>,
-  snapshot: UserSnapshot,
+  snapshot: PolicySnapshot,
   isolatedGateway: boolean,
 ): Record<string, unknown> {
   if (isolatedGateway || userModelCredentialsActive(snapshot)) return patch;
@@ -1245,7 +1253,7 @@ function projectMountPolicy(
   });
 }
 
-function mountSafeModelRef(snapshot: UserSnapshot): string {
+function mountSafeModelRef(snapshot: PolicySnapshot): string {
   const selected = initialDefaultAgentModelSelection(snapshot)?.primary;
   if (selected && catalogEntryForModelRef(selected)) return selected;
   return parseUserAgentModelDefault(snapshot.builderAgentDefault)?.primary
@@ -1311,7 +1319,7 @@ function mountMattermostAccountsPatch(
 }
 
 function buildDefaultAgentEntry(
-  snapshot: UserSnapshot,
+  snapshot: PolicySnapshot,
   defaultAgent: {
     agentId: string;
     identity: ReturnType<typeof resolveDefaultAgentIdentity>;
@@ -1607,7 +1615,7 @@ export function composeBrokerUserMountConfig(current: unknown, input: BrokerUser
       },
     },
   };
-  return { patch: projectMountPolicy(current, mountPatch, snapshot, isolatedGateway), replacePaths: brokerUserMountReplacePaths(current, input) };
+  return { patch: projectMountPolicy(current, mountPatch, snapshotWithResolvedPolicy(snapshot, brokerSnapshot), isolatedGateway), replacePaths: brokerUserMountReplacePaths(current, input) };
 }
 
 export function prepareHeldBrokerNativeMountProjection(snapshot: UserSnapshot, brokerSnapshot: FleetBrokerUserSnapshot) {
@@ -1625,12 +1633,13 @@ export function prepareHeldBrokerNativeMountProjection(snapshot: UserSnapshot, b
     uid: snapshot.uid, slug: snapshot.slug, customerMmUserId: ownerMmUserId, channels: brokerSnapshot.channels, agentProjects,
   }], new Map([[snapshot.uid, brokerSnapshot.coachToken]]))[accountId];
   if (!accountEntry) throw new Error("Held Native source broker projection is missing the owner Mattermost account");
-  const modelSelection = initialDefaultAgentModelSelection(snapshot);
+  const policySnapshot = snapshotWithResolvedPolicy(snapshot, brokerSnapshot);
+  const modelSelection = initialDefaultAgentModelSelection(policySnapshot);
   const input: BrokerUserMountConfig = {
     snapshot, brokerSnapshot, projectAgents, identity, accountId, accountEntry,
     isolatedGateway: true, evictionSlugs: [], userAgentEntries: [],
     defaultAgentModelDefaults: platformModelDefaults(modelSelection),
-    agentEntry: buildDefaultAgentEntry(snapshot, {
+    agentEntry: buildDefaultAgentEntry(policySnapshot, {
       agentId: `octogee-${snapshot.slug}-coach`, identity, customerMmUserId: ownerMmUserId, isolatedGateway: true, modelSelection,
     }),
     projectAccounts: buildProjectAgentAccounts(snapshot.slug, projectAgents, ownerMmUserId),
@@ -1678,9 +1687,10 @@ async function applyAddUserConfigPatch(
   const accountId = `${snapshot.slug}-coach`;
   const accountEntry = await requiredDefaultAgentMattermostAccount(ctx, snapshot.slug, accountsMap[accountId]);
   const agentId = `octogee-${snapshot.slug}-coach`;
-  const defaultAgentModelSelection = initialDefaultAgentModelSelection(snapshot);
+  const policySnapshot = snapshotWithResolvedPolicy(snapshot, brokerSnapshot);
+  const defaultAgentModelSelection = initialDefaultAgentModelSelection(policySnapshot);
   const defaultAgentModelDefaults = platformModelDefaults(defaultAgentModelSelection);
-  const agentEntry = buildDefaultAgentEntry(snapshot, {
+  const agentEntry = buildDefaultAgentEntry(policySnapshot, {
     agentId,
     identity,
     customerMmUserId: brokerUserMattermostUserId(brokerSnapshot, snapshot),
@@ -3017,17 +3027,22 @@ export function buildBrokeredLifecycleAdapter(
       ctx.isIsolatedGateway()
         ? restoreModelCredentialOauthStoreForSlug(slug)
         : { restored: false, present: false },
-    reassertByotForUser: (userData) =>
-      syncModelCredentialsForUser(
-        userData,
+    reassertByotForUser: (userData) => {
+      const snapshot = typeof userData.username === "string" ? ctx.snapshotsBySlug.get(userData.username) : undefined;
+      return syncModelCredentialsForUser(
+        snapshot?.resolvedPolicy ? { ...userData, resolvedPolicy: snapshot.resolvedPolicy } : userData,
         {
           applyConfigPatch: (args, options) =>
             applyConfigPatch(args, { ...options, rpc: ctx.rpc, cache: ctx.configCache }),
           triggerSecretsReload: () => reloadRuntimeSecrets(ctx, "[byot-sync]"),
         },
-      ),
+      );
+    },
     reassertConvergedContextFilesForUser: async (userData) => {
-      reassertConvergedContextFilesForSlug(userData);
+      const snapshot = typeof userData.username === "string" ? ctx.snapshotsBySlug.get(userData.username) : undefined;
+      reassertConvergedContextFilesForSlug(
+        snapshot?.contextFilePolicy ? { ...userData, contextFilePolicy: snapshot.contextFilePolicy } : userData,
+      );
     },
     listProjectsNeedingClone: (slug) => listProjectsNeedingClone(ctx, slug),
     cloneProjectRepo: (slug, project, repo, options) => cloneProjectRepoForTarget(ctx, slug, project, repo, options),

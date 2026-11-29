@@ -1,8 +1,8 @@
 import { type ModelAccess, type SpendThrottleState } from "@octogee/shared/types/model-broker-usage";
-import type { FundedBudget, FundedBudgetInterruptionHandler, FundedBudgetLedger } from "./budget.js";
-import type { DegradeOutcome, GateDecisionAllowed, RailGateContext, SpendBudgets } from "./gate.js";
+import { type FundedBudget, type FundedBudgetInterruptionHandler, type FundedBudgetLedger } from "./budget.js";
+import { type DegradeOutcome, type GateDecisionAllowed, type RailGateContext, type SpendBudgets } from "./gate.js";
 import type { OwnerModelBrokerGrant } from "./limits.js";
-import type { BalanceLedgerRef, ModelBrokerUsageStore } from "./usage.js";
+import { type BalanceLedgerRef, type ModelBrokerUsageStore } from "./usage.js";
 export interface OwnerRailProfile {
     rail: string;
     spendWindowUsd: number;
@@ -87,5 +87,14 @@ export declare function createModelBrokerRailRegistry(input: {
 }): ModelBrokerRailRegistry;
 export declare function requireSpendWindowAllowance(input: RailAllowanceInput, onExhaustedWithoutHouse: () => Promise<RailAllowanceResult>): Promise<RailAllowanceResult>;
 export declare const OPERATOR_RAIL_ID = "operator";
+export declare const SPEND_WINDOW_RAIL_ID = "spend_window";
+export declare const PREPAID_BALANCE_RAIL_ID = "prepaid_balance";
+export declare const FUNDED_BUDGET_RAIL_ID = "funded_budget";
+export declare const PLATFORM_BALANCE_LEDGER_COLLECTION = "model_broker_balances";
+export declare function platformBalanceLedger(ownerUid: string): BalanceLedgerRef;
 export declare const operatorRail: ModelBrokerRail;
+export declare const spendWindowRail: ModelBrokerRail;
+export declare const prepaidBalanceRail: ModelBrokerRail;
+export declare const fundedBudgetRail: ModelBrokerRail;
 export declare function operatorRailRegistry(): ModelBrokerRailRegistry;
+export declare function platformRailRegistry(): ModelBrokerRailRegistry;

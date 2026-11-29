@@ -1,6 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
-import { userEntitlements } from "@octogee/shared/types/user-entitlements";
+import { userEntitlements, type UserPolicy } from "@octogee/shared/types/user-entitlements";
 import {
   catalogEntryForModelRef,
   OPENAI_PLATFORM_PROVIDER_ID,
@@ -390,6 +390,7 @@ export function deriveDesiredByotState(userData: {
   byotActive?: boolean;
   username?: string;
   planInputs: Record<string, unknown>;
+  resolvedPolicy?: UserPolicy;
   // The operator's house model dial, stamped on the snapshot by the
   // trusted side; revalidated here against the catalog.
   freeTierModelRef?: unknown;
@@ -449,7 +450,7 @@ function houseModelDefaultAgentModelInput(
   slug: string,
   userData: Parameters<typeof deriveDesiredByotState>[0],
 ): HouseModelDefaultAgentModelInput | null {
-  const policy = userEntitlements().policy(userData.planInputs);
+  const policy = userData.resolvedPolicy ?? userEntitlements().policy(userData.planInputs);
   return policy.modelAccess === "house_only"
     ? { slug, model: houseModelRefFrom(userData.freeTierModelRef), source: "house-model" }
     : null;

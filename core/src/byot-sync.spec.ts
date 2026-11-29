@@ -63,6 +63,11 @@ vi.mock("child_process", async () => {
 vi.mock("./internal-fetch", () => ({ internalFetch: vi.fn() }));
 
 import {
+  installUserEntitlements,
+  staticUserEntitlements,
+  userEntitlements,
+} from "@octogee/shared/types/user-entitlements";
+import {
   ISOLATED_CODEX_APP_SERVER,
   applyByotState,
   deriveDesiredByotState,
@@ -70,6 +75,8 @@ import {
   defaultAgentFullAgentList,
   HOUSE_MODEL_DEFAULT_AGENT_TOOLS,
   STANDARD_CODEX_APP_SERVER,
+  platformDefaultAgentModelInputForUser,
+  platformProjectAgentModelForUser,
 } from "./byot-sync.js";
 import {
   triggerSecretsReload,
@@ -4068,4 +4075,89 @@ it("rewrites platform catalogs without credential markers during user OAuth clea
     expect(providers["platform-vertex"]).toMatchObject({ api: "anthropic-messages", baseUrl: "http://broker.invalid/vertex" });
     expect(providers["platform-vertex"].models).toContainEqual(expect.objectContaining({ id: "claude-sonnet-5" }));
   } finally { vi.unstubAllEnvs(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+describe("wire-supplied resolvedPolicy under staticUserEntitlements", () => {
+  const HOUSE_ONLY_POLICY = {
+    modelAccess: "house_only" as const,
+    spendWeekUsd: 1,
+    spendWindowUsd: 1,
+    toolAccess: false,
+    houseFallback: true,
+  };
+
+  it("deriveDesiredByotState, platformDefaultAgentModelInputForUser, and platformProjectAgentModelForUser honor resolvedPolicy", () => {
+    const previous = userEntitlements();
+    installUserEntitlements(staticUserEntitlements);
+    try {
+      const userData = {
+        username: "tester-70",
+        byotActive: false,
+        planInputs: {},
+        resolvedPolicy: HOUSE_ONLY_POLICY,
+        freeTierModelRef: "platform-openai/gpt-5.4-mini",
+        builderAgentDefault: { primary: "anthropic/claude-sonnet-4-6", fallbacks: [] },
+        provisioning: { openclaw: { status: "complete" } },
+      };
+
+      expect(deriveDesiredByotState(userData).defaultAgentModelInput).toEqual({
+        slug: "tester-70",
+        model: "platform-openai/gpt-5.4-mini",
+        source: "house-model",
+      });
+      expect(platformDefaultAgentModelInputForUser("tester-70", userData)).toEqual({
+        slug: "tester-70",
+        model: "platform-openai/gpt-5.4-mini",
+        source: "house-model",
+      });
+      expect(platformProjectAgentModelForUser("tester-70", userData)).toBeNull();
+    } finally {
+      installUserEntitlements(previous);
+    }
+  });
+
+  it("syncByotForUser passes houseOnly=true from wire-supplied resolvedPolicy even under staticUserEntitlements", async () => {
+    const previous = userEntitlements();
+    installUserEntitlements(staticUserEntitlements);
+    try {
+      const applyAgentModelOverrides = vi.fn(async () => false);
+      const applyDefaultAgentModelPatch = vi.fn(async () => false);
+      const applyByotState = vi.fn(async () => false);
+
+      await syncByotForUser(
+        {
+          username: "tester-70",
+          byotActive: false,
+          planInputs: {},
+          resolvedPolicy: HOUSE_ONLY_POLICY,
+          freeTierModelRef: "platform-openai/gpt-5.4-mini",
+          provisioning: { openclaw: { status: "complete" } },
+        },
+        {
+          isIsolatedGateway: () => false,
+          isSharedGateway: () => true,
+          usesLlmBrokerToken: () => true,
+          applyByotState,
+          applyDefaultAgentModelPatch,
+          applyAgentModelOverrides,
+          materializePlatformBrokerSurfaces: async () => false,
+          purgeUserOauthRuntime: async () => ({ changed: false, resetCount: 0 }),
+          logFn: () => {},
+        },
+      );
+
+      expect(applyDefaultAgentModelPatch).toHaveBeenCalledWith({
+        slug: "tester-70",
+        model: "platform-openai/gpt-5.4-mini",
+        source: "house-model",
+      });
+      expect(applyAgentModelOverrides).toHaveBeenCalledWith(
+        "tester-70",
+        undefined,
+        { houseOnly: true },
+      );
+    } finally {
+      installUserEntitlements(previous);
+    }
+  });
 });

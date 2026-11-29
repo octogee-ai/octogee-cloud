@@ -1,10 +1,6 @@
-import { createNativeRecoveryComposition, type NativeRecoveryComposition } from "./lib/native-recovery-composition.js";
 import { nativeReturnSharedStoreHandoffDenied } from "@octogee/core/fleet-state";
 import type { CompensatingNativeReturnClaimGate } from "./lib/compensating-native-return.js";
 import { gatewayRetirementUninstaller, type GatewayRetirementUninstallPolicy } from "./lib/gateway-retirement-uninstaller.js";
-import {
-  createSharedHeldReturnMaintenanceOperator, type SharedHeldReturnMaintenancePhysical,
-} from "./lib/held-shared-maintenance-operator.js";
 import type { SharedHeldReturnMaintenanceAdmin } from "@octogee/core/fleet-state";
 import { persistOperationCompletion } from "./legacy-migration-recovery.js";
 import type { HobbyCheckpointPod } from "./helm-runner.js";
@@ -14,7 +10,7 @@ import { hasUserActivationTargetRollback, readUserActivationRollRecoveryCustody 
 import { createMigrationAgentStorePreparer, readUserAgentStoreInventory, type PrepareMigrationAgentStores } from "./migration-agent-stores.js";
 import { prepareIsolatedRecoveryTarget } from "./isolated-recovery-target.js";
 import { createGatewayCredentialEnsurers } from "./gateway-credential-ensurers.js";
-import { createAgentStoreCredentialProvisioner, createAgentStoreCredentialRevoker, createAgentStoreCredentialRetirementVerifier, createAgentStoreOwnershipTransferer, createHeldReturnStoreCustodyVerifier, assertNoUserAgentStores, eraseUserAgentStores } from "@octogee/core/agent-store-credentials";
+import { createAgentStoreCredentialProvisioner, createAgentStoreCredentialRevoker, createAgentStoreCredentialRetirementVerifier, createAgentStoreOwnershipTransferer, assertNoUserAgentStores, eraseUserAgentStores } from "@octogee/core/agent-store-credentials";
 import { createUserAgentStoreErasure, preserveUserGatewayRetirement, type SharedAgentErasureSource } from "./lib/user-ops/agent-store-erasure.js";
 import { eraseUserComputerStorage } from "./lib/user-home-erasure.js";
 import { rearmArchiveBeforeAccountOperation, settleInterruptedHomeArchiveForErasure } from "./lib/recover-home-archive.js";
@@ -187,12 +183,9 @@ import {
 } from "./operation-retry.js";
 import { createAddGatewayHandler } from "./handlers/add-gateway.js";
 import { createMigrateUserHandler, type MigrateUserDeps } from "./handlers/migrate-user.js";
-import { createHeldNativeReturnBackupVerifier, type NativeReturnBackupReaders, type NativeReturnVerifiedBackup } from "./lib/held-native-return-backup.js";
-import { createHeldNativeReturnDestinationVerifier } from "./lib/held-native-return-destination.js";
-import { createHeldNativeOfflineReturnWorker, createHeldNativeReturnWorker,
-  type ReconcileHeldNativeOfflineSource, type VerifyHeldNativeReturnCustody } from "./lib/held-native-return-worker.js";
+import type { NativeReturnBackupReaders, NativeReturnVerifiedBackup } from "./lib/held-native-return-backup.js";
+import type { ReconcileHeldNativeOfflineSource } from "./lib/held-native-return-worker.js";
 import { assertHeldNativeOfflineSourceClaimable, type HeldNativeOriginalRestartWitness, type HeldNativeReturnSelection, type HeldNativeStoppedOriginalWitness } from "@octogee/core/fleet-state";
-import { createHeldNativeSourceReconciler } from "./lib/held-native-source-reconcile.js";
 import {
   migrationSourceReady,
   migrationTargetRootIsStable,
@@ -304,6 +297,7 @@ import {
 import {
   combineIdentityProviders,
   googleIdentityFromEnvironment,
+  oidcIdentityFromEnvironment,
   operatorKeyIdentityFromEnvironment,
   type IdentityProvider,
 } from "@octogee/core/identity-provider";
@@ -3052,14 +3046,6 @@ interface ControllerRuntimeSeams {
   documents: UserDocuments;
   provisioning: ErasureProvisioning | null;
   gatewayGitKeys: GatewayGitKeyRelease | null;
-  resolveHobbyCheckpointPod?: ResolveHobbyCheckpointPod;
-  requiresInitialGatewayRelease?: RequiresInitialGatewayRelease;
-  checkGatewayRolloutActivation?: GatewayRolloutActivationGuard;
-  retirementUninstallPolicy?: GatewayRetirementUninstallPolicy;
-  heldNativeReturnBackupReaders?: NativeReturnBackupReaders | null;
-  sharedHeldReturnMaintenancePhysical?: SharedHeldReturnMaintenancePhysical | null;
-  heldNativeOfflineSource?: ControllerProduct["heldNativeOfflineSource"];
-  nativeRecoveryComposition?: ControllerProduct["nativeRecoveryComposition"];
 }
 
 function provisioningSeams(runtime: ProvisioningServiceRuntime | null): Pick<ControllerRuntimeSeams, "provisioning" | "gatewayGitKeys"> {
@@ -3074,7 +3060,7 @@ async function createControllerRuntime(
   store: PlatformStateStore,
   createHostingCleanup: ControllerProduct["createHostingCleanup"],
   userLifecycle: ProductUserLifecycle | null,
-  { accounts, documents, provisioning, gatewayGitKeys, resolveHobbyCheckpointPod, requiresInitialGatewayRelease, checkGatewayRolloutActivation, retirementUninstallPolicy, heldNativeReturnBackupReaders, heldNativeOfflineSource, nativeRecoveryComposition, sharedHeldReturnMaintenancePhysical }: ControllerRuntimeSeams,
+  { accounts, documents, provisioning, gatewayGitKeys }: ControllerRuntimeSeams,
 ): Promise<ControllerRuntime> {
   const runKubectl: KubectlSubprocess = (args, opts) => spawnKubectl(args, opts);
   const authSecretEnsurer = createAuthSecretEnsurer({ runKubectl, randomTokenHex: defaultRandomTokenHex, log });
@@ -3220,7 +3206,6 @@ async function createControllerRuntime(
   const runGatewayConvergence = (gatewayIds?: readonly string[]) =>
     runGatewayConvergencePass({
       store,
-      resolveHobbyCheckpointPod, requiresInitialGatewayRelease, retirementUninstallPolicy,
       assertVmPauseNotPending: vmRuntime?.assertVmPauseNotPending,
       helm,
       kubeOps,
@@ -3232,15 +3217,12 @@ async function createControllerRuntime(
     }, gatewayIds);
   const convergeGateways = serializeGatewayConvergence(runGatewayConvergence);
   const convergeSettledVm = convergeAfterVmRuntimeChange(convergeGateways, log);
-  const nativeReturn = configureNativeReturnSupport({
-    readers: heldNativeReturnBackupReaders, offlineFactory: heldNativeOfflineSource, nativeRecoveryFactory: nativeRecoveryComposition, store, documents, privateKey: fleetControllerPrivateKey, sharedHeldReturnMaintenancePhysical,
-    runKubectl, kubeOps, prepareMigrationAgentStores, agentStoreAdminDsn: agentStore.adminDsn,
-  });
+  const nativeReturnRecovery = buildNativeReturnSourceRecoveryOwner(store, kubeOps, fleetControllerPrivateKey, prepareMigrationAgentStores);
   const handlers = await buildHandlers(documents, log, helm, kubeOps, {
     syncFleetIngress: handlerSyncFleetIngress, privateKey: fleetControllerPrivateKey,
     modelKeySourceIssuer, prepareGatewayConfig, chartFingerprint,
     runRuntimeRecovery: convergeGateways.runExclusive,
-    prepareMigrationAgentStores, ...nativeReturn.handlers, store, requiresInitialGatewayRelease, checkGatewayRolloutActivation, retirementUninstallPolicy,
+    prepareMigrationAgentStores, nativeReturnRecovery, store,
     deleteHostingSites: createHostingCleanup?.(log),
     userLifecycle,
     accounts,
@@ -3256,7 +3238,8 @@ async function createControllerRuntime(
     modelKeySecretEnsurer,
     restartGatewayDeployment: createGatewayDeploymentRestarter(store,runKubectl, log),
     handlers,
-    ...nativeReturn.admin,
+    heldNativeReturnRepairAvailable: false,
+    requestNativeReturnSourceRecovery: nativeReturnRecovery.request,
     log,
     syncFleetIngress: syncEdgeIngressForGateways,
     convergeGateways,
@@ -3279,100 +3262,6 @@ async function createControllerRuntime(
 
 type HostingCleanup = NonNullable<NukeCloudDeps["deleteHostingSites"]>;
 
-function configureEnrolledNativeRecovery(deps: {
-  store: PlatformStateStore;
-  privateKey: string;
-  runKubectl: KubectlSubprocess;
-  agentStoreAdminDsn: string;
-  kubeOps: KubeOps;
-  prepareMigrationAgentStores: PrepareMigrationAgentStores;
-  nativeRecoveryFactory?: ControllerProduct["nativeRecoveryComposition"];
-}) {
-  if (environmentName !== "test") return undefined;
-  const enrollment = deps.nativeRecoveryFactory?.(deps.store);
-  if (!enrollment) return undefined;
-  const { store, privateKey, prepareMigrationAgentStores } = deps;
-  return createNativeRecoveryComposition(environmentName, NAMESPACE, store, Date.now, {
-    ...enrollment,
-    target: {
-      privateKey, runKubectl: deps.runKubectl, agentStoreAdminDsn: deps.agentStoreAdminDsn,
-      verifyWholeRetirement: buildNativeReturnTargetRetirementVerifier(store, deps.kubeOps),
-    },
-    source: {
-      prepareSourceStores: prepareMigrationAgentStores, vm: createGatewayComputeClient(store, log),
-      serving: { privateKey, port: Number(FLEET_CONTROLLER_PORT), edgePort: GATEWAY_EDGE_PORT },
-      async sourceClient(gatewayId, source, prepareStores) {
-        return createMigrationClientUser(store, privateKey, log, prepareStores)(id => {
-            if (id !== gatewayId) throw new Error("compensating Native return source transport changed");
-            return `http://${source.internalIp}:${FLEET_CONTROLLER_PORT}`;
-          });
-      },
-    },
-  });
-}
-
-function configureNativeReturnSupport(deps: Parameters<typeof buildHeldNativeReturnHandler>[0] & {
-  kubeOps: KubeOps;
-  prepareMigrationAgentStores: PrepareMigrationAgentStores;
-  sharedHeldReturnMaintenancePhysical?: SharedHeldReturnMaintenancePhysical | null;
-  offlineFactory?: ControllerProduct["heldNativeOfflineSource"];
-  nativeRecoveryFactory?: ControllerProduct["nativeRecoveryComposition"];
-}) {
-  const composition = configureEnrolledNativeRecovery(deps);
-  const offline = environmentName === "test" ? deps.offlineFactory?.(deps.store, {
-    verifyDestination: heldNativeDestinationCustody(deps), fleetPrivateKey: deps.privateKey,
-  }) : undefined;
-  const nativeReturnRecovery = buildNativeReturnSourceRecoveryOwner(deps.store, deps.kubeOps, deps.privateKey, deps.prepareMigrationAgentStores);
-  const reconcileHeldNativeReturn = buildHeldNativeReturnHandler(deps);
-  const reconcileHeldNativeOfflineReturn = buildHeldNativeOfflineReturnHandler({ ...deps, offline });
-  return {
-    handlers: { nativeReturnRecovery, reconcileHeldNativeReturn, reconcileHeldNativeOfflineReturn,
-      recoverCompensatingNativeReturn: composition?.recover },
-    admin: {
-      heldNativeReturnRepairAvailable: reconcileHeldNativeReturn !== undefined,
-      sharedHeldReturnMaintenance: deps.sharedHeldReturnMaintenancePhysical
-        ? createSharedHeldReturnMaintenanceOperator({ store: deps.store, physical: deps.sharedHeldReturnMaintenancePhysical, now: Date.now }) : undefined,
-      observeHeldNativeStoppedOriginal: reconcileHeldNativeOfflineReturn ? offline?.observeStoppedOriginal : undefined,
-      observeHeldNativeOriginalRestart: reconcileHeldNativeOfflineReturn ? offline?.observeOriginalRestart : undefined,
-      requestNativeReturnSourceRecovery: nativeReturnRecovery.request,
-      assertCompensatingNativeReturnClaimable: composition?.assertClaimable,
-    },
-  };
-}
-
-function buildHeldNativeReturnHandler(deps: {
-  readers: NativeReturnBackupReaders | null | undefined;
-  store: PlatformStateStore;
-  documents: UserDocuments;
-  privateKey: string;
-  runKubectl: KubectlSubprocess;
-  agentStoreAdminDsn: string;
-}): MigrateUserDeps["reconcileHeldNativeReturn"] {
-  if (environmentName !== "test" || !deps.readers || !deps.documents.projectRecipes) return undefined;
-  const { store, documents, privateKey } = deps;
-  const backup = createHeldNativeReturnBackupVerifier(deps.readers);
-  return createHeldNativeReturnWorker({
-    store,
-    now: Date.now,
-    verifyDestination: heldNativeDestinationCustody(deps),
-    verifyBackup: backup.verifyBackup,
-    assertBackupCurrent: (binding, { claimStartedAt: _claimStartedAt, ...scope }, assertCurrent) =>
-      backup.assertBackupCurrent(binding, scope, assertCurrent),
-    reconcile: createHeldNativeSourceReconciler({ store, documents, privateKey, port: FLEET_CONTROLLER_PORT, vm: createGatewayComputeClient(store, log) }),
-  });
-}
-
-function heldNativeDestinationCustody(deps: Pick<Parameters<typeof buildHeldNativeReturnHandler>[0], "privateKey" | "runKubectl" | "agentStoreAdminDsn" | "store">): VerifyHeldNativeReturnCustody {
-  const verifyPod = createHeldNativeReturnDestinationVerifier({ namespace: NAMESPACE, privateKey: deps.privateKey, runKubectl: deps.runKubectl });
-  const verifyStores = createHeldReturnStoreCustodyVerifier(deps.agentStoreAdminDsn);
-  return async (authority, assertCurrent) => {
-    await verifyPod(authority, assertCurrent);
-    const inventory = await deps.store.users.agentStores.list(authority.uid);
-    await verifyStores({ ...authority, schemas: inventory.map(record => record.schema) });
-    await assertCurrent();
-  };
-}
-
 export interface HeldNativeOfflineSourceBackend {
   readers: NativeReturnBackupReaders;
   observeStoppedOriginal(selection: HeldNativeReturnSelection): Promise<HeldNativeStoppedOriginalWitness>;
@@ -3380,36 +3269,9 @@ export interface HeldNativeOfflineSourceBackend {
   stageAlternateSource: ReconcileHeldNativeOfflineSource<NativeReturnVerifiedBackup>;
 }
 
-function buildHeldNativeOfflineReturnHandler(deps: Parameters<typeof buildHeldNativeReturnHandler>[0] & {
-  offline: HeldNativeOfflineSourceBackend | null | undefined;
-}): MigrateUserDeps["reconcileHeldNativeOfflineReturn"] {
-  if (environmentName !== "test" || !deps.offline || !deps.documents.projectRecipes) return undefined;
-  const backup = createHeldNativeReturnBackupVerifier(deps.offline.readers);
-  return createHeldNativeOfflineReturnWorker({
-    store: deps.store,
-    now: Date.now,
-    verifyDestination: heldNativeDestinationCustody(deps),
-    verifyBackup: backup.verifyBackup,
-    assertBackupCurrent: (binding, { claimStartedAt: _, ...scope }, assertCurrent) =>
-      backup.assertBackupCurrent(binding, scope, assertCurrent),
-    reconcile: deps.offline.stageAlternateSource,
-  });
-}
-
 export type { NativeRecoveryComposition } from "./lib/native-recovery-composition.js";
 
 export interface ControllerProduct {
-  nativeRecoveryComposition?: (store: PlatformStateStore) => NativeRecoveryComposition | null;
-  sharedHeldReturnMaintenancePhysical?: (store: PlatformStateStore) => SharedHeldReturnMaintenancePhysical | null;
-  heldNativeReturnBackupReaders?: (store: PlatformStateStore) => NativeReturnBackupReaders | null;
-  heldNativeOfflineSource?: (store: PlatformStateStore, custody: {
-    verifyDestination: VerifyHeldNativeReturnCustody;
-    fleetPrivateKey: string;
-  }) => HeldNativeOfflineSourceBackend | null;
-  resolveHobbyCheckpointPod?: ResolveHobbyCheckpointPod;
-  requiresInitialGatewayRelease?: RequiresInitialGatewayRelease;
-  checkGatewayRolloutActivation?: GatewayRolloutActivationGuard;
-  retirementUninstallPolicy?: (store: PlatformStateStore) => GatewayRetirementUninstallPolicy;
   createHostingCleanup?: (log: (message: string) => void) => HostingCleanup;
   userLifecycle: ProductUserLifecycleFactory | null;
   addAdminRoutes?: ProductAdminRoutes;
@@ -3427,6 +3289,19 @@ export interface ControllerProduct {
     log: (message: string) => void;
   }) => ControllerStopper;
   provisioningProjection?: ProvisioningProjectionFactory;
+}
+
+export function resolveAdminIdentity(
+  productAdminIdentity: IdentityProvider | undefined,
+  env: Record<string, string | undefined>,
+): IdentityProvider {
+  return combineIdentityProviders(
+    [
+      productAdminIdentity ?? oidcIdentityFromEnvironment(env),
+      googleIdentityFromEnvironment(env),
+      operatorKeyIdentityFromEnvironment(env),
+    ].filter((provider): provider is IdentityProvider => provider != null),
+  );
 }
 
 export function controllerUserSeams(
@@ -3457,17 +3332,6 @@ function createUserLifecycle(
   return product.userLifecycle({ store, log });
 }
 
-function controllerNativeReturnSeams(product: ControllerProduct, store: PlatformStateStore, environmentName: string) {
-  const shared = { heldNativeOfflineSource: product.heldNativeOfflineSource };
-  if (environmentName !== "test") return shared;
-  return {
-    ...shared,
-    nativeRecoveryComposition: product.nativeRecoveryComposition,
-    heldNativeReturnBackupReaders: product.heldNativeReturnBackupReaders?.(store),
-    sharedHeldReturnMaintenancePhysical: product.sharedHeldReturnMaintenancePhysical?.(store),
-  };
-}
-
 export async function main(product: ControllerProduct): Promise<void> {
   installDefaultUserEntitlements();
   const controllerStartedAt = Date.now();
@@ -3487,11 +3351,6 @@ export async function main(product: ControllerProduct): Promise<void> {
   const { deps, fleetControllerPrivateKey, chartFingerprint } =
     await createControllerRuntime(store, product.createHostingCleanup, userLifecycle, {
       accounts, documents, ...provisioningSeams(provisioning),
-      resolveHobbyCheckpointPod: product.resolveHobbyCheckpointPod,
-      requiresInitialGatewayRelease: product.requiresInitialGatewayRelease,
-      checkGatewayRolloutActivation: product.checkGatewayRolloutActivation,
-      retirementUninstallPolicy: product.retirementUninstallPolicy?.(store),
-      ...controllerNativeReturnSeams(product, store, environmentName),
     });
 
   log(
@@ -3532,11 +3391,7 @@ export async function main(product: ControllerProduct): Promise<void> {
     );
   }
 
-  const adminIdentity = combineIdentityProviders([
-    product.adminIdentity,
-    googleIdentityFromEnvironment(process.env),
-    operatorKeyIdentityFromEnvironment(process.env),
-  ].filter((provider): provider is IdentityProvider => provider != null));
+  const adminIdentity = resolveAdminIdentity(product.adminIdentity, process.env);
   setProvisioningMetricsSource(provisioning?.renderMetrics ?? null);
   const stoppers = startControllerBackgroundTasks({
     addProductAdminRoutes: product.addAdminRoutes,

@@ -13,6 +13,18 @@ import {
   type GatewayAuthorization,
 } from "@octogee/core/gateway-live-release";
 
+export const PLATFORM_ACTORS = [
+  "glm-controller",
+  "octogee-api",
+  "artifact-worker",
+  "cron",
+  "llm-broker",
+  "npm-cache-proxy",
+  "product-api",
+] as const;
+
+export type PlatformActor = (typeof PLATFORM_ACTORS)[number];
+
 export type BoundTenant =
   | {
       kind: "gateway";
@@ -25,9 +37,8 @@ export type BoundTenant =
     }
   | {
       kind: "platform";
-      actor: "glm-controller" | "octogee-api" | "artifact-worker" | "cron" | "llm-broker" | "npm-cache-proxy";
+      actor: PlatformActor;
     };
-type PlatformActor = Extract<BoundTenant, { kind: "platform" }>["actor"];
 
 export type TenantBindingResult =
   | "ok"
@@ -62,6 +73,7 @@ export interface ServiceAccountIdentity {
 const GATEWAY_SA_PREFIX = "octogee-gw-";
 const RETIRED_GATEWAY_SA_PREFIX = "octogee-gateway-";
 const SHARED_GATEWAY_SA_NAME = "octogee-gateway";
+const DEFAULT_PRODUCT_API_SA_NAME = "octogee-product-api";
 type TenantState = Pick<PlatformStateRepositories, "gateways" | "fleetRegistry">;
 
 function isDnsLabel(value: string): boolean {
@@ -81,6 +93,11 @@ function gatewayIdFromSaSuffix(suffix: string): string | null {
   return suffix;
 }
 
+function productApiServiceAccountName(): string {
+  const configured = process.env.PRODUCT_API_SERVICE_ACCOUNT?.trim();
+  return configured && configured.length > 0 ? configured : DEFAULT_PRODUCT_API_SA_NAME;
+}
+
 function platformActorFromSa(saName: string): PlatformActor | null {
   if (saName === "octogee-glm-controller") return "glm-controller";
   if (saName === "octogee-api") return "octogee-api";
@@ -88,6 +105,7 @@ function platformActorFromSa(saName: string): PlatformActor | null {
   if (saName === "octogee-cron") return "cron";
   if (saName === "llm-broker") return "llm-broker";
   if (saName === "octogee-npm-cache-proxy") return "npm-cache-proxy";
+  if (saName === productApiServiceAccountName()) return "product-api";
   return null;
 }
 

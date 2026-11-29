@@ -41,6 +41,13 @@ featureFlags:
 provisioningService:
   url: ""
 
+placeholderEmailDomain: ""
+productApiServiceAccount: ""
+internalUpstreamRoutes: []
+internalProxySigningKeySecretName: ""
+internalProxySigningKeySecretKey: "signing-key"
+productEventsWebhookUrl: ""
+
 env:
   GITEA_URL: ""  # auto-computed from K8S_NAMESPACE
   GITEA_ORG: "octogee"

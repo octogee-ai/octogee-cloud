@@ -18,11 +18,18 @@ export interface OwnerModelBrokerGrant {
   policy: ModelBrokerTokenPolicy;
   rail: string;
   fundedBudget?: FundedBudget | null;
+  priceMultiplier?: number;
+  webPriceMultiplier?: number | null;
+}
+
+export interface OwnerGrantReader {
+  getOwnerGrant(ownerUid: string): Promise<{ readonly grant: OwnerModelBrokerGrant } | null>;
 }
 
 export interface ModelBrokerGrantReaders {
   readonly state: GatewayRootReader;
   readonly accounts: UserAccountReader;
+  readonly ownerGrants?: OwnerGrantReader;
 }
 
 function finiteNumber(value: unknown): number | null {
@@ -77,6 +84,23 @@ async function readGatewayLimitOverrides(
   };
 }
 
+function applyStoredOwnerGrant(
+  storedGrant: OwnerModelBrokerGrant,
+  overrides: Partial<ModelBrokerTokenLimits>,
+): OwnerModelBrokerGrant {
+  return {
+    limits: normalizeModelBrokerTokenLimits({
+      ...storedGrant.limits,
+      ...overrides,
+    }),
+    policy: normalizeModelBrokerTokenPolicy(storedGrant.policy),
+    rail: storedGrant.rail,
+    fundedBudget: storedGrant.fundedBudget ?? null,
+    ...(storedGrant.priceMultiplier !== undefined ? { priceMultiplier: storedGrant.priceMultiplier } : {}),
+    ...(storedGrant.webPriceMultiplier !== undefined ? { webPriceMultiplier: storedGrant.webPriceMultiplier } : {}),
+  };
+}
+
 export async function resolveOwnerModelBrokerGrant(input: ModelBrokerGrantReaders & {
   gatewayId: string;
   ownerUid?: string;
@@ -85,12 +109,18 @@ export async function resolveOwnerModelBrokerGrant(input: ModelBrokerGrantReader
   gatewayAuthorization?: GatewayAuthorization;
   rails: ModelBrokerRailRegistry;
 }): Promise<OwnerModelBrokerGrant> {
-  const tier = await readOwnerProfile(input.accounts, input.ownerUid, input.now, input.rails);
   const overrides = await readGatewayLimitOverrides(
     input.state,
     input.gatewayId,
     input.gatewayAuthorization,
   );
+  if (input.ownerUid && input.ownerGrants) {
+    const stored = await input.ownerGrants.getOwnerGrant(input.ownerUid);
+    if (stored) {
+      return applyStoredOwnerGrant(stored.grant, overrides);
+    }
+  }
+  const tier = await readOwnerProfile(input.accounts, input.ownerUid, input.now, input.rails);
   const rail = tier?.rail ?? input.rails.defaultRailId;
   const limits = normalizeModelBrokerTokenLimits({
     ...(input.defaults ?? {}),
@@ -116,6 +146,11 @@ export type LiveOwnerGrantResolver = (
   input: LiveOwnerGrantInput,
 ) => Promise<OwnerModelBrokerGrant>;
 
+export type CachedOwnerGrantResolver = LiveOwnerGrantResolver & {
+  invalidateOwner(ownerUid: string): void;
+  clear(): void;
+};
+
 const DEFAULT_GRANT_CACHE_TTL_MS = 60_000;
 const DEFAULT_GRANT_CACHE_MAX_ENTRIES = 10_000;
 
@@ -128,6 +163,7 @@ function cachedGrantIsFresh(
   const budget = entry.grant.fundedBudget;
   if (!budget) return true;
   if (now >= budget.expiresAtMs) return false;
+  if (budget.unlockSchedule && budget.unlockSchedule.length > 0) return true;
   return budget.nextCapIncreaseAtMs === null || now < budget.nextCapIncreaseAtMs;
 }
 
@@ -148,32 +184,54 @@ export function createCachedOwnerModelBrokerGrantResolver(opts: ModelBrokerGrant
   ttlMs?: number;
   maxEntries?: number;
   log?: (msg: string, fields?: Record<string, unknown>) => void;
-}): LiveOwnerGrantResolver {
+}): CachedOwnerGrantResolver {
   const ttlMs = opts.ttlMs ?? DEFAULT_GRANT_CACHE_TTL_MS;
   const maxEntries = opts.maxEntries ?? DEFAULT_GRANT_CACHE_MAX_ENTRIES;
-  const cache = new Map<string, { grant: OwnerModelBrokerGrant; resolvedAt: number }>();
+  const cache = new Map<string, { grant: OwnerModelBrokerGrant; resolvedAt: number; ownerUid: string | null }>();
+  const keysByOwner = new Map<string, Set<string>>();
+
+  const deleteKey = (key: string): void => {
+    const entry = cache.get(key);
+    if (!entry) return;
+    cache.delete(key);
+    if (entry.ownerUid) {
+      const ownerKeys = keysByOwner.get(entry.ownerUid);
+      ownerKeys?.delete(key);
+      if (ownerKeys && ownerKeys.size === 0) keysByOwner.delete(entry.ownerUid);
+    }
+  };
+
+  const setKey = (key: string, grant: OwnerModelBrokerGrant, resolvedAt: number, ownerUid: string | null): void => {
+    cache.set(key, { grant, resolvedAt, ownerUid });
+    if (ownerUid) {
+      let ownerKeys = keysByOwner.get(ownerUid);
+      if (!ownerKeys) {
+        ownerKeys = new Set();
+        keysByOwner.set(ownerUid, ownerKeys);
+      }
+      ownerKeys.add(key);
+    }
+  };
 
   const sweepExpired = (now: number): void => {
     if (cache.size < maxEntries) return;
     let evicted = 0;
     for (const [key, entry] of cache) {
       if (now - entry.resolvedAt >= ttlMs) {
-        cache.delete(key);
+        deleteKey(key);
         evicted += 1;
       }
     }
-    // Everything still live at the cap: drop the oldest insertions rather
-    // than grow unbounded — they re-resolve on their next call.
     while (cache.size >= maxEntries) {
       const oldest = cache.keys().next().value;
       if (oldest === undefined) break;
-      cache.delete(oldest);
+      deleteKey(oldest);
       evicted += 1;
     }
     opts.log?.("llm-broker grant cache swept", { evicted, remaining: cache.size });
   };
 
-  return async ({ gatewayId, ownerUid, now }) => {
+  const resolve: LiveOwnerGrantResolver = async ({ gatewayId, ownerUid, now }) => {
     const authorization = await readGatewayAuthorizationInStore(opts.state, gatewayId);
     if (!authorization) {
       throw new Error(`durable root config unavailable for gateways/${gatewayId}`);
@@ -181,12 +239,13 @@ export function createCachedOwnerModelBrokerGrantResolver(opts: ModelBrokerGrant
     const key = `${gatewayId}:${mutableLimitFingerprint(authorization)}:${ownerUid ?? ""}`;
     const cached = cache.get(key);
     if (cached && cachedGrantIsFresh(cached, now, ttlMs)) return cached.grant;
-    if (cached) cache.delete(key);
+    if (cached) deleteKey(key);
     sweepExpired(now);
 
     const grant = await resolveOwnerModelBrokerGrant({
       state: opts.state,
       accounts: opts.accounts,
+      ownerGrants: opts.ownerGrants,
       gatewayId,
       ownerUid: ownerUid ?? undefined,
       now,
@@ -194,7 +253,7 @@ export function createCachedOwnerModelBrokerGrantResolver(opts: ModelBrokerGrant
       gatewayAuthorization: authorization,
       rails: opts.rails,
     });
-    cache.set(key, { grant, resolvedAt: now });
+    setKey(key, grant, now, ownerUid);
     opts.log?.("llm-broker grant resolved", {
       gatewayId,
       ownerUid,
@@ -207,4 +266,16 @@ export function createCachedOwnerModelBrokerGrantResolver(opts: ModelBrokerGrant
     });
     return grant;
   };
+
+  return Object.assign(resolve, {
+    invalidateOwner(ownerUid: string): void {
+      const ownerKeys = keysByOwner.get(ownerUid);
+      if (!ownerKeys) return;
+      for (const key of [...ownerKeys]) deleteKey(key);
+    },
+    clear(): void {
+      cache.clear();
+      keysByOwner.clear();
+    },
+  });
 }

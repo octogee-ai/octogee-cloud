@@ -24,6 +24,19 @@ import {
   type UserEntitlementResolver,
 } from "@octogee/shared/types/user-entitlements";
 import { createInternalGiteaAdminRoutes } from "./routes/internal/gitea-admin.js";
+import { createPlatformStateApiRoutes } from "./routes/internal/platform-state-api.js";
+import { createOpenClawReleaseRoutes } from "./routes/openclaw-release.js";
+import { createAgentImportReaperRoutes } from "./routes/agent-import-reaper.js";
+import {
+  createInternalUpstreamProxyMiddleware,
+  matchInternalUpstreamRoute,
+  mergeInternalUpstreamTenantRoutes,
+  parseInternalUpstreamRoutes,
+  stripInboundVerifiedTenantHeaders,
+  type InternalUpstreamRoute,
+  type OutboundRequestFn,
+} from "./middleware/internal-upstream-proxy.js";
+import { productEventEmitterFromEnv, type ProductEventEmitter } from "./lib/product-event-emitter.js";
 import { legacyProvisioningFromEnvironment } from "./lib/legacy-provisioning.js";
 import { installBodyParsers } from "@octogee/core/http/body-parsers";
 import { createMattermostMintRoutes, createMmRestProxyHandler } from "./routes/mattermost-proxy.js";
@@ -107,6 +120,7 @@ import {
   requireActiveAccount,
   requireAuth,
   requireAuthenticatedUid,
+  requireSocialNotificationAuth,
 } from "@octogee/core/http/auth";
 import {
   IN_CLUSTER_IDENTITY_CA_PATH,
@@ -213,6 +227,7 @@ export interface ProductRuntime {
   adminUserDirectory?: AdminUserDirectorySource;
   addAdminRoutes?: ProductAdminRoutes;
   platformConfigFields?: () => Record<string, unknown>;
+  deleteAgentImportBlobs?: (prefix: string) => Promise<void>;
   clusterRoutes(deps: ProductRouteDeps): ClusterRouteTable;
   apiRoutes(deps: ProductRouteDeps): ClusterRouteTable;
   internalRoutes(deps: ProductRouteDeps): ClusterRouteTable;
@@ -250,6 +265,12 @@ export interface PlatformAppOptions {
   voiceRelayConfig?: VoiceRelayConfig | null;
   voiceOpenAiApiKey?: string | null;
   appOrigin?: string;
+  internalUpstreamRoutes?: readonly InternalUpstreamRoute[];
+  internalProxySigningKey?: string;
+  internalProxyTimeoutMs?: number;
+  internalProxyHttpRequest?: OutboundRequestFn;
+  internalProxyHttpsRequest?: OutboundRequestFn;
+  productEventEmitter?: ProductEventEmitter | null;
 }
 
 function chatArtifactRoutes(jobs: ArtifactJobStore) {
@@ -312,7 +333,10 @@ export interface TenantBindingScope {
   shouldEnforce(req: Request): boolean;
 }
 
-export function createTenantBindingScope(productRoutes: ProductTenantRoutes): TenantBindingScope {
+export function createTenantBindingScope(
+  productRoutes: ProductTenantRoutes,
+  internalUpstreamRoutes: readonly InternalUpstreamRoute[] = [],
+): TenantBindingScope {
   const tenantBoundApiRoutes = new Set([...TENANT_BOUND_API_ROUTES, ...productRoutes.tenantBoundApiRoutes]);
   const shouldAttempt = (path: string): boolean => {
     const normalized = normalizeTenantPolicyPath(path);
@@ -321,7 +345,13 @@ export function createTenantBindingScope(productRoutes: ProductTenantRoutes): Te
   };
   return {
     shouldAttempt,
-    shouldEnforce: (req) => shouldAttempt(req.path) && Boolean(req.boundTenant || req.get("x-k8s-sa-token")),
+    shouldEnforce: (req) => {
+      if (!shouldAttempt(req.path)) return false;
+      if (req.boundTenant || req.get("x-k8s-sa-token")) return true;
+      const normalized = normalizeTenantPolicyPath(req.path);
+      if (normalized === "/internal/platform" || normalized.startsWith("/internal/platform/")) return true;
+      return matchInternalUpstreamRoute(req.path, internalUpstreamRoutes) !== null;
+    },
   };
 }
 
@@ -468,12 +498,28 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     appOrigin,
     readGithubToken: readFreshGithubToken,
   });
+  const internalUpstreamRoutes = opts.internalUpstreamRoutes ?? parseInternalUpstreamRoutes(process.env.INTERNAL_UPSTREAM_ROUTES);
+  const internalProxySigningKey = opts.internalProxySigningKey ?? process.env.INTERNAL_PROXY_SIGNING_KEY ?? "";
+  const productEventEmitter = opts.productEventEmitter === undefined
+    ? productEventEmitterFromEnv(process.env)
+    : opts.productEventEmitter;
+  const internalUpstreamProxy = internalUpstreamRoutes.length > 0
+    ? createInternalUpstreamProxyMiddleware({
+        routes: internalUpstreamRoutes,
+        signingKey: internalProxySigningKey,
+        timeoutMs: opts.internalProxyTimeoutMs,
+        httpRequest: opts.internalProxyHttpRequest,
+        httpsRequest: opts.internalProxyHttpsRequest,
+      })
+    : null;
   installProjectPresentation(product?.projectPresentation ?? NO_PROJECT_PRESENTATION);
   installProjectAgentDeliveryIntents(product?.projectAgentDeliveryIntents ?? NO_PROJECT_AGENT_DELIVERY_INTENTS);
   installProjectCreateAdmission(product?.projectCreateAdmission ?? ADMIT_EVERY_PROJECT_CREATE);
   installProjectStarterFiles(product?.projectStarterFiles ?? PLATFORM_RECIPE_STARTER_FILES);
   installWorkspaceStorageAccounting(product?.workspaceStorageAccounting ?? NO_WORKSPACE_STORAGE_ACCOUNTING);
-  installConnectorDisconnected(product?.connectorDisconnected ?? NO_CONNECTOR_DISCONNECTED);
+  installConnectorDisconnected(
+    product?.connectorDisconnected ?? productEventEmitter?.connectorDisconnected ?? NO_CONNECTOR_DISCONNECTED,
+  );
   mountRouteTable(app, product?.routesBeforeMiddleware ?? []);
   const featurePolicy = opts.featurePolicy ?? product?.featurePolicy ?? new FeaturePolicy(configuredFeatureFlagProvider(process.env), { logger });
   const productRouteDeps: ProductRouteDeps = { featurePolicy };
@@ -496,14 +542,17 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     store: platformStateStore,
     metrics: tenantBindingMetrics,
   });
-  const tenantRoutes = product?.tenantRoutes ?? NO_PRODUCT_TENANT_ROUTES;
-  const tenantBindingScope = createTenantBindingScope(tenantRoutes);
+  const tenantRoutes = mergeInternalUpstreamTenantRoutes(
+    product?.tenantRoutes ?? NO_PRODUCT_TENANT_ROUTES,
+    internalUpstreamRoutes,
+  );
+  const tenantBindingScope = createTenantBindingScope(tenantRoutes, internalUpstreamRoutes);
   const tenantEnforcementMiddleware = createTenantEnforcementMiddleware({
     readFlowGateway: subscriptionFlowGatewayReader(platformStateStore.users),
     store: platformStateStore,
     enforceWhen: tenantBindingScope.shouldEnforce,
     productRoutes: tenantRoutes,
-    notifyUsers: opts.product?.notifications?.notifyUsers,
+    notifyUsers: opts.product?.notifications?.notifyUsers ?? productEventEmitter?.notifyUsers,
   });
   const gatewayCredentialReviewer = opts.gatewayCredentialReviewer ?? createGatewayIdentityReviewer({
     reviewerTokenPath: IN_CLUSTER_IDENTITY_TOKEN_PATH,
@@ -536,6 +585,10 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   app.use(helmetMiddleware);
   app.use(createCorsMiddleware());
   app.use(httpRequestMetrics);
+  app.use((req, _res, next) => {
+    stripInboundVerifiedTenantHeaders(req);
+    next();
+  });
 
   app.use(requestLogger);
   app.use("/internal/mattermost/commands", createMattermostCommandRoutes({
@@ -577,6 +630,9 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     }
     sidecarBrokerAuth(req, res, next);
   });
+  if (internalUpstreamProxy) {
+    app.use(internalUpstreamProxy);
+  }
   const voiceRelayConfig = opts.voiceRelayConfig === undefined ? parseVoiceRelayConfig() : opts.voiceRelayConfig;
   const voiceOpenAiApiKey = opts.voiceOpenAiApiKey === undefined ? process.env.VOICE_OPENAI_API_KEY?.trim() || null : opts.voiceOpenAiApiKey;
   const voiceRelayLog = (message: string, fields?: Record<string, unknown>) => logger.warn(message, fields ?? {});
@@ -588,7 +644,20 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     opts.product?.notifications,
   ));
   mountRouteTable(app, product?.apiRoutes(productRouteDeps) ?? []);
+  app.use("/api/openclaw-release", createOpenClawReleaseRoutes({
+    store: platformStateStore,
+    authenticate: requireAuth,
+    log: (message, fields) => logger.warn(message, fields),
+  }));
+  app.use("/api/agent-import-reaper", createAgentImportReaperRoutes({
+    store: platformStateStore,
+    deleteBlobs: product?.deleteAgentImportBlobs,
+    deleteExportBlobs: (prefix) => runtimeBlobStore().deletePrefix(prefix),
+    requireBearer: requireSocialNotificationAuth,
+    now: Date.now,
+  }));
   mountRouteTable(app, product?.internalRoutes(productRouteDeps) ?? []);
+  app.use("/internal/platform", createPlatformStateApiRoutes({ store: platformStateStore }));
   const chatArtifacts = product?.chatArtifactJobs ? chatArtifactRoutes(product.chatArtifactJobs) : null;
   if (chatArtifacts) app.use("/api/chat/artifacts", chatArtifacts.public);
   // octogee-api-only: Gitea admin broker. Gateway provisioners call this with
@@ -602,7 +671,7 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     store: platformStateStore,
     readSizingKey,
     readSessionChannelPurpose: product?.sessionChannelPurpose,
-    notifyFinalReply: opts.product?.notifications?.notifyFinalReply,
+    notifyFinalReply: opts.product?.notifications?.notifyFinalReply ?? productEventEmitter?.notifyFinalReply,
   }));
   // octogee-api-only: voice relay. gateway-edge Talk engines stream microphone
   // audio and fetch speech here so provider keys never reach a gateway pod.
@@ -631,8 +700,8 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     store: platformStateStore,
     records: brokerRecords,
     modelBrokerRails,
-    onBudgetInterruption: product?.onBudgetInterruption,
-    onUserProvisioned: product?.onUserProvisioned,
+    onBudgetInterruption: product?.onBudgetInterruption ?? productEventEmitter?.onBudgetInterruption,
+    onUserProvisioned: product?.onUserProvisioned ?? productEventEmitter?.onUserProvisioned,
     provisioningProjection: product?.provisioningProjection,
     assignedPodInitialBoot: product?.assignedPodInitialBoot,
     legacyProvisioning,

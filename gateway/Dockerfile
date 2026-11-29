@@ -37,13 +37,9 @@ RUN bash /tmp/pack-local-deps.sh /octogee/core /packages/@octogee/core \
     && bash /tmp/pack-local-deps.sh /octogee/shared /packages/@octogee/shared
 
 # A product build replaces this stage with `--build-context product=<product dir>`: its
-# extensions and tier templates add to the platform's, its gateway-supervisor/src/main.ts replaces the
-# platform composition root, and the libraries its overlay dependencies stage under
-# gateway-supervisor/node_modules join the platform's. Without one, the platform stands in as its own product.
+# extensions and tier templates add to the platform's. Without one, the platform stands in as its own product.
 FROM scratch AS product
 COPY gateway/extensions/platform/ /gateway/extensions/
-COPY gateway-supervisor/src/ /gateway-supervisor/src/
-COPY --from=gateway-local-packages /packages/ /gateway-supervisor/node_modules/
 COPY templates/tiers/ /templates/tiers/
 
 FROM ${OPENCLAW_BASE_IMAGE} AS gateway-build
@@ -58,7 +54,6 @@ WORKDIR /octogee/scripts
 
 COPY --from=gateway-dependencies /octogee /octogee
 COPY --from=gateway-local-packages --chown=node:node /packages /octogee/scripts/node_modules
-COPY --chown=node:node --from=product gateway-supervisor/node_modules/ /octogee/scripts/node_modules/
 COPY --from=gateway-local-packages --chown=node:node /octogee/core/dist /octogee/core/dist
 COPY --chown=node:node shared/ /octogee/shared/
 
@@ -69,7 +64,6 @@ COPY --chown=node:node gateway-supervisor/publish-gateway-token.mjs /octogee/scr
 COPY --chown=node:node gateway-supervisor/tsconfig.json /octogee/scripts/
 COPY --chown=node:node gateway-supervisor/lib/ /octogee/scripts/lib/
 COPY --chown=node:node gateway-supervisor/src/ /octogee/scripts/src/
-COPY --chown=node:node --from=product gateway-supervisor/src/ /octogee/scripts/src/
 COPY --chown=node:node gateway-supervisor/ops/verify-native-modules.mjs /octogee/scripts/ops/
 COPY --chown=node:node gateway-supervisor/ops/migrate-user-stores.ts \
       gateway-supervisor/ops/write-image-agent-schema-descriptor.ts /octogee/scripts/ops/
@@ -158,7 +152,6 @@ USER root
 COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/scripts/node_modules /octogee/scripts/node_modules
 COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/shared/node_modules /octogee/shared/node_modules
 COPY --from=gateway-local-packages --chown=node:node /packages /octogee/scripts/node_modules
-COPY --chown=node:node --from=product gateway-supervisor/node_modules/ /octogee/scripts/node_modules/
 COPY --from=gateway-payload --chown=node:node /octogee/core /octogee/core
 COPY --from=gateway-payload --chown=node:node /octogee/scripts /octogee/scripts
 COPY --from=gateway-payload --chown=node:node /octogee/shared /octogee/shared
@@ -215,6 +208,8 @@ COPY gateway/isolated-toolchain-wrapper.sh /usr/local/libexec/octogee-isolated-t
 COPY gateway/verify-openclaw-runtime-deps.sh /usr/local/bin/verify-openclaw-runtime-deps
 COPY gateway/verify-runtime-image.sh /usr/local/bin/verify-runtime-image
 COPY gateway/verify-config-templates.mjs /usr/local/libexec/verify-config-templates.mjs
+COPY gateway/extension-manifest.mjs /usr/local/libexec/extension-manifest.mjs
+COPY gateway/verify-extension-bundles.mjs /usr/local/libexec/verify-extension-bundles.mjs
 ARG OPENCLAW_RUNTIME_PLUGINS=mattermost,parallel-plugin,codex
 ARG ENABLE_BUILDER_TOOLCHAIN_WRAPPER=false
 RUN chmod 755 /usr/local/bin/octogee-hobby-desktop /usr/local/bin/octogee-hobby-session /usr/local/bin/octo-desktop-browser /usr/local/bin/octo-desktop-control /usr/local/bin/entrypoint.sh /usr/local/bin/octogee-desktop-node /usr/local/bin/octogee /usr/local/bin/octo-desk /usr/local/bin/octo-desktop-style /usr/local/bin/verify-openclaw-runtime-deps /usr/local/bin/verify-runtime-image /usr/local/libexec/octogee-isolated-toolchain \

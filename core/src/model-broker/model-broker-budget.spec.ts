@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   fundedBudgetStanding,
   parseFundedBudgetLedger,
+  resolveFundedBudgetCap,
   type FundedBudget,
   type FundedBudgetLedger,
 } from "./budget.js";
@@ -95,6 +96,60 @@ describe("fundedBudgetStanding", () => {
     expect(fundedBudgetStanding(budget, ledgerAt(0), 99_999)).toEqual({ state: "funded" });
     expect(fundedBudgetStanding(budget, ledgerAt(0), 100_000)).toEqual({ state: "exhausted" });
     expect(fundedBudgetStanding(budget, ledgerAt(0), 100_001)).toEqual({ state: "exhausted" });
+  });
+
+  it("resolves effective cap and next increase deterministically from unlockSchedule", () => {
+    const scheduled: FundedBudget = {
+      ...budget,
+      capUsd: 1,
+      hardCapUsd: 10,
+      nextCapIncreaseAtMs: null,
+      expiresAtMs: 500_000,
+      unlockSchedule: [
+        { atMs: 200_000, capUsd: 7 },
+        { atMs: 100_000, capUsd: 4 },
+        { atMs: 0, capUsd: 2 },
+        { atMs: 300_000, capUsd: 12 },
+        { atMs: 600_000, capUsd: 20 },
+      ],
+    };
+
+    expect(resolveFundedBudgetCap(scheduled, 50_000)).toEqual({ capUsd: 2, nextCapIncreaseAtMs: 100_000 });
+    expect(fundedBudgetStanding(scheduled, ledgerAt(1.99), 50_000)).toEqual({ state: "funded" });
+    expect(fundedBudgetStanding(scheduled, ledgerAt(2), 50_000)).toEqual({
+      state: "awaiting_increase",
+      increaseAtMs: 100_000,
+    });
+
+    expect(resolveFundedBudgetCap(scheduled, 100_000)).toEqual({ capUsd: 4, nextCapIncreaseAtMs: 200_000 });
+    expect(fundedBudgetStanding(scheduled, ledgerAt(2), 100_000)).toEqual({ state: "funded" });
+    expect(fundedBudgetStanding(scheduled, ledgerAt(4), 150_000)).toEqual({
+      state: "awaiting_increase",
+      increaseAtMs: 200_000,
+    });
+
+    expect(resolveFundedBudgetCap(scheduled, 250_000)).toEqual({ capUsd: 7, nextCapIncreaseAtMs: 300_000 });
+    expect(resolveFundedBudgetCap(scheduled, 300_000)).toEqual({ capUsd: 10, nextCapIncreaseAtMs: null });
+    expect(fundedBudgetStanding(scheduled, ledgerAt(10), 300_000)).toEqual({ state: "exhausted" });
+    expect(fundedBudgetStanding(scheduled, ledgerAt(0), 500_000)).toEqual({ state: "exhausted" });
+  });
+
+  it("falls back to initial capUsd before the first scheduled unlock and ignores unlocks at or after expiry", () => {
+    const scheduled: FundedBudget = {
+      ...budget,
+      capUsd: 1.5,
+      hardCapUsd: 10,
+      nextCapIncreaseAtMs: null,
+      expiresAtMs: 100_000,
+      unlockSchedule: [
+        { atMs: 50_000, capUsd: 4 },
+        { atMs: 100_000, capUsd: 10 },
+      ],
+    };
+
+    expect(resolveFundedBudgetCap(scheduled, 10_000)).toEqual({ capUsd: 1.5, nextCapIncreaseAtMs: 50_000 });
+    expect(resolveFundedBudgetCap(scheduled, 60_000)).toEqual({ capUsd: 4, nextCapIncreaseAtMs: null });
+    expect(fundedBudgetStanding(scheduled, ledgerAt(4), 60_000)).toEqual({ state: "exhausted" });
   });
 });
 
