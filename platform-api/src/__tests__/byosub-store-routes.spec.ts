@@ -5,6 +5,7 @@ import type { PlatformStateStore } from "@octogee/core/platform-state";
 
 const h = vi.hoisted(() => ({
   store: null as unknown as PlatformStateStore,
+  ownerLock: vi.fn((_uid: string, work: () => Promise<unknown>, _contention?: string) => work()),
   secretExists: vi.fn(),
   writeSecret: vi.fn(),
   deleteSecret: vi.fn(),
@@ -21,7 +22,7 @@ vi.mock("@octogee/core/http/auth", () => ({
   requireInternalServiceAuth: (_req: express.Request, _res: express.Response, next: express.NextFunction) => next(),
 }));
 vi.mock("@octogee/core/identity/platform-state-store", () => ({
-  withSubscriptionOwner: (_uid: string, work: () => Promise<unknown>) => work(),
+  withSubscriptionOwner: h.ownerLock,
   get platformStateStore() { return h.store; },
 }));
 vi.mock("@octogee/core/secret-store", () => ({
@@ -113,6 +114,7 @@ describe("subscription capture on the platform store", () => {
     const res = await request(app()).post("/capture").send({ flowId: "flow-1", credential: CODEX }).expect(200);
 
     expect(res.body).toEqual({ ok: true, secretName: "byosub-uid-ada-openai" });
+    expect(h.ownerLock).toHaveBeenLastCalledWith("uid-ada", expect.any(Function), "wait");
     expect(h.writeSecret).toHaveBeenCalledWith(expect.objectContaining({ name: "byosub-uid-ada-openai", value: CODEX }));
     expect(await h.store.users.modelCredentials.get("uid-ada")).toMatchObject({
       active: true, provider: "openai-codex", mode: "oauth", status: "active", secretName: "byosub-uid-ada-openai",
@@ -221,6 +223,7 @@ describe("subscription link status on the platform store", () => {
     await request(app()).post("/auth-state").send(rejectedLogin(Date.now() + 1_000)).expect(200);
 
     expect(await h.store.users.subscriptionLinks.list("uid-ada")).toMatchObject([{ provider: "openai", status: "needs_reauth" }]);
+    expect(h.ownerLock).toHaveBeenLastCalledWith("uid-ada", expect.any(Function), "wait");
     const connection = await request(app()).get("/connection").expect(200);
     expect(connection.body).toMatchObject({
       connected: false,
@@ -259,6 +262,7 @@ describe("subscription link status on the platform store", () => {
     const res = await request(app()).post("/sync-back").send({ gatewayId: "gw-ada", agentId: COACH, provider: "openai", credential: CODEX }).expect(200);
 
     expect(res.body).toEqual({ ok: true, secretName: "byosub-uid-ada-openai" });
+    expect(h.ownerLock).toHaveBeenLastCalledWith("uid-ada", expect.any(Function), "wait");
     expect(h.addSecretVersionIfExists).toHaveBeenCalledWith("byosub-uid-ada-openai", CODEX);
   });
 
