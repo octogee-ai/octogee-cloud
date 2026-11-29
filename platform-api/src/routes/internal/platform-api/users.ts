@@ -39,6 +39,7 @@ import {
   isNullableNumber,
   isNullableString,
   isPlainObject,
+  isSafeUid,
   MAX_AVATAR_BYTES,
   param,
   parseNullableTimeInput,
