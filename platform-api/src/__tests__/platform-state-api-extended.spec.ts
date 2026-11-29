@@ -1614,5 +1614,42 @@ describe("/internal/platform extended API", () => {
     });
     expect(malformed.status).toBe(502);
     expect(malformed.body).toEqual({ error: "invalid_mattermost_response" });
+
+    mmApi.mockResolvedValueOnce({
+      order: [postA],
+      posts: {
+        [postA]: { id: postA, user_id: MM_USER_ID, create_at: 100, delete_at: "0", type: "" },
+      },
+    } as never);
+    const badField = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/mattermost/channels/${channelId}/posts`,
+    });
+    expect(badField.status).toBe(502);
+    expect(badField.body).toEqual({ error: "invalid_mattermost_response" });
+
+    mmApi.mockResolvedValueOnce({
+      order: [postA, postB],
+      posts: {
+        [postA]: { id: postA, user_id: MM_USER_ID, create_at: 100, delete_at: 0, type: "" },
+      },
+    } as never);
+    const danglingOrder = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/mattermost/channels/${channelId}/posts`,
+    });
+    expect(danglingOrder.status).toBe(502);
+    expect(danglingOrder.body).toEqual({ error: "invalid_mattermost_response" });
+
+    mmApi.mockResolvedValueOnce({
+      order: [123],
+      posts: {},
+    } as never);
+    const badOrder = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/mattermost/channels/${channelId}/posts`,
+    });
+    expect(badOrder.status).toBe(502);
+    expect(badOrder.body).toEqual({ error: "invalid_mattermost_response" });
   });
 });

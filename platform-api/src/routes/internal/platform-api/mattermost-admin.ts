@@ -179,23 +179,38 @@ interface NormalizedChannelPost {
   readonly type: string;
 }
 
+function normalizeChannelPost(key: string, entry: unknown): NormalizedChannelPost | null {
+  if (!isPlainObject(entry)) return null;
+  if (entry.id !== undefined && typeof entry.id !== "string") return null;
+  if (typeof entry.user_id !== "string" || typeof entry.type !== "string") return null;
+  if (typeof entry.create_at !== "number" || !Number.isFinite(entry.create_at)) return null;
+  if (typeof entry.delete_at !== "number" || !Number.isFinite(entry.delete_at)) return null;
+  return {
+    id: entry.id ?? key,
+    user_id: entry.user_id,
+    create_at: entry.create_at,
+    delete_at: entry.delete_at,
+    type: entry.type,
+  };
+}
+
 function normalizeChannelPostsResponse(raw: unknown): {
   order: string[];
   posts: Record<string, NormalizedChannelPost>;
 } | null {
   if (!isPlainObject(raw) || !Array.isArray(raw.order) || !isPlainObject(raw.posts)) return null;
-  const order = raw.order.filter((id): id is string => typeof id === "string" && id.length > 0);
+  const order: string[] = [];
+  for (const id of raw.order) {
+    if (typeof id !== "string" || id.length === 0) return null;
+    order.push(id);
+  }
   const posts: Record<string, NormalizedChannelPost> = {};
   for (const [key, entry] of Object.entries(raw.posts)) {
-    if (!isPlainObject(entry)) continue;
-    posts[key] = {
-      id: typeof entry.id === "string" ? entry.id : key,
-      user_id: typeof entry.user_id === "string" ? entry.user_id : "",
-      create_at: typeof entry.create_at === "number" && Number.isFinite(entry.create_at) ? entry.create_at : 0,
-      delete_at: typeof entry.delete_at === "number" && Number.isFinite(entry.delete_at) ? entry.delete_at : 0,
-      type: typeof entry.type === "string" ? entry.type : "",
-    };
+    const normalized = normalizeChannelPost(key, entry);
+    if (!normalized) return null;
+    posts[key] = normalized;
   }
+  if (order.some((id) => !Object.hasOwn(posts, id))) return null;
   return { order, posts };
 }
 
