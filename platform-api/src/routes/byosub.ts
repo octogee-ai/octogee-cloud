@@ -774,43 +774,43 @@ router.post(
         res.status(400).json({ error: "flowId and credential required" });
         return;
       }
-      const flow = await readFlow(b.flowId);
-      if (!flow) {
+      const binding = await readFlow(b.flowId);
+      if (!binding) {
         res.status(400).json({ error: "unknown flow" });
         return;
       }
-      if (!requestGatewayMatchesBinding(req, flow.gatewayId)) {
+      if (!requestGatewayMatchesBinding(req, binding.gatewayId)) {
         res.status(403).json({ error: "forbidden" });
         return;
       }
-      if (!await hasPrivateSubscriptionGateway(flow.gatewayId)) {
+      if (!await hasPrivateSubscriptionGateway(binding.gatewayId)) {
         res.status(409).json({
           code: "subscription-runtime-required",
           error: "A private isolated runtime is required before connecting a personal subscription",
         });
         return;
       }
-      const entry = oauthEntryFromFlow(flow);
+      const entry = oauthEntryFromFlow(binding);
       if (!entry) {
         res
           .status(400)
-          .json({ error: `Unsupported provider: ${flow.provider}` });
+          .json({ error: `Unsupported provider: ${binding.provider}` });
         return;
       }
       const signalProvider = entry.id;
       const secretProvider = entry.oauth.secretProvider;
-      const secretName = byosubSecretName(flow.uid, secretProvider);
+      const secretName = byosubSecretName(binding.uid, secretProvider);
 
       const { flowId, credential } = b;
-      await withSubscriptionOwner(flow.uid, async () => {
-        const current = await readFlow(flowId);
-        if (!sameFlowOwner(flow, current)) {
+      await withSubscriptionOwner(binding.uid, async () => {
+        const flow = await readFlow(flowId);
+        if (!sameFlowOwner(binding, flow)) {
           res.status(409).json({ error: "Sign-in has been removed. Start a new sign-in." });
           return;
         }
         if (flow.consumedAt) {
           await replayConsumedCapture({
-            flowId: flowId,
+            flowId,
             flow,
             provider: secretProvider,
             modelCredentialProvider: signalProvider,
@@ -833,7 +833,7 @@ router.post(
         let agentIds: readonly string[];
         try {
           agentIds = await commitByosubCapture({
-            flowId: flowId,
+            flowId,
             flow,
             provider: secretProvider,
             modelCredentialProvider: signalProvider,
