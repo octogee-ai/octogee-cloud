@@ -36,6 +36,7 @@ function isConflictError(error: unknown): boolean {
 
 function parseBoundedInt(raw: string | undefined, fallback: number, min: number, max: number): number | null {
   if (raw === undefined) return fallback;
+  if (!/^\d+$/u.test(raw)) return null;
   const parsed = Number(raw);
   if (!Number.isInteger(parsed) || parsed < min || parsed > max) return null;
   return parsed;
@@ -170,6 +171,75 @@ async function handleMattermostLookup(
   }
 }
 
+interface NormalizedChannelPost {
+  readonly id: string;
+  readonly user_id: string;
+  readonly create_at: number;
+  readonly delete_at: number;
+  readonly type: string;
+}
+
+function normalizeChannelPost(key: string, entry: unknown): NormalizedChannelPost | null {
+  if (!isPlainObject(entry)) return null;
+  if (entry.id !== undefined && typeof entry.id !== "string") return null;
+  if (typeof entry.user_id !== "string" || typeof entry.type !== "string") return null;
+  if (typeof entry.create_at !== "number" || !Number.isFinite(entry.create_at)) return null;
+  if (typeof entry.delete_at !== "number" || !Number.isFinite(entry.delete_at)) return null;
+  return {
+    id: entry.id ?? key,
+    user_id: entry.user_id,
+    create_at: entry.create_at,
+    delete_at: entry.delete_at,
+    type: entry.type,
+  };
+}
+
+function normalizeChannelPostsResponse(raw: unknown): {
+  order: string[];
+  posts: Record<string, NormalizedChannelPost>;
+} | null {
+  if (!isPlainObject(raw) || !Array.isArray(raw.order) || !isPlainObject(raw.posts)) return null;
+  const order: string[] = [];
+  for (const id of raw.order) {
+    if (typeof id !== "string" || id.length === 0) return null;
+    order.push(id);
+  }
+  const posts: Record<string, NormalizedChannelPost> = {};
+  for (const [key, entry] of Object.entries(raw.posts)) {
+    const normalized = normalizeChannelPost(key, entry);
+    if (!normalized) return null;
+    posts[key] = normalized;
+  }
+  if (order.some((id) => !Object.hasOwn(posts, id))) return null;
+  return { order, posts };
+}
+
+async function handleGetChannelPosts(
+  callMm: NonNullable<PlatformStateApiDeps["mmApi"]>,
+  channelId: string,
+  before: string | undefined,
+  perPage: number,
+  res: Response,
+): Promise<void> {
+  const beforeQuery = before ? `&before=${encodeURIComponent(before)}` : "";
+  let raw: unknown;
+  try {
+    raw = await callMm(`/channels/${encodeURIComponent(channelId)}/posts?per_page=${perPage}${beforeQuery}`);
+  } catch (error) {
+    if (isNotFoundError(error)) {
+      res.status(404).json({ error: ERR_NOT_FOUND });
+      return;
+    }
+    throw error;
+  }
+  const normalized = normalizeChannelPostsResponse(raw);
+  if (!normalized) {
+    res.status(502).json({ error: "invalid_mattermost_response" });
+    return;
+  }
+  res.json(normalized);
+}
+
 export function mountPlatformMattermostAdminRoutes(router: Router, deps: PlatformStateApiDeps): void {
   const mm = () => deps.mmApi ?? defaultMmApi;
   const uploadAvatar = () => deps.mmUploadAvatarBuffer ?? defaultMmUploadAvatar;
@@ -274,6 +344,25 @@ export function mountPlatformMattermostAdminRoutes(router: Router, deps: Platfor
       }
       throw error;
     }
+  }));
+
+  router.get("/mattermost/channels/:channelId/posts", asyncRoute(async (req, res) => {
+    const channelId = param(req, "channelId");
+    if (!isValidMmId(channelId)) {
+      res.status(400).json({ error: "invalid_channel_id" });
+      return;
+    }
+    const perPage = parseBoundedInt(queryString(req, "perPage"), 100, 1, 200);
+    if (perPage === null) {
+      res.status(400).json({ error: "invalid_pagination" });
+      return;
+    }
+    const before = queryString(req, "before");
+    if (before !== undefined && !isValidMmId(before)) {
+      res.status(400).json({ error: "invalid_before_post_id" });
+      return;
+    }
+    await handleGetChannelPosts(mm(), channelId, before, perPage, res);
   }));
 
   router.post("/mattermost/posts", asyncRoute(async (req, res) => {

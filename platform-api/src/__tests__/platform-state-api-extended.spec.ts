@@ -1506,4 +1506,150 @@ describe("/internal/platform extended API", () => {
       },
     );
   });
+
+  it("lists Mattermost channel post metadata via GET /mattermost/channels/:channelId/posts", async () => {
+    const channelId = "cccccccccccccccccccccccccc";
+    const postA = "aaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const postB = "bbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const mmApi = vi.fn(async () => ({
+      order: [postA, postB],
+      posts: {
+        [postA]: {
+          id: postA,
+          user_id: MM_USER_ID,
+          create_at: 1_700_000_000_000,
+          delete_at: 0,
+          type: "",
+          message: "private chat content must be stripped",
+          props: { secret: true },
+        },
+        [postB]: {
+          id: postB,
+          user_id: MM_USER_ID,
+          create_at: 1_700_000_001_000,
+          delete_at: 0,
+          type: "system_join_channel",
+          message: "joined",
+        },
+      },
+    }));
+    const app = appWith({ mmApi });
+
+    const res = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/mattermost/channels/${channelId}/posts?perPage=50&before=${postB}`,
+    });
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({
+      order: [postA, postB],
+      posts: {
+        [postA]: {
+          id: postA,
+          user_id: MM_USER_ID,
+          create_at: 1_700_000_000_000,
+          delete_at: 0,
+          type: "",
+        },
+        [postB]: {
+          id: postB,
+          user_id: MM_USER_ID,
+          create_at: 1_700_000_001_000,
+          delete_at: 0,
+          type: "system_join_channel",
+        },
+      },
+    });
+    expect(JSON.stringify(res.body)).not.toContain("private chat content");
+    expect(mmApi).toHaveBeenCalledWith(
+      `/channels/${channelId}/posts?per_page=50&before=${postB}`,
+    );
+
+    const defaultRes = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/mattermost/channels/${channelId}/posts`,
+    });
+    expect(defaultRes.status).toBe(200);
+    expect(mmApi).toHaveBeenLastCalledWith(`/channels/${channelId}/posts?per_page=100`);
+
+    const badChannel = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/mattermost/channels/not-valid/posts",
+    });
+    expect(badChannel.status).toBe(400);
+    expect(badChannel.body).toEqual({ error: "invalid_channel_id" });
+
+    const badPerPage = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/mattermost/channels/${channelId}/posts?perPage=201`,
+    });
+    expect(badPerPage.status).toBe(400);
+    expect(badPerPage.body).toEqual({ error: "invalid_pagination" });
+
+    const badPerPageText = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/mattermost/channels/${channelId}/posts?perPage=1e2`,
+    });
+    expect(badPerPageText.status).toBe(400);
+    expect(badPerPageText.body).toEqual({ error: "invalid_pagination" });
+
+    const badBefore = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/mattermost/channels/${channelId}/posts?before=bad-id`,
+    });
+    expect(badBefore.status).toBe(400);
+    expect(badBefore.body).toEqual({ error: "invalid_before_post_id" });
+
+    mmApi.mockRejectedValueOnce(Object.assign(new Error("MM 404"), { status: 404 }));
+    const notFound = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/mattermost/channels/${channelId}/posts`,
+    });
+    expect(notFound.status).toBe(404);
+    expect(notFound.body).toEqual({ error: "not_found" });
+
+    mmApi.mockResolvedValueOnce("unexpected" as never);
+    const malformed = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/mattermost/channels/${channelId}/posts`,
+    });
+    expect(malformed.status).toBe(502);
+    expect(malformed.body).toEqual({ error: "invalid_mattermost_response" });
+
+    mmApi.mockResolvedValueOnce({
+      order: [postA],
+      posts: {
+        [postA]: { id: postA, user_id: MM_USER_ID, create_at: 100, delete_at: "0", type: "" },
+      },
+    } as never);
+    const badField = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/mattermost/channels/${channelId}/posts`,
+    });
+    expect(badField.status).toBe(502);
+    expect(badField.body).toEqual({ error: "invalid_mattermost_response" });
+
+    mmApi.mockResolvedValueOnce({
+      order: [postA, postB],
+      posts: {
+        [postA]: { id: postA, user_id: MM_USER_ID, create_at: 100, delete_at: 0, type: "" },
+      },
+    } as never);
+    const danglingOrder = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/mattermost/channels/${channelId}/posts`,
+    });
+    expect(danglingOrder.status).toBe(502);
+    expect(danglingOrder.body).toEqual({ error: "invalid_mattermost_response" });
+
+    mmApi.mockResolvedValueOnce({
+      order: [123],
+      posts: {},
+    } as never);
+    const badOrder = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/mattermost/channels/${channelId}/posts`,
+    });
+    expect(badOrder.status).toBe(502);
+    expect(badOrder.body).toEqual({ error: "invalid_mattermost_response" });
+  });
 });
