@@ -628,6 +628,41 @@ async function storedSubscription(uid: string, provider: ByosubProvider) {
   return { provider, linked: selected || Boolean(link && link.status !== "disconnected"), stored, checkedAt: Date.now() };
 }
 
+async function updateRevokedSelection(
+  req: Request,
+  uid: string,
+  removed: ModelCredentialOAuthProviderId,
+  resolved: ResolvedUserGateway | null,
+  remaining: RemainingByosubProvider | null,
+) {
+  const active = await platformStateStore.users.modelCredentials.get(uid);
+  if (active && active.mode !== "oauth") return;
+  if (active?.provider === removed) {
+    if (remaining) await flipUnifiedByosSignal(uid, remaining.entry.id, byosubSecretName(uid, remaining.provider));
+    else await clearUserByosubSignal(uid);
+  }
+  if (!resolved) return;
+  if (remaining) triggerUnifiedByosSync({ ...resolved, provider: remaining.entry.id });
+  else triggerUnifiedByosOffSync(req, resolved);
+}
+
+async function revokeStoredSubscription(req: Request, uid: string, entry: ModelCredentialOAuthCatalogEntry) {
+  const provider = entry.oauth.secretProvider;
+  const resolved = await resolveUserGateway(uid);
+  const { remainingProvider } = await disconnectProviderFromUserIntegration(uid, provider);
+  await platformStateStore.users.subscriptionFlows.deleteForProvider(uid, provider);
+  await writeByosubIntegration({
+    uid, provider, modelCredentialProvider: entry.id, status: "disconnected", reason: "revoked",
+    gatewayId: resolved?.gatewayId,
+  });
+  await updateRevokedSelection(req, uid, entry.id, resolved, remainingProvider);
+  await deleteSecret(byosubSecretName(uid, provider));
+  if (resolved && process.env.GATEWAY_ID === resolved.gatewayId && await hasPrivateSubscriptionGateway(resolved.gatewayId)) {
+    for (const agentId of resolved.agentIds) await cleanupGeneratedByosubCredentialsBestEffort(provider, agentId);
+  }
+  await retargetSubscriptionModels(uid, entry.id, remainingProvider?.entry.id ?? null);
+}
+
 function storedSubscriptionHandler(revoke: boolean) {
   return async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -640,26 +675,7 @@ function storedSubscriptionHandler(revoke: boolean) {
       const provider = entry.oauth.secretProvider;
       const report = await withSubscriptionOwner(uid, async () => {
         if (revoke) {
-          const resolved = await resolveUserGateway(uid);
-          const { remainingProvider } = await disconnectProviderFromUserIntegration(uid, provider);
-          const active = await platformStateStore.users.modelCredentials.get(uid);
-          await writeByosubIntegration({
-            uid, provider, modelCredentialProvider: entry.id, status: "disconnected", reason: "revoked",
-            gatewayId: resolved?.gatewayId,
-          });
-          if (active?.mode === "oauth" && active.provider === entry.id) {
-            if (remainingProvider) {
-              await flipUnifiedByosSignal(uid, remainingProvider.entry.id, byosubSecretName(uid, remainingProvider.provider));
-              if (resolved) triggerUnifiedByosSync({ ...resolved, provider: remainingProvider.entry.id });
-            } else {
-              await clearUserByosubSignal(uid);
-              if (resolved) triggerUnifiedByosOffSync(req, resolved);
-            }
-          } else if (active?.mode === "oauth" && remainingProvider && resolved) {
-            triggerUnifiedByosSync({ ...resolved, provider: remainingProvider.entry.id });
-          }
-          await deleteSecret(byosubSecretName(uid, provider));
-          await retargetSubscriptionModels(uid, entry.id, remainingProvider?.entry.id ?? null);
+          await revokeStoredSubscription(req, uid, entry);
         }
         return storedSubscription(uid, provider);
       });
@@ -787,10 +803,9 @@ router.post(
 
       const { flowId, credential } = b;
       await withSubscriptionOwner(flow.uid, async () => {
-        const link = (await platformStateStore.users.subscriptionLinks.list(flow.uid))
-          .find(candidate => candidate.provider === secretProvider);
-        if (link && link.flowId !== flowId && flow.createdAt <= link.updatedAt) {
-          res.status(409).json({ error: "Sign-in has been superseded. Start a new sign-in." });
+        const current = await readFlow(flowId);
+        if (!sameFlowOwner(flow, current)) {
+          res.status(409).json({ error: "Sign-in has been removed. Start a new sign-in." });
           return;
         }
         if (flow.consumedAt) {

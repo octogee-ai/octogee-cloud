@@ -140,6 +140,10 @@ describe.skipIf(!dsn)("PostgreSQL subscription flows", () => {
     await users.subscriptionFlows.update("flow-1", { modelPinnedAt: NOW + 3 });
     expect(await users.subscriptionFlows.get("flow-1")).toMatchObject({ consumedAt: NOW + 2, modelPinnedAt: NOW + 3 });
     expect(await users.subscriptionFlows.get("flow-absent")).toBeNull();
+    await users.subscriptionFlows.create({ ...flow, flowId: "other", provider: "anthropic", modelCredentialProvider: "claude-cli" });
+    await users.subscriptionFlows.deleteForProvider(flow.uid, "openai");
+    expect(await users.subscriptionFlows.get(flow.flowId)).toBeNull();
+    expect(await users.subscriptionFlows.get("other")).not.toBeNull();
   });
 
   it("refuses a second flow with the same id and progress on a flow that was never started", async () => {

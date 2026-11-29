@@ -977,6 +977,11 @@ function userRepositories(documents, write, transactional) {
     });
     const flowPath = (flowId) => `subscriptionFlows/${flowId}`;
     const subscriptionFlows = partialRepository("users.subscriptionFlows", {
+        deleteForProvider: async (uid, provider) => {
+            const flows = documents.children("subscriptionFlows").filter(([, row]) => row.uid === uid && row.provider === provider);
+            write(() => { for (const [id] of flows)
+                documents.delete(flowPath(id)); });
+        },
         get: async (flowId) => {
             const row = documents.get(flowPath(flowId));
             return row === undefined ? null : ({ ...structuredClone(row), revision: FIXTURE_REVISION });

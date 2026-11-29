@@ -541,14 +541,26 @@ describe("restoreOauthStoreForSlug — post-boot-mount oauth-store materializati
       },
     });
 
+    const nativeHome = mk();
+    const nativePath = path.join(nativeHome, ".claude", ".credentials.json");
+    fs.mkdirSync(path.dirname(nativePath), { recursive: true });
+    fs.writeFileSync(nativePath, "{}");
+    const projectAgent = "octogee-tester-70-proj-demo-coach";
+    seedAgent(oc, projectAgent);
+    writeAuthProfileStore(codexAgentDir(oc, projectAgent), {
+      version: 1, profiles: { "anthropic:claude-cli": { type: "oauth", provider: "claude-cli" } },
+    });
     await restoreOauthStoreForSlug("tester-70", {
       fetchByosubCreds: async () => [
         { provider: "openai", secretName: "byosub-uid-openai", credential: codexBlob() },
       ],
       openclawDir: oc,
-      agentIds: [],
+      agentIds: [projectAgent],
+      claudeCliNativeHomeDir: nativeHome,
     });
 
+    expect(fs.existsSync(nativePath)).toBe(false);
+    expect(readAuthProfileStore(codexAgentDir(oc, projectAgent))).toBeNull();
     const shared = readAuthProfileStore(sharedAuthAgentDir(oc)) as { profiles: Record<string, unknown> };
     expect(shared.profiles["anthropic:claude-cli"]).toBeUndefined();
     expect(shared.profiles["openai:octogee-chatgpt"]).toMatchObject({ access: "acc-1" });

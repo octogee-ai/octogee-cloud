@@ -478,6 +478,7 @@ export type NewSubscriptionFlow = Omit<SubscriptionFlowRecord, "consumedAt" | "c
 export type SubscriptionFlowProgress = Partial<Pick<SubscriptionFlowRecord, "consumedAt" | "captureClaimId" | "captureClaimedAt" | "modelPinnedAt">>;
 
 export interface SubscriptionFlowsRepository {
+  deleteForProvider(uid: string, provider: SubscriptionProvider): Promise<void>;
   get(flowId: string): Promise<Stored<SubscriptionFlowRecord> | null>;
   create(flow: NewSubscriptionFlow): Promise<void>;
   update(flowId: string, progress: SubscriptionFlowProgress): Promise<void>;
