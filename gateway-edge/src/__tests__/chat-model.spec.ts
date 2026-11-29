@@ -1,4 +1,5 @@
 import express from "express";
+import { rateLimit } from "express-rate-limit";
 import request from "supertest";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { chatModel } from "../routes/chat-model.js";
@@ -22,11 +23,12 @@ const expectedAgentId = "octogee-alice-coach";
 const sessionKey = "agent:" + expectedAgentId + ":mattermost:direct:" + "u".repeat(26) + ":thread:" + threadRootPostId;
 const scope = { ownerUid: "alice", gatewayId, channelId, threadRootPostId, expectedAgentId, sessionKey };
 const path = "/api/g/" + gatewayId + "/chat-model?channelId=" + channelId + "&threadRootPostId=" + threadRootPostId;
+const testRateLimit = rateLimit({ windowMs: 60_000, limit: 100 });
 const app = express();
 app.use(express.json());
 app.use((req, _res, next) => { req.uid = "alice"; next(); });
-app.get("/api/g/:gatewayId/chat-model", chatModel);
-app.post("/api/g/:gatewayId/chat-model", chatModel);
+app.get("/api/g/:gatewayId/chat-model", testRateLimit, chatModel);
+app.post("/api/g/:gatewayId/chat-model", testRateLimit, chatModel);
 
 beforeEach(() => {
   vi.resetAllMocks();

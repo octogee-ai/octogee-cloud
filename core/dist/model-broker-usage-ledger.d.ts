@@ -108,5 +108,7 @@ export interface ModelBrokerUsageLedger {
     listUsageEvents(input?: ListUsageEventsInput): Promise<ListUsageEventsResult>;
     readOwnerUsageSummary(ownerUid: string, nowMs: number): Promise<OwnerUsageSummary>;
 }
-export declare function createPostgresModelBrokerUsageLedger(pool: Pick<pg.Pool, "query">, schema?: string): ModelBrokerUsageLedger;
+type PgQueryPool = Pick<pg.Pool, "query">;
+export declare function createPostgresModelBrokerUsageLedger(pool: PgQueryPool, schema?: string): ModelBrokerUsageLedger;
 export declare function createInMemoryModelBrokerUsageLedger(): ModelBrokerUsageLedger;
+export {};

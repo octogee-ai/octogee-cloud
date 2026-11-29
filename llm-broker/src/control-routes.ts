@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import type { OutgoingHttpHeaders } from "node:http";
 import express, { type NextFunction, type Request, type Response, type Router } from "express";
+import { rateLimit } from "express-rate-limit";
 
 import { isWellFormedServiceAccountJwt } from "@octogee/core/http/security";
 import {
@@ -104,6 +105,99 @@ async function readFirstAvailableFile(paths: readonly string[]): Promise<string 
   return null;
 }
 
+interface TokenReviewHttpRequest {
+  readonly hostname: string;
+  readonly port: string;
+  readonly bearerToken: string;
+  readonly body: Record<string, unknown>;
+  readonly ca?: string;
+}
+
+interface TokenReviewHttpResponse {
+  readonly status: number;
+  readonly body: unknown;
+}
+
+function parseTokenReviewResponse(body: unknown): ControlServiceAccountReview {
+  const status = body && typeof body === "object"
+    ? (body as { status?: Record<string, unknown> }).status
+    : undefined;
+  if (!status || status.authenticated !== true) return { authenticated: false };
+  const audiences = Array.isArray(status.audiences)
+    ? status.audiences.filter((item): item is string => typeof item === "string")
+    : [];
+  const user = parseUsername((status.user as { username?: unknown } | undefined)?.username);
+  if (!user) return { authenticated: false };
+  return {
+    authenticated: true,
+    namespace: user.namespace,
+    saName: user.saName,
+    audiences,
+  };
+}
+
+function defaultTokenReviewTransport(req: TokenReviewHttpRequest): Promise<TokenReviewHttpResponse> {
+  const body = JSON.stringify(req.body);
+  return new Promise((resolve, reject) => {
+    const headers: OutgoingHttpHeaders = {
+      authorization: `Bearer ${req.bearerToken}`,
+      "content-type": "application/json",
+      "content-length": Buffer.byteLength(body).toString(),
+    };
+    const httpReq = httpsRequest(
+      {
+        method: "POST",
+        hostname: req.hostname,
+        port: req.port,
+        path: "/apis/authentication.k8s.io/v1/tokenreviews",
+        ca: req.ca,
+        headers,
+      },
+      (res) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (chunk: Buffer) => chunks.push(chunk));
+        res.on("end", () => {
+          const raw = Buffer.concat(chunks).toString("utf8");
+          try {
+            resolve({ status: res.statusCode ?? 0, body: JSON.parse(raw) });
+          } catch {
+            resolve({ status: res.statusCode ?? 0, body: raw });
+          }
+        });
+      },
+    );
+    httpReq.on("error", reject);
+    httpReq.end(body);
+  });
+}
+
+async function resolveInClusterTokenReviewConfig(
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<{ hostname: string; port: string; bearerToken: string; ca?: string }> {
+  const hostname = env.KUBERNETES_SERVICE_HOST;
+  const port = env.KUBERNETES_SERVICE_PORT;
+  if (!hostname || !port) {
+    throw new Error("Kubernetes TokenReview environment is not configured");
+  }
+  const bearerToken = await readFirstAvailableFile([
+    env.K8S_REVIEWER_TOKEN_PATH ?? IN_CLUSTER_IDENTITY_TOKEN_PATH,
+    FALLBACK_SA_TOKEN_PATH,
+  ]);
+  if (!bearerToken) {
+    throw new Error("Kubernetes reviewer token unavailable");
+  }
+  const ca = await readFirstAvailableFile([
+    env.K8S_REVIEWER_CA_PATH ?? IN_CLUSTER_IDENTITY_CA_PATH,
+    FALLBACK_SA_CA_PATH,
+  ]);
+  return { hostname, port, bearerToken, ca: ca ?? undefined };
+}
+
+function evictOldestCacheEntry<T>(cache: Map<string, T>): void {
+  const oldest = cache.keys().next().value;
+  if (oldest !== undefined) cache.delete(oldest);
+}
+
 function createInClusterServiceAccountReviewer(
   env: Readonly<Record<string, string | undefined>>,
   audience: string,
@@ -119,84 +213,26 @@ function createInClusterServiceAccountReviewer(
       return cached.review;
     }
 
-    const host = env.KUBERNETES_SERVICE_HOST;
-    const port = env.KUBERNETES_SERVICE_PORT;
-    if (!host || !port) {
-      throw new Error("Kubernetes TokenReview environment is not configured");
-    }
-    const reviewerToken = await readFirstAvailableFile([
-      env.K8S_REVIEWER_TOKEN_PATH ?? IN_CLUSTER_IDENTITY_TOKEN_PATH,
-      FALLBACK_SA_TOKEN_PATH,
-    ]);
-    if (!reviewerToken) {
-      throw new Error("Kubernetes reviewer token unavailable");
-    }
-    const ca = await readFirstAvailableFile([
-      env.K8S_REVIEWER_CA_PATH ?? IN_CLUSTER_IDENTITY_CA_PATH,
-      FALLBACK_SA_CA_PATH,
-    ]);
-
-    const body = JSON.stringify({
-      apiVersion: "authentication.k8s.io/v1",
-      kind: "TokenReview",
-      spec: { token, audiences: [audience] },
+    const config = await resolveInClusterTokenReviewConfig(env);
+    const response = await defaultTokenReviewTransport({
+      hostname: config.hostname,
+      port: config.port,
+      bearerToken: config.bearerToken,
+      ca: config.ca,
+      body: {
+        apiVersion: "authentication.k8s.io/v1",
+        kind: "TokenReview",
+        spec: { token, audiences: [audience] },
+      },
     });
-
-    const response = await new Promise<{ status: number; body: unknown }>((resolve, reject) => {
-      const headers: OutgoingHttpHeaders = {
-        authorization: `Bearer ${reviewerToken}`,
-        "content-type": "application/json",
-        "content-length": Buffer.byteLength(body).toString(),
-      };
-      const req = httpsRequest(
-        {
-          method: "POST",
-          hostname: host,
-          port,
-          path: "/apis/authentication.k8s.io/v1/tokenreviews",
-          headers,
-          ...(ca ? { ca } : {}),
-        },
-        (res) => {
-          const chunks: Buffer[] = [];
-          res.on("data", (chunk: Buffer) => chunks.push(chunk));
-          res.on("end", () => {
-            const raw = Buffer.concat(chunks).toString("utf8");
-            try {
-              resolve({ status: res.statusCode ?? 0, body: JSON.parse(raw) });
-            } catch {
-              resolve({ status: res.statusCode ?? 0, body: raw });
-            }
-          });
-        },
-      );
-      req.on("error", reject);
-      req.end(body);
-    });
-
     if (response.status < 200 || response.status >= 300) {
       throw new Error(`Kubernetes TokenReview failed with status ${response.status}`);
     }
 
-    const status = response.body && typeof response.body === "object"
-      ? (response.body as { status?: Record<string, unknown> }).status
-      : undefined;
-    if (!status || status.authenticated !== true) return { authenticated: false };
-    const audiences = Array.isArray(status.audiences)
-      ? status.audiences.filter((item): item is string => typeof item === "string")
-      : [];
-    const user = parseUsername((status.user as { username?: unknown } | undefined)?.username);
-    if (!user) return { authenticated: false };
-
-    const review: Extract<ControlServiceAccountReview, { authenticated: true }> = {
-      authenticated: true,
-      namespace: user.namespace,
-      saName: user.saName,
-      audiences,
-    };
+    const review = parseTokenReviewResponse(response.body);
+    if (!review.authenticated) return review;
     if (cache.size >= MAX_TOKEN_REVIEW_CACHE_ENTRIES) {
-      const oldest = cache.keys().next().value;
-      if (oldest !== undefined) cache.delete(oldest);
+      evictOldestCacheEntry(cache);
     }
     cache.set(hash, { review, at: current });
     return review;
@@ -221,69 +257,118 @@ function allowedServiceAccountsFromEnv(env: Readonly<Record<string, string | und
   return new Set(configured.length > 0 ? configured : DEFAULT_ALLOWED_SERVICE_ACCOUNTS);
 }
 
+type ControlCredential =
+  | { readonly kind: "service-account"; readonly token: string }
+  | { readonly kind: "bearer"; readonly token: string }
+  | { readonly kind: "none" };
+
+type ControlAuthOutcome =
+  | { readonly ok: true; readonly principal: string }
+  | { readonly ok: false; readonly status: 401 | 403 | 503; readonly error: string };
+
+interface ControlAuthConfig {
+  readonly audience: string;
+  readonly expectedNamespace: string;
+  readonly allowedSas: ReadonlySet<string>;
+  readonly reviewer: ServiceAccountTokenReviewer;
+  readonly operatorIdentity: IdentityProvider | null;
+  readonly staticBearer: string;
+  readonly logger?: ControlRoutesLogger;
+}
+
+function extractControlCredential(req: Request): ControlCredential {
+  const saToken = req.get(K8S_SA_TOKEN_HEADER)?.trim() ?? "";
+  if (saToken.length > 0) {
+    return { kind: "service-account", token: saToken };
+  }
+  const bearer = bearerToken(req);
+  if (bearer !== null) {
+    return { kind: "bearer", token: bearer };
+  }
+  return { kind: "none" };
+}
+
+async function verifyServiceAccountCredential(
+  saToken: string,
+  config: ControlAuthConfig,
+): Promise<ControlAuthOutcome> {
+  if (!isWellFormedServiceAccountJwt(saToken)) {
+    return { ok: false, status: 401, error: "malformed service account token" };
+  }
+  let review: ControlServiceAccountReview;
+  try {
+    review = await config.reviewer(saToken);
+  } catch (err) {
+    config.logger?.error("llm-broker control TokenReview failed", { err });
+    return { ok: false, status: 503, error: "control authentication unavailable" };
+  }
+  if (!review.authenticated || !review.audiences.includes(config.audience)) {
+    return { ok: false, status: 401, error: "invalid service account token" };
+  }
+  if (review.namespace !== config.expectedNamespace || !config.allowedSas.has(review.saName)) {
+    return { ok: false, status: 403, error: "service account is not authorized for control API" };
+  }
+  return { ok: true, principal: `sa:${review.namespace}:${review.saName}` };
+}
+
+async function verifyBearerCredential(
+  bearer: string,
+  config: ControlAuthConfig,
+): Promise<ControlAuthOutcome> {
+  if (config.staticBearer && timingSafeEqualString(bearer, config.staticBearer)) {
+    return { ok: true, principal: "static-bearer" };
+  }
+  if (!config.operatorIdentity) {
+    return { ok: false, status: 401, error: "invalid control bearer token" };
+  }
+  try {
+    const identity = await config.operatorIdentity.verifyBearer(bearer);
+    if (identity.operator) {
+      return { ok: true, principal: "operator" };
+    }
+    return { ok: false, status: 403, error: "operator identity required" };
+  } catch {
+    return { ok: false, status: 401, error: "invalid operator bearer token" };
+  }
+}
+
+async function authenticateControlRequest(
+  req: Request,
+  config: ControlAuthConfig,
+): Promise<ControlAuthOutcome> {
+  const credential = extractControlCredential(req);
+  switch (credential.kind) {
+    case "service-account":
+      return verifyServiceAccountCredential(credential.token, config);
+    case "bearer":
+      return verifyBearerCredential(credential.token, config);
+    case "none":
+      return { ok: false, status: 401, error: "control authentication required" };
+  }
+}
+
 function createControlAuthMiddleware(deps: LlmBrokerControlRoutesDeps, now: () => number) {
   const audience = deps.env.LLM_BROKER_CONTROL_TOKEN_AUDIENCE?.trim()
     || deps.env.TENANT_BINDING_AUDIENCE?.trim()
     || DEFAULT_CONTROL_AUDIENCE;
-  const expectedNamespace = deps.env.K8S_NAMESPACE?.trim() || DEFAULT_CONTROL_NAMESPACE;
-  const allowedSas = allowedServiceAccountsFromEnv(deps.env);
-  const reviewer = deps.reviewServiceAccountToken
-    ?? createInClusterServiceAccountReviewer(deps.env, audience, now);
-  const operatorIdentity = resolveOperatorIdentity(deps.env, deps.operatorIdentity, now);
-  const staticBearer = deps.env.LLM_BROKER_CONTROL_BEARER_TOKEN?.trim() || "";
+  const config: ControlAuthConfig = {
+    audience,
+    expectedNamespace: deps.env.K8S_NAMESPACE?.trim() || DEFAULT_CONTROL_NAMESPACE,
+    allowedSas: allowedServiceAccountsFromEnv(deps.env),
+    reviewer: deps.reviewServiceAccountToken
+      ?? createInClusterServiceAccountReviewer(deps.env, audience, now),
+    operatorIdentity: resolveOperatorIdentity(deps.env, deps.operatorIdentity, now),
+    staticBearer: deps.env.LLM_BROKER_CONTROL_BEARER_TOKEN?.trim() || "",
+    logger: deps.logger,
+  };
 
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
-    const saToken = req.get(K8S_SA_TOKEN_HEADER)?.trim();
-    if (saToken) {
-      if (!isWellFormedServiceAccountJwt(saToken)) {
-        res.status(401).json({ error: "malformed service account token" });
-        return;
-      }
-      let review: ControlServiceAccountReview;
-      try {
-        review = await reviewer(saToken);
-      } catch (err) {
-        deps.logger?.error("llm-broker control TokenReview failed", { err });
-        res.status(503).json({ error: "control authentication unavailable" });
-        return;
-      }
-      if (!review.authenticated || !review.audiences.includes(audience)) {
-        res.status(401).json({ error: "invalid service account token" });
-        return;
-      }
-      if (review.namespace !== expectedNamespace || !allowedSas.has(review.saName)) {
-        res.status(403).json({ error: "service account is not authorized for control API" });
-        return;
-      }
-      next();
+    const result = await authenticateControlRequest(req, config);
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
       return;
     }
-
-    const bearer = bearerToken(req);
-    if (bearer) {
-      if (staticBearer && timingSafeEqualString(bearer, staticBearer)) {
-        next();
-        return;
-      }
-      if (operatorIdentity) {
-        try {
-          const identity = await operatorIdentity.verifyBearer(bearer);
-          if (identity.operator) {
-            next();
-            return;
-          }
-          res.status(403).json({ error: "operator identity required" });
-          return;
-        } catch {
-          res.status(401).json({ error: "invalid operator bearer token" });
-          return;
-        }
-      }
-      res.status(401).json({ error: "invalid control bearer token" });
-      return;
-    }
-
-    res.status(401).json({ error: "control authentication required" });
+    next();
   };
 }
 
@@ -323,19 +408,22 @@ function requireNonNegativeSafeInteger(value: unknown, field: string): number {
   return value;
 }
 
+const FORBIDDEN_RECORD_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
 function parseBindingRecord(value: unknown, field: string): Readonly<Record<string, string | number>> {
   const raw = asPlainObject(value, field);
-  const out: Record<string, string | number> = {};
+  const entries = new Map<string, string | number>();
   for (const [key, item] of Object.entries(raw)) {
-    if (typeof item === "string") {
-      out[key] = item;
-    } else if (typeof item === "number" && Number.isFinite(item)) {
-      out[key] = item;
+    if (FORBIDDEN_RECORD_KEYS.has(key)) {
+      throw new BadRequestError(`${field}.${key} is not an allowed key`);
+    }
+    if (typeof item === "string" || (typeof item === "number" && Number.isFinite(item))) {
+      entries.set(key, item);
     } else {
       throw new BadRequestError(`${field}.${key} must be a string or finite number`);
     }
   }
-  return out;
+  return Object.fromEntries(entries);
 }
 
 function parseUnlockSchedule(value: unknown): ReadonlyArray<FundedBudgetUnlockStep> | undefined {
@@ -392,6 +480,44 @@ function parseFundedBudget(value: unknown, ownerUid: string): FundedBudget | nul
   };
 }
 
+function parseGrantLimits(value: unknown) {
+  const rawLimits = value === undefined ? {} : asPlainObject(value, "limits");
+  return {
+    spendWindowUsd: optionalNonNegativeNumber(rawLimits.spendWindowUsd, "limits.spendWindowUsd"),
+    spendWeekUsd: optionalNonNegativeNumber(rawLimits.spendWeekUsd, "limits.spendWeekUsd"),
+    requestsPerMinute: optionalNonNegativeNumber(rawLimits.requestsPerMinute, "limits.requestsPerMinute"),
+  };
+}
+
+function parseGrantPolicy(value: unknown) {
+  const rawPolicy = value === undefined ? {} : asPlainObject(value, "policy");
+  for (const field of ["freeTier", "houseOnly", "houseFallback"] as const) {
+    if (rawPolicy[field] !== undefined && typeof rawPolicy[field] !== "boolean") {
+      throw new BadRequestError(`policy.${field} must be a boolean`);
+    }
+  }
+  return {
+    freeTier: rawPolicy.freeTier === true || rawPolicy.houseOnly === true,
+    houseFallback: rawPolicy.houseFallback !== false,
+  };
+}
+
+function parseOptionalPriceMultiplier(value: unknown): number | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1) {
+    throw new BadRequestError("priceMultiplier must be a finite number >= 1");
+  }
+  return value;
+}
+
+function parseOptionalWebPriceMultiplier(value: unknown): number | null | undefined {
+  if (value === undefined || value === null) return value;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 1) {
+    throw new BadRequestError("webPriceMultiplier must be null or a finite number >= 1");
+  }
+  return value;
+}
+
 function parseControlGrantPayload(
   body: unknown,
   ownerUid: string,
@@ -403,47 +529,10 @@ function parseControlGrantPayload(
     throw new BadRequestError(`unsupported rail: ${JSON.stringify(rail)}`);
   }
 
-  const rawLimits = raw.limits === undefined ? {} : asPlainObject(raw.limits, "limits");
-  const limits = {
-    spendWindowUsd: optionalNonNegativeNumber(rawLimits.spendWindowUsd, "limits.spendWindowUsd"),
-    spendWeekUsd: optionalNonNegativeNumber(rawLimits.spendWeekUsd, "limits.spendWeekUsd"),
-    requestsPerMinute: optionalNonNegativeNumber(rawLimits.requestsPerMinute, "limits.requestsPerMinute"),
-  };
-
-  const rawPolicy = raw.policy === undefined ? {} : asPlainObject(raw.policy, "policy");
-  for (const field of ["freeTier", "houseOnly", "houseFallback"] as const) {
-    if (rawPolicy[field] !== undefined && typeof rawPolicy[field] !== "boolean") {
-      throw new BadRequestError(`policy.${field} must be a boolean`);
-    }
-  }
-  const policy = {
-    freeTier: rawPolicy.freeTier === true || rawPolicy.houseOnly === true,
-    houseFallback: rawPolicy.houseFallback !== false,
-  };
-
-  let priceMultiplier: number | undefined;
-  if (raw.priceMultiplier !== undefined) {
-    if (typeof raw.priceMultiplier !== "number" || !Number.isFinite(raw.priceMultiplier) || raw.priceMultiplier < 1) {
-      throw new BadRequestError("priceMultiplier must be a finite number >= 1");
-    }
-    priceMultiplier = raw.priceMultiplier;
-  }
-
-  let webPriceMultiplier: number | null | undefined;
-  if (raw.webPriceMultiplier !== undefined) {
-    if (raw.webPriceMultiplier === null) {
-      webPriceMultiplier = null;
-    } else if (
-      typeof raw.webPriceMultiplier !== "number" ||
-      !Number.isFinite(raw.webPriceMultiplier) ||
-      raw.webPriceMultiplier < 1
-    ) {
-      throw new BadRequestError("webPriceMultiplier must be null or a finite number >= 1");
-    } else {
-      webPriceMultiplier = raw.webPriceMultiplier;
-    }
-  }
-
+  const limits = parseGrantLimits(raw.limits);
+  const policy = parseGrantPolicy(raw.policy);
+  const priceMultiplier = parseOptionalPriceMultiplier(raw.priceMultiplier);
+  const webPriceMultiplier = parseOptionalWebPriceMultiplier(raw.webPriceMultiplier);
   const fundedBudget = parseFundedBudget(raw.fundedBudget, ownerUid);
   if (rail === "funded_budget" && !fundedBudget) {
     throw new BadRequestError("fundedBudget is required when rail is funded_budget");
@@ -484,11 +573,18 @@ function routeParam(req: Request, name: string): string {
 export function createLlmBrokerControlRouter(deps: LlmBrokerControlRoutesDeps): Router {
   const router = express.Router();
   const now = deps.now ?? Date.now;
+  const controlRateLimit = rateLimit({
+    windowMs: 60_000,
+    limit: 2_400,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    message: { error: "control API rate limit exceeded" },
+  });
   const auth = createControlAuthMiddleware(deps, now);
   const jsonBody = express.json({ limit: "1mb" });
 
   const ownersRouter = express.Router();
-  ownersRouter.use(auth, jsonBody);
+  ownersRouter.use(controlRateLimit, auth, jsonBody);
 
   ownersRouter.put("/:uid/grant", async (req, res, next) => {
     try {
@@ -604,7 +700,7 @@ export function createLlmBrokerControlRouter(deps: LlmBrokerControlRoutesDeps): 
   });
 
   const usageRouter = express.Router();
-  usageRouter.use(auth);
+  usageRouter.use(controlRateLimit, auth);
 
   usageRouter.get("/events", async (req, res, next) => {
     try {

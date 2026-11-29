@@ -304,14 +304,14 @@ describe("JWKS OIDC sign-in", () => {
     await expect(oidc.verifyBearer(`${noneHeader}.${payload}.sig`)).rejects.toThrow("unsupported OIDC signing algorithm");
   });
 
-  it("refreshes JWKS on key rotation (kid miss) and when Cache-Control max-age expires", async () => {
+  it("refreshes JWKS on key rotation (kid miss) after cooldown and when Cache-Control max-age expires", async () => {
     const k1 = rsaKey("key-v1");
     const k2 = ecKey("key-v2");
     let currentNow = BASE_NOW;
     const fetchImpl = jwksFetch([
-      { keys: [k1.jwk], cacheControl: "public, max-age=10" },
-      { keys: [k1.jwk, k2.jwk], cacheControl: "public, max-age=10" },
-      { keys: [k2.jwk], cacheControl: "public, max-age=10" },
+      { keys: [k1.jwk], cacheControl: "public, max-age=60" },
+      { keys: [k1.jwk, k2.jwk], cacheControl: "public, max-age=60" },
+      { keys: [k2.jwk], cacheControl: "public, max-age=60" },
     ]);
     const oidc = createJwksOidcIdentityProvider({
       issuer: ISSUER,
@@ -325,15 +325,86 @@ describe("JWKS OIDC sign-in", () => {
     await expect(oidc.verifyBearer(t1)).resolves.toMatchObject({ ownerId: "uid-ada" });
     expect(fetchImpl).toHaveBeenCalledTimes(1);
 
+    currentNow += 30_000;
     const t2 = signJwt("ES256", k2.privateKey, validClaims({ sub: "uid-rotated" }), { kid: k2.kid });
     await expect(oidc.verifyBearer(t2)).resolves.toMatchObject({ ownerId: "uid-rotated" });
     expect(fetchImpl).toHaveBeenCalledTimes(2);
 
-    currentNow += 11_000;
+    currentNow += 61_000;
     await expect(oidc.verifyBearer(t2)).resolves.toMatchObject({ ownerId: "uid-rotated" });
     expect(fetchImpl).toHaveBeenCalledTimes(3);
 
     await expect(oidc.verifyBearer(t1)).rejects.toThrow("no matching signing key");
+  });
+
+  it("rate-limits forced JWKS refreshes on unknown kid within the cooldown window and refetches once cooldown elapses", async () => {
+    const k1 = rsaKey("key-v1");
+    const k2 = ecKey("key-v2");
+    let currentNow = BASE_NOW;
+    const fetchImpl = jwksFetch([
+      { keys: [k1.jwk], cacheControl: "public, max-age=600" },
+      { keys: [k1.jwk, k2.jwk], cacheControl: "public, max-age=600" },
+    ]);
+    const oidc = createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: JWKS_URI,
+      fetchImpl,
+      now: () => currentNow,
+      forcedRefreshCooldownMs: 30_000,
+    });
+
+    const t1 = signJwt("RS256", k1.privateKey, validClaims(), { kid: k1.kid });
+    await expect(oidc.verifyBearer(t1)).resolves.toMatchObject({ ownerId: "uid-ada" });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    const unknown1 = signJwt("ES256", k2.privateKey, validClaims({ sub: "uid-a" }), { kid: "unknown-1" });
+    const unknown2 = signJwt("ES256", k2.privateKey, validClaims({ sub: "uid-b" }), { kid: "unknown-2" });
+    const rotated = signJwt("ES256", k2.privateKey, validClaims({ sub: "uid-rotated" }), { kid: k2.kid });
+
+    await expect(oidc.verifyBearer(unknown1)).rejects.toThrow("no matching signing key");
+    currentNow += 10_000;
+    await expect(oidc.verifyBearer(unknown2)).rejects.toThrow("no matching signing key");
+    currentNow += 19_999;
+    await expect(oidc.verifyBearer(rotated)).rejects.toThrow("no matching signing key");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    currentNow += 1;
+    await expect(oidc.verifyBearer(rotated)).resolves.toMatchObject({ ownerId: "uid-rotated" });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects plain http JWKS URIs for non-loopback hosts and accepts https and loopback http", () => {
+    expect(() => createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: "http://example.com/jwks",
+    })).toThrow("must use https");
+    expect(() => createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: "http://localhost.evil.example/jwks",
+    })).toThrow("must use https");
+    expect(() => createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: "https://oidc.example/jwks",
+    })).not.toThrow();
+    expect(() => createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: "http://127.0.0.1:8080/jwks",
+    })).not.toThrow();
+    expect(() => createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: "http://localhost:8080/jwks",
+    })).not.toThrow();
+    expect(() => createJwksOidcIdentityProvider({
+      issuer: ISSUER,
+      audience: AUDIENCE,
+      jwksUri: "http://[::1]:8080/jwks",
+    })).not.toThrow();
   });
 
   it("reads FLEET_OIDC_* settings and refuses partial configuration", () => {

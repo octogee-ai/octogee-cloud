@@ -101,100 +101,341 @@ function isEmailAddress(value: string): boolean {
   );
 }
 
-function parseAccountUpsertBody(body: unknown): { ok: true; value: ParsedAccountUpsert } | { ok: false; message: string } {
+type FieldParseResult<T> = { readonly ok: true; readonly value: T } | { readonly ok: false; readonly message: string };
+type AccountFieldKey = keyof ParsedAccountUpsert;
+type PlatformUserRecord = NonNullable<Awaited<ReturnType<PlatformStateStore["users"]["records"]["get"]>>>;
+type PlatformUserAccount = NonNullable<Awaited<ReturnType<PlatformStateStore["users"]["accounts"]["get"]>>>;
+type PlatformStateTx = Parameters<Parameters<PlatformStateStore["transaction"]>[1]>[0];
+
+function firstDefined<T>(values: ReadonlyArray<T | null | undefined>): T | null {
+  for (const value of values) {
+    if (value !== undefined && value !== null) return value;
+  }
+  return null;
+}
+
+function parseOptionalSlug(raw: unknown): FieldParseResult<string | undefined> {
+  if (raw === undefined) return { ok: true, value: undefined };
+  const slugError = usernameValidationError(raw);
+  if (slugError !== null) return { ok: false, message: `invalid slug: ${slugError}` };
+  return { ok: true, value: raw as string };
+}
+
+function parseOptionalEmail(raw: unknown): FieldParseResult<string | undefined> {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (typeof raw !== "string" || !isEmailAddress(raw.trim())) {
+    return { ok: false, message: "invalid email address" };
+  }
+  return { ok: true, value: raw.trim().toLowerCase() };
+}
+
+function parseOptionalNullableString(
+  raw: unknown,
+  field: string,
+  requireNonEmpty: boolean,
+): FieldParseResult<string | null | undefined> {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (raw === null) return { ok: true, value: null };
+  if (typeof raw !== "string") {
+    const expected = requireNonEmpty ? "a non-empty string or null" : "a string or null";
+    return { ok: false, message: `${field} must be ${expected}` };
+  }
+  const trimmed = raw.trim();
+  if (requireNonEmpty && trimmed === "") {
+    return { ok: false, message: `${field} must be a non-empty string or null` };
+  }
+  return { ok: true, value: trimmed };
+}
+
+function parseOptionalNullableRecord(
+  raw: unknown,
+  field: string,
+): FieldParseResult<Readonly<Record<string, unknown>> | null | undefined> {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (raw === null) return { ok: true, value: null };
+  if (!isPlainObject(raw)) {
+    return { ok: false, message: `${field} must be a JSON object or null` };
+  }
+  return { ok: true, value: { ...raw } };
+}
+
+function parseOptionalRole(raw: unknown): FieldParseResult<UserRole | undefined> {
+  if (raw === undefined) return { ok: true, value: undefined };
+  if (raw !== "user" && raw !== "admin") {
+    return { ok: false, message: 'role must be "user" or "admin"' };
+  }
+  return { ok: true, value: raw };
+}
+
+const ACCOUNT_FIELD_PARSERS: ReadonlyArray<
+  readonly [AccountFieldKey, (raw: unknown) => FieldParseResult<unknown>]
+> = [
+  ["slug", parseOptionalSlug],
+  ["email", parseOptionalEmail],
+  ["displayName", (raw) => parseOptionalNullableString(raw, "displayName", false)],
+  ["agentName", (raw) => parseOptionalNullableString(raw, "agentName", false)],
+  ["sizingKey", (raw) => parseOptionalNullableString(raw, "sizingKey", true)],
+  ["entitlements", (raw) => parseOptionalNullableRecord(raw, "entitlements")],
+  ["planInputs", (raw) => parseOptionalNullableRecord(raw, "planInputs")],
+  ["role", parseOptionalRole],
+];
+
+function parseAccountUpsertBody(body: unknown): FieldParseResult<ParsedAccountUpsert> {
   if (!isPlainObject(body)) {
     return { ok: false, message: "request body must be a JSON object" };
   }
 
-  let slug: string | undefined;
-  if (body.slug !== undefined) {
-    const slugError = usernameValidationError(body.slug);
-    if (slugError !== null) return { ok: false, message: `invalid slug: ${slugError}` };
-    slug = body.slug as string;
-  }
-
-  let email: string | undefined;
-  if (body.email !== undefined) {
-    if (typeof body.email !== "string" || !isEmailAddress(body.email.trim())) {
-      return { ok: false, message: "invalid email address" };
+  const parsed: Record<string, unknown> = {};
+  for (const [key, parse] of ACCOUNT_FIELD_PARSERS) {
+    const result = parse(body[key]);
+    if (!result.ok) return result;
+    if (result.value !== undefined) {
+      parsed[key] = result.value;
     }
-    email = body.email.trim().toLowerCase();
   }
 
-  let displayName: string | null | undefined;
-  if (body.displayName !== undefined) {
-    if (body.displayName !== null && typeof body.displayName !== "string") {
-      return { ok: false, message: "displayName must be a string or null" };
-    }
-    displayName = body.displayName === null ? null : body.displayName.trim();
-  }
-
-  let agentName: string | null | undefined;
-  if (body.agentName !== undefined) {
-    if (body.agentName !== null && typeof body.agentName !== "string") {
-      return { ok: false, message: "agentName must be a string or null" };
-    }
-    agentName = body.agentName === null ? null : body.agentName.trim();
-  }
-
-  let sizingKey: string | null | undefined;
-  if (body.sizingKey !== undefined) {
-    if (body.sizingKey !== null && (typeof body.sizingKey !== "string" || body.sizingKey.trim() === "")) {
-      return { ok: false, message: "sizingKey must be a non-empty string or null" };
-    }
-    sizingKey = body.sizingKey === null ? null : body.sizingKey.trim();
-  }
-
-  let entitlements: Readonly<Record<string, unknown>> | null | undefined;
-  if (body.entitlements !== undefined) {
-    if (body.entitlements !== null && !isPlainObject(body.entitlements)) {
-      return { ok: false, message: "entitlements must be a JSON object or null" };
-    }
-    entitlements = body.entitlements === null ? null : { ...body.entitlements };
-  }
-
-  let planInputs: Readonly<Record<string, unknown>> | null | undefined;
-  if (body.planInputs !== undefined) {
-    if (body.planInputs !== null && !isPlainObject(body.planInputs)) {
-      return { ok: false, message: "planInputs must be a JSON object or null" };
-    }
-    planInputs = body.planInputs === null ? null : { ...body.planInputs };
-  }
-
-  let role: UserRole | undefined;
-  if (body.role !== undefined) {
-    if (body.role !== "user" && body.role !== "admin") {
-      return { ok: false, message: 'role must be "user" or "admin"' };
-    }
-    role = body.role;
-  }
-
-  if (
-    slug === undefined &&
-    email === undefined &&
-    displayName === undefined &&
-    agentName === undefined &&
-    sizingKey === undefined &&
-    entitlements === undefined &&
-    planInputs === undefined &&
-    role === undefined
-  ) {
+  if (Object.keys(parsed).length === 0) {
     return { ok: false, message: "at least one account field must be provided" };
   }
 
+  return { ok: true, value: parsed as ParsedAccountUpsert };
+}
+
+function extractUidParam(req: Request): string {
+  return String(req.params.uid ?? "").trim();
+}
+
+function pickMetadataFields(meta: ResolvedAccountMetadata | null) {
+  if (meta === null) {
+    return {
+      displayName: null,
+      agentName: null,
+      sizingKey: null,
+      entitlements: null,
+      planInputs: null,
+    };
+  }
   return {
-    ok: true,
-    value: {
-      ...(slug !== undefined ? { slug } : {}),
-      ...(email !== undefined ? { email } : {}),
-      ...(displayName !== undefined ? { displayName } : {}),
-      ...(agentName !== undefined ? { agentName } : {}),
-      ...(sizingKey !== undefined ? { sizingKey } : {}),
-      ...(entitlements !== undefined ? { entitlements } : {}),
-      ...(planInputs !== undefined ? { planInputs } : {}),
-      ...(role !== undefined ? { role } : {}),
+    displayName: meta.displayName,
+    agentName: meta.agentName,
+    sizingKey: meta.sizingKey,
+    entitlements: meta.entitlements,
+    planInputs: meta.planInputs,
+  };
+}
+
+function buildGetAccountResponse(
+  uid: string,
+  record: PlatformUserRecord | null,
+  account: PlatformUserAccount | null,
+  meta: ResolvedAccountMetadata | null,
+) {
+  return {
+    uid,
+    slug: firstDefined([record?.slug, account?.name]),
+    email: firstDefined([meta?.email, account?.email]),
+    ...pickMetadataFields(meta),
+    role: record === null ? null : record.role,
+    updatedAt: firstDefined([meta?.updatedAt, record?.updatedAt, account?.createdAt]),
+  };
+}
+
+function buildUserPatch(existingRecord: PlatformUserRecord, input: ParsedAccountUpsert): UserPatch | null {
+  const hasSlug = input.slug !== undefined && input.slug !== existingRecord.slug;
+  const hasRole = input.role !== undefined && input.role !== existingRecord.role;
+  if (!hasSlug && !hasRole) return null;
+  return {
+    ...(hasSlug ? { slug: input.slug } : {}),
+    ...(hasRole ? { role: input.role } : {}),
+  };
+}
+
+async function upsertUserRecordInTx(
+  tx: PlatformStateTx,
+  uid: string,
+  existingRecord: PlatformUserRecord | null,
+  effectiveSlug: string | null,
+  input: ParsedAccountUpsert,
+): Promise<UserRole | undefined> {
+  if (existingRecord === null) {
+    if (effectiveSlug !== null) {
+      await tx.users.records.admit(uid, {
+        slug: effectiveSlug,
+        persona: null,
+        createdAt: SERVER_NOW,
+        provisioningStartedAt: SERVER_NOW,
+      });
+    } else {
+      await tx.users.records.create({ uid, createdAt: SERVER_NOW });
+    }
+    return input.role;
+  }
+
+  const patch = buildUserPatch(existingRecord, input);
+  if (patch !== null) {
+    await tx.users.records.patch(uid, patch);
+  }
+  return undefined;
+}
+
+async function ensureUserAccountInTx(
+  tx: PlatformStateTx,
+  uid: string,
+  existingAccount: PlatformUserAccount | null,
+  effectiveSlug: string | null,
+  effectiveEmail: string | null,
+): Promise<void> {
+  if (existingAccount !== null || effectiveSlug === null) return;
+  try {
+    await tx.users.accounts.create({
+      uid,
+      name: effectiveSlug,
+      email: effectiveEmail ?? "",
+      createdAt: SERVER_NOW,
+    });
+  } catch (error) {
+    if (!(error instanceof AlreadyExistsError)) throw error;
+  }
+}
+
+function mergeMetadataField<T>(incoming: T | undefined, prior: T | null | undefined): T | null {
+  if (incoming !== undefined) return incoming;
+  return prior ?? null;
+}
+
+function mergeAccountMetadata(
+  input: ParsedAccountUpsert,
+  priorMeta: ResolvedAccountMetadata | null,
+  effectiveEmail: string | null,
+  at: number,
+  actor: string,
+): ResolvedAccountMetadata {
+  return {
+    displayName: mergeMetadataField(input.displayName, priorMeta?.displayName),
+    agentName: mergeMetadataField(input.agentName, priorMeta?.agentName),
+    sizingKey: mergeMetadataField(input.sizingKey, priorMeta?.sizingKey),
+    entitlements: mergeMetadataField(input.entitlements, priorMeta?.entitlements),
+    planInputs: mergeMetadataField(input.planInputs, priorMeta?.planInputs),
+    email: effectiveEmail,
+    updatedAt: at,
+    updatedBy: actor,
+  };
+}
+
+async function upsertAccountInTransaction(
+  tx: PlatformStateTx,
+  params: {
+    readonly uid: string;
+    readonly input: ParsedAccountUpsert;
+    readonly actor: string;
+    readonly at: number;
+    readonly metadataStore: ResolvedUserAccountStore;
+  },
+): Promise<{ readonly account: UpsertedUserAccount; readonly deferredRole: UserRole | undefined }> {
+  const { uid, input, actor, at, metadataStore } = params;
+  const [existingRecord, existingAccount] = await Promise.all([
+    tx.users.records.get(uid),
+    tx.users.accounts.get(uid),
+  ]);
+  const created = existingRecord === null && existingAccount === null;
+  const priorMeta = metadataStore.get(uid);
+  const effectiveSlug = firstDefined([input.slug, existingRecord?.slug, existingAccount?.name]);
+  const effectiveEmail = firstDefined([input.email, existingAccount?.email, priorMeta?.email]);
+
+  const deferredRole = await upsertUserRecordInTx(tx, uid, existingRecord, effectiveSlug, input);
+  await ensureUserAccountInTx(tx, uid, existingAccount, effectiveSlug, effectiveEmail);
+
+  const nextMeta = mergeAccountMetadata(input, priorMeta, effectiveEmail, at, actor);
+  metadataStore.set(uid, nextMeta);
+
+  return {
+    deferredRole,
+    account: {
+      uid,
+      slug: effectiveSlug,
+      email: nextMeta.email,
+      displayName: nextMeta.displayName,
+      agentName: nextMeta.agentName,
+      role: firstDefined([input.role, existingRecord?.role]),
+      sizingKey: nextMeta.sizingKey,
+      entitlements: nextMeta.entitlements,
+      planInputs: nextMeta.planInputs,
+      created,
+      updatedAt: at,
     },
   };
+}
+
+async function handleGetUserAccount(
+  deps: AdminAccountRouterDeps,
+  metadataStore: ResolvedUserAccountStore,
+  req: Request,
+  res: Response,
+): Promise<void> {
+  const uid = extractUidParam(req);
+  if (uid === "") {
+    res.status(400).json({ error: "invalid_request", message: "uid is required" });
+    return;
+  }
+
+  const [record, account] = await Promise.all([
+    deps.store.users.records.get(uid),
+    deps.store.users.accounts.get(uid),
+  ]);
+  const meta = metadataStore.get(uid);
+  if (record === null && account === null && meta === null) {
+    res.status(404).json({ error: "user_not_found", uid });
+    return;
+  }
+
+  res.status(200).json(buildGetAccountResponse(uid, record, account, meta));
+}
+
+async function handlePutUserAccount(
+  deps: AdminAccountRouterDeps,
+  metadataStore: ResolvedUserAccountStore,
+  now: () => number,
+  req: Request,
+  res: Response,
+): Promise<void> {
+  const uid = extractUidParam(req);
+  if (uid === "") {
+    res.status(400).json({ error: "invalid_request", message: "uid is required" });
+    return;
+  }
+
+  const parsed = parseAccountUpsertBody(req.body);
+  if (!parsed.ok) {
+    res.status(400).json({ error: "invalid_request", message: parsed.message });
+    return;
+  }
+
+  const actor = req.uid ?? "admin";
+  const at = now();
+
+  let result: UpsertedUserAccount;
+  try {
+    const txOut = await deps.store.transaction({ label: "admin.users.account.upsert" }, (tx) =>
+      upsertAccountInTransaction(tx, { uid, input: parsed.value, actor, at, metadataStore }),
+    );
+    result = txOut.account;
+    if (txOut.deferredRole !== undefined) {
+      await deps.store.users.records.patch(uid, { role: txOut.deferredRole });
+    }
+  } catch (error) {
+    if (error instanceof DuplicateRecordError) {
+      res.status(409).json({
+        error: "conflict",
+        field: error.lookup,
+        message: `account ${error.lookup} is already taken`,
+      });
+      return;
+    }
+    throw error;
+  }
+
+  deps.log?.(`[glm-controller] admin account upsert uid=${uid} slug=${result.slug ?? "none"} created=${result.created}`);
+  res.status(200).json(result);
 }
 
 export interface AdminAccountRouterDeps {
@@ -213,34 +454,7 @@ export function addAdminAccountRoutes(
 
   router.get("/users/:uid/account", async (req: Request, res: Response, next) => {
     try {
-      const uid = String(req.params.uid ?? "").trim();
-      if (uid === "") {
-        res.status(400).json({ error: "invalid_request", message: "uid is required" });
-        return;
-      }
-
-      const [record, account] = await Promise.all([
-        deps.store.users.records.get(uid),
-        deps.store.users.accounts.get(uid),
-      ]);
-      const meta = metadataStore.get(uid);
-      if (record === null && account === null && meta === null) {
-        res.status(404).json({ error: "user_not_found", uid });
-        return;
-      }
-
-      res.status(200).json({
-        uid,
-        slug: record?.slug ?? account?.name ?? null,
-        email: meta?.email ?? account?.email ?? null,
-        displayName: meta?.displayName ?? null,
-        agentName: meta?.agentName ?? null,
-        role: record?.role ?? null,
-        sizingKey: meta?.sizingKey ?? null,
-        entitlements: meta?.entitlements ?? null,
-        planInputs: meta?.planInputs ?? null,
-        updatedAt: meta?.updatedAt ?? record?.updatedAt ?? account?.createdAt ?? null,
-      });
+      await handleGetUserAccount(deps, metadataStore, req, res);
     } catch (error) {
       next(error);
     }
@@ -248,115 +462,7 @@ export function addAdminAccountRoutes(
 
   router.put("/users/:uid/account", async (req: Request, res: Response, next) => {
     try {
-      const uid = String(req.params.uid ?? "").trim();
-      if (uid === "") {
-        res.status(400).json({ error: "invalid_request", message: "uid is required" });
-        return;
-      }
-
-      const parsed = parseAccountUpsertBody(req.body);
-      if (!parsed.ok) {
-        res.status(400).json({ error: "invalid_request", message: parsed.message });
-        return;
-      }
-
-      const input = parsed.value;
-      const actor = req.uid ?? "admin";
-      const at = now();
-
-      let result: UpsertedUserAccount;
-      let deferredRole: UserRole | undefined;
-      try {
-        result = await deps.store.transaction({ label: "admin.users.account.upsert" }, async (tx) => {
-          const [existingRecord, existingAccount] = await Promise.all([
-            tx.users.records.get(uid),
-            tx.users.accounts.get(uid),
-          ]);
-          const created = existingRecord === null && existingAccount === null;
-          const effectiveSlug = input.slug ?? existingRecord?.slug ?? existingAccount?.name ?? null;
-          const effectiveEmail = input.email ?? existingAccount?.email ?? metadataStore.get(uid)?.email ?? null;
-
-          if (existingRecord === null) {
-            if (effectiveSlug !== null) {
-              await tx.users.records.admit(uid, {
-                slug: effectiveSlug,
-                persona: null,
-                createdAt: SERVER_NOW,
-                provisioningStartedAt: SERVER_NOW,
-              });
-            } else {
-              await tx.users.records.create({ uid, createdAt: SERVER_NOW });
-            }
-            if (input.role !== undefined) {
-              deferredRole = input.role;
-            }
-          } else {
-            const patch: UserPatch = {
-              ...(input.slug !== undefined && input.slug !== existingRecord.slug ? { slug: input.slug } : {}),
-              ...(input.role !== undefined && input.role !== existingRecord.role ? { role: input.role } : {}),
-            };
-            if (Object.keys(patch).length > 0) {
-              await tx.users.records.patch(uid, patch);
-            }
-          }
-
-          if (existingAccount === null && effectiveSlug !== null) {
-            try {
-              await tx.users.accounts.create({
-                uid,
-                name: effectiveSlug,
-                email: effectiveEmail ?? "",
-                createdAt: SERVER_NOW,
-              });
-            } catch (error) {
-              if (!(error instanceof AlreadyExistsError)) throw error;
-            }
-          }
-
-          const priorMeta = metadataStore.get(uid);
-          const nextMeta: ResolvedAccountMetadata = {
-            displayName: input.displayName !== undefined ? input.displayName : (priorMeta?.displayName ?? null),
-            agentName: input.agentName !== undefined ? input.agentName : (priorMeta?.agentName ?? null),
-            sizingKey: input.sizingKey !== undefined ? input.sizingKey : (priorMeta?.sizingKey ?? null),
-            entitlements: input.entitlements !== undefined ? input.entitlements : (priorMeta?.entitlements ?? null),
-            planInputs: input.planInputs !== undefined ? input.planInputs : (priorMeta?.planInputs ?? null),
-            email: effectiveEmail,
-            updatedAt: at,
-            updatedBy: actor,
-          };
-          metadataStore.set(uid, nextMeta);
-
-          return {
-            uid,
-            slug: effectiveSlug,
-            email: nextMeta.email,
-            displayName: nextMeta.displayName,
-            agentName: nextMeta.agentName,
-            role: input.role ?? existingRecord?.role ?? null,
-            sizingKey: nextMeta.sizingKey,
-            entitlements: nextMeta.entitlements,
-            planInputs: nextMeta.planInputs,
-            created,
-            updatedAt: at,
-          };
-        });
-        if (deferredRole !== undefined) {
-          await deps.store.users.records.patch(uid, { role: deferredRole });
-        }
-      } catch (error) {
-        if (error instanceof DuplicateRecordError) {
-          res.status(409).json({
-            error: "conflict",
-            field: error.lookup,
-            message: `account ${error.lookup} is already taken`,
-          });
-          return;
-        }
-        throw error;
-      }
-
-      deps.log?.(`[glm-controller] admin account upsert uid=${uid} slug=${result.slug ?? "none"} created=${result.created}`);
-      res.status(200).json(result);
+      await handlePutUserAccount(deps, metadataStore, now, req, res);
     } catch (error) {
       next(error);
     }

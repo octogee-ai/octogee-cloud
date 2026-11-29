@@ -29,6 +29,7 @@ export interface JwksOidcIdentityProviderOptions {
     readonly now?: () => number;
     readonly clockSkewSeconds?: number;
     readonly defaultCacheTtlSeconds?: number;
+    readonly forcedRefreshCooldownMs?: number;
 }
 export declare function createJwksOidcIdentityProvider(options: JwksOidcIdentityProviderOptions): IdentityProvider;
 export declare function oidcIdentityFromEnvironment(env: Record<string, string | undefined>): IdentityProvider | null;

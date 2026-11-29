@@ -127,54 +127,58 @@ function asyncRoute(
   };
 }
 
+const PROJECT_PATCH_NULLABLE_STRING_FIELDS = [
+  "giteaRepoName",
+  "provisioningState",
+  "provisioningError",
+  "pendingVisibility",
+  "visibility",
+  "status",
+  "commercialLifecycleStatus",
+] as const;
+
+const PROJECT_PATCH_NULLABLE_BOOL_FIELDS = [
+  "ownerActive",
+  "checkoutEnabled",
+  "archived",
+] as const;
+
+const PROJECT_PATCH_MAP_FIELDS = [
+  "provisioningCleanup",
+  "repoSource",
+  "agent",
+] as const;
+
+function copyAllowedPatchFields(
+  body: Record<string, unknown>,
+  patch: Record<string, unknown>,
+  fields: readonly string[],
+  isValid: (value: unknown) => boolean,
+): void {
+  for (const field of fields) {
+    if (!(field in body)) continue;
+    const value = body[field];
+    if (isValid(value) || isClearField(value)) {
+      patch[field] = value;
+    }
+  }
+}
+
+function isNullableMap(value: unknown): boolean {
+  return value === null || isPlainObject(value);
+}
+
 function parseProjectPatch(body: Record<string, unknown>): WorkspaceProjectPatch {
   const patch: Record<string, unknown> = {
     updatedAt: { serverNow: true },
   };
-  const nullableStringFields = [
-    "giteaRepoName",
-    "provisioningState",
-    "provisioningError",
-    "pendingVisibility",
-    "visibility",
-    "status",
-    "commercialLifecycleStatus",
-  ] as const;
-  for (const field of nullableStringFields) {
-    if (field in body) {
-      const value = body[field];
-      if (isNullableString(value) || isClearField(value)) {
-        patch[field] = value;
-      }
-    }
-  }
-  const nullableBoolFields = ["ownerActive", "checkoutEnabled", "archived"] as const;
-  for (const field of nullableBoolFields) {
-    if (field in body) {
-      const value = body[field];
-      if (isNullableBoolean(value) || isClearField(value)) {
-        patch[field] = value;
-      }
-    }
-  }
-  if ("archivedAt" in body) {
-    const value = body.archivedAt;
-    if (isNullableNumber(value) || isClearField(value)) {
-      patch.archivedAt = value;
-    }
-  }
+  copyAllowedPatchFields(body, patch, PROJECT_PATCH_NULLABLE_STRING_FIELDS, isNullableString);
+  copyAllowedPatchFields(body, patch, PROJECT_PATCH_NULLABLE_BOOL_FIELDS, isNullableBoolean);
+  copyAllowedPatchFields(body, patch, ["archivedAt"], isNullableNumber);
   if ("ownerUid" in body && isNonEmptyString(body.ownerUid)) {
     patch.ownerUid = body.ownerUid;
   }
-  const mapFields = ["provisioningCleanup", "repoSource", "agent"] as const;
-  for (const field of mapFields) {
-    if (field in body) {
-      const value = body[field];
-      if (value === null || isPlainObject(value) || isClearField(value)) {
-        patch[field] = value;
-      }
-    }
-  }
+  copyAllowedPatchFields(body, patch, PROJECT_PATCH_MAP_FIELDS, isNullableMap);
   return patch as WorkspaceProjectPatch;
 }
 
@@ -186,50 +190,105 @@ function parseNullableTimeInput(value: unknown, defaultValue: TimeInput | null):
   return undefined;
 }
 
+function parseConnectorSecretInput(secretId: string, body: Record<string, unknown>): UserSecretInput | null {
+  const encryptedAccessToken = body.encryptedAccessToken ?? null;
+  const encryptedRefreshToken = body.encryptedRefreshToken ?? null;
+  const detail = body.detail ?? {};
+  if (!isNullableString(encryptedAccessToken) || !isNullableString(encryptedRefreshToken) || !isPlainObject(detail)) {
+    return null;
+  }
+  return {
+    kind: "connector",
+    secretId,
+    encryptedAccessToken,
+    encryptedRefreshToken,
+    detail,
+  };
+}
+
+type MattermostSecretKind = "builder-mattermost" | "coach-mattermost" | "project-agent-mattermost";
+
+function parseMattermostSecretInput(
+  secretId: string,
+  kind: MattermostSecretKind,
+  body: Record<string, unknown>,
+): UserSecretInput | null {
+  if (!isNonEmptyString(body.personalToken)) return null;
+  const projectId = body.projectId ?? null;
+  const mattermostUserId = body.mattermostUserId ?? null;
+  if (!isNullableString(projectId) || !isNullableString(mattermostUserId)) return null;
+  const createdAt = parseNullableTimeInput(body.createdAt, { serverNow: true });
+  const rotatedAt = parseNullableTimeInput(body.rotatedAt, null);
+  if (createdAt === undefined || rotatedAt === undefined) {
+    return null;
+  }
+  return {
+    kind,
+    secretId,
+    projectId,
+    personalToken: body.personalToken,
+    mattermostUserId,
+    createdAt,
+    rotatedAt,
+  };
+}
+
 function parseUserSecretInput(secretId: string, body: Record<string, unknown>): UserSecretInput | null {
   const kind = body.kind;
   if (kind === "connector") {
-    const encryptedAccessToken = body.encryptedAccessToken ?? null;
-    const encryptedRefreshToken = body.encryptedRefreshToken ?? null;
-    const detail = body.detail ?? {};
-    if (!isNullableString(encryptedAccessToken) || !isNullableString(encryptedRefreshToken) || !isPlainObject(detail)) {
-      return null;
-    }
-    return {
-      kind: "connector",
-      secretId,
-      encryptedAccessToken,
-      encryptedRefreshToken,
-      detail,
-    };
+    return parseConnectorSecretInput(secretId, body);
   }
   if (typeof kind === "string" && VALID_MATTERMOST_SECRET_KINDS.has(kind)) {
-    if (!isNonEmptyString(body.personalToken)) return null;
-    const projectId = body.projectId ?? null;
-    const mattermostUserId = body.mattermostUserId ?? null;
-    if (!isNullableString(projectId) || !isNullableString(mattermostUserId)) return null;
-    const createdAt = parseNullableTimeInput(body.createdAt, { serverNow: true });
-    const rotatedAt = parseNullableTimeInput(body.rotatedAt, null);
-    if (createdAt === undefined || rotatedAt === undefined) {
-      return null;
-    }
-    return {
-      kind: kind as "builder-mattermost" | "coach-mattermost" | "project-agent-mattermost",
-      secretId,
-      projectId,
-      personalToken: body.personalToken,
-      mattermostUserId,
-      createdAt,
-      rotatedAt,
-    };
+    return parseMattermostSecretInput(secretId, kind as MattermostSecretKind, body);
   }
   return null;
 }
 
-export function createPlatformStateApiRoutes(deps: PlatformStateApiDeps): Router {
-  const { store } = deps;
-  const router = Router();
-  router.use(requireProductApiActor);
+function parseMemberJoinedAt(value: unknown): TimeInput | null | undefined {
+  if (value === undefined) return { serverNow: true };
+  if (isNullableNumber(value)) return value;
+  return undefined;
+}
+
+function nullableStringOrNull(value: unknown): string | null {
+  return isNullableString(value) ? value : null;
+}
+
+function nullableBooleanOr(value: unknown, fallback: boolean | null): boolean | null {
+  return isNullableBoolean(value) ? value : fallback;
+}
+
+function nullableNumberOrNull(value: unknown): number | null {
+  return isNullableNumber(value) ? value : null;
+}
+
+function plainObjectOrNull(value: unknown): Record<string, unknown> | null {
+  return isPlainObject(value) ? value : null;
+}
+
+function buildWorkspaceProjectInput(workspaceSlug: string, body: Record<string, unknown>, projectSlug: string, ownerUid: string) {
+  return {
+    workspaceSlug,
+    projectSlug,
+    ownerUid,
+    ownerActive: nullableBooleanOr(body.ownerActive, true),
+    giteaRepoName: nullableStringOrNull(body.giteaRepoName),
+    provisioningState: nullableStringOrNull(body.provisioningState),
+    provisioningError: nullableStringOrNull(body.provisioningError),
+    pendingVisibility: nullableStringOrNull(body.pendingVisibility),
+    visibility: nullableStringOrNull(body.visibility),
+    checkoutEnabled: nullableBooleanOr(body.checkoutEnabled, null),
+    status: nullableStringOrNull(body.status),
+    archived: nullableBooleanOr(body.archived, null),
+    archivedAt: nullableNumberOrNull(body.archivedAt),
+    commercialLifecycleStatus: nullableStringOrNull(body.commercialLifecycleStatus),
+    repoSource: plainObjectOrNull(body.repoSource),
+    agent: plainObjectOrNull(body.agent),
+    updatedAt: { serverNow: true as const },
+  };
+}
+
+function mountPlatformUserRoutes(router: Router, store: PlatformStateRepositories): void {
 
   const handleBatchGetUsers = asyncRoute(async (req, res) => {
     const rawUids = isPlainObject(req.body) ? req.body.uids : undefined;
@@ -375,7 +434,9 @@ export function createPlatformStateApiRoutes(deps: PlatformStateApiDeps): Router
     await store.secrets.delete(param(req, "uid"), param(req, "secretId"));
     res.status(204).end();
   }));
+}
 
+function mountPlatformWorkspaceRoutes(router: Router, store: PlatformStateRepositories): void {
   router.post("/workspaces", asyncRoute(async (req, res) => {
     if (!isPlainObject(req.body) || !isNonEmptyString(req.body.slug) || !isNonEmptyString(req.body.ownerUid)) {
       res.status(400).json({ error: "invalid_workspace_input" });
@@ -466,12 +527,7 @@ export function createPlatformStateApiRoutes(deps: PlatformStateApiDeps): Router
       return;
     }
     const role: WorkspaceMemberRole = req.body.role;
-    const joinedAt =
-      req.body.joinedAt === undefined
-        ? { serverNow: true as const }
-        : isNullableNumber(req.body.joinedAt)
-          ? req.body.joinedAt
-          : undefined;
+    const joinedAt = parseMemberJoinedAt(req.body.joinedAt);
     if (joinedAt === undefined) {
       res.status(400).json({ error: "invalid_joined_at" });
       return;
@@ -499,7 +555,9 @@ export function createPlatformStateApiRoutes(deps: PlatformStateApiDeps): Router
     await store.workspaces.members.delete(param(req, "slug"), param(req, "uid"));
     res.status(204).end();
   }));
+}
 
+function mountPlatformProjectAndChannelRoutes(router: Router, store: PlatformStateRepositories): void {
   router.get("/workspaces/:slug/projects", asyncRoute(async (req, res) => {
     const items = await store.workspaces.projects.list(param(req, "slug"));
     res.json({ items });
@@ -512,27 +570,8 @@ export function createPlatformStateApiRoutes(deps: PlatformStateApiDeps): Router
       return;
     }
     const projectSlug = req.body.projectSlug.trim();
-    await store.workspaces.projects.put({
-      workspaceSlug,
-      projectSlug,
-      ownerUid: req.body.ownerUid.trim(),
-      ownerActive: isNullableBoolean(req.body.ownerActive) ? req.body.ownerActive : true,
-      giteaRepoName: isNullableString(req.body.giteaRepoName) ? req.body.giteaRepoName : null,
-      provisioningState: isNullableString(req.body.provisioningState) ? req.body.provisioningState : null,
-      provisioningError: isNullableString(req.body.provisioningError) ? req.body.provisioningError : null,
-      pendingVisibility: isNullableString(req.body.pendingVisibility) ? req.body.pendingVisibility : null,
-      visibility: isNullableString(req.body.visibility) ? req.body.visibility : null,
-      checkoutEnabled: isNullableBoolean(req.body.checkoutEnabled) ? req.body.checkoutEnabled : null,
-      status: isNullableString(req.body.status) ? req.body.status : null,
-      archived: isNullableBoolean(req.body.archived) ? req.body.archived : null,
-      archivedAt: isNullableNumber(req.body.archivedAt) ? req.body.archivedAt : null,
-      commercialLifecycleStatus: isNullableString(req.body.commercialLifecycleStatus)
-        ? req.body.commercialLifecycleStatus
-        : null,
-      repoSource: isPlainObject(req.body.repoSource) ? req.body.repoSource : null,
-      agent: isPlainObject(req.body.agent) ? req.body.agent : null,
-      updatedAt: { serverNow: true },
-    });
+    const ownerUid = req.body.ownerUid.trim();
+    await store.workspaces.projects.put(buildWorkspaceProjectInput(workspaceSlug, req.body, projectSlug, ownerUid));
     const project = await store.workspaces.projects.get(workspaceSlug, projectSlug);
     res.status(201).json(project);
   }));
@@ -625,7 +664,9 @@ export function createPlatformStateApiRoutes(deps: PlatformStateApiDeps): Router
     }
     res.json(channel);
   }));
+}
 
+function mountPlatformGatewayAndConfigRoutes(router: Router, store: PlatformStateRepositories): void {
   router.get("/gateways/:gatewayId", asyncRoute(async (req, res) => {
     const gatewayId = param(req, "gatewayId");
     const uid = queryString(req, "uid");
@@ -731,6 +772,15 @@ export function createPlatformStateApiRoutes(deps: PlatformStateApiDeps): Router
   router.get("/config/:key", handleGetPlatformConfig);
   router.put("/config/:key", handlePutPlatformConfig);
   router.get("/sizing-profiles/:key", handleGetSizingProfile);
+}
 
+export function createPlatformStateApiRoutes(deps: PlatformStateApiDeps): Router {
+  const { store } = deps;
+  const router = Router();
+  router.use(requireProductApiActor);
+  mountPlatformUserRoutes(router, store);
+  mountPlatformWorkspaceRoutes(router, store);
+  mountPlatformProjectAndChannelRoutes(router, store);
+  mountPlatformGatewayAndConfigRoutes(router, store);
   return router;
 }

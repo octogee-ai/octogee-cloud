@@ -84,6 +84,23 @@ async function readGatewayLimitOverrides(
   };
 }
 
+function applyStoredOwnerGrant(
+  storedGrant: OwnerModelBrokerGrant,
+  overrides: Partial<ModelBrokerTokenLimits>,
+): OwnerModelBrokerGrant {
+  return {
+    limits: normalizeModelBrokerTokenLimits({
+      ...storedGrant.limits,
+      ...overrides,
+    }),
+    policy: normalizeModelBrokerTokenPolicy(storedGrant.policy),
+    rail: storedGrant.rail,
+    fundedBudget: storedGrant.fundedBudget ?? null,
+    ...(storedGrant.priceMultiplier !== undefined ? { priceMultiplier: storedGrant.priceMultiplier } : {}),
+    ...(storedGrant.webPriceMultiplier !== undefined ? { webPriceMultiplier: storedGrant.webPriceMultiplier } : {}),
+  };
+}
+
 export async function resolveOwnerModelBrokerGrant(input: ModelBrokerGrantReaders & {
   gatewayId: string;
   ownerUid?: string;
@@ -100,18 +117,7 @@ export async function resolveOwnerModelBrokerGrant(input: ModelBrokerGrantReader
   if (input.ownerUid && input.ownerGrants) {
     const stored = await input.ownerGrants.getOwnerGrant(input.ownerUid);
     if (stored) {
-      const storedGrant = stored.grant;
-      return {
-        limits: normalizeModelBrokerTokenLimits({
-          ...storedGrant.limits,
-          ...overrides,
-        }),
-        policy: normalizeModelBrokerTokenPolicy(storedGrant.policy),
-        rail: storedGrant.rail,
-        fundedBudget: storedGrant.fundedBudget ?? null,
-        ...(storedGrant.priceMultiplier !== undefined ? { priceMultiplier: storedGrant.priceMultiplier } : {}),
-        ...(storedGrant.webPriceMultiplier !== undefined ? { webPriceMultiplier: storedGrant.webPriceMultiplier } : {}),
-      };
+      return applyStoredOwnerGrant(stored.grant, overrides);
     }
   }
   const tier = await readOwnerProfile(input.accounts, input.ownerUid, input.now, input.rails);

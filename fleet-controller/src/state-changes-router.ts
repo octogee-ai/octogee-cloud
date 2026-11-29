@@ -286,6 +286,53 @@ export function createStateChangeFeed(
     return items;
   };
 
+  const isCursorStale = (seq: number, active: readonly AggregateWatcher[]): boolean =>
+    seq > headSeq || seq < evictedThroughSeq || active.some((watcher) => watcher.resyncedAtSeq > seq);
+
+  const buildSnapshotPage = (
+    aggregates: readonly StateChangeAggregate[],
+    snapshotHeadSeq: number,
+    offset: number,
+    limit: number,
+  ): StateChangesResponse => {
+    const allItems = collectSnapshot(aggregates, snapshotHeadSeq);
+    const page = allItems.slice(offset, offset + limit);
+    const nextOffset = offset + page.length;
+    const hasMore = nextOffset < allItems.length;
+    return {
+      items: page,
+      nextCursor: hasMore
+        ? formatSnapshotCursor(epochId, snapshotHeadSeq, nextOffset)
+        : formatChangeCursor(epochId, snapshotHeadSeq),
+      hasMore,
+    };
+  };
+
+  const queryChangeLog = (
+    aggregates: readonly StateChangeAggregate[],
+    afterSeq: number,
+    limit: number,
+  ): StateChangesResponse => {
+    const aggregateSet = new Set<StateChangeAggregate>(aggregates);
+    const matching: StateChangeItem[] = [];
+    for (const entry of entries) {
+      if (entry.seq <= afterSeq || !aggregateSet.has(entry.aggregate)) continue;
+      matching.push({
+        aggregate: entry.aggregate,
+        key: entry.key,
+        cursor: entry.cursor,
+        deleted: entry.deleted,
+        value: entry.value,
+      });
+      if (matching.length > limit) break;
+    }
+
+    const hasMore = matching.length > limit;
+    const page = hasMore ? matching.slice(0, limit) : matching;
+    const nextCursor = hasMore ? page[page.length - 1].cursor : formatChangeCursor(epochId, headSeq);
+    return { items: page, nextCursor, hasMore };
+  };
+
   return {
     async query({ aggregates, after, limit }: StateChangeFeedQuery): Promise<StateChangesResponse> {
       const active = aggregates.map((aggregate) => ensureWatcher(aggregate));
@@ -296,17 +343,7 @@ export function createStateChangeFeed(
       );
 
       if (after === undefined) {
-        const snapshotHeadSeq = headSeq;
-        const allItems = collectSnapshot(aggregates, snapshotHeadSeq);
-        const page = allItems.slice(0, limit);
-        const hasMore = allItems.length > limit;
-        return {
-          items: page,
-          nextCursor: hasMore
-            ? formatSnapshotCursor(epochId, snapshotHeadSeq, limit)
-            : formatChangeCursor(epochId, snapshotHeadSeq),
-          hasMore,
-        };
+        return buildSnapshotPage(aggregates, headSeq, 0, limit);
       }
 
       const parsed = parseStateChangeCursor(after);
@@ -319,50 +356,16 @@ export function createStateChangeFeed(
       }
 
       if (parsed.kind === "snapshot") {
-        const resynced = active.some((watcher) => watcher.resyncedAtSeq > parsed.headSeq);
-        if (parsed.headSeq > headSeq || parsed.headSeq < evictedThroughSeq || resynced) {
+        if (isCursorStale(parsed.headSeq, active)) {
           return { items: [], nextCursor: null, hasMore: false, snapshotRequired: true };
         }
-        const allItems = collectSnapshot(aggregates, parsed.headSeq);
-        const page = allItems.slice(parsed.offset, parsed.offset + limit);
-        const nextOffset = parsed.offset + page.length;
-        const hasMore = nextOffset < allItems.length;
-        return {
-          items: page,
-          nextCursor: hasMore
-            ? formatSnapshotCursor(epochId, parsed.headSeq, nextOffset)
-            : formatChangeCursor(epochId, parsed.headSeq),
-          hasMore,
-        };
+        return buildSnapshotPage(aggregates, parsed.headSeq, parsed.offset, limit);
       }
 
-      const resynced = active.some((watcher) => watcher.resyncedAtSeq > parsed.seq);
-      if (parsed.seq > headSeq || parsed.seq < evictedThroughSeq || resynced) {
+      if (isCursorStale(parsed.seq, active)) {
         return { items: [], nextCursor: null, hasMore: false, snapshotRequired: true };
       }
-
-      const aggregateSet = new Set<StateChangeAggregate>(aggregates);
-      const matching: StateChangeItem[] = [];
-      for (const entry of entries) {
-        if (entry.seq <= parsed.seq) continue;
-        if (!aggregateSet.has(entry.aggregate)) continue;
-        matching.push({
-          aggregate: entry.aggregate,
-          key: entry.key,
-          cursor: entry.cursor,
-          deleted: entry.deleted,
-          value: entry.value,
-        });
-        if (matching.length > limit) break;
-      }
-
-      const hasMore = matching.length > limit;
-      const page = hasMore ? matching.slice(0, limit) : matching;
-      const nextCursor = hasMore
-        ? page[page.length - 1].cursor
-        : formatChangeCursor(epochId, headSeq);
-
-      return { items: page, nextCursor, hasMore };
+      return queryChangeLog(aggregates, parsed.seq, limit);
     },
 
     async close(): Promise<void> {
@@ -373,12 +376,15 @@ export function createStateChangeFeed(
   };
 }
 
+function splitAggregateParts(raw: unknown): string[] {
+  if (Array.isArray(raw)) {
+    return raw.flatMap((entry) => (typeof entry === "string" ? entry.split(",") : []));
+  }
+  return typeof raw === "string" ? raw.split(",") : [];
+}
+
 function parseAggregatesQuery(raw: unknown): { ok: true; aggregates: StateChangeAggregate[] } | { ok: false; message: string } {
-  const parts = Array.isArray(raw)
-    ? raw.flatMap((entry) => (typeof entry === "string" ? entry.split(",") : []))
-    : typeof raw === "string"
-      ? raw.split(",")
-      : [];
+  const parts = splitAggregateParts(raw);
   const aggregates: StateChangeAggregate[] = [];
   const seen = new Set<string>();
   for (const part of parts) {

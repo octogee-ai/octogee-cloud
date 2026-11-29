@@ -66,6 +66,21 @@ const HOP_BY_HOP_HEADERS = new Set([
   "upgrade",
 ]);
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
+function resolveUpstreamPort(upstreamUrl: URL): number {
+  if (upstreamUrl.port) {
+    return Number(upstreamUrl.port);
+  }
+  return upstreamUrl.protocol === "https:" ? 443 : 80;
+}
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -128,7 +143,7 @@ function validateUpstream(raw: unknown, index: number): string {
   if (parsed.search || parsed.hash) {
     throw new Error(`INTERNAL_UPSTREAM_ROUTES[${index}].upstream must not include query or hash: ${raw}`);
   }
-  return parsed.toString().replace(/\/+$/, "");
+  return stripTrailingSlashes(parsed.toString());
 }
 
 function validatePolicy(raw: unknown, index: number): InternalUpstreamRoutePolicy {
@@ -357,7 +372,7 @@ export function createInternalUpstreamProxyMiddleware(
     }
 
     const upstreamUrl = new URL(route.upstream);
-    const basePath = upstreamUrl.pathname === "/" ? "" : upstreamUrl.pathname.replace(/\/+$/, "");
+    const basePath = upstreamUrl.pathname === "/" ? "" : stripTrailingSlashes(upstreamUrl.pathname);
     const targetPath = `${basePath}${req.originalUrl}`;
     const signedHeaders = signVerifiedTenantHeaders(
       {
@@ -379,7 +394,7 @@ export function createInternalUpstreamProxyMiddleware(
       {
         protocol: upstreamUrl.protocol,
         hostname: upstreamUrl.hostname,
-        port: upstreamUrl.port ? Number(upstreamUrl.port) : upstreamUrl.protocol === "https:" ? 443 : 80,
+        port: resolveUpstreamPort(upstreamUrl),
         method: req.method,
         path: targetPath,
         headers: outboundHeaders,

@@ -143,7 +143,7 @@ async function readPersonalityGuidance(rpc: Rpc, runId: string): Promise<string 
   if (finished.status !== "ok") throw new Error("OpenClaw did not finish interpreting the personality");
   const reply = finished.terminalReply?.disposition === "visible" ? finished.terminalReply.text : undefined;
   const guidance = reply?.trim().replace(/\s+/g, " ");
-  if (!guidance || guidance.length > 900 || /<!--|-->|[<>]/u.test(guidance)) {
+  if (!guidance || guidance.length > 900 || guidance.includes("<") || guidance.includes(">")) {
     throw new Error("OpenClaw did not return usable personality guidance");
   }
   return guidance;

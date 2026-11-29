@@ -40,6 +40,14 @@ export interface ProductEventEmitter {
 
 const DEFAULT_TIMEOUT_MS = 5_000;
 
+function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value.charCodeAt(end - 1) === 47) {
+    end -= 1;
+  }
+  return value.slice(0, end);
+}
+
 function validateWebhookBaseUrl(raw: string): string {
   let parsed: URL;
   try {
@@ -53,7 +61,7 @@ function validateWebhookBaseUrl(raw: string): string {
   if (parsed.search || parsed.hash) {
     throw new Error(`PRODUCT_EVENTS_WEBHOOK_URL must not include query or hash: ${raw}`);
   }
-  return parsed.toString().replace(/\/+$/, "");
+  return stripTrailingSlashes(parsed.toString());
 }
 
 function extractEventId(payload: Record<string, unknown>, fallback: () => string): string {

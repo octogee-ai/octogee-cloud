@@ -118,6 +118,7 @@ export type ReconcileDesiredPlacementResult =
 
 const DEFAULT_ACTIVATION_TIMEOUT_MS = 5 * 60_000;
 const DESIRED_PLACEMENT_LEASE_ID = "desired-placement";
+const DESIRED_PLACEMENT_ACTOR = "fleet-controller:desired-placement";
 const ALL_USER_FENCES: readonly UserFenceName[] = [
   "restoreFence",
   "sourceTransferFence",
@@ -126,6 +127,8 @@ const ALL_USER_FENCES: readonly UserFenceName[] = [
   "pendingNativeSchedulerRetirement",
   "runtimeReset",
 ];
+
+type PlatformStateTx = Parameters<Parameters<PlatformStateStore["transaction"]>[1]>[0];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
@@ -152,11 +155,7 @@ export function readDesiredPlacement(user: Pick<PlatformUserRecord, "activationL
   if (!isPlainObject(raw)) return null;
   if (raw.desiredMode !== "shared" && raw.desiredMode !== "isolated") return null;
   if (typeof raw.generation !== "number" || !Number.isSafeInteger(raw.generation) || raw.generation < 1) return null;
-  const sizingProfile = raw.sizingProfile === null || raw.sizingProfile === undefined
-    ? null
-    : typeof raw.sizingProfile === "string"
-      ? raw.sizingProfile
-      : null;
+  const sizingProfile = typeof raw.sizingProfile === "string" ? raw.sizingProfile : null;
   const updatedAt = typeof raw.updatedAt === "number" ? raw.updatedAt : 0;
   const updatedBy = typeof raw.updatedBy === "string" ? raw.updatedBy : "unknown";
   return {
@@ -257,6 +256,57 @@ function primaryAssignmentOf(assignments: readonly Stored<GatewayAssignment>[]):
   return sorted[0];
 }
 
+function resolveObservedMode(
+  root: GatewayRoot | undefined,
+  gatewayId: string | null,
+  user: PlatformUserRecord,
+): DesiredPlacementMode | "unassigned" {
+  if (root !== undefined) return gatewayClassOf(root);
+  if (gatewayId === null) return "unassigned";
+  return user.gateway?.gatewayProfile === "isolated" ? "isolated" : "shared";
+}
+
+function isRevertedLease(
+  leaseStatus: string | null,
+  lastFailure: DesiredPlacementFailure | null,
+  mode: DesiredPlacementMode | "unassigned",
+  gatewayId: string | null,
+): boolean {
+  return (
+    leaseStatus === "failed" &&
+    lastFailure !== null &&
+    mode === "shared" &&
+    gatewayId !== null &&
+    lastFailure.revertedToGatewayId === gatewayId
+  );
+}
+
+function resolveUnassignedStatus(leaseStatus: string | null): ObservedPlacementStatus {
+  if (leaseStatus === "provisioning") return "provisioning";
+  if (leaseStatus === "requested") return "reconciling";
+  return "unassigned";
+}
+
+function resolveTransitionStatus(leaseStatus: string | null): ObservedPlacementStatus {
+  if (leaseStatus === "provisioning") return "provisioning";
+  if (leaseStatus === "activating") return "activating";
+  return "reconciling";
+}
+
+function resolveAssignedStatus(
+  assignment: Stored<GatewayAssignment> | null,
+  runtime: FleetRegistryRecord | undefined,
+  now: number,
+  unreachableAfterMs: number,
+): ObservedPlacementStatus {
+  const runtimeReady = runtime === undefined || isRuntimeReady(runtime, now, unreachableAfterMs);
+  if (assignment?.state === "serving" && runtimeReady) return "serving";
+  if (runtime !== undefined && isRuntimeFailedOrUnreachable(runtime, now, unreachableAfterMs).failed) {
+    return "failed";
+  }
+  return "reconciling";
+}
+
 function deriveObservedPlacement(input: {
   readonly user: PlatformUserRecord;
   readonly assignments: readonly Stored<GatewayAssignment>[];
@@ -270,49 +320,24 @@ function deriveObservedPlacement(input: {
   const assignment = primaryAssignmentOf(input.assignments);
   const gatewayId = assignment?.gatewayId ?? input.user.gateway?.gatewayId ?? null;
   const root = gatewayId !== null ? input.rootsById.get(gatewayId) : undefined;
-  const mode: DesiredPlacementMode | "unassigned" =
-    root !== undefined
-      ? gatewayClassOf(root)
-      : gatewayId !== null && input.user.gateway?.gatewayProfile === "isolated"
-        ? "isolated"
-        : gatewayId !== null
-          ? "shared"
-          : "unassigned";
-
+  const mode = resolveObservedMode(root, gatewayId, input.user);
   const leaseStatus = input.user.activationLease?.status ?? null;
-  if (
-    leaseStatus === "failed" &&
-    lastFailure !== null &&
-    mode === "shared" &&
-    gatewayId !== null &&
-    lastFailure.revertedToGatewayId === gatewayId
-  ) {
+
+  if (isRevertedLease(leaseStatus, lastFailure, mode, gatewayId)) {
     return { mode, gatewayId, status: "reverted", lastFailure };
   }
   if (leaseStatus === "failed") {
     return { mode, gatewayId, status: "failed", lastFailure };
   }
   if (gatewayId === null) {
-    if (leaseStatus === "provisioning") return { mode: "unassigned", gatewayId: null, status: "provisioning", lastFailure };
-    if (leaseStatus === "requested") return { mode: "unassigned", gatewayId: null, status: "reconciling", lastFailure };
-    return { mode: "unassigned", gatewayId: null, status: "unassigned", lastFailure };
+    return { mode: "unassigned", gatewayId: null, status: resolveUnassignedStatus(leaseStatus), lastFailure };
   }
   if (desired !== null && desired.desiredMode !== mode) {
-    return {
-      mode,
-      gatewayId,
-      status: leaseStatus === "provisioning" ? "provisioning" : leaseStatus === "activating" ? "activating" : "reconciling",
-      lastFailure,
-    };
+    return { mode, gatewayId, status: resolveTransitionStatus(leaseStatus), lastFailure };
   }
   const runtime = input.runtimesById.get(gatewayId);
-  if (assignment?.state === "serving" && (runtime === undefined || isRuntimeReady(runtime, input.now, input.unreachableAfterMs))) {
-    return { mode, gatewayId, status: "serving", lastFailure };
-  }
-  if (runtime && isRuntimeFailedOrUnreachable(runtime, input.now, input.unreachableAfterMs).failed) {
-    return { mode, gatewayId, status: "failed", lastFailure };
-  }
-  return { mode, gatewayId, status: "reconciling", lastFailure };
+  const status = resolveAssignedStatus(assignment, runtime, input.now, input.unreachableAfterMs);
+  return { mode, gatewayId, status, lastFailure };
 }
 
 export async function readDesiredPlacementView(
@@ -346,6 +371,233 @@ export async function readDesiredPlacementView(
   };
 }
 
+function collectCandidateGatewayIds(
+  brokenGatewayId: string | null | undefined,
+  user: PlatformUserRecord,
+  existingAssignments: readonly Stored<GatewayAssignment>[],
+  targetSharedGatewayId: string,
+): string[] {
+  const leaseTarget = typeof user.activationLease?.targetGatewayId === "string" ? user.activationLease.targetGatewayId : null;
+  const rawIds = [
+    brokenGatewayId ?? null,
+    user.gateway?.gatewayId ?? null,
+    leaseTarget,
+    ...existingAssignments.map((assignment) => assignment.gatewayId),
+  ];
+  return [...new Set(rawIds.filter((id): id is string => id !== null && id !== targetSharedGatewayId))];
+}
+
+function isRetirableUserIsolatedRoot(root: GatewayRoot | null, uid: string): boolean {
+  return (
+    root !== null &&
+    gatewayClassOf(root) === "isolated" &&
+    root.ownerUid === uid &&
+    root.desiredStatus !== "retired"
+  );
+}
+
+async function collectIsolatedGatewaysToRetire(
+  tx: PlatformStateTx,
+  uid: string,
+  ownedIsolatedRoots: readonly Stored<GatewayRoot>[],
+  candidateGatewayIds: readonly string[],
+): Promise<string[]> {
+  const isolatedToRetire = new Set<string>();
+  for (const isoRoot of ownedIsolatedRoots) {
+    if (isoRoot.desiredStatus !== "retired") isolatedToRetire.add(isoRoot.gatewayId);
+  }
+  for (const candidateId of candidateGatewayIds) {
+    if (isolatedToRetire.has(candidateId)) continue;
+    const candidateRoot = await tx.gateways.roots.get(candidateId);
+    if (isRetirableUserIsolatedRoot(candidateRoot, uid)) {
+      isolatedToRetire.add(candidateId);
+    }
+  }
+  return [...isolatedToRetire].sort((a, b) => a.localeCompare(b));
+}
+
+async function retireGatewaysInTx(
+  tx: PlatformStateTx,
+  gatewayIds: readonly string[],
+  nowMs: number,
+  actor: string,
+): Promise<void> {
+  for (const gatewayId of gatewayIds) {
+    await tx.gateways.roots.patch(gatewayId, {
+      desiredStatus: "retired",
+      updatedAt: nowMs,
+      updatedBy: actor,
+    });
+  }
+}
+
+async function replaceUserAssignmentsInTx(
+  tx: PlatformStateTx,
+  params: {
+    readonly uid: string;
+    readonly slug: string;
+    readonly targetGatewayId: string;
+    readonly existingAssignments: readonly Stored<GatewayAssignment>[];
+    readonly nextEpoch: number;
+    readonly source: GatewayAssignment["source"];
+    readonly nowMs: number;
+  },
+): Promise<void> {
+  const { uid, slug, targetGatewayId, existingAssignments, nextEpoch, source, nowMs } = params;
+  const existingTarget = existingAssignments.find((assignment) => assignment.gatewayId === targetGatewayId);
+  for (const assignment of existingAssignments) {
+    if (assignment.gatewayId !== targetGatewayId) {
+      await tx.gateways.assignments.delete(assignment.gatewayId, uid);
+    }
+  }
+  await tx.gateways.assignments.put({
+    uid,
+    slug,
+    gatewayId: targetGatewayId,
+    source,
+    state: "serving",
+    epoch: nextEpoch,
+    createdAt: existingTarget?.createdAt ?? nowMs,
+    updatedAt: nowMs,
+    updatedByOperationId: null,
+  });
+}
+
+async function clearUserFencesInTx(
+  tx: PlatformStateTx,
+  uid: string,
+  user: PlatformUserRecord,
+): Promise<UserFenceName[]> {
+  const clearedFences: UserFenceName[] = [];
+  for (const fenceName of ALL_USER_FENCES) {
+    if (user.fences[fenceName] !== undefined) {
+      await tx.users.records.setFence(uid, fenceName, { clear: true });
+      clearedFences.push(fenceName);
+    }
+  }
+  return clearedFences;
+}
+
+function buildRevertFailure(input: {
+  readonly options: RevertToSharedOptions;
+  readonly retiredGatewayIds: readonly string[];
+  readonly targetSharedGatewayId: string;
+  readonly existingDesired: DesiredPlacement | null;
+  readonly user: PlatformUserRecord;
+  readonly nowMs: number;
+}): DesiredPlacementFailure {
+  const { options, retiredGatewayIds, targetSharedGatewayId, existingDesired, user, nowMs } = input;
+  return {
+    code: options.code ?? "reverted_to_shared",
+    message: options.message ?? "reverted user to shared gateway",
+    gatewayId: options.brokenGatewayId ?? retiredGatewayIds[0] ?? null,
+    at: nowMs,
+    revertedToGatewayId: targetSharedGatewayId,
+    generation: existingDesired?.generation ?? user.activationLease?.generation ?? null,
+  };
+}
+
+function buildRevertLease(input: {
+  readonly currentLease: UserActivationLease | null;
+  readonly existingDesired: DesiredPlacement | null;
+  readonly targetSharedGatewayId: string;
+  readonly nextEpoch: number;
+  readonly recordFailure: boolean;
+  readonly failure: DesiredPlacementFailure | null;
+}): UserActivationLease {
+  const { currentLease, existingDesired, targetSharedGatewayId, nextEpoch, recordFailure, failure } = input;
+  return {
+    leaseId: currentLease?.leaseId ?? DESIRED_PLACEMENT_LEASE_ID,
+    generation: existingDesired?.generation ?? currentLease?.generation ?? 1,
+    status: recordFailure ? "failed" : "parked",
+    targetGatewayId: null,
+    sourceGatewayId: targetSharedGatewayId,
+    sourceAssignmentEpoch: nextEpoch,
+    ...(existingDesired !== null ? { desiredPlacement: existingDesired } : {}),
+    lastFailure: failure,
+  };
+}
+
+async function revertUserToSharedInTx(
+  tx: PlatformStateTx,
+  params: {
+    readonly uid: string;
+    readonly targetSharedGatewayId: string;
+    readonly nowMs: number;
+    readonly actor: string;
+    readonly recordFailure: boolean;
+    readonly options: RevertToSharedOptions;
+  },
+): Promise<{
+  readonly epoch: number;
+  readonly retiredGatewayIds: readonly string[];
+  readonly clearedFences: readonly UserFenceName[];
+  readonly failure: DesiredPlacementFailure | null;
+} | null> {
+  const { uid, targetSharedGatewayId, nowMs, actor, recordFailure, options } = params;
+  const user = await tx.users.records.get(uid);
+  if (user === null) return null;
+
+  const [existingAssignments, ownedIsolatedRoots] = await Promise.all([
+    tx.gateways.assignments.listForUid(uid),
+    tx.gateways.roots.list({ gatewayClass: "isolated", ownerUid: uid }),
+  ]);
+
+  const nextEpoch = Math.max(0, ...existingAssignments.map((assignment) => assignment.epoch)) + 1;
+  const slug = user.slug ?? existingAssignments[0]?.slug ?? uid;
+  const candidateGatewayIds = collectCandidateGatewayIds(
+    options.brokenGatewayId,
+    user,
+    existingAssignments,
+    targetSharedGatewayId,
+  );
+  const retiredGatewayIds = await collectIsolatedGatewaysToRetire(tx, uid, ownedIsolatedRoots, candidateGatewayIds);
+  await retireGatewaysInTx(tx, retiredGatewayIds, nowMs, actor);
+
+  await replaceUserAssignmentsInTx(tx, {
+    uid,
+    slug,
+    targetGatewayId: targetSharedGatewayId,
+    existingAssignments,
+    nextEpoch,
+    source: "repair",
+    nowMs,
+  });
+
+  await tx.users.records.setGatewayMirror(uid, {
+    gatewayId: targetSharedGatewayId,
+    gatewayAssignedAt: nowMs,
+    gatewayProfile: "standard",
+    controlUiEnabled: false,
+  });
+
+  const clearedFences = await clearUserFencesInTx(tx, uid, user);
+  const existingDesired = readDesiredPlacement(user);
+  const failure = recordFailure
+    ? buildRevertFailure({
+        options,
+        retiredGatewayIds,
+        targetSharedGatewayId,
+        existingDesired,
+        user,
+        nowMs,
+      })
+    : null;
+
+  const currentLease = user.activationLease;
+  const nextLease = buildRevertLease({
+    currentLease,
+    existingDesired,
+    targetSharedGatewayId,
+    nextEpoch,
+    recordFailure,
+    failure,
+  });
+  await tx.users.records.setActivationLease(uid, nextLease, leaseFenceFor(currentLease));
+
+  return { epoch: nextEpoch, retiredGatewayIds, clearedFences, failure };
+}
+
 export async function revertUserToShared(
   deps: Pick<DesiredPlacementReconcilerDeps, "store" | "now" | "unreachableAfterMs" | "log">,
   uid: string,
@@ -353,7 +605,7 @@ export async function revertUserToShared(
 ): Promise<RevertToSharedResult> {
   const nowMs = (deps.now ?? Date.now)();
   const unreachableAfterMs = deps.unreachableAfterMs ?? GATEWAY_UNREACHABLE_AFTER_MS;
-  const actor = options.actor ?? "fleet-controller:desired-placement";
+  const actor = options.actor ?? DESIRED_PLACEMENT_ACTOR;
   const recordFailure = options.recordFailure ?? true;
 
   const [roots, runtimes, allAssignments] = await Promise.all([
@@ -379,118 +631,15 @@ export async function revertUserToShared(
 
   const txResult = await deps.store.transaction(
     { label: "desired-placement.revert-to-shared" },
-    async (tx) => {
-      const user = await tx.users.records.get(uid);
-      if (user === null) return null;
-
-      const [existingAssignments, ownedIsolatedRoots] = await Promise.all([
-        tx.gateways.assignments.listForUid(uid),
-        tx.gateways.roots.list({ gatewayClass: "isolated", ownerUid: uid }),
-      ]);
-
-      const nextEpoch = Math.max(0, ...existingAssignments.map((a) => a.epoch)) + 1;
-      const slug = user.slug ?? existingAssignments[0]?.slug ?? uid;
-
-      const isolatedToRetire = new Set<string>();
-      for (const isoRoot of ownedIsolatedRoots) {
-        if (isoRoot.desiredStatus !== "retired") isolatedToRetire.add(isoRoot.gatewayId);
-      }
-
-      const candidateGatewayIds = [
-        options.brokenGatewayId ?? null,
-        user.gateway?.gatewayId ?? null,
-        typeof user.activationLease?.targetGatewayId === "string" ? user.activationLease.targetGatewayId : null,
-        ...existingAssignments.map((a) => a.gatewayId),
-      ].filter((id): id is string => id !== null && id !== targetShared.gatewayId);
-
-      for (const candidateId of new Set(candidateGatewayIds)) {
-        if (isolatedToRetire.has(candidateId)) continue;
-        const candidateRoot = await tx.gateways.roots.get(candidateId);
-        if (
-          candidateRoot !== null &&
-          gatewayClassOf(candidateRoot) === "isolated" &&
-          candidateRoot.ownerUid === uid &&
-          candidateRoot.desiredStatus !== "retired"
-        ) {
-          isolatedToRetire.add(candidateId);
-        }
-      }
-
-      const retiredGatewayIds = [...isolatedToRetire].sort((a, b) => a.localeCompare(b));
-      for (const gatewayId of retiredGatewayIds) {
-        await tx.gateways.roots.patch(gatewayId, {
-          desiredStatus: "retired",
-          updatedAt: nowMs,
-          updatedBy: actor,
-        });
-      }
-
-      const existingTarget = existingAssignments.find((a) => a.gatewayId === targetShared.gatewayId);
-      for (const assignment of existingAssignments) {
-        if (assignment.gatewayId !== targetShared.gatewayId) {
-          await tx.gateways.assignments.delete(assignment.gatewayId, uid);
-        }
-      }
-
-      await tx.gateways.assignments.put({
+    (tx) =>
+      revertUserToSharedInTx(tx, {
         uid,
-        slug,
-        gatewayId: targetShared.gatewayId,
-        source: "repair",
-        state: "serving",
-        epoch: nextEpoch,
-        createdAt: existingTarget?.createdAt ?? nowMs,
-        updatedAt: nowMs,
-        updatedByOperationId: null,
-      });
-
-      await tx.users.records.setGatewayMirror(uid, {
-        gatewayId: targetShared.gatewayId,
-        gatewayAssignedAt: nowMs,
-        gatewayProfile: "standard",
-        controlUiEnabled: false,
-      });
-
-      const clearedFences: UserFenceName[] = [];
-      for (const fenceName of ALL_USER_FENCES) {
-        if (user.fences[fenceName] !== undefined) {
-          await tx.users.records.setFence(uid, fenceName, { clear: true });
-          clearedFences.push(fenceName);
-        }
-      }
-
-      const existingDesired = readDesiredPlacement(user);
-      const failure: DesiredPlacementFailure | null = recordFailure
-        ? {
-            code: options.code ?? "reverted_to_shared",
-            message: options.message ?? "reverted user to shared gateway",
-            gatewayId: options.brokenGatewayId ?? retiredGatewayIds[0] ?? null,
-            at: nowMs,
-            revertedToGatewayId: targetShared.gatewayId,
-            generation: existingDesired?.generation ?? user.activationLease?.generation ?? null,
-          }
-        : null;
-
-      const currentLease = user.activationLease;
-      const nextLease: UserActivationLease = {
-        leaseId: currentLease?.leaseId ?? DESIRED_PLACEMENT_LEASE_ID,
-        generation: existingDesired?.generation ?? currentLease?.generation ?? 1,
-        status: recordFailure ? "failed" : "parked",
-        targetGatewayId: null,
-        sourceGatewayId: targetShared.gatewayId,
-        sourceAssignmentEpoch: nextEpoch,
-        ...(existingDesired !== null ? { desiredPlacement: existingDesired } : {}),
-        lastFailure: failure,
-      };
-      await tx.users.records.setActivationLease(uid, nextLease, leaseFenceFor(currentLease));
-
-      return {
-        epoch: nextEpoch,
-        retiredGatewayIds,
-        clearedFences,
-        failure,
-      };
-    },
+        targetSharedGatewayId: targetShared.gatewayId,
+        nowMs,
+        actor,
+        recordFailure,
+        options,
+      }),
   );
 
   if (txResult === null) {
@@ -519,6 +668,22 @@ export async function revertUserToShared(
   };
 }
 
+function buildActiveIsolatedLease(
+  currentLease: UserActivationLease | null,
+  desired: DesiredPlacement | null,
+  isolatedGatewayId: string,
+): UserActivationLease {
+  return {
+    leaseId: currentLease?.leaseId ?? DESIRED_PLACEMENT_LEASE_ID,
+    generation: desired?.generation ?? currentLease?.generation ?? 1,
+    status: "active",
+    targetGatewayId: isolatedGatewayId,
+    ...(currentLease?.sourceGatewayId ? { sourceGatewayId: currentLease.sourceGatewayId } : {}),
+    ...(desired !== null ? { desiredPlacement: desired } : {}),
+    lastFailure: null,
+  };
+}
+
 async function activateUserOnIsolatedGateway(
   store: PlatformStateStore,
   uid: string,
@@ -529,26 +694,17 @@ async function activateUserOnIsolatedGateway(
     const user = await tx.users.records.get(uid);
     if (user === null) return;
     const existingAssignments = await tx.gateways.assignments.listForUid(uid);
-    const nextEpoch = Math.max(0, ...existingAssignments.map((a) => a.epoch)) + 1;
+    const nextEpoch = Math.max(0, ...existingAssignments.map((assignment) => assignment.epoch)) + 1;
     const slug = user.slug ?? existingAssignments[0]?.slug ?? uid;
-    const existingTarget = existingAssignments.find((a) => a.gatewayId === isolatedGatewayId);
 
-    for (const assignment of existingAssignments) {
-      if (assignment.gatewayId !== isolatedGatewayId) {
-        await tx.gateways.assignments.delete(assignment.gatewayId, uid);
-      }
-    }
-
-    await tx.gateways.assignments.put({
+    await replaceUserAssignmentsInTx(tx, {
       uid,
       slug,
-      gatewayId: isolatedGatewayId,
+      targetGatewayId: isolatedGatewayId,
+      existingAssignments,
+      nextEpoch,
       source: "migrate-user",
-      state: "serving",
-      epoch: nextEpoch,
-      createdAt: existingTarget?.createdAt ?? nowMs,
-      updatedAt: nowMs,
-      updatedByOperationId: null,
+      nowMs,
     });
 
     await tx.users.records.setGatewayMirror(uid, {
@@ -560,17 +716,234 @@ async function activateUserOnIsolatedGateway(
 
     const desired = readDesiredPlacement(user);
     const currentLease = user.activationLease;
-    const nextLease: UserActivationLease = {
-      leaseId: currentLease?.leaseId ?? DESIRED_PLACEMENT_LEASE_ID,
-      generation: desired?.generation ?? currentLease?.generation ?? 1,
-      status: "active",
-      targetGatewayId: isolatedGatewayId,
-      ...(currentLease?.sourceGatewayId ? { sourceGatewayId: currentLease.sourceGatewayId } : {}),
-      ...(desired !== null ? { desiredPlacement: desired } : {}),
-      lastFailure: null,
-    };
+    const nextLease = buildActiveIsolatedLease(currentLease, desired, isolatedGatewayId);
     await tx.users.records.setActivationLease(uid, nextLease, leaseFenceFor(currentLease));
   });
+}
+
+interface ReconcileContext {
+  readonly uid: string;
+  readonly user: PlatformUserRecord;
+  readonly desired: DesiredPlacement;
+  readonly observed: ObservedPlacement;
+  readonly primary: Stored<GatewayAssignment> | null;
+  readonly rootsById: ReadonlyMap<string, Stored<GatewayRoot>>;
+  readonly runtimesById: ReadonlyMap<string, Stored<FleetRegistryRecord>>;
+  readonly ownedActiveIsolated: readonly Stored<GatewayRoot>[];
+  readonly nowMs: number;
+  readonly unreachableAfterMs: number;
+  readonly activationTimeoutMs: number;
+}
+
+function isAlreadyServingHealthyShared(ctx: ReconcileContext): boolean {
+  if (ctx.primary === null || ctx.primary.state !== "serving") return false;
+  if (ctx.ownedActiveIsolated.length > 0) return false;
+  if (!ALL_USER_FENCES.every((fence) => ctx.user.fences[fence] === undefined)) return false;
+
+  const primaryRoot = ctx.rootsById.get(ctx.primary.gatewayId);
+  if (primaryRoot === undefined || gatewayClassOf(primaryRoot) !== "shared" || primaryRoot.desiredStatus !== "running") {
+    return false;
+  }
+  const primaryRuntime = ctx.runtimesById.get(ctx.primary.gatewayId);
+  return isRuntimeReady(primaryRuntime, ctx.nowMs, ctx.unreachableAfterMs);
+}
+
+async function reconcileDesiredShared(
+  deps: DesiredPlacementReconcilerDeps,
+  ctx: ReconcileContext,
+): Promise<ReconcileDesiredPlacementResult> {
+  if (ctx.primary !== null && isAlreadyServingHealthyShared(ctx)) {
+    return { action: "converged", gatewayId: ctx.primary.gatewayId, observed: ctx.observed };
+  }
+
+  const moved = await revertUserToShared(deps, ctx.uid, {
+    actor: DESIRED_PLACEMENT_ACTOR,
+    recordFailure: false,
+  });
+  if (!moved.ok) {
+    return { action: "revert-blocked", reason: moved.error, observed: ctx.observed };
+  }
+  return {
+    action: "moved-to-shared",
+    gatewayId: moved.gatewayId,
+    retiredGatewayIds: moved.retiredGatewayIds,
+    observed: moved.observed,
+  };
+}
+
+function isStayedReverted(ctx: ReconcileContext): boolean {
+  const lastFailure = readLastPlacementFailure(ctx.user);
+  return (
+    ctx.user.activationLease?.status === "failed" &&
+    lastFailure !== null &&
+    lastFailure.generation === ctx.desired.generation &&
+    ctx.observed.mode === "shared" &&
+    ctx.observed.gatewayId !== null
+  );
+}
+
+function findUsableIsolatedRoot(ctx: ReconcileContext): Stored<GatewayRoot> | null {
+  const targetId = typeof ctx.user.activationLease?.targetGatewayId === "string"
+    ? ctx.user.activationLease.targetGatewayId
+    : null;
+  const leaseRoot = targetId !== null ? ctx.rootsById.get(targetId) : undefined;
+  const candidate = leaseRoot ?? ctx.ownedActiveIsolated[0] ?? null;
+  if (candidate === null) return null;
+  if (gatewayClassOf(candidate) !== "isolated" || candidate.desiredStatus === "retired") return null;
+  return candidate;
+}
+
+async function revertWithFailure(
+  deps: DesiredPlacementReconcilerDeps,
+  ctx: ReconcileContext,
+  input: { readonly code: string; readonly message: string; readonly brokenGatewayId: string | null },
+): Promise<ReconcileDesiredPlacementResult> {
+  const reverted = await revertUserToShared(deps, ctx.uid, {
+    actor: DESIRED_PLACEMENT_ACTOR,
+    code: input.code,
+    message: input.message,
+    brokenGatewayId: input.brokenGatewayId,
+    recordFailure: true,
+  });
+  if (!reverted.ok) {
+    return { action: "revert-blocked", reason: reverted.error, observed: ctx.observed };
+  }
+  return {
+    action: "reverted-to-shared",
+    gatewayId: reverted.gatewayId,
+    retiredGatewayIds: reverted.retiredGatewayIds,
+    failure: reverted.failure!,
+    observed: reverted.observed,
+  };
+}
+
+function isAlreadyConvergedOnIsolated(ctx: ReconcileContext, gatewayId: string): boolean {
+  return (
+    ctx.primary !== null &&
+    ctx.primary.gatewayId === gatewayId &&
+    ctx.primary.state === "serving" &&
+    ctx.user.activationLease?.status === "active"
+  );
+}
+
+async function reconcileExistingIsolatedGateway(
+  deps: DesiredPlacementReconcilerDeps,
+  ctx: ReconcileContext,
+  usableIsolatedRoot: Stored<GatewayRoot>,
+): Promise<ReconcileDesiredPlacementResult> {
+  const runtime = ctx.runtimesById.get(usableIsolatedRoot.gatewayId);
+  if (usableIsolatedRoot.desiredStatus === "running" && isRuntimeReady(runtime, ctx.nowMs, ctx.unreachableAfterMs)) {
+    if (isAlreadyConvergedOnIsolated(ctx, usableIsolatedRoot.gatewayId)) {
+      return { action: "converged", gatewayId: usableIsolatedRoot.gatewayId, observed: ctx.observed };
+    }
+
+    await activateUserOnIsolatedGateway(deps.store, ctx.uid, usableIsolatedRoot.gatewayId, ctx.nowMs);
+    const nextView = await readDesiredPlacementView(deps.store, ctx.uid, ctx.nowMs, ctx.unreachableAfterMs);
+    return {
+      action: "activated-isolated",
+      gatewayId: usableIsolatedRoot.gatewayId,
+      observed: nextView?.observed ?? {
+        mode: "isolated",
+        gatewayId: usableIsolatedRoot.gatewayId,
+        status: "serving",
+        lastFailure: null,
+      },
+    };
+  }
+
+  const failureCheck = isRuntimeFailedOrUnreachable(runtime, ctx.nowMs, ctx.unreachableAfterMs);
+  const timedOut = ctx.nowMs - ctx.desired.updatedAt > ctx.activationTimeoutMs;
+  if (failureCheck.failed || timedOut) {
+    return revertWithFailure(deps, ctx, {
+      code: failureCheck.failed ? "isolated_gateway_unhealthy" : "isolated_gateway_timeout",
+      message: failureCheck.failed
+        ? failureCheck.reason
+        : `isolated gateway ${usableIsolatedRoot.gatewayId} did not become ready within ${ctx.activationTimeoutMs}ms`,
+      brokenGatewayId: usableIsolatedRoot.gatewayId,
+    });
+  }
+
+  return { action: "waiting", gatewayId: usableIsolatedRoot.gatewayId, observed: ctx.observed };
+}
+
+async function recordProvisioningLease(
+  store: PlatformStateStore,
+  uid: string,
+  desired: DesiredPlacement,
+  gatewayId: string,
+): Promise<void> {
+  await store.transaction({ label: "desired-placement.record-provisioning" }, async (tx) => {
+    const freshUser = await tx.users.records.get(uid);
+    if (freshUser === null) return;
+    const freshLease = freshUser.activationLease;
+    const nextLease: UserActivationLease = {
+      leaseId: freshLease?.leaseId ?? DESIRED_PLACEMENT_LEASE_ID,
+      generation: desired.generation,
+      status: "provisioning",
+      targetGatewayId: gatewayId,
+      ...(freshLease?.sourceGatewayId ? { sourceGatewayId: freshLease.sourceGatewayId } : {}),
+      desiredPlacement: desired,
+      lastFailure: null,
+    };
+    await tx.users.records.setActivationLease(uid, nextLease, leaseFenceFor(freshLease));
+  });
+}
+
+async function provisionIsolatedAndRecord(
+  deps: DesiredPlacementReconcilerDeps,
+  ctx: ReconcileContext,
+): Promise<ReconcileDesiredPlacementResult> {
+  if (!deps.provisionIsolatedGateway) {
+    return { action: "waiting", gatewayId: null, observed: ctx.observed };
+  }
+
+  const slug = ctx.user.slug ?? ctx.primary?.slug ?? ctx.uid;
+  try {
+    const provisioned = await deps.provisionIsolatedGateway({
+      uid: ctx.uid,
+      slug,
+      sizingProfile: ctx.desired.sizingProfile,
+      generation: ctx.desired.generation,
+    });
+    await recordProvisioningLease(deps.store, ctx.uid, ctx.desired, provisioned.gatewayId);
+    const nextView = await readDesiredPlacementView(deps.store, ctx.uid, ctx.nowMs, ctx.unreachableAfterMs);
+    return {
+      action: "provisioning-isolated",
+      gatewayId: provisioned.gatewayId,
+      observed: nextView?.observed ?? ctx.observed,
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    return revertWithFailure(deps, ctx, {
+      code: "isolated_provision_failed",
+      message,
+      brokenGatewayId: null,
+    });
+  }
+}
+
+async function reconcileDesiredIsolated(
+  deps: DesiredPlacementReconcilerDeps,
+  ctx: ReconcileContext,
+): Promise<ReconcileDesiredPlacementResult> {
+  if (isStayedReverted(ctx)) {
+    return { action: "stay-reverted", gatewayId: ctx.observed.gatewayId, observed: ctx.observed };
+  }
+
+  const usableIsolatedRoot = findUsableIsolatedRoot(ctx);
+  if (usableIsolatedRoot !== null) {
+    return reconcileExistingIsolatedGateway(deps, ctx, usableIsolatedRoot);
+  }
+
+  if (ctx.nowMs - ctx.desired.updatedAt > ctx.activationTimeoutMs) {
+    return revertWithFailure(deps, ctx, {
+      code: "isolated_gateway_timeout",
+      message: `isolated gateway was not provisioned within ${ctx.activationTimeoutMs}ms`,
+      brokenGatewayId: null,
+    });
+  }
+
+  return provisionIsolatedAndRecord(deps, ctx);
 }
 
 export async function reconcileDesiredPlacement(
@@ -607,197 +980,26 @@ export async function reconcileDesiredPlacement(
     return { action: "noop", reason: "no_desired_placement", observed };
   }
 
-  const primary = primaryAssignmentOf(assignments);
-  const ownedActiveIsolated = roots.filter(
-    (root) => gatewayClassOf(root) === "isolated" && root.ownerUid === uid && root.desiredStatus !== "retired",
-  );
+  const ctx: ReconcileContext = {
+    uid,
+    user,
+    desired,
+    observed,
+    primary: primaryAssignmentOf(assignments),
+    rootsById,
+    runtimesById,
+    ownedActiveIsolated: roots.filter(
+      (root) => gatewayClassOf(root) === "isolated" && root.ownerUid === uid && root.desiredStatus !== "retired",
+    ),
+    nowMs,
+    unreachableAfterMs,
+    activationTimeoutMs,
+  };
 
   if (desired.desiredMode === "shared") {
-    const primaryRoot = primary ? rootsById.get(primary.gatewayId) : undefined;
-    const primaryRuntime = primary ? runtimesById.get(primary.gatewayId) : undefined;
-    const alreadyServingHealthyShared =
-      primary !== null &&
-      primary.state === "serving" &&
-      primaryRoot !== undefined &&
-      gatewayClassOf(primaryRoot) === "shared" &&
-      primaryRoot.desiredStatus === "running" &&
-      isRuntimeReady(primaryRuntime, nowMs, unreachableAfterMs) &&
-      ownedActiveIsolated.length === 0 &&
-      ALL_USER_FENCES.every((fence) => user.fences[fence] === undefined);
-
-    if (alreadyServingHealthyShared) {
-      return { action: "converged", gatewayId: primary.gatewayId, observed };
-    }
-
-    const moved = await revertUserToShared(deps, uid, {
-      actor: "fleet-controller:desired-placement",
-      recordFailure: false,
-    });
-    if (!moved.ok) {
-      return { action: "revert-blocked", reason: moved.error, observed };
-    }
-    return {
-      action: "moved-to-shared",
-      gatewayId: moved.gatewayId,
-      retiredGatewayIds: moved.retiredGatewayIds,
-      observed: moved.observed,
-    };
+    return reconcileDesiredShared(deps, ctx);
   }
-
-  const lastFailure = readLastPlacementFailure(user);
-  if (
-    user.activationLease?.status === "failed" &&
-    lastFailure !== null &&
-    lastFailure.generation === desired.generation &&
-    observed.mode === "shared" &&
-    observed.gatewayId !== null
-  ) {
-    return { action: "stay-reverted", gatewayId: observed.gatewayId, observed };
-  }
-
-  const targetIdFromLease =
-    typeof user.activationLease?.targetGatewayId === "string" ? user.activationLease.targetGatewayId : null;
-  const targetIsolatedRoot =
-    (targetIdFromLease !== null ? rootsById.get(targetIdFromLease) : undefined) ??
-    ownedActiveIsolated[0] ??
-    null;
-
-  const usableIsolatedRoot =
-    targetIsolatedRoot !== null &&
-    gatewayClassOf(targetIsolatedRoot) === "isolated" &&
-    targetIsolatedRoot.desiredStatus !== "retired"
-      ? targetIsolatedRoot
-      : null;
-
-  if (usableIsolatedRoot !== null) {
-    const runtime = runtimesById.get(usableIsolatedRoot.gatewayId);
-    if (usableIsolatedRoot.desiredStatus === "running" && isRuntimeReady(runtime, nowMs, unreachableAfterMs)) {
-      if (
-        primary !== null &&
-        primary.gatewayId === usableIsolatedRoot.gatewayId &&
-        primary.state === "serving" &&
-        user.activationLease?.status === "active"
-      ) {
-        return { action: "converged", gatewayId: usableIsolatedRoot.gatewayId, observed };
-      }
-
-      await activateUserOnIsolatedGateway(deps.store, uid, usableIsolatedRoot.gatewayId, nowMs);
-      const nextView = await readDesiredPlacementView(deps.store, uid, nowMs, unreachableAfterMs);
-      return {
-        action: "activated-isolated",
-        gatewayId: usableIsolatedRoot.gatewayId,
-        observed: nextView?.observed ?? {
-          mode: "isolated",
-          gatewayId: usableIsolatedRoot.gatewayId,
-          status: "serving",
-          lastFailure: null,
-        },
-      };
-    }
-
-    const failureCheck = isRuntimeFailedOrUnreachable(runtime, nowMs, unreachableAfterMs);
-    const timedOut = nowMs - desired.updatedAt > activationTimeoutMs;
-
-    if (failureCheck.failed || timedOut) {
-      const code = failureCheck.failed ? "isolated_gateway_unhealthy" : "isolated_gateway_timeout";
-      const message = failureCheck.failed
-        ? failureCheck.reason
-        : `isolated gateway ${usableIsolatedRoot.gatewayId} did not become ready within ${activationTimeoutMs}ms`;
-      const reverted = await revertUserToShared(deps, uid, {
-        actor: "fleet-controller:desired-placement",
-        code,
-        message,
-        brokenGatewayId: usableIsolatedRoot.gatewayId,
-        recordFailure: true,
-      });
-      if (!reverted.ok) {
-        return { action: "revert-blocked", reason: reverted.error, observed };
-      }
-      return {
-        action: "reverted-to-shared",
-        gatewayId: reverted.gatewayId,
-        retiredGatewayIds: reverted.retiredGatewayIds,
-        failure: reverted.failure!,
-        observed: reverted.observed,
-      };
-    }
-
-    return { action: "waiting", gatewayId: usableIsolatedRoot.gatewayId, observed };
-  }
-
-  if (nowMs - desired.updatedAt > activationTimeoutMs) {
-    const reverted = await revertUserToShared(deps, uid, {
-      actor: "fleet-controller:desired-placement",
-      code: "isolated_gateway_timeout",
-      message: `isolated gateway was not provisioned within ${activationTimeoutMs}ms`,
-      brokenGatewayId: null,
-      recordFailure: true,
-    });
-    if (!reverted.ok) {
-      return { action: "revert-blocked", reason: reverted.error, observed };
-    }
-    return {
-      action: "reverted-to-shared",
-      gatewayId: reverted.gatewayId,
-      retiredGatewayIds: reverted.retiredGatewayIds,
-      failure: reverted.failure!,
-      observed: reverted.observed,
-    };
-  }
-
-  if (!deps.provisionIsolatedGateway) {
-    return { action: "waiting", gatewayId: null, observed };
-  }
-
-  const slug = user.slug ?? primary?.slug ?? uid;
-  try {
-    const provisioned = await deps.provisionIsolatedGateway({
-      uid,
-      slug,
-      sizingProfile: desired.sizingProfile,
-      generation: desired.generation,
-    });
-    await deps.store.transaction({ label: "desired-placement.record-provisioning" }, async (tx) => {
-      const freshUser = await tx.users.records.get(uid);
-      if (freshUser === null) return;
-      const freshLease = freshUser.activationLease;
-      const nextLease: UserActivationLease = {
-        leaseId: freshLease?.leaseId ?? DESIRED_PLACEMENT_LEASE_ID,
-        generation: desired.generation,
-        status: "provisioning",
-        targetGatewayId: provisioned.gatewayId,
-        ...(freshLease?.sourceGatewayId ? { sourceGatewayId: freshLease.sourceGatewayId } : {}),
-        desiredPlacement: desired,
-        lastFailure: null,
-      };
-      await tx.users.records.setActivationLease(uid, nextLease, leaseFenceFor(freshLease));
-    });
-    const nextView = await readDesiredPlacementView(deps.store, uid, nowMs, unreachableAfterMs);
-    return {
-      action: "provisioning-isolated",
-      gatewayId: provisioned.gatewayId,
-      observed: nextView?.observed ?? observed,
-    };
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    const reverted = await revertUserToShared(deps, uid, {
-      actor: "fleet-controller:desired-placement",
-      code: "isolated_provision_failed",
-      message,
-      brokenGatewayId: null,
-      recordFailure: true,
-    });
-    if (!reverted.ok) {
-      return { action: "revert-blocked", reason: reverted.error, observed };
-    }
-    return {
-      action: "reverted-to-shared",
-      gatewayId: reverted.gatewayId,
-      retiredGatewayIds: reverted.retiredGatewayIds,
-      failure: reverted.failure!,
-      observed: reverted.observed,
-    };
-  }
+  return reconcileDesiredIsolated(deps, ctx);
 }
 
 interface ParsedDesiredPlacementBody {

@@ -814,9 +814,7 @@ export class InMemoryModelBrokerUsageStore implements ModelBrokerUsageStore {
   }
 }
 
-export type LedgerModelBrokerUsageStore = ModelBrokerUsageLedger;
-
-export function createLedgerModelBrokerUsageStore(ledger: PlatformUsageLedger): LedgerModelBrokerUsageStore {
+export function createLedgerModelBrokerUsageStore(ledger: PlatformUsageLedger): ModelBrokerUsageLedger {
   return {
     async recordUsage(input) {
       const now = input.now ?? Date.now();

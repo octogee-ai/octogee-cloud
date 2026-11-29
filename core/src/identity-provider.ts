@@ -30,7 +30,7 @@ export function combineIdentityProviders(providers: readonly IdentityProvider[])
     verifyBearer: async (token) => {
       const provider = byIssuer.get(unverifiedIssuer(token));
       if (provider === undefined) throw new Error("the bearer's issuer is not trusted");
-      return provider.verifyBearer(token);
+      return await provider.verifyBearer(token);
     },
   };
 }
@@ -116,9 +116,12 @@ export interface JwksOidcIdentityProviderOptions {
   readonly now?: () => number;
   readonly clockSkewSeconds?: number;
   readonly defaultCacheTtlSeconds?: number;
+  readonly forcedRefreshCooldownMs?: number;
 }
 
 const DEFAULT_JWKS_CACHE_TTL_SECONDS = 300;
+const DEFAULT_JWKS_FORCED_REFRESH_COOLDOWN_MS = 30_000;
+const LOOPBACK_JWKS_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 function decodeJwtObjectSegment(segment: string, label: string): Record<string, unknown> {
   let parsed: unknown;
@@ -185,9 +188,131 @@ function assertValidJwksUri(uri: string): void {
   } catch {
     throw new Error(`invalid JWKS URI: ${JSON.stringify(uri)}`);
   }
-  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
-    throw new Error(`JWKS URI must use http or https: ${JSON.stringify(uri)}`);
+  if (parsed.protocol === "https:") return;
+  if (parsed.protocol === "http:" && LOOPBACK_JWKS_HOSTS.has(parsed.hostname.toLowerCase())) return;
+  throw new Error(`JWKS URI must use https (or http for loopback hosts): ${JSON.stringify(uri)}`);
+}
+
+interface ParsedOidcJwt {
+  readonly alg: SupportedOidcAlg;
+  readonly kid: string | undefined;
+  readonly payloadB64: string;
+  readonly signingInput: Buffer;
+  readonly signature: Buffer;
+}
+
+function parseAndValidateJwtEnvelope(token: string): ParsedOidcJwt {
+  const [headerB64, payloadB64, signatureB64, ...rest] = token.split(".");
+  if (!headerB64 || !payloadB64 || !signatureB64 || rest.length > 0) {
+    throw new Error("the bearer is not a JWT");
   }
+  const header = decodeJwtObjectSegment(headerB64, "header");
+  if (header.alg !== "RS256" && header.alg !== "ES256") {
+    throw new Error(`unsupported OIDC signing algorithm: ${String(header.alg)}`);
+  }
+  if (header.kid !== undefined && (typeof header.kid !== "string" || header.kid === "")) {
+    throw new Error("the OIDC token has an invalid kid");
+  }
+  return {
+    alg: header.alg,
+    kid: header.kid,
+    payloadB64,
+    signingInput: Buffer.from(`${headerB64}.${payloadB64}`, "utf8"),
+    signature: Buffer.from(signatureB64, "base64url"),
+  };
+}
+
+function selectMatchingJwks(jwks: CachedJwks, alg: SupportedOidcAlg, kid: string | undefined): readonly CachedJwk[] {
+  const pool = kid !== undefined ? (jwks.byKid.get(kid) ?? []) : jwks.all;
+  return pool.filter((entry) => keyMatchesAlg(entry, alg));
+}
+
+function verifySignatureAgainstCandidates(parsed: ParsedOidcJwt, candidates: readonly CachedJwk[]): boolean {
+  return candidates.some((entry) => verifyOidcSignature(parsed.alg, parsed.signingInput, entry.key, parsed.signature));
+}
+
+interface OidcClaimContext {
+  readonly issuer: string;
+  readonly audience: string;
+  readonly nowMs: number;
+  readonly skewMs: number;
+}
+
+function validateOidcTimeClaims(claims: Record<string, unknown>, nowMs: number, skewMs: number): void {
+  if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp)) {
+    throw new Error("the OIDC token has no expiration");
+  }
+  if (claims.exp * 1000 <= nowMs - skewMs) {
+    throw new Error("the OIDC token has expired");
+  }
+  if (claims.nbf !== undefined) {
+    if (typeof claims.nbf !== "number" || !Number.isFinite(claims.nbf)) {
+      throw new Error("the OIDC token has an invalid nbf claim");
+    }
+    if (claims.nbf * 1000 > nowMs + skewMs) {
+      throw new Error("the OIDC token is not yet valid");
+    }
+  }
+}
+
+function resolveVerifiedOidcEmail(claims: Record<string, unknown>): string | null {
+  if (claims.email !== undefined && typeof claims.email !== "string") {
+    throw new Error("the OIDC token has an invalid email claim");
+  }
+  if (claims.email_verified !== undefined && typeof claims.email_verified !== "boolean") {
+    throw new Error("the OIDC token has an invalid email_verified claim");
+  }
+  if (typeof claims.email === "string" && claims.email.trim() !== "" && claims.email_verified === true) {
+    return claims.email.trim().toLowerCase();
+  }
+  return null;
+}
+
+function validateOidcClaims(payloadB64: string, context: OidcClaimContext): VerifiedIdentity {
+  const claims = decodeJwtObjectSegment(payloadB64, "payload");
+  if (claims.iss !== context.issuer) {
+    throw new Error("the OIDC token has the wrong issuer");
+  }
+  if (!audienceMatches(claims.aud, context.audience)) {
+    throw new Error("the OIDC token has the wrong audience");
+  }
+  validateOidcTimeClaims(claims, context.nowMs, context.skewMs);
+  if (typeof claims.sub !== "string" || claims.sub.trim() === "") {
+    throw new Error("the OIDC token has no subject");
+  }
+  const email = resolveVerifiedOidcEmail(claims);
+  return { ownerId: claims.sub, email, operator: false };
+}
+
+async function fetchAndParseJwks(
+  jwksUri: string,
+  fetchImpl: typeof fetch,
+  defaultTtlMs: number,
+  now: () => number,
+): Promise<{ jwks: CachedJwks; fetchedAtMs: number }> {
+  const response = await fetchImpl(jwksUri);
+  if (!response.ok) {
+    throw new Error(`failed to fetch JWKS (${response.status})`);
+  }
+  const body = (await response.json()) as { keys?: unknown };
+  if (!body || !Array.isArray(body.keys)) {
+    throw new Error("JWKS response contains no keys array");
+  }
+  const all: CachedJwk[] = [];
+  const byKid = new Map<string, CachedJwk[]>();
+  for (const raw of body.keys) {
+    const entry = parseJwkEntry(raw);
+    if (!entry) continue;
+    all.push(entry);
+    if (entry.kid !== undefined) {
+      const list = byKid.get(entry.kid);
+      if (list) list.push(entry);
+      else byKid.set(entry.kid, [entry]);
+    }
+  }
+  const ttlMs = parseCacheControlMaxAgeMs(response.headers.get("cache-control"), defaultTtlMs);
+  const fetchedAtMs = now();
+  return { jwks: { byKid, all, expiresAtMs: fetchedAtMs + ttlMs }, fetchedAtMs };
 }
 
 export function createJwksOidcIdentityProvider(options: JwksOidcIdentityProviderOptions): IdentityProvider {
@@ -202,43 +327,31 @@ export function createJwksOidcIdentityProvider(options: JwksOidcIdentityProvider
   const now = options.now ?? Date.now;
   const skewMs = Math.max(0, (options.clockSkewSeconds ?? 0) * 1000);
   const defaultTtlMs = Math.max(0, (options.defaultCacheTtlSeconds ?? DEFAULT_JWKS_CACHE_TTL_SECONDS) * 1000);
+  const forcedRefreshCooldownMs = Math.max(
+    0,
+    options.forcedRefreshCooldownMs ?? DEFAULT_JWKS_FORCED_REFRESH_COOLDOWN_MS,
+  );
 
   let cache: CachedJwks | null = null;
+  let lastFetchAtMs: number | null = null;
   let inFlight: Promise<CachedJwks> | null = null;
 
+  async function runJwksFetch(): Promise<CachedJwks> {
+    lastFetchAtMs = now();
+    const { jwks, fetchedAtMs } = await fetchAndParseJwks(jwksUri, fetchImpl, defaultTtlMs, now);
+    cache = jwks;
+    lastFetchAtMs = fetchedAtMs;
+    return jwks;
+  }
+
   async function fetchJwks(): Promise<CachedJwks> {
-    if (inFlight) return inFlight;
-    const request = (async (): Promise<CachedJwks> => {
-      const response = await fetchImpl(jwksUri);
-      if (!response.ok) {
-        throw new Error(`failed to fetch JWKS (${response.status})`);
-      }
-      const body = await response.json() as { keys?: unknown };
-      if (!body || !Array.isArray(body.keys)) {
-        throw new Error("JWKS response contains no keys array");
-      }
-      const all: CachedJwk[] = [];
-      const byKid = new Map<string, CachedJwk[]>();
-      for (const raw of body.keys) {
-        const entry = parseJwkEntry(raw);
-        if (!entry) continue;
-        all.push(entry);
-        if (entry.kid !== undefined) {
-          const list = byKid.get(entry.kid);
-          if (list) list.push(entry);
-          else byKid.set(entry.kid, [entry]);
-        }
-      }
-      const ttlMs = parseCacheControlMaxAgeMs(response.headers.get("cache-control"), defaultTtlMs);
-      const next: CachedJwks = { byKid, all, expiresAtMs: now() + ttlMs };
-      cache = next;
-      return next;
-    })();
+    if (inFlight !== null) return await inFlight;
+    const request = runJwksFetch();
     inFlight = request;
     try {
       return await request;
     } finally {
-      if (inFlight === request) inFlight = null;
+      inFlight = null;
     }
   }
 
@@ -249,39 +362,22 @@ export function createJwksOidcIdentityProvider(options: JwksOidcIdentityProvider
     return { jwks: await fetchJwks(), fromCache: false };
   }
 
-  function matchingKeys(jwks: CachedJwks, alg: SupportedOidcAlg, kid: string | undefined): readonly CachedJwk[] {
-    const pool = kid !== undefined ? (jwks.byKid.get(kid) ?? []) : jwks.all;
-    return pool.filter((entry) => keyMatchesAlg(entry, alg));
+  function canForceRefresh(): boolean {
+    return lastFetchAtMs === null || now() - lastFetchAtMs >= forcedRefreshCooldownMs;
   }
 
   return {
     issuers: [issuer],
     verifyBearer: async (token) => {
-      const [headerB64, payloadB64, signatureB64, ...rest] = token.split(".");
-      if (!headerB64 || !payloadB64 || !signatureB64 || rest.length > 0) {
-        throw new Error("the bearer is not a JWT");
-      }
-      const header = decodeJwtObjectSegment(headerB64, "header");
-      if (header.alg !== "RS256" && header.alg !== "ES256") {
-        throw new Error(`unsupported OIDC signing algorithm: ${String(header.alg)}`);
-      }
-      const alg: SupportedOidcAlg = header.alg;
-      if (header.kid !== undefined && (typeof header.kid !== "string" || header.kid === "")) {
-        throw new Error("the OIDC token has an invalid kid");
-      }
-      const kid = header.kid;
+      const parsed = parseAndValidateJwtEnvelope(token);
+      const initial = await loadJwks(false);
+      let candidates = selectMatchingJwks(initial.jwks, parsed.alg, parsed.kid);
+      let verified = verifySignatureAgainstCandidates(parsed, candidates);
 
-      const signingInput = Buffer.from(`${headerB64}.${payloadB64}`, "utf8");
-      const signature = Buffer.from(signatureB64, "base64url");
-
-      let { jwks, fromCache } = await loadJwks(false);
-      let candidates = matchingKeys(jwks, alg, kid);
-      let verified = candidates.some((entry) => verifyOidcSignature(alg, signingInput, entry.key, signature));
-
-      if (!verified && fromCache && (candidates.length === 0 || kid === undefined)) {
-        ({ jwks } = await loadJwks(true));
-        candidates = matchingKeys(jwks, alg, kid);
-        verified = candidates.some((entry) => verifyOidcSignature(alg, signingInput, entry.key, signature));
+      if (!verified && initial.fromCache && (candidates.length === 0 || parsed.kid === undefined) && canForceRefresh()) {
+        const refreshed = await loadJwks(true);
+        candidates = selectMatchingJwks(refreshed.jwks, parsed.alg, parsed.kid);
+        verified = verifySignatureAgainstCandidates(parsed, candidates);
       }
 
       if (candidates.length === 0) {
@@ -291,43 +387,12 @@ export function createJwksOidcIdentityProvider(options: JwksOidcIdentityProvider
         throw new Error("the OIDC token signature is invalid");
       }
 
-      const claims = decodeJwtObjectSegment(payloadB64, "payload");
-      if (claims.iss !== issuer) {
-        throw new Error("the OIDC token has the wrong issuer");
-      }
-      if (!audienceMatches(claims.aud, audience)) {
-        throw new Error("the OIDC token has the wrong audience");
-      }
-      if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp)) {
-        throw new Error("the OIDC token has no expiration");
-      }
-      const nowMs = now();
-      if (claims.exp * 1000 <= nowMs - skewMs) {
-        throw new Error("the OIDC token has expired");
-      }
-      if (claims.nbf !== undefined) {
-        if (typeof claims.nbf !== "number" || !Number.isFinite(claims.nbf)) {
-          throw new Error("the OIDC token has an invalid nbf claim");
-        }
-        if (claims.nbf * 1000 > nowMs + skewMs) {
-          throw new Error("the OIDC token is not yet valid");
-        }
-      }
-      if (typeof claims.sub !== "string" || claims.sub.trim() === "") {
-        throw new Error("the OIDC token has no subject");
-      }
-      if (claims.email !== undefined && typeof claims.email !== "string") {
-        throw new Error("the OIDC token has an invalid email claim");
-      }
-      if (claims.email_verified !== undefined && typeof claims.email_verified !== "boolean") {
-        throw new Error("the OIDC token has an invalid email_verified claim");
-      }
-      const email =
-        typeof claims.email === "string" && claims.email.trim() !== "" && claims.email_verified === true
-          ? claims.email.trim().toLowerCase()
-          : null;
-
-      return { ownerId: claims.sub, email, operator: false };
+      return validateOidcClaims(parsed.payloadB64, {
+        issuer,
+        audience,
+        nowMs: now(),
+        skewMs,
+      });
     },
   };
 }

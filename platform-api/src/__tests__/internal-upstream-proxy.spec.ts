@@ -3,6 +3,7 @@ import { EventEmitter } from "node:events";
 import type * as http from "node:http";
 import { PassThrough } from "node:stream";
 import express from "express";
+import { rateLimit } from "express-rate-limit";
 import { describe, expect, it, vi } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { dispatch } from "./in-process-http.js";
@@ -106,6 +107,7 @@ function buildApp(opts: {
   nowSeconds?: () => number;
 }) {
   const app = express();
+  app.use(rateLimit({ windowMs: 60_000, limit: 100 }));
   app.use((req, _res, next) => {
     stripInboundVerifiedTenantHeaders(req);
     next();
