@@ -219,16 +219,31 @@ Its `pin_roll_*` schemas are dropped afterwards.
 
 Update the Current overlay assessment below in the same Octogee PR. This README
 is deliberately a gateway build input, including for artifact-only recuts.
+When qualifying on Linux Cloud Build, skip a redundant local macOS
+`pnpm build package` (keep focused local tests, generators and typechecks) and
+run PostgreSQL 16 qualification in parallel with the Linux package build so
+routine-catalog qualification and conformance overlap with packaging.
+Regenerate the hosted UI islands directly from the clean overlay source via
+`app/openclaw-islands/build.mjs` without a separate Control UI build.
+
 Run focused artifact and base-image tests. Build Shared and Builder from the
 final Octogee PR head using the image plan from `scripts/ci/cloud-build.mjs`
-and the generation-pinned packages. Check each complete image against its
-real config writer, the strict isolated Doctor comparison, installed plugins
-and native hooks, and the Memory and Skills workers. Record the published
-image digests in the PR and verify them directly in the registry.
+and the generation-pinned packages. Pass `--base-tag` and `--isolated-base-tag`
+matching `openclawBaseKey` and `isolatedBaseRecipe` so that after Shared and
+Builder qualification passes, Cloud Build publishes the immutable
+content-addressed `octogee-gateway-base` and `octogee-gateway-builder-base`
+images alongside `octogee-gateway` and `octogee-gateway-builder`, allowing
+downstream `Build main` to reuse both multi-GB base images directly. Check each
+complete image against its real config writer, the strict isolated Doctor
+comparison, installed plugins and native hooks, and the Memory and Skills
+workers. Record the published image digests in the PR and verify them directly
+in the registry.
 
 Merge after final-head CI and both image qualifications pass. Verify the
-merge commit on main and track its Build main run separately. Environment
-selection and rollout are a separate operator step.
+merge commit on main and track its Checks, Build main and Kind smoke runs
+separately before opening the downstream `octogee` pin PR so downstream checks
+reuse `octogee-cloud` Checks results. Environment selection and rollout are a
+separate operator step.
 
 ## Current Gateway overlay
 
@@ -288,6 +303,96 @@ kubectl -n <namespace> exec <pod> -c gateway -- sh -c \
 Record what the path held, then replace the pod. Remove each diagnostic once
 the selected base names the path, or logs the stack and cause of a reload
 failure, natively.
+
+### November 28 afternoon main refresh
+
+The operator selected OpenClaw main
+`c384d2919a1db156735e97303f6350ad36b1d65d` (137 commits ahead of morning
+selection `d0cd34f366`) for independent qualification. The
+[exact-tip push run](https://github.com/openclaw/openclaw/actions/runs/46202389066)
+passed `security-fast` and skipped the other 40 jobs, including preflight, core
+and extension lint and typechecks, PostgreSQL conformance, and the UI and
+platform lanes. The [latest successful scheduled full run](https://github.com/openclaw/openclaw/actions/runs/43129347832)
+remains the November 12 UTC run on `cda0b61ac4d23fb0a5fa5530e37f9e74ce3face5`
+(151 passed, 11 skipped). The nearest completed scheduled run
+([46196621308](https://github.com/openclaw/openclaw/actions/runs/46196621308)
+on `1bf58762d92ee7ad54bd7f90e3b98108bb54fefa`) had 151 passes, 10 skips,
+1 cancelled job, and 6 failures (`checks-ui-e2e-real-gateway (1/2)`,
+`checks-ui-e2e (6/10)`, `ios-build (tests)`, `check-dependencies`,
+`checks-node-compact-large-39`, and `openclaw/ci-gate`). Octogee qualifies the
+frozen tip independently.
+
+The signed overlay is `9b8821279d95245dbe957dbef3ecd4bb66696b0c` on
+`ceckert/openclaw:codex/gateway-refresh-20261128-pm`. Comparing with
+`d0cd34f366..5850b4f4b5` via `git range-diff` preserves every retained commit
+including the Mattermost display-name session title commit and both
+[retained diagnostics](#retained-failure-diagnostics), with only generated
+files (`packages/gateway-protocol/src/compiled/protocol.generated/predicates.js`
+and `docs/reference/database-schemas/worker-access-inventory.md`) regenerated
+with their native generators. Upstream `#191920` (`presenceUserLabel`) uses
+`"Person"` as the unnamed participant fallback rather than exposing raw opaque
+IDs, so `ui/src/pages/chat/chat-pane-participants.test.ts` now asserts `"Person"`
+before history hydration while still asserting `"Ada"` after hydration. All
+necessary authorization, membership, strict-stop, retired-agent cleanup custody,
+Doctor planning, cron migration/rebind, and recovery boundaries remain intact.
+None of the open upstream PRs
+([#167431](https://github.com/openclaw/openclaw/pull/167431),
+[#178755](https://github.com/openclaw/openclaw/pull/178755),
+[#186891](https://github.com/openclaw/openclaw/pull/186891),
+[#186893](https://github.com/openclaw/openclaw/pull/186893),
+[#189418](https://github.com/openclaw/openclaw/pull/189418),
+[#193636](https://github.com/openclaw/openclaw/pull/193636),
+[#196215](https://github.com/openclaw/openclaw/pull/196215)) merged into this
+base.
+
+#### Checks and qualification
+
+- **Focused local checks:** `pnpm install --frozen-lockfile` (pinned pnpm
+  `12.15.0` on Node `24.22.2`), `pnpm tsgo:prod`, `pnpm tsgo:scripts`,
+  `pnpm config:channels:check`, `pnpm gateway:validators:check`,
+  `pnpm config:docs:check`, `pnpm db:worker-inventory:check`, and
+  `pnpm check --stage policy` passed. Across 22 focused test suites covering
+  SQLite worker identity and config reload diagnostics, retired-agent custody,
+  roster restore, config readiness, Doctor planning, cron migration and
+  inference binding, session sharing, Mattermost, and participant label
+  hydration, 304/304 tests passed (`reports unavailable publication and
+  saved-only mutations` failed once under concurrent full-tree lint CPU load
+  and passed in isolation in 5.36s).
+- **Lint:** `pnpm check --stage lint` passed `oxlint:scripts` and
+  `oxlint:scripts:resource-safety` and failed in `oxlint:extensions` on
+  inherited upstream Solid diagnostics. Direct `oxlint` on all 446
+  overlay-modified files reported 0 warnings and only 1 inherited `max-lines`
+  error on `run-attempt-dispatch.ts` (708 lines vs 709 on unmodified upstream).
+- **Linux package and installer build:** The
+  [full Linux package build and installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/5819bfd1-a6ab-4cc3-82db-6c5e4925a6cb)
+  passed (`build-and-pack`, `checkpoint-verified-archive-outputs`,
+  `verify-installed-pair`, and `linux-full-plugin-installer` on
+  `gateway/Dockerfile.base`). Production and script typechecks, generated-output
+  checks, policy stage, focused retired-custody/roster/delete tests,
+  `pnpm build package`, clean-source checks, matching `dist/build-info.json`,
+  sequential root + Mattermost packing, `scripts/check-openclaw-package-tarball.mjs`,
+  all 25 patched npm distribution controls, installed pair matching, bundled
+  trust, Codex/Parallel source matches, three Codex native hooks, and Browser
+  resource projection all passed.
+- **PostgreSQL 16 + pgvector 0.8.7 qualification (parallelized):** The
+  [PostgreSQL qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/54636daf-e6e6-404c-babe-2290802dffb2)
+  ran in parallel with packaging and passed routine-catalog regeneration (only
+  `sourceSha` changed across all 11 routines), 24 native conformance tests, and
+  the installed pin-roll from `e9c9cd30` using the restricted gateway role.
+- **Hosted UI islands:** Regenerated locally from `9b8821279d95245dbe957dbef3ecd4bb66696b0c`
+  in 2.56s via `octogee/app/openclaw-islands/build.mjs` (passing `app`
+  `tsc --noEmit`, 11/11 contract/coexistence/workbench specs, and 24/24
+  runtime/license specs).
+
+The [GitHub prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-9b8821279d95-20261128)
+uses the published write-once object names. Readback verified each complete
+SHA-256 at its exact GCS generation, and the mirror assets match the exact same
+hashes.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-24c25d19.tgz` | `1795913691856303` | `24c25d19de45e9e036b80f6009c9b64034b735efe16ddbc2d279d57988b3947b` |
+| `openclaw-mattermost-f81f4c75.tgz` | `1795803393276976` | `f81f4c75faff59db3ae1ed2dd76bdfa19d768af1248e6ffa2cd089edecc045fc` |
 
 ### November 28 main refresh
 
