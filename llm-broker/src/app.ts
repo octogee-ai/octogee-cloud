@@ -1050,19 +1050,19 @@ async function effectiveHouseModel(args: {
   resolveHouseModel: LlmBrokerAppDeps["resolveHouseModel"];
   requireHouseModelProvider?: boolean | undefined;
   onError: (err: unknown) => void;
-}): Promise<string | null> {
+}): Promise<string | GateDecisionDenied> {
   const houseModel = args.houseModels[args.provider];
-  if (!args.gate.degrade || !args.gate.houseModelDial) {
-    return houseModel;
-  }
+  if (!args.gate.degrade || !args.gate.houseModelDial) return houseModel;
+  let dial: ResolvedHouseModel | null | undefined;
   try {
-    const dial = await args.resolveHouseModel?.();
-    if (dial?.provider === args.provider) return dial.upstreamModelId;
-    return args.requireHouseModelProvider ? null : houseModel;
+    dial = await args.resolveHouseModel?.();
   } catch (err) {
     args.onError(err);
-    return args.requireHouseModelProvider ? null : houseModel;
   }
+  if (dial?.provider === args.provider) return dial.upstreamModelId;
+  if (!args.requireHouseModelProvider) return houseModel;
+  if (!dial) return { allowed: false, status: 503, error: "Allowance model temporarily unavailable" };
+  return { allowed: false, status: 402, error: "Use the configured allowance model for this request" };
 }
 
 async function logAndForwardAllowed(args: {
@@ -1098,8 +1098,8 @@ async function logAndForwardAllowed(args: {
     requireHouseModelProvider: args.requireHouseModelProvider,
     onError: args.onMeteringError,
   });
-  if (houseModel === null) {
-    sendGateDenied(args.res, { allowed: false, status: 402, error: "Use the configured allowance model for this request" }, args.logGate);
+  if (typeof houseModel !== "string") {
+    sendGateDenied(args.res, houseModel, args.logGate);
     return;
   }
   if (args.req.method.toUpperCase() === "POST") {

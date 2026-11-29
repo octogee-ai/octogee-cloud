@@ -103,7 +103,7 @@ describe("model broker with no product rails", () => {
     });
   });
 
-  it("refuses a house-only call on another provider when the rail requires its configured model", async () => {
+  it.each(["provider mismatch", "resolver failure"] as const)("enforces the configured allowance on %s", async (scenario) => {
     const store = new InMemoryModelBrokerTokenStore();
     const operator = operatorRailRegistry().rail("operator");
     const fetchImpl = vi.fn();
@@ -117,10 +117,13 @@ describe("model broker with no product rails", () => {
       }),
       providerKeys: { anthropic: "test-key" },
       requireHouseModelProvider: true,
-      resolveHouseModel: async () => ({ ref: "platform-openrouter/example", provider: "openrouter", upstreamModelId: "example" }),
+      resolveHouseModel: async () => {
+        if (scenario === "resolver failure") throw new Error("unavailable");
+        return { ref: "platform-openrouter/example", provider: "openrouter", upstreamModelId: "example" };
+      },
     });
     const issued = await store.issueToken({ gatewayId: "jack", ownerUid: "uid-jack", provider: "anthropic", secretName: "test" });
-    await request(app).post("/v1/messages").set("x-api-key", issued.token).send({ model: "claude-sonnet-4-6", messages: [] }).expect(402);
+    await request(app).post("/v1/messages").set("x-api-key", issued.token).send({ model: "claude-sonnet-4-6", messages: [] }).expect(scenario === "provider mismatch" ? 402 : 503);
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
