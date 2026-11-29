@@ -21,7 +21,7 @@ const channelId = "c".repeat(26);
 const threadRootPostId = "t".repeat(26);
 const expectedAgentId = "octogee-alice-coach";
 const sessionKey = "agent:" + expectedAgentId + ":mattermost:direct:" + "u".repeat(26) + ":thread:" + threadRootPostId;
-const scope = { ownerUid: "alice", gatewayId, channelId, threadRootPostId, expectedAgentId, sessionKey };
+const scope = { ownerUid: "alice", gatewayId, channelId, threadRootPostId, expectedAgentId, sessionKey, lockedModel: null };
 const path = "/api/g/" + gatewayId + "/chat-model?channelId=" + channelId + "&threadRootPostId=" + threadRootPostId;
 const testRateLimit = rateLimit({ windowMs: 60_000, limit: 100 });
 const app = express();
@@ -51,7 +51,7 @@ it("reads only the configured catalog and model of the server-resolved conversat
   });
   expect(native.brokerFetch).toHaveBeenCalledExactlyOnceWith(
     "http://octogee-api:3001/internal/openclaw/activity/conversation-access",
-    expect.objectContaining({ method: "POST", body: JSON.stringify({ gatewayId, uid: "alice", channelId, threadRootPostId }) }),
+    expect.objectContaining({ method: "POST", body: JSON.stringify({ gatewayId, uid: "alice", channelId, threadRootPostId, includeModelAccess: true }) }),
     expect.objectContaining({ requireProjectedToken: true }),
   );
   expect(native.call.mock.calls).toEqual([
@@ -60,6 +60,31 @@ it("reads only the configured catalog and model of the server-resolved conversat
   ]);
   expect(native.dispose).toHaveBeenCalledOnce();
   expect(native.close).toHaveBeenCalledOnce();
+});
+
+it("blocks locked-allowance picker writes before opening the gateway", async () => {
+  native.brokerFetch.mockResolvedValue(Response.json({ ...scope, lockedModel: { ref: "platform-house/house-1.0", label: "House Model" } }));
+  await request(app).post(path).send({ model: "openai/gpt-a" }).expect(402);
+  expect(native.open).not.toHaveBeenCalled();
+});
+
+it("moves an existing paid session to the locked model without resetting its history", async () => {
+  const ref = "platform-house/house-1.0";
+  native.brokerFetch.mockResolvedValue(Response.json({ ...scope, lockedModel: { ref, label: "House Model" } }));
+  native.call.mockResolvedValueOnce({ ok: true, result: { session: { modelProvider: "openai", model: "gpt-a", modelOverrideSource: "user" } } })
+    .mockResolvedValueOnce({ ok: true, result: {} })
+    .mockResolvedValueOnce({ ok: true, result: { session: { modelProvider: "platform-house", model: "house-1.0" } } });
+  const result = await request(app).get(path).expect(200);
+  expect(result.body).toMatchObject({ model: ref, locked: true, freeAllowance: true, options: [{ value: ref, label: "House Model" }] });
+  expect(native.call.mock.calls.map(([method]) => method)).toEqual(["sessions.describe", "sessions.patch", "sessions.describe"]);
+  expect(native.call).toHaveBeenNthCalledWith(2, "sessions.patch", { key: sessionKey, agentId: expectedAgentId, model: ref });
+});
+
+it("returns 503 when conversation access omits lockedModel allowance", async () => {
+  const { lockedModel: _omitted, ...missingAllowance } = scope;
+  native.brokerFetch.mockResolvedValue(Response.json(missingAllowance));
+  await request(app).get(path).expect(503);
+  expect(native.open).not.toHaveBeenCalled();
 });
 
 it("targets the authorized session and projects the Gateway's reset receipt", async () => {

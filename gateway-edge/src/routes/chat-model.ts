@@ -78,6 +78,11 @@ function projectModelChoice(choice: NativeModelChoice) {
   }];
 }
 
+type LockedModelAllowance = {
+  ref: string;
+  label: string;
+};
+
 async function readChatModels(rpc: UpstreamRpcClient, session: SessionTarget) {
   const [catalog, current] = await Promise.all([
     rpc.call<{ models: NativeModelChoice[] }>("models.list", {
@@ -87,6 +92,30 @@ async function readChatModels(rpc: UpstreamRpcClient, session: SessionTarget) {
   ]);
   if (!catalog.ok) throw new Error(catalog.reason);
   return { ...current, agentId: session.agentId, options: catalog.result.models.flatMap(projectModelChoice) };
+}
+
+async function readFreeChatModel(
+  rpc: UpstreamRpcClient,
+  session: SessionTarget,
+  allowance: LockedModelAllowance,
+) {
+  let current = await describeSession(rpc, session);
+  if (current.model && current.model !== allowance.ref) {
+    const update = await rpc.call("sessions.patch", { ...session, model: allowance.ref });
+    if (!update.ok) throw new Error(update.reason);
+    current = await describeSession(rpc, session);
+    if (current.model !== allowance.ref) {
+      throw new Error("Free session model update was not applied");
+    }
+  }
+  return {
+    ...current,
+    agentId: session.agentId,
+    model: allowance.ref,
+    locked: true,
+    freeAllowance: true,
+    options: [{ value: allowance.ref, label: allowance.label }],
+  };
 }
 
 async function writeChatModel(rpc: UpstreamRpcClient, session: SessionTarget, patch: SessionSettingsPatch, res: Response) {
@@ -126,6 +155,23 @@ function readSettingsPatch(body: unknown): SessionSettingsPatch | null {
   return Object.keys(patch).length ? patch : null;
 }
 
+function parseLockedModel(value: unknown): LockedModelAllowance | null {
+  if (value === null) return null;
+  if (
+    !value ||
+    typeof value !== "object" ||
+    !isValidModelRef((value as { ref?: unknown }).ref) ||
+    typeof (value as { label?: unknown }).label !== "string" ||
+    !(value as { label: string }).label
+  ) {
+    throw new Error("Conversation model allowance unavailable");
+  }
+  return {
+    ref: (value as { ref: string }).ref,
+    label: (value as { label: string }).label,
+  };
+}
+
 async function lookupConversation(gatewayId: string, uid: string, channelId: string, threadRootPostId?: string) {
   const brokerUrl = process.env.OPENCLAW_RUNTIME_BROKER_URL;
   if (!brokerUrl) throw new Error("OpenClaw runtime broker unavailable");
@@ -133,15 +179,16 @@ async function lookupConversation(gatewayId: string, uid: string, channelId: str
   const response = await internalFetch(`${base}/internal/openclaw/activity/conversation-access`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ gatewayId, uid, channelId, threadRootPostId }),
+    body: JSON.stringify({ gatewayId, uid, channelId, threadRootPostId, includeModelAccess: true }),
     redirect: "error",
   }, { requireProjectedToken: true, timeoutMs: 5000 });
   if (response.status === 403 || response.status === 404) return null;
   if (!response.ok) throw new Error(`OpenClaw conversation authorization returned ${response.status}`);
-  const scope = await response.json() as ActivityConversation;
+  const scope = await response.json() as ActivityConversation & { lockedModel?: unknown };
   if (scope.ownerUid !== uid || scope.gatewayId !== gatewayId || scope.channelId !== channelId ||
     scope.threadRootPostId !== threadRootPostId) return null;
-  return { key: scope.sessionKey, agentId: scope.expectedAgentId };
+  const lockedModel = parseLockedModel(scope.lockedModel);
+  return { session: { key: scope.sessionKey, agentId: scope.expectedAgentId }, lockedModel };
 }
 
 function readModelRequest(req: Request, res: Response) {
@@ -169,18 +216,24 @@ export async function chatModel(req: Request, res: Response): Promise<void> {
   if (!input) return;
   const { gatewayId, channelId, threadRootPostId, patch } = input;
   try {
-    const session = await lookupConversation(gatewayId, req.uid!, channelId, threadRootPostId);
-    if (!session) {
+    const access = await lookupConversation(gatewayId, req.uid!, channelId, threadRootPostId);
+    if (!access) {
       res.status(403).json({ error: "Model selection is unavailable for this conversation." });
+      return;
+    }
+    const { session, lockedModel } = access;
+    res.set("Cache-Control", "no-store");
+    if (lockedModel && patch) {
+      res.status(402).json({ error: "Model selection is locked on the Free allowance." });
       return;
     }
     const ws = await openAuthenticatedUpstream({
       gatewayId, url: process.env.OPENCLAW_GATEWAY_URL ?? "http://127.0.0.1:18789", timeoutMs: 5000,
     });
     const rpc = attachUpstreamRpcClient(ws);
-    res.set("Cache-Control", "no-store");
     try {
       if (patch) await writeChatModel(rpc, session, patch, res);
+      else if (lockedModel) res.json(await readFreeChatModel(rpc, session, lockedModel));
       else res.json(await readChatModels(rpc, session));
     } finally {
       rpc.dispose();
