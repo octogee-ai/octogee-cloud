@@ -80,6 +80,26 @@ it("moves an existing paid session to the locked model without resetting its his
   expect(native.call).toHaveBeenNthCalledWith(2, "sessions.patch", { key: sessionKey, agentId: expectedAgentId, model: ref });
 });
 
+it("pins an existing session with no model override to the locked model", async () => {
+  const ref = "platform-house/house-1.0";
+  native.brokerFetch.mockResolvedValue(Response.json({ ...scope, lockedModel: { ref, label: "House Model" } }));
+  native.call.mockResolvedValueOnce({ ok: true, result: { session: {} } })
+    .mockResolvedValueOnce({ ok: true, result: {} })
+    .mockResolvedValueOnce({ ok: true, result: { session: { modelProvider: "platform-house", model: "house-1.0" } } });
+  const result = await request(app).get(path).expect(200);
+  expect(result.body).toMatchObject({ model: ref, locked: true, freeAllowance: true });
+  expect(native.call.mock.calls.map(([method]) => method)).toEqual(["sessions.describe", "sessions.patch", "sessions.describe"]);
+});
+
+it("skips patching when no conversation session exists yet on a locked allowance", async () => {
+  const ref = "platform-house/house-1.0";
+  native.brokerFetch.mockResolvedValue(Response.json({ ...scope, lockedModel: { ref, label: "House Model" } }));
+  native.call.mockResolvedValueOnce({ ok: true, result: { session: null } });
+  const result = await request(app).get(path).expect(200);
+  expect(result.body).toMatchObject({ model: ref, locked: true, freeAllowance: true, options: [{ value: ref, label: "House Model" }] });
+  expect(native.call.mock.calls.map(([method]) => method)).toEqual(["sessions.describe"]);
+});
+
 it("returns 503 when conversation access omits lockedModel allowance", async () => {
   const { lockedModel: _omitted, ...missingAllowance } = scope;
   native.brokerFetch.mockResolvedValue(Response.json(missingAllowance));

@@ -54,10 +54,14 @@ function currentModel(session: NativeSessionModel | null) {
   };
 }
 
-async function describeSession(rpc: UpstreamRpcClient, session: SessionTarget) {
+async function describeSessionRecord(rpc: UpstreamRpcClient, session: SessionTarget) {
   const response = await rpc.call<{ session: NativeSessionModel | null }>("sessions.describe", session);
   if (!response.ok) throw new Error(response.reason);
-  return currentModel(response.result.session);
+  return { hasSession: response.result.session !== null, state: currentModel(response.result.session) };
+}
+
+async function describeSession(rpc: UpstreamRpcClient, session: SessionTarget) {
+  return (await describeSessionRecord(rpc, session)).state;
 }
 
 function projectModelChoice(choice: NativeModelChoice) {
@@ -99,8 +103,9 @@ async function readFreeChatModel(
   session: SessionTarget,
   allowance: LockedModelAllowance,
 ) {
-  let current = await describeSession(rpc, session);
-  if (current.model && current.model !== allowance.ref) {
+  const initial = await describeSessionRecord(rpc, session);
+  let current = initial.state;
+  if (initial.hasSession && current.model !== allowance.ref) {
     const update = await rpc.call("sessions.patch", { ...session, model: allowance.ref });
     if (!update.ok) throw new Error(update.reason);
     current = await describeSession(rpc, session);
