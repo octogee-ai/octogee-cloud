@@ -90,12 +90,16 @@ describe("gateway bake plan", () => {
     }
   });
 
-  it("imports and exports an independent registry cache for every built target", () => {
+  it("imports and exports registry buildcache for shared targets while skipping cache export on multi-GB isolated targets", () => {
     const { target } = plan({ base: true, isolatedBase: true, images });
-    for (const name of ["octogee-gateway-base", "octogee-gateway-builder-base", "octogee-gateway-system", ...images]) {
+    for (const name of ["octogee-gateway-base", "octogee-gateway-system", "gateway-edge", "octogee-gateway"]) {
       expect(target[name]["cache-from"]).toEqual([`type=registry,ref=${repository}/cache/${name}:buildcache`]);
       expect(target[name]["cache-to"]).toEqual([`type=registry,ref=${repository}/cache/${name}:buildcache,mode=max`]);
     }
+    expect(target["octogee-gateway-builder-base"]["cache-from"]).toBeUndefined();
+    expect(target["octogee-gateway-builder-base"]["cache-to"]).toBeUndefined();
+    expect(target["octogee-gateway-builder"]["cache-from"]).toEqual([`type=registry,ref=${repository}/cache/octogee-gateway:buildcache`]);
+    expect(target["octogee-gateway-builder"]["cache-to"]).toBeUndefined();
   });
 
   it("pushes every target for linux/amd64 without attestations", () => {
