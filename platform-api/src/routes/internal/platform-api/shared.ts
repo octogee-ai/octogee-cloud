@@ -63,6 +63,16 @@ export interface PlatformStateApiDeps {
     ref: string;
     format: "tar.gz" | "zip";
   }) => Promise<{ status: number; contentType: string; body: Buffer } | null>;
+  readonly writeGiteaFile?: (input: {
+    sudoUser: string;
+    org: string;
+    repo: string;
+    path: string;
+    content: string;
+    message: string;
+    branch?: string;
+    sha?: string;
+  }) => Promise<{ path: string; sha: string | null }>;
   readonly gitHost?: typeof gitHost;
   readonly createProjectForActor?: typeof createProjectForActor;
   readonly provisionProjectAgent?: typeof provisionProjectAgent;
