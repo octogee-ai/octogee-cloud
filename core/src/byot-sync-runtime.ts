@@ -11,6 +11,7 @@ import {
   deriveDesiredByotState,
   HOUSE_MODEL_DEFAULT_AGENT_TOOLS,
   isPlatformProviderRef,
+  houseModelRefFrom,
   platformDefaultAgentModelInputForUser,
   platformProjectAgentModelForUser,
   ISOLATED_CODEX_APP_SERVER,
@@ -2115,7 +2116,7 @@ function userByotGate(
 }
 
 function safeUserModelRef(userData: SyncByotUserData, houseOnly: boolean): string {
-  if (houseOnly) return DEFAULT_HOUSE_MODEL_REF;
+  if (houseOnly) return houseModelRefFrom(userData.freeTierModelRef);
   return parseUserAgentModelDefault(userData.builderAgentDefault)?.primary ??
     DEFAULT_HOUSE_MODEL_REF;
 }
@@ -2143,6 +2144,13 @@ async function applyUserAgentModelOverrides(
     logFn: (message: string) => void;
   },
 ): Promise<void> {
+  if (opts.houseOnly && userData.provisioning?.openclaw?.status === "complete") {
+    await actions.applyAgentModelOverrides(slug, undefined, {
+      houseOnly: false,
+      projectAgentDefault: { primary: houseModelRefFrom(userData.freeTierModelRef), fallbacks: [] },
+    });
+    return;
+  }
   const projectAgentDefault = userData.provisioning?.openclaw?.status === "complete"
     ? platformProjectAgentModelForUser(slug, userData)
     : null;
@@ -2178,7 +2186,7 @@ export async function syncByotForUser(
   const logFn = deps?.logFn ?? log;
   const userGate = userByotGate(user, shared, desired, userData, logFn);
   const effectiveDesired = userGate.desired;
-  const houseOnly = userEntitlements().policy(userData.planInputs).modelAccess === "house_only";
+  const houseOnly = userEntitlements().policy(userData.planInputs).modelAccess === "house_only" && !effectiveDesired.enabled;
   const oauthPurge = await purgeUserOauthIfRequired(
     user,
     slug,
@@ -2242,7 +2250,7 @@ function platformDefaultSelection(
   userData: SyncByotUserData,
   houseOnly: boolean,
 ): AgentModelSelections[string] {
-  if (houseOnly) return { primary: DEFAULT_HOUSE_MODEL_REF, fallbacks: [] };
+  if (houseOnly) return { primary: houseModelRefFrom(userData.freeTierModelRef), fallbacks: [] };
   return parseUserAgentModelDefault(userData.builderAgentDefault) ?? {
     primary: DEFAULT_HOUSE_MODEL_REF,
     fallbacks: [],

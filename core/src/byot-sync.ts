@@ -50,6 +50,7 @@ export interface HouseModelDefaultAgentModelInput {
   slug: string;
   model: string;
   source: "house-model";
+  inheritTools?: true;
 }
 
 // The BYOK agent input plus the operator's house model dial ref — the fallback
@@ -185,7 +186,7 @@ export const ISOLATED_CODEX_APP_SERVER: CodexAppServerPatch = {
 // agent credential-less, and house-only plans pin the agent here so config,
 // status, and broker routing agree. Refs are revalidated against the catalog
 // at this trust boundary.
-function houseModelRefFrom(ref: unknown): string {
+export function houseModelRefFrom(ref: unknown): string {
   return typeof ref === "string" && catalogEntryForModelRef(ref)
     ? ref
     : DEFAULT_HOUSE_MODEL_REF;
@@ -228,7 +229,7 @@ export function byosDefaultAgentConfigPatch(
           {
             id: agentIdForSlug(input.slug),
             model: { primary: input.model, fallbacks: [] },
-            tools: HOUSE_MODEL_DEFAULT_AGENT_TOOLS,
+            ...(input.inheritTools ? {} : { tools: HOUSE_MODEL_DEFAULT_AGENT_TOOLS }),
           },
         ],
       },
@@ -451,7 +452,7 @@ function houseModelDefaultAgentModelInput(
 ): HouseModelDefaultAgentModelInput | null {
   const policy = userEntitlements().policy(userData.planInputs);
   return policy.modelAccess === "house_only"
-    ? { slug, model: houseModelRefFrom(userData.freeTierModelRef), source: "house-model" }
+    ? { slug, model: houseModelRefFrom(userData.freeTierModelRef), source: "house-model", ...(policy.toolAccess ? { inheritTools: true } : {}) }
     : null;
 }
 

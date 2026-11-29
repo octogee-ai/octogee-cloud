@@ -1036,6 +1036,14 @@ describe("tier-derived agent tools — house_only trims the model-visible tool s
     expect(patch?.agents.list[0].tools).toEqual(HOUSE_MODEL_DEFAULT_AGENT_TOOLS);
   });
 
+  it("retains gateway tools when a tool-enabled account uses the house model", () => {
+    const patch = byosDefaultAgentConfigPatch({
+      slug: "tester-70", model: "platform-meta/muse-ember-1.0", source: "house-model", inheritTools: true,
+    });
+    expect(patch?.agents.list[0].model).toEqual({ primary: "platform-meta/muse-ember-1.0", fallbacks: [] });
+    expect(patch?.agents.list[0]).not.toHaveProperty("tools");
+  });
+
   it("catalog-access (BYOK) entry carries NO tools override — inherits the gateway default", () => {
     const patch = byosDefaultAgentConfigPatch({ slug: "tester-70", provider: "openai" });
     expect(patch?.agents.list[0]).not.toHaveProperty("tools");

@@ -1,3 +1,6 @@
+import { userEntitlements } from '@octogee/shared/types/user-entitlements';
+import { userAccountFromData, noUserAccounts } from '@octogee/core/user-account';
+import { installUserAccounts } from '@octogee/core/identity/user-accounts';
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import request from 'supertest';
@@ -45,6 +48,7 @@ function harness(
     ticketWrites,
     post: () => request(app).post('/internal/openclaw/ws/redeem').send({ ticketId: 'ticket', purpose: 'openclaw-ws' }),
     access: () => request(app).post(conversationAccessPath).send({ uid: 'member', channelId: scope.channelId, threadRootPostId }),
+    modelAccess: (uid: string) => request(app).post(conversationAccessPath).send({ uid, channelId: scope.channelId, includeModelAccess: true }),
     runControl: (actor: { senderId?: string; uid?: string; gatewayId?: string }) => request(app).post(runControlPath).send({ ...actor, channelId: scope.channelId }),
   };
 }
@@ -74,6 +78,25 @@ describe('channel-scoped native Activity authority', () => {
     authorize.mockResolvedValueOnce(null); expect((await h.access()).status).toBe(403);
     const platform = harness({}, gatewayId, { kind: 'platform', actor: 'cron' });
     expect((await platform.access()).status).toBe(403);
+  });
+  it('discloses the model lock only to the owner and lifts it for catalog access', async () => {
+    const h = harness();
+    const policy = userEntitlements();
+    const defaults = policy.policy({});
+    const get = vi.fn(async (uid: string) => userAccountFromData(uid, {}));
+    installUserAccounts({ ...noUserAccounts, get });
+    const resolve = vi.spyOn(policy, 'policy');
+    try {
+      await h.modelAccess('member').expect(403);
+      expect(get).not.toHaveBeenCalled();
+      resolve.mockReturnValue({ ...defaults, modelAccess: 'house_only' });
+      expect((await h.modelAccess('owner').expect(200)).body.lockedModel).toEqual({ ref: expect.any(String), label: expect.any(String) });
+      resolve.mockReturnValue({ ...defaults, modelAccess: 'catalog' });
+      expect((await h.modelAccess('owner').expect(200)).body.lockedModel).toBeNull();
+    } finally {
+      resolve.mockRestore();
+      installUserAccounts(noUserAccounts);
+    }
   });
   it('binds run controls to the calling gateway and the verified Mattermost identity', async () => {
     const h = harness();

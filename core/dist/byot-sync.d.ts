@@ -6,6 +6,7 @@ export interface HouseModelDefaultAgentModelInput {
     slug: string;
     model: string;
     source: "house-model";
+    inheritTools?: true;
 }
 export type ByotDefaultAgentModelInput = ByotInput & {
     houseModelRef?: string;
@@ -43,6 +44,7 @@ export interface DefaultAgentModelPatch {
 }
 export declare const STANDARD_CODEX_APP_SERVER: CodexAppServerPatch;
 export declare const ISOLATED_CODEX_APP_SERVER: CodexAppServerPatch;
+export declare function houseModelRefFrom(ref: unknown): string;
 export declare function isPlatformProviderRef(ref: string): boolean;
 export declare function byosDefaultAgentConfigPatch(input: DefaultAgentModelInput | null): DefaultAgentModelPatch | null;
 export declare function convergedDefaultAgentToolsValue(existing: unknown, tools: HouseModelDefaultAgentToolsBlock | null): Record<string, unknown> | undefined;
