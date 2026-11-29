@@ -70,6 +70,7 @@ export function createPlatformLlmBrokerApp(sources: PlatformLlmBrokerSources): e
       openai: env.LLM_BROKER_OPENAI_HOUSE_MODEL,
       vertex: env.LLM_BROKER_VERTEX_HOUSE_MODEL,
     },
+    requireHouseModelProvider: true,
     resolveHouseModel: createCachedHouseModelResolver({
       platformConfig: state.config.platform,
       onError: (err) => logger.error("llm-broker house model dial resolution failed", { err }),
