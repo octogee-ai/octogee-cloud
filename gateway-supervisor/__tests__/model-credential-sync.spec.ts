@@ -109,6 +109,7 @@ describe("syncModelCredentialsForUser", () => {
     const applyModelCredentialState = vi.fn(() => true);
     const restoreOauthStoreForSlug = vi.fn(async () => ({ restored: true, present: true }));
     const applyDefaultAgentModelPatch = vi.fn(async () => true);
+    const applyAgentModelOverrides = vi.fn(async () => true);
     const triggerSecretsReload = vi.fn(async () => {});
     const purgeUserOauthRuntime = vi.fn(async () => ({ changed: true, resetCount: 0 }));
     const requestGatewayRestart = vi.fn(async () => true);
@@ -116,6 +117,7 @@ describe("syncModelCredentialsForUser", () => {
     await syncModelCredentialsForUser(
       {
         ...COMPLETE_USER,
+        freeTierModelRef: "platform-meta/muse-ember-1.0",
         systemConfig: {
           modelCredential: {
             active: true,
@@ -130,6 +132,7 @@ describe("syncModelCredentialsForUser", () => {
         applyModelCredentialState,
         restoreOauthStoreForSlug,
         applyDefaultAgentModelPatch,
+        applyAgentModelOverrides,
         triggerSecretsReload,
         purgeUserOauthRuntime,
         requestGatewayRestart,
@@ -144,14 +147,17 @@ describe("syncModelCredentialsForUser", () => {
     );
     expect(purgeUserOauthRuntime).toHaveBeenCalledWith(
       "tester-70",
-      "platform-openai/gpt-6-luna",
+      "platform-meta/muse-ember-1.0",
       { forceSafeAll: true },
     );
     expect(restoreOauthStoreForSlug).not.toHaveBeenCalled();
     expect(applyDefaultAgentModelPatch).toHaveBeenCalledWith({
       slug: "tester-70",
       source: "house-model",
-      model: "platform-openai/gpt-6-luna",
+      model: "platform-meta/muse-ember-1.0",
+    });
+    expect(applyAgentModelOverrides).toHaveBeenCalledWith("tester-70", undefined, {
+      houseOnly: false, projectAgentDefault: { primary: "platform-meta/muse-ember-1.0", fallbacks: [] },
     });
     expect(requestGatewayRestart).not.toHaveBeenCalled();
     expect(triggerSecretsReload).toHaveBeenCalledTimes(1);
