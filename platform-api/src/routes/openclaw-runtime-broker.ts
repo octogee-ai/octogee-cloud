@@ -954,10 +954,15 @@ function mountUserAndWsRoutes(router: Router, deps: RuntimeBrokerDeps): void {
     const scope = await resolveActivityConversation({ users: deps.store.users.records, uid, channelId, ...(threadRootPostId === undefined ? {} : { threadRootPostId }) });
     if (!scope || scope.gatewayId !== bound.gatewayId) { forbidden(res); return; }
     if (req.body.includeModelAccess === true && scope.ownerUid !== uid) { forbidden(res); return; }
-    const modelAccess = req.body.includeModelAccess === true
-      ? { lockedModel: await conversationModelLock(deps.store, scope.ownerUid, bound.gatewayId) }
-      : {};
-    res.set('Cache-Control', 'no-store').json({ ...scope, ...modelAccess });
+    res.set('Cache-Control', 'no-store');
+    if (req.body.includeModelAccess !== true) { res.json(scope); return; }
+    try {
+      const lockedModel = await conversationModelLock(deps.store, scope.ownerUid, bound.gatewayId);
+      res.json({ ...scope, lockedModel });
+    } catch (error) {
+      logger.warn('Conversation model access unavailable', { uid, message: error instanceof Error ? error.message : String(error) });
+      res.status(503).json({ ...scope, error: 'model_access_unavailable' });
+    }
   });
   router.post('/activity/run-control-access', async (req, res) => {
     const bound = boundGateway(req, res);

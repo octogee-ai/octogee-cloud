@@ -5,6 +5,8 @@ import { SIMPLE_MODEL_TIERS } from "@octogee/shared/types/agent-models";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 
 const h = vi.hoisted(() => ({
+  modelAccess: "catalog",
+  gatewayClass: "isolated",
   triggerSync: vi.fn(),
   store: null as unknown as PlatformStateStore,
 }));
@@ -19,9 +21,10 @@ vi.mock("@octogee/core/http/auth", () => ({
 vi.mock("@octogee/core/identity/platform-state-store", () => ({
   get platformStateStore() { return h.store; },
 }));
+vi.mock("@octogee/core/gateway-live-release", () => ({ readGatewayAuthorizationInStore: async () => ({ kind: "durable", config: { gatewayClass: h.gatewayClass } }) }));
 vi.mock("../lib/byot-sync-trigger.js", () => ({ triggerGatewayModelCredentialSync: h.triggerSync }));
 vi.mock("@octogee/shared/types/user-entitlements", () => ({
-  userEntitlements: () => ({ policy: () => ({ modelAccess: "catalog" }), previousImageFields: () => ({}), pickInputs: () => ({}) }),
+  userEntitlements: () => ({ policy: () => ({ modelAccess: h.modelAccess }), previousImageFields: () => ({}), pickInputs: () => ({}) }),
 }));
 
 const { createDocumentFixtureStore } = await import("@octogee/core-testing/journal-store");
@@ -41,6 +44,8 @@ async function selections() {
 
 beforeEach(async () => {
   vi.clearAllMocks();
+  h.modelAccess = "catalog";
+  h.gatewayClass = "isolated";
   h.store = createDocumentFixtureStore(new Map());
   await h.store.users.modelCredentials.put({
     uid: "alice-uid", active: true, provider: "anthropic", mode: "api_key", status: "active", reasonCode: "ok",
@@ -83,4 +88,23 @@ it("lists the store's selections", async () => {
   const res = await request(app).get("/").expect(200);
 
   expect(res.body.selections).toEqual({ [coach]: coachModel, [projectCoach]: projectModel });
+});
+
+it.each([
+  ["isolated", false, 402],
+  ["shared", true, 402],
+  ["isolated", true, 200],
+] as const)("enforces house-only selection on %s with subscription=%s", async (gatewayClass, connected, status) => {
+  h.modelAccess = "house_only";
+  h.gatewayClass = gatewayClass;
+  if (connected) await h.store.users.subscriptionLinks.put({
+    uid: "alice-uid", provider: "openai", modelCredentialProvider: "openai-codex",
+    status: "connected", gatewayId: "alice", flowId: null, reason: null, updatedAt: 1,
+  });
+  const res = await request(app).get("/").expect(200);
+  expect(res.body.modelAccess).toBe(status === 200 ? "catalog" : "house_only");
+  if (status === 402) expect(res.body.lockedModel).toMatchObject({ ref: expect.any(String) });
+  else expect(res.body.lockedModel).toBeUndefined();
+  await request(app).put(`/${coach}`).send(coachModel).expect(status);
+  expect(h.triggerSync).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
 });

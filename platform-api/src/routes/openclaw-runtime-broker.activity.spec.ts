@@ -89,6 +89,9 @@ describe('channel-scoped native Activity authority', () => {
     try {
       await h.modelAccess('member').expect(403);
       expect(get).not.toHaveBeenCalled();
+      get.mockRejectedValueOnce(new Error('unavailable'));
+      const unavailable = await h.modelAccess('owner').expect(503);
+      expect(unavailable.body).toMatchObject({ ...scope, error: 'model_access_unavailable' });
       resolve.mockReturnValue({ ...defaults, modelAccess: 'house_only' });
       expect((await h.modelAccess('owner').expect(200)).body.lockedModel).toEqual({ ref: expect.any(String), label: expect.any(String) });
       resolve.mockReturnValue({ ...defaults, modelAccess: 'catalog' });
