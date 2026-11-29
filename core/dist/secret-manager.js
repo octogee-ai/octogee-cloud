@@ -129,6 +129,17 @@ export async function addSecretVersionKeepingLatest(name, value) {
         destroyed: await destroySupersededSecretVersions(secretName),
     };
 }
+export async function secretExists(name) {
+    try {
+        await client().getSecret({ name: fqSecretName(name) });
+        return true;
+    }
+    catch (error) {
+        if (error?.code === 5)
+            return false;
+        throw error;
+    }
+}
 export async function readSecret(name, version = "latest") {
     const [v] = await client().accessSecretVersion({
         name: `${fqSecretName(name)}/versions/${version}`,

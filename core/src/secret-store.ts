@@ -63,6 +63,10 @@ export function addSecretVersionKeepingLatest(name: string, value: string) {
   return current().addSecretVersionKeepingLatest(name, value);
 }
 
+export function secretExists(name: string) {
+  return current().secretExists(name);
+}
+
 export function readSecret(name: string, version?: string) {
   return current().readSecret(name, version);
 }

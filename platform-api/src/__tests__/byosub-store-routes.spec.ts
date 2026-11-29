@@ -5,6 +5,7 @@ import type { PlatformStateStore } from "@octogee/core/platform-state";
 
 const h = vi.hoisted(() => ({
   store: null as unknown as PlatformStateStore,
+  secretExists: vi.fn(),
   writeSecret: vi.fn(),
   deleteSecret: vi.fn(),
   addSecretVersionIfExists: vi.fn(),
@@ -20,9 +21,11 @@ vi.mock("@octogee/core/http/auth", () => ({
   requireInternalServiceAuth: (_req: express.Request, _res: express.Response, next: express.NextFunction) => next(),
 }));
 vi.mock("@octogee/core/identity/platform-state-store", () => ({
+  withSubscriptionOwner: (_uid: string, work: () => Promise<unknown>) => work(),
   get platformStateStore() { return h.store; },
 }));
 vi.mock("@octogee/core/secret-store", () => ({
+  secretExists: h.secretExists,
   writeSecret: h.writeSecret,
   deleteSecret: h.deleteSecret,
   addSecretVersionIfExists: h.addSecretVersionIfExists,
@@ -80,7 +83,7 @@ function failCoachPinOnce() {
   });
 }
 
-async function startFlow(flowId = "flow-1") {
+async function startFlow(flowId = "flow-1", createdAt = Date.now()) {
   await h.store.users.subscriptionFlows.create({
     flowId,
     uid: "uid-ada",
@@ -88,7 +91,7 @@ async function startFlow(flowId = "flow-1") {
     agentId: COACH,
     provider: "openai",
     modelCredentialProvider: "openai-codex",
-    createdAt: 1,
+    createdAt,
     expireAt: Date.now() + 600_000,
   });
 }
@@ -97,6 +100,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.restoreAllMocks();
   h.errors.length = 0;
+  h.secretExists.mockResolvedValue(false);
   h.writeSecret.mockResolvedValue(undefined);
   h.deleteSecret.mockResolvedValue(undefined);
   h.store = createDocumentFixtureStore({ "users/uid-ada": ada() });
@@ -242,7 +246,8 @@ describe("subscription link status on the platform store", () => {
 
   it("reconnecting a provider that needs reauth marks it connected again", async () => {
     await request(app()).post("/auth-state").send(rejectedLogin(Date.now() + 1_000)).expect(200);
-    await startFlow("flow-2");
+    const [link] = await h.store.users.subscriptionLinks.list("uid-ada");
+    await startFlow("flow-2", link!.updatedAt + 1);
 
     await request(app()).post("/capture").send({ flowId: "flow-2", credential: CODEX }).expect(200);
 
@@ -265,5 +270,65 @@ describe("subscription link status on the platform store", () => {
     expect(await h.store.users.subscriptionLinks.list("uid-ada")).toMatchObject([{ provider: "openai", status: "disconnected" }]);
     expect(await h.store.users.agentModels.list("uid-ada")).toEqual([]);
     expect((await request(app()).get("/connection").expect(200)).body).toMatchObject({ connected: false, providers: {} });
+  });
+});
+
+describe("builder stored subscription controls", () => {
+  it.each(["openai", "anthropic"])("checks and deletes only the signed-in owner's %s credential, including detached copies", async (provider) => {
+    const secret = `byosub-uid-ada-${provider}`;
+    const saved = new Set([secret, "byosub-other-openai"]);
+    h.secretExists.mockImplementation(async name => saved.has(name));
+    h.deleteSecret.mockImplementation(async name => ({ deleted: saved.delete(name) }));
+    const body = { provider, uid: "other", secretName: "byosub-other-openai" };
+    const check = () => request(app()).post("/verify").send(body);
+    expect((await check().expect(200)).body).toEqual({ provider, linked: false, stored: true, checkedAt: expect.any(Number) });
+    await request(app()).post("/revoke").send(body).expect(200);
+    expect((await check().expect(200)).body).toMatchObject({ linked: false, stored: false });
+    await request(app()).post("/revoke").send(body).expect(200);
+    expect([...saved]).toEqual(["byosub-other-openai"]);
+  });
+
+  it("prevents a previously issued sign-in from restoring a revoked subscription", async () => {
+    await startFlow();
+    await request(app()).post("/revoke").send({ provider: "openai" }).expect(200);
+    await request(app()).post("/capture").send({ flowId: "flow-1", credential: CODEX }).expect(409);
+    expect(h.writeSecret).not.toHaveBeenCalled();
+  });
+
+  it("keeps a second subscription and rejects a consumed sign-in replay after revoke", async () => {
+    await startFlow();
+    await request(app()).post("/capture").send({ flowId: "flow-1", credential: CODEX }).expect(200);
+    h.secretExists.mockResolvedValue(true);
+    expect((await request(app()).post("/verify").send({ provider: "openai" }).expect(200)).body)
+      .toMatchObject({ stored: true, linked: true });
+    await h.store.users.subscriptionLinks.put({
+      uid: "uid-ada", provider: "anthropic", modelCredentialProvider: "claude-cli", status: "connected",
+      gatewayId: "gw-ada", flowId: null, reason: null, updatedAt: 1,
+    });
+    h.secretExists.mockResolvedValue(false);
+    await request(app()).post("/revoke").send({ provider: "openai" }).expect(200);
+    await request(app()).post("/capture").send({ flowId: "flow-1", credential: CODEX }).expect(409);
+    expect(await h.store.users.modelCredentials.get("uid-ada")).toMatchObject({ provider: "claude-cli", active: true });
+    expect(h.deleteSecret).toHaveBeenCalledExactlyOnceWith("byosub-uid-ada-openai");
+    const link = (await h.store.users.subscriptionLinks.list("uid-ada")).find(row => row.provider === "openai")!;
+    await startFlow("new-sign-in", link.updatedAt + 1);
+    await request(app()).post("/capture").send({ flowId: "new-sign-in", credential: CODEX }).expect(200);
+  });
+
+  it("retains an independently selected API key", async () => {
+    await startFlow();
+    await request(app()).post("/capture").send({ flowId: "flow-1", credential: CODEX }).expect(200);
+    const selected = (await h.store.users.modelCredentials.get("uid-ada"))!;
+    await h.store.users.modelCredentials.put({ ...selected, mode: "api_key", provider: "openai", secretName: "own-key" });
+    await request(app()).post("/revoke").send({ provider: "openai" }).expect(200);
+    expect(await h.store.users.modelCredentials.get("uid-ada")).toMatchObject({ mode: "api_key", secretName: "own-key" });
+  });
+
+  it("reports verification and deletion failures", async () => {
+    h.secretExists.mockRejectedValueOnce(new Error("store unavailable"));
+    await request(app()).post("/verify").send({ provider: "anthropic" }).expect(500);
+    h.deleteSecret.mockRejectedValueOnce(new Error("store unavailable"));
+    await request(app()).post("/revoke").send({ provider: "anthropic" }).expect(500);
+    await request(app()).post("/verify").send({ provider: "unsupported" }).expect(400);
   });
 });

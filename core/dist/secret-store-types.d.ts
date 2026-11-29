@@ -29,6 +29,7 @@ export interface SecretStore {
     }>;
     addSecretVersionIfExists(name: string, value: string): Promise<SecretVersionWriteResult>;
     addSecretVersionKeepingLatest(name: string, value: string): Promise<SubscriptionSecretVersionResult>;
+    secretExists(name: string): Promise<boolean>;
     readSecret(name: string, version?: string): Promise<string>;
     readSecretWithLabels(name: string, version?: string): Promise<{
         value: string;
