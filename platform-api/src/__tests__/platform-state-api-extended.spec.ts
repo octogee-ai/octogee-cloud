@@ -23,6 +23,7 @@ import {
   createPlatformStateApiRoutes,
   type PlatformStateApiDeps,
 } from "../routes/internal/platform-state-api.js";
+import { defaultWriteGiteaFile } from "../routes/internal/platform-api/project-repo.js";
 
 const PRODUCT_API: BoundTenant = { kind: "platform", actor: "product-api" };
 const MM_CH_ID = "a1b2c3d4e5f6g7h8i9j0k1l2m3";
@@ -1209,6 +1210,55 @@ describe("/internal/platform extended API", () => {
     expect(badMsgRes.status).toBe(400);
     expect(badMsgRes.body).toEqual({ error: "invalid_commit_message" });
 
+    const longMsgRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "m".repeat(501) },
+    });
+    expect(longMsgRes.status).toBe(400);
+    expect(longMsgRes.body).toEqual({ error: "invalid_commit_message" });
+
+    const dotPathRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "docs/./playbook.md", content: "ok", message: "msg" },
+    });
+    expect(dotPathRes.status).toBe(400);
+
+    const trailingSlashRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "docs/", content: "ok", message: "msg" },
+    });
+    expect(trailingSlashRes.status).toBe(400);
+
+    writeGiteaFile.mockRejectedValueOnce(new Error("Gitea API 404"));
+    const branchNotFoundRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "msg", branch: "no-such-branch" },
+    });
+    expect(branchNotFoundRes.status).toBe(404);
+    expect(branchNotFoundRes.body).toEqual({ error: "not_found" });
+
+    writeGiteaFile.mockRejectedValueOnce(new Error("Gitea API 409"));
+    const conflictRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "msg", sha: "deadbeef" },
+    });
+    expect(conflictRes.status).toBe(409);
+    expect(conflictRes.body).toEqual({ error: "file_conflict" });
+
+    writeGiteaFile.mockRejectedValueOnce(new Error("Gitea API 422"));
+    const unprocessableRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "msg" },
+    });
+    expect(unprocessableRes.status).toBe(422);
+    expect(unprocessableRes.body).toEqual({ error: "invalid_git_write" });
+
     const badShaRes = await dispatch(app, {
       method: "PUT",
       path: "/internal/platform/workspaces/alice/projects/demo/files",
@@ -1346,12 +1396,12 @@ describe("/internal/platform extended API", () => {
     expect(emptyRepo409.body).toEqual({ commits: [] });
 
     giteaApi.mockRejectedValueOnce(new Error("Gitea API 404"));
-    const emptyRepo404 = await dispatch(app, {
+    const missingRef404 = await dispatch(app, {
       method: "GET",
-      path: "/internal/platform/workspaces/alice/projects/demo/commits",
+      path: "/internal/platform/workspaces/alice/projects/demo/commits?sha=typo-branch",
     });
-    expect(emptyRepo404.status).toBe(200);
-    expect(emptyRepo404.body).toEqual({ commits: [] });
+    expect(missingRef404.status).toBe(404);
+    expect(missingRef404.body).toEqual({ error: "not_found" });
 
     giteaApi.mockRejectedValueOnce(
       Object.assign(new Error("Gitea API 500: trace-409-err"), { status: 500 }),
@@ -1361,5 +1411,61 @@ describe("/internal/platform extended API", () => {
       path: "/internal/platform/workspaces/alice/projects/demo/commits",
     });
     expect(serverErr.status).toBe(500);
+  });
+
+  it("defaultWriteGiteaFile uses POST for creates, PUT with sha for updates, encodes UTF-8 and path segments", async () => {
+    const callAsUser = vi.fn(async () => ({
+      content: { path: "docs/my guide.md", sha: "cafebabe01" },
+    }));
+
+    const created = await defaultWriteGiteaFile(
+      {
+        sudoUser: "ws-alice",
+        org: "alice",
+        repo: "demo",
+        path: "docs/my guide.md",
+        content: "Hello 🐙 世界\n",
+        message: "create guide",
+        branch: "main",
+      },
+      callAsUser,
+    );
+    expect(created).toEqual({ path: "docs/my guide.md", sha: "cafebabe01" });
+    expect(callAsUser).toHaveBeenCalledWith(
+      "ws-alice",
+      "alice",
+      "demo/contents/docs/my%20guide.md",
+      "POST",
+      {
+        message: "create guide",
+        content: Buffer.from("Hello 🐙 世界\n", "utf8").toString("base64"),
+        branch: "main",
+      },
+    );
+
+    const updated = await defaultWriteGiteaFile(
+      {
+        sudoUser: "ws-alice",
+        org: "alice",
+        repo: "demo",
+        path: "docs/my guide.md",
+        content: "Updated",
+        message: "update guide",
+        sha: "cafebabe01",
+      },
+      callAsUser,
+    );
+    expect(updated).toEqual({ path: "docs/my guide.md", sha: "cafebabe01" });
+    expect(callAsUser).toHaveBeenLastCalledWith(
+      "ws-alice",
+      "alice",
+      "demo/contents/docs/my%20guide.md",
+      "PUT",
+      {
+        message: "update guide",
+        content: Buffer.from("Updated", "utf8").toString("base64"),
+        sha: "cafebabe01",
+      },
+    );
   });
 });

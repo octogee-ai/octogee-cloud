@@ -6,7 +6,6 @@ import {
   getToken,
   giteaApi as defaultGiteaApi,
   giteaApiAsUser,
-  giteaApiAsUserAllowNotFound,
 } from "@octogee/core/git-host/gitea-client";
 import { projectRepoName, workspaceGiteaOrg } from "@octogee/core/gitea-naming";
 import type { FileTarget } from "@octogee/core/workspace/fileTarget";
@@ -293,32 +292,25 @@ async function resolveGiteaSudoUser(
   return actor?.slug && isValidUsername(actor.slug) ? `ws-${actor.slug}` : `ws-${workspaceSlug}`;
 }
 
-async function defaultWriteGiteaFile(input: {
-  sudoUser: string;
-  org: string;
-  repo: string;
-  path: string;
-  content: string;
-  message: string;
-  branch?: string;
-  sha?: string;
-}): Promise<{ path: string; sha: string | null }> {
+export async function defaultWriteGiteaFile(
+  input: {
+    sudoUser: string;
+    org: string;
+    repo: string;
+    path: string;
+    content: string;
+    message: string;
+    branch?: string;
+    sha?: string;
+  },
+  callAsUser: typeof giteaApiAsUser = giteaApiAsUser,
+): Promise<{ path: string; sha: string | null }> {
   const contentsPath = `${input.repo}/contents/${encodePathSegments(input.path)}`;
-  let sha = input.sha;
-  if (!sha) {
-    const lookupPath = input.branch
-      ? `${contentsPath}?ref=${encodeURIComponent(input.branch)}`
-      : contentsPath;
-    const existing = await giteaApiAsUserAllowNotFound(input.sudoUser, input.org, lookupPath);
-    if (isPlainObject(existing) && typeof existing.sha === "string") {
-      sha = existing.sha;
-    }
-  }
-  const method = sha ? "PUT" : "POST";
-  const raw = await giteaApiAsUser(input.sudoUser, input.org, contentsPath, method, {
+  const method = input.sha ? "PUT" : "POST";
+  const raw = await callAsUser(input.sudoUser, input.org, contentsPath, method, {
     message: input.message,
     content: Buffer.from(input.content, "utf8").toString("base64"),
-    ...(sha ? { sha } : {}),
+    ...(input.sha ? { sha: input.sha } : {}),
     ...(input.branch ? { branch: input.branch } : {}),
   });
   const contentObj = isPlainObject(raw) && isPlainObject(raw.content) ? raw.content : null;
@@ -326,6 +318,24 @@ async function defaultWriteGiteaFile(input: {
     path: contentObj && typeof contentObj.path === "string" ? contentObj.path : input.path,
     sha: contentObj && typeof contentObj.sha === "string" ? contentObj.sha : null,
   };
+}
+
+function giteaErrorStatus(error: unknown): number | null {
+  const status = typeof error === "object" && error !== null
+    ? (error as { status?: unknown }).status
+    : undefined;
+  if (typeof status === "number" && Number.isInteger(status)) return status;
+  const message = error instanceof Error ? error.message : String(error);
+  const match = /^Gitea API (\d{3})\b/u.exec(message);
+  return match ? Number(match[1]) : null;
+}
+
+function mapGiteaWriteError(error: unknown): { status: number; error: string } | null {
+  const status = giteaErrorStatus(error);
+  if (status === 404) return { status: 404, error: ERR_NOT_FOUND };
+  if (status === 409) return { status: 409, error: "file_conflict" };
+  if (status === 422) return { status: 422, error: "invalid_git_write" };
+  return null;
 }
 
 interface ProjectFileWriteInput {
@@ -425,16 +435,8 @@ function parseCommitsQuery(req: Request):
   };
 }
 
-function isEmptyRepoOrNotFoundError(error: unknown): boolean {
-  const status = typeof error === "object" && error !== null
-    ? (error as { status?: unknown }).status
-    : undefined;
-  if (typeof status === "number") {
-    return status === 404 || status === 409;
-  }
-  if (isNotFoundError(error)) return true;
-  const message = error instanceof Error ? error.message : String(error);
-  return /^Gitea API 409\b/u.test(message);
+function isEmptyRepoError(error: unknown): boolean {
+  return giteaErrorStatus(error) === 409;
 }
 
 interface NormalizedCommit {
@@ -548,16 +550,26 @@ function mountProjectFileRoutes(router: Router, deps: PlatformStateApiDeps): voi
     const repo = project.giteaRepoName ?? projectRepoName(projectSlug);
     const sudoUser = await resolveGiteaSudoUser(store, workspaceSlug, parsed.input.actorUid ?? project.ownerUid);
     const writeFile = deps.writeGiteaFile ?? defaultWriteGiteaFile;
-    const written = await writeFile({
-      sudoUser,
-      org,
-      repo,
-      path: parsed.input.path,
-      content: parsed.input.content,
-      message: parsed.input.message,
-      ...(parsed.input.branch !== undefined ? { branch: parsed.input.branch } : {}),
-      ...(parsed.input.sha !== undefined ? { sha: parsed.input.sha } : {}),
-    });
+    let written: { path: string; sha: string | null };
+    try {
+      written = await writeFile({
+        sudoUser,
+        org,
+        repo,
+        path: parsed.input.path,
+        content: parsed.input.content,
+        message: parsed.input.message,
+        ...(parsed.input.branch !== undefined ? { branch: parsed.input.branch } : {}),
+        ...(parsed.input.sha !== undefined ? { sha: parsed.input.sha } : {}),
+      });
+    } catch (error) {
+      const mapped = mapGiteaWriteError(error);
+      if (mapped) {
+        res.status(mapped.status).json({ error: mapped.error });
+        return;
+      }
+      throw error;
+    }
     res.status(200).json({ ok: true, path: written.path, sha: written.sha });
   }));
 
@@ -627,8 +639,12 @@ function mountProjectCommitRoutes(router: Router, deps: PlatformStateApiDeps): v
     try {
       raw = await readGiteaFile(deps, org, endpoint);
     } catch (error) {
-      if (isEmptyRepoOrNotFoundError(error)) {
+      if (isEmptyRepoError(error)) {
         res.status(200).json({ commits: [] });
+        return;
+      }
+      if (isNotFoundError(error)) {
+        res.status(404).json({ error: ERR_NOT_FOUND });
         return;
       }
       throw error;
