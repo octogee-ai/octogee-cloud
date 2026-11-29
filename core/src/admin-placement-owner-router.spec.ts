@@ -224,7 +224,7 @@ describe("the handoff through the Admin API", () => {
     expect((await enqueue()).body.code).not.toBe("placement-owner");
   });
 
-  it("reports phase client in /fleet/state alongside active migrations", async () => {
+  it("reports handoff-pending then phase client in /fleet/state alongside active migrations", async () => {
     seed({
       "glmOperations/placement-0123456789abcdef0123456789abcdef": {
         kind: "migrate-user",
@@ -237,7 +237,7 @@ describe("the handoff through the Admin API", () => {
     await request(fleetApp()).post("/placement-automation/owner").send({ owner: "client" }).expect(200);
 
     const beforeYield = await request(fleetApp()).get("/fleet/state?sections=placementAutomation").expect(200);
-    expect(beforeYield.body.placementAutomation).toEqual({ owner: "client", yieldedAt: 0, phase: "client" });
+    expect(beforeYield.body.placementAutomation).toEqual({ owner: "client", yieldedAt: null, phase: "handoff-pending" });
 
     await yieldOnce();
     const handed = await request(fleetApp()).get("/fleet/state?sections=placementAutomation,migrations").expect(200);

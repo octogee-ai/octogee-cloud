@@ -31,7 +31,7 @@ function isConflictError(error: unknown): boolean {
     : undefined;
   if (status === 409) return true;
   const message = error instanceof Error ? error.message : String(error);
-  return message.includes("409") || message.includes("user_already_in_channel");
+  return message.includes("user_already_in_channel");
 }
 
 function parseBoundedInt(raw: string | undefined, fallback: number, min: number, max: number): number | null {

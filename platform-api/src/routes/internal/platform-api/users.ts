@@ -404,6 +404,10 @@ async function applyAccountAppearancePatch(
 function mountAccountRoutes(router: Router, store: PlatformStateRepositories): void {
   router.put("/users/:uid/account", asyncRoute(async (req, res) => {
     const uid = param(req, "uid");
+    if (!isSafeUid(uid)) {
+      res.status(400).json({ error: "invalid_uid" });
+      return;
+    }
     if (!isPlainObject(req.body) || !isNonEmptyString(req.body.name) || !isNonEmptyString(req.body.email)) {
       res.status(400).json({ error: "invalid_account_input" });
       return;
@@ -448,6 +452,10 @@ function mountAccountRoutes(router: Router, store: PlatformStateRepositories): v
 
   router.patch("/users/:uid/account", asyncRoute(async (req, res) => {
     const uid = param(req, "uid");
+    if (!isSafeUid(uid)) {
+      res.status(400).json({ error: "invalid_uid" });
+      return;
+    }
     if (!isPlainObject(req.body)) {
       res.status(400).json({ error: "invalid_account_patch" });
       return;

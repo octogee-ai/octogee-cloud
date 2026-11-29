@@ -771,6 +771,16 @@ describe("/internal/platform extended API", () => {
       body: { permission: "superadmin" },
     });
     expect(badCollab.status).toBe(400);
+
+    mmApi.mockRejectedValueOnce(
+      Object.assign(new Error("MM API 500: request id req-409-xyz failed"), { status: 500 }),
+    );
+    const serverErrorWith409InText = await dispatch(app, {
+      method: "POST",
+      path: `/internal/platform/mattermost/channels/${MM_CH_ID}/members`,
+      body: { mmUserId: MM_USER_ID },
+    });
+    expect(serverErrorWith409InText.status).toBe(500);
   });
 
   it("supports control-session deleteByAttachmentId, extended project/channel patches, and user account appearance updates", async () => {
@@ -979,6 +989,22 @@ describe("/internal/platform extended API", () => {
       displayName: "Countess Ada",
       avatarObjectPath: null,
     });
+
+    const badPutUid = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/users/a%2Fb/account",
+      body: { name: "bad", email: "bad@example.test" },
+    });
+    expect(badPutUid.status).toBe(400);
+    expect(badPutUid.body).toEqual({ error: "invalid_uid" });
+
+    const badPatchUid = await dispatch(app, {
+      method: "PATCH",
+      path: "/internal/platform/users/a%2Fb/account",
+      body: { displayName: "Nope" },
+    });
+    expect(badPatchUid.status).toBe(400);
+    expect(badPatchUid.body).toEqual({ error: "invalid_uid" });
 
     const badAvatarPatch = await dispatch(app, {
       method: "PATCH",
