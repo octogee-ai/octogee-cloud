@@ -1474,12 +1474,14 @@ CREATE TRIGGER workspace_storage_accounting_revision BEFORE UPDATE ON workspace_
   FOR EACH ROW EXECUTE FUNCTION bump_revision();
 
 CREATE TABLE workspace_storage_accounting_entries (
-  workspace_slug  text NOT NULL CHECK (workspace_slug <> ''),
-  path            text NOT NULL CHECK (path <> ''),
-  size_bytes      bigint NOT NULL CHECK (size_bytes >= 0),
-  pending         boolean NOT NULL DEFAULT false,
-  reservation_id  text,
-  revision        bigint NOT NULL DEFAULT nextval('record_revision_seq'),
+  workspace_slug       text NOT NULL CHECK (workspace_slug <> ''),
+  path                 text NOT NULL CHECK (path <> ''),
+  size_bytes           bigint NOT NULL CHECK (size_bytes >= 0),
+  previous_size_bytes  bigint NOT NULL DEFAULT 0 CHECK (previous_size_bytes >= 0),
+  pending              boolean NOT NULL DEFAULT false,
+  reservation_id       text,
+  reserved_at          bigint,
+  revision             bigint NOT NULL DEFAULT nextval('record_revision_seq'),
   PRIMARY KEY (workspace_slug, path)
 );
 CREATE TRIGGER workspace_storage_accounting_entries_revision BEFORE UPDATE ON workspace_storage_accounting_entries

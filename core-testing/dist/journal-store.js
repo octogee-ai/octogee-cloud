@@ -1911,20 +1911,33 @@ function chatArtifactJobsRepository(documents, write) {
 function finiteBytes(value) {
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
+const DEFAULT_STORAGE_RESERVATION_TTL_MS = 15 * 60 * 1000;
 function storageAccountingRepository(documents, write) {
     const quotaPath = (slug) => `workspaces/${slug}/storageAccounting/quota`;
     const entryPath = (slug, filePath) => `workspaces/${slug}/storageAccountingEntries/${createHash("sha256").update(filePath).digest("hex")}`;
     return {
         reserve: async (input) => {
             const id = randomUUID();
+            const nowMs = Date.now();
             const quotaRow = documents.get(quotaPath(input.slug));
             const entryRow = documents.get(entryPath(input.slug, input.path));
             const quotaBytes = finiteBytes(quotaRow?.usedBytes) ?? input.manifestBytes;
+            let effectiveQuotaBytes = quotaBytes;
+            let previousSize;
             if (entryRow?.pending === true) {
-                throw new Error(`workspace storage path ${input.path} already has a pending write`);
+                const reservedAt = finiteBytes(entryRow.reservedAt);
+                if (reservedAt !== null && nowMs - reservedAt < DEFAULT_STORAGE_RESERVATION_TTL_MS) {
+                    throw new Error(`workspace storage path ${input.path} already has a pending write`);
+                }
+                const staleSize = finiteBytes(entryRow.size) ?? 0;
+                const committedSize = finiteBytes(entryRow.previousSize) ?? input.manifestPathBytes;
+                effectiveQuotaBytes = Math.max(0, quotaBytes - staleSize + committedSize);
+                previousSize = committedSize;
             }
-            const previousSize = finiteBytes(entryRow?.size) ?? input.manifestPathBytes;
-            const projectedBytes = quotaBytes - previousSize + input.newSize;
+            else {
+                previousSize = finiteBytes(entryRow?.size) ?? input.manifestPathBytes;
+            }
+            const projectedBytes = effectiveQuotaBytes - previousSize + input.newSize;
             if (projectedBytes > input.limitBytes) {
                 throw new WorkspaceStorageQuotaError(input.limitBytes, projectedBytes);
             }
@@ -1939,8 +1952,10 @@ function storageAccountingRepository(documents, write) {
                     schemaVersion: 1,
                     path: input.path,
                     size: input.newSize,
+                    previousSize,
                     pending: true,
                     reservationId: id,
+                    reservedAt: nowMs,
                 });
             });
             return {
@@ -1962,6 +1977,7 @@ function storageAccountingRepository(documents, write) {
                     schemaVersion: 1,
                     path: reservation.path,
                     size: reservation.newSize,
+                    previousSize: reservation.newSize,
                     pending: false,
                 });
             });
@@ -1987,6 +2003,7 @@ function storageAccountingRepository(documents, write) {
                         schemaVersion: 1,
                         path: reservation.path,
                         size: reservation.previousSize,
+                        previousSize: reservation.previousSize,
                         pending: false,
                     });
                 }

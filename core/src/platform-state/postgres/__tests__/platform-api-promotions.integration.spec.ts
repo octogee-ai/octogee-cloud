@@ -187,6 +187,52 @@ describe.skipIf(!dsn)("PostgreSQL platform-api promotions (migration 29)", { tim
       limitBytes: 1_000,
     });
     expect(third.previousSize).toBe(0);
+    await harness.store.storageAccounting.finalize(third);
+  });
+
+  it("reclaims stale pending workspace storage reservations and restores the committed quota delta", async () => {
+    const committed = await harness.store.storageAccounting.reserve({
+      slug: "stale-ws",
+      path: "docs/a.md",
+      newSize: 200,
+      manifestBytes: 0,
+      manifestPathBytes: 0,
+      limitBytes: 1_000,
+    });
+    await harness.store.storageAccounting.finalize(committed);
+
+    const crashed = await harness.store.storageAccounting.reserve({
+      slug: "stale-ws",
+      path: "docs/a.md",
+      newSize: 900,
+      manifestBytes: 200,
+      manifestPathBytes: 200,
+      limitBytes: 1_000,
+    });
+
+    await harness.pool.query(
+      `UPDATE ${harness.schema}.workspace_storage_accounting_entries
+       SET reserved_at = $1::bigint
+       WHERE workspace_slug = 'stale-ws' AND path = 'docs/a.md'`,
+      [Date.now() - 20 * 60 * 1000],
+    );
+
+    const reclaimed = await harness.store.storageAccounting.reserve({
+      slug: "stale-ws",
+      path: "docs/a.md",
+      newSize: 300,
+      manifestBytes: 200,
+      manifestPathBytes: 200,
+      limitBytes: 1_000,
+    });
+    expect(reclaimed.previousSize).toBe(200);
+    await expect(harness.store.storageAccounting.finalize(crashed)).rejects.toThrow("lost before commit");
+
+    await harness.store.storageAccounting.rollback(reclaimed);
+    const { rows } = await harness.pool.query(
+      `SELECT used_bytes FROM ${harness.schema}.workspace_storage_accounting WHERE workspace_slug = 'stale-ws'`,
+    );
+    expect(Number(rows[0]?.used_bytes)).toBe(200);
   });
 
   it("tracks project agent delivery intents with revision fencing and handoff generations", async () => {

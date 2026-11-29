@@ -23,10 +23,23 @@ function finiteBytes(value: unknown): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-export function createPostgresStorageAccountingRepository(session: PostgresSession): WorkspaceStorageAccounting {
+export const DEFAULT_STORAGE_RESERVATION_TTL_MS = 15 * 60 * 1000;
+
+export interface PostgresStorageAccountingOptions {
+  readonly pendingTtlMs?: number;
+  readonly now?: () => number;
+}
+
+export function createPostgresStorageAccountingRepository(
+  session: PostgresSession,
+  options: PostgresStorageAccountingOptions = {},
+): WorkspaceStorageAccounting {
+  const pendingTtlMs = options.pendingTtlMs ?? DEFAULT_STORAGE_RESERVATION_TTL_MS;
+  const now = options.now ?? Date.now;
   return {
     reserve(input) {
       const id = randomUUID();
+      const nowMs = now();
       return session.atomically(OP_RESERVE, async (tx) => {
         const quotaRows = await tx.read(
           OP_RESERVE,
@@ -35,7 +48,7 @@ export function createPostgresStorageAccountingRepository(session: PostgresSessi
         );
         const entryRows = await tx.read(
           OP_RESERVE,
-          `SELECT size_bytes, pending, reservation_id
+          `SELECT size_bytes, previous_size_bytes, pending, reservation_id, reserved_at
            FROM $schema.workspace_storage_accounting_entries
            WHERE workspace_slug = $1::text AND path = $2::text
            FOR UPDATE`,
@@ -43,11 +56,21 @@ export function createPostgresStorageAccountingRepository(session: PostgresSessi
         );
         const quotaBytes = finiteBytes(quotaRows[0]?.used_bytes) ?? input.manifestBytes;
         const entryRow = entryRows[0];
+        let effectiveQuotaBytes = quotaBytes;
+        let previousSize: number;
         if (entryRow?.pending === true) {
-          throw new Error(`workspace storage path ${input.path} already has a pending write`);
+          const reservedAt = finiteBytes(entryRow.reserved_at);
+          if (reservedAt !== null && nowMs - reservedAt < pendingTtlMs) {
+            throw new Error(`workspace storage path ${input.path} already has a pending write`);
+          }
+          const staleSize = finiteBytes(entryRow.size_bytes) ?? 0;
+          const committedSize = finiteBytes(entryRow.previous_size_bytes) ?? input.manifestPathBytes;
+          effectiveQuotaBytes = Math.max(0, quotaBytes - staleSize + committedSize);
+          previousSize = committedSize;
+        } else {
+          previousSize = finiteBytes(entryRow?.size_bytes) ?? input.manifestPathBytes;
         }
-        const previousSize = finiteBytes(entryRow?.size_bytes) ?? input.manifestPathBytes;
-        const projectedBytes = quotaBytes - previousSize + input.newSize;
+        const projectedBytes = effectiveQuotaBytes - previousSize + input.newSize;
         if (projectedBytes > input.limitBytes) {
           throw new WorkspaceStorageQuotaError(input.limitBytes, projectedBytes);
         }
@@ -66,13 +89,15 @@ export function createPostgresStorageAccountingRepository(session: PostgresSessi
           OP_RESERVE,
           entryKey(input.slug, input.path),
           `INSERT INTO $schema.workspace_storage_accounting_entries
-             (workspace_slug, path, size_bytes, pending, reservation_id)
-           VALUES ($1::text, $2::text, $3::bigint, true, $4::text)
+             (workspace_slug, path, size_bytes, previous_size_bytes, pending, reservation_id, reserved_at)
+           VALUES ($1::text, $2::text, $3::bigint, $4::bigint, true, $5::text, $6::bigint)
            ON CONFLICT (workspace_slug, path) DO UPDATE SET
              size_bytes = EXCLUDED.size_bytes,
+             previous_size_bytes = EXCLUDED.previous_size_bytes,
              pending = true,
-             reservation_id = EXCLUDED.reservation_id`,
-          [input.slug, input.path, input.newSize, id],
+             reservation_id = EXCLUDED.reservation_id,
+             reserved_at = EXCLUDED.reserved_at`,
+          [input.slug, input.path, input.newSize, previousSize, id, nowMs],
         );
         return {
           slug: input.slug,
@@ -90,7 +115,7 @@ export function createPostgresStorageAccountingRepository(session: PostgresSessi
           OP_FINALIZE,
           entryKey(reservation.slug, reservation.path),
           `UPDATE $schema.workspace_storage_accounting_entries
-           SET size_bytes = $1::bigint, pending = false, reservation_id = NULL
+           SET size_bytes = $1::bigint, previous_size_bytes = $1::bigint, pending = false, reservation_id = NULL, reserved_at = NULL
            WHERE workspace_slug = $2::text AND path = $3::text AND reservation_id = $4::text
            RETURNING revision`,
           [reservation.newSize, reservation.slug, reservation.path, reservation.id],
@@ -139,7 +164,7 @@ export function createPostgresStorageAccountingRepository(session: PostgresSessi
             OP_ROLLBACK,
             entryKey(reservation.slug, reservation.path),
             `UPDATE $schema.workspace_storage_accounting_entries
-             SET size_bytes = $1::bigint, pending = false, reservation_id = NULL
+             SET size_bytes = $1::bigint, previous_size_bytes = $1::bigint, pending = false, reservation_id = NULL, reserved_at = NULL
              WHERE workspace_slug = $2::text AND path = $3::text`,
             [reservation.previousSize, reservation.slug, reservation.path],
           );
