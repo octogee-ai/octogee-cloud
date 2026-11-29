@@ -4373,7 +4373,7 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
       fallbacks: ["platform-openrouter/z-ai/glm-5.2"],
     };
     const snapshot = aliceSnapshot({
-      planInputs: { tier: "trial", selectedTier: "personal" },
+      planInputs: { subscription: { tier: "personal", status: "active" } },
       builderAgentDefault: platformDefault,
       projectAgents: [{ projectId: "orbit", enabled: true, mmUserId: "bot-orbit", token: "orbit-pat", status: "ready" }],
     });
@@ -5821,7 +5821,7 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
       uid: "uid-alice",
       slug: "alice",
       contextTemplateKey: "default",
-      planInputs: { tier: "trial", selectedTier: "personal" },
+      planInputs: { subscription: { tier: "personal", status: "active" } },
       gatewayId: "shared-0",
       status: "provisioning",
       agentIds: [],
@@ -5871,7 +5871,7 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
       uid: "uid-alice",
       slug: "alice",
       contextTemplateKey: "default",
-      planInputs: { tier: "trial", selectedTier: "personal" },
+      planInputs: { subscription: { tier: "personal", status: "active" } },
       gatewayId: "default",
       status: "provisioning",
       agentIds: [],
