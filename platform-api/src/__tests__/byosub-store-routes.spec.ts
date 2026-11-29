@@ -305,10 +305,12 @@ describe("builder stored subscription controls", () => {
       gatewayId: "gw-ada", flowId: null, reason: null, updatedAt: 1,
     });
     h.secretExists.mockResolvedValue(false);
+    h.triggerSync.mockClear();
     await request(app()).post("/revoke").send({ provider: "openai" }).expect(200);
     await request(app()).post("/capture").send({ flowId: "flow-1", credential: CODEX }).expect(400);
     expect(await h.store.users.modelCredentials.get("uid-ada")).toMatchObject({ provider: "claude-cli", active: true });
     expect(h.deleteSecret).toHaveBeenCalledExactlyOnceWith("byosub-uid-ada-openai");
+    expect(h.deleteSecret).toHaveBeenCalledBefore(h.triggerSync);
     const link = (await h.store.users.subscriptionLinks.list("uid-ada")).find(row => row.provider === "openai")!;
     await startFlow("new-sign-in", link.updatedAt + 1);
     await request(app()).post("/capture").send({ flowId: "new-sign-in", credential: CODEX }).expect(200);
@@ -330,5 +332,6 @@ describe("builder stored subscription controls", () => {
     await request(app()).post("/revoke").send({ provider: "anthropic" }).expect(500);
     await request(app()).post("/verify").send({ provider: "unsupported" }).expect(400);
     expect(h.errors).toHaveLength(2);
+    expect(h.triggerSync).not.toHaveBeenCalled();
   });
 });
