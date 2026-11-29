@@ -35,8 +35,8 @@ export function gatewayBakePlan({ repository, sha, base, isolatedBase, toolchain
     "cache-from": [`type=registry,ref=${repository}/cache/${name}:buildcache`],
     "cache-to": [`type=registry,ref=${repository}/cache/${name}:buildcache,mode=max`],
   });
-  const image = (name, extra = {}) => ({
-    ...common, ...cached(name), ...extra, tags: [`${repository}/${name}:${short}`],
+  const image = (name, extra = {}, cache = cached(name)) => ({
+    ...common, ...cache, ...extra, tags: [`${repository}/${name}:${short}`],
     args: { BUILD_SHA: short, ...extra.args },
     labels: { "org.opencontainers.image.revision": sha },
   });
@@ -47,7 +47,7 @@ export function gatewayBakePlan({ repository, sha, base, isolatedBase, toolchain
       ...common, ...cached(BASE), dockerfile: "gateway/Dockerfile.base", target: "gateway-runtime", tags: [baseRef[BASE]],
     },
     [ISOLATED_BASE]: build.isolatedBase && {
-      ...common, ...cached(ISOLATED_BASE), dockerfile: "gateway/Dockerfile.isolated-base", tags: [baseRef[ISOLATED_BASE]],
+      ...common, dockerfile: "gateway/Dockerfile.isolated-base", tags: [baseRef[ISOLATED_BASE]],
       contexts: { [BASE]: from(BASE), ...systemContext },
       args: { ...systemArg, BUILDER_TOOLCHAIN_LOCK_SHA256: toolchain.lockSha256, BUILDER_TOOL_GROUPS_SHA256: toolchain.groupsSha256 },
     },
@@ -58,7 +58,7 @@ export function gatewayBakePlan({ repository, sha, base, isolatedBase, toolchain
     "octogee-gateway-builder": build.images.includes("octogee-gateway-builder") && image("octogee-gateway-builder", {
       dockerfile: "gateway/Dockerfile", contexts: { [BASE]: from(BASE), [ISOLATED_BASE]: from(ISOLATED_BASE), ...systemContext, ...product },
       args: { ...runtimeArgs, RUNTIME_BASE_IMAGE: ISOLATED_BASE, IMAGE_PROFILE: "isolated" },
-    }),
+    }, { "cache-from": [`type=registry,ref=${repository}/cache/octogee-gateway:buildcache`] }),
   };
   const target = Object.fromEntries(Object.entries(candidates).filter(([, definition]) => definition));
   const targets = Object.keys(target);
