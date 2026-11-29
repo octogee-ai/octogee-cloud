@@ -8,10 +8,18 @@ export interface OwnerModelBrokerGrant {
     policy: ModelBrokerTokenPolicy;
     rail: string;
     fundedBudget?: FundedBudget | null;
+    priceMultiplier?: number;
+    webPriceMultiplier?: number | null;
+}
+export interface OwnerGrantReader {
+    getOwnerGrant(ownerUid: string): Promise<{
+        readonly grant: OwnerModelBrokerGrant;
+    } | null>;
 }
 export interface ModelBrokerGrantReaders {
     readonly state: GatewayRootReader;
     readonly accounts: UserAccountReader;
+    readonly ownerGrants?: OwnerGrantReader;
 }
 export declare function parseOptionalLimitNumber(raw: string | undefined): number | null;
 export declare function envDefaultModelBrokerLimits(env?: NodeJS.ProcessEnv): Partial<ModelBrokerTokenLimits>;
@@ -29,10 +37,14 @@ export interface LiveOwnerGrantInput {
     now: number;
 }
 export type LiveOwnerGrantResolver = (input: LiveOwnerGrantInput) => Promise<OwnerModelBrokerGrant>;
+export type CachedOwnerGrantResolver = LiveOwnerGrantResolver & {
+    invalidateOwner(ownerUid: string): void;
+    clear(): void;
+};
 export declare function createCachedOwnerModelBrokerGrantResolver(opts: ModelBrokerGrantReaders & {
     rails: ModelBrokerRailRegistry;
     defaults?: Partial<ModelBrokerTokenLimits> | null;
     ttlMs?: number;
     maxEntries?: number;
     log?: (msg: string, fields?: Record<string, unknown>) => void;
-}): LiveOwnerGrantResolver;
+}): CachedOwnerGrantResolver;

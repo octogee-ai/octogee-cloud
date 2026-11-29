@@ -4,6 +4,7 @@ import type { ProjectAgentIdentity, ProjectAgentStatus } from "./project.js";
 import type { AssignmentState } from "./gateway-releases.js";
 import type { GatewayVmEgressState } from "./glm.js";
 import type { ProjectRepoSource } from "./project.js";
+import type { ContextFilePolicy, UserPolicy } from "./user-entitlements.js";
 export type FleetBrokerProvisioningStatus = "" | "provisioning" | "complete";
 export type FleetBrokerMattermostUpdate = Record<string, unknown>;
 export interface FleetBrokerChannelBinding {
@@ -245,6 +246,8 @@ export interface FleetBrokerUserSnapshot {
     slug: string;
     contextTemplateKey: string;
     planInputs: Record<string, unknown>;
+    resolvedPolicy?: UserPolicy;
+    contextFilePolicy?: ContextFilePolicy;
     gatewayId: string;
     status: FleetBrokerProvisioningStatus;
     agentIds: string[];

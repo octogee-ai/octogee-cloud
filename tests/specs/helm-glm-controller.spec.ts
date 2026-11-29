@@ -435,4 +435,40 @@ describe("glm-controller chart", () => {
       projected: { sources: [{ serviceAccountToken: { path: "token", audience: "provisioning-service", expirationSeconds: 3600 } }] },
     });
   });
+
+  it("passes OIDC identity, placeholder email domain, and deploymentTargetsPath only when set", () => {
+    const off = findDoc(helmTemplate(), "Deployment", "glm-controller") ?? "";
+    expect(off).not.toContain("FLEET_OIDC_ISSUER");
+    expect(off).not.toContain("FLEET_OIDC_AUDIENCE");
+    expect(off).not.toContain("FLEET_OIDC_JWKS_URI");
+    expect(off).not.toContain("OCTOGEE_PLACEHOLDER_EMAIL_DOMAIN");
+    expect(off).not.toContain("OCTOGEE_DEPLOYMENT_TARGETS");
+
+    const on = parse(findDoc(helmTemplate({
+      "oidc.issuer": "https://idp.example/tenant",
+      "oidc.audience": "fleet-admin",
+      "oidc.jwksUri": "https://idp.example/.well-known/jwks.json",
+      placeholderEmailDomain: "users.example",
+      deploymentTargetsPath: "/etc/custom/deployment-targets.json",
+    }), "Deployment", "glm-controller") ?? "");
+    const env = Object.fromEntries(
+      on.spec.template.spec.containers[0].env.map((entry: { name: string; value?: string }) => [entry.name, entry.value]),
+    );
+    expect(env.FLEET_OIDC_ISSUER).toBe("https://idp.example/tenant");
+    expect(env.FLEET_OIDC_AUDIENCE).toBe("fleet-admin");
+    expect(env.FLEET_OIDC_JWKS_URI).toBe("https://idp.example/.well-known/jwks.json");
+    expect(env.OCTOGEE_PLACEHOLDER_EMAIL_DOMAIN).toBe("users.example");
+    expect(env.OCTOGEE_DEPLOYMENT_TARGETS).toBe("/etc/custom/deployment-targets.json");
+
+    const both = parse(findDoc(helmTemplate({
+      "deploymentTargets.activeTargets.kind": "kind",
+      deploymentTargetsPath: "/etc/custom/deployment-targets.json",
+    }), "Deployment", "glm-controller") ?? "");
+    const targetEntries = both.spec.template.spec.containers[0].env.filter(
+      (entry: { name: string }) => entry.name === "OCTOGEE_DEPLOYMENT_TARGETS",
+    );
+    expect(targetEntries).toEqual([
+      { name: "OCTOGEE_DEPLOYMENT_TARGETS", value: "/etc/octogee/configuration/deployment-targets.json" },
+    ]);
+  });
 });

@@ -1,3 +1,4 @@
+import { type UserPolicy } from "@octogee/shared/types/user-entitlements";
 import { type AgentModelSelections } from "@octogee/shared/types/agent-models";
 import { type UserAgentModelDefault } from "@octogee/shared/types/platform-config";
 import { type ModelCredentialConfigInput } from "./model-credential-materializer.js";
@@ -59,6 +60,7 @@ export declare function deriveDesiredByotState(userData: {
     byotActive?: boolean;
     username?: string;
     planInputs: Record<string, unknown>;
+    resolvedPolicy?: UserPolicy;
     freeTierModelRef?: unknown;
     builderAgentDefault?: unknown;
     provisioning?: {

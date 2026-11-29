@@ -1,4 +1,4 @@
-import type { FleetBrokerProjectAgent } from "@octogee/shared/types/fleet-broker";
+import type { FleetBrokerProjectAgent, FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import { createServiceLogger } from "@octogee/shared/server/service-logger";
 const logger = createServiceLogger("provisioner");
 import type { UserSnapshot } from "./user-lifecycle.js";
@@ -251,9 +251,10 @@ export function mapUserDocToSnapshot(
   uid: string,
   data: Record<string, unknown>,
   channels: UserSnapshot["channels"],
-): UserSnapshot {
+): UserSnapshot & Pick<FleetBrokerUserSnapshot, "resolvedPolicy" | "contextFilePolicy"> {
   const slug = deriveSlug(uid, data);
-  const planInputs = userEntitlements().pickInputs(data);
+  const entitlements = userEntitlements();
+  const planInputs = entitlements.pickInputs(data);
   return {
     uid,
     slug,
@@ -262,7 +263,9 @@ export function mapUserDocToSnapshot(
     ...snapshotIdentity(data, slug),
     ...snapshotProvisioning(data),
     planInputs,
-    contextTemplateKey: userEntitlements().seedContextTemplateKey(planInputs),
+    resolvedPolicy: entitlements.policy(planInputs),
+    contextFilePolicy: entitlements.contextFilePolicy(planInputs),
+    contextTemplateKey: entitlements.seedContextTemplateKey(planInputs),
     persona: null,
   };
 }

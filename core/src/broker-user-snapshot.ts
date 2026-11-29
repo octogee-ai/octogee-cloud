@@ -224,6 +224,8 @@ export function snapshotBaseFields(
     ...entitlements.previousImageFields("user-snapshot", { ...account, persona: userRecord.persona }),
     contextTemplateKey: entitlements.seedContextTemplateKey(planInputs),
     planInputs,
+    resolvedPolicy: entitlements.policy(planInputs),
+    contextFilePolicy: entitlements.contextFilePolicy(planInputs),
     gatewayId: userRecord.gateway?.gatewayId ?? "",
     status: snapshotProvisioningStatus(userRecord),
     agentIds: [...userRecord.agents.agentIds],

@@ -159,5 +159,5 @@ export declare class InMemoryModelBrokerUsageStore implements ModelBrokerUsageSt
     readWeekUsage(input: ModelBrokerUsageWindowReadInput): Promise<ModelBrokerWeekSnapshot>;
     reserveRateWindow(input: ModelBrokerRateWindowReserveInput): Promise<ModelBrokerRateWindowSnapshot>;
 }
-export type LedgerModelBrokerUsageStore = Pick<Required<ModelBrokerUsageStore>, "recordUsage" | "readWindowUsage" | "readWeekUsage" | "reserveRateWindow">;
+export type LedgerModelBrokerUsageStore = ModelBrokerUsageLedger;
 export declare function createLedgerModelBrokerUsageStore(ledger: PlatformUsageLedger): LedgerModelBrokerUsageStore;

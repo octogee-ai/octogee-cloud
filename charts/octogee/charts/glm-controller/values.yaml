@@ -33,6 +33,8 @@ gatewayChart: /charts/octogee-gateway
 # targets, in the shape of core/src/deployment-targets.json. Empty uses the
 # bundled registry.
 deploymentTargets: {}
+deploymentTargetsPath: ""
+placeholderEmailDomain: ""
 
 # Values for every gateway release, used instead of the target's
 # gatewayValuesFile inside the baked chart. Empty uses that file.
@@ -77,6 +79,11 @@ fleetIdentity:
   # Secret whose public-key entry holds the Ed25519 operator public key. The
   # fleet command line signs short-lived tokens with the matching private key.
   operatorKeySecretName: ""
+
+oidc:
+  issuer: ""
+  audience: ""
+  jwksUri: ""
 
 # Gitea gateway SSH key sweep: dry-run logs per-user managed-key counts,
 # enforce deletes keys whose owning gateway pod or VM is gone.

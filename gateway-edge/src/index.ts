@@ -11,11 +11,13 @@ import { errorHandler } from "@octogee/core/http/errors";
 import { logger } from "@octogee/core/http/logging";
 import { helmetMiddleware, dashboardAssetRateLimit } from "@octogee/core/http/security";
 import { requireAuthenticatedUid } from "@octogee/core/http/auth";
-import { authenticationFailureLimit } from "@octogee/core/http/authenticated-request-limit";
+import { authenticatedRequestLimit, authenticationFailureLimit } from "@octogee/core/http/authenticated-request-limit";
 import { installBodyParsers } from "@octogee/core/http/body-parsers";
 
 import { mountApi } from "./routes/mount-api.js";
 import automationsRoutes from "./routes/automations.js";
+import { chatModel } from "./routes/chat-model.js";
+import { workspaceAgentProfile } from "./routes/workspace-agent-profile.js";
 import gitRoutes from "./routes/workspace/git.js";
 import byosubHealthRoutes from "./routes/byosub-health.js";
 import { createByosubAuthRouter } from "./routes/byosub-auth.js";
@@ -233,6 +235,7 @@ app.use("/internal/computer", createInternalVmRouter({ controlUrl: vmControlUrl 
 
 mountSidecarLocalitySurface(app, {
   dashboardEnabled: process.env.OPENCLAW_DASHBOARD_BRIDGE_ENABLED === "true",
+  agentProfileEnabled: process.env.GATEWAY_AGENT_PROFILE_ENABLED === "true",
   openClawControlMetrics,
   openClawControlAuthorizationCache,
 });
@@ -245,6 +248,7 @@ return app;
 let nativeMobileGateway: ReturnType<typeof createMobileGateway> | undefined;
 function mountSidecarLocalitySurface(app: Express, options: {
   dashboardEnabled: boolean;
+  agentProfileEnabled: boolean;
   openClawControlMetrics: OpenClawControlMetrics;
   openClawControlAuthorizationCache: OpenClawControlAuthorizationCache;
 }): void {
@@ -260,6 +264,14 @@ function mountSidecarLocalitySurface(app: Express, options: {
   mountApi(app, "/channel-agent-readiness", createChannelAgentReadinessRouter());
   if (process.env.GATEWAY_ID && process.env.OPENCLAW_RUNTIME_BROKER_URL) {
     app.use("/api/g/:gatewayId/chat-run", channelRunControlsFromEnv(process.env.GATEWAY_ID));
+  }
+  const chatModelPath = "/api/g/:gatewayId/chat-model";
+  app.get(chatModelPath, authenticationFailureLimit, requireAuthenticatedUid, authenticatedRequestLimit(60), chatModel);
+  app.post(chatModelPath, authenticationFailureLimit, requireAuthenticatedUid, authenticatedRequestLimit(30), chatModel);
+  if (options.agentProfileEnabled) {
+    const agentProfilePath = "/api/g/:gatewayId/workspace/agent-profile";
+    app.get(agentProfilePath, workspaceAgentProfile);
+    app.post(agentProfilePath, workspaceAgentProfile);
   }
   const workspaceLocality = Router({ mergeParams: true });
   workspaceLocality.use(gitRoutes);

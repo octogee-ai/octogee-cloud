@@ -56,6 +56,9 @@ import {
   createRequireAdmin,
   type RequireAdminDeps,
 } from "./middleware/auth.js";
+import { addAdminStateChangesRoutes } from "./state-changes-router.js";
+import { addAdminAccountRoutes } from "./admin-account-router.js";
+import { addAdminDesiredPlacementRoutes } from "./desired-placement.js";
 
 const ALLOWED_ORIGINS = new Set(publicAppOriginsFromEnv());
 
@@ -490,6 +493,18 @@ export function createHttpServer(deps: HttpServerDeps): Express {
       lingerMs: deps.fleetEventListenerLingerMs ?? FLEET_EVENT_LINGER_MS_DEFAULT,
     }),
   );
+  addAdminStateChangesRoutes(adminRouter, {
+    store: deps.store,
+    log: deps.log,
+  });
+  addAdminAccountRoutes(adminRouter, {
+    store: deps.store,
+    log: deps.log,
+  });
+  addAdminDesiredPlacementRoutes(adminRouter, {
+    store: deps.store,
+    log: deps.log,
+  });
 
   addAdminUserDirectoryRoutes(adminRouter, {
     store: deps.store,

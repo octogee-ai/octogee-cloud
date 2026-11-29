@@ -91,6 +91,7 @@ export interface LlmBrokerAppDeps {
   log?: (msg: string, fields?: Record<string, unknown>) => void;
   onBudgetInterruption?: FundedBudgetInterruptionHandler;
   rails: ModelBrokerRailRegistry;
+  controlRouter?: express.Router;
 }
 
 const DEFAULT_ANTHROPIC_UPSTREAM_BASE_URL = "https://api.anthropic.com";
@@ -1828,6 +1829,10 @@ export function createLlmBrokerApp(deps: LlmBrokerAppDeps): express.Express {
     },
     message: { error: "model catalog rate limit exceeded" },
   }), createBrokerCatalogHandler(deps, now));
+
+  if (deps.controlRouter) {
+    app.use("/v1", deps.controlRouter);
+  }
 
   app.use(
     "/v1",

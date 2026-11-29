@@ -21,3 +21,14 @@ export declare function createOperatorKeyIdentityProvider(options: {
 }): IdentityProvider;
 export declare function operatorKeyIdentityFromEnvironment(env: Record<string, string | undefined>): IdentityProvider | null;
 export declare function googleIdentityFromEnvironment(env: Record<string, string | undefined>): IdentityProvider | null;
+export interface JwksOidcIdentityProviderOptions {
+    readonly issuer: string;
+    readonly audience: string;
+    readonly jwksUri: string;
+    readonly fetchImpl?: typeof fetch;
+    readonly now?: () => number;
+    readonly clockSkewSeconds?: number;
+    readonly defaultCacheTtlSeconds?: number;
+}
+export declare function createJwksOidcIdentityProvider(options: JwksOidcIdentityProviderOptions): IdentityProvider;
+export declare function oidcIdentityFromEnvironment(env: Record<string, string | undefined>): IdentityProvider | null;

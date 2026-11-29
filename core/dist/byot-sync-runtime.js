@@ -1555,7 +1555,7 @@ export async function syncByotForUser(userData, deps) {
     const logFn = deps?.logFn ?? log;
     const userGate = userByotGate(user, shared, desired, userData, logFn);
     const effectiveDesired = userGate.desired;
-    const houseOnly = userEntitlements().policy(userData.planInputs).modelAccess === "house_only";
+    const houseOnly = (userData.resolvedPolicy ?? userEntitlements().policy(userData.planInputs)).modelAccess === "house_only";
     const oauthPurge = await purgeUserOauthIfRequired(user, slug, safeUserModelRef(userData, houseOnly), userGate.suppressed, actions);
     await syncByotStateForClass({
         slug,

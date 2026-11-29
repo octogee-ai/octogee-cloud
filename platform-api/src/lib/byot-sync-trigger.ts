@@ -10,19 +10,14 @@ import {
   resolveHouseModel,
   type UserAgentModelDefault,
 } from "@octogee/shared/types/platform-config";
+import { userEntitlements, type UserPolicy } from "@octogee/shared/types/user-entitlements";
 
 export interface ModelCredentialSyncUserData {
   byotActive?: boolean;
   username?: string;
   planInputs: Record<string, unknown>;
-  // The operator's house model dial. Stamped onto every push payload by
-  // postGatewayModelCredentialSync — a payload without it makes the pod-side
-  // derive fall back to its compiled constant, silently reverting a dialed
-  // fleet; the snapshot fingerprint wouldn't change, so reconcile can't repair
-  // the drift until the next mount/roll.
+  resolvedPolicy?: UserPolicy;
   freeTierModelRef?: string;
-  // The operator's default agent dial, stamped alongside the house model
-  // dial: the {primary, fallbacks} a catalog agent runs with no explicit pick.
   builderAgentDefault?: UserAgentModelDefault;
   provisioning?: { openclaw?: { status?: string } };
   systemConfig?: {
@@ -120,6 +115,7 @@ export async function postGatewayModelCredentialSync(args: {
   ]);
   const userData: ModelCredentialSyncUserData = {
     ...dials,
+    resolvedPolicy: userEntitlements().policy(args.userData.planInputs ?? {}),
     ...args.userData,
   };
   const body = JSON.stringify(userData);

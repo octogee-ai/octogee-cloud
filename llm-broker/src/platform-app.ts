@@ -1,20 +1,28 @@
 import type express from "express";
+import type { IdentityProvider } from "@octogee/core/identity-provider";
+import { internalFetch } from "@octogee/core/internal-fetch";
+import type { ModelBrokerUsageLedger as PlatformUsageLedger } from "@octogee/core/model-broker-usage-ledger";
+import type { FundedBudgetInterruption, FundedBudgetInterruptionHandler } from "@octogee/core/model-broker/budget";
+import {
+  createCachedOwnerModelBrokerGrantResolver,
+  envDefaultModelBrokerLimits,
+  parseOptionalLimitNumber,
+} from "@octogee/core/model-broker/limits";
+import { createCachedHouseModelResolver } from "@octogee/core/model-broker/model-config";
+import { platformRailRegistry } from "@octogee/core/model-broker/rails";
+import { createModelBrokerTokenStore } from "@octogee/core/model-broker/tokens";
+import type { ModelBrokerUsageStore } from "@octogee/core/model-broker/usage";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import type { UserAccountReader } from "@octogee/core/user-account";
 import { installUserEntitlements, staticUserEntitlements } from "@octogee/shared/types/user-entitlements";
 
 import { createLlmBrokerApp } from "./app.js";
 import {
-  createCachedOwnerModelBrokerGrantResolver,
-  envDefaultModelBrokerLimits,
-  parseOptionalLimitNumber,
-} from "@octogee/core/model-broker/limits";
+  createLlmBrokerControlRouter,
+  type ServiceAccountTokenReviewer,
+} from "./control-routes.js";
 import { createModelBrokerOwnerAccessResolver } from "./owner-access.js";
 import { createModelBrokerProviderKeyResolver } from "./provider-keys.js";
-import { operatorRailRegistry } from "@octogee/core/model-broker/rails";
-import { createModelBrokerTokenStore } from "@octogee/core/model-broker/tokens";
-import type { ModelBrokerUsageStore } from "@octogee/core/model-broker/usage";
-import { createCachedHouseModelResolver } from "@octogee/core/model-broker/model-config";
 import { createVertexAccessTokenResolver, vertexProviderConfigFromEnv } from "./vertex.js";
 
 type Environment = Readonly<Record<string, string | undefined>>;
@@ -29,16 +37,44 @@ export interface PlatformLlmBrokerSources {
   readonly state: PlatformStateStore;
   readonly accounts: UserAccountReader;
   readonly usageStore: ModelBrokerUsageStore;
+  readonly ledger?: PlatformUsageLedger;
   readonly readSecret: (name: string) => Promise<string>;
   readonly logger: PlatformLlmBrokerLogger;
   readonly fetchImpl?: typeof fetch;
   readonly now?: () => number;
+  readonly onBudgetInterruption?: FundedBudgetInterruptionHandler;
+  readonly webhookTokenPath?: string;
+  readonly reviewServiceAccountToken?: ServiceAccountTokenReviewer;
+  readonly operatorIdentity?: IdentityProvider | null;
+}
+
+function budgetInterruptionHandler(sources: PlatformLlmBrokerSources): FundedBudgetInterruptionHandler | undefined {
+  const webhookUrl = sources.env.LLM_BROKER_BUDGET_INTERRUPTION_WEBHOOK_URL?.trim();
+  if (!webhookUrl) return sources.onBudgetInterruption;
+  return async ({ uid, reason }: { uid: string; reason: FundedBudgetInterruption }) => {
+    const response = await internalFetch(
+      webhookUrl,
+      {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ uid, reason }),
+      },
+      {
+        requireProjectedToken: true,
+        ...(sources.fetchImpl ? { fetchImpl: sources.fetchImpl } : {}),
+        ...(sources.webhookTokenPath ? { tokenPath: sources.webhookTokenPath } : {}),
+      },
+    );
+    if (!response.ok) {
+      throw new Error(`budget interruption webhook failed (${response.status})`);
+    }
+  };
 }
 
 export function createPlatformLlmBrokerApp(sources: PlatformLlmBrokerSources): express.Express {
   const { env, state, logger } = sources;
   installUserEntitlements(staticUserEntitlements);
-  const rails = operatorRailRegistry();
+  const rails = platformRailRegistry();
   const providerKeys = {
     anthropic: env.ANTHROPIC_API_KEY,
     openrouter: env.OPENROUTER_API_KEY,
@@ -47,6 +83,31 @@ export function createPlatformLlmBrokerApp(sources: PlatformLlmBrokerSources): e
   };
   const vertexConfig = vertexProviderConfigFromEnv({ ...env });
   const log = (message: string, fields?: Record<string, unknown>) => logger.info(message, fields);
+
+  const resolveGrant = createCachedOwnerModelBrokerGrantResolver({
+    rails,
+    state,
+    accounts: sources.accounts,
+    ...(sources.ledger ? { ownerGrants: sources.ledger } : {}),
+    defaults: envDefaultModelBrokerLimits({ ...env }),
+    ttlMs: parseOptionalLimitNumber(env.LLM_BROKER_GRANT_CACHE_TTL_MS) ?? undefined,
+    log,
+  });
+
+  const controlRouter = sources.ledger
+    ? createLlmBrokerControlRouter({
+        ledger: sources.ledger,
+        rails,
+        env,
+        now: sources.now,
+        onGrantChanged: (uid) => resolveGrant.invalidateOwner(uid),
+        logger,
+        reviewServiceAccountToken: sources.reviewServiceAccountToken,
+        operatorIdentity: sources.operatorIdentity,
+      })
+    : undefined;
+
+  const onBudgetInterruption = budgetInterruptionHandler(sources);
 
   return createLlmBrokerApp({
     store: createModelBrokerTokenStore(state),
@@ -75,17 +136,12 @@ export function createPlatformLlmBrokerApp(sources: PlatformLlmBrokerSources): e
       onError: (err) => logger.error("llm-broker house model dial resolution failed", { err }),
     }),
     rails,
-    resolveGrant: createCachedOwnerModelBrokerGrantResolver({
-      rails,
-      state,
-      accounts: sources.accounts,
-      defaults: envDefaultModelBrokerLimits({ ...env }),
-      ttlMs: parseOptionalLimitNumber(env.LLM_BROKER_GRANT_CACHE_TTL_MS) ?? undefined,
-      log,
-    }),
+    resolveGrant,
     resolveOwnerAccess: createModelBrokerOwnerAccessResolver(state),
     log,
     onMeteringError: (err) => logger.error("llm-broker usage metering failed", { err }),
+    ...(onBudgetInterruption ? { onBudgetInterruption } : {}),
+    ...(controlRouter ? { controlRouter } : {}),
     ...(sources.fetchImpl ? { fetchImpl: sources.fetchImpl } : {}),
     ...(sources.now ? { now: sources.now } : {}),
   });

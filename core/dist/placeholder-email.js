@@ -7,8 +7,19 @@ export function installPlaceholderEmailDomain(domain) {
         throw new Error(`not a placeholder email domain: ${JSON.stringify(domain)}`);
     globalThis[DOMAIN_SLOT] = domain;
 }
+function envPlaceholderEmailDomain() {
+    const raw = process.env.OCTOGEE_PLACEHOLDER_EMAIL_DOMAIN?.trim()
+        || process.env.PLACEHOLDER_EMAIL_DOMAIN?.trim();
+    if (!raw)
+        return undefined;
+    if (!DOMAIN_NAME.test(raw))
+        throw new Error(`not a placeholder email domain: ${JSON.stringify(raw)}`);
+    return raw;
+}
 function placeholderEmailDomain() {
-    return globalThis[DOMAIN_SLOT] ?? DEFAULT_PLACEHOLDER_EMAIL_DOMAIN;
+    return globalThis[DOMAIN_SLOT]
+        ?? envPlaceholderEmailDomain()
+        ?? DEFAULT_PLACEHOLDER_EMAIL_DOMAIN;
 }
 export function placeholderEmail(localPart) {
     return `${localPart}@${placeholderEmailDomain()}`;

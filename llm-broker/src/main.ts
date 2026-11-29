@@ -1,5 +1,7 @@
 import { lazyInstance } from "@octogee/core/lazy-instance";
 import { createPostgresModelBrokerUsageLedger } from "@octogee/core/model-broker-usage-ledger";
+import { platformRailRegistry } from "@octogee/core/model-broker/rails";
+import { createLedgerModelBrokerUsageStore } from "@octogee/core/model-broker/usage";
 import {
   createPlatformStatePool,
   platformDatabaseSettingsFromEnvironment,
@@ -9,7 +11,6 @@ import { platformStateUserAccountReader } from "@octogee/core/platform-state-use
 import { readSecret } from "@octogee/core/secret-store";
 import { createServiceLogger } from "@octogee/shared/server/service-logger";
 
-import { createLedgerModelBrokerUsageStore } from "@octogee/core/model-broker/usage";
 import { createPlatformLlmBrokerApp } from "./platform-app.js";
 
 const logger = createServiceLogger("llm-broker");
@@ -24,12 +25,14 @@ const usagePool = createPlatformStatePool(platformDatabaseSettingsFromEnvironmen
   applicationName: "llm-broker-usage",
   logger: databaseLogger,
 });
+const ledger = createPostgresModelBrokerUsageLedger(usagePool);
 
 const app = createPlatformLlmBrokerApp({
   env: process.env,
   state,
   accounts: platformStateUserAccountReader(state),
-  usageStore: createLedgerModelBrokerUsageStore(createPostgresModelBrokerUsageLedger(usagePool)),
+  usageStore: createLedgerModelBrokerUsageStore(ledger),
+  ledger,
   readSecret: (name) => readSecret(name),
   logger,
 });
@@ -38,7 +41,7 @@ const port = Number.parseInt(process.env.PORT || "3010", 10);
 app.listen(port, () => {
   logger.info("llm-broker listening", {
     port,
-    rails: ["operator"],
+    rails: platformRailRegistry().railIds,
     sha: process.env.BUILD_SHA || "unknown",
     node: process.version,
   });

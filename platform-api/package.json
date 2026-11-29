@@ -125,6 +125,10 @@
       "types": "./dist/octogee-api/src/lib/openclaw-profile-appearance.d.ts",
       "default": "./dist/octogee-api/src/lib/openclaw-profile-appearance.js"
     },
+    "./lib/product-event-emitter": {
+      "types": "./dist/octogee-api/src/lib/product-event-emitter.d.ts",
+      "default": "./dist/octogee-api/src/lib/product-event-emitter.js"
+    },
     "./lib/project-agent-delivery": {
       "types": "./dist/octogee-api/src/lib/project-agent-delivery.d.ts",
       "default": "./dist/octogee-api/src/lib/project-agent-delivery.js"
@@ -209,6 +213,10 @@
       "types": "./dist/octogee-api/src/lib/workspace-conversation.d.ts",
       "default": "./dist/octogee-api/src/lib/workspace-conversation.js"
     },
+    "./middleware/internal-upstream-proxy": {
+      "types": "./dist/octogee-api/src/middleware/internal-upstream-proxy.d.ts",
+      "default": "./dist/octogee-api/src/middleware/internal-upstream-proxy.js"
+    },
     "./middleware/tenant-binding": {
       "types": "./dist/octogee-api/src/middleware/tenant-binding.d.ts",
       "default": "./dist/octogee-api/src/middleware/tenant-binding.js"
@@ -236,6 +244,10 @@
     "./routes/agent-import-broker": {
       "types": "./dist/octogee-api/src/routes/agent-import-broker.d.ts",
       "default": "./dist/octogee-api/src/routes/agent-import-broker.js"
+    },
+    "./routes/agent-import-reaper": {
+      "types": "./dist/octogee-api/src/routes/agent-import-reaper.d.ts",
+      "default": "./dist/octogee-api/src/routes/agent-import-reaper.js"
     },
     "./routes/agent-models": {
       "types": "./dist/octogee-api/src/routes/agent-models.d.ts",
@@ -265,6 +277,10 @@
       "types": "./dist/octogee-api/src/routes/fleet-broker.d.ts",
       "default": "./dist/octogee-api/src/routes/fleet-broker.js"
     },
+    "./routes/internal/platform-state-api": {
+      "types": "./dist/octogee-api/src/routes/internal/platform-state-api.d.ts",
+      "default": "./dist/octogee-api/src/routes/internal/platform-state-api.js"
+    },
     "./routes/model-key-issuer": {
       "types": "./dist/octogee-api/src/routes/model-key-issuer.d.ts",
       "default": "./dist/octogee-api/src/routes/model-key-issuer.js"
@@ -276,6 +292,10 @@
     "./routes/openclaw-control-broker": {
       "types": "./dist/octogee-api/src/routes/openclaw-control-broker.d.ts",
       "default": "./dist/octogee-api/src/routes/openclaw-control-broker.js"
+    },
+    "./routes/openclaw-release": {
+      "types": "./dist/octogee-api/src/routes/openclaw-release.d.ts",
+      "default": "./dist/octogee-api/src/routes/openclaw-release.js"
     },
     "./routes/openclaw-runtime-broker": {
       "types": "./dist/octogee-api/src/routes/openclaw-runtime-broker.d.ts",

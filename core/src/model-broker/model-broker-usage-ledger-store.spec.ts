@@ -1,25 +1,29 @@
 import { describe, expect, it } from "vitest";
-import type {
-  ModelBrokerSpendTotals,
-  ModelBrokerUsageLedger,
-  ModelBrokerUsageLedgerEntry,
+import {
+  createInMemoryModelBrokerUsageLedger,
+  type ModelBrokerSpendTotals,
+  type ModelBrokerUsageLedger,
+  type ModelBrokerUsageLedgerEntry,
 } from "../model-broker-usage-ledger.js";
 import { rateWindowStartMs, usageWindowStartMs, weekWindowStartMs } from "@octogee/shared/types/model-broker-usage";
 
+import type { FundedBudgetLedgerRef } from "./budget.js";
 import { createLedgerModelBrokerUsageStore, usageExpiresAt, type ModelBrokerUsageRecordInput } from "./usage.js";
 
 const NOW = 1_800_000_123_456;
 
 function ledgerOf(spend: Record<string, ModelBrokerSpendTotals> = {}) {
+  const base = createInMemoryModelBrokerUsageLedger();
   const entries: ModelBrokerUsageLedgerEntry[] = [];
   const reservations: Array<[string, number]> = [];
   const ledger: ModelBrokerUsageLedger = {
+    ...base,
     record: async (entry) => {
       entries.push(entry);
-      return true;
+      return base.record(entry);
     },
     readSpend: async (ownerKey, period, startMs) =>
-      spend[`${ownerKey}|${period}|${startMs}`] ?? { requestCount: 0, totalTokens: 0, costUsd: 0, chargeUsd: 0 },
+      spend[`${ownerKey}|${period}|${startMs}`] ?? base.readSpend(ownerKey, period, startMs),
     reserveRequest: async (rateKey, startMs) => {
       reservations.push([rateKey, startMs]);
       return reservations.length;
@@ -44,6 +48,14 @@ function call(overrides: Partial<ModelBrokerUsageRecordInput> = {}): ModelBroker
     ...overrides,
   };
 }
+
+const fundedRef: FundedBudgetLedgerRef = {
+  ownerUid: "uid-lin",
+  ledgerCollection: "model_broker_funded_budgets",
+  ledgerKey: "budget-1",
+  ledgerBinding: { grantId: "grant-1", revision: 2 },
+  ledgerRetentionMs: 60_000,
+};
 
 describe("model broker usage kept in the platform ledger", () => {
   it("records a priced call against the owner's spend window and week", async () => {
@@ -91,14 +103,51 @@ describe("model broker usage kept in the platform ledger", () => {
     expect(entries[0].spendPeriods).toEqual([]);
   });
 
-  it.each([
-    ["a balance debit", { balanceDebit: { collection: "balances", ownerUid: "uid-lin" } }],
-    ["a funded budget", { fundedBudget: { ledgerKey: "budget-1" } as ModelBrokerUsageRecordInput["fundedBudget"] }],
-  ])("refuses %s, which no platform rail keeps", async (_label, overrides) => {
+  it("records balance debits and reads the owner's balance through the ledger", async () => {
     const { ledger, entries } = ledgerOf();
+    const store = createLedgerModelBrokerUsageStore(ledger);
+    await ledger.adjustBalance({ idempotencyKey: "seed-1", ownerUid: "uid-lin", deltaUsd: 10, nowMs: NOW });
 
-    await expect(createLedgerModelBrokerUsageStore(ledger).recordUsage(call(overrides))).rejects.toThrow(/platform usage ledger/);
-    expect(entries).toEqual([]);
+    await store.recordUsage(call({
+      countsTowardSpendWindow: false,
+      priceMultiplier: 1.5,
+      balanceDebit: { collection: "model_broker_balances", ownerUid: "uid-lin" },
+    }));
+
+    expect(entries[0]).toMatchObject({
+      balanceDebitOwnerUid: "uid-lin",
+      costUsd: 3,
+      chargeUsd: 4.5,
+    });
+    await expect(store.readBalance({ collection: "model_broker_balances", ownerUid: "uid-lin" })).resolves.toBeCloseTo(5.5, 8);
+  });
+
+  it("records funded budget charges and verifies binding on read", async () => {
+    const { ledger } = ledgerOf();
+    const store = createLedgerModelBrokerUsageStore(ledger);
+    await ledger.upsertFundedBudget({
+      ledgerKey: fundedRef.ledgerKey,
+      ownerUid: fundedRef.ownerUid,
+      binding: fundedRef.ledgerBinding,
+      expiresAtMs: NOW + 120_000,
+      nowMs: NOW,
+    });
+
+    await store.recordUsage(call({
+      countsTowardSpendWindow: false,
+      fundedBudget: fundedRef,
+    }));
+
+    await expect(store.readFundedBudgetLedger(fundedRef)).resolves.toEqual({
+      chargeUsd: 3,
+      requestCount: 1,
+      totalTokens: 1_000_000,
+      updatedAt: NOW,
+    });
+    await expect(store.readFundedBudgetLedger({
+      ...fundedRef,
+      ledgerBinding: { grantId: "grant-1", revision: 99 },
+    })).resolves.toBeNull();
   });
 
   it("reads the owner's spend for the current window and week", async () => {

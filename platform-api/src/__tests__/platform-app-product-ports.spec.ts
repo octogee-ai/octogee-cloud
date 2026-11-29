@@ -29,6 +29,7 @@ const { NO_CONNECTOR_DISCONNECTED, connectorDisconnected, installConnectorDiscon
 const { noUserAccounts } = await import("@octogee/core/user-account");
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   installProjectPresentation(NO_PROJECT_PRESENTATION);
   installWorkspaceStorageAccounting(NO_WORKSPACE_STORAGE_ACCOUNTING);
   installProjectAgentDeliveryIntents(NO_PROJECT_AGENT_DELIVERY_INTENTS);
@@ -167,5 +168,14 @@ describe("createPlatformApp product ports", () => {
     createPlatformApp({ product: productWith({ projectCreateAdmission: admission }) });
 
     expect(projectCreateAdmission()).toBe(admission);
+  });
+
+  it("installs webhook fallback for connector disconnect when PRODUCT_EVENTS_WEBHOOK_URL is configured and no product callback is supplied", () => {
+    vi.stubEnv("PRODUCT_EVENTS_WEBHOOK_URL", "http://product-api.internal:3002");
+    vi.stubEnv("INTERNAL_PROXY_SIGNING_KEY", "test-signing-key");
+
+    createPlatformApp();
+
+    expect(connectorDisconnected()).not.toBe(NO_CONNECTOR_DISCONNECTED);
   });
 });

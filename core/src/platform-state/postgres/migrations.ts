@@ -1420,6 +1420,44 @@ ALTER TABLE operations
   ADD COLUMN stall_park jsonb CHECK (stall_park IS NULL OR jsonb_typeof(stall_park) = 'object');
 `;
 
+const MODEL_BROKER_CONTROL_LEDGER = String.raw`
+ALTER TABLE model_broker_usage_events ADD COLUMN IF NOT EXISTS seq BIGSERIAL NOT NULL;
+CREATE INDEX IF NOT EXISTS model_broker_usage_events_seq_idx ON model_broker_usage_events (seq);
+CREATE INDEX IF NOT EXISTS model_broker_usage_events_owner_idx ON model_broker_usage_events (owner_key);
+
+CREATE TABLE model_broker_owner_grants (
+  owner_uid   text PRIMARY KEY CHECK (owner_uid <> ''),
+  grant_json  jsonb NOT NULL CHECK (jsonb_typeof(grant_json) = 'object'),
+  updated_at  bigint NOT NULL
+);
+
+CREATE TABLE model_broker_balances (
+  owner_uid   text PRIMARY KEY CHECK (owner_uid <> ''),
+  balance_usd double precision NOT NULL,
+  updated_at  bigint NOT NULL
+);
+
+CREATE TABLE model_broker_balance_adjustments (
+  idempotency_key text PRIMARY KEY CHECK (idempotency_key <> ''),
+  owner_uid       text NOT NULL CHECK (owner_uid <> ''),
+  delta_usd       double precision NOT NULL,
+  created_at      bigint NOT NULL
+);
+CREATE INDEX model_broker_balance_adjustments_owner_idx ON model_broker_balance_adjustments (owner_uid);
+
+CREATE TABLE model_broker_funded_budgets (
+  ledger_key    text PRIMARY KEY CHECK (ledger_key <> ''),
+  owner_uid     text NOT NULL CHECK (owner_uid <> ''),
+  binding       jsonb NOT NULL CHECK (jsonb_typeof(binding) = 'object'),
+  charge_usd    double precision NOT NULL DEFAULT 0 CHECK (charge_usd >= 0),
+  request_count bigint NOT NULL DEFAULT 0 CHECK (request_count >= 0),
+  total_tokens  bigint NOT NULL DEFAULT 0 CHECK (total_tokens >= 0),
+  updated_at    bigint NOT NULL,
+  expires_at    bigint NOT NULL
+);
+CREATE INDEX model_broker_funded_budgets_owner_idx ON model_broker_funded_budgets (owner_uid);
+`;
+
 export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 1, name: "core-schema", sql: CORE_SCHEMA },
   { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1448,4 +1486,5 @@ export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 25, name: "native-scheduler-export", sql: NATIVE_SCHEDULER_EXPORT },
   { version: 26, name: "ephemeral-gateway-recovery-state", sql: EPHEMERAL_GATEWAY_RECOVERY_STATE },
   { version: 27, name: "operation-stall-park", sql: OPERATION_STALL_PARK },
+  { version: 28, name: "model-broker-control-ledger", sql: MODEL_BROKER_CONTROL_LEDGER },
 ];

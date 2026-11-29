@@ -177,7 +177,8 @@ export async function readByotSnapshotProjection(users, uid) {
 }
 export function mapUserDocToSnapshot(uid, data, channels) {
     const slug = deriveSlug(uid, data);
-    const planInputs = userEntitlements().pickInputs(data);
+    const entitlements = userEntitlements();
+    const planInputs = entitlements.pickInputs(data);
     return {
         uid,
         slug,
@@ -186,7 +187,9 @@ export function mapUserDocToSnapshot(uid, data, channels) {
         ...snapshotIdentity(data, slug),
         ...snapshotProvisioning(data),
         planInputs,
-        contextTemplateKey: userEntitlements().seedContextTemplateKey(planInputs),
+        resolvedPolicy: entitlements.policy(planInputs),
+        contextFilePolicy: entitlements.contextFilePolicy(planInputs),
+        contextTemplateKey: entitlements.seedContextTemplateKey(planInputs),
         persona: null,
     };
 }

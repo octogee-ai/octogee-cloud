@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { MalformedRecordError } from "@octogee/core/platform-state";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { mapSaToTenant } from "../sa-to-tenant.js";
@@ -411,5 +411,49 @@ describe("mapSaToTenant", () => {
       result: "ok_platform",
       tenant: { kind: "platform", actor: "npm-cache-proxy" },
     });
+    await expect(
+      mapSaToTenant(
+        createDocumentFixtureStore({}),
+        { namespace: "octogee", saName: "octogee-product-api" },
+        "octogee",
+      ),
+    ).resolves.toEqual({
+      attached: true,
+      result: "ok_platform",
+      tenant: { kind: "platform", actor: "product-api" },
+    });
   });
+
+  it("honors PRODUCT_API_SERVICE_ACCOUNT override for the product-api platform actor", async () => {
+    vi.stubEnv("PRODUCT_API_SERVICE_ACCOUNT", "custom-product-api-sa");
+    try {
+      await expect(
+        mapSaToTenant(
+          createDocumentFixtureStore({}),
+          { namespace: "octogee", saName: "custom-product-api-sa" },
+          "octogee",
+        ),
+      ).resolves.toEqual({
+        attached: true,
+        result: "ok_platform",
+        tenant: { kind: "platform", actor: "product-api" },
+      });
+      await expect(
+        mapSaToTenant(
+          createDocumentFixtureStore({}),
+          { namespace: "octogee", saName: "octogee-product-api" },
+          "octogee",
+        ),
+      ).resolves.toEqual({
+        attached: false,
+        result: "unknown_tenant",
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
