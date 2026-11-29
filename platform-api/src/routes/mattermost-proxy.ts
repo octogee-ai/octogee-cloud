@@ -120,23 +120,27 @@ export function parseCreatedPostEvent(status: number, body: string): ChatPostCre
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
   const record = parsed as Record<string, unknown>;
-  if (typeof record.id !== "string" || !record.id || typeof record.channel_id !== "string" || !record.channel_id) {
+  if (
+    typeof record.id !== "string" || !record.id
+    || typeof record.channel_id !== "string" || !record.channel_id
+    || typeof record.user_id !== "string" || !record.user_id
+  ) {
     return null;
   }
   return {
     postId: record.id,
     channelId: record.channel_id,
-    userId: typeof record.user_id === "string" ? record.user_id : "",
-    message: typeof record.message === "string" ? record.message : "",
-    type: typeof record.type === "string" ? record.type : "",
-    rootId: typeof record.root_id === "string" ? record.root_id : "",
+    userId: record.user_id,
+    ...(typeof record.message === "string" ? { message: record.message } : {}),
+    ...(typeof record.type === "string" ? { type: record.type } : {}),
+    ...(typeof record.root_id === "string" ? { rootId: record.root_id } : {}),
   };
 }
 
 export function createMmRestProxyHandler(
   store: Pick<PlatformStateRepositories, "users" | "workspaces">,
   notifications?: Pick<ProductNotifications, "createPostObserver">,
-  productEventEmitter?: Pick<ProductEventEmitter, "emitChatPostCreated"> | null,
+  productEventEmitter?: Pick<ProductEventEmitter, "chatPostsEnabled" | "emitChatPostCreated"> | null,
 ): (req: Request, res: Response) => void {
   let postObserver: CreatedPostObserver | null = null;
   const observer = (): CreatedPostObserver | null => {
@@ -151,7 +155,8 @@ export function createMmRestProxyHandler(
       return;
     }
     const authorization = req.headers.authorization;
-    const shouldCapture = notifications !== undefined || Boolean(productEventEmitter);
+    const emitChatPosts = Boolean(productEventEmitter?.chatPostsEnabled);
+    const shouldCapture = notifications !== undefined || emitChatPosts;
     forwardMmRest(
       {
         mmInternalUrl: MM_INTERNAL_URL,
@@ -159,7 +164,7 @@ export function createMmRestProxyHandler(
         captureResponse: (incoming) => shouldCapture && isCreatePostRequest(incoming.method, incoming.url),
         onCapturedResponse: (captured) => {
           void observer()?.handleCreatedPost({ ...captured, authorization });
-          if (productEventEmitter) {
+          if (emitChatPosts && productEventEmitter) {
             const event = parseCreatedPostEvent(captured.status, captured.body);
             if (event) productEventEmitter.emitChatPostCreated(event);
           }

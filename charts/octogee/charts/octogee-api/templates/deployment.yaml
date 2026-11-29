@@ -175,6 +175,10 @@ spec:
             - name: PRODUCT_EVENTS_WEBHOOK_URL
               value: {{ . | quote }}
             {{- end }}
+            {{- if .Values.productEventsIncludeChatPosts }}
+            - name: PRODUCT_EVENTS_INCLUDE_CHAT_POSTS
+              value: "true"
+            {{- end }}
             {{- with (.Values.oidc).issuer }}
             - name: USER_OIDC_ISSUER
               value: {{ . | quote }}

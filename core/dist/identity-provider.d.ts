@@ -31,5 +31,8 @@ export interface JwksOidcIdentityProviderOptions {
     readonly defaultCacheTtlSeconds?: number;
     readonly forcedRefreshCooldownMs?: number;
 }
+export declare class JwksUnavailableError extends Error {
+    constructor(message: string, options?: ErrorOptions);
+}
 export declare function createJwksOidcIdentityProvider(options: JwksOidcIdentityProviderOptions): IdentityProvider;
 export declare function oidcIdentityFromEnvironment(env: Record<string, string | undefined>): IdentityProvider | null;

@@ -1,7 +1,7 @@
 import { generateKeyPairSync, sign } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
-import { createJwksOidcIdentityProvider } from "@octogee/core/identity-provider";
+import { createJwksOidcIdentityProvider, JwksUnavailableError } from "@octogee/core/identity-provider";
 import {
   agentChannelPurpose,
   defaultAgentChannelPurpose,
@@ -85,7 +85,7 @@ describe("OIDC user identity provider and stock boot config", () => {
     expect(loaded).toMatchObject({ workspaceId: "ada" });
   });
 
-  it("wraps invalid JWT failures as UserCredentialRejected and propagates JWKS availability failures", async () => {
+  it("wraps invalid JWT failures (including messages mentioning network or TypeError) as UserCredentialRejected and propagates JwksUnavailableError", async () => {
     const store = createDocumentFixtureStore({});
     const fallbackVerifyBearer = vi.fn(async () => ({ uid: "mm-user", authTime: null }));
 
@@ -93,7 +93,7 @@ describe("OIDC user identity provider and stock boot config", () => {
       oidcProvider: {
         issuers: ["https://issuer.example.test"],
         verifyBearer: async () => {
-          throw new Error("the OIDC token has expired");
+          throw new Error("the OIDC token failed network-scope claim check");
         },
       },
       fallbackVerifyBearer,
@@ -104,19 +104,36 @@ describe("OIDC user identity provider and stock boot config", () => {
       (err: unknown) => isUserCredentialRejected(err),
     );
 
-    const unavailableProvider = createOidcUserIdentityProvider({
+    const typeErrorProvider = createOidcUserIdentityProvider({
       oidcProvider: {
         issuers: ["https://issuer.example.test"],
         verifyBearer: async () => {
-          throw new Error("failed to fetch JWKS (503)");
+          throw new TypeError("malformed jwt claim type");
         },
       },
       fallbackVerifyBearer,
       store,
     });
 
-    await expect(unavailableProvider.verifyBearer("aaa.bbb.ccc")).rejects.toSatisfy(
-      (err: unknown) => err instanceof Error && !isUserCredentialRejected(err),
+    await expect(typeErrorProvider.verifyBearer("aaa.bbb.ccc")).rejects.toSatisfy(
+      (err: unknown) => isUserCredentialRejected(err),
+    );
+
+    const unavailableProvider = createOidcUserIdentityProvider({
+      oidcProvider: createJwksOidcIdentityProvider({
+        issuer: "https://issuer.example.test",
+        audience: "proj-1",
+        jwksUri: "https://issuer.example.test/jwks.json",
+        fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(new Response("down", { status: 503 })),
+      }),
+      fallbackVerifyBearer,
+      store,
+    });
+
+    const header = Buffer.from(JSON.stringify({ alg: "RS256", kid: "k1" })).toString("base64url");
+    const payload = Buffer.from(JSON.stringify({ sub: "u1" })).toString("base64url");
+    await expect(unavailableProvider.verifyBearer(`${header}.${payload}.sig`)).rejects.toSatisfy(
+      (err: unknown) => err instanceof JwksUnavailableError && !isUserCredentialRejected(err),
     );
   });
 

@@ -284,19 +284,39 @@ function validateOidcClaims(payloadB64: string, context: OidcClaimContext): Veri
   return { ownerId: claims.sub, email, operator: false };
 }
 
+export class JwksUnavailableError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "JwksUnavailableError";
+  }
+}
+
 async function fetchAndParseJwks(
   jwksUri: string,
   fetchImpl: typeof fetch,
   defaultTtlMs: number,
   now: () => number,
 ): Promise<{ jwks: CachedJwks; fetchedAtMs: number }> {
-  const response = await fetchImpl(jwksUri);
-  if (!response.ok) {
-    throw new Error(`failed to fetch JWKS (${response.status})`);
+  let response: Response;
+  try {
+    response = await fetchImpl(jwksUri);
+  } catch (error) {
+    throw new JwksUnavailableError(
+      `failed to fetch JWKS: ${error instanceof Error ? error.message : String(error)}`,
+      { cause: error },
+    );
   }
-  const body = (await response.json()) as { keys?: unknown };
+  if (!response.ok) {
+    throw new JwksUnavailableError(`failed to fetch JWKS (${response.status})`);
+  }
+  let body: { keys?: unknown };
+  try {
+    body = (await response.json()) as { keys?: unknown };
+  } catch (error) {
+    throw new JwksUnavailableError("JWKS response is not valid JSON", { cause: error });
+  }
   if (!body || !Array.isArray(body.keys)) {
-    throw new Error("JWKS response contains no keys array");
+    throw new JwksUnavailableError("JWKS response contains no keys array");
   }
   const all: CachedJwk[] = [];
   const byKid = new Map<string, CachedJwk[]>();

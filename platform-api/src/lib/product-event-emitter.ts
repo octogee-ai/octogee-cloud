@@ -23,14 +23,15 @@ export interface ChatPostCreatedEvent {
   readonly postId: string;
   readonly channelId: string;
   readonly userId: string;
-  readonly message: string;
-  readonly type: string;
-  readonly rootId: string;
+  readonly message?: string;
+  readonly type?: string;
+  readonly rootId?: string;
 }
 
 export interface ProductEventEmitterOptions {
   webhookUrl: string;
   signingKey: string;
+  includeChatPosts?: boolean;
   timeoutMs?: number;
   fetchImpl?: typeof fetch;
   nowSeconds?: () => number;
@@ -39,6 +40,7 @@ export interface ProductEventEmitterOptions {
 }
 
 export interface ProductEventEmitter {
+  readonly chatPostsEnabled: boolean;
   emit(kind: ProductEventKind, payload: Record<string, unknown>): void;
   deliver(kind: ProductEventKind, payload: Record<string, unknown>): Promise<void>;
   onUserProvisioned(report: ProvisionedUserReport): Promise<void>;
@@ -141,7 +143,10 @@ export function createProductEventEmitter(opts: ProductEventEmitterOptions): Pro
     void deliver(kind, payload);
   };
 
+  const chatPostsEnabled = opts.includeChatPosts === true;
+
   return {
+    chatPostsEnabled,
     emit,
     deliver,
     onUserProvisioned: async (report: ProvisionedUserReport): Promise<void> => {
@@ -178,13 +183,14 @@ export function createProductEventEmitter(opts: ProductEventEmitterOptions): Pro
       });
     },
     emitChatPostCreated: (post: ChatPostCreatedEvent): void => {
+      if (!chatPostsEnabled) return;
       emit("chat.post.created", {
         postId: post.postId,
         channelId: post.channelId,
         userId: post.userId,
-        message: post.message,
-        type: post.type,
-        rootId: post.rootId,
+        ...(post.message !== undefined ? { message: post.message } : {}),
+        ...(post.type !== undefined ? { type: post.type } : {}),
+        ...(post.rootId !== undefined ? { rootId: post.rootId } : {}),
       });
     },
   };
@@ -196,9 +202,11 @@ export function productEventEmitterFromEnv(
 ): ProductEventEmitter | null {
   const webhookUrl = env.PRODUCT_EVENTS_WEBHOOK_URL?.trim();
   if (!webhookUrl) return null;
+  const includeChatPosts = env.PRODUCT_EVENTS_INCLUDE_CHAT_POSTS?.trim().toLowerCase() === "true";
   return createProductEventEmitter({
     webhookUrl,
     signingKey: env.INTERNAL_PROXY_SIGNING_KEY ?? "",
+    includeChatPosts,
     ...overrides,
   });
 }

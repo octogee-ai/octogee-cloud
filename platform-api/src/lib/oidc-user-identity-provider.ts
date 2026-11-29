@@ -1,4 +1,8 @@
-import { oidcIdentityFromEnvironment, type IdentityProvider } from "@octogee/core/identity-provider";
+import {
+  JwksUnavailableError,
+  oidcIdentityFromEnvironment,
+  type IdentityProvider,
+} from "@octogee/core/identity-provider";
 import { installAgentChannelPurpose } from "@octogee/core/mattermost/agent-channel-purpose";
 import {
   UserCredentialRejected,
@@ -12,16 +16,6 @@ import {
 } from "./mattermost-user-identity-provider.js";
 
 const JWT_SEGMENT_RE = /^[A-Za-z0-9_-]+$/u;
-const AVAILABILITY_ERROR_PATTERNS = [
-  /failed to fetch jwks/i,
-  /jwks response/i,
-  /fetch failed/i,
-  /econnrefused/i,
-  /enotfound/i,
-  /etimedout/i,
-  /abort/i,
-  /network/i,
-];
 
 export function looksLikeJwt(token: string): boolean {
   const parts = token.split(".");
@@ -42,12 +36,6 @@ function extractJwtAuthTime(token: string): number | null {
   return null;
 }
 
-function isAvailabilityError(error: unknown): boolean {
-  if (error instanceof TypeError) return true;
-  const message = error instanceof Error ? error.message : String(error);
-  return AVAILABILITY_ERROR_PATTERNS.some((pattern) => pattern.test(message));
-}
-
 export function createOidcUserIdentityProvider(options: {
   readonly oidcProvider: IdentityProvider;
   readonly fallbackVerifyBearer: UserIdentityProvider["verifyBearer"];
@@ -65,7 +53,7 @@ export function createOidcUserIdentityProvider(options: {
           authTime: extractJwtAuthTime(token),
         };
       } catch (error) {
-        if (error instanceof UserCredentialRejected || isAvailabilityError(error)) {
+        if (error instanceof UserCredentialRejected || error instanceof JwksUnavailableError) {
           throw error;
         }
         throw new UserCredentialRejected(error instanceof Error ? error.message : String(error));

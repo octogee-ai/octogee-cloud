@@ -41,10 +41,25 @@ describe("Mattermost proxy created-post observer", () => {
     expect(handleCreatedPost).toHaveBeenCalledWith({ status: 201, body: "{}", authorization: "Bearer t" });
   });
 
-  it("emits chat.post.created to ProductEventEmitter on 201 without leaking authorization tokens", () => {
+  it("does not capture created posts when chatPostsEnabled is false", () => {
     const emitChatPostCreated = vi.fn();
 
-    createMmRestProxyHandler(createDocumentFixtureStore({}), undefined, { emitChatPostCreated })(req, res);
+    createMmRestProxyHandler(createDocumentFixtureStore({}), undefined, {
+      chatPostsEnabled: false,
+      emitChatPostCreated,
+    })(req, res);
+
+    expect(forwardedOptions().captureResponse(req)).toBe(false);
+    expect(emitChatPostCreated).not.toHaveBeenCalled();
+  });
+
+  it("emits chat.post.created to ProductEventEmitter on 201 when opted in without leaking authorization tokens", () => {
+    const emitChatPostCreated = vi.fn();
+
+    createMmRestProxyHandler(createDocumentFixtureStore({}), undefined, {
+      chatPostsEnabled: true,
+      emitChatPostCreated,
+    })(req, res);
     const options = forwardedOptions();
     expect(options.captureResponse(req)).toBe(true);
 
@@ -73,15 +88,29 @@ describe("Mattermost proxy created-post observer", () => {
     expect(JSON.stringify(emitChatPostCreated.mock.calls[0])).not.toContain("Bearer t");
   });
 
-  it("ignores non-201 responses and malformed JSON when emitting chat.post.created", () => {
+  it("ignores non-201 responses, malformed JSON, and posts missing required user_id without coercing optional fields", () => {
     const emitChatPostCreated = vi.fn();
 
-    createMmRestProxyHandler(createDocumentFixtureStore({}), undefined, { emitChatPostCreated })(req, res);
+    createMmRestProxyHandler(createDocumentFixtureStore({}), undefined, {
+      chatPostsEnabled: true,
+      emitChatPostCreated,
+    })(req, res);
     const options = forwardedOptions();
-    options.onCapturedResponse({ status: 400, body: JSON.stringify({ id: "p1", channel_id: "c1" }) });
+    options.onCapturedResponse({ status: 400, body: JSON.stringify({ id: "p1", channel_id: "c1", user_id: "u1" }) });
     options.onCapturedResponse({ status: 201, body: "not-json" });
     options.onCapturedResponse({ status: 201, body: JSON.stringify({ id: "" }) });
+    options.onCapturedResponse({ status: 201, body: JSON.stringify({ id: "p1", channel_id: "c1" }) });
 
     expect(emitChatPostCreated).not.toHaveBeenCalled();
+
+    options.onCapturedResponse({
+      status: 201,
+      body: JSON.stringify({ id: "p2", channel_id: "c2", user_id: "u2" }),
+    });
+    expect(emitChatPostCreated).toHaveBeenCalledWith({
+      postId: "p2",
+      channelId: "c2",
+      userId: "u2",
+    });
   });
 });

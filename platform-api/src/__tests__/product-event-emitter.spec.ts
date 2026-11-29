@@ -106,15 +106,31 @@ describe("product event emitter", () => {
     expect(notifHeaders["x-octogee-event-id"]).toBe("sec-42");
   });
 
-  it("emits chat.post.created without secrets or authorization headers", async () => {
+  it("keeps chat.post.created off by default and emits when includeChatPosts is enabled", async () => {
     const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response("{}", { status: 202 }));
+    const defaultEmitter = createProductEventEmitter({
+      webhookUrl: "http://product-api.internal:3002",
+      signingKey: SIGNING_KEY,
+      fetchImpl: fetchMock,
+    });
+    expect(defaultEmitter.chatPostsEnabled).toBe(false);
+    defaultEmitter.emitChatPostCreated({
+      postId: "post-disabled",
+      channelId: "ch-1",
+      userId: "mm-u1",
+      message: "not sent",
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+
     const emitter = createProductEventEmitter({
       webhookUrl: "http://product-api.internal:3002",
       signingKey: SIGNING_KEY,
+      includeChatPosts: true,
       fetchImpl: fetchMock,
       nowSeconds: () => 1_750_000_300,
       generateEventId: () => "evt-post-1",
     });
+    expect(emitter.chatPostsEnabled).toBe(true);
 
     emitter.emitChatPostCreated({
       postId: "post-1",
