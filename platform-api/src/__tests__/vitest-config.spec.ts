@@ -15,7 +15,7 @@ interface VitestConfig {
 }
 
 describe("octogee-api vitest configs", () => {
-  it("loads the deployment target fixture and offline runtime setup and keeps route reuse serial", () => {
+  it("loads the deployment target fixture and offline runtime setup with parallel file execution", () => {
     const cfg = unitConfig as VitestConfig;
 
     expect(cfg.test?.setupFiles).toEqual([
@@ -24,7 +24,7 @@ describe("octogee-api vitest configs", () => {
       "./src/test-setup/loopback-listen.ts",
       "./src/test-setup/runtime-env.ts",
     ]);
-    expect(cfg.test?.fileParallelism).toBe(false);
+    expect(cfg.test?.fileParallelism).not.toBe(false);
     expect(cfg.test?.testTimeout).toBe(15_000);
   });
 });
