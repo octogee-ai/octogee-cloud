@@ -1043,6 +1043,14 @@ describe("tier-derived agent tools — house_only trims the model-visible tool s
     expect(patch?.agents.list[0].tools).toEqual(HOUSE_MODEL_DEFAULT_AGENT_TOOLS);
   });
 
+  it("retains gateway tools when a tool-enabled account uses the house model", () => {
+    const patch = byosDefaultAgentConfigPatch({
+      slug: "tester-70", model: "platform-meta/muse-ember-1.0", source: "house-model", inheritTools: true,
+    });
+    expect(patch?.agents.list[0].model).toEqual({ primary: "platform-meta/muse-ember-1.0", fallbacks: [] });
+    expect(patch?.agents.list[0]).not.toHaveProperty("tools");
+  });
+
   it("catalog-access (BYOK) entry carries NO tools override — inherits the gateway default", () => {
     const patch = byosDefaultAgentConfigPatch({ slug: "tester-70", provider: "openai" });
     expect(patch?.agents.list[0]).not.toHaveProperty("tools");
@@ -4116,7 +4124,7 @@ describe("wire-supplied resolvedPolicy under staticUserEntitlements", () => {
     }
   });
 
-  it("syncByotForUser passes houseOnly=true from wire-supplied resolvedPolicy even under staticUserEntitlements", async () => {
+  it("syncByotForUser pins project defaults from wire-supplied resolvedPolicy even under staticUserEntitlements", async () => {
     const previous = userEntitlements();
     installUserEntitlements(staticUserEntitlements);
     try {
@@ -4154,7 +4162,7 @@ describe("wire-supplied resolvedPolicy under staticUserEntitlements", () => {
       expect(applyAgentModelOverrides).toHaveBeenCalledWith(
         "tester-70",
         undefined,
-        { houseOnly: true },
+        { houseOnly: false, projectAgentDefault: { primary: "platform-openai/gpt-5.4-mini", fallbacks: [] } },
       );
     } finally {
       installUserEntitlements(previous);

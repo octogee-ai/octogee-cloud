@@ -16,11 +16,10 @@ import {
   type AgentModelSelections,
 } from "@octogee/shared/types/agent-models";
 import { resolveUserByosubCredentialRefs } from "@octogee/shared/types/model-credentials";
-import { agentModelCatalog } from "../lib/agent-model-catalog.js";
+import { agentModelCatalog, houseModelOption } from "../lib/agent-model-catalog.js";
 import { userEntitlements } from "@octogee/shared/types/user-entitlements";
 import {
   userAgentModelDefaultFromDoc,
-  type UserAgentModelDefault,
 } from "@octogee/shared/types/platform-config";
 
 const router: Router = Router();
@@ -51,16 +50,17 @@ async function readModelCredential(uid: string): Promise<ModelCredentialRecord |
 // empty "Choose a model…". An unreadable doc serves the compiled default.
 async function platformAgentModelDefault(
   logWarn: (msg: string) => void,
-): Promise<UserAgentModelDefault> {
+) {
   try {
-    return userAgentModelDefaultFromDoc((await platformStateStore.config.platform.get("models"))?.value);
+    const config = (await platformStateStore.config.platform.get("models"))?.value;
+    return { platformDefault: userAgentModelDefaultFromDoc(config), houseModel: houseModelOption(config?.freeTierModelRef) };
   } catch (err) {
     logWarn(
       `[agent-models] platform default dial read failed — serving the compiled default: ${
         err instanceof Error ? err.message : String(err)
       }`,
     );
-    return userAgentModelDefaultFromDoc(undefined);
+    return { platformDefault: userAgentModelDefaultFromDoc(undefined), houseModel: houseModelOption(undefined) };
   }
 }
 
@@ -112,23 +112,25 @@ function triggerAgentModelSync(args: {
 router.get("/", authenticationFailureLimit, requireAuthenticatedUid, authenticatedRequestLimit(120), requireActiveAccount, async (req: Request, res: Response, next: NextFunction) => {
   try {
     const uid = req.uid!;
-    const [selections, platformDefault, subscriptionProviders] = await Promise.all([
+    const [selections, defaults, subscriptionProviders] = await Promise.all([
       readAgentModelSelections(platformStateStore.users, uid),
       platformAgentModelDefault((m) => logger.warn(m)),
       readSubscriptionProviders(uid),
     ]);
     const policy = userEntitlements().policy(req.user ?? {});
     const slug = slugFromRequest(req);
+    const byosub = subscriptionProviders.length > 0 && await isIsolatedRuntime(req);
     res.json({
       ...userEntitlements().productProjection?.agentModels(req.user ?? {}),
-      modelAccess: policy.modelAccess,
+      modelAccess: byosub ? "catalog" : policy.modelAccess,
       builderTools: policy.toolAccess,
       ...(slug ? { coachAgentId: `octogee-${slug}-coach` } : {}),
-      byosub: subscriptionProviders.length > 0 && await isIsolatedRuntime(req),
+      byosub,
       subscriptionProviders,
       catalog: agentModelCatalog(subscriptionProviders),
       selections,
-      platformDefault,
+      platformDefault: defaults.platformDefault,
+      ...(policy.modelAccess === "house_only" && !byosub ? { lockedModel: defaults.houseModel } : {}),
     });
   } catch (e) { next(e); }
 });
@@ -149,8 +151,10 @@ async function gateSelectionRequest(
     return { ok: false, status: 403, error: `Agent ${agentId} is not yours` };
   }
   const policy = userEntitlements().policy(req.user ?? {});
-  if (policy.modelAccess === "house_only") {
-    return { ok: false, status: 402, error: "The model picker is available on paid plans" };
+  const subscriptionProviders = await readSubscriptionProviders(uid);
+  const byosub = subscriptionProviders.length > 0 && await isIsolatedRuntime(req);
+  if (policy.modelAccess === "house_only" && !byosub) {
+    return { ok: false, status: 402, error: "Model selection is locked on the Free allowance." };
   }
 
   if (!opts.requireSelection) {
@@ -161,8 +165,8 @@ async function gateSelectionRequest(
   if (!selection) {
     return { ok: false, status: 400, error: "primary (and optional fallbacks) must be valid model refs" };
   }
-  const [credential, subscriptionProviders] = await Promise.all([readModelCredential(uid), readSubscriptionProviders(uid)]);
-  if (!(subscriptionProviders.length > 0 && await isIsolatedRuntime(req))) {
+  const credential = await readModelCredential(uid);
+  if (!byosub) {
     const allowed = new Set(platformModelRefs());
     const strangers = [selection.primary, ...selection.fallbacks].filter((ref) => !allowed.has(ref));
     if (strangers.length > 0) {
