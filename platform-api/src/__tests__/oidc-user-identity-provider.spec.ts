@@ -1,5 +1,5 @@
 import { generateKeyPairSync, sign } from "node:crypto";
-import type { Request, Response } from "express";
+import type { Request, Response as ExpressResponse } from "express";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import {
@@ -143,7 +143,7 @@ describe("OIDC user identity provider and stock boot config", () => {
     );
 
     const invokeMiddleware = async (
-      mw: (req: Request, res: Response, next: () => void) => void,
+      mw: (req: Request, res: ExpressResponse, next: () => void) => void,
       req: Partial<Request>,
     ): Promise<{ status: number | null; body: unknown; nextCalled: boolean }> =>
       new Promise((resolve) => {
@@ -157,7 +157,7 @@ describe("OIDC user identity provider and stock boot config", () => {
             resolve({ status: statusCode, body, nextCalled: false });
             return res;
           },
-        } as unknown as Response;
+        } as unknown as ExpressResponse;
         mw(req as Request, res, () => resolve({ status: statusCode, body: null, nextCalled: true }));
       });
 
