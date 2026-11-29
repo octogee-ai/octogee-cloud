@@ -2,7 +2,7 @@ import * as path from "path";
 import { mattermostAccountIdForAgentId } from "@octogee/shared/types/identity";
 import * as os from "os";
 import * as fs from "fs";
-import { applyByotState, byosDefaultAgentConfigPatch, defaultAgentExists, defaultAgentPatch, defaultAgentPatchReplacePaths, deriveDesiredByotState, HOUSE_MODEL_DEFAULT_AGENT_TOOLS, isPlatformProviderRef, platformDefaultAgentModelInputForUser, platformProjectAgentModelForUser, ISOLATED_CODEX_APP_SERVER, STANDARD_CODEX_APP_SERVER, } from "./byot-sync.js";
+import { applyByotState, byosDefaultAgentConfigPatch, defaultAgentExists, defaultAgentPatch, defaultAgentPatchReplacePaths, deriveDesiredByotState, HOUSE_MODEL_DEFAULT_AGENT_TOOLS, isPlatformProviderRef, houseModelRefFrom, platformDefaultAgentModelInputForUser, platformProjectAgentModelForUser, ISOLATED_CODEX_APP_SERVER, STANDARD_CODEX_APP_SERVER, } from "./byot-sync.js";
 import { createGatewayRpc, OpenclawWireError } from "./gateway-rpc.js";
 import { internalFetch } from "./internal-fetch.js";
 import { claudeCliRuntimeConfig, codexRuntimeConfig, isModelCredentialOauthProvider, OPENAI_CODEX_DEFAULT_PROFILE_ID, } from "./model-credential-materializer.js";
@@ -1518,7 +1518,7 @@ function userByotGate(user, shared, desired, userData, logFn) {
 }
 function safeUserModelRef(userData, houseOnly) {
     if (houseOnly)
-        return DEFAULT_HOUSE_MODEL_REF;
+        return houseModelRefFrom(userData.freeTierModelRef);
     return parseUserAgentModelDefault(userData.builderAgentDefault)?.primary ??
         DEFAULT_HOUSE_MODEL_REF;
 }
@@ -1528,6 +1528,13 @@ async function purgeUserOauthIfRequired(user, slug, safeModelRef, suppressed, ac
     return actions.purgeUserOauthRuntime(slug, safeModelRef, { forceSafeAll: suppressed });
 }
 async function applyUserAgentModelOverrides(slug, userData, desired, actions, opts) {
+    if (opts.houseOnly && userData.provisioning?.openclaw?.status === "complete") {
+        await actions.applyAgentModelOverrides(slug, undefined, {
+            houseOnly: false,
+            projectAgentDefault: { primary: houseModelRefFrom(userData.freeTierModelRef), fallbacks: [] },
+        });
+        return;
+    }
     const projectAgentDefault = userData.provisioning?.openclaw?.status === "complete"
         ? platformProjectAgentModelForUser(slug, userData)
         : null;
@@ -1555,7 +1562,7 @@ export async function syncByotForUser(userData, deps) {
     const logFn = deps?.logFn ?? log;
     const userGate = userByotGate(user, shared, desired, userData, logFn);
     const effectiveDesired = userGate.desired;
-    const houseOnly = (userData.resolvedPolicy ?? userEntitlements().policy(userData.planInputs)).modelAccess === "house_only";
+    const houseOnly = (userData.resolvedPolicy ?? userEntitlements().policy(userData.planInputs)).modelAccess === "house_only" && !effectiveDesired.enabled;
     const oauthPurge = await purgeUserOauthIfRequired(user, slug, safeUserModelRef(userData, houseOnly), userGate.suppressed, actions);
     await syncByotStateForClass({
         slug,
@@ -1590,7 +1597,7 @@ function agentModelsWithUserDefault(slug, userData, desired, opts) {
 }
 function platformDefaultSelection(userData, houseOnly) {
     if (houseOnly)
-        return { primary: DEFAULT_HOUSE_MODEL_REF, fallbacks: [] };
+        return { primary: houseModelRefFrom(userData.freeTierModelRef), fallbacks: [] };
     return parseUserAgentModelDefault(userData.builderAgentDefault) ?? {
         primary: DEFAULT_HOUSE_MODEL_REF,
         fallbacks: [],

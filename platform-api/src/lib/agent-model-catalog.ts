@@ -1,7 +1,13 @@
 import { claudeCliRuntimeConfig, codexRuntimeConfig } from "@octogee/core/model-credential-materializer";
-import { modelRefForCatalogEntry } from "@octogee/shared/types/agent-models";
+import { houseModelRefFrom } from "@octogee/core/byot-sync";
+import { catalogEntryForModelRef, modelRefForCatalogEntry } from "@octogee/shared/types/agent-models";
 import { MODEL_CATALOG } from "@octogee/shared/types/model-catalog";
 import type { ModelCredentialSubscriptionProviderId } from "@octogee/shared/types/model-credentials";
+
+export function houseModelOption(value: unknown) {
+  const ref = houseModelRefFrom(value);
+  return { ref, label: catalogEntryForModelRef(ref)!.label };
+}
 
 export function agentModelCatalog(providers: readonly ModelCredentialSubscriptionProviderId[]) {
   const subscriptions = providers.flatMap((provider) => {

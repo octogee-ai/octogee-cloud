@@ -107,7 +107,7 @@ export const ISOLATED_CODEX_APP_SERVER = {
 // agent credential-less, and house-only plans pin the agent here so config,
 // status, and broker routing agree. Refs are revalidated against the catalog
 // at this trust boundary.
-function houseModelRefFrom(ref) {
+export function houseModelRefFrom(ref) {
     return typeof ref === "string" && catalogEntryForModelRef(ref)
         ? ref
         : DEFAULT_HOUSE_MODEL_REF;
@@ -146,7 +146,7 @@ export function byosDefaultAgentConfigPatch(input) {
                     {
                         id: agentIdForSlug(input.slug),
                         model: { primary: input.model, fallbacks: [] },
-                        tools: HOUSE_MODEL_DEFAULT_AGENT_TOOLS,
+                        ...(input.inheritTools ? {} : { tools: HOUSE_MODEL_DEFAULT_AGENT_TOOLS }),
                     },
                 ],
             },
@@ -316,7 +316,7 @@ export function platformProjectAgentModelForUser(slug, userData) {
 function houseModelDefaultAgentModelInput(slug, userData) {
     const policy = userData.resolvedPolicy ?? userEntitlements().policy(userData.planInputs);
     return policy.modelAccess === "house_only"
-        ? { slug, model: houseModelRefFrom(userData.freeTierModelRef), source: "house-model" }
+        ? { slug, model: houseModelRefFrom(userData.freeTierModelRef), source: "house-model", ...(policy.toolAccess ? { inheritTools: true } : {}) }
         : null;
 }
 function byotInputForSlug(slug, cfg) {

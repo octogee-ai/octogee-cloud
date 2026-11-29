@@ -76,6 +76,7 @@ export interface LlmBrokerAppDeps {
   houseModel?: string;
   providerHouseModels?: Partial<Record<ModelBrokerProvider, string | undefined>>;
   resolveHouseModel?: () => Promise<ResolvedHouseModel | null>;
+  requireHouseModelProvider?: boolean;
   fetchImpl?: typeof fetch;
   upstreamHeaderTimeoutMs?: number;
   now?: () => number;
@@ -1048,19 +1049,21 @@ async function effectiveHouseModel(args: {
   provider: ModelBrokerProvider;
   houseModels: Record<ModelBrokerProvider, string>;
   resolveHouseModel: LlmBrokerAppDeps["resolveHouseModel"];
+  requireHouseModelProvider?: boolean | undefined;
   onError: (err: unknown) => void;
-}): Promise<string> {
+}): Promise<string | GateDecisionDenied> {
   const houseModel = args.houseModels[args.provider];
-  if (!args.gate.degrade || !args.gate.houseModelDial || !args.resolveHouseModel) {
-    return houseModel;
-  }
+  if (!args.gate.degrade || !args.gate.houseModelDial) return houseModel;
+  let dial: ResolvedHouseModel | null | undefined;
   try {
-    const dial = await args.resolveHouseModel();
-    return dial && dial.provider === args.provider ? dial.upstreamModelId : houseModel;
+    dial = await args.resolveHouseModel?.();
   } catch (err) {
     args.onError(err);
-    return houseModel;
   }
+  if (dial?.provider === args.provider) return dial.upstreamModelId;
+  if (!args.requireHouseModelProvider) return houseModel;
+  if (!dial) return { allowed: false, status: 503, error: "Allowance model temporarily unavailable" };
+  return { allowed: false, status: 402, error: "Use the configured allowance model for this request" };
 }
 
 async function logAndForwardAllowed(args: {
@@ -1075,6 +1078,7 @@ async function logAndForwardAllowed(args: {
   vertex?: VertexBrokerConfig;
   houseModels: Record<ModelBrokerProvider, string>;
   resolveHouseModel: LlmBrokerAppDeps["resolveHouseModel"];
+  requireHouseModelProvider?: boolean | undefined;
   requestModel: string | null;
   logGate: GateLogger;
   rail: ModelBrokerRail;
@@ -1092,8 +1096,13 @@ async function logAndForwardAllowed(args: {
     provider: record.provider,
     houseModels: args.houseModels,
     resolveHouseModel: args.resolveHouseModel,
+    requireHouseModelProvider: args.requireHouseModelProvider,
     onError: args.onMeteringError,
   });
+  if (typeof houseModel !== "string") {
+    sendGateDenied(args.res, houseModel, args.logGate);
+    return;
+  }
   if (args.req.method.toUpperCase() === "POST") {
     args.logGate(gateDecisionName(gate), gate, {
       effectiveModel: gate.degrade ? houseModel : args.requestModel,
@@ -1734,6 +1743,7 @@ function createBrokerRequestHandler(options: BrokerRequestHandlerOptions) {
         vertex: deps.vertex,
         houseModels,
         resolveHouseModel: deps.resolveHouseModel,
+        requireHouseModelProvider: deps.requireHouseModelProvider,
         requestModel,
         logGate,
         rail: context.rail,
