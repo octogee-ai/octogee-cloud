@@ -24,7 +24,7 @@ describe("octogee-api vitest configs", () => {
       "./src/test-setup/loopback-listen.ts",
       "./src/test-setup/runtime-env.ts",
     ]);
-    expect(cfg.test?.fileParallelism).not.toBe(false);
+    expect(cfg.test?.fileParallelism).toBe(true);
     expect(cfg.test?.testTimeout).toBe(15_000);
   });
 });
