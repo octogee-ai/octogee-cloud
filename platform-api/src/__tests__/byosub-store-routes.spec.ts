@@ -144,6 +144,16 @@ describe("subscription capture on the platform store", () => {
     expect(await h.store.users.agentModels.list("uid-ada")).toMatchObject([{ agentId: COACH, primary: "anthropic/claude-opus-5" }]);
   });
 
+  it("re-reads the consumed state when a concurrent callback completes while waiting", async () => {
+    await startFlow();
+    const pending = await h.store.users.subscriptionFlows.get("flow-1");
+    const capture = () => request(app()).post("/capture").send({ flowId: "flow-1", credential: CODEX });
+    await capture().expect(200);
+    vi.spyOn(h.store.users.subscriptionFlows, "get").mockResolvedValueOnce(pending);
+    expect((await capture().expect(200)).body).toMatchObject({ alreadyConsumed: true });
+    expect(h.writeSecret).toHaveBeenCalledTimes(1);
+  });
+
   it("replays a consumed flow without restoring a pick the user reset", async () => {
     await startFlow();
     await request(app()).post("/capture").send({ flowId: "flow-1", credential: CODEX }).expect(200);
