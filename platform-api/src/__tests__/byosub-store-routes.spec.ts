@@ -330,5 +330,6 @@ describe("builder stored subscription controls", () => {
     h.deleteSecret.mockRejectedValueOnce(new Error("store unavailable"));
     await request(app()).post("/revoke").send({ provider: "anthropic" }).expect(500);
     await request(app()).post("/verify").send({ provider: "unsupported" }).expect(400);
+    expect(h.errors).toHaveLength(2);
   });
 });
