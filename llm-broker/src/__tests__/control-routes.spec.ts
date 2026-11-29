@@ -231,8 +231,8 @@ describe("llm-broker HTTP control API", () => {
       .expect(200);
     expect(getRes.body.ownerUid).toBe("uid-lin");
 
-    await sendModelCall().expect(200);
-    expect(upstreamModels).toEqual(["claude-sonnet-4-6", "claude-haiku-4-5"]);
+    await sendModelCall().expect(402);
+    expect(upstreamModels).toEqual(["claude-sonnet-4-6"]);
 
     await request(app)
       .delete("/v1/owners/uid-lin/grant")
@@ -240,7 +240,7 @@ describe("llm-broker HTTP control API", () => {
       .expect(204);
 
     await sendModelCall().expect(200);
-    expect(upstreamModels).toEqual(["claude-sonnet-4-6", "claude-haiku-4-5", "claude-sonnet-4-6"]);
+    expect(upstreamModels).toEqual(["claude-sonnet-4-6", "claude-sonnet-4-6"]);
   });
 
   it("handles idempotent balance adjustments and debits prepaid_balance calls with priceMultiplier", async () => {
