@@ -953,9 +953,9 @@ function mountUserAndWsRoutes(router: Router, deps: RuntimeBrokerDeps): void {
     if (!safeDocId(uid) || !MATTERMOST_ID_RE.test(channelId) || (threadRootPostId !== undefined && !isMattermostPostId(threadRootPostId))) { res.status(400).json({ error: 'invalid_activity_channel' }); return; }
     const scope = await resolveActivityConversation({ users: deps.store.users.records, uid, channelId, ...(threadRootPostId === undefined ? {} : { threadRootPostId }) });
     if (!scope || scope.gatewayId !== bound.gatewayId) { forbidden(res); return; }
-    if (req.body.includeModelAccess === true && scope.ownerUid !== uid) { forbidden(res); return; }
     res.set('Cache-Control', 'no-store');
     if (req.body.includeModelAccess !== true) { res.json(scope); return; }
+    if (scope.ownerUid !== uid) { forbidden(res); return; }
     try {
       const lockedModel = await conversationModelLock(deps.store, scope.ownerUid, bound.gatewayId);
       res.json({ ...scope, lockedModel });
