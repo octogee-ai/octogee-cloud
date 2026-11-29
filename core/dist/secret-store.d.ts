@@ -11,6 +11,7 @@ export declare function writeSecret(input: SecretWrite): Promise<{
 }>;
 export declare function addSecretVersionIfExists(name: string, value: string): Promise<import("./secret-store-types.js").SecretVersionWriteResult>;
 export declare function addSecretVersionKeepingLatest(name: string, value: string): Promise<import("./secret-store-types.js").SubscriptionSecretVersionResult>;
+export declare function secretExists(name: string): Promise<boolean>;
 export declare function readSecret(name: string, version?: string): Promise<string>;
 export declare function readSecretWithLabels(name: string, version?: string): Promise<{
     value: string;

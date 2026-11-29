@@ -70,7 +70,9 @@ describe.skipIf(!dsn)("PostgreSQL runtime secret store", () => {
     await expect(store.archiveSecret("archived")).resolves.toEqual({ disabledCount: 2 });
     await expect(store.readSecret("archived")).rejects.toThrow(/disabled/);
     await expect(store.archiveSecret("archived")).resolves.toEqual({ disabledCount: 0 });
+    await expect(store.secretExists("archived")).resolves.toBe(true);
     await expect(store.deleteSecret("archived")).resolves.toEqual({ deleted: true });
+    await expect(store.secretExists("archived")).resolves.toBe(false);
     await expect(store.deleteSecret("archived")).resolves.toEqual({ deleted: false });
     await expect(store.addSecretVersionIfExists("archived", "v3"))
       .resolves.toEqual({ ok: false, reason: "not_found" });

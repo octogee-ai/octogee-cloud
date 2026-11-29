@@ -169,6 +169,10 @@ export function createPostgresSecretStore(pool, keys, schema = DEFAULT_PLATFORM_
         },
         addSecretVersionIfExists,
         addSecretVersionKeepingLatest,
+        async secretExists(name) {
+            const result = await pool.query(`SELECT 1 FROM ${table} WHERE name = $1`, [secretName(name)]);
+            return result.rowCount === 1;
+        },
         async readSecret(name, version = "latest") {
             return (await read(name, version)).value;
         },

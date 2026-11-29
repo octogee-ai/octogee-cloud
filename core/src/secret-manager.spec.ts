@@ -6,6 +6,7 @@ const mocks = vi.hoisted(() => ({
   updateSecret: vi.fn(),
   getIamPolicy: vi.fn(),
   setIamPolicy: vi.fn(),
+  getSecret: vi.fn(),
   deleteSecret: vi.fn(),
   accessSecretVersion: vi.fn(),
   listSecretVersions: vi.fn(),
@@ -20,6 +21,7 @@ vi.mock("@google-cloud/secret-manager", () => ({
       updateSecret: mocks.updateSecret,
       getIamPolicy: mocks.getIamPolicy,
       setIamPolicy: mocks.setIamPolicy,
+      getSecret: mocks.getSecret,
       deleteSecret: mocks.deleteSecret,
       accessSecretVersion: mocks.accessSecretVersion,
       listSecretVersions: mocks.listSecretVersions,
@@ -34,6 +36,7 @@ import {
   provisionGatewayAuthSecret,
   deleteSecret,
   secretReplicationPolicy,
+  secretExists,
 } from "./secret-manager.js";
 
 beforeEach(() => {
@@ -45,6 +48,15 @@ beforeEach(() => {
   mocks.setIamPolicy.mockResolvedValue([{}]);
   mocks.deleteSecret.mockResolvedValue([{}]);
   process.env.GCP_PROJECT_ID = "octogee";
+});
+
+it("checks metadata without retrieving the payload and distinguishes denied from absent", async () => {
+  mocks.getSecret.mockResolvedValueOnce([{}]).mockRejectedValueOnce({ code: 5 }).mockRejectedValueOnce({ code: 7 });
+  await expect(secretExists("connection")).resolves.toBe(true);
+  await expect(secretExists("connection")).resolves.toBe(false);
+  await expect(secretExists("connection")).rejects.toEqual({ code: 7 });
+  expect(mocks.getSecret).toHaveBeenCalledWith({ name: "projects/octogee/secrets/connection" });
+  expect(mocks.accessSecretVersion).not.toHaveBeenCalled();
 });
 
 describe("deleteSecret — hard delete, idempotent (decommission teardown)", () => {
