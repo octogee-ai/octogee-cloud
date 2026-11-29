@@ -1,10 +1,11 @@
-import type { Router, Response } from "express";
+import type { Request, Router, Response } from "express";
 import { getConnector } from "@octogee/core/connectors";
 import { getFreshAccessTokenFromStore as defaultGetFreshAccessToken } from "@octogee/core/connectors/connector-tokens";
 import {
   GITEA_URL,
   getToken,
   giteaApi as defaultGiteaApi,
+  giteaApiAsUser,
 } from "@octogee/core/git-host/gitea-client";
 import { projectRepoName, workspaceGiteaOrg } from "@octogee/core/gitea-naming";
 import type { FileTarget } from "@octogee/core/workspace/fileTarget";
@@ -41,6 +42,12 @@ const MAX_ISSUE_TITLE = 250;
 const MAX_ISSUE_BODY = 65_536;
 const MAX_COMMENT_BODY = 65_536;
 const MAX_ISSUE_LABELS = 20;
+const MAX_FILE_WRITE_BYTES = 1_048_576;
+const MAX_COMMIT_MESSAGE_LENGTH = 500;
+const DEFAULT_COMMITS_LIMIT = 30;
+const MAX_COMMITS_LIMIT = 100;
+const GIT_SHA_RE = /^[0-9a-fA-F]{4,64}$/u;
+const ERR_INVALID_PROJECT_REF = "invalid_project_ref";
 
 function encodePathSegments(filePath: string): string {
   return filePath.split("/").map((segment) => encodeURIComponent(segment)).join("/");
@@ -276,6 +283,203 @@ function readGiteaFile(deps: PlatformStateApiDeps, org: string, endpoint: string
   return callGiteaApi(org, endpoint, "GET");
 }
 
+type SudoUserResolution =
+  | { ok: true; sudoUser: string }
+  | { ok: false; status: number; error: string };
+
+async function resolveGiteaSudoUser(
+  store: PlatformStateApiDeps["store"],
+  workspaceSlug: string,
+  explicitActorUid: string | undefined,
+  projectOwnerUid: string,
+): Promise<SudoUserResolution> {
+  if (explicitActorUid !== undefined) {
+    const actor = await store.users.records.get(explicitActorUid);
+    if (!actor?.slug || !isValidUsername(actor.slug)) {
+      return { ok: false, status: 404, error: "unknown_actor" };
+    }
+    return { ok: true, sudoUser: `ws-${actor.slug}` };
+  }
+  const owner = await store.users.records.get(projectOwnerUid);
+  const sudoUser = owner?.slug && isValidUsername(owner.slug) ? `ws-${owner.slug}` : `ws-${workspaceSlug}`;
+  return { ok: true, sudoUser };
+}
+
+export async function defaultWriteGiteaFile(
+  input: {
+    sudoUser: string;
+    org: string;
+    repo: string;
+    path: string;
+    content: string;
+    message: string;
+    branch?: string;
+    sha?: string;
+  },
+  callAsUser: typeof giteaApiAsUser = giteaApiAsUser,
+): Promise<{ path: string; sha: string | null }> {
+  const contentsPath = `${input.repo}/contents/${encodePathSegments(input.path)}`;
+  const method = input.sha ? "PUT" : "POST";
+  const raw = await callAsUser(input.sudoUser, input.org, contentsPath, method, {
+    message: input.message,
+    content: Buffer.from(input.content, "utf8").toString("base64"),
+    ...(input.sha ? { sha: input.sha } : {}),
+    ...(input.branch ? { branch: input.branch } : {}),
+  });
+  const contentObj = isPlainObject(raw) && isPlainObject(raw.content) ? raw.content : null;
+  return {
+    path: contentObj && typeof contentObj.path === "string" ? contentObj.path : input.path,
+    sha: contentObj && typeof contentObj.sha === "string" ? contentObj.sha : null,
+  };
+}
+
+function giteaErrorStatus(error: unknown): number | null {
+  const status = typeof error === "object" && error !== null
+    ? (error as { status?: unknown }).status
+    : undefined;
+  if (typeof status === "number" && Number.isInteger(status)) return status;
+  const message = error instanceof Error ? error.message : String(error);
+  const match = /^Gitea API (\d{3})\b/u.exec(message);
+  return match ? Number(match[1]) : null;
+}
+
+function mapGiteaWriteError(error: unknown): { status: number; error: string } | null {
+  const status = giteaErrorStatus(error);
+  if (status === 403) return { status: 403, error: "forbidden" };
+  if (status === 404) return { status: 404, error: ERR_NOT_FOUND };
+  if (status === 409) return { status: 409, error: "file_conflict" };
+  if (status === 422) return { status: 422, error: "invalid_git_write" };
+  return null;
+}
+
+interface ProjectFileWriteInput {
+  readonly path: string;
+  readonly content: string;
+  readonly message: string;
+  readonly branch?: string;
+  readonly sha?: string;
+  readonly actorUid?: string;
+}
+
+function parseWriteFilePath(raw: unknown): { ok: true; path: string } | { ok: false; error: string } {
+  if (typeof raw !== "string") return { ok: false, error: "invalid_file_path" };
+  const pathError = validateFilePath(raw);
+  if (pathError) return { ok: false, error: pathError };
+  const trimmed = raw.trim();
+  if (trimmed.endsWith("/") || trimmed.split("/").some((segment) => segment === "." || segment === "..")) {
+    return { ok: false, error: "invalid_file_path" };
+  }
+  return { ok: true, path: trimmed };
+}
+
+function parseOptionalWriteOptions(body: Record<string, unknown>):
+  | { ok: true; branch?: string; sha?: string; actorUid?: string }
+  | { ok: false; error: string } {
+  if (body.branch !== undefined && !isValidGitRef(body.branch)) {
+    return { ok: false, error: "invalid_branch" };
+  }
+  if (body.sha !== undefined && (typeof body.sha !== "string" || !GIT_SHA_RE.test(body.sha))) {
+    return { ok: false, error: "invalid_sha" };
+  }
+  if (body.actorUid !== undefined && !isSafeUid(body.actorUid)) {
+    return { ok: false, error: "invalid_actor_uid" };
+  }
+  return {
+    ok: true,
+    ...(body.branch !== undefined ? { branch: body.branch } : {}),
+    ...(body.sha !== undefined ? { sha: body.sha } : {}),
+    ...(body.actorUid !== undefined ? { actorUid: body.actorUid } : {}),
+  };
+}
+
+function parseProjectFileWriteBody(
+  body: unknown,
+): { ok: true; input: ProjectFileWriteInput } | { ok: false; error: string } {
+  if (!isPlainObject(body)) return { ok: false, error: "invalid_file_write_body" };
+  const parsedPath = parseWriteFilePath(body.path);
+  if (!parsedPath.ok) return parsedPath;
+  if (typeof body.content !== "string" || Buffer.byteLength(body.content, "utf8") > MAX_FILE_WRITE_BYTES) {
+    return { ok: false, error: "invalid_file_content" };
+  }
+  if (!isNonEmptyString(body.message) || body.message.length > MAX_COMMIT_MESSAGE_LENGTH) {
+    return { ok: false, error: "invalid_commit_message" };
+  }
+  const opts = parseOptionalWriteOptions(body);
+  if (!opts.ok) return opts;
+  return {
+    ok: true,
+    input: {
+      path: parsedPath.path,
+      content: body.content,
+      message: body.message.trim(),
+      ...(opts.branch !== undefined ? { branch: opts.branch } : {}),
+      ...(opts.sha !== undefined ? { sha: opts.sha } : {}),
+      ...(opts.actorUid !== undefined ? { actorUid: opts.actorUid } : {}),
+    },
+  };
+}
+
+function parseCommitsLimit(raw: string | undefined): number | null {
+  if (raw === undefined) return DEFAULT_COMMITS_LIMIT;
+  if (!/^\d+$/u.test(raw)) return null;
+  const parsed = Number(raw);
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= MAX_COMMITS_LIMIT ? parsed : null;
+}
+
+function parseCommitsQuery(req: Request):
+  | { ok: true; sha?: string; limit: number }
+  | { ok: false; error: string } {
+  const sha = queryString(req, "sha");
+  if (sha !== undefined && !isValidGitRef(sha)) {
+    return { ok: false, error: "invalid_sha" };
+  }
+  const limit = parseCommitsLimit(queryString(req, "limit"));
+  if (limit === null) {
+    return { ok: false, error: "invalid_limit" };
+  }
+  return {
+    ok: true,
+    limit,
+    ...(sha !== undefined ? { sha } : {}),
+  };
+}
+
+function isEmptyRepoError(error: unknown): boolean {
+  return giteaErrorStatus(error) === 409;
+}
+
+interface NormalizedCommit {
+  readonly sha: string;
+  readonly message: string;
+  readonly committedAt: string | null;
+  readonly authorName: string | null;
+}
+
+function firstNonEmptyString(...values: readonly unknown[]): string | null {
+  for (const value of values) {
+    if (typeof value === "string" && value.length > 0) return value;
+  }
+  return null;
+}
+
+function normalizeGiteaCommit(entry: Record<string, unknown>): NormalizedCommit {
+  const commit = isPlainObject(entry.commit) ? entry.commit : null;
+  const committer = commit && isPlainObject(commit.committer) ? commit.committer : null;
+  const commitAuthor = commit && isPlainObject(commit.author) ? commit.author : null;
+  const userAuthor = isPlainObject(entry.author) ? entry.author : null;
+  return {
+    sha: typeof entry.sha === "string" ? entry.sha : "",
+    message: commit && typeof commit.message === "string" ? commit.message : "",
+    committedAt: firstNonEmptyString(committer?.date, commitAuthor?.date, entry.created),
+    authorName: firstNonEmptyString(commitAuthor?.name, userAuthor?.full_name, userAuthor?.login),
+  };
+}
+
+function formatGiteaCommitsResponse(raw: unknown): NormalizedCommit[] | null {
+  if (!Array.isArray(raw)) return null;
+  return raw.filter(isPlainObject).map(normalizeGiteaCommit);
+}
+
 function mountProjectFileRoutes(router: Router, deps: PlatformStateApiDeps): void {
   const { store } = deps;
 
@@ -283,7 +487,7 @@ function mountProjectFileRoutes(router: Router, deps: PlatformStateApiDeps): voi
     const workspaceSlug = param(req, "slug");
     const projectSlug = param(req, "pid");
     if (!isValidUsername(workspaceSlug) || !isValidProjectId(projectSlug)) {
-      res.status(400).json({ error: "invalid_project_ref" });
+      res.status(400).json({ error: ERR_INVALID_PROJECT_REF });
       return;
     }
     const filePath = queryString(req, "path") ?? "";
@@ -330,11 +534,69 @@ function mountProjectFileRoutes(router: Router, deps: PlatformStateApiDeps): voi
     res.json(formatted);
   }));
 
+  router.put("/workspaces/:slug/projects/:pid/files", asyncRoute(async (req, res) => {
+    const workspaceSlug = param(req, "slug");
+    const projectSlug = param(req, "pid");
+    if (!isValidUsername(workspaceSlug) || !isValidProjectId(projectSlug)) {
+      res.status(400).json({ error: ERR_INVALID_PROJECT_REF });
+      return;
+    }
+    const parsed = parseProjectFileWriteBody(req.body);
+    if (!parsed.ok) {
+      res.status(400).json({ error: parsed.error });
+      return;
+    }
+    const project = await store.workspaces.projects.get(workspaceSlug, projectSlug);
+    if (!project) {
+      res.status(404).json({ error: ERR_NOT_FOUND });
+      return;
+    }
+    if (projectRepoSourceFromDoc(project.repoSource)?.provider === "github") {
+      res.status(409).json({ error: "external_repo_not_supported" });
+      return;
+    }
+    const org = workspaceGiteaOrg(workspaceSlug);
+    const repo = project.giteaRepoName ?? projectRepoName(projectSlug);
+    const sudoResolution = await resolveGiteaSudoUser(
+      store,
+      workspaceSlug,
+      parsed.input.actorUid,
+      project.ownerUid,
+    );
+    if (!sudoResolution.ok) {
+      res.status(sudoResolution.status).json({ error: sudoResolution.error });
+      return;
+    }
+    const sudoUser = sudoResolution.sudoUser;
+    const writeFile = deps.writeGiteaFile ?? defaultWriteGiteaFile;
+    let written: { path: string; sha: string | null };
+    try {
+      written = await writeFile({
+        sudoUser,
+        org,
+        repo,
+        path: parsed.input.path,
+        content: parsed.input.content,
+        message: parsed.input.message,
+        ...(parsed.input.branch !== undefined ? { branch: parsed.input.branch } : {}),
+        ...(parsed.input.sha !== undefined ? { sha: parsed.input.sha } : {}),
+      });
+    } catch (error) {
+      const mapped = mapGiteaWriteError(error);
+      if (mapped) {
+        res.status(mapped.status).json({ error: mapped.error });
+        return;
+      }
+      throw error;
+    }
+    res.status(200).json({ ok: true, path: written.path, sha: written.sha });
+  }));
+
   router.get("/workspaces/:slug/projects/:pid/archive", asyncRoute(async (req, res) => {
     const workspaceSlug = param(req, "slug");
     const projectSlug = param(req, "pid");
     if (!isValidUsername(workspaceSlug) || !isValidProjectId(projectSlug)) {
-      res.status(400).json({ error: "invalid_project_ref" });
+      res.status(400).json({ error: ERR_INVALID_PROJECT_REF });
       return;
     }
     const ref = queryString(req, "ref") ?? "main";
@@ -367,6 +629,59 @@ function mountProjectFileRoutes(router: Router, deps: PlatformStateApiDeps): voi
   }));
 }
 
+function mountProjectCommitRoutes(router: Router, deps: PlatformStateApiDeps): void {
+  const { store } = deps;
+
+  router.get("/workspaces/:slug/projects/:pid/commits", asyncRoute(async (req, res) => {
+    const workspaceSlug = param(req, "slug");
+    const projectSlug = param(req, "pid");
+    if (!isValidUsername(workspaceSlug) || !isValidProjectId(projectSlug)) {
+      res.status(400).json({ error: ERR_INVALID_PROJECT_REF });
+      return;
+    }
+    const parsedQuery = parseCommitsQuery(req);
+    if (!parsedQuery.ok) {
+      res.status(400).json({ error: parsedQuery.error });
+      return;
+    }
+    const project = await store.workspaces.projects.get(workspaceSlug, projectSlug);
+    if (!project) {
+      res.status(404).json({ error: ERR_NOT_FOUND });
+      return;
+    }
+    if (projectRepoSourceFromDoc(project.repoSource)?.provider === "github") {
+      res.status(409).json({ error: "external_repo_not_supported" });
+      return;
+    }
+    const org = workspaceGiteaOrg(workspaceSlug);
+    const repo = project.giteaRepoName ?? projectRepoName(projectSlug);
+    const shaQuery = parsedQuery.sha ? `&sha=${encodeURIComponent(parsedQuery.sha)}` : "";
+    const endpoint = `${repo}/commits?limit=${parsedQuery.limit}${shaQuery}`;
+
+    let raw: unknown;
+    try {
+      raw = await readGiteaFile(deps, org, endpoint);
+    } catch (error) {
+      if (isEmptyRepoError(error)) {
+        res.status(200).json({ commits: [] });
+        return;
+      }
+      if (isNotFoundError(error)) {
+        res.status(404).json({ error: ERR_NOT_FOUND });
+        return;
+      }
+      throw error;
+    }
+
+    const commits = formatGiteaCommitsResponse(raw);
+    if (!commits) {
+      res.status(502).json({ error: "invalid_git_response" });
+      return;
+    }
+    res.status(200).json({ commits });
+  }));
+}
+
 function resolveIssueOps(deps: PlatformStateApiDeps): NonNullable<PlatformStateApiDeps["issues"]> {
   return deps.issues ?? {
     listIssues: defaultListIssues,
@@ -384,7 +699,7 @@ function mountProjectIssueRoutes(router: Router, deps: PlatformStateApiDeps): vo
     const workspaceSlug = param(req, "slug");
     const projectSlug = param(req, "pid");
     if (!isValidUsername(workspaceSlug) || !isValidProjectId(projectSlug)) {
-      res.status(400).json({ error: "invalid_project_ref" });
+      res.status(400).json({ error: ERR_INVALID_PROJECT_REF });
       return;
     }
     const resolved = await resolveProjectIssueTarget(deps, workspaceSlug, projectSlug, queryString(req, "actorUid"));
@@ -426,7 +741,7 @@ function mountProjectIssueRoutes(router: Router, deps: PlatformStateApiDeps): vo
     const workspaceSlug = param(req, "slug");
     const projectSlug = param(req, "pid");
     if (!isValidUsername(workspaceSlug) || !isValidProjectId(projectSlug)) {
-      res.status(400).json({ error: "invalid_project_ref" });
+      res.status(400).json({ error: ERR_INVALID_PROJECT_REF });
       return;
     }
     const input = parseIssueCreateBody(req.body);
@@ -502,5 +817,6 @@ function mountProjectIssueRoutes(router: Router, deps: PlatformStateApiDeps): vo
 
 export function mountPlatformProjectRepoRoutes(router: Router, deps: PlatformStateApiDeps): void {
   mountProjectFileRoutes(router, deps);
+  mountProjectCommitRoutes(router, deps);
   mountProjectIssueRoutes(router, deps);
 }

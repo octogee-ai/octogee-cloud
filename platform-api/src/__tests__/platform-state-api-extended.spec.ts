@@ -23,6 +23,7 @@ import {
   createPlatformStateApiRoutes,
   type PlatformStateApiDeps,
 } from "../routes/internal/platform-state-api.js";
+import { defaultWriteGiteaFile } from "../routes/internal/platform-api/project-repo.js";
 
 const PRODUCT_API: BoundTenant = { kind: "platform", actor: "product-api" };
 const MM_CH_ID = "a1b2c3d4e5f6g7h8i9j0k1l2m3";
@@ -31,7 +32,7 @@ const MM_TEAM_ID = "t1b2c3d4e5f6g7h8i9j0k1l2m3";
 
 function appWith(deps: PlatformStateApiDeps, boundTenant: BoundTenant = PRODUCT_API) {
   const app = express();
-  app.use(express.json());
+  app.use(express.json({ limit: "2mb" }));
   app.use((req, _res, next) => {
     req.boundTenant = boundTenant;
     next();
@@ -1086,5 +1087,423 @@ describe("/internal/platform extended API", () => {
     );
     await first.update({ postAttempted: true });
     await expect(second.update({ postAttempted: true })).rejects.toBeInstanceOf(DeliveryIntentReplacedError);
+  });
+
+  it("writes project files via PUT /files with strict validation and external repo guard", async () => {
+    const store = createDocumentFixtureStore({
+      "users/u-alice": {
+        username: "alice",
+        provisioning: { openclaw: { slug: "alice", gatewayId: "gw-1" } },
+      },
+      "users/u-bob": {
+        username: "bob",
+        provisioning: { openclaw: { slug: "bob", gatewayId: "gw-2" } },
+      },
+    });
+    await store.workspaces.projects.put({
+      workspaceSlug: "alice",
+      projectSlug: "demo",
+      ownerUid: "u-alice",
+      ownerActive: true,
+      giteaRepoName: "demo",
+      provisioningState: "active",
+      provisioningError: null,
+      pendingVisibility: null,
+      visibility: "private",
+      checkoutEnabled: null,
+      status: "building",
+      archived: false,
+      archivedAt: null,
+      commercialLifecycleStatus: "active",
+      repoSource: null,
+      agent: null,
+      updatedAt: 100,
+    });
+    await store.workspaces.projects.put({
+      workspaceSlug: "alice",
+      projectSlug: "ghproj",
+      ownerUid: "u-alice",
+      ownerActive: true,
+      giteaRepoName: "ghproj",
+      provisioningState: "active",
+      provisioningError: null,
+      pendingVisibility: null,
+      visibility: "private",
+      checkoutEnabled: null,
+      status: "building",
+      archived: false,
+      archivedAt: null,
+      commercialLifecycleStatus: "active",
+      repoSource: { provider: "github", owner: "octo", repo: "app" },
+      agent: null,
+      updatedAt: 100,
+    });
+
+    const writeGiteaFile = vi.fn(async (input: { path: string }) => ({
+      path: input.path,
+      sha: "deadbeef1234567890",
+    }));
+    const app = appWith({ store, writeGiteaFile });
+
+    const okRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: {
+        path: "docs/playbook.md",
+        content: "# Starter Playbook\n",
+        message: "chore: add starter playbook",
+        branch: "main",
+        actorUid: "u-bob",
+      },
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.body).toEqual({
+      ok: true,
+      path: "docs/playbook.md",
+      sha: "deadbeef1234567890",
+    });
+    expect(writeGiteaFile).toHaveBeenCalledWith({
+      sudoUser: "ws-bob",
+      org: "alice",
+      repo: "demo",
+      path: "docs/playbook.md",
+      content: "# Starter Playbook\n",
+      message: "chore: add starter playbook",
+      branch: "main",
+    });
+
+    const escapeRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "../escape", content: "bad", message: "nope" },
+    });
+    expect(escapeRes.status).toBe(400);
+
+    const missingRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/missing/files",
+      body: { path: "README.md", content: "hi", message: "init" },
+    });
+    expect(missingRes.status).toBe(404);
+
+    const externalRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/ghproj/files",
+      body: { path: "README.md", content: "hi", message: "init" },
+    });
+    expect(externalRes.status).toBe(409);
+    expect(externalRes.body).toEqual({ error: "external_repo_not_supported" });
+
+    const oversizedRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "big.txt", content: "a".repeat(1_048_577), message: "too big" },
+    });
+    expect(oversizedRes.status).toBe(400);
+    expect(oversizedRes.body).toEqual({ error: "invalid_file_content" });
+
+    const badMsgRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "   " },
+    });
+    expect(badMsgRes.status).toBe(400);
+    expect(badMsgRes.body).toEqual({ error: "invalid_commit_message" });
+
+    const longMsgRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "m".repeat(501) },
+    });
+    expect(longMsgRes.status).toBe(400);
+    expect(longMsgRes.body).toEqual({ error: "invalid_commit_message" });
+
+    const dotPathRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "docs/./playbook.md", content: "ok", message: "msg" },
+    });
+    expect(dotPathRes.status).toBe(400);
+
+    const trailingSlashRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "docs/", content: "ok", message: "msg" },
+    });
+    expect(trailingSlashRes.status).toBe(400);
+
+    writeGiteaFile.mockRejectedValueOnce(new Error("Gitea API 404"));
+    const branchNotFoundRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "msg", branch: "no-such-branch" },
+    });
+    expect(branchNotFoundRes.status).toBe(404);
+    expect(branchNotFoundRes.body).toEqual({ error: "not_found" });
+
+    writeGiteaFile.mockRejectedValueOnce(new Error("Gitea API 409"));
+    const conflictRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "msg", sha: "deadbeef" },
+    });
+    expect(conflictRes.status).toBe(409);
+    expect(conflictRes.body).toEqual({ error: "file_conflict" });
+
+    writeGiteaFile.mockRejectedValueOnce(new Error("Gitea API 422"));
+    const unprocessableRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "msg" },
+    });
+    expect(unprocessableRes.status).toBe(422);
+    expect(unprocessableRes.body).toEqual({ error: "invalid_git_write" });
+
+    const badShaRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "update", sha: "not-a-sha!" },
+    });
+    expect(badShaRes.status).toBe(400);
+    expect(badShaRes.body).toEqual({ error: "invalid_sha" });
+
+    const badBranchRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "update", branch: "../main" },
+    });
+    expect(badBranchRes.status).toBe(400);
+    expect(badBranchRes.body).toEqual({ error: "invalid_branch" });
+
+    writeGiteaFile.mockClear();
+    const unknownActorRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "update", actorUid: "u-missing" },
+    });
+    expect(unknownActorRes.status).toBe(404);
+    expect(unknownActorRes.body).toEqual({ error: "unknown_actor" });
+    expect(writeGiteaFile).not.toHaveBeenCalled();
+
+    writeGiteaFile.mockRejectedValueOnce(new Error("Gitea API 403"));
+    const forbiddenRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "update", actorUid: "u-bob" },
+    });
+    expect(forbiddenRes.status).toBe(403);
+    expect(forbiddenRes.body).toEqual({ error: "forbidden" });
+  });
+
+  it("lists normalized project commits via GET /commits, validates queries, and handles empty repos", async () => {
+    const store = createDocumentFixtureStore({
+      "users/u-alice": {
+        username: "alice",
+        provisioning: { openclaw: { slug: "alice", gatewayId: "gw-1" } },
+      },
+    });
+    await store.workspaces.projects.put({
+      workspaceSlug: "alice",
+      projectSlug: "demo",
+      ownerUid: "u-alice",
+      ownerActive: true,
+      giteaRepoName: "demo",
+      provisioningState: "active",
+      provisioningError: null,
+      pendingVisibility: null,
+      visibility: "private",
+      checkoutEnabled: null,
+      status: "building",
+      archived: false,
+      archivedAt: null,
+      commercialLifecycleStatus: "active",
+      repoSource: null,
+      agent: null,
+      updatedAt: 100,
+    });
+    await store.workspaces.projects.put({
+      workspaceSlug: "alice",
+      projectSlug: "ghproj",
+      ownerUid: "u-alice",
+      ownerActive: true,
+      giteaRepoName: "ghproj",
+      provisioningState: "active",
+      provisioningError: null,
+      pendingVisibility: null,
+      visibility: "private",
+      checkoutEnabled: null,
+      status: "building",
+      archived: false,
+      archivedAt: null,
+      commercialLifecycleStatus: "active",
+      repoSource: { provider: "github", owner: "octo", repo: "app" },
+      agent: null,
+      updatedAt: 100,
+    });
+
+    const giteaApi = vi.fn(async () => [
+      {
+        sha: "a1b2c3d4e5f6",
+        commit: {
+          message: "feat: ship v1\n",
+          committer: { date: "2026-11-29T12:00:01Z" },
+          author: { name: "Alice", date: "2026-11-29T12:00:00Z" },
+        },
+      },
+      {
+        sha: "f6e5d4c3b2a1",
+        commit: {
+          message: "chore: init",
+          author: { date: "2026-11-28T10:00:00Z" },
+        },
+        author: { login: "ws-alice" },
+      },
+    ]);
+    const app = appWith({ store, giteaApi });
+
+    const listRes = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/commits?limit=10&sha=main",
+    });
+    expect(listRes.status).toBe(200);
+    expect(listRes.body).toEqual({
+      commits: [
+        {
+          sha: "a1b2c3d4e5f6",
+          message: "feat: ship v1\n",
+          committedAt: "2026-11-29T12:00:01Z",
+          authorName: "Alice",
+        },
+        {
+          sha: "f6e5d4c3b2a1",
+          message: "chore: init",
+          committedAt: "2026-11-28T10:00:00Z",
+          authorName: "ws-alice",
+        },
+      ],
+    });
+    expect(giteaApi).toHaveBeenCalledWith("alice", "demo/commits?limit=10&sha=main", "GET");
+
+    const defaultLimitRes = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/commits",
+    });
+    expect(defaultLimitRes.status).toBe(200);
+    expect(giteaApi).toHaveBeenLastCalledWith("alice", "demo/commits?limit=30", "GET");
+
+    const badLimitZero = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/commits?limit=0",
+    });
+    expect(badLimitZero.status).toBe(400);
+    expect(badLimitZero.body).toEqual({ error: "invalid_limit" });
+
+    const badLimitHigh = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/commits?limit=101",
+    });
+    expect(badLimitHigh.status).toBe(400);
+    expect(badLimitHigh.body).toEqual({ error: "invalid_limit" });
+
+    const badSha = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/commits?sha=../evil",
+    });
+    expect(badSha.status).toBe(400);
+    expect(badSha.body).toEqual({ error: "invalid_sha" });
+
+    const externalCommits = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/ghproj/commits",
+    });
+    expect(externalCommits.status).toBe(409);
+    expect(externalCommits.body).toEqual({ error: "external_repo_not_supported" });
+
+    const missingProject = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/missing/commits",
+    });
+    expect(missingProject.status).toBe(404);
+
+    giteaApi.mockRejectedValueOnce(new Error("Gitea API 409"));
+    const emptyRepo409 = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/commits",
+    });
+    expect(emptyRepo409.status).toBe(200);
+    expect(emptyRepo409.body).toEqual({ commits: [] });
+
+    giteaApi.mockRejectedValueOnce(new Error("Gitea API 404"));
+    const missingRef404 = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/commits?sha=typo-branch",
+    });
+    expect(missingRef404.status).toBe(404);
+    expect(missingRef404.body).toEqual({ error: "not_found" });
+
+    giteaApi.mockRejectedValueOnce(
+      Object.assign(new Error("Gitea API 500: trace-409-err"), { status: 500 }),
+    );
+    const serverErr = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/commits",
+    });
+    expect(serverErr.status).toBe(500);
+  });
+
+  it("defaultWriteGiteaFile uses POST for creates, PUT with sha for updates, encodes UTF-8 and path segments", async () => {
+    const callAsUser = vi.fn(async () => ({
+      content: { path: "docs/my guide.md", sha: "cafebabe01" },
+    }));
+
+    const created = await defaultWriteGiteaFile(
+      {
+        sudoUser: "ws-alice",
+        org: "alice",
+        repo: "demo",
+        path: "docs/my guide.md",
+        content: "Hello 🐙 世界\n",
+        message: "create guide",
+        branch: "main",
+      },
+      callAsUser,
+    );
+    expect(created).toEqual({ path: "docs/my guide.md", sha: "cafebabe01" });
+    expect(callAsUser).toHaveBeenCalledWith(
+      "ws-alice",
+      "alice",
+      "demo/contents/docs/my%20guide.md",
+      "POST",
+      {
+        message: "create guide",
+        content: Buffer.from("Hello 🐙 世界\n", "utf8").toString("base64"),
+        branch: "main",
+      },
+    );
+
+    const updated = await defaultWriteGiteaFile(
+      {
+        sudoUser: "ws-alice",
+        org: "alice",
+        repo: "demo",
+        path: "docs/my guide.md",
+        content: "Updated",
+        message: "update guide",
+        sha: "cafebabe01",
+      },
+      callAsUser,
+    );
+    expect(updated).toEqual({ path: "docs/my guide.md", sha: "cafebabe01" });
+    expect(callAsUser).toHaveBeenLastCalledWith(
+      "ws-alice",
+      "alice",
+      "demo/contents/docs/my%20guide.md",
+      "PUT",
+      {
+        message: "update guide",
+        content: Buffer.from("Updated", "utf8").toString("base64"),
+        sha: "cafebabe01",
+      },
+    );
   });
 });
