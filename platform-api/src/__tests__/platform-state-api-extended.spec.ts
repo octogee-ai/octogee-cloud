@@ -1,0 +1,1090 @@
+import express from "express";
+import sharp from "sharp";
+import { describe, expect, it, vi } from "vitest";
+import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
+import {
+  AlreadyExistsError,
+  type Revision,
+  type Stored,
+  type UserAccountRecord,
+} from "@octogee/core/platform-state";
+import { ChannelSessionMattermostError } from "@octogee/core/channels/channel-session-model-control";
+import { projectAgentSecretDocId } from "@octogee/core/mattermost/project-agent";
+import { projectAgentId } from "@octogee/shared/types/identity";
+import { platformStateBrokerRecords } from "../lib/broker-records.js";
+import { IssueNotFoundError } from "../lib/issues.js";
+import { platformStateUserProfileAppearance } from "../lib/openclaw-profile-appearance.js";
+import { DeliveryIntentReplacedError } from "../lib/project-agent-delivery-intents.js";
+import { platformStatePublicCanvasFile } from "../routes/connector-token-broker.js";
+import { platformStateSessionChannelPurpose } from "../routes/openclaw-runtime-broker.js";
+import { dispatch } from "./in-process-http.js";
+import type { BoundTenant } from "../lib/sa-to-tenant.js";
+import {
+  createPlatformStateApiRoutes,
+  type PlatformStateApiDeps,
+} from "../routes/internal/platform-state-api.js";
+
+const PRODUCT_API: BoundTenant = { kind: "platform", actor: "product-api" };
+const MM_CH_ID = "a1b2c3d4e5f6g7h8i9j0k1l2m3";
+const MM_USER_ID = "u1b2c3d4e5f6g7h8i9j0k1l2m3";
+const MM_TEAM_ID = "t1b2c3d4e5f6g7h8i9j0k1l2m3";
+
+function appWith(deps: PlatformStateApiDeps, boundTenant: BoundTenant = PRODUCT_API) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.boundTenant = boundTenant;
+    next();
+  });
+  app.use("/internal/platform", createPlatformStateApiRoutes(deps));
+  app.use(((err, _req, res, _next) => {
+    res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+  }) as express.ErrorRequestHandler);
+  return app;
+}
+
+describe("/internal/platform extended API", () => {
+  it("authorizes conversations and maps channel types to peerKind, rejecting forbidden or deleted channels", async () => {
+    const store = createDocumentFixtureStore({});
+    const getJson = vi.fn(async () => ({ id: MM_CH_ID, type: "P", delete_at: 0 }));
+    const authorizeChannel = vi.fn(async () => ({
+      forbidden: false as const,
+      target: {
+        ownerUid: "u-alice",
+        workspaceSlug: "alice",
+        agentId: "octogee-alice-coach",
+        agentMmUserId: "bot12345678901234567890123",
+      },
+      callerMmUserId: MM_USER_ID,
+      client: { getJson } as never,
+    }));
+    const app = appWith({ store, authorizeChannel });
+
+    const okRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/conversations/authorize",
+      body: {
+        uid: "u-alice",
+        channelId: MM_CH_ID,
+        workspaceSlug: "alice",
+        includeDefaultAgentConversation: true,
+        requireActiveLedger: true,
+      },
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.body).toEqual({
+      authorized: true,
+      ownerUid: "u-alice",
+      workspaceSlug: "alice",
+      projectId: null,
+      agentId: "octogee-alice-coach",
+      agentMmUserId: "bot12345678901234567890123",
+      callerMmUserId: MM_USER_ID,
+      channelId: MM_CH_ID,
+      channelType: "P",
+      peerKind: "group",
+    });
+
+    getJson.mockResolvedValueOnce({ id: MM_CH_ID, type: "D", delete_at: 0 });
+    const dmRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/conversations/authorize",
+      body: { uid: "u-alice", channelId: MM_CH_ID },
+    });
+    expect(dmRes.status).toBe(200);
+    expect(dmRes.body).toMatchObject({ channelType: "D", peerKind: "direct" });
+
+    getJson.mockResolvedValueOnce({ id: MM_CH_ID, type: "O", delete_at: 12345 });
+    const deletedRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/conversations/authorize",
+      body: { uid: "u-alice", channelId: MM_CH_ID },
+    });
+    expect(deletedRes.status).toBe(404);
+
+    authorizeChannel.mockResolvedValueOnce({ forbidden: true } as never);
+    const forbiddenRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/conversations/authorize",
+      body: { uid: "u-alice", channelId: MM_CH_ID },
+    });
+    expect(forbiddenRes.status).toBe(403);
+
+    getJson.mockRejectedValueOnce(new ChannelSessionMattermostError("forbidden", 403));
+    const mmForbiddenRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/conversations/authorize",
+      body: { uid: "u-alice", channelId: MM_CH_ID },
+    });
+    expect(mmForbiddenRes.status).toBe(403);
+  });
+
+  it("handles user self-deletion, agent lookup, agent identity update, leases, runtime activity, model credentials, and byot sync", async () => {
+    const store = createDocumentFixtureStore({
+      "users/u-alice": {
+        username: "alice",
+        provisioning: { openclaw: { slug: "alice", gatewayId: "gw-alice", status: "complete" } },
+      },
+    });
+    const demoAgentId = projectAgentId("alice", "demo");
+    await store.users.records.addAgents("u-alice", ["octogee-alice-coach", demoAgentId]);
+    await store.workspaces.agentIdentities.put({
+      uid: "u-alice",
+      mattermostUserId: MM_USER_ID,
+      at: 100,
+    });
+    await store.workspaces.projects.put({
+      workspaceSlug: "alice",
+      projectSlug: "demo",
+      ownerUid: "u-alice",
+      ownerActive: true,
+      giteaRepoName: "demo",
+      provisioningState: "active",
+      provisioningError: null,
+      pendingVisibility: null,
+      visibility: "private",
+      checkoutEnabled: null,
+      status: "building",
+      archived: false,
+      archivedAt: null,
+      commercialLifecycleStatus: "active",
+      repoSource: null,
+      agent: { identity: { name: "DemoBot" } },
+      updatedAt: 100,
+    });
+    await store.secrets.put("u-alice", {
+      kind: "project-agent-mattermost",
+      secretId: projectAgentSecretDocId("demo"),
+      projectId: "demo",
+      personalToken: "proj-token",
+      mattermostUserId: "p1b2c3d4e5f6g7h8i9j0k1l2m3",
+      createdAt: 100,
+      rotatedAt: null,
+    });
+    await store.users.modelCredentials.put({
+      uid: "u-alice",
+      active: true,
+      provider: "anthropic",
+      mode: "api_key",
+      status: "active",
+      reasonCode: "ok",
+      secretName: "projects/p/secrets/byot-alice-anthropic",
+      fingerprint: "sk-ant...1234",
+      keyHash: "sha256-secret-hash",
+      baseUrl: null,
+      model: "claude-sonnet-4-5",
+      addedAt: 500,
+      lastUsedAt: 600,
+    });
+    await store.users.subscriptionLinks.put({
+      uid: "u-alice",
+      provider: "openai",
+      modelCredentialProvider: "openai-codex",
+      status: "connected",
+      gatewayId: "gw-alice",
+      flowId: "flow-1",
+      reason: null,
+      updatedAt: 700,
+    });
+
+    const scheduleUserSelfDeletion = vi.fn(async () => ({
+      kind: "scheduled" as const,
+      deletionId: "del-1",
+      eraseAfter: 999999,
+      incompleteStep: null,
+    }));
+    const mmApi = vi.fn(async () => ({ ok: true }));
+    const mmUploadAvatarBuffer = vi.fn(async () => true);
+    const triggerByotSync = vi.fn();
+    const postByotSync = vi.fn(async () => undefined);
+
+    const app = appWith({
+      store,
+      scheduleUserSelfDeletion,
+      mmApi,
+      mmUploadAvatarBuffer,
+      triggerByotSync,
+      postByotSync,
+      now: () => 5000,
+    });
+
+    const delRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/users/u-alice/self-deletion",
+      body: { productContext: { plan: "pro" } },
+    });
+    expect(delRes.status).toBe(200);
+    expect(delRes.body).toMatchObject({
+      status: "scheduled",
+      deletionId: "del-1",
+      eraseAfter: 999999,
+    });
+
+    const coachLookup = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/agents/octogee-alice-coach",
+    });
+    expect(coachLookup.status).toBe(200);
+    expect(coachLookup.body).toMatchObject({
+      agentId: "octogee-alice-coach",
+      uid: "u-alice",
+      workspaceSlug: "alice",
+      projectSlug: null,
+      mattermostUserId: MM_USER_ID,
+    });
+
+    const projAgentLookup = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/agents/${demoAgentId}`,
+    });
+    expect(projAgentLookup.status).toBe(200);
+    expect(projAgentLookup.body).toMatchObject({
+      agentId: demoAgentId,
+      uid: "u-alice",
+      workspaceSlug: "alice",
+      projectSlug: "demo",
+      mattermostUserId: "p1b2c3d4e5f6g7h8i9j0k1l2m3",
+      displayName: "DemoBot",
+    });
+
+    const putAgent = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/users/u-alice/agent-identity",
+      body: {
+        name: "Nova",
+        persona: "Direct and thoughtful",
+        emoji: "✨",
+        look: { accent: "teal" },
+        avatarBase64: Buffer.from("fake-png").toString("base64"),
+      },
+    });
+    expect(putAgent.status).toBe(200);
+    expect(putAgent.body).toMatchObject({
+      name: "Nova",
+      mattermostDisplayNameSynced: true,
+      mattermostAvatarSynced: true,
+    });
+    expect(mmApi).toHaveBeenCalledWith(`/bots/${MM_USER_ID}`, "PUT", { display_name: "Nova" });
+    expect(mmUploadAvatarBuffer).toHaveBeenCalledOnce();
+
+    const noLeaseActivity = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/users/u-alice/runtime-activity",
+      body: { activeAt: 4000 },
+    });
+    expect(noLeaseActivity.status).toBe(200);
+    expect(noLeaseActivity.body).toMatchObject({ recorded: false, leaseId: null });
+
+    const leaseRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/users/u-alice/activation-lease",
+      body: { reason: "chat-demand", sizingKey: "standard" },
+    });
+    expect(leaseRes.status).toBe(200);
+    expect(leaseRes.body).toMatchObject({
+      uid: "u-alice",
+      lease: { status: "requested", generation: 1, lastActiveAt: 5000 },
+    });
+
+    const activityRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/users/u-alice/runtime-activity",
+      body: { activeAt: 8000, source: "chat" },
+    });
+    expect(activityRes.status).toBe(200);
+    expect(activityRes.body).toMatchObject({ recorded: true, activeAt: 8000 });
+    expect((await store.users.records.get("u-alice"))?.activationLease?.lastActiveAt).toBe(8000);
+
+    const credsRes = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/users/u-alice/model-credentials",
+    });
+    expect(credsRes.status).toBe(200);
+    expect(credsRes.body).toMatchObject({
+      uid: "u-alice",
+      provider: "anthropic",
+      mode: "api_key",
+      connected: true,
+      subscriptionStatus: "connected",
+      updatedAt: 700,
+    });
+    expect(JSON.stringify(credsRes.body)).not.toContain("byot-alice-anthropic");
+    expect(JSON.stringify(credsRes.body)).not.toContain("sha256-secret-hash");
+
+    const byotAsync = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/users/u-alice/byot-sync",
+      body: { planInputs: { tier: "pro" } },
+    });
+    expect(byotAsync.status).toBe(202);
+    expect(triggerByotSync).toHaveBeenCalledOnce();
+
+    const byotSync = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/users/u-alice/byot-sync",
+      body: { wait: true, byotActive: false },
+    });
+    expect(byotSync.status).toBe(200);
+    expect(postByotSync).toHaveBeenCalledOnce();
+
+    const byotMismatch = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/users/u-alice/byot-sync",
+      body: { gatewayId: "other-gateway", wait: true },
+    });
+    expect(byotMismatch.status).toBe(409);
+    expect(byotMismatch.body).toMatchObject({ error: "gateway_mismatch", gatewayId: "gw-alice" });
+    expect(postByotSync).toHaveBeenCalledOnce();
+  });
+
+  it("manages connector metadata, fresh tokens with no-store, and connect flows", async () => {
+    const store = createDocumentFixtureStore({});
+    await store.secrets.put("u-alice", {
+      kind: "connector",
+      secretId: "github",
+      encryptedAccessToken: "enc-tok",
+      encryptedRefreshToken: null,
+      detail: { expiresAt: 1_900_000_000 },
+    });
+    const getFreshAccessToken = vi.fn(async () => ({ ok: true as const, accessToken: "gho_fresh_123" }));
+    const app = appWith({ store, getFreshAccessToken, now: () => 1000 });
+
+    const putConn = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/users/u-alice/connectors/github",
+      body: {
+        status: "connected",
+        accountLabel: "alice-gh",
+        scopes: ["repo", "read:user"],
+        captureMethod: "oauth-web",
+        detail: { login: "alice-gh" },
+      },
+    });
+    expect(putConn.status).toBe(200);
+    expect(putConn.body).toMatchObject({ connectorId: "github", status: "connected", scopes: ["repo", "read:user"] });
+
+    const freshRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/users/u-alice/connectors/github/fresh-token",
+    });
+    expect(freshRes.status).toBe(200);
+    expect(freshRes.headers["cache-control"]).toBe("no-store");
+    expect(freshRes.body).toEqual({
+      accessToken: "gho_fresh_123",
+      expiresAt: 1_900_000_000,
+      scopes: ["repo", "read:user"],
+    });
+
+    getFreshAccessToken.mockResolvedValueOnce({ ok: false, reason: "reauth_required" } as never);
+    const reauthRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/users/u-alice/connectors/github/fresh-token",
+    });
+    expect(reauthRes.status).toBe(409);
+
+    const delConn = await dispatch(app, {
+      method: "DELETE",
+      path: "/internal/platform/users/u-alice/connectors/github",
+    });
+    expect(delConn.status).toBe(204);
+    expect((await store.users.connectorIntegrations.get("u-alice", "github"))?.status).toBe("disconnected");
+    expect(await store.secrets.get("u-alice", "github")).toBeNull();
+
+    const createdFlow = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/users/u-alice/connect-flows",
+      body: {
+        flowId: "flow-obs-1",
+        connectorId: "obsidian",
+        kind: "local-pairing",
+        requestedScopes: ["vault:read"],
+        expireAt: 9_999_999,
+      },
+    });
+    expect(createdFlow.status).toBe(201);
+
+    const getFlow = await dispatch(app, { method: "GET", path: "/internal/platform/connect-flows/flow-obs-1" });
+    expect(getFlow.status).toBe(200);
+    expect(getFlow.body).toMatchObject({ flowId: "flow-obs-1", connectorId: "obsidian", outcome: null });
+
+    const patchFlow = await dispatch(app, {
+      method: "PATCH",
+      path: "/internal/platform/connect-flows/flow-obs-1",
+      body: { consumedAt: 2000, outcome: "connected" },
+    });
+    expect(patchFlow.status).toBe(200);
+    expect(patchFlow.body).toMatchObject({ consumedAt: 2000, outcome: "connected" });
+  });
+
+  it("orchestrates project provision, archive/restore, delete, members, agent sync/handoff, files, archive, and issues", async () => {
+    const store = createDocumentFixtureStore({
+      "users/u-alice": {
+        username: "alice",
+        provisioning: { openclaw: { slug: "alice", gatewayId: "gw-1" } },
+      },
+    });
+    await store.workspaces.projects.put({
+      workspaceSlug: "alice",
+      projectSlug: "demo",
+      ownerUid: "u-alice",
+      ownerActive: true,
+      giteaRepoName: "demo",
+      provisioningState: "active",
+      provisioningError: null,
+      pendingVisibility: null,
+      visibility: "private",
+      checkoutEnabled: null,
+      status: "building",
+      archived: false,
+      archivedAt: null,
+      commercialLifecycleStatus: "active",
+      repoSource: null,
+      agent: { status: "ready", identity: { name: "Demo", emoji: "🤖", persona: "Helper" } },
+      updatedAt: 100,
+    });
+    await store.workspaces.channels.put({
+      scope: { workspaceSlug: "alice", projectSlug: "demo" },
+      channelId: "general",
+      kind: "general",
+      mattermostChannelId: MM_CH_ID,
+      archivedAt: null,
+      createdBy: "u-alice",
+      createdAt: 100,
+    });
+
+    const createProjectForActor = vi.fn(async () => ({
+      status: 200,
+      body: { success: true, workspaceId: "alice", slug: "fresh", channelId: MM_CH_ID },
+    }));
+    const retireProjectAgentForDeletion = vi.fn(async () => undefined);
+    const retireStoredChannel = vi.fn(async () => undefined);
+    const setStoredChannelArchived = vi.fn(async () => undefined);
+    const deleteProjectRepo = vi.fn(async () => undefined);
+    const deleteProjectPlatformState = vi.fn(async () => undefined);
+    const archiveRepo = vi.fn(async () => undefined);
+    const restoreRepo = vi.fn(async () => undefined);
+    const provisionProjectAgent = vi.fn(async () => ({ status: 200, body: { success: true, provisioned: true } }));
+    const queueProjectHandoff = vi.fn(async () => undefined);
+    const deliverProjectAgentOnboarding = vi.fn(async () => undefined);
+    const giteaApi = vi.fn(async (_org: string, endpoint: string) => {
+      if (endpoint.includes("README.md")) {
+        return {
+          name: "README.md",
+          path: "README.md",
+          sha: "abc123",
+          size: 5,
+          encoding: "base64",
+          content: Buffer.from("hello", "utf8").toString("base64"),
+        };
+      }
+      return [{ name: "README.md", path: "README.md", type: "file", size: 5, sha: "abc123" }];
+    });
+    const giteaFetchArchive = vi.fn(async () => ({
+      status: 200,
+      contentType: "application/gzip",
+      body: Buffer.from("tarball-bytes"),
+    }));
+    const issueStub = {
+      number: 1,
+      title: "First task",
+      body: "Details",
+      state: "open" as const,
+      labels: ["status:todo"],
+      createdAt: "2026-01-01T00:00:00Z",
+      updatedAt: "2026-01-01T00:00:00Z",
+      comments: 0,
+      author: "alice",
+    };
+    const issues = {
+      listIssues: vi.fn(async () => [issueStub]),
+      listLabels: vi.fn(async () => [{ name: "status:todo", color: "c5def5" }]),
+      getIssueDetail: vi.fn(async (_t: unknown, num: number) => {
+        if (num === 999) throw new IssueNotFoundError(999);
+        return { issue: issueStub, comments: [] };
+      }),
+      createIssue: vi.fn(async () => issueStub),
+      updateIssue: vi.fn(async () => ({ ...issueStub, title: "Updated" })),
+      moveIssue: vi.fn(async () => ({ ...issueStub, labels: ["status:doing"] })),
+      addComment: vi.fn(async () => ({ id: 10, body: "Nice", author: "alice", createdAt: "2026-01-01T00:00:00Z" })),
+    };
+
+    const app = appWith({
+      store,
+      createProjectForActor,
+      retireProjectAgentForDeletion,
+      retireStoredChannel,
+      setStoredChannelArchived,
+      deleteProjectRepo,
+      deleteProjectPlatformState,
+      gitHost: (() => ({ archiveRepo, restoreRepo })) as never,
+      provisionProjectAgent,
+      queueProjectHandoff,
+      deliverProjectAgentOnboarding,
+      giteaApi,
+      giteaFetchArchive,
+      issues: issues as never,
+    });
+
+    const provRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/workspaces/alice/projects/provision",
+      body: {
+        actorUid: "u-alice",
+        slug: "fresh",
+        name: "Fresh App",
+        description: "A starter project",
+        starterFiles: [{ path: "index.html", content: "<h1>Hi</h1>" }],
+      },
+    });
+    expect(provRes.status).toBe(200);
+    expect(createProjectForActor).toHaveBeenCalledOnce();
+
+    const putMem = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/members/u-bob",
+      body: { role: "member" },
+    });
+    expect(putMem.status).toBe(200);
+
+    const listMem = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/members",
+    });
+    expect(listMem.status).toBe(200);
+    expect((listMem.body as { items: unknown[] }).items).toHaveLength(1);
+
+    const delMem = await dispatch(app, {
+      method: "DELETE",
+      path: "/internal/platform/workspaces/alice/projects/demo/members/u-bob",
+    });
+    expect(delMem.status).toBe(204);
+
+    const syncRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/workspaces/alice/projects/demo/agent/sync",
+      body: { name: "Builder", provision: true, deliver: true },
+    });
+    expect(syncRes.status).toBe(200);
+    expect(provisionProjectAgent).toHaveBeenCalledOnce();
+    expect(deliverProjectAgentOnboarding).toHaveBeenCalledOnce();
+
+    const handoffRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/workspaces/alice/projects/demo/agent/handoff",
+      body: { name: "Builder", emoji: "🛠️", persona: "Focused", message: "Start building" },
+    });
+    expect(handoffRes.status).toBe(200);
+    expect(queueProjectHandoff).toHaveBeenCalledOnce();
+
+    const fileRes = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/files?path=README.md&ref=main",
+    });
+    expect(fileRes.status).toBe(200);
+    expect(fileRes.body).toMatchObject({ kind: "file", path: "README.md", content: "hello" });
+
+    const traversalRes = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/files?path=../secret",
+    });
+    expect(traversalRes.status).toBe(400);
+
+    const archiveFileRes = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/archive?ref=main&format=tar.gz",
+    });
+    expect(archiveFileRes.status).toBe(200);
+    expect(archiveFileRes.headers["content-type"]).toContain("application/gzip");
+
+    const badFormatRes = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/archive?format=exe",
+    });
+    expect(badFormatRes.status).toBe(400);
+
+    const issuesList = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/issues",
+    });
+    expect(issuesList.status).toBe(200);
+    expect(issuesList.body).toMatchObject({ issues: [expect.objectContaining({ number: 1 })] });
+
+    const issueMissing = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/issues/999",
+    });
+    expect(issueMissing.status).toBe(404);
+
+    const issueCreated = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/workspaces/alice/projects/demo/issues",
+      body: { title: "New card", body: "Desc", status: "todo" },
+    });
+    expect(issueCreated.status).toBe(201);
+
+    const issuePatched = await dispatch(app, {
+      method: "PATCH",
+      path: "/internal/platform/workspaces/alice/projects/demo/issues/1",
+      body: { title: "Updated", status: "doing" },
+    });
+    expect(issuePatched.status).toBe(200);
+    expect(issues.updateIssue).toHaveBeenCalledOnce();
+    expect(issues.moveIssue).toHaveBeenCalledOnce();
+
+    const commentRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/workspaces/alice/projects/demo/issues/1/comments",
+      body: { body: "Nice" },
+    });
+    expect(commentRes.status).toBe(201);
+
+    const archRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/workspaces/alice/projects/demo/archive",
+    });
+    expect(archRes.status).toBe(200);
+    expect(archRes.body).toMatchObject({ archived: true, commercialLifecycleStatus: "archived" });
+    expect(archiveRepo).toHaveBeenCalledOnce();
+    expect(setStoredChannelArchived).toHaveBeenCalledWith("workspaces/alice/projects/demo/channels/general", true);
+
+    const restoreRes = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/workspaces/alice/projects/demo/restore",
+    });
+    expect(restoreRes.status).toBe(200);
+    expect(restoreRes.body).toMatchObject({ archived: false, commercialLifecycleStatus: "active" });
+    expect(restoreRepo).toHaveBeenCalledOnce();
+
+    const delProj = await dispatch(app, {
+      method: "DELETE",
+      path: "/internal/platform/workspaces/alice/projects/demo",
+    });
+    expect(delProj.status).toBe(204);
+    expect(retireProjectAgentForDeletion).toHaveBeenCalledWith("u-alice", "alice", "demo");
+    expect(retireStoredChannel).toHaveBeenCalledOnce();
+    expect(deleteProjectRepo).toHaveBeenCalledWith({ workspaceId: "alice", slug: "demo" });
+    expect(deleteProjectPlatformState).toHaveBeenCalledOnce();
+  });
+
+  it("handles Mattermost admin operations and Gitea collaborator operations with strict validation", async () => {
+    const store = createDocumentFixtureStore({});
+    await store.secrets.put("u-alice", {
+      kind: "coach-mattermost",
+      secretId: "coachMattermost",
+      projectId: null,
+      personalToken: "coach-secret-token",
+      mattermostUserId: MM_USER_ID,
+      createdAt: 100,
+      rotatedAt: null,
+    });
+    const mmApi = vi.fn(async (path: string, method?: string, body?: unknown) => {
+      if (path.startsWith(`/channels/${MM_CH_ID}/members`) && (!method || method === "GET")) {
+        return [{ channel_id: MM_CH_ID, user_id: MM_USER_ID }];
+      }
+      if (path === "/posts") return { id: "post123", ...(body as Record<string, unknown>) };
+      return { ok: true, path };
+    });
+    const mmUploadAvatarBuffer = vi.fn(async () => true);
+    const giteaApi = vi.fn(async () => null);
+    const app = appWith({ store, mmApi, mmUploadAvatarBuffer, giteaApi });
+
+    const listMembers = await dispatch(app, {
+      method: "GET",
+      path: `/internal/platform/mattermost/channels/${MM_CH_ID}/members`,
+    });
+    expect(listMembers.status).toBe(200);
+    expect((listMembers.body as { items: unknown[] }).items).toHaveLength(1);
+
+    const addMember = await dispatch(app, {
+      method: "POST",
+      path: `/internal/platform/mattermost/channels/${MM_CH_ID}/members`,
+      body: { mmUserId: MM_USER_ID },
+    });
+    expect(addMember.status).toBe(200);
+
+    const removeMember = await dispatch(app, {
+      method: "DELETE",
+      path: `/internal/platform/mattermost/channels/${MM_CH_ID}/members/${MM_USER_ID}`,
+    });
+    expect(removeMember.status).toBe(204);
+
+    const addTeamMember = await dispatch(app, {
+      method: "POST",
+      path: `/internal/platform/mattermost/teams/${MM_TEAM_ID}/members`,
+      body: { userId: MM_USER_ID },
+    });
+    expect(addTeamMember.status).toBe(200);
+
+    const postAsCoach = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/mattermost/posts",
+      body: { channelId: MM_CH_ID, message: "Hello from coach", as: "coach", uid: "u-alice" },
+    });
+    expect(postAsCoach.status).toBe(201);
+    expect(mmApi).toHaveBeenCalledWith(
+      "/posts",
+      "POST",
+      { channel_id: MM_CH_ID, message: "Hello from coach" },
+      "coach-secret-token",
+    );
+
+    const uploadAvatar = await dispatch(app, {
+      method: "POST",
+      path: `/internal/platform/mattermost/users/${MM_USER_ID}/avatar`,
+      body: { imageBase64: Buffer.from("png-bytes").toString("base64") },
+    });
+    expect(uploadAvatar.status).toBe(200);
+    expect(mmUploadAvatarBuffer).toHaveBeenCalledOnce();
+
+    const lookupChannel = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/mattermost/lookup",
+      body: { kind: "channel", channelId: MM_CH_ID },
+    });
+    expect(lookupChannel.status).toBe(200);
+
+    const badLookup = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/mattermost/lookup",
+      body: { kind: "channel", channelId: "../evil" },
+    });
+    expect(badLookup.status).toBe(400);
+
+    const putCollab = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/gitea/alice/demo/collaborators/ws-bob",
+      body: { permission: "write" },
+    });
+    expect(putCollab.status).toBe(200);
+    expect(giteaApi).toHaveBeenCalledWith("alice", "demo/collaborators/ws-bob", "PUT", { permission: "write" });
+
+    const delCollab = await dispatch(app, {
+      method: "DELETE",
+      path: "/internal/platform/gitea/alice/demo/collaborators/ws-bob",
+    });
+    expect(delCollab.status).toBe(204);
+    expect(giteaApi).toHaveBeenCalledWith("alice", "demo/collaborators/ws-bob", "DELETE");
+
+    const badCollab = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/gitea/alice/demo/collaborators/ws-bob",
+      body: { permission: "superadmin" },
+    });
+    expect(badCollab.status).toBe(400);
+
+    mmApi.mockRejectedValueOnce(
+      Object.assign(new Error("MM API 500: request id req-409-xyz failed"), { status: 500 }),
+    );
+    const serverErrorWith409InText = await dispatch(app, {
+      method: "POST",
+      path: `/internal/platform/mattermost/channels/${MM_CH_ID}/members`,
+      body: { mmUserId: MM_USER_ID },
+    });
+    expect(serverErrorWith409InText.status).toBe(500);
+  });
+
+  it("supports control-session deleteByAttachmentId, extended project/channel patches, and user account appearance updates", async () => {
+    const baseStore = createDocumentFixtureStore({});
+    const accountsMap = new Map<string, Stored<UserAccountRecord>>();
+    const store = {
+      ...baseStore,
+      users: {
+        ...baseStore.users,
+        accounts: {
+          ...baseStore.users.accounts,
+          get: async (uid: string) => accountsMap.get(uid) ?? (await baseStore.users.accounts.get(uid)),
+          create: async (account: Parameters<typeof baseStore.users.accounts.create>[0]) => {
+            if (accountsMap.has(account.uid)) {
+              throw new AlreadyExistsError({ aggregate: "user-account", key: account.uid });
+            }
+            accountsMap.set(account.uid, {
+              uid: account.uid,
+              name: account.name,
+              email: account.email,
+              createdAt: typeof account.createdAt === "number" ? account.createdAt : Date.now(),
+              revision: "rev-1" as Revision,
+            });
+          },
+        },
+      },
+    };
+
+    await store.access.controlSessions.put({
+      sessionHash: "sess-a1",
+      uid: "u-alice",
+      gatewayId: "gw-1",
+      createdAt: 100,
+      expiresAt: 9_999_999,
+      attachmentId: "att-1",
+      grant: { workspaceSlug: "alice" },
+    });
+    await store.access.controlSessions.put({
+      sessionHash: "sess-a2",
+      uid: "u-alice",
+      gatewayId: "gw-1",
+      createdAt: 100,
+      expiresAt: 9_999_999,
+      attachmentId: "att-1",
+      grant: { workspaceSlug: "alice" },
+    });
+    await store.access.controlSessions.put({
+      sessionHash: "sess-b1",
+      uid: "u-alice",
+      gatewayId: "gw-1",
+      createdAt: 100,
+      expiresAt: 9_999_999,
+      attachmentId: "att-2",
+      grant: { workspaceSlug: "alice" },
+    });
+
+    await store.workspaces.projects.put({
+      workspaceSlug: "alice",
+      projectSlug: "demo",
+      ownerUid: "u-alice",
+      ownerActive: true,
+      giteaRepoName: "demo",
+      provisioningState: "active",
+      provisioningError: null,
+      pendingVisibility: null,
+      visibility: "private",
+      checkoutEnabled: true,
+      status: "active",
+      archived: false,
+      archivedAt: null,
+      commercialLifecycleStatus: "active",
+      repoSource: null,
+      agent: null,
+      updatedAt: 100,
+    });
+    await store.workspaces.channels.put({
+      scope: { workspaceSlug: "alice", projectSlug: null },
+      channelId: "general",
+      kind: "general",
+      mattermostChannelId: MM_CH_ID,
+      archivedAt: null,
+      createdBy: "u-alice",
+      createdAt: 100,
+    });
+    await store.workspaces.channels.put({
+      scope: { workspaceSlug: "alice", projectSlug: "demo" },
+      channelId: "general",
+      kind: "general",
+      mattermostChannelId: "b1b2c3d4e5f6g7h8i9j0k1l2m3",
+      archivedAt: null,
+      createdBy: "u-alice",
+      createdAt: 100,
+    });
+
+    const app = appWith({ store });
+
+    const delAtt = await dispatch(app, {
+      method: "DELETE",
+      path: "/internal/platform/control-sessions/by-attachment/att-1",
+    });
+    expect(delAtt.status).toBe(204);
+    expect(await store.access.controlSessions.get("sess-a1")).toBeNull();
+    expect(await store.access.controlSessions.get("sess-a2")).toBeNull();
+    expect(await store.access.controlSessions.get("sess-b1")).not.toBeNull();
+
+    const patchProjectStr = await dispatch(app, {
+      method: "PATCH",
+      path: "/internal/platform/workspaces/alice/projects/demo",
+      body: {
+        canvasFile: "HOME.md",
+        recipe: "astro-static",
+        previewSettings: { port: 4321 },
+        memberCount: 4,
+        pendingDeletion: true,
+      },
+    });
+    expect(patchProjectStr.status).toBe(200);
+    expect(patchProjectStr.body).toMatchObject({
+      canvasFile: "HOME.md",
+      recipe: "astro-static",
+      previewSettings: { port: 4321 },
+      memberCount: 4,
+      pendingDeletion: true,
+    });
+
+    const patchProjectObj = await dispatch(app, {
+      method: "PATCH",
+      path: "/internal/platform/workspaces/alice/projects/demo",
+      body: { recipe: { id: "vite-static" }, pendingDeletion: false },
+    });
+    expect(patchProjectObj.status).toBe(200);
+    expect(patchProjectObj.body).toMatchObject({
+      recipe: { id: "vite-static" },
+      pendingDeletion: false,
+    });
+
+    const patchProjectNull = await dispatch(app, {
+      method: "PATCH",
+      path: "/internal/platform/workspaces/alice/projects/demo",
+      body: { recipe: null, canvasFile: null },
+    });
+    expect(patchProjectNull.status).toBe(200);
+    expect(patchProjectNull.body).toMatchObject({ recipe: null, canvasFile: null });
+
+    const patchWsChannel = await dispatch(app, {
+      method: "PATCH",
+      path: "/internal/platform/workspaces/alice/channels/general",
+      body: { purpose: "Workspace announcements" },
+    });
+    expect(patchWsChannel.status).toBe(200);
+    expect(patchWsChannel.body).toMatchObject({ channelId: "general", purpose: "Workspace announcements" });
+
+    const patchProjChannel = await dispatch(app, {
+      method: "PATCH",
+      path: "/internal/platform/workspaces/alice/channels/general?projectSlug=demo",
+      body: { purpose: "Demo discussion" },
+    });
+    expect(patchProjChannel.status).toBe(200);
+    expect(patchProjChannel.body).toMatchObject({
+      scope: { workspaceSlug: "alice", projectSlug: "demo" },
+      purpose: "Demo discussion",
+    });
+
+    const clearChannelPurpose = await dispatch(app, {
+      method: "PATCH",
+      path: "/internal/platform/workspaces/alice/channels/general?projectSlug=demo",
+      body: { purpose: null },
+    });
+    expect(clearChannelPurpose.status).toBe(200);
+    expect(clearChannelPurpose.body).toMatchObject({ purpose: null });
+
+    const badChannelPatch = await dispatch(app, {
+      method: "PATCH",
+      path: "/internal/platform/workspaces/alice/channels/general",
+      body: { purpose: 42 },
+    });
+    expect(badChannelPatch.status).toBe(400);
+
+    const putAccount = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/users/u-ada/account",
+      body: {
+        name: "ada",
+        email: "ada@example.test",
+        displayName: "Ada Lovelace",
+        avatarObjectPath: "avatars/u-ada/user.jpg",
+      },
+    });
+    expect(putAccount.status).toBe(201);
+    expect(putAccount.body).toMatchObject({
+      uid: "u-ada",
+      name: "ada",
+      email: "ada@example.test",
+      displayName: "Ada Lovelace",
+      avatarObjectPath: "avatars/u-ada/user.jpg",
+    });
+
+    const patchAccount = await dispatch(app, {
+      method: "PATCH",
+      path: "/internal/platform/users/u-ada/account",
+      body: { displayName: "Countess Ada", avatarObjectPath: null },
+    });
+    expect(patchAccount.status).toBe(200);
+    expect(patchAccount.body).toMatchObject({
+      uid: "u-ada",
+      displayName: "Countess Ada",
+      avatarObjectPath: null,
+    });
+
+    const badPutUid = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/users/a%2Fb/account",
+      body: { name: "bad", email: "bad@example.test" },
+    });
+    expect(badPutUid.status).toBe(400);
+    expect(badPutUid.body).toEqual({ error: "invalid_uid" });
+
+    const badPatchUid = await dispatch(app, {
+      method: "PATCH",
+      path: "/internal/platform/users/a%2Fb/account",
+      body: { displayName: "Nope" },
+    });
+    expect(badPatchUid.status).toBe(400);
+    expect(badPatchUid.body).toEqual({ error: "invalid_uid" });
+
+    const badAvatarPatch = await dispatch(app, {
+      method: "PATCH",
+      path: "/internal/platform/users/u-ada/account",
+      body: { avatarObjectPath: "../secrets/key" },
+    });
+    expect(badAvatarPatch.status).toBe(400);
+  });
+
+  it("wires stock platform-state defaults for canvas file, channel purpose, profile appearance, project recipes, and delivery intents", async () => {
+    const store = createDocumentFixtureStore({});
+    await store.users.records.create({ uid: "u-ada", createdAt: 100 });
+    await store.users.records.patch("u-ada", {
+      displayName: "Ada",
+      avatarObjectPath: "avatars/u-ada/user.jpg",
+    });
+    await store.workspaces.projects.put({
+      workspaceSlug: "ada",
+      projectSlug: "site",
+      ownerUid: "u-ada",
+      ownerActive: true,
+      giteaRepoName: "site",
+      provisioningState: "active",
+      provisioningError: null,
+      pendingVisibility: null,
+      visibility: "public",
+      checkoutEnabled: true,
+      status: "active",
+      archived: false,
+      archivedAt: null,
+      commercialLifecycleStatus: "active",
+      repoSource: null,
+      agent: null,
+      canvasFile: "DOCS.md",
+      recipe: "astro-static",
+      updatedAt: 100,
+    });
+    await store.workspaces.channels.put({
+      scope: { workspaceSlug: "ada", projectSlug: "site" },
+      channelId: "general",
+      kind: "general",
+      mattermostChannelId: MM_CH_ID,
+      purpose: "Ship the site",
+      archivedAt: null,
+      createdBy: "u-ada",
+      createdAt: 100,
+    });
+
+    const readCanvas = platformStatePublicCanvasFile(store);
+    expect(await readCanvas("ada", "site")).toBe("DOCS.md");
+    expect(await readCanvas("ada", "missing")).toBeNull();
+
+    const readPurpose = platformStateSessionChannelPurpose(store);
+    const storedChannel = (await store.workspaces.channels.get({ workspaceSlug: "ada", projectSlug: "site" }, "general"))!;
+    expect(await readPurpose(storedChannel)).toBe("Ship the site");
+
+    const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: "green" } }).png().toBuffer();
+    const download = vi.fn(async () => ({ bytes: png, revision: "v7" }));
+    const readProfile = platformStateUserProfileAppearance(store, () => ({ download }));
+    const appearance = await readProfile("u-ada");
+    expect(appearance.displayName).toBe("Ada");
+    expect(appearance.avatar?.revision).toBe("blob:avatars/u-ada/user.jpg:v7");
+    const jpeg = await appearance.avatar!.read();
+    expect(await sharp(jpeg).metadata()).toMatchObject({ format: "jpeg", width: 256, height: 256 });
+    expect(download).toHaveBeenCalledWith("avatars/u-ada/user.jpg");
+
+    const records = platformStateBrokerRecords(store);
+    expect(await records.userDocuments.projectRecipes("ada")).toEqual(new Map([["site", "astro-static"]]));
+
+    const first = await store.projectAgentDeliveryIntents.openIntent(
+      { workspaceId: "ada", projectSlug: "site" },
+      "handoff",
+      { startedAt: 1_000 },
+    );
+    const second = await store.projectAgentDeliveryIntents.openIntent(
+      { workspaceId: "ada", projectSlug: "site" },
+      "handoff",
+      { startedAt: 2_000 },
+    );
+    await first.update({ postAttempted: true });
+    await expect(second.update({ postAttempted: true })).rejects.toBeInstanceOf(DeliveryIntentReplacedError);
+  });
+});

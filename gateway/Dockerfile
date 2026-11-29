@@ -84,6 +84,7 @@ RUN /octogee/scripts/node_modules/.bin/esbuild \
       --bundle --platform=node --format=esm --packages=external \
       --outdir=/octogee/scripts/shared-runners --out-extension:.js=.mjs
 RUN /octogee/scripts/node_modules/.bin/esbuild \
+      /octogee/scripts/entrypoints/gateway-boot.ts \
       /octogee/scripts/entrypoints/shared-maintenance-startup.ts \
       /octogee/scripts/entrypoints/prestop-flush.ts \
       /octogee/scripts/entrypoints/user-identity.ts \

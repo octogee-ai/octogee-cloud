@@ -90,6 +90,11 @@ export interface WorkspaceProject {
     readonly commercialLifecycleStatus: string | null;
     readonly repoSource: OpaqueMap | null;
     readonly agent: OpaqueMap | null;
+    readonly canvasFile?: string | null;
+    readonly recipe?: string | Record<string, unknown> | null;
+    readonly previewSettings?: OpaqueMap | null;
+    readonly memberCount?: number | null;
+    readonly pendingDeletion?: boolean;
     readonly updatedAt: number | null;
 }
 export type WorkspaceProjectInput = Omit<WorkspaceProject, "archivedAt" | "updatedAt"> & {
@@ -122,6 +127,7 @@ export interface WorkspaceChannel {
     readonly channelProvider?: string;
     readonly channelInstallation?: string;
     readonly mattermostChannelId: string | null;
+    readonly purpose?: string | null;
     readonly archivedAt: number | null;
     readonly createdBy: string | null;
     readonly createdAt: number | null;

@@ -69,6 +69,11 @@ export const TABLE_AGGREGATES: Readonly<Record<string, PlatformAggregate>> = {
   anonymous_operational_archives: "anonymous-operational-archive",
   agent_imports: "agent-import",
   agent_import_pointers: "agent-import-pointer",
+  chat_artifact_jobs: "chat-artifact-job",
+  workspace_storage_accounting: "workspace-storage-accounting",
+  workspace_storage_accounting_entries: "workspace-storage-accounting",
+  project_agent_delivery_intents: "project-agent-delivery-intent",
+  project_agent_handoffs: "project-agent-handoff",
 };
 
 const IDENTITY_UNIQUE_CONSTRAINTS: ReadonlySet<string> = new Set(["operation_audits_idempotency_key_key"]);

@@ -68,6 +68,8 @@ export const TOP_LEVEL_PATHS = {
     slug: SLUG_PATH,
     mattermostUserId: MATTERMOST_USER_ID_PATH,
     workspaceId: "workspaceId",
+    displayName: "displayName",
+    avatarObjectPath: "avatarObjectPath",
     accountLifecycle: "accountLifecycle",
     scheduleCheckpoint: "scheduleCheckpoint",
     workspaceCheckpoint: "workspaceCheckpoint",
@@ -239,6 +241,8 @@ export function userRecordFromData(uid, data, updatedAt, role) {
         },
         accountLifecycle: fields.map(TOP_LEVEL_PATHS.accountLifecycle) ?? null,
         activationLease: decodeActivationLease(fields),
+        ...(data.displayName === null ? { displayName: null } : present({ displayName: fields.string(TOP_LEVEL_PATHS.displayName) })),
+        ...(data.avatarObjectPath === null ? { avatarObjectPath: null } : present({ avatarObjectPath: fields.string(TOP_LEVEL_PATHS.avatarObjectPath) })),
         ...present({ scheduleCheckpoint: fields.map(TOP_LEVEL_PATHS.scheduleCheckpoint) }),
         ...present({ workspaceCheckpoint: fields.map(TOP_LEVEL_PATHS.workspaceCheckpoint) }),
         fences: present({

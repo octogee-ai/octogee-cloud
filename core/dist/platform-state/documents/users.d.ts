@@ -62,6 +62,8 @@ export declare const TOP_LEVEL_PATHS: {
     readonly slug: "provisioning.openclaw.slug";
     readonly mattermostUserId: "mattermost.userId";
     readonly workspaceId: "workspaceId";
+    readonly displayName: "displayName";
+    readonly avatarObjectPath: "avatarObjectPath";
     readonly accountLifecycle: "accountLifecycle";
     readonly scheduleCheckpoint: "scheduleCheckpoint";
     readonly workspaceCheckpoint: "workspaceCheckpoint";

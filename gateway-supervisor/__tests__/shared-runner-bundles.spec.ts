@@ -1,5 +1,5 @@
 import { execFileSync, spawnSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
@@ -7,6 +7,8 @@ import { afterAll, describe, expect, it } from "vitest";
 const SCRIPTS = resolve(import.meta.dirname, "..");
 const DOCKERFILE = resolve(SCRIPTS, "../gateway/Dockerfile");
 const ENTRYPOINT = resolve(SCRIPTS, "../gateway/entrypoint.sh");
+const BOOT_PHASES_DIR = resolve(SCRIPTS, "lib/boot-phases");
+const GATEWAY_BOOT_ENTRYPOINT = resolve(SCRIPTS, "entrypoints/gateway-boot.ts");
 const IMAGE_SCRIPTS = "/octogee/scripts/";
 const IMAGE_ESBUILD = `${IMAGE_SCRIPTS}node_modules/.bin/esbuild`;
 const SHARED_RUNNERS_OUTDIR = `--outdir=${IMAGE_SCRIPTS}shared-runners`;
@@ -94,12 +96,19 @@ describe("shared runner bundles", () => {
     ]));
   });
 
-  it("bundles every TypeScript entrypoint invoked by gateway/entrypoint.sh", () => {
-    const entrypointSource = readFileSync(ENTRYPOINT, "utf8");
+  it("bundles every TypeScript entrypoint invoked by gateway/entrypoint.sh and boot-phases", () => {
+    const bootSources = [
+      readFileSync(ENTRYPOINT, "utf8"),
+      readFileSync(GATEWAY_BOOT_ENTRYPOINT, "utf8"),
+      ...readdirSync(BOOT_PHASES_DIR)
+        .filter((name) => name.endsWith(".ts"))
+        .map((name) => readFileSync(join(BOOT_PHASES_DIR, name), "utf8")),
+    ].join("\n");
     const invoked = new Set<string>();
-    for (const match of entrypointSource.matchAll(/\/octogee\/scripts\/(entrypoints\/[A-Za-z0-9_.-]+\.ts)\b/g)) {
+    for (const match of bootSources.matchAll(/\/octogee\/scripts\/(entrypoints\/[A-Za-z0-9_.-]+\.ts)\b/g)) {
       invoked.add(match[1]!);
     }
+    expect(invoked.has("entrypoints/gateway-boot.ts")).toBe(true);
     const bundled = new Set([
       ...runners.map(output => output.entryPoint!),
       ...prebootEntries.map(output => output.entryPoint!),

@@ -11,6 +11,11 @@ export { migrationTransferTaskId, retargetedMigrationTransferId } from "./migrat
 export type * from "./operations.js";
 export type * from "./channel-identities.js";
 export { MANAGED_CHANNEL_INSTALLATION, MANAGED_GIT_HOST } from "./channel-identities.js";
+export type * from "./chat-artifacts.js";
+export type * from "./project-agent-delivery-intents.js";
+export { DeliveryIntentReplacedError } from "./project-agent-delivery-intents.js";
+export type * from "./storage-accounting.js";
+export { WorkspaceStorageQuotaError } from "./storage-accounting.js";
 export type * from "./secrets.js";
 export type * from "./store.js";
 export type * from "./workspaces.js";

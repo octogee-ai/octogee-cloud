@@ -91,6 +91,7 @@ export interface ControlSessionsRepository {
   get(sessionHash: string): Promise<Stored<ControlSession> | null>;
   put(session: ControlSession): Promise<void>;
   delete(sessionHash: string): Promise<void>;
+  deleteByAttachmentId(attachmentId: string): Promise<void>;
 }
 
 export type ModelBrokerProvider = "anthropic" | "vertex" | "openrouter" | "openai" | "meta";

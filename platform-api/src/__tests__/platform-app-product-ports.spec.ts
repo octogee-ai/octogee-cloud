@@ -11,6 +11,7 @@ vi.mock("@octogee/core/identity/platform-state-store", async (importOriginal) =>
 });
 
 const { createPlatformApp } = await import("../app.js");
+const { platformStateStore } = await import("@octogee/core/identity/platform-state-store");
 const { FeaturePolicy, configuredFeatureFlagProvider } = await import("../lib/feature-policy.js");
 const { NO_PROJECT_PRESENTATION, projectPresentation, installProjectPresentation } =
   await import("@octogee/core/identity/project-presentation");
@@ -82,12 +83,12 @@ describe("createPlatformApp product ports", () => {
       .toThrow("The product's broker records must supply a user account reader");
   });
 
-  it("leaves workspace storage unaccounted without a product", () => {
+  it("installs platform state workspace storage accounting without a product", () => {
     installWorkspaceStorageAccounting({ ...NO_WORKSPACE_STORAGE_ACCOUNTING });
 
     createPlatformApp();
 
-    expect(workspaceStorageAccounting()).toBe(NO_WORKSPACE_STORAGE_ACCOUNTING);
+    expect(workspaceStorageAccounting()).toBe(platformStateStore.storageAccounting);
   });
 
   it("installs the product's workspace storage accounting", () => {
@@ -98,12 +99,12 @@ describe("createPlatformApp product ports", () => {
     expect(workspaceStorageAccounting()).toBe(accounting);
   });
 
-  it("records no project agent delivery intents without a product", () => {
+  it("installs platform state project agent delivery intents without a product", () => {
     installProjectAgentDeliveryIntents({ ...NO_PROJECT_AGENT_DELIVERY_INTENTS });
 
     createPlatformApp();
 
-    expect(projectAgentDeliveryIntents()).toBe(NO_PROJECT_AGENT_DELIVERY_INTENTS);
+    expect(projectAgentDeliveryIntents()).toBe(platformStateStore.projectAgentDeliveryIntents);
   });
 
   it("installs the product's project agent delivery intents", () => {

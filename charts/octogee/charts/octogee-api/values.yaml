@@ -47,6 +47,15 @@ internalUpstreamRoutes: []
 internalProxySigningKeySecretName: ""
 internalProxySigningKeySecretKey: "signing-key"
 productEventsWebhookUrl: ""
+# Opt-in: forwards full user-authored Mattermost post bodies (which may contain user-pasted content) to productEventsWebhookUrl.
+productEventsIncludeChatPosts: false
+oidc:
+  issuer: ""
+  audience: ""
+  jwksUri: ""
+agentChannelPurposeTemplate: ""
+llmBrokerUrl: ""
+enabledFeatureFlags: ""
 
 env:
   GITEA_URL: ""  # auto-computed from K8S_NAMESPACE

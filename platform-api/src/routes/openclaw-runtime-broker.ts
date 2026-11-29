@@ -64,6 +64,15 @@ type GatewayBinding = Extract<Express.Request["boundTenant"], { kind: "gateway" 
 export type SessionChannelPurposeReader = (channel: WorkspaceChannel) => Promise<string>;
 export const NO_SESSION_CHANNEL_PURPOSE: SessionChannelPurposeReader = async () => "";
 
+export function platformStateSessionChannelPurpose(
+  store: Pick<PlatformStateRepositories, "workspaces">,
+): SessionChannelPurposeReader {
+  return async (channel) => {
+    const stored = await store.workspaces.channels.get(channel.scope, channel.channelId);
+    return typeof stored?.purpose === "string" ? stored.purpose : "";
+  };
+}
+
 interface RuntimeBrokerDeps {
   store: PlatformStateStore;
   readSizingKey: SizingKeyReader;

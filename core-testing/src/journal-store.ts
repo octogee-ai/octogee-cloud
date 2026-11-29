@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import { assertGitKeysReleasedFor } from "@octogee/core/gateway-root-deletion";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -23,13 +24,23 @@ import { placementReceiptDocId, type PlacementReceipt } from "@octogee/shared/ty
 import { SCHEDULE_TRANSFERS_SUBCOLLECTION, type ScheduleTransferDoc } from "@octogee/shared/types/fleet-controller";
 import {
   AlreadyExistsError,
+  DeliveryIntentReplacedError,
   DuplicateRecordError,
   FenceMismatchError,
   MalformedRecordError,
   MissingRecordError,
   UnsupportedOperationError,
+  WorkspaceStorageQuotaError,
   type ActivationLeaseFence,
   type AgentStoreRecord,
+  type ChatArtifactJob,
+  type ChatArtifactJobsRepository,
+  type DeliveryIntent,
+  type DeliveryKind,
+  type ProjectAgentDeliveryIntentsRepository,
+  type ProjectDeliveryTarget,
+  type QueuedProjectHandoff,
+  type WorkspaceStorageAccounting,
   type UserFence,
   type PlatformUserRecord,
   type UserAccountRecord,
@@ -1341,6 +1352,11 @@ function workspaceRepositories(documents: FixtureDocuments, write: Write, transa
         "commercialLifecycle.status": input.commercialLifecycleStatus,
         repoSource: input.repoSource,
         agent: input.agent,
+        canvasFile: input.canvasFile,
+        recipe: input.recipe,
+        previewSettings: input.previewSettings,
+        memberCount: input.memberCount,
+        pendingDeletion: input.pendingDeletion,
         updatedAt: input.updatedAt,
       }),
       delete: async (workspaceSlug, projectSlug) => {
@@ -1392,6 +1408,7 @@ function workspaceRepositories(documents: FixtureDocuments, write: Write, transa
         id: input.channelId,
         kind: input.kind,
         "mattermost.channelId": input.mattermostChannelId,
+        purpose: input.purpose,
         archivedAt: input.archivedAt,
         createdBy: input.createdBy,
         createdAt: input.createdAt,
@@ -1567,6 +1584,13 @@ function accessRepositories(documents: FixtureDocuments, write: Write): AccessRe
       },
       delete: async (sessionHash) => {
         write(() => documents.delete(controlSessionPath(sessionHash)));
+      },
+      deleteByAttachmentId: async (attachmentId) => {
+        const matching = documents.children("openclawControlSessions")
+          .filter(([, row]) => row.mobileEnrollmentId === attachmentId);
+        write(() => {
+          for (const [sessionHash] of matching) documents.delete(controlSessionPath(sessionHash));
+        });
       },
     }),
     modelBrokerTokens: partialRepository<AccessRepositories["modelBrokerTokens"]>("access.modelBrokerTokens", {
@@ -2017,7 +2041,253 @@ function migrationTasksRepository(documents: FixtureDocuments, write: Write): Mi
   });
 }
 
-function fixtureRepositories(rows: JournalRows, write: Write, transactional: boolean, documents?: FixtureDocuments): object {
+function stripUndefined(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripUndefined);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(
+    Object.entries(value as Record<string, unknown>)
+      .filter(([, entry]) => entry !== undefined)
+      .map(([key, entry]) => [key, stripUndefined(entry)]),
+  );
+}
+
+function chatArtifactJobsRepository(documents: FixtureDocuments, write: Write): ChatArtifactJobsRepository {
+  const path = (artifactId: string) => `chatArtifactJobs/${artifactId}`;
+  const cloneJob = (row: Record<string, unknown>) => structuredClone(row) as unknown as ChatArtifactJob;
+  const encodeJob = (job: ChatArtifactJob) => stripUndefined(structuredClone(job)) as Record<string, unknown>;
+  return {
+    createIfAbsent: async (job) => {
+      const existing = documents.get(path(job.artifactId));
+      if (existing !== undefined) return cloneJob(existing);
+      const stored = encodeJob(job);
+      write(() => documents.set(path(job.artifactId), stored));
+      return cloneJob(stored);
+    },
+    get: async (artifactId) => {
+      const row = documents.get(path(artifactId));
+      return row === undefined ? null : cloneJob(row);
+    },
+    findClaimable: async (now, limit) => {
+      if (limit <= 0) return [];
+      return documents.children("chatArtifactJobs")
+        .map(([, row]) => cloneJob(row))
+        .filter((job) =>
+          job.status === "queued" ||
+          (job.status === "processing" && typeof job.lease?.expiresAt === "string" && job.lease.expiresAt <= now),
+        )
+        .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.artifactId.localeCompare(right.artifactId))
+        .slice(0, limit)
+        .map((job) => job.artifactId);
+    },
+    transact: async (artifactId, update) => {
+      const existing = documents.get(path(artifactId));
+      const next = update(existing === undefined ? null : cloneJob(existing));
+      const stored = encodeJob({ ...next, artifactId });
+      write(() => documents.set(path(artifactId), stored));
+      return cloneJob(stored);
+    },
+  };
+}
+
+function finiteBytes(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+const DEFAULT_STORAGE_RESERVATION_TTL_MS = 15 * 60 * 1000;
+
+function storageAccountingRepository(documents: FixtureDocuments, write: Write): WorkspaceStorageAccounting {
+  const quotaPath = (slug: string) => `workspaces/${slug}/storageAccounting/quota`;
+  const entryPath = (slug: string, filePath: string) =>
+    `workspaces/${slug}/storageAccountingEntries/${createHash("sha256").update(filePath).digest("hex")}`;
+  return {
+    reserve: async (input) => {
+      const id = randomUUID();
+      const nowMs = Date.now();
+      const quotaRow = documents.get(quotaPath(input.slug));
+      const entryRow = documents.get(entryPath(input.slug, input.path));
+      const quotaBytes = finiteBytes(quotaRow?.usedBytes) ?? input.manifestBytes;
+      let effectiveQuotaBytes = quotaBytes;
+      let previousSize: number;
+      if (entryRow?.pending === true) {
+        const reservedAt = finiteBytes(entryRow.reservedAt);
+        if (reservedAt !== null && nowMs - reservedAt < DEFAULT_STORAGE_RESERVATION_TTL_MS) {
+          throw new Error(`workspace storage path ${input.path} already has a pending write`);
+        }
+        const staleSize = finiteBytes(entryRow.size) ?? 0;
+        const committedSize = finiteBytes(entryRow.previousSize) ?? input.manifestPathBytes;
+        effectiveQuotaBytes = Math.max(0, quotaBytes - staleSize + committedSize);
+        previousSize = committedSize;
+      } else {
+        previousSize = finiteBytes(entryRow?.size) ?? input.manifestPathBytes;
+      }
+      const projectedBytes = effectiveQuotaBytes - previousSize + input.newSize;
+      if (projectedBytes > input.limitBytes) {
+        throw new WorkspaceStorageQuotaError(input.limitBytes, projectedBytes);
+      }
+      const nextUsedBytes = Math.max(0, projectedBytes);
+      write(() => {
+        documents.set(quotaPath(input.slug), {
+          schemaVersion: 1,
+          usedBytes: nextUsedBytes,
+          limitBytes: input.limitBytes,
+        });
+        documents.set(entryPath(input.slug, input.path), {
+          schemaVersion: 1,
+          path: input.path,
+          size: input.newSize,
+          previousSize,
+          pending: true,
+          reservationId: id,
+          reservedAt: nowMs,
+        });
+      });
+      return {
+        slug: input.slug,
+        path: input.path,
+        id,
+        previousSize,
+        newSize: input.newSize,
+      };
+    },
+    finalize: async (reservation) => {
+      const target = entryPath(reservation.slug, reservation.path);
+      const entryRow = documents.get(target);
+      if (entryRow?.reservationId !== reservation.id) {
+        throw new Error("workspace storage reservation was lost before commit");
+      }
+      write(() => {
+        documents.set(target, {
+          schemaVersion: 1,
+          path: reservation.path,
+          size: reservation.newSize,
+          previousSize: reservation.newSize,
+          pending: false,
+        });
+      });
+    },
+    rollback: async (reservation) => {
+      const qPath = quotaPath(reservation.slug);
+      const ePath = entryPath(reservation.slug, reservation.path);
+      const entryRow = documents.get(ePath);
+      if (entryRow?.reservationId !== reservation.id) return;
+      const quotaRow = documents.get(qPath);
+      const usedBytes = finiteBytes(quotaRow?.usedBytes);
+      if (usedBytes === null) throw new Error("workspace storage quota state is invalid");
+      const restoredBytes = Math.max(0, usedBytes - reservation.newSize + reservation.previousSize);
+      write(() => {
+        documents.set(qPath, { ...quotaRow, usedBytes: restoredBytes });
+        if (reservation.previousSize === 0) {
+          documents.delete(ePath);
+        } else {
+          documents.set(ePath, {
+            schemaVersion: 1,
+            path: reservation.path,
+            size: reservation.previousSize,
+            previousSize: reservation.previousSize,
+            pending: false,
+          });
+        }
+      });
+    },
+    release: async (input) => {
+      const qPath = quotaPath(input.slug);
+      const ePath = entryPath(input.slug, input.path);
+      const quotaRow = documents.get(qPath);
+      if (quotaRow === undefined) return;
+      const usedBytes = finiteBytes(quotaRow.usedBytes);
+      if (usedBytes === null) throw new Error("workspace storage quota state is invalid");
+      const entryRow = documents.get(ePath);
+      const removedBytes = finiteBytes(entryRow?.size) ?? input.removedBytes;
+      write(() => {
+        documents.set(qPath, { ...quotaRow, usedBytes: Math.max(0, usedBytes - removedBytes) });
+        documents.delete(ePath);
+      });
+    },
+  };
+}
+
+function projectAgentDeliveryIntentsRepository(
+  documents: FixtureDocuments,
+  write: Write,
+  intentVersions: Map<string, number>,
+): ProjectAgentDeliveryIntentsRepository {
+  const agentState = (target: ProjectDeliveryTarget) =>
+    `workspaces/${target.workspaceId}/projects/${target.projectSlug}/agentState`;
+  const intentPath = (target: ProjectDeliveryTarget, kind: DeliveryKind) =>
+    `${agentState(target)}/${kind}Delivery`;
+  const handoffPath = (target: ProjectDeliveryTarget) =>
+    `${agentState(target)}/handoff`;
+  const decodeIntent = (row: Record<string, unknown>): DeliveryIntent => ({
+    startedAt: row.startedAt as number,
+    postAttempted: row.postAttempted === true,
+    recoveryBefore: typeof row.recoveryBefore === "string" ? row.recoveryBefore : undefined,
+  });
+
+  return {
+    recordsIntents: true,
+    openIntent: async (target, kind, initial) => {
+      const path = intentPath(target, kind);
+      let row = documents.get(path);
+      let created = false;
+      if (row === undefined) {
+        const next: Record<string, unknown> = { startedAt: initial.startedAt, postAttempted: false };
+        write(() => {
+          documents.set(path, next);
+          intentVersions.set(path, (intentVersions.get(path) ?? 0) + 1);
+        });
+        row = next;
+        created = true;
+      }
+      let expectedSnapshot = structuredClone(row);
+      let expectedVersion = intentVersions.get(path) ?? 0;
+      return {
+        ...decodeIntent(row),
+        created,
+        update: async (patch) => {
+          const current = documents.get(path);
+          const currentVersion = intentVersions.get(path) ?? 0;
+          if (current === undefined || currentVersion !== expectedVersion || !isDeepStrictEqual(current, expectedSnapshot)) {
+            throw new DeliveryIntentReplacedError();
+          }
+          const next = structuredClone(current);
+          if (patch.startedAt !== undefined) next.startedAt = patch.startedAt;
+          if (patch.postAttempted !== undefined) next.postAttempted = patch.postAttempted;
+          if (patch.recoveryBefore === null) delete next.recoveryBefore;
+          else if (patch.recoveryBefore !== undefined) next.recoveryBefore = patch.recoveryBefore;
+          const nextVersion = currentVersion + 1;
+          write(() => {
+            documents.set(path, next);
+            intentVersions.set(path, nextVersion);
+          });
+          expectedSnapshot = structuredClone(next);
+          expectedVersion = nextVersion;
+        },
+      };
+    },
+    readIntent: async (target, kind) => {
+      const row = documents.get(intentPath(target, kind));
+      return row === undefined ? null : decodeIntent(row);
+    },
+    readHandoff: async (target) => {
+      const row = documents.get(handoffPath(target));
+      return row === undefined ? null : structuredClone(row) as unknown as QueuedProjectHandoff;
+    },
+    writeHandoff: async (target, handoff) => {
+      const path = handoffPath(target);
+      const current = documents.get(path);
+      if (typeof current?.generation === "number" && current.generation > handoff.generation) return;
+      write(() => documents.set(path, structuredClone(handoff) as unknown as Record<string, unknown>));
+    },
+  };
+}
+
+function fixtureRepositories(
+  rows: JournalRows,
+  write: Write,
+  transactional: boolean,
+  documents?: FixtureDocuments,
+  intentVersions: Map<string, number> = new Map(),
+): object {
   const journal = journalRepositories(rows, write, documents);
   if (documents === undefined) return { journal };
   return {
@@ -2030,6 +2300,9 @@ function fixtureRepositories(rows: JournalRows, write: Write, transactional: boo
     fleetRegistry: fleetRegistryRepository(documents, write),
     controllerState: controllerStateRepositories(documents, write),
     migrationTasks: migrationTasksRepository(documents, write),
+    chatArtifacts: chatArtifactJobsRepository(documents, write),
+    storageAccounting: storageAccountingRepository(documents, write),
+    projectAgentDeliveryIntents: projectAgentDeliveryIntentsRepository(documents, write, intentVersions),
     config: partialRepository<ConfigRepositories>("config", {
       orchestrator: orchestratorConfigRepository(documents, write),
       platform: platformConfigRepository(documents, write),
@@ -2088,6 +2361,7 @@ export function createDocumentFixtureStore(
 
 export function createJournalFixtureStore(rows: JournalRows, options: JournalFixtureOptions = {}): PlatformStateStore {
   let committed: Promise<unknown> = Promise.resolve();
+  const intentVersions = new Map<string, number>();
   const run = async <T>(
     transactionOptions: { label: string; readOnly?: boolean },
     body: (transaction: PlatformStateTransaction) => Promise<T>,
@@ -2095,7 +2369,7 @@ export function createJournalFixtureStore(rows: JournalRows, options: JournalFix
     if (options.transactionFailure !== undefined) throw options.transactionFailure;
     options.beforeTransaction?.(transactionOptions.label);
     const writes: Array<() => void> = [];
-    const transaction = onlyImplemented(fixtureRepositories(rows, (apply) => writes.push(apply), true, options.documents), {
+    const transaction = onlyImplemented(fixtureRepositories(rows, (apply) => writes.push(apply), true, options.documents, intentVersions), {
       label: transactionOptions.label,
       readOnly: transactionOptions.readOnly === true,
       attempt: 1,
@@ -2104,7 +2378,7 @@ export function createJournalFixtureStore(rows: JournalRows, options: JournalFix
     for (const apply of writes) apply();
     return result;
   };
-  return onlyImplemented(fixtureRepositories(rows, (apply) => apply(), false, options.documents), {
+  return onlyImplemented(fixtureRepositories(rows, (apply) => apply(), false, options.documents, intentVersions), {
     transaction<T>(
       transactionOptions: { label: string; readOnly?: boolean },
       body: (transaction: PlatformStateTransaction) => Promise<T>,

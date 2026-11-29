@@ -17,6 +17,7 @@ export declare class FirestoreFields {
     nullableBoolean(path: string): boolean | null;
     map(path: string): OpaqueMap;
     nullableMap(path: string): OpaqueMap | null;
+    nullableStringOrMap(path: string): string | PlainObject | null;
     oneOf<T extends string>(path: string, allowed: readonly T[]): T;
 }
 export declare const workspaceKey: (slug: string) => RecordKey;

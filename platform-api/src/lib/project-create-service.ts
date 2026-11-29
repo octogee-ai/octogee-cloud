@@ -24,6 +24,7 @@ import { projectRepoProvider, removeProjectPlatformRecords } from "./project-pla
 import { projectCreateAdmission } from "./project-create-admission.js";
 import {
   isValidProjectStarter,
+  projectStarterFilesProblem,
   requestProjectStarterFiles,
   type ProjectStarterFile,
 } from "./project-starter-files.js";
@@ -44,6 +45,7 @@ export interface ProjectCreateActor {
     repoSource: { provider: "github"; owner: string; repo: string },
   ) => Promise<ProjectCreateResult | null>;
   source?: "ui" | "agent";
+  starterFiles?: ProjectStarterFile[];
 }
 
 export type ProjectCreateInput = FleetBrokerProjectCreateInput;
@@ -168,7 +170,7 @@ export async function createProjectForActor(
   const proofFailure = await proveCreateRepoSource(actor, plan);
   if (proofFailure) return proofFailure;
 
-  const starterFiles = await projectCreateStarterFiles(plan);
+  const starterFiles = await projectCreateStarterFiles(actor, plan);
   if (!starterFiles.ok) return starterFiles.result;
 
   const reservationFailure = await reserveProvisioningProject(plan);
@@ -249,9 +251,15 @@ async function admitProjectCreate(plan: ProjectCreatePlan): Promise<ProjectCreat
 }
 
 async function projectCreateStarterFiles(
+  actor: ProjectCreateActor,
   plan: ProjectCreatePlan,
 ): Promise<{ ok: true; files: ProjectStarterFile[] | null } | { ok: false; result: ProjectCreateResult }> {
   if (plan.ghRepoSource) return { ok: true, files: null };
+  if (actor.starterFiles !== undefined) {
+    const problem = projectStarterFilesProblem(actor.starterFiles);
+    if (problem) return { ok: false, result: bad(400, problem) };
+    return { ok: true, files: actor.starterFiles };
+  }
   const outcome = await requestProjectStarterFiles({
     uid: plan.uid,
     workspaceId: plan.workspaceId,

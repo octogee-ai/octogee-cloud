@@ -76,6 +76,14 @@ export class FirestoreFields {
             throw this.malformed(path, "a map or absent", value);
         return value;
     }
+    nullableStringOrMap(path) {
+        const value = this.value(path);
+        if (value === undefined || value === null)
+            return null;
+        if (typeof value === "string" || isPlainObject(value))
+            return value;
+        throw this.malformed(path, "a string, map, or absent", value);
+    }
     oneOf(path, allowed) {
         const value = this.value(path);
         if (!allowed.includes(value))
@@ -151,6 +159,11 @@ export function workspaceProjectFromData(workspaceSlug, projectSlug, data) {
         commercialLifecycleStatus: fields.nullableString("commercialLifecycle.status"),
         repoSource: fields.nullableMap("repoSource"),
         agent: fields.nullableMap("agent"),
+        ...(data.canvasFile !== undefined ? { canvasFile: fields.nullableString("canvasFile") } : {}),
+        ...(data.recipe !== undefined ? { recipe: fields.nullableStringOrMap("recipe") } : {}),
+        ...(data.previewSettings !== undefined ? { previewSettings: fields.nullableMap("previewSettings") } : {}),
+        ...(data.memberCount !== undefined ? { memberCount: fields.nullableNumber("memberCount") } : {}),
+        ...(data.pendingDeletion !== undefined ? { pendingDeletion: fields.nullableBoolean("pendingDeletion") ?? false } : {}),
         updatedAt: fields.nullableNumber("updatedAt"),
     };
 }
@@ -169,6 +182,7 @@ export function workspaceChannelFromData(scope, channelId, data) {
         channelId,
         kind: fields.nullableString("kind"),
         mattermostChannelId: fields.nullableString("mattermost.channelId"),
+        ...(data.purpose !== undefined ? { purpose: fields.nullableString("purpose") } : {}),
         archivedAt: fields.nullableNumber("archivedAt"),
         createdBy: fields.nullableString("createdBy"),
         createdAt: fields.nullableNumber("createdAt"),

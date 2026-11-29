@@ -1,10 +1,17 @@
-import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, expect, it, vi } from "vitest";
 import { runOpenClawBootPhase } from "../entrypoints/openclaw-boot-sentinel.js";
+import {
+  BootExit,
+  createDefaultBootDeps,
+  createDefaultBootPaths,
+  createProcessSupervisor,
+  startOpenClawRuntime,
+} from "../lib/boot-phases/index.js";
 
 const repo = path.resolve(import.meta.dirname, "../..");
 const roots: string[] = [];
@@ -37,7 +44,7 @@ setInterval(()=>{},1000);
   await fs.writeFile(hook, `
 import fs from 'node:fs';
 import {runOpenClawBootPhase} from ${JSON.stringify(path.join(repo, "gateway-supervisor/entrypoints/openclaw-boot-sentinel.ts"))};
-const root=process.env.QUAL_BOOT_ROOT,file=root+'/sentinel';
+const root=process.env.QUAL_BOOT_ROOT;
 await runOpenClawBootPhase(process.argv[2],{log:()=>{},openclawBinary:root+'/openclaw',
 client:{claimOpenClawBoot:async()=>{fs.appendFileSync(root+'/order.log','claim\\n');return{action:'start'};},
 completeOpenClawDoctor:async()=>{},completeOpenClawBoot:async({openclawBuild})=>{
@@ -45,23 +52,54 @@ completeOpenClawDoctor:async()=>{},completeOpenClawBoot:async({openclawBuild})=>
 `);
   const tsx = path.join(root, "tsx");
   await fs.writeFile(tsx, `#!/bin/sh\ncase "$1" in\n*prepare-openclaw-sqlite-journals.ts) exit 0;;\n*openclaw-boot-sentinel.ts) shift; exec ${quote(process.execPath)} --import ${quote(path.join(repo, "gateway-supervisor/node_modules/tsx/dist/loader.mjs"))} ${quote(hook)} "$@";;\n*) exit 2;;\nesac\n`, { mode: 0o700 });
-  await fs.writeFile(path.join(root, "openclaw"), `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fakeCli)} "$@"\n`, { mode: 0o700 });
-  await fs.writeFile(path.join(root, "curl"), '#!/bin/sh\ntest -f "$QUAL_BOOT_ROOT/healthy"\n', { mode: 0o700 });
+  const openclawBin = path.join(root, "openclaw");
+  await fs.writeFile(openclawBin, `#!/bin/sh\nexec ${quote(process.execPath)} ${quote(fakeCli)} "$@"\n`, { mode: 0o700 });
   const installBuild = (commit: string) => fs.writeFile(path.join(root, "dist/build-info.json"), JSON.stringify({ commit }));
   await fs.mkdir(path.join(root, "dist"));
   await installBuild("a".repeat(40));
-  const entrypoint = await fs.readFile(path.join(repo, "gateway/entrypoint.sh"), "utf8");
-  const start = entrypoint.indexOf('  "$TSX" /octogee/scripts/entrypoints/prepare-openclaw-sqlite-journals.ts');
-  const end = entrypoint.indexOf('\nfi', start);
-  expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
-  const shell = `set -e\nTSX=${quote(tsx)}\nlog(){ :; }\nOPENCLAW_PID=''\ntrap 'test -z "$OPENCLAW_PID" || kill "$OPENCLAW_PID" 2>/dev/null || true' EXIT\n${entrypoint.slice(start, end)}\n`;
-  const boot = () => spawnSync("sh", ["-s"], { input: shell, encoding: "utf8", timeout: 15_000,
-    env: { ...process.env, PATH: root+path.delimiter+process.env.PATH, QUAL_BOOT_ROOT: root, OPENCLAW_DIR: root,
-      OPENCLAW_STATE_DIR: root, OPENCLAW_CONFIG_PATH: path.join(root, "openclaw.json"), GATEWAY_ID: "shared-fixture", BUILD_SHA: "qualified-new-image" } });
-  const first = boot(); expect(first.status).not.toBe(0);
-  const second = boot(); expect(second.status, second.stderr).toBe(0);
+
+  const boot = async (): Promise<number> => {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      PATH: root + path.delimiter + process.env.PATH,
+      QUAL_BOOT_ROOT: root,
+      OPENCLAW_DIR: root,
+      OPENCLAW_STATE_DIR: root,
+      OPENCLAW_CONFIG_PATH: path.join(root, "openclaw.json"),
+      GATEWAY_ID: "shared-fixture",
+      BUILD_SHA: "qualified-new-image",
+    };
+    const deps = createDefaultBootDeps({
+      env,
+      paths: {
+        ...createDefaultBootPaths(env),
+        bundledRunner: tsx,
+        openclawBinary: openclawBin,
+      },
+      fetch: async () => ({ ok: existsSync(path.join(root, "healthy")) }),
+      healthPollIntervalMs: 50,
+      log: () => {},
+      signals: { on: () => () => {} },
+    });
+    const supervisor = createProcessSupervisor(deps);
+    try {
+      await startOpenClawRuntime(deps, supervisor, "shared");
+      return 0;
+    } catch (error) {
+      if (error instanceof BootExit) return error.exitCode;
+      throw error;
+    } finally {
+      const child = supervisor.getPrimaryOpenClaw();
+      supervisor.signalChildren();
+      if (child) await child.waitForExit();
+      supervisor.dispose();
+    }
+  };
+
+  const first = await boot(); expect(first).not.toBe(0);
+  const second = await boot(); expect(second).toBe(0);
   await installBuild("b".repeat(40));
-  const upgraded = boot(); expect(upgraded.status, upgraded.stderr).toBe(0);
+  const upgraded = await boot(); expect(upgraded).toBe(0);
   expect(await fs.readFile(path.join(root, "healthy-build"), "utf8")).toBe("b".repeat(40));
   const verified = new DatabaseSync(database, { readOnly: true });
   try { expect(verified.prepare("PRAGMA user_version").get()?.user_version).toBe(24);

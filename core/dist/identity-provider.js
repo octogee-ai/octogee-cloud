@@ -223,14 +223,32 @@ function validateOidcClaims(payloadB64, context) {
     const email = resolveVerifiedOidcEmail(claims);
     return { ownerId: claims.sub, email, operator: false };
 }
-async function fetchAndParseJwks(jwksUri, fetchImpl, defaultTtlMs, now) {
-    const response = await fetchImpl(jwksUri);
-    if (!response.ok) {
-        throw new Error(`failed to fetch JWKS (${response.status})`);
+export class JwksUnavailableError extends Error {
+    constructor(message, options) {
+        super(message, options);
+        this.name = "JwksUnavailableError";
     }
-    const body = (await response.json());
+}
+async function fetchAndParseJwks(jwksUri, fetchImpl, defaultTtlMs, now) {
+    let response;
+    try {
+        response = await fetchImpl(jwksUri);
+    }
+    catch (error) {
+        throw new JwksUnavailableError(`failed to fetch JWKS: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+    if (!response.ok) {
+        throw new JwksUnavailableError(`failed to fetch JWKS (${response.status})`);
+    }
+    let body;
+    try {
+        body = (await response.json());
+    }
+    catch (error) {
+        throw new JwksUnavailableError("JWKS response is not valid JSON", { cause: error });
+    }
     if (!body || !Array.isArray(body.keys)) {
-        throw new Error("JWKS response contains no keys array");
+        throw new JwksUnavailableError("JWKS response contains no keys array");
     }
     const all = [];
     const byKid = new Map();
