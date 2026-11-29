@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises";
+import type pg from "pg";
 import { lazyInstance } from "../lazy-instance.js";
 import { createPlatformStatePool, platformDatabaseSettingsFromEnvironment, platformStateStoreFromEnvironment } from "../platform-state/index.js";
 import { ApiError } from "../http/errors.js";
@@ -16,26 +18,44 @@ const subscriptionLocks = lazyInstance(() => createPlatformStatePool(platformDat
   logger,
 }));
 
-export async function withSubscriptionOwner<T>(uid: string, work: () => Promise<T>): Promise<T> {
-  const client = await subscriptionLocks.connect().catch((error: unknown) => {
+async function acquireOwner(pool: pg.Pool, key: string[]) {
+  const client = await pool.connect().catch((error: unknown) => {
     logger.error("Subscription lock pool unavailable", { message: error instanceof Error ? error.message : String(error) });
     throw new ApiError(503, "Subscription storage is busy. Try again.");
   });
-  const key = [`subscription:${uid}`];
-  let discard = true;
   try {
     const result = await client.query("SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS acquired", key);
-    if (!result.rows[0]?.acquired) {
-      discard = false;
-      throw new ApiError(409, "Another subscription change is in progress. Try again.");
+    if (result.rows[0]?.acquired) return client;
+  } catch (error) {
+    client.release(true);
+    throw error;
+  }
+  client.release(false);
+  return null;
+}
+
+export function subscriptionOwnerLock(pool: pg.Pool) {
+  return async function withOwner<T>(uid: string, work: () => Promise<T>, contention: "wait" | "reject" = "reject"): Promise<T> {
+    const key = [`subscription:${uid}`];
+    const deadline = Date.now() + 5_000;
+    let client = await acquireOwner(pool, key);
+    while (!client && contention === "wait" && Date.now() < deadline) {
+      await delay(100);
+      client = await acquireOwner(pool, key);
     }
+    if (!client) throw new ApiError(409, "Another subscription change is in progress. Try again.");
     try {
       return await work();
     } finally {
-      await client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", key);
-      discard = false;
+      let discard = true;
+      try {
+        await client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", key);
+        discard = false;
+      } finally {
+        client.release(discard);
+      }
     }
-  } finally {
-    client.release(discard);
-  }
+  };
 }
+
+export const withSubscriptionOwner = subscriptionOwnerLock(subscriptionLocks);

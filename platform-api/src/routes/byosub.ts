@@ -855,7 +855,7 @@ router.post(
         triggerUnifiedByosSyncForFlow(flow, signalProvider);
         if (unpinned) throw unpinned;
         res.json({ ok: true, secretName });
-      });
+      }, "wait");
     } catch (e) {
       next(e);
     }
@@ -919,7 +919,7 @@ router.post(
           gatewayId: b.gatewayId,
         });
         res.json({ ok: true });
-      });
+      }, "wait");
     } catch (e) {
       next(e);
     }
@@ -981,7 +981,7 @@ router.post(
           return;
         }
         res.json({ ok: true, secretName: ref.secretName });
-      });
+      }, "wait");
     } catch (e) {
       next(e);
     }
