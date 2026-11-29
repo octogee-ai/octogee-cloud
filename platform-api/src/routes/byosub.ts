@@ -629,21 +629,17 @@ async function storedSubscription(uid: string, provider: ByosubProvider) {
 }
 
 async function updateRevokedSelection(
-  req: Request,
   uid: string,
   removed: ModelCredentialOAuthProviderId,
-  resolved: ResolvedUserGateway | null,
   remaining: RemainingByosubProvider | null,
 ) {
   const active = await platformStateStore.users.modelCredentials.get(uid);
-  if (active && active.mode !== "oauth") return;
+  if (active && active.mode !== "oauth") return false;
   if (active?.provider === removed) {
     if (remaining) await flipUnifiedByosSignal(uid, remaining.entry.id, byosubSecretName(uid, remaining.provider));
     else await clearUserByosubSignal(uid);
   }
-  if (!resolved) return;
-  if (remaining) triggerUnifiedByosSync({ ...resolved, provider: remaining.entry.id });
-  else triggerUnifiedByosOffSync(req, resolved);
+  return true;
 }
 
 async function revokeStoredSubscription(req: Request, uid: string, entry: ModelCredentialOAuthCatalogEntry) {
@@ -655,12 +651,16 @@ async function revokeStoredSubscription(req: Request, uid: string, entry: ModelC
     uid, provider, modelCredentialProvider: entry.id, status: "disconnected", reason: "revoked",
     gatewayId: resolved?.gatewayId,
   });
-  await updateRevokedSelection(req, uid, entry.id, resolved, remainingProvider);
+  const syncSubscription = await updateRevokedSelection(uid, entry.id, remainingProvider);
   await deleteSecret(byosubSecretName(uid, provider));
   if (resolved && process.env.GATEWAY_ID === resolved.gatewayId && await hasPrivateSubscriptionGateway(resolved.gatewayId)) {
     for (const agentId of resolved.agentIds) await cleanupGeneratedByosubCredentialsBestEffort(provider, agentId);
   }
   await retargetSubscriptionModels(uid, entry.id, remainingProvider?.entry.id ?? null);
+  if (syncSubscription && resolved) {
+    if (remainingProvider) triggerUnifiedByosSync({ ...resolved, provider: remainingProvider.entry.id });
+    else triggerUnifiedByosOffSync(req, resolved);
+  }
 }
 
 function storedSubscriptionHandler(revoke: boolean) {
