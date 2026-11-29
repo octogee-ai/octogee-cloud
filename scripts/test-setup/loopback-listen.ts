@@ -36,6 +36,7 @@ interface LoopbackTest {
   _server?: net.Server;
   _loopbackPath?: string;
   _loopbackProtocol?: string;
+  _whenServerReady?: unknown;
   serverAddress: (this: LoopbackTest, app: unknown, path: string) => string;
   end: (this: LoopbackTest, fn?: unknown) => unknown;
 }
@@ -43,32 +44,34 @@ interface LoopbackTest {
 const require = createRequire(import.meta.url);
 const SuperTest = require("supertest/lib/test.js") as { prototype: LoopbackTest };
 
-const originalServerAddress = SuperTest.prototype.serverAddress;
-SuperTest.prototype.serverAddress = function serverAddress(app, path) {
-  const server = app as net.Server;
-  if (typeof server.address !== "function" || server.address()) {
-    return originalServerAddress.call(this, app, path);
-  }
-  this._server = server.listen(0, "127.0.0.1");
-  this._loopbackPath = path;
-  this._loopbackProtocol = server instanceof TlsServer ? "https" : "http";
-  return `${this._loopbackProtocol}://127.0.0.1:0${path}`;
-};
-
-const originalEnd = SuperTest.prototype.end;
-SuperTest.prototype.end = function end(fn) {
-  const server = this._server;
-  const finalize = (): unknown => {
-    if (server && this._loopbackPath !== undefined) {
-      const { port } = server.address() as net.AddressInfo;
-      this.url = `${this._loopbackProtocol}://127.0.0.1:${port}${this._loopbackPath}`;
-      this._loopbackPath = undefined;
+if (typeof SuperTest.prototype._whenServerReady !== "function") {
+  const originalServerAddress = SuperTest.prototype.serverAddress;
+  SuperTest.prototype.serverAddress = function serverAddress(app, path) {
+    const server = app as net.Server;
+    if (typeof server.address !== "function" || server.address()) {
+      return originalServerAddress.call(this, app, path);
     }
-    return originalEnd.call(this, fn);
+    this._server = server.listen(0, "127.0.0.1");
+    this._loopbackPath = path;
+    this._loopbackProtocol = server instanceof TlsServer ? "https" : "http";
+    return `${this._loopbackProtocol}://127.0.0.1:0${path}`;
   };
-  if (server && this._loopbackPath !== undefined && !server.listening) {
-    server.once("listening", finalize);
-    return this;
-  }
-  return finalize();
-};
+
+  const originalEnd = SuperTest.prototype.end;
+  SuperTest.prototype.end = function end(fn) {
+    const server = this._server;
+    const finalize = (): unknown => {
+      if (server && this._loopbackPath !== undefined) {
+        const { port } = server.address() as net.AddressInfo;
+        this.url = `${this._loopbackProtocol}://127.0.0.1:${port}${this._loopbackPath}`;
+        this._loopbackPath = undefined;
+      }
+      return originalEnd.call(this, fn);
+    };
+    if (server && this._loopbackPath !== undefined && !server.listening) {
+      server.once("listening", finalize);
+      return this;
+    }
+    return finalize();
+  };
+}

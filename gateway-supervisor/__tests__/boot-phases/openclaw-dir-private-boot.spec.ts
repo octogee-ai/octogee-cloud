@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it } from "vitest";
 
-const repo = path.resolve(import.meta.dirname, "../..");
+const repo = path.resolve(import.meta.dirname, "../../..");
 const loader = path.join(repo, "gateway-supervisor/node_modules/tsx/dist/loader.mjs");
 const bootModule = path.join(repo, "gateway-supervisor/lib/boot-phases/index.ts");
 const roots: string[] = [];

@@ -872,27 +872,29 @@ function mountUserLifecycleAndModelRoutes(router: Router, deps: PlatformStateApi
       res.status(404).json({ error: ERR_NOT_FOUND });
       return;
     }
-    const gatewayId = isNonEmptyString(body.gatewayId)
-      ? body.gatewayId.trim()
-      : (user.gateway?.gatewayId ?? null);
-    if (!gatewayId) {
+    const assignedGatewayId = user.gateway?.gatewayId ?? null;
+    if (!assignedGatewayId) {
       res.json({ triggered: false, reason: "no_gateway", uid });
       return;
     }
-    if (!isSafeGatewayId(gatewayId)) {
+    if (isNonEmptyString(body.gatewayId) && body.gatewayId.trim() !== assignedGatewayId) {
+      res.status(409).json({ error: "gateway_mismatch", gatewayId: assignedGatewayId });
+      return;
+    }
+    if (!isSafeGatewayId(assignedGatewayId)) {
       res.status(400).json({ error: "invalid_gateway_id" });
       return;
     }
     const userData = await buildByotSyncUserData(store, uid, user, body);
     if (body.wait === true) {
       const postSync = deps.postByotSync ?? defaultPostByotSync;
-      await postSync({ gatewayId, userData });
-      res.json({ triggered: true, synced: true, uid, gatewayId });
+      await postSync({ gatewayId: assignedGatewayId, userData });
+      res.json({ triggered: true, synced: true, uid, gatewayId: assignedGatewayId });
       return;
     }
     const triggerSync = deps.triggerByotSync ?? defaultTriggerByotSync;
-    triggerSync({ gatewayId, userData });
-    res.status(202).json({ triggered: true, uid, gatewayId });
+    triggerSync({ gatewayId: assignedGatewayId, userData });
+    res.status(202).json({ triggered: true, uid, gatewayId: assignedGatewayId });
   }));
 }
 

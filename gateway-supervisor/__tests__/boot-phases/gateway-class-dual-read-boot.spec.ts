@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 
-const repo = path.resolve(import.meta.dirname, "../..");
+const repo = path.resolve(import.meta.dirname, "../../..");
 const loader = path.join(repo, "gateway-supervisor/node_modules/tsx/dist/loader.mjs");
 const bootModule = path.join(repo, "gateway-supervisor/lib/boot-phases/index.ts");
 

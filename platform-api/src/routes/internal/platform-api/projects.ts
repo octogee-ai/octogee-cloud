@@ -129,16 +129,8 @@ function parseProjectPatch(body: Record<string, unknown>): WorkspaceProjectPatch
   return patch as WorkspaceProjectPatch;
 }
 
-function buildWorkspaceProjectInput(
-  workspaceSlug: string,
-  body: Record<string, unknown>,
-  projectSlug: string,
-  ownerUid: string,
-) {
+function buildWorkspaceProjectBaseFields(body: Record<string, unknown>) {
   return {
-    workspaceSlug,
-    projectSlug,
-    ownerUid,
     ownerActive: isNullableBoolean(body.ownerActive) ? body.ownerActive : true,
     giteaRepoName: isNullableString(body.giteaRepoName) ? body.giteaRepoName : null,
     provisioningState: isNullableString(body.provisioningState) ? body.provisioningState : null,
@@ -152,6 +144,11 @@ function buildWorkspaceProjectInput(
     commercialLifecycleStatus: isNullableString(body.commercialLifecycleStatus)
       ? body.commercialLifecycleStatus
       : null,
+  };
+}
+
+function buildWorkspaceProjectOptionalFields(body: Record<string, unknown>) {
+  return {
     repoSource: isPlainObject(body.repoSource) ? body.repoSource : null,
     agent: isPlainObject(body.agent) ? body.agent : null,
     ...(isNullableString(body.canvasFile) ? { canvasFile: body.canvasFile } : {}),
@@ -159,6 +156,21 @@ function buildWorkspaceProjectInput(
     ...(isNullableMap(body.previewSettings) ? { previewSettings: body.previewSettings as Record<string, unknown> | null } : {}),
     ...(isNullableInteger(body.memberCount) ? { memberCount: body.memberCount as number | null } : {}),
     ...(typeof body.pendingDeletion === "boolean" ? { pendingDeletion: body.pendingDeletion } : {}),
+  };
+}
+
+function buildWorkspaceProjectInput(
+  workspaceSlug: string,
+  body: Record<string, unknown>,
+  projectSlug: string,
+  ownerUid: string,
+) {
+  return {
+    workspaceSlug,
+    projectSlug,
+    ownerUid,
+    ...buildWorkspaceProjectBaseFields(body),
+    ...buildWorkspaceProjectOptionalFields(body),
     updatedAt: { serverNow: true as const },
   };
 }

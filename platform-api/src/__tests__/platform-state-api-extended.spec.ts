@@ -326,6 +326,15 @@ describe("/internal/platform extended API", () => {
     });
     expect(byotSync.status).toBe(200);
     expect(postByotSync).toHaveBeenCalledOnce();
+
+    const byotMismatch = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/users/u-alice/byot-sync",
+      body: { gatewayId: "other-gateway", wait: true },
+    });
+    expect(byotMismatch.status).toBe(409);
+    expect(byotMismatch.body).toMatchObject({ error: "gateway_mismatch", gatewayId: "gw-alice" });
+    expect(postByotSync).toHaveBeenCalledOnce();
   });
 
   it("manages connector metadata, fresh tokens with no-store, and connect flows", async () => {
