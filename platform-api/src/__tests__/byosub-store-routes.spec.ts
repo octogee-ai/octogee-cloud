@@ -245,9 +245,8 @@ describe("subscription link status on the platform store", () => {
   });
 
   it("reconnecting a provider that needs reauth marks it connected again", async () => {
+    await startFlow("flow-2", Date.now() - 100);
     await request(app()).post("/auth-state").send(rejectedLogin(Date.now() + 1_000)).expect(200);
-    const [link] = await h.store.users.subscriptionLinks.list("uid-ada");
-    await startFlow("flow-2", link!.updatedAt + 1);
 
     await request(app()).post("/capture").send({ flowId: "flow-2", credential: CODEX }).expect(200);
 
@@ -291,7 +290,7 @@ describe("builder stored subscription controls", () => {
   it("prevents a previously issued sign-in from restoring a revoked subscription", async () => {
     await startFlow();
     await request(app()).post("/revoke").send({ provider: "openai" }).expect(200);
-    await request(app()).post("/capture").send({ flowId: "flow-1", credential: CODEX }).expect(409);
+    await request(app()).post("/capture").send({ flowId: "flow-1", credential: CODEX }).expect(400);
     expect(h.writeSecret).not.toHaveBeenCalled();
   });
 
@@ -307,7 +306,7 @@ describe("builder stored subscription controls", () => {
     });
     h.secretExists.mockResolvedValue(false);
     await request(app()).post("/revoke").send({ provider: "openai" }).expect(200);
-    await request(app()).post("/capture").send({ flowId: "flow-1", credential: CODEX }).expect(409);
+    await request(app()).post("/capture").send({ flowId: "flow-1", credential: CODEX }).expect(400);
     expect(await h.store.users.modelCredentials.get("uid-ada")).toMatchObject({ provider: "claude-cli", active: true });
     expect(h.deleteSecret).toHaveBeenCalledExactlyOnceWith("byosub-uid-ada-openai");
     const link = (await h.store.users.subscriptionLinks.list("uid-ada")).find(row => row.provider === "openai")!;

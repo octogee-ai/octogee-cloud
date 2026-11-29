@@ -7,7 +7,7 @@ const STATUS_MAP = {
     "Access denied": 403,
     "Admin access required": 403,
 };
-class ApiError extends Error {
+export class ApiError extends Error {
     statusCode;
     constructor(statusCode, message) {
         super(message);

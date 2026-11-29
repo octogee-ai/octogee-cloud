@@ -1,5 +1,6 @@
 import { lazyInstance } from "../lazy-instance.js";
 import { createPlatformStatePool, platformDatabaseSettingsFromEnvironment, platformStateStoreFromEnvironment } from "../platform-state/index.js";
+import { ApiError } from "../http/errors.js";
 import { logger } from "../http/logging.js";
 
 export const platformStateStore = lazyInstance(() => platformStateStoreFromEnvironment({
@@ -16,18 +17,24 @@ const subscriptionLocks = lazyInstance(() => createPlatformStatePool(platformDat
 }));
 
 export async function withSubscriptionOwner<T>(uid: string, work: () => Promise<T>): Promise<T> {
-  const client = await subscriptionLocks.connect();
-  let discard = false;
+  const client = await subscriptionLocks.connect().catch((error: unknown) => {
+    logger.error("Subscription lock pool unavailable", { message: error instanceof Error ? error.message : String(error) });
+    throw new ApiError(503, "Subscription storage is busy. Try again.");
+  });
+  const key = [`subscription:${uid}`];
+  let discard = true;
   try {
-    await client.query("SELECT pg_advisory_lock(hashtextextended($1, 0))", [`subscription:${uid}`]);
+    const result = await client.query("SELECT pg_try_advisory_lock(hashtextextended($1, 0)) AS acquired", key);
+    if (!result.rows[0]?.acquired) {
+      discard = false;
+      throw new ApiError(409, "Another subscription change is in progress. Try again.");
+    }
     try {
       return await work();
     } finally {
-      await client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", [`subscription:${uid}`]);
+      await client.query("SELECT pg_advisory_unlock(hashtextextended($1, 0))", key);
+      discard = false;
     }
-  } catch (error) {
-    discard = true;
-    throw error;
   } finally {
     client.release(discard);
   }

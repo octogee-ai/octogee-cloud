@@ -408,6 +408,9 @@ function createSubscriptionLinksRepository(session) {
 }
 function createSubscriptionFlowsRepository(session) {
     return {
+        async deleteForProvider(uid, provider) {
+            await session.write("users.subscriptionFlows.deleteForProvider", { aggregate: "subscription-flow", key: uid }, "DELETE FROM $schema.subscription_flows WHERE uid = $1::text AND provider = $2::text", [uid, provider]);
+        },
         async get(flowId) {
             const row = await selectByKey(session, "users.subscriptionFlows.get", { table: SUBSCRIPTION_FLOWS_TABLE, key: [flowId] });
             return row === null ? null : decodeStored(SUBSCRIPTION_FLOWS_TABLE, row);
