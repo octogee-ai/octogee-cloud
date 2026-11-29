@@ -1,13 +1,23 @@
-import { spawnSync } from "node:child_process";
-import { mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { chmod, mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { runUserProjectCleanup } from "../entrypoints/clean-user-project-placeholders.js";
 import { prepareConfiguredIsolatedTarget } from "../entrypoints/surge-openclaw-supervisor.js";
+import {
+  BootExit,
+  cleanUserProjectPlaceholders,
+  createDefaultBootDeps,
+  createDefaultBootPaths,
+  ensureWorkspaceStructure,
+  prepareBaseEnvAndValidate,
+} from "../lib/boot-phases/index.js";
 import { TEST_CLAIM_GATEWAY_ID, withUserClaim, writeTestUserClaim } from "./helpers/user-claim.js";
 
 const repo = path.resolve(import.meta.dirname, "../..");
+const loader = path.join(repo, "gateway-supervisor/node_modules/tsx/dist/loader.mjs");
+const shellQuote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 let root: string;
 let state: string;
 let projects: string;
@@ -29,24 +39,48 @@ beforeEach(async () => {
 afterEach(async () => { await rm(root, { recursive: true, force: true }); });
 
 async function boot(gatewayClass: string, runtime: string, expectEmptyRemoved: boolean) {
-  const prefix = (await readFile(path.join(repo, "gateway/entrypoint.sh"), "utf8"))
-    .split('mkdir -p "$HOME/.ssh"')[0]
-    .replace("export OPENCLAW_DIR=/home/node/.openclaw", `export OPENCLAW_DIR='${state}'`)
-    .replace(/BUILDER_SLUG=""\nif [^\n]*\n[\s\S]*?\nfi\n/u, "BUILDER_SLUG=alice\n")
-    .replace(/\/octogee(\/scripts)?/gu, (_, scripts: string | undefined) => (scripts ? path.join(repo, "gateway-supervisor") : repo));
   if (gatewayClass === "isolated") writeTestUserClaim(state, "alice");
-  const reader = path.join(root, "reader.mjs");
-  await writeFile(reader, `import assert from 'node:assert/strict';import fs from 'node:fs';assert.equal(fs.existsSync(process.env.OPENCLAW_DIR+'/customers/alice/projects/rvshare'),${!expectEmptyRemoved});console.log('runtime-reader-started');`);
-  return spawnSync("sh", ["-s"], {
-    input: `${prefix}\nnode '${reader}'\n`, encoding: "utf8",
-    env: { ...process.env, OCTOGEE_LIBEXEC_DIR: path.join(repo, "gateway"), HOME: root, GATEWAY_CLASS: gatewayClass, GATEWAY_RUNTIME_KIND: runtime, GATEWAY_ID: TEST_CLAIM_GATEWAY_ID },
-  });
+  const runnerSh = path.join(root, "runner.sh");
+  await writeFile(
+    runnerSh,
+    `#!/bin/sh\nexec ${shellQuote(process.execPath)} --import ${shellQuote(loader)} "$@"\n`,
+  );
+  await chmod(runnerSh, 0o755);
+
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    HOME: root,
+    GATEWAY_CLASS: gatewayClass,
+    GATEWAY_RUNTIME_KIND: runtime,
+    GATEWAY_ID: TEST_CLAIM_GATEWAY_ID,
+  };
+  const paths = {
+    ...createDefaultBootPaths(env),
+    openclawDir: state,
+    homeDir: root,
+    bundledRunner: runnerSh,
+    scriptsEntrypointsDir: path.join(repo, "gateway-supervisor/entrypoints"),
+  };
+  const deps = createDefaultBootDeps({ env, paths, log: () => {} });
+
+  try {
+    const { gatewayClass: resolvedClass, openclawDir } = prepareBaseEnvAndValidate(deps);
+    ensureWorkspaceStructure(deps, openclawDir);
+    await cleanUserProjectPlaceholders(deps, resolvedClass);
+    expect(existsSync(path.join(openclawDir, "customers/alice/projects/rvshare"))).toBe(!expectEmptyRemoved);
+    return { status: 0, readerStarted: true };
+  } catch (error) {
+    if (error instanceof BootExit) {
+      return { status: error.exitCode, readerStarted: false };
+    }
+    throw error;
+  }
 }
 
 it.each(["gce-vm", "cluster"])("cleans retained %s user placeholders before runtime readers without reinitializing storage", async runtime => {
   const result = await boot("isolated", runtime, true);
-  expect(result.status, result.stderr).toBe(0);
-  expect(result.stdout).toContain("runtime-reader-started");
+  expect(result.status).toBe(0);
+  expect(result.readerStarted).toBe(true);
   expect(await readFile(path.join(projects, "demo/local.txt"), "utf8")).toBe("retain local work");
   expect(await readFile(path.join(projects, "demo/.git"), "utf8")).toBe("gitdir: /private/metadata/demo.git\n");
   expect(await readFile(path.join(projects, ".octogee-state/demo.json"), "utf8")).toBe("ready marker");
@@ -57,7 +91,7 @@ it.each(["gce-vm", "cluster"])("cleans retained %s user placeholders before runt
 
 it("leaves Shared user workspaces unchanged", async () => {
   const result = await boot("shared", "cluster", false);
-  expect(result.status, result.stderr).toBe(0);
+  expect(result.status).toBe(0);
   expect(await readdir(path.join(projects, "rvshare"))).toEqual([]);
 });
 
@@ -68,7 +102,7 @@ it("fails boot before runtime readers if an empty project is a symlink", async (
   await symlink(foreign, path.join(projects, "rvshare"));
   const result = await boot("isolated", "gce-vm", true);
   expect(result.status).not.toBe(0);
-  expect(result.stdout).not.toContain("runtime-reader-started");
+  expect(result.readerStarted).toBe(false);
   expect(await readdir(foreign)).toEqual([]);
 });
 

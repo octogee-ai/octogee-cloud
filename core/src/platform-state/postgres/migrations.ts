@@ -1458,6 +1458,91 @@ CREATE TABLE model_broker_funded_budgets (
 CREATE INDEX model_broker_funded_budgets_owner_idx ON model_broker_funded_budgets (owner_uid);
 `;
 
+const PLATFORM_API_STATE_PROMOTIONS = String.raw`
+ALTER TABLE workspace_projects
+  ADD COLUMN canvas_file text,
+  ADD COLUMN recipe jsonb,
+  ADD COLUMN preview_settings jsonb,
+  ADD COLUMN member_count integer CHECK (member_count IS NULL OR member_count >= 0),
+  ADD COLUMN pending_deletion boolean;
+
+ALTER TABLE workspace_channels
+  ADD COLUMN purpose text;
+
+ALTER TABLE users
+  ADD COLUMN display_name text,
+  ADD COLUMN avatar_object_path text;
+
+CREATE INDEX control_sessions_attachment_idx
+  ON control_sessions (attachment_id)
+  WHERE attachment_id IS NOT NULL;
+
+CREATE TABLE chat_artifact_jobs (
+  artifact_id          text PRIMARY KEY CHECK (artifact_id <> ''),
+  owner_uid            text NOT NULL CHECK (owner_uid <> ''),
+  workspace_slug       text NOT NULL CHECK (workspace_slug <> ''),
+  workspace_owner_uid  text NOT NULL CHECK (workspace_owner_uid <> ''),
+  status               text NOT NULL CHECK (status IN ('queued', 'processing', 'ready', 'unsupported', 'failed')),
+  attempt              integer NOT NULL CHECK (attempt >= 0),
+  lease_expires_at     text,
+  job                  jsonb NOT NULL CHECK (jsonb_typeof(job) = 'object'),
+  created_at           text NOT NULL,
+  updated_at           text NOT NULL,
+  revision             bigint NOT NULL DEFAULT nextval('record_revision_seq')
+);
+CREATE INDEX chat_artifact_jobs_claimable_idx
+  ON chat_artifact_jobs (status, lease_expires_at)
+  WHERE status IN ('queued', 'processing');
+CREATE TRIGGER chat_artifact_jobs_revision BEFORE UPDATE ON chat_artifact_jobs
+  FOR EACH ROW EXECUTE FUNCTION bump_revision();
+
+CREATE TABLE workspace_storage_accounting (
+  workspace_slug  text PRIMARY KEY CHECK (workspace_slug <> ''),
+  used_bytes      bigint NOT NULL CHECK (used_bytes >= 0),
+  limit_bytes     bigint NOT NULL CHECK (limit_bytes >= 0),
+  revision        bigint NOT NULL DEFAULT nextval('record_revision_seq')
+);
+CREATE TRIGGER workspace_storage_accounting_revision BEFORE UPDATE ON workspace_storage_accounting
+  FOR EACH ROW EXECUTE FUNCTION bump_revision();
+
+CREATE TABLE workspace_storage_accounting_entries (
+  workspace_slug  text NOT NULL CHECK (workspace_slug <> ''),
+  path            text NOT NULL CHECK (path <> ''),
+  size_bytes      bigint NOT NULL CHECK (size_bytes >= 0),
+  pending         boolean NOT NULL DEFAULT false,
+  reservation_id  text,
+  revision        bigint NOT NULL DEFAULT nextval('record_revision_seq'),
+  PRIMARY KEY (workspace_slug, path)
+);
+CREATE TRIGGER workspace_storage_accounting_entries_revision BEFORE UPDATE ON workspace_storage_accounting_entries
+  FOR EACH ROW EXECUTE FUNCTION bump_revision();
+
+CREATE TABLE project_agent_delivery_intents (
+  workspace_slug   text NOT NULL CHECK (workspace_slug <> ''),
+  project_slug     text NOT NULL CHECK (project_slug <> ''),
+  kind             text NOT NULL CHECK (kind IN ('handoff', 'kickoff')),
+  started_at       bigint NOT NULL,
+  post_attempted   boolean NOT NULL DEFAULT false,
+  recovery_before  text,
+  revision         bigint NOT NULL DEFAULT nextval('record_revision_seq'),
+  PRIMARY KEY (workspace_slug, project_slug, kind)
+);
+CREATE TRIGGER project_agent_delivery_intents_revision BEFORE UPDATE ON project_agent_delivery_intents
+  FOR EACH ROW EXECUTE FUNCTION bump_revision();
+
+CREATE TABLE project_agent_handoffs (
+  workspace_slug   text NOT NULL CHECK (workspace_slug <> ''),
+  project_slug     text NOT NULL CHECK (project_slug <> ''),
+  generation       integer NOT NULL CHECK (generation >= 0),
+  message          text NOT NULL,
+  identity         jsonb NOT NULL CHECK (jsonb_typeof(identity) = 'object'),
+  revision         bigint NOT NULL DEFAULT nextval('record_revision_seq'),
+  PRIMARY KEY (workspace_slug, project_slug)
+);
+CREATE TRIGGER project_agent_handoffs_revision BEFORE UPDATE ON project_agent_handoffs
+  FOR EACH ROW EXECUTE FUNCTION bump_revision();
+`;
+
 export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 1, name: "core-schema", sql: CORE_SCHEMA },
   { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1487,4 +1572,5 @@ export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 26, name: "ephemeral-gateway-recovery-state", sql: EPHEMERAL_GATEWAY_RECOVERY_STATE },
   { version: 27, name: "operation-stall-park", sql: OPERATION_STALL_PARK },
   { version: 28, name: "model-broker-control-ledger", sql: MODEL_BROKER_CONTROL_LEDGER },
+  { version: 29, name: "platform-api-state-promotions", sql: PLATFORM_API_STATE_PROMOTIONS },
 ];

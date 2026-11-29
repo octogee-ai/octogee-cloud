@@ -4,17 +4,50 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
-const entrypoint = readFileSync(path.resolve(import.meta.dirname, "../../gateway/entrypoint.sh"), "utf8");
-const sshSetup = entrypoint.slice(entrypoint.indexOf('GIT_SSH_HOST="'), entrypoint.indexOf("# ── OpenClaw environment inputs"));
+const repo = path.resolve(import.meta.dirname, "../..");
+const loader = path.join(repo, "gateway-supervisor/node_modules/tsx/dist/loader.mjs");
+const bootModule = path.join(repo, "gateway-supervisor/lib/boot-phases/index.ts");
 const homes: string[] = [];
+
+const RUNNER = `
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const env = { ...process.env };
+const deps = mod.createDefaultBootDeps({
+  env,
+  paths: { ...mod.createDefaultBootPaths(env), homeDir: env.HOME },
+  log: () => {},
+});
+try {
+  mod.writeGiteaSshConfig(deps, {
+    gatewayClass: env.GATEWAY_CLASS_EFFECTIVE,
+    openclawDir: env.OPENCLAW_DIR,
+    builderSlug: env.BUILDER_SLUG ?? "",
+  });
+} catch (error) {
+  if (error instanceof mod.BootExit) process.exit(error.exitCode);
+  throw error;
+}
+`;
 
 function configure(gatewayClass: string, slug = "sep091"): string {
   const home = mkdtempSync(path.join(tmpdir(), "octogee-gitea-ssh-"));
   homes.push(home);
-  execFileSync("sh", ["-ec", `log() { :; }\n${sshSetup}`], {
-    env: { ...process.env, HOME: home, OPENCLAW_DIR: "/home/node/.openclaw", GIT_SSH_HOST: "gitea.test.internal", GATEWAY_CLASS_EFFECTIVE: gatewayClass, BUILDER_SLUG: slug },
-    stdio: "pipe",
-  });
+  execFileSync(
+    process.execPath,
+    ["--import", loader, "--input-type=module", "-e", RUNNER, bootModule],
+    {
+      env: {
+        ...process.env,
+        HOME: home,
+        OPENCLAW_DIR: "/home/node/.openclaw",
+        GIT_SSH_HOST: "gitea.test.internal",
+        GATEWAY_CLASS_EFFECTIVE: gatewayClass,
+        BUILDER_SLUG: slug,
+      },
+      stdio: "pipe",
+    },
+  );
   return path.join(home, ".ssh/config");
 }
 

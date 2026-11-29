@@ -47,6 +47,13 @@ internalUpstreamRoutes: []
 internalProxySigningKeySecretName: ""
 internalProxySigningKeySecretKey: "signing-key"
 productEventsWebhookUrl: ""
+oidc:
+  issuer: ""
+  audience: ""
+  jwksUri: ""
+agentChannelPurposeTemplate: ""
+llmBrokerUrl: ""
+enabledFeatureFlags: ""
 
 env:
   GITEA_URL: ""  # auto-computed from K8S_NAMESPACE

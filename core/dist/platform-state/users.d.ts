@@ -177,6 +177,8 @@ export interface PlatformUserRecord {
     readonly activationLease: UserActivationLease | null;
     readonly fences: UserFences;
     readonly home: UserHomeState;
+    readonly displayName?: string | null;
+    readonly avatarObjectPath?: string | null;
     readonly scheduleCheckpoint?: UserScheduleCheckpoint;
     readonly workspaceCheckpoint?: UserWorkspaceCheckpoint;
 }
@@ -204,6 +206,8 @@ export interface UserPatch {
     };
     readonly accountLifecycle?: Clearable<AccountLifecycle>;
     readonly home?: RecordPatch<UserHomeState>;
+    readonly displayName?: Clearable<string | null>;
+    readonly avatarObjectPath?: Clearable<string | null>;
     readonly scheduleCheckpoint?: Clearable<UserScheduleCheckpoint>;
     readonly workspaceCheckpoint?: Clearable<UserWorkspaceCheckpoint>;
 }

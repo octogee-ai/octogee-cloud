@@ -14,9 +14,19 @@ export const PRODUCT_EVENT_KINDS = [
   "budget.interrupted",
   "connector.disconnected",
   "notification",
+  "chat.post.created",
 ] as const;
 
 export type ProductEventKind = (typeof PRODUCT_EVENT_KINDS)[number];
+
+export interface ChatPostCreatedEvent {
+  readonly postId: string;
+  readonly channelId: string;
+  readonly userId: string;
+  readonly message: string;
+  readonly type: string;
+  readonly rootId: string;
+}
 
 export interface ProductEventEmitterOptions {
   webhookUrl: string;
@@ -36,6 +46,7 @@ export interface ProductEventEmitter {
   connectorDisconnected: ConnectorDisconnected;
   notifyUsers: UserNotifier;
   notifyFinalReply: FinalReplyNotifier;
+  emitChatPostCreated(post: ChatPostCreatedEvent): void;
 }
 
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -164,6 +175,16 @@ export function createProductEventEmitter(opts: ProductEventEmitterOptions): Pro
         kind: "final-reply",
         uid,
         signal,
+      });
+    },
+    emitChatPostCreated: (post: ChatPostCreatedEvent): void => {
+      emit("chat.post.created", {
+        postId: post.postId,
+        channelId: post.channelId,
+        userId: post.userId,
+        message: post.message,
+        type: post.type,
+        rootId: post.rootId,
       });
     },
   };

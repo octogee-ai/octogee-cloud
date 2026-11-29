@@ -4,6 +4,7 @@ import { Router, type Request, type Response } from "express";
 import type { PlatformStateRepositories } from "@octogee/core/platform-state";
 import { requireActiveAccount, requireAuthenticatedUid } from "@octogee/core/http/auth";
 import { forwardMmRest } from "../chat-proxy/mm-proxy/rest.js";
+import type { ChatPostCreatedEvent, ProductEventEmitter } from "../lib/product-event-emitter.js";
 import type { CreatedPostObserver, ProductNotifications } from "../lib/user-notifications.js";
 
 const MM_INTERNAL_URL = process.env.MM_INTERNAL_URL || "";
@@ -109,9 +110,33 @@ export function isCreatePostRequest(method: string | undefined, url: string | un
   return method === "POST" && (url ?? "").split("?")[0] === "/api/v4/posts";
 }
 
+export function parseCreatedPostEvent(status: number, body: string): ChatPostCreatedEvent | null {
+  if (status !== 201) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  const record = parsed as Record<string, unknown>;
+  if (typeof record.id !== "string" || !record.id || typeof record.channel_id !== "string" || !record.channel_id) {
+    return null;
+  }
+  return {
+    postId: record.id,
+    channelId: record.channel_id,
+    userId: typeof record.user_id === "string" ? record.user_id : "",
+    message: typeof record.message === "string" ? record.message : "",
+    type: typeof record.type === "string" ? record.type : "",
+    rootId: typeof record.root_id === "string" ? record.root_id : "",
+  };
+}
+
 export function createMmRestProxyHandler(
   store: Pick<PlatformStateRepositories, "users" | "workspaces">,
   notifications?: Pick<ProductNotifications, "createPostObserver">,
+  productEventEmitter?: Pick<ProductEventEmitter, "emitChatPostCreated"> | null,
 ): (req: Request, res: Response) => void {
   let postObserver: CreatedPostObserver | null = null;
   const observer = (): CreatedPostObserver | null => {
@@ -126,13 +151,18 @@ export function createMmRestProxyHandler(
       return;
     }
     const authorization = req.headers.authorization;
+    const shouldCapture = notifications !== undefined || Boolean(productEventEmitter);
     forwardMmRest(
       {
         mmInternalUrl: MM_INTERNAL_URL,
         log: (msg) => logger.warn(msg),
-        captureResponse: (incoming) => notifications !== undefined && isCreatePostRequest(incoming.method, incoming.url),
+        captureResponse: (incoming) => shouldCapture && isCreatePostRequest(incoming.method, incoming.url),
         onCapturedResponse: (captured) => {
           void observer()?.handleCreatedPost({ ...captured, authorization });
+          if (productEventEmitter) {
+            const event = parseCreatedPostEvent(captured.status, captured.body);
+            if (event) productEventEmitter.emitChatPostCreated(event);
+          }
         },
       },
       req,

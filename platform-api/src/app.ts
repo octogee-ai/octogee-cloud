@@ -40,8 +40,16 @@ import { productEventEmitterFromEnv, type ProductEventEmitter } from "./lib/prod
 import { legacyProvisioningFromEnvironment } from "./lib/legacy-provisioning.js";
 import { installBodyParsers } from "@octogee/core/http/body-parsers";
 import { createMattermostMintRoutes, createMmRestProxyHandler } from "./routes/mattermost-proxy.js";
-import { createOpenClawRuntimeBrokerRoutes, type SessionChannelPurposeReader } from "./routes/openclaw-runtime-broker.js";
-import { createConnectorTokenBrokerRoutes, type PublicCanvasFileReader } from "./routes/connector-token-broker.js";
+import {
+  createOpenClawRuntimeBrokerRoutes,
+  platformStateSessionChannelPurpose,
+  type SessionChannelPurposeReader,
+} from "./routes/openclaw-runtime-broker.js";
+import {
+  createConnectorTokenBrokerRoutes,
+  platformStatePublicCanvasFile,
+  type PublicCanvasFileReader,
+} from "./routes/connector-token-broker.js";
 import { createWorkspaceCommitProofBrokerRoutes } from "./routes/workspace-commit-proof-broker.js";
 import { createOwnerAutomationAuthorizationBrokerRoutes } from "./routes/owner-automation-authorization-broker.js";
 import { subscriptionFlowGatewayReader, createByokBrokerRoutes } from "./routes/byok-broker.js";
@@ -86,7 +94,6 @@ import { gcsBucket } from "@octogee/core/workspace/gcs-bucket";
 import { installProjectPresentation, NO_PROJECT_PRESENTATION, type ProjectPresentation } from "@octogee/core/identity/project-presentation";
 import {
   installProjectAgentDeliveryIntents,
-  NO_PROJECT_AGENT_DELIVERY_INTENTS,
   type ProjectAgentDeliveryIntents,
 } from "./lib/project-agent-delivery-intents.js";
 import {
@@ -102,9 +109,12 @@ import {
 import { installUserAccounts, readSizingKey } from "@octogee/core/identity/user-accounts";
 import { installAgentIdentity } from "./lib/agent-identity.js";
 import type { AuthUserSuspension } from "./lib/user-deletion-deps.js";
-import type { UserProfileAppearanceSource } from "./lib/openclaw-profile-appearance.js";
+import {
+  platformStateUserProfileAppearance,
+  type UserProfileAppearanceSource,
+} from "./lib/openclaw-profile-appearance.js";
 import { installConnectorDisconnected, NO_CONNECTOR_DISCONNECTED, type ConnectorDisconnected } from "./lib/connector-disconnect.js";
-import { installWorkspaceStorageAccounting, NO_WORKSPACE_STORAGE_ACCOUNTING, type WorkspaceStorageAccounting } from "@octogee/shared/types/workspace-storage-quota";
+import { installWorkspaceStorageAccounting, type WorkspaceStorageAccounting } from "@octogee/shared/types/workspace-storage-quota";
 import { noUserAccounts } from "@octogee/core/user-account";
 import { platformStateStore } from "@octogee/core/identity/platform-state-store";
 import {
@@ -373,11 +383,15 @@ function clusterRouteOverrides(
   voiceCatalog: VoiceCatalog,
   product: ProductRuntime | undefined,
   admin: { accounts: UserAccountReader; userSpend: AdminUserSpendDeps },
-  notifications?: ProductNotifications,
+  events: { notifications?: ProductNotifications; productEventEmitter?: ProductEventEmitter | null } = {},
 ) {
   const { accounts, userSpend } = admin;
   return {
-    mmRestProxyHandler: createMmRestProxyHandler(platformStateStore, notifications),
+    mmRestProxyHandler: createMmRestProxyHandler(
+      platformStateStore,
+      events.notifications,
+      events.productEventEmitter,
+    ),
     mattermostMintRoutes: createMattermostMintRoutes(platformStateStore),
     productRoutes: product?.clusterRoutes({ featurePolicy }) ?? [],
     publicProjectRoutes: product?.publicProjectRoutes,
@@ -513,10 +527,14 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
       })
     : null;
   installProjectPresentation(product?.projectPresentation ?? NO_PROJECT_PRESENTATION);
-  installProjectAgentDeliveryIntents(product?.projectAgentDeliveryIntents ?? NO_PROJECT_AGENT_DELIVERY_INTENTS);
+  installProjectAgentDeliveryIntents(
+    product?.projectAgentDeliveryIntents ?? platformStateStore.projectAgentDeliveryIntents,
+  );
   installProjectCreateAdmission(product?.projectCreateAdmission ?? ADMIT_EVERY_PROJECT_CREATE);
   installProjectStarterFiles(product?.projectStarterFiles ?? PLATFORM_RECIPE_STARTER_FILES);
-  installWorkspaceStorageAccounting(product?.workspaceStorageAccounting ?? NO_WORKSPACE_STORAGE_ACCOUNTING);
+  installWorkspaceStorageAccounting(
+    product?.workspaceStorageAccounting ?? platformStateStore.storageAccounting,
+  );
   installConnectorDisconnected(
     product?.connectorDisconnected ?? productEventEmitter?.connectorDisconnected ?? NO_CONNECTOR_DISCONNECTED,
   );
@@ -641,7 +659,7 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     voiceOpenAiApiKey ? createOpenAiVoiceCatalog(voiceOpenAiApiKey) : createVoiceCatalog(voiceRelayConfig, { log: voiceRelayLog }),
     product,
     { accounts: brokerRecords.accounts, userSpend: { rails: modelBrokerRails, usage: brokerRecords.usage } },
-    opts.product?.notifications,
+    { notifications: opts.product?.notifications, productEventEmitter },
   ));
   mountRouteTable(app, product?.apiRoutes(productRouteDeps) ?? []);
   app.use("/api/openclaw-release", createOpenClawReleaseRoutes({
@@ -658,19 +676,19 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   }));
   mountRouteTable(app, product?.internalRoutes(productRouteDeps) ?? []);
   app.use("/internal/platform", createPlatformStateApiRoutes({ store: platformStateStore }));
-  const chatArtifacts = product?.chatArtifactJobs ? chatArtifactRoutes(product.chatArtifactJobs) : null;
-  if (chatArtifacts) app.use("/api/chat/artifacts", chatArtifacts.public);
+  const chatArtifacts = chatArtifactRoutes(product?.chatArtifactJobs ?? platformStateStore.chatArtifacts);
+  app.use("/api/chat/artifacts", chatArtifacts.public);
   // octogee-api-only: Gitea admin broker. Gateway provisioners call this with
   // their projected gateway KSA token; octogee-api holds the Gitea admin token.
   const legacyProvisioning = legacyProvisioningFromEnvironment(process.env);
   app.use("/internal/gitea", createInternalGiteaAdminRoutes({ legacyProvisioning }));
-  if (chatArtifacts) app.use("/internal/chat-artifacts", chatArtifacts.worker);
+  app.use("/internal/chat-artifacts", chatArtifacts.worker);
   // octogee-api-only: broker the gateway-edge OpenClaw runtime Firestore
   // dependencies so cattle pods do not need ADC/datastore reach.
   app.use("/internal/openclaw", createOpenClawRuntimeBrokerRoutes({
     store: platformStateStore,
     readSizingKey,
-    readSessionChannelPurpose: product?.sessionChannelPurpose,
+    readSessionChannelPurpose: product?.sessionChannelPurpose ?? platformStateSessionChannelPurpose(platformStateStore),
     notifyFinalReply: opts.product?.notifications?.notifyFinalReply ?? productEventEmitter?.notifyFinalReply,
   }));
   // octogee-api-only: voice relay. gateway-edge Talk engines stream microphone
@@ -708,7 +726,10 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   }));
   // octogee-api-only: broker sidecar GitHub file-browser token reads
   // so cattle pods do not need Firestore or KMS access to user secrets.
-  app.use("/internal/connectors", createConnectorTokenBrokerRoutes({ store: platformStateStore, readPublicCanvasFile: product?.publicCanvasFile }));
+  app.use("/internal/connectors", createConnectorTokenBrokerRoutes({
+    store: platformStateStore,
+    readPublicCanvasFile: product?.publicCanvasFile ?? platformStatePublicCanvasFile(platformStateStore),
+  }));
   app.use("/internal/workspace-commit", createWorkspaceCommitProofBrokerRoutes({ store: platformStateStore }));
   app.use("/internal/owner-automations", createOwnerAutomationAuthorizationBrokerRoutes({ store: platformStateStore }));
   // octogee-api-only: materialize BYOK creds for cattle gateways that can't reach
@@ -720,7 +741,7 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     store: platformStateStore,
     readSizingKey,
     sessionChecks: product?.controlSessionChecks,
-    userProfile: product?.userProfileAppearance,
+    userProfile: product?.userProfileAppearance ?? platformStateUserProfileAppearance(platformStateStore, runtimeBlobStore),
   }));
   app.use(
     "/internal/automations",

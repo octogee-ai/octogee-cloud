@@ -1,5 +1,6 @@
 import sharp from "sharp";
 import type { PlatformStateRepositories } from "@octogee/core/platform-state";
+import type { BlobStore } from "@octogee/core/workspace/blob-store";
 import { MM_URL } from "./mattermost.js";
 import type { OpenClawProfileAppearance } from "@octogee/core/http-candidates/openclaw-control/proxy-identity";
 
@@ -18,7 +19,7 @@ function mattermostName(user: Record<string, unknown>): string {
   return fullName(user.first_name, user.last_name) || text(user.nickname) || text(user.username);
 }
 
-export async function avatarJpeg(stream: AsyncIterable<Uint8Array>): Promise<Buffer> {
+export async function avatarJpeg(stream: AsyncIterable<Uint8Array> | Iterable<Uint8Array>): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of stream) {
@@ -52,6 +53,27 @@ export interface UserProfileAppearance {
 export type UserProfileAppearanceSource = (uid: string) => Promise<UserProfileAppearance>;
 
 export const NO_USER_PROFILE_APPEARANCE: UserProfileAppearanceSource = async () => ({ displayName: null, avatar: null });
+
+export function platformStateUserProfileAppearance(
+  store: Pick<PlatformStateRepositories, "users">,
+  blobs: () => Pick<BlobStore, "download">,
+): UserProfileAppearanceSource {
+  return async (uid) => {
+    const user = await store.users.records.get(uid);
+    const displayName = text(user?.displayName) || null;
+    const avatarObjectPath = text(user?.avatarObjectPath);
+    if (!avatarObjectPath) return { displayName, avatar: null };
+    const downloaded = await blobs().download(avatarObjectPath);
+    if (!downloaded) return { displayName, avatar: null };
+    return {
+      displayName,
+      avatar: {
+        revision: `blob:${avatarObjectPath}:${downloaded.revision}`,
+        read: () => avatarJpeg([downloaded.bytes]),
+      },
+    };
+  };
+}
 
 type ProfileAppearanceStore = Pick<PlatformStateRepositories, "users" | "secrets">;
 

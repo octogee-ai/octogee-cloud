@@ -2,7 +2,6 @@ import { isReleasePayload, releasePayloadHash, } from "@octogee/shared/types/gat
 import { isSharedPoolMemberRoot } from "@octogee/shared/types/shared-gateway-pool";
 import { ACTIVE_PARKED_PREWARM_STATUSES, activeParkedPrewarmGatewayIds, PARKED_PREWARM_KIND } from "./isolated-gateway-lifecycle/prewarm.js";
 import { readPlacementAutomationOwnership } from "./placement-automation-owner.js";
-import { placementAutomationState } from "./placement-automation-handoff.js";
 import { InvalidSharedGatewayAutoscalingConfigError, readSharedGatewayAutoscalingConfigInStore } from "./shared-gateway-pool-read.js";
 export const FLEET_STATE_SECTIONS = [
     "config",
@@ -146,7 +145,16 @@ export async function readFleetStateSections(store, input) {
                 const migrations = await transaction.journal.operations.listByKind(MIGRATE_USER, ACTIVE_MIGRATION_STATUSES);
                 return { migrations: migrations.map((operation) => withSourceRecoveryPending(operation, input.sourceRecoveryPending)) };
             },
-            placementAutomation: async () => ({ placementAutomation: placementAutomationState(await readPlacementAutomationOwnership(transaction)) }),
+            placementAutomation: async () => {
+                const ownership = await readPlacementAutomationOwnership(transaction);
+                return {
+                    placementAutomation: {
+                        owner: "client",
+                        yieldedAt: ownership.yieldedAt ?? 0,
+                        phase: "client",
+                    },
+                };
+            },
         };
         return Promise.all(input.sections.map((section) => loaders[section]()));
     });

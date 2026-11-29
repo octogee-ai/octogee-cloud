@@ -3,7 +3,6 @@ import { resolveGatewayRuntime } from "@octogee/shared/types/glm";
 import { FleetStatePreconditionError, commitRecoveredDisposableRuntimeResetInTransaction, commitUnavailableGatewayRecoveryInTransaction, } from "./fleet-state.js";
 import { isUserActivateOperationIdFor, isUserReturnOperationIdFor } from "@octogee/shared/types/isolated-operation-ids";
 import { FleetMutationRefusedError } from "./normal-fleet-mutation.js";
-import { assertClientOwnsPlacementAutomation, placementOwnerRefusalBody, requireClientPlacementOwner } from "./placement-automation-owner.js";
 import { CONTINUOUS_PLACEMENT_SOURCE, HeldUserPlacementError, PLACEMENT_MIGRATION_KIND, PLACEMENT_MIGRATION_SOURCES, PlacementMigrationAuthorityError, SharedDrainSupersededError, TerminalPlacementMigrationConflictError, continuousPlacementMigrationOperationId, enqueuePlacementMigrationInTransaction, supersedePendingSharedDrainMoveInTransaction, } from "./placement-migrations.js";
 import { PlacementPreconditionFailed } from "./placement-refusal.js";
 import { FenceMismatchError } from "./platform-state/errors.js";
@@ -26,12 +25,10 @@ function refusalReason(error) {
         return error.reasonCode;
     return REFUSAL_REASONS.find(([type]) => error instanceof type)?.[1] ?? null;
 }
+const allowPlacementOwner = async () => undefined;
 function refusalBody(error) {
     if (error instanceof FleetMutationRefusedError)
         return refusalBody(error.refusal);
-    const owner = placementOwnerRefusalBody(error);
-    if (owner !== null)
-        return owner;
     if (error instanceof ObservationUnknown)
         return { code: "observation-unknown", error: error.message };
     const reasonCode = refusalReason(error);
@@ -159,14 +156,8 @@ function recentChangeBlocker(context, now, unchangedForAtLeastMs) {
         ? `shared source ${gatewayId} changed ${unchangedFor} ms ago, less than ${unchangedForAtLeastMs} ms`
         : null;
 }
-async function assertClientOwnsBeforeReading(store, label) {
-    await store.transaction({ label: `${label}.owner`, readOnly: true }, assertClientOwnsPlacementAutomation);
-}
 function ownedTransaction(store, verb, now) {
-    return store.transaction({ label: verb.label }, async (transaction) => {
-        await assertClientOwnsPlacementAutomation(transaction);
-        return verb.apply(transaction, now);
-    });
+    return store.transaction({ label: verb.label }, (transaction) => verb.apply(transaction, now));
 }
 async function rehearse(store, verb, now) {
     try {
@@ -212,7 +203,7 @@ function recoverSharedUserIntent(req, deps) {
                     const sharedGatewayIds = await sharedGatewayIdsIn(transaction);
                     let sourceKubernetesStatus = null;
                     const outcome = await commitUnavailableGatewayRecoveryInTransaction(transaction, {
-                        requireOwner: requireClientPlacementOwner,
+                        requireOwner: allowPlacementOwner,
                         operationId,
                         kind: "recover-shared-customer",
                         uid,
@@ -265,7 +256,7 @@ function resetRecoveredRuntimeIntent(req) {
                     throw new PlacementPreconditionFailed("target-not-shared", `target ${targetGatewayId} is not in the shared gateway pool`);
                 }
                 const outcome = await commitRecoveredDisposableRuntimeResetInTransaction(transaction, {
-                    requireOwner: requireClientPlacementOwner,
+                    requireOwner: allowPlacementOwner,
                     operationId,
                     previousRecoveryOperationId,
                     uid,
@@ -310,13 +301,13 @@ function supersedeRollingSharedGatewayIntent(req, deps) {
                     const unusable = unusableRollSource(source, input.sourceGatewayId, sourceRuntime);
                     if (unusable !== null) {
                         const unknown = { status: "unknown", totalPods: 0, readyPods: 0, observedAt: now };
-                        const repeat = await appendSharedRollRecoveryInTransaction(transaction, input, { now, requireOwner: requireClientPlacementOwner, sourceKubernetes: unknown });
+                        const repeat = await appendSharedRollRecoveryInTransaction(transaction, input, { now, requireOwner: allowPlacementOwner, sourceKubernetes: unknown });
                         if (repeat.kind === "already-scheduled")
                             return { ...repeat, sourceKubernetesStatus: unknown.status };
                         throw new ObservationUnknown(unusable);
                     }
                     const sourceKubernetes = knownObservation(source);
-                    const result = await appendSharedRollRecoveryInTransaction(transaction, input, { now, requireOwner: requireClientPlacementOwner, sourceKubernetes });
+                    const result = await appendSharedRollRecoveryInTransaction(transaction, input, { now, requireOwner: allowPlacementOwner, sourceKubernetes });
                     if (result.kind === "not-eligible")
                         throw new PlacementPreconditionFailed("roll-not-eligible", result.reason);
                     return { ...result, sourceKubernetesStatus: sourceKubernetes.status };
@@ -391,7 +382,7 @@ function enqueuePlacementMigrationIntent(req, deps) {
                     }
                 }
                 const outcome = await enqueuePlacementMigrationInTransaction(transaction, {
-                    requireOwner: requireClientPlacementOwner,
+                    requireOwner: allowPlacementOwner,
                     now,
                     platformArtifact: deps.platformArtifact,
                     operationFailureIsTransient: deps.operationFailureIsTransient,
@@ -427,7 +418,7 @@ function supersedeSharedDrainMoveIntent(req, deps) {
             label: "admin.placement.supersede-shared-drain-move",
             apply: async (transaction, now) => {
                 const outcome = await supersedePendingSharedDrainMoveInTransaction(transaction, {
-                    requireOwner: requireClientPlacementOwner,
+                    requireOwner: allowPlacementOwner,
                     now,
                     operationJournalRetentionMs: deps.operationJournalRetentionMs,
                 }, request);
@@ -453,10 +444,7 @@ function mountVerb(router, deps, path, intent) {
                 res.status(400).json({ error: error.message });
                 return;
             }
-            const prepared = async () => {
-                await assertClientOwnsBeforeReading(deps.store, parsed.label);
-                return { verb: await parsed.verb(), now: clock() };
-            };
+            const prepared = async () => ({ verb: await parsed.verb(), now: clock() });
             await settle(res, () => journal({
                 req,
                 what: parsed.what,

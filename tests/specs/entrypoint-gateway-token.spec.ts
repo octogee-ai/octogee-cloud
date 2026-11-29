@@ -4,51 +4,56 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-// Pins the contract of the OPENCLAW_GATEWAY_TOKEN require block in
-// gateway/entrypoint.sh.
-//
-// Pre-PR #TBD: entrypoint sourced gateway/resolve-gateway-token.sh,
-// which had three fallback layers (env > openclaw.json > fresh random per
-// boot). The fresh-random branch caused token drift across reboots on
-// isolated gateways where openclaw.json was edited out-of-band, and the
-// kubectl-set-env workaround that filled the gap on walter's gateway-edge
-// container led to field-manager collision that silently dropped
-// INTERNAL_SERVICE_KEY when the helm chart did its next dedup pass.
-//
-// New model: platform-owned. The fleet controller creates a per-gateway K8s secret
-// `gateway-auth-token-<id>`; the chart threads OPENCLAW_GATEWAY_TOKEN via
-// secretKeyRef on every container that needs it. Entrypoint REQUIRES the
-// env to be non-empty — no fallback, no in-pod generation. If the secret
-// is missing the chart fails to render. If somehow the env is empty
-// anyway, entrypoint crash-loops the pod with a FATAL banner so the
-// failure surfaces in `kubectl describe pod` rather than silently
-// producing a gateway nobody can authenticate against.
+const REPO_ROOT = path.resolve(__dirname, "../..");
+const ENTRYPOINT = path.join(REPO_ROOT, "gateway/entrypoint.sh");
+const TSX_LOADER = path.join(REPO_ROOT, "gateway-supervisor/node_modules/tsx/dist/loader.mjs");
+const BOOT_MODULE = path.join(REPO_ROOT, "gateway-supervisor/lib/boot-phases/index.ts");
+const BOOT_PHASES_DIR = path.join(REPO_ROOT, "gateway-supervisor/lib/boot-phases");
 
-const ENTRYPOINT = path.resolve(__dirname, "../../gateway/entrypoint.sh");
+function readAllBootSources(): string {
+  return [
+    fs.readFileSync(ENTRYPOINT, "utf8"),
+    fs.readFileSync(path.join(REPO_ROOT, "gateway-supervisor/entrypoints/gateway-boot.ts"), "utf8"),
+    ...fs.readdirSync(BOOT_PHASES_DIR)
+      .filter((name) => name.endsWith(".ts"))
+      .sort()
+      .map((name) => fs.readFileSync(path.join(BOOT_PHASES_DIR, name), "utf8")),
+  ].join("\n");
+}
+
+function runTsxEval(script: string, env: NodeJS.ProcessEnv) {
+  return spawnSync(
+    process.execPath,
+    ["--import", TSX_LOADER, "--input-type=module", "-e", script, BOOT_MODULE],
+    { encoding: "utf8", env },
+  );
+}
+
+const GUARD_RUNNER = `
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const deps = mod.createDefaultBootDeps({ env: { ...process.env } });
+try {
+  mod.configureRuntimeEnv(deps, "shared", "/home/node/.openclaw");
+} catch (error) {
+  if (error instanceof mod.BootExit) process.exit(error.exitCode);
+  throw error;
+}
+`;
 
 function runGuardBlock(envToken: string | undefined): {
   status: number | null;
   stderr: string;
 } {
-  // Run JUST the `require token` guard from entrypoint.sh, not the whole
-  // boot — extract the single line via sed so the rest of the entrypoint
-  // (which would try to do real K8s/MM/Gitea work) doesn't execute.
-  const script = `
-    set -e
-    log() { echo "$*" >&2; }
-    # Mirror the exact guard from entrypoint.sh — keep this in sync if the
-    # message format changes there.
-    sed -n '/^# ── Require OPENCLAW_GATEWAY_TOKEN/,/^# ── End require/p' "$1" | sh
-  `;
   const env: NodeJS.ProcessEnv = {
     PATH: process.env.PATH ?? "/usr/bin:/bin",
   };
   if (envToken !== undefined) env.OPENCLAW_GATEWAY_TOKEN = envToken;
-  const r = spawnSync("sh", ["-c", script, "--", ENTRYPOINT], { encoding: "utf8", env });
+  const r = runTsxEval(GUARD_RUNNER, env);
   return { status: r.status, stderr: r.stderr };
 }
 
-describe("gateway/entrypoint.sh — OPENCLAW_GATEWAY_TOKEN platform-owned (fail-loud)", () => {
+describe("gateway-boot — OPENCLAW_GATEWAY_TOKEN platform-owned (fail-loud)", () => {
   it("accepts a non-empty OPENCLAW_GATEWAY_TOKEN from env (the chart's secretKeyRef path)", () => {
     const result = runGuardBlock("a".repeat(48));
     expect(result.status).toBe(0);
@@ -68,6 +73,26 @@ describe("gateway/entrypoint.sh — OPENCLAW_GATEWAY_TOKEN platform-owned (fail-
     expect(result.stderr).toMatch(/FATAL/i);
   });
 });
+
+const PUBLISH_RUNNER = `
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const env = { ...process.env };
+const deps = mod.createDefaultBootDeps({
+  env,
+  paths: { ...mod.createDefaultBootPaths(env), nodeBinary: process.env.FAKE_NODE_BIN },
+  log: (msg) => process.stderr.write(msg + "\\n"),
+});
+try {
+  await mod.publishGatewayTokenAndHarden(deps, {
+    gatewayId: env.GATEWAY_ID,
+    openclawConfigPath: "/tmp/nonexistent-openclaw.json",
+  });
+} catch (error) {
+  if (error instanceof mod.BootExit) process.exit(error.exitCode);
+  throw error;
+}
+`;
 
 function runPublishBlock(opts: {
   profile?: string;
@@ -90,23 +115,16 @@ function runPublishBlock(opts: {
     );
     fs.chmodSync(fakeNode, 0o755);
 
-    const script = `
-      set -e
-      log() { echo "$*" >&2; }
-      export GATEWAY_ID=gw-test
-      export GCP_PROJECT_ID=octogee-test
-      export OPENCLAW_GATEWAY_TOKEN=token-for-test
-      eval "$(sed -n '/^# Publish the fresh gateway auth token/,/^# ── End gateway auth token publish/p' "$1")"
-    `;
-    const r = spawnSync("sh", ["-c", script, "--", ENTRYPOINT], {
-      encoding: "utf8",
-      env: {
-        PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
-        FAKE_NODE_MARKER: marker,
-        FAKE_NODE_EXIT: String(opts.nodeExit ?? 0),
-        GATEWAY_PROFILE: opts.profile ?? "",
-        GATEWAY_AUTH_SECRET_MANAGER_PUBLISH: opts.publish ?? "",
-      },
+    const r = runTsxEval(PUBLISH_RUNNER, {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      FAKE_NODE_BIN: fakeNode,
+      FAKE_NODE_MARKER: marker,
+      FAKE_NODE_EXIT: String(opts.nodeExit ?? 0),
+      GATEWAY_ID: "gw-test",
+      GCP_PROJECT_ID: "octogee-test",
+      OPENCLAW_GATEWAY_TOKEN: "token-for-test",
+      GATEWAY_PROFILE: opts.profile ?? "",
+      GATEWAY_AUTH_SECRET_MANAGER_PUBLISH: opts.publish ?? "",
     });
     return {
       status: r.status,
@@ -118,7 +136,7 @@ function runPublishBlock(opts: {
   }
 }
 
-describe("gateway/entrypoint.sh — gateway token Secret Manager publish boundary", () => {
+describe("gateway-boot — gateway token Secret Manager publish boundary", () => {
   it("skips Secret Manager publish by default on standard gateways", () => {
     const result = runPublishBlock({ profile: "standard", nodeExit: 2 });
     expect(result.status).toBe(0);
@@ -141,21 +159,39 @@ describe("gateway/entrypoint.sh — gateway token Secret Manager publish boundar
   });
 });
 
-
-function runnerBlockSource(): string {
-  const src = fs.readFileSync(ENTRYPOINT, "utf8");
-  const start = src.indexOf("# ── In-pod runners:");
-  const end = src.indexOf("# ── Runner metrics exporter", start);
-  if (start < 0 || end < 0) {
-    throw new Error("could not locate the runner startup block in entrypoint.sh");
-  }
-  return [
-    "supervise_runner() {",
-    "  echo \"$*\" >> \"$RUNNER_MARKER\"",
-    "}",
-    src.slice(start, end),
-  ].join("\n");
-}
+const AUX_RUNNERS_SCRIPT = `
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const env = { ...process.env };
+const recorded = [];
+const supervisor = {
+  shutdownSignal: new AbortController().signal,
+  isShuttingDown: () => false,
+  setPrimaryOpenClaw: () => {},
+  getPrimaryOpenClaw: () => null,
+  trackChild: () => {},
+  superviseRunner: (spec) => {
+    recorded.push(spec);
+  },
+  supervisePrimaryRunner: () => {},
+  startMetricsExporter: () => {},
+  markExitingWithoutSignal: () => {},
+  signalChildren: () => {},
+  waitForShutdown: async () => 0,
+  dispose: () => {},
+};
+const deps = mod.createDefaultBootDeps({
+  env,
+  paths: {
+    ...mod.createDefaultBootPaths(env),
+    bundledRunner: "/octogee/scripts/node_modules/.bin/tsx",
+    stampClaudeFirstRun: "/nonexistent/stamp-claude-first-run.mjs",
+  },
+  log: (msg) => process.stderr.write(msg + "\\n"),
+});
+await mod.startAuxiliaryRunners(deps, supervisor, env.GATEWAY_CLASS_EFFECTIVE);
+process.stdout.write(JSON.stringify(recorded));
+`;
 
 function runRunnerBlock(
   profile: string,
@@ -166,40 +202,23 @@ function runRunnerBlock(
   runners: string[];
   commands: Map<string, string>;
 } {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "entrypoint-runners-"));
-  try {
-    const marker = path.join(tmp, "runners");
-    const gatewayClass = opts.gatewayClass ?? (profile === "isolated" ? "isolated" : "shared");
-    const script = `
-      set -e
-      log() { echo "$*" >&2; }
-      TSX=/octogee/scripts/node_modules/.bin/tsx
-      ${runnerBlockSource()}
-    `;
-    const r = spawnSync("sh", ["-c", script], {
-      encoding: "utf8",
-      env: {
-        PATH: process.env.PATH ?? "/usr/bin:/bin",
-        GATEWAY_PROFILE: profile,
-        GATEWAY_CLASS_EFFECTIVE: gatewayClass,
-        RUNNER_MARKER: marker,
-      },
-    });
-    const calls = fs.existsSync(marker)
-      ? fs.readFileSync(marker, "utf8").trim().split("\n").filter(Boolean)
-      : [];
-    const commands = new Map<string, string>();
-    for (const call of calls) {
-      const [name, , ...command] = call.split(" ");
-      commands.set(name, command.join(" "));
-    }
-    return { status: r.status, stderr: r.stderr, runners: [...commands.keys()], commands };
-  } finally {
-    fs.rmSync(tmp, { recursive: true, force: true });
+  const gatewayClass = opts.gatewayClass ?? (profile === "isolated" ? "isolated" : "shared");
+  const r = runTsxEval(AUX_RUNNERS_SCRIPT, {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    GATEWAY_PROFILE: profile,
+    GATEWAY_CLASS_EFFECTIVE: gatewayClass,
+  });
+  const specs = r.status === 0
+    ? (JSON.parse(r.stdout) as Array<{ name: string; runnerCommand: string; entrypointPath: string }>)
+    : [];
+  const commands = new Map<string, string>();
+  for (const spec of specs) {
+    commands.set(spec.name, `${spec.runnerCommand} ${spec.entrypointPath}`);
   }
+  return { status: r.status, stderr: r.stderr, runners: [...commands.keys()], commands };
 }
 
-describe("gateway/entrypoint.sh — in-pod runner boundary", () => {
+describe("gateway-boot — in-pod runner boundary", () => {
   it("starts only the db-less controller and neutral side runners on isolated gateways", () => {
     const result = runRunnerBlock("isolated");
     expect(result.status).toBe(0);
@@ -300,44 +319,38 @@ describe("gateway/entrypoint.sh — in-pod runner boundary", () => {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
   });
-
 });
 
-describe("gateway/entrypoint.sh — shell var export contract (subprocess visibility)", () => {
-  // OpenClaw and the config helpers run as subprocesses and read OPENCLAW_DIR
-  // from their environment. If the
-  // top-level OPENCLAW_DIR assignment isn't `export`ed, every subprocess
-  // gets KeyError → `set -e` → crashloop. Caught by independent audit on
-  // PR #1166 (the test harness happened to export OPENCLAW_DIR itself,
-  // masking the production gap). Pin the contract structurally so the
-  // export can never be removed without failing this test.
-  it("exports OPENCLAW_DIR (visible to subprocesses; not just a shell-local var)", () => {
-    const entrypoint = fs.readFileSync(ENTRYPOINT, "utf8");
-    expect(entrypoint).toMatch(/^export\s+OPENCLAW_DIR=/m);
+describe("gateway-boot — env export contract (subprocess visibility)", () => {
+  const envAndClass = fs.readFileSync(path.join(BOOT_PHASES_DIR, "env-and-class.ts"), "utf8");
+  const workspaceFs = fs.readFileSync(path.join(BOOT_PHASES_DIR, "workspace-fs.ts"), "utf8");
+
+  it("sets OPENCLAW_DIR and OPENCLAW_STATE_DIR on the shared env object passed to subprocesses", () => {
+    expect(envAndClass).toContain("deps.env.OPENCLAW_DIR = openclawDir");
+    expect(envAndClass).toContain("deps.env.OPENCLAW_STATE_DIR = openclawDir");
   });
 
-  it("exports OPENCLAW_GATEWAY_TOKEN (regression guard — same class as OPENCLAW_DIR)", () => {
-    const entrypoint = fs.readFileSync(ENTRYPOINT, "utf8");
-    expect(entrypoint).toMatch(/^export\s+OPENCLAW_GATEWAY_TOKEN\b/m);
+  it("validates OPENCLAW_GATEWAY_TOKEN and exports OCTOGEE_POD_RELAY_TOKEN", () => {
+    expect(envAndClass).toContain("if (!deps.env.OPENCLAW_GATEWAY_TOKEN)");
+    expect(envAndClass).toContain("deps.env.OCTOGEE_POD_RELAY_TOKEN = deps.env.OPENCLAW_GATEWAY_TOKEN");
   });
 
-  it("exports GATEWAY_ID (regression guard — referenced by OpenClaw config substitution)", () => {
-    const entrypoint = fs.readFileSync(ENTRYPOINT, "utf8");
-    expect(entrypoint).toMatch(/^export\s+GATEWAY_ID=/m);
+  it("requires and exports GATEWAY_ID for subprocesses", () => {
+    expect(workspaceFs).toContain("deps.env.GATEWAY_ID = gatewayId");
   });
 });
 
-describe("gateway/entrypoint.sh — gateway token stays outside durable config", () => {
+describe("gateway-boot — gateway token stays outside durable config", () => {
   it("does not patch OPENCLAW_GATEWAY_TOKEN into openclaw.json", () => {
-    const entrypoint = fs.readFileSync(ENTRYPOINT, "utf8");
-    expect(entrypoint).not.toMatch(/setdefault\("gateway"[\s\S]*\["token"\]/);
-    expect(entrypoint).not.toMatch(/gateway\.auth\.token re-synced/);
+    const allSources = readAllBootSources();
+    expect(allSources).not.toMatch(/setdefault\("gateway"[\s\S]*\["token"\]/);
+    expect(allSources).not.toMatch(/gateway\.auth\.token re-synced/);
   });
 });
 
-describe("gateway/entrypoint.sh — no per-user sourced secret seam", () => {
+describe("gateway-boot — no per-user sourced secret seam", () => {
   it("does not source the retired operator.env file", () => {
-    const entrypoint = fs.readFileSync(ENTRYPOINT, "utf8");
-    expect(entrypoint).not.toMatch(/operator\.env/);
+    const allSources = readAllBootSources();
+    expect(allSources).not.toMatch(/operator\.env/);
   });
 });

@@ -106,6 +106,46 @@ describe("product event emitter", () => {
     expect(notifHeaders["x-octogee-event-id"]).toBe("sec-42");
   });
 
+  it("emits chat.post.created without secrets or authorization headers", async () => {
+    const fetchMock = vi.fn<typeof fetch>().mockResolvedValue(new Response("{}", { status: 202 }));
+    const emitter = createProductEventEmitter({
+      webhookUrl: "http://product-api.internal:3002",
+      signingKey: SIGNING_KEY,
+      fetchImpl: fetchMock,
+      nowSeconds: () => 1_750_000_300,
+      generateEventId: () => "evt-post-1",
+    });
+
+    emitter.emitChatPostCreated({
+      postId: "post-1",
+      channelId: "ch-1",
+      userId: "mm-u1",
+      message: "hello world",
+      type: "",
+      rootId: "root-0",
+    });
+
+    await vi.waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+    const [url, init] = fetchMock.mock.calls[0]!;
+    expect(url).toBe("http://product-api.internal:3002/internal/events/chat.post.created");
+    const headers = init?.headers as Record<string, string>;
+    expect(headers.authorization).toBeUndefined();
+    expect(verifySignature(headers, SIGNING_KEY)).toEqual({
+      boundTenant: { kind: "platform", actor: "octogee-api" },
+      method: "POST",
+      path: "/internal/events/chat.post.created",
+      iat: 1_750_000_300,
+    });
+    expect(JSON.parse(String(init?.body))).toEqual({
+      postId: "post-1",
+      channelId: "ch-1",
+      userId: "mm-u1",
+      message: "hello world",
+      type: "",
+      rootId: "root-0",
+    });
+  });
+
   it("logs non-2xx responses and transport failures without rejecting or throwing", async () => {
     const logError = vi.fn();
     const fetchMock = vi

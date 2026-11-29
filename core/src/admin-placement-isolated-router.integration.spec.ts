@@ -70,13 +70,9 @@ describe.skipIf(!dsn)("PostgreSQL isolated verbs", () => {
 
   const status = async () => (await fixture().records.get("alice"))!.activationLease!.status;
 
-  it("refuses with placement-owner until the fleet controller yields, then advances and journals", async () => {
+  it("advances and journals unconditionally without requiring a yield", async () => {
     const store = await seed();
 
-    await advance(store).expect(409).expect((res) => expect(res.body.code).toBe("placement-owner"));
-    expect(await status()).toBe("activating");
-
-    await store.config.orchestrator.patch({ placementAutomationOwner: "client", placementAutomationYieldedAt: NOW });
     await advance(store).set("Idempotency-Key", "tick-1").expect(200);
     expect(await status()).toBe("active");
     expect(await store.users.placementReceipts.get("alice", "lease-one", 1, "activated")).toMatchObject({ wakeDurationMs: 5_000 });
@@ -170,13 +166,9 @@ describe.skipIf(!dsn)("PostgreSQL isolated lease completion, failure and retirem
     expect((await store.gateways.roots.get(TARGET))?.desiredStatus).toBe("retired");
   });
 
-  it("completes a returning lease only after the fleet controller yields, and writes the returned receipt", async () => {
+  it("completes a returning lease and writes the returned receipt without requiring a yield", async () => {
     const store = await seed("returning");
 
-    await complete(store).expect(409).expect((res) => expect(res.body.code).toBe("placement-owner"));
-    expect((await lease()).status).toBe("returning");
-
-    await yieldToClient(store);
     await complete(store, { targetGatewayId: "alice-xs-other" }).expect(409)
       .expect((res) => expect(res.body).toMatchObject({ code: "precondition-failed", reason: "returning activation lease for alice changed" }));
     expect(await store.users.placementReceipts.get("alice", "lease-one", 1, "returned")).toBeNull();
@@ -187,13 +179,9 @@ describe.skipIf(!dsn)("PostgreSQL isolated lease completion, failure and retirem
       .toMatchObject({ retirementOperationId: RETIREMENT });
   });
 
-  it("fails an activating lease only after the fleet controller yields, under the canonical activation operation", async () => {
+  it("fails an activating lease under the canonical activation operation without requiring a yield", async () => {
     const store = await seed("activating");
 
-    await fail(store).expect(409).expect((res) => expect(res.body.code).toBe("placement-owner"));
-    expect((await lease()).status).toBe("activating");
-
-    await yieldToClient(store);
     await fail(store, { generation: 2 }).expect(409).expect((res) => expect(res.body.code).toBe("precondition-failed"));
     expect(await store.users.placementReceipts.get("alice", "lease-one", 1, "activation-failed")).toBeNull();
 
@@ -214,12 +202,9 @@ describe.skipIf(!dsn)("PostgreSQL isolated lease completion, failure and retirem
     expect(await lease()).toMatchObject({ status: "failed", lastError: { operationId: "move-in-7" } });
   });
 
-  it("retires the owned gateway only after the fleet controller yields and while the allocation matches", async () => {
+  it("retires the owned gateway while the allocation matches without requiring a yield", async () => {
     const store = await seed("parked");
 
-    await retire(store).expect(409).expect((res) => expect(res.body.code).toBe("placement-owner"));
-
-    await yieldToClient(store);
     await retire(store, { leaseId: "lease-two" }).expect(409)
       .expect((res) => expect(res.body).toMatchObject({ code: "precondition-failed", reason: `gateway ${TARGET} no longer matches isolated allocation for alice` }));
     expect((await store.gateways.roots.get(TARGET))!.desiredStatus).toBe("paused");

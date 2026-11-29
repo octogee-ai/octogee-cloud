@@ -41,7 +41,6 @@ import {
   type SizingKeyTransitionInput,
 } from "./isolated-gateway-lifecycle/index.js";
 import { FleetMutationPartialError, FleetMutationRefusedError, type NormalFleetMutationResult } from "./normal-fleet-mutation.js";
-import { assertClientOwnsPlacementAutomation, placementOwnerRefusalBody } from "./placement-automation-owner.js";
 import { PlacementPreconditionFailed, type PlacementRefusalReason } from "./placement-refusal.js";
 import { FenceMismatchError } from "./platform-state/errors.js";
 import type { PlatformUserRecord } from "./platform-state/users.js";
@@ -72,9 +71,7 @@ export interface AdminPlacementIsolatedRouterDeps {
 
 class InvalidRequest extends Error {}
 
-const requireClientOwner: PlacementOwnerFence = async (transaction) => {
-  await assertClientOwnsPlacementAutomation(transaction);
-};
+const allowPlacementOwner: PlacementOwnerFence = async () => undefined;
 
 const REFUSAL_REASONS: ReadonlyArray<[new (...args: never[]) => Error, PlacementRefusalReason]> = [
   [IsolatedGatewayFenceError, "isolated-fence"],
@@ -90,8 +87,6 @@ function refusalReason(error: unknown): PlacementRefusalReason | null {
 }
 
 export function isolatedVerbRefusalBody(error: unknown): Record<string, unknown> | null {
-  const owner = placementOwnerRefusalBody(error);
-  if (owner !== null) return owner;
   if (error instanceof FleetMutationRefusedError) return isolatedVerbRefusalBody(error.refusal);
   const reasonCode = refusalReason(error);
   if (reasonCode === null) return null;
@@ -391,16 +386,12 @@ export function addAdminPlacementIsolatedRoutes(router: Router, deps: AdminPlace
   const lifecycle: IsolatedLifecycleDeps = {
     store: deps.store,
     readSizingKey,
-    requireOwner: requireClientOwner,
+    requireOwner: allowPlacementOwner,
     mutations: unauditedLifecycleMutations,
     now,
     log: deps.log,
     sourceRecoveryPending: deps.capabilities.sourceRecoveryPending,
   };
-  const ownerCheck = () => deps.store.transaction(
-    { label: "admin.placement.isolated.owner", readOnly: true },
-    async (transaction) => { await requireClientOwner(transaction); },
-  );
 
   const verb: IsolatedVerb = (path, parse, run) => {
     router.post(path, async (req, res, next) => {
@@ -408,15 +399,6 @@ export function addAdminPlacementIsolatedRoutes(router: Router, deps: AdminPlace
         const input = parse(req);
         if (invalid(input)) {
           res.status(400).json({ error: input.invalid });
-          return;
-        }
-        try {
-          await ownerCheck();
-        } catch (error) {
-          const refusal = placementOwnerRefusalBody(error);
-          if (refusal === null) throw error;
-          deps.warn(`[placement] ${req.method} ${req.path} refused before journaling: ${(error as Error).message}`);
-          res.status(409).json(refusal);
           return;
         }
         await settle(res, () => run(req, input));

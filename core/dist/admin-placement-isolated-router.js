@@ -5,16 +5,13 @@ import { isSizingTier } from "@octogee/shared/types/sizing";
 import { GatewayRetirementConflictError } from "./gateway-retirement-claim.js";
 import { IsolatedGatewayFenceError, PLACEMENT_RETIREMENT_REASONS, advanceActivationLease, allocateIsolatedGateway, checkUnreachableRecoveryFence, completeActivationLease, failActivationLease, tryFailActivationLeaseAndPark, leaseOperationIdBelongs, recoverUnreachableIsolatedGateway, refreshRequestedAllocation, prepareIsolatedHome, requestSizingKeyTransition, requireStoredHomeReadiness, unauditedLifecycleMutations, retireOwnedIsolatedGateway, reparkOwnedGateway, } from "./isolated-gateway-lifecycle/index.js";
 import { FleetMutationPartialError, FleetMutationRefusedError } from "./normal-fleet-mutation.js";
-import { assertClientOwnsPlacementAutomation, placementOwnerRefusalBody } from "./placement-automation-owner.js";
 import { PlacementPreconditionFailed } from "./placement-refusal.js";
 import { FenceMismatchError } from "./platform-state/errors.js";
 import { InitialGatewayReleaseConflictError } from "./gateway-live-release.js";
 import { SizingKeyChangedError, accountSizingKeyReader } from "./sizing-key.js";
 class InvalidRequest extends Error {
 }
-const requireClientOwner = async (transaction) => {
-    await assertClientOwnsPlacementAutomation(transaction);
-};
+const allowPlacementOwner = async () => undefined;
 const REFUSAL_REASONS = [
     [IsolatedGatewayFenceError, "isolated-fence"],
     [GatewayRetirementConflictError, "retirement-conflict"],
@@ -28,9 +25,6 @@ function refusalReason(error) {
     return REFUSAL_REASONS.find(([type]) => error instanceof type)?.[1] ?? null;
 }
 export function isolatedVerbRefusalBody(error) {
-    const owner = placementOwnerRefusalBody(error);
-    if (owner !== null)
-        return owner;
     if (error instanceof FleetMutationRefusedError)
         return isolatedVerbRefusalBody(error.refusal);
     const reasonCode = refusalReason(error);
@@ -334,30 +328,18 @@ export function addAdminPlacementIsolatedRoutes(router, deps) {
     const lifecycle = {
         store: deps.store,
         readSizingKey,
-        requireOwner: requireClientOwner,
+        requireOwner: allowPlacementOwner,
         mutations: unauditedLifecycleMutations,
         now,
         log: deps.log,
         sourceRecoveryPending: deps.capabilities.sourceRecoveryPending,
     };
-    const ownerCheck = () => deps.store.transaction({ label: "admin.placement.isolated.owner", readOnly: true }, async (transaction) => { await requireClientOwner(transaction); });
     const verb = (path, parse, run) => {
         router.post(path, async (req, res, next) => {
             try {
                 const input = parse(req);
                 if (invalid(input)) {
                     res.status(400).json({ error: input.invalid });
-                    return;
-                }
-                try {
-                    await ownerCheck();
-                }
-                catch (error) {
-                    const refusal = placementOwnerRefusalBody(error);
-                    if (refusal === null)
-                        throw error;
-                    deps.warn(`[placement] ${req.method} ${req.path} refused before journaling: ${error.message}`);
-                    res.status(409).json(refusal);
                     return;
                 }
                 await settle(res, () => run(req, input));

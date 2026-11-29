@@ -46,7 +46,11 @@ export type PlatformAggregate =
   | "anonymous-operational-archive"
   | "agent-import"
   | "agent-import-pointer"
-  | "model-broker-usage";
+  | "model-broker-usage"
+  | "chat-artifact-job"
+  | "workspace-storage-accounting"
+  | "project-agent-delivery-intent"
+  | "project-agent-handoff";
 
 export type PlatformStateBackend = "firestore" | "postgresql";
 

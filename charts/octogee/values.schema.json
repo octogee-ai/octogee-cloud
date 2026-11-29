@@ -31,6 +31,17 @@
         "securityPolicyName": {
           "type": "string",
           "description": "Cloud Armor backend security policy, by name, applied to every preview request."
+        },
+        "backendServiceName": {
+          "type": "string",
+          "pattern": "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$",
+          "description": "Backend app selector / service name for preview traffic (default octogee-api)."
+        },
+        "backendServicePort": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "description": "Backend serving port for preview traffic (default 3001)."
         }
       },
       "if": {

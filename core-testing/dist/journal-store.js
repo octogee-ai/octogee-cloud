@@ -1,3 +1,4 @@
+import { createHash, randomUUID } from "node:crypto";
 import { assertGitKeysReleasedFor } from "@octogee/core/gateway-root-deletion";
 import { isDeepStrictEqual } from "node:util";
 import { isGatewayDesiredDoc, isGatewayRuntimeDoc, isReleasePayload, parsePlatformReleaseRecord, PLATFORM_RELEASE_RECORD_DOC_PATH, upgradeReleasePayloadSchema, } from "@octogee/shared/types/gateway-releases";
@@ -7,7 +8,7 @@ import { MODEL_BROKER_GATEWAY_POINTERS_COLLECTION, MODEL_BROKER_TOKENS_COLLECTIO
 import { requireSizingProfile } from "@octogee/shared/types/sizing-profile";
 import { placementReceiptDocId } from "@octogee/shared/types/placement-receipts";
 import { SCHEDULE_TRANSFERS_SUBCOLLECTION } from "@octogee/shared/types/fleet-controller";
-import { AlreadyExistsError, DuplicateRecordError, FenceMismatchError, MalformedRecordError, MissingRecordError, UnsupportedOperationError, } from "@octogee/core/platform-state";
+import { AlreadyExistsError, DeliveryIntentReplacedError, DuplicateRecordError, FenceMismatchError, MalformedRecordError, MissingRecordError, UnsupportedOperationError, WorkspaceStorageQuotaError, } from "@octogee/core/platform-state";
 import { ACTIVATED_AGENTS_PATH, ADMITTED_STEP, agentStoreFromData, agentStoreKeyOf, USER_ACTIVATION_LEASE_PATH, USER_FENCE_PATHS, SLUG_PATH, USER_MIRROR_PATHS, userPatchPaths, userRecordFromData, userRoleFromData, } from "@octogee/core/platform-state/documents/users";
 import { parseOrchestratorConfig, parsePlatformConfigValue, platformConfigEntryFromData } from "@octogee/core/platform-state/documents/config";
 import { SCALER_KEY, parseSharedPoolScalerState } from "@octogee/core/platform-state/documents/controller-state";
@@ -1178,6 +1179,11 @@ function workspaceRepositories(documents, write, transactional) {
                 "commercialLifecycle.status": input.commercialLifecycleStatus,
                 repoSource: input.repoSource,
                 agent: input.agent,
+                canvasFile: input.canvasFile,
+                recipe: input.recipe,
+                previewSettings: input.previewSettings,
+                memberCount: input.memberCount,
+                pendingDeletion: input.pendingDeletion,
                 updatedAt: input.updatedAt,
             }),
             delete: async (workspaceSlug, projectSlug) => {
@@ -1229,6 +1235,7 @@ function workspaceRepositories(documents, write, transactional) {
                 id: input.channelId,
                 kind: input.kind,
                 "mattermost.channelId": input.mattermostChannelId,
+                purpose: input.purpose,
                 archivedAt: input.archivedAt,
                 createdBy: input.createdBy,
                 createdAt: input.createdAt,
@@ -1403,6 +1410,14 @@ function accessRepositories(documents, write) {
             },
             delete: async (sessionHash) => {
                 write(() => documents.delete(controlSessionPath(sessionHash)));
+            },
+            deleteByAttachmentId: async (attachmentId) => {
+                const matching = documents.children("openclawControlSessions")
+                    .filter(([, row]) => row.mobileEnrollmentId === attachmentId);
+                write(() => {
+                    for (const [sessionHash] of matching)
+                        documents.delete(controlSessionPath(sessionHash));
+                });
             },
         }),
         modelBrokerTokens: partialRepository("access.modelBrokerTokens", {
@@ -1847,7 +1862,226 @@ function migrationTasksRepository(documents, write) {
         },
     });
 }
-function fixtureRepositories(rows, write, transactional, documents) {
+function stripUndefined(value) {
+    if (Array.isArray(value))
+        return value.map(stripUndefined);
+    if (!value || typeof value !== "object")
+        return value;
+    return Object.fromEntries(Object.entries(value)
+        .filter(([, entry]) => entry !== undefined)
+        .map(([key, entry]) => [key, stripUndefined(entry)]));
+}
+function chatArtifactJobsRepository(documents, write) {
+    const path = (artifactId) => `chatArtifactJobs/${artifactId}`;
+    const cloneJob = (row) => structuredClone(row);
+    const encodeJob = (job) => stripUndefined(structuredClone(job));
+    return {
+        createIfAbsent: async (job) => {
+            const existing = documents.get(path(job.artifactId));
+            if (existing !== undefined)
+                return cloneJob(existing);
+            const stored = encodeJob(job);
+            write(() => documents.set(path(job.artifactId), stored));
+            return cloneJob(stored);
+        },
+        get: async (artifactId) => {
+            const row = documents.get(path(artifactId));
+            return row === undefined ? null : cloneJob(row);
+        },
+        findClaimable: async (now, limit) => {
+            if (limit <= 0)
+                return [];
+            return documents.children("chatArtifactJobs")
+                .map(([, row]) => cloneJob(row))
+                .filter((job) => job.status === "queued" ||
+                (job.status === "processing" && typeof job.lease?.expiresAt === "string" && job.lease.expiresAt <= now))
+                .sort((left, right) => left.createdAt.localeCompare(right.createdAt) || left.artifactId.localeCompare(right.artifactId))
+                .slice(0, limit)
+                .map((job) => job.artifactId);
+        },
+        transact: async (artifactId, update) => {
+            const existing = documents.get(path(artifactId));
+            const next = update(existing === undefined ? null : cloneJob(existing));
+            const stored = encodeJob({ ...next, artifactId });
+            write(() => documents.set(path(artifactId), stored));
+            return cloneJob(stored);
+        },
+    };
+}
+function finiteBytes(value) {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+function storageAccountingRepository(documents, write) {
+    const quotaPath = (slug) => `workspaces/${slug}/storageAccounting/quota`;
+    const entryPath = (slug, filePath) => `workspaces/${slug}/storageAccountingEntries/${createHash("sha256").update(filePath).digest("hex")}`;
+    return {
+        reserve: async (input) => {
+            const id = randomUUID();
+            const quotaRow = documents.get(quotaPath(input.slug));
+            const entryRow = documents.get(entryPath(input.slug, input.path));
+            const quotaBytes = finiteBytes(quotaRow?.usedBytes) ?? input.manifestBytes;
+            if (entryRow?.pending === true) {
+                throw new Error(`workspace storage path ${input.path} already has a pending write`);
+            }
+            const previousSize = finiteBytes(entryRow?.size) ?? input.manifestPathBytes;
+            const projectedBytes = quotaBytes - previousSize + input.newSize;
+            if (projectedBytes > input.limitBytes) {
+                throw new WorkspaceStorageQuotaError(input.limitBytes, projectedBytes);
+            }
+            const nextUsedBytes = Math.max(0, projectedBytes);
+            write(() => {
+                documents.set(quotaPath(input.slug), {
+                    schemaVersion: 1,
+                    usedBytes: nextUsedBytes,
+                    limitBytes: input.limitBytes,
+                });
+                documents.set(entryPath(input.slug, input.path), {
+                    schemaVersion: 1,
+                    path: input.path,
+                    size: input.newSize,
+                    pending: true,
+                    reservationId: id,
+                });
+            });
+            return {
+                slug: input.slug,
+                path: input.path,
+                id,
+                previousSize,
+                newSize: input.newSize,
+            };
+        },
+        finalize: async (reservation) => {
+            const target = entryPath(reservation.slug, reservation.path);
+            const entryRow = documents.get(target);
+            if (entryRow?.reservationId !== reservation.id) {
+                throw new Error("workspace storage reservation was lost before commit");
+            }
+            write(() => {
+                documents.set(target, {
+                    schemaVersion: 1,
+                    path: reservation.path,
+                    size: reservation.newSize,
+                    pending: false,
+                });
+            });
+        },
+        rollback: async (reservation) => {
+            const qPath = quotaPath(reservation.slug);
+            const ePath = entryPath(reservation.slug, reservation.path);
+            const entryRow = documents.get(ePath);
+            if (entryRow?.reservationId !== reservation.id)
+                return;
+            const quotaRow = documents.get(qPath);
+            const usedBytes = finiteBytes(quotaRow?.usedBytes);
+            if (usedBytes === null)
+                throw new Error("workspace storage quota state is invalid");
+            const restoredBytes = Math.max(0, usedBytes - reservation.newSize + reservation.previousSize);
+            write(() => {
+                documents.set(qPath, { ...quotaRow, usedBytes: restoredBytes });
+                if (reservation.previousSize === 0) {
+                    documents.delete(ePath);
+                }
+                else {
+                    documents.set(ePath, {
+                        schemaVersion: 1,
+                        path: reservation.path,
+                        size: reservation.previousSize,
+                        pending: false,
+                    });
+                }
+            });
+        },
+        release: async (input) => {
+            const qPath = quotaPath(input.slug);
+            const ePath = entryPath(input.slug, input.path);
+            const quotaRow = documents.get(qPath);
+            if (quotaRow === undefined)
+                return;
+            const usedBytes = finiteBytes(quotaRow.usedBytes);
+            if (usedBytes === null)
+                throw new Error("workspace storage quota state is invalid");
+            const entryRow = documents.get(ePath);
+            const removedBytes = finiteBytes(entryRow?.size) ?? input.removedBytes;
+            write(() => {
+                documents.set(qPath, { ...quotaRow, usedBytes: Math.max(0, usedBytes - removedBytes) });
+                documents.delete(ePath);
+            });
+        },
+    };
+}
+function projectAgentDeliveryIntentsRepository(documents, write, intentVersions) {
+    const agentState = (target) => `workspaces/${target.workspaceId}/projects/${target.projectSlug}/agentState`;
+    const intentPath = (target, kind) => `${agentState(target)}/${kind}Delivery`;
+    const handoffPath = (target) => `${agentState(target)}/handoff`;
+    const decodeIntent = (row) => ({
+        startedAt: row.startedAt,
+        postAttempted: row.postAttempted === true,
+        recoveryBefore: typeof row.recoveryBefore === "string" ? row.recoveryBefore : undefined,
+    });
+    return {
+        recordsIntents: true,
+        openIntent: async (target, kind, initial) => {
+            const path = intentPath(target, kind);
+            let row = documents.get(path);
+            let created = false;
+            if (row === undefined) {
+                const next = { startedAt: initial.startedAt, postAttempted: false };
+                write(() => {
+                    documents.set(path, next);
+                    intentVersions.set(path, (intentVersions.get(path) ?? 0) + 1);
+                });
+                row = next;
+                created = true;
+            }
+            let expectedSnapshot = structuredClone(row);
+            let expectedVersion = intentVersions.get(path) ?? 0;
+            return {
+                ...decodeIntent(row),
+                created,
+                update: async (patch) => {
+                    const current = documents.get(path);
+                    const currentVersion = intentVersions.get(path) ?? 0;
+                    if (current === undefined || currentVersion !== expectedVersion || !isDeepStrictEqual(current, expectedSnapshot)) {
+                        throw new DeliveryIntentReplacedError();
+                    }
+                    const next = structuredClone(current);
+                    if (patch.startedAt !== undefined)
+                        next.startedAt = patch.startedAt;
+                    if (patch.postAttempted !== undefined)
+                        next.postAttempted = patch.postAttempted;
+                    if (patch.recoveryBefore === null)
+                        delete next.recoveryBefore;
+                    else if (patch.recoveryBefore !== undefined)
+                        next.recoveryBefore = patch.recoveryBefore;
+                    const nextVersion = currentVersion + 1;
+                    write(() => {
+                        documents.set(path, next);
+                        intentVersions.set(path, nextVersion);
+                    });
+                    expectedSnapshot = structuredClone(next);
+                    expectedVersion = nextVersion;
+                },
+            };
+        },
+        readIntent: async (target, kind) => {
+            const row = documents.get(intentPath(target, kind));
+            return row === undefined ? null : decodeIntent(row);
+        },
+        readHandoff: async (target) => {
+            const row = documents.get(handoffPath(target));
+            return row === undefined ? null : structuredClone(row);
+        },
+        writeHandoff: async (target, handoff) => {
+            const path = handoffPath(target);
+            const current = documents.get(path);
+            if (typeof current?.generation === "number" && current.generation > handoff.generation)
+                return;
+            write(() => documents.set(path, structuredClone(handoff)));
+        },
+    };
+}
+function fixtureRepositories(rows, write, transactional, documents, intentVersions = new Map()) {
     const journal = journalRepositories(rows, write, documents);
     if (documents === undefined)
         return { journal };
@@ -1861,6 +2095,9 @@ function fixtureRepositories(rows, write, transactional, documents) {
         fleetRegistry: fleetRegistryRepository(documents, write),
         controllerState: controllerStateRepositories(documents, write),
         migrationTasks: migrationTasksRepository(documents, write),
+        chatArtifacts: chatArtifactJobsRepository(documents, write),
+        storageAccounting: storageAccountingRepository(documents, write),
+        projectAgentDeliveryIntents: projectAgentDeliveryIntentsRepository(documents, write, intentVersions),
         config: partialRepository("config", {
             orchestrator: orchestratorConfigRepository(documents, write),
             platform: platformConfigRepository(documents, write),
@@ -1905,12 +2142,13 @@ export function createDocumentFixtureStore(records, options = {}) {
 }
 export function createJournalFixtureStore(rows, options = {}) {
     let committed = Promise.resolve();
+    const intentVersions = new Map();
     const run = async (transactionOptions, body) => {
         if (options.transactionFailure !== undefined)
             throw options.transactionFailure;
         options.beforeTransaction?.(transactionOptions.label);
         const writes = [];
-        const transaction = onlyImplemented(fixtureRepositories(rows, (apply) => writes.push(apply), true, options.documents), {
+        const transaction = onlyImplemented(fixtureRepositories(rows, (apply) => writes.push(apply), true, options.documents, intentVersions), {
             label: transactionOptions.label,
             readOnly: transactionOptions.readOnly === true,
             attempt: 1,
@@ -1920,7 +2158,7 @@ export function createJournalFixtureStore(rows, options = {}) {
             apply();
         return result;
     };
-    return onlyImplemented(fixtureRepositories(rows, (apply) => apply(), false, options.documents), {
+    return onlyImplemented(fixtureRepositories(rows, (apply) => apply(), false, options.documents, intentVersions), {
         transaction(transactionOptions, body) {
             if (options.serializeTransactions !== true)
                 return run(transactionOptions, body);

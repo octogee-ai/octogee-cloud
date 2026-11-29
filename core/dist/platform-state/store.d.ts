@@ -1,6 +1,7 @@
 import type { OperationStatus } from "@octogee/shared/types/glm";
 import type { UserRepositories, PlatformUserRecord } from "./users.js";
 import type { ChannelIdentitiesRepository } from "./channel-identities.js";
+import type { ChatArtifactJobsRepository } from "./chat-artifacts.js";
 import type { ConfigRepositories, ConfigRecord } from "./config.js";
 import type { ControllerStateRepositories } from "./controller-state.js";
 import type { PlatformStateError } from "./errors.js";
@@ -9,7 +10,9 @@ import type { GatewayAssignment, GatewayRepositories, GatewayRoot } from "./gate
 import type { JobRepositories } from "./jobs.js";
 import type { MigrationTransferTask, MigrationTransferTaskStatus, MigrationTasksRepository } from "./migration-tasks.js";
 import type { JournalRepositories, OperationRecord } from "./operations.js";
+import type { ProjectAgentDeliveryIntentsRepository } from "./project-agent-delivery-intents.js";
 import type { AccessRepositories, SecretsRepository } from "./secrets.js";
+import type { WorkspaceStorageAccounting } from "./storage-accounting.js";
 import type { UserAgentIdentity, WorkspaceChannel, WorkspaceMember, WorkspaceProject, WorkspaceProjectMember, WorkspaceRecord, WorkspaceRepositories } from "./workspaces.js";
 export interface ServerNow {
     readonly serverNow: true;
@@ -51,6 +54,9 @@ export interface PlatformStateRepositories {
     readonly channelIdentities: ChannelIdentitiesRepository;
     readonly access: AccessRepositories;
     readonly jobs: JobRepositories;
+    readonly chatArtifacts: ChatArtifactJobsRepository;
+    readonly storageAccounting: WorkspaceStorageAccounting;
+    readonly projectAgentDeliveryIntents: ProjectAgentDeliveryIntentsRepository;
 }
 export interface TransactionOptions {
     readonly label: string;

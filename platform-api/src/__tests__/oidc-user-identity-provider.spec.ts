@@ -1,0 +1,153 @@
+import { generateKeyPairSync, sign } from "node:crypto";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
+import { createJwksOidcIdentityProvider } from "@octogee/core/identity-provider";
+import {
+  agentChannelPurpose,
+  defaultAgentChannelPurpose,
+  installAgentChannelPurpose,
+} from "@octogee/core/mattermost/agent-channel-purpose";
+import { isUserCredentialRejected } from "@octogee/core/user-identity-provider";
+import {
+  configureAgentChannelPurposeFromEnv,
+  createOidcUserIdentityProvider,
+  looksLikeJwt,
+  userIdentityProviderFromEnv,
+} from "../lib/oidc-user-identity-provider.js";
+
+function makeSignedRs256Jwt(payload: Record<string, unknown>, kid = "key-1") {
+  const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const jwk = { ...publicKey.export({ format: "jwk" }), kid, use: "sig", alg: "RS256" };
+  const headerB64 = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT", kid })).toString("base64url");
+  const payloadB64 = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const sigB64 = sign("sha256", Buffer.from(signingInput, "utf8"), privateKey).toString("base64url");
+  return { token: `${signingInput}.${sigB64}`, jwk };
+}
+
+describe("OIDC user identity provider and stock boot config", () => {
+  afterEach(() => {
+    installAgentChannelPurpose(defaultAgentChannelPurpose);
+  });
+
+  it("detects JWT format accurately", () => {
+    expect(looksLikeJwt("aaa.bbb.ccc")).toBe(true);
+    expect(looksLikeJwt("plain-mattermost-session-token")).toBe(false);
+    expect(looksLikeJwt("only.two")).toBe(false);
+    expect(looksLikeJwt("has space.bbb.ccc")).toBe(false);
+  });
+
+  it("verifies valid OIDC JWTs, extracts auth_time, and falls back to Mattermost for opaque tokens", async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const { token, jwk } = makeSignedRs256Jwt({
+      iss: "https://issuer.example.test/proj-1",
+      aud: "proj-1",
+      sub: "uid-oidc-1",
+      auth_time: nowSec - 15,
+      exp: nowSec + 300,
+    });
+    const jwksFetch = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(JSON.stringify({ keys: [jwk] }), { status: 200 }),
+    );
+    const oidcProvider = createJwksOidcIdentityProvider({
+      issuer: "https://issuer.example.test/proj-1",
+      audience: "proj-1",
+      jwksUri: "https://issuer.example.test/jwks.json",
+      fetchImpl: jwksFetch,
+    });
+    const fallbackVerifyBearer = vi.fn(async (raw: string) => ({ uid: `mm:${raw}`, authTime: null }));
+    const store = createDocumentFixtureStore({
+      "users/uid-oidc-1": {
+        username: "ada",
+        workspaceId: "ada",
+        provisioning: { openclaw: { slug: "ada", gatewayId: "shared-0" } },
+      },
+    });
+    const provider = createOidcUserIdentityProvider({
+      oidcProvider,
+      fallbackVerifyBearer,
+      store,
+    });
+
+    await expect(provider.verifyBearer(token)).resolves.toEqual({
+      uid: "uid-oidc-1",
+      authTime: nowSec - 15,
+    });
+    expect(fallbackVerifyBearer).not.toHaveBeenCalled();
+
+    await expect(provider.verifyBearer("opaque-mm-session-token")).resolves.toEqual({
+      uid: "mm:opaque-mm-session-token",
+      authTime: null,
+    });
+    expect(fallbackVerifyBearer).toHaveBeenCalledWith("opaque-mm-session-token");
+
+    const loaded = await provider.loadUser("uid-oidc-1");
+    expect(loaded).toMatchObject({ workspaceId: "ada" });
+  });
+
+  it("wraps invalid JWT failures as UserCredentialRejected and propagates JWKS availability failures", async () => {
+    const store = createDocumentFixtureStore({});
+    const fallbackVerifyBearer = vi.fn(async () => ({ uid: "mm-user", authTime: null }));
+
+    const rejectingProvider = createOidcUserIdentityProvider({
+      oidcProvider: {
+        issuers: ["https://issuer.example.test"],
+        verifyBearer: async () => {
+          throw new Error("the OIDC token has expired");
+        },
+      },
+      fallbackVerifyBearer,
+      store,
+    });
+
+    await expect(rejectingProvider.verifyBearer("aaa.bbb.ccc")).rejects.toSatisfy(
+      (err: unknown) => isUserCredentialRejected(err),
+    );
+
+    const unavailableProvider = createOidcUserIdentityProvider({
+      oidcProvider: {
+        issuers: ["https://issuer.example.test"],
+        verifyBearer: async () => {
+          throw new Error("failed to fetch JWKS (503)");
+        },
+      },
+      fallbackVerifyBearer,
+      store,
+    });
+
+    await expect(unavailableProvider.verifyBearer("aaa.bbb.ccc")).rejects.toSatisfy(
+      (err: unknown) => err instanceof Error && !isUserCredentialRejected(err),
+    );
+  });
+
+  it("validates partial USER_OIDC_* env vars and installs fallback when unset", () => {
+    const store = createDocumentFixtureStore({});
+    expect(() =>
+      userIdentityProviderFromEnv({ USER_OIDC_ISSUER: "https://issuer.example.test" }, store),
+    ).toThrow(/USER_OIDC_ISSUER, USER_OIDC_AUDIENCE, and USER_OIDC_JWKS_URI/);
+
+    const fallbackOnly = userIdentityProviderFromEnv({ MM_INTERNAL_URL: "http://mm.test" }, store);
+    expect(fallbackOnly).toBeDefined();
+
+    const withOidc = userIdentityProviderFromEnv(
+      {
+        MM_INTERNAL_URL: "http://mm.test",
+        USER_OIDC_ISSUER: "https://issuer.example.test",
+        USER_OIDC_AUDIENCE: "proj-1",
+        USER_OIDC_JWKS_URI: "https://issuer.example.test/jwks.json",
+      },
+      store,
+    );
+    expect(withOidc).toBeDefined();
+  });
+
+  it("configures agent channel purpose template from AGENT_CHANNEL_PURPOSE_TEMPLATE", () => {
+    expect(configureAgentChannelPurposeFromEnv({})).toBe(false);
+    expect(
+      configureAgentChannelPurposeFromEnv({
+        AGENT_CHANNEL_PURPOSE_TEMPLATE: "Direct conversation with ${ownerLabel}'s assistant",
+      }),
+    ).toBe(true);
+    expect(agentChannelPurpose("Ada")).toBe("Direct conversation with Ada's assistant");
+  });
+});

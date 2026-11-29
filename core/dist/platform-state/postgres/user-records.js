@@ -59,11 +59,15 @@ const COLUMNS = {
     homeErasure: column("homeErasure", "jsonb"),
     homeCapacity: column("homeCapacity", "jsonb"),
     projectStorageNativeBoot: column("projectStorageNativeBoot", "jsonb"),
+    displayName: column("displayName", "text"),
+    avatarObjectPath: column("avatarObjectPath", "text"),
 };
 const TOP_LEVEL_COLUMNS = {
     slug: COLUMNS.slug,
     workspaceId: COLUMNS.workspaceId,
     role: COLUMNS.role,
+    displayName: COLUMNS.displayName,
+    avatarObjectPath: COLUMNS.avatarObjectPath,
     scheduleCheckpoint: COLUMNS.scheduleCheckpoint,
     workspaceCheckpoint: COLUMNS.workspaceCheckpoint,
 };
@@ -289,6 +293,8 @@ export function decodeUserRow(row) {
         activationLease: fields.lease(),
         fences: decodeFences(fields),
         home: decodeHome(fields),
+        ...present({ displayName: fields.optional("display_name") }),
+        ...present({ avatarObjectPath: fields.optional("avatar_object_path") }),
         ...present({ scheduleCheckpoint: fields.map("schedule_checkpoint") }),
         ...present({ workspaceCheckpoint: fields.map("workspace_checkpoint") }),
         revision: revisionOf(row),

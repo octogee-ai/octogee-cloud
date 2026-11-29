@@ -81,6 +81,8 @@ previewGateway:
   certificateMapName: ""
   staticIpName: ""
   securityPolicyName: ""
+  backendServiceName: "octogee-api"
+  backendServicePort: 3001
 
 # ── cloud-sql-proxy ─────────────────────────────────────────────────────────
 cloud-sql-proxy:

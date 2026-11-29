@@ -117,26 +117,24 @@ const advance = (body: Data = advanceBody, query = "") =>
 
 beforeEach(() => seed({ [`users/${OWNER}`]: user(TARGET, lease()) }));
 
-describe("isolated verbs: owner fence", () => {
+describe("isolated verbs: unconditional placement access", () => {
   it.each([
     ["no owner recorded", null],
     ["the fleet controller", { placementAutomationOwner: "fleet-controller", placementAutomationYieldedAt: null }],
     ["the client before the yield", { placementAutomationOwner: "client", placementAutomationYieldedAt: null }],
-  ])("answers placement-owner and changes nothing while placement automation belongs to %s", async (_name, owner) => {
+  ])("allows isolated verbs without placement-owner refusal when placement automation is %s", async (_name, owner) => {
     seed({ [`users/${OWNER}`]: user(TARGET, lease()) }, owner);
 
-    const res = await advance().expect(409);
+    const res = await advance().expect(200);
 
-    expect(res.body).toMatchObject({ code: "placement-owner" });
-    expect(storedLease().status).toBe("activating");
-    expect(receipts()).toEqual([]);
-    expect(audits()).toEqual([]);
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining(`POST /users/${OWNER}/activation-lease/advance refused before journaling`));
+    expect(res.body).toEqual({ uid: OWNER, leaseId: "lease-one", generation: 1, status: "active" });
+    expect(storedLease().status).toBe("active");
+    expect(warn).not.toHaveBeenCalled();
   });
 
-  it("answers placement-owner to a dry run as well", async () => {
+  it("allows a dry run without a placementAutomationOwner record", async () => {
     seed({ [`users/${OWNER}`]: user(TARGET, lease()) }, null);
-    await advance(advanceBody, "?dryRun=true").expect(409).expect((res) => expect(res.body.code).toBe("placement-owner"));
+    await advance(advanceBody, "?dryRun=true").expect(200).expect((res) => expect(res.body.dryRun).toBe(true));
   });
 });
 
@@ -275,11 +273,10 @@ describe("POST /users/:uid/activation-lease/fail-and-park", () => {
     expect(receipts()).toEqual([]);
   });
 
-  it("requires the external placement writer before attempting a rollback mutation", async () => {
+  it("attempts a rollback mutation even while placementAutomationOwner is fleet-controller", async () => {
     seed({ [`users/${OWNER}`]: user("shared-blue", lease()) }, { placementAutomationOwner: "fleet-controller", placementAutomationYieldedAt: null });
-    await park().expect(409);
-    expect(storedLease().status).toBe("activating");
-    expect(receipts()).toEqual([]);
+    const res = await park().expect(200);
+    expect(res.body).toEqual({ parked: false });
   });
 });
 
@@ -723,10 +720,15 @@ describe("POST /users/:uid/isolated-gateway/allocate", () => {
       .expect((res) => expect(res.body.code).toBe("precondition-failed"));
   });
 
-  it("answers placement-owner before the fleet controller yields", async () => {
-    seed({ [`users/${OWNER}`]: user("shared-blue", requested) }, { placementAutomationOwner: "client", placementAutomationYieldedAt: null });
-    await allocate().expect(409).expect((res) => expect(res.body.code).toBe("placement-owner"));
-    expect(capabilities.ensureAuthSecret).not.toHaveBeenCalled();
+  it("allocates unconditionally even without a yielded placementAutomationOwner", async () => {
+    seed({
+      [`users/${OWNER}`]: withHome({ id: "home-copy-1", phase: "complete", tier: "default", preparedFor }),
+      "gateways/shared-blue": sharedRoot(),
+      "gateways/shared-blue/releases/3": { gatewayId: "shared-blue", release: 3, payload: releasePayload },
+      [`gateways/shared-blue/assignments/${OWNER}`]: sharedAssignment(4),
+    }, { placementAutomationOwner: "client", placementAutomationYieldedAt: null });
+    await allocate().expect(200);
+    expect(capabilities.ensureAuthSecret).toHaveBeenCalled();
   });
 
   it("rejects an unknown sizing tier", async () => {
@@ -832,11 +834,14 @@ describe("POST /isolated-gateways/:id/recover-unreachable", () => {
     expect(receipt()).toBeNull();
   });
 
-  it("answers placement-owner and does not reserve before the fleet controller yields", async () => {
-    seed({ [`gateways/${TARGET}`]: isolatedRoot({ desiredStatus: "running" }) }, null);
-    await recover().expect(409).expect((res) => expect(res.body.code).toBe("placement-owner"));
-    expect(docs.get(`gateways/${TARGET}`)?.desiredStatus).toBe("running");
-    expect(diagnostics).not.toHaveBeenCalled();
+  it("recovers unconditionally without requiring a yielded placementAutomationOwner", async () => {
+    seed({
+      [`users/${OWNER}`]: user("shared-blue", lease({ status: "returning", returnReason: "source-unavailable" })),
+      [`gateways/${TARGET}`]: isolatedRoot({ desiredStatus: "running" }),
+      [`gateways/shared-blue/assignments/${OWNER}`]: sharedAssignment(4),
+    }, null);
+    await recover().expect(200);
+    expect(docs.get(`gateways/${TARGET}`)?.desiredStatus).toBe("paused");
   });
 });
 
@@ -966,11 +971,10 @@ describe("POST /users/:uid/home/prepare", () => {
     expect(home.calls()).toBe(0);
   });
 
-  it("answers placement-owner before any Compute Engine call", async () => {
-    seed({ [`users/${OWNER}`]: user("shared-blue", requested) }, null);
-    await prepare().expect(409).expect((res) => expect(res.body.code).toBe("placement-owner"));
-    expect(home.calls()).toBe(0);
-    expect(audits()).toEqual([]);
+  it("prepares home unconditionally without requiring a yielded placementAutomationOwner", async () => {
+    seed({ [`users/${OWNER}`]: user("shared-blue", requested) }, { placementAutomationOwner: "fleet-controller", placementAutomationYieldedAt: null });
+    await prepare().expect(200);
+    expect(home.calls()).toBeGreaterThan(0);
   });
 
   it("advances one step per call, journaling the step and its effects, until the home is ready for the lease", async () => {

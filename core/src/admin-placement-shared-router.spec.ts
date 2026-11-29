@@ -291,28 +291,14 @@ describe("POST /shared-gateways/:id/users/:uid/recover", () => {
     expect(audits()).toEqual([expect.objectContaining({ status: "failed" })]);
   });
 
-  it("answers placement-owner without reading Kubernetes while the fleet controller owns placement", async () => {
+  it("commits recovery unconditionally even without a placementAutomationOwner record", async () => {
     const rows = pool();
     delete rows["config/orchestrator"];
     seed(rows);
-    observeFailure = new Error("must not be read");
 
-    const res = await recover().expect(409);
+    const res = await recover().expect(200);
 
-    expect(res.body.code).toBe("placement-owner");
-    expect(observed).toEqual([]);
-  });
-
-  it("answers placement-owner and writes nothing when the owner changes between the first check and the write", async () => {
-    seed(pool());
-    duringObservation = () => records.set("config/orchestrator", { placementAutomationOwner: "fleet-controller" });
-
-    const res = await recover().expect(409);
-
-    expect(res.body.code).toBe("placement-owner");
-    expect(observed).toEqual([SOURCE]);
-    expect(records.has(`gateways/${SOURCE}/assignments/${UID}`)).toBe(true);
-    expect(records.has(`glmOperations/${RECOVERY}`)).toBe(false);
+    expect(res.body).toEqual({ operationId: RECOVERY, outcome: "committed", sourceKubernetesStatus: "missing" });
   });
 
   it("answers a repeat as already committed after the source came back and the target filled", async () => {
@@ -370,24 +356,14 @@ describe("POST /shared-gateways/:id/users/:uid/recover", () => {
     expect(fleetEvents()).toHaveLength(before);
   });
 
-  it("is refused with placement-owner while the fleet controller owns placement, which is the default", async () => {
-    const rows = pool();
-    delete rows["config/orchestrator"];
-    seed(rows);
+  it("succeeds even while placementAutomationOwner is set to fleet-controller or unyielded client", async () => {
+    seed({ ...pool(), "config/orchestrator": { placementAutomationOwner: "fleet-controller" } });
+    const first = await recover().expect(200);
+    expect(first.body).toEqual({ operationId: RECOVERY, outcome: "committed", sourceKubernetesStatus: "missing" });
 
-    const res = await recover().expect(409);
-
-    expect(res.body).toEqual({ code: "placement-owner", error: "placement automation is owned by fleet-controller" });
-    expect(fleetEvents()).toEqual([]);
-  });
-
-  it("is refused with placement-owner before the fleet controller has yielded", async () => {
     seed({ ...pool(), "config/orchestrator": { placementAutomationOwner: "client" } });
-
-    const res = await recover().expect(409);
-
-    expect(res.body.code).toBe("placement-owner");
-    expect(fleetEvents()).toEqual([]);
+    const second = await recover().expect(200);
+    expect(second.body).toEqual({ operationId: RECOVERY, outcome: "committed", sourceKubernetesStatus: "missing" });
   });
 
   it("refuses when the target already holds more users than the caller's cap", async () => {
@@ -456,11 +432,11 @@ describe("POST /shared-gateways/:id/users/:uid/recover", () => {
   });
 
   it("answers a dry run that would be refused with the refusal, writing nothing", async () => {
-    seed({ ...pool(), "config/orchestrator": { placementAutomationOwner: "fleet-controller" } });
+    seed(pool());
 
-    const res = await recover(recoverBody(), "?dryRun=true").expect(409);
+    const res = await recover(recoverBody({ expectedSourceEpoch: 99 }), "?dryRun=true").expect(409);
 
-    expect(res.body.code).toBe("placement-owner");
+    expect(res.body.code).toBe("precondition-failed");
     expect(records.events).toEqual([]);
   });
 
@@ -539,13 +515,12 @@ describe("POST /users/:uid/runtime-reset", () => {
     expect(res.body).toEqual({ operationId: RESET, outcome: "already-committed" });
   });
 
-  it("is refused with placement-owner by default", async () => {
+  it("commits runtime reset without requiring placementAutomationOwner", async () => {
     const rows = recoveredSeed();
     delete rows["config/orchestrator"];
     seed(rows);
 
-    expect((await reset().expect(409)).body.code).toBe("placement-owner");
-    expect(fleetEvents()).toEqual([]);
+    expect((await reset().expect(200)).body).toEqual({ operationId: RESET, outcome: "committed" });
   });
 
   it("refuses when the previous recovery no longer matches the assignment", async () => {
@@ -669,15 +644,6 @@ describe("POST /shared-gateways/:id/roll-recovery", () => {
     expect(fleetEvents()).toEqual([]);
   });
 
-  it("answers placement-owner without reading Kubernetes while the fleet controller owns placement", async () => {
-    const rows = rollingSeed();
-    delete rows["config/orchestrator"];
-    seed(rows);
-
-    expect((await rollRecovery().expect(409)).body.code).toBe("placement-owner");
-    expect(observed).toEqual([]);
-  });
-
   it("refuses when the target's releases moved", async () => {
     seed(rollingSeed());
     observation = MISSING;
@@ -687,14 +653,13 @@ describe("POST /shared-gateways/:id/roll-recovery", () => {
     expect(res.body).toEqual({ code: "precondition-failed", error: "target desired release is 2, expected 3", reasonCode: "roll-not-eligible" });
   });
 
-  it("is refused with placement-owner by default", async () => {
+  it("schedules roll recovery without requiring placementAutomationOwner", async () => {
     const rows = rollingSeed();
     delete rows["config/orchestrator"];
     seed(rows);
     observation = MISSING;
 
-    expect((await rollRecovery().expect(409)).body.code).toBe("placement-owner");
-    expect(fleetEvents()).toEqual([]);
+    expect((await rollRecovery().expect(200)).body).toMatchObject({ kind: "scheduled", sourceKubernetesStatus: "missing" });
   });
 
   it("plans a dry run without writing", async () => {
@@ -967,13 +932,12 @@ describe("POST /users/:uid/placement-migrations", () => {
     expect((await enqueue(enqueueBody({ sharedDrain: { pairedTargetGatewayId: null } })).expect(200)).body.outcome).toBe("created");
   });
 
-  it("is refused with placement-owner by default", async () => {
+  it("enqueues placement migration without requiring placementAutomationOwner", async () => {
     const rows = pool();
     delete rows["config/orchestrator"];
     seed(rows);
 
-    expect((await enqueue().expect(409)).body.code).toBe("placement-owner");
-    expect(fleetEvents()).toEqual([]);
+    expect((await enqueue().expect(200)).body.outcome).toBe("created");
   });
 
   it("plans a dry run without writing", async () => {
@@ -1080,13 +1044,12 @@ describe("POST /placement-migrations/:operationId/supersede", () => {
     expect((await supersede().expect(409)).body.error).toBe(`source ${SOURCE} is not draining`);
   });
 
-  it("is refused with placement-owner by default", async () => {
+  it("supersedes drain move without requiring placementAutomationOwner", async () => {
     const rows = drainMoveSeed();
     delete rows["config/orchestrator"];
     seed(rows);
 
-    expect((await supersede().expect(409)).body.code).toBe("placement-owner");
-    expect(fleetEvents()).toEqual([]);
+    expect((await supersede().expect(200)).body).toEqual({ operationId: DRAIN_MOVE, outcome: "superseded" });
   });
 
   it("plans a dry run without writing", async () => {
@@ -1124,6 +1087,6 @@ describe("mounting", () => {
 
     expect(without.status).toBe(404);
     expect(withCapabilities.status).toBe(409);
-    expect(withCapabilities.body.code).toBe("placement-owner");
+    expect(withCapabilities.body.code).toBe("precondition-failed");
   });
 });

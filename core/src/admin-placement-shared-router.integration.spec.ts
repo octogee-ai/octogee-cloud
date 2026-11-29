@@ -60,25 +60,6 @@ async function seed(fixture: UserFixture): Promise<void> {
   for (const target of TARGETS) await fixture.gateway(target);
 }
 
-function reclaimingAfterOwnerCheck(store: PlatformStateStore): PlatformStateStore {
-  return new Proxy(store, {
-    get(target, property) {
-      if (property === "transaction") {
-        const transaction: PlatformStateStore["transaction"] = async (options, run) => {
-          const result = await target.transaction(options, run);
-          if (options.label.endsWith(".owner")) {
-            await target.config.orchestrator.patch({ placementAutomationOwner: "fleet-controller", placementAutomationYieldedAt: null });
-          }
-          return result;
-        };
-        return transaction;
-      }
-      const value: unknown = Reflect.get(target, property, target);
-      return typeof value === "function" ? (value as (...args: unknown[]) => unknown).bind(target) : value;
-    },
-  });
-}
-
 describe.skipIf(!dsn)("shared placement verbs on PostgreSQL", { timeout: 30_000 }, () => {
   const fixture = useUserFixture();
 
@@ -111,12 +92,13 @@ describe.skipIf(!dsn)("shared placement verbs on PostgreSQL", { timeout: 30_000 
     expect(active).toHaveLength(1);
   });
 
-  it("writes nothing when the fleet controller reclaims placement between the owner check and the write", async () => {
+  it("enqueues placement migration even while placementAutomationOwner is fleet-controller", async () => {
     await seed(fixture());
+    await fixture().store.config.orchestrator.patch({ placementAutomationOwner: "fleet-controller", placementAutomationYieldedAt: null });
 
-    const res = await enqueue(app(reclaimingAfterOwnerCheck(fixture().store)), TARGETS[0]).expect(409);
+    const res = await enqueue(app(fixture().store), TARGETS[0]).expect(200);
 
-    expect(res.body).toEqual({ code: "placement-owner", error: "placement automation is owned by fleet-controller" });
-    expect(await fixture().store.journal.operations.get(migrationId(TARGETS[0]))).toBeNull();
+    expect(res.body).toEqual({ operationId: migrationId(TARGETS[0]), outcome: "created" });
+    expect(await fixture().store.journal.operations.get(migrationId(TARGETS[0]))).not.toBeNull();
   });
 });

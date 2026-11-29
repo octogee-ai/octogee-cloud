@@ -7,7 +7,7 @@ import {
   isConnectorTokenBrokerable,
 } from "@octogee/core/connectors";
 import { getFreshAccessTokenFromStore } from "@octogee/core/connectors/connector-tokens";
-import { isSafeCanvasPath } from "../lib/canvas-file.js";
+import { isSafeCanvasPath, resolveCanvasFile } from "../lib/canvas-file.js";
 import { decryptSecret } from "@octogee/core/connectors/kms";
 import type { OpaqueMap, PlatformStateRepositories, PlatformStateStore } from "@octogee/core/platform-state";
 import {
@@ -25,6 +25,15 @@ type GatewayBinding = Extract<Express.Request["boundTenant"], { kind: "gateway" 
 export type PublicCanvasFileReader = (workspaceSlug: string, projectSlug: string) => Promise<string | null>;
 
 export const NO_PUBLIC_CANVAS: PublicCanvasFileReader = async () => null;
+
+export function platformStatePublicCanvasFile(
+  store: Pick<PlatformStateRepositories, "workspaces">,
+): PublicCanvasFileReader {
+  return async (workspaceSlug, projectSlug) => {
+    const project = await store.workspaces.projects.get(workspaceSlug, projectSlug);
+    return project ? resolveCanvasFile(project.canvasFile) : null;
+  };
+}
 
 const FORBIDDEN = { error: "forbidden" } as const;
 const WORKSPACE_SLUG_RE = /^[a-z0-9]+(-[a-z0-9]+)*$/;
