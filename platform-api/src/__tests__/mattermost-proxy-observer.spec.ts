@@ -113,4 +113,23 @@ describe("Mattermost proxy created-post observer", () => {
       userId: "u2",
     });
   });
+
+  it("swallows synchronous throws from emitChatPostCreated without disrupting the proxy callback", () => {
+    const emitChatPostCreated = vi.fn(() => {
+      throw new Error("emitter failure");
+    });
+
+    createMmRestProxyHandler(createDocumentFixtureStore({}), undefined, {
+      chatPostsEnabled: true,
+      emitChatPostCreated,
+    })(req, res);
+
+    expect(() =>
+      forwardedOptions().onCapturedResponse({
+        status: 201,
+        body: JSON.stringify({ id: "p3", channel_id: "c3", user_id: "u3", message: "hello" }),
+      }),
+    ).not.toThrow();
+    expect(emitChatPostCreated).toHaveBeenCalledOnce();
+  });
 });

@@ -211,20 +211,21 @@ describe("the handoff through the Admin API", () => {
     expect((await request(server).get("/placement-automation").expect(200)).body.phase).toBe("fleet-controller");
   });
 
-  it("allows placement verbs unconditionally regardless of placementAutomationOwner", async () => {
-    expect((await enqueue()).body.code).not.toBe("placement-owner");
+  it("keeps refusing the verbs after the switch until the fleet controller yields, and again at once after the hand-back", async () => {
+    expect((await enqueue()).body.code).toBe("placement-owner");
 
     await request(fleetApp()).post("/placement-automation/owner").send({ owner: "client" }).expect(200);
-    expect((await enqueue()).body.code).not.toBe("placement-owner");
+    expect((await enqueue()).body.code).toBe("placement-owner");
 
     await yieldOnce();
-    expect((await enqueue()).body.code).not.toBe("placement-owner");
+    const owned = await enqueue();
+    expect(owned.body.code).not.toBe("placement-owner");
 
     await request(fleetApp()).post("/placement-automation/owner").send({ owner: "fleet-controller" }).expect(200);
-    expect((await enqueue()).body.code).not.toBe("placement-owner");
+    expect((await enqueue()).body.code).toBe("placement-owner");
   });
 
-  it("reports handoff-pending then phase client in /fleet/state alongside active migrations", async () => {
+  it("shows the client the owner, the yield and a migration the in-process pass left running", async () => {
     seed({
       "glmOperations/placement-0123456789abcdef0123456789abcdef": {
         kind: "migrate-user",
@@ -236,8 +237,8 @@ describe("the handoff through the Admin API", () => {
     });
     await request(fleetApp()).post("/placement-automation/owner").send({ owner: "client" }).expect(200);
 
-    const beforeYield = await request(fleetApp()).get("/fleet/state?sections=placementAutomation").expect(200);
-    expect(beforeYield.body.placementAutomation).toEqual({ owner: "client", yieldedAt: null, phase: "handoff-pending" });
+    const pending = await request(fleetApp()).get("/fleet/state?sections=placementAutomation").expect(200);
+    expect(pending.body.placementAutomation).toEqual({ owner: "client", yieldedAt: null, phase: "handoff-pending" });
 
     await yieldOnce();
     const handed = await request(fleetApp()).get("/fleet/state?sections=placementAutomation,migrations").expect(200);

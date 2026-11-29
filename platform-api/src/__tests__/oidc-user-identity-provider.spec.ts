@@ -1,6 +1,13 @@
 import { generateKeyPairSync, sign } from "node:crypto";
+import express from "express";
+import request from "supertest";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
+import {
+  installUserIdentityProvider,
+  requireAuthenticatedUid,
+  requireRecentAuthentication,
+} from "@octogee/core/http/auth";
 import { createJwksOidcIdentityProvider, JwksUnavailableError } from "@octogee/core/identity-provider";
 import {
   agentChannelPurpose,
@@ -135,6 +142,45 @@ describe("OIDC user identity provider and stock boot config", () => {
     await expect(unavailableProvider.verifyBearer(`${header}.${payload}.sig`)).rejects.toSatisfy(
       (err: unknown) => err instanceof JwksUnavailableError && !isUserCredentialRejected(err),
     );
+
+    const app = express();
+    app.get("/check", requireAuthenticatedUid, (_req, res) => res.json({ ok: true }));
+    app.get("/recent", requireAuthenticatedUid, requireRecentAuthentication, (_req, res) => res.json({ ok: true }));
+
+    installUserIdentityProvider(unavailableProvider);
+    await request(app)
+      .get("/check")
+      .set("Authorization", `Bearer ${header}.${payload}.sig`)
+      .expect(503);
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const { token: noAuthTimeToken, jwk: noAuthTimeJwk } = makeSignedRs256Jwt({
+      iss: "https://issuer.example.test/proj-1",
+      aud: "proj-1",
+      sub: "uid-no-authtime",
+      exp: nowSec + 300,
+    });
+    const noAuthTimeProvider = createOidcUserIdentityProvider({
+      oidcProvider: createJwksOidcIdentityProvider({
+        issuer: "https://issuer.example.test/proj-1",
+        audience: "proj-1",
+        jwksUri: "https://issuer.example.test/jwks.json",
+        fetchImpl: vi.fn<typeof fetch>().mockResolvedValue(
+          new Response(JSON.stringify({ keys: [noAuthTimeJwk] }), { status: 200 }),
+        ),
+      }),
+      fallbackVerifyBearer,
+      store,
+    });
+    await expect(noAuthTimeProvider.verifyBearer(noAuthTimeToken)).resolves.toEqual({
+      uid: "uid-no-authtime",
+      authTime: null,
+    });
+    installUserIdentityProvider(noAuthTimeProvider);
+    await request(app)
+      .get("/recent")
+      .set("Authorization", `Bearer ${noAuthTimeToken}`)
+      .expect(403);
   });
 
   it("validates partial USER_OIDC_* env vars and installs fallback when unset", () => {

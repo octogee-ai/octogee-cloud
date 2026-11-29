@@ -8,8 +8,8 @@ import type { OperationKind, OperationStatus } from "@octogee/shared/types/glm";
 import { isSharedPoolMemberRoot } from "@octogee/shared/types/shared-gateway-pool";
 import type { GatewayArtifact } from "./gateway-live-release.js";
 import { ACTIVE_PARKED_PREWARM_STATUSES, activeParkedPrewarmGatewayIds, PARKED_PREWARM_KIND } from "./isolated-gateway-lifecycle/prewarm.js";
-import { placementAutomationState } from "./placement-automation-handoff.js";
 import { readPlacementAutomationOwnership } from "./placement-automation-owner.js";
+import { placementAutomationState } from "./placement-automation-handoff.js";
 import { InvalidSharedGatewayAutoscalingConfigError, readSharedGatewayAutoscalingConfigInStore } from "./shared-gateway-pool-read.js";
 import type { FleetRegistryRecord } from "./platform-state/fleet-registry.js";
 import type { GatewayRoot } from "./platform-state/gateways.js";
@@ -203,9 +203,7 @@ export async function readFleetStateSections<User extends { readonly provisionin
         const migrations = await transaction.journal.operations.listByKind(MIGRATE_USER, ACTIVE_MIGRATION_STATUSES);
         return { migrations: migrations.map((operation) => withSourceRecoveryPending(operation, input.sourceRecoveryPending)) };
       },
-      placementAutomation: async () => ({
-        placementAutomation: placementAutomationState(await readPlacementAutomationOwnership(transaction)),
-      }),
+      placementAutomation: async () => ({ placementAutomation: placementAutomationState(await readPlacementAutomationOwnership(transaction)) }),
     };
 
     return Promise.all(input.sections.map((section) => loaders[section]()));

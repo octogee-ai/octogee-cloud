@@ -166,7 +166,16 @@ export function createMmRestProxyHandler(
           void observer()?.handleCreatedPost({ ...captured, authorization });
           if (emitChatPosts && productEventEmitter) {
             const event = parseCreatedPostEvent(captured.status, captured.body);
-            if (event) productEventEmitter.emitChatPostCreated(event);
+            if (event) {
+              try {
+                productEventEmitter.emitChatPostCreated(event);
+              } catch (err) {
+                logger.warn("[mm-proxy] chat.post.created emit threw", {
+                  postId: event.postId,
+                  error: err instanceof Error ? err.message : String(err),
+                });
+              }
+            }
           }
         },
       },
