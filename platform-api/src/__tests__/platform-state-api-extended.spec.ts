@@ -1274,6 +1274,25 @@ describe("/internal/platform extended API", () => {
     });
     expect(badBranchRes.status).toBe(400);
     expect(badBranchRes.body).toEqual({ error: "invalid_branch" });
+
+    writeGiteaFile.mockClear();
+    const unknownActorRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "update", actorUid: "u-missing" },
+    });
+    expect(unknownActorRes.status).toBe(404);
+    expect(unknownActorRes.body).toEqual({ error: "unknown_actor" });
+    expect(writeGiteaFile).not.toHaveBeenCalled();
+
+    writeGiteaFile.mockRejectedValueOnce(new Error("Gitea API 403"));
+    const forbiddenRes = await dispatch(app, {
+      method: "PUT",
+      path: "/internal/platform/workspaces/alice/projects/demo/files",
+      body: { path: "README.md", content: "ok", message: "update", actorUid: "u-bob" },
+    });
+    expect(forbiddenRes.status).toBe(403);
+    expect(forbiddenRes.body).toEqual({ error: "forbidden" });
   });
 
   it("lists normalized project commits via GET /commits, validates queries, and handles empty repos", async () => {
@@ -1302,6 +1321,25 @@ describe("/internal/platform extended API", () => {
       agent: null,
       updatedAt: 100,
     });
+    await store.workspaces.projects.put({
+      workspaceSlug: "alice",
+      projectSlug: "ghproj",
+      ownerUid: "u-alice",
+      ownerActive: true,
+      giteaRepoName: "ghproj",
+      provisioningState: "active",
+      provisioningError: null,
+      pendingVisibility: null,
+      visibility: "private",
+      checkoutEnabled: null,
+      status: "building",
+      archived: false,
+      archivedAt: null,
+      commercialLifecycleStatus: "active",
+      repoSource: { provider: "github", owner: "octo", repo: "app" },
+      agent: null,
+      updatedAt: 100,
+    });
 
     const giteaApi = vi.fn(async () => [
       {
@@ -1325,7 +1363,7 @@ describe("/internal/platform extended API", () => {
 
     const listRes = await dispatch(app, {
       method: "GET",
-      path: "/internal/platform/workspaces/alice/projects/demo/commits?limit=10&sha=main&actorUid=u-alice",
+      path: "/internal/platform/workspaces/alice/projects/demo/commits?limit=10&sha=main",
     });
     expect(listRes.status).toBe(200);
     expect(listRes.body).toEqual({
@@ -1374,12 +1412,12 @@ describe("/internal/platform extended API", () => {
     expect(badSha.status).toBe(400);
     expect(badSha.body).toEqual({ error: "invalid_sha" });
 
-    const badActor = await dispatch(app, {
+    const externalCommits = await dispatch(app, {
       method: "GET",
-      path: "/internal/platform/workspaces/alice/projects/demo/commits?actorUid=bad%2Fuid",
+      path: "/internal/platform/workspaces/alice/projects/ghproj/commits",
     });
-    expect(badActor.status).toBe(400);
-    expect(badActor.body).toEqual({ error: "invalid_actor_uid" });
+    expect(externalCommits.status).toBe(409);
+    expect(externalCommits.body).toEqual({ error: "external_repo_not_supported" });
 
     const missingProject = await dispatch(app, {
       method: "GET",

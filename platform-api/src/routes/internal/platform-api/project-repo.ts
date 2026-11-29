@@ -283,13 +283,26 @@ function readGiteaFile(deps: PlatformStateApiDeps, org: string, endpoint: string
   return callGiteaApi(org, endpoint, "GET");
 }
 
+type SudoUserResolution =
+  | { ok: true; sudoUser: string }
+  | { ok: false; status: number; error: string };
+
 async function resolveGiteaSudoUser(
   store: PlatformStateApiDeps["store"],
   workspaceSlug: string,
-  actorUid: string,
-): Promise<string> {
-  const actor = await store.users.records.get(actorUid);
-  return actor?.slug && isValidUsername(actor.slug) ? `ws-${actor.slug}` : `ws-${workspaceSlug}`;
+  explicitActorUid: string | undefined,
+  projectOwnerUid: string,
+): Promise<SudoUserResolution> {
+  if (explicitActorUid !== undefined) {
+    const actor = await store.users.records.get(explicitActorUid);
+    if (!actor?.slug || !isValidUsername(actor.slug)) {
+      return { ok: false, status: 404, error: "unknown_actor" };
+    }
+    return { ok: true, sudoUser: `ws-${actor.slug}` };
+  }
+  const owner = await store.users.records.get(projectOwnerUid);
+  const sudoUser = owner?.slug && isValidUsername(owner.slug) ? `ws-${owner.slug}` : `ws-${workspaceSlug}`;
+  return { ok: true, sudoUser };
 }
 
 export async function defaultWriteGiteaFile(
@@ -332,6 +345,7 @@ function giteaErrorStatus(error: unknown): number | null {
 
 function mapGiteaWriteError(error: unknown): { status: number; error: string } | null {
   const status = giteaErrorStatus(error);
+  if (status === 403) return { status: 403, error: "forbidden" };
   if (status === 404) return { status: 404, error: ERR_NOT_FOUND };
   if (status === 409) return { status: 409, error: "file_conflict" };
   if (status === 422) return { status: 422, error: "invalid_git_write" };
@@ -413,7 +427,7 @@ function parseCommitsLimit(raw: string | undefined): number | null {
 }
 
 function parseCommitsQuery(req: Request):
-  | { ok: true; sha?: string; limit: number; actorUid?: string }
+  | { ok: true; sha?: string; limit: number }
   | { ok: false; error: string } {
   const sha = queryString(req, "sha");
   if (sha !== undefined && !isValidGitRef(sha)) {
@@ -423,15 +437,10 @@ function parseCommitsQuery(req: Request):
   if (limit === null) {
     return { ok: false, error: "invalid_limit" };
   }
-  const actorUid = queryString(req, "actorUid");
-  if (actorUid !== undefined && !isSafeUid(actorUid)) {
-    return { ok: false, error: "invalid_actor_uid" };
-  }
   return {
     ok: true,
     limit,
     ...(sha !== undefined ? { sha } : {}),
-    ...(actorUid !== undefined ? { actorUid } : {}),
   };
 }
 
@@ -548,7 +557,17 @@ function mountProjectFileRoutes(router: Router, deps: PlatformStateApiDeps): voi
     }
     const org = workspaceGiteaOrg(workspaceSlug);
     const repo = project.giteaRepoName ?? projectRepoName(projectSlug);
-    const sudoUser = await resolveGiteaSudoUser(store, workspaceSlug, parsed.input.actorUid ?? project.ownerUid);
+    const sudoResolution = await resolveGiteaSudoUser(
+      store,
+      workspaceSlug,
+      parsed.input.actorUid,
+      project.ownerUid,
+    );
+    if (!sudoResolution.ok) {
+      res.status(sudoResolution.status).json({ error: sudoResolution.error });
+      return;
+    }
+    const sudoUser = sudoResolution.sudoUser;
     const writeFile = deps.writeGiteaFile ?? defaultWriteGiteaFile;
     let written: { path: string; sha: string | null };
     try {
@@ -628,6 +647,10 @@ function mountProjectCommitRoutes(router: Router, deps: PlatformStateApiDeps): v
     const project = await store.workspaces.projects.get(workspaceSlug, projectSlug);
     if (!project) {
       res.status(404).json({ error: ERR_NOT_FOUND });
+      return;
+    }
+    if (projectRepoSourceFromDoc(project.repoSource)?.provider === "github") {
+      res.status(409).json({ error: "external_repo_not_supported" });
       return;
     }
     const org = workspaceGiteaOrg(workspaceSlug);
