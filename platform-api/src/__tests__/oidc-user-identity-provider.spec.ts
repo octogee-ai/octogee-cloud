@@ -1,6 +1,5 @@
 import { generateKeyPairSync, sign } from "node:crypto";
-import express from "express";
-import request from "supertest";
+import type { Request, Response } from "express";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import {
@@ -143,15 +142,31 @@ describe("OIDC user identity provider and stock boot config", () => {
       (err: unknown) => err instanceof JwksUnavailableError && !isUserCredentialRejected(err),
     );
 
-    const app = express();
-    app.get("/check", requireAuthenticatedUid, (_req, res) => res.json({ ok: true }));
-    app.get("/recent", requireAuthenticatedUid, requireRecentAuthentication, (_req, res) => res.json({ ok: true }));
+    const invokeMiddleware = async (
+      mw: (req: Request, res: Response, next: () => void) => void,
+      req: Partial<Request>,
+    ): Promise<{ status: number | null; body: unknown; nextCalled: boolean }> =>
+      new Promise((resolve) => {
+        let statusCode: number | null = null;
+        const res = {
+          status(code: number) {
+            statusCode = code;
+            return res;
+          },
+          json(body: unknown) {
+            resolve({ status: statusCode, body, nextCalled: false });
+            return res;
+          },
+        } as unknown as Response;
+        mw(req as Request, res, () => resolve({ status: statusCode, body: null, nextCalled: true }));
+      });
 
     installUserIdentityProvider(unavailableProvider);
-    await request(app)
-      .get("/check")
-      .set("Authorization", `Bearer ${header}.${payload}.sig`)
-      .expect(503);
+    const unavailableResult = await invokeMiddleware(requireAuthenticatedUid, {
+      headers: { authorization: `Bearer ${header}.${payload}.sig` },
+    });
+    expect(unavailableResult.status).toBe(503);
+    expect(unavailableResult.nextCalled).toBe(false);
 
     const nowSec = Math.floor(Date.now() / 1000);
     const { token: noAuthTimeToken, jwk: noAuthTimeJwk } = makeSignedRs256Jwt({
@@ -177,10 +192,14 @@ describe("OIDC user identity provider and stock boot config", () => {
       authTime: null,
     });
     installUserIdentityProvider(noAuthTimeProvider);
-    await request(app)
-      .get("/recent")
-      .set("Authorization", `Bearer ${noAuthTimeToken}`)
-      .expect(403);
+    const reqForRecent: Partial<Request> = {
+      headers: { authorization: `Bearer ${noAuthTimeToken}` },
+    };
+    const authResult = await invokeMiddleware(requireAuthenticatedUid, reqForRecent);
+    expect(authResult.nextCalled).toBe(true);
+    const recentResult = await invokeMiddleware(requireRecentAuthentication, reqForRecent);
+    expect(recentResult.status).toBe(403);
+    expect(recentResult.nextCalled).toBe(false);
   });
 
   it("validates partial USER_OIDC_* env vars and installs fallback when unset", () => {
