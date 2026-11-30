@@ -185,18 +185,18 @@ describe("createRetireGatewayHandler — simple-roll retirement", () => {
   });
 
   it("refuses while users are still mounted, naming the slugs", async () => {
-    const state = baseState({ mounted: ["ceckert"] });
+    const state = baseState({ mounted: ["fixture"] });
     const deps = makeDeps(state);
 
     const res = await createRetireGatewayHandler(deps)(mkOp(), makeCtx());
 
     expect(res.success).toBe(false);
-    expect(res.error).toContain("ceckert");
+    expect(res.error).toContain("fixture");
     expect(state.helmUninstalled).toEqual([]);
   });
 
   it("retires a claimed paused source with stale mounts only after its runtime proves it fenced off", async () => {
-    const state = baseState({ mounted: ["ceckert"] });
+    const state = baseState({ mounted: ["fixture"] });
     const fenced = vi.fn(async () => true);
     const deps = makeDeps(state, { isPausedIsolatedSourceFencedOff: fenced });
 
@@ -209,7 +209,7 @@ describe("createRetireGatewayHandler — simple-roll retirement", () => {
   });
 
   it("preserves stale mount refusal when the paused source is not proven fenced off", async () => {
-    const state = baseState({ mounted: ["ceckert"] });
+    const state = baseState({ mounted: ["fixture"] });
     const deps = makeDeps(state, { isPausedIsolatedSourceFencedOff: vi.fn(async () => false) });
 
     const result = await createRetireGatewayHandler(deps)(mkOp(), makeCtx());
@@ -220,7 +220,7 @@ describe("createRetireGatewayHandler — simple-roll retirement", () => {
   });
 
   it("refuses unreadable fencing proof before any teardown", async () => {
-    const state = baseState({ mounted: ["ceckert"] });
+    const state = baseState({ mounted: ["fixture"] });
     const deps = makeDeps(state, { isPausedIsolatedSourceFencedOff: vi.fn(async () => { throw new Error("Compute denied"); }) });
 
     const result = await createRetireGatewayHandler(deps)(mkOp(), makeCtx());
@@ -231,7 +231,7 @@ describe("createRetireGatewayHandler — simple-roll retirement", () => {
   });
 
   it("rechecks the retirement claim after the fencing proof before teardown", async () => {
-    const state = baseState({ mounted: ["ceckert"] });
+    const state = baseState({ mounted: ["fixture"] });
     const deps = makeDeps(state, { isPausedIsolatedSourceFencedOff: vi.fn(async () => { state.claimOk = false; return true; }) });
 
     const result = await createRetireGatewayHandler(deps)(mkOp(), makeCtx());

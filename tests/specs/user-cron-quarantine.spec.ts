@@ -12,11 +12,11 @@ const template = JSON.parse(readFileSync(path.join(repoRoot, "gateway/openclaw.t
 const defaultAgentTools = [...new Set([...openclawCodingTools, ...template.tools.alsoAllow])]
   .filter((tool) => !template.tools.deny.includes(tool));
 const storeKey = "/home/node/.openclaw/cron/jobs.json";
-const ceckertAgent = "octogee-ceckert-coach";
+const fixtureAgent = "octogee-fixture-coach";
 const mikeAgent = "octogee-mike-coach";
-const ceckertAccount = "ceckert-coach";
+const fixtureAccount = "fixture-coach";
 const mikeAccount = "mike-coach";
-const ceckertSession = `agent:${ceckertAgent}:mattermost:channel:ceckert-channel`;
+const fixtureSession = `agent:${fixtureAgent}:mattermost:channel:fixture-channel`;
 const mikeSession = `agent:${mikeAgent}:mattermost:channel:mike-channel`;
 
 const simpleTierModels = ["platform-openai/gpt-6-luna", "platform-openai/gpt-6.1-sol", "platform-openai/gpt-6.1-terra"];
@@ -104,7 +104,7 @@ function jobJson(values: CronRow) {
     owner: {
       agentId: values.owner_agent_id,
       sessionKey: values.owner_session_key,
-      accountId: values.owner_agent_id === mikeAgent ? mikeAccount : ceckertAccount,
+      accountId: values.owner_agent_id === mikeAgent ? mikeAccount : fixtureAccount,
     },
     agentId: values.agent_id,
     sessionKey: values.session_key,
@@ -126,10 +126,10 @@ function row(jobId: string, overrides: Partial<CronRow> = {}): CronRow {
   const values: CronRow = {
     store_key: storeKey,
     job_id: jobId,
-    owner_agent_id: ceckertAgent,
-    owner_session_key: ceckertSession,
-    agent_id: ceckertAgent,
-    session_key: ceckertSession,
+    owner_agent_id: fixtureAgent,
+    owner_session_key: fixtureSession,
+    agent_id: fixtureAgent,
+    session_key: fixtureSession,
     session_target: "main",
     schedule_kind: "cron",
     payload_kind: "systemEvent",
@@ -140,8 +140,8 @@ function row(jobId: string, overrides: Partial<CronRow> = {}): CronRow {
     payload_tools_allow_json: null,
     delivery_mode: "announce",
     delivery_channel: "mattermost",
-    delivery_to: "ceckert-channel",
-    delivery_account_id: ceckertAccount,
+    delivery_to: "fixture-channel",
+    delivery_account_id: fixtureAccount,
     delivery_completion_mode: null,
     delivery_completion_to: null,
     failure_delivery_mode: null,
@@ -178,8 +178,8 @@ function fixture(extraRows: CronRow[] = []) {
   const state = path.join(root, "state");
   mkdirSync(state, { recursive: true });
   writeFileSync(path.join(root, "openclaw.json"), JSON.stringify({
-    agents: { list: [{ id: ceckertAgent }, { id: mikeAgent }] },
-    channels: { mattermost: { accounts: { [ceckertAccount]: {}, [mikeAccount]: {} } } },
+    agents: { list: [{ id: fixtureAgent }, { id: mikeAgent }] },
+    channels: { mattermost: { accounts: { [fixtureAccount]: {}, [mikeAccount]: {} } } },
   }));
   const db = new DatabaseSync(path.join(state, "openclaw.sqlite"));
   db.exec(`
@@ -215,12 +215,12 @@ function fixture(extraRows: CronRow[] = []) {
     row("stream", { schedule_kind: "stream" }),
     row("exit", { schedule_kind: "on-exit" }),
     row("trigger", { trigger_script: "json({ fire: true })" }),
-    row("mike-job-naming-ceckert", {
+    row("mixed-job-naming-fixture", {
       owner_agent_id: mikeAgent,
       owner_session_key: mikeSession,
-      agent_id: ceckertAgent,
-      session_key: ceckertSession,
-      delivery_account_id: ceckertAccount,
+      agent_id: fixtureAgent,
+      session_key: fixtureSession,
+      delivery_account_id: fixtureAccount,
     }),
     row("foreign-delivery-account", { delivery_account_id: mikeAccount }),
     row("foreign-session", { session_key: mikeSession }),
@@ -240,14 +240,14 @@ function fixture(extraRows: CronRow[] = []) {
       scheduled_tool_policy_json: JSON.stringify({
         version: 1,
         mode: "account",
-        ownerSessionKey: ceckertSession,
-        ownerAccountId: ceckertAccount,
+        ownerSessionKey: fixtureSession,
+        ownerAccountId: fixtureAccount,
       }),
     }),
     row("invalid-job-json", { job_json: "{" }),
     rowWithJobPatch("job-id-shadow-mismatch", { id: "other-job-id" }),
     rowWithJobPatch("owner-agent-shadow-mismatch", {
-      owner: { agentId: mikeAgent, sessionKey: ceckertSession, accountId: ceckertAccount },
+      owner: { agentId: mikeAgent, sessionKey: fixtureSession, accountId: fixtureAccount },
     }),
     rowWithJobPatch("agent-shadow-mismatch", { agentId: mikeAgent }),
     rowWithJobPatch("payload-kind-shadow-mismatch", {
@@ -259,12 +259,12 @@ function fixture(extraRows: CronRow[] = []) {
       scheduled_tool_policy_json: JSON.stringify({
         version: 2,
         mode: "account",
-        ownerSessionKey: ceckertSession,
-        ownerAccountId: ceckertAccount,
+        ownerSessionKey: fixtureSession,
+        ownerAccountId: fixtureAccount,
       }),
     }),
     row("wildcard-session-target", { session_target: "session:*" }),
-    row("owned-session-target", { session_target: `session:${ceckertSession}` }),
+    row("owned-session-target", { session_target: `session:${fixtureSession}` }),
     row("malformed-session-target", { session_target: "MAIN" }),
     ...extraRows,
   ];
@@ -362,7 +362,7 @@ describe("user cron routing quarantine", () => {
         "job-id-shadow-mismatch",
         "malformed-session-target",
         "malformed-tools",
-        "mike-job-naming-ceckert",
+        "mixed-job-naming-fixture",
         "owned-session-target",
         "owner-agent-shadow-mismatch",
         "pattern-tools",
@@ -378,7 +378,7 @@ describe("user cron routing quarantine", () => {
         "wildcard-session-target",
         "wildcard-tools",
       ]);
-      expect(quarantine.jobs.find((job: { jobId: string }) => job.jobId === "mike-job-naming-ceckert").reason)
+      expect(quarantine.jobs.find((job: { jobId: string }) => job.jobId === "mixed-job-naming-fixture").reason)
         .toBe("owner-agent-mismatch");
       const reasons = Object.fromEntries(
         quarantine.jobs.map((job: { jobId: string; reason: string }) => [job.jobId, job.reason]),
@@ -405,17 +405,17 @@ describe("user cron routing quarantine", () => {
 
   it("keeps an owner automation: isolated, no session key, delivered to the Agent channel it is owned by", () => {
     const coachChannel = "c".repeat(26);
-    const defaultAgentSession = `agent:${ceckertAgent}:mattermost:group:${coachChannel}`;
+    const defaultAgentSession = `agent:${fixtureAgent}:mattermost:group:${coachChannel}`;
     const job = {
       id: "owner-automation",
       name: "weekday-brief",
       displayName: "Weekday morning brief",
-      declarationKey: `octogee:owner-automation:${ceckertAgent}:weekday-brief`,
+      declarationKey: `octogee:owner-automation:${fixtureAgent}:weekday-brief`,
       enabled: true,
       createdAtMs: 1,
       updatedAtMs: 1,
-      owner: { agentId: ceckertAgent, sessionKey: defaultAgentSession, accountId: ceckertAccount },
-      agentId: ceckertAgent,
+      owner: { agentId: fixtureAgent, sessionKey: defaultAgentSession, accountId: fixtureAccount },
+      agentId: fixtureAgent,
       sessionTarget: "isolated",
       wakeMode: "now",
       schedule: { kind: "cron", expr: "0 7 * * 1-5", tz: "America/Los_Angeles" },
@@ -424,13 +424,13 @@ describe("user cron routing quarantine", () => {
         message: "Brief me.",
         toolsAllow: ["octogee_google_calendar_events", "octogee_google_gmail_search", "octogee_google_gmail_get", "octogee_google_tasks_lists", "octogee_google_tasks_list"],
       },
-      delivery: { mode: "announce", channel: "mattermost", accountId: ceckertAccount, to: `channel:${coachChannel}` },
-      scheduledToolPolicy: { version: 1, mode: "account", ownerSessionKey: defaultAgentSession, ownerAccountId: ceckertAccount },
+      delivery: { mode: "announce", channel: "mattermost", accountId: fixtureAccount, to: `channel:${coachChannel}` },
+      scheduledToolPolicy: { version: 1, mode: "account", ownerSessionKey: defaultAgentSession, ownerAccountId: fixtureAccount },
       toolsAllowProvenance: {
         version: 1,
         source: "authenticated-requester",
         callerOrigin: { kind: "external", channel: "mattermost" },
-        channelRequester: { version: 1, channel: "mattermost", accountId: ceckertAccount, senderId: "o".repeat(26) },
+        channelRequester: { version: 1, channel: "mattermost", accountId: fixtureAccount, senderId: "o".repeat(26) },
       },
       state: {},
     };
@@ -447,15 +447,15 @@ describe("user cron routing quarantine", () => {
 
   it("keeps jobs that deliver to their own session through native user and channel targets", () => {
     const ownerPeer = "o".repeat(26);
-    const directSession = `agent:${ceckertAgent}:mattermost:direct:${ownerPeer}`;
+    const directSession = `agent:${fixtureAgent}:mattermost:direct:${ownerPeer}`;
     const direct = { owner_session_key: directSession, session_key: directSession };
     const { root } = fixture([
       row("dm-native-target", { ...direct, delivery_to: `user:${ownerPeer}` }),
       row("dm-foreign-user", { ...direct, delivery_to: `user:${"x".repeat(26)}` }),
       row("dm-as-channel", { ...direct, delivery_to: `channel:${ownerPeer}` }),
-      row("channel-native-target", { delivery_to: "channel:ceckert-channel" }),
+      row("channel-native-target", { delivery_to: "channel:fixture-channel" }),
       row("channel-foreign-channel", { delivery_to: "channel:mike-channel" }),
-      row("channel-as-user", { delivery_to: "user:ceckert-channel" }),
+      row("channel-as-user", { delivery_to: "user:fixture-channel" }),
       row("dm-foreign-failure-alert", { ...direct, delivery_to: `user:${ownerPeer}`, failure_alert_to: `user:${"x".repeat(26)}` }),
     ]);
 

@@ -22,7 +22,7 @@ const NEW_RS = "rs-new";
 function placement(uid: string, overrides: Partial<GatewayPodPlacement> = {}): GatewayPodPlacement {
   return {
     uid,
-    name: `octogee-gateway-ceckert-test-xs-98d6b8cd7-${uid}`,
+    name: `octogee-gateway-fixture-test-xs-98d6b8cd7-${uid}`,
     replicaSetUid: OLD_RS,
     nodeName: "gk3-octogee-gateway-nap-1dx2tv8d-3ce41e28-q7zd",
     instanceId: "7311234567890123456",
@@ -37,7 +37,7 @@ function replicaSet(
 ): ObservedReplicaSet {
   return {
     uid,
-    name: `octogee-gateway-ceckert-test-xs-${uid}`,
+    name: `octogee-gateway-fixture-test-xs-${uid}`,
     desiredReplicas: 1,
     observedReplicas: 1,
     ...overrides,
@@ -100,7 +100,7 @@ describe("observedPodPlacements", () => {
       readyPods: 1,
       pods: [{
         uid: "uid-a",
-        name: "octogee-gateway-ceckert-test-xs-98d6b8cd7-mg4l5",
+        name: "octogee-gateway-fixture-test-xs-98d6b8cd7-mg4l5",
         replicaSetUid: OLD_RS,
         nodeName: "gk3-octogee-gateway-nap-1dx2tv8d-3ce41e28-q7zd",
         instanceId: "7311234567890123456",
@@ -108,7 +108,7 @@ describe("observedPodPlacements", () => {
       }],
     })).toEqual([{
       uid: "uid-a",
-      name: "octogee-gateway-ceckert-test-xs-98d6b8cd7-mg4l5",
+      name: "octogee-gateway-fixture-test-xs-98d6b8cd7-mg4l5",
       replicaSetUid: OLD_RS,
       nodeName: "gk3-octogee-gateway-nap-1dx2tv8d-3ce41e28-q7zd",
       instanceId: "7311234567890123456",

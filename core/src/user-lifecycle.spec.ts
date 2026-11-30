@@ -1697,7 +1697,7 @@ const adapter = makeAdapter(state);
     expect(state.errorLogs).toContainEqual(expect.stringContaining("could not give up the key whose registration failed"));
   });
 
-  it("self-heals stale Gitea-side key on existing-key path (the ceckert bug)", async () => {
+  it("self-heals stale Gitea-side key on existing-key path (the fixture bug)", async () => {
 
 const state = makeState(
       snap({

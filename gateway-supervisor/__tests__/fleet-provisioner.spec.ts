@@ -631,18 +631,18 @@ function configuredUserLifecycleAdapter(input: {
     listProjectsNeedingClone: vi.fn(async () => []),
     log: () => undefined,
     isIsolatedGateway: () => true,
-    isConfiguredUser: (slug: string) => slug === "ceckert-test",
+    isConfiguredUser: (slug: string) => slug === "fixture-test",
     configuredUserOverlayPresent: () => true,
     uidForSlug: async () => "uid-user",
     loadUserSnapshot: async () => ({
       uid: "uid-user",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       contextTemplateKey: "default",
       planInputs: { tier: "trial" },
       gatewayId: "gw-user",
       status: "complete" as const,
       agentIds: [],
-      repoUrl: "http://gitea/octogee/ceckert-test-workspace",
+      repoUrl: "http://gitea/octogee/fixture-test-workspace",
       mattermostUserId: null,
       channels: [],
       ownerName: "User",
@@ -687,7 +687,7 @@ function configuredUserLifecycleAdapter(input: {
       input.writeMountMarker?.();
     },
     userMountMarked: () => mountMarked,
-    listLocalUserSlugs: () => mountMarked ? ["ceckert-test"] : [],
+    listLocalUserSlugs: () => mountMarked ? ["fixture-test"] : [],
   } as unknown as UserLifecycleAdapter;
   return { adapter, calls };
 }
@@ -695,28 +695,28 @@ function configuredUserLifecycleAdapter(input: {
 describe("configured user surge release", () => {
   it("matches configured user ownership against the authoritative desired roster", async () => {
     const readDesiredUsers = vi.fn(async () => new Map([
-      ["ceckert-test", { uid: "uid-user", fingerprint: "fingerprint", lane: "move" as const, ensureAllowed: true }],
+      ["fixture-test", { uid: "uid-user", fingerprint: "fingerprint", lane: "move" as const, ensureAllowed: true }],
     ]));
     const matches = createConfiguredUserAssignmentMatcher({
       readDesiredUsers,
     });
 
-    await expect(matches("ceckert-test")).resolves.toBe(true);
+    await expect(matches("fixture-test")).resolves.toBe(true);
     await expect(matches("other-user")).resolves.toBe(false);
     expect(readDesiredUsers).toHaveBeenCalledTimes(2);
   });
 
   it("keeps an unassigned prelaunch empty until canonical migration reserves it", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     try {
       let mounted = false;
       const events: string[] = [];
       const adapter = {
         isIsolatedGateway: () => true,
-        isConfiguredUser: (slug: string) => slug === "ceckert-test",
+        isConfiguredUser: (slug: string) => slug === "fixture-test",
         configuredUserOverlayPresent: () => true,
-        listLocalUserSlugs: () => mounted ? ["ceckert-test"] : [],
+        listLocalUserSlugs: () => mounted ? ["fixture-test"] : [],
         userMountMarked: () => mounted,
         hasWorkspaceGitDir: () => true,
         hasGitRemote: () => true,
@@ -773,7 +773,7 @@ describe("configured user surge release", () => {
       const attachConfiguredUserBeforeOpenClaw = vi.fn(async () => {
         events.push("attach");
         mounted = true;
-        return "ceckert-test";
+        return "fixture-test";
       });
       const surgeReadiness = {
         release: vi.fn(async () => {
@@ -807,7 +807,7 @@ describe("configured user surge release", () => {
 
       await wiring.reserveSurgeTarget({
         migrationId: "mig-user",
-        slug: "ceckert-test",
+        slug: "fixture-test",
       });
       await wiring.releaseSurgeReadiness({
         migrationId: "mig-user",
@@ -834,7 +834,7 @@ describe("configured user surge release", () => {
   });
 
   it("mounts the held imported tree before permitting OpenClaw and releases the target without waiting on its agent", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
@@ -842,9 +842,9 @@ describe("configured user surge release", () => {
       let mounted = false;
       const adapter = {
         isIsolatedGateway: () => true,
-        isConfiguredUser: (slug: string) => slug === "ceckert-test",
+        isConfiguredUser: (slug: string) => slug === "fixture-test",
         configuredUserOverlayPresent: () => true,
-        listLocalUserSlugs: () => mounted ? ["ceckert-test"] : [],
+        listLocalUserSlugs: () => mounted ? ["fixture-test"] : [],
         userMountMarked: () => mounted,
         userDefaultAgentWiredInOpenclawConfig: () => true,
         waitForAccountHealthy: async () => {
@@ -864,7 +864,7 @@ describe("configured user surge release", () => {
             mode: "held" as const,
             phase: "held" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -877,7 +877,7 @@ describe("configured user surge release", () => {
             mode: "held" as const,
             phase: "completing" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -891,7 +891,7 @@ describe("configured user surge release", () => {
             mode: "permitted" as const,
             phase: "running" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -916,7 +916,7 @@ describe("configured user surge release", () => {
         events.push("attach");
         vi.setSystemTime(Date.now() + 5_000);
         mounted = true;
-        return "ceckert-test";
+        return "fixture-test";
       });
       const configuredUserAssigned = vi.fn(async () => false);
       const log = vi.fn();
@@ -952,17 +952,17 @@ describe("configured user surge release", () => {
       ]);
       expect(vi.mocked(processGate.permit)).toHaveBeenCalledWith({
         migrationId: "mig-user",
-        slug: "ceckert-test",
+        slug: "fixture-test",
         targetPodUid: "target-pod",
       });
       expect(vi.mocked(processGate.releaseTarget)).toHaveBeenCalledWith({
         migrationId: "mig-user",
-        slug: "ceckert-test",
+        slug: "fixture-test",
         targetPodUid: "target-pod",
       });
       expect(configuredUserAssigned).not.toHaveBeenCalled();
       expect(vi.mocked(surgeReadiness.release)).not.toHaveBeenCalled();
-      expect(log).toHaveBeenCalledWith("[surge-handoff] configured user OpenClaw ready 42000ms after permit: ceckert-test");
+      expect(log).toHaveBeenCalledWith("[surge-handoff] configured user OpenClaw ready 42000ms after permit: fixture-test");
     } finally {
       vi.useRealTimers();
       vi.unstubAllEnvs();
@@ -971,7 +971,7 @@ describe("configured user surge release", () => {
 
   it("does not reconcile a released-marker target until its user process gate is permitted", async () => {
     vi.useFakeTimers();
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     try {
       let mode: "held" | "permitted" = "held";
       const logs: string[] = [];
@@ -983,7 +983,7 @@ describe("configured user surge release", () => {
           mode,
           phase: mode === "held" ? "held" as const : "running" as const,
           migrationId: "mig-user",
-          slug: "ceckert-test",
+          slug: "fixture-test",
           targetPodUid: "target-pod",
         })),
       } as unknown as SurgeOpenClawProcessSupervisorClient;
@@ -994,7 +994,7 @@ describe("configured user surge release", () => {
       });
       const getMountObserved = vi.fn(() => [] as string[]);
       const getEvictObserved = vi.fn(() => ["stale"]);
-      const readDesired = vi.fn(async () => ["ceckert-test"]);
+      const readDesired = vi.fn(async () => ["fixture-test"]);
       const add = vi.fn();
       const mount = vi.fn();
       const workspace = vi.fn();
@@ -1143,7 +1143,7 @@ describe("configured user surge release", () => {
   });
 
   it("defers target release until an actual deadline-raced user clone settles", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     try {
       const events: string[] = [];
@@ -1186,7 +1186,7 @@ describe("configured user surge release", () => {
           mode: "held" as const,
           phase: "held" as const,
           migrationId: "mig-user",
-          slug: "ceckert-test",
+          slug: "fixture-test",
           targetPodUid: "target-pod",
         })),
         claimTargetCompletion: vi.fn(async () => {
@@ -1198,7 +1198,7 @@ describe("configured user surge release", () => {
             mode: "held" as const,
             phase: "completing" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -1211,7 +1211,7 @@ describe("configured user surge release", () => {
             mode: "permitted" as const,
             phase: "running" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -1236,8 +1236,8 @@ describe("configured user surge release", () => {
         await addUserToGateway(input.adapter, "uid-user", {
           onWorkSettled: input.onWorkSettled,
         });
-        input.adapter.writeMountMarker?.("ceckert-test");
-        return "ceckert-test";
+        input.adapter.writeMountMarker?.("fixture-test");
+        return "fixture-test";
       });
       const surgeReadiness = {
         release: vi.fn(async () => {
@@ -1293,7 +1293,7 @@ describe("configured user surge release", () => {
   });
 
   it("holds reservation and release through the actual ensure stamp and marker tail", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     try {
       const events: string[] = [];
@@ -1315,7 +1315,7 @@ describe("configured user surge release", () => {
           const result = await addUserToGateway(adapter, "uid-user", { onWorkSettled });
           await finalizeConvergedMount({
             now: 1_000,
-            slug: "ceckert-test",
+            slug: "fixture-test",
             uid: "uid-user",
             desiredFingerprint: "fp-user",
             prior: undefined,
@@ -1344,7 +1344,7 @@ describe("configured user surge release", () => {
           mode: "held" as const,
           phase: "held" as const,
           migrationId: "mig-user",
-          slug: "ceckert-test",
+          slug: "fixture-test",
           targetPodUid: "target-pod",
         })),
         hydrate: vi.fn(async () => ({
@@ -1354,7 +1354,7 @@ describe("configured user surge release", () => {
           mode: "held" as const,
           phase: "held" as const,
           migrationId: "mig-user",
-          slug: "ceckert-test",
+          slug: "fixture-test",
           targetPodUid: "target-pod",
         })),
         claimTargetCompletion: vi.fn(async () => {
@@ -1366,7 +1366,7 @@ describe("configured user surge release", () => {
             mode: "held" as const,
             phase: "completing" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -1379,7 +1379,7 @@ describe("configured user surge release", () => {
             mode: "permitted" as const,
             phase: "running" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -1398,7 +1398,7 @@ describe("configured user surge release", () => {
       } as unknown as SurgeOpenClawProcessSupervisorClient;
       const attachConfiguredUserBeforeOpenClaw = vi.fn(async () => {
         events.push("attach");
-        return "ceckert-test";
+        return "fixture-test";
       });
       const surgeReadiness = {
         release: vi.fn(async () => {
@@ -1428,7 +1428,7 @@ describe("configured user surge release", () => {
       let reserved = false;
       const reservation = wiring.reserveSurgeTarget({
         migrationId: "mig-user",
-        slug: "ceckert-test",
+        slug: "fixture-test",
       }).then(() => {
         reserved = true;
       });
@@ -1467,13 +1467,13 @@ describe("configured user surge release", () => {
   });
 
   it("does not mutate a target cancelled after its completion claim", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     try {
       const counter = createProvisioningCounter();
       const request = {
         migrationId: "mig-user",
-        slug: "ceckert-test",
+        slug: "fixture-test",
         targetPodUid: "target-pod",
       };
       let state: Record<string, unknown> = {
@@ -1519,11 +1519,11 @@ describe("configured user surge release", () => {
         permit: vi.fn(),
         hold: vi.fn(),
       } as unknown as SurgeOpenClawProcessSupervisorClient;
-      const attachConfiguredUserBeforeOpenClaw = vi.fn(async () => "ceckert-test");
+      const attachConfiguredUserBeforeOpenClaw = vi.fn(async () => "fixture-test");
       const wiring = createIsolatedSurgeGateWiring({
         adapter: {
           isIsolatedGateway: () => true,
-          isConfiguredUser: (slug: string) => slug === "ceckert-test",
+          isConfiguredUser: (slug: string) => slug === "fixture-test",
           configuredUserOverlayPresent: () => true,
           listLocalUserSlugs: () => [],
           userMountMarked: () => false,
@@ -1568,13 +1568,13 @@ describe("configured user surge release", () => {
   });
 
   it("does not publish readiness when a matching hold finishes during post-permit verification", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     try {
       const counter = createProvisioningCounter();
       const request = {
         migrationId: "mig-user",
-        slug: "ceckert-test",
+        slug: "fixture-test",
         targetPodUid: "target-pod",
       };
       let state: Record<string, unknown> = {
@@ -1681,9 +1681,9 @@ describe("configured user surge release", () => {
   });
 
   it.each(["podUid", "targetPodUid", "migrationId", "slug"] as const)("does not preserve a failed target with mismatched %s", async field => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
-    const request = { migrationId: "mig-user", slug: "ceckert-test", targetPodUid: "target-pod" };
+    const request = { migrationId: "mig-user", slug: "fixture-test", targetPodUid: "target-pod" };
     const initial: SurgeOpenClawProcessGateState = { version: 1, podUid: "target-pod", role: "target", mode: "held", phase: "held", ...request };
     let state = initial;
     const processGate = {
@@ -1708,12 +1708,12 @@ describe("configured user surge release", () => {
   });
 
   it("finishes explicit cancellation while failure cleanup is already finalizing", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-cancel-"));
     tmpDirs.push(dir);
     const gate = createSurgeOpenClawProcessGate(dir);
-    const request = { migrationId: "mig-user", slug: "ceckert-test", targetPodUid: "target-pod" };
+    const request = { migrationId: "mig-user", slug: "fixture-test", targetPodUid: "target-pod" };
     const identity = { ...request, podUid: request.targetPodUid };
     const finish = Promise.withResolvers<void>();
     let finalization: Promise<SurgeOpenClawProcessGateState> | undefined;
@@ -1760,9 +1760,9 @@ describe("configured user surge release", () => {
   });
 
   it.each(["success", "retry", "cleanup-failed", "hold-lost", "assigned", "assigned-after-drain", "residue", "warm", "warm-replay", "released", "prelaunch-failed"] as const)("keeps exact cancellation custody through imported cleanup: %s", async scenario => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
-    const request = { migrationId: "cleanup-op", slug: "ceckert-test", targetPodUid: "target-pod" };
+    const request = { migrationId: "cleanup-op", slug: "fixture-test", targetPodUid: "target-pod" };
     let state: SurgeOpenClawProcessGateState = { version: 1, podUid: "target-pod", role: "target", mode: "permitted", phase: "running", ...request };
     const warm = scenario === "warm" || scenario === "warm-replay" || scenario === "prelaunch-failed";
     if (scenario === "residue" || warm) state = { version: 1, podUid: "target-pod", role: "normal", mode: warm ? "permitted" : "held", phase: warm ? "running" : "held" };
@@ -1812,10 +1812,10 @@ describe("configured user surge release", () => {
         expect(processGate.permitNormal).not.toHaveBeenCalled();
       } else if (warm) {
         await expect(cancel).resolves.toMatchObject({ role: "normal", mode: "permitted", terminalTarget: request });
-        expect(events).toEqual(["stop-normal", "reserve", "drain", "cleanup", "prelaunch:ceckert-test", "permit-normal"]);
+        expect(events).toEqual(["stop-normal", "reserve", "drain", "cleanup", "prelaunch:fixture-test", "permit-normal"]);
         if (scenario === "warm-replay") {
           await expect(wiring.unreserveSurgeTarget(request, cleanup)).resolves.toMatchObject({ role: "normal", mode: "permitted", terminalTarget: request });
-          expect(events.slice(6)).toEqual(["restop", "drain", "cleanup", "finalize", "prelaunch:ceckert-test", "permit-normal"]);
+          expect(events.slice(6)).toEqual(["restop", "drain", "cleanup", "finalize", "prelaunch:fixture-test", "permit-normal"]);
         }
       } else if (scenario === "released") {
         await expect(cancel).resolves.toMatchObject({ role: "normal", mode: "held", terminalTarget: request });
@@ -1841,10 +1841,10 @@ describe("configured user surge release", () => {
     { runtimeKind: "cluster", expectedArg: { awaitReady: false } },
     { runtimeKind: "gce-vm", expectedArg: undefined },
   ] as const)("passes awaitReady=$expectedArg on warm isolated prelaunch restart for $runtimeKind", async ({ runtimeKind, expectedArg }) => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     vi.stubEnv("GATEWAY_RUNTIME_KIND", runtimeKind);
-    const request = { migrationId: "cleanup-runtime-kind", slug: "ceckert-test", targetPodUid: "target-pod" };
+    const request = { migrationId: "cleanup-runtime-kind", slug: "fixture-test", targetPodUid: "target-pod" };
     let state: SurgeOpenClawProcessGateState = { version: 1, podUid: "target-pod", role: "normal", mode: "permitted", phase: "running" };
     const processGate = {
       status: async () => state,
@@ -1873,13 +1873,13 @@ describe("configured user surge release", () => {
   });
 
   it("reholds, drains, and finalizes a permitted target unreserve without raw fallback", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     try {
       const counter = createProvisioningCounter();
       const request = {
         migrationId: "mig-user",
-        slug: "ceckert-test",
+        slug: "fixture-test",
         targetPodUid: "target-pod",
       };
       const permitted = {
@@ -2148,7 +2148,7 @@ describe("configured user surge release", () => {
   );
 
   it("shares an in-progress target release only with the same migration and target", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     try {
       const events: string[] = [];
@@ -2159,9 +2159,9 @@ describe("configured user surge release", () => {
       let mounted = false;
       const adapter = {
         isIsolatedGateway: () => true,
-        isConfiguredUser: (slug: string) => slug === "ceckert-test",
+        isConfiguredUser: (slug: string) => slug === "fixture-test",
         configuredUserOverlayPresent: () => true,
-        listLocalUserSlugs: () => mounted ? ["ceckert-test"] : [],
+        listLocalUserSlugs: () => mounted ? ["fixture-test"] : [],
         userMountMarked: () => mounted,
         hasWorkspaceGitDir: () => true,
         hasGitRemote: () => true,
@@ -2176,7 +2176,7 @@ describe("configured user surge release", () => {
             mode: "held" as const,
             phase: "held" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -2189,7 +2189,7 @@ describe("configured user surge release", () => {
             mode: "held" as const,
             phase: "completing" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -2202,7 +2202,7 @@ describe("configured user surge release", () => {
             mode: "permitted" as const,
             phase: "running" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -2222,7 +2222,7 @@ describe("configured user surge release", () => {
         events.push("attach");
         await attach;
         mounted = true;
-        return "ceckert-test";
+        return "fixture-test";
       });
       const surgeReadiness = {
         release: vi.fn(async () => {
@@ -2967,7 +2967,7 @@ describe("createVerifyAttachPending", () => {
 describe("OpenClaw process report", () => {
   const configuredAdapter = {
     isIsolatedGateway: () => true,
-    isConfiguredUser: (slug: string) => slug === "ceckert-test",
+    isConfiguredUser: (slug: string) => slug === "fixture-test",
     configuredUserOverlayPresent: () => true,
     userMountMarked: () => false,
   } as unknown as UserLifecycleAdapter;
@@ -2984,14 +2984,14 @@ describe("OpenClaw process report", () => {
   });
 
   it("reports a hold that no move owns", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     await expect(openclawProcessReport({ adapter: configuredAdapter, processGate: gateAt({}), log: () => undefined }))
       .resolves.toEqual({ state: "held", migrationId: null });
   });
 
   it("names the move that holds it", async () => {
-    stubUserClaim("ceckert-test");
-    const processGate = gateAt({ role: "target", migrationId: "mig-1", slug: "ceckert-test", targetPodUid: "pod-1" });
+    stubUserClaim("fixture-test");
+    const processGate = gateAt({ role: "target", migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" });
     await expect(openclawProcessReport({ adapter: configuredAdapter, processGate, log: () => undefined }))
       .resolves.toEqual({ state: "held", migrationId: "mig-1" });
   });
@@ -3000,13 +3000,13 @@ describe("OpenClaw process report", () => {
     ["starting", "starting"],
     ["running", "serving"],
   ] as const)("reports a permitted OpenClaw in phase %s as %s", async (phase, expected) => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     await expect(openclawProcessReport({ adapter: configuredAdapter, processGate: gateAt({ mode: "permitted", phase }), log: () => undefined }))
       .resolves.toEqual({ state: expected, migrationId: null });
   });
 
   it("reports and logs a supervisor that does not answer", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     const log = vi.fn();
     const processGate = { status: async () => { throw new Error("connect ENOENT supervisor.sock"); } };
     await expect(openclawProcessReport({ adapter: configuredAdapter, processGate, log }))
@@ -3015,7 +3015,7 @@ describe("OpenClaw process report", () => {
   });
 
   it("answers unavailable well inside the heartbeat deadline when the supervisor accepts and never answers", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-gate-"));
     const socketPath = path.join(dir, "gate.sock");
     const accepted = new Set<net.Socket>();

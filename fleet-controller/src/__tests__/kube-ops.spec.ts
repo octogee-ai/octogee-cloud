@@ -551,19 +551,19 @@ describe("createKubeSubprocessRunner — pod identity and ReplicaSet intent", ()
           items: [
             {
               metadata: {
-                name: "octogee-gateway-ceckert-test-xs-08a5a3dd-98d6b8cd7-mg4l5",
+                name: "octogee-gateway-fixture-test-xs-08a5a3dd-98d6b8cd7-mg4l5",
                 uid: "pod-uid-mg4l5",
                 creationTimestamp: "2026-08-18T17:20:00.000Z",
                 labels: {
                   "app": "octogee-gateway",
-                  "gateway-instance": "ceckert-test-xs-08a5a3dd",
+                  "gateway-instance": "fixture-test-xs-08a5a3dd",
                   "pod-template-hash": "98d6b8cd7",
                 },
                 ownerReferences: [
                   {
                     apiVersion: "apps/v1",
                     kind: "ReplicaSet",
-                    name: "octogee-gateway-ceckert-test-xs-08a5a3dd-98d6b8cd7",
+                    name: "octogee-gateway-fixture-test-xs-08a5a3dd-98d6b8cd7",
                     uid: "rs-uid-new",
                     controller: true,
                   },
@@ -608,18 +608,18 @@ describe("createKubeSubprocessRunner — pod identity and ReplicaSet intent", ()
       items: [
         {
           metadata: {
-            name: "octogee-gateway-ceckert-test-xs-08a5a3dd-7c9f4b6d5",
+            name: "octogee-gateway-fixture-test-xs-08a5a3dd-7c9f4b6d5",
             uid: "rs-uid-old",
-            labels: { "app": "octogee-gateway", "gateway-instance": "ceckert-test-xs-08a5a3dd" },
+            labels: { "app": "octogee-gateway", "gateway-instance": "fixture-test-xs-08a5a3dd" },
           },
           spec: { replicas: 0 },
           status: { replicas: 0 },
         },
         {
           metadata: {
-            name: "octogee-gateway-ceckert-test-xs-08a5a3dd-98d6b8cd7",
+            name: "octogee-gateway-fixture-test-xs-08a5a3dd-98d6b8cd7",
             uid: "rs-uid-new",
-            labels: { "app": "octogee-gateway", "gateway-instance": "ceckert-test-xs-08a5a3dd" },
+            labels: { "app": "octogee-gateway", "gateway-instance": "fixture-test-xs-08a5a3dd" },
           },
           spec: { replicas: 1 },
           status: { replicas: 1 },
@@ -643,7 +643,7 @@ describe("createKubeSubprocessRunner — pod identity and ReplicaSet intent", ()
 
     const diagnostics = await kube.readGatewayPodDiagnosticsBatch({
       namespace: "octogee-test",
-      gatewayIds: ["ceckert-test-xs-08a5a3dd"],
+      gatewayIds: ["fixture-test-xs-08a5a3dd"],
       includeReplicaSets: true,
     });
 
@@ -657,10 +657,10 @@ describe("createKubeSubprocessRunner — pod identity and ReplicaSet intent", ()
       "-o",
       "json",
     ]);
-    const gateway = diagnostics["ceckert-test-xs-08a5a3dd"]!;
+    const gateway = diagnostics["fixture-test-xs-08a5a3dd"]!;
     expect(gateway.pods).toEqual([
       expect.objectContaining({
-        name: "octogee-gateway-ceckert-test-xs-08a5a3dd-98d6b8cd7-mg4l5",
+        name: "octogee-gateway-fixture-test-xs-08a5a3dd-98d6b8cd7-mg4l5",
         uid: "pod-uid-mg4l5",
         replicaSetUid: "rs-uid-new",
         nodeName: NODE,
@@ -675,13 +675,13 @@ describe("createKubeSubprocessRunner — pod identity and ReplicaSet intent", ()
     expect(gateway.replicaSets).toEqual([
       {
         uid: "rs-uid-old",
-        name: "octogee-gateway-ceckert-test-xs-08a5a3dd-7c9f4b6d5",
+        name: "octogee-gateway-fixture-test-xs-08a5a3dd-7c9f4b6d5",
         desiredReplicas: 0,
         observedReplicas: 0,
       },
       {
         uid: "rs-uid-new",
-        name: "octogee-gateway-ceckert-test-xs-08a5a3dd-98d6b8cd7",
+        name: "octogee-gateway-fixture-test-xs-08a5a3dd-98d6b8cd7",
         desiredReplicas: 1,
         observedReplicas: 1,
       },
@@ -694,12 +694,12 @@ describe("createKubeSubprocessRunner — pod identity and ReplicaSet intent", ()
 
     const diagnostics = await kube.readGatewayPodDiagnosticsBatch({
       namespace: "octogee-test",
-      gatewayIds: ["ceckert-test-xs-08a5a3dd", "retired-gw"],
+      gatewayIds: ["fixture-test-xs-08a5a3dd", "retired-gw"],
       includeReplicaSets: true,
     });
 
     expect(diagnostics["retired-gw"]?.replicaSets).toEqual([]);
-    expect(diagnostics["ceckert-test-xs-08a5a3dd"]?.replicaSets).toEqual([]);
+    expect(diagnostics["fixture-test-xs-08a5a3dd"]?.replicaSets).toEqual([]);
   });
 
   it("does not read ReplicaSets unless asked", async () => {
@@ -708,11 +708,11 @@ describe("createKubeSubprocessRunner — pod identity and ReplicaSet intent", ()
 
     const diagnostics = await kube.readGatewayPodDiagnosticsBatch({
       namespace: "octogee-test",
-      gatewayIds: ["ceckert-test-xs-08a5a3dd"],
+      gatewayIds: ["fixture-test-xs-08a5a3dd"],
     });
 
     expect(calls).toHaveLength(2);
-    expect(diagnostics["ceckert-test-xs-08a5a3dd"]).not.toHaveProperty("replicaSets");
+    expect(diagnostics["fixture-test-xs-08a5a3dd"]).not.toHaveProperty("replicaSets");
   });
 
   it("logs and omits ReplicaSet intent when the list is unreadable, keeping the pod observation", async () => {
@@ -724,12 +724,12 @@ describe("createKubeSubprocessRunner — pod identity and ReplicaSet intent", ()
 
     const diagnostics = await kube.readGatewayPodDiagnosticsBatch({
       namespace: "octogee-test",
-      gatewayIds: ["ceckert-test-xs-08a5a3dd"],
+      gatewayIds: ["fixture-test-xs-08a5a3dd"],
       includeReplicaSets: true,
     });
 
-    expect(diagnostics["ceckert-test-xs-08a5a3dd"]).toMatchObject({ status: "not-ready", totalPods: 1 });
-    expect(diagnostics["ceckert-test-xs-08a5a3dd"]).not.toHaveProperty("replicaSets");
+    expect(diagnostics["fixture-test-xs-08a5a3dd"]).toMatchObject({ status: "not-ready", totalPods: 1 });
+    expect(diagnostics["fixture-test-xs-08a5a3dd"]).not.toHaveProperty("replicaSets");
     expect(log).toHaveBeenCalledWith(expect.stringMatching(/kubectl get replicasets .* failed .*Forbidden/));
   });
 
@@ -743,10 +743,10 @@ describe("createKubeSubprocessRunner — pod identity and ReplicaSet intent", ()
 
     const diagnostics = await kube.readGatewayPodDiagnosticsBatch({
       namespace: "octogee-test",
-      gatewayIds: ["ceckert-test-xs-08a5a3dd"],
+      gatewayIds: ["fixture-test-xs-08a5a3dd"],
     });
 
-    expect(diagnostics["ceckert-test-xs-08a5a3dd"]?.pods[0]?.replicaSetUid).toBeNull();
+    expect(diagnostics["fixture-test-xs-08a5a3dd"]?.pods[0]?.replicaSetUid).toBeNull();
   });
 });
 

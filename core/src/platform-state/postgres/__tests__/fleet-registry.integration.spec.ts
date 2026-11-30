@@ -128,13 +128,13 @@ describe.skipIf(!dsn)("PostgreSQL fleet registry", { timeout: 30_000 }, () => {
   });
 
   it("deep-merges a partial heartbeat into the heartbeat map under server time", async () => {
-    const heartbeat = { ...runtimeRecord("walter").heartbeat, migratingIn: ["ceckert"], configStatus: { runtimeReady: false, openclawVersion: "7.1" } };
+    const heartbeat = { ...runtimeRecord("walter").heartbeat, migratingIn: ["fixture"], configStatus: { runtimeReady: false, openclawVersion: "7.1" } };
     await registry().create(runtimeRecord("walter", { heartbeat }));
     const before = await registry().get("walter");
 
     await registry().recordHeartbeat("walter", {
       status: "ready",
-      mountedCustomers: ["ceckert"],
+      mountedCustomers: ["fixture"],
       version: "1.2.3",
       configStatus: { runtimeReady: true },
     });
@@ -143,9 +143,9 @@ describe.skipIf(!dsn)("PostgreSQL fleet registry", { timeout: 30_000 }, () => {
     expect(stored?.heartbeat).toEqual({
       ...heartbeat,
       status: "ready",
-      mountedCustomers: ["ceckert"],
+      mountedCustomers: ["fixture"],
       version: "1.2.3",
-      migratingIn: ["ceckert"],
+      migratingIn: ["fixture"],
       configStatus: { runtimeReady: true, openclawVersion: "7.1" },
       lastHeartbeatAt: expect.any(Number),
     });

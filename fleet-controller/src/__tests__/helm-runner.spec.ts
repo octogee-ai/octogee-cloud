@@ -545,8 +545,8 @@ describe("createHelmSubprocessRunner — readDeployedInstances", () => {
       {
         stdout: JSON.stringify({
           gatewayId: "walter",
-          ownerUid: "uid-ceckert",
-          builderSlug: "ceckert",
+          ownerUid: "uid-fixture",
+          builderSlug: "fixture",
           imageTag: "abc1234",
           image: { repository: REPO },
           serviceAccountName: "octogee-gateway-walter",
@@ -861,7 +861,7 @@ describe("createHelmSubprocessRunner — upsertInstance", () => {
     await runner.upsertInstance({
       namespace: "octogee",
       gatewayId: "walter",
-      builderIdentity: { ownerUid: "uid-ceckert", builderSlug: "ceckert" },
+      builderIdentity: { ownerUid: "uid-fixture", builderSlug: "fixture" },
       imageRepository: REPO,
       imageTag: "3280519", // digits only — would be coerced to number by plain --set
       chartPath: "/charts/octogee-gateway",
@@ -878,7 +878,7 @@ describe("createHelmSubprocessRunner — upsertInstance", () => {
     };
     expect(stringPair("imageTag")).toBe("imageTag=3280519");
     expect(stringPair("gatewayId")).toBe("gatewayId=walter");
-    expect(args.join(" ")).not.toMatch(/ceckert/);
+    expect(args.join(" ")).not.toMatch(/fixture/);
     expect(stringPair("profile")).toBe("profile=isolated");
     expect(stringPair("sizingTier")).toBe("sizingTier=l");
     // replicas stays on --set because it's number-typed.

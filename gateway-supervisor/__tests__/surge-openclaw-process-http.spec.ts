@@ -11,7 +11,7 @@ import { FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
 
 const PRIVATE_KEY = FLEET_KEY_PAIR.privateKey;
 const PUBLIC_KEY = FLEET_KEY_PAIR.publicKey;
-const GATEWAY_ID = "user-ceckert-test";
+const GATEWAY_ID = "user-fixture-test";
 
 // The fleet controller scopes each pod-addressed signature to the gateway it addresses.
 function signForPod(jobId: string, rawBody: string, gatewayId: string = GATEWAY_ID): string {
@@ -62,7 +62,7 @@ describe("surge OpenClaw process control handlers", () => {
     const handler = createHoldSurgeOpenClawHandler({ publicKey: PUBLIC_KEY, gatewayId: GATEWAY_ID,
       configuredBuilder: () => true, processGate: { hold, resume: vi.fn(), unreserve: vi.fn(), finalizeTargetCancellation: vi.fn() },
       waitForActiveProvisioningDrain: drain });
-    const body = { migrationId: "abandoned-target", slug: "ceckert-test", targetPodUid: "old-pod",
+    const body = { migrationId: "abandoned-target", slug: "fixture-test", targetPodUid: "old-pod",
       ...(scenario === "foreign" ? { receivingPodUid: "old-pod" } : {}) };
     const res = response();
     await handler(request(body, signForPod(body.migrationId, JSON.stringify(body))) as never, res as never, vi.fn());
@@ -76,12 +76,12 @@ describe("surge OpenClaw process control handlers", () => {
     const handler = createHoldSurgeOpenClawHandler({
       publicKey: PUBLIC_KEY,
       gatewayId: GATEWAY_ID,
-      configuredBuilder: (slug) => slug === "ceckert-test",
+      configuredBuilder: (slug) => slug === "fixture-test",
       processGate: { hold, resume: vi.fn(), unreserve: vi.fn(), finalizeTargetCancellation: vi.fn() },
     });
     const body = {
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
       receivingPodUid: "target-pod",
     };
@@ -111,13 +111,13 @@ describe("surge OpenClaw process control handlers", () => {
     const handler = createHoldSurgeOpenClawHandler({
       publicKey: PUBLIC_KEY,
       gatewayId: GATEWAY_ID,
-      configuredBuilder: (slug) => slug === "ceckert-test",
+      configuredBuilder: (slug) => slug === "fixture-test",
       processGate: { hold, resume: vi.fn(), unreserve: vi.fn(), finalizeTargetCancellation: vi.fn() },
       waitForActiveProvisioningDrain,
     });
     const body = {
       migrationId: "surge-gateway-source",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
       receivingPodUid: "source-pod",
     };
@@ -161,13 +161,13 @@ describe("surge OpenClaw process control handlers", () => {
     const handler = createHoldSurgeOpenClawHandler({
       publicKey: PUBLIC_KEY,
       gatewayId: GATEWAY_ID,
-      configuredBuilder: (slug) => slug === "ceckert-test",
+      configuredBuilder: (slug) => slug === "fixture-test",
       processGate: { hold, resume: vi.fn(), unreserve: vi.fn(), finalizeTargetCancellation },
       waitForActiveProvisioningDrain,
     });
     const body = {
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
       receivingPodUid: "target-pod",
     };
@@ -206,7 +206,7 @@ describe("surge OpenClaw process control handlers", () => {
     });
     const body = {
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
       receivingPodUid: "target-pod",
     };
@@ -233,12 +233,12 @@ describe("surge OpenClaw process control handlers", () => {
     const handler = createUnreserveSurgeOpenClawHandler({
       publicKey: PUBLIC_KEY,
       gatewayId: GATEWAY_ID,
-      configuredBuilder: (slug) => slug === "ceckert-test",
+      configuredBuilder: (slug) => slug === "fixture-test",
       processGate: { hold: vi.fn(), resume: vi.fn(), unreserve, finalizeTargetCancellation: vi.fn() },
     });
     const body = {
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
       receivingPodUid: "target-pod",
     };

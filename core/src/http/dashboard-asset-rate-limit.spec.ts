@@ -6,7 +6,7 @@ import { isDashboardAssetRequest } from "@octogee/shared/types/dashboard-asset-r
 function assetRequest(overrides: Partial<Request> = {}): Request {
   return {
     method: "GET",
-    path: "/api/g/ceckert-m-1088d802/openclaw/assets/app-123.js",
+    path: "/api/g/fixture-m-1088d802/openclaw/assets/app-123.js",
     ip: "192.0.2.1",
     ...overrides,
   } as Request;

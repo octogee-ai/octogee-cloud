@@ -182,41 +182,41 @@ describe("Mattermost routing activation", () => {
     const snapshots = [
       {
         channelAccounts: { mattermost: [
-          { accountId: "ceckert-coach", running: false, connected: false, lastStartAt: null },
+          { accountId: "fixture-coach", running: false, connected: false, lastStartAt: null },
         ] },
       },
       {
         channelAccounts: { mattermost: [
-          { accountId: "ceckert-coach", running: true, connected: true, lastStartAt: null },
+          { accountId: "fixture-coach", running: true, connected: true, lastStartAt: null },
         ] },
       },
       {
         channelAccounts: { mattermost: [
-          { accountId: "ceckert-coach", running: true, connected: true, lastStartAt: 0 },
+          { accountId: "fixture-coach", running: true, connected: true, lastStartAt: 0 },
         ] },
       },
       {
         channelAccounts: { mattermost: [
-          { accountId: "ceckert-coach", running: true, connected: true, lastStartAt: 1 },
+          { accountId: "fixture-coach", running: true, connected: true, lastStartAt: 1 },
         ] },
       },
     ];
     const rpc = channelOperationRpc(
-      ["ceckert-coach"],
+      ["fixture-coach"],
       vi.fn(async () => snapshots.shift() ?? snapshots.at(-1)),
     );
 
-    const baseline = await captureMattermostRoutingActivationBaseline(rpc, ["ceckert-coach"]);
-    expect(baseline).toEqual({ "ceckert-coach": 0 });
+    const baseline = await captureMattermostRoutingActivationBaseline(rpc, ["fixture-coach"]);
+    expect(baseline).toEqual({ "fixture-coach": 0 });
     markMattermostRoutingActivationPending(
       openclawDir,
       "configured account has not started",
-      ["ceckert-coach"],
+      ["fixture-coach"],
       baseline,
     );
 
     await activatePendingMattermostRouting(rpc, openclawDir, vi.fn(), {
-      restartAccountIds: ["ceckert-coach"],
+      restartAccountIds: ["fixture-coach"],
       sleep: async () => undefined,
     });
 
@@ -233,17 +233,17 @@ describe("Mattermost routing activation", () => {
     ["negative", -1],
   ])("fails closed when a present account has a %s lastStartAt baseline", async (_label, lastStartAt) => {
     const rpc = channelOperationRpc(
-      ["ceckert-coach"],
+      ["fixture-coach"],
       vi.fn(async () => ({
         channelAccounts: { mattermost: [
-          { accountId: "ceckert-coach", running: true, connected: true, lastStartAt },
+          { accountId: "fixture-coach", running: true, connected: true, lastStartAt },
         ] },
       })),
     );
 
     await expect(
-      captureMattermostRoutingActivationBaseline(rpc, ["ceckert-coach"]),
-    ).rejects.toThrow("Mattermost account ceckert-coach has an invalid lastStartAt");
+      captureMattermostRoutingActivationBaseline(rpc, ["fixture-coach"]),
+    ).rejects.toThrow("Mattermost account fixture-coach has an invalid lastStartAt");
   });
 
   it.each([false, true])("stops removed project and evicted accounts without restarting them (afterConfigNoop=%s)", async (afterConfigNoop) => {
@@ -312,14 +312,14 @@ describe("Mattermost routing activation", () => {
     markMattermostRoutingActivationPending(
       openclawDir,
       "account binding changed",
-      ["ceckert-proj-gardyn"],
-      { "ceckert-proj-gardyn": 100 },
+      ["fixture-proj-gardyn"],
+      { "fixture-proj-gardyn": 100 },
     );
     const snapshots = [
       {
         channelAccounts: { mattermost: [
           {
-            accountId: "ceckert-proj-gardyn",
+            accountId: "fixture-proj-gardyn",
             running: true,
             connected: true,
             lastStartAt: 100,
@@ -335,7 +335,7 @@ describe("Mattermost routing activation", () => {
       {
         channelAccounts: { mattermost: [
           {
-            accountId: "ceckert-proj-gardyn",
+            accountId: "fixture-proj-gardyn",
             running: true,
             connected: true,
             lastStartAt: 101,
@@ -350,7 +350,7 @@ describe("Mattermost routing activation", () => {
       },
     ];
     const rpc = channelOperationRpc(
-      ["ceckert-proj-gardyn", "unrelated-coach"],
+      ["fixture-proj-gardyn", "unrelated-coach"],
       vi.fn(async () => snapshots.shift() ?? snapshots.at(-1)),
     );
 
@@ -367,14 +367,14 @@ describe("Mattermost routing activation", () => {
 
   it.each([false, true])("restarts a newly minted project account even when its bindings are unchanged (configNoop=%s)", async (configNoop) => {
     const openclawDir = await temporaryOpenClawDir();
-    const accountId = "ceckert-proj-orbit";
+    const accountId = "fixture-proj-orbit";
     markMattermostRoutingActivationPending(openclawDir, "project enabled", [accountId], { [accountId]: 100 });
     const rpc = channelOperationRpc([accountId], vi.fn(async () => ({
       channelAccounts: { mattermost: [{ accountId, running: true, connected: true, lastStartAt: 101 }] },
     })));
     await activateMattermostRoutingAfterConfigPatch(rpc, openclawDir, vi.fn(), {
       accountIds: [accountId], baseline: { [accountId]: 100 }, configNoop,
-      required: true, reason: "project enabled", currentSlug: "ceckert", evictionSlugs: [], restartAccountIds: [accountId],
+      required: true, reason: "project enabled", currentSlug: "fixture", evictionSlugs: [], restartAccountIds: [accountId],
     });
     expect(rpc.channelsStop).toHaveBeenCalledWith({ channel: "mattermost", accountId });
     expect(rpc.channelsStart).toHaveBeenCalledWith({ channel: "mattermost", accountId });
@@ -386,16 +386,16 @@ describe("Mattermost routing activation", () => {
     markMattermostRoutingActivationPending(
       openclawDir,
       "persisted binding may have a stale monitor",
-      ["ceckert-coach"],
-      { "ceckert-coach": 100 },
+      ["fixture-coach"],
+      { "fixture-coach": 100 },
     );
     let start = 101;
     const rpc = channelOperationRpc(
-      ["ceckert-coach", "unrelated-coach"],
+      ["fixture-coach", "unrelated-coach"],
       vi.fn(async () => ({
         channelAccounts: { mattermost: [
           {
-            accountId: "ceckert-coach",
+            accountId: "fixture-coach",
             running: true,
             connected: true,
             lastStartAt: start,
@@ -416,8 +416,8 @@ describe("Mattermost routing activation", () => {
     });
 
     await activateMattermostRoutingAfterConfigPatch(rpc, openclawDir, vi.fn(), {
-      configNoop, accountIds: ["ceckert-coach"], baseline: { "ceckert-coach": 101 },
-      required: true, reason: "persisted binding may have a stale monitor", currentSlug: "ceckert", evictionSlugs: [],
+      configNoop, accountIds: ["fixture-coach"], baseline: { "fixture-coach": 101 },
+      required: true, reason: "persisted binding may have a stale monitor", currentSlug: "fixture", evictionSlugs: [],
     });
 
     expect(rpc.channelsStop).not.toHaveBeenCalled();
@@ -430,18 +430,18 @@ describe("Mattermost routing activation", () => {
     markMattermostRoutingActivationPending(
       openclawDir,
       "persisted binding may have a stale monitor",
-      ["ceckert-coach"],
-      { "ceckert-coach": 100 },
+      ["fixture-coach"],
+      { "fixture-coach": 100 },
     );
     const rpc = channelOperationRpc(
-      ["ceckert-coach"],
+      ["fixture-coach"],
       vi.fn(async () => ({ channelAccounts: { mattermost: [] } })),
     );
     vi.mocked(rpc.channelsStop).mockRejectedValueOnce(new Error("stop refused"));
 
     await expect(
       activatePendingMattermostRouting(rpc, openclawDir, vi.fn(), {
-        restartAccountIds: ["ceckert-coach"],
+        restartAccountIds: ["fixture-coach"],
         sleep: async () => undefined,
       }),
     ).rejects.toThrow("Mattermost account restart failed");
@@ -455,15 +455,15 @@ describe("Mattermost routing activation", () => {
     markMattermostRoutingActivationPending(
       openclawDir,
       "new account binding",
-      ["ceckert-proj-gardyn"],
-      { "ceckert-proj-gardyn": 0 },
+      ["fixture-proj-gardyn"],
+      { "fixture-proj-gardyn": 0 },
     );
     const snapshots = [
       { channelAccounts: { mattermost: [] } },
       {
         channelAccounts: { mattermost: [
           {
-            accountId: "ceckert-proj-gardyn",
+            accountId: "fixture-proj-gardyn",
             running: true,
             connected: true,
             lastStartAt: 1,
@@ -472,7 +472,7 @@ describe("Mattermost routing activation", () => {
       },
     ];
     const rpc = channelOperationRpc(
-      ["ceckert-proj-gardyn"],
+      ["fixture-proj-gardyn"],
       vi.fn(async () => snapshots.shift() ?? snapshots.at(-1)),
     );
 
@@ -490,31 +490,31 @@ describe("Mattermost routing activation", () => {
     markMattermostRoutingActivationPending(
       openclawDir,
       "account bindings changed",
-      ["ceckert-coach", "ceckert-proj-gardyn"],
-      { "ceckert-coach": 100, "ceckert-proj-gardyn": 200 },
+      ["fixture-coach", "fixture-proj-gardyn"],
+      { "fixture-coach": 100, "fixture-proj-gardyn": 200 },
     );
     const snapshots = [
       {
         channelAccounts: { mattermost: [
-          { accountId: "ceckert-coach", lastStartAt: 100 },
-          { accountId: "ceckert-proj-gardyn", lastStartAt: 200 },
+          { accountId: "fixture-coach", lastStartAt: 100 },
+          { accountId: "fixture-proj-gardyn", lastStartAt: 200 },
         ] },
       },
       {
         channelAccounts: { mattermost: [
-          { accountId: "ceckert-coach", running: true, connected: true, lastStartAt: 101 },
-          { accountId: "ceckert-proj-gardyn", running: true, connected: true, lastStartAt: 200 },
+          { accountId: "fixture-coach", running: true, connected: true, lastStartAt: 101 },
+          { accountId: "fixture-proj-gardyn", running: true, connected: true, lastStartAt: 200 },
         ] },
       },
       {
         channelAccounts: { mattermost: [
-          { accountId: "ceckert-coach", running: true, connected: true, lastStartAt: 101 },
-          { accountId: "ceckert-proj-gardyn", running: true, connected: true, lastStartAt: 201 },
+          { accountId: "fixture-coach", running: true, connected: true, lastStartAt: 101 },
+          { accountId: "fixture-proj-gardyn", running: true, connected: true, lastStartAt: 201 },
         ] },
       },
     ];
     const rpc = channelOperationRpc(
-      ["ceckert-coach", "ceckert-proj-gardyn"],
+      ["fixture-coach", "fixture-proj-gardyn"],
       vi.fn(async () => snapshots.shift() ?? snapshots.at(-1)),
     );
 
@@ -533,18 +533,18 @@ describe("Mattermost routing activation", () => {
     markMattermostRoutingActivationPending(
       openclawDir,
       "account binding changed",
-      ["ceckert-coach"],
-      { "ceckert-coach": 100 },
+      ["fixture-coach"],
+      { "fixture-coach": 100 },
     );
     let statusCall = 0;
     const rpc = channelOperationRpc(
-      ["ceckert-coach"],
+      ["fixture-coach"],
       vi.fn(async () => {
         statusCall += 1;
         return {
           channelAccounts: { mattermost: [
             {
-              accountId: "ceckert-coach",
+              accountId: "fixture-coach",
               running: statusCall === 1,
               connected: statusCall === 1,
               lastStartAt: statusCall === 1 ? 100 : 101,
@@ -574,16 +574,16 @@ describe("Mattermost routing activation", () => {
     markMattermostRoutingActivationPending(
       openclawDir,
       "account binding changed",
-      ["ceckert-coach"],
-      { "ceckert-coach": 100 },
+      ["fixture-coach"],
+      { "fixture-coach": 100 },
     );
     let now = 0;
     const rpc = channelOperationRpc(
-      ["ceckert-coach"],
+      ["fixture-coach"],
       vi.fn(async () => ({
         channelAccounts: { mattermost: [
           {
-            accountId: "ceckert-coach",
+            accountId: "fixture-coach",
             running: true,
             connected: true,
             lastStartAt: now > 60_000 ? 101 : 100,
@@ -608,14 +608,14 @@ describe("Mattermost routing activation", () => {
     markMattermostRoutingActivationPending(
       openclawDir,
       "account binding changed",
-      ["ceckert-coach"],
-      { "ceckert-coach": 100 },
+      ["fixture-coach"],
+      { "fixture-coach": 100 },
     );
     const rpc = channelOperationRpc(
-      ["ceckert-coach"],
+      ["fixture-coach"],
       vi.fn(async () => ({
         channelAccounts: { mattermost: [
-          { accountId: "ceckert-coach", lastStartAt: 100 },
+          { accountId: "fixture-coach", lastStartAt: 100 },
         ] },
       })),
     );
@@ -640,15 +640,15 @@ describe("Mattermost routing activation", () => {
     markMattermostRoutingActivationPending(
       openclawDir,
       "account binding changed",
-      ["ceckert-coach"],
-      { "ceckert-coach": 100 },
+      ["fixture-coach"],
+      { "fixture-coach": 100 },
     );
     const rpc = channelOperationRpc(
-      ["ceckert-coach"],
+      ["fixture-coach"],
       vi.fn(async () => ({
         channelAccounts: { mattermost: [
           {
-            accountId: "ceckert-coach",
+            accountId: "fixture-coach",
             running: true,
             connected: true,
             lastStartAt: Number.POSITIVE_INFINITY,
@@ -675,18 +675,18 @@ describe("Mattermost routing activation", () => {
     markMattermostRoutingActivationPending(
       openclawDir,
       "first account binding",
-      ["ceckert-coach"],
-      { "ceckert-coach": 100 },
+      ["fixture-coach"],
+      { "fixture-coach": 100 },
     );
     let statusCall = 0;
     const rpc = channelOperationRpc(
-      ["ceckert-coach", "ceckert-proj-gardyn"],
+      ["fixture-coach", "fixture-proj-gardyn"],
       vi.fn(async () => {
         statusCall += 1;
         if (statusCall === 1) {
           return {
             channelAccounts: { mattermost: [
-              { accountId: "ceckert-coach", lastStartAt: 100 },
+              { accountId: "fixture-coach", lastStartAt: 100 },
             ] },
           };
         }
@@ -694,13 +694,13 @@ describe("Mattermost routing activation", () => {
           markMattermostRoutingActivationPending(
             openclawDir,
             "second account binding",
-            ["ceckert-proj-gardyn"],
-            { "ceckert-proj-gardyn": 0 },
+            ["fixture-proj-gardyn"],
+            { "fixture-proj-gardyn": 0 },
           );
           return {
             channelAccounts: { mattermost: [
               {
-                accountId: "ceckert-coach",
+                accountId: "fixture-coach",
                 running: true,
                 connected: true,
                 lastStartAt: 101,
@@ -711,16 +711,16 @@ describe("Mattermost routing activation", () => {
         if (statusCall === 3) {
           return {
             channelAccounts: { mattermost: [
-              { accountId: "ceckert-coach", lastStartAt: 101 },
-              { accountId: "ceckert-proj-gardyn", lastStartAt: 200 },
+              { accountId: "fixture-coach", lastStartAt: 101 },
+              { accountId: "fixture-proj-gardyn", lastStartAt: 200 },
             ] },
           };
         }
         return {
           channelAccounts: { mattermost: [
-            { accountId: "ceckert-coach", lastStartAt: 101 },
+            { accountId: "fixture-coach", lastStartAt: 101 },
             {
-              accountId: "ceckert-proj-gardyn",
+              accountId: "fixture-proj-gardyn",
               running: true,
               connected: true,
               lastStartAt: 201,
@@ -745,25 +745,25 @@ describe("Mattermost routing activation", () => {
     markMattermostRoutingActivationPending(
       openclawDir,
       "retired project account",
-      ["ceckert-proj-retired"],
-      { "ceckert-proj-retired": 0 },
+      ["fixture-proj-retired"],
+      { "fixture-proj-retired": 0 },
     );
     markMattermostRoutingActivationPending(
       openclawDir,
       "new project account",
-      ["ceckert-proj-new"],
-      { "ceckert-proj-new": 100 },
+      ["fixture-proj-new"],
+      { "fixture-proj-new": 100 },
     );
     const snapshots = [
       {
         channelAccounts: { mattermost: [
-          { accountId: "ceckert-proj-new", lastStartAt: 100 },
+          { accountId: "fixture-proj-new", lastStartAt: 100 },
         ] },
       },
       {
         channelAccounts: { mattermost: [
           {
-            accountId: "ceckert-proj-new",
+            accountId: "fixture-proj-new",
             running: true,
             connected: true,
             lastStartAt: 101,
@@ -772,7 +772,7 @@ describe("Mattermost routing activation", () => {
       },
     ];
     const rpc = channelOperationRpc(
-      ["ceckert-proj-new"],
+      ["fixture-proj-new"],
       vi.fn(async () => snapshots.shift() ?? snapshots.at(-1)),
     );
     let now = Date.now();
@@ -796,8 +796,8 @@ describe("Mattermost routing activation", () => {
     markMattermostRoutingActivationPending(
       openclawDir,
       "new account binding",
-      ["ceckert-coach"],
-      { "ceckert-coach": 100 },
+      ["fixture-coach"],
+      { "fixture-coach": 100 },
     );
     const marker = (await fs.readdir(openclawDir)).find((entry) =>
       entry.startsWith(".mattermost-routing-restart-required.json") &&
@@ -810,13 +810,13 @@ describe("Mattermost routing activation", () => {
     const snapshots = [
       {
         channelAccounts: { mattermost: [
-          { accountId: "ceckert-coach", lastStartAt: 100 },
+          { accountId: "fixture-coach", lastStartAt: 100 },
         ] },
       },
       {
         channelAccounts: { mattermost: [
           {
-            accountId: "ceckert-coach",
+            accountId: "fixture-coach",
             running: true,
             connected: true,
             lastStartAt: 101,
@@ -825,7 +825,7 @@ describe("Mattermost routing activation", () => {
       },
     ];
     const rpc = channelOperationRpc(
-      ["ceckert-coach"],
+      ["fixture-coach"],
       vi.fn(async () => snapshots.shift() ?? snapshots.at(-1)),
     );
 

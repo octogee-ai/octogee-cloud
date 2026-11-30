@@ -60,13 +60,13 @@ function user(slug: string, gatewayId: string, mattermostUserId: string) {
 
 function fixture(now: number) {
   const docs = new RecordingDocuments({
-    "gateways/walter": isolatedRoot("walter", "uid-owner", "ceckert"),
+    "gateways/walter": isolatedRoot("walter", "uid-owner", "fixture"),
     "gateways/walter/assignments/uid-owner": {
-      uid: "uid-owner", slug: "ceckert", gatewayId: "walter", source: "onboarding", state: "serving",
+      uid: "uid-owner", slug: "fixture", gatewayId: "walter", source: "onboarding", state: "serving",
       epoch: 1, createdAt: 1, updatedAt: 1, updatedByOperationId: null,
     },
     "glmGateways/walter": servingRuntime("walter", now),
-    "users/uid-owner": user("ceckert", "walter", OWNER_MM),
+    "users/uid-owner": user("fixture", "walter", OWNER_MM),
     "gateways/shared-0": {
       ...isolatedRoot("shared-0", "", ""),
       profile: "standard", gatewayClass: "shared", imageProfile: "standard",
@@ -74,7 +74,7 @@ function fixture(now: number) {
     },
     "glmGateways/shared-0": servingRuntime("shared-0", now),
     "users/uid-shared": user("lin", "shared-0", SHARED_MM),
-    "users/uid-stranger": user("ceckert", "walter", STRANGER_MM),
+    "users/uid-stranger": user("fixture", "walter", STRANGER_MM),
   });
   return { docs, store: createDocumentFixtureStore(docs) };
 }
@@ -102,10 +102,10 @@ function commandApp(store: PlatformStateStore, commandTokenMatches = vi.fn(async
 function slashCommand(mattermostUserId: string, token = COMMAND_TOKEN): string {
   return new URLSearchParams({
     channel_id: "channelid00000000000000000",
-    channel_name: "ceckert-coach",
+    channel_name: "fixture-coach",
     command: "/ui",
     response_url: "http://mattermost:8065/hooks/commands/x",
-    team_domain: "ceckert",
+    team_domain: "fixture",
     team_id: TEAM,
     text: "",
     token,
@@ -174,7 +174,7 @@ describe("Mattermost /ui command", () => {
     expect(commandTokenMatches).toHaveBeenCalledWith({ teamId: TEAM, trigger: "ui", token: COMMAND_TOKEN });
     const tickets = ticketPaths(docs);
     expect(tickets).toHaveLength(1);
-    expect(docs.get(tickets[0]!)).toMatchObject({ uid: "uid-owner", gatewayId: "walter", workspaceSlug: "ceckert" });
+    expect(docs.get(tickets[0]!)).toMatchObject({ uid: "uid-owner", gatewayId: "walter", workspaceSlug: "fixture" });
   });
 
   it("refuses a user on a shared gateway: the Control UI is for isolated gateways only", async () => {
@@ -216,7 +216,7 @@ describe("Mattermost /ui command", () => {
 
     const first = await redeem();
     expect(first.status).toBe(200);
-    expect(first.body).toMatchObject({ uid: "uid-owner", gatewayId: "walter", workspaceSlug: "ceckert" });
+    expect(first.body).toMatchObject({ uid: "uid-owner", gatewayId: "walter", workspaceSlug: "fixture" });
     const replay = await redeem();
     expect([replay.status, replay.body]).toEqual([404, { error: "ticket-invalid" }]);
   });

@@ -8,17 +8,17 @@ vi.mock("../config.js", async () => {
   return { ...actual, log: vi.fn() };
 });
 
-const SLUG = "ceckert";
+const SLUG = "fixture";
 const AGENT_ID = `octogee-${SLUG}-coach`;
 const ACCOUNT_ID = `${SLUG}-coach`;
 
 function mkMmUpdate(extra: Record<string, any> = {}): Record<string, any> {
   return {
-    "mattermost.userId": "mm-ceckert",
+    "mattermost.userId": "mm-fixture",
     "mattermost.channelId": "ch-coach-dm",
     "mattermost.generalChannelId": "ch-general",
     "mattermost.adminChannelId": "ch-admin",
-    _coachPersonalToken: "tok-ceckert-abc123",
+    _coachPersonalToken: "tok-fixture-abc123",
     ...extra,
   };
 }

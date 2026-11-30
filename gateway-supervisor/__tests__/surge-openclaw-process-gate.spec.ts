@@ -86,7 +86,7 @@ describe("surge OpenClaw process gate", () => {
     const request = {
       podUid: "source-pod",
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
     };
 
@@ -107,7 +107,7 @@ describe("surge OpenClaw process gate", () => {
   it("retains completion-started evidence across a target rehold and supervisor restart", async () => {
     const openclawDir = await temporaryOpenClawDir();
     const gate = createSurgeOpenClawProcessGate(openclawDir);
-    const request = { podUid: "target-pod", migrationId: "surge-gateway-target", slug: "ceckert-test", targetPodUid: "target-pod" };
+    const request = { podUid: "target-pod", migrationId: "surge-gateway-target", slug: "fixture-test", targetPodUid: "target-pod" };
     await gate.ensure({ podUid: "target-pod", readinessReleased: false });
     await gate.hydrateTarget(request);
     expect(await gate.claimTargetCompletion(request)).toMatchObject({ completionStarted: true });
@@ -130,7 +130,7 @@ describe("surge OpenClaw process gate", () => {
     const request = {
       podUid: "target-pod",
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
     };
 
@@ -157,7 +157,7 @@ describe("surge OpenClaw process gate", () => {
     const finished = {
       podUid: "target-pod",
       migrationId: "surge-gateway-finished",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
     };
     const next = { ...finished, migrationId: "surge-gateway-next", targetPodUid: "other-target" };
@@ -182,7 +182,7 @@ describe("surge OpenClaw process gate", () => {
     const request = {
       podUid: "target-pod",
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
     };
 
@@ -208,7 +208,7 @@ describe("surge OpenClaw process gate", () => {
     const request = {
       podUid: "target-pod",
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
     };
 
@@ -237,7 +237,7 @@ describe("surge OpenClaw process gate", () => {
     const request = {
       podUid: "pod-a",
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "pod-a",
     };
 
@@ -289,7 +289,7 @@ describe("surge OpenClaw process gate", () => {
     const request = {
       podUid: "target-pod",
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
     };
 
@@ -310,7 +310,7 @@ describe("surge OpenClaw process gate", () => {
     const request = {
       podUid: "target-pod",
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
     };
     await gate.ensure({ podUid: request.podUid, readinessReleased: false });
@@ -613,12 +613,12 @@ describe("surge OpenClaw process supervisor", () => {
   });
 
   it.each(["retry", "cancel"] as const)("retains failed user database admission for an explicit %s", async scenario => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     const openclawDir = await temporaryOpenClawDir();
     const socketPath = path.join(os.tmpdir(), `oc-gate-${randomUUID()}.sock`);
     const readiness = createSurgeReadinessGate(openclawDir, "target-pod");
-    const request = { migrationId: "surge-admission-retry", slug: "ceckert-test", targetPodUid: "target-pod" };
+    const request = { migrationId: "surge-admission-retry", slug: "fixture-test", targetPodUid: "target-pod" };
     const children: FakeChild[] = [];
     const credentials = path.join(openclawDir, "synthetic-client-credentials");
     const prepareDatabases = vi.fn(async () => {
@@ -742,7 +742,7 @@ describe("surge OpenClaw process supervisor", () => {
       healthTimeoutMs: 100,
     });
     const client = createSurgeOpenClawProcessSupervisorClient(openclawDir, { socketPath });
-    const request = { migrationId: "surge-gateway-orphan", slug: "ceckert-test", targetPodUid: "target-pod" };
+    const request = { migrationId: "surge-gateway-orphan", slug: "fixture-test", targetPodUid: "target-pod" };
     try {
       await client.hydrate(request);
       await client.claimTargetCompletion(request);
@@ -778,7 +778,7 @@ describe("surge OpenClaw process supervisor", () => {
     const client = createSurgeOpenClawProcessSupervisorClient(openclawDir, { socketPath });
     const request = {
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
     };
 
@@ -826,7 +826,7 @@ describe("surge OpenClaw process supervisor", () => {
     const client = createSurgeOpenClawProcessSupervisorClient(openclawDir, { socketPath });
     const request = {
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
     };
 
@@ -938,7 +938,7 @@ describe("surge OpenClaw process supervisor", () => {
     const client = createSurgeOpenClawProcessSupervisorClient(openclawDir, { socketPath });
     const request = {
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
     };
 
@@ -993,7 +993,7 @@ describe("surge OpenClaw process supervisor", () => {
     const client = createSurgeOpenClawProcessSupervisorClient(openclawDir, { socketPath });
     const request = {
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
     };
 
@@ -1027,7 +1027,7 @@ describe("surge OpenClaw process supervisor", () => {
     const client = createSurgeOpenClawProcessSupervisorClient(openclawDir, { socketPath });
     const request = {
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
     };
 
@@ -1078,7 +1078,7 @@ describe("surge OpenClaw process supervisor", () => {
     const client = createSurgeOpenClawProcessSupervisorClient(openclawDir, { socketPath });
     const request = {
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
     };
 

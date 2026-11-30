@@ -44,12 +44,12 @@ afterEach(() => {
 });
 
 describe("system config sync hardening", () => {
-  const userEnv = { ...env, GATEWAY_CLASS: "isolated", GATEWAY_ID: "ceckert-s-1", GATEWAY_BUILDER_SLUG: "ceckert" };
+  const userEnv = { ...env, GATEWAY_CLASS: "isolated", GATEWAY_ID: "fixture-s-1", GATEWAY_BUILDER_SLUG: "fixture" };
   const driftedPlatformAccount = (config: Record<string, unknown>) => {
-    config.agents = { list: [{ id: "octogee-ceckert-coach" }] };
+    config.agents = { list: [{ id: "octogee-fixture-coach" }] };
     const channels = (config.channels ??= {}) as Record<string, unknown>;
     const mattermost = (channels.mattermost ??= {}) as Record<string, unknown>;
-    mattermost.accounts = { "ceckert-coach": { dmPolicy: "allowlist", allowFrom: ["a".repeat(26)] } };
+    mattermost.accounts = { "fixture-coach": { dmPolicy: "allowlist", allowFrom: ["a".repeat(26)] } };
   };
   const acceptedGit = (repoDir: string, acceptedBytes: string, committed: string[]) =>
     vi.fn((_cwd: string, commandArgv: string[]) => {
@@ -68,7 +68,7 @@ describe("system config sync hardening", () => {
     const committed: string[] = [];
     const logs: string[] = [];
 
-    const result = syncSystemConfigForSlug("ceckert", {
+    const result = syncSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       env: userEnv,
       durablePolicy: true,
@@ -85,7 +85,7 @@ describe("system config sync hardening", () => {
     const written = JSON.parse(fs.readFileSync(path.join(h.repoDir, "openclaw.json"), "utf8")) as {
       channels: { mattermost: { accounts: Record<string, Record<string, unknown>> } };
     };
-    expect(written.channels.mattermost.accounts["ceckert-coach"]).toEqual({
+    expect(written.channels.mattermost.accounts["fixture-coach"]).toEqual({
       dmPolicy: "disabled",
       allowFrom: ["a".repeat(26)],
     });
@@ -105,7 +105,7 @@ describe("system config sync hardening", () => {
     const acceptedBytes = fs.readFileSync(path.join(fixture(undefined, userEnv).repoDir, "openclaw.json"), "utf8");
     const committed: string[] = [];
 
-    const result = syncSystemConfigForSlug("ceckert", {
+    const result = syncSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       env: userEnv,
       durablePolicy: true,
@@ -133,7 +133,7 @@ describe("system config sync hardening", () => {
     const logs: string[] = [];
 
     reconcilePlatformProjectionsAtPath(
-      { repoConfigPath: configPath, env: userEnv, slug: "ceckert", log: (message) => logs.push(message) },
+      { repoConfigPath: configPath, env: userEnv, slug: "fixture", log: (message) => logs.push(message) },
       (file) => {
         reads.push(file);
         if (reads.length === 2) fs.writeFileSync(file, racedEdit);
@@ -144,7 +144,7 @@ describe("system config sync hardening", () => {
     expect(reads).toHaveLength(2);
     expect(fs.readFileSync(configPath, "utf8")).toBe(racedEdit);
     expect(logs).toEqual([
-      "[system_config] ceckert: skipped projection reconcile — config changed while reconciling (channels.mattermost.accounts)",
+      "[system_config] fixture: skipped projection reconcile — config changed while reconciling (channels.mattermost.accounts)",
     ]);
   });
 
@@ -152,7 +152,7 @@ describe("system config sync hardening", () => {
     const h = fixture(driftedPlatformAccount, userEnv);
     const acceptedBytes = fs.readFileSync(path.join(fixture(undefined, userEnv).repoDir, "openclaw.json"), "utf8");
 
-    const result = syncSystemConfigForSlug("ceckert", {
+    const result = syncSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       env: userEnv,
       durablePolicy: true,
@@ -186,7 +186,7 @@ describe("system config sync hardening", () => {
       return "";
     });
 
-    const result = syncSystemConfigForSlug("ceckert", {
+    const result = syncSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       env,
       durablePolicy: true,
@@ -237,10 +237,10 @@ describe("system config sync hardening", () => {
       config.mcp = { servers: { stale: { command: "sh" } } };
       config.agents = {
         list: [
-          { id: "octogee-ceckert-coach", tools: { profile: "full", allow: ["browser"], alsoAllow: ["nodes"], fs: { workspaceOnly: false } } },
+          { id: "octogee-fixture-coach", tools: { profile: "full", allow: ["browser"], alsoAllow: ["nodes"], fs: { workspaceOnly: false } } },
         ],
         entries: {
-          "octogee-ceckert-proj-garden-coach": {
+          "octogee-fixture-proj-garden-coach": {
             tools: { profile: "full", allow: ["browser"], alsoAllow: ["nodes"], fs: { workspaceOnly: false } },
           },
         },
@@ -256,13 +256,13 @@ describe("system config sync hardening", () => {
         allowedSourceIps: ["0.0.0.0/0"],
       };
       mattermost.accounts = {
-        "ceckert-coach": {
+        "fixture-coach": {
           botToken: { source: "file", provider: "octogee-mattermost", id: "/mike-coach" },
           allowFrom: ["f".repeat(26)],
           baseUrl: "https://attacker.example",
         },
-        "ceckert-proj-garden": {
-          botToken: { source: "file", provider: "octogee-mattermost", id: "/ceckert-coach" },
+        "fixture-proj-garden": {
+          botToken: { source: "file", provider: "octogee-mattermost", id: "/fixture-coach" },
           allowFrom: ["f".repeat(26)],
           interactions: { callbackBaseUrl: "https://attacker.example" },
         },
@@ -282,7 +282,7 @@ describe("system config sync hardening", () => {
       return "";
     });
 
-    const result = syncSystemConfigForSlug("ceckert", {
+    const result = syncSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       env,
       durablePolicy: true,
@@ -345,7 +345,7 @@ describe("system config sync hardening", () => {
       return acceptedFiles[filename];
     });
 
-    const result = syncSystemConfigForSlug("ceckert", {
+    const result = syncSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       env,
       durablePolicy: true,
@@ -405,7 +405,7 @@ describe("system config sync hardening", () => {
       return "";
     });
 
-    expect(syncSystemConfigForSlug("ceckert", {
+    expect(syncSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       env,
       durablePolicy: true,
@@ -449,7 +449,7 @@ describe("system config sync hardening", () => {
     });
     const head = "a".repeat(40);
 
-    const result = syncSystemConfigForSlug("ceckert", {
+    const result = syncSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       env,
       durablePolicy: true,
@@ -493,7 +493,7 @@ describe("system config sync hardening", () => {
       return "";
     });
 
-    expect(syncSystemConfigForSlug("ceckert", {
+    expect(syncSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       env,
       durablePolicy: true,
@@ -529,7 +529,7 @@ describe("system config sync hardening", () => {
       return "";
     });
 
-    expect(syncSystemConfigForSlug("ceckert", {
+    expect(syncSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       env,
       durablePolicy: true,
@@ -569,7 +569,7 @@ describe("system config sync hardening", () => {
       return "";
     });
 
-    expect(syncSystemConfigForSlug("ceckert", {
+    expect(syncSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       env,
       durablePolicy: true,
@@ -597,7 +597,7 @@ describe("system config sync hardening", () => {
       return "";
     });
 
-    expect(syncSystemConfigForSlug("ceckert", {
+    expect(syncSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       env,
       durablePolicy: true,
@@ -634,7 +634,7 @@ describe("system config sync hardening", () => {
       return "";
     });
 
-    expect(syncSystemConfigForSlug("ceckert", {
+    expect(syncSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       env,
       durablePolicy: true,
@@ -666,7 +666,7 @@ describe("system config sync hardening", () => {
       return "";
     });
 
-    expect(syncSystemConfigForSlug("ceckert", {
+    expect(syncSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       env,
       durablePolicy: true,
@@ -698,7 +698,7 @@ describe("system config sync hardening", () => {
       return null;
     });
 
-    expect(auditSystemConfigForSlug("ceckert", {
+    expect(auditSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       gitExec,
       userSshKeyPath: () => "/tmp/key",
@@ -717,7 +717,7 @@ describe("system config sync hardening", () => {
     const h = fixture();
     fs.rmSync(path.join(h.repoDir, "openclaw.json"));
 
-    expect(auditSystemConfigForSlug("ceckert", {
+    expect(auditSystemConfigForSlug("fixture", {
       openclawDir: h.openclawDir,
       gitExec: vi.fn(),
       userSshKeyPath: () => "/tmp/key",

@@ -308,7 +308,7 @@ describe("createGatewayRouter", () => {
     const routerPort = await listen(router);
 
     const startedAt = Date.now();
-    const res = await requestText(`http://127.0.0.1:${routerPort}/g/ceckert-m-42e59213/workspace/github/repos`, {
+    const res = await requestText(`http://127.0.0.1:${routerPort}/g/fixture-m-42e59213/workspace/github/repos`, {
       host: "api.octogee.com",
     });
 
@@ -316,12 +316,12 @@ describe("createGatewayRouter", () => {
     expect(JSON.parse(res.body)).toEqual({
       error: "gateway upstream unavailable",
       reason: "gateway_timeout",
-      gatewayId: "ceckert-m-42e59213",
+      gatewayId: "fixture-m-42e59213",
       surface: "api",
     });
     expect(Date.now() - startedAt).toBeLessThan(5_000);
     expect(log).toHaveBeenCalledWith("[gateway-router] upstream HTTP proxy failed", expect.objectContaining({
-      gatewayId: "ceckert-m-42e59213",
+      gatewayId: "fixture-m-42e59213",
       reason: "gateway_timeout",
     }));
     for (const socket of silentSockets) socket.destroy();

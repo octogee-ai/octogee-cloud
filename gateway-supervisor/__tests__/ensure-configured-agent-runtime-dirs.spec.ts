@@ -29,11 +29,11 @@ describe("configured user agent runtime directories", () => {
     fs.writeFileSync(configPath, JSON.stringify({
       agents: {
         list: [
-          { id: "octogee-ceckert-test-coach" },
+          { id: "octogee-fixture-test-coach" },
           { id: "discord-helper" },
         ],
         entries: {
-          "octogee-ceckert-test-coach": {},
+          "octogee-fixture-test-coach": {},
           "discord-helper": {},
           "deploy-bot": {},
         },
@@ -43,11 +43,11 @@ describe("configured user agent runtime directories", () => {
     expect(ensureConfiguredAgentRuntimeDirs({ configPath, agentsDir })).toEqual([
       "deploy-bot",
       "discord-helper",
-      "octogee-ceckert-test-coach",
+      "octogee-fixture-test-coach",
     ]);
     expect(fs.statSync(path.join(agentsDir, "deploy-bot", "agent")).mode & 0o777).toBe(0o700);
     expect(fs.statSync(path.join(agentsDir, "discord-helper", "agent")).mode & 0o777).toBe(0o700);
-    expect(fs.statSync(path.join(agentsDir, "octogee-ceckert-test-coach", "agent")).mode & 0o777).toBe(0o700);
+    expect(fs.statSync(path.join(agentsDir, "octogee-fixture-test-coach", "agent")).mode & 0o777).toBe(0o700);
   });
 
   it("uses the current keyed roster and rejects noncanonical portable agent IDs", () => {
@@ -55,7 +55,7 @@ describe("configured user agent runtime directories", () => {
     fs.writeFileSync(configPath, JSON.stringify({
       agents: {
         entries: {
-          "octogee-ceckert-test-coach": {},
+          "octogee-fixture-test-coach": {},
           "../../outside": {},
           "has.dot": {},
           "_not-an-id": {},
@@ -65,13 +65,13 @@ describe("configured user agent runtime directories", () => {
     }));
 
     expect(configuredSafeAgentIds(JSON.parse(fs.readFileSync(configPath, "utf8")))).toEqual([
-      "octogee-ceckert-test-coach",
+      "octogee-fixture-test-coach",
     ]);
     expect(() => ensureConfiguredAgentRuntimeDirs({ configPath, agentsDir })).toThrow(
       "portable canonical id",
     );
     expect(fs.existsSync(path.join(agentsDir, "has.dot", "agent"))).toBe(false);
-    expect(fs.existsSync(path.join(agentsDir, "octogee-ceckert-test-coach", "agent"))).toBe(false);
+    expect(fs.existsSync(path.join(agentsDir, "octogee-fixture-test-coach", "agent"))).toBe(false);
     expect(fs.existsSync(path.join(root, "outside", "agent"))).toBe(false);
     expect(fs.existsSync(path.join(agentsDir, "_not-an-id", "agent"))).toBe(false);
     expect(fs.existsSync(path.join(agentsDir, "legacy-agent", "agent"))).toBe(false);

@@ -79,7 +79,7 @@ describe("heartbeatReportIsRedundant — a converged poll writes nothing", () =>
   const INTERNAL_URL = "http://octogee-gateway-walter.octogee.svc.cluster.local:18789";
   const REPORTED = {
     status: "ready",
-    mountedCustomers: ["ceckert"],
+    mountedCustomers: ["fixture"],
     startedAt: 42,
     version: "abc1234",
     openclawVersion: "2026.7.1",
@@ -112,7 +112,7 @@ describe("heartbeatReportIsRedundant — a converged poll writes nothing", () =>
 
   it.each([
     ["status", { status: "degraded" }],
-    ["mountedCustomers", { mountedCustomers: ["ceckert", "walter"] }],
+    ["mountedCustomers", { mountedCustomers: ["fixture", "walter"] }],
     ["startedAt", { startedAt: 41 }],
     ["version", { version: "0000000" }],
     ["openclawVersion", { openclawVersion: "2026.7.0" }],

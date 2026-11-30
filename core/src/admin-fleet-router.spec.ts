@@ -201,8 +201,8 @@ describe("projectGatewaySummary — pod replacement projection", () => {
 
   function summaryWith(podReplacements: unknown) {
     return projectGatewaySummary(
-      { id: "ceckert-test-s", data: () => ({ gatewayId: "ceckert-test-s" }) },
-      { gatewayId: "ceckert-test-s", podReplacements },
+      { id: "fixture-test-s", data: () => ({ gatewayId: "fixture-test-s" }) },
+      { gatewayId: "fixture-test-s", podReplacements },
       NOW,
     );
   }
@@ -1669,7 +1669,7 @@ describe("fleet gateway projection", () => {
             imageRepository: "us-central1-docker.pkg.dev/octogee/octogee/gateway",
             imageTag: "1234567",
           },
-          heartbeat: { status: "ready", mountedCustomers: ["ceckert"] },
+          heartbeat: { status: "ready", mountedCustomers: ["fixture"] },
           lastError: { message: null, at: null },
         },
         default: {
@@ -2106,13 +2106,13 @@ describe("default placement", () => {
     const { app } = mkAdminFleetRouteApp({
       config: { defaultGatewayId: "default-blue" },
       users: {
-        "uid-ceckert": {
-          username: "ceckert",
-          email: "ceckert@example.com",
+        "uid-fixture": {
+          username: "fixture",
+          email: "fixture@example.com",
           builderSubscription: { tier: "pro", status: "active" },
           provisioning: {
             openclaw: {
-              slug: "ceckert",
+              slug: "fixture",
               gatewayId: "walter-blue",
               activationLease: {
                 leaseId: "lease-one",
@@ -2128,27 +2128,27 @@ describe("default placement", () => {
       },
       gateways: {
         "default-blue": durableGatewayRoot("default-blue", { liveRelease: 1 }),
-        "walter-blue": isolatedGatewayRoot("walter-blue", "uid-ceckert", "ceckert", {
+        "walter-blue": isolatedGatewayRoot("walter-blue", "uid-fixture", "fixture", {
           allocation: {
             kind: "disposable-builder",
             schemaVersion: 1,
             leaseId: "lease-one",
             generation: 1,
-            claimedByUid: "uid-ceckert",
+            claimedByUid: "uid-fixture",
           },
         }),
       },
       glmGateways: {
         "default-blue": runtimeDoc("default-blue"),
-        "walter-blue": runtimeDoc("walter-blue", { status: "ready", mountedCustomers: ["ceckert"] }),
+        "walter-blue": runtimeDoc("walter-blue", { status: "ready", mountedCustomers: ["fixture"] }),
       },
     });
 
     const res = await request(app).get("/placement").expect(200);
 
-    const user = res.body.users.find((user: { id: string }) => user.id === "uid-ceckert");
+    const user = res.body.users.find((user: { id: string }) => user.id === "uid-fixture");
     expect(user).toMatchObject({
-      id: "uid-ceckert",
+      id: "uid-fixture",
       assignedGatewayId: "walter-blue",
       mountedGatewayId: "walter-blue",
       policyTargetGatewayId: "walter-blue",
