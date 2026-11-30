@@ -87,7 +87,6 @@ export interface StrandedSourceGatewayDeps {
 export declare function strandedSourceGatewayCalls(deps: StrandedSourceGatewayDeps): StrandedSourceGatewayCalls;
 export type ScheduleTransferStatus = "none" | "unresolved" | "restored";
 declare const RETRY_FENCE_KIND = "schedule-restore-retry";
-export declare function scheduleRestoreRetryLeaseMs(schedules: number): number;
 export interface ScheduleRestoreRetryFence {
     kind: typeof RETRY_FENCE_KIND;
     auditId: string;
@@ -95,7 +94,6 @@ export interface ScheduleRestoreRetryFence {
     gatewayId: string;
     failedMoveId: string;
     takenAt: number;
-    expiresAt: number;
     outcome: "pending" | "unknown";
 }
 export interface ScheduleRecovery {
@@ -110,7 +108,7 @@ export interface ScheduleRecovery {
     schedules: number;
     restoreAttemptedAt: number | null;
     restoreFailures: ScheduleRestoreFailureRecord[];
-    retryFence: Pick<ScheduleRestoreRetryFence, "auditId" | "takenAt" | "expiresAt" | "outcome"> | null;
+    retryFence: Pick<ScheduleRestoreRetryFence, "auditId" | "takenAt" | "outcome"> | null;
 }
 export interface ScheduleRestoreRetried {
     uid: string;
@@ -120,7 +118,12 @@ export interface ScheduleRestoreRetried {
     schedulesRestored: ScheduleTransferRestored | "unknown";
     alreadyRestored: boolean;
     fence: "none" | "released" | "held-outcome-unknown";
-    fenceExpiresAt?: number;
+}
+export interface ScheduleRestoreRetryFenceReleased {
+    uid: string;
+    releasedAuditId: string;
+    outcome: ScheduleRestoreRetryFence["outcome"];
+    takenAt: number;
 }
 export interface ScheduleRestoreRetryDeps {
     store: PlatformStateStore;
@@ -129,7 +132,12 @@ export interface ScheduleRestoreRetryDeps {
     now?: () => number;
 }
 export declare function readScheduleRecovery(store: PlatformStateStore, uid: string): Promise<ScheduleRecovery>;
-export declare function readScheduleRestoreRetry(store: PlatformStateStore, uid: string, now: number): Promise<ScheduleRecovery>;
+export declare function readScheduleRestoreRetry(store: PlatformStateStore, uid: string): Promise<ScheduleRecovery>;
 export declare function retryScheduleRestore(deps: ScheduleRestoreRetryDeps, expected: ScheduleRecovery, auditId: string): Promise<ScheduleRestoreRetried>;
-export declare function scheduleRestoreRetryOutcome(retried: Pick<ScheduleRestoreRetried, "slug" | "gatewayId" | "failedMoveId" | "schedulesRestored" | "fence" | "fenceExpiresAt">): NormalFleetMutationResult;
+export declare function scheduleRestoreRetryOutcome(retried: Pick<ScheduleRestoreRetried, "slug" | "gatewayId" | "failedMoveId" | "schedulesRestored" | "fence">): NormalFleetMutationResult;
+export declare function readScheduleRestoreRetryFence(store: PlatformStateStore, uid: string, expectedAuditId: string): Promise<Pick<ScheduleRestoreRetryFence, "auditId" | "takenAt" | "outcome" | "gatewayId" | "failedMoveId">>;
+export declare function releaseScheduleRestoreRetryFence(deps: {
+    store: PlatformStateStore;
+    log: (message: string) => void;
+}, uid: string, expectedAuditId: string): Promise<ScheduleRestoreRetryFenceReleased>;
 export {};

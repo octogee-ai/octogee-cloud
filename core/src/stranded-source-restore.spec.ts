@@ -11,7 +11,7 @@ import {
   StrandedSourceResumeFailed,
   readScheduleRecovery,
   readScheduleRestoreRetry,
-  scheduleRestoreRetryLeaseMs,
+  releaseScheduleRestoreRetryFence,
   readStrandedSource,
   restoreStrandedSourceServing,
   retryScheduleRestore,
@@ -1103,13 +1103,14 @@ describe("the schedule restore of a failed move whose source serves again", () =
     return {
       store, schedules, clientFor, deps, log,
       read: () => readScheduleRecovery(store, UID),
-      retry: async () => retryScheduleRestore(deps, await readScheduleRestoreRetry(store, UID, now), AUDIT),
+      retry: async () => retryScheduleRestore(deps, await readScheduleRestoreRetry(store, UID), AUDIT),
+      release: (expectedAuditId: string) => releaseScheduleRestoreRetryFence({ store, log }, UID, expectedAuditId),
     };
   }
 
   const retryFence = (fields: Row = {}): Row => ({
     kind: "schedule-restore-retry", auditId: AUDIT, uid: UID, gatewayId: SOURCE, failedMoveId: OP, takenAt: RETRY_NOW,
-    expiresAt: RETRY_NOW + scheduleRestoreRetryLeaseMs(1), outcome: "pending", ...fields,
+    outcome: "pending", ...fields,
   });
 
   it("is reported unresolved after an incomplete restore, with the failures its last attempt recorded", async () => {
@@ -1216,7 +1217,7 @@ describe("the schedule restore of a failed move whose source serves again", () =
   it("refuses a retry for a serving source that changed since the caller read it, without calling the gateway", async () => {
     const records = await servingAfterRestore(INCOMPLETE);
     const r = retrier(records);
-    const expected = await readScheduleRestoreRetry(r.store, UID, RETRY_NOW);
+    const expected = await readScheduleRestoreRetry(r.store, UID);
     patch(records, ASSIGNMENT, { epoch: 4 });
 
     const refused = await refusal(retryScheduleRestore(r.deps, expected, AUDIT));
@@ -1278,100 +1279,105 @@ describe("the schedule restore of a failed move whose source serves again", () =
       expect(openclaw(records).restoreFence).toBeUndefined();
     });
 
-    it("is shown by the inspect answer while a retry holds it", async () => {
+    const RELEASE_HINT = `an operator must confirm the gateway finished restoring and release it with POST /users/${UID}/schedule-restore/release`;
+    const lostAnswer = async () => { throw new MigrationTransportError("/schedules/shared-a timed out after 60000ms"); };
+
+    it("is shown by the inspect answer while a retry holds it, with no expiry", async () => {
       const records = await servingAfterRestore(INCOMPLETE);
       patchOpenclaw(records, { restoreFence: retryFence() });
 
-      await expect(retrier(records).read()).resolves.toMatchObject({
-        retryFence: { auditId: AUDIT, takenAt: RETRY_NOW, expiresAt: RETRY_NOW + scheduleRestoreRetryLeaseMs(1), outcome: "pending" },
-      });
+      await expect(retrier(records).read()).resolves.toMatchObject({ retryFence: { auditId: AUDIT, takenAt: RETRY_NOW, outcome: "pending" } });
     });
 
-    it("refuses a retry while another retry holds it within its lease", async () => {
+    it("stays held with no expiry when the gateway's answer is lost, and the retry reports the outcome unknown", async () => {
       const records = await servingAfterRestore(INCOMPLETE);
-      patchOpenclaw(records, { restoreFence: retryFence({ auditId: "audit-other", expiresAt: RETRY_NOW + 1 }) });
-      const r = retrier(records);
-
-      const refused = await refusal(r.retry());
-
-      expect(refused).toMatchObject({ reasonCode: "fleet-state-changed" });
-      expect(refused.message).toContain("audit-other");
-      expect(r.clientFor).not.toHaveBeenCalled();
-      expect(openclaw(records).restoreFence).toMatchObject({ auditId: "audit-other" });
-    });
-
-    it("takes over a fence a retry left behind past its lease, then releases it", async () => {
-      const records = await servingAfterRestore(INCOMPLETE);
-      patchOpenclaw(records, { restoreFence: retryFence({ auditId: "audit-crashed", expiresAt: RETRY_NOW }) });
-      const r = retrier(records);
-
-      await expect(r.retry()).resolves.toMatchObject({ schedulesRestored: true });
-
-      expect(r.schedules).toHaveBeenCalledTimes(1);
-      expect(openclaw(records).restoreFence).toBeUndefined();
-    });
-
-    it("stays held when the gateway's answer is lost, and the retry reports the outcome unknown", async () => {
-      const records = await servingAfterRestore(INCOMPLETE);
-      const r = retrier(records, async () => { throw new MigrationTransportError("/schedules/shared-a timed out after 60000ms"); });
+      const r = retrier(records, lostAnswer);
 
       const retried = await r.retry();
 
-      expect(retried).toMatchObject({ schedulesRestored: "unknown", alreadyRestored: false, fence: "held-outcome-unknown" });
+      expect(retried).toEqual({
+        uid: UID, slug: SLUG, gatewayId: SOURCE, failedMoveId: OP, schedulesRestored: "unknown", alreadyRestored: false, fence: "held-outcome-unknown",
+      });
       expect(openclaw(records).restoreFence).toEqual(retryFence({ outcome: "unknown" }));
-      await expect(r.read()).resolves.toMatchObject({ transfer: "unresolved", retryFence: { auditId: AUDIT, outcome: "unknown" } });
+      await expect(r.read()).resolves.toMatchObject({
+        transfer: "unresolved", retryFence: { auditId: AUDIT, takenAt: RETRY_NOW, outcome: "unknown" },
+      });
       await expect(startNextMove(records)).rejects.toThrow("user restore outcome is unresolved");
-      expect(r.log).toHaveBeenCalledWith(expect.stringContaining(`keeps the restore fence of uid=${UID} until ${RETRY_NOW + scheduleRestoreRetryLeaseMs(1)}`));
+      expect(r.log).toHaveBeenCalledWith(expect.stringContaining(`keeps the restore fence of uid=${UID} until an operator releases it`));
       expect(scheduleRestoreRetryOutcome(retried)).toEqual({
         outcome: "partial",
         partialOutcome: {
           summary: `the gateway's answer to the schedule restore of operation ${OP} on ${SOURCE} was lost for ${SLUG}; ` +
-            `the restore fence stays held until ${RETRY_NOW + scheduleRestoreRetryLeaseMs(1)}`,
+            `the restore fence stays held until an operator releases it`,
           details: { schedulesRestored: "unknown", fence: "held-outcome-unknown" },
         },
       });
     });
 
-    it("refuses a retry before the lease of a fence held with an unknown outcome ends", async () => {
+    it.each([0, 365 * 24 * 60 * 60_000])("refuses a retry while a fence held with an unknown outcome stays, %i ms later", async (later) => {
       const records = await servingAfterRestore(INCOMPLETE);
-      await retrier(records, async () => { throw new MigrationTransportError("/schedules/shared-a timed out after 60000ms"); }).retry();
-      const r = retrier(records, undefined, RETRY_NOW + scheduleRestoreRetryLeaseMs(1) - 1);
+      await retrier(records, lostAnswer).retry();
+      const r = retrier(records, undefined, RETRY_NOW + later);
 
-      expect(await refusal(r.retry())).toMatchObject({ reasonCode: "fleet-state-changed" });
+      const refused = await refusal(r.retry());
+
+      expect(refused.reasonCode).toBe("fleet-state-changed");
+      expect(refused.message).toBe(
+        `schedule restore retry ${AUDIT} holds the restore fence of ${UID} since ${RETRY_NOW}, its outcome unknown; ${RELEASE_HINT}`,
+      );
       expect(r.clientFor).not.toHaveBeenCalled();
     });
 
-    it("is taken over after the lease by a later retry, which completes the restore and releases it", async () => {
+    it("refuses a retry while a fence a stopped retry left behind is held, and inspect shows it", async () => {
       const records = await servingAfterRestore(INCOMPLETE);
-      await retrier(records, async () => { throw new MigrationTransportError("/schedules/shared-a timed out after 60000ms"); }).retry();
-      const later = RETRY_NOW + scheduleRestoreRetryLeaseMs(1);
-      const r = retrier(records, undefined, later);
+      patchOpenclaw(records, { restoreFence: retryFence({ auditId: "audit-crashed" }) });
+      const r = retrier(records);
 
+      await expect(r.read()).resolves.toMatchObject({ retryFence: { auditId: "audit-crashed", outcome: "pending" } });
+      expect((await refusal(r.retry())).message).toContain(`schedule restore retry audit-crashed holds the restore fence of ${UID} since ${RETRY_NOW}, its outcome pending`);
+      expect(r.clientFor).not.toHaveBeenCalled();
+    });
+
+    it("is cleared by an operator release naming its retry, after which a retry completes the restore", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      await retrier(records, lostAnswer).retry();
+      const r = retrier(records);
+
+      await expect(r.release(AUDIT)).resolves.toEqual({ uid: UID, releasedAuditId: AUDIT, outcome: "unknown", takenAt: RETRY_NOW });
+
+      expect(openclaw(records).restoreFence).toBeUndefined();
       await expect(r.retry()).resolves.toMatchObject({ schedulesRestored: true, fence: "released" });
-
-      expect(r.schedules).toHaveBeenCalledTimes(1);
       expect(records.get(TRANSFER)).toMatchObject({ restoredTo: SOURCE });
       expect(openclaw(records).restoreFence).toBeUndefined();
       await expect(startNextMove(records)).resolves.toBeUndefined();
     });
 
-    it("is cleared, once past its lease, by a retry that finds the transfer already restored", async () => {
-      const records = await servingAfterRestore({ ...INCOMPLETE, restoredTo: SOURCE, restoredAt: 4_500, restoreFailures: [] });
-      patchOpenclaw(records, { restoreFence: retryFence({ auditId: "audit-crashed", expiresAt: RETRY_NOW }) });
-      const r = retrier(records);
+    it.each<[string, Row | undefined, string]>([
+      ["names another retry", retryFence({ auditId: "audit-other", outcome: "unknown" }),
+        `the restore fence of ${UID} is held by schedule restore retry audit-other, not ${AUDIT}`],
+      ["finds a restore fence of another kind", { operationId: "op-restore-1", phase: "dispatched" },
+        `the restore fence of ${UID} is not held by a schedule restore retry`],
+      ["finds no restore fence", undefined, `user ${UID} holds no restore fence`],
+    ])("refuses a release that %s and keeps the fence", async (_name, fence, message) => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      if (fence !== undefined) patchOpenclaw(records, { restoreFence: fence });
 
-      await expect(r.retry()).resolves.toMatchObject({ schedulesRestored: true, alreadyRestored: true, fence: "released" });
+      const refused = await refusal(retrier(records).release(AUDIT));
 
-      expect(openclaw(records).restoreFence).toBeUndefined();
-      expect(r.clientFor).not.toHaveBeenCalled();
-      expect(r.log).toHaveBeenCalledWith(
-        `[stranded-source] ⚠ schedule restore retry ${AUDIT} cleared the restore fence retry audit-crashed left on uid=${UID} past its lease; the transfer is already restored`,
-      );
+      expect(refused).toMatchObject({ reasonCode: "fleet-state-changed", message });
+      expect(openclaw(records).restoreFence).toEqual(fence);
     });
 
-    it("lasts long enough for the gateway to finish every schedule it could still be restoring", () => {
-      expect(scheduleRestoreRetryLeaseMs(0)).toBe(60_000 + 2 * 480_000);
-      expect(scheduleRestoreRetryLeaseMs(3)).toBe(60_000 + 14 * 480_000);
+    it("is reported and kept, not cleared, by a retry that finds the transfer already restored", async () => {
+      const records = await servingAfterRestore({ ...INCOMPLETE, restoredTo: SOURCE, restoredAt: 4_500, restoreFailures: [] });
+      patchOpenclaw(records, { restoreFence: retryFence({ auditId: "audit-crashed", outcome: "unknown" }) });
+      const r = retrier(records);
+
+      await expect(r.read()).resolves.toMatchObject({ transfer: "restored", retryFence: { auditId: "audit-crashed", outcome: "unknown" } });
+      expect((await refusal(r.retry())).message).toContain("schedule restore retry audit-crashed holds the restore fence");
+
+      expect(openclaw(records).restoreFence).toEqual(retryFence({ auditId: "audit-crashed", outcome: "unknown" }));
+      expect(r.clientFor).not.toHaveBeenCalled();
     });
 
     it("refuses a retry while a restore fence of another kind is held, however old", async () => {

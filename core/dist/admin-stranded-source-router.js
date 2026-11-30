@@ -1,6 +1,6 @@
 import { FleetMutationRefusedError } from "./normal-fleet-mutation.js";
 import { PlacementPreconditionFailed } from "./placement-refusal.js";
-import { StrandedSourceGatewayCallFailed, readScheduleRecovery, readScheduleRestoreRetry, readStrandedSource, restoreStrandedSourceServing, retryScheduleRestore, scheduleRestoreRetryOutcome, strandedSourceRestoreOutcome, } from "./stranded-source-restore.js";
+import { StrandedSourceGatewayCallFailed, readScheduleRecovery, readScheduleRestoreRetry, readScheduleRestoreRetryFence, readStrandedSource, releaseScheduleRestoreRetryFence, restoreStrandedSourceServing, retryScheduleRestore, scheduleRestoreRetryOutcome, strandedSourceRestoreOutcome, } from "./stranded-source-restore.js";
 const GATEWAY_ANSWERED_WITH_ERROR = 502;
 const GATEWAY_UNREACHABLE = 503;
 function refusalOf(error) {
@@ -95,7 +95,7 @@ export function addAdminStrandedSourceRoutes(router, deps) {
         try {
             if (await respondedUserMissing(store, req, res))
                 return;
-            const recovery = await readScheduleRestoreRetry(store, uid, clock ? clock() : Date.now());
+            const recovery = await readScheduleRestoreRetry(store, uid);
             const { gatewayId, failedMoveId, transfer, restoreAttemptedAt } = recovery;
             const retried = await journal({
                 req,
@@ -111,6 +111,37 @@ export function addAdminStrandedSourceRoutes(router, deps) {
                 classifyResult: scheduleRestoreRetryOutcome,
             });
             res.json(retried);
+        }
+        catch (error) {
+            if (respondToRefusal(error, res, uid))
+                return;
+            next(error);
+        }
+    });
+    router.post("/users/:uid/schedule-restore/release", async (req, res, next) => {
+        const uid = req.params.uid;
+        try {
+            const expectedAuditId = req.body?.expectedAuditId;
+            if (typeof expectedAuditId !== "string" || expectedAuditId.trim() === "") {
+                res.status(400).json({ error: "expectedAuditId is required", uid });
+                return;
+            }
+            if (await respondedUserMissing(store, req, res))
+                return;
+            const { gatewayId, failedMoveId, auditId, takenAt, outcome } = await readScheduleRestoreRetryFence(store, uid, expectedAuditId);
+            const released = await journal({
+                req,
+                what: "release the restore fence of a schedule restore retry",
+                why: "an operator confirmed the gateway finished the schedule restore whose answer was lost",
+                target: { uid, gatewayId },
+                preActionStatus: { gatewayId, failedMoveId, auditId, takenAt, outcome },
+                mutation: { kind: "release-schedule-restore-fence", uid, gatewayId, expectedAuditId },
+                action: async (claim) => ({
+                    ...await refusedAsMutation(() => releaseScheduleRestoreRetryFence({ store, log: deps.log }, uid, expectedAuditId)),
+                    operationId: claim.auditId,
+                }),
+            });
+            res.json(released);
         }
         catch (error) {
             if (respondToRefusal(error, res, uid))

@@ -7,7 +7,7 @@ import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store"
 import { addAdminFleetRoutes, createAdminFleetMutationRunner, respondToAdminFleetMutationError } from "./admin-fleet-router.js";
 import { addAdminStrandedSourceRoutes } from "./admin-stranded-source-router.js";
 import { MigrationRpcError, MigrationTransportError } from "./fleet-migration-client.js";
-import { scheduleRestoreRetryLeaseMs, type ScheduleTransferRestored } from "./stranded-source-restore.js";
+import type { ScheduleRestoreAnswer } from "./stranded-source-restore.js";
 import { noUserAccounts } from "./user-account.js";
 
 type Row = Record<string, unknown>;
@@ -66,7 +66,7 @@ function withoutAudits(records: Records): string {
 
 interface Gateway {
   resume?: () => Promise<void>;
-  schedules?: () => Promise<ScheduleTransferRestored>;
+  schedules?: () => Promise<ScheduleRestoreAnswer>;
   beforeTransaction?: (label: string) => void;
 }
 
@@ -336,6 +336,8 @@ describe("the schedule restore of a failed move whose source serves again", () =
   const TRANSFER = `users/${UID}/scheduleTransfers/mig-${OP}`;
   const RECOVERY = `/users/${UID}/schedule-restore`;
   const RETRY = `${RECOVERY}/retry`;
+  const RELEASE = `${RECOVERY}/release`;
+  const restoreFenceOf = (records: Records) => (records.get(USER)!.provisioning as { openclaw: Row }).openclaw.restoreFence;
   const FAILURE = { name: "daily digest", agentId: `${SLUG}-main`, sourceJobId: "job-1", error: "scheduler answered 503" };
 
   async function servingAfterRestore(transfer: boolean) {
@@ -383,7 +385,7 @@ describe("the schedule restore of a failed move whose source serves again", () =
 
     const res = await request(h.app).post(RETRY).expect(200);
 
-    expect(fences).toEqual([{ kind: "schedule-restore-retry", auditId: res.body.operationId, uid: UID, gatewayId: SOURCE, failedMoveId: OP, takenAt: 5_000, expiresAt: 5_000 + scheduleRestoreRetryLeaseMs(1), outcome: "pending" }]);
+    expect(fences).toEqual([{ kind: "schedule-restore-retry", auditId: res.body.operationId, uid: UID, gatewayId: SOURCE, failedMoveId: OP, takenAt: 5_000, outcome: "pending" }]);
     expect((records.get(USER)!.provisioning as { openclaw: Row }).openclaw.restoreFence).toBeUndefined();
   });
 
@@ -458,6 +460,83 @@ describe("the schedule restore of a failed move whose source serves again", () =
     await request(h.app).get(RECOVERY).expect(404, { error: "user not found", uid: UID });
     await request(h.app).post(RETRY).expect(404, { error: "user not found", uid: UID });
     expect(audits(records)).toEqual([]);
+  });
+
+  async function answerLost() {
+    const served = await servingAfterRestore(true);
+    served.h.restoreSourceSchedules.mockImplementationOnce(async () => "outcome-unknown");
+    const lost = await request(served.h.app).post(RETRY).expect(200);
+    return { ...served, lostAuditId: lost.body.operationId as string, lost: lost.body as Row };
+  }
+
+  it("keeps the fence after a lost gateway answer, reports it, and refuses a plain retry until an operator releases it", async () => {
+    const { records, h, lost, lostAuditId } = await answerLost();
+
+    const inspected = await request(h.app).get(RECOVERY).expect(200);
+    const refused = await request(h.app).post(RETRY).expect(409);
+
+    expect(lost).toMatchObject({ schedulesRestored: "unknown", fence: "held-outcome-unknown" });
+    expect(retryAudits(records)).toEqual([expect.objectContaining({
+      id: lostAuditId, outcome: "partial", partialOutcome: expect.objectContaining({ details: { schedulesRestored: "unknown", fence: "held-outcome-unknown" } }),
+    })]);
+    expect(inspected.body.retryFence).toEqual({ auditId: lostAuditId, takenAt: 5_000, outcome: "unknown" });
+    expect(refused.body).toMatchObject({ code: "precondition-failed", reasonCode: "fleet-state-changed" });
+    expect(refused.body.error).toContain(`release it with POST /users/${UID}/schedule-restore/release`);
+    expect(h.restoreSourceSchedules).toHaveBeenCalledTimes(1);
+  });
+
+  it("releases the fence naming its retry, journaled, after which a retry completes the restore", async () => {
+    const { records, h, gateway, lostAuditId } = await answerLost();
+
+    const released = await request(h.app).post(RELEASE).send({ expectedAuditId: lostAuditId }).expect(200);
+    gateway.restores = true;
+    const retried = await request(h.app).post(RETRY).expect(200);
+
+    expect(released.body).toEqual({
+      uid: UID, releasedAuditId: lostAuditId, outcome: "unknown", takenAt: 5_000, operationId: expect.stringMatching(/^audit-/),
+    });
+    expect(audits(records).filter((audit) => (audit.mutation as Row).kind === "release-schedule-restore-fence")).toEqual([expect.objectContaining({
+      id: released.body.operationId, status: "completed", outcome: "completed", actor: "operator@example.com",
+      what: "release the restore fence of a schedule restore retry",
+      target: { uid: UID, gatewayId: SOURCE },
+      preActionStatus: { gatewayId: SOURCE, failedMoveId: OP, auditId: lostAuditId, takenAt: 5_000, outcome: "unknown" },
+      mutation: { kind: "release-schedule-restore-fence", uid: UID, gatewayId: SOURCE, expectedAuditId: lostAuditId },
+    })]);
+    expect(retried.body).toMatchObject({ schedulesRestored: true, fence: "released" });
+    expect(restoreFenceOf(records)).toBeUndefined();
+  });
+
+  it("refuses a release that names another retry, without journaling it or touching the fence", async () => {
+    const { records, h } = await answerLost();
+    const before = restoreFenceOf(records);
+
+    const res = await request(h.app).post(RELEASE).send({ expectedAuditId: "audit-other" }).expect(409);
+
+    expect(res.body).toMatchObject({ code: "precondition-failed", reasonCode: "fleet-state-changed" });
+    expect(res.body.error).toContain("not audit-other");
+    expect(restoreFenceOf(records)).toEqual(before);
+    expect(audits(records).filter((audit) => (audit.mutation as Row).kind === "release-schedule-restore-fence")).toEqual([]);
+  });
+
+  it("plans a dry run of a release without writing anything", async () => {
+    const { records, h, lostAuditId } = await answerLost();
+    const before = withoutAudits(records);
+    const auditCount = audits(records).length;
+
+    const res = await request(h.app).post(`${RELEASE}?dryRun=true`).send({ expectedAuditId: lostAuditId }).expect(200);
+
+    expect(res.body).toMatchObject({ dryRun: true, plans: [{ kind: "release-schedule-restore-fence", target: { uid: UID, gatewayId: SOURCE } }] });
+    expect(withoutAudits(records)).toBe(before);
+    expect(audits(records)).toHaveLength(auditCount);
+  });
+
+  it("answers 400 for a release without expectedAuditId", async () => {
+    const { records, h } = await answerLost();
+
+    const res = await request(h.app).post(RELEASE).send({}).expect(400);
+
+    expect(res.body).toEqual({ error: "expectedAuditId is required", uid: UID });
+    expect(restoreFenceOf(records)).toMatchObject({ outcome: "unknown" });
   });
 
   it("answers a replay with the same Idempotency-Key with its audit instead of retrying twice", async () => {

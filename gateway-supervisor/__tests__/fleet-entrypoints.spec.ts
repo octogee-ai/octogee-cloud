@@ -6,7 +6,7 @@ import type { FleetBrokerAssignmentRosterEntry, FleetBrokerUserSnapshot } from "
 import type { DesiredUser } from "../lib/snapshot-fingerprint.js";
 import { userEnsureRetryReady } from "../lib/fleet-provisioner.js";
 import { reconcileFleet, _resetReconcileInFlightForTests } from "../lib/reconcile-loop.js";
-import { CONFIG_RELOAD_DEADLINE_MS, FLEET_CONTROLLER_MUTATION_CALL_TIMEOUT_MS } from "@octogee/shared/types/fleet-controller";
+import { CONFIG_RELOAD_DEADLINE_MS } from "@octogee/shared/types/fleet-controller";
 import { acquireSystemConfigMutationLease } from "@octogee/core/system-config-mutation-lease";
 import {
   createAssignedUserReader,
@@ -18,6 +18,7 @@ import {
   createFleetControllerMutationGatedRpc,
   createSystemConfigMutationGatedRpc,
   resolveFleetControllerEntrypointConfig,
+  FLEET_CONTROLLER_MUTATION_CALL_TIMEOUT_MS,
   SYSTEM_CONFIG_MUTATION_LEASE_RETRY_DELAYS_MS,
 } from "../entrypoints/provisioner.js";
 import { withUserClaim } from "./helpers/user-claim.js";

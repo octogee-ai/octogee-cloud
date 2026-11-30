@@ -7,7 +7,9 @@ import {
   StrandedSourceGatewayCallFailed,
   readScheduleRecovery,
   readScheduleRestoreRetry,
+  readScheduleRestoreRetryFence,
   readStrandedSource,
+  releaseScheduleRestoreRetryFence,
   restoreStrandedSourceServing,
   retryScheduleRestore,
   scheduleRestoreRetryOutcome,
@@ -116,7 +118,7 @@ export function addAdminStrandedSourceRoutes(router: Router, deps: AdminStranded
     const uid = req.params.uid as string;
     try {
       if (await respondedUserMissing(store, req, res)) return;
-      const recovery = await readScheduleRestoreRetry(store, uid, clock ? clock() : Date.now());
+      const recovery = await readScheduleRestoreRetry(store, uid);
       const { gatewayId, failedMoveId, transfer, restoreAttemptedAt } = recovery;
       const retried = await journal({
         req,
@@ -132,6 +134,35 @@ export function addAdminStrandedSourceRoutes(router: Router, deps: AdminStranded
         classifyResult: scheduleRestoreRetryOutcome,
       });
       res.json(retried);
+    } catch (error) {
+      if (respondToRefusal(error, res, uid)) return;
+      next(error);
+    }
+  });
+
+  router.post("/users/:uid/schedule-restore/release", async (req, res, next) => {
+    const uid = req.params.uid as string;
+    try {
+      const expectedAuditId = (req.body as { expectedAuditId?: unknown } | undefined)?.expectedAuditId;
+      if (typeof expectedAuditId !== "string" || expectedAuditId.trim() === "") {
+        res.status(400).json({ error: "expectedAuditId is required", uid });
+        return;
+      }
+      if (await respondedUserMissing(store, req, res)) return;
+      const { gatewayId, failedMoveId, auditId, takenAt, outcome } = await readScheduleRestoreRetryFence(store, uid, expectedAuditId);
+      const released = await journal({
+        req,
+        what: "release the restore fence of a schedule restore retry",
+        why: "an operator confirmed the gateway finished the schedule restore whose answer was lost",
+        target: { uid, gatewayId },
+        preActionStatus: { gatewayId, failedMoveId, auditId, takenAt, outcome },
+        mutation: { kind: "release-schedule-restore-fence", uid, gatewayId, expectedAuditId },
+        action: async (claim) => ({
+          ...await refusedAsMutation(() => releaseScheduleRestoreRetryFence({ store, log: deps.log }, uid, expectedAuditId)),
+          operationId: claim.auditId,
+        }),
+      });
+      res.json(released);
     } catch (error) {
       if (respondToRefusal(error, res, uid)) return;
       next(error);

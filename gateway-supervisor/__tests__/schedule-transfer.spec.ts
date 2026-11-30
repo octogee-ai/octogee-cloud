@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { SCHEDULE_RESTORE_CRON_CALLS_PER_SCHEDULE, type ScheduleRecord } from "@octogee/shared/types/fleet-controller";
+import type { ScheduleRecord } from "@octogee/shared/types/fleet-controller";
 import { OpenclawWireError } from "../lib/gateway-rpc.js";
 import { checkSchedules, createScheduleTransfer, removeSchedules, restoreSchedules, snapshotSchedules } from "../lib/schedule-transfer.js";
 
@@ -494,29 +494,6 @@ describe("schedule restore", () => {
     const target = fakeGateway([]);
 
     await expect(restoreSchedules(target.call, ALICE_AGENTS, [record, record], vi.fn())).resolves.toEqual({ created: 1, existing: 1, failed: [] });
-  });
-});
-
-describe("the scheduler calls of a schedule restore", () => {
-  const callsBeyondListing = (gateway: ReturnType<typeof fakeGateway>) =>
-    gateway.call.mock.calls.filter(([method]) => method !== "cron.list").length;
-
-  it("stay within the per-schedule budget the controller's retry fence lease is sized by, on every path", async () => {
-    const declarationKey = `octogee:coach-monitor:${ALICE}`;
-    const monitor = listedJob("target-monitor", { declarationKey });
-    const reconciled = fakeGateway([monitor], { scratch: { "target-monitor": "old" }, reconcileDeclaration: true });
-    await restoreSchedules(reconciled.call, ALICE_AGENTS, [{
-      sourceJobId: "old-gateway-monitor", agentId: ALICE, scratch: "checkpointed",
-      job: { ...monitor, declarationKey, enabled: true, name: "Recovered monitor" },
-    }], vi.fn(), { reconcileDeclarations: true });
-    const source = fakeGateway([listedJob("a1")], { scratch: { a1: "note" } });
-    const { records } = await snapshotSchedules(source.call, ALICE_AGENTS, vi.fn());
-    const created = fakeGateway([]);
-    await restoreSchedules(created.call, ALICE_AGENTS, records, vi.fn());
-    const leftBehind = fakeGateway([listedJob("a1", { enabled: false })]);
-    await restoreSchedules(leftBehind.call, ALICE_AGENTS, records, vi.fn());
-
-    expect([reconciled, created, leftBehind].map(callsBeyondListing)).toEqual([SCHEDULE_RESTORE_CRON_CALLS_PER_SCHEDULE, 3, 1]);
   });
 });
 
