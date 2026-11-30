@@ -23,6 +23,7 @@ import {
   NotAnIssueError,
   updateIssue as defaultUpdateIssue,
 } from "../../../lib/issues.js";
+import { GithubProjectError, githubExportProjectIsActive, publishGithubProject } from "../../../lib/github-project-working-copy.js";
 import { isValidColumn, isValidLabelName, type ColumnKey } from "../../../lib/issues-write.js";
 import {
   asyncRoute,
@@ -856,8 +857,51 @@ function mountProjectIssueRoutes(router: Router, deps: PlatformStateApiDeps): vo
   }));
 }
 
+function parseGithubExportRequest(body: unknown) {
+  if (!isPlainObject(body)) return null;
+  const { actorUid, commit, checkoutId, baseCommit, repoId } = body;
+  const sha = /^[a-f0-9]{40}$/u;
+  if (!isSafeUid(actorUid)
+    || typeof commit !== "string" || !sha.test(commit) || /^0+$/u.test(commit)
+    || typeof baseCommit !== "string" || !sha.test(baseCommit)
+    || typeof checkoutId !== "string" || !/^[a-f0-9]{32}$/u.test(checkoutId)
+    || typeof repoId !== "number" || !Number.isSafeInteger(repoId) || repoId < 1) return null;
+  return { actorUid, commit, checkoutId, baseCommit, repoId };
+}
+
+function mountGithubExportRoute(router: Router, deps: PlatformStateApiDeps): void {
+  router.post("/workspaces/:slug/projects/:pid/github-export", asyncRoute(async (req, res) => {
+    const wid = param(req, "slug");
+    const pid = param(req, "pid");
+    const input = parseGithubExportRequest(req.body);
+    if (!isValidUsername(wid) || !isValidProjectId(pid) || !input) {
+      res.status(400).json({ error: "invalid_export_request" });
+      return;
+    }
+    const { actorUid, ...queued } = input;
+    const project = await deps.store.workspaces.projects.get(wid, pid);
+    if (project?.ownerUid !== actorUid || !githubExportProjectIsActive(project)) {
+      res.status(403).json({ error: "project_owner_required" });
+      return;
+    }
+    const source = projectRepoSourceFromDoc(project.repoSource);
+    if (!source?.workingCopy?.ready) {
+      res.status(409).json({ error: "waiting_for_upstream" });
+      return;
+    }
+    try {
+      const result = await publishGithubProject({ wid, pid, uid: actorUid }, source, `Update ${pid}`, queued);
+      res.json(result);
+    } catch (error) {
+      if (!(error instanceof GithubProjectError)) throw error;
+      res.status(error.status).json({ error: error.code });
+    }
+  }));
+}
+
 export function mountPlatformProjectRepoRoutes(router: Router, deps: PlatformStateApiDeps): void {
   mountProjectFileRoutes(router, deps);
   mountProjectCommitRoutes(router, deps);
+  mountGithubExportRoute(router, deps);
   mountProjectIssueRoutes(router, deps);
 }

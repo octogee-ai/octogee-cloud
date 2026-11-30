@@ -48,6 +48,43 @@ function appWith(deps: PlatformStateApiDeps, boundTenant: BoundTenant = PRODUCT_
 }
 
 describe("/internal/platform extended API", () => {
+  it("lists a registered account's GitHub repositories through the product actor only", async () => {
+    const store = createDocumentFixtureStore({
+      "users/u-alice": { username: "alice", provisioning: { openclaw: { slug: "alice" } } },
+      "users/u-bob": { username: "bob", provisioning: { openclaw: { slug: "bob" } } },
+    });
+    const result = { repos: [{ owner: "alice", repo: "private" }], truncated: false };
+    const listGithubReposForOwner = vi.fn().mockResolvedValueOnce(result).mockResolvedValueOnce(null);
+    const deps = { store, listGithubReposForOwner };
+    const req = { method: "GET", path: "/internal/platform/users/u-alice/github-repos" } as const;
+    expect((await dispatch(appWith(deps, { kind: "gateway", gatewayId: "gw-other", ownerUid: "other" }), req)).status).toBe(403);
+    expect(listGithubReposForOwner).not.toHaveBeenCalled();
+    const app = appWith(deps);
+    expect(await dispatch(app, req)).toMatchObject({ status: 200, body: result });
+    expect(await dispatch(app, { ...req, path: "/internal/platform/users/u-bob/github-repos?workspaceSlug=alice" }))
+      .toMatchObject({ status: 422, body: { error: "github_not_connected" } });
+    expect(listGithubReposForOwner.mock.calls).toEqual([["u-alice", "alice"], ["u-bob", "bob"]]);
+  });
+
+  it("requires the product service and current owner before considering a queued GitHub export", async () => {
+    const store = createDocumentFixtureStore({});
+    await store.workspaces.projects.put({
+      workspaceSlug: "alice", projectSlug: "demo", ownerUid: "u-alice", ownerActive: true,
+      giteaRepoName: null, provisioningState: "active", provisioningError: null, pendingVisibility: null, visibility: "private",
+      checkoutEnabled: false, status: "building", archived: false, archivedAt: null, commercialLifecycleStatus: "active",
+      repoSource: { provider: "github", owner: "example", repo: "demo" }, agent: null, updatedAt: 100,
+    });
+    const body = { actorUid: "u-alice", repoId: 12, commit: "a".repeat(40), baseCommit: "b".repeat(40), checkoutId: "c".repeat(32) };
+    const request = { method: "POST", path: "/internal/platform/workspaces/alice/projects/demo/github-export", body } as const;
+    const api = appWith({ store });
+    expect((await dispatch(appWith({ store }, { kind: "platform", actor: "fleet-controller" }), request)).status).toBe(403);
+    expect((await dispatch(api, { ...request, body: { ...body, actorUid: "u-bob" } })).status).toBe(403);
+    expect((await dispatch(api, { ...request, body: { ...body, commit: "main" } })).status).toBe(400);
+    expect(await dispatch(api, request)).toMatchObject({ status: 409, body: { error: "waiting_for_upstream" } });
+    await store.workspaces.projects.patch("alice", "demo", { pendingDeletion: true });
+    expect((await dispatch(api, request)).status).toBe(403);
+  });
+
   describe.each([
     {
       endpoint: "teams", body: { name: "example-team", displayName: "Example team", type: "I" },

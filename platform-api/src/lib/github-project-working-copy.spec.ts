@@ -161,6 +161,36 @@ describe("private GitHub project working copy", () => {
     expect(git(github, "log", "--format=%H", `main..${branch()}`)).toBe(`${second}\n${first}`);
   });
 
+  it("rejects a moved checkout and a diverged upstream before pushing a queued commit", async () => {
+    await enableGithubProjectCheckout(key, upstream);
+    const expected = saveCheckpoint("Approved exact commit");
+    const copy = project.repoSource.workingCopy!;
+    const approved = { commit: expected, checkoutId: copy.id, baseCommit: copy.baseCommit };
+    const moved = saveCheckpoint("Changed while queued");
+    await expect(publishGithubProject(key, project.repoSource, "Update Orbit", approved))
+      .rejects.toThrow("checkpoint head changed");
+    expect(git(github, "for-each-ref", "--format=%(refname)")).toBe("refs/heads/main");
+    const oldGithub = h.github.getMockImplementation()!;
+    h.github.mockImplementation((method: string, url: string, ...args: unknown[]) =>
+      url.endsWith("/commits/main") ? Promise.resolve({ sha: "d".repeat(40) }) : oldGithub(method, url, ...args));
+    await expect(publishGithubProject(key, project.repoSource, "Update Orbit", { ...approved, commit: moved }))
+      .rejects.toThrow("GitHub base branch has changed");
+    expect(git(github, "for-each-ref", "--format=%(refname)")).toBe("refs/heads/main");
+  });
+
+  it("exports only the queued commit and reuses the approved GitHub pull request", async () => {
+    await enableGithubProjectCheckout(key, upstream);
+    const commit = saveCheckpoint("Approved exact commit");
+    const copy = project.repoSource.workingCopy!;
+    const expected = { commit, checkoutId: copy.id, baseCommit: copy.baseCommit };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await expect(publishGithubProject(key, project.repoSource, "Update Orbit", expected))
+        .resolves.toEqual({ url: "https://github.com/example/orbit/pull/42", state: "open" });
+    }
+    expect(git(github, "rev-parse", branch())).toBe(commit);
+    expect(h.github.mock.calls.filter(([method]) => method === "POST")).toHaveLength(1);
+  });
+
   it("keeps private work when GitHub authorization is lost or the destination becomes the default branch", async () => {
     await enableGithubProjectCheckout(key, upstream);
     const first = saveCheckpoint("Private edit");
