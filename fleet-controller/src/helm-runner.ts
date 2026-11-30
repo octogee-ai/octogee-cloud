@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import { parseAllDocuments } from "yaml";
 import type {
   GatewayClass,
   GatewayImageProfile,
@@ -31,8 +32,8 @@ export interface HobbyCheckpointPod {
 }
 
 export interface HelmRunner {
-  readSharedInstallation?(opts: { namespace: string; gatewayId: string }): Promise<{
-    instance: HelmInstancesMap[string]; manifestDigest: string;
+  readSharedInstallation?(opts: { namespace: string; gatewayId: string; verifySoftware?: boolean }): Promise<{
+    instance: HelmInstancesMap[string]; manifestDigest: string; softwareMatches?: boolean | undefined;
   } | null>;
   matchesDeployedManifest?(opts: Omit<BuildUpgradeArgsOpts, "release" | "upgradeTimeout">, revision: number): Promise<boolean>;
 
@@ -975,15 +976,71 @@ async function assertProvisionedLiveStandby(deps: HelmSubprocessRunnerDeps, opts
   }
 }
 
+interface SharedDeploymentEvidence {
+  readonly apiVersion?: string;
+  readonly kind?: string;
+  readonly metadata?: { readonly name?: string; readonly namespace?: string };
+  readonly spec?: { readonly template?: {
+    readonly metadata?: { readonly labels?: Readonly<Record<string, string>> };
+    readonly spec?: { readonly containers?: ReadonlyArray<{ readonly name?: string; readonly image?: string }> };
+  } };
+}
+
+function sharedDeploymentIdentity(deployment: SharedDeploymentEvidence, name: string, namespace: string) {
+  return deployment.apiVersion === "apps/v1" && deployment.kind === "Deployment" &&
+    deployment.metadata?.name === name &&
+    (deployment.metadata.namespace === undefined || deployment.metadata.namespace === namespace);
+}
+
+function sharedDeploymentImagesMatch(
+  deployment: SharedDeploymentEvidence,
+  instance: HelmInstancesMap[string],
+): boolean {
+  const template = deployment.spec?.template;
+  const labels = template?.metadata?.labels;
+  const containers = template?.spec?.containers;
+  const edge = instance.gatewayEdgeImage;
+  if (labels?.["gateway-id"] !== instance.gatewayId || labels["gateway-class"] !== "shared" ||
+      !Array.isArray(containers) || !edge) return false;
+  return [
+    ["gateway", `${instance.image.repository}:${instance.image.tag}`],
+    ["gateway-edge", `${edge.imageRepository}:${edge.imageTag}`],
+  ].every(([name, image]) => {
+    const matches = containers.filter((item) => item?.name === name);
+    return matches.length === 1 && matches[0]?.image === image;
+  });
+}
+
+async function verifyInstalledSharedSoftware(
+  deps: HelmSubprocessRunnerDeps, namespace: string, instance: HelmInstancesMap[string], manifest: string,
+): Promise<boolean | undefined> {
+  const name = `octogee-gateway-${instance.gatewayId}`;
+  const documents = parseAllDocuments(manifest);
+  if (documents.some((doc) => doc.errors.length > 0)) return false;
+  const deployments = documents
+    .map((doc) => doc.toJSON() as SharedDeploymentEvidence | null)
+    .filter((doc): doc is SharedDeploymentEvidence => doc != null && sharedDeploymentIdentity(doc, name, namespace));
+  if (deployments.length !== 1 || !sharedDeploymentImagesMatch(deployments[0]!, instance)) return false;
+  if (!deps.runKubectl) return undefined;
+  const result = await deps.runKubectl(["-n", namespace, "get", `deployment/${name}`, "--ignore-not-found", "-o", "json"], { timeoutMs: 10_000 });
+  if (result.code !== 0) throw new Error(`Unable to observe deployed Shared workload ${name}: kubectl exited ${result.code}`);
+  const observed = JSON.parse(result.stdout || "null") as SharedDeploymentEvidence | null;
+  return observed !== null && sharedDeploymentIdentity(observed, name, namespace) && sharedDeploymentImagesMatch(observed, instance);
+}
+
 function sharedInspectionCommands(deps: HelmSubprocessRunnerDeps, upgradeTimeout: string): Pick<HelmRunner, "readSharedInstallation" | "matchesDeployedManifest"> {
   return {
-    async readSharedInstallation({ namespace, gatewayId }) {
+    async readSharedInstallation({ namespace, gatewayId, verifySoftware }) {
       const release = releaseNameForGateway(gatewayId);
       const observed = await getReleaseObservation(deps, namespace, release, 10_000);
       if (!observed?.deployedRevision || !observed.config || !observed.manifest) return null;
       const instance = instanceFromValues(observed.config, release, observed.deployedRevision, deps.log);
       if (!instance?.sharedRuntimeIntent) return null;
-      return { instance, manifestDigest: createHash("sha256").update(observed.manifest).digest("hex") };
+      return {
+        instance,
+        manifestDigest: createHash("sha256").update(observed.manifest).digest("hex"),
+        ...(verifySoftware ? { softwareMatches: await verifyInstalledSharedSoftware(deps, namespace, instance, observed.manifest) } : {}),
+      };
     },
 
     async matchesDeployedManifest(opts, revision) {

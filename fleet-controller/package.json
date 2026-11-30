@@ -25,7 +25,8 @@
     "express-rate-limit": "^8.7.5",
     "google-auth-library": "^11.0.2",
     "tsx": "^4.23.15",
-    "undici": "8.12.4"
+    "undici": "8.12.4",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@octogee/core-testing": "file:../core-testing",

@@ -39,6 +39,12 @@ function sameSharedSoftware(current: ReleasePayload, requested: ReleasePayload):
     sameRuntimeImage(current.gatewayEdgeImage, requested.gatewayEdgeImage);
 }
 
+function exactInstalledImages(instance: HelmInstanceValue, payload: ReleasePayload): boolean {
+  return instance.image.repository === payload.imageRepository && instance.image.tag === payload.imageTag &&
+    instance.gatewayEdgeImage?.imageRepository === payload.gatewayEdgeImage?.imageRepository &&
+    instance.gatewayEdgeImage?.imageTag === payload.gatewayEdgeImage?.imageTag;
+}
+
 export function installedSharedOptions(input: {
   gateway: DurableGateway; current: ReleasePayload; requested: ReleasePayload; instance: HelmInstanceValue | null;
   settings: GatewayDeploymentSettings; values: Buffer | null;
@@ -109,15 +115,36 @@ export function installedSharedReleaseReader(
     }
   }
 
-  function inspectShared(gateway: DurableGateway, current: ReleasePayload, requested: ReleasePayload) {
-    if (!sameSharedSoftware(current, requested)) return Promise.resolve(false);
-    const key = JSON.stringify([gateway, current, requested]);
+  function queueInspection(key: string, inspectRelease: () => Promise<boolean | undefined>) {
     const pending = active.get(key);
     if (pending) return pending;
-    const result = slots.shift()!.then(() => inspect(gateway, current, requested, key)).finally(() => active.delete(key));
+    const result = slots.shift()!.then(inspectRelease).finally(() => active.delete(key));
     active.set(key, result);
     slots.push(result.then(() => undefined, () => undefined));
     return result;
+  }
+
+  function inspectShared(gateway: DurableGateway, current: ReleasePayload, requested: ReleasePayload) {
+    if (!sameSharedSoftware(current, requested)) return Promise.resolve(false);
+    const key = JSON.stringify([gateway, current, requested]);
+    return queueInspection(key, () => inspect(gateway, current, requested, key));
+  }
+
+  async function inspectInstalledSoftware(gateway: DurableGateway, latest: ReleasePayload) {
+    try {
+      const observed = await helm.readSharedInstallation?.({
+        namespace: settings.namespace, gatewayId: gateway.gatewayId, verifySoftware: true,
+      });
+      if (!observed || observed.softwareMatches === undefined) return undefined;
+      const { instance } = observed;
+      return observed.softwareMatches && instance.gatewayId === gateway.gatewayId &&
+        instance.gatewayClass === "shared" && !!instance.sharedRuntimeIntent &&
+        exactInstalledImages(instance, latest);
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log(`[shared-release] cannot observe installed software for ${gateway.gatewayId}: ${message.slice(0, 500)}`);
+      return undefined;
+    }
   }
 
   const read = async (gateway: DurableGateway, current: ReleasePayload, requested: ReleasePayload) =>
@@ -127,7 +154,8 @@ export function installedSharedReleaseReader(
     async installedPayloadHash(gateway: DurableGateway, latest: ReleasePayload) {
       if (gateway.desiredStatus !== "running" || gateway.liveRelease !== gateway.latestRelease ||
         gateway.desiredRelease !== gateway.latestRelease || !sameSharedSoftware(latest, latest)) return undefined;
-      const installed = await inspectShared(gateway, latest, latest);
+      const key = JSON.stringify(["installed", gateway, latest]);
+      const installed = await queueInspection(key, () => inspectInstalledSoftware(gateway, latest));
       if (installed === undefined) return undefined;
       return installed ? releasePayloadHash(latest) : null;
     },
