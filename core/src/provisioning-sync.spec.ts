@@ -54,6 +54,7 @@ let secretPuts: UserSecretInput[];
 let watchers: Array<{ aggregate: string; listener: { onEvent: (event: unknown) => void } }>;
 let secretPutFailure: boolean;
 let unreadableUsers: Set<string>;
+let userReads: string[];
 const stoppers: Array<() => void> = [];
 
 function seedUser(uid: string, slug: string, admitted = true): void {
@@ -102,6 +103,7 @@ function store(): PlatformStateStore {
             get(recordsTarget, method, recordsReceiver) {
               if (method === "get") {
                 return async (uid: string) => {
+                  userReads.push(uid);
                   if (unreadableUsers.has(uid)) throw unreadable(uid);
                   return recordsTarget.get(uid);
                 };
@@ -221,6 +223,7 @@ beforeEach(async () => {
   secretPuts = [];
   secretPutFailure = false;
   unreadableUsers = new Set();
+  userReads = [];
   watchers = [];
 });
 
@@ -817,6 +820,30 @@ describe("removed users", () => {
     expect(deletesOf("u1")).toHaveLength(0);
     expect(fake.resources.has("u1")).toBe(true);
     expect(logs.some((line) => line.includes("❌ not deleting the provisioning of u1"))).toBe(true);
+  });
+
+  it("re-checks only the unreadable record when one user in a resync cannot be decoded", async () => {
+    seedUser("u1", "lin");
+    seedUser("u2", "ada");
+    const instance = started(sync());
+    await instance.snapshotLoaded();
+    await until(() => fake.resources.has("u1") && fake.resources.has("u2"));
+    await until(() => instance.observed("u1") !== undefined && instance.observed("u2") !== undefined);
+    unreadableUsers.add("u2");
+    userReads = [];
+    logs.length = 0;
+
+    await instance.resync();
+    await until(() => instance.counters.deletes.unreadable >= 1);
+
+    expect(userReads.filter((uid) => uid === "u1")).toEqual(["u1"]);
+    expect(instance.counters.deletes.kept).toBe(0);
+    expect(logs.filter((line) => line.includes("not deleting the provisioning of") && !line.includes(" of u2 "))).toEqual([]);
+    expect(logs.filter((line) => line.includes("kept the provisioning"))).toEqual([]);
+    expect(logs.filter((line) => line.includes("checking each one"))).toEqual([]);
+    expect(logs.filter((line) => line.includes("❌ not deleting the provisioning of u2"))).toHaveLength(instance.counters.deletes.unreadable);
+    expect(fake.resources.has("u1")).toBe(true);
+    expect(fake.resources.has("u2")).toBe(true);
   });
 
   it("counts a removed user whose uid the service cannot name as nothing to delete, without retrying", async () => {
