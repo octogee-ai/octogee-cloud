@@ -305,6 +305,7 @@ async function inspectStrandedSource(tx, uid, now) {
             targetGatewayId,
         },
         sourceDraining: root.desiredStatus === "draining",
+        sharedSource: root.gatewayClass === "shared",
         failedStep: shape === SHARED_FINAL_COPY ? STORE_HANDOFF_STEP : move.steps.at(-3).name,
         shape,
         movePending: move.status === "pending",
@@ -353,6 +354,8 @@ async function markSourceServing(deps, source) {
         const current = await inspectUnchanged(tx, source, now, "its ingress resumed");
         if (current.movePending)
             refuse([IN_FLIGHT, `operation ${source.operationId} is pending`]);
+        const { sourceDraining } = current;
+        const advanceEpoch = sourceDraining && current.sharedSource;
         await markAssignmentStateInTransaction(tx, {
             gatewayId: source.gatewayId,
             uid: source.uid,
@@ -361,8 +364,9 @@ async function markSourceServing(deps, source) {
             state: "serving",
             updatedByOperationId: source.operationId,
             expected: { state: "quiescing", updatedByOperationId: source.operationId, updatedAt: source.assignmentUpdatedAt },
+            advanceEpoch,
         }, now);
-        return current;
+        return { sourceDraining, newMoveEpoch: advanceEpoch ? source.epoch + 1 : null };
     });
 }
 function errorText(error) {
@@ -463,8 +467,9 @@ export async function restoreStrandedSourceServing(deps, expected) {
         await resumeSourceIngress(deps, source);
     const schedulesRestored = await restoreSchedules(deps, inspected, sourceIngress === "resumed" ? deps.restoreSourceSchedules : deps.settleSchedulesWithoutHome);
     let sourceDraining;
+    let newMoveEpoch;
     try {
-        ({ sourceDraining } = await markSourceServing(deps, source));
+        ({ sourceDraining, newMoveEpoch } = await markSourceServing(deps, source));
     }
     catch (error) {
         deps.log(`[stranded-source] ❌ source ingress on ${gatewayId} resumed but the assignment was not restored for uid=${uid} slug=${slug}: ${errorText(error)}`);
@@ -472,26 +477,33 @@ export async function restoreStrandedSourceServing(deps, expected) {
     }
     deps.log(`[stranded-source] restored serving for uid=${uid} slug=${slug} on ${gatewayId} after operation ${operationId} left it quiescing`);
     if (sourceDraining) {
-        deps.log(`[stranded-source] ⚠ uid=${uid} slug=${slug} serves again on ${gatewayId}, which is draining; ` +
-            `operation ${operationId} stays failed and is not re-armed, so the user needs an operator move off ${gatewayId}`);
+        deps.log(`[stranded-source] ⚠ uid=${uid} slug=${slug} serves again on ${gatewayId}, which is draining; operation ${operationId} stays failed` +
+            (newMoveEpoch === null
+                ? `, so the user needs an operator move off ${gatewayId}`
+                : `, and the assignment advances to epoch ${newMoveEpoch} so placement can enqueue a new move off ${gatewayId}`));
     }
     return {
-        uid, slug, gatewayId, operationId, targetGatewayId, state: "serving", schedulesRestored, sourceDraining,
+        uid, slug, gatewayId, operationId, targetGatewayId, state: "serving", schedulesRestored, sourceDraining, newMoveEpoch,
         sourceIngress, endedPendingMove: inspected.movePending,
     };
 }
 export function strandedSourceRestoreOutcome(restored) {
-    const { slug, gatewayId, schedulesRestored, sourceDraining } = restored;
+    const { slug, gatewayId, schedulesRestored, sourceDraining, newMoveEpoch } = restored;
     const left = [
         ...(schedulesRestored === false ? ["its schedules were not restored"] : []),
         ...(schedulesRestored === "unknown" ? ["its schedules may be disabled there"] : []),
-        ...(sourceDraining ? ["the gateway is draining and the user needs an operator move"] : []),
+        ...(sourceDraining ? [newMoveEpoch === null
+                ? "the gateway is draining and the user needs an operator move"
+                : `the gateway is draining, and a new move off it can be enqueued at assignment epoch ${newMoveEpoch}`] : []),
     ];
     if (left.length === 0)
         return { outcome: "completed" };
     return {
         outcome: "partial",
-        partialOutcome: { summary: `${slug} serves again on ${gatewayId}; ${left.join("; ")}`, details: { schedulesRestored, sourceDraining } },
+        partialOutcome: {
+            summary: `${slug} serves again on ${gatewayId}; ${left.join("; ")}`,
+            details: { schedulesRestored, sourceDraining, newMoveEpoch },
+        },
     };
 }
 const TARGET_IMPORT_MODES = ["keys", "pre", "final"];

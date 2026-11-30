@@ -103,7 +103,7 @@ describe("POST /users/:uid/restore-serving", () => {
 
     expect(res.body).toEqual({
       uid: UID, slug: SLUG, gatewayId: SOURCE, state: "serving", failedMoveId: OP, targetGatewayId: TARGET,
-      operationId: expect.stringMatching(/^audit-/), schedulesRestored: "none", sourceDraining: false, sourceIngress: "resumed", endedPendingMove: false,
+      operationId: expect.stringMatching(/^audit-/), schedulesRestored: "none", sourceDraining: false, newMoveEpoch: null, sourceIngress: "resumed", endedPendingMove: false,
     });
     expect(Object.keys(res.body).filter((field) => field.endsWith("OperationId"))).toEqual([]);
     expect(h.resumeSourceIngress.mock.calls).toEqual([[{ operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
@@ -136,7 +136,7 @@ describe("POST /users/:uid/restore-serving", () => {
     expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving" });
     expect(audits(records)).toEqual([expect.objectContaining({
       id: res.body.operationId, status: "completed", outcome: "partial",
-      partialOutcome: { summary: `${SLUG} serves again on ${SOURCE}; its schedules were not restored`, details: { schedulesRestored: false, sourceDraining: false } },
+      partialOutcome: { summary: `${SLUG} serves again on ${SOURCE}; its schedules were not restored`, details: { schedulesRestored: false, sourceDraining: false, newMoveEpoch: null } },
     })]);
   });
 
@@ -157,7 +157,7 @@ describe("POST /users/:uid/restore-serving", () => {
       status: "completed", outcome: "partial",
       partialOutcome: {
         summary: `${SLUG} serves again on ${SOURCE}; the gateway is draining and the user needs an operator move`,
-        details: { schedulesRestored: "none", sourceDraining: true },
+        details: { schedulesRestored: "none", sourceDraining: true, newMoveEpoch: null },
       },
     })]);
   });
@@ -172,7 +172,7 @@ describe("POST /users/:uid/restore-serving", () => {
 
     expect(res.body).toMatchObject({ state: "serving", schedulesRestored: "unknown" });
     expect(audits(records)).toEqual([expect.objectContaining({
-      outcome: "partial", partialOutcome: expect.objectContaining({ details: { schedulesRestored: "unknown", sourceDraining: false } }),
+      outcome: "partial", partialOutcome: expect.objectContaining({ details: { schedulesRestored: "unknown", sourceDraining: false, newMoveEpoch: null } }),
     })]);
   });
 

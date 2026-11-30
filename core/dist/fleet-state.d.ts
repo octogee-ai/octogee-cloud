@@ -199,6 +199,7 @@ export interface MarkAssignmentStateParams {
         updatedAt?: number;
     };
     automatic?: boolean;
+    advanceEpoch?: boolean;
     clearSharedSurgeForwardRecovery?: {
         operationId: string;
         targetPodUid: string;

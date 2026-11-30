@@ -2190,6 +2190,7 @@ export interface MarkAssignmentStateParams {
     updatedAt?: number;
   };
   automatic?: boolean;
+  advanceEpoch?: boolean;
   clearSharedSurgeForwardRecovery?: { operationId: string; targetPodUid: string; receivingPodUid: string };
 }
 
@@ -2267,15 +2268,47 @@ export async function markAssignmentStateInTransaction(
   }
   assertAssignmentStateUpdateMatches(assignment, params);
   assertSharedSurgeForwardStateUpdate(assignment, params);
+  assertEpochAdvanceFenced(params);
   const updatesClock = params.updatedByOperationId || params.expected?.updatedAt !== undefined;
   const updatedAt = nextAssignmentStateClock(now, updatesClock ? assignment.updatedAt : undefined);
   await tx.gateways.assignments.patch(params.gatewayId, params.uid, {
     state: params.state,
+    ...(params.advanceEpoch ? { epoch: assignment.epoch + 1 } : {}),
     ...(updatesClock ? { updatedAt } : {}),
     ...(params.updatedByOperationId ? { updatedByOperationId: params.updatedByOperationId } : {}),
     ...(params.clearSharedSurgeForwardRecovery ? { sharedSurgeForwardRecovery: CLEAR } : {}),
   }, { epoch: assignment.epoch, updatedAt: assignment.updatedAt });
   await writeWorkspaceMigrationMarkerForState(tx, user, params, updatedAt);
+  if (params.advanceEpoch) await carryEpochCustody(tx, user, params, assignment.epoch);
+}
+
+function assertEpochAdvanceFenced(params: MarkAssignmentStateParams): void {
+  if (params.advanceEpoch && (params.state !== "serving" || params.epoch === undefined || params.expected?.updatedAt === undefined)) {
+    throw new Error("advancing the assignment epoch needs a serving state and an exact source fence");
+  }
+}
+
+async function carryEpochCustody(
+  tx: PlatformStateTransaction,
+  user: User | null,
+  params: MarkAssignmentStateParams,
+  epoch: number,
+): Promise<void> {
+  const { gatewayId, uid } = params;
+  const next = epoch + 1;
+  const bound = (checkpoint: { gatewayId: string; assignmentEpoch: number } | undefined) =>
+    checkpoint?.gatewayId === gatewayId && checkpoint.assignmentEpoch === epoch;
+  const workspaceCheckpoint = user?.workspaceCheckpoint, scheduleCheckpoint = user?.scheduleCheckpoint;
+  const checkpoints = {
+    ...(bound(workspaceCheckpoint) ? { workspaceCheckpoint: { ...workspaceCheckpoint!, assignmentEpoch: next } } : {}),
+    ...(bound(scheduleCheckpoint) ? { scheduleCheckpoint: { ...scheduleCheckpoint!, assignmentEpoch: next } } : {}),
+  };
+  if (Object.keys(checkpoints).length > 0) await tx.users.records.patch(uid, checkpoints, { gatewayId });
+  for (const { revision: _revision, ...store } of await tx.users.agentStores.list(uid)) {
+    if (store.gatewayId === gatewayId && store.generation === null && store.assignmentEpoch === epoch) {
+      await tx.users.agentStores.put(uid, { ...store, assignmentEpoch: next });
+    }
+  }
 }
 
 function assertSharedSurgeForwardStateUpdate(assignment: Assignment, params: MarkAssignmentStateParams): void {
