@@ -1794,7 +1794,7 @@ describe("user OAuth runtime purge", () => {
   });
 
   it("keeps gateway token references when synchronization runs in the sidecar", () => {
-    vi.stubEnv("MM_SITE_URL", "https://mattermost-test.octogee.com");
+    vi.stubEnv("MM_SITE_URL", "https://mattermost-test.example.com");
     vi.stubEnv("FLEET_BROKER_URL", "http://127.0.0.1:3003");
     vi.stubEnv("OCTOGEE_API_SA_TOKEN_PATH", "/var/run/secrets/octogee-api/token");
     vi.stubEnv("CUSTOMERS_DIR", "/home/node/customers");
@@ -1809,7 +1809,7 @@ describe("user OAuth runtime purge", () => {
       ) as any;
 
       expect(patch.plugins.entries["octogee-chat-tools"].config).toEqual({
-        siteUrl: "https://mattermost-test.octogee.com",
+        siteUrl: "https://mattermost-test.example.com",
         brokerUrl: "http://127.0.0.1:3003",
         tokenPath: "${OCTOGEE_API_SA_TOKEN_PATH}",
         customersRoot: "/home/node/customers",

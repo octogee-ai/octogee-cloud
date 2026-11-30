@@ -131,7 +131,7 @@ describe("system config platform invariants", () => {
     const retiredClassEnv = {
       ...env,
       GATEWAY_CLASS: "operator",
-      API_PUBLIC_URL: "https://api.octogee.com",
+      API_PUBLIC_URL: "https://api.example.com",
     };
 
     expect(systemConfigInvariantContextFromEnv(retiredClassEnv).gatewayClass).toBe("shared");

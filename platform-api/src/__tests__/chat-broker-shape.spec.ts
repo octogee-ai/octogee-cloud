@@ -2,8 +2,8 @@ import { describe, it, expect } from "vitest";
 import { shapeBundle, type MmChannelMeta, type MmUserMeta } from "../lib/chat-broker/shape.js";
 
 const DEFAULT_AGENT_USER_ID = "coach-uid-26-chars-abcdefgh";
-const SITE = "https://mattermost.octogee.com";
-const TEAM = "christopher";
+const SITE = "https://mattermost.example.com";
+const TEAM = "fixture";
 
 const channels = new Map<string, MmChannelMeta>([
   ["ch1", { id: "ch1", name: "builder-pulse", display_name: "User Pulse", team_id: "team-id-1" }],
@@ -158,7 +158,7 @@ describe("shapeBundle", () => {
       },
       baseCtx,
     );
-    expect(out.posts[0].permalink).toBe("https://mattermost.octogee.com/christopher/pl/p");
+    expect(out.posts[0].permalink).toBe("https://mattermost.example.com/fixture/pl/p");
   });
 
   it("strips a single trailing slash from siteUrl in permalinks", () => {
@@ -167,9 +167,9 @@ describe("shapeBundle", () => {
         posts: { p: { id: "p", channel_id: "ch1", user_id: "u-taylor", message: "hi", create_at: 1 } },
         order: ["p"],
       },
-      { ...baseCtx, siteUrl: "https://mattermost.octogee.com/" },
+      { ...baseCtx, siteUrl: "https://mattermost.example.com/" },
     );
-    expect(out.posts[0].permalink).toBe("https://mattermost.octogee.com/christopher/pl/p");
+    expect(out.posts[0].permalink).toBe("https://mattermost.example.com/fixture/pl/p");
   });
 
   it("snippet anchors around the longest query token when multiple match (search mode)", () => {

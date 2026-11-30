@@ -247,7 +247,7 @@ describe("system_config restore", () => {
       env: withUserClaim({
         GATEWAY_CLASS: "isolated",
         GATEWAY_ID: "user-green",
-        API_PUBLIC_URL: "https://api.octogee.com",
+        API_PUBLIC_URL: "https://api.example.com",
       }, "acme"),
       log: () => {},
     });
@@ -265,7 +265,7 @@ describe("system_config restore", () => {
     const env = withUserClaim({
       GATEWAY_CLASS: "isolated",
       GATEWAY_ID: "robert-xs-bd6a8f5a",
-      API_PUBLIC_URL: "https://api.octogee.com",
+      API_PUBLIC_URL: "https://api.example.com",
     }, "robert");
 
     await restoreSystemConfigForSlug("robert", {
@@ -278,7 +278,7 @@ describe("system_config restore", () => {
     const seeded = JSON.parse(fs.readFileSync(path.join(repoDir, "openclaw.json"), "utf8"));
     expect(() => assertPlatformInvariants(seeded, env)).not.toThrow();
     expect(seeded.gateway.controlUi).toMatchObject({
-      allowedOrigins: ["https://api.octogee.com"],
+      allowedOrigins: ["https://api.example.com"],
       basePath: "/g/robert-xs-bd6a8f5a/openclaw",
     });
     expect(seeded.gateway.controlUi).not.toHaveProperty("allowInsecureAuth");
@@ -292,7 +292,7 @@ describe("system_config restore", () => {
     const env = withUserClaim({
       GATEWAY_CLASS: "isolated",
       GATEWAY_ID: "robert-xs-bd6a8f5a",
-      API_PUBLIC_URL: "https://api.octogee.com",
+      API_PUBLIC_URL: "https://api.example.com",
     }, "robert");
     expect(defaultSystemConfigTemplatePath(env)).toMatch(/openclaw\.isolated\.template\.json$/);
     expect(defaultSystemConfigTemplatePath({ GATEWAY_CLASS: "shared" }))
@@ -337,7 +337,7 @@ describe("system_config restore", () => {
     vi.mocked(gitExec).mockImplementation((_cwd: string, argv: string[]) =>
       argv.join(" ") === "rev-parse --verify HEAD" ? null : "ok"
     );
-    const env = withUserClaim({ GATEWAY_CLASS: "isolated", GATEWAY_ID: "acme-user", API_PUBLIC_URL: "https://api.octogee.com" }, "acme");
+    const env = withUserClaim({ GATEWAY_CLASS: "isolated", GATEWAY_ID: "acme-user", API_PUBLIC_URL: "https://api.example.com" }, "acme");
     await restoreSystemConfigForSlug("acme", {
       openclawDir,
       templatePath: path.resolve(__dirname, "../../gateway/openclaw.isolated.template.json"),
@@ -363,7 +363,7 @@ describe("system_config restore", () => {
     "preserves retained SQLite selection when restoring with the PostgreSQL user template: %j",
     async ({ database, stateStore }) => {
       writeJson(path.join(repoDir, "openclaw.json"), database ? { database } : {});
-      const env = withUserClaim({ GATEWAY_CLASS: "isolated", GATEWAY_ID: "acme-user", API_PUBLIC_URL: "https://api.octogee.com" }, "acme");
+      const env = withUserClaim({ GATEWAY_CLASS: "isolated", GATEWAY_ID: "acme-user", API_PUBLIC_URL: "https://api.example.com" }, "acme");
       await restoreSystemConfigForSlug("acme", {
         openclawDir,
         templatePath: path.resolve(__dirname, "../../gateway/openclaw.isolated.template.json"),
@@ -384,7 +384,7 @@ describe("system_config restore", () => {
       lastMigration: "initial",
     });
     const env = withUserClaim({
-      GATEWAY_CLASS: "isolated", GATEWAY_ID: "pipio-user", API_PUBLIC_URL: "https://api.octogee.com",
+      GATEWAY_CLASS: "isolated", GATEWAY_ID: "pipio-user", API_PUBLIC_URL: "https://api.example.com",
     }, "pipio");
 
     await restoreSystemConfigForSlug("pipio", { openclawDir, env, log: () => {} });
@@ -404,7 +404,7 @@ describe("system_config restore", () => {
     const env = withUserClaim({
       GATEWAY_CLASS: "isolated",
       GATEWAY_ID: "robert-xs-bd6a8f5a",
-      API_PUBLIC_URL: "https://api.octogee.com",
+      API_PUBLIC_URL: "https://api.example.com",
     }, "robert");
 
     await restoreSystemConfigForSlug("robert", {
@@ -450,7 +450,7 @@ describe("system_config restore", () => {
     const env = withUserClaim({
       GATEWAY_CLASS: "isolated",
       GATEWAY_ID: "robert-xs-bd6a8f5a",
-      API_PUBLIC_URL: "https://api.octogee.com",
+      API_PUBLIC_URL: "https://api.example.com",
     }, "robert");
 
     await restoreSystemConfigForSlug("robert", { openclawDir, env, log: () => {} });
@@ -487,7 +487,7 @@ describe("system_config restore", () => {
     const env = withUserClaim({
       GATEWAY_CLASS: "isolated",
       GATEWAY_ID: "robert-m-2271ce5a",
-      API_PUBLIC_URL: "https://api.octogee.com",
+      API_PUBLIC_URL: "https://api.example.com",
     }, "robert");
 
     await restoreSystemConfigForSlug("robert", { openclawDir, env, log: () => {} });
@@ -729,7 +729,7 @@ describe("system_config restore", () => {
       return "ok";
     });
     const result = await restoreSystemConfigForSlug("acme", { openclawDir, templatePath, log: () => {},
-      env: withUserClaim({ GATEWAY_CLASS: "isolated", API_PUBLIC_URL: "https://api.octogee.com" }, "acme") });
+      env: withUserClaim({ GATEWAY_CLASS: "isolated", API_PUBLIC_URL: "https://api.example.com" }, "acme") });
     expect(result.restored).toBe(restored);
     if (restored) {
       expect(gitExec).toHaveBeenCalledWith(repoDir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "openclaw.json", ".octogee.json"], "/tmp/customer-keys/acme/id_ed25519");

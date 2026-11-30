@@ -28,7 +28,7 @@ function fixture(): string {
   fs.mkdirSync(path.join(root, "dist"));
   fs.writeFileSync(path.join(root, "dist", "index.js"), "export const value = 1;\n");
   git(root, ["init", "--quiet"]);
-  git(root, ["config", "user.email", "test@octogee.com"]);
+  git(root, ["config", "user.email", "test@example.com"]);
   git(root, ["config", "user.name", "Octogee Test"]);
   git(root, ["add", "dist/index.js"]);
   git(root, ["commit", "--quiet", "-m", "fixture"]);

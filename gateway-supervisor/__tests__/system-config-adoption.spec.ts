@@ -16,7 +16,7 @@ const dirs: string[] = [];
 const env = {
   GATEWAY_CLASS: "isolated",
   GATEWAY_ID: "walter",
-  API_PUBLIC_URL: "https://api.octogee.com",
+  API_PUBLIC_URL: "https://api.example.com",
   GATEWAY_REVISION_ID: "walter-r12",
   OPENCLAW_VERSION: "2026.7.1",
 };

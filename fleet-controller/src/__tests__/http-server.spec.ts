@@ -347,9 +347,9 @@ describe("createHttpServer — admin gateway routes", () => {
 
   beforeEach(() => {
     store = emptyStore();
-    store.users["admin-uid"] = { email: "admin@octogee.com" };
+    store.users["admin-uid"] = { email: "admin@example.com" };
     store.configs["admin-uid"] = { role: "admin" };
-    store.users["user-uid"] = { email: "user@octogee.com" };
+    store.users["user-uid"] = { email: "user@example.com" };
     store.configs["user-uid"] = { role: "user" };
   });
 
@@ -1285,7 +1285,7 @@ describe("createHttpServer — admin gateway routes", () => {
     expect(reached).not.toHaveBeenCalled();
 
     await request(app).post("/api/admin/users/u1/ops").set("Authorization", "Bearer admin-token").expect(200);
-    expect(reached).toHaveBeenCalledExactlyOnceWith({ adminUid: "admin-uid", adminEmail: "admin@octogee.com", store: deps.store });
+    expect(reached).toHaveBeenCalledExactlyOnceWith({ adminUid: "admin-uid", adminEmail: "admin@example.com", store: deps.store });
   });
 
   it("serves product admin routes only when the product supplies them", async () => {
@@ -1407,7 +1407,7 @@ describe("createHttpServer — fleet-events watcher sharing", () => {
 
   beforeEach(() => {
     store = emptyStore();
-    store.users["admin-uid"] = { email: "admin@octogee.com" };
+    store.users["admin-uid"] = { email: "admin@example.com" };
     store.configs["admin-uid"] = { role: "admin" };
   });
 

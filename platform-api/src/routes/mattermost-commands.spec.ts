@@ -14,7 +14,7 @@ const { privateKey: ROUTER_KEY, publicKey: ROUTER_PUBLIC_KEY } = generateKeyPair
   publicKeyEncoding: { type: "spki", format: "pem" },
 });
 
-const API_ORIGIN = "https://api-test.octogee.com";
+const API_ORIGIN = "https://api-test.example.com";
 const OWNER_MM = "ownermmuserid0000000000000";
 const SHARED_MM = "sharedmmuserid000000000000";
 const STRANGER_MM = "strangermmuserid0000000000";

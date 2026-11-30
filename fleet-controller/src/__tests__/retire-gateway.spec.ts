@@ -9,7 +9,7 @@ function mkOp(overrides: Partial<Operation> = {}): Operation {
     id: "op-r-1",
     kind: "retire-gateway",
     status: "pending",
-    createdBy: "admin@octogee.com",
+    createdBy: "admin@example.com",
     createdAt: 0,
     startedAt: null,
     completedAt: null,

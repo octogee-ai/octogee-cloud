@@ -12,7 +12,7 @@ function mkOp(overrides: Partial<Operation> = {}): Operation {
     id: "op-deprov-1",
     kind: "deprovision-user",
     status: "pending",
-    createdBy: "admin@octogee.com",
+    createdBy: "admin@example.com",
     createdAt: 1_000,
     startedAt: null,
     completedAt: null,

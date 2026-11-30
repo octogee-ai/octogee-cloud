@@ -768,7 +768,7 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
 
   it.each([
     ["shared", { gatewayClass: "shared" as const }],
-    ["isolated", { gatewayClass: "isolated" as const, gatewayId: "alice-s-12345678", apiOrigin: "https://api-test.octogee.com" }],
+    ["isolated", { gatewayClass: "isolated" as const, gatewayId: "alice-s-12345678", apiOrigin: "https://api-test.example.com" }],
   ])("projects %s platform-agent Mattermost accounts identically at boot and in the core invariant", (gatewayClass, context) => {
     const owner = "a".repeat(26);
     const accounts = () => ({
@@ -840,7 +840,7 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
     const context = {
       gatewayClass: "isolated" as const,
       gatewayId: "alice-s-12345678",
-      apiOrigin: "https://api-test.octogee.com",
+      apiOrigin: "https://api-test.example.com",
     };
     const config: Record<string, unknown> = {
       agents: {

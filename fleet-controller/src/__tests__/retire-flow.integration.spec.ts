@@ -83,7 +83,7 @@ function adminDeleteGateway(
     id: operationId,
     kind: "retire-gateway",
     status: "pending",
-    createdBy: "admin@octogee.com",
+    createdBy: "admin@example.com",
     createdAt: Date.now(),
     startedAt: null,
     completedAt: null,

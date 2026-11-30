@@ -5,7 +5,7 @@ import { type StubHost, createStubHost, stubClusterTools } from "./stub-host";
 
 const SETTINGS = {
   DOMAIN: "platform.your-company.com",
-  ACME_EMAIL: "ops@octogee.com",
+  ACME_EMAIL: "ops@example.com",
   GCP_PROJECT: "stub-project",
   AWS_REGION: "eu-west-1",
 };

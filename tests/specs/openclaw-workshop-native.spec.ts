@@ -58,7 +58,7 @@ describe.skipIf(!binary || !runtimePlugins || !extensions)("pinned Native Worksh
       expect(policy.status, policy.stderr).toBe(0);
       validate();
       const projected = JSON.parse(readFileSync(file, "utf8"));
-      reconcilePlatformInvariants(projected, { gatewayClass, gatewayId: "workshop-proof", apiOrigin: "https://app-test.octogee.com" });
+      reconcilePlatformInvariants(projected, { gatewayClass, gatewayId: "workshop-proof", apiOrigin: "https://app-test.example.com" });
       writeFileSync(file, JSON.stringify(projected));
       validate();
       run(["config", "set", "plugins.entries.skill-workshop.enabled", "true", "--strict-json"]);
@@ -67,7 +67,7 @@ describe.skipIf(!binary || !runtimePlugins || !extensions)("pinned Native Worksh
       const repaired = JSON.parse(readFileSync(file, "utf8"));
       expect(repaired.plugins.entries["skill-workshop"]).toEqual(workshop);
       expect(repaired.meta.migrations.skillWorkshopPlugin).toBe(true);
-      reconcilePlatformInvariants(repaired, { gatewayClass, gatewayId: "workshop-proof", apiOrigin: "https://app-test.octogee.com" });
+      reconcilePlatformInvariants(repaired, { gatewayClass, gatewayId: "workshop-proof", apiOrigin: "https://app-test.example.com" });
       writeFileSync(file, JSON.stringify(repaired));
       validate();
     } finally { rmSync(home, { recursive: true, force: true }); }

@@ -58,14 +58,14 @@ describe("owner-only VM passkey link", () => {
   it("links the desktop over a ticketed, origin-checked upgrade, relays passkey requests, and drops it when authorization ends", async () => {
     const { app, passkeys, host } = harness();
     const upgrades = new WsUpgradeRouter();
-    passkeys.attachWs(upgrades, (origin) => origin === "https://app.octogee.com");
+    passkeys.attachWs(upgrades, (origin) => origin === "https://app.example.com");
     const server = http.createServer(app);
     servers.push(server);
     server.on("upgrade", (req, socket, head) => { if (!upgrades.dispatch(req, socket, head)) socket.destroy(); });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const port = (server.address() as AddressInfo).port;
     const mint = async () => (await request(app).post("/api/g/b-user/computer/passkeys/ticket").send({})).body.ticket as string;
-    const open = (ticket: string, origin = "https://app.octogee.com") => {
+    const open = (ticket: string, origin = "https://app.example.com") => {
       const socket = new WebSocket(`ws://127.0.0.1:${port}/computer/passkeys/${ticket}`, { headers: { origin } });
       sockets.push(socket);
       return socket;

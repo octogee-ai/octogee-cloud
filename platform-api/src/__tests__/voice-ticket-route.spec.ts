@@ -67,7 +67,7 @@ beforeEach(() => {
   h.evaluate.mockReset().mockResolvedValue({ state: "enabled", value: true });
   catalog.list.mockReset().mockResolvedValue({ configured: true, default: paul, voices: [paul, jane] });
   catalog.preview.mockReset().mockResolvedValue(Buffer.from("RIFFfake"));
-  process.env.API_PUBLIC_URL = "https://api-test.octogee.com";
+  process.env.API_PUBLIC_URL = "https://api-test.example.com";
 });
 
 describe('voice-only gateway lookup', () => {
@@ -117,7 +117,7 @@ describe("POST /api/voice/ticket", () => {
   it("mints a voice-ws ticket for the selected workspace gateway when the flag is enabled", async () => {
     const res = await request(app()).post("/api/voice/ticket").send({ channelId: "c".repeat(26), threadRootPostId });
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ wsTicket: "t-1", proxyUrl: "https://api-test.octogee.com", gatewayId: "gw-workspace", threadRootPostId });
+    expect(res.body).toEqual({ wsTicket: "t-1", proxyUrl: "https://api-test.example.com", gatewayId: "gw-workspace", threadRootPostId });
     expect(h.mintTicket).toHaveBeenCalledWith({ uid: "uid-parent", gatewayId: "gw-workspace", purpose: "voice-ws", payload: { workspaceSlug: "workspace", ownerUid: "uid-owner", channelId: "c".repeat(26), threadRootPostId, sessionKey: `agent:octogee-workspace-coach:mattermost:channel:${"c".repeat(26)}` } });
     expect(h.resolveConversation).toHaveBeenCalledWith("uid-parent", "c".repeat(26), threadRootPostId);
     expect(h.evaluate).toHaveBeenCalledWith(

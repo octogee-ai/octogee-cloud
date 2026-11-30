@@ -49,7 +49,7 @@ function frame(role = 'node', nonce = 'challenge', signedAt = Date.now()) {
 
 describe('native mobile admission proof', () => {
   it('allows native media selectors and tickets while rejecting duplicate or unknown query authority', () => {
-    const base = 'https://api.octogee.com/__openclaw__/assistant-media?source=photo.png';
+    const base = 'https://api.example.com/__openclaw__/assistant-media?source=photo.png';
     expect(isMobileMediaResource(new URL(`${base}&meta=1&sessionKey=main&agentId=main`))).toBe(true);
     expect(
       isMobileMediaResource(new URL(`${base}&mediaTicket=v1.signed.ticket&variant=thumbnail&width=256`)),
@@ -136,13 +136,13 @@ describe('native mobile admission proof', () => {
         ok: true,
         payload: { type: 'hello-ok', auth, controlUiUrl: 'http://127.0.0.1:18789/' },
       },
-      'https://api.octogee.com',
+      'https://api.example.com',
       '/g/walter/openclaw/mobile/id',
     );
     expect(result.payload).toMatchObject({
       auth,
       controlUiBasePath: '/g/walter/openclaw/mobile/id',
-      controlUiUrl: 'https://api.octogee.com/g/walter/openclaw/mobile/id',
+      controlUiUrl: 'https://api.example.com/g/walter/openclaw/mobile/id',
     });
   });
   it('mounts embedded native documents and their bootstrap metadata without changing external links', () => {
