@@ -225,6 +225,7 @@ async function agentUsageStatusPayload(
   const credential = credentialPathFor(ownerCredential, authorization.config.gatewayClass);
   const grant = await hostedModelGrants?.resolve({ gatewayId, ownerUid: assigned.uid, now: nowMs });
   const planInputs = assigned.account?.planInputs ?? {};
+  const grantedModelAccess = grant?.policy.freeTier ? "house_only" : "catalog";
   const spend = await readOwnerSpendStanding({
     rails,
     usage,
@@ -233,7 +234,7 @@ async function agentUsageStatusPayload(
     grant,
     planInputs,
     modelAccess: grant
-      ? (grant.policy.freeTier ? "house_only" : "catalog")
+      ? grantedModelAccess
       : userEntitlements().policy(planInputs, new Date(nowMs)).modelAccess,
     onOwnerCredential: credential.path === "byok_api_key" || credential.path === "byosub",
     now: nowMs,
@@ -591,7 +592,8 @@ async function fundedBudgetInspectionFields(
   if (!budget) return readers.rails.budgetInspection(null, null);
   const ledger = await readers.usage.readFundedBudgetLedger(budget);
   if (!ledger) throw new Error("funded budget accounting unavailable");
-  return readers.rails.budgetInspection({ ...budget, ...resolveFundedBudgetCap(budget, nowMs) }, ledger);
+  const effective = grant ? { ...budget, ...resolveFundedBudgetCap(budget, nowMs) } : budget;
+  return readers.rails.budgetInspection(effective, ledger);
 }
 
 async function privateBrokerInspectionPayload(
@@ -693,6 +695,16 @@ function registerAgentModelTokenRoute(
 ): void {
   const coordinator = createAgentModelTokenIssueCoordinator({ now });
   const tokenStore = createModelBrokerTokenStore(store);
+  const mintGrant: HostedModelGrants["mint"] = hostedModelGrants?.mint ?? ((input) =>
+    resolveOwnerModelBrokerGrant({
+      state: store,
+      accounts,
+      gatewayId: input.gatewayId,
+      ownerUid: input.ownerUid ?? undefined,
+      now: input.now,
+      defaults: envDefaultModelBrokerLimits(),
+      rails,
+    }));
   router.post("/agent-model-token", async (req, res) => {
     const bound = boundGateway(req, res);
     if (!bound) return;
@@ -761,17 +773,7 @@ function registerAgentModelTokenRoute(
                 },
                 policy: { freeTier: false, houseFallback: true },
               }
-            : hostedModelGrants
-              ? await hostedModelGrants.mint({ gatewayId: bound.gatewayId, ownerUid: assigned.uid, now: now() })
-              : await resolveOwnerModelBrokerGrant({
-                state: store,
-                accounts,
-                gatewayId: bound.gatewayId,
-                ownerUid: assigned.uid,
-                now: now(),
-                defaults: envDefaultModelBrokerLimits(),
-                rails,
-              });
+            : await mintGrant({ gatewayId: bound.gatewayId, ownerUid: assigned.uid, now: now() });
         const issued = await tokenStore.issueToken({
           gatewayId: bound.gatewayId,
           ownerUid: assigned.uid,

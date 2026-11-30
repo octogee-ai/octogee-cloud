@@ -1,6 +1,6 @@
 import { durableGatewayRoot } from "@octogee/core-testing/admin-fleet-route-app";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
-import type { OwnerGrantReader, OwnerModelBrokerGrant } from "@octogee/core/model-broker/limits";
+import { MissingOwnerModelBrokerGrantError, type OwnerGrantReader, type OwnerModelBrokerGrant } from "@octogee/core/model-broker/limits";
 import { describe, expect, it, vi } from "vitest";
 import { createHostedModelGrants, hostedModelBrokerFromEnvironment } from "./hosted-model-broker.js";
 
@@ -30,7 +30,7 @@ describe("hosted model grant authority", () => {
     await expect(grants.resolve(request)).resolves.toEqual(stored);
     await expect(grants.mint(request)).resolves.toEqual(stored);
     getOwnerGrant.mockResolvedValueOnce(null);
-    await expect(grants.resolve(request)).rejects.toThrow("owner model broker grant");
+    await expect(grants.resolve(request)).rejects.toThrow(MissingOwnerModelBrokerGrantError);
     expect(getOwnerGrant.mock.calls).toEqual([[ownerUid], [ownerUid], [ownerUid]]);
   });
 
