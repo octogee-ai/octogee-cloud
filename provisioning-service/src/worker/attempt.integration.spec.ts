@@ -590,6 +590,21 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     expect(condition(await readKey("u1", "gateway-a/pod-b"))).toMatchObject({ status: "True" });
   });
 
+  it("observes an expired put for a parked user whose git account does not exist yet, once, and does not claim the user again", async () => {
+    harness.git.host.failNext("ensureOwner", "terminal");
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await untilSettled(harness);
+    const put = await putKey("u1", "gateway-a/pod-a", KEY_A);
+    await untilSettled(harness);
+    await harness.service.db.pool.query(
+      `UPDATE ${table("git_keys")} SET observed_put_sequence = put_sequence - 1, last_put_at = clock_timestamp() - interval '61 minutes', retry_after = NULL`);
+
+    await untilSettled(harness);
+
+    expect((await readKey("u1", "gateway-a/pod-a")).status.observedPutSequence).toBe(put.body.putSequence);
+    expect(await harness.service.worker.tick()).toBe(0);
+  });
+
   it("refuses a put for a parked user whose git account does not exist yet, once, with GitNotReady", async () => {
     harness.git.host.failNext("ensureOwner", "terminal");
     await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });

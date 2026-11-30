@@ -550,7 +550,7 @@ class Attempt {
   private async settleKeysWithoutGitAccount(keys: readonly SnapshotKey[]): Promise<void> {
     for (const key of keys) {
       if (key.deletion_requested_at !== null) await this.deleteReleasedRow(key);
-      else if (!key.backing_off && putPending(key)) {
+      else if (!key.backing_off && key.put_sequence > key.observed_put_sequence) {
         await this.writeKeyRefusal(key, new KeyRefused(new HostError("terminal", "the user's git account does not exist yet; put the key again once provisioning has created it"), "GitNotReady"));
       }
     }
