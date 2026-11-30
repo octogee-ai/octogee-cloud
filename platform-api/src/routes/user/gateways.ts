@@ -308,13 +308,14 @@ async function isolatedGatewayCandidates(uid: string): Promise<IsolatedGatewayCa
 async function isolatedGatewayEntry(
   uid: string,
   candidate: IsolatedGatewayCandidate,
+  readOwnerSizingKey: SizingKeyReader = readSizingKey,
 ): Promise<{ scopeKey: string; entry: GatewayControlListEntry } | null> {
   const authorization = gatewayAuthorizationFromRootDocument(rootDocument(candidate.root), candidate.root.gatewayId);
   if (!authorization) return null;
   const scope = await workspaceScopeFor(authorization, candidate.workspaceSlug, platformStateStore);
   if (!scope) return null;
   const access = await withGatewayOwnerSizingKey(
-    { store: platformStateStore, readSizingKey, ownerUid: perUserOwnerUid(authorization), now: Date.now() },
+    { store: platformStateStore, readSizingKey: readOwnerSizingKey, ownerUid: scope.ownerUid === uid ? null : perUserOwnerUid(authorization), now: Date.now() },
     (ownerSizingKey) => principalAccess(scope, uid, platformStateStore, ownerSizingKey),
   );
   if (access.kind === "denied") return null;
@@ -339,11 +340,11 @@ async function isolatedGatewayEntry(
   };
 }
 
-async function isolatedGatewaysFor(uid: string): Promise<GatewayControlListEntry[]> {
+async function isolatedGatewaysFor(uid: string, readOwnerSizingKey: SizingKeyReader): Promise<GatewayControlListEntry[]> {
   const seen = new Set<string>();
   const entries: GatewayControlListEntry[] = [];
   for (const candidate of await isolatedGatewayCandidates(uid)) {
-    const result = await isolatedGatewayEntry(uid, candidate);
+    const result = await isolatedGatewayEntry(uid, candidate, readOwnerSizingKey);
     if (!result || seen.has(result.scopeKey)) continue;
     seen.add(result.scopeKey);
     entries.push(result.entry);
@@ -361,10 +362,10 @@ export async function currentOwnerGatewayFor(uid: string, workspaceSlug: string)
   return result?.entry.isCurrentAssignment && result.entry.via === "owner" ? result.entry : null;
 }
 
-function registerGatewayListRoute(router: Router): void {
+function registerGatewayListRoute(router: Router, readOwnerSizingKey: SizingKeyReader): void {
   router.get("/gateways/me", async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const body: GatewayControlListResponse = { gateways: await isolatedGatewaysFor(req.uid!) };
+      const body: GatewayControlListResponse = { gateways: await isolatedGatewaysFor(req.uid!, readOwnerSizingKey) };
       res.json(body);
     } catch (err) {
       next(err);
@@ -621,6 +622,7 @@ async function openClawTicketResponse(
   req: Request,
   gatewayId: unknown,
   featurePolicy: FeaturePolicy | undefined,
+  readOwnerSizingKey: SizingKeyReader,
 ): Promise<TicketResponse> {
   if (!isValidGatewayId(gatewayId)) return TICKET_NOT_FOUND;
   const authorization = await readGatewayAuthorizationInStore(platformStateStore, gatewayId);
@@ -628,18 +630,18 @@ async function openClawTicketResponse(
   const workspaceSlug = requestedWorkspaceSlug(req, authorization);
   if (!workspaceSlug) return TICKET_NOT_FOUND;
   return withGatewayOwnerSizingKey(
-    { store: platformStateStore, readSizingKey, ownerUid: perUserOwnerUid(authorization), now: Date.now() },
+    { store: platformStateStore, readSizingKey: readOwnerSizingKey, ownerUid: authorization.config.ownerUid === req.uid ? null : perUserOwnerUid(authorization), now: Date.now() },
     (ownerSizingKey) => scopedOpenClawTicket(req, authorization, workspaceSlug, ownerSizingKey, featurePolicy),
   );
 }
 
-function registerOpenClawTicketRoute(router: Router, featurePolicy: FeaturePolicy | undefined): void {
+function registerOpenClawTicketRoute(router: Router, featurePolicy: FeaturePolicy | undefined, readOwnerSizingKey: SizingKeyReader): void {
   router.post(
     "/gateways/:gatewayId/openclaw-ticket",
     openClawTicketRateLimit,
     async (req: Request, res: Response, next: NextFunction) => {
       try {
-        const { status, body } = await openClawTicketResponse(req, req.params.gatewayId, featurePolicy);
+        const { status, body } = await openClawTicketResponse(req, req.params.gatewayId, featurePolicy, readOwnerSizingKey);
         res.status(status).json(body);
       } catch (err) {
         next(err);
@@ -648,13 +650,15 @@ function registerOpenClawTicketRoute(router: Router, featurePolicy: FeaturePolic
   );
 }
 
-export function createIsolatedGatewayRoutes({ featurePolicy }: { featurePolicy?: FeaturePolicy } = {}): Router {
+export function createIsolatedGatewayRoutes({
+  featurePolicy, readOwnerSizingKey = readSizingKey,
+}: { featurePolicy?: FeaturePolicy; readOwnerSizingKey?: SizingKeyReader } = {}): Router {
   const router = Router();
   router.use(authenticationFailureLimit, requireAuth);
   router.use(["/gateways/me", "/workspaces/gateway-status"], authenticatedRequestLimit(120));
-  registerGatewayListRoute(router);
+  registerGatewayListRoute(router, readOwnerSizingKey);
   registerWorkspaceGatewayStatusRoute(router);
-  registerOpenClawTicketRoute(router, featurePolicy);
+  registerOpenClawTicketRoute(router, featurePolicy, readOwnerSizingKey);
   return router;
 }
 

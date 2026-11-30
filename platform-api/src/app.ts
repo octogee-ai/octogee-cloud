@@ -71,6 +71,8 @@ import type { FundedBudgetInterruption } from "@octogee/core/model-broker/budget
 import { operatorRailRegistry, type ModelBrokerRailRegistry } from "@octogee/core/model-broker/rails";
 import { hostedModelBrokerFromEnvironment } from "./lib/hosted-model-broker.js";
 import { productModelAccessFromEnvironment } from "./lib/product-model-access.js";
+import { productSizingKeysFromEnvironment } from "./lib/product-sizing-keys.js";
+import type { SizingKeyReader } from "@octogee/core/sizing-key";
 import { platformStateBrokerRecords, type BrokerRecords } from "./lib/broker-records.js";
 import { createFeatureRoutes } from "./routes/features.js";
 import type { ProductNotifications } from "./lib/user-notifications.js";
@@ -109,7 +111,7 @@ import {
   PLATFORM_RECIPE_STARTER_FILES,
   type ProjectStarterFiles,
 } from "./lib/project-starter-files.js";
-import { installUserAccounts, readSizingKey } from "@octogee/core/identity/user-accounts";
+import { installUserAccounts, readSizingKey as readLocalSizingKey } from "@octogee/core/identity/user-accounts";
 import { installAgentIdentity } from "./lib/agent-identity.js";
 import type { AuthUserSuspension } from "./lib/user-deletion-deps.js";
 import {
@@ -382,7 +384,7 @@ function mountRouteTable(app: ReturnType<typeof express>, routes: ClusterRouteTa
 }
 
 function clusterRouteOverrides(
-  featurePolicy: FeaturePolicy,
+  { featurePolicy, readSizingKey }: { featurePolicy: FeaturePolicy; readSizingKey: SizingKeyReader },
   voiceCatalog: VoiceCatalog,
   product: ProductRuntime | undefined,
   admin: { accounts: UserAccountReader; userSpend: AdminUserSpendDeps },
@@ -408,7 +410,7 @@ function clusterRouteOverrides(
       addAdminRoutes: product?.addAdminRoutes,
       platformConfigFields: product?.platformConfigFields,
     }),
-    isolatedGatewaysRoutes: createIsolatedGatewayRoutes({ featurePolicy }),
+    isolatedGatewaysRoutes: createIsolatedGatewayRoutes({ featurePolicy, readOwnerSizingKey: readSizingKey }),
     projectsCreateRoutes: createProjectCreateRoutes({ featurePolicy, prewarmProjectRunCapacity: product?.prewarmProjectCapacity }),
     projectsRepoSourceRoutes: createProjectRepoSourceRoutes({ featurePolicy }),
     voiceRoutes: createVoiceRoutes({ featurePolicy, catalog: voiceCatalog, resolveChannel: async (uid, channelId) => {
@@ -664,8 +666,9 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   const voiceRelayLog = (message: string, fields?: Record<string, unknown>) => logger.warn(message, fields ?? {});
   const productModelAccess = productModelAccessFromEnvironment(process.env);
   const readProductModelAccess = productModelAccess?.readModelAccess;
+  const readSizingKey = productSizingKeysFromEnvironment(process.env) ?? readLocalSizingKey;
   const clusterRoutes = clusterRouteOverrides(
-    featurePolicy,
+    { featurePolicy, readSizingKey },
     voiceOpenAiApiKey ? createOpenAiVoiceCatalog(voiceOpenAiApiKey) : createVoiceCatalog(voiceRelayConfig, { log: voiceRelayLog }),
     product,
     { accounts: brokerRecords.accounts, userSpend: { rails: modelBrokerRails, usage: brokerRecords.usage } },
