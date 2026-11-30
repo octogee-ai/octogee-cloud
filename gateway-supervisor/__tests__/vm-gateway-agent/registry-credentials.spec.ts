@@ -109,6 +109,17 @@ describe("registry auth for an image pull", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["robot:pass\r\n", "robot", "pass"],
+    ["robot:pass\r", "robot", "pass"],
+    ["robot:pass\n\r\n", "robot", "pass"],
+    ["ro\tbot:pa\u0001ss\u001f", "ro\tbot", "pa\u0001ss\u001f"],
+    ["robot:line\nbreak\u007f\"\\é", "robot", "line\nbreak\u007f\"\\é"],
+  ])("reads the secret %j as the shell helper does", async (credential, username, password) => {
+    const { registryAuth } = auth(`${PRIVATE_HOST} secret-ref ${SECRET}`, () => secretResponse(credential));
+    expect(decode(await registryAuth(PRIVATE_IMAGE))).toEqual({ username, password, serveraddress: PRIVATE_HOST });
+  });
+
   it("fails clearly when the secret is missing", async () => {
     const { registryAuth } = auth(`${PRIVATE_HOST} secret-ref ${SECRET}`, () => secretResponse("", 404));
     await expect(registryAuth(PRIVATE_IMAGE)).rejects.toThrow(`registry credential secret ${SECRET} for ${PRIVATE_HOST} was not found`);

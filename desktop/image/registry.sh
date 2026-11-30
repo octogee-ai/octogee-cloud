@@ -52,9 +52,11 @@ desktop_registry_credentials() {
 desktop_docker_config() {
   local host="${1%%/*}" secret="${2:-}"
   if [[ -n "$secret" ]] || desktop_google_registry_host "$host"; then
-    local key="$host"
-    [[ "$(desktop_registry_host "$host")" != docker.io ]] || key="https://index.docker.io/v1/"
-    printf '{"credHelpers": {"%s": "octogee"}}\n' "$key"
+    if [[ "$(desktop_registry_host "$host")" == docker.io ]]; then
+      printf '{"credHelpers": {"https://index.docker.io/v1/": "octogee", "docker.io": "octogee", "index.docker.io": "octogee", "registry-1.docker.io": "octogee"}}\n'
+    else
+      printf '{"credHelpers": {"%s": "octogee"}}\n' "$host"
+    fi
   else
     printf '{}\n'
   fi

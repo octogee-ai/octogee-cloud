@@ -69,8 +69,9 @@ scopes. The fleet controller already creates gateway VMs with `cloud-platform`.
 
 Docker Hub is one host whether it is written `docker.io`, `index.docker.io` or
 `registry-1.docker.io`: the provider file records it as `docker.io`, and the
-Docker config routes Docker's Hub server URL, `https://index.docker.io/v1/`, to
-the helper.
+Docker config routes Docker's Hub server URL, `https://index.docker.io/v1/`,
+and each of those three host names to the helper, whichever one the image
+references use.
 A missing secret fails the pull with an error that names the secret and the
 host, and a secret that does not hold `username:password` fails the same way.
 

@@ -12,6 +12,14 @@ AGENT = ROOTFS / 'usr/local/bin/octo-gateway-agent'
 REGISTRY_SCRIPT = Path(__file__).with_name('registry.sh')
 IMAGE = 'us-central1-docker.pkg.dev/example/images/octogee-gateway-builder@sha256:' + 'a' * 64
 PRIVATE_HOST = 'registry.example:5000'
+DOCKER_HUB_KEYS = ['https://index.docker.io/v1/', 'docker.io', 'index.docker.io', 'registry-1.docker.io']
+CREDENTIAL_CASES = [
+    ('robot:pass\r\n', 'robot', 'pass'),
+    ('robot:pass\r', 'robot', 'pass'),
+    ('robot:pass\n\r\n', 'robot', 'pass'),
+    ('ro\tbot:pa\u0001ss\u001f', 'ro\tbot', 'pa\u0001ss\u001f'),
+    ('robot:line\nbreak\u007f"\\é', 'robot', 'line\nbreak\u007f"\\é'),
+]
 PROVIDER_VERSION = 'projects/fixture/secrets/registry-pull/versions/3'
 PROVIDER_VERSION_URL = f'https://secretmanager.googleapis.com/v1/{PROVIDER_VERSION}:access'
 MOCK_CURL = '''#!/usr/bin/env python3
@@ -92,10 +100,17 @@ class CredentialHelperTests(unittest.TestCase):
             with self.subTest(registry):
                 result = render_docker_config(registry, PROVIDER_VERSION)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(result.stdout, '{"credHelpers": {"https://index.docker.io/v1/": "octogee"}}\n')
+                helpers = json.loads(result.stdout)['credHelpers']
+                self.assertEqual(helpers, {key: 'octogee' for key in DOCKER_HUB_KEYS})
                 providers = registry_function('desktop_registry_credentials', registry, PROVIDER_VERSION)
                 self.assertEqual(providers.returncode, 0, providers.stderr)
                 self.assertEqual(providers.stdout, f'docker.io secret-ref {PROVIDER_VERSION}\n')
+                pulled_host = registry.split('/')[0]
+                cli_key = 'https://index.docker.io/v1/' if pulled_host in ('docker.io', 'index.docker.io') else pulled_host
+                self.assertEqual(helpers.get(cli_key), 'octogee')
+                answer = helper('get', token='fixture-token', server=cli_key, config=providers.stdout)
+                self.assertEqual(answer.returncode, 0, answer.stderr)
+                self.assertEqual(json.loads(answer.stdout)['Username'], 'robot$pull')
 
     def test_credential_providers_name_each_registry_host(self):
         for registry, version_ref, line in [
@@ -199,6 +214,14 @@ class CredentialHelperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
         self.assertIn(f'Secret Manager answered HTTP 403 for {PROVIDER_VERSION} ({PRIVATE_HOST})', result.stderr)
+
+    def test_get_emits_valid_json_for_line_endings_and_control_characters(self):
+        for credential, username, password in CREDENTIAL_CASES:
+            with self.subTest(credential=credential):
+                result = helper('get', token='fixture-token', server=PRIVATE_HOST, config=f'{PRIVATE_HOST} secret-ref {PROVIDER_VERSION}\n',
+                                curl_body=version_payload(credential))
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(json.loads(result.stdout), {'ServerURL': PRIVATE_HOST, 'Username': username, 'Secret': password})
 
     def test_get_refuses_a_secret_without_a_username_and_password(self):
         for credential in ['token-only', ':hunter2', 'robot:']:
