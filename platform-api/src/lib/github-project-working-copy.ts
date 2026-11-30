@@ -8,6 +8,7 @@ import { ConnectorTokenReadError, readConnectorAccessToken } from "@octogee/core
 import { createProjectGiteaRepo, giteaGetRepo, GITEA_URL, getToken } from "@octogee/core/git-host/gitea-client";
 import { githubJson, githubRepoUrl, isValidGithubRepoSource } from "@octogee/core/git-host/github";
 import { platformStateStore } from "@octogee/core/identity/platform-state-store";
+import type { WorkspaceProject } from "@octogee/core/platform-state";
 import { WORKSPACE_GIT_HARDENING_ENV, WORKSPACE_GIT_HARDENING_PINS } from "@octogee/core/workspace/workspace-git";
 import {
   GITHUB_PROJECT_METADATA_PATHS,
@@ -127,15 +128,25 @@ function sameSource(a: ProjectRepoSource | null, b: ProjectRepoSource): a is Pro
   return a?.owner.toLowerCase() === b.owner.toLowerCase() && a.repo.toLowerCase() === b.repo.toLowerCase();
 }
 
+export function githubExportProjectIsActive(project: WorkspaceProject): boolean {
+  return project.ownerActive === true
+    && project.provisioningState === "active"
+    && !project.archived
+    && !project.pendingDeletion
+    && (project.commercialLifecycleStatus === null || project.commercialLifecycleStatus === "active");
+}
+
 async function readCurrent(key: ProjectKey, source: ProjectRepoSource, copy: GitHubProjectWorkingCopy, queued?: QueuedGithubExport): Promise<void> {
   const record = await platformStateStore.workspaces.projects.get(key.wid, key.pid);
   const current = projectRepoSourceFromDoc(record?.repoSource);
   if (record?.ownerUid !== key.uid || record.checkoutEnabled === false ||
       record.commercialLifecycleStatus === "archived" || !sameSource(current, source) ||
-      current.workingCopy?.id !== copy.id || (queued?.repoId !== undefined && (
-        record.ownerActive !== true || record.provisioningState !== "active" || record.archived || record.pendingDeletion
-        || (record.commercialLifecycleStatus !== null && record.commercialLifecycleStatus !== "active")
-        || !current.workingCopy.ready || current.workingCopy.baseCommit !== queued.baseCommit))) {
+      current.workingCopy?.id !== copy.id) {
+    throw new GithubProjectError(409, "The project checkout changed. Reload its settings and retry.");
+  }
+  if (queued?.repoId !== undefined &&
+      (!githubExportProjectIsActive(record) || !current.workingCopy.ready ||
+       current.workingCopy.baseCommit !== queued.baseCommit)) {
     throw new GithubProjectError(409, "The project checkout changed. Reload its settings and retry.");
   }
 }
