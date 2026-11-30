@@ -2,8 +2,8 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 
 const [chartDirectory, mode] = process.argv.slice(2);
-if (!chartDirectory || (mode !== undefined && mode !== "--verify")) {
-  throw new Error("Usage: monitoring-collection-filter.mjs CHART_DIRECTORY [--verify]");
+if (!chartDirectory || (mode !== undefined && mode !== "--verify" && mode !== "--merge")) {
+  throw new Error("Usage: monitoring-collection-filter.mjs CHART_DIRECTORY [--verify|--merge] (both read the live OperatorConfig on stdin)");
 }
 
 const basePath = join(chartDirectory, "gmp-collection-filter.json");
@@ -28,11 +28,25 @@ const extra = existsSync(additions)
 const desired = [...new Set([...base, ...extra])];
 filter.collection.filter.matchOneOf = desired;
 
+function liveSelectors(config) {
+  const live = config.collection?.filter?.matchOneOf ?? [];
+  return selectors(live, "gmp-public/config");
+}
+
 if (mode === "--verify") {
-  const actual = JSON.parse(readFileSync(0, "utf8"));
-  if (JSON.stringify(actual.collection?.filter?.matchOneOf) !== JSON.stringify(desired)) {
-    throw new Error("gmp-public/config collection filter drifted");
+  const live = new Set(liveSelectors(JSON.parse(readFileSync(0, "utf8"))));
+  const missing = desired.filter(selector => !live.has(selector));
+  if (missing.length > 0) {
+    throw new Error(`gmp-public/config collection filter is missing ${missing.join(", ")}`);
   }
+} else if (mode === "--merge") {
+  const live = JSON.parse(readFileSync(0, "utf8"));
+  const resourceVersion = live.metadata?.resourceVersion;
+  if (typeof resourceVersion !== "string" || !resourceVersion) {
+    throw new Error("gmp-public/config has no resourceVersion to fence the collection filter update");
+  }
+  filter.collection.filter.matchOneOf = [...new Set([...desired, ...liveSelectors(live)])];
+  process.stdout.write(JSON.stringify({ metadata: { resourceVersion }, ...filter }));
 } else {
   process.stdout.write(JSON.stringify(filter));
 }
