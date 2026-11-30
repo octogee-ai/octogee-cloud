@@ -976,8 +976,9 @@ assignment and no operation in flight.
 No body. Puts a user back on the source gateway of a move that left the
 user's assignment `quiescing` there and cannot finish. It covers two shapes:
 
-- **Rollback left the source closed.** The move tried to unmount its target
-  but could not resume the user's ingress on the source. It ends `failed` and leaves the
+- **Rollback left the source closed.** The move's rollback could not unmount
+  its target, or unmounted it but could not resume the user's ingress on the
+  source. It ends `failed` and leaves the
   user's migration fence naming it, so the user gets no answer and a new move
   is refused.
 - **Final copy failed between shared gateways.** A move from one shared
@@ -1005,9 +1006,11 @@ transaction and again in each transaction that writes:
   has no forward recovery marker.
 - For a rollback that left the source closed:
   - The operation is `failed` and holds no forward recovery checkpoint.
-  - Its recorded steps end with one failed step, then
-    `rollback:unmount-target` `done` or `failed`, then
-    `rollback:resume-ingress` `failed` or `done`. The failed step is `quiesce-source` or `flush-source`, every
+  - Its recorded steps end with one failed step, then either
+    `rollback:unmount-target` `done` and `rollback:resume-ingress` `failed`
+    or `done`, or `rollback:unmount-target` `failed` as the last step: the
+    move's rollback stops at a failed target unmount without resuming the
+    source. The failed step is `quiesce-source` or `flush-source`, every
     step before it is `done`, `quiesce-source` appears once and no step
     repeats. Such a move that failed at `final-sync-state` or later is
     refused: from the final copy on, the user's agent stores can belong to

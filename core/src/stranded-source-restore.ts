@@ -135,18 +135,32 @@ function refuse([reasonCode, message]: Refusal): never {
   throw new PlacementPreconditionFailed(reasonCode, message);
 }
 
-function rollbackLeftSourceClosed(steps: readonly OperationStep[]): boolean {
-  if (steps.length < 3) return false;
-  const [failed, unmount, resume] = steps.slice(-3);
-  const completed = steps.slice(0, -3);
-  return [
-    unmount.name === TARGET_UNMOUNTED_STEP && (unmount.status === "done" || unmount.status === "failed"),
-    resume.name === INGRESS_RESUMED_STEP && (resume.status === "failed" || resume.status === "done"),
+interface SourceClosingRollback {
+  failedStep: string;
+  targetUnmount: "done" | "failed";
+}
+
+function rollbackTailFits(unmount: OperationStep, after: readonly OperationStep[]): boolean {
+  if (unmount.status === "failed") return after.length === 0;
+  const [resume] = after;
+  return unmount.status === "done" && after.length === 1 &&
+    resume.name === INGRESS_RESUMED_STEP && (resume.status === "failed" || resume.status === "done");
+}
+
+function sourceClosingRollback(steps: readonly OperationStep[]): SourceClosingRollback | null {
+  const unmountAt = steps.findIndex((step) => step.name === TARGET_UNMOUNTED_STEP);
+  if (unmountAt < 1) return null;
+  const unmount = steps[unmountAt];
+  const failed = steps[unmountAt - 1];
+  const completed = steps.slice(0, unmountAt - 1);
+  const fits = [
+    rollbackTailFits(unmount, steps.slice(unmountAt + 1)),
     failed.status === "failed" && FAILURES_BEFORE_STORE_HANDOFF.has(failed.name),
     completed.every((step) => step.status === "done" && !step.name.startsWith(ROLLBACK_STEP_PREFIX)),
     steps.filter((step) => step.name === SOURCE_HELD_STEP).length === 1,
     new Set(steps.map((step) => step.name)).size === steps.length,
   ].every(Boolean);
+  return fits ? { failedStep: failed.name, targetUnmount: unmount.status as SourceClosingRollback["targetUnmount"] } : null;
 }
 
 function gatewayRefusal(root: Stored<GatewayRoot> | null, { gatewayId }: Stored<GatewayAssignment>, blocked = "its ingress cannot be resumed"): Refusal | null {
@@ -249,7 +263,7 @@ function forwardStateRefusal(operation: Stored<OperationRecord>, stranded: Store
   const { id } = operation;
   return firstRefusal([
     ...commonForwardStateChecks(operation, stranded),
-    [!Array.isArray(operation.steps) || !rollbackLeftSourceClosed(operation.steps), NOT_PROVEN,
+    [!Array.isArray(operation.steps) || sourceClosingRollback(operation.steps) === null, NOT_PROVEN,
       `the recorded steps of operation ${id} do not show its target unmount tried and its source ingress left to resume`],
     [earlierAttempts(operation).some(leftRollbackUnfinished), NOT_PROVEN, `an earlier attempt of operation ${id} did not finish its rollback`],
   ]);
@@ -374,8 +388,10 @@ interface InspectedSource {
   moveError: string | undefined;
 }
 
-function leftTargetUnmountUnconfirmed(move: Stored<OperationRecord>, shape: RestoreShape): boolean {
-  return shape !== SHARED_FINAL_COPY && move.steps.at(-2)?.status !== "done";
+function rollbackOutcome(move: Stored<OperationRecord>, shape: RestoreShape): Pick<InspectedSource, "failedStep" | "targetUnmountUnconfirmed"> {
+  if (shape === SHARED_FINAL_COPY) return { failedStep: STORE_HANDOFF_STEP, targetUnmountUnconfirmed: false };
+  const rollback = sourceClosingRollback(move.steps) as SourceClosingRollback;
+  return { failedStep: rollback.failedStep, targetUnmountUnconfirmed: rollback.targetUnmount === "failed" };
 }
 
 async function readSharedGateways(tx: PlatformStateTransaction, source: Stored<GatewayRoot>, targetGatewayId: string): Promise<SharedGateways> {
@@ -426,9 +442,8 @@ async function inspectStrandedSource(tx: PlatformStateTransaction, uid: string, 
     },
     sourceDraining: (root as Stored<GatewayRoot>).desiredStatus === "draining",
     sharedSource: (root as Stored<GatewayRoot>).gatewayClass === "shared",
-    failedStep: shape === SHARED_FINAL_COPY ? STORE_HANDOFF_STEP : move.steps.at(-3)!.name,
+    ...rollbackOutcome(move, shape),
     shape,
-    targetUnmountUnconfirmed: leftTargetUnmountUnconfirmed(move, shape),
     movePending: move.status === "pending",
     moveRevision: move.revision,
     moveError: move.error,
