@@ -28,7 +28,7 @@ vi.mock("@octogee/shared/types/user-entitlements", () => ({
 }));
 
 const { createDocumentFixtureStore } = await import("@octogee/core-testing/journal-store");
-const { default: routes } = await import("../routes/agent-models.js");
+const { default: routes, createAgentModelRoutes } = await import("../routes/agent-models.js");
 const app = express();
 app.use(express.json());
 app.use(routes);
@@ -107,4 +107,26 @@ it.each([
   else expect(res.body.lockedModel).toBeUndefined();
   await request(app).put(`/${coach}`).send(coachModel).expect(status);
   expect(h.triggerSync).toHaveBeenCalledTimes(status === 200 ? 1 : 0);
+});
+
+it("uses hosted policy for agent model reads and refuses locked or unavailable writes", async () => {
+  const modelAccess = vi.fn()
+    .mockResolvedValueOnce("house_only")
+    .mockResolvedValueOnce("house_only")
+    .mockRejectedValueOnce(new Error("Unavailable"))
+    .mockResolvedValueOnce("catalog");
+  const hosted = express();
+  hosted.use(express.json());
+  hosted.use(createAgentModelRoutes(modelAccess));
+
+  const result = await request(hosted).get("/").expect(200);
+  expect(result.body).toMatchObject({ modelAccess: "house_only", lockedModel: { ref: expect.any(String) } });
+  await request(hosted).put(`/${coach}`).send(projectModel).expect(402);
+  await request(hosted).delete(`/${coach}`).expect(503);
+  expect(h.triggerSync).not.toHaveBeenCalled();
+  expect(await selections()).toContainEqual({ agentId: coach, ...coachModel });
+
+  await request(hosted).put(`/${coach}`).send(projectModel).expect(200);
+  expect(await selections()).toContainEqual({ agentId: coach, ...projectModel });
+  expect(modelAccess.mock.calls).toEqual([["alice-uid"], ["alice-uid"], ["alice-uid"], ["alice-uid"]]);
 });

@@ -107,6 +107,12 @@ it("returns 503 when conversation access omits lockedModel allowance", async () 
   expect(native.open).not.toHaveBeenCalled();
 });
 
+it("blocks picker writes when the broker cannot resolve the allowance", async () => {
+  native.brokerFetch.mockResolvedValue(Response.json({ error: "model_access_unavailable" }, { status: 503 }));
+  await request(app).post(path).send({ model: "openai/gpt-a" }).expect(503);
+  expect(native.open).not.toHaveBeenCalled();
+});
+
 it("targets the authorized session and projects the Gateway's reset receipt", async () => {
   native.call
     .mockResolvedValueOnce({ ok: true, result: { entry: { systemPromptReport: "internal" } } })

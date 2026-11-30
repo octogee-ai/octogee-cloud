@@ -171,6 +171,10 @@ spec:
                   key: {{ $.Values.internalProxySigningKeySecretKey | default "signing-key" | quote }}
                   optional: false
             {{- end }}
+            {{- with .Values.productModelAccessUrl }}
+            - name: PRODUCT_MODEL_ACCESS_URL
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.productEventsWebhookUrl }}
             - name: PRODUCT_EVENTS_WEBHOOK_URL
               value: {{ . | quote }}
@@ -244,6 +248,11 @@ spec:
               mountPath: /var/run/secrets/provisioning-service
               readOnly: true
             {{- end }}
+            {{- if .Values.productModelAccessUrl }}
+            - name: product-model-access-token
+              mountPath: /var/run/secrets/product-model-access
+              readOnly: true
+            {{- end }}
             {{- with $productPod.volumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -273,6 +282,15 @@ spec:
               - serviceAccountToken:
                   path: token
                   audience: provisioning-service
+                  expirationSeconds: 3600
+        {{- end }}
+        {{- if .Values.productModelAccessUrl }}
+        - name: product-model-access-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: octogee-product-model-access
                   expirationSeconds: 3600
         {{- end }}
         {{- with $productPod.volumes }}

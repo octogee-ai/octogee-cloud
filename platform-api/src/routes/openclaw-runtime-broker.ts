@@ -3,6 +3,7 @@ import { readSubscriptionIntegration } from "@octogee/core/model-credential-reco
 import { readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
 import { resolveUserByosubCredentialRefs } from "@octogee/shared/types/model-credentials";
 import { userEntitlements } from "@octogee/shared/types/user-entitlements";
+import type { ProductModelAccessReader } from "../lib/product-model-access.js";
 import { houseModelOption } from "../lib/agent-model-catalog.js";
 import { brokerRequestLimit } from "../middleware/broker-request-limit.js";
 import { isCanonicalWorkspaceMembership } from "@octogee/core/gateway-principal-access";
@@ -78,6 +79,7 @@ interface RuntimeBrokerDeps {
   readSizingKey: SizingKeyReader;
   readSessionChannelPurpose: SessionChannelPurposeReader;
   notifyFinalReply?: FinalReplyNotifier;
+  readProductModelAccess?: ProductModelAccessReader;
 }
 
 interface AgentIdentity {
@@ -939,10 +941,13 @@ async function redeemWsTicket(
   });
 }
 
-async function conversationModelLock(store: PlatformStateStore, uid: string, gatewayId: string) {
+async function conversationModelLock({ store, readProductModelAccess }: RuntimeBrokerDeps, uid: string, gatewayId: string) {
   const account = await userAccounts().get(uid);
   if (!account) throw new Error("Model allowance account unavailable");
-  if (userEntitlements().policy(account.planInputs).modelAccess === "catalog") return null;
+  const access = readProductModelAccess
+    ? await readProductModelAccess(uid)
+    : userEntitlements().policy(account.planInputs).modelAccess;
+  if (access === "catalog") return null;
   const integration = await readSubscriptionIntegration(store.users, uid);
   if (resolveUserByosubCredentialRefs(uid, integration).refs.length > 0) {
     const authorization = await readGatewayAuthorizationInStore(store, gatewayId);
@@ -966,10 +971,10 @@ function mountUserAndWsRoutes(router: Router, deps: RuntimeBrokerDeps): void {
     if (req.body.includeModelAccess !== true) { res.json(scope); return; }
     if (scope.ownerUid !== uid) { forbidden(res); return; }
     try {
-      const lockedModel = await conversationModelLock(deps.store, scope.ownerUid, bound.gatewayId);
+      const lockedModel = await conversationModelLock(deps, scope.ownerUid, bound.gatewayId);
       res.json({ ...scope, lockedModel });
     } catch (error) {
-      logger.warn('Conversation model access unavailable', { uid, message: error instanceof Error ? error.message : String(error) });
+      logger.warn('Conversation model access unavailable', { uid, error: error instanceof Error ? error.message : String(error) });
       res.status(503).json({ ...scope, error: 'model_access_unavailable' });
     }
   });
@@ -1375,6 +1380,7 @@ export function createOpenClawRuntimeBrokerRoutes(opts: {
   readSizingKey: SizingKeyReader;
   readSessionChannelPurpose?: SessionChannelPurposeReader;
   notifyFinalReply?: FinalReplyNotifier;
+  readProductModelAccess?: ProductModelAccessReader;
 }): Router {
   const router = Router();
   const deps: RuntimeBrokerDeps = {
@@ -1382,6 +1388,7 @@ export function createOpenClawRuntimeBrokerRoutes(opts: {
     readSizingKey: opts.readSizingKey,
     readSessionChannelPurpose: opts.readSessionChannelPurpose ?? NO_SESSION_CHANNEL_PURPOSE,
     notifyFinalReply: opts.notifyFinalReply,
+    readProductModelAccess: opts.readProductModelAccess,
   };
   mountUserAndWsRoutes(router, deps);
   mountActivityRoutes(router, deps);
