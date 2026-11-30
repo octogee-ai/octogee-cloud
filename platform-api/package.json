@@ -371,7 +371,7 @@
     "@aws-sdk/s3-request-presigner": "3.1164.0",
     "@google-cloud/kms": "^6.3.0",
     "@google-cloud/secret-manager": "^8.0.0",
-    "@google-cloud/storage": "^8.4.0",
+    "@google-cloud/storage": "^9.0.0",
     "@octogee/core": "file:../core",
     "@octogee/shared": "file:../shared",
     "busboy": "^1.6.0",
