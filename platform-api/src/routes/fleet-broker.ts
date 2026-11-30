@@ -1295,9 +1295,7 @@ function builderSlug(userRecord: PlatformUserRecord): string {
 }
 
 async function readUserAccountDocument(records: BrokerRecords, uid: string): Promise<Record<string, unknown>> {
-  const data = await records.userDocuments.account(uid);
-  if (!data) throw new Error(`users/${uid} account document is missing for an assigned user`);
-  return data;
+  return (await records.userDocuments.account(uid)) ?? {};
 }
 
 
@@ -1905,8 +1903,8 @@ function installSnapshotRoutes(
     const accounts = await records.userDocuments.accounts(userRecords.filter((userRecord) => userRecord.slug).map((userRecord) => userRecord.uid));
     const users: FleetBrokerUserSnapshot[] = [];
     for (const userRecord of userRecords) {
-      const account = accounts.get(userRecord.uid);
-      if (!userRecord.slug || !account) continue;
+      if (!userRecord.slug) continue;
+      const account = accounts.get(userRecord.uid) ?? {};
       const snapshot = await loadSnapshot(deps, userRecord, account, {
         gatewayId: bound.gatewayId,
         modelDials,

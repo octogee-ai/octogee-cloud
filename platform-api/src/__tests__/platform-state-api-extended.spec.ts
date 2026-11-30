@@ -1340,11 +1340,73 @@ describe("/internal/platform extended API", () => {
       agent: null,
       updatedAt: 100,
     });
+    const workingCopyId = "0123456789abcdef0123456789abcdef";
+    await store.workspaces.projects.put({
+      workspaceSlug: "alice",
+      projectSlug: "ghready",
+      ownerUid: "u-alice",
+      ownerActive: true,
+      giteaRepoName: null,
+      provisioningState: "active",
+      provisioningError: null,
+      pendingVisibility: null,
+      visibility: "private",
+      checkoutEnabled: null,
+      status: "building",
+      archived: false,
+      archivedAt: null,
+      commercialLifecycleStatus: "active",
+      repoSource: {
+        provider: "github",
+        owner: "octo",
+        repo: "ready-app",
+        workingCopy: {
+          id: workingCopyId,
+          repositoryId: 42,
+          baseBranch: "main",
+          baseCommit: "a".repeat(40),
+          ready: true,
+        },
+      },
+      agent: null,
+      updatedAt: 100,
+    });
+    await store.workspaces.projects.put({
+      workspaceSlug: "alice",
+      projectSlug: "ghnotready",
+      ownerUid: "u-alice",
+      ownerActive: true,
+      giteaRepoName: null,
+      provisioningState: "active",
+      provisioningError: null,
+      pendingVisibility: null,
+      visibility: "private",
+      checkoutEnabled: null,
+      status: "building",
+      archived: false,
+      archivedAt: null,
+      commercialLifecycleStatus: "active",
+      repoSource: {
+        provider: "github",
+        owner: "octo",
+        repo: "pending-app",
+        workingCopy: {
+          id: "fedcba9876543210fedcba9876543210",
+          repositoryId: 43,
+          baseBranch: "main",
+          baseCommit: "b".repeat(40),
+          ready: false,
+        },
+      },
+      agent: null,
+      updatedAt: 100,
+    });
 
     const giteaApi = vi.fn(async () => [
       {
         sha: "a1b2c3d4e5f6",
         commit: {
+          tree: { sha: "11223344556677889900aabbccddeeff00112233" },
           message: "feat: ship v1\n",
           committer: { date: "2026-11-29T12:00:01Z" },
           author: { name: "Alice", date: "2026-11-29T12:00:00Z" },
@@ -1359,7 +1421,12 @@ describe("/internal/platform extended API", () => {
         author: { login: "ws-alice" },
       },
     ]);
-    const app = appWith({ store, giteaApi });
+    const giteaFetchArchive = vi.fn(async () => ({
+      status: 200,
+      contentType: "application/gzip",
+      body: Buffer.from("tar-bytes"),
+    }));
+    const app = appWith({ store, giteaApi, giteaFetchArchive });
 
     const listRes = await dispatch(app, {
       method: "GET",
@@ -1370,12 +1437,14 @@ describe("/internal/platform extended API", () => {
       commits: [
         {
           sha: "a1b2c3d4e5f6",
+          treeSha: "11223344556677889900aabbccddeeff00112233",
           message: "feat: ship v1\n",
           committedAt: "2026-11-29T12:00:01Z",
           authorName: "Alice",
         },
         {
           sha: "f6e5d4c3b2a1",
+          treeSha: null,
           message: "chore: init",
           committedAt: "2026-11-28T10:00:00Z",
           authorName: "ws-alice",
@@ -1383,6 +1452,36 @@ describe("/internal/platform extended API", () => {
       ],
     });
     expect(giteaApi).toHaveBeenCalledWith("alice", "demo/commits?limit=10&sha=main", "GET");
+
+    const ghReadyCommits = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/ghready/commits",
+    });
+    expect(ghReadyCommits.status).toBe(200);
+    expect(giteaApi).toHaveBeenLastCalledWith(
+      "alice",
+      `github_checkpoint_${workingCopyId}/commits?limit=30`,
+      "GET",
+    );
+
+    const ghReadyArchive = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/ghready/archive?ref=main&format=tar.gz",
+    });
+    expect(ghReadyArchive.status).toBe(200);
+    expect(giteaFetchArchive).toHaveBeenLastCalledWith({
+      org: "alice",
+      repo: `github_checkpoint_${workingCopyId}`,
+      ref: "main",
+      format: "tar.gz",
+    });
+
+    const ghNotReadyCommits = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/ghnotready/commits",
+    });
+    expect(ghNotReadyCommits.status).toBe(409);
+    expect(ghNotReadyCommits.body).toEqual({ error: "external_repo_not_supported" });
 
     const defaultLimitRes = await dispatch(app, {
       method: "GET",

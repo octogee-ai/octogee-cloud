@@ -72,10 +72,33 @@ describe("move snapshot from platform state", () => {
     });
   });
 
-  it("has no snapshot for a user without an account", async () => {
+  it("builds a snapshot with empty account defaults when user_accounts has no row", async () => {
     const store = platformStore([]);
 
-    await expect(readMigrationUserSnapshot(platformStateUserDocuments(store), store, "uid-lin", "shared-a")).resolves.toBeNull();
+    const snapshot = await readMigrationUserSnapshot(platformStateUserDocuments(store), store, "uid-lin", "shared-a");
+
+    expect(snapshot).toMatchObject({
+      uid: "uid-lin",
+      slug: "lin",
+      gatewayId: "shared-b",
+      status: "complete",
+      agentIds: ["lin-main"],
+      repoUrl: "http://gitea.invalid/lin/workspace.git",
+      mattermostUserId: "mm-lin",
+      ownerName: "lin",
+      email: "",
+      displayName: "",
+      lastName: "",
+      photoURL: "",
+      byotActive: false,
+      projectCheckoutScope: "workspace-only",
+    });
+  });
+
+  it("returns null when the user record itself is missing", async () => {
+    const store = platformStore([LIN]);
+
+    await expect(readMigrationUserSnapshot(platformStateUserDocuments(store), store, "uid-missing", "shared-a")).resolves.toBeNull();
   });
 
   it("reads the cutover sizing key from the platform account", async () => {

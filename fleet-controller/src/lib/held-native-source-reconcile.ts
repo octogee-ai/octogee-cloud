@@ -26,7 +26,7 @@ export function createHeldNativeSourceReconciler(deps: SourceDeps) {
     const [owner, root, account] = await Promise.all([
       store.users.records.get(scope.uid), store.gateways.roots.get(scope.sourceGatewayId), documents.account(scope.uid),
     ]);
-    if (!owner || !root || !account || owner.gateway?.gatewayId !== scope.sourceGatewayId || owner.slug !== scope.slug) {
+    if (!owner || !root || owner.gateway?.gatewayId !== scope.sourceGatewayId || owner.slug !== scope.slug) {
       throw new Error("Held source lost owner custody");
     }
     const failures: unknown[] = [];
@@ -37,7 +37,7 @@ export function createHeldNativeSourceReconciler(deps: SourceDeps) {
     if (failures.length) throw new Error("Held source desired model settings are unavailable");
     const snapshot = await loadSnapshot({ store, records: { userDocuments: {
       agent: uid => documents.agent(uid), projectRecipes: slug => documents.projectRecipes!(slug),
-    } } }, owner, account, { gatewayId: scope.sourceGatewayId, gatewayData: root, modelDials: { freeTierModelRef: house.ref, userAgentDefault } });
+    } } }, owner, account ?? {}, { gatewayId: scope.sourceGatewayId, gatewayData: root, modelDials: { freeTierModelRef: house.ref, userAgentDefault } });
     if (!snapshot || snapshot.runtimeMutationFenced !== true || snapshot.runtimeReset || snapshot.restoreAuthority || snapshot.status !== "complete") {
       throw new Error("Held source lacks its complete fenced broker configuration");
     }

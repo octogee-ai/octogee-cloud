@@ -11,7 +11,7 @@ import { projectRepoName, workspaceGiteaOrg } from "@octogee/core/gitea-naming";
 import type { FileTarget } from "@octogee/core/workspace/fileTarget";
 import { isValidProjectId, isValidUsername } from "@octogee/shared/types/identity";
 import { validateFilePath } from "@octogee/shared/types/path-validation";
-import { projectRepoSourceFromDoc } from "@octogee/shared/types/project";
+import { githubCheckpointRepo, projectRepoSourceFromDoc } from "@octogee/shared/types/project";
 import {
   addComment as defaultAddComment,
   createIssue as defaultCreateIssue,
@@ -450,6 +450,7 @@ function isEmptyRepoError(error: unknown): boolean {
 
 interface NormalizedCommit {
   readonly sha: string;
+  readonly treeSha: string | null;
   readonly message: string;
   readonly committedAt: string | null;
   readonly authorName: string | null;
@@ -462,17 +463,42 @@ function firstNonEmptyString(...values: readonly unknown[]): string | null {
   return null;
 }
 
+function plainObjectField(
+  obj: Record<string, unknown> | null,
+  key: string,
+): Record<string, unknown> | null {
+  const value = obj?.[key];
+  return isPlainObject(value) ? value : null;
+}
+
 function normalizeGiteaCommit(entry: Record<string, unknown>): NormalizedCommit {
-  const commit = isPlainObject(entry.commit) ? entry.commit : null;
-  const committer = commit && isPlainObject(commit.committer) ? commit.committer : null;
-  const commitAuthor = commit && isPlainObject(commit.author) ? commit.author : null;
-  const userAuthor = isPlainObject(entry.author) ? entry.author : null;
+  const commit = plainObjectField(entry, "commit");
+  const tree = plainObjectField(commit, "tree");
+  const committer = plainObjectField(commit, "committer");
+  const commitAuthor = plainObjectField(commit, "author");
+  const userAuthor = plainObjectField(entry, "author");
   return {
     sha: typeof entry.sha === "string" ? entry.sha : "",
-    message: commit && typeof commit.message === "string" ? commit.message : "",
+    treeSha: firstNonEmptyString(tree?.sha),
+    message: typeof commit?.message === "string" ? commit.message : "",
     committedAt: firstNonEmptyString(committer?.date, commitAuthor?.date, entry.created),
     authorName: firstNonEmptyString(commitAuthor?.name, userAuthor?.full_name, userAuthor?.login),
   };
+}
+
+function resolveProjectReadRepo(
+  project: { readonly repoSource?: unknown; readonly giteaRepoName?: string | null },
+  projectSlug: string,
+): { readonly repo: string; readonly externalUnsupported: boolean } {
+  const repoSource = projectRepoSourceFromDoc(project.repoSource);
+  if (repoSource?.provider === "github") {
+    const workingCopy = repoSource.workingCopy;
+    if (workingCopy?.ready === true && workingCopy.id) {
+      return { repo: githubCheckpointRepo(workingCopy.id), externalUnsupported: false };
+    }
+    return { repo: project.giteaRepoName ?? projectRepoName(projectSlug), externalUnsupported: true };
+  }
+  return { repo: project.giteaRepoName ?? projectRepoName(projectSlug), externalUnsupported: false };
 }
 
 function formatGiteaCommitsResponse(raw: unknown): NormalizedCommit[] | null {
@@ -615,7 +641,7 @@ function mountProjectFileRoutes(router: Router, deps: PlatformStateApiDeps): voi
       return;
     }
     const org = workspaceGiteaOrg(workspaceSlug);
-    const repo = project.giteaRepoName ?? projectRepoName(projectSlug);
+    const { repo } = resolveProjectReadRepo(project, projectSlug);
     const fetchArchive = deps.giteaFetchArchive ?? defaultFetchGiteaArchive;
     const archive = await fetchArchive({ org, repo, ref, format: formatRaw });
     if (!archive) {
@@ -649,12 +675,13 @@ function mountProjectCommitRoutes(router: Router, deps: PlatformStateApiDeps): v
       res.status(404).json({ error: ERR_NOT_FOUND });
       return;
     }
-    if (projectRepoSourceFromDoc(project.repoSource)?.provider === "github") {
+    const resolvedRepo = resolveProjectReadRepo(project, projectSlug);
+    if (resolvedRepo.externalUnsupported) {
       res.status(409).json({ error: "external_repo_not_supported" });
       return;
     }
     const org = workspaceGiteaOrg(workspaceSlug);
-    const repo = project.giteaRepoName ?? projectRepoName(projectSlug);
+    const repo = resolvedRepo.repo;
     const shaQuery = parsedQuery.sha ? `&sha=${encodeURIComponent(parsedQuery.sha)}` : "";
     const endpoint = `${repo}/commits?limit=${parsedQuery.limit}${shaQuery}`;
 
