@@ -4,6 +4,7 @@ import { GLM_OPERATIONS_COLLECTION } from "@octogee/shared/types/glm";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 
 import { MigrationRpcError, MigrationTransportError, type MigrationClient } from "./fleet-migration-client.js";
+import { runMigration } from "./fleet-migration-runner.js";
 import { markAssignmentState, setWorkspaceMigrationPhase } from "./fleet-state.js";
 import { PlacementPreconditionFailed } from "./placement-refusal.js";
 import {
@@ -34,8 +35,45 @@ const OPERATION = `${GLM_OPERATIONS_COLLECTION}/${OP}`;
 const ROOT = `gateways/${SOURCE}`;
 const TRANSFER = `users/${UID}/${SCHEDULE_TRANSFERS_SUBCOLLECTION}/mig-${OP}`;
 const QUIESCED: Step[] = [["keys-sync-state", "done"], ["pre-sync-state", "done"], ["wait-for-active-work", "done"], ["quiesce-source", "done"]];
-const ROLLBACK_LEFT_SOURCE_CLOSED: Step[] = [["rollback:unmount-target", "done"], ["rollback:resume-ingress", "failed"]];
-const INCIDENT: Step[] = [...QUIESCED, ["flush-source", "failed"], ...ROLLBACK_LEFT_SOURCE_CLOSED];
+
+type Broken = "quiesce" | "flush" | "unmount" | "resume";
+
+async function runnerRecordedSteps(broken: readonly Broken[]): Promise<Step[]> {
+  const fail = (call: Broken) => async () => { throw new Error(`/${call}/gateway answered 500`); };
+  let quiesces = 0;
+  const client = {
+    transferState: async ({ slug }: { slug: string }) => ({ migrationId: "m", slug, imported: true }),
+    quiesce: async ({ slug }: { slug: string }) => {
+      quiesces += 1;
+      if (broken.includes("quiesce") && quiesces > 1) throw new Error("/quiesce/gateway answered 500");
+      return { migrationId: "m", slug, drained: true, runningCount: 0 };
+    },
+    schedules: async ({ slug, op }: { slug: string; op: string }) => op === "snapshot"
+      ? { migrationId: "m", slug, op, records: [], skipped: [] }
+      : { migrationId: "m", slug, op, removed: 0, failed: [] },
+    flushGateway: broken.includes("flush") ? fail("flush") : async ({ slug }: { slug: string }) => ({ migrationId: "m", slug, ok: true, durationMs: 1, steps: [] }),
+    unmount: broken.includes("unmount") ? fail("unmount") : async ({ slug }: { slug: string }) => ({ migrationId: "m", slug, unmounted: true }),
+    resume: broken.includes("resume") ? fail("resume") : async () => undefined,
+  } as unknown as MigrationClient;
+  const recorded = new Map<string, string>();
+  await runMigration({ migrationId: "m", uid: UID, slug: SLUG, fromGatewayId: SOURCE, toGatewayId: TARGET, gateAssignment: true }, {
+    client,
+    commitCutover: async () => undefined,
+    setAssignmentState: async () => undefined,
+    readScheduleTransfer: async () => null,
+    saveScheduleTransfer: async () => undefined,
+    recordScheduleRestore: async () => undefined,
+    log: () => undefined,
+    wait: async () => undefined,
+    reportStep: (step) => { recorded.set(step.name, step.status); },
+  });
+  return [...recorded.entries()];
+}
+
+const INCIDENT: Step[] = await runnerRecordedSteps(["flush", "resume"]);
+const ROLLBACK_LEFT_SOURCE_CLOSED: Step[] = INCIDENT.slice(-2);
+const QUIESCE_FAILED_UNMOUNT_FAILED: Step[] = await runnerRecordedSteps(["quiesce", "unmount"]);
+const FLUSH_FAILED_UNMOUNT_FAILED: Step[] = await runnerRecordedSteps(["flush", "unmount"]);
 
 function steps(shape: readonly Step[]): Row[] {
   return shape.map(([name, status]) => ({ name, status, ...(status === "failed" ? { error: `${name} answered 500` } : {}) }));
@@ -116,6 +154,10 @@ async function refusal(run: Promise<unknown>): Promise<PlacementPreconditionFail
 }
 
 describe("a source left closed by a move whose rollback could not resume its ingress", () => {
+  it("starts from the steps the runner records when it cannot resume the source ingress", () => {
+    expect(INCIDENT).toEqual([...QUIESCED, ["flush-source", "failed"], ["rollback:unmount-target", "done"], ["rollback:resume-ingress", "failed"]]);
+  });
+
   it("resumes the ingress once, then serves the user again and clears the move's fence", async () => {
     const records = stranded();
     const h = harness(records);
@@ -252,10 +294,16 @@ describe("a precondition that does not hold", () => {
       "rollback-not-proven", "source-only recovery"],
     ["the assignment carries a forward recovery marker", (r) => patch(r, ASSIGNMENT, { sharedSurgeForwardRecovery: { operationId: OP, targetPodUid: "pod-1", receivingPodUid: "pod-1" } }),
       "rollback-not-proven", "forward recovery marker"],
-    ["the target was not confirmed unmounted", (r) => patch(r, OPERATION, { steps: steps([...QUIESCED, ["flush-source", "failed"], ["rollback:unmount-target", "failed"]]) }),
+    ["a resume step follows a failed target unmount, which the runner never records", (r) => patch(r, OPERATION, {
+      steps: steps([...FLUSH_FAILED_UNMOUNT_FAILED, ["rollback:resume-ingress", "failed"]]) }), "rollback-not-proven", "recorded steps"],
+    ["the target unmount is still running", (r) => patch(r, OPERATION, { steps: steps([...QUIESCED, ["flush-source", "failed"], ["rollback:unmount-target", "running"]]) }),
       "rollback-not-proven", "recorded steps"],
-    ["the target unmount failed and the ingress resume was still tried", (r) => patch(r, OPERATION, { steps: steps([...QUIESCED, ["flush-source", "failed"],
-      ["rollback:unmount-target", "failed"], ["rollback:resume-ingress", "failed"]]) }), "rollback-not-proven", "recorded steps"],
+    ["the target unmount failed after a failure at the final copy", (r) => patch(r, OPERATION, { steps: steps([...QUIESCED, ["flush-source", "done"],
+      ["final-sync-state", "failed"], ["rollback:unmount-target", "failed"]]) }), "rollback-not-proven", "recorded steps"],
+    ["an earlier attempt left its target unmount failed", (r) => patch(r, OPERATION, { attempts: 2, attemptHistory: [
+      { attempt: 1, startedAt: 400, steps: steps(FLUSH_FAILED_UNMOUNT_FAILED) },
+      { attempt: 2, startedAt: 1_000, steps: steps(INCIDENT) },
+    ] }), "rollback-not-proven", "an earlier attempt"],
     ["no step failed before the rollback", (r) => patch(r, OPERATION, { steps: steps([...QUIESCED, ["flush-source", "done"], ...ROLLBACK_LEFT_SOURCE_CLOSED]) }),
       "rollback-not-proven", "recorded steps"],
     ["a step before the failed one did not finish", (r) => patch(r, OPERATION, { steps: steps([["keys-sync-state", "done"], ["pre-sync-state", "running"],
@@ -794,6 +842,141 @@ describe("a source restored on a gateway that is draining but not shared", () =>
     await h.restore();
 
     expect(h.log).not.toHaveBeenCalledWith(expect.stringContaining("draining"));
+  });
+});
+
+describe("a move whose rollback did not confirm its target unmounted", () => {
+  const TARGET_RUNTIME = `glmGateways/${TARGET}`;
+  const heartbeat = (fields: Row = {}): Row => ({
+    docKind: "runtime", gatewayId: TARGET, release: 1, lifecycle: "serving",
+    heartbeat: { status: "ready", lastHeartbeatAt: 4_000, mountedCustomers: ["bo"], migratingIn: [], ...fields },
+  });
+
+  function unmountUnconfirmed(): Records {
+    const records = stranded();
+    patch(records, OPERATION, { steps: steps(FLUSH_FAILED_UNMOUNT_FAILED) });
+    records.set(TARGET_RUNTIME, heartbeat());
+    return records;
+  }
+
+  it("confirms the target unmounted before it resumes the source, then serves the user again", async () => {
+    const records = unmountUnconfirmed();
+    const before = records.get(OPERATION);
+    const order: string[] = [];
+    const h = harness(records, async () => { order.push("resume"); }, async () => "none", async () => "present", async () => {
+      order.push("confirm unmount");
+      return { wasMounted: false };
+    });
+
+    await h.restore();
+
+    expect(order).toEqual(["confirm unmount", "resume"]);
+    expect(h.discardTargetCopy.mock.calls).toEqual([[{ operationId: OP, gatewayId: TARGET, slug: SLUG }]]);
+    expect(h.readSourceHome).not.toHaveBeenCalled();
+    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving", epoch: 3, updatedByOperationId: OP });
+    expect(records.get(OPERATION)).toEqual(before);
+    expect(h.log).toHaveBeenCalledWith(expect.stringContaining(`${TARGET} no longer serves ${SLUG}`));
+  });
+
+  it("starts from the steps the runner records when the target unmount of its rollback fails", () => {
+    expect(FLUSH_FAILED_UNMOUNT_FAILED).toEqual([...QUIESCED, ["flush-source", "failed"], ["rollback:unmount-target", "failed"]]);
+    expect(QUIESCE_FAILED_UNMOUNT_FAILED).toEqual([...QUIESCED.slice(0, 3), ["quiesce-source", "failed"], ["rollback:unmount-target", "failed"]]);
+  });
+
+  it("also confirms the target and restores the source when the quiesce itself failed", async () => {
+    const records = unmountUnconfirmed();
+    patch(records, OPERATION, { steps: steps(QUIESCE_FAILED_UNMOUNT_FAILED) });
+    const h = harness(records);
+
+    await h.restore();
+
+    expect(h.discardTargetCopy).toHaveBeenCalledTimes(1);
+    expect(h.resumeSourceIngress).toHaveBeenCalledTimes(1);
+    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving" });
+  });
+
+  it("serves the user again when the confirmation itself unmounted the target", async () => {
+    const records = unmountUnconfirmed();
+    const h = harness(records, async () => undefined, async () => "none", async () => "present", async () => ({ wasMounted: true }));
+
+    await h.restore();
+
+    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving" });
+  });
+
+  it.each<[string, Row, string, string]>([
+    ["still reports the user mounted", { mountedCustomers: ["bo", SLUG] }, "fleet-state-changed", `${TARGET} reports ${SLUG} mounted`],
+    ["still reports the user migrating in", { migratingIn: [SLUG] }, "fleet-state-changed", `${TARGET} reports ${SLUG} mounted`],
+    ["last reported before the window that proves what it mounts", { lastHeartbeatAt: NOW - 3 * 60_000 - 1 }, "rollback-not-proven",
+      `no current heartbeat from ${TARGET}`],
+  ])("refuses and changes nothing when the target %s after the confirmation", async (_name, reported, reasonCode, message) => {
+    const records = unmountUnconfirmed();
+    records.set(TARGET_RUNTIME, heartbeat(reported));
+    const before = snapshot(records);
+    const h = harness(records);
+
+    const refused = await refusal(h.restore());
+
+    expect(refused).toMatchObject({ reasonCode });
+    expect(refused.message).toContain(`target unmount of operation ${OP} is not confirmed`);
+    expect(refused.message).toContain(message);
+    expect(h.discardTargetCopy).toHaveBeenCalledTimes(1);
+    expect(h.resumeSourceIngress).not.toHaveBeenCalled();
+    expect(h.restoreSourceSchedules).not.toHaveBeenCalled();
+    expect(snapshot(records)).toBe(before);
+  });
+
+  it("refuses and changes nothing when the target has no runtime record", async () => {
+    const records = unmountUnconfirmed();
+    records.delete(TARGET_RUNTIME);
+    const before = snapshot(records);
+    const h = harness(records);
+
+    const refused = await refusal(h.restore());
+
+    expect(refused).toMatchObject({ reasonCode: "rollback-not-proven" });
+    expect(refused.message).toContain(`no current heartbeat from ${TARGET}`);
+    expect(h.resumeSourceIngress).not.toHaveBeenCalled();
+    expect(snapshot(records)).toBe(before);
+  });
+
+  it.each<[string, Error, boolean]>([
+    ["cannot be reached", new MigrationTransportError(`/unmount/${TARGET} transport failed: connect ECONNREFUSED`), false],
+    ["answers the unmount with an error", new MigrationRpcError(`/unmount/${TARGET} failed: 409 migration import is still in progress`, { status: 409 }), true],
+  ])("changes nothing and reports the failure when the target %s", async (_name, cause, gatewayAnswered) => {
+    const records = unmountUnconfirmed();
+    const before = snapshot(records);
+    const h = harness(records, async () => undefined, async () => "none", async () => "present", async () => { throw cause; });
+
+    const error = await h.restore().then(() => null, (caught: unknown) => caught);
+
+    expect(error).toBeInstanceOf(StrandedSourceGatewayCallFailed);
+    expect(error).toMatchObject({ gatewayId: TARGET, operationId: OP, gatewayAnswered, code: "target-discard-failed" });
+    expect(h.resumeSourceIngress).not.toHaveBeenCalled();
+    expect(snapshot(records)).toBe(before);
+  });
+
+  it("repeats the confirmation until the target's heartbeat stops listing the user, then restores the source once", async () => {
+    const records = unmountUnconfirmed();
+    records.set(TARGET_RUNTIME, heartbeat({ mountedCustomers: ["bo", SLUG] }));
+    const answers = [{ wasMounted: true }, { wasMounted: false }];
+    const h = harness(records, async () => undefined, async () => "none", async () => "present", async () => answers.shift()!);
+
+    const refused = await refusal(h.restore());
+    expect(refused).toMatchObject({ reasonCode: "fleet-state-changed" });
+    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "quiescing" });
+
+    records.set(TARGET_RUNTIME, heartbeat({ lastHeartbeatAt: 4_900 }));
+    await h.restore();
+    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving" });
+
+    const repeat = await refusal(h.restore());
+    expect(repeat).toMatchObject({ reasonCode: "source-not-stranded" });
+    expect(h.discardTargetCopy.mock.calls).toEqual([
+      [{ operationId: OP, gatewayId: TARGET, slug: SLUG }],
+      [{ operationId: OP, gatewayId: TARGET, slug: SLUG }],
+    ]);
+    expect(h.resumeSourceIngress).toHaveBeenCalledTimes(1);
   });
 });
 
