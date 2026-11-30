@@ -131,7 +131,7 @@ describe("directory dependency repository contract", () => {
     }
     expectLastBefore(api, "COPY platform-api/.npmrc", apiRuntimeInstall);
 
-    for (const service of ["llm-broker", "npm-cache-proxy"]) {
+    for (const service of ["llm-broker", "npm-cache-proxy", "gateway-router"]) {
       const image = dockerfile(`${service}/Dockerfile`);
       for (const source of ["core", "shared"]) {
         expectBefore(dockerStage(image, "builder"), `COPY ${source}/package.json`, "RUN npm ci --ignore-scripts");
@@ -163,7 +163,7 @@ describe("directory dependency repository contract", () => {
     expectBefore(glm, "COPY fleet-controller/.npmrc", "RUN npm ci");
   });
 
-  it.each(["platform-api", "llm-broker", "npm-cache-proxy"])("builds the %s image without the product tree or an overlay", (service) => {
+  it.each(["platform-api", "llm-broker", "npm-cache-proxy", "gateway-router"])("builds the %s image without the product tree or an overlay", (service) => {
     expect(dockerfile(`${service}/Dockerfile`)).not.toMatch(/--from=(?:product|overlay)\b/);
   });
 

@@ -84,6 +84,8 @@ jobs:
           helm template octogee charts/octogee --namespace octogee-local -f scripts/ops/kind/values.yaml "${args[@]}" \
             --set-string llmBroker.image.repository=registry.example/llm-broker \
             --set-string "llmBroker.image.tag=$tag" --set-string "llmBroker.image.digest=$digest" \
+            --set-string gateway-edge.router.image.repository=registry.example/gateway-router \
+            --set-string "gateway-edge.router.image.tag=$tag" --set-string "gateway-edge.router.image.digest=$digest" \
             --set-string "glm-controller.platformRelease.sourceSha=$(printf 'a%.0s' {1..40})" \
             --set-string glm-controller.platformRelease.gatewayImageRepository=registry.example/octogee-gateway \
             --set-string "glm-controller.platformRelease.gatewayImageTag=$tag@$digest" \

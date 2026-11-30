@@ -107,6 +107,7 @@ and redacted error when asking for help.
 | `core/` | platform state, secret store, chat and git hosts | `core/src/**/*.spec.ts` |
 | `fleet-controller/` | placement, migration, gateway rollout, Admin API | `fleet-controller/src/**/*.spec.ts` |
 | `gateway-edge/` | Express routes, middleware, chat and git integration | `gateway-edge/src/__tests__/*.spec.ts` (Vitest + supertest) |
+| `gateway-router/` | gateway router | `gateway-router/src/*.spec.ts` |
 | `platform-api/` | platform API | `platform-api/src/__tests__/*.spec.ts` |
 | `llm-broker/` | LLM broker | `llm-broker/src/__tests__/*.spec.ts` |
 | `npm-cache-proxy/` | npm cache proxy | `npm-cache-proxy/src/*.spec.ts` |

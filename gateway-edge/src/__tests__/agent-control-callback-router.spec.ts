@@ -8,7 +8,7 @@ import {
   verifyMattermostCommandRequest,
 } from "@octogee/core/http/agent-control-signatures";
 import { createAgentControlCallbackRouter } from "../agent-control-callback-router.js";
-import { createVmRoutesResolver } from "../vm-routes.js";
+import { createVmRoutesResolver } from "@octogee/shared/server/vm-routes";
 
 const servers: Array<ReturnType<typeof createServer>> = [];
 

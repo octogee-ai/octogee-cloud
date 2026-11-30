@@ -33,9 +33,7 @@ import { createAgentImportsRouter } from "./routes/agent-imports.js";
 import { createAgentExportsRouter } from "./routes/agent-exports.js";
 import { createAgentImportRuntime, invokeLocalOpenClaw } from "./lib/agent-import-runtime.js";
 import { startDesktopNodePairing } from "./lib/desktop-node-pairing.js";
-import { createGatewayRouter, type GatewayRouterSurface } from "./public-router.js";
-import { createVmRoutesResolver } from "./vm-routes.js";
-import { gatewayEdgeServiceName } from "@octogee/shared/types/gateway-releases";
+import { createVmRoutesResolver } from "@octogee/shared/server/vm-routes";
 import {
   createRollRosterGate,
   createRollRosterStore,
@@ -359,17 +357,17 @@ export function dispatchGatewayEdgeRequest(
 }
 
 if (process.env.NODE_ENV !== "test") {
-  const vmRoutesFile = process.env.GATEWAY_VM_ROUTES_FILE;
-  const resolveVmOrigin = vmRoutesFile
-    ? createVmRoutesResolver({
-        filePath: vmRoutesFile,
-        edgePort: 3001,
-        log: (message, meta) => logger.warn(message, meta),
-        logInfo: (message, meta) => logger.info(message, meta),
-      })
-    : undefined;
   if (gatewayEdgeMode() === "agent-control-router") {
     const { createAgentControlCallbackRouter } = await import("./agent-control-callback-router.js");
+    const vmRoutesFile = process.env.GATEWAY_VM_ROUTES_FILE;
+    const resolveVmOrigin = vmRoutesFile
+      ? createVmRoutesResolver({
+          filePath: vmRoutesFile,
+          edgePort: 3001,
+          log: (message, meta) => logger.warn(message, meta),
+          logInfo: (message, meta) => logger.info(message, meta),
+        })
+      : undefined;
     const namespace = process.env.K8S_NAMESPACE || "default";
     const router = createAgentControlCallbackRouter({
       namespace,
@@ -381,27 +379,6 @@ if (process.env.NODE_ENV !== "test") {
       logger.info(`mattermost-callback-router boot — listening on port ${PORT}`, {
         port: PORT,
         namespace,
-        sha: process.env.BUILD_SHA || "unknown",
-      });
-    });
-  } else if (gatewayEdgeMode() === "router") {
-    const namespace = process.env.K8S_NAMESPACE || "default";
-    const routerLog = (message: string, meta?: Record<string, unknown>) => logger.error(message, meta);
-    const server = createGatewayRouter({
-      namespace,
-      log: routerLog,
-      ...(resolveVmOrigin
-        ? {
-            targetOriginForGateway: (_surface: GatewayRouterSurface, serviceId: string) =>
-              resolveVmOrigin(serviceId)
-              ?? `http://${gatewayEdgeServiceName(serviceId)}.${namespace}.svc.cluster.local:3001`,
-          }
-        : {}),
-    });
-    server.listen(PORT, () => {
-      logger.info(`gateway-router boot — listening on port ${PORT}`, {
-        port: PORT,
-        namespace: process.env.K8S_NAMESPACE || "default",
         sha: process.env.BUILD_SHA || "unknown",
       });
     });
