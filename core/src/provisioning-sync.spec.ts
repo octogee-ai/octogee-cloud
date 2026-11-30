@@ -541,6 +541,16 @@ describe("platform chat secrets", () => {
     expect(instance.mirrorRefusals()).toEqual([]);
   });
 
+  it("keeps a refusal while chat is not ready, since the identity was not checked again", async () => {
+    const instance = await refusedUser();
+    const notReadyBefore = instance.counters.mirrors["chat-not-ready"];
+
+    fake.setStatus("u1", { observedGeneration: 1, conditions: [] });
+    await until(() => instance.counters.mirrors["chat-not-ready"] > notReadyBefore);
+
+    expect(instance.mirrorRefusals()).toEqual([expect.objectContaining({ uid: "u1", outcome: "chat-id-mismatch" })]);
+  });
+
   it("drops the refusal of a user who is removed", async () => {
     const instance = await refusedUser();
 

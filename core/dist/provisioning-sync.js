@@ -175,6 +175,7 @@ export async function markCloudTeardown(store, uid) {
 async function deleteBetweenSpecWrites(specs, cache, client, uid) {
     return specs.exclusive(uid, () => deleteKeepingNewer(cache, uid, () => client.deleteProvisioning(uid)));
 }
+const IDENTITY_CHECKED = new Set(["written", "unchanged", "credentials-not-issued", "agent-not-ready"]);
 const MIRROR_NOTICES = {
     written: (uid) => `[provisioning] mirrored chat and git results of ${uid}`,
     "credentials-not-issued": (uid) => `[provisioning] not mirroring ${uid} yet: its chat credentials are not issued`,
@@ -264,7 +265,7 @@ export function createProvisioningSync(deps) {
             refusals.set(uid, { uid, outcome, reason, since: refusals.get(uid)?.since ?? new Date(now()).toISOString() });
             deps.log(`[provisioning] ❌ not mirroring ${uid}: ${reason}`);
         }
-        else
+        else if (IDENTITY_CHECKED.has(outcome))
             refusals.delete(uid);
     }
     const mirrors = createKeyedRetryQueue({
