@@ -10,7 +10,7 @@ function readRepoFile(relativePath: string): string {
 
 describe("model credential snapshot projection", () => {
   it("keeps fleet broker snapshots on the shared user snapshot projection helper", () => {
-    const fleetBroker = readRepoFile("platform-api/src/routes/fleet-broker/index.ts");
+    const fleetBroker = readRepoFile("platform-api/src/routes/fleet-broker/user-snapshots.ts");
 
     const brokerSnapshot = readRepoFile("core/src/broker-user-snapshot.ts");
     expect(fleetBroker).toContain('from "@octogee/core/broker-user-snapshot"');
