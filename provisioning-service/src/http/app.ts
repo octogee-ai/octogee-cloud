@@ -235,7 +235,8 @@ export function createApp(deps: AppDependencies): express.Express {
   });
 
   v1.get("/git-key-holders", requireRole("key-retirer"), async (_request, response) => {
-    response.json({ holders: await deps.store.listGitKeyHolders() });
+    const { holders, asOf } = await deps.store.listGitKeyHolders();
+    response.json({ holders, asOf: asOf.toISOString() });
   });
 
   v1.delete("/git-key-holders/:holder", requireRole("key-retirer"), async (request, response) => {

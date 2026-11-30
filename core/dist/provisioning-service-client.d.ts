@@ -8,6 +8,10 @@ export interface ProvisioningServiceRetryPolicy {
 }
 export declare const DEFAULT_PROVISIONING_SERVICE_RETRY: ProvisioningServiceRetryPolicy;
 export type ProvisioningServiceRequestOutcome = "ok" | "client-error" | "server-error" | "unreachable" | "aborted";
+export interface GitKeyHolderListing {
+    holders: GitKeyHolderSummary[];
+    asOf: Date;
+}
 export interface ProvisioningServiceClientOptions {
     readonly baseUrl: string;
     readonly tokenPath: string;
@@ -76,7 +80,7 @@ export interface ProvisioningServiceClient {
     deleteGitKey(uid: string, holder: string, options: {
         expectedPublicKey: string;
     } & RequestSignalOptions): Promise<DeleteGitKeyOutcome>;
-    listGitKeyHolders(options?: RequestSignalOptions): Promise<GitKeyHolderSummary[]>;
+    listGitKeyHolders(options?: RequestSignalOptions): Promise<GitKeyHolderListing>;
     releaseGitKeyHolder(holder: string, options: {
         putBefore: Date;
     } & RequestSignalOptions): Promise<GitKeyRelease>;

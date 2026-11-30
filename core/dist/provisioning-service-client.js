@@ -169,7 +169,8 @@ function gitKeyMethods(request) {
         },
         async listGitKeyHolders(keyOptions) {
             const response = await request({ method: "GET", path: "git-key-holders", ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }) });
-            return json(response).holders;
+            const { holders, asOf } = json(response);
+            return { holders, asOf: new Date(asOf) };
         },
         async releaseGitKeyHolder(holder, keyOptions) {
             const response = await request({

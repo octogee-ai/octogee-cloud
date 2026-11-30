@@ -405,10 +405,14 @@ describe("provisioning service client", () => {
     await api.putGitKey("u2", "gateway-a/pod-old", { publicKey: "ssh-ed25519 AAAA mei" });
     await api.putGitKey("u1", "gateway-a/pod-new", { publicKey: "ssh-ed25519 BBBB lin" });
 
-    await expect(api.listGitKeyHolders()).resolves.toEqual([
+    const before = Date.now();
+    const listing = await api.listGitKeyHolders();
+    expect(listing.holders).toEqual([
       { holder: "gateway-a/pod-new", gatewayId: "gateway-a" },
       { holder: "gateway-a/pod-old", gatewayId: "gateway-a" },
     ]);
+    expect(listing.asOf).toBeInstanceOf(Date);
+    expect(listing.asOf.getTime()).toBeGreaterThanOrEqual(before);
     expect(fake.requests.at(-1)).toMatchObject({ method: "GET", path: "/v1/git-key-holders" });
     await expect(api.releaseGitKeyHolder("gateway-a/pod-old", { putBefore: new Date("2026-11-30T12:00:00Z") })).resolves.toEqual({ remaining: 2 });
     expect(fake.requests.at(-1)).toMatchObject({ method: "DELETE", path: "/v1/git-key-holders/gateway-a%2Fpod-old", body: { putBefore: "2026-11-30T12:00:00.000Z" } });

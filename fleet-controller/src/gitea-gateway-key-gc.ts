@@ -107,19 +107,22 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-interface LiveRead {
-  owners: ReadonlySet<string>;
-  readAt: number;
+interface HolderListing {
+  holders: string[];
+  asOf: Date;
 }
 
-async function releaseDeadHolders({ owners: live, readAt }: LiveRead, absences: Map<string, Absence>, deps: DeadGitKeyHolderReleaseDeps): Promise<void> {
-  let listed: string[];
+async function listHolders(deps: DeadGitKeyHolderReleaseDeps): Promise<HolderListing | null> {
   try {
-    listed = (await deps.keys.listGitKeyHolders()).map((summary) => summary.holder);
+    const { holders, asOf } = await deps.keys.listGitKeyHolders();
+    return { holders: holders.map((summary) => summary.holder), asOf };
   } catch (error) {
     deps.log(`[git-key-holders] ⚠ listing git key holders failed — ${errorText(error)}; releasing none this pass`);
-    return;
+    return null;
   }
+}
+
+async function releaseDeadHolders(live: ReadonlySet<string>, { holders: listed, asOf }: HolderListing, absences: Map<string, Absence>, deps: DeadGitKeyHolderReleaseDeps): Promise<void> {
   const now = deps.now();
   for (const holder of absences.keys()) if (live.has(holder) || !listed.includes(holder)) absences.delete(holder);
   for (const holder of listed.filter((candidate) => !live.has(candidate))) {
@@ -135,8 +138,8 @@ async function releaseDeadHolders({ owners: live, readAt }: LiveRead, absences: 
       continue;
     }
     try {
-      const { remaining } = await deps.keys.releaseGitKeyHolder(holder, { putBefore: new Date(readAt) });
-      deps.log(`[git-key-holders] released git key holder ${holder}, absent since ${new Date(absence.since).toISOString()}; ${remaining} rows not yet released from the git host, rows it put after this pass read the live set included`);
+      const { remaining } = await deps.keys.releaseGitKeyHolder(holder, { putBefore: asOf });
+      deps.log(`[git-key-holders] released git key holder ${holder}, absent since ${new Date(absence.since).toISOString()}, keeping rows it put after ${asOf.toISOString()}; ${remaining} rows not yet released from the git host`);
     } catch (error) {
       deps.log(`[git-key-holders] ⚠ releasing git key holder ${holder} failed — ${errorText(error)}; tried again next pass`);
     }
@@ -149,15 +152,15 @@ export function readLiveKeyHoldersReleasingDead(
 ): () => Promise<GitKeyHolders> {
   const absences = new Map<string, Absence>();
   return async () => {
+    const listing = await listHolders(deps);
     let holders: GitKeyHolders;
-    const readAt = deps.now();
     try {
       holders = await read();
     } catch (error) {
       deps.log(`[git-key-holders] ⚠ the live set is incomplete, so this pass releases no git key holder — ${errorText(error)}`);
       throw error;
     }
-    await releaseDeadHolders({ owners: holders.owners, readAt }, absences, deps);
+    if (listing !== null) await releaseDeadHolders(holders.owners, listing, absences, deps);
     return holders;
   };
 }

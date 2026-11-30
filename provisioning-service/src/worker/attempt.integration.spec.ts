@@ -185,12 +185,17 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     await untilSettled(harness);
     expect(harness.git.keys.get("mei")).toEqual([{ publicKey: KEY_C, holder: "gateway-a/pod-old" }]);
 
+    const databaseNow = async () => (await harness.service.db.pool.query<{ now: Date }>("SELECT now()")).rows[0]!.now.getTime();
+    const before = await databaseNow();
     const listed = await harness.request("GET", "/v1/git-key-holders", { token: TOKENS.writer });
+    const after = await databaseNow();
     expect(listed.status).toBe(200);
     expect(listed.body.holders).toEqual([
       { holder: "gateway-a/pod-new", gatewayId: "gateway-a" },
       { holder: "gateway-a/pod-old", gatewayId: "gateway-a" },
     ]);
+    expect(Date.parse(listed.body.asOf)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(listed.body.asOf)).toBeLessThanOrEqual(after);
     const released = await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-old", { token: TOKENS.writer });
     expect(released.status).toBe(202);
     expect(released.body).toEqual({ remaining: 2 });

@@ -440,10 +440,11 @@ export class ProvisioningStore {
     });
   }
 
-  async listGitKeyHolders(): Promise<GitKeyHolderSummary[]> {
+  async listGitKeyHolders(): Promise<{ holders: GitKeyHolderSummary[]; asOf: Date }> {
+    const { rows: [clock] } = await this.db.pool.query<{ as_of: Date }>("SELECT now() AS as_of");
     const { rows } = await this.db.pool.query<{ holder: string; gateway_id: string }>(
       `SELECT holder, min(gateway_id) AS gateway_id FROM ${this.db.table("git_keys")} GROUP BY holder ORDER BY holder`);
-    return rows.map((row) => ({ holder: row.holder, gatewayId: row.gateway_id }));
+    return { holders: rows.map((row) => ({ holder: row.holder, gatewayId: row.gateway_id })), asOf: clock!.as_of };
   }
 }
 

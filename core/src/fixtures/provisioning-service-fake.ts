@@ -212,7 +212,7 @@ function routeFakeUserGitKey(gitKeys: FakeGitKeys, resources: Map<string, UserPr
 function routeFakeGitKeyRelease(gitKeys: FakeGitKeys, recorded: FakeProvisioningRequest, pathname: string, res: ServerResponse): boolean {
   const holderMatch = GIT_KEY_HOLDER_PATH.exec(pathname);
   const gatewayMatch = GATEWAY_GIT_KEYS_PATH.exec(pathname);
-  if (pathname === "/v1/git-key-holders" && recorded.method === "GET") send(res, 200, { holders: gitKeys.holders() });
+  if (pathname === "/v1/git-key-holders" && recorded.method === "GET") send(res, 200, { holders: gitKeys.holders(), asOf: new Date().toISOString() });
   else if (recorded.method !== "DELETE") return false;
   else if (holderMatch) {
     const holder = decodeURIComponent(holderMatch[1]);
