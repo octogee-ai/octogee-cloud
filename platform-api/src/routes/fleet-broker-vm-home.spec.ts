@@ -7,7 +7,7 @@ import { VmHomeCheckpointError, type VmHomeStore } from "../lib/vm-home-checkpoi
 import type { BoundTenant } from "../lib/sa-to-tenant.js";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { RecordingDocuments } from "../test-helpers/recording-documents.js";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 
 const NOW = Date.UTC(2026, 8, 5, 10, 15, 0, 500);
 const CHECKPOINT_NAME = "20260905T101500Z.tar.gz";

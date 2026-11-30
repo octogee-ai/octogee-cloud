@@ -13,7 +13,7 @@ import { buildProvisioningContext, markProvisioningComplete, noProvisioningProje
 import { NO_BROKER_RECORDS, type BrokerRecords } from "../lib/broker-records.js";
 import type { LegacyProvisioning, ProvisioningWait } from "../lib/legacy-provisioning.js";
 import { RecordingDocuments } from "../test-helpers/recording-documents.js";
-import { createFleetBrokerRoutes, type ProvisionedUserReport } from "./fleet-broker.js";
+import { createFleetBrokerRoutes, type ProvisionedUserReport } from "./fleet-broker/index.js";
 
 const GATEWAY_ID = "shared-blue";
 const CHAT = { userId: "mm-alice", teamId: "team-alice", channels: { general: "ch-general", agent: "ch-agent" }, agentBotUserId: "bot-alice" };

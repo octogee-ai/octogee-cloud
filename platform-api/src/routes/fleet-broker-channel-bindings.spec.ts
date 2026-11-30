@@ -1,7 +1,7 @@
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { describe, expect, it } from "vitest";
 
-import { collectChannelBindings } from "./fleet-broker.js";
+import { collectChannelBindings } from "./fleet-broker/index.js";
 
 describe("collectChannelBindings", () => {
   it("uses each project channel once for fleet membership", async () => {

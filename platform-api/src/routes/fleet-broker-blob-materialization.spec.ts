@@ -17,7 +17,7 @@ import { gatewayVmPodName } from "@octogee/shared/types/glm";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { nativeReturnTargetExclusionId, NATIVE_RETURN_TARGET_EXCLUSION } from "@octogee/core/fleet-state";
 import { buildOperationAuditIntent } from "@octogee/core/operation-audit";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 
 function harness(metadata: Record<string, unknown> = { generation: "17", size: "3", md5Hash: "kAFQmDzST7DWlj99KOF/cg==" }) {
   const store = createDocumentFixtureStore({ "users/uid-owner": { username: "owner", provisioning: { openclaw: { gatewayId: "b-owner" } } } });

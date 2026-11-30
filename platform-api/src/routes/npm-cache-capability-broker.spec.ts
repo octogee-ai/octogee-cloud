@@ -17,7 +17,7 @@ import { createGatewayCredentialAuth } from "../middleware/gateway-credential-au
 import { GATEWAY_CREDENTIAL_ROUTES } from "../app.js";
 import { InMemoryNpmCacheCapabilityStore } from "../lib/npm-cache-capabilities.js";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 
 const GATEWAY_ID = "builder-alice";
 const POD_NAME = "octogee-gateway-builder-alice-vm-4242";

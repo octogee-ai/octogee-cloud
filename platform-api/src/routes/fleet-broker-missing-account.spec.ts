@@ -6,7 +6,7 @@ import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store"
 import { installDefaultUserEntitlements } from "@octogee/shared/types/user-entitlements";
 import { NO_BROKER_RECORDS, platformStateBrokerRecords, type PlatformStateBrokerStore } from "../lib/broker-records.js";
 import type { RuntimeModelPoliciesReader, RuntimeModelPolicy } from "../lib/product-model-access.js";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 
 installDefaultUserEntitlements();
 

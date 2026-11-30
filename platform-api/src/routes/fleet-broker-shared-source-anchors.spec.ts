@@ -3,7 +3,7 @@ import request from "supertest";
 import { describe, expect, it } from "vitest";
 
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 
 const SOURCE = "shared-source";
 const UID = "uid-alice";

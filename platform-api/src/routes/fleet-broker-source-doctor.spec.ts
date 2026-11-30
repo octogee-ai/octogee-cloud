@@ -3,7 +3,7 @@ import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 import { createOpenClawBootSentinelStore } from "../lib/openclaw-boot-sentinel.js";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 const recoveryReads = vi.hoisted(() => ({ read: vi.fn() }));
 vi.mock("@octogee/core/shared-source-recovery", async original => ({
   ...await original<typeof import("@octogee/core/shared-source-recovery")>(), readSharedSourceRecoveryAuthority: recoveryReads.read,

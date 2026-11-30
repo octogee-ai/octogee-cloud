@@ -270,8 +270,8 @@
       "default": "./dist/octogee-api/src/routes/connector-token-broker.js"
     },
     "./routes/fleet-broker": {
-      "types": "./dist/octogee-api/src/routes/fleet-broker.d.ts",
-      "default": "./dist/octogee-api/src/routes/fleet-broker.js"
+      "types": "./dist/octogee-api/src/routes/fleet-broker/index.d.ts",
+      "default": "./dist/octogee-api/src/routes/fleet-broker/index.js"
     },
     "./routes/internal/platform-state-api": {
       "types": "./dist/octogee-api/src/routes/internal/platform-state-api.d.ts",

@@ -7,7 +7,7 @@ import {
 } from "../middleware/internal-upstream-proxy.js";
 import type { ConnectorDisconnected } from "./connector-disconnect.js";
 import type { FinalReplyNotifier, UserNotification, UserNotifier } from "./user-notifications.js";
-import type { ProvisionedUserReport } from "../routes/fleet-broker.js";
+import type { ProvisionedUserReport } from "../routes/fleet-broker/index.js";
 
 export const PRODUCT_EVENT_KINDS = [
   "user.provisioned",
