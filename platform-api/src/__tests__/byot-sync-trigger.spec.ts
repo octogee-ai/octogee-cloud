@@ -304,6 +304,22 @@ describe("model credential sync trigger", () => {
     expect(internalFetchSpy).not.toHaveBeenCalled();
   });
 
+  it("withholds signed hosted credential changes for an inactive owner even with a teardown snapshot", async () => {
+    vi.spyOn(productModelAccess, "productModelAccessFromEnvironment").mockReturnValue({
+      readRuntimePolicies: async () => new Map([["owner", {
+        inactive: true,
+        resolvedPolicy: { modelAccess: "house_only", spendWeekUsd: 0, spendWindowUsd: 0, toolAccess: false, houseFallback: false },
+        contextTemplateKey: "free",
+        contextFilePolicy: { templateKey: "free", removedFiles: [] },
+      }]]),
+      readModelAccess: vi.fn(),
+    });
+    await expect(postGatewayModelCredentialSync({
+      ownerUid: "owner", gatewayId: "walter", userData, env: { BYOT_SYNC_INTERNAL_SIGNING_SECRET: signingKey },
+    })).rejects.toThrow("Inactive owner");
+    expect(internalFetchSpy).not.toHaveBeenCalled();
+  });
+
   it.each([
     "routes/billing/byot.ts",
     "routes/byosub.ts",

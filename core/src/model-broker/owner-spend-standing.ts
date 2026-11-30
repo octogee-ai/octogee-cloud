@@ -8,8 +8,9 @@ import {
   type SpendThrottleState,
 } from "@octogee/shared/types/model-broker-usage";
 
-import type { FundedBudgetLedger } from "./budget.js";
-import type { ModelBrokerRailRegistry, OwnerRailProfile, RailSpendThrottle } from "./rails.js";
+import { resolveFundedBudgetCap, type FundedBudgetLedger } from "./budget.js";
+import { SPEND_WINDOW_RAIL_ID, type ModelBrokerRailRegistry, type OwnerRailProfile, type RailSpendThrottle } from "./rails.js";
+import type { OwnerModelBrokerGrant } from "./limits.js";
 import type { ModelBrokerUsageLedger } from "./usage.js";
 
 export const SPEND_ATTENTION_PERCENT = 80;
@@ -160,13 +161,29 @@ export interface OwnerSpendReadInput {
   ownerUid: string;
   gatewayId: string;
   planInputs: Readonly<Record<string, unknown>>;
+  grant?: OwnerModelBrokerGrant;
   modelAccess: ModelAccess;
   onOwnerCredential: boolean;
   now: number;
 }
 
+function profileFromGrant(grant: OwnerModelBrokerGrant, now: number): OwnerRailProfile {
+  const budget = grant.fundedBudget;
+  return {
+    rail: grant.rail,
+    spendWindowUsd: grant.limits.spendWindowUsd ?? UNMETERED_USD,
+    spendWeekUsd: grant.limits.spendWeekUsd ?? UNMETERED_USD,
+    windowBudgets: grant.rail === SPEND_WINDOW_RAIL_ID,
+    freeTier: grant.policy.freeTier,
+    houseFallback: grant.policy.houseFallback,
+    fundedBudget: budget ? { ...budget, ...resolveFundedBudgetCap(budget, now) } : null,
+  };
+}
+
 export async function readOwnerSpendStanding(input: OwnerSpendReadInput): Promise<OwnerSpendStanding> {
-  const profile = input.rails.resolveOwnerProfile({ ...input.planInputs }, input.ownerUid, input.now);
+  const profile = input.grant
+    ? profileFromGrant(input.grant, input.now)
+    : input.rails.resolveOwnerProfile({ ...input.planInputs }, input.ownerUid, input.now);
   const owner = { gatewayId: input.gatewayId, ownerUid: input.ownerUid, now: input.now };
   const balanceLedger = input.rails.balanceLedger(input.ownerUid);
   const budget = profile?.fundedBudget ?? null;

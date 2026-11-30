@@ -8,6 +8,7 @@ export interface RuntimeModelPolicy {
   resolvedPolicy: UserPolicy;
   contextTemplateKey: string;
   contextFilePolicy: ContextFilePolicy;
+  inactive?: true;
 }
 
 export type RuntimeModelPoliciesReader = (uids: readonly string[]) => Promise<ReadonlyMap<string, RuntimeModelPolicy>>;
@@ -56,6 +57,15 @@ function contextFiles(value: unknown): string[] {
   return value;
 }
 
+function validateRuntimeLifecycle(inactive: unknown, policy: UserPolicy): true | undefined {
+  if (inactive === undefined) return undefined;
+  if (inactive !== true || policy.modelAccess !== "house_only" || policy.spendWeekUsd !== 0
+      || policy.spendWindowUsd !== 0 || policy.toolAccess || policy.houseFallback) {
+    throw new Error("Invalid inactive product runtime model policy");
+  }
+  return true;
+}
+
 function readRuntimePolicy(value: unknown): RuntimeModelPolicy {
   const policy = record(value);
   const resolved = record(policy?.resolvedPolicy);
@@ -63,14 +73,17 @@ function readRuntimePolicy(value: unknown): RuntimeModelPolicy {
   if (typeof resolved?.toolAccess !== "boolean" || typeof resolved.houseFallback !== "boolean") {
     throw new Error("Invalid product runtime model policy");
   }
+  const resolvedPolicy: UserPolicy = {
+    modelAccess: readModelAccess(resolved.modelAccess),
+    spendWeekUsd: spendLimit(resolved.spendWeekUsd),
+    spendWindowUsd: spendLimit(resolved.spendWindowUsd),
+    toolAccess: resolved.toolAccess,
+    houseFallback: resolved.houseFallback,
+  };
+  const inactive = validateRuntimeLifecycle(policy?.inactive, resolvedPolicy);
   return {
-    resolvedPolicy: {
-      modelAccess: readModelAccess(resolved.modelAccess),
-      spendWeekUsd: spendLimit(resolved.spendWeekUsd),
-      spendWindowUsd: spendLimit(resolved.spendWindowUsd),
-      toolAccess: resolved.toolAccess,
-      houseFallback: resolved.houseFallback,
-    },
+    resolvedPolicy,
+    ...(inactive ? { inactive } : {}),
     contextTemplateKey: templateKey(policy?.contextTemplateKey),
     contextFilePolicy: { templateKey: templateKey(context?.templateKey), removedFiles: contextFiles(context?.removedFiles) },
   };

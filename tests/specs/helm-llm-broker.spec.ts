@@ -23,11 +23,15 @@ interface BrokerPod {
   volumes: { name: string; projected?: unknown }[];
 }
 
-function brokerPod(opts: { sets?: Record<string, string>; extraValues?: string } = {}): BrokerPod {
-  const deployment = findDoc(chart.helmTemplate(opts), "Deployment", "llm-broker");
-  expect(deployment, "the kind values render the llm-broker Deployment").not.toBeNull();
+function deploymentPod(name: string, opts: { sets?: Record<string, string>; extraValues?: string } = {}): BrokerPod {
+  const deployment = findDoc(chart.helmTemplate(opts), "Deployment", name);
+  expect(deployment, `the kind values render the ${name} Deployment`).not.toBeNull();
   const parsed = parse(deployment!) as { spec: { template: { spec: BrokerPod } } };
   return parsed.spec.template.spec;
+}
+
+function brokerPod(opts: { sets?: Record<string, string>; extraValues?: string } = {}): BrokerPod {
+  return deploymentPod("llm-broker", opts);
 }
 
 function brokerContainer(sets: Record<string, string> = {}, extraValues?: string): BrokerContainer {
@@ -57,10 +61,12 @@ describe("the LLM broker on a platform-only install", () => {
     expect(variable?.valueFrom?.secretKeyRef).toEqual({ name: secret, key: "api_key", optional: true });
   });
 
-  it("requires owner grants only when explicitly enabled", () => {
-    expect(env(brokerContainer(), "LLM_BROKER_REQUIRE_OWNER_GRANTS")?.value).toBe("false");
-    const enabled = brokerContainer({ "global.requireOwnerGrants": "true" });
-    expect(env(enabled, "LLM_BROKER_REQUIRE_OWNER_GRANTS")?.value).toBe("true");
+  it.each(["llm-broker", "octogee-api"])("enables %s owner grants from the same hosted switch", (name) => {
+    const variable = "LLM_BROKER_REQUIRE_OWNER_GRANTS";
+    const standalone = env(deploymentPod(name).containers[0], variable)?.value;
+    expect(standalone).toBe(name === "llm-broker" ? "false" : undefined);
+    const enabled = deploymentPod(name, { sets: { "global.requireOwnerGrants": "true" } }).containers[0];
+    expect(env(enabled, variable)?.value).toBe("true");
   });
 
   it("sets a price markup only when the values name one", () => {

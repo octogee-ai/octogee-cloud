@@ -1,6 +1,7 @@
 import { type ModelAccess, type SpendThrottleState } from "@octogee/shared/types/model-broker-usage";
-import type { FundedBudgetLedger } from "./budget.js";
-import type { ModelBrokerRailRegistry, OwnerRailProfile } from "./rails.js";
+import { type FundedBudgetLedger } from "./budget.js";
+import { type ModelBrokerRailRegistry, type OwnerRailProfile } from "./rails.js";
+import type { OwnerModelBrokerGrant } from "./limits.js";
 import type { ModelBrokerUsageLedger } from "./usage.js";
 export declare const SPEND_ATTENTION_PERCENT = 80;
 export interface SpendMeterReading {
@@ -60,6 +61,7 @@ export interface OwnerSpendReadInput {
     ownerUid: string;
     gatewayId: string;
     planInputs: Readonly<Record<string, unknown>>;
+    grant?: OwnerModelBrokerGrant;
     modelAccess: ModelAccess;
     onOwnerCredential: boolean;
     now: number;

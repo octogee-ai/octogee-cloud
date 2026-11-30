@@ -1,4 +1,6 @@
 import { MODEL_BROKER_USAGE_WINDOW_MS, MODEL_BROKER_WEEK_WINDOW_MS, spendWindowPercentUsed, usageWindowStartMs, weekWindowStartMs, } from "@octogee/shared/types/model-broker-usage";
+import { resolveFundedBudgetCap } from "./budget.js";
+import { SPEND_WINDOW_RAIL_ID } from "./rails.js";
 export const SPEND_ATTENTION_PERCENT = 80;
 const UNMETERED_USD = Number.MAX_SAFE_INTEGER;
 function cents(value) {
@@ -86,8 +88,22 @@ export function ownerSpendStanding(rails, input) {
         needsAttention: throttle.blocked || bindingPercent(meter) >= SPEND_ATTENTION_PERCENT,
     };
 }
+function profileFromGrant(grant, now) {
+    const budget = grant.fundedBudget;
+    return {
+        rail: grant.rail,
+        spendWindowUsd: grant.limits.spendWindowUsd ?? UNMETERED_USD,
+        spendWeekUsd: grant.limits.spendWeekUsd ?? UNMETERED_USD,
+        windowBudgets: grant.rail === SPEND_WINDOW_RAIL_ID,
+        freeTier: grant.policy.freeTier,
+        houseFallback: grant.policy.houseFallback,
+        fundedBudget: budget ? { ...budget, ...resolveFundedBudgetCap(budget, now) } : null,
+    };
+}
 export async function readOwnerSpendStanding(input) {
-    const profile = input.rails.resolveOwnerProfile({ ...input.planInputs }, input.ownerUid, input.now);
+    const profile = input.grant
+        ? profileFromGrant(input.grant, input.now)
+        : input.rails.resolveOwnerProfile({ ...input.planInputs }, input.ownerUid, input.now);
     const owner = { gatewayId: input.gatewayId, ownerUid: input.ownerUid, now: input.now };
     const balanceLedger = input.rails.balanceLedger(input.ownerUid);
     const budget = profile?.fundedBudget ?? null;

@@ -1,3 +1,4 @@
+import type { HostedModelGrants } from "../lib/hosted-model-broker.js";
 import type { RuntimeModelPolicy, RuntimeModelPoliciesReader } from "../lib/product-model-access.js";
 import { claimEphemeralWriter, sameEphemeralWriter } from "@octogee/core/isolated-gateway-lifecycle";
 import { collectChannelBindings, CorruptStoredFieldError, defaultAgentMattermostSecret, loadSnapshot, snapshotDefaultAgentFields, storedRuntimeReset, storedTimeZone } from "@octogee/core/broker-user-snapshot";
@@ -289,6 +290,7 @@ interface FleetBrokerRouteDeps {
   verifyOwnerWorkspaceTurn?: OwnerWorkspaceTurnVerifier;
   webResearch?: Pick<ReturnType<typeof createWebResearchService>, "search" | "extract">;
   modelBrokerRails?: ModelBrokerRailRegistry;
+  hostedModelGrants?: HostedModelGrants;
   readRuntimePolicies?: RuntimeModelPoliciesReader;
   onBudgetInterruption?: FundedBudgetInterruptionHandler;
   npmCacheCapabilities?: NpmCacheCapabilityStore;
@@ -614,7 +616,7 @@ function createDefaultWebResearch(
   records: BrokerRecords,
   store: PlatformStateStore,
   rails: ModelBrokerRailRegistry,
-  onBudgetInterruption?: FleetBrokerRouteDeps["onBudgetInterruption"],
+  billing: Pick<FleetBrokerRouteDeps, "hostedModelGrants" | "onBudgetInterruption">,
 ) {
   const braveKey = process.env.BRAVE_API_KEY?.trim();
   const tavilyKey = process.env.TAVILY_API_KEY?.trim();
@@ -622,7 +624,7 @@ function createDefaultWebResearch(
   const tavily = tavilyKey ? createTavilyClient({ apiKey: tavilyKey }) : null;
   return createWebResearchService({
     usageStore: records.usage,
-    resolveGrant: createCachedOwnerModelBrokerGrantResolver({
+    resolveGrant: billing.hostedModelGrants?.resolve ?? createCachedOwnerModelBrokerGrantResolver({
       rails,
       state: store,
       accounts: records.accounts,
@@ -643,7 +645,7 @@ function createDefaultWebResearch(
       "TAVILY_COST_PER_CREDIT_USD",
     ),
     onError: (error) => logger.error("web research usage recording failed", { error }),
-    onBudgetInterruption,
+    onBudgetInterruption: billing.onBudgetInterruption,
   });
 }
 
@@ -1743,7 +1745,7 @@ function resolveFleetBrokerRouteDeps(
       records,
       opts.store,
       opts.modelBrokerRails ?? operatorRailRegistry(),
-      opts.onBudgetInterruption,
+      opts,
     ),
     now: opts.now ?? Date.now,
     reconcileDefaultAgentProjectMembership: projectAgentMembershipReconciler(opts),
