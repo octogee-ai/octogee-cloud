@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
-import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
+import { GATEWAY_UNREACHABLE_AFTER_MS, type ScheduleTransferDoc } from "@octogee/shared/types/fleet-controller";
 import type { OperationAttemptRecord, OperationStep } from "@octogee/shared/types/glm";
 import { readWorkspaceMigrationMarker } from "@octogee/shared/types/workspace-migration";
 import { MigrationRpcError, type MigrationClient } from "./fleet-migration-client.js";
@@ -48,6 +48,7 @@ export interface StrandedSource {
   epoch: number;
   assignmentUpdatedAt: number;
   operationId: string;
+  attemptStartedAt: number;
   targetGatewayId: string;
 }
 
@@ -72,7 +73,7 @@ export interface StrandedSourceRestored {
 export type SourceHome = "present" | "absent" | "partial";
 
 type GatewayUserCall = { operationId: string; gatewayId: string; slug: string };
-type ScheduleCall = GatewayUserCall & { uid: string };
+type ScheduleCall = GatewayUserCall & { uid: string; attemptStartedAt: number };
 
 export type ResumeSourceIngress = (input: GatewayUserCall) => Promise<void>;
 export type RestoreSourceSchedules = (input: ScheduleCall) => Promise<ScheduleTransferRestored>;
@@ -151,6 +152,12 @@ function gatewayRefusal(root: Stored<GatewayRoot> | null, stranded: Stored<Gatew
   return null;
 }
 
+function latestAttemptStartedAt(operation: Stored<OperationRecord>): number | null {
+  if (typeof operation.startedAt === "number") return operation.startedAt;
+  const last = operation.attemptHistory?.at(-1)?.startedAt;
+  return typeof last === "number" ? last : null;
+}
+
 function earlierAttempts(operation: Stored<OperationRecord>): readonly OperationAttemptRecord[] {
   const history = operation.attemptHistory ?? [];
   const last = history.at(-1);
@@ -227,6 +234,7 @@ function commonForwardStateChecks(operation: Stored<OperationRecord>, stranded: 
     [operation.userMigrationV2 !== undefined, NOT_PROVEN, `operation ${id} holds forward migration state`],
     [operation.sourceTransferExecution !== undefined, NOT_PROVEN, `operation ${id} holds a source transfer`],
     [operation.cancellationRequestedAt !== undefined, NOT_PROVEN, `operation ${id} has a cancellation pending`],
+    [latestAttemptStartedAt(operation) === null, NOT_PROVEN, `operation ${id} records no start, so its schedule transfer cannot be matched to its latest attempt`],
     [moveInput(operation).recoverSourceOnly === true, NOT_PROVEN, `operation ${id} is a source-only recovery`],
     [stranded.sharedSurgeForwardRecovery !== undefined, NOT_PROVEN,
       `the assignment of ${stranded.uid} on ${stranded.gatewayId} carries a forward recovery marker`],
@@ -398,6 +406,7 @@ async function inspectStrandedSource(tx: PlatformStateTransaction, uid: string, 
       epoch: stranded.epoch,
       assignmentUpdatedAt: stranded.updatedAt,
       operationId,
+      attemptStartedAt: latestAttemptStartedAt(move) as number,
       targetGatewayId,
     },
     sourceDraining: (root as Stored<GatewayRoot>).desiredStatus === "draining",
@@ -475,7 +484,7 @@ async function restoreSchedules(
   { source, failedStep }: InspectedSource,
   restore: RestoreSourceSchedules,
 ): Promise<SchedulesRestored> {
-  const { uid, slug, gatewayId, operationId } = source;
+  const { uid, slug, gatewayId, operationId, attemptStartedAt } = source;
   const unrestored = (reason: string): false => {
     deps.log(
       `[stranded-source] ❌ the schedules operation ${operationId} took off ${gatewayId} were not restored for uid=${uid} slug=${slug}: ${reason}; ` +
@@ -485,7 +494,7 @@ async function restoreSchedules(
   };
   let restored: ScheduleTransferRestored;
   try {
-    restored = await restore({ uid, operationId, gatewayId, slug });
+    restored = await restore({ uid, operationId, gatewayId, slug, attemptStartedAt });
   } catch (error) {
     return unrestored(errorText(error));
   }
@@ -621,6 +630,10 @@ export interface StrandedSourceGatewayDeps {
 
 const TARGET_IMPORT_MODES = ["keys", "pre", "final"] as const;
 
+function restoredBeforeAttempt(transfer: ScheduleTransferDoc, attemptStartedAt: number): boolean {
+  return transfer.restoredTo !== undefined && transfer.snapshotAt < attemptStartedAt;
+}
+
 export function strandedSourceGatewayCalls(deps: StrandedSourceGatewayDeps): StrandedSourceGatewayCalls {
   const now = deps.now ?? Date.now;
   return {
@@ -628,10 +641,10 @@ export function strandedSourceGatewayCalls(deps: StrandedSourceGatewayDeps): Str
       const client = await deps.clientFor(gatewayId);
       await client.resume({ migrationId: deps.migrationIdFor(operationId), gatewayId, slug });
     },
-    restoreSourceSchedules: async ({ uid, operationId, gatewayId, slug }) => {
+    restoreSourceSchedules: async ({ uid, operationId, gatewayId, slug, attemptStartedAt }) => {
       const migrationId = deps.migrationIdFor(operationId);
       const transfer = await deps.store.users.scheduleTransfers.get(uid, migrationId);
-      if (transfer === null) return "none";
+      if (transfer === null || restoredBeforeAttempt(transfer, attemptStartedAt)) return "none";
       if (transfer.restoredTo !== undefined) return true;
       const failures = await restoreScheduleTransfer({
         client: await deps.clientFor(gatewayId),
@@ -660,10 +673,10 @@ export function strandedSourceGatewayCalls(deps: StrandedSourceGatewayDeps): Str
       const { unmounted } = await client.unmount({ migrationId, gatewayId, slug });
       return { wasMounted: unmounted };
     },
-    settleSchedulesWithoutHome: async ({ uid, operationId, gatewayId, slug }) => {
+    settleSchedulesWithoutHome: async ({ uid, operationId, gatewayId, slug, attemptStartedAt }) => {
       const migrationId = deps.migrationIdFor(operationId);
       const transfer = await deps.store.users.scheduleTransfers.get(uid, migrationId);
-      if (transfer === null) return "none";
+      if (transfer === null || restoredBeforeAttempt(transfer, attemptStartedAt)) return "none";
       if (transfer.restoredTo !== undefined) return true;
       if (transfer.records.length > 0) {
         deps.log(

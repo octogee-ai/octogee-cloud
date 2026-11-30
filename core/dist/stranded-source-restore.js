@@ -77,6 +77,12 @@ function gatewayRefusal(root, stranded) {
         return [SOURCE_PAUSED, `gateway ${stranded.gatewayId} is paused; its ingress cannot be resumed until it runs again`];
     return null;
 }
+function latestAttemptStartedAt(operation) {
+    if (typeof operation.startedAt === "number")
+        return operation.startedAt;
+    const last = operation.attemptHistory?.at(-1)?.startedAt;
+    return typeof last === "number" ? last : null;
+}
 function earlierAttempts(operation) {
     const history = operation.attemptHistory ?? [];
     const last = history.at(-1);
@@ -144,6 +150,7 @@ function commonForwardStateChecks(operation, stranded) {
         [operation.userMigrationV2 !== undefined, NOT_PROVEN, `operation ${id} holds forward migration state`],
         [operation.sourceTransferExecution !== undefined, NOT_PROVEN, `operation ${id} holds a source transfer`],
         [operation.cancellationRequestedAt !== undefined, NOT_PROVEN, `operation ${id} has a cancellation pending`],
+        [latestAttemptStartedAt(operation) === null, NOT_PROVEN, `operation ${id} records no start, so its schedule transfer cannot be matched to its latest attempt`],
         [moveInput(operation).recoverSourceOnly === true, NOT_PROVEN, `operation ${id} is a source-only recovery`],
         [stranded.sharedSurgeForwardRecovery !== undefined, NOT_PROVEN,
             `the assignment of ${stranded.uid} on ${stranded.gatewayId} carries a forward recovery marker`],
@@ -294,6 +301,7 @@ async function inspectStrandedSource(tx, uid, now) {
             epoch: stranded.epoch,
             assignmentUpdatedAt: stranded.updatedAt,
             operationId,
+            attemptStartedAt: latestAttemptStartedAt(move),
             targetGatewayId,
         },
         sourceDraining: root.desiredStatus === "draining",
@@ -361,7 +369,7 @@ function errorText(error) {
     return error instanceof Error ? error.message : String(error);
 }
 async function restoreSchedules(deps, { source, failedStep }, restore) {
-    const { uid, slug, gatewayId, operationId } = source;
+    const { uid, slug, gatewayId, operationId, attemptStartedAt } = source;
     const unrestored = (reason) => {
         deps.log(`[stranded-source] ❌ the schedules operation ${operationId} took off ${gatewayId} were not restored for uid=${uid} slug=${slug}: ${reason}; ` +
             `the source is restored without them`);
@@ -369,7 +377,7 @@ async function restoreSchedules(deps, { source, failedStep }, restore) {
     };
     let restored;
     try {
-        restored = await restore({ uid, operationId, gatewayId, slug });
+        restored = await restore({ uid, operationId, gatewayId, slug, attemptStartedAt });
     }
     catch (error) {
         return unrestored(errorText(error));
@@ -487,6 +495,9 @@ export function strandedSourceRestoreOutcome(restored) {
     };
 }
 const TARGET_IMPORT_MODES = ["keys", "pre", "final"];
+function restoredBeforeAttempt(transfer, attemptStartedAt) {
+    return transfer.restoredTo !== undefined && transfer.snapshotAt < attemptStartedAt;
+}
 export function strandedSourceGatewayCalls(deps) {
     const now = deps.now ?? Date.now;
     return {
@@ -494,10 +505,10 @@ export function strandedSourceGatewayCalls(deps) {
             const client = await deps.clientFor(gatewayId);
             await client.resume({ migrationId: deps.migrationIdFor(operationId), gatewayId, slug });
         },
-        restoreSourceSchedules: async ({ uid, operationId, gatewayId, slug }) => {
+        restoreSourceSchedules: async ({ uid, operationId, gatewayId, slug, attemptStartedAt }) => {
             const migrationId = deps.migrationIdFor(operationId);
             const transfer = await deps.store.users.scheduleTransfers.get(uid, migrationId);
-            if (transfer === null)
+            if (transfer === null || restoredBeforeAttempt(transfer, attemptStartedAt))
                 return "none";
             if (transfer.restoredTo !== undefined)
                 return true;
@@ -530,10 +541,10 @@ export function strandedSourceGatewayCalls(deps) {
             const { unmounted } = await client.unmount({ migrationId, gatewayId, slug });
             return { wasMounted: unmounted };
         },
-        settleSchedulesWithoutHome: async ({ uid, operationId, gatewayId, slug }) => {
+        settleSchedulesWithoutHome: async ({ uid, operationId, gatewayId, slug, attemptStartedAt }) => {
             const migrationId = deps.migrationIdFor(operationId);
             const transfer = await deps.store.users.scheduleTransfers.get(uid, migrationId);
-            if (transfer === null)
+            if (transfer === null || restoredBeforeAttempt(transfer, attemptStartedAt))
                 return "none";
             if (transfer.restoredTo !== undefined)
                 return true;

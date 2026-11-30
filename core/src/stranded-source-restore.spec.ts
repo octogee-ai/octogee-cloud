@@ -241,6 +241,7 @@ describe("a precondition that does not hold", () => {
     }), "rollback-not-proven", "forward"],
     ["the move holds a source transfer", (r) => patch(r, OPERATION, { sourceTransferExecution: { attempt: 1 } }), "rollback-not-proven", "holds a source transfer"],
     ["a cancellation is pending", (r) => patch(r, OPERATION, { cancellationRequestedAt: 1_800 }), "rollback-not-proven", "cancellation"],
+    ["the move records no start", (r) => patch(r, OPERATION, { startedAt: null }), "rollback-not-proven", "records no start"],
     ["the move is a source-only recovery", (r) => patch(r, OPERATION, { input: { uid: UID, userSlug: SLUG, fromGatewayId: SOURCE, toGatewayId: TARGET, recoverSourceOnly: true } }),
       "rollback-not-proven", "source-only recovery"],
     ["the assignment carries a forward recovery marker", (r) => patch(r, ASSIGNMENT, { sharedSurgeForwardRecovery: { operationId: OP, targetPodUid: "pod-1", receivingPodUid: "pod-1" } }),
@@ -347,7 +348,7 @@ describe("a precondition that does not hold", () => {
     const before = snapshot(records);
 
     await expect(readStrandedSource(createDocumentFixtureStore(records), UID, NOW)).resolves.toEqual({
-      uid: UID, slug: SLUG, gatewayId: SOURCE, epoch: 3, assignmentUpdatedAt: 1_500, operationId: OP, targetGatewayId: TARGET,
+      uid: UID, slug: SLUG, gatewayId: SOURCE, epoch: 3, assignmentUpdatedAt: 1_500, operationId: OP, attemptStartedAt: 1_000, targetGatewayId: TARGET,
     });
     expect(snapshot(records)).toBe(before);
   });
@@ -390,7 +391,7 @@ describe("the schedules the failed move took off the source", () => {
     const restored = await h.restore();
 
     expect(order).toEqual(["resume", "schedules while quiescing"]);
-    expect(h.restoreSourceSchedules.mock.calls).toEqual([[{ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
+    expect(h.restoreSourceSchedules.mock.calls).toEqual([[{ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG, attemptStartedAt: 1_000 }]]);
     expect(restored).toMatchObject({ state: "serving", schedulesRestored: true });
     expect(strandedSourceRestoreOutcome(restored)).toEqual({ outcome: "completed" });
   });
@@ -490,8 +491,8 @@ describe("the calls the repair makes to the source gateway", () => {
     const calls = strandedSourceGatewayCalls({
       store: createDocumentFixtureStore(records), clientFor, migrationIdFor: (operationId) => `mig-${operationId}`, log, now: () => 5_000,
     });
-    const restoreSchedules = () => calls.restoreSourceSchedules({ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG });
-    const settleWithoutHome = () => calls.settleSchedulesWithoutHome({ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG });
+    const restoreSchedules = () => calls.restoreSourceSchedules({ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG, attemptStartedAt: 1_000 });
+    const settleWithoutHome = () => calls.settleSchedulesWithoutHome({ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG, attemptStartedAt: 1_000 });
     return { calls, resume, schedules, listExportPaths, abortImport, unmount, clientFor, log, restoreSchedules, settleWithoutHome };
   }
 
@@ -521,6 +522,36 @@ describe("the calls the repair makes to the source gateway", () => {
 
     expect(g.schedules.mock.calls).toEqual([[{ migrationId: `mig-${OP}`, slug: SLUG, gatewayId: SOURCE, op: "restore", records: RECORDS }]]);
     expect(records.get(TRANSFER)).toMatchObject({ restoredTo: SOURCE, restoredAt: 5_000, restoreAttemptedTo: SOURCE, restoreFailures: [] });
+  });
+
+  it("answer none, for restore and settle alike, when the transfer was snapshotted and restored before the latest attempt started", async () => {
+    const records = stranded();
+    records.set(TRANSFER, transfer({ snapshotAt: 400, restoreAttemptedTo: SOURCE, restoreAttemptedAt: 900, restoreFailures: [], restoredTo: SOURCE, restoredAt: 900 }));
+    const g = gateway(records);
+
+    await expect(g.restoreSchedules()).resolves.toBe("none");
+    await expect(g.settleWithoutHome()).resolves.toBe("none");
+
+    expect(g.clientFor).not.toHaveBeenCalled();
+  });
+
+  it("report the latest attempt's failed snapshot as unknown, not an earlier attempt's restore of the same transfer", async () => {
+    const records = stranded();
+    patch(records, OPERATION, {
+      attempts: 2,
+      steps: steps([...QUIESCED.slice(0, 3), ["quiesce-source", "failed"], ...ROLLBACK_LEFT_SOURCE_CLOSED]),
+      attemptHistory: [
+        { attempt: 1, startedAt: 400, steps: steps([...QUIESCED, ["flush-source", "failed"], ["rollback:unmount-target", "done"], ["rollback:resume-ingress", "done"]]) },
+      ],
+    });
+    records.set(TRANSFER, transfer({ snapshotAt: 450, restoreAttemptedTo: SOURCE, restoreAttemptedAt: 900, restoreFailures: [], restoredTo: SOURCE, restoredAt: 900 }));
+    const g = gateway(records, undefined, { keys: KEY, pre: HOME });
+    const store = createDocumentFixtureStore(records, { serializeTransactions: true });
+
+    const restored = await restoreStrandedSourceServing({ ...g.calls, store, log: g.log, now: () => new Date(NOW) }, await readStrandedSource(store, UID, NOW));
+
+    expect(restored).toMatchObject({ state: "serving", schedulesRestored: "unknown" });
+    expect(g.schedules).not.toHaveBeenCalled();
   });
 
   it("answer true without calling the gateway when the rollback already restored the transfer", async () => {
@@ -781,7 +812,7 @@ describe("a move between shared gateways that failed at its final copy after the
     expect(h.readSourceHome.mock.calls).toEqual([[{ operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
     expect(h.resumeSourceIngress).not.toHaveBeenCalled();
     expect(h.restoreSourceSchedules).not.toHaveBeenCalled();
-    expect(h.settleSchedulesWithoutHome.mock.calls).toEqual([[{ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
+    expect(h.settleSchedulesWithoutHome.mock.calls).toEqual([[{ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG, attemptStartedAt: 3_000 }]]);
     const ended = records.get(OPERATION)!;
     expect(ended).toMatchObject({ status: "failed", completedAt: NOW, rolledBack: false });
     expect(ended.nextAttemptAt).toBeUndefined();
@@ -810,7 +841,7 @@ describe("a move between shared gateways that failed at its final copy after the
 
     expect(order).toEqual(["home", "discard target", "resume", "schedules"]);
     expect(h.resumeSourceIngress.mock.calls).toEqual([[{ operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
-    expect(h.restoreSourceSchedules.mock.calls).toEqual([[{ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
+    expect(h.restoreSourceSchedules.mock.calls).toEqual([[{ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG, attemptStartedAt: 1_000 }]]);
     expect(h.settleSchedulesWithoutHome).not.toHaveBeenCalled();
     expect(records.get(OPERATION)).toEqual(before);
     expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving", updatedByOperationId: OP });

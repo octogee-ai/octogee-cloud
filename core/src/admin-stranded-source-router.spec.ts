@@ -132,7 +132,7 @@ describe("POST /users/:uid/restore-serving", () => {
     const res = await request(h.app).post(PATH).expect(200);
 
     expect(res.body).toMatchObject({ state: "serving", schedulesRestored: false });
-    expect(h.restoreSourceSchedules.mock.calls).toEqual([[{ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
+    expect(h.restoreSourceSchedules.mock.calls).toEqual([[{ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG, attemptStartedAt: 1_000 }]]);
     expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving" });
     expect(audits(records)).toEqual([expect.objectContaining({
       id: res.body.operationId, status: "completed", outcome: "partial",

@@ -8,6 +8,7 @@ export interface StrandedSource {
     epoch: number;
     assignmentUpdatedAt: number;
     operationId: string;
+    attemptStartedAt: number;
     targetGatewayId: string;
 }
 export type ScheduleTransferRestored = boolean | "none";
@@ -33,6 +34,7 @@ type GatewayUserCall = {
 };
 type ScheduleCall = GatewayUserCall & {
     uid: string;
+    attemptStartedAt: number;
 };
 export type ResumeSourceIngress = (input: GatewayUserCall) => Promise<void>;
 export type RestoreSourceSchedules = (input: ScheduleCall) => Promise<ScheduleTransferRestored>;
