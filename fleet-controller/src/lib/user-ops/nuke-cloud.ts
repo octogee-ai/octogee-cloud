@@ -134,8 +134,8 @@ if (ctx.skipHosting || !deps.deleteHostingSites || !ctx.slug) {
     );
   }
 
-  const anchoredCleanupFailed = results.some((result) => ["storage", "hosting", "computer", "computer-home"].includes(result.key) && !result.ok);
-  if (anchoredCleanupFailed) {
+  const requiredCleanupFailed = results.some((result) => !result.ok);
+  if (requiredCleanupFailed) {
     results.push({ key: "records", ok: true, skipped: true });
   } else {
     results.push(

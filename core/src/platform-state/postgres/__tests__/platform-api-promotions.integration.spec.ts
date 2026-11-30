@@ -140,8 +140,10 @@ describe.skipIf(!dsn)("PostgreSQL platform-api promotions (migration 29)", { tim
     const foreign = { ...job, artifactId: "c".repeat(64), ownerUid: "u2" };
     await harness.store.chatArtifacts.createIfAbsent(foreign);
     await harness.store.jobs.deletions.create({
-      deletionId: "delete-u1", uid: "u1", version: 1, requestedAt: 1, eraseAfter: 2, status: "hibernating",
+      deletionId: "delete-u1", uid: "u1", slug: "acme", version: 1, requestedAt: 1, eraseAfter: 2,
+      status: "hibernating", cleanupContext: { chatArtifactIds: [job.artifactId] },
     });
+    await expect(harness.store.users.records.create({ uid: "u2", slug: "acme", createdAt: NOW })).rejects.toThrow();
     expect(await harness.store.chatArtifacts.listForOwner("u1")).toEqual([claimed]);
     await expect(harness.store.chatArtifacts.findClaimable("2026-07-13T12:10:00.000Z", 5)).resolves.toEqual([foreign.artifactId]);
     await expect(harness.store.chatArtifacts.transact(job.artifactId, current => ({
@@ -149,6 +151,7 @@ describe.skipIf(!dsn)("PostgreSQL platform-api promotions (migration 29)", { tim
     }))).rejects.toThrow("artifact job is not claimable");
     await harness.store.chatArtifacts.deleteForOwner("u1");
     await expect(harness.store.chatArtifacts.get(job.artifactId)).resolves.toBeNull();
+    await expect(harness.store.chatArtifacts.createIfAbsent({ ...job, ownerUid: "u2" })).rejects.toThrow();
     await expect(harness.store.chatArtifacts.get(foreign.artifactId)).resolves.toEqual(foreign);
   });
 

@@ -279,7 +279,7 @@ describe("nukeUserCloudSide — provisioning", () => {
 });
 
 describe("nukeUserCloudSide — partial failure", () => {
-  it("continues subsequent steps when one fails; reports per-step error", async () => {
+  it("continues independent cleanup while preserving records if a required step fails", async () => {
     const deps = mkDeps({
       git: {
         eraseOwner: vi.fn(async () => {
@@ -291,7 +291,8 @@ describe("nukeUserCloudSide — partial failure", () => {
     const gitea = results.find((r) => r.key === "gitea");
     expect(gitea?.ok).toBe(false);
     expect(gitea?.error).toMatch(/gitea down/);
-    expect(deps.eraseUserRecords).toHaveBeenCalled();
+    expect(deps.deleteUserStorage).toHaveBeenCalled();
+    expect(deps.eraseUserRecords).not.toHaveBeenCalled();
     expect(deps.deleteSignIn).not.toHaveBeenCalled();
     expect(results.find((r) => r.key === "sign-in")).toMatchObject({
       ok: true,
