@@ -53,8 +53,8 @@ export function createGcsUserBlobErasure(
       if (page === null || typeof page !== "object" || Array.isArray(page) ||
           (page.items !== undefined && !Array.isArray(page.items))) throw new Error("invalid GCS erasure listing");
       for (const item of page.items ?? []) yield objectVersion(item, prefix);
+      if (!Object.hasOwn(page, "nextPageToken")) return;
       const token = page.nextPageToken;
-      if (token === undefined) return;
       if (typeof token !== "string" || !token || seen.has(token)) throw new Error("invalid GCS erasure page token");
       seen.add(token);
       url.searchParams.set("pageToken", token);

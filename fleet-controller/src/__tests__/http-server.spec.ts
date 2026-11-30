@@ -363,7 +363,8 @@ describe("createHttpServer — admin gateway routes", () => {
     const status = (uid: string, id = job.deletionId, token = "admin-token") =>
       request(app).get(`/api/admin/users/${uid}/deletions/${id}`).set("Authorization", `Bearer ${token}`);
     await status("user-uid", "del-1", "user-token").expect(403);
-    await status("user-uid").expect(200, { deletionId: "del-1", status: "pending" });
+    const pending = await status("user-uid").expect(200, { deletionId: "del-1", status: "pending" });
+    expect(pending.headers["cache-control"]).toBe("no-store");
     await status("other").expect(404);
     await deps.store.jobs.deletions.patch("del-1", {
       uid: { clear: true }, status: "verified", archiveId: "archive-1", completedAt: 4, verifiedAt: 3,
