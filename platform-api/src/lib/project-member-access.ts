@@ -136,10 +136,11 @@ async function prepareGrant(ctx: ProjectCtx, actor: Actor, selfJoin: boolean) {
     return await platformStateStore.transaction({ label: "project.membership.prepare" }, async (tx) => {
       const target = await membershipTarget(tx, ctx, actor, selfJoin);
       if (typeof target === "string") return target;
-      const grants = tx.workspaces.projectMembershipGrants;
+      const { projectMembershipGrants: grants, projectMembers } = tx.workspaces;
+      const member = await projectMembers.get(...args);
       const existing = await grants.get(...args, "update");
       if (existing) return sameTarget(existing, target) ? { id: existing.id } : "changed";
-      if (await tx.workspaces.projectMembers.get(...args)) return "already-member";
+      if (member) return "already-member";
       const signal = AbortSignal.timeout(15_000);
       if (!await activeChatAccount(actor, signal)) return "chat-unavailable";
       if (!await channelBound(target, signal, true)) return "not-ready";
@@ -199,10 +200,11 @@ export async function addProjectAccess(ctx: ProjectCtx, actor: Actor, selfJoin =
   const result = await platformStateStore.transaction({ label: "project.membership.apply", maxAttempts: 1 }, async (tx) => {
     const { projectMembershipGrants, projects, projectMembers } = tx.workspaces;
     const args = [ctx.wid, ctx.pid, actor.uid] as const;
-    const grant = await projectMembershipGrants.get(...args, "update");
-    if (grant?.id !== prepared.id) return "changed";
     const target = await membershipTarget(tx, ctx, actor, selfJoin);
     if (typeof target === "string") return target;
+    const member = await projectMembers.get(...args);
+    const grant = await projectMembershipGrants.get(...args, "update");
+    if (grant?.id !== prepared.id) return "changed";
     if (!sameTarget(grant, target)) return "changed";
     const signal = AbortSignal.timeout(15_000);
     if (!await activeChatAccount(actor, signal)) return "chat-unavailable";
@@ -212,7 +214,7 @@ export async function addProjectAccess(ctx: ProjectCtx, actor: Actor, selfJoin =
       if (!grant.manageGit) throw new Error("Independent Gitea grant changed");
       await gitRequest(grant, collaboratorPath(grant), signal, "PUT", { permission: "read" });
     }
-    if (await projectMembers.get(...args)) return "already-member";
+    if (member) return "already-member";
     await projectMembers.put({
       workspaceSlug: ctx.wid, projectSlug: ctx.pid, uid: actor.uid, role: "member", joinedAt: { serverNow: true },
     });
@@ -254,9 +256,10 @@ export async function removeManagedProjectAccess(ctx: ProjectCtx, uid: string): 
   const args = [ctx.wid, ctx.pid, uid] as const;
   const result = await platformStateStore.transaction({ label: "project.membership.revoke", maxAttempts: 1 }, async (tx) => {
     const { projectMembershipGrants, projects, projectMembers } = tx.workspaces;
-    const grant = await projectMembershipGrants.get(...args, "update");
-    if (!grant) return await projectMembers.get(...args) ? "untracked" : "not-member";
     const project = await projects.get(ctx.wid, ctx.pid);
+    const member = await projectMembers.get(...args);
+    const grant = await projectMembershipGrants.get(...args, "update");
+    if (!grant) return member ? "untracked" : "not-member";
     if (project?.ownerUid !== ctx.project.ownerUid || (ctx.uid !== uid && ctx.uid !== project.ownerUid)) {
       throw new Error("Project owner changed before membership removal");
     }

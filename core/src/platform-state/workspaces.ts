@@ -110,6 +110,8 @@ export interface ProjectMembershipGrantsRepository {
 export interface WorkspaceProject {
   readonly workspaceSlug: string;
   readonly projectSlug: string;
+  readonly name?: string | null;
+  readonly tagline?: string | null;
   readonly ownerUid: string;
   readonly ownerActive: boolean | null;
   readonly gitHost?: string;

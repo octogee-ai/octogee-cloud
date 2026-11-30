@@ -1,16 +1,62 @@
+import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  createPlatformStatePool,
+  createPostgresPlatformStateStore,
+  migratePlatformState,
+  type PlatformStateStore,
+  type PlatformStateTransaction,
+} from "@octogee/core/platform-state";
+import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { projectChannelName } from "@octogee/shared/types/identity";
 import { installDocumentPresentation } from "./helpers/project-presentation.js";
 
 const h = vi.hoisted(() => ({
   docs: new Map<string, Record<string, unknown>>(),
+  postgres: null as PlatformStateStore | null,
   mmApi: vi.fn(),
   giteaApi: vi.fn(),
   access: { chat: false, git: "" },
   logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
 }));
+
+function enforceMembershipTransactionOrdering(tx: PlatformStateTransaction): PlatformStateTransaction {
+  const { records, projects, channels, projectMembers, projectMembershipGrants } = tx.workspaces;
+  let wrote = false;
+  function assertReadable(): void {
+    if (wrote) throw new Error("Membership transaction attempted a read after its first write");
+  }
+  return {
+    ...tx,
+    workspaces: {
+      ...tx.workspaces,
+      records: { ...records, get: (...args) => { assertReadable(); return records.get(...args); } },
+      projects: {
+        ...projects,
+        get: (...args) => { assertReadable(); return projects.get(...args); },
+        patch: (...args) => { wrote = true; return projects.patch(...args); },
+      },
+      channels: { ...channels, get: (...args) => { assertReadable(); return channels.get(...args); } },
+      projectMembers: {
+        ...projectMembers,
+        get: (...args) => { assertReadable(); return projectMembers.get(...args); },
+        put: (...args) => { wrote = true; return projectMembers.put(...args); },
+        delete: (...args) => { wrote = true; return projectMembers.delete(...args); },
+      },
+      projectMembershipGrants: {
+        get: (workspace, project, uid, lock) => {
+          if (lock) wrote = true;
+          else assertReadable();
+          return projectMembershipGrants.get(workspace, project, uid, lock);
+        },
+        create: (...args) => { wrote = true; return projectMembershipGrants.create(...args); },
+        delete: (...args) => { wrote = true; return projectMembershipGrants.delete(...args); },
+      },
+    },
+  };
+}
 
 vi.mock("@octogee/core/http/security", () => ({
   strictRateLimit: (_req: unknown, _res: unknown, next: () => void) => next(),
@@ -19,7 +65,17 @@ vi.mock("@octogee/core/http/logging", () => ({ logger: h.logger }));
 vi.mock("@octogee/core/identity/user-accounts", () => ({ userAccounts: () => ({ get: async () => ({}) }) }));
 vi.mock("@octogee/core/identity/platform-state-store", async () => {
   const { createDocumentFixtureStore } = await import("@octogee/core-testing/journal-store");
-  return { platformStateStore: createDocumentFixtureStore(h.docs, { serializeTransactions: true }) };
+  const fixture = createDocumentFixtureStore(h.docs, { serializeTransactions: true });
+  const transaction: PlatformStateStore["transaction"] = (options, run) =>
+    fixture.transaction(options, (tx) => run(enforceMembershipTransactionOrdering(tx)));
+  return {
+    platformStateStore: new Proxy(fixture, {
+      get: (target, property, receiver) => {
+        if (!h.postgres && property === "transaction") return transaction;
+        return Reflect.get(h.postgres ?? target, property, receiver);
+      },
+    }),
+  };
 });
 vi.mock("../lib/mattermost.js", () => ({ mmApi: (...args: unknown[]) => h.mmApi(...args) }));
 vi.mock("@octogee/core/git-host/gitea-client", () => ({ giteaApi: (...args: unknown[]) => h.giteaApi(...args) }));
@@ -93,6 +149,50 @@ beforeEach(() => {
 });
 
 afterEach(() => vi.unstubAllEnvs());
+
+const dsn = process.env.OCTOGEE_TEST_POSTGRES_DSN;
+
+it.skipIf(!dsn)("adds, retries and revokes membership through the real PostgreSQL repository", async () => {
+  const url = new URL(dsn!);
+  const schema = `project_grant_test_${randomUUID().replaceAll("-", "")}`;
+  const pool = createPlatformStatePool({
+    host: url.searchParams.get("host") ?? url.hostname,
+    port: Number(url.port || 5432),
+    database: decodeURIComponent(url.pathname.slice(1)),
+    user: decodeURIComponent(url.username),
+    password: decodeURIComponent(url.password),
+    sslMode: "disable",
+    poolMax: 2,
+  }, { applicationName: "project-membership-route-test", logger: h.logger });
+  const state = createPostgresPlatformStateStore({ pool, schema, logger: h.logger });
+  try {
+    await migratePlatformState(pool, { schema });
+    const fixture = createDocumentFixtureStore(h.docs);
+    const { revision: _workspaceRevision, ...workspace } = (await fixture.workspaces.records.get("mira"))!;
+    const { revision: _projectRevision, ...project } = (await fixture.workspaces.projects.get("mira", "orbit"))!;
+    const { revision: _channelRevision, ...channel } = (await fixture.workspaces.channels.get({
+      workspaceSlug: "mira", projectSlug: "orbit",
+    }, "general"))!;
+    await state.workspaces.records.put(workspace);
+    await state.workspaces.projects.put(project);
+    await state.workspaces.channels.put(channel);
+    await state.users.records.admit("teammate-1", { slug: "teammate", persona: null, createdAt: 1, provisioningStartedAt: 1 });
+    await state.users.records.patch("teammate-1", { mattermostUserId: "mm-teammate" });
+    h.postgres = state;
+
+    await request(app()).post(MEMBERS_URL).send({ slug: "teammate" }).expect(200, { success: true });
+    await request(app()).post(MEMBERS_URL).send({ slug: "teammate" }).expect(200, { success: true, alreadyMember: true });
+    expect(await state.workspaces.projectMembers.get("mira", "orbit", "teammate-1")).toMatchObject({ role: "member" });
+    await request(app()).delete(`${MEMBERS_URL}/teammate-1`).expect(200, { success: true });
+    expect(await state.workspaces.projectMembershipGrants.get("mira", "orbit", "teammate-1")).toBeNull();
+    expect(h.access).toEqual({ chat: false, git: "" });
+  } finally {
+    h.postgres = null;
+    await state.close();
+    await pool.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    await pool.end();
+  }
+});
 
 describe("stock project teammate membership", () => {
   it("grants an existing teammate access to a private project by canonical platform slug", async () => {

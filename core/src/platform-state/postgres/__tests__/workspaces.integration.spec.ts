@@ -402,6 +402,8 @@ describe.skipIf(!dsn)("PostgreSQL workspace repositories", { timeout: 30_000 }, 
 
     it("round-trips every project field", async () => {
       const full = project("acme", "site", {
+        name: "Acme site",
+        tagline: "Build a front door",
         ownerActive: true,
         gitHost: "github.com",
         provisioningError: "repo missing",
@@ -455,10 +457,12 @@ describe.skipIf(!dsn)("PostgreSQL workspace repositories", { timeout: 30_000 }, 
       expect((stored?.agent as { updatedAt: number }).updatedAt).toBeGreaterThan(NOW);
     });
 
-    it("writes a new project with an archive time and a server updatedAt", async () => {
+    it("writes a project with an archive time, a server updatedAt and nullable display fields", async () => {
       await harness.store.workspaces.projects.put(project("acme", "fresh", { archived: false, archivedAt: NOW, updatedAt: { serverNow: true } }));
 
       expect(await harness.store.workspaces.projects.get("acme", "fresh")).toMatchObject({
+        name: null,
+        tagline: null,
         archived: false,
         archivedAt: NOW,
         ownerActive: null,

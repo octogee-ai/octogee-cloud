@@ -93,6 +93,8 @@ const PROJECTS_TABLE: TableSpec = {
   columns: [
     column("workspaceSlug", "text"),
     column("projectSlug", "text"),
+    column("name", "text", nullable),
+    column("tagline", "text", nullable),
     column("ownerUid", "text"),
     column("ownerActive", "boolean", nullable),
     column("gitHost", "text", { column: "git_host" }),

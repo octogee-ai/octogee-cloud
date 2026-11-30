@@ -66,7 +66,7 @@ describe("GET /api/project-home", () => {
   });
 
   it("lists owned and joined projects and excludes unrelated projects even for an admin", async () => {
-    seedProject("alice", "owned", { agent: { status: "ready", activationId: "private" } });
+    seedProject("alice", "owned", { name: "Owned project", agent: { status: "ready", activationId: "private" } });
     seedProject("beth", "joined", { visibility: "private" });
     seedProject("chris", "other", { visibility: "public" });
     docs.set("workspaces/alice/projects/owned/members/alice", { id: "alice", role: "owner" });
@@ -80,7 +80,7 @@ describe("GET /api/project-home", () => {
         {
           workspaceSlug: "alice",
           projectSlug: "owned",
-          name: "owned",
+          name: "Owned project",
           role: "owner",
           canAddMember: true,
           readiness: "ready",

@@ -1356,6 +1356,8 @@ function workspaceRepositories(documents: FixtureDocuments, write: Write, transa
         id: input.projectSlug,
         slug: input.projectSlug,
         workspaceId: input.workspaceSlug,
+        name: input.name,
+        tagline: input.tagline,
         ownerUid: input.ownerUid,
         ownerActive: input.ownerActive,
         giteaRepoName: input.giteaRepoName,

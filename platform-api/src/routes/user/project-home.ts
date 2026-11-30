@@ -90,7 +90,7 @@ async function projectDetails(
   return {
     workspaceSlug,
     projectSlug,
-    name: projectSlug,
+    name: project.name || projectSlug,
     role,
     canAddMember,
     readiness,

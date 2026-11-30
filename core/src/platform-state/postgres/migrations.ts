@@ -1565,6 +1565,12 @@ CREATE TABLE project_membership_grants (
 );
 `;
 
+const PROJECT_DISPLAY_FIELDS = `
+ALTER TABLE workspace_projects
+  ADD COLUMN name text,
+  ADD COLUMN tagline text;
+`;
+
 export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 1, name: "core-schema", sql: CORE_SCHEMA },
   { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1596,4 +1602,5 @@ export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 28, name: "model-broker-control-ledger", sql: MODEL_BROKER_CONTROL_LEDGER },
   { version: 29, name: "platform-api-state-promotions", sql: PLATFORM_API_STATE_PROMOTIONS },
   { version: 30, name: "project-membership-grants", sql: PROJECT_MEMBERSHIP_GRANTS },
+  { version: 31, name: "project-display-fields", sql: PROJECT_DISPLAY_FIELDS },
 ];
