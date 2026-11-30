@@ -43,15 +43,18 @@ describe("operator Helm release selection", () => {
     });
   });
 
-  it("pins the provisioning service to the selected family only when that family built it", async () => {
+  it.each([
+    ["provisioning-service", "provisioningService"],
+    ["npm-cache-proxy", "npmCacheProxy"],
+  ])("pins %s to the selected family only when that family built it", async (image, key) => {
     const withService = structuredClone(manifest);
-    withService.surfaces.platform["provisioning-service"] = `sha256:${"f".repeat(64)}`;
+    withService.surfaces.platform[image] = `sha256:${"f".repeat(64)}`;
     const values = JSON.parse(await renderReleaseHelmValues(sourceSha, { resolveManifest: async () => withService }));
-    expect(values.provisioningService.image).toEqual({
-      repository: `${manifest.repository}/provisioning-service`, tag: sourceSha.slice(0, 7), digest: `sha256:${"f".repeat(64)}`,
+    expect(values[key].image).toEqual({
+      repository: `${manifest.repository}/${image}`, tag: sourceSha.slice(0, 7), digest: `sha256:${"f".repeat(64)}`,
     });
     const without = JSON.parse(await renderReleaseHelmValues(sourceSha, { resolveManifest: async () => manifest }));
-    expect(without.provisioningService).toBeUndefined();
+    expect(without[key]).toBeUndefined();
   });
 
   it("gives Shared allocation the exact canonical family used by user deployment", async () => {

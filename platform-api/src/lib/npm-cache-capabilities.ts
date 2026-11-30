@@ -1,25 +1,16 @@
 import { createHash, randomBytes } from "node:crypto";
 
-import type { FleetBrokerNpmRegistryCredentials } from "@octogee/shared/types/fleet-broker";
+import {
+  NPM_CACHE_CAPABILITY_AUDIENCE,
+  type FleetBrokerNpmRegistryCredentials,
+  type NpmCacheCapabilityAuthorization,
+  type NpmCacheCapabilitySubject,
+} from "@octogee/shared/types/fleet-broker";
 
-export const NPM_CACHE_CAPABILITY_AUDIENCE = "octogee-npm-cache-proxy";
 export const NPM_CACHE_CAPABILITY_TTL_MS = 10 * 60_000;
 export const NPM_CACHE_CAPABILITY_MAX_REQUESTS = 4_096;
 export const NPM_CACHE_CAPABILITY_ISSUE_INTERVAL_MS = 5_000;
 export const NPM_CACHE_CAPABILITY_MAX_STORED = 4_096;
-
-export interface NpmCacheCapabilitySubject {
-  gatewayId: string;
-  uid: string;
-  slug: string;
-  podUid: string;
-}
-
-export interface NpmCacheCapabilityAuthorization extends NpmCacheCapabilitySubject {
-  audience: typeof NPM_CACHE_CAPABILITY_AUDIENCE;
-  expiresAt: string;
-  maxRequests: number;
-}
 
 interface StoredCapability {
   subject: NpmCacheCapabilitySubject;

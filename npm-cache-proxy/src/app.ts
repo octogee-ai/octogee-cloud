@@ -7,7 +7,7 @@ import express, { type Request, type Response } from "express";
 import {
   NPM_CACHE_CAPABILITY_AUDIENCE,
   type NpmCacheCapabilityAuthorization,
-} from "./lib/npm-cache-capabilities.js";
+} from "@octogee/shared/types/fleet-broker";
 
 const CAPABILITY_RE = /^[A-Za-z0-9_-]{43,128}$/u;
 const MAX_AUTHORIZATIONS_IN_FLIGHT = 128;

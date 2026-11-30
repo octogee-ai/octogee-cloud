@@ -31,7 +31,8 @@ core/              @octogee/core: shared runtime (platform state, secret store, 
 core-testing/      @octogee/core-testing: test helpers for code built on core (in-memory platform state, route harnesses)
 shared/            @octogee/shared: types and small server helpers
 fleet-controller/  the fleet controller and its Admin API: placement, migration, gateway rollout
-platform-api/      the platform API, plus the npm cache proxy app
+platform-api/      the platform API
+npm-cache-proxy/   the npm registry proxy with a cache that gateways install packages through
 llm-broker/        @octogee/llm-broker: the model broker that holds provider keys and meters model calls
 gateway-edge/      sidecar in each gateway pod; also runs as the gateway router and the Mattermost callback router
 gateway-supervisor/ the gateway supervisor: everything the gateway image runs besides OpenClaw (boot steps, runners, the VM agent)

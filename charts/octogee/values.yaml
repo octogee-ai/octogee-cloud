@@ -437,6 +437,10 @@ provisioningService:
 
 npmCacheProxy:
   enabled: true
+  image:
+    repository: ghcr.io/octogee-ai/octogee-cloud/npm-cache-proxy
+    tag: ""
+    digest: ""
   port: 3005
   serviceAccountName: octogee-npm-cache-proxy
   gcpServiceAccount: ""

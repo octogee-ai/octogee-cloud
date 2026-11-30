@@ -188,6 +188,7 @@ console.log(JSON.stringify({
   ...(images["vm-bridge"] ? { global: { computer: { bridge: { image: image("vm-bridge") } } } } : {}),
   "octogee-api": { image: image("octogee-api"), ...(images["octogee-api"] ? {} : { replicas: 0 }) },
   llmBroker: images["llm-broker"] ? { image: image("llm-broker") } : { enabled: false },
+  ...(images["npm-cache-proxy"] ? { npmCacheProxy: { image: image("npm-cache-proxy") } } : {}),
   "gateway-edge": { image: image("gateway-edge") },
   "glm-controller": {
     image: image("glm-controller"),

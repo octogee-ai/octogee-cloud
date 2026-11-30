@@ -27,6 +27,7 @@ const manifest = {
     "octogee-gateway-builder": { digest: digest(5) },
     "vm-bridge": { digest: digest(6) },
     "provisioning-service": { digest: digest(7) },
+    "npm-cache-proxy": { digest: digest(8) },
   },
 };
 const openclawSourceSha = "d".repeat(40);
@@ -41,6 +42,7 @@ describe("platform chart release values", () => {
     expect(values["gateway-edge"].image.digest).toBe(digest(3));
     expect(values.global.computer.bridge.image.digest).toBe(digest(6));
     expect(values.provisioningService.image).toEqual({ repository: `${registry}/provisioning-service`, tag: "v0.2.0", digest: digest(7) });
+    expect(values.npmCacheProxy.image).toEqual({ repository: `${registry}/npm-cache-proxy`, tag: "v0.2.0", digest: digest(8) });
   });
 
   it("gives the fleet controller the release's gateway images by commit tag, the form gateway image tags take", () => {

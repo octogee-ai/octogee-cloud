@@ -121,7 +121,7 @@ use the guide and Fleet version in that release’s checkout.
 | --- | --- |
 | [`core/`](core/), [`core-testing/`](core-testing/), [`shared/`](shared/) | Shared runtime, platform state, and types |
 | [`fleet-controller/`](fleet-controller/) | Fleet controller and administration API |
-| [`platform-api/`](platform-api/), [`llm-broker/`](llm-broker/), [`gateway-edge/`](gateway-edge/) | Platform API, model access, and gateway routing |
+| [`platform-api/`](platform-api/), [`llm-broker/`](llm-broker/), [`npm-cache-proxy/`](npm-cache-proxy/), [`gateway-edge/`](gateway-edge/) | Platform API, model access, package installs, and gateway routing |
 | [`deploy/`](deploy/), [`gateway/`](gateway/), [`desktop/`](desktop/), [`charts/`](charts/), [`terraform/`](terraform/) | Installers, images, and infrastructure |
 | [`gateway-supervisor/`](gateway-supervisor/), [`provisioning-service/`](provisioning-service/) | Gateway lifecycle and account provisioning |
 | [`scripts/`](scripts/), [`tests/`](tests/) | Operations, build tooling, and cross-package tests |

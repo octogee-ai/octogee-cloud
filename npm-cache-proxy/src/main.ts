@@ -5,8 +5,9 @@ import { logger } from "@octogee/core/http/logging";
 import {
   NPM_CACHE_CAPABILITY_AUDIENCE,
   type NpmCacheCapabilityAuthorization,
-} from "./lib/npm-cache-capabilities.js";
-import { createNpmCacheProxyApp } from "./npm-cache-proxy-app.js";
+} from "@octogee/shared/types/fleet-broker";
+
+import { createNpmCacheProxyApp } from "./app.js";
 
 const PORT = Number(process.env.PORT ?? "3005");
 const NAMESPACE = process.env.K8S_NAMESPACE ?? "octogee";

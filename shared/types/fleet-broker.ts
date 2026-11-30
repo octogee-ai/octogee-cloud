@@ -150,6 +150,21 @@ export interface FleetBrokerNpmRegistryCredentials {
   expiresAt: string;
 }
 
+export const NPM_CACHE_CAPABILITY_AUDIENCE = "octogee-npm-cache-proxy";
+
+export interface NpmCacheCapabilitySubject {
+  gatewayId: string;
+  uid: string;
+  slug: string;
+  podUid: string;
+}
+
+export interface NpmCacheCapabilityAuthorization extends NpmCacheCapabilitySubject {
+  audience: typeof NPM_CACHE_CAPABILITY_AUDIENCE;
+  expiresAt: string;
+  maxRequests: number;
+}
+
 export interface FleetBrokerUserRuntimeReset {
   status: "pending";
   uid: string;
