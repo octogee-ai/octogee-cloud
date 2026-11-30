@@ -1,3 +1,4 @@
+import type { RuntimeModelPolicy, RuntimeModelPoliciesReader } from "../lib/product-model-access.js";
 import { claimEphemeralWriter, sameEphemeralWriter } from "@octogee/core/isolated-gateway-lifecycle";
 import { collectChannelBindings, CorruptStoredFieldError, defaultAgentMattermostSecret, loadSnapshot, snapshotDefaultAgentFields, storedRuntimeReset, storedTimeZone } from "@octogee/core/broker-user-snapshot";
 export { collectChannelBindings, CorruptStoredFieldError, projectCheckoutScopeForGatewayRoot, snapshotBaseFields, snapshotGreetingPosted, storedTimeZone } from "@octogee/core/broker-user-snapshot";
@@ -288,6 +289,7 @@ interface FleetBrokerRouteDeps {
   verifyOwnerWorkspaceTurn?: OwnerWorkspaceTurnVerifier;
   webResearch?: Pick<ReturnType<typeof createWebResearchService>, "search" | "extract">;
   modelBrokerRails?: ModelBrokerRailRegistry;
+  readRuntimePolicies?: RuntimeModelPoliciesReader;
   onBudgetInterruption?: FundedBudgetInterruptionHandler;
   npmCacheCapabilities?: NpmCacheCapabilityStore;
   npmCacheRegistryUrl?: string;
@@ -1637,6 +1639,7 @@ type ResolvedFleetBrokerRouteDeps = {
   records: BrokerRecords;
   store: PlatformStateStore;
   resolveHouseModel: HouseModelResolver;
+  readRuntimePolicies?: RuntimeModelPoliciesReader;
   resolveUserAgentDefault: UserAgentDefaultResolver;
   provisionMattermost: NonNullable<FleetBrokerRouteDeps["provisionMattermost"]>;
   markProvisioningComplete: NonNullable<FleetBrokerRouteDeps["markProvisioningComplete"]>;
@@ -1722,6 +1725,7 @@ function resolveFleetBrokerRouteDeps(
   return {
     records,
     store: opts.store,
+    readRuntimePolicies: opts.readRuntimePolicies,
     resolveHouseModel: createCachedHouseModelResolver({
       platformConfig: opts.store.config.platform,
       onError: (err) => logger.error("fleet-broker house model dial resolution failed", { err }),
@@ -1905,7 +1909,10 @@ function installSnapshotRoutes(
       userAgentDefault: await deps.resolveUserAgentDefault(),
     };
     const gatewayData = (await store.gateways.roots.get(bound.gatewayId)) ?? undefined;
-    const accounts = await records.userDocuments.accounts(userRecords.filter((userRecord) => userRecord.slug).map((userRecord) => userRecord.uid));
+    const uids = userRecords.filter((userRecord) => userRecord.slug).map((userRecord) => userRecord.uid);
+    const policies = await hostedRuntimePolicies(deps.readRuntimePolicies, uids, bound.gatewayId, res);
+    if (policies === null) return;
+    const accounts = await records.userDocuments.accounts(uids);
     const users: FleetBrokerUserSnapshot[] = [];
     for (const userRecord of userRecords) {
       if (!userRecord.slug) continue;
@@ -1922,7 +1929,7 @@ function installSnapshotRoutes(
         modelDials,
         gatewayData,
       });
-      if (snapshot) users.push(snapshot);
+      if (snapshot) users.push({ ...snapshot, ...policies?.get(userRecord.uid) });
     }
     res.json({ users });
   });
@@ -1980,6 +1987,8 @@ function installSnapshotRoutes(
       res.status(404).json({ error: "not_found" });
       return;
     }
+    const policies = await hostedRuntimePolicies(deps.readRuntimePolicies, [uid], bound.gatewayId, res);
+    if (policies === null) return;
     const snapshot = await loadSnapshot(
       deps,
       userRecord,
@@ -1997,7 +2006,7 @@ function installSnapshotRoutes(
       res.status(404).json({ error: "not_found" });
       return;
     }
-    res.json({ user: { ...snapshot, ...(await snapshotProvisioning(uid, bound, gatewayData, deps)) } });
+    res.json({ user: { ...snapshot, ...policies?.get(uid), ...(await snapshotProvisioning(uid, bound, gatewayData, deps)) } });
   });
 
   router.post("/reconcile-project-coach-membership", async (req, res) => {
@@ -4449,6 +4458,26 @@ function installAgentRoutes(router: Router, deps: ResolvedFleetBrokerRouteDeps):
       res.json({ updated });
     });
   });
+}
+
+async function hostedRuntimePolicies(
+  reader: RuntimeModelPoliciesReader | undefined,
+  uids: readonly string[],
+  gatewayId: string,
+  res: Response,
+): Promise<ReadonlyMap<string, RuntimeModelPolicy> | undefined | null> {
+  if (!reader) return undefined;
+  try {
+    const policies = await reader(uids);
+    if (!uids.every((uid) => policies.has(uid))) throw new Error("Runtime policy missing for an assigned user");
+    return policies;
+  } catch (error) {
+    logger.warn("Hosted gateway runtime model policy unavailable", {
+      gatewayId, owners: uids.length, error: error instanceof Error ? error.message : String(error),
+    });
+    res.status(503).json({ error: "runtime_model_policy_unavailable" });
+    return null;
+  }
 }
 
 export function createFleetBrokerRoutes(opts: FleetBrokerRouteOptions): Router {

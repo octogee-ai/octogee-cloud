@@ -655,7 +655,8 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   const voiceRelayConfig = opts.voiceRelayConfig === undefined ? parseVoiceRelayConfig() : opts.voiceRelayConfig;
   const voiceOpenAiApiKey = opts.voiceOpenAiApiKey === undefined ? process.env.VOICE_OPENAI_API_KEY?.trim() || null : opts.voiceOpenAiApiKey;
   const voiceRelayLog = (message: string, fields?: Record<string, unknown>) => logger.warn(message, fields ?? {});
-  const readProductModelAccess = productModelAccessFromEnvironment(process.env);
+  const productModelAccess = productModelAccessFromEnvironment(process.env);
+  const readProductModelAccess = productModelAccess?.readModelAccess;
   const clusterRoutes = clusterRouteOverrides(
     featurePolicy,
     voiceOpenAiApiKey ? createOpenAiVoiceCatalog(voiceOpenAiApiKey) : createVoiceCatalog(voiceRelayConfig, { log: voiceRelayLog }),
@@ -721,6 +722,7 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   app.use("/internal/fleet", createFleetBrokerRoutes({
     store: platformStateStore,
     records: brokerRecords,
+    readRuntimePolicies: productModelAccess?.readRuntimePolicies,
     modelBrokerRails,
     onBudgetInterruption: product?.onBudgetInterruption ?? productEventEmitter?.onBudgetInterruption,
     onUserProvisioned: product?.onUserProvisioned ?? productEventEmitter?.onUserProvisioned,
