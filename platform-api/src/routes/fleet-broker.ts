@@ -2069,6 +2069,7 @@ interface IsolatedRuntimeStateScope {
   generation: number;
   slug: string;
   uid: string;
+  sourceMigration?: true;
 }
 
 async function readIsolatedRuntimeStateScope(
@@ -2168,9 +2169,11 @@ async function requireAgentAnchorScope(store: PlatformStateStore, req: Request, 
     if (!migrationAnchorRequest(req)) return requireNonMigratingIsolatedAgentAnchorScope(store, req, res, { bound, gateway, slug: request.slug }, now);
     if (!req.path.endsWith("/read")) { res.status(403).json(FORBIDDEN); return null; }
     if (await migrationSourceGatewayId(store, req) === bound.gatewayId) {
-      return gateway?.allocation != null
-        ? requireConfiguredIsolatedRuntimeState(store, req, res)
-        : requireAssignedIsolatedMigrationAnchors(store, req, res, { bound, slug: request.slug }, now);
+      if (gateway?.allocation != null) {
+        const allocated = await requireConfiguredIsolatedRuntimeState(store, req, res);
+        return allocated ? { ...allocated, sourceMigration: true } : null;
+      }
+      return requireAssignedIsolatedMigrationAnchors(store, req, res, { bound, slug: request.slug }, now);
     }
     return requireMigratingAgentAnchorScope(store, req, res, bound, request.slug);
   }
@@ -2353,6 +2356,15 @@ function reportedAgentAnchors(slug: string, body: unknown): AgentAnchorReport | 
 function recordedAgentAnchor(scope: ConfiguredAgentAnchorScope, record: AgentStoreRecord): FleetBrokerAgentAnchor | null {
   if (record.kind !== "agent" || !ownsConfiguredAnchor(scope, record)) return null;
   return agentAnchorFor(scope.slug, record);
+}
+
+function recordedIsolatedSourceMigrationAnchor(slug: string, record: AgentStoreRecord): FleetBrokerAgentAnchor | null {
+  if (record.kind !== "agent") return null;
+  const id = agentStoreKey(record);
+  if (id === UNMATCHED_ROUTE_AGENT_ID || !agentAnchorBelongsTo(slug, id)) return null;
+  const anchor = agentAnchorFor(slug, record);
+  if (!anchor || anchor.agentId !== id) throw new AgentAnchorConflictError(id);
+  return anchor;
 }
 
 class AgentAnchorConflictError extends Error {
@@ -2569,6 +2581,41 @@ async function readScopedAgentAnchorRecords(
   return store.users.agentStores.list(scope.uid);
 }
 
+function buildAgentAnchorReadResponse(
+  scope: AgentAnchorScope,
+  records: readonly AgentStoreRecord[],
+): FleetBrokerAgentAnchors {
+  if ("assignmentEpoch" in scope) {
+    const anchors = records.map((record) => recordedSharedAgentAnchor(scope, record))
+      .filter((anchor): anchor is FleetBrokerAgentAnchor => anchor !== null)
+      .sort((left, right) => left.agentId.localeCompare(right.agentId));
+    return {
+      anchors,
+      assignment: { uid: scope.uid, epoch: scope.assignmentEpoch, state: scope.assignmentState },
+      ...(scope.migration ? { migration: scope.migration } : {}),
+      ...(scope.sharedToShared ? { sharedToShared: true } : {}),
+      builderToShared: scope.builderToShared,
+    };
+  }
+  if (scope.sourceMigration) {
+    const anchors = records
+      .map((record) => recordedIsolatedSourceMigrationAnchor(scope.slug, record))
+      .filter((anchor): anchor is FleetBrokerAgentAnchor => anchor !== null)
+      .sort((left, right) => left.agentId.localeCompare(right.agentId));
+    return { anchors };
+  }
+  const anchors = records
+    .map((record) => recordedAgentAnchor(scope, record))
+    .filter((anchor): anchor is FleetBrokerAgentAnchor => anchor !== null)
+    .sort((left, right) => left.agentId.localeCompare(right.agentId));
+  const stateRecord = records.find((record) => record.kind === GATEWAY_STATE_KIND);
+  const state = stateRecord ? recordedGatewayStateAnchor(scope, stateRecord) : null;
+  const auxiliary = records.map(record => recordedAuxiliaryAnchor(scope, record))
+    .filter((anchor): anchor is FleetBrokerAuxiliaryAnchor => anchor !== null)
+    .sort((left, right) => AUXILIARY_FAMILIES.indexOf(left.family) - AUXILIARY_FAMILIES.indexOf(right.family));
+  return { anchors, ...(state ? { state } : {}), ...(auxiliary.length ? { auxiliary } : {}) };
+}
+
 function installAgentAnchorRoutes(router: Router, deps: ResolvedFleetBrokerRouteDeps): void {
   const { store } = deps;
 
@@ -2605,46 +2652,12 @@ function installAgentAnchorRoutes(router: Router, deps: ResolvedFleetBrokerRoute
     await runBrokered(res, async () => {
       const records = await readScopedAgentAnchorRecords(store, scope, deps.now);
       if (!records) { res.status(403).json(FORBIDDEN); return; }
-      if ("assignmentEpoch" in scope) {
-        try {
-          const anchors = records.map((record) => recordedSharedAgentAnchor(scope, record))
-            .filter((anchor): anchor is FleetBrokerAgentAnchor => anchor !== null)
-            .sort((left, right) => left.agentId.localeCompare(right.agentId));
-          res.json({
-            anchors,
-            assignment: { uid: scope.uid, epoch: scope.assignmentEpoch, state: scope.assignmentState },
-            ...(scope.migration ? { migration: scope.migration } : {}),
-            ...(scope.sharedToShared ? { sharedToShared: true } : {}),
-            builderToShared: scope.builderToShared,
-          } satisfies FleetBrokerAgentAnchors);
-        } catch (error) {
-          if (!(error instanceof AgentAnchorConflictError)) throw error;
-          res.status(409).json({ error: "agent_anchor_conflict", agentId: error.agentId });
-        }
-        return;
-      }
-      const anchors = records
-        .map((record) => recordedAgentAnchor(scope, record))
-        .filter((anchor): anchor is FleetBrokerAgentAnchor => anchor !== null)
-        .sort((left, right) => left.agentId.localeCompare(right.agentId));
-      if ("ownerAssignmentEpoch" in scope && scope.sourceMigration) {
-        res.json({ anchors } satisfies FleetBrokerAgentAnchors);
-        return;
-      }
-      const stateRecord = records.find((record) => record.kind === GATEWAY_STATE_KIND);
-      const state = stateRecord ? recordedGatewayStateAnchor(scope, stateRecord) : null;
-      let auxiliary: FleetBrokerAuxiliaryAnchor[];
       try {
-        auxiliary = records.map(record => recordedAuxiliaryAnchor(scope, record))
-          .filter((anchor): anchor is FleetBrokerAuxiliaryAnchor => anchor !== null)
-          .sort((left, right) => AUXILIARY_FAMILIES.indexOf(left.family) - AUXILIARY_FAMILIES.indexOf(right.family));
+        res.json(buildAgentAnchorReadResponse(scope, records));
       } catch (error) {
         if (!(error instanceof AgentAnchorConflictError)) throw error;
         res.status(409).json({ error: "agent_anchor_conflict", agentId: error.agentId });
-        return;
       }
-      const response: FleetBrokerAgentAnchors = { anchors, ...(state ? { state } : {}), ...(auxiliary.length ? { auxiliary } : {}) };
-      res.json(response);
     });
   });
 }

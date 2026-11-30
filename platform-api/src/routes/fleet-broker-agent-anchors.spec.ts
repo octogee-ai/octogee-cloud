@@ -236,4 +236,19 @@ describe("an isolated source's anchor read at pre-sync, before quiesce", () => {
     expect(response.body.anchors).toEqual([ANCHOR, ARCHIVED]);
     await report(outbound).expect(403);
   });
+
+  it.each([true, false])("includes an archived project agent whose anchor still carries prior shared-gateway custody (allocated=%s)", async (allocated) => {
+    const { read, store } = await fixture({ ...preSync, allocated });
+    await store.users.agentStores.put(UID, {
+      kind: "agent",
+      ...ARCHIVED,
+      gatewayId: "shared-prior",
+      generation: null,
+      assignmentEpoch: 0,
+      recordedAt: NOW - 500,
+    });
+    const response = await read(outbound);
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(response.body.anchors).toEqual([ANCHOR, ARCHIVED]);
+  });
 });
