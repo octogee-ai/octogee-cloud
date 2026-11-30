@@ -2310,7 +2310,7 @@ async function carryEpochCustody(
       { leaseId: lease.leaseId, generation: lease.generation, status: [lease.status] });
   }
   for (const { revision: _revision, ...store } of await tx.users.agentStores.list(uid)) {
-    if (store.gatewayId === gatewayId && store.generation === null && store.assignmentEpoch === epoch) {
+    if (store.gatewayId === gatewayId && store.assignmentEpoch === epoch) {
       await tx.users.agentStores.put(uid, { ...store, assignmentEpoch: next });
     }
   }

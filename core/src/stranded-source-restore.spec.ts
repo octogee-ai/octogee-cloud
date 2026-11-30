@@ -671,6 +671,10 @@ describe("a source restored on a shared gateway that is draining", () => {
       agentId: `octogee-${SLUG}-coach`, storeId: "11111111-1111-4111-8111-111111111111", schema: "ada_coach",
       gatewayId: SOURCE, assignmentEpoch: 3, recordedAt: 1_100,
     });
+    records.set(`${STORES}/octogee-${SLUG}-moved`, {
+      agentId: `octogee-${SLUG}-moved`, storeId: "33333333-3333-4333-8333-333333333333", schema: "ada_moved",
+      gatewayId: SOURCE, generation: 7, assignmentEpoch: 3, recordedAt: 1_150,
+    });
     records.set(`${STORES}/octogee-${SLUG}-old`, {
       agentId: `octogee-${SLUG}-old`, storeId: "22222222-2222-4222-8222-222222222222", schema: "ada_old",
       gatewayId: SOURCE, assignmentEpoch: 2, recordedAt: 900,
@@ -709,6 +713,7 @@ describe("a source restored on a shared gateway that is draining", () => {
       scheduleCheckpoint: { gatewayId: SOURCE, assignmentEpoch: 4, observedAt: 1_200 },
     });
     expect(records.get(`${STORES}/octogee-${SLUG}-coach`)).toMatchObject({ gatewayId: SOURCE, assignmentEpoch: 4, recordedAt: 1_100 });
+    expect(records.get(`${STORES}/octogee-${SLUG}-moved`)).toMatchObject({ gatewayId: SOURCE, generation: 7, assignmentEpoch: 4 });
     expect(records.get(`${STORES}/octogee-${SLUG}-old`)).toMatchObject({ gatewayId: SOURCE, assignmentEpoch: 2 });
   });
 
