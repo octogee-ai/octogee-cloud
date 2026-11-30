@@ -178,6 +178,7 @@ describe("mountClusterRoutes", () => {
       "/api/connect",
       "/api/builder",
       "/api/voice",
+      "/api/project-home",
       "/internal/workspace",
     ]);
   });

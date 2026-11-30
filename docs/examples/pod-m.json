@@ -1,0 +1,9 @@
+{
+  "isolation": "isolated",
+  "sizingTier": "m",
+  "computer": {
+    "runtime": "cluster",
+    "homeSizeGiB": 50
+  },
+  "fallbackStorageGb": 500
+}

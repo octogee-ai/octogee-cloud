@@ -27,8 +27,10 @@ import {
 import { deleteProjectRepo as defaultDeleteProjectRepo } from "../../projects/provisioning.js";
 import {
   deleteProjectPlatformState as defaultDeleteProjectPlatformState,
+  prepareProjectPlatformRemoval,
   projectRepoProvider,
 } from "../../../lib/project-platform-state.js";
+import { removeManagedProjectAccess } from "../../../lib/project-member-access.js";
 import { gitHost as defaultGitHost } from "../../../lib/git-host.js";
 import {
   mmApi as defaultMmApi,
@@ -388,7 +390,13 @@ function mountProjectCrudAndMemberRoutes(router: Router, store: PlatformStateRep
   }));
 
   router.delete("/workspaces/:slug/projects/:pid/members/:uid", asyncRoute(async (req, res) => {
-    await store.workspaces.projectMembers.delete(param(req, "slug"), param(req, "pid"), param(req, "uid"));
+    const wid = param(req, "slug");
+    const pid = param(req, "pid");
+    const uid = param(req, "uid");
+    const project = await store.workspaces.projects.get(wid, pid);
+    if (!project || await removeManagedProjectAccess({ wid, pid, uid: project.ownerUid, project }, uid, store) === "untracked") {
+      await store.workspaces.projectMembers.delete(wid, pid, uid);
+    }
     res.status(204).end();
   }));
 
@@ -512,6 +520,7 @@ function mountProjectLifecycleRoutes(router: Router, deps: PlatformStateApiDeps)
     const deleteRepo = deps.deleteProjectRepo ?? defaultDeleteProjectRepo;
     const deletePlatformState = deps.deleteProjectPlatformState ?? defaultDeleteProjectPlatformState;
 
+    await prepareProjectPlatformRemoval(workspaceSlug, projectSlug, store);
     await retireAgent(project.ownerUid, workspaceSlug, projectSlug);
 
     const channels = await store.workspaces.channels.list({ workspaceSlug, projectSlug });

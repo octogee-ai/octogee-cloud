@@ -15,7 +15,7 @@ const MODEL_REF = /^platform-([a-z]+)\/([a-z0-9][a-z0-9._:/-]*)$/;
 const USAGE = `Usage: kind-agent-round-trip.mjs --state=DIR [--fleet=PATH] [--gateway=ID] [--user=NAME]
   [--model=platform-<provider>/<model>] [--reply-timeout=SECONDS]`;
 
-export function parseArgs(argv) {
+export function parseArgs(argv, { allowTeammate = false } = {}) {
   const options = { fleet: "octogee-fleet", gateway: "shared-a", user: "lin", model: null, replyTimeoutMs: 300_000 };
   for (const arg of argv) {
     const [flag, value] = arg.split(/=(.*)/s, 2);
@@ -26,11 +26,15 @@ export function parseArgs(argv) {
     else if (flag === "--user") options.user = value;
     else if (flag === "--model") options.model = value;
     else if (flag === "--reply-timeout") options.replyTimeoutMs = Number(value) * 1000;
+    else if (allowTeammate && flag === "--teammate") options.teammate = value;
     else throw new Error(`Unknown option ${flag}\n${USAGE}`);
   }
   if (!options.state) throw new Error(`--state is required\n${USAGE}`);
   if (!NAME.test(options.gateway)) throw new Error(`Invalid gateway id: ${options.gateway}`);
   if (!NAME.test(options.user)) throw new Error(`Invalid user name: ${options.user}`);
+  if (options.teammate !== undefined && (!NAME.test(options.teammate) || options.teammate === options.user)) {
+    throw new Error("--teammate needs a valid user name different from --user");
+  }
   if (options.model !== null && !MODEL_REF.test(options.model)) {
     throw new Error(`--model needs a platform model ref such as platform-openrouter/meta/muse-ember: ${options.model}`);
   }
@@ -145,10 +149,13 @@ export async function placeOnSharedGateway(deps, options) {
   return waitForUserMount(deps, options, options.gateway);
 }
 
-export async function coachRoundTrip(deps, options, ledger) {
+export async function coachRoundTrip(deps, options, ledger, existingChat) {
   const { log, clock } = deps;
-  const issued = deps.fleet(["user", "issue-passwords", options.user, "--apply"]).response;
-  const chat = await deps.signIn(issued.chat.username, issued.chat.password);
+  let chat = existingChat;
+  if (!chat) {
+    const issued = deps.fleet(["user", "issue-passwords", options.user, "--apply"]).response;
+    chat = await deps.signIn(issued.chat.username, issued.chat.password);
+  }
   const bot = await chat.get(`/api/v4/users/username/${options.user}-coach`);
   const teams = await chat.get("/api/v4/users/me/teams");
   const channels = await Promise.all(teams.map(team =>
@@ -240,25 +247,34 @@ async function mattermostSession(origin, username, password) {
       headers: { authorization: `Bearer ${token}`, ...(body ? { "content-type": "application/json" } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
-    if (!response.ok) throw new Error(`Mattermost ${method} ${path.split("?")[0]} returned HTTP ${response.status}`);
+    if (!response.ok) {
+      throw Object.assign(new Error(`Mattermost ${method} ${path.split("?")[0]} returned HTTP ${response.status}`), {
+        status: response.status,
+      });
+    }
     return response.json();
   };
   return { token, get: path => call("GET", path), post: (path, body) => call("POST", path, body) };
 }
 
-function platformApiSession(origin, token) {
-  return {
-    post: async (path, body) => {
-      const response = await fetch(`${origin}${path}`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-        body: JSON.stringify(body),
+function jsonSession(origin, authorization, service, includeErrorBody = false) {
+  const call = async (method, path, body) => {
+    const response = await fetch(`${origin}${path}`, {
+      method,
+      headers: { authorization, ...(body ? { "content-type": "application/json" } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+      redirect: "error",
+    });
+    const text = await response.text();
+    if (!response.ok) {
+      const detail = includeErrorBody ? `: ${text.slice(0, 300)}` : "";
+      throw Object.assign(new Error(`${service} ${method} ${path} returned HTTP ${response.status}${detail}`), {
+        status: response.status,
       });
-      const text = await response.text();
-      if (!response.ok) throw new Error(`Platform API POST ${path} returned HTTP ${response.status}: ${text.slice(0, 300)}`);
-      return text ? JSON.parse(text) : null;
-    },
+    }
+    return text ? JSON.parse(text) : null;
   };
+  return { get: path => call("GET", path), post: (path, body) => call("POST", path, body), delete: path => call("DELETE", path) };
 }
 
 export function kubectlArgs(state) {
@@ -299,7 +315,15 @@ export async function kindDependencies(options) {
       platformApi: async token => {
         const api = await portForward(kubectl, "octogee-api", 3001);
         forwards.push(api);
-        return platformApiSession(api.origin, token);
+        return jsonSession(api.origin, `Bearer ${token}`, "Platform API", true);
+      },
+      gitApi: async credentials => {
+        command("kubectl", [...kubectl, "exec", "deployment/octogee-gitea", "-c", "gitea", "--",
+          "gitea", "admin", "user", "must-change-password", "--unset", credentials.username]);
+        const git = await portForward(kubectl, "octogee-gitea-http", 3000);
+        forwards.push(git);
+        const basic = Buffer.from(`${credentials.username}:${credentials.password}`).toString("base64");
+        return jsonSession(git.origin, `Basic ${basic}`, "Gitea");
       },
     };
   } catch (error) {

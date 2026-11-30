@@ -5,6 +5,7 @@ import { Registry, collectDefaultMetrics, Counter, Histogram } from "prom-client
 import { createCorsMiddleware } from "@octogee/core/http/cors";
 import { requestLogger, logger, setLogService } from "@octogee/core/http/logging";
 import { mattermostChannelHostFromEnv } from "@octogee/core/channel-host";
+import { createProjectHomeUiRoutes } from "./routes/project-home-ui.js";
 import { createMattermostCommandRoutes } from "./routes/mattermost-commands.js";
 
 import { errorHandler } from "@octogee/core/http/errors";
@@ -621,6 +622,9 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   }));
 
   installBodyParsers(app);
+  if (process.env.PROJECT_HOME_ENABLED === "true") {
+    app.use("/project-home", createProjectHomeUiRoutes());
+  }
   mountDiagnosticRoutes(app, metricsRegistry, tenantBindingHealth);
   app.use("/api/features", createFeatureRoutes({ featurePolicy }));
   mountRouteTable(app, product?.routesBeforeTenantBinding?.(productRouteDeps) ?? []);

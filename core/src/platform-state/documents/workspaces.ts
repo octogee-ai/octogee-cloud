@@ -149,6 +149,8 @@ export function workspaceProjectFromData(workspaceSlug: string, projectSlug: str
   return {
     workspaceSlug,
     projectSlug,
+    ...(data.name !== undefined ? { name: fields.nullableString("name") } : {}),
+    ...(data.tagline !== undefined ? { tagline: fields.nullableString("tagline") } : {}),
     ownerUid: fields.string("ownerUid"),
     ownerActive: fields.nullableBoolean("ownerActive"),
     giteaRepoName: fields.nullableString("giteaRepoName"),

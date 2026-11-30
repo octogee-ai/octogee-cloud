@@ -436,6 +436,8 @@ async function reserveProvisioningProject(plan: ProjectCreatePlan): Promise<Proj
     await projects.put({
       workspaceSlug: plan.workspaceId,
       projectSlug: plan.slug,
+      name: plan.trimmedName,
+      tagline: plan.trimmedTagline,
       ownerUid: plan.uid,
       ownerActive: true,
       giteaRepoName: plan.giteaRepoName,

@@ -293,16 +293,35 @@ it('releases the delivery lease and records the error when its delivery intent c
 });
 it('refuses a kickoff whose project the presentation hook cannot read, leaving it pending', async () => {
   installProjectPresentation(NO_PROJECT_PRESENTATION);
+  delete h.docs.get(projectPath).name;
   h.docs.get(projectPath).agent.kickoff = { status: 'pending' };
   await expect(deliverProjectAgentOnboarding('u', 'alice', 'golf')).rejects.toThrow('Project kickoff needs the project name');
   expect(h.mm.mock.calls.some(c => c[0] === '/posts')).toBe(false);
   expect(h.docs.get(projectPath).agent).toMatchObject({ kickoff: { status: 'pending' }, lastError: 'Project kickoff needs the project name' });
   expect(h.docs.get(`${projectPath}/agentState/kickoffDelivery`)).not.toHaveProperty('postAttempted');
 });
-it('starts UI-created projects with their own agent in project general', async () => {
+it('uses the stored project name and idea without a product presentation adapter', async () => {
+  installProjectPresentation(NO_PROJECT_PRESENTATION);
+  h.docs.get(projectPath).agent.kickoff = { status: 'pending' };
+
+  await deliverProjectAgentOnboarding('u', 'alice', 'golf');
+
+  expect(h.mm).toHaveBeenCalledWith('/posts', 'POST', expect.objectContaining({
+    channel_id: 'general',
+    message: expect.stringMatching(/Fairway Partners[\s\S]*A shared golf dashboard/),
+  }), 'coach-token');
+});
+it('prefers current product presentation when delivering kickoff in project general', async () => {
+  installProjectPresentation({
+    ...NO_PROJECT_PRESENTATION,
+    readProject: async () => ({ name: 'New project name', tagline: 'The latest project idea' }),
+  });
   h.docs.get(projectPath).agent.kickoff = { status: 'pending' };
   await deliverProjectAgentOnboarding('u', 'alice', 'golf');
-  expect(h.mm).toHaveBeenCalledWith('/posts', 'POST', expect.objectContaining({ channel_id: 'general', message: expect.stringContaining('A shared golf dashboard') }), 'coach-token');
+  expect(h.mm).toHaveBeenCalledWith('/posts', 'POST', expect.objectContaining({
+    channel_id: 'general',
+    message: expect.stringMatching(/New project name[\s\S]*The latest project idea/),
+  }), 'coach-token');
 });
 it('refuses corrections after delivery or while a delivery owns the lease', async () => {
   await queueProjectHandoff('u', 'alice', 'golf', handoff);

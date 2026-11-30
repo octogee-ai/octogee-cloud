@@ -352,6 +352,15 @@ async function isolatedGatewaysFor(uid: string): Promise<GatewayControlListEntry
     a.workspaceSlug.localeCompare(b.workspaceSlug));
 }
 
+export async function currentOwnerGatewayFor(uid: string, workspaceSlug: string): Promise<GatewayControlListEntry | null> {
+  const owner = await platformStateStore.users.records.get(uid);
+  const gatewayId = owner?.gateway?.gatewayId;
+  if (!gatewayId || !userAssignedTo(owner, gatewayId, workspaceSlug)) return null;
+  const root = await platformStateStore.gateways.roots.get(gatewayId);
+  const result = root ? await isolatedGatewayEntry(uid, { root, workspaceSlug }) : null;
+  return result?.entry.isCurrentAssignment && result.entry.via === "owner" ? result.entry : null;
+}
+
 function registerGatewayListRoute(router: Router): void {
   router.get("/gateways/me", async (req: Request, res: Response, next: NextFunction) => {
     try {

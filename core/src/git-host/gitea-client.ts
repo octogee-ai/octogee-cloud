@@ -48,6 +48,7 @@ type GiteaFetchOptions = {
   body: unknown | undefined;
   allow404: boolean;
   sudo?: string;
+  signal?: AbortSignal;
 };
 
 async function giteaFetch({
@@ -58,6 +59,7 @@ async function giteaFetch({
   body,
   allow404,
   sudo,
+  signal,
 }: GiteaFetchOptions): Promise<unknown | null> {
   // Defense at the impersonation sink: the Sudo header carries a privileged identity,
   // so reject anything that isn't a clean Gitea username (no CRLF/space → no header
@@ -73,6 +75,7 @@ async function giteaFetch({
   const url = giteaEndpoint(`repos/${segments.join("/")}`, query);
   const resp = await fetch(url, {
     method,
+    signal,
     redirect: "error",
     headers: {
       Authorization: `token ${token}`,
@@ -96,8 +99,8 @@ async function giteaFetch({
   return resp.json();
 }
 
-export async function giteaApi(org: string, path: string, method = "GET", body?: unknown): Promise<unknown> {
-  return giteaFetch({ token: getToken(), org, path, method, body, allow404: false }) as Promise<unknown>;
+export async function giteaApi(org: string, path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<unknown> {
+  return giteaFetch({ token: getToken(), org, path, method, body, allow404: false, signal }) as Promise<unknown>;
 }
 
 export async function giteaApiAs(token: string, org: string, path: string, method = "GET", body?: unknown): Promise<unknown> {

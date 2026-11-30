@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Project home · Octogee Cloud</title>
+  <link rel="stylesheet" href="./project-home.css">
+  <script src="./project-home.js" type="module"></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <span class="brand"><span class="brand-mark" aria-hidden="true">O</span> Octogee Cloud</span>
+      <button id="sign-out" class="secondary" type="button" hidden>Sign out</button>
+    </div>
+  </header>
+  <main class="frame">
+    <h1 id="title" tabindex="-1">Project home</h1>
+    <p class="intro">Open your projects, check their readiness, and bring teammates in.</p>
+    <p class="notice" id="notice" role="status"></p>
+    <p class="error" id="error" role="alert"></p>
+
+    <section class="panel login-panel" id="login-panel" aria-labelledby="login-heading">
+      <h2 id="login-heading">Sign in to your projects</h2>
+      <p>Use the account you use for Mattermost.</p>
+      <form id="login-form" method="post">
+        <label for="login">Username or email</label>
+        <input id="login" name="username" autocomplete="username" autocapitalize="none" maxlength="320" required>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
+        <div id="mfa-field" hidden>
+          <label for="mfa">Authenticator code</label>
+          <input id="mfa" name="mfa" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6">
+        </div>
+        <button type="submit" id="sign-in" disabled>Sign in</button>
+      </form>
+      <noscript><p role="alert">Enable JavaScript to use Project home.</p></noscript>
+    </section>
+
+    <div id="home" hidden>
+      <div class="workspace-toolbar">
+        <p id="workspace"></p>
+        <button id="refresh" class="secondary" type="button">Refresh projects</button>
+      </div>
+      <div class="workspace-grid">
+        <div class="sidebar">
+          <section class="panel" aria-labelledby="projects-heading">
+            <h2 id="projects-heading">Projects</h2>
+            <nav aria-label="Projects">
+              <ul id="projects" class="project-list"></ul>
+            </nav>
+            <p id="empty" hidden>No projects yet.</p>
+          </section>
+          <section class="panel" id="create-panel" aria-labelledby="create-heading" hidden>
+            <h2 id="create-heading">Create a project</h2>
+            <form id="create-form">
+              <label for="project-name">Name</label>
+              <input id="project-name" name="name" required>
+              <label for="project-slug">Project slug</label>
+              <input id="project-slug" name="slug" pattern="[a-z0-9]{1,16}" maxlength="16" autocomplete="off" autocapitalize="none" required aria-describedby="slug-help">
+              <small id="slug-help">1–16 lowercase letters or numbers.</small>
+              <button type="submit">Create project</button>
+            </form>
+          </section>
+        </div>
+        <section class="panel project-detail" id="detail" aria-labelledby="project-heading" hidden>
+          <p class="project-meta" id="project-meta"></p>
+          <h2 id="project-heading" tabindex="-1"></h2>
+          <p class="readiness" id="readiness" role="status"></p>
+          <div class="actions">
+            <a class="action" id="chat" aria-label="Open chat in a new tab" target="_blank" rel="noopener noreferrer" hidden>Open chat <span aria-hidden="true">↗</span></a>
+            <a class="action" id="git" aria-label="Open repository in a new tab" target="_blank" rel="noopener noreferrer" hidden>Open repository <span aria-hidden="true">↗</span></a>
+          </div>
+          <p id="service-status"></p>
+          <p id="agent-status"></p>
+          <section class="detail-section" id="member-panel" aria-labelledby="member-heading" hidden>
+            <h3 id="member-heading">Add a teammate</h3>
+            <form id="member-form">
+              <label for="member-slug">Teammate’s workspace slug</label>
+              <input id="member-slug" name="slug" autocomplete="off" autocapitalize="none" required>
+              <small>They need an existing Octogee Cloud account.</small>
+              <button type="submit">Add teammate</button>
+            </form>
+          </section>
+          <section class="detail-section" id="control-panel" aria-labelledby="control-heading" hidden>
+            <h3 id="control-heading">OpenClaw Control UI</h3>
+            <p>In Mattermost, enter <code>/ui</code> and follow the private link in the reply.</p>
+            <p id="control-wait" hidden>The isolated gateway dashboard is getting ready. Select Refresh projects to check again.</p>
+          </section>
+        </section>
+      </div>
+    </div>
+  </main>
+</body>
+</html>
