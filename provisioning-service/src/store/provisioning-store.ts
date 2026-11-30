@@ -360,7 +360,7 @@ export class ProvisioningStore {
       if (current && current.public_key === spec.publicKey && current.deletion_requested_at === null) {
         const keyVersion = await bumpVersion(uid);
         const touched = (await client.query<GitKeyRow>(
-          `UPDATE ${t("git_keys")} SET put_sequence = put_sequence + 1, last_put_at = now(), refusals = 0, retry_after = NULL, resource_version = $3
+          `UPDATE ${t("git_keys")} SET put_sequence = put_sequence + 1, last_put_at = clock_timestamp(), refusals = 0, retry_after = NULL, resource_version = $3
             WHERE uid = $1 AND holder = $2 RETURNING *`, [uid, holder, keyVersion.toString()])).rows[0];
         await this.makeKeyWorkDue(client, uid);
         return { outcome: "unchanged" as const, key: toGitKey(touched) };
@@ -375,7 +375,7 @@ export class ProvisioningStore {
       } else {
         written = (await client.query<GitKeyRow>(
           `UPDATE ${t("git_keys")} SET generation = generation + 1, resource_version = $3, public_key = $4, deletion_requested_at = NULL,
-              refusals = 0, retry_after = NULL, put_sequence = put_sequence + 1, last_put_at = now()
+              refusals = 0, retry_after = NULL, put_sequence = put_sequence + 1, last_put_at = clock_timestamp()
             WHERE uid = $1 AND holder = $2 RETURNING *`, [uid, holder, keyVersion.toString(), spec.publicKey])).rows[0];
       }
       await client.query(`UPDATE ${t("provisionings")} SET resource_version = $2 WHERE uid = $1`, [uid, userVersion.toString()]);

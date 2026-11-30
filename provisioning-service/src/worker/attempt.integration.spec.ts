@@ -228,6 +228,34 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     expect((await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-0", { token: TOKENS.writer, body: { putBefore: absentSince } })).body).toEqual({ remaining: 1 });
   });
 
+  it("keeps a row whose put waited on the write lock while the holders were listed", async () => {
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-0", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
+    await untilSettled(harness);
+    const { pool, table } = harness.service.db;
+    const lock = await pool.connect();
+    let put: Promise<unknown>;
+    let asOf: string;
+    try {
+      await lock.query("BEGIN");
+      await lock.query(`SELECT value FROM ${table("counter")} WHERE id = 1 FOR UPDATE`);
+      put = harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-0", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
+      await vi.waitFor(async () => {
+        const { rowCount } = await pool.query("SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()");
+        expect(rowCount).toBeGreaterThan(0);
+      });
+      asOf = (await harness.request("GET", "/v1/git-key-holders", { token: TOKENS.writer })).body.asOf;
+      await lock.query("COMMIT");
+    } finally {
+      lock.release();
+    }
+    await put;
+
+    await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-0", { token: TOKENS.writer, body: { putBefore: asOf } });
+
+    expect((await readKey("u1", "gateway-a/pod-0")).deletionRequestedAt).toBeNull();
+  });
+
   it("refuses a holder release whose putBefore is not a timestamp", async () => {
     const released = await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-0", { token: TOKENS.writer, body: { putBefore: "yesterday" } });
     expect(released.status).toBe(400);
