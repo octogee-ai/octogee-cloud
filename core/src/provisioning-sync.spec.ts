@@ -6,7 +6,7 @@ import { startFakeProvisioningService, type FakeProvisioningService } from "./fi
 import { operationAuditDocumentId } from "./operation-audit.js";
 import { MalformedRecordError } from "./platform-state/errors.js";
 import type { PlatformStateStore } from "./platform-state/store.js";
-import { createProvisioningServiceClient } from "./provisioning-service-client.js";
+import { createProvisioningServiceClient, type ProvisioningServiceClient } from "./provisioning-service-client.js";
 import { mirrorUserProvisioning } from "./provisioning-mirror.js";
 import { desiredUserProvisioningSpec } from "./provisioning-spec.js";
 import {
@@ -748,6 +748,40 @@ describe("removed users", () => {
     expect(deletesOf("u1")).toHaveLength(1);
     expect(puts().length).toBe(putsAfterDelete);
     expect(instance.observed("u1")).toBeUndefined();
+  });
+
+  it("keeps a newer provisioning the watch applied while its delete was in flight", async () => {
+    seedUser("u1", "lin");
+    const real = client();
+    let instance: ProvisioningSync | undefined;
+    let recreatedVersion: string | undefined;
+    const racing: ProvisioningServiceClient = {
+      ...real,
+      async deleteProvisioning(uid) {
+        const outcome = await real.deleteProvisioning(uid);
+        const recreated = await client().putProvisioning(uid, desiredUserProvisioningSpec(uid, ACCOUNTS.u1));
+        recreatedVersion = recreated.resource.resourceVersion;
+        await until(() => instance?.observed(uid)?.resourceVersion === recreatedVersion);
+        return outcome;
+      },
+    };
+    instance = started(createProvisioningSync({
+      store: store(),
+      client: racing,
+      documents: { account: async (uid) => ACCOUNTS[uid] },
+      projection: recordingProjection(),
+      proxyUrl: null,
+      log: logInto(),
+      watchTimeoutSeconds: 1,
+      retry: { baseDelayMs: 1, maxDelayMs: 2 },
+    }));
+    await instance.snapshotLoaded();
+    await until(() => instance?.observed("u1") !== undefined);
+
+    await deleteUser("u1");
+    await until(() => instance?.counters.deletes.deleted === 1);
+
+    expect(instance.observed("u1")?.resourceVersion).toBe(recreatedVersion);
   });
 
   it("retries the delete until the service confirms it", async () => {

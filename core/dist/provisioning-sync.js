@@ -83,6 +83,13 @@ async function refusalReason(store, resource, outcome) {
     const mismatch = user === null || chat === undefined ? null : await chatAccountMismatch(store, user, chat);
     return mismatch ?? `a chat account the platform holds differs from the provisioning service's chat user ${chat?.userId}`;
 }
+async function deleteKeepingNewer(cache, uid, remove) {
+    const deleted = cache.get(uid);
+    const outcome = await remove();
+    if (cache.get(uid) === deleted)
+        cache.delete(uid);
+    return outcome;
+}
 function createProvisioningDeleter({ deps, cache, counters, specs, now, retryDelayMs }) {
     async function currentUser(uid) {
         try {
@@ -101,8 +108,7 @@ function createProvisioningDeleter({ deps, cache, counters, specs, now, retryDel
                 specs.enqueue(uid);
             return;
         }
-        const outcome = await deps.client.deleteProvisioning(uid);
-        cache.delete(uid);
+        const outcome = await deleteKeepingNewer(cache, uid, () => deps.client.deleteProvisioning(uid));
         if (outcome === "unnameable") {
             counters.deletes.unnameable += 1;
             deps.log(`[provisioning] ⚠ the provisioning service cannot name ${uid}, so it holds no provisioning of it to delete`);
@@ -152,9 +158,7 @@ export async function markCloudTeardown(store, uid) {
     });
 }
 async function deleteBetweenSpecWrites(specs, cache, client, uid) {
-    const outcome = await specs.exclusive(uid, () => client.deleteProvisioning(uid));
-    cache.delete(uid);
-    return outcome;
+    return specs.exclusive(uid, () => deleteKeepingNewer(cache, uid, () => client.deleteProvisioning(uid)));
 }
 const MIRROR_NOTICES = {
     written: (uid) => `[provisioning] mirrored chat and git results of ${uid}`,

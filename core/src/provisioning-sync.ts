@@ -178,6 +178,17 @@ async function refusalReason(store: PlatformStateStore, resource: UserProvisioni
   return mismatch ?? `a chat account the platform holds differs from the provisioning service's chat user ${chat?.userId}`;
 }
 
+async function deleteKeepingNewer(
+  cache: Map<string, UserProvisioning>,
+  uid: string,
+  remove: () => Promise<DeleteProvisioningOutcome>,
+): Promise<DeleteProvisioningOutcome> {
+  const deleted = cache.get(uid);
+  const outcome = await remove();
+  if (cache.get(uid) === deleted) cache.delete(uid);
+  return outcome;
+}
+
 interface DeleterInput {
   readonly deps: ProvisioningSyncDeps;
   readonly cache: Map<string, UserProvisioning>;
@@ -204,8 +215,7 @@ function createProvisioningDeleter({ deps, cache, counters, specs, now, retryDel
       if (user.admitted && !userBeingErased(user)) specs.enqueue(uid);
       return;
     }
-    const outcome = await deps.client.deleteProvisioning(uid);
-    cache.delete(uid);
+    const outcome = await deleteKeepingNewer(cache, uid, () => deps.client.deleteProvisioning(uid));
     if (outcome === "unnameable") {
       counters.deletes.unnameable += 1;
       deps.log(`[provisioning] ⚠ the provisioning service cannot name ${uid}, so it holds no provisioning of it to delete`);
@@ -264,9 +274,7 @@ async function deleteBetweenSpecWrites(
   client: Pick<ProvisioningServiceClient, "deleteProvisioning">,
   uid: string,
 ): Promise<DeleteProvisioningOutcome> {
-  const outcome = await specs.exclusive(uid, () => client.deleteProvisioning(uid));
-  cache.delete(uid);
-  return outcome;
+  return specs.exclusive(uid, () => deleteKeepingNewer(cache, uid, () => client.deleteProvisioning(uid)));
 }
 
 const MIRROR_NOTICES: Partial<Record<ProvisioningMirrorOutcome, (uid: string) => string>> = {
