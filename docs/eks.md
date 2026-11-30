@@ -6,7 +6,9 @@ repository publishes: the images Build main pushes to GitHub's container
 registry, the Helm chart in `charts/octogee`, and the
 [octogee-fleet](https://github.com/octogee-ai/octogee-fleet) command line. One
 script, `scripts/ops/eks-install.sh`, creates the cloud resources and installs
-the chart. It follows [The full platform on GKE](gke.md) step for step.
+the chart. For an isolated medium gateway on On-Demand capacity, use the
+[default node groups](#configure-on-demand-capacity) and the
+[`pod-m` profile](#an-isolated-gateway).
 
 This install has run end to end on a new AWS account, as
 [a small install](#a-small-install) grown to five gateway nodes. That run
@@ -42,7 +44,7 @@ The account runs:
 
 - an EKS cluster with private nodes in a new VPC, with one NAT gateway, network
   policies enforced by the VPC CNI, and the EBS CSI driver;
-- a second managed node group, `gateways`, that runs gateways under gVisor.
+- a managed On-Demand node group, `gateways`, that runs gateways under gVisor.
   Its nodes are tainted so that only gateways land on them, and their pods
   cannot reach the instance metadata service;
 - RDS for PostgreSQL 16 on private subnets, encrypted, that takes connections
@@ -55,7 +57,8 @@ The account runs:
 
 The cluster's API endpoint is public and checks your AWS credentials, as eksctl
 sets it up by default; nothing else is exposed to the internet. You reach
-Mattermost, Gitea and the Admin API through `kubectl port-forward`, as on kind.
+Project home, Mattermost, Gitea, and the Admin API through loopback
+port-forwards.
 
 RDS for PostgreSQL 16 takes encrypted connections only (`rds.force_ssl` is on by
 default), but no client verifies the server's certificate: Mattermost and Gitea
@@ -93,15 +96,19 @@ state directory and in a Secret in the cluster.
   [Model provider keys](kind.md#model-provider-keys) says where to get each one
   and which models it gives agents.
 - Room for the nodes in your EC2 quota. The defaults need 16 vCPUs of
-  standard instances, and a new account may run only 5. `up` checks this
-  before it creates anything. See the quota, and ask for more:
+  On-Demand Standard instances to run the default four nodes. A new account
+  may have a quota of 5 vCPUs. `up` checks the regional quota before creating
+  resources. Set your region and check the quota:
 
   ```bash
-  aws service-quotas get-service-quota --service-code ec2 --quota-code L-1216C47A --query Quota.Value
+  export AWS_REGION=us-west-2
+  aws service-quotas get-service-quota --region "$AWS_REGION" \
+    --service-code ec2 --quota-code L-1216C47A --query Quota.Value
   ```
 
   ```bash
-  aws service-quotas request-service-quota-increase --service-code ec2 --quota-code L-1216C47A --desired-value 32
+  aws service-quotas request-service-quota-increase --region "$AWS_REGION" \
+    --service-code ec2 --quota-code L-1216C47A --desired-value 32
   ```
 
   Small increases are often approved within minutes; a new account can wait
@@ -110,7 +117,9 @@ state directory and in a Secret in the cluster.
 These are billable resources that run until you remove them. With the defaults
 below, the cluster runs four `m6i.xlarge` nodes: two for the platform and two
 for gateways. Add the `db.t4g.medium` database, the NAT gateway and the
-cluster's hourly fee, and check current list prices before you start.
+cluster's hourly fee, and check your region’s
+[EC2](https://aws.amazon.com/ec2/pricing/on-demand/) and
+[EKS](https://aws.amazon.com/eks/pricing/) prices before you start.
 
 ## Install
 
@@ -139,32 +148,28 @@ The script stores every provider key exported in its environment:
 `OPENROUTER_API_KEY`, `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. Unset any you
 do not mean to give the cluster before you run it.
 
-Pick the commit. The script installs the images Build main published for your
-checkout's commit, and the chart and the install steps come from the same
-checkout. Start from the latest release. Its commit always has images:
+The installer pulls the images published for your checkout’s commit and uses
+that checkout’s Helm chart. For the Control UI walkthrough, start with a
+published build that includes Project home.
+
+Cloud v0.3.0 predates Project home. For this walkthrough, select a published
+commit that includes `scripts/ops/project-home.mjs`. This checks the newest
+`main` commit whose kind smoke passed before switching and installing.
 
 ```bash
-git checkout "$(gh release view -R octogee-ai/octogee-cloud --json tagName --jq .tagName)"
+git fetch origin main
+sha=$(gh run list -R octogee-ai/octogee-cloud --workflow=kind-smoke.yml --event=workflow_run \
+  --status=success --limit=1 --json displayTitle --jq '.[0].displayTitle | ltrimstr("Kind smoke at ")')
+if [ -n "$sha" ] && git cat-file -e "$sha:docs/examples/pod-m.json" 2>/dev/null; then
+  git checkout "$sha" && scripts/ops/eks-install.sh up
+else
+  printf '%s\n' "Choose a published Cloud build that includes Project home before installing on EKS."
+fi
 ```
 
-A release's guides match that release. Once you have checked out a tag,
-follow `docs/eks.md` in your checkout, not the copy on `main`. v0.1.0 came
-before the source directories were renamed, so
-[its directories have their earlier names](legacy-names.md#source-directories-in-v010).
-
-To run newer code than the latest release, check out `main`'s newest commit
-whose kind smokes passed instead, as [the GKE guide](gke.md#install) describes:
-
-```bash
-git checkout "$(gh run list -R octogee-ai/octogee-cloud --workflow=kind-smoke.yml --event=workflow_run \
-  --status=success --limit=1 --json displayTitle --jq '.[0].displayTitle | ltrimstr("Kind smoke at ")')"
-```
-
-Then run the script:
-
-```bash
-scripts/ops/eks-install.sh up
-```
+If you are following a [tagged release](https://github.com/octogee-ai/octogee-cloud/releases/latest),
+use the guide and Fleet version in that checkout. v0.1.0 uses
+[earlier directory names](legacy-names.md#source-directories-in-v010).
 
 If your commit has no images, the script stops before it creates anything and
 says so.
@@ -176,7 +181,7 @@ database. A later run takes about 3. The script:
 2. reads the `linux/amd64` digest of each image published for the commit,
    from `ghcr.io/octogee-ai/octogee-cloud`;
 3. creates the launch template `octogee-gateways` for the gateway nodes, with
-   the gVisor boot script, an encrypted 100 GB root volume, and instance
+   the gVisor boot script, an encrypted 100 GiB root volume, and instance
    metadata limited to the node itself;
 4. creates the cluster `octogee` with eksctl, with the node groups `system`
    and `gateways`, the VPC CNI's network policy agent and the EBS CSI driver,
@@ -213,7 +218,7 @@ upgrades the control plane; run `up` again after an upgrade.
 | --- | --- | --- |
 | `AWS_REGION` | none | The region to install into. Required. |
 | `INSTANCE_TYPE` | `m6i.xlarge` | System nodes, of an x86_64 type: the images are `linux/amd64` only. Applies when the node group is created; `up` stops if the existing group runs another type. |
-| `GATEWAY_INSTANCE_TYPE` | `m6i.xlarge` | Gateway nodes, one gateway each, of an x86_64 type. Applies when the launch template is created; `up` stops if the existing template makes another type. A shared gateway defaults to the `m` sizing tier, 2 CPUs and 8 GiB, and an isolated gateway to `s`, 1 CPU and 4 GiB. The `l` tier, 4 CPUs and 16 GiB, needs a larger instance type. |
+| `GATEWAY_INSTANCE_TYPE` | `m6i.xlarge` | x86_64 gateway nodes, one gateway per node. Applies when the launch template is created. `up` stops if the existing template uses another type. The `l` tier, 4 CPUs and 16 GiB, needs a larger node. |
 | `SYSTEM_NODES` | `2` | Nodes in the `system` group. |
 | `GATEWAY_NODES` | `2` | Nodes in the `gateways` group, one for each gateway. |
 | `DB_CLASS` | `db.t4g.medium` | RDS instance class. |
@@ -222,6 +227,26 @@ upgrades the control plane; run `up` again after an upgrade.
 The node groups do not scale on their own. Gateways keep one pod per node, so
 `GATEWAY_NODES` must be at least the number of gateways you run. To change a
 group's size, run `up` again with the new count.
+
+### Configure On-Demand capacity
+
+Keep the installer’s defaults for the medium walkthrough. The two
+`m6i.xlarge` gateway nodes each supply 4 vCPUs and 16 GiB at the EC2 layer,
+with room for a medium gateway’s 2 vCPUs and 8 GiB plus Kubernetes and gateway
+sidecars. One node hosts `shared-a` for initial placement and the other hosts
+the isolated gateway. The two system nodes and two gateway nodes together
+require 16 On-Demand vCPUs in the selected region.
+[AWS M6i specifications](https://aws.amazon.com/ec2/instance-types/m6i/)
+
+The installer configures the EKS managed node groups for On-Demand capacity.
+Confirm that the node group from your installation reports `ON_DEMAND` before
+placing the medium gateway on it.
+[AWS managed node group capacity types](https://docs.aws.amazon.com/eks/latest/userguide/managed-node-groups.html#managed-node-group-capacity-types)
+
+```bash
+aws eks describe-nodegroup --region "$AWS_REGION" --cluster-name octogee \
+  --nodegroup-name gateways --query nodegroup.capacityType --output text
+```
 
 ### A small install
 
@@ -276,7 +301,8 @@ cluster, and the port-forward the command line needs. With the default
 location they are:
 
 ```bash
-export STATE=~/.local/state/octogee-eks/<account>-$AWS_REGION
+account=$(aws sts get-caller-identity --query Account --output text)
+export STATE="${XDG_STATE_HOME:-$HOME/.local/state}/octogee-eks/$account-$AWS_REGION"
 export OCTOGEE_FLEET_CONFIG="$STATE/fleet-config.json"
 ```
 
@@ -299,8 +325,10 @@ octogee-fleet --env=eks user assign lin --to=shared-a --apply
 octogee-fleet --env=eks user inspect lin
 ```
 
-Everything from [Users](kind.md#users) onward in the kind guide applies here,
-with `--env=eks`, namespace `octogee` and the kubeconfig in `$STATE`.
+Wait for `gateway ls` to show `shared-a` as `ready` and for `user inspect lin`
+to show provisioning complete and Lin mounted. For two accounts, use
+`FLEET_ENV=eks` in the [team setup](team-project.md#set-up-two-accounts)
+and reuse Lin’s account.
 
 ## Open Project home
 
@@ -316,10 +344,10 @@ For a local preview of a build with Project home, open the browser services
 from the repository root in a second terminal. Keep it running.
 
 ```bash
-node scripts/ops/project-home.mjs "$STATE/kubeconfig" octogee
+node scripts/ops/project-home.mjs "$STATE/kubeconfig" octogee --openclaw
 ```
 
-Open <http://localhost:3001/project-home/> and sign in with Lin’s Mattermost
+Open <http://localhost:3002/project-home/> and sign in with Lin’s Mattermost
 credentials. Lin can now create a private project. To bring in a second person,
 follow [Build with a teammate](team-project.md). For colleagues on other
 machines, use the [hosted installation settings](team-project.md#configure-a-hosted-installation).
@@ -332,25 +360,39 @@ the channel, usually within a few seconds.
 
 ## An isolated gateway
 
-The `gateways` node group runs isolated gateways too, and with the default two
-nodes it has room for one next to `shared-a`. On EKS an isolated gateway's
-computer is a pod; computers on virtual machines run on Google Compute Engine
-only. Write a sizing profile whose computer is a pod, and move the user to a
-new isolated gateway of that profile:
+Use the On-Demand `gateways` group and its spare node. The
+[`pod-m` profile](examples/pod-m.json) allocates 2 vCPUs and 8 GiB to
+the isolated gateway, with a 50 GiB encrypted `gp3` EBS home. The profile
+stores a 500 GB fallback value for integrations. The EC2 root disk is node
+storage. EKS runs this computer as a Kubernetes pod under gVisor,
+with the browser-based OpenClaw Control UI available to its owner.
+[Amazon EKS storage classes](https://docs.aws.amazon.com/eks/latest/userguide/create-storage-class.html)
 
 ```bash
-cat > pod-s.json <<'EOF'
-{"isolation":"isolated","sizingTier":"s","computer":{"runtime":"cluster","homeSizeGiB":10},"fallbackStorageGb":null}
-EOF
-octogee-fleet --env=eks sizing set pod-s --file=pod-s.json --apply
-octogee-fleet --env=eks user migrate lin --to-isolated=pod-s --apply
+octogee-fleet --env=eks sizing set pod-m --file=docs/examples/pod-m.json --apply
+octogee-fleet --env=eks user migrate lin --to-isolated=pod-m --apply
 ```
 
-`user inspect` then shows the user on the isolated gateway, and the agent
-answers in the same channel. Return the user with
-`user migrate lin --to=shared-a --apply` and retire the isolated gateway with
-`gateway retire <id> --apply`, as in
-[An isolated gateway](kind.md#an-isolated-gateway).
+Inspect the operation ID printed by the migration and wait for success. Then
+confirm Lin is mounted on the new isolated gateway and its home claim is
+`Bound` with 50 GiB on `gp3`. In the commands below, use the operation ID and
+gateway ID reported by Fleet.
+
+```bash
+octogee-fleet --env=eks ops inspect OPERATION_ID
+octogee-fleet --env=eks user inspect lin
+kubectl --kubeconfig="$STATE/kubeconfig" -n octogee get pvc octogee-gateway-GATEWAY_ID-data
+```
+
+The migration enables Control UI access for Lin. Follow
+[Open Garden Planner in the OpenClaw Control UI](getting-started.md#open-garden-planner-in-the-openclaw-control-ui)
+to open the dashboard with Lin’s Mattermost account. Ada continues to use the
+project’s chat and repository through her own account.
+
+To return Lin to shared capacity, run
+`octogee-fleet --env=eks user migrate lin --to=shared-a --apply`. Wait for
+success before retiring the empty isolated gateway with
+`octogee-fleet --env=eks gateway retire GATEWAY_ID --apply`.
 
 The gateway build fixes the cause of a return failing with "agent database
 files are still held open", but that fix has not yet been confirmed on EKS. If

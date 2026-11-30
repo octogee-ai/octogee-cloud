@@ -75,6 +75,8 @@ on one machine. For people on different machines, give them
    `ws-ada` in Gitea. Gitea asks her to set a new password at first sign-in.
    Lin retains control of project membership.
 
+[![Lin’s owner view confirms the teammate was added to Garden Planner](images/project-home-owner.png)](images/project-home-owner.png)
+
 [![Ada sees the Member role and links to chat and the repository in Lin’s Garden Planner project](images/project-home-teammate.png)](images/project-home-teammate.png)
 
 The first shared setup is complete when Lin sees the add confirmation and Ada
@@ -154,6 +156,13 @@ evaluation. To enable it in your own Helm values, expose the platform API,
 Mattermost, and Gitea on HTTPS origins reachable by team members. Keep
 `MM_INTERNAL_URL` pointing at the Mattermost service the platform trusts.
 Configure the external URLs in Mattermost and Gitea to match the public origins.
+
+For the OpenClaw Control UI, the API hostname must serve two backends. Route
+`/g/` (including WebSocket upgrades) to `gateway-router`, and route
+`/project-home/` and `/api/` to `octogee-api`. Keep the browser's original
+origin on those requests. The localhost walkthrough uses separate ports to
+reach the same services. [Production ingress](production.md#configure-the-public-edge)
+· [Medium gateway walkthrough](getting-started.md#open-garden-planner-in-the-openclaw-control-ui)
 
 ```yaml
 mattermost:

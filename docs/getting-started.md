@@ -1,14 +1,213 @@
 # Getting started
 
-**Setting up a team?** Start with [Build and review a change with a teammate](team-project.md).
-It takes a self-hosted operator from a full platform installation to two people
-signed in to Project home, sharing a private Mattermost channel and reviewing
-a commit in Gitea.
+Lin has a planting calendar to build. Ada wants to review the exact change before
+using it. They start in a private project. Lin opens the **OpenClaw Control UI**
+on a Medium gateway, asks the project agent to write and test the calendar, and
+hands Ada a Git commit she can run herself.
 
-To run a single agent locally, continue below. The foundation runs one
-OpenClaw gateway, Mattermost, and Gitea in Docker on your machine.
+## Run a Medium gateway on GKE or EKS
+
+Allow for a billable cloud installation. This walkthrough brings up the full
+platform, a shared gateway for onboarding, and an isolated, on-demand Medium
+gateway for Lin. Ada stays on the shared gateway and keeps her own identity.
+For a local installation, see [full platform on kind](kind.md) or jump to the
+[single-agent foundation](#choose-your-installation).
+
+```text
+                  Operator provisions Lin and Ada
+                               |
+                               v
+                 Project home  [Garden Planner]
+                               |
+             +-----------------+------------------+
+             |                                    |
+      Lin / isolated Medium                Ada / shared gateway
+             |                                    |
+      Mattermost: /ui                         Project chat
+             |                                    ^
+             v                                    |
+      OpenClaw Control UI                         |
+      Garden Planner agent --> Gitea commit --> review + test result
+```
+
+**Size the worker for the pod and its sidecar.** The Medium gateway container
+requests and limits **2 vCPU and 8 GiB RAM**. Its edge sidecar and Kubernetes
+also need resources. Use one gateway per worker. The supplied
+[Medium profile](examples/pod-m.json) uses an isolated cluster pod, a 50 GiB
+persistent home, and a 500 GB fallback-storage setting. The latter is profile
+metadata and does not provision another disk. On demand here means regular
+cloud capacity that stays billable while provisioned.
+
+| Select one deployment | On-demand worker for each gateway | Platform services |
+| --- | --- | --- |
+| [GKE](gke.md) | `e2-standard-4`, 4 vCPU / 16 GB. The gateway node pool scales up for Lin’s isolated pod. | GKE system pool, Cloud SQL for PostgreSQL and Cloud Storage |
+| [EKS](eks.md) | `m6i.xlarge`, 4 vCPU / 16 GiB. Use two gateway workers for this exercise. | EKS system node group, RDS for PostgreSQL, S3 and EBS |
+
+**1. Get the matching installer and images.** Start with a billing-enabled
+Google Cloud project or AWS account, a model provider key, and the tools in
+your provider guide. Both paths use Bash, Node.js 24, kubectl, Helm, Docker
+Buildx, git, `gh`, OpenSSL, and ssh-keygen. GKE also needs the Google Cloud CLI
+and its GKE auth plugin. EKS needs the AWS CLI and eksctl. The example below
+installs the tested Fleet CLI with Go.
+
+```bash
+git clone https://github.com/octogee-ai/octogee-cloud.git
+cd octogee-cloud
+go install github.com/octogee-ai/octogee-fleet@v0.2.0
+export PATH="$(go env GOPATH)/bin:$PATH"
+
+git fetch origin main
+sha=$(gh run list -R octogee-ai/octogee-cloud --workflow=kind-smoke.yml \
+  --event=workflow_run --status=success --limit=1 --json displayTitle \
+  --jq '.[0].displayTitle | ltrimstr("Kind smoke at ")')
+if [ -n "$sha" ] && git cat-file -e "$sha:docs/examples/pod-m.json" 2>/dev/null; then
+  git checkout "$sha"
+else
+  printf '%s\n' 'Wait for the Medium walkthrough build to pass Kind smoke before installing.'
+fi
+```
+
+Continue after checking out a passing build that contains the profile.
+Cloud v0.3.0 predates Project home. The provider installer fetches the images
+for your checkout. Export a supported model provider key in the same shell.
+For OpenRouter, run `read -rs OPENROUTER_API_KEY && export OPENROUTER_API_KEY`,
+paste the key, and press Enter. The installer uses all supported keys exported
+in that shell. [Model provider options](kind.md#model-provider-keys)
+
+**2. Install the platform on one provider.** Use a dedicated project or
+account and region for this installation. The installers create Kubernetes,
+the database and storage, install Mattermost, Gitea, the Fleet controller,
+platform API, gateway routing and model broker, and bootstrap service
+credentials. Keep the state directory and kubeconfig the installer prints.
+
+**GKE** — substitute your billing-enabled project ID.
+
+```bash
+gcloud auth login
+export GCP_PROJECT=your-project-id GCP_REGION=us-central1 GCP_ZONE=us-central1-a
+export MACHINE_TYPE=e2-standard-4 GATEWAY_MACHINE_TYPE=e2-standard-4
+scripts/ops/gke-install.sh up
+export FLEET_ENV=gke
+export STATE="${XDG_STATE_HOME:-$HOME/.local/state}/octogee-gke/$GCP_PROJECT"
+```
+
+**EKS** — sign in to your AWS account with your normal CLI profile and select
+a region with capacity for the two system workers and two gateway workers.
+
+```bash
+export AWS_REGION=us-west-2
+aws sts get-caller-identity
+export INSTANCE_TYPE=m6i.xlarge GATEWAY_INSTANCE_TYPE=m6i.xlarge
+export SYSTEM_NODES=2 GATEWAY_NODES=2
+scripts/ops/eks-install.sh up
+export FLEET_ENV=eks
+account=$(aws sts get-caller-identity --query Account --output text)
+export STATE="${XDG_STATE_HOME:-$HOME/.local/state}/octogee-eks/$account-$AWS_REGION"
+```
+
+The examples use the default state directories. If you set a custom directory,
+use the installer’s printed `STATE` instead. Verify the deployments and keep
+the Admin API forwarded while using Fleet.
+
+```bash
+export OCTOGEE_FLEET_CONFIG="$STATE/fleet-config.json"
+kubectl --kubeconfig="$STATE/kubeconfig" -n octogee get deployments
+kubectl --kubeconfig="$STATE/kubeconfig" -n octogee port-forward svc/glm-controller 18080:8080
+```
+
+Look for ready replicas for `glm-controller`, `octogee-api`, `gateway-router`,
+`llm-broker`, `mattermost`, and `octogee-gitea`. The installer’s final
+output gives the state directory and connection details for this cluster.
+
+**3. Provision the two people.** In a second terminal at the repository root,
+export the same `FLEET_ENV`, `STATE`, and `OCTOGEE_FLEET_CONFIG`. Create a
+shared gateway and wait for `gateway ls` to show `shared-a` is ready.
+
+```bash
+octogee-fleet --env="$FLEET_ENV" gateway add --id=shared-a --apply
+octogee-fleet --env="$FLEET_ENV" gateway ls
+```
+
+```bash
+for person in lin ada; do
+  octogee-fleet --env="$FLEET_ENV" user add "$person" --email="$person@example.com" --apply
+  octogee-fleet --env="$FLEET_ENV" user assign "$person" --to=shared-a --apply
+done
+octogee-fleet --env="$FLEET_ENV" user inspect lin
+octogee-fleet --env="$FLEET_ENV" user inspect ada
+```
+
+Once both users are provisioned and mounted, issue their credentials and send
+each person their own chat and Git passwords privately. Reissuing changes them.
+Start the browser helper with the installer’s kubeconfig.
+
+```bash
+octogee-fleet --env="$FLEET_ENV" user issue-passwords lin --apply
+octogee-fleet --env="$FLEET_ENV" user issue-passwords ada --apply
+node scripts/ops/project-home.mjs "$STATE/kubeconfig" octogee --openclaw
+```
+
+Keep the helper running. For this localhost walkthrough use separate browser
+profiles for Lin and Ada. In each, open <http://localhost:3002/project-home/>
+and sign in with that person’s Mattermost credentials. Lin creates **Garden
+Planner** with slug `garden`, selects the project and adds `ada`. Ada selects
+**Refresh projects**, opens Garden Planner, and sees **Member**, **Open chat**,
+and **Open repository**. The [illustrated sharing steps](team-project.md#create-and-share-a-private-project)
+show both roles. Teams using different computers need reachable HTTPS origins.
+[Hosted settings](team-project.md#configure-a-hosted-installation)
+
+**4. Give Lin a Medium gateway.** From a terminal with the Fleet environment
+set, register the profile and move Lin. This creates the isolated gateway on
+regular cloud capacity and carries Lin’s workspace across.
+
+```bash
+octogee-fleet --env="$FLEET_ENV" sizing set pod-m --file=docs/examples/pod-m.json --apply
+octogee-fleet --env="$FLEET_ENV" user migrate lin --to-isolated=pod-m --apply
+octogee-fleet --env="$FLEET_ENV" ops inspect OPERATION_ID
+octogee-fleet --env="$FLEET_ENV" user inspect lin
+```
+
+Replace `OPERATION_ID` with the ID the migrate command prints. Continue when
+the operation succeeds and Lin is mounted on the new isolated gateway. Use
+**Refresh projects** to check readiness. Ada can still open the same project
+and repository from her shared gateway.
+
+## Open Garden Planner in the OpenClaw Control UI
+
+1. As **Lin**, open the project chat in Mattermost and send `/ui`. Select
+   **Open your Control UI** in the private reply. The link works once. Request
+   a fresh one if it expires. The isolated gateway owner can open this dashboard.
+2. In the **OpenClaw Control UI**, start a new session and select Garden
+   Planner’s project agent, `octogee-lin-proj-garden-coach`. Give it a task
+   with a result Ada can check.
+
+   > Create garden.mjs with a planting month for carrots, peas and spinach.
+   > Write garden.test.mjs using Node’s test runner. Run node --test garden.test.mjs,
+   > fix any failures, and commit both files to this project’s Git repository.
+   > Tell me the commit ID and test result.
+
+   [![OpenClaw's agent picker shows Garden Planner selected and a draft planting-calendar request in the composer.](images/openclaw-garden-planner.png)](images/openclaw-garden-planner.png)
+
+   The screenshot shows the pinned OpenClaw UI with example accounts and a
+   draft prompt. Select the send arrow to run your own request.
+
+3. Lin copies the commit ID and test result into the project’s Mattermost
+   channel. As **Ada**, open **Open repository**, sign in to Gitea as
+   `ws-ada`, change the issued password at first sign-in, and inspect that
+   commit’s diff. Clone and run the same test independently using the
+   [review commands](team-project.md#review-the-first-commit), then post the
+   result in the project channel.
+
+The handoff is complete when Lin sees the agent’s result in OpenClaw and Ada
+can identify the same tested commit in Git and chat. For an evaluation, export
+the work you want to keep and follow your provider’s teardown guide when
+finished. Teardown deletes the installation and its data. [GKE teardown](gke.md#remove-everything)
+· [EKS teardown](eks.md#remove-everything)
 
 ## Choose your installation
+
+The walkthrough below installs the single-agent local foundation. For a different
+installation, choose a guide from the table.
 
 | Installation | Use it to | Guide |
 | --- | --- | --- |
@@ -77,20 +276,11 @@ budget before installation. The cloud guide includes sizing and removal steps.
 
 ### To manage gateways with `octogee-fleet`
 
-The [`octogee-fleet`](https://github.com/octogee-ai/octogee-fleet) command line
-signs in with your Google account. Create an OAuth client in the same
-Google Cloud project, with the type
-**TVs and Limited Input devices**. This client type supports sign-in
-from a command line, where `octogee-fleet` prints a code and you approve it in
-a browser. On kind it signs in with a key the installer generates instead, so
-it needs no OAuth client there.
-
-Install it with Go. Go puts it in `$(go env GOPATH)/bin`, usually `~/go/bin`,
-which has to be on your `PATH`:
-
-```bash
-go install github.com/octogee-ai/octogee-fleet@latest
-```
+The stock kind, GKE and EKS installers write a Fleet configuration that uses
+a generated operator key. Set `OCTOGEE_FLEET_CONFIG` to the printed path in
+your operator shell. Users sign into Project home with their Mattermost accounts.
+The single-agent foundation below can be run without installing Fleet.
+[Operator setup](kind.md#operate-the-fleet) · [Fleet CLI](https://github.com/octogee-ai/octogee-fleet)
 
 ## Install
 

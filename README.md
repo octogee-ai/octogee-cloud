@@ -8,22 +8,58 @@ Run AI agents for multiple users, with chat, Git repositories, and access to
 AI models. Octogee Cloud combines OpenClaw, Mattermost, and Gitea into a
 platform you can host and manage.
 
-Each user gets a chat account and a place to keep their agent's work. Users
-message their agents in Mattermost and work with files in Gitea. Operators
-assign users to shared infrastructure or a dedicated gateway and move
-them between the two as their needs change.
-
-**[Build with a teammate](docs/team-project.md) ·
-[Install the full platform locally](docs/kind.md) ·
-[Try one agent](docs/getting-started.md) ·
+**[Run a Medium gateway on GKE or EKS](docs/getting-started.md#run-a-medium-gateway-on-gke-or-eks) ·
+[Build with a teammate locally](docs/team-project.md) ·
+[Try one agent](docs/getting-started.md#choose-your-installation) ·
 [Contribute](CONTRIBUTING.md)**
 
-[![Project home showing Lin’s ready Garden Planner project after adding Ada](docs/images/project-home-owner.png)](docs/images/project-home-owner.png)
+Lin and Ada are building Garden Planner. Lin asks the agent in the **OpenClaw
+Control UI** to write a planting calendar, run the tests and commit its work.
+Ada opens that exact commit in Gitea, runs the tests herself, and posts her
+review in the project’s Mattermost channel. They share a project and its
+history while each keeps their own account.
 
-The operator provisions accounts with `octogee-fleet`. Lin and Ada then sign in
-with their own Mattermost accounts. In Project home, Lin creates a private
-project and adds Ada by workspace slug. Ada opens the shared chat and reads the
-Git repository with her own account. [Follow their first project](docs/team-project.md).
+[![Lin asks her isolated Medium agent for a change in the OpenClaw Control UI. Ada reviews the Gitea commit and shares her test result in Mattermost.](docs/images/medium-gateway-journey.svg)](docs/images/medium-gateway-journey.svg)
+
+## Start a standard, on-demand Medium gateway
+
+Use the full platform installer for your cloud. Each gateway worker hosts one
+gateway. Use **GKE `e2-standard-4`** or **EKS `m6i.xlarge`** to leave room
+for a **2 vCPU / 8 GiB** Medium gateway container, the edge sidecar, and
+Kubernetes. The example starts Lin and Ada on a shared gateway and moves Lin
+to an isolated Medium pod with a **50 GiB persistent home**.
+
+First [select a build that contains the walkthrough](docs/getting-started.md#run-a-medium-gateway-on-gke-or-eks),
+sign into your cloud CLI, and export your provider key. Run one installer from
+the matching checkout. For GKE, set `GCP_PROJECT` to your billing-enabled
+project. For EKS, set `AWS_REGION` to a region with at least 16 on-demand
+vCPUs available for this configuration.
+
+**GKE**
+
+```bash
+MACHINE_TYPE=e2-standard-4 GATEWAY_MACHINE_TYPE=e2-standard-4 scripts/ops/gke-install.sh up
+```
+
+**EKS**
+
+```bash
+INSTANCE_TYPE=m6i.xlarge GATEWAY_INSTANCE_TYPE=m6i.xlarge SYSTEM_NODES=2 GATEWAY_NODES=2 scripts/ops/eks-install.sh up
+```
+
+The installer sets up PostgreSQL, object storage, Mattermost, Gitea and the
+Octogee services. Follow the [account and Project home steps](docs/getting-started.md#run-a-medium-gateway-on-gke-or-eks)
+to place Lin and Ada on `shared-a`. After Lin creates the private project, move
+her to Medium using the Fleet environment you installed, `gke` or `eks`.
+
+```bash
+octogee-fleet --env="$FLEET_ENV" sizing set pod-m --file=docs/examples/pod-m.json --apply
+octogee-fleet --env="$FLEET_ENV" user migrate lin --to-isolated=pod-m --apply
+```
+
+After the move succeeds, Lin sends `/ui` in Mattermost, selects **Open your
+Control UI**, and chooses the Garden Planner project agent. [Open the dashboard
+and run the first task](docs/getting-started.md#open-garden-planner-in-the-openclaw-control-ui).
 
 ## How it works
 

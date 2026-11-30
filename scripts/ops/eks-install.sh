@@ -201,6 +201,7 @@ addons:
 managedNodeGroups:
   - name: system
     amiFamily: AmazonLinux2023
+    spot: false
     instanceType: $INSTANCE_TYPE
     minSize: $SYSTEM_NODES
     desiredCapacity: $SYSTEM_NODES
@@ -209,6 +210,7 @@ managedNodeGroups:
     privateNetworking: true
   - name: gateways
     amiFamily: AmazonLinux2023
+    spot: false
     launchTemplate:
       id: $LAUNCH_TEMPLATE_ID
       version: "1"

@@ -26,7 +26,8 @@ The project runs:
 Nothing is exposed to the internet. kubectl reaches the cluster's control plane
 through its DNS endpoint, which checks your Google Cloud credentials, so the
 script sets no authorized networks. You reach Mattermost, Gitea and the Admin
-API through `kubectl port-forward`, as on kind.
+API through `kubectl port-forward`, as on kind. The OpenClaw Control UI uses
+the gateway router on the API origin.
 
 Every connection to Cloud SQL is encrypted, but no client verifies the server's
 certificate: Mattermost and Gitea connect with `sslmode=require`, the platform
@@ -50,10 +51,11 @@ not set it up yet.
   and which models it gives agents.
 
 These are billable resources that run until you remove them. With the defaults
-below, the cluster runs two to five `e2-standard-4` nodes: one or two for the
-platform, and one for each gateway. Add the `db-custom-1-3840` database, Cloud
-NAT and the cluster's management fee, and check current list prices before you
-start.
+below, the cluster runs two to five on-demand `e2-standard-4` nodes. The
+platform uses one or two system nodes. The gateway pool keeps one node warm
+and grows to three nodes as gateways need them. Add the `db-custom-1-3840`
+database, Cloud NAT and the cluster's management fee, and check current list
+prices before you start.
 
 ## Install
 
@@ -82,38 +84,10 @@ The script stores every provider key exported in its environment:
 `OPENROUTER_API_KEY`, `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. Unset any you
 do not mean to give the cluster before you run it.
 
-Pick the commit. The script installs the images Build main published for your
-checkout's commit, and the chart and the install steps come from the same
-checkout. Start from the latest release. Its commit always has images:
-
-```bash
-git checkout "$(gh release view -R octogee-ai/octogee-cloud --json tagName --jq .tagName)"
-```
-
-A release after v0.1.0 also publishes the chart at its version, with its
-images set, as `oci://ghcr.io/octogee-ai/octogee-cloud/charts/octogee`; the
-script installs the same chart from your checkout of the tag.
-[Releasing](releasing.md#install-a-release-by-version) shows how to install
-the published chart, images and npm packages by version.
-
-A release's guides match that release. Once you have checked out a tag,
-follow `docs/gke.md` in your checkout, not the copy on `main`. v0.1.0 came
-before the source directories were renamed, so
-[its directories have their earlier names](legacy-names.md#source-directories-in-v010).
-
-To run newer code than the latest release, check out `main`'s newest built
-commit instead. Build main publishes a commit's images about 15 minutes
-after it reaches `main`. A running build always finishes, and only the newest
-push waits behind it, so a commit pushed in between can end up with no images.
-The Kind smoke workflow then installs those images on kind and runs both
-smoke tests. This checks out the newest `main` commit whose kind smokes passed:
-
-```bash
-git checkout "$(gh run list -R octogee-ai/octogee-cloud --workflow=kind-smoke.yml --event=workflow_run \
-  --status=success --limit=1 --json displayTitle --jq '.[0].displayTitle | ltrimstr("Kind smoke at ")')"
-```
-
-Then run the script:
+For the Medium gateway and OpenClaw UI, [select a smoke-tested build](getting-started.md#run-a-medium-gateway-on-gke-or-eks)
+that contains `docs/examples/pod-m.json`. Use the installer from that same
+checkout. For a tagged release, use its own guide and published images.
+Cloud v0.3.0 predates this walkthrough.
 
 ```bash
 scripts/ops/gke-install.sh up
@@ -160,7 +134,7 @@ secrets and the image digests. Set `OCTOGEE_GKE_STATE` to keep it elsewhere.
 | `GCP_REGION` | `us-central1` | Region of the network, NAT, database and buckets. |
 | `GCP_ZONE` | `<region>-a` | Zone of the cluster and the database. |
 | `MACHINE_TYPE` | `e2-standard-4` | System nodes. |
-| `GATEWAY_MACHINE_TYPE` | `e2-standard-4` | Gateway nodes, one gateway each. A shared gateway defaults to the `m` sizing tier, 2 CPUs and 8 GiB, and an isolated gateway to `s`, 1 CPU and 4 GiB. The `l` tier, 4 CPUs and 16 GiB, needs a larger machine. |
+| `GATEWAY_MACHINE_TYPE` | `e2-standard-4` | Machine type for the on-demand gVisor pool when the installer creates it. The default fits a medium gateway pod. |
 | `SQL_TIER` | `db-custom-1-3840` | Cloud SQL machine. |
 
 | Flag | Effect |
@@ -225,10 +199,10 @@ For a local preview of a build with Project home, open the browser services
 from the repository root in a second terminal. Keep it running.
 
 ```bash
-node scripts/ops/project-home.mjs "$STATE/kubeconfig" octogee
+node scripts/ops/project-home.mjs "$STATE/kubeconfig" octogee --openclaw
 ```
 
-Open <http://localhost:3001/project-home/> and sign in with Lin’s Mattermost
+Open <http://localhost:3002/project-home/> and sign in with Lin’s Mattermost
 credentials. Lin can now create a private project. To bring in a second person,
 follow [Build with a teammate](team-project.md). For colleagues on other
 machines, use the [hosted installation settings](team-project.md#configure-a-hosted-installation).
@@ -243,7 +217,7 @@ the channel, usually within a few seconds.
 
 If you created Garden Planner in Project home, open its channel and repository
 from the project card. To create it from an API client instead, use the same
-browser helper, which exposes the platform API on port 3001.
+browser helper, which exposes the platform API on port 3002.
 
 Take a Mattermost session token for `lin` as in
 [Call the platform API as a user](kind.md#call-the-platform-api-as-a-user),
@@ -252,7 +226,7 @@ then create the project:
 ```bash
 curl -sS -H "authorization: Bearer $MM_TOKEN" -H 'content-type: application/json' \
   -d '{"name":"Garden Planner","slug":"garden","tagline":"Plan a vegetable garden"}' \
-  http://localhost:3001/api/projects
+  http://localhost:3002/api/projects
 ```
 
 The project's channel is `Garden Planner` (`lin-proj-garden-general`), and
@@ -271,27 +245,61 @@ git clone http://localhost:3000/lin/garden.git && git -C garden log --oneline
 
 ## An isolated gateway
 
-The `gateways` node pool runs isolated gateways too. Write a sizing profile
-whose computer is a pod, and move the user to a new isolated gateway of that
-profile:
+Use the on-demand `gateways` pool for a medium isolated pod. It is the same
+gVisor pool that serves shared gateways. Keep the default `e2-standard-4`,
+or set `GATEWAY_MACHINE_TYPE=e2-standard-4` before the first install. Rerunning
+the installer reuses an existing pool and does not change its node type.
+Check its settings with your cluster zone:
 
 ```bash
-cat > pod-s.json <<'EOF'
-{"isolation":"isolated","sizingTier":"s","computer":{"runtime":"cluster","homeSizeGiB":10},"fallbackStorageGb":null}
-EOF
-octogee-fleet --env=gke sizing set pod-s --file=pod-s.json --apply
-octogee-fleet --env=gke user migrate lin --to-isolated=pod-s --apply
+gcloud container node-pools describe gateways --project "$GCP_PROJECT" \
+  --cluster octogee --zone "${GCP_ZONE:-${GCP_REGION:-us-central1}-a}" \
+  --format='yaml(config.machineType,config.spot,config.preemptible,config.sandboxConfig,autoscaling)'
 ```
 
-Gateways keep one pod per node, so the pool grows a node for the new gateway,
-and the move takes about ten minutes. `user inspect` then shows the user on the
-isolated gateway, and the agent answers in the same channel. The project moves
-too: ask its agent for another change, and after the move back `git pull` in
-your clone shows both saves.
-Return the user with `user migrate lin --to=shared-a --apply` and retire the
-isolated gateway with `gateway retire <id> --apply`, where `ops inspect` of
-the migration names the id, as in
-[An isolated gateway](kind.md#an-isolated-gateway).
+The installer creates standard on-demand nodes with gVisor, with no Spot or
+preemptible option. `e2-standard-4` provides four vCPUs and 16 GB of memory.
+A tier `m` gateway container requests 2 vCPUs and 8 GiB. Its edge adds
+100m CPU, 256 MiB of memory, and 1 GiB of ephemeral storage, for a pod total
+request of 2.1 vCPUs, 8 GiB plus 256 MiB of memory, and 6 GiB of ephemeral
+storage before node and sandbox overhead. A two-vCPU node cannot fit the pod,
+even before GKE reserves capacity for its system components. Check allocatable
+capacity and existing system workload requests with `kubectl describe node`
+if you select a different shape.
+[Compute Engine E2 machine types](https://docs.cloud.google.com/compute/docs/general-purpose-machines#e2_machine_types) ·
+[GKE node reservations](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/plan-node-sizes#gke_resource_reservations) ·
+[GKE Sandbox overhead](https://docs.cloud.google.com/kubernetes-engine/docs/concepts/sandbox-pods)
+
+The gateway chart schedules one gateway pod per node. A shared gateway
+defaults to the same medium container tier, so budget a second gateway node
+for the isolated pod while the shared gateway is still running. The reference
+pool can grow from one to three nodes.
+
+Register the [medium pod profile](examples/pod-m.json) from this checkout and
+move Lin to a new isolated gateway:
+
+```bash
+octogee-fleet --env=gke sizing set pod-m --file=docs/examples/pod-m.json --apply
+octogee-fleet --env=gke user migrate lin --to-isolated=pod-m --apply
+octogee-fleet --env=gke ops inspect OPERATION_ID
+```
+
+The isolated gateway runs as a Kubernetes pod with a persistent 50 GiB
+home claim. OpenClaw Control UI is available in the browser. The profile also
+carries a 500 GB fallback storage setting for product integrations. Its stock
+home claim size comes from `homeSizeGiB`.
+
+Use the operation ID printed by the migration and wait for it to succeed.
+`user inspect lin` then shows Lin on the isolated gateway. Sign in to
+Mattermost as Lin and ask the agent for another change in the same project
+channel. Then [open Garden Planner in the OpenClaw Control UI](getting-started.md#open-garden-planner-in-the-openclaw-control-ui)
+as Lin. The gateway router must serve the `/g/` path on the configured API
+origin for the dashboard and its WebSocket connection.
+
+Return the user with `user migrate lin --to=shared-a --apply`. Wait for the
+return to succeed, then retire the isolated gateway with
+`gateway retire GATEWAY_ID --apply`. Find its ID in the original move's
+`ops inspect` output.
 
 ## Install limits
 
