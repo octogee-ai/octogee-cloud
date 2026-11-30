@@ -1,68 +1,32 @@
-# Exclude large directories from Docker build context
+# Build context for the platform images. A product overlay builds them with
+# this repository as the context, so entries name paths in this tree only.
+
 .git
-node_modules
-.firebase
-dist
-.astro
-coverage
-test-results
-logs
+**/node_modules
+**/coverage
+**/test-results
+**/logs
 
-# Frontend trees — never copied by any backend/gateway image
-# (~1GB combined). Repo-root build contexts (workspace-api,
-# glm-controller, chat-proxy) would otherwise upload these every build.
-app/
-mobile/
-renderer/
-!artifact-worker/renderer/
-!artifact-worker/renderer/**
+# Packages build their own output inside the image. The committed interfaces
+# below are copied into consumer images, so they stay in the context.
+**/dist
+!core/dist/
+!core/dist/**
+!shared/dist/
+!shared/dist/**
+!core-testing/dist/
+!core-testing/dist/**
 
-# Documentation and tests (not needed in image)
+# Documentation and tests; no image copies them.
 docs/
 tests/
-# Persona-driven acceptance harness — test-only, must never enter any image.
-acceptance/
 scripts/__tests__/
 gateway-supervisor/__tests__/
 *.md
 !README.md
-!THIRD_PARTY_NOTICES.md
-k8s/
 
-# Environment files — never in the image
-.env*
+# Credentials never enter the context.
 **/.env
+**/.env.*
 **/secrets
-
-# Site / functions build artifacts
-site/node_modules
-site/dist
-site/.astro
-functions/node_modules
-functions/lib
-
-# Provisioner deps are installed inside the image. Internal package interfaces are copied
-# explicitly before consumer installs, so their committed dist trees stay in context.
-scripts/node_modules
-gateway-supervisor/node_modules
-core/node_modules
-core/dist
-!core/dist/
-!core/dist/**
-shared/node_modules
-shared/dist
-!shared/dist/
-!shared/dist/**
-core-testing/node_modules
-core-testing/dist
-!core-testing/dist/
-!core-testing/dist/**
-provisioning-service/node_modules
-provisioning-service/dist
-
-# Template deps (each template may have its own node_modules)
-templates/*/node_modules
-templates/*/dist
-templates/*/.astro
-
 gha-creds-*.json
