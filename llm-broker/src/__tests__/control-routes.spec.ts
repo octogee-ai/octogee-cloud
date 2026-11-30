@@ -52,10 +52,11 @@ describe("llm-broker HTTP control API", () => {
     reviewServiceAccountToken?: ServiceAccountTokenReviewer;
     upstreamCostTokens?: number;
     webhookToken?: string;
+    gatewayLimits?: { spendWindowUsd: number };
   } = {}) {
     let currentNow = BASE_NOW;
     const state = createDocumentFixtureStore({
-      "gateways/shared-1": gatewayRoot("shared-1"),
+      "gateways/shared-1": { ...gatewayRoot("shared-1"), modelBrokerLimits: options.gatewayLimits ?? null },
       "users/uid-lin": { username: "lin", provisioning: { openclaw: { gatewayId: "shared-1" } } },
     });
     const ledger = createInMemoryModelBrokerUsageLedger();
@@ -243,8 +244,54 @@ describe("llm-broker HTTP control API", () => {
     expect(upstreamModels).toEqual(["claude-sonnet-4-6", "claude-sonnet-4-6"]);
   });
 
+  it("requires fresh owner grants for platform-funded model calls when enabled", async () => {
+    const { ledger, sendModelCall, upstreamModels } = await setup({
+      env: { LLM_BROKER_REQUIRE_OWNER_GRANTS: "true" },
+    });
+
+    await sendModelCall().expect(403, { error: "model broker owner grant required" });
+    expect(upstreamModels).toEqual([]);
+
+    await ledger.putOwnerGrant("uid-lin", {
+      rail: "operator",
+      limits: { spendWindowUsd: null, spendWeekUsd: null, requestsPerMinute: null },
+      policy: { freeTier: false, houseFallback: true },
+    }, BASE_NOW);
+    await sendModelCall().expect(200);
+
+    await ledger.deleteOwnerGrant("uid-lin");
+    await sendModelCall().expect(403, { error: "model broker owner grant required" });
+    expect(upstreamModels).toEqual(["claude-sonnet-4-6"]);
+  });
+
+  it("honors the paid owner's spend cap and debits prepaid fallback despite a looser gateway override", async () => {
+    const { app, ledger, sendModelCall } = await setup({
+      env: { LLM_BROKER_REQUIRE_OWNER_GRANTS: "true" },
+      gatewayLimits: { spendWindowUsd: 100 },
+    });
+    await request(app)
+      .put("/v1/owners/uid-lin/grant")
+      .set(K8S_SA_TOKEN_HEADER, VALID_SA_JWT)
+      .send({
+        rail: "spend_window",
+        limits: { spendWindowUsd: 1, requestsPerMinute: 2 },
+        policy: { houseFallback: false },
+        priceMultiplier: 1.5,
+      })
+      .expect(200);
+
+    await sendModelCall().expect(200);
+    await sendModelCall().expect(402);
+    await ledger.adjustBalance({ idempotencyKey: "paid-topup", ownerUid: "uid-lin", deltaUsd: 10, nowMs: BASE_NOW });
+
+    await sendModelCall().expect(200);
+    await expect(ledger.readBalance("uid-lin")).resolves.toBeCloseTo(5.5, 8);
+    await sendModelCall().expect(429);
+    await expect(ledger.readBalance("uid-lin")).resolves.toBeCloseTo(5.5, 8);
+  });
+
   it("handles idempotent balance adjustments and debits prepaid_balance calls with priceMultiplier", async () => {
-    const { app, sendModelCall } = await setup();
+    const { app, sendModelCall } = await setup({ env: { LLM_BROKER_REQUIRE_OWNER_GRANTS: "true" } });
 
     await request(app)
       .put("/v1/owners/uid-lin/grant")
@@ -285,6 +332,7 @@ describe("llm-broker HTTP control API", () => {
   it("enforces funded_budget unlockSchedule, fires budget interruption webhook, and falls back to balance", async () => {
     const { app, sendModelCall, setNow, webhookCalls } = await setup({
       env: {
+        LLM_BROKER_REQUIRE_OWNER_GRANTS: "true",
         LLM_BROKER_BUDGET_INTERRUPTION_WEBHOOK_URL: "https://webhook.example.test/budget-interruption",
       },
       webhookToken: "projected-sa-jwt-token",

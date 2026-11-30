@@ -11,6 +11,9 @@ export interface OwnerModelBrokerGrant {
     priceMultiplier?: number;
     webPriceMultiplier?: number | null;
 }
+export declare class MissingOwnerModelBrokerGrantError extends Error {
+    constructor();
+}
 export interface OwnerGrantReader {
     getOwnerGrant(ownerUid: string): Promise<{
         readonly grant: OwnerModelBrokerGrant;
@@ -29,11 +32,13 @@ export declare function resolveOwnerModelBrokerGrant(input: ModelBrokerGrantRead
     now: number;
     defaults?: Partial<ModelBrokerTokenLimits> | null;
     gatewayAuthorization?: GatewayAuthorization;
+    requireStoredGrant?: boolean;
     rails: ModelBrokerRailRegistry;
 }): Promise<OwnerModelBrokerGrant>;
 export interface LiveOwnerGrantInput {
     gatewayId: string;
     ownerUid: string | null;
+    requireStoredGrant?: boolean;
     now: number;
 }
 export type LiveOwnerGrantResolver = (input: LiveOwnerGrantInput) => Promise<OwnerModelBrokerGrant>;

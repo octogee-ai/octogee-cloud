@@ -15,9 +15,10 @@ import type {
   ModelBrokerTokenStore,
 } from "@octogee/core/model-broker/tokens";
 import type { FundedBudgetInterruptionHandler } from "@octogee/core/model-broker/budget";
-import type {
-  LiveOwnerGrantResolver,
-  OwnerModelBrokerGrant,
+import {
+  MissingOwnerModelBrokerGrantError,
+  type LiveOwnerGrantResolver,
+  type OwnerModelBrokerGrant,
 } from "@octogee/core/model-broker/limits";
 import {
   estimateModelBrokerCost,
@@ -86,6 +87,7 @@ export interface LlmBrokerAppDeps {
   // authoritative on every call — mint-time token limits stop being load-bearing,
   // so plan changes and funded budget transitions reach the gate within one cache TTL.
   resolveGrant?: LiveOwnerGrantResolver;
+  requireOwnerGrants?: boolean;
   resolveOwnerAccess?: ModelBrokerOwnerAccessResolver;
   // Structured gate-decision log: one line per proxied model call with the
   // owner, budget, and model routing needed to verify billing in TEST.
@@ -849,7 +851,9 @@ async function grantForRecord(
   deps: LlmBrokerAppDeps,
   record: ModelBrokerTokenRecord,
   nowMs: number,
+  requireStoredGrant: boolean,
 ): Promise<OwnerModelBrokerGrant> {
+  if (requireStoredGrant && !deps.resolveGrant) throw new Error("model broker owner grant resolver unavailable");
   if (record.purpose === "embeddings" || !deps.resolveGrant) {
     return {
       limits: record.limits,
@@ -862,6 +866,7 @@ async function grantForRecord(
     gatewayId: record.gatewayId,
     ownerUid: record.ownerUid,
     now: nowMs,
+    ...(requireStoredGrant ? { requireStoredGrant } : {}),
   });
 }
 
@@ -1466,24 +1471,24 @@ function rejectBrokerToken(
   });
 }
 
-async function ownerAllowsBrokerRequest(
+async function authorizeBrokerOwner(
   deps: LlmBrokerAppDeps,
   record: ModelBrokerTokenRecord,
   res: ExpressResponse,
-): Promise<boolean> {
-  if (!deps.resolveOwnerAccess) return true;
+): Promise<ModelBrokerTokenRecord | null> {
+  if (!deps.resolveOwnerAccess) return record;
   try {
-    const active = await deps.resolveOwnerAccess({
+    const ownerUid = await deps.resolveOwnerAccess({
       gatewayId: record.gatewayId,
       ownerUid: record.ownerUid,
     });
-    if (active) return true;
+    if (ownerUid) return deps.requireOwnerGrants && record.purpose === "model" ? { ...record, ownerUid } : record;
     res.status(403).json({ error: "model broker owner is not active" });
-    return false;
+    return null;
   } catch (error) {
     reportBrokerResolutionError(deps, error);
     res.status(503).json({ error: "model broker owner resolution failed" });
-    return false;
+    return null;
   }
 }
 
@@ -1492,10 +1497,18 @@ async function resolveGrantForBrokerRequest(
   record: ModelBrokerTokenRecord,
   now: number,
   res: ExpressResponse,
+  providerKey: ModelBrokerProviderKey,
 ): Promise<OwnerModelBrokerGrant | null> {
+  const requireStoredGrant = deps.requireOwnerGrants === true && record.purpose === "model" &&
+    record.ownerUid !== null && providerKey.source === "platform";
   try {
-    return await grantForRecord(deps, record, now);
+    return await grantForRecord(deps, record, now, requireStoredGrant);
   } catch (error) {
+    if (error instanceof MissingOwnerModelBrokerGrantError) {
+      deps.log?.("llm-broker owner grant missing", { ownerUid: record.ownerUid, gatewayId: record.gatewayId, provider: record.provider });
+      res.status(403).json({ error: error.message });
+      return null;
+    }
     reportBrokerResolutionError(deps, error);
     res.status(503).json({ error: "model broker grant resolution failed" });
     return null;
@@ -1559,7 +1572,7 @@ async function authorizeBrokerCredential(
     rejectBrokerToken(deps, res, requestUrl(req), lookup);
     return null;
   }
-  return await ownerAllowsBrokerRequest(deps, lookup.record, res) ? lookup.record : null;
+  return authorizeBrokerOwner(deps, lookup.record, res);
 }
 
 function authorizeBrokerCatalog(deps: LlmBrokerAppDeps, now: () => number) {
@@ -1653,7 +1666,7 @@ async function resolveBrokerRequest(
   }
   const providerKey = await providerKeyForBrokerRequest(deps, { url, record, requestModel }, res);
   if (!providerKey) return null;
-  const grant = await resolveGrantForBrokerRequest(deps, record, now(), res);
+  const grant = await resolveGrantForBrokerRequest(deps, record, now(), res, providerKey);
   if (!grant) return null;
   let rail: ModelBrokerRail;
   try {

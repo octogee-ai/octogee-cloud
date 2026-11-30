@@ -22,6 +22,13 @@ export interface OwnerModelBrokerGrant {
   webPriceMultiplier?: number | null;
 }
 
+export class MissingOwnerModelBrokerGrantError extends Error {
+  constructor() {
+    super("model broker owner grant required");
+    this.name = "MissingOwnerModelBrokerGrantError";
+  }
+}
+
 export interface OwnerGrantReader {
   getOwnerGrant(ownerUid: string): Promise<{ readonly grant: OwnerModelBrokerGrant } | null>;
 }
@@ -84,15 +91,32 @@ async function readGatewayLimitOverrides(
   };
 }
 
+function tighterLimit(owner: number | null, gateway: number | null | undefined): number | null {
+  if (gateway == null) return owner;
+  return owner === null ? gateway : Math.min(owner, gateway);
+}
+
+function storedGrantLimits(
+  limits: ModelBrokerTokenLimits,
+  overrides: Partial<ModelBrokerTokenLimits>,
+  requireStoredGrant: boolean,
+): ModelBrokerTokenLimits {
+  if (!requireStoredGrant) return normalizeModelBrokerTokenLimits({ ...limits, ...overrides });
+  const owner = normalizeModelBrokerTokenLimits(limits);
+  return {
+    spendWindowUsd: tighterLimit(owner.spendWindowUsd, overrides.spendWindowUsd),
+    spendWeekUsd: tighterLimit(owner.spendWeekUsd, overrides.spendWeekUsd),
+    requestsPerMinute: tighterLimit(owner.requestsPerMinute, overrides.requestsPerMinute),
+  };
+}
+
 function applyStoredOwnerGrant(
   storedGrant: OwnerModelBrokerGrant,
   overrides: Partial<ModelBrokerTokenLimits>,
+  requireStoredGrant: boolean,
 ): OwnerModelBrokerGrant {
   return {
-    limits: normalizeModelBrokerTokenLimits({
-      ...storedGrant.limits,
-      ...overrides,
-    }),
+    limits: storedGrantLimits(storedGrant.limits, overrides, requireStoredGrant),
     policy: normalizeModelBrokerTokenPolicy(storedGrant.policy),
     rail: storedGrant.rail,
     fundedBudget: storedGrant.fundedBudget ?? null,
@@ -107,6 +131,7 @@ export async function resolveOwnerModelBrokerGrant(input: ModelBrokerGrantReader
   now: number;
   defaults?: Partial<ModelBrokerTokenLimits> | null;
   gatewayAuthorization?: GatewayAuthorization;
+  requireStoredGrant?: boolean;
   rails: ModelBrokerRailRegistry;
 }): Promise<OwnerModelBrokerGrant> {
   const overrides = await readGatewayLimitOverrides(
@@ -117,9 +142,10 @@ export async function resolveOwnerModelBrokerGrant(input: ModelBrokerGrantReader
   if (input.ownerUid && input.ownerGrants) {
     const stored = await input.ownerGrants.getOwnerGrant(input.ownerUid);
     if (stored) {
-      return applyStoredOwnerGrant(stored.grant, overrides);
+      return applyStoredOwnerGrant(stored.grant, overrides, input.requireStoredGrant === true);
     }
   }
+  if (input.ownerUid && input.requireStoredGrant) throw new MissingOwnerModelBrokerGrantError();
   const tier = await readOwnerProfile(input.accounts, input.ownerUid, input.now, input.rails);
   const rail = tier?.rail ?? input.rails.defaultRailId;
   const limits = normalizeModelBrokerTokenLimits({
@@ -139,6 +165,7 @@ export async function resolveOwnerModelBrokerGrant(input: ModelBrokerGrantReader
 export interface LiveOwnerGrantInput {
   gatewayId: string;
   ownerUid: string | null;
+  requireStoredGrant?: boolean;
   now: number;
 }
 
@@ -231,7 +258,10 @@ export function createCachedOwnerModelBrokerGrantResolver(opts: ModelBrokerGrant
     opts.log?.("llm-broker grant cache swept", { evicted, remaining: cache.size });
   };
 
-  const resolve: LiveOwnerGrantResolver = async ({ gatewayId, ownerUid, now }) => {
+  const resolve: LiveOwnerGrantResolver = async ({ gatewayId, ownerUid, now, requireStoredGrant }) => {
+    if (requireStoredGrant) {
+      return resolveOwnerModelBrokerGrant({ ...opts, gatewayId, ownerUid: ownerUid ?? undefined, now, requireStoredGrant });
+    }
     const authorization = await readGatewayAuthorizationInStore(opts.state, gatewayId);
     if (!authorization) {
       throw new Error(`durable root config unavailable for gateways/${gatewayId}`);

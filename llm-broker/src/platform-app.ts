@@ -138,6 +138,7 @@ export function createPlatformLlmBrokerApp(sources: PlatformLlmBrokerSources): e
     }),
     rails,
     resolveGrant,
+    requireOwnerGrants: env.LLM_BROKER_REQUIRE_OWNER_GRANTS === "true",
     resolveOwnerAccess: createModelBrokerOwnerAccessResolver(state),
     log,
     onMeteringError: (err) => logger.error("llm-broker usage metering failed", { err }),

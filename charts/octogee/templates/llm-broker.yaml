@@ -120,6 +120,8 @@ spec:
               value: {{ .Values.llmBroker.vertex.location | quote }}
             - name: PLATFORM_VERTEX_MODEL_PRICES
               value: {{ required "llmBroker.vertex.modelPrices is required" .Values.llmBroker.vertex.modelPrices | toJson | quote }}
+            - name: LLM_BROKER_REQUIRE_OWNER_GRANTS
+              value: {{ .Values.global.requireOwnerGrants | quote }}
             - name: LLM_BROKER_VERTEX_HOUSE_MODEL
               value: {{ .Values.llmBroker.vertex.houseModel | quote }}
             - name: ANTHROPIC_API_KEY

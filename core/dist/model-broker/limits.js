@@ -1,5 +1,11 @@
 import { readGatewayAuthorizationInStore, } from "../gateway-live-release.js";
 import { normalizeModelBrokerTokenLimits, normalizeModelBrokerTokenPolicy, } from "./tokens.js";
+export class MissingOwnerModelBrokerGrantError extends Error {
+    constructor() {
+        super("model broker owner grant required");
+        this.name = "MissingOwnerModelBrokerGrantError";
+    }
+}
 function finiteNumber(value) {
     return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
@@ -39,12 +45,24 @@ async function readGatewayLimitOverrides(state, gatewayId, authorization) {
         ...(requestsPerMinute === null ? {} : { requestsPerMinute }),
     };
 }
-function applyStoredOwnerGrant(storedGrant, overrides) {
+function tighterLimit(owner, gateway) {
+    if (gateway == null)
+        return owner;
+    return owner === null ? gateway : Math.min(owner, gateway);
+}
+function storedGrantLimits(limits, overrides, requireStoredGrant) {
+    if (!requireStoredGrant)
+        return normalizeModelBrokerTokenLimits({ ...limits, ...overrides });
+    const owner = normalizeModelBrokerTokenLimits(limits);
     return {
-        limits: normalizeModelBrokerTokenLimits({
-            ...storedGrant.limits,
-            ...overrides,
-        }),
+        spendWindowUsd: tighterLimit(owner.spendWindowUsd, overrides.spendWindowUsd),
+        spendWeekUsd: tighterLimit(owner.spendWeekUsd, overrides.spendWeekUsd),
+        requestsPerMinute: tighterLimit(owner.requestsPerMinute, overrides.requestsPerMinute),
+    };
+}
+function applyStoredOwnerGrant(storedGrant, overrides, requireStoredGrant) {
+    return {
+        limits: storedGrantLimits(storedGrant.limits, overrides, requireStoredGrant),
         policy: normalizeModelBrokerTokenPolicy(storedGrant.policy),
         rail: storedGrant.rail,
         fundedBudget: storedGrant.fundedBudget ?? null,
@@ -57,9 +75,11 @@ export async function resolveOwnerModelBrokerGrant(input) {
     if (input.ownerUid && input.ownerGrants) {
         const stored = await input.ownerGrants.getOwnerGrant(input.ownerUid);
         if (stored) {
-            return applyStoredOwnerGrant(stored.grant, overrides);
+            return applyStoredOwnerGrant(stored.grant, overrides, input.requireStoredGrant === true);
         }
     }
+    if (input.ownerUid && input.requireStoredGrant)
+        throw new MissingOwnerModelBrokerGrantError();
     const tier = await readOwnerProfile(input.accounts, input.ownerUid, input.now, input.rails);
     const rail = tier?.rail ?? input.rails.defaultRailId;
     const limits = normalizeModelBrokerTokenLimits({
@@ -146,7 +166,10 @@ export function createCachedOwnerModelBrokerGrantResolver(opts) {
         }
         opts.log?.("llm-broker grant cache swept", { evicted, remaining: cache.size });
     };
-    const resolve = async ({ gatewayId, ownerUid, now }) => {
+    const resolve = async ({ gatewayId, ownerUid, now, requireStoredGrant }) => {
+        if (requireStoredGrant) {
+            return resolveOwnerModelBrokerGrant({ ...opts, gatewayId, ownerUid: ownerUid ?? undefined, now, requireStoredGrant });
+        }
         const authorization = await readGatewayAuthorizationInStore(opts.state, gatewayId);
         if (!authorization) {
             throw new Error(`durable root config unavailable for gateways/${gatewayId}`);
