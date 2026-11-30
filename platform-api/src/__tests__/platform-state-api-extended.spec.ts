@@ -48,6 +48,51 @@ function appWith(deps: PlatformStateApiDeps, boundTenant: BoundTenant = PRODUCT_
 }
 
 describe("/internal/platform extended API", () => {
+  describe.each([
+    {
+      endpoint: "teams", body: { name: "example-team", displayName: "Example team", type: "I" },
+      path: "/teams/name/example-team", resource: { id: MM_TEAM_ID, name: "example-team", type: "I" },
+      create: { name: "example-team", display_name: "Example team", type: "I" },
+    },
+    {
+      endpoint: "channels", body: { teamId: MM_TEAM_ID, name: "general", displayName: "General", type: "O", purpose: "Discussion" },
+      path: `/teams/${MM_TEAM_ID}/channels/name/general`, resource: { id: MM_CH_ID, team_id: MM_TEAM_ID, name: "general", type: "O" },
+      create: { team_id: MM_TEAM_ID, name: "general", display_name: "General", type: "O", purpose: "Discussion" },
+    },
+  ])("ensure Mattermost $endpoint", ({ endpoint, body, path, resource, create }) => {
+    const request = { method: "POST", path: `/internal/platform/mattermost/${endpoint}/ensure`, body } as const;
+    const absent = Object.assign(new Error("not found"), { status: 404 });
+    const app = (mmApi: PlatformStateApiDeps["mmApi"]) => appWith({ store: createDocumentFixtureStore({}), mmApi });
+
+    it("reads the existing active resource or creates it with its requested metadata", async () => {
+      const mmApi = vi.fn().mockResolvedValueOnce(resource).mockRejectedValueOnce(absent).mockResolvedValueOnce(resource);
+      const router = app(mmApi);
+      for (let i = 0; i < 2; i++) {
+        const result = await dispatch(router, request);
+        expect(result.status).toBe(200);
+        expect(result.body).toEqual({ id: resource.id });
+      }
+      expect(mmApi.mock.calls).toEqual([[path], [path], [`/${endpoint}`, "POST", create]]);
+    });
+
+    it.each([400, 409])("retrieves the concurrent winner after Mattermost reports %i", async (status) => {
+      const mmApi = vi.fn().mockRejectedValueOnce(absent)
+        .mockRejectedValueOnce(Object.assign(new Error("name taken"), { status })).mockResolvedValueOnce(resource);
+      expect((await dispatch(app(mmApi), request)).body).toEqual({ id: resource.id });
+      expect(mmApi).toHaveBeenLastCalledWith(path);
+    });
+
+    it("rejects an incompatible resource, invalid name, or failed upstream creation", async () => {
+      const mmApi = vi.fn().mockResolvedValueOnce({ ...resource, type: "P" })
+        .mockRejectedValueOnce(absent).mockRejectedValueOnce(new Error("upstream failure"));
+      const router = app(mmApi);
+      expect((await dispatch(router, request)).status).toBe(409);
+      expect((await dispatch(router, { ...request, body: { ...body, name: "../wrong" } })).status).toBe(400);
+      expect((await dispatch(router, request)).status).toBe(500);
+      expect(mmApi).toHaveBeenCalledTimes(3);
+    });
+  });
+
   it("authorizes conversations and maps channel types to peerKind, rejecting forbidden or deleted channels", async () => {
     const store = createDocumentFixtureStore({});
     const getJson = vi.fn(async () => ({ id: MM_CH_ID, type: "P", delete_at: 0 }));
@@ -750,13 +795,13 @@ describe("/internal/platform extended API", () => {
     const postAsCoach = await dispatch(app, {
       method: "POST",
       path: "/internal/platform/mattermost/posts",
-      body: { channelId: MM_CH_ID, message: "Hello from coach", as: "coach", uid: "u-alice" },
+      body: { channelId: MM_CH_ID, message: "Hello from coach", pendingPostId: "welcome:abc", as: "coach", uid: "u-alice" },
     });
     expect(postAsCoach.status).toBe(201);
     expect(mmApi).toHaveBeenCalledWith(
       "/posts",
       "POST",
-      { channel_id: MM_CH_ID, message: "Hello from coach" },
+      { channel_id: MM_CH_ID, message: "Hello from coach", pending_post_id: "welcome:abc" },
       "coach-secret-token",
     );
 

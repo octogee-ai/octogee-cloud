@@ -1,4 +1,5 @@
 import type { Router, Response } from "express";
+import { mountMattermostEnsureRoutes } from "./mattermost-ensure.js";
 import { projectAgentSecretDocId } from "@octogee/core/mattermost/project-agent";
 import { isValidProjectId } from "@octogee/shared/types/identity";
 import {
@@ -47,6 +48,15 @@ function extractMmUserId(body: unknown): string | null {
   if (!isPlainObject(body)) return null;
   const candidate = body.mmUserId ?? body.userId;
   return isValidMmId(candidate) ? candidate : null;
+}
+
+function invalidPostOption({ rootId, pendingPostId, props }: Record<string, unknown>): string | undefined {
+  if (rootId !== undefined && rootId !== "" && !isValidMmId(rootId)) return "invalid_root_id";
+  if (pendingPostId !== undefined && (typeof pendingPostId !== "string" || !/^[A-Za-z0-9._:-]{1,128}$/u.test(pendingPostId))) {
+    return "invalid_pending_post_id";
+  }
+  if (props !== undefined && !isPlainObject(props)) return "invalid_post_props";
+  return undefined;
 }
 
 async function resolvePostToken(
@@ -373,6 +383,7 @@ export function mountPlatformMattermostAdminRoutes(router: Router, deps: Platfor
   router.delete("/mattermost/channels/:channelId/members/:mmUserId", handleRemoveChannelMember);
   router.delete("/mattermost/channels/:channelId/members", handleRemoveChannelMember);
 
+  mountMattermostEnsureRoutes(router, deps);
   mountMattermostTeamRoutes(router, deps);
 
   router.get("/mattermost/channels/:channelId/posts", asyncRoute(async (req, res) => {
@@ -399,17 +410,14 @@ export function mountPlatformMattermostAdminRoutes(router: Router, deps: Platfor
       res.status(400).json({ error: "invalid_post_input" });
       return;
     }
-    const { channelId, message, rootId, props } = req.body;
+    const { channelId, message, rootId, props, pendingPostId } = req.body;
     if (!isValidMmId(channelId) || !isNonEmptyString(message) || message.length > MAX_POST_MESSAGE) {
       res.status(400).json({ error: "invalid_post_input" });
       return;
     }
-    if (rootId !== undefined && rootId !== "" && !isValidMmId(rootId)) {
-      res.status(400).json({ error: "invalid_root_id" });
-      return;
-    }
-    if (props !== undefined && !isPlainObject(props)) {
-      res.status(400).json({ error: "invalid_post_props" });
+    const error = invalidPostOption(req.body);
+    if (error) {
+      res.status(400).json({ error });
       return;
     }
     const sender = await resolvePostToken(deps, req.body);
@@ -425,6 +433,7 @@ export function mountPlatformMattermostAdminRoutes(router: Router, deps: Platfor
         message,
         ...(isValidMmId(rootId) ? { root_id: rootId } : {}),
         ...(props ? { props } : {}),
+        ...(pendingPostId !== undefined ? { pending_post_id: pendingPostId } : {}),
       },
       sender.token,
     );
