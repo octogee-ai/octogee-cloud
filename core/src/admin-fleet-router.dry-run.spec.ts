@@ -364,6 +364,10 @@ describe("every changing route", () => {
     "POST /users": { method: "post", path: "/users", body: { name: "lin", email: "lin@example.com" } },
     "POST /users/:uid/one-time-passwords": { method: "post", path: "/users/uid-ada/one-time-passwords" },
     "POST /users/:uid/delete": { method: "post", path: "/users/uid-ada/delete", body: { eraseNow: false } },
+    "POST /users/:uid/first-placement": {
+      method: "post", path: "/users/uid-bo/first-placement",
+      body: { gatewayId: "shared-b", slug: "bo", expectedTargetUsersAtMost: 0 },
+    },
     "POST /users/:uid/assign": {
       method: "post", path: "/users/uid-bo/assign", body: { gatewayId: "shared-b" },
       seed: () => ({ ...FLEET, "users/uid-bo": { username: "bo", onboardingStep: "complete", provisioning: { status: "complete", openclaw: { slug: "bo" } } } }),
