@@ -96,6 +96,7 @@ function triggerAgentModelSync(args: {
   const projection = byotSnapshotProjection(args.credential, args.agentModels);
   const user = (args.req.user ?? {}) as Record<string, unknown>;
   triggerGatewayModelCredentialSync({
+    ownerUid: args.uid,
     gatewayId,
     userData: {
       byotActive: projection.byotActive,

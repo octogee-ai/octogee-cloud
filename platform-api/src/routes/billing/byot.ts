@@ -57,6 +57,7 @@ function triggerByotSync(args: {
   }
   const user = (args.req.user ?? {}) as Record<string, unknown>;
   triggerGatewayModelCredentialSync({
+    ownerUid: args.req.uid,
     gatewayId,
     userData: {
       byotActive: args.byotActive,
