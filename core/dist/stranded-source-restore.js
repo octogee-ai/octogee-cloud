@@ -62,7 +62,7 @@ function rollbackLeftSourceClosed(steps) {
     const [failed, unmount, resume] = steps.slice(-3);
     const completed = steps.slice(0, -3);
     return [
-        unmount.name === TARGET_UNMOUNTED_STEP && unmount.status === "done",
+        unmount.name === TARGET_UNMOUNTED_STEP && (unmount.status === "done" || unmount.status === "failed"),
         resume.name === INGRESS_RESUMED_STEP && (resume.status === "failed" || resume.status === "done"),
         failed.status === "failed" && FAILURES_BEFORE_STORE_HANDOFF.has(failed.name),
         completed.every((step) => step.status === "done" && !step.name.startsWith(ROLLBACK_STEP_PREFIX)),
@@ -163,7 +163,7 @@ function forwardStateRefusal(operation, stranded) {
     return firstRefusal([
         ...commonForwardStateChecks(operation, stranded),
         [!Array.isArray(operation.steps) || !rollbackLeftSourceClosed(operation.steps), NOT_PROVEN,
-            `the recorded steps of operation ${id} do not show its target unmounted and its source ingress left to resume`],
+            `the recorded steps of operation ${id} do not show its target unmount tried and its source ingress left to resume`],
         [earlierAttempts(operation).some(leftRollbackUnfinished), NOT_PROVEN, `an earlier attempt of operation ${id} did not finish its rollback`],
     ]);
 }
@@ -223,20 +223,24 @@ function sharedFinalCopyRefusal(operation, stranded) {
             `operation ${id} holds a forward recovery checkpoint, but its recorded attempts do not show one failed final copy after a completed flush`],
     ]);
 }
-function sharedGatewaysRefusal(gateways, stranded, targetGatewayId, now) {
-    const heartbeat = gateways.targetRuntime?.heartbeat;
+function targetMountRefusal(targetRuntime, slug, targetGatewayId, now) {
+    const heartbeat = targetRuntime?.heartbeat;
     const observedAt = heartbeat?.lastHeartbeatAt;
     const current = typeof observedAt === "number" && now - observedAt <= GATEWAY_UNREACHABLE_AFTER_MS;
-    const holds = (slugs) => (slugs ?? []).includes(stranded.slug);
+    const holds = (slugs) => (slugs ?? []).includes(slug);
+    return firstRefusal([
+        [!current, NOT_PROVEN, `no current heartbeat from ${targetGatewayId} shows whether it mounts ${slug}`],
+        [current && (holds(heartbeat?.mountedCustomers) || holds(heartbeat?.migratingIn)), STATE_CHANGED,
+            `${targetGatewayId} reports ${slug} mounted`],
+    ]);
+}
+function sharedGatewaysRefusal(gateways, stranded, targetGatewayId, now) {
     return firstRefusal([
         [gateways.source.gatewayClass !== "shared", NOT_PROVEN,
             `gateway ${stranded.gatewayId} is not a shared gateway; only a move between shared gateways keeps its agent stores with one owner`],
         [gateways.target?.gatewayClass !== "shared", NOT_PROVEN,
             `gateway ${targetGatewayId} is not a shared gateway; only a move between shared gateways keeps its agent stores with one owner`],
-        [!current, NOT_PROVEN, `no current heartbeat from ${targetGatewayId} shows whether it mounts ${stranded.slug}`],
-        [current && (holds(heartbeat?.mountedCustomers) || holds(heartbeat?.migratingIn)), STATE_CHANGED,
-            `${targetGatewayId} reports ${stranded.slug} mounted`],
-    ]);
+    ]) ?? targetMountRefusal(gateways.targetRuntime, stranded.slug, targetGatewayId, now);
 }
 function inFlightRefusal(active, stranded) {
     const blocking = active.find((operation) => {
@@ -257,6 +261,9 @@ function quiescingAssignment(uid, assignments) {
         refuse([NOT_STRANDED, `the quiescing assignment of ${uid} on ${stranded.gatewayId} names no operation`]);
     }
     return stranded;
+}
+function leftTargetUnmountUnconfirmed(move, shape) {
+    return shape !== SHARED_FINAL_COPY && move.steps.at(-2)?.status !== "done";
 }
 async function readSharedGateways(tx, source, targetGatewayId) {
     const [target, targetRuntime] = await Promise.all([
@@ -310,6 +317,7 @@ async function inspectStrandedSource(tx, uid, now) {
         sharedSource: root.gatewayClass === "shared",
         failedStep: shape === SHARED_FINAL_COPY ? STORE_HANDOFF_STEP : move.steps.at(-3).name,
         shape,
+        targetUnmountUnconfirmed: leftTargetUnmountUnconfirmed(move, shape),
         movePending: move.status === "pending",
         moveRevision: move.revision,
         moveError: move.error,
@@ -428,6 +436,20 @@ async function discardTargetCopy(deps, source) {
         deps.log(`[stranded-source] ⚠ ${targetGatewayId} still had ${slug} mounted under operation ${operationId}; the unmount removed it before the source reopens`);
     }
 }
+async function confirmTargetUnmounted(deps, source) {
+    const { uid, slug, operationId, targetGatewayId } = source;
+    await discardTargetCopy(deps, source);
+    const runtime = await deps.store.transaction({ label: "stranded-source.read-target", readOnly: true }, (tx) => tx.fleetRegistry.get(targetGatewayId));
+    const refusal = targetMountRefusal(runtime, slug, targetGatewayId, clock(deps));
+    if (refusal !== null) {
+        const [reasonCode, reason] = refusal;
+        const message = `the target unmount of operation ${operationId} is not confirmed: ${reason}; ` +
+            `the repair repeats the unmount and reopens the source once a current heartbeat from ${targetGatewayId} no longer lists ${slug}`;
+        deps.log(`[stranded-source] ❌ ${message}; uid=${uid} stays quiescing under operation ${operationId}`);
+        refuse([reasonCode, message]);
+    }
+    deps.log(`[stranded-source] confirmed ${targetGatewayId} no longer serves ${slug} after operation ${operationId} left its target unmount unconfirmed`);
+}
 async function readSourceHome(deps, source) {
     const { uid, slug, gatewayId, operationId } = source;
     try {
@@ -467,8 +489,11 @@ export async function restoreStrandedSourceServing(deps, expected) {
     let sourceIngress = "resumed";
     if (inspected.shape === SHARED_FINAL_COPY)
         sourceIngress = await reopenAfterFinalCopy(deps, inspected);
-    else
+    else {
+        if (inspected.targetUnmountUnconfirmed)
+            await confirmTargetUnmounted(deps, source);
         await resumeSourceIngress(deps, source);
+    }
     const schedulesRestored = await restoreSchedules(deps, inspected, sourceIngress === "resumed" ? deps.restoreSourceSchedules : deps.settleSchedulesWithoutHome);
     let sourceDraining;
     let newMoveEpoch;
