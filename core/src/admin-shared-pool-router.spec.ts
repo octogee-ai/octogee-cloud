@@ -266,8 +266,22 @@ describe("POST /shared-gateways/:id/desired-status", () => {
     }
   });
 
-  it("refuses a shared gateway an operator added", async () => {
+  it("manages a shared gateway an operator added", async () => {
     seedMember("shared-aaaaaaaaaaaa", { createdBy: "operator:ada" });
+    seedAutomationState(3);
+
+    const res = await send({}).expect(200);
+
+    expect(res.body).toMatchObject({
+      gatewayId: "shared-aaaaaaaaaaaa",
+      fromDesiredStatus: "running",
+      toDesiredStatus: "draining",
+    });
+    expect(records.get("gateways/shared-aaaaaaaaaaaa")).toMatchObject({ desiredStatus: "draining" });
+  });
+
+  it("refuses a non-shared or owner-bound gateway", async () => {
+    seedMember("shared-aaaaaaaaaaaa", { gatewayClass: "isolated", ownerUid: "u1" });
     seedAutomationState(3);
 
     const res = await send({}).expect(409);

@@ -189,6 +189,7 @@ import {
   type ReleaseDigestManifest,
   centralGatewayReleasePayload,
   ReleaseDigestManifestNotFoundError,
+  resolveImmutableGatewayRelease,
 } from "./artifact-registry.js";
 
 export interface FleetLogger {
@@ -4899,6 +4900,8 @@ export function addAdminFleetRoutes(
   addAdminSharedPoolRoutes(router, {
     store,
     observeNativeReturnSharedDrains: deps.releaseEnvironment === "test",
+    releaseEnvironment: deps.releaseEnvironment,
+    releaseAuthority: deps.releaseAuthority,
     platformArtifact: deps.platformArtifact,
     readInstalledSharedRelease: deps.readInstalledSharedRelease,
     controllerStartedAt: deps.controllerStartedAt,
@@ -4910,8 +4913,22 @@ export function addAdminFleetRoutes(
   addAdminPlacementOwnerRoutes(router, { store, journal: runAdminFleetMutation, log: (message) => logger.info(message) });
   if (deps.placement) addAdminPlacementRoutes(router, { ...deps.placement, store, journal: runAdminFleetMutation });
   if (deps.placementShared) addAdminPlacementSharedRoutes(router, { ...deps.placementShared, store, journal: runAdminFleetMutation });
-  if (deps.isolated) addAdminPlacementIsolatedRoutes(router, { store, releaseEnvironment: deps.releaseEnvironment, journal: runAdminFleetMutation, accounts: deps.accounts, capabilities: deps.isolated, log: (message) => deps.logger.info(message), warn: (message) => deps.logger.warn(message) });
+  if (deps.isolated) addAdminPlacementIsolatedRoutes(router, { store, releaseEnvironment: deps.releaseEnvironment, releaseAuthority: deps.releaseAuthority, journal: runAdminFleetMutation, accounts: deps.accounts, capabilities: deps.isolated, log: (message) => deps.logger.info(message), warn: (message) => deps.logger.warn(message) });
   if (deps.strandedSource) addAdminStrandedSourceRoutes(router, { ...deps.strandedSource, store, journal: runAdminFleetMutation, log: (message) => logger.info(message) });
+
+  router.get("/gateway-releases/:sourceSha", async (req, res, next) => {
+    try {
+      const resolved = await resolveImmutableGatewayRelease(deps, req.params.sourceSha);
+      if ("error" in resolved) {
+        res.status(resolved.error.status).json(resolved.error.body);
+        return;
+      }
+      const { sourceSha, manifestDigest, openclawVersion, openclawSourceSha, payloadHash, payload } = resolved.ok;
+      res.json({ sourceSha, manifestDigest, openclawVersion, openclawSourceSha, payloadHash, payload });
+    } catch (error) {
+      next(error);
+    }
+  });
 
   async function handleActiveUserDeletion(input: {
     req: Request;
@@ -6178,8 +6195,20 @@ router.get(
   router.post("/users/:uid/isolated-gateway", async (req, res, next) => {
     try {
       const uid = req.params.uid as string;
-      const sizingProfile = ((req.body ?? {}) as { sizingProfile?: unknown }).sizingProfile;
-      const planned = await planOperatorIsolatedGateway(store, { uid, sizingProfile });
+      const body = (req.body ?? {}) as { sizingProfile?: unknown; sourceSha?: unknown };
+      const sizingProfile = body.sizingProfile;
+      let artifactOverride: GatewayArtifact | undefined;
+      let sourceSha: string | undefined;
+      if (body.sourceSha !== undefined) {
+        const resolved = await resolveImmutableGatewayRelease(deps, body.sourceSha);
+        if ("error" in resolved) {
+          res.status(resolved.error.status).json(resolved.error.body);
+          return;
+        }
+        artifactOverride = resolved.ok.artifact;
+        sourceSha = resolved.ok.sourceSha;
+      }
+      const planned = await planOperatorIsolatedGateway(store, { uid, sizingProfile, artifactOverride });
       if ("refusal" in planned) {
         res.status(planned.refusal.status).json(planned.refusal.body);
         return;
@@ -6197,6 +6226,7 @@ router.get(
           uid,
           sizingProfile: planned.sizingKey,
           fromGatewayId: planned.sourceGatewayId,
+          ...(sourceSha === undefined ? {} : { sourceSha }),
         },
         classifyResult: (result) => result.status >= 400
           ? { outcome: "failed", error: String(result.body.error) }
@@ -6204,6 +6234,7 @@ router.get(
         action: () => giveOperatorIsolatedGateway(store, {
           uid,
           sizingProfile,
+          artifactOverride,
           actor: (req as ActorRequest).uid ?? "unknown",
           allocationId,
           now: Date.now(),

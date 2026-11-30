@@ -43,7 +43,7 @@ import { OperationAuditIdempotencyConflictError } from "./operation-audit.js";
 import { failedRetirementOf, giveOperatorIsolatedGateway, movesTouchingGateway, rearmFailedRetirement, isolatedGatewayRetireRefusal, operatorAllocationId, ownIsolatedGatewayTargetRefusal, planOperatorIsolatedGateway, } from "./operator-isolated-gateway.js";
 import { readReleaseStatus, summarizeReleaseStatus } from "./release-status.js";
 import { assertResumableParkedOperation, ParkedOperationResumeRefused, parkedOperationViews, resumeParkedOperationInTransaction, } from "./operation-stall-park.js";
-import { centralGatewayReleasePayload, ReleaseDigestManifestNotFoundError, } from "./artifact-registry.js";
+import { centralGatewayReleasePayload, ReleaseDigestManifestNotFoundError, resolveImmutableGatewayRelease, } from "./artifact-registry.js";
 function rejectPersistenceInBody(body) {
     if (body.persistence === undefined)
         return null;
@@ -3395,6 +3395,8 @@ export function addAdminFleetRoutes(router, deps) {
     addAdminSharedPoolRoutes(router, {
         store,
         observeNativeReturnSharedDrains: deps.releaseEnvironment === "test",
+        releaseEnvironment: deps.releaseEnvironment,
+        releaseAuthority: deps.releaseAuthority,
         platformArtifact: deps.platformArtifact,
         readInstalledSharedRelease: deps.readInstalledSharedRelease,
         controllerStartedAt: deps.controllerStartedAt,
@@ -3409,9 +3411,23 @@ export function addAdminFleetRoutes(router, deps) {
     if (deps.placementShared)
         addAdminPlacementSharedRoutes(router, { ...deps.placementShared, store, journal: runAdminFleetMutation });
     if (deps.isolated)
-        addAdminPlacementIsolatedRoutes(router, { store, releaseEnvironment: deps.releaseEnvironment, journal: runAdminFleetMutation, accounts: deps.accounts, capabilities: deps.isolated, log: (message) => deps.logger.info(message), warn: (message) => deps.logger.warn(message) });
+        addAdminPlacementIsolatedRoutes(router, { store, releaseEnvironment: deps.releaseEnvironment, releaseAuthority: deps.releaseAuthority, journal: runAdminFleetMutation, accounts: deps.accounts, capabilities: deps.isolated, log: (message) => deps.logger.info(message), warn: (message) => deps.logger.warn(message) });
     if (deps.strandedSource)
         addAdminStrandedSourceRoutes(router, { ...deps.strandedSource, store, journal: runAdminFleetMutation, log: (message) => logger.info(message) });
+    router.get("/gateway-releases/:sourceSha", async (req, res, next) => {
+        try {
+            const resolved = await resolveImmutableGatewayRelease(deps, req.params.sourceSha);
+            if ("error" in resolved) {
+                res.status(resolved.error.status).json(resolved.error.body);
+                return;
+            }
+            const { sourceSha, manifestDigest, openclawVersion, openclawSourceSha, payloadHash, payload } = resolved.ok;
+            res.json({ sourceSha, manifestDigest, openclawVersion, openclawSourceSha, payloadHash, payload });
+        }
+        catch (error) {
+            next(error);
+        }
+    });
     async function handleActiveUserDeletion(input) {
         const lifecycle = input.lifecycle;
         if (!userDeletionIsActive(lifecycle))
@@ -4633,8 +4649,20 @@ export function addAdminFleetRoutes(router, deps) {
     router.post("/users/:uid/isolated-gateway", async (req, res, next) => {
         try {
             const uid = req.params.uid;
-            const sizingProfile = (req.body ?? {}).sizingProfile;
-            const planned = await planOperatorIsolatedGateway(store, { uid, sizingProfile });
+            const body = (req.body ?? {});
+            const sizingProfile = body.sizingProfile;
+            let artifactOverride;
+            let sourceSha;
+            if (body.sourceSha !== undefined) {
+                const resolved = await resolveImmutableGatewayRelease(deps, body.sourceSha);
+                if ("error" in resolved) {
+                    res.status(resolved.error.status).json(resolved.error.body);
+                    return;
+                }
+                artifactOverride = resolved.ok.artifact;
+                sourceSha = resolved.ok.sourceSha;
+            }
+            const planned = await planOperatorIsolatedGateway(store, { uid, sizingProfile, artifactOverride });
             if ("refusal" in planned) {
                 res.status(planned.refusal.status).json(planned.refusal.body);
                 return;
@@ -4652,6 +4680,7 @@ export function addAdminFleetRoutes(router, deps) {
                     uid,
                     sizingProfile: planned.sizingKey,
                     fromGatewayId: planned.sourceGatewayId,
+                    ...(sourceSha === undefined ? {} : { sourceSha }),
                 },
                 classifyResult: (result) => result.status >= 400
                     ? { outcome: "failed", error: String(result.body.error) }
@@ -4659,6 +4688,7 @@ export function addAdminFleetRoutes(router, deps) {
                 action: () => giveOperatorIsolatedGateway(store, {
                     uid,
                     sizingProfile,
+                    artifactOverride,
                     actor: req.uid ?? "unknown",
                     allocationId,
                     now: Date.now(),

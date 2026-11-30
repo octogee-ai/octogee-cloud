@@ -1,4 +1,5 @@
 import { type ReleasePayload } from "@octogee/shared/types/gateway-releases";
+import { type GatewayArtifact } from "./gateway-live-release.js";
 export interface GatewayBuild {
     tag: string;
     pushedAt: string;
@@ -28,6 +29,7 @@ export declare function ensureKeepTag(opts: Omit<PinOpts, "tag"> & {
 /** Release a `keep-<env>-<tag>` pin (image becomes eligible for the time-based
  *  cleanup once no env still pins it). Idempotent — 404 is already-gone. */
 export declare function removeKeepTag(opts: PinOpts): Promise<void>;
+export declare function isFullSourceSha(value: unknown): value is string;
 export interface ReleaseDigestManifest {
     desktopImage?: unknown;
     sourceSha: string;
@@ -41,6 +43,27 @@ export interface ReleaseDigestManifest {
     };
 }
 export declare function centralGatewayReleasePayload(manifest: ReleaseDigestManifest): ReleasePayload;
+export interface ResolvedGatewayRelease {
+    readonly sourceSha: string;
+    readonly manifestDigest: string;
+    readonly openclawVersion: string;
+    readonly openclawSourceSha: string | null;
+    readonly payloadHash: string;
+    readonly payload: ReleasePayload;
+    readonly artifact: GatewayArtifact;
+}
+export interface GatewayReleaseLookupError {
+    readonly status: number;
+    readonly body: Record<string, unknown>;
+}
+export declare function resolveImmutableGatewayRelease(deps: {
+    readonly releaseEnvironment?: "test" | "prod" | null;
+    readonly releaseAuthority?: CentralReleaseAuthority;
+}, sourceSha: unknown): Promise<{
+    ok: ResolvedGatewayRelease;
+} | {
+    error: GatewayReleaseLookupError;
+}>;
 export interface ReleaseDigestAlias {
     alias: string;
     intendedTarget: string;

@@ -1,5 +1,6 @@
 import type { Router } from "express";
 import type { AdminFleetMutationRunner } from "./admin-fleet-router.js";
+import { type CentralReleaseAuthority } from "./artifact-registry.js";
 import { type HomeCapabilitiesFactory, type IsolatedLifecycleDeps } from "./isolated-gateway-lifecycle/index.js";
 import type { PlatformStateStore } from "./platform-state/store.js";
 import type { UserAccountReader } from "./user-account.js";
@@ -16,6 +17,7 @@ export interface AdminIsolatedCapabilities {
 }
 export interface AdminPlacementIsolatedRouterDeps {
     releaseEnvironment?: "test" | "prod" | null;
+    releaseAuthority?: CentralReleaseAuthority;
     store: PlatformStateStore;
     journal: AdminFleetMutationRunner;
     accounts: Pick<UserAccountReader, "get">;

@@ -157,7 +157,7 @@ async function sourceRefusalOrArtifact(
 
 export async function planOperatorIsolatedGateway(
   reader: Reader,
-  input: { uid: string; sizingProfile: unknown },
+  input: { uid: string; sizingProfile: unknown; artifactOverride?: GatewayArtifact },
 ): Promise<GivePlan | { refusal: OperatorIsolatedGatewayAnswer }> {
   const named = await resolveIsolatedSizingProfile(reader, input.sizingProfile);
   if ("refusal" in named) return named;
@@ -166,7 +166,7 @@ export async function planOperatorIsolatedGateway(
   if (refused) return refused;
   const source = await sourceRefusalOrArtifact(reader, input.uid, user!.gateway?.gatewayId ?? null);
   if ("refusal" in source) return source;
-  return { ...named, ...source, uid: input.uid, slug: user!.slug! };
+  return { ...named, ...source, artifact: input.artifactOverride ?? source.artifact, uid: input.uid, slug: user!.slug! };
 }
 
 export function operatorIsolatedGatewayConfig(input: {
@@ -209,7 +209,7 @@ export function operatorIsolatedGatewayConfig(input: {
 
 export async function giveOperatorIsolatedGateway(
   store: PlatformStateStore,
-  input: { uid: string; sizingProfile: unknown; actor: string; allocationId: string; now: number },
+  input: { uid: string; sizingProfile: unknown; actor: string; allocationId: string; now: number; artifactOverride?: GatewayArtifact },
 ): Promise<OperatorIsolatedGatewayAnswer> {
   return store.transaction({ label: "admin.fleet.giveIsolatedGateway" }, async (transaction) => {
     const plan = await planOperatorIsolatedGateway(transaction, input);
