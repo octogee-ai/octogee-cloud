@@ -21,7 +21,7 @@ describe.skipIf(!dsn)("provisioning service conformance with several replicas", 
 
   it("loses no work when a replica holding leases is killed, and another replica takes them over", async () => {
     const uids = Array.from({ length: 60 }, (_, index) => `kill-${index}`);
-    await Promise.all(uids.map((uid, index) => implementation.request("PUT", `/v1/users/${uid}/provisioning`, { body: { spec: spec(uid) }, replica: index % 2 })));
+    await Promise.all(uids.map((uid, index) => implementation.request("PUT", `/v1/users/${uid}/provisioning`, { body: { sourceRevision: "1", spec: spec(uid) }, replica: index % 2 })));
     let held = 0;
     for (let tries = 0; held === 0 && tries < 200; tries += 1) {
       held = await gauge(implementation.replicas[1].url, "provisioning_leases_held");

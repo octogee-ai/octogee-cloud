@@ -11,9 +11,9 @@ The types are `@octogee/shared/types/provisioning-service`.
 
 | Method and path | Effect | Answers |
 | --- | --- | --- |
-| `PUT /v1/users/{uid}/provisioning` | Body `{ spec, expectedResourceVersion? }`. Creates or replaces the spec; `generation` grows only when the spec differs; work is enqueued in the same transaction. | `201` created, `202` changed, `200` unchanged; body is the `UserProvisioning` |
+| `PUT /v1/users/{uid}/provisioning` | Body `{ spec, sourceRevision, expectedResourceVersion? }`. Creates or replaces the spec; `generation` grows only when the spec differs; work is enqueued in the same transaction. | `201` created, `202` changed, `200` unchanged; body is the `UserProvisioning`; `409 stale-source-revision` |
 | `GET /v1/users/{uid}/provisioning` | Read one. `?waitForGeneration=N&timeoutSeconds=T` holds until `status.observedGeneration >= N` or the work parks. | `200`, `404` |
-| `DELETE /v1/users/{uid}/provisioning` | Stops managing the user and its git keys, at a new resource version that the watch reports as a deletion. A waiter on the user answers `404`. Deletes nothing in the chat or git host. | `204`, `409 work-running` |
+| `DELETE /v1/users/{uid}/provisioning` | Body `{ sourceRevision }`. Stops managing the user and its git keys, at a new resource version that the watch reports as a deletion. A waiter on the user answers `404`. Deletes nothing in the chat or git host. | `204`, `409 work-running`, `409 stale-source-revision` |
 | `GET /v1/provisionings` | List: `?ready=true\|false&reason=<Reason>&workState=queued\|running\|retrying\|parked&limit=&pageToken=`. Answers `{ items, resourceVersion, nextPageToken? }`. | `200` |
 | `GET /v1/provisionings?watch=true&resourceVersion=V&timeoutSeconds=T&limit=L` | Returns at once with the changes after `V`, oldest first and at most `L` (default and maximum 500), or holds until one happens or the timeout passes. Answers `{ items, deleted?, resourceVersion }`: `items` are the resources changed, `deleted` is `[{ uid, resourceVersion }]` for each user deleted, present only when there is one. Apply both in `resourceVersion` order, since a uid can be deleted and created again. Ask again from the returned version, which is the last change's when the page was cut short. | `200`, `410 resource-version-expired` |
 | `POST /v1/users/{uid}/provisioning/retry` | Body `{ expectedAttempts? }`. Makes parked or retrying work due now. Honours `Idempotency-Key` for 24 hours. | `202`, `409 precondition-failed`, `409 not-retryable`, `409 idempotency-conflict` |
@@ -26,6 +26,17 @@ The types are `@octogee/shared/types/provisioning-service`.
 | `DELETE /v1/gateways/{gatewayId}/git-keys` | Releases every user's key for every holder of a retired gateway. | `202`; body `{ remaining }`, the gateway's rows not yet released from the git host |
 | `GET /v1/users/{uid}/credentials/{name}` | `{ name, value, version }`, `Cache-Control: no-store`. Names: `agent-chat-token`, `user-chat-token`. | `200`, `404`, `409 not-issued` |
 | `GET /healthz`, `/readyz`, `/metrics` | Unauthenticated, no tenant data. `/readyz` and `/metrics` answer from a database check and work snapshot each replica takes every 5 seconds. | `200`, `503` |
+
+`sourceRevision` is the revision of the caller's record the write was computed
+from, a decimal string below 2^63; the fleet controller sends the user record's
+platform-state revision. The service keeps the latest one on the resource and,
+for each deleted user, the highest one a delete carried. A write or delete older
+than the resource's answers `409 stale-source-revision`, and so does a write
+that would recreate a deleted user from a revision at or below its deletion's.
+So a write computed before a deletion cannot bring the user back, whichever
+process sends it; a readmission carries a newer revision and creates the user
+afresh. A write with an unchanged spec and a newer revision records the
+revision at a new resource version and keeps the generation.
 
 A holder is one gateway pod: `<gatewayId>/<podName>`, URL-encoded as one path
 segment. Each pod holds its own key, so two pods of one gateway, as during a

@@ -36,7 +36,7 @@ describe.skipIf(!dsn)("the work queue", { timeout: 30_000 }, () => {
   });
 
   async function put(uid: string, slug = uid) {
-    return harness.request("PUT", `/v1/users/${uid}/provisioning`, { body: { spec: spec(slug) } });
+    return harness.request("PUT", `/v1/users/${uid}/provisioning`, { body: { sourceRevision: "1", spec: spec(slug) } });
   }
 
   it("coalesces several spec writes into one claim, and two replicas never claim the same user", async () => {
@@ -201,7 +201,7 @@ describe.skipIf(!dsn)("the work queue", { timeout: 30_000 }, () => {
     try {
       slow.service.queue.heartbeat = async () => { throw new Error("connection terminated"); };
       slow.chat.host.setDelay(150);
-      await slow.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+      await slow.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
       await slow.service.worker.tick();
       await slow.service.worker.drain();
       const callsAtEnd = slow.chat.host.calls.length;
@@ -220,7 +220,7 @@ describe.skipIf(!dsn)("the work queue", { timeout: 30_000 }, () => {
     const slow = await createHarness({ queue: { leaseMs: 300 }, heartbeatMs: 10_000 });
     try {
       slow.chat.host.setDelay(150);
-      await slow.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+      await slow.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
       await slow.service.worker.tick();
       await new Promise((resolve) => setTimeout(resolve, 400));
       const [taken] = await new WorkQueue(slow.service.db, { holder: "replica-2", log: slow.log }).claim(1);

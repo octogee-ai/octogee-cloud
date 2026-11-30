@@ -10,6 +10,7 @@ export const PROVISIONING_SYNC_CONCURRENCY = 4;
 export const PROVISIONING_SYNC_RETRY = { baseDelayMs: 5_000, maxDelayMs: 600_000 };
 export const PROVISIONING_SYNC_RESYNC_MS = 10 * 60_000;
 const FLEET_CONTROLLER_ACTOR = "fleet-controller";
+const NO_OBSERVED_SOURCE_REVISION = "0";
 function errorMessage(error) {
     return error instanceof Error ? error.message : String(error);
 }
@@ -109,7 +110,8 @@ function createProvisioningDeleter({ deps, cache, counters, specs, now, retryDel
                 specs.enqueue(uid);
             return;
         }
-        const outcome = await deleteKeepingNewer(cache, uid, () => deps.client.deleteProvisioning(uid));
+        const sourceRevision = cache.get(uid)?.sourceRevision ?? NO_OBSERVED_SOURCE_REVISION;
+        const outcome = await deleteKeepingNewer(cache, uid, () => deps.client.deleteProvisioning(uid, sourceRevision));
         if (outcome === "unnameable") {
             counters.deletes.unnameable += 1;
             deps.log(`[provisioning] ⚠ the provisioning service cannot name ${uid}, so it holds no provisioning of it to delete`);
@@ -172,8 +174,12 @@ export async function markCloudTeardown(store, uid) {
         return "marked";
     });
 }
-async function deleteBetweenSpecWrites(specs, cache, client, uid) {
-    return specs.exclusive(uid, () => deleteKeepingNewer(cache, uid, () => client.deleteProvisioning(uid)));
+async function deleteBetweenSpecWrites(deps, specs, cache, uid) {
+    return specs.exclusive(uid, async () => {
+        const user = await deps.store.users.records.get(uid);
+        const sourceRevision = user?.revision ?? cache.get(uid)?.sourceRevision ?? NO_OBSERVED_SOURCE_REVISION;
+        return deleteKeepingNewer(cache, uid, () => deps.client.deleteProvisioning(uid, sourceRevision));
+    });
 }
 const MIRROR_NOTICES = {
     written: (uid) => `[provisioning] mirrored chat and git results of ${uid}`,
@@ -226,7 +232,7 @@ export function createProvisioningSync(deps) {
         const seen = cache.get(uid);
         if (seen !== undefined && sameProvisioningSpec(seen.spec, spec))
             return "unchanged";
-        const written = await deps.client.putProvisioning(uid, spec);
+        const written = await deps.client.putProvisioning(uid, spec, { sourceRevision: user.revision });
         remember(written.resource);
         if (written.outcome !== "unchanged") {
             deps.log(`[provisioning] ${written.outcome} the spec of ${uid} at generation ${written.resource.generation}`);
@@ -350,7 +356,7 @@ export function createProvisioningSync(deps) {
         },
         observed: (uid) => cache.get(uid),
         markDirty: (uid) => specs.enqueue(uid),
-        deleteProvisioning: (uid) => deleteBetweenSpecWrites(specs, cache, deps.client, uid),
+        deleteProvisioning: (uid) => deleteBetweenSpecWrites(deps, specs, cache, uid),
         specFailures: () => [...failures.values()],
         mirrorRefusals: () => [...refusals.values()].filter((refusal) => cache.has(refusal.uid)),
         resync,

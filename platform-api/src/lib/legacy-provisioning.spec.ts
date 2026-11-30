@@ -40,6 +40,7 @@ function resource(overrides: {
     uid: "uid-lin",
     generation: overrides.generation ?? 1,
     resourceVersion: "7",
+    sourceRevision: "1",
     spec: {
       slug: "lin",
       displayName: { first: "Lin", last: "Wu" },

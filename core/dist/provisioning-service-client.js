@@ -290,7 +290,11 @@ export function createProvisioningServiceClient(options) {
             const response = await request({
                 method: "PUT",
                 path: userPath(uid),
-                body: { spec, ...(putOptions?.expectedResourceVersion === undefined ? {} : { expectedResourceVersion: putOptions.expectedResourceVersion }) },
+                body: {
+                    spec,
+                    sourceRevision: putOptions.sourceRevision,
+                    ...(putOptions.expectedResourceVersion === undefined ? {} : { expectedResourceVersion: putOptions.expectedResourceVersion }),
+                },
             });
             return { outcome: PUT_OUTCOMES[response.status] ?? "unchanged", resource: json(response) };
         },
@@ -306,11 +310,11 @@ export function createProvisioningServiceClient(options) {
             });
             return response.status === 404 ? null : json(response);
         },
-        async deleteProvisioning(uid) {
+        async deleteProvisioning(uid, sourceRevision) {
             if (!isAddressableUid(uid))
                 return "unnameable";
             try {
-                await request({ method: "DELETE", path: userPath(uid), allowNotFound: true });
+                await request({ method: "DELETE", path: userPath(uid), body: { sourceRevision }, allowNotFound: true });
             }
             catch (error) {
                 if (error instanceof ProvisioningServiceError && error.status === 400 && error.code === "invalid-request")

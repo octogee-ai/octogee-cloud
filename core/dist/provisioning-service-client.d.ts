@@ -31,6 +31,10 @@ export declare class ProvisioningServiceError extends Error {
     get transient(): boolean;
 }
 export type DeleteProvisioningOutcome = "deleted" | "unnameable";
+export interface PutProvisioningOptions {
+    readonly sourceRevision: string;
+    readonly expectedResourceVersion?: string;
+}
 export interface PutProvisioningResult {
     readonly outcome: "created" | "changed" | "unchanged";
     readonly resource: UserProvisioning;
@@ -64,11 +68,9 @@ export type ProvisioningChange = {
 export declare function compareResourceVersions(left: string, right: string): number;
 export declare function orderedChanges(page: UserProvisioningWatchResponse): ProvisioningChange[];
 export interface ProvisioningServiceClient {
-    putProvisioning(uid: string, spec: UserProvisioningSpec, options?: {
-        expectedResourceVersion?: string;
-    }): Promise<PutProvisioningResult>;
+    putProvisioning(uid: string, spec: UserProvisioningSpec, options: PutProvisioningOptions): Promise<PutProvisioningResult>;
     getProvisioning(uid: string, options?: GetProvisioningOptions): Promise<UserProvisioning | null>;
-    deleteProvisioning(uid: string): Promise<DeleteProvisioningOutcome>;
+    deleteProvisioning(uid: string, sourceRevision: string): Promise<DeleteProvisioningOutcome>;
     listProvisionings(query?: UserProvisioningListQuery, options?: RequestSignalOptions): Promise<UserProvisioningList>;
     listAllProvisionings(query?: Omit<UserProvisioningListQuery, "pageToken">): Promise<UserProvisioningWatchResponse>;
     watchProvisionings(options: WatchProvisioningsOptions): Promise<UserProvisioningWatchResponse>;

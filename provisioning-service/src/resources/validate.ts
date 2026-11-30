@@ -110,6 +110,15 @@ export function parseGitKeyRelease(value: unknown): string | null {
   return body.expectedPublicKey.trim();
 }
 
+const MAX_SOURCE_REVISION = 9_223_372_036_854_775_807n;
+
+export function parseSourceRevision(value: unknown): bigint {
+  if (typeof value !== "string" || !/^\d{1,19}$/.test(value) || BigInt(value) > MAX_SOURCE_REVISION) {
+    throw invalid("sourceRevision must be a decimal string between 0 and 2^63 - 1");
+  }
+  return BigInt(value);
+}
+
 export function parseGitKeyHolderRelease(value: unknown): Date | null {
   if (value === undefined || value === null) return null;
   const body = object(value, "body");

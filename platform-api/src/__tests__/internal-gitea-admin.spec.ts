@@ -142,6 +142,7 @@ function gitReadyResource(): UserProvisioning {
     uid: "uid-acme",
     generation: 1,
     resourceVersion: "3",
+    sourceRevision: "1",
     spec: {
       slug: "acme",
       displayName: { first: "Ada", last: "Acme" },

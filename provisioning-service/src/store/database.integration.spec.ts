@@ -12,6 +12,11 @@ describe.skipIf(!dsn)("schema migration", { timeout: 30_000 }, () => {
     return db;
   };
 
+  const undoSourceRevisions = async (db: Database) => {
+    await db.pool.query(`ALTER TABLE ${db.table("provisionings")} DROP COLUMN source_revision`);
+    await db.pool.query(`DROP TABLE ${db.table("deleted_sources")}`);
+  };
+
   afterEach(async () => {
     await Promise.all(opened.splice(0).map((db) => db.close()));
     await dropSchema(schema);
@@ -34,6 +39,7 @@ describe.skipIf(!dsn)("schema migration", { timeout: 30_000 }, () => {
   it("refuses to move to keys held per pod while any git key row exists, and changes nothing", async () => {
     const db = open();
     await migrate(db);
+    await undoSourceRevisions(db);
     await db.pool.query(`ALTER TABLE ${db.table("git_keys")} DROP CONSTRAINT git_keys_pkey, DROP COLUMN holder, ADD PRIMARY KEY (uid, gateway_id)`);
     await db.pool.query(`UPDATE ${db.table("schema_version")} SET version = 2`);
     await db.pool.query(
@@ -48,9 +54,10 @@ describe.skipIf(!dsn)("schema migration", { timeout: 30_000 }, () => {
 
   it("gives git key rows that predate the put time an earliest put time, so a holder sweep can release them", async () => {
     const db = open();
-    const { to } = await migrate(db);
+    await migrate(db);
+    await undoSourceRevisions(db);
     await db.pool.query(`ALTER TABLE ${db.table("git_keys")} DROP COLUMN last_put_at`);
-    await db.pool.query(`UPDATE ${db.table("schema_version")} SET version = $1`, [to - 1]);
+    await db.pool.query(`UPDATE ${db.table("schema_version")} SET version = 3`);
     await db.pool.query(
       `INSERT INTO ${db.table("provisionings")} (uid, generation, resource_version, spec, outputs, conditions) VALUES ('u1', 1, 1, '{}', '{}', '[]')`);
     await db.pool.query(
