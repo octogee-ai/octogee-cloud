@@ -753,7 +753,6 @@ describe("removed users", () => {
   it("keeps a newer provisioning the watch applied while its delete was in flight", async () => {
     seedUser("u1", "lin");
     const real = client();
-    let instance: ProvisioningSync | undefined;
     let recreatedVersion: string | undefined;
     const racing: ProvisioningServiceClient = {
       ...real,
@@ -761,11 +760,11 @@ describe("removed users", () => {
         const outcome = await real.deleteProvisioning(uid);
         const recreated = await client().putProvisioning(uid, desiredUserProvisioningSpec(uid, ACCOUNTS.u1));
         recreatedVersion = recreated.resource.resourceVersion;
-        await until(() => instance?.observed(uid)?.resourceVersion === recreatedVersion);
+        await until(() => instance.observed(uid)?.resourceVersion === recreatedVersion);
         return outcome;
       },
     };
-    instance = started(createProvisioningSync({
+    const instance = started(createProvisioningSync({
       store: store(),
       client: racing,
       documents: { account: async (uid) => ACCOUNTS[uid] },
@@ -776,10 +775,10 @@ describe("removed users", () => {
       retry: { baseDelayMs: 1, maxDelayMs: 2 },
     }));
     await instance.snapshotLoaded();
-    await until(() => instance?.observed("u1") !== undefined);
+    await until(() => instance.observed("u1") !== undefined);
 
     await deleteUser("u1");
-    await until(() => instance?.counters.deletes.deleted === 1);
+    await until(() => instance.counters.deletes.deleted === 1);
 
     expect(instance.observed("u1")?.resourceVersion).toBe(recreatedVersion);
   });
