@@ -132,6 +132,7 @@ import {
   claimGatewayRetirementInStore,
 } from "./gateway-retirement-claim.js";
 import {
+  commitInitialPlacement,
   commitOperatorPlacement,
   planOperatorPlacement,
   SHARED_GATEWAY_MIRROR,
@@ -5286,6 +5287,44 @@ router.get(
         });
       } catch (e) {
         next(e);
+      }
+    },
+  );
+
+router.post(
+    "/users/:uid/first-placement",
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const uid = req.params.uid as string;
+        const { gatewayId, slug, expectedTargetUsersAtMost } = (req.body ?? {}) as Record<string, unknown>;
+        if (typeof gatewayId !== "string" || !gatewayId || typeof slug !== "string" || !slug ||
+            typeof expectedTargetUsersAtMost !== "number" || !Number.isSafeInteger(expectedTargetUsersAtMost) ||
+            expectedTargetUsersAtMost < 0) {
+          res.status(400).json({ error: "gatewayId, slug, and a nonnegative expectedTargetUsersAtMost are required" });
+          return;
+        }
+        const placement = await runAdminFleetMutation({
+          req,
+          what: "place a user on their first gateway",
+          why: ADMIN_FLEET_REQUEST_REASON,
+          target: { uid, gatewayId },
+          preActionStatus: { gatewayId: null },
+          mutation: { kind: "first-placement", uid, slug, gatewayId, expectedTargetUsersAtMost },
+          classifyResult: result => result.kind === "refused"
+            ? { outcome: "failed", error: result.message }
+            : { outcome: "completed" },
+          action: () => commitInitialPlacement(store, { uid, slug, gatewayId, expectedTargetUsersAtMost, now: Date.now() }),
+        });
+        if (placement.kind === "refused") {
+          const notFound = placement.reason === "user-not-found" || placement.reason === "gateway-not-found";
+          res.status(notFound ? 404 : 409).json({
+            code: notFound ? "not-found" : "precondition-failed", reasonCode: placement.reason, reason: placement.message,
+          });
+          return;
+        }
+        res.status(placement.kind === "assigned" ? 202 : 200).json({ uid, gatewayId, outcome: placement.kind });
+      } catch (error) {
+        next(error);
       }
     },
   );

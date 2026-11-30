@@ -33,7 +33,7 @@ import { addAdminPlacementSharedRoutes } from "./admin-placement-shared-router.j
 import { addAdminPlacementIsolatedRoutes } from "./admin-placement-isolated-router.js";
 import { addAdminStrandedSourceRoutes } from "./admin-stranded-source-router.js";
 import { GatewayRetirementConflictError, assertGatewayRuntimeMutationUnfencedInStore, isolatedRuntimeMutationFenced, claimGatewayRetirementInStore, } from "./gateway-retirement-claim.js";
-import { commitOperatorPlacement, planOperatorPlacement, SHARED_GATEWAY_MIRROR, } from "./operator-placement.js";
+import { commitInitialPlacement, commitOperatorPlacement, planOperatorPlacement, SHARED_GATEWAY_MIRROR, } from "./operator-placement.js";
 import { appendGatewayRelease, asDurableGatewayRoot, InvalidGatewayRootError, StaleGatewayReleaseError, } from "./gateway-release-append.js";
 import { findActiveGatewayMigration, GatewayMigrationInFlightError, } from "./fleet-operation-lock.js";
 import { buildUserDeletionSchedule } from "@octogee/shared/types/account-lifecycle";
@@ -3711,6 +3711,41 @@ export function addAdminFleetRoutes(router, deps) {
         }
         catch (e) {
             next(e);
+        }
+    });
+    router.post("/users/:uid/first-placement", async (req, res, next) => {
+        try {
+            const uid = req.params.uid;
+            const { gatewayId, slug, expectedTargetUsersAtMost } = (req.body ?? {});
+            if (typeof gatewayId !== "string" || !gatewayId || typeof slug !== "string" || !slug ||
+                typeof expectedTargetUsersAtMost !== "number" || !Number.isSafeInteger(expectedTargetUsersAtMost) ||
+                expectedTargetUsersAtMost < 0) {
+                res.status(400).json({ error: "gatewayId, slug, and a nonnegative expectedTargetUsersAtMost are required" });
+                return;
+            }
+            const placement = await runAdminFleetMutation({
+                req,
+                what: "place a user on their first gateway",
+                why: ADMIN_FLEET_REQUEST_REASON,
+                target: { uid, gatewayId },
+                preActionStatus: { gatewayId: null },
+                mutation: { kind: "first-placement", uid, slug, gatewayId, expectedTargetUsersAtMost },
+                classifyResult: result => result.kind === "refused"
+                    ? { outcome: "failed", error: result.message }
+                    : { outcome: "completed" },
+                action: () => commitInitialPlacement(store, { uid, slug, gatewayId, expectedTargetUsersAtMost, now: Date.now() }),
+            });
+            if (placement.kind === "refused") {
+                const notFound = placement.reason === "user-not-found" || placement.reason === "gateway-not-found";
+                res.status(notFound ? 404 : 409).json({
+                    code: notFound ? "not-found" : "precondition-failed", reasonCode: placement.reason, reason: placement.message,
+                });
+                return;
+            }
+            res.status(placement.kind === "assigned" ? 202 : 200).json({ uid, gatewayId, outcome: placement.kind });
+        }
+        catch (error) {
+            next(error);
         }
     });
     router.post("/users/:uid/assign", async (req, res, next) => {
