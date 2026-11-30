@@ -18,6 +18,7 @@ import {
   scheduleRestoreRetryOutcome,
   strandedSourceGatewayCalls,
   strandedSourceRestoreOutcome,
+  type ScheduleRestoreAnswer,
   type ScheduleTransferRestored,
   type SourceHome,
 } from "./stranded-source-restore.js";
@@ -85,7 +86,7 @@ function openclaw(records: Records): Row {
 function harness(
   records: Records,
   resume: () => Promise<void> = async () => undefined,
-  schedules: () => Promise<ScheduleTransferRestored> = async () => "none",
+  schedules: () => Promise<ScheduleRestoreAnswer> = async () => "none",
   sourceHome: () => Promise<SourceHome> = async () => "present",
   discardTarget: () => Promise<{ wasMounted: boolean }> = async () => ({ wasMounted: false }),
 ) {
