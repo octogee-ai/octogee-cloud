@@ -59,7 +59,18 @@ Engine API.
 `OCTOGEE_DESKTOP_REGISTRY_SECRET` must name a version
 (`projects/<project>/secrets/<secret>/versions/<n|latest>`), and it is refused
 for a Google registry host. Grant `roles/secretmanager.secretAccessor` on that
-secret to the identity that runs the build and to the VM's service account.
+secret to the nested builder VM's service account (`--service-account`, or the
+project's default compute account), to the account `gcloud` runs as for a
+`--base-cache` build, and to the isolated gateway VM's service account. Secret
+Manager accepts only the `cloud-platform` access scope, so `build.sh` adds it
+to the nested builder's `storage-rw,logging-write` scopes when the secret is
+set; a builder kept from an earlier run with `--keep-builder` keeps its old
+scopes. The fleet controller already creates gateway VMs with `cloud-platform`.
+
+Docker Hub is one host whether it is written `docker.io`, `index.docker.io` or
+`registry-1.docker.io`: the provider file records it as `docker.io`, and the
+Docker config routes Docker's Hub server URL, `https://index.docker.io/v1/`, to
+the helper.
 A missing secret fails the pull with an error that names the secret and the
 host, and a secret that does not hold `username:password` fails the same way.
 

@@ -87,6 +87,16 @@ class CredentialHelperTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '{"credHelpers": {"registry.example:5000": "octogee"}}\n')
 
+    def test_a_docker_hub_secret_ref_routes_the_hub_server_url_to_the_helper(self):
+        for registry in ['docker.io/operator', 'index.docker.io/operator', 'registry-1.docker.io/operator']:
+            with self.subTest(registry):
+                result = render_docker_config(registry, PROVIDER_VERSION)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, '{"credHelpers": {"https://index.docker.io/v1/": "octogee"}}\n')
+                providers = registry_function('desktop_registry_credentials', registry, PROVIDER_VERSION)
+                self.assertEqual(providers.returncode, 0, providers.stderr)
+                self.assertEqual(providers.stdout, f'docker.io secret-ref {PROVIDER_VERSION}\n')
+
     def test_credential_providers_name_each_registry_host(self):
         for registry, version_ref, line in [
             ('registry.example:5000/operator', PROVIDER_VERSION, f'registry.example:5000 secret-ref {PROVIDER_VERSION}\n'),
@@ -147,6 +157,22 @@ class CredentialHelperTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 1, result.stdout)
                 self.assertEqual(result.stdout, '')
                 self.assertIn(f'{server} pulls anonymously', result.stderr)
+                self.assertEqual(result.curl_calls, [])
+
+    def test_get_answers_every_docker_hub_alias_with_the_hub_credential(self):
+        for entry in ['docker.io', 'index.docker.io', 'registry-1.docker.io']:
+            for server in ['https://index.docker.io/v1/', 'index.docker.io', 'registry-1.docker.io', 'docker.io']:
+                with self.subTest(entry=entry, server=server):
+                    result = helper('get', token='fixture-token', server=server, config=f'{entry} secret-ref {PROVIDER_VERSION}\n')
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(json.loads(result.stdout), {'ServerURL': server, 'Username': 'robot$pull', 'Secret': 's3cret:"with\\slash'})
+
+    def test_get_keeps_a_docker_hub_credential_from_look_alike_hosts(self):
+        for server in ['docker.io.example', 'mirror.docker.io', 'https://index.docker.io.example/v1/', PRIVATE_HOST]:
+            with self.subTest(server):
+                result = helper('get', token='fixture-token', server=server, config=f'docker.io secret-ref {PROVIDER_VERSION}\n')
+                self.assertEqual(result.returncode, 1, result.stdout)
+                self.assertEqual(result.stdout, '')
                 self.assertEqual(result.curl_calls, [])
 
     def test_get_keeps_the_vm_identity_for_google_hosts_beside_a_secret_ref(self):

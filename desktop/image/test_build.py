@@ -76,6 +76,19 @@ class CandidateBuildTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn(f"OCTOGEE_DESKTOP_REGISTRY_SECRET='{version_ref}'", self.pipeline_command(root))
             self.assertFalse(any('secrets' in args and 'access' in args for args in self.calls(root)))
+            self.assertEqual(self.builder_scopes(root), 'storage-rw,logging-write,cloud-platform')
+
+    def test_builder_without_a_registry_secret_keeps_storage_and_logging_scopes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.write_gcloud(root)
+            result = self.run_build(root, [])
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.builder_scopes(root), 'storage-rw,logging-write')
+
+    def builder_scopes(self, root):
+        create = next(args for args in self.calls(root) if args[:3] == ['compute', 'instances', 'create'] and '--enable-nested-virtualization' in args)
+        return create[create.index('--scopes') + 1]
 
     def test_malformed_registry_secret_is_refused_before_any_cloud_call(self):
         for registry, version_ref, message in [

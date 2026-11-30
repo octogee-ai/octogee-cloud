@@ -62,9 +62,17 @@ export function createDockerEngine(opts: { socketPath?: string } = {}): DockerEn
   };
 }
 
+const DOCKER_HUB_HOSTS = new Set(["docker.io", "index.docker.io", "registry-1.docker.io"]);
+
+export function canonicalRegistryHost(host: string): string {
+  return DOCKER_HUB_HOSTS.has(host) ? "docker.io" : host;
+}
+
 export function registryHostOf(imageRef: string): string {
-  const first = imageRef.split("/")[0];
-  return first.includes(".") || first.includes(":") ? first : "docker.io";
+  const parts = imageRef.split("/");
+  const first = parts[0];
+  const named = parts.length > 1 && (first.includes(".") || first.includes(":") || first === "localhost");
+  return named ? canonicalRegistryHost(first) : "docker.io";
 }
 
 export function registryAuthHeader(registryHost: string, username: string, password: string): string {

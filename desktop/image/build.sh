@@ -68,6 +68,8 @@ done
 [[ -n "$PROJECT" ]] || { usage >&2; exit 2; }
 REGISTRY="$(desktop_registry)" || exit 2
 REGISTRY_SECRET="$(desktop_registry_secret "$REGISTRY")" || exit 2
+BUILDER_SCOPES="storage-rw,logging-write"
+[[ -z "$REGISTRY_SECRET" ]] || BUILDER_SCOPES+=",cloud-platform"
 GATEWAY_IMAGE="${OCTOGEE_DESKTOP_GATEWAY_IMAGE:?immutable Builder gateway image is required}"
 desktop_registry_image octogee-gateway-builder "Builder gateway" "$GATEWAY_IMAGE" "$REGISTRY" || exit 2
 EDGE_IMAGE="${OCTOGEE_DESKTOP_EDGE_IMAGE:?immutable gateway-edge image is required}"
@@ -143,7 +145,7 @@ run_nested_build() {
       --image-family debian-12 --image-project debian-cloud \
       --boot-disk-size 150GB --boot-disk-type pd-ssd \
       --create-disk "name=${disk_name},device-name=${IMAGE_DEVICE_NAME},size=${IMAGE_DISK_GB}GB,type=pd-ssd,auto-delete=yes" \
-      --scopes storage-rw,logging-write \
+      --scopes "$BUILDER_SCOPES" \
       --labels "purpose=octogee-computer-image-build,octogee-image-run=${run_label}" \
       --metadata enable-oslogin=false --metadata-from-file "ssh-keys=$payload/ssh-keys" ${service_account_args[@]+"${service_account_args[@]}"} ${ci_lifetime_args[@]+"${ci_lifetime_args[@]}"}
   else

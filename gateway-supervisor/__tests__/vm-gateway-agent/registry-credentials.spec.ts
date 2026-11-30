@@ -91,6 +91,24 @@ describe("registry auth for an image pull", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
+  it.each(["nginx", "org/img:1", "docker.io/org/img", "index.docker.io/org/img", "registry-1.docker.io/org/img"])(
+    "offers a Docker Hub secret-ref to the Docker Hub image %s",
+    async (image) => {
+      for (const host of ["docker.io", "index.docker.io", "registry-1.docker.io"]) {
+        const { registryAuth } = auth(`${host} secret-ref ${SECRET}`);
+        expect(decode(await registryAuth(image))).toEqual({ username: "robot$pull", password: "s3cret:with-colon", serveraddress: "docker.io" });
+      }
+    },
+  );
+
+  it("keeps a Docker Hub secret-ref away from look-alike hosts", async () => {
+    const { registryAuth, fetchImpl } = auth(`docker.io secret-ref ${SECRET}`);
+    for (const image of ["docker.io.example/org/img", "mirror.docker.io/org/img", "localhost/org/img", `${PRIVATE_HOST}/org/img`]) {
+      expect(await registryAuth(image)).toBeNull();
+    }
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("fails clearly when the secret is missing", async () => {
     const { registryAuth } = auth(`${PRIVATE_HOST} secret-ref ${SECRET}`, () => secretResponse("", 404));
     await expect(registryAuth(PRIVATE_IMAGE)).rejects.toThrow(`registry credential secret ${SECRET} for ${PRIVATE_HOST} was not found`);

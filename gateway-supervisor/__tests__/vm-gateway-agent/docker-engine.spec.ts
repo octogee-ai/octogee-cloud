@@ -88,6 +88,11 @@ describe("image references", () => {
     expect(registryHostOf("us-central1-docker.pkg.dev/octogee/octogee/gateway:main.abc")).toBe("us-central1-docker.pkg.dev");
     expect(registryHostOf("localhost:5000/x")).toBe("localhost:5000");
     expect(registryHostOf("nginx")).toBe("docker.io");
+    for (const image of ["org/img:1", "docker.io/org/img", "index.docker.io/org/img", "registry-1.docker.io/org/img"]) {
+      expect(registryHostOf(image)).toBe("docker.io");
+    }
+    expect(registryHostOf("localhost/x")).toBe("localhost");
+    expect(registryHostOf("docker.io.example/org/img")).toBe("docker.io.example");
     expect(imagePullPath("us-central1-docker.pkg.dev/octogee/octogee/gateway:main.abc"))
       .toBe("/images/create?fromImage=us-central1-docker.pkg.dev%2Foctogee%2Foctogee%2Fgateway&tag=main.abc");
     expect(imagePullPath("r/x@sha256:abc")).toBe("/images/create?fromImage=r%2Fx&tag=sha256%3Aabc");

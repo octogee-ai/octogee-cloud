@@ -1,4 +1,4 @@
-import { registryAuthHeader, registryHostOf } from "./docker-engine.js";
+import { canonicalRegistryHost, registryAuthHeader, registryHostOf } from "./docker-engine.js";
 import type { MetadataClient } from "./metadata.js";
 
 export const SECRET_MANAGER_API = "https://secretmanager.googleapis.com/v1";
@@ -36,8 +36,9 @@ export function parseRegistryCredentials(text: string): RegistryCredentials {
   for (const line of text.split("\n")) {
     const fields = line.trim().split(/\s+/).filter(Boolean);
     if (fields.length === 0 || fields[0].startsWith("#")) continue;
-    const [host, provider, secret, ...extra] = fields;
-    if (!REGISTRY_HOST.test(host)) throw new Error(`registry credentials: malformed registry host ${host}`);
+    const [named, provider, secret, ...extra] = fields;
+    const host = canonicalRegistryHost(named);
+    if (!REGISTRY_HOST.test(named)) throw new Error(`registry credentials: malformed registry host ${named}`);
     if (extra.length > 0) throw new Error(`registry credentials: malformed entry for ${host}`);
     if (credentials.has(host)) throw new Error(`registry credentials: ${host} is named twice`);
     try {

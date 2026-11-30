@@ -29,8 +29,17 @@ desktop_registry_secret() {
   printf '%s\n' "$secret"
 }
 
+desktop_registry_host() {
+  local host="${1%%/*}"
+  case "$host" in
+    docker.io|index.docker.io|registry-1.docker.io) printf "docker.io\n" ;;
+    *) printf "%s\n" "$host" ;;
+  esac
+}
+
 desktop_registry_credentials() {
-  local host="${1%%/*}" secret="${2:-}"
+  local host secret="${2:-}"
+  host="$(desktop_registry_host "$1")"
   if [[ -n "$secret" ]]; then
     printf '%s secret-ref %s\n' "$host" "$secret"
   elif desktop_google_registry_host "$host"; then
@@ -43,7 +52,9 @@ desktop_registry_credentials() {
 desktop_docker_config() {
   local host="${1%%/*}" secret="${2:-}"
   if [[ -n "$secret" ]] || desktop_google_registry_host "$host"; then
-    printf '{"credHelpers": {"%s": "octogee"}}\n' "$host"
+    local key="$host"
+    [[ "$(desktop_registry_host "$host")" != docker.io ]] || key="https://index.docker.io/v1/"
+    printf '{"credHelpers": {"%s": "octogee"}}\n' "$key"
   else
     printf '{}\n'
   fi
