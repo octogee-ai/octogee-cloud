@@ -150,7 +150,9 @@ leaving out rows marked for release. Every replica exports the whole table's
 counts, so aggregate it with `max`, not `sum`. A count that fails is logged at
 error level and the gauge exports nothing until one succeeds; readiness does
 not depend on it. The `ProvisioningGitKeyNotOnHost` alert fires on mismatched
-rows; the service's warning and error log lines name each row's uid and holder.
+rows, and `ProvisioningGitKeyHeldElsewhere` on rows refused as held elsewhere
+for an hour, longer than a handoff between gateways takes to settle; the
+service's warning and error log lines name each row's uid and holder.
 
 The alert ships with the monitoring chart, not with this service, so a service
 release does not change it. `scripts/setup-monitoring.sh` applies the chart's

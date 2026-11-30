@@ -181,6 +181,14 @@ spec:
           annotations:
             summary: "{{ $value }} git key rows in {{ $labels.namespace }} report {{ $labels.reason }}"
             description: "The git host no longer holds these keys under their holders' titles, and the provisioning service does not write a key without a put from its gateway. Those pods cannot reach git until their gateway puts the key again. Find the rows in the provisioning-service logs: each mismatch is logged with its uid, holder and reason, at warning when first seen and at error from the second observation (\"the git host does not hold the row's key under its title\"). Read a row with GET /v1/users/{uid}/git-keys/{holder}, then check the holder's gateway: a live, mounted pod re-registers its key; a gone holder's rows are released by the dead-holder sweep."
+        - alert: ProvisioningGitKeyHeldElsewhere
+          expr: max by (namespace) (provisioning_git_keys{namespace=~"__ENVIRONMENT_NAMESPACES__",status="False",reason="GitKeyHeldElsewhere"}) > 0
+          for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: "{{ $value }} git key rows in {{ $labels.namespace }} have been held elsewhere for an hour"
+            description: "The git host holds these rows' keys somewhere the service will not take them from: another user's account, a title outside the managed prefix on the user's own account, or another holder of the same user that has not put the key again. Those pods cannot reach git. A handoff between gateways clears at the next put; this alert means the conflict stayed. Find the rows in the provisioning-service logs (\"the git host refused the git key\", with uid and holder), read one with GET /v1/users/{uid}/git-keys/{holder}, then find who holds the key on the git host: remove a key added by hand, or release the other user's row if that holder is gone."
     - name: octogee.mattermost
       rules:
         - alert: MattermostDown
