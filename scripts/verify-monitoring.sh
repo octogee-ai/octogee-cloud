@@ -133,6 +133,8 @@ done < <(find "$REPO_DIR/charts/monitoring" -path "$REPO_DIR/charts/monitoring/t
 [[ "$rules_count" -gt 0 ]] || { echo "No alert rule sources found" >&2; exit 1; }
 prod_namespace="$(octogee_deployment_target_field --environment=prod namespace)"
 test_namespace="$(octogee_deployment_target_field --environment=test namespace)"
+kubectl get clusterrules --context "$TARGET_KUBE_CONTEXT" -o json |
+  node "$SCRIPT_DIR/lib/monitoring-rules.mjs" "$REPO_DIR/charts/monitoring" "$prod_namespace|$test_namespace"
 for namespace in "$prod_namespace" "$test_namespace"; do
   assert_release_ownership networkpolicy allow-gateway-edge-monitoring-scrape "$namespace"
 done
