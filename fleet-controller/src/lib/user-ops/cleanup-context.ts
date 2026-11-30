@@ -114,6 +114,7 @@ export async function loadUserCleanupContext(
     productCleanup,
     projectAgentCleanup,
     agentImportIds,
+    stockArtifacts,
   ] =
     await Promise.all([
       deps.accounts.get(uid),
@@ -124,6 +125,7 @@ export async function loadUserCleanupContext(
       deps.product?.cleanup(uid, slug) ?? { credentialSecretNames: [], chatArtifactIds: [] },
       resolveProjectAgentCleanup(deps.store, uid),
       resolveAgentImportIds(deps.store, uid),
+      deps.store.chatArtifacts.listForOwner(uid),
     ]);
 
   return {
@@ -142,7 +144,7 @@ export async function loadUserCleanupContext(
       ...productCleanup.credentialSecretNames,
     ])).sort(),
     ...projectAgentCleanup,
-    chatArtifactIds: Array.from(new Set(productCleanup.chatArtifactIds)).sort(),
+    chatArtifactIds: Array.from(new Set([...productCleanup.chatArtifactIds, ...stockArtifacts.map(job => job.artifactId)])).sort(),
     agentImportIds,
   };
 }

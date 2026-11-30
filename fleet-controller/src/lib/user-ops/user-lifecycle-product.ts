@@ -40,6 +40,7 @@ export interface UserDataScope {
   chatArtifactIds: readonly string[];
   agentImportIds: readonly string[];
   currentOperationId: string;
+  suspensionOperationId?: string;
 }
 
 export interface ProductUserData {

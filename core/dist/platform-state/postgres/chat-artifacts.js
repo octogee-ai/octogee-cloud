@@ -44,6 +44,12 @@ export function createPostgresChatArtifactJobsRepository(session) {
                 return decodeJob(concurrent[0]);
             });
         },
+        async listForOwner(uid) {
+            return (await session.read("chatArtifacts.listForOwner", "SELECT job FROM $schema.chat_artifact_jobs WHERE owner_uid = $1::text ORDER BY artifact_id", [uid])).map(decodeJob);
+        },
+        async deleteForOwner(uid) {
+            await session.write("chatArtifacts.deleteForOwner", artifactKey(uid), "DELETE FROM $schema.chat_artifact_jobs WHERE owner_uid = $1::text", [uid]);
+        },
         async get(artifactId) {
             const rows = await session.read("chatArtifacts.get", "SELECT job FROM $schema.chat_artifact_jobs WHERE artifact_id = $1::text", [artifactId]);
             return rows.length === 0 ? null : decodeJob(rows[0]);
@@ -52,8 +58,12 @@ export function createPostgresChatArtifactJobsRepository(session) {
             if (limit <= 0)
                 return [];
             const rows = await session.read("chatArtifacts.findClaimable", `SELECT artifact_id FROM $schema.chat_artifact_jobs
-         WHERE status = 'queued'
-            OR (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1::text)
+         WHERE (status = 'queued'
+            OR (status = 'processing' AND lease_expires_at IS NOT NULL AND lease_expires_at <= $1::text))
+           AND NOT EXISTS (
+             SELECT 1 FROM $schema.user_deletion_jobs
+             WHERE uid = chat_artifact_jobs.owner_uid AND status <> 'verified'
+           )
          ORDER BY created_at, artifact_id
          LIMIT $2::integer`, [now, limit]);
             return rows.map((row) => row.artifact_id);
@@ -63,6 +73,11 @@ export function createPostgresChatArtifactJobsRepository(session) {
                 const rows = await tx.read("chatArtifacts.transact", "SELECT job FROM $schema.chat_artifact_jobs WHERE artifact_id = $1::text FOR UPDATE", [artifactId]);
                 const current = rows.length === 0 ? null : decodeJob(rows[0]);
                 const next = update(current);
+                if (next.status === "processing" && next.attempt !== current?.attempt) {
+                    const deleting = await tx.read("chatArtifacts.transact", "SELECT 1 FROM $schema.user_deletion_jobs WHERE uid = $1::text AND status <> 'verified' LIMIT 1", [next.ownerUid]);
+                    if (deleting.length)
+                        throw new Error("artifact job is not claimable");
+                }
                 const bound = bindJobInsertValues({ ...next, artifactId });
                 const written = await tx.write("chatArtifacts.transact", artifactKey(artifactId), `INSERT INTO $schema.chat_artifact_jobs
              (artifact_id, owner_uid, workspace_slug, workspace_owner_uid, status, attempt, lease_expires_at, job, created_at, updated_at)

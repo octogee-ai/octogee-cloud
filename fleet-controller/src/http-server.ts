@@ -1,3 +1,4 @@
+import { deletionVerificationStatus } from "./lib/user-ops/deletion-verification.js";
 import type { SharedHeldReturnMaintenanceAdmin } from "@octogee/core/fleet-state";
 import type { InstalledSharedReleaseReader } from "@octogee/core/fleet-state-sections";
 
@@ -496,6 +497,16 @@ export function createHttpServer(deps: HttpServerDeps): Express {
   addAdminStateChangesRoutes(adminRouter, {
     store: deps.store,
     log: deps.log,
+  });
+  adminRouter.get("/users/:uid/deletions/:deletionId", async (req, res) => {
+    const { uid, deletionId } = req.params;
+    const status = deletionVerificationStatus(await deps.store.jobs.deletions.get(deletionId), uid);
+    res.set("Cache-Control", "no-store");
+    if (status === null) {
+      res.status(404).json({ error: "deletion_not_found" });
+      return;
+    }
+    res.json({ deletionId, status });
   });
   addAdminAccountRoutes(adminRouter, {
     store: deps.store,

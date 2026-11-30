@@ -1,3 +1,4 @@
+import { deletionVerificationOwnerDigest } from "./lib/user-ops/deletion-verification.js";
 import { nativeReturnSharedStoreHandoffDenied } from "@octogee/core/fleet-state";
 import type { CompensatingNativeReturnClaimGate } from "./lib/compensating-native-return.js";
 import { gatewayRetirementUninstaller, type GatewayRetirementUninstallPolicy } from "./lib/gateway-retirement-uninstaller.js";
@@ -267,6 +268,7 @@ import type {
   ProductUserLifecycleFactory,
   UserDataScope,
 } from "./lib/user-ops/user-lifecycle-product.js";
+import { createGcsUserBlobErasure } from "./lib/user-ops/gcs-blob-erasure.js";
 import { createS3UserBlobErasure } from "./lib/user-ops/s3-blob-erasure.js";
 import { platformStateUserDocuments, userDocumentsSizingKeyReader, type UserDocuments } from "./user-documents.js";
 import {
@@ -2539,7 +2541,16 @@ async function runClaimedOperation(
     });
     const verifiedDeletion = verifiedDeletionCompletion(result);
     if (verifiedDeletion) {
-      await tx.jobs.deletions.patch(verifiedDeletion.deletionId, verifiedDeletionJobPatch(verifiedDeletion.archiveId, Date.now()));
+      const job = await tx.jobs.deletions.get(verifiedDeletion.deletionId);
+      if (!job) throw new MissingRecordError({ aggregate: "customer-deletion-job", key: verifiedDeletion.deletionId });
+      if (!job.uid || job.erasureOperationId !== freshOp.id ||
+          job.archiveId !== verifiedDeletion.archiveId || job.verifiedAt === undefined) {
+        throw new Error(`verified deletion has no matching erasure proof: ${verifiedDeletion.deletionId}`);
+      }
+      await tx.jobs.deletions.patch(verifiedDeletion.deletionId, {
+        ...verifiedDeletionJobPatch(verifiedDeletion.archiveId, Date.now()),
+        verificationOwnerDigest: deletionVerificationOwnerDigest(verifiedDeletion.deletionId, job.uid),
+      }, { status: ["verified_pending_completion"] });
     }
     return persistOperationCompletion(tx, freshOp, completion, now);
   });
@@ -4274,6 +4285,16 @@ async function retainProductVerificationContext(
   await store.transaction({ label: "erase-customer.retain-posthog-mapping" }, async (tx) => {
     const job = await tx.jobs.deletions.get(deletionId);
     if (job === null) throw new Error(`deletion job missing: ${deletionId}`);
+    if (job.suspensionOperationId) {
+      const suspension = await tx.journal.operations.get(job.suspensionOperationId);
+      if (suspension) {
+        if (suspension.kind !== "suspend-user" || suspension.status !== "succeeded" ||
+            suspension.input.uid !== job.uid || suspension.input.deletionId !== deletionId) {
+          throw new Error(`deletion job ${deletionId} has mismatched suspension proof`);
+        }
+        await tx.journal.operations.delete(suspension.id);
+      }
+    }
     await tx.jobs.deletions.patch(
       deletionId,
       productVerificationJobPatch(verificationContext(job.productContext ?? {}), archiveId, Date.now()),
@@ -4302,7 +4323,7 @@ export interface UserRemovalOptions {
   gatewayGitKeys: GatewayGitKeyRelease | null;
 }
 
-function userDataScope(cleanup: UserCleanupContext, currentOperationId: string): UserDataScope {
+function userDataScope(cleanup: UserCleanupContext, currentOperationId: string, suspensionOperationId?: string): UserDataScope {
   return {
     uid: cleanup.uid,
     slug: cleanup.slug,
@@ -4310,6 +4331,7 @@ function userDataScope(cleanup: UserCleanupContext, currentOperationId: string):
     chatArtifactIds: cleanup.chatArtifactIds,
     agentImportIds: cleanup.agentImportIds,
     currentOperationId,
+    ...(suspensionOperationId ? { suspensionOperationId } : {}),
   };
 }
 
@@ -4364,13 +4386,28 @@ function buildEraseUserHandler({ documents, store, logFn, kubeOps, privateKey, d
       const job = await store.jobs.deletions.get(deletionId);
       if (job === null) return null;
       if (job.uid === undefined) throw new Error(`deletion job ${deletionId} is malformed`);
+      let cleanupContext = (job.cleanupContext as UserCleanupContext | undefined) ?? null;
+      if (job.status === "hibernating" && cleanupContext) {
+        if (cleanupContext.uid !== job.uid || cleanupContext.slug !== (job.slug ?? "")) {
+          throw new Error(`deletion job ${deletionId} has mismatched cleanup scope`);
+        }
+        const captured = new Set(cleanupContext.chatArtifactIds);
+        for (const artifact of await store.chatArtifacts.listForOwner(job.uid)) captured.add(artifact.artifactId);
+        if (captured.size !== cleanupContext.chatArtifactIds.length) {
+          cleanupContext = { ...cleanupContext, chatArtifactIds: [...captured].sort() };
+          await store.jobs.deletions.patch(deletionId, { cleanupContext: cleanupContext as unknown as OpaqueMap },
+            { revision: job.revision, status: ["hibernating"] });
+        }
+      }
+
       return {
         uid: job.uid,
         status: job.status,
         eraseAfter: job.eraseAfter,
         productContext: job.productContext ?? {},
         archiveId: job.archiveId ?? null,
-        cleanupContext: (job.cleanupContext as UserCleanupContext | undefined) ?? null,
+        cleanupContext,
+        suspensionOperationId: job.suspensionOperationId,
       };
     },
     ensureAnonymousArchive: (deletionId) =>
@@ -4386,16 +4423,25 @@ function buildEraseUserHandler({ documents, store, logFn, kubeOps, privateKey, d
         preserveRetirementProof: proof => preserveUserGatewayRetirement(store, cleanup.uid, deletionId, proof),
         gitKeys: { client: gatewayGitKeys, log: logFn },
       }),
-    findUndrainedArtifactIds: async (artifactIds) =>
-      userLifecycle === null ? [] : userLifecycle.data.undrainedArtifactIds(artifactIds),
-    eraseAgentStores,
-    cloudErase: async (cleanup, currentOperationId) => {
-      await assertNoUserAgentStores(requireEnv("OPENCLAW_AGENT_STORE_ADMIN_DSN", "account-deletion verification requires the PostgreSQL agent-store administration URL"), cleanup);
-      return nukeUserCloudSide({ ...cleanup, currentOperationId }, cloudCleanup);
+    findUndrainedArtifactIds: async (artifactIds) => {
+      const [stock, product] = await Promise.all([
+        Promise.all(artifactIds.map(id => store.chatArtifacts.get(id))),
+        userLifecycle?.data.undrainedArtifactIds(artifactIds) ?? [],
+      ]);
+      const now = new Date().toISOString();
+      return [...new Set([...product, ...stock.flatMap(job =>
+        job?.status === "processing" && job.lease && job.lease.expiresAt > now ? [job.artifactId] : [])])];
     },
-    verifyErasure: async (cleanup, currentOperationId) => {
-      const remaining = await remainingUserRecords(store, userLifecycle?.data, userDataScope(cleanup, currentOperationId));
-      remaining.push(...await cloudCleanup.remainingUserStorage(cleanup.uid, cleanup.slug));
+    eraseAgentStores,
+    cloudErase: async (cleanup, currentOperationId, suspensionOperationId) => {
+      await assertErasureSlugOwnership(store, cleanup);
+      await assertNoUserAgentStores(requireEnv("OPENCLAW_AGENT_STORE_ADMIN_DSN", "account-deletion verification requires the PostgreSQL agent-store administration URL"), cleanup);
+      return nukeUserCloudSide({ ...cleanup, ...userDataScope(cleanup, currentOperationId, suspensionOperationId) }, cloudCleanup);
+    },
+    verifyErasure: async (cleanup, currentOperationId, suspensionOperationId) => {
+      const scope = userDataScope(cleanup, currentOperationId, suspensionOperationId);
+      const remaining = await remainingUserRecords(store, userLifecycle?.data, scope);
+      remaining.push(...await cloudCleanup.remainingUserStorage(scope));
       for (const userId of [
         cleanup.mmUserId,
         cleanup.mmCoachUserId,
@@ -4571,6 +4617,17 @@ function buildUserSignInHosts(log: (message: string) => void) {
   };
 }
 
+async function assertErasureSlugOwnership(store: PlatformStateStore, { uid, slug }: Pick<UserDataScope, "uid" | "slug">): Promise<void> {
+  if (!slug) return;
+  const [user, workspace] = await Promise.all([
+    store.users.records.findBySlug(slug),
+    store.workspaces.records.get(slug),
+  ]);
+  if ((user && user.uid !== uid) || (workspace && workspace.ownerUid !== uid)) {
+    throw new Error("workspace slug belongs to a different owner");
+  }
+}
+
 export function buildUserCloudCleanupDeps(
   store: PlatformStateStore,
   logFn: (msg: string) => void,
@@ -4579,7 +4636,7 @@ export function buildUserCloudCleanupDeps(
   provisioning: ErasureProvisioning | null = null,
 ): NukeCloudDeps & {
   channels: Pick<ManagedChannelHost, "erase" | "userExists">;
-  remainingUserStorage: (uid: string, slug: string) => Promise<string[]>;
+  remainingUserStorage: (scope: ReturnType<typeof userDataScope>) => Promise<string[]>;
 } {
   const cleanupEnv = (name: string) =>
     requireEnv(name, "user erasure cloud cleanup requires it");
@@ -4596,18 +4653,30 @@ export function buildUserCloudCleanupDeps(
     log: logFn,
   });
   const s3 = createS3UserBlobErasure();
+  const gcs = createGcsUserBlobErasure();
   const productData = userLifecycle?.data;
   return {
     git,
     channels,
     deleteUserStorage: async (scope) => {
-      if (s3 === undefined && productData === undefined) {
+      if (s3 === undefined && gcs === undefined && productData === undefined) {
         throw new Error(`user blob erasure is not available for BLOB_STORE_BACKEND=${process.env.BLOB_STORE_BACKEND ?? "(unset)"}`);
       }
       await s3?.erase(scope.uid, scope.slug);
+      if (gcs) {
+        await assertErasureSlugOwnership(store, scope);
+        for (const id of scope.chatArtifactIds) {
+          const artifact = await store.chatArtifacts.get(id);
+          if (artifact && artifact.ownerUid !== scope.uid) throw new Error("artifact ownership changed before storage erasure");
+        }
+        await gcs.erase(scope);
+      }
       await productData?.eraseStorage(scope);
     },
-    remainingUserStorage: async (uid, slug) => s3 === undefined ? [] : s3.remaining(uid, slug),
+    remainingUserStorage: async (scope) => [
+      ...(await s3?.remaining(scope.uid, scope.slug) ?? []),
+      ...(await gcs?.remaining(scope) ?? []),
+    ],
     markTeardown: (uid) => markCloudTeardown(store, uid),
     eraseUserRecords: (scope) => eraseUserRecords(store, productData, scope),
     ...(provisioning ? { deleteProvisioning: (uid: string) => provisioning.deleteProvisioning(uid) } : {}),

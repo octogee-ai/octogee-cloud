@@ -2117,6 +2117,14 @@ function chatArtifactJobsRepository(documents: FixtureDocuments, write: Write): 
       const row = documents.get(path(artifactId));
       return row === undefined ? null : cloneJob(row);
     },
+    listForOwner: async (uid) => documents.children("chatArtifactJobs")
+      .map(([, row]) => cloneJob(row))
+      .filter((job) => job.ownerUid === uid),
+    deleteForOwner: async (uid) => {
+      for (const [id, row] of documents.children("chatArtifactJobs")) {
+        if (row.ownerUid === uid) write(() => documents.delete(path(id)));
+      }
+    },
     findClaimable: async (now, limit) => {
       if (limit <= 0) return [];
       return documents.children("chatArtifactJobs")

@@ -67,7 +67,9 @@ export interface ChatArtifactJob {
 }
 export interface ChatArtifactJobsRepository {
     createIfAbsent(job: ChatArtifactJob): Promise<ChatArtifactJob>;
+    listForOwner(uid: string): Promise<ChatArtifactJob[]>;
     get(artifactId: string): Promise<ChatArtifactJob | null>;
+    deleteForOwner(uid: string): Promise<void>;
     findClaimable(now: string, limit: number): Promise<string[]>;
     transact(artifactId: string, update: (job: ChatArtifactJob | null) => ChatArtifactJob): Promise<ChatArtifactJob>;
 }

@@ -1280,8 +1280,9 @@ describe("verified user erasure completion", () => {
   it("trims the deletion job to its anonymous archive in the same transaction that scrubs the operation", async () => {
     const { db, store, documents } = createOperationsFixture({ "erase-1": erasure() }, { documents: {
       "customerDeletionJobs/del-1": {
-        version: 1, uid: "alice", slug: "alice", status: "hibernating", requestedBy: "alice", requestedAt: 1, eraseAfter: 2,
-        erasureOperationId: "erase-1", cleanupContext: { slug: "alice" }, stripeCustomerIds: ["cus_1"],
+        version: 1, uid: "alice", slug: "alice", status: "verified_pending_completion", requestedBy: "alice", requestedAt: 1, eraseAfter: 2,
+        erasureOperationId: "erase-1", archiveId: "archive-1", verifiedAt: 3,
+        cleanupContext: { slug: "alice" }, stripeCustomerIds: ["cus_1"],
         posthogErasure: { personUuids: ["person-1"], requestedPersonUuids: ["person-1"] },
       },
     } });
@@ -1289,7 +1290,8 @@ describe("verified user erasure completion", () => {
     await drainPendingOperationsOnce(buildDeps(db, { "erase-user": verified }));
 
     expect(documents.get("customerDeletionJobs/del-1")).toEqual({
-      version: 1, status: "verified", requestedAt: 1, eraseAfter: 2, archiveId: "archive-1", completedAt: expect.any(Number),
+      version: 1, status: "verified", requestedAt: 1, eraseAfter: 2, archiveId: "archive-1", verifiedAt: 3, completedAt: expect.any(Number),
+      verificationOwnerDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
     });
     const operation = store.get("erase-1")!;
     expect(operation.status).toBe("succeeded");

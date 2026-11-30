@@ -137,6 +137,27 @@ describe.skipIf(!dsn)("PostgreSQL platform-api promotions (migration 29)", { tim
     expect(await harness.store.chatArtifacts.findClaimable("2026-07-13T12:04:59.000Z", 5)).toEqual([]);
     expect(await harness.store.chatArtifacts.findClaimable("2026-07-13T12:05:00.000Z", 5)).toEqual([job.artifactId]);
     expect(await harness.store.chatArtifacts.createIfAbsent({ ...job, status: "failed" })).toMatchObject({ status: "processing" });
+    const foreign = { ...job, artifactId: "c".repeat(64), ownerUid: "u2" };
+    await harness.store.chatArtifacts.createIfAbsent(foreign);
+    await harness.store.jobs.deletions.create({
+      deletionId: "delete-u1", uid: "u1", slug: "acme", version: 1, requestedAt: 1, eraseAfter: 2,
+      status: "hibernating", cleanupContext: { chatArtifactIds: [job.artifactId] },
+    });
+    await harness.store.users.records.create({ uid: "u2", createdAt: NOW });
+    await expect(harness.store.users.records.patch("u2", { slug: "acme" })).rejects.toThrow();
+    await expect(harness.store.workspaces.records.put({
+      slug: "acme", id: "acme", ownerUid: "u2", ownerActive: true,
+      mattermostTeamId: null, giteaOrgName: null, giteaRepoName: null, createdAt: NOW, updatedAt: NOW,
+    })).rejects.toThrow();
+    expect(await harness.store.chatArtifacts.listForOwner("u1")).toEqual([claimed]);
+    await expect(harness.store.chatArtifacts.findClaimable("2026-07-13T12:10:00.000Z", 5)).resolves.toEqual([foreign.artifactId]);
+    await expect(harness.store.chatArtifacts.transact(job.artifactId, current => ({
+      ...current!, attempt: 2,
+    }))).rejects.toThrow("artifact job is not claimable");
+    await harness.store.chatArtifacts.deleteForOwner("u1");
+    await expect(harness.store.chatArtifacts.get(job.artifactId)).resolves.toBeNull();
+    await expect(harness.store.chatArtifacts.createIfAbsent({ ...job, ownerUid: "u2" })).rejects.toThrow();
+    await expect(harness.store.chatArtifacts.get(foreign.artifactId)).resolves.toEqual(foreign);
   });
 
   it("enforces workspace storage accounting reservations, rollbacks, and releases", async () => {

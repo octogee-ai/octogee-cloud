@@ -1552,6 +1552,48 @@ INSERT INTO project_membership_teams (team_id, chat_user_id, manage_team)
   SELECT DISTINCT team_id, chat_user_id, false FROM project_membership_grants;
 CREATE INDEX project_membership_grants_team_idx ON project_membership_grants (team_id, chat_user_id);
 `;
+const DELETION_VERIFICATION_OWNER = `
+ALTER TABLE user_deletion_jobs ADD COLUMN verification_owner_digest text;
+CREATE INDEX chat_artifact_jobs_owner_idx ON chat_artifact_jobs (owner_uid, artifact_id);
+CREATE INDEX user_deletion_jobs_reserved_slug_idx ON user_deletion_jobs (slug) WHERE slug IS NOT NULL;
+
+CREATE FUNCTION assert_deletion_slug_unreserved() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+DECLARE assigning_uid text;
+BEGIN
+  IF TG_TABLE_NAME = 'users' THEN assigning_uid := NEW.uid;
+  ELSE assigning_uid := NEW.owner_uid;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM user_deletion_jobs
+    WHERE slug = NEW.slug AND uid IS DISTINCT FROM assigning_uid AND status <> 'verified'
+  ) THEN
+    RAISE EXCEPTION 'Workspace slug is reserved for erasure' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER users_respect_deletion_slug BEFORE INSERT OR UPDATE OF slug, uid ON users
+  FOR EACH ROW EXECUTE FUNCTION assert_deletion_slug_unreserved();
+CREATE TRIGGER workspaces_respect_deletion_slug BEFORE INSERT OR UPDATE OF slug, owner_uid ON workspaces
+  FOR EACH ROW EXECUTE FUNCTION assert_deletion_slug_unreserved();
+
+CREATE FUNCTION assert_deletion_artifact_unreserved() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM user_deletion_jobs
+    WHERE uid IS DISTINCT FROM NEW.owner_uid AND status = 'hibernating'
+      AND (cleanup_context -> 'chatArtifactIds') ? NEW.artifact_id
+  ) THEN
+    RAISE EXCEPTION 'Chat artifact is reserved for erasure' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER chat_artifacts_respect_deletion_reservation BEFORE INSERT OR UPDATE OF owner_uid ON chat_artifact_jobs
+  FOR EACH ROW EXECUTE FUNCTION assert_deletion_artifact_unreserved();
+`;
 export const PLATFORM_STATE_MIGRATIONS = [
     { version: 1, name: "core-schema", sql: CORE_SCHEMA },
     { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1585,4 +1627,5 @@ export const PLATFORM_STATE_MIGRATIONS = [
     { version: 30, name: "project-membership-grants", sql: PROJECT_MEMBERSHIP_GRANTS },
     { version: 31, name: "project-display-fields", sql: PROJECT_DISPLAY_FIELDS },
     { version: 32, name: "project-membership-teams", sql: PROJECT_MEMBERSHIP_TEAMS },
+    { version: 33, name: "deletion-verification-owner", sql: DELETION_VERIFICATION_OWNER },
 ];

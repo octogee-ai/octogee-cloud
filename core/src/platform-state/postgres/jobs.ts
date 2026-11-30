@@ -58,6 +58,7 @@ const DELETION_JOBS_TABLE: TableSpec = {
     column("cloudErasedAt", "bigint"),
     column("verifiedAt", "bigint"),
     column("completedAt", "bigint"),
+    column("verificationOwnerDigest", "text"),
     column("updatedAt", "bigint"),
   ],
   immutableFields: ["deletionId", "version", "requestedAt"],
