@@ -1,12 +1,33 @@
 import { FleetMutationRefusedError } from "./normal-fleet-mutation.js";
 import { PlacementPreconditionFailed } from "./placement-refusal.js";
-import { StrandedSourceGatewayCallFailed, readStrandedSource, restoreStrandedSourceServing, strandedSourceRestoreOutcome, } from "./stranded-source-restore.js";
+import { StrandedSourceGatewayCallFailed, readScheduleRecovery, readScheduleRestoreRetry, readStrandedSource, restoreStrandedSourceServing, retryScheduleRestore, scheduleRestoreRetryOutcome, strandedSourceRestoreOutcome, } from "./stranded-source-restore.js";
 const GATEWAY_ANSWERED_WITH_ERROR = 502;
 const GATEWAY_UNREACHABLE = 503;
 function refusalOf(error) {
     if (error instanceof FleetMutationRefusedError)
         return refusalOf(error.refusal);
     return error instanceof PlacementPreconditionFailed ? error : null;
+}
+function refusedAsMutation(run) {
+    return run().catch((error) => {
+        if (error instanceof PlacementPreconditionFailed)
+            throw new FleetMutationRefusedError(error);
+        throw error;
+    });
+}
+function respondToRefusal(error, res, uid) {
+    const refusal = refusalOf(error);
+    if (refusal === null)
+        return false;
+    res.status(409).json({ code: "precondition-failed", error: refusal.message, reasonCode: refusal.reasonCode, uid });
+    return true;
+}
+async function respondedUserMissing(store, req, res) {
+    const uid = req.params.uid;
+    if (await store.users.records.get(uid) !== null)
+        return false;
+    res.status(404).json({ error: "user not found", uid });
+    return true;
 }
 export function addAdminStrandedSourceRoutes(router, deps) {
     const { store, journal } = deps;
@@ -24,10 +45,8 @@ export function addAdminStrandedSourceRoutes(router, deps) {
     router.post("/users/:uid/restore-serving", async (req, res, next) => {
         const uid = req.params.uid;
         try {
-            if (await store.users.records.get(uid) === null) {
-                res.status(404).json({ error: "user not found", uid });
+            if (await respondedUserMissing(store, req, res))
                 return;
-            }
             const source = await readStrandedSource(store, uid, clock ? clock() : Date.now());
             const { gatewayId, operationId: failedMoveId } = source;
             const restored = await journal({
@@ -38,32 +57,63 @@ export function addAdminStrandedSourceRoutes(router, deps) {
                 preActionStatus: { gatewayId, assignmentState: "quiescing", failedMoveId },
                 mutation: { kind: "restore-source-serving", uid, gatewayId, failedMoveId },
                 action: async (claim) => {
-                    try {
-                        const { operationId: restoredFrom, ...serving } = await restoreStrandedSourceServing(restoreDeps, source);
-                        return { ...serving, failedMoveId: restoredFrom, operationId: claim.auditId };
-                    }
-                    catch (error) {
-                        if (error instanceof PlacementPreconditionFailed)
-                            throw new FleetMutationRefusedError(error);
-                        throw error;
-                    }
+                    const { operationId: restoredFrom, ...serving } = await refusedAsMutation(() => restoreStrandedSourceServing(restoreDeps, source));
+                    return { ...serving, failedMoveId: restoredFrom, operationId: claim.auditId };
                 },
                 classifyResult: strandedSourceRestoreOutcome,
             });
             res.json(restored);
         }
         catch (error) {
-            const refusal = refusalOf(error);
-            if (refusal !== null) {
-                res.status(409).json({ code: "precondition-failed", error: refusal.message, reasonCode: refusal.reasonCode, uid });
+            if (respondToRefusal(error, res, uid))
                 return;
-            }
             if (error instanceof StrandedSourceGatewayCallFailed) {
                 res.status(error.gatewayAnswered ? GATEWAY_ANSWERED_WITH_ERROR : GATEWAY_UNREACHABLE).json({
                     code: error.code, error: error.message, uid, gatewayId: error.gatewayId, failedMoveId: error.operationId,
                 });
                 return;
             }
+            next(error);
+        }
+    });
+    router.get("/users/:uid/schedule-restore", async (req, res, next) => {
+        const uid = req.params.uid;
+        try {
+            if (await respondedUserMissing(store, req, res))
+                return;
+            res.json(await readScheduleRecovery(store, uid));
+        }
+        catch (error) {
+            if (respondToRefusal(error, res, uid))
+                return;
+            next(error);
+        }
+    });
+    router.post("/users/:uid/schedule-restore/retry", async (req, res, next) => {
+        const uid = req.params.uid;
+        try {
+            if (await respondedUserMissing(store, req, res))
+                return;
+            const recovery = await readScheduleRestoreRetry(store, uid);
+            const { gatewayId, failedMoveId, transfer, restoreAttemptedAt } = recovery;
+            const retried = await journal({
+                req,
+                what: "retry the schedule restore of a failed move",
+                why: "the schedules a failed move took off the source are not restored",
+                target: { uid, gatewayId },
+                preActionStatus: { gatewayId, failedMoveId, transfer, restoreAttemptedAt },
+                mutation: { kind: "retry-schedule-restore", uid, gatewayId, failedMoveId },
+                action: async (claim) => ({
+                    ...await refusedAsMutation(() => retryScheduleRestore({ store, restoreSourceSchedules: deps.restoreSourceSchedules, log: deps.log }, recovery)),
+                    operationId: claim.auditId,
+                }),
+                classifyResult: scheduleRestoreRetryOutcome,
+            });
+            res.json(retried);
+        }
+        catch (error) {
+            if (respondToRefusal(error, res, uid))
+                return;
             next(error);
         }
     });

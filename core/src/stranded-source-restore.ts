@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
-import { GATEWAY_UNREACHABLE_AFTER_MS, type ScheduleTransferDoc } from "@octogee/shared/types/fleet-controller";
+import { GATEWAY_UNREACHABLE_AFTER_MS, type ScheduleRestoreFailureRecord, type ScheduleTransferDoc } from "@octogee/shared/types/fleet-controller";
 import type { OperationAttemptRecord, OperationStep } from "@octogee/shared/types/glm";
 import { readWorkspaceMigrationMarker } from "@octogee/shared/types/workspace-migration";
 import { MigrationRpcError, type MigrationClient } from "./fleet-migration-client.js";
@@ -40,6 +40,7 @@ const STATE_CHANGED: PlacementRefusalReason = "fleet-state-changed";
 const ACCOUNT_NOT_ACTIVE: PlacementRefusalReason = "account-not-active";
 const SOURCE_RETIRED: PlacementRefusalReason = "source-gateway-retired";
 const SOURCE_PAUSED: PlacementRefusalReason = "source-gateway-paused";
+const TRANSFER_MISSING: PlacementRefusalReason = "schedule-transfer-missing";
 
 export interface StrandedSource {
   uid: string;
@@ -146,10 +147,10 @@ function rollbackLeftSourceClosed(steps: readonly OperationStep[]): boolean {
   ].every(Boolean);
 }
 
-function gatewayRefusal(root: Stored<GatewayRoot> | null, stranded: Stored<GatewayAssignment>): Refusal | null {
-  if (root === null) return [SOURCE_RETIRED, `gateway ${stranded.gatewayId} has no root; its ingress cannot be resumed`];
-  if (root.desiredStatus === "retired") return [SOURCE_RETIRED, `gateway ${stranded.gatewayId} is retired; its ingress cannot be resumed`];
-  if (root.desiredStatus === "paused") return [SOURCE_PAUSED, `gateway ${stranded.gatewayId} is paused; its ingress cannot be resumed until it runs again`];
+function gatewayRefusal(root: Stored<GatewayRoot> | null, { gatewayId }: Stored<GatewayAssignment>, blocked = "its ingress cannot be resumed"): Refusal | null {
+  if (root === null) return [SOURCE_RETIRED, `gateway ${gatewayId} has no root; ${blocked}`];
+  if (root.desiredStatus === "retired") return [SOURCE_RETIRED, `gateway ${gatewayId} is retired; ${blocked}`];
+  if (root.desiredStatus === "paused") return [SOURCE_PAUSED, `gateway ${gatewayId} is paused; ${blocked} until it runs again`];
   return null;
 }
 
@@ -702,5 +703,182 @@ export function strandedSourceGatewayCalls(deps: StrandedSourceGatewayDeps): Str
       await deps.store.users.scheduleTransfers.patch(uid, migrationId, scheduleRestoreRecord(gatewayId, now(), [], true));
       return true;
     },
+  };
+}
+
+export type ScheduleTransferStatus = "none" | "unresolved" | "restored";
+
+export interface ScheduleRecovery {
+  uid: string;
+  slug: string;
+  gatewayId: string;
+  epoch: number;
+  failedMoveId: string;
+  migrationId: string;
+  attemptStartedAt: number;
+  transfer: ScheduleTransferStatus;
+  schedules: number;
+  restoreAttemptedAt: number | null;
+  restoreFailures: ScheduleRestoreFailureRecord[];
+}
+
+export interface ScheduleRestoreRetried {
+  uid: string;
+  slug: string;
+  gatewayId: string;
+  failedMoveId: string;
+  schedulesRestored: ScheduleTransferRestored;
+  alreadyRestored: boolean;
+}
+
+export interface ScheduleRestoreRetryDeps {
+  store: PlatformStateStore;
+  restoreSourceSchedules: RestoreSourceSchedules;
+  log: (message: string) => void;
+}
+
+interface ServingSource {
+  recovery: ScheduleRecovery;
+  retryRefusal: Refusal | null;
+}
+
+function servingAssignment(uid: string, assignments: readonly Stored<GatewayAssignment>[]): Stored<GatewayAssignment> {
+  const [serving] = assignments;
+  if (assignments.length !== 1 || serving.state !== "serving") {
+    const held = assignments.map((assignment) => assignment.state + " on " + assignment.gatewayId).join(", ") || "none";
+    refuse([STATE_CHANGED, `user ${uid} does not serve from exactly one assignment; it holds ${held}`]);
+  }
+  return serving;
+}
+
+function failedMoveRefusal(operation: Stored<OperationRecord> | null, serving: Stored<GatewayAssignment>): Refusal | null {
+  const { uid, gatewayId } = serving;
+  const operationId = serving.updatedByOperationId ?? "no operation";
+  if (operation === null) return [STATE_CHANGED, `the serving assignment of ${uid} on ${gatewayId} names ${operationId}, which is not in the journal`];
+  return firstRefusal([
+    [!movesUserOutOf(operation, serving), STATE_CHANGED,
+      `operation ${operationId} that last wrote the serving assignment of ${uid} is not a user move of ${uid} out of ${gatewayId}`],
+    [operation.status === "pending" || operation.status === "running", IN_FLIGHT, `operation ${operationId} is ${operation.status}`],
+    [operation.status !== "failed", STATE_CHANGED, `operation ${operationId} is ${operation.status}, not failed`],
+    [latestAttemptStartedAt(operation) === null, STATE_CHANGED,
+      `operation ${operationId} records no start, so its schedule transfer cannot be matched to its latest attempt`],
+  ]);
+}
+
+function servingUserRefusal(user: Stored<PlatformUserRecord>, serving: Stored<GatewayAssignment>): Refusal | null {
+  const { uid } = user;
+  return firstRefusal([
+    [user.gateway?.gatewayId !== serving.gatewayId, STATE_CHANGED,
+      `user ${uid} is assigned to ${user.gateway?.gatewayId ?? "no gateway"}, not to ${serving.gatewayId} where it serves`],
+    [user.slug !== serving.slug, STATE_CHANGED, `user ${uid} is ${user.slug ?? "unnamed"}, but its assignment on ${serving.gatewayId} is for ${serving.slug}`],
+  ]);
+}
+
+function retryRefusal(
+  user: Stored<PlatformUserRecord>,
+  serving: Stored<GatewayAssignment>,
+  root: Stored<GatewayRoot> | null,
+  active: readonly Stored<OperationRecord>[],
+): Refusal | null {
+  const { uid } = user;
+  return gatewayRefusal(root, serving, "its schedules cannot be restored") ?? firstRefusal([
+    [!accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle ?? undefined }), ACCOUNT_NOT_ACTIVE,
+      `user ${uid} account is ${user.accountLifecycle?.status ?? "not active"}; it is not served`],
+    [user.fences.restoreFence !== undefined, STATE_CHANGED, `user ${uid} restore outcome is unresolved`],
+    [user.fences.sourceTransferFence !== undefined, STATE_CHANGED, `user ${uid} source transfer outcome is unresolved`],
+    [user.fences.migration !== undefined, STATE_CHANGED, `user ${uid} holds a migration fence`],
+  ]) ?? inFlightRefusal(active, serving);
+}
+
+function transferStatus(transfer: ScheduleTransferDoc | null, attemptStartedAt: number): ScheduleTransferStatus {
+  if (transfer === null || restoredBeforeAttempt(transfer, attemptStartedAt)) return "none";
+  return transfer.restoredTo === undefined ? "unresolved" : "restored";
+}
+
+async function inspectServingSource(tx: PlatformStateTransaction, uid: string): Promise<ServingSource> {
+  const [user, assignments] = await Promise.all([tx.users.records.get(uid), tx.gateways.assignments.listForUid(uid)]);
+  if (user === null) refuse(["user-missing", `user ${uid} does not exist`]);
+  const serving = servingAssignment(uid, assignments);
+  const failedMoveId = serving.updatedByOperationId;
+  const migrationId = `mig-${failedMoveId}`;
+  const [operation, active, root, transfer] = await Promise.all([
+    failedMoveId ? tx.journal.operations.get(failedMoveId) : null,
+    tx.journal.operations.listByStatus(["pending", "running"]),
+    tx.gateways.roots.get(serving.gatewayId),
+    failedMoveId ? tx.users.scheduleTransfers.get(uid, migrationId) : null,
+  ]);
+  const refusal = failedMoveRefusal(operation, serving) ?? servingUserRefusal(user, serving);
+  if (refusal !== null) refuse(refusal);
+  const attemptStartedAt = latestAttemptStartedAt(operation as Stored<OperationRecord>) as number;
+  const status = transferStatus(transfer, attemptStartedAt);
+  const current = status === "none" ? null : transfer;
+  return {
+    recovery: {
+      uid, slug: serving.slug, gatewayId: serving.gatewayId, epoch: serving.epoch, failedMoveId: failedMoveId as string, migrationId, attemptStartedAt,
+      transfer: status,
+      schedules: current?.records.length ?? 0,
+      restoreAttemptedAt: current?.restoreAttemptedAt ?? null,
+      restoreFailures: current?.restoreFailures ?? [],
+    },
+    retryRefusal: retryRefusal(user, serving, root, active),
+  };
+}
+
+function readServingSource(store: PlatformStateStore, uid: string): Promise<ServingSource> {
+  return store.transaction({ label: "schedule-restore.read", readOnly: true }, (tx) => inspectServingSource(tx, uid));
+}
+
+export async function readScheduleRecovery(store: PlatformStateStore, uid: string): Promise<ScheduleRecovery> {
+  return (await readServingSource(store, uid)).recovery;
+}
+
+export async function readScheduleRestoreRetry(store: PlatformStateStore, uid: string): Promise<ScheduleRecovery> {
+  const { recovery, retryRefusal: refusal } = await readServingSource(store, uid);
+  if (refusal !== null) refuse(refusal);
+  if (recovery.transfer === "none") {
+    refuse([TRANSFER_MISSING,
+      `operation ${recovery.failedMoveId} stored no schedule transfer for its latest attempt; there is nothing to restore on ${recovery.gatewayId}`]);
+  }
+  return recovery;
+}
+
+const SERVING_SOURCE_FIELDS = ["uid", "slug", "gatewayId", "epoch", "failedMoveId", "attemptStartedAt"] as const;
+
+export async function retryScheduleRestore(deps: ScheduleRestoreRetryDeps, expected: ScheduleRecovery): Promise<ScheduleRestoreRetried> {
+  const current = await readScheduleRestoreRetry(deps.store, expected.uid);
+  if (SERVING_SOURCE_FIELDS.some((field) => current[field] !== expected[field])) {
+    refuse([STATE_CHANGED, `the serving assignment of ${expected.uid} is no longer the one on ${expected.gatewayId} left by operation ${expected.failedMoveId}`]);
+  }
+  const { uid, slug, gatewayId, failedMoveId, attemptStartedAt } = current;
+  const answer = { uid, slug, gatewayId, failedMoveId };
+  if (current.transfer === "restored") return { ...answer, schedulesRestored: true, alreadyRestored: true };
+  const unrestored = (reason: string): false => {
+    deps.log(
+      `[stranded-source] ❌ the schedules operation ${failedMoveId} took off ${gatewayId} are still not restored for uid=${uid} slug=${slug}: ${reason}`,
+    );
+    return false;
+  };
+  let schedulesRestored: ScheduleTransferRestored;
+  try {
+    schedulesRestored = await deps.restoreSourceSchedules({ uid, operationId: failedMoveId, gatewayId, slug, attemptStartedAt });
+    if (schedulesRestored === false) unrestored("the gateway did not restore every schedule");
+  } catch (error) {
+    schedulesRestored = unrestored(errorText(error));
+  }
+  if (schedulesRestored !== false) {
+    deps.log(`[stranded-source] retried the schedule restore of operation ${failedMoveId} for uid=${uid} slug=${slug} on ${gatewayId}: ${schedulesRestored}`);
+  }
+  return { ...answer, schedulesRestored, alreadyRestored: false };
+}
+
+export function scheduleRestoreRetryOutcome(
+  retried: Pick<ScheduleRestoreRetried, "slug" | "gatewayId" | "failedMoveId" | "schedulesRestored">,
+): NormalFleetMutationResult {
+  const { slug, gatewayId, failedMoveId, schedulesRestored } = retried;
+  if (schedulesRestored === true) return { outcome: "completed" };
+  const left = schedulesRestored === false ? "are still not restored" : "no longer have a schedule transfer to restore";
+  return {
+    outcome: "partial",
+    partialOutcome: { summary: `the schedules operation ${failedMoveId} took off ${gatewayId} ${left} for ${slug}`, details: { schedulesRestored } },
   };
 }

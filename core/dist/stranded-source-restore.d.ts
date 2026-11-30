@@ -1,3 +1,4 @@
+import { type ScheduleRestoreFailureRecord } from "@octogee/shared/types/fleet-controller";
 import { type MigrationClient } from "./fleet-migration-client.js";
 import type { NormalFleetMutationResult } from "./normal-fleet-mutation.js";
 import type { PlatformStateStore } from "./platform-state/index.js";
@@ -82,4 +83,35 @@ export interface StrandedSourceGatewayDeps {
     now?: () => number;
 }
 export declare function strandedSourceGatewayCalls(deps: StrandedSourceGatewayDeps): StrandedSourceGatewayCalls;
+export type ScheduleTransferStatus = "none" | "unresolved" | "restored";
+export interface ScheduleRecovery {
+    uid: string;
+    slug: string;
+    gatewayId: string;
+    epoch: number;
+    failedMoveId: string;
+    migrationId: string;
+    attemptStartedAt: number;
+    transfer: ScheduleTransferStatus;
+    schedules: number;
+    restoreAttemptedAt: number | null;
+    restoreFailures: ScheduleRestoreFailureRecord[];
+}
+export interface ScheduleRestoreRetried {
+    uid: string;
+    slug: string;
+    gatewayId: string;
+    failedMoveId: string;
+    schedulesRestored: ScheduleTransferRestored;
+    alreadyRestored: boolean;
+}
+export interface ScheduleRestoreRetryDeps {
+    store: PlatformStateStore;
+    restoreSourceSchedules: RestoreSourceSchedules;
+    log: (message: string) => void;
+}
+export declare function readScheduleRecovery(store: PlatformStateStore, uid: string): Promise<ScheduleRecovery>;
+export declare function readScheduleRestoreRetry(store: PlatformStateStore, uid: string): Promise<ScheduleRecovery>;
+export declare function retryScheduleRestore(deps: ScheduleRestoreRetryDeps, expected: ScheduleRecovery): Promise<ScheduleRestoreRetried>;
+export declare function scheduleRestoreRetryOutcome(retried: Pick<ScheduleRestoreRetried, "slug" | "gatewayId" | "failedMoveId" | "schedulesRestored">): NormalFleetMutationResult;
 export {};

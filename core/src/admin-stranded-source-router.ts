@@ -1,12 +1,16 @@
-import type { Router } from "express";
+import type { Request, Response, Router } from "express";
 import type { AdminFleetMutationRunner } from "./admin-fleet-router.js";
 import { FleetMutationRefusedError } from "./normal-fleet-mutation.js";
 import { PlacementPreconditionFailed } from "./placement-refusal.js";
 import type { PlatformStateStore } from "./platform-state/store.js";
 import {
   StrandedSourceGatewayCallFailed,
+  readScheduleRecovery,
+  readScheduleRestoreRetry,
   readStrandedSource,
   restoreStrandedSourceServing,
+  retryScheduleRestore,
+  scheduleRestoreRetryOutcome,
   strandedSourceRestoreOutcome,
   type StrandedSourceGatewayCalls,
 } from "./stranded-source-restore.js";
@@ -28,6 +32,27 @@ function refusalOf(error: unknown): PlacementPreconditionFailed | null {
   return error instanceof PlacementPreconditionFailed ? error : null;
 }
 
+function refusedAsMutation<T>(run: () => Promise<T>): Promise<T> {
+  return run().catch((error: unknown) => {
+    if (error instanceof PlacementPreconditionFailed) throw new FleetMutationRefusedError(error);
+    throw error;
+  });
+}
+
+function respondToRefusal(error: unknown, res: Response, uid: string): boolean {
+  const refusal = refusalOf(error);
+  if (refusal === null) return false;
+  res.status(409).json({ code: "precondition-failed", error: refusal.message, reasonCode: refusal.reasonCode, uid });
+  return true;
+}
+
+async function respondedUserMissing(store: PlatformStateStore, req: Request, res: Response): Promise<boolean> {
+  const uid = req.params.uid as string;
+  if (await store.users.records.get(uid) !== null) return false;
+  res.status(404).json({ error: "user not found", uid });
+  return true;
+}
+
 export function addAdminStrandedSourceRoutes(router: Router, deps: AdminStrandedSourceRouterDeps): void {
   const { store, journal } = deps;
   const clock = deps.now;
@@ -45,10 +70,7 @@ export function addAdminStrandedSourceRoutes(router: Router, deps: AdminStranded
   router.post("/users/:uid/restore-serving", async (req, res, next) => {
     const uid = req.params.uid as string;
     try {
-      if (await store.users.records.get(uid) === null) {
-        res.status(404).json({ error: "user not found", uid });
-        return;
-      }
+      if (await respondedUserMissing(store, req, res)) return;
       const source = await readStrandedSource(store, uid, clock ? clock() : Date.now());
       const { gatewayId, operationId: failedMoveId } = source;
       const restored = await journal({
@@ -59,29 +81,57 @@ export function addAdminStrandedSourceRoutes(router: Router, deps: AdminStranded
         preActionStatus: { gatewayId, assignmentState: "quiescing", failedMoveId },
         mutation: { kind: "restore-source-serving", uid, gatewayId, failedMoveId },
         action: async (claim) => {
-          try {
-            const { operationId: restoredFrom, ...serving } = await restoreStrandedSourceServing(restoreDeps, source);
-            return { ...serving, failedMoveId: restoredFrom, operationId: claim.auditId };
-          } catch (error) {
-            if (error instanceof PlacementPreconditionFailed) throw new FleetMutationRefusedError(error);
-            throw error;
-          }
+          const { operationId: restoredFrom, ...serving } = await refusedAsMutation(() => restoreStrandedSourceServing(restoreDeps, source));
+          return { ...serving, failedMoveId: restoredFrom, operationId: claim.auditId };
         },
         classifyResult: strandedSourceRestoreOutcome,
       });
       res.json(restored);
     } catch (error) {
-      const refusal = refusalOf(error);
-      if (refusal !== null) {
-        res.status(409).json({ code: "precondition-failed", error: refusal.message, reasonCode: refusal.reasonCode, uid });
-        return;
-      }
+      if (respondToRefusal(error, res, uid)) return;
       if (error instanceof StrandedSourceGatewayCallFailed) {
         res.status(error.gatewayAnswered ? GATEWAY_ANSWERED_WITH_ERROR : GATEWAY_UNREACHABLE).json({
           code: error.code, error: error.message, uid, gatewayId: error.gatewayId, failedMoveId: error.operationId,
         });
         return;
       }
+      next(error);
+    }
+  });
+
+  router.get("/users/:uid/schedule-restore", async (req, res, next) => {
+    const uid = req.params.uid as string;
+    try {
+      if (await respondedUserMissing(store, req, res)) return;
+      res.json(await readScheduleRecovery(store, uid));
+    } catch (error) {
+      if (respondToRefusal(error, res, uid)) return;
+      next(error);
+    }
+  });
+
+  router.post("/users/:uid/schedule-restore/retry", async (req, res, next) => {
+    const uid = req.params.uid as string;
+    try {
+      if (await respondedUserMissing(store, req, res)) return;
+      const recovery = await readScheduleRestoreRetry(store, uid);
+      const { gatewayId, failedMoveId, transfer, restoreAttemptedAt } = recovery;
+      const retried = await journal({
+        req,
+        what: "retry the schedule restore of a failed move",
+        why: "the schedules a failed move took off the source are not restored",
+        target: { uid, gatewayId },
+        preActionStatus: { gatewayId, failedMoveId, transfer, restoreAttemptedAt },
+        mutation: { kind: "retry-schedule-restore", uid, gatewayId, failedMoveId },
+        action: async (claim) => ({
+          ...await refusedAsMutation(() => retryScheduleRestore({ store, restoreSourceSchedules: deps.restoreSourceSchedules, log: deps.log }, recovery)),
+          operationId: claim.auditId,
+        }),
+        classifyResult: scheduleRestoreRetryOutcome,
+      });
+      res.json(retried);
+    } catch (error) {
+      if (respondToRefusal(error, res, uid)) return;
       next(error);
     }
   });
