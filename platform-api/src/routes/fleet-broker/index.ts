@@ -1850,7 +1850,6 @@ function installSnapshotRoutes(
   deps: ResolvedFleetBrokerRouteDeps,
 ): void {
   const { records, store } = deps;
-  installNpmCacheCapabilityRoutes(router, deps);
 
   router.post("/assignment-roster", async (req, res) => {
     const bound = boundGateway(req, res);
@@ -2755,7 +2754,6 @@ function installOpenClawBootRoutes(
   router: Router,
   deps: ResolvedFleetBrokerRouteDeps,
 ): void {
-  installAgentAnchorRoutes(router, deps);
   const store = createOpenClawBootSentinelStore(deps.store, deps.now);
 
   router.post("/openclaw-boot/claim", async (req, res) => {
@@ -3411,13 +3409,7 @@ function installGatewayOpsRoutes(
   router: Router,
   deps: ResolvedFleetBrokerRouteDeps,
 ): void {
-  const {
-    records,
-    store,
-    createBlobSignedUrl,
-    pruneIsolatedRuntimeState,
-    now,
-  } = deps;
+  const { records, store } = deps;
 
   router.post("/system-config-status", async (req, res) => {
     const bound = boundGateway(req, res);
@@ -3505,6 +3497,10 @@ function installGatewayOpsRoutes(
       res.status(204).end();
     });
   });
+}
+
+function installBlobRoutes(router: Router, deps: ResolvedFleetBrokerRouteDeps): void {
+  const { createBlobSignedUrl } = deps;
 
   router.post("/blob/download-url", async (req, res) => {
     const assigned = await requireAssignedSlug(deps.store, req, res);
@@ -3549,6 +3545,10 @@ function installGatewayOpsRoutes(
 
   installWorkspaceManifestRoutes(router, deps);
   installBlobMaterializationRoute(router, deps);
+}
+
+function installRuntimeStateRoutes(router: Router, deps: ResolvedFleetBrokerRouteDeps): void {
+  const { pruneIsolatedRuntimeState, now } = deps;
 
   router.post("/builder-runtime-state/download-url", async (req, res) => {
     const configured = await requireConfiguredIsolatedRuntimeState(deps.store, req, res);
@@ -3607,9 +3607,6 @@ function installGatewayOpsRoutes(
       res.json(response);
     });
   });
-
-  installVmHomeRoutes(router, deps);
-  installOpenClawBootRoutes(router, deps);
 }
 
 function validatedHomeRestore(home: Partial<GatewayVmHomeState> | undefined, res: Response): GatewayVmHomeCheckpoint | undefined | null {
@@ -4484,11 +4481,17 @@ async function hostedRuntimePolicies(
 export function createFleetBrokerRoutes(opts: FleetBrokerRouteOptions): Router {
   const router = Router();
   const deps = resolveFleetBrokerRouteDeps(opts);
+  installNpmCacheCapabilityRoutes(router, deps);
   installSnapshotRoutes(router, deps);
   installUserIdentityRoute(router, deps.store, deps.now, opts.assignedPodInitialBoot);
   installProvisioningRoutes(router, deps);
   installServiceProvisioningRoutes(router, deps);
   installGatewayOpsRoutes(router, deps);
+  installBlobRoutes(router, deps);
+  installRuntimeStateRoutes(router, deps);
+  installVmHomeRoutes(router, deps);
+  installAgentAnchorRoutes(router, deps);
+  installOpenClawBootRoutes(router, deps);
   installGatewayCheckpointRoutes(router, deps);
   installVmRuntimeRoutes(router, deps);
   installVmEgressRoutes(router, deps);
