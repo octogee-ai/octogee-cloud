@@ -1,5 +1,6 @@
 import express from "express";
 import request from "supertest";
+import type { ProductModelAccessReader } from "../lib/product-model-access.js";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
@@ -52,7 +53,7 @@ vi.mock("@octogee/core/channels/channel-session-model-control", async (importOri
 });
 
 const { ChannelSessionMattermostError } = await import("@octogee/core/channels/channel-session-model-control");
-const { default: routes } = await import("../routes/channel-session-models.js");
+const { default: routes, createChannelSessionModelRoutes } = await import("../routes/channel-session-models.js");
 
 const CHANNEL_LEDGER = { mattermost: { channelId: "c".repeat(26) } };
 
@@ -61,10 +62,10 @@ function bindChannel(path: string): void {
   h.docs.set(path, CHANNEL_LEDGER);
 }
 
-function app() {
+function app(readProductModelAccess?: ProductModelAccessReader) {
   const value = express();
   value.use(express.json());
-  value.use("/api/channel-session-models", routes);
+  value.use("/api/channel-session-models", readProductModelAccess ? createChannelSessionModelRoutes(readProductModelAccess) : routes);
   value.use((error: Error, _req: unknown, res: express.Response, _next: unknown) => res.status(500).json({ error: error.message }));
   return value;
 }
@@ -218,4 +219,24 @@ describe("channel session model routes", () => {
       context: expect.objectContaining({ auditId: created[0]!.auditId, channelId: "c".repeat(26), operation: "resetSessionModel" }),
     });
   });
+});
+
+it("checks hosted model changes against the channel owner's allowance before auditing or posting", async () => {
+  const modelAccess = vi.fn<ProductModelAccessReader>()
+    .mockResolvedValueOnce("house_only")
+    .mockRejectedValueOnce(new Error("Unavailable"))
+    .mockResolvedValueOnce("catalog");
+  const hosted = app(modelAccess);
+  const path = `/api/channel-session-models/${"c".repeat(26)}`;
+  const set = { operation: "setSessionModel", agentId: "octogee-alice-coach", modelRef: "platform-openrouter/z-ai/glm-5.2" };
+
+  await request(hosted).post(path).send(set).expect(402);
+  await request(hosted).post(path).send({ operation: "resetSessionModel", agentId: set.agentId }).expect(503);
+  expect(auditCalls().created).toHaveLength(0);
+  expect(h.posts).toHaveLength(0);
+
+  await request(hosted).post(path).send(set).expect(200);
+  expect(auditCalls().created).toHaveLength(1);
+  expect(h.posts).toHaveLength(1);
+  expect(modelAccess.mock.calls).toEqual([["owner-uid"], ["owner-uid"], ["owner-uid"]]);
 });

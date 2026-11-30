@@ -68,6 +68,7 @@ import { createAgentImportBrokerRoutes } from "./routes/agent-import-broker.js";
 import { createModelKeyIssuerRoutes } from "./routes/model-key-issuer.js";
 import type { FundedBudgetInterruption } from "@octogee/core/model-broker/budget";
 import { operatorRailRegistry, type ModelBrokerRailRegistry } from "@octogee/core/model-broker/rails";
+import { productModelAccessFromEnvironment } from "./lib/product-model-access.js";
 import { platformStateBrokerRecords, type BrokerRecords } from "./lib/broker-records.js";
 import { createFeatureRoutes } from "./routes/features.js";
 import type { ProductNotifications } from "./lib/user-notifications.js";
@@ -654,13 +655,15 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   const voiceRelayConfig = opts.voiceRelayConfig === undefined ? parseVoiceRelayConfig() : opts.voiceRelayConfig;
   const voiceOpenAiApiKey = opts.voiceOpenAiApiKey === undefined ? process.env.VOICE_OPENAI_API_KEY?.trim() || null : opts.voiceOpenAiApiKey;
   const voiceRelayLog = (message: string, fields?: Record<string, unknown>) => logger.warn(message, fields ?? {});
-  mountClusterRoutes(app, clusterRouteOverrides(
+  const readProductModelAccess = productModelAccessFromEnvironment(process.env);
+  const clusterRoutes = clusterRouteOverrides(
     featurePolicy,
     voiceOpenAiApiKey ? createOpenAiVoiceCatalog(voiceOpenAiApiKey) : createVoiceCatalog(voiceRelayConfig, { log: voiceRelayLog }),
     product,
     { accounts: brokerRecords.accounts, userSpend: { rails: modelBrokerRails, usage: brokerRecords.usage } },
     { notifications: opts.product?.notifications, productEventEmitter },
-  ));
+  );
+  mountClusterRoutes(app, { ...clusterRoutes, readProductModelAccess });
   mountRouteTable(app, product?.apiRoutes(productRouteDeps) ?? []);
   app.use("/api/openclaw-release", createOpenClawReleaseRoutes({
     store: platformStateStore,
@@ -688,6 +691,7 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   app.use("/internal/openclaw", createOpenClawRuntimeBrokerRoutes({
     store: platformStateStore,
     readSizingKey,
+    readProductModelAccess,
     readSessionChannelPurpose: product?.sessionChannelPurpose ?? platformStateSessionChannelPurpose(platformStateStore),
     notifyFinalReply: opts.product?.notifications?.notifyFinalReply ?? productEventEmitter?.notifyFinalReply,
   }));

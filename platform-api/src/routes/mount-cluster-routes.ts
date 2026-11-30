@@ -2,8 +2,8 @@ import { Express, RequestHandler, Router } from "express";
 
 import mattermostRoutes from "./mattermost.js";
 import openclawRoutes from "./openclaw.js";
-import agentModelRoutes from "./agent-models.js";
-import channelSessionModelRoutes from "./channel-session-models.js";
+import agentModelRoutes, { createAgentModelRoutes } from "./agent-models.js";
+import channelSessionModelRoutes, { createChannelSessionModelRoutes } from "./channel-session-models.js";
 import modelCredentialRoutes from "./model-credentials.js";
 import adminRoutes from "./admin.js";
 import connectRoutes from "./connect.js";
@@ -34,6 +34,7 @@ import projectsSettingsRoutes from "./projects/settings.js";
 
 import internalWorkspaceCommitRoutes from "@octogee/core/http-candidates/workspace-commit-router";
 
+import type { ProductModelAccessReader } from "../lib/product-model-access.js";
 import { requireAuth } from "@octogee/core/http/auth";
 
 export type ClusterRouteTable = readonly (readonly [string, RequestHandler | Router])[];
@@ -48,6 +49,7 @@ export interface MountClusterRoutesOpts {
   projectsRepoSourceRoutes?: Router;
   voiceRoutes?: Router;
   adminRoutes?: Router;
+  readProductModelAccess?: ProductModelAccessReader;
 }
 
 type RouteHandler = RequestHandler | Router;
@@ -115,6 +117,8 @@ export function mountClusterRoutes(app: Express, opts: MountClusterRoutesOpts = 
   mountRouteTable(app, PUBLIC_API_ROUTES.map(([path, route]) => {
     if (path === "/api/builder") return [path, opts.isolatedGatewaysRoutes ?? route] as const;
     if (path === "/api/voice") return [path, opts.voiceRoutes ?? route] as const;
+    if (path === "/api/agent-models" && opts.readProductModelAccess) return [path, createAgentModelRoutes(opts.readProductModelAccess)] as const;
+    if (path === "/api/channel-session-models" && opts.readProductModelAccess) return [path, createChannelSessionModelRoutes(opts.readProductModelAccess)] as const;
     if (path === "/api/admin") return [path, opts.adminRoutes ?? route] as const;
     return [path, route] as const;
   }));
