@@ -58,7 +58,7 @@ async function dispatchProcessRestart(deps:Deps,fence:RuntimeRestartFence,save:(
   await save(dispatched);
   if(!isDeepStrictEqual((await deps.store.gateways.roots.get(fence.gatewayId))?.runtimeRestartFence,dispatched))throw new Error('gateway process restart fence changed before the restart was sent');
   if(now()-dispatchedAt>=DISPATCH_START_WINDOW_MS)throw new Error('gateway process restart dispatch window passed before the restart was sent');
-  const result=await deps.runKubectl(['-n',deps.namespace,'exec',target.podName,'-c','gateway','-i','--','node','--input-type=commonjs','-',fence.attemptId],{stdin:runtimeRestartDriverSource(),timeoutMs:210_000});
+  const result=await deps.runKubectl(['-n',deps.namespace,'exec',target.podName,'-c','gateway','-i','--','node','--input-type=commonjs','-',fence.attemptId,String(dispatchedAt+DISPATCH_START_WINDOW_MS)],{stdin:runtimeRestartDriverSource(),timeoutMs:210_000});
   if(result.code!==0)throw new Error(`gateway process restart outcome is unresolved (${kubectlFailure(result)})`);
   const receipt=JSON.parse(result.stdout.trim()) as Record<string,unknown>;
   validateProcessRestartReceipt(receipt,fence.attemptId);

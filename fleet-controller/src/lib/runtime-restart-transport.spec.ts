@@ -30,7 +30,7 @@ describe('runtime restart positive completion proof',()=>{
 
 const BOUND_POD={podName:'octogee-gateway-gw-1-abc',podUid:'uid-bound'};
 type BoundPodState='running'|'gone'|'replaced'|'failed'|'unobservable';
-interface ProcessScenario {probe?:'healthy'|'forbidden';bootAfter?:string;restart?:'unconfirmed'|'completed'|'pod-gone';now?:()=>number}
+interface ProcessScenario {probe?:'healthy'|'forbidden';bootAfter?:string;restart?:'unconfirmed'|'completed'|'pod-gone'|'deadline-refused';now?:()=>number}
 function boundPodRead(state:BoundPodState):KubectlSubprocessResult {
  if(state==='gone')return {code:0,stdout:'',stderr:''};
  if(state==='unobservable')return {code:1,stdout:'',stderr:'Unable to connect to the server: i/o timeout'};
@@ -48,7 +48,8 @@ function restartHarness(boundPod:BoundPodState,fence?:RuntimeRestartFence,scenar
    restartSent=true;restartDispatches.push(args);
    fencesAtDispatch.push((await store.gateways.roots.get('gw-1'))?.runtimeRestartFence);
    if(scenario.restart==='pod-gone'){podGone=true;return {code:1,stdout:'',stderr:`Error from server (NotFound): pods "${BOUND_POD.podName}" not found`};}
-   if(scenario.restart==='completed')return {code:0,stdout:JSON.stringify({version:1,attemptId:args.at(-1),beforeBootId:'boot-before',afterBootId:'boot-after',ready:true}),stderr:''};
+   if(scenario.restart==='deadline-refused')return {code:3,stdout:'',stderr:'runtime restart send deadline passed\ncommand terminated with exit code 3'};
+   if(scenario.restart==='completed')return {code:0,stdout:JSON.stringify({version:1,attemptId:args.at(-2),beforeBootId:'boot-before',afterBootId:'boot-after',ready:true}),stderr:''};
    return {code:1,stdout:'',stderr:'runtime restart unconfirmed\ncommand terminated with exit code 1'};
   }
   if(args.includes('exec')) {
@@ -94,6 +95,22 @@ describe('a process restart whose dispatch could not begin promptly',()=>{
   await expect(restartGatewayProcess(h.deps,'gw-1')).rejects.toThrow(/dispatch window.*bound pod octogee-gateway-gw-1-abc still runs/s);
   expect(h.restartDispatches).toEqual([]);
   expect(await h.savedFence()).toMatchObject({phase:'dispatched',target:{...BOUND_POD,beforeBootId:'boot-before'}});
+ });
+});
+
+describe('a process restart the pod driver refuses past its send deadline',()=>{
+ it('passes the driver an absolute deadline one minute after the recorded dispatch',async()=>{
+  const h=restartHarness('running',undefined,{restart:'completed'});
+  await restartGatewayProcess(h.deps,'gw-1');
+  const atDispatch=h.fencesAtDispatch[0] as RuntimeRestartFence;
+  expect(h.restartDispatches[0]?.slice(-2)).toEqual([atDispatch.attemptId,String((atDispatch.target?.dispatchedAt as number)+MINUTE)]);
+ });
+ it('treats the refusal as an unconfirmed send and keeps the fence',async()=>{
+  const h=restartHarness('running',undefined,{restart:'deadline-refused'});
+  await expect(restartGatewayProcess(h.deps,'gw-1')).rejects.toThrow(/send deadline passed.*bound pod octogee-gateway-gw-1-abc still runs/s);
+  expect(h.restartDispatches).toHaveLength(1);
+  expect(await h.savedFence()).toMatchObject({phase:'dispatched',target:{...BOUND_POD,beforeBootId:'boot-before'}});
+  await expect(h.migrationClaim()).rejects.toThrow('restart outcome is unresolved');
  });
 });
 
@@ -158,11 +175,12 @@ describe('a later restart of a gateway left with a dispatched process fence',()=
   await restartGatewayProcess(h.deps,'gw-1');
   expect(h.restartDispatches).toHaveLength(1);
   expect(h.restartDispatches[0]).toContain(BOUND_POD.podName);
-  expect(h.restartDispatches[0]?.at(-1)).toBe(DISPATCHED.attemptId);
+  expect(h.restartDispatches[0]?.at(-2)).toBe(DISPATCHED.attemptId);
   const atDispatch=h.fencesAtDispatch[0] as RuntimeRestartFence;
   expect(atDispatch).toMatchObject({attemptId:DISPATCHED.attemptId,phase:'dispatched',target:{...BOUND_POD,beforeBootId:'boot-before'}});
   expect(atDispatch.auditId).not.toBe(fence.auditId);
   expect(atDispatch.target?.dispatchedAt).toBeGreaterThan(Date.now()-MINUTE);
+  expect(h.restartDispatches[0]?.at(-1)).toBe(String((atDispatch.target?.dispatchedAt as number)+MINUTE));
   expect(await h.savedFence()).toBeUndefined();
   await expect(h.migrationClaim()).resolves.toBeUndefined();
  });

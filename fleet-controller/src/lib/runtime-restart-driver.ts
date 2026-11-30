@@ -7,7 +7,7 @@ export interface RuntimeRestartReceipt {
   afterBootId: string;
   ready: true;
 }
-export async function proveRuntimeRestart(attemptId: string, deps: RestartDriverDeps, timeoutMs = 180000): Promise<RuntimeRestartReceipt> {
+export async function proveRuntimeRestart(attemptId: string, deps: RestartDriverDeps, sendBy: number, timeoutMs = 180000): Promise<RuntimeRestartReceipt> {
   const acknowledged = (response: {ok?:unknown;status?:unknown;restart?:{ok?:unknown}} | null): boolean => response?.ok === true && ['scheduled','deferred','coalesced'].includes(String(response.status)) && response.restart?.ok === true;
   const deadline = deps.now() + timeoutMs;
   const before = await deps.connect();
@@ -15,6 +15,7 @@ export async function proveRuntimeRestart(attemptId: string, deps: RestartDriver
   try {
     if (!/^[A-Za-z0-9_-]{1,128}$/.test(before.bootId)) throw new Error('restart boot identity unavailable');
     beforeBootId = before.bootId;
+    if (deps.now() > sendBy) throw new Error('restart send deadline passed');
     const response = await before.request('gateway.restart.request', { reason: 'octogee.runtime-restart', skipDeferral: true }) as {ok?:unknown;status?:unknown;restart?:{ok?:unknown}} | null;
     if (!acknowledged(response)) throw new Error('restart acknowledgement invalid');
   } finally { before.close(); }
@@ -35,7 +36,7 @@ export async function proveRuntimeRestart(attemptId: string, deps: RestartDriver
 }
 
 export function runtimeRestartDriverSource(): string {
-  return `const attemptId=process.argv[2];if(!/^[A-Za-z0-9_-]{1,128}$/.test(attemptId??''))throw new Error('invalid restart attempt');const deadline=setTimeout(()=>{process.stderr.write('runtime restart unconfirmed\\n');process.exit(1)},180000);const prove=${proveRuntimeRestart.toString()};const dependencies=${createRestartDriverDeps.toString()};dependencies().then(d=>prove(attemptId,d)).then(r=>{clearTimeout(deadline);process.stdout.write(JSON.stringify(r)+'\\n')}).catch(()=>{process.stderr.write('runtime restart unconfirmed\\n');process.exit(1)});`;
+  return `const attemptId=process.argv[2];if(!/^[A-Za-z0-9_-]{1,128}$/.test(attemptId??''))throw new Error('invalid restart attempt');const sendBy=/^[0-9]{1,16}$/.test(process.argv[3]??'')?Number(process.argv[3]):NaN;if(!Number.isSafeInteger(sendBy))throw new Error('invalid restart send deadline');const sendDeadlinePassed=()=>{process.stderr.write('runtime restart send deadline passed\\n');process.exit(3)};if(Date.now()>sendBy)sendDeadlinePassed();const deadline=setTimeout(()=>{process.stderr.write('runtime restart unconfirmed\\n');process.exit(1)},180000);const prove=${proveRuntimeRestart.toString()};const dependencies=${createRestartDriverDeps.toString()};dependencies().then(d=>prove(attemptId,d,sendBy)).then(r=>{clearTimeout(deadline);process.stdout.write(JSON.stringify(r)+'\\n')}).catch(e=>{if(e?.message==='restart send deadline passed')sendDeadlinePassed();process.stderr.write('runtime restart unconfirmed\\n');process.exit(1)});`;
 }
 
 export async function proveManagementHealth(attemptId: string, deps: RestartDriverDeps): Promise<{ version: 1; attemptId: string; bootId: string; health: true }> {
