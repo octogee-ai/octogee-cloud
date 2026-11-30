@@ -1,6 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -391,6 +391,17 @@ describe("product tripwire", () => {
       "app/provisioning-service/dist/src/main.js.map",
       "app/provisioning-service/dist/src/product-offer.js",
     ], withService)).toEqual(["app/provisioning-service/dist/src/product-offer.js"]);
+  });
+
+  it("traces copied Project Home assets back to the platform API source", () => {
+    const imageDirectory = "octogee-api/dist/octogee-api/src/project-home";
+    const unexpectedAsset = `${imageDirectory}/unexpected.css`;
+    expect(productFindings([
+      `${imageDirectory}/index.html`,
+      `${imageDirectory}/project-home.css`,
+      `${imageDirectory}/project-home.js`,
+      unexpectedAsset,
+    ], path => existsSync(join(root, path)))).toEqual([unexpectedAsset]);
   });
 
   it("flags compiled or copied modules with no platform source, product directories and product packages", () => {
