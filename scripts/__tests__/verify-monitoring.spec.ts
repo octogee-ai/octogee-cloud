@@ -16,7 +16,14 @@ function rules(name: string): string {
   return `apiVersion: monitoring.googleapis.com/v1\nkind: ClusterRules\nmetadata:\n  name: ${name}\nspec:\n  groups: []\n`;
 }
 
-function verifyMonitoring(unowned = "") {
+interface Provisioning {
+  readonly deployed: boolean;
+  readonly podApp?: string;
+  readonly monitorApp?: string;
+  readonly up?: readonly string[];
+}
+
+function verifyMonitoring(unowned = "", provisioning: Provisioning = { deployed: false }, missing = "") {
   const root = mkdtempSync(join(tmpdir(), "octogee-verify-monitoring-"));
   roots.push(root);
   const scripts = join(root, "scripts");
@@ -35,7 +42,7 @@ function verifyMonitoring(unowned = "") {
   writeFileSync(join(monitoring, "gmp-collection-filter.json"), '{"collection":{"filter":{"matchOneOf":["up"]}}}\n');
   writeFileSync(join(scripts, "lib/deployment-target.sh"), `octogee_load_deployment_target() {
   TARGET_LIFECYCLE=active TARGET_ID=test-west TARGET_CLUSTER_NAME=gw TARGET_REGION=r
-  TARGET_CLUSTER_PROJECT=p TARGET_KUBE_CONTEXT=ctx
+  TARGET_CLUSTER_PROJECT=p TARGET_KUBE_CONTEXT=ctx TARGET_NAMESPACE=octogee-ns
 }
 octogee_deployment_target_field() { printf 'octogee-ns'; }
 `);
@@ -48,6 +55,22 @@ const args = process.argv.slice(2);
 appendFileSync(process.env.KUBECTL_LOG, args.join(" ") + "\\n");
 if (args[0] === "config") { if (args[1] === "current-context") process.stdout.write("ctx"); process.exit(0); }
 if (args[0] !== "get") process.exit(0);
+const provisioning = JSON.parse(process.env.PROVISIONING);
+if (args[1].startsWith("--raw=")) {
+  const up = provisioning.up ?? [];
+  process.stdout.write(JSON.stringify({ status: "success", data: { result: up.map((value, index) => ({ metric: { pod: "provisioning-service-" + index }, value: [0, value] })) } }));
+  process.exit(0);
+}
+if (args[1] === "deployment" && args[2] === "provisioning-service") {
+  if (args.includes("--ignore-not-found")) { if (provisioning.deployed) process.stdout.write("deployment.apps/provisioning-service"); process.exit(0); }
+  process.stdout.write(provisioning.podApp ?? "provisioning-service");
+  process.exit(0);
+}
+if (args[1] === "clusterpodmonitoring" && args[2] === "provisioning-service" && args.some((arg) => arg.includes("matchLabels"))) {
+  process.stdout.write(provisioning.monitorApp ?? "provisioning-service");
+  process.exit(0);
+}
+if (process.env.MISSING === args[2]) { process.stderr.write("NotFound\\n"); process.exit(1); }
 if (args[1] === "configmap" && args[2].startsWith("--")) { process.stdout.write("grafana-dash-smoke\\n"); process.exit(0); }
 if (args[1] === "operatorconfig") { process.stdout.write(readFileSync(process.env.FILTER, "utf8")); process.exit(0); }
 if (process.env.UNOWNED === args[2]) process.exit(0);
@@ -64,6 +87,8 @@ process.stdout.write(query.includes("release-namespace") ? "monitoring" : query.
       KUBECTL_LOG: log,
       FILTER: join(monitoring, "gmp-collection-filter.json"),
       UNOWNED: unowned,
+      MISSING: missing,
+      PROVISIONING: JSON.stringify(provisioning),
     },
   });
   return { status: result.status, output: result.stdout + result.stderr, calls: readFileSync(log, "utf8") };
@@ -87,5 +112,49 @@ describe("verify-monitoring", () => {
 
     expect(status).toBe(1);
     expect(output).toContain("Unowned first-party monitoring resource: clusterrules/extra-alerts");
+  });
+
+  it("skips the provisioning-service scrape check when the service is not deployed", () => {
+    const { status, output, calls } = verifyMonitoring();
+
+    expect(status, output).toBe(0);
+    expect(calls).toContain("get clusterpodmonitoring provisioning-service");
+    expect(output).toContain("provisioning-service is not deployed in octogee-ns; skipping its scrape check");
+    expect(calls).not.toContain("--raw=");
+  });
+
+  it("fails when the provisioning-service monitor is missing", () => {
+    const { status, output } = verifyMonitoring("", { deployed: false }, "provisioning-service");
+
+    expect(status).toBe(1);
+    expect(output).toContain("NotFound");
+  });
+
+  it("passes when every deployed provisioning-service pod is scraped", () => {
+    const { status, output, calls } = verifyMonitoring("", { deployed: true, up: ["1", "1"] });
+
+    expect(status, output).toBe(0);
+    expect(calls).toContain(`gmp-frontend:9090/proxy/api/v1/query?query=${encodeURIComponent('up{job="provisioning-service",namespace="octogee-ns"}')}`);
+  });
+
+  it("fails when a deployed provisioning-service pod is not scraped", () => {
+    const { status, output } = verifyMonitoring("", { deployed: true, up: ["1", "0"] });
+
+    expect(status).toBe(1);
+    expect(output).toContain("provisioning-service scrape is failing for provisioning-service-1");
+  });
+
+  it("fails when a deployed provisioning-service has no scraped targets", () => {
+    const { status, output } = verifyMonitoring("", { deployed: true, up: [] });
+
+    expect(status).toBe(1);
+    expect(output).toContain("provisioning-service has no scraped targets");
+  });
+
+  it("fails when the monitor does not select the deployment's pods", () => {
+    const { status, output } = verifyMonitoring("", { deployed: true, podApp: "provisioning", up: ["1"] });
+
+    expect(status).toBe(1);
+    expect(output).toContain("selects app=provisioning-service but the deployment's pods are app=provisioning");
   });
 });
