@@ -248,7 +248,10 @@ export function createProvisioningServiceClient(options) {
         catch (error) {
             if (input.signal?.aborted === true)
                 throw abortedError(input);
-            throw new ProvisioningServiceError(0, "unreachable", `provisioning service ${input.method} ${input.path} broke off its answer: ${errorMessage(error)}`);
+            const brokeOff = `provisioning service ${input.method} ${input.path} broke off its answer: ${errorMessage(error)}`;
+            if (input.method === "GET")
+                throw new ProvisioningServiceError(0, "unreachable", brokeOff);
+            throw new ProvisioningServiceError(0, UNEXPECTED_RESPONSE, `${brokeOff}; not retried, since the service may already have applied it`);
         }
     }
     async function attempt(input) {

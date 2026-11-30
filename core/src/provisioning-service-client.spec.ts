@@ -285,6 +285,23 @@ describe("provisioning service client", () => {
     expect(outcomes).toEqual(["unreachable", "unreachable"]);
   });
 
+  it("does not retry a write whose answer breaks off, since the service may have applied it", async () => {
+    let fetches = 0;
+    const api = client({
+      retry: { attempts: 3, baseDelayMs: 1, maxDelayMs: 1 },
+      fetch: async () => {
+        fetches += 1;
+        const body = new ReadableStream<Uint8Array>({ start: (controller) => controller.error(new TypeError("terminated")) });
+        return new Response(body, { status: 200 });
+      },
+    });
+
+    await expect(api.putProvisioning("u1", SPEC, { expectedResourceVersion: "7" })).rejects.toMatchObject({ code: "unexpected-response", transient: false });
+    await expect(api.releaseGitKeyHolder("gateway-a/pod-a")).rejects.toMatchObject({ code: "unexpected-response", transient: false });
+
+    expect(fetches).toBe(2);
+  });
+
   it("refuses to follow redirects", async () => {
     const seen: RequestInit[] = [];
     const api = client({
