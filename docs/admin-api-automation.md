@@ -1280,10 +1280,16 @@ schedules while the gateway may still be adding them.
   the audit.
 
 `expiresAt` is `takenAt` plus the longest the gateway can still be restoring:
-the 60 second request timeout, then one listing and at most four scheduler
-calls per stored schedule, each at most 480 seconds (a 120 second connect and
-a 120 second call, once more for a recovery restart request). For one schedule
-that is 41 minutes. A fence left behind by a retry whose answer was lost, or
+the 60 second request timeout, then a config read, one page of the scheduler's
+job listing and at most `SCHEDULE_RESTORE_CRON_CALLS_PER_SCHEDULE` (four)
+scheduler calls per stored schedule. Each call takes at most twice
+`CONFIG_RELOAD_DEADLINE_MS` plus `FLEET_CONTROLLER_MUTATION_CALL_TIMEOUT_MS`
+(a connect and a call, once more for a recovery restart request): 480 seconds.
+For one schedule that is 49 minutes. The gateway and the lease read these
+constants from `@octogee/shared/types/fleet-controller`, and the gateway's
+schedule transfer spec pins the per-schedule call count. A gateway whose
+scheduler lists more than 200 jobs pages its listing, and the lease does not
+count the extra pages. A fence left behind by a retry whose answer was lost, or
 by a fleet controller that stopped mid-call, blocks moves of the user until
 then. Inspect shows it as `retryFence`. After `expiresAt` a new retry takes it
 over, logs a warning, and settles it as above; before that the retry is

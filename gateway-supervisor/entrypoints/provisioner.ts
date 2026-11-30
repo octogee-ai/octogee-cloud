@@ -4,7 +4,7 @@ import { createBrokeredProjectBlobHydrator } from "../lib/project-blob-materiali
 import { persistUserProjects, persistSharedUserFiles, persistAssignedSharedUsers, startProjectAutosave } from "../lib/project-persistence.js";
 import { createServiceLogger } from "@octogee/shared/server/service-logger";
 const runtimeLogger = createServiceLogger("provisioner");
-import { CONFIG_RELOAD_DEADLINE_MS } from "@octogee/shared/types/fleet-controller";
+import { CONFIG_RELOAD_DEADLINE_MS, FLEET_CONTROLLER_MUTATION_CALL_TIMEOUT_MS } from "@octogee/shared/types/fleet-controller";
 import {
   AGENT_PREFIX,
   AGENTS_DIR,
@@ -72,7 +72,6 @@ export const SYSTEM_CONFIG_MUTATION_LEASE_RETRY_DELAYS_MS = [
   2_500,
   3_000,
 ] as const;
-export const FLEET_CONTROLLER_MUTATION_CALL_TIMEOUT_MS = 120_000;
 
 export function resolveFleetControllerEntrypointConfig(
   env: NodeJS.ProcessEnv = process.env,

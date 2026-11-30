@@ -2,8 +2,10 @@ import { isDeepStrictEqual } from "node:util";
 import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
 import {
   CONFIG_RELOAD_DEADLINE_MS,
+  FLEET_CONTROLLER_MUTATION_CALL_TIMEOUT_MS,
   GATEWAY_UNREACHABLE_AFTER_MS,
   MIGRATION_QUIESCE_TIMEOUT_MS,
+  SCHEDULE_RESTORE_CRON_CALLS_PER_SCHEDULE,
   type ScheduleRestoreFailureRecord,
   type ScheduleTransferDoc,
 } from "@octogee/shared/types/fleet-controller";
@@ -729,12 +731,12 @@ export function strandedSourceGatewayCalls(deps: StrandedSourceGatewayDeps): Str
 export type ScheduleTransferStatus = "none" | "unresolved" | "restored";
 
 const RETRY_FENCE_KIND = "schedule-restore-retry";
-const GATEWAY_CRON_CALL_TIMEOUT_MS = 120_000;
-const GATEWAY_CRON_CALL_BOUND_MS = 2 * (CONFIG_RELOAD_DEADLINE_MS + GATEWAY_CRON_CALL_TIMEOUT_MS);
-const CRON_CALLS_PER_RESTORED_SCHEDULE = 4;
+const GATEWAY_CALL_BOUND_MS = 2 * (CONFIG_RELOAD_DEADLINE_MS + FLEET_CONTROLLER_MUTATION_CALL_TIMEOUT_MS);
+const SCHEDULE_RESTORE_SETUP_CALLS = 2;
 
 export function scheduleRestoreRetryLeaseMs(schedules: number): number {
-  return MIGRATION_QUIESCE_TIMEOUT_MS + (1 + CRON_CALLS_PER_RESTORED_SCHEDULE * schedules) * GATEWAY_CRON_CALL_BOUND_MS;
+  const calls = SCHEDULE_RESTORE_SETUP_CALLS + SCHEDULE_RESTORE_CRON_CALLS_PER_SCHEDULE * schedules;
+  return MIGRATION_QUIESCE_TIMEOUT_MS + calls * GATEWAY_CALL_BOUND_MS;
 }
 
 export interface ScheduleRestoreRetryFence {

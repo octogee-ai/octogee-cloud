@@ -1370,8 +1370,8 @@ describe("the schedule restore of a failed move whose source serves again", () =
     });
 
     it("lasts long enough for the gateway to finish every schedule it could still be restoring", () => {
-      expect(scheduleRestoreRetryLeaseMs(0)).toBe(60_000 + 480_000);
-      expect(scheduleRestoreRetryLeaseMs(3)).toBe(60_000 + 13 * 480_000);
+      expect(scheduleRestoreRetryLeaseMs(0)).toBe(60_000 + 2 * 480_000);
+      expect(scheduleRestoreRetryLeaseMs(3)).toBe(60_000 + 14 * 480_000);
     });
 
     it("refuses a retry while a restore fence of another kind is held, however old", async () => {

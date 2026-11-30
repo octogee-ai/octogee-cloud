@@ -36,6 +36,8 @@ export declare const GATEWAY_UNREACHABLE_AFTER_MS: number;
 export declare const VERIFY_ACCOUNT_TIMEOUT_MS = 120000;
 export declare const CONFIG_PATCH_DEADLINE_MS = 120000;
 export declare const CONFIG_RELOAD_DEADLINE_MS = 120000;
+export declare const FLEET_CONTROLLER_MUTATION_CALL_TIMEOUT_MS = 120000;
+export declare const SCHEDULE_RESTORE_CRON_CALLS_PER_SCHEDULE = 4;
 export declare const IMPORT_ACTIVATION_PATCH_DEADLINE_MS: number;
 export declare const ADD_USER_DEADLINE_MS = 300000;
 export declare const USER_IMPORT_STARTUP_TIMEOUT_MS = 600000;
