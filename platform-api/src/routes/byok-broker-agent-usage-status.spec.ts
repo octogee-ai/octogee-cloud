@@ -9,6 +9,7 @@ import {
   createModelBrokerRailRegistry,
   operatorRail,
   platformRailRegistry,
+  platformBalanceLedger,
   type ModelBrokerRail,
   type OwnerRailProfile,
 } from "@octogee/core/model-broker/rails";
@@ -241,4 +242,63 @@ it("uses a durable funded grant and its active unlock cap without account plan m
   });
   resolve.mockRejectedValueOnce(new Error("grant not yet published"));
   await request(app).post("/internal/byok/agent-usage-status").send({ agentId: AGENT_ID }).expect(503);
+});
+
+it("reports Free house-model spend windows at zero credit and a balance when credits arrive", async () => {
+  const usage = new InMemoryModelBrokerUsageStore();
+  const resolve = vi.fn<HostedModelGrants["resolve"]>().mockResolvedValue({
+    rail: "prepaid_balance",
+    limits: { spendWindowUsd: 2, spendWeekUsd: 20, requestsPerMinute: null },
+    policy: { freeTier: false, houseFallback: true },
+  });
+  const app = server("not-a-plan-source", usage, { resolve, mint: vi.fn() });
+  const read = () => request(app).post("/internal/byok/agent-usage-status").send({ agentId: AGENT_ID }).expect(200);
+  const before = await read();
+  expect(before.body.spend).toMatchObject({
+    meter: { kind: "spend_windows", window: { usedUsd: 0, limitUsd: 2 } },
+    throttle: { blocked: false, reason: "house_only" },
+  });
+
+  await usage.recordUsage({
+    eventId: "prior-house-charge", requestId: "prior", provider: "anthropic", gatewayId: GATEWAY_ID,
+    ownerUid: UID, model: "claude-sonnet-4-5", method: "POST", path: "/v1/messages", upstreamStatus: 200,
+    usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+    chargeUsd: 2, now: NOW,
+  });
+
+  const free = await read();
+  expect(free.body.spend).toMatchObject({
+    meter: { kind: "spend_windows", window: { usedUsd: 2, limitUsd: 2 } },
+    throttle: { blocked: true, reason: "window_exhausted" },
+  });
+
+  usage.setBalance(platformBalanceLedger(UID), 3);
+  const prepaid = await read();
+  expect(prepaid.body.spend).toMatchObject({
+    meter: { kind: "balance", balanceUsd: 3 },
+    throttle: { blocked: false },
+  });
+
+  usage.setBalance(platformBalanceLedger(UID), 0);
+  resolve.mockResolvedValueOnce({
+    rail: "prepaid_balance",
+    limits: { spendWindowUsd: null, spendWeekUsd: null, requestsPerMinute: null },
+    policy: { freeTier: false, houseFallback: false },
+  });
+  const noFallback = await read();
+  expect(noFallback.body.spend).toMatchObject({
+    meter: { kind: "balance", balanceUsd: 0 },
+    throttle: { blocked: true, reason: "balance_exhausted" },
+  });
+
+  resolve.mockResolvedValueOnce({
+    rail: "prepaid_balance",
+    limits: { spendWindowUsd: null, spendWeekUsd: null, requestsPerMinute: null },
+    policy: { freeTier: false, houseFallback: true },
+  });
+  const unmetered = await read();
+  expect(unmetered.body.spend).toMatchObject({
+    meter: { kind: "unmetered" },
+    throttle: { blocked: false, reason: "house_only" },
+  });
 });
