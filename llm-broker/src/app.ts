@@ -51,7 +51,7 @@ import {
   type RailCharge,
   type RailMeter,
 } from "@octogee/core/model-broker/rails";
-import type { ModelBrokerOwnerAccessResolver } from "./owner-access.js";
+import type { ModelBrokerOwnerAccessResolver, ModelBrokerOwnerResolver } from "./owner-access.js";
 import { modelCatalogForProvider } from "@octogee/shared/types/model-catalog";
 import {
   VertexRequestError,
@@ -88,7 +88,7 @@ export interface LlmBrokerAppDeps {
   // so plan changes and funded budget transitions reach the gate within one cache TTL.
   resolveGrant?: LiveOwnerGrantResolver;
   requireOwnerGrants?: boolean;
-  resolveOwnerAccess?: ModelBrokerOwnerAccessResolver;
+  resolveOwnerAccess?: ModelBrokerOwnerAccessResolver | ModelBrokerOwnerResolver;
   // Structured gate-decision log: one line per proxied model call with the
   // owner, budget, and model routing needed to verify billing in TEST.
   log?: (msg: string, fields?: Record<string, unknown>) => void;
@@ -853,7 +853,6 @@ async function grantForRecord(
   nowMs: number,
   requireStoredGrant: boolean,
 ): Promise<OwnerModelBrokerGrant> {
-  if (requireStoredGrant && !deps.resolveGrant) throw new Error("model broker owner grant resolver unavailable");
   if (record.purpose === "embeddings" || !deps.resolveGrant) {
     return {
       limits: record.limits,
@@ -1478,11 +1477,15 @@ async function authorizeBrokerOwner(
 ): Promise<ModelBrokerTokenRecord | null> {
   if (!deps.resolveOwnerAccess) return record;
   try {
-    const ownerUid = await deps.resolveOwnerAccess({
+    const access = await deps.resolveOwnerAccess({
       gatewayId: record.gatewayId,
       ownerUid: record.ownerUid,
     });
-    if (ownerUid) return deps.requireOwnerGrants && record.purpose === "model" ? { ...record, ownerUid } : record;
+    if (access) {
+      if (!deps.requireOwnerGrants || record.purpose !== "model") return record;
+      const ownerUid = typeof access === "string" ? access : record.ownerUid;
+      if (ownerUid) return { ...record, ownerUid };
+    }
     res.status(403).json({ error: "model broker owner is not active" });
     return null;
   } catch (error) {
@@ -1721,6 +1724,10 @@ async function reportBudgetGateDenial(
 }
 
 function createBrokerRequestHandler(options: BrokerRequestHandlerOptions) {
+  const { requireOwnerGrants, resolveGrant, resolveOwnerAccess } = options.deps;
+  if (requireOwnerGrants && (!resolveGrant || !resolveOwnerAccess)) {
+    throw new Error("model broker owner grant enforcement requires grant and owner resolution");
+  }
   return async (req: Request, res: ExpressResponse, next: NextFunction): Promise<void> => {
     try {
       const context = await resolveBrokerRequest(options, req, res);

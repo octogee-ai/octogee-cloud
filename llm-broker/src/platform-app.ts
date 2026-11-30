@@ -21,7 +21,7 @@ import {
   createLlmBrokerControlRouter,
   type ServiceAccountTokenReviewer,
 } from "./control-routes.js";
-import { createModelBrokerOwnerAccessResolver } from "./owner-access.js";
+import { createModelBrokerOwnerResolver } from "./owner-access.js";
 import { createModelBrokerProviderKeyResolver } from "./provider-keys.js";
 import { createVertexAccessTokenResolver, vertexProviderConfigFromEnv } from "./vertex.js";
 
@@ -139,7 +139,7 @@ export function createPlatformLlmBrokerApp(sources: PlatformLlmBrokerSources): e
     rails,
     resolveGrant,
     requireOwnerGrants: env.LLM_BROKER_REQUIRE_OWNER_GRANTS === "true",
-    resolveOwnerAccess: createModelBrokerOwnerAccessResolver(state),
+    resolveOwnerAccess: createModelBrokerOwnerResolver(state),
     log,
     onMeteringError: (err) => logger.error("llm-broker usage metering failed", { err }),
     ...(onBudgetInterruption ? { onBudgetInterruption } : {}),

@@ -8,11 +8,15 @@ export interface ModelBrokerOwnerAccessInput {
 
 export type ModelBrokerOwnerAccessResolver = (
   input: ModelBrokerOwnerAccessInput,
+) => Promise<boolean>;
+
+export type ModelBrokerOwnerResolver = (
+  input: ModelBrokerOwnerAccessInput,
 ) => Promise<string | null>;
 
-export function createModelBrokerOwnerAccessResolver(
+export function createModelBrokerOwnerResolver(
   state: Pick<PlatformStateRepositories, "gateways" | "users">,
-): ModelBrokerOwnerAccessResolver {
+): ModelBrokerOwnerResolver {
   return async (input) => {
     const ownerUid = input.ownerUid || (await state.gateways.roots.get(input.gatewayId))?.ownerUid || null;
     if (!ownerUid) return null;
@@ -20,4 +24,12 @@ export function createModelBrokerOwnerAccessResolver(
     return user !== null &&
       accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle ?? undefined }) ? ownerUid : null;
   };
+}
+
+
+export function createModelBrokerOwnerAccessResolver(
+  state: Pick<PlatformStateRepositories, "gateways" | "users">,
+): ModelBrokerOwnerAccessResolver {
+  const resolveOwner = createModelBrokerOwnerResolver(state);
+  return async (input) => (await resolveOwner(input)) !== null;
 }

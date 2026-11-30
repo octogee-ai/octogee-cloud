@@ -88,7 +88,7 @@ describe("credential-scoped broker catalog", () => {
       rails: operatorRailRegistry(),
       store, providerKeys: reason === "unconfigured" ? {} : { openai: "provider-key" },
       now: () => reason === "expired" ? 61_000 : 2_000,
-      resolveOwnerAccess: async ({ ownerUid }) => reason !== "owner-disabled" ? ownerUid : null, fetchImpl,
+      resolveOwnerAccess: async () => reason !== "owner-disabled", fetchImpl,
     });
     const status = ["unknown", "expired", "revoked"].includes(reason) ? 401 : reason === "unconfigured" ? 503 : 403;
     const result = await request(app).get("/v1/catalog")
@@ -104,7 +104,7 @@ describe("credential-scoped broker catalog", () => {
     let active = true;
     const app = createLlmBrokerApp({
       rails: operatorRailRegistry(),
-      store, providerKeys: {}, now: () => clock, resolveOwnerAccess: async ({ ownerUid }) => active ? ownerUid : null,
+      store, providerKeys: {}, now: () => clock, resolveOwnerAccess: async () => active,
       providerKeyResolver: async () => {
         if (reason === "revoked") await store.revokeGatewayToken({ gatewayId: "gateway-alice", provider: "openai", secretName: "private-alice" });
         if (reason === "expired") clock = 61_000;

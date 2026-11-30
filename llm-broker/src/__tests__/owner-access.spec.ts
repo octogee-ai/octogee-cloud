@@ -42,14 +42,14 @@ function resolver(documents: Record<string, Record<string, unknown>>) {
 describe("createModelBrokerOwnerAccessResolver", () => {
   it("allows an active token owner", async () => {
     const resolve = resolver({ "users/uid-1": { accountLifecycle: { status: "active" } } });
-    await expect(resolve({ gatewayId: "gw-1", ownerUid: "uid-1" })).resolves.toBe("uid-1");
+    await expect(resolve({ gatewayId: "gw-1", ownerUid: "uid-1" })).resolves.toBe(true);
   });
 
   it.each(["suspended", "deletion_scheduled", "erasing"])(
     "denies a %s token owner",
     async (status) => {
       const resolve = resolver({ "users/uid-1": { accountLifecycle: { status } } });
-      await expect(resolve({ gatewayId: "gw-1", ownerUid: "uid-1" })).resolves.toBeNull();
+      await expect(resolve({ gatewayId: "gw-1", ownerUid: "uid-1" })).resolves.toBe(false);
     },
   );
 
@@ -58,15 +58,15 @@ describe("createModelBrokerOwnerAccessResolver", () => {
       "gateways/gw-1": durableGateway("gw-1", "uid-1"),
       "users/uid-1": { username: "alice" },
     });
-    await expect(resolve({ gatewayId: "gw-1", ownerUid: null })).resolves.toBe("uid-1");
+    await expect(resolve({ gatewayId: "gw-1", ownerUid: null })).resolves.toBe(true);
   });
 
   it("fails closed when either owner identity or user data is missing", async () => {
-    await expect(resolver({})({ gatewayId: "gw-1", ownerUid: null })).resolves.toBeNull();
+    await expect(resolver({})({ gatewayId: "gw-1", ownerUid: null })).resolves.toBe(false);
     await expect(resolver({ "gateways/gw-1": durableGateway("gw-1", null) })({ gatewayId: "gw-1", ownerUid: null }))
-      .resolves.toBeNull();
+      .resolves.toBe(false);
     await expect(resolver({ "gateways/gw-1": durableGateway("gw-1", "uid-1") })({ gatewayId: "gw-1", ownerUid: null }))
-      .resolves.toBeNull();
+      .resolves.toBe(false);
   });
 
   it("refuses a gateway root that is not a durable record", async () => {
