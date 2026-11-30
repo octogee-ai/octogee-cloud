@@ -33,6 +33,7 @@ const VM_ROUTES_CONFIGMAP_KEY = "routes.json";
 
 export interface VmGatewayRuntime extends HelmRunner {
   assertVmPauseNotPending(gatewayId: string, ownerUid?: string): void;
+  pauseVm(gatewayId: string, ownerUid?: string): Promise<void>;
   prewarmBootImageId(gatewayId: string): Promise<string>;
   prewarmVmObservation(gatewayId: string, uid: string, requireGuestDisks?: boolean): Promise<ParkedPrewarmVmObservation | null>;
   updateGuestAgentImage(gatewayId: string, uid: string, instanceId: string, image: string): Promise<void>;
@@ -405,6 +406,10 @@ export function createVmGatewayRuntime(deps: VmGatewayRuntimeDeps): VmGatewayRun
 
     async readDeployedInstance({ gatewayId }) {
       return observedVmDeployment(await deps.store.fleetRegistry.get(gatewayId));
+    },
+
+    async pauseVm(gatewayId, ownerUid) {
+      await vmLifecycle.pauseVm(gatewayId, true, ownerUid);
     },
 
     async upsertInstance(opts) {

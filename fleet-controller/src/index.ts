@@ -923,6 +923,7 @@ interface GatewayConvergencePassDeps {
   requiresInitialGatewayRelease?: RequiresInitialGatewayRelease;
   retirementUninstallPolicy?: GatewayRetirementUninstallPolicy;
   assertVmPauseNotPending?: (gatewayId: string, ownerUid?: string) => void;
+  pauseVm?: (gatewayId: string, ownerUid?: string) => Promise<void>;
   helm: HelmRunner;
   kubeOps: KubeOps;
   chartFingerprint: string;
@@ -1294,8 +1295,16 @@ async function convergeAvailableGateway(
   switch (action.kind) {
     case "steady":
       return;
-    case "hold-missing-release":
     case "hold-unreleased-chart":
+      if (gateway.desiredStatus === "paused" && runtime?.runtime === "gce-vm" &&
+          helmObserved?.replicas === 1 && passDeps.pauseVm) {
+        if (await gatewayRuntimeMutationAllowed(store, gateway.gatewayId)) {
+          await passDeps.pauseVm(gateway.gatewayId, gateway.ownerUid ?? undefined);
+        }
+        return;
+      }
+      throw new Error(action.error);
+    case "hold-missing-release":
       throw new Error(action.error);
     case "uninstall":
       await uninstallGateway(passDeps, gateway);
@@ -3208,6 +3217,7 @@ async function createControllerRuntime(
     runGatewayConvergencePass({
       store,
       assertVmPauseNotPending: vmRuntime?.assertVmPauseNotPending,
+      pauseVm: vmRuntime?.pauseVm,
       helm,
       kubeOps,
       chartFingerprint,

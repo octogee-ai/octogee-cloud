@@ -1227,6 +1227,26 @@ describe("gateway convergence pass outcomes", () => {
     expect(h.helm.upsertInstance).not.toHaveBeenCalled();
   });
 
+  it("parks a paused isolated VM without applying unreleased chart drift", async () => {
+    const roots = {
+      parking: durableRoot({ gatewayId: "parking", desiredStatus: "paused", gatewayClass: "isolated",
+        profile: null, imageProfile: "isolated", sizingTier: "m", ownerUid: "u", builderSlug: "alice" }),
+    };
+    const h = isolatedPodPass(roots, {
+      parking: servingRuntime({ gatewayId: "parking", runtime: "gce-vm" }),
+    }, { vm: VM_PROFILE });
+    h.helm.readDeployedInstances.mockResolvedValue({
+      parking: { image: { repository: BUILDER_RELEASE.profileImages.builder.imageRepository, tag: BUILDER_RELEASE.profileImages.builder.imageTag },
+        chartFingerprint: "previous-chart", replicas: 1 },
+    });
+    const pauseVm = vi.fn(async () => {});
+
+    await runGatewayConvergencePass({ ...h.deps, pauseVm });
+
+    expect(pauseVm).toHaveBeenCalledExactlyOnceWith("parking", "u");
+    expect(h.helm.upsertInstance).not.toHaveBeenCalled();
+  });
+
   it("releases serialized convergence when a VM pause is pending", async () => {
     const roots = {
       parking: durableRoot({ gatewayId: "parking", desiredStatus: "paused", gatewayClass: "isolated",
