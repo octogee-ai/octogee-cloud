@@ -34,7 +34,9 @@ import {
 import {
   envDefaultModelBrokerLimits,
   resolveOwnerModelBrokerGrant,
+  type OwnerModelBrokerGrant,
 } from "@octogee/core/model-broker/limits";
+import { resolveFundedBudgetCap } from "@octogee/core/model-broker/budget";
 import { operatorRailRegistry, type ModelBrokerRailRegistry } from "@octogee/core/model-broker/rails";
 import { readOwnerSpendStanding, type OwnerSpendStanding } from "@octogee/core/model-broker/owner-spend-standing";
 import {
@@ -56,6 +58,7 @@ import {
 import { NO_BROKER_RECORDS, type BrokerRecords } from "../lib/broker-records.js";
 import type { ModelBrokerUsageLedger } from "@octogee/core/model-broker/usage";
 import type { FlowGatewayReader } from "../middleware/tenant-enforcement.js";
+import type { HostedModelGrants } from "../lib/hosted-model-broker.js";
 import { logger } from "@octogee/core/http/logging";
 
 export function subscriptionFlowGatewayReader(users: Pick<UserRepositories, "subscriptionFlows">): FlowGatewayReader {
@@ -179,6 +182,7 @@ interface UsageReaders {
   accounts: UserAccountReader;
   usage: ModelBrokerUsageLedger;
   rails: ModelBrokerRailRegistry;
+  hostedModelGrants?: HostedModelGrants;
 }
 
 function legacyMeterFields(standing: OwnerSpendStanding, nowMs: number) {
@@ -204,11 +208,11 @@ function legacyMeterFields(standing: OwnerSpendStanding, nowMs: number) {
 }
 
 async function agentUsageStatusPayload(
-  { store, usage, rails }: Pick<UsageReaders, "store" | "usage" | "rails">,
+  { store, usage, rails, hostedModelGrants }: UsageReaders,
   gatewayId: string,
-  assigned: { uid: string; account: UserAccount },
+  assigned: { uid: string; account: UserAccount | null },
   nowMs: number,
-): Promise<Record<string, unknown>> {
+) {
   const [authorization, ownerCredential] = await Promise.all([
     readGatewayAuthorizationInStore(store, gatewayId),
     store.users.modelCredentials.get(assigned.uid),
@@ -219,20 +223,25 @@ async function agentUsageStatusPayload(
     );
   }
   const credential = credentialPathFor(ownerCredential, authorization.config.gatewayClass);
+  const grant = await hostedModelGrants?.resolve({ gatewayId, ownerUid: assigned.uid, now: nowMs });
+  const planInputs = assigned.account?.planInputs ?? {};
   const spend = await readOwnerSpendStanding({
     rails,
     usage,
     ownerUid: assigned.uid,
     gatewayId,
-    planInputs: assigned.account.planInputs,
-    modelAccess: userEntitlements().policy(assigned.account.planInputs, new Date(nowMs)).modelAccess,
+    grant,
+    planInputs,
+    modelAccess: grant
+      ? (grant.policy.freeTier ? "house_only" : "catalog")
+      : userEntitlements().policy(planInputs, new Date(nowMs)).modelAccess,
     onOwnerCredential: credential.path === "byok_api_key" || credential.path === "byosub",
     now: nowMs,
   });
   const legacy = legacyMeterFields(spend, nowMs);
 
-  return {
-    ...userEntitlements().productProjection?.agentUsageStatus(assigned.account.planInputs, new Date(nowMs)),
+  const payload = {
+    ...userEntitlements().productProjection?.agentUsageStatus(planInputs, new Date(nowMs)),
     gatewayClass: authorization.config.gatewayClass,
     week: legacy.week,
     window: { ...legacy.window, ...spend.throttle },
@@ -240,6 +249,7 @@ async function agentUsageStatusPayload(
     credential,
     spend,
   };
+  return { payload, grant };
 }
 
 function agentModelTokenSecretName(input: {
@@ -496,6 +506,10 @@ function registerCredentialMaterializationRoutes(
   });
 }
 
+async function usageAccount(readers: UsageReaders, uid: string): Promise<UserAccount | null> {
+  return readers.hostedModelGrants ? null : requireUserAccount(readers.accounts, uid);
+}
+
 function registerAgentUsageStatusRoute(
   router: Router,
   readers: UsageReaders,
@@ -549,38 +563,46 @@ function registerAgentUsageStatusRoute(
       res.status(403).json(FORBIDDEN);
       return;
     }
-    res.json(
-      await agentUsageStatusPayload(
+    try {
+      const { payload } = await agentUsageStatusPayload(
         readers,
         bound.gatewayId,
-        { uid: assigned.uid, account: await requireUserAccount(readers.accounts, assigned.uid) },
+        { uid: assigned.uid, account: await usageAccount(readers, assigned.uid) },
         now(),
-      ),
-    );
+      );
+      res.json(payload);
+    } catch (error) {
+      if (!readers.hostedModelGrants) throw error;
+      logger.warn("[byok-broker] hosted agent usage unavailable", { gatewayId: bound.gatewayId, error });
+      res.status(503).json({ error: "agent usage unavailable" });
+    }
   });
 }
 
 async function fundedBudgetInspectionFields(
   readers: Pick<UsageReaders, "usage" | "rails">,
-  assigned: { uid: string; account: UserAccount },
+  assigned: { uid: string; account: UserAccount | null },
   nowMs: number,
+  grant?: OwnerModelBrokerGrant,
 ): Promise<Record<string, unknown>> {
-  const budget = readers.rails.resolveOwnerProfile({ ...assigned.account.planInputs }, assigned.uid, nowMs)?.fundedBudget ?? null;
+  const budget = grant
+    ? grant.fundedBudget
+    : readers.rails.resolveOwnerProfile({ ...assigned.account?.planInputs }, assigned.uid, nowMs)?.fundedBudget;
   if (!budget) return readers.rails.budgetInspection(null, null);
   const ledger = await readers.usage.readFundedBudgetLedger(budget);
   if (!ledger) throw new Error("funded budget accounting unavailable");
-  return readers.rails.budgetInspection(budget, ledger);
+  return readers.rails.budgetInspection({ ...budget, ...resolveFundedBudgetCap(budget, nowMs) }, ledger);
 }
 
 async function privateBrokerInspectionPayload(
-  readers: Pick<UsageReaders, "store" | "usage" | "rails">,
+  readers: UsageReaders,
   gatewayId: string,
-  assigned: { uid: string; account: UserAccount },
+  assigned: { uid: string; account: UserAccount | null },
   agentId: string,
   nowMs: number,
 ): Promise<Record<string, unknown>> {
-  const status = await agentUsageStatusPayload(readers, gatewayId, assigned, nowMs);
-  const budgetFields = await fundedBudgetInspectionFields(readers, assigned, nowMs);
+  const { payload: status, grant } = await agentUsageStatusPayload(readers, gatewayId, assigned, nowMs);
+  const budgetFields = await fundedBudgetInspectionFields(readers, assigned, nowMs, grant);
   return { schemaVersion: 1, agentId, ...status, observedAt: new Date(nowMs).toISOString(), ...budgetFields,
     periods: {
       burst: { kind: "fixed", durationMs: MODEL_BROKER_USAGE_WINDOW_MS, startsAt: new Date(usageWindowStartMs(nowMs)).toISOString(),
@@ -595,7 +617,7 @@ function registerPrivateBrokerInspection(
   readers: UsageReaders,
   now: () => number,
 ): void {
-  const { store, accounts } = readers;
+  const { store } = readers;
   const verifyCanonicalOwner = createAgentSupportTurnVerifier(store);
   router.post("/broker-inspect", brokerRequestLimit(3600), async (req, res) => {
     res.setHeader("cache-control", "no-store");
@@ -620,7 +642,7 @@ function registerPrivateBrokerInspection(
       const payload = await privateBrokerInspectionPayload(
         readers,
         bound.gatewayId,
-        { uid: assigned.uid, account: await requireUserAccount(accounts, assigned.uid) },
+        { uid: assigned.uid, account: await usageAccount(readers, assigned.uid) },
         agentId,
         now(),
       );
@@ -666,9 +688,8 @@ class AgentModelTokenForbiddenError extends Error {}
 function registerAgentModelTokenRoute(
   router: Router,
   store: PlatformStateStore,
-  accounts: UserAccountReader,
+  { accounts, rails, hostedModelGrants }: Pick<UsageReaders, "accounts" | "rails" | "hostedModelGrants">,
   now: () => number,
-  rails: ModelBrokerRailRegistry,
 ): void {
   const coordinator = createAgentModelTokenIssueCoordinator({ now });
   const tokenStore = createModelBrokerTokenStore(store);
@@ -740,7 +761,9 @@ function registerAgentModelTokenRoute(
                 },
                 policy: { freeTier: false, houseFallback: true },
               }
-            : await resolveOwnerModelBrokerGrant({
+            : hostedModelGrants
+              ? await hostedModelGrants.mint({ gatewayId: bound.gatewayId, ownerUid: assigned.uid, now: now() })
+              : await resolveOwnerModelBrokerGrant({
                 state: store,
                 accounts,
                 gatewayId: bound.gatewayId,
@@ -800,6 +823,7 @@ export function createByokBrokerRoutes(opts: {
   writeByosubCredential?: (name: string, value: string) => Promise<SubscriptionSecretVersionResult>;
   verifyOwnerWorkspaceTurn?: OwnerWorkspaceTurnVerifier;
   rails?: ModelBrokerRailRegistry;
+  hostedModelGrants?: HostedModelGrants;
 }): Router {
   const router = Router();
   const { store } = opts;
@@ -808,10 +832,10 @@ export function createByokBrokerRoutes(opts: {
   const readCredentialSecret = opts.readSecret ?? readSecret;
   const writeByosubCredential = opts.writeByosubCredential ?? addSecretVersionKeepingLatest;
   const rails = opts.rails ?? operatorRailRegistry();
-  const readers: UsageReaders = { store, accounts: records.accounts, usage: records.usage, rails };
+  const readers: UsageReaders = { store, accounts: records.accounts, usage: records.usage, rails, hostedModelGrants: opts.hostedModelGrants };
 
   registerCredentialMaterializationRoutes(router, store, readCredentialSecret, writeByosubCredential);
-  registerAgentModelTokenRoute(router, store, readers.accounts, now, rails);
+  registerAgentModelTokenRoute(router, store, readers, now);
   registerPrivateBrokerInspection(router, readers, now);
 
   registerAgentUsageStatusRoute(

@@ -68,6 +68,7 @@ import { createAgentImportBrokerRoutes } from "./routes/agent-import-broker.js";
 import { createModelKeyIssuerRoutes } from "./routes/model-key-issuer.js";
 import type { FundedBudgetInterruption } from "@octogee/core/model-broker/budget";
 import { operatorRailRegistry, type ModelBrokerRailRegistry } from "@octogee/core/model-broker/rails";
+import { hostedModelBrokerFromEnvironment } from "./lib/hosted-model-broker.js";
 import { productModelAccessFromEnvironment } from "./lib/product-model-access.js";
 import { platformStateBrokerRecords, type BrokerRecords } from "./lib/broker-records.js";
 import { createFeatureRoutes } from "./routes/features.js";
@@ -542,8 +543,10 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   mountRouteTable(app, product?.routesBeforeMiddleware ?? []);
   const featurePolicy = opts.featurePolicy ?? product?.featurePolicy ?? new FeaturePolicy(configuredFeatureFlagProvider(process.env), { logger });
   const productRouteDeps: ProductRouteDeps = { featurePolicy };
-  const modelBrokerRails = opts.product?.modelBrokerRails ?? operatorRailRegistry();
-  const brokerRecords = product?.brokerRecords ?? platformStateBrokerRecords(platformStateStore);
+  const hostedModelBroker = hostedModelBrokerFromEnvironment(platformStateStore);
+  const modelBrokerRails = hostedModelBroker?.rails ?? opts.product?.modelBrokerRails ?? operatorRailRegistry();
+  const baseBrokerRecords = product?.brokerRecords ?? platformStateBrokerRecords(platformStateStore);
+  const brokerRecords = hostedModelBroker ? { ...baseBrokerRecords, usage: hostedModelBroker.usage } : baseBrokerRecords;
   if (brokerRecords.accounts === noUserAccounts) {
     throw new Error("The product's broker records must supply a user account reader");
   }
@@ -724,6 +727,7 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     records: brokerRecords,
     readRuntimePolicies: productModelAccess?.readRuntimePolicies,
     modelBrokerRails,
+    hostedModelGrants: hostedModelBroker?.grants,
     onBudgetInterruption: product?.onBudgetInterruption ?? productEventEmitter?.onBudgetInterruption,
     onUserProvisioned: product?.onUserProvisioned ?? productEventEmitter?.onUserProvisioned,
     provisioningProjection: product?.provisioningProjection,
@@ -741,7 +745,7 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   // octogee-api-only: materialize BYOK creds for cattle gateways that can't reach
   // Secret Manager — BYOSUB OAuth (scoped to the caller's user integration) and
   // byok-* API keys (roster-scoped to the gateway's assigned slugs).
-  app.use("/internal/byok", createByokBrokerRoutes({ store: platformStateStore, records: brokerRecords, rails: modelBrokerRails }));
+  app.use("/internal/byok", createByokBrokerRoutes({ store: platformStateStore, records: brokerRecords, rails: modelBrokerRails, hostedModelGrants: hostedModelBroker?.grants }));
   app.use("/internal/computer", createGatewayVmContextRoutes({ store: platformStateStore }));
   app.use("/internal/openclaw-control", createOpenClawControlBrokerRoutes({
     store: platformStateStore,
@@ -800,6 +804,7 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     "/internal/model-keys",
     createModelKeyIssuerRoutes({
       rails: modelBrokerRails,
+      mintHostedModelGrant: hostedModelBroker?.grants.mint,
       tokens: opts.modelKeyTokenStore ?? createModelBrokerTokenStore(platformStateStore),
       state: platformStateStore,
       accounts: brokerRecords.accounts,

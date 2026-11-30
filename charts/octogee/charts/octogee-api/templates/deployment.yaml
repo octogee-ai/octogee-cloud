@@ -171,6 +171,10 @@ spec:
                   key: {{ $.Values.internalProxySigningKeySecretKey | default "signing-key" | quote }}
                   optional: false
             {{- end }}
+            {{- if (.Values.global).requireOwnerGrants }}
+            - name: LLM_BROKER_REQUIRE_OWNER_GRANTS
+              value: "true"
+            {{- end }}
             {{- with .Values.productModelAccessUrl }}
             - name: PRODUCT_MODEL_ACCESS_URL
               value: {{ . | quote }}
