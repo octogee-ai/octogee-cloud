@@ -407,7 +407,7 @@ export class ProvisioningStore {
     const keyVersion = await bumpVersion(uid);
     const userVersion = await bumpVersion(uid);
     await client.query(
-      `UPDATE ${t("git_keys")} SET deletion_requested_at = now(), resource_version = $3
+      `UPDATE ${t("git_keys")} SET deletion_requested_at = now(), refusals = 0, retry_after = NULL, resource_version = $3
         WHERE uid = $1 AND ${column} = $2 AND deletion_requested_at IS NULL`, [uid, value, keyVersion.toString()]);
     await client.query(`UPDATE ${t("provisionings")} SET resource_version = $2 WHERE uid = $1`, [uid, userVersion.toString()]);
     await this.makeKeyWorkDue(client, uid);

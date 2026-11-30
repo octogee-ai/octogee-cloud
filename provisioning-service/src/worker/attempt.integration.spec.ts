@@ -640,6 +640,51 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     expect(second.retry_after.getTime() - Date.now()).toBeGreaterThan(200_000);
   });
 
+  async function parkedAfterFailedListing() {
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await putKey("u1", "gateway-a/pod-a", KEY_A);
+    await untilSettled(harness);
+    await parkUser();
+    harness.git.host.failNext("listKeys", "transient");
+    await backoffPasses();
+    await untilSettled(harness);
+    const backedOff = await keyRow("gateway-a/pod-a");
+    expect(backedOff.refusals).toBe(1);
+    expect(backedOff.retry_after.getTime()).toBeGreaterThan(Date.now());
+  }
+
+  it("releases a parked user's key at once when the release follows a failed host listing that backed its row off", async () => {
+    await parkedAfterFailedListing();
+
+    await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-a", { token: TOKENS.writer });
+    await untilSettled(harness);
+
+    expect(harness.git.keys.get("lin")).toEqual([]);
+    expect((await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-a", { token: TOKENS.writer })).body).toEqual({ remaining: 0 });
+    expect((await provisioned("u1")).status.work.state).toBe("parked");
+  });
+
+  it("backs a release off from its own first failure while the git host stays down, then releases the key once it recovers", async () => {
+    await parkedAfterFailedListing();
+    harness.git.host.failNext("listKeys", "transient");
+
+    await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-a", { token: TOKENS.writer });
+    await untilSettled(harness);
+
+    const failed = await keyRow("gateway-a/pod-a");
+    expect(failed.refusals).toBe(1);
+    expect(failed.retry_after.getTime() - Date.now()).toBeGreaterThan(30_000);
+    expect(failed.conditions).toContainEqual(expect.objectContaining({ status: "Unknown", reason: "GitKeyFailed", message: expect.stringContaining("release failed") }));
+    expect(await harness.service.worker.tick()).toBe(0);
+    expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_A, holder: "gateway-a/pod-a" }]);
+
+    await backoffPasses();
+    await untilSettled(harness);
+
+    expect(harness.git.keys.get("lin")).toEqual([]);
+    expect((await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-a", { token: TOKENS.writer })).body).toEqual({ remaining: 0 });
+  });
+
   it("never observes a parked user again sooner than one key backoff, even when a row's backoff has already passed", async () => {
     await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
