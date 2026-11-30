@@ -225,7 +225,6 @@ async function agentUsageStatusPayload(
   const credential = credentialPathFor(ownerCredential, authorization.config.gatewayClass);
   const grant = await hostedModelGrants?.resolve({ gatewayId, ownerUid: assigned.uid, now: nowMs });
   const planInputs = assigned.account?.planInputs ?? {};
-  const grantedModelAccess = grant?.policy.freeTier ? "house_only" : "catalog";
   const spend = await readOwnerSpendStanding({
     rails,
     usage,
@@ -233,9 +232,7 @@ async function agentUsageStatusPayload(
     gatewayId,
     grant,
     planInputs,
-    modelAccess: grant
-      ? grantedModelAccess
-      : userEntitlements().policy(planInputs, new Date(nowMs)).modelAccess,
+    modelAccess: userEntitlements().policy(planInputs, new Date(nowMs)).modelAccess,
     onOwnerCredential: credential.path === "byok_api_key" || credential.path === "byosub",
     now: nowMs,
   });

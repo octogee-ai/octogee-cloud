@@ -9,7 +9,7 @@ import {
 } from "@octogee/shared/types/model-broker-usage";
 
 import { resolveFundedBudgetCap, type FundedBudgetLedger } from "./budget.js";
-import { SPEND_WINDOW_RAIL_ID, type ModelBrokerRailRegistry, type OwnerRailProfile, type RailSpendThrottle } from "./rails.js";
+import { PREPAID_BALANCE_RAIL_ID, SPEND_WINDOW_RAIL_ID, type ModelBrokerRailRegistry, type OwnerRailProfile, type RailSpendThrottle } from "./rails.js";
 import type { OwnerModelBrokerGrant } from "./limits.js";
 import type { ModelBrokerUsageLedger } from "./usage.js";
 
@@ -167,35 +167,48 @@ export interface OwnerSpendReadInput {
   now: number;
 }
 
-function profileFromGrant(grant: OwnerModelBrokerGrant, now: number): OwnerRailProfile {
+function profileFromGrant(
+  grant: OwnerModelBrokerGrant,
+  now: number,
+  balanceUsd: number | null,
+): OwnerRailProfile {
+  const usesPrepaidRail = grant.rail === PREPAID_BALANCE_RAIL_ID;
+  const houseFallback = grant.policy.houseFallback || (usesPrepaidRail && grant.policy.freeTier);
+  const houseOnly = grant.policy.freeTier || (usesPrepaidRail && houseFallback && (balanceUsd ?? 0) <= 0);
   const budget = grant.fundedBudget;
   return {
     rail: grant.rail,
     spendWindowUsd: grant.limits.spendWindowUsd ?? UNMETERED_USD,
     spendWeekUsd: grant.limits.spendWeekUsd ?? UNMETERED_USD,
-    windowBudgets: grant.rail === SPEND_WINDOW_RAIL_ID,
-    freeTier: grant.policy.freeTier,
-    houseFallback: grant.policy.houseFallback,
+    windowBudgets: grant.rail === SPEND_WINDOW_RAIL_ID || (usesPrepaidRail && houseOnly),
+    freeTier: houseOnly,
+    houseFallback,
     fundedBudget: budget ? { ...budget, ...resolveFundedBudgetCap(budget, now) } : null,
   };
 }
 
+function grantModelAccess(profile: OwnerRailProfile | null): ModelAccess {
+  return profile?.freeTier ? "house_only" : "catalog";
+}
+
 export async function readOwnerSpendStanding(input: OwnerSpendReadInput): Promise<OwnerSpendStanding> {
-  const profile = input.grant
-    ? profileFromGrant(input.grant, input.now)
+  const legacyProfile = input.grant
+    ? null
     : input.rails.resolveOwnerProfile({ ...input.planInputs }, input.ownerUid, input.now);
   const owner = { gatewayId: input.gatewayId, ownerUid: input.ownerUid, now: input.now };
   const balanceLedger = input.rails.balanceLedger(input.ownerUid);
-  const budget = profile?.fundedBudget ?? null;
+  const budget = input.grant?.fundedBudget ?? legacyProfile?.fundedBudget ?? null;
   const [window, week, balanceUsd, fundedLedger] = await Promise.all([
     input.usage.readWindowUsage(owner),
     input.usage.readWeekUsage(owner),
     balanceLedger ? input.usage.readBalance(balanceLedger) : Promise.resolve(null),
     budget ? input.usage.readFundedBudgetLedger(budget) : Promise.resolve(null),
   ]);
+  const profile = input.grant ? profileFromGrant(input.grant, input.now, balanceUsd) : legacyProfile;
+  const modelAccess = input.grant ? grantModelAccess(profile) : input.modelAccess;
   return ownerSpendStanding(input.rails, {
     profile,
-    modelAccess: input.modelAccess,
+    modelAccess,
     onOwnerCredential: input.onOwnerCredential,
     windowCostUsd: window.chargeUsd,
     weekCostUsd: week.chargeUsd,
