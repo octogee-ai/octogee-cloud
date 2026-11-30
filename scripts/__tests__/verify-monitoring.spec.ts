@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -12,8 +12,10 @@ function executable(path: string, contents: string): void {
   chmodSync(path, 0o755);
 }
 
-function rules(name: string): string {
-  return `apiVersion: monitoring.googleapis.com/v1\nkind: ClusterRules\nmetadata:\n  name: ${name}\nspec:\n  groups: []\n`;
+interface Rule {
+  alert: string;
+  expr: string;
+  for?: string;
 }
 
 interface Provisioning {
@@ -23,7 +25,38 @@ interface Provisioning {
   readonly up?: readonly string[];
 }
 
-function verifyMonitoring(unowned = "", provisioning: Provisioning = { deployed: false }, missing = "") {
+const BASE_RULES: Rule[] = [
+  { alert: "GatewayDown", expr: 'up{namespace=~"__ENVIRONMENT_NAMESPACES__"} < 1', for: "5m" },
+  { alert: "GitKeyHeldElsewhere", expr: 'keys{namespace=~"__ENVIRONMENT_NAMESPACES__"} > 0', for: "1h" },
+];
+const EXTRA_RULES: Rule[] = [{ alert: "ExtraDown", expr: "absent(up)" }];
+
+function rules(name: string, alerts: Rule[]): string {
+  const body = alerts.map((rule) => [
+    `        - alert: ${rule.alert}`,
+    `          expr: '${rule.expr}'`,
+    ...(rule.for === undefined ? [] : [`          for: ${rule.for}`]),
+  ].join("\n")).join("\n");
+  return `apiVersion: monitoring.googleapis.com/v1\nkind: ClusterRules\nmetadata:\n  name: ${name}\nspec:\n  groups:\n    - name: ${name}\n      rules:\n${body}\n`;
+}
+
+function deployed(name: string, alerts: Rule[]) {
+  return {
+    apiVersion: "monitoring.googleapis.com/v1",
+    kind: "ClusterRules",
+    metadata: { name },
+    spec: {
+      groups: [{
+        name,
+        rules: alerts.map((rule) => ({ ...rule, expr: rule.expr.replaceAll("__ENVIRONMENT_NAMESPACES__", "octogee-ns|octogee-ns") })),
+      }],
+    },
+  };
+}
+
+const MATCHING = [deployed("base-alerts", BASE_RULES), deployed("extra-alerts", EXTRA_RULES), deployed("someone-elses", [])];
+
+function verifyMonitoring(unowned = "", provisioning: Provisioning = { deployed: false }, missing = "", rulesOnCluster: object[] = MATCHING) {
   const root = mkdtempSync(join(tmpdir(), "octogee-verify-monitoring-"));
   roots.push(root);
   const scripts = join(root, "scripts");
@@ -36,9 +69,11 @@ function verifyMonitoring(unowned = "", provisioning: Provisioning = { deployed:
   mkdirSync(bin);
   copyFileSync(join(repoRoot, "scripts/verify-monitoring.sh"), join(scripts, "verify-monitoring.sh"));
   copyFileSync(join(repoRoot, "scripts/lib/monitoring-collection-filter.mjs"), join(scripts, "lib/monitoring-collection-filter.mjs"));
+  copyFileSync(join(repoRoot, "scripts/lib/monitoring-rules.mjs"), join(scripts, "lib/monitoring-rules.mjs"));
+  symlinkSync(join(repoRoot, "scripts/node_modules"), join(scripts, "node_modules"));
   writeFileSync(join(monitoring, "dashboards", "smoke.json"), "{}\n");
-  writeFileSync(join(monitoring, "files", "gmp-rules.yaml"), rules("base-alerts"));
-  writeFileSync(join(monitoring, "extra", "gmp-rules.yaml"), rules("extra-alerts"));
+  writeFileSync(join(monitoring, "files", "gmp-rules.yaml"), rules("base-alerts", BASE_RULES));
+  writeFileSync(join(monitoring, "extra", "gmp-rules.yaml"), rules("extra-alerts", EXTRA_RULES));
   writeFileSync(join(monitoring, "gmp-collection-filter.json"), '{"collection":{"filter":{"matchOneOf":["up"]}}}\n');
   writeFileSync(join(scripts, "lib/deployment-target.sh"), `octogee_load_deployment_target() {
   TARGET_LIFECYCLE=active TARGET_ID=test-west TARGET_CLUSTER_NAME=gw TARGET_REGION=r
@@ -72,6 +107,7 @@ if (args[1] === "clusterpodmonitoring" && args[2] === "provisioning-service" && 
 }
 if (process.env.MISSING === args[2]) { process.stderr.write("NotFound\\n"); process.exit(1); }
 if (args[1] === "configmap" && args[2].startsWith("--")) { process.stdout.write("grafana-dash-smoke\\n"); process.exit(0); }
+if (args[1] === "clusterrules" && args.includes("json")) { process.stdout.write(process.env.RULES_ON_CLUSTER); process.exit(0); }
 if (args[1] === "operatorconfig") { process.stdout.write(readFileSync(process.env.FILTER, "utf8")); process.exit(0); }
 if (process.env.UNOWNED === args[2]) process.exit(0);
 const query = args.find((arg) => arg.startsWith("jsonpath="));
@@ -89,6 +125,7 @@ process.stdout.write(query.includes("release-namespace") ? "monitoring" : query.
       UNOWNED: unowned,
       MISSING: missing,
       PROVISIONING: JSON.stringify(provisioning),
+      RULES_ON_CLUSTER: JSON.stringify({ apiVersion: "v1", kind: "List", items: rulesOnCluster }),
     },
   });
   return { status: result.status, output: result.stdout + result.stderr, calls: readFileSync(log, "utf8") };
@@ -156,5 +193,40 @@ describe("verify-monitoring", () => {
 
     expect(status).toBe(1);
     expect(output).toContain("selects app=provisioning-service but the deployment's pods are app=provisioning");
+  });
+
+  it("fails and names setup-monitoring.sh when a deployed ClusterRules object lacks a checked-in alert", () => {
+    const { status, output } = verifyMonitoring("", { deployed: false }, "", [deployed("base-alerts", BASE_RULES.slice(0, 1)), deployed("extra-alerts", EXTRA_RULES)]);
+
+    expect(status).toBe(1);
+    expect(output).toContain("clusterrules/base-alerts: GitKeyHeldElsewhere is not deployed");
+    expect(output).toContain("scripts/setup-monitoring.sh");
+    expect(output).not.toContain("GatewayDown");
+  });
+
+  it("fails when a deployed alert's expression or duration differs from the checkout", () => {
+    const changed = [{ ...BASE_RULES[0], for: "10m" }, { ...BASE_RULES[1], expr: "keys > 1" }];
+    const { status, output } = verifyMonitoring("", { deployed: false }, "", [deployed("base-alerts", changed), deployed("extra-alerts", EXTRA_RULES)]);
+
+    expect(status).toBe(1);
+    expect(output).toContain("clusterrules/base-alerts: GatewayDown differs from the checkout");
+    expect(output).toContain("clusterrules/base-alerts: GitKeyHeldElsewhere differs from the checkout");
+  });
+
+  it("fails when a deployed alert was removed from the checkout", () => {
+    const { status, output } = verifyMonitoring("", { deployed: false }, "", [
+      deployed("base-alerts", BASE_RULES),
+      deployed("extra-alerts", [...EXTRA_RULES, { alert: "RetiredAlert", expr: "vector(1)" }]),
+    ]);
+
+    expect(status).toBe(1);
+    expect(output).toContain("clusterrules/extra-alerts: RetiredAlert is deployed but not in the checkout");
+  });
+
+  it("passes when deployed rules match the checkout, ignoring ClusterRules the chart does not declare", () => {
+    const { status, output } = verifyMonitoring();
+
+    expect(status, output).toBe(0);
+    expect(output).not.toContain("someone-elses");
   });
 });
