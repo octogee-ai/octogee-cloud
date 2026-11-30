@@ -96,6 +96,19 @@ describe("runtime policy batches", () => {
     await expect(client().readRuntimePolicies(["owner"])).rejects.toThrow("does not match the requested users");
   });
 
+  it("admits an inactive marker only with the restrictive teardown policy", async () => {
+    const inactive = {
+      ...policy, inactive: true,
+      resolvedPolicy: { ...policy.resolvedPolicy, spendWeekUsd: 0, spendWindowUsd: 0, houseFallback: false },
+    };
+    fetchProduct.mockResolvedValueOnce(Response.json({ policies: { owner: inactive } }));
+    const { readRuntimePolicies } = client();
+    await expect(readRuntimePolicies(["owner"])).resolves.toEqual(new Map([["owner", inactive]]));
+
+    fetchProduct.mockResolvedValueOnce(Response.json({ policies: { owner: { ...policy, inactive: true } } }));
+    await expect(readRuntimePolicies(["owner"])).rejects.toThrow("Invalid inactive product runtime model policy");
+  });
+
   it.each([
     { ...policy, resolvedPolicy: { ...policy.resolvedPolicy, spendWindowUsd: -1 } },
     { ...policy, resolvedPolicy: { ...policy.resolvedPolicy, toolAccess: undefined } },

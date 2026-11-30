@@ -101,6 +101,7 @@ async function resolveSyncPolicy(env: GatewayModelCredentialSyncEnv, ownerUid: s
   if (!ownerUid) throw new Error("Missing owner UID for hosted model credential sync");
   const policy = (await hosted.readRuntimePolicies([ownerUid])).get(ownerUid);
   if (!policy) throw new Error("Missing owner policy for hosted model credential sync");
+  if (policy.inactive) throw new Error("Inactive owner is ineligible for hosted model credential sync");
   return policy.resolvedPolicy;
 }
 
