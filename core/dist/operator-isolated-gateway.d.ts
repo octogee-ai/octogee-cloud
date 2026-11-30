@@ -34,6 +34,7 @@ export declare function resolveIsolatedSizingProfile(reader: Pick<PlatformStateR
 export declare function planOperatorIsolatedGateway(reader: Reader, input: {
     uid: string;
     sizingProfile: unknown;
+    artifactOverride?: GatewayArtifact;
 }): Promise<GivePlan | {
     refusal: OperatorIsolatedGatewayAnswer;
 }>;
@@ -51,6 +52,7 @@ export declare function giveOperatorIsolatedGateway(store: PlatformStateStore, i
     actor: string;
     allocationId: string;
     now: number;
+    artifactOverride?: GatewayArtifact;
 }): Promise<OperatorIsolatedGatewayAnswer>;
 export declare function ownIsolatedGatewayTargetRefusal(reader: Pick<PlatformStateRepositories, "gateways">, uid: string, gatewayId: string): Promise<OperatorIsolatedGatewayAnswer | null>;
 export declare function isolatedGatewayRetireRefusal(reader: Pick<PlatformStateRepositories, "gateways">, gatewayId: string, asked: {

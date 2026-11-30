@@ -366,6 +366,9 @@ async function readAllocationSource(store, request) {
     if (release === null) {
         throw new IsolatedGatewayFenceError(`isolated gateway source ${request.sourceGatewayId} is unavailable`);
     }
+    if (request.targetArtifact !== undefined) {
+        return { release, artifact: request.targetArtifact };
+    }
     const artifact = await readGatewayArtifactInStore(store, request.sourceGatewayId, release);
     if (!artifact) {
         throw new Error(`isolated gateway source ${request.sourceGatewayId} release ${release} is unreadable`);

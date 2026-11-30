@@ -74,16 +74,16 @@ export function installedSharedReleaseReader(
   const slots = Array.from({ length: 4 }, () => Promise.resolve());
   const accepted = new Map<string, string>();
   const verified = new Map<string, { inputs: string; at: number }>();
-  const active = new Map<string, Promise<boolean>>();
+  const active = new Map<string, Promise<boolean | undefined>>();
 
   async function verify(gateway: DurableGateway, current: ReleasePayload, requested: ReleasePayload) {
-    if (!helm.readSharedInstallation || !helm.matchesDeployedManifest) return false;
+    if (!helm.readSharedInstallation || !helm.matchesDeployedManifest) return undefined;
     const [observed, values] = await Promise.all([
       helm.readSharedInstallation({ namespace: settings.namespace, gatewayId: gateway.gatewayId }),
       settings.valuesFile ? readFile(settings.valuesFile) : null,
     ]);
     const receipt = observed?.instance.sharedRuntimeIntent;
-    if (!observed || !receipt) return false;
+    if (!observed || !receipt) return undefined;
     const opts = installedSharedOptions({ gateway, current, requested, instance: observed.instance, settings, values });
     if (!opts) return false;
     const key = JSON.stringify([receipt.helmRevision, opts.sharedRuntimeIntent, observed.manifestDigest, releasePayloadHash(requested)]);
@@ -105,11 +105,11 @@ export function installedSharedReleaseReader(
       const retained = earlier?.inputs === inputs && now() - earlier.at <= SHARED_RELEASE_OBSERVATION_GRACE_MS;
       log(`[shared-release] cannot verify installed release for ${gateway.gatewayId}${retained ? ", keeping its verification from " +
         new Date(earlier.at).toISOString() : ""}: ${message.slice(0, 500)}`);
-      return retained;
+      return retained || undefined;
     }
   }
 
-  return (gateway: DurableGateway, current: ReleasePayload, requested: ReleasePayload): Promise<boolean> => {
+  function inspectShared(gateway: DurableGateway, current: ReleasePayload, requested: ReleasePayload) {
     if (!sameSharedSoftware(current, requested)) return Promise.resolve(false);
     const key = JSON.stringify([gateway, current, requested]);
     const pending = active.get(key);
@@ -118,5 +118,18 @@ export function installedSharedReleaseReader(
     active.set(key, result);
     slots.push(result.then(() => undefined, () => undefined));
     return result;
-  };
+  }
+
+  const read = async (gateway: DurableGateway, current: ReleasePayload, requested: ReleasePayload) =>
+    (await inspectShared(gateway, current, requested)) === true;
+
+  return Object.assign(read, {
+    async installedPayloadHash(gateway: DurableGateway, latest: ReleasePayload) {
+      if (gateway.desiredStatus !== "running" || gateway.liveRelease !== gateway.latestRelease ||
+        gateway.desiredRelease !== gateway.latestRelease || !sameSharedSoftware(latest, latest)) return undefined;
+      const installed = await inspectShared(gateway, latest, latest);
+      if (installed === undefined) return undefined;
+      return installed ? releasePayloadHash(latest) : null;
+    },
+  });
 }

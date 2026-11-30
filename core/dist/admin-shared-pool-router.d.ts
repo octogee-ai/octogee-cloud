@@ -1,6 +1,7 @@
 import type { Router } from "express";
 import type { OperationStatus } from "@octogee/shared/types/glm";
 import type { AdminFleetMutationRunner } from "./admin-fleet-router.js";
+import { type CentralReleaseAuthority } from "./artifact-registry.js";
 import { type GatewayArtifact, type GatewayMutableConfig } from "./gateway-live-release.js";
 import { type InstalledSharedReleaseReader, type GatewayKubernetesReader, type SourceRecoveryPendingReader } from "./fleet-state-sections.js";
 import type { ProvisioningReadiness } from "./provisioning-sync.js";
@@ -14,6 +15,8 @@ export interface AdminSharedPoolRouterDeps {
     store: PlatformStateStore;
     observeNativeReturnSharedDrains?: boolean;
     readInstalledSharedRelease?: InstalledSharedReleaseReader | undefined;
+    releaseEnvironment?: "test" | "prod" | null;
+    releaseAuthority?: CentralReleaseAuthority;
     platformArtifact?: GatewayArtifact;
     controllerStartedAt?: number | undefined;
     journal: AdminFleetMutationRunner;
@@ -38,6 +41,7 @@ export interface FleetStateUser {
         readonly managedBy?: "cowboy" | "operator";
     };
     readonly fences: Pick<PlatformUserRecord["fences"], "restoreFence" | "sourceTransferFence">;
+    readonly homeArchiveUnderSnapshotCustody?: true;
     readonly provisioningReady?: ProvisioningReadiness | null;
 }
 export declare function readFleetState(store: PlatformStateStore, input: {
@@ -54,6 +58,9 @@ export declare function readFleetState(store: PlatformStateStore, input: {
         [k: string]: string | null;
     };
     platformCurrentSharedGatewayIds: string[];
+    gatewayReleases: {
+        [k: string]: import("./fleet-state-sections.js").GatewayReleaseSummary;
+    };
     generatedAt: number;
     fleetControllerStartedAt: number | null;
     config: {

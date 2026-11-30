@@ -8,10 +8,10 @@ import {
   isSharedPoolMemberRoot,
   isSharedPoolSlotId,
   parseSharedPoolReplacements,
-  sharedGatewayAddedBy,
   type SharedPoolReplacement,
 } from "@octogee/shared/types/shared-gateway-pool";
 import type { AdminFleetMutationRunner } from "./admin-fleet-router.js";
+import { resolveImmutableGatewayRelease, type CentralReleaseAuthority } from "./artifact-registry.js";
 import {
   GATEWAY_CONFIG_SCHEMA_VERSION,
   InitialGatewayReleaseConflictError,
@@ -22,7 +22,7 @@ import {
 import { claimGatewayRetirementInStore, GatewayRetirementConflictError } from "./gateway-retirement-claim.js";
 import {
   FLEET_STATE_SECTIONS_ERROR,
-  readSharedReleaseRows,
+  readGatewayReleaseRows,
   selectSharedReleases,
   type InstalledSharedReleaseReader,
   parseFleetStateSections,
@@ -33,6 +33,7 @@ import {
 } from "./fleet-state-sections.js";
 import { FleetMutationRefusedError } from "./normal-fleet-mutation.js";
 import { isNativeReturnDrainPairProtected, readNativeReturnSharedDrains } from "./held-native-return-repair.js";
+import { parkedHomeUnderSnapshotCustody } from "./parked-home-archive.js";
 import { timestampMillis } from "./timestamps.js";
 import type { ProvisioningReadiness } from "./provisioning-sync.js";
 import { FenceMismatchError } from "./platform-state/errors.js";
@@ -50,6 +51,8 @@ export interface AdminSharedPoolRouterDeps {
   store: PlatformStateStore;
   observeNativeReturnSharedDrains?: boolean;
   readInstalledSharedRelease?: InstalledSharedReleaseReader | undefined;
+  releaseEnvironment?: "test" | "prod" | null;
+  releaseAuthority?: CentralReleaseAuthority;
   platformArtifact?: GatewayArtifact;
   controllerStartedAt?: number | undefined;
   journal: AdminFleetMutationRunner;
@@ -156,10 +159,10 @@ function nextAutomationSequence(write: AutomationStateWrite): number {
   return (write.expectedSequence ?? 0) + 1;
 }
 
-function automationMember(root: Stored<GatewayRoot> | null, gatewayId: string): Stored<GatewayRoot> {
+function sharedPoolMember(root: Stored<GatewayRoot> | null, gatewayId: string): Stored<GatewayRoot> {
   if (root === null) throw new PreconditionFailed(`gateway ${gatewayId} does not exist`);
-  if (!isSharedPoolMemberRoot(root) || sharedGatewayAddedBy(root) !== "automation") {
-    throw new PreconditionFailed(`gateway ${gatewayId} is not a shared gateway added by automation`);
+  if (!isSharedPoolMemberRoot(root) || root.ownerUid !== null || root.builderSlug !== null || root.allocation != null) {
+    throw new PreconditionFailed(`gateway ${gatewayId} is not a shared pool member`);
   }
   return root;
 }
@@ -214,6 +217,7 @@ export interface FleetStateUser {
   readonly gateway: { readonly gatewayId: string } | null;
   readonly openclaw: { readonly managedBy?: "cowboy" | "operator" };
   readonly fences: Pick<PlatformUserRecord["fences"], "restoreFence" | "sourceTransferFence">;
+  readonly homeArchiveUnderSnapshotCustody?: true;
   readonly provisioningReady?: ProvisioningReadiness | null;
 }
 
@@ -226,6 +230,7 @@ function fleetStateUser(
     uid: user.uid,
     slug: user.slug,
     admitted: user.admitted,
+    ...(parkedHomeUnderSnapshotCustody(user) ? { homeArchiveUnderSnapshotCustody: true } : {}),
     accountLifecycle: user.accountLifecycle,
     provisioning: user.provisioning.status === undefined ? {} : { status: user.provisioning.status },
     gateway: user.gateway === null ? null : { gatewayId: user.gateway.gatewayId },
@@ -261,7 +266,7 @@ export async function readFleetState(store: PlatformStateStore, input: {
     return {
       generatedAt: input.now,
       fleetControllerStartedAt: input.controllerStartedAt ?? null,
-      releaseRows: await readSharedReleaseRows(transaction.gateways, gateways),
+      releaseRows: await readGatewayReleaseRows(transaction.gateways, gateways),
       config: {
         sharedGatewayAutoscaling,
         sizingProfiles: config?.sizingProfiles ?? {},
@@ -399,6 +404,17 @@ function newSharedGatewayId(): string {
   return `shared-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
 }
 
+async function sharedReleaseForAdd(deps: AdminSharedPoolRouterDeps, sourceSha: unknown) {
+  if (sourceSha === undefined) {
+    if (deps.platformArtifact) return { artifact: deps.platformArtifact, releaseMeta: {} };
+    return { error: { status: 501, body: { error: "this fleet controller has no platform gateway build configured" } } };
+  }
+  const resolved = await resolveImmutableGatewayRelease(deps, sourceSha);
+  if ("error" in resolved) return resolved;
+  const { artifact, manifestDigest } = resolved.ok;
+  return { artifact, releaseMeta: { sourceSha: resolved.ok.sourceSha, manifestDigest } };
+}
+
 // eslint-disable-next-line max-lines-per-function -- one mount point for the shared gateway automation verbs
 export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRouterDeps): void {
   const { store } = deps;
@@ -467,11 +483,12 @@ export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRo
         res.status(400).json({ error: "gatewayId must be shared- followed by 12 lowercase hex digits" });
         return;
       }
-      const artifact = deps.platformArtifact;
-      if (!artifact) {
-        res.status(501).json({ error: "this fleet controller has no platform gateway build configured" });
+      const release = await sharedReleaseForAdd(deps, body.sourceSha);
+      if ("error" in release) {
+        res.status(release.error.status).json(release.error.body);
         return;
       }
+      const { artifact, releaseMeta } = release;
       const replacement = reason === "platform-replacement" ? { replacesGatewayId } : {};
       await settle(res, () => journal({
         req,
@@ -479,12 +496,12 @@ export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRo
         why: `shared gateway automation: ${reason}`,
         target: { gatewayId },
         preActionStatus: { exists: false, automationSequence: automationState.expectedSequence },
-        mutation: { kind: "add-gateway", gatewayId, gatewayClass: "shared", addedBy: "automation", reason, ...replacement, imageTag: artifact.imageTag },
+        mutation: { kind: "add-gateway", gatewayId, gatewayClass: "shared", addedBy: "automation", reason, ...replacement, ...releaseMeta, imageTag: artifact.imageTag },
         action: async () => store.transaction({ label: "admin.shared-pool.add" }, async (transaction) => {
           const at = now();
           await assertAutomationSequence(transaction, automationState.expectedSequence);
           if (typeof replacesGatewayId === "string") {
-            automationMember(await transaction.gateways.roots.get(replacesGatewayId), replacesGatewayId);
+            sharedPoolMember(await transaction.gateways.roots.get(replacesGatewayId), replacesGatewayId);
           }
           await writeInitialGatewayReleaseInTransaction(transaction, {
             gatewayId,
@@ -512,6 +529,7 @@ export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRo
               source: SHARED_POOL_AUTOMATION_SOURCE,
               reason,
               ...replacement,
+              ...releaseMeta,
             },
             steps: [],
           });
@@ -552,7 +570,7 @@ export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRo
         action: async () => store.transaction({ label: "admin.shared-pool.desired-status" }, async (transaction) => {
           const at = now();
           await assertAutomationSequence(transaction, automationState.expectedSequence);
-          const root = automationMember(await transaction.gateways.roots.get(gatewayId), gatewayId);
+          const root = sharedPoolMember(await transaction.gateways.roots.get(gatewayId), gatewayId);
           if (root.updatedAt !== expectedUpdatedAt) throw new PreconditionFailed(`gateway ${gatewayId} changed since it was read`);
           if (deps.observeNativeReturnSharedDrains && decision !== "begin-drain" && await isNativeReturnDrainPairProtected(transaction, gatewayId, "source")) {
             throw new PreconditionFailed(`gateway ${gatewayId} has an active Native return drain`);
@@ -646,7 +664,7 @@ export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRo
             },
             claimGuard: async ({ transaction, root }) => {
               await assertAutomationSequence(transaction, expectedAutomationSequence);
-              automationMember(await transaction.gateways.roots.get(gatewayId), gatewayId);
+              sharedPoolMember(await transaction.gateways.roots.get(gatewayId), gatewayId);
               if (root.updatedAt !== expectedUpdatedAt) throw new PreconditionFailed(`gateway ${gatewayId} changed since it was read`);
               if (deps.observeNativeReturnSharedDrains && await isNativeReturnDrainPairProtected(transaction, gatewayId, "replacement")) {
                 throw new PreconditionFailed(`gateway ${gatewayId} is the replacement for an active Native return drain`);

@@ -7,8 +7,8 @@ const SHARED_POOL_MEMBER_STATUSES = new Set(["running", "draining", "paused"]);
 export const SHARED_POOL_REPLACEMENT_STALL_MS = 30 * 60_000;
 function isSharedPoolReplacement(value) {
     return isRecord(value) &&
-        isSharedPoolSlotId(value.sourceGatewayId) &&
-        isSharedPoolSlotId(value.targetGatewayId) &&
+        isValidGatewayId(value.sourceGatewayId) &&
+        isValidGatewayId(value.targetGatewayId) &&
         value.sourceGatewayId !== value.targetGatewayId &&
         typeof value.updatedAt === "number" && Number.isSafeInteger(value.updatedAt) && value.updatedAt >= 0;
 }

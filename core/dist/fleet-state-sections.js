@@ -41,27 +41,62 @@ export async function latestReleasePayloadHash(transaction, root) {
     const release = await transaction.gateways.releases.get(root.gatewayId, root.latestRelease);
     return release !== null && isReleasePayload(release.payload) ? releasePayloadHash(release.payload) : null;
 }
-export async function readSharedReleaseRows(gateways, roots) {
-    return Promise.all(roots.filter(isSharedPoolMemberRoot).map(async (root) => {
-        const release = Number.isSafeInteger(root.latestRelease) && root.latestRelease >= 0
-            ? await gateways.releases.get(root.gatewayId, root.latestRelease) : null;
-        const payload = release && isReleasePayload(release.payload) ? release.payload : null;
-        const hash = payload && releasePayloadHash(payload);
-        const verified = release?.gatewayId === root.gatewayId && release.release === root.latestRelease && release.payloadHash === hash;
-        return { root, payload, hash, verified };
+async function readReleasePayload(gateways, gatewayId, releaseNumber) {
+    if (typeof releaseNumber !== "number" || !Number.isSafeInteger(releaseNumber) || releaseNumber < 0) {
+        return { payload: null, hash: null, verified: false };
+    }
+    const release = await gateways.releases.get(gatewayId, releaseNumber);
+    const payload = release && isReleasePayload(release.payload) ? release.payload : null;
+    const hash = payload && releasePayloadHash(payload);
+    const verified = release?.gatewayId === gatewayId && release.release === releaseNumber && release.payloadHash === hash;
+    return { payload, hash, verified };
+}
+export async function readGatewayReleaseRows(gateways, roots) {
+    return Promise.all(roots.filter((root) => root.desiredStatus !== "retired").map(async (root) => {
+        const latest = await readReleasePayload(gateways, root.gatewayId, root.latestRelease);
+        const live = root.liveRelease === root.latestRelease
+            ? latest
+            : await readReleasePayload(gateways, root.gatewayId, root.liveRelease);
+        const profileImages = latest.payload?.profileImages;
+        let builderImageTag = null;
+        if (profileImages) {
+            builderImageTag = "isolated" in profileImages ? profileImages.isolated.imageTag : profileImages.builder.imageTag;
+        }
+        const summary = {
+            latestRelease: root.latestRelease,
+            liveRelease: root.liveRelease,
+            latestPayloadHash: latest.verified ? latest.hash : null,
+            livePayloadHash: live.verified ? live.hash : null,
+            imageTag: latest.payload?.imageTag ?? null,
+            builderImageTag,
+            gatewayEdgeImageTag: latest.payload?.gatewayEdgeImage?.imageTag ?? null,
+            openclawSourceSha: latest.payload?.openclawSourceSha ?? null,
+        };
+        return { root, payload: latest.payload, hash: latest.hash, verified: latest.verified, summary };
     }));
 }
+export async function readSharedReleaseRows(gateways, roots) {
+    return (await readGatewayReleaseRows(gateways, roots.filter(isSharedPoolMemberRoot)));
+}
 export async function selectSharedReleases(rows, artifact, readInstalled) {
+    const sharedRows = rows.filter(({ root }) => isSharedPoolMemberRoot(root));
     const platformHash = platformArtifactHash(artifact);
-    const current = await Promise.all(rows.map(async ({ root, payload, hash, verified }) => {
+    const current = await Promise.all(sharedRows.map(async ({ root, payload, hash, verified }) => {
         if (!artifact || !payload || !verified)
             return false;
         return hash === platformHash || (await readInstalled?.(root, payload, artifact)) === true;
     }));
+    const summaries = await Promise.all(rows.map(async ({ root, payload, verified, summary }) => {
+        const installedPayloadHash = verified && payload && isSharedPoolMemberRoot(root)
+            ? await readInstalled?.installedPayloadHash?.(root, payload)
+            : undefined;
+        return [root.gatewayId, installedPayloadHash === undefined ? summary : { ...summary, installedPayloadHash }];
+    }));
     return {
         platformArtifactHash: platformHash,
-        latestReleasePayloadHashes: Object.fromEntries(rows.map(({ root, hash }) => [root.gatewayId, hash])),
-        platformCurrentSharedGatewayIds: rows.filter((_row, i) => current[i]).map(({ root }) => root.gatewayId),
+        latestReleasePayloadHashes: Object.fromEntries(sharedRows.map(({ root, hash }) => [root.gatewayId, hash])),
+        platformCurrentSharedGatewayIds: sharedRows.filter((_row, i) => current[i]).map(({ root }) => root.gatewayId),
+        gatewayReleases: Object.fromEntries(summaries),
     };
 }
 export function readSharedGatewayAutoscalingOrNull(transaction) {
@@ -136,7 +171,7 @@ export async function readFleetStateSections(store, input) {
                 };
             },
             releases: async () => {
-                const rows = await readSharedReleaseRows(transaction.gateways, await roots());
+                const rows = await readGatewayReleaseRows(transaction.gateways, await roots());
                 return () => selectSharedReleases(rows, input.platformArtifact, input.readInstalledSharedRelease);
             },
             assignments: async () => ({ assignments: await transaction.gateways.assignments.listAll() }),

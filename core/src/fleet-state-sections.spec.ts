@@ -272,10 +272,11 @@ describe("GET /fleet/state sections", () => {
 
   it.each(["/fleet/state", "/fleet/state?sections=releases"])("selects an installed Shared runtime while preserving its release hash on %s", async (path) => {
     seedGateway("shared-bbbbbbbbbbbb", {}, PREVIOUS);
-    const readInstalledSharedRelease = vi.fn(async () => true);
+    const readInstalledSharedRelease = Object.assign(vi.fn(async () => true), { installedPayloadHash: async () => releasePayloadHash(PREVIOUS) });
 
     const response = await request(app({ readInstalledSharedRelease })).get(path).expect(200);
 
+    expect(response.body.gatewayReleases["shared-bbbbbbbbbbbb"].installedPayloadHash).toBe(releasePayloadHash(PREVIOUS));
     expect(response.body.platformCurrentSharedGatewayIds).toEqual(["shared-bbbbbbbbbbbb"]);
     expect(response.body.latestReleasePayloadHashes["shared-bbbbbbbbbbbb"]).toBe(releasePayloadHash(PREVIOUS));
     expect(readInstalledSharedRelease).toHaveBeenCalledWith(expect.objectContaining({ gatewayId: "shared-bbbbbbbbbbbb" }), PREVIOUS, PLATFORM);

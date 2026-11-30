@@ -3,7 +3,9 @@ import type { Request, Response, Router } from "express";
 import { projectGatewayDesiredRootForGateway } from "@octogee/shared/types/gateway-releases";
 import { builderActivateOperationId } from "@octogee/shared/types/isolated-operation-ids";
 import { isSizingTier } from "@octogee/shared/types/sizing";
-import type { AdminFleetMutationRunner } from "./admin-fleet-router.js";
+import type { AdminFleetMutationRunner, ActorRequest } from "./admin-fleet-router.js";
+import { isFullSourceSha, resolveImmutableGatewayRelease, type CentralReleaseAuthority } from "./artifact-registry.js";
+import { enqueueParkedGuestRelease } from "./parked-gateway-prewarm.js";
 import { GatewayRetirementConflictError } from "./gateway-retirement-claim.js";
 import {
   IsolatedGatewayFenceError,
@@ -61,6 +63,7 @@ export interface AdminIsolatedCapabilities {
 
 export interface AdminPlacementIsolatedRouterDeps {
   releaseEnvironment?: "test" | "prod" | null;
+  releaseAuthority?: CentralReleaseAuthority;
   store: PlatformStateStore;
   journal: AdminFleetMutationRunner;
   accounts: Pick<UserAccountReader, "get">;
@@ -71,6 +74,12 @@ export interface AdminPlacementIsolatedRouterDeps {
 }
 
 class InvalidRequest extends Error {}
+
+class ReleaseLookupHttpError extends Error {
+  constructor(readonly status: number, readonly body: Record<string, unknown>) {
+    super(typeof body.error === "string" ? body.error : `release lookup failed (${status})`);
+  }
+}
 
 const requireClientOwner: PlacementOwnerFence = async (transaction) => {
   await assertClientOwnsPlacementAutomation(transaction);
@@ -287,7 +296,7 @@ function nonNegativeInteger(body: Body, key: string): number | null {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
 
-type AllocateRequest = Omit<AllocateIsolatedGatewayInput, "builderSlug">;
+type AllocateRequest = Omit<AllocateIsolatedGatewayInput, "builderSlug" | "targetArtifact">;
 
 function parseAllocate(req: Request): Parsed<AllocateRequest> {
   const identity = leaseIdentity(req);
@@ -300,7 +309,17 @@ function parseAllocate(req: Request): Parsed<AllocateRequest> {
   if (sourceAssignmentEpoch === null) return { invalid: "sourceAssignmentEpoch must be a non-negative integer" };
   if (!sizingKey) return { invalid: "sizingKey is required" };
   if (!isSizingTier(body.sizingTier)) return { invalid: "sizingTier must be s, m or l" };
-  const request: AllocateRequest = { ...identity, sourceGatewayId, sourceAssignmentEpoch, sizingKey, sizingTier: body.sizingTier };
+  if (body.sourceSha !== undefined && !isFullSourceSha(body.sourceSha)) {
+    return { invalid: "sourceSha must be an exact 40-character lowercase SHA" };
+  }
+  const request: AllocateRequest = {
+    ...identity,
+    sourceGatewayId,
+    sourceAssignmentEpoch,
+    sizingKey,
+    sizingTier: body.sizingTier,
+    ...(body.sourceSha !== undefined ? { sourceSha: body.sourceSha } : {}),
+  };
   if (body.parkedGateway === undefined) return request;
   const parked = body.parkedGateway !== null && typeof body.parkedGateway === "object" ? body.parkedGateway as Body : {};
   const gatewayId = text(parked, "gatewayId");
@@ -421,6 +440,10 @@ export function addAdminPlacementIsolatedRoutes(router: Router, deps: AdminPlace
         }
         await settle(res, () => run(req, input));
       } catch (error) {
+        if (error instanceof ReleaseLookupHttpError) {
+          res.status(error.status).json(error.body);
+          return;
+        }
         if (error instanceof InvalidRequest) {
           res.status(400).json({ error: error.message });
           return;
@@ -434,6 +457,59 @@ export function addAdminPlacementIsolatedRoutes(router: Router, deps: AdminPlace
   addLeaseVerbs(routes);
   addIsolatedGatewayVerbs(routes);
   addHomeVerbs(routes);
+
+  router.post("/isolated-gateways/:id/prewarm-guest-release", async (req, res, next) => {
+    try {
+      const gatewayId = req.params.id as string;
+      const body = bodyOf(req);
+      const uid = text(body, "uid");
+      if (!uid) {
+        res.status(400).json({ error: "uid is required" });
+        return;
+      }
+      const resolved = await resolveImmutableGatewayRelease(deps, body.sourceSha);
+      if ("error" in resolved) {
+        res.status(resolved.error.status).json(resolved.error.body);
+        return;
+      }
+      const actor = (req as ActorRequest).uid ?? "unknown";
+      const result = await deps.journal({
+        req,
+        what: "prewarm parked isolated gateway guest release",
+        why: "converge parked isolated gateway onto target release",
+        target: { gatewayId, uid },
+        preActionStatus: { gatewayId },
+        mutation: {
+          kind: "prewarm-parked-guest-release",
+          gatewayId,
+          uid,
+          sourceSha: resolved.ok.sourceSha,
+          manifestDigest: resolved.ok.manifestDigest,
+        },
+        classifyResult: (admission) => admission.status === "ineligible"
+          ? { outcome: "failed", error: admission.reason }
+          : { outcome: "completed" },
+        action: () => enqueueParkedGuestRelease(deps.store, {
+          gatewayId,
+          uid,
+          sourceSha: resolved.ok.sourceSha,
+          payload: resolved.ok.payload,
+          createdBy: actor,
+        }),
+      });
+      if (result.status === "queued") {
+        res.status(202).json({ gatewayId, uid, sourceSha: resolved.ok.sourceSha, status: "queued", operationId: result.operationId });
+        return;
+      }
+      if (result.status === "already-current") {
+        res.status(200).json({ gatewayId, uid, sourceSha: resolved.ok.sourceSha, status: "already-current" });
+        return;
+      }
+      res.status(409).json({ gatewayId, uid, sourceSha: resolved.ok.sourceSha, status: "ineligible", error: result.reason });
+    } catch (error) {
+      next(error);
+    }
+  });
 }
 
 function addLeaseVerbs({ deps, journal, lifecycle, verb }: IsolatedRoutes): void {
@@ -584,14 +660,30 @@ function addIsolatedGatewayVerbs({ deps, journal, lifecycle, verb }: IsolatedRou
   verb("/users/:uid/isolated-gateway/allocate", parseAllocate, async (req, input) => {
     const builderSlug = (await readOwner(deps.store, input.uid)).slug;
     if (!builderSlug) throw new PlacementPreconditionFailed("user-slug-missing", `user ${input.uid} has no slug`);
-    const request: AllocateIsolatedGatewayInput = { ...input, builderSlug };
+    let targetArtifact: AllocateIsolatedGatewayInput["targetArtifact"];
+    if (input.sourceSha !== undefined) {
+      const resolved = await resolveImmutableGatewayRelease(deps, input.sourceSha);
+      if ("error" in resolved) throw new ReleaseLookupHttpError(resolved.error.status, resolved.error.body);
+      targetArtifact = resolved.ok.artifact;
+    }
+    const request: AllocateIsolatedGatewayInput = {
+      ...input,
+      builderSlug,
+      ...(targetArtifact === undefined ? {} : { targetArtifact }),
+    };
     return journal({
       req,
       what: "allocate isolated gateway",
       why: "placement automation activates the user on an isolated gateway",
       target: { uid: input.uid, gatewayId: input.parkedGateway?.gatewayId ?? null },
       preActionStatus: { leaseId: input.leaseId, generation: input.generation, status: "requested" },
-      mutation: { kind: "allocate-isolated-gateway", sizingKey: input.sizingKey, sizingTier: input.sizingTier, sourceGatewayId: input.sourceGatewayId },
+      mutation: {
+        kind: "allocate-isolated-gateway",
+        sizingKey: input.sizingKey,
+        sizingTier: input.sizingTier,
+        sourceGatewayId: input.sourceGatewayId,
+        ...(input.sourceSha === undefined ? {} : { sourceSha: input.sourceSha }),
+      },
       dryRunRefusal: async () => {
         if (!await refreshRequestedAllocation(lifecycle, request, "plan")) await allocateIsolatedGateway(allocationDeps, request, "plan");
         return null;

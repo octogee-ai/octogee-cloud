@@ -40,8 +40,8 @@ export interface SharedPoolReplacement {
 
 function isSharedPoolReplacement(value: unknown): value is SharedPoolReplacement {
   return isRecord(value) &&
-    isSharedPoolSlotId(value.sourceGatewayId) &&
-    isSharedPoolSlotId(value.targetGatewayId) &&
+    isValidGatewayId(value.sourceGatewayId) &&
+    isValidGatewayId(value.targetGatewayId) &&
     value.sourceGatewayId !== value.targetGatewayId &&
     typeof value.updatedAt === "number" && Number.isSafeInteger(value.updatedAt) && value.updatedAt >= 0;
 }

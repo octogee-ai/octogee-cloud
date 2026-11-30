@@ -115,7 +115,7 @@ export async function planOperatorIsolatedGateway(reader, input) {
     const source = await sourceRefusalOrArtifact(reader, input.uid, user.gateway?.gatewayId ?? null);
     if ("refusal" in source)
         return source;
-    return { ...named, ...source, uid: input.uid, slug: user.slug };
+    return { ...named, ...source, artifact: input.artifactOverride ?? source.artifact, uid: input.uid, slug: user.slug };
 }
 export function operatorIsolatedGatewayConfig(input) {
     return {
