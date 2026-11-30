@@ -3,6 +3,8 @@ import {createDocumentFixtureStore} from '@octogee/core-testing/journal-store';
 import type {KubectlSubprocess,KubectlSubprocessResult} from '../fleet-ingress.js';
 import {deploymentRestartComplete,restartGatewayDeployment,restartGatewayProcess,validateProcessRestartReceipt} from './runtime-restart-transport.js';
 import {assertMigrationRestartUnfenced,type RuntimeRestartFence} from './runtime-restart-coordinator.js';
+import {claimOperationAuditAction,finishOperationAudit,recordOperationAuditIntent} from '@octogee/core/operation-audit';
+import type {PlatformStateStore} from '@octogee/core/platform-state';
 
 describe('runtime restart positive completion proof',()=>{
  it.each([{}, {version:1,attemptId:'attempt',beforeBootId:'before',afterBootId:'before',ready:true},{version:1,attemptId:'other',beforeBootId:'before',afterBootId:'after',ready:true},{version:1,attemptId:'attempt',beforeBootId:'before',afterBootId:'after',ready:false}])('rejects incomplete or mismatched process receipts %j',receipt=>{
@@ -28,7 +30,7 @@ describe('runtime restart positive completion proof',()=>{
 
 const BOUND_POD={podName:'octogee-gateway-gw-1-abc',podUid:'uid-bound'};
 type BoundPodState='running'|'gone'|'replaced'|'failed'|'unobservable';
-interface ProcessScenario {probe?:'healthy'|'forbidden';bootAfter?:string}
+interface ProcessScenario {probe?:'healthy'|'forbidden';bootAfter?:string;restart?:'unconfirmed'|'completed'}
 function boundPodRead(state:BoundPodState):KubectlSubprocessResult {
  if(state==='gone')return {code:0,stdout:'',stderr:''};
  if(state==='unobservable')return {code:1,stdout:'',stderr:'Unable to connect to the server: i/o timeout'};
@@ -38,10 +40,13 @@ function boundPodRead(state:BoundPodState):KubectlSubprocessResult {
 function restartHarness(boundPod:BoundPodState,fence?:RuntimeRestartFence,scenario:ProcessScenario={}) {
  const store=createDocumentFixtureStore({'gateways/gw-1':{gatewayId:'gw-1',gatewayClass:'isolated',desiredStatus:'running',liveRelease:1,desiredRelease:1,latestRelease:1,...(fence?{runtimeRestartFence:fence}:{})}});
  const restartDispatches:string[][]=[];
+ const fencesAtDispatch:unknown[]=[];
  let restartSent=fence!==undefined;
  const runKubectl:KubectlSubprocess=async(args,opts)=>{
   if(args.includes('exec') && opts?.stdin?.includes('gateway.restart.request')) {
    restartSent=true;restartDispatches.push(args);
+   fencesAtDispatch.push((await store.gateways.roots.get('gw-1'))?.runtimeRestartFence);
+   if(scenario.restart==='completed')return {code:0,stdout:JSON.stringify({version:1,attemptId:args.at(-1),beforeBootId:'boot-before',afterBootId:'boot-after',ready:true}),stderr:''};
    return {code:1,stdout:'',stderr:'runtime restart unconfirmed\ncommand terminated with exit code 1'};
   }
   if(args.includes('exec')) {
@@ -54,9 +59,20 @@ function restartHarness(boundPod:BoundPodState,fence?:RuntimeRestartFence,scenar
  };
  const savedFence=async()=>(await store.gateways.roots.get('gw-1'))?.runtimeRestartFence;
  const migrationClaim=()=>assertMigrationRestartUnfenced(store,{uid:'user-1',fromGatewayId:'shared-b',toGatewayId:'gw-1'});
- return {store,restartDispatches,savedFence,migrationClaim,deps:{store,namespace:'octogee',runKubectl}};
+ return {store,restartDispatches,fencesAtDispatch,savedFence,migrationClaim,deps:{store,namespace:'octogee',runKubectl}};
 }
 const DISPATCHED:RuntimeRestartFence={attemptId:'attempt-1',auditId:'audit-1',gatewayId:'gw-1',kind:'process',startedAt:1,phase:'dispatched',target:{...BOUND_POD,beforeBootId:'boot-before'}};
+type DispatchingAttempt='failed'|'running'|'running-past-dispatch-bound';
+async function dispatchedBy(store:PlatformStateStore,attempt:DispatchingAttempt):Promise<RuntimeRestartFence> {
+ const audit=await recordOperationAuditIntent(store,{actor:'cowboy',forced:false,what:'gateway-process-restart',why:'operator requested process restart',
+  target:{gatewayId:'gw-1'},preActionStatus:{},mutation:{kind:'process',attemptId:DISPATCHED.attemptId},idempotencyKey:DISPATCHED.attemptId});
+ const startedAt=Date.now()-(attempt==='running-past-dispatch-bound'?10*60_000:0);
+ const claim=await claimOperationAuditAction(store,audit.auditId,{claimId:'claim-1',now:()=>startedAt});
+ if(attempt==='failed')await finishOperationAudit(store,audit.auditId,{outcome:'failed',expectedClaimId:claim.claimId,error:'runtime restart unconfirmed'});
+ const fence={...DISPATCHED,auditId:audit.auditId};
+ await store.transaction({label:'test.dispatched-by'},tx=>tx.gateways.roots.compareAndSetRuntimeRestartFence('gw-1',DISPATCHED,fence));
+ return fence;
+}
 
 describe('a process restart whose gateway cannot be probed before dispatch',()=>{
  it('clears the fence and reports why without dispatching the restart',async()=>{
@@ -109,11 +125,41 @@ describe('a later restart of a gateway left with a dispatched process fence',()=
   expect(await h.savedFence()).toBeUndefined();
   expect(h.restartDispatches).toEqual([]);
  });
- it('keeps the fence while the bound pod still runs the boot it had before dispatch',async()=>{
+ it('keeps the fence without dispatching again when no journal entry shows the dispatching attempt ended',async()=>{
   const h=restartHarness('running',DISPATCHED);
-  await expect(restartGatewayProcess(h.deps,'gw-1')).rejects.toThrow('bound pod octogee-gateway-gw-1-abc still runs');
+  await expect(restartGatewayProcess(h.deps,'gw-1')).rejects.toThrow(/bound pod octogee-gateway-gw-1-abc still runs.*may still be running/s);
   expect(await h.savedFence()).toEqual(DISPATCHED);
   expect(h.restartDispatches).toEqual([]);
+ });
+ it('keeps the fence without dispatching again while the attempt that dispatched it is still running',async()=>{
+  const h=restartHarness('running',DISPATCHED,{restart:'completed'});
+  const fence=await dispatchedBy(h.store,'running');
+  await expect(restartGatewayProcess(h.deps,'gw-1')).rejects.toThrow(/bound pod octogee-gateway-gw-1-abc still runs.*may still be running/s);
+  expect(await h.savedFence()).toEqual(fence);
+  expect(h.restartDispatches).toEqual([]);
+  await expect(h.migrationClaim()).rejects.toThrow('restart outcome is unresolved');
+ });
+ it.each(['failed','running-past-dispatch-bound'] as const)('dispatches again under the same fence and clears it on a new boot when the dispatching attempt is %s',async attempt=>{
+  const h=restartHarness('running',DISPATCHED,{restart:'completed'});
+  const fence=await dispatchedBy(h.store,attempt);
+  await restartGatewayProcess(h.deps,'gw-1');
+  expect(h.restartDispatches).toHaveLength(1);
+  expect(h.restartDispatches[0]).toContain(BOUND_POD.podName);
+  expect(h.restartDispatches[0]?.at(-1)).toBe(DISPATCHED.attemptId);
+  expect(h.fencesAtDispatch[0]).toMatchObject({attemptId:DISPATCHED.attemptId,phase:'dispatched',target:fence.target});
+  expect((h.fencesAtDispatch[0] as RuntimeRestartFence).auditId).not.toBe(fence.auditId);
+  expect(await h.savedFence()).toBeUndefined();
+  await expect(h.migrationClaim()).resolves.toBeUndefined();
+ });
+ it('keeps the fence, owned by the new attempt, when the repeated dispatch is unconfirmed',async()=>{
+  const h=restartHarness('running',DISPATCHED);
+  const fence=await dispatchedBy(h.store,'failed');
+  await expect(restartGatewayProcess(h.deps,'gw-1')).rejects.toThrow('runtime restart unconfirmed');
+  expect(h.restartDispatches).toHaveLength(1);
+  const saved=await h.savedFence();
+  expect(saved).toMatchObject({attemptId:DISPATCHED.attemptId,phase:'dispatched',target:fence.target});
+  expect(saved?.auditId).not.toBe(fence.auditId);
+  await expect(h.migrationClaim()).rejects.toThrow('restart outcome is unresolved');
  });
  it('keeps the fence while the bound pod runs and no prior boot was recorded',async()=>{
   const fence={...DISPATCHED,target:BOUND_POD};

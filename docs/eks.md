@@ -31,12 +31,18 @@ showed that:
   provider;
 - `gateway retire` removes an empty isolated gateway in under 10 seconds.
 
-One problem the run found is not fixed yet. When `gateway restart` fails, the
-platform cannot tell whether the gateway restarted, and it keeps the gateway
-locked. The gateway stops converging, and it cannot be retired. Moves to or
-from it never start, and moves of other users off the same shared gateway wait
-behind them. No command clears the lock. On a test install, `down` and a new
-`up` start over.
+The run also found that a failed `gateway restart` left the gateway locked,
+because the platform could not tell whether the gateway had restarted. While
+the lock stands, the gateway stops converging and cannot be retired. Moves to
+or from it never start, and moves of other users off the same shared gateway
+wait behind them. Run `gateway restart` again to resolve it. The second run
+does not start a new restart. It checks the pod the first run targeted. If that
+pod is gone or runs a new boot, the lock clears. If the pod still runs the boot
+it had before, and the journal shows the first run has ended, the second run
+sends the same restart to that pod again and clears the lock once the pod
+comes back under a new boot. While the first run may still be in progress, the
+lock stays and the command says so; a run counts as ended once its journal
+entry has finished or it started more than five minutes ago.
 
 Expect rough edges, and please report them.
 
