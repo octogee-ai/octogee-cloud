@@ -1213,6 +1213,56 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     expect((await provisioned("u1")).status.work.state).toBe("parked");
   });
 
+  async function putThatFailedAndParked() {
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    harness.git.host.failNext("registerKey", "terminal", 2);
+    const put = await putKey("u1", "gateway-a/pod-a", KEY_A);
+    await untilSettled(harness);
+    expect((await provisioned("u1")).status.work.state).toBe("parked");
+    return put.body.putSequence as number;
+  }
+
+  const ageKeyPuts = (age: string) => harness.service.db.pool.query(
+    `UPDATE ${harness.service.db.table("git_keys")} SET last_put_at = clock_timestamp() - $1::interval, retry_after = now()`, [age]);
+
+  it("never writes an unobserved put that nothing has refreshed for an hour, so it cannot replace the key its pod registered since, and observes it", async () => {
+    const stale = await putThatFailedAndParked();
+    harness.git.keys.set("lin", [{ publicKey: KEY_B, holder: "gateway-a/pod-a" }]);
+    await ageKeyPuts("61 minutes");
+    const registers = harness.git.host.calls.filter((call) => call.operation === "registerKey").length;
+
+    await untilSettled(harness);
+
+    expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_B, holder: "gateway-a/pod-a" }]);
+    expect(harness.git.host.calls.filter((call) => call.operation === "registerKey")).toHaveLength(registers);
+    const key = await readKey("u1", "gateway-a/pod-a");
+    expect(condition(key)).toMatchObject({ status: "False", reason: "GitKeyReplacedOnHost" });
+    expect(key.status.observedPutSequence).toBe(stale);
+    expect(harness.log.lines.some((line) => line.message.startsWith("an unobserved git key put expired"))).toBe(true);
+    expect(await harness.service.worker.tick()).toBe(0);
+  });
+
+  it("registers the active key after a host outage when its gateway puts it again, however old the failed put was", async () => {
+    await putThatFailedAndParked();
+    await ageKeyPuts("2 hours");
+
+    const again = await putKey("u1", "gateway-a/pod-a", KEY_A);
+    await untilSettled(harness);
+
+    expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_A, holder: "gateway-a/pod-a" }]);
+    expect(registered(await readKey("u1", "gateway-a/pod-a"), again.body.putSequence)).toBe(true);
+  });
+
+  it("still registers an unobserved put retried within the hour after a host outage", async () => {
+    const put = await putThatFailedAndParked();
+    await ageKeyPuts("59 minutes");
+
+    await untilSettled(harness);
+
+    expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_A, holder: "gateway-a/pod-a" }]);
+    expect(registered(await readKey("u1", "gateway-a/pod-a"), put)).toBe(true);
+  });
+
   it("reads a refused key again when its backoff passes, without any put, and registers it only at its gateway's next put", async () => {
     harness.git.owners.add("ada");
     harness.git.keys.set("ada", [{ publicKey: KEY_A, holder: "gateway-x/pod-1" }]);
