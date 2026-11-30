@@ -321,6 +321,20 @@ without it. `node ../scripts/ci/provisioning-service-postgres.mjs` starts a
 private PostgreSQL 16 and runs them and the conformance suite, as the checks
 workflow does.
 
+## Verify existing users
+
+`src/tools/verify-existing.ts` checks, without writing to either host, that the
+real chat and git host adapters find every listed user's resources and agree
+with the ids the platform recorded. Its input is the JSON array a read-only
+query produces from the platform database, where the platform API and fleet
+controller keep their tables in the `platform` schema. The tool's usage text
+holds the query and the environment it reads:
+
+```bash
+npm run build
+node dist/src/tools/verify-existing.js --help
+```
+
 ## Conformance suite
 
 `npm run conformance` tests an implementation from outside, over HTTP only. It
