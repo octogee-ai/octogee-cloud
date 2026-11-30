@@ -631,7 +631,7 @@ export interface StrandedSourceGatewayDeps {
 const TARGET_IMPORT_MODES = ["keys", "pre", "final"] as const;
 
 function restoredBeforeAttempt(transfer: ScheduleTransferDoc, attemptStartedAt: number): boolean {
-  return transfer.restoredTo !== undefined && transfer.snapshotAt < attemptStartedAt;
+  return transfer.restoredTo !== undefined && transfer.restoredAt !== undefined && transfer.restoredAt < attemptStartedAt;
 }
 
 export function strandedSourceGatewayCalls(deps: StrandedSourceGatewayDeps): StrandedSourceGatewayCalls {

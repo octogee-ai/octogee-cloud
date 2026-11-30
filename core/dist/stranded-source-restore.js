@@ -496,7 +496,7 @@ export function strandedSourceRestoreOutcome(restored) {
 }
 const TARGET_IMPORT_MODES = ["keys", "pre", "final"];
 function restoredBeforeAttempt(transfer, attemptStartedAt) {
-    return transfer.restoredTo !== undefined && transfer.snapshotAt < attemptStartedAt;
+    return transfer.restoredTo !== undefined && transfer.restoredAt !== undefined && transfer.restoredAt < attemptStartedAt;
 }
 export function strandedSourceGatewayCalls(deps) {
     const now = deps.now ?? Date.now;

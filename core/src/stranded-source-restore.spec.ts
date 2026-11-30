@@ -535,6 +535,17 @@ describe("the calls the repair makes to the source gateway", () => {
     expect(g.clientFor).not.toHaveBeenCalled();
   });
 
+  it("answer true for a transfer an earlier attempt snapshotted that was restored after the latest attempt started", async () => {
+    const records = stranded();
+    records.set(TRANSFER, transfer({ snapshotAt: 400, restoreAttemptedTo: SOURCE, restoreAttemptedAt: 1_500, restoreFailures: [], restoredTo: SOURCE, restoredAt: 1_500 }));
+    const g = gateway(records);
+
+    await expect(g.restoreSchedules()).resolves.toBe(true);
+    await expect(g.settleWithoutHome()).resolves.toBe(true);
+
+    expect(g.clientFor).not.toHaveBeenCalled();
+  });
+
   it("report the latest attempt's failed snapshot as unknown, not an earlier attempt's restore of the same transfer", async () => {
     const records = stranded();
     patch(records, OPERATION, {
