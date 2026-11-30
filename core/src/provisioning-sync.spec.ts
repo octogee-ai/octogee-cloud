@@ -519,6 +519,67 @@ describe("platform chat secrets", () => {
     expect(instance.mirrorRefusals()).toEqual([expect.objectContaining({ uid: "u1", outcome: "chat-id-mismatch", reason: expect.stringContaining("mm-earlier") })]);
   });
 
+  async function refusedUser(): Promise<ProvisioningSync> {
+    records.set("users/u1", { username: "lin", onboardingStep: "complete", provisioning: { status: "in_progress" }, mattermost: { userId: "mm-earlier" } });
+    const instance = started(sync());
+    await instance.snapshotLoaded();
+    await until(() => fake.resources.has("u1"));
+    fake.issueCredential("u1", "user-chat-token", USER_TOKEN);
+    fake.issueCredential("u1", "agent-chat-token", AGENT_TOKEN);
+    fake.setStatus("u1", CHAT_READY);
+    await until(() => instance.mirrorRefusals().length === 1);
+    return instance;
+  }
+
+  it("re-checks a refused mirror on resync and clears the refusal once the identity is corrected", async () => {
+    const instance = await refusedUser();
+    records.set("users/u1", { username: "lin", onboardingStep: "complete", provisioning: { status: "in_progress" }, mattermost: { userId: "mm-user" } });
+
+    await instance.resync();
+    await until(() => instance.counters.mirrors.written + instance.counters.mirrors.unchanged >= 1);
+
+    expect(instance.mirrorRefusals()).toEqual([]);
+  });
+
+  it("keeps a refusal while chat is not ready, since the identity was not checked again", async () => {
+    const instance = await refusedUser();
+    const notReadyBefore = instance.counters.mirrors["chat-not-ready"];
+
+    fake.setStatus("u1", { observedGeneration: 1, conditions: [] });
+    await until(() => instance.counters.mirrors["chat-not-ready"] > notReadyBefore);
+
+    expect(instance.mirrorRefusals()).toEqual([expect.objectContaining({ uid: "u1", outcome: "chat-id-mismatch" })]);
+  });
+
+  it("drops the refusal of a user who is removed, without waiting for a resync", async () => {
+    const instance = await refusedUser();
+
+    await deleteUser("u1");
+    await until(() => instance.counters.deletes.deleted === 1);
+
+    expect(instance.mirrorRefusals()).toEqual([]);
+  });
+
+  it("drops the refusal of a user who is being erased once a resync mirrors them again", async () => {
+    const instance = await refusedUser();
+
+    await markCloudTeardown(store(), "u1");
+    await instance.resync();
+    await until(() => instance.counters.mirrors["being-erased"] >= 1);
+
+    expect(instance.mirrorRefusals()).toEqual([]);
+  });
+
+  it("keeps reporting a refusal that still holds after resync", async () => {
+    const instance = await refusedUser();
+    const refusalsBefore = instance.counters.mirrors["chat-id-mismatch"];
+
+    await instance.resync();
+    await until(() => instance.counters.mirrors["chat-id-mismatch"] > refusalsBefore);
+
+    expect(instance.mirrorRefusals()).toEqual([expect.objectContaining({ uid: "u1", outcome: "chat-id-mismatch" })]);
+  });
+
   it("leaves the user record untouched and logs no token when a secret write fails", async () => {
     secretPutFailure = true;
     const instance = await chatReadyWithoutWaiting();

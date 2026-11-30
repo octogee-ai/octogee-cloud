@@ -256,8 +256,6 @@ export function createProvisioningSync(deps) {
     async function recordMirror(resource, outcome) {
         const uid = resource.uid;
         counters.mirrors[outcome] += 1;
-        if (outcome === "written" || outcome === "unchanged")
-            refusals.delete(uid);
         const notice = MIRROR_NOTICES[outcome];
         if (notice !== undefined)
             deps.log(notice(uid));
@@ -266,6 +264,8 @@ export function createProvisioningSync(deps) {
             refusals.set(uid, { uid, outcome, reason, since: refusals.get(uid)?.since ?? new Date(now()).toISOString() });
             deps.log(`[provisioning] ❌ not mirroring ${uid}: ${reason}`);
         }
+        else if (outcome !== "chat-not-ready")
+            refusals.delete(uid);
     }
     const mirrors = createKeyedRetryQueue({
         concurrency: PROVISIONING_SYNC_CONCURRENCY,
@@ -274,8 +274,9 @@ export function createProvisioningSync(deps) {
         process: async (uid) => {
             const resource = cache.get(uid);
             if (resource === undefined)
-                return;
-            await recordMirror(resource, await mirrorUserProvisioning(deps, resource));
+                refusals.delete(uid);
+            else
+                await recordMirror(resource, await mirrorUserProvisioning(deps, resource));
         },
         onError: (uid, error, attempts) => {
             counters.mirrors.failed += 1;
@@ -304,6 +305,8 @@ export function createProvisioningSync(deps) {
         await snapshot;
         for (const user of await deps.store.users.records.listAdmitted())
             specs.enqueue(user.uid);
+        for (const uid of refusals.keys())
+            mirrors.enqueue(uid);
         await deleteOrphans();
     }
     function needsSpec(uid, slug) {
@@ -349,7 +352,7 @@ export function createProvisioningSync(deps) {
         markDirty: (uid) => specs.enqueue(uid),
         deleteProvisioning: (uid) => deleteBetweenSpecWrites(specs, cache, deps.client, uid),
         specFailures: () => [...failures.values()],
-        mirrorRefusals: () => [...refusals.values()],
+        mirrorRefusals: () => [...refusals.values()].filter((refusal) => cache.has(refusal.uid)),
         resync,
         writeSpec,
         backfill,

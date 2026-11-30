@@ -378,14 +378,13 @@ export function createProvisioningSync(deps: ProvisioningSyncDeps): Provisioning
   async function recordMirror(resource: UserProvisioning, outcome: ProvisioningMirrorOutcome): Promise<void> {
     const uid = resource.uid;
     counters.mirrors[outcome] += 1;
-    if (outcome === "written" || outcome === "unchanged") refusals.delete(uid);
     const notice = MIRROR_NOTICES[outcome];
     if (notice !== undefined) deps.log(notice(uid));
     if (outcome === "chat-id-mismatch" || outcome === "slug-mismatch") {
       const reason = await refusalReason(deps.store, resource, outcome);
       refusals.set(uid, { uid, outcome, reason, since: refusals.get(uid)?.since ?? new Date(now()).toISOString() });
       deps.log(`[provisioning] ❌ not mirroring ${uid}: ${reason}`);
-    }
+    } else if (outcome !== "chat-not-ready") refusals.delete(uid);
   }
 
   const mirrors: KeyedRetryQueue = createKeyedRetryQueue({
@@ -394,8 +393,8 @@ export function createProvisioningSync(deps: ProvisioningSyncDeps): Provisioning
     retryDelayMs,
     process: async (uid) => {
       const resource = cache.get(uid);
-      if (resource === undefined) return;
-      await recordMirror(resource, await mirrorUserProvisioning(deps, resource));
+      if (resource === undefined) refusals.delete(uid);
+      else await recordMirror(resource, await mirrorUserProvisioning(deps, resource));
     },
     onError: (uid, error, attempts) => {
       counters.mirrors.failed += 1;
@@ -426,6 +425,7 @@ export function createProvisioningSync(deps: ProvisioningSyncDeps): Provisioning
   async function resync(): Promise<void> {
     await snapshot;
     for (const user of await deps.store.users.records.listAdmitted()) specs.enqueue(user.uid);
+    for (const uid of refusals.keys()) mirrors.enqueue(uid);
     await deleteOrphans();
   }
 
@@ -469,7 +469,7 @@ export function createProvisioningSync(deps: ProvisioningSyncDeps): Provisioning
     markDirty: (uid) => specs.enqueue(uid),
     deleteProvisioning: (uid) => deleteBetweenSpecWrites(specs, cache, deps.client, uid),
     specFailures: () => [...failures.values()],
-    mirrorRefusals: () => [...refusals.values()],
+    mirrorRefusals: () => [...refusals.values()].filter((refusal) => cache.has(refusal.uid)),
     resync,
     writeSpec,
     backfill,
