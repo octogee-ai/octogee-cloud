@@ -1292,13 +1292,28 @@ async function convergeAvailableGateway(
     desiredOpts,
     action: initialAction,
   });
+  await applyGatewayConvergenceAction(passDeps, { gateway, artifact, runtime, desiredOpts, helmObserved, liveAdmission, action });
+}
+
+async function applyGatewayConvergenceAction(
+  passDeps: GatewayConvergencePassDeps,
+  input: {
+    gateway: DurableGateway;
+    artifact: ReleasePayload | null;
+    runtime: ConvergingGatewayRuntime | undefined;
+    desiredOpts: GatewayUpsertOpts | null;
+    helmObserved: ObservedHelmInstance | null;
+    liveAdmission: Awaited<ReturnType<typeof beginLiveStandbyAdmission>>;
+    action: GatewayConvergenceAction;
+  },
+): Promise<void> {
+  const { gateway, artifact, runtime, desiredOpts, liveAdmission, action } = input;
   switch (action.kind) {
     case "steady":
       return;
     case "hold-unreleased-chart":
-      if (gateway.desiredStatus === "paused" && runtime?.runtime === "gce-vm" &&
-          helmObserved?.replicas === 1 && passDeps.pauseVm) {
-        if (await gatewayRuntimeMutationAllowed(store, gateway.gatewayId)) {
+      if (passDeps.pauseVm && observedVmNeedsPause(input)) {
+        if (await gatewayRuntimeMutationAllowed(passDeps.store, gateway.gatewayId)) {
           await passDeps.pauseVm(gateway.gatewayId, gateway.ownerUid ?? undefined);
         }
         return;
@@ -1324,6 +1339,15 @@ async function convergeAvailableGateway(
       await markGatewayLive(passDeps, gateway, artifact, action.prelaunchRefresh, action.vmReady);
       return;
   }
+}
+
+function observedVmNeedsPause(input: {
+  gateway: DurableGateway;
+  runtime: ConvergingGatewayRuntime | undefined;
+  helmObserved: ObservedHelmInstance | null;
+}): boolean {
+  return input.gateway.desiredStatus === "paused" &&
+    input.runtime?.runtime === "gce-vm" && input.helmObserved?.replicas === 1;
 }
 
 function readPendingGatewayArtifact(store: PlatformStateStore, gateway: DurableGateway, artifact: ReleasePayload | null) {
