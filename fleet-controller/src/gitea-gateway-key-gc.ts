@@ -107,7 +107,12 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function releaseDeadHolders(live: ReadonlySet<string>, absences: Map<string, Absence>, deps: DeadGitKeyHolderReleaseDeps): Promise<void> {
+interface LiveRead {
+  owners: ReadonlySet<string>;
+  readAt: number;
+}
+
+async function releaseDeadHolders({ owners: live, readAt }: LiveRead, absences: Map<string, Absence>, deps: DeadGitKeyHolderReleaseDeps): Promise<void> {
   let listed: string[];
   try {
     listed = (await deps.keys.listGitKeyHolders()).map((summary) => summary.holder);
@@ -130,8 +135,8 @@ async function releaseDeadHolders(live: ReadonlySet<string>, absences: Map<strin
       continue;
     }
     try {
-      const { remaining } = await deps.keys.releaseGitKeyHolder(holder, { putBefore: new Date(absence.since) });
-      deps.log(`[git-key-holders] released git key holder ${holder}, absent since ${new Date(absence.since).toISOString()}; ${remaining} rows not yet released from the git host, rows it put since then included`);
+      const { remaining } = await deps.keys.releaseGitKeyHolder(holder, { putBefore: new Date(readAt) });
+      deps.log(`[git-key-holders] released git key holder ${holder}, absent since ${new Date(absence.since).toISOString()}; ${remaining} rows not yet released from the git host, rows it put after this pass read the live set included`);
     } catch (error) {
       deps.log(`[git-key-holders] ⚠ releasing git key holder ${holder} failed — ${errorText(error)}; tried again next pass`);
     }
@@ -145,13 +150,14 @@ export function readLiveKeyHoldersReleasingDead(
   const absences = new Map<string, Absence>();
   return async () => {
     let holders: GitKeyHolders;
+    const readAt = deps.now();
     try {
       holders = await read();
     } catch (error) {
       deps.log(`[git-key-holders] ⚠ the live set is incomplete, so this pass releases no git key holder — ${errorText(error)}`);
       throw error;
     }
-    await releaseDeadHolders(holders.owners, absences, deps);
+    await releaseDeadHolders({ owners: holders.owners, readAt }, absences, deps);
     return holders;
   };
 }

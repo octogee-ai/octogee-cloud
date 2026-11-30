@@ -39,15 +39,19 @@ function releasedHolders(harness: ReturnType<typeof setup>): string[] {
 }
 
 describe("releasing git key holders that are gone", () => {
-  it("releases only the rows the holder put before the pass that first found it absent", async () => {
+  it("releases only the rows the holder put before the releasing pass read the live set, and moves that bound with each pass", async () => {
     const harness = setup();
+    const start = Date.parse("2026-11-15T18:00:00Z");
     await harness.pass();
-    const firstAbsent = new Date(Date.parse("2026-11-15T18:00:00Z"));
     harness.advance(MIN_ABSENCE_MS);
-
+    await harness.pass();
+    harness.advance(60_000);
     await harness.pass();
 
-    expect(harness.keys.releaseGitKeyHolder.mock.calls).toEqual([["shared-0/pod-gone", { putBefore: firstAbsent }]]);
+    expect(harness.keys.releaseGitKeyHolder.mock.calls).toEqual([
+      ["shared-0/pod-gone", { putBefore: new Date(start + MIN_ABSENCE_MS) }],
+      ["shared-0/pod-gone", { putBefore: new Date(start + MIN_ABSENCE_MS + 60_000) }],
+    ]);
   });
 
   it("keeps a holder missing from the live set once", async () => {
