@@ -8,6 +8,9 @@ import { snapshotConfigFingerprint } from "@octogee/core/user-snapshot-mapping";
 import type { HeldNativeSourceBinding } from "@octogee/shared/types/fleet-controller";
 import type { UserDocuments } from "../user-documents.js";
 import type { GatewayVmClient } from "./compute-vm.js";
+import { createLogger, debugFromEnv } from "./logger.js";
+
+const logger = createLogger({ debug: debugFromEnv() });
 
 type Scope = Pick<HeldNativeSourceBinding, "operationId" | "uid" | "slug" | "requestId" | "targetGatewayId" | "sourceEpoch" | "schedulerMigrationId"> & { sourceGatewayId: string };
 type Backing = Pick<HeldNativeSourceBinding, "vmId" | "bootId" | "bootDiskId" | "homeDiskId">;
@@ -26,8 +29,15 @@ export function createHeldNativeSourceReconciler(deps: SourceDeps) {
     const [owner, root, account] = await Promise.all([
       store.users.records.get(scope.uid), store.gateways.roots.get(scope.sourceGatewayId), documents.account(scope.uid),
     ]);
-    if (!owner || !root || !account || owner.gateway?.gatewayId !== scope.sourceGatewayId || owner.slug !== scope.slug) {
+    if (!owner || !root || owner.gateway?.gatewayId !== scope.sourceGatewayId || owner.slug !== scope.slug) {
       throw new Error("Held source lost owner custody");
+    }
+    if (account === undefined) {
+      logger.warn("held-native-source-reconcile: user account document missing; falling back to empty account metadata", {
+        uid: scope.uid,
+        slug: scope.slug,
+        sourceGatewayId: scope.sourceGatewayId,
+      });
     }
     const failures: unknown[] = [];
     const options = { platformConfig: store.config.platform, onError: (err: unknown) => failures.push(err) };
@@ -37,7 +47,7 @@ export function createHeldNativeSourceReconciler(deps: SourceDeps) {
     if (failures.length) throw new Error("Held source desired model settings are unavailable");
     const snapshot = await loadSnapshot({ store, records: { userDocuments: {
       agent: uid => documents.agent(uid), projectRecipes: slug => documents.projectRecipes!(slug),
-    } } }, owner, account, { gatewayId: scope.sourceGatewayId, gatewayData: root, modelDials: { freeTierModelRef: house.ref, userAgentDefault } });
+    } } }, owner, account ?? {}, { gatewayId: scope.sourceGatewayId, gatewayData: root, modelDials: { freeTierModelRef: house.ref, userAgentDefault } });
     if (!snapshot || snapshot.runtimeMutationFenced !== true || snapshot.runtimeReset || snapshot.restoreAuthority || snapshot.status !== "complete") {
       throw new Error("Held source lacks its complete fenced broker configuration");
     }

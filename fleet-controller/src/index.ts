@@ -3563,10 +3563,17 @@ export async function readMigrationUserSnapshot(
   uid: string,
   toGatewayId?: string,
 ): Promise<FleetBrokerUserSnapshot | null> {
-  const [userRecord, data] = await Promise.all([store.users.records.get(uid), documents.account(uid)]);
-  if (userRecord === null || data === undefined) return null;
+  const [userRecord, account] = await Promise.all([store.users.records.get(uid), documents.account(uid)]);
+  if (userRecord === null) return null;
   const slug = userRecord.slug;
   if (!slug) return null;
+  if (account === undefined) {
+    logger.warn("readMigrationUserSnapshot: user account document missing; falling back to empty account metadata", {
+      uid,
+      slug,
+    });
+  }
+  const data = account ?? {};
   const [workspaceProjects, defaultAgentSecret, agentData, credentialProjection, targetGateway, projectAgents] = await Promise.all([
     store.workspaces.projects.list(slug),
     store.secrets.get(uid, "coachMattermost"),
