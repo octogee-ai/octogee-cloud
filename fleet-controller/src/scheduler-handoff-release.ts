@@ -134,16 +134,18 @@ async function acknowledgeRestoredSharedSource(deps: SchedulerHandoffReleaseDeps
   const handoff = listed.schedulerHandoff;
   const checkpoint = handoff?.forwardRecovery;
   const completedAt = listed.completedAt;
-  if (!isHandoff(handoff) || handoff.scheduleTransfer !== true || handoff.stageAfterCutover !== undefined ||
-      handoff.sourceRecovery !== undefined || checkpoint?.schemaVersion !== 1 || checkpoint.phase !== "source-flushed" ||
-      checkpoint.sourceReconcile !== undefined || checkpoint.offlineSourceRecovery !== undefined ||
-      checkpoint.sharedTargetImportHold !== undefined || checkpoint.targetReleased !== undefined ||
-      listed.kind !== "migrate-user" || listed.status !== "failed" || listed.schedulerHandoffReleased !== false ||
-      listed.schedulerHandoffLost !== undefined || listed.cutoverCommittedAt !== undefined || typeof completedAt !== "number" ||
-      listed.userMigrationV2 !== undefined || listed.sourceTransferExecution !== undefined ||
-      listed.cancellationRequestedAt !== undefined || listed.input.recoverSourceOnly === true ||
-      listed.input.uid !== handoff.uid || listed.input.fromGatewayId !== handoff.fromGatewayId ||
-      listed.input.toGatewayId !== handoff.toGatewayId || handoff.fromGatewayId === handoff.toGatewayId) return false;
+  if (!isHandoff(handoff) || !checkpoint || typeof completedAt !== "number") return false;
+  const recoverableSharedMove = [
+    handoff.scheduleTransfer === true, handoff.stageAfterCutover === undefined, handoff.sourceRecovery === undefined,
+    checkpoint.schemaVersion === 1, checkpoint.phase === "source-flushed", checkpoint.sourceReconcile === undefined,
+    checkpoint.offlineSourceRecovery === undefined, checkpoint.sharedTargetImportHold === undefined, checkpoint.targetReleased === undefined,
+    listed.kind === "migrate-user", listed.status === "failed", listed.schedulerHandoffReleased === false,
+    listed.schedulerHandoffLost === undefined, listed.cutoverCommittedAt === undefined, listed.userMigrationV2 === undefined,
+    listed.sourceTransferExecution === undefined, listed.cancellationRequestedAt === undefined, listed.input.recoverSourceOnly !== true,
+    listed.input.uid === handoff.uid, listed.input.fromGatewayId === handoff.fromGatewayId,
+    listed.input.toGatewayId === handoff.toGatewayId, handoff.fromGatewayId !== handoff.toGatewayId,
+  ].every(Boolean);
+  if (!recoverableSharedMove) return false;
 
   const { uid, slug, fromGatewayId, toGatewayId } = handoff;
   const migrationId = deps.migrationIdForOperation(listed.id);
@@ -157,13 +159,19 @@ async function acknowledgeRestoredSharedSource(deps: SchedulerHandoffReleaseDeps
       tx.users.scheduleTransfers.get(uid, migrationId),
     ]);
     const [assignment] = assignments;
-    if (source?.gatewayClass !== "shared" || owner?.gateway?.gatewayId !== fromGatewayId || owner.slug !== slug ||
-        owner.fences.migration !== undefined || owner.fences.sourceTransferFence !== undefined || owner.fences.restoreFence !== undefined ||
-        assignments.length !== 1 || !assignment || assignment.gatewayId !== fromGatewayId || assignment.slug !== slug ||
-        assignment.state !== "serving" || assignment.epoch !== checkpoint.sourceEpoch || assignment.updatedByOperationId !== op.id ||
-        assignment.updatedAt < completedAt || assignment.sharedSurgeForwardRecovery !== undefined) return false;
-    if (!transfer || transfer.slug !== slug || transfer.sourceGatewayId !== fromGatewayId || transfer.targetGatewayId !== toGatewayId ||
-        transfer.restoredTo !== fromGatewayId || typeof transfer.restoredAt !== "number" || transfer.restoredAt < completedAt) return false;
+    if (!owner || !assignment || !transfer) return false;
+    const sourceIsServing = [
+      source?.gatewayClass === "shared", owner.gateway?.gatewayId === fromGatewayId, owner.slug === slug,
+      owner.fences.migration === undefined, owner.fences.sourceTransferFence === undefined, owner.fences.restoreFence === undefined,
+      assignments.length === 1, assignment.gatewayId === fromGatewayId, assignment.slug === slug,
+      assignment.state === "serving", assignment.epoch === checkpoint.sourceEpoch, assignment.updatedByOperationId === op.id,
+      assignment.updatedAt >= completedAt, assignment.sharedSurgeForwardRecovery === undefined,
+    ].every(Boolean);
+    const schedulesRestored = [
+      transfer.slug === slug, transfer.sourceGatewayId === fromGatewayId, transfer.targetGatewayId === toGatewayId,
+      transfer.restoredTo === fromGatewayId, typeof transfer.restoredAt === "number" && transfer.restoredAt >= completedAt,
+    ].every(Boolean);
+    if (!sourceIsServing || !schedulesRestored) return false;
 
     await tx.journal.operations.patch(op.id, { schedulerHandoffReleased: true, schedulerHandoffReleasedAt: deps.now() },
       { revision: listed.revision });
