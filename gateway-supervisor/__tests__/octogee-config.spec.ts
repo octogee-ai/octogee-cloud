@@ -52,10 +52,10 @@ describe("octogee config CLI", () => {
     const adopt = vi.fn(async () => ({
       applied: false,
       approvalHash: `sha256:${"b".repeat(64)}`,
-      changedPaths: ["channels.mattermost.accounts.ceckert-coach.botToken"],
+      changedPaths: ["channels.mattermost.accounts.fixture-coach.botToken"],
     }));
 
-    const env = withUserClaim({}, "ceckert");
+    const env = withUserClaim({}, "fixture");
     await runOctogeeConfig(["config", "adopt", "--from=/tmp/walter.json"], {
       env,
       readStatus: vi.fn(),
@@ -64,10 +64,10 @@ describe("octogee config CLI", () => {
     });
 
     expect(lines.join("\n")).toContain("adoption: preview");
-    expect(lines.join("\n")).toContain("channels.mattermost.accounts.ceckert-coach.botToken");
+    expect(lines.join("\n")).toContain("channels.mattermost.accounts.fixture-coach.botToken");
     expect(lines.join("\n")).not.toContain("walter-live-pat");
     expect(adopt).toHaveBeenCalledWith(expect.objectContaining({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: "/tmp/walter.json",
       openclawDir: env.OPENCLAW_DIR,
     }));

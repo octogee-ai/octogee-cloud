@@ -262,11 +262,11 @@ it("refuses legacy SQLite stores even without captured PostgreSQL authority", as
 
 async function mattermostSourceFixture() {
   const f = await postgresFixture();
-  const stale = ["octogee-ceckert-test-coach", "octogee-ceckert-test-proj-hedgeherd-coach", "octogee-ceckert-test-proj-moonlitruins-coach"];
+  const stale = ["octogee-fixture-test-coach", "octogee-fixture-test-proj-hedgeherd-coach", "octogee-fixture-test-proj-moonlitruins-coach"];
   const pairs = [[f.agentIds[0]!, "livefixture-coach"], [f.agentIds[1]!, "livefixture-proj-launch"],
-    [stale[0]!, "ceckert-test-coach"], [stale[1]!, "ceckert-test-proj-hedgeherd"], [stale[2]!, "ceckert-test-proj-moonlitruins"]];
+    [stale[0]!, "fixture-test-coach"], [stale[1]!, "fixture-test-proj-hedgeherd"], [stale[2]!, "fixture-test-proj-moonlitruins"]];
   const config = { agents: { ownership: "explicit", entries: Object.fromEntries([...f.agentIds, ...stale].map(id => [id, { workspace: id }])) },
-    channels: { mattermost: { enabled: true, defaultAccount: "ceckert-test-coach", streaming: { mode: "block" },
+    channels: { mattermost: { enabled: true, defaultAccount: "fixture-test-coach", streaming: { mode: "block" },
       accounts: Object.fromEntries(pairs.map(([, accountId]) => [accountId!, { enabled: true, botToken: { source: "file", provider: "octogee-mattermost", id: "/" + accountId }, baseUrl: "retained-url" }])) } },
     bindings: pairs.map(([agentId, accountId]) => ({ agentId, match: { channel: "mattermost", accountId } })) };
   const configPath = path.join(f.root, "openclaw.json"); await fs.writeFile(configPath, JSON.stringify(config), { mode: 0o600 });
@@ -281,7 +281,7 @@ it("disables stale user and project Mattermost accounts while preserving authori
     const before = f.config.channels.mattermost.accounts[accountId!]!;
     expect(after.channels.mattermost.accounts[accountId!]).toEqual(f.agentIds.includes(agentId!) ? before : { ...before, enabled: false });
   }
-  expect(after.channels.mattermost.defaultAccount).toBe("ceckert-test-coach");
+  expect(after.channels.mattermost.defaultAccount).toBe("fixture-test-coach");
   expect(after.channels.mattermost.streaming).toEqual(f.config.channels.mattermost.streaming);
   expect(after.bindings).toEqual(f.config.bindings.slice(0, 2));
   expect(f.metadata.get("agent_2")!.version).toBe(31);
@@ -335,7 +335,7 @@ it("preserves an enabled shared default only when explicitly owned by the retain
   expect(after.channels.mattermost.accounts.default).toEqual(mattermost.accounts.default);
   expect(after.channels.mattermost.defaultAccount).toBe("default");
   expect(after.bindings).toContainEqual(f.config.bindings.at(-1));
-  expect(after.channels.mattermost.accounts["ceckert-test-coach"].enabled).toBe(false);
+  expect(after.channels.mattermost.accounts["fixture-test-coach"].enabled).toBe(false);
 });
 
 it("does not reactivate accounts belonging to retained but unconfigured project history", async () => {
@@ -380,7 +380,7 @@ it("accepts actual Shared account defaults, duplicate peer routes, and the reser
   await repairSourceDoctorAgentStores(f.agentIds, f.input);
   const after = JSON.parse(await fs.readFile(f.configPath, "utf8"));
   expect(after.channels.mattermost.accounts["livefixture-coach"]).toEqual(mattermost.accounts["livefixture-coach"]);
-  for (const id of ["ceckert-test-coach", "ceckert-test-proj-hedgeherd", "ceckert-test-proj-moonlitruins"]) expect(after.channels.mattermost.accounts[id]).toEqual({ ...mattermost.accounts[id], enabled: false });
+  for (const id of ["fixture-test-coach", "fixture-test-proj-hedgeherd", "fixture-test-proj-moonlitruins"]) expect(after.channels.mattermost.accounts[id]).toEqual({ ...mattermost.accounts[id], enabled: false });
   expect(after.bindings).toEqual(f.config.bindings.filter(binding => [f.agentIds[0], service.agentId].includes(binding.agentId)));
   expect(after.channels.mattermost.defaultAccount).toBeUndefined();
 });

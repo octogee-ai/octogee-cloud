@@ -117,7 +117,7 @@ describe("system_config restore", () => {
     const env = withUserClaim({
       GATEWAY_CLASS: "isolated",
       GATEWAY_ID: "walter",
-    }, "ceckert");
+    }, "fixture");
 
     await expect(reconcileSystemConfigSchema(openclawDir, env)).resolves.toBe(false);
     expect(fs.existsSync(path.join(repoDir, ".octogee.json"))).toBe(false);
@@ -130,13 +130,13 @@ describe("system_config restore", () => {
             workspace: "/home/node/.openclaw/workspace/ops",
             identity: { name: "Mac" },
           },
-          { id: "octogee-ceckert-coach" },
+          { id: "octogee-fixture-coach" },
         ],
       },
       channels: {
         mattermost: {
           accounts: {
-            "ceckert-coach": { botToken: "user-pat" },
+            "fixture-coach": { botToken: "user-pat" },
           },
         },
       },
@@ -144,18 +144,18 @@ describe("system_config restore", () => {
 
     await expect(reconcileSystemConfigSchema(openclawDir, env)).resolves.toBe(true);
     const migrated = JSON.parse(fs.readFileSync(configPath, "utf8"));
-    expect(migrated.agents.list).toEqual([{ id: "octogee-ceckert-coach", default: true }]);
-    expect(migrated.channels.mattermost.accounts["ceckert-coach"].botToken).toEqual({
+    expect(migrated.agents.list).toEqual([{ id: "octogee-fixture-coach", default: true }]);
+    expect(migrated.channels.mattermost.accounts["fixture-coach"].botToken).toEqual({
       source: "file",
       provider: "octogee-mattermost",
-      id: "/ceckert-coach",
+      id: "/fixture-coach",
     });
     expect(JSON.parse(fs.readFileSync(path.join(repoDir, ".octogee.json"), "utf8")))
       .toMatchObject({ schemaVersion: 5 });
     expect(JSON.parse(fs.readFileSync(
       path.join(openclawDir, "secrets", "mattermost-accounts.json"),
       "utf8",
-    ))).toEqual({ "ceckert-coach": "user-pat" });
+    ))).toEqual({ "fixture-coach": "user-pat" });
   });
 
   it("seeds a missing repo config from the safe template without resolving secrets", async () => {
@@ -748,15 +748,15 @@ describe("system_config restore", () => {
             agentDir: "/home/node/.openclaw/agents/octogee-ops-${GATEWAY_ID}/agent",
           },
           {
-            id: "octogee-ceckert-coach",
-            name: "BenderEcho (ceckert)",
-            workspace: "/home/node/.openclaw/customers/ceckert",
+            id: "octogee-fixture-coach",
+            name: "BenderEcho (fixture)",
+            workspace: "/home/node/.openclaw/customers/fixture",
           },
         ],
       },
       bindings: [
         { agentId: "octogee-ops-${GATEWAY_ID}", match: { channel: "mattermost" } },
-        { agentId: "octogee-ceckert-coach", match: { channel: "mattermost" } },
+        { agentId: "octogee-fixture-coach", match: { channel: "mattermost" } },
       ],
       channels: {
         mattermost: {
@@ -766,21 +766,21 @@ describe("system_config restore", () => {
               botToken: "${MM_BOT_TOKEN}",
               commands: { native: false },
             },
-            "ceckert-coach": { botToken: { source: "file", provider: "octogee-mattermost", id: "/ceckert-coach" } },
+            "fixture-coach": { botToken: { source: "file", provider: "octogee-mattermost", id: "/fixture-coach" } },
           },
         },
       },
     };
 
-    expect(removeLegacyMacConfig(config, withUserClaim({ GATEWAY_ID: "walter", }, "ceckert"))).toBe(true);
+    expect(removeLegacyMacConfig(config, withUserClaim({ GATEWAY_ID: "walter", }, "fixture"))).toBe(true);
     expect(config.agents.list).toEqual([
-      expect.objectContaining({ id: "octogee-ceckert-coach", default: true }),
+      expect.objectContaining({ id: "octogee-fixture-coach", default: true }),
     ]);
     expect(config.bindings).toEqual([
-      expect.objectContaining({ agentId: "octogee-ceckert-coach" }),
+      expect.objectContaining({ agentId: "octogee-fixture-coach" }),
     ]);
     expect(config.channels.mattermost.accounts).toEqual({
-      "ceckert-coach": expect.any(Object),
+      "fixture-coach": expect.any(Object),
     });
     expect(config.channels.mattermost).not.toHaveProperty("defaultAccount");
   });
@@ -794,12 +794,12 @@ describe("system_config restore", () => {
             identity: { name: "Mac" },
             workspace: "/home/node/.openclaw/workspace/ops",
           },
-          { id: "octogee-ceckert-coach" },
+          { id: "octogee-fixture-coach" },
         ],
       },
       bindings: [
         { agentId: "octogee-ops-walter", match: { channel: "mattermost" } },
-        { agentId: "octogee-ceckert-coach", match: { channel: "mattermost", accountId: "default" } },
+        { agentId: "octogee-fixture-coach", match: { channel: "mattermost", accountId: "default" } },
       ],
       channels: {
         mattermost: {
@@ -818,12 +818,12 @@ describe("system_config restore", () => {
 
     expect(removeLegacyMacConfig(config, withUserClaim({
       GATEWAY_ID: "walter",
-    }, "ceckert"))).toBe(true);
+    }, "fixture"))).toBe(true);
     expect(config.agents.list).toEqual([
-      expect.objectContaining({ id: "octogee-ceckert-coach", default: true }),
+      expect.objectContaining({ id: "octogee-fixture-coach", default: true }),
     ]);
     expect(config.bindings).toEqual([
-      expect.objectContaining({ agentId: "octogee-ceckert-coach" }),
+      expect.objectContaining({ agentId: "octogee-fixture-coach" }),
     ]);
     expect(config.channels.mattermost).toMatchObject({
       defaultAccount: "default",
@@ -869,42 +869,42 @@ describe("system_config restore", () => {
     const config = {
       agents: {
         entries: {
-          "octogee-ceckert-coach": { name: "BenderEcho (ceckert)" },
+          "octogee-fixture-coach": { name: "BenderEcho (fixture)" },
           "octogee-bob-coach": { name: "Bob" },
         },
       },
     };
 
-    expect(removeLegacyMacConfig(config, withUserClaim({ }, "ceckert"))).toBe(true);
-    expect(config.agents.entries["octogee-ceckert-coach"]).toMatchObject({ default: true });
+    expect(removeLegacyMacConfig(config, withUserClaim({ }, "fixture"))).toBe(true);
+    expect(config.agents.entries["octogee-fixture-coach"]).toMatchObject({ default: true });
     expect(config.agents.entries["octogee-bob-coach"]).not.toHaveProperty("default");
   });
 
   it("is a no-op on a keyed roster whose user agent is already the default", () => {
     const config = {
-      agents: { entries: { "octogee-ceckert-coach": { default: true } } },
+      agents: { entries: { "octogee-fixture-coach": { default: true } } },
     };
 
-    expect(removeLegacyMacConfig(config, withUserClaim({ }, "ceckert"))).toBe(false);
+    expect(removeLegacyMacConfig(config, withUserClaim({ }, "fixture"))).toBe(false);
   });
 
   it("does not add a legacy default selector under explicit ownership", () => {
     const config = {
       agents: {
         ownership: "explicit",
-        entries: { "octogee-ceckert-coach": { name: "BenderEcho (ceckert)" } },
+        entries: { "octogee-fixture-coach": { name: "BenderEcho (fixture)" } },
       },
     };
 
-    expect(removeLegacyMacConfig(config, withUserClaim({ }, "ceckert"))).toBe(false);
-    expect(config.agents.entries["octogee-ceckert-coach"]).not.toHaveProperty("default");
+    expect(removeLegacyMacConfig(config, withUserClaim({ }, "fixture"))).toBe(false);
+    expect(config.agents.entries["octogee-fixture-coach"]).not.toHaveProperty("default");
   });
 
   it("does not default a agent when no user slug is configured", () => {
-    const config = { agents: { entries: { "octogee-ceckert-coach": {} } } };
+    const config = { agents: { entries: { "octogee-fixture-coach": {} } } };
 
     expect(removeLegacyMacConfig(config, {})).toBe(false);
-    expect(config.agents.entries["octogee-ceckert-coach"]).not.toHaveProperty("default");
+    expect(config.agents.entries["octogee-fixture-coach"]).not.toHaveProperty("default");
   });
 
   it("preserves historical-looking Mattermost variants and never externalizes the placeholder", () => {
@@ -954,23 +954,23 @@ describe("system_config restore", () => {
             identity: { name: "Mac" },
             workspace: "/home/node/.openclaw/workspace/ops",
           },
-          "octogee-ceckert-coach": { model: "house" },
+          "octogee-fixture-coach": { model: "house" },
         },
       },
       bindings: [
         { agentId: "octogee-ops-walter", match: { channel: "mattermost" } },
-        { agentId: "octogee-ceckert-coach", match: { channel: "mattermost" } },
+        { agentId: "octogee-fixture-coach", match: { channel: "mattermost" } },
       ],
     };
 
     expect(removeLegacyMacConfig(config, withUserClaim({
       GATEWAY_ID: "walter",
-    }, "ceckert"))).toBe(true);
+    }, "fixture"))).toBe(true);
     expect(Object.keys((config.agents as { entries: object }).entries)).toEqual([
-      "octogee-ceckert-coach",
+      "octogee-fixture-coach",
     ]);
     expect(config.bindings).toEqual([
-      expect.objectContaining({ agentId: "octogee-ceckert-coach" }),
+      expect.objectContaining({ agentId: "octogee-fixture-coach" }),
     ]);
   });
 
@@ -979,7 +979,7 @@ describe("system_config restore", () => {
       agents: {
         entries: {
           "octogee-ops-${GATEWAY_ID}": { model: "house" },
-          "octogee-ceckert-coach": { model: "house" },
+          "octogee-fixture-coach": { model: "house" },
         },
       },
       bindings: [],
@@ -987,37 +987,37 @@ describe("system_config restore", () => {
 
     expect(removeLegacyMacConfig(config, { GATEWAY_ID: "walter" })).toBe(true);
     expect(Object.keys((config.agents as { entries: object }).entries)).toEqual([
-      "octogee-ceckert-coach",
+      "octogee-fixture-coach",
     ]);
   });
 
   it("leaves a keyed roster without a legacy Mac lane untouched", () => {
     const config: Record<string, unknown> = {
-      agents: { entries: { "octogee-ceckert-coach": { model: "house" } } },
-      bindings: [{ agentId: "octogee-ceckert-coach" }],
+      agents: { entries: { "octogee-fixture-coach": { model: "house" } } },
+      bindings: [{ agentId: "octogee-fixture-coach" }],
     };
 
     expect(removeLegacyMacConfig(config, { GATEWAY_ID: "walter" })).toBe(false);
     expect(Object.keys((config.agents as { entries: object }).entries)).toEqual([
-      "octogee-ceckert-coach",
+      "octogee-fixture-coach",
     ]);
   });
 
   it("one-time state cleanup deletes only exact Mac directories and memory files", () => {
-    const removedAgentDir = path.join(openclawDir, "agents", "octogee-ops-ceckert");
-    const keptAgentDir = path.join(openclawDir, "agents", "octogee-ceckert-coach");
+    const removedAgentDir = path.join(openclawDir, "agents", "octogee-ops-fixture");
+    const keptAgentDir = path.join(openclawDir, "agents", "octogee-fixture-coach");
     fs.mkdirSync(removedAgentDir, { recursive: true });
     fs.mkdirSync(keptAgentDir, { recursive: true });
     fs.mkdirSync(path.join(openclawDir, "memory"), { recursive: true });
-    fs.writeFileSync(path.join(openclawDir, "memory", "octogee-ops-ceckert.sqlite"), "legacy");
-    fs.writeFileSync(path.join(openclawDir, "memory", "octogee-ceckert-coach.sqlite"), "user");
+    fs.writeFileSync(path.join(openclawDir, "memory", "octogee-ops-fixture.sqlite"), "legacy");
+    fs.writeFileSync(path.join(openclawDir, "memory", "octogee-fixture-coach.sqlite"), "user");
 
-    removeLegacyMacState(openclawDir, withUserClaim({ GATEWAY_ID: "walter", }, "ceckert"));
+    removeLegacyMacState(openclawDir, withUserClaim({ GATEWAY_ID: "walter", }, "fixture"));
 
     expect(fs.existsSync(removedAgentDir)).toBe(false);
-    expect(fs.existsSync(path.join(openclawDir, "memory", "octogee-ops-ceckert.sqlite"))).toBe(false);
+    expect(fs.existsSync(path.join(openclawDir, "memory", "octogee-ops-fixture.sqlite"))).toBe(false);
     expect(fs.existsSync(keptAgentDir)).toBe(true);
-    expect(fs.existsSync(path.join(openclawDir, "memory", "octogee-ceckert-coach.sqlite"))).toBe(true);
+    expect(fs.existsSync(path.join(openclawDir, "memory", "octogee-fixture-coach.sqlite"))).toBe(true);
   });
 
   it("restores an existing repo config without reseeding", async () => {

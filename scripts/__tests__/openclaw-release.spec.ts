@@ -13,7 +13,7 @@ const pin = {
   mattermostObject: `openclaw-mattermost-${sha256("mattermost").slice(0, 8)}.tgz`,
   openclawSha256: sha256("openclaw"),
   mattermostSha256: sha256("mattermost"),
-  releaseRepository: "ceckert/openclaw",
+  releaseRepository: "fixture/openclaw",
   releaseTag: "octogee-99999999",
 };
 
@@ -22,11 +22,11 @@ describe("pinned OpenClaw release", () => {
     expect(releaseAssets(pin)).toEqual([
       {
         name: pin.openclawObject, sha256: pin.openclawSha256, staged: "openclaw-fork.tgz",
-        url: `https://github.com/ceckert/openclaw/releases/download/octogee-99999999/${pin.openclawObject}`,
+        url: `https://github.com/fixture/openclaw/releases/download/octogee-99999999/${pin.openclawObject}`,
       },
       {
         name: pin.mattermostObject, sha256: pin.mattermostSha256, staged: "openclaw-mattermost-fork.tgz",
-        url: `https://github.com/ceckert/openclaw/releases/download/octogee-99999999/${pin.mattermostObject}`,
+        url: `https://github.com/fixture/openclaw/releases/download/octogee-99999999/${pin.mattermostObject}`,
       },
     ]);
   });

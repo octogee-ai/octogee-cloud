@@ -22,9 +22,9 @@ import {
 
 describe("OpenClaw proxy identity contract", () => {
   it("limits ordinary Team members to the workspace agent and their own sessions", () => {
-    const roles = openClawOperatorRoles("ceckert-test");
+    const roles = openClawOperatorRoles("fixture-test");
     expect(roles.definitions.member).toEqual({
-      sessions: { others: "none" }, agents: ["octogee-ceckert-test-coach"],
+      sessions: { others: "none" }, agents: ["octogee-fixture-test-coach"],
       scopes: ["operator.read", "operator.write", "operator.questions"],
     });
     expect(openClawOperatorRoles().definitions.member.agents).toEqual([]);

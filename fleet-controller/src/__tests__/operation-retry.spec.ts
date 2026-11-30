@@ -315,7 +315,7 @@ describe("classifyOperationFailure", () => {
     expect(classifyOperationFailure("TypeError: fetch failed")).toBe("transient");
     expect(
       classifyOperationFailure(
-        "/push-rsync-state/shared-0: 500 agent store /home/node/.openclaw/agents/octogee-ceckert-coach/agent/openclaw-agent.sqlite could not be checkpointed for carry: database is locked",
+        "/push-rsync-state/shared-0: 500 agent store /home/node/.openclaw/agents/octogee-fixture-coach/agent/openclaw-agent.sqlite could not be checkpointed for carry: database is locked",
       ),
     ).toBe("transient");
     expect(classifyOperationFailure("response body terminated before completion")).toBe("transient");
@@ -402,7 +402,7 @@ describe("classifyOperationFailure", () => {
     ["source gateway with no ready pod while OpenClaw restarts", "expected exactly one ready pod for transport=shared-50fedc9f5f74; found 0"],
     ["gateway with no running pod", "expected exactly one running pod for transport=shared-0; found 0"],
     ["gateway mid-roll with two ready pods", "expected exactly one ready pod for transport=shared-0; found 2"],
-    ["Gateway VM whose OpenClaw has not initialized this boot's workspace identities", 'target gateway ceckert-s-7b9a4acb scheduler did not become ready within 120000ms: /scheduler/ceckert-s-7b9a4acb: 500 {"error":"scheduler migration failed","message":"OpenClaw workspace identities are not initialized for this boot"}'],
+    ["Gateway VM whose OpenClaw has not initialized this boot's workspace identities", 'target gateway fixture-s-7b9a4acb scheduler did not become ready within 120000ms: /scheduler/fixture-s-7b9a4acb: 500 {"error":"scheduler migration failed","message":"OpenClaw workspace identities are not initialized for this boot"}'],
   ])("classifies a pre-cutover %s as transient so placement re-arms it", (_name, error) => {
     expect(classifyOperationFailure(error)).toBe("transient");
   });
@@ -1093,10 +1093,10 @@ describe("buildOperationCompletionUpdate", () => {
     const rsyncReset = "push-rsync-state: 500 rsync code=12 errno=104 Connection reset";
     const preempted = `target computer octogee-pool-44847785 was preempted: ${rsyncReset}`;
     const activation = (attempts: number, userMigrationV2?: unknown) => ({
-      id: "builder-activate-b-ceckert-s-b1ffafcf-g1",
+      id: "builder-activate-b-fixture-s-b1ffafcf-g1",
       kind: "migrate-user",
       origin: "automatic",
-      input: { source: "builder-activation-lease", fromGatewayId: "shared-0", toGatewayId: "b-ceckert-s-b1ffafcf" },
+      input: { source: "builder-activation-lease", fromGatewayId: "shared-0", toGatewayId: "b-fixture-s-b1ffafcf" },
       attempts,
       attemptHistory: [],
       ...(userMigrationV2 ? { userMigrationV2: userMigrationV2 as never } : {}),

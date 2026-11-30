@@ -11,7 +11,7 @@ const AW = (): FlowState =>
 
 describe("userDefaultAgentId", () => {
   it("derives the agent agent id from a workspace slug", () => {
-    expect(userDefaultAgentId("ceckert")).toBe("octogee-ceckert-coach");
+    expect(userDefaultAgentId("fixture")).toBe("octogee-fixture-coach");
   });
 });
 

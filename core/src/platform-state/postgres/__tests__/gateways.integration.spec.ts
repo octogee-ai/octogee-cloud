@@ -19,7 +19,7 @@ import { createHarness, dsn, recordingListener, type PlatformStateHarness, type 
 const NOW = 1_762_500_000_000;
 const ARTIFACT = { imageRepository: "us-central1-docker.pkg.dev/octogee/octogee/octogee-gateway", imageTag: "753c212" };
 const WAIT = { timeout: 20_000, interval: 20 };
-const ALLOCATION = { kind: "disposable-builder", schemaVersion: 1, leaseId: "lease-1", generation: 3, claimedByUid: "uid-ceckert" } as const;
+const ALLOCATION = { kind: "disposable-builder", schemaVersion: 1, leaseId: "lease-1", generation: 3, claimedByUid: "uid-fixture" } as const;
 
 async function released(gatewayId: string): Promise<GitKeysReleasedProof> {
   const release = await releaseGitKeysBeforeRootDelete({ client: null, log: () => undefined }, gatewayId);
@@ -39,8 +39,8 @@ function mutableConfig(overrides: Partial<GatewayMutableConfig> = {}): GatewayMu
     serviceAccountName: null,
     serviceAccount: null,
     builderAccess: { controlUiEnabled: true },
-    ownerUid: "uid-ceckert",
-    builderSlug: "ceckert",
+    ownerUid: "uid-fixture",
+    builderSlug: "fixture",
     modelBrokerLimits: null,
     ...overrides,
   };
@@ -186,7 +186,7 @@ describe.skipIf(!dsn)("PostgreSQL gateway repositories", { timeout: 30_000 }, ()
           retirementVersion: 2,
           retirementClaim: null,
           runtimeRestartFence: restartFence("a"),
-          lastError: { slug: "ceckert", message: "boom", at: NOW },
+          lastError: { slug: "fixture", message: "boom", at: NOW },
           lastPreStopFlush: { podName: "pod-1", at: NOW },
           configBackfill: { sourceRelease: 1, sourcePayloadHash: "hash", at: NOW },
         },
@@ -218,12 +218,12 @@ describe.skipIf(!dsn)("PostgreSQL gateway repositories", { timeout: 30_000 }, ()
     it("writes lastError.at as server time, null as null, and a clear as an absent field", async () => {
       await roots().create(rootFor("walter"));
 
-      await roots().patch("walter", { lastError: { slug: "ceckert", message: "boom", at: { serverNow: true } } });
+      await roots().patch("walter", { lastError: { slug: "fixture", message: "boom", at: { serverNow: true } } });
       const stamped = (await roots().get("walter"))?.lastError;
-      expect(stamped).toEqual({ slug: "ceckert", message: "boom", at: expect.any(Number) });
+      expect(stamped).toEqual({ slug: "fixture", message: "boom", at: expect.any(Number) });
       expect(Math.abs((stamped?.at ?? 0) - Date.now())).toBeLessThan(60_000);
 
-      await roots().patch("walter", { lastError: null }, { lastErrorSlug: "ceckert" });
+      await roots().patch("walter", { lastError: null }, { lastErrorSlug: "fixture" });
       expect((await roots().get("walter"))?.lastError).toBeNull();
 
       await roots().patch("walter", { lastError: { clear: true } });
@@ -269,7 +269,7 @@ describe.skipIf(!dsn)("PostgreSQL gateway repositories", { timeout: 30_000 }, ()
         failure(roots().patch("walter", { updatedAt: NOW + 2 }, { retirementVersion: null })),
         failure(roots().patch("walter", { updatedAt: NOW + 2 }, { desiredStatus: ["running"] })),
         failure(roots().patch("walter", { updatedAt: NOW + 2 }, { allocationGeneration: 4 })),
-        failure(roots().patch("walter", { updatedAt: NOW + 2 }, { lastErrorSlug: "ceckert" })),
+        failure(roots().patch("walter", { updatedAt: NOW + 2 }, { lastErrorSlug: "fixture" })),
       ]);
       expect(mismatches.map((error) => (error as FenceMismatchError).fence)).toEqual([
         "revision",
@@ -282,7 +282,7 @@ describe.skipIf(!dsn)("PostgreSQL gateway repositories", { timeout: 30_000 }, ()
       ]);
       for (const error of mismatches) expect(error).toBeInstanceOf(FenceMismatchError);
       expect(mismatches[3]).toMatchObject({ expected: null, actual: 2 });
-      expect(mismatches[6]).toMatchObject({ expected: "ceckert", actual: null });
+      expect(mismatches[6]).toMatchObject({ expected: "fixture", actual: null });
       expect((await roots().get("walter"))?.updatedAt).toBe(NOW + 1);
     });
 
@@ -353,10 +353,10 @@ describe.skipIf(!dsn)("PostgreSQL gateway repositories", { timeout: 30_000 }, ()
     });
 
     it("deletes a fenced root and cascades its releases and assignments, leaving its VM runtime bundle", async () => {
-      await users("uid-ceckert");
+      await users("uid-fixture");
       await mint("walter");
       await roots().patch("walter", { retirementVersion: 4 });
-      await assignments().put(assignment("walter", "uid-ceckert"));
+      await assignments().put(assignment("walter", "uid-fixture"));
       await harness.store.gateways.vmRuntime.put("walter", vmBundle("walter"));
 
       expect(await failure(roots().delete("walter", await released("walter"), { retirementVersion: 3 }))).toBeInstanceOf(FenceMismatchError);
@@ -521,26 +521,26 @@ describe.skipIf(!dsn)("PostgreSQL gateway repositories", { timeout: 30_000 }, ()
 
   describe("assignments", () => {
     beforeEach(async () => {
-      await users("uid-a", "uid-b", "uid-ceckert");
+      await users("uid-a", "uid-b", "uid-fixture");
       await roots().create(rootFor("walter"));
       await roots().create(rootFor("flexo"));
     });
 
     it("puts the full assignment that parseAssignmentDoc reads back unchanged", async () => {
-      const doc = assignment("walter", "uid-ceckert", {
+      const doc = assignment("walter", "uid-fixture", {
         state: "quiescing",
         epoch: 4,
         updatedByOperationId: "op-surge",
-        handoffProgress: [{ phase: "copy", status: "running", at: NOW, migrationId: "mig-1", slug: "uid-ceckert", source: "shared-0" }],
+        handoffProgress: [{ phase: "copy", status: "running", at: NOW, migrationId: "mig-1", slug: "uid-fixture", source: "shared-0" }],
         sharedSurgeForwardRecovery: { operationId: "op-surge", targetPodUid: "pod-t", receivingPodUid: "pod-r" },
       });
       await assignments().put(doc);
 
-      const stored = await assignments().get("walter", "uid-ceckert");
+      const stored = await assignments().get("walter", "uid-fixture");
       const { revision, ...record } = stored!;
       expect(record).toEqual(doc);
       expect(revision).toMatch(/^\d+$/);
-      expect(parseAssignmentDoc("uid-ceckert", record)).toEqual(doc);
+      expect(parseAssignmentDoc("uid-fixture", record)).toEqual(doc);
       expect(await assignments().get("walter", "uid-none")).toBeNull();
     });
 
@@ -586,27 +586,27 @@ describe.skipIf(!dsn)("PostgreSQL gateway repositories", { timeout: 30_000 }, ()
     });
 
     it("finds an assignment by slug within one gateway and refuses a second assignment with that slug", async () => {
-      await assignments().put(assignment("walter", "uid-a", { slug: "ceckert" }));
-      expect((await assignments().findBySlug("walter", "ceckert"))?.uid).toBe("uid-a");
-      expect(await assignments().findBySlug("flexo", "ceckert")).toBeNull();
+      await assignments().put(assignment("walter", "uid-a", { slug: "fixture" }));
+      expect((await assignments().findBySlug("walter", "fixture"))?.uid).toBe("uid-a");
+      expect(await assignments().findBySlug("flexo", "fixture")).toBeNull();
 
-      expect(await failure(assignments().put(assignment("walter", "uid-b", { slug: "ceckert" })))).toMatchObject({
+      expect(await failure(assignments().put(assignment("walter", "uid-b", { slug: "fixture" })))).toMatchObject({
         constructor: DuplicateRecordError,
         aggregate: "gateway-assignment",
         lookup: "gateway_id, slug",
-        value: "walter, ceckert",
+        value: "walter, fixture",
       });
-      await assignments().put(assignment("flexo", "uid-b", { slug: "ceckert" }));
+      await assignments().put(assignment("flexo", "uid-b", { slug: "fixture" }));
     });
 
     it("reads assignments across gateways by uid, by slug, and all of them, also inside a transaction", async () => {
-      await assignments().put(assignment("walter", "uid-a", { slug: "ceckert" }));
-      await assignments().put(assignment("flexo", "uid-a", { slug: "ceckert", state: "quiescing" }));
+      await assignments().put(assignment("walter", "uid-a", { slug: "fixture" }));
+      await assignments().put(assignment("flexo", "uid-a", { slug: "fixture", state: "quiescing" }));
       await assignments().put(assignment("flexo", "uid-b"));
       const keys = (records: readonly GatewayAssignment[]) => records.map((record) => `${record.gatewayId}/${record.uid}`);
 
       expect(keys(await assignments().listForUid("uid-a"))).toEqual(["flexo/uid-a", "walter/uid-a"]);
-      expect(keys(await assignments().listForSlug("ceckert"))).toEqual(["flexo/uid-a", "walter/uid-a"]);
+      expect(keys(await assignments().listForSlug("fixture"))).toEqual(["flexo/uid-a", "walter/uid-a"]);
       expect(keys(await assignments().listAll())).toEqual(["flexo/uid-a", "flexo/uid-b", "walter/uid-a"]);
       expect(
         keys(await harness.store.transaction({ label: "group read", readOnly: true }, (tx) => tx.gateways.assignments.listForUid("uid-a"))),
@@ -617,7 +617,7 @@ describe.skipIf(!dsn)("PostgreSQL gateway repositories", { timeout: 30_000 }, ()
       expect(await assignments().isEmpty("walter")).toBe(true);
       await assignments().put(assignment("walter", "uid-b"));
       await assignments().put(assignment("walter", "uid-a"));
-      await assignments().put(assignment("flexo", "uid-ceckert"));
+      await assignments().put(assignment("flexo", "uid-fixture"));
 
       expect(await assignments().isEmpty("walter")).toBe(false);
       expect((await assignments().list("walter")).map((record) => record.uid)).toEqual(["uid-a", "uid-b"]);

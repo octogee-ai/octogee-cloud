@@ -246,7 +246,7 @@ describe("tenant enforcement middleware", () => {
 
 function disposableClaim(uid: string, extra: Record<string, unknown> = {}) {
   return {
-    gatewayId: "ceckert-s-072b95aa",
+    gatewayId: "fixture-s-072b95aa",
     createdAt: 1,
     createdBy: "glm-controller",
     updatedAt: 1,
@@ -263,7 +263,7 @@ function disposableClaim(uid: string, extra: Record<string, unknown> = {}) {
     gatewayClass: "isolated",
     desiredStatus: "running",
     ownerUid: uid,
-    builderSlug: "ceckert",
+    builderSlug: "fixture",
     allocation: {
       kind: "disposable-builder",
       schemaVersion: 1,
@@ -277,16 +277,16 @@ function disposableClaim(uid: string, extra: Record<string, unknown> = {}) {
 
 const CLAIMING_GATEWAY = {
   kind: "gateway",
-  gatewayId: "ceckert-s-072b95aa",
-  ownerUid: "uid-ceckert",
+  gatewayId: "fixture-s-072b95aa",
+  ownerUid: "uid-fixture",
 } as const;
 
 // The user mirror still names the shared slot until activation completes, so a
 // booting disposable isolated cannot bootstrap unless its own claim counts.
 const STILL_ON_SHARED = {
-  "uid-ceckert": {
-    username: "ceckert",
-    provisioning: { openclaw: { slug: "ceckert", gatewayId: "shared-0" } },
+  "uid-fixture": {
+    username: "fixture",
+    provisioning: { openclaw: { slug: "fixture", gatewayId: "shared-0" } },
   },
 };
 
@@ -294,10 +294,10 @@ const STILL_ON_SHARED = {
     const res = await request(app({
       boundTenant: CLAIMING_GATEWAY,
       users: STILL_ON_SHARED,
-      gateways: { "ceckert-s-072b95aa": disposableClaim("uid-ceckert") },
+      gateways: { "fixture-s-072b95aa": disposableClaim("uid-fixture") },
     }))
       .post("/internal/fleet/system-config-status")
-      .send({ uid: "uid-ceckert" });
+      .send({ uid: "uid-fixture" });
 
     expect(res.status).toBe(200);
   });
@@ -311,7 +311,7 @@ const STILL_ON_SHARED = {
           provisioning: { openclaw: { slug: "other", gatewayId: "shared-0" } },
         },
       },
-      gateways: { "ceckert-s-072b95aa": disposableClaim("uid-ceckert") },
+      gateways: { "fixture-s-072b95aa": disposableClaim("uid-fixture") },
     }))
       .post("/internal/fleet/system-config-status")
       .send({ uid: "uid-other" });
@@ -324,11 +324,11 @@ const STILL_ON_SHARED = {
       boundTenant: CLAIMING_GATEWAY,
       users: STILL_ON_SHARED,
       gateways: {
-        "ceckert-s-072b95aa": disposableClaim("uid-ceckert", { desiredStatus: "retired" }),
+        "fixture-s-072b95aa": disposableClaim("uid-fixture", { desiredStatus: "retired" }),
       },
     }))
       .post("/internal/fleet/system-config-status")
-      .send({ uid: "uid-ceckert" });
+      .send({ uid: "uid-fixture" });
 
     expect(res.status).toBe(403);
   });

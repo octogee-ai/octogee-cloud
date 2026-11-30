@@ -19,7 +19,7 @@ function mmError(status: number, text: string): Error & { status: number } {
   return error;
 }
 const TAKEN = mmError(400, '{"id":"store.sql_channel.save_channel.exists.app_error","message":"A channel with that name already exists on the same team."}');
-const NAME = "ceckert-proj-octogee-general";
+const NAME = "fixture-proj-octogee-general";
 
 beforeEach(() => mockMmApi.mockReset());
 

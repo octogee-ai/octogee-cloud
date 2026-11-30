@@ -36,7 +36,7 @@ function harness() {
     sharedGatewayRetired: vi.fn(async () => true), runtimeAbsent: vi.fn(async () => true), ownerHomeAbsent: vi.fn(async () => true),
     eraseVm: vi.fn(async (_uid: string) => undefined),
     readSharedSource: vi.fn(async (_gatewayId: string) => ({ gatewayId: "shared-old", podUid: "pod-original", startedAt: 1,
-      status: "ready", customers: ["ceckert-test"], migratingIn: [] })),
+      status: "ready", customers: ["fixture-test"], migratingIn: [] })),
     unmountSharedUser: vi.fn(async () => undefined),
     eraseStores: vi.fn(async (_cleanup, custody: AgentStoreErasureCustody) => {
       await custody.assertWritersStopped([target]);
@@ -208,7 +208,7 @@ describe("due user PostgreSQL erasure authority", () => {
       expect(h.deps.unmountSharedUser).not.toHaveBeenCalled();
     });
 
-  it.each([{ podUid: "recreated-pod" }, { startedAt: 2 }, { status: "booting" }, { customers: ["alice", "ceckert-test"] }])(
+  it.each([{ podUid: "recreated-pod" }, { startedAt: 2 }, { status: "booting" }, { customers: ["alice", "fixture-test"] }])(
     "does not publish completion after the Shared source changes: %j", async change => {
       const h = liveSharedGateway(); const source = await h.deps.readSharedSource("shared-old");
       h.deps.readSharedSource.mockResolvedValueOnce(source).mockResolvedValueOnce({ ...source, ...change });

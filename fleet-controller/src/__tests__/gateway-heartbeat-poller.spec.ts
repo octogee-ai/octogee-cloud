@@ -149,9 +149,9 @@ function makeDeps(
     listGatewayIds: vi.fn(async () => ["walter"]),
     fetchFleetState: vi.fn(async () => ({
       status: "ready",
-      users: ["ceckert", "ghost"],
+      users: ["fixture", "ghost"],
     })),
-    readAssignedSlugs: vi.fn(async () => ["ceckert"]),
+    readAssignedSlugs: vi.fn(async () => ["fixture"]),
     writeHeartbeat: vi.fn(async () => {}),
     listActiveMigrations: vi.fn(async () => []),
     log: vi.fn(),
@@ -165,7 +165,7 @@ describe("pollGatewayHeartbeatsOnce", () => {
     await pollGatewayHeartbeatsOnce(deps);
     expect(deps.writeHeartbeat).toHaveBeenCalledWith("walter", {
       status: "ready",
-      mountedCustomers: ["ceckert"],
+      mountedCustomers: ["fixture"],
       openclawProcess: null,
     });
   });
@@ -205,14 +205,14 @@ describe("pollGatewayHeartbeatsOnce", () => {
     const deps = makeDeps({
       fetchFleetState: vi.fn(async () => ({
         status: "ready",
-        users: ["ceckert"],
+        users: ["fixture"],
         startedAt: 1700000,
       })),
     });
     await pollGatewayHeartbeatsOnce(deps);
     expect(deps.writeHeartbeat).toHaveBeenCalledWith("walter", {
       status: "ready",
-      mountedCustomers: ["ceckert"],
+      mountedCustomers: ["fixture"],
       openclawProcess: null,
       startedAt: 1700000,
     });
@@ -222,14 +222,14 @@ describe("pollGatewayHeartbeatsOnce", () => {
     const deps = makeDeps({
       fetchFleetState: vi.fn(async () => ({
         status: "ready",
-        users: ["ceckert"],
+        users: ["fixture"],
         version: "93073bd",
       })),
     });
     await pollGatewayHeartbeatsOnce(deps);
     expect(deps.writeHeartbeat).toHaveBeenCalledWith("walter", {
       status: "ready",
-      mountedCustomers: ["ceckert"],
+      mountedCustomers: ["fixture"],
       openclawProcess: null,
       version: "93073bd",
     });
@@ -239,14 +239,14 @@ describe("pollGatewayHeartbeatsOnce", () => {
     const deps = makeDeps({
       fetchFleetState: vi.fn(async () => ({
         status: "ready",
-        users: ["ceckert"],
+        users: ["fixture"],
         openclawVersion: "2026.7.1",
       })),
     });
     await pollGatewayHeartbeatsOnce(deps);
     expect(deps.writeHeartbeat).toHaveBeenCalledWith("walter", {
       status: "ready",
-      mountedCustomers: ["ceckert"],
+      mountedCustomers: ["fixture"],
       openclawProcess: null,
       openclawVersion: "2026.7.1",
     });
@@ -295,11 +295,11 @@ describe("pollGatewayHeartbeatsOnce", () => {
 
 describe("departedFromAssigned", () => {
   it("returns locally-present users that are no longer assigned, sorted", () => {
-    expect(departedFromAssigned(["ghost", "ceckert"], ["ceckert"])).toEqual(["ghost"]);
+    expect(departedFromAssigned(["ghost", "fixture"], ["fixture"])).toEqual(["ghost"]);
   });
 
   it("is empty when everything present is still assigned", () => {
-    expect(departedFromAssigned(["ceckert"], ["ceckert", "other"])).toEqual([]);
+    expect(departedFromAssigned(["fixture"], ["fixture", "other"])).toEqual([]);
   });
 });
 
@@ -320,7 +320,7 @@ describe("pollGatewayHeartbeatsOnce — controller-driven local eviction", () =>
   });
 
   it("never evicts a user that is still assigned, no matter how many ticks", async () => {
-    const deps = evictDeps({ readAssignedSlugs: vi.fn(async () => ["ceckert", "ghost"]) });
+    const deps = evictDeps({ readAssignedSlugs: vi.fn(async () => ["fixture", "ghost"]) });
     const streaks: EvictionStreaks = new Map();
     await pollGatewayHeartbeatsOnce(deps, streaks);
     await pollGatewayHeartbeatsOnce(deps, streaks);
@@ -329,13 +329,13 @@ describe("pollGatewayHeartbeatsOnce — controller-driven local eviction", () =>
   });
 
   it("resets the streak when a departed user is re-assigned before the threshold", async () => {
-    let assigned = ["ceckert"];
+    let assigned = ["fixture"];
     const deps = evictDeps({ readAssignedSlugs: vi.fn(async () => assigned) });
     const streaks: EvictionStreaks = new Map();
     await pollGatewayHeartbeatsOnce(deps, streaks); // ghost departed, streak 1
-    assigned = ["ceckert", "ghost"]; // re-assigned
+    assigned = ["fixture", "ghost"]; // re-assigned
     await pollGatewayHeartbeatsOnce(deps, streaks); // ghost assigned → streak reset
-    assigned = ["ceckert"]; // departs again
+    assigned = ["fixture"]; // departs again
     await pollGatewayHeartbeatsOnce(deps, streaks); // streak back to 1, not 2 → no evict
     expect(deps.evictSlug).not.toHaveBeenCalled();
   });
@@ -347,7 +347,7 @@ describe("pollGatewayHeartbeatsOnce — controller-driven local eviction", () =>
       evictAfterStreak: 1,
       fetchFleetState: vi.fn(async () => ({
         status: "ready",
-        users: ["ceckert", "ghost"],
+        users: ["fixture", "ghost"],
         migratingIn: ["ghost"],
       })),
     });
@@ -359,7 +359,7 @@ describe("pollGatewayHeartbeatsOnce — controller-driven local eviction", () =>
     // ...and it's still correctly absent from mountedCustomers (unassigned pre-cutover).
     expect(deps.writeHeartbeat).toHaveBeenLastCalledWith(
       "walter",
-      expect.objectContaining({ mountedCustomers: ["ceckert"] }),
+      expect.objectContaining({ mountedCustomers: ["fixture"] }),
     );
   });
 
