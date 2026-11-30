@@ -293,6 +293,31 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     expect(await keyCondition("u1", "gateway-a", KEY_A)).toMatchObject({ status: "True", reason: "Converged" });
   });
 
+  it("recognises an adoption the git host finished before an interrupted attempt recorded it, and does not move the key again", async () => {
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
+    await untilSettled(harness);
+    const register = harness.git.registerKey.bind(harness.git);
+    const registers = vi.spyOn(harness.git, "registerKey").mockImplementation(async (...args) => {
+      const result = await register(...args);
+      if (registers.mock.calls.length === 1) {
+        await harness.service.db.pool.query(
+          `UPDATE ${harness.service.db.table("provisioning_work")} SET lease_token = 'interrupted', lease_expires_at = now() - interval '1 second' WHERE uid = 'u1'`);
+      }
+      return result;
+    });
+
+    const put = await harness.request("PUT", "/v1/users/u1/git-keys/gateway-b%2Fpod-b", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
+    await untilSettled(harness);
+
+    expect(registers).toHaveBeenCalledTimes(1);
+    expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_A, holder: "gateway-b/pod-b" }]);
+    expect(registered(await readKey("u1", "gateway-b/pod-b"), put.body.putSequence)).toBe(true);
+    expect((await readKey("u1", "gateway-a/pod-a")).status.conditions).toContainEqual(expect.objectContaining({ type: "Registered", status: "False", reason: "GitKeyHeldElsewhere" }));
+    const events = (await harness.request("GET", "/v1/users/u1/provisioning/events")).body.items;
+    expect(events.map((event: { result: string }) => event.result)).toContain("lease-lost");
+  });
+
   it("adds a different public key beside an unmanaged one and leaves that one alone", async () => {
     await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
     harness.git.owners.add("lin");
