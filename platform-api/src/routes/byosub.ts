@@ -284,11 +284,13 @@ function slugFromManagedAgentId(agentId: string): string | null {
 }
 
 function triggerUnifiedByosSync(args: {
+  uid: string;
   gatewayId: string;
   slug: string;
   provider: ModelCredentialOAuthProviderId;
 }): void {
   triggerGatewayModelCredentialSync({
+    ownerUid: args.uid,
     gatewayId: args.gatewayId,
     userData: {
       byotActive: true,
@@ -303,6 +305,7 @@ function triggerUnifiedByosSync(args: {
 function triggerUnifiedByosOffSync(req: Request, resolved: { gatewayId: string; slug: string }): void {
   const user = (req.user ?? {}) as Record<string, unknown>;
   triggerGatewayModelCredentialSync({
+    ownerUid: req.uid,
     gatewayId: resolved.gatewayId,
     userData: {
       byotActive: false,
@@ -323,7 +326,7 @@ function triggerUnifiedByosSyncForFlow(
     logger.warn(`BYOS sync trigger skipped for malformed agentId=${flow.agentId}`);
     return;
   }
-  triggerUnifiedByosSync({ gatewayId: flow.gatewayId, slug, provider });
+  triggerUnifiedByosSync({ uid: flow.uid, gatewayId: flow.gatewayId, slug, provider });
 }
 
 interface SubscriptionLinkWrite {
@@ -517,6 +520,7 @@ async function applyRemainingByosubSignal(
     byosubSecretName(uid, remainingProvider.provider),
   );
   triggerUnifiedByosSync({
+    uid,
     gatewayId: resolved.gatewayId,
     slug: resolved.slug,
     provider: remainingProvider.entry.id,
@@ -658,7 +662,7 @@ async function revokeStoredSubscription(req: Request, uid: string, entry: ModelC
   }
   await retargetSubscriptionModels(uid, entry.id, remainingProvider?.entry.id ?? null);
   if (syncSubscription && resolved) {
-    if (remainingProvider) triggerUnifiedByosSync({ ...resolved, provider: remainingProvider.entry.id });
+    if (remainingProvider) triggerUnifiedByosSync({ uid, ...resolved, provider: remainingProvider.entry.id });
     else triggerUnifiedByosOffSync(req, resolved);
   }
 }
@@ -751,6 +755,7 @@ router.post(
           gatewayId: resolved.gatewayId,
         });
         triggerUnifiedByosSync({
+          uid,
           gatewayId: resolved.gatewayId,
           slug: resolved.slug,
           provider: entry.id,

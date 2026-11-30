@@ -899,12 +899,12 @@ function mountUserLifecycleAndModelRoutes(router: Router, deps: PlatformStateApi
     const userData = await buildByotSyncUserData(store, uid, user, body);
     if (body.wait === true) {
       const postSync = deps.postByotSync ?? defaultPostByotSync;
-      await postSync({ gatewayId: assignedGatewayId, userData });
+      await postSync({ ownerUid: uid, gatewayId: assignedGatewayId, userData });
       res.json({ triggered: true, synced: true, uid, gatewayId: assignedGatewayId });
       return;
     }
     const triggerSync = deps.triggerByotSync ?? defaultTriggerByotSync;
-    triggerSync({ gatewayId: assignedGatewayId, userData });
+    triggerSync({ ownerUid: uid, gatewayId: assignedGatewayId, userData });
     res.status(202).json({ triggered: true, uid, gatewayId: assignedGatewayId });
   }));
 }

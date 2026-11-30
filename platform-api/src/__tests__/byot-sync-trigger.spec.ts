@@ -11,6 +11,7 @@ import {
 } from "@octogee/shared/types/user-entitlements";
 
 const internalFetchSpy = vi.fn();
+const productModelAccess = await import("../lib/product-model-access.js");
 
 vi.mock("@octogee/core/internal-fetch", () => ({
   internalFetch: (url: string, init: RequestInit, opts: Record<string, unknown>) =>
@@ -132,8 +133,8 @@ describe("model credential sync trigger", () => {
         primary: "platform-openai/gpt-6.1-terra",
         fallbacks: ["platform-openrouter/z-ai/glm-5.2"],
       },
-      resolvedPolicy: staticUserEntitlements.policy(userData.planInputs),
       ...userData,
+      resolvedPolicy: staticUserEntitlements.policy(userData.planInputs),
     };
     expect(internalFetchSpy).toHaveBeenCalledWith(
       "http://gateway-edge-walter.octogee-test.svc.cluster.local:3001/api/g/walter/internal/model-credential-sync",
@@ -277,6 +278,30 @@ describe("model credential sync trigger", () => {
     expect(policySpy).toHaveBeenCalledWith({ tier: "starter" });
     const body = JSON.parse(internalFetchSpy.mock.calls[0][1].body as string);
     expect(body.resolvedPolicy).toEqual(customPolicy);
+  });
+
+  it("signs a hosted credential change with the current owner's product policy", async () => {
+    const resolvedPolicy: UserPolicy = { modelAccess: "house_only", spendWeekUsd: 1, spendWindowUsd: 0.25, toolAccess: false, houseFallback: true };
+    const runtime = { resolvedPolicy, contextTemplateKey: "free", contextFilePolicy: { templateKey: "free", removedFiles: [] } };
+    const readRuntimePolicies = vi.fn(async () => new Map([["owner", runtime]]));
+    vi.spyOn(productModelAccess, "productModelAccessFromEnvironment").mockReturnValue({ readRuntimePolicies, readModelAccess: vi.fn() });
+    internalFetchSpy.mockResolvedValue(new Response("{}", { status: 200 }));
+    await postGatewayModelCredentialSync({
+      ownerUid: "owner", gatewayId: "walter", userData: { ...userData, resolvedPolicy: staticUserEntitlements.policy({}) },
+      env: { BYOT_SYNC_INTERNAL_SIGNING_SECRET: signingKey },
+    });
+    expect(readRuntimePolicies).toHaveBeenCalledWith(["owner"]);
+    expect(JSON.parse(internalFetchSpy.mock.calls[0][1].body).resolvedPolicy).toEqual(resolvedPolicy);
+  });
+
+  it("withholds a hosted credential change when its owner policy is absent", async () => {
+    vi.spyOn(productModelAccess, "productModelAccessFromEnvironment").mockReturnValue({
+      readRuntimePolicies: async () => new Map(), readModelAccess: vi.fn(),
+    });
+    await expect(postGatewayModelCredentialSync({
+      ownerUid: "owner", gatewayId: "walter", userData, env: { BYOT_SYNC_INTERNAL_SIGNING_SECRET: signingKey },
+    })).rejects.toThrow("owner policy");
+    expect(internalFetchSpy).not.toHaveBeenCalled();
   });
 
   it.each([
