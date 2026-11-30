@@ -126,7 +126,13 @@ error from the git host and any failed release (a deleted key's included),
 fails the attempt as before, so it is retried or parked.
 
 The service writes a key to the git host only in an attempt that follows a put,
-one that starts while `putSequence` is above `observedPutSequence`. A reconcile
+one that starts while `putSequence` is above `observedPutSequence`. A put
+expires when nothing has put the row again for an hour without it being
+observed, such as one that failed before its user's work parked. An expired put
+is observed without writing the key, as a reconcile without a put is, and a
+warning names its uid and holder, so a much later retry cannot replace a key
+the pod registered since. A live gateway whose key is not registered puts it
+again on every resync, every 10 minutes, so its put does not expire. A reconcile
 without a new put only reads the host and reports. When the host does not hold
 the row's key under its title, it records `Registered=False` with reason
 `GitKeyNotOnHost`, or `GitKeyReplacedOnHost` when a different key is there,
@@ -255,9 +261,6 @@ COMMIT;
   disappears from wherever it was held, because the user's key list does not
   show another account's keys or unmanaged titles. Such a row is not counted by
   the `ProvisioningGitKeyNotOnHost` alert; its gateway's next put registers it.
-- An unobserved put has no expiry: a put that failed before its user's work
-  parked is registered by the first attempt or key pass that runs for it later,
-  however long after.
 - The conformance suite runs the implementation with in-process fake host
   adapters, so it cannot yet assert host resource counts, account adoption, host
   fault injection, the absence of overlapping host calls for one user, or
