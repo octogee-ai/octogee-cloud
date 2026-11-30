@@ -1170,6 +1170,7 @@ function vmPauses(deps: VmLifecycleDeps, creations: ReturnType<typeof vmCreation
     const execute = async () => {
       const parked = await parkVmInstance(deps, gatewayId, description, vm, { reason: "operator", ...(stopFor ? { stopFor } : {}) });
       await recordVmObservation(deps, gatewayId, { vm: parked }, "pause", description.instanceId);
+      await deps.reconcileRoutes();
     };
     const owner = parkedVmOwner(data, description) ?? ownerUid;
     if (owner && creations.isDeleting(owner)) throw new Error(`the VM of ${owner} is being deleted`);

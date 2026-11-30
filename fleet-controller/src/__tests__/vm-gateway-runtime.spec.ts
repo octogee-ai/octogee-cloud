@@ -1101,6 +1101,24 @@ describe("createVmGatewayRuntime creating a fresh VM", () => {
 describe("suspend parking", () => {
   const suspendedElsewhere = { ...suspended, gatewayId: "b-old" };
 
+  it("parks a VM and withdraws its route without rendering or replacing the installed bundle", async () => {
+    let current = running;
+    const h = harness({
+      "glmGateways/b-x": { ...initialRuntimeDoc("b-x"), runtime: "gce-vm", vm: { ...recorded } },
+    }, {
+      describe: vi.fn(async () => current),
+      suspend: vi.fn(async () => { current = suspended; }),
+    });
+
+    await expect(h.runtime.pauseVm("b-x", "UidA")).rejects.toMatchObject({ name: "VmPausePendingError" });
+    await vi.waitFor(() => expect(h.creationSettled).toHaveBeenCalledWith("b-x"));
+
+    expect(h.docs["glmGateways/b-x"].vm).toMatchObject({ status: "SUSPENDED" });
+    expect(h.routesPublished()).toEqual([{}]);
+    expect(h.helmCalls).toEqual([]);
+    expect(h.docs["glmGateways/b-x"].vmInstance).toBeUndefined();
+  });
+
   it("defers a converging VM pause while other gateways progress, then publishes the verified result", async () => {
     let current = running;
     let finish: () => void = () => {};
