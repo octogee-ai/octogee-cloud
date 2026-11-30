@@ -641,9 +641,13 @@ function mountProjectFileRoutes(router: Router, deps: PlatformStateApiDeps): voi
       return;
     }
     const org = workspaceGiteaOrg(workspaceSlug);
-    const { repo } = resolveProjectReadRepo(project, projectSlug);
+    const resolvedRepo = resolveProjectReadRepo(project, projectSlug);
+    if (resolvedRepo.externalUnsupported) {
+      res.status(409).json({ error: "external_repo_not_supported" });
+      return;
+    }
     const fetchArchive = deps.giteaFetchArchive ?? defaultFetchGiteaArchive;
-    const archive = await fetchArchive({ org, repo, ref, format: formatRaw });
+    const archive = await fetchArchive({ org, repo: resolvedRepo.repo, ref, format: formatRaw });
     if (!archive) {
       res.status(404).json({ error: ERR_NOT_FOUND });
       return;

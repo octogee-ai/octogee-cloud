@@ -3567,6 +3567,12 @@ export async function readMigrationUserSnapshot(
   if (userRecord === null) return null;
   const slug = userRecord.slug;
   if (!slug) return null;
+  if (account === undefined) {
+    logger.warn("readMigrationUserSnapshot: user account document missing; falling back to empty account metadata", {
+      uid,
+      slug,
+    });
+  }
   const data = account ?? {};
   const [workspaceProjects, defaultAgentSecret, agentData, credentialProjection, targetGateway, projectAgents] = await Promise.all([
     store.workspaces.projects.list(slug),

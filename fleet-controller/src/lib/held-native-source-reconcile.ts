@@ -8,6 +8,9 @@ import { snapshotConfigFingerprint } from "@octogee/core/user-snapshot-mapping";
 import type { HeldNativeSourceBinding } from "@octogee/shared/types/fleet-controller";
 import type { UserDocuments } from "../user-documents.js";
 import type { GatewayVmClient } from "./compute-vm.js";
+import { createLogger, debugFromEnv } from "./logger.js";
+
+const logger = createLogger({ debug: debugFromEnv() });
 
 type Scope = Pick<HeldNativeSourceBinding, "operationId" | "uid" | "slug" | "requestId" | "targetGatewayId" | "sourceEpoch" | "schedulerMigrationId"> & { sourceGatewayId: string };
 type Backing = Pick<HeldNativeSourceBinding, "vmId" | "bootId" | "bootDiskId" | "homeDiskId">;
@@ -28,6 +31,13 @@ export function createHeldNativeSourceReconciler(deps: SourceDeps) {
     ]);
     if (!owner || !root || owner.gateway?.gatewayId !== scope.sourceGatewayId || owner.slug !== scope.slug) {
       throw new Error("Held source lost owner custody");
+    }
+    if (account === undefined) {
+      logger.warn("held-native-source-reconcile: user account document missing; falling back to empty account metadata", {
+        uid: scope.uid,
+        slug: scope.slug,
+        sourceGatewayId: scope.sourceGatewayId,
+      });
     }
     const failures: unknown[] = [];
     const options = { platformConfig: store.config.platform, onError: (err: unknown) => failures.push(err) };

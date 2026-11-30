@@ -1476,6 +1476,13 @@ describe("/internal/platform extended API", () => {
       format: "tar.gz",
     });
 
+    const ghNotReadyArchive = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/ghnotready/archive?ref=main&format=tar.gz",
+    });
+    expect(ghNotReadyArchive.status).toBe(409);
+    expect(ghNotReadyArchive.body).toEqual({ error: "external_repo_not_supported" });
+
     const ghNotReadyCommits = await dispatch(app, {
       method: "GET",
       path: "/internal/platform/workspaces/alice/projects/ghnotready/commits",
