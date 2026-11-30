@@ -13,6 +13,7 @@ import {
 import type { authorizeChannel } from "@octogee/core/channels/channel-session-authorization";
 import type { scheduleUserSelfDeletion } from "@octogee/core/admin-fleet-router";
 import type { getFreshAccessTokenFromStore } from "@octogee/core/connectors/connector-tokens";
+import type { githubListRepos } from "@octogee/core/git-host/github";
 import type { giteaApi } from "@octogee/core/git-host/gitea-client";
 import type { createProjectForActor } from "../../../lib/project-create-service.js";
 import type {
@@ -51,6 +52,7 @@ export interface PlatformStateApiDeps {
   readonly scheduleUserSelfDeletion?: typeof scheduleUserSelfDeletion;
   readonly suspendAuthUser?: (uid: string) => Promise<void>;
   readonly revokeConnectorGrantsForUser?: (uid: string) => Promise<void>;
+  readonly listGithubReposForOwner?: (uid: string, builderSlug: string) => Promise<Awaited<ReturnType<typeof githubListRepos>> | null>;
   readonly getFreshAccessToken?: typeof getFreshAccessTokenFromStore;
   readonly triggerByotSync?: typeof triggerGatewayModelCredentialSync;
   readonly postByotSync?: typeof postGatewayModelCredentialSync;

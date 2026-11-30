@@ -48,6 +48,24 @@ function appWith(deps: PlatformStateApiDeps, boundTenant: BoundTenant = PRODUCT_
 }
 
 describe("/internal/platform extended API", () => {
+  it("lists a registered account's GitHub repositories through the product actor only", async () => {
+    const store = createDocumentFixtureStore({
+      "users/u-alice": { username: "alice", provisioning: { openclaw: { slug: "alice" } } },
+      "users/u-bob": { username: "bob", provisioning: { openclaw: { slug: "bob" } } },
+    });
+    const result = { repos: [{ owner: "alice", repo: "private" }], truncated: false };
+    const listGithubReposForOwner = vi.fn().mockResolvedValueOnce(result).mockResolvedValueOnce(null);
+    const deps = { store, listGithubReposForOwner };
+    const req = { method: "GET", path: "/internal/platform/users/u-alice/github-repos" } as const;
+    expect((await dispatch(appWith(deps, { kind: "gateway", gatewayId: "gw-other", ownerUid: "other" }), req)).status).toBe(403);
+    expect(listGithubReposForOwner).not.toHaveBeenCalled();
+    const app = appWith(deps);
+    expect(await dispatch(app, req)).toMatchObject({ status: 200, body: result });
+    expect(await dispatch(app, { ...req, path: "/internal/platform/users/u-bob/github-repos?workspaceSlug=alice" }))
+      .toMatchObject({ status: 422, body: { error: "github_not_connected" } });
+    expect(listGithubReposForOwner.mock.calls).toEqual([["u-alice", "alice"], ["u-bob", "bob"]]);
+  });
+
   it("requires the product service and current owner before considering a queued GitHub export", async () => {
     const store = createDocumentFixtureStore({});
     await store.workspaces.projects.put({

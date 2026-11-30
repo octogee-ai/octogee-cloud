@@ -1,7 +1,10 @@
 import { randomUUID } from "node:crypto";
 import type { Router } from "express";
 import { getConnector } from "@octogee/core/connectors";
-import { getFreshAccessTokenFromStore as defaultGetFreshAccessToken } from "@octogee/core/connectors/connector-tokens";
+import { ConnectorTokenReadError, getFreshAccessTokenFromStore as defaultGetFreshAccessToken, readConnectorAccessToken } from "@octogee/core/connectors/connector-tokens";
+import { githubListRepos } from "@octogee/core/git-host/github";
+import { isValidUsername } from "@octogee/shared/types/identity";
+import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
 import type {
   ConnectFlowKind,
   ConnectFlowOutcome,
@@ -17,6 +20,7 @@ import {
   isNullableNumber,
   isNullableString,
   isPlainObject,
+  isSafeUid,
   param,
   parseNullableTimeInput,
   type PlatformStateApiDeps,
@@ -253,7 +257,42 @@ function mountConnectFlowRoutes(router: Router, store: PlatformStateRepositories
   }));
 }
 
+async function listGithubReposForOwner(uid: string, builderSlug: string) {
+  const token = await readConnectorAccessToken(uid, "github", { kind: "owner-runtime", builderSlug });
+  return token ? githubListRepos(token) : null;
+}
+
+function mountGithubRepositoryRead(router: Router, deps: PlatformStateApiDeps): void {
+  router.get("/users/:uid/github-repos", asyncRoute(async (req, res) => {
+    const uid = param(req, "uid");
+    if (!isSafeUid(uid)) {
+      res.status(400).json({ error: "invalid_uid" });
+      return;
+    }
+    const user = await deps.store.users.records.get(uid);
+    if (!user || !isValidUsername(user.slug) || !accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle })) {
+      res.status(404).json({ error: ERR_NOT_FOUND });
+      return;
+    }
+    try {
+      const result = await (deps.listGithubReposForOwner ?? listGithubReposForOwner)(uid, user.slug);
+      if (!result) {
+        res.status(422).json({ error: "github_not_connected" });
+        return;
+      }
+      res.set("Cache-Control", "private, no-store").json(result);
+    } catch (error) {
+      if (error instanceof ConnectorTokenReadError && error.errorCode === "reauth_required") {
+        res.status(422).json({ error: "github_reauth_required" });
+        return;
+      }
+      throw error;
+    }
+  }));
+}
+
 export function mountPlatformConnectorRoutes(router: Router, deps: PlatformStateApiDeps): void {
   mountConnectorRoutes(router, deps);
+  mountGithubRepositoryRead(router, deps);
   mountConnectFlowRoutes(router, deps.store, deps.now ?? Date.now);
 }
