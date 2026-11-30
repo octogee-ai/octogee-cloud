@@ -967,6 +967,32 @@ describe("POST /users/:uid/placement-migrations", () => {
     expect((await enqueue(enqueueBody({ sharedDrain: { pairedTargetGatewayId: null } })).expect(200)).body.outcome).toBe("created");
   });
 
+  it("creates one new drain move after a restore moved the serving source to a new epoch, and keeps the failed one terminal", async () => {
+    const restored = continuousPlacementMigrationOperationId({
+      uid: UID, builderSlug: SLUG, fromGatewayId: SOURCE, toGatewayId: TARGET, sourceAssignmentEpoch: 4,
+    });
+    seed({
+      ...pool(),
+      [`gateways/${SOURCE}`]: sharedRoot(SOURCE, { desiredStatus: "draining" }),
+      [`gateways/${SOURCE}/assignments/${UID}`]: assignment(SOURCE, UID, { epoch: 4, updatedAt: 2_500, updatedByOperationId: PLACEMENT }),
+      [`glmOperations/${PLACEMENT}`]: {
+        kind: "migrate-user", status: "failed", origin: "automatic", createdBy: "glm-controller-placement-policy",
+        createdAt: 1, startedAt: 1_000, completedAt: 2_000, rolledBack: false, steps: [], gatewayId: TARGET, inputUid: UID,
+        error: "flush-source answered 500; ended by restore-serving",
+        input: { uid: UID, userSlug: SLUG, source: "continuous-placement-policy", fromGatewayId: SOURCE, toGatewayId: TARGET },
+      },
+    });
+    const drain = { sharedDrain: { pairedTargetGatewayId: null } };
+
+    expect((await enqueue(enqueueBody(drain)).expect(409)).body).toMatchObject({ reasonCode: "migration-terminal" });
+    expect((await enqueue(enqueueBody({ ...drain, operationId: restored })).expect(200)).body).toEqual({ operationId: restored, outcome: "created" });
+    expect((await enqueue(enqueueBody({ ...drain, operationId: restored })).expect(200)).body).toEqual({ operationId: restored, outcome: "already-enqueued" });
+
+    expect(records.get(`glmOperations/${PLACEMENT}`)).toMatchObject({ status: "failed" });
+    expect([...records.entries()].filter(([path, row]) => path.startsWith("glmOperations/") && !path.includes("/audit-") &&
+      row.kind === "migrate-user" && row.status === "pending").map(([path]) => path)).toEqual([`glmOperations/${restored}`]);
+  });
+
   it("is refused with placement-owner by default", async () => {
     const rows = pool();
     delete rows["config/orchestrator"];

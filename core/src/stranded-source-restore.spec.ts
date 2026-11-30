@@ -125,7 +125,7 @@ describe("a source left closed by a move whose rollback could not resume its ing
     expect(records.get(OPERATION)).toEqual(stranded().get(OPERATION));
     expect(restored).toEqual({
       uid: UID, slug: SLUG, gatewayId: SOURCE, operationId: OP, targetGatewayId: TARGET, state: "serving",
-      schedulesRestored: "none", sourceDraining: false, sourceIngress: "resumed", endedPendingMove: false,
+      schedulesRestored: "none", sourceDraining: false, newMoveEpoch: null, sourceIngress: "resumed", endedPendingMove: false,
     });
   });
 
@@ -422,7 +422,7 @@ describe("the schedules the failed move took off the source", () => {
     );
     expect(strandedSourceRestoreOutcome(restored)).toEqual({
       outcome: "partial",
-      partialOutcome: { summary: `${SLUG} serves again on ${SOURCE}; its schedules may be disabled there`, details: { schedulesRestored: "unknown", sourceDraining: false } },
+      partialOutcome: { summary: `${SLUG} serves again on ${SOURCE}; its schedules may be disabled there`, details: { schedulesRestored: "unknown", sourceDraining: false, newMoveEpoch: null } },
     });
   });
 
@@ -452,7 +452,7 @@ describe("the schedules the failed move took off the source", () => {
     );
     expect(strandedSourceRestoreOutcome(restored)).toEqual({
       outcome: "partial",
-      partialOutcome: { summary: `${SLUG} serves again on ${SOURCE}; its schedules were not restored`, details: { schedulesRestored: false, sourceDraining: false } },
+      partialOutcome: { summary: `${SLUG} serves again on ${SOURCE}; its schedules were not restored`, details: { schedulesRestored: false, sourceDraining: false, newMoveEpoch: null } },
     });
   });
 
@@ -656,8 +656,92 @@ describe("the calls the repair makes to the source gateway", () => {
   });
 });
 
-describe("a source restored on a gateway that is draining", () => {
-  it("serves the user, reports the drain and warns that an operator must move the user", async () => {
+describe("a source restored on a shared gateway that is draining", () => {
+  const STORES = `users/${UID}/agentStores`;
+  const bound = { gatewayId: SOURCE, assignmentEpoch: 3, observedAt: 1_200 };
+
+  function drainingShared(): Records {
+    const records = stranded();
+    patch(records, ROOT, { desiredStatus: "draining", gatewayClass: "shared" });
+    patch(records, USER, {
+      workspaceCheckpoint: { ...bound, commits: { workspace: "abc" } },
+      scheduleCheckpoint: { ...bound, snapshot: { agentIds: [`octogee-${SLUG}-coach`], jobs: [] } },
+    });
+    records.set(`${STORES}/octogee-${SLUG}-coach`, {
+      agentId: `octogee-${SLUG}-coach`, storeId: "11111111-1111-4111-8111-111111111111", schema: "ada_coach",
+      gatewayId: SOURCE, assignmentEpoch: 3, recordedAt: 1_100,
+    });
+    records.set(`${STORES}/octogee-${SLUG}-moved`, {
+      agentId: `octogee-${SLUG}-moved`, storeId: "33333333-3333-4333-8333-333333333333", schema: "ada_moved",
+      gatewayId: SOURCE, generation: 7, assignmentEpoch: 3, recordedAt: 1_150,
+    });
+    records.set(`${STORES}/octogee-${SLUG}-old`, {
+      agentId: `octogee-${SLUG}-old`, storeId: "22222222-2222-4222-8222-222222222222", schema: "ada_old",
+      gatewayId: SOURCE, assignmentEpoch: 2, recordedAt: 900,
+    });
+    return records;
+  }
+
+  it("serves the user at a new assignment epoch so a new move off the gateway gets a new operation", async () => {
+    const records = drainingShared();
+    const h = harness(records);
+
+    const restored = await h.restore();
+
+    expect(restored).toMatchObject({ state: "serving", sourceDraining: true, newMoveEpoch: 4 });
+    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving", epoch: 4, updatedByOperationId: OP });
+    expect(strandedSourceRestoreOutcome(restored)).toEqual({
+      outcome: "partial",
+      partialOutcome: {
+        summary: `${SLUG} serves again on ${SOURCE}; the gateway is draining, and a new move off it can be enqueued at assignment epoch 4`,
+        details: { schedulesRestored: "none", sourceDraining: true, newMoveEpoch: 4 },
+      },
+    });
+    expect(h.log).toHaveBeenCalledWith(
+      `[stranded-source] ⚠ uid=${UID} slug=${SLUG} serves again on ${SOURCE}, which is draining; operation ${OP} stays failed, ` +
+      `and the assignment advances to epoch 4 so placement can enqueue a new move off ${SOURCE}`,
+    );
+  });
+
+  it("carries the checkpoints and agent stores bound to the old epoch to the new one, and leaves older ones alone", async () => {
+    const records = drainingShared();
+
+    await harness(records).restore();
+
+    expect(records.get(USER)).toMatchObject({
+      workspaceCheckpoint: { gatewayId: SOURCE, assignmentEpoch: 4, observedAt: 1_200, commits: { workspace: "abc" } },
+      scheduleCheckpoint: { gatewayId: SOURCE, assignmentEpoch: 4, observedAt: 1_200 },
+    });
+    expect(records.get(`${STORES}/octogee-${SLUG}-coach`)).toMatchObject({ gatewayId: SOURCE, assignmentEpoch: 4, recordedAt: 1_100 });
+    expect(records.get(`${STORES}/octogee-${SLUG}-moved`)).toMatchObject({ gatewayId: SOURCE, generation: 7, assignmentEpoch: 4 });
+    expect(records.get(`${STORES}/octogee-${SLUG}-old`)).toMatchObject({ gatewayId: SOURCE, assignmentEpoch: 2 });
+  });
+
+  it("carries a provisioning activation lease bound to the old epoch so the new move's cutover still matches it", async () => {
+    const records = drainingShared();
+    const lease = { leaseId: "lease-1", generation: 2, status: "provisioning", sourceGatewayId: SOURCE, sourceAssignmentEpoch: 3,
+      sizingKey: "xs", sizingTier: "xs", requestedAt: 1_000 };
+    patchOpenclaw(records, { activationLease: lease });
+
+    await harness(records).restore();
+
+    expect(openclaw(records)).toMatchObject({ activationLease: { ...lease, sourceAssignmentEpoch: 4 } });
+  });
+
+  it("keeps the epoch when the gateway is running", async () => {
+    const records = drainingShared();
+    patch(records, ROOT, { desiredStatus: "running" });
+
+    const restored = await harness(records).restore();
+
+    expect(restored).toMatchObject({ sourceDraining: false, newMoveEpoch: null });
+    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving", epoch: 3 });
+    expect(records.get(`${STORES}/octogee-${SLUG}-coach`)).toMatchObject({ assignmentEpoch: 3 });
+  });
+});
+
+describe("a source restored on a gateway that is draining but not shared", () => {
+  it("keeps the epoch, reports the drain and warns that an operator must move the user", async () => {
     const records = stranded();
     patch(records, ROOT, { desiredStatus: "draining" });
     const h = harness(records);
@@ -669,13 +753,13 @@ describe("a source restored on a gateway that is draining", () => {
       outcome: "partial",
       partialOutcome: {
         summary: `${SLUG} serves again on ${SOURCE}; the gateway is draining and the user needs an operator move`,
-        details: { schedulesRestored: "none", sourceDraining: true },
+        details: { schedulesRestored: "none", sourceDraining: true, newMoveEpoch: null },
       },
     });
-    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving" });
+    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving", epoch: 3 });
     expect(h.log).toHaveBeenCalledWith(
       `[stranded-source] ⚠ uid=${UID} slug=${SLUG} serves again on ${SOURCE}, which is draining; ` +
-      `operation ${OP} stays failed and is not re-armed, so the user needs an operator move off ${SOURCE}`,
+      `operation ${OP} stays failed, so the user needs an operator move off ${SOURCE}`,
     );
   });
 
@@ -832,7 +916,7 @@ describe("a move between shared gateways that failed at its final copy after the
     expect(openclaw(records).migration).toBeUndefined();
     expect(restored).toEqual({
       uid: UID, slug: SLUG, gatewayId: SOURCE, operationId: OP, targetGatewayId: TARGET, state: "serving",
-      schedulesRestored: "none", sourceDraining: false, sourceIngress: "remounts-from-durable-state", endedPendingMove: true,
+      schedulesRestored: "none", sourceDraining: false, newMoveEpoch: null, sourceIngress: "remounts-from-durable-state", endedPendingMove: true,
     });
   });
 

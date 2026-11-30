@@ -23,6 +23,7 @@ export interface StrandedSourceRestored {
     state: "serving";
     schedulesRestored: SchedulesRestored;
     sourceDraining: boolean;
+    newMoveEpoch: number | null;
     sourceIngress: SourceIngress;
     endedPendingMove: boolean;
 }
@@ -72,7 +73,7 @@ export declare class StrandedSourceResumeFailed extends StrandedSourceGatewayCal
 }
 export declare function readStrandedSource(store: PlatformStateStore, uid: string, now: number): Promise<StrandedSource>;
 export declare function restoreStrandedSourceServing(deps: StrandedSourceRestoreDeps, expected: StrandedSource): Promise<StrandedSourceRestored>;
-export declare function strandedSourceRestoreOutcome(restored: Pick<StrandedSourceRestored, "slug" | "gatewayId" | "schedulesRestored" | "sourceDraining">): NormalFleetMutationResult;
+export declare function strandedSourceRestoreOutcome(restored: Pick<StrandedSourceRestored, "slug" | "gatewayId" | "schedulesRestored" | "sourceDraining" | "newMoveEpoch">): NormalFleetMutationResult;
 export interface StrandedSourceGatewayDeps {
     store: PlatformStateStore;
     clientFor: (gatewayId: string) => Promise<MigrationClient>;
