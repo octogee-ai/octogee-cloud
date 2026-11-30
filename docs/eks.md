@@ -38,11 +38,12 @@ or from it never start, and moves of other users off the same shared gateway
 wait behind them. Run `gateway restart` again to resolve it. The second run
 does not start a new restart. It checks the pod the first run targeted. If that
 pod is gone or runs a new boot, the lock clears. If the pod still runs the boot
-it had before, and the journal shows the first run has ended, the second run
-sends the same restart to that pod again and clears the lock once the pod
-comes back under a new boot. While the first run may still be in progress, the
-lock stays and the command says so; a run counts as ended once its journal
-entry has finished or it started more than five minutes ago.
+it had before, and the first run sent its restart more than five minutes ago,
+the second run sends the same restart to that pod again and clears the lock
+once the pod comes back under a new boot. A restart that was sent less than
+five minutes ago may still be running, so the lock stays and the command says
+so. A run that cannot send its restart within a minute of recording the send
+does not send it at all.
 
 Expect rough edges, and please report them.
 
