@@ -2,9 +2,10 @@ import { randomUUID } from "node:crypto";
 import { giteaApi } from "@octogee/core/git-host/gitea-client";
 import { giteaUsername, workspaceGiteaOrg } from "@octogee/core/gitea-naming";
 import { platformStateStore } from "@octogee/core/identity/platform-state-store";
-import { AlreadyExistsError, type PlatformStateRepositories, type ProjectMembershipGrant, type WorkspaceProject, type WorkspaceRecord } from "@octogee/core/platform-state";
+import { AlreadyExistsError, type PlatformStateRepositories, type PlatformStateStore, type ProjectMembershipGrant, type ProjectMembershipTeam, type WorkspaceProject, type WorkspaceRecord } from "@octogee/core/platform-state";
 import { projectGeneralChannelName } from "@octogee/shared/types/identity";
 import { mmApi } from "./mattermost.js";
+import { retiredChannelName } from "./mattermost-channel-name.js";
 import { syncProjectMemberCount } from "./project-platform-state.js";
 import {
   managedProjectChannel,
@@ -68,6 +69,21 @@ async function channelBound(target: GrantTarget, signal: AbortSignal, activeOnly
   return channel.id === target.channelId && channel.team_id === target.teamId &&
     channel.name === projectGeneralChannelName(target.workspaceSlug, target.projectSlug) &&
     channel.type === "P" && (!activeOnly || channel.delete_at === 0);
+}
+
+function teamMemberPath(target: Pick<GrantTarget, "teamId" | "chatUserId">): string {
+  return `/teams/${encodeURIComponent(target.teamId)}/members/${encodeURIComponent(target.chatUserId)}`;
+}
+
+async function readTeamMember(target: Pick<GrantTarget, "teamId" | "chatUserId">, signal: AbortSignal) {
+  const response = await ifNotFound(mmRequest(teamMemberPath(target), signal), null);
+  if (response === null) return null;
+  const member = asRecord(response);
+  if (member.team_id !== target.teamId || member.user_id !== target.chatUserId ||
+      typeof member.delete_at !== "number" || typeof member.roles !== "string") {
+    throw new Error("Mattermost returned an invalid team membership");
+  }
+  return member.delete_at === 0 ? { roles: member.roles } : null;
 }
 
 async function activeChatAccount(actor: Actor, signal: AbortSignal): Promise<boolean> {
@@ -136,20 +152,28 @@ async function prepareGrant(ctx: ProjectCtx, actor: Actor, selfJoin: boolean) {
     return await platformStateStore.transaction({ label: "project.membership.prepare" }, async (tx) => {
       const target = await membershipTarget(tx, ctx, actor, selfJoin);
       if (typeof target === "string") return target;
-      const { projectMembershipGrants: grants, projectMembers } = tx.workspaces;
+      const { projectMembershipGrants: grants, projectMembershipTeams: teams, projectMembers } = tx.workspaces;
       const member = await projectMembers.get(...args);
-      const existing = await grants.get(...args, "update");
+      const existing = await grants.get(...args);
       if (existing) return sameTarget(existing, target) ? { id: existing.id } : "changed";
       if (member) return "already-member";
       const signal = AbortSignal.timeout(15_000);
       if (!await activeChatAccount(actor, signal)) return "chat-unavailable";
       if (!await channelBound(target, signal, true)) return "not-ready";
-      const [repoId, chat, git] = await Promise.all([
+      const teamKey = [target.teamId, target.chatUserId] as const;
+      const team = await teams.get(...teamKey);
+      const [repoId, chat, git, teamMember] = await Promise.all([
         boundRepoId(target, signal),
         ifNotFound(mmRequest(chatMemberPath(target), signal), null),
         collaboratorExists(target, signal),
+        team ? null : readTeamMember(target, signal),
       ]);
       if (!repoId) return "not-ready";
+      if (team) {
+        if (!await teams.get(...teamKey, "update")) return "changed";
+      } else {
+        await teams.create({ teamId: target.teamId, chatUserId: target.chatUserId, manageTeam: teamMember === null });
+      }
       const grant = {
         ...target,
         repoId,
@@ -158,10 +182,12 @@ async function prepareGrant(ctx: ProjectCtx, actor: Actor, selfJoin: boolean) {
         manageGit: !git,
       };
       await grants.create(grant);
+      await tx.workspaces.projects.patch(ctx.wid, ctx.pid, { updatedAt: { serverNow: true } });
       return { id: grant.id };
     });
   } catch (error) {
-    if (!(error instanceof AlreadyExistsError) || error.record.aggregate !== "project-membership-grant") throw error;
+    if (!(error instanceof AlreadyExistsError) ||
+        !["project-membership-grant", "project-membership-team"].includes(error.record.aggregate)) throw error;
     return "changed";
   }
 }
@@ -174,12 +200,10 @@ async function acceptAlreadyMember(request: Promise<unknown>): Promise<void> {
   }
 }
 
-async function ensureChatAccess(grant: ProjectMembershipGrant, signal: AbortSignal): Promise<void> {
-  const teamId = encodeURIComponent(grant.teamId);
-  const userId = encodeURIComponent(grant.chatUserId);
-  const member = await ifNotFound(mmRequest(`/teams/${teamId}/members/${userId}`, signal), null);
-  if (member === null) {
-    await acceptAlreadyMember(mmRequest(`/teams/${teamId}/members`, signal, "POST", {
+async function ensureChatAccess(grant: ProjectMembershipGrant, team: ProjectMembershipTeam, signal: AbortSignal): Promise<void> {
+  if (!await readTeamMember(grant, signal)) {
+    if (!team.manageTeam) throw new Error("Independent Mattermost team membership changed");
+    await acceptAlreadyMember(mmRequest(`/teams/${encodeURIComponent(grant.teamId)}/members`, signal, "POST", {
       team_id: grant.teamId,
       user_id: grant.chatUserId,
     }));
@@ -198,18 +222,19 @@ export async function addProjectAccess(ctx: ProjectCtx, actor: Actor, selfJoin =
     return prepared;
   }
   const result = await platformStateStore.transaction({ label: "project.membership.apply", maxAttempts: 1 }, async (tx) => {
-    const { projectMembershipGrants, projects, projectMembers } = tx.workspaces;
+    const { projectMembershipGrants, projectMembershipTeams, projects, projectMembers } = tx.workspaces;
     const args = [ctx.wid, ctx.pid, actor.uid] as const;
     const target = await membershipTarget(tx, ctx, actor, selfJoin);
     if (typeof target === "string") return target;
     const member = await projectMembers.get(...args);
+    const team = await projectMembershipTeams.get(target.teamId, target.chatUserId, "update");
     const grant = await projectMembershipGrants.get(...args, "update");
-    if (grant?.id !== prepared.id) return "changed";
-    if (!sameTarget(grant, target)) return "changed";
+    if (!team || grant?.id !== prepared.id || !sameTarget(grant, target)) return "changed";
     const signal = AbortSignal.timeout(15_000);
     if (!await activeChatAccount(actor, signal)) return "chat-unavailable";
     if (!await channelBound(grant, signal, true) || await boundRepoId(grant, signal) !== grant.repoId) return "not-ready";
-    await ensureChatAccess(grant, signal);
+    await projects.patch(ctx.wid, ctx.pid, { updatedAt: { serverNow: true } });
+    await ensureChatAccess(grant, team, signal);
     if (!await collaboratorExists(grant, signal)) {
       if (!grant.manageGit) throw new Error("Independent Gitea grant changed");
       await gitRequest(grant, collaboratorPath(grant), signal, "PUT", { permission: "read" });
@@ -218,7 +243,6 @@ export async function addProjectAccess(ctx: ProjectCtx, actor: Actor, selfJoin =
     await projectMembers.put({
       workspaceSlug: ctx.wid, projectSlug: ctx.pid, uid: actor.uid, role: "member", joinedAt: { serverNow: true },
     });
-    await projects.patch(ctx.wid, ctx.pid, { updatedAt: { serverNow: true } });
     return "added";
   });
   if (result === "added" || result === "already-member") await syncProjectMemberCount(ctx.wid, ctx.pid);
@@ -242,35 +266,120 @@ async function revokeManagedGit(grant: ProjectMembershipGrant, signal: AbortSign
   }
 }
 
-async function revokeManagedChat(grant: ProjectMembershipGrant, signal: AbortSignal): Promise<void> {
-  if (!grant.manageChat) return;
-  if (await channelBound(grant, signal, false)) {
-    await ifNotFound(mmRequest(chatMemberPath(grant), signal, "DELETE"), null);
-    return;
-  }
-  const channel = await ifNotFound(mmRequest(channelPath(grant), signal), null);
-  if (channel !== null) throw new Error("Project Mattermost binding changed before removal");
+function isRetiredProjectChannel(channel: Record<string, unknown>, grant: ProjectMembershipGrant): boolean {
+  if (channel.id !== grant.channelId || channel.team_id !== grant.teamId || channel.type !== "P" ||
+      typeof channel.delete_at !== "number" || channel.delete_at <= 0 || typeof channel.name !== "string") return false;
+  const suffix = /-x([0-9a-z]+)$/u.exec(channel.name);
+  const retiredAt = suffix ? Number.parseInt(suffix[1], 36) * 1000 : NaN;
+  return Number.isSafeInteger(retiredAt) &&
+    channel.name === retiredChannelName(projectGeneralChannelName(grant.workspaceSlug, grant.projectSlug), retiredAt);
 }
 
-export async function removeManagedProjectAccess(ctx: ProjectCtx, uid: string): Promise<"removed" | "not-member" | "untracked"> {
+async function revokeManagedChat(grant: ProjectMembershipGrant, signal: AbortSignal, projectDeleting: boolean): Promise<void> {
+  if (!grant.manageChat) return;
+  if (!await channelBound(grant, signal, false)) {
+    const channel = await ifNotFound(mmRequest(channelPath(grant), signal), null);
+    if (channel === null) return;
+    if (!projectDeleting || !isRetiredProjectChannel(asRecord(channel), grant)) {
+      throw new Error("Project Mattermost binding changed before removal");
+    }
+  }
+  await ifNotFound(mmRequest(chatMemberPath(grant), signal, "DELETE"), null);
+}
+
+async function hasIndependentPlatformTeamAccess(state: PlatformStateRepositories, grant: ProjectMembershipGrant): Promise<boolean> {
+  const { members, projectMembers, records } = state.workspaces;
+  const workspaceMembers = await members.listForUid(grant.uid);
+  const projects = await projectMembers.listForUid(grant.uid);
+  const workspaces = new Set([
+    ...workspaceMembers.filter((member) => member.canonicalState === null || member.canonicalState === "active")
+      .map((member) => member.workspaceSlug),
+    ...projects.filter((member) =>
+      member.workspaceSlug !== grant.workspaceSlug || member.projectSlug !== grant.projectSlug,
+    ).map((member) => member.workspaceSlug),
+  ]);
+  for (const slug of workspaces) {
+    if (managedWorkspaceTeam(await records.get(slug)) === grant.teamId) return true;
+  }
+  return false;
+}
+
+function isIndependentTeamChannel(value: unknown, grant: ProjectMembershipGrant): boolean {
+  const channel = asRecord(value);
+  if (typeof channel.id !== "string" || typeof channel.team_id !== "string" ||
+      typeof channel.delete_at !== "number" || typeof channel.type !== "string") {
+    throw new Error("Mattermost returned an invalid team channel");
+  }
+  if (channel.team_id !== grant.teamId || channel.type !== "P") return false;
+  if (grant.manageChat && channel.id === grant.channelId) {
+    throw new Error("Mattermost still reports the revoked project channel membership");
+  }
+  if (typeof channel.creator_id !== "string" || !channel.creator_id) {
+    throw new Error("Mattermost did not identify the private channel's creator");
+  }
+  return channel.creator_id !== grant.chatUserId;
+}
+
+async function revokeManagedTeam(grant: ProjectMembershipGrant, signal: AbortSignal): Promise<void> {
+  const membership = await readTeamMember(grant, signal);
+  if (!membership) return;
+  if (!membership.roles.trim()) throw new Error("Mattermost did not confirm the user's team role");
+  if (membership.roles.trim().split(/\s+/u).some((role) => role !== "team_user" && role !== "team_guest")) return;
+  const path = `/users/${encodeURIComponent(grant.chatUserId)}/teams/${encodeURIComponent(grant.teamId)}/channels?include_deleted=true`;
+  const channels = await mmRequest(path, signal);
+  if (!Array.isArray(channels)) throw new Error("Mattermost could not confirm the user's team channels");
+  if (channels.some((channel) => isIndependentTeamChannel(channel, grant))) return;
+  await ifNotFound(mmRequest(teamMemberPath(grant), signal, "DELETE"), null);
+  if (await readTeamMember(grant, signal)) throw new Error("Mattermost still reports the revoked team membership");
+}
+
+type RemovalActor = Pick<ProjectCtx, "wid" | "pid" | "uid"> & { project: Pick<WorkspaceProject, "ownerUid"> };
+type MembershipStore = PlatformStateRepositories & Partial<Pick<PlatformStateStore, "transaction">>;
+
+export async function removeManagedProjectAccess(
+  ctx: RemovalActor,
+  uid: string,
+  explicitState?: MembershipStore,
+): Promise<"removed" | "not-member" | "untracked"> {
+  const state = explicitState ?? platformStateStore;
   const args = [ctx.wid, ctx.pid, uid] as const;
-  const result = await platformStateStore.transaction({ label: "project.membership.revoke", maxAttempts: 1 }, async (tx) => {
-    const { projectMembershipGrants, projects, projectMembers } = tx.workspaces;
+  if (!state.transaction) {
+    if (await state.workspaces.projectMembershipGrants.get(...args)) {
+      throw new Error("Tracked project access removal requires a platform state transaction");
+    }
+    return "untracked";
+  }
+  const result = await state.transaction({ label: "project.membership.revoke", maxAttempts: 1 }, async (tx) => {
+    const { projectMembershipGrants, projectMembershipTeams, projects, projectMembers } = tx.workspaces;
     const project = await projects.get(ctx.wid, ctx.pid);
     const member = await projectMembers.get(...args);
-    const grant = await projectMembershipGrants.get(...args, "update");
+    const grant = await projectMembershipGrants.get(...args);
     if (!grant) return member ? "untracked" : "not-member";
     if (project?.ownerUid !== ctx.project.ownerUid || (ctx.uid !== uid && ctx.uid !== project.ownerUid)) {
       throw new Error("Project owner changed before membership removal");
     }
+    const teamKey = [grant.teamId, grant.chatUserId] as const;
+    const grantRefs = await projectMembershipGrants.listForTeam(...teamKey);
+    const lastGrant = !grantRefs.some((ref) => ref.id !== grant.id);
+    const independent = lastGrant && await hasIndependentPlatformTeamAccess(tx, grant);
+    const team = await projectMembershipTeams.get(...teamKey, "update");
+    const claimed = await projectMembershipGrants.get(...args, "update");
+    if (!team || claimed?.id !== grant.id) throw new Error("Project membership changed before removal");
+
     const signal = AbortSignal.timeout(15_000);
     await revokeManagedGit(grant, signal);
-    await revokeManagedChat(grant, signal);
+    await revokeManagedChat(grant, signal, project.pendingDeletion === true);
+    if (lastGrant) {
+      if (team.manageTeam && !independent) await revokeManagedTeam(grant, signal);
+      await projectMembershipTeams.delete(...teamKey);
+    }
     await projectMembers.delete(...args);
     await projectMembershipGrants.delete(...args);
     await projects.patch(ctx.wid, ctx.pid, { updatedAt: { serverNow: true } });
     return "removed";
   });
-  if (result !== "untracked") await syncProjectMemberCount(ctx.wid, ctx.pid);
+  if (result === "removed" || (result === "not-member" && explicitState === undefined)) {
+    await syncProjectMemberCount(ctx.wid, ctx.pid, state);
+  }
   return result;
 }

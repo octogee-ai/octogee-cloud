@@ -1242,14 +1242,41 @@ function projectMembershipGrantRepository(
 ): WorkspaceRepositories["projectMembershipGrants"] {
   const path = (workspaceSlug: string, projectSlug: string, uid: string) =>
     `projectMembershipGrants/${workspaceSlug}/${projectSlug}/${uid}`;
+  const decode = (row: Record<string, unknown>) =>
+    ({ ...row, revision: FIXTURE_REVISION }) as NonNullable<Awaited<ReturnType<WorkspaceRepositories["projectMembershipGrants"]["get"]>>>;
   return partialRepository<WorkspaceRepositories["projectMembershipGrants"]>("workspaces.projectMembershipGrants", {
     get: async (workspaceSlug, projectSlug, uid) => {
       const row = documents.get(path(workspaceSlug, projectSlug, uid));
-      return row ? { ...row, revision: FIXTURE_REVISION } as Awaited<ReturnType<WorkspaceRepositories["projectMembershipGrants"]["get"]>> : null;
+      return row ? decode(row) : null;
     },
+    listForTeam: async (teamId, chatUserId) => (documents.descendants?.("projectMembershipGrants") ?? []).flatMap((key) => {
+      const row = documents.get(key);
+      if (row?.teamId !== teamId || row.chatUserId !== chatUserId) return [];
+      return [decode(row)];
+    }),
+    listForProject: async (workspaceSlug, projectSlug) =>
+      documents.children(`projectMembershipGrants/${workspaceSlug}/${projectSlug}`).map(([, row]) => decode(row)),
     create: async (grant) => mergeDocument(path(grant.workspaceSlug, grant.projectSlug, grant.uid), { ...grant }),
     delete: async (workspaceSlug, projectSlug, uid) => {
       write(() => documents.delete(path(workspaceSlug, projectSlug, uid)));
+    },
+  });
+}
+
+function projectMembershipTeamRepository(
+  documents: FixtureDocuments,
+  write: Write,
+  mergeDocument: (path: string, fields: Record<string, unknown>) => void,
+): WorkspaceRepositories["projectMembershipTeams"] {
+  const path = (teamId: string, chatUserId: string) => `projectMembershipTeams/${teamId}/${chatUserId}`;
+  return partialRepository<WorkspaceRepositories["projectMembershipTeams"]>("workspaces.projectMembershipTeams", {
+    get: async (teamId, chatUserId) => {
+      const row = documents.get(path(teamId, chatUserId));
+      return row ? { ...row, revision: FIXTURE_REVISION } as Awaited<ReturnType<WorkspaceRepositories["projectMembershipTeams"]["get"]>> : null;
+    },
+    create: async (team) => mergeDocument(path(team.teamId, team.chatUserId), { ...team }),
+    delete: async (teamId, chatUserId) => {
+      write(() => documents.delete(path(teamId, chatUserId)));
     },
   });
 }
@@ -1395,6 +1422,7 @@ function workspaceRepositories(documents: FixtureDocuments, write: Write, transa
     }),
     projectMembers: projectMemberRepository(documents, write, mergeDocument),
     projectMembershipGrants: projectMembershipGrantRepository(documents, write, mergeDocument),
+    projectMembershipTeams: projectMembershipTeamRepository(documents, write, mergeDocument),
     agentIdentities: partialRepository<WorkspaceRepositories["agentIdentities"]>("workspaces.agentIdentities", {
       get: async (uid) => {
         const row = documents.get(`agents/${uid}`);

@@ -1536,6 +1536,22 @@ ALTER TABLE workspace_projects
   ADD COLUMN name text,
   ADD COLUMN tagline text;
 `;
+const PROJECT_MEMBERSHIP_TEAMS = `
+ALTER TABLE project_membership_grants
+  DROP CONSTRAINT project_membership_grants_workspace_slug_project_slug_fkey,
+  ADD CONSTRAINT project_membership_grants_project_fk
+    FOREIGN KEY (workspace_slug, project_slug) REFERENCES workspace_projects (workspace_slug, project_slug) ON DELETE RESTRICT;
+CREATE TABLE project_membership_teams (
+  team_id      text NOT NULL,
+  chat_user_id text NOT NULL,
+  manage_team  boolean NOT NULL,
+  revision     bigint NOT NULL DEFAULT nextval('record_revision_seq'),
+  PRIMARY KEY (team_id, chat_user_id)
+);
+INSERT INTO project_membership_teams (team_id, chat_user_id, manage_team)
+  SELECT DISTINCT team_id, chat_user_id, false FROM project_membership_grants;
+CREATE INDEX project_membership_grants_team_idx ON project_membership_grants (team_id, chat_user_id);
+`;
 export const PLATFORM_STATE_MIGRATIONS = [
     { version: 1, name: "core-schema", sql: CORE_SCHEMA },
     { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1568,4 +1584,5 @@ export const PLATFORM_STATE_MIGRATIONS = [
     { version: 29, name: "platform-api-state-promotions", sql: PLATFORM_API_STATE_PROMOTIONS },
     { version: 30, name: "project-membership-grants", sql: PROJECT_MEMBERSHIP_GRANTS },
     { version: 31, name: "project-display-fields", sql: PROJECT_DISPLAY_FIELDS },
+    { version: 32, name: "project-membership-teams", sql: PROJECT_MEMBERSHIP_TEAMS },
 ];

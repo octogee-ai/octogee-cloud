@@ -274,7 +274,7 @@ function jsonSession(origin, authorization, service, includeErrorBody = false) {
     }
     return text ? JSON.parse(text) : null;
   };
-  return { get: path => call("GET", path), post: (path, body) => call("POST", path, body) };
+  return { get: path => call("GET", path), post: (path, body) => call("POST", path, body), delete: path => call("DELETE", path) };
 }
 
 export function kubectlArgs(state) {

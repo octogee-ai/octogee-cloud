@@ -110,6 +110,12 @@ The reference client uses these requests:
 | `POST /api/projects/lin/garden/members` with `{"slug":"ada"}` | Adds the provisioned teammate to the project channel and grants read access to the repository. Only the project owner can add someone. Repeating the same grant is safe. |
 | `DELETE /api/projects/lin/garden/members/<platform-uid>` | The owner removes a teammate by their platform UID. A member can also use `POST /api/projects/lin/garden/leave`. |
 
+Mattermost requires team membership to enter the private project channel. While
+Ada is on Lin’s team, she can also discover and join its public channels. Use
+private channels for conversations restricted to a project. When Ada leaves
+her last project on that team, Cloud removes the team access it added for her.
+Pre-existing team membership and independently granted access are preserved.
+
 Use `agentReady` to tell someone when to message the agent. The channel and Git
 repository can be available earlier. Only use links present in the response.
 

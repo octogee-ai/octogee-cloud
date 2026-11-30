@@ -9,6 +9,8 @@ import type {
   UserAgentIdentity,
   ProjectMembershipGrant,
   ProjectMembershipGrantsRepository,
+  ProjectMembershipTeam,
+  ProjectMembershipTeamsRepository,
   WorkspaceChannel,
   WorkspaceChannelScope,
   WorkspaceChannelsRepository,
@@ -137,6 +139,17 @@ const PROJECT_MEMBERSHIP_GRANTS_TABLE: TableSpec = {
     column("gitUsername", "text"),
     column("manageChat", "boolean"),
     column("manageGit", "boolean"),
+  ],
+};
+
+const PROJECT_MEMBERSHIP_TEAMS_TABLE: TableSpec = {
+  table: "project_membership_teams",
+  aggregate: "project-membership-team",
+  keyColumns: ["team_id", "chat_user_id"],
+  columns: [
+    column("teamId", "text"),
+    column("chatUserId", "text"),
+    column("manageTeam", "boolean"),
   ],
 };
 
@@ -705,11 +718,46 @@ function createProjectMembershipGrantsRepository(session: PostgresSession): Proj
         : await selectByKey(session, operation, { table, key });
       return row === null ? null : decodeStored<ProjectMembershipGrant>(table, row);
     },
+    async listForTeam(teamId, chatUserId) {
+      const rows = await selectRecords(session, "workspaces.projectMembershipGrants.listForTeam",
+        "SELECT * FROM $schema.project_membership_grants WHERE team_id = $1 AND chat_user_id = $2",
+        [teamId, chatUserId]);
+      return rows.map((row) => decodeStored<ProjectMembershipGrant>(table, row));
+    },
+    async listForProject(workspaceSlug, projectSlug) {
+      const rows = await selectRecords(session, "workspaces.projectMembershipGrants.listForProject",
+        "SELECT * FROM $schema.project_membership_grants WHERE workspace_slug = $1 AND project_slug = $2 ORDER BY uid",
+        [workspaceSlug, projectSlug]);
+      return rows.map((row) => decodeStored<ProjectMembershipGrant>(table, row));
+    },
     create(grant) {
       return insertRecord(session, "workspaces.projectMembershipGrants.create", table, grant, "create");
     },
     async delete(workspaceSlug, projectSlug, uid) {
       await deleteRecord(session, "workspaces.projectMembershipGrants.delete", { table, key: [workspaceSlug, projectSlug, uid] });
+    },
+  };
+}
+
+function createProjectMembershipTeamsRepository(session: PostgresSession): ProjectMembershipTeamsRepository {
+  const table = PROJECT_MEMBERSHIP_TEAMS_TABLE;
+  return {
+    async get(teamId, chatUserId, lock) {
+      const key = [teamId, chatUserId];
+      const operation = "workspaces.projectMembershipTeams.get";
+      const row = lock
+        ? (await session.write(operation, { aggregate: table.aggregate, key: key.join("/") },
+          `UPDATE $schema.project_membership_teams SET revision = nextval('$schema.record_revision_seq')
+           WHERE team_id = $1 AND chat_user_id = $2 RETURNING *`,
+          key))[0] ?? null
+        : await selectByKey(session, operation, { table, key });
+      return row === null ? null : decodeStored<ProjectMembershipTeam>(table, row);
+    },
+    create(team) {
+      return insertRecord(session, "workspaces.projectMembershipTeams.create", table, team, "create");
+    },
+    async delete(teamId, chatUserId) {
+      await deleteRecord(session, "workspaces.projectMembershipTeams.delete", { table, key: [teamId, chatUserId] });
     },
   };
 }
@@ -721,6 +769,7 @@ export function createPostgresWorkspaceRepositories(session: PostgresSession): W
     projects: createWorkspaceProjectsRepository(session),
     projectMembers: createWorkspaceProjectMembersRepository(session),
     projectMembershipGrants: createProjectMembershipGrantsRepository(session),
+    projectMembershipTeams: createProjectMembershipTeamsRepository(session),
     channels: createWorkspaceChannelsRepository(session),
     agentIdentities: createAgentIdentitiesRepository(session),
     activityReceipts: createActivityReceiptsRepository(session),

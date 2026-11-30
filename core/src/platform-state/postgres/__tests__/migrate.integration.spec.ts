@@ -313,6 +313,31 @@ describe.skipIf(!dsn)("migratePlatformState", () => {
     expect(await tables(pool, schema)).toContain("change_log");
   });
 
+  it("backfills unknown team provenance conservatively and prevents project deletion from dropping tracked grants", async () => {
+    const { pool, schema } = isolated();
+    const table = pg.escapeIdentifier(schema);
+    await migratePlatformState(pool, { schema, through: 31 });
+    await pool.query(`INSERT INTO ${table}.workspaces (slug, id, owner_uid) VALUES ('mira', 'mira', 'owner-1')`);
+    await pool.query(`INSERT INTO ${table}.workspace_projects (workspace_slug, project_slug, owner_uid)
+      VALUES ('mira', 'orbit', 'owner-1'), ('mira', 'station', 'owner-1')`);
+    await pool.query(`INSERT INTO ${table}.project_membership_grants
+      (workspace_slug, project_slug, uid, id, chat_user_id, team_id, channel_id, repo, repo_id, git_username, manage_chat, manage_git)
+      VALUES ('mira', 'orbit', 'uid-1', 'old-1', 'mm-user', 'mm-team', 'channel-1', 'orbit', '11', 'ws-user', true, true),
+        ('mira', 'station', 'uid-1', 'old-2', 'mm-user', 'mm-team', 'channel-2', 'station', '12', 'ws-user', true, true)`);
+
+    await migratePlatformState(pool, { schema });
+    const state = createPostgresPlatformStateStore({ pool, schema });
+    try {
+      const key = ["mm-team", "mm-user"] as const;
+      expect(await state.workspaces.projectMembershipTeams.get(...key)).toMatchObject({ manageTeam: false });
+      expect(await state.workspaces.projectMembershipGrants.listForTeam(...key)).toHaveLength(2);
+      await expect(pool.query(`DELETE FROM ${table}.workspace_projects WHERE project_slug = 'orbit'`))
+        .rejects.toMatchObject({ code: "23503", constraint: "project_membership_grants_project_fk" });
+    } finally {
+      await state.close();
+    }
+  });
+
   it("rejects an unknown target version without touching the database", async () => {
     const { pool, schema } = isolated();
 

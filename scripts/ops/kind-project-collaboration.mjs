@@ -42,7 +42,7 @@ function resourcePaths(project, workspace, slug) {
 
 export async function startProjectCollaboration(deps, options, slug) {
   const workspace = options.user;
-  await placeOnSharedGateway(deps, { ...options, user: options.teammate });
+  const teammateUser = await placeOnSharedGateway(deps, { ...options, user: options.teammate });
   const [owner, teammate] = await Promise.all([
     userSessions(deps, workspace),
     userSessions(deps, options.teammate),
@@ -60,16 +60,31 @@ export async function startProjectCollaboration(deps, options, slug) {
   const repo = await owner.git.get(repoApi);
   if (channel.type !== "P" || repo.private !== true) throw new Error("The default project is not private on both hosts");
 
+  const publicChannel = await owner.chat.post("/api/v4/channels", {
+    team_id: team.id,
+    name: `collaboration-check-${slug}`,
+    display_name: "Collaboration check",
+    type: "O",
+  });
+  if (!publicChannel?.id || publicChannel.type !== "O") throw new Error("Could not create the team access check channel");
+
   const membersPath = `/api/projects/${workspace}/${slug}/members`;
   if (projectFrom(await teammate.api.get(PROJECT_HOME), workspace, slug)) {
     throw new Error("Private project appears in the teammate's Project Home before they were added");
   }
   await expectDenied(() => teammate.chat.get(`/api/v4/channels/${channel.id}/posts`), "read project chat");
+  await expectDenied(() => teammate.chat.get(`/api/v4/channels/${publicChannel.id}/posts`), "read team chat before the grant");
   await expectDenied(() => teammate.git.get(repoApi), "read the project repository");
   await expectDenied(() => teammate.api.post(membersPath, { slug: options.teammate }), "add themself to the project");
 
   const grant = await owner.api.post(membersPath, { slug: options.teammate });
   if (grant?.success !== true) throw new Error("Project owner did not add the teammate");
+  const teammateChatUser = await teammate.chat.get("/api/v4/users/me");
+  await teammate.chat.post(`/api/v4/channels/${publicChannel.id}/members`, { user_id: teammateChatUser.id });
+  await teammate.chat.post("/api/v4/posts", {
+    channel_id: publicChannel.id,
+    message: "Team chat is available while collaborating on this project.",
+  });
   const content = `Kind collaboration check for ${workspace}/${slug}\n`;
   const created = await owner.git.post(`${repoApi}/contents/${REVIEW_FILE}`, {
     content: Buffer.from(content).toString("base64"),
@@ -82,7 +97,10 @@ export async function startProjectCollaboration(deps, options, slug) {
     channel_id: channel.id,
     message: `Reviewed project commit ${commit}`,
   });
-  const evidence = { owner, teammate, workspace, slug, repoApi, commit, content, review };
+  const evidence = {
+    owner, teammate, workspace, slug, repoApi, commit, content, review,
+    teamId: team.id, publicChannelId: publicChannel.id, teammateUid: teammateUser.id, projectChannelId: channel.id,
+  };
   await verifyProjectCollaboration(deps, evidence, "before the move");
   return evidence;
 }
@@ -108,4 +126,26 @@ export async function verifyProjectCollaboration(deps, evidence, stage) {
     throw new Error(`The owner and teammate could not both read the same review ${stage}`);
   }
   deps.log(`Verified private project ${workspace}/${slug}: teammate chat review and read-only access to commit ${commit} ${stage}`);
+}
+
+export async function revokeProjectCollaboration(deps, evidence) {
+  const { owner, teammate, workspace, slug, repoApi, publicChannelId, teamId, teammateUid, projectChannelId } = evidence;
+  const removal = await owner.api.delete(`/api/projects/${workspace}/${slug}/members/${teammateUid}`);
+  if (removal?.success !== true) throw new Error("Project owner did not remove the teammate");
+
+  const [home, teams] = await Promise.all([
+    teammate.api.get(PROJECT_HOME),
+    teammate.chat.get("/api/v4/users/me/teams"),
+  ]);
+  if (projectFrom(home, workspace, slug)) throw new Error("Revoked project still appears in the teammate’s Project Home");
+  if (teams.some(team => team.id === teamId)) throw new Error("Teammate still belongs to the project’s Mattermost team");
+  await Promise.all([
+    expectDenied(() => teammate.chat.get(`/api/v4/channels/${projectChannelId}/posts`), "read project chat after removal"),
+    expectDenied(() => teammate.chat.get(`/api/v4/channels/${publicChannelId}/posts`), "read team chat after removal"),
+    expectDenied(() => teammate.chat.post("/api/v4/posts", {
+      channel_id: publicChannelId, message: "Team access must be denied after the project grant is removed.",
+    }), "post to team chat after removal"),
+    expectDenied(() => teammate.git.get(repoApi), "read the project repository after removal"),
+  ]);
+  deps.log(`Verified revocation of project and team chat and repository access for ${workspace}/${slug}`);
 }

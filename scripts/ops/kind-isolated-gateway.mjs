@@ -14,7 +14,7 @@ import {
   waitFor,
   waitForUserMount,
 } from "./kind-agent-round-trip.mjs";
-import { startProjectCollaboration, verifyProjectCollaboration } from "./kind-project-collaboration.mjs";
+import { revokeProjectCollaboration, startProjectCollaboration, verifyProjectCollaboration } from "./kind-project-collaboration.mjs";
 
 export const POD_SIZING_PROFILE = "pod-s";
 export const POD_PROFILE = {
@@ -395,7 +395,10 @@ async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId 
   const returning = deps.fleet(["user", "migrate", options.user, `--to=${options.gateway}`, "--apply"]).response;
   await waitForMigration(deps, migrationOperationId(returning, `user migrate --to=${options.gateway}`), options.gateway);
   await waitForUserMount(deps, options, options.gateway, BOOT_TIMEOUT_MS);
-  if (collaboration) await verifyProjectCollaboration(deps, collaboration, "after the owner returned to the shared gateway");
+  if (collaboration) {
+    await verifyProjectCollaboration(deps, collaboration, "after the owner returned to the shared gateway");
+    await revokeProjectCollaboration(deps, collaboration);
+  }
   await waitFor(() => {
     const gateway = (deps.fleet(["gateway", "ls"]).gateways ?? []).find(entry => entry.gatewayId === gatewayId);
     return Array.isArray(gateway?.mountedUsers) && gateway.mountedUsers.length === 0;
