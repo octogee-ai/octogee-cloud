@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -39,9 +39,12 @@ interface RunOptions {
   baseStatus?: 'absent' | 'ready' | 'pending' | 'mismatched';
   baseCreateRace?: 'none' | 'already-exists-ready' | 'hard-fail';
   extraArgs?: string[];
+  registry?: string;
+  secret?: string;
 }
 
 function runBuild(options: RunOptions) {
+  const buildRegistry = options.registry ?? registry;
   const dir = mkdtempSync(path.join(tmpdir(), 'desktop-base-cache-'));
   tempDirs.push(dir);
   const gcloudLog = path.join(dir, 'gcloud.log');
@@ -107,6 +110,8 @@ if [[ "$*" == *"compute instances describe "* ]]; then
   exit 1
 fi
 if [[ "$*" == *"compute ssh "* ]]; then
+  if [[ "$*" == *"/root/.docker/config.json"* ]]; then cat > "${dir}/docker-config"; exit 0; fi
+  if [[ "$*" == *"/etc/octogee-registry-credentials"* ]]; then cat > "${dir}/providers"; exit 0; fi
   if [[ "$*" == *"cat ~/image-build/omarchy-version"* ]]; then echo "4.5.0-1"; exit 0; fi
   if [[ "$*" == *"omarchy version"* ]]; then echo "4.5.0-1"; exit 0; fi
   if [[ "$*" == *"tail -n +"* ]]; then echo "PIPELINE_DONE"; exit 0; fi
@@ -144,18 +149,22 @@ exit 0
         ...process.env,
         PATH: `${dir}:${process.env.PATH}`,
         OCTOGEE_GCE_SSH_KEY: sshKey,
-        OCTOGEE_DESKTOP_REGISTRY: registry,
-        OCTOGEE_DESKTOP_GATEWAY_IMAGE: gatewayImage,
-        OCTOGEE_DESKTOP_EDGE_IMAGE: edgeImage,
+        OCTOGEE_DESKTOP_REGISTRY: buildRegistry,
+        OCTOGEE_DESKTOP_REGISTRY_SECRET: options.secret ?? '',
+        OCTOGEE_DESKTOP_GATEWAY_IMAGE: gatewayImage.replace(registry, buildRegistry),
+        OCTOGEE_DESKTOP_EDGE_IMAGE: edgeImage.replace(registry, buildRegistry),
         OCTOGEE_IMAGE_RUN_ID: '1-1',
       },
     },
   );
 
+  const written = (name: string) => (existsSync(path.join(dir, name)) ? readFileSync(path.join(dir, name), 'utf8') : '');
   return {
     fp,
     result,
     gcloudCalls: readFileSync(gcloudLog, 'utf8').trim().split('\n').filter(Boolean),
+    dockerConfig: written('docker-config'),
+    providers: written('providers'),
   };
 }
 
@@ -181,6 +190,33 @@ describe('desktop image two-stage base cache', () => {
       expect(gcloudCalls.some(line => line.includes('compute instances create octogee-image-ci-1-1') && line.includes(`--image octogee-computer-base-${fp.slice(0, 24)}`))).toBe(true);
     },
   );
+
+  it('preloads a Google registry through the VM identity provider', () => {
+    const { result, dockerConfig, providers } = runBuild({ baseStatus: 'ready' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(dockerConfig).toBe('{"credHelpers": {"us-central1-docker.pkg.dev": "octogee"}}\n');
+    expect(providers).toBe('us-central1-docker.pkg.dev google-identity\n');
+  });
+
+  it('preloads a private registry through its scoped secret-ref provider', () => {
+    const secret = 'projects/octogee-test/secrets/registry-pull/versions/2';
+    const { result, gcloudCalls, dockerConfig, providers } = runBuild({ baseStatus: 'ready', registry: 'registry.example:5000/operator', secret });
+    expect(result.status, result.stderr).toBe(0);
+    expect(dockerConfig).toBe('{"credHelpers": {"registry.example:5000": "octogee"}}\n');
+    expect(providers).toBe(`registry.example:5000 secret-ref ${secret}\n`);
+    const configWrite = gcloudCalls.findIndex(line => line.includes('/etc/octogee-registry-credentials'));
+    const pull = gcloudCalls.findIndex(line => line.includes('docker pull --quiet registry.example:5000/operator/gateway-edge@sha256:'));
+    expect(configWrite).toBeGreaterThan(-1);
+    expect(pull).toBeGreaterThan(configWrite);
+    expect(gcloudCalls.some(line => line.includes('secrets versions access'))).toBe(false);
+  });
+
+  it('preloads an unconfigured registry anonymously', () => {
+    const { result, dockerConfig, providers } = runBuild({ baseStatus: 'ready', registry: 'ghcr.io/operator/images' });
+    expect(result.status, result.stderr).toBe(0);
+    expect(dockerConfig).toBe('{}\n');
+    expect(providers).toBe('ghcr.io anonymous\n');
+  });
 
   it('tolerates a concurrent base image creation race when the image becomes READY with matching labels', () => {
     const { result, gcloudCalls } = runBuild({ baseStatus: 'absent', baseCreateRace: 'already-exists-ready' });

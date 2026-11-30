@@ -67,8 +67,8 @@ export function registryHostOf(imageRef: string): string {
   return first.includes(".") || first.includes(":") ? first : "docker.io";
 }
 
-export function registryAuthHeader(registryHost: string, accessToken: string): string {
-  return Buffer.from(JSON.stringify({ username: "oauth2accesstoken", password: accessToken, serveraddress: registryHost }))
+export function registryAuthHeader(registryHost: string, username: string, password: string): string {
+  return Buffer.from(JSON.stringify({ username, password, serveraddress: registryHost }))
     .toString("base64").replaceAll("+", "-").replaceAll("/", "_");
 }
 
@@ -104,10 +104,8 @@ export async function hasImmutableImage(engine: DockerEngine, imageRef: string):
   return true;
 }
 
-export async function pullImage(engine: DockerEngine, imageRef: string, accessToken: string): Promise<void> {
-  const res = await engine.request("POST", imagePullPath(imageRef), undefined, {
-    "X-Registry-Auth": registryAuthHeader(registryHostOf(imageRef), accessToken),
-  });
+export async function pullImage(engine: DockerEngine, imageRef: string, registryAuth: string | null): Promise<void> {
+  const res = await engine.request("POST", imagePullPath(imageRef), undefined, registryAuth === null ? {} : { "X-Registry-Auth": registryAuth });
   assertOk(res, `pull ${imageRef}`);
   const text = typeof res.body === "string" ? res.body : JSON.stringify(res.body);
   if (/"error"\s*:/.test(text)) throw new DockerEngineError(res.status, `pull ${imageRef}: ${text.slice(-300)}`);

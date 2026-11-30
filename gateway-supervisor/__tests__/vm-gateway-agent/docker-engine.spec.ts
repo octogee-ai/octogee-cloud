@@ -95,7 +95,7 @@ describe("image references", () => {
   });
 
   it.each(["ya29.x", "ya29.xy", "ya29.xyz", "token>with?symbols"])("encodes a padded URL-safe Docker registry credential for %s", (token) => {
-    const encoded = registryAuthHeader("us-central1-docker.pkg.dev", token);
+    const encoded = registryAuthHeader("us-central1-docker.pkg.dev", "oauth2accesstoken", token);
     expect(encoded).toMatch(/^(?:[A-Za-z0-9_-]{4})*(?:[A-Za-z0-9_-]{2}==|[A-Za-z0-9_-]{3}=)?$/);
     const decoded = JSON.parse(Buffer.from(encoded, "base64url").toString());
     expect(decoded).toEqual({ username: "oauth2accesstoken", password: token, serveraddress: "us-central1-docker.pkg.dev" });
@@ -118,14 +118,21 @@ describe("engine helpers", () => {
 
   it("pulls with the registry auth header and surfaces a streamed pull error", async () => {
     const ok = engine([{ status: 200, body: '{"status":"Pulling"}\n{"status":"Downloaded"}' }]);
-    await pullImage(ok, "us-central1-docker.pkg.dev/o/o/gateway:t", "tok");
-    expect(ok.calls[0].headers?.["X-Registry-Auth"]).toBe(registryAuthHeader("us-central1-docker.pkg.dev", "tok"));
+    const header = registryAuthHeader("us-central1-docker.pkg.dev", "oauth2accesstoken", "tok");
+    await pullImage(ok, "us-central1-docker.pkg.dev/o/o/gateway:t", header);
+    expect(ok.calls[0].headers?.["X-Registry-Auth"]).toBe(header);
 
     const failed = engine([{ status: 200, body: '{"status":"Pulling"}\n{"error":"manifest unknown"}' }]);
-    await expect(pullImage(failed, "r/x:t", "tok")).rejects.toThrow(/manifest unknown/);
+    await expect(pullImage(failed, "r/x:t", header)).rejects.toThrow(/manifest unknown/);
 
     const denied = engine([{ status: 401, body: { message: "unauthorized" } }]);
-    await expect(pullImage(denied, "r/x:t", "tok")).rejects.toThrow(DockerEngineError);
+    await expect(pullImage(denied, "r/x:t", header)).rejects.toThrow(DockerEngineError);
+  });
+
+  it("pulls anonymously without a registry auth header", async () => {
+    const ok = engine([{ status: 200, body: '{"status":"Downloaded"}' }]);
+    await pullImage(ok, "ghcr.io/o/gateway:t", null);
+    expect(ok.calls[0].headers).toEqual({});
   });
 
   it("stats a path inside a container: present, absent, or a failure it surfaces", async () => {

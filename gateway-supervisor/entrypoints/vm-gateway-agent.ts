@@ -6,6 +6,7 @@ import { createDockerEngine } from "../lib/vm-gateway-agent/docker-engine.js";
 import { createDesktopControl } from "../lib/vm-gateway-agent/desktop-control.js";
 import { createHomeFs, homeShell } from "../lib/vm-gateway-agent/home-fs.js";
 import { createMetadataClient } from "../lib/vm-gateway-agent/metadata.js";
+import { parseRegistryCredentials } from "../lib/vm-gateway-agent/registry-credentials.js";
 import { createSurgeOpenClawProcessSupervisorClient } from "../lib/surge-openclaw-process-gate.js";
 
 function requireEnv(name: string): string {
@@ -25,6 +26,7 @@ await runVmGatewayAgent(
     holdOpenClaw: async (openclawDir) => { await createSurgeOpenClawProcessSupervisorClient(openclawDir).holdNormal(); },
     metadata: createMetadataClient(),
     fetchImpl: fetch,
+    registryCredentials: parseRegistryCredentials(process.env.OCTOGEE_REGISTRY_CREDENTIALS ?? ""),
     fs: {
       mkdir: (path) => mkdir(path, { recursive: true }).then(() => undefined),
       writeFile: (path, content, mode) => writeFile(path, content, { mode }),

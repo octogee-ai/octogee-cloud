@@ -34,6 +34,7 @@ usage: $0 --project <gcp-project> [--zone $ZONE] [--fallback-zones <zone,zone>] 
           [--bucket gs://...] [--builder-name $BUILDER] [--keep-builder] [--candidate] [--image-name <name>] [--service-account <email>]
        OCTOGEE_GCE_SSH_KEY=<ed25519 key> (default ~/.ssh/octogee_gce_ed25519, created if absent)
        OCTOGEE_DESKTOP_REGISTRY=<host/repository> (default $DESKTOP_DEFAULT_REGISTRY)
+       OCTOGEE_DESKTOP_REGISTRY_SECRET=projects/<project>/secrets/<secret>/versions/<version> (optional; a private registry outside Google)
        OCTOGEE_DESKTOP_GATEWAY_IMAGE=<registry>/octogee-gateway-builder@sha256:<digest>
        OCTOGEE_DESKTOP_EDGE_IMAGE=<registry>/gateway-edge@sha256:<digest>
 
@@ -66,6 +67,7 @@ while [[ $# -gt 0 ]]; do
 done
 [[ -n "$PROJECT" ]] || { usage >&2; exit 2; }
 REGISTRY="$(desktop_registry)" || exit 2
+REGISTRY_SECRET="$(desktop_registry_secret "$REGISTRY")" || exit 2
 GATEWAY_IMAGE="${OCTOGEE_DESKTOP_GATEWAY_IMAGE:?immutable Builder gateway image is required}"
 desktop_registry_image octogee-gateway-builder "Builder gateway" "$GATEWAY_IMAGE" "$REGISTRY" || exit 2
 EDGE_IMAGE="${OCTOGEE_DESKTOP_EDGE_IMAGE:?immutable gateway-edge image is required}"
@@ -152,7 +154,7 @@ run_nested_build() {
 
   gcloud compute scp --zone "$ZONE" --project "$PROJECT" --quiet --ssh-key-file "$SSH_KEY" "$payload.tgz" "imagebuilder@$BUILDER:~/image-payload.tgz" 2>/dev/null
   gssh "rm -rf ~/image-payload && mkdir -p ~/image-payload && tar -C ~/image-payload -xzf ~/image-payload.tgz && chmod +x ~/image-payload/*.sh"
-  gssh "rm -f ~/pipeline.log; nohup env BASE_ONLY='$base_only' OCTOGEE_DESKTOP_REGISTRY='$REGISTRY' OCTOGEE_DESKTOP_GATEWAY_IMAGE='$GATEWAY_IMAGE' OCTOGEE_DESKTOP_EDGE_IMAGE='$EDGE_IMAGE' OMARCHY_VERSION='$OMARCHY_VERSION' OMARCHY_ISO_SHA256='$ISO_SHA256' IMAGE_NAME='$target_image' IMAGE_BUCKET='$BUCKET' IMAGE_DEVICE='/dev/disk/by-id/google-${IMAGE_DEVICE_NAME}' DISK_GB='$IMAGE_DISK_GB' ~/image-payload/pipeline.sh >~/pipeline.log 2>&1 </dev/null & echo \$! > ~/pipeline.pid; echo started"
+  gssh "rm -f ~/pipeline.log; nohup env BASE_ONLY='$base_only' OCTOGEE_DESKTOP_REGISTRY='$REGISTRY' OCTOGEE_DESKTOP_REGISTRY_SECRET='$REGISTRY_SECRET' OCTOGEE_DESKTOP_GATEWAY_IMAGE='$GATEWAY_IMAGE' OCTOGEE_DESKTOP_EDGE_IMAGE='$EDGE_IMAGE' OMARCHY_VERSION='$OMARCHY_VERSION' OMARCHY_ISO_SHA256='$ISO_SHA256' IMAGE_NAME='$target_image' IMAGE_BUCKET='$BUCKET' IMAGE_DEVICE='/dev/disk/by-id/google-${IMAGE_DEVICE_NAME}' DISK_GB='$IMAGE_DISK_GB' ~/image-payload/pipeline.sh >~/pipeline.log 2>&1 </dev/null & echo \$! > ~/pipeline.pid; echo started"
 
   log "pipeline running on ${BUILDER}; log follows"
   local seen=0 out="" liveness=""
@@ -238,7 +240,8 @@ run_preload_from_base() {
 
   pssh 'sudo -n systemctl stop octo-metadata-ssh-keys.timer octo-metadata-ssh-keys.service >/dev/null 2>&1 || true'
   pssh 'sudo -n systemctl start docker.service'
-  desktop_docker_config "$REGISTRY" | pssh 'sudo -n install -D -m 0644 /dev/stdin /root/.docker/config.json'
+  desktop_docker_config "$REGISTRY" "$REGISTRY_SECRET" | pssh 'sudo -n install -D -m 0644 /dev/stdin /root/.docker/config.json'
+  desktop_registry_credentials "$REGISTRY" "$REGISTRY_SECRET" | pssh "sudo -n install -D -m 0644 /dev/stdin $DESKTOP_REGISTRY_CREDENTIALS_FILE"
   local registry_token
   registry_token="$(gcloud auth print-access-token)"
   if ! pssh "sudo -n sh -c 'set -eu; export OCTOGEE_REGISTRY_TOKEN=\"\$(cat)\"; docker pull --quiet $GATEWAY_IMAGE >/dev/null & p1=\$!; docker pull --quiet $EDGE_IMAGE >/dev/null & p2=\$!; wait \"\$p1\"; wait \"\$p2\"; docker image inspect $GATEWAY_IMAGE $EDGE_IMAGE >/dev/null; printf \"%s\\n\" $GATEWAY_IMAGE > /etc/octogee-gateway-image; printf \"%s\\n\" $EDGE_IMAGE > /etc/octogee-gateway-edge-image'" <<< "$registry_token"; then

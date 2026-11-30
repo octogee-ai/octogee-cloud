@@ -17,6 +17,7 @@ import {
   type VmAgentDeps,
 } from "../../lib/vm-gateway-agent/agent";
 import type { DockerEngine } from "../../lib/vm-gateway-agent/docker-engine";
+import { parseRegistryCredentials } from "../../lib/vm-gateway-agent/registry-credentials";
 import { scratchVolumeName } from "../../lib/vm-gateway-agent/scratch.js";
 import { HOME_CHECKPOINT_INTERVAL_MS } from "../../lib/vm-gateway-agent/home-checkpoint";
 import { bundleFixture } from "./fixture";
@@ -108,7 +109,7 @@ function deps(
   docker: FakeDocker,
   bundleResponse: () => Reply,
   clock: { now: number },
-  opts: { routes?: Record<string, () => Reply>; home?: { entries?: string[]; dirty?: boolean; gate?: boolean }; diskUsage?: VmAgentDeps["fs"]["diskUsage"] } = {},
+  opts: { routes?: Record<string, () => Reply>; home?: { entries?: string[]; dirty?: boolean; gate?: boolean }; diskUsage?: VmAgentDeps["fs"]["diskUsage"]; registryCredentials?: string } = {},
 ) {
   const files = new Map<string, { content: string; mode: number }>();
   const dirs = new Set<string>();
@@ -146,6 +147,7 @@ function deps(
       preempted: async () => false,
     },
     fetchImpl,
+    registryCredentials: parseRegistryCredentials(opts.registryCredentials ?? ""),
     fs: {
       mkdir: async (p) => { dirs.add(p); },
       writeFile: async (p, content, mode) => { files.set(p, { content, mode }); },
@@ -521,6 +523,58 @@ describe("convergeOnce", () => {
     expect(token).not.toHaveBeenCalled();
     expect(docker.log.some(line => line.startsWith("POST /images/create"))).toBe(false);
     expect(docker.containers.get("octogee-gateway")?.running).toBe(true);
+  });
+
+  it("pulls each bundle image with only its own registry's provider", async () => {
+    const docker = fakeDocker();
+    const secret = "projects/fixture/secrets/registry-pull/versions/3";
+    const images = {
+      init: "registry.example:5000/operator/fix-perms:v1",
+      gateway: "us-central1-docker.pkg.dev/octogee/octogee/gateway:main.abc",
+      edge: "ghcr.io/operator/gateway-edge:main.abc",
+    };
+    const bundle = bundleFixture();
+    bundle.init!.image = images.init;
+    bundle.containers[0].image = images.gateway;
+    bundle.containers[1].image = images.edge;
+    const pulls = new Map<string, unknown>();
+    const request = docker.engine.request.bind(docker.engine);
+    docker.engine.request = async (method, path, body, headers, signal) => {
+      if (path.startsWith("/images/create")) {
+        const auth = headers?.["X-Registry-Auth"];
+        pulls.set(new URL(`http://x${path}`).searchParams.get("fromImage")!, auth ? JSON.parse(Buffer.from(auth, "base64url").toString()) : null);
+      }
+      return request(method, path, body, headers, signal);
+    };
+    const h = deps(docker, () => runtimeReply(bundle), { now: 1000 }, {
+      registryCredentials: `registry.example:5000 secret-ref ${secret}\n`,
+    });
+    const secretManager = vi.fn(async () => new Response(JSON.stringify({ payload: { data: Buffer.from("robot:s3cret").toString("base64") } }), { status: 200 }));
+    const broker = h.d.fetchImpl;
+    h.d.fetchImpl = (async (url: Parameters<typeof fetch>[0], init?: RequestInit) =>
+      String(url).startsWith("https://secretmanager.googleapis.com/") ? secretManager(url, init) : broker(url, init)) as typeof fetch;
+    const plan = planBundle(bundle, { stateRoot: h.d.stateRoot, instanceId: "4242", desktopAuth: true });
+    await applyBundle(h.d, bundle, plan);
+    expect(Object.fromEntries(pulls)).toEqual({
+      "registry.example:5000/operator/fix-perms": { username: "robot", password: "s3cret", serveraddress: "registry.example:5000" },
+      "us-central1-docker.pkg.dev/octogee/octogee/gateway": { username: "oauth2accesstoken", password: "access-1", serveraddress: "us-central1-docker.pkg.dev" },
+      "ghcr.io/operator/gateway-edge": null,
+    });
+    expect(secretManager).toHaveBeenCalledTimes(1);
+    expect(secretManager).toHaveBeenCalledWith(`https://secretmanager.googleapis.com/v1/${secret}:access`, expect.objectContaining({ headers: { authorization: "Bearer access-1" } }));
+  });
+
+  it("refuses to start services when a secret-ref registry's secret is missing", async () => {
+    const docker = fakeDocker();
+    const bundle = bundleFixture();
+    for (const container of bundle.containers) container.image = "registry.example:5000/operator/gateway:v1";
+    const h = deps(docker, () => runtimeReply(bundle), { now: 1000 }, { registryCredentials: "registry.example:5000 secret-ref projects/fixture/secrets/registry-pull/versions/3\n" });
+    const broker = h.d.fetchImpl;
+    h.d.fetchImpl = (async (url: Parameters<typeof fetch>[0], init?: RequestInit) =>
+      String(url).startsWith("https://secretmanager.googleapis.com/") ? new Response("{}", { status: 404 }) : broker(url, init)) as typeof fetch;
+    const plan = planBundle(bundle, { stateRoot: h.d.stateRoot, instanceId: "4242", desktopAuth: true });
+    await expect(applyBundle(h.d, bundle, plan)).rejects.toThrow("registry credential secret projects/fixture/secrets/registry-pull/versions/3 for registry.example:5000 was not found");
+    expect(docker.log.some(line => line.startsWith("POST /containers/create"))).toBe(false);
   });
 
   it("preserves running services and refuses image pulls when the boot disk lacks headroom", async () => {

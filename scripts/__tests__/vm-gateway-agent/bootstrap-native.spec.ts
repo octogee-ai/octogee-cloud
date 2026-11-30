@@ -44,8 +44,13 @@ describe("native VM bootstrap supervision", () => {
     const script = `${root}/bootstrap`;
     await writeFile(`${root}/bin/octo-gateway-firewall`, await readFile(`${binaries}/octo-gateway-firewall`), { mode: 0o755 });
     await writeFile(script, (await readFile(`${binaries}/octo-gateway-agent`, "utf8")).replace("/usr/local/bin/octo-gateway-firewall", `${root}/bin/octo-gateway-firewall`));
+    const providers = "registry.example:5000 secret-ref projects/fixture/secrets/registry-pull/versions/3";
+    await writeFile(`${root}/registry-credentials`, `${providers}\n`);
     const child = spawn("bash", [script], {
-      env: { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, BOOTSTRAP_FIXTURE: root, OCTO_VM_STATE_ROOT: `${root}/state`, OCTO_ASSIGNMENT_POLL_SECONDS: "0.05" },
+      env: {
+        ...process.env, PATH: `${root}/bin:${process.env.PATH}`, BOOTSTRAP_FIXTURE: root, OCTO_VM_STATE_ROOT: `${root}/state`, OCTO_ASSIGNMENT_POLL_SECONDS: "0.05",
+        OCTOGEE_REGISTRY_CREDENTIALS_FILE: `${root}/registry-credentials`,
+      },
       stdio: ["ignore", "pipe", "pipe"],
     });
     let output = "";
@@ -62,6 +67,7 @@ describe("native VM bootstrap supervision", () => {
       expect(events.slice(0, 3)).toEqual([3001, 3003, 30873].map((port) => ["ufw", "allow", "proto", "tcp", "from", "10.117.0.0/17", "to", "any", "port", String(port)]));
       expect(events.filter((args) => args[0] === "stop")).toEqual([["stop", "--time", "20", "octo-gateway-agent"]]);
       expect(events.filter((args) => args[0] === "rm")).toEqual([["rm", "-f", "octo-gateway-agent"]]);
+      expect(events.find((args) => args[0] === "run")).toContain(`OCTOGEE_REGISTRY_CREDENTIALS=${providers}`);
       const dockerVerbs = events.filter((args) => args[0] !== "ufw").map((args) => args.slice(0, 2).join(" "));
       expect(dockerVerbs.slice(0, 2)).toEqual(["image inspect", "pull -q"]);
       expect(events.some((args) => args[0] === "login" || args[0] === "logout")).toBe(false);
