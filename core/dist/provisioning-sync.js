@@ -256,7 +256,7 @@ export function createProvisioningSync(deps) {
     async function recordMirror(resource, outcome) {
         const uid = resource.uid;
         counters.mirrors[outcome] += 1;
-        if (outcome === "written" || outcome === "unchanged")
+        if (outcome !== "chat-id-mismatch" && outcome !== "slug-mismatch")
             refusals.delete(uid);
         const notice = MIRROR_NOTICES[outcome];
         if (notice !== undefined)
@@ -273,8 +273,10 @@ export function createProvisioningSync(deps) {
         retryDelayMs,
         process: async (uid) => {
             const resource = cache.get(uid);
-            if (resource === undefined)
+            if (resource === undefined) {
+                refusals.delete(uid);
                 return;
+            }
             await recordMirror(resource, await mirrorUserProvisioning(deps, resource));
         },
         onError: (uid, error, attempts) => {
@@ -304,6 +306,8 @@ export function createProvisioningSync(deps) {
         await snapshot;
         for (const user of await deps.store.users.records.listAdmitted())
             specs.enqueue(user.uid);
+        for (const uid of refusals.keys())
+            mirrors.enqueue(uid);
         await deleteOrphans();
     }
     function needsSpec(uid, slug) {
