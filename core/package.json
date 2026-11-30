@@ -870,9 +870,9 @@
       "types": "./dist/http/bridge-log.d.ts",
       "default": "./dist/http/bridge-log.js"
     },
-    "./http-candidates/agent-control-callback-router": {
-      "types": "./dist/http-candidates/agent-control-callback-router.d.ts",
-      "default": "./dist/http-candidates/agent-control-callback-router.js"
+    "./http/agent-control-signatures": {
+      "types": "./dist/http/agent-control-signatures.d.ts",
+      "default": "./dist/http/agent-control-signatures.js"
     },
     "./http-candidates/workspace-commit-router": {
       "types": "./dist/http-candidates/workspace-commit-router.d.ts",
@@ -1561,8 +1561,8 @@
       "http/bridge-log": [
         "dist/http/bridge-log.d.ts"
       ],
-      "http-candidates/agent-control-callback-router": [
-        "dist/http-candidates/agent-control-callback-router.d.ts"
+      "http/agent-control-signatures": [
+        "dist/http/agent-control-signatures.d.ts"
       ],
       "http-candidates/workspace-commit-router": [
         "dist/http-candidates/workspace-commit-router.d.ts"

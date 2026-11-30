@@ -1,7 +1,7 @@
 import { signingKey as ROUTER_KEY, verificationKey } from "../../../test-setup/signature-keys.js";
 import http from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
-import { signAgentControlRouterRequest } from "@octogee/core/http-candidates/agent-control-callback-router";
+import { signAgentControlRouterRequest } from "@octogee/core/http/agent-control-signatures";
 import { createMattermostInteractionProxyHandler } from "../mattermost-interaction-proxy.js";
 
 const servers: http.Server[] = [];
