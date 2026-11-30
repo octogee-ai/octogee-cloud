@@ -24,6 +24,7 @@ import {
 
 const MAX_POST_MESSAGE = 16_384;
 const MAX_LOOKUP_BATCH = 200;
+const MAX_TEAM_DISPLAY_NAME = 64;
 
 function isConflictError(error: unknown): boolean {
   const status = typeof error === "object" && error !== null
@@ -319,6 +320,28 @@ export function mountPlatformMattermostAdminRoutes(router: Router, deps: Platfor
 
   router.delete("/mattermost/channels/:channelId/members/:mmUserId", handleRemoveChannelMember);
   router.delete("/mattermost/channels/:channelId/members", handleRemoveChannelMember);
+
+  router.patch("/mattermost/teams/:teamId", asyncRoute(async (req, res) => {
+    const teamId = param(req, "teamId");
+    const body = isPlainObject(req.body) ? req.body : {};
+    const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
+    if (!isValidMmId(teamId) || displayName.length === 0 || displayName.length > MAX_TEAM_DISPLAY_NAME) {
+      res.status(400).json({ error: "invalid_team_patch_input" });
+      return;
+    }
+    try {
+      await mm()(`/teams/${encodeURIComponent(teamId)}/patch`, "PUT", {
+        display_name: displayName,
+      });
+      res.json({ ok: true, teamId, displayName });
+    } catch (error) {
+      if (isNotFoundError(error)) {
+        res.status(404).json({ error: ERR_NOT_FOUND });
+        return;
+      }
+      throw error;
+    }
+  }));
 
   router.post("/mattermost/teams/:teamId/members", asyncRoute(async (req, res) => {
     const teamId = param(req, "teamId");

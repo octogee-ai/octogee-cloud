@@ -719,6 +719,34 @@ describe("/internal/platform extended API", () => {
     });
     expect(addTeamMember.status).toBe(200);
 
+    const patchTeam = await dispatch(app, {
+      method: "PATCH",
+      path: `/internal/platform/mattermost/teams/${MM_TEAM_ID}`,
+      body: { displayName: "  Alice Studio  " },
+    });
+    expect(patchTeam.status).toBe(200);
+    expect(patchTeam.body).toEqual({ ok: true, teamId: MM_TEAM_ID, displayName: "Alice Studio" });
+    expect(mmApi).toHaveBeenCalledWith(
+      `/teams/${MM_TEAM_ID}/patch`,
+      "PUT",
+      { display_name: "Alice Studio" },
+    );
+
+    const badTeamPatch = await dispatch(app, {
+      method: "PATCH",
+      path: `/internal/platform/mattermost/teams/${MM_TEAM_ID}`,
+      body: { displayName: "x".repeat(65) },
+    });
+    expect(badTeamPatch.status).toBe(400);
+
+    mmApi.mockRejectedValueOnce(Object.assign(new Error("not found"), { status: 404 }));
+    const missingTeamPatch = await dispatch(app, {
+      method: "PATCH",
+      path: `/internal/platform/mattermost/teams/${MM_TEAM_ID}`,
+      body: { displayName: "Missing" },
+    });
+    expect(missingTeamPatch.status).toBe(404);
+
     const postAsCoach = await dispatch(app, {
       method: "POST",
       path: "/internal/platform/mattermost/posts",
