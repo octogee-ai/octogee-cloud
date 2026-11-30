@@ -287,14 +287,19 @@ merge commit on main and track its Checks, Build main and Kind smoke runs
 separately before opening the downstream `octogee` pin PR so downstream checks
 reuse `octogee-cloud` Checks results.
 
-In Octogee, advance the `platform` submodule and `ci/gateway-upstream.json` to
-the verified cloud build. Keep the hosted workspace UI snapshot on its own
-source and send meaningful UI changes through a separate product PR. Track
-the product's `Build main` for platform images and Node/npm reuse, and track
-`Build gateway` for the Gateway and Builder release. The Gateway workflow
-consumes the qualified stock images on GHCR and triggers `Build cloud VM`
-after success. Environment selection and rollout are a separate operator
-step.
+Once Octogee's independent Gateway publisher is available, dispatch the build
+workflow with the verified cloud SHA:
+
+```sh
+gh workflow run gateway-release.yml --repo octogee-ai/octogee --ref main -f platform_sha=<verified-cloud-sha>
+```
+
+Track `Build gateway` for the hosted Gateway and Builder release. It consumes
+the qualified stock images on GHCR, publishes the existing release manifest
+under the Cloud SHA, and triggers `Build cloud VM` after success. Keep the
+hosted workspace UI snapshot on its own source and send meaningful UI changes
+through a separate product PR. Operators can select the published release SHA
+once the workflow qualifies it.
 
 ## Current Gateway overlay
 
