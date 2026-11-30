@@ -520,6 +520,7 @@ async function applyRemainingByosubSignal(
     byosubSecretName(uid, remainingProvider.provider),
   );
   triggerUnifiedByosSync({
+    uid,
     gatewayId: resolved.gatewayId,
     slug: resolved.slug,
     provider: remainingProvider.entry.id,
@@ -661,7 +662,7 @@ async function revokeStoredSubscription(req: Request, uid: string, entry: ModelC
   }
   await retargetSubscriptionModels(uid, entry.id, remainingProvider?.entry.id ?? null);
   if (syncSubscription && resolved) {
-    if (remainingProvider) triggerUnifiedByosSync({ ...resolved, provider: remainingProvider.entry.id });
+    if (remainingProvider) triggerUnifiedByosSync({ uid, ...resolved, provider: remainingProvider.entry.id });
     else triggerUnifiedByosOffSync(req, resolved);
   }
 }
