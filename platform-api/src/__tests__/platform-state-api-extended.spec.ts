@@ -1483,6 +1483,19 @@ describe("/internal/platform extended API", () => {
     expect(ghNotReadyArchive.status).toBe(409);
     expect(ghNotReadyArchive.body).toEqual({ error: "external_repo_not_supported" });
 
+    const bundleArchive = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/archive?ref=a1b2c3d4e5f6&format=bundle",
+    });
+    expect(bundleArchive.status).toBe(200);
+    expect(giteaFetchArchive).toHaveBeenLastCalledWith({
+      org: "alice",
+      repo: "demo",
+      ref: "a1b2c3d4e5f6",
+      format: "bundle",
+    });
+    expect(bundleArchive.headers["content-disposition"]).toBe('attachment; filename="demo.bundle"');
+
     const ghNotReadyCommits = await dispatch(app, {
       method: "GET",
       path: "/internal/platform/workspaces/alice/projects/ghnotready/commits",

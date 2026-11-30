@@ -57,7 +57,7 @@ async function defaultFetchGiteaArchive(input: {
   org: string;
   repo: string;
   ref: string;
-  format: "tar.gz" | "zip";
+  format: "tar.gz" | "zip" | "bundle";
 }): Promise<{ status: number; contentType: string; body: Buffer } | null> {
   const baseUrl = new URL(GITEA_URL);
   if (
@@ -631,7 +631,7 @@ function mountProjectFileRoutes(router: Router, deps: PlatformStateApiDeps): voi
       return;
     }
     const formatRaw = queryString(req, "format") ?? "tar.gz";
-    if (formatRaw !== "tar.gz" && formatRaw !== "zip") {
+    if (formatRaw !== "tar.gz" && formatRaw !== "zip" && formatRaw !== "bundle") {
       res.status(400).json({ error: "invalid_archive_format" });
       return;
     }

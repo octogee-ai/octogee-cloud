@@ -61,7 +61,7 @@ export interface PlatformStateApiDeps {
     org: string;
     repo: string;
     ref: string;
-    format: "tar.gz" | "zip";
+    format: "tar.gz" | "zip" | "bundle";
   }) => Promise<{ status: number; contentType: string; body: Buffer } | null>;
   readonly writeGiteaFile?: (input: {
     sudoUser: string;
