@@ -2,8 +2,49 @@
 
 Octogee uses a released OpenClaw tag or an explicitly selected main snapshot,
 plus the smallest overlay justified by demonstrated product gaps. `current.json` selects
-two write-once GCS artifacts. Build main resolves their generations and produces
-an immutable, digest-addressed image family. Building never deploys TEST or PROD.
+two write-once package archives. Build main downloads them from the pinned
+release and produces an immutable, digest-addressed image family. Building
+never deploys TEST or PROD.
+
+## Maintaining the pin
+
+The patch inventory, what each retained patch does for the platform and what
+removes it, is in [OpenClaw compatibility](../../docs/openclaw-compatibility.md).
+This README is the procedure and the evidence for each refresh.
+
+**Who updates it.** A maintainer opens one Octogee pull request that changes
+`current.json` and records the refresh in [Current Gateway overlay](#current-gateway-overlay).
+Nothing updates the pin automatically. The steps below need the overlay fork,
+the package bucket and the release mirror, which pull request jobs cannot
+reach, so the author runs them and records the results in the pull request.
+
+**What it pins.** `sourceSha` is the exact overlay commit the packages were
+built from. `openclawObject` and `mattermostObject` name the two archives, and
+`openclawSha256` and `mattermostSha256` are their full hashes; each object name
+ends in the first eight characters of its hash. `releaseRepository` and
+`releaseTag` name the GitHub release that mirrors both archives.
+
+**How the source revision is verified.** The full build writes
+`dist/build-info.json`, whose `commit` must equal the clean overlay checkout's
+`HEAD`, and that commit is `sourceSha`. The release tag must point at the same
+commit. Installing the root and Mattermost archives together must report that
+build-info for core, Codex, Parallel and Mattermost alike.
+
+**Which checks validate it.**
+
+- Build main's "Stage the pinned OpenClaw build" step runs `fetch-release.mjs`,
+  which refuses a pin without full hashes or whose object names do not match
+  them, and refuses a downloaded archive whose SHA-256 differs from the pin.
+  `scripts/__tests__/openclaw-release.spec.ts` covers those refusals.
+- The gateway base image build (`gateway/Dockerfile.base`) installs the staged
+  archives and fails unless the bundled Codex and Parallel plugins install from
+  the staged OpenClaw package and carry its version.
+- The `core` check qualifies `core/src/agent-store-routines.json` against
+  `sourceSha` (`scripts/ci/core-postgres.mjs`) and fails on drift, and
+  `scripts/__tests__/openclaw-browser-resources-provenance.spec.ts` fails when
+  gateway-edge's Browser resources name a different source.
+- Kind smoke installs the resulting images and runs the shared and isolated
+  gateway smokes.
 
 ## Refresh a tag or selected main snapshot
 
