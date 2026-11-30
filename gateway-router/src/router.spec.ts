@@ -6,9 +6,7 @@ import WebSocket, { WebSocketServer } from "ws";
 import {
   createGatewayRouter,
   gatewaySurfaceTarget,
-} from "../public-router";
-import {
-} from "@octogee/shared/types/gateway-releases";
+} from "./router.js";
 
 const servers: http.Server[] = [];
 
@@ -114,12 +112,12 @@ describe("gatewaySurfaceTarget", () => {
     expect(gatewaySurfaceTarget({
       url: "/g/walter/byosub/health",
       namespace: "octogee",
-    })?.surface).toBe("api");
+    })).toMatchObject({ surface: "api" });
     expect(gatewaySurfaceTarget({
       host: "localhost:3001",
       url: "/g/walter/byosub/health",
       namespace: "octogee",
-    })?.surface).toBe("api");
+    })).toMatchObject({ surface: "api" });
   });
 });
 

@@ -1,6 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { createVmRoutesResolver, parseVmRoutes } from "../vm-routes.js";
-import { gatewaySurfaceTarget } from "../public-router.js";
+import { createVmRoutesResolver, parseVmRoutes } from "./vm-routes.js";
 
 describe("parseVmRoutes", () => {
   it("accepts a gatewayId -> ip object and rejects anything else", () => {
@@ -31,19 +30,13 @@ describe("createVmRoutesResolver", () => {
     return { resolve, readFile, log, logInfo };
   }
 
-  it("routes a listed gateway to its VM and leaves others to the default origin", () => {
-    const files = { "/routes.json": { text: '{"b-x":"172.20.0.9"}', mtime: 1 } };
+  it("routes a listed gateway to its VM and leaves others unresolved", () => {
+    const files = { "/routes.json": { text: '{"b-x":"172.20.0.9","b-v6":"fd00::9"}', mtime: 1 } };
     const { resolve, readFile } = resolver(files);
     expect(resolve("b-x")).toBe("http://172.20.0.9:3001");
+    expect(resolve("b-v6")).toBe("http://[fd00::9]:3001");
     expect(resolve("b-y")).toBeUndefined();
     expect(readFile).toHaveBeenCalledTimes(1);
-
-    const target = gatewaySurfaceTarget({
-      url: "/g/b-x/chat?x=1",
-      namespace: "octogee-test",
-      targetOriginForGateway: (_surface, id) => resolve(id) ?? `http://gateway-edge-${id}.octogee-test.svc.cluster.local:3001`,
-    });
-    expect(target).toMatchObject({ origin: "http://172.20.0.9:3001", path: "/api/g/b-x/chat?x=1" });
   });
 
   it("reloads when the file changes, empties when it disappears, and keeps the last good table on a bad write", () => {

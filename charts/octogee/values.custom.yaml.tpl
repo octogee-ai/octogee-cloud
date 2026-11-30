@@ -79,6 +79,9 @@ gateway-edge:
     enabled: false
   image:
     repository: __AR_REPOSITORY__/gateway-edge
+  router:
+    image:
+      repository: __AR_REPOSITORY__/gateway-router
   env:
     FIREBASE_PROJECT_ID: "__FIREBASE_PROJECT__"
     GCLOUD_PROJECT: "__FIREBASE_PROJECT__"

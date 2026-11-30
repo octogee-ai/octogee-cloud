@@ -57,6 +57,17 @@ describe("operator Helm release selection", () => {
     expect(without[key]).toBeUndefined();
   });
 
+  it("pins the gateway router to the selected family only when that family built it", async () => {
+    const withRouter = structuredClone(manifest);
+    withRouter.surfaces.platform["gateway-router"] = `sha256:${"f".repeat(64)}`;
+    const values = JSON.parse(await renderReleaseHelmValues(sourceSha, { resolveManifest: async () => withRouter }));
+    expect(values["gateway-edge"].router.image).toEqual({
+      repository: `${manifest.repository}/gateway-router`, tag: sourceSha.slice(0, 7), digest: `sha256:${"f".repeat(64)}`,
+    });
+    const without = JSON.parse(await renderReleaseHelmValues(sourceSha, { resolveManifest: async () => manifest }));
+    expect(without["gateway-edge"].router).toBeUndefined();
+  });
+
   it("gives Shared allocation the exact canonical family used by user deployment", async () => {
     const selected = structuredClone(manifest);
     selected.surfaces.gateway["octogee-gateway-builder"] = `sha256:${"d".repeat(64)}`;

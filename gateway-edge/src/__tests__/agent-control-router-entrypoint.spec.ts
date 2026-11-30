@@ -8,16 +8,13 @@ const gatewayEdgeRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../.."
 
 const agentControlRouterKey = generateKeyPairSync("ed25519").privateKey.export({ type: "pkcs8", format: "pem" }).toString();
 
-describe("gateway-edge router entrypoints", () => {
-  it.each([
-    { mode: "router", modeEnv: {} },
-    { mode: "agent-control-router", modeEnv: { AGENT_CONTROL_ROUTER_KEY: agentControlRouterKey } },
-  ])("boots $mode mode without sidecar-only env", ({ mode, modeEnv }) => {
+describe("gateway-edge Mattermost callback router entrypoint", () => {
+  it("boots agent-control-router mode without sidecar-only env", () => {
     const env = {
       ...process.env,
-      ...modeEnv,
+      AGENT_CONTROL_ROUTER_KEY: agentControlRouterKey,
       NODE_ENV: "production",
-      GATEWAY_EDGE_MODE: mode,
+      GATEWAY_EDGE_MODE: "agent-control-router",
       K8S_NAMESPACE: "octogee-test",
       PORT: "0",
     };

@@ -266,6 +266,10 @@
       "types": "./dist/server/user-claim.d.ts",
       "default": "./dist/server/user-claim.js"
     },
+    "./server/vm-routes": {
+      "types": "./dist/server/vm-routes.d.ts",
+      "default": "./dist/server/vm-routes.js"
+    },
     "./types/native-mobile": {
       "types": "./dist/types/native-mobile.d.ts",
       "default": "./dist/types/native-mobile.js"
@@ -464,6 +468,9 @@
       ],
       "server/user-claim": [
         "dist/server/user-claim.d.ts"
+      ],
+      "server/vm-routes": [
+        "dist/server/vm-routes.d.ts"
       ]
     }
   },

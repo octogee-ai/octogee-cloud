@@ -43,7 +43,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: gateway-router
-          image: "{{ required "gateway-edge.image.repository is required" .Values.image.repository }}:{{ required "gateway-edge.image.tag is required" .Values.image.tag }}@{{ required "gateway-edge.image.digest is required" .Values.image.digest }}"
+          {{- $image := $router.image | default dict }}
+          image: "{{ required "gateway-edge.router.image.repository is required" $image.repository }}:{{ required "gateway-edge.router.image.tag is required" $image.tag }}@{{ required "gateway-edge.router.image.digest is required" $image.digest }}"
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
@@ -61,8 +62,6 @@ spec:
               value: {{ (.Values.global).logLevel | default "info" | quote }}
             - name: LOG_KEEP_LONG_IDENTIFIERS
               value: {{ (.Values.global).logKeepLongIdentifiers | default false | quote }}
-            - name: GATEWAY_EDGE_MODE
-              value: "router"
             - name: PORT
               value: {{ printf "%v" ($router.port | default .Values.port) | quote }}
             - name: K8S_NAMESPACE

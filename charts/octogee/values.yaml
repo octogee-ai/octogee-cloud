@@ -251,6 +251,11 @@ gateway-edge:
     repository: ghcr.io/octogee-ai/octogee-cloud/gateway-edge
     tag: ""
     digest: ""
+  router:
+    image:
+      repository: ghcr.io/octogee-ai/octogee-cloud/gateway-router
+      tag: ""
+      digest: ""
   replicas: 1
   port: 3001
   serviceAccountName: octogee-gateway

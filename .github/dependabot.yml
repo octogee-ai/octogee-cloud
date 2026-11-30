@@ -7,6 +7,7 @@ updates:
       - /core/src/templates/project-seeds/vite-static
       - /core-testing
       - /gateway-edge
+      - /gateway-router
       - /fleet-controller
       - /gateway/extensions/platform/octogee-access-tools
       - /gateway/extensions/platform/octogee-activity-tools

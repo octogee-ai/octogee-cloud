@@ -19,6 +19,7 @@ describe("platform image Dockerfiles", () => {
     expect(dockerfiles).toEqual(expect.arrayContaining([
       "fleet-controller/Dockerfile",
       "gateway-edge/Dockerfile",
+      "gateway-router/Dockerfile",
       "gateway/Dockerfile",
       "gateway/Dockerfile.base",
       "llm-broker/Dockerfile",
@@ -40,6 +41,7 @@ describe("platform image Dockerfiles", () => {
     expect(installs.filter((dir) => dir === "gateway-edge")).toHaveLength(2);
     expect(installs.filter((dir) => dir === "llm-broker")).toHaveLength(2);
     expect(installs.filter((dir) => dir === "npm-cache-proxy")).toHaveLength(2);
+    expect(installs.filter((dir) => dir === "gateway-router")).toHaveLength(2);
     expect(installs).toEqual(expect.arrayContaining(["fleet-controller", "gateway-supervisor", "shared"]));
   });
 

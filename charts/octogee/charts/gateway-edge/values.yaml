@@ -16,6 +16,10 @@ serviceAccountName: octogee-gateway
 
 router:
   enabled: true
+  image:
+    repository: ghcr.io/octogee-ai/octogee-cloud/gateway-router
+    tag: ""
+    digest: ""
   serviceName: gateway-router
   replicas: 2
   port: 3001

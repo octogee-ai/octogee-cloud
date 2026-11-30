@@ -1,5 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
-import { isValidGatewayId } from "@octogee/shared/types/glm";
+import { isValidGatewayId } from "../types/glm.js";
 
 export type VmRoutes = Record<string, string>;
 

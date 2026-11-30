@@ -13,6 +13,7 @@ export const IMAGE_BUILDS = {
   "product-controller": { dockerfile: "product/controller/Dockerfile", context: "." },
   "provisioning-service": { dockerfile: "platform/provisioning-service/Dockerfile", context: PLATFORM_CONTEXT },
   "npm-cache-proxy": { dockerfile: "platform/npm-cache-proxy/Dockerfile", context: PLATFORM_CONTEXT },
+  "gateway-router": { dockerfile: "platform/gateway-router/Dockerfile", context: PLATFORM_CONTEXT },
 };
 
 export const productContext = (cwd = process.cwd()) => (existsSync(join(cwd, PRODUCT_ROOT)) ? { product: PRODUCT_ROOT } : {});
