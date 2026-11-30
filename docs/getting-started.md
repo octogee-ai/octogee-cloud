@@ -5,7 +5,7 @@ It takes a self-hosted operator from a full platform installation to two people
 signed in to Project home, sharing a private Mattermost channel and reviewing
 a commit in Gitea.
 
-For a single-agent trial, continue below. The local foundation runs one
+To run a single agent locally, continue below. The foundation runs one
 OpenClaw gateway, Mattermost, and Gitea in Docker on your machine.
 
 ## Choose your installation
