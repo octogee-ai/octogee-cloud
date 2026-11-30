@@ -18,11 +18,11 @@ on Google Compute Engine.
 | Path | What it is |
 | --- | --- |
 | [`image/`](image/README.md) | The reproducible VM image build: `build.sh`, the in-guest `pipeline.sh` and `customize.sh`, the boot test `test.sh`, the guest overlay in `image/rootfs/` (systemd units, Chromium policy, SSH key installer), and Python tests for the overlay's scripts |
-| `rootfs/` | The desktop session scripts and assets the VM image and the container recipe share: `octo-desktop-session`, `octo-desktop-control` (the control API), `octo-desktop-browser`, `octo-desktop-style`, and the session's themes and plugins under `rootfs/usr/share/omarchy/octo-desktop/` |
+| `rootfs/` | The desktop session scripts and assets the VM image and the development container share: `octo-desktop-session`, `octo-desktop-control` (the control API), `octo-desktop-browser`, `octo-desktop-style`, and the session's themes and plugins under `rootfs/usr/share/omarchy/octo-desktop/` |
 | `acceptance/` | Acceptance scripts run against a booted desktop: accessibility, browser, native computer use, resize |
-| `Dockerfile`, `docker-compose*.yml`, `measure.sh` | A container recipe that runs the same session in Docker, for development and measurement |
+| `Dockerfile`, `docker-compose*.yml`, `measure.sh` | The [development container](docs/development-container.md): the same session in Docker, for development and measurement |
 | `hobby/` | A separate experiment: an X11 desktop inside the isolated gateway image under gVisor, with its benchmark |
-| [`docs/container-recipe.md`](docs/container-recipe.md) | Working notes from the spike that led to the image: the container recipe, the Control UI panels, the browser and computer acceptance, the control API and measurements |
+| [`docs/session.md`](docs/session.md) | The desktop session: the Control UI panels, the control API, Chromium, and the OpenClaw browser and computer acceptance |
 
 ## How it runs
 
@@ -100,5 +100,5 @@ cd desktop
 OCTO_COMPOSITOR=labwc docker compose up --build
 ```
 
-[`docs/container-recipe.md`](docs/container-recipe.md#run) explains the
-compositor choice and the ports.
+[The development container guide](docs/development-container.md) explains the
+compositor choice, the ports and how it differs from the VM.
