@@ -290,4 +290,15 @@ it("reports Free house-model spend windows at zero credit and a balance when cre
     meter: { kind: "balance", balanceUsd: 0 },
     throttle: { blocked: true, reason: "balance_exhausted" },
   });
+
+  resolve.mockResolvedValueOnce({
+    rail: "prepaid_balance",
+    limits: { spendWindowUsd: null, spendWeekUsd: null, requestsPerMinute: null },
+    policy: { freeTier: false, houseFallback: true },
+  });
+  const unmetered = await read();
+  expect(unmetered.body.spend).toMatchObject({
+    meter: { kind: "unmetered" },
+    throttle: { blocked: false, reason: "house_only" },
+  });
 });

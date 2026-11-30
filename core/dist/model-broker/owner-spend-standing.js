@@ -40,6 +40,8 @@ function ownerSpendMeter(input) {
             window: reading(input.windowCostUsd, profile.spendWindowUsd, usageWindowStartMs(input.now) + MODEL_BROKER_USAGE_WINDOW_MS),
         };
     }
+    if (profile?.freeTier && !profile.windowBudgets)
+        return { kind: "unmetered" };
     if (input.balanceUsd !== null)
         return { kind: "balance", balanceUsd: cents(input.balanceUsd) };
     return { kind: "unmetered" };
@@ -92,12 +94,14 @@ function profileFromGrant(grant, now, balanceUsd) {
     const usesPrepaidRail = grant.rail === PREPAID_BALANCE_RAIL_ID;
     const houseFallback = grant.policy.houseFallback || (usesPrepaidRail && grant.policy.freeTier);
     const houseOnly = grant.policy.freeTier || (usesPrepaidRail && houseFallback && (balanceUsd ?? 0) <= 0);
+    const hasSpendLimit = grant.limits.spendWeekUsd !== null || grant.limits.spendWindowUsd !== null;
+    const usesSpendWindows = grant.rail === SPEND_WINDOW_RAIL_ID || (usesPrepaidRail && houseOnly);
     const budget = grant.fundedBudget;
     return {
         rail: grant.rail,
         spendWindowUsd: grant.limits.spendWindowUsd ?? UNMETERED_USD,
         spendWeekUsd: grant.limits.spendWeekUsd ?? UNMETERED_USD,
-        windowBudgets: grant.rail === SPEND_WINDOW_RAIL_ID || (usesPrepaidRail && houseOnly),
+        windowBudgets: hasSpendLimit && usesSpendWindows,
         freeTier: houseOnly,
         houseFallback,
         fundedBudget: budget ? { ...budget, ...resolveFundedBudgetCap(budget, now) } : null,
