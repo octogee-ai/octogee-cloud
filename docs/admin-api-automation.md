@@ -468,10 +468,10 @@ this table against them.
 | `assignment-changed` | The operation id does not match the user's current source assignment. | `placement-migrations` |
 | `roll-not-eligible` | The roll recovery is not eligible. | `roll-recovery` |
 | `drain-move-not-supersedable` | The drain move cannot be superseded. | `supersede` |
-| `fleet-state-changed` | A fleet state fence changed, such as a source epoch, a target heartbeat or a previous recovery. | `recover`, `runtime-reset`, `restore-serving` |
+| `fleet-state-changed` | A fleet state fence changed, such as a source epoch, a target heartbeat or a previous recovery. | `recover`, `runtime-reset`, `restore-serving`, `schedule-restore` |
 | `fence-mismatch` | A stored record changed under the verb's fence. | all |
 | `source-recovery-pending` | The activation operation is still recovering its source. | `retire-owned`, `activation-lease/fail`, `recover-unreachable`, `isolated-gateway/allocate` |
-| `user-missing` | The user does not exist. | isolated verbs, `restore-serving` |
+| `user-missing` | The user does not exist. | isolated verbs, `restore-serving`, `schedule-restore` |
 | `user-slug-missing` | The user has no slug. | `isolated-gateway/allocate` |
 | `lease-missing` | The user has no activation lease. | `activation-lease/complete` |
 | `gateway-not-owned` | The gateway is not owned by the user. | `retire-owned`, `recover-unreachable` |
@@ -481,11 +481,12 @@ this table against them.
 | `sizing-key-changed` | The user's sizing key changed during the call. | isolated verbs |
 | `initial-release-conflict` | The gateway's initial release conflicts. | `isolated-gateway/allocate` |
 | `source-not-stranded` | The user has no quiescing assignment left by a failed move of that user out of that gateway. | `restore-serving` |
-| `migration-in-flight` | The move that closed the source is pending or running again, or another operation for the user or for the source gateway is pending or running. | `restore-serving` |
+| `migration-in-flight` | The move that closed the source is pending or running again, or another operation for the user or for the source gateway is pending or running. | `restore-serving`, `schedule-restore` |
 | `rollback-not-proven` | The failed move committed its cutover, holds forward state, its recorded steps do not show the target unmounted and only the source ingress left to resume, or an earlier attempt did not finish its rollback. | `restore-serving` |
-| `account-not-active` | The user's account is suspended, scheduled for deletion or being erased, so the user is not served. | `restore-serving` |
-| `source-gateway-retired` | The source gateway has no root or its desired status is `retired`; its ingress cannot be resumed. | `restore-serving` |
-| `source-gateway-paused` | The source gateway's desired status is `paused`; its ingress cannot be resumed until the gateway runs again. | `restore-serving` |
+| `account-not-active` | The user's account is suspended, scheduled for deletion or being erased, so the user is not served. | `restore-serving`, `schedule-restore` |
+| `source-gateway-retired` | The source gateway has no root or its desired status is `retired`; its ingress cannot be resumed. | `restore-serving`, `schedule-restore` |
+| `source-gateway-paused` | The source gateway's desired status is `paused`; its ingress cannot be resumed until the gateway runs again. | `restore-serving`, `schedule-restore` |
+| `schedule-transfer-missing` | The failed move stored no schedule transfer for its latest attempt, so there is nothing to restore. | `schedule-restore` |
 
 A `409` that carries `auditId` and no `code` is an `Idempotency-Key` replay. It
 answers with the audit of the earlier call instead of acting twice. With
@@ -1201,18 +1202,115 @@ Known limits:
   recovery. That user has no repair verb; the remaining operator action is to
   suspend the account.
 - After `schedulesRestored` `false` or `"unknown"`, a repeat of this route
-  answers `source-not-stranded`, and nothing in the platform restores the
-  schedules later. No Admin API route reads or restores a schedule transfer.
-  For `false`, the transfer stays in platform state under the user with the
-  migration id `mig-<failedMoveId>`; it holds each schedule's job definition
-  and agent, and its `restoreFailures`. Restoring by hand means reading that
-  record and creating those jobs again in the agent's scheduler on the source
-  gateway. For `"unknown"` there is no record; a schedule the snapshot
-  disabled is still on the source gateway and is enabled again by hand in the
-  agent's scheduler.
+  answers `source-not-stranded`. For `false`, the transfer stays in platform
+  state under the user with the migration id `mig-<failedMoveId>`, and
+  `POST /users/<uid>/schedule-restore/retry` restores it. For `"unknown"`
+  there is no record; a schedule the snapshot disabled is still on the source
+  gateway and is enabled again by hand in the agent's scheduler.
 - After the repair of an activation move, the failed operation still counts
   as recovering its source, and isolated gateway verbs for its target keep
   answering `source-recovery-pending`. That clears when the fleet controller
   re-arms the operation as a source-only recovery and it completes, which the
   repaired state still allows, or when the failed operation leaves the journal
   30 days after it failed.
+
+## `GET /users/<uid>/schedule-restore`, `POST /users/<uid>/schedule-restore/retry` and `POST /users/<uid>/schedule-restore/release`
+
+Inspect and retry the restore of the schedule transfer a failed move recorded,
+once its source serves the user again under that move, as after
+`restore-serving` answered `schedulesRestored: false`, and release the fence a
+retry left when the gateway's answer was lost.
+
+`GET` and `retry` find the transfer from the user's assignment, checked in one
+read-only transaction:
+
+- The user has exactly one assignment, it is `serving`, it is on the gateway
+  the user is assigned to and carries the user's slug.
+- The operation that last wrote that assignment is a `failed` `migrate-user`
+  of this user out of that gateway, with a recorded start. A `pending` or
+  `running` one is refused with `migration-in-flight`; anything else with
+  `fleet-state-changed`.
+
+The transfer is the one stored under the user with the migration id
+`mig-<failedMoveId>`. One restored before the move's latest attempt started
+belongs to an earlier attempt and counts as none.
+
+`GET` answers
+`{uid, slug, gatewayId, epoch, failedMoveId, migrationId, attemptStartedAt, transfer, schedules, restoreAttemptedAt, restoreFailures, retryFence}`.
+`transfer` is `"none"` (the latest attempt stored no transfer), `"unresolved"`
+(stored and not restored) or `"restored"`. `schedules` counts the stored
+schedules, and `restoreAttemptedAt` and `restoreFailures` come from the last
+restore attempt. `retryFence` is `{auditId, takenAt, outcome}` while a retry
+holds the user's restore fence, and `null` otherwise. `outcome` is
+`"unknown"` after the gateway's answer was lost, and `"pending"` while a retry
+runs or after a fleet controller stopped mid-call without recording an
+outcome. It changes nothing and journals nothing.
+
+`POST .../retry` takes no body. On top of the checks above it requires the
+source gateway's desired status to be `running` or `draining`, an active
+account, no restore, source transfer or migration fence on the user, and no
+other `pending` or `running` operation for the user or the source gateway. A
+transfer of `"none"` is refused with `schedule-transfer-missing`. While a
+retry's fence is held, whatever the transfer's state, the retry is refused
+with `fleet-state-changed` and an `error` that names the retry's audit and
+says that an operator must confirm the gateway finished restoring and release
+the fence. A refusal found before the journal entry is not journaled.
+
+It journals the retry as an audit with the mutation `retry-schedule-restore`,
+then checks again and refuses with `fleet-state-changed` if the assignment's
+gateway, epoch, slug or failed move changed since the first read. A transfer
+already `"restored"` answers without calling the gateway, so a repeat is safe.
+
+Otherwise, in the same transaction as that check, it sets the user's restore
+fence to `{kind: "schedule-restore-retry", auditId, uid, gatewayId,
+failedMoveId, takenAt, outcome: "pending"}`, then asks the source gateway to
+restore the transfer's schedules under the move's migration id, with a 60
+second timeout. The gateway keeps a schedule that already exists, and the
+transfer records the attempt and its failures, and is marked restored when
+every schedule is back. While the fence is held, every step that moves the
+user refuses, as it does during a restore: a move cannot set its migration
+phase or mark the source `quiescing`, so it cannot snapshot the source's
+schedules while the gateway may still be adding them.
+
+- When the gateway answers, with every schedule restored, with failures for
+  some, or with an error, the retry clears the fence, only if it is still the
+  one it set.
+- When the answer is lost (a timeout or a transport failure), the gateway may
+  still be restoring: it does not stop when the caller goes away. The fence
+  stays held with `outcome: "unknown"`, with no expiry, until an operator
+  releases it.
+- A fence that cannot be cleared or updated is logged as an error and fails
+  the audit.
+
+The answer is
+`{uid, slug, gatewayId, failedMoveId, operationId, schedulesRestored, alreadyRestored, fence}`.
+`operationId` is the journal audit. `schedulesRestored` is `true` when the
+transfer is restored, `false` when the gateway did not restore every schedule,
+and `"unknown"` when its answer was lost. `alreadyRestored` is `true` when no
+gateway call was needed. `fence` is `"released"`, `"held-outcome-unknown"`, or
+`"none"` when no fence was taken. The audit's outcome is `partial` unless
+`schedulesRestored` is `true`; its `details` are `{schedulesRestored}`, and
+`{schedulesRestored: "unknown", fence: "held-outcome-unknown"}` when the
+answer was lost.
+
+`POST .../release` takes `{"expectedAuditId": "<audit of the retry>"}`. Before
+calling it, confirm the gateway is no longer restoring the user's schedules,
+for example from its logs or by checking that the scheduler on the source
+gateway holds the transfer's jobs. It clears the user's restore fence only
+when the fence is a schedule restore retry's and its `auditId` is
+`expectedAuditId`, by compare-and-set, whatever its `outcome`. It does not
+check the assignment, the move or the transfer. It journals an audit with the
+mutation `release-schedule-restore-fence` and answers
+`{uid, releasedAuditId, outcome, takenAt, operationId}`. After it, a retry
+can run again; restoring is safe to repeat, because the gateway keeps the
+schedules it already restored.
+
+| Answer | Meaning |
+|---|---|
+| `400` | `release` without a non-empty `expectedAuditId`. Nothing is journaled. |
+| `404` | The user does not exist. Nothing is journaled. |
+| `409` `precondition-failed` | A check above does not hold; `reasonCode` is `fleet-state-changed`, `migration-in-flight`, `account-not-active`, `source-gateway-retired`, `source-gateway-paused`, `schedule-transfer-missing` or `user-missing`. `GET` refuses only for the assignment and operation checks. `release` refuses with `fleet-state-changed` when the user holds no restore fence, one that is not a schedule restore retry's, or one with another `auditId`. |
+
+With `?dryRun=true`, `retry` and `release` run their checks and answer the
+plan or the same `409` without writing anything. An `Idempotency-Key`
+identifies one attempt, as for `restore-serving`.

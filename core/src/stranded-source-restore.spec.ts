@@ -4,15 +4,21 @@ import { GLM_OPERATIONS_COLLECTION } from "@octogee/shared/types/glm";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 
 import { MigrationRpcError, MigrationTransportError, type MigrationClient } from "./fleet-migration-client.js";
-import { setWorkspaceMigrationPhase } from "./fleet-state.js";
+import { markAssignmentState, setWorkspaceMigrationPhase } from "./fleet-state.js";
 import { PlacementPreconditionFailed } from "./placement-refusal.js";
 import {
   StrandedSourceGatewayCallFailed,
   StrandedSourceResumeFailed,
+  readScheduleRecovery,
+  readScheduleRestoreRetry,
+  releaseScheduleRestoreRetryFence,
   readStrandedSource,
   restoreStrandedSourceServing,
+  retryScheduleRestore,
+  scheduleRestoreRetryOutcome,
   strandedSourceGatewayCalls,
   strandedSourceRestoreOutcome,
+  type ScheduleRestoreAnswer,
   type ScheduleTransferRestored,
   type SourceHome,
 } from "./stranded-source-restore.js";
@@ -80,7 +86,7 @@ function openclaw(records: Records): Row {
 function harness(
   records: Records,
   resume: () => Promise<void> = async () => undefined,
-  schedules: () => Promise<ScheduleTransferRestored> = async () => "none",
+  schedules: () => Promise<ScheduleRestoreAnswer> = async () => "none",
   sourceHome: () => Promise<SourceHome> = async () => "present",
   discardTarget: () => Promise<{ wasMounted: boolean }> = async () => ({ wasMounted: false }),
 ) {
@@ -456,6 +462,15 @@ describe("the schedules the failed move took off the source", () => {
     });
   });
 
+  it("are reported as not restored when the gateway's answer to their restore is lost", async () => {
+    const h = harness(stranded(), async () => undefined, async () => "outcome-unknown");
+
+    const restored = await h.restore();
+
+    expect(restored).toMatchObject({ state: "serving", schedulesRestored: false });
+    expect(h.log).toHaveBeenCalledWith(expect.stringContaining("the gateway's answer to the restore was lost"));
+  });
+
   it("are not touched when the ingress does not resume", async () => {
     const h = harness(stranded(), async () => { throw new MigrationTransportError("/resume/shared-a transport failed: connect ECONNREFUSED"); });
 
@@ -617,6 +632,16 @@ describe("the calls the repair makes to the source gateway", () => {
     expect(g.abortImport.mock.calls).toEqual(["keys", "pre", "final"].map((mode) => [{ migrationId: `mig-${OP}`, gatewayId: TARGET, slug: SLUG, mode }]));
     expect(g.unmount.mock.calls).toEqual([[{ migrationId: `mig-${OP}`, gatewayId: TARGET, slug: SLUG }]]);
     expect(g.unmount.mock.invocationCallOrder[0]).toBeGreaterThan(g.abortImport.mock.invocationCallOrder[2]);
+  });
+
+  it("answer outcome-unknown, and leave the transfer unrestored, when the gateway's answer to the restore is lost", async () => {
+    const records = stranded();
+    records.set(TRANSFER, transfer());
+    const g = gateway(records, async () => { throw new MigrationTransportError("/schedules/shared-a timed out after 60000ms"); });
+
+    await expect(g.restoreSchedules()).resolves.toBe("outcome-unknown");
+
+    expect(records.get(TRANSFER)!.restoredTo).toBeUndefined();
   });
 
   it("record an empty transfer restored to the homeless source without calling the gateway", async () => {
@@ -1047,5 +1072,334 @@ describe("a move between shared gateways that failed at its final copy after the
     const refused = await refusal(harness(records).restore());
 
     expect(refused).toMatchObject({ reasonCode: "migration-in-flight" });
+  });
+});
+
+describe("the schedule restore of a failed move whose source serves again", () => {
+  const RECORDS = [{ sourceJobId: "job-1", agentId: `${SLUG}-main`, job: { name: "daily digest" } }];
+  const FAILURE = { name: "daily digest", agentId: `${SLUG}-main`, sourceJobId: "job-1", error: "scheduler answered 503" };
+  const INCOMPLETE: Row = { restoreAttemptedTo: SOURCE, restoreAttemptedAt: 4_000, restoreFailures: [FAILURE] };
+
+  async function servingAfterRestore(transfer: Row | null): Promise<Records> {
+    const records = stranded();
+    if (transfer !== null) {
+      records.set(TRANSFER, {
+        migrationId: `mig-${OP}`, slug: SLUG, sourceGatewayId: SOURCE, targetGatewayId: TARGET, records: RECORDS, skipped: [], snapshotAt: 1_400, ...transfer,
+      });
+    }
+    await harness(records, async () => undefined, async () => false).restore();
+    return records;
+  }
+
+  const AUDIT = "audit-retry-1";
+  const RETRY_NOW = 6_000;
+
+  function retrier(records: Records, restore: () => Promise<unknown> = async () => ({ created: 1, existing: 0, failed: [] }), now = RETRY_NOW) {
+    const schedules = vi.fn(restore);
+    const clientFor = vi.fn(async () => ({ schedules }) as unknown as MigrationClient);
+    const log = vi.fn();
+    const store = createDocumentFixtureStore(records, { serializeTransactions: true });
+    const calls = strandedSourceGatewayCalls({ store, clientFor, migrationIdFor: (operationId) => `mig-${operationId}`, log, now: () => 6_000 });
+    const deps = { store, restoreSourceSchedules: vi.fn(calls.restoreSourceSchedules), log, now: () => now };
+    return {
+      store, schedules, clientFor, deps, log,
+      read: () => readScheduleRecovery(store, UID),
+      retry: async () => retryScheduleRestore(deps, await readScheduleRestoreRetry(store, UID), AUDIT),
+      release: (expectedAuditId: string) => releaseScheduleRestoreRetryFence({ store, log }, UID, expectedAuditId),
+    };
+  }
+
+  const retryFence = (fields: Row = {}): Row => ({
+    kind: "schedule-restore-retry", auditId: AUDIT, uid: UID, gatewayId: SOURCE, failedMoveId: OP, takenAt: RETRY_NOW,
+    outcome: "pending", ...fields,
+  });
+
+  it("is reported unresolved after an incomplete restore, with the failures its last attempt recorded", async () => {
+    const r = retrier(await servingAfterRestore(INCOMPLETE));
+
+    await expect(r.read()).resolves.toEqual({
+      uid: UID, slug: SLUG, gatewayId: SOURCE, epoch: 3, failedMoveId: OP, migrationId: `mig-${OP}`, attemptStartedAt: 1_000,
+      transfer: "unresolved", schedules: 1, restoreAttemptedAt: 4_000, restoreFailures: [FAILURE], retryFence: null,
+    });
+    expect(r.clientFor).not.toHaveBeenCalled();
+  });
+
+  it("is retried on the serving source after an incomplete restore and recorded restored", async () => {
+    const records = await servingAfterRestore(INCOMPLETE);
+    const r = retrier(records);
+
+    const retried = await r.retry();
+
+    expect(retried).toEqual({ uid: UID, slug: SLUG, gatewayId: SOURCE, failedMoveId: OP, schedulesRestored: true, alreadyRestored: false, fence: "released" });
+    expect(r.schedules.mock.calls).toEqual([[{ migrationId: `mig-${OP}`, slug: SLUG, gatewayId: SOURCE, op: "restore", records: RECORDS }]]);
+    expect(records.get(TRANSFER)).toMatchObject({ restoredTo: SOURCE, restoredAt: 6_000, restoreFailures: [] });
+    expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving", updatedByOperationId: OP });
+    await expect(r.read()).resolves.toMatchObject({ transfer: "restored", restoreFailures: [] });
+    expect(scheduleRestoreRetryOutcome(retried)).toEqual({ outcome: "completed" });
+  });
+
+  it("answers a repeat from the recorded restore without calling the gateway again", async () => {
+    const r = retrier(await servingAfterRestore(INCOMPLETE));
+    await r.retry();
+
+    const repeated = await r.retry();
+
+    expect(repeated).toEqual({ uid: UID, slug: SLUG, gatewayId: SOURCE, failedMoveId: OP, schedulesRestored: true, alreadyRestored: true, fence: "none" });
+    expect(r.schedules).toHaveBeenCalledTimes(1);
+    expect(r.deps.restoreSourceSchedules).toHaveBeenCalledTimes(1);
+  });
+
+  it("stays unresolved and is reported partial when the gateway fails the retry too", async () => {
+    const records = await servingAfterRestore(INCOMPLETE);
+    const r = retrier(records, async () => { throw new MigrationRpcError("/schedules/shared-a failed: 503 scheduler down", { status: 503 }); });
+
+    const retried = await r.retry();
+
+    expect(retried).toMatchObject({ schedulesRestored: false, alreadyRestored: false, fence: "released" });
+    expect(records.get(TRANSFER)!.restoredTo).toBeUndefined();
+    await expect(r.read()).resolves.toMatchObject({ transfer: "unresolved", restoreAttemptedAt: 6_000 });
+    expect(r.log).toHaveBeenCalledWith(
+      `[stranded-source] ❌ the schedules operation ${OP} took off ${SOURCE} are still not restored for uid=${UID} slug=${SLUG}: the gateway did not restore every schedule`,
+    );
+    expect(scheduleRestoreRetryOutcome(retried)).toEqual({
+      outcome: "partial",
+      partialOutcome: { summary: `the schedules operation ${OP} took off ${SOURCE} are still not restored for ${SLUG}`, details: { schedulesRestored: false } },
+    });
+  });
+
+  it("is reported as none when the move stored no schedule snapshot, and a retry is refused without calling the gateway", async () => {
+    const r = retrier(await servingAfterRestore(null));
+
+    await expect(r.read()).resolves.toMatchObject({ transfer: "none", schedules: 0, restoreAttemptedAt: null, restoreFailures: [] });
+    const refused = await refusal(r.retry());
+
+    expect(refused.reasonCode).toBe("schedule-transfer-missing");
+    expect(refused.message).toBe(`operation ${OP} stored no schedule transfer for its latest attempt; there is nothing to restore on ${SOURCE}`);
+    expect(r.clientFor).not.toHaveBeenCalled();
+  });
+
+  it("treats a transfer restored before the latest attempt started as no snapshot of that attempt", async () => {
+    const r = retrier(await servingAfterRestore({ snapshotAt: 400, restoredTo: SOURCE, restoredAt: 900 }));
+
+    await expect(r.read()).resolves.toMatchObject({ transfer: "none" });
+  });
+
+  it.each<[string, (records: Records) => void, string]>([
+    ["the user is still stranded", (r) => patch(r, ASSIGNMENT, { state: "quiescing" }), "fleet-state-changed"],
+    ["another operation rewrote the serving assignment", (r) => patch(r, ASSIGNMENT, { updatedByOperationId: "op-move-2" }), "fleet-state-changed"],
+    ["the move is running again", (r) => patch(r, OPERATION, { status: "running", completedAt: null }), "migration-in-flight"],
+    ["the move completed", (r) => patch(r, OPERATION, { status: "completed" }), "fleet-state-changed"],
+    ["the user is assigned elsewhere", (r) => patchOpenclaw(r, { gatewayId: TARGET }), "fleet-state-changed"],
+  ])("is neither inspected nor retried when %s", async (_name, violate, reasonCode) => {
+    const records = await servingAfterRestore(INCOMPLETE);
+    violate(records);
+    const r = retrier(records);
+
+    expect(await refusal(r.read())).toMatchObject({ reasonCode });
+    expect(await refusal(r.retry())).toMatchObject({ reasonCode });
+    expect(r.clientFor).not.toHaveBeenCalled();
+  });
+
+  it.each<[string, (records: Records) => void, string]>([
+    ["the source gateway is paused", (r) => patch(r, ROOT, { desiredStatus: "paused" }), "source-gateway-paused"],
+    ["the source gateway is retired", (r) => patch(r, ROOT, { desiredStatus: "retired" }), "source-gateway-retired"],
+    ["the account is suspended", (r) => patch(r, USER, { accountLifecycle: { status: "suspended", suspendedAt: 5_500 } }), "account-not-active"],
+    ["another move of the user is running", (r) => r.set(`${GLM_OPERATIONS_COLLECTION}/op-move-2`, move("op-move-2", { status: "running", completedAt: null })), "migration-in-flight"],
+  ])("is inspected but not retried when %s", async (_name, violate, reasonCode) => {
+    const records = await servingAfterRestore(INCOMPLETE);
+    violate(records);
+    const r = retrier(records);
+
+    await expect(r.read()).resolves.toMatchObject({ transfer: "unresolved" });
+    expect(await refusal(r.retry())).toMatchObject({ reasonCode });
+    expect(r.clientFor).not.toHaveBeenCalled();
+  });
+
+  it("refuses a retry for a serving source that changed since the caller read it, without calling the gateway", async () => {
+    const records = await servingAfterRestore(INCOMPLETE);
+    const r = retrier(records);
+    const expected = await readScheduleRestoreRetry(r.store, UID);
+    patch(records, ASSIGNMENT, { epoch: 4 });
+
+    const refused = await refusal(retryScheduleRestore(r.deps, expected, AUDIT));
+
+    expect(refused.reasonCode).toBe("fleet-state-changed");
+    expect(r.clientFor).not.toHaveBeenCalled();
+  });
+
+  describe("its fence", () => {
+    const NEXT = "op-move-2";
+    const startNextMove = (records: Records) => {
+      records.set(`${GLM_OPERATIONS_COLLECTION}/${NEXT}`, move(NEXT, { status: "running", startedAt: 6_000, completedAt: null, steps: [] }));
+      return setWorkspaceMigrationPhase({ store: createDocumentFixtureStore(records), now: () => new Date(6_100) }, {
+        uid: UID, sourceGatewayId: SOURCE, operationId: NEXT, phase: "preparing",
+      });
+    };
+    const quiesceSource = (records: Records) => markAssignmentState({ store: createDocumentFixtureStore(records), now: () => new Date(6_100) }, {
+      gatewayId: SOURCE, uid: UID, state: "quiescing",
+    });
+
+    it("is the user's restore fence, held through the gateway call, so a move that starts meanwhile is refused", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      const during: Row = {};
+      const r = retrier(records, async () => {
+        during.fence = openclaw(records).restoreFence;
+        during.phase = await startNextMove(records).then(() => "taken", (error: Error) => error.message);
+        during.quiesce = await quiesceSource(records).then(() => "taken", (error: Error) => error.message);
+        records.delete(`${GLM_OPERATIONS_COLLECTION}/${NEXT}`);
+        return { created: 1, existing: 0, failed: [] };
+      });
+
+      await expect(r.retry()).resolves.toMatchObject({ schedulesRestored: true });
+
+      expect(during).toEqual({
+        fence: retryFence(), phase: "user restore outcome is unresolved", quiesce: "user restore outcome is unresolved",
+      });
+      expect(openclaw(records).restoreFence).toBeUndefined();
+      expect(openclaw(records).migration).toBeUndefined();
+      expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving", updatedByOperationId: OP });
+    });
+
+    it("is released after a gateway call that fails", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      const r = retrier(records, async () => { throw new MigrationRpcError("/schedules/shared-a failed: 503 scheduler down", { status: 503 }); });
+
+      await expect(r.retry()).resolves.toMatchObject({ schedulesRestored: false });
+
+      expect(openclaw(records).restoreFence).toBeUndefined();
+      await expect(startNextMove(records)).resolves.toBeUndefined();
+    });
+
+    it("is released when the restore throws", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      const r = retrier(records);
+      r.deps.restoreSourceSchedules.mockRejectedValueOnce(new Error("schedule transfer store unavailable"));
+
+      await expect(r.retry()).resolves.toMatchObject({ schedulesRestored: false });
+
+      expect(openclaw(records).restoreFence).toBeUndefined();
+    });
+
+    const RELEASE_HINT = `an operator must confirm the gateway finished restoring and release it with POST /users/${UID}/schedule-restore/release`;
+    const lostAnswer = async () => { throw new MigrationTransportError("/schedules/shared-a timed out after 60000ms"); };
+
+    it("is shown by the inspect answer while a retry holds it, with no expiry", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      patchOpenclaw(records, { restoreFence: retryFence() });
+
+      await expect(retrier(records).read()).resolves.toMatchObject({ retryFence: { auditId: AUDIT, takenAt: RETRY_NOW, outcome: "pending" } });
+    });
+
+    it("stays held with no expiry when the gateway's answer is lost, and the retry reports the outcome unknown", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      const r = retrier(records, lostAnswer);
+
+      const retried = await r.retry();
+
+      expect(retried).toEqual({
+        uid: UID, slug: SLUG, gatewayId: SOURCE, failedMoveId: OP, schedulesRestored: "unknown", alreadyRestored: false, fence: "held-outcome-unknown",
+      });
+      expect(openclaw(records).restoreFence).toEqual(retryFence({ outcome: "unknown" }));
+      await expect(r.read()).resolves.toMatchObject({
+        transfer: "unresolved", retryFence: { auditId: AUDIT, takenAt: RETRY_NOW, outcome: "unknown" },
+      });
+      await expect(startNextMove(records)).rejects.toThrow("user restore outcome is unresolved");
+      expect(r.log).toHaveBeenCalledWith(expect.stringContaining(`keeps the restore fence of uid=${UID} until an operator releases it`));
+      expect(scheduleRestoreRetryOutcome(retried)).toEqual({
+        outcome: "partial",
+        partialOutcome: {
+          summary: `the gateway's answer to the schedule restore of operation ${OP} on ${SOURCE} was lost for ${SLUG}; ` +
+            `the restore fence stays held until an operator releases it`,
+          details: { schedulesRestored: "unknown", fence: "held-outcome-unknown" },
+        },
+      });
+    });
+
+    it.each([0, 365 * 24 * 60 * 60_000])("refuses a retry while a fence held with an unknown outcome stays, %i ms later", async (later) => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      await retrier(records, lostAnswer).retry();
+      const r = retrier(records, undefined, RETRY_NOW + later);
+
+      const refused = await refusal(r.retry());
+
+      expect(refused.reasonCode).toBe("fleet-state-changed");
+      expect(refused.message).toBe(
+        `schedule restore retry ${AUDIT} holds the restore fence of ${UID} since ${RETRY_NOW}, its outcome unknown; ${RELEASE_HINT}`,
+      );
+      expect(r.clientFor).not.toHaveBeenCalled();
+    });
+
+    it("refuses a retry while a fence a stopped retry left behind is held, and inspect shows it", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      patchOpenclaw(records, { restoreFence: retryFence({ auditId: "audit-crashed" }) });
+      const r = retrier(records);
+
+      await expect(r.read()).resolves.toMatchObject({ retryFence: { auditId: "audit-crashed", outcome: "pending" } });
+      expect((await refusal(r.retry())).message).toContain(`schedule restore retry audit-crashed holds the restore fence of ${UID} since ${RETRY_NOW}, its outcome pending`);
+      expect(r.clientFor).not.toHaveBeenCalled();
+    });
+
+    it("is cleared by an operator release naming its retry, after which a retry completes the restore", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      await retrier(records, lostAnswer).retry();
+      const r = retrier(records);
+
+      await expect(r.release(AUDIT)).resolves.toEqual({ uid: UID, releasedAuditId: AUDIT, outcome: "unknown", takenAt: RETRY_NOW });
+
+      expect(openclaw(records).restoreFence).toBeUndefined();
+      await expect(r.retry()).resolves.toMatchObject({ schedulesRestored: true, fence: "released" });
+      expect(records.get(TRANSFER)).toMatchObject({ restoredTo: SOURCE });
+      expect(openclaw(records).restoreFence).toBeUndefined();
+      await expect(startNextMove(records)).resolves.toBeUndefined();
+    });
+
+    it.each<[string, Row | undefined, string]>([
+      ["names another retry", retryFence({ auditId: "audit-other", outcome: "unknown" }),
+        `the restore fence of ${UID} is held by schedule restore retry audit-other, not ${AUDIT}`],
+      ["finds a restore fence of another kind", { operationId: "op-restore-1", phase: "dispatched" },
+        `the restore fence of ${UID} is not held by a schedule restore retry`],
+      ["finds no restore fence", undefined, `user ${UID} holds no restore fence`],
+    ])("refuses a release that %s and keeps the fence", async (_name, fence, message) => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      if (fence !== undefined) patchOpenclaw(records, { restoreFence: fence });
+
+      const refused = await refusal(retrier(records).release(AUDIT));
+
+      expect(refused).toMatchObject({ reasonCode: "fleet-state-changed", message });
+      expect(openclaw(records).restoreFence).toEqual(fence);
+    });
+
+    it("is reported and kept, not cleared, by a retry that finds the transfer already restored", async () => {
+      const records = await servingAfterRestore({ ...INCOMPLETE, restoredTo: SOURCE, restoredAt: 4_500, restoreFailures: [] });
+      patchOpenclaw(records, { restoreFence: retryFence({ auditId: "audit-crashed", outcome: "unknown" }) });
+      const r = retrier(records);
+
+      await expect(r.read()).resolves.toMatchObject({ transfer: "restored", retryFence: { auditId: "audit-crashed", outcome: "unknown" } });
+      expect((await refusal(r.retry())).message).toContain("schedule restore retry audit-crashed holds the restore fence");
+
+      expect(openclaw(records).restoreFence).toEqual(retryFence({ auditId: "audit-crashed", outcome: "unknown" }));
+      expect(r.clientFor).not.toHaveBeenCalled();
+    });
+
+    it("refuses a retry while a restore fence of another kind is held, however old", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      patchOpenclaw(records, { restoreFence: { operationId: "op-restore-1", phase: "dispatched", dispatchedAt: 1 } });
+      const r = retrier(records);
+
+      expect(await refusal(r.retry())).toMatchObject({ reasonCode: "fleet-state-changed" });
+      expect(r.clientFor).not.toHaveBeenCalled();
+    });
+
+    it("refuses a retry while a move of the user is active or the user is quiescing", async () => {
+      const active = await servingAfterRestore(INCOMPLETE);
+      active.set(`${GLM_OPERATIONS_COLLECTION}/${NEXT}`, move(NEXT, { status: "pending", startedAt: null, completedAt: null, steps: [] }));
+      const quiescing = await servingAfterRestore(INCOMPLETE);
+      await quiesceSource(quiescing);
+
+      expect(await refusal(retrier(active).retry())).toMatchObject({ reasonCode: "migration-in-flight" });
+      expect(await refusal(retrier(quiescing).retry())).toMatchObject({ reasonCode: "fleet-state-changed" });
+      expect(openclaw(active).restoreFence).toBeUndefined();
+      expect(openclaw(quiescing).restoreFence).toBeUndefined();
+    });
   });
 });

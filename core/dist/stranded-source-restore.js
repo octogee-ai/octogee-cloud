@@ -25,6 +25,8 @@ const STATE_CHANGED = "fleet-state-changed";
 const ACCOUNT_NOT_ACTIVE = "account-not-active";
 const SOURCE_RETIRED = "source-gateway-retired";
 const SOURCE_PAUSED = "source-gateway-paused";
+const TRANSFER_MISSING = "schedule-transfer-missing";
+const OUTCOME_UNKNOWN = "outcome-unknown";
 export class StrandedSourceGatewayCallFailed extends Error {
     gatewayId;
     operationId;
@@ -68,13 +70,13 @@ function rollbackLeftSourceClosed(steps) {
         new Set(steps.map((step) => step.name)).size === steps.length,
     ].every(Boolean);
 }
-function gatewayRefusal(root, stranded) {
+function gatewayRefusal(root, { gatewayId }, blocked = "its ingress cannot be resumed") {
     if (root === null)
-        return [SOURCE_RETIRED, `gateway ${stranded.gatewayId} has no root; its ingress cannot be resumed`];
+        return [SOURCE_RETIRED, `gateway ${gatewayId} has no root; ${blocked}`];
     if (root.desiredStatus === "retired")
-        return [SOURCE_RETIRED, `gateway ${stranded.gatewayId} is retired; its ingress cannot be resumed`];
+        return [SOURCE_RETIRED, `gateway ${gatewayId} is retired; ${blocked}`];
     if (root.desiredStatus === "paused")
-        return [SOURCE_PAUSED, `gateway ${stranded.gatewayId} is paused; its ingress cannot be resumed until it runs again`];
+        return [SOURCE_PAUSED, `gateway ${gatewayId} is paused; ${blocked} until it runs again`];
     return null;
 }
 function latestAttemptStartedAt(operation) {
@@ -388,6 +390,8 @@ async function restoreSchedules(deps, { source, failedStep }, restore) {
     }
     if (restored === false)
         return unrestored("the gateway did not restore every schedule");
+    if (restored === OUTCOME_UNKNOWN)
+        return unrestored("the gateway's answer to the restore was lost");
     if (restored === "none" && failedStep === SOURCE_HELD_STEP) {
         deps.log(`[stranded-source] ⚠ operation ${operationId} failed at ${SOURCE_HELD_STEP} and stored no schedule transfer for uid=${uid} slug=${slug}; ` +
             `its schedule snapshot may have left schedules disabled on ${gatewayId}, and nothing records which`);
@@ -524,13 +528,26 @@ export function strandedSourceGatewayCalls(deps) {
                 return "none";
             if (transfer.restoredTo !== undefined)
                 return true;
+            const client = await deps.clientFor(gatewayId);
+            let answerLost = false;
+            const schedules = (async (request) => {
+                try {
+                    return await client.schedules(request);
+                }
+                catch (error) {
+                    answerLost = !(error instanceof MigrationRpcError);
+                    throw error;
+                }
+            });
             const failures = await restoreScheduleTransfer({
-                client: await deps.clientFor(gatewayId),
+                client: { ...client, schedules },
                 log: deps.log,
                 ...(deps.now ? { now: deps.now } : {}),
                 readScheduleTransfer: async () => transfer,
                 recordScheduleRestore: (id, restore) => deps.store.users.scheduleTransfers.patch(uid, id, restore),
             }, { migrationId, slug, gatewayId, doc: transfer });
+            if (answerLost)
+                return OUTCOME_UNKNOWN;
             return failures.length === 0;
         },
         readSourceHome: async ({ operationId, gatewayId, slug }) => {
@@ -569,4 +586,233 @@ export function strandedSourceGatewayCalls(deps) {
             return true;
         },
     };
+}
+const RETRY_FENCE_KIND = "schedule-restore-retry";
+function servingAssignment(uid, assignments) {
+    const [serving] = assignments;
+    if (assignments.length !== 1 || serving.state !== "serving") {
+        const held = assignments.map((assignment) => assignment.state + " on " + assignment.gatewayId).join(", ") || "none";
+        refuse([STATE_CHANGED, `user ${uid} does not serve from exactly one assignment; it holds ${held}`]);
+    }
+    return serving;
+}
+function failedMoveRefusal(operation, serving) {
+    const { uid, gatewayId } = serving;
+    const operationId = serving.updatedByOperationId ?? "no operation";
+    if (operation === null)
+        return [STATE_CHANGED, `the serving assignment of ${uid} on ${gatewayId} names ${operationId}, which is not in the journal`];
+    return firstRefusal([
+        [!movesUserOutOf(operation, serving), STATE_CHANGED,
+            `operation ${operationId} that last wrote the serving assignment of ${uid} is not a user move of ${uid} out of ${gatewayId}`],
+        [operation.status === "pending" || operation.status === "running", IN_FLIGHT, `operation ${operationId} is ${operation.status}`],
+        [operation.status !== "failed", STATE_CHANGED, `operation ${operationId} is ${operation.status}, not failed`],
+        [latestAttemptStartedAt(operation) === null, STATE_CHANGED,
+            `operation ${operationId} records no start, so its schedule transfer cannot be matched to its latest attempt`],
+    ]);
+}
+function servingUserRefusal(user, serving) {
+    const { uid } = user;
+    return firstRefusal([
+        [user.gateway?.gatewayId !== serving.gatewayId, STATE_CHANGED,
+            `user ${uid} is assigned to ${user.gateway?.gatewayId ?? "no gateway"}, not to ${serving.gatewayId} where it serves`],
+        [user.slug !== serving.slug, STATE_CHANGED, `user ${uid} is ${user.slug ?? "unnamed"}, but its assignment on ${serving.gatewayId} is for ${serving.slug}`],
+    ]);
+}
+function retryFenceOf(restoreFence) {
+    const fence = restoreFence;
+    if (fence?.kind !== RETRY_FENCE_KIND || typeof fence.auditId !== "string" || typeof fence.takenAt !== "number")
+        return null;
+    return fence;
+}
+function restoreFenceRefusal(user) {
+    const { uid, fences: { restoreFence } } = user;
+    if (restoreFence === undefined)
+        return null;
+    const retry = retryFenceOf(restoreFence);
+    if (retry === null)
+        return [STATE_CHANGED, `user ${uid} restore outcome is unresolved`];
+    return [STATE_CHANGED,
+        `schedule restore retry ${retry.auditId} holds the restore fence of ${uid} since ${retry.takenAt}, its outcome ${retry.outcome}; ` +
+            `an operator must confirm the gateway finished restoring and release it with POST /users/${uid}/schedule-restore/release`];
+}
+function retryRefusal(user, serving, root, active) {
+    const { uid } = user;
+    return gatewayRefusal(root, serving, "its schedules cannot be restored") ?? firstRefusal([
+        [!accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle ?? undefined }), ACCOUNT_NOT_ACTIVE,
+            `user ${uid} account is ${user.accountLifecycle?.status ?? "not active"}; it is not served`],
+        [user.fences.sourceTransferFence !== undefined, STATE_CHANGED, `user ${uid} source transfer outcome is unresolved`],
+        [user.fences.migration !== undefined, STATE_CHANGED, `user ${uid} holds a migration fence`],
+    ]) ?? restoreFenceRefusal(user) ?? inFlightRefusal(active, serving);
+}
+function transferStatus(transfer, attemptStartedAt) {
+    if (transfer === null || restoredBeforeAttempt(transfer, attemptStartedAt))
+        return "none";
+    return transfer.restoredTo === undefined ? "unresolved" : "restored";
+}
+async function inspectServingSource(tx, uid) {
+    const [user, assignments] = await Promise.all([tx.users.records.get(uid), tx.gateways.assignments.listForUid(uid)]);
+    if (user === null)
+        refuse(["user-missing", `user ${uid} does not exist`]);
+    const serving = servingAssignment(uid, assignments);
+    const failedMoveId = serving.updatedByOperationId;
+    const migrationId = `mig-${failedMoveId}`;
+    const [operation, active, root, transfer] = await Promise.all([
+        failedMoveId ? tx.journal.operations.get(failedMoveId) : null,
+        tx.journal.operations.listByStatus(["pending", "running"]),
+        tx.gateways.roots.get(serving.gatewayId),
+        failedMoveId ? tx.users.scheduleTransfers.get(uid, migrationId) : null,
+    ]);
+    const refusal = failedMoveRefusal(operation, serving) ?? servingUserRefusal(user, serving);
+    if (refusal !== null)
+        refuse(refusal);
+    const attemptStartedAt = latestAttemptStartedAt(operation);
+    const status = transferStatus(transfer, attemptStartedAt);
+    const current = status === "none" ? null : transfer;
+    const retryFence = retryFenceOf(user.fences.restoreFence);
+    return {
+        recovery: {
+            uid, slug: serving.slug, gatewayId: serving.gatewayId, epoch: serving.epoch, failedMoveId: failedMoveId, migrationId, attemptStartedAt,
+            transfer: status,
+            schedules: current?.records.length ?? 0,
+            restoreAttemptedAt: current?.restoreAttemptedAt ?? null,
+            restoreFailures: current?.restoreFailures ?? [],
+            retryFence: retryFence === null ? null : { auditId: retryFence.auditId, takenAt: retryFence.takenAt, outcome: retryFence.outcome },
+        },
+        retryRefusal: retryRefusal(user, serving, root, active),
+    };
+}
+function retryable({ recovery, retryRefusal: refusal }) {
+    if (refusal !== null)
+        refuse(refusal);
+    if (recovery.transfer === "none") {
+        refuse([TRANSFER_MISSING,
+            `operation ${recovery.failedMoveId} stored no schedule transfer for its latest attempt; there is nothing to restore on ${recovery.gatewayId}`]);
+    }
+    return recovery;
+}
+export async function readScheduleRecovery(store, uid) {
+    const read = await store.transaction({ label: "schedule-restore.read", readOnly: true }, (tx) => inspectServingSource(tx, uid));
+    return read.recovery;
+}
+export async function readScheduleRestoreRetry(store, uid) {
+    return retryable(await store.transaction({ label: "schedule-restore.read", readOnly: true }, (tx) => inspectServingSource(tx, uid)));
+}
+const SERVING_SOURCE_FIELDS = ["uid", "slug", "gatewayId", "epoch", "failedMoveId", "attemptStartedAt"];
+async function takeRetryFence(deps, expected, auditId, now) {
+    return deps.store.transaction({ label: "schedule-restore.take-fence" }, async (tx) => {
+        const current = retryable(await inspectServingSource(tx, expected.uid));
+        if (SERVING_SOURCE_FIELDS.some((field) => current[field] !== expected[field])) {
+            refuse([STATE_CHANGED, `the serving assignment of ${expected.uid} is no longer the one on ${expected.gatewayId} left by operation ${expected.failedMoveId}`]);
+        }
+        if (current.transfer === "restored")
+            return { current, fence: null };
+        const { uid, gatewayId, failedMoveId } = current;
+        const fence = { kind: RETRY_FENCE_KIND, auditId, uid, gatewayId, failedMoveId, takenAt: now, outcome: "pending" };
+        await tx.users.records.setFence(uid, "restoreFence", { ...fence }, "absent");
+        return { current, fence };
+    });
+}
+async function settleRetryFence(deps, fence, next) {
+    try {
+        await deps.store.transaction({ label: "schedule-restore.settle-fence" }, async (tx) => {
+            const user = await tx.users.records.get(fence.uid);
+            if (!isDeepStrictEqual(user?.fences.restoreFence, { ...fence })) {
+                throw new Error(`the restore fence of ${fence.uid} is no longer the one schedule restore retry ${fence.auditId} took`);
+            }
+            await tx.users.records.setFence(fence.uid, "restoreFence", next === null ? CLEAR : { ...next }, { ...fence });
+        });
+    }
+    catch (error) {
+        deps.log(`[stranded-source] ❌ schedule restore retry ${fence.auditId} did not settle the restore fence of uid=${fence.uid}: ${errorText(error)}`);
+        throw error;
+    }
+}
+async function restoreUnderFence(deps, current) {
+    const { uid, slug, gatewayId, failedMoveId, attemptStartedAt } = current;
+    const unrestored = (reason) => {
+        deps.log(`[stranded-source] ❌ the schedules operation ${failedMoveId} took off ${gatewayId} are still not restored for uid=${uid} slug=${slug}: ${reason}`);
+        return false;
+    };
+    try {
+        const restored = await deps.restoreSourceSchedules({ uid, operationId: failedMoveId, gatewayId, slug, attemptStartedAt });
+        if (restored === false)
+            return unrestored("the gateway did not restore every schedule");
+        if (restored !== OUTCOME_UNKNOWN) {
+            deps.log(`[stranded-source] retried the schedule restore of operation ${failedMoveId} for uid=${uid} slug=${slug} on ${gatewayId}: ${restored}`);
+        }
+        return restored;
+    }
+    catch (error) {
+        return unrestored(errorText(error));
+    }
+}
+export async function retryScheduleRestore(deps, expected, auditId) {
+    const now = deps.now ? deps.now() : Date.now();
+    const { current, fence } = await takeRetryFence(deps, expected, auditId, now);
+    const { uid, slug, gatewayId, failedMoveId } = current;
+    const answer = { uid, slug, gatewayId, failedMoveId };
+    if (fence === null)
+        return { ...answer, schedulesRestored: true, alreadyRestored: true, fence: "none" };
+    let restored = false;
+    try {
+        restored = await restoreUnderFence(deps, current);
+    }
+    finally {
+        await settleRetryFence(deps, fence, restored === OUTCOME_UNKNOWN ? { ...fence, outcome: "unknown" } : null);
+    }
+    if (restored === OUTCOME_UNKNOWN) {
+        deps.log(`[stranded-source] ⚠ the gateway's answer to the schedule restore of operation ${failedMoveId} on ${gatewayId} was lost; ` +
+            `retry ${auditId} keeps the restore fence of uid=${uid} until an operator releases it`);
+        return { ...answer, schedulesRestored: "unknown", alreadyRestored: false, fence: "held-outcome-unknown" };
+    }
+    return { ...answer, schedulesRestored: restored, alreadyRestored: false, fence: "released" };
+}
+export function scheduleRestoreRetryOutcome(retried) {
+    const { slug, gatewayId, failedMoveId, schedulesRestored, fence } = retried;
+    if (schedulesRestored === true)
+        return { outcome: "completed" };
+    if (schedulesRestored === "unknown") {
+        return {
+            outcome: "partial",
+            partialOutcome: {
+                summary: `the gateway's answer to the schedule restore of operation ${failedMoveId} on ${gatewayId} was lost for ${slug}; ` +
+                    `the restore fence stays held until an operator releases it`,
+                details: { schedulesRestored, fence },
+            },
+        };
+    }
+    const left = schedulesRestored === false ? "are still not restored" : "no longer have a schedule transfer to restore";
+    return {
+        outcome: "partial",
+        partialOutcome: { summary: `the schedules operation ${failedMoveId} took off ${gatewayId} ${left} for ${slug}`, details: { schedulesRestored } },
+    };
+}
+async function heldRetryFence(tx, uid, expectedAuditId) {
+    const user = await tx.users.records.get(uid);
+    if (user === null)
+        refuse(["user-missing", `user ${uid} does not exist`]);
+    const { restoreFence } = user.fences;
+    if (restoreFence === undefined)
+        refuse([STATE_CHANGED, `user ${uid} holds no restore fence`]);
+    const fence = retryFenceOf(restoreFence);
+    if (fence === null)
+        refuse([STATE_CHANGED, `the restore fence of ${uid} is not held by a schedule restore retry`]);
+    if (fence.auditId !== expectedAuditId) {
+        refuse([STATE_CHANGED, `the restore fence of ${uid} is held by schedule restore retry ${fence.auditId}, not ${expectedAuditId}`]);
+    }
+    return fence;
+}
+export async function readScheduleRestoreRetryFence(store, uid, expectedAuditId) {
+    const { auditId, takenAt, outcome, gatewayId, failedMoveId } = await store.transaction({ label: "schedule-restore.read-fence", readOnly: true }, (tx) => heldRetryFence(tx, uid, expectedAuditId));
+    return { auditId, takenAt, outcome, gatewayId, failedMoveId };
+}
+export async function releaseScheduleRestoreRetryFence(deps, uid, expectedAuditId) {
+    const fence = await deps.store.transaction({ label: "schedule-restore.release-fence" }, async (tx) => {
+        const held = await heldRetryFence(tx, uid, expectedAuditId);
+        await tx.users.records.setFence(uid, "restoreFence", CLEAR, { ...held });
+        return held;
+    });
+    deps.log(`[stranded-source] an operator released the restore fence schedule restore retry ${fence.auditId} took on uid=${uid} at ${fence.takenAt}, ` +
+        `its outcome ${fence.outcome}`);
+    return { uid, releasedAuditId: fence.auditId, outcome: fence.outcome, takenAt: fence.takenAt };
 }

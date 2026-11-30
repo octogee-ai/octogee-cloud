@@ -28,6 +28,7 @@ export const PLACEMENT_REFUSAL_REASONS = [
   "account-not-active",
   "source-gateway-retired",
   "source-gateway-paused",
+  "schedule-transfer-missing",
 ] as const;
 
 export type PlacementRefusalReason = (typeof PLACEMENT_REFUSAL_REASONS)[number];

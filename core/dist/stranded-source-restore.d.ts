@@ -1,3 +1,4 @@
+import { type ScheduleRestoreFailureRecord } from "@octogee/shared/types/fleet-controller";
 import { type MigrationClient } from "./fleet-migration-client.js";
 import type { NormalFleetMutationResult } from "./normal-fleet-mutation.js";
 import type { PlatformStateStore } from "./platform-state/index.js";
@@ -38,7 +39,9 @@ type ScheduleCall = GatewayUserCall & {
     attemptStartedAt: number;
 };
 export type ResumeSourceIngress = (input: GatewayUserCall) => Promise<void>;
-export type RestoreSourceSchedules = (input: ScheduleCall) => Promise<ScheduleTransferRestored>;
+declare const OUTCOME_UNKNOWN = "outcome-unknown";
+export type ScheduleRestoreAnswer = ScheduleTransferRestored | typeof OUTCOME_UNKNOWN;
+export type RestoreSourceSchedules = (input: ScheduleCall) => Promise<ScheduleRestoreAnswer>;
 export type ReadSourceHome = (input: GatewayUserCall) => Promise<SourceHome>;
 export type DiscardTargetCopy = (input: GatewayUserCall) => Promise<{
     wasMounted: boolean;
@@ -82,4 +85,59 @@ export interface StrandedSourceGatewayDeps {
     now?: () => number;
 }
 export declare function strandedSourceGatewayCalls(deps: StrandedSourceGatewayDeps): StrandedSourceGatewayCalls;
+export type ScheduleTransferStatus = "none" | "unresolved" | "restored";
+declare const RETRY_FENCE_KIND = "schedule-restore-retry";
+export interface ScheduleRestoreRetryFence {
+    kind: typeof RETRY_FENCE_KIND;
+    auditId: string;
+    uid: string;
+    gatewayId: string;
+    failedMoveId: string;
+    takenAt: number;
+    outcome: "pending" | "unknown";
+}
+export interface ScheduleRecovery {
+    uid: string;
+    slug: string;
+    gatewayId: string;
+    epoch: number;
+    failedMoveId: string;
+    migrationId: string;
+    attemptStartedAt: number;
+    transfer: ScheduleTransferStatus;
+    schedules: number;
+    restoreAttemptedAt: number | null;
+    restoreFailures: ScheduleRestoreFailureRecord[];
+    retryFence: Pick<ScheduleRestoreRetryFence, "auditId" | "takenAt" | "outcome"> | null;
+}
+export interface ScheduleRestoreRetried {
+    uid: string;
+    slug: string;
+    gatewayId: string;
+    failedMoveId: string;
+    schedulesRestored: ScheduleTransferRestored | "unknown";
+    alreadyRestored: boolean;
+    fence: "none" | "released" | "held-outcome-unknown";
+}
+export interface ScheduleRestoreRetryFenceReleased {
+    uid: string;
+    releasedAuditId: string;
+    outcome: ScheduleRestoreRetryFence["outcome"];
+    takenAt: number;
+}
+export interface ScheduleRestoreRetryDeps {
+    store: PlatformStateStore;
+    restoreSourceSchedules: RestoreSourceSchedules;
+    log: (message: string) => void;
+    now?: () => number;
+}
+export declare function readScheduleRecovery(store: PlatformStateStore, uid: string): Promise<ScheduleRecovery>;
+export declare function readScheduleRestoreRetry(store: PlatformStateStore, uid: string): Promise<ScheduleRecovery>;
+export declare function retryScheduleRestore(deps: ScheduleRestoreRetryDeps, expected: ScheduleRecovery, auditId: string): Promise<ScheduleRestoreRetried>;
+export declare function scheduleRestoreRetryOutcome(retried: Pick<ScheduleRestoreRetried, "slug" | "gatewayId" | "failedMoveId" | "schedulesRestored" | "fence">): NormalFleetMutationResult;
+export declare function readScheduleRestoreRetryFence(store: PlatformStateStore, uid: string, expectedAuditId: string): Promise<Pick<ScheduleRestoreRetryFence, "auditId" | "takenAt" | "outcome" | "gatewayId" | "failedMoveId">>;
+export declare function releaseScheduleRestoreRetryFence(deps: {
+    store: PlatformStateStore;
+    log: (message: string) => void;
+}, uid: string, expectedAuditId: string): Promise<ScheduleRestoreRetryFenceReleased>;
 export {};
