@@ -7,6 +7,7 @@ import {
   runWithOperationAuditIntent,
   type OperationAuditIntentInput,
 } from "./operation-audit.js";
+import { MalformedRecordError } from "./platform-state/errors.js";
 import type { PlatformStateStore, WatchSubscription } from "./platform-state/store.js";
 import {
   backoffDelayMs,
@@ -241,11 +242,24 @@ function createProvisioningDeleter({ deps, cache, counters, specs, now, retryDel
     },
   });
 
+  async function readableUsers(uids: readonly string[]): Promise<ReadonlyMap<string, unknown>> {
+    let remaining = uids;
+    for (;;) {
+      try {
+        return await deps.store.users.records.getMany(remaining);
+      } catch (error) {
+        const key = error instanceof MalformedRecordError ? error.record.key : undefined;
+        if (key === undefined || !remaining.includes(key)) throw error;
+        remaining = remaining.filter((uid) => uid !== key);
+      }
+    }
+  }
+
   async function deleteOrphans(): Promise<void> {
     const uids = [...cache.keys()];
     let users: ReadonlyMap<string, unknown>;
     try {
-      users = await deps.store.users.records.getMany(uids);
+      users = await readableUsers(uids);
     } catch (error) {
       deps.log(`[provisioning] ⚠ could not read the user records behind ${uids.length} provisionings: ${errorMessage(error)}; checking each one`);
       users = new Map();

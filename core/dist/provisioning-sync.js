@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createKeyedRetryQueue } from "./keyed-retry-queue.js";
 import { operationAuditDocumentId, resumeOperationAuditAction, runWithOperationAuditIntent, } from "./operation-audit.js";
+import { MalformedRecordError } from "./platform-state/errors.js";
 import { backoffDelayMs, compareResourceVersions, startProvisioningWatch, } from "./provisioning-service-client.js";
 import { chatAccountMismatch, mirrorUserProvisioning, userBeingErased, } from "./provisioning-mirror.js";
 import { desiredUserProvisioningSpec, sameProvisioningSpec } from "./provisioning-spec.js";
@@ -132,11 +133,25 @@ function createProvisioningDeleter({ deps, cache, counters, specs, now, retryDel
             deps.log(`[provisioning] ⚠ could not delete the provisioning of ${uid} (attempt ${attempts}): ${errorMessage(error)}; retrying`);
         },
     });
+    async function readableUsers(uids) {
+        let remaining = uids;
+        for (;;) {
+            try {
+                return await deps.store.users.records.getMany(remaining);
+            }
+            catch (error) {
+                const key = error instanceof MalformedRecordError ? error.record.key : undefined;
+                if (key === undefined || !remaining.includes(key))
+                    throw error;
+                remaining = remaining.filter((uid) => uid !== key);
+            }
+        }
+    }
     async function deleteOrphans() {
         const uids = [...cache.keys()];
         let users;
         try {
-            users = await deps.store.users.records.getMany(uids);
+            users = await readableUsers(uids);
         }
         catch (error) {
             deps.log(`[provisioning] ⚠ could not read the user records behind ${uids.length} provisionings: ${errorMessage(error)}; checking each one`);
