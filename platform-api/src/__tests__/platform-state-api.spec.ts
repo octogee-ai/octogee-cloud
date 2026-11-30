@@ -24,6 +24,9 @@ function buildFixtureStore(docs: Record<string, Record<string, unknown>> = {}): 
         ...base.users.accounts,
         get: async (uid) => accountsMap.get(uid) ?? (await base.users.accounts.get(uid)),
         create: async (account) => {
+          if (!(await base.users.records.get(account.uid))) {
+            throw new MissingRecordError({ aggregate: "user", key: account.uid });
+          }
           if (accountsMap.has(account.uid)) {
             throw new AlreadyExistsError({ aggregate: "user-account", key: account.uid });
           }
@@ -166,6 +169,8 @@ describe("/internal/platform state API", () => {
       name: "New User",
       email: "newuser@example.test",
     });
+    const parentRecord = await store.users.records.get("u-new");
+    expect(parentRecord).toMatchObject({ uid: "u-new", slug: null });
 
     const repeatAccount = await dispatch(app, {
       method: "PUT",
@@ -174,6 +179,7 @@ describe("/internal/platform state API", () => {
     });
     expect(repeatAccount.status).toBe(200);
     expect(repeatAccount.body).toMatchObject({ uid: "u-new", name: "New User" });
+    expect(await store.users.records.get("u-new")).toEqual(parentRecord);
   });
 
   it("reads user connectors, agent identity, and CRUDs user secrets", async () => {
