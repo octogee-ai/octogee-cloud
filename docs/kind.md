@@ -3,9 +3,10 @@
 This guide installs the whole platform on a local [kind](https://kind.sigs.k8s.io/)
 cluster. It needs no cloud account. One script starts the cluster, puts the
 platform images in a local registry and installs everything with Helm. It
-copies the images this repository publishes, or builds them from your checkout.
-For the smaller local foundation that `install.sh` sets up, see
-[Getting started](getting-started.md).
+copies published images or builds them from your checkout. By the end you can
+sign in to [Project home](#sign-in-to-project-home) as a provisioned user and
+[create a private project with a teammate](team-project.md). For a single
+gateway in Docker, see [Getting started](getting-started.md).
 
 The cluster runs:
 
@@ -31,10 +32,11 @@ Gitea. The OpenClaw Control UI is available on isolated gateways.
 ## What you need
 
 - Docker, with at least 8 CPUs and 12 GB of memory for its VM
+- Docker Buildx if you build the platform images from source
 - kind, kubectl and Helm (tested with kind 0.33, kubectl 1.36 and Helm 4.3)
 - Node.js 24
 - openssl, ssh-keygen and git
-- the GitHub CLI, `gh`, to find the release or build to check out
+- the GitHub CLI, `gh`, if you want to select a published release or a smoke-tested commit
 - Go, to install the `octogee-fleet` command line
 - a model provider key, so agents can reply. The script will not install
   without one. OpenRouter is recommended; [Model provider keys](#model-provider-keys)
@@ -81,63 +83,55 @@ option, described under [Agent models](#agent-models).
 
 ## Install
 
-Clone the repository and run the script from its root:
+Clone the repository and run these commands from its root.
 
 ```bash
 git clone https://github.com/octogee-ai/octogee-cloud.git
-```
-
-```bash
 cd octogee-cloud
-```
-
-Export your model provider key in the same terminal. The script reads
-`OPENROUTER_API_KEY`, `OPENAI_API_KEY` and `ANTHROPIC_API_KEY` and needs at
-least one. It stores any of these your shell already exports, and names each
-one it stores, so unset a key you do not want in the cluster. `read -s` keeps
-the key out of your shell history:
-
-```bash
 read -rs OPENROUTER_API_KEY && export OPENROUTER_API_KEY
 ```
 
-`--pull` copies the images that the Build main workflow published for your
-checkout's commit, described under [Images from GitHub](#images-from-github).
-Start from the latest release. Its commit always has images:
+Use any of the [supported provider keys](#model-provider-keys). The installer
+stores each supported key exported in your terminal and names the ones it
+stores. Unset any key you want to keep out of this cluster.
+
+### Use published images
+
+Pulling images is the quickest path. Select the latest `main` commit whose
+kind smoke passed, and check that its checkout has Project home’s port-forward
+helper before switching to it.
+
+```bash
+git fetch origin main
+sha=$(gh run list -R octogee-ai/octogee-cloud --workflow=kind-smoke.yml --event=workflow_run \
+  --status=success --limit=1 --json displayTitle --jq '.[0].displayTitle | ltrimstr("Kind smoke at ")')
+if [ -n "$sha" ] && git cat-file -e "$sha:scripts/ops/project-home.mjs" 2>/dev/null; then
+  git checkout "$sha" && scripts/ops/kind-install.sh up --pull
+else
+  printf '%s\n' "The latest successful smoke doesn’t include Project home. Build from this checkout."
+fi
+```
+
+For a tagged release, use the guide and Fleet version in that tag. Cloud
+v0.3.0 predates Project home. Check a newer tag for
+`scripts/ops/project-home.mjs` if you want this workflow.
 
 ```bash
 git checkout "$(gh release view -R octogee-ai/octogee-cloud --json tagName --jq .tagName)"
 ```
 
-A release's guides match that release. Once you have checked out a tag,
-follow `docs/kind.md` in your checkout, not the copy on `main`. v0.1.0 came
-before the source directories were renamed, so
-[its directories have their earlier names](legacy-names.md#source-directories-in-v010).
+If `--pull` reports that there are no images for the commit, use the source
+build below. If you select images with `--sha`, use the matching checkout for
+the Helm chart and installer. See [Images from GitHub](#images-from-github)
+for how builds and their manifests are published. Older releases may use the
+[earlier directory names](legacy-names.md#source-directories-in-v010).
 
-To run newer code than the latest release, check out `main`'s newest built
-commit instead. Build main publishes a commit's images about 15 minutes
-after it reaches `main`. A running build always finishes, and only the newest
-push waits behind it, so a commit pushed in between can end up with no images.
-The Kind smoke workflow then installs those images on kind and runs both
-smoke tests. This checks out the newest `main` commit whose kind smokes passed:
+### Build from this checkout
 
-```bash
-git checkout "$(gh run list -R octogee-ai/octogee-cloud --workflow=kind-smoke.yml --event=workflow_run \
-  --status=success --limit=1 --json displayTitle --jq '.[0].displayTitle | ltrimstr("Kind smoke at ")')"
-```
-
-```bash
-scripts/ops/kind-install.sh up --pull
-```
-
-If your commit has no images, `--pull` stops and says so. `--sha=<full commit
-SHA>` copies another commit's images instead, but the Helm chart and the
-install steps still come from your checkout, so keep the two close.
-
-To build the images from your checkout instead, leave out `--pull`. The gateway
-image is large. The builder's cache grows to about 25 GB across the platform
-images, and later builds reuse it. On an amd64 host the build includes the
-isolated gateway image, the largest of them; leave it out with `--images`.
+Use this path from a checkout that contains `scripts/ops/project-home.mjs`
+if its images are unpublished or you are testing local changes. A source build
+can grow the builder’s cache to about 25 GB, plus the isolated gateway image on
+amd64. Later builds reuse that cache.
 
 ```bash
 scripts/ops/kind-install.sh up
@@ -195,8 +189,8 @@ port 18080.
 
 To use kubectl against the cluster, always name its kubeconfig and context.
 `STATE` is the state directory. `up` ends by printing the line that sets it,
-and `scripts/ops/kind-install.sh status` prints it again. With the default name
-and location:
+and `scripts/ops/kind-install.sh status` prints it again. For a custom cluster
+name, use `kind-<name>` as the context. With the default name and location:
 
 ```bash
 STATE=~/.local/state/octogee-kind/octogee
@@ -262,7 +256,8 @@ octogee-fleet --env=kind gateway add --id=shared-a --apply
 octogee-fleet --env=kind gateway ls
 ```
 
-The gateway boots against the platform API, so the API must be running first.
+Once `gateway ls` shows `shared-a` as `ready`, [provision your first
+user](#users) or [set up two people for a team project](team-project.md#set-up-two-accounts).
 
 Use `gateway inspect <id>` to see a gateway's readiness, running image, and
 mounted users:
@@ -274,9 +269,8 @@ text for readability. Its environment alias is `demo`; this guide uses `kind`.
 
 ## Users
 
-Add a user, then place them on the shared gateway. The platform does not place
-users on its own; until you assign one, the fleet controller logs that the user
-has no gateway.
+Create a user and assign them to the shared gateway. Users need an explicit
+assignment before they can work with their agent.
 
 ```bash
 octogee-fleet --env=kind user add lin --email=lin@example.com --apply
@@ -293,10 +287,38 @@ When `user inspect` shows provisioning `complete` and the user mounted on
 - a Gitea account `ws-lin` and an organization `lin`, with a `workspace`
   repository and an empty `system_config` repository.
 
-A user on a shared gateway works with their agent through Mattermost and Gitea.
-The OpenClaw Control UI is for users on an isolated gateway, so for a user on
-`shared-a`, `/ui` in Mattermost answers that the Control UI is for isolated
-gateways only.
+The user can now [sign in to Project home](#sign-in-to-project-home) and work
+through Mattermost and Gitea. The OpenClaw Control UI is for isolated gateways.
+
+## Sign in to Project home
+
+The operator issues passwords once the user is provisioned and mounted.
+
+```bash
+octogee-fleet --env=kind user issue-passwords lin --apply
+```
+
+Give the user the chat and Git account details privately. Issuing passwords
+again replaces both. The operator keeps the Fleet configuration and key.
+
+From the checkout in a separate terminal, use the `STATE` line printed by
+`scripts/ops/kind-install.sh status`. With the default location, run:
+
+```bash
+STATE=~/.local/state/octogee-kind/octogee
+node scripts/ops/project-home.mjs "$STATE/kubeconfig" octogee-local
+```
+
+The helper prints the URL once the API, Mattermost, and Gitea forwards are
+listening on local ports 3001, 8065, and 3000. Leave it running while you work.
+If a port is busy, stop the older forward before restarting the helper. Ctrl-C
+closes all three forwards. The Fleet Admin API uses its own forward on 18080.
+
+Open [Project home](http://localhost:3001/project-home/) and sign in with the
+issued Mattermost account. The browser uses Mattermost for platform sign-in,
+with no Firebase account or setup. A new user sees their workspace and
+**Create a project**. From here, [create Garden Planner and add a
+teammate](team-project.md#create-and-share-a-private-project).
 
 ## An isolated gateway
 
@@ -329,7 +351,7 @@ a migration to or from it is in flight:
 
 ```bash
 octogee-fleet --env=kind user migrate lin --to-isolated=pod-s --apply
-octogee-fleet --env=kind ops inspect <operation>
+octogee-fleet --env=kind ops inspect OPERATION_ID
 ```
 
 The first start downloads the builder image and prepares the gateway home.
@@ -352,48 +374,21 @@ or no amd64 node.
 
 ## Sign in to Mattermost and Gitea
 
-Issue the user's passwords. The command prints a chat password and a git
-password once and keeps no copy:
+The [Project home port-forward helper](#sign-in-to-project-home) also opens
+[Mattermost](http://localhost:8065) and [Gitea](http://localhost:3000). Use
+`lin` for chat and `ws-lin` for Git. Gitea requires a new password at first
+sign-in. Change the chat password in Mattermost under **Profile > Security**.
+
+The user can clone their workspace through the same Git forward.
 
 ```bash
-octogee-fleet --env=kind user issue-passwords lin --apply
+git clone http://ws-lin@localhost:3000/lin/workspace.git
 ```
 
-The chat username is `lin`. The git username is `ws-lin`, with a `ws-` prefix.
-Run the command again if a password is lost; it replaces both.
-
-Neither service has an ingress on kind. Forward each one in a terminal of its
-own, with `STATE` set, and leave it running:
-
-```bash
-kubectl --kubeconfig="$STATE/kubeconfig" --context=kind-octogee -n octogee-local \
-  port-forward svc/mattermost 8065:8065
-```
-
-```bash
-kubectl --kubeconfig="$STATE/kubeconfig" --context=kind-octogee -n octogee-local \
-  port-forward svc/octogee-gitea-http 3000:3000
-```
-
-Mattermost is then at <http://localhost:8065> and Gitea at
-<http://localhost:3000>. Gitea asks for a new password at the first sign-in.
-Mattermost does not, so change the chat password under **Profile > Security**.
-The user's workspace clones over the same port-forward, with the username
-`ws-lin` and the git password:
-
-```bash
-git clone http://localhost:3000/lin/workspace.git
-```
-
-If the clone fails with `Authentication failed` after you reinstall, git
-offered a password it saved for `localhost:3000` from an earlier cluster. Git
-forgets that password when it fails, so run the clone again.
-
-Both services keep their in-cluster addresses as their configured URLs, for
-example `http://octogee-gitea-http.octogee-local.svc.cluster.local:3000`. Your
-machine cannot resolve those names. Pages you open through a port-forward use
-`localhost`, but if a link takes you to an in-cluster address, open the same
-path on `localhost` with that service's port.
+Enter the new Gitea password at the prompt. If Git uses an old saved password
+after you reinstall, retry the clone after the failed attempt clears it.
+If a page links to a cluster-internal hostname, keep its path and use
+`localhost` with the appropriate service port.
 
 ## Call the platform API as a user
 
@@ -426,13 +421,7 @@ There are two kinds of token:
   The user then creates one under **Profile > Security > Personal Access
   Tokens**, and it lasts until they revoke it.
 
-Forward the API in a terminal of its own, then call it. Its Service keeps the
-earlier name `octogee-api`:
-
-```bash
-kubectl --kubeconfig="$STATE/kubeconfig" --context=kind-octogee -n octogee-local \
-  port-forward svc/octogee-api 3001:3001
-```
+Use the API forward from [Sign in to Project home](#sign-in-to-project-home).
 
 ```bash
 curl -sS -H "authorization: Bearer $MM_TOKEN" http://localhost:3001/api/features
@@ -594,6 +583,13 @@ at the same time:
 6. It requires the shared gateway to roster Tide's agent, restores Harbor and
    requires Harbor's agent rostered there too, then moves the user out again to
    a new isolated gateway and waits for that migration to succeed.
+
+With `--teammate=ada`, the isolated smoke also checks the private Tide project
+as a second user. It verifies Ada cannot see the project before Lin adds her,
+then reads the same Git commit and Mattermost review before the move, on the
+isolated gateway, and after the return. The smoke uses disposable credentials
+and the existing move. The [two-person walkthrough](team-project.md) shows how
+to do this in the browser with a change you can test yourself.
 
 The job reads the identity markers only while the gateway's container is
 running. It fails at once if they can't be read three times in a row while the

@@ -1068,6 +1068,40 @@ function projectMemberRepository(documents, write, mergeDocument) {
         },
     });
 }
+function projectMembershipGrantRepository(documents, write, mergeDocument) {
+    const path = (workspaceSlug, projectSlug, uid) => `projectMembershipGrants/${workspaceSlug}/${projectSlug}/${uid}`;
+    const decode = (row) => ({ ...row, revision: FIXTURE_REVISION });
+    return partialRepository("workspaces.projectMembershipGrants", {
+        get: async (workspaceSlug, projectSlug, uid) => {
+            const row = documents.get(path(workspaceSlug, projectSlug, uid));
+            return row ? decode(row) : null;
+        },
+        listForTeam: async (teamId, chatUserId) => (documents.descendants?.("projectMembershipGrants") ?? []).flatMap((key) => {
+            const row = documents.get(key);
+            if (row?.teamId !== teamId || row.chatUserId !== chatUserId)
+                return [];
+            return [decode(row)];
+        }),
+        listForProject: async (workspaceSlug, projectSlug) => documents.children(`projectMembershipGrants/${workspaceSlug}/${projectSlug}`).map(([, row]) => decode(row)),
+        create: async (grant) => mergeDocument(path(grant.workspaceSlug, grant.projectSlug, grant.uid), { ...grant }),
+        delete: async (workspaceSlug, projectSlug, uid) => {
+            write(() => documents.delete(path(workspaceSlug, projectSlug, uid)));
+        },
+    });
+}
+function projectMembershipTeamRepository(documents, write, mergeDocument) {
+    const path = (teamId, chatUserId) => `projectMembershipTeams/${teamId}/${chatUserId}`;
+    return partialRepository("workspaces.projectMembershipTeams", {
+        get: async (teamId, chatUserId) => {
+            const row = documents.get(path(teamId, chatUserId));
+            return row ? { ...row, revision: FIXTURE_REVISION } : null;
+        },
+        create: async (team) => mergeDocument(path(team.teamId, team.chatUserId), { ...team }),
+        delete: async (teamId, chatUserId) => {
+            write(() => documents.delete(path(teamId, chatUserId)));
+        },
+    });
+}
 function workspaceRepositories(documents, write, transactional) {
     const channelsPath = (workspaceSlug, projectSlug) => projectSlug === null ? `workspaces/${workspaceSlug}/channels` : `workspaces/${workspaceSlug}/projects/${projectSlug}/channels`;
     const channel = (scope, channelId, row) => ({ ...workspaceChannelFromData(scope, channelId, structuredClone(row)), revision: FIXTURE_REVISION });
@@ -1164,6 +1198,8 @@ function workspaceRepositories(documents, write, transactional) {
                 id: input.projectSlug,
                 slug: input.projectSlug,
                 workspaceId: input.workspaceSlug,
+                name: input.name,
+                tagline: input.tagline,
                 ownerUid: input.ownerUid,
                 ownerActive: input.ownerActive,
                 giteaRepoName: input.giteaRepoName,
@@ -1200,6 +1236,8 @@ function workspaceRepositories(documents, write, transactional) {
             },
         }),
         projectMembers: projectMemberRepository(documents, write, mergeDocument),
+        projectMembershipGrants: projectMembershipGrantRepository(documents, write, mergeDocument),
+        projectMembershipTeams: projectMembershipTeamRepository(documents, write, mergeDocument),
         agentIdentities: partialRepository("workspaces.agentIdentities", {
             get: async (uid) => {
                 const row = documents.get(`agents/${uid}`);

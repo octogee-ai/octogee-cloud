@@ -61,6 +61,7 @@ adapter you write or through an OpenClaw option; OpenClaw's options work today.
 | --- | --- | --- |
 | Chat | Mattermost | A `ChannelHost` adapter for Slack, Discord or another host; Mattermost is the only host today |
 | Git host | Gitea | A `GitHost` adapter |
+| User identity for the platform API | Mattermost session or personal access token | [External OIDC issuer or a `UserIdentityProvider` adapter](architecture.md#user-authentication-without-firebase) |
 | Operator identity | Google sign-in | Other OIDC issuers later: Keycloak, Dex, Authentik, Zitadel, Okta, Entra |
 | Control UI sign-in | A one-time link from the `/ui` command in Mattermost | OpenClaw's `trusted-proxy` mode behind Pomerium or oauth2-proxy |
 | Startup secrets and the root key | Environment variables | OpenClaw `file` or `exec` secret references: Vault, OpenBao, 1Password |

@@ -106,7 +106,7 @@ describe("eks-install.sh", () => {
   const applied = () => readFileSync(join(host.home, "applied.yaml"), "utf8");
 
   describe("up", () => {
-    it("creates the cluster with network policy enforcement and a tainted node group for gateways", () => {
+    it("creates On-Demand node groups with network policy enforcement and a tainted group for gateways", () => {
       const result = up();
       expect(result.stderr).not.toContain("eks-install:");
       expect(result.status).toBe(0);
@@ -115,6 +115,11 @@ describe("eks-install.sh", () => {
       ]);
       const config = installed("eksctl.yaml");
       expect(config).toContain(`'{"enableNetworkPolicy":"true"}'`);
+      const groups = parse(config).managedNodeGroups;
+      expect(groups).toMatchObject([
+        { name: "system", spot: false, instanceType: "m6i.xlarge", desiredCapacity: 2 },
+        { name: "gateways", spot: false, desiredCapacity: 2 },
+      ]);
       const gateways = config.slice(config.indexOf("- name: gateways"));
       expect(gateways).toContain("id: lt-0abc123");
       expect(gateways).toContain("privateNetworking: true");

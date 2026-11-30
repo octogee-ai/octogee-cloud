@@ -1545,6 +1545,49 @@ CREATE TRIGGER project_agent_handoffs_revision BEFORE UPDATE ON project_agent_ha
   FOR EACH ROW EXECUTE FUNCTION bump_revision();
 `;
 
+const PROJECT_MEMBERSHIP_GRANTS = `
+CREATE TABLE project_membership_grants (
+  workspace_slug text NOT NULL,
+  project_slug   text NOT NULL,
+  uid            text NOT NULL,
+  id             text NOT NULL,
+  chat_user_id   text NOT NULL,
+  team_id        text NOT NULL,
+  channel_id     text NOT NULL,
+  repo           text NOT NULL,
+  repo_id        text NOT NULL,
+  git_username   text NOT NULL,
+  manage_chat    boolean NOT NULL,
+  manage_git     boolean NOT NULL,
+  revision       bigint NOT NULL DEFAULT nextval('record_revision_seq'),
+  PRIMARY KEY (workspace_slug, project_slug, uid),
+  FOREIGN KEY (workspace_slug, project_slug) REFERENCES workspace_projects (workspace_slug, project_slug) ON DELETE CASCADE
+);
+`;
+
+const PROJECT_DISPLAY_FIELDS = `
+ALTER TABLE workspace_projects
+  ADD COLUMN name text,
+  ADD COLUMN tagline text;
+`;
+
+const PROJECT_MEMBERSHIP_TEAMS = `
+ALTER TABLE project_membership_grants
+  DROP CONSTRAINT project_membership_grants_workspace_slug_project_slug_fkey,
+  ADD CONSTRAINT project_membership_grants_project_fk
+    FOREIGN KEY (workspace_slug, project_slug) REFERENCES workspace_projects (workspace_slug, project_slug) ON DELETE RESTRICT;
+CREATE TABLE project_membership_teams (
+  team_id      text NOT NULL,
+  chat_user_id text NOT NULL,
+  manage_team  boolean NOT NULL,
+  revision     bigint NOT NULL DEFAULT nextval('record_revision_seq'),
+  PRIMARY KEY (team_id, chat_user_id)
+);
+INSERT INTO project_membership_teams (team_id, chat_user_id, manage_team)
+  SELECT DISTINCT team_id, chat_user_id, false FROM project_membership_grants;
+CREATE INDEX project_membership_grants_team_idx ON project_membership_grants (team_id, chat_user_id);
+`;
+
 export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 1, name: "core-schema", sql: CORE_SCHEMA },
   { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1575,4 +1618,7 @@ export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 27, name: "operation-stall-park", sql: OPERATION_STALL_PARK },
   { version: 28, name: "model-broker-control-ledger", sql: MODEL_BROKER_CONTROL_LEDGER },
   { version: 29, name: "platform-api-state-promotions", sql: PLATFORM_API_STATE_PROMOTIONS },
+  { version: 30, name: "project-membership-grants", sql: PROJECT_MEMBERSHIP_GRANTS },
+  { version: 31, name: "project-display-fields", sql: PROJECT_DISPLAY_FIELDS },
+  { version: 32, name: "project-membership-teams", sql: PROJECT_MEMBERSHIP_TEAMS },
 ];

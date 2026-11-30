@@ -19,6 +19,8 @@ export interface DeliveryLease {
   leaseId: string;
   agent: ProjectAgentConfig;
   repoSource: OpaqueMap | null;
+  name?: string | null;
+  tagline?: string | null;
 }
 export interface DeliveryClaim extends DeliveryLease {
   project: OnboardingProject;
@@ -86,7 +88,8 @@ export async function claimProjectDelivery(target: ProjectDeliveryTarget, uid: s
     if ((agent.deliveryLeaseUntil ?? 0) > Date.now()) throw new Error("Project agent delivery is in progress");
     const leaseId = randomUUID();
     await writeAgent(tx, project, { ...agent, deliveryLeaseId: leaseId, deliveryLeaseUntil: Date.now() + DELIVERY_LEASE_MS });
-    return { kind, leaseId, agent, repoSource: project.repoSource };
+    const { name, tagline, repoSource } = project;
+    return { kind, leaseId, agent, repoSource, name, tagline };
   });
 }
 
@@ -99,8 +102,8 @@ export async function openDeliveryIntent(target: ProjectDeliveryTarget, lease: D
   return {
     ...lease,
     project: {
-      name: typeof product?.name === "string" ? product.name : undefined,
-      tagline: typeof product?.tagline === "string" ? product.tagline : undefined,
+      name: typeof product?.name === "string" ? product.name : lease.name ?? undefined,
+      tagline: typeof product?.tagline === "string" ? product.tagline : lease.tagline ?? undefined,
       agent: lease.agent,
       repoSource: lease.repoSource,
     },

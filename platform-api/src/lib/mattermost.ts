@@ -21,11 +21,13 @@ export async function mmApi(
   method = "GET",
   body?: unknown,
   token?: string,
+  signal?: AbortSignal,
 ): Promise<unknown> {
   const authToken = token || getAdminToken();
   const url = `${MM_URL}/api/v4${path}`;
   const resp = await fetch(url, {
     method,
+    signal,
     headers: {
       Authorization: `Bearer ${authToken}`,
       "Content-Type": "application/json",

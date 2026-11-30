@@ -1,0 +1,59 @@
+<!-- SPDX-License-Identifier: MIT -->
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="440" viewBox="0 0 900 440"
+     role="img" aria-labelledby="journey-title journey-description">
+  <title id="journey-title">Garden Planner from agent change to teammate review</title>
+  <desc id="journey-description">Lin uses the OpenClaw Control UI to ask her agent on an isolated Medium gateway to make and test a change. The agent commits the files to the Garden Planner repository in Gitea. Ada reviews that commit and runs the tests in her own checkout. Lin and Ada exchange the review and test results in the project's Mattermost channel.</desc>
+  <defs>
+    <marker id="arrow" viewBox="0 0 12 12" markerWidth="12" markerHeight="12"
+            refX="10" refY="6" orient="auto-start-reverse" markerUnits="userSpaceOnUse">
+      <path d="M2 1 L10 6 L2 11" fill="none" stroke="#42655b" stroke-width="2"
+            stroke-linecap="round" stroke-linejoin="round"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="898" height="438" rx="22" fill="#f1f6f3" stroke="#ccdcd5" stroke-width="2"/>
+  <text x="25" y="48" fill="#172c25" font-family="system-ui, sans-serif" font-size="32" font-weight="700">Garden Planner from change to review</text>
+  <text x="25" y="77" fill="#36554a" font-family="system-ui, sans-serif" font-size="19">Lin runs the agent. Ada reviews the same commit from her own account.</text>
+
+  <g fill="none" stroke="#42655b" stroke-width="2.5" stroke-linecap="round">
+    <path d="M278 181 H317" marker-end="url(#arrow)"/>
+    <path d="M583 181 H622" marker-end="url(#arrow)"/>
+    <path d="M750 248 V289" marker-end="url(#arrow)"/>
+    <path d="M150 248 V289" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+    <path d="M279 361 H621" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+  </g>
+
+  <g font-family="system-ui, sans-serif">
+    <g>
+      <rect x="25" y="112" width="250" height="132" rx="13" fill="#ffffff" stroke="#91ac9f" stroke-width="2"/>
+      <text x="43" y="145" fill="#36554a" font-size="19">Lin · Owner</text>
+      <text x="43" y="181" fill="#172c25" font-weight="700" font-size="21">OpenClaw Control UI</text>
+      <text x="43" y="214" fill="#36554a" font-size="18">Ask for a change</text>
+    </g>
+    <g>
+      <rect x="325" y="112" width="250" height="132" rx="13" fill="#124638"/>
+      <text x="343" y="145" fill="#c9eee0" font-size="18">Isolated Medium gateway</text>
+      <text x="343" y="181" fill="#ffffff" font-size="23" font-weight="700">OpenClaw agent</text>
+      <text x="343" y="214" fill="#e1f6ed" font-size="18">Edit and test project files</text>
+    </g>
+    <g>
+      <rect x="625" y="112" width="250" height="132" rx="13" fill="#ffffff" stroke="#91ac9f" stroke-width="2"/>
+      <text x="643" y="145" fill="#36554a" font-size="18">Gitea repository</text>
+      <text x="643" y="181" fill="#172c25" font-family="ui-monospace, monospace" font-size="23" font-weight="700">lin/garden</text>
+      <text x="643" y="214" fill="#36554a" font-size="18">Record the Git commit</text>
+    </g>
+    <g>
+      <rect x="25" y="296" width="250" height="119" rx="13" fill="#e2eee8" stroke="#91ac9f" stroke-width="2"/>
+      <text x="43" y="334" fill="#172c25" font-size="21" font-weight="700">Mattermost chat</text>
+      <text x="43" y="365" fill="#36554a" font-size="18">Discuss the change</text>
+      <text x="43" y="389" fill="#36554a" font-size="18">and agree on fixes</text>
+    </g>
+    <text x="450" y="342" text-anchor="middle" fill="#36554a" font-size="18">Share the review and test results</text>
+    <g>
+      <rect x="625" y="296" width="250" height="119" rx="13" fill="#ffffff" stroke="#91ac9f" stroke-width="2"/>
+      <text x="643" y="334" fill="#172c25" font-size="21" font-weight="700">Ada · Teammate</text>
+      <text x="643" y="365" fill="#36554a" font-size="18">Review the diff and run</text>
+      <text x="643" y="389" fill="#36554a" font-size="18">tests in her checkout</text>
+    </g>
+  </g>
+</svg>

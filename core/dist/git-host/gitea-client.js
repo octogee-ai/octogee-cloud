@@ -33,7 +33,7 @@ export function getToken() {
         throw new Error("GITEA_TOKEN not configured");
     return token;
 }
-async function giteaFetch({ token, org, path, method, body, allow404, sudo, }) {
+async function giteaFetch({ token, org, path, method, body, allow404, sudo, signal, }) {
     // Defense at the impersonation sink: the Sudo header carries a privileged identity,
     // so reject anything that isn't a clean Gitea username (no CRLF/space → no header
     // injection), regardless of how callers derived it.
@@ -48,6 +48,7 @@ async function giteaFetch({ token, org, path, method, body, allow404, sudo, }) {
     const url = giteaEndpoint(`repos/${segments.join("/")}`, query);
     const resp = await fetch(url, {
         method,
+        signal,
         redirect: "error",
         headers: {
             Authorization: `token ${token}`,
@@ -72,8 +73,8 @@ async function giteaFetch({ token, org, path, method, body, allow404, sudo, }) {
         return null;
     return resp.json();
 }
-export async function giteaApi(org, path, method = "GET", body) {
-    return giteaFetch({ token: getToken(), org, path, method, body, allow404: false });
+export async function giteaApi(org, path, method = "GET", body, signal) {
+    return giteaFetch({ token: getToken(), org, path, method, body, allow404: false, signal });
 }
 export async function giteaApiAs(token, org, path, method = "GET", body) {
     return giteaFetch({ token, org, path, method, body, allow404: false });

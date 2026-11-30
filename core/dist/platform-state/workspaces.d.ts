@@ -71,9 +71,42 @@ export interface WorkspaceProjectMembersRepository {
     put(member: WorkspaceProjectMemberInput): Promise<void>;
     delete(workspaceSlug: string, projectSlug: string, uid: string): Promise<void>;
 }
+export interface ProjectMembershipGrant {
+    readonly workspaceSlug: string;
+    readonly projectSlug: string;
+    readonly uid: string;
+    readonly id: string;
+    readonly chatUserId: string;
+    readonly teamId: string;
+    readonly channelId: string;
+    readonly repo: string;
+    readonly repoId: string;
+    readonly gitUsername: string;
+    readonly manageChat: boolean;
+    readonly manageGit: boolean;
+}
+export interface ProjectMembershipGrantsRepository {
+    get(workspaceSlug: string, projectSlug: string, uid: string, lock?: "update"): Promise<Stored<ProjectMembershipGrant> | null>;
+    listForTeam(teamId: string, chatUserId: string): Promise<readonly Stored<ProjectMembershipGrant>[]>;
+    listForProject(workspaceSlug: string, projectSlug: string): Promise<readonly Stored<ProjectMembershipGrant>[]>;
+    create(grant: ProjectMembershipGrant): Promise<void>;
+    delete(workspaceSlug: string, projectSlug: string, uid: string): Promise<void>;
+}
+export interface ProjectMembershipTeam {
+    readonly teamId: string;
+    readonly chatUserId: string;
+    readonly manageTeam: boolean;
+}
+export interface ProjectMembershipTeamsRepository {
+    get(teamId: string, chatUserId: string, lock?: "update"): Promise<Stored<ProjectMembershipTeam> | null>;
+    create(team: ProjectMembershipTeam): Promise<void>;
+    delete(teamId: string, chatUserId: string): Promise<void>;
+}
 export interface WorkspaceProject {
     readonly workspaceSlug: string;
     readonly projectSlug: string;
+    readonly name?: string | null;
+    readonly tagline?: string | null;
     readonly ownerUid: string;
     readonly ownerActive: boolean | null;
     readonly gitHost?: string;
@@ -177,6 +210,8 @@ export interface WorkspaceRepositories {
     readonly members: WorkspaceMembersRepository;
     readonly projects: WorkspaceProjectsRepository;
     readonly projectMembers: WorkspaceProjectMembersRepository;
+    readonly projectMembershipGrants: ProjectMembershipGrantsRepository;
+    readonly projectMembershipTeams: ProjectMembershipTeamsRepository;
     readonly channels: WorkspaceChannelsRepository;
     readonly agentIdentities: UserAgentIdentitiesRepository;
     readonly activityReceipts: ActivityReceiptsRepository;

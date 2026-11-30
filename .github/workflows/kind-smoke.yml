@@ -184,7 +184,9 @@ jobs:
           fi
           OCTOGEE_KIND_STATE="$RUNNER_TEMP/kind-state" \
             scripts/ops/kind-install.sh up --pull --manifest="$RUNNER_TEMP/build-manifest/image-manifest.json"
-      - name: Give a user an isolated gateway that runs as a pod, park, resume and retire it
+      - name: Run the isolated gateway lifecycle smoke
+        env:
+          OCTOGEE_KIND_ISOLATED_TEAMMATE: ada
         run: |
           node scripts/ops/kind-isolated-gateway.mjs --state="$RUNNER_TEMP/kind-state/octogee" \
             --fleet="$RUNNER_TEMP/bin/octogee-fleet" --model=platform-openrouter/meta/muse-ember

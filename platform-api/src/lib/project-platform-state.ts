@@ -1,6 +1,6 @@
 import { giteaDeleteVerifiedRepo } from "@octogee/core/git-host/gitea-client";
 import { githubCheckpointRepo, projectRepoSourceFromDoc } from "@octogee/shared/types/project";
-import type { WorkspaceProject } from "@octogee/core/platform-state";
+import type { PlatformStateRepositories, WorkspaceProject } from "@octogee/core/platform-state";
 import { platformStateStore } from "@octogee/core/identity/platform-state-store";
 import { projectPresentation, type PendingProjectDeletion, type ProjectRepoProvider } from "@octogee/core/identity/project-presentation";
 import { logger } from "@octogee/core/http/logging";
@@ -13,8 +13,8 @@ export function projectRepoProvider(project: Pick<WorkspaceProject, "repoSource"
   return project.repoSource?.provider === "github" ? "github" : "gitea";
 }
 
-async function storedMemberCount(workspaceSlug: string, projectSlug: string): Promise<number | null> {
-  const { projects, projectMembers } = platformStateStore.workspaces;
+async function storedMemberCount(state: PlatformStateRepositories, workspaceSlug: string, projectSlug: string): Promise<number | null> {
+  const { projects, projectMembers } = state.workspaces;
   const [project, members] = await Promise.all([
     projects.get(workspaceSlug, projectSlug),
     projectMembers.list(workspaceSlug, projectSlug),
@@ -23,10 +23,14 @@ async function storedMemberCount(workspaceSlug: string, projectSlug: string): Pr
   return new Set([...members.map((member) => member.uid), project.ownerUid]).size;
 }
 
-export async function syncProjectMemberCount(workspaceSlug: string, projectSlug: string): Promise<void> {
+export async function syncProjectMemberCount(
+  workspaceSlug: string,
+  projectSlug: string,
+  state: PlatformStateRepositories = platformStateStore,
+): Promise<void> {
   let published: number | null = null;
   for (let attempt = 0; attempt < MEMBER_COUNT_SYNC_ATTEMPTS; attempt += 1) {
-    const memberCount = await storedMemberCount(workspaceSlug, projectSlug);
+    const memberCount = await storedMemberCount(state, workspaceSlug, projectSlug);
     if (memberCount === null || memberCount === published) return;
     await projectPresentation().publishProjectMemberCount(workspaceSlug, projectSlug, memberCount);
     published = memberCount;
@@ -59,11 +63,32 @@ export async function addProjectMember(workspaceSlug: string, projectSlug: strin
   await syncProjectMemberCount(workspaceSlug, projectSlug);
 }
 
+export async function prepareProjectPlatformRemoval(
+  workspaceSlug: string,
+  projectSlug: string,
+  state: PlatformStateRepositories = platformStateStore,
+): Promise<void> {
+  const { projects, projectMembershipGrants } = state.workspaces;
+  const project = await projects.get(workspaceSlug, projectSlug);
+  if (!project) return;
+  if (process.env.PROJECT_HOME_ENABLED !== "true" &&
+      (await projectMembershipGrants.listForProject(workspaceSlug, projectSlug)).length === 0) return;
+  if (!project.pendingDeletion) {
+    await projects.patch(workspaceSlug, projectSlug, { pendingDeletion: true }, { revision: project.revision });
+  }
+  const grants = await projectMembershipGrants.listForProject(workspaceSlug, projectSlug);
+  if (grants.length === 0) return;
+  const { removeManagedProjectAccess } = await import("./project-member-access.js");
+  const ctx = { wid: workspaceSlug, pid: projectSlug, uid: project.ownerUid, project };
+  for (const grant of grants) await removeManagedProjectAccess(ctx, grant.uid, state);
+}
+
 export async function deleteProjectPlatformState(
   workspaceSlug: string,
   projectSlug: string,
   pendingDeletion: PendingProjectDeletion,
 ): Promise<void> {
+  await prepareProjectPlatformRemoval(workspaceSlug, projectSlug);
   await projectPresentation().markProjectPendingDeletion(workspaceSlug, projectSlug, pendingDeletion);
   const stored = await platformStateStore.workspaces.projects.get(workspaceSlug, projectSlug);
   const workingCopy = projectRepoSourceFromDoc(stored?.repoSource)?.workingCopy;
