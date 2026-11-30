@@ -208,6 +208,77 @@ describe("in-process placement writes check the owner inside their transaction",
   });
 });
 
+describe("a supersede whose owner changes between its read and its write", () => {
+  function flippingFixture() {
+    const { store, documents } = fixture(null, rollingSeed());
+    let yieldAfterOwnerRead = 0;
+    const flipping: PlatformStateStore = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+      transaction: (async (options, work) => {
+        const result = await store.transaction(options, work);
+        if (options.label === "shared-gateway-roll-recovery.owner" && yieldAfterOwnerRead > 0) {
+          yieldAfterOwnerRead -= 1;
+          documents.set("config/orchestrator", YIELDED);
+        }
+        return result;
+      }) as PlatformStateStore["transaction"],
+    });
+    return {
+      documents,
+      supersede: () => supersedeRollingSharedGatewayRoll({ store: flipping, now: () => NOW }, rollInput),
+      yieldAfterNextOwnerRead: () => { yieldAfterOwnerRead += 1; },
+      handBack: () => documents.set("config/orchestrator", { placementAutomationOwner: "fleet-controller" }),
+      audits: () => [...documents.entries()].filter(([path]) => path.startsWith("glmOperations/audit-")).map(([, row]) => row),
+    };
+  }
+
+  it("is refused at the write and leaves no rollout behind", async () => {
+    const h = flippingFixture();
+    h.yieldAfterNextOwnerRead();
+
+    expect(placementOwnerRefusalBody(await outcome(h.supersede()))?.code).toBe("placement-owner");
+
+    expect(h.documents.has(`glmOperations/${ROLL}`)).toBe(false);
+    expect(h.audits()).toEqual([expect.objectContaining({ status: "failed", outcome: "failed" })]);
+  });
+
+  it("stays refused while the client still owns placement", async () => {
+    const h = flippingFixture();
+    h.yieldAfterNextOwnerRead();
+    await outcome(h.supersede());
+
+    expect(placementOwnerRefusalBody(await outcome(h.supersede()))?.code).toBe("placement-owner");
+
+    expect(h.documents.has(`glmOperations/${ROLL}`)).toBe(false);
+    expect(h.audits()).toHaveLength(1);
+  });
+
+  it("lets the fleet controller reconsider the same release tuple once it owns placement again, then reports it scheduled", async () => {
+    const h = flippingFixture();
+    h.yieldAfterNextOwnerRead();
+    await outcome(h.supersede());
+    h.handBack();
+
+    expect(await h.supersede()).toEqual({ kind: "scheduled", release: 3, operationId: ROLL });
+    expect(await h.supersede()).toEqual({ kind: "already-scheduled", release: 3, operationId: ROLL });
+
+    expect(h.audits().map((audit) => audit.outcome)).toEqual(["failed", "completed"]);
+  });
+
+  it("reconsiders after each owner change that refused a write", async () => {
+    const h = flippingFixture();
+    h.yieldAfterNextOwnerRead();
+    await outcome(h.supersede());
+    h.handBack();
+    h.yieldAfterNextOwnerRead();
+    expect(placementOwnerRefusalBody(await outcome(h.supersede()))?.code).toBe("placement-owner");
+    h.handBack();
+
+    expect(await h.supersede()).toEqual({ kind: "scheduled", release: 3, operationId: ROLL });
+
+    expect(h.audits().map((audit) => audit.outcome)).toEqual(["failed", "failed", "completed"]);
+  });
+});
+
 const CONTEXT = {
   now: NOW, platformArtifact: null, operationJournalRetentionMs: 1_000,
   operationFailureIsTransient: () => false, gatewayStartupUnavailable: () => false, sourceRecoveryForwardRetryable: () => false,
