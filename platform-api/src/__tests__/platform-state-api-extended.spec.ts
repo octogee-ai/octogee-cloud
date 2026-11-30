@@ -48,6 +48,25 @@ function appWith(deps: PlatformStateApiDeps, boundTenant: BoundTenant = PRODUCT_
 }
 
 describe("/internal/platform extended API", () => {
+  it("requires the product service and current owner before considering a queued GitHub export", async () => {
+    const store = createDocumentFixtureStore({});
+    await store.workspaces.projects.put({
+      workspaceSlug: "alice", projectSlug: "demo", ownerUid: "u-alice", ownerActive: true,
+      giteaRepoName: null, provisioningState: "active", provisioningError: null, pendingVisibility: null, visibility: "private",
+      checkoutEnabled: false, status: "building", archived: false, archivedAt: null, commercialLifecycleStatus: "active",
+      repoSource: { provider: "github", owner: "example", repo: "demo" }, agent: null, updatedAt: 100,
+    });
+    const body = { actorUid: "u-alice", repoId: 12, commit: "a".repeat(40), baseCommit: "b".repeat(40), checkoutId: "c".repeat(32) };
+    const request = { method: "POST", path: "/internal/platform/workspaces/alice/projects/demo/github-export", body } as const;
+    const api = appWith({ store });
+    expect((await dispatch(appWith({ store }, { kind: "platform", actor: "fleet-controller" }), request)).status).toBe(403);
+    expect((await dispatch(api, { ...request, body: { ...body, actorUid: "u-bob" } })).status).toBe(403);
+    expect((await dispatch(api, { ...request, body: { ...body, commit: "main" } })).status).toBe(400);
+    expect(await dispatch(api, request)).toMatchObject({ status: 409, body: { error: "waiting_for_upstream" } });
+    await store.workspaces.projects.patch("alice", "demo", { pendingDeletion: true });
+    expect((await dispatch(api, request)).status).toBe(403);
+  });
+
   describe.each([
     {
       endpoint: "teams", body: { name: "example-team", displayName: "Example team", type: "I" },

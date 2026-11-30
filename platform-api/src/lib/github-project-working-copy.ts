@@ -24,8 +24,15 @@ const SHA = /^[a-f0-9]{40}$/u;
 type Repository = { url: string; authorization: string };
 type ProjectKey = Pick<ProjectCtx, "wid" | "pid" | "uid">;
 
+export interface QueuedGithubExport {
+  commit: string;
+  checkoutId: string;
+  baseCommit: string;
+  repoId?: number;
+}
+
 export class GithubProjectError extends Error {
-  constructor(readonly status: 409 | 422, message: string) {
+  constructor(readonly status: 409 | 422, message: string, readonly code = status === 422 ? "needs_reconnect" : "diverged") {
     super(message);
   }
 }
@@ -72,10 +79,13 @@ function githubRemote(source: ProjectRepoSource, token: string): Repository {
   return remote(`https://github.com/${source.owner}/${source.repo}.git`, `x-access-token:${token}`);
 }
 
-async function privateRemote(wid: string, repo: string, branch: string): Promise<Repository> {
-  const record = await giteaGetRepo(wid, repo) as { private?: unknown; default_branch?: unknown } | null;
+async function privateRemote(wid: string, repo: string, branch: string, expectedRepoId?: number): Promise<Repository> {
+  const record = await giteaGetRepo(wid, repo) as { id?: unknown; private?: unknown; default_branch?: unknown } | null;
   if (!record || record.private !== true || record.default_branch !== branch) {
     throw new Error("Private project checkpoint repository is unavailable");
+  }
+  if (expectedRepoId !== undefined && record.id !== expectedRepoId) {
+    throw new GithubProjectError(409, "The private checkpoint repository changed.", "checkpoint_changed");
   }
   const url = new URL(GITEA_URL);
   url.pathname = `${url.pathname.replace(/\/$/u, "")}/${wid}/${repo}.git`;
@@ -117,12 +127,15 @@ function sameSource(a: ProjectRepoSource | null, b: ProjectRepoSource): a is Pro
   return a?.owner.toLowerCase() === b.owner.toLowerCase() && a.repo.toLowerCase() === b.repo.toLowerCase();
 }
 
-async function readCurrent(key: ProjectKey, source: ProjectRepoSource, copy: GitHubProjectWorkingCopy): Promise<void> {
+async function readCurrent(key: ProjectKey, source: ProjectRepoSource, copy: GitHubProjectWorkingCopy, queued?: QueuedGithubExport): Promise<void> {
   const record = await platformStateStore.workspaces.projects.get(key.wid, key.pid);
   const current = projectRepoSourceFromDoc(record?.repoSource);
   if (record?.ownerUid !== key.uid || record.checkoutEnabled === false ||
       record.commercialLifecycleStatus === "archived" || !sameSource(current, source) ||
-      current.workingCopy?.id !== copy.id) {
+      current.workingCopy?.id !== copy.id || (queued?.repoId !== undefined && (
+        record.ownerActive !== true || record.provisioningState !== "active" || record.archived || record.pendingDeletion
+        || (record.commercialLifecycleStatus !== null && record.commercialLifecycleStatus !== "active")
+        || !current.workingCopy.ready || current.workingCopy.baseCommit !== queued.baseCommit))) {
     throw new GithubProjectError(409, "The project checkout changed. Reload its settings and retry.");
   }
 }
@@ -233,16 +246,31 @@ async function savePullRequest(key: ProjectKey, copy: GitHubProjectWorkingCopy, 
   });
 }
 
-export async function publishGithubProject(key: ProjectKey, source: ProjectRepoSource, title: string): Promise<PullRequest> {
+async function requireQueuedBase(source: ProjectRepoSource, token: string, copy: GitHubProjectWorkingCopy): Promise<void> {
+  const base = await githubRequest(source, token, `/commits/${encodeURIComponent(copy.baseBranch)}`) as { sha?: unknown };
+  if (base.sha !== copy.baseCommit) {
+    throw new GithubProjectError(409, "The GitHub base branch has changed. Review and reconcile upstream before exporting.");
+  }
+}
+
+export async function publishGithubProject(
+  key: ProjectKey, source: ProjectRepoSource, title: string, queued?: QueuedGithubExport,
+): Promise<PullRequest> {
   const copy = source.workingCopy;
-  if (!copy?.ready) throw new GithubProjectError(409, "Enable the private project checkout first.");
+  if (!copy?.ready) throw new GithubProjectError(409, "Enable the private project checkout first.", "waiting_for_upstream");
+  if (queued && (queued.checkoutId !== copy.id || queued.baseCommit !== copy.baseCommit)) {
+    throw new GithubProjectError(409, "The approved checkout changed.", "checkpoint_changed");
+  }
   const repo = githubCheckpointRepo(copy.id);
   const branch = githubCheckpointBranch(repo)!;
-  await readCurrent(key, source, copy);
+  await readCurrent(key, source, copy, queued);
   const token = await githubToken(key);
   return withRepository(async dir => {
-    const checkpoint = await privateRemote(key.wid, repo, branch);
+    const checkpoint = await privateRemote(key.wid, repo, branch, queued?.repoId);
     const sha = await fetchRef(dir, checkpoint, `refs/heads/${branch}`);
+    if (queued && queued.commit !== sha) {
+      throw new GithubProjectError(409, "The private checkpoint head changed while export was queued.", "checkpoint_changed");
+    }
     await verifyPublishable(dir, copy.baseCommit, sha);
     const current = await githubRepository(source, token);
     if (current.id !== copy.repositoryId || branch === copy.baseBranch || branch === current.defaultBranch) {
@@ -250,11 +278,13 @@ export async function publishGithubProject(key: ProjectKey, source: ProjectRepoS
     }
     const existing = await findPullRequest(source, token, branch, copy.baseBranch);
     if (existing && existing.state !== "open") throw new GithubProjectError(409, "The project pull request is closed. The private checkpoint is retained.");
-    await readCurrent(key, source, copy);
+    if (queued) await requireQueuedBase(source, token, copy);
+    await readCurrent(key, source, copy, queued);
     await pushRef(dir, githubRemote(source, token), sha, branch);
     let result = existing;
     if (!result) {
-      await readCurrent(key, source, copy);
+      if (queued) await requireQueuedBase(source, token, copy);
+      await readCurrent(key, source, copy, queued);
       try {
         const created = await githubRequest(source, token, "/pulls", { title, head: branch, base: copy.baseBranch, draft: true });
         result = readPullRequest(created, source);
