@@ -85,6 +85,10 @@ describe("abandoned forward migration fences", () => {
       },
       "gateways/shared-old": { gatewayId: "shared-old", gatewayClass: "shared", desiredRelease: 1, latestRelease: 1, desiredStatus: "running" },
       "users/alice": { provisioning: { openclaw: { slug: "alice", gatewayId: "shared-old" } } },
+      [receiptPath]: {
+        migrationId: "mig-move", slug: "alice", sourceGatewayId: "shared-old", targetGatewayId: "shared-new",
+        records: [], skipped: [], snapshotAt: 900, restoredTo: "shared-old", restoredAt: 1250,
+      },
       [sourcePath]: {
         uid: "alice", slug: "alice", gatewayId: "shared-old", source: "onboarding", epoch: 15,
         state: "serving", updatedByOperationId: "move", updatedAt: 1300,
@@ -118,6 +122,13 @@ describe("abandoned forward migration fences", () => {
     ])("keeps the handoff pending when %s", async (_description, assignment) => {
       const records = restoredRecords();
       Object.assign(records[sourcePath], assignment);
+      expect(await reconcile(records)).toEqual({ released: 0 });
+      expect(records[operationPath].schedulerHandoffReleased).toBe(false);
+    });
+
+    it("leaves the handoff pending when the canonical schedule receipt is missing", async () => {
+      const records = restoredRecords();
+      delete records[receiptPath];
       expect(await reconcile(records)).toEqual({ released: 0 });
       expect(records[operationPath].schedulerHandoffReleased).toBe(false);
     });

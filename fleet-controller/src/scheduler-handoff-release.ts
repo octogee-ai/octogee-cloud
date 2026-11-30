@@ -162,8 +162,8 @@ async function acknowledgeRestoredSharedSource(deps: SchedulerHandoffReleaseDeps
         assignments.length !== 1 || !assignment || assignment.gatewayId !== fromGatewayId || assignment.slug !== slug ||
         assignment.state !== "serving" || assignment.epoch !== checkpoint.sourceEpoch || assignment.updatedByOperationId !== op.id ||
         assignment.updatedAt < completedAt || assignment.sharedSurgeForwardRecovery !== undefined) return false;
-    if (transfer && (transfer.slug !== slug || transfer.sourceGatewayId !== fromGatewayId || transfer.targetGatewayId !== toGatewayId ||
-        transfer.restoredTo !== fromGatewayId || typeof transfer.restoredAt !== "number" || transfer.restoredAt < completedAt)) return false;
+    if (!transfer || transfer.slug !== slug || transfer.sourceGatewayId !== fromGatewayId || transfer.targetGatewayId !== toGatewayId ||
+        transfer.restoredTo !== fromGatewayId || typeof transfer.restoredAt !== "number" || transfer.restoredAt < completedAt) return false;
 
     await tx.journal.operations.patch(op.id, { schedulerHandoffReleased: true, schedulerHandoffReleasedAt: deps.now() },
       { revision: listed.revision });
