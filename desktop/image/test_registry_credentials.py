@@ -12,8 +12,8 @@ AGENT = ROOTFS / 'usr/local/bin/octo-gateway-agent'
 REGISTRY_SCRIPT = Path(__file__).with_name('registry.sh')
 IMAGE = 'us-central1-docker.pkg.dev/example/images/octogee-gateway-builder@sha256:' + 'a' * 64
 PRIVATE_HOST = 'registry.example:5000'
-SECRET = 'projects/fixture/secrets/registry-pull/versions/3'
-SECRET_URL = f'https://secretmanager.googleapis.com/v1/{SECRET}:access'
+PROVIDER_VERSION = 'projects/fixture/secrets/registry-pull/versions/3'
+PROVIDER_VERSION_URL = f'https://secretmanager.googleapis.com/v1/{PROVIDER_VERSION}:access'
 MOCK_CURL = '''#!/usr/bin/env python3
 import json, os, sys
 headers = sys.stdin.read()
@@ -22,20 +22,20 @@ sys.stdout.write(os.environ.get('CURL_BODY', '') + '\\n' + os.environ['CURL_STAT
 '''
 
 
-def registry_function(function, registry, secret=None):
+def registry_function(function, registry, version_ref=None):
     env = {key: value for key, value in os.environ.items() if key != 'OCTOGEE_DESKTOP_REGISTRY_SECRET'}
-    if secret is not None:
-        env['OCTOGEE_DESKTOP_REGISTRY_SECRET'] = secret
-    script = f'set -eu; source "$1"; secret="$(desktop_registry_secret "$2")"; {function} "$2" "$secret"'
+    if version_ref is not None:
+        env['OCTOGEE_DESKTOP_REGISTRY_SECRET'] = version_ref
+    script = f'set -eu; source "$1"; ref="$(desktop_registry_secret "$2")"; {function} "$2" "$ref"'
     return subprocess.run(['bash', '-c', script, 'render', str(REGISTRY_SCRIPT), registry], capture_output=True, text=True, env=env)
 
 
-def render_docker_config(registry, secret=None):
-    return registry_function('desktop_docker_config', registry, secret)
+def render_docker_config(registry, version_ref=None):
+    return registry_function('desktop_docker_config', registry, version_ref)
 
 
-def secret_payload(credential):
-    return json.dumps({'name': SECRET, 'payload': {'data': base64.b64encode(credential.encode()).decode(), 'dataCrc32c': '1'}})
+def version_payload(credential):
+    return json.dumps({'name': PROVIDER_VERSION, 'payload': {'data': base64.b64encode(credential.encode()).decode(), 'dataCrc32c': '1'}})
 
 
 def helper(action, token=None, server='us-central1-docker.pkg.dev', config=None, curl_status='200', curl_body=None):
@@ -49,7 +49,7 @@ def helper(action, token=None, server='us-central1-docker.pkg.dev', config=None,
             config_file.write_text(config)
         env = {key: value for key, value in os.environ.items() if key != 'OCTOGEE_REGISTRY_TOKEN'}
         env.update({'PATH': f'{root}:{os.environ["PATH"]}', 'CURL_CALLS': str(root / 'calls'), 'CURL_STATUS': curl_status,
-                    'CURL_BODY': curl_body if curl_body is not None else secret_payload('robot$pull:s3cret:"with\\slash\n'),
+                    'CURL_BODY': curl_body if curl_body is not None else version_payload('robot$pull:s3cret:"with\\slash\n'),
                     'OCTOGEE_REGISTRY_CREDENTIALS_FILE': str(config_file)})
         if token is not None:
             env['OCTOGEE_REGISTRY_TOKEN'] = token
@@ -83,31 +83,31 @@ class CredentialHelperTests(unittest.TestCase):
                 self.assertEqual(result.stdout, '{}\n')
 
     def test_a_secret_ref_routes_only_its_own_host_to_the_shipped_helper(self):
-        result = render_docker_config('registry.example:5000/operator', SECRET)
+        result = render_docker_config('registry.example:5000/operator', PROVIDER_VERSION)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '{"credHelpers": {"registry.example:5000": "octogee"}}\n')
 
     def test_credential_providers_name_each_registry_host(self):
-        for registry, secret, line in [
-            ('registry.example:5000/operator', SECRET, f'registry.example:5000 secret-ref {SECRET}\n'),
+        for registry, version_ref, line in [
+            ('registry.example:5000/operator', PROVIDER_VERSION, f'registry.example:5000 secret-ref {PROVIDER_VERSION}\n'),
             ('us-central1-docker.pkg.dev/example/images', None, 'us-central1-docker.pkg.dev google-identity\n'),
             ('ghcr.io/example/images', None, 'ghcr.io anonymous\n'),
         ]:
             with self.subTest(registry):
-                result = registry_function('desktop_registry_credentials', registry, secret)
+                result = registry_function('desktop_registry_credentials', registry, version_ref)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout, line)
 
     def test_a_malformed_secret_ref_is_refused(self):
-        for secret in ['registry-pull', 'projects/fixture/secrets/registry-pull', f'{SECRET}/extra', 'projects/fixture/secrets/a b/versions/1']:
-            with self.subTest(secret):
-                result = render_docker_config('registry.example/operator', secret)
+        for version_ref in ['registry-pull', 'projects/fixture/secrets/registry-pull', f'{PROVIDER_VERSION}/extra', 'projects/fixture/secrets/a b/versions/1']:
+            with self.subTest(version_ref):
+                result = render_docker_config('registry.example/operator', version_ref)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn('invalid OCTOGEE_DESKTOP_REGISTRY_SECRET', result.stderr)
                 self.assertEqual(result.stdout, '')
 
     def test_a_secret_ref_for_a_google_registry_is_refused(self):
-        result = render_docker_config('us-central1-docker.pkg.dev/example/images', SECRET)
+        result = render_docker_config('us-central1-docker.pkg.dev/example/images', PROVIDER_VERSION)
         self.assertEqual(result.returncode, 2)
         self.assertIn("us-central1-docker.pkg.dev uses the VM's Google identity", result.stderr)
 
@@ -128,19 +128,19 @@ class CredentialHelperTests(unittest.TestCase):
             self.assertNotIn('credentials not found', result.stderr)
 
     def test_get_answers_a_secret_ref_host_with_its_secret_manager_credential(self):
-        result = helper('get', token='fixture-token', server=PRIVATE_HOST, config=f'{PRIVATE_HOST} secret-ref {SECRET}\n')
+        result = helper('get', token='fixture-token', server=PRIVATE_HOST, config=f'{PRIVATE_HOST} secret-ref {PROVIDER_VERSION}\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {'ServerURL': PRIVATE_HOST, 'Username': 'robot$pull', 'Secret': 's3cret:"with\\slash'})
         self.assertEqual(len(result.curl_calls), 1)
         call = result.curl_calls[0]
-        self.assertEqual(call['args'][-1], SECRET_URL)
+        self.assertEqual(call['args'][-1], PROVIDER_VERSION_URL)
         self.assertIn('@-', call['args'])
         self.assertEqual(call['stdin'], 'Authorization: Bearer fixture-token\n')
         self.assertNotIn('fixture-token', ' '.join(call['args']))
         self.assertNotIn('s3cret', result.stderr)
 
     def test_get_offers_a_secret_ref_credential_to_no_other_host(self):
-        config = f'{PRIVATE_HOST} secret-ref {SECRET}\n'
+        config = f'{PRIVATE_HOST} secret-ref {PROVIDER_VERSION}\n'
         for server in ['registry.example', 'registry.example:5001', 'other.example', 'evil.registry.example:5000']:
             with self.subTest(server):
                 result = helper('get', token='fixture-token', server=server, config=config)
@@ -150,49 +150,49 @@ class CredentialHelperTests(unittest.TestCase):
                 self.assertEqual(result.curl_calls, [])
 
     def test_get_keeps_the_vm_identity_for_google_hosts_beside_a_secret_ref(self):
-        result = helper('get', token='fixture-token', config=f'{PRIVATE_HOST} secret-ref {SECRET}\n')
+        result = helper('get', token='fixture-token', config=f'{PRIVATE_HOST} secret-ref {PROVIDER_VERSION}\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), {'ServerURL': 'us-central1-docker.pkg.dev', 'Username': 'oauth2accesstoken', 'Secret': 'fixture-token'})
         self.assertEqual(result.curl_calls, [])
 
     def test_get_accepts_a_server_url_with_a_scheme(self):
-        result = helper('get', token='fixture-token', server=f'https://{PRIVATE_HOST}', config=f'{PRIVATE_HOST} secret-ref {SECRET}\n')
+        result = helper('get', token='fixture-token', server=f'https://{PRIVATE_HOST}', config=f'{PRIVATE_HOST} secret-ref {PROVIDER_VERSION}\n')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)['Username'], 'robot$pull')
 
     def test_get_fails_clearly_when_the_secret_is_missing(self):
-        result = helper('get', token='fixture-token', server=PRIVATE_HOST, config=f'{PRIVATE_HOST} secret-ref {SECRET}\n',
+        result = helper('get', token='fixture-token', server=PRIVATE_HOST, config=f'{PRIVATE_HOST} secret-ref {PROVIDER_VERSION}\n',
                         curl_status='404', curl_body='{"error": {"code": 404, "status": "NOT_FOUND"}}')
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
-        self.assertIn(f'registry credential secret {SECRET} for {PRIVATE_HOST} was not found', result.stderr)
+        self.assertIn(f'registry credential secret {PROVIDER_VERSION} for {PRIVATE_HOST} was not found', result.stderr)
 
     def test_get_fails_when_secret_manager_refuses_the_vm(self):
-        result = helper('get', token='fixture-token', server=PRIVATE_HOST, config=f'{PRIVATE_HOST} secret-ref {SECRET}\n',
+        result = helper('get', token='fixture-token', server=PRIVATE_HOST, config=f'{PRIVATE_HOST} secret-ref {PROVIDER_VERSION}\n',
                         curl_status='403', curl_body='{"error": {"code": 403}}')
         self.assertEqual(result.returncode, 1)
         self.assertEqual(result.stdout, '')
-        self.assertIn(f'Secret Manager answered HTTP 403 for {SECRET} ({PRIVATE_HOST})', result.stderr)
+        self.assertIn(f'Secret Manager answered HTTP 403 for {PROVIDER_VERSION} ({PRIVATE_HOST})', result.stderr)
 
     def test_get_refuses_a_secret_without_a_username_and_password(self):
         for credential in ['token-only', ':hunter2', 'robot:']:
             with self.subTest(credential):
-                result = helper('get', token='fixture-token', server=PRIVATE_HOST, config=f'{PRIVATE_HOST} secret-ref {SECRET}\n',
-                                curl_body=secret_payload(credential))
+                result = helper('get', token='fixture-token', server=PRIVATE_HOST, config=f'{PRIVATE_HOST} secret-ref {PROVIDER_VERSION}\n',
+                                curl_body=version_payload(credential))
                 self.assertEqual(result.returncode, 1)
                 self.assertEqual(result.stdout, '')
-                self.assertIn(f'secret {SECRET} for {PRIVATE_HOST} must hold username:password', result.stderr)
+                self.assertIn(f'secret {PROVIDER_VERSION} for {PRIVATE_HOST} must hold username:password', result.stderr)
                 self.assertNotIn(credential.strip(':'), result.stderr)
 
     def test_get_refuses_a_secret_ref_without_a_token(self):
-        result = helper('get', server=PRIVATE_HOST, config=f'{PRIVATE_HOST} secret-ref {SECRET}\n')
+        result = helper('get', server=PRIVATE_HOST, config=f'{PRIVATE_HOST} secret-ref {PROVIDER_VERSION}\n')
         self.assertEqual(result.returncode, 1)
         self.assertIn(f'OCTOGEE_REGISTRY_TOKEN is not set for {PRIVATE_HOST}', result.stderr)
         self.assertEqual(result.curl_calls, [])
 
     def test_get_refuses_malformed_provider_entries(self):
         for config, message in [
-            (f'{PRIVATE_HOST} vault {SECRET}\n', f"unknown provider 'vault' for {PRIVATE_HOST}"),
+            (f'{PRIVATE_HOST} vault {PROVIDER_VERSION}\n', f"unknown provider 'vault' for {PRIVATE_HOST}"),
             (f'{PRIVATE_HOST} secret-ref not-a-secret\n', f'malformed secret-ref for {PRIVATE_HOST}'),
             (f'{PRIVATE_HOST} google-identity\n', f'google-identity applies only to Google registries, not {PRIVATE_HOST}'),
         ]:

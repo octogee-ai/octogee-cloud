@@ -34,7 +34,7 @@ class CandidateBuildTests(unittest.TestCase):
         gcloud.write_text(MOCK_GCLOUD)
         gcloud.chmod(0o755)
 
-    def run_build(self, root, extra_args, case='success', run_id='manual', registry=REGISTRY, image_registry=None, secret=None):
+    def run_build(self, root, extra_args, case='success', run_id='manual', registry=REGISTRY, image_registry=None, version_ref=None):
         key = root / 'key'
         key.touch()
         (root / "key.pub").write_text("ssh-ed25519 fixture")
@@ -45,8 +45,8 @@ class CandidateBuildTests(unittest.TestCase):
         env.pop('OCTOGEE_DESKTOP_REGISTRY_SECRET', None)
         if registry is not None:
             env['OCTOGEE_DESKTOP_REGISTRY'] = registry
-        if secret is not None:
-            env['OCTOGEE_DESKTOP_REGISTRY_SECRET'] = secret
+        if version_ref is not None:
+            env['OCTOGEE_DESKTOP_REGISTRY_SECRET'] = version_ref
         return subprocess.run(['bash', str(Path(__file__).with_name('build.sh')), '--project', 'fixture', *extra_args],
             env=env, capture_output=True, text=True, timeout=10)
 
@@ -68,24 +68,24 @@ class CandidateBuildTests(unittest.TestCase):
             self.assertIn(f"OCTOGEE_DESKTOP_GATEWAY_IMAGE='{DEFAULT_REGISTRY}/octogee-gateway-builder@sha256:" + 'a' * 64 + "'", pipeline)
 
     def test_registry_secret_reaches_the_pipeline_by_reference(self):
-        secret = 'projects/fixture/secrets/registry-pull/versions/3'
+        version_ref = 'projects/fixture/secrets/registry-pull/versions/3'
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.write_gcloud(root)
-            result = self.run_build(root, [], secret=secret)
+            result = self.run_build(root, [], version_ref=version_ref)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn(f"OCTOGEE_DESKTOP_REGISTRY_SECRET='{secret}'", self.pipeline_command(root))
+            self.assertIn(f"OCTOGEE_DESKTOP_REGISTRY_SECRET='{version_ref}'", self.pipeline_command(root))
             self.assertFalse(any('secrets' in args and 'access' in args for args in self.calls(root)))
 
     def test_malformed_registry_secret_is_refused_before_any_cloud_call(self):
-        for registry, secret, message in [
+        for registry, version_ref, message in [
             (REGISTRY, 'registry-pull', 'invalid OCTOGEE_DESKTOP_REGISTRY_SECRET'),
             ('us-central1-docker.pkg.dev/example/images', 'projects/fixture/secrets/registry-pull/versions/3', "uses the VM's Google identity"),
         ]:
             with self.subTest(registry), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 self.write_gcloud(root)
-                result = self.run_build(root, [], registry=registry, secret=secret)
+                result = self.run_build(root, [], registry=registry, version_ref=version_ref)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn(message, result.stderr)
                 self.assertEqual(self.calls(root), [])

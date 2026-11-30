@@ -40,7 +40,7 @@ interface RunOptions {
   baseCreateRace?: 'none' | 'already-exists-ready' | 'hard-fail';
   extraArgs?: string[];
   registry?: string;
-  secret?: string;
+  versionRef?: string;
 }
 
 function runBuild(options: RunOptions) {
@@ -150,7 +150,7 @@ exit 0
         PATH: `${dir}:${process.env.PATH}`,
         OCTOGEE_GCE_SSH_KEY: sshKey,
         OCTOGEE_DESKTOP_REGISTRY: buildRegistry,
-        OCTOGEE_DESKTOP_REGISTRY_SECRET: options.secret ?? '',
+        OCTOGEE_DESKTOP_REGISTRY_SECRET: options.versionRef ?? '',
         OCTOGEE_DESKTOP_GATEWAY_IMAGE: gatewayImage.replace(registry, buildRegistry),
         OCTOGEE_DESKTOP_EDGE_IMAGE: edgeImage.replace(registry, buildRegistry),
         OCTOGEE_IMAGE_RUN_ID: '1-1',
@@ -199,11 +199,11 @@ describe('desktop image two-stage base cache', () => {
   });
 
   it('preloads a private registry through its scoped secret-ref provider', () => {
-    const secret = 'projects/octogee-test/secrets/registry-pull/versions/2';
-    const { result, gcloudCalls, dockerConfig, providers } = runBuild({ baseStatus: 'ready', registry: 'registry.example:5000/operator', secret });
+    const versionRef = 'projects/octogee-test/secrets/registry-pull/versions/2';
+    const { result, gcloudCalls, dockerConfig, providers } = runBuild({ baseStatus: 'ready', registry: 'registry.example:5000/operator', versionRef });
     expect(result.status, result.stderr).toBe(0);
     expect(dockerConfig).toBe('{"credHelpers": {"registry.example:5000": "octogee"}}\n');
-    expect(providers).toBe(`registry.example:5000 secret-ref ${secret}\n`);
+    expect(providers).toBe(`registry.example:5000 secret-ref ${versionRef}\n`);
     const configWrite = gcloudCalls.findIndex(line => line.includes('/etc/octogee-registry-credentials'));
     const pull = gcloudCalls.findIndex(line => line.includes('docker pull --quiet registry.example:5000/operator/gateway-edge@sha256:'));
     expect(configWrite).toBeGreaterThan(-1);
