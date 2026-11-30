@@ -8,6 +8,7 @@ import { createProvisioningServiceClient } from "./provisioning-service-client.j
 import { mirrorUserProvisioning } from "./provisioning-mirror.js";
 import {
   createProvisioningSync,
+  markCloudTeardown,
   PROVISIONING_SPEC_BACKFILL_KEY,
   runJournaledBackfill,
   type ProvisioningSync,
@@ -140,6 +141,47 @@ describe.skipIf(!dsn)("provisioning spec writer, backfill and mirror on PostgreS
 
     await until(() => instance.counters.specWrites.created === 1);
     expect(fake.resources.has("u1")).toBe(true);
+  });
+
+  it("refuses a second writer's spec that crosses the user's erasure, and provisions the user again when the uid is readmitted", async () => {
+    await admit("u1", "lin");
+    const instance = started();
+    await instance.snapshotLoaded();
+    await until(() => fake.resources.has("u1"));
+    let entered: () => void = () => undefined;
+    const putEntered = new Promise<void>((resolve) => { entered = resolve; });
+    let release: () => void = () => undefined;
+    const putReleased = new Promise<void>((resolve) => { release = resolve; });
+    const service = client();
+    const otherWriter = createProvisioningSync({
+      store: harness.openStore(),
+      client: {
+        ...service,
+        putProvisioning: async (uid, spec, options) => {
+          entered();
+          await putReleased;
+          return service.putProvisioning(uid, spec, options);
+        },
+      },
+      documents: { account: async (uid) => ({ ...ACCOUNTS[uid], email: "lin.new@example.test" }) },
+      projection: recordingProjection(),
+      proxyUrl: null,
+      log: (message) => logs.push(message),
+    });
+    const staleWrite = otherWriter.writeSpec("u1").catch((error: unknown) => error);
+    await putEntered;
+
+    await markCloudTeardown(harness.store, "u1");
+    await expect(instance.deleteProvisioning("u1")).resolves.toBe("deleted");
+    await harness.store.users.records.delete("u1");
+    release();
+
+    await expect(staleWrite).resolves.toMatchObject({ status: 409, code: "stale-source-revision" });
+    expect(fake.resources.has("u1")).toBe(false);
+
+    await admit("u1", "lin");
+    await until(() => fake.resources.has("u1"));
+    expect(fake.resources.get("u1")).toMatchObject({ generation: 1, spec: { email: "lin@example.test" } });
   });
 
   it("resumes a backfill a previous fleet controller left in progress", async () => {

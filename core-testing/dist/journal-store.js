@@ -76,6 +76,17 @@ export function fixtureDocumentsAt(records) {
     };
 }
 const FIXTURE_REVISION = "fixture";
+const userRowRevisions = new WeakMap();
+let lastUserRowRevision = 0;
+function userRowRevision(row) {
+    let revision = userRowRevisions.get(row);
+    if (revision === undefined) {
+        lastUserRowRevision += 1;
+        revision = String(lastUserRowRevision);
+        userRowRevisions.set(row, revision);
+    }
+    return revision;
+}
 function auditKey(id) {
     return { aggregate: "operation-audit", key: id };
 }
@@ -587,7 +598,7 @@ function fixturePage(items, idOf, page, missing) {
 }
 function fixtureUserRecord(documents, uid, row) {
     const role = userRoleFromData(uid, documents.get(`users/${uid}/system/config`));
-    return { ...userRecordFromData(uid, structuredClone(row), 0, role), revision: FIXTURE_REVISION };
+    return { ...userRecordFromData(uid, structuredClone(row), 0, role), revision: userRowRevision(row) };
 }
 function userRecordRepository(documents, write, transactional) {
     const path = (uid) => `users/${uid}`;

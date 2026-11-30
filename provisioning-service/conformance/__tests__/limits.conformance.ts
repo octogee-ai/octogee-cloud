@@ -15,7 +15,7 @@ describe.skipIf(!dsn)("provisioning service per-caller limits", { timeout: 120_0
   it("answers 429 rate-limited with Retry-After to the caller over its limit, writes nothing, and keeps serving other callers and probes", async () => {
     expect((await implementation.request("GET", "/v1/provisionings")).status).toBe(200);
     expect((await implementation.request("GET", "/v1/provisionings")).status).toBe(200);
-    const refused = await implementation.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    const refused = await implementation.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     expect(refused.status).toBe(429);
     expect(refused.body).toEqual({ code: "rate-limited", error: expect.any(String) });
     expect(Number(refused.headers.get("retry-after"))).toBeGreaterThan(0);

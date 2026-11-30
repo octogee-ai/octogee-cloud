@@ -39,6 +39,7 @@ export const PROVISIONING_ERROR_CODES = [
     "forbidden",
     "not-found",
     "precondition-failed",
+    "stale-source-revision",
     "idempotency-conflict",
     "work-running",
     "not-retryable",

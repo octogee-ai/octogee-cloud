@@ -21,7 +21,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   }
 
   it("converges a new spec to Ready with every output and exactly one of each host resource", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin", { git: { repositories: ["workspace", "project-coaches"], systemConfigRepository: true } }) } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin", { git: { repositories: ["workspace", "project-coaches"], systemConfigRepository: true } }) } });
     await untilSettled(harness);
 
     const resource = await provisioned("u1");
@@ -43,7 +43,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     const original = spec("lin");
     const desired = { ...original, chat: { ...original.chat, defaultAgent: { enabled: true, existingBotUserId: botUserId } } };
 
-    const written = await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: desired } });
+    const written = await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: desired } });
     expect(written.body.spec.chat.defaultAgent).toEqual(desired.chat.defaultAgent);
     await untilSettled(harness);
 
@@ -52,7 +52,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     expect(harness.chat.tokens.filter((token) => token.ownerId === botUserId)).toHaveLength(1);
 
     const conflicting = { ...desired, chat: { ...desired.chat, defaultAgent: { enabled: true, existingBotUserId: "different-bot-id" } } };
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: conflicting } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: conflicting } });
     await untilSettled(harness);
     expect(ensureBot).toHaveBeenCalledTimes(1);
     expect((await provisioned("u1")).status.conditions.find((condition: { type: string }) => condition.type === "ChatReady"))
@@ -60,7 +60,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("issues a token only when the credential store holds none for that name, so a resync issues nothing", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     const issued = harness.chat.host.calls.filter((call) => call.operation.startsWith("issue")).length;
     expect(issued).toBe(2);
@@ -76,7 +76,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
 
   it("issues the user token again on the next attempt when its issue failed, without reissuing the agent token", async () => {
     harness.chat.host.failNext("issueUserToken", "transient");
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     const failed = await provisioned("u1");
     expect(failed.status.conditions.find((condition: { type: string }) => condition.type === "CredentialsIssued"))
@@ -92,7 +92,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("recreates a resource deleted from the host on resync and adopts what already exists", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     const teamId = (await provisioned("u1")).status.outputs.chat.teamId;
     harness.chat.teams.clear();
@@ -107,7 +107,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
 
   it("keeps git converging when chat fails, and names the failing chat step", async () => {
     harness.chat.host.failNext("ensureTeam", "transient");
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
 
     const resource = await provisioned("u1");
@@ -124,7 +124,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("registers a git key, replaces it when the public key changes, and releases it on delete", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await untilSettled(harness);
     expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_A, holder: "gateway-a/pod-a" }]);
@@ -144,8 +144,8 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("releases every user's key for a retired gateway, keeps other gateways' keys, and answers how many rows remain", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
-    await harness.request("PUT", "/v1/users/u2/provisioning", { body: { spec: spec("mei") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u2/provisioning", { body: { sourceRevision: "1", spec: spec("mei") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await harness.request("PUT", "/v1/users/u2/git-keys/gateway-a%2Fpod-c", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_C } } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-b%2Fpod-b", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_B } } });
@@ -164,7 +164,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("keeps a key for each pod of one gateway, as two pods hold during a surge roll, and releases one pod's key alone", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-old", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-new", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_B } } });
     await untilSettled(harness);
@@ -177,8 +177,8 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("lists holders and releases every user's key for one holder that is gone", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
-    await harness.request("PUT", "/v1/users/u2/provisioning", { body: { spec: spec("mei") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u2/provisioning", { body: { sourceRevision: "1", spec: spec("mei") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-old", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await harness.request("PUT", "/v1/users/u2/git-keys/gateway-a%2Fpod-old", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_C } } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-new", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_B } } });
@@ -207,8 +207,8 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("releases a holder's rows put before the sweep found it absent, and keeps a row the holder put again since", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
-    await harness.request("PUT", "/v1/users/u2/provisioning", { body: { spec: spec("mei") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u2/provisioning", { body: { sourceRevision: "1", spec: spec("mei") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-0", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await harness.request("PUT", "/v1/users/u2/git-keys/gateway-a%2Fpod-0", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_C } } });
     await untilSettled(harness);
@@ -229,7 +229,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("keeps a row whose put waited on the write lock while the holders were listed", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-0", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await untilSettled(harness);
     const { pool, table } = harness.service.db;
@@ -262,7 +262,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("releases a parked user's key for a holder that is gone and leaves the user parked", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await untilSettled(harness);
     expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_A, holder: "gateway-a/pod-a" }]);
@@ -279,7 +279,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("records a failed release on a parked user's key row and keeps the row until a later release succeeds", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await untilSettled(harness);
     await harness.service.db.pool.query(`UPDATE ${harness.service.db.table("provisioning_work")} SET state = 'parked', last_error_reason = 'ChatUserFailed' WHERE uid = 'u1'`);
@@ -309,7 +309,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   }
 
   it("adopts the identical public key the user's account holds under a title it does not manage, as its own holder's key", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     harness.git.owners.add("lin");
     harness.git.keys.set("lin", [{ publicKey: KEY_A, holder: "gateway-a/pod-1" }]);
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
@@ -321,7 +321,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("keeps a moved key with the previous build's pod when the source row reconciles, and the source's release leaves only that key", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await untilSettled(harness);
     expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_A, holder: "gateway-a/pod-a" }]);
@@ -341,7 +341,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("takes the key from the previous build's pod when this build's pod puts it, leaving one key under the new holder", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await untilSettled(harness);
     harness.git.keys.set("lin", [{ publicKey: KEY_A, holder: "gateway-b/pod-previous" }]);
@@ -354,7 +354,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("recognises an adoption the git host finished before an interrupted attempt recorded it, and does not move the key again", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await untilSettled(harness);
     const register = harness.git.registerKey.bind(harness.git);
@@ -379,7 +379,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("adds a different public key beside an unmanaged one and leaves that one alone", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     harness.git.owners.add("lin");
     harness.git.keys.set("lin", [{ publicKey: KEY_B, holder: "gateway-a/pod-1" }]);
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
@@ -402,7 +402,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   }
 
   it("processes a put that lands after the key is written registered but before the attempt ends, and never adopts for it later", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     const queue = harness.service.queue;
@@ -426,7 +426,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("attempts a key promptly when its gateway puts it again during the refusal backoff", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     harness.git.owners.add("ada");
     harness.git.keys.set("ada", [{ publicKey: KEY_A, holder: "gateway-x/pod-1" }]);
     await putKey("u1", "gateway-a/pod-a", KEY_A);
@@ -442,7 +442,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("does not report a key registered from its stored status when the git host lost it, and registers it again for the put", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     harness.git.keys.set("lin", []);
@@ -461,7 +461,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   }
 
   it("keeps the backoff a put cleared when an attempt that read the key before the put refuses it, and adopts for the put", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     harness.git.keys.set("lin", [{ publicKey: KEY_A, holder: "gateway-b/pod-previous" }]);
@@ -473,7 +473,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
       return listed;
     });
 
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin", { displayName: { first: "Lin", last: "Again" } }) } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin", { displayName: { first: "Lin", last: "Again" } }) } });
     await untilSettled(harness);
 
     expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_A, holder: "gateway-a/pod-a" }]);
@@ -481,7 +481,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("does not write a key registered under its own title after another row of the user took that key in the same attempt", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-z/pod-z", KEY_A);
     await untilSettled(harness);
 
@@ -493,7 +493,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("releases a deleted row's key before reconciling the user's other rows, so a put row needing that key registers it without adopting it", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-z/pod-z", KEY_A);
     await untilSettled(harness);
 
@@ -507,7 +507,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("registers a parked user's key for a new pod at its put and leaves the user parked with its attempts", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     await harness.service.db.pool.query(`UPDATE ${harness.service.db.table("provisioning_work")} SET state = 'parked', attempts = 12, last_error_reason = 'ChatUserFailed' WHERE uid = 'u1'`);
@@ -523,7 +523,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("still processes a put that marked a running attempt dirty when that attempt's lease expires on its last attempt", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     await harness.service.db.pool.query(
       `UPDATE ${harness.service.db.table("provisioning_work")} SET state = 'running', attempts = 11, lease_token = 'gone', lease_expires_at = now() - interval '1 second', due_at = now() WHERE uid = 'u1'`);
@@ -538,14 +538,14 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("leaves a different key the pod registered under its own title when the row reconciles without a put, and reports it replaced", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     harness.git.keys.set("lin", [{ publicKey: KEY_B, holder: "gateway-a/pod-a" }]);
     const registers = () => harness.git.host.calls.filter((call) => call.operation === "registerKey").length;
     const before = registers();
 
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin", { displayName: { first: "Lin", last: "Again" } }) } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin", { displayName: { first: "Lin", last: "Again" } }) } });
     await untilSettled(harness);
 
     expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_B, holder: "gateway-a/pod-a" }]);
@@ -557,12 +557,12 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("reports a key deleted from the git host behind a registered row without registering it again until its gateway puts it", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     harness.git.keys.set("lin", []);
 
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin", { displayName: { first: "Lin", last: "Again" } }) } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin", { displayName: { first: "Lin", last: "Again" } }) } });
     await untilSettled(harness);
 
     expect(harness.git.keys.get("lin")).toEqual([]);
@@ -580,7 +580,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     `UPDATE ${table("git_keys")} SET retry_after = now() - interval '1 second' WHERE retry_after IS NOT NULL; UPDATE ${table("provisioning_work")} SET due_at = now() - interval '1 second'`);
 
   it("reports a row it wrote registered as held elsewhere when a later row of the same attempt adopted its key", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await putKey("u1", "gateway-a/pod-b", KEY_A);
     await untilSettled(harness);
@@ -592,7 +592,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
 
   it("observes an expired put for a parked user whose git account does not exist yet, once, and does not claim the user again", async () => {
     harness.git.host.failNext("ensureOwner", "terminal");
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     const put = await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
@@ -607,7 +607,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
 
   it("refuses a put for a parked user whose git account does not exist yet, once, with GitNotReady", async () => {
     harness.git.host.failNext("ensureOwner", "terminal");
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     expect((await provisioned("u1")).status.work.state).toBe("parked");
 
@@ -624,7 +624,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("does not advance the observed put sequence when registering the put key fails transiently, in its register or its host listing", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     harness.git.host.failNext("registerKey", "transient");
     const first = await putKey("u1", "gateway-a/pod-a", KEY_A);
@@ -638,7 +638,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("keeps a parked pass's put that landed during the pass due when the pass's register fails", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     await parkUser();
     harness.git.host.failNext("registerKey", "transient");
@@ -658,7 +658,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("observes a parked user's registered row and reports a key deleted from the git host", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     await parkUser();
@@ -673,7 +673,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("logs a mismatch at warning when first seen and at error once it survives a second observation", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     harness.git.keys.set("lin", []);
@@ -689,7 +689,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("counts git key rows by registered status and reason in its metrics, so a mismatch can alert", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await putKey("u1", "gateway-a/pod-b", KEY_B);
     await untilSettled(harness);
@@ -710,7 +710,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   const hostCalls = (operation: string) => harness.git.host.calls.filter((call) => call.operation === operation).length;
 
   it("claims a parked user once, not on every tick, while the git host listing fails, and lengthens the wait with each failed listing", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     await parkUser();
@@ -741,7 +741,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   async function parkedAfterFailedListing() {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     await parkUser();
@@ -786,7 +786,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("never observes a parked user again sooner than one key backoff, even when a row's backoff has already passed", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     await parkUser();
@@ -808,7 +808,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("observes a parked user again at the earliest key backoff, not only at the resync time", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     await parkUser();
@@ -827,7 +827,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("backs off each row a parked pass could not list: an observed row keeps its condition, a put row reports the failure, and a row already backing off is left alone", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await putKey("u1", "gateway-a/pod-b", KEY_B);
     await untilSettled(harness);
@@ -887,7 +887,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   }
 
   it("never reports registered, even between the two rows' writes, the row that loses its key to a later put row of the same attempt", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
 
     const seen = await loserReportedRegisteredWhileTheWinnerRegisters();
@@ -897,7 +897,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("does not report a put again registered for a row that already held its key when a later put row of the same attempt takes that key", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
 
@@ -908,7 +908,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("never reports the losing row registered in a parked user's key pass either, and writes it held elsewhere once the pass has checked the host", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     await parkUser();
 
@@ -920,7 +920,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("gives a key two holders put in one attempt to the holder that put it last, whichever name sorts last, and keeps that on a later reconcile", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
 
     const first = await putKey("u1", "gateway-a/pod-b", KEY_A);
@@ -942,7 +942,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("rewrites a registered row held elsewhere in a parked user's key pass when a later put row adopted its key", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     await parkUser();
@@ -956,7 +956,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("reports a put key the git host no longer lists after registering it as not on the host, with the put observed", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     const register = harness.git.registerKey.bind(harness.git);
     vi.spyOn(harness.git, "registerKey").mockImplementation(async (...args) => {
@@ -973,7 +973,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("backs off a parked user's put row when the host listing that confirms its registration fails, then confirms it without registering again", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     await parkUser();
     const list = harness.git.listKeys.bind(harness.git);
@@ -1011,7 +1011,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   }
 
   it("keeps a put row the pass saw holding its key registered when a later row's register leaves the confirming listing failed", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     await parkUser();
@@ -1034,7 +1034,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("does not keep a put row registered when a later row of the pass adopted its key and the confirming listing failed", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     await parkUser();
@@ -1049,7 +1049,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("waits for a row's backoff before releasing its old key again after that release failed", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     await parkUser();
@@ -1073,7 +1073,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("says a later put is processed next, not a next attempt time, in a refusal written while a later put had cleared the backoff", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     harness.git.keys.set("lin", [{ publicKey: KEY_A, holder: "gateway-b/pod-previous" }]);
@@ -1095,7 +1095,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
       return finish(...args);
     });
 
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin", { displayName: { first: "Lin", last: "Again" } }) } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin", { displayName: { first: "Lin", last: "Again" } }) } });
     await untilSettled(harness);
 
     expect(messages[0]).toContain("a later put is processed next");
@@ -1103,7 +1103,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("leaves rows marked for release out of the git key counts", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     await parkUser();
@@ -1120,7 +1120,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("stays ready and exports no git key counts when a row's conditions cannot be counted, and logs the failure", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     await harness.service.db.pool.query(`UPDATE ${table("git_keys")} SET conditions = '{}'::jsonb`);
@@ -1137,7 +1137,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   it("caps the refusal backoff however many refusals a row has", async () => {
     harness.git.owners.add("ada");
     harness.git.keys.set("ada", [{ publicKey: KEY_A, holder: "gateway-x/pod-1" }]);
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     await harness.service.db.pool.query(`UPDATE ${table("git_keys")} SET refusals = 5000`);
@@ -1151,7 +1151,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("leaves the old key a pod registered again under its title after a refused key change when the row reconciles without a put", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
     harness.git.owners.add("ada");
@@ -1168,7 +1168,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("never adopts a public key another user's account holds", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     harness.git.owners.add("ada");
     harness.git.keys.set("ada", [{ publicKey: KEY_A, holder: "gateway-x/pod-1" }]);
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
@@ -1182,7 +1182,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   it("records a key another account holds on the key alone, and finishes the rest of the user's attempt", async () => {
     harness.git.owners.add("ada");
     harness.git.keys.set("ada", [{ publicKey: KEY_A, holder: "gateway-x/pod-1" }]);
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await untilSettled(harness);
 
@@ -1195,7 +1195,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("parks the attempt when releasing a key being deleted fails terminally and still releases the key while the user stays parked", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await untilSettled(harness);
     harness.git.host.failNext("releaseKey", "terminal");
@@ -1212,7 +1212,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("fails the attempt on a terminal git host error other than a key held elsewhere, such as a refused admin token", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     harness.git.host.failNext("registerKey", "terminal", 2);
     const put = await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
@@ -1229,7 +1229,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   async function putThatFailedAndParked() {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     harness.git.host.failNext("registerKey", "terminal", 2);
     const put = await putKey("u1", "gateway-a/pod-a", KEY_A);
     await untilSettled(harness);
@@ -1287,7 +1287,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
       `SELECT k.retry_after, w.due_at, w.state FROM ${table("git_keys")} k JOIN ${table("provisioning_work")} w USING (uid)`)).rows[0];
     const backoffPasses = () => harness.service.db.pool.query(
       `UPDATE ${table("git_keys")} SET retry_after = now() - interval '1 second'; UPDATE ${table("provisioning_work")} SET due_at = now() - interval '1 second'`);
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await untilSettled(harness);
 
@@ -1320,7 +1320,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   it("puts the refusal of a key in the attempt's git-keys step", async () => {
     harness.git.owners.add("ada");
     harness.git.keys.set("ada", [{ publicKey: KEY_A, holder: "gateway-x/pod-1" }]);
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await untilSettled(harness);
 
@@ -1335,7 +1335,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     const registers = () => harness.git.host.calls.filter((call) => call.operation === "registerKey").length;
     const put = (publicKey: string) => harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey } } });
     const stored = async () => (await harness.request("GET", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi })).body;
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await put(KEY_A);
     await untilSettled(harness);
     expect(registers()).toBe(1);
@@ -1343,12 +1343,12 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     expect(Date.parse(refused.status.nextAttemptAt) - Date.now()).toBeGreaterThan(30_000);
     expect(refused.status.conditions[0]).toMatchObject({ status: "False", reason: "GitKeyHeldElsewhere" });
 
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin", { displayName: { first: "Lin", last: "Again" } }) } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin", { displayName: { first: "Lin", last: "Again" } }) } });
     await untilSettled(harness);
     expect(registers()).toBe(1);
 
     await harness.service.db.pool.query(`UPDATE ${harness.service.db.table("git_keys")} SET retry_after = now() - interval '1 second'`);
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     expect(registers()).toBe(1);
     expect(Date.parse((await stored()).status.nextAttemptAt) - Date.now()).toBeGreaterThan(90_000);
@@ -1365,7 +1365,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("records a key the user added to their own account by hand on the key alone, and leaves that key there", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     harness.git.owners.add("lin");
     harness.git.keys.set("lin", [{ publicKey: KEY_A, holder: "laptop", managed: false }]);
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
@@ -1378,7 +1378,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
 
   it("recognises a key it holds whose stored comment differs, and releases it when its row is deleted", async () => {
     const stored = KEY_A.replace(/ gateway-a$/u, " stored-by-the-host");
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     harness.git.owners.add("lin");
     harness.git.keys.set("lin", [{ publicKey: stored, holder: "gateway-a/pod-a" }]);
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
@@ -1394,7 +1394,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("keeps the key registered when only its comment changes", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await untilSettled(harness);
     const renamed = KEY_A.replace(/ gateway-a$/u, " renamed");
@@ -1407,7 +1407,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("keeps two gateways' different keys for one user registered across a resync without another host write", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-b%2Fpod-b", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_B } } });
     await untilSettled(harness);
@@ -1422,7 +1422,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("retries, on the next PUT of the same key, a row an earlier build refused while its work sat idle", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     harness.git.keys.set("lin", [{ publicKey: KEY_A, holder: "gateway-a/pod-1" }]);
     const refused = [{ type: "Registered", status: "False", reason: "GitKeyFailed", message: "registered under a holder this service does not manage; left unchanged", lastTransitionTime: new Date().toISOString(), observedGeneration: 1 }];
@@ -1441,7 +1441,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
 
   it("parks on a terminal host error and makes no further host call until a retry", async () => {
     harness.chat.host.failNext("ensureUser", "terminal");
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     expect((await provisioned("u1")).status.work.state).toBe("parked");
     expect(harness.log.lines.some((line) => line.level === "error" && line.message === "provisioning work parked")).toBe(true);
@@ -1457,7 +1457,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
   });
 
   it("logs no token or credential value", async () => {
-    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } });
     await untilSettled(harness);
     const logged = JSON.stringify(harness.log.lines);
     for (const { token } of harness.chat.tokens) expect(logged).not.toContain(token);

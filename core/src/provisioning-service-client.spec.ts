@@ -80,9 +80,9 @@ describe("provisioning service client", () => {
   it("creates, leaves unchanged and changes a user's spec with the projected token", async () => {
     const api = client();
 
-    const created = await api.putProvisioning("u1", SPEC);
-    const unchanged = await api.putProvisioning("u1", SPEC);
-    const changed = await api.putProvisioning("u1", { ...SPEC, email: "new@example.test" });
+    const created = await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
+    const unchanged = await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
+    const changed = await api.putProvisioning("u1", { ...SPEC, email: "new@example.test" }, { sourceRevision: "1" });
 
     expect([created.outcome, unchanged.outcome, changed.outcome]).toEqual(["created", "unchanged", "changed"]);
     expect(changed.resource.generation).toBe(2);
@@ -91,13 +91,13 @@ describe("provisioning service client", () => {
 
   it("sends expectedResourceVersion and surfaces precondition-failed without retrying", async () => {
     const api = client();
-    await api.putProvisioning("u1", SPEC);
+    await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
 
-    const error = await api.putProvisioning("u1", SPEC, { expectedResourceVersion: "999" }).catch((caught: unknown) => caught);
+    const error = await api.putProvisioning("u1", SPEC, { sourceRevision: "1", expectedResourceVersion: "999" }).catch((caught: unknown) => caught);
 
     expect(error).toBeInstanceOf(ProvisioningServiceError);
     expect(error).toMatchObject({ status: 409, code: "precondition-failed" });
-    expect(fake.requests.at(-1)?.body).toEqual({ spec: SPEC, expectedResourceVersion: "999" });
+    expect(fake.requests.at(-1)?.body).toEqual({ spec: SPEC, sourceRevision: "1", expectedResourceVersion: "999" });
     expect(sleeps).toEqual([]);
   });
 
@@ -108,7 +108,7 @@ describe("provisioning service client", () => {
 
   it("long-polls a single resource with waitForGeneration", async () => {
     const api = client();
-    await api.putProvisioning("u1", SPEC);
+    await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
 
     await api.getProvisioning("u1", { waitForGeneration: 1, timeoutSeconds: 5 });
 
@@ -119,7 +119,7 @@ describe("provisioning service client", () => {
     fake.failNext(503, 1, 2);
     fake.failNext(500);
 
-    await client().putProvisioning("u1", SPEC);
+    await client().putProvisioning("u1", SPEC, { sourceRevision: "1" });
 
     expect(sleeps).toEqual([2000, 1000]);
     expect(outcomes).toEqual(["server-error", "server-error", "ok"]);
@@ -128,7 +128,7 @@ describe("provisioning service client", () => {
   it("gives up after the configured attempts and reports the last error", async () => {
     fake.failNext(503, 5);
 
-    await expect(client().putProvisioning("u1", SPEC)).rejects.toMatchObject({ status: 503, transient: true });
+    await expect(client().putProvisioning("u1", SPEC, { sourceRevision: "1" })).rejects.toMatchObject({ status: 503, transient: true });
     expect(outcomes).toEqual(["server-error", "server-error", "server-error", "server-error"]);
   });
 
@@ -143,7 +143,7 @@ describe("provisioning service client", () => {
 
   it("re-reads a rotated token when the service rejects the cached one", async () => {
     const api = client();
-    await api.putProvisioning("u1", SPEC);
+    await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
     fake.acceptedTokens = new Set(["token-2"]);
     token = "token-2";
 
@@ -161,7 +161,7 @@ describe("provisioning service client", () => {
 
   it("lists every page and returns the first page's resource version", async () => {
     const api = client();
-    for (const uid of ["a", "b", "c"]) await api.putProvisioning(uid, SPEC);
+    for (const uid of ["a", "b", "c"]) await api.putProvisioning(uid, SPEC, { sourceRevision: "1" });
 
     const listed = await api.listAllProvisionings({ limit: 2 });
 
@@ -177,7 +177,7 @@ describe("provisioning service client", () => {
 
   it("sends the retry with its idempotency key", async () => {
     const api = client();
-    await api.putProvisioning("u1", SPEC);
+    await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
 
     await api.retryProvisioning("u1", { expectedAttempts: 0 }, "key-1");
 
@@ -187,7 +187,7 @@ describe("provisioning service client", () => {
   it("waits out a rate limit with its capped Retry-After, then succeeds", async () => {
     fake.failNext(429, 1, 3600);
 
-    await client().putProvisioning("u1", SPEC);
+    await client().putProvisioning("u1", SPEC, { sourceRevision: "1" });
 
     expect(sleeps).toEqual([10_000]);
     expect(outcomes).toEqual(["client-error", "ok"]);
@@ -197,7 +197,7 @@ describe("provisioning service client", () => {
   it("caps a long Retry-After at the retry policy's maximum delay", async () => {
     fake.failNext(503, 1, 3600);
 
-    await client().putProvisioning("u1", SPEC);
+    await client().putProvisioning("u1", SPEC, { sourceRevision: "1" });
 
     expect(sleeps).toEqual([10_000]);
   });
@@ -296,7 +296,7 @@ describe("provisioning service client", () => {
       },
     });
 
-    await expect(api.putProvisioning("u1", SPEC, { expectedResourceVersion: "7" })).rejects.toMatchObject({ code: "unexpected-response", transient: false });
+    await expect(api.putProvisioning("u1", SPEC, { sourceRevision: "1", expectedResourceVersion: "7" })).rejects.toMatchObject({ code: "unexpected-response", transient: false });
     await expect(api.releaseGitKeyHolder("gateway-a/pod-a", { putBefore: new Date() })).rejects.toMatchObject({ code: "unexpected-response", transient: false });
 
     expect(fetches).toBe(2);
@@ -318,15 +318,27 @@ describe("provisioning service client", () => {
 
   it("answers deleted for a provisioning it removes or that was already gone", async () => {
     const api = client();
-    await api.putProvisioning("u1", SPEC);
+    await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
 
-    await expect(api.deleteProvisioning("u1")).resolves.toBe("deleted");
-    await expect(api.deleteProvisioning("u1")).resolves.toBe("deleted");
+    await expect(api.deleteProvisioning("u1", "1")).resolves.toBe("deleted");
+    await expect(api.deleteProvisioning("u1", "1")).resolves.toBe("deleted");
+    expect(fake.requests.at(-1)?.body).toEqual({ sourceRevision: "1" });
+  });
+
+  it("surfaces a write or delete from a stale source revision as stale-source-revision without retrying", async () => {
+    const api = client();
+    await api.putProvisioning("u1", SPEC, { sourceRevision: "5" });
+
+    await expect(api.deleteProvisioning("u1", "4")).rejects.toMatchObject({ status: 409, code: "stale-source-revision", transient: false });
+    await api.deleteProvisioning("u1", "5");
+    await expect(api.putProvisioning("u1", SPEC, { sourceRevision: "5" })).rejects.toMatchObject({ status: 409, code: "stale-source-revision", transient: false });
+    await expect(api.putProvisioning("u1", SPEC, { sourceRevision: "6" })).resolves.toMatchObject({ outcome: "created", resource: { sourceRevision: "6" } });
+    expect(sleeps).toEqual([]);
   });
 
   it("answers unnameable, not an error, for a uid the service cannot name", async () => {
-    await expect(client().deleteProvisioning("lin@example.test")).resolves.toBe("unnameable");
-    await expect(client().deleteProvisioning("..")).resolves.toBe("unnameable");
+    await expect(client().deleteProvisioning("lin@example.test", "1")).resolves.toBe("unnameable");
+    await expect(client().deleteProvisioning("..", "1")).resolves.toBe("unnameable");
   });
 
   it.each([["{}"], ['{"remaining":"0"}'], ['{"remaining":-1}'], ['{"remaining":1.5}']])("answers unexpected-response when a git key release answers %s instead of a count of remaining rows", async (body) => {
@@ -344,7 +356,7 @@ describe("provisioning service client", () => {
 
   it("reads an issued credential and answers null while it is not issued", async () => {
     const api = client();
-    await api.putProvisioning("u1", SPEC);
+    await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
 
     await expect(api.getCredential("u1", "user-chat-token")).resolves.toBeNull();
     fake.issueCredential("u1", "user-chat-token", "user-token-1");
@@ -355,7 +367,7 @@ describe("provisioning service client", () => {
 
   it("releases a git key only while it still holds the expected public key, and answers superseded otherwise", async () => {
     const api = client();
-    await api.putProvisioning("u1", SPEC);
+    await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
     await api.putGitKey("u1", "gateway-a/pod-a", { publicKey: "ssh-ed25519 AAAA old" });
     await api.putGitKey("u1", "gateway-a/pod-a", { publicKey: "ssh-ed25519 BBBB new" });
 
@@ -370,8 +382,8 @@ describe("provisioning service client", () => {
 
   it("releases a retired gateway's git keys across users and answers the rows that remain", async () => {
     const api = client();
-    await api.putProvisioning("u1", SPEC);
-    await api.putProvisioning("u2", SPEC);
+    await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
+    await api.putProvisioning("u2", SPEC, { sourceRevision: "1" });
     await api.putGitKey("u1", "gateway-a/pod-a", { publicKey: "ssh-ed25519 AAAA lin" });
     await api.putGitKey("u2", "gateway-a/pod-a", { publicKey: "ssh-ed25519 AAAA mei" });
     await api.putGitKey("u1", "gateway-b/pod-b", { publicKey: "ssh-ed25519 BBBB lin" });
@@ -386,7 +398,7 @@ describe("provisioning service client", () => {
 
   it("answers each put's sequence and reads a key back with the put sequence its status has observed", async () => {
     const api = client();
-    await api.putProvisioning("u1", SPEC);
+    await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
 
     const first = await api.putGitKey("u1", "gateway-a/pod-a", { publicKey: "ssh-ed25519 AAAA one" });
     const again = await api.putGitKey("u1", "gateway-a/pod-a", { publicKey: "ssh-ed25519 AAAA one" });
@@ -399,8 +411,8 @@ describe("provisioning service client", () => {
 
   it("lists git key holders and releases one holder's keys across users", async () => {
     const api = client();
-    await api.putProvisioning("u1", SPEC);
-    await api.putProvisioning("u2", SPEC);
+    await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
+    await api.putProvisioning("u2", SPEC, { sourceRevision: "1" });
     await api.putGitKey("u1", "gateway-a/pod-old", { publicKey: "ssh-ed25519 AAAA lin" });
     await api.putGitKey("u2", "gateway-a/pod-old", { publicKey: "ssh-ed25519 AAAA mei" });
     await api.putGitKey("u1", "gateway-a/pod-new", { publicKey: "ssh-ed25519 BBBB lin" });
@@ -424,7 +436,7 @@ describe("provisioning service client", () => {
 
   it.each([["gateway-a"], ["gateway-a/Pod_A"], ["gateway a/pod-a"]])("refuses the git key holder %j, which is not a gateway id and a pod name", async (holder) => {
     const api = client();
-    await api.putProvisioning("u1", SPEC);
+    await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
 
     await expect(api.putGitKey("u1", holder, { publicKey: "ssh-ed25519 AAAA lin" })).rejects.toMatchObject({ status: 400, code: "invalid-request" });
     await expect(api.releaseGitKeyHolder(holder, { putBefore: new Date() })).rejects.toMatchObject({ status: 400, code: "invalid-request" });
@@ -432,7 +444,7 @@ describe("provisioning service client", () => {
 
   it("puts a gateway's git key and reports whether the service created, changed or kept it", async () => {
     const api = client();
-    await api.putProvisioning("u1", SPEC);
+    await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
 
     const created = await api.putGitKey("u1", "gateway-a/pod-a", { publicKey: "ssh-ed25519 AAAA one" });
     const unchanged = await api.putGitKey("u1", "gateway-a/pod-a", { publicKey: "ssh-ed25519 AAAA one" });
@@ -466,7 +478,7 @@ describe("provisioning service client", () => {
 
   it("surfaces a refused credential read as a 403 without retrying", async () => {
     const api = client();
-    await api.putProvisioning("u1", SPEC);
+    await api.putProvisioning("u1", SPEC, { sourceRevision: "1" });
     fake.credentialReader = false;
 
     await expect(api.getCredential("u1", "agent-chat-token")).rejects.toMatchObject({ status: 403, code: "forbidden", transient: false });
@@ -477,7 +489,7 @@ describe("provisioning service client", () => {
 describe("provisioning watch", () => {
   it("lists, then watches from the list's version, and relists after the version expires", async () => {
     const api = client();
-    await api.putProvisioning("a", SPEC);
+    await api.putProvisioning("a", SPEC, { sourceRevision: "1" });
     const snapshots: string[][] = [];
     const changes: string[][] = [];
     let resolveSecondSnapshot: () => void = () => undefined;
@@ -489,7 +501,7 @@ describe("provisioning watch", () => {
       onSnapshot: async (items) => {
         snapshots.push(items.map((item) => item.uid));
         if (snapshots.length === 1) {
-          await api.putProvisioning("b", SPEC);
+          await api.putProvisioning("b", SPEC, { sourceRevision: "1" });
         } else {
           resolveSecondSnapshot();
         }
@@ -506,7 +518,7 @@ describe("provisioning watch", () => {
     await secondSnapshot;
     watch.stop();
     fake.expireBefore(0);
-    await api.putProvisioning("c", SPEC);
+    await api.putProvisioning("c", SPEC, { sourceRevision: "1" });
     await watch.stopped;
 
     expect(snapshots).toEqual([["a"], ["a", "b"]]);
@@ -518,9 +530,9 @@ describe("provisioning watch", () => {
     const pages: string[][] = [];
     const watch = startProvisioningWatch(api, {
       onSnapshot: async () => {
-        await api.putProvisioning("a", SPEC);
-        await api.deleteProvisioning("a");
-        await api.putProvisioning("a", SPEC);
+        await api.putProvisioning("a", SPEC, { sourceRevision: "1" });
+        await api.deleteProvisioning("a", "1");
+        await api.putProvisioning("a", SPEC, { sourceRevision: "2" });
       },
       onChanges: async (page) => {
         pages.push(page.map((change) => `${describeChange(change)} ${versionOf(change)}`));
@@ -532,7 +544,7 @@ describe("provisioning watch", () => {
 
     await until(() => pages.length > 0);
     watch.stop();
-    await api.putProvisioning("z", SPEC);
+    await api.putProvisioning("z", SPEC, { sourceRevision: "1" });
     await watch.stopped;
 
     expect(pages[0]).toEqual(["deleted a 2", "upsert a 3"]);
@@ -543,7 +555,7 @@ describe("provisioning watch", () => {
     const seen: string[] = [];
     const watch = startProvisioningWatch(api, {
       onSnapshot: async () => {
-        for (const uid of ["a", "b", "c", "d", "e"]) await api.putProvisioning(uid, SPEC);
+        for (const uid of ["a", "b", "c", "d", "e"]) await api.putProvisioning(uid, SPEC, { sourceRevision: "1" });
       },
       onChanges: async (page) => {
         seen.push(...page.map(describeChange));
@@ -555,7 +567,7 @@ describe("provisioning watch", () => {
 
     await until(() => seen.length === 5);
     watch.stop();
-    await api.putProvisioning("z", SPEC);
+    await api.putProvisioning("z", SPEC, { sourceRevision: "1" });
     await watch.stopped;
 
     const watches = fake.requests.filter((request) => request.query.watch === "true");

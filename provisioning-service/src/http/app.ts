@@ -14,7 +14,7 @@ import type { Reviewer } from "../auth/token-review.js";
 import type { CredentialStore } from "../hosts/credential-store.js";
 import type { Logger } from "../logger.js";
 import type { Metrics } from "../metrics.js";
-import { parseGitKeyHolder, parseGitKeyHolderRelease, parseGitKeyRelease, parseGitKeySpec, parseUserProvisioningSpec, validIdentifier } from "../resources/validate.js";
+import { parseGitKeyHolder, parseGitKeyHolderRelease, parseGitKeyRelease, parseGitKeySpec, parseSourceRevision, parseUserProvisioningSpec, validIdentifier } from "../resources/validate.js";
 import type { ChangeNotifier } from "../store/change-notifier.js";
 import type { ProvisioningStore } from "../store/provisioning-store.js";
 import type { WorkQueue } from "../worker/queue.js";
@@ -112,13 +112,14 @@ export function createApp(deps: AppDependencies): express.Express {
 
   v1.put("/users/:uid/provisioning", requireRole("writer"), async (request, response) => {
     const uid = uidOf(request);
-    const body = (request.body ?? {}) as { spec?: unknown; expectedResourceVersion?: unknown };
+    const body = (request.body ?? {}) as { spec?: unknown; sourceRevision?: unknown; expectedResourceVersion?: unknown };
     const spec = parseUserProvisioningSpec(body.spec);
+    const sourceRevision = parseSourceRevision(body.sourceRevision);
     const expected = body.expectedResourceVersion;
     if (expected !== undefined && (typeof expected !== "string" || !/^\d+$/.test(expected))) {
       throw new ApiError(400, INVALID, "expectedResourceVersion must be a resource version string");
     }
-    const { outcome, resource } = await deps.store.put(uid, spec, expected);
+    const { outcome, resource } = await deps.store.put(uid, spec, { sourceRevision, expectedResourceVersion: expected });
     deps.notifier.wakeAll();
     response.status(WRITE_STATUS[outcome]).json(resource);
   });
@@ -145,7 +146,9 @@ export function createApp(deps: AppDependencies): express.Express {
   });
 
   v1.delete("/users/:uid/provisioning", requireRole("writer"), async (request, response) => {
-    await deps.store.delete(uidOf(request));
+    const uid = uidOf(request);
+    const sourceRevision = parseSourceRevision(((request.body ?? {}) as { sourceRevision?: unknown }).sourceRevision);
+    await deps.store.delete(uid, sourceRevision);
     deps.notifier.wakeAll();
     response.status(204).end();
   });

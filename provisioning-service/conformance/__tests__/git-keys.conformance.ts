@@ -37,7 +37,7 @@ describe.skipIf(!dsn)("provisioning service conformance: git keys the hosts alre
   }
 
   async function provisionedWithKey(uid: string, slug: string, publicKey: string): Promise<void> {
-    await implementation.request("PUT", `/v1/users/${uid}/provisioning`, { body: { spec: spec(slug) } });
+    await implementation.request("PUT", `/v1/users/${uid}/provisioning`, { body: { sourceRevision: "1", spec: spec(slug) } });
     await untilReady(implementation, uid, 1);
     await implementation.request("PUT", `/v1/users/${uid}/git-keys/gw-1%2Fpod-a`, { token: TOKENS.platformApi, body: { spec: { publicKey } } });
   }

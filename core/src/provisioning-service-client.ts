@@ -78,6 +78,11 @@ export class ProvisioningServiceError extends Error {
 
 export type DeleteProvisioningOutcome = "deleted" | "unnameable";
 
+export interface PutProvisioningOptions {
+  readonly sourceRevision: string;
+  readonly expectedResourceVersion?: string;
+}
+
 export interface PutProvisioningResult {
   readonly outcome: "created" | "changed" | "unchanged";
   readonly resource: UserProvisioning;
@@ -130,9 +135,9 @@ export function orderedChanges(page: UserProvisioningWatchResponse): Provisionin
 }
 
 export interface ProvisioningServiceClient {
-  putProvisioning(uid: string, spec: UserProvisioningSpec, options?: { expectedResourceVersion?: string }): Promise<PutProvisioningResult>;
+  putProvisioning(uid: string, spec: UserProvisioningSpec, options: PutProvisioningOptions): Promise<PutProvisioningResult>;
   getProvisioning(uid: string, options?: GetProvisioningOptions): Promise<UserProvisioning | null>;
-  deleteProvisioning(uid: string): Promise<DeleteProvisioningOutcome>;
+  deleteProvisioning(uid: string, sourceRevision: string): Promise<DeleteProvisioningOutcome>;
   listProvisionings(query?: UserProvisioningListQuery, options?: RequestSignalOptions): Promise<UserProvisioningList>;
   listAllProvisionings(query?: Omit<UserProvisioningListQuery, "pageToken">): Promise<UserProvisioningWatchResponse>;
   watchProvisionings(options: WatchProvisioningsOptions): Promise<UserProvisioningWatchResponse>;
@@ -424,7 +429,11 @@ export function createProvisioningServiceClient(options: ProvisioningServiceClie
       const response = await request({
         method: "PUT",
         path: userPath(uid),
-        body: { spec, ...(putOptions?.expectedResourceVersion === undefined ? {} : { expectedResourceVersion: putOptions.expectedResourceVersion }) },
+        body: {
+          spec,
+          sourceRevision: putOptions.sourceRevision,
+          ...(putOptions.expectedResourceVersion === undefined ? {} : { expectedResourceVersion: putOptions.expectedResourceVersion }),
+        },
       });
       return { outcome: PUT_OUTCOMES[response.status] ?? "unchanged", resource: json<UserProvisioning>(response) };
     },
@@ -442,10 +451,10 @@ export function createProvisioningServiceClient(options: ProvisioningServiceClie
       return response.status === 404 ? null : json<UserProvisioning>(response);
     },
 
-    async deleteProvisioning(uid) {
+    async deleteProvisioning(uid, sourceRevision) {
       if (!isAddressableUid(uid)) return "unnameable";
       try {
-        await request({ method: "DELETE", path: userPath(uid), allowNotFound: true });
+        await request({ method: "DELETE", path: userPath(uid), body: { sourceRevision }, allowNotFound: true });
       } catch (error) {
         if (error instanceof ProvisioningServiceError && error.status === 400 && error.code === "invalid-request") return "unnameable";
         throw error;

@@ -49,11 +49,11 @@ describe.skipIf(!dsn)("provisioning service conformance", { timeout: 120_000 }, 
     });
 
     it("limits each role to its routes", async () => {
-      expectContractError(await put("auth-1", { spec: spec("auth-one") }, TOKENS.platformApi), 403, "forbidden");
-      expect((await put("auth-1", { spec: spec("auth-one") })).status).toBe(201);
+      expectContractError(await put("auth-1", { sourceRevision: "1", spec: spec("auth-one") }, TOKENS.platformApi), 403, "forbidden");
+      expect((await put("auth-1", { sourceRevision: "1", spec: spec("auth-one") })).status).toBe(201);
       expect((await implementation.request("GET", "/v1/users/auth-1/provisioning", { token: TOKENS.platformApi })).status).toBe(200);
       expectContractError(await implementation.request("POST", "/v1/users/auth-1/provisioning/retry", { token: TOKENS.platformApi, body: {} }), 403, "forbidden");
-      expectContractError(await implementation.request("DELETE", "/v1/users/auth-1/provisioning", { token: TOKENS.platformApi }), 403, "forbidden");
+      expectContractError(await implementation.request("DELETE", "/v1/users/auth-1/provisioning", { body: { sourceRevision: "1" }, token: TOKENS.platformApi }), 403, "forbidden");
       expectContractError(await implementation.request("PUT", "/v1/users/auth-1/git-keys/gw-1%2Fpod-a", { body: { spec: { publicKey: KEY } } }), 403, "forbidden");
       expect((await implementation.request("GET", "/v1/users/auth-1/credentials/user-chat-token")).status).not.toBe(403);
     });
@@ -61,7 +61,7 @@ describe.skipIf(!dsn)("provisioning service conformance", { timeout: 120_000 }, 
 
   describe("desired state", () => {
     it("converges a new spec to Ready with its outputs and credentials", async () => {
-      const created = await put("conv-1", { spec: spec("conv-one", { git: { repositories: ["workspace", "project-coaches"], systemConfigRepository: true } }) });
+      const created = await put("conv-1", { sourceRevision: "1", spec: spec("conv-one", { git: { repositories: ["workspace", "project-coaches"], systemConfigRepository: true } }) });
       expect(created.status).toBe(201);
       expect(created.body).toMatchObject({ uid: "conv-1", generation: 1, resourceVersion: expect.any(String) });
       const resource = await untilReady(implementation, "conv-1", 1);
@@ -77,47 +77,56 @@ describe.skipIf(!dsn)("provisioning service conformance", { timeout: 120_000 }, 
     });
 
     it("does not bump the generation or the resource version for an identical spec", async () => {
-      const first = await put("same-1", { spec: spec("same-one") });
-      const again = await put("same-1", { spec: spec("same-one") });
+      const first = await put("same-1", { sourceRevision: "1", spec: spec("same-one") });
+      const again = await put("same-1", { sourceRevision: "1", spec: spec("same-one") });
       expect(again.status).toBe(200);
       expect(again.body.generation).toBe(1);
       const resource = await untilReady(implementation, "same-1", 1);
-      const settled = await put("same-1", { spec: spec("same-one") });
+      const settled = await put("same-1", { sourceRevision: "1", spec: spec("same-one") });
       expect(settled).toMatchObject({ status: 200, body: { generation: 1, resourceVersion: resource.resourceVersion } });
       expect(BigInt(resource.resourceVersion)).toBeGreaterThanOrEqual(BigInt(first.body.resourceVersion));
     });
 
     it("answers a changed spec with 202 and a new generation", async () => {
-      await put("chg-1", { spec: spec("chg-one") });
-      const changed = await put("chg-1", { spec: spec("chg-one", { agentIds: ["main", "second"] }) });
+      await put("chg-1", { sourceRevision: "1", spec: spec("chg-one") });
+      const changed = await put("chg-1", { sourceRevision: "1", spec: spec("chg-one", { agentIds: ["main", "second"] }) });
       expect(changed.status).toBe(202);
       expect(changed.body.generation).toBe(2);
       expect((await untilReady(implementation, "chg-1", 2)).status.observedGeneration).toBe(2);
     });
 
     it("answers 409 precondition-failed and writes nothing when expectedResourceVersion no longer holds", async () => {
-      const created = await put("pre-1", { spec: spec("pre-one") });
-      await put("pre-1", { spec: spec("pre-one", { agentIds: ["other"] }) });
-      expectContractError(await put("pre-1", { spec: spec("pre-changed"), expectedResourceVersion: created.body.resourceVersion }), 409, "precondition-failed");
+      const created = await put("pre-1", { sourceRevision: "1", spec: spec("pre-one") });
+      await put("pre-1", { sourceRevision: "1", spec: spec("pre-one", { agentIds: ["other"] }) });
+      expectContractError(await put("pre-1", { sourceRevision: "1", spec: spec("pre-changed"), expectedResourceVersion: created.body.resourceVersion }), 409, "precondition-failed");
       expect((await implementation.request("GET", "/v1/users/pre-1/provisioning")).body.spec.slug).toBe("pre-one");
     });
 
     it("rejects an invalid spec with 400 invalid-request", async () => {
-      expectContractError(await put("bad-1", { spec: { slug: "bad-one" } }), 400, "invalid-request");
-      expectContractError(await put("bad-1", { spec: spec("bad-one", { git: { repositories: ["no-such-role" as "workspace"], systemConfigRepository: false } }) }), 400, "invalid-request");
+      expectContractError(await put("bad-1", { sourceRevision: "1", spec: { slug: "bad-one" } }), 400, "invalid-request");
+      expectContractError(await put("bad-1", { sourceRevision: "1", spec: spec("bad-one", { git: { repositories: ["no-such-role" as "workspace"], systemConfigRepository: false } }) }), 400, "invalid-request");
     });
 
     it("answers 404 for an unknown user and stops managing a deleted one", async () => {
       expectContractError(await implementation.request("GET", "/v1/users/never-1/provisioning"), 404, "not-found");
-      await put("del-1", { spec: spec("del-one") });
+      await put("del-1", { sourceRevision: "1", spec: spec("del-one") });
       await untilReady(implementation, "del-1", 1);
-      expect((await implementation.request("DELETE", "/v1/users/del-1/provisioning")).status).toBe(204);
-      expect((await implementation.request("DELETE", "/v1/users/del-1/provisioning")).status).toBe(204);
+      expect((await implementation.request("DELETE", "/v1/users/del-1/provisioning", { body: { sourceRevision: "1" } })).status).toBe(204);
+      expect((await implementation.request("DELETE", "/v1/users/del-1/provisioning", { body: { sourceRevision: "1" } })).status).toBe(204);
       expectContractError(await implementation.request("GET", "/v1/users/del-1/provisioning"), 404, "not-found");
     });
 
+    it("refuses a write whose source revision does not follow a deletion, and accepts a readmission from a newer one", async () => {
+      await put("stale-1", { sourceRevision: "3", spec: spec("stale-one") });
+      await untilReady(implementation, "stale-1", 1);
+      expect((await implementation.request("DELETE", "/v1/users/stale-1/provisioning", { body: { sourceRevision: "3" } })).status).toBe(204);
+      expectContractError(await put("stale-1", { sourceRevision: "3", spec: spec("stale-one") }), 409, "stale-source-revision");
+      expectContractError(await implementation.request("GET", "/v1/users/stale-1/provisioning"), 404, "not-found");
+      expect((await put("stale-1", { sourceRevision: "4", spec: spec("stale-one") })).status).toBe(201);
+    });
+
     it("refuses to retry work that is neither parked nor retrying", async () => {
-      await put("rty-1", { spec: spec("rty-one") });
+      await put("rty-1", { sourceRevision: "1", spec: spec("rty-one") });
       await untilReady(implementation, "rty-1", 1);
       expectContractError(await implementation.request("POST", "/v1/users/rty-1/provisioning/retry", { body: {} }), 409, "not-retryable");
       expectContractError(await implementation.request("POST", "/v1/users/rty-1/provisioning/retry", { body: { expectedAttempts: 9 } }), 409, "precondition-failed");
@@ -128,7 +137,7 @@ describe.skipIf(!dsn)("provisioning service conformance", { timeout: 120_000 }, 
   describe("git keys and credentials", () => {
     it("authorizes a key for a provisioned user and reports it registered", async () => {
       expectContractError(await implementation.request("PUT", "/v1/users/key-none/git-keys/gw-1%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY } } }), 404, "not-found");
-      await put("key-1", { spec: spec("key-one") });
+      await put("key-1", { sourceRevision: "1", spec: spec("key-one") });
       const created = await implementation.request("PUT", "/v1/users/key-1/git-keys/gw-1%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY } } });
       expect(created.status).toBe(201);
       expect(created.body).toMatchObject({ uid: "key-1", gatewayId: "gw-1", holder: "gw-1/pod-a", generation: 1, deletionRequestedAt: null, spec: { publicKey: KEY } });
@@ -145,7 +154,7 @@ describe.skipIf(!dsn)("provisioning service conformance", { timeout: 120_000 }, 
     });
 
     it("serves an issued credential with no-store and answers 404 for an unknown name", async () => {
-      await put("cred-1", { spec: spec("cred-one") });
+      await put("cred-1", { sourceRevision: "1", spec: spec("cred-one") });
       await untilReady(implementation, "cred-1", 1);
       const credential = await implementation.request("GET", "/v1/users/cred-1/credentials/user-chat-token", { token: TOKENS.platformApi });
       expect(credential.status).toBe(200);
@@ -158,7 +167,7 @@ describe.skipIf(!dsn)("provisioning service conformance", { timeout: 120_000 }, 
 
   describe("list and watch", () => {
     it("pages a list with an opaque token and filters by readiness", async () => {
-      for (const uid of ["list-a", "list-b", "list-c"]) await put(uid, { spec: spec(uid) });
+      for (const uid of ["list-a", "list-b", "list-c"]) await put(uid, { sourceRevision: "1", spec: spec(uid) });
       for (const uid of ["list-a", "list-b", "list-c"]) await untilReady(implementation, uid, 1);
       const uids: string[] = [];
       let pageToken: string | undefined;
@@ -222,7 +231,7 @@ describe.skipIf(!dsn)("provisioning service conformance", { timeout: 120_000 }, 
 
       const uids = Array.from({ length: writers }, (_, index) => `watch-${index}`);
       for (let offset = 0; offset < uids.length; offset += 50) {
-        await Promise.all(uids.slice(offset, offset + 50).map((uid) => put(uid, { spec: spec(uid) }).then((response) => expect(response.status).toBe(201))));
+        await Promise.all(uids.slice(offset, offset + 50).map((uid) => put(uid, { sourceRevision: "1", spec: spec(uid) }).then((response) => expect(response.status).toBe(201))));
       }
       writing = false;
       await watching;
@@ -230,15 +239,15 @@ describe.skipIf(!dsn)("provisioning service conformance", { timeout: 120_000 }, 
     });
 
     it("reports a deleted user in the watch, before a re-create of the same uid, and answers a waiter on it with 404", async () => {
-      expect((await put("gone-1", { spec: spec("gone-one") })).status).toBe(201);
+      expect((await put("gone-1", { sourceRevision: "1", spec: spec("gone-one") })).status).toBe(201);
       const from = (await implementation.request("GET", "/v1/provisionings")).body.resourceVersion;
       const waiting = implementation.request("GET", "/v1/users/gone-1/provisioning?waitForGeneration=99&timeoutSeconds=30");
       await new Promise((resolve) => setTimeout(resolve, 200));
       const began = Date.now();
-      expect((await implementation.request("DELETE", "/v1/users/gone-1/provisioning")).status).toBe(204);
+      expect((await implementation.request("DELETE", "/v1/users/gone-1/provisioning", { body: { sourceRevision: "1" } })).status).toBe(204);
       expectContractError(await waiting, 404, "not-found");
       expect(Date.now() - began).toBeLessThan(5_000);
-      expect((await put("gone-1", { spec: spec("gone-one") })).status).toBe(201);
+      expect((await put("gone-1", { sourceRevision: "2", spec: spec("gone-one") })).status).toBe(201);
       const watched = (await implementation.request("GET", `/v1/provisionings?watch=true&resourceVersion=${from}&timeoutSeconds=0`)).body;
       expect(watched.deleted.map((entry: { uid: string }) => entry.uid)).toEqual(["gone-1"]);
       const recreated = watched.items.find((item: { uid: string }) => item.uid === "gone-1");

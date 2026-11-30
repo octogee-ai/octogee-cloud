@@ -14,6 +14,7 @@ function resource(): UserProvisioning {
     uid: "u1",
     generation: 1,
     resourceVersion: "3",
+    sourceRevision: "1",
     spec: desiredUserProvisioningSpec("u1", ACCOUNT),
     status: {
       observedGeneration: 1,

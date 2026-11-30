@@ -224,6 +224,18 @@ export function fixtureDocumentsAt(records: FixtureDocumentRecords): FixtureDocu
 }
 
 const FIXTURE_REVISION = "fixture" as Revision;
+const userRowRevisions = new WeakMap<object, Revision>();
+let lastUserRowRevision = 0;
+
+function userRowRevision(row: Record<string, unknown>): Revision {
+  let revision = userRowRevisions.get(row);
+  if (revision === undefined) {
+    lastUserRowRevision += 1;
+    revision = String(lastUserRowRevision) as Revision;
+    userRowRevisions.set(row, revision);
+  }
+  return revision;
+}
 
 function auditKey(id: string): RecordKey {
   return { aggregate: "operation-audit", key: id };
@@ -732,7 +744,7 @@ function fixturePage<T>(items: readonly T[], idOf: (item: T) => string, page: Pa
 
 function fixtureUserRecord(documents: FixtureDocuments, uid: string, row: Record<string, unknown>): Stored<PlatformUserRecord> {
   const role = userRoleFromData(uid, documents.get(`users/${uid}/system/config`));
-  return { ...userRecordFromData(uid, structuredClone(row), 0, role), revision: FIXTURE_REVISION };
+  return { ...userRecordFromData(uid, structuredClone(row), 0, role), revision: userRowRevision(row) };
 }
 
 function userRecordRepository(
