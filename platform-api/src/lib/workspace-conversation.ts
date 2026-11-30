@@ -4,7 +4,7 @@ import type { SizingKeyReader } from "@octogee/core/sizing-key";
 import type { PlatformUserRecord, PlatformStateRepositories, PlatformStateStore, Stored, WorkspaceProject } from "@octogee/core/platform-state";
 import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
 import { isValidGatewayId, resolveGatewayClass } from "@octogee/shared/types/glm";
-import { userAssignedTo, ownerWorkspacePermissionsEnabled, withGatewayOwnerSizingKey } from "../routes/user/gateways.js";
+import { userAssignedTo, ownerWorkspacePermissionsEnabled, perUserOwnerUid, withGatewayOwnerSizingKey } from "../routes/user/gateways.js";
 import { isMattermostPostId } from '@octogee/shared/types/mattermost-session-route';
 import { ChannelSessionMattermostError } from '@octogee/core/channels/channel-session-model-control';
 import { isValidProjectId, projectAgentId } from '@octogee/shared/types/identity';
@@ -67,10 +67,17 @@ async function resolveNativeConversationScope(deps: WorkspaceConversationDeps, c
   if (!validScopeClaim(claim)) return null;
   const { projectId, uid, ownerUid, workspaceSlug } = claim;
   const projectMember = projectId !== undefined && uid !== ownerUid && await projectMemberExists(deps.store, workspaceSlug, projectId, uid);
+  const initial = await resolveWorkspaceConversationScope(deps.store, claim, projectMember);
+  if (!initial) return null;
+  const ownerUidForSizing = perUserOwnerUid(initial.auth);
+  if (ownerUidForSizing === null) {
+    const { owner: _owner, ...scope } = initial;
+    return { ...scope, nativeAccess: false };
+  }
   return withGatewayOwnerSizingKey(
-    { store: deps.store, readSizingKey: deps.readSizingKey, ownerUid: claim.ownerUid, now: Date.now() },
+    { store: deps.store, readSizingKey: deps.readSizingKey, ownerUid: ownerUidForSizing, now: Date.now() },
     async (ownerSizingKey) => {
-      const resolved = await resolveWorkspaceConversationScope(deps.store, claim, projectMember);
+      const resolved = await resolveWorkspaceConversationScope(deps.store, { ...claim, gatewayId: initial.gatewayId }, projectMember);
       if (!resolved) return null;
       const { owner, ...scope } = resolved;
       return { ...scope, nativeAccess: ownerWorkspacePermissionsEnabled(scope.auth.config, ownerSizingKey, owner) };

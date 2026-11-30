@@ -22,16 +22,20 @@ describe("octogee-api feature flags", () => {
     expect(apiEnv().find((entry) => entry.name === "ENABLED_FEATURE_FLAGS")).toBeUndefined();
   });
 
-  it("projects the existing authenticated Product callback token for feature flags alone", () => {
+  it.each([
+    ["productFeatureFlagsUrl", "PRODUCT_FEATURE_FLAGS_URL", "feature-flags"],
+    ["productSizingKeysUrl", "PRODUCT_SIZING_KEYS_URL", "product/model-access/sizing-key"],
+  ])("projects the existing authenticated Product callback token for %s alone", (chartValue, envName, callbackPath) => {
+    const url = `http://product-api:3002/internal/${callbackPath}`;
     const extraValues = [
       "octogee-api:",
-      "  productFeatureFlagsUrl: http://product-api:3002/internal/feature-flags",
+      `  ${chartValue}: ${url}`,
     ].join("\n");
     const deployment = findDoc(chart.helmTemplate({ extraValues }), "Deployment", "octogee-api");
     const pod = parse(deployment!).spec.template.spec;
     expect(pod.containers[0].env).toContainEqual({
-      name: "PRODUCT_FEATURE_FLAGS_URL",
-      value: "http://product-api:3002/internal/feature-flags",
+      name: envName,
+      value: url,
     });
     expect(pod.containers[0].volumeMounts).toContainEqual({
       name: "product-model-access-token", mountPath: "/var/run/secrets/product-model-access", readOnly: true,
