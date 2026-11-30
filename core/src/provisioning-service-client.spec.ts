@@ -243,6 +243,48 @@ describe("provisioning service client", () => {
     expect(sleeps).toEqual([]);
   });
 
+  it.each([200, 503])("reports a caller abort while reading a %i answer as aborted, without retrying", async (status) => {
+    let fetches = 0;
+    const api = client({
+      retry: { attempts: 5, baseDelayMs: 1, maxDelayMs: 1 },
+      fetch: async (_url, init) => {
+        fetches += 1;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode("{\"items\""));
+            init?.signal?.addEventListener("abort", () => controller.error(init.signal?.reason));
+          },
+        });
+        return new Response(body, { status, headers: { "content-type": "application/json" } });
+      },
+    });
+    const controller = new AbortController();
+    setTimeout(() => controller.abort(), 20);
+
+    await expect(api.listProvisionings({}, { signal: controller.signal })).rejects.toMatchObject({ code: "aborted" });
+
+    expect(fetches).toBe(1);
+    expect(outcomes).toEqual(["aborted"]);
+    expect(sleeps).toEqual([]);
+  });
+
+  it("retries an answer whose body fails without a caller abort as unreachable", async () => {
+    let fetches = 0;
+    const api = client({
+      retry: { attempts: 2, baseDelayMs: 1, maxDelayMs: 1 },
+      fetch: async () => {
+        fetches += 1;
+        const body = new ReadableStream<Uint8Array>({ start: (controller) => controller.error(new TypeError("terminated")) });
+        return new Response(body, { status: 200 });
+      },
+    });
+
+    await expect(api.listProvisionings()).rejects.toMatchObject({ code: "unreachable", transient: true });
+
+    expect(fetches).toBe(2);
+    expect(outcomes).toEqual(["unreachable", "unreachable"]);
+  });
+
   it("refuses to follow redirects", async () => {
     const seen: RequestInit[] = [];
     const api = client({

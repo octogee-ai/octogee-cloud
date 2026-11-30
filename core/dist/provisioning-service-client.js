@@ -79,18 +79,17 @@ function errorMessage(error) {
 function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-async function errorFromResponse(response) {
-    const text = await response.text();
+function errorFromAnswer(answer, retryAfter) {
     let body = null;
     try {
-        body = JSON.parse(text);
+        body = JSON.parse(answer.text);
     }
     catch {
         body = null;
     }
     const code = isRecord(body) && typeof body.code === "string" ? body.code : UNEXPECTED_RESPONSE;
-    const message = isRecord(body) && typeof body.error === "string" ? body.error : `provisioning service answered ${response.status}`;
-    return new ProvisioningServiceError(response.status, code, message, retryAfterMs(response.headers.get("retry-after")));
+    const message = isRecord(body) && typeof body.error === "string" ? body.error : `provisioning service answered ${answer.status}`;
+    return new ProvisioningServiceError(answer.status, code, message, retryAfterMs(retryAfter));
 }
 function outcomeOf(error) {
     if (!(error instanceof ProvisioningServiceError))
@@ -122,15 +121,14 @@ function credentialFrom(text, name) {
 function abortedError(input) {
     return new ProvisioningServiceError(0, "aborted", `provisioning service ${input.method} ${input.path} was aborted by its caller`);
 }
-async function json(response, emptyBody) {
-    const text = await response.text();
-    if (text === "" && emptyBody !== undefined)
+function json(answer, emptyBody) {
+    if (answer.text === "" && emptyBody !== undefined)
         return emptyBody;
     try {
-        return JSON.parse(text);
+        return JSON.parse(answer.text);
     }
     catch (error) {
-        throw new ProvisioningServiceError(response.status, UNEXPECTED_RESPONSE, `provisioning service answered unreadable JSON: ${errorMessage(error)}`);
+        throw new ProvisioningServiceError(answer.status, UNEXPECTED_RESPONSE, `provisioning service answered unreadable JSON: ${errorMessage(error)}`);
     }
 }
 function gitKeyMethods(request) {
@@ -142,7 +140,7 @@ function gitKeyMethods(request) {
                 body: { spec },
                 ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }),
             });
-            return { outcome: PUT_OUTCOMES[response.status] ?? "unchanged", key: await json(response) };
+            return { outcome: PUT_OUTCOMES[response.status] ?? "unchanged", key: json(response) };
         },
         async getGitKey(uid, holder, keyOptions) {
             const response = await request({
@@ -171,7 +169,7 @@ function gitKeyMethods(request) {
         },
         async listGitKeyHolders(keyOptions) {
             const response = await request({ method: "GET", path: "git-key-holders", ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }) });
-            return (await json(response)).holders;
+            return json(response).holders;
         },
         async releaseGitKeyHolder(holder, keyOptions) {
             const response = await request({
@@ -179,7 +177,7 @@ function gitKeyMethods(request) {
                 path: `git-key-holders/${encodeURIComponent(holder)}`,
                 ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }),
             });
-            return gitKeyRelease(await json(response));
+            return gitKeyRelease(json(response));
         },
         async releaseGatewayGitKeys(gatewayId, keyOptions) {
             const response = await request({
@@ -187,7 +185,7 @@ function gitKeyMethods(request) {
                 path: `gateways/${encodeURIComponent(gatewayId)}/git-keys`,
                 ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }),
             });
-            return gitKeyRelease(await json(response));
+            return gitKeyRelease(json(response));
         },
     };
 }
@@ -243,13 +241,24 @@ export function createProvisioningServiceClient(options) {
             throw new ProvisioningServiceError(0, "unreachable", `provisioning service ${input.method} ${input.path} failed: ${errorMessage(error)}`);
         }
     }
+    async function read(response, input) {
+        try {
+            return { status: response.status, text: await response.text() };
+        }
+        catch (error) {
+            if (input.signal?.aborted === true)
+                throw abortedError(input);
+            throw new ProvisioningServiceError(0, "unreachable", `provisioning service ${input.method} ${input.path} broke off its answer: ${errorMessage(error)}`);
+        }
+    }
     async function attempt(input) {
         let response = await once(input, false);
         if (response.status === 401)
             response = await once(input, true);
+        const answer = await read(response, input);
         if (response.ok || (input.allowNotFound === true && response.status === 404))
-            return response;
-        throw await errorFromResponse(response);
+            return answer;
+        throw errorFromAnswer(answer, response.headers.get("retry-after"));
     }
     async function request(input) {
         for (let attemptIndex = 0;; attemptIndex += 1) {
@@ -278,7 +287,7 @@ export function createProvisioningServiceClient(options) {
                 path: userPath(uid),
                 body: { spec, ...(putOptions?.expectedResourceVersion === undefined ? {} : { expectedResourceVersion: putOptions.expectedResourceVersion }) },
             });
-            return { outcome: PUT_OUTCOMES[response.status] ?? "unchanged", resource: await json(response) };
+            return { outcome: PUT_OUTCOMES[response.status] ?? "unchanged", resource: json(response) };
         },
         async getProvisioning(uid, getOptions) {
             const timeoutSeconds = getOptions?.timeoutSeconds;
@@ -374,7 +383,7 @@ export function createProvisioningServiceClient(options) {
                     return null;
                 throw error;
             }
-            return credentialFrom(await response.text(), name);
+            return credentialFrom(response.text, name);
         },
         ...gitKeyMethods(request),
     };
