@@ -5637,6 +5637,11 @@ router.post(
                 },
                 now: createdAt,
                 updatedBy: createdBy,
+                claimGuard: async ({ transaction }) => {
+                  if (!await transaction.gateways.assignments.isEmpty(id)) {
+                    throw new GatewayRetirementConflictError(`gateway ${id} still has assigned users`);
+                  }
+                },
                 supersededMoves: {
                   operationIds: moves.waiting,
                   cancelledBecause: `cancelled: gateway ${id} was retired by ${createdBy}`,

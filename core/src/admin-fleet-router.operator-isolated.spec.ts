@@ -388,6 +388,20 @@ describe("retiring an isolated gateway", () => {
     expect(h.records.get(`gateways/${OWNED}`)).toMatchObject({ desiredStatus: "running" });
   });
 
+  it("keeps a Gateway running if it gains an assignment before the retirement claim", async () => {
+    const h = harness(fleet(ownedGateway()), records => {
+      records.set(`gateways/${OWNED}/assignments/${UID}`, {
+        uid: UID, slug: SLUG, gatewayId: OWNED, source: "migrate-user", state: "serving",
+        epoch: 4, createdAt: 1, updatedAt: 1, updatedByOperationId: null,
+      });
+    });
+
+    const res = await retire(h).expect(409);
+
+    expect(res.body).toMatchObject({ error: `gateway ${OWNED} still has assigned users` });
+    expect(h.records.get(`gateways/${OWNED}`)).toMatchObject({ desiredStatus: "running" });
+  });
+
   it.each([
     ["was attempted and requeued for a retry", { attempts: 1, error: "attempt 1 failed (transient): connect ETIMEDOUT — retrying in 30s" }],
     ["began, persisted a scheduler handoff and is waiting for the user to go idle", {
