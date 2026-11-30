@@ -5,7 +5,9 @@ the users assigned to the gateway, and the platform's OpenClaw extensions. A
 shared gateway and an isolated gateway run different builds of it.
 [Architecture](../docs/architecture.md) shows where a gateway sits, and
 [OpenClaw compatibility](../docs/openclaw-compatibility.md) lists the
-patches the OpenClaw build carries.
+patches the OpenClaw build carries. To run a gateway locally, follow
+[Getting started](../docs/getting-started.md), or
+[the full platform on kind](../docs/kind.md) for the fleet image.
 
 A gateway holds no admin credentials and no model provider keys. It asks the
 platform API's brokers and the LLM broker for what it needs, as itself.
@@ -94,7 +96,3 @@ it built.
 | `openclaw.template.json`, `openclaw.isolated.template.json` | Gateway configuration seeds for the two kinds of gateway |
 | `apply-gateway-class-policy.mjs` | Re-applies the policy of the gateway's kind at boot |
 | `extensions/platform/` | The platform's OpenClaw extensions |
-
-`setup.sh`, `docker-compose.yml` and `.env.example` are a single-gateway Docker
-setup from before the platform existed. For a maintained local setup, see
-[Getting started](../docs/getting-started.md).
