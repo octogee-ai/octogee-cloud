@@ -20,11 +20,22 @@ function executable(path: string, contents: string): void {
   chmodSync(path, 0o755);
 }
 
-function createHarness(): {
+interface HarnessOptions {
+  productFilters?: string[];
+  operatorConfig?: string;
+}
+
+function operatorConfig(path: string, matchOneOf: string[], resourceVersion = "1"): string {
+  writeFileSync(path, JSON.stringify({ metadata: { resourceVersion }, collection: { filter: { matchOneOf } } }));
+  return path;
+}
+
+function createHarness({ productFilters = ["{job=\"hosted-controller\"}", "{job=\"platform\"}"], operatorConfig: config }: HarnessOptions = {}): {
   root: string;
   script: string;
   iapScript: string;
   log: string;
+  operatorConfig: string;
 } {
   const root = mkdtempSync(join(tmpdir(), "octogee-monitoring-"));
   temporaryDirectories.push(root);
@@ -41,7 +52,7 @@ function createHarness(): {
   }));
   const filters = join(monitoring, "gmp-collection-filters");
   mkdirSync(filters);
-  writeFileSync(join(filters, "hosted.json"), JSON.stringify(["{job=\"hosted-controller\"}", "{job=\"platform\"}"]));
+  writeFileSync(join(filters, "hosted.json"), JSON.stringify(productFilters));
   copyFileSync(
     join(repoRoot, "scripts/lib/monitoring-collection-filter.mjs"),
     join(scripts, "lib/monitoring-collection-filter.mjs"),
@@ -115,16 +126,25 @@ exit 0
   );
   executable(
     join(bin, "kubectl"),
-    `#!/usr/bin/env bash
-if [[ "$*" == "config current-context" ]]; then
-  printf '%s\n' gke_us-west1_octogee
-elif [[ "$*" == "patch operatorconfig config "* ]]; then
-  for arg; do last="$arg"; done
-  printf 'filter:%s\n' "$last" >>"$OCTOGEE_MONITORING_TEST_LOG"
-elif [[ "$*" == *"get computeclass"* ]]; then
-  printf 'computeclass:%s\n' "$*" >>"$OCTOGEE_MONITORING_TEST_LOG"
-  printf '%s' True
-fi
+    `#!/usr/bin/env node
+const { appendFileSync, readFileSync, writeFileSync } = require("node:fs");
+const args = process.argv.slice(2);
+const joined = args.join(" ");
+const state = process.env.OCTOGEE_OPERATOR_CONFIG;
+if (joined === "config current-context") process.stdout.write("gke_us-west1_octogee\\n");
+else if (joined.startsWith("get operatorconfig config ")) process.stdout.write(readFileSync(state, "utf8"));
+else if (joined.startsWith("patch operatorconfig config ")) {
+  const patch = JSON.parse(args.at(-1));
+  appendFileSync(process.env.OCTOGEE_MONITORING_TEST_LOG, "filter:" + args.at(-1) + "\\n");
+  const live = JSON.parse(readFileSync(state, "utf8"));
+  if (patch.metadata.resourceVersion !== live.metadata.resourceVersion) {
+    process.stderr.write("Operation cannot be fulfilled: the object has been modified\\n");
+    process.exit(1);
+  }
+  live.collection.filter.matchOneOf = patch.collection.filter.matchOneOf;
+  live.metadata.resourceVersion = String(Number(live.metadata.resourceVersion) + 1);
+  writeFileSync(state, JSON.stringify(live));
+}
 `,
   );
   executable(
@@ -135,6 +155,7 @@ printf 'helm:%s\n' "$*" >>"$OCTOGEE_MONITORING_TEST_LOG"
   );
   return {
     root,
+    operatorConfig: config ?? operatorConfig(join(root, "operatorconfig.json"), []),
     script: join(scripts, "setup-monitoring.sh"),
     iapScript: join(scripts, "setup-monitoring-iap.sh"),
     log,
@@ -144,8 +165,9 @@ printf 'helm:%s\n' "$*" >>"$OCTOGEE_MONITORING_TEST_LOG"
 function runHarness(
   args: string[] = [],
   entrypoint: "setup" | "iap" = "setup",
+  options: HarnessOptions = {},
 ): { status: number | null; calls: string[]; stderr: string } {
-  const harness = createHarness();
+  const harness = createHarness(options);
   const result = spawnSync(
     "bash",
     [
@@ -157,6 +179,7 @@ function runHarness(
       env: {
         ...process.env,
         OCTOGEE_MONITORING_TEST_LOG: harness.log,
+        OCTOGEE_OPERATOR_CONFIG: harness.operatorConfig,
         PATH: `${join(harness.root, "bin")}:${process.env.PATH ?? "/usr/bin:/bin"}`,
       },
       encoding: "utf8",
@@ -183,8 +206,52 @@ describe("monitoring setup", () => {
     expect(result.status, result.stderr).toBe(0);
     const applied = result.calls.find(call => call.startsWith("filter:"));
     expect(JSON.parse(applied!.slice("filter:".length))).toEqual({
+      metadata: { resourceVersion: "1" },
       collection: { filter: { matchOneOf: ["{job=\"platform\"}", "{job=\"hosted-controller\"}"] } },
     });
+  });
+
+  it("keeps another target's collection selectors when two targets reconcile one cluster", () => {
+    const cluster = operatorConfig(join(mkdtempSync(join(tmpdir(), "octogee-cluster-")), "operatorconfig.json"), []);
+    temporaryDirectories.push(resolve(cluster, ".."));
+    const prod = { productFilters: ["{job=\"prod-only\"}"], operatorConfig: cluster };
+    const test = { productFilters: ["{job=\"test-only\"}"], operatorConfig: cluster };
+
+    for (const target of [prod, test, prod]) {
+      const result = runHarness([], "setup", target);
+      expect(result.status, result.stderr).toBe(0);
+    }
+
+    expect(JSON.parse(readFileSync(cluster, "utf8"))).toEqual({
+      metadata: { resourceVersion: "4" },
+      collection: { filter: { matchOneOf: ["{job=\"platform\"}", "{job=\"prod-only\"}", "{job=\"test-only\"}"] } },
+    });
+  });
+
+  it("fails instead of overwriting a collection filter another writer changed since it was read", () => {
+    const harness = createHarness();
+    const kubectl = join(harness.root, "bin", "kubectl");
+    const stub = readFileSync(kubectl, "utf8").replace(
+      'process.stdout.write(readFileSync(state, "utf8"));',
+      '{ process.stdout.write(readFileSync(state, "utf8")); operatorConfigBump(); }',
+    ) + `function operatorConfigBump() {
+  const live = JSON.parse(readFileSync(state, "utf8"));
+  live.collection.filter.matchOneOf.push("{job=\\"racing\\"}");
+  live.metadata.resourceVersion = "2";
+  writeFileSync(state, JSON.stringify(live));
+}
+`;
+    executable(kubectl, stub);
+    const result = spawnSync("bash", [harness.script, "--target=test-west"], {
+      env: { ...process.env, OCTOGEE_MONITORING_TEST_LOG: harness.log, OCTOGEE_OPERATOR_CONFIG: harness.operatorConfig,
+        PATH: `${join(harness.root, "bin")}:${process.env.PATH ?? "/usr/bin:/bin"}` },
+      encoding: "utf8",
+    });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("the object has been modified");
+    expect(JSON.parse(readFileSync(harness.operatorConfig, "utf8")).collection.filter.matchOneOf).toEqual(["{job=\"racing\"}"]);
+    expect(readFileSync(harness.log, "utf8")).not.toContain("verify:");
   });
 
   it("runs secrets then Helm with no compute-class preflight", () => {

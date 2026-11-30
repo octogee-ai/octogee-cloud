@@ -50,7 +50,7 @@ if $UNINSTALL; then
   exit 0
 fi
 
-COLLECTION_FILTER="$(node "$SCRIPT_DIR/lib/monitoring-collection-filter.mjs" "$REPO_DIR/charts/monitoring")"
+node "$SCRIPT_DIR/lib/monitoring-collection-filter.mjs" "$REPO_DIR/charts/monitoring" >/dev/null
 
 secret_args=(--target="$TARGET_ID")
 [[ -n "$SECRET_MODE" ]] && secret_args+=("$SECRET_MODE")
@@ -112,6 +112,8 @@ helm upgrade --install grafana "$REPO_DIR/charts/monitoring" \
 kubectl wait --context "$TARGET_KUBE_CONTEXT" --namespace gke-gmp-system \
   --for=condition=Available deployment/rule-evaluator --timeout=5m >/dev/null
 
+LIVE_OPERATOR_CONFIG="$(kubectl get operatorconfig config -n gmp-public --context "$TARGET_KUBE_CONTEXT" -o json)"
+COLLECTION_FILTER="$(node "$SCRIPT_DIR/lib/monitoring-collection-filter.mjs" "$REPO_DIR/charts/monitoring" --merge <<<"$LIVE_OPERATOR_CONFIG")"
 kubectl patch operatorconfig config -n gmp-public --context "$TARGET_KUBE_CONTEXT" --type=merge \
   --patch "$COLLECTION_FILTER" >/dev/null
 
