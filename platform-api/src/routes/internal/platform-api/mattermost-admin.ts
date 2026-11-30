@@ -241,6 +241,58 @@ async function handleGetChannelPosts(
   res.json(normalized);
 }
 
+function mountMattermostTeamRoutes(router: Router, deps: PlatformStateApiDeps): void {
+  const mm = () => deps.mmApi ?? defaultMmApi;
+
+  router.patch("/mattermost/teams/:teamId", asyncRoute(async (req, res) => {
+    const teamId = param(req, "teamId");
+    const body = isPlainObject(req.body) ? req.body : {};
+    const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
+    if (!isValidMmId(teamId) || displayName.length === 0 || displayName.length > MAX_TEAM_DISPLAY_NAME) {
+      res.status(400).json({ error: "invalid_team_patch_input" });
+      return;
+    }
+    try {
+      await mm()(`/teams/${encodeURIComponent(teamId)}/patch`, "PUT", {
+        display_name: displayName,
+      });
+      res.json({ ok: true, teamId, displayName });
+    } catch (error) {
+      if (isNotFoundError(error)) {
+        res.status(404).json({ error: ERR_NOT_FOUND });
+        return;
+      }
+      throw error;
+    }
+  }));
+
+  router.post("/mattermost/teams/:teamId/members", asyncRoute(async (req, res) => {
+    const teamId = param(req, "teamId");
+    const mmUserId = extractMmUserId(req.body);
+    if (!isValidMmId(teamId) || !mmUserId) {
+      res.status(400).json({ error: "invalid_team_member_input" });
+      return;
+    }
+    try {
+      const result = await mm()(`/teams/${encodeURIComponent(teamId)}/members`, "POST", {
+        team_id: teamId,
+        user_id: mmUserId,
+      });
+      res.json({ ok: true, teamId, mmUserId, member: result });
+    } catch (error) {
+      if (isConflictError(error)) {
+        res.json({ ok: true, teamId, mmUserId, alreadyMember: true });
+        return;
+      }
+      if (isNotFoundError(error)) {
+        res.status(404).json({ error: ERR_NOT_FOUND });
+        return;
+      }
+      throw error;
+    }
+  }));
+}
+
 export function mountPlatformMattermostAdminRoutes(router: Router, deps: PlatformStateApiDeps): void {
   const mm = () => deps.mmApi ?? defaultMmApi;
   const uploadAvatar = () => deps.mmUploadAvatarBuffer ?? defaultMmUploadAvatar;
@@ -321,53 +373,7 @@ export function mountPlatformMattermostAdminRoutes(router: Router, deps: Platfor
   router.delete("/mattermost/channels/:channelId/members/:mmUserId", handleRemoveChannelMember);
   router.delete("/mattermost/channels/:channelId/members", handleRemoveChannelMember);
 
-  router.patch("/mattermost/teams/:teamId", asyncRoute(async (req, res) => {
-    const teamId = param(req, "teamId");
-    const body = isPlainObject(req.body) ? req.body : {};
-    const displayName = typeof body.displayName === "string" ? body.displayName.trim() : "";
-    if (!isValidMmId(teamId) || displayName.length === 0 || displayName.length > MAX_TEAM_DISPLAY_NAME) {
-      res.status(400).json({ error: "invalid_team_patch_input" });
-      return;
-    }
-    try {
-      await mm()(`/teams/${encodeURIComponent(teamId)}/patch`, "PUT", {
-        display_name: displayName,
-      });
-      res.json({ ok: true, teamId, displayName });
-    } catch (error) {
-      if (isNotFoundError(error)) {
-        res.status(404).json({ error: ERR_NOT_FOUND });
-        return;
-      }
-      throw error;
-    }
-  }));
-
-  router.post("/mattermost/teams/:teamId/members", asyncRoute(async (req, res) => {
-    const teamId = param(req, "teamId");
-    const mmUserId = extractMmUserId(req.body);
-    if (!isValidMmId(teamId) || !mmUserId) {
-      res.status(400).json({ error: "invalid_team_member_input" });
-      return;
-    }
-    try {
-      const result = await mm()(`/teams/${encodeURIComponent(teamId)}/members`, "POST", {
-        team_id: teamId,
-        user_id: mmUserId,
-      });
-      res.json({ ok: true, teamId, mmUserId, member: result });
-    } catch (error) {
-      if (isConflictError(error)) {
-        res.json({ ok: true, teamId, mmUserId, alreadyMember: true });
-        return;
-      }
-      if (isNotFoundError(error)) {
-        res.status(404).json({ error: ERR_NOT_FOUND });
-        return;
-      }
-      throw error;
-    }
-  }));
+  mountMattermostTeamRoutes(router, deps);
 
   router.get("/mattermost/channels/:channelId/posts", asyncRoute(async (req, res) => {
     const channelId = param(req, "channelId");
