@@ -23,7 +23,10 @@ import {
   createPlatformStateApiRoutes,
   type PlatformStateApiDeps,
 } from "../routes/internal/platform-state-api.js";
-import { defaultWriteGiteaFile } from "../routes/internal/platform-api/project-repo.js";
+import {
+  defaultFetchGiteaArchive,
+  defaultWriteGiteaFile,
+} from "../routes/internal/platform-api/project-repo.js";
 
 const PRODUCT_API: BoundTenant = { kind: "platform", actor: "product-api" };
 const MM_CH_ID = "a1b2c3d4e5f6g7h8i9j0k1l2m3";
@@ -1482,6 +1485,40 @@ describe("/internal/platform extended API", () => {
     });
     expect(ghNotReadyArchive.status).toBe(409);
     expect(ghNotReadyArchive.body).toEqual({ error: "external_repo_not_supported" });
+
+    const bundleArchive = await dispatch(app, {
+      method: "GET",
+      path: "/internal/platform/workspaces/alice/projects/demo/archive?ref=a1b2c3d4e5f6&format=bundle",
+    });
+    expect(bundleArchive.status).toBe(200);
+    expect(giteaFetchArchive).toHaveBeenLastCalledWith({
+      org: "alice",
+      repo: "demo",
+      ref: "a1b2c3d4e5f6",
+      format: "bundle",
+    });
+    expect(bundleArchive.headers["content-disposition"]).toBe('attachment; filename="demo.bundle"');
+
+    const bundleFetch = vi.fn(async () => new Response(Buffer.from("# v2 git bundle\n"), { status: 200 }));
+    const fetchedBundle = await defaultFetchGiteaArchive(
+      { org: "alice", repo: "demo", ref: "a1b2c3d4e5f6", format: "bundle" },
+      bundleFetch as unknown as typeof fetch,
+      "http://gitea.local:3000",
+      () => "tok",
+    );
+    expect(fetchedBundle).toEqual({
+      status: 200,
+      contentType: "application/octet-stream",
+      body: Buffer.from("# v2 git bundle\n"),
+    });
+    expect(bundleFetch).toHaveBeenCalledWith(
+      "http://gitea.local:3000/api/v1/repos/alice/demo/archive/a1b2c3d4e5f6.bundle",
+      expect.objectContaining({
+        method: "GET",
+        redirect: "error",
+        headers: { Authorization: "token tok" },
+      }),
+    );
 
     const ghNotReadyCommits = await dispatch(app, {
       method: "GET",

@@ -53,13 +53,24 @@ function encodePathSegments(filePath: string): string {
   return filePath.split("/").map((segment) => encodeURIComponent(segment)).join("/");
 }
 
-async function defaultFetchGiteaArchive(input: {
-  org: string;
-  repo: string;
-  ref: string;
-  format: "tar.gz" | "zip";
-}): Promise<{ status: number; contentType: string; body: Buffer } | null> {
-  const baseUrl = new URL(GITEA_URL);
+function archiveContentType(format: "tar.gz" | "zip" | "bundle"): string {
+  if (format === "zip") return "application/zip";
+  if (format === "bundle") return "application/octet-stream";
+  return "application/gzip";
+}
+
+export async function defaultFetchGiteaArchive(
+  input: {
+    org: string;
+    repo: string;
+    ref: string;
+    format: "tar.gz" | "zip" | "bundle";
+  },
+  fetchImpl: typeof fetch = fetch,
+  baseGiteaUrl: string = GITEA_URL,
+  tokenProvider: () => string = getToken,
+): Promise<{ status: number; contentType: string; body: Buffer } | null> {
+  const baseUrl = new URL(baseGiteaUrl);
   if (
     (baseUrl.protocol !== "http:" && baseUrl.protocol !== "https:")
     || baseUrl.username
@@ -73,18 +84,17 @@ async function defaultFetchGiteaArchive(input: {
   const refPath = encodePathSegments(input.ref);
   baseUrl.pathname = `${basePath}/api/v1/repos/${encodeURIComponent(input.org)}/${encodeURIComponent(input.repo)}/archive/${refPath}.${input.format}`;
 
-  const resp = await fetch(baseUrl.href, {
+  const resp = await fetchImpl(baseUrl.href, {
     method: "GET",
     redirect: "error",
-    headers: { Authorization: `token ${getToken()}` },
+    headers: { Authorization: `token ${tokenProvider()}` },
   });
   if (resp.status === 404) return null;
   if (!resp.ok) {
     throw new Error(`Gitea archive API ${resp.status}`);
   }
   const bytes = Buffer.from(await resp.arrayBuffer());
-  const contentType = input.format === "zip" ? "application/zip" : "application/gzip";
-  return { status: 200, contentType, body: bytes };
+  return { status: 200, contentType: archiveContentType(input.format), body: bytes };
 }
 
 function formatGiteaFileResponse(raw: unknown, requestedPath: string) {
@@ -631,7 +641,7 @@ function mountProjectFileRoutes(router: Router, deps: PlatformStateApiDeps): voi
       return;
     }
     const formatRaw = queryString(req, "format") ?? "tar.gz";
-    if (formatRaw !== "tar.gz" && formatRaw !== "zip") {
+    if (formatRaw !== "tar.gz" && formatRaw !== "zip" && formatRaw !== "bundle") {
       res.status(400).json({ error: "invalid_archive_format" });
       return;
     }
