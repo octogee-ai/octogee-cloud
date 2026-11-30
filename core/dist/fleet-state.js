@@ -1696,6 +1696,10 @@ async function carryEpochCustody(tx, user, params, epoch) {
     };
     if (Object.keys(checkpoints).length > 0)
         await tx.users.records.patch(uid, checkpoints, { gatewayId });
+    const lease = user?.activationLease;
+    if (lease?.sourceGatewayId === gatewayId && lease.sourceAssignmentEpoch === epoch) {
+        await tx.users.records.patchActivationLease(uid, { sourceAssignmentEpoch: next }, { leaseId: lease.leaseId, generation: lease.generation, status: [lease.status] });
+    }
     for (const { revision: _revision, ...store } of await tx.users.agentStores.list(uid)) {
         if (store.gatewayId === gatewayId && store.generation === null && store.assignmentEpoch === epoch) {
             await tx.users.agentStores.put(uid, { ...store, assignmentEpoch: next });

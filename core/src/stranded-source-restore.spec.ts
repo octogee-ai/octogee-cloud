@@ -712,6 +712,17 @@ describe("a source restored on a shared gateway that is draining", () => {
     expect(records.get(`${STORES}/octogee-${SLUG}-old`)).toMatchObject({ gatewayId: SOURCE, assignmentEpoch: 2 });
   });
 
+  it("carries a provisioning activation lease bound to the old epoch so the new move's cutover still matches it", async () => {
+    const records = drainingShared();
+    const lease = { leaseId: "lease-1", generation: 2, status: "provisioning", sourceGatewayId: SOURCE, sourceAssignmentEpoch: 3,
+      sizingKey: "xs", sizingTier: "xs", requestedAt: 1_000 };
+    patchOpenclaw(records, { activationLease: lease });
+
+    await harness(records).restore();
+
+    expect(openclaw(records)).toMatchObject({ activationLease: { ...lease, sourceAssignmentEpoch: 4 } });
+  });
+
   it("keeps the epoch when the gateway is running", async () => {
     const records = drainingShared();
     patch(records, ROOT, { desiredStatus: "running" });
