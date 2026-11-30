@@ -30,6 +30,7 @@ export interface UserDeletionJob {
   readonly cloudErasedAt?: number;
   readonly verifiedAt?: number;
   readonly completedAt?: number;
+  readonly verificationOwnerDigest?: string;
   readonly updatedAt?: number;
 }
 

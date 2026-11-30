@@ -68,11 +68,11 @@ describe("user erasure cleanup without a product", () => {
   });
 
   it("refuses to report storage erased when no blob store can erase it", async () => {
-    stubCleanupEnvironment("gcs");
+    stubCleanupEnvironment("missing");
 
     const deps = buildUserCloudCleanupDeps(createDocumentFixtureStore({}), vi.fn(), undefined, null);
 
-    await expect(deps.deleteUserStorage(SCOPE)).rejects.toThrow("user blob erasure is not available for BLOB_STORE_BACKEND=gcs");
+    await expect(deps.deleteUserStorage(SCOPE)).rejects.toThrow("user blob erasure is not available for BLOB_STORE_BACKEND=missing");
   });
 });
 
@@ -108,7 +108,7 @@ describe("user erasure cleanup with a product", () => {
   });
 
   it("hands storage, computer home and sign-in erasure to the product", async () => {
-    stubCleanupEnvironment("gcs");
+    stubCleanupEnvironment("product");
     const data = productData();
 
     const deps = buildUserCloudCleanupDeps(createDocumentFixtureStore({}), vi.fn(), undefined, withProductData(data));

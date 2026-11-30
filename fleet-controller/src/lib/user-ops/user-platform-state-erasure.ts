@@ -80,6 +80,7 @@ export async function eraseUserRecords(
     });
   }
   await store.access.eraseForUid(uid);
+  await store.chatArtifacts.deleteForOwner(uid);
   await store.workspaces.agentIdentities.delete(uid);
   if (slug) await store.workspaces.records.delete(slug);
   await store.users.records.delete(uid);
@@ -104,12 +105,13 @@ export async function remainingPlatformUserState(
   slug: string,
   currentOperationId: string,
 ): Promise<string[]> {
-  const [user, agentIdentity, workspace, ownedGateways, references] = await Promise.all([
+  const [user, agentIdentity, workspace, ownedGateways, references, artifacts] = await Promise.all([
     store.users.records.get(uid),
     store.workspaces.agentIdentities.get(uid),
     slug ? store.workspaces.records.get(slug) : null,
     store.gateways.roots.list({ ownerUid: uid }),
     platformStateReferences(store, uid, currentOperationId),
+    store.chatArtifacts.listForOwner(uid),
   ]);
   return Array.from(new Set([
     ...(user === null ? [] : [`users/${uid}`]),
@@ -117,5 +119,6 @@ export async function remainingPlatformUserState(
     ...(workspace === null ? [] : [`workspaces/${slug}`]),
     ...ownedGateways.map((root) => `gateways/${root.gatewayId}`),
     ...platformStateReferencePaths(references),
+    ...artifacts.map(({ artifactId }) => `chatArtifactJobs/${artifactId}`),
   ])).sort();
 }

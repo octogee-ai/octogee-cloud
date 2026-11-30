@@ -1,3 +1,4 @@
+import { deletionVerificationOwnerDigest } from "../lib/user-ops/deletion-verification.js";
 import request from "supertest";
 import type { Express } from "express";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
@@ -353,6 +354,27 @@ describe("createHttpServer — admin gateway routes", () => {
   });
 
   afterEach(() => vi.unstubAllEnvs());
+
+  it("serves deletion verification only to an admin requesting the matching owner and operation", async () => {
+    const deps = buildDeps(store);
+    const job = { deletionId: "del-1", version: 1 as const, requestedAt: 1, eraseAfter: 2 };
+    await deps.store.jobs.deletions.create({ ...job, uid: "user-uid", status: "hibernating" });
+    const app = createHttpServer(deps);
+    const status = (uid: string, id = job.deletionId, token = "admin-token") =>
+      request(app).get(`/api/admin/users/${uid}/deletions/${id}`).set("Authorization", `Bearer ${token}`);
+    await status("user-uid", "del-1", "user-token").expect(403);
+    await status("user-uid").expect(200, { deletionId: "del-1", status: "pending" });
+    await status("other").expect(404);
+    await deps.store.jobs.deletions.patch("del-1", {
+      uid: { clear: true }, status: "verified", archiveId: "archive-1", completedAt: 4, verifiedAt: 3,
+      verificationOwnerDigest: deletionVerificationOwnerDigest("del-1", "user-uid"),
+    });
+    await status("user-uid").expect(200, { deletionId: "del-1", status: "verified" });
+    await status("other").expect(404);
+    await deps.store.jobs.deletions.create({ ...job, deletionId: "legacy", status: "verified", archiveId: "archive-2" });
+    await status("user-uid", "legacy").expect(404);
+    await status("user-uid", "missing").expect(404);
+  });
 
   it("requires the TEST held return backend before reserving a repair", async () => {
     const route = "/api/admin/operations/builder-return-owner-builder-g4/reconcile-held-native-source";
