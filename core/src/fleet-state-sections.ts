@@ -63,12 +63,16 @@ export async function latestReleasePayloadHash(transaction: PlatformStateTransac
   return release !== null && isReleasePayload(release.payload) ? releasePayloadHash(release.payload) : null;
 }
 
-export type InstalledSharedReleaseReader = (gateway: GatewayRoot, current: ReleasePayload, requested: ReleasePayload) => Promise<boolean>;
+export type InstalledSharedReleaseReader = {
+  (gateway: GatewayRoot, current: ReleasePayload, requested: ReleasePayload): Promise<boolean>;
+  installedPayloadHash?(gateway: GatewayRoot, latest: ReleasePayload): Promise<string | null | undefined>;
+};
 
 export interface GatewayReleaseSummary {
   readonly latestRelease: number;
   readonly liveRelease: number | null;
   readonly latestPayloadHash: string | null;
+  readonly installedPayloadHash?: string | null;
   readonly livePayloadHash: string | null;
   readonly imageTag: string | null;
   readonly builderImageTag: string | null;
@@ -97,20 +101,19 @@ export async function readGatewayReleaseRows(
 ) {
   return Promise.all(roots.filter((root) => root.desiredStatus !== "retired").map(async (root) => {
     const latest = await readReleasePayload(gateways, root.gatewayId, root.latestRelease);
-    const live = root.liveRelease === null
-      ? { payload: null, hash: null, verified: false }
-      : root.liveRelease === root.latestRelease
-        ? latest
-        : await readReleasePayload(gateways, root.gatewayId, root.liveRelease);
+    const live = root.liveRelease === root.latestRelease
+      ? latest
+      : await readReleasePayload(gateways, root.gatewayId, root.liveRelease);
     const profileImages = latest.payload?.profileImages;
-    const builderImageTag = profileImages
-      ? ("isolated" in profileImages ? profileImages.isolated.imageTag : profileImages.builder.imageTag)
-      : null;
+    let builderImageTag: string | null = null;
+    if (profileImages) {
+      builderImageTag = "isolated" in profileImages ? profileImages.isolated.imageTag : profileImages.builder.imageTag;
+    }
     const summary: GatewayReleaseSummary = {
       latestRelease: root.latestRelease,
       liveRelease: root.liveRelease,
-      latestPayloadHash: latest.hash,
-      livePayloadHash: live.hash,
+      latestPayloadHash: latest.verified ? latest.hash : null,
+      livePayloadHash: live.verified ? live.hash : null,
       imageTag: latest.payload?.imageTag ?? null,
       builderImageTag,
       gatewayEdgeImageTag: latest.payload?.gatewayEdgeImage?.imageTag ?? null,
@@ -137,11 +140,17 @@ export async function selectSharedReleases(
     if (!artifact || !payload || !verified) return false;
     return hash === platformHash || (await readInstalled?.(root, payload, artifact)) === true;
   }));
+  const summaries = await Promise.all(rows.map(async ({ root, payload, verified, summary }) => {
+    const installedPayloadHash = verified && payload && isSharedPoolMemberRoot(root)
+      ? await readInstalled?.installedPayloadHash?.(root, payload)
+      : undefined;
+    return [root.gatewayId, installedPayloadHash === undefined ? summary : { ...summary, installedPayloadHash }] as const;
+  }));
   return {
     platformArtifactHash: platformHash,
     latestReleasePayloadHashes: Object.fromEntries(sharedRows.map(({ root, hash }) => [root.gatewayId, hash])),
     platformCurrentSharedGatewayIds: sharedRows.filter((_row, i) => current[i]).map(({ root }) => root.gatewayId),
-    gatewayReleases: Object.fromEntries(rows.map(({ root, summary }) => [root.gatewayId, summary])),
+    gatewayReleases: Object.fromEntries(summaries),
   };
 }
 

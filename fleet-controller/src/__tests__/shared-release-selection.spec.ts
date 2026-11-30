@@ -1,3 +1,4 @@
+import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { describe, expect, it, vi } from "vitest";
 import { gatewayUpsertOptsFromRelease } from "../converge-gateway.js";
 import { createHelmSubprocessRunner, sharedRuntimeIntentForValues } from "../helm-runner.js";
@@ -123,6 +124,17 @@ describe("an installed Shared release observation that fails", () => {
     const read = installedSharedReleaseReader(noFile, helm, line => lines.push(line), () => clock.now);
     return { read, outcome, lines };
   }
+
+  it("distinguishes a matching installation, observed drift, and unavailable Helm evidence", async () => {
+    const { read, outcome } = reader({ now: 1_000 });
+    outcome.observation = "unreadable";
+    expect(await read.installedPayloadHash(gateway, before)).toBeUndefined();
+    outcome.observation = "installed";
+    outcome.manifestMatches = false;
+    expect(await read.installedPayloadHash(gateway, before)).toBeNull();
+    outcome.manifestMatches = true;
+    expect(await read.installedPayloadHash(gateway, before)).toBe(releasePayloadHash(before));
+  });
 
   it("keeps a verified release current and names the failure", async () => {
     const clock = { now: 1_000 };

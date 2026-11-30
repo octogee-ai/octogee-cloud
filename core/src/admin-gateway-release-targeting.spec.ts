@@ -237,22 +237,22 @@ describe("GET /fleet/state gatewayReleases", () => {
 });
 
 describe("POST /shared-gateways with explicit sourceSha and operator-added replacements", () => {
-  it("mints a shared gateway on the requested sourceSha and can replace an operator-added shared gateway", async () => {
+  it.each(["shared-1a54965577b1a", "operator-pool"])("mints the requested release to replace operator-added %s", async (source) => {
     const { authority } = mockAuthority();
     const h = harness({
-      "gateways/shared-1a54965577b1a": gatewayRoot("shared-1a54965577b1a", { createdBy: "operator:chris" }),
-      "gateways/shared-1a54965577b1a/releases/1": releaseDoc("shared-1a54965577b1a", PAYLOAD_OLD),
+      [`gateways/${source}`]: gatewayRoot(source, { createdBy: "operator:chris" }),
+      [`gateways/${source}/releases/1`]: releaseDoc(source, PAYLOAD_OLD),
       "glmControllerState/sharedPoolScaler": { schemaVersion: 1, actionSequence: 2, lastActionAt: 5, replacements: [] },
     }, { releaseAuthority: authority, platformArtifact: PAYLOAD_OLD });
 
     const res = await request(h.app).post("/shared-gateways").send({
       gatewayId: "shared-cccccccccccc",
       reason: "platform-replacement",
-      replacesGatewayId: "shared-1a54965577b1a",
+      replacesGatewayId: source,
       sourceSha: SOURCE_SHA_B,
       automationState: {
         expectedSequence: 2,
-        replacements: [{ sourceGatewayId: "shared-1a54965577b1a", targetGatewayId: "shared-cccccccccccc", updatedAt: 100 }],
+        replacements: [{ sourceGatewayId: source, targetGatewayId: "shared-cccccccccccc", updatedAt: 100 }],
       },
     }).expect(202);
 
@@ -269,7 +269,7 @@ describe("POST /shared-gateways with explicit sourceSha and operator-added repla
         sourceSha: SOURCE_SHA_B,
         manifestDigest: MANIFEST_DIGEST,
         imageTag: PAYLOAD_B.imageTag,
-        replacesGatewayId: "shared-1a54965577b1a",
+        replacesGatewayId: source,
       },
     });
   });

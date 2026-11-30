@@ -41,6 +41,7 @@ export interface FleetStateUser {
         readonly managedBy?: "cowboy" | "operator";
     };
     readonly fences: Pick<PlatformUserRecord["fences"], "restoreFence" | "sourceTransferFence">;
+    readonly homeArchiveUnderSnapshotCustody?: true;
     readonly provisioningReady?: ProvisioningReadiness | null;
 }
 export declare function readFleetState(store: PlatformStateStore, input: {

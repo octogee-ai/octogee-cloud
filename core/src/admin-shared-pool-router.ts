@@ -33,6 +33,7 @@ import {
 } from "./fleet-state-sections.js";
 import { FleetMutationRefusedError } from "./normal-fleet-mutation.js";
 import { isNativeReturnDrainPairProtected, readNativeReturnSharedDrains } from "./held-native-return-repair.js";
+import { parkedHomeUnderSnapshotCustody } from "./parked-home-archive.js";
 import { timestampMillis } from "./timestamps.js";
 import type { ProvisioningReadiness } from "./provisioning-sync.js";
 import { FenceMismatchError } from "./platform-state/errors.js";
@@ -216,6 +217,7 @@ export interface FleetStateUser {
   readonly gateway: { readonly gatewayId: string } | null;
   readonly openclaw: { readonly managedBy?: "cowboy" | "operator" };
   readonly fences: Pick<PlatformUserRecord["fences"], "restoreFence" | "sourceTransferFence">;
+  readonly homeArchiveUnderSnapshotCustody?: true;
   readonly provisioningReady?: ProvisioningReadiness | null;
 }
 
@@ -228,6 +230,7 @@ function fleetStateUser(
     uid: user.uid,
     slug: user.slug,
     admitted: user.admitted,
+    ...(parkedHomeUnderSnapshotCustody(user) ? { homeArchiveUnderSnapshotCustody: true } : {}),
     accountLifecycle: user.accountLifecycle,
     provisioning: user.provisioning.status === undefined ? {} : { status: user.provisioning.status },
     gateway: user.gateway === null ? null : { gatewayId: user.gateway.gatewayId },
@@ -401,6 +404,17 @@ function newSharedGatewayId(): string {
   return `shared-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
 }
 
+async function sharedReleaseForAdd(deps: AdminSharedPoolRouterDeps, sourceSha: unknown) {
+  if (sourceSha === undefined) {
+    if (deps.platformArtifact) return { artifact: deps.platformArtifact, releaseMeta: {} };
+    return { error: { status: 501, body: { error: "this fleet controller has no platform gateway build configured" } } };
+  }
+  const resolved = await resolveImmutableGatewayRelease(deps, sourceSha);
+  if ("error" in resolved) return resolved;
+  const { artifact, manifestDigest } = resolved.ok;
+  return { artifact, releaseMeta: { sourceSha: resolved.ok.sourceSha, manifestDigest } };
+}
+
 // eslint-disable-next-line max-lines-per-function -- one mount point for the shared gateway automation verbs
 export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRouterDeps): void {
   const { store } = deps;
@@ -469,23 +483,12 @@ export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRo
         res.status(400).json({ error: "gatewayId must be shared- followed by 12 lowercase hex digits" });
         return;
       }
-      let artifact: GatewayArtifact;
-      let releaseMeta: { sourceSha?: string; manifestDigest?: string } = {};
-      if (body.sourceSha !== undefined) {
-        const resolved = await resolveImmutableGatewayRelease(deps, body.sourceSha);
-        if ("error" in resolved) {
-          res.status(resolved.error.status).json(resolved.error.body);
-          return;
-        }
-        artifact = resolved.ok.artifact;
-        releaseMeta = { sourceSha: resolved.ok.sourceSha, manifestDigest: resolved.ok.manifestDigest };
-      } else {
-        if (!deps.platformArtifact) {
-          res.status(501).json({ error: "this fleet controller has no platform gateway build configured" });
-          return;
-        }
-        artifact = deps.platformArtifact;
+      const release = await sharedReleaseForAdd(deps, body.sourceSha);
+      if ("error" in release) {
+        res.status(release.error.status).json(release.error.body);
+        return;
       }
+      const { artifact, releaseMeta } = release;
       const replacement = reason === "platform-replacement" ? { replacesGatewayId } : {};
       await settle(res, () => journal({
         req,
