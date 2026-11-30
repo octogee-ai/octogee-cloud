@@ -48,6 +48,7 @@ internalProxySigningKeySecretName: ""
 internalProxySigningKeySecretKey: "signing-key"
 productEventsWebhookUrl: ""
 productModelAccessUrl: ""
+productFeatureFlagsUrl: ""
 # Opt-in: forwards full user-authored Mattermost post bodies (which may contain user-pasted content) to productEventsWebhookUrl.
 productEventsIncludeChatPosts: false
 oidc:
