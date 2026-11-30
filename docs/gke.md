@@ -211,33 +211,39 @@ octogee-fleet --env=gke user inspect lin
 Everything from [Users](kind.md#users) onward in the kind guide applies here,
 with `--env=gke`, namespace `octogee` and the kubeconfig in `$STATE`.
 
-## Talk to the agent
+## Open Project home
 
-Issue the user's passwords, forward Mattermost, and sign in at
-<http://localhost:8065> as `lin`:
+Once `user inspect lin` shows Lin is provisioned and mounted, issue Lin’s
+passwords. Give Lin the chat and Git credentials privately. Reissuing them
+changes the passwords.
 
 ```bash
 octogee-fleet --env=gke user issue-passwords lin --apply
 ```
 
+For a local preview of a build with Project home, open the browser services
+from the repository root in a second terminal. Keep it running.
+
 ```bash
-kubectl --kubeconfig="$STATE/kubeconfig" -n octogee port-forward svc/mattermost 8065:8065
+node scripts/ops/project-home.mjs "$STATE/kubeconfig" octogee
 ```
 
+Open <http://localhost:3001/project-home/> and sign in with Lin’s Mattermost
+credentials. Lin can now create a private project. To bring in a second person,
+follow [Build with a teammate](team-project.md). For colleagues on other
+machines, use the [hosted installation settings](team-project.md#configure-a-hosted-installation).
+
+## Talk to the agent
+
+The same helper opens Mattermost at <http://localhost:8065>. Sign in as Lin.
 Open the Coach channel (`lin-coach`) and send a message. The agent answers in
 the channel, usually within a few seconds.
 
 ## A project
 
-For the browser workflow, follow [Build with a teammate](team-project.md). The API example below shows the same project creation request.
-
-A project gives the user a channel, a Gitea repository and an agent of its
-own. Create one through the platform API. Forward it in a terminal of its own;
-its Service keeps the earlier name `octogee-api`:
-
-```bash
-kubectl --kubeconfig="$STATE/kubeconfig" -n octogee port-forward svc/octogee-api 3001:3001
-```
+If you created Garden Planner in Project home, open its channel and repository
+from the project card. To create it from an API client instead, use the same
+browser helper, which exposes the platform API on port 3001.
 
 Take a Mattermost session token for `lin` as in
 [Call the platform API as a user](kind.md#call-the-platform-api-as-a-user),
@@ -250,16 +256,10 @@ curl -sS -H "authorization: Bearer $MM_TOKEN" -H 'content-type: application/json
 ```
 
 The project's channel is `Garden Planner` (`lin-proj-garden-general`), and
-the repository is `lin/garden`. The project's agent appears in the channel at
-once but starts listening about two minutes later, and it does not answer a
-message sent before then, so wait two minutes before you write to it. Ask it
-to write a file, for example `plan.md` with three vegetables to plant. The
-gateway saves the project to Gitea every 30 seconds. To check a save, forward
-Gitea:
-
-```bash
-kubectl --kubeconfig="$STATE/kubeconfig" -n octogee port-forward svc/octogee-gitea-http 3000:3000
-```
+the repository is `lin/garden`. Select **Refresh projects** in Project home.
+Once the agent is ready, ask it in the channel to write `plan.md` with three
+vegetables to plant. The gateway saves the project to Gitea every 30 seconds.
+The browser helper already forwards Gitea to port 3000.
 
 Gitea refuses the issued git password until it is changed. Sign in once at
 <http://localhost:3000> as `ws-lin` with that password and set a new one, then

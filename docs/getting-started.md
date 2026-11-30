@@ -1,8 +1,12 @@
 # Getting started
 
-Install the local foundation, open Mattermost, and send a message to your
-agent. The foundation runs one OpenClaw gateway, Mattermost for chat, and
-Gitea for files and version history in Docker on your machine.
+**Setting up a team?** Start with [Build and review a change with a teammate](team-project.md).
+It takes a self-hosted operator from a full platform installation to two people
+signed in to Project home, sharing a private Mattermost channel and reviewing
+a commit in Gitea.
+
+For a single-agent trial, continue below. The local foundation runs one
+OpenClaw gateway, Mattermost, and Gitea in Docker on your machine.
 
 ## Choose your installation
 

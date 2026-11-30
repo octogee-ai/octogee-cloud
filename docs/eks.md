@@ -302,21 +302,31 @@ octogee-fleet --env=eks user inspect lin
 Everything from [Users](kind.md#users) onward in the kind guide applies here,
 with `--env=eks`, namespace `octogee` and the kubeconfig in `$STATE`.
 
-## Talk to the agent
+## Open Project home
 
-To create a project and review a change together, follow [Build with a teammate](team-project.md).
-
-Issue the user's passwords, forward Mattermost, and sign in at
-<http://localhost:8065> as `lin`:
+Once `user inspect lin` shows Lin is provisioned and mounted, issue Lin’s
+passwords. Give Lin the chat and Git credentials privately. Reissuing them
+changes the passwords.
 
 ```bash
 octogee-fleet --env=eks user issue-passwords lin --apply
 ```
 
+For a local preview of a build with Project home, open the browser services
+from the repository root in a second terminal. Keep it running.
+
 ```bash
-kubectl --kubeconfig="$STATE/kubeconfig" --context="eks_${AWS_REGION}_octogee" -n octogee port-forward svc/mattermost 8065:8065
+node scripts/ops/project-home.mjs "$STATE/kubeconfig" octogee
 ```
 
+Open <http://localhost:3001/project-home/> and sign in with Lin’s Mattermost
+credentials. Lin can now create a private project. To bring in a second person,
+follow [Build with a teammate](team-project.md). For colleagues on other
+machines, use the [hosted installation settings](team-project.md#configure-a-hosted-installation).
+
+## Talk to the agent
+
+The same helper opens Mattermost at <http://localhost:8065>. Sign in as Lin.
 Open the Coach channel (`lin-coach`) and send a message. The agent answers in
 the channel, usually within a few seconds.
 

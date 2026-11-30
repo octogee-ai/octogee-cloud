@@ -14,14 +14,16 @@ assign users to shared infrastructure or a dedicated gateway and move
 them between the two as their needs change.
 
 **[Build with a teammate](docs/team-project.md) ·
-[Try one agent locally](docs/getting-started.md) ·
-[Run the full platform](docs/kind.md) ·
+[Install the full platform locally](docs/kind.md) ·
+[Try one agent](docs/getting-started.md) ·
 [Contribute](CONTRIBUTING.md)**
 
-[![An agent answers a pull-request review request in Mattermost](docs/images/mattermost-chat.png)](docs/images/mattermost-chat.png)
+[![Project home showing Lin’s ready Garden Planner project after adding Ada](docs/images/project-home-owner.png)](docs/images/project-home-owner.png)
 
-An agent conversation from the [GKE installation walkthrough](docs/running-in-the-cloud.md),
-using Meta Muse Ember through OpenRouter. Click any screenshot to enlarge it.
+The operator provisions accounts with `octogee-fleet`. Lin and Ada then sign in
+with their own Mattermost accounts. In Project home, Lin creates a private
+project and adds Ada by workspace slug. Ada opens the shared chat and reads the
+Git repository with her own account. [Follow their first project](docs/team-project.md).
 
 ## How it works
 
@@ -44,20 +46,14 @@ Read the [architecture guide](docs/architecture.md),
 [trust boundaries](docs/why-octogee-cloud.md), and
 [Admin API automation guide](docs/admin-api-automation.md).
 
-## Building with a team
+## Team access
 
-On the full platform, an operator provisions people with Fleet. Each person can
-then use the reference Project home to create a private project, add a teammate
-who has an account, and open its Mattermost channel and Gitea repository.
-[Build and review a change together](docs/team-project.md) follows the same
-project through a gateway move.
-
-On a shared Cloud gateway, independent users collaborate through chat and Git.
-For shell tools, move the project owner to an isolated gateway. Its owner can
-use the OpenClaw Control UI when enabled. Upstream [OpenClaw multiplayer](https://github.com/openclaw/openclaw/blob/main/docs/start/multiplayer.md)
-also supports a trusted team steering one Gateway session together. The stock
-Cloud walkthrough gives teammates project access through their individual
-accounts. The foundation uses a stock OpenClaw image. The full fleet uses a
+On a shared gateway, teammates use their own accounts in Mattermost and Gitea.
+An operator can move the project owner to an isolated gateway for shell tools
+and access to the OpenClaw Control UI when enabled. The project’s chat and Git
+links stay the same. Upstream [OpenClaw multiplayer](https://github.com/openclaw/openclaw/blob/main/docs/start/multiplayer.md)
+also supports a trusted team steering one Gateway session together. The local
+foundation uses a stock OpenClaw image. The full fleet uses a
 [pinned upstream snapshot and public overlay](docs/openclaw-compatibility.md).
 
 ## Choose a starting point
@@ -65,22 +61,22 @@ accounts. The foundation uses a stock OpenClaw image. The full fleet uses a
 | What you want to do | Start here | What you get |
 | --- | --- | --- |
 | Talk to an agent on your machine | [Local foundation](docs/getting-started.md) | One OpenClaw gateway, Mattermost, and Gitea in Docker |
-| Explore user management and shared gateways | [Full platform on kind](docs/kind.md) | The fleet controller, platform API, model broker, chat, and Git on a local Kubernetes cluster |
+| Create a private project with a teammate on your machine | [Full platform on kind](docs/kind.md) | Project home, shared gateways, and separate chat and Git accounts on local Kubernetes |
 | Install the foundation on Google Cloud or AWS | [Cloud installation](docs/running-in-the-cloud.md) | One gateway, chat, and Git on GKE or EKS with managed storage |
 | Run the full platform in a cloud account | [GKE](docs/gke.md) or [EKS](docs/eks.md) | Fleet management, user accounts, model access, chat, and Git with managed storage |
 | Deploy and operate the full platform in production | [Production deployment](docs/production.md) | Ingress, regional capacity, upgrades, and recovery |
 | Improve the code or documentation | [Contributing](CONTRIBUTING.md) | Local package checks and a guide to your first pull request |
 
-The local foundation needs Docker and a model provider API key for agent
-replies. The full platform uses [kind](https://kind.sigs.k8s.io/), which runs
-Kubernetes in Docker; allow at least 8 CPUs and 12 GB of memory for Docker.
-See [requirements](docs/requirements.md) for tools and
-[the installation guide](docs/getting-started.md#what-you-need-to-sign-up-for)
-for accounts and model access.
+For the local team walkthrough, budget at least 8 CPUs and 12 GB of Docker
+memory and have a model provider API key ready. The
+[kind prerequisites](docs/kind.md#what-you-need) list the tools to install.
 
-Cloud v0.3.0 was tested with Fleet v0.2.0 and predates Project home. For published builds, start from the
-[latest release](https://github.com/octogee-ai/octogee-cloud/releases/latest)
-and follow the guide included in that checkout.
+Project home is in this checkout’s platform API image. Cloud v0.3.0, tested
+with Fleet v0.2.0, predates it. [Pull a smoke-tested build with Project
+home](docs/kind.md#use-published-images) or
+[build the images from this checkout](docs/kind.md#build-from-this-checkout).
+For a [published release](https://github.com/octogee-ai/octogee-cloud/releases/latest),
+use the guide and Fleet version in that release’s checkout.
 [Releasing](docs/releasing.md) explains image, chart, and package versions.
 
 ## Find your way around

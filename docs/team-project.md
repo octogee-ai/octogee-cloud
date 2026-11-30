@@ -1,100 +1,128 @@
 # Build and review a change with a teammate
 
-Lin owns a private project. Ada reviews the agent’s change. Each uses their own
-Mattermost and Gitea accounts. At the end Ada can point to the reviewed commit
-and reopen it after the operator moves Lin to another gateway.
+Create a private project, open its chat and Git repository with a teammate,
+and review a commit together. In this walkthrough Lin owns **Garden Planner**
+and Ada reviews the work. Each uses their own account.
 
-## Install and provision two people
+Already have a provisioned account and a Project home URL?
+[Create and share a private project](#create-and-share-a-private-project).
 
-Use the **full platform** on [kind](kind.md), [GKE](gke.md), or [EKS](eks.md).
-Project home ships in the platform API image built from this checkout. Cloud
-v0.3.0 predates this feature. For an unreleased checkout, follow the kind
-guide’s build-from-source path. For a released version, use its matching guide
-and Fleet CLI. The smaller foundation installer runs a single stock gateway.
+## Set up two accounts
 
-Follow your install guide through adding a shared gateway and opening the Admin
-API port-forward. On a new kind install, set the environment and namespace as
-shown. On GKE or EKS use the environment alias from your Fleet configuration,
-the namespace `octogee`, and the kubeconfig for that installation.
+The operator runs this setup on the full platform. For local evaluation,
+install [the full platform on kind](kind.md#install) and
+[bring up a shared gateway](kind.md#operate-the-fleet). Cloud v0.3.0 predates
+Project home. To install on [GKE](gke.md) or [EKS](eks.md), use a checkout with
+published images that include Project home and follow its matching guide.
+
+In the terminal with `OCTOGEE_FLEET_CONFIG` set, use the Fleet environment
+alias for your installation. Skip `user add` for existing accounts. With the
+default kind environment:
 
 ```bash
 export FLEET_ENV=kind
-export NS=octogee-local
 for person in lin ada; do
   octogee-fleet --env="$FLEET_ENV" user add "$person" --email="$person@example.com" --apply
   octogee-fleet --env="$FLEET_ENV" user assign "$person" --to=shared-a --apply
-  octogee-fleet --env="$FLEET_ENV" user inspect "$person"
 done
+octogee-fleet --env="$FLEET_ENV" user inspect lin
+octogee-fleet --env="$FLEET_ENV" user inspect ada
 ```
 
-Use existing accounts if you have them. Once each account shows provisioning
-complete and mounted, issue credentials to each person privately. Issuing
-passwords again replaces their current passwords.
+Once `user inspect` shows each account’s provisioning is `complete` and it is
+mounted on `shared-a`, issue their passwords if they need them.
 
 ```bash
 octogee-fleet --env="$FLEET_ENV" user issue-passwords lin --apply
 octogee-fleet --env="$FLEET_ENV" user issue-passwords ada --apply
 ```
 
-For a local evaluation, start one command in another terminal with the
-installer's `STATE` directory and the namespace from above. It forwards the
-API, chat, and Git ports to loopback and prints the Project home URL when
-all three are listening. Ctrl-C closes the forwards. Stop any previous
-port-forwards on ports 3001, 8065, or 3000 first.
+Send each person the Project home URL and their own chat and Git credentials
+privately. The command prints the passwords once. Running it again replaces
+both. Keep the Fleet configuration, operator key, and model provider key with
+the operator.
+
+### Open Project home
+
+For local kind, follow [the port-forward setup](kind.md#sign-in-to-project-home).
+For a localhost evaluation on GKE or EKS, open a separate terminal, set
+`STATE` to the directory printed by your installer, and run:
 
 ```bash
-node scripts/ops/project-home.mjs "$STATE/kubeconfig" "$NS"
+node scripts/ops/project-home.mjs "$STATE/kubeconfig" octogee
 ```
 
-Use separate browser profiles for Lin and Ada on one machine. For a team on
-different machines, configure HTTPS origins as described below and give each
-person the Project home URL.
+When the helper prints its ready message, open
+[Project home on localhost](http://localhost:3001/project-home/). Leave the
+helper running while you work. Use separate browser profiles for Lin and Ada
+on one machine. For people on different machines, give them
+[a shared HTTPS URL](#configure-a-hosted-installation) they can reach.
 
-## Build together
+## Create and share a private project
 
-1. **Lin** opens <http://localhost:3001/project-home/> and signs in with the
-   issued chat account. Create a project named **Garden Planner** with the slug
-   `garden`. Select `lin/garden` and add the existing teammate `ada`.
-2. **Ada** signs in to Project home in her own browser profile. Open Lin’s
-   `garden` project and follow its chat and repository links. Sign in to
-   Mattermost as `ada` and Gitea as `ws-ada`; Gitea prompts for a new password
-   on the first sign-in. Ada can participate in the channel and read the
-   repository. Lin manages membership.
-3. **Lin** waits for the project agent to be ready, then asks it in the project
-   channel to create `garden.mjs`, exporting a function that maps the names of
-   three vegetables to planting months, plus a `garden.test.mjs` test using
-   Node’s built-in test runner. Ask it to save both files in the project.
-4. **Ada** opens the commit in Gitea, inspects the diff, then clones the
-   repository using the HTTP URL visible to her browser (on kind, use the
-   localhost URL below). Enter the new Gitea password at the prompt. With
-   Node.js installed, run the check in the checkout.
+1. **Lin** opens Project home and signs in with the Mattermost username and
+   password the operator issued. Project home uses Mattermost for end-user
+   authentication. It needs no Firebase sign-in or Fleet credentials.
+2. Under **Create a project**, enter **Garden Planner** for its name and
+   `garden` for its slug. Select the project and use **Refresh projects** if
+   it is still being set up. Once ready, enter `ada` under **Add a teammate**
+   and select **Add teammate**. The page confirms **Teammate added to Garden
+   Planner.**
+3. **Ada** signs in with her own Mattermost account and selects **Refresh
+   projects** if she was already signed in. **Garden Planner** now appears
+   with the **Member** role. Select **Open chat** to participate and **Open
+   repository** to read the code. Sign in as `ada` in Mattermost and as
+   `ws-ada` in Gitea. Gitea asks her to set a new password at first sign-in.
+   Lin retains control of project membership.
+
+[![Ada sees the Member role and links to chat and the repository in Lin’s Garden Planner project](images/project-home-teammate.png)](images/project-home-teammate.png)
+
+The first shared setup is complete when Lin sees the add confirmation and Ada
+can open both links in her own browser session. If Project home returns 404,
+have the operator check that the API image includes Project home and that
+`PROJECT_HOME_ENABLED` is set to `true`.
+
+## Review the first commit
+
+1. **Lin** waits for Project home to indicate that the agent can be messaged.
+   In the project’s chat, ask the agent to create `garden.mjs`, exporting a
+   function that maps three vegetables to planting months, and
+   `garden.test.mjs` using Node’s built-in test runner. Ask it to commit both
+   files and post the commit ID in the channel.
+2. **Ada** opens that commit in Gitea and reviews the diff. Clone the repository
+   and check out the reviewed revision. On kind, use the URL below. Replace
+   `COMMIT_ID` with the commit ID from chat, and enter the new Gitea password
+   when Git prompts. Use Node.js 24 for the test.
 
    ```bash
    git clone http://ws-ada@localhost:3000/lin/garden.git
    cd garden
-   git log -1 --oneline
+   git switch --detach COMMIT_ID
    node --test garden.test.mjs
    git rev-parse HEAD
    ```
 
-5. **Ada** posts the reviewed commit ID and test result in the project channel.
-   If a check fails, ask for a fix there, pull the next commit, and repeat
-   the review. On a shared gateway the check runs in Ada’s own checkout.
-   An isolated gateway gives Lin’s agent shell access to run checks itself.
+3. **Ada** posts the tested commit ID and test result in the project channel.
+   If a test fails, ask the agent for a fix and check out the new commit. On a
+   shared gateway, Ada runs the check in her own checkout. An isolated gateway
+   gives Lin’s agent shell access to run it too.
 
 ## Verify the same work after a move
 
-On amd64 kind or a supported cloud cluster, use the pod sizing profile from
-[An isolated gateway](kind.md#an-isolated-gateway). Apple Silicon kind can run
-the shared project exercise; the isolated image needs an amd64 node.
+After the first review, the operator can verify that project access stays the
+same across a gateway move. On amd64 kind or a supported cloud cluster, first
+register the `pod-s` sizing profile as shown in
+[An isolated gateway](kind.md#an-isolated-gateway). On Apple Silicon kind, stop
+after the shared project exercise. The isolated image needs an amd64 node.
 
 ```bash
 octogee-fleet --env="$FLEET_ENV" user migrate lin --to-isolated=pod-s --apply
-octogee-fleet --env="$FLEET_ENV" ops inspect <operation-id>
+octogee-fleet --env="$FLEET_ENV" ops inspect OPERATION_ID
 ```
 
-Wait for the operation to succeed. **Ada** reopens the same project, finds her
-review in chat, and opens the same commit in Gitea. **Lin** asks the project
+Replace `OPERATION_ID` with the ID printed by the migration and wait for it to
+succeed. **Ada** reopens the same project, finds her review in chat, and opens
+the same commit in Gitea. **Lin** asks the project
 agent to run the same test and report the result in that channel. If Control UI
 access is enabled, the isolated owner can use `/ui` in Mattermost.
 
@@ -128,6 +156,13 @@ Mattermost, and Gitea on HTTPS origins reachable by team members. Keep
 Configure the external URLs in Mattermost and Gitea to match the public origins.
 
 ```yaml
+mattermost:
+  siteUrl: https://chat.example.org
+gitea:
+  gitea:
+    config:
+      server:
+        ROOT_URL: https://git.example.org/
 octogee-api:
   env:
     PROJECT_HOME_ENABLED: "true"
@@ -136,8 +171,7 @@ octogee-api:
     GITEA_PUBLIC_URL: https://git.example.org
 ```
 
-Open `/project-home/` on the API origin. This opt-in enables the stock
-owner-to-teammate membership action. Products that implement their own
-invitation policy can leave it disabled. Project home uses the user's
-Mattermost identity for platform requests. Fleet operator credentials belong
-with the operator.
+On a custom ingress, send `/project-home/` to the same platform API service
+as `/api/project-home`. Open `/project-home/` on the API origin. Products that
+implement their own invitation policy can leave the stock membership action
+disabled.
