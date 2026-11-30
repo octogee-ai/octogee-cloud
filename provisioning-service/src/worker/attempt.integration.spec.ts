@@ -168,7 +168,7 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-old", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-new", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_B } } });
     await untilSettled(harness);
-    expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_B, holder: "gateway-a/pod-new" }, { publicKey: KEY_A, holder: "gateway-a/pod-old" }]);
+    expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_A, holder: "gateway-a/pod-old" }, { publicKey: KEY_B, holder: "gateway-a/pod-new" }]);
 
     expect((await harness.request("DELETE", "/v1/users/u1/git-keys/gateway-a%2Fpod-old", { token: TOKENS.platformApi, body: { expectedPublicKey: KEY_A } })).status).toBe(202);
     await untilSettled(harness);
@@ -902,6 +902,28 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     expect(seen.length).toBeGreaterThanOrEqual(2);
     expect(seen).not.toContain(true);
     expect((await provisioned("u1")).status.work).toMatchObject({ state: "parked", attempts: 12 });
+  });
+
+  it("gives a key two holders put in one attempt to the holder that put it last, whichever name sorts last, and keeps that on a later reconcile", async () => {
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await untilSettled(harness);
+
+    const first = await putKey("u1", "gateway-a/pod-b", KEY_A);
+    const last = await putKey("u1", "gateway-a/pod-a", KEY_A);
+    await untilSettled(harness);
+
+    const outcome = async () => {
+      expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_A, holder: "gateway-a/pod-a" }]);
+      expect(registered(await readKey("u1", "gateway-a/pod-a"), last.body.putSequence)).toBe(true);
+      const lost = await readKey("u1", "gateway-a/pod-b");
+      expect(condition(lost)).toMatchObject({ status: "False", reason: "GitKeyHeldElsewhere" });
+      expect(lost.status.observedPutSequence).toBe(first.body.putSequence);
+    };
+    await outcome();
+
+    await harness.service.db.pool.query(`UPDATE ${table("provisioning_work")} SET due_at = now() - interval '1 second'`);
+    await untilSettled(harness);
+    await outcome();
   });
 
   it("rewrites a registered row held elsewhere in a parked user's key pass when a later put row adopted its key", async () => {

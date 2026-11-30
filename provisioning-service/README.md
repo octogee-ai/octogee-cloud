@@ -137,8 +137,9 @@ changes. Releasing a row marked for deletion is the one write without a put; a
 reconcile without a put never releases an old key under the row's title either.
 
 When two rows of one user have a pending put of the same key in one attempt,
-the rows are processed in holder name order, so the holder that sorts last ends
-with the key. The other row is written `GitKeyHeldElsewhere` once, with its put
+the rows are processed in the order they were last put, so the holder that put
+last ends with the key, whichever order the puts arrived in. A later reconcile
+without a new put leaves that holder with the key. The other row is written `GitKeyHeldElsewhere` once, with its put
 observed, and is never reported `Registered=True` for that put. A row
 registered earlier whose key a put row of the same attempt adopts is rewritten
 `GitKeyHeldElsewhere` the same way. A put key the git host no longer lists at
@@ -250,10 +251,6 @@ COMMIT;
 - A token issued by the chat host but not stored, because the attempt lost its
   lease or the write failed, stays valid on the chat host; nothing revokes it.
 - A stored token is not checked against the chat host again on resync.
-- When two holders of one user put the same key and one attempt processes both
-  puts, the holder whose name sorts last ends with the key, not the one that
-  put last. The other holder's row reports `GitKeyHeldElsewhere`, and its
-  gateway must put again to take the key.
 - A row that reports `GitKeyHeldElsewhere` keeps that reason when the key later
   disappears from wherever it was held, because the user's key list does not
   show another account's keys or unmanaged titles. Such a row is not counted by

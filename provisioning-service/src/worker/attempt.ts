@@ -732,7 +732,7 @@ export async function runAttempt(deps: AttemptDependencies, claim: Claim): Promi
     `SELECT generation, spec, outputs, conditions FROM ${t("provisionings")} WHERE uid = $1`, [claim.uid]);
   if (!loaded.rows[0]) return { state: "gone" };
   const keys = await deps.db.pool.query<SnapshotKey>(
-    `SELECT *, (retry_after IS NOT NULL AND retry_after > now()) AS backing_off FROM ${t("git_keys")} WHERE uid = $1 ORDER BY holder`, [claim.uid]);
+    `SELECT *, (retry_after IS NOT NULL AND retry_after > now()) AS backing_off FROM ${t("git_keys")} WHERE uid = $1 ORDER BY last_put_at, holder`, [claim.uid]);
   const attempt = new Attempt(deps, claim, { ...loaded.rows[0], keys: keys.rows });
   return claim.keysOnly ? attempt.runParkedKeys() : attempt.run();
 }
