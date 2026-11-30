@@ -33,7 +33,6 @@ import projectsRepoSourceRoutes from "./projects/repo-source.js";
 import githubPullRequestRoutes from "./projects/github-pull-request.js";
 import projectsSettingsRoutes from "./projects/settings.js";
 
-import internalWorkspaceCommitRoutes from "@octogee/core/http-candidates/workspace-commit-router";
 
 import type { ProductModelAccessReader } from "../lib/product-model-access.js";
 import { requireAuth } from "@octogee/core/http/auth";
@@ -99,10 +98,6 @@ const PUBLIC_API_ROUTES: readonly (readonly [string, RouteHandler])[] = [
   ["/api/project-home", projectHomeRoutes],
 ];
 
-const INTERNAL_ROUTES: readonly (readonly [string, RouteHandler])[] = [
-  ["/internal/workspace", internalWorkspaceCommitRoutes],
-];
-
 export function mountClusterRoutes(app: Express, opts: MountClusterRoutesOpts = {}): void {
   if (opts.mmRestProxyHandler) {
     app.all("/api/v4/*splat", opts.mmRestProxyHandler);
@@ -125,7 +120,6 @@ export function mountClusterRoutes(app: Express, opts: MountClusterRoutesOpts = 
     return [path, route] as const;
   }));
   mountRouteTable(app, opts.productRoutes ?? []);
-  mountRouteTable(app, INTERNAL_ROUTES);
 }
 
 function mountGroup(app: Express, path: string, routes: readonly RouteHandler[]): void {
