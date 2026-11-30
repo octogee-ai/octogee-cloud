@@ -4,11 +4,12 @@ import { GLM_OPERATIONS_COLLECTION } from "@octogee/shared/types/glm";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 
 import { MigrationRpcError, MigrationTransportError, type MigrationClient } from "./fleet-migration-client.js";
-import { setWorkspaceMigrationPhase } from "./fleet-state.js";
+import { markAssignmentState, setWorkspaceMigrationPhase } from "./fleet-state.js";
 import { PlacementPreconditionFailed } from "./placement-refusal.js";
 import {
   StrandedSourceGatewayCallFailed,
   StrandedSourceResumeFailed,
+  SCHEDULE_RESTORE_RETRY_LEASE_MS,
   readScheduleRecovery,
   readScheduleRestoreRetry,
   readStrandedSource,
@@ -1070,26 +1071,33 @@ describe("the schedule restore of a failed move whose source serves again", () =
     return records;
   }
 
-  function retrier(records: Records, restore: () => Promise<unknown> = async () => ({ created: 1, existing: 0, failed: [] })) {
+  const AUDIT = "audit-retry-1";
+  const RETRY_NOW = 6_000;
+
+  function retrier(records: Records, restore: () => Promise<unknown> = async () => ({ created: 1, existing: 0, failed: [] }), now = RETRY_NOW) {
     const schedules = vi.fn(restore);
     const clientFor = vi.fn(async () => ({ schedules }) as unknown as MigrationClient);
     const log = vi.fn();
     const store = createDocumentFixtureStore(records, { serializeTransactions: true });
     const calls = strandedSourceGatewayCalls({ store, clientFor, migrationIdFor: (operationId) => `mig-${operationId}`, log, now: () => 6_000 });
-    const deps = { store, restoreSourceSchedules: vi.fn(calls.restoreSourceSchedules), log };
+    const deps = { store, restoreSourceSchedules: vi.fn(calls.restoreSourceSchedules), log, now: () => now };
     return {
       store, schedules, clientFor, deps, log,
       read: () => readScheduleRecovery(store, UID),
-      retry: async () => retryScheduleRestore(deps, await readScheduleRestoreRetry(store, UID)),
+      retry: async () => retryScheduleRestore(deps, await readScheduleRestoreRetry(store, UID, now), AUDIT),
     };
   }
+
+  const retryFence = (fields: Row = {}): Row => ({
+    kind: "schedule-restore-retry", auditId: AUDIT, uid: UID, gatewayId: SOURCE, failedMoveId: OP, takenAt: RETRY_NOW, ...fields,
+  });
 
   it("is reported unresolved after an incomplete restore, with the failures its last attempt recorded", async () => {
     const r = retrier(await servingAfterRestore(INCOMPLETE));
 
     await expect(r.read()).resolves.toEqual({
       uid: UID, slug: SLUG, gatewayId: SOURCE, epoch: 3, failedMoveId: OP, migrationId: `mig-${OP}`, attemptStartedAt: 1_000,
-      transfer: "unresolved", schedules: 1, restoreAttemptedAt: 4_000, restoreFailures: [FAILURE],
+      transfer: "unresolved", schedules: 1, restoreAttemptedAt: 4_000, restoreFailures: [FAILURE], retryFence: null,
     });
     expect(r.clientFor).not.toHaveBeenCalled();
   });
@@ -1188,12 +1196,118 @@ describe("the schedule restore of a failed move whose source serves again", () =
   it("refuses a retry for a serving source that changed since the caller read it, without calling the gateway", async () => {
     const records = await servingAfterRestore(INCOMPLETE);
     const r = retrier(records);
-    const expected = await readScheduleRestoreRetry(r.store, UID);
+    const expected = await readScheduleRestoreRetry(r.store, UID, RETRY_NOW);
     patch(records, ASSIGNMENT, { epoch: 4 });
 
-    const refused = await refusal(retryScheduleRestore(r.deps, expected));
+    const refused = await refusal(retryScheduleRestore(r.deps, expected, AUDIT));
 
     expect(refused.reasonCode).toBe("fleet-state-changed");
     expect(r.clientFor).not.toHaveBeenCalled();
+  });
+
+  describe("its fence", () => {
+    const NEXT = "op-move-2";
+    const startNextMove = (records: Records) => {
+      records.set(`${GLM_OPERATIONS_COLLECTION}/${NEXT}`, move(NEXT, { status: "running", startedAt: 6_000, completedAt: null, steps: [] }));
+      return setWorkspaceMigrationPhase({ store: createDocumentFixtureStore(records), now: () => new Date(6_100) }, {
+        uid: UID, sourceGatewayId: SOURCE, operationId: NEXT, phase: "preparing",
+      });
+    };
+    const quiesceSource = (records: Records) => markAssignmentState({ store: createDocumentFixtureStore(records), now: () => new Date(6_100) }, {
+      gatewayId: SOURCE, uid: UID, state: "quiescing",
+    });
+
+    it("is the user's restore fence, held through the gateway call, so a move that starts meanwhile is refused", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      const during: Row = {};
+      const r = retrier(records, async () => {
+        during.fence = openclaw(records).restoreFence;
+        during.phase = await startNextMove(records).then(() => "taken", (error: Error) => error.message);
+        during.quiesce = await quiesceSource(records).then(() => "taken", (error: Error) => error.message);
+        records.delete(`${GLM_OPERATIONS_COLLECTION}/${NEXT}`);
+        return { created: 1, existing: 0, failed: [] };
+      });
+
+      await expect(r.retry()).resolves.toMatchObject({ schedulesRestored: true });
+
+      expect(during).toEqual({
+        fence: retryFence(), phase: "user restore outcome is unresolved", quiesce: "user restore outcome is unresolved",
+      });
+      expect(openclaw(records).restoreFence).toBeUndefined();
+      expect(openclaw(records).migration).toBeUndefined();
+      expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving", updatedByOperationId: OP });
+    });
+
+    it("is released after a gateway call that fails", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      const r = retrier(records, async () => { throw new MigrationRpcError("/schedules/shared-a failed: 503 scheduler down", { status: 503 }); });
+
+      await expect(r.retry()).resolves.toMatchObject({ schedulesRestored: false });
+
+      expect(openclaw(records).restoreFence).toBeUndefined();
+      await expect(startNextMove(records)).resolves.toBeUndefined();
+    });
+
+    it("is released when the restore throws", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      const r = retrier(records);
+      r.deps.restoreSourceSchedules.mockRejectedValueOnce(new Error("schedule transfer store unavailable"));
+
+      await expect(r.retry()).resolves.toMatchObject({ schedulesRestored: false });
+
+      expect(openclaw(records).restoreFence).toBeUndefined();
+    });
+
+    it("is shown by the inspect answer while a retry holds it", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      patchOpenclaw(records, { restoreFence: retryFence() });
+
+      await expect(retrier(records).read()).resolves.toMatchObject({ retryFence: { auditId: AUDIT, takenAt: RETRY_NOW } });
+    });
+
+    it("refuses a retry while another retry holds it within its lease", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      patchOpenclaw(records, { restoreFence: retryFence({ auditId: "audit-other", takenAt: RETRY_NOW - SCHEDULE_RESTORE_RETRY_LEASE_MS + 1 }) });
+      const r = retrier(records);
+
+      const refused = await refusal(r.retry());
+
+      expect(refused).toMatchObject({ reasonCode: "fleet-state-changed" });
+      expect(refused.message).toContain("audit-other");
+      expect(r.clientFor).not.toHaveBeenCalled();
+      expect(openclaw(records).restoreFence).toMatchObject({ auditId: "audit-other" });
+    });
+
+    it("takes over a fence a retry left behind past its lease, then releases it", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      patchOpenclaw(records, { restoreFence: retryFence({ auditId: "audit-crashed", takenAt: RETRY_NOW - SCHEDULE_RESTORE_RETRY_LEASE_MS }) });
+      const r = retrier(records);
+
+      await expect(r.retry()).resolves.toMatchObject({ schedulesRestored: true });
+
+      expect(r.schedules).toHaveBeenCalledTimes(1);
+      expect(openclaw(records).restoreFence).toBeUndefined();
+    });
+
+    it("refuses a retry while a restore fence of another kind is held, however old", async () => {
+      const records = await servingAfterRestore(INCOMPLETE);
+      patchOpenclaw(records, { restoreFence: { operationId: "op-restore-1", phase: "dispatched", dispatchedAt: 1 } });
+      const r = retrier(records);
+
+      expect(await refusal(r.retry())).toMatchObject({ reasonCode: "fleet-state-changed" });
+      expect(r.clientFor).not.toHaveBeenCalled();
+    });
+
+    it("refuses a retry while a move of the user is active or the user is quiescing", async () => {
+      const active = await servingAfterRestore(INCOMPLETE);
+      active.set(`${GLM_OPERATIONS_COLLECTION}/${NEXT}`, move(NEXT, { status: "pending", startedAt: null, completedAt: null, steps: [] }));
+      const quiescing = await servingAfterRestore(INCOMPLETE);
+      await quiesceSource(quiescing);
+
+      expect(await refusal(retrier(active).retry())).toMatchObject({ reasonCode: "migration-in-flight" });
+      expect(await refusal(retrier(quiescing).retry())).toMatchObject({ reasonCode: "fleet-state-changed" });
+      expect(openclaw(active).restoreFence).toBeUndefined();
+      expect(openclaw(quiescing).restoreFence).toBeUndefined();
+    });
   });
 });

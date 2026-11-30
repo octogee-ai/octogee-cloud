@@ -67,6 +67,8 @@ export function addAdminStrandedSourceRoutes(router: Router, deps: AdminStranded
     ...(clock ? { now: () => new Date(clock()) } : {}),
   };
 
+  const retryDeps = { store, restoreSourceSchedules: deps.restoreSourceSchedules, log: deps.log, ...(clock ? { now: clock } : {}) };
+
   router.post("/users/:uid/restore-serving", async (req, res, next) => {
     const uid = req.params.uid as string;
     try {
@@ -114,7 +116,7 @@ export function addAdminStrandedSourceRoutes(router: Router, deps: AdminStranded
     const uid = req.params.uid as string;
     try {
       if (await respondedUserMissing(store, req, res)) return;
-      const recovery = await readScheduleRestoreRetry(store, uid);
+      const recovery = await readScheduleRestoreRetry(store, uid, clock ? clock() : Date.now());
       const { gatewayId, failedMoveId, transfer, restoreAttemptedAt } = recovery;
       const retried = await journal({
         req,
@@ -124,7 +126,7 @@ export function addAdminStrandedSourceRoutes(router: Router, deps: AdminStranded
         preActionStatus: { gatewayId, failedMoveId, transfer, restoreAttemptedAt },
         mutation: { kind: "retry-schedule-restore", uid, gatewayId, failedMoveId },
         action: async (claim) => ({
-          ...await refusedAsMutation(() => retryScheduleRestore({ store, restoreSourceSchedules: deps.restoreSourceSchedules, log: deps.log }, recovery)),
+          ...await refusedAsMutation(() => retryScheduleRestore(retryDeps, recovery, claim.auditId)),
           operationId: claim.auditId,
         }),
         classifyResult: scheduleRestoreRetryOutcome,

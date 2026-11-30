@@ -367,9 +367,24 @@ describe("the schedule restore of a failed move whose source serves again", () =
 
     expect(res.body).toEqual({
       uid: UID, slug: SLUG, gatewayId: SOURCE, epoch: 3, failedMoveId: OP, migrationId: `mig-${OP}`, attemptStartedAt: 1_000,
-      transfer: "unresolved", schedules: 1, restoreAttemptedAt: 4_000, restoreFailures: [FAILURE],
+      transfer: "unresolved", schedules: 1, restoreAttemptedAt: 4_000, restoreFailures: [FAILURE], retryFence: null,
     });
     expect(h.restoreSourceSchedules).not.toHaveBeenCalled();
+  });
+
+  it("holds the user's restore fence, named by the retry's audit, through the gateway call and releases it after", async () => {
+    const { records, h, gateway } = await servingAfterRestore(true);
+    gateway.restores = true;
+    const fences: unknown[] = [];
+    h.restoreSourceSchedules.mockImplementationOnce(async () => {
+      fences.push((records.get(USER)!.provisioning as { openclaw: Row }).openclaw.restoreFence);
+      return true;
+    });
+
+    const res = await request(h.app).post(RETRY).expect(200);
+
+    expect(fences).toEqual([{ kind: "schedule-restore-retry", auditId: res.body.operationId, uid: UID, gatewayId: SOURCE, failedMoveId: OP, takenAt: 5_000 }]);
+    expect((records.get(USER)!.provisioning as { openclaw: Row }).openclaw.restoreFence).toBeUndefined();
   });
 
   it("retries an incomplete restore on the serving source and journals it", async () => {

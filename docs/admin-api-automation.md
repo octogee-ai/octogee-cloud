@@ -1235,16 +1235,19 @@ The transfer is the one stored under the user with the migration id
 belongs to an earlier attempt and counts as none.
 
 `GET` answers
-`{uid, slug, gatewayId, epoch, failedMoveId, migrationId, attemptStartedAt, transfer, schedules, restoreAttemptedAt, restoreFailures}`.
+`{uid, slug, gatewayId, epoch, failedMoveId, migrationId, attemptStartedAt, transfer, schedules, restoreAttemptedAt, restoreFailures, retryFence}`.
 `transfer` is `"none"` (the latest attempt stored no transfer), `"unresolved"`
 (stored and not restored) or `"restored"`. `schedules` counts the stored
 schedules, and `restoreAttemptedAt` and `restoreFailures` come from the last
-restore attempt. It changes nothing and journals nothing.
+restore attempt. `retryFence` is `{auditId, takenAt}` while a retry holds the
+user's restore fence, and `null` otherwise. It changes nothing and journals
+nothing.
 
 `POST .../retry` takes no body. On top of the checks above it requires the
 source gateway's desired status to be `running` or `draining`, an active
-account, no restore, source transfer or migration fence on the user, and no
-other `pending` or `running` operation for the user or the source gateway. A
+account, no source transfer or migration fence on the user, no restore fence
+other than a retry's past its lease, and no other `pending` or `running`
+operation for the user or the source gateway. A
 transfer of `"none"` is refused with `schedule-transfer-missing`. A refusal
 found before the journal entry is not journaled.
 
@@ -1252,10 +1255,25 @@ It journals the retry as an audit with the mutation `retry-schedule-restore`,
 then checks again and refuses with `fleet-state-changed` if the assignment's
 gateway, epoch, slug or failed move changed since the first read. A transfer
 already `"restored"` answers without calling the gateway, so a repeat is safe.
-Otherwise it asks the source gateway to restore the transfer's schedules under
-the move's migration id, with a 60 second timeout. The gateway keeps a
-schedule that already exists, and the transfer records the attempt and its
-failures, and is marked restored when every schedule is back.
+
+Otherwise, in the same transaction as that check, it sets the user's restore
+fence to `{kind: "schedule-restore-retry", auditId, uid, gatewayId,
+failedMoveId, takenAt}`, then asks the source gateway to restore the
+transfer's schedules under the move's migration id, with a 60 second timeout.
+The gateway keeps a schedule that already exists, and the transfer records the
+attempt and its failures, and is marked restored when every schedule is back.
+It then clears the fence, after a success, a failed restore or a thrown error
+alike, and only if the fence is still the one it set. While the fence is held,
+every step that moves the user refuses, as it does during a restore: a move
+cannot set its migration phase or mark the source `quiescing`, so it cannot
+snapshot the source's schedules before the retry has added them. A fence that
+cannot be cleared is logged as an error and fails the audit.
+
+A fence left behind by a retry that stopped, for example when the fleet
+controller restarted mid-call, keeps blocking moves of the user. Inspect
+shows it as `retryFence`. Once it is five minutes old, a new retry takes it
+over, logs a warning, and clears it when it ends; before that the retry is
+refused with `fleet-state-changed`.
 
 The answer is
 `{uid, slug, gatewayId, failedMoveId, operationId, schedulesRestored, alreadyRestored}`.

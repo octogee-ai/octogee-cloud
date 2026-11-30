@@ -708,6 +708,18 @@ export function strandedSourceGatewayCalls(deps: StrandedSourceGatewayDeps): Str
 
 export type ScheduleTransferStatus = "none" | "unresolved" | "restored";
 
+export const SCHEDULE_RESTORE_RETRY_LEASE_MS = 5 * 60_000;
+const RETRY_FENCE_KIND = "schedule-restore-retry";
+
+export interface ScheduleRestoreRetryFence {
+  kind: typeof RETRY_FENCE_KIND;
+  auditId: string;
+  uid: string;
+  gatewayId: string;
+  failedMoveId: string;
+  takenAt: number;
+}
+
 export interface ScheduleRecovery {
   uid: string;
   slug: string;
@@ -720,6 +732,7 @@ export interface ScheduleRecovery {
   schedules: number;
   restoreAttemptedAt: number | null;
   restoreFailures: ScheduleRestoreFailureRecord[];
+  retryFence: Pick<ScheduleRestoreRetryFence, "auditId" | "takenAt"> | null;
 }
 
 export interface ScheduleRestoreRetried {
@@ -735,11 +748,13 @@ export interface ScheduleRestoreRetryDeps {
   store: PlatformStateStore;
   restoreSourceSchedules: RestoreSourceSchedules;
   log: (message: string) => void;
+  now?: () => number;
 }
 
 interface ServingSource {
   recovery: ScheduleRecovery;
   retryRefusal: Refusal | null;
+  restoreFence: Stored<PlatformUserRecord>["fences"]["restoreFence"];
 }
 
 function servingAssignment(uid: string, assignments: readonly Stored<GatewayAssignment>[]): Stored<GatewayAssignment> {
@@ -774,20 +789,35 @@ function servingUserRefusal(user: Stored<PlatformUserRecord>, serving: Stored<Ga
   ]);
 }
 
+function retryFenceOf(restoreFence: unknown): ScheduleRestoreRetryFence | null {
+  const fence = restoreFence as Partial<ScheduleRestoreRetryFence> | undefined;
+  if (fence?.kind !== RETRY_FENCE_KIND || typeof fence.auditId !== "string" || typeof fence.takenAt !== "number") return null;
+  return fence as ScheduleRestoreRetryFence;
+}
+
+function restoreFenceRefusal(user: Stored<PlatformUserRecord>, now: number): Refusal | null {
+  const { restoreFence } = user.fences;
+  if (restoreFence === undefined) return null;
+  const retry = retryFenceOf(restoreFence);
+  if (retry === null) return [STATE_CHANGED, `user ${user.uid} restore outcome is unresolved`];
+  if (now - retry.takenAt >= SCHEDULE_RESTORE_RETRY_LEASE_MS) return null;
+  return [STATE_CHANGED, `schedule restore retry ${retry.auditId} has held user ${user.uid} since ${retry.takenAt}`];
+}
+
 function retryRefusal(
   user: Stored<PlatformUserRecord>,
   serving: Stored<GatewayAssignment>,
   root: Stored<GatewayRoot> | null,
   active: readonly Stored<OperationRecord>[],
+  now: number,
 ): Refusal | null {
   const { uid } = user;
   return gatewayRefusal(root, serving, "its schedules cannot be restored") ?? firstRefusal([
     [!accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle ?? undefined }), ACCOUNT_NOT_ACTIVE,
       `user ${uid} account is ${user.accountLifecycle?.status ?? "not active"}; it is not served`],
-    [user.fences.restoreFence !== undefined, STATE_CHANGED, `user ${uid} restore outcome is unresolved`],
     [user.fences.sourceTransferFence !== undefined, STATE_CHANGED, `user ${uid} source transfer outcome is unresolved`],
     [user.fences.migration !== undefined, STATE_CHANGED, `user ${uid} holds a migration fence`],
-  ]) ?? inFlightRefusal(active, serving);
+  ]) ?? restoreFenceRefusal(user, now) ?? inFlightRefusal(active, serving);
 }
 
 function transferStatus(transfer: ScheduleTransferDoc | null, attemptStartedAt: number): ScheduleTransferStatus {
@@ -795,7 +825,7 @@ function transferStatus(transfer: ScheduleTransferDoc | null, attemptStartedAt: 
   return transfer.restoredTo === undefined ? "unresolved" : "restored";
 }
 
-async function inspectServingSource(tx: PlatformStateTransaction, uid: string): Promise<ServingSource> {
+async function inspectServingSource(tx: PlatformStateTransaction, uid: string, now: number): Promise<ServingSource> {
   const [user, assignments] = await Promise.all([tx.users.records.get(uid), tx.gateways.assignments.listForUid(uid)]);
   if (user === null) refuse(["user-missing", `user ${uid} does not exist`]);
   const serving = servingAssignment(uid, assignments);
@@ -812,6 +842,7 @@ async function inspectServingSource(tx: PlatformStateTransaction, uid: string): 
   const attemptStartedAt = latestAttemptStartedAt(operation as Stored<OperationRecord>) as number;
   const status = transferStatus(transfer, attemptStartedAt);
   const current = status === "none" ? null : transfer;
+  const retryFence = retryFenceOf(user.fences.restoreFence);
   return {
     recovery: {
       uid, slug: serving.slug, gatewayId: serving.gatewayId, epoch: serving.epoch, failedMoveId: failedMoveId as string, migrationId, attemptStartedAt,
@@ -819,21 +850,14 @@ async function inspectServingSource(tx: PlatformStateTransaction, uid: string): 
       schedules: current?.records.length ?? 0,
       restoreAttemptedAt: current?.restoreAttemptedAt ?? null,
       restoreFailures: current?.restoreFailures ?? [],
+      retryFence: retryFence === null ? null : { auditId: retryFence.auditId, takenAt: retryFence.takenAt },
     },
-    retryRefusal: retryRefusal(user, serving, root, active),
+    retryRefusal: retryRefusal(user, serving, root, active, now),
+    restoreFence: user.fences.restoreFence,
   };
 }
 
-function readServingSource(store: PlatformStateStore, uid: string): Promise<ServingSource> {
-  return store.transaction({ label: "schedule-restore.read", readOnly: true }, (tx) => inspectServingSource(tx, uid));
-}
-
-export async function readScheduleRecovery(store: PlatformStateStore, uid: string): Promise<ScheduleRecovery> {
-  return (await readServingSource(store, uid)).recovery;
-}
-
-export async function readScheduleRestoreRetry(store: PlatformStateStore, uid: string): Promise<ScheduleRecovery> {
-  const { recovery, retryRefusal: refusal } = await readServingSource(store, uid);
+function retryable({ recovery, retryRefusal: refusal }: ServingSource): ScheduleRecovery {
   if (refusal !== null) refuse(refusal);
   if (recovery.transfer === "none") {
     refuse([TRANSFER_MISSING,
@@ -842,31 +866,88 @@ export async function readScheduleRestoreRetry(store: PlatformStateStore, uid: s
   return recovery;
 }
 
+export async function readScheduleRecovery(store: PlatformStateStore, uid: string): Promise<ScheduleRecovery> {
+  const read = await store.transaction({ label: "schedule-restore.read", readOnly: true }, (tx) => inspectServingSource(tx, uid, Date.now()));
+  return read.recovery;
+}
+
+export async function readScheduleRestoreRetry(store: PlatformStateStore, uid: string, now: number): Promise<ScheduleRecovery> {
+  return retryable(await store.transaction({ label: "schedule-restore.read", readOnly: true }, (tx) => inspectServingSource(tx, uid, now)));
+}
+
 const SERVING_SOURCE_FIELDS = ["uid", "slug", "gatewayId", "epoch", "failedMoveId", "attemptStartedAt"] as const;
 
-export async function retryScheduleRestore(deps: ScheduleRestoreRetryDeps, expected: ScheduleRecovery): Promise<ScheduleRestoreRetried> {
-  const current = await readScheduleRestoreRetry(deps.store, expected.uid);
-  if (SERVING_SOURCE_FIELDS.some((field) => current[field] !== expected[field])) {
-    refuse([STATE_CHANGED, `the serving assignment of ${expected.uid} is no longer the one on ${expected.gatewayId} left by operation ${expected.failedMoveId}`]);
+async function takeRetryFence(
+  deps: ScheduleRestoreRetryDeps,
+  expected: ScheduleRecovery,
+  auditId: string,
+  now: number,
+): Promise<{ current: ScheduleRecovery; fence: ScheduleRestoreRetryFence | null }> {
+  return deps.store.transaction({ label: "schedule-restore.take-fence" }, async (tx) => {
+    const inspected = await inspectServingSource(tx, expected.uid, now);
+    const current = retryable(inspected);
+    if (SERVING_SOURCE_FIELDS.some((field) => current[field] !== expected[field])) {
+      refuse([STATE_CHANGED, `the serving assignment of ${expected.uid} is no longer the one on ${expected.gatewayId} left by operation ${expected.failedMoveId}`]);
+    }
+    if (current.transfer === "restored") return { current, fence: null };
+    const { uid, gatewayId, failedMoveId } = current;
+    const fence: ScheduleRestoreRetryFence = { kind: RETRY_FENCE_KIND, auditId, uid, gatewayId, failedMoveId, takenAt: now };
+    if (current.retryFence !== null) {
+      deps.log(`[stranded-source] ⚠ schedule restore retry ${auditId} takes over the fence retry ${current.retryFence.auditId} left on uid=${uid} past its lease`);
+    }
+    await tx.users.records.setFence(uid, "restoreFence", { ...fence }, inspected.restoreFence ?? "absent");
+    return { current, fence };
+  });
+}
+
+async function releaseRetryFence(deps: ScheduleRestoreRetryDeps, fence: ScheduleRestoreRetryFence): Promise<void> {
+  try {
+    await deps.store.transaction({ label: "schedule-restore.release-fence" }, async (tx) => {
+      const user = await tx.users.records.get(fence.uid);
+      if (!isDeepStrictEqual(user?.fences.restoreFence, { ...fence })) {
+        throw new Error(`the restore fence of ${fence.uid} is no longer the one schedule restore retry ${fence.auditId} took`);
+      }
+      await tx.users.records.setFence(fence.uid, "restoreFence", CLEAR, { ...fence });
+    });
+  } catch (error) {
+    deps.log(`[stranded-source] ❌ schedule restore retry ${fence.auditId} did not release the restore fence of uid=${fence.uid}: ${errorText(error)}`);
+    throw error;
   }
+}
+
+async function restoreUnderFence(deps: ScheduleRestoreRetryDeps, current: ScheduleRecovery): Promise<ScheduleTransferRestored> {
   const { uid, slug, gatewayId, failedMoveId, attemptStartedAt } = current;
-  const answer = { uid, slug, gatewayId, failedMoveId };
-  if (current.transfer === "restored") return { ...answer, schedulesRestored: true, alreadyRestored: true };
   const unrestored = (reason: string): false => {
     deps.log(
       `[stranded-source] ❌ the schedules operation ${failedMoveId} took off ${gatewayId} are still not restored for uid=${uid} slug=${slug}: ${reason}`,
     );
     return false;
   };
+  try {
+    const restored = await deps.restoreSourceSchedules({ uid, operationId: failedMoveId, gatewayId, slug, attemptStartedAt });
+    if (restored === false) return unrestored("the gateway did not restore every schedule");
+    deps.log(`[stranded-source] retried the schedule restore of operation ${failedMoveId} for uid=${uid} slug=${slug} on ${gatewayId}: ${restored}`);
+    return restored;
+  } catch (error) {
+    return unrestored(errorText(error));
+  }
+}
+
+export async function retryScheduleRestore(
+  deps: ScheduleRestoreRetryDeps,
+  expected: ScheduleRecovery,
+  auditId: string,
+): Promise<ScheduleRestoreRetried> {
+  const now = deps.now ? deps.now() : Date.now();
+  const { current, fence } = await takeRetryFence(deps, expected, auditId, now);
+  const { uid, slug, gatewayId, failedMoveId } = current;
+  const answer = { uid, slug, gatewayId, failedMoveId };
+  if (fence === null) return { ...answer, schedulesRestored: true, alreadyRestored: true };
   let schedulesRestored: ScheduleTransferRestored;
   try {
-    schedulesRestored = await deps.restoreSourceSchedules({ uid, operationId: failedMoveId, gatewayId, slug, attemptStartedAt });
-    if (schedulesRestored === false) unrestored("the gateway did not restore every schedule");
-  } catch (error) {
-    schedulesRestored = unrestored(errorText(error));
-  }
-  if (schedulesRestored !== false) {
-    deps.log(`[stranded-source] retried the schedule restore of operation ${failedMoveId} for uid=${uid} slug=${slug} on ${gatewayId}: ${schedulesRestored}`);
+    schedulesRestored = await restoreUnderFence(deps, current);
+  } finally {
+    await releaseRetryFence(deps, fence);
   }
   return { ...answer, schedulesRestored, alreadyRestored: false };
 }
