@@ -154,8 +154,8 @@ rows; the service's warning and error log lines name each row's uid and holder.
 
 A refused or mismatched key backs off per row: 1 minute, doubling to at most 6
 hours (the exponent stops at 20 refusals), shown as `status.nextAttemptAt`. The user's work is scheduled for that
-time, and the key is read again then. A put resets the backoff and is tried at
-once. A put row whose old key could not be released waits for its backoff
+time, and the key is read again then. A put or a release request resets the
+backoff and is tried at once. A put row whose old key could not be released waits for its backoff
 before that release is tried again. A refusal or failure written while a later
 put had already cleared the backoff says that the later put is processed next
 instead of naming a next attempt time.
