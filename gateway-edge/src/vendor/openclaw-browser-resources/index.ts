@@ -41,7 +41,7 @@ var Fe = yn((Ue, J) => {
       deprecatedTransitional: new RegExp(`^(?:::)(${n}\\.${n}\\.${n}\\.${n}(${g})?)$`, "i"),
       transitional: new RegExp(`^((?:${y})|(?:::)(?:${y})?)${n}\\.${n}\\.${n}\\.${n}(${g})?$`, "i")
     };
-    function T(t, r) {
+    function k(t, r) {
       if (t.indexOf("::") !== t.lastIndexOf("::"))
         return null;
       let s = 0, o = -1, d = (t.match(m.zoneIndex) || [])[0], i, c;
@@ -52,10 +52,10 @@ var Fe = yn((Ue, J) => {
       for (c = r - s, i = ":"; c--; )
         i += "0:";
       return t = t.replace("::", i), t[0] === ":" && (t = t.slice(1)), t[t.length - 1] === ":" && (t = t.slice(0, -1)), r = (function() {
-        let b = t.split(":"), I = [];
-        for (let C = 0; C < b.length; C++)
-          I.push(b[C].length > 4 ? NaN : parseInt(b[C], 16));
-        return I;
+        let b = t.split(":"), C = [];
+        for (let S = 0; S < b.length; S++)
+          C.push(b[S].length > 4 ? NaN : parseInt(b[S], 16));
+        return C;
       })(), {
         parts: r,
         zoneId: d
@@ -82,7 +82,7 @@ var Fe = yn((Ue, J) => {
       }
       return parseInt(t, 10);
     }
-    function k(t, r) {
+    function I(t, r) {
       for (; t.length < r; )
         t = `0${t}`;
       return t;
@@ -377,7 +377,7 @@ var Fe = yn((Ue, J) => {
         let r = (function() {
           let o = [];
           for (let d = 0; d < this.parts.length; d++)
-            o.push(k(this.parts[d].toString(16), 4));
+            o.push(I(this.parts[d].toString(16), 4));
           return o;
         }).call(this).join(":"), s = "";
         return this.zoneId && (s = `%${this.zoneId}`), r + s;
@@ -397,10 +397,10 @@ var Fe = yn((Ue, J) => {
       }, t.prototype.toRFC5952String = function() {
         let r = /((^|:)(0(:|$)){2,})/g, s = "";
         this.zoneId && (s = `%${this.zoneId}`);
-        let o = this.toNormalizedString(), d = o.slice(0, o.length - s.length), i = 0, c = -1, b = -1, I;
-        for (; I = r.exec(d); ) {
-          let C = (I[0].match(/0/g) || []).length;
-          C > b && (b = C, i = I.index, c = I[0].length);
+        let o = this.toNormalizedString(), d = o.slice(0, o.length - s.length), i = 0, c = -1, b = -1, C;
+        for (; C = r.exec(d); ) {
+          let S = (C[0].match(/0/g) || []).length;
+          S > b && (b = S, i = C.index, c = C[0].length);
         }
         return c < 0 ? d + s : `${d.substring(0, i)}::${d.substring(i + c)}${s}`;
       }, t.prototype.toString = function() {
@@ -462,8 +462,8 @@ var Fe = yn((Ue, J) => {
       if (o = t.match(m.deprecatedTransitional))
         return this.parser(`::ffff:${o[1]}`);
       if (m.native.test(t))
-        return T(t, 8);
-      if ((o = t.match(m.transitional)) && (c = o[6] || "", r = o[1], o[1].endsWith("::") || (r = r.slice(0, -1)), r = T(r + c, 6), r && r.parts)) {
+        return k(t, 8);
+      if ((o = t.match(m.transitional)) && (c = o[6] || "", r = o[1], o[1].endsWith("::") || (r = r.slice(0, -1)), r = k(r + c, 6), r && r.parts)) {
         for (i = [
           parseInt(o[2]),
           parseInt(o[3]),
@@ -571,7 +571,7 @@ function x(e) {
   let n = e.trim();
   return n || null;
 }
-function S(e) {
+function T(e) {
   return x(e) ?? void 0;
 }
 function f(e) {
@@ -582,7 +582,7 @@ function f(e) {
 function U(e) {
   return typeof e == "number" && Number.isFinite(e) ? e : void 0;
 }
-var xn = 2147e6, vt = Math.floor(xn / 1e3);
+var xn = 2147e6, Ot = Math.floor(xn / 1e3);
 
 // openclaw/packages/gateway-client/src/session-projection-message-identity.ts
 function ge(e) {
@@ -600,7 +600,7 @@ function ne(e, n) {
   let a = w(e), l = x(a?.role)?.toLowerCase();
   if (!a || !l)
     return null;
-  let p = w(a.__openclaw), g = x(p?.importedFrom), y = x(p?.cliSessionId), m = x(p?.externalId), T = w(p?.transcriptPosition), R = x(T?.source), k = !(R !== null && R.length <= 128 && typeof T?.rawSeq == "number" && Number.isSafeInteger(T.rawSeq) && T.rawSeq >= 0) && !!(g || y || m), u = x(p?.idempotencyKey) ?? x(a.idempotencyKey) ?? x(n?.idempotencyKey) ?? x(n?.clientRunId), t = G(u), r = G(n?.runId), s = G(p?.runId), o = G(
+  let p = w(a.__openclaw), g = x(p?.importedFrom), y = x(p?.cliSessionId), m = x(p?.externalId), k = w(p?.transcriptPosition), R = x(k?.source), I = !(R !== null && R.length <= 128 && typeof k?.rawSeq == "number" && Number.isSafeInteger(k.rawSeq) && k.rawSeq >= 0) && !!(g || y || m), u = x(p?.idempotencyKey) ?? x(a.idempotencyKey) ?? x(n?.idempotencyKey) ?? x(n?.clientRunId), t = G(u), r = G(n?.runId), s = G(p?.runId), o = G(
     w(a.openclawStreamFallback)?.runId
   ), d = x(p?.mirrorOrigin) !== null, i = l === "assistant" && x(a.api)?.toLowerCase() === "cli", c = i && t?.startsWith("cli-assistant:") ? x(t.slice(14)) : t, b = l === "assistant" ? s ?? r ?? o ?? (i || !d ? c : null) : s ?? c ?? r;
   return {
@@ -610,9 +610,9 @@ function ne(e, n) {
     idempotencyKey: u,
     sendId: l === "user" ? t ?? b : null,
     runId: b,
-    isImported: k,
+    isImported: I,
     // Imported IDs belong to their provider and CLI session, never the native ID namespace.
-    externalSource: k && g && y && m ? JSON.stringify([g, y, m]) : null
+    externalSource: I && g && y && m ? JSON.stringify([g, y, m]) : null
   };
 }
 
@@ -668,14 +668,14 @@ function Ce(e) {
   let l = h(n.presentation), p = h(n.view), g = h(n.source), y = Sn(h(n.mcpApp)), m = y?.viewId, R = f(l?.target) ?? f(n?.target) ?? "assistant_message";
   if (R !== "assistant_message" && R !== "node_panel")
     return;
-  let M = f(l?.title) ?? f(p?.title), k = Tn(
+  let M = f(l?.title) ?? f(p?.title), I = Tn(
     U(l?.preferred_height) ?? U(l?.preferredHeight) ?? U(p?.preferred_height) ?? U(p?.preferredHeight)
   ), u = f(l?.class_name) ?? f(l?.className), t = f(l?.style), r = f(l?.sandbox), s = f(p?.url) ?? f(p?.entryUrl), o = f(p?.id) ?? f(p?.docId), d = f(p?.boardWidgetName), i = xe(d) ? d : void 0, c = {
     kind: "canvas",
     surface: R,
     render: "url",
     ...M ? { title: M } : {},
-    ...k ? { preferredHeight: k } : {},
+    ...I ? { preferredHeight: I } : {},
     ...r === "strict" || r === "scripts" ? { sandbox: r } : {},
     ...y ? { mcpApp: y } : {}
   };
@@ -716,13 +716,13 @@ function re(e) {
   let n = ke(e);
   return n === "toolcall" || n === "tool_call" || n === "tooluse" || n === "tool_use";
 }
-function V(e) {
+function H(e) {
   let n = ke(e);
   return n === "toolresult" || n === "tool_result";
 }
 function Ie(e) {
   for (let n of kn) {
-    let a = S(e[n]);
+    let a = T(e[n]);
     if (a)
       return a;
   }
@@ -836,8 +836,8 @@ var vn = "Delivery: Final assistant text is not automatically delivered in this 
 var se = "\u27E6openclaw:ctx\u27E7";
 
 // openclaw/src/auto-reply/reply/strip-inbound-meta.ts
-var Oo = `Context: ${se}`;
-var Nn = [se, ...ie], No = new RegExp(Nn.map(B).join("|"), "g");
+var No = `Context: ${se}`;
+var Nn = [se, ...ie], Do = new RegExp(Nn.map(B).join("|"), "g");
 
 // openclaw/packages/llm-core/src/types.ts
 var _e = "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>", ve = "<<<END_OPENCLAW_INTERNAL_CONTEXT>>>", Oe = "OpenClaw runtime context:", Ne = "End OpenClaw runtime context.";
@@ -845,7 +845,7 @@ var _e = "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>", ve = "<<<END_OPENCLAW_INTERNAL
 // openclaw/src/agents/internal-runtime-context.ts
 var Un = _e, Fn = ve;
 var De = "This context is runtime-generated, not user-authored. Keep internal details private.";
-var ri = ["OpenClaw runtime context (internal):", De, ""].join(`
+var oi = ["OpenClaw runtime context (internal):", De, ""].join(`
 `) + `
 `;
 function Y(e) {
@@ -854,32 +854,32 @@ function Y(e) {
     pattern: new RegExp(`(?:^|\\r?\\n)[ \\t]*${B(e)}[ \\t]*(?=\\r?\\n|$)`, "g")
   };
 }
-var oi = Y(Un), ii = Y(Fn), si = Y(Oe), ai = Y(Ne);
-var $n = [
+var ii = Y(Un), si = Y(Fn), ai = Y(Oe), di = Y(Ne);
+var jn = [
   "OpenClaw runtime context for the active user request in this turn. Do not reply to or describe this context. Use it to continue answering the active user request now. Do not wait for another message.",
   "OpenClaw runtime context for the immediately preceding user message.",
   "OpenClaw runtime event."
-], jn = new RegExp(
-  $n.flatMap((e) => {
+], $n = new RegExp(
+  jn.flatMap((e) => {
     let n = e.split(". ");
     return n.map((a, l) => n.slice(l).join(". "));
   }).map((e) => e.split(/\s+/).map(B).join("\\s+")).join("|")
 ), Bn = new RegExp(
   De.split(/\s+/).map(B).join("\\s+")
-), di = new RegExp(
-  `^[ \\t]*(?:${jn.source})\\s+${Bn.source}[ \\t]*(?:\\r?\\n|$)`,
+), li = new RegExp(
+  `^[ \\t]*(?:${$n.source})\\s+${Bn.source}[ \\t]*(?:\\r?\\n|$)`,
   "gm"
 );
 
 // openclaw/packages/net-policy/src/ip.ts
-var $e = wn(Fe(), 1);
-var vi = [$e.default.IPv4.parse("198.18.0.0"), 15];
+var je = wn(Fe(), 1);
+var Oi = [je.default.IPv4.parse("198.18.0.0"), 15];
 
 // openclaw/packages/tool-call-repair/src/grammar.ts
-var Ui = new TextEncoder();
+var Fi = new TextEncoder();
 
 // openclaw/src/shared/clawhub-recommendations.ts
-var je = [
+var $e = [
   "type",
   "id",
   "name",
@@ -888,14 +888,14 @@ var je = [
   "installed",
   "official",
   "kind"
-], Cs = /* @__PURE__ */ new Set([...je, "pluginId"]), Ss = /* @__PURE__ */ new Set([...je, "registry", "skillRef"]);
+], Ss = /* @__PURE__ */ new Set([...$e, "pluginId"]), Ts = /* @__PURE__ */ new Set([...$e, "registry", "skillRef"]);
 
 // openclaw/src/shared/plugin-inline-view.ts
-var Is = 16 * 1024;
+var Rs = 16 * 1024;
 
 // openclaw/ui/src/lib/chat/message-normalizer.ts
 function de(e) {
-  return V(h(e)?.role);
+  return H(h(e)?.role);
 }
 
 // openclaw/ui/src/lib/chat/tool-call-diff.ts
@@ -908,7 +908,7 @@ function Be(e) {
 function F(e, n) {
   return n.map((a) => [a, e]);
 }
-var Ka = new Map([
+var qa = new Map([
   // A launched subagent is a worker, not one more operation of the launcher.
   ...F("subagents", ["sessions_spawn"]),
   ...F("commands", ["exec", "bash", "shell", "run_command", "run_terminal_cmd"]),
@@ -1063,7 +1063,6 @@ var Gn = {
     authAge: "Auth age",
     credential: "Credential",
     audience: "Audience",
-    publicKey: "Public Key",
     probeOk: "Connection check passed",
     probeFailed: "Connection check failed",
     multiSelect: {
@@ -1083,11 +1082,7 @@ var Gn = {
     pickerNoMatches: "No matches",
     save: "Save",
     saving: "Saving\u2026",
-    saveAndPublish: "Save & Publish",
     importing: "Importing\u2026",
-    importFromRelays: "Import from Relays",
-    showAdvanced: "Show Advanced",
-    hideAdvanced: "Hide Advanced",
     unsavedChanges: "You have unsaved changes",
     working: "Working",
     showQr: "Show QR",
@@ -1112,7 +1107,6 @@ var Gn = {
     openInControlUi: "Open links in the built-in browser"
   },
   filePreview: {
-    bundle: {},
     label: "Support files"
   },
   mcpApp: {},
@@ -1391,6 +1385,8 @@ var Gn = {
     default: "Default",
     setDefault: {},
     ...Ge,
+    unavailableTarget: {},
+    openSettings: {},
     selectTitle: {},
     selectSubtitle: {},
     tabs: {},
@@ -1400,13 +1396,9 @@ var Gn = {
       selectedSkills: "{count} selected",
       allSkills: "All skills",
       modelSelection: {},
-      primaryModel: {},
-      primaryModelDefault: {},
       notSet: {},
       inheritDefault: {},
       inheritDefaultModel: {},
-      inheritDefaultThinking: {},
-      fallbacks: {},
       addFallback: {}
     },
     toolCatalog: {},
@@ -1647,7 +1639,6 @@ var Gn = {
     missingAuth: "No account is available for this model. Add one in Models.",
     commandHint: "Try /models or /help.",
     heading: {},
-    intro: {},
     required: {
       title: "No model set up",
       body: "Choose an account or set up a local model to send messages.",
@@ -1670,7 +1661,6 @@ var Gn = {
       retry: {},
       testingButton: {}
     },
-    nativeDiscovery: {},
     nativeModels: {},
     empty: {},
     signIn: {},
@@ -1996,7 +1986,6 @@ var Gn = {
     cacheStatus: {},
     empty: {},
     daily: {},
-    costWindows: {},
     breakdown: {
       output: "Output",
       input: "Input",
@@ -2260,7 +2249,6 @@ Do the update it asks for on this machine, confirm the installed version, and te
       guardian: {},
       automationRecovery: {},
       gatewayRestarted: {},
-      cliHarnessContext: {},
       claudeCliTaskNotification: {}
     },
     skillLearned: {},
@@ -2523,6 +2511,7 @@ var Ke = {
       summary: "Summary",
       toolInput: "Tool input",
       toolOutput: "Tool output",
+      operationPreview: "Preview: {action}",
       rawDetails: "Raw details",
       executionDetails: "Execution details",
       launch: {
@@ -2803,7 +2792,7 @@ var Ke = {
 );
 
 // openclaw/ui/src/lib/protocol-validators.generated/activity.js
-function $(e) {
+function j(e) {
   let n = 0, a = 0, l = 0;
   for (; a < e.length; ) {
     let p = e.charCodeAt(a++) >> 10;
@@ -2828,9 +2817,9 @@ var Ye = [
   /(^id$|^label$)/u
 ], Kn = (e) => qn(e), qn = (e) => typeof e == "object" && e !== null && !Array.isArray(e) && "itemId" in e && "phase" in e && "kind" in e && "title" in e && Object.getOwnPropertyNames(e).every(
   (n, a) => Ye[0].test(n) || Je(e[n])
-) && (e.delegation === void 0 || !("delegation" in e) || Hn(e.delegation)) && rt(e.itemId) && ot(e.phase) && Ve(e.kind) && Ve(e.title) && (e.status === void 0 || !("status" in e) || dt(e.status)) && (e.name === void 0 || !("name" in e) || N(e.name)) && (e.meta === void 0 || !("meta" in e) || N(e.meta)) && (e.commandBearing === void 0 || !("commandBearing" in e) || Q(e.commandBearing)) && (e.toolCallId === void 0 || !("toolCallId" in e) || N(e.toolCallId)) && (e.unpairedCall === void 0 || !("unpairedCall" in e) || Q(e.unpairedCall)) && (e.startedAt === void 0 || !("startedAt" in e) || Xe(e.startedAt)) && (e.endedAt === void 0 || !("endedAt" in e) || Xe(e.endedAt)) && (e.error === void 0 || !("error" in e) || N(e.error)) && (e.summary === void 0 || !("summary" in e) || N(e.summary)) && (e.progressText === void 0 || !("progressText" in e) || N(e.progressText)) && (e.suppressChannelProgress === void 0 || !("suppressChannelProgress" in e) || Q(e.suppressChannelProgress)) && (e.hideFromChannelProgress === void 0 || !("hideFromChannelProgress" in e) || Q(e.hideFromChannelProgress)) && (e.approvalId === void 0 || !("approvalId" in e) || N(e.approvalId)) && (e.approvalSlug === void 0 || !("approvalSlug" in e) || N(e.approvalSlug)), Je = (e) => !1, Hn = (e) => Array.isArray(e) && e.every((n, a) => Vn(n)) && e.length <= 32, Vn = (e) => typeof e == "object" && e !== null && !Array.isArray(e) && "runId" in e && "childSessionKey" in e && "status" in e && Object.getOwnPropertyNames(e).every(
+) && (e.delegation === void 0 || !("delegation" in e) || Vn(e.delegation)) && rt(e.itemId) && ot(e.phase) && He(e.kind) && He(e.title) && (e.status === void 0 || !("status" in e) || dt(e.status)) && (e.name === void 0 || !("name" in e) || N(e.name)) && (e.meta === void 0 || !("meta" in e) || N(e.meta)) && (e.commandBearing === void 0 || !("commandBearing" in e) || Q(e.commandBearing)) && (e.toolCallId === void 0 || !("toolCallId" in e) || N(e.toolCallId)) && (e.unpairedCall === void 0 || !("unpairedCall" in e) || Q(e.unpairedCall)) && (e.startedAt === void 0 || !("startedAt" in e) || Xe(e.startedAt)) && (e.endedAt === void 0 || !("endedAt" in e) || Xe(e.endedAt)) && (e.error === void 0 || !("error" in e) || N(e.error)) && (e.summary === void 0 || !("summary" in e) || N(e.summary)) && (e.progressText === void 0 || !("progressText" in e) || N(e.progressText)) && (e.suppressChannelProgress === void 0 || !("suppressChannelProgress" in e) || Q(e.suppressChannelProgress)) && (e.hideFromChannelProgress === void 0 || !("hideFromChannelProgress" in e) || Q(e.hideFromChannelProgress)) && (e.approvalId === void 0 || !("approvalId" in e) || N(e.approvalId)) && (e.approvalSlug === void 0 || !("approvalSlug" in e) || N(e.approvalSlug)), Je = (e) => !1, Vn = (e) => Array.isArray(e) && e.every((n, a) => Hn(n)) && e.length <= 32, Hn = (e) => typeof e == "object" && e !== null && !Array.isArray(e) && "runId" in e && "childSessionKey" in e && "status" in e && Object.getOwnPropertyNames(e).every(
   (n, a) => Ye[1].test(n) || Je(e[n])
-) && Xn(e.runId) && Yn(e.childSessionKey) && (e.label === void 0 || !("label" in e) || He(e.label)) && (e.groupId === void 0 || !("groupId" in e) || He(e.groupId)) && (e.runtimeMs === void 0 || !("runtimeMs" in e) || Jn(e.runtimeMs)) && Qn(e.status), Xn = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && $(e) >= 1) && (e.length <= 256 || e.length <= 512 && $(e) <= 256), Yn = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && $(e) >= 1) && (e.length <= 1024 || e.length <= 2048 && $(e) <= 1024), He = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && $(e) >= 1) && (e.length <= 512 || e.length <= 1024 && $(e) <= 512), Jn = (e) => Number.isFinite(e) && e >= 0 && e <= 9007199254740991, Qn = (e) => Zn(e) || et(e) || Qe(e) || nt(e) || tt(e), Zn = (e) => typeof e == "string" && e === "accepted", et = (e) => typeof e == "string" && e === "done", Qe = (e) => typeof e == "string" && e === "failed", nt = (e) => typeof e == "string" && e === "killed", tt = (e) => typeof e == "string" && e === "timeout", rt = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && $(e) >= 1), ot = (e) => it(e) || st(e) || at(e), it = (e) => typeof e == "string" && e === "start", st = (e) => typeof e == "string" && e === "update", at = (e) => typeof e == "string" && e === "end", Ve = (e) => typeof e == "string", dt = (e) => lt(e) || ct(e) || Qe(e) || ut(e) || pt(e), lt = (e) => typeof e == "string" && e === "running", ct = (e) => typeof e == "string" && e === "completed", ut = (e) => typeof e == "string" && e === "blocked", pt = (e) => typeof e == "string" && e === "skipped", N = (e) => typeof e == "string", Q = (e) => typeof e == "boolean", Xe = (e) => Number.isFinite(e);
+) && Xn(e.runId) && Yn(e.childSessionKey) && (e.label === void 0 || !("label" in e) || Ve(e.label)) && (e.groupId === void 0 || !("groupId" in e) || Ve(e.groupId)) && (e.runtimeMs === void 0 || !("runtimeMs" in e) || Jn(e.runtimeMs)) && Qn(e.status), Xn = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && j(e) >= 1) && (e.length <= 256 || e.length <= 512 && j(e) <= 256), Yn = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && j(e) >= 1) && (e.length <= 1024 || e.length <= 2048 && j(e) <= 1024), Ve = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && j(e) >= 1) && (e.length <= 512 || e.length <= 1024 && j(e) <= 512), Jn = (e) => Number.isFinite(e) && e >= 0 && e <= 9007199254740991, Qn = (e) => Zn(e) || et(e) || Qe(e) || nt(e) || tt(e), Zn = (e) => typeof e == "string" && e === "accepted", et = (e) => typeof e == "string" && e === "done", Qe = (e) => typeof e == "string" && e === "failed", nt = (e) => typeof e == "string" && e === "killed", tt = (e) => typeof e == "string" && e === "timeout", rt = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && j(e) >= 1), ot = (e) => it(e) || st(e) || at(e), it = (e) => typeof e == "string" && e === "start", st = (e) => typeof e == "string" && e === "update", at = (e) => typeof e == "string" && e === "end", He = (e) => typeof e == "string", dt = (e) => lt(e) || ct(e) || Qe(e) || ut(e) || pt(e), lt = (e) => typeof e == "string" && e === "running", ct = (e) => typeof e == "string" && e === "completed", ut = (e) => typeof e == "string" && e === "blocked", pt = (e) => typeof e == "string" && e === "skipped", N = (e) => typeof e == "string", Q = (e) => typeof e == "boolean", Xe = (e) => Number.isFinite(e);
 var Ze = (e) => Kn(e);
 
 // openclaw/ui/src/lib/chat/prepared-activity.ts
@@ -2846,7 +2835,7 @@ var ft = /* @__PURE__ */ new Set([
   "knowledge_edit_body",
   "knowledge_save_page",
   "knowledge_create_claim"
-]), dd = new Map([
+]), ld = new Map([
   ["skills_read", "reads"],
   ["skills_search", "searches"],
   ["memory_search", "searches"],
@@ -2868,7 +2857,8 @@ function en(e) {
 }
 
 // openclaw/ui/src/lib/chat/tool-cards.ts
-function gt(e) {
+var gt = /* @__PURE__ */ Symbol("projectedStopNames");
+function mt(e) {
   return f(e.messageId) ?? f(w(e.__openclaw)?.id);
 }
 function nn(e) {
@@ -2880,16 +2870,16 @@ function nn(e) {
     ...a.captureTruncated === !0 ? { captureTruncated: !0 } : {}
   } : void 0;
 }
-function mt(e) {
+function ht(e) {
   return Array.isArray(e) ? e.filter((n) => L(n) !== null) : [];
 }
-function ht(e) {
+function yt(e) {
   if (typeof e != "string")
     return e;
   let n = e.trim();
   return n.startsWith("{") || n.startsWith("[") ? te(n) ?? e : e;
 }
-function yt(e) {
+function bt(e) {
   if (typeof e.text == "string")
     return e.text;
   if (typeof e.content == "string")
@@ -2904,7 +2894,7 @@ function yt(e) {
 `);
   }
 }
-function bt(...e) {
+function wt(...e) {
   for (let n of e) {
     let a = L(n), l = a?.exitCode ?? a?.exit_code;
     if (typeof l == "number" && Number.isInteger(l))
@@ -2938,69 +2928,69 @@ function an(e, n) {
   }
   return tn(e) ? "failed" : n === !0 && e.live === !0 && e.completed !== !0 ? "running" : e.completed === !0 || e.live !== !0 && e.outputText !== void 0 ? "succeeded" : "unrecorded";
 }
-function wt(e) {
+function xt(e) {
   let n = Te(e);
   return n?.surface === "assistant_message" ? { ...n, surface: "assistant_message" } : void 0;
 }
-function xt(e, n) {
+function Ct(e, n) {
   let a = Se(e);
-  return a?.surface === "assistant_message" ? { ...a, surface: "assistant_message" } : wt(n);
+  return a?.surface === "assistant_message" ? { ...a, surface: "assistant_message" } : xt(n);
 }
-function Ct(e, n, a) {
-  let l = xt(e, n);
+function St(e, n, a) {
+  let l = Ct(e, n);
   if (l)
     return { preview: l };
   let p = w(w(e)?.browserTab), g = pe(p);
   return a !== "browser" || !p || !g ? {} : { browserTab: g };
 }
 function rn(e, n) {
-  return Ie(e) ?? S(e.callId) ?? S(n.toolCallId) ?? S(n.tool_call_id) ?? S(n.toolUseId) ?? S(n.tool_use_id);
+  return Ie(e) ?? T(e.callId) ?? T(n.toolCallId) ?? T(n.tool_call_id) ?? T(n.toolUseId) ?? T(n.tool_use_id);
 }
 function ce(e, n) {
-  return S(e.name) ?? S(n.toolName) ?? S(n.tool_name) ?? "tool";
+  return T(e.name) ?? T(n.toolName) ?? T(n.tool_name) ?? "tool";
 }
-function St(e) {
+function Tt(e) {
   if (e != null)
     return typeof e == "string" ? e : JSON.stringify(e, null, 2);
 }
-var Tt = 0;
+var kt = 0;
 function on(e) {
-  let n = e, a = w(n.__openclaw), l = a?.catalogSource === !0, p = typeof n.role == "string" ? n.role.toLowerCase() : "", g = de(e) || p === "tool" || p === "function" || typeof n.toolName == "string" || typeof n.tool_name == "string", y = mt(n.content), m = X(n), T = n.__openclawToolStreamLive === !0, R = T ? en(n.__openclawToolStreamLiveOutput) : void 0, M = Be(n.__openclawToolStreamDiffStat), k = [], u = /* @__PURE__ */ new WeakSet(), t = gt(n), r = ne(n)?.runId ?? f(n.runId), s = (i, c, b = !1) => {
-    let I = yt(i), C = i.details ?? n.details, E = w(i.__openclaw), D = X(i) ?? m ?? (l ? !1 : void 0), j = !l && I ? O(I.trim()) : void 0, W = l ? void 0 : w(C)?.bridgeDispatchStarted ?? j?.bridgeDispatchStarted, A = bt(i, C, j, b ? void 0 : n), v = i.subagentCollectionErrors ?? n.subagentCollectionErrors;
+  let n = e, a = w(n.__openclaw), l = a?.catalogSource === !0, p = typeof n.role == "string" ? n.role.toLowerCase() : "", g = de(e) || p === "tool" || p === "function" || typeof n.toolName == "string" || typeof n.tool_name == "string", y = ht(n.content), m = X(n), k = n.__openclawToolStreamLive === !0, R = k ? en(n.__openclawToolStreamLiveOutput) : void 0, M = Be(n.__openclawToolStreamDiffStat), I = [], u = /* @__PURE__ */ new WeakSet(), t = mt(n), r = ne(n)?.runId ?? f(n.runId), s = (i, c, b = !1) => {
+    let C = bt(i), S = i.details ?? n.details, E = w(i.__openclaw), D = X(i) ?? m ?? (l ? !1 : void 0), $ = !l && C ? O(C.trim()) : void 0, W = l ? void 0 : w(S)?.bridgeDispatchStarted ?? $?.bridgeDispatchStarted, A = wt(i, S, $, b ? void 0 : n), v = i.subagentCollectionErrors ?? n.subagentCollectionErrors;
     return {
-      outputText: I,
+      outputText: C,
       ...typeof v == "number" && v > 0 ? { subagentCollectionErrors: v } : {},
       ...l && E?.catalogTruncated === !0 ? { catalogTruncated: !0 } : {},
       resultMessageId: l ? void 0 : !b && E && Object.hasOwn(E, "id") ? f(E.id) : t,
       outputTruncated: (E && Object.hasOwn(E, "truncated") ? E : w(n.__openclaw))?.truncated === !0,
       toolOutput: nn(i) ?? nn(n),
-      ...C !== void 0 ? { details: C } : {},
+      ...S !== void 0 ? { details: S } : {},
       ...D !== void 0 ? { isError: D } : {},
       ...A !== void 0 ? { exitCode: A } : {},
       ...typeof W == "boolean" ? { bridgeDispatchStarted: W } : {},
-      ...l ? {} : Ct(C, I, c)
+      ...l ? {} : St(S, C, c)
     };
   };
   for (let i = 0; i < y.length; i++) {
     let c = y[i] ?? {}, b = re(c.type) || typeof c.name == "string" && (c.arguments != null || c.args != null || c.input != null);
-    if (!b && !V(c.type))
+    if (!b && !H(c.type))
       continue;
-    let I = f(c.runId) ?? r, C = f(c.parentToolCallId), E = rn(c, n), D = ce(c, n), j = {
+    let C = f(c.runId) ?? r, S = f(c.parentToolCallId), E = rn(c, n), D = ce(c, n), $ = {
       id: E ?? `${D}:${i}`,
       ...E ? { callId: E } : {},
-      ...I ? { runId: I } : {},
-      ...C ? { parentToolCallId: C } : {},
+      ...C ? { runId: C } : {},
+      ...S ? { parentToolCallId: S } : {},
       name: D,
       messageId: t
     }, W = c.details ?? n.details;
     if (b) {
-      let _ = ht(c.arguments ?? c.args ?? c.input);
-      k.push({
-        ...j,
+      let _ = yt(c.arguments ?? c.args ?? c.input);
+      I.push({
+        ...$,
         args: _,
-        inputText: St(_),
+        inputText: Tt(_),
         ...W !== void 0 ? { details: W } : {},
-        ...T ? {
+        ...k ? {
           live: !0,
           completed: n.__openclawToolStreamResultReceived === !0 || n.__openclawToolStreamItemEnded === !0
         } : {},
@@ -3009,28 +2999,28 @@ function on(e) {
       });
       continue;
     }
-    let A = k.find((_) => _.id === j.id) ?? k.find(
+    let A = I.find((_) => _.id === $.id) ?? I.find(
       (_) => (
         // Same-name fallback belongs to legacy blocks missing an explicit identity.
         (!E || !_.callId) && _.name === D && _.outputText === void 0 && !u.has(_)
       )
     ), v = g ? ce({}, n) : void 0, un = v && v !== "browser" ? v : A?.name ?? v ?? D, q = s(c, un);
     if (A) {
-      u.add(A), A.callId ??= E, A.runId ??= I, A.parentToolCallId ??= C, T || (A.completed = !0), Object.assign(A, q, {
+      u.add(A), A.callId ??= E, A.runId ??= C, A.parentToolCallId ??= S, k || (A.completed = !0), Object.assign(A, q, {
         preview: q.preview,
         browserTab: q.browserTab
       });
       continue;
     }
-    k.push({
-      ...j,
+    I.push({
+      ...$,
       completed: !0,
       ...q
     });
   }
-  if (g && k.length === 0) {
+  if (g && I.length === 0) {
     let i = typeof n.toolName == "string" && n.toolName || typeof n.tool_name == "string" && n.tool_name || "tool", c = rn({}, n);
-    k.push({
+    I.push({
       id: c ?? `${ce({}, n)}:0`,
       ...c ? { callId: c } : {},
       ...r ? { runId: r } : {},
@@ -3043,12 +3033,13 @@ function on(e) {
   let o = new Map(
     le(e).filter((i) => !i.suppressChannelProgress).map((i) => [i.toolCallId ?? i.itemId, i])
   ), d;
-  for (let [i, c] of k.entries()) {
-    l && a?.catalogTruncated === !0 && (c.catalogTruncated = !0);
-    let b = c.callId ? o.get(c.callId) : void 0;
-    b && (c.activity = b), !(!c.browserTab || c.callId || c.messageId) && (d ??= ++Tt, c.previewRevision = `${d}:${i}`);
+  for (let [i, c] of I.entries()) {
+    let b = c.callId ? n[gt]?.get(c.callId) : void 0;
+    b && (c.recordedStopName = b), l && a?.catalogTruncated === !0 && (c.catalogTruncated = !0);
+    let C = c.callId ? o.get(c.callId) : void 0;
+    C && (c.activity = C), !(!c.browserTab || c.callId || c.messageId) && (d ??= ++kt, c.previewRevision = `${d}:${i}`);
   }
-  return k;
+  return I;
 }
 function dn(e) {
   if (!e || typeof e != "object")
@@ -3061,10 +3052,10 @@ function dn(e) {
 }
 
 // openclaw/ui/src/lib/chat/browser-tab-preview.ts
-function kt(e) {
+function It(e) {
   return e.callId ?? e.messageId ?? e.previewRevision;
 }
-var ln = /* @__PURE__ */ new WeakMap(), It = /* @__PURE__ */ new Map();
+var ln = /* @__PURE__ */ new WeakMap(), Rt = /* @__PURE__ */ new Map();
 function cn(e, n) {
   let a = ln.get(e);
   if (a?.toolMessages === n)
@@ -3074,22 +3065,22 @@ function cn(e, n) {
     for (let y of g)
       if (P(y))
         for (let m of dn(y)) {
-          let T = kt(m);
-          if (m.browserTab && T && an(m, !1) === "succeeded") {
+          let k = It(m);
+          if (m.browserTab && k && an(m, !1) === "succeeded") {
             let R = fe(m.browserTab);
-            l ??= /* @__PURE__ */ new Map(), l.delete(R), l.set(R, { tab: m.browserTab, revision: T });
+            l ??= /* @__PURE__ */ new Map(), l.delete(R), l.set(R, { tab: m.browserTab, revision: k });
           }
         }
-  let p = l ?? It;
+  let p = l ?? Rt;
   return ln.set(e, { toolMessages: n, latest: p }), p;
 }
 
 // gateway-edge/openclaw-browser-resources/entry.ts
-function Nd(e, n) {
+function Dd(e, n) {
   return [...cn(e, []).values()].filter((l) => l.tab.target === "host" && l.tab.profile === n).at(-1) ?? null;
 }
 export {
-  Nd as latestNativeBrowserTab
+  Dd as latestNativeBrowserTab
 };
 /*!
 TypeBox

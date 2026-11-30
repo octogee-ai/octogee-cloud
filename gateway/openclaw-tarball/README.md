@@ -186,10 +186,13 @@ adapter files in `gateway-edge/openclaw-browser-resources/`.
 bundle names a source other than `sourceSha`, or when those files changed
 without a rebuild.
 
-For hosted consumers, regenerate the islands from the same clean OpenClaw
-checkout. Qualify them against the complete pinned Octogee tree so the hosted
-adapter tests resolve their platform imports. Record the verified generation
-and full SHA-256 of the generated archive in the refresh evidence.
+Hosted consumers select their workspace UI source independently of the Gateway
+release. During a daily refresh, compare the candidate's consumed UI source and
+adapter changes against the consumer's recorded snapshot. If that review finds
+a change to shipped component behavior, presentation, or assets, qualify the
+result against the complete consumer tree and open a separate product PR.
+Retain the existing workspace UI and its provenance when the candidate only
+changes the Gateway source, build output metadata, or source notices.
 
 Once `current.json` names the new build, run the state pin-roll ceremony.
 
@@ -223,17 +226,16 @@ When qualifying on Linux Cloud Build, skip a redundant local macOS
 `pnpm build package` (keep focused local tests, generators and typechecks) and
 run PostgreSQL 16 qualification in parallel with the Linux package build so
 routine-catalog qualification and conformance overlap with packaging.
-Regenerate the hosted UI islands directly from the clean overlay source via
-`app/openclaw-islands/build.mjs` without a separate Control UI build.
+A hosted UI update can use `app/openclaw-islands/build.mjs` from its selected
+clean source without a separate Control UI build.
 
 Run focused artifact and base-image tests. Build Shared and Builder from the
-final Octogee PR head using the image plan from `scripts/ci/cloud-build.mjs`
+final `octogee-cloud` PR head using the image plan from `scripts/ci/cloud-build.mjs`
 and the generation-pinned packages. Pass `--base-tag` and `--isolated-base-tag`
 matching `openclawBaseKey` and `isolatedBaseRecipe` so that after Shared and
 Builder qualification passes, Cloud Build publishes the immutable
 content-addressed `octogee-gateway-base` and `octogee-gateway-builder-base`
-images alongside `octogee-gateway` and `octogee-gateway-builder`, allowing
-downstream `Build main` to reuse both multi-GB base images directly. Check each
+images alongside `octogee-gateway` and `octogee-gateway-builder`. Check each
 complete image against its real config writer, the strict isolated Doctor
 comparison, installed plugins and native hooks, and the Memory and Skills
 workers. Record the published image digests in the PR and verify them directly
@@ -242,8 +244,16 @@ in the registry.
 Merge after final-head CI and both image qualifications pass. Verify the
 merge commit on main and track its Checks, Build main and Kind smoke runs
 separately before opening the downstream `octogee` pin PR so downstream checks
-reuse `octogee-cloud` Checks results. Environment selection and rollout are a
-separate operator step.
+reuse `octogee-cloud` Checks results.
+
+In Octogee, advance the `platform` submodule and `ci/gateway-upstream.json` to
+the verified cloud build. Keep the hosted workspace UI snapshot on its own
+source and send meaningful UI changes through a separate product PR. Track
+the product's `Build main` for platform images and Node/npm reuse, and track
+`Build gateway` for the Gateway and Builder release. The Gateway workflow
+consumes the qualified stock images on GHCR and triggers `Build cloud VM`
+after success. Environment selection and rollout are a separate operator
+step.
 
 ## Current Gateway overlay
 
@@ -303,6 +313,89 @@ kubectl -n <namespace> exec <pod> -c gateway -- sh -c \
 Record what the path held, then replace the pod. Remove each diagnostic once
 the selected base names the path, or logs the stack and cause of a reload
 failure, natively.
+
+### November 30 main refresh
+
+The frozen OpenClaw main commit is
+`b5d0afccf1455beec405d46946254e5ca90a6cea`, 787 commits past the previous
+selection. The [exact-tip CI push run](https://github.com/openclaw/openclaw/actions/runs/46436944521)
+was cancelled before any jobs were recorded. The exact-tip push run has no
+results for security-fast, preflight, lint, typechecks, PostgreSQL, UI, or
+platform lanes. The [latest successful scheduled full run](https://github.com/openclaw/openclaw/actions/runs/43129347832)
+was on `cda0b61ac4d23fb0a5fa5530e37f9e74ce3face5` on November 12 UTC and
+passed 151 jobs with 11 skips. The [most recent completed scheduled run at selection](https://github.com/openclaw/openclaw/actions/runs/46419537292)
+failed on `f097c4e57f0354dd4925f16ceb7839c452237241`. Octogee qualified the
+frozen commit independently.
+
+The signed overlay is `6229a974f0f616835e5dbf08c15ffdabb1363efe` on
+`ceckert/openclaw:codex/gateway-refresh-20261130`. The range-diff against
+`153168fd09e..a5df6d26a79` pairs the Mattermost session-title change, both
+failure diagnostics, Doctor planning, retired store custody and reader
+revival, retained cron verification, and roster publication. The original
+generated-output commit is replaced with regenerated Gateway validators,
+config baselines, and worker access inventory from the frozen source.
+The full overlay touches 492 files, up from 489 after the retained code and
+its regression coverage were moved to the new upstream owners.
+
+- Native [agent-list ownership](https://github.com/openclaw/openclaw/commit/a20fd1cbce3)
+  replaces the duplicate dispatch in the prior source layout. Retained
+  PostgreSQL roster restore and detach stay with the agent mutation owner.
+- Native [reset reply threading](https://github.com/openclaw/openclaw/commit/0851e475659)
+  supplies the bare-reset reply guard. The overlay keeps the channel-specific
+  scope and hosted requester and membership contracts. The native anonymous
+  label remains in place until matching room history supplies a name.
+- Native [scheduled reconnect scope](https://github.com/openclaw/openclaw/commit/e9aa48a9232)
+  remains active. The overlay still joins startup and teardown work under its
+  strict stop policy, retains timed-out cleanup ownership, stops a removed
+  account without restarting its siblings, and widens on failed resolution.
+- Native [declaration sharing](https://github.com/openclaw/openclaw/commit/67801b79bb1)
+  removes duplication in the Telegram schema. The
+  [Linux build at the native budget](https://console.cloud.google.com/cloud-build/builds;region=us-central1/7e9a9dc6-2c0f-4452-81b8-f7fbcf6acc30)
+  emitted 5,392,707 declaration bytes and exceeded the native 5,385,536-byte
+  ceiling. The refresh retains the previous 5,330,000-byte ratchet and the
+  native Rolldown output variance. Remove the patch when the native budget
+  admits this overlay's unified declarations.
+- The retained cron read schema, scoped reader, and session-facts fixture were
+  extracted to satisfy the native line cap without changing their behavior.
+  The restore fixture preserves the real module exports.
+- The seven tracked upstream contributions (#167431, #178755, #186891,
+  #186893, #189418, #193636, and #196215) were still open and none is in the
+  frozen tip.
+
+The focused checks covered native agent listing, channel membership and
+visibility, strict account stop and reconnect, reload settlement, retired-store
+custody, cron authority, Mattermost, and Dashboard participant labels. The
+revocation tests require a fresh read scope and preserve the visible data for an
+unaffected session. Disposable PostgreSQL 16.16 with pgvector 0.8.7 passed 24
+OpenClaw conformance tests. The regenerated platform routine catalog retains
+the same definitions and records the new source.
+
+The native and overlay production and channel metadata checks passed.
+The native check graph passed preflight and typechecking on both trees, then
+stopped at full-tree lint with the same 15 errors and 299 warnings. The
+overlay policy stage passed in an independent run.
+
+The [Linux package and installer build](https://console.cloud.google.com/cloud-build/builds;region=us-central1/9f7933a9-e3a7-4f7f-8189-b17c2ed72a10)
+built the clean overlay with Node 24.22.2 and pnpm 12.15.0 using the frozen
+lockfile. The build-info commit matches the overlay. The packages were packed
+sequentially from that build. Root package integrity, the installed Mattermost
+pair, staged and installed npm distribution controls, and the Linux AMD64 full
+plugin installer passed. The installer checked bundled trust, exact payload
+matching, and the three native Codex hook imports.
+
+The [installed retained-state pin-roll](https://console.cloud.google.com/cloud-build/builds;region=us-central1/4329d877-0b58-409e-9c07-0834c625077a)
+passed from the oldest retained source, `e9c9cd30`, on disposable PostgreSQL
+16.16 with pgvector 0.8.7 and the restricted Gateway role.
+
+Publication uses generation-zero creation. The full hashes were verified by
+reading back the exact generations. The
+[GitHub prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-6229a974f0f-20261130)
+contains the same object names and full SHA-256 hashes.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-a815593a.tgz` | `1796053351689951` | `a815593a839b77b4ca503f8d2d0a0b7aef1e1c2f40e248ec18dcb6a4678f4b66` |
+| `openclaw-mattermost-4a5ff4bb.tgz` | `1796053397100740` | `4a5ff4bbbb773dabdfdb3adf378f67804e15251206ef9f3014f9e1f1bc5dfceb` |
 
 ### November 29 main refresh
 
