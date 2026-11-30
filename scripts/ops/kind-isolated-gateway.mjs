@@ -455,8 +455,14 @@ export function isolatedDependencies(base, options) {
   };
 }
 
+export function parseIsolatedGatewayArgs(argv, env = process.env) {
+  const teammate = env.OCTOGEE_KIND_ISOLATED_TEAMMATE;
+  const args = teammate ? [`--teammate=${teammate}`, ...argv] : argv;
+  return parseArgs(args, { allowTeammate: true });
+}
+
 async function main() {
-  const options = parseArgs(process.argv.slice(2), { allowTeammate: true });
+  const options = parseIsolatedGatewayArgs(process.argv.slice(2));
   const base = await kindDependencies(options);
   try {
     const deps = isolatedDependencies(base, options);

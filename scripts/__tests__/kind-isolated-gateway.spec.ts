@@ -5,10 +5,24 @@ import {
   POD_PROFILE,
   identityReady,
   lastIdentityFailure,
+  parseIsolatedGatewayArgs,
   projectSlug,
   redactSecrets,
   run,
 } from "../ops/kind-isolated-gateway.mjs";
+
+describe("the isolated Kind smoke invocation", () => {
+  const argv = ["--state=/tmp/kind-state"];
+
+  it("uses the workflow environment to opt into the teammate scenario", () => {
+    expect(parseIsolatedGatewayArgs(argv, { OCTOGEE_KIND_ISOLATED_TEAMMATE: "ada" }).teammate).toBe("ada");
+  });
+
+  it("keeps the manual invocation optional and honors an explicit teammate", () => {
+    expect(parseIsolatedGatewayArgs(argv, {}).teammate).toBeUndefined();
+    expect(parseIsolatedGatewayArgs([...argv, "--teammate=grace"], { OCTOGEE_KIND_ISOLATED_TEAMMATE: "ada" }).teammate).toBe("grace");
+  });
+});
 
 const MODEL = "platform-openrouter/meta/muse-ember";
 const BOT = "bot-user-id";

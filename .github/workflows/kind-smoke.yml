@@ -184,10 +184,12 @@ jobs:
           fi
           OCTOGEE_KIND_STATE="$RUNNER_TEMP/kind-state" \
             scripts/ops/kind-install.sh up --pull --manifest="$RUNNER_TEMP/build-manifest/image-manifest.json"
-      - name: Move a project owner to an isolated gateway, verify teammate access, then park, resume and retire the gateway
+      - name: Run the isolated gateway lifecycle smoke
+        env:
+          OCTOGEE_KIND_ISOLATED_TEAMMATE: ada
         run: |
           node scripts/ops/kind-isolated-gateway.mjs --state="$RUNNER_TEMP/kind-state/octogee" \
-            --fleet="$RUNNER_TEMP/bin/octogee-fleet" --teammate=ada --model=platform-openrouter/meta/muse-ember
+            --fleet="$RUNNER_TEMP/bin/octogee-fleet" --model=platform-openrouter/meta/muse-ember
       - name: Show cluster status on failure
         if: failure()
         run: |
