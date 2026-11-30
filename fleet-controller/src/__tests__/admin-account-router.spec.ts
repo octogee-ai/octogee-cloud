@@ -76,7 +76,7 @@ function createAccountFixtureStore() {
       ),
   } as PlatformStateStore;
 
-  return { store, accountsByUid };
+  return { store, accountsByUid, documents };
 }
 
 function makeApp(store: PlatformStateStore, now = () => 1_700_000_001_000) {
@@ -180,6 +180,42 @@ describe("PUT /api/admin/users/:uid/account", () => {
       agentName: "Scout",
       entitlements: { toolAccess: true, maxProjects: 25 },
     });
+  });
+
+  it("admits a reserved workspace under its existing user identity exactly once", async () => {
+    const { store, documents } = createAccountFixtureStore();
+    const { app } = makeApp(store);
+    documents.set("workspaces/alice", { id: "alice", ownerUid: "u1" });
+    await store.users.records.create({ uid: "u1", createdAt: 100 });
+    const payload = { admit: true, slug: "alice", persona: { vibe: "curious" } };
+    const put = () => request(app).put("/api/admin/users/u1/account").send(payload);
+
+    expect((await put().expect(200)).body).toMatchObject({ uid: "u1", admitted: true });
+    const record = await store.users.records.get("u1");
+    expect(record).toMatchObject({ admitted: true, slug: "alice", createdAt: 100,
+      persona: { vibe: "curious" }, provisioning: { status: "in_progress" } });
+
+    expect((await put().expect(200)).body.admitted).toBe(true);
+    expect(await store.users.records.get("u1")).toEqual(record);
+  });
+
+  it("requires the same workspace owner and user slug before explicit admission", async () => {
+    const { store, documents } = createAccountFixtureStore();
+    const { app } = makeApp(store);
+    const put = (body: object) => request(app).put("/api/admin/users/u1/account").send(body);
+
+    await put({ admit: true }).expect(400);
+    await put({ admit: "true", slug: "alice" }).expect(400);
+    await put({ admit: true, slug: "alice" }).expect(409);
+    documents.set("workspaces/alice", { id: "alice", ownerUid: "u2" });
+    await put({ admit: true, slug: "alice" }).expect(409);
+    expect(await store.users.records.get("u1")).toBeNull();
+
+    documents.set("workspaces/alice", { id: "alice", ownerUid: "u1" });
+    await store.users.records.admit("u1", { slug: "othername", persona: null,
+      createdAt: 100, provisioningStartedAt: 100 });
+    await put({ admit: true, slug: "alice" }).expect(409);
+    expect((await store.users.records.get("u1"))?.slug).toBe("othername");
   });
 
   it("rejects invalid payloads with 400 and returns 404 on unknown GET", async () => {

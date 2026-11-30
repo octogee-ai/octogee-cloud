@@ -25,6 +25,7 @@ export interface ResolvedAccountMetadata {
 }
 
 export interface UpsertedUserAccount {
+  readonly admitted?: true;
   readonly uid: string;
   readonly slug: string | null;
   readonly email: string | null;
@@ -73,6 +74,8 @@ export function createResolvedUserAccountStore(): ResolvedUserAccountStore {
 }
 
 interface ParsedAccountUpsert {
+  readonly admit?: true;
+  readonly persona?: Readonly<Record<string, unknown>> | null;
   readonly slug?: string;
   readonly email?: string;
   readonly displayName?: string | null;
@@ -194,6 +197,16 @@ function parseAccountUpsertBody(body: unknown): FieldParseResult<ParsedAccountUp
     }
   }
 
+  if (body.admit !== undefined) {
+    if (body.admit !== true || parsed.slug === undefined) {
+      return { ok: false, message: "explicit admission requires admit=true and a slug" };
+    }
+    const persona = parseOptionalNullableRecord(body.persona, "persona");
+    if (!persona.ok) return persona;
+    parsed.admit = true;
+    parsed.persona = persona.value ?? null;
+  }
+
   if (Object.keys(parsed).length === 0) {
     return { ok: false, message: "at least one account field must be provided" };
   }
@@ -250,6 +263,23 @@ function buildUserPatch(existingRecord: PlatformUserRecord, input: ParsedAccount
   };
 }
 
+class AdmissionConflict extends Error {}
+
+async function assertReservedAdmission(
+  tx: PlatformStateTx,
+  uid: string,
+  slug: string,
+  record: PlatformUserRecord | null,
+): Promise<void> {
+  const workspace = await tx.workspaces.records.get(slug);
+  if (workspace?.ownerUid !== uid || (record?.slug != null && record.slug !== slug)) {
+    throw new AdmissionConflict("workspace reservation does not match this user and slug");
+  }
+  if (record && !record.admitted && record.provisioning.status !== undefined) {
+    throw new AdmissionConflict("existing user provisioning state conflicts with admission");
+  }
+}
+
 async function upsertUserRecordInTx(
   tx: PlatformStateTx,
   uid: string,
@@ -257,17 +287,21 @@ async function upsertUserRecordInTx(
   effectiveSlug: string | null,
   input: ParsedAccountUpsert,
 ): Promise<UserRole | undefined> {
-  if (existingRecord === null) {
-    if (effectiveSlug !== null) {
-      await tx.users.records.admit(uid, {
-        slug: effectiveSlug,
-        persona: null,
-        createdAt: SERVER_NOW,
-        provisioningStartedAt: SERVER_NOW,
-      });
-    } else {
-      await tx.users.records.create({ uid, createdAt: SERVER_NOW });
-    }
+  if (input.admit && input.slug !== undefined) {
+    await assertReservedAdmission(tx, uid, input.slug, existingRecord);
+  }
+
+  if (effectiveSlug !== null && (!existingRecord || (input.admit && !existingRecord.admitted))) {
+    await tx.users.records.admit(uid, {
+      slug: effectiveSlug,
+      persona: input.persona ?? null,
+      createdAt: SERVER_NOW,
+      provisioningStartedAt: SERVER_NOW,
+    });
+    return input.role;
+  }
+  if (!existingRecord) {
+    await tx.users.records.create({ uid, createdAt: SERVER_NOW });
     return input.role;
   }
 
@@ -353,6 +387,7 @@ async function upsertAccountInTransaction(
     account: {
       uid,
       slug: effectiveSlug,
+      ...(input.admit ? { admitted: true as const } : {}),
       email: nextMeta.email,
       displayName: nextMeta.displayName,
       agentName: nextMeta.agentName,
@@ -423,6 +458,10 @@ async function handlePutUserAccount(
       await deps.store.users.records.patch(uid, { role: txOut.deferredRole });
     }
   } catch (error) {
+    if (error instanceof AdmissionConflict) {
+      res.status(409).json({ error: "conflict", field: "slug", message: error.message });
+      return;
+    }
     if (error instanceof DuplicateRecordError) {
       res.status(409).json({
         error: "conflict",

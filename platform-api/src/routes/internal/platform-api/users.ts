@@ -385,19 +385,20 @@ function parseAccountAppearancePatch(body: Record<string, unknown>): { hasFields
   };
 }
 
+async function ensureAccountUserRecord(store: PlatformStateRepositories, uid: string): Promise<void> {
+  if (await store.users.records.get(uid)) return;
+  try {
+    await store.users.records.create({ uid, createdAt: { serverNow: true } });
+  } catch (error) {
+    if (!(error instanceof AlreadyExistsError)) throw error;
+  }
+}
+
 async function applyAccountAppearancePatch(
   store: PlatformStateRepositories,
   uid: string,
   patch: AccountAppearancePatch,
-  createIfMissing: boolean,
 ): Promise<PlatformUserRecord | null> {
-  if (createIfMissing && !(await store.users.records.get(uid))) {
-    try {
-      await store.users.records.create({ uid, createdAt: { serverNow: true } });
-    } catch (error) {
-      if (!(error instanceof AlreadyExistsError)) throw error;
-    }
-  }
   await store.users.records.patch(uid, patch);
   return store.users.records.get(uid);
 }
@@ -422,6 +423,7 @@ function mountAccountRoutes(router: Router, store: PlatformStateRepositories): v
     let account = existing;
     let status = 200;
     if (!account) {
+      await ensureAccountUserRecord(store, uid);
       try {
         await store.users.accounts.create({
           uid,
@@ -443,7 +445,7 @@ function mountAccountRoutes(router: Router, store: PlatformStateRepositories): v
       res.status(status).json(account);
       return;
     }
-    const updatedRecord = await applyAccountAppearancePatch(store, uid, appearance.patch, true);
+    const updatedRecord = await applyAccountAppearancePatch(store, uid, appearance.patch);
     res.status(status).json({
       ...account,
       displayName: updatedRecord?.displayName ?? null,
@@ -466,7 +468,7 @@ function mountAccountRoutes(router: Router, store: PlatformStateRepositories): v
       res.status(400).json({ error: "invalid_account_patch" });
       return;
     }
-    const updatedRecord = await applyAccountAppearancePatch(store, uid, appearance.patch, false);
+    const updatedRecord = await applyAccountAppearancePatch(store, uid, appearance.patch);
     if (!updatedRecord) {
       res.status(404).json({ error: ERR_NOT_FOUND });
       return;
