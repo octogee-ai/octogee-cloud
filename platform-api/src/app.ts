@@ -74,7 +74,7 @@ import { productModelAccessFromEnvironment } from "./lib/product-model-access.js
 import { platformStateBrokerRecords, type BrokerRecords } from "./lib/broker-records.js";
 import { createFeatureRoutes } from "./routes/features.js";
 import type { ProductNotifications } from "./lib/user-notifications.js";
-import { FeaturePolicy, configuredFeatureFlagProvider } from "./lib/feature-policy.js";
+import { featurePolicyFromEnvironment, type FeaturePolicy } from "./lib/feature-policy.js";
 import { createIsolatedGatewayRoutes } from "./routes/user/gateways.js";
 import { createProjectCreateRoutes } from "./routes/projects/create.js";
 import { createProjectRepoSourceRoutes } from "./routes/projects/repo-source.js";
@@ -542,7 +542,7 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     product?.connectorDisconnected ?? productEventEmitter?.connectorDisconnected ?? NO_CONNECTOR_DISCONNECTED,
   );
   mountRouteTable(app, product?.routesBeforeMiddleware ?? []);
-  const featurePolicy = opts.featurePolicy ?? product?.featurePolicy ?? new FeaturePolicy(configuredFeatureFlagProvider(process.env), { logger });
+  const featurePolicy = opts.featurePolicy ?? product?.featurePolicy ?? featurePolicyFromEnvironment(process.env, { logger });
   const productRouteDeps: ProductRouteDeps = { featurePolicy };
   const hostedModelBroker = hostedModelBrokerFromEnvironment(platformStateStore);
   const modelBrokerRails = hostedModelBroker?.rails ?? opts.product?.modelBrokerRails ?? operatorRailRegistry();

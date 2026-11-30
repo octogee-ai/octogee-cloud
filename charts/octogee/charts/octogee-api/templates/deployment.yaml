@@ -179,6 +179,10 @@ spec:
             - name: PRODUCT_MODEL_ACCESS_URL
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.productFeatureFlagsUrl }}
+            - name: PRODUCT_FEATURE_FLAGS_URL
+              value: {{ . | quote }}
+            {{- end }}
             {{- with .Values.productEventsWebhookUrl }}
             - name: PRODUCT_EVENTS_WEBHOOK_URL
               value: {{ . | quote }}
@@ -252,7 +256,7 @@ spec:
               mountPath: /var/run/secrets/provisioning-service
               readOnly: true
             {{- end }}
-            {{- if .Values.productModelAccessUrl }}
+            {{- if or .Values.productModelAccessUrl .Values.productFeatureFlagsUrl }}
             - name: product-model-access-token
               mountPath: /var/run/secrets/product-model-access
               readOnly: true
@@ -288,7 +292,7 @@ spec:
                   audience: provisioning-service
                   expirationSeconds: 3600
         {{- end }}
-        {{- if .Values.productModelAccessUrl }}
+        {{- if or .Values.productModelAccessUrl .Values.productFeatureFlagsUrl }}
         - name: product-model-access-token
           projected:
             sources:

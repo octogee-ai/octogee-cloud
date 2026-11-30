@@ -1,4 +1,4 @@
-import { readFile } from "node:fs/promises";
+import { productPolicyCallbackFromEnvironment } from "./product-policy-callback.js";
 import type { ModelAccess } from "@octogee/shared/types/model-broker-usage";
 import type { ContextFilePolicy, UserPolicy } from "@octogee/shared/types/user-entitlements";
 
@@ -18,7 +18,6 @@ interface ProductModelAccess {
   readRuntimePolicies: RuntimeModelPoliciesReader;
 }
 
-const DEFAULT_TOKEN_PATH = "/var/run/secrets/product-model-access/token";
 const POLICY_BATCH_SIZE = 100;
 const TEMPLATE_KEY = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/;
 const CONTEXT_FILE = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/;
@@ -92,36 +91,21 @@ function readRuntimePolicy(value: unknown): RuntimeModelPolicy {
 export function productModelAccessFromEnvironment(
   env: NodeJS.ProcessEnv = process.env,
 ): ProductModelAccess | undefined {
-  const endpoint = env.PRODUCT_MODEL_ACCESS_URL?.trim();
-  if (!endpoint) return undefined;
-  const url = new URL(endpoint);
-  if (!["https:", "http:"].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
-    throw new Error("Invalid PRODUCT_MODEL_ACCESS_URL");
-  }
-  const tokenPath = env.PRODUCT_MODEL_ACCESS_TOKEN_PATH ?? DEFAULT_TOKEN_PATH;
-
-  async function lookup(body: { uid: string } | { uids: string[] }): Promise<Record<string, unknown> | undefined> {
-    const token = (await readFile(tokenPath, "utf8")).trim();
-    if (!token) throw new Error("Product model access token is unavailable");
-    const response = await fetch(url, {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify(body),
-      redirect: "error",
-      signal: AbortSignal.timeout(3000),
-    });
-    if (response.status !== 200) throw new Error(`Product model access returned HTTP ${response.status}`);
-    return record(await response.json());
-  }
+  const lookup = productPolicyCallbackFromEnvironment(env, {
+    urlVariable: "PRODUCT_MODEL_ACCESS_URL",
+    description: "Product model access",
+    timeoutMs: 3_000,
+  });
+  if (!lookup) return undefined;
 
   return {
-    readModelAccess: async (uid) => readModelAccess((await lookup({ uid }))?.modelAccess),
+    readModelAccess: async (uid) => readModelAccess(record(await lookup({ uid }))?.modelAccess),
     async readRuntimePolicies(uids) {
       const unique = [...new Set(uids)];
       const policies = new Map<string, RuntimeModelPolicy>();
       for (let start = 0; start < unique.length; start += POLICY_BATCH_SIZE) {
         const batch = unique.slice(start, start + POLICY_BATCH_SIZE);
-        const response = record((await lookup({ uids: batch }))?.policies);
+        const response = record(record(await lookup({ uids: batch }))?.policies);
         if (!response || Object.keys(response).length !== batch.length || !batch.every((uid) => Object.hasOwn(response, uid))) {
           throw new Error("Product runtime model policy response does not match the requested users");
         }
