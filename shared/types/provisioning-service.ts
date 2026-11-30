@@ -143,6 +143,7 @@ export interface GitKeyHolderSummary {
 
 export interface GitKeyHoldersResponse {
   holders: GitKeyHolderSummary[];
+  asOf: string;
 }
 
 export interface GitKeyRelease {

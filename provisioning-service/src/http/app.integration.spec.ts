@@ -396,7 +396,7 @@ describe.skipIf(!dsn)("the provisioning HTTP API", { timeout: 30_000 }, () => {
     it("lets only the fleet controller list and release git key holders", async () => {
       expect((await harness.request("GET", "/v1/git-key-holders", { token: TOKENS.platformApi })).status).toBe(403);
       expect((await harness.request("DELETE", "/v1/git-key-holders/gw-1%2Fpod-s", { token: TOKENS.platformApi })).status).toBe(403);
-      expect((await harness.request("GET", "/v1/git-key-holders", { token: TOKENS.writer })).body).toEqual({ holders: [] });
+      expect((await harness.request("GET", "/v1/git-key-holders", { token: TOKENS.writer })).body).toEqual({ holders: [], asOf: expect.any(String) });
       expect((await harness.request("DELETE", "/v1/git-key-holders/gw-1%2Fpod-s", { token: TOKENS.writer })).body).toEqual({ remaining: 0 });
       expect((await harness.request("DELETE", "/v1/git-key-holders/gw-1", { token: TOKENS.writer })).status).toBe(400);
     });

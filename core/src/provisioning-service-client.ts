@@ -41,6 +41,11 @@ export const DEFAULT_PROVISIONING_SERVICE_RETRY: ProvisioningServiceRetryPolicy 
 
 export type ProvisioningServiceRequestOutcome = "ok" | "client-error" | "server-error" | "unreachable" | "aborted";
 
+export interface GitKeyHolderListing {
+  holders: GitKeyHolderSummary[];
+  asOf: Date;
+}
+
 export interface ProvisioningServiceClientOptions {
   readonly baseUrl: string;
   readonly tokenPath: string;
@@ -137,8 +142,8 @@ export interface ProvisioningServiceClient {
   putGitKey(uid: string, holder: string, spec: GitKeySpec, options?: RequestSignalOptions): Promise<PutGitKeyResult>;
   getGitKey(uid: string, holder: string, options?: RequestSignalOptions): Promise<GitKey | null>;
   deleteGitKey(uid: string, holder: string, options: { expectedPublicKey: string } & RequestSignalOptions): Promise<DeleteGitKeyOutcome>;
-  listGitKeyHolders(options?: RequestSignalOptions): Promise<GitKeyHolderSummary[]>;
-  releaseGitKeyHolder(holder: string, options?: RequestSignalOptions): Promise<GitKeyRelease>;
+  listGitKeyHolders(options?: RequestSignalOptions): Promise<GitKeyHolderListing>;
+  releaseGitKeyHolder(holder: string, options: { putBefore: Date } & RequestSignalOptions): Promise<GitKeyRelease>;
   releaseGatewayGitKeys(gatewayId: string, options?: RequestSignalOptions): Promise<GitKeyRelease>;
 }
 
@@ -299,14 +304,16 @@ function gitKeyMethods(request: (input: RequestInput) => Promise<Answer>): GitKe
 
     async listGitKeyHolders(keyOptions) {
       const response = await request({ method: "GET", path: "git-key-holders", ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }) });
-      return json<GitKeyHoldersResponse>(response).holders;
+      const { holders, asOf } = json<GitKeyHoldersResponse>(response);
+      return { holders, asOf: new Date(asOf) };
     },
 
     async releaseGitKeyHolder(holder, keyOptions) {
       const response = await request({
         method: "DELETE",
         path: `git-key-holders/${encodeURIComponent(holder)}`,
-        ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }),
+        body: { putBefore: keyOptions.putBefore.toISOString() },
+        ...(keyOptions.signal === undefined ? {} : { signal: keyOptions.signal }),
       });
       return gitKeyRelease(json<unknown>(response));
     },

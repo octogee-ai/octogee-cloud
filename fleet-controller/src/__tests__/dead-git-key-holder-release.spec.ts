@@ -13,17 +13,25 @@ function setup(options: { mode?: "enforce" | "dry-run"; listed?: string[] } = {}
   let live = new Set<string>(["shared-0/pod-live"]);
   let liveRead: "complete" | "failed" = "complete";
   const listed = options.listed ?? ["shared-0/pod-live", "shared-0/pod-gone"];
+  const calls: string[] = [];
+  let listings = 0;
   const keys = {
-    listGitKeyHolders: vi.fn(async () => listed.map(summary)),
-    releaseGitKeyHolder: vi.fn(async () => ({ remaining: 1 })),
+    listGitKeyHolders: vi.fn(async () => {
+      calls.push("list");
+      listings += 1;
+      return { holders: listed.map(summary), asOf: new Date(Date.parse("2026-11-15T17:00:00Z") + listings * 1000) };
+    }),
+    releaseGitKeyHolder: vi.fn(async (_holder: string, _options: { putBefore: Date }) => ({ remaining: 1 })),
   };
   const logs: string[] = [];
   const read = readLiveKeyHoldersReleasingDead(async () => {
+    calls.push("read");
     if (liveRead === "failed") throw new Error("gateway pod liveness is unknown for shared-0: pods not found");
     return { owners: new Set(live) };
   }, { keys, mode: options.mode ?? "enforce", minAbsenceMs: MIN_ABSENCE_MS, now: () => now, log: (message) => logs.push(message) });
   return {
     keys,
+    calls,
     logs,
     read,
     pass: async () => read().catch(() => undefined),
@@ -34,7 +42,26 @@ function setup(options: { mode?: "enforce" | "dry-run"; listed?: string[] } = {}
   };
 }
 
+function releasedHolders(harness: ReturnType<typeof setup>): string[] {
+  return harness.keys.releaseGitKeyHolder.mock.calls.map(([holder]) => holder);
+}
+
 describe("releasing git key holders that are gone", () => {
+  it("lists holders before reading the live set and releases only rows put before the service's listing time, moving that bound with each pass", async () => {
+    const harness = setup();
+    await harness.pass();
+    harness.advance(MIN_ABSENCE_MS);
+    await harness.pass();
+    harness.advance(60_000);
+    await harness.pass();
+
+    expect(harness.calls).toEqual(["list", "read", "list", "read", "list", "read"]);
+    expect(harness.keys.releaseGitKeyHolder.mock.calls).toEqual([
+      ["shared-0/pod-gone", { putBefore: new Date("2026-11-15T17:00:02Z") }],
+      ["shared-0/pod-gone", { putBefore: new Date("2026-11-15T17:00:03Z") }],
+    ]);
+  });
+
   it("keeps a holder missing from the live set once", async () => {
     const harness = setup();
 
@@ -55,7 +82,7 @@ describe("releasing git key holders that are gone", () => {
 
     harness.advance(60_000);
     await harness.pass();
-    expect(harness.keys.releaseGitKeyHolder.mock.calls).toEqual([["shared-0/pod-gone"]]);
+    expect(releasedHolders(harness)).toEqual(["shared-0/pod-gone"]);
   });
 
   it("keeps a holder absent for the minimum time until a second complete pass finds it absent", async () => {
@@ -69,7 +96,7 @@ describe("releasing git key holders that are gone", () => {
 
     harness.restoreLiveRead();
     await harness.pass();
-    expect(harness.keys.releaseGitKeyHolder.mock.calls).toEqual([["shared-0/pod-gone"]]);
+    expect(releasedHolders(harness)).toEqual(["shared-0/pod-gone"]);
   });
 
   it("keeps a holder that reappears in the live set and counts its absence afresh", async () => {
@@ -99,10 +126,10 @@ describe("releasing git key holders that are gone", () => {
 
     harness.advance(MIN_ABSENCE_MS);
     await harness.pass();
-    expect(harness.keys.releaseGitKeyHolder.mock.calls).toEqual([["shared-0/pod-gone"]]);
+    expect(releasedHolders(harness)).toEqual(["shared-0/pod-gone"]);
   });
 
-  it("releases nothing and lists no holders when the live set cannot be read completely, and does not count that pass", async () => {
+  it("releases nothing when the live set cannot be read completely, and does not count that pass", async () => {
     const harness = setup();
 
     await harness.pass();
@@ -110,14 +137,13 @@ describe("releasing git key holders that are gone", () => {
     await expect(harness.read()).rejects.toThrow(/liveness is unknown/);
     await harness.pass();
 
-    expect(harness.keys.listGitKeyHolders).toHaveBeenCalledTimes(1);
     expect(harness.keys.releaseGitKeyHolder).not.toHaveBeenCalled();
     expect(harness.logs.some((line) => line.includes("releases no git key holder") && line.includes("liveness is unknown"))).toBe(true);
 
     harness.restoreLiveRead();
     harness.advance(MIN_ABSENCE_MS);
     await harness.pass();
-    expect(harness.keys.releaseGitKeyHolder.mock.calls).toEqual([["shared-0/pod-gone"]]);
+    expect(releasedHolders(harness)).toEqual(["shared-0/pod-gone"]);
   });
 
   it("logs and keeps the sweep's live set when the provisioning service cannot list holders", async () => {
@@ -138,7 +164,7 @@ describe("releasing git key holders that are gone", () => {
     await harness.pass();
     await harness.pass();
 
-    expect(harness.keys.releaseGitKeyHolder.mock.calls).toEqual([["shared-0/pod-gone"], ["shared-0/pod-gone"]]);
+    expect(releasedHolders(harness)).toEqual(["shared-0/pod-gone", "shared-0/pod-gone"]);
     expect(harness.logs.some((line) => line.includes("releasing git key holder shared-0/pod-gone failed") && line.includes("502 bad gateway"))).toBe(true);
   });
 

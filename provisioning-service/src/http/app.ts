@@ -14,7 +14,7 @@ import type { Reviewer } from "../auth/token-review.js";
 import type { CredentialStore } from "../hosts/credential-store.js";
 import type { Logger } from "../logger.js";
 import type { Metrics } from "../metrics.js";
-import { parseGitKeyHolder, parseGitKeyRelease, parseGitKeySpec, parseUserProvisioningSpec, validIdentifier } from "../resources/validate.js";
+import { parseGitKeyHolder, parseGitKeyHolderRelease, parseGitKeyRelease, parseGitKeySpec, parseUserProvisioningSpec, validIdentifier } from "../resources/validate.js";
 import type { ChangeNotifier } from "../store/change-notifier.js";
 import type { ProvisioningStore } from "../store/provisioning-store.js";
 import type { WorkQueue } from "../worker/queue.js";
@@ -235,12 +235,13 @@ export function createApp(deps: AppDependencies): express.Express {
   });
 
   v1.get("/git-key-holders", requireRole("key-retirer"), async (_request, response) => {
-    response.json({ holders: await deps.store.listGitKeyHolders() });
+    const { holders, asOf } = await deps.store.listGitKeyHolders();
+    response.json({ holders, asOf: asOf.toISOString() });
   });
 
   v1.delete("/git-key-holders/:holder", requireRole("key-retirer"), async (request, response) => {
     const { holder } = parseGitKeyHolder(String(request.params.holder));
-    const released = await deps.store.releaseGitKeys("holder", holder);
+    const released = await deps.store.releaseGitKeys("holder", holder, parseGitKeyHolderRelease(request.body));
     deps.notifier.wakeAll();
     response.status(202).json(released);
   });

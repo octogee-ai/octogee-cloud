@@ -185,12 +185,17 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     await untilSettled(harness);
     expect(harness.git.keys.get("mei")).toEqual([{ publicKey: KEY_C, holder: "gateway-a/pod-old" }]);
 
+    const databaseNow = async () => (await harness.service.db.pool.query<{ now: Date }>("SELECT now()")).rows[0]!.now.getTime();
+    const before = await databaseNow();
     const listed = await harness.request("GET", "/v1/git-key-holders", { token: TOKENS.writer });
+    const after = await databaseNow();
     expect(listed.status).toBe(200);
     expect(listed.body.holders).toEqual([
       { holder: "gateway-a/pod-new", gatewayId: "gateway-a" },
       { holder: "gateway-a/pod-old", gatewayId: "gateway-a" },
     ]);
+    expect(Date.parse(listed.body.asOf)).toBeGreaterThanOrEqual(before);
+    expect(Date.parse(listed.body.asOf)).toBeLessThanOrEqual(after);
     const released = await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-old", { token: TOKENS.writer });
     expect(released.status).toBe(202);
     expect(released.body).toEqual({ remaining: 2 });
@@ -199,6 +204,61 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_B, holder: "gateway-a/pod-new" }]);
     expect(harness.git.keys.get("mei")).toEqual([]);
     expect((await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-old", { token: TOKENS.writer })).body).toEqual({ remaining: 0 });
+  });
+
+  it("releases a holder's rows put before the sweep found it absent, and keeps a row the holder put again since", async () => {
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u2/provisioning", { body: { spec: spec("mei") } });
+    await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-0", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
+    await harness.request("PUT", "/v1/users/u2/git-keys/gateway-a%2Fpod-0", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_C } } });
+    await untilSettled(harness);
+    await harness.service.db.pool.query(`UPDATE ${harness.service.db.table("git_keys")} SET last_put_at = now() - interval '10 minutes'`);
+    const absentSince = new Date(Date.now() - 5 * 60_000).toISOString();
+    await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-0", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
+    await untilSettled(harness);
+
+    const released = await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-0", { token: TOKENS.writer, body: { putBefore: absentSince } });
+    expect(released.status).toBe(202);
+    expect(released.body).toEqual({ remaining: 2 });
+    await untilSettled(harness);
+
+    expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_A, holder: "gateway-a/pod-0" }]);
+    expect(harness.git.keys.get("mei")).toEqual([]);
+    expect((await readKey("u1", "gateway-a/pod-0")).deletionRequestedAt).toBeNull();
+    expect((await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-0", { token: TOKENS.writer, body: { putBefore: absentSince } })).body).toEqual({ remaining: 1 });
+  });
+
+  it("keeps a row whose put waited on the write lock while the holders were listed", async () => {
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-0", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
+    await untilSettled(harness);
+    const { pool, table } = harness.service.db;
+    const lock = await pool.connect();
+    let put: Promise<unknown>;
+    let asOf: string;
+    try {
+      await lock.query("BEGIN");
+      await lock.query(`SELECT value FROM ${table("counter")} WHERE id = 1 FOR UPDATE`);
+      put = harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-0", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
+      await vi.waitFor(async () => {
+        const { rowCount } = await pool.query("SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()");
+        expect(rowCount).toBeGreaterThan(0);
+      });
+      asOf = (await harness.request("GET", "/v1/git-key-holders", { token: TOKENS.writer })).body.asOf;
+      await lock.query("COMMIT");
+    } finally {
+      lock.release();
+    }
+    await put;
+
+    await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-0", { token: TOKENS.writer, body: { putBefore: asOf } });
+
+    expect((await readKey("u1", "gateway-a/pod-0")).deletionRequestedAt).toBeNull();
+  });
+
+  it("refuses a holder release whose putBefore is not a timestamp", async () => {
+    const released = await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-0", { token: TOKENS.writer, body: { putBefore: "yesterday" } });
+    expect(released.status).toBe(400);
   });
 
   it("releases a parked user's key for a holder that is gone and leaves the user parked", async () => {

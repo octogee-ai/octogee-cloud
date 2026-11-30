@@ -164,6 +164,10 @@ const MIGRATIONS: readonly ((table: (name: string) => string) => string)[] = [
     ALTER TABLE ${t("provisioning_work")} ADD COLUMN keys_only boolean NOT NULL DEFAULT false;
     ALTER TABLE ${t("git_keys")} ADD COLUMN put_sequence integer NOT NULL DEFAULT 0, ADD COLUMN observed_put_sequence integer NOT NULL DEFAULT 0;
   `,
+  (t) => `
+    ALTER TABLE ${t("git_keys")} ADD COLUMN last_put_at timestamptz NOT NULL DEFAULT '-infinity';
+    ALTER TABLE ${t("git_keys")} ALTER COLUMN last_put_at SET DEFAULT clock_timestamp();
+  `,
 ];
 
 export async function migrate(db: Database): Promise<{ from: number; to: number }> {
