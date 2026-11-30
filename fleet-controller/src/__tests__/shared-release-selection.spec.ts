@@ -119,18 +119,39 @@ describe("observing the installed immutable Shared release across chart changes"
   });
   const gatewayImage = `${before.imageRepository}:${before.imageTag}`;
   const edgeImage = `${before.gatewayEdgeImage.imageRepository}:${before.gatewayEdgeImage.imageTag}`;
+  const legacyService = [
+    "apiVersion: v1",
+    "kind: Service",
+    "metadata:",
+    "  name: gateway-edge-shared-aaaaaaaaaaaa",
+    "  labels:",
+    "    app.kubernetes.io/name: earlier-value",
+    "    app.kubernetes.io/name: current-value",
+    "---",
+    "",
+  ].join("\n");
 
-  it.each([
+
+  const duplicateKeys = {
+    image: ['"image":', '"image":"registry/octogee-gateway:contradictory","image":'],
+    kind: ['"kind":"Deployment"', '"kind":"Service","kind":"Deployment"'],
+  } as const;
+  it.each<[string, string, string | null | undefined, string | null | undefined, (keyof typeof duplicateKeys)?]>([
     [gatewayImage, edgeImage, edgeImage, releasePayloadHash(before)],
     ["registry/octogee-gateway:retagged", edgeImage, edgeImage, null],
     [gatewayImage, "registry/gateway-edge:retagged", edgeImage, null],
     [gatewayImage, edgeImage, "registry/gateway-edge:retagged", null],
+    [gatewayImage, edgeImage, edgeImage, null, "image"],
+    [gatewayImage, edgeImage, edgeImage, null, "kind"],
     [gatewayImage, edgeImage, null, null],
     [gatewayImage, edgeImage, undefined, undefined],
-  ])("uses the deployed revision and observed image pins instead of today's chart %#", async (renderedGateway, renderedEdge, liveEdge, expected) => {
+  ])("uses the deployed revision and observed image pins instead of today's chart %#", async (renderedGateway, renderedEdge, liveEdge, expected, duplicateKey) => {
+    const rendered = JSON.stringify(deployment(renderedGateway, renderedEdge));
+    const replacement = duplicateKey && duplicateKeys[duplicateKey];
+    const manifest = legacyService + (replacement ? rendered.replace(replacement[0], replacement[1]) : rendered);
     const runHelm = vi.fn(async () => ({
       code: 0, stderr: "", stdout: JSON.stringify({
-        info: { status: "deployed" }, version: 4, manifest: JSON.stringify(deployment(renderedGateway, renderedEdge)),
+        info: { status: "deployed" }, version: 4, manifest,
         config: {
           gatewayId: gateway.gatewayId, gatewayClass: "shared", imageTag: before.imageTag,
           image: { repository: before.imageRepository },

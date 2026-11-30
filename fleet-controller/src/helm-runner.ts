@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
-import { parseAllDocuments } from "yaml";
+import { isMap, isScalar, parseAllDocuments } from "yaml";
 import type {
   GatewayClass,
   GatewayImageProfile,
@@ -1015,9 +1015,11 @@ async function verifyInstalledSharedSoftware(
   deps: HelmSubprocessRunnerDeps, namespace: string, instance: HelmInstancesMap[string], manifest: string,
 ): Promise<boolean | undefined> {
   const name = `octogee-gateway-${instance.gatewayId}`;
-  const documents = parseAllDocuments(manifest);
-  if (documents.some((doc) => doc.errors.length > 0)) return false;
-  const deployments = documents
+  const deploymentDocuments = parseAllDocuments(manifest).filter(({ contents }) =>
+    isMap(contents) && contents.items.some(({ key, value }) =>
+      isScalar(key) && key.value === "kind" && isScalar(value) && value.value === "Deployment"));
+  if (deploymentDocuments.some((doc) => doc.errors.length > 0)) return false;
+  const deployments = deploymentDocuments
     .map((doc) => doc.toJSON() as SharedDeploymentEvidence | null)
     .filter((doc): doc is SharedDeploymentEvidence => doc != null && sharedDeploymentIdentity(doc, name, namespace));
   if (deployments.length !== 1 || !sharedDeploymentImagesMatch(deployments[0]!, instance)) return false;
