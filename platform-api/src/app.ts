@@ -384,9 +384,8 @@ function mountRouteTable(app: ReturnType<typeof express>, routes: ClusterRouteTa
 }
 
 function clusterRouteOverrides(
-  featurePolicy: FeaturePolicy,
+  { featurePolicy, readSizingKey }: { featurePolicy: FeaturePolicy; readSizingKey: SizingKeyReader },
   voiceCatalog: VoiceCatalog,
-  readSizingKey: SizingKeyReader,
   product: ProductRuntime | undefined,
   admin: { accounts: UserAccountReader; userSpend: AdminUserSpendDeps },
   events: { notifications?: ProductNotifications; productEventEmitter?: ProductEventEmitter | null } = {},
@@ -669,9 +668,8 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   const readProductModelAccess = productModelAccess?.readModelAccess;
   const readSizingKey = productSizingKeysFromEnvironment(process.env) ?? readLocalSizingKey;
   const clusterRoutes = clusterRouteOverrides(
-    featurePolicy,
+    { featurePolicy, readSizingKey },
     voiceOpenAiApiKey ? createOpenAiVoiceCatalog(voiceOpenAiApiKey) : createVoiceCatalog(voiceRelayConfig, { log: voiceRelayLog }),
-    readSizingKey,
     product,
     { accounts: brokerRecords.accounts, userSpend: { rails: modelBrokerRails, usage: brokerRecords.usage } },
     { notifications: opts.product?.notifications, productEventEmitter },
