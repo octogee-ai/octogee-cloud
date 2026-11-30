@@ -165,7 +165,8 @@ const MIGRATIONS: readonly ((table: (name: string) => string) => string)[] = [
     ALTER TABLE ${t("git_keys")} ADD COLUMN put_sequence integer NOT NULL DEFAULT 0, ADD COLUMN observed_put_sequence integer NOT NULL DEFAULT 0;
   `,
   (t) => `
-    ALTER TABLE ${t("git_keys")} ADD COLUMN last_put_at timestamptz NOT NULL DEFAULT now();
+    ALTER TABLE ${t("git_keys")} ADD COLUMN last_put_at timestamptz NOT NULL DEFAULT '-infinity';
+    ALTER TABLE ${t("git_keys")} ALTER COLUMN last_put_at SET DEFAULT now();
   `,
 ];
 
