@@ -7,7 +7,7 @@ import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store"
 import { addAdminFleetRoutes, createAdminFleetMutationRunner, respondToAdminFleetMutationError } from "./admin-fleet-router.js";
 import { addAdminStrandedSourceRoutes } from "./admin-stranded-source-router.js";
 import { MigrationRpcError, MigrationTransportError } from "./fleet-migration-client.js";
-import type { ScheduleTransferRestored } from "./stranded-source-restore.js";
+import { scheduleRestoreRetryLeaseMs, type ScheduleTransferRestored } from "./stranded-source-restore.js";
 import { noUserAccounts } from "./user-account.js";
 
 type Row = Record<string, unknown>;
@@ -383,7 +383,7 @@ describe("the schedule restore of a failed move whose source serves again", () =
 
     const res = await request(h.app).post(RETRY).expect(200);
 
-    expect(fences).toEqual([{ kind: "schedule-restore-retry", auditId: res.body.operationId, uid: UID, gatewayId: SOURCE, failedMoveId: OP, takenAt: 5_000 }]);
+    expect(fences).toEqual([{ kind: "schedule-restore-retry", auditId: res.body.operationId, uid: UID, gatewayId: SOURCE, failedMoveId: OP, takenAt: 5_000, expiresAt: 5_000 + scheduleRestoreRetryLeaseMs(1), outcome: "pending" }]);
     expect((records.get(USER)!.provisioning as { openclaw: Row }).openclaw.restoreFence).toBeUndefined();
   });
 
@@ -394,7 +394,7 @@ describe("the schedule restore of a failed move whose source serves again", () =
     const res = await request(h.app).post(RETRY).expect(200);
 
     expect(res.body).toEqual({
-      uid: UID, slug: SLUG, gatewayId: SOURCE, failedMoveId: OP, operationId: expect.stringMatching(/^audit-/), schedulesRestored: true, alreadyRestored: false,
+      uid: UID, slug: SLUG, gatewayId: SOURCE, failedMoveId: OP, operationId: expect.stringMatching(/^audit-/), schedulesRestored: true, alreadyRestored: false, fence: "released",
     });
     expect(h.restoreSourceSchedules.mock.calls).toEqual([[{ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG, attemptStartedAt: 1_000 }]]);
     expect(retryAudits(records)).toEqual([expect.objectContaining({
