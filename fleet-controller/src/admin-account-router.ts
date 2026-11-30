@@ -265,6 +265,21 @@ function buildUserPatch(existingRecord: PlatformUserRecord, input: ParsedAccount
 
 class AdmissionConflict extends Error {}
 
+async function assertReservedAdmission(
+  tx: PlatformStateTx,
+  uid: string,
+  slug: string,
+  record: PlatformUserRecord | null,
+): Promise<void> {
+  const workspace = await tx.workspaces.records.get(slug);
+  if (workspace?.ownerUid !== uid || (record?.slug != null && record.slug !== slug)) {
+    throw new AdmissionConflict("workspace reservation does not match this user and slug");
+  }
+  if (record && !record.admitted && record.provisioning.status !== undefined) {
+    throw new AdmissionConflict("existing user provisioning state conflicts with admission");
+  }
+}
+
 async function upsertUserRecordInTx(
   tx: PlatformStateTx,
   uid: string,
@@ -273,13 +288,7 @@ async function upsertUserRecordInTx(
   input: ParsedAccountUpsert,
 ): Promise<UserRole | undefined> {
   if (input.admit && input.slug !== undefined) {
-    const workspace = await tx.workspaces.records.get(input.slug);
-    if (workspace?.ownerUid !== uid || (existingRecord?.slug != null && existingRecord.slug !== input.slug)) {
-      throw new AdmissionConflict("workspace reservation does not match this user and slug");
-    }
-    if (existingRecord && !existingRecord.admitted && existingRecord.provisioning.status !== undefined) {
-      throw new AdmissionConflict("existing user provisioning state conflicts with admission");
-    }
+    await assertReservedAdmission(tx, uid, input.slug, existingRecord);
   }
 
   if (effectiveSlug !== null && (!existingRecord || (input.admit && !existingRecord.admitted))) {
