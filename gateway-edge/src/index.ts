@@ -369,7 +369,7 @@ if (process.env.NODE_ENV !== "test") {
       })
     : undefined;
   if (gatewayEdgeMode() === "agent-control-router") {
-    const { createAgentControlCallbackRouter } = await import("@octogee/core/http-candidates/agent-control-callback-router");
+    const { createAgentControlCallbackRouter } = await import("./agent-control-callback-router.js");
     const namespace = process.env.K8S_NAMESPACE || "default";
     const router = createAgentControlCallbackRouter({
       namespace,

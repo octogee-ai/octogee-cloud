@@ -1,6 +1,6 @@
 import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { signAgentControlRouterRequest, verifyAgentControlRouterRequest } from "./agent-control-callback-router.js";
+import { signAgentControlRouterRequest, verifyAgentControlRouterRequest } from "./agent-control-signatures.js";
 import { createModelCredentialSyncAuthHeaders, isValidModelCredentialSyncSignature } from "../model-credentials/byot-sync-internal-auth.js";
 
 const { privateKey, publicKey } = generateKeyPairSync("ed25519", {

@@ -6,7 +6,7 @@ import { OPENCLAW_CONTROL_TICKET_TTL_MS } from "@octogee/core/openclaw-control-t
 import {
   validAgentControlRouterPublicKey,
   verifyMattermostCommandRequest,
-} from "@octogee/core/http-candidates/agent-control-callback-router";
+} from "@octogee/core/http/agent-control-signatures";
 import {
   mintOwnerControlUiLaunch,
   type OwnerControlUiLaunch,
