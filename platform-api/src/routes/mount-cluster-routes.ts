@@ -8,6 +8,7 @@ import modelCredentialRoutes from "./model-credentials.js";
 import adminRoutes from "./admin.js";
 import connectRoutes from "./connect.js";
 import isolatedGatewaysRoutes from "./user/gateways.js";
+import projectHomeRoutes from "./user/project-home.js";
 import voiceRoutes from "./voice.js";
 
 import workspaceDisplayNameRoutes from "./workspace/display-name.js";
@@ -93,6 +94,7 @@ const PUBLIC_API_ROUTES: readonly (readonly [string, RouteHandler])[] = [
   ["/api/connect", connectRoutes],
   ["/api/builder", isolatedGatewaysRoutes],
   ["/api/voice", voiceRoutes],
+  ["/api/project-home", projectHomeRoutes],
 ];
 
 const INTERNAL_ROUTES: readonly (readonly [string, RouteHandler])[] = [

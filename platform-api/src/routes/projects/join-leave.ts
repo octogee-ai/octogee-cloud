@@ -7,13 +7,14 @@ import { giteaApi } from "@octogee/core/git-host/gitea-client";
 import { workspaceGiteaOrg, projectRepoName } from "@octogee/core/gitea-naming";
 import { logger } from "@octogee/core/http/logging";
 import { getWorkspaceMmContext } from "../../lib/mattermost-context.js";
+import { addProjectAccess, removeManagedProjectAccess } from "../../lib/project-member-access.js";
 import { withProject, type ProjectCtx } from "../../lib/withProject.js";
 
 const router: Router = Router();
 
 interface ProjectActor {
   mmUserId: string | undefined;
-  giteaUser: string | null;
+  slug: string | null;
 }
 
 function errorIncludes(err: unknown, expected: string): boolean {
@@ -25,7 +26,7 @@ async function readProjectActor(uid: string): Promise<ProjectActor> {
   const user = await platformStateStore.users.records.get(uid);
   return {
     mmUserId: user?.mattermostUserId ?? undefined,
-    giteaUser: user?.slug ? `ws-${user.slug}` : null,
+    slug: user?.slug ?? null,
   };
 }
 
@@ -116,11 +117,11 @@ async function commitProjectJoin(ctx: ProjectCtx): Promise<ProjectJoinCommit> {
 }
 
 async function grantProjectGiteaAccess(ctx: ProjectCtx, actor: ProjectActor): Promise<void> {
-  if (!ctx.project.giteaRepoName || !actor.giteaUser) return;
+  if (!ctx.project.giteaRepoName || !actor.slug) return;
   try {
     await giteaApi(
       workspaceGiteaOrg(ctx.wid),
-      `${projectRepoName(ctx.pid)}/collaborators/${actor.giteaUser}`,
+      `${projectRepoName(ctx.pid)}/collaborators/ws-${actor.slug}`,
       "PUT",
       { permission: "read" },
     );
@@ -162,7 +163,35 @@ router.post("/:wid/:pid/join", strictRateLimit, async (req: Request, res: Respon
     requireActive: true,
     logTag: "[projects] Join failed for",
     errorMessage: "Failed to join project",
-  }, async (ctx) => joinProject(ctx, res));
+  }, async (ctx) => {
+    if (process.env.PROJECT_HOME_ENABLED !== "true") {
+      await joinProject(ctx, res);
+      return;
+    }
+    if (ctx.project.ownerUid === ctx.uid) {
+      res.status(400).json({ error: "You already own this project" });
+      return;
+    }
+    if (ctx.project.visibility === "private") {
+      respondProjectPrivate(res);
+      return;
+    }
+    const actor = await readProjectActor(ctx.uid);
+    if (!actor.mmUserId || !actor.slug) {
+      res.status(422).json({ error: "Project chat membership is not provisioned" });
+      return;
+    }
+    const result = await addProjectAccess(ctx, { uid: ctx.uid, slug: actor.slug, chatUserId: actor.mmUserId }, true);
+    if (result === "not-joinable") {
+      respondProjectPrivate(res);
+      return;
+    }
+    if (result === "added" || result === "already-member") {
+      res.json({ success: true, ...(result === "already-member" ? { alreadyMember: true } : {}) });
+      return;
+    }
+    res.status(409).json({ error: "Project membership is not ready. Try again." });
+  });
 });
 
 async function projectLeavable(ctx: ProjectCtx, res: Response): Promise<boolean> {
@@ -181,11 +210,11 @@ async function projectLeavable(ctx: ProjectCtx, res: Response): Promise<boolean>
 }
 
 async function revokeProjectGiteaAccess(ctx: ProjectCtx, actor: ProjectActor): Promise<void> {
-  if (!ctx.project.giteaRepoName || !actor.giteaUser) return;
+  if (!ctx.project.giteaRepoName || !actor.slug) return;
   try {
     await giteaApi(
       workspaceGiteaOrg(ctx.wid),
-      `${projectRepoName(ctx.pid)}/collaborators/${actor.giteaUser}`,
+      `${projectRepoName(ctx.pid)}/collaborators/ws-${actor.slug}`,
       "DELETE",
     );
   } catch (err) {
@@ -213,7 +242,16 @@ router.post("/:wid/:pid/leave", strictRateLimit, async (req: Request, res: Respo
   await withProject(req, res, wid, pid, {
     logTag: "[projects] Leave failed for",
     errorMessage: "Failed to leave project",
-  }, async (ctx) => leaveProject(ctx, res));
+  }, async (ctx) => {
+    if (ctx.uid !== ctx.project.ownerUid) {
+      const result = await removeManagedProjectAccess(ctx, ctx.uid);
+      if (result !== "untracked") {
+        res.json({ success: true, ...(result === "not-member" ? { notAMember: true } : {}) });
+        return;
+      }
+    }
+    await leaveProject(ctx, res);
+  });
 });
 
 export default router;

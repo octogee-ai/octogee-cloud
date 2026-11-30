@@ -7,6 +7,8 @@ import type {
   ActivityReceiptsRepository,
   UserAgentIdentitiesRepository,
   UserAgentIdentity,
+  ProjectMembershipGrant,
+  ProjectMembershipGrantsRepository,
   WorkspaceChannel,
   WorkspaceChannelScope,
   WorkspaceChannelsRepository,
@@ -113,6 +115,26 @@ const PROJECTS_TABLE: TableSpec = {
     column("memberCount", "integer"),
     column("pendingDeletion", "boolean"),
     column("updatedAt", "bigint", nullable),
+  ],
+};
+
+const PROJECT_MEMBERSHIP_GRANTS_TABLE: TableSpec = {
+  table: "project_membership_grants",
+  aggregate: "project-membership-grant",
+  keyColumns: ["workspace_slug", "project_slug", "uid"],
+  columns: [
+    column("workspaceSlug", "text"),
+    column("projectSlug", "text"),
+    column("uid", "text"),
+    column("id", "text"),
+    column("chatUserId", "text"),
+    column("teamId", "text"),
+    column("channelId", "text"),
+    column("repo", "text"),
+    column("repoId", "text"),
+    column("gitUsername", "text"),
+    column("manageChat", "boolean"),
+    column("manageGit", "boolean"),
   ],
 };
 
@@ -667,12 +689,36 @@ function createActivityReceiptsRepository(session: PostgresSession): ActivityRec
   };
 }
 
+function createProjectMembershipGrantsRepository(session: PostgresSession): ProjectMembershipGrantsRepository {
+  const table = PROJECT_MEMBERSHIP_GRANTS_TABLE;
+  return {
+    async get(workspaceSlug, projectSlug, uid, lock) {
+      const key = [workspaceSlug, projectSlug, uid];
+      const operation = "workspaces.projectMembershipGrants.get";
+      const row = lock
+        ? (await session.write(operation, { aggregate: table.aggregate, key: key.join("/") },
+          `UPDATE $schema.project_membership_grants SET revision = nextval('$schema.record_revision_seq')
+           WHERE workspace_slug = $1 AND project_slug = $2 AND uid = $3 RETURNING *`,
+          key))[0] ?? null
+        : await selectByKey(session, operation, { table, key });
+      return row === null ? null : decodeStored<ProjectMembershipGrant>(table, row);
+    },
+    create(grant) {
+      return insertRecord(session, "workspaces.projectMembershipGrants.create", table, grant, "create");
+    },
+    async delete(workspaceSlug, projectSlug, uid) {
+      await deleteRecord(session, "workspaces.projectMembershipGrants.delete", { table, key: [workspaceSlug, projectSlug, uid] });
+    },
+  };
+}
+
 export function createPostgresWorkspaceRepositories(session: PostgresSession): WorkspaceRepositories {
   return {
     records: createWorkspaceRecordsRepository(session),
     members: createWorkspaceMembersRepository(session),
     projects: createWorkspaceProjectsRepository(session),
     projectMembers: createWorkspaceProjectMembersRepository(session),
+    projectMembershipGrants: createProjectMembershipGrantsRepository(session),
     channels: createWorkspaceChannelsRepository(session),
     agentIdentities: createAgentIdentitiesRepository(session),
     activityReceipts: createActivityReceiptsRepository(session),

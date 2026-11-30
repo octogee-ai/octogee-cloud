@@ -1512,6 +1512,25 @@ CREATE TABLE project_agent_handoffs (
 CREATE TRIGGER project_agent_handoffs_revision BEFORE UPDATE ON project_agent_handoffs
   FOR EACH ROW EXECUTE FUNCTION bump_revision();
 `;
+const PROJECT_MEMBERSHIP_GRANTS = `
+CREATE TABLE project_membership_grants (
+  workspace_slug text NOT NULL,
+  project_slug   text NOT NULL,
+  uid            text NOT NULL,
+  id             text NOT NULL,
+  chat_user_id   text NOT NULL,
+  team_id        text NOT NULL,
+  channel_id     text NOT NULL,
+  repo           text NOT NULL,
+  repo_id        text NOT NULL,
+  git_username   text NOT NULL,
+  manage_chat    boolean NOT NULL,
+  manage_git     boolean NOT NULL,
+  revision       bigint NOT NULL DEFAULT nextval('record_revision_seq'),
+  PRIMARY KEY (workspace_slug, project_slug, uid),
+  FOREIGN KEY (workspace_slug, project_slug) REFERENCES workspace_projects (workspace_slug, project_slug) ON DELETE CASCADE
+);
+`;
 export const PLATFORM_STATE_MIGRATIONS = [
     { version: 1, name: "core-schema", sql: CORE_SCHEMA },
     { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1542,4 +1561,5 @@ export const PLATFORM_STATE_MIGRATIONS = [
     { version: 27, name: "operation-stall-park", sql: OPERATION_STALL_PARK },
     { version: 28, name: "model-broker-control-ledger", sql: MODEL_BROKER_CONTROL_LEDGER },
     { version: 29, name: "platform-api-state-promotions", sql: PLATFORM_API_STATE_PROMOTIONS },
+    { version: 30, name: "project-membership-grants", sql: PROJECT_MEMBERSHIP_GRANTS },
 ];

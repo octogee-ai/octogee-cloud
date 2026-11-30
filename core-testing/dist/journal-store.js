@@ -1068,6 +1068,19 @@ function projectMemberRepository(documents, write, mergeDocument) {
         },
     });
 }
+function projectMembershipGrantRepository(documents, write, mergeDocument) {
+    const path = (workspaceSlug, projectSlug, uid) => `projectMembershipGrants/${workspaceSlug}/${projectSlug}/${uid}`;
+    return partialRepository("workspaces.projectMembershipGrants", {
+        get: async (workspaceSlug, projectSlug, uid) => {
+            const row = documents.get(path(workspaceSlug, projectSlug, uid));
+            return row ? { ...row, revision: FIXTURE_REVISION } : null;
+        },
+        create: async (grant) => mergeDocument(path(grant.workspaceSlug, grant.projectSlug, grant.uid), { ...grant }),
+        delete: async (workspaceSlug, projectSlug, uid) => {
+            write(() => documents.delete(path(workspaceSlug, projectSlug, uid)));
+        },
+    });
+}
 function workspaceRepositories(documents, write, transactional) {
     const channelsPath = (workspaceSlug, projectSlug) => projectSlug === null ? `workspaces/${workspaceSlug}/channels` : `workspaces/${workspaceSlug}/projects/${projectSlug}/channels`;
     const channel = (scope, channelId, row) => ({ ...workspaceChannelFromData(scope, channelId, structuredClone(row)), revision: FIXTURE_REVISION });
@@ -1200,6 +1213,7 @@ function workspaceRepositories(documents, write, transactional) {
             },
         }),
         projectMembers: projectMemberRepository(documents, write, mergeDocument),
+        projectMembershipGrants: projectMembershipGrantRepository(documents, write, mergeDocument),
         agentIdentities: partialRepository("workspaces.agentIdentities", {
             get: async (uid) => {
                 const row = documents.get(`agents/${uid}`);

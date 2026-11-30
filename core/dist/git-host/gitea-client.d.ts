@@ -1,6 +1,6 @@
 export declare const GITEA_URL: string;
 export declare function getToken(): string;
-export declare function giteaApi(org: string, path: string, method?: string, body?: unknown): Promise<unknown>;
+export declare function giteaApi(org: string, path: string, method?: string, body?: unknown, signal?: AbortSignal): Promise<unknown>;
 export declare function giteaApiAs(token: string, org: string, path: string, method?: string, body?: unknown): Promise<unknown>;
 export declare function giteaApiAsAllowNotFound(token: string, org: string, path: string, method?: string, body?: unknown): Promise<unknown | null>;
 export declare function giteaApiAsUser(sudoUser: string, org: string, path: string, method?: string, body?: unknown): Promise<unknown>;

@@ -14,6 +14,7 @@ import {
   waitFor,
   waitForUserMount,
 } from "./kind-agent-round-trip.mjs";
+import { startProjectCollaboration, verifyProjectCollaboration } from "./kind-project-collaboration.mjs";
 
 export const POD_SIZING_PROFILE = "pod-s";
 export const POD_PROFILE = {
@@ -318,6 +319,7 @@ export async function run(deps, options) {
   const user = await placeOnSharedGateway(deps, options);
   const project = { uid: user.id, ...await giveProject(deps, options, user.id, "Harbor") };
   const active = await giveProject(deps, options, user.id, "Tide");
+  const collaboration = options.teammate ? await startProjectCollaboration(deps, options, active.slug) : null;
 
   deps.setSizingProfile(POD_SIZING_PROFILE, POD_PROFILE);
   log(`Set sizing profile ${POD_SIZING_PROFILE} to a pod with a ${POD_PROFILE.computer.homeSizeGiB} GiB home`);
@@ -329,7 +331,7 @@ export async function run(deps, options) {
   log(`Gave ${options.user} isolated gateway ${gatewayId} in migration ${operationId}`);
   let roundTrip;
   try {
-    roundTrip = await serveParkResumeAndRetire(deps, options, { gatewayId, operationId }, { project, active });
+    roundTrip = await serveParkResumeAndRetire(deps, options, { gatewayId, operationId }, { project, active, collaboration });
   } catch (error) {
     throw new Error(redactSecrets(`${error.message}\n${gatewayDiagnostics(deps, gatewayId)}`));
   }
@@ -357,14 +359,16 @@ async function restoreOnSharedAndMoveOut(deps, options, project, active) {
   return { secondGatewayId: gatewayId };
 }
 
-async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId }, { project, active }) {
+async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId }, { project, active, collaboration }) {
   const { log, clock } = deps;
   await waitForWorkspaceIdentities(deps, gatewayId);
   await waitForUserMount(deps, options, gatewayId);
   await waitForMigration(deps, operationId, gatewayId);
   requireBoundHome(deps, gatewayId);
+  if (collaboration) await verifyProjectCollaboration(deps, collaboration, "after the owner moved to an isolated gateway");
   const roundTrip = await coachRoundTrip(deps, options,
-    { sql: GATEWAY_LEDGER_SQL, variables: { gateway: gatewayId }, caller: `isolated gateway ${gatewayId}` });
+    { sql: GATEWAY_LEDGER_SQL, variables: { gateway: gatewayId }, caller: `isolated gateway ${gatewayId}` },
+    collaboration?.owner.chat);
   deps.sql(ARCHIVE_PROJECT_SQL, { uid: project.uid, project: project.slug });
   log(`Archived ${options.user}'s project ${project.slug} while they are on ${gatewayId}`);
 
@@ -391,6 +395,7 @@ async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId 
   const returning = deps.fleet(["user", "migrate", options.user, `--to=${options.gateway}`, "--apply"]).response;
   await waitForMigration(deps, migrationOperationId(returning, `user migrate --to=${options.gateway}`), options.gateway);
   await waitForUserMount(deps, options, options.gateway, BOOT_TIMEOUT_MS);
+  if (collaboration) await verifyProjectCollaboration(deps, collaboration, "after the owner returned to the shared gateway");
   await waitFor(() => {
     const gateway = (deps.fleet(["gateway", "ls"]).gateways ?? []).find(entry => entry.gatewayId === gatewayId);
     return Array.isArray(gateway?.mountedUsers) && gateway.mountedUsers.length === 0;
@@ -448,7 +453,7 @@ export function isolatedDependencies(base, options) {
 }
 
 async function main() {
-  const options = parseArgs(process.argv.slice(2));
+  const options = parseArgs(process.argv.slice(2), { allowTeammate: true });
   const base = await kindDependencies(options);
   try {
     const deps = isolatedDependencies(base, options);

@@ -71,6 +71,25 @@ export interface WorkspaceProjectMembersRepository {
     put(member: WorkspaceProjectMemberInput): Promise<void>;
     delete(workspaceSlug: string, projectSlug: string, uid: string): Promise<void>;
 }
+export interface ProjectMembershipGrant {
+    readonly workspaceSlug: string;
+    readonly projectSlug: string;
+    readonly uid: string;
+    readonly id: string;
+    readonly chatUserId: string;
+    readonly teamId: string;
+    readonly channelId: string;
+    readonly repo: string;
+    readonly repoId: string;
+    readonly gitUsername: string;
+    readonly manageChat: boolean;
+    readonly manageGit: boolean;
+}
+export interface ProjectMembershipGrantsRepository {
+    get(workspaceSlug: string, projectSlug: string, uid: string, lock?: "update"): Promise<Stored<ProjectMembershipGrant> | null>;
+    create(grant: ProjectMembershipGrant): Promise<void>;
+    delete(workspaceSlug: string, projectSlug: string, uid: string): Promise<void>;
+}
 export interface WorkspaceProject {
     readonly workspaceSlug: string;
     readonly projectSlug: string;
@@ -177,6 +196,7 @@ export interface WorkspaceRepositories {
     readonly members: WorkspaceMembersRepository;
     readonly projects: WorkspaceProjectsRepository;
     readonly projectMembers: WorkspaceProjectMembersRepository;
+    readonly projectMembershipGrants: ProjectMembershipGrantsRepository;
     readonly channels: WorkspaceChannelsRepository;
     readonly agentIdentities: UserAgentIdentitiesRepository;
     readonly activityReceipts: ActivityReceiptsRepository;

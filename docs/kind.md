@@ -274,6 +274,8 @@ text for readability. Its environment alias is `demo`; this guide uses `kind`.
 
 ## Users
 
+Once your gateway is ready, [build with a teammate](team-project.md) to try the reference Project home and review a change in Git.
+
 Add a user, then place them on the shared gateway. The platform does not place
 users on its own; until you assign one, the fleet controller logs that the user
 has no gateway.
@@ -594,6 +596,13 @@ at the same time:
 6. It requires the shared gateway to roster Tide's agent, restores Harbor and
    requires Harbor's agent rostered there too, then moves the user out again to
    a new isolated gateway and waits for that migration to succeed.
+
+With `--teammate=ada`, the isolated smoke also checks the private Tide project
+as a second user. It verifies Ada cannot see the project before Lin adds her,
+then reads the same Git commit and Mattermost review before the move, on the
+isolated gateway, and after the return. The smoke uses disposable credentials
+and the existing move. The [two-person walkthrough](team-project.md) shows how
+to do this in the browser with a change you can test yourself.
 
 The job reads the identity markers only while the gateway's container is
 running. It fails at once if they can't be read three times in a row while the

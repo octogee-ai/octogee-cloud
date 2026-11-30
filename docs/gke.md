@@ -229,6 +229,8 @@ the channel, usually within a few seconds.
 
 ## A project
 
+For the browser workflow, follow [Build with a teammate](team-project.md). The API example below shows the same project creation request.
+
 A project gives the user a channel, a Gitea repository and an agent of its
 own. Create one through the platform API. Forward it in a terminal of its own;
 its Service keeps the earlier name `octogee-api`:

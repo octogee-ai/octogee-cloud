@@ -13,7 +13,8 @@ message their agents in Mattermost and work with files in Gitea. Operators
 assign users to shared infrastructure or a dedicated gateway and move
 them between the two as their needs change.
 
-**[Try it locally](docs/getting-started.md) ·
+**[Build with a teammate](docs/team-project.md) ·
+[Try one agent locally](docs/getting-started.md) ·
 [Run the full platform](docs/kind.md) ·
 [Contribute](CONTRIBUTING.md)**
 
@@ -43,6 +44,22 @@ Read the [architecture guide](docs/architecture.md),
 [trust boundaries](docs/why-octogee-cloud.md), and
 [Admin API automation guide](docs/admin-api-automation.md).
 
+## Building with a team
+
+On the full platform, an operator provisions people with Fleet. Each person can
+then use the reference Project home to create a private project, add a teammate
+who has an account, and open its Mattermost channel and Gitea repository.
+[Build and review a change together](docs/team-project.md) follows the same
+project through a gateway move.
+
+On a shared Cloud gateway, independent users collaborate through chat and Git.
+For shell tools, move the project owner to an isolated gateway. Its owner can
+use the OpenClaw Control UI when enabled. Upstream [OpenClaw multiplayer](https://github.com/openclaw/openclaw/blob/main/docs/start/multiplayer.md)
+also supports a trusted team steering one Gateway session together. The stock
+Cloud walkthrough gives teammates project access through their individual
+accounts. The foundation uses a stock OpenClaw image. The full fleet uses a
+[pinned upstream snapshot and public overlay](docs/openclaw-compatibility.md).
+
 ## Choose a starting point
 
 | What you want to do | Start here | What you get |
@@ -61,7 +78,7 @@ See [requirements](docs/requirements.md) for tools and
 [the installation guide](docs/getting-started.md#what-you-need-to-sign-up-for)
 for accounts and model access.
 
-For published builds, start from the
+Cloud v0.3.0 was tested with Fleet v0.2.0 and predates Project home. For published builds, start from the
 [latest release](https://github.com/octogee-ai/octogee-cloud/releases/latest)
 and follow the guide included in that checkout.
 [Releasing](docs/releasing.md) explains image, chart, and package versions.

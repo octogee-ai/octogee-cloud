@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { DuplicateRecordError, FenceMismatchError, MissingRecordError } from "../../errors.js";
+import { ContentionExhaustedError, DuplicateRecordError, FenceMismatchError, MissingRecordError } from "../../errors.js";
 import type { TimeInput, WatchAggregate, WatchChange, WatchRecords, WatchRequest } from "../../store.js";
 import type { WorkspaceChannel, WorkspaceInput, WorkspaceMember, WorkspaceProjectInput } from "../../workspaces.js";
-import { createHarness, dsn, recordingListener, type PlatformStateHarness, type RecordingListener } from "./fixtures/harness.js";
+import { barrier, createHarness, dsn, recordingListener, type PlatformStateHarness, type RecordingListener } from "./fixtures/harness.js";
 
 const NOW = 1_762_500_000_000;
 const WAIT = { timeout: 20_000, interval: 20 };
@@ -97,6 +97,58 @@ describe.skipIf(!dsn)("PostgreSQL workspace repositories", { timeout: 30_000 }, 
     await vi.waitFor(() => expect(snapshotOf(listener)).toBeDefined(), WAIT);
     return listener;
   }
+
+  it.each([false, true])("serializes membership writers and recovers the grant after disconnect = %s", async (disconnect) => {
+    await harness.store.workspaces.records.put(workspace("acme", "u1"));
+    await harness.store.workspaces.projects.put(project("acme", "demo"));
+    const key = ["acme", "demo", "u2"] as const;
+    const initial = {
+      workspaceSlug: "acme", projectSlug: "demo", uid: "u2", id: "grant-1", chatUserId: "member-2",
+      teamId: "team-acme", channelId: "chat-demo", repo: "demo", repoId: "12", gitUsername: "ws-lin",
+      manageChat: true, manageGit: false,
+    };
+    await harness.store.workspaces.projectMembershipGrants.create(initial);
+    const acquired = barrier(2);
+    const interrupted = barrier(2);
+    const firstResult = harness.store.transaction({ label: "host call interrupted", maxAttempts: 1 }, async (tx) => {
+      expect(await tx.workspaces.projectMembershipGrants.get(...key, "update")).toMatchObject(initial);
+      await acquired();
+      await interrupted();
+      await tx.workspaces.projectMembers.put({
+        workspaceSlug: key[0], projectSlug: key[1], uid: key[2], role: "member", joinedAt: NOW,
+      });
+    }).catch((error: unknown) => error);
+    await acquired();
+    const reopen = harness.openStore();
+    const secondResult = reopen.transaction({ label: "revoke provisional grant", maxAttempts: 1 }, async (tx) => {
+      const grant = await tx.workspaces.projectMembershipGrants.get(...key, "update");
+      await tx.workspaces.projectMembershipGrants.delete(...key);
+      return grant;
+    }).catch((error: unknown) => error);
+    try {
+      await vi.waitFor(async () => {
+        const rows = await harness.query(
+          "SELECT wait_event_type FROM pg_stat_activity WHERE application_name = $1 AND wait_event_type = 'Lock'",
+          [harness.applicationName],
+        );
+        expect(rows).toHaveLength(1);
+      }, { timeout: 2_000, interval: 20 });
+      if (disconnect) expect(await harness.terminate("idle in transaction")).toBe(1);
+    } finally {
+      await interrupted();
+    }
+    if (disconnect) {
+      expect(await firstResult).toBeInstanceOf(Error);
+      expect(await secondResult).toMatchObject(initial);
+      expect(await reopen.workspaces.projectMembershipGrants.get(...key)).toBeNull();
+      expect(await reopen.workspaces.projectMembers.get(...key)).toBeNull();
+    } else {
+      expect(await firstResult).toBeUndefined();
+      expect(await secondResult).toBeInstanceOf(ContentionExhaustedError);
+      expect(await reopen.workspaces.projectMembershipGrants.get(...key)).toMatchObject(initial);
+      expect(await reopen.workspaces.projectMembers.get(...key)).toMatchObject({ uid: key[2] });
+    }
+  });
 
   describe("records", () => {
     it("looks up Mattermost teams and rejects ambiguous matches", async () => {

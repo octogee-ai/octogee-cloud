@@ -31,6 +31,7 @@ export type PlatformAggregate =
   | "workspace-member"
   | "workspace-project"
   | "workspace-project-member"
+  | "project-membership-grant"
   | "workspace-channel"
   | "activity-receipt"
   | "builder-agent-identity"

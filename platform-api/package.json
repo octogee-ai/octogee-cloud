@@ -352,7 +352,7 @@
   },
   "scripts": {
     "prebuild": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
-    "build": "tsc && tsc-alias -p tsconfig.json && npm run verify:no-alias-leakage",
+    "build": "tsc && tsc-alias -p tsconfig.json && cp -R src/project-home dist/octogee-api/src/ && npm run verify:no-alias-leakage",
     "build:watch": "tsc --watch",
     "start": "node dist/octogee-api/src/main.js",
     "start:npm-cache-proxy": "node dist/octogee-api/src/npm-cache-proxy.js",

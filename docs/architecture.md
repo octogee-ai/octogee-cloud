@@ -246,6 +246,23 @@ fails if a platform entrypoint loads the Firebase SDK.
   signatures. A broker releases a credential only after checking which gateway
   is asking and which user that gateway serves.
 
+### User authentication without Firebase
+
+The stock platform installs a [`UserIdentityProvider`](../core/src/user-identity-provider.ts).
+Its `verifyBearer` method identifies the caller, and `loadUser` loads the Cloud
+account. By default the API verifies the user's session or personal access
+token with Mattermost and maps the immutable Mattermost account ID to the
+provisioned platform UID. PostgreSQL holds the account and project membership.
+Gitea uses its own sign-in. Project home uses the Mattermost session and the
+same user-facing API as any other client.
+
+For an external OIDC issuer, set `octogee-api.oidc.issuer`, `.audience`, and
+`.jwksUri` in the Helm values. The [OIDC adapter](../platform-api/src/lib/oidc-user-identity-provider.ts)
+checks signed ID tokens and uses the subject (`sub`) as the platform UID, so
+provision the account under that UID. Opaque Mattermost tokens still use the
+Mattermost adapter. An application using OIDC supplies its own browser sign-in
+flow. Operator sign-in for Fleet uses a [separate identity interface](../core/src/identity-provider.ts).
+
 ## Replaceable parts
 
 [Requirements](requirements.md#plug-in-points) lists the parts an install can

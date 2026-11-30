@@ -304,6 +304,8 @@ with `--env=eks`, namespace `octogee` and the kubeconfig in `$STATE`.
 
 ## Talk to the agent
 
+To create a project and review a change together, follow [Build with a teammate](team-project.md).
+
 Issue the user's passwords, forward Mattermost, and sign in at
 <http://localhost:8065> as `lin`:
 
