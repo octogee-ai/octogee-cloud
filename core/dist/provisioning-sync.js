@@ -256,8 +256,6 @@ export function createProvisioningSync(deps) {
     async function recordMirror(resource, outcome) {
         const uid = resource.uid;
         counters.mirrors[outcome] += 1;
-        if (outcome !== "chat-id-mismatch" && outcome !== "slug-mismatch")
-            refusals.delete(uid);
         const notice = MIRROR_NOTICES[outcome];
         if (notice !== undefined)
             deps.log(notice(uid));
@@ -266,6 +264,8 @@ export function createProvisioningSync(deps) {
             refusals.set(uid, { uid, outcome, reason, since: refusals.get(uid)?.since ?? new Date(now()).toISOString() });
             deps.log(`[provisioning] ❌ not mirroring ${uid}: ${reason}`);
         }
+        else
+            refusals.delete(uid);
     }
     const mirrors = createKeyedRetryQueue({
         concurrency: PROVISIONING_SYNC_CONCURRENCY,
@@ -273,11 +273,10 @@ export function createProvisioningSync(deps) {
         retryDelayMs,
         process: async (uid) => {
             const resource = cache.get(uid);
-            if (resource === undefined) {
+            if (resource === undefined)
                 refusals.delete(uid);
-                return;
-            }
-            await recordMirror(resource, await mirrorUserProvisioning(deps, resource));
+            else
+                await recordMirror(resource, await mirrorUserProvisioning(deps, resource));
         },
         onError: (uid, error, attempts) => {
             counters.mirrors.failed += 1;
