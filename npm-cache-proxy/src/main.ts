@@ -1,12 +1,15 @@
 import { GoogleAuth } from "google-auth-library";
 
 import { internalFetch } from "@octogee/core/internal-fetch";
-import { logger } from "@octogee/core/http/logging";
+import { logger, setLogService } from "@octogee/core/http/logging";
 import {
   NPM_CACHE_CAPABILITY_AUDIENCE,
   type NpmCacheCapabilityAuthorization,
-} from "./lib/npm-cache-capabilities.js";
-import { createNpmCacheProxyApp } from "./npm-cache-proxy-app.js";
+} from "@octogee/shared/types/fleet-broker";
+
+import { createNpmCacheProxyApp } from "./app.js";
+
+setLogService("npm-cache-proxy");
 
 const PORT = Number(process.env.PORT ?? "3005");
 const NAMESPACE = process.env.K8S_NAMESPACE ?? "octogee";

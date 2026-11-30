@@ -1,8 +1,9 @@
 import { describe, expect, it } from "vitest";
 
+import { NPM_CACHE_CAPABILITY_AUDIENCE } from "@octogee/shared/types/fleet-broker";
+
 import {
   InMemoryNpmCacheCapabilityStore,
-  NPM_CACHE_CAPABILITY_AUDIENCE,
   NPM_CACHE_CAPABILITY_ISSUE_INTERVAL_MS,
   NPM_CACHE_CAPABILITY_MAX_REQUESTS,
   NPM_CACHE_CAPABILITY_TTL_MS,

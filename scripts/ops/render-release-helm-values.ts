@@ -33,6 +33,7 @@ export async function renderReleaseHelmValues(sourceSha: string, authority?: Pic
     opsAgent: { image: image("platform", "octogee-ops-agent") },
     "gateway-edge": { image: edge },
     ...("provisioning-service" in manifest.surfaces.platform ? { provisioningService: { image: image("platform", "provisioning-service") } } : {}),
+    ...("npm-cache-proxy" in manifest.surfaces.platform ? { npmCacheProxy: { image: image("platform", "npm-cache-proxy") } } : {}),
     "glm-controller": {
       image: image("platform", "glm-controller"),
       platformRelease: {

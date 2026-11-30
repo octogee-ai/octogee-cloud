@@ -41,6 +41,11 @@
       "run": "cd llm-broker\nnpm run typecheck\nnpm test\n"
     },
     {
+      "name": "npm-cache-proxy",
+      "installs": "npm-cache-proxy",
+      "run": "cd npm-cache-proxy\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm test\n"
+    },
+    {
       "name": "platform-api",
       "installs": "shared llm-broker platform-api",
       "builds": "llm-broker",

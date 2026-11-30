@@ -18,6 +18,7 @@ updates:
       - /gateway/extensions/platform/octogee-workspace-tools
       - /gateway/isolated-toolchain
       - /llm-broker
+      - /npm-cache-proxy
       - /platform-api
       - /gateway-supervisor
       - /scripts

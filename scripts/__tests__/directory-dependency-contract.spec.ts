@@ -131,15 +131,17 @@ describe("directory dependency repository contract", () => {
     }
     expectLastBefore(api, "COPY platform-api/.npmrc", apiRuntimeInstall);
 
-    const broker = dockerfile("llm-broker/Dockerfile");
-    for (const source of ["core", "shared"]) {
-      expectBefore(dockerStage(broker, "builder"), `COPY ${source}/package.json`, "RUN npm ci --ignore-scripts");
-      expectBefore(dockerStage(broker, "builder"), `COPY ${source}/dist`, "RUN npm ci --ignore-scripts");
-      expectLastBefore(broker, `COPY ${source}/package.json`, "RUN npm ci --omit=dev");
-      expectLastBefore(broker, `COPY ${source}/dist`, "RUN npm ci --omit=dev");
+    for (const service of ["llm-broker", "npm-cache-proxy"]) {
+      const image = dockerfile(`${service}/Dockerfile`);
+      for (const source of ["core", "shared"]) {
+        expectBefore(dockerStage(image, "builder"), `COPY ${source}/package.json`, "RUN npm ci --ignore-scripts");
+        expectBefore(dockerStage(image, "builder"), `COPY ${source}/dist`, "RUN npm ci --ignore-scripts");
+        expectLastBefore(image, `COPY ${source}/package.json`, "RUN npm ci --omit=dev");
+        expectLastBefore(image, `COPY ${source}/dist`, "RUN npm ci --omit=dev");
+      }
+      expectBefore(dockerStage(image, "builder"), `COPY ${service}/.npmrc`, "RUN npm ci --ignore-scripts");
+      expectLastBefore(image, `COPY ${service}/.npmrc`, "RUN npm ci --omit=dev");
     }
-    expectBefore(dockerStage(broker, "builder"), "COPY llm-broker/.npmrc", "RUN npm ci --ignore-scripts");
-    expectLastBefore(broker, "COPY llm-broker/.npmrc", "RUN npm ci --omit=dev");
 
     const edge = dockerfile("gateway-edge/Dockerfile");
     for (const source of ["core", "shared"]) {
@@ -161,7 +163,7 @@ describe("directory dependency repository contract", () => {
     expectBefore(glm, "COPY fleet-controller/.npmrc", "RUN npm ci");
   });
 
-  it.each(["platform-api", "llm-broker"])("builds the %s image without the product tree or an overlay", (service) => {
+  it.each(["platform-api", "llm-broker", "npm-cache-proxy"])("builds the %s image without the product tree or an overlay", (service) => {
     expect(dockerfile(`${service}/Dockerfile`)).not.toMatch(/--from=(?:product|overlay)\b/);
   });
 

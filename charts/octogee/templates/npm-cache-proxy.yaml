@@ -1,5 +1,4 @@
 {{- if .Values.npmCacheProxy.enabled }}
-{{- $api := index .Values "octogee-api" -}}
 ---
 apiVersion: v1
 kind: ServiceAccount
@@ -46,9 +45,8 @@ spec:
           type: RuntimeDefault
       containers:
         - name: npm-cache-proxy
-          image: "{{ required "octogee-api.image.repository is required" $api.image.repository }}:{{ required "octogee-api.image.tag is required" $api.image.tag }}@{{ required "octogee-api.image.digest is required" $api.image.digest }}"
+          image: "{{ required "npmCacheProxy.image.repository is required" .Values.npmCacheProxy.image.repository }}:{{ required "npmCacheProxy.image.tag is required" .Values.npmCacheProxy.image.tag }}@{{ required "npmCacheProxy.image.digest is required" .Values.npmCacheProxy.image.digest }}"
           imagePullPolicy: Always
-          command: [node, dist/octogee-api/src/npm-cache-proxy.js]
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

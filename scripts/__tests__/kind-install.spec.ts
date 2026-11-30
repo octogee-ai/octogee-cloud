@@ -102,6 +102,7 @@ describe("kind-install.sh", () => {
     expect(values["glm-controller"].platformRelease).toMatchObject({ sourceSha: PUBLISHED, gatewayImageTag: `bbbbbbb@${ARM64}` });
     expect(values["octogee-api"].replicas).toBeUndefined();
     expect(values).not.toHaveProperty("mattermost");
+    expect(values).not.toHaveProperty("npmCacheProxy");
   });
 
   const manifest = (sha = CHECKOUT, images = IMAGES) => {
@@ -137,6 +138,15 @@ describe("kind-install.sh", () => {
     expect(copies().sort()).toEqual(extra.map((name, index) =>
       `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:ccccccc ${REGISTRY}/${name}@sha256:${String(index + 3).repeat(64)}`).sort());
     expect(json("images.yaml").global.computer.bridge.image).toEqual({ repository: "localhost:5001/octogee/vm-bridge", tag: "ccccccc", digest: `sha256:${"8".repeat(64)}` });
+  });
+
+  it("copies the npm cache proxy image only when asked, and points the proxy at it", () => {
+    const extra = [...IMAGES, "npm-cache-proxy"];
+    const result = run(["up", "--pull", `--manifest=${manifest(CHECKOUT, extra)}`, `--images=${extra.join(",")}`], "x86_64");
+    expect(result.status, result.stderr).toBe(0);
+    expect(copies()).toContain(
+      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/npm-cache-proxy:ccccccc ${REGISTRY}/npm-cache-proxy@sha256:${"8".repeat(64)}`);
+    expect(json("images.yaml").npmCacheProxy).toEqual({ image: { repository: "localhost:5001/octogee/npm-cache-proxy", tag: "ccccccc", digest: `sha256:${"8".repeat(64)}` } });
   });
 
   it("refuses the isolated gateway image on an arm64 host before copying any image", () => {

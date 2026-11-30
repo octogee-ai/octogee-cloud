@@ -6,7 +6,7 @@ export { collectChannelBindings, CorruptStoredFieldError, projectCheckoutScopeFo
 import { builderActivateOperationId } from "@octogee/shared/types/isolated-operation-ids";
 import { CHECKPOINT_CURSOR_HEADER, createVmCheckpointWaiter, vmCheckpointCursor, vmRuntimeCheckpointSignal } from "../lib/vm-checkpoint-watch.js";
 import { brokerRequestLimit } from "../middleware/broker-request-limit.js";
-import { isBlobObjectVersion } from "@octogee/shared/types/fleet-broker";
+import { isBlobObjectVersion, NPM_CACHE_CAPABILITY_AUDIENCE } from "@octogee/shared/types/fleet-broker";
 import { gcsBlobStore, runtimeBlobStore } from "../lib/runtime-blob-store.js";
 import type { WorkspaceProject } from "@octogee/core/platform-state";
 import { isolatedBootMode } from "@octogee/core/isolated-prelaunch";
@@ -168,7 +168,6 @@ import {
 } from "../lib/project-agent-membership.js";
 import {
   InMemoryNpmCacheCapabilityStore,
-  NPM_CACHE_CAPABILITY_AUDIENCE,
   NpmCacheCapabilityIssueError,
   npmCacheProxyRegistryUrl,
   type NpmCacheCapabilityStore,

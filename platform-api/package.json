@@ -233,10 +233,6 @@
       "types": "./dist/octogee-api/src/model-credentials/provider-probe.d.ts",
       "default": "./dist/octogee-api/src/model-credentials/provider-probe.js"
     },
-    "./npm-cache-proxy": {
-      "types": "./dist/octogee-api/src/npm-cache-proxy.d.ts",
-      "default": "./dist/octogee-api/src/npm-cache-proxy.js"
-    },
     "./routes/admin": {
       "types": "./dist/octogee-api/src/routes/admin.d.ts",
       "default": "./dist/octogee-api/src/routes/admin.js"
@@ -355,7 +351,6 @@
     "build": "tsc && tsc-alias -p tsconfig.json && cp -R src/project-home dist/octogee-api/src/ && npm run verify:no-alias-leakage",
     "build:watch": "tsc --watch",
     "start": "node dist/octogee-api/src/main.js",
-    "start:npm-cache-proxy": "node dist/octogee-api/src/npm-cache-proxy.js",
     "dev": "OCTOGEE_ALLOW_LOCAL_ORIGINS=true tsx watch src/main.ts",
     "pretest": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "test": "vitest run --exclude 'src/__tests__/**/*.emulator.spec.ts'",

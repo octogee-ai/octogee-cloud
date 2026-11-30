@@ -1,12 +1,13 @@
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 
-import type { NpmCacheCapabilityAuthorization } from "./lib/npm-cache-capabilities.js";
+import type { NpmCacheCapabilityAuthorization } from "@octogee/shared/types/fleet-broker";
+
 import {
   createNpmCacheProxyApp,
   safeRegistryTarget,
   type NpmCacheProxyEvent,
-} from "./npm-cache-proxy-app.js";
+} from "./app.js";
 
 const CAPABILITY = "c".repeat(43);
 const GOOGLE_TOKEN = "google-access-token-secret";
