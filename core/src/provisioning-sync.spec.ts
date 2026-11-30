@@ -551,13 +551,21 @@ describe("platform chat secrets", () => {
     expect(instance.mirrorRefusals()).toEqual([expect.objectContaining({ uid: "u1", outcome: "chat-id-mismatch" })]);
   });
 
-  it("drops the refusal of a user who is removed", async () => {
+  it("drops the refusal of a user who is removed, without waiting for a resync", async () => {
     const instance = await refusedUser();
 
     await deleteUser("u1");
     await until(() => instance.counters.deletes.deleted === 1);
+
+    expect(instance.mirrorRefusals()).toEqual([]);
+  });
+
+  it("drops the refusal of a user who is being erased once a resync mirrors them again", async () => {
+    const instance = await refusedUser();
+
+    await markCloudTeardown(store(), "u1");
     await instance.resync();
-    await until(() => instance.mirrorRefusals().length === 0);
+    await until(() => instance.counters.mirrors["being-erased"] >= 1);
 
     expect(instance.mirrorRefusals()).toEqual([]);
   });
