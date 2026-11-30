@@ -206,8 +206,11 @@ returns the row to parked with its attempts, running no other step. When the
 pass cannot read the git host's key list, every row it was due to process backs
 off, so the wait doubles with each failed listing up to 6 hours: a released or
 put row records the failure as below, and a row that was only to be observed
-keeps its condition and takes the backoff alone. A successful observation of a
-registered row clears it. A put for a
+keeps its condition and takes the backoff alone. When the list the pass reads
+again to confirm its writes fails, a put row the pass registered, or whose key
+another row of the pass moved, records the failure as below; a put row the
+first list showed already holding its key is recorded registered. A successful
+observation of a registered row clears it. A put for a
 user whose git account does not exist yet is refused once with `GitNotReady`
 and logged. A put that marked a running attempt dirty is
 therefore still processed when that attempt's lease expires on its last

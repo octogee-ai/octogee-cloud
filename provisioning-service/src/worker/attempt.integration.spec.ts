@@ -833,6 +833,54 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     expect(hostCalls("registerKey")).toBe(1);
   });
 
+  function failSecondListing() {
+    const list = harness.git.listKeys.bind(harness.git);
+    let listings = 0;
+    vi.spyOn(harness.git, "listKeys").mockImplementation(async (...args) => {
+      listings += 1;
+      if (listings === 2) harness.git.host.failNext("listKeys", "transient");
+      return list(...args);
+    });
+  }
+
+  it("keeps a put row the pass saw holding its key registered when a later row's register leaves the confirming listing failed", async () => {
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await putKey("u1", "gateway-a/pod-a", KEY_A);
+    await untilSettled(harness);
+    await parkUser();
+    failSecondListing();
+
+    const held = await putKey("u1", "gateway-a/pod-a", KEY_A);
+    const added = await putKey("u1", "gateway-a/pod-b", KEY_B);
+    expect(await harness.service.worker.tick()).toBe(1);
+    await harness.service.worker.drain();
+
+    expect(registered(await readKey("u1", "gateway-a/pod-a"), held.body.putSequence)).toBe(true);
+    expect(await keyRow("gateway-a/pod-a")).toMatchObject({ refusals: 0, retry_after: null });
+    expect(await keyRow("gateway-a/pod-b")).toMatchObject({ refusals: 1, conditions: [expect.objectContaining({ status: "Unknown", reason: "GitKeyFailed" })] });
+    expect(harness.log.lines.some((line) => line.level === "error" && line.message.startsWith("confirming a parked user's git keys on the git host failed"))).toBe(true);
+
+    await backoffPasses();
+    await untilSettled(harness);
+    expect(registered(await readKey("u1", "gateway-a/pod-b"), added.body.putSequence)).toBe(true);
+    expect(hostCalls("registerKey")).toBe(2);
+  });
+
+  it("does not keep a put row registered when a later row of the pass adopted its key and the confirming listing failed", async () => {
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await putKey("u1", "gateway-a/pod-a", KEY_A);
+    await untilSettled(harness);
+    await parkUser();
+    failSecondListing();
+
+    await putKey("u1", "gateway-a/pod-a", KEY_A);
+    await putKey("u1", "gateway-a/pod-b", KEY_A);
+    expect(await harness.service.worker.tick()).toBe(1);
+    await harness.service.worker.drain();
+
+    expect(await keyRow("gateway-a/pod-a")).toMatchObject({ conditions: [expect.objectContaining({ status: "Unknown", reason: "GitKeyFailed" })] });
+  });
+
   it("waits for a row's backoff before releasing its old key again after that release failed", async () => {
     await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
     await putKey("u1", "gateway-a/pod-a", KEY_A);
