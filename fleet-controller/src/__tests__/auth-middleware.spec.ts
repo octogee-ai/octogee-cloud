@@ -100,7 +100,7 @@ describe("createRequireAdmin", () => {
     const app = buildApp({
       verifyIdToken: async () => ({ uid: "alice" }),
       store: {
-        users: { alice: { email: "alice@octogee.com" } },
+        users: { alice: { email: "alice@example.com" } },
         configs: {},
       },
     });
@@ -156,7 +156,7 @@ describe("createRequireAdmin", () => {
     const app = buildApp({
       verifyIdToken: async () => ({ uid: "alice" }),
       store: {
-        users: { alice: { email: "alice@octogee.com" } },
+        users: { alice: { email: "alice@example.com" } },
         configs: { alice: { role: "user" } },
       },
     });
@@ -170,7 +170,7 @@ describe("createRequireAdmin", () => {
     const app = buildApp({
       verifyIdToken: async () => ({ uid: "alice" }),
       store: {
-        users: { alice: { email: "alice@octogee.com" } },
+        users: { alice: { email: "alice@example.com" } },
         configs: { alice: { role: "operator" } },
       },
     });
@@ -186,7 +186,7 @@ describe("createRequireAdmin", () => {
       store: {
         users: {
           alice: {
-            email: "alice@octogee.com",
+            email: "alice@example.com",
             accountLifecycle: { status: "deletion_scheduled" },
           },
         },
@@ -202,7 +202,7 @@ describe("createRequireAdmin", () => {
 
   it("returns 500 when Firestore throws on the role lookup", async () => {
     const app = express();
-    const seed: Seed = { users: { alice: { email: "alice@octogee.com" } }, configs: { alice: { role: "admin" } } };
+    const seed: Seed = { users: { alice: { email: "alice@example.com" } }, configs: { alice: { role: "admin" } } };
     const store = seededStore(seed);
     vi.spyOn(store.users.records, "get").mockRejectedValue(new Error("firestore unreachable"));
     app.use(
@@ -227,7 +227,7 @@ describe("createRequireAdmin", () => {
     const app = buildApp({
       verifyIdToken: async () => ({ uid: "alice" }),
       store: {
-        users: { alice: { email: "alice@octogee.com" } },
+        users: { alice: { email: "alice@example.com" } },
         configs: { alice: { role: "admin" } },
       },
     });
@@ -238,7 +238,7 @@ describe("createRequireAdmin", () => {
     expect(res.body).toEqual({
       uid: "alice",
       isAdmin: true,
-      email: "alice@octogee.com",
+      email: "alice@example.com",
     });
   });
 });

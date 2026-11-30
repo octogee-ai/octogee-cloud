@@ -76,7 +76,7 @@ function mkOp(overrides: Partial<OperationRecord>): OperationRecord {
     id: "op-1",
     kind: "migrate-user",
     status: "running",
-    createdBy: "admin@octogee.com",
+    createdBy: "admin@example.com",
     createdAt: 1_000,
     startedAt: 4_000,
     completedAt: null,
@@ -2727,7 +2727,7 @@ describe("a returned VM's scheduler custody at the next activation", () => {
     custody.store(VM).jobs.clear();
     custody.store(SHARED).add({ agentId: COACH, name: CHECK, enabled: true });
     custody.store(VM).migrate({ operationId: liveScheduler, phase: "hold", agentIds: [COACH] });
-    vm.journal("op-live", { kind: "migrate-user", status: "running", createdBy: "admin@octogee.com", createdAt: 2_000, startedAt: 3_000,
+    vm.journal("op-live", { kind: "migrate-user", status: "running", createdBy: "admin@example.com", createdAt: 2_000, startedAt: 3_000,
       input: { uid: "uid-alice", fromGatewayId: VM, toGatewayId: SHARED }, steps: [] });
     return liveScheduler;
   }

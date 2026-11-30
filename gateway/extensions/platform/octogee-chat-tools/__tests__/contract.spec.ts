@@ -53,7 +53,7 @@ vi.mock("../session-context-client.js", async (importOriginal) => {
 });
 
 const config = {
-  siteUrl: "https://mattermost-test.octogee.com",
+  siteUrl: "https://mattermost-test.example.com",
 };
 
 interface RegisteredFactory {

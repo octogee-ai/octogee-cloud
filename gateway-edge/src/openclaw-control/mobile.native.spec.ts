@@ -71,7 +71,7 @@ it.skipIf(!source).each(['ios', 'android'])(
           mode: 'local',
           port: nativePort,
           bind: 'loopback',
-          publicOrigin: 'https://api.octogee.com',
+          publicOrigin: 'https://api.example.com',
           controlUi: { enabled: true, root: uiRoot, basePath: '/g/walter/openclaw' },
           trustedProxies: ['127.0.0.1', '::1'],
           auth: {
@@ -159,7 +159,7 @@ it.skipIf(!source).each(['ios', 'android'])(
         GATEWAY_CLASS: 'isolated',
         GATEWAY_PROFILE: 'isolated',
         OPENCLAW_CONTROL_IDENTITY: 'per-user',
-        API_PUBLIC_URL: 'https://api.octogee.com',
+        API_PUBLIC_URL: 'https://api.example.com',
         OPENCLAW_GATEWAY_URL: `http://127.0.0.1:${nativePort}`,
         OPENCLAW_DIR: root,
       };
@@ -168,7 +168,7 @@ it.skipIf(!source).each(['ios', 'android'])(
         'x-octogee-proxy': '1',
         'x-forwarded-for': '203.0.113.20',
         'x-forwarded-proto': 'https',
-        origin: 'https://api.octogee.com',
+        origin: 'https://api.example.com',
       });
       const identity = createOpenClawControlProxyIdentity({
         env,
@@ -249,7 +249,7 @@ it.skipIf(!source).each(['ios', 'android'])(
       const response = await request(`http://127.0.0.1:${port}`).post(`${mount}/setup`).send({});
       expect(response.status, JSON.stringify(response.body)).toBe(200);
       const setup = JSON.parse(Buffer.from(response.body.setupCode, 'base64url').toString());
-      expect(setup.url).toBe(`wss://api.octogee.com/g/walter/openclaw/mobile/${ID}`);
+      expect(setup.url).toBe(`wss://api.example.com/g/walter/openclaw/mobile/${ID}`);
       expect(binding.bootstrapHash).toBe(mobileDigest(setup.bootstrapToken));
       const phone = generateIdentity();
       async function connect(

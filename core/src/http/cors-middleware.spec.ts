@@ -31,8 +31,8 @@ describe("corsMiddleware", () => {
     delete process.env.OCTOGEE_ALLOW_LOCAL_ORIGINS;
     const prod = await request(corsApp())
       .get("/probe")
-      .set("Origin", "https://app.octogee.com")
-      .expect("Access-Control-Allow-Origin", "https://app.octogee.com")
+      .set("Origin", "https://app.example.com")
+      .expect("Access-Control-Allow-Origin", "https://app.example.com")
       .expect("Access-Control-Allow-Credentials", "true")
       .expect(200);
     expect(prod.body).toEqual({ ok: true });

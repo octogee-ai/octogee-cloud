@@ -14,7 +14,7 @@ beforeAll(() => {
     throw new Error(`octogee-gateway chart not found at ${CHART_PATH}`);
   }
 
-spawnSync("helm", ["template", "warmup", CHART_PATH, "--set", "gatewayId=warmup", "--set", "imageTag=warmup", "--set", "image.repository=registry.example/octogee-gateway", "--set", "gatewayEdge.image.repository=registry.example/gateway-edge", "--set", "env.mmSiteUrl=https://example.com", "--set", "env.mmInternalUrl=http://example", "--set", "gatewayEdge.publicAppOrigins[0]=https://app-test.octogee.com"], { encoding: "utf-8" });
+spawnSync("helm", ["template", "warmup", CHART_PATH, "--set", "gatewayId=warmup", "--set", "imageTag=warmup", "--set", "image.repository=registry.example/octogee-gateway", "--set", "gatewayEdge.image.repository=registry.example/gateway-edge", "--set", "env.mmSiteUrl=https://example.com", "--set", "env.mmInternalUrl=http://example", "--set", "gatewayEdge.publicAppOrigins[0]=https://app-test.example.com"], { encoding: "utf-8" });
 }, 60_000);
 
 const REQUIRED_VALUES: Record<string, string> = {
@@ -24,7 +24,7 @@ const REQUIRED_VALUES: Record<string, string> = {
   "gatewayEdge.image.repository": "registry.example/gateway-edge",
   "env.mmSiteUrl": "https://mm-test.example.com",
   "env.mmInternalUrl": "http://mattermost.octogee-test.svc.cluster.local:8065",
-  "gatewayEdge.publicAppOrigins[0]": "https://app-test.octogee.com",
+  "gatewayEdge.publicAppOrigins[0]": "https://app-test.example.com",
 };
 
 function helmTemplate(
@@ -979,11 +979,11 @@ describe("charts/octogee-gateway/ — gateway-edge sidecar (chat-proxy folded in
 describe("charts/octogee-gateway/ — gateway container required env", () => {
   it("threads APP_URL into the gateway container for environment-correct app links", () => {
     const out = helmTemplate("octogee-gw-default", {
-      "gatewayEdge.env.APP_URL": "https://app-test.octogee.com",
+      "gatewayEdge.env.APP_URL": "https://app-test.example.com",
     });
     const dep = findDoc(out, "Deployment", "octogee-gateway-default") ?? "";
     const gw = containerBlock(dep, "gateway");
-    expect(gw).toMatch(/- name:\s*APP_URL[\s\S]*?value:\s*"https:\/\/app-test\.octogee\.com"/);
+    expect(gw).toMatch(/- name:\s*APP_URL[\s\S]*?value:\s*"https:\/\/app-test\.example\.com"/);
   });
 
   it("emits MM_INTERACTIONS_CALLBACK_BASE_URL pointing at the stable private router", () => {
@@ -1947,7 +1947,7 @@ describe("charts/octogee-gateway/ — platform secret render assertions", () => 
       "--set",
       "env.mmInternalUrl=http://x",
       "--set",
-      "gatewayEdge.publicAppOrigins[0]=https://app-test.octogee.com",
+      "gatewayEdge.publicAppOrigins[0]=https://app-test.example.com",
       "--set",
       "env.mmSiteUrl=https://x",
       // Legacy footgun: the chart no longer owns or renders gatewayEdge.secrets.
@@ -1991,7 +1991,7 @@ describe("charts/octogee-gateway/ — values.schema.json", () => {
       "--set",
       "env.mmInternalUrl=http://x",
       "--set",
-      "gatewayEdge.publicAppOrigins[0]=https://app-test.octogee.com",
+      "gatewayEdge.publicAppOrigins[0]=https://app-test.example.com",
       "--set",
       "env.mmSiteUrl=https://x",
       "--set-json",
@@ -2016,7 +2016,7 @@ describe("charts/octogee-gateway/ — values.schema.json", () => {
       "--set",
       "env.mmInternalUrl=http://x",
       "--set",
-      "gatewayEdge.publicAppOrigins[0]=https://app-test.octogee.com",
+      "gatewayEdge.publicAppOrigins[0]=https://app-test.example.com",
       "--set",
       "env.mmSiteUrl=https://x",
       "--set",

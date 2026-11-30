@@ -108,7 +108,7 @@ vi.mock("@octogee/core/platform-state", async (importOriginal) => {
 vi.mock("@octogee/core/http/auth", () => ({
   requireAdmin: (req: any, _res: any, next: any) => {
     req.uid = "admin-uid";
-    req.user = { email: "admin@octogee.com" };
+    req.user = { email: "admin@example.com" };
     next();
   },
   requireAuth: (req: any, _res: any, next: any) => {

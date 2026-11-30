@@ -59,12 +59,12 @@ describe("native connector approval authority", () => {
   it("requests native delivery to the canonical Agent DM offering only Deny, with approval in Octogee", async () => {
     const h = harness();
     h.call.mockResolvedValue({ ok: true, result: { status: "accepted", id: nativeId, expiresAtMs: 12345 } });
-    await runNativeConnectorApproval({ ...identity, operation: "create", title: "Send email", detail: "Exact preview", actionUrl: "https://app.octogee.com/settings?productivityApproval=test", coachChannelId: "c".repeat(26) },
+    await runNativeConnectorApproval({ ...identity, operation: "create", title: "Send email", detail: "Exact preview", actionUrl: "https://app.example.com/settings?productivityApproval=test", coachChannelId: "c".repeat(26) },
       { ...h, isolated: false });
     expect(h.call).toHaveBeenCalledWith("plugin.approval.request", expect.objectContaining({
       allowedDecisions: ["deny"], twoPhase: true, timeoutMs: 600_000,
       turnSourceChannel: "mattermost", turnSourceTo: `channel:${"c".repeat(26)}`,
-      turnSourceAccountId: "alice-coach", description: expect.stringContaining("https://app.octogee.com"),
+      turnSourceAccountId: "alice-coach", description: expect.stringContaining("https://app.example.com"),
     }));
   });
 

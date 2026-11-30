@@ -53,7 +53,7 @@ afterEach(async () => {
 describe("gatewaySurfaceTarget", () => {
   it("maps public api gateway paths to the selected gateway-edge sidecar route", () => {
     expect(gatewaySurfaceTarget({
-      host: "api.octogee.com",
+      host: "api.example.com",
       url: "/g/walter-green/byosub/health?probe=1",
       namespace: "octogee",
     })).toEqual({
@@ -66,7 +66,7 @@ describe("gatewaySurfaceTarget", () => {
   });
 
   it("preserves the Dashboard launch, asset, and WebSocket route shape on TEST and PROD api origins", () => {
-    for (const host of ["api-test.octogee.com", "api.octogee.com"]) {
+    for (const host of ["api-test.example.com", "api.example.com"]) {
       for (const suffix of [
         "openclaw/launch/opaque-ticket",
         "openclaw/assets/app.js?build=1",
@@ -87,7 +87,7 @@ describe("gatewaySurfaceTarget", () => {
 
   it("never selects a gateway-local preview origin, even for the preview host", () => {
     expect(gatewaySurfaceTarget({
-      host: "preview.octogee.com",
+      host: "preview.example.com",
       url: "/g/walter-green/a1b2c3d4e5f6/",
       namespace: "octogee-test",
     })).toEqual({
@@ -100,14 +100,14 @@ describe("gatewaySurfaceTarget", () => {
   });
 
   it("rejects non-locality paths and malformed gateway ids", () => {
-    expect(gatewaySurfaceTarget({ host: "api.octogee.com", url: "/api/workspace/git", namespace: "octogee" })).toBeNull();
-    expect(gatewaySurfaceTarget({ host: "api.octogee.com", url: "/g/Walter/byosub/health", namespace: "octogee" })).toBeNull();
-    expect(gatewaySurfaceTarget({ host: "preview.octogee.com", url: "/g/../token", namespace: "octogee" })).toBeNull();
-    expect(gatewaySurfaceTarget({ host: "api.octogee.com", url: "/g/%ZZ/byosub/health", namespace: "octogee" })).toBeNull();
-    expect(gatewaySurfaceTarget({ host: "api.octogee.com", url: "/g/walter/internal/openclaw/agent-control/callback", namespace: "octogee" })).toBeNull();
-    expect(gatewaySurfaceTarget({ host: "api.octogee.com", url: "/g/walter/r/3/internal/openclaw/agent-control/callback", namespace: "octogee" })).toBeNull();
-    expect(gatewaySurfaceTarget({ host: "api.octogee.com", url: "/g/walter/%69nternal/openclaw/agent-control/callback", namespace: "octogee" })).toBeNull();
-    expect(gatewaySurfaceTarget({ host: "api.octogee.com", url: "/g/walter/%2569nternal/openclaw/agent-control/callback", namespace: "octogee" })).toBeNull();
+    expect(gatewaySurfaceTarget({ host: "api.example.com", url: "/api/workspace/git", namespace: "octogee" })).toBeNull();
+    expect(gatewaySurfaceTarget({ host: "api.example.com", url: "/g/Walter/byosub/health", namespace: "octogee" })).toBeNull();
+    expect(gatewaySurfaceTarget({ host: "preview.example.com", url: "/g/../token", namespace: "octogee" })).toBeNull();
+    expect(gatewaySurfaceTarget({ host: "api.example.com", url: "/g/%ZZ/byosub/health", namespace: "octogee" })).toBeNull();
+    expect(gatewaySurfaceTarget({ host: "api.example.com", url: "/g/walter/internal/openclaw/agent-control/callback", namespace: "octogee" })).toBeNull();
+    expect(gatewaySurfaceTarget({ host: "api.example.com", url: "/g/walter/r/3/internal/openclaw/agent-control/callback", namespace: "octogee" })).toBeNull();
+    expect(gatewaySurfaceTarget({ host: "api.example.com", url: "/g/walter/%69nternal/openclaw/agent-control/callback", namespace: "octogee" })).toBeNull();
+    expect(gatewaySurfaceTarget({ host: "api.example.com", url: "/g/walter/%2569nternal/openclaw/agent-control/callback", namespace: "octogee" })).toBeNull();
   });
 
   it("defaults unmatched or missing hosts to the api surface", () => {
@@ -126,7 +126,7 @@ describe("gatewaySurfaceTarget", () => {
 describe("gatewaySurfaceTarget — revision-pinned address form", () => {
   it("parses /g/<gw>/r/<n>/… as a pinned target addressed at the STABLE service (pinned addressing is retired)", () => {
     expect(gatewaySurfaceTarget({
-      host: "api.octogee.com",
+      host: "api.example.com",
       url: "/g/default/r/7/byosub/health?probe=1",
       namespace: "octogee",
     })).toEqual({
@@ -140,7 +140,7 @@ describe("gatewaySurfaceTarget — revision-pinned address form", () => {
 
   it("keeps the service form revision-free (byte-identical to legacy DNS routing)", () => {
     expect(gatewaySurfaceTarget({
-      host: "api.octogee.com",
+      host: "api.example.com",
       url: "/g/default/byosub/health",
       namespace: "octogee",
     })).toEqual({
@@ -164,7 +164,7 @@ describe("gatewaySurfaceTarget — revision-pinned address form", () => {
       "/g/default/r/",
       "/g/default/r/07/x",
     ]) {
-      expect(gatewaySurfaceTarget({ host: "api.octogee.com", url, namespace: "octogee" })).toEqual({
+      expect(gatewaySurfaceTarget({ host: "api.example.com", url, namespace: "octogee" })).toEqual({
         invalidRevision: true,
       });
     }
@@ -172,7 +172,7 @@ describe("gatewaySurfaceTarget — revision-pinned address form", () => {
 
   it("does NOT reserve segments that merely start with r (only an exact `r` first segment)", () => {
     expect(gatewaySurfaceTarget({
-      host: "api.octogee.com",
+      host: "api.example.com",
       url: "/g/default/reports/health",
       namespace: "octogee",
     })).toEqual({
@@ -195,7 +195,7 @@ describe("createGatewayRouter — pinned addressing is retired (GATEWAY-SIMPLE-R
     const routerPort = await listen(router);
 
     const res = await requestText(`http://127.0.0.1:${routerPort}/g/default/r/7/preview/`, {
-      host: "api.octogee.com",
+      host: "api.example.com",
     });
 
     expect(res.status).toBe(404);
@@ -221,7 +221,7 @@ describe("createGatewayRouter — pinned addressing is retired (GATEWAY-SIMPLE-R
     const routerPort = await listen(router);
 
     const res = await requestText(`http://127.0.0.1:${routerPort}/g/default/byosub/health`, {
-      host: "api.octogee.com",
+      host: "api.example.com",
     });
 
     expect(res.status).toBe(200);
@@ -239,7 +239,7 @@ describe("createGatewayRouter", () => {
     const routerPort = await listen(router);
 
     const res = await requestText(`http://127.0.0.1:${routerPort}/g/default/r`, {
-      host: "api.octogee.com",
+      host: "api.example.com",
     });
     expect(res.status).toBe(400);
     expect(JSON.parse(res.body)).toEqual({ error: "invalid_revision" });
@@ -274,7 +274,7 @@ describe("createGatewayRouter", () => {
 
     const res = await fetch(`http://127.0.0.1:${routerPort}/g/walter-blue/byosub/health`, {
       method: "POST",
-      headers: { "host": "api.octogee.com", "x-router-test": "kept" },
+      headers: { "host": "api.example.com", "x-router-test": "kept" },
       body: "hello",
     });
 
@@ -309,7 +309,7 @@ describe("createGatewayRouter", () => {
 
     const startedAt = Date.now();
     const res = await requestText(`http://127.0.0.1:${routerPort}/g/fixture-m-42e59213/workspace/github/repos`, {
-      host: "api.octogee.com",
+      host: "api.example.com",
     });
 
     expect(res.status).toBe(502);
@@ -342,7 +342,7 @@ describe("createGatewayRouter", () => {
     const routerPort = await listen(router);
 
     const res = await requestText(`http://127.0.0.1:${routerPort}/g/walter-blue/byosub/health`, {
-      host: "api.octogee.com",
+      host: "api.example.com",
     });
 
     expect(res.status).toBe(502);
@@ -365,7 +365,7 @@ describe("createGatewayRouter", () => {
     const routerPort = await listen(router);
 
     const res = await requestText(`http://127.0.0.1:${routerPort}/g/walter-blue/ticket123/`, {
-      host: "preview.octogee.com",
+      host: "preview.example.com",
     });
 
     expect(res.status).toBe(200);
@@ -393,7 +393,7 @@ describe("createGatewayRouter", () => {
     const routerPort = await listen(router);
 
     const ws = new WebSocket(`ws://127.0.0.1:${routerPort}/g/walter-blue/mm/websocket`, {
-      headers: { host: "api.octogee.com" },
+      headers: { host: "api.example.com" },
     });
     const messages: string[] = [];
     ws.on("message", (data) => {
@@ -424,12 +424,12 @@ describe("createGatewayRouter", () => {
     const routerPort = await listen(router);
 
     const res = await requestText(`http://127.0.0.1:${routerPort}/g/%ZZ/byosub/health`, {
-      host: "api.octogee.com",
+      host: "api.example.com",
     });
     expect(res.status).toBe(404);
 
     const ws = new WebSocket(`ws://127.0.0.1:${routerPort}/g/%ZZ/mm/websocket`, {
-      headers: { host: "api.octogee.com" },
+      headers: { host: "api.example.com" },
     });
 
     await new Promise<void>((resolve, reject) => {
@@ -485,7 +485,7 @@ describe("createGatewayRouter socket resilience — a proxied socket error must 
 
   async function openProxiedWs(routerPort: number): Promise<WebSocket> {
     const ws = new WebSocket(`ws://127.0.0.1:${routerPort}/g/walter-blue/mm/websocket`, {
-      headers: { host: "api.octogee.com" },
+      headers: { host: "api.example.com" },
     });
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("timed out establishing proxied ws")), 2_000);
@@ -546,7 +546,7 @@ describe("createGatewayRouter socket resilience — a proxied socket error must 
     const harness = await startProxiedPair(upstream);
 
     const ws = new WebSocket(`ws://127.0.0.1:${harness.routerPort}/g/walter-blue/mm/websocket`, {
-      headers: { host: "api.octogee.com" },
+      headers: { host: "api.example.com" },
     });
     ws.on("error", () => undefined);
     await vi.waitFor(() => {
@@ -572,12 +572,12 @@ describe("createGatewayRouter socket resilience — a proxied socket error must 
 
     await expect(
       requestText(`http://127.0.0.1:${harness.routerPort}/g/walter-blue/byosub/health`, {
-        host: "api.octogee.com",
+        host: "api.example.com",
       }),
     ).rejects.toThrow();
 
     const health = await requestText(`http://127.0.0.1:${harness.routerPort}/health`, {
-      host: "api.octogee.com",
+      host: "api.example.com",
     });
     expect(health.status).toBe(200);
   });
@@ -604,7 +604,7 @@ describe("createGatewayRouter — retired internal routing headers get no specia
 
     const res = await fetch(`http://127.0.0.1:${routerPort}/g/default/workspace/git/status`, {
       headers: {
-        host: "api.octogee.com",
+        host: "api.example.com",
         "x-router-test": "kept",
         "proxy-authorization": "forged",
       },
@@ -653,7 +653,7 @@ describe("createGatewayRouter — a non-101 upstream upgrade response is forward
     const routerPort = await listen(router);
 
     const ws = new WebSocket(`ws://127.0.0.1:${routerPort}/g/walter-blue/mm/websocket`, {
-      headers: { host: "api.octogee.com" },
+      headers: { host: "api.example.com" },
     });
     try {
       return await new Promise<ForwardedResponse>((resolve, reject) => {

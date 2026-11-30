@@ -36,7 +36,7 @@ function helmTemplate(setValues: Record<string, string> = {}, chartPath = CHART_
     "octogee-glm-controller",
     chartPath,
     "--set",
-    "global.publicAppOrigins[0]=https://app-test.octogee.com",
+    "global.publicAppOrigins[0]=https://app-test.example.com",
     "--namespace=octogee-test",
   ];
   for (const [k, v] of Object.entries({ ...REQUIRED_VALUES, ...setValues })) {

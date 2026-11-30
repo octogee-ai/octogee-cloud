@@ -25,7 +25,7 @@ function harness() {
   };
   const store = createDocumentFixtureStore(docs as Record<string, Record<string, unknown>>);
   const input = { ownerUid: "owner", gatewayId: "b-alice", agentId: "octogee-alice-coach", kind: "gmail-send",
-    digest: "a".repeat(64), preview: { subject: "Private preview" }, actionUrl: "https://app.octogee.com/settings?productivityApproval=action&nonce=secret" };
+    digest: "a".repeat(64), preview: { subject: "Private preview" }, actionUrl: "https://app.example.com/settings?productivityApproval=action&nonce=secret" };
   const rpc = vi.fn().mockResolvedValue({ id: "plugin:native-request", expiresAtMs: 100_000 });
   return { docs, store, input, rpc };
 }

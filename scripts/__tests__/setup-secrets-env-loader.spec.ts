@@ -126,13 +126,13 @@ describe("setup-secrets env loader", () => {
     writeFileSync(
       envFile,
       [
-        `RESEND_FROM_EMAIL="notifications@octogee.com"`,
+        `RESEND_FROM_EMAIL="notifications@example.com"`,
         `RESEND_FROM_NAME="Octogee"`,
         `UNQUOTED_VALUE=plain`,
       ].join("\n"),
     );
 
-    expect(runLoader(envFile)).toBe("notifications@octogee.com\nOctogee\nplain\n");
+    expect(runLoader(envFile)).toBe("notifications@example.com\nOctogee\nplain\n");
   });
 
   it("preserves already-exported values when the .env file contains a blank assignment", () => {

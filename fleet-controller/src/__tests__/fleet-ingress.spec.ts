@@ -12,8 +12,8 @@ import {
   type KubectlSubprocessResult,
 } from "../fleet-ingress";
 
-const API_HOST = "api-test.octogee.com";
-const PREVIEW_HOST = "preview-test.octogee.com";
+const API_HOST = "api-test.example.com";
+const PREVIEW_HOST = "preview-test.example.com";
 const GATEWAY_EDGE_PORT = 3001;
 const PREVIEW_PORT = 9080;
 const CONFIGMAP = "octogee-edge-routes";
@@ -34,7 +34,7 @@ const BASE_RULES: IngressRule[] = [
     },
   },
   {
-    host: "git-test.octogee.com",
+    host: "git-test.example.com",
     http: {
       paths: [
         { path: "/*", pathType: "ImplementationSpecific", backend: { service: { name: "octogee-gitea-http", port: { number: 3000 } } } },
@@ -167,7 +167,7 @@ describe("mergeFleetRules", () => {
       "/g/*",
       "/health",
     ]);
-    expect(merged.find((r) => r.host === "git-test.octogee.com")!.http.paths.map((p) => p.path)).toEqual(["/*"]);
+    expect(merged.find((r) => r.host === "git-test.example.com")!.http.paths.map((p) => p.path)).toEqual(["/*"]);
   });
 
   it("keeps the static /g/* router path before the preview /* catch-all when the base preview host has one", () => {

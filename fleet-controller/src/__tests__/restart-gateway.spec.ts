@@ -10,7 +10,7 @@ function mkOp(overrides: Partial<Operation> = {}): Operation {
     id: "op-restart-1",
     kind: "restart-gateway",
     status: "pending",
-    createdBy: "admin@octogee.com",
+    createdBy: "admin@example.com",
     createdAt: 0,
     startedAt: null,
     completedAt: null,
