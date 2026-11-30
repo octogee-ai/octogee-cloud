@@ -3,6 +3,10 @@
   "title": "octogee values",
   "type": "object",
   "properties": {
+    "global": {
+      "type": "object",
+      "properties": { "requireOwnerGrants": { "type": "boolean" } }
+    },
     "previewGateway": {
       "type": "object",
       "additionalProperties": false,

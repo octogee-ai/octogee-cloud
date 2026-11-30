@@ -57,6 +57,12 @@ describe("the LLM broker on a platform-only install", () => {
     expect(variable?.valueFrom?.secretKeyRef).toEqual({ name: secret, key: "api_key", optional: true });
   });
 
+  it("requires owner grants only when explicitly enabled", () => {
+    expect(env(brokerContainer(), "LLM_BROKER_REQUIRE_OWNER_GRANTS")?.value).toBe("false");
+    const enabled = brokerContainer({ "global.requireOwnerGrants": "true" });
+    expect(env(enabled, "LLM_BROKER_REQUIRE_OWNER_GRANTS")?.value).toBe("true");
+  });
+
   it("sets a price markup only when the values name one", () => {
     expect(env(brokerContainer(), "PLATFORM_CREDIT_MARKUP_MULTIPLIER")).toBeUndefined();
     expect(env(brokerContainer({ "llmBroker.prepaidCreditMarkupMultiplier": "1.25" }), "PLATFORM_CREDIT_MARKUP_MULTIPLIER"))

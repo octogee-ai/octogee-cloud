@@ -5,6 +5,7 @@
 # ── Global values (shared across sub-charts) ────────────────────────────────
 global:
   ingressClassName: traefik
+  requireOwnerGrants: false
   nodeSelector: {}
   deploymentTargetId: ""
   deploymentProjectId: ""

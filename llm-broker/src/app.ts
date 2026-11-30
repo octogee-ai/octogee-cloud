@@ -15,9 +15,10 @@ import type {
   ModelBrokerTokenStore,
 } from "@octogee/core/model-broker/tokens";
 import type { FundedBudgetInterruptionHandler } from "@octogee/core/model-broker/budget";
-import type {
-  LiveOwnerGrantResolver,
-  OwnerModelBrokerGrant,
+import {
+  MissingOwnerModelBrokerGrantError,
+  type LiveOwnerGrantResolver,
+  type OwnerModelBrokerGrant,
 } from "@octogee/core/model-broker/limits";
 import {
   estimateModelBrokerCost,
@@ -50,7 +51,7 @@ import {
   type RailCharge,
   type RailMeter,
 } from "@octogee/core/model-broker/rails";
-import type { ModelBrokerOwnerAccessResolver } from "./owner-access.js";
+import type { ModelBrokerOwnerAccessResolver, ModelBrokerOwnerResolver } from "./owner-access.js";
 import { modelCatalogForProvider } from "@octogee/shared/types/model-catalog";
 import {
   VertexRequestError,
@@ -86,7 +87,8 @@ export interface LlmBrokerAppDeps {
   // authoritative on every call — mint-time token limits stop being load-bearing,
   // so plan changes and funded budget transitions reach the gate within one cache TTL.
   resolveGrant?: LiveOwnerGrantResolver;
-  resolveOwnerAccess?: ModelBrokerOwnerAccessResolver;
+  requireOwnerGrants?: boolean;
+  resolveOwnerAccess?: ModelBrokerOwnerAccessResolver | ModelBrokerOwnerResolver;
   // Structured gate-decision log: one line per proxied model call with the
   // owner, budget, and model routing needed to verify billing in TEST.
   log?: (msg: string, fields?: Record<string, unknown>) => void;
@@ -849,6 +851,7 @@ async function grantForRecord(
   deps: LlmBrokerAppDeps,
   record: ModelBrokerTokenRecord,
   nowMs: number,
+  requireStoredGrant: boolean,
 ): Promise<OwnerModelBrokerGrant> {
   if (record.purpose === "embeddings" || !deps.resolveGrant) {
     return {
@@ -862,6 +865,7 @@ async function grantForRecord(
     gatewayId: record.gatewayId,
     ownerUid: record.ownerUid,
     now: nowMs,
+    ...(requireStoredGrant ? { requireStoredGrant } : {}),
   });
 }
 
@@ -1466,24 +1470,28 @@ function rejectBrokerToken(
   });
 }
 
-async function ownerAllowsBrokerRequest(
+async function authorizeBrokerOwner(
   deps: LlmBrokerAppDeps,
   record: ModelBrokerTokenRecord,
   res: ExpressResponse,
-): Promise<boolean> {
-  if (!deps.resolveOwnerAccess) return true;
+): Promise<ModelBrokerTokenRecord | null> {
+  if (!deps.resolveOwnerAccess) return record;
   try {
-    const active = await deps.resolveOwnerAccess({
+    const access = await deps.resolveOwnerAccess({
       gatewayId: record.gatewayId,
       ownerUid: record.ownerUid,
     });
-    if (active) return true;
+    if (access) {
+      if (!deps.requireOwnerGrants || record.purpose !== "model") return record;
+      const ownerUid = typeof access === "string" ? access : record.ownerUid;
+      if (ownerUid) return { ...record, ownerUid };
+    }
     res.status(403).json({ error: "model broker owner is not active" });
-    return false;
+    return null;
   } catch (error) {
     reportBrokerResolutionError(deps, error);
     res.status(503).json({ error: "model broker owner resolution failed" });
-    return false;
+    return null;
   }
 }
 
@@ -1492,10 +1500,18 @@ async function resolveGrantForBrokerRequest(
   record: ModelBrokerTokenRecord,
   now: number,
   res: ExpressResponse,
+  providerKey: ModelBrokerProviderKey,
 ): Promise<OwnerModelBrokerGrant | null> {
+  const requireStoredGrant = deps.requireOwnerGrants === true && record.purpose === "model" &&
+    record.ownerUid !== null && providerKey.source === "platform";
   try {
-    return await grantForRecord(deps, record, now);
+    return await grantForRecord(deps, record, now, requireStoredGrant);
   } catch (error) {
+    if (error instanceof MissingOwnerModelBrokerGrantError) {
+      deps.log?.("llm-broker owner grant missing", { ownerUid: record.ownerUid, gatewayId: record.gatewayId, provider: record.provider });
+      res.status(403).json({ error: error.message });
+      return null;
+    }
     reportBrokerResolutionError(deps, error);
     res.status(503).json({ error: "model broker grant resolution failed" });
     return null;
@@ -1559,7 +1575,7 @@ async function authorizeBrokerCredential(
     rejectBrokerToken(deps, res, requestUrl(req), lookup);
     return null;
   }
-  return await ownerAllowsBrokerRequest(deps, lookup.record, res) ? lookup.record : null;
+  return authorizeBrokerOwner(deps, lookup.record, res);
 }
 
 function authorizeBrokerCatalog(deps: LlmBrokerAppDeps, now: () => number) {
@@ -1653,7 +1669,7 @@ async function resolveBrokerRequest(
   }
   const providerKey = await providerKeyForBrokerRequest(deps, { url, record, requestModel }, res);
   if (!providerKey) return null;
-  const grant = await resolveGrantForBrokerRequest(deps, record, now(), res);
+  const grant = await resolveGrantForBrokerRequest(deps, record, now(), res, providerKey);
   if (!grant) return null;
   let rail: ModelBrokerRail;
   try {
@@ -1708,6 +1724,10 @@ async function reportBudgetGateDenial(
 }
 
 function createBrokerRequestHandler(options: BrokerRequestHandlerOptions) {
+  const { requireOwnerGrants, resolveGrant, resolveOwnerAccess } = options.deps;
+  if (requireOwnerGrants && (!resolveGrant || !resolveOwnerAccess)) {
+    throw new Error("model broker owner grant enforcement requires grant and owner resolution");
+  }
   return async (req: Request, res: ExpressResponse, next: NextFunction): Promise<void> => {
     try {
       const context = await resolveBrokerRequest(options, req, res);

@@ -58,6 +58,8 @@ async function broker(input: {
   env?: PlatformLlmBrokerSources["env"];
   accounts?: UserAccountReader;
   ownerApiKey?: boolean;
+  gatewayCredential?: boolean;
+  embeddings?: boolean;
 }) {
   const state = platform(input.gatewayId, input.ownerApiKey ?? false);
   const usageStore = new InMemoryModelBrokerUsageStore();
@@ -75,8 +77,9 @@ async function broker(input: {
   });
   const issued = await createModelBrokerTokenStore(state).issueToken({
     gatewayId: input.gatewayId,
-    ownerUid: "uid-lin",
-    provider: "anthropic",
+    ...(input.gatewayCredential ? {} : { ownerUid: "uid-lin" }),
+    provider: input.embeddings ? "openai" : "anthropic",
+    purpose: input.embeddings ? "embeddings" : "model",
     secretName: `agent-model-token-${input.gatewayId}-uid-lin`,
     skipPointer: true,
     ttlSeconds: 3_600,
@@ -86,8 +89,10 @@ async function broker(input: {
   });
   const send = () => request(app).post("/v1/messages").buffer(true).set("x-api-key", issued.token)
     .send({ model: "claude-sonnet-4-6", max_tokens: 16, messages: [{ role: "user", content: "hi" }] });
+  const sendEmbeddings = () => request(app).post("/v1/embeddings").buffer(true).set("authorization", `Bearer ${issued.token}`)
+    .send({ model: "text-embedding-3-small", input: "hi" });
   const upstreamKey = () => new Headers(fetchImpl.mock.calls[0]?.[1]?.headers).get("x-api-key");
-  return { app, send, fetchImpl, upstreamKey, usageStore, errors };
+  return { app, send, sendEmbeddings, fetchImpl, upstreamKey, usageStore, errors };
 }
 
 describe("the platform LLM broker", () => {
@@ -107,12 +112,39 @@ describe("the platform LLM broker", () => {
     expect((await usageStore.readWindowUsage({ gatewayId: "shared-1", ownerUid: "uid-lin", now: NOW })).requestCount).toBe(1);
   });
 
+  it("requires the root owner's grant for a gateway-level credential on an isolated gateway", async () => {
+    const { send, fetchImpl } = await broker({
+      gatewayId: "lin",
+      gatewayCredential: true,
+      env: { ANTHROPIC_API_KEY: "operator-anthropic-key", LLM_BROKER_REQUIRE_OWNER_GRANTS: "true" },
+    });
+
+    await send().expect(403, { error: "model broker owner grant required" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it("denies an unattributed shared-gateway model token in strict mode", async () => {
+    const { send, fetchImpl } = await broker({
+      gatewayId: "shared-1",
+      gatewayCredential: true,
+      env: { ANTHROPIC_API_KEY: "operator-anthropic-key", LLM_BROKER_REQUIRE_OWNER_GRANTS: "true" },
+    });
+
+    await send().expect(403, { error: "model broker owner is not active" });
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("uses an isolated gateway owner's stored API key", async () => {
     const readSecret = vi.fn(async (name: string) => {
       if (name === "byok-lin-anthropic") return "owner-anthropic-key";
       throw new SecretNotFoundError(name);
     });
-    const { send, upstreamKey, usageStore } = await broker({ gatewayId: "lin", readSecret, ownerApiKey: true });
+    const { send, upstreamKey, usageStore } = await broker({
+      gatewayId: "lin",
+      readSecret,
+      ownerApiKey: true,
+      env: { ANTHROPIC_API_KEY: "operator-anthropic-key", LLM_BROKER_REQUIRE_OWNER_GRANTS: "true" },
+    });
 
     await send().expect(200);
 
@@ -121,6 +153,18 @@ describe("the platform LLM broker", () => {
       providerKeySource: "owner_model_credential",
       providerKeySecretName: "byok-lin-anthropic",
     });
+  });
+
+  it("preserves the dedicated embeddings credential without an owner grant", async () => {
+    const { send, sendEmbeddings, fetchImpl } = await broker({
+      gatewayId: "shared-1",
+      embeddings: true,
+      env: { OPENAI_API_KEY: "operator-openai-key", LLM_BROKER_REQUIRE_OWNER_GRANTS: "true" },
+    });
+
+    await sendEmbeddings().expect(200);
+    await send().expect(404);
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
   it("uses the operator's key on an isolated gateway whose owner stored none", async () => {
