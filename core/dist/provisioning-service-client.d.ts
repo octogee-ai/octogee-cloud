@@ -77,7 +77,9 @@ export interface ProvisioningServiceClient {
         expectedPublicKey: string;
     } & RequestSignalOptions): Promise<DeleteGitKeyOutcome>;
     listGitKeyHolders(options?: RequestSignalOptions): Promise<GitKeyHolderSummary[]>;
-    releaseGitKeyHolder(holder: string, options?: RequestSignalOptions): Promise<GitKeyRelease>;
+    releaseGitKeyHolder(holder: string, options: {
+        putBefore: Date;
+    } & RequestSignalOptions): Promise<GitKeyRelease>;
     releaseGatewayGitKeys(gatewayId: string, options?: RequestSignalOptions): Promise<GitKeyRelease>;
 }
 export interface ProvisioningServiceConfig {

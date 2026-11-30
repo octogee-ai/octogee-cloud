@@ -59,6 +59,7 @@ interface GitKeyRow {
   retry_after: Date | null;
   put_sequence: number;
   observed_put_sequence: number;
+  last_put_at: Date;
 }
 
 export type WriteOutcome = "created" | "changed" | "unchanged";
@@ -96,6 +97,12 @@ export function toResource(row: ProvisioningRow): UserProvisioning {
       },
     },
   };
+}
+
+interface KeyRowSelector {
+  column: "holder" | "gateway_id";
+  value: string;
+  putBefore: Date | null;
 }
 
 export function toGitKey(row: GitKeyRow): GitKey {
@@ -353,7 +360,7 @@ export class ProvisioningStore {
       if (current && current.public_key === spec.publicKey && current.deletion_requested_at === null) {
         const keyVersion = await bumpVersion(uid);
         const touched = (await client.query<GitKeyRow>(
-          `UPDATE ${t("git_keys")} SET put_sequence = put_sequence + 1, refusals = 0, retry_after = NULL, resource_version = $3
+          `UPDATE ${t("git_keys")} SET put_sequence = put_sequence + 1, last_put_at = now(), refusals = 0, retry_after = NULL, resource_version = $3
             WHERE uid = $1 AND holder = $2 RETURNING *`, [uid, holder, keyVersion.toString()])).rows[0];
         await this.makeKeyWorkDue(client, uid);
         return { outcome: "unchanged" as const, key: toGitKey(touched) };
@@ -368,7 +375,7 @@ export class ProvisioningStore {
       } else {
         written = (await client.query<GitKeyRow>(
           `UPDATE ${t("git_keys")} SET generation = generation + 1, resource_version = $3, public_key = $4, deletion_requested_at = NULL,
-              refusals = 0, retry_after = NULL, put_sequence = put_sequence + 1
+              refusals = 0, retry_after = NULL, put_sequence = put_sequence + 1, last_put_at = now()
             WHERE uid = $1 AND holder = $2 RETURNING *`, [uid, holder, keyVersion.toString(), spec.publicKey])).rows[0];
       }
       await client.query(`UPDATE ${t("provisionings")} SET resource_version = $2 WHERE uid = $1`, [uid, userVersion.toString()]);
@@ -392,7 +399,7 @@ export class ProvisioningStore {
       if (expectedPublicKey !== null && publicKeyIdentity(rows[0].public_key) !== publicKeyIdentity(expectedPublicKey)) {
         throw new ApiError(409, "precondition-failed", "the git key now holds another public key");
       }
-      await this.markKeyForRelease(client, bumpVersion, uid, "holder", holder);
+      await this.markKeyForRelease(client, bumpVersion, uid, { column: "holder", value: holder, putBefore: null });
     });
   }
 
@@ -400,30 +407,32 @@ export class ProvisioningStore {
     client: pg.PoolClient,
     bumpVersion: (uid: string) => Promise<bigint>,
     uid: string,
-    column: "holder" | "gateway_id",
-    value: string,
+    { column, value, putBefore }: KeyRowSelector,
   ): Promise<void> {
     const t = this.db.table;
     const keyVersion = await bumpVersion(uid);
     const userVersion = await bumpVersion(uid);
     await client.query(
       `UPDATE ${t("git_keys")} SET deletion_requested_at = now(), refusals = 0, retry_after = NULL, resource_version = $3
-        WHERE uid = $1 AND ${column} = $2 AND deletion_requested_at IS NULL`, [uid, value, keyVersion.toString()]);
+        WHERE uid = $1 AND ${column} = $2 AND deletion_requested_at IS NULL AND ($4::timestamptz IS NULL OR last_put_at < $4)`,
+      [uid, value, keyVersion.toString(), putBefore]);
     await client.query(`UPDATE ${t("provisionings")} SET resource_version = $2 WHERE uid = $1`, [uid, userVersion.toString()]);
     await this.makeKeyWorkDue(client, uid);
   }
 
-  async releaseGitKeys(column: "holder" | "gateway_id", value: string): Promise<GitKeyRelease> {
+  async releaseGitKeys(column: "holder" | "gateway_id", value: string, putBefore: Date | null = null): Promise<GitKeyRelease> {
     const t = this.db.table;
     return this.db.write(async (client, bumpVersion) => {
       const { rows: users } = await client.query<{ uid: string }>(
-        `SELECT DISTINCT uid FROM ${t("git_keys")} WHERE ${column} = $1 AND deletion_requested_at IS NULL ORDER BY uid`, [value]);
+        `SELECT DISTINCT uid FROM ${t("git_keys")}
+          WHERE ${column} = $1 AND deletion_requested_at IS NULL AND ($2::timestamptz IS NULL OR last_put_at < $2) ORDER BY uid`, [value, putBefore]);
       for (const { uid } of users) {
         await client.query(`SELECT 1 FROM ${t("provisionings")} WHERE uid = $1 FOR UPDATE`, [uid]);
         const held = await client.query(
-          `SELECT 1 FROM ${t("git_keys")} WHERE uid = $1 AND ${column} = $2 AND deletion_requested_at IS NULL FOR UPDATE`, [uid, value]);
+          `SELECT 1 FROM ${t("git_keys")}
+            WHERE uid = $1 AND ${column} = $2 AND deletion_requested_at IS NULL AND ($3::timestamptz IS NULL OR last_put_at < $3) FOR UPDATE`, [uid, value, putBefore]);
         if (held.rowCount === 0) continue;
-        await this.markKeyForRelease(client, bumpVersion, uid, column, value);
+        await this.markKeyForRelease(client, bumpVersion, uid, { column, value, putBefore });
       }
       const { rows } = await client.query<{ remaining: string }>(
         `SELECT count(*) AS remaining FROM ${t("git_keys")} WHERE ${column} = $1`, [value]);

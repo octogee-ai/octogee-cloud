@@ -110,6 +110,15 @@ export function parseGitKeyRelease(value: unknown): string | null {
   return body.expectedPublicKey.trim();
 }
 
+export function parseGitKeyHolderRelease(value: unknown): Date | null {
+  if (value === undefined || value === null) return null;
+  const body = object(value, "body");
+  if (body.putBefore === undefined) return null;
+  const putBefore = typeof body.putBefore === "string" ? new Date(body.putBefore) : null;
+  if (putBefore === null || Number.isNaN(putBefore.getTime())) throw invalid("putBefore must be an ISO 8601 timestamp");
+  return putBefore;
+}
+
 export function sameJson(left: unknown, right: unknown): boolean {
   return canonical(left) === canonical(right);
 }

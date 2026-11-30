@@ -138,7 +138,7 @@ export interface ProvisioningServiceClient {
   getGitKey(uid: string, holder: string, options?: RequestSignalOptions): Promise<GitKey | null>;
   deleteGitKey(uid: string, holder: string, options: { expectedPublicKey: string } & RequestSignalOptions): Promise<DeleteGitKeyOutcome>;
   listGitKeyHolders(options?: RequestSignalOptions): Promise<GitKeyHolderSummary[]>;
-  releaseGitKeyHolder(holder: string, options?: RequestSignalOptions): Promise<GitKeyRelease>;
+  releaseGitKeyHolder(holder: string, options: { putBefore: Date } & RequestSignalOptions): Promise<GitKeyRelease>;
   releaseGatewayGitKeys(gatewayId: string, options?: RequestSignalOptions): Promise<GitKeyRelease>;
 }
 
@@ -306,7 +306,8 @@ function gitKeyMethods(request: (input: RequestInput) => Promise<Answer>): GitKe
       const response = await request({
         method: "DELETE",
         path: `git-key-holders/${encodeURIComponent(holder)}`,
-        ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }),
+        body: { putBefore: keyOptions.putBefore.toISOString() },
+        ...(keyOptions.signal === undefined ? {} : { signal: keyOptions.signal }),
       });
       return gitKeyRelease(json<unknown>(response));
     },

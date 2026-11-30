@@ -15,7 +15,7 @@ function setup(options: { mode?: "enforce" | "dry-run"; listed?: string[] } = {}
   const listed = options.listed ?? ["shared-0/pod-live", "shared-0/pod-gone"];
   const keys = {
     listGitKeyHolders: vi.fn(async () => listed.map(summary)),
-    releaseGitKeyHolder: vi.fn(async () => ({ remaining: 1 })),
+    releaseGitKeyHolder: vi.fn(async (_holder: string, _options: { putBefore: Date }) => ({ remaining: 1 })),
   };
   const logs: string[] = [];
   const read = readLiveKeyHoldersReleasingDead(async () => {
@@ -34,7 +34,22 @@ function setup(options: { mode?: "enforce" | "dry-run"; listed?: string[] } = {}
   };
 }
 
+function releasedHolders(harness: ReturnType<typeof setup>): string[] {
+  return harness.keys.releaseGitKeyHolder.mock.calls.map(([holder]) => holder);
+}
+
 describe("releasing git key holders that are gone", () => {
+  it("releases only the rows the holder put before the pass that first found it absent", async () => {
+    const harness = setup();
+    await harness.pass();
+    const firstAbsent = new Date(Date.parse("2026-11-15T18:00:00Z"));
+    harness.advance(MIN_ABSENCE_MS);
+
+    await harness.pass();
+
+    expect(harness.keys.releaseGitKeyHolder.mock.calls).toEqual([["shared-0/pod-gone", { putBefore: firstAbsent }]]);
+  });
+
   it("keeps a holder missing from the live set once", async () => {
     const harness = setup();
 
@@ -55,7 +70,7 @@ describe("releasing git key holders that are gone", () => {
 
     harness.advance(60_000);
     await harness.pass();
-    expect(harness.keys.releaseGitKeyHolder.mock.calls).toEqual([["shared-0/pod-gone"]]);
+    expect(releasedHolders(harness)).toEqual(["shared-0/pod-gone"]);
   });
 
   it("keeps a holder absent for the minimum time until a second complete pass finds it absent", async () => {
@@ -69,7 +84,7 @@ describe("releasing git key holders that are gone", () => {
 
     harness.restoreLiveRead();
     await harness.pass();
-    expect(harness.keys.releaseGitKeyHolder.mock.calls).toEqual([["shared-0/pod-gone"]]);
+    expect(releasedHolders(harness)).toEqual(["shared-0/pod-gone"]);
   });
 
   it("keeps a holder that reappears in the live set and counts its absence afresh", async () => {
@@ -99,7 +114,7 @@ describe("releasing git key holders that are gone", () => {
 
     harness.advance(MIN_ABSENCE_MS);
     await harness.pass();
-    expect(harness.keys.releaseGitKeyHolder.mock.calls).toEqual([["shared-0/pod-gone"]]);
+    expect(releasedHolders(harness)).toEqual(["shared-0/pod-gone"]);
   });
 
   it("releases nothing and lists no holders when the live set cannot be read completely, and does not count that pass", async () => {
@@ -117,7 +132,7 @@ describe("releasing git key holders that are gone", () => {
     harness.restoreLiveRead();
     harness.advance(MIN_ABSENCE_MS);
     await harness.pass();
-    expect(harness.keys.releaseGitKeyHolder.mock.calls).toEqual([["shared-0/pod-gone"]]);
+    expect(releasedHolders(harness)).toEqual(["shared-0/pod-gone"]);
   });
 
   it("logs and keeps the sweep's live set when the provisioning service cannot list holders", async () => {
@@ -138,7 +153,7 @@ describe("releasing git key holders that are gone", () => {
     await harness.pass();
     await harness.pass();
 
-    expect(harness.keys.releaseGitKeyHolder.mock.calls).toEqual([["shared-0/pod-gone"], ["shared-0/pod-gone"]]);
+    expect(releasedHolders(harness)).toEqual(["shared-0/pod-gone", "shared-0/pod-gone"]);
     expect(harness.logs.some((line) => line.includes("releasing git key holder shared-0/pod-gone failed") && line.includes("502 bad gateway"))).toBe(true);
   });
 

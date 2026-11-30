@@ -130,8 +130,8 @@ async function releaseDeadHolders(live: ReadonlySet<string>, absences: Map<strin
       continue;
     }
     try {
-      const { remaining } = await deps.keys.releaseGitKeyHolder(holder);
-      deps.log(`[git-key-holders] released git key holder ${holder}, absent since ${new Date(absence.since).toISOString()}; ${remaining} rows not yet released from the git host`);
+      const { remaining } = await deps.keys.releaseGitKeyHolder(holder, { putBefore: new Date(absence.since) });
+      deps.log(`[git-key-holders] released git key holder ${holder}, absent since ${new Date(absence.since).toISOString()}; ${remaining} rows not yet released from the git host, rows it put since then included`);
     } catch (error) {
       deps.log(`[git-key-holders] ⚠ releasing git key holder ${holder} failed — ${errorText(error)}; tried again next pass`);
     }

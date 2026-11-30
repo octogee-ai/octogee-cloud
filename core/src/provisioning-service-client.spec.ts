@@ -333,7 +333,7 @@ describe("provisioning service client", () => {
     const api = client({ fetch: async () => new Response(body, { status: 202, headers: { "content-type": "application/json" } }) });
 
     await expect(api.releaseGatewayGitKeys("gateway-a")).rejects.toMatchObject({ code: "unexpected-response" });
-    await expect(api.releaseGitKeyHolder("gateway-a/pod-a")).rejects.toMatchObject({ code: "unexpected-response" });
+    await expect(api.releaseGitKeyHolder("gateway-a/pod-a", { putBefore: new Date() })).rejects.toMatchObject({ code: "unexpected-response" });
   });
 
   it("answers unexpected-response when an accepted retry has a body that is not JSON", async () => {
@@ -410,11 +410,11 @@ describe("provisioning service client", () => {
       { holder: "gateway-a/pod-old", gatewayId: "gateway-a" },
     ]);
     expect(fake.requests.at(-1)).toMatchObject({ method: "GET", path: "/v1/git-key-holders" });
-    await expect(api.releaseGitKeyHolder("gateway-a/pod-old")).resolves.toEqual({ remaining: 2 });
-    expect(fake.requests.at(-1)).toMatchObject({ method: "DELETE", path: "/v1/git-key-holders/gateway-a%2Fpod-old" });
+    await expect(api.releaseGitKeyHolder("gateway-a/pod-old", { putBefore: new Date("2026-11-30T12:00:00Z") })).resolves.toEqual({ remaining: 2 });
+    expect(fake.requests.at(-1)).toMatchObject({ method: "DELETE", path: "/v1/git-key-holders/gateway-a%2Fpod-old", body: { putBefore: "2026-11-30T12:00:00.000Z" } });
     fake.completeGitKeyReleases();
 
-    await expect(api.releaseGitKeyHolder("gateway-a/pod-old")).resolves.toEqual({ remaining: 0 });
+    await expect(api.releaseGitKeyHolder("gateway-a/pod-old", { putBefore: new Date("2026-11-30T12:00:00Z") })).resolves.toEqual({ remaining: 0 });
     expect([...fake.gitKeys.keys()]).toEqual(["u1/gateway-a/pod-new"]);
   });
 
@@ -423,7 +423,7 @@ describe("provisioning service client", () => {
     await api.putProvisioning("u1", SPEC);
 
     await expect(api.putGitKey("u1", holder, { publicKey: "ssh-ed25519 AAAA lin" })).rejects.toMatchObject({ status: 400, code: "invalid-request" });
-    await expect(api.releaseGitKeyHolder(holder)).rejects.toMatchObject({ status: 400, code: "invalid-request" });
+    await expect(api.releaseGitKeyHolder(holder, { putBefore: new Date() })).rejects.toMatchObject({ status: 400, code: "invalid-request" });
   });
 
   it("puts a gateway's git key and reports whether the service created, changed or kept it", async () => {

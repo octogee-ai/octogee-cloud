@@ -175,7 +175,8 @@ function gitKeyMethods(request) {
             const response = await request({
                 method: "DELETE",
                 path: `git-key-holders/${encodeURIComponent(holder)}`,
-                ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }),
+                body: { putBefore: keyOptions.putBefore.toISOString() },
+                ...(keyOptions.signal === undefined ? {} : { signal: keyOptions.signal }),
             });
             return gitKeyRelease(json(response));
         },

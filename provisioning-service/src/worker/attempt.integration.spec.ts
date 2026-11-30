@@ -201,6 +201,33 @@ describe.skipIf(!dsn)("a provisioning attempt", { timeout: 30_000 }, () => {
     expect((await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-old", { token: TOKENS.writer })).body).toEqual({ remaining: 0 });
   });
 
+  it("releases a holder's rows put before the sweep found it absent, and keeps a row the holder put again since", async () => {
+    await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
+    await harness.request("PUT", "/v1/users/u2/provisioning", { body: { spec: spec("mei") } });
+    await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-0", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
+    await harness.request("PUT", "/v1/users/u2/git-keys/gateway-a%2Fpod-0", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_C } } });
+    await untilSettled(harness);
+    await harness.service.db.pool.query(`UPDATE ${harness.service.db.table("git_keys")} SET last_put_at = now() - interval '10 minutes'`);
+    const absentSince = new Date(Date.now() - 5 * 60_000).toISOString();
+    await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-0", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
+    await untilSettled(harness);
+
+    const released = await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-0", { token: TOKENS.writer, body: { putBefore: absentSince } });
+    expect(released.status).toBe(202);
+    expect(released.body).toEqual({ remaining: 2 });
+    await untilSettled(harness);
+
+    expect(harness.git.keys.get("lin")).toEqual([{ publicKey: KEY_A, holder: "gateway-a/pod-0" }]);
+    expect(harness.git.keys.get("mei")).toEqual([]);
+    expect((await readKey("u1", "gateway-a/pod-0")).deletionRequestedAt).toBeNull();
+    expect((await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-0", { token: TOKENS.writer, body: { putBefore: absentSince } })).body).toEqual({ remaining: 1 });
+  });
+
+  it("refuses a holder release whose putBefore is not a timestamp", async () => {
+    const released = await harness.request("DELETE", "/v1/git-key-holders/gateway-a%2Fpod-0", { token: TOKENS.writer, body: { putBefore: "yesterday" } });
+    expect(released.status).toBe(400);
+  });
+
   it("releases a parked user's key for a holder that is gone and leaves the user parked", async () => {
     await harness.request("PUT", "/v1/users/u1/provisioning", { body: { spec: spec("lin") } });
     await harness.request("PUT", "/v1/users/u1/git-keys/gateway-a%2Fpod-a", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY_A } } });
