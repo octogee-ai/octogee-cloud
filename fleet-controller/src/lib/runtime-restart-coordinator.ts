@@ -8,6 +8,10 @@ import type { GatewayRuntimeRestartFenceValue, PlatformStateRepositories, Platfo
 import { runGatewayRuntimeExclusive } from './gateway-runtime-mutation.js';
 
 export type RuntimeRestartObservation = 'completed' | 'abandoned';
+export type RuntimeRestartWork = (fence:RuntimeRestartFence,save:(next:RuntimeRestartFence)=>Promise<void>)=>Promise<void>;
+export class RuntimeRestartUntakenError extends Error {}
+export const DISPATCH_START_WINDOW_MS = 60_000;
+const DISPATCH_LIFETIME_BOUND_MS = 5 * 60_000;
 
 export async function assertMigrationRestartUnfenced(state:Pick<PlatformStateRepositories,'gateways'|'users'>,input:Record<string,unknown>):Promise<void> {
   const ids=[...new Set([input.fromGatewayId,input.toGatewayId].filter((id):id is string=>typeof id==='string'))];
@@ -34,14 +38,43 @@ async function savedRuntimeRestart(store:PlatformStateStore,gatewayId:string):Pr
 function observable(fence:GatewayRuntimeRestartFenceValue|undefined):fence is RuntimeRestartFence {
   return (fence?.kind==='process' || fence?.kind==='deployment') && (fence.phase==='dispatched' || fence.phase==='acknowledged');
 }
+type RuntimeRestartRecovery = {observe:(fence:RuntimeRestartFence)=>Promise<RuntimeRestartObservation>;redispatch?:RuntimeRestartWork};
+function dispatchEnded(fence:RuntimeRestartFence):boolean {
+  const dispatchedAt=fence.target?.dispatchedAt;
+  return typeof dispatchedAt==='number' && Date.now()-dispatchedAt>=DISPATCH_LIFETIME_BOUND_MS;
+}
+async function reconcileFailedDispatch(store:PlatformStateStore,current:RuntimeRestartFence,error:unknown,observe:RuntimeRestartRecovery['observe']|undefined):Promise<never> {
+  if(current.phase!=='dispatched' || !observe)throw error;
+  const unresolved=await observe(current).then(()=>null,(observation:unknown)=>observation);
+  if(unresolved!==null)throw new Error(`${messageOf(error)}; ${messageOf(unresolved)}`,{cause:error});
+  await updateRuntimeRestart(store,current,null);
+  throw error;
+}
+async function redispatchUntaken(store:PlatformStateStore,existing:RuntimeRestartFence,auditId:string,untaken:RuntimeRestartUntakenError,recovery:RuntimeRestartRecovery):Promise<void> {
+  if(!recovery.redispatch || !dispatchEnded(existing))throw new Error(`${untaken.message}; the restart dispatched to it may still be running`,{cause:untaken});
+  let current:RuntimeRestartFence={...existing,auditId};
+  await updateRuntimeRestart(store,existing,current);
+  try {
+    await recovery.redispatch(current,async next=>{await updateRuntimeRestart(store,current,next);current=next;});
+  } catch(error) {
+    await reconcileFailedDispatch(store,current,error,recovery.observe);
+  }
+  if(current.phase!=='acknowledged')throw new Error('gateway restart completion was not acknowledged');
+  await updateRuntimeRestart(store,current,null);
+}
+function untakenOnly(error:unknown):RuntimeRestartUntakenError {
+  if(error instanceof RuntimeRestartUntakenError)return error;
+  throw error;
+}
 function messageOf(error:unknown):string {
   return error instanceof Error ? error.message : String(error);
 }
 export async function coordinateRuntimeRestart(
   store:PlatformStateStore,gatewayId:string,kind:RuntimeRestartFence['kind'],
-  work:(fence:RuntimeRestartFence,save:(next:RuntimeRestartFence)=>Promise<void>)=>Promise<void>,
-  observe?:(fence:RuntimeRestartFence)=>Promise<RuntimeRestartObservation>,
+  work:RuntimeRestartWork,
+  recovery?:RuntimeRestartRecovery,
 ):Promise<void> {
+  const observe=recovery?.observe;
   const attemptId=randomUUID();
   const saved=await savedRuntimeRestart(store,gatewayId);
   await runNormalFleetMutation(store,{
@@ -51,7 +84,8 @@ export async function coordinateRuntimeRestart(
       const existing=await savedRuntimeRestart(store,gatewayId);
       if(observable(existing)) {
         if(!observe || existing.gatewayId!==gatewayId)throw new Error('gateway restart observation unavailable');
-        const observation=await observe(existing);
+        const observation=await observe(existing).catch(untakenOnly);
+        if(observation instanceof RuntimeRestartUntakenError)return redispatchUntaken(store,existing,claim.auditId,observation,{observe,redispatch:recovery?.redispatch});
         await updateRuntimeRestart(store,existing,null);
         if(observation==='abandoned')throw new Error(`gateway ${existing.kind} restart ${existing.attemptId} never took effect; its fence is cleared`);
         return;
@@ -64,11 +98,7 @@ export async function coordinateRuntimeRestart(
         await updateRuntimeRestart(store,current,null);
       } catch(error) {
         if(current.phase==='reserved')await updateRuntimeRestart(store,current,null);
-        if(current.phase!=='dispatched' || !observe)throw error;
-        const unresolved=await observe(current).then(()=>null,(observation:unknown)=>observation);
-        if(unresolved!==null)throw new Error(`${messageOf(error)}; ${messageOf(unresolved)}`,{cause:error});
-        await updateRuntimeRestart(store,current,null);
-        throw error;
+        await reconcileFailedDispatch(store,current,error,observe);
       }
     },
   });
