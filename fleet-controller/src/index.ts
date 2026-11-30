@@ -2756,6 +2756,7 @@ function startControllerBackgroundTasks({
     log,
     intervalMs: 60_000,
     now: () => Date.now(),
+    migrationIdForOperation,
     gatewayExists: async (gatewayId) => (await deps.store.fleetRegistry.get(gatewayId)) !== null,
     scheduler: async (gatewayId, request) => {
       const url = await resolveGatewayFleetUrl(deps.store, gatewayId);
