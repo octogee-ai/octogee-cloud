@@ -297,7 +297,7 @@ describe("provisioning service client", () => {
     });
 
     await expect(api.putProvisioning("u1", SPEC, { expectedResourceVersion: "7" })).rejects.toMatchObject({ code: "unexpected-response", transient: false });
-    await expect(api.releaseGitKeyHolder("gateway-a/pod-a")).rejects.toMatchObject({ code: "unexpected-response", transient: false });
+    await expect(api.releaseGitKeyHolder("gateway-a/pod-a", { putBefore: new Date() })).rejects.toMatchObject({ code: "unexpected-response", transient: false });
 
     expect(fetches).toBe(2);
   });
