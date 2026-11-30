@@ -6,7 +6,7 @@ import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store"
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { RecordingDocuments } from "../test-helpers/recording-documents.js";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 
 const GATEWAY = "isolated-a";
 const UID = "uid-alice";

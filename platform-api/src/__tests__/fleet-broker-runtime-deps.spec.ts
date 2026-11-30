@@ -11,7 +11,7 @@ import { describe, it, expect } from "vitest";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const API_DIR = resolve(HERE, "..", "..");
 const REPO = resolve(API_DIR, "..");
-const BROKER = join(API_DIR, "src", "routes", "fleet-broker.ts");
+const BROKER = join(API_DIR, "src", "routes", "fleet-broker", "index.ts");
 
 const BUILTINS = new Set([...builtinModules, ...builtinModules.map((m) => `node:${m}`)]);
 const apiPkg = JSON.parse(readFileSync(join(API_DIR, "package.json"), "utf8")) as {

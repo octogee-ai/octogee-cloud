@@ -55,7 +55,7 @@ import { createWorkspaceCommitProofBrokerRoutes } from "./routes/workspace-commi
 import { createOwnerAutomationAuthorizationBrokerRoutes } from "./routes/owner-automation-authorization-broker.js";
 import { subscriptionFlowGatewayReader, createByokBrokerRoutes } from "./routes/byok-broker.js";
 import { createGatewayVmContextRoutes } from "./routes/gateway-vm-context.js";
-import { createFleetBrokerRoutes, type ProvisionedUserReport } from "./routes/fleet-broker.js";
+import { createFleetBrokerRoutes, type ProvisionedUserReport } from "./routes/fleet-broker/index.js";
 import type { AssignedPodInitialBootAuthority } from "./lib/assigned-isolated-initial-boot.js";
 import { createOpenClawControlBrokerRoutes } from "./routes/openclaw-control-broker.js";
 import { createAutomationAuthorizationBrokerRoutes } from "./routes/automation-authorization-broker.js";

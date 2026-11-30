@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import type { BoundTenant } from "../lib/sa-to-tenant.js";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 
 const vmCaller: BoundTenant = {
   kind: "gateway",

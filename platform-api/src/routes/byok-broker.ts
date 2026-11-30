@@ -49,7 +49,7 @@ import {
   configuredUserSlugCredentialBootstrapAllowed,
   findAssignedOrInboundMigratingOrConfiguredUserByAgentId,
   findAssignedUserByAgentId,
-} from "./fleet-broker.js";
+} from "./fleet-broker/index.js";
 import {
   createOwnerWorkspaceTurnVerifier,
   createAgentSupportTurnVerifier,

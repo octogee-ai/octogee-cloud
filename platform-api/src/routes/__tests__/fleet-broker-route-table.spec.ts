@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import type { BoundTenant } from "../../lib/sa-to-tenant.js";
 import { RecordingDocuments } from "../../test-helpers/recording-documents.js";
-import { createFleetBrokerRoutes } from "../fleet-broker.js";
+import { createFleetBrokerRoutes } from "../fleet-broker/index.js";
 
 vi.mock("../../middleware/broker-request-limit.js", () => ({
   brokerRequestLimit: (limit: number, scope = "gateway") =>

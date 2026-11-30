@@ -12,7 +12,7 @@ import {
   type AssignedUserLookup,
   type OwnerAutomationProof,
 } from "../lib/owner-automation-authorization.js";
-import { findAssignedUserByAgentId } from "./fleet-broker.js";
+import { findAssignedUserByAgentId } from "./fleet-broker/index.js";
 
 type GatewayBinding = Extract<Express.Request["boundTenant"], { kind: "gateway" }>;
 

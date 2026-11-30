@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { RecordingDocuments } from "../test-helpers/recording-documents.js";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 
 const GATEWAY_ID = "shared-blue";
 const POD = { podUid: "pod-one", podName: "octogee-gateway-shared-blue-rs-one" };

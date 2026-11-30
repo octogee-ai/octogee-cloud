@@ -1,27 +1,27 @@
-import type { HostedModelGrants } from "../lib/hosted-model-broker.js";
-import type { RuntimeModelPolicy, RuntimeModelPoliciesReader } from "../lib/product-model-access.js";
+import type { HostedModelGrants } from "../../lib/hosted-model-broker.js";
+import type { RuntimeModelPolicy, RuntimeModelPoliciesReader } from "../../lib/product-model-access.js";
 import { claimEphemeralWriter, sameEphemeralWriter } from "@octogee/core/isolated-gateway-lifecycle";
 import { collectChannelBindings, CorruptStoredFieldError, defaultAgentMattermostSecret, loadSnapshot, snapshotDefaultAgentFields, storedRuntimeReset, storedTimeZone } from "@octogee/core/broker-user-snapshot";
 export { collectChannelBindings, CorruptStoredFieldError, projectCheckoutScopeForGatewayRoot, snapshotBaseFields, snapshotGreetingPosted, storedTimeZone } from "@octogee/core/broker-user-snapshot";
 import { builderActivateOperationId } from "@octogee/shared/types/isolated-operation-ids";
-import { CHECKPOINT_CURSOR_HEADER, createVmCheckpointWaiter, vmCheckpointCursor, vmRuntimeCheckpointSignal } from "../lib/vm-checkpoint-watch.js";
-import { brokerRequestLimit } from "../middleware/broker-request-limit.js";
+import { CHECKPOINT_CURSOR_HEADER, createVmCheckpointWaiter, vmCheckpointCursor, vmRuntimeCheckpointSignal } from "../../lib/vm-checkpoint-watch.js";
+import { brokerRequestLimit } from "../../middleware/broker-request-limit.js";
 import { isBlobObjectVersion, NPM_CACHE_CAPABILITY_AUDIENCE } from "@octogee/shared/types/fleet-broker";
-import { gcsBlobStore, runtimeBlobStore } from "../lib/runtime-blob-store.js";
+import { gcsBlobStore, runtimeBlobStore } from "../../lib/runtime-blob-store.js";
 import type { WorkspaceProject } from "@octogee/core/platform-state";
 import { isolatedBootMode } from "@octogee/core/isolated-prelaunch";
-import { assignedPodInitialBootAllowed, type AssignedPodInitialBootAuthority } from "../lib/assigned-isolated-initial-boot.js";
+import { assignedPodInitialBootAllowed, type AssignedPodInitialBootAuthority } from "../../lib/assigned-isolated-initial-boot.js";
 import { noProvisioningProjection, type ProvisioningProjection } from "@octogee/core/provisionSteps";
 import { mirroredState, mmUpdateFromChatOutputs, type MirroredState } from "@octogee/core/provisioning-mirror";
 import { gatewayKeyOwnerId } from "@octogee/core/gitea-naming";
-import { holdsServiceGitKeys, respondProvisioningNotReady, respondProvisioningPending, routeBudget, SERVICE_GIT_KEYS_NOT_FOR_GATEWAY, type LegacyProvisioning, type ProvisioningWait, type RouteBudget } from "../lib/legacy-provisioning.js";
+import { holdsServiceGitKeys, respondProvisioningNotReady, respondProvisioningPending, routeBudget, SERVICE_GIT_KEYS_NOT_FOR_GATEWAY, type LegacyProvisioning, type ProvisioningWait, type RouteBudget } from "../../lib/legacy-provisioning.js";
 import {
   assignedIsolatedAgentAnchorScopeIsCurrent,
   readAssignedIsolatedAgentAnchorScope,
   type AssignedIsolatedAgentAnchorScope,
-} from "../lib/assigned-isolated-agent-anchor-scope.js";
-import { sharedAgentAnchorMigrationScope, sharedAssignedSourceSurgeAnchorScope } from "../lib/shared-agent-anchor-migration.js";
-import { installWorkspaceBlobBrokerRoute, type WorkspaceBlobStore } from "./fleet-broker-workspace-blob.js";
+} from "../../lib/assigned-isolated-agent-anchor-scope.js";
+import { sharedAgentAnchorMigrationScope, sharedAssignedSourceSurgeAnchorScope } from "../../lib/shared-agent-anchor-migration.js";
+import { installWorkspaceBlobBrokerRoute, type WorkspaceBlobStore } from "../fleet-broker-workspace-blob.js";
 import { heldNativeReturnBlocksOwnerDestination, parseScheduleCheckpoint, parseWorkspaceCheckpoint, recordGatewayScheduleCheckpoint, recordGatewayWorkspaceCheckpoint } from "@octogee/core/fleet-state";
 import {
   FenceMismatchError,
@@ -38,12 +38,12 @@ import {
   type Stored,
 } from "@octogee/core/platform-state";
 import { isolatedRuntimeMutationFenced } from "@octogee/core/gateway-retirement-claim";
-import { configuredUserPreparationAllowed } from "../lib/user-preparation.js";
-import { completeProjectAgentReadiness } from "../lib/project-agent-readiness-delivery.js";
-import { parseProjectAgentReadinessReports } from "../lib/project-agent-readiness.js";
-import { streamAssignmentChanges } from "./fleet-assignment-watch.js";
-import { readVmRuntimeObservation, recordVmDiskObservation, recordVmBootRecovery, recordVmImageObservation, recordVmHomeCheckpoint, persistVmPreemptionNotice } from "../lib/vm-runtime-observation.js";
-import { readVmEgress, recordVmEgress } from "../lib/vm-egress-state.js";
+import { configuredUserPreparationAllowed } from "../../lib/user-preparation.js";
+import { completeProjectAgentReadiness } from "../../lib/project-agent-readiness-delivery.js";
+import { parseProjectAgentReadinessReports } from "../../lib/project-agent-readiness.js";
+import { streamAssignmentChanges } from "../fleet-assignment-watch.js";
+import { readVmRuntimeObservation, recordVmDiskObservation, recordVmBootRecovery, recordVmImageObservation, recordVmHomeCheckpoint, persistVmPreemptionNotice } from "../../lib/vm-runtime-observation.js";
+import { readVmEgress, recordVmEgress } from "../../lib/vm-egress-state.js";
 import { isIP } from "node:net";
 import {
   VM_HOME_CHECKPOINT_CONTENT_TYPE,
@@ -74,7 +74,7 @@ import {
   validVmHomeCheckpointName,
   validSha256,
   type VmHomeStore,
-} from "../lib/vm-home-checkpoint.js";
+} from "../../lib/vm-home-checkpoint.js";
 import { Router, type Request, type RequestHandler, type Response } from "express";
 
 import { logger, redactRequestPath } from "@octogee/core/http/logging";
@@ -147,31 +147,31 @@ import {
 import { createCachedOwnerModelBrokerGrantResolver } from "@octogee/core/model-broker/limits";
 import { operatorRailRegistry, type ModelBrokerRailRegistry } from "@octogee/core/model-broker/rails";
 import type { FundedBudgetInterruptionHandler } from "@octogee/core/model-broker/budget";
-import { NO_BROKER_RECORDS, type BrokerRecords } from "../lib/broker-records.js";
-import { createWebResearchService, type WebResearchExtractInput, type WebResearchSearchInput } from "../lib/web-research-service.js";
+import { NO_BROKER_RECORDS, type BrokerRecords } from "../../lib/broker-records.js";
+import { createWebResearchService, type WebResearchExtractInput, type WebResearchSearchInput } from "../../lib/web-research-service.js";
 import { WebResearchError } from "@octogee/core/model-broker/web-research-error";
-import { createBraveSearchClient, createTavilyClient } from "../lib/web-provider-clients.js";
-import { isPublicIp } from "../lib/link-unfurl.js";
-import { recordRevisionSystemConfigStatus } from "../lib/revision-system-config-status.js";
-import { hasRunningUserMigration } from "../lib/running-user-migration.js";
-import { revisionIdFromGatewayPodName } from "../lib/gateway-pod-revision.js";
-import { createOpenClawBootSentinelStore, OPENCLAW_BUILD_PATTERN } from "../lib/openclaw-boot-sentinel.js";
+import { createBraveSearchClient, createTavilyClient } from "../../lib/web-provider-clients.js";
+import { isPublicIp } from "../../lib/link-unfurl.js";
+import { recordRevisionSystemConfigStatus } from "../../lib/revision-system-config-status.js";
+import { hasRunningUserMigration } from "../../lib/running-user-migration.js";
+import { revisionIdFromGatewayPodName } from "../../lib/gateway-pod-revision.js";
+import { createOpenClawBootSentinelStore, OPENCLAW_BUILD_PATTERN } from "../../lib/openclaw-boot-sentinel.js";
 import {
   createOwnerWorkspaceTurnVerifier,
   type OwnerTurnStore,
   type OwnerWorkspaceTurnVerifier,
-} from "../lib/openclaw-owner-turn.js";
+} from "../../lib/openclaw-owner-turn.js";
 import {
   reconcileDefaultAgentProjectMembership,
   type ProjectAgentMembershipInput,
   type ProjectAgentMembershipResult,
-} from "../lib/project-agent-membership.js";
+} from "../../lib/project-agent-membership.js";
 import {
   InMemoryNpmCacheCapabilityStore,
   NpmCacheCapabilityIssueError,
   npmCacheProxyRegistryUrl,
   type NpmCacheCapabilityStore,
-} from "../lib/npm-cache-capabilities.js";
+} from "../../lib/npm-cache-capabilities.js";
 
 type GatewayBinding = Extract<Express.Request["boundTenant"], { kind: "gateway" }>;
 
@@ -338,7 +338,7 @@ function defaultMarkProvisioningComplete(
 }
 
 const defaultRenderAvatar: RenderAvatar = async (bytes) => {
-  const { renderAvatarPng } = await import("../lib/avatar-render.js");
+  const { renderAvatarPng } = await import("../../lib/avatar-render.js");
   return renderAvatarPng(bytes);
 };
 
@@ -583,21 +583,21 @@ function isSshPublicKeyLine(value: unknown): value is string {
 
 const defaultExecuteChatSearch: ExecuteChatSearch = async (identity, params) => {
   const { executeChatSearch } = await import(
-    "../lib/chat-broker/execute.js"
+    "../../lib/chat-broker/execute.js"
   );
   return executeChatSearch(identity, params);
 };
 
 const defaultExecuteChatHistory: ExecuteChatHistory = async (identity, params) => {
   const { executeChatHistory } = await import(
-    "../lib/chat-broker/execute.js"
+    "../../lib/chat-broker/execute.js"
   );
   return executeChatHistory(identity, params);
 };
 
 const defaultResolveChatIdentity: ResolveChatIdentity = async (deps, input) => {
   const { resolveChatIdentity } = await import(
-    "../lib/chat-broker/resolve-pat.js"
+    "../../lib/chat-broker/resolve-pat.js"
   );
   return resolveChatIdentity({ readAccount: deps.records.userDocuments.account, store: deps.store }, input);
 };
@@ -3899,7 +3899,7 @@ async function requireAssignedChatIdentity(
 
 async function respondChatBrokerError(res: Response, err: unknown): Promise<void> {
   const { chatBrokerErrorStatus } = await import(
-    "../lib/chat-broker/execute.js"
+    "../../lib/chat-broker/execute.js"
   );
   const { status, code } = chatBrokerErrorStatus(err);
   res.status(status).json({

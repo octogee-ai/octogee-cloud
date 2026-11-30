@@ -9,7 +9,7 @@ import { ProvisioningServiceError } from "@octogee/core/provisioning-service-cli
 import { NO_BROKER_RECORDS } from "../lib/broker-records.js";
 import { createLegacyProvisioning } from "../lib/legacy-provisioning.js";
 import { createTenantEnforcementMiddleware } from "../middleware/tenant-enforcement.js";
-import { createFleetBrokerRoutes } from "../routes/fleet-broker.js";
+import { createFleetBrokerRoutes } from "../routes/fleet-broker/index.js";
 import { createInternalGiteaAdminRoutes } from "../routes/internal/gitea-admin.js";
 import { fakeGitHost, gitKeyServiceContract, type FakeGitHost, type GitKeyServiceContract } from "../test-helpers/git-key-service-contract.js";
 

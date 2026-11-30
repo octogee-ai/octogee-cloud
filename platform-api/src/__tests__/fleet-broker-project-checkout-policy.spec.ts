@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { projectCheckoutScopeForGatewayRoot } from "../routes/fleet-broker.js";
+import { projectCheckoutScopeForGatewayRoot } from "../routes/fleet-broker/index.js";
 
 function gatewayRoot(
   gatewayClass: "shared" | "isolated",

@@ -15,7 +15,7 @@ describe("package checks selected before runner allocation", () => {
   });
 
   it("keeps repository, cross-component and release checks with the changed service's whole suite", () => {
-    expect(names(["platform-api/src/routes/fleet-broker.ts"])).toEqual([
+    expect(names(["platform-api/src/routes/fleet-broker/index.ts"])).toEqual([
       "scripts", "platform-api", "tests", "release-artifacts",
     ]);
   });

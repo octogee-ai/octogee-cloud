@@ -10,7 +10,7 @@ const POLICY_AND_CREDENTIAL_SOURCES = [
   "platform-api/src/routes/byosub.ts",
   "core/src/model-broker/limits.ts",
   "platform-api/src/lib/sa-to-tenant.ts",
-  "platform-api/src/routes/fleet-broker.ts",
+  "platform-api/src/routes/fleet-broker/index.ts",
   "platform-api/src/routes/byok-broker.ts",
   "gateway-supervisor/entrypoints/byosub-syncback-runner.ts",
   "gateway-supervisor/entrypoints/pre-boot-config.ts",
