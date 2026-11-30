@@ -251,7 +251,7 @@ boots as before.
 | noVNC, websockify | `customize.sh` |
 | hyprbars (hyprwm/hyprland-plugins commit) | `customize.sh` (`HYPRBARS_COMMIT`) |
 | Dock + window switcher shell plugins | `rootfs/usr/share/omarchy/octo-desktop/plugins/provenance.json` |
-| Session scripts | `../rootfs` (shared with the container spike) |
+| Session scripts | `../rootfs` (shared with the [development container](../docs/development-container.md)) |
 
 ## Results
 
@@ -282,6 +282,25 @@ clean exit; the seal removes the build key so the poweroff rides the same SSH
 session; the builder needs `/dev/kvm` opened; `gcloud compute ssh` with the
 default RSA key was refused by fresh VMs on 2026-09-05 while an ed25519 key
 delivered the same way worked, so the orchestrator uses its own ed25519 key.
+
+### Why `vkms` and `vgem`
+
+A Compute Engine guest has no VGA or virtio-gpu device and no `/dev/dri`, and
+Hyprland's backend needs both a KMS display and a render node. `vkms` supplies
+the display and `vgem` the render node; either alone fails (`vkms` only:
+"Can't create renderer, no matching devices"; `vgem` only: "not a KMS
+device"). Both are stock modules in the Arch kernel Omarchy ships and absent
+from Debian's cloud and full kernels, which is why the desktop is a VM rather
+than a container on a GKE node.
+
+The spike that chose this measured Omarchy installed unattended under QEMU/KVM
+on a Compute Engine host (4 vCPU / 8 GiB), then as a native VM:
+
+| Guest shape | Hyprland up | Chromium mapped | Screenshot | Settled CPU / guest mem |
+| --- | --- | --- | --- | --- |
+| virtio-vga display device | 0.71 s | 2.5 s | 0.14 s | 2.1 GiB used (Hyprland ~230% at 75 Hz before `vfr`) |
+| no display device, `vkms` + `vgem` loaded | 0.43 s | 3.2 s | 0.09 s | Hyprland 0%, Chromium 0%, 1.9 GiB used |
+| native Compute Engine VM (n2-standard-4) | 0.46 s | 4.2 s | 0.10 s | Hyprland 0%, Chromium 0%, 2.4 GiB used |
 
 ## Candidate acceptance and publication
 
