@@ -384,7 +384,7 @@ describe("the pass over failed operations, for a move that left its source close
 
     await h.pass();
 
-    expect(h.restoreSourceSchedules.mock.calls).toEqual([[{ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG }]]);
+    expect(h.restoreSourceSchedules.mock.calls).toEqual([[{ uid: UID, operationId: OP, gatewayId: SOURCE, slug: SLUG, attemptStartedAt: 1_000 }]]);
     expect(records.get(ASSIGNMENT)).toMatchObject({ state: "serving" });
     expect(audits(records).map((audit) => [audit.status, audit.outcome, audit.partialOutcome])).toEqual([
       ["completed", "partial", { summary: `${SLUG} serves again on ${SOURCE}; its schedules were not restored`, details: { schedulesRestored: false, sourceDraining: false } }],
