@@ -357,7 +357,7 @@ function leaseOf(user) {
 export function addAdminPlacementIsolatedRoutes(router, deps) {
     const journal = refusalsBelowError(deps.journal);
     const now = deps.now ?? Date.now;
-    const readSizingKey = accountSizingKeyReader(deps.accounts);
+    const readSizingKey = deps.capabilities.readSizingKey ?? accountSizingKeyReader(deps.accounts);
     const lifecycle = {
         store: deps.store,
         readSizingKey,

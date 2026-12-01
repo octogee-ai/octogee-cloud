@@ -4,6 +4,7 @@
 {{- if not (regexMatch "^[a-f0-9]{40}$" $sourceSha) -}}
 {{- fail "glm-controller.platformRelease.sourceSha must be the selected full 40-character immutable build SHA" -}}
 {{- end -}}
+{{- $sizingKeysUrl := .Values.productSizingKeysUrl -}}
 {{- $productPod := dict -}}
 {{- with .Files.Get "product/pod.yaml" -}}
 {{- $productPod = tpl . $ | fromYaml -}}
@@ -209,6 +210,10 @@ spec:
             - name: PROVISIONING_SERVICE_TOKEN_PATH
               value: /var/run/secrets/provisioning-service/token
             {{- end }}
+            {{- with $sizingKeysUrl }}
+            - name: PRODUCT_SIZING_KEYS_URL
+              value: {{ . | quote }}
+            {{- end }}
             {{- with $productPod.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -336,7 +341,7 @@ spec:
             {{- toYaml .Values.resources | nindent 12 }}
           {{- $configuration := or .Values.deploymentTargets .Values.gatewayValues }}
           {{- $provisioningService := (.Values.provisioningService).url }}
-          {{- if or $productPod.volumeMounts $configuration $provisioningService }}
+          {{- if or $productPod.volumeMounts $configuration $provisioningService $sizingKeysUrl }}
           volumeMounts:
             {{- with $productPod.volumeMounts }}
             {{- toYaml . | nindent 12 }}
@@ -346,13 +351,18 @@ spec:
               mountPath: /etc/octogee/configuration
               readOnly: true
             {{- end }}
+            {{- if $sizingKeysUrl }}
+            - name: product-model-access-token
+              mountPath: /var/run/secrets/product-model-access
+              readOnly: true
+            {{- end }}
             {{- if $provisioningService }}
             - name: provisioning-service-token
               mountPath: /var/run/secrets/provisioning-service
               readOnly: true
             {{- end }}
           {{- end }}
-      {{- if or $productPod.volumes $configuration $provisioningService }}
+      {{- if or $productPod.volumes $configuration $provisioningService $sizingKeysUrl }}
       volumes:
         {{- with $productPod.volumes }}
         {{- toYaml . | nindent 8 }}
@@ -361,6 +371,15 @@ spec:
         - name: configuration
           configMap:
             name: glm-controller-configuration
+        {{- end }}
+        {{- if $sizingKeysUrl }}
+        - name: product-model-access-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: octogee-product-model-access
+                  expirationSeconds: 3600
         {{- end }}
         {{- if $provisioningService }}
         - name: provisioning-service-token

@@ -2,7 +2,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
-import { productSizingKeysFromEnvironment } from "./product-sizing-keys.js";
+import { productSizingKeysFromEnvironment } from "./product-policy-callback.js";
 
 it("leaves the existing model-policy integration independent of sizing reads", () => {
   expect(productSizingKeysFromEnvironment({ PRODUCT_MODEL_ACCESS_URL: "http://product-api/internal/product/model-access" }))

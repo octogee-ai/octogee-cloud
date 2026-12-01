@@ -1,5 +1,6 @@
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { userAccountDocument } from "@octogee/core/platform-state-user-accounts";
+import { productSizingKeysFromEnvironment } from "@octogee/core/product-policy-callback";
 import type { SizingKeyReader } from "@octogee/core/sizing-key";
 import { userEntitlements } from "@octogee/shared/types/user-entitlements";
 
@@ -26,5 +27,13 @@ export function userDocumentsSizingKeyReader(documents: Pick<UserDocuments, "acc
   return async (uid, now) => {
     const account = await documents.account(uid);
     return account === undefined ? null : userEntitlements().sizingKey(account, new Date(now));
+  };
+}
+
+export function controllerSizingReaders(documents: Pick<UserDocuments, "account">, env: NodeJS.ProcessEnv) {
+  const readHostedSizingKey = productSizingKeysFromEnvironment(env);
+  return {
+    readSizingKey: readHostedSizingKey ?? userDocumentsSizingKeyReader(documents),
+    readHostedSizingKey,
   };
 }

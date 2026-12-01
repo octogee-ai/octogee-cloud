@@ -9,6 +9,7 @@ export interface AdminIsolatedCapabilities {
     namespace: string;
     sourceRecoveryPending: IsolatedLifecycleDeps["sourceRecoveryPending"];
     home?: HomeCapabilitiesFactory;
+    readSizingKey?: IsolatedLifecycleDeps["readSizingKey"];
     ensureAuthSecret(input: {
         namespace: string;
         gatewayId: string;
