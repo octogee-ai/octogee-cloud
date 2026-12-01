@@ -1580,6 +1580,9 @@
       "channels/channel-session-model-control": [
         "dist/channels/channel-session-model-control.d.ts"
       ],
+      "platform-state/activity-write-receipts": [
+        "dist/platform-state/activity-write-receipts.d.ts"
+      ],
       "http-candidates/chat-proxy/openclaw/authenticated-upstream": [
         "dist/http-candidates/chat-proxy/openclaw/authenticated-upstream.d.ts"
       ],
