@@ -270,6 +270,7 @@ import type {
 } from "./lib/user-ops/user-lifecycle-product.js";
 import { createGcsUserBlobErasure } from "./lib/user-ops/gcs-blob-erasure.js";
 import { createS3UserBlobErasure } from "./lib/user-ops/s3-blob-erasure.js";
+import { productSizingKeysFromEnvironment } from "@octogee/core/product-policy-callback";
 import { platformStateUserDocuments, userDocumentsSizingKeyReader, type UserDocuments } from "./user-documents.js";
 import {
   createProvisioningServiceRuntime,
@@ -2695,6 +2696,7 @@ interface ControllerBackgroundTasksDeps {
   policyInputs: UserPolicyInputsSource;
   placement?: PlacementProductFactory | undefined;
   readSizingKey: SizingKeyReader;
+  readHostedSizingKey?: SizingKeyReader;
   suspendSignIn: (uid: string) => Promise<void>;
   deps: ControllerDeps;
   helm: HelmRunner;
@@ -2763,6 +2765,7 @@ function startControllerBackgroundTasks({
   policyInputs,
   placement,
   readSizingKey,
+  readHostedSizingKey,
   suspendSignIn,
   deps,
   helm,
@@ -2917,6 +2920,7 @@ function startControllerBackgroundTasks({
     ...adminNativeReturnOptions(deps),
     strandedSource: strandedSourceGateway,
     ...(GATEWAY_VM_SPEC ? { userHome: adminUserHome(deps.store, GATEWAY_VM_SPEC) } : {}),
+    ...(readHostedSizingKey ? { readHostedSizingKey } : {}),
     logs: {
       source: ENVIRONMENT_SETTINGS.clusterProjectId
         ? createCloudLoggingSource(`projects/${ENVIRONMENT_SETTINGS.clusterProjectId}`)
@@ -3087,6 +3091,7 @@ function agentStoreDsns(): { adminDsn: string; clientDsn: string } {
 }
 
 interface ControllerRuntimeSeams {
+  readSizingKey: SizingKeyReader;
   accounts: UserAccountReader;
   documents: UserDocuments;
   provisioning: ErasureProvisioning | null;
@@ -3105,7 +3110,7 @@ async function createControllerRuntime(
   store: PlatformStateStore,
   createHostingCleanup: ControllerProduct["createHostingCleanup"],
   userLifecycle: ProductUserLifecycle | null,
-  { accounts, documents, provisioning, gatewayGitKeys }: ControllerRuntimeSeams,
+  { accounts, documents, provisioning, gatewayGitKeys, readSizingKey }: ControllerRuntimeSeams,
 ): Promise<ControllerRuntime> {
   const runKubectl: KubectlSubprocess = (args, opts) => spawnKubectl(args, opts);
   const authSecretEnsurer = createAuthSecretEnsurer({ runKubectl, randomTokenHex: defaultRandomTokenHex, log });
@@ -3268,7 +3273,7 @@ async function createControllerRuntime(
     syncFleetIngress: handlerSyncFleetIngress, privateKey: fleetControllerPrivateKey,
     modelKeySourceIssuer, prepareGatewayConfig, chartFingerprint,
     runRuntimeRecovery: convergeGateways.runExclusive,
-    prepareMigrationAgentStores, nativeReturnRecovery, store,
+    prepareMigrationAgentStores, nativeReturnRecovery, store, readSizingKey,
     deleteHostingSites: createHostingCleanup?.(log),
     userLifecycle,
     accounts,
@@ -3387,6 +3392,8 @@ export async function main(product: ControllerProduct): Promise<void> {
   });
   const userLifecycle = createUserLifecycle(product, store);
   const { userAccounts, accounts, documents, userDirectory, userSpend, adminUserDetail, policyInputs } = controllerUserSeams(product, store, log);
+  const readHostedSizingKey = productSizingKeysFromEnvironment(process.env);
+  const readSizingKey = readHostedSizingKey ?? userDocumentsSizingKeyReader(documents);
   const provisioning = createProvisioningServiceRuntime({
     env: process.env,
     store,
@@ -3396,7 +3403,7 @@ export async function main(product: ControllerProduct): Promise<void> {
   });
   const { deps, fleetControllerPrivateKey, chartFingerprint } =
     await createControllerRuntime(store, product.createHostingCleanup, userLifecycle, {
-      accounts, documents, ...provisioningSeams(provisioning),
+      accounts, documents, readSizingKey, ...provisioningSeams(provisioning),
     });
 
   log(
@@ -3444,7 +3451,8 @@ export async function main(product: ControllerProduct): Promise<void> {
     adminIdentity,
     policyInputs,
     placement: product.placement,
-    readSizingKey: userDocumentsSizingKeyReader(documents),
+    readSizingKey,
+    readHostedSizingKey,
     suspendSignIn: (uid) => userLifecycle?.suspension.suspendSignIn(uid) ?? Promise.resolve(),
     deps,
     helm: deps.helm,
@@ -3691,6 +3699,7 @@ async function buildHandlers(
     runRuntimeRecovery: (work: () => Promise<void>) => Promise<void>;
     prepareMigrationAgentStores: PrepareMigrationAgentStores;
     nativeReturnRecovery: ReturnType<typeof createNativeReturnSourceRecoveryOwner>;
+    readSizingKey: SizingKeyReader;
     reconcileHeldNativeReturn?: MigrateUserDeps["reconcileHeldNativeReturn"];
     reconcileHeldNativeOfflineReturn?: MigrateUserDeps["reconcileHeldNativeOfflineReturn"];
     recoverCompensatingNativeReturn?: MigrateUserDeps["recoverCompensatingNativeReturn"];
@@ -3712,7 +3721,7 @@ async function buildHandlers(
     );
   }
   const stateDeps: FleetStateDeps = { store, log: logFn };
-  const cutoverDeps: CutoverDeps = { ...stateDeps, readSizingKey: userDocumentsSizingKeyReader(documents) };
+  const cutoverDeps: CutoverDeps = { ...stateDeps, readSizingKey: fleetOps.readSizingKey };
 
   const addGateway = createAddGatewayHandler({
     helm,
