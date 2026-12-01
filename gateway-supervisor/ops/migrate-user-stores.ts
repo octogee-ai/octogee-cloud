@@ -1,7 +1,7 @@
 #!/usr/bin/env tsx
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
-import { createSurgeOpenClawProcessSupervisorClient } from "../lib/surge-openclaw-process-gate.js";
+import { createSurgeOpenClawProcessSupervisorClient } from "@octogee/shared/server/surge-openclaw-process";
 import { openclawStateRoot } from "../lib/openclaw-state-store.js";
 import { isIsolatedGatewayClassValue } from "@octogee/shared/types/glm";
 

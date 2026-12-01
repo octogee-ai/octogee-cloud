@@ -33,7 +33,7 @@ import {
   readSystemConfigWatchFenceGeneration,
 } from "../system-config-watch-state.js";
 import { OPENCLAW_DIR } from "../config.js";
-import type { SurgeOpenClawProcessGateState } from "../surge-openclaw-process-gate.js";
+import type { SurgeOpenClawProcessGateState } from "@octogee/shared/server/surge-openclaw-process";
 import { userClaimSlug } from "@octogee/shared/server/user-claim";
 
 export const USER_SYSTEM_CONFIG_TRANSFER = "configured-builder-system-config" as const;

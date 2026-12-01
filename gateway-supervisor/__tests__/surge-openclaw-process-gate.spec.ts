@@ -7,11 +7,8 @@ import * as path from "node:path";
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import {
-  createSurgeOpenClawProcessGate,
-  createSurgeOpenClawProcessSupervisorClient,
-  SURGE_OPENCLAW_PROCESS_GATE_FILE,
-} from "../lib/surge-openclaw-process-gate.js";
+import { createSurgeOpenClawProcessGate, SURGE_OPENCLAW_PROCESS_GATE_FILE } from "../lib/surge-openclaw-process-gate.js";
+import { createSurgeOpenClawProcessSupervisorClient } from "@octogee/shared/server/surge-openclaw-process";
 import { createSurgeReadinessGate } from "../lib/surge-readiness.js";
 import { createSurgeOpenClawBootWatcher, startSurgeOpenClawSupervisor } from "../entrypoints/surge-openclaw-supervisor.js";
 import { createIsolatedSurgeGateWiring } from "../lib/fleet-provisioner.js";

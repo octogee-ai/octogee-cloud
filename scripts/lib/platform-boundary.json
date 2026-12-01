@@ -10,7 +10,8 @@
     "platform/fleet-controller/src/main.ts",
     "platform/llm-broker/src/app.ts",
     "platform/llm-broker/src/main.ts",
-    "platform/npm-cache-proxy/src/main.ts"
+    "platform/npm-cache-proxy/src/main.ts",
+    "platform/vm-gateway-agent/src/main.ts"
   ],
   "platformRoots": [
     "platform/desktop/",
@@ -19,6 +20,7 @@
     "platform/charts/",
     "platform/scripts/",
     "platform/gateway-supervisor/",
+    "platform/vm-gateway-agent/",
     "platform/templates/",
     "platform/terraform/"
   ],

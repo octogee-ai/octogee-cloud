@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { createMetadataClient, METADATA_BASE } from "../../lib/vm-gateway-agent/metadata";
+import { createMetadataClient, METADATA_BASE } from "../src/metadata";
 
 it("mints the VM access token with the email scope so GKE TokenReview can resolve the service account by email", async () => {
   const fetchImpl = vi.fn(async () => Response.json({ access_token: "ya29.fixture", expires_in: 3599, token_type: "Bearer" })) as unknown as typeof fetch;

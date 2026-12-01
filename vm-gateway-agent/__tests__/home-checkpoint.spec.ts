@@ -18,7 +18,7 @@ import {
   findDirtyArgs,
   type HomeCheckpointDeps,
   type HomeScope,
-} from "../../lib/vm-gateway-agent/home-checkpoint";
+} from "../src/home-checkpoint";
 import { bundleFixture } from "./fixture";
 
 const SHA = "c".repeat(64);
@@ -183,6 +183,12 @@ describe("checkpointHome", () => {
       "find /srv/octogee/desktop-home ( -path /srv/octogee/desktop-home/.local/share/mise -o -path /srv/octogee/desktop-home/.cache/mise -o -path /srv/octogee/desktop-home/.npm -o -path /srv/octogee/desktop-home/.config/octogee-chromium/Default/Cache -o -path /srv/octogee/desktop-home/.config/octogee-chromium/SingletonLock -o -path /srv/octogee/desktop-home/.config/octogee-chromium/SingletonCookie -o -path /srv/octogee/desktop-home/.config/octogee-chromium/SingletonSocket -o -path /srv/octogee/desktop-home/.config/octogee-chromium/DevToolsActivePort -o -path /srv/octogee/desktop-home/.ssh/authorized_keys -o -path /srv/octogee/desktop-home/.ssh/authorized_keys.metadata ) -prune -o -newer /srv/octogee/home-checkpoint.marker -print -quit",
     ]);
     expect(h.fetches).toEqual([]);
+  });
+
+  it("carries the desktop browser's recorded egress mode across image replacement", async () => {
+    const browser = await fs.readFile(path.resolve(import.meta.dirname, "../../desktop/rootfs/usr/local/bin/octo-desktop-browser"), "utf8");
+    expect(browser).toContain('"$HOME/.config/octogee/egress-mode"');
+    expect(DESKTOP_HOME_PATHS).toContain(".config/octogee");
   });
 
   it("carries the desktop's Octogee config (the Desk note) in the checkpoint alongside the browser profile and Omarchy config", async () => {
@@ -599,7 +605,7 @@ describe.runIf(process.platform === "linux").each([".octogee-source-doctor-diagn
       await fs.mkdir(path.dirname(file!), { recursive: true });await fs.writeFile(file!, contents!);
     }
     const scope: HomeScope = { slug: "alice", dataDir: data, desktopDir: desktop,
-      marker: path.join(root, "marker"), restorePending: path.join(root, "restore-pending"), hostToolInventory: true };
+      marker: path.join(root, "marker"), restorePending: path.join(root, "restore-pending"), restoreGate: path.join(root, "restore-gate"), hostToolInventory: true };
     return { root, data, scope, privateFile, persona, userFile };
   }
 

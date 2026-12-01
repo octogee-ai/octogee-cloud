@@ -1,13 +1,13 @@
 import { createServiceLogger } from "@octogee/shared/server/service-logger";
 const runtimeLogger = createServiceLogger("vm-gateway-agent");
 import { chown, mkdir, readFile, statfs, writeFile } from "node:fs/promises";
-import { runVmGatewayAgent } from "../lib/vm-gateway-agent/agent.js";
-import { createDockerEngine } from "../lib/vm-gateway-agent/docker-engine.js";
-import { createDesktopControl } from "../lib/vm-gateway-agent/desktop-control.js";
-import { createHomeFs, homeShell } from "../lib/vm-gateway-agent/home-fs.js";
-import { createMetadataClient } from "../lib/vm-gateway-agent/metadata.js";
-import { parseRegistryCredentials } from "../lib/vm-gateway-agent/registry-credentials.js";
-import { createSurgeOpenClawProcessSupervisorClient } from "../lib/surge-openclaw-process-gate.js";
+import { runVmGatewayAgent } from "./agent.js";
+import { createDockerEngine } from "./docker-engine.js";
+import { createDesktopControl } from "./desktop-control.js";
+import { createHomeFs, homeShell } from "./home-fs.js";
+import { createMetadataClient } from "./metadata.js";
+import { parseRegistryCredentials } from "./registry-credentials.js";
+import { createSurgeOpenClawProcessSupervisorClient } from "@octogee/shared/server/surge-openclaw-process";
 
 function requireEnv(name: string): string {
   const value = process.env[name]?.trim();

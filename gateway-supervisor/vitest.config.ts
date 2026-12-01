@@ -7,8 +7,6 @@ const LINUX_HOST_SPECS = [
   "__tests__/fleet-http-migration.spec.ts",
   "__tests__/project-blob-materialization.spec.ts",
   "__tests__/rsync-staged-symlinks.spec.ts",
-  "__tests__/vm-gateway-agent/desktop-control.spec.ts",
-  "__tests__/vm-gateway-agent/home-tool-storage-archive.spec.ts",
 ];
 
 export default defineConfig({

@@ -8,7 +8,7 @@ import {
   createFleetBrokerClient,
   type FleetBrokerClient,
 } from "./fleet-broker-client.js";
-import { MalformedDeskFileError, localDeskIdentityFs, parseDeskIdentity, writeDeskIdentity } from "./desk-identity.js";
+import { MalformedDeskFileError, localDeskIdentityFs, parseDeskIdentity, writeDeskIdentity } from "@octogee/shared/server/desk-identity";
 import { updateMattermostAccountSecrets } from "./mattermost-account-secrets.js";
 
 interface ConfiguredUserBootstrapInput {

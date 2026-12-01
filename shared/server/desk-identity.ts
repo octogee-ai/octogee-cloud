@@ -1,9 +1,9 @@
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { characterSvg } from "@octogee/shared/types/agent-characters";
-import { parseAgentLook } from "@octogee/shared/types/agent-look";
-import type { FleetBrokerConfiguredUserDesk } from "@octogee/shared/types/fleet-broker";
-import { parseTimeZone } from "@octogee/shared/types/time-zone";
+import { characterSvg } from "../types/agent-characters.js";
+import { parseAgentLook } from "../types/agent-look.js";
+import type { FleetBrokerConfiguredUserDesk } from "../types/fleet-broker.js";
+import { parseTimeZone } from "../types/time-zone.js";
 
 export const DESK_CONFIG_DIR = ".config/octogee";
 

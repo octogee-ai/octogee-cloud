@@ -8,7 +8,7 @@ import type {
   SurgeOpenClawProcessGateState,
   SurgeOpenClawProcessRequest,
   SurgeOpenClawProcessSupervisorClient,
-} from "./surge-openclaw-process-gate.js";
+} from "@octogee/shared/server/surge-openclaw-process";
 
 type SurgeOpenClawProcessOperation = "hold" | "resume" | "unreserve";
 type SurgeOpenClawProcessHandlerGate = Pick<

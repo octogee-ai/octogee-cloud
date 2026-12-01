@@ -10,6 +10,7 @@ export const FIREBASE_REACH_ENTRYPOINTS = [
   "llm-broker/src/main.ts",
   "npm-cache-proxy/src/main.ts",
   "platform-api/src/main.ts",
+  "vm-gateway-agent/src/main.ts",
 ];
 
 const STATEMENT_SPECIFIER_RE = /\bfrom\s*["']([^"']+)["']/gu;

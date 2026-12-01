@@ -2,10 +2,10 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { createDockerEngine, createContainer, startContainer, waitContainer, removeContainer, setContainerPaused, type DockerEngine } from "../../lib/vm-gateway-agent/docker-engine.js";
-import { prepareScratchVolumes, scratchVolumeName, inspectInactiveScratchVolumes } from "../../lib/vm-gateway-agent/scratch.js";
+import { createDockerEngine, createContainer, startContainer, waitContainer, removeContainer, setContainerPaused, type DockerEngine } from "../src/docker-engine.js";
+import { prepareScratchVolumes, scratchVolumeName, inspectInactiveScratchVolumes } from "../src/scratch.js";
 
-import { planBundle } from "../../lib/vm-gateway-agent/plan.js";
+import { planBundle } from "../src/plan.js";
 import { bundleFixture } from "./fixture.js";
 
 const native = process.env.OCTOGEE_NATIVE_DOCKER_TEST === "1";

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { characterSvg } from "@octogee/shared/types/agent-characters";
-import { MalformedDeskFileError, parseDeskIdentity, writeDeskIdentity, type DeskIdentityFs } from "../lib/desk-identity.js";
+import { characterSvg } from "../types/agent-characters.js";
+import { MalformedDeskFileError, parseDeskIdentity, writeDeskIdentity, type DeskIdentityFs } from "./desk-identity.js";
 
 const OCEAN = { style: "kit", color: "#0ea5e9" } as const;
 const DESK = { builderName: "Bob Builder", agentName: "Scout", look: OCEAN, timeZone: "America/Chicago" };

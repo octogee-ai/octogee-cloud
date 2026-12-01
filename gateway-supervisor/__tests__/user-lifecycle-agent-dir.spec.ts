@@ -11,7 +11,7 @@ import type { UserSnapshot } from "../lib/user-lifecycle.js";
 import { stubUserClaim } from "./helpers/user-claim.js";
 
 const supervisorStatus = vi.hoisted(() => vi.fn());
-vi.mock("../lib/surge-openclaw-process-gate.js", () => ({
+vi.mock("@octogee/shared/server/surge-openclaw-process", () => ({
   createSurgeOpenClawProcessSupervisorClient: () => ({ status: supervisorStatus }),
 }));
 

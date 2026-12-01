@@ -22,6 +22,7 @@ docs/
 tests/
 scripts/__tests__/
 gateway-supervisor/__tests__/
+vm-gateway-agent/__tests__/
 *.md
 !README.md
 
