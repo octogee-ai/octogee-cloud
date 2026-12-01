@@ -6640,3 +6640,121 @@ describe("prepared migration staging", () => {
     await expect(fs.stat(stageDir)).rejects.toMatchObject({ code: "ENOENT" });
   });
 });
+
+describe("a shared user's migration across the phase handlers", () => {
+  const SOURCE_GATEWAY_ID = "gw-source";
+  type Handler = ReturnType<typeof createQuiesceHandler>;
+
+  function fakeRsyncClient(stageDir: () => string) {
+    return async (args: string[]) => {
+      for (const source of args.filter(arg => arg.includes("/./"))) {
+        const [cwd, relative] = source.split("/./") as [string, string];
+        const destination = path.join(stageDir(), relative);
+        if (args.includes("--delete-delay")) await fs.rm(destination, { recursive: true, force: true });
+        await fs.cp(path.join(cwd, relative), destination, { recursive: true });
+      }
+    };
+  }
+
+  it("pre-copies, quiesces, carries the final state, verifies the target, unmounts the source and repeats cleanup idempotently", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "migration-phase-flow-"));
+    migrationTempRoots.push(root);
+    const sourceRoot = path.join(root, "source");
+    const importDir = path.join(root, "target");
+    await fs.mkdir(path.join(sourceRoot, "customers/chris/projects/app"), { recursive: true });
+    await fs.mkdir(importDir, { recursive: true });
+    await fs.writeFile(path.join(sourceRoot, "customers/chris/projects/app/README.md"), "pre-copy draft");
+    await fs.writeFile(path.join(sourceRoot, "customers/chris/notes.md"), "removed before the final sync");
+
+    const removeImportedUserBySlug = vi.fn(async () => ({ wasMounted: true, steps: ["config-patch-remove" as const, "delete-dir" as const] }));
+    const source = mkDeps({
+      gatewayId: SOURCE_GATEWAY_ID,
+      adapter: mkAdapter({
+        listExportPaths: vi.fn(async () => [{ cwd: sourceRoot, path: "customers/chris" }]),
+        removeImportedUserBySlug,
+      }),
+      pauseSystemConfigWatch: vi.fn(async () => undefined),
+    });
+    const target = mkDeps({
+      adapter: mkAdapter({ isIsolatedGateway: () => false, uidForSlug: vi.fn(async () => null), loadUserSnapshot: vi.fn(),
+        prepareImportDir: vi.fn(async () => importDir) }),
+      waitForRsyncReady: vi.fn(async () => undefined),
+    });
+    const migrationId = "phase-flow";
+    const transferKey = "e".repeat(64);
+    let stageDir = "";
+    const rsyncClient = fakeRsyncClient(() => stageDir);
+    const isClient = (args: string[]) => args.some(arg => arg.startsWith("rsync://"));
+    const localSpawn = await realMigrationSpawn();
+    spawnMock.mockImplementation((command: string, args: string[], options: import("node:child_process").SpawnOptions) => {
+      if (args.includes("--daemon")) return mkFakeChild();
+      if (!isClient(args)) return localSpawn(command, args, options);
+      const child = mkFakeChild({ holdExit: true });
+      void rsyncClient(args).then(() => {
+        child.exitCode = 0;
+        child.emit("exit", 0, null);
+        child.emit("close", 0, null);
+      });
+      return child;
+    });
+    const call = async (handler: Handler, body: Record<string, unknown>, gatewayId = GATEWAY_ID) => {
+      const response = mkResponse();
+      const signature = signForPod(migrationId, JSON.stringify(body), gatewayId);
+      await handler(mkRequest(body, { signature, pathGatewayId: gatewayId, localAddress: TARGET_POD_IP }), response.res, vi.fn());
+      return response;
+    };
+    const transfer = async (mode: "pre" | "final") => {
+      const prepared = await call(createPrepareRsyncImportHandler(target),
+        { migrationId, slug: "chris", mode, rpcPhase: "prepare-rsync-import", transferUser: "migration", transferKey });
+      expect(prepared.getStatus()).toBe(200);
+      const offer = prepared.getBody() as { host: string; port: number; module: string; certificatePem: string };
+      const daemon = spawnMock.mock.calls.findLast(([, args]) => (args as string[]).includes("--daemon"))!;
+      const configPath = (daemon[1] as string[]).find(arg => arg.startsWith("--config="))!.slice(9);
+      stageDir = /^\s*path = (.+)$/mu.exec(await fs.readFile(configPath, "utf8"))![1]!;
+      if (mode === "final") await writeSharedTargetManifest(stageDir, importDir);
+      const pushed = await call(createPushRsyncStateHandler(source), {
+        migrationId, slug: "chris", mode, rpcPhase: "push-rsync-state", targetHost: offer.host, targetPort: offer.port,
+        targetCertificatePem: offer.certificatePem, transferUser: "migration", transferKey,
+      }, SOURCE_GATEWAY_ID);
+      expect(pushed.getStatus()).toBe(200);
+      const client = spawnMock.mock.calls.findLast(([, args]) => isClient(args as string[]))!;
+      expect((client[1] as string[]).at(-1)).toBe(`rsync://migration@${offer.host}/${offer.module}/`);
+      const env = Object.values((client[2] as { env: NodeJS.ProcessEnv }).env);
+      expect(env.some(value => value?.includes(`-connect ${offer.host}:${offer.port}`))).toBe(true);
+      return call(createFinishRsyncImportHandler(target), { migrationId, slug: "chris", mode, rpcPhase: "finish-rsync-import" });
+    };
+
+    expect((await transfer("pre")).getStatus()).toBe(200);
+    const preStage = stageDir;
+
+    const quiesced = await call(createQuiesceHandler(source), { migrationId, slug: "chris", timeoutMs: 5_000 }, SOURCE_GATEWAY_ID);
+    expect(quiesced.getBody()).toEqual({ migrationId, slug: "chris", drained: true, runningCount: 0 });
+    await fs.writeFile(path.join(sourceRoot, "customers/chris/projects/app/README.md"), "final source checkout");
+    await fs.rm(path.join(sourceRoot, "customers/chris/notes.md"));
+
+    const finished = await transfer("final");
+    expect(stageDir).toBe(preStage);
+    expect(finished.getStatus()).toBe(200);
+    expect(finished.getBody()).toEqual({ migrationId, slug: "chris", imported: true });
+    expect(await fs.readFile(path.join(importDir, "customers/chris/projects/app/README.md"), "utf8")).toBe("final source checkout");
+    await expect(fs.stat(path.join(importDir, "customers/chris/notes.md"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    const verified = await call(createVerifyHandler(target), { migrationId, slug: "chris" });
+    expect(verified.getStatus()).toBe(200);
+    expect(verified.getBody()).toMatchObject({ ready: true });
+
+    const unmounted = await call(createUnmountHandler(source), { migrationId, slug: "chris" }, SOURCE_GATEWAY_ID);
+    expect(unmounted.getStatus()).toBe(200);
+    expect(unmounted.getBody()).toMatchObject({ unmounted: true });
+    expect(removeImportedUserBySlug).toHaveBeenCalledExactlyOnceWith("chris");
+
+    const abort = { migrationId, slug: "chris", mode: "final", rpcPhase: "abort-rsync-import" };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const aborted = await call(createAbortRsyncImportHandler(target), abort);
+      expect(aborted.getStatus()).toBe(200);
+      expect(aborted.getBody()).toEqual({ migrationId, slug: "chris", imported: false });
+      await expect(fs.stat(preStage)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    expect(await fs.readFile(path.join(importDir, "customers/chris/projects/app/README.md"), "utf8")).toBe("final source checkout");
+  });
+});
