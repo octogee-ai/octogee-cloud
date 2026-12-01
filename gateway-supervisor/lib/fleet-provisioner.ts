@@ -2027,7 +2027,7 @@ function wrapAdapterWithRuntime(
 // Every handler below proves a fleet-controller signature before it looks at the
 // path's gatewayId (rejectMisaddressedGateway), so an unsigned caller cannot use
 // the rejection to learn which gateway answers here.
-function registerMigrationRoutes(
+export function registerMigrationRoutes(
   app: express.Express,
   migrationDeps: MigrationHandlerDeps,
   processControlDeps: SurgeOpenClawProcessHandlerDeps,
