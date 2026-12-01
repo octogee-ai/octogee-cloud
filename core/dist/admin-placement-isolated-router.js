@@ -245,6 +245,16 @@ function nonNegativeInteger(body, key) {
     const value = body[key];
     return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 }
+function parseParkedAllocation(request, value) {
+    if (value === undefined)
+        return request;
+    const parked = value !== null && typeof value === "object" ? value : {};
+    const gatewayId = text(parked, "gatewayId");
+    const generation = positiveInteger(parked, "generation");
+    if (!gatewayId || generation === null)
+        return { invalid: "parkedGateway needs gatewayId and a positive integer generation" };
+    return { ...request, parkedGateway: { gatewayId, generation } };
+}
 function parseAllocate(req) {
     const identity = leaseIdentity(req);
     if (invalid(identity))
@@ -275,14 +285,7 @@ function parseAllocate(req) {
         ...(body.refreshOnly === true ? { refreshOnly: true } : {}),
         ...(body.sourceSha !== undefined ? { sourceSha: body.sourceSha } : {}),
     };
-    if (body.parkedGateway === undefined)
-        return request;
-    const parked = body.parkedGateway !== null && typeof body.parkedGateway === "object" ? body.parkedGateway : {};
-    const gatewayId = text(parked, "gatewayId");
-    const generation = positiveInteger(parked, "generation");
-    if (!gatewayId || generation === null)
-        return { invalid: "parkedGateway needs gatewayId and a positive integer generation" };
-    return { ...request, parkedGateway: { gatewayId, generation } };
+    return parseParkedAllocation(request, body.parkedGateway);
 }
 function parseHomePreparation(req) {
     const parsed = parseAllocate(req);
