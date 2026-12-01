@@ -782,18 +782,6 @@ if [[ -z "$GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN" ]]; then
 fi
 ksecret gateway-model-key-issuer --from-literal=bearer_token="$GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN"
 
-# ── 9a2. Ops Agent bearer (octogee-api → octogee-ops-agent) ─────────────
-info "ops-agent-bearer"
-OPS_AGENT_BEARER_TOKEN="$(configured_secret_value "${OPS_AGENT_BEARER_TOKEN:-}")"
-[[ -n "$OPS_AGENT_BEARER_TOKEN" ]] || OPS_AGENT_BEARER_TOKEN=$(sm_get "OPS_AGENT_BEARER_TOKEN" "$FIREBASE_PROJECT" 2>/dev/null || echo "")
-[[ -n "$OPS_AGENT_BEARER_TOKEN" ]] || OPS_AGENT_BEARER_TOKEN=$(ksecret_key ops-agent-bearer bearer_token)
-[[ -n "$OPS_AGENT_BEARER_TOKEN" ]] || OPS_AGENT_BEARER_TOKEN=$(openssl rand -hex 32)
-if [[ "$ENV" != "custom" ]]; then
-  sync_secret_manager_value OPS_AGENT_BEARER_TOKEN "$OPS_AGENT_BEARER_TOKEN" "$FIREBASE_PROJECT"
-fi
-save_env_file_value "$ENV_FILE" OPS_AGENT_BEARER_TOKEN "$OPS_AGENT_BEARER_TOKEN"
-ksecret ops-agent-bearer --from-literal=bearer_token="$OPS_AGENT_BEARER_TOKEN"
-
 # ── 9a2. Social notification bearer (Cloud Functions → octogee-api /social) ─
 # Dedicated bearer for the out-of-cluster social inbox producer — the only auth
 # on the public /api/notifications/social route. octogee-api reads
@@ -1015,7 +1003,6 @@ completeness_row "mattermost-gateway / admin_user_id"           "${MM_ADMIN_USER
 completeness_row "mattermost-gateway / team_id"                 "${MM_TEAM_ID:-}"                           post-bootstrap
 completeness_row "gitea-token"                                  "${GIT_API_TOKEN:-}"                        post-bootstrap
 completeness_row "gateway-model-key-issuer"                     "${GATEWAY_MODEL_KEY_ISSUER_BEARER_TOKEN:-}" launch
-completeness_row "ops-agent-bearer"                             "${OPS_AGENT_BEARER_TOKEN:-}"               launch
 completeness_row "social-notification-bearer"                   "${SOCIAL_NOTIFICATION_BEARER:-}"           launch
 completeness_row "octogee-anthropic"                            "${ANTHROPIC_API_KEY:-}"                    launch
 completeness_row "octogee-openrouter"                           "${OPENROUTER_API_KEY:-}"                   launch

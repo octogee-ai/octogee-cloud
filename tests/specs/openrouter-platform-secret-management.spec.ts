@@ -16,13 +16,11 @@ describe("OpenRouter platform secret management", () => {
     expect(verify).toContain('"octogee-openrouter:api_key:./scripts/setup-secrets.sh ${FIX_SUFFIX}"');
   });
 
-  it("creates and verifies a dedicated Ops Agent bearer", () => {
+  it("neither creates nor requires the product's Ops Agent bearer", () => {
     const setup = readFileSync(path.join(repoRoot, "scripts/setup-secrets.sh"), "utf8");
     const verify = readFileSync(path.join(repoRoot, "scripts/verify-secrets.sh"), "utf8");
-    expect(setup).toContain('info "ops-agent-bearer"');
-    expect(setup).toContain('sm_get "OPS_AGENT_BEARER_TOKEN"');
-    expect(setup).toContain('ksecret ops-agent-bearer --from-literal=bearer_token="$OPS_AGENT_BEARER_TOKEN"');
-    expect(verify).toContain('"ops-agent-bearer"');
-    expect(verify).toContain('"ops-agent-bearer:bearer_token:./scripts/setup-secrets.sh ${FIX_SUFFIX}"');
+    for (const script of [setup, verify]) {
+      expect(script).not.toMatch(/ops-agent-bearer|OPS_AGENT_BEARER_TOKEN/);
+    }
   });
 });
