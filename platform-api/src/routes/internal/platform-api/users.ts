@@ -10,6 +10,7 @@ import {
   type UserPatch,
   type UserSecretInput,
 } from "@octogee/core/platform-state";
+import { withActivationRequestSnapshot } from "@octogee/core/isolated-gateway-lifecycle";
 import { scheduleUserSelfDeletion as defaultScheduleUserSelfDeletion } from "@octogee/core/admin-fleet-router";
 import { isSafeGatewayId } from "@octogee/core/model-credentials/byosub";
 import { projectAgentSecretDocId } from "@octogee/core/mattermost/project-agent";
@@ -835,9 +836,10 @@ function mountUserLifecycleAndModelRoutes(router: Router, deps: PlatformStateApi
       return;
     }
     const fence = buildLeaseFence(body, existing);
-    await store.users.records.setActivationLease(uid, nextLease, fence);
+    const snapshot = withActivationRequestSnapshot(nextLease, user.slug, nextLease.status === "requested" ? nowMs : undefined);
+    await store.users.records.setActivationLease(uid, snapshot, fence);
     const updated = await store.users.records.get(uid);
-    res.json({ uid, lease: updated?.activationLease ?? nextLease });
+    res.json({ uid, lease: updated?.activationLease ?? snapshot });
   }));
 
   router.post("/users/:uid/runtime-activity", asyncRoute(async (req, res) => {

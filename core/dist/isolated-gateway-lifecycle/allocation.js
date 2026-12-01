@@ -9,7 +9,7 @@ import { assertGatewayRuntimeMutationUnfencedInStore, isolatedRuntimeMutationFen
 import { withCurrentSizingKey } from "../sizing-key.js";
 import { readGatewayArtifactInStore, writeInitialGatewayReleaseInTransaction, } from "../gateway-live-release.js";
 import { ISOLATED_GATEWAY_ALLOCATION_KIND, ISOLATED_GATEWAY_LIFECYCLE_ACTOR, IsolatedGatewayFenceError, checkPlacementOwner, } from "./inputs.js";
-import { exactLeaseFence, userAllowsInteractiveAccess } from "./lease.js";
+import { exactLeaseFence, userAllowsInteractiveAccess, withActivationRequestSnapshot } from "./lease.js";
 import { retireOwnedIsolatedGateway } from "./retirement.js";
 import { enqueueDemandGuestRelease } from "../parked-gateway-prewarm.js";
 import { GUEST_RELEASE_MODE, guestReleaseImagesMatch, guestReleaseInstalled, hasCompleteGuestRelease } from "./guest-release.js";
@@ -67,6 +67,7 @@ function allocationLeaseMatches(request, lease) {
     return lease.leaseId === request.leaseId &&
         lease.generation === request.generation &&
         lease.status === "requested" &&
+        (lease.builderSlug === undefined || lease.builderSlug === request.builderSlug) &&
         lease.targetGatewayId === undefined &&
         lease.sourceGatewayId === request.sourceGatewayId &&
         lease.sourceAssignmentEpoch === request.sourceAssignmentEpoch;
@@ -175,8 +176,8 @@ async function assertParkedGatewayRuntimeUnfenced(transaction, gatewayId, owner)
         throw new IsolatedGatewayFenceError(`parked gateway ${gatewayId} runtime mutation outcome is unresolved: ${error instanceof Error ? error.message : String(error)}`);
     }
 }
-function provisioningLease(lease, targetGatewayId, now) {
-    return { ...lease, status: "provisioning", targetGatewayId, provisionedAt: now };
+function provisioningLease(lease, builderSlug, targetGatewayId, now) {
+    return { ...withActivationRequestSnapshot(lease, builderSlug), status: "provisioning", targetGatewayId, provisionedAt: now };
 }
 function assertParkedRootResumable(input) {
     const { parked } = input;
@@ -276,7 +277,7 @@ async function resumeParkedIsolatedGateway(input, request, parked, source, mode)
             updatedAt: now,
             updatedBy: ISOLATED_GATEWAY_LIFECYCLE_ACTOR,
         }, { revision: stored.revision });
-        await transaction.users.records.setActivationLease(request.uid, provisioningLease(lease, parked.gatewayId, now), exactLeaseFence(lease, ["requested"]));
+        await transaction.users.records.setActivationLease(request.uid, provisioningLease(lease, request.builderSlug, parked.gatewayId, now), exactLeaseFence(lease, ["requested"]));
     }));
     if (mode === "plan") {
         await resume();
@@ -493,7 +494,7 @@ export async function allocateIsolatedGateway(input, request, mode = "apply") {
             now,
             desiredStatus: "running",
         });
-        await transaction.users.records.setActivationLease(request.uid, provisioningLease(lease, gatewayId, now), exactLeaseFence(lease, ["requested"]));
+        await transaction.users.records.setActivationLease(request.uid, provisioningLease(lease, request.builderSlug, gatewayId, now), exactLeaseFence(lease, ["requested"]));
     }));
     return { gatewayId, outcome: "allocated" };
 }

@@ -12,6 +12,20 @@ export function userAllowsInteractiveAccess(user) {
 export function exactLeaseFence(lease, status) {
     return { leaseId: lease.leaseId, generation: lease.generation, status };
 }
+function activationSnapshotText(value) {
+    return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+export function withActivationRequestSnapshot(lease, builderSlug, acceptedAt) {
+    const metadata = fieldMap(lease.metadata);
+    const snapshot = {
+        builderSlug: lease.builderSlug ?? builderSlug,
+        cause: lease.cause ?? activationSnapshotText(metadata?.cause) ?? activationSnapshotText(lease.reason),
+        eventKey: lease.eventKey ?? activationSnapshotText(metadata?.eventKey),
+        requestedBy: lease.requestedBy ?? activationSnapshotText(metadata?.createdBy),
+        requestedAt: readMillis(lease.requestedAt) ?? acceptedAt ?? readMillis(metadata?.observedAt),
+    };
+    return { ...lease, ...Object.fromEntries(Object.entries(snapshot).filter(([, value]) => value != null)) };
+}
 function activationLeaseTransitionPatch(request, now) {
     if (request.toStatus === "activating") {
         return {
@@ -249,7 +263,8 @@ export async function advanceActivationLease(input, given, mode = "apply") {
         }
         const request = withCanonicalOperationId(lease, given);
         const now = input.now();
-        const next = nextActivationLease(lease, request, now);
+        const snapshot = withActivationRequestSnapshot(lease, user.slug);
+        const next = nextActivationLease(snapshot, request, now);
         if (!next) {
             if (activationLeaseAdvanceAlreadyApplied(lease, request)) {
                 return;
@@ -264,13 +279,13 @@ export async function advanceActivationLease(input, given, mode = "apply") {
             await transaction.users.placementReceipts.create(request.uid, buildPlacementReceipt({
                 kind: "activated",
                 uid: request.uid,
-                lease,
+                lease: snapshot,
                 leaseId: request.leaseId,
                 generation: request.generation,
                 now,
                 overrides: {
-                    wakeDurationMs: durationSince(readMillis(lease.requestedAt), now),
-                    operationId: leaseString(lease, "activationOperationId"),
+                    wakeDurationMs: durationSince(readMillis(snapshot.requestedAt), now),
+                    operationId: leaseString(snapshot, "activationOperationId"),
                 },
             }));
         }
@@ -311,8 +326,9 @@ export async function completeActivationLease(input, request, mode = "apply") {
         if (!sourceGatewayId || sourceGatewayId === request.targetGatewayId) {
             throw new IsolatedGatewayFenceError(`User ${request.uid} has not returned from ${request.targetGatewayId}`);
         }
+        const snapshot = withActivationRequestSnapshot(lease, user.slug);
         const completed = (sourceAssignmentEpoch) => nextCompletedActivationLease({
-            lease,
+            lease: snapshot,
             user,
             sizingKey,
             sizingProfile,
@@ -330,7 +346,7 @@ export async function completeActivationLease(input, request, mode = "apply") {
         await transaction.users.placementReceipts.create(request.uid, buildPlacementReceipt({
             kind: "returned",
             uid: request.uid,
-            lease,
+            lease: snapshot,
             leaseId: request.leaseId,
             generation: request.generation,
             now,
