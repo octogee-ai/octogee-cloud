@@ -151,8 +151,9 @@ async function usesDisklessCheckpointHome(deps: KubectlDeps, gatewayId: string):
 
 export async function readIsolatedPodBlocker(
   deps: KubectlDeps,
-  input: { gatewayId: string; now: number },
+  input: { gatewayId: string; now: number; ephemeralHome: boolean },
 ): Promise<string | null> {
+  if (input.ephemeralHome) return unschedulableReason(deps, input.gatewayId);
   const name = isolatedPodHomeClaimName(input.gatewayId);
   const claim = await kubectlJson<{ metadata?: { creationTimestamp?: string }; status?: { phase?: string } }>(
     deps, ["get", "pvc", name, "-n", deps.namespace],
@@ -182,7 +183,7 @@ export async function readIsolatedPodBlocker(
 
 export interface IsolatedPodBlockerObserverDeps {
   store: Pick<PlatformStateRepositories, "gateways" | "fleetRegistry">;
-  readBlocker: (gatewayId: string) => Promise<string | null>;
+  readBlocker: (gatewayId: string, home: { ephemeralHome: boolean }) => Promise<string | null>;
   now: () => number;
   log: (message: string) => void;
 }
@@ -199,7 +200,7 @@ export async function observeIsolatedPodBlockers(deps: IsolatedPodBlockerObserve
     if (root?.gatewayClass !== "isolated" || root.desiredStatus !== "running") continue;
     let blocker: string | null;
     try {
-      blocker = oneLine(await deps.readBlocker(runtime.gatewayId));
+      blocker = oneLine(await deps.readBlocker(runtime.gatewayId, { ephemeralHome: root.allocation?.ephemeralHomeGiB !== undefined }));
     } catch (error) {
       deps.log(`[isolated-pod] ⚠ ${runtime.gatewayId}: blocker unreadable: ${error instanceof Error ? error.message : String(error)}`);
       continue;

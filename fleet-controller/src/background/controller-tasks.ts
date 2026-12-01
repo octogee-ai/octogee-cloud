@@ -248,8 +248,8 @@ export function startControllerTasks<D extends ControllerTaskDeps>(controller: C
   });
   const stopIsolatedPodBlockerObserver = startIsolatedPodBlockerObserver({
     store: deps.store,
-    readBlocker: (gatewayId) =>
-      readIsolatedPodBlocker({ runKubectl: spawnKubectl, namespace: controller.namespace }, { gatewayId, now: Date.now() }),
+    readBlocker: (gatewayId, { ephemeralHome }) =>
+      readIsolatedPodBlocker({ runKubectl: spawnKubectl, namespace: controller.namespace }, { gatewayId, now: Date.now(), ephemeralHome }),
     now: () => Date.now(),
     log: controller.log,
     intervalMs: ISOLATED_POD_BLOCKER_OBSERVE_MS,

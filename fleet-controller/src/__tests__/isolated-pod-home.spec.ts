@@ -143,8 +143,8 @@ describe("ensuring an isolated pod gateway's home claim", () => {
 });
 
 describe("reading why an isolated pod gateway is not running", () => {
-  const read = (routes: Record<string, Reply>) =>
-    readIsolatedPodBlocker({ runKubectl: kubectl(routes).run, namespace: NAMESPACE }, { gatewayId: GATEWAY, now: NOW });
+  const read = (routes: Record<string, Reply>, ephemeralHome = false) =>
+    readIsolatedPodBlocker({ runKubectl: kubectl(routes).run, namespace: NAMESPACE }, { gatewayId: GATEWAY, now: NOW, ephemeralHome });
 
   it("finds nothing when the claim is bound and the pod is scheduled", async () => {
     await expect(read({
@@ -181,6 +181,14 @@ describe("reading why an isolated pod gateway is not running", () => {
       [GET_DEPLOYMENT]: deployment(labels, { emptyDir: { sizeLimit: "4Gi" } }),
       [GET_PODS]: pods({ type: "PodScheduled", status: "True" }),
     })).resolves.toBeNull();
+  });
+
+  it("checks only scheduling for a Builder whose allocation gives it an ephemeral home", async () => {
+    await expect(read({ [GET_PODS]: pods({ type: "PodScheduled", status: "True" }) }, true)).resolves.toBeNull();
+    await expect(read({
+      [GET_PODS]: unschedulable("0/3 nodes are available: 3 Insufficient memory."),
+      [GET_NODES]: nodes(3),
+    }, true)).resolves.toBe("the gateway pod cannot be scheduled: 0/3 nodes are available: 3 Insufficient memory.");
   });
 
   it("still reports a real scheduling blocker on a diskless checkpoint", async () => {
@@ -281,7 +289,7 @@ describe("recording why isolated pod gateways are not running", () => {
   function harness(seed: Record<string, Record<string, unknown>>, blockers: Record<string, string | null | Error>) {
     const records = new Map(Object.entries(seed));
     const log = vi.fn();
-    const readBlocker = vi.fn(async (gatewayId: string) => {
+    const readBlocker = vi.fn(async (gatewayId: string, _home: { ephemeralHome: boolean }) => {
       const blocker = blockers[gatewayId];
       if (blocker instanceof Error) throw blocker;
       return blocker ?? null;
@@ -312,6 +320,21 @@ describe("recording why isolated pod gateways are not running", () => {
     expect(h.records.get(`glmGateways/${GATEWAY}`)).toMatchObject({ lastError: { message: oneLine, at: NOW } });
     expect(h.log).toHaveBeenCalledTimes(1);
     expect(h.log).toHaveBeenCalledWith(`[isolated-pod] ${GATEWAY} is not running: ${oneLine}`);
+  });
+
+  it("tells the blocker read whether the gateway's allocation gives it an ephemeral home", async () => {
+    const allocation = { kind: "disposable-builder", schemaVersion: 1, leaseId: "lease-1", generation: 1, claimedByUid: "uid-lin", ephemeralHomeGiB: 4 };
+    const h = harness({
+      [`gateways/${GATEWAY}`]: root(GATEWAY, { allocation }),
+      [`glmGateways/${GATEWAY}`]: runtimeRecord(GATEWAY),
+      [`gateways/${OTHER}`]: root(OTHER),
+      [`glmGateways/${OTHER}`]: runtimeRecord(OTHER),
+    }, {});
+
+    await h.observe();
+
+    expect(h.readBlocker).toHaveBeenCalledWith(GATEWAY, { ephemeralHome: true });
+    expect(h.readBlocker).toHaveBeenCalledWith(OTHER, { ephemeralHome: false });
   });
 
   it("clears the last error once nothing blocks the gateway", async () => {
