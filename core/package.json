@@ -13,6 +13,10 @@
       "types": "./dist/platform-state/index.d.ts",
       "default": "./dist/platform-state/index.js"
     },
+    "./platform-state/activity-write-receipts": {
+      "types": "./dist/platform-state/activity-write-receipts.d.ts",
+      "default": "./dist/platform-state/activity-write-receipts.js"
+    },
     "./platform-state/documents/config": {
       "types": "./dist/platform-state/documents/config.d.ts",
       "default": "./dist/platform-state/documents/config.js"
@@ -890,10 +894,6 @@
       "types": "./dist/channels/channel-session-model-control.d.ts",
       "default": "./dist/channels/channel-session-model-control.js"
     },
-    "./http-candidates/chat-proxy/openclaw/activity-write-receipts": {
-      "types": "./dist/http-candidates/chat-proxy/openclaw/activity-write-receipts.d.ts",
-      "default": "./dist/http-candidates/chat-proxy/openclaw/activity-write-receipts.js"
-    },
     "./http-candidates/chat-proxy/openclaw/authenticated-upstream": {
       "types": "./dist/http-candidates/chat-proxy/openclaw/authenticated-upstream.d.ts",
       "default": "./dist/http-candidates/chat-proxy/openclaw/authenticated-upstream.js"
@@ -1580,8 +1580,8 @@
       "channels/channel-session-model-control": [
         "dist/channels/channel-session-model-control.d.ts"
       ],
-      "http-candidates/chat-proxy/openclaw/activity-write-receipts": [
-        "dist/http-candidates/chat-proxy/openclaw/activity-write-receipts.d.ts"
+      "platform-state/activity-write-receipts": [
+        "dist/platform-state/activity-write-receipts.d.ts"
       ],
       "http-candidates/chat-proxy/openclaw/authenticated-upstream": [
         "dist/http-candidates/chat-proxy/openclaw/authenticated-upstream.d.ts"

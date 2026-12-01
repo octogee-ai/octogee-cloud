@@ -17,7 +17,7 @@ import {
   type ActivityAttachmentReceiptV1,
   type ActivityWriteReceiptStore,
   type ActivityWriteReceiptV1,
-} from "@octogee/core/http-candidates/chat-proxy/openclaw/activity-write-receipts";
+} from "@octogee/core/platform-state/activity-write-receipts";
 import type {
   ActivityMattermostClient,
   ActivityMattermostPost,
