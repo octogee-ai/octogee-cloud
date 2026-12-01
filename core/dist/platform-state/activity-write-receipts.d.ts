@@ -1,4 +1,4 @@
-import type { PlatformStateStore, WorkspaceChannelScope } from "../../../platform-state/index.js";
+import type { PlatformStateStore, WorkspaceChannelScope } from "./index.js";
 export type ActivityAttachmentReceiptV1 = {
     state: "none";
 } | {

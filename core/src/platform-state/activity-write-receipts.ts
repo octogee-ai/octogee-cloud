@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import type { PlatformStateStore, PlatformStateTransaction, WorkspaceChannelScope } from "../../../platform-state/index.js";
+import type { PlatformStateStore, PlatformStateTransaction, WorkspaceChannelScope } from "./index.js";
 
 export type ActivityAttachmentReceiptV1 =
   | { state: "none" }

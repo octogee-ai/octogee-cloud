@@ -59,7 +59,7 @@ import {
   PlatformStateActivityWriteReceiptStore,
   type ActivityReceiptClaimInput,
   type ActivityWriteReceiptStore,
-} from "@octogee/core/http-candidates/chat-proxy/openclaw/activity-write-receipts";
+} from "@octogee/core/platform-state/activity-write-receipts";
 type GatewayBinding = Extract<Express.Request["boundTenant"], { kind: "gateway" }>;
 
 export type SessionChannelPurposeReader = (channel: WorkspaceChannel) => Promise<string>;
