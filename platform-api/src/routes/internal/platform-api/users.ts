@@ -278,6 +278,10 @@ function collectLeaseExtras(body: Record<string, unknown>): Record<string, unkno
   return extra;
 }
 
+function validLeaseSizingSnapshot(body: Record<string, unknown>): boolean {
+  return body.sizingTier === undefined || (isSizingTier(body.sizingTier) && isNonEmptyString(body.sizingKey));
+}
+
 function buildNextActivationLease(
   body: Record<string, unknown>,
   existing: UserActivationLease | null,
@@ -285,7 +289,7 @@ function buildNextActivationLease(
 ): UserActivationLease | null {
   const statusRaw = body.status ?? "requested";
   if (typeof statusRaw !== "string" || !VALID_LEASE_STATUSES.has(statusRaw)) return null;
-  if (body.sizingTier !== undefined && (!isSizingTier(body.sizingTier) || !isNonEmptyString(body.sizingKey))) return null;
+  if (!validLeaseSizingSnapshot(body)) return null;
   const leaseId = isNonEmptyString(body.leaseId)
     ? body.leaseId.trim()
     : (existing?.leaseId ?? randomUUID());

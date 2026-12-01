@@ -699,6 +699,17 @@ function hasLegacyAllocationSizing(lease: UserActivationLease | null, sizingKey:
   return lease?.sizingKey === sizingKey && lease.entitlementTier === undefined && lease.sizingTier === undefined;
 }
 
+function allocationSnapshotIsCurrent(
+  request: AllocateIsolatedGatewayInput,
+  sizingKey: string,
+  sizingTier: string,
+  sourceGatewayId: string,
+  sourceAssignmentEpoch: number | undefined,
+): boolean {
+  return sizingKey === request.sizingKey && sizingTier === request.sizingTier &&
+    sourceGatewayId === request.sourceGatewayId && sourceAssignmentEpoch === request.sourceAssignmentEpoch;
+}
+
 export async function refreshRequestedAllocation(
   input: IsolatedLifecycleDeps,
   request: AllocateIsolatedGatewayInput,
@@ -714,8 +725,9 @@ export async function refreshRequestedAllocation(
   if (!sourceGatewayId) throw new IsolatedGatewayFenceError("Isolated allocation has no current source");
   const sourceAssignmentEpoch = (await input.store.gateways.assignments.get(sourceGatewayId, request.uid))?.epoch;
   const repairsLegacySizing = hasLegacyAllocationSizing(initial.activationLease, sizingKey) && sizingKey === request.sizingKey;
-  if (!repairsLegacySizing && sizingKey === request.sizingKey && sizingProfile.sizingTier === request.sizingTier &&
-      sourceGatewayId === request.sourceGatewayId && sourceAssignmentEpoch === request.sourceAssignmentEpoch) return false;
+  if (!repairsLegacySizing && allocationSnapshotIsCurrent(
+    request, sizingKey, sizingProfile.sizingTier, sourceGatewayId, sourceAssignmentEpoch,
+  )) return false;
   const refresh = () => {
       const sizingKeyRead = { store: input.store, readSizingKey: input.readSizingKey, uid: request.uid, now: input.now() };
       return withCurrentSizingKey(sizingKeyRead, ({ sizingKey: currentSizingKey, profile: currentProfile, assertCurrent }) => input.store.transaction({ label: "disposable-gateway.refresh-allocation", readOnly: mode === "plan" }, async (transaction) => {

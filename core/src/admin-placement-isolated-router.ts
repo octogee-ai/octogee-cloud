@@ -300,6 +300,15 @@ type AllocateRequest = Omit<AllocateIsolatedGatewayInput, "builderSlug" | "targe
   refreshOnly?: true;
 };
 
+function parseParkedAllocation(request: AllocateRequest, value: unknown): Parsed<AllocateRequest> {
+  if (value === undefined) return request;
+  const parked = value !== null && typeof value === "object" ? value as Body : {};
+  const gatewayId = text(parked, "gatewayId");
+  const generation = positiveInteger(parked, "generation");
+  if (!gatewayId || generation === null) return { invalid: "parkedGateway needs gatewayId and a positive integer generation" };
+  return { ...request, parkedGateway: { gatewayId, generation } };
+}
+
 function parseAllocate(req: Request): Parsed<AllocateRequest> {
   const identity = leaseIdentity(req);
   if (invalid(identity)) return identity;
@@ -324,12 +333,7 @@ function parseAllocate(req: Request): Parsed<AllocateRequest> {
     ...(body.refreshOnly === true ? { refreshOnly: true } : {}),
     ...(body.sourceSha !== undefined ? { sourceSha: body.sourceSha } : {}),
   };
-  if (body.parkedGateway === undefined) return request;
-  const parked = body.parkedGateway !== null && typeof body.parkedGateway === "object" ? body.parkedGateway as Body : {};
-  const gatewayId = text(parked, "gatewayId");
-  const generation = positiveInteger(parked, "generation");
-  if (!gatewayId || generation === null) return { invalid: "parkedGateway needs gatewayId and a positive integer generation" };
-  return { ...request, parkedGateway: { gatewayId, generation } };
+  return parseParkedAllocation(request, body.parkedGateway);
 }
 
 function parseHomePreparation(req: Request): Parsed<HomePreparationRequest> {
