@@ -102,12 +102,12 @@ function ownerIsActivatingOnVm(
   allocation: NonNullable<GatewayRoot["allocation"]>,
 ): boolean {
   const lease = owner?.activationLease;
-  if (!owner || !lease || !lease.sourceGatewayId) return false;
+  if (!owner?.slug || owner.uid !== gateway.ownerUid || !lease || !lease.sourceGatewayId) return false;
   if (![
     lease.leaseId === allocation.leaseId,
     lease.generation === allocation.generation,
     lease.targetGatewayId === gateway.gatewayId,
-    lease.builderSlug === gateway.builderSlug,
+    lease.builderSlug === gateway.builderSlug || lease.builderSlug === undefined,
     owner.slug === gateway.builderSlug,
     lease.sourceGatewayId !== gateway.gatewayId,
     owner.gateway?.gatewayId === lease.sourceGatewayId,

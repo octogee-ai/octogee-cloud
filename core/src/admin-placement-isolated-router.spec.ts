@@ -150,6 +150,21 @@ describe("POST /users/:uid/activation-lease/advance", () => {
     expect(audits()).toEqual([expect.objectContaining({ what: "advance user activation lease", status: "completed" })]);
   });
 
+  it("persists the canonical request snapshot when advancing an older activation", async () => {
+    seed({ [`users/${OWNER}`]: user(TARGET, lease({
+      builderSlug: undefined, cause: undefined, requestedAt: undefined,
+      metadata: { cause: "chat", eventKey: "mm-post-1", createdBy: "mm-chat", observedAt: 10_000 },
+    })) });
+
+    await advance().expect(200);
+
+    expect(storedLease()).toMatchObject({
+      status: "active", builderSlug: "alice", cause: "chat", requestedAt: 10_000,
+      eventKey: "mm-post-1", requestedBy: "mm-chat",
+    });
+    expect(docs.get(receipts()[0]!)).toMatchObject({ builderSlug: "alice", cause: "chat", wakeDurationMs: 40_000 });
+  });
+
   it("treats a repeat of an applied advance as done without a second receipt", async () => {
     await advance().expect(200);
     await advance().expect(200);
@@ -639,6 +654,20 @@ describe("POST /users/:uid/isolated-gateway/allocate", () => {
     expect(capabilities.ensureAuthSecret).toHaveBeenCalledWith({ namespace: "octogee-test", gatewayId });
     expect(docs.get(`gateways/${gatewayId}`)).toMatchObject({ gatewayClass: "isolated", ownerUid: OWNER, desiredStatus: "running" });
     expect(storedLease()).toMatchObject({ status: "provisioning", targetGatewayId: gatewayId });
+  });
+
+  it("carries trusted owner metadata into provisioning an older requested lease", async () => {
+    docs.set(`users/${OWNER}`, withHome({ id: "home-copy-1", phase: "complete", tier: "default", preparedFor }, {
+      ...requested, builderSlug: undefined, requestedAt: undefined, cause: undefined,
+      reason: "chat", metadata: { observedAt: 10_000, eventKey: "mm-post-1", createdBy: "mm-chat" },
+    }));
+
+    await allocate().expect(200);
+
+    expect(storedLease()).toMatchObject({
+      status: "provisioning", builderSlug: "alice", cause: "chat", requestedAt: 10_000,
+      eventKey: "mm-post-1", requestedBy: "mm-chat",
+    });
   });
 
   it("answers the same allocation when repeated", async () => {

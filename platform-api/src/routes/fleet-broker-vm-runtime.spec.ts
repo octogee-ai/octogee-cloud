@@ -98,6 +98,7 @@ describe("POST /internal/fleet/vm-runtime", () => {
     expect(heartbeat.documents.reads).not.toContain("users/uid-bob");
 
     expect(await signal({ "users/uid-bob": user("shared-1") })).toEqual(deferred);
+    expect(await signal({ "users/uid-bob": user("shared-1", { ...lease, builderSlug: undefined }) })).toEqual(deferred);
     expect(await signal({ "users/uid-bob": user("shared-1", {
       ...lease, status: "provisioning", activationOperationId: undefined,
     }) })).toEqual(deferred);

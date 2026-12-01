@@ -374,12 +374,18 @@ describe("/internal/platform extended API", () => {
     const leaseRes = await dispatch(app, {
       method: "POST",
       path: "/internal/platform/users/u-alice/activation-lease",
-      body: { reason: "chat-demand", sizingKey: "standard", sizingTier: "s" },
+      body: {
+        reason: "chat", sizingKey: "standard", sizingTier: "s", builderSlug: "untrusted-slug",
+        metadata: { cause: "chat", eventKey: "mm-post-1", createdBy: "mm-chat" },
+      },
     });
     expect(leaseRes.status).toBe(200);
     expect(leaseRes.body).toMatchObject({
       uid: "u-alice",
-      lease: { status: "requested", generation: 1, lastActiveAt: 5000, entitlementTier: "standard", sizingTier: "s" },
+      lease: {
+        status: "requested", generation: 1, lastActiveAt: 5000, entitlementTier: "standard", sizingTier: "s",
+        builderSlug: "alice", cause: "chat", requestedAt: 5000, eventKey: "mm-post-1", requestedBy: "mm-chat",
+      },
     });
 
     const activityRes = await dispatch(app, {
