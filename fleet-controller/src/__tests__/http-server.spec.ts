@@ -1313,6 +1313,29 @@ describe("createHttpServer — admin gateway routes", () => {
     expect(resumeSourceIngress).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["post", "/api/admin/users/user-uid/first-placement", { gatewayId: "shared-a", slug: "user", expectedTargetUsersAtMost: 0 }],
+    ["post", "/api/admin/users/user-uid/assign", { gatewayId: "shared-a" }],
+    ["get", "/api/admin/user-by-slug/user", undefined],
+    ["patch", "/api/admin/users/user-uid/placement", { managedBy: "operator", gatewayId: null }],
+    ["post", "/api/admin/users/user-uid/isolated-gateway", { sizingProfile: "hobby" }],
+    ["post", "/api/admin/users/user-uid/migrate", { to: "shared-a" }],
+    ["post", "/api/admin/users/user-uid/unassign", {}],
+  ] as const)("refuses %s %s to a caller who is not an admin before it journals anything", async (method, path, body) => {
+    const app = createHttpServer(buildDeps(store));
+    const send = (token?: string) => {
+      const pending = request(app)[method](path);
+      if (token) pending.set("Authorization", `Bearer ${token}`);
+      return body === undefined ? pending : pending.send(body);
+    };
+
+    await send().expect(401);
+    await send("user-token").expect(403, { error: "Admin access required" });
+
+    const journal = await request(app).get("/api/admin/operations").set("Authorization", "Bearer admin-token").expect(200);
+    expect(journal.body.operations).toEqual([]);
+  });
+
   it("serves sizing profiles to admins and answers a dry run of a write ahead of the fleet routes' refusal", async () => {
     const app = createHttpServer(buildDeps(store));
     const profile = { isolation: "shared" };
