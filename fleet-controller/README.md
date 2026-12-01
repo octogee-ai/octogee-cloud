@@ -73,7 +73,8 @@ All routes are in [`src/http-server.ts`](src/http-server.ts).
 
 The Admin API routes themselves live in `@octogee/core`:
 `core/src/admin-fleet-router.ts` (gateways, users, migrations, releases),
-`core/src/admin-user-directory-router.ts`,
+`core/src/admin-fleet-router/user-placement.ts` (placing, parking, moving
+and unassigning users), `core/src/admin-user-directory-router.ts`,
 `core/src/admin-sizing-profile-router.ts` and `core/src/admin-logs-router.ts`.
 `GET /api/admin/fleet-events` is a server-sent event stream that says when
 fleet records change. The
