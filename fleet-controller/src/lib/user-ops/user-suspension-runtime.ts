@@ -107,6 +107,10 @@ export async function releaseUserPlacement(
     if (user === null) return;
     await transaction.users.records.setGatewayMirror(uid, CLEAR);
     await transaction.users.records.setFence(uid, "migration", CLEAR);
+    const lease = user.activationLease;
+    if (lease) {
+      await transaction.users.records.setActivationLease(uid, CLEAR, { leaseId: lease.leaseId, generation: lease.generation });
+    }
   });
 }
 
