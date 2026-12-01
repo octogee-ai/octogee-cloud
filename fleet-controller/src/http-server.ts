@@ -16,6 +16,7 @@ import type { GatewayGitKeyRelease } from "@octogee/core/gateway-root-deletion";
 import { adminPlacementSharedCapabilities } from "./admin-placement-shared-capabilities.js";
 import { adminIsolatedCapabilities, type AdminUserHome } from "./admin-isolated-capabilities.js";
 import type { UserAccounts, UserSignInHosts } from "@octogee/core/admin-user-router";
+import type { SizingKeyReader } from "@octogee/core/sizing-key";
 import type { UserAccountReader } from "@octogee/core/user-account";
 import {
   addAdminFleetRoutes,
@@ -132,6 +133,7 @@ export interface HttpServerDeps {
   requestNativeReturnSourceRecovery?: (input: { uid: string; operationId: string; requestedAt: number; requestedBy: string }) => Promise<boolean>;
   strandedSource?: StrandedSourceGatewayCalls;
   userHome?: AdminUserHome;
+  readHostedSizingKey?: SizingKeyReader;
   suspendAuthUser: (uid: string) => Promise<void>;
   revokeConnectorGrantsForUser: (uid: string) => Promise<void>;
   fleetEventListenerLingerMs?: number;
@@ -560,6 +562,7 @@ export function createHttpServer(deps: HttpServerDeps): Express {
       log: deps.log,
       readGatewayPodDiagnostics: deps.readGatewayPodDiagnostics,
       ...(deps.userHome ? { userHome: deps.userHome } : {}),
+      ...(deps.readHostedSizingKey ? { readSizingKey: deps.readHostedSizingKey } : {}),
     }),
     provisioningReadiness: deps.provisioningReadiness,
     ...(deps.strandedSource ? { strandedSource: deps.strandedSource } : {}),

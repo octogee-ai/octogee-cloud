@@ -173,6 +173,10 @@
       "types": "./dist/platform-state-user-accounts.d.ts",
       "default": "./dist/platform-state-user-accounts.js"
     },
+    "./product-policy-callback": {
+      "types": "./dist/product-policy-callback.d.ts",
+      "default": "./dist/product-policy-callback.js"
+    },
     "./sizing-key": {
       "types": "./dist/sizing-key.d.ts",
       "default": "./dist/sizing-key.js"
@@ -1086,6 +1090,9 @@
       ],
       "auth-profile-sqlite": [
         "dist/auth-profile-sqlite.d.ts"
+      ],
+      "product-policy-callback": [
+        "dist/product-policy-callback.d.ts"
       ],
       "sizing-key": [
         "dist/sizing-key.d.ts"

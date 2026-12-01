@@ -101,7 +101,7 @@ import type { FleetBrokerClient } from "./fleet-broker-client.js";
 import {
   userDefaultAgentId,
   resolveOpenClawStateDir,
-} from "./fleet-http-migration.js";
+} from "./fleet-http-migration/index.js";
 import { OpenclawWireError, provisionDefaultAgentAutomation, type ConfigGetResult, type DegradedSecretOwner, type GatewayRpcClient } from "./gateway-rpc.js";
 import { CREW_IDENTITY } from "@octogee/core/crew";
 import { readPostgresAgentAnchor } from "@octogee/core/agent-postgres";

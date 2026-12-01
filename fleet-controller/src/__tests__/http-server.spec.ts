@@ -1,3 +1,6 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { deletionVerificationOwnerDigest } from "../lib/user-ops/deletion-verification.js";
 import request from "supertest";
 import type { Express } from "express";
@@ -9,6 +12,8 @@ import { noAdminUserDirectorySource } from "@octogee/core/admin-user-directory-r
 import { operatorRailRegistry } from "@octogee/core/model-broker/rails";
 import { InMemoryModelBrokerUsageStore } from "@octogee/core/model-broker/usage";
 import { userAccountFromData, type UserAccountReader } from "@octogee/core/user-account";
+import { commitCutoverAtomic } from "@octogee/core/fleet-state";
+import { controllerSizingReaders } from "../user-documents.js";
 import { createLogger } from "../lib/logger.js";
 import type { GatewayPodDiagnostics } from "../lib/kube-ops.js";
 import {
@@ -354,6 +359,68 @@ describe("createHttpServer — admin gateway routes", () => {
   });
 
   afterEach(() => vi.unstubAllEnvs());
+
+  it("uses the configured Product sizing reader for controller lease routes and fails closed during cutover", async () => {
+    const uid = "user-uid";
+    const gatewayId = "user-builder";
+    store.users[uid] = { username: "user", provisioning: { status: "complete", openclaw: {
+      gatewayId, slug: "user", activationLease: { leaseId: "lease", generation: 1, status: "active",
+        cause: "manual", builderSlug: "user", sourceGatewayId: "shared-one", sourceAssignmentEpoch: 1,
+        entitlementTier: "hobby", sizingTier: "s", targetGatewayId: gatewayId, requestedAt: 1 },
+    } } };
+    const directory = await mkdtemp(join(tmpdir(), "controller-sizing-"));
+    try {
+      const tokenPath = join(directory, "token");
+      await writeFile(tokenPath, "projected-token");
+      const url = "http://product-api:3002/internal/product/model-access/sizing-key";
+      const fetchSizing = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({ sizingKey: "pro" }))
+        .mockResolvedValueOnce(Response.json({}, { status: 503 }))
+        .mockResolvedValueOnce(Response.json({}, { status: 503 }));
+      vi.stubGlobal("fetch", fetchSizing);
+      const localAccount = vi.fn(async () => undefined);
+      const sizing = controllerSizingReaders({ account: localAccount }, {
+        PRODUCT_SIZING_KEYS_URL: url, PRODUCT_MODEL_ACCESS_TOKEN_PATH: tokenPath,
+      });
+      expect(sizing.readSizingKey).toBe(sizing.readHostedSizingKey);
+      const deps = buildDeps(store, {
+        readHostedSizingKey: sizing.readHostedSizingKey,
+        readGatewayPodDiagnostics: async () => {
+          throw new Error("Sizing transitions do not read Pod diagnostics");
+        },
+      });
+      await deps.store.config.orchestrator.patch({ placementAutomationOwner: "client", placementAutomationYieldedAt: 1 });
+      const submit = () => request(createHttpServer(deps))
+        .post(`/api/admin/users/${uid}/activation-lease/sizing-transition`)
+        .set("Authorization", "Bearer admin-token")
+        .send({ leaseId: "lease", generation: 1, targetGatewayId: gatewayId, sizingKey: "pro" });
+      await submit().expect(200);
+      expect(fetchSizing).toHaveBeenCalledWith(new URL(url), expect.objectContaining({
+        method: "POST", body: JSON.stringify({ uid }), headers: {
+          authorization: "Bearer projected-token", "content-type": "application/json",
+        },
+      }));
+      const lease = (await deps.store.users.records.get(uid))?.activationLease;
+      expect(lease).toMatchObject({ status: "active", returnReason: "tier-change" });
+      await submit().expect(500);
+      const rootFence = { gatewayId, updatedAt: 1, latestRelease: 1, desiredRelease: 1, liveRelease: 1,
+        gatewayClass: "isolated" as const, ownerUid: uid, builderSlug: "user", configHash: "test-fence" };
+      await expect(commitCutoverAtomic({ readSizingKey: sizing.readSizingKey, store: deps.store, log: deps.log }, {
+        uid, slug: "user", fromGatewayId: gatewayId, toGatewayId: "next-builder", flipMirror: true, assignment: null,
+        userMigrationV2Fence: {
+          uid, slug: "user", operationId: "move-user", migrationId: "migration-one",
+          sourceGatewayId: gatewayId, sourceEpoch: 1, sourceRelease: 1, sourceAssignmentMode: "assigned",
+          sourceRootFence: rootFence, targetGatewayId: "next-builder", targetRelease: 1,
+          targetRootFence: { ...rootFence, gatewayId: "next-builder" },
+        },
+      })).rejects.toThrow("Product sizing key returned HTTP 503");
+      expect(await deps.store.users.records.get(uid)).toMatchObject({ gateway: { gatewayId }, activationLease: lease });
+      expect(localAccount).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 
   it("serves deletion verification only to an admin requesting the matching owner and operation", async () => {
     const deps = buildDeps(store);

@@ -616,8 +616,8 @@ describe("POST /users/:uid/isolated-gateway/allocate", () => {
   const allocate = (payload: Data = body, query = "") => request(app()).post(`/users/${OWNER}/isolated-gateway/allocate${query}`).send(payload);
   const isolatedRoots = () => [...docs.keys()].filter((path) => /^gateways\/alice-[^/]+$/.test(path));
   const preparedFor = { leaseId: "lease-one", generation: 1, sizingKey: "default" };
-  const withHome = (homeMigration: Data | null): Data => {
-    const record = user("shared-blue", requested);
+  const withHome = (homeMigration: Data | null, activation = requested): Data => {
+    const record = user("shared-blue", activation);
     return homeMigration ? { ...record, provisioning: { ...(record.provisioning as Data), homeMigration } } : record;
   };
 
@@ -670,6 +670,47 @@ describe("POST /users/:uid/isolated-gateway/allocate", () => {
     expect(audits()).toEqual([expect.objectContaining({ what: "allocate isolated gateway", status: "completed" })]);
     expect(isolatedRoots()).toEqual([]);
     expect(capabilities.ensureAuthSecret).not.toHaveBeenCalled();
+  });
+
+  it("refreshes a legacy lease without allocating, even on replay with a prepared home", async () => {
+    const record = withHome({ id: "home-copy-1", phase: "complete", tier: "default", preparedFor });
+    const provisioning = record.provisioning as Data;
+    const openclaw = provisioning.openclaw as Data;
+    openclaw.activationLease = { ...requested, sizingKey: "default", entitlementTier: undefined, sizingTier: undefined };
+    docs.set(`users/${OWNER}`, record);
+
+    for (const outcome of ["refreshed", "already-current"]) {
+      const res = await allocate({ ...body, refreshOnly: true }).expect(200);
+      expect(res.body).toEqual({ uid: OWNER, gatewayId: null, outcome });
+      expect(storedLease()).toMatchObject({ status: "requested", entitlementTier: "default", sizingTier: "s" });
+    }
+    expect(isolatedRoots()).toEqual([]);
+    expect(capabilities.ensureAuthSecret).not.toHaveBeenCalled();
+  });
+
+  it.each([{ generation: 2 }, { leaseId: "lease-stale" }])(
+    "refuses a refresh-only request with stale lease identity %j",
+    async (stale) => {
+      await allocate({ ...body, ...stale, refreshOnly: true }).expect(409);
+      expect(storedLease()).toMatchObject({ leaseId: "lease-one", generation: 1, status: "requested" });
+      expect(isolatedRoots()).toEqual([]);
+      expect(capabilities.ensureAuthSecret).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([{ status: "active" }, { targetGatewayId: TARGET }])(
+    "refuses refresh-only after the lease has moved on %j", async (change) => {
+      docs.set(`users/${OWNER}`, withHome(null, { ...requested, ...change }));
+      await allocate({ ...body, refreshOnly: true }).expect(409);
+      expect(storedLease()).toMatchObject(change);
+      expect(isolatedRoots()).toEqual([]);
+      expect(capabilities.ensureAuthSecret).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects a malformed refresh-only flag", async () => {
+    const res = await allocate({ ...body, refreshOnly: false }).expect(400);
+    expect(res.body.error).toBe("refreshOnly must be true");
   });
 
   it("answers precondition-failed and writes nothing when the lease is another lease", async () => {
@@ -964,6 +1005,20 @@ describe("POST /users/:uid/home/prepare", () => {
 
     expect(response.status).toBe(404);
     expect(home.calls()).toBe(0);
+  });
+
+  it("uses the hosted entitlement to prepare a Pro home and stops when that entitlement is revoked", async () => {
+    seed({ [`users/${OWNER}`]: user("shared-blue", { ...requested, entitlementTier: "pro", sizingTier: "m" }) });
+    const readSizingKey = vi.fn(async (): Promise<string | null> => "pro");
+    const post = () => request(app({ home: home.factory, readSizingKey }))
+      .post(`/users/${OWNER}/home/prepare`).send({ ...body, sizingKey: "pro", sizingTier: "m" });
+
+    await post().expect(200).expect((res) => expect(res.body.state).toBe("in-progress"));
+    expect(readSizingKey).toHaveBeenCalledWith(OWNER, 50_000);
+    const calls = home.calls();
+    readSizingKey.mockResolvedValue(null);
+    await post().expect(409);
+    expect(home.calls()).toBe(calls);
   });
 
   it("answers placement-owner before any Compute Engine call", async () => {
