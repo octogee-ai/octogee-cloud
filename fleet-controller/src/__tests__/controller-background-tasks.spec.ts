@@ -123,7 +123,7 @@ function startInput(): StartInput {
     userSpend: null,
     adminIdentity: {},
     policyInputs: { stop: () => events.push("stop:policy-inputs") },
-    readSizingKey: vi.fn(),
+    sizing: { readSizingKey: vi.fn(), readHostedSizingKey: undefined },
     suspendSignIn: vi.fn(),
     deps,
     helm: deps.helm,

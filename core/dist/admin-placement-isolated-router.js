@@ -637,7 +637,7 @@ function addIsolatedGatewayVerbs({ deps, journal, lifecycle, verb }) {
             action: async () => {
                 const refreshed = await refreshRequestedAllocation(lifecycle, request);
                 if (refreshed || input.refreshOnly) {
-                    return { uid: input.uid, gatewayId: null, outcome: "refreshed" };
+                    return { uid: input.uid, gatewayId: null, outcome: refreshed ? "refreshed" : "already-current" };
                 }
                 const allocation = await allocateIsolatedGateway(allocationDeps, request);
                 return { uid: input.uid, ...allocation };

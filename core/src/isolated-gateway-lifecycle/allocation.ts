@@ -710,9 +710,39 @@ function allocationSnapshotIsCurrent(
     sourceGatewayId === request.sourceGatewayId && sourceAssignmentEpoch === request.sourceAssignmentEpoch;
 }
 
+type RefreshRequestedAllocationInput = AllocateIsolatedGatewayInput & { refreshOnly?: true };
+
+async function assertCurrentRefreshOnlyLease(
+  input: IsolatedLifecycleDeps,
+  request: RefreshRequestedAllocationInput,
+): Promise<void> {
+  if (!request.refreshOnly) return;
+  const { store, readSizingKey } = input;
+  await withCurrentSizingKey({ store, readSizingKey, uid: request.uid, now: input.now() },
+    ({ sizingKey, profile, assertCurrent }) => store.transaction({
+      label: "disposable-gateway.verify-current-allocation",
+      readOnly: true,
+    }, async (transaction) => {
+      await input.requireOwner(transaction);
+      const [current, root, assigned] = await Promise.all([
+        transaction.users.records.get(request.uid),
+        transaction.gateways.roots.get(request.sourceGatewayId),
+        transaction.gateways.assignments.get(request.sourceGatewayId, request.uid),
+      ]);
+      assertCurrent(current);
+      const lease = current?.activationLease;
+      if (!current || !lease || !assigned ||
+          !refreshFenceHolds({ current, lease, assigned, root, request, sourceGatewayId: request.sourceGatewayId }) ||
+          !allocationSizingKeyMatches(request, lease, sizingKey, profile) ||
+          !allocationAssignmentMatches(request, assigned)) {
+        throw new IsolatedGatewayFenceError(`isolated gateway demand fence changed for ${request.uid}`);
+      }
+    }));
+}
+
 export async function refreshRequestedAllocation(
   input: IsolatedLifecycleDeps,
-  request: AllocateIsolatedGatewayInput,
+  request: RefreshRequestedAllocationInput,
   mode: LifecycleMode = "apply",
 ): Promise<boolean> {
   await checkPlacementOwner(input);
@@ -727,7 +757,10 @@ export async function refreshRequestedAllocation(
   const repairsLegacySizing = hasLegacyAllocationSizing(initial.activationLease, sizingKey) && sizingKey === request.sizingKey;
   if (!repairsLegacySizing && allocationSnapshotIsCurrent(
     request, sizingKey, sizingProfile.sizingTier, sourceGatewayId, sourceAssignmentEpoch,
-  )) return false;
+  )) {
+    await assertCurrentRefreshOnlyLease(input, request);
+    return false;
+  }
   const refresh = () => {
       const sizingKeyRead = { store: input.store, readSizingKey: input.readSizingKey, uid: request.uid, now: input.now() };
       return withCurrentSizingKey(sizingKeyRead, ({ sizingKey: currentSizingKey, profile: currentProfile, assertCurrent }) => input.store.transaction({ label: "disposable-gateway.refresh-allocation", readOnly: mode === "plan" }, async (transaction) => {
