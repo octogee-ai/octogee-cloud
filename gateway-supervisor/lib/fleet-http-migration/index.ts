@@ -1634,6 +1634,10 @@ const rsyncImportAttempts = new Map<string, { attempt: number; id: string }>();
 const rsyncImportFlags = { preparing: false, aborting: false };
 const finishingRsyncImports = new Set<string>();
 
+function trackRsyncImportSession(session: RSyncImportSession): void {
+  rsyncImportSessions.set(session.key, session);
+}
+
 function rsyncSessionKey(
   migrationId: string,
   slug: string,
@@ -2313,7 +2317,7 @@ export function createPrepareRsyncImportHandler(deps: MigrationHandlerDeps): Req
         transport,
         baselineEntries,
       };
-      rsyncImportSessions.set(key, session);
+      trackRsyncImportSession(session);
       child.on("exit", (code, signal) => {
         if (rsyncImportSessions.get(key) === session) rsyncImportSessions.delete(key);
         if (session.transportClosing) return;
