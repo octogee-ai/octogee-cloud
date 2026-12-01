@@ -96,12 +96,6 @@ oidc:
 giteaGatewayKeyGc:
   mode: enforce
 
-posthog:
-  host: ""
-  projectId: ""
-  personalApiKeySecretName: posthog-cloud
-  personalApiKeySecretKey: personal_api_key
-
 modelKeyIssuer:
   enabled: true
   issueUrl: ""

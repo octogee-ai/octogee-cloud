@@ -127,8 +127,3 @@ llmBroker:
 npmCacheProxy:
   enabled: false
 
-artifactWorker:
-  enabled: false
-
-opsAgent:
-  enabled: false

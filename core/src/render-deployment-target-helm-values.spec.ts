@@ -43,9 +43,7 @@ describe("deployment target Helm values", () => {
     expect(rendered).toContain(
       'MM_INTERNAL_URL: "http://mattermost.octogee-test.svc.cluster.local:8065"',
     );
-    expect(rendered).toContain(
-      'loggingResourceName: "projects/octogee-test/locations/global/buckets/ops-agent-test/views/ops-agent"',
-    );
+    expect(rendered).not.toMatch(/^(artifactWorker|opsAgent):/m);
     expect(rendered).toContain(`edgeIngress:
   staticIpName: "workspace-api-ip"`);
     expect(rendered).toContain(`gateway-edge:

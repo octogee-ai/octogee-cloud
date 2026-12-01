@@ -460,64 +460,6 @@ npmCacheProxy:
       cpu: 500m
       memory: 256Mi
 
-artifactWorker:
-  enabled: false
-  nodeLocalDnsCidr: 169.254.20.10/32
-  image:
-    repository: ""
-    tag: latest
-    digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
-  replicas: 1
-  serviceAccountName: octogee-artifact-worker
-  supervisorResources:
-    requests:
-      cpu: 50m
-      memory: 128Mi
-      ephemeral-storage: 64Mi
-    limits:
-      cpu: 500m
-      memory: 512Mi
-      ephemeral-storage: 128Mi
-  parserResources:
-    requests:
-      cpu: 50m
-      memory: 128Mi
-      ephemeral-storage: 512Mi
-    limits:
-      cpu: "2"
-      memory: 1536Mi
-      ephemeral-storage: 1Gi
-
-opsAgent:
-  enabled: false
-  nodeLocalDnsCidr: 169.254.20.10/32
-  image:
-    repository: ""
-    tag: latest
-    digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
-  replicas: 1
-  port: 3010
-  serviceAccountName: octogee-ops-agent
-  gcpServiceAccount: ""
-  loggingProjectId: ""
-  loggingResourceName: ""
-  appUrl: https://app.example.com
-  openrouterSecret:
-    name: octogee-openrouter
-    key: api_key
-  bearerSecret:
-    name: ops-agent-bearer
-    key: bearer_token
-  resources:
-    requests:
-      cpu: 250m
-      memory: 1Gi
-      ephemeral-storage: 256Mi
-    limits:
-      cpu: "2"
-      memory: 3Gi
-      ephemeral-storage: 1Gi
-
 # ── Service Account ──────────────────────────────────────────────────────────
 serviceAccount:
   gcpServiceAccount: ""
