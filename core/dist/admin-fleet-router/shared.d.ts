@@ -45,4 +45,9 @@ interface NewOperationInput {
 export declare function asStringOrNull(v: unknown): string | null;
 export declare function createOperation(store: PlatformStateStore, opts: NewOperationInput): Promise<string>;
 export declare function inFlightOperationsForUid(transaction: Pick<PlatformStateTransaction, "journal">, uid: string): Promise<readonly Stored<OperationRecord>[]>;
+export declare function operationDocs(operations: readonly {
+    readonly id: string;
+}[]): FirestoreDocLike[];
+export declare const ROLLED_BACK_STATUS = "rolled-back";
+export declare function coerceNumberOrNull(v: unknown): number | null;
 export {};

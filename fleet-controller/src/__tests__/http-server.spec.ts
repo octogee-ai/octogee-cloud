@@ -1336,6 +1336,27 @@ describe("createHttpServer — admin gateway routes", () => {
     expect(journal.body.operations).toEqual([]);
   });
 
+  it.each([
+    ["get", "/api/admin/operations", undefined],
+    ["get", "/api/admin/operations/lookup?ids=op-1", undefined],
+    ["get", "/api/admin/operations/op-1", undefined],
+    ["get", "/api/admin/operations/parked", undefined],
+    ["post", "/api/admin/operations/op-1/resume-parked", { reason: "restarted the target gateway" }],
+  ] as const)("refuses the operation journal route %s %s to a caller who is not an admin", async (method, path, body) => {
+    const app = createHttpServer(buildDeps(store));
+    const send = (token?: string) => {
+      const pending = request(app)[method](path);
+      if (token) pending.set("Authorization", `Bearer ${token}`);
+      return body === undefined ? pending : pending.send(body);
+    };
+
+    await send().expect(401);
+    await send("user-token").expect(403, { error: "Admin access required" });
+
+    const journal = await request(app).get("/api/admin/operations").set("Authorization", "Bearer admin-token").expect(200);
+    expect(journal.body.operations).toEqual([]);
+  });
+
   it("serves sizing profiles to admins and answers a dry run of a write ahead of the fleet routes' refusal", async () => {
     const app = createHttpServer(buildDeps(store));
     const profile = { isolation: "shared" };
