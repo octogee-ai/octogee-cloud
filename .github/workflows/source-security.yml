@@ -42,7 +42,7 @@ jobs:
             exit 1
           fi
           status=0
-          "$RUNNER_TEMP/bin/osv-scanner" scan source "${lockfiles[@]}" --all-packages --format json --output-file "$RUNNER_TEMP/osv.json" || status=$?
+          "$RUNNER_TEMP/bin/osv-scanner" scan source "${lockfiles[@]}" --config=osv-scanner.toml --all-packages --format json --output-file "$RUNNER_TEMP/osv.json" || status=$?
           if [[ "$status" == 0 || "$status" == 1 ]]; then
             jq -er --argjson expected "${#lockfiles[@]}" '
               [.results[]?.source.path] | unique | length |

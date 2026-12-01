@@ -1,0 +1,4 @@
+[[IgnoredVulns]]
+id = "GHSA-25mm-r35j-6hgm"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-01: published 2026-12-01; the first fixed release is tar 8.0.0 and every parent declares tar ^7. Synchronous stream extraction (tar.x({ sync: true }) without file, or a directly constructed UnpackSync) never ends after a failing entry, so a consumer awaiting completion hangs. Affected lockfiles and parents: gateway/isolated-toolchain, installed by npm ci on isolated gateways and run by the user or their agent, via firebase-tools (tar.create only) and node-gyp (async tar.extract); .github/clawhub-cli (Publish plugin workflow only) via @openclaw/plugin-inspector (x({ file, sync: true }) only). No caller in either tree uses the affected sync-stream path, so the hang is unreachable. Upgrade once a parent allows tar 8 or a patched 7.x is released. Tracking #698 and https://github.com/advisories/GHSA-25mm-r35j-6hgm."
