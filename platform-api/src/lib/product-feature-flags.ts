@@ -1,5 +1,5 @@
 import type { FeatureFlagProvider } from "./feature-policy.js";
-import { productPolicyCallbackFromEnvironment } from "./product-policy-callback.js";
+import { productPolicyCallbackFromEnvironment } from "@octogee/core/product-policy-callback";
 
 export const PRODUCT_FEATURE_FLAGS_REQUEST_TIMEOUT_MS = 6_000;
 

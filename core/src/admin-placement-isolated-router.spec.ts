@@ -982,6 +982,20 @@ describe("POST /users/:uid/home/prepare", () => {
     expect(home.calls()).toBe(0);
   });
 
+  it("uses the hosted entitlement to prepare a Pro home and stops when that entitlement is revoked", async () => {
+    seed({ [`users/${OWNER}`]: user("shared-blue", { ...requested, entitlementTier: "pro", sizingTier: "m" }) });
+    const readSizingKey = vi.fn(async (): Promise<string | null> => "pro");
+    const post = () => request(app({ home: home.factory, readSizingKey }))
+      .post(`/users/${OWNER}/home/prepare`).send({ ...body, sizingKey: "pro", sizingTier: "m" });
+
+    await post().expect(200).expect((res) => expect(res.body.state).toBe("in-progress"));
+    expect(readSizingKey).toHaveBeenCalledWith(OWNER, 50_000);
+    const calls = home.calls();
+    readSizingKey.mockResolvedValue(null);
+    await post().expect(409);
+    expect(home.calls()).toBe(calls);
+  });
+
   it("answers placement-owner before any Compute Engine call", async () => {
     seed({ [`users/${OWNER}`]: user("shared-blue", requested) }, null);
     await prepare().expect(409).expect((res) => expect(res.body.code).toBe("placement-owner"));

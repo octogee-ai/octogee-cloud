@@ -1,4 +1,4 @@
-import { productPolicyCallbackFromEnvironment } from "./product-policy-callback.js";
+import { productPolicyCallbackFromEnvironment } from "@octogee/core/product-policy-callback";
 import type { ModelAccess } from "@octogee/shared/types/model-broker-usage";
 import type { ContextFilePolicy, UserPolicy } from "@octogee/shared/types/user-entitlements";
 
