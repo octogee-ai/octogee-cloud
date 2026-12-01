@@ -44,6 +44,7 @@ import {
 import { fetchDesk, syncDesk } from "./desk.js";
 import { ensureJournalForward, planJournalForward } from "./journal-forward.js";
 import type { MetadataClient } from "./metadata.js";
+import { createRegistryAuth, type RegistryCredentials } from "./registry-credentials.js";
 import { GATEWAY_HOST_DESKTOP_AUTH_DIR } from "../openclaw-computer-browser.js";
 import type { DesktopControl } from "./desktop-control.js";
 import {
@@ -93,6 +94,7 @@ export interface VmAgentDeps {
   holdOpenClaw: (openclawDir: string) => Promise<void>;
   metadata: MetadataClient;
   fetchImpl: typeof fetch;
+  registryCredentials: RegistryCredentials;
   fs: AgentFs;
   home: { shell: HomeShell; fs: HomeFs; desktop: DesktopControl };
   now: () => number;
@@ -365,16 +367,16 @@ export async function writeBundleUserClaim(deps: VmAgentDeps, bundle: GatewayVmR
 }
 
 async function ensureImages(deps: VmAgentDeps, images: string[]): Promise<void> {
-  let accessToken: string | undefined;
+  const registryAuth = createRegistryAuth(deps);
   for (const image of images) {
     if (await hasImmutableImage(deps.engine, image)) continue;
     const boot = await deps.fs.diskUsage("/");
     if (!Number.isFinite(boot.freeBytes) || boot.freeBytes < 16 * 1024 ** 3) {
       throw new Error("boot disk needs at least 16 GiB free before pulling an image");
     }
-    accessToken ??= await deps.metadata.accessToken();
+    const auth = await registryAuth(image);
     deps.log(`[vm-agent] pulling ${image}`);
-    await pullImage(deps.engine, image, accessToken);
+    await pullImage(deps.engine, image, auth);
   }
 }
 

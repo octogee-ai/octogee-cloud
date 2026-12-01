@@ -50,7 +50,8 @@ the agent's computer and browser tools.
 | Peer | Over | For |
 | --- | --- | --- |
 | The Compute Engine metadata server | HTTP | Gateway identity, image and API address, SSH keys, the restore gate |
-| The container registry | Docker, with the VM's service account | The gateway and gateway-edge images |
+| The container registry | Docker, with the registry's [credential provider](image/README.md#registry-credentials) | The gateway and gateway-edge images |
+| Secret Manager | HTTPS, with the VM's service account | The pull credential of a `secret-ref` registry |
 | The platform services | The [VM bridge](../vm-bridge/README.md)'s internal load balancer | The platform API, the LLM broker, the npm cache proxy, Mattermost and Gitea, reached by the gateway containers |
 | Object storage | Signed URLs from the platform API's fleet broker | Home checkpoints, so a replaced VM restores the user's home |
 
@@ -76,9 +77,13 @@ desktop/image/test.sh --project <project> --image <candidate-name> --stop-start
 `build.sh` needs the isolated gateway and gateway-edge images by digest in
 `OCTOGEE_DESKTOP_GATEWAY_IMAGE` and `OCTOGEE_DESKTOP_EDGE_IMAGE`, and preloads
 them onto the boot disk. They must come from the registry named in
-`OCTOGEE_DESKTOP_REGISTRY` (default `ghcr.io/octogee-ai/octogee-cloud`). The VM
-gets credentials only for a Google registry. Other registries must allow
-anonymous pulls.
+`OCTOGEE_DESKTOP_REGISTRY` (default `ghcr.io/octogee-ai/octogee-cloud`). A
+Google registry pulls with the VM's identity. A private registry outside Google
+pulls with the `username:password` in the Secret Manager secret version named
+by `OCTOGEE_DESKTOP_REGISTRY_SECRET`, offered to that registry's host only.
+Any other registry pulls anonymously.
+[Registry credentials](image/README.md#registry-credentials) describes the
+providers.
 [`image/README.md`](image/README.md) covers the build
 steps, the pins, acceptance and publication to the image family.
 

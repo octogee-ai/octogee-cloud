@@ -18,6 +18,7 @@ trust boundaries.
 export OCTOGEE_DESKTOP_REGISTRY=<your registry>   # default ghcr.io/octogee-ai/octogee-cloud
 export OCTOGEE_DESKTOP_GATEWAY_IMAGE="$OCTOGEE_DESKTOP_REGISTRY/octogee-gateway-builder@sha256:<digest>"
 export OCTOGEE_DESKTOP_EDGE_IMAGE="$OCTOGEE_DESKTOP_REGISTRY/gateway-edge@sha256:<digest>"
+export OCTOGEE_DESKTOP_REGISTRY_SECRET=projects/<project>/secrets/<secret>/versions/<version>   # optional, private registry outside Google
 desktop/image/build.sh --project <test-project>
 ```
 
@@ -27,12 +28,52 @@ from, as `host[:port]/repository`. It defaults to the public release registry.
 pinned by digest, in exactly that registry. Any other image stops the build
 before a VM starts, and the error names both the image and the registry.
 
-The factory writes `/root/.docker/config.json` for that registry's host. A
-Google registry host (`<region>-docker.pkg.dev` or `gcr.io`) is routed to
-`docker-credential-octogee`, which hands Docker the builder's Google access
-token at build time and the VM's on the booted VM. Every other host gets no
-credential helper and pulls anonymously, so a private registry that is not a
-Google registry cannot be used.
+### Registry credentials
+
+Each registry host pulls through one credential provider:
+
+| Provider | Chosen when | Credential |
+| --- | --- | --- |
+| `google-identity` | The host is `<region>-docker.pkg.dev` or `gcr.io` | The builder's Google access token at build time, the VM's on the booted VM |
+| `secret-ref` | `OCTOGEE_DESKTOP_REGISTRY_SECRET` is set | The `username:password` held in that Secret Manager secret version |
+| `anonymous` | Any other host | None |
+
+The factory records the registry's provider in
+`/etc/octogee-registry-credentials` as one line, `<host> <provider>
+[<secret version>]`. It holds only the secret's name. It also writes
+`/root/.docker/config.json`, which routes a `google-identity` or `secret-ref`
+host to `docker-credential-octogee` and leaves every other host without a
+helper.
+
+The helper answers only for the host Docker asks about, and only with that
+host's provider. For a `secret-ref` host it reads the secret version from
+Secret Manager with the same Google access token and hands Docker the username
+and password on its standard output. The token goes to `curl` on standard
+input. The credential is never written to disk, never placed in process
+arguments and never logged. A host with no entry is never offered another
+host's credential: Google hosts keep the VM identity and every other host
+pulls anonymously. `octo-gateway-agent` hands the same file to the VM agent,
+which applies the same rules when it pulls bundle images through the Docker
+Engine API.
+
+`OCTOGEE_DESKTOP_REGISTRY_SECRET` must name a version
+(`projects/<project>/secrets/<secret>/versions/<n|latest>`), and it is refused
+for a Google registry host. Grant `roles/secretmanager.secretAccessor` on that
+secret to the nested builder VM's service account (`--service-account`, or the
+project's default compute account), to the account `gcloud` runs as for a
+`--base-cache` build, and to the isolated gateway VM's service account. Secret
+Manager accepts only the `cloud-platform` access scope, so `build.sh` adds it
+to the nested builder's `storage-rw,logging-write` scopes when the secret is
+set; a builder kept from an earlier run with `--keep-builder` keeps its old
+scopes. The fleet controller already creates gateway VMs with `cloud-platform`.
+
+Docker Hub is one host whether it is written `docker.io`, `index.docker.io` or
+`registry-1.docker.io`: the provider file records it as `docker.io`, and the
+Docker config routes Docker's Hub server URL, `https://index.docker.io/v1/`,
+and each of those three host names to the helper, whichever one the image
+references use.
+A missing secret fails the pull with an error that names the secret and the
+host, and a secret that does not hold `username:password` fails the same way.
 
 1. Creates a nested-virt builder VM (`n2-standard-8`, Debian 12) with a second
    40 GB pd-ssd (`<builder>-image`, auto-deleted with the builder) that will
