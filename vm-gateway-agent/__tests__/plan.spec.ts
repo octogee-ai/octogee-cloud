@@ -1,8 +1,3 @@
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import { createSurgeReadinessGate } from "../../lib/surge-readiness";
-import { createSurgeOpenClawProcessGate } from "../../lib/surge-openclaw-process-gate";
 import { describe, expect, it } from "vitest";
 import {
   envFor,
@@ -14,7 +9,7 @@ import {
   runningSpec,
   runningVersion,
   specVersion,
-} from "../../lib/vm-gateway-agent/plan";
+} from "../src/plan";
 import { bundleFixture } from "./fixture";
 
 const ctx = { stateRoot: "/srv/octogee", instanceId: "4242", desktopAuth: true };
@@ -171,28 +166,6 @@ describe("planBundle", () => {
     expect(env(first)).toContain("POD_UID=octogee-gateway-b-x-vm-4242");
     expect(env(next)).toContain("POD_UID=octogee-gateway-b-next-vm-4242");
     expect(env({ ...next, version: "v2" })).toContain("POD_UID=octogee-gateway-b-next-vm-4242");
-  });
-
-  it("keeps a new activation held when its VM home contains an earlier gateway's readiness", async () => {
-    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vm-reuse-"));
-    const uid = (gatewayId: string) => {
-      const env = planBundle({ ...bundleFixture(), gatewayId }, ctx).services[0].config.Env as string[];
-      return env.find((entry) => entry.startsWith("POD_UID="))!.slice("POD_UID=".length);
-    };
-    try {
-      const previous = uid("previous");
-      const next = uid("next");
-      const gate = createSurgeOpenClawProcessGate(dir);
-      await createSurgeReadinessGate(dir, previous).release({ targetPodUid: previous });
-      await gate.ensure({ podUid: previous, readinessReleased: true });
-      const readiness = createSurgeReadinessGate(dir, next);
-      expect(await readiness.released()).toBe(false);
-      await gate.ensure({ podUid: next, readinessReleased: await readiness.released() });
-      await expect(gate.hydrateTarget({ podUid: next, targetPodUid: next, slug: "builder", migrationId: "new-activation" }))
-        .resolves.toMatchObject({ role: "target", mode: "held" });
-    } finally {
-      await fs.rm(dir, { recursive: true, force: true });
-    }
   });
 
   it("shares only desktop Documents with the VM gateway service, excluding edge, init, and browser credentials", () => {

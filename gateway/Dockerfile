@@ -64,6 +64,9 @@ COPY --chown=node:node gateway-supervisor/publish-gateway-token.mjs /octogee/scr
 COPY --chown=node:node gateway-supervisor/tsconfig.json /octogee/scripts/
 COPY --chown=node:node gateway-supervisor/lib/ /octogee/scripts/lib/
 COPY --chown=node:node gateway-supervisor/src/ /octogee/scripts/src/
+COPY --chown=node:node vm-gateway-agent/src/ /octogee/scripts/lib/vm-gateway-agent/
+RUN printf 'import "../lib/vm-gateway-agent/main.js";\n' > /octogee/scripts/entrypoints/vm-gateway-agent.ts \
+    && chown node:node /octogee/scripts/entrypoints/vm-gateway-agent.ts
 COPY --chown=node:node gateway-supervisor/ops/verify-native-modules.mjs /octogee/scripts/ops/
 COPY --chown=node:node gateway-supervisor/ops/migrate-user-stores.ts \
       gateway-supervisor/ops/write-image-agent-schema-descriptor.ts /octogee/scripts/ops/

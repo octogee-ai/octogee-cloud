@@ -304,8 +304,8 @@ vi.mock('../lib/openclaw-cli.js', async importOriginal => ({
   runOpenClaw: offlineDetachMocks.run,
 }));
 const supervisorMocks = vi.hoisted(() => ({ status: vi.fn() }));
-vi.mock('../lib/surge-openclaw-process-gate.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../lib/surge-openclaw-process-gate.js')>(),
+vi.mock('@octogee/shared/server/surge-openclaw-process', async importOriginal => ({
+  ...await importOriginal<typeof import('@octogee/shared/server/surge-openclaw-process')>(),
   createSurgeOpenClawProcessSupervisorClient: () => ({ status: supervisorMocks.status }),
 }));
 const restoreDefaultAgentWorkspaces = vi.hoisted(() => vi.fn());

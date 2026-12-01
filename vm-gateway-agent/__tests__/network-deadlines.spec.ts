@@ -1,8 +1,8 @@
 import { createServer } from "node:http";
 import { afterEach, expect, it, vi } from "vitest";
-import { brokerPost } from "../../lib/vm-gateway-agent/broker";
-import { createMetadataClient } from "../../lib/vm-gateway-agent/metadata";
-import { checkpointHome } from "../../lib/vm-gateway-agent/home-checkpoint";
+import { brokerPost } from "../src/broker";
+import { createMetadataClient } from "../src/metadata";
+import { checkpointHome } from "../src/home-checkpoint";
 
 const nativeTimeout = AbortSignal.timeout.bind(AbortSignal);
 afterEach(() => vi.restoreAllMocks());
@@ -36,7 +36,7 @@ it("gives metadata and signed checkpoint uploads their own finite deadlines", as
     ? Response.json({ name: "20260905T101500Z.tar.gz", upload: { url: "https://storage.invalid/upload", method: "PUT" } })
     : abortingFetch(url, init);
   await expect(checkpointHome({ gatewayId: "b-x", apiUrl: "https://api.invalid", metadata: { identityToken: async () => "fixture" }, stateRoot: "/tmp", fs, fetchImpl, now: Date.now, log: vi.fn(), logError: vi.fn(), snapshot: async (work: () => Promise<void>) => work(), captureSnapshot: async () => {}, discardSnapshot: async () => {}, shell: { run: async () => ({ code: 0, stdout: "", stderr: "" }) } } as never,
-    { slug: "bob", dataDir: "/tmp/data", desktopDir: "/tmp/desktop", marker: "/tmp/marker", restorePending: "/tmp/pending" }, { force: true })).rejects.toMatchObject({ name: "TimeoutError" });
+    { slug: "bob", dataDir: "/tmp/data", desktopDir: "/tmp/desktop", marker: "/tmp/marker", restorePending: "/tmp/pending", restoreGate: "/tmp/gate", hostToolInventory: false }, { force: true })).rejects.toMatchObject({ name: "TimeoutError" });
   expect(abortingFetch).toHaveBeenLastCalledWith("https://storage.invalid/upload", expect.objectContaining({ method: "PUT", signal: expect.any(AbortSignal) }));
   expect(AbortSignal.timeout).toHaveBeenCalledWith(10 * 60_000);
 });

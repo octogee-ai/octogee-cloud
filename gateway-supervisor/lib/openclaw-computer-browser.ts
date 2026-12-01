@@ -1,5 +1,5 @@
 import { userClaimSlug } from "@octogee/shared/server/user-claim";
-import { isIsolatedGatewayClassValue } from "@octogee/shared/types/glm";
+import { GATEWAY_HOST_DESKTOP_AUTH_DIR, isIsolatedGatewayClassValue } from "@octogee/shared/types/glm";
 type JsonObject = Record<string, unknown>;
 
 function objectAt(parent: JsonObject, key: string): JsonObject {
@@ -25,7 +25,6 @@ function stringList(parent: JsonObject, key: string): string[] {
 }
 
 export const DESKTOP_TOOLS = ["browser", "computer", "nodes", "file-transfer", "ollama"] as const;
-export const GATEWAY_HOST_DESKTOP_AUTH_DIR = "/run/octogee-desktop-vnc";
 export const COMPUTER_SKILLS_DIR = "/opt/octogee/skills/computer";
 export const HOBBY_COMPUTER_SKILLS_DIR = "/opt/octogee/skills/computer-x11";
 const FILE_TRANSFER_NODE_COMMANDS = [

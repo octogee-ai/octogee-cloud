@@ -4,9 +4,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { cp, mkdtemp, mkdir, readFile, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkpointHome, homeIsDirty, homeScope, restoreHome, type HomeCheckpointDeps } from "../../lib/vm-gateway-agent/home-checkpoint";
+import { checkpointHome, homeIsDirty, homeScope, restoreHome, type HomeCheckpointDeps } from "../src/home-checkpoint";
 import type { GatewayVmHomeCheckpoint } from "@octogee/shared/types/glm";
-import { createHomeFs, homeShell } from "../../lib/vm-gateway-agent/home-fs";
+import { createHomeFs, homeShell } from "../src/home-fs";
 import { bundleFixture } from "./fixture";
 import { sshAuthentication } from "./ssh-auth-fixture";
 

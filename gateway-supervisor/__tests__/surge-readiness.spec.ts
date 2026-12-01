@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { createSurgeOpenClawProcessGate } from "../lib/surge-openclaw-process-gate.js";
 import { createSurgeReadinessGate } from "../lib/surge-readiness.js";
 
 const roots: string[] = [];
@@ -37,5 +38,20 @@ describe("surge readiness gate", () => {
 
     await expect(createSurgeReadinessGate(root, "pod-new").released()).resolves.toBe(false);
     await expect(createSurgeReadinessGate(root, "pod-old").released()).resolves.toBe(true);
+  });
+
+  it("keeps a new VM activation held when its home contains an earlier gateway's readiness", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-surge-ready-"));
+    roots.push(root);
+    const previous = "octogee-gateway-previous-vm-4242";
+    const next = "octogee-gateway-next-vm-4242";
+    const gate = createSurgeOpenClawProcessGate(root);
+    await createSurgeReadinessGate(root, previous).release({ targetPodUid: previous });
+    await gate.ensure({ podUid: previous, readinessReleased: true });
+    const readiness = createSurgeReadinessGate(root, next);
+    expect(await readiness.released()).toBe(false);
+    await gate.ensure({ podUid: next, readinessReleased: await readiness.released() });
+    await expect(gate.hydrateTarget({ podUid: next, targetPodUid: next, slug: "builder", migrationId: "new-activation" }))
+      .resolves.toMatchObject({ role: "target", mode: "held" });
   });
 });

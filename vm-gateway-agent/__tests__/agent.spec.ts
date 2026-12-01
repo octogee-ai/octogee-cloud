@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { EventEmitter } from "node:events";
+import { createServer } from "node:http";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,15 +15,14 @@ import {
   applyBundle,
   applyServices,
   type VmAgentDeps,
-} from "../../lib/vm-gateway-agent/agent";
-import type { DockerEngine } from "../../lib/vm-gateway-agent/docker-engine";
-import { parseRegistryCredentials } from "../../lib/vm-gateway-agent/registry-credentials";
-import { scratchVolumeName } from "../../lib/vm-gateway-agent/scratch.js";
-import { HOME_CHECKPOINT_INTERVAL_MS } from "../../lib/vm-gateway-agent/home-checkpoint";
+} from "../src/agent";
+import type { DockerEngine } from "../src/docker-engine";
+import { parseRegistryCredentials } from "../src/registry-credentials";
+import { scratchVolumeName } from "../src/scratch.js";
+import { HOME_CHECKPOINT_INTERVAL_MS } from "../src/home-checkpoint";
 import { bundleFixture } from "./fixture";
-import { planBundle } from "../../lib/vm-gateway-agent/plan.js";
-import { createSurgeOpenClawProcessSupervisorClient } from "../../lib/surge-openclaw-process-gate.js";
-import { startSurgeOpenClawSupervisor } from "../../entrypoints/surge-openclaw-supervisor.js";
+import { planBundle } from "../src/plan.js";
+import { createSurgeOpenClawProcessSupervisorClient } from "@octogee/shared/server/surge-openclaw-process";
 
 const SHA = "c".repeat(64);
 const DISK = { sizeBytes: 85_899_345_920, freeBytes: 32_212_254_720 };
@@ -284,38 +283,39 @@ describe.each(["bundle", "services"] as const)("%s runtime replacement", (kind) 
     expect(docker.log.some((line) => line.startsWith("DELETE /containers/"))).toBe(false);
   });
 
-  it("waits for child exit through the real supervisor socket before destroying the container", async () => {
+  it("waits for the supervisor socket to answer hold-normal before destroying the container", async () => {
     const root = await mkdtemp(join(tmpdir(), "vm-stop-"));
     const socketPath = join(root, "s");
     const { docker, h, bundle } = replacement();
     h.d.stateRoot = root;
-    const openclawDir = `${root}/volumes/data/.openclaw`;
-    let alive = false;
-    const child = Object.assign(new EventEmitter(), { kill: vi.fn(() => true) });
-    const supervisor = await startSurgeOpenClawSupervisor({
-      openclawDir, socketPath, podUid: "vm-4242", log: () => {},
-      readinessReleased: async () => true,
-      prepareDatabases: async () => {},
-      spawnOpenClaw: () => { alive = true; return child; },
-      probeHealthz: async () => alive,
-      healthTimeoutMs: 100,
+    const requests: unknown[] = [];
+    let answer!: () => void;
+    const supervisor = createServer((req, res) => {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => { body += chunk; });
+      req.on("end", () => {
+        requests.push(JSON.parse(body));
+        answer = () => res.end(JSON.stringify({ version: 1, podUid: "vm-4242", role: "normal", mode: "held", phase: "held" }));
+      });
     });
+    await new Promise<void>((resolve) => supervisor.listen(socketPath, resolve));
     try {
-      await vi.waitFor(async () => expect(await supervisor.state()).toMatchObject({ phase: "running" }));
-      h.d.holdOpenClaw = async (dir) => { await createSurgeOpenClawProcessSupervisorClient(dir, { socketPath }).holdNormal(); };
+      const dirs: string[] = [];
+      h.d.holdOpenClaw = async (dir) => {
+        dirs.push(dir);
+        await createSurgeOpenClawProcessSupervisorClient(dir, { socketPath }).holdNormal();
+      };
       const plan = planBundle(bundle, { stateRoot: root, instanceId: "4242", desktopAuth: true });
       const applying = kind === "bundle" ? applyBundle(h.d, bundle, plan) : applyServices(h.d, bundle, plan.services);
-      await vi.waitFor(() => expect(child.kill).toHaveBeenCalledWith("SIGTERM"));
+      await vi.waitFor(() => expect(requests).toEqual([{ action: "hold-normal" }]));
+      expect(dirs).toEqual([`${root}/volumes/data/.openclaw`]);
       expect(docker.log).not.toContain("DELETE /containers/octogee-gateway");
-      alive = false;
-      child.emit("exit", 0, null);
+      answer();
       await applying;
-      expect(await supervisor.state()).toMatchObject({ role: "normal", mode: "held", phase: "held" });
       expect(docker.containers.get("octogee-gateway")?.running).toBe(true);
     } finally {
-      alive = false;
-      child.emit("exit", 0, null);
-      await supervisor.stop();
+      await new Promise((resolve) => supervisor.close(resolve));
       await rm(root, { recursive: true, force: true });
     }
   });
@@ -339,7 +339,7 @@ describe("runVmGatewayAgent", () => {
       if (!String(url).endsWith("/vm-runtime") || JSON.parse(String(init?.body)).preempted) return fallback(url, init);
       if (new Headers(init?.headers).get(header)) {
         events.push("watch");
-        const headers = supporting ? { [header]: cursor } : {};
+        const headers: Record<string, string> = supporting ? { [header]: cursor } : {};
         return new Response(null, { status: 200, headers });
       }
       converges += 1;
@@ -549,7 +549,7 @@ describe("convergeOnce", () => {
     const h = deps(docker, () => runtimeReply(bundle), { now: 1000 }, {
       registryCredentials: `registry.example:5000 secret-ref ${secret}\n`,
     });
-    const secretManager = vi.fn(async () => new Response(JSON.stringify({ payload: { data: Buffer.from("robot:s3cret").toString("base64") } }), { status: 200 }));
+    const secretManager = vi.fn(async (_url: Parameters<typeof fetch>[0], _init?: RequestInit) => new Response(JSON.stringify({ payload: { data: Buffer.from("robot:s3cret").toString("base64") } }), { status: 200 }));
     const broker = h.d.fetchImpl;
     h.d.fetchImpl = (async (url: Parameters<typeof fetch>[0], init?: RequestInit) =>
       String(url).startsWith("https://secretmanager.googleapis.com/") ? secretManager(url, init) : broker(url, init)) as typeof fetch;

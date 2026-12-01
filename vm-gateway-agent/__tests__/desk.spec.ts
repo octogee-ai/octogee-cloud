@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { characterSvg } from "@octogee/shared/types/agent-characters";
-import { fetchDesk, syncDesk, type DeskDeps } from "../../lib/vm-gateway-agent/desk";
-import type { HomeScope } from "../../lib/vm-gateway-agent/home-checkpoint";
+import type { AgentLook } from "@octogee/shared/types/agent-look";
+import { fetchDesk, syncDesk, type DeskDeps } from "../src/desk";
+import type { HomeScope } from "../src/home-checkpoint";
 
 const SCOPE: HomeScope = {
   slug: "bob",
@@ -9,6 +10,7 @@ const SCOPE: HomeScope = {
   marker: "/srv/octogee/home-checkpoint.marker",
   desktopDir: "/srv/octogee/desktop-home",
   restorePending: "/srv/octogee/home-restore.pending",
+  restoreGate: "/srv/octogee/home-restore.gate",
   hostToolInventory: true,
 };
 const DESK_JSON = "/srv/octogee/desktop-home/.config/octogee/desk.json";
@@ -50,7 +52,7 @@ function fake(files: Record<string, string> = {}, routes: Record<string, Route> 
   return { deps, store, written, chowns, dirs, fetches, routes, log: deps.log as ReturnType<typeof vi.fn> };
 }
 
-const desk = (look: { style: string; color: string } = OCEAN, timeZone: string | null = null) => ({ builderName: "Bob Builder", agentName: "Scout", look, timeZone });
+const desk = (look: AgentLook = OCEAN, timeZone: string | null = null) => ({ builderName: "Bob Builder", agentName: "Scout", look, timeZone });
 
 describe("fetchDesk", () => {
   it("asks the broker for the configured user bootstrap and returns its desk identity", async () => {

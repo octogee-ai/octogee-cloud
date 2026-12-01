@@ -4,7 +4,7 @@ import {
   createRegistryAuth,
   parseRegistryCredentials,
   registryProviderFor,
-} from "../../lib/vm-gateway-agent/registry-credentials";
+} from "../src/registry-credentials";
 
 const PRIVATE_HOST = "registry.example:5000";
 const SECRET = "projects/fixture/secrets/registry-pull/versions/3";

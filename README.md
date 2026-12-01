@@ -123,7 +123,7 @@ use the guide and Fleet version in that release’s checkout.
 | [`fleet-controller/`](fleet-controller/) | Fleet controller and administration API |
 | [`platform-api/`](platform-api/), [`llm-broker/`](llm-broker/), [`npm-cache-proxy/`](npm-cache-proxy/), [`gateway-edge/`](gateway-edge/), [`gateway-router/`](gateway-router/), [`mattermost-callback-router/`](mattermost-callback-router/) | Platform API, model access, package installs, gateway routing, and Mattermost callbacks |
 | [`deploy/`](deploy/), [`gateway/`](gateway/), [`desktop/`](desktop/), [`charts/`](charts/), [`terraform/`](terraform/) | Installers, images, and infrastructure |
-| [`gateway-supervisor/`](gateway-supervisor/), [`provisioning-service/`](provisioning-service/) | Gateway lifecycle and account provisioning |
+| [`gateway-supervisor/`](gateway-supervisor/), [`vm-gateway-agent/`](vm-gateway-agent/), [`provisioning-service/`](provisioning-service/) | Gateway lifecycle, the VM agent, and account provisioning |
 | [`scripts/`](scripts/), [`tests/`](tests/) | Operations, build tooling, and cross-package tests |
 | [`templates/`](templates/) | Starter files for agents and workspaces |
 | [`docs/`](docs/), [`AGENTS.md`](AGENTS.md) | Guides, engineering conventions, and agent instructions |

@@ -3,13 +3,13 @@ import { createHash } from "node:crypto";
 import {
   GATEWAY_DESKTOP_NODE_CONTAINER,
   GATEWAY_DESKTOP_RUNTIME_DIR,
+  GATEWAY_HOST_DESKTOP_AUTH_DIR,
   gatewayVmPodName,
   type GatewayVmRuntimeBundle,
   type GatewayVmRuntimeContainer,
   type GatewayVmRuntimeVolume,
   type RuntimeUserIdentity,
 } from "@octogee/shared/types/glm";
-import { GATEWAY_HOST_DESKTOP_AUTH_DIR } from "../openclaw-computer-browser.js";
 
 export const BUNDLE_VERSION_LABEL = "ai.octogee.bundle-version";
 export const CONTAINER_SPEC_LABEL = "ai.octogee.container-spec";

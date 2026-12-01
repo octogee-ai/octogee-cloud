@@ -1,11 +1,11 @@
 import { describe, expect, it } from "vitest";
 import { readdirSync } from "node:fs";
 import { join } from "node:path";
-import { JOURNAL_FORWARDED_UNITS, ensureJournalForward, planJournalForward } from "../../lib/vm-gateway-agent/journal-forward.js";
-import { runningSpec, specVersion } from "../../lib/vm-gateway-agent/plan.js";
-import type { DockerEngine } from "../../lib/vm-gateway-agent/docker-engine.js";
+import { JOURNAL_FORWARDED_UNITS, ensureJournalForward, planJournalForward } from "../src/journal-forward.js";
+import { runningSpec, specVersion } from "../src/plan.js";
+import type { DockerEngine } from "../src/docker-engine.js";
 
-const UNIT_DIR = join(__dirname, "../../../desktop/image/rootfs/etc/systemd/system");
+const UNIT_DIR = join(__dirname, "../../desktop/image/rootfs/etc/systemd/system");
 
 interface FakeContainer { config: Record<string, unknown>; running: boolean }
 
@@ -75,7 +75,7 @@ describe("the host journal forwarder", () => {
     const log: string[] = [];
     await ensureJournalForward(docker.engine, spec, m => log.push(m));
     expect(docker.containers.get(spec.name)?.running).toBe(true);
-    expect(runningSpec({ Id: "x", Config: { Labels: docker.containers.get(spec.name)!.config.Labels as Record<string, string> } })).toBe(specVersion(spec));
+    expect(runningSpec({ Config: { Labels: docker.containers.get(spec.name)!.config.Labels as Record<string, string> } })).toBe(specVersion(spec));
     expect(log.join("\n")).toContain(spec.name);
   });
 

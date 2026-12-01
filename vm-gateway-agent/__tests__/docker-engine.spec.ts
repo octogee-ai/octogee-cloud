@@ -16,7 +16,7 @@ import {
   registryHostOf,
   removeContainer,
   type DockerEngine,
-} from "../../lib/vm-gateway-agent/docker-engine";
+} from "../src/docker-engine";
 
 it("inspects containers through a Docker 29 daemon that rejects retired API versions", async () => {
   const root = await mkdtemp(join(tmpdir(), "octogee-docker-api-"));

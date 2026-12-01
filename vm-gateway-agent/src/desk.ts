@@ -1,7 +1,7 @@
 import type { AgentLook } from "@octogee/shared/types/agent-look";
 import { characterSvg } from "@octogee/shared/types/agent-characters";
 import type { FleetBrokerConfiguredUserBootstrap, FleetBrokerConfiguredUserDesk } from "@octogee/shared/types/fleet-broker";
-import { DESK_CONFIG_DIR, parseDeskIdentity } from "../desk-identity.js";
+import { DESK_CONFIG_DIR, parseDeskIdentity } from "@octogee/shared/server/desk-identity";
 import { brokerFailure, brokerPost, type BrokerClientDeps } from "./broker.js";
 import type { HomeScope } from "./home-checkpoint.js";
 

@@ -152,7 +152,7 @@ import {
   resolveDefaultAgentIdentity,
 } from "./openclaw-config-users.js";
 import { runOpenClaw, type OpenClawCommandResult } from "./openclaw-cli.js";
-import { createSurgeOpenClawProcessSupervisorClient, type SurgeOpenClawProcessGateState } from "./surge-openclaw-process-gate.js";
+import { createSurgeOpenClawProcessSupervisorClient, type SurgeOpenClawProcessGateState } from "@octogee/shared/server/surge-openclaw-process";
 import { uninitializedUserState } from "./uninitialized-user-state.js";
 import {
   PLATFORM_MODEL_POLICY_ALLOW_PATH,

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { bootRecoveryReport } from "../../lib/vm-gateway-agent/boot-recovery.js";
-import type { VmAgentDeps } from "../../lib/vm-gateway-agent/agent.js";
+import { bootRecoveryReport } from "../src/boot-recovery.js";
+import type { VmAgentDeps } from "../src/agent.js";
 
 const sample = { currentPointId: "image-new-" + "a".repeat(32), retainedPoints: 1, ready: true, bundleVersion: "v1", freeBytes: 3 * 1024 ** 3 };
 function fixture() {

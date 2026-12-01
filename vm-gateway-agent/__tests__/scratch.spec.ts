@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import type { DockerEngine } from "../../lib/vm-gateway-agent/docker-engine.js";
-import { inspectInactiveScratchVolumes, scratchVolumeName } from "../../lib/vm-gateway-agent/scratch.js";
+import type { DockerEngine } from "../src/docker-engine.js";
+import { inspectInactiveScratchVolumes, scratchVolumeName } from "../src/scratch.js";
 
 const root = "/var/lib/docker";
 function volume(owner: string, name = "builder-cache") {

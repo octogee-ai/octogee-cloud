@@ -112,7 +112,8 @@ and redacted error when asking for help.
 | `platform-api/` | platform API | `platform-api/src/__tests__/*.spec.ts` |
 | `llm-broker/` | LLM broker | `llm-broker/src/__tests__/*.spec.ts` |
 | `npm-cache-proxy/` | npm cache proxy | `npm-cache-proxy/src/*.spec.ts` |
-| `gateway-supervisor/` | gateway pod boot steps, provisioner, VM agent | `gateway-supervisor/__tests__/*.spec.ts` |
+| `gateway-supervisor/` | gateway pod boot steps, provisioner | `gateway-supervisor/__tests__/*.spec.ts` |
+| `vm-gateway-agent/` | VM agent | `vm-gateway-agent/__tests__/*.spec.ts` |
 | `scripts/` | operator tools, CI | `scripts/__tests__/*.spec.ts` |
 | `tests/` | cross-package specs, such as the Helm chart specs | `tests/specs/**/*.spec.ts` |
 | plugins | each plugin's tools | `gateway/extensions/platform/<plugin>/` |

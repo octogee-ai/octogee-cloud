@@ -3,10 +3,17 @@
 `gateway-supervisor/` holds everything the gateway image runs besides OpenClaw
 itself. It is not one process. It contains the gateway pod's boot steps, the
 runners that supervise OpenClaw and set up and reconcile each user assigned to
-the gateway (the `provisioner.ts` entrypoint), and the VM agent that runs on an
-isolated gateway's virtual machine. They share one package
+the gateway (the `provisioner.ts` entrypoint). They share one package
 (`@octogee/gateway-supervisor`) because they ship together in the gateway image
 and share most of `lib/`.
+
+The VM agent that runs on an isolated gateway's virtual machine is its own
+package, [`vm-gateway-agent/`](../vm-gateway-agent/). It ships in the same
+image: the gateway image copies its `src/` to
+`/octogee/scripts/lib/vm-gateway-agent/` and keeps
+`/octogee/scripts/entrypoints/vm-gateway-agent.ts` as its start path. Neither
+package imports the other; the helpers both use, such as the desk identity
+file and the surge OpenClaw process client, are in `@octogee/shared`.
 
 The gateway image installs this directory at `/octogee/scripts`, its location
 from before the directory had its own name. Older VM boot images and running
@@ -58,7 +65,6 @@ Started by something else:
 | `octo-desk.ts`, `octo-desktop-style.ts`, `octo-project.ts`, `octogee-config.ts` | The `octo-*` and `octogee` commands in the gateway image |
 | `isolated-toolchain-command.ts` | The toolchain wrapper on an isolated gateway |
 | `gitea-broker-probe.ts` | `scripts/verify-env.sh`, through `kubectl exec` |
-| `vm-gateway-agent.ts` | `octo-gateway-agent` in the isolated gateway VM image, which runs it from the gateway image |
 | `ops/migrate-user-stores.ts` | An operator, through `kubectl exec` |
 
 `shared-runners/` in the image holds bundled copies of `supervise-runner`,

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
-import { captureHomeSnapshot, discardHomeSnapshot, HOME_SNAPSHOT_CONTAINER, HOME_SNAPSHOT_TIMEOUT_MS } from "../../lib/vm-gateway-agent/home-snapshot";
-import type { DockerEngine } from "../../lib/vm-gateway-agent/docker-engine";
+import { captureHomeSnapshot, discardHomeSnapshot, HOME_SNAPSHOT_CONTAINER, HOME_SNAPSHOT_TIMEOUT_MS } from "../src/home-snapshot";
+import type { DockerEngine } from "../src/docker-engine";
 
 function fixture() {
   const calls: Array<{ method: string; path: string; body?: unknown }> = [];

@@ -5,6 +5,7 @@ import { captureHomeSnapshot, discardHomeSnapshot } from "./home-snapshot.js";
 import { basename, dirname } from "node:path";
 import { USER_CLAIM_FILE, userClaimFromIdentity, parseUserClaimRecord } from "@octogee/shared/types/builder-identity";
 import {
+  GATEWAY_HOST_DESKTOP_AUTH_DIR,
   isGatewayVmRuntimeBundle,
   type GatewayVmDiskSample,
   type GatewayVmRuntimeBundle,
@@ -45,7 +46,6 @@ import { fetchDesk, syncDesk } from "./desk.js";
 import { ensureJournalForward, planJournalForward } from "./journal-forward.js";
 import type { MetadataClient } from "./metadata.js";
 import { createRegistryAuth, type RegistryCredentials } from "./registry-credentials.js";
-import { GATEWAY_HOST_DESKTOP_AUTH_DIR } from "../openclaw-computer-browser.js";
 import type { DesktopControl } from "./desktop-control.js";
 import {
   CA_FILE,
