@@ -75,6 +75,25 @@ describe("glm-controller chart", () => {
     expect(migration).toContain("key: migration-password");
   });
 
+  it("projects a Product sizing token only when the callback is configured", () => {
+    const endpoint = "http://product-api:3002/internal/product/model-access/sizing-key";
+    const spec = (values: Record<string, string> = {}) =>
+      parse(findDoc(helmTemplate(values), "Deployment", "glm-controller") ?? "").spec.template.spec;
+    const disabled = spec();
+    expect(disabled.containers[0].env).not.toContainEqual(expect.objectContaining({ name: "PRODUCT_SIZING_KEYS_URL" }));
+    expect(disabled.volumes ?? []).not.toContainEqual(expect.objectContaining({ name: "product-model-access-token" }));
+
+    const enabled = spec({ productSizingKeysUrl: endpoint });
+    expect(enabled.containers[0].env).toContainEqual({ name: "PRODUCT_SIZING_KEYS_URL", value: endpoint });
+    expect(enabled.containers[0].volumeMounts).toContainEqual({
+      name: "product-model-access-token", mountPath: "/var/run/secrets/product-model-access", readOnly: true,
+    });
+    expect(enabled.volumes).toContainEqual({
+      name: "product-model-access-token",
+      projected: { sources: [{ serviceAccountToken: { audience: "octogee-product-model-access", path: "token", expirationSeconds: 3600 } }] },
+    });
+  });
+
   it("runs the migration from the directory the image and the package's start script build into", () => {
     const migration = findDoc(helmTemplate({}), "Job", "platform-state-migrate");
     const dockerfile = fs.readFileSync(path.join(REPO_ROOT, "fleet-controller/Dockerfile"), "utf8");

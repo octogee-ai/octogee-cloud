@@ -71,7 +71,7 @@ import type { FundedBudgetInterruption } from "@octogee/core/model-broker/budget
 import { operatorRailRegistry, type ModelBrokerRailRegistry } from "@octogee/core/model-broker/rails";
 import { hostedModelBrokerFromEnvironment } from "./lib/hosted-model-broker.js";
 import { productModelAccessFromEnvironment } from "./lib/product-model-access.js";
-import { productSizingKeysFromEnvironment } from "./lib/product-sizing-keys.js";
+import { productSizingKeysFromEnvironment } from "@octogee/core/product-policy-callback";
 import type { SizingKeyReader } from "@octogee/core/sizing-key";
 import { platformStateBrokerRecords, type BrokerRecords } from "./lib/broker-records.js";
 import { createFeatureRoutes } from "./routes/features.js";
