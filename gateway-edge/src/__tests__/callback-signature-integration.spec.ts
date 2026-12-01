@@ -84,32 +84,22 @@ async function callbackChain(options: {
       }
     }));
   }
-  const router = await listen(http.createServer(async (req, res) => {
-    const chunks: Buffer[] = [];
-    for await (const chunk of req) chunks.push(Buffer.from(chunk));
-    const body = Buffer.concat(chunks);
-    const timestamp = String(now);
-    const account = req.url!.split("/").at(-1)!;
-    const response = await fetch(`${target}/api/g/walter/internal/openclaw/mattermost/interactions/${account}`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        "x-octogee-agent-control-gateway": "walter",
-        "x-octogee-agent-control-timestamp": timestamp,
-        "x-octogee-agent-control-signature": signAgentControlRouterRequest(body, "walter", timestamp, signingKey),
-      },
-      body: new Uint8Array(body),
-      signal: AbortSignal.timeout(5_000),
-    });
-    res.writeHead(response.status, { "content-type": "application/json" });
-    res.end(await response.text());
-  }));
   return {
     deliveries,
-    send: (body: string, account = "default") => fetch(
-      `${router}/internal/openclaw/mattermost/walter/mattermost/interactions/${account}`,
-      { method: "POST", headers: { "content-type": "application/json" }, body, signal: AbortSignal.timeout(5_000) },
-    ),
+    send: (body: string, account = "default") => {
+      const timestamp = String(now);
+      return fetch(`${target}/api/g/walter/internal/openclaw/mattermost/interactions/${account}`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-octogee-agent-control-gateway": "walter",
+          "x-octogee-agent-control-timestamp": timestamp,
+          "x-octogee-agent-control-signature": signAgentControlRouterRequest(Buffer.from(body), "walter", timestamp, signingKey),
+        },
+        body,
+        signal: AbortSignal.timeout(5_000),
+      });
+    },
   };
 }
 
