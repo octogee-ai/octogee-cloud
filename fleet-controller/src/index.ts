@@ -2751,7 +2751,7 @@ function stalledOperationObserverDeps(store: PlatformStateStore) {
   return { store, namespace: NAMESPACE, log, intervalMs: STALLED_OPERATION_OBSERVE_MS, now: () => Date.now() };
 }
 
-function startControllerBackgroundTasks({
+export function startControllerBackgroundTasks({
   addProductAdminRoutes,
   userAccounts,
   discoverDeletionProductContext,
