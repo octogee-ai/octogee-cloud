@@ -270,8 +270,7 @@ import type {
 } from "./lib/user-ops/user-lifecycle-product.js";
 import { createGcsUserBlobErasure } from "./lib/user-ops/gcs-blob-erasure.js";
 import { createS3UserBlobErasure } from "./lib/user-ops/s3-blob-erasure.js";
-import { productSizingKeysFromEnvironment } from "@octogee/core/product-policy-callback";
-import { platformStateUserDocuments, userDocumentsSizingKeyReader, type UserDocuments } from "./user-documents.js";
+import { controllerSizingReaders, platformStateUserDocuments, type UserDocuments } from "./user-documents.js";
 import {
   createProvisioningServiceRuntime,
   type ProvisioningProjectionFactory,
@@ -2695,8 +2694,7 @@ interface ControllerBackgroundTasksDeps {
   adminIdentity: IdentityProvider;
   policyInputs: UserPolicyInputsSource;
   placement?: PlacementProductFactory | undefined;
-  readSizingKey: SizingKeyReader;
-  readHostedSizingKey?: SizingKeyReader;
+  sizing: ReturnType<typeof controllerSizingReaders>;
   suspendSignIn: (uid: string) => Promise<void>;
   deps: ControllerDeps;
   helm: HelmRunner;
@@ -2764,7 +2762,7 @@ function startControllerBackgroundTasks({
   adminIdentity,
   policyInputs,
   placement,
-  readSizingKey, readHostedSizingKey,
+  sizing,
   suspendSignIn,
   deps,
   helm,
@@ -2875,7 +2873,7 @@ function startControllerBackgroundTasks({
     }),
     informer,
     policyInputs,
-    readSizingKey,
+    readSizingKey: sizing.readSizingKey,
     namespace: NAMESPACE,
     platformArtifact, readInstalledSharedRelease,
     now: () => Date.now(),
@@ -2919,7 +2917,7 @@ function startControllerBackgroundTasks({
     ...adminNativeReturnOptions(deps),
     strandedSource: strandedSourceGateway,
     ...(GATEWAY_VM_SPEC ? { userHome: adminUserHome(deps.store, GATEWAY_VM_SPEC) } : {}),
-    ...(readHostedSizingKey ? { readHostedSizingKey } : {}),
+    readHostedSizingKey: sizing.readHostedSizingKey,
     logs: {
       source: ENVIRONMENT_SETTINGS.clusterProjectId
         ? createCloudLoggingSource(`projects/${ENVIRONMENT_SETTINGS.clusterProjectId}`)
@@ -3391,8 +3389,7 @@ export async function main(product: ControllerProduct): Promise<void> {
   });
   const userLifecycle = createUserLifecycle(product, store);
   const { userAccounts, accounts, documents, userDirectory, userSpend, adminUserDetail, policyInputs } = controllerUserSeams(product, store, log);
-  const readHostedSizingKey = productSizingKeysFromEnvironment(process.env);
-  const readSizingKey = readHostedSizingKey ?? userDocumentsSizingKeyReader(documents);
+  const sizing = controllerSizingReaders(documents, process.env);
   const provisioning = createProvisioningServiceRuntime({
     env: process.env,
     store,
@@ -3402,7 +3399,7 @@ export async function main(product: ControllerProduct): Promise<void> {
   });
   const { deps, fleetControllerPrivateKey, chartFingerprint } =
     await createControllerRuntime(store, product.createHostingCleanup, userLifecycle, {
-      accounts, documents, readSizingKey, ...provisioningSeams(provisioning),
+      accounts, documents, readSizingKey: sizing.readSizingKey, ...provisioningSeams(provisioning),
     });
 
   log(
@@ -3450,8 +3447,7 @@ export async function main(product: ControllerProduct): Promise<void> {
     adminIdentity,
     policyInputs,
     placement: product.placement,
-    readSizingKey,
-    readHostedSizingKey,
+    sizing,
     suspendSignIn: (uid) => userLifecycle?.suspension.suspendSignIn(uid) ?? Promise.resolve(),
     deps,
     helm: deps.helm,
