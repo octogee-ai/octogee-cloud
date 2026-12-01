@@ -27,7 +27,7 @@ import {
   startIsolatedPodBlockerObserver,
 } from "./isolated-pod-home.js";
 import { runNormalFleetMutation } from "@octogee/core/normal-fleet-mutation";
-import { platformStateStoreFromEnvironment, MissingRecordError, type WorkspaceProject, type FleetHeartbeatReport, type FleetRegistryRecord, type GatewayRoot, type OpaqueMap, type GatewayRootFields, type OperationRecord, type PlatformStateStore, type PlatformStateTransaction, type Stored, type WatchChange, type WatchEvent, type FleetRegistryInventory } from "@octogee/core/platform-state";
+import { platformStateStoreFromEnvironment, MissingRecordError, type WorkspaceProject, type FleetHeartbeatReport, type FleetRegistryRecord, type GatewayRoot, type OpaqueMap, type GatewayRootFields, type OperationRecord, type PlatformStateStore, type PlatformStateTransaction, type Stored, type FleetRegistryInventory } from "@octogee/core/platform-state";
 import { restartGatewayProcess, restartGatewayDeployment } from './lib/runtime-restart-transport.js';
 import { assertMigrationRestartUnfenced } from './lib/runtime-restart-coordinator.js';
 import { assertOwnerOperationUnfenced } from './lib/vm-recovery-fence.js';
@@ -163,7 +163,6 @@ import { assertActiveOperationClaim, assertUserRestoreSettled, createOperationCo
 import {
   compareOperationQueueOrder,
   decideOperationClaim,
-  findSerialConflict,
   isSeriallyExclusiveKind,
   isUnstartedUserReturn,
   isUnstartedSharedPlacementMove,
@@ -171,12 +170,11 @@ import {
   type PendingOperationRef,
   usesOnlySharedDestinationWhileBackingOff,
 } from "./operation-queue.js";
-import { queuedSharedMigrationNeverTouchedDestinationInStore, rearmRemountedSharedSource, sharedSourceRemountedAfterFailure } from "./lib/queued-shared-migration.js";
+import { queuedSharedMigrationNeverTouchedDestinationInStore } from "./lib/queued-shared-migration.js";
 import { readOperationRolloutLanes, withOperationRolloutLane } from "./operation-rollout-lanes.js";
 import {
   WAITING_FOR_ISOLATED_GATEWAY,
   buildOperationCompletionUpdate,
-  homeArchiveProviderDueAt,
   operationFirstStartedAt,
   operationNeedsDurableRestartResume,
   shouldPersistClaimedOperationCompletion,
@@ -367,18 +365,14 @@ import {
   ensureOwnedGatewaysRetired,
 } from "./lib/user-ops/user-gateway-retirement.js";
 import {
-  recordReconcile,
-  recordVmDiskUsage,
   setProvisioningMetricsSource,
 } from "./metrics.js";
-import { applyVmDiskDelivery, type VmDiskSample } from "./lib/vm-disk-usage.js";
 import { startDisruptionObserver } from "./disruption-observer.js";
 import { createLogger, debugFromEnv } from "./lib/logger.js";
 import {
   assignedSlugsFromUserMirror,
   createFleetInformer,
   type FleetInformer,
-  type MirrorDelivery,
 } from "./fleet-informer.js";
 import { recoverControllerOrphanedOperations, startStuckOpReaper } from "./stuck-op-reaper.js";
 import { STALLED_OPERATION_OBSERVE_MS, startStalledOperationObserver } from "./operation-stall.js";
@@ -398,6 +392,12 @@ import { startSharedGatewayRetirementLoop } from "./shared-gateway-retirement-lo
 import { createPlacementAutomationGate } from "@octogee/core/placement-automation-handoff";
 import { gatewayDeploymentSettings, installedSharedReleaseReader } from "./shared-release-selection.js";
 import { startPlacement, type PlacementProductDeps, type PlacementProductFactory } from "./placement-product.js";
+import { startReconcileLoop, type ReconcileTickRequests } from "./background/reconciler.js";
+import { operationFromRecord, startOperationWorkerLoop } from "./background/operation-worker.js";
+import { OPERATION_QUEUE_DRAIN_MS_DEFAULT, startOperationQueueDrainLoop } from "./background/operation-queue-drain.js";
+export { GATEWAY_RECHECK_MS } from "./background/reconciler.js";
+export { reconcileRelevantDeliveryGatewayIds, reconcileRelevantRootDeliveryGatewayIds } from "./background/reconciler.js";
+export { OPERATION_QUEUE_DRAIN_MS_DEFAULT } from "./background/operation-queue-drain.js";
 import {
   platformGatewayArtifactFromEnvironment,
   writePlatformReleaseRecord,
@@ -416,9 +416,7 @@ const logger = createLogger({
   debug: debugFromEnv(),
 });
 const log = operationScopedLog((msg: string) => logger.legacy(msg));
-const RECONCILE_DEBOUNCE_MS = 1_000;
 const RECONCILE_RETRY_MS_DEFAULT = 30_000;
-export const GATEWAY_RECHECK_MS = 5_000;
 const DISRUPTION_OBSERVER_MS = parseNonNegativeInt(
   process.env.DISRUPTION_OBSERVER_MS,
   15_000,
@@ -475,10 +473,7 @@ function migrationIdForOperation(operationId: string): string {
 // Lets out-of-loop callers (the roll arm's pacing, the rollout op handler)
 // nudge the reconciler without holding a reference to its closure; installed by
 // startReconciler.
-const requestReconcileTickRef: {
-  fire?: (gatewayId?: string) => void;
-  recheck?: (gatewayId: string) => void;
-} = {};
+const requestReconcileTickRef: ReconcileTickRequests = {};
 
 export function requestGatewayRecheck(gatewayId: string): void {
   requestReconcileTickRef.recheck?.(gatewayId);
@@ -1750,409 +1745,27 @@ async function reconcileGatewayChanges(
     convergeGatewaysIfConfigured(deps, gatewayIds), scope);
 }
 
-function clearTimer(timer: NodeJS.Timeout | null): null {
-  if (timer) clearTimeout(timer);
-  return null;
-}
-
-function compareFingerprintKeys(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
-}
-
-function reconcileFingerprintStableStringify(v: unknown): string {
-  if (v === null || typeof v !== "object") return JSON.stringify(v) ?? "null";
-  if (Array.isArray(v)) return `[${v.map(reconcileFingerprintStableStringify).join(",")}]`;
-  const entries = Object.entries(v as Record<string, unknown>).sort(([a], [b]) =>
-    compareFingerprintKeys(a, b),
-  );
-  const parts = entries.map((entry) => {
-    const key = JSON.stringify(entry[0]);
-    const val = reconcileFingerprintStableStringify(entry[1]);
-    return `${key}:${val}`;
-  });
-  return `{${parts.join(",")}}`;
-}
-
-function reconcileRelevantFingerprint(record: object): string {
-  const { heartbeat, kubernetes, helm, revision: _revision, ...rest } = record as Record<string, unknown>;
-  delete rest.podReplacements;
-  delete rest.vmDisk;
-  const vmImages = rest.vmImages;
-  delete rest.vmImages;
-  if (rest.runtime === "gce-vm" && isGatewayVmImageObservation(vmImages)) {
-    rest.vmImages = { instanceId: vmImages.instanceId, containers: vmImages.containers };
-  }
-  delete rest.vmEgress;
-  const heartbeatRecord =
-    heartbeat !== null && typeof heartbeat === "object" && !Array.isArray(heartbeat)
-      ? heartbeat as Record<string, unknown>
-      : {};
-  const kubernetesRecord =
-    kubernetes !== null && typeof kubernetes === "object" && !Array.isArray(kubernetes)
-      ? { ...kubernetes as Record<string, unknown> }
-      : {};
-  delete kubernetesRecord.observedAt;
-  delete kubernetesRecord.pods;
-  const helmRecord =
-    helm !== null && typeof helm === "object" && !Array.isArray(helm)
-      ? { ...helm as Record<string, unknown> }
-      : {};
-  delete helmRecord.lastAppliedAt;
-  delete helmRecord.availableReplicas;
-  return reconcileFingerprintStableStringify({
-    ...rest,
-    heartbeat: {
-      status: heartbeatRecord.status,
-      version: heartbeatRecord.version,
-    },
-    kubernetes: kubernetesRecord,
-    helm: helmRecord,
-  });
-}
-
-// Root lastError is a gateway pod's self-report, not desired state, and it churns
-// for as long as a user mount keeps failing. updatedAt/updatedBy stay in the
-// fingerprint: they are the durable migration fence (rootUpdatedAt).
-function rootReconcileRelevantFingerprint(record: object): string {
-  const { lastError: _lastError, ...rest } = record as Record<string, unknown>;
-  return reconcileRelevantFingerprint(rest);
-}
-
-function changedGatewayIds<A extends "gateways" | "fleetRegistry">(
-  changes: readonly WatchChange<A>[],
-  fingerprints: Map<string, string>,
-  fingerprint: (record: object) => string,
-): string[] {
-  const gatewayIds = new Set<string>();
-  for (const change of changes) {
-    if (change.record === null) {
-      fingerprints.delete(change.key);
-      gatewayIds.add(change.key);
-      continue;
-    }
-    const fp = fingerprint(change.record);
-    if (fingerprints.get(change.key) !== fp) gatewayIds.add(change.key);
-    fingerprints.set(change.key, fp);
-  }
-  return [...gatewayIds].sort(compareFingerprintKeys);
-}
-
-function deliveryChanges<A extends "gateways" | "fleetRegistry">(
-  delivery: MirrorDelivery<A>,
-  fingerprints: ReadonlyMap<string, string>,
-): WatchChange<A>[] {
-  if (delivery.kind === "changes") return [...delivery.changes];
-  const present = new Set(delivery.records.map((record) => record.gatewayId));
-  return [
-    ...delivery.records.map((record): WatchChange<A> => ({ type: "added", key: record.gatewayId, record })),
-    ...[...fingerprints.keys()]
-      .filter((gatewayId) => !present.has(gatewayId))
-      .map((gatewayId): WatchChange<A> => ({ type: "removed", key: gatewayId, record: null })),
-  ];
-}
-
-export function reconcileRelevantDeliveryGatewayIds(
-  delivery: MirrorDelivery<"fleetRegistry">,
-  fingerprints: Map<string, string>,
-): string[] {
-  return changedGatewayIds(deliveryChanges(delivery, fingerprints), fingerprints, reconcileRelevantFingerprint);
-}
-
-export function reconcileRelevantRootDeliveryGatewayIds(
-  delivery: MirrorDelivery<"gateways">,
-  fingerprints: Map<string, string>,
-): string[] {
-  return changedGatewayIds(deliveryChanges(delivery, fingerprints), fingerprints, rootReconcileRelevantFingerprint);
-}
-
 export function startReconciler(deps: ControllerDeps & { informer: FleetInformer }): () => void {
-  let debounceTimer: NodeJS.Timeout | null = null;
-  let retryTimer: NodeJS.Timeout | null = null;
-  let refreshTimer: NodeJS.Timeout | null = null;
-  let inFlight = false;
-  let pendingFullReconcile = false;
-  const pendingGatewayIds = new Set<string>();
-  let stopped = false;
-  const retryMs = deps.reconcileRetryMs ?? RECONCILE_RETRY_MS_DEFAULT;
-
-  const scheduleRetryTick = () => {
-    if (stopped || retryTimer) return;
-    retryTimer = setTimeout(() => void tick(), retryMs);
-  };
-
-  const armDebouncedTick = () => {
-    if (debounceTimer) clearTimeout(debounceTimer);
-    debounceTimer = setTimeout(() => void tick(), RECONCILE_DEBOUNCE_MS);
-  };
-  const scheduleDebouncedTick = (gatewayId?: string) => {
-    if (gatewayId) pendingGatewayIds.add(gatewayId);
-    else pendingFullReconcile = true;
-    armDebouncedTick();
-  };
-  requestReconcileTickRef.fire = scheduleDebouncedTick;
-
-  const recheckTimers = new Map<string, NodeJS.Timeout>();
-  const scheduleGatewayRecheck = (gatewayId: string) => {
-    if (stopped || recheckTimers.has(gatewayId)) return;
-    recheckTimers.set(gatewayId, setTimeout(() => {
-      recheckTimers.delete(gatewayId);
-      scheduleDebouncedTick(gatewayId);
-    }, GATEWAY_RECHECK_MS));
-  };
-  requestReconcileTickRef.recheck = scheduleGatewayRecheck;
-
-  const scheduleChangedGateways = (gatewayIds: readonly string[], firstDelivery: boolean) => {
-    if (gatewayIds.length === 0) return;
-    if (firstDelivery) {
-      scheduleDebouncedTick();
-      return;
-    }
-    for (const gatewayId of gatewayIds) scheduleDebouncedTick(gatewayId);
-  };
-
-  const requeueReconcile = (fullReconcile: boolean, gatewayIds: readonly string[]) => {
-    if (fullReconcile) pendingFullReconcile = true;
-    for (const gatewayId of gatewayIds) pendingGatewayIds.add(gatewayId);
-  };
-
-  const hasPendingReconcile = () =>
-    pendingFullReconcile || pendingGatewayIds.size > 0;
-
-  const tick = async () => {
-    if (inFlight) return;
-    debounceTimer = clearTimer(debounceTimer);
-    retryTimer = clearTimer(retryTimer);
-    const fullReconcile = pendingFullReconcile;
-    const gatewayIds = [...pendingGatewayIds].sort(compareFingerprintKeys);
-    if (!fullReconcile && gatewayIds.length === 0) return;
-    pendingFullReconcile = false;
-    pendingGatewayIds.clear();
-    inFlight = true;
-    try {
-      if (gatewayIds.length > 0) await reconcileGatewayChanges(deps, gatewayIds);
-      if (fullReconcile) await reconcileOnce(deps, new Set(gatewayIds));
-      recordReconcile("ok");
-    } catch (err) {
-      requeueReconcile(fullReconcile, gatewayIds);
-      recordReconcile("fail");
-      const message = err instanceof Error ? err.message : String(err);
-      const source = message.startsWith("(source=") ? "" : "(source=helm) ";
-      deps.log(
-        `[glm-controller] ⚠ reconcile tick failed: ${source}${message} — retry in ${retryMs}ms`,
-      );
-      scheduleRetryTick();
-    } finally {
-      inFlight = false;
-      if (!stopped && hasPendingReconcile() && !retryTimer) {
-        armDebouncedTick();
-      }
-    }
-  };
-
-  const reconcileFingerprints = new Map<string, string>();
-  const rootFingerprints = new Map<string, string>();
-  const vmDiskSamples = new Map<string, VmDiskSample>();
-
-  const unsubscribeRuntimes = deps.informer.subscribe("fleetRegistry", (delivery) => {
-    if (stopped) return;
-    recordVmDiskUsage(applyVmDiskDelivery(vmDiskSamples, delivery));
-    scheduleChangedGateways(
-      reconcileRelevantDeliveryGatewayIds(delivery, reconcileFingerprints),
-      delivery.kind === "reset",
-    );
+  return startReconcileLoop({
+    informer: deps.informer,
+    log: deps.log,
+    retryMs: deps.reconcileRetryMs ?? RECONCILE_RETRY_MS_DEFAULT,
+    safetyRefreshMs: deps.reconcileSafetyRefreshMs,
+    tickRequests: requestReconcileTickRef,
+    reconcileGateways: (gatewayIds) => reconcileGatewayChanges(deps, gatewayIds),
+    reconcileAll: (dependenciesSyncedGatewayIds) => reconcileOnce(deps, dependenciesSyncedGatewayIds),
   });
-
-  const unsubscribeRoots = deps.informer.subscribe("gateways", (delivery) => {
-    if (stopped) return;
-    const changedGatewayIds = reconcileRelevantRootDeliveryGatewayIds(delivery, rootFingerprints);
-    scheduleChangedGateways(changedGatewayIds, delivery.kind === "reset");
-    if (changedGatewayIds.length > 0) scheduleDebouncedTick();
-  });
-
-  if (deps.reconcileSafetyRefreshMs && deps.reconcileSafetyRefreshMs > 0) {
-    refreshTimer = setInterval(
-      () => scheduleDebouncedTick(),
-      deps.reconcileSafetyRefreshMs,
-    );
-  }
-
-  return () => {
-    stopped = true;
-    unsubscribeRuntimes();
-    unsubscribeRoots();
-    if (requestReconcileTickRef.fire === scheduleDebouncedTick) {
-      requestReconcileTickRef.fire = undefined;
-    }
-    if (requestReconcileTickRef.recheck === scheduleGatewayRecheck) {
-      requestReconcileTickRef.recheck = undefined;
-    }
-    for (const timer of recheckTimers.values()) clearTimeout(timer);
-    recheckTimers.clear();
-    if (debounceTimer) clearTimeout(debounceTimer);
-    if (retryTimer) clearTimeout(retryTimer);
-    if (refreshTimer) clearInterval(refreshTimer);
-    pendingFullReconcile = false;
-    pendingGatewayIds.clear();
-  };
-}
-
-function operationFromRecord(record: Stored<OperationRecord>): Operation {
-  const { revision: _revision, ...operation } = record;
-  return operation;
-}
-
-function releasesOperationQueueScope(
-  prior: Stored<OperationRecord> | undefined,
-  next: Stored<OperationRecord> | null,
-): prior is Stored<OperationRecord> {
-  return prior !== undefined && isSeriallyExclusiveKind(prior.kind) &&
-    (next === null || prior.status === "running" && next.status === "pending");
-}
-
-function addReleasedOperationWakeups(
-  wakeups: Map<string, Stored<OperationRecord>>,
-  active: ReadonlyMap<string, Stored<OperationRecord>>,
-  released: readonly OperationRef[],
-): void {
-  if (released.length === 0) return;
-  const now = Date.now();
-  for (const candidate of active.values()) {
-    if (candidate.status !== "pending" || (candidate.nextAttemptAt ?? now) > now) continue;
-    if (findSerialConflict({ ...candidate, rolloutLane: undefined }, released)) wakeups.set(candidate.id, candidate);
-  }
-}
-
-function isolatedGatewayWaitCleared(
-  prior: Stored<OperationRecord> | undefined,
-  next: Stored<OperationRecord>,
-): boolean {
-  return next.kind === MIGRATE_USER_KIND && next.output?.isolatedGatewayReadinessChecks !== undefined &&
-    next.waitingOn == null && next.nextAttemptAt == null &&
-    (prior === undefined || prior.waitingOn === WAITING_FOR_ISOLATED_GATEWAY);
-}
-
-function operationWatchWakeups(
-  event: WatchEvent<"operations">,
-  active: Map<string, Stored<OperationRecord>>,
-): Stored<OperationRecord>[] {
-  if (event.kind === "resync") {
-    active.clear();
-    return [];
-  }
-  if (event.kind === "snapshot") {
-    active.clear();
-    for (const record of event.records) active.set(record.id, record);
-    return event.records.filter(record => record.status === "pending");
-  }
-
-  const wakeups = new Map<string, Stored<OperationRecord>>();
-  const released: OperationRef[] = [];
-  for (const change of event.changes) {
-    const prior = active.get(change.key);
-    const next = change.record;
-    if (next) active.set(change.key, next);
-    else active.delete(change.key);
-    if (next?.status === "pending" &&
-      (change.type === "added" || prior?.status === "running" || isolatedGatewayWaitCleared(prior, next))) {
-      wakeups.set(next.id, next);
-    }
-    if (releasesOperationQueueScope(prior, next)) released.push({ ...prior, rolloutLane: undefined });
-  }
-  addReleasedOperationWakeups(wakeups, active, released);
-  return [...wakeups.values()];
 }
 
 export function startOperationWorker(deps: ControllerDeps, informer?: FleetInformer): () => void {
-  const active = new Map<string, Stored<OperationRecord>>();
-  const queued = new Map<string, Stored<OperationRecord>>();
-  const providerTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  let claiming = false;
-  let stopped = false;
-  const reportFailure = (err: unknown) =>
-    deps.log(`[glm-controller] ⚠ pending operation run failed: ${err instanceof Error ? err.message : String(err)}`);
-  const claimInOrder = async () => {
-    while (queued.size > 0 && !stopped) {
-      const records = [...queued.values()].sort(compareOperationQueueOrder);
-      queued.clear();
-      for (const record of records) {
-        if (stopped) return;
-        const claimed = await claimOperation(operationFromRecord(record), deps);
-        if (claimed) void runClaimedOperation(claimed, deps).catch(reportFailure);
-      }
-    }
-  };
-  const wake = () => {
-    if (claiming || stopped || queued.size === 0) return;
-    claiming = true;
-    void claimInOrder().catch(reportFailure).finally(() => {
-      claiming = false;
-      wake();
-    });
-  };
-  const queueRecord = (record: Stored<OperationRecord>) => {
-    const due = homeArchiveProviderDueAt(record);
-    if (due === undefined || due <= Date.now()) {
-      queued.set(record.id, record);
-      return;
-    }
-    const previous = providerTimers.get(record.id);
-    if (previous) clearTimeout(previous);
-    providerTimers.set(record.id, setTimeout(() => {
-      providerTimers.delete(record.id);
-      const current = active.get(record.id);
-      if (stopped || !current || homeArchiveProviderDueAt(current) !== due) return;
-      queued.set(current.id, current);
-      wake();
-    }, due - Date.now()));
-  };
-  const rearming = new Set<string>();
-  const onMountedSource = (record: Stored<OperationRecord>, runtime: FleetRegistryRecord) => {
-    const now = Date.now();
-    if (rearming.has(record.id) || !sharedSourceRemountedAfterFailure(record, runtime, now)) return;
-    rearming.add(record.id);
-    void rearmRemountedSharedSource(deps.store, record, now).then(ready => {
-      if (ready && !stopped) {
-        queueRecord(ready);
-        wake();
-      }
-    }).catch(reportFailure).finally(() => rearming.delete(record.id));
-  };
-  const stopMounts = informer?.subscribe("fleetRegistry", delivery => {
-    if (stopped) return;
-    const runtimes = delivery.kind === "reset" ? delivery.records : delivery.changes.flatMap(c => c.record ? [c.record] : []);
-    for (const runtime of runtimes) {
-      if (!runtime.gatewayId.startsWith("shared-")) continue;
-      for (const record of active.values()) onMountedSource(record, runtime);
-    }
+  return startOperationWorkerLoop({
+    store: deps.store,
+    informer,
+    log: deps.log,
+    claim: (operation) => claimOperation(operation, deps),
+    run: (operation) => runClaimedOperation(operation, deps),
   });
-  const subscription = deps.store.watch({ aggregate: "operations", filter: { statuses: ["pending", "running"] } }, {
-    onEvent: (event) => {
-      if (stopped) return;
-      for (const record of operationWatchWakeups(event, active)) {
-        queueRecord(record);
-        if (record.kind === MIGRATE_USER_KIND && record.nextAttemptAt && typeof record.input.fromGatewayId === "string" && record.input.fromGatewayId.startsWith("shared-")) {
-          const runtime = informer?.fleetRegistry()?.find(r => r.gatewayId === record.input.fromGatewayId);
-          if (runtime) onMountedSource(record, runtime);
-        }
-      }
-      wake();
-    },
-    onError: (err) => deps.log(`[glm-controller] ⚠ operations snapshot error: ${String(err)}`),
-  });
-  return () => {
-    stopped = true;
-    stopMounts?.();
-    active.clear();
-    queued.clear();
-    for (const timer of providerTimers.values()) clearTimeout(timer);
-    providerTimers.clear();
-    void subscription.close();
-  };
 }
-
-export const OPERATION_QUEUE_DRAIN_MS_DEFAULT = 5_000;
 
 // Restart re-drive candidates. The predicate below admits only migrations with
 // durable migration or recovery state; legacy rollout sub-operations remain rollout-owned.
@@ -2364,19 +1977,11 @@ export function startOperationQueueDrain(
   deps: ControllerDeps,
   intervalMs: number = OPERATION_QUEUE_DRAIN_MS_DEFAULT,
 ): () => void {
-  let stopped = false;
-  const timer = setInterval(() => {
-    if (stopped) return;
-    drainPendingOperationsOnce(deps).catch((err) => {
-      deps.log(
-        `[glm-controller] ⚠ operation queue drain failed: ${err instanceof Error ? err.message : String(err)}`,
-      );
-    });
-  }, intervalMs);
-  return () => {
-    stopped = true;
-    clearInterval(timer);
-  };
+  return startOperationQueueDrainLoop({
+    log: deps.log,
+    intervalMs,
+    drainOnce: () => drainPendingOperationsOnce(deps),
+  });
 }
 
 // Re-adopt an op the previous controller instance left `running` (orphaned by a
@@ -2751,7 +2356,7 @@ function stalledOperationObserverDeps(store: PlatformStateStore) {
   return { store, namespace: NAMESPACE, log, intervalMs: STALLED_OPERATION_OBSERVE_MS, now: () => Date.now() };
 }
 
-function startControllerBackgroundTasks({
+export function startControllerBackgroundTasks({
   addProductAdminRoutes,
   userAccounts,
   discoverDeletionProductContext,
