@@ -31,6 +31,7 @@ export async function seedBoardWelcomeIssue(input: {
   workspaceId: string;
   slug: string;
   name: string;
+  repositoryId: number;
 }): Promise<void> {
   const target: FileTarget = {
     slug: input.workspaceId,
@@ -38,6 +39,7 @@ export async function seedBoardWelcomeIssue(input: {
     provider: "gitea",
     org: workspaceGiteaOrg(input.workspaceId),
     repoName: projectRepoName(input.slug),
+    repository: { kind: "repository", id: input.repositoryId },
     gcsPrefix: `customers/${input.workspaceId}/projects/${input.slug}`,
     sudoUser: giteaUsername(input.workspaceId),
   };

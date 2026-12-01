@@ -1,5 +1,6 @@
 import { brokerRequestLimit } from "../middleware/broker-request-limit.js";
 import { Router, type Request, type Response } from "express";
+import { projectCheckoutRepository, type CheckoutRepository } from "@octogee/shared/types/project";
 import {
   verifyWorkspaceCommitProof,
   workspaceCommitProofTargetFromBody,
@@ -54,6 +55,15 @@ function targetsMatch(a: WorkspaceCommitProofTarget, b: WorkspaceCommitProofTarg
   return a.agentId === b.agentId && a.slug === b.slug && a.project === b.project;
 }
 
+async function commitRepository(
+  store: WorkspaceCommitProofStore,
+  target: WorkspaceCommitProofTarget,
+): Promise<CheckoutRepository | null> {
+  if (target.project === null) return { kind: "workspace" };
+  const project = await store.workspaces.projects.get(target.slug, target.project);
+  return project ? projectCheckoutRepository(project) : null;
+}
+
 export function createWorkspaceCommitProofBrokerRoutes(opts: { store: WorkspaceCommitProofStore }): Router {
   const router = Router();
 
@@ -76,7 +86,12 @@ export function createWorkspaceCommitProofBrokerRoutes(opts: { store: WorkspaceC
         res.status(403).json(FORBIDDEN);
         return;
       }
-      res.status(204).end();
+      const repository = await commitRepository(opts.store, target);
+      if (!repository) {
+        res.status(404).json({ error: "not_found" });
+        return;
+      }
+      res.set("cache-control", "no-store").json({ repository });
     } catch {
       res.status(503).json({ error: "proof_unavailable" });
     }

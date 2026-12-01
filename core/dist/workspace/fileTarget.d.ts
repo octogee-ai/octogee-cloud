@@ -1,11 +1,13 @@
 import type { Request, Response, NextFunction, RequestHandler } from "express";
 import { type BlobStore } from "./blob-store.js";
+import { type CheckoutRepository } from "@octogee/shared/types/project";
 export interface FileTarget {
     slug: string;
     projectSlug: string | null;
     provider: "gitea" | "github";
     org: string;
     repoName: string;
+    repository: CheckoutRepository;
     gcsPrefix: string;
     blobStore?: BlobStore;
     githubToken?: string;

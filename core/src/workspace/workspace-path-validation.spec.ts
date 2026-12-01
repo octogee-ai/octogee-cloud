@@ -92,6 +92,7 @@ describe('giteaSudoUser — fail loud if a gitea target has no impersonation ide
     provider: 'gitea',
     org: 'alice',
     repoName: 'workspace',
+    repository: { kind: "workspace" },
     gcsPrefix: 'customers/alice',
     sudoUser: 'ws-alice',
   };

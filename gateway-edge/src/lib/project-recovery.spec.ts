@@ -58,7 +58,7 @@ linuxTest("restores text and the matching immutable asset after losing the worki
     versions.push({sha,body,n});
   }
   expect(objects.size).toBe(2);
-  const target: FileTarget = {slug:"alice",projectSlug:"demo",provider:"gitea",org:"octogee-alice",repoName:"alice-demo",gcsPrefix:"customers/alice/projects/demo",sudoUser:"ws-alice"};
+  const target: FileTarget = {slug:"alice",projectSlug:"demo",provider:"gitea",org:"octogee-alice",repoName:"alice-demo",repository:{kind:"unrecorded-project"},gcsPrefix:"customers/alice/projects/demo",sudoUser:"ws-alice"};
   const uploaded = Buffer.from([0,7,8,9]);
   await commitLocalProjectAsset({target,dir,name:"asset.bin",contents:uploaded,upload:()=>store(target,"asset.bin",uploaded),mimeType:"application/custom",divert:deps.divert});
   expect(await readFile(path.join(dir,"asset.bin"))).toEqual(uploaded);
@@ -103,7 +103,7 @@ linuxTest("retains restoration and materialized receipts after a local asset upl
   await writeFile(transport,"#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n");await chmod(transport,0o755);
   git(dir,"remote","set-url","origin",`ssh://git@localhost${remote}`);vi.stubEnv("GIT_SSH",transport);
   await writeProjectRestoreReady(dir,"alice","demo");
-  const target:FileTarget={slug:"alice",projectSlug:"demo",provider:"gitea",org:"alice",repoName:"demo",gcsPrefix:"customers/alice/projects/demo",sudoUser:"ws-alice"};
+  const target:FileTarget={slug:"alice",projectSlug:"demo",provider:"gitea",org:"alice",repoName:"demo",repository:{kind:"unrecorded-project"},gcsPrefix:"customers/alice/projects/demo",sudoUser:"ws-alice"};
   const contents=Buffer.from([0,7,8,9]),sha256=createHash("sha256").update(contents).digest("hex");
   const stored={sha256,size:contents.length,gcsPath:`${target.gcsPrefix}/.objects/${sha256}`};
   const divert=async()=>({diverted:[],failures:[],failedPaths:[]});
@@ -130,7 +130,7 @@ linuxTest.each(["available", "unavailable", "replacement", "conflict", "deletion
   const transport=path.join(root,"test-ssh");
   await writeFile(transport,"#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n");await chmod(transport,0o755);
   git(dir,"remote","set-url","origin",`ssh://git@localhost${remote}`);vi.stubEnv("GIT_SSH",transport);
-  const target:FileTarget={slug:"alice",projectSlug:"demo",provider:"gitea",org:"alice",repoName:"demo",gcsPrefix:"customers/alice/projects/demo",sudoUser:"ws-alice"};
+  const target:FileTarget={slug:"alice",projectSlug:"demo",provider:"gitea",org:"alice",repoName:"demo",repository:{kind:"unrecorded-project"},gcsPrefix:"customers/alice/projects/demo",sudoUser:"ws-alice"};
   const sha256="bc8bd51d2be39b728495aed2f94ca02435c6de88f82be92c5f4452e4be6cf3bc";
   const asset={type:"blob" as const,gcsPath:`${target.gcsPrefix}/.objects/${sha256}`,sha256,size:117,mimeType:"image/png",uploadedAt:"2026-10-16T21:14:41.904Z"};
   await editRemoteProjectAsset(target,"qa-515b-982-asset.png",asset,{

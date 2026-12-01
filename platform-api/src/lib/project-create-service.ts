@@ -190,8 +190,8 @@ export async function createProjectForActor(
     await writeProjectProductFields(plan);
     await writeProjectOwnerMember(plan);
     const channel = await provisionProjectMattermost(plan, chat, artifacts);
-    await provisionProjectCodeRepo(plan, starterFiles.files, artifacts);
-    await markProjectActive(plan);
+    const repositoryId = await provisionProjectCodeRepo(plan, starterFiles.files, artifacts);
+    await markProjectActive(plan, repositoryId);
     await provisionProjectAgentByDefault(plan);
     logger.info(`[projects] Created project ${plan.workspaceId}/${plan.slug}`, {
       source: plan.source,
@@ -589,7 +589,7 @@ async function provisionProjectCodeRepo(
   plan: ProjectCreatePlan,
   starterFiles: ProjectStarterFile[] | null,
   artifacts: ProjectProvisioningArtifacts,
-): Promise<void> {
+): Promise<number> {
   const repoResult = await provisionProjectRepoResult({
     workspaceId: plan.workspaceId,
     slug: plan.slug,
@@ -602,7 +602,7 @@ async function provisionProjectCodeRepo(
     ...(starterFiles ? { starterFiles } : {}),
   });
   artifacts.repoCreated = repoResult.created;
-  if (!repoResult.error) return;
+  if (repoResult.error === null) return repoResult.repositoryId;
   throw new ProjectProvisioningError(
     repoResult.error,
     "Project provisioning failed - could not create code repo",
@@ -752,8 +752,9 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function markProjectActive(plan: ProjectCreatePlan): Promise<void> {
+async function markProjectActive(plan: ProjectCreatePlan, giteaRepoId: number): Promise<void> {
   await platformStateStore.workspaces.projects.patch(plan.workspaceId, plan.slug, {
+    giteaRepoId,
     provisioningState: "active",
     provisioningError: null,
     visibility: plan.targetVisibility,

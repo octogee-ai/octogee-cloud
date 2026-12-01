@@ -11,6 +11,7 @@ const PROJECT_PLATFORM_FIELDS = [
   "ownerUid",
   "ownerActive",
   "giteaRepoName",
+  "giteaRepoId",
   "provisioningState",
   "provisioningError",
   "provisioningCleanup",

@@ -80,7 +80,7 @@ async function expectScratchLeftOut(kind: CheckoutKind, retainLocalFiles: boolea
   const storeWorkspaceBlob = vi.fn(async () => { throw new Error("scratch must not be stored"); });
   const deps = { gitStatus, storeWorkspaceBlob } as unknown as DivertBinariesDeps;
 
-  const saved = await commitAndPushWorkspace(repo, {
+  const saved = await commitAndPushWorkspace(repo, { repository: target.projectSlug ? { kind: "unrecorded-project" } : { kind: "workspace" },
     message: "autosave", author: { name: "Octogee", email: "autosave@example.com" },
     beforeCommit: async () => {
       const result = await divertWorktreeBinaries(repo, target, deps, { retainLocalFiles });
@@ -115,7 +115,7 @@ describe("OpenClaw workspace scratch", () => {
     git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "scratch"]);
     await fs.writeFile(scratch, "new\n");
 
-    const saved = await commitAndPushWorkspace(repo, {
+    const saved = await commitAndPushWorkspace(repo, { repository: { kind: "unrecorded-project" },
       message: "autosave", author: { name: "Octogee", email: "autosave@example.com" },
     });
 

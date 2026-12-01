@@ -41,7 +41,7 @@ vi.mock("../lib/git-host.js", () => {
 });
 
 const projectProvisioning = vi.hoisted(() => ({
-  ensureProjectGiteaRepo: vi.fn(async () => ({ created: true })),
+  ensureProjectGiteaRepo: vi.fn(async () => ({ created: true, repositoryId: 42 })),
   deleteProjectGiteaRepo: vi.fn(async () => {}),
 }));
 
@@ -196,7 +196,7 @@ describe("internal gitea-admin route", () => {
     vi.spyOn(platformStateStore.users.records, "listByGateway");
     vi.spyOn(platformStateStore.users.records, "findBySlug");
     vi.spyOn(platformStateStore.journal.operations, "listForUid");
-    projectProvisioning.ensureProjectGiteaRepo.mockReset().mockResolvedValue({ created: true });
+    projectProvisioning.ensureProjectGiteaRepo.mockReset().mockResolvedValue({ created: true, repositoryId: 42 });
     projectProvisioning.deleteProjectGiteaRepo.mockReset().mockResolvedValue(undefined);
   });
 
@@ -517,7 +517,7 @@ describe("internal gitea-admin route", () => {
     const res = await authed(request(app()).post("/internal/gitea/provision-project-repo")).send(input);
 
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ created: true });
+    expect(res.body).toEqual({ created: true, repositoryId: 42 });
     expect(projectProvisioning.ensureProjectGiteaRepo).toHaveBeenCalledWith({ ...input, githubBacked: false });
   });
 

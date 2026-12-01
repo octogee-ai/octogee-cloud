@@ -56,3 +56,13 @@ test("rejects stale or foreign recovery projection and mismatched retained crede
   expect(() => signHeldNativeOfflineDesiredProjection({ scope, snapshot: { ...snapshot, runtimeMutationFenced: false }, fleetPrivateKey: keys.privateKey }))
     .toThrow("unfenced or foreign owner");
 });
+
+test("keeps the repository ID a Gitea project checkout is bound to", async () => {
+  const gitea = { ...snapshot, projects: [{ projectSlug: "work", giteaRepoName: "work", giteaRepoId: 42, provisioningState: "active" }] };
+  const signed = signHeldNativeOfflineDesiredProjection({ scope, snapshot: gitea, fleetPrivateKey: keys.privateKey });
+  const readRestoredCredential = vi.fn(async (account: string) => account === "fixture-coach" ? coachToken : projectToken);
+  const restored = await readHeldNativeOfflineDesiredProjection({
+    ...signed, scope, expectedSha256: signed.sha256, fleetPublicKey: keys.publicKey, readRestoredCredential,
+  });
+  expect(restored.projects).toEqual([{ projectSlug: "work", giteaRepoName: "work", giteaRepoId: 42, provisioningState: "active" }]);
+});

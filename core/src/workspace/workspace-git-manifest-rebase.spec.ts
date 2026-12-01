@@ -15,7 +15,7 @@ vi.mock("node:child_process", async (importOriginal) => {
       })) as typeof actual.spawn,
   };
 });
-import { commitAndPushWorkspace } from "./workspace-git.js";
+import { commitAndPushWorkspace, gitPreparePush } from "./workspace-git.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("/usr/bin/git", args, {
@@ -90,10 +90,59 @@ async function fixture(local: unknown, extraConflict = false, localContext = tru
 }
 
 async function save(repo: string) {
-  return commitAndPushWorkspace(repo, {
+  return commitAndPushWorkspace(repo, { repository: { kind: "unrecorded-project" },
     message: "autosave", author: { name: "Octogee", email: "autosave@example.com" },
   });
 }
+
+it.each(["main", "draft"])("refuses to prepare the project branch %s against an unrelated Git history", async (branch) => {
+  const { repo, localHead } = await fixture(localManifest);
+  const replacement = path.join(root, "replacement.git");
+  const seed = path.join(root, "replacement-seed");
+  await fs.mkdir(seed);
+  git(root, ["init", "--bare", "--initial-branch=main", replacement]);
+  git(seed, ["init", "--initial-branch=main"]);
+  git(seed, ["config", "user.name", "Test"]);
+  git(seed, ["config", "user.email", "test@example.com"]);
+  await fs.writeFile(path.join(seed, "new-project.txt"), "new project\n");
+  git(seed, ["add", "."]);
+  git(seed, ["commit", "-m", "new project"]);
+  git(seed, ["push", replacement, "main"]);
+  const newHead = git(replacement, ["rev-parse", "main"]);
+  await fs.writeFile(transport.ssh, `#!/bin/sh\nexec /usr/bin/git-upload-pack '${replacement}'\n`);
+
+  if (branch === "draft") git(repo, ["switch", "-c", branch]);
+  const decision = await gitPreparePush(repo, { repository: { kind: "unrecorded-project" }, author: { name: "Test", email: "test@example.com" } });
+  expect(decision).toEqual({
+    ok: false, error: { code: "INTERNAL", message: "project checkout and remote branch have no shared Git history" },
+  });
+  expect(git(repo, ["rev-parse", "HEAD"])).toBe(localHead);
+  expect(git(replacement, ["rev-parse", "main"])).toBe(newHead);
+});
+
+it("allows a new project branch when its history still belongs to the remote project", async () => {
+  const { repo, remote, localHead, remoteHead } = await fixture(localManifest);
+  git(repo, ["switch", "-c", "draft"]);
+
+  expect(await gitPreparePush(repo, { repository: { kind: "unrecorded-project" }, author: { name: "Test", email: "test@example.com" } })).toEqual({
+    ok: true, target: { branch: "draft", setUpstream: false },
+  });
+  expect(git(repo, ["rev-parse", "HEAD"])).toBe(localHead);
+  expect(git(remote, ["rev-parse", "main"])).toBe(remoteHead);
+});
+
+it("allows a new project branch when the remote repository has no history yet", async () => {
+  const { repo, localHead } = await fixture(localManifest);
+  const empty = path.join(root, "empty.git");
+  git(root, ["init", "--bare", "--initial-branch=main", empty]);
+  await fs.writeFile(transport.ssh, `#!/bin/sh\nexec /usr/bin/git-upload-pack '${empty}'\n`);
+  git(repo, ["switch", "-c", "draft"]);
+
+  expect(await gitPreparePush(repo, { repository: { kind: "unrecorded-project" }, author: { name: "Test", email: "test@example.com" } })).toEqual({
+    ok: true, target: { branch: "draft", setUpstream: false },
+  });
+  expect(git(repo, ["rev-parse", "HEAD"])).toBe(localHead);
+});
 
 describe("immutable asset upload timestamp rebase", () => {
   it("keeps the published timestamp and both sides' nonconflicting context", async () => {

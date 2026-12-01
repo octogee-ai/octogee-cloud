@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { persistUserProjects } from "./project-persistence.js";
 import { writeProjectRestoreReady } from "@octogee/core/project-asset-state";
 import type { FleetBrokerProjectRestore } from "@octogee/shared/types/fleet-broker";
+import { logger } from "@octogee/core/http/logging";
 
 let root: string;
 function deps() {
@@ -217,5 +218,49 @@ describe.skipIf(process.platform !== "linux")("User project persistence", () => 
     await rename(path.join(root, "builder/projects/demo"), path.join(root, "retained-demo"));
     await symlink(path.join(root, "retained-demo"), path.join(root, "builder/projects/demo"));
     await expect(persistUserProjects({ root, slug: "builder" }, deps())).rejects.toThrow(/directory/);
+  });
+});
+
+describe.skipIf(process.platform !== "linux")("User project persistence repository binding", () => {
+  beforeEach(async () => {
+    root = await mkdtemp(path.join(tmpdir(), "projects-binding-"));
+    await mkdir(path.join(root, "builder", "projects", "demo"), { recursive: true });
+    await writeProjectRestoreReady(path.join(root, "builder/projects/demo"), "builder", "demo");
+  });
+  afterEach(async () => { await rm(root, { recursive: true, force: true }); });
+
+  function boundDeps(giteaRepoId: number) {
+    const d = deps();
+    d.readUser.mockImplementation(async (slug: string) => ({ uid: `uid-${slug}`, slug, gatewayId: "builder-one", status: "complete" as const,
+      checkpointEpoch: 1, projects: [{ projectSlug: "demo", giteaRepoName: "demo", giteaRepoId, provisioningState: "active" }] }));
+    return d;
+  }
+
+  it("saves a project checkout against the project's repository ID", async () => {
+    const d = boundDeps(42);
+    await expect(persistUserProjects({ root, slug: "builder" }, d)).resolves.toEqual({ projects: 1 });
+    expect(d.commit.mock.calls[0][1]).toMatchObject({ repository: { kind: "repository", id: 42 } });
+  });
+
+  it("reports and refuses a checkout that belongs to another repository", async () => {
+    const d = boundDeps(42);
+    const reported = vi.spyOn(logger, "error").mockImplementation(() => undefined);
+    d.commit.mockResolvedValue({ ok: false, error: { code: "REPOSITORY_MISMATCH", cwd: "demo", expected: 42, recorded: 41 } });
+    await expect(persistUserProjects({ root, slug: "builder" }, d)).rejects.toThrow("project demo: REPOSITORY_MISMATCH");
+    expect(reported).toHaveBeenCalledWith("Project checkout belongs to another repository; it was not saved", {
+      code: "REPOSITORY_MISMATCH", slug: "builder", project: "demo", expectedRepositoryId: 42, recordedRepositoryId: 41,
+    });
+    reported.mockRestore();
+  });
+
+  it("stops when the project's repository is replaced during the save", async () => {
+    const d = boundDeps(42);
+    const replaced = boundDeps(43);
+    d.commit.mockImplementation(async (_dir, options) => {
+      d.readUser.mockImplementation(replaced.readUser);
+      await options.assertCurrent();
+      return { ok: true, result: { pushed: true } };
+    });
+    await expect(persistUserProjects({ root, slug: "builder" }, d)).rejects.toThrow("Project persistence authority changed");
   });
 });

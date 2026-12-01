@@ -13,7 +13,6 @@ const h = vi.hoisted(() => ({
   mmContext: null as Record<string, unknown> | null,
   mmApi: vi.fn(),
   provisionProjectRepoResult: vi.fn(),
-  provisionProjectRepo: vi.fn(),
   deleteProjectRepo: vi.fn(),
   logger: { error: vi.fn(), info: vi.fn(), warn: vi.fn() },
 }));
@@ -45,7 +44,6 @@ vi.mock("../lib/mattermost-context.js", () => ({
 }));
 vi.mock("../routes/projects/provisioning.js", () => ({
   provisionProjectRepoResult: (...args: unknown[]) => h.provisionProjectRepoResult(...args),
-  provisionProjectRepo: (...args: unknown[]) => h.provisionProjectRepo(...args),
   deleteProjectRepo: (...args: unknown[]) => h.deleteProjectRepo(...args),
 }));
 vi.mock("../lib/project-agent-service.js", () => ({
@@ -125,8 +123,7 @@ beforeEach(() => {
       h.presentationDocs.set(key, { ...h.presentationDocs.get(key), pendingDeletion: pending });
     },
   });
-  h.provisionProjectRepoResult.mockResolvedValue({ created: true, error: null });
-  h.provisionProjectRepo.mockResolvedValue(null);
+  h.provisionProjectRepoResult.mockResolvedValue({ created: true, repositoryId: 42, error: null });
   h.deleteProjectRepo.mockResolvedValue(undefined);
   h.mmApi.mockImplementation(async (path: string, method?: string) => {
     if (method === "POST" && path === "/channels") return { id: "channel-1" };
@@ -306,8 +303,9 @@ describe("a create that fails after the project is reserved", () => {
 
     expect(retried.status).toBe(200);
     expect(h.mmApi).toHaveBeenCalledWith("/channels", "POST", expect.objectContaining({ name: "mira-proj-orbit-general" }));
-    expect(h.provisionProjectRepo).toHaveBeenCalledWith(expect.objectContaining({ slug: "orbit" }));
-    expect(h.docs.get(PROJECT)).toMatchObject({ provisioningState: "active" });
+    expect(h.provisionProjectRepoResult).toHaveBeenCalledTimes(2);
+    expect(h.provisionProjectRepoResult).toHaveBeenLastCalledWith(expect.objectContaining({ slug: "orbit" }));
+    expect(h.docs.get(PROJECT)).toMatchObject({ provisioningState: "active", giteaRepoId: 42 });
   });
 });
 
@@ -326,6 +324,6 @@ describe("retrying a project that is being deleted", () => {
     expect(retried.status).toBe(409);
     expect(retried.body).toMatchObject({ code: "project_pending_deletion" });
     expect(h.docs.get(PROJECT)).toMatchObject({ provisioningState: "failed" });
-    expect(h.provisionProjectRepo).not.toHaveBeenCalled();
+    expect(h.provisionProjectRepoResult).toHaveBeenCalledOnce();
   });
 });

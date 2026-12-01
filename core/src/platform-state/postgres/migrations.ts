@@ -1588,6 +1588,11 @@ INSERT INTO project_membership_teams (team_id, chat_user_id, manage_team)
 CREATE INDEX project_membership_grants_team_idx ON project_membership_grants (team_id, chat_user_id);
 `;
 
+const PROJECT_GIT_REPOSITORY_ID = `
+ALTER TABLE workspace_projects
+  ADD COLUMN git_repo_id bigint CHECK (git_repo_id > 0);
+`;
+
 const DELETION_VERIFICATION_OWNER = `
 ALTER TABLE user_deletion_jobs ADD COLUMN verification_owner_digest text;
 CREATE INDEX chat_artifact_jobs_owner_idx ON chat_artifact_jobs (owner_uid, artifact_id);
@@ -1665,4 +1670,5 @@ export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 31, name: "project-display-fields", sql: PROJECT_DISPLAY_FIELDS },
   { version: 32, name: "project-membership-teams", sql: PROJECT_MEMBERSHIP_TEAMS },
   { version: 33, name: "deletion-verification-owner", sql: DELETION_VERIFICATION_OWNER },
+  { version: 34, name: "project-git-repository-id", sql: PROJECT_GIT_REPOSITORY_ID },
 ];

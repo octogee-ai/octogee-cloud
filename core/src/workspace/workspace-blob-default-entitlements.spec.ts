@@ -30,6 +30,7 @@ const workspace: FileTarget = {
   provider: "gitea",
   org: "octogee-alice",
   repoName: "alice-workspace",
+  repository: { kind: "workspace" },
   gcsPrefix: "customers/alice/workspace",
   sudoUser: "ws-alice",
 };

@@ -143,6 +143,9 @@ async function stageWorkspaceCommit(customerDir, excludePaths) {
     return { ok: true, empty: !statusRes.stdout };
 }
 export async function gitCommit(customerDir, options) {
+    const bound = requireCheckoutRepository(customerDir, options.repository);
+    if (!bound.ok)
+        return bound;
     const message = options.message.trim();
     if (!message || message.length > 5_000) {
         return { ok: false, error: { code: "INTERNAL", message: "commit message empty or too long" } };
@@ -184,7 +187,7 @@ const COMMIT_AND_PUSH_DEPS = {
     gitHeadCommit,
     acquireMutationLease: acquireWorkspaceMutationLeaseSync,
 };
-export async function syncCleanWorkspaceToRemote(customerDir) {
+export async function syncCleanWorkspaceToRemote(customerDir, options) {
     const lease = acquireWorkspaceMutationLeaseSync({
         workspaceDir: customerDir,
         gitDir: workspaceMutationLeaseGitDir(customerDir),
@@ -192,6 +195,9 @@ export async function syncCleanWorkspaceToRemote(customerDir) {
     if (!lease)
         return { ok: false, error: { code: "WORKSPACE_BUSY", cwd: customerDir } };
     try {
+        const bound = requireCheckoutRepository(customerDir, options.repository);
+        if (!bound.ok)
+            return bound;
         const statusResult = await gitStatus(customerDir);
         if (!statusResult.ok)
             return statusResult;
@@ -261,14 +267,10 @@ export async function commitAndPushWorkspace(customerDir, options, deps = COMMIT
     if (!lease)
         return { ok: false, error: { code: "WORKSPACE_BUSY", cwd: customerDir } };
     try {
-        let commitOptions = options;
-        if (options.beforeCommit) {
-            const prepared = await options.beforeCommit();
-            if (!prepared.ok)
-                return prepared;
-            if (prepared.excludePaths?.length)
-                commitOptions = { ...options, excludePaths: prepared.excludePaths };
-        }
+        const prepared = await prepareWorkspaceCommit(customerDir, options);
+        if (!prepared.ok)
+            return prepared;
+        const commitOptions = prepared.commitOptions;
         await options.assertCurrent?.();
         const checkpoint = checkpointBranch(customerDir);
         const commitRes = await deps.gitCommit(customerDir, commitOptions);
@@ -283,7 +285,7 @@ export async function commitAndPushWorkspace(customerDir, options, deps = COMMIT
         }
         const prepareRes = checkpoint
             ? await prepareCheckpointPush(customerDir, checkpoint)
-            : await deps.gitPreparePush(customerDir, { author: options.author });
+            : await deps.gitPreparePush(customerDir, { author: options.author, repository: options.repository });
         if (!prepareRes.ok) {
             return {
                 ok: true,
@@ -299,7 +301,7 @@ export async function commitAndPushWorkspace(customerDir, options, deps = COMMIT
         const head = await deps.gitHeadCommit(customerDir);
         if (!head.ok)
             return head;
-        const pushRes = await deps.gitPush(customerDir, { ...prepareRes.target, commit: head.commit });
+        const pushRes = await deps.gitPush(customerDir, { ...prepareRes.target, commit: head.commit, repository: options.repository });
         if (!pushRes.ok) {
             return {
                 ok: true,
@@ -319,6 +321,17 @@ export async function commitAndPushWorkspace(customerDir, options, deps = COMMIT
     finally {
         lease.release();
     }
+}
+async function prepareWorkspaceCommit(customerDir, options) {
+    const bound = requireCheckoutRepository(customerDir, options.repository);
+    if (!bound.ok)
+        return bound;
+    if (!options.beforeCommit)
+        return { ok: true, commitOptions: options };
+    const prepared = await options.beforeCommit();
+    if (!prepared.ok)
+        return prepared;
+    return { ok: true, commitOptions: prepared.excludePaths?.length ? { ...options, excludePaths: prepared.excludePaths } : options };
 }
 function describeGitError(err) {
     switch (err.code) {
@@ -373,7 +386,10 @@ async function assertCheckpointBranch(cwd, branch) {
         ? { ok: true }
         : { ok: false, error: { code: "INTERNAL", message: `Project checkpoint requires branch ${branch}` } };
 }
-export async function gitPush(customerDir, options = {}) {
+export async function gitPush(customerDir, options) {
+    const bound = requireCheckoutRepository(customerDir, options.repository);
+    if (!bound.ok)
+        return bound;
     if (isTrustedGithubUserCheckout(customerDir)) {
         return { ok: false, error: { code: "INTERNAL", message: GITHUB_PUBLISH_REQUIRED } };
     }
@@ -387,7 +403,8 @@ export async function gitPush(customerDir, options = {}) {
             return checked;
         return pushWorkspaceBranch(customerDir, { branch: checkpoint, ...(options.commit ? { commit: options.commit } : {}) });
     }
-    return pushWorkspaceBranch(customerDir, options);
+    const { branch, setUpstream, commit } = options;
+    return pushWorkspaceBranch(customerDir, { branch, setUpstream, commit });
 }
 async function pushWorkspaceBranch(customerDir, options) {
     const { branch, commit, setUpstream } = options;
@@ -453,6 +470,9 @@ async function prepareCheckpointPush(cwd, branch) {
     return { ok: true, target: { branch, setUpstream: false } };
 }
 export async function gitPreparePush(customerDir, options) {
+    const bound = requireCheckoutRepository(customerDir, options.repository);
+    if (!bound.ok)
+        return bound;
     const branchResult = await runGit(customerDir, ["branch", "--show-current"]);
     if (!branchResult.ok)
         return branchResult;
@@ -538,6 +558,11 @@ async function prepareUntrackedBranchPush(customerDir, options) {
     else if (!remoteBranchIsMissing(remoteBranchResult)) {
         return remoteBranchResult;
     }
+    if (!remoteBranchResult.ok && userGitIdentity(customerDir)?.projectSlug) {
+        const related = await requireSharedRemoteHeadHistory(customerDir);
+        if (!related.ok)
+            return related;
+    }
     return {
         ok: true,
         target: { branch: options.branch, setUpstream: false },
@@ -549,6 +574,28 @@ function remoteBranchIsMissing(result) {
 function gitConfigIsMissing(result) {
     return !result.ok && result.error.code === "GIT_FAILED" && result.error.status === 1;
 }
+async function requireSharedRemoteHeadHistory(cwd) {
+    const advertised = await runGit(cwd, ["ls-remote", "--exit-code", END_OF_OPTIONS, "origin", "HEAD"], {
+        timeoutMs: GIT_PUSH_TIMEOUT_MS,
+    });
+    if (!advertised.ok)
+        return remoteBranchIsMissing(advertised) ? { ok: true } : advertised;
+    const fetched = await runGit(cwd, ["fetch", "--no-tags", END_OF_OPTIONS, "origin", "HEAD"], {
+        timeoutMs: GIT_PUSH_TIMEOUT_MS,
+    });
+    if (!fetched.ok)
+        return fetched;
+    return requireSharedProjectHistory(cwd, "FETCH_HEAD");
+}
+async function requireSharedProjectHistory(cwd, remote) {
+    const ancestor = await runGit(cwd, ["merge-base", "HEAD", remote]);
+    if (ancestor.ok)
+        return { ok: true };
+    if (ancestor.error.code === "GIT_FAILED" && ancestor.error.status === 1) {
+        return { ok: false, error: { code: "INTERNAL", message: "project checkout and remote branch have no shared Git history" } };
+    }
+    return ancestor;
+}
 async function gitRebaseOntoRemoteBranch(customerDir, options) {
     const fetchResult = await runGit(customerDir, [
         "fetch",
@@ -559,6 +606,11 @@ async function gitRebaseOntoRemoteBranch(customerDir, options) {
     ], { timeoutMs: GIT_PUSH_TIMEOUT_MS });
     if (!fetchResult.ok)
         return fetchResult;
+    if (userGitIdentity(customerDir)?.projectSlug) {
+        const related = await requireSharedProjectHistory(customerDir, `origin/${options.branch}`);
+        if (!related.ok)
+            return related;
+    }
     const rebaseResult = await runGit(customerDir, [
         "-c", `user.name=${options.author.name}`,
         "-c", `user.email=${options.author.email}`,
@@ -691,6 +743,7 @@ function userGitIdentity(cwd) {
             usersRoot,
             slug,
             repoName: "workspace",
+            projectSlug: null,
             metadataDir: path.join(metadataRoot, slug, "workspace.git"),
         };
     }
@@ -700,6 +753,7 @@ function userGitIdentity(cwd) {
             usersRoot,
             slug,
             repoName: projectSlug,
+            projectSlug,
             metadataDir: path.join(metadataRoot, slug, "projects", `${projectSlug}.git`),
         };
     }
@@ -808,14 +862,42 @@ export function isTrustedGiteaUserCheckout(cwd, repoName) {
     if (!identity || !isSafeSlug(repoName))
         return false;
     try {
-        return readGitMetadataText(`${identity.metadataDir}.octogee-trusted-v3`, 1024) ===
-            `octogee-customer-git-v3\ngitea:${repoName}\n`;
+        return giteaReceiptSource(readGitMetadataText(`${identity.metadataDir}.octogee-trusted-v3`, 1024))?.repoName === repoName;
     }
     catch (error) {
         if (error.code === "ENOENT")
             return false;
         throw error;
     }
+}
+const GITEA_RECEIPT = /^octogee-customer-git-v3\ngitea:([^@\n]+)(?:@([1-9]\d{0,15}))?\n$/u;
+function giteaReceiptSource(receipt) {
+    const match = GITEA_RECEIPT.exec(receipt ?? "");
+    if (!match)
+        return null;
+    const repositoryId = match[2] === undefined ? null : Number(match[2]);
+    if (repositoryId !== null && !Number.isSafeInteger(repositoryId))
+        return null;
+    return { repoName: match[1], repositoryId };
+}
+function requireCheckoutRepository(cwd, repository) {
+    const identity = userGitIdentity(cwd);
+    if (repository.kind === "workspace") {
+        if (identity?.projectSlug) {
+            return { ok: false, error: { code: "INTERNAL", message: "a project checkout cannot be written as the workspace repository" } };
+        }
+        return { ok: true };
+    }
+    const receipt = identity ? readGitMetadataText(`${identity.metadataDir}.octogee-trusted-v3`, 1024) : null;
+    const source = giteaReceiptSource(receipt);
+    const expected = repository.kind === "repository" ? repository.id : null;
+    if (repository.kind === "repository" && !source) {
+        return { ok: false, error: { code: "INTERNAL", message: "repository binding requires a canonical Gitea checkout" } };
+    }
+    const recorded = source?.repositoryId ?? null;
+    if (recorded === expected)
+        return { ok: true };
+    return { ok: false, error: { code: "REPOSITORY_MISMATCH", cwd, expected, recorded } };
 }
 // eslint-disable-next-line complexity -- validates both canonical receipt grammars and their exact remote projections
 function expectedUserRemoteUrl(cwd, receiptContents) {
@@ -828,8 +910,8 @@ function expectedUserRemoteUrl(cwd, receiptContents) {
     }
     const source = lines[1] ?? "";
     if (source.startsWith("gitea:")) {
-        const repoName = source.slice("gitea:".length);
-        if (!isSafeSlug(repoName))
+        const repoName = giteaReceiptSource(receiptContents)?.repoName;
+        if (!repoName || !isSafeSlug(repoName))
             return null;
         const host = process.env.GIT_SSH_HOST?.trim() || "gitea";
         return `git@${host}:${identity.slug}/${repoName}.git`;
@@ -852,7 +934,7 @@ function checkpointBranch(cwd, contents) {
     if (!identity)
         return null;
     const receipt = contents ?? readGitMetadataText(`${identity.metadataDir}.octogee-trusted-v3`, 1024);
-    const repo = /^octogee-customer-git-v3\ngitea:([^\n]+)\n$/u.exec(receipt ?? "")?.[1];
+    const repo = giteaReceiptSource(receipt)?.repoName;
     return repo ? githubCheckpointBranch(repo) : null;
 }
 const MALFORMED_REPOSITORY = "<malformed>";

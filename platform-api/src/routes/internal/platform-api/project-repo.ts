@@ -11,7 +11,7 @@ import { projectRepoName, workspaceGiteaOrg } from "@octogee/core/gitea-naming";
 import type { FileTarget } from "@octogee/core/workspace/fileTarget";
 import { isValidProjectId, isValidUsername } from "@octogee/shared/types/identity";
 import { validateFilePath } from "@octogee/shared/types/path-validation";
-import { githubCheckpointRepo, projectRepoSourceFromDoc } from "@octogee/shared/types/project";
+import { giteaProjectCheckoutRepository, githubCheckpointRepo, projectRepoSourceFromDoc } from "@octogee/shared/types/project";
 import {
   addComment as defaultAddComment,
   createIssue as defaultCreateIssue,
@@ -158,6 +158,7 @@ async function resolveProjectIssueTarget(
         provider: "github",
         org: repoSource.owner,
         repoName: repoSource.repo,
+        repository: { kind: "github-checkout" },
         gcsPrefix: `workspaces/${workspaceSlug}/projects/${projectSlug}`,
         githubToken: token.accessToken,
       },
@@ -175,6 +176,7 @@ async function resolveProjectIssueTarget(
       provider: "gitea",
       org: workspaceGiteaOrg(workspaceSlug),
       repoName: project.giteaRepoName ?? projectRepoName(projectSlug),
+      repository: giteaProjectCheckoutRepository(project.giteaRepoId),
       gcsPrefix: `workspaces/${workspaceSlug}/projects/${projectSlug}`,
       sudoUser,
     },

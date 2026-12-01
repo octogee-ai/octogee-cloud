@@ -197,6 +197,16 @@ describe("snapshotConfigFingerprint", () => {
     expect(snapshotConfigFingerprint(off)).not.toBe(snapshotConfigFingerprint(on));
   });
 
+  it("changes when a project's repository is replaced under the same slug", () => {
+    const previous = snap({
+      projects: [{ projectSlug: "camp", giteaRepoName: "alice-camp", giteaRepoId: 11, provisioningState: "active" }],
+    });
+    const replacement = snap({
+      projects: [{ projectSlug: "camp", giteaRepoName: "alice-camp", giteaRepoId: 12, provisioningState: "active" }],
+    });
+    expect(snapshotConfigFingerprint(replacement)).not.toBe(snapshotConfigFingerprint(previous));
+  });
+
   it("treats an absent checkoutEnabled as on — existing project docs carry no flag and must not re-converge", () => {
     const absent = snap({
       projects: [{ projectSlug: "camp", giteaRepoName: "alice-camp", provisioningState: "active" }],

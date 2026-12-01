@@ -59,6 +59,7 @@ const PROJECTS_TABLE = {
         column("ownerActive", "boolean", nullable),
         column("gitHost", "text", { column: "git_host" }),
         column("giteaRepoName", "text", { ...nullable, column: "git_repo" }),
+        column("giteaRepoId", "bigint", { column: "git_repo_id" }),
         column("provisioningState", "text", nullable),
         column("provisioningError", "text", nullable),
         column("provisioningCleanup", "jsonb", nullable),

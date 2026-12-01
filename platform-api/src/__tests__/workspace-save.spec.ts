@@ -74,6 +74,7 @@ describe("workspace save helpers", () => {
           provider: "gitea",
           org: "alice",
           repoName: "lantern",
+          repository: { kind: "repository", id: 42 },
           gcsPrefix: "customers/alice/projects/lantern",
         },
         {
@@ -87,6 +88,7 @@ describe("workspace save helpers", () => {
     expect(resolveProjectDir).toHaveBeenCalledWith("/customers", "alice", "lantern");
     expect(syncCleanWorkspaceToRemote).toHaveBeenCalledWith(
       "/customers/alice/projects/lantern",
+      { repository: { kind: "repository", id: 42 } },
     );
   });
 });

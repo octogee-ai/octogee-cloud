@@ -49,7 +49,7 @@ beforeEach(() => {
   h.docs.clear();
   vi.clearAllMocks();
   installProjectCreateAdmission(ADMIT_EVERY_PROJECT_CREATE);
-  h.provisionProjectRepoResult.mockResolvedValue({ created: true, error: null });
+  h.provisionProjectRepoResult.mockResolvedValue({ created: true, repositoryId: 42, error: null });
   h.mmApi.mockImplementation(async (path: string, method?: string) => {
     if (method === "POST" && path === "/channels") return { id: "channel-1" };
     if (method === undefined && path === "/channels/channel-1") {
@@ -63,7 +63,7 @@ it("creates the project when no admission is installed", async () => {
   const result = await create();
 
   expect(result.status).toBe(200);
-  expect(h.docs.get(PROJECT)).toMatchObject({ provisioningState: "active" });
+  expect(h.docs.get(PROJECT)).toMatchObject({ provisioningState: "active", giteaRepoId: 42 });
 });
 
 it("passes the authenticated user, workspace, slug and source to the admission", async () => {

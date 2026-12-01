@@ -9,7 +9,7 @@ import { projectGeneralChannelName } from "@octogee/shared/types/identity";
 import { defaultProjectRecipe, isProjectRecipeId, type ProjectRecipeId } from "@octogee/shared/types/project";
 import { getWorkspaceMmContext } from "../../lib/mattermost-context.js";
 import { withProject, type ProjectCtx } from "../../lib/withProject.js";
-import { provisionProjectRepo } from "./provisioning.js";
+import { provisionProjectRepoResult } from "./provisioning.js";
 import { projectRepoName } from "@octogee/core/gitea-naming";
 import { provisionProjectAgent } from "../../lib/project-agent-service.js";
 import {
@@ -264,7 +264,7 @@ async function retryStarterFiles(
   });
 }
 
-async function reconcileRetryRepoOrFail(ctx: ProjectCtx, res: Response, visibility: string): Promise<boolean> {
+async function reconcileRetryRepoOrFail(ctx: ProjectCtx, res: Response, visibility: string): Promise<number | null> {
   const projectType = typeof ctx.project.projectType === "string" ? ctx.project.projectType : null;
   const recipe = isProjectRecipeId(ctx.project.recipe) ? ctx.project.recipe : defaultProjectRecipe(projectType);
   const starterFiles = await retryStarterFiles(ctx, projectType, recipe);
@@ -272,9 +272,9 @@ async function reconcileRetryRepoOrFail(ctx: ProjectCtx, res: Response, visibili
     await markRetryFailed(ctx, starterFiles.error);
     logger.error(`[projects] Retry starter files failed for ${ctx.wid}/${ctx.pid}: ${starterFiles.error}`);
     res.status(502).json({ error: "Retry failed — could not prepare starter files" });
-    return false;
+    return null;
   }
-  const repoErr = await provisionProjectRepo({
+  const repo = await provisionProjectRepoResult({
     workspaceId: ctx.wid,
     slug: ctx.pid,
     name: ctx.project.name || ctx.pid,
@@ -285,20 +285,21 @@ async function reconcileRetryRepoOrFail(ctx: ProjectCtx, res: Response, visibili
     recipe,
     ...(starterFiles.files ? { starterFiles: starterFiles.files } : {}),
   });
-  if (!repoErr) return true;
-  await markRetryFailed(ctx, repoErr);
-  logger.error(`[projects] Gitea reconcile failed for ${ctx.wid}/${ctx.pid}: ${repoErr}`);
+  if (repo.error === null) return repo.repositoryId;
+  await markRetryFailed(ctx, repo.error);
+  logger.error(`[projects] Gitea reconcile failed for ${ctx.wid}/${ctx.pid}: ${repo.error}`);
   res.status(502).json({ error: "Retry failed — could not reconcile code repo" });
-  return false;
+  return null;
 }
 
-async function activateRetriedProject(ctx: ProjectCtx, visibility: string): Promise<void> {
+async function activateRetriedProject(ctx: ProjectCtx, visibility: string, giteaRepoId: number): Promise<void> {
   await platformStateStore.workspaces.projects.patch(ctx.wid, ctx.pid, {
     provisioningState: "active",
     provisioningError: null,
     visibility,
     pendingVisibility: null,
     giteaRepoName: ctx.project.giteaRepoName || projectRepoName(ctx.pid),
+    giteaRepoId,
     updatedAt: { serverNow: true },
   });
 }
@@ -331,8 +332,9 @@ async function retryProjectProvisioning(ctx: ProjectCtx, res: Response): Promise
   await writeRetryGeneralChannel(ctx, channel.id);
 
   const visibility = restoredVisibility(ctx);
-  if (!(await reconcileRetryRepoOrFail(ctx, res, visibility))) return;
-  await activateRetriedProject(ctx, visibility);
+  const giteaRepoId = await reconcileRetryRepoOrFail(ctx, res, visibility);
+  if (giteaRepoId === null) return;
+  await activateRetriedProject(ctx, visibility, giteaRepoId);
   await provisionRetriedProjectAgent(ctx);
 
   logger.info(`[projects] Retry provisioning succeeded for ${ctx.wid}/${ctx.pid}`);

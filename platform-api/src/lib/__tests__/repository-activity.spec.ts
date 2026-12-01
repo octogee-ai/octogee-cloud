@@ -15,6 +15,7 @@ function target(provider: FileTarget["provider"]): FileTarget {
     provider,
     org: "acme",
     repoName: "acme-rocket",
+    repository: provider === "github" ? { kind: "github-checkout" } : { kind: "repository", id: 42 },
     gcsPrefix: "customers/acme/projects/rocket",
     ...(provider === "github" ? { githubToken: "gh-token" } : { sudoUser: "ws-acme" }),
   };

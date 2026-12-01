@@ -38,12 +38,12 @@ beforeEach(() => {
 
 describe("workspace commit proof broker", () => {
   it("uses the sidecar capability and sends the signed commit body unchanged", async () => {
-    h.internalFetch.mockResolvedValue(new Response(null, { status: 204 }));
+    h.internalFetch.mockResolvedValue(Response.json({ repository: { kind: "workspace" } }));
 
     await expect(verifyWorkspaceCommitProofViaBroker(request(), target, {
       WORKSPACE_COMMIT_PROOF_BROKER_URL: "http://octogee-api:3001/",
       GATEWAY_ID: "shared-b",
-    })).resolves.toBe(true);
+    })).resolves.toEqual({ kind: "workspace" });
 
     expect(h.internalFetch).toHaveBeenCalledWith(
       "http://octogee-api:3001/internal/workspace-commit/verify-proof",
@@ -74,7 +74,20 @@ describe("workspace commit proof broker", () => {
     await expect(verifyWorkspaceCommitProofViaBroker(request(), target, {
       WORKSPACE_COMMIT_PROOF_BROKER_URL: "http://octogee-api:3001",
       GATEWAY_ID: "shared-b",
-    })).resolves.toBe(false);
+    })).resolves.toBeNull();
+  });
+
+  it.each([
+    ["no body", () => new Response(null, { status: 204 })],
+    ["no checkout repository", () => Response.json({})],
+    ["an invalid repository ID", () => Response.json({ repository: { kind: "repository", id: -1 } })],
+  ])("fails closed when the broker returns %s", async (_case, response) => {
+    h.internalFetch.mockResolvedValue(response());
+
+    await expect(verifyWorkspaceCommitProofViaBroker(request(), target, {
+      WORKSPACE_COMMIT_PROOF_BROKER_URL: "http://octogee-api:3001",
+      GATEWAY_ID: "shared-b",
+    })).rejects.toEqual(expect.objectContaining({ name: "WorkspaceCommitProofBrokerError" }));
   });
 
   it("fails closed when the trusted broker is unavailable", async () => {

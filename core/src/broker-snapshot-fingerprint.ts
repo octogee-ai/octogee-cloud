@@ -59,9 +59,8 @@ function fnv1a64Hex(input: string): string {
 function projectCloneKey(project: FleetBrokerProjectRestore): string {
   const repoSource = project.repoSource;
   if (repoSource?.workingCopy?.ready) return `${project.projectSlug}@${project.giteaRepoName}`;
-  return repoSource?.provider === "github"
-    ? `${project.projectSlug}@github:${repoSource.owner}/${repoSource.repo}`
-    : project.projectSlug;
+  if (repoSource?.provider === "github") return `${project.projectSlug}@github:${repoSource.owner}/${repoSource.repo}`;
+  return project.giteaRepoId === undefined ? project.projectSlug : `${project.projectSlug}@${project.giteaRepoId}`;
 }
 
 export function snapshotConfigFingerprint(snapshot: FleetBrokerUserSnapshot, now: Date = new Date()): string {

@@ -7,12 +7,14 @@ import { projectBlobHydrationClient } from "@octogee/core/workspace/project-blob
 import { logger } from "@octogee/core/http/logging";
 import { isValidProjectId, isValidUsername } from "@octogee/shared/types/identity";
 import { commitAndPushWorkspace, isTrustedGiteaUserCheckout, resolveUserDir, resolveProjectDir } from "@octogee/core/workspace/workspace-git";
+import type { WorkspaceGitError } from "@octogee/core/workspace/workspace-git";
 import { divertWorktreeBinaries } from "@octogee/core/workspace/binary-diversion";
 import { gatewayCredentialHeaders, internalFetch } from "@octogee/core/internal-fetch";
 import type { FleetBrokerAssignmentRosterEntry, FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import { isValidGatewayId } from "@octogee/shared/types/glm";
 import type { WorkspaceBlobTarget } from "@octogee/core/workspace/workspace-blob";
-import { PROJECT_AGENT_WORKSPACE_PARTS, githubCheckpointBranch, projectCheckoutEnabled } from "@octogee/shared/types/project";
+import { PROJECT_AGENT_WORKSPACE_PARTS, giteaProjectCheckoutRepository, githubCheckpointBranch, projectCheckoutEnabled, type CheckoutRepository } from "@octogee/shared/types/project";
+import { isDeepStrictEqual } from "node:util";
 
 type PersistenceUser = Pick<FleetBrokerUserSnapshot, "uid" | "slug" | "gatewayId" | "status" | "projects" | "projectAgents"> & { checkpointEpoch: number };
 
@@ -148,8 +150,29 @@ const sharedDefaults: SharedPersistenceDeps = {
   divert: (dir, target, options) => divertWorktreeBinaries(dir, target, undefined, { retainLocalFiles: target.projectSlug !== null, ...options }),
 };
 
-function sharedGiteaProjects(user: PersistenceUser): Map<string, string> {
-  const projects = new Map<string, string>();
+interface ProjectRepository {
+  repo: string;
+  checkout: CheckoutRepository;
+}
+
+function projectRepository(project: PersistenceUser["projects"][number], repo: string): ProjectRepository {
+  if (project.giteaRepoId !== undefined) return { repo, checkout: giteaProjectCheckoutRepository(project.giteaRepoId) };
+  return { repo, checkout: githubCheckpointBranch(repo) ? { kind: "project-checkpoint" } : { kind: "unrecorded-project" } };
+}
+
+function sameProjectRepository(current: ProjectRepository | undefined, expected: ProjectRepository): boolean {
+  return current?.repo === expected.repo && isDeepStrictEqual(current.checkout, expected.checkout);
+}
+
+function reportRepositoryMismatch(slug: string, project: string, error: WorkspaceGitError): void {
+  if (error.code !== "REPOSITORY_MISMATCH") return;
+  logger.error("Project checkout belongs to another repository; it was not saved", {
+    code: error.code, slug, project, expectedRepositoryId: error.expected, recordedRepositoryId: error.recorded,
+  });
+}
+
+function sharedGiteaProjects(user: PersistenceUser): Map<string, ProjectRepository> {
+  const projects = new Map<string, ProjectRepository>();
   for (const project of user.projects) {
     if (project.checkoutEnabled === false || (project.repoSource?.provider === "github" && !project.repoSource.workingCopy?.ready) ||
         (project.provisioningState !== undefined && project.provisioningState !== "active")) continue;
@@ -157,7 +180,7 @@ function sharedGiteaProjects(user: PersistenceUser): Map<string, string> {
         (!isValidProjectId(project.giteaRepoName) && !githubCheckpointBranch(project.giteaRepoName)) || projects.has(project.projectSlug)) {
       throw new Error("Shared checkpoint project source is invalid");
     }
-    projects.set(project.projectSlug, project.giteaRepoName);
+    projects.set(project.projectSlug, projectRepository(project, project.giteaRepoName));
   }
   return projects;
 }
@@ -193,12 +216,14 @@ export async function persistSharedUserFiles(input: { root: string; slug: string
     await saveGithubProjectAgents(input, user, deps.readUser);
     const projects = sharedGiteaProjects(user);
     const commits = new Map<string, string>();
-    for (const [project, repo] of [[null, "workspace"], ...projects] as Array<[string | null, string]>) {
+    const workspace: ProjectRepository = { repo: "workspace", checkout: { kind: "workspace" } };
+    for (const [project, repository] of [[null, workspace], ...projects] as Array<[string | null, ProjectRepository]>) {
+      const { repo } = repository;
       const assertCurrent = async () => {
         await assertCheckpointDirectory(input, project);
         const current = await deps.readUser(input.slug);
         if (current.uid !== user.uid || current.gatewayId !== user.gatewayId || current.checkpointEpoch !== user.checkpointEpoch ||
-            (project !== null && sharedGiteaProjects(current).get(project) !== repo)) {
+            (project !== null && !sameProjectRepository(sharedGiteaProjects(current).get(project), repository))) {
           throw new Error("Shared checkpoint authority changed");
         }
       };
@@ -208,6 +233,7 @@ export async function persistSharedUserFiles(input: { root: string; slug: string
       const saved = await deps.commit(dir, {
         message: "autosave: workspace changes", author: { name: "Octogee autosave", email: `${input.slug}@octogee.com` },
         assertCurrent,
+        repository: repository.checkout,
         beforeCommit: async () => {
           await assertCurrent();
           if (githubCheckpointBranch(repo)) return { ok: true };
@@ -218,7 +244,10 @@ export async function persistSharedUserFiles(input: { root: string; slug: string
             : { ok: true, excludePaths: [...excludePaths, ...result.diverted.map(blob => blob.path)] };
         },
       });
-      if (!saved.ok) throw new Error(`Shared checkpoint failed: ${saved.error.code}`);
+      if (!saved.ok) {
+        if (project !== null) reportRepositoryMismatch(input.slug, project, saved.error);
+        throw new Error(`Shared checkpoint failed: ${saved.error.code}`);
+      }
       if (!saved.result.pushed || !saved.result.commit) throw new Error(`Workspace checkpoint remote push unconfirmed: ${saved.result.pushError || repo}`);
       await assertCurrent();
       commits.set(repo, saved.result.commit);
@@ -235,12 +264,13 @@ async function persistProjectsOnce(input: { root: string; slug: string }, deps: 
   if (user.slug !== input.slug) throw new Error("Project persistence owner differs");
   await saveGithubProjectAgents(input, user, deps.readUser);
   const projects = userProjectCheckouts(user);
-  for (const [project, source] of projects) {
+  for (const [project, repository] of projects) {
+    const source = repository.repo;
     const assertCurrent = async () => {
       await assertCheckpointDirectory(input, project);
       const current = await deps.readUser(input.slug);
       if (current.uid !== user.uid || current.slug !== user.slug || current.gatewayId !== user.gatewayId ||
-          current.checkpointEpoch !== user.checkpointEpoch || userProjectCheckouts(current).get(project) !== source) {
+          current.checkpointEpoch !== user.checkpointEpoch || !sameProjectRepository(userProjectCheckouts(current).get(project), repository)) {
         throw new Error("Project persistence authority changed");
       }
     };
@@ -253,6 +283,7 @@ async function persistProjectsOnce(input: { root: string; slug: string }, deps: 
       message: "autosave: project changes",
       author: { name: "Octogee autosave", email: `${input.slug}@octogee.com` },
       assertCurrent,
+      repository: repository.checkout,
       beforeCommit: async () => {
         await assertCurrent();
         if (checkpoint) {
@@ -265,7 +296,10 @@ async function persistProjectsOnce(input: { root: string; slug: string }, deps: 
           : { ok: true, excludePaths: result.diverted.map(blob => blob.path) };
       },
     });
-    if (!saved.ok) throw new Error(`project ${project}: ${saved.error.code}`);
+    if (!saved.ok) {
+      reportRepositoryMismatch(input.slug, project, saved.error);
+      throw new Error(`project ${project}: ${saved.error.code}`);
+    }
     if (!saved.result.pushed) throw new Error(`project ${project}: ${saved.result.pushError || "remote push unconfirmed"}`);
     await assertCurrent();
     if (!checkpoint) await prepareChangedProjectAssets({ ...input, project }, dir, deps);
@@ -273,15 +307,15 @@ async function persistProjectsOnce(input: { root: string; slug: string }, deps: 
   return { projects: projects.size };
 }
 
-function userProjectCheckouts(user: PersistenceUser): Map<string, string> {
-  const projects = new Map<string, string>();
+function userProjectCheckouts(user: PersistenceUser): Map<string, ProjectRepository> {
+  const projects = new Map<string, ProjectRepository>();
   for (const project of user.projects) {
     if (!projectCheckoutEnabled(project.checkoutEnabled) ||
         project.provisioningState !== undefined && project.provisioningState !== "active") continue;
     if (!isValidProjectId(project.projectSlug) || projects.has(project.projectSlug)) throw new Error("User project checkout source is invalid");
     if (project.repoSource?.provider === "github" && !project.repoSource.workingCopy?.ready) continue;
     if (!project.giteaRepoName) throw new Error("User project checkout repository is missing");
-    projects.set(project.projectSlug, project.giteaRepoName);
+    projects.set(project.projectSlug, projectRepository(project, project.giteaRepoName));
   }
   return projects;
 }

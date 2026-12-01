@@ -2,7 +2,7 @@ import { requestBlobStore } from "./blob-store.js";
 import { userAccounts } from "../identity/user-accounts.js";
 import { readProject } from "./firestoreReads.js";
 import { platformStateStore } from "../identity/platform-state-store.js";
-import { githubCheckpointBranch, githubCheckpointRepo, projectRepoSourceFromDoc } from "@octogee/shared/types/project";
+import { giteaProjectCheckoutRepository, githubCheckpointBranch, githubCheckpointRepo, projectRepoSourceFromDoc } from "@octogee/shared/types/project";
 import { USERNAME_RE } from "@octogee/shared/types/identity";
 import { readConnectorAccessToken } from "../connectors/connector-tokens.js";
 import { workspaceGiteaOrg, workspaceRepoName, projectRepoName } from "../gitea-naming.js";
@@ -48,8 +48,9 @@ async function resolveProjectTarget(input, opts) {
         return {
             ok: true,
             target: {
-                ...giteaProjectTarget(slug, projectSlug, slug, project.canvasFile),
+                ...giteaProjectTarget(slug, projectSlug, slug, project),
                 repoName,
+                repository: { kind: "project-checkpoint" },
                 checkpointBranch: githubCheckpointBranch(repoName),
                 cacheAuthority: callerUid,
             },
@@ -67,7 +68,7 @@ async function resolveProjectTarget(input, opts) {
     }
     return {
         ok: true,
-        target: giteaProjectTarget(slug, projectSlug, callerWorkspaceSlug, project.canvasFile),
+        target: giteaProjectTarget(slug, projectSlug, callerWorkspaceSlug, project),
     };
 }
 async function projectMutationIsBlocked(project) {
@@ -76,17 +77,18 @@ async function projectMutationIsBlocked(project) {
     const owner = await userAccounts().get(project.ownerUid);
     return userEntitlements().projectMode(owner?.planInputs ?? {}) !== "active";
 }
-function giteaProjectTarget(slug, projectSlug, callerWorkspaceSlug, canvasFile) {
+function giteaProjectTarget(slug, projectSlug, callerWorkspaceSlug, project) {
     return {
         slug,
         projectSlug,
         provider: "gitea",
         org: workspaceGiteaOrg(slug),
         repoName: projectRepoName(projectSlug),
+        repository: giteaProjectCheckoutRepository(project.giteaRepoId),
         gcsPrefix: `customers/${slug}/projects/${projectSlug}`,
         sudoUser: `ws-${callerWorkspaceSlug ?? slug}`,
         brokered: false,
-        canvasFile,
+        canvasFile: project.canvasFile,
     };
 }
 async function resolveGithubProjectTarget(args) {
@@ -97,6 +99,7 @@ async function resolveGithubProjectTarget(args) {
         provider: "github",
         org: github.owner,
         repoName: github.repo,
+        repository: { kind: "github-checkout" },
         gcsPrefix: `customers/${slug}/projects/${projectSlug}`,
         canvasFile: project.canvasFile,
         ...(callerUid ? { cacheAuthority: callerUid } : {}),
@@ -129,6 +132,7 @@ async function resolveWorkspaceTarget(slug, callerUid, callerWorkspaceSlug, opts
         provider: "gitea",
         org: workspaceGiteaOrg(slug),
         repoName: workspaceRepoName(),
+        repository: { kind: "workspace" },
         gcsPrefix: `customers/${slug}`,
         sudoUser: `ws-${slug}`,
         brokered: false,

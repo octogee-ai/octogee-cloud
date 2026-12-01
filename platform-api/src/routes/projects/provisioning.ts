@@ -17,10 +17,9 @@ import { seedBoardWelcomeIssue } from "../../lib/board-welcome.js";
 import type { ProjectRecipeId } from "@octogee/shared/types/project";
 import type { ProjectStarterFile } from "../../lib/project-starter-files.js";
 
-export interface ProjectRepoProvisioningResult {
-  created: boolean;
-  error: string | null;
-}
+export type ProjectRepoProvisioningResult =
+  | { created: boolean; repositoryId: number; error: null }
+  | { created: boolean; error: string };
 
 export class ProjectRepoProvisioningError extends Error {
   constructor(
@@ -47,7 +46,7 @@ export async function ensureProjectGiteaRepo(input: {
   // into a user's imported GitHub repo is not ours to do).
   githubBacked?: boolean;
   starterFiles?: ProjectStarterFile[];
-}): Promise<{ created: boolean }> {
+}): Promise<{ created: boolean; repositoryId: number }> {
   const org = workspaceGiteaOrg(input.workspaceId);
   const repoName = projectRepoName(input.slug);
   const playbookSeeds = [
@@ -64,7 +63,7 @@ export async function ensureProjectGiteaRepo(input: {
   if (collision) {
     throw new ProjectRepoProvisioningError(`starter files must not include ${collision.path}`, false);
   }
-  const created = await createProjectGiteaRepo(
+  const { created, repositoryId } = await createProjectGiteaRepo(
     org,
     repoName,
     input.tagline || `Octogee project: ${input.name}`,
@@ -100,9 +99,9 @@ export async function ensureProjectGiteaRepo(input: {
   // A provisioning retry re-enters with the repo already created — seeding
   // again would duplicate the welcome card.
   if (created && !input.githubBacked) {
-    await seedBoardWelcomeIssue({ workspaceId: input.workspaceId, slug: input.slug, name: input.name });
+    await seedBoardWelcomeIssue({ workspaceId: input.workspaceId, slug: input.slug, name: input.name, repositoryId });
   }
-  return { created };
+  return { created, repositoryId };
 }
 
 function starterFilesFor(input: { slug: string; recipe: ProjectRecipeId; starterFiles?: ProjectStarterFile[] }): ProjectStarterFile[] {
@@ -136,7 +135,10 @@ export async function provisionProjectRepoResult(
     }, { requireProjectedToken: true });
     const body = await response.json().catch(() => null);
     if (response.ok) {
-      return { created: isCreatedResult(body), error: null };
+      const repositoryId = brokerRepositoryId(body);
+      return repositoryId === null
+        ? { created: isCreatedResult(body), error: "Gitea provisioning broker returned no valid repository ID" }
+        : { created: isCreatedResult(body), repositoryId, error: null };
     }
     return {
       created: isCreatedResult(body),
@@ -145,12 +147,6 @@ export async function provisionProjectRepoResult(
   } catch (error) {
     return { created: false, error: errorMessage(error) };
   }
-}
-
-export async function provisionProjectRepo(
-  input: Parameters<typeof ensureProjectGiteaRepo>[0],
-): Promise<string | null> {
-  return (await provisionProjectRepoResult(input)).error;
 }
 
 export async function deleteProjectRepo(input: {
@@ -185,6 +181,11 @@ function giteaBrokerBase(): string {
   let trimmed = base;
   while (trimmed.endsWith("/")) trimmed = trimmed.slice(0, -1);
   return trimmed;
+}
+
+function brokerRepositoryId(value: unknown): number | null {
+  const repositoryId = value && typeof value === "object" ? (value as { repositoryId?: unknown }).repositoryId : undefined;
+  return typeof repositoryId === "number" && Number.isSafeInteger(repositoryId) && repositoryId > 0 ? repositoryId : null;
 }
 
 function isCreatedResult(value: unknown): boolean {
