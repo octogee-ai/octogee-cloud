@@ -509,6 +509,9 @@ function refreshedSourceAssignmentMatches(assigned, request, sourceGatewayId) {
         assigned.gatewayId === sourceGatewayId && assigned.state === "serving" &&
         typeof assigned.epoch === "number" && Number.isSafeInteger(assigned.epoch) && assigned.epoch >= 0;
 }
+function hasLegacyAllocationSizing(lease, sizingKey) {
+    return lease?.sizingKey === sizingKey && lease.entitlementTier === undefined && lease.sizingTier === undefined;
+}
 export async function refreshRequestedAllocation(input, request, mode = "apply") {
     await checkPlacementOwner(input);
     const initial = await input.store.users.records.get(request.uid);
@@ -522,12 +525,13 @@ export async function refreshRequestedAllocation(input, request, mode = "apply")
     if (!sourceGatewayId)
         throw new IsolatedGatewayFenceError("Isolated allocation has no current source");
     const sourceAssignmentEpoch = (await input.store.gateways.assignments.get(sourceGatewayId, request.uid))?.epoch;
-    if (sizingKey === request.sizingKey && sizingProfile.sizingTier === request.sizingTier &&
+    const repairsLegacySizing = hasLegacyAllocationSizing(initial.activationLease, sizingKey) && sizingKey === request.sizingKey;
+    if (!repairsLegacySizing && sizingKey === request.sizingKey && sizingProfile.sizingTier === request.sizingTier &&
         sourceGatewayId === request.sourceGatewayId && sourceAssignmentEpoch === request.sourceAssignmentEpoch)
         return false;
     const refresh = () => {
         const sizingKeyRead = { store: input.store, readSizingKey: input.readSizingKey, uid: request.uid, now: input.now() };
-        return withCurrentSizingKey(sizingKeyRead, ({ sizingKey: currentSizingKey, assertCurrent }) => input.store.transaction({ label: "disposable-gateway.refresh-allocation", readOnly: mode === "plan" }, async (transaction) => {
+        return withCurrentSizingKey(sizingKeyRead, ({ sizingKey: currentSizingKey, profile: currentProfile, assertCurrent }) => input.store.transaction({ label: "disposable-gateway.refresh-allocation", readOnly: mode === "plan" }, async (transaction) => {
             await input.requireOwner(transaction);
             const [current, root, assigned] = await Promise.all([
                 transaction.users.records.get(request.uid),
@@ -537,6 +541,8 @@ export async function refreshRequestedAllocation(input, request, mode = "apply")
             assertCurrent(current);
             const lease = current?.activationLease ?? null;
             if (!current || !lease || !assigned || currentSizingKey !== sizingKey ||
+                currentProfile?.isolation !== "isolated" || currentProfile.sizingTier !== sizingProfile.sizingTier ||
+                (repairsLegacySizing && !hasLegacyAllocationSizing(lease, sizingKey)) ||
                 !refreshFenceHolds({ current, lease, assigned, root, request, sourceGatewayId })) {
                 throw new IsolatedGatewayFenceError("Isolated allocation changed before refreshing its source or tier");
             }
