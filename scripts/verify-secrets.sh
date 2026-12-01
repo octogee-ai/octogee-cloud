@@ -95,9 +95,8 @@ esac
 REQUIRED_SECRETS=(
   "agent-store-postgres"
   "octogee-anthropic"       # setup/legacy only; gateway pods do not mount it
-  "octogee-openrouter"      # llm-broker + dedicated Ops Agent
+  "octogee-openrouter"      # llm-broker
   "gateway-model-key-issuer" # glm-controller ↔ octogee-api model broker token issuer
-  "ops-agent-bearer"        # octogee-api → octogee-ops-agent
   "social-notification-bearer"  # octogee-api /social + Cloud Functions social producer
   "mattermost-gateway"      # octogee-api + glm-controller; gateway pods do not mount admin_token
   "google-oauth"             # octogee-api: Google OAuth + Drive picker
@@ -125,7 +124,6 @@ REQUIRED_KEYS=(
   "mattermost-gateway:admin_pass:./scripts/setup-mattermost.sh ${FIX_SUFFIX}"
   "mattermost-gateway:admin_user_id:./scripts/setup-mattermost.sh ${FIX_SUFFIX}"
   "gateway-model-key-issuer:bearer_token:./scripts/setup-secrets.sh ${FIX_SUFFIX}"
-  "ops-agent-bearer:bearer_token:./scripts/setup-secrets.sh ${FIX_SUFFIX}"
   "social-notification-bearer:bearer-token:./scripts/setup-secrets.sh ${FIX_SUFFIX}"
   "octogee-anthropic:api_key:./scripts/setup-secrets.sh ${FIX_SUFFIX}"
   "octogee-openrouter:api_key:./scripts/setup-secrets.sh ${FIX_SUFFIX}"
