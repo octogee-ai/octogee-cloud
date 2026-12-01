@@ -119,6 +119,27 @@ function ownerIsActivatingOnVm(
     || lease.status === "activating" && activatesHere;
 }
 
+async function sourceAssignmentStillServes(
+  store: PlatformStateRepositories,
+  owner: PlatformUserRecord,
+): Promise<boolean> {
+  const lease = owner.activationLease;
+  if (!lease?.sourceGatewayId || !Number.isSafeInteger(lease.sourceAssignmentEpoch)) return false;
+  const source = await store.gateways.assignments.get(lease.sourceGatewayId, owner.uid);
+  return source?.uid === owner.uid && source.slug === owner.slug && source.gatewayId === lease.sourceGatewayId &&
+    source.state === "serving" && source.epoch === lease.sourceAssignmentEpoch;
+}
+
+async function ownerActivationDefersCheckpoint(
+  store: PlatformStateRepositories,
+  gateway: GatewayRoot,
+  allocation: NonNullable<GatewayRoot["allocation"]>,
+): Promise<boolean> {
+  const owner = await store.users.records.get(allocation.claimedByUid);
+  if (!owner || !ownerIsActivatingOnVm(owner, gateway, allocation)) return false;
+  return owner.activationLease?.builderSlug !== undefined || sourceAssignmentStillServes(store, owner);
+}
+
 async function shouldDeferScheduledVmCheckpoint(
   store: PlatformStateRepositories,
   bound: GatewayBinding,
@@ -129,7 +150,7 @@ async function shouldDeferScheduledVmCheckpoint(
   const allocation = gateway?.allocation;
   if (gateway?.gatewayClass !== "isolated" || gateway.desiredStatus !== "running" ||
       allocation?.kind !== "disposable-builder" || !gateway.ownerUid || gateway.ownerUid !== allocation.claimedByUid) return false;
-  return ownerIsActivatingOnVm(await store.users.records.get(gateway.ownerUid), gateway, allocation);
+  return ownerActivationDefersCheckpoint(store, gateway, allocation);
 }
 
 async function respondVmCheckpointWait(
