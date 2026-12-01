@@ -19,7 +19,7 @@ describe("component import boundary", () => {
     expect(report.newViolations, "import a library by its package name through its exports map; another service component's code is not importable").toEqual([]);
   });
 
-  it.each(["provisioning-service", "npm-cache-proxy", "gateway-router"])("gives %s no exception: it imports libraries only", (component) => {
+  it.each(["provisioning-service", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"])("gives %s no exception: it imports libraries only", (component) => {
     expect(rules.exceptions.filter((entry) => entry.startsWith(`${component}/`))).toEqual([]);
     expect(report.violations.filter((entry) => entry.startsWith(`${component}/`))).toEqual([]);
   });

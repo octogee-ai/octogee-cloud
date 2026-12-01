@@ -29,6 +29,7 @@ const manifest = {
     "provisioning-service": { digest: digest(7) },
     "npm-cache-proxy": { digest: digest(8) },
     "gateway-router": { digest: digest(9) },
+    "mattermost-callback-router": { digest: digest(0) },
   },
 };
 const openclawSourceSha = "d".repeat(40);
@@ -40,8 +41,9 @@ describe("platform chart release values", () => {
     expect(values["glm-controller"].image).toEqual({ repository: `${registry}/glm-controller`, tag: "v0.2.0", digest: digest(1) });
     expect(values["octogee-api"].image).toEqual({ repository: `${registry}/octogee-api`, tag: "v0.2.0", digest: digest(2) });
     expect(values.llmBroker.image).toEqual({ repository: `${registry}/llm-broker`, tag: "v0.2.0", digest: digest(7) });
-    expect(values["gateway-edge"].image.digest).toBe(digest(3));
+    expect(values["gateway-edge"].image).toBeUndefined();
     expect(values["gateway-edge"].router.image).toEqual({ repository: `${registry}/gateway-router`, tag: "v0.2.0", digest: digest(9) });
+    expect(values.mattermostCallbackRouter.image).toEqual({ repository: `${registry}/mattermost-callback-router`, tag: "v0.2.0", digest: digest(0) });
     expect(values.global.computer.bridge.image.digest).toBe(digest(6));
     expect(values.provisioningService.image).toEqual({ repository: `${registry}/provisioning-service`, tag: "v0.2.0", digest: digest(7) });
     expect(values.npmCacheProxy.image).toEqual({ repository: `${registry}/npm-cache-proxy`, tag: "v0.2.0", digest: digest(8) });

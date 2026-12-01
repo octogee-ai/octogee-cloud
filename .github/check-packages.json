@@ -41,6 +41,11 @@
       "run": "cd gateway-router\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm test\n"
     },
     {
+      "name": "mattermost-callback-router",
+      "installs": "mattermost-callback-router",
+      "run": "cd mattermost-callback-router\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm test\n"
+    },
+    {
       "name": "llm-broker",
       "installs": "llm-broker",
       "run": "cd llm-broker\nnpm run typecheck\nnpm test\n"

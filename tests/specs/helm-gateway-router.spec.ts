@@ -36,11 +36,6 @@ describe("the gateway router", () => {
     expect(container.env.map((entry) => entry.name)).not.toContain("GATEWAY_EDGE_MODE");
   });
 
-  it("keeps the Mattermost callback router on the gateway-edge image", () => {
-    const deployment = findDoc(chart.helmTemplate({ sets: IMAGE }), "Deployment", "mattermost-callback-router");
-    expect(deployment).toMatch(/image: "registry\.example\/gateway-edge:/);
-  });
-
   it.each(["repository", "tag", "digest"])("stops at render when gateway-edge.router.image.%s is empty", (field) => {
     expect(() => chart.helmTemplate({ sets: { ...IMAGE, [`gateway-edge.router.image.${field}`]: "" } }))
       .toThrow(`gateway-edge.router.image.${field} is required`);

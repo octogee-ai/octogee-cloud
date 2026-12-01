@@ -37,6 +37,9 @@ export async function renderReleaseHelmValues(sourceSha: string, authority?: Pic
     },
     ...("provisioning-service" in manifest.surfaces.platform ? { provisioningService: { image: image("platform", "provisioning-service") } } : {}),
     ...("npm-cache-proxy" in manifest.surfaces.platform ? { npmCacheProxy: { image: image("platform", "npm-cache-proxy") } } : {}),
+    ...("mattermost-callback-router" in manifest.surfaces.platform
+      ? { mattermostCallbackRouter: { image: image("platform", "mattermost-callback-router") } }
+      : {}),
     "glm-controller": {
       image: image("platform", "glm-controller"),
       platformRelease: {

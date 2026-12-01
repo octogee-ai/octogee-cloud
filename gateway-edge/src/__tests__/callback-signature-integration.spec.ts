@@ -1,7 +1,7 @@
 import { createHash, createHmac, generateKeyPairSync } from "node:crypto";
 import http, { type IncomingHttpHeaders, type Server } from "node:http";
 import { afterEach, describe, expect, it } from "vitest";
-import { createAgentControlCallbackRouter } from "../agent-control-callback-router.js";
+import { signAgentControlRouterRequest } from "@octogee/core/http/agent-control-signatures";
 import { applyGatewayPrefixStripInPlace } from "../chat-proxy/gateway-prefix.js";
 import { createMattermostInteractionProxyHandler } from "../chat-proxy/openclaw/mattermost-interaction-proxy.js";
 import { signingKey, verificationKey } from "../test-setup/signature-keys.js";
@@ -84,12 +84,25 @@ async function callbackChain(options: {
       }
     }));
   }
-  const router = await listen(createAgentControlCallbackRouter({
-    namespace: "octogee-test",
-    signingKey,
-    now: () => now,
-    targetOrigin: () => target,
-    log: () => undefined,
+  const router = await listen(http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const body = Buffer.concat(chunks);
+    const timestamp = String(now);
+    const account = req.url!.split("/").at(-1)!;
+    const response = await fetch(`${target}/api/g/walter/internal/openclaw/mattermost/interactions/${account}`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-octogee-agent-control-gateway": "walter",
+        "x-octogee-agent-control-timestamp": timestamp,
+        "x-octogee-agent-control-signature": signAgentControlRouterRequest(body, "walter", timestamp, signingKey),
+      },
+      body: new Uint8Array(body),
+      signal: AbortSignal.timeout(5_000),
+    });
+    res.writeHead(response.status, { "content-type": "application/json" });
+    res.end(await response.text());
   }));
   return {
     deliveries,
@@ -100,8 +113,8 @@ async function callbackChain(options: {
   };
 }
 
-describe("callback signatures across the router and runtime receiver", () => {
-  it.each(["default", "alice-project"])("delivers an unchanged %s callback through both real endpoints", async (account) => {
+describe("router-signed callbacks at the runtime receiver", () => {
+  it.each(["default", "alice-project"])("delivers an unchanged %s callback to the runtime", async (account) => {
     const chain = await callbackChain();
     const body = '{ "post_id": "local-post", "context": { "action": "approve", "label": "café" } }';
     const response = await chain.send(body, account);

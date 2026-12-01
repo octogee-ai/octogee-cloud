@@ -76,7 +76,7 @@ jobs:
           digest="sha256:$(printf '%064d' 0)"
           tag=aaaaaaa
           args=()
-          for image in octogee-api gateway-edge glm-controller; do
+          for image in octogee-api glm-controller; do
             args+=(--set-string "$image.image.repository=registry.example/$image"
               --set-string "$image.image.tag=$tag" --set-string "$image.image.digest=$digest")
           done
@@ -86,6 +86,8 @@ jobs:
             --set-string "llmBroker.image.tag=$tag" --set-string "llmBroker.image.digest=$digest" \
             --set-string gateway-edge.router.image.repository=registry.example/gateway-router \
             --set-string "gateway-edge.router.image.tag=$tag" --set-string "gateway-edge.router.image.digest=$digest" \
+            --set-string mattermostCallbackRouter.image.repository=registry.example/mattermost-callback-router \
+            --set-string "mattermostCallbackRouter.image.tag=$tag" --set-string "mattermostCallbackRouter.image.digest=$digest" \
             --set-string "glm-controller.platformRelease.sourceSha=$(printf 'a%.0s' {1..40})" \
             --set-string glm-controller.platformRelease.gatewayImageRepository=registry.example/octogee-gateway \
             --set-string "glm-controller.platformRelease.gatewayImageTag=$tag@$digest" \

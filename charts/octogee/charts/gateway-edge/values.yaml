@@ -1,8 +1,3 @@
-image:
-  repository: ghcr.io/octogee-ai/octogee-cloud/gateway-edge
-  tag: ""
-  digest: ""
-
 global:
   utilityImage:
     repository: curlimages/curl

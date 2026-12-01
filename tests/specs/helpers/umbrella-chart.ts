@@ -10,7 +10,7 @@ export const INSTALLATION_VALUES = path.join(REPO_ROOT, "scripts/ops/kind/values
 const DIGEST = `sha256:${"0".repeat(64)}`;
 export const INSTALLATION_SETS: Record<string, string> = {
   ...Object.fromEntries(
-    ["octogee-api", "gateway-edge", "glm-controller"].flatMap((chart) => [
+    ["octogee-api", "glm-controller"].flatMap((chart) => [
       [`${chart}.image.repository`, `registry.example/${chart}`],
       [`${chart}.image.tag`, "aaaaaaa"],
       [`${chart}.image.digest`, DIGEST],
@@ -19,6 +19,9 @@ export const INSTALLATION_SETS: Record<string, string> = {
   "gateway-edge.router.image.repository": "registry.example/gateway-router",
   "gateway-edge.router.image.tag": "aaaaaaa",
   "gateway-edge.router.image.digest": DIGEST,
+  "mattermostCallbackRouter.image.repository": "registry.example/mattermost-callback-router",
+  "mattermostCallbackRouter.image.tag": "aaaaaaa",
+  "mattermostCallbackRouter.image.digest": DIGEST,
   "llmBroker.image.repository": "registry.example/llm-broker",
   "llmBroker.image.tag": "aaaaaaa",
   "llmBroker.image.digest": DIGEST,

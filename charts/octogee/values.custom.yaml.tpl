@@ -26,6 +26,10 @@ global:
 npmCacheProxy:
   enabled: false
 
+mattermostCallbackRouter:
+  image:
+    repository: __AR_REPOSITORY__/mattermost-callback-router
+
 cloud-sql-proxy:
   enabled: true
   connectionName: "__CLOUD_SQL_CONNECTION__"
@@ -77,8 +81,6 @@ gitea:
 gateway-edge:
   cloudArmor:
     enabled: false
-  image:
-    repository: __AR_REPOSITORY__/gateway-edge
   router:
     image:
       repository: __AR_REPOSITORY__/gateway-router

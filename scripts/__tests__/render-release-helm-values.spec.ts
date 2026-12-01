@@ -68,6 +68,17 @@ describe("operator Helm release selection", () => {
     expect(without["gateway-edge"].router).toBeUndefined();
   });
 
+  it("pins the Mattermost callback router to the selected family only when that family built it", async () => {
+    const withRouter = structuredClone(manifest);
+    withRouter.surfaces.platform["mattermost-callback-router"] = `sha256:${"e".repeat(64)}`;
+    const values = JSON.parse(await renderReleaseHelmValues(sourceSha, { resolveManifest: async () => withRouter }));
+    expect(values.mattermostCallbackRouter.image).toEqual({
+      repository: `${manifest.repository}/mattermost-callback-router`, tag: sourceSha.slice(0, 7), digest: `sha256:${"e".repeat(64)}`,
+    });
+    const without = JSON.parse(await renderReleaseHelmValues(sourceSha, { resolveManifest: async () => manifest }));
+    expect(without.mattermostCallbackRouter).toBeUndefined();
+  });
+
   it("gives Shared allocation the exact canonical family used by user deployment", async () => {
     const selected = structuredClone(manifest);
     selected.surfaces.gateway["octogee-gateway-builder"] = `sha256:${"d".repeat(64)}`;
