@@ -40,31 +40,9 @@ import {
 } from "@octogee/shared/types/fleet-controller";
 import { createFleetStateHandler } from "./fleet-state-http.js";
 import {
-  createActivateImportHandler,
-  createActivationManifestExportHandler,
-  createSourceActivationReadinessHandler,
-  createAbortRsyncImportHandler,
-  createExportPathsHandler,
-  createFlushHandler,
-  createFinishRsyncImportHandler,
-  createPrepareImportHandler,
-  createPrepareRsyncImportHandler,
-  createPushRsyncStateHandler,
-  createMigrationProgressHandler,
-  createTargetImportHoldWitnessHandler,
-  createQuiesceHandler,
-  createSchedulerMigrationHandler,
-  createSchedulerReadyHandler,
-  createScheduleTransferHandler,
-  createResumeHandler,
-  createRestoreHandler,
-  createHeldNativeSourceReconcileHandler,
-  createUnmountHandler,
-  createVerifyHandler,
-  createCompleteSurgeHandoffHandler,
   migrationImportBusy,
   ownsFinalMigrationImport,
-  type MigrationHandlerDeps,
+  registerMigrationRoutes,
   type SourceMountRefusal,
 } from "./fleet-http-migration/index.js";
 import {
@@ -76,12 +54,6 @@ import {
   type SurgeOpenClawProcessGateState,
   type SurgeOpenClawProcessSupervisorClient,
 } from "./surge-openclaw-process-gate.js";
-import {
-  createHoldSurgeOpenClawHandler,
-  createResumeSurgeOpenClawHandler,
-  createUnreserveSurgeOpenClawHandler,
-  type SurgeOpenClawProcessHandlerDeps,
-} from "./surge-openclaw-process-http.js";
 import { startAfterSurgeReadiness } from "./surge-reconcile-gate.js";
 import type { DegradedSecretOwner, GatewayRpcClient } from "./gateway-rpc.js";
 import { agentIdsForMigration } from "./user-lifecycle-broker-adapter.js";
@@ -2021,57 +1993,6 @@ function wrapAdapterWithRuntime(
       runtime.mountedCustomers = runtime.mountedCustomers.filter((s) => s !== slug);
     },
   };
-}
-
-
-// Every handler below proves a fleet-controller signature before it looks at the
-// path's gatewayId (rejectMisaddressedGateway), so an unsigned caller cannot use
-// the rejection to learn which gateway answers here.
-export function registerMigrationRoutes(
-  app: express.Express,
-  migrationDeps: MigrationHandlerDeps,
-  processControlDeps: SurgeOpenClawProcessHandlerDeps,
-): void {
-  const quota = rateLimit({ windowMs: 60_000, limit: 1200, standardHeaders: "draft-7", legacyHeaders: false });
-  const restore = createRestoreHandler(migrationDeps);
-  app.post("/restore/:gatewayId", quota, restore);
-  app.post("/held-native-source-reconcile/:gatewayId", quota, createHeldNativeSourceReconcileHandler(migrationDeps));
-  app.post("/resume-restore/:gatewayId", quota, restore);
-  app.post("/target-import-hold/:gatewayId", quota, createTargetImportHoldWitnessHandler(migrationDeps));
-  app.post("/migration-progress/:gatewayId", quota, createMigrationProgressHandler(migrationDeps));
-  app.post("/resume/:gatewayId", quota, createResumeHandler(migrationDeps));
-  app.post("/scheduler/:gatewayId", quota, createSchedulerMigrationHandler(migrationDeps));
-  app.post("/scheduler-ready/:gatewayId", quota, createSchedulerReadyHandler(migrationDeps));
-  app.post("/schedules/:gatewayId", quota, createScheduleTransferHandler(migrationDeps));
-  app.post("/quiesce/:gatewayId", quota, createQuiesceHandler(migrationDeps));
-  app.post("/flush/:gatewayId", quota, createFlushHandler(migrationDeps));
-  app.post("/verify/:gatewayId", quota, createVerifyHandler(migrationDeps));
-  app.post("/export-paths/:gatewayId", quota, createExportPathsHandler(migrationDeps));
-  app.post("/source-activation-ready/:gatewayId", quota, createSourceActivationReadinessHandler(migrationDeps));
-  app.post(
-    "/export-activation-manifest/:gatewayId", quota,
-    createActivationManifestExportHandler(migrationDeps),
-  );
-  app.post("/prepare-import/:gatewayId", quota, createPrepareImportHandler(migrationDeps));
-  app.post("/activate-import/:gatewayId", quota, createActivateImportHandler(migrationDeps));
-  app.post("/prepare-rsync-import/:gatewayId", quota, createPrepareRsyncImportHandler(migrationDeps));
-  app.post("/push-rsync-state/:gatewayId", quota, createPushRsyncStateHandler(migrationDeps));
-  app.post("/finish-rsync-import/:gatewayId", quota, createFinishRsyncImportHandler(migrationDeps));
-  app.post("/abort-rsync-import/:gatewayId", quota, createAbortRsyncImportHandler(migrationDeps));
-  app.post(
-    "/hold-surge-openclaw/:gatewayId", quota,
-    createHoldSurgeOpenClawHandler(processControlDeps),
-  );
-  app.post(
-    "/resume-surge-openclaw/:gatewayId", quota,
-    createResumeSurgeOpenClawHandler(processControlDeps),
-  );
-  app.post(
-    "/unreserve-surge-openclaw/:gatewayId", quota,
-    createUnreserveSurgeOpenClawHandler(processControlDeps),
-  );
-  app.post("/complete-surge-handoff/:gatewayId", quota, createCompleteSurgeHandoffHandler(migrationDeps));
-  app.post("/unmount/:gatewayId", quota, createUnmountHandler(migrationDeps));
 }
 
 interface IsolatedSurgeGateWiring {
