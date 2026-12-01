@@ -22,12 +22,17 @@ function expectedBaseFingerprint(): string {
     [
       '-c',
       `set -euo pipefail
+repo_root="$1"
+fingerprint_script="$2"
 payload="$(mktemp -d)"
 trap 'rm -rf "$payload"' EXIT
-cp "${repoRoot}/desktop/image/pipeline.sh" "${repoRoot}/desktop/image/customize.sh" "${repoRoot}/desktop/image/registry.sh" "$payload/"
-cp -R "${repoRoot}/desktop/image/cidata" "${repoRoot}/desktop/image/rootfs" "$payload/"
-cp -R "${repoRoot}/desktop/rootfs" "$payload/desktop-rootfs"
-python3 "${fingerprintScript}" "$payload" "4.5.0" "5d6288bc57f96f6231719830457582c846a2291985201c36a9a7d1216978b00f" "40"`,
+cp "$repo_root/desktop/image/pipeline.sh" "$repo_root/desktop/image/customize.sh" "$repo_root/desktop/image/registry.sh" "$payload/"
+cp -R "$repo_root/desktop/image/cidata" "$repo_root/desktop/image/rootfs" "$payload/"
+cp -R "$repo_root/desktop/rootfs" "$payload/desktop-rootfs"
+python3 "$fingerprint_script" "$payload" "4.5.0" "5d6288bc57f96f6231719830457582c846a2291985201c36a9a7d1216978b00f" "40"`,
+      'expected-base-fingerprint',
+      repoRoot,
+      fingerprintScript,
     ],
     { encoding: 'utf8' },
   );
