@@ -538,6 +538,11 @@ async function prepareUntrackedBranchPush(customerDir, options) {
     else if (!remoteBranchIsMissing(remoteBranchResult)) {
         return remoteBranchResult;
     }
+    if (!remoteBranchResult.ok && userGitIdentity(customerDir)?.projectSlug) {
+        const related = await requireSharedRemoteHeadHistory(customerDir);
+        if (!related.ok)
+            return related;
+    }
     return {
         ok: true,
         target: { branch: options.branch, setUpstream: false },
@@ -549,6 +554,28 @@ function remoteBranchIsMissing(result) {
 function gitConfigIsMissing(result) {
     return !result.ok && result.error.code === "GIT_FAILED" && result.error.status === 1;
 }
+async function requireSharedRemoteHeadHistory(cwd) {
+    const advertised = await runGit(cwd, ["ls-remote", "--exit-code", END_OF_OPTIONS, "origin", "HEAD"], {
+        timeoutMs: GIT_PUSH_TIMEOUT_MS,
+    });
+    if (!advertised.ok)
+        return remoteBranchIsMissing(advertised) ? { ok: true } : advertised;
+    const fetched = await runGit(cwd, ["fetch", "--no-tags", END_OF_OPTIONS, "origin", "HEAD"], {
+        timeoutMs: GIT_PUSH_TIMEOUT_MS,
+    });
+    if (!fetched.ok)
+        return fetched;
+    return requireSharedProjectHistory(cwd, "FETCH_HEAD");
+}
+async function requireSharedProjectHistory(cwd, remote) {
+    const ancestor = await runGit(cwd, ["merge-base", "HEAD", remote]);
+    if (ancestor.ok)
+        return { ok: true };
+    if (ancestor.error.code === "GIT_FAILED" && ancestor.error.status === 1) {
+        return { ok: false, error: { code: "INTERNAL", message: "project checkout and remote branch have no shared Git history" } };
+    }
+    return ancestor;
+}
 async function gitRebaseOntoRemoteBranch(customerDir, options) {
     const fetchResult = await runGit(customerDir, [
         "fetch",
@@ -559,6 +586,11 @@ async function gitRebaseOntoRemoteBranch(customerDir, options) {
     ], { timeoutMs: GIT_PUSH_TIMEOUT_MS });
     if (!fetchResult.ok)
         return fetchResult;
+    if (userGitIdentity(customerDir)?.projectSlug) {
+        const related = await requireSharedProjectHistory(customerDir, `origin/${options.branch}`);
+        if (!related.ok)
+            return related;
+    }
     const rebaseResult = await runGit(customerDir, [
         "-c", `user.name=${options.author.name}`,
         "-c", `user.email=${options.author.email}`,
@@ -691,6 +723,7 @@ function userGitIdentity(cwd) {
             usersRoot,
             slug,
             repoName: "workspace",
+            projectSlug: null,
             metadataDir: path.join(metadataRoot, slug, "workspace.git"),
         };
     }
@@ -700,6 +733,7 @@ function userGitIdentity(cwd) {
             usersRoot,
             slug,
             repoName: projectSlug,
+            projectSlug,
             metadataDir: path.join(metadataRoot, slug, "projects", `${projectSlug}.git`),
         };
     }
