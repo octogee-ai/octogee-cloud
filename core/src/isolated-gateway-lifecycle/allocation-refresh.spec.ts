@@ -73,6 +73,17 @@ describe("requested isolated allocation refresh", () => {
     await expect(h.run()).resolves.toBe(true);
     expect(h.lease().sizingTier).toBe("m");
   });
+  it("refuses a profile that changes sizing while refreshing the lease", async () => {
+    const h = fixture();
+    const profile = { ...FIXTURE_SIZING_PROFILES.hobby, sizingTier: "s" as "s" | "m" };
+    h.docs.set("config/orchestrator", { sizingProfiles: { ...FIXTURE_SIZING_PROFILES, hobby: profile } });
+    h.writes.mockClear();
+    h.setRace(() => { profile.sizingTier = "m"; });
+
+    await expect(h.run()).rejects.toThrow("Isolated allocation changed before refreshing its source or tier");
+    expect(h.writes).not.toHaveBeenCalled();
+  });
+
   it.each(["owner", "slug", "quiescing", "retired", "isolated", "lease", "target", "migration", "tier", "source"])("rejects a %s race before refreshing", async (change) => {
     const h = fixture(); h.setRace(() => {
       if (change === "owner") h.assignment.uid = "other";

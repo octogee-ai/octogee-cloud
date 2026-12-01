@@ -361,6 +361,16 @@ describe("/internal/platform extended API", () => {
     expect(noLeaseActivity.status).toBe(200);
     expect(noLeaseActivity.body).toMatchObject({ recorded: false, leaseId: null });
 
+    for (const body of [{ sizingKey: "standard", sizingTier: "xl" }, { sizingTier: "s" }]) {
+      const invalidLease = await dispatch(app, {
+        method: "POST",
+        path: "/internal/platform/users/u-alice/activation-lease",
+        body,
+      });
+      expect(invalidLease.status).toBe(400);
+      expect((await store.users.records.get("u-alice"))?.activationLease).toBeNull();
+    }
+
     const leaseRes = await dispatch(app, {
       method: "POST",
       path: "/internal/platform/users/u-alice/activation-lease",

@@ -616,8 +616,8 @@ describe("POST /users/:uid/isolated-gateway/allocate", () => {
   const allocate = (payload: Data = body, query = "") => request(app()).post(`/users/${OWNER}/isolated-gateway/allocate${query}`).send(payload);
   const isolatedRoots = () => [...docs.keys()].filter((path) => /^gateways\/alice-[^/]+$/.test(path));
   const preparedFor = { leaseId: "lease-one", generation: 1, sizingKey: "default" };
-  const withHome = (homeMigration: Data | null): Data => {
-    const record = user("shared-blue", requested);
+  const withHome = (homeMigration: Data | null, activation = requested): Data => {
+    const record = user("shared-blue", activation);
     return homeMigration ? { ...record, provisioning: { ...(record.provisioning as Data), homeMigration } } : record;
   };
 
@@ -679,13 +679,38 @@ describe("POST /users/:uid/isolated-gateway/allocate", () => {
     openclaw.activationLease = { ...requested, sizingKey: "default", entitlementTier: undefined, sizingTier: undefined };
     docs.set(`users/${OWNER}`, record);
 
-    for (let call = 0; call < 2; call++) {
+    for (const outcome of ["refreshed", "already-current"]) {
       const res = await allocate({ ...body, refreshOnly: true }).expect(200);
-      expect(res.body).toEqual({ uid: OWNER, gatewayId: null, outcome: "refreshed" });
+      expect(res.body).toEqual({ uid: OWNER, gatewayId: null, outcome });
       expect(storedLease()).toMatchObject({ status: "requested", entitlementTier: "default", sizingTier: "s" });
     }
     expect(isolatedRoots()).toEqual([]);
     expect(capabilities.ensureAuthSecret).not.toHaveBeenCalled();
+  });
+
+  it.each([{ generation: 2 }, { leaseId: "lease-stale" }])(
+    "refuses a refresh-only request with stale lease identity %j",
+    async (stale) => {
+      await allocate({ ...body, ...stale, refreshOnly: true }).expect(409);
+      expect(storedLease()).toMatchObject({ leaseId: "lease-one", generation: 1, status: "requested" });
+      expect(isolatedRoots()).toEqual([]);
+      expect(capabilities.ensureAuthSecret).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([{ status: "active" }, { targetGatewayId: TARGET }])(
+    "refuses refresh-only after the lease has moved on %j", async (change) => {
+      docs.set(`users/${OWNER}`, withHome(null, { ...requested, ...change }));
+      await allocate({ ...body, refreshOnly: true }).expect(409);
+      expect(storedLease()).toMatchObject(change);
+      expect(isolatedRoots()).toEqual([]);
+      expect(capabilities.ensureAuthSecret).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rejects a malformed refresh-only flag", async () => {
+    const res = await allocate({ ...body, refreshOnly: false }).expect(400);
+    expect(res.body.error).toBe("refreshOnly must be true");
   });
 
   it("answers precondition-failed and writes nothing when the lease is another lease", async () => {

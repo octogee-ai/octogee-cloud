@@ -32,5 +32,8 @@ export declare function sharedSourceRelease(value: unknown, gatewayId: string): 
 type DesiredRoot = ReturnType<typeof projectGatewayDesiredRootForGateway>;
 export declare function gatewayRunsArtifact(store: Pick<PlatformStateStore, "gateways">, root: NonNullable<DesiredRoot>, artifact: unknown): Promise<boolean>;
 export declare function allocateIsolatedGateway(input: IsolatedGatewayAllocationDeps, request: AllocateIsolatedGatewayInput, mode?: LifecycleMode): Promise<IsolatedGatewayAllocation>;
-export declare function refreshRequestedAllocation(input: IsolatedLifecycleDeps, request: AllocateIsolatedGatewayInput, mode?: LifecycleMode): Promise<boolean>;
+type RefreshRequestedAllocationInput = AllocateIsolatedGatewayInput & {
+    refreshOnly?: true;
+};
+export declare function refreshRequestedAllocation(input: IsolatedLifecycleDeps, request: RefreshRequestedAllocationInput, mode?: LifecycleMode): Promise<boolean>;
 export {};
