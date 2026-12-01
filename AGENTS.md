@@ -34,8 +34,9 @@ fleet-controller/  the fleet controller and its Admin API: placement, migration,
 platform-api/      the platform API
 npm-cache-proxy/   the npm registry proxy with a cache that gateways install packages through
 llm-broker/        @octogee/llm-broker: the model broker that holds provider keys and meters model calls
-gateway-edge/      sidecar in each gateway pod; also runs as the Mattermost callback router
+gateway-edge/      sidecar in each gateway pod
 gateway-router/    the gateway router: sends public /g/<gatewayId>/* traffic to that gateway's edge sidecar
+mattermost-callback-router/  signs Mattermost callbacks and slash commands and forwards them to the gateway or platform API
 gateway-supervisor/ the gateway supervisor: everything the gateway image runs besides OpenClaw (boot steps, runners, the VM agent)
 scripts/           operator tools (ops/), CI (ci/), setup scripts, and the repository specs (__tests__/)
 gateway/           the gateway image: OpenClaw, its plugins (extensions/) and the pod entrypoint
@@ -159,7 +160,9 @@ the operator asks for them or a current risk to users requires them.
 - **HTTP.** The platform API (`platform-api/`) serves most routes. The gateway
   router (`gateway-router/`) sends `/g/<gatewayId>/*` to that
   gateway's edge sidecar, which serves the user's workspace files and proxies
-  the Mattermost WebSocket.
+  the Mattermost WebSocket. The Mattermost callback router
+  (`mattermost-callback-router/`) signs Mattermost's interaction callbacks and
+  slash commands and forwards them to the gateway or the platform API.
 - **Auth.** The Admin API accepts a Google sign-in or a token signed
   with the operator key; kind uses the key (`scripts/ops/operator-token.mjs`).
   Services authenticate to each other with Kubernetes service account tokens

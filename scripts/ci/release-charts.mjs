@@ -35,9 +35,10 @@ export function platformReleaseValues({ tag, manifest, openclawSourceSha }) {
     global: { computer: { bridge: { image: image("vm-bridge") } } },
     "octogee-api": { image: image("octogee-api") },
     llmBroker: { image: image("llm-broker") },
-    [GATEWAY_EDGE]: { image: image(GATEWAY_EDGE), router: { image: image("gateway-router") } },
+    [GATEWAY_EDGE]: { router: { image: image("gateway-router") } },
     provisioningService: { image: image("provisioning-service") },
     npmCacheProxy: { image: image("npm-cache-proxy") },
+    mattermostCallbackRouter: { image: image("mattermost-callback-router") },
     "glm-controller": {
       image: image("glm-controller"),
       platformRelease: {

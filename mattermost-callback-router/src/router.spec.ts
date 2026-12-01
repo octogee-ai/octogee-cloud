@@ -1,4 +1,4 @@
-import { signingKey as ROUTER_KEY, verificationKey } from "../test-setup/signature-keys.js";
+import { signingKey as ROUTER_KEY, verificationKey } from "./test-setup/signature-keys.js";
 import { createServer } from "node:http";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -7,7 +7,7 @@ import {
   verifyAgentControlRouterRequest,
   verifyMattermostCommandRequest,
 } from "@octogee/core/http/agent-control-signatures";
-import { createAgentControlCallbackRouter } from "../agent-control-callback-router.js";
+import { createAgentControlCallbackRouter } from "./router.js";
 import { createVmRoutesResolver } from "@octogee/shared/server/vm-routes";
 
 const servers: Array<ReturnType<typeof createServer>> = [];

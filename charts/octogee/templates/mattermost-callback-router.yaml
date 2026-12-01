@@ -1,4 +1,4 @@
-{{- $gatewayEdge := index .Values "gateway-edge" -}}
+{{- $image := (.Values.mattermostCallbackRouter).image | default dict -}}
 {{- $computer := (.Values.global).computer | default dict -}}
 apiVersion: v1
 kind: ServiceAccount
@@ -39,19 +39,15 @@ spec:
           type: RuntimeDefault
       containers:
         - name: router
-          image: "{{ required "gateway-edge.image.repository is required" $gatewayEdge.image.repository }}:{{ required "gateway-edge.image.tag is required" $gatewayEdge.image.tag }}@{{ required "gateway-edge.image.digest is required" $gatewayEdge.image.digest }}"
+          image: "{{ required "mattermostCallbackRouter.image.repository is required" $image.repository }}:{{ required "mattermostCallbackRouter.image.tag is required" $image.tag }}@{{ required "mattermostCallbackRouter.image.digest is required" $image.digest }}"
           ports:
             - name: http
               containerPort: 3001
           env:
             - name: LOG_LEVEL
               value: {{ (.Values.global).logLevel | default "info" | quote }}
-            - name: GATEWAY_EDGE_MODE
-              value: agent-control-router
             - name: PORT
               value: "3001"
-            - name: PUBLIC_APP_ORIGINS
-              value: {{ join "," (required "global.publicAppOrigins is required" (.Values.global).publicAppOrigins) | quote }}
             - name: K8S_NAMESPACE
               valueFrom:
                 fieldRef:

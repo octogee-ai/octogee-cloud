@@ -11,8 +11,8 @@ import { IMAGE_BUILDS } from "../ci/image-build.mjs";
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const registry = "ghcr.io/octogee-ai/octogee-cloud";
 const sha = "a".repeat(40);
-const images = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "octogee-gateway", "vm-bridge", "provisioning-service", "npm-cache-proxy", "gateway-router"];
-const amd64Images = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "octogee-gateway", "octogee-gateway-builder", "vm-bridge", "provisioning-service", "npm-cache-proxy", "gateway-router"];
+const images = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "octogee-gateway", "vm-bridge", "provisioning-service", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"];
+const amd64Images = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "octogee-gateway", "octogee-gateway-builder", "vm-bridge", "provisioning-service", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"];
 const plan = (overrides: Record<string, unknown> = {}) =>
   cloudBakePlan({ registry, sha, platform: "linux/arm64", root, ...overrides });
 const fileSha256 = (path: string) => createHash("sha256").update(readFileSync(join(root, path))).digest("hex");
@@ -37,6 +37,7 @@ describe("public platform image plan", () => {
     expect(target["provisioning-service"].dockerfile).toBe("provisioning-service/Dockerfile");
     expect(target["npm-cache-proxy"].dockerfile).toBe("npm-cache-proxy/Dockerfile");
     expect(target["gateway-router"].dockerfile).toBe("gateway-router/Dockerfile");
+    expect(target["mattermost-callback-router"].dockerfile).toBe("mattermost-callback-router/Dockerfile");
     expect(target["octogee-gateway-base"].output).toEqual(["type=cacheonly"]);
     expect(target["octogee-gateway-system"].output).toEqual(["type=cacheonly"]);
   });

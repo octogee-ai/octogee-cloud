@@ -33,7 +33,6 @@ import { createAgentImportsRouter } from "./routes/agent-imports.js";
 import { createAgentExportsRouter } from "./routes/agent-exports.js";
 import { createAgentImportRuntime, invokeLocalOpenClaw } from "./lib/agent-import-runtime.js";
 import { startDesktopNodePairing } from "./lib/desktop-node-pairing.js";
-import { createVmRoutesResolver } from "@octogee/shared/server/vm-routes";
 import {
   createRollRosterGate,
   createRollRosterStore,
@@ -52,7 +51,6 @@ import {
 } from "@octogee/core/identity/user-identity";
 import { chatProxyOwnsHttpPath } from "./chat-proxy/http-paths.js";
 import { stripGatewayPrefix } from "./chat-proxy/gateway-prefix.js";
-import { gatewayEdgeMode } from "./lib/gateway-edge-mode.js";
 import { validateRequiredEnv } from "./lib/required-env.js";
 import type { WsUpgradeRouter } from "@octogee/core/ws/upgrade-router";
 import {
@@ -357,32 +355,6 @@ export function dispatchGatewayEdgeRequest(
 }
 
 if (process.env.NODE_ENV !== "test") {
-  if (gatewayEdgeMode() === "agent-control-router") {
-    const { createAgentControlCallbackRouter } = await import("./agent-control-callback-router.js");
-    const vmRoutesFile = process.env.GATEWAY_VM_ROUTES_FILE;
-    const resolveVmOrigin = vmRoutesFile
-      ? createVmRoutesResolver({
-          filePath: vmRoutesFile,
-          edgePort: 3001,
-          log: (message, meta) => logger.warn(message, meta),
-          logInfo: (message, meta) => logger.info(message, meta),
-        })
-      : undefined;
-    const namespace = process.env.K8S_NAMESPACE || "default";
-    const router = createAgentControlCallbackRouter({
-      namespace,
-      signingKey: process.env.AGENT_CONTROL_ROUTER_KEY ?? "",
-      resolveVmOrigin,
-      log: (message, meta) => logger.error(message, meta),
-    });
-    router.listen(PORT, () => {
-      logger.info(`mattermost-callback-router boot — listening on port ${PORT}`, {
-        port: PORT,
-        namespace,
-        sha: process.env.BUILD_SHA || "unknown",
-      });
-    });
-  } else {
   const env = process.env.K8S_NAMESPACE || process.env.NODE_ENV || "development";
   const isProd = env !== "development" && env !== "local" && env !== "test";
   const { missing } = validateRequiredEnv(process.env, {
@@ -530,7 +502,6 @@ if (process.env.NODE_ENV !== "test") {
     });
     process.exit(1);
   });
-  }
 }
 
 export default app;

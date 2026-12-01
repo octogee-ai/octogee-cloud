@@ -247,10 +247,6 @@ gitea:
 
 # ── gateway-edge ────────────────────────────────────────────────────────
 gateway-edge:
-  image:
-    repository: ghcr.io/octogee-ai/octogee-cloud/gateway-edge
-    tag: ""
-    digest: ""
   router:
     image:
       repository: ghcr.io/octogee-ai/octogee-cloud/gateway-router
@@ -439,6 +435,12 @@ provisioningService:
     limits:
       cpu: 500m
       memory: 384Mi
+
+mattermostCallbackRouter:
+  image:
+    repository: ghcr.io/octogee-ai/octogee-cloud/mattermost-callback-router
+    tag: ""
+    digest: ""
 
 npmCacheProxy:
   enabled: true
