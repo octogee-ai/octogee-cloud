@@ -1000,6 +1000,22 @@ describe("parked isolated gateway reuse", () => {
     await expect(h.allocate()).rejects.toThrow(/parked gateway/);
   });
 
+  it("resumes an older request with the trusted owner slug before native boot", async () => {
+    const h = await parkedHarness();
+    const user = userData();
+    Object.assign(user.provisioning.openclaw.activationLease, {
+      leaseId: "lease-two", generation: 2, builderSlug: undefined,
+    });
+    h.docs.set("users/uid-alice", user);
+
+    await expect(h.run()).resolves.toBe(h.parkedGatewayId);
+
+    const owner = await h.state.users.records.get(request.uid);
+    const gateway = await h.state.gateways.roots.get(h.parkedGatewayId);
+    expect(owner?.activationLease).toMatchObject({ builderSlug: "alice", generation: 2, status: "provisioning" });
+    await expect(isolatedBootMode({ reader: h.state, gateway: gateway! })).resolves.toEqual({ mode: "prelaunch" });
+  });
+
   it("waits for recorded physical suspension before claiming a reparked computer", async () => {
     const h = await parkedHarness();
     const runtime = h.docs.get(`glmGateways/${h.parkedGatewayId}`)!;

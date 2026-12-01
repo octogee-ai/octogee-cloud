@@ -23,6 +23,7 @@ updates:
       - /npm-cache-proxy
       - /platform-api
       - /gateway-supervisor
+      - /vm-gateway-agent
       - /scripts
       - /shared
       - /tests

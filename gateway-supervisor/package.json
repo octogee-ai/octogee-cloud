@@ -1,7 +1,7 @@
 {
   "name": "@octogee/gateway-supervisor",
   "version": "1.0.0",
-  "description": "The gateway supervisor: the gateway pod boot steps and runners, and the VM agent, shipped in the gateway image",
+  "description": "The gateway supervisor: the gateway pod boot steps and runners, shipped in the gateway image",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -33,7 +33,7 @@
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
-    "@types/node": "^26.3.0",
+    "@types/node": "^26.6.6",
     "@types/pg": "8.23.1",
     "@types/supertest": "^7.2.1",
     "pg": "8.23.1",

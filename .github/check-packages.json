@@ -14,6 +14,11 @@
       "run": "cd gateway-supervisor\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm test\n"
     },
     {
+      "name": "vm-gateway-agent",
+      "installs": "vm-gateway-agent",
+      "run": "cd vm-gateway-agent\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm run build\nnpm test\n"
+    },
+    {
       "name": "core",
       "installs": "core",
       "postgres": true,

@@ -76,7 +76,7 @@ image name paths under it, so these paths stay:
 
 | Path in the gateway image | Who names it | Why it stays |
 | --- | --- | --- |
-| `/octogee/scripts` (working directory) and `/octogee/scripts/entrypoints/vm-gateway-agent.ts` | `octo-gateway-agent` in the isolated gateway VM boot image | A retained or suspended VM boots an older boot image that pulls the new gateway image |
+| `/octogee/scripts` (working directory) and `/octogee/scripts/entrypoints/vm-gateway-agent.ts` | `octo-gateway-agent` in the isolated gateway VM boot image. The image writes that file to start `vm-gateway-agent/`, copied to `/octogee/scripts/lib/vm-gateway-agent/` | A retained or suspended VM boots an older boot image that pulls the new gateway image |
 | `/octogee/scripts/secret-resolver.mjs` | The VM runtime bundle the fleet controller renders, the `octogee-gateway` chart, `core` (BYOT sync), and `openclaw.json` on gateway homes | Isolated gateways keep running older images while the controller and chart move ahead, and homes keep their `openclaw.json` |
 | `/octogee/scripts/libexec/source-transfer-launcher.py` | The fleet controller's source transfer job, run inside the source gateway's image | The source gateway's image can be older than the controller |
 | `/octogee/scripts/package.json` | `core`'s gateway restart probe and `gateway/apply-gateway-class-policy.mjs`, as the anchor they resolve modules from | Only its location is read |

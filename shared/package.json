@@ -270,6 +270,14 @@
       "types": "./dist/server/vm-routes.d.ts",
       "default": "./dist/server/vm-routes.js"
     },
+    "./server/desk-identity": {
+      "types": "./dist/server/desk-identity.d.ts",
+      "default": "./dist/server/desk-identity.js"
+    },
+    "./server/surge-openclaw-process": {
+      "types": "./dist/server/surge-openclaw-process.d.ts",
+      "default": "./dist/server/surge-openclaw-process.js"
+    },
     "./types/native-mobile": {
       "types": "./dist/types/native-mobile.d.ts",
       "default": "./dist/types/native-mobile.js"
@@ -471,6 +479,12 @@
       ],
       "server/vm-routes": [
         "dist/server/vm-routes.d.ts"
+      ],
+      "server/desk-identity": [
+        "dist/server/desk-identity.d.ts"
+      ],
+      "server/surge-openclaw-process": [
+        "dist/server/surge-openclaw-process.d.ts"
       ]
     }
   },

@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { createSurgeOpenClawProcessGate, type SurgeOpenClawProcessRequest, type SurgeOpenClawProcessSupervisorClient } from '../lib/surge-openclaw-process-gate.js';
+import { createSurgeOpenClawProcessGate } from '../lib/surge-openclaw-process-gate.js';
+import { type SurgeOpenClawProcessRequest, type SurgeOpenClawProcessSupervisorClient } from '@octogee/shared/server/surge-openclaw-process';
 import { createIsolatedSurgeGateWiring } from '../lib/fleet-provisioner.js';
 
 describe('held isolated target cleanup replay', () => {

@@ -2,7 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { migrateUserStores } from "../ops/migrate-user-stores.js";
 
 const client = vi.hoisted(() => ({ migrateUserStores: vi.fn(), permitNormal: vi.fn() }));
-vi.mock("../lib/surge-openclaw-process-gate.js", () => ({ createSurgeOpenClawProcessSupervisorClient: () => client }));
+vi.mock("@octogee/shared/server/surge-openclaw-process", () => ({ createSurgeOpenClawProcessSupervisorClient: () => client }));
 afterEach(() => { vi.resetAllMocks(); vi.restoreAllMocks(); });
 const env = { GATEWAY_CLASS: "isolated", GATEWAY_ID: "source", OPENCLAW_DIR: "/fixture" };
 

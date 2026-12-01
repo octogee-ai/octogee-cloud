@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 
 import { hydrateConfiguredUserBootstrap } from "../lib/configured-user-bootstrap.js";
-import { MalformedDeskFileError } from "../lib/desk-identity.js";
+import { MalformedDeskFileError } from "@octogee/shared/server/desk-identity";
 
 describe("configured user bootstrap", () => {
   it("materializes the exact workspace and project agent credentials required at boot", async () => {

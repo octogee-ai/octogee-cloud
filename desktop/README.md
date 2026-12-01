@@ -34,8 +34,8 @@ home disk at `/srv/octogee`, start Docker and the desktop, and start
 `octo-gateway-agent.service`. That service waits for the `gateway-id`,
 `gateway-image` and `octogee-api-url` metadata, pulls the gateway image with
 the VM's service account, and runs the VM gateway agent
-([`gateway-supervisor/entrypoints/vm-gateway-agent.ts`](../gateway-supervisor/entrypoints/vm-gateway-agent.ts),
-[`gateway-supervisor/lib/vm-gateway-agent/`](../gateway-supervisor/lib/vm-gateway-agent/)) from that
+([`vm-gateway-agent/`](../vm-gateway-agent/), which the gateway image carries at
+`/octogee/scripts/lib/vm-gateway-agent/`) from that
 image against the host Docker socket. The agent runs the gateway and
 gateway-edge containers. [`image/README.md`](image/README.md#what-runs-on-the-vm-at-boot)
 lists every unit.
@@ -96,7 +96,14 @@ npx vitest run __tests__/desktop-*.spec.ts __tests__/vm-gateway-agent
 ```
 
 Those specs run the Python tests under `image/` with `python3` and check the
-session scripts and image build scripts.
+session scripts and image build scripts. The VM agent's own specs run in its
+package:
+
+```bash
+cd vm-gateway-agent
+npm ci
+npm test
+```
 
 To run the session in Docker on an x86_64 Linux host:
 

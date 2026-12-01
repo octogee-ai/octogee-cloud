@@ -47,12 +47,13 @@ import {
   addUserToGateway,
   type UserLifecycleAdapter,
 } from "../lib/user-lifecycle.js";
-import { createSurgeOpenClawProcessGate, createSurgeOpenClawProcessSupervisorClient } from "../lib/surge-openclaw-process-gate.js";
+import { createSurgeOpenClawProcessGate } from "../lib/surge-openclaw-process-gate.js";
+import { createSurgeOpenClawProcessSupervisorClient } from "@octogee/shared/server/surge-openclaw-process";
 import type {
   SurgeOpenClawProcessGateState,
   SurgeOpenClawProcessRequest,
   SurgeOpenClawProcessSupervisorClient,
-} from "../lib/surge-openclaw-process-gate.js";
+} from "@octogee/shared/server/surge-openclaw-process";
 import type { SurgeReadinessGate } from "../lib/surge-readiness.js";
 import { openClawRuntimeUpdateGuard } from "../lib/openclaw-runtime-update-guard.js";
 import { _resetReconcileInFlightForTests, startReconcileLoop } from "../lib/reconcile-loop.js";

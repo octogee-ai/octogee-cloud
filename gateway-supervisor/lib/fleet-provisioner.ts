@@ -53,7 +53,7 @@ import {
   createSurgeOpenClawProcessSupervisorClient,
   type SurgeOpenClawProcessGateState,
   type SurgeOpenClawProcessSupervisorClient,
-} from "./surge-openclaw-process-gate.js";
+} from "@octogee/shared/server/surge-openclaw-process";
 import { startAfterSurgeReadiness } from "./surge-reconcile-gate.js";
 import type { DegradedSecretOwner, GatewayRpcClient } from "./gateway-rpc.js";
 import { agentIdsForMigration } from "./user-lifecycle-broker-adapter.js";

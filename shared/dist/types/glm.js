@@ -201,6 +201,7 @@ export const GATEWAY_DESKTOP_NODE_IDENTITY_DIR = "/run/octogee/desktop-node-iden
 export const GATEWAY_DESKTOP_NODE_IDENTITY_PATH = `${GATEWAY_DESKTOP_NODE_IDENTITY_DIR}/identity.json`;
 export const GATEWAY_DESKTOP_NODE_NAME = "octogee-desktop";
 export const GATEWAY_DESKTOP_RUNTIME_DIR = "/run/user/1000";
+export const GATEWAY_HOST_DESKTOP_AUTH_DIR = "/run/octogee-desktop-vnc";
 const GCE_INSTANCE_NAME_MAX = 63;
 const GCE_INSTANCE_NAME_HASH_LENGTH = 8;
 function fnv1a32Hex(input) {

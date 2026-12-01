@@ -4,7 +4,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { DESKTOP_HOME_PATHS } from '../lib/vm-gateway-agent/home-checkpoint';
 
 const browser = fileURLToPath(new URL('../../desktop/rootfs/usr/local/bin/octo-desktop-browser', import.meta.url));
 const temporaryHomes: string[] = [];
@@ -84,10 +83,6 @@ describe('desktop Chromium startup', () => {
     const forcedOff = fixture();
     forcedOff.recordEgressMode('desktop\n');
     expect(forcedOff.launch([], undefined, undefined, { OCTO_CHROMIUM_EGRESS_PROXY: '0' }).some((arg) => arg.startsWith('--proxy-server'))).toBe(false);
-  });
-
-  it('keeps the recorded egress mode in a home folder the VM checkpoint carries across image replacement', () => {
-    expect(DESKTOP_HOME_PATHS).toContain(EGRESS_MODE_DIR);
   });
 
   it('refuses to start Chromium on an unrecognised recorded egress mode', () => {

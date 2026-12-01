@@ -1,0 +1,303 @@
+import { isOperationAuditRecord, isOperationAuditRow, } from "@octogee/shared/types/glm";
+import { isUserReturnOperationIdFor } from "@octogee/shared/types/isolated-operation-ids";
+import { isSharedPoolSlotId } from "@octogee/shared/types/shared-gateway-pool";
+import { withActorEmails } from "../admin-journal-actor.js";
+import { withSourceRecoveryPending } from "../fleet-state-sections.js";
+import { assertResumableParkedOperation, ParkedOperationResumeRefused, parkedOperationViews, resumeParkedOperationInTransaction, } from "../operation-stall-park.js";
+import { migrationTransferTaskId, retargetedMigrationTransferId } from "../platform-state/migration-tasks.js";
+import { asStringOrNull, coerceNumberOrNull, OP_KIND_MIGRATE_USER, operationDocs, ROLLED_BACK_STATUS, } from "./shared.js";
+const ERR_OPERATION_NOT_FOUND = "operation not found";
+export const OPERATION_LOOKUP_MAX_IDS = 200;
+function parseOperationLookupIds(raw) {
+    if (raw === undefined)
+        return "ids is required: a comma-separated list of operation ids";
+    if (typeof raw !== "string")
+        return "ids must be given once, as a comma-separated list";
+    const ids = raw.split(",");
+    if (ids.some((id) => id === ""))
+        return "ids must not be empty or contain an empty operation id";
+    if (ids.length > OPERATION_LOOKUP_MAX_IDS)
+        return `ids holds ${ids.length} operation ids, more than ${OPERATION_LOOKUP_MAX_IDS}`;
+    if (new Set(ids).size !== ids.length)
+        return "ids must not repeat an operation id";
+    return ids;
+}
+function operationReadShape(record, sourceRecoveryPending) {
+    const [doc] = operationDocs([record]);
+    const shaped = shapeOperationsHistoryRecord(doc.id, doc.data());
+    const annotated = withSourceRecoveryPending(record, sourceRecoveryPending);
+    return "sourceRecoveryPending" in annotated ? { ...shaped, sourceRecoveryPending: annotated.sourceRecoveryPending } : shaped;
+}
+async function readReturnKeysTransferTarget({ migrationTasks }, input, migrationId, expectedTarget) {
+    const taskId = migrationTransferTaskId({ migrationId, mode: "keys" });
+    const task = await migrationTasks.get(taskId);
+    if (!task)
+        return undefined;
+    if (task.kind !== "gateway-rsync-transfer" || task.migrationId !== migrationId ||
+        task.slug !== input.userSlug || task.sourceGatewayId !== input.fromGatewayId ||
+        task.mode !== "keys" || !isSharedPoolSlotId(task.targetGatewayId) ||
+        (expectedTarget !== undefined && task.targetGatewayId !== expectedTarget)) {
+        throw new Error(`return transfer task ${taskId} does not match its lease operation`);
+    }
+    return task.targetGatewayId;
+}
+export async function retryTransferTargetGatewayId(store, operation) {
+    const { input, id } = operation;
+    if (operation.kind !== "migrate-user" || operation.origin !== "automatic" ||
+        operation.createdBy !== "glm-controller-placement-policy" ||
+        !["failed", ROLLED_BACK_STATUS].includes(operation.status) || !operation.retryRequestedAt ||
+        input.source !== "builder-activation-lease" || !isUserReturnOperationIdFor(id, input.fromGatewayId)) {
+        return undefined;
+    }
+    const migrationId = `mig-${id}`;
+    const currentTarget = input.toGatewayId;
+    if (isSharedPoolSlotId(currentTarget) && operation.gatewayId === currentTarget) {
+        const retargeted = retargetedMigrationTransferId(migrationId, currentTarget);
+        const target = await readReturnKeysTransferTarget(store, input, retargeted, currentTarget);
+        if (target !== undefined)
+            return target;
+    }
+    return readReturnKeysTransferTarget(store, input, migrationId);
+}
+function shapeInvalidOperationAuditHistoryRecord(id, data) {
+    return {
+        id,
+        recordType: "audit",
+        invalid: true,
+        schemaVersion: typeof data.schemaVersion === "number" ? data.schemaVersion : null,
+        status: "invalid",
+        lifecycleStage: "invalid",
+        createdAt: typeof data.createdAt === "number" && Number.isFinite(data.createdAt)
+            ? data.createdAt
+            : 0,
+        completedAt: null,
+        error: "Unsupported or malformed operation audit record",
+    };
+}
+function shapeAuditHistoryPreCreatedAtFields(data) {
+    return {
+        ...(data.aliasOutcomes ? { aliasOutcomes: data.aliasOutcomes } : {}),
+        ...(data.releaseRollout ? { releaseRollout: data.releaseRollout } : {}),
+        ...(data.testProvenance ? { testProvenance: data.testProvenance } : {}),
+        ...(data.outcome ? { outcome: data.outcome } : {}),
+        ...(data.partialOutcome ? { partialOutcome: data.partialOutcome } : {}),
+    };
+}
+function shapeAuditHistoryActionFields(data) {
+    return {
+        ...(data.actionClaimId ? { actionClaimId: data.actionClaimId } : {}),
+        ...(data.actionStartedAt !== undefined ? { actionStartedAt: data.actionStartedAt } : {}),
+        ...(data.actionRecoveryCount !== undefined
+            ? { actionRecoveryCount: data.actionRecoveryCount }
+            : {}),
+    };
+}
+function shapeAuditHistoryErrorField(data) {
+    return {
+        ...(typeof data.error === "string" ? { error: data.error } : {}),
+    };
+}
+function shapeValidOperationAuditHistoryRecord(id, data) {
+    return {
+        id,
+        recordType: data.recordType,
+        schemaVersion: data.schemaVersion,
+        status: data.status,
+        lifecycleStage: data.lifecycleStage,
+        idempotencyKey: data.idempotencyKey,
+        mutationFingerprint: data.mutationFingerprint,
+        mutation: data.mutation,
+        kind: data.mutation.kind,
+        actor: data.actor,
+        createdBy: data.actor,
+        forced: data.forced,
+        what: data.what,
+        why: data.why,
+        target: data.target,
+        preActionStatus: data.preActionStatus,
+        aliasPlan: data.aliasPlan,
+        ...shapeAuditHistoryPreCreatedAtFields(data),
+        createdAt: data.createdAt,
+        ...shapeAuditHistoryActionFields(data),
+        completedAt: data.completedAt,
+        ...shapeAuditHistoryErrorField(data),
+    };
+}
+function isUnresolvedMigrationFailure(data) {
+    return data.kind === OP_KIND_MIGRATE_USER && (data.status === "failed" || data.status === ROLLED_BACK_STATUS);
+}
+async function listUnresolvedOperationDocs(store, limit) {
+    const [inFlight, assignments] = await Promise.all([
+        store.journal.operations.listByStatus(["pending", "running"]),
+        store.gateways.assignments.listAll(),
+    ]);
+    const inFlightIds = new Set(inFlight.map((operation) => operation.id));
+    const pointed = new Set();
+    for (const assignment of assignments) {
+        const operationId = asStringOrNull(assignment.updatedByOperationId);
+        if (operationId && !inFlightIds.has(operationId))
+            pointed.add(operationId);
+    }
+    const pointedOperations = await store.journal.operations.getMany([...pointed]);
+    const pointedFailures = [...pointedOperations.values()].filter((operation) => isUnresolvedMigrationFailure({ ...operation }));
+    const createdAt = (operation) => coerceNumberOrNull(operation.createdAt) ?? 0;
+    const newestFirst = (operations) => operations.sort((a, b) => createdAt(b) - createdAt(a));
+    const inFlightCapped = newestFirst([...inFlight]).slice(0, limit);
+    return operationDocs(newestFirst([...pointedFailures, ...inFlightCapped]));
+}
+const JOURNAL_STATUS_FILTERS = [
+    "pending",
+    "running",
+    "succeeded",
+    "failed",
+    ROLLED_BACK_STATUS,
+    "recorded",
+    "in-progress",
+    "completed",
+];
+const JOURNAL_SCAN_PAGE_SIZE = 100;
+function isJournalStatusFilter(value) {
+    return JOURNAL_STATUS_FILTERS.includes(value);
+}
+async function listJournalDocsWithStatus(store, status, limit) {
+    const matching = [];
+    let after = null;
+    do {
+        const page = await store.journal.listRecent(after === null ? { limit: JOURNAL_SCAN_PAGE_SIZE } : { limit: JOURNAL_SCAN_PAGE_SIZE, after });
+        for (const record of page.items) {
+            if (record.status !== status)
+                continue;
+            matching.push(record);
+            if (matching.length === limit)
+                return operationDocs(matching);
+        }
+        after = page.next;
+    } while (after !== null);
+    return operationDocs(matching);
+}
+async function listOperationDocsForStatus(store, status, limit) {
+    if (status === undefined)
+        return operationDocs((await store.journal.listRecent({ limit })).items);
+    if (status === "unresolved")
+        return listUnresolvedOperationDocs(store, limit);
+    return listJournalDocsWithStatus(store, status, limit);
+}
+export function shapeOperationsHistoryRecord(id, data) {
+    if (isOperationAuditRow(data) && !isOperationAuditRecord(data)) {
+        return shapeInvalidOperationAuditHistoryRecord(id, data);
+    }
+    if (isOperationAuditRecord(data)) {
+        return shapeValidOperationAuditHistoryRecord(id, data);
+    }
+    return { id, ...data };
+}
+export function addAdminParkedOperationRoutes(router, deps, runAdminFleetMutation) {
+    const { store } = deps;
+    router.get("/operations/parked", async (_req, res, next) => {
+        try {
+            const active = await store.journal.operations.listByStatus(["pending", "running"]);
+            const now = Date.now();
+            res.json({ operations: parkedOperationViews(active, now), generatedAt: new Date(now).toISOString() });
+        }
+        catch (error) {
+            next(error);
+        }
+    });
+    router.post("/operations/:id/resume-parked", async (req, res, next) => {
+        try {
+            const operationId = req.params.id;
+            const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+            if (reason.length === 0) {
+                res.status(400).json({ error: "a reason is required to resume a parked operation" });
+                return;
+            }
+            const actor = req.uid;
+            if (!actor) {
+                res.status(403).json({ error: "Authenticated operator identity is required" });
+                return;
+            }
+            const park = assertResumableParkedOperation(await store.journal.operations.get(operationId), operationId);
+            const resumed = await runAdminFleetMutation({
+                req, what: "resume a parked operation", why: reason,
+                target: { operationId }, preActionStatus: { park },
+                mutation: { kind: "resume-parked-operation", operationId, parkedAt: park.parkedAt },
+                idempotencyScope: `resume-parked-operation:${operationId}:${park.parkedAt}`,
+                action: (claim) => store.transaction({ label: "admin-resume-parked-operation" }, (tx) => resumeParkedOperationInTransaction(tx, {
+                    operationId, parkedAt: park.parkedAt, actor, reason, auditId: claim.auditId, now: Date.now(),
+                })),
+            });
+            res.status(202).json({ operationId, park: resumed });
+        }
+        catch (error) {
+            if (error instanceof ParkedOperationResumeRefused) {
+                res.status(/does not exist/.test(error.message) ? 404 : 409).json({ error: error.message });
+                return;
+            }
+            next(error);
+        }
+    });
+}
+export function addAdminOperationReadRoutes(router, deps) {
+    const { accounts, store } = deps;
+    router.get("/operations", async (req, res, next) => {
+        try {
+            const limit = Math.min(100, Math.max(1, parseInt(req.query.limit ?? "25", 10)));
+            const status = req.query.status;
+            if (status !== undefined && status !== "unresolved" && !isJournalStatusFilter(status)) {
+                res.status(400).json({
+                    error: `status must be omitted, "unresolved", or one of: ${JOURNAL_STATUS_FILTERS.join(", ")}`,
+                    got: status,
+                });
+                return;
+            }
+            const docs = await listOperationDocsForStatus(store, status, limit);
+            const operations = await withActorEmails(accounts, docs.map((doc) => shapeOperationsHistoryRecord(doc.id, doc.data())));
+            res.json({ operations, generatedAt: new Date().toISOString() });
+        }
+        catch (e) {
+            next(e);
+        }
+    });
+    router.get("/operations/lookup", async (req, res, next) => {
+        try {
+            const ids = parseOperationLookupIds(req.query.ids);
+            if (typeof ids === "string") {
+                res.status(400).json({ error: ids });
+                return;
+            }
+            const { present, missing } = await store.transaction({ label: "admin-operation-lookup", readOnly: true }, async (tx) => {
+                const found = await tx.journal.operations.getMany(ids);
+                const present = await Promise.all(ids.flatMap((id) => {
+                    const record = found.get(id);
+                    if (record === undefined)
+                        return [];
+                    return [retryTransferTargetGatewayId(tx, record).then(targetGatewayId => {
+                            const shaped = operationReadShape(record, deps.placement?.schedulerHandoffAwaitingRelease);
+                            return targetGatewayId ? { ...shaped, retryTransferTargetGatewayId: targetGatewayId } : shaped;
+                        })];
+                }));
+                return { present, missing: ids.filter(id => !found.has(id)) };
+            });
+            const operations = await withActorEmails(accounts, present);
+            res.json({ operations, missing, generatedAt: new Date().toISOString() });
+        }
+        catch (e) {
+            next(e);
+        }
+    });
+    router.get("/operations/:id", async (req, res, next) => {
+        try {
+            const id = req.params.id;
+            const record = await store.journal.getRecord(id);
+            if (!record) {
+                res.status(404).json({ error: ERR_OPERATION_NOT_FOUND, operationId: id });
+                return;
+            }
+            const [operation] = await withActorEmails(accounts, [operationReadShape(record, deps.placement?.schedulerHandoffAwaitingRelease)]);
+            res.json({ operation });
+        }
+        catch (e) {
+            next(e);
+        }
+    });
+}

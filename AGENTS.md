@@ -37,7 +37,8 @@ llm-broker/        @octogee/llm-broker: the model broker that holds provider key
 gateway-edge/      sidecar in each gateway pod
 gateway-router/    the gateway router: sends public /g/<gatewayId>/* traffic to that gateway's edge sidecar
 mattermost-callback-router/  signs Mattermost callbacks and slash commands and forwards them to the gateway or platform API
-gateway-supervisor/ the gateway supervisor: everything the gateway image runs besides OpenClaw (boot steps, runners, the VM agent)
+gateway-supervisor/ the gateway supervisor: the gateway pod's boot steps and runners, shipped in the gateway image
+vm-gateway-agent/  the VM agent on an isolated gateway's virtual machine, shipped in the gateway image
 scripts/           operator tools (ops/), CI (ci/), setup scripts, and the repository specs (__tests__/)
 gateway/           the gateway image: OpenClaw, its plugins (extensions/) and the pod entrypoint
 desktop/           the isolated gateway VM image

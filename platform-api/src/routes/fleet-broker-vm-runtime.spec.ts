@@ -80,7 +80,7 @@ describe("POST /internal/fleet/vm-runtime", () => {
     const docs = { [BUNDLE]: bundle, [RUNTIME]: runtime({ vm: { instanceId: "4242" } }), "gateways/b-x": root };
     const lease = {
       leaseId: "bob-2", generation: 2, status: "activating", targetGatewayId: "b-x", sourceGatewayId: "shared-1",
-      builderSlug: "bob", activationOperationId: "builder-activate-b-x-g2",
+      builderSlug: "bob", sourceAssignmentEpoch: 4, activationOperationId: "builder-activate-b-x-g2",
     };
     const user = (gatewayId: string, activationLease: Record<string, unknown> = lease) => ({
       username: "bob", provisioning: { openclaw: { gatewayId, activationLease } },
@@ -98,6 +98,14 @@ describe("POST /internal/fleet/vm-runtime", () => {
     expect(heartbeat.documents.reads).not.toContain("users/uid-bob");
 
     expect(await signal({ "users/uid-bob": user("shared-1") })).toEqual(deferred);
+    const oldLease = { ...lease, builderSlug: undefined };
+    const sourcePath = "gateways/shared-1/assignments/uid-bob";
+    const source = { uid: "uid-bob", slug: "bob", gatewayId: "shared-1", source: "onboarding", state: "serving", epoch: 4 };
+    const oldOwner = { "users/uid-bob": user("shared-1", oldLease) };
+    expect(await signal(oldOwner)).toEqual(periodic);
+    expect(await signal({ ...oldOwner, [sourcePath]: source })).toEqual(deferred);
+    expect(await signal({ ...oldOwner, [sourcePath]: { ...source, epoch: 5 } })).toEqual(periodic);
+    expect(await signal({ ...oldOwner, [sourcePath]: { ...source, state: "quiescing" } })).toEqual(periodic);
     expect(await signal({ "users/uid-bob": user("shared-1", {
       ...lease, status: "provisioning", activationOperationId: undefined,
     }) })).toEqual(deferred);

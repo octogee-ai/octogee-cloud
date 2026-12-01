@@ -35,7 +35,7 @@ import {
   type IsolatedLifecycleDeps,
   type LifecycleMode,
 } from "./inputs.js";
-import { exactLeaseFence, userAllowsInteractiveAccess } from "./lease.js";
+import { exactLeaseFence, userAllowsInteractiveAccess, withActivationRequestSnapshot } from "./lease.js";
 import { retireOwnedIsolatedGateway } from "./retirement.js";
 import { enqueueDemandGuestRelease } from "../parked-gateway-prewarm.js";
 import { GUEST_RELEASE_MODE, guestReleaseImagesMatch, guestReleaseInstalled, hasCompleteGuestRelease } from "./guest-release.js";
@@ -121,6 +121,7 @@ function allocationLeaseMatches(
   return lease.leaseId === request.leaseId &&
     lease.generation === request.generation &&
     lease.status === "requested" &&
+    (lease.builderSlug === undefined || lease.builderSlug === request.builderSlug) &&
     lease.targetGatewayId === undefined &&
     lease.sourceGatewayId === request.sourceGatewayId &&
     lease.sourceAssignmentEpoch === request.sourceAssignmentEpoch;
@@ -283,8 +284,13 @@ async function assertParkedGatewayRuntimeUnfenced(
   }
 }
 
-function provisioningLease(lease: UserActivationLease, targetGatewayId: string, now: number): UserActivationLease {
-  return { ...lease, status: "provisioning", targetGatewayId, provisionedAt: now };
+function provisioningLease(
+  lease: UserActivationLease,
+  builderSlug: string,
+  targetGatewayId: string,
+  now: number,
+): UserActivationLease {
+  return { ...withActivationRequestSnapshot(lease, builderSlug), status: "provisioning", targetGatewayId, provisionedAt: now };
 }
 
 function assertParkedRootResumable(input: {
@@ -409,7 +415,7 @@ async function resumeParkedIsolatedGateway(
       }, { revision: stored!.revision });
       await transaction.users.records.setActivationLease(
         request.uid,
-        provisioningLease(lease, parked.gatewayId, now),
+        provisioningLease(lease, request.builderSlug, parked.gatewayId, now),
         exactLeaseFence(lease, ["requested"]),
       );
     }));
@@ -663,7 +669,7 @@ export async function allocateIsolatedGateway(
     });
     await transaction.users.records.setActivationLease(
       request.uid,
-      provisioningLease(lease, gatewayId, now),
+      provisioningLease(lease, request.builderSlug, gatewayId, now),
       exactLeaseFence(lease, ["requested"]),
     );
   }));

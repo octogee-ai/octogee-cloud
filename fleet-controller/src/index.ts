@@ -20,11 +20,8 @@ import { createHomeCopyClient } from "./lib/compute-home-copy.js";
 import type { ComputeRequest } from "./lib/compute-vm.js";
 import { assertIsolatedRuntimeStorage } from "./isolated-runtime-storage.js";
 import {
-  ISOLATED_POD_BLOCKER_OBSERVE_MS,
   ensureIsolatedPodHome,
   isolatedPodHomeSizeGiB,
-  readIsolatedPodBlocker,
-  startIsolatedPodBlockerObserver,
 } from "./isolated-pod-home.js";
 import { runNormalFleetMutation } from "@octogee/core/normal-fleet-mutation";
 import { platformStateStoreFromEnvironment, MissingRecordError, type WorkspaceProject, type FleetHeartbeatReport, type FleetRegistryRecord, type GatewayRoot, type OpaqueMap, type GatewayRootFields, type OperationRecord, type PlatformStateStore, type PlatformStateTransaction, type Stored, type FleetRegistryInventory } from "@octogee/core/platform-state";
@@ -68,7 +65,6 @@ import {
 } from "@octogee/shared/types/image-tag";
 import {
   createBackgroundGatewayRecovery,
-  startGatewayHeartbeatPoller,
   type GatewayHeartbeatPollerDeps,
   heartbeatRecordFrom,
 } from "./gateway-heartbeat-poller.js";
@@ -209,7 +205,7 @@ import {
 import { createRestartGatewayHandler } from "./handlers/restart-gateway.js";
 import { recoverSharedSourceRuntime } from "./lib/shared-source-runtime.js";
 import { recoverSharedRestoreRuntime } from "./lib/shared-restore-runtime.js";
-import { schedulerHandoffAwaitingRelease, startSchedulerHandoffRelease } from "./scheduler-handoff-release.js";
+import { schedulerHandoffAwaitingRelease } from "./scheduler-handoff-release.js";
 import { createRecycleGatewayHandler } from "./handlers/recycle-gateway.js";
 import { createParkedPrewarmHandler } from "./handlers/parked-prewarm.js";
 import { guestReleaseInstalled, hasCompleteGuestRelease, PARKED_PREWARM_KIND } from "@octogee/core/isolated-gateway-lifecycle";
@@ -246,7 +242,7 @@ import {
   type AdminUserSpendDeps,
 } from "@octogee/core/admin-user-directory-router";
 import { createMattermostChannelHost, type ManagedChannelHost } from "@octogee/core/channel-host";
-import { createGiteaGitHost, type GitKeyHolders, type GitKeySweepMode } from "@octogee/core/git-host";
+import { createGiteaGitHost } from "@octogee/core/git-host";
 import type { UserAccountReader } from "@octogee/core/user-account";
 import { platformStateUserAccountReader, platformStateUserAccounts } from "@octogee/core/platform-state-user-accounts";
 import { createUnmountFromGateway } from "./lib/user-ops/unmount-gateway.js";
@@ -289,7 +285,6 @@ import {
   gatewayAuthorizationFromRootDocument,
   readGatewayArtifactInStore,
   readGatewayAuthorizationInStore,
-  type GatewayArtifact,
   type GatewayRootReader,
   type GatewayRuntimeReader,
   type GatewayStateReader,
@@ -332,7 +327,6 @@ import {
 } from "@octogee/core/fleet-state";
 import type { SizingKeyReader } from "@octogee/core/sizing-key";
 import {
-  provisionGatewayAuthSecret,
   deleteSecret,
   readSecretWithLabels,
   isSecretNotFound,
@@ -340,7 +334,6 @@ import {
 } from "@octogee/core/secret-store";
 import {
   createCentralReleaseAuthority,
-  listGatewayBuilds,
 } from "@octogee/core/artifact-registry";
 import {
   deploymentSettingsForRuntime,
@@ -350,9 +343,8 @@ import { revokeAllConnectorGrantsForUser } from "@octogee/core/connector-revocat
 import { CONNECTOR_OAUTH_REVOCATION_TARGETS } from "@octogee/shared/types/connectors";
 import { projectRepoSourceFromDoc } from "@octogee/shared/types/project";
 import { GoogleAuth } from "google-auth-library";
-import { startHttpServer, type ProductAdminRoutes } from "./http-server.js";
-import type { AdminUserHome, HomeServiceJournal } from "./admin-isolated-capabilities.js";
-import { createCloudLoggingSource } from "./cloud-logging-source.js";
+import { type ProductAdminRoutes } from "./http-server.js";
+import type { HomeServiceJournal } from "./admin-isolated-capabilities.js";
 import { createConnectorSecretDecryptor } from "./connector-secret-decryption.js";
 import {
   assertUserRestoreNotInProgress,
@@ -371,33 +363,27 @@ import { startDisruptionObserver } from "./disruption-observer.js";
 import { createLogger, debugFromEnv } from "./lib/logger.js";
 import {
   assignedSlugsFromUserMirror,
-  createFleetInformer,
   type FleetInformer,
 } from "./fleet-informer.js";
-import { recoverControllerOrphanedOperations, startStuckOpReaper } from "./stuck-op-reaper.js";
-import { STALLED_OPERATION_OBSERVE_MS, startStalledOperationObserver } from "./operation-stall.js";
-import { createStrandedSourceRetry } from "./stranded-source-retry.js";
+import { recoverControllerOrphanedOperations } from "./stuck-op-reaper.js";
 import { claimCrashLoopEviction } from "./surge-crashloop-eviction.js";
-import { startNativeReturnHoldReaper } from "./native-return-hold-reaper.js";
-import {
-  parseGiteaGatewayKeyGcMode,
-  readFleetLiveKeyHolders,
-  readLiveKeyHoldersReleasingDead,
-  startGiteaGatewayKeyGc,
-} from "./gitea-gateway-key-gc.js";
-import { startHelmRecoverySweeper } from "./helm-recovery-sweeper.js";
 import { resumeOrphanedRunningOps } from "./resume-orphaned-ops.js";
 import { computeChartFingerprint } from "./chart-fingerprint.js";
 import { startSharedGatewayRetirementLoop } from "./shared-gateway-retirement-loop.js";
-import { createPlacementAutomationGate } from "@octogee/core/placement-automation-handoff";
 import { gatewayDeploymentSettings, installedSharedReleaseReader } from "./shared-release-selection.js";
-import { startPlacement, type PlacementProductDeps, type PlacementProductFactory } from "./placement-product.js";
+import { type PlacementProductFactory } from "./placement-product.js";
 import { startReconcileLoop, type ReconcileTickRequests } from "./background/reconciler.js";
 import { operationFromRecord, startOperationWorkerLoop } from "./background/operation-worker.js";
 import { OPERATION_QUEUE_DRAIN_MS_DEFAULT, startOperationQueueDrainLoop } from "./background/operation-queue-drain.js";
 export { GATEWAY_RECHECK_MS } from "./background/reconciler.js";
 export { reconcileRelevantDeliveryGatewayIds, reconcileRelevantRootDeliveryGatewayIds } from "./background/reconciler.js";
 export { OPERATION_QUEUE_DRAIN_MS_DEFAULT } from "./background/operation-queue-drain.js";
+import {
+  startControllerTasks,
+  type ControllerBackgroundTasksInput,
+  type ControllerStopper,
+  type ControllerTaskComposition,
+} from "./background/controller-tasks.js";
 import {
   platformGatewayArtifactFromEnvironment,
   writePlatformReleaseRecord,
@@ -2286,275 +2272,39 @@ export function heartbeatPollInstanceIds(records: readonly FleetRegistryRecord[]
   }).map(record => record.gatewayId);
 }
 
-type ControllerStopper = () => void;
-
-interface ControllerBackgroundTasksDeps {
-  addProductAdminRoutes?: ProductAdminRoutes;
-  userAccounts: UserAccounts;
-  discoverDeletionProductContext?: ((uid: string) => Promise<ProductContext>) | undefined;
-  productAdminUserDetail?: AdminUserProductDetail | undefined;
-  accounts: UserAccountReader;
-  userDirectory: AdminUserDirectorySource;
-  userSpend: AdminUserSpendDeps | null;
-  adminIdentity: IdentityProvider;
-  policyInputs: UserPolicyInputsSource;
-  placement?: PlacementProductFactory | undefined;
-  sizing: ReturnType<typeof controllerSizingReaders>;
-  suspendSignIn: (uid: string) => Promise<void>;
-  deps: ControllerDeps;
-  helm: HelmRunner;
-  fleetControllerPrivateKey: string;
-  platformArtifact: GatewayArtifact;
-  controllerStartedAt: number;
-  readInstalledSharedRelease: ReturnType<typeof installedSharedReleaseReader>;
-  provisioning: ProvisioningServiceRuntime | null;
-}
-
-function adminUserHome(store: PlatformStateStore, spec: NonNullable<typeof GATEWAY_VM_SPEC>): AdminUserHome {
-  return { environment: VM_ENVIRONMENT, subnetwork: spec.subnetwork, nativeZones: spec.zones, services: (journal) => createUserHomeServices(store, log, journal) };
-}
-
-function placementUserHome(store: PlatformStateStore): PlacementProductDeps["userHome"] {
-  if (!GATEWAY_VM_SPEC) return undefined;
-  const homeServices = createUserHomeServices(store, log);
+function controllerTaskComposition(): ControllerTaskComposition<ControllerDeps> {
   return {
-    environment: VM_ENVIRONMENT,
-    subnetwork: GATEWAY_VM_SPEC.subnetwork,
-    nativeZones: GATEWAY_VM_SPEC.zones,
-    ...homeServices.provider,
-    copy: homeServices.copy,
-  };
-}
-
-const GITEA_GATEWAY_KEY_GC_INTERVAL_MS = 60_000;
-const GITEA_GATEWAY_KEY_GC_MAX_CALLS_PER_TICK = 480;
-const GITEA_GATEWAY_KEY_GC_MIN_CALL_INTERVAL_MS = 100;
-const GITEA_GATEWAY_KEY_GC_GRACE_MS = 10 * 60 * 1000;
-const DEAD_GIT_KEY_HOLDER_MIN_ABSENCE_MS = 10 * 60 * 1000;
-
-function releasingDeadKeyHolders(
-  read: () => Promise<GitKeyHolders>,
-  provisioning: ProvisioningServiceRuntime | null,
-  mode: GitKeySweepMode,
-  log: (message: string) => void,
-): () => Promise<GitKeyHolders> {
-  if (provisioning === null) return read;
-  return readLiveKeyHoldersReleasingDead(read, { keys: provisioning.client, mode, minAbsenceMs: DEAD_GIT_KEY_HOLDER_MIN_ABSENCE_MS, now: () => Date.now(), log });
-}
-
-function adminNativeReturnOptions(deps: ControllerDeps) {
-  return {
-    heldNativeReturnRepairAvailable: deps.heldNativeReturnRepairAvailable,
-    sharedHeldReturnMaintenance: deps.sharedHeldReturnMaintenance,
-    observeHeldNativeStoppedOriginal: deps.observeHeldNativeStoppedOriginal,
-    observeHeldNativeOriginalRestart: deps.observeHeldNativeOriginalRestart,
-    requestNativeReturnSourceRecovery: deps.requestNativeReturnSourceRecovery,
-  };
-}
-
-function stalledOperationObserverDeps(store: PlatformStateStore) {
-  return { store, namespace: NAMESPACE, log, intervalMs: STALLED_OPERATION_OBSERVE_MS, now: () => Date.now() };
-}
-
-export function startControllerBackgroundTasks({
-  addProductAdminRoutes,
-  userAccounts,
-  discoverDeletionProductContext,
-  productAdminUserDetail,
-  accounts,
-  userDirectory,
-  userSpend,
-  adminIdentity,
-  policyInputs,
-  placement,
-  sizing,
-  suspendSignIn,
-  deps,
-  helm,
-  fleetControllerPrivateKey,
-  platformArtifact,
-  controllerStartedAt,
-  readInstalledSharedRelease,
-  provisioning,
-}: ControllerBackgroundTasksDeps): ControllerStopper[] {
-  if (!deps.kubeOps) {
-    throw new Error("controller background tasks require Kubernetes operations");
-  }
-  const informer = createFleetInformer({ store: deps.store, log });
-  const stopReconciler = startReconciler({ ...deps, informer });
-  const stopWorker = startOperationWorker(deps, informer);
-  const stopOperationQueueDrain = startOperationQueueDrain(deps);
-  const stopPoller = startGatewayHeartbeatPoller(
-    buildGatewayHeartbeatPollerDeps(deps.store, log, fleetControllerPrivateKey, informer),
-    GATEWAY_HEARTBEAT_POLL_MS,
-  );
-  const migrationClient = createMigrationClientUser(deps.store, fleetControllerPrivateKey, log);
-  const strandedSourceGateway = buildStrandedSourceGateway(deps.store, migrationClient);
-  const stopStuckOpReaper = startStuckOpReaper({
-    store: deps.store,
-    log,
-    intervalMs: 60_000,
-    stalenessMs: 15 * 60 * 1000,
-    now: () => Date.now(),
-    controllerStartedAt,
-    restoreStrandedSources: createStrandedSourceRetry({ store: deps.store, ...strandedSourceGateway, log, now: () => Date.now() }).start,
-  });
-  const stopStalledOperationObserver = startStalledOperationObserver(stalledOperationObserverDeps(deps.store));
-  const stopSchedulerHandoffRelease = startSchedulerHandoffRelease({
-    store: deps.store,
-    log,
-    intervalMs: 60_000,
-    now: () => Date.now(),
-    migrationIdForOperation,
-    gatewayExists: async (gatewayId) => (await deps.store.fleetRegistry.get(gatewayId)) !== null,
-    scheduler: async (gatewayId, request) => {
-      const url = await resolveGatewayFleetUrl(deps.store, gatewayId);
-      return migrationClient(() => url).scheduler({ ...request, gatewayId });
-    },
-  });
-  const stopNativeReturnHoldReaper = startNativeReturnHoldReaper({
-    store: deps.store,
-    vm: createGatewayComputeClient(deps.store, log),
-    informer,
-    log,
-    intervalMs: 60_000,
-    now: () => Date.now(),
-  });
-  const kubeOps = deps.kubeOps;
-  const keySweepApiUrl = requireEnv("GIT_API_URL", "the Gitea gateway key sweep requires it");
-  const keySweepToken = requireEnv("GIT_API_TOKEN", "the Gitea gateway key sweep requires it");
-  const keySweepMode = parseGiteaGatewayKeyGcMode(process.env.GITEA_GATEWAY_KEY_GC_MODE);
-  const readLiveKeyHolders = () => readFleetLiveKeyHolders({
-    informer,
-    store: deps.store,
-    readGatewayPodDiagnosticsBatch: (gatewayIds) =>
-      kubeOps.readGatewayPodDiagnosticsBatch({ namespace: NAMESPACE, gatewayIds }),
-  });
-  const stopGiteaGatewayKeyGc = startGiteaGatewayKeyGc({
-    git: createGiteaGitHost({
-      apiBaseUrl: keySweepApiUrl,
-      token: () => keySweepToken,
-    }),
-    readLiveKeyHolders: releasingDeadKeyHolders(readLiveKeyHolders, provisioning, keySweepMode, log),
-    mode: keySweepMode,
-    maxCallsPerTick: GITEA_GATEWAY_KEY_GC_MAX_CALLS_PER_TICK,
-    minCallIntervalMs: GITEA_GATEWAY_KEY_GC_MIN_CALL_INTERVAL_MS,
-    graceMs: GITEA_GATEWAY_KEY_GC_GRACE_MS,
-    intervalMs: GITEA_GATEWAY_KEY_GC_INTERVAL_MS,
-    now: () => Date.now(),
-    sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-    log,
-  });
-  const stopIsolatedPodBlockerObserver = startIsolatedPodBlockerObserver({
-    store: deps.store,
-    readBlocker: (gatewayId) =>
-      readIsolatedPodBlocker({ runKubectl: spawnKubectl, namespace: NAMESPACE }, { gatewayId, now: Date.now() }),
-    now: () => Date.now(),
-    log,
-    intervalMs: ISOLATED_POD_BLOCKER_OBSERVE_MS,
-  });
-  const stopHelmRecoverySweeper = startHelmRecoverySweeper({
-    listPending: () => helm.listPendingReleases({ namespace: NAMESPACE }),
-    isRecoverableRevision: (gatewayId) => isRecoverableGatewayRelease(deps.store, gatewayId),
-    recover: (gatewayId) => runGatewayRuntimeExclusive(async () => {
-      if (!(await isRecoverableGatewayRelease(deps.store, gatewayId)) || !(await gatewayRuntimeMutationAllowed(deps.store, gatewayId))) {
-        throw new Error('gateway Helm recovery authority unavailable');
-      }
-      return helm.recoverRelease({ namespace: NAMESPACE, gatewayId });
-    }),
-    now: () => Date.now(),
-    staleMs: HELM_RECOVERY_STALE_MS,
-    intervalMs: HELM_RECOVERY_SWEEP_MS,
-    log,
-  });
-  const userHome = placement ? placementUserHome(deps.store) : undefined;
-  const stopPlacement = startPlacement(placement, {
-    store: deps.store,
-    placementAutomation: createPlacementAutomationGate({
-      store: deps.store,
-      now: () => Date.now(),
-      log,
-      warn: (message) => logger.warn(message),
-    }),
-    informer,
-    policyInputs,
-    readSizingKey: sizing.readSizingKey,
     namespace: NAMESPACE,
-    platformArtifact, readInstalledSharedRelease,
-    now: () => Date.now(),
     log,
-    error: (message) => logger.error(message),
-    debug: (message) => logger.debug(message),
-    ensureAuthSecret: deps.ensureGatewayAuthSecret,
-    readGatewayPodDiagnostics: deps.kubeOps.readGatewayPodDiagnostics,
-    readGatewayPodDiagnosticsBatch: deps.kubeOps.readGatewayPodDiagnosticsBatch,
-    observeEphemeralNodeExclusion: observeEphemeralNodeWithCompute(deps.store, log),
-    ...(userHome ? { userHome } : {}),
-  });
-  const stopDisruptionObserver = deps.startDisruptionObserver?.() ?? (() => undefined);
-  const decryptConnectorSecret = createConnectorSecretDecryptor();
-  const stopHttp = startHttpServer({
-    addProductAdminRoutes,
-    userAccounts,
-    discoverDeletionProductContext,
-    productAdminUserDetail,
-    userSignIn: buildUserSignInHosts(log),
-    store: deps.store,
-    accounts,
-    userDirectory,
-    userSpend,
-    log,
-    port: HTTP_PORT,
-    identity: adminIdentity,
-    provisionGatewayAuthSecret,
-    listGatewayBuilds,
-    ...CENTRAL_RELEASE_ROUTE_DEPS,
-    platformArtifact, readInstalledSharedRelease,
-    controllerStartedAt,
-    provisioning: provisioning?.client ?? null,
-    gatewayGitKeys: provisioning?.client ?? null,
-    provisioningReadiness: provisioning?.sync.readiness,
-    provisioningSync: provisioning?.sync,
-    readGatewayPodDiagnostics: (gatewayId) =>
-      kubeOps.readGatewayPodDiagnostics({ namespace: NAMESPACE, gatewayId }),
-    readGatewayPodDiagnosticsBatch: (gatewayIds) =>
-      kubeOps.readGatewayPodDiagnosticsBatch({ namespace: NAMESPACE, gatewayIds }),
-    ...adminNativeReturnOptions(deps),
-    strandedSource: strandedSourceGateway,
-    ...(GATEWAY_VM_SPEC ? { userHome: adminUserHome(deps.store, GATEWAY_VM_SPEC) } : {}),
-    readHostedSizingKey: sizing.readHostedSizingKey,
-    logs: {
-      source: ENVIRONMENT_SETTINGS.clusterProjectId
-        ? createCloudLoggingSource(`projects/${ENVIRONMENT_SETTINGS.clusterProjectId}`)
-        : null,
-      namespace: NAMESPACE,
-    },
-    suspendAuthUser: suspendSignIn,
-    revokeConnectorGrantsForUser: (uid) =>
-      revokeAllConnectorGrantsForUser(uid, CONNECTOR_OAUTH_REVOCATION_TARGETS, {
-        secrets: deps.store.secrets,
-        decryptSecret: decryptConnectorSecret,
-        logger: { warn: log },
-      }),
-  });
-  return [
-    stopReconciler,
-    stopWorker,
-    stopOperationQueueDrain,
-    stopPoller,
-    stopStuckOpReaper,
-    stopStalledOperationObserver,
-    stopSchedulerHandoffRelease,
-    stopNativeReturnHoldReaper,
-    stopGiteaGatewayKeyGc,
-    stopHelmRecoverySweeper,
-    stopIsolatedPodBlockerObserver,
-    stopPlacement,
-    stopDisruptionObserver,
-    stopHttp,
-    informer.stop,
-    policyInputs.stop,
-  ];
+    logger,
+    httpPort: HTTP_PORT,
+    heartbeatPollMs: GATEWAY_HEARTBEAT_POLL_MS,
+    helmRecoveryStaleMs: HELM_RECOVERY_STALE_MS,
+    helmRecoverySweepMs: HELM_RECOVERY_SWEEP_MS,
+    gatewayVmSpec: GATEWAY_VM_SPEC,
+    vmEnvironment: VM_ENVIRONMENT,
+    environmentSettings: ENVIRONMENT_SETTINGS,
+    centralReleaseRouteDeps: CENTRAL_RELEASE_ROUTE_DEPS,
+    requireEnv,
+    startReconciler,
+    startOperationWorker,
+    startOperationQueueDrain,
+    buildGatewayHeartbeatPollerDeps,
+    createMigrationClientUser,
+    buildStrandedSourceGateway,
+    resolveGatewayFleetUrl,
+    createGatewayComputeClient,
+    migrationIdForOperation,
+    isRecoverableGatewayRelease,
+    gatewayRuntimeMutationAllowed,
+    observeEphemeralNodeWithCompute,
+    createUserHomeServices,
+    buildUserSignInHosts,
+  };
+}
+
+export function startControllerBackgroundTasks(input: ControllerBackgroundTasksInput<ControllerDeps>): ControllerStopper[] {
+  return startControllerTasks(controllerTaskComposition(), input);
 }
 
 function createControllerShutdown(

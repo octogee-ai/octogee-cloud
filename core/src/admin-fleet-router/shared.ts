@@ -158,3 +158,13 @@ export function inFlightOperationsForUid(
 ): Promise<readonly Stored<OperationRecord>[]> {
   return transaction.journal.operations.listForUid(uid, { statuses: [...IN_FLIGHT_OPERATION_STATUSES] });
 }
+
+export function operationDocs(operations: readonly { readonly id: string }[]): FirestoreDocLike[] {
+  return operations.map((operation) => recordDoc(operation.id, operation));
+}
+
+export const ROLLED_BACK_STATUS = "rolled-back";
+
+export function coerceNumberOrNull(v: unknown): number | null {
+  return typeof v === "number" && Number.isFinite(v) ? v : null;
+}

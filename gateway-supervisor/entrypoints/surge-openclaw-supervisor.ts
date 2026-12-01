@@ -14,16 +14,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { createSurgeOpenClawProcessGate, surgeOpenClawGatePhase } from "../lib/surge-openclaw-process-gate.js";
 import {
-  createSurgeOpenClawProcessGate,
-  surgeOpenClawGatePhase,
   isSurgeOpenClawProcessSupervisorAction,
   surgeOpenClawProcessActionNamesMigration,
   surgeOpenClawProcessSocketPath,
   type SurgeOpenClawProcessGateState,
   type SurgeOpenClawProcessRequest,
   type SurgeOpenClawProcessSupervisorRequest,
-} from "../lib/surge-openclaw-process-gate.js";
+} from "@octogee/shared/server/surge-openclaw-process";
 import { createSurgeReadinessGate } from "../lib/surge-readiness.js";
 import { prepareOpenClawSqliteJournals } from "../lib/openclaw-sqlite-journal-preflight.js";
 import { prepareGatewayStateStore } from "../lib/gateway-state-store-preparation.js";
