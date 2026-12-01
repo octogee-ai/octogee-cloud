@@ -193,7 +193,7 @@ const gitTs = fs.readFileSync(
     expect(gitTs).toContain("export function setRepoSshCommand");
 
 const callSiteCount = (gitTs.match(/setRepoSshCommand\(/g) ?? []).length - 1;
-    expect(callSiteCount).toBeGreaterThanOrEqual(4);
+    expect(callSiteCount).toBeGreaterThanOrEqual(3);
   });
 });
 

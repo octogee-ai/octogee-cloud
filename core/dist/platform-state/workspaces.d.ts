@@ -111,6 +111,7 @@ export interface WorkspaceProject {
     readonly ownerActive: boolean | null;
     readonly gitHost?: string;
     readonly giteaRepoName: string | null;
+    readonly giteaRepoId?: number;
     readonly provisioningState: string | null;
     readonly provisioningError: string | null;
     readonly provisioningCleanup?: OpaqueMap | null;

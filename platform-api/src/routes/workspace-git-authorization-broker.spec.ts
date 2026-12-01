@@ -65,6 +65,7 @@ beforeEach(() => {
       provider: "github",
       org: "octogee-ai",
       repoName: "orbit",
+      repository: { kind: "github-checkout" },
       gcsPrefix: "customers/alice/projects/orbit",
       githubToken: "gh-member-token",
       brokered: true,
@@ -132,7 +133,23 @@ describe("POST /internal/workspace-git/authorize", () => {
       projectSlug: "orbit",
       githubToken: null,
       commitAuthor: { name: "Mem Ber", email: "member@example.com" },
+      repository: { kind: "github-checkout" },
     });
+  });
+
+  it("carries the project's current repository ID from the resolved target", async () => {
+    resolveTarget.mockResolvedValueOnce({
+      ok: true,
+      target: {
+        slug: "alice", projectSlug: "orbit", provider: "gitea", org: "alice", repoName: "orbit",
+        repository: { kind: "repository", id: 42 }, gcsPrefix: "customers/alice/projects/orbit", sudoUser: "ws-alice",
+      },
+    });
+
+    const res = await request(app()).post("/internal/workspace-git/authorize").send(body);
+
+    expect(res.status).toBe(200);
+    expect(res.body.repository).toEqual({ kind: "repository", id: 42 });
   });
 
   it("refuses generic GitHub pushes without looking up a connector token", async () => {
@@ -152,6 +169,7 @@ describe("POST /internal/workspace-git/authorize", () => {
         provider: "gitea",
         org: "ws-alice",
         repoName: "alice-workspace",
+        repository: { kind: "workspace" },
         gcsPrefix: "customers/alice",
         sudoUser: "ws-alice",
         brokered: false,
@@ -170,6 +188,7 @@ describe("POST /internal/workspace-git/authorize", () => {
       projectSlug: null,
       githubToken: null,
       commitAuthor: { name: "alice", email: "alice@users.invalid" },
+      repository: { kind: "workspace" },
     });
   });
 

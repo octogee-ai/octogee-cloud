@@ -1,4 +1,5 @@
 import { isValidGatewayId } from "@octogee/shared/types/glm";
+import { parseCheckoutRepository } from "@octogee/shared/types/project";
 import { trustedBrokerBaseUrl } from "./automation-authorization-broker.js";
 import { internalFetch } from "../internal-fetch.js";
 export const WORKSPACE_GIT_AUTHORIZATION_BROKER_PATH = "/internal/workspace-git/authorize";
@@ -22,7 +23,9 @@ export function workspaceGitAuthorizationBrokerBaseUrlFromEnv(env = process.env)
 function authorizationFromResponse(value, request) {
     const body = record(value);
     const author = record(body?.commitAuthor);
-    if (!body ||
+    const repository = parseCheckoutRepository(body?.repository);
+    if (!repository ||
+        !body ||
         body.gatewayId !== request.gatewayId ||
         typeof body.uid !== "string" ||
         body.uid.length === 0 ||
@@ -40,6 +43,7 @@ function authorizationFromResponse(value, request) {
         projectSlug: request.projectSlug,
         githubToken: body.githubToken,
         commitAuthor: { name: author.name, email: author.email },
+        repository,
     };
 }
 function deniedFromResponse(status, value) {

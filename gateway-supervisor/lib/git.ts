@@ -60,6 +60,7 @@ export interface UserGitRefreshDeps {
   fetchCanonical?: (repoDir: string, gitDir: string) => void;
   repoSource?: ProjectRepoSource | null;
   giteaRepoName?: string;
+  giteaRepoId?: number | null;
   githubToken?: string | null;
 }
 
@@ -83,6 +84,7 @@ export function setRepoSshCommand(
     writeCanonicalGitConfig(systemGitDir, slug, {
       kind: "gitea",
       repoName: systemConfigRepoName(),
+      repositoryId: null,
       remoteUrl: sshRemoteUrl(workspaceGiteaOrg(slug), systemConfigRepoName()),
     });
     return;
@@ -105,7 +107,7 @@ interface UserGitIdentity {
 }
 
 type CanonicalUserGitSource =
-  | { kind: "gitea"; repoName: string; remoteUrl: string }
+  | { kind: "gitea"; repoName: string; repositoryId: number | null; remoteUrl: string }
   | { kind: "github"; owner: string; repo: string; remoteUrl: string };
 
 function userGitIdentity(repoDir: string): UserGitIdentity | null {
@@ -152,11 +154,13 @@ function isGiteaRepositoryName(repoName: string): boolean {
   return SAFE_GIT_IDENTITY_RE.test(repoName) || githubCheckpointBranch(repoName) !== null;
 }
 
-function giteaSource(slug: string, repoName: string): CanonicalUserGitSource {
+function giteaSource(slug: string, repoName: string, repositoryId: number | null): CanonicalUserGitSource {
   if (!isGiteaRepositoryName(repoName)) throw new Error("[git] invalid Gitea repository name");
+  if (repositoryId !== null && !isGiteaRepositoryId(repositoryId)) throw new Error("[git] invalid Gitea repository ID");
   return {
     kind: "gitea",
     repoName,
+    repositoryId,
     remoteUrl: sshRemoteUrl(workspaceGiteaOrg(slug), repoName),
   };
 }
@@ -166,14 +170,19 @@ function canonicalUserGitSource(
   deps: UserGitRefreshDeps,
 ): CanonicalUserGitSource {
   if (deps.repoSource?.provider === "github") return githubSource(deps.repoSource);
-  if (deps.giteaRepoName) return giteaSource(identity.slug, deps.giteaRepoName);
-  return trustedUserGitSource(identity) ?? giteaSource(identity.slug, identity.repoName);
+  if (deps.giteaRepoName) return giteaSource(identity.slug, deps.giteaRepoName, deps.giteaRepoId ?? null);
+  return trustedUserGitSource(identity) ?? giteaSource(identity.slug, identity.repoName, null);
 }
 
+function isGiteaRepositoryId(value: number): boolean {
+  return Number.isSafeInteger(value) && value > 0;
+}
+
+const GITEA_RECEIPT_SOURCE = /^gitea:([^@]+)(?:@([1-9]\d{0,15}))?$/u;
+
 function sourceReceiptValue(source: CanonicalUserGitSource): string {
-  return source.kind === "github"
-    ? `github:${source.owner}/${source.repo}`
-    : `gitea:${source.repoName}`;
+  if (source.kind === "github") return `github:${source.owner}/${source.repo}`;
+  return source.repositoryId === null ? `gitea:${source.repoName}` : `gitea:${source.repoName}@${source.repositoryId}`;
 }
 
 function sourceFromReceipt(
@@ -183,16 +192,20 @@ function sourceFromReceipt(
   const lines = receipt.split("\n");
   if (lines.length !== 3 || lines[0] !== USER_GIT_TRUST_RECEIPT_VERSION || lines[2] !== "") return null;
   const source = lines[1] ?? "";
-  if (source.startsWith("gitea:")) {
-    const repoName = source.slice("gitea:".length);
-    return isGiteaRepositoryName(repoName) ? giteaSource(identity.slug, repoName) : null;
-  }
+  if (source.startsWith("gitea:")) return giteaSourceFromReceipt(identity, source);
   if (source.startsWith("github:")) {
     const [owner, repo, extra] = source.slice("github:".length).split("/");
     if (!owner || !repo || extra) return null;
     return githubSource({ provider: "github", owner, repo });
   }
   return null;
+}
+
+function giteaSourceFromReceipt(identity: UserGitIdentity, source: string): CanonicalUserGitSource | null {
+  const match = GITEA_RECEIPT_SOURCE.exec(source);
+  const repositoryId = match?.[2] === undefined ? null : Number(match[2]);
+  if (!match || !isGiteaRepositoryName(match[1]) || (repositoryId !== null && !isGiteaRepositoryId(repositoryId))) return null;
+  return giteaSource(identity.slug, match[1], repositoryId);
 }
 
 function sourceBranch(source: CanonicalUserGitSource): string {
@@ -543,6 +556,7 @@ export function projectCheckoutMatchesSource(
   projectSlug: string,
   giteaRepoName: string,
   repoSource?: ProjectRepoSource | null,
+  giteaRepoId?: number | null,
 ): boolean {
   const repoDir = path.join(CUSTOMERS_DIR, slug, "projects", projectSlug);
   if (!repositoryMetadataExists(repoDir)) return false;
@@ -550,8 +564,18 @@ export function projectCheckoutMatchesSource(
   if (!identity) return false;
   const current = trustedUserGitSource(identity);
   if (!current) return false;
-  const expected = canonicalUserGitSource(identity, { giteaRepoName, repoSource });
+  const expected = canonicalUserGitSource(identity, { giteaRepoName, repoSource, giteaRepoId });
   return sourceReceiptValue(current) === sourceReceiptValue(expected);
+}
+
+function logReplacedProjectRepository(slug: string, projectSlug: string, giteaRepoName: string, opts: CloneProjectRepoOptions): void {
+  const identity = userGitIdentity(path.join(CUSTOMERS_DIR, slug, "projects", projectSlug));
+  if (!identity) return;
+  const current = trustedUserGitSource(identity);
+  const expected = canonicalUserGitSource(identity, { giteaRepoName, repoSource: opts.repoSource, giteaRepoId: opts.giteaRepoId });
+  if (current?.kind !== "gitea" || expected.kind !== "gitea" || current.repoName !== expected.repoName
+    || current.repositoryId === expected.repositoryId) return;
+  log(`⚠ [git] PROJECT_REPOSITORY_REPLACED ${slug}/${projectSlug}: checkout belongs to repository ${current.repositoryId ?? "unrecorded"}, project repository is ${expected.repositoryId ?? "unrecorded"}; setting the checkout aside`);
 }
 
 function acknowledgedWorkspaceCheckout(repoDir: string, repoName: string) {
@@ -969,6 +993,7 @@ export async function cloneWorkspaceRepo(slug: string, _repoUrl?: string): Promi
 
 export interface CloneProjectRepoOptions {
   repoSource?: ProjectRepoSource | null;
+  giteaRepoId?: number | null;
   refreshRemote?: boolean;
   refreshLeaseDeadlineMs?: number;
   signal?: AbortSignal;
@@ -985,23 +1010,24 @@ export async function cloneProjectRepo(
   opts: CloneProjectRepoOptions = {},
 ): Promise<boolean> {
   const dest = path.join(CUSTOMERS_DIR, slug, "projects", projectSlug);
+  const { giteaRepoId } = opts;
 
   if (repositoryMetadataExists(dest)) {
-    if (!existingProjectGitDir(dest)) {
-      return restoreMissingProjectGitMetadata(slug, projectSlug, dest, giteaRepoName, opts);
-    }
-    if (!projectCheckoutMatchesSource(slug, projectSlug, giteaRepoName, opts.repoSource)) {
+    if (!existingProjectGitDir(dest)) return recoverMissingProjectGitMetadata(slug, projectSlug, dest, giteaRepoName, opts);
+    if (!projectCheckoutMatchesSource(slug, projectSlug, giteaRepoName, opts.repoSource, giteaRepoId)) {
       if (githubCloneIsBrokered(opts.repoSource, opts.githubToken)) {
         return switchProjectCheckoutViaBroker(slug, projectSlug, dest, opts.repoSource!, opts);
       }
+      logReplacedProjectRepository(slug, projectSlug, giteaRepoName, opts);
       return replaceProjectRepoCheckout(slug, projectSlug, dest, giteaRepoName, opts);
     }
     if (!restoreProjectCheckoutTree(dest, slug, {
       repoSource: opts.repoSource,
       giteaRepoName,
+      giteaRepoId,
       githubToken: opts.githubToken,
     })) return false;
-    if (!projectCheckoutMatchesSource(slug, projectSlug, giteaRepoName, opts.repoSource)
+    if (!projectCheckoutMatchesSource(slug, projectSlug, giteaRepoName, opts.repoSource, giteaRepoId)
       || !userRepositoryHasCanonicalRemote(dest)) return false;
     return refreshProjectCheckout(slug, projectSlug, dest, opts);
   }
@@ -1021,7 +1047,7 @@ export async function cloneProjectRepo(
     slug,
     projectSlug,
     dest,
-    giteaRepoName,
+    { giteaRepoName, giteaRepoId },
     opts.gitExec ?? gitExec,
     opts.prepareRepository ?? setRepoSshCommand,
   );
@@ -1127,6 +1153,20 @@ async function refreshProjectCheckout(
   }
 }
 
+function recoverMissingProjectGitMetadata(
+  slug: string,
+  projectSlug: string,
+  dest: string,
+  giteaRepoName: string,
+  opts: CloneProjectRepoOptions,
+): Promise<boolean> | boolean {
+  if (opts.giteaRepoId === undefined || opts.giteaRepoId === null) {
+    return restoreMissingProjectGitMetadata(slug, projectSlug, dest, giteaRepoName, opts);
+  }
+  log(`⚠ [git] PROJECT_REPOSITORY_REPLACED ${slug}/${projectSlug}: checkout metadata is missing, project repository is ${opts.giteaRepoId}; setting the checkout aside`);
+  return replaceProjectRepoCheckout(slug, projectSlug, dest, giteaRepoName, { ...opts, previousMetadata: "missing" });
+}
+
 function restoreMissingProjectGitMetadata(
   slug: string,
   projectSlug: string,
@@ -1138,6 +1178,7 @@ function restoreMissingProjectGitMetadata(
     (opts.prepareRepository ?? setRepoSshCommand)(dest, slug, {
       repoSource: opts.repoSource,
       giteaRepoName,
+      giteaRepoId: opts.giteaRepoId ?? null,
       githubToken: opts.githubToken,
     });
   } catch (error) {
@@ -1145,7 +1186,7 @@ function restoreMissingProjectGitMetadata(
     return false;
   }
   if (
-    !projectCheckoutMatchesSource(slug, projectSlug, giteaRepoName, opts.repoSource)
+    !projectCheckoutMatchesSource(slug, projectSlug, giteaRepoName, opts.repoSource, opts.giteaRepoId ?? null)
     || !userRepositoryHasCanonicalRemote(dest)
   ) {
     log(`⚠ [git] Cannot restore ${slug}/${projectSlug} metadata — canonical source verification failed`);
@@ -1172,12 +1213,12 @@ async function replaceProjectRepoCheckout(
   projectSlug: string,
   dest: string,
   giteaRepoName: string,
-  opts: CloneProjectRepoOptions,
+  opts: CloneProjectRepoOptions & { previousMetadata?: "missing" },
 ): Promise<boolean> {
   const runGit = opts.gitExec ?? gitExec;
   const source = opts.repoSource?.provider === "github"
     ? githubSource(opts.repoSource)
-    : giteaSource(slug, giteaRepoName);
+    : giteaSource(slug, giteaRepoName, opts.giteaRepoId ?? null);
   const sshKey = source.kind === "gitea" ? userSshKeyPath(slug) : undefined;
   if (source.kind === "gitea") {
     if (!fs.existsSync(sshKey!)) {
@@ -1200,8 +1241,7 @@ async function replaceProjectRepoCheckout(
     return false;
   }
 
-  const gitDir = existingProjectGitDir(dest);
-  if (!gitDir) {
+  if (opts.previousMetadata !== "missing" && !existingProjectGitDir(dest)) {
     fs.rmSync(staging, { recursive: true, force: true });
     log(`⚠ [git] Cannot switch ${slug}/${projectSlug} — git metadata is missing`);
     return false;
@@ -1257,10 +1297,11 @@ async function replaceProjectRepoCheckout(
     (opts.prepareRepository ?? setRepoSshCommand)(dest, slug, {
       repoSource: opts.repoSource,
       giteaRepoName,
+      giteaRepoId: opts.giteaRepoId ?? null,
       githubToken: opts.githubToken,
     });
     if (
-      !projectCheckoutMatchesSource(slug, projectSlug, giteaRepoName, opts.repoSource)
+      !projectCheckoutMatchesSource(slug, projectSlug, giteaRepoName, opts.repoSource, opts.giteaRepoId ?? null)
       || !userRepositoryHasCanonicalRemote(dest)
     ) {
       throw new Error("replacement repository source was not prepared canonically");
@@ -1350,10 +1391,11 @@ async function cloneGiteaProjectRepo(
   slug: string,
   projectSlug: string,
   dest: string,
-  giteaRepoName: string,
+  repository: { giteaRepoName: string; giteaRepoId?: number | null },
   runGit: GitRunner,
   prepareRepository: typeof setRepoSshCommand,
 ): Promise<boolean> {
+  const { giteaRepoName, giteaRepoId } = repository;
   const org = workspaceGiteaOrg(slug);
   const sshKey = userSshKeyPath(slug);
   if (!fs.existsSync(sshKey)) {
@@ -1384,7 +1426,7 @@ async function cloneGiteaProjectRepo(
   if (!cloned) return false;
 
   setProjectCommitIdentity(dest, slug, runGit);
-  prepareRepository(dest, slug, { giteaRepoName });
+  prepareRepository(dest, slug, { giteaRepoName, giteaRepoId });
 
   log(`[git] ✅ Cloned ${org}/${giteaRepoName} → customers/${slug}/projects/${projectSlug}/`);
   return true;
@@ -1890,68 +1932,6 @@ export function workspaceGitignore(): string {
   ].join("\n") + "\n";
 }
 
-function projectGitignore(): string {
-  return [
-    "# Build artifacts",
-    "node_modules/",
-    ".astro/",
-    "dist/",
-    "",
-    "# OS files",
-    ".DS_Store",
-  ].join("\n") + "\n";
-}
-
-export async function initProjectRepo(
-  projectDir: string,
-  slug: string,
-  projectName: string,
-  committerName = "Octogee",
-  committerEmail = "octo@octogee.com",
-): Promise<string | null> {
-  const org = workspaceGiteaOrg(slug);
-  const repoName = projectRepoName(projectName);
-  const sshKey = userSshKeyPath(slug);
-  const keyArg = fs.existsSync(sshKey) ? sshKey : undefined;
-
-  fs.writeFileSync(path.join(projectDir, ".gitignore"), projectGitignore(), "utf-8");
-
-  log(`[git] Initializing project repo: ${slug}/${projectName}`);
-  gitExec(projectDir, ["init", "-b", "main"]);
-  gitExec(projectDir, ["config", "user.email", committerEmail]);
-  gitExec(projectDir, ["config", "user.name", committerName]);
-
-  setRepoSshCommand(projectDir, slug);
-  gitExec(projectDir, ["add", "-A"]);
-  const commitResult = gitExec(projectDir, ["commit", "-m", `initial: ${projectName} project created`]);
-  if (commitResult === null) {
-    log(`⚠ [git] Failed to create initial commit for project ${slug}/${projectName}`);
-    return null;
-  }
-
-  try {
-    await brokeredGitHost.ensureRepo(slug, { kind: "project", projectSlug: projectName });
-  } catch (err) {
-    log(`⚠ [git] Failed to create project repo ${org}/${repoName}: ${errMessage(err)}`);
-    return null;
-  }
-
-  const originUrl = sshRemoteUrl(org, repoName);
-  gitExec(projectDir, ["remote", "set-url", "origin", originUrl]);
-  const pushResult = gitExec(projectDir, ["push", "-u", "origin", "main"], keyArg);
-  log(`[git] project push: ${pushResult !== null ? "OK" : "FAILED"}`);
-
-  if (pushResult === null) {
-    log(`⚠ [git] Failed to push project ${slug}/${projectName}`);
-    return null;
-  }
-
-  const gitHost = new URL(GIT_API_URL).origin;
-  const repoUrlDisplay = `${gitHost}/${org}/${repoName}`;
-  log(`[git] ✅ Project repo created: ${repoUrlDisplay}`);
-  return repoUrlDisplay;
-}
-
 export function pushInitialSkeleton(
   defaultAgentDir: string,
   slug: string,
@@ -1968,32 +1948,6 @@ export function pushInitialSkeleton(
   } else {
     log(`[git] ${slug} initial push: OK`);
   }
-}
-
-export async function commitAndPush(repoDir: string, message: string): Promise<boolean> {
-  const relPath = path.relative(CUSTOMERS_DIR, repoDir);
-  const slug = relPath.split(path.sep)[0];
-  const sshKey = userSshKeyPath(slug);
-  const keyArg = fs.existsSync(sshKey) ? sshKey : undefined;
-
-  const status = gitExec(repoDir, ["status", "--porcelain"]);
-  if (!status) {
-    log(`[git] commitAndPush: nothing to commit in ${repoDir}`);
-    return true;
-  }
-  gitExec(repoDir, ["add", "-A"]);
-  const commitResult = gitExec(repoDir, ["commit", "-m", message]);
-  if (commitResult === null) {
-    log(`⚠ [git] commitAndPush: commit failed in ${repoDir}`);
-    return false;
-  }
-  const pushResult = gitExec(repoDir, ["push", "origin", "main"], keyArg);
-  if (pushResult === null) {
-    log(`⚠ [git] commitAndPush: push failed in ${repoDir}`);
-    return false;
-  }
-  log(`[git] commitAndPush: OK in ${repoDir}`);
-  return true;
 }
 
 export function listOnDiskUserSlugs(): string[] {

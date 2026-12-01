@@ -3,7 +3,7 @@ import { requestBlobStore, type BlobStore } from "./blob-store.js";
 import { userAccounts } from "../identity/user-accounts.js";
 import { readProject } from "./firestoreReads.js";
 import { platformStateStore } from "../identity/platform-state-store.js";
-import { githubCheckpointBranch, githubCheckpointRepo, projectRepoSourceFromDoc } from "@octogee/shared/types/project";
+import { giteaProjectCheckoutRepository, githubCheckpointBranch, githubCheckpointRepo, projectRepoSourceFromDoc, type CheckoutRepository } from "@octogee/shared/types/project";
 import { USERNAME_RE } from "@octogee/shared/types/identity";
 import { readConnectorAccessToken } from "../connectors/connector-tokens.js";
 import { workspaceGiteaOrg, workspaceRepoName, projectRepoName } from "../gitea-naming.js";
@@ -19,6 +19,7 @@ export interface FileTarget {
   org: string;
 
   repoName: string;
+  repository: CheckoutRepository;
   gcsPrefix: string;
   blobStore?: BlobStore;
   githubToken?: string;
@@ -102,8 +103,9 @@ async function resolveProjectTarget(
     return {
       ok: true,
       target: {
-        ...giteaProjectTarget(slug, projectSlug, slug, project.canvasFile),
+        ...giteaProjectTarget(slug, projectSlug, slug, project),
         repoName,
+        repository: { kind: "project-checkpoint" },
         checkpointBranch: githubCheckpointBranch(repoName)!,
         cacheAuthority: callerUid,
       },
@@ -121,7 +123,7 @@ async function resolveProjectTarget(
   }
   return {
     ok: true,
-    target: giteaProjectTarget(slug, projectSlug, callerWorkspaceSlug, project.canvasFile),
+    target: giteaProjectTarget(slug, projectSlug, callerWorkspaceSlug, project),
   };
 }
 
@@ -137,7 +139,7 @@ function giteaProjectTarget(
   slug: string,
   projectSlug: string,
   callerWorkspaceSlug: string | null | undefined,
-  canvasFile: string | undefined,
+  project: { canvasFile?: string; giteaRepoId?: number | null },
 ): FileTarget {
   return {
     slug,
@@ -145,10 +147,11 @@ function giteaProjectTarget(
     provider: "gitea",
     org: workspaceGiteaOrg(slug),
     repoName: projectRepoName(projectSlug),
+    repository: giteaProjectCheckoutRepository(project.giteaRepoId),
     gcsPrefix: `customers/${slug}/projects/${projectSlug}`,
     sudoUser: `ws-${callerWorkspaceSlug ?? slug}`,
     brokered: false,
-    canvasFile,
+    canvasFile: project.canvasFile,
   };
 }
 
@@ -167,6 +170,7 @@ async function resolveGithubProjectTarget(args: {
     provider: "github",
     org: github.owner,
     repoName: github.repo,
+    repository: { kind: "github-checkout" },
     gcsPrefix: `customers/${slug}/projects/${projectSlug}`,
     canvasFile: project.canvasFile,
     ...(callerUid ? { cacheAuthority: callerUid } : {}),
@@ -207,6 +211,7 @@ async function resolveWorkspaceTarget(
     provider: "gitea",
     org: workspaceGiteaOrg(slug),
     repoName: workspaceRepoName(),
+    repository: { kind: "workspace" },
     gcsPrefix: `customers/${slug}`,
     sudoUser: `ws-${slug}`,
     brokered: false,

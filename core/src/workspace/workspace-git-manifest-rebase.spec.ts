@@ -90,7 +90,7 @@ async function fixture(local: unknown, extraConflict = false, localContext = tru
 }
 
 async function save(repo: string) {
-  return commitAndPushWorkspace(repo, {
+  return commitAndPushWorkspace(repo, { repository: { kind: "unrecorded-project" },
     message: "autosave", author: { name: "Octogee", email: "autosave@example.com" },
   });
 }
@@ -112,7 +112,7 @@ it.each(["main", "draft"])("refuses to prepare the project branch %s against an 
   await fs.writeFile(transport.ssh, `#!/bin/sh\nexec /usr/bin/git-upload-pack '${replacement}'\n`);
 
   if (branch === "draft") git(repo, ["switch", "-c", branch]);
-  const decision = await gitPreparePush(repo, { author: { name: "Test", email: "test@example.com" } });
+  const decision = await gitPreparePush(repo, { repository: { kind: "unrecorded-project" }, author: { name: "Test", email: "test@example.com" } });
   expect(decision).toEqual({
     ok: false, error: { code: "INTERNAL", message: "project checkout and remote branch have no shared Git history" },
   });
@@ -124,7 +124,7 @@ it("allows a new project branch when its history still belongs to the remote pro
   const { repo, remote, localHead, remoteHead } = await fixture(localManifest);
   git(repo, ["switch", "-c", "draft"]);
 
-  expect(await gitPreparePush(repo, { author: { name: "Test", email: "test@example.com" } })).toEqual({
+  expect(await gitPreparePush(repo, { repository: { kind: "unrecorded-project" }, author: { name: "Test", email: "test@example.com" } })).toEqual({
     ok: true, target: { branch: "draft", setUpstream: false },
   });
   expect(git(repo, ["rev-parse", "HEAD"])).toBe(localHead);
@@ -138,7 +138,7 @@ it("allows a new project branch when the remote repository has no history yet", 
   await fs.writeFile(transport.ssh, `#!/bin/sh\nexec /usr/bin/git-upload-pack '${empty}'\n`);
   git(repo, ["switch", "-c", "draft"]);
 
-  expect(await gitPreparePush(repo, { author: { name: "Test", email: "test@example.com" } })).toEqual({
+  expect(await gitPreparePush(repo, { repository: { kind: "unrecorded-project" }, author: { name: "Test", email: "test@example.com" } })).toEqual({
     ok: true, target: { branch: "draft", setUpstream: false },
   });
   expect(git(repo, ["rev-parse", "HEAD"])).toBe(localHead);

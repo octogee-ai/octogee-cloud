@@ -36,6 +36,7 @@ const granted = {
   projectSlug: "orbit",
   githubToken: "gh-member-token",
   commitAuthor: { name: "Mem Ber", email: "member@example.com" },
+  repository: { kind: "repository", id: 42 },
 };
 
 describe("authorizeWorkspaceGit", () => {
@@ -105,8 +106,18 @@ describe("authorizeWorkspaceGit", () => {
       .rejects.toThrow(/malformed/);
   });
 
+  it.each([
+    ["missing", undefined],
+    ["unknown", { kind: "elsewhere" }],
+    ["invalid ID", { kind: "repository", id: 0 }],
+    ["unbound with an ID", { kind: "unrecorded-project", id: 42 }],
+  ])("refuses a grant whose checkout repository is %s", async (_case, repository) => {
+    await expect(authorizeWorkspaceGit({ ...args, fetchImpl: brokerStub(200, { ...granted, repository }) }))
+      .rejects.toThrow(/malformed/);
+  });
+
   it("accepts a workspace-level grant with no project and no github token", async () => {
-    const workspaceGrant = { ...granted, projectSlug: null, githubToken: null };
+    const workspaceGrant = { ...granted, projectSlug: null, githubToken: null, repository: { kind: "workspace" } };
     await expect(authorizeWorkspaceGit({
       ...args,
       projectSlug: null,

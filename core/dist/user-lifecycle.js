@@ -189,9 +189,16 @@ function githubRepoSourceOf(target) {
 }
 function projectCloneOptions(target, signal) {
     const repoSource = githubRepoSourceOf(target);
-    if (!repoSource && !signal)
+    if (!repoSource && !signal && target.giteaRepoId === undefined)
         return undefined;
-    return { ...(repoSource ? { repoSource } : {}), ...(signal ? { signal } : {}) };
+    return {
+        ...(repoSource ? { repoSource } : {}),
+        ...(target.giteaRepoId !== undefined ? { giteaRepoId: target.giteaRepoId } : {}),
+        ...(signal ? { signal } : {}),
+    };
+}
+function withProjectRepositoryId(options, target) {
+    return target.giteaRepoId === undefined ? options : { ...options, giteaRepoId: target.giteaRepoId };
 }
 function projectCloneSourceLabel(target) {
     const repoSource = githubRepoSourceOf(target);
@@ -224,7 +231,7 @@ export async function cloneProjectsFromSnapshot(adapter, snapshot, options = {})
         try {
             const cloned = await adapter.cloneProjectRepo(snapshot.slug, project.projectSlug, project.giteaRepoName, githubRepoSourceOf(project)
                 ? projectCloneOptions(project)
-                : refreshOptions);
+                : withProjectRepositoryId(refreshOptions, project));
             options.signal?.throwIfAborted();
             if (cloned)
                 steps.push("project-clone");

@@ -169,18 +169,26 @@ async function giteaAdminFetch(method, path, body, allow404, quietErrorStatuses 
     }
     return resp.json();
 }
+function repositoryIdOf(value, org, repo) {
+    assertExpectedRepo(value, org, repo);
+    const id = value.id;
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) {
+        throw new Error(`Gitea returned an invalid repository ID for ${org}/${repo}`);
+    }
+    return id;
+}
 export async function createProjectGiteaRepo(org, repoName, description, privateRepo, { defaultBranch = "main", autoInit = true } = {}) {
     const repoPath = `repos/${giteaName(org)}/${giteaName(repoName)}`;
     const path = `orgs/${giteaName(org)}/repos`;
+    let created;
     try {
-        await giteaAdminFetch("POST", path, {
+        created = await giteaAdminFetch("POST", path, {
             name: repoName,
             description,
             private: privateRepo,
             auto_init: autoInit,
             default_branch: defaultBranch,
         }, false, [409]);
-        return true;
     }
     catch (err) {
         if (err?.status === 409) {
@@ -188,15 +196,16 @@ export async function createProjectGiteaRepo(org, repoName, description, private
             if (existing === null) {
                 throw new Error(`Gitea repo conflict without existing repo for ${org}/${repoName}`);
             }
-            assertExpectedRepo(existing, org, repoName);
+            const repositoryId = repositoryIdOf(existing, org, repoName);
             const record = existing;
             if (record.private !== privateRepo || record.default_branch !== defaultBranch) {
                 throw new Error(`Gitea repo configuration mismatch for ${org}/${repoName}`);
             }
-            return false;
+            return { created: false, repositoryId };
         }
         throw err;
     }
+    return { created: true, repositoryId: repositoryIdOf(created, org, repoName) };
 }
 export async function giteaWriteFile(org, repoName, filePath, content, commitMessage) {
     const path = giteaContentPath(org, repoName, filePath);

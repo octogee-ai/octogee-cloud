@@ -65,11 +65,13 @@ export interface ReassertUserData {
 export interface ProjectCloneTarget {
   projectSlug: string;
   giteaRepoName: string | null;
+  giteaRepoId?: number;
   repoSource?: ProjectRepoSource | null;
 }
 
 export interface ProjectCloneOptions {
   repoSource?: ProjectRepoSource | null;
+  giteaRepoId?: number;
   refreshRemote?: boolean;
   refreshLeaseDeadlineMs?: number;
   signal?: AbortSignal;
@@ -671,8 +673,16 @@ function githubRepoSourceOf(target: ProjectCloneTarget): ProjectRepoSource | nul
 
 function projectCloneOptions(target: ProjectCloneTarget, signal?: AbortSignal): ProjectCloneOptions | undefined {
   const repoSource = githubRepoSourceOf(target);
-  if (!repoSource && !signal) return undefined;
-  return { ...(repoSource ? { repoSource } : {}), ...(signal ? { signal } : {}) };
+  if (!repoSource && !signal && target.giteaRepoId === undefined) return undefined;
+  return {
+    ...(repoSource ? { repoSource } : {}),
+    ...(target.giteaRepoId !== undefined ? { giteaRepoId: target.giteaRepoId } : {}),
+    ...(signal ? { signal } : {}),
+  };
+}
+
+function withProjectRepositoryId(options: ProjectCloneOptions, target: ProjectCloneTarget): ProjectCloneOptions {
+  return target.giteaRepoId === undefined ? options : { ...options, giteaRepoId: target.giteaRepoId };
 }
 
 function projectCloneSourceLabel(target: ProjectCloneTarget): string {
@@ -719,7 +729,7 @@ export async function cloneProjectsFromSnapshot(
         project.giteaRepoName,
         githubRepoSourceOf(project)
           ? projectCloneOptions(project)
-          : refreshOptions,
+          : withProjectRepositoryId(refreshOptions, project),
       );
       options.signal?.throwIfAborted();
       if (cloned) steps.push("project-clone");

@@ -48,6 +48,7 @@ const target: FileTarget = {
   provider: "gitea",
   org: "octogee-alice",
   repoName: "alice-site",
+  repository: { kind: "unrecorded-project" },
   gcsPrefix: "customers/alice/projects/site",
   sudoUser: "ws-alice",
 };

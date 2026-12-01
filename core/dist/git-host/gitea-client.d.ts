@@ -8,10 +8,14 @@ export declare function giteaApiAsUserAllowNotFound(sudoUser: string, org: strin
 export declare function giteaDeleteRepo(org: string, repo: string): Promise<void>;
 export declare function giteaGetRepo(org: string, repo: string): Promise<unknown | null>;
 export declare function giteaDeleteVerifiedRepo(org: string, repo: string): Promise<void>;
+export interface CreatedProjectGiteaRepo {
+    created: boolean;
+    repositoryId: number;
+}
 export declare function createProjectGiteaRepo(org: string, repoName: string, description: string, privateRepo: boolean, { defaultBranch, autoInit }?: {
     autoInit?: boolean | undefined;
     defaultBranch?: string | undefined;
-}): Promise<boolean>;
+}): Promise<CreatedProjectGiteaRepo>;
 export declare function giteaWriteFile(org: string, repoName: string, filePath: string, content: string, commitMessage: string): Promise<void>;
 export declare function giteaWriteFiles(org: string, repoName: string, files: ReadonlyArray<{
     path: string;

@@ -1,5 +1,5 @@
-import type { FleetBrokerChannelBinding, FleetBrokerProjectCheckoutScope, FleetBrokerUserRuntimeReset, FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
-import type { GatewayRoot, MattermostTokenSecret, PlatformStateRepositories, PlatformStateStore, PlatformUserRecord, Stored } from "./platform-state/index.js";
+import type { FleetBrokerChannelBinding, FleetBrokerProjectCheckoutScope, FleetBrokerProjectRestore, FleetBrokerUserRuntimeReset, FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
+import type { GatewayRoot, MattermostTokenSecret, PlatformStateRepositories, PlatformStateStore, PlatformUserRecord, Stored, WorkspaceProject } from "./platform-state/index.js";
 export interface BrokerSnapshotDocuments {
     agent(uid: string): Promise<Record<string, unknown> | undefined>;
     projectRecipes(workspaceSlug: string): Promise<ReadonlyMap<string, string>>;
@@ -21,6 +21,7 @@ export declare function collectChannelBindings(store: PlatformStateRepositories,
         channelIds: string[];
     }>;
 }>;
+export declare function projectRestoreFromRecord(project: WorkspaceProject, recipe: string | undefined): FleetBrokerProjectRestore;
 export declare function projectCheckoutScopeForGatewayRoot(gatewayData: unknown, gatewayId: string, uid: string, slug: string): FleetBrokerProjectCheckoutScope;
 type StoredRuntimeReset = FleetBrokerUserRuntimeReset | (Omit<FleetBrokerUserRuntimeReset, "status"> & {
     status: "acknowledged";

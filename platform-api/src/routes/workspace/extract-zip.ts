@@ -132,6 +132,7 @@ function extractZipContext(slug: string, zipPath: string, blobStore?: BlobStore)
       provider: "gitea",
       org: workspaceGiteaOrg(slug),
       repoName: workspaceRepoName(),
+      repository: { kind: "workspace" },
       gcsPrefix: `customers/${slug}`,
       blobStore,
       sudoUser: `ws-${slug}`,

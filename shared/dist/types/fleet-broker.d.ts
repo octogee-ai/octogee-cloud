@@ -16,6 +16,7 @@ export interface FleetBrokerChannelBinding {
 export interface FleetBrokerProjectRestore {
     projectSlug: string;
     giteaRepoName: string | null;
+    giteaRepoId?: number;
     repoSource?: ProjectRepoSource | null;
     provisioningState?: string;
     checkoutEnabled?: boolean;

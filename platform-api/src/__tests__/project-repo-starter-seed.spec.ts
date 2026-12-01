@@ -1,7 +1,7 @@
 import { beforeEach, expect, it, vi } from "vitest";
 
 const gitea = vi.hoisted(() => ({
-  createProjectGiteaRepo: vi.fn(async () => true),
+  createProjectGiteaRepo: vi.fn(async () => ({ created: true, repositoryId: 42 })),
   giteaWriteFile: vi.fn(async () => undefined),
   giteaWriteFiles: vi.fn(async () => undefined),
   giteaWriteFilesIfAllAbsent: vi.fn(async () => undefined),
@@ -55,6 +55,10 @@ it("seeds the product's starter files in place of the recipe seed, only where no
     expect.arrayContaining([expect.objectContaining({ path: "runbook/how-we-build.md" })]),
     "auto: seed project playbook",
   );
+});
+
+it("returns the repository ID Gitea assigned to the project repository", async () => {
+  await expect(ensureProjectGiteaRepo(INPUT)).resolves.toEqual({ created: true, repositoryId: 42 });
 });
 
 it("seeds the recipe starter when the product supplies no starter files", async () => {

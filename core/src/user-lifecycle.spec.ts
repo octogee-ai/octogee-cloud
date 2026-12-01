@@ -1905,6 +1905,17 @@ const state = makeState(
     expect(result.pendingProjectClones).toEqual([]);
   });
 
+  it("passes the project's repository ID to the clone", async () => {
+    const state = makeState(mountedSnapshot(), mountedDisk());
+    state.pendingProjects = [{ projectSlug: "camp", giteaRepoName: "test-camp", giteaRepoId: 42 }];
+
+    await addUserToGateway(makeAdapter(state), "uid-test");
+
+    expect(state.cloneProjectCalls).toEqual([
+      { projectSlug: "camp", giteaRepoName: "test-camp", opts: { giteaRepoId: 42 } },
+    ]);
+  });
+
   it("does not pass a GitHub credential for a Gitea-only project", async () => {
     const state = makeState(mountedSnapshot(), mountedDisk());
     state.pendingProjects = [{ projectSlug: "camp", giteaRepoName: "test-camp" }];
@@ -2531,6 +2542,18 @@ describe("restoreUserRuntimeFromSnapshot — blob backfill stays out of the migr
     expect(second.opts?.refreshLeaseDeadlineMs).toBe(first.opts?.refreshLeaseDeadlineMs);
     expect(first.opts?.signal).toBe(controller.signal);
     expect(second.opts?.signal).toBe(controller.signal);
+  });
+
+  it("refreshes snapshot projects against their repository IDs", async () => {
+    const state = makeState(snap({ status: "complete", projects: [
+      { projectSlug: "first", giteaRepoName: "first", giteaRepoId: 42 },
+      { projectSlug: "second", giteaRepoName: "second" },
+    ] }), emptyDisk());
+    const adapter = makeAdapter(state);
+    await cloneProjectsFromSnapshot(adapter, state.user!);
+    const [first, second] = state.cloneProjectCalls;
+    expect(first.opts).toMatchObject({ refreshRemote: true, giteaRepoId: 42 });
+    expect(second.opts).not.toHaveProperty("giteaRepoId");
   });
 
   it("does not start the next snapshot project after its owning request aborts", async () => {

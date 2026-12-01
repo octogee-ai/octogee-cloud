@@ -57,10 +57,12 @@ export interface ReassertUserData {
 export interface ProjectCloneTarget {
     projectSlug: string;
     giteaRepoName: string | null;
+    giteaRepoId?: number;
     repoSource?: ProjectRepoSource | null;
 }
 export interface ProjectCloneOptions {
     repoSource?: ProjectRepoSource | null;
+    giteaRepoId?: number;
     refreshRemote?: boolean;
     refreshLeaseDeadlineMs?: number;
     signal?: AbortSignal;

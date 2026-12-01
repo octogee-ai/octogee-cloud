@@ -61,8 +61,14 @@ export async function syncSavedGiteaCheckout(
     );
     return "checkout-missing";
   }
-  const result = await deps.syncCleanWorkspaceToRemote(dir);
+  const result = await deps.syncCleanWorkspaceToRemote(dir, { repository: target.repository });
   if (!result.ok) {
+    if (result.error.code === "REPOSITORY_MISMATCH") {
+      logger.error(
+        `save gitea checkout belongs to another repository repo=${target.org}/${target.repoName} code=${result.error.code} expected=${result.error.expected} recorded=${result.error.recorded}`,
+      );
+      return "sync-failed";
+    }
     logger.warn(
       `save gitea checkout sync failed repo=${target.org}/${target.repoName} code=${result.error.code}`,
     );

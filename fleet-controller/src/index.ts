@@ -2929,6 +2929,7 @@ async function collectMigrationChannelBindings(
 function collectMigrationProjects(projects: readonly Stored<WorkspaceProject>[]): FleetBrokerProjectRestore[] {
   return projects.map((project) => {
     const out: FleetBrokerProjectRestore = { projectSlug: project.projectSlug, giteaRepoName: project.giteaRepoName };
+    if (project.giteaRepoId !== undefined) out.giteaRepoId = project.giteaRepoId;
     if (project.provisioningState !== null) out.provisioningState = project.provisioningState;
     const repoSource = projectRepoSourceFromDoc(project.repoSource);
     if (repoSource) out.repoSource = repoSource;

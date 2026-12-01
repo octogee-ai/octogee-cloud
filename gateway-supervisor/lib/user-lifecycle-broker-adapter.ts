@@ -716,6 +716,7 @@ async function projectsNeedingClone(ctx: BrokerCtx, slug: string, projects: read
     const target = {
       projectSlug: p.projectSlug,
       giteaRepoName: p.giteaRepoName,
+      ...(p.giteaRepoId !== undefined ? { giteaRepoId: p.giteaRepoId } : {}),
       ...(repoSource ? { repoSource } : {}),
     };
     if (!repoSource && !p.giteaRepoName) {
@@ -730,6 +731,7 @@ async function projectsNeedingClone(ctx: BrokerCtx, slug: string, projects: read
         p.projectSlug,
         p.giteaRepoName ?? "",
         repoSource,
+        p.giteaRepoId ?? null,
       )
       && userRepositoryHasCanonicalRemote(
         path.join(CUSTOMERS_DIR, slug, "projects", p.projectSlug),
@@ -766,7 +768,7 @@ function githubCheckoutReady(snapshot: FleetBrokerUserSnapshot, projectId: strin
   const project = snapshot.projects.find(row => row.projectSlug === projectId);
   return snapshot.projectCheckoutScope === "workspace-and-projects" && project?.repoSource?.provider === "github" &&
     projectCheckoutEnabled(project.checkoutEnabled) &&
-    projectCheckoutMatchesSource(snapshot.slug, projectId, project.giteaRepoName ?? "", project.repoSource.workingCopy?.ready ? null : project.repoSource) &&
+    projectCheckoutMatchesSource(snapshot.slug, projectId, project.giteaRepoName ?? "", project.repoSource.workingCopy?.ready ? null : project.repoSource, project.giteaRepoId ?? null) &&
     userRepositoryHasCanonicalRemote(path.join(CUSTOMERS_DIR, snapshot.slug, "projects", projectId));
 }
 

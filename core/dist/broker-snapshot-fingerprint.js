@@ -55,9 +55,9 @@ function projectCloneKey(project) {
     const repoSource = project.repoSource;
     if (repoSource?.workingCopy?.ready)
         return `${project.projectSlug}@${project.giteaRepoName}`;
-    return repoSource?.provider === "github"
-        ? `${project.projectSlug}@github:${repoSource.owner}/${repoSource.repo}`
-        : project.projectSlug;
+    if (repoSource?.provider === "github")
+        return `${project.projectSlug}@github:${repoSource.owner}/${repoSource.repo}`;
+    return project.giteaRepoId === undefined ? project.projectSlug : `${project.projectSlug}@${project.giteaRepoId}`;
 }
 export function snapshotConfigFingerprint(snapshot, now = new Date()) {
     const configSlice = {

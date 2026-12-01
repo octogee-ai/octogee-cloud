@@ -154,6 +154,7 @@ export function workspaceProjectFromData(workspaceSlug: string, projectSlug: str
     ownerUid: fields.string("ownerUid"),
     ownerActive: fields.nullableBoolean("ownerActive"),
     giteaRepoName: fields.nullableString("giteaRepoName"),
+    ...(data.giteaRepoId !== undefined && data.giteaRepoId !== null ? { giteaRepoId: fields.number("giteaRepoId") } : {}),
     provisioningState: fields.nullableString("provisioningState"),
     provisioningError: fields.nullableString("provisioningError"),
     provisioningCleanup: fields.nullableMap("provisioningCleanup"),

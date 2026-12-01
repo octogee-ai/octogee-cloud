@@ -63,16 +63,16 @@ router.post("/commit", clientRequestLimit(1200, true), async (req, res) => {
         return;
     }
     const { agentId, slug, project, message } = parsed;
-    let authorized;
+    let repository;
     try {
-        authorized = await verifyWorkspaceCommitProofViaBroker(req, { agentId, slug, project });
+        repository = await verifyWorkspaceCommitProofViaBroker(req, { agentId, slug, project });
     }
     catch (error) {
         logger.warn(`internal/workspace/commit: identity proof lookup failed slug=${slug}: ${error instanceof Error ? error.message : String(error)}`);
         res.status(503).json({ error: "Agent identity verification temporarily unavailable.", code: "PROOF_UNAVAILABLE" });
         return;
     }
-    if (!authorized) {
+    if (!repository) {
         logger.warn(`internal/workspace/commit: rejected agent identity proof slug=${slug}`);
         res.status(403).json({ error: "Agent identity proof rejected.", code: "PROOF_REJECTED" });
         return;
@@ -109,6 +109,7 @@ router.post("/commit", clientRequestLimit(1200, true), async (req, res) => {
     const r = await commitAndPushWorkspace(dir, {
         message,
         author,
+        repository,
         beforeCommit: async () => {
             if (githubProject)
                 return { ok: true };
@@ -134,6 +135,11 @@ router.post("/commit", clientRequestLimit(1200, true), async (req, res) => {
                 code: r.error.code,
                 paths: r.error.paths,
             });
+            return;
+        }
+        if (r.error.code === "REPOSITORY_MISMATCH") {
+            logger.error(`internal/workspace/commit: checkout belongs to another repository slug=${slug} project=${project} expected=${r.error.expected} recorded=${r.error.recorded}`);
+            res.status(409).json({ error: "The project checkout belongs to another repository; nothing was saved.", code: r.error.code });
             return;
         }
         logger.warn(`internal/workspace/commit: git error slug=${slug} code=${r.error.code}${gitErrorDetail(r.error)}`);

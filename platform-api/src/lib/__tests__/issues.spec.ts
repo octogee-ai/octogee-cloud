@@ -27,6 +27,7 @@ function giteaTarget(): FileTarget {
     provider: "gitea",
     org: "alice",
     repoName: "rocket",
+    repository: { kind: "repository", id: 42 },
     gcsPrefix: "customers/alice/projects/rocket",
     sudoUser: "ws-alice",
   };

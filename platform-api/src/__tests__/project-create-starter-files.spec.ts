@@ -56,7 +56,7 @@ beforeEach(() => {
       h.presentation.push({ workspaceSlug, projectSlug, fields });
     },
   });
-  h.provisionProjectRepoResult.mockResolvedValue({ created: true, error: null });
+  h.provisionProjectRepoResult.mockResolvedValue({ created: true, repositoryId: 42, error: null });
   h.mmApi.mockImplementation(async (path: string, method?: string) => {
     if (method === "POST" && path === "/channels") return { id: "channel-1" };
     if (method === undefined && path === "/channels/channel-1") {
