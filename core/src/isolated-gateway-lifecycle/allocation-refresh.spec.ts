@@ -36,7 +36,7 @@ function fixture() {
   return { user, source, assignment, request, writes, lease, docs, audited,
     setRace: (fn: () => void) => { race = fn; },
     setTier: (next: string) => { tier = next; },
-    run: () => refreshRequestedAllocation({ store, readSizingKey, requireOwner: async () => undefined, mutations, now: () => 1000, log: vi.fn(), sourceRecoveryPending: () => false }, request) };
+    run: (options: { refreshOnly?: true } = {}) => refreshRequestedAllocation({ store, readSizingKey, requireOwner: async () => undefined, mutations, now: () => 1000, log: vi.fn(), sourceRecoveryPending: () => false }, { ...request, ...options }) };
 }
 
 describe("requested isolated allocation refresh", () => {
@@ -56,6 +56,14 @@ describe("requested isolated allocation refresh", () => {
     const h = fixture(); h.request.sourceGatewayId = "shared-new"; h.request.sourceAssignmentEpoch = 5;
     Object.assign(h.user.provisioning.openclaw.activationLease, h.request);
     await expect(h.run()).resolves.toBe(false); expect(h.writes).not.toHaveBeenCalled();
+  });
+  it("refuses a lease that advances before the already-current check", async () => {
+    const h = fixture(); h.request.sourceGatewayId = "shared-new"; h.request.sourceAssignmentEpoch = 5;
+    Object.assign(h.user.provisioning.openclaw.activationLease, h.request);
+    h.setRace(() => Object.assign(h.user.provisioning.openclaw.activationLease, { status: "active", targetGatewayId: "alice-run" }));
+
+    await expect(h.run({ refreshOnly: true })).rejects.toThrow("isolated gateway demand fence changed for alice-id");
+    expect(h.writes).not.toHaveBeenCalled();
   });
   it("repairs a targetless legacy lease on its current Shared assignment", async () => {
     const h = fixture(); h.request.sourceGatewayId = "shared-new"; h.request.sourceAssignmentEpoch = 5;

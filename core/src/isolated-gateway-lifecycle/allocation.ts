@@ -712,13 +712,32 @@ function allocationSnapshotIsCurrent(
 
 type RefreshRequestedAllocationInput = AllocateIsolatedGatewayInput & { refreshOnly?: true };
 
-function assertCurrentRefreshOnlyLease(
+async function assertCurrentRefreshOnlyLease(
+  input: IsolatedLifecycleDeps,
   request: RefreshRequestedAllocationInput,
-  lease: UserActivationLease | null,
-): void {
-  if (request.refreshOnly && (!lease || !allocationLeaseMatches(request, lease))) {
-    throw new IsolatedGatewayFenceError(`isolated gateway demand fence changed for ${request.uid}`);
-  }
+): Promise<void> {
+  if (!request.refreshOnly) return;
+  const { store, readSizingKey } = input;
+  await withCurrentSizingKey({ store, readSizingKey, uid: request.uid, now: input.now() },
+    ({ sizingKey, profile, assertCurrent }) => store.transaction({
+      label: "disposable-gateway.verify-current-allocation",
+      readOnly: true,
+    }, async (transaction) => {
+      await input.requireOwner(transaction);
+      const [current, root, assigned] = await Promise.all([
+        transaction.users.records.get(request.uid),
+        transaction.gateways.roots.get(request.sourceGatewayId),
+        transaction.gateways.assignments.get(request.sourceGatewayId, request.uid),
+      ]);
+      assertCurrent(current);
+      const lease = current?.activationLease;
+      if (!current || !lease || !assigned ||
+          !refreshFenceHolds({ current, lease, assigned, root, request, sourceGatewayId: request.sourceGatewayId }) ||
+          !allocationSizingKeyMatches(request, lease, sizingKey, profile) ||
+          !allocationAssignmentMatches(request, assigned)) {
+        throw new IsolatedGatewayFenceError(`isolated gateway demand fence changed for ${request.uid}`);
+      }
+    }));
 }
 
 export async function refreshRequestedAllocation(
@@ -739,7 +758,7 @@ export async function refreshRequestedAllocation(
   if (!repairsLegacySizing && allocationSnapshotIsCurrent(
     request, sizingKey, sizingProfile.sizingTier, sourceGatewayId, sourceAssignmentEpoch,
   )) {
-    assertCurrentRefreshOnlyLease(request, initial.activationLease);
+    await assertCurrentRefreshOnlyLease(input, request);
     return false;
   }
   const refresh = () => {
