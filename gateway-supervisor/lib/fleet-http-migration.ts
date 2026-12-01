@@ -1623,8 +1623,7 @@ interface RSyncImportSession {
 
 const rsyncImportSessions = new Map<string, RSyncImportSession>();
 const rsyncImportAttempts = new Map<string, { attempt: number; id: string }>();
-let preparingRsyncImport = false;
-let abortingRsyncImport = false;
+const rsyncImportFlags = { preparing: false, aborting: false };
 const finishingRsyncImports = new Set<string>();
 
 function rsyncSessionKey(
@@ -2226,11 +2225,11 @@ async function prepareRsyncImportDirectories(
 }
 
 export function migrationImportBusy(): boolean {
-  return preparingRsyncImport || abortingRsyncImport || finishingRsyncImports.size > 0;
+  return rsyncImportFlags.preparing || rsyncImportFlags.aborting || finishingRsyncImports.size > 0;
 }
 
 export function ownsFinalMigrationImport(migrationId: string, slug: string): boolean {
-  return !preparingRsyncImport && finishingRsyncImports.size === 1 && finishingRsyncImports.has(rsyncSessionKey(migrationId, slug, "final"));
+  return !rsyncImportFlags.preparing && finishingRsyncImports.size === 1 && finishingRsyncImports.has(rsyncSessionKey(migrationId, slug, "final"));
 }
 
 function validateRsyncSourceAddress(sourcePodIp: string | undefined, res: Response): boolean {
@@ -2263,7 +2262,7 @@ export function createPrepareRsyncImportHandler(deps: MigrationHandlerDeps): Req
     const port = rsyncPortFromDeps(deps);
     const key = rsyncSessionKey(body.migrationId, body.slug, mode);
     if (!admitRsyncPrepareAttempt(key, body, res)) return;
-    preparingRsyncImport = true;
+    rsyncImportFlags.preparing = true;
     let activation: ConfiguredUserActivation | null = null;
     try {
       await assertTargetImportAllowed(deps, body.slug);
@@ -2353,7 +2352,7 @@ export function createPrepareRsyncImportHandler(deps: MigrationHandlerDeps): Req
       );
       res.status(500).json({ error: "prepare-rsync-import failed", message });
     } finally {
-      preparingRsyncImport = false;
+      rsyncImportFlags.preparing = false;
     }
   });
 }
@@ -3224,7 +3223,7 @@ export function createAbortRsyncImportHandler(deps: MigrationHandlerDeps): Reque
       res.status(200).json({ migrationId: body.migrationId, slug: body.slug, imported: false });
       return;
     }
-    abortingRsyncImport = true;
+    rsyncImportFlags.aborting = true;
     try {
       await stopRsyncSession(rsyncImportSessions.get(key));
       await clearMigrationStaging(os.tmpdir(), stagingIdentity(deps, body, configTransferMode));
@@ -3250,7 +3249,7 @@ export function createAbortRsyncImportHandler(deps: MigrationHandlerDeps): Reque
       log(`🟢 [migration-rsync] abort-import migrationId=${body.migrationId} slug=${body.slug}`);
       res.status(200).json({ migrationId: body.migrationId, slug: body.slug, imported: false });
     } finally {
-      abortingRsyncImport = false;
+      rsyncImportFlags.aborting = false;
     }
   });
 }
@@ -3613,7 +3612,7 @@ export function createUnmountHandler(deps: MigrationHandlerDeps): RequestHandler
       res.status(409).json({ error: "migration import is still in progress" });
       return;
     }
-    if (user) abortingRsyncImport = true;
+    if (user) rsyncImportFlags.aborting = true;
     try {
       if (body.agentStoreErasure !== undefined) {
         await completeSharedErasureUnmount(deps, body, res);
@@ -3635,7 +3634,7 @@ export function createUnmountHandler(deps: MigrationHandlerDeps): RequestHandler
         ...(err instanceof OpenclawWireError ? { code: err.code } : {}),
       });
     } finally {
-      if (user) abortingRsyncImport = false;
+      if (user) rsyncImportFlags.aborting = false;
     }
   });
 }
