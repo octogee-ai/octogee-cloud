@@ -68,6 +68,8 @@ env:
 # controller's provisioning spec writes, result mirror and Admin API
 # provisioning routes off. When set, the controller authenticates with a
 # projected service account token for the audience provisioning-service.
+productSizingKeysUrl: ""
+
 provisioningService:
   url: ""
 
