@@ -148,18 +148,6 @@ llmBroker:
   gcpServiceAccount: octogee-llm-broker@__FIREBASE_PROJECT__.iam.gserviceaccount.com
   prepaidCreditMarkupMultiplier: "1.25"
 
-artifactWorker:
-  image:
-    repository: __AR_REPOSITORY__/artifact-worker
-
-opsAgent:
-  image:
-    repository: __AR_REPOSITORY__/octogee-ops-agent
-  gcpServiceAccount: octogee-ops-agent@__FIREBASE_PROJECT__.iam.gserviceaccount.com
-  loggingProjectId: __CLUSTER_PROJECT__
-  loggingResourceName: projects/__CLUSTER_PROJECT__/locations/global/buckets/ops-agent-test/views/ops-agent
-  appUrl: "__APP_ORIGIN__"
-
 networkPolicy:
   agentStorePostgresCidr: "__AGENT_STORE_POSTGRES_CIDR__"
 

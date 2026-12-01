@@ -93,20 +93,11 @@ env:
   # glmGateways/{gatewayId}.modelBrokerLimits.spendWindowUsd overrides them.
   MODEL_BROKER_REQUESTS_PER_MINUTE: "60"
   BRAVE_SEARCH_COST_PER_REQUEST_USD: "0.005"
-  OPS_AGENT_URL: "http://octogee-ops-agent:3010"
-  POSTHOG_ENABLED: "false"
-  POSTHOG_HOST: "https://us.i.posthog.com"
-  POSTHOG_PROJECT_ID: ""
-  POSTHOG_PROJECT_URL: ""
 
 # Mirrors gateway-edge's secret list — same routes, same secret needs.
 # When gateway-edge is later renamed gateway-edge and slimmed to ~3
 # locality routes, this list shrinks back to only what octogee-api needs.
 secrets:
-  - envName: OPS_AGENT_BEARER_TOKEN
-    secretName: ops-agent-bearer
-    secretKey: bearer_token
-    optional: true
   - envName: GITEA_TOKEN
     secretName: gitea-token
     secretKey: token
