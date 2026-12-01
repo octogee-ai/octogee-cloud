@@ -361,15 +361,25 @@ describe("/internal/platform extended API", () => {
     expect(noLeaseActivity.status).toBe(200);
     expect(noLeaseActivity.body).toMatchObject({ recorded: false, leaseId: null });
 
+    for (const body of [{ sizingKey: "standard", sizingTier: "xl" }, { sizingTier: "s" }]) {
+      const invalidLease = await dispatch(app, {
+        method: "POST",
+        path: "/internal/platform/users/u-alice/activation-lease",
+        body,
+      });
+      expect(invalidLease.status).toBe(400);
+      expect((await store.users.records.get("u-alice"))?.activationLease).toBeNull();
+    }
+
     const leaseRes = await dispatch(app, {
       method: "POST",
       path: "/internal/platform/users/u-alice/activation-lease",
-      body: { reason: "chat-demand", sizingKey: "standard" },
+      body: { reason: "chat-demand", sizingKey: "standard", sizingTier: "s" },
     });
     expect(leaseRes.status).toBe(200);
     expect(leaseRes.body).toMatchObject({
       uid: "u-alice",
-      lease: { status: "requested", generation: 1, lastActiveAt: 5000 },
+      lease: { status: "requested", generation: 1, lastActiveAt: 5000, entitlementTier: "standard", sizingTier: "s" },
     });
 
     const activityRes = await dispatch(app, {

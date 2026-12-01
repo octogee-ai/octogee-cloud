@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { Request, Response } from "express";
-import { createUnmountHandler } from "../lib/fleet-http-migration.js";
+import { createUnmountHandler } from "../lib/fleet-http-migration/index.js";
 import { evictLocalUser } from "../lib/fleet-provisioner.js";
 import type { UserLifecycleAdapter, RemoveUserResult } from "../lib/user-lifecycle.js";
 import { gatewayScopedJobId, signFleetRequest } from "../lib/fleet-signature.js";
