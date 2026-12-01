@@ -57,6 +57,15 @@ describe("requested isolated allocation refresh", () => {
     Object.assign(h.user.provisioning.openclaw.activationLease, h.request);
     await expect(h.run()).resolves.toBe(false); expect(h.writes).not.toHaveBeenCalled();
   });
+  it("repairs a targetless legacy lease on its current Shared assignment", async () => {
+    const h = fixture(); h.request.sourceGatewayId = "shared-new"; h.request.sourceAssignmentEpoch = 5;
+    Object.assign(h.user.provisioning.openclaw.activationLease, h.request);
+    delete h.user.provisioning.openclaw.activationLease.entitlementTier;
+    delete h.user.provisioning.openclaw.activationLease.sizingTier;
+    await expect(h.run()).resolves.toBe(true);
+    expect(h.lease()).toMatchObject({ leaseId: "lease-1", generation: 2, entitlementTier: "hobby", sizingTier: "s", status: "requested" });
+    await expect(h.run()).resolves.toBe(false);
+  });
   it("repairs a requested lease when its stored profile changes size", async () => {
     const h = fixture(); h.request.sourceGatewayId = "shared-new"; h.request.sourceAssignmentEpoch = 5;
     Object.assign(h.user.provisioning.openclaw.activationLease, h.request);

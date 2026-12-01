@@ -261,6 +261,8 @@ function parseAllocate(req) {
         return { invalid: "sizingKey is required" };
     if (!isSizingTier(body.sizingTier))
         return { invalid: "sizingTier must be s, m or l" };
+    if (body.refreshOnly !== undefined && body.refreshOnly !== true)
+        return { invalid: "refreshOnly must be true" };
     if (body.sourceSha !== undefined && !isFullSourceSha(body.sourceSha)) {
         return { invalid: "sourceSha must be an exact 40-character lowercase SHA" };
     }
@@ -270,6 +272,7 @@ function parseAllocate(req) {
         sourceAssignmentEpoch,
         sizingKey,
         sizingTier: body.sizingTier,
+        ...(body.refreshOnly === true ? { refreshOnly: true } : {}),
         ...(body.sourceSha !== undefined ? { sourceSha: body.sourceSha } : {}),
     };
     if (body.parkedGateway === undefined)
@@ -623,12 +626,14 @@ function addIsolatedGatewayVerbs({ deps, journal, lifecycle, verb }) {
                 ...(input.sourceSha === undefined ? {} : { sourceSha: input.sourceSha }),
             },
             dryRunRefusal: async () => {
-                if (!await refreshRequestedAllocation(lifecycle, request, "plan"))
+                const refreshed = await refreshRequestedAllocation(lifecycle, request, "plan");
+                if (!refreshed && !input.refreshOnly)
                     await allocateIsolatedGateway(allocationDeps, request, "plan");
                 return null;
             },
             action: async () => {
-                if (await refreshRequestedAllocation(lifecycle, request)) {
+                const refreshed = await refreshRequestedAllocation(lifecycle, request);
+                if (refreshed || input.refreshOnly) {
                     return { uid: input.uid, gatewayId: null, outcome: "refreshed" };
                 }
                 const allocation = await allocateIsolatedGateway(allocationDeps, request);

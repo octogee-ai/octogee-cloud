@@ -672,6 +672,22 @@ describe("POST /users/:uid/isolated-gateway/allocate", () => {
     expect(capabilities.ensureAuthSecret).not.toHaveBeenCalled();
   });
 
+  it("refreshes a legacy lease without allocating, even on replay with a prepared home", async () => {
+    const record = withHome({ id: "home-copy-1", phase: "complete", tier: "default", preparedFor });
+    const provisioning = record.provisioning as Data;
+    const openclaw = provisioning.openclaw as Data;
+    openclaw.activationLease = { ...requested, sizingKey: "default", entitlementTier: undefined, sizingTier: undefined };
+    docs.set(`users/${OWNER}`, record);
+
+    for (let call = 0; call < 2; call++) {
+      const res = await allocate({ ...body, refreshOnly: true }).expect(200);
+      expect(res.body).toEqual({ uid: OWNER, gatewayId: null, outcome: "refreshed" });
+      expect(storedLease()).toMatchObject({ status: "requested", entitlementTier: "default", sizingTier: "s" });
+    }
+    expect(isolatedRoots()).toEqual([]);
+    expect(capabilities.ensureAuthSecret).not.toHaveBeenCalled();
+  });
+
   it("answers precondition-failed and writes nothing when the lease is another lease", async () => {
     docs.set(`users/${OWNER}`, withHome({ id: "home-copy-1", phase: "complete", tier: "default", preparedFor: { ...preparedFor, leaseId: "lease-two" } }));
 

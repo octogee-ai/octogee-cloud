@@ -18,6 +18,7 @@ import {
   projectAgentMmUsername,
   workspaceDefaultAgentMmUsername,
 } from "@octogee/shared/types/identity";
+import { isSizingTier } from "@octogee/shared/types/sizing";
 import type { UserPolicy } from "@octogee/shared/types/user-entitlements";
 import { userDeletionDeps } from "../../../lib/user-deletion-deps.js";
 import {
@@ -260,7 +261,14 @@ function buildLeaseFence(body: Record<string, unknown>, existing: UserActivation
 function collectLeaseExtras(body: Record<string, unknown>): Record<string, unknown> {
   const extra: Record<string, unknown> = {};
   if (isNonEmptyString(body.reason)) extra.reason = body.reason.trim();
-  if (isNonEmptyString(body.sizingKey)) extra.sizingKey = body.sizingKey.trim();
+  if (isNonEmptyString(body.sizingKey)) {
+    if (isSizingTier(body.sizingTier)) {
+      extra.entitlementTier = body.sizingKey.trim();
+      extra.sizingTier = body.sizingTier;
+    } else {
+      extra.sizingKey = body.sizingKey.trim();
+    }
+  }
   if (isNullableString(body.targetGatewayId)) extra.targetGatewayId = body.targetGatewayId;
   if (isNonEmptyString(body.sourceGatewayId)) extra.sourceGatewayId = body.sourceGatewayId.trim();
   if (typeof body.sourceAssignmentEpoch === "number" && Number.isInteger(body.sourceAssignmentEpoch)) {
@@ -277,6 +285,7 @@ function buildNextActivationLease(
 ): UserActivationLease | null {
   const statusRaw = body.status ?? "requested";
   if (typeof statusRaw !== "string" || !VALID_LEASE_STATUSES.has(statusRaw)) return null;
+  if (body.sizingTier !== undefined && (!isSizingTier(body.sizingTier) || !isNonEmptyString(body.sizingKey))) return null;
   const leaseId = isNonEmptyString(body.leaseId)
     ? body.leaseId.trim()
     : (existing?.leaseId ?? randomUUID());
