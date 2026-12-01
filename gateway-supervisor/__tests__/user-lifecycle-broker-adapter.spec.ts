@@ -43,7 +43,7 @@ import { mattermostAccountSecretRef } from "../lib/mattermost-account-secrets.js
 import { readProjectRestoreReady } from "@octogee/core/project-asset-state";
 import { recordIsolatedNativeInitialState } from "../lib/isolated-native-initial-state.js";
 import { activationManifestTarPath, captureTargetWorkspaceIdentities, restoreTargetWorkspaceIdentities, captureSourceWorkspaceIdentities, writeActivationManifest, readActivationManifest as realReadActivationManifest } from "@octogee/core/migration-activation-manifest";
-import { createRestoreHandler } from "../lib/fleet-http-migration.js";
+import { createRestoreHandler } from "../lib/fleet-http-migration/index.js";
 import { gatewayScopedJobId, signFleetRequest } from "../lib/fleet-signature.js";
 import { FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
 import type { Request, Response as ExpressResponse } from "express";

@@ -40,7 +40,7 @@ import {
   createVerifyHandler,
   findPathTraversalViolation,
   type MigrationHandlerDeps,
-} from "../lib/fleet-http-migration.js";
+} from "../lib/fleet-http-migration/index.js";
 import { heldNativeSourceReconcileJobId, gatewayScopedJobId, signFleetRequest, sourceActivationReadinessJobId } from "../lib/fleet-signature.js";
 import { reserveLoopbackPort } from "../lib/migration-rsync-tls.js";
 import { liveImportAdmissionPath } from "../lib/migration-staging.js";
@@ -5233,9 +5233,9 @@ describe("PostgreSQL agent anchors across an rsync carry", () => {
     };
   }
 
-  async function restartedMigrationHandlers(): Promise<typeof import("../lib/fleet-http-migration.js")> {
+  async function restartedMigrationHandlers(): Promise<typeof import("../lib/fleet-http-migration/index.js")> {
     vi.resetModules();
-    return import("../lib/fleet-http-migration.js");
+    return import("../lib/fleet-http-migration/index.js");
   }
 
   function expectNoHeldGateCalls(deps: MigrationHandlerDeps): void {

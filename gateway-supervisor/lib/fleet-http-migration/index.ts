@@ -1,19 +1,19 @@
-import { acknowledgedWorkspaceCommitIsCurrent, materializeAcknowledgedWorkspaceCommit } from "./git.js";
-import { runHeldSourceReconcile, type HeldNativeSourceKeeper } from "./held-native-source-reconcile.js";
+import { acknowledgedWorkspaceCommitIsCurrent, materializeAcknowledgedWorkspaceCommit } from "../git.js";
+import { runHeldSourceReconcile, type HeldNativeSourceKeeper } from "../held-native-source-reconcile.js";
 import type { FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import { projectAgentWorkspace } from "@octogee/core/project-agent-workspaces";
-import { assertSafeStagedSymlinks, readStagedRsyncInventory, RSYNC_DAEMON_SYMLINK_POLICY, STAGED_RSYNC_COPY_OPTIONS } from "./rsync-staged-symlinks.js";
+import { assertSafeStagedSymlinks, readStagedRsyncInventory, RSYNC_DAEMON_SYMLINK_POLICY, STAGED_RSYNC_COPY_OPTIONS } from "../rsync-staged-symlinks.js";
 import { isDeepStrictEqual } from "node:util";
 import { projectCheckoutEnabled } from "@octogee/shared/types/project";
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
-import { updateVoiceMigration, type VoiceMigrationInput } from './voice-migration.js';
+import { updateVoiceMigration, type VoiceMigrationInput } from '../voice-migration.js';
 import {
   clearMigrationStaging, prepareMigrationStaging, readLiveImportAdmission, writeLiveImportAdmission,
   type LiveImportAdmission, type MigrationStagingIdentity,
-} from "./migration-staging.js";
-import { sourceTransferRsyncArgs } from "./source-transfer-rsync.js";
-import { deferredProjectPlaceholderPaths } from "./deferred-project-workspace.js";
-import { sourcesForPushMode } from "./source-transfer-plan.js";
+} from "../migration-staging.js";
+import { sourceTransferRsyncArgs } from "../source-transfer-rsync.js";
+import { deferredProjectPlaceholderPaths } from "../deferred-project-workspace.js";
+import { sourcesForPushMode } from "../source-transfer-plan.js";
 import { CUSTOMERS_DIR, log as provisionerLog } from "@octogee/core/config";
 import { createServiceLogger, withLogContext, setLogContext, type LogContext } from "@octogee/shared/server/service-logger";
 
@@ -23,7 +23,7 @@ import { findUnsafeUserGitMetadataEntry } from "@octogee/core/git-metadata";
 import { spawn, type ChildProcess } from "node:child_process";
 import { DatabaseSync } from "node:sqlite";
 import { readPostgresAgentAnchor, queryAgentStore } from "@octogee/core/agent-postgres";
-import { CODEX_SNAPSHOT_EXCLUDE_ARG, CODEX_STORE_EXCLUDE_ARGS, CODEX_TEMP_EXCLUDE_ARG, discardCodexStoreSnapshots, installCodexStoreSnapshots, isCodexDatabase, omitRawCodexDatabases, omitStagedCodexTemporaryFiles, prepareCodexStoreSnapshots } from "./codex-store-snapshot.js";
+import { CODEX_SNAPSHOT_EXCLUDE_ARG, CODEX_STORE_EXCLUDE_ARGS, CODEX_TEMP_EXCLUDE_ARG, discardCodexStoreSnapshots, installCodexStoreSnapshots, isCodexDatabase, omitRawCodexDatabases, omitStagedCodexTemporaryFiles, prepareCodexStoreSnapshots } from "../codex-store-snapshot.js";
 import * as fs from "node:fs/promises";
 import * as net from "node:net";
 import * as os from "node:os";
@@ -77,7 +77,7 @@ import { isValidProjectId, isValidUsername, parseAgentId, projectAgentId } from 
 import {
   findUnreadableStore,
   listSqliteStores,
-} from "./agent-store-carry.js";
+} from "../agent-store-carry.js";
 import {
   planPostgresAgentExport,
   type PostgresAgentExport,
@@ -88,7 +88,7 @@ import {
   isAgentSnapshotArtifact,
   prepareAgentStoreSnapshots,
   type PreparedAgentStores,
-} from "./agent-store-snapshot.js";
+} from "../agent-store-snapshot.js";
 import {
   isMigrationCertificatePem,
   openMigrationTlsEndpoint,
@@ -96,22 +96,22 @@ import {
   rsyncTlsConnectProgram,
   type MigrationTlsEndpoint,
   type OpenMigrationTlsEndpoint,
-} from "./migration-rsync-tls.js";
-import type { OpenClawCommand } from "./openclaw-cli.js";
-import { upgradeImportedAgentStores } from "./openclaw-import-upgrade.js";
-import { reattachUserAgents } from "./reattach-user-agents.js";
-import { activeAgentProjectIds } from "./openclaw-config-users.js";
-import { PROC_ROOT } from "./held-files.js";
-import { heldNativeSourceReconcileJobId, gatewayScopedJobId, sourceActivationReadinessJobId, verifyFleetRequest } from "./fleet-signature.js";
-import { rejectMisaddressedGateway } from "./fleet-gateway-path.js";
-import type { UserLifecycleAdapter, RemoveUserResult } from "./user-lifecycle.js";
+} from "../migration-rsync-tls.js";
+import type { OpenClawCommand } from "../openclaw-cli.js";
+import { upgradeImportedAgentStores } from "../openclaw-import-upgrade.js";
+import { reattachUserAgents } from "../reattach-user-agents.js";
+import { activeAgentProjectIds } from "../openclaw-config-users.js";
+import { PROC_ROOT } from "../held-files.js";
+import { heldNativeSourceReconcileJobId, gatewayScopedJobId, sourceActivationReadinessJobId, verifyFleetRequest } from "../fleet-signature.js";
+import { rejectMisaddressedGateway } from "../fleet-gateway-path.js";
+import type { UserLifecycleAdapter, RemoveUserResult } from "../user-lifecycle.js";
 import {
   cloneMissingProjects,
   restoreUserRuntimeFromSnapshot,
   type RestoreUserRuntimeResult,
   type UserSnapshot,
-} from "./user-lifecycle.js";
-import { withUserRemoval } from "./user-removal-exclusion.js";
+} from "../user-lifecycle.js";
+import { withUserRemoval } from "../user-removal-exclusion.js";
 import {
   MIGRATION_ACTIVATION_DIR,
   writeActivationManifest,
@@ -125,16 +125,16 @@ import {
   type TargetWorkspaceIdentities,
   type MigrationTargetIdentityCustody,
   readActivationManifest,
-} from "./migration-activation-manifest.js";
+} from "../migration-activation-manifest.js";
 import {
   disableSystemConfigWatch,
   enableSystemConfigWatch,
   isConfiguredGatewayUser,
   readSystemConfigWatchFenceGeneration,
-} from "./system-config-watch-state.js";
-import { dlog, OPENCLAW_DIR } from "./config.js";
-import { userFileStatePaths } from "./user-file-state.js";
-import { openClawConfigPath } from "./openclaw-config-path.js";
+} from "../system-config-watch-state.js";
+import { dlog, OPENCLAW_DIR } from "../config.js";
+import { userFileStatePaths } from "../user-file-state.js";
+import { openClawConfigPath } from "../openclaw-config-path.js";
 import {
   assertConfiguredUserPortableStatePlanOnDisk,
   configuredUserPortableStatePlan,
@@ -142,15 +142,15 @@ import {
   configuredUserStatePlanAllowsEntry,
   isSafeConfiguredAgentId,
   type ConfiguredUserPortableStatePlan,
-} from "./local-default-agent-wired.js";
+} from "../local-default-agent-wired.js";
 import {
   isSafeDefaultAgentPortableStatePath,
   SAFE_DEFAULT_AGENT_PORTABLE_STATE_PATHS,
-} from "./openclaw-config-users.js";
-import { OpenclawWireError } from "./gateway-rpc.js";
-import { isRetryableSchedulerFailure, SchedulerRefusal } from "./scheduler-failure.js";
-import type { SurgeOpenClawProcessGateState } from "./surge-openclaw-process-gate.js";
-import { NEEDS_FULL_ATTACH_FINGERPRINT, importReconciliationPending, pendingCloneAppliedFingerprint, pendingImportAppliedFingerprint } from "./pending-clone-fingerprint.js";
+} from "../openclaw-config-users.js";
+import { OpenclawWireError } from "../gateway-rpc.js";
+import { isRetryableSchedulerFailure, SchedulerRefusal } from "../scheduler-failure.js";
+import type { SurgeOpenClawProcessGateState } from "../surge-openclaw-process-gate.js";
+import { NEEDS_FULL_ATTACH_FINGERPRINT, importReconciliationPending, pendingCloneAppliedFingerprint, pendingImportAppliedFingerprint } from "../pending-clone-fingerprint.js";
 import { userClaimSlug } from "@octogee/shared/server/user-claim";
 
 const migrationWarningLogger = createServiceLogger("provisioner");

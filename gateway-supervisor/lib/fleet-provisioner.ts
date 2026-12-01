@@ -66,7 +66,7 @@ import {
   ownsFinalMigrationImport,
   type MigrationHandlerDeps,
   type SourceMountRefusal,
-} from "./fleet-http-migration.js";
+} from "./fleet-http-migration/index.js";
 import {
   createSurgeReadinessGate,
   type SurgeReadinessGate,

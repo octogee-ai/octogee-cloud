@@ -3,7 +3,7 @@ import request from "supertest";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { registerMigrationRoutes } from "../lib/fleet-provisioner.js";
-import type { MigrationHandlerDeps } from "../lib/fleet-http-migration.js";
+import type { MigrationHandlerDeps } from "../lib/fleet-http-migration/index.js";
 import type { SurgeOpenClawProcessHandlerDeps } from "../lib/surge-openclaw-process-http.js";
 import type { UserLifecycleAdapter } from "../lib/user-lifecycle.js";
 import { gatewayScopedJobId, heldNativeSourceReconcileJobId, signFleetRequest, sourceActivationReadinessJobId } from "../lib/fleet-signature.js";
