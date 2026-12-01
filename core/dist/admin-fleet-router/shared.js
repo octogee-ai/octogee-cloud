@@ -82,3 +82,10 @@ const IN_FLIGHT_OPERATION_STATUSES = ["pending", "running"];
 export function inFlightOperationsForUid(transaction, uid) {
     return transaction.journal.operations.listForUid(uid, { statuses: [...IN_FLIGHT_OPERATION_STATUSES] });
 }
+export function operationDocs(operations) {
+    return operations.map((operation) => recordDoc(operation.id, operation));
+}
+export const ROLLED_BACK_STATUS = "rolled-back";
+export function coerceNumberOrNull(v) {
+    return typeof v === "number" && Number.isFinite(v) ? v : null;
+}

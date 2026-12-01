@@ -21,12 +21,12 @@ import { type AdminStrandedSourceCapabilities } from "./admin-stranded-source-ro
 import { type FirestoreDocLike, type GlmDoc } from "./admin-fleet-router/shared.js";
 export { ADMIN_FLEET_REQUEST_REASON, asStringOrNull, createOperation, ERR_USER_NOT_FOUND, inFlightOperationsForUid, isPlainRecord, OP_KIND_MIGRATE_USER, readGatewayRegistrationReadiness, type ActorRequest, } from "./admin-fleet-router/shared.js";
 export { ERR_TARGET_GATEWAY_NOT_READY, isInFlightUserMigration } from "./admin-fleet-router/user-placement.js";
+export { OPERATION_LOOKUP_MAX_IDS, retryTransferTargetGatewayId, shapeOperationsHistoryRecord } from "./admin-fleet-router/operation-journal.js";
 import { type DurableGatewayRoot } from "./gateway-release-append.js";
 import { type NormalFleetMutationResult } from "./normal-fleet-mutation.js";
 import { type OperationAuditActionClaim } from "./operation-audit.js";
 import { type UserAccountReader } from "./user-account.js";
-import type { OperationRecord } from "./platform-state/operations.js";
-import type { OpaqueMap, PlatformStateStore, PlatformStateTransaction, Stored } from "./platform-state/store.js";
+import type { OpaqueMap, PlatformStateStore, PlatformStateTransaction } from "./platform-state/store.js";
 import { type CentralReleaseAuthority } from "./artifact-registry.js";
 export interface FleetLogger {
     info: (msg: string, meta?: Record<string, unknown>) => void;
@@ -326,8 +326,6 @@ export declare function rollupFleetStats(gateways: ReadonlyArray<ReturnType<type
         }>;
     };
 };
-export declare const OPERATION_LOOKUP_MAX_IDS = 200;
-export declare function retryTransferTargetGatewayId(store: Pick<PlatformStateStore, "migrationTasks">, operation: Stored<OperationRecord>): Promise<string | undefined>;
 export interface AdminGatewayControlProjection {
     desiredStatus: string;
     desiredRelease: number | null;
@@ -370,7 +368,6 @@ export declare function validateDeployBody(body: unknown): {
     };
 };
 export declare function projectHandoffProgress(assignments: readonly AssignmentDoc[]): Map<string, Record<string, MigrationProgressRecord[]>>;
-export declare function shapeOperationsHistoryRecord(id: string, data: Record<string, unknown>): Record<string, unknown>;
 export type UserSelfDeletionOutcome = {
     kind: "not-found";
 } | {

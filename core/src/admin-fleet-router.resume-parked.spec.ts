@@ -1,3 +1,4 @@
+import express from "express";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
 import { FLEET, harness, operation, send, type Seed } from "@octogee/core-testing/admin-dry-run-app";
@@ -79,6 +80,24 @@ describe("parked operations", () => {
       status: "completed", mutation: { kind: "resume-parked-operation", operationId: RETURN_ID } });
     const listed = await request(h.app).get("/operations/parked").expect(200);
     expect(listed.body.operations).toEqual([]);
+  });
+
+  it("refuses a caller without an operator identity before it journals anything", async () => {
+    const h = harness(parkedFleet());
+    const before = h.snapshot();
+    const anonymous = express();
+    anonymous.use(express.json());
+    anonymous.use((req, _res, next) => {
+      Object.assign(req, { isAdmin: true });
+      next();
+    });
+    anonymous.use(h.router);
+
+    for (const dryRun of [false, true]) {
+      const refused = await send(anonymous, resume(), dryRun).expect(403);
+      expect(refused.body).toEqual({ error: "Authenticated operator identity is required" });
+    }
+    expect(h.snapshot()).toBe(before);
   });
 
   it("requires a reason", async () => {
