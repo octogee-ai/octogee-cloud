@@ -41,7 +41,7 @@ var Fe = yn((Ue, J) => {
       deprecatedTransitional: new RegExp(`^(?:::)(${n}\\.${n}\\.${n}\\.${n}(${g})?)$`, "i"),
       transitional: new RegExp(`^((?:${y})|(?:::)(?:${y})?)${n}\\.${n}\\.${n}\\.${n}(${g})?$`, "i")
     };
-    function k(t, r) {
+    function T(t, r) {
       if (t.indexOf("::") !== t.lastIndexOf("::"))
         return null;
       let s = 0, o = -1, d = (t.match(m.zoneIndex) || [])[0], i, c;
@@ -52,10 +52,10 @@ var Fe = yn((Ue, J) => {
       for (c = r - s, i = ":"; c--; )
         i += "0:";
       return t = t.replace("::", i), t[0] === ":" && (t = t.slice(1)), t[t.length - 1] === ":" && (t = t.slice(0, -1)), r = (function() {
-        let b = t.split(":"), C = [];
-        for (let S = 0; S < b.length; S++)
-          C.push(b[S].length > 4 ? NaN : parseInt(b[S], 16));
-        return C;
+        let b = t.split(":"), k = [];
+        for (let C = 0; C < b.length; C++)
+          k.push(b[C].length > 4 ? NaN : parseInt(b[C], 16));
+        return k;
       })(), {
         parts: r,
         zoneId: d
@@ -397,10 +397,10 @@ var Fe = yn((Ue, J) => {
       }, t.prototype.toRFC5952String = function() {
         let r = /((^|:)(0(:|$)){2,})/g, s = "";
         this.zoneId && (s = `%${this.zoneId}`);
-        let o = this.toNormalizedString(), d = o.slice(0, o.length - s.length), i = 0, c = -1, b = -1, C;
-        for (; C = r.exec(d); ) {
-          let S = (C[0].match(/0/g) || []).length;
-          S > b && (b = S, i = C.index, c = C[0].length);
+        let o = this.toNormalizedString(), d = o.slice(0, o.length - s.length), i = 0, c = -1, b = -1, k;
+        for (; k = r.exec(d); ) {
+          let C = (k[0].match(/0/g) || []).length;
+          C > b && (b = C, i = k.index, c = k[0].length);
         }
         return c < 0 ? d + s : `${d.substring(0, i)}::${d.substring(i + c)}${s}`;
       }, t.prototype.toString = function() {
@@ -462,8 +462,8 @@ var Fe = yn((Ue, J) => {
       if (o = t.match(m.deprecatedTransitional))
         return this.parser(`::ffff:${o[1]}`);
       if (m.native.test(t))
-        return k(t, 8);
-      if ((o = t.match(m.transitional)) && (c = o[6] || "", r = o[1], o[1].endsWith("::") || (r = r.slice(0, -1)), r = k(r + c, 6), r && r.parts)) {
+        return T(t, 8);
+      if ((o = t.match(m.transitional)) && (c = o[6] || "", r = o[1], o[1].endsWith("::") || (r = r.slice(0, -1)), r = T(r + c, 6), r && r.parts)) {
         for (i = [
           parseInt(o[2]),
           parseInt(o[3]),
@@ -530,14 +530,14 @@ var Fe = yn((Ue, J) => {
 });
 
 // openclaw/packages/normalization-core/src/record-coerce.ts
-function P(e) {
+function _(e) {
   return e !== null && typeof e == "object" && !Array.isArray(e);
 }
 function h(e) {
-  return P(e) ? e : void 0;
+  return _(e) ? e : void 0;
 }
 function w(e) {
-  return P(e) ? e : null;
+  return _(e) ? e : null;
 }
 function Z(e) {
   return e && typeof e == "object" ? e : void 0;
@@ -571,7 +571,7 @@ function x(e) {
   let n = e.trim();
   return n || null;
 }
-function T(e) {
+function S(e) {
   return x(e) ?? void 0;
 }
 function f(e) {
@@ -582,7 +582,7 @@ function f(e) {
 function U(e) {
   return typeof e == "number" && Number.isFinite(e) ? e : void 0;
 }
-var xn = 2147e6, Ot = Math.floor(xn / 1e3);
+var xn = 2147e6, vt = Math.floor(xn / 1e3);
 
 // openclaw/packages/gateway-client/src/session-projection-message-identity.ts
 function ge(e) {
@@ -600,7 +600,7 @@ function ne(e, n) {
   let a = w(e), l = x(a?.role)?.toLowerCase();
   if (!a || !l)
     return null;
-  let p = w(a.__openclaw), g = x(p?.importedFrom), y = x(p?.cliSessionId), m = x(p?.externalId), k = w(p?.transcriptPosition), R = x(k?.source), I = !(R !== null && R.length <= 128 && typeof k?.rawSeq == "number" && Number.isSafeInteger(k.rawSeq) && k.rawSeq >= 0) && !!(g || y || m), u = x(p?.idempotencyKey) ?? x(a.idempotencyKey) ?? x(n?.idempotencyKey) ?? x(n?.clientRunId), t = G(u), r = G(n?.runId), s = G(p?.runId), o = G(
+  let p = w(a.__openclaw), g = x(p?.importedFrom), y = x(p?.cliSessionId), m = x(p?.externalId), T = w(p?.transcriptPosition), R = x(T?.source), I = !(R !== null && R.length <= 128 && typeof T?.rawSeq == "number" && Number.isSafeInteger(T.rawSeq) && T.rawSeq >= 0) && !!(g || y || m), u = x(p?.idempotencyKey) ?? x(a.idempotencyKey) ?? x(n?.idempotencyKey) ?? x(n?.clientRunId), t = G(u), r = G(n?.runId), s = G(p?.runId), o = G(
     w(a.openclawStreamFallback)?.runId
   ), d = x(p?.mirrorOrigin) !== null, i = l === "assistant" && x(a.api)?.toLowerCase() === "cli", c = i && t?.startsWith("cli-assistant:") ? x(t.slice(14)) : t, b = l === "assistant" ? s ?? r ?? o ?? (i || !d ? c : null) : s ?? c ?? r;
   return {
@@ -702,27 +702,27 @@ function Te(e) {
 }
 
 // openclaw/src/chat/tool-content.ts
-var kn = [
+var In = [
   "id",
   "tool_call_id",
   "toolCallId",
   "tool_use_id",
   "toolUseId"
 ];
-function ke(e) {
+function Ie(e) {
   return typeof e == "string" ? e.toLowerCase() : "";
 }
 function re(e) {
-  let n = ke(e);
+  let n = Ie(e);
   return n === "toolcall" || n === "tool_call" || n === "tooluse" || n === "tool_use";
 }
 function H(e) {
-  let n = ke(e);
+  let n = Ie(e);
   return n === "toolresult" || n === "tool_result";
 }
-function Ie(e) {
-  for (let n of kn) {
-    let a = T(e[n]);
+function ke(e) {
+  for (let n of In) {
+    let a = S(e[n]);
     if (a)
       return a;
   }
@@ -731,7 +731,7 @@ function X(e) {
   let n = e.isError ?? e.is_error;
   return typeof n == "boolean" ? n : void 0;
 }
-var In = /^tool not found\.?$/i, Rn = 2e4, Mn = /* @__PURE__ */ new Set(["error", "failed", "timeout"]);
+var kn = /^tool not found\.?$/i, Rn = 2e4, Mn = /* @__PURE__ */ new Set(["error", "failed", "timeout"]);
 function En(e) {
   return typeof e == "string" && Mn.has(e.trim().toLowerCase());
 }
@@ -739,7 +739,7 @@ function Re(e) {
   let n = e?.trim();
   if (!n)
     return !1;
-  if (In.test(n))
+  if (kn.test(n))
     return !0;
   if (n.length > Rn || !n.startsWith("{") || !n.endsWith("}"))
     return !1;
@@ -773,7 +773,7 @@ function oe(e) {
 }
 
 // openclaw/packages/session-url-contract/src/share.ts
-var _n = Object.freeze([
+var Pn = Object.freeze([
   "activity",
   "ai-agents",
   "appearance",
@@ -807,7 +807,6 @@ var _n = Object.freeze([
   "plugins",
   "portals",
   "profile",
-  "projects",
   "sessions",
   "settings",
   "share",
@@ -836,16 +835,16 @@ var vn = "Delivery: Final assistant text is not automatically delivered in this 
 var se = "\u27E6openclaw:ctx\u27E7";
 
 // openclaw/src/auto-reply/reply/strip-inbound-meta.ts
-var No = `Context: ${se}`;
-var Nn = [se, ...ie], Do = new RegExp(Nn.map(B).join("|"), "g");
+var Oo = `Context: ${se}`;
+var Nn = [se, ...ie], No = new RegExp(Nn.map(B).join("|"), "g");
 
 // openclaw/packages/llm-core/src/types.ts
-var _e = "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>", ve = "<<<END_OPENCLAW_INTERNAL_CONTEXT>>>", Oe = "OpenClaw runtime context:", Ne = "End OpenClaw runtime context.";
+var Pe = "<<<BEGIN_OPENCLAW_INTERNAL_CONTEXT>>>", ve = "<<<END_OPENCLAW_INTERNAL_CONTEXT>>>", Oe = "OpenClaw runtime context:", Ne = "End OpenClaw runtime context.";
 
 // openclaw/src/agents/internal-runtime-context.ts
-var Un = _e, Fn = ve;
+var Un = Pe, Fn = ve;
 var De = "This context is runtime-generated, not user-authored. Keep internal details private.";
-var oi = ["OpenClaw runtime context (internal):", De, ""].join(`
+var ri = ["OpenClaw runtime context (internal):", De, ""].join(`
 `) + `
 `;
 function Y(e) {
@@ -854,32 +853,32 @@ function Y(e) {
     pattern: new RegExp(`(?:^|\\r?\\n)[ \\t]*${B(e)}[ \\t]*(?=\\r?\\n|$)`, "g")
   };
 }
-var ii = Y(Un), si = Y(Fn), ai = Y(Oe), di = Y(Ne);
-var jn = [
+var oi = Y(Un), ii = Y(Fn), si = Y(Oe), ai = Y(Ne);
+var $n = [
   "OpenClaw runtime context for the active user request in this turn. Do not reply to or describe this context. Use it to continue answering the active user request now. Do not wait for another message.",
   "OpenClaw runtime context for the immediately preceding user message.",
   "OpenClaw runtime event."
-], $n = new RegExp(
-  jn.flatMap((e) => {
+], jn = new RegExp(
+  $n.flatMap((e) => {
     let n = e.split(". ");
     return n.map((a, l) => n.slice(l).join(". "));
   }).map((e) => e.split(/\s+/).map(B).join("\\s+")).join("|")
 ), Bn = new RegExp(
   De.split(/\s+/).map(B).join("\\s+")
-), li = new RegExp(
-  `^[ \\t]*(?:${$n.source})\\s+${Bn.source}[ \\t]*(?:\\r?\\n|$)`,
+), di = new RegExp(
+  `^[ \\t]*(?:${jn.source})\\s+${Bn.source}[ \\t]*(?:\\r?\\n|$)`,
   "gm"
 );
 
 // openclaw/packages/net-policy/src/ip.ts
-var je = wn(Fe(), 1);
-var Oi = [je.default.IPv4.parse("198.18.0.0"), 15];
+var $e = wn(Fe(), 1);
+var vi = [$e.default.IPv4.parse("198.18.0.0"), 15];
 
 // openclaw/packages/tool-call-repair/src/grammar.ts
-var Fi = new TextEncoder();
+var Ui = new TextEncoder();
 
 // openclaw/src/shared/clawhub-recommendations.ts
-var $e = [
+var je = [
   "type",
   "id",
   "name",
@@ -888,10 +887,10 @@ var $e = [
   "installed",
   "official",
   "kind"
-], Ss = /* @__PURE__ */ new Set([...$e, "pluginId"]), Ts = /* @__PURE__ */ new Set([...$e, "registry", "skillRef"]);
+], Cs = /* @__PURE__ */ new Set([...je, "pluginId"]), Ss = /* @__PURE__ */ new Set([...je, "registry", "skillRef"]);
 
 // openclaw/src/shared/plugin-inline-view.ts
-var Rs = 16 * 1024;
+var ks = 16 * 1024;
 
 // openclaw/ui/src/lib/chat/message-normalizer.ts
 function de(e) {
@@ -908,7 +907,7 @@ function Be(e) {
 function F(e, n) {
   return n.map((a) => [a, e]);
 }
-var qa = new Map([
+var Ka = new Map([
   // A launched subagent is a worker, not one more operation of the launcher.
   ...F("subagents", ["sessions_spawn"]),
   ...F("commands", ["exec", "bash", "shell", "run_command", "run_terminal_cmd"]),
@@ -942,7 +941,7 @@ var ze = {
   menuLabel: "Agent menu",
   agents: "Agents",
   showAll: "Show all",
-  createAgent: "New agent",
+  createAgent: "Create new agent",
   newAgent: "New agent",
   creatingAgent: "Creating new agent",
   namedSettings: "{name} settings",
@@ -1049,7 +1048,7 @@ var Gn = {
     running: "Running",
     queued: "Queued",
     completed: "Completed",
-    cancelled: "Canceled",
+    cancelled: "Cancelled",
     linked: "Linked",
     mode: "Mode",
     system: "System",
@@ -1063,6 +1062,7 @@ var Gn = {
     authAge: "Auth age",
     credential: "Credential",
     audience: "Audience",
+    publicKey: "Public Key",
     probeOk: "Connection check passed",
     probeFailed: "Connection check failed",
     multiSelect: {
@@ -1082,7 +1082,11 @@ var Gn = {
     pickerNoMatches: "No matches",
     save: "Save",
     saving: "Saving\u2026",
+    saveAndPublish: "Save & Publish",
     importing: "Importing\u2026",
+    importFromRelays: "Import from Relays",
+    showAdvanced: "Show Advanced",
+    hideAdvanced: "Hide Advanced",
     unsavedChanges: "You have unsaved changes",
     working: "Working",
     showQr: "Show QR",
@@ -1107,6 +1111,7 @@ var Gn = {
     openInControlUi: "Open links in the built-in browser"
   },
   filePreview: {
+    bundle: {},
     label: "Support files"
   },
   mcpApp: {},
@@ -1282,9 +1287,7 @@ var Gn = {
     automationPrefix: "Automation:",
     actionRequiresConnection: "Connect to the Gateway to change sessions.",
     actionUnavailable: "This Gateway does not support this session action.",
-    actionPermissionDenied: "You don\u2019t have permission to do this.",
-    movePermissionDenied: "You don\u2019t have permission to move this session.",
-    createPermissionDenied: "You don\u2019t have permission to create a session.",
+    actionRequiresScope: "This action requires {scope} access.",
     actionRequiresOwnership: "Only the session creator or an admin can make this change.",
     draftCleanupFailed: "Session deleted; browser draft remains. Clear site data.",
     createdBy: "Created by {name}",
@@ -1332,6 +1335,7 @@ var Gn = {
     provider: "Provider",
     lastActive: "Last active {time}",
     activeRun: "Active run",
+    backgroundWorkRunning: "Background work running",
     subagentsWorking: "Subagents working",
     showChildSessions: "Show {count} child sessions for {session}",
     hideChildSessions: "Hide {count} child sessions for {session}",
@@ -1396,9 +1400,13 @@ var Gn = {
       selectedSkills: "{count} selected",
       allSkills: "All skills",
       modelSelection: {},
+      primaryModel: {},
+      primaryModelDefault: {},
       notSet: {},
       inheritDefault: {},
       inheritDefaultModel: {},
+      inheritDefaultThinking: {},
+      fallbacks: {},
       addFallback: {}
     },
     toolCatalog: {},
@@ -1472,7 +1480,6 @@ var Gn = {
   skillsPage: {},
   skillStatus: {},
   nav: {
-    automationFailure: "An automation needs attention",
     gateway: {
       sectionLabel: "Gateway",
       primaryTag: "primary",
@@ -1498,7 +1505,6 @@ var Gn = {
     settingsGroupThisDevice: "This device",
     settingsGroupConnections: "Connections",
     settingsGroupAgents: "Agents & Tools",
-    settingsGroupTeam: "Team",
     settingsGroupSecurity: "Privacy & security",
     settingsGroupSystem: "System",
     settingsSearchLabel: "Search settings",
@@ -1584,10 +1590,8 @@ var Gn = {
     apps: "Apps",
     portals: "Portals",
     approvals: "Approvals",
-    roles: "Roles",
     workboard: "Workboard",
     worktrees: "Worktrees",
-    projects: "Projects",
     channels: "Channels",
     connection: "Gateway",
     sessions: "Sessions",
@@ -1639,6 +1643,7 @@ var Gn = {
     missingAuth: "No account is available for this model. Add one in Models.",
     commandHint: "Try /models or /help.",
     heading: {},
+    intro: {},
     required: {
       title: "No model set up",
       body: "Choose an account or set up a local model to send messages.",
@@ -1661,6 +1666,7 @@ var Gn = {
       retry: {},
       testingButton: {}
     },
+    nativeDiscovery: {},
     nativeModels: {},
     empty: {},
     signIn: {},
@@ -1676,6 +1682,7 @@ var Gn = {
     },
     errors: {},
     wizard: {},
+    waitingForApproval: {},
     providerConnected: {}
   },
   memoryImport: {},
@@ -1703,9 +1710,12 @@ var Gn = {
     thinking: {},
     earlier: {},
     requestFailed: {},
+    connectionChanged: {},
     sessionRestarted: {},
+    unsupportedGateway: {},
     accessRequired: {},
     autoSetup: { thisComputer: "This computer" },
+    panel: {},
     history: {},
     nudge: {}
   },
@@ -1728,6 +1738,7 @@ var Gn = {
     saveFailed: "The feature setting could not be saved.",
     decisionAssistance: {},
     usageRankedToolIndex: {},
+    swarm: {},
     hostDesktop: {},
     openclawId: {},
     workerDesktop: {}
@@ -1772,6 +1783,7 @@ var Gn = {
     active: "Active",
     onlineActive: "Online \xB7 Active",
     onlineIdle: "Online \xB7 Idle",
+    idle: "Idle",
     offline: "Offline",
     sessions: {
       openCount: "{count}\xA0open",
@@ -1986,6 +1998,7 @@ var Gn = {
     cacheStatus: {},
     empty: {},
     daily: {},
+    costWindows: {},
     breakdown: {
       output: "Output",
       input: "Input",
@@ -2021,6 +2034,7 @@ var Gn = {
       contextOutOfDate: {},
       systemPromptBreakdown: {},
       collapse: "Collapse",
+      collapseAll: {},
       expandAll: {},
       baseContextPerMessage: {},
       system: {},
@@ -2029,8 +2043,21 @@ var Gn = {
       tools: {},
       files: {},
       ofInput: {},
-      loadedIntervalMessages: {}
-    }
+      of: {},
+      timelineFiltered: {},
+      loadedIntervalMessages: {},
+      conversation: {},
+      noMessages: {},
+      tool: {},
+      toolResult: {},
+      hasTools: {},
+      searchConversation: {},
+      filterByRole: {},
+      filterByTool: {},
+      you: {},
+      noMessagesMatch: {}
+    },
+    mosaic: {}
   },
   // Login copy lives in the lazy en-login catalog; the anchor keeps its merge target.
   login: {},
@@ -2055,7 +2082,6 @@ var Gn = {
     },
     agentDatabaseWarming: "This agent is still starting. Retry in a moment.",
     historyRequestTimedOut: "Couldn\u2019t load the conversation in time. Try again.",
-    historySessionChanged: "This session changed before OpenClaw could finish checking for updates. Try again.",
     clawhub: {},
     modelAccounts: {
       section: "Account",
@@ -2064,8 +2090,10 @@ var Gn = {
       manage: "Manage saved accounts\u2026"
     },
     mentions: {},
+    cloudWorkerFailed: "Couldn\u2019t continue this session. Check its device and try again. {error}",
     errorDetails: "Error details",
     errorSummary: "Couldn\u2019t complete this action. Try again.",
+    errorReplySummary: "Couldn't finish this reply. Check the conversation before trying again.",
     errorReplyTitle: "Couldn\u2019t finish this reply",
     historyUnavailableTitle: "Couldn\u2019t load this conversation",
     historyUnavailableBody: "Try again to load its messages.",
@@ -2087,6 +2115,8 @@ var Gn = {
 Do the update it asks for on this machine, confirm the installed version, and tell me if I still need to restart the OpenClaw Gateway.`,
       continuePrompt: "Continue from where you stopped. Check which actions already completed before retrying anything."
     },
+    errorBusySummary: "OpenClaw is busy. Check status before trying again.",
+    errorSignInSummary: "Couldn't sign in to the AI service. Sign in again under Models.",
     errorStartSummary: "Couldn\u2019t start this session. Try again.",
     checkStatus: "Check status",
     details: "Details",
@@ -2101,13 +2131,19 @@ Do the update it asks for on this machine, confirm the installed version, and te
     waitingForApproval: "Waiting for approval",
     waitingOnSubagents: "Waiting on subagents",
     waitingForMessage: "Waiting for a message",
+    waitingOnSubagent: "Waiting on {name}",
+    waitingOnSessions: "Waiting on {count} sessions",
+    sessionsNeedInputOne: "1 needs your input",
+    sessionsNeedInput: "{count} need your input",
+    sessionsPaused: "{count} paused",
+    sessionPausedNote: "{name} is paused",
+    sessionsPausedNote: "{count} sessions are paused",
     handoffResumed: "Resumed \xB7 {duration} later",
     continuationSource: {
-      exec: "A background command finished",
-      restart: "The Gateway restarted",
-      subagent: "Picked up after an agent finished"
+      exec: "Background command finished",
+      restart: "Gateway restarted",
+      subagent: "Agent finished"
     },
-    continuationDelay: "{duration} later",
     handoffSessionsOne: "1 session",
     handoffSessions: "{count} sessions",
     handoffSessionStatus: {
@@ -2182,6 +2218,7 @@ Do the update it asks for on this machine, confirm the installed version, and te
     codexSupervisionDisabled: "Codex supervision is off. Enable it in plugin settings to continue this session.",
     openCodexSettings: "Open settings",
     catalog: {},
+    taskSuggestions: {},
     pullRequests: {
       open: "Open",
       draft: "Draft",
@@ -2209,9 +2246,6 @@ Do the update it asks for on this machine, confirm the installed version, and te
     codeBlock: {},
     workspaceConflict: {},
     compaction: {
-      running: "Compacting",
-      completed: "Compacted context",
-      duration: "Duration: {duration}",
       savedTokensWithPercent: "saved {count} tokens ({percent}%)"
     },
     sessionReset: {
@@ -2231,6 +2265,8 @@ Do the update it asks for on this machine, confirm the installed version, and te
     outboxRecoveryGoal: {},
     outboxRecoveryReply: {},
     outboxRecoveryAttachments: {},
+    outboxRecoveryUnconfirmedLabel: {},
+    outboxRecoveryUnconfirmed: {},
     outboxRecoveryAttachmentMissing: {},
     outboxRecoveryDelete: {},
     outboxRecoveryDeleteTitle: {},
@@ -2433,6 +2469,7 @@ Do the update it asks for on this machine, confirm the installed version, and te
       loadMoreSessions: "Show more",
       loadMoreRosterSessions: "Load more sessions",
       model: "Chat model",
+      modelSection: "Model",
       modelLocked: "Locked",
       modelLockedLabel: "Model selection controlled for this session",
       lockedSessionModel: "Session model",
@@ -2511,7 +2548,6 @@ var Ke = {
       summary: "Summary",
       toolInput: "Tool input",
       toolOutput: "Tool output",
-      operationPreview: "Preview: {action}",
       rawDetails: "Raw details",
       executionDetails: "Execution details",
       launch: {
@@ -2535,9 +2571,6 @@ var Ke = {
       executedCode: "Ran a script",
       executingCode: "Running a script",
       codeExecution: "Script execution",
-      checkingGoal: "Checking goal",
-      checkedGoal: "Checked goal",
-      checkGoal: "Check goal",
       changingFiles: "Changing files",
       changedFiles: "Changed files",
       viewingImage: "Viewing image",
@@ -2567,22 +2600,6 @@ var Ke = {
       listSubagents: "List subagents",
       readChat: "Read chat",
       readingChat: "Reading chat",
-      sessionSend: {
-        sending: "Sending message",
-        sendingNamed: "Sending message to {name}",
-        sent: "Sent message",
-        sentNamed: "Sent message to {name}",
-        replyTimedOut: "Sent \xB7 reply timed out",
-        replyTimedOutNamed: "Sent to {name} \xB7 reply timed out",
-        unconfirmed: "Delivery unconfirmed",
-        unconfirmedNamed: "Delivery unconfirmed \xB7 {name}",
-        queued: "Queued message",
-        queuedNamed: "Queued message to {name}",
-        deferred: "Message deferred",
-        deferredNamed: "Message to {name} deferred",
-        send: "Send message",
-        sendNamed: "Send message to {name}"
-      },
       waitingForAgents: "Waiting for subagents",
       waitedForAgents: "Waited for agents",
       waitForAgents: "Wait for subagents",
@@ -2620,12 +2637,6 @@ var Ke = {
         commandsSummaryContinuation: "ran commands",
         commandsPending: "Commands",
         commandsPendingContinuation: "commands",
-        compactionsRunning: "Compacting context",
-        compactionsRunningContinuation: "compacting context",
-        compactionsSummary: "Compacted context",
-        compactionsSummaryContinuation: "compacted context",
-        compactionsPending: "Context compaction",
-        compactionsPendingContinuation: "context compaction",
         readChangesRunning: "Reading and changing files",
         readChangesRunningContinuation: "reading and changing files",
         readChangesSummary: "Read and changed files",
@@ -2723,8 +2734,6 @@ var Ke = {
         unknown: "{count} unknown"
       },
       openFile: "Open file",
-      signIn: "Sign in",
-      signInTo: "Sign in to {server}",
       copyToClipboard: "Copy to clipboard",
       downloadFile: "Download file",
       fileChanges: "File changes",
@@ -2792,7 +2801,7 @@ var Ke = {
 );
 
 // openclaw/ui/src/lib/protocol-validators.generated/activity.js
-function j(e) {
+function $(e) {
   let n = 0, a = 0, l = 0;
   for (; a < e.length; ) {
     let p = e.charCodeAt(a++) >> 10;
@@ -2819,7 +2828,7 @@ var Ye = [
   (n, a) => Ye[0].test(n) || Je(e[n])
 ) && (e.delegation === void 0 || !("delegation" in e) || Vn(e.delegation)) && rt(e.itemId) && ot(e.phase) && He(e.kind) && He(e.title) && (e.status === void 0 || !("status" in e) || dt(e.status)) && (e.name === void 0 || !("name" in e) || N(e.name)) && (e.meta === void 0 || !("meta" in e) || N(e.meta)) && (e.commandBearing === void 0 || !("commandBearing" in e) || Q(e.commandBearing)) && (e.toolCallId === void 0 || !("toolCallId" in e) || N(e.toolCallId)) && (e.unpairedCall === void 0 || !("unpairedCall" in e) || Q(e.unpairedCall)) && (e.startedAt === void 0 || !("startedAt" in e) || Xe(e.startedAt)) && (e.endedAt === void 0 || !("endedAt" in e) || Xe(e.endedAt)) && (e.error === void 0 || !("error" in e) || N(e.error)) && (e.summary === void 0 || !("summary" in e) || N(e.summary)) && (e.progressText === void 0 || !("progressText" in e) || N(e.progressText)) && (e.suppressChannelProgress === void 0 || !("suppressChannelProgress" in e) || Q(e.suppressChannelProgress)) && (e.hideFromChannelProgress === void 0 || !("hideFromChannelProgress" in e) || Q(e.hideFromChannelProgress)) && (e.approvalId === void 0 || !("approvalId" in e) || N(e.approvalId)) && (e.approvalSlug === void 0 || !("approvalSlug" in e) || N(e.approvalSlug)), Je = (e) => !1, Vn = (e) => Array.isArray(e) && e.every((n, a) => Hn(n)) && e.length <= 32, Hn = (e) => typeof e == "object" && e !== null && !Array.isArray(e) && "runId" in e && "childSessionKey" in e && "status" in e && Object.getOwnPropertyNames(e).every(
   (n, a) => Ye[1].test(n) || Je(e[n])
-) && Xn(e.runId) && Yn(e.childSessionKey) && (e.label === void 0 || !("label" in e) || Ve(e.label)) && (e.groupId === void 0 || !("groupId" in e) || Ve(e.groupId)) && (e.runtimeMs === void 0 || !("runtimeMs" in e) || Jn(e.runtimeMs)) && Qn(e.status), Xn = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && j(e) >= 1) && (e.length <= 256 || e.length <= 512 && j(e) <= 256), Yn = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && j(e) >= 1) && (e.length <= 1024 || e.length <= 2048 && j(e) <= 1024), Ve = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && j(e) >= 1) && (e.length <= 512 || e.length <= 1024 && j(e) <= 512), Jn = (e) => Number.isFinite(e) && e >= 0 && e <= 9007199254740991, Qn = (e) => Zn(e) || et(e) || Qe(e) || nt(e) || tt(e), Zn = (e) => typeof e == "string" && e === "accepted", et = (e) => typeof e == "string" && e === "done", Qe = (e) => typeof e == "string" && e === "failed", nt = (e) => typeof e == "string" && e === "killed", tt = (e) => typeof e == "string" && e === "timeout", rt = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && j(e) >= 1), ot = (e) => it(e) || st(e) || at(e), it = (e) => typeof e == "string" && e === "start", st = (e) => typeof e == "string" && e === "update", at = (e) => typeof e == "string" && e === "end", He = (e) => typeof e == "string", dt = (e) => lt(e) || ct(e) || Qe(e) || ut(e) || pt(e), lt = (e) => typeof e == "string" && e === "running", ct = (e) => typeof e == "string" && e === "completed", ut = (e) => typeof e == "string" && e === "blocked", pt = (e) => typeof e == "string" && e === "skipped", N = (e) => typeof e == "string", Q = (e) => typeof e == "boolean", Xe = (e) => Number.isFinite(e);
+) && Xn(e.runId) && Yn(e.childSessionKey) && (e.label === void 0 || !("label" in e) || Ve(e.label)) && (e.groupId === void 0 || !("groupId" in e) || Ve(e.groupId)) && (e.runtimeMs === void 0 || !("runtimeMs" in e) || Jn(e.runtimeMs)) && Qn(e.status), Xn = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && $(e) >= 1) && (e.length <= 256 || e.length <= 512 && $(e) <= 256), Yn = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && $(e) >= 1) && (e.length <= 1024 || e.length <= 2048 && $(e) <= 1024), Ve = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && $(e) >= 1) && (e.length <= 512 || e.length <= 1024 && $(e) <= 512), Jn = (e) => Number.isFinite(e) && e >= 0 && e <= 9007199254740991, Qn = (e) => Zn(e) || et(e) || Qe(e) || nt(e) || tt(e), Zn = (e) => typeof e == "string" && e === "accepted", et = (e) => typeof e == "string" && e === "done", Qe = (e) => typeof e == "string" && e === "failed", nt = (e) => typeof e == "string" && e === "killed", tt = (e) => typeof e == "string" && e === "timeout", rt = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && $(e) >= 1), ot = (e) => it(e) || st(e) || at(e), it = (e) => typeof e == "string" && e === "start", st = (e) => typeof e == "string" && e === "update", at = (e) => typeof e == "string" && e === "end", He = (e) => typeof e == "string", dt = (e) => lt(e) || ct(e) || Qe(e) || ut(e) || pt(e), lt = (e) => typeof e == "string" && e === "running", ct = (e) => typeof e == "string" && e === "completed", ut = (e) => typeof e == "string" && e === "blocked", pt = (e) => typeof e == "string" && e === "skipped", N = (e) => typeof e == "string", Q = (e) => typeof e == "boolean", Xe = (e) => Number.isFinite(e);
 var Ze = (e) => Kn(e);
 
 // openclaw/ui/src/lib/chat/prepared-activity.ts
@@ -2835,7 +2844,7 @@ var ft = /* @__PURE__ */ new Set([
   "knowledge_edit_body",
   "knowledge_save_page",
   "knowledge_create_claim"
-]), ld = new Map([
+]), dd = new Map([
   ["skills_read", "reads"],
   ["skills_search", "searches"],
   ["memory_search", "searches"],
@@ -2853,12 +2862,11 @@ var ft = /* @__PURE__ */ new Set([
 
 // openclaw/ui/src/lib/chat/tool-live-output.ts
 function en(e) {
-  return P(e) && typeof e.text == "string" && typeof e.omittedChars == "number" && Number.isSafeInteger(e.omittedChars) && e.omittedChars >= 0 ? { text: e.text, omittedChars: e.omittedChars } : void 0;
+  return _(e) && typeof e.text == "string" && typeof e.omittedChars == "number" && Number.isSafeInteger(e.omittedChars) && e.omittedChars >= 0 ? { text: e.text, omittedChars: e.omittedChars } : void 0;
 }
 
 // openclaw/ui/src/lib/chat/tool-cards.ts
-var gt = /* @__PURE__ */ Symbol("projectedStopNames");
-function mt(e) {
+function gt(e) {
   return f(e.messageId) ?? f(w(e.__openclaw)?.id);
 }
 function nn(e) {
@@ -2870,16 +2878,16 @@ function nn(e) {
     ...a.captureTruncated === !0 ? { captureTruncated: !0 } : {}
   } : void 0;
 }
-function ht(e) {
+function mt(e) {
   return Array.isArray(e) ? e.filter((n) => L(n) !== null) : [];
 }
-function yt(e) {
+function ht(e) {
   if (typeof e != "string")
     return e;
   let n = e.trim();
   return n.startsWith("{") || n.startsWith("[") ? te(n) ?? e : e;
 }
-function bt(e) {
+function yt(e) {
   if (typeof e.text == "string")
     return e.text;
   if (typeof e.content == "string")
@@ -2894,7 +2902,7 @@ function bt(e) {
 `);
   }
 }
-function wt(...e) {
+function bt(...e) {
   for (let n of e) {
     let a = L(n), l = a?.exitCode ?? a?.exit_code;
     if (typeof l == "number" && Number.isInteger(l))
@@ -2928,69 +2936,69 @@ function an(e, n) {
   }
   return tn(e) ? "failed" : n === !0 && e.live === !0 && e.completed !== !0 ? "running" : e.completed === !0 || e.live !== !0 && e.outputText !== void 0 ? "succeeded" : "unrecorded";
 }
-function xt(e) {
+function wt(e) {
   let n = Te(e);
   return n?.surface === "assistant_message" ? { ...n, surface: "assistant_message" } : void 0;
 }
-function Ct(e, n) {
+function xt(e, n) {
   let a = Se(e);
-  return a?.surface === "assistant_message" ? { ...a, surface: "assistant_message" } : xt(n);
+  return a?.surface === "assistant_message" ? { ...a, surface: "assistant_message" } : wt(n);
 }
-function St(e, n, a) {
-  let l = Ct(e, n);
+function Ct(e, n, a) {
+  let l = xt(e, n);
   if (l)
     return { preview: l };
   let p = w(w(e)?.browserTab), g = pe(p);
   return a !== "browser" || !p || !g ? {} : { browserTab: g };
 }
 function rn(e, n) {
-  return Ie(e) ?? T(e.callId) ?? T(n.toolCallId) ?? T(n.tool_call_id) ?? T(n.toolUseId) ?? T(n.tool_use_id);
+  return ke(e) ?? S(e.callId) ?? S(n.toolCallId) ?? S(n.tool_call_id) ?? S(n.toolUseId) ?? S(n.tool_use_id);
 }
 function ce(e, n) {
-  return T(e.name) ?? T(n.toolName) ?? T(n.tool_name) ?? "tool";
+  return S(e.name) ?? S(n.toolName) ?? S(n.tool_name) ?? "tool";
 }
-function Tt(e) {
+function St(e) {
   if (e != null)
     return typeof e == "string" ? e : JSON.stringify(e, null, 2);
 }
-var kt = 0;
+var Tt = 0;
 function on(e) {
-  let n = e, a = w(n.__openclaw), l = a?.catalogSource === !0, p = typeof n.role == "string" ? n.role.toLowerCase() : "", g = de(e) || p === "tool" || p === "function" || typeof n.toolName == "string" || typeof n.tool_name == "string", y = ht(n.content), m = X(n), k = n.__openclawToolStreamLive === !0, R = k ? en(n.__openclawToolStreamLiveOutput) : void 0, M = Be(n.__openclawToolStreamDiffStat), I = [], u = /* @__PURE__ */ new WeakSet(), t = mt(n), r = ne(n)?.runId ?? f(n.runId), s = (i, c, b = !1) => {
-    let C = bt(i), S = i.details ?? n.details, E = w(i.__openclaw), D = X(i) ?? m ?? (l ? !1 : void 0), $ = !l && C ? O(C.trim()) : void 0, W = l ? void 0 : w(S)?.bridgeDispatchStarted ?? $?.bridgeDispatchStarted, A = wt(i, S, $, b ? void 0 : n), v = i.subagentCollectionErrors ?? n.subagentCollectionErrors;
+  let n = e, a = w(n.__openclaw), l = a?.catalogSource === !0, p = typeof n.role == "string" ? n.role.toLowerCase() : "", g = de(e) || p === "tool" || p === "function" || typeof n.toolName == "string" || typeof n.tool_name == "string", y = mt(n.content), m = X(n), T = n.__openclawToolStreamLive === !0, R = T ? en(n.__openclawToolStreamLiveOutput) : void 0, M = Be(n.__openclawToolStreamDiffStat), I = [], u = /* @__PURE__ */ new WeakSet(), t = gt(n), r = ne(n)?.runId ?? f(n.runId), s = (i, c, b = !1) => {
+    let k = yt(i), C = i.details ?? n.details, E = w(i.__openclaw), D = X(i) ?? m ?? (l ? !1 : void 0), j = !l && k ? O(k.trim()) : void 0, W = l ? void 0 : w(C)?.bridgeDispatchStarted ?? j?.bridgeDispatchStarted, A = bt(i, C, j, b ? void 0 : n), v = i.subagentCollectionErrors ?? n.subagentCollectionErrors;
     return {
-      outputText: C,
+      outputText: k,
       ...typeof v == "number" && v > 0 ? { subagentCollectionErrors: v } : {},
       ...l && E?.catalogTruncated === !0 ? { catalogTruncated: !0 } : {},
       resultMessageId: l ? void 0 : !b && E && Object.hasOwn(E, "id") ? f(E.id) : t,
       outputTruncated: (E && Object.hasOwn(E, "truncated") ? E : w(n.__openclaw))?.truncated === !0,
       toolOutput: nn(i) ?? nn(n),
-      ...S !== void 0 ? { details: S } : {},
+      ...C !== void 0 ? { details: C } : {},
       ...D !== void 0 ? { isError: D } : {},
       ...A !== void 0 ? { exitCode: A } : {},
       ...typeof W == "boolean" ? { bridgeDispatchStarted: W } : {},
-      ...l ? {} : St(S, C, c)
+      ...l ? {} : Ct(C, k, c)
     };
   };
   for (let i = 0; i < y.length; i++) {
     let c = y[i] ?? {}, b = re(c.type) || typeof c.name == "string" && (c.arguments != null || c.args != null || c.input != null);
     if (!b && !H(c.type))
       continue;
-    let C = f(c.runId) ?? r, S = f(c.parentToolCallId), E = rn(c, n), D = ce(c, n), $ = {
+    let k = f(c.runId) ?? r, C = f(c.parentToolCallId), E = rn(c, n), D = ce(c, n), j = {
       id: E ?? `${D}:${i}`,
       ...E ? { callId: E } : {},
-      ...C ? { runId: C } : {},
-      ...S ? { parentToolCallId: S } : {},
+      ...k ? { runId: k } : {},
+      ...C ? { parentToolCallId: C } : {},
       name: D,
       messageId: t
     }, W = c.details ?? n.details;
     if (b) {
-      let _ = yt(c.arguments ?? c.args ?? c.input);
+      let P = ht(c.arguments ?? c.args ?? c.input);
       I.push({
-        ...$,
-        args: _,
-        inputText: Tt(_),
+        ...j,
+        args: P,
+        inputText: St(P),
         ...W !== void 0 ? { details: W } : {},
-        ...k ? {
+        ...T ? {
           live: !0,
           completed: n.__openclawToolStreamResultReceived === !0 || n.__openclawToolStreamItemEnded === !0
         } : {},
@@ -2999,21 +3007,21 @@ function on(e) {
       });
       continue;
     }
-    let A = I.find((_) => _.id === $.id) ?? I.find(
-      (_) => (
+    let A = I.find((P) => P.id === j.id) ?? I.find(
+      (P) => (
         // Same-name fallback belongs to legacy blocks missing an explicit identity.
-        (!E || !_.callId) && _.name === D && _.outputText === void 0 && !u.has(_)
+        (!E || !P.callId) && P.name === D && P.outputText === void 0 && !u.has(P)
       )
     ), v = g ? ce({}, n) : void 0, un = v && v !== "browser" ? v : A?.name ?? v ?? D, q = s(c, un);
     if (A) {
-      u.add(A), A.callId ??= E, A.runId ??= C, A.parentToolCallId ??= S, k || (A.completed = !0), Object.assign(A, q, {
+      u.add(A), A.callId ??= E, A.runId ??= k, A.parentToolCallId ??= C, T || (A.completed = !0), Object.assign(A, q, {
         preview: q.preview,
         browserTab: q.browserTab
       });
       continue;
     }
     I.push({
-      ...$,
+      ...j,
       completed: !0,
       ...q
     });
@@ -3034,10 +3042,9 @@ function on(e) {
     le(e).filter((i) => !i.suppressChannelProgress).map((i) => [i.toolCallId ?? i.itemId, i])
   ), d;
   for (let [i, c] of I.entries()) {
-    let b = c.callId ? n[gt]?.get(c.callId) : void 0;
-    b && (c.recordedStopName = b), l && a?.catalogTruncated === !0 && (c.catalogTruncated = !0);
-    let C = c.callId ? o.get(c.callId) : void 0;
-    C && (c.activity = C), !(!c.browserTab || c.callId || c.messageId) && (d ??= ++kt, c.previewRevision = `${d}:${i}`);
+    l && a?.catalogTruncated === !0 && (c.catalogTruncated = !0);
+    let b = c.callId ? o.get(c.callId) : void 0;
+    b && (c.activity = b), !(!c.browserTab || c.callId || c.messageId) && (d ??= ++Tt, c.previewRevision = `${d}:${i}`);
   }
   return I;
 }
@@ -3055,7 +3062,7 @@ function dn(e) {
 function It(e) {
   return e.callId ?? e.messageId ?? e.previewRevision;
 }
-var ln = /* @__PURE__ */ new WeakMap(), Rt = /* @__PURE__ */ new Map();
+var ln = /* @__PURE__ */ new WeakMap(), kt = /* @__PURE__ */ new Map();
 function cn(e, n) {
   let a = ln.get(e);
   if (a?.toolMessages === n)
@@ -3063,24 +3070,24 @@ function cn(e, n) {
   let l;
   for (let g of [e, n])
     for (let y of g)
-      if (P(y))
+      if (_(y))
         for (let m of dn(y)) {
-          let k = It(m);
-          if (m.browserTab && k && an(m, !1) === "succeeded") {
+          let T = It(m);
+          if (m.browserTab && T && an(m, !1) === "succeeded") {
             let R = fe(m.browserTab);
-            l ??= /* @__PURE__ */ new Map(), l.delete(R), l.set(R, { tab: m.browserTab, revision: k });
+            l ??= /* @__PURE__ */ new Map(), l.delete(R), l.set(R, { tab: m.browserTab, revision: T });
           }
         }
-  let p = l ?? Rt;
+  let p = l ?? kt;
   return ln.set(e, { toolMessages: n, latest: p }), p;
 }
 
 // gateway-edge/openclaw-browser-resources/entry.ts
-function Dd(e, n) {
+function Nd(e, n) {
   return [...cn(e, []).values()].filter((l) => l.tab.target === "host" && l.tab.profile === n).at(-1) ?? null;
 }
 export {
-  Dd as latestNativeBrowserTab
+  Nd as latestNativeBrowserTab
 };
 /*!
 TypeBox

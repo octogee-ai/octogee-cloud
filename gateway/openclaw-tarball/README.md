@@ -360,6 +360,43 @@ Record what the path held, then replace the pod. Remove each diagnostic once
 the selected base names the path, or logs the stack and cause of a reload
 failure, natively.
 
+### OpenClaw v2026.12.1 catalog qualification
+
+This branch builds a selectable stable release. The annotated upstream tag is
+`469369db9f0de25e3820da75a8adc67b3ab1658d` and peels to
+`6a27c358fd6ccffdaa274b0760eb99085835b588`. The installed stock npm package
+reported that commit. The stable Gateway source is
+`caccaecf2216392a84f67471cbef7d341aafe139`, ported from the November 28 overlay
+`5850b4f4b51bcb3be63a3ce1ba2f55dbe71d4c88` and its upstream base
+`d0cd34f366effa2a570676db326d668c11a1085c`. The stable tag lacks native
+`agents.detachMany`, `agents.restoreMany`, and the fenced `cron.migration` RPC.
+The overlay retains those operations for durable rebuilds.
+
+The final source completed `pnpm build package` with the pinned Node 24.22.2
+and pnpm 12.15.0 and a frozen lockfile. The native detach, retained roster,
+scheduler migration, restore authority, and Mattermost channel tests passed
+59 cases before three formatting corrections. The corrected modules compile
+to the same JavaScript. The activity, broker and voice SDK checks and the
+installed broker runtime probe passed on the final source. The upstream root
+archive check passed, extracted build metadata matches the final commit, and
+the vendored npm archive passed all 25 controls. The Control UI build reported
+two nonfatal gzip budget overruns, 0.2 KiB for chat and 0.5 KiB for new-chat boot.
+
+The final source also generated the Edge browser resources and the routine,
+trigger, and expression fingerprints against disposable PostgreSQL 16.16 with
+vector 0.8.7, `pg_trgm`, and `unaccent`. The platform pin, provenance, and image
+recipe tests passed 33 cases. The agent-store suite passed 77 cases using the
+same non-superuser `CREATEROLE` database-owner model as CI.
+
+The maintained Linux amd64 full-plugin installer accepted the exact archive
+pair. It verified the installed npm distribution, the CUA driver, the bundled
+Parallel and Codex sources, and all three Codex native-hook imports. The local
+installer image manifest was
+`sha256:002fc628f199681d7cefe0664c42b0bd3196c243c67e564bddee72fb0f6f5500`.
+The installed build reported the same metadata as the root archive. It
+validated a native configuration, reached Gateway readiness with external
+networking disabled, and rejected malformed requests to all three rebuild RPCs.
+
 ### December 2 main refresh
 
 The frozen OpenClaw main commit is
