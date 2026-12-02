@@ -16,6 +16,7 @@ type ImageShape = {
   globalPackages?: string[];
   tools?: string[];
   chromium?: boolean;
+  ghLeaksSessionBus?: boolean;
 };
 
 function sha256(content: string): string {
@@ -35,6 +36,7 @@ function fakeImage({
   globalPackages = ["@anthropic-ai/claude-code", "@openai/codex"],
   tools = ["claude", "codex"],
   chromium = true,
+  ghLeaksSessionBus = false,
 }: ImageShape = {}) {
   const root = mkdtempSync(join(tmpdir(), "gateway-runtime-image-"));
   roots.push(root);
@@ -68,6 +70,18 @@ function fakeImage({
   for (const tool of tools) executable(join(toolBin, tool));
   const chromiumBin = join(root, "chromium");
   if (chromium) executable(chromiumBin);
+  const sessionBus = join(root, "dbus-daemon");
+  writeFileSync(sessionBus, '#!/bin/sh\nsleep "$1"\n:\n');
+  chmodSync(sessionBus, 0o755);
+  const ghBin = join(root, "gh");
+  writeFileSync(ghBin, [
+    "#!/usr/bin/env bash",
+    ghLeaksSessionBus ? `"${sessionBus}" 30 </dev/null >/dev/null 2>&1 &` : "",
+    'echo "no oauth token found for github.com" >&2',
+    "exit 1",
+    "",
+  ].join("\n"));
+  chmodSync(ghBin, 0o755);
 
   const lockPath = join(root, "package-lock.json");
   const groupsPath = join(root, "groups.json");
@@ -80,6 +94,7 @@ function fakeImage({
       NPM_GLOBAL_ROOT: globalRoot,
       OCTOGEE_TOOL_BIN_DIR: toolBin,
       OCTOGEE_CHROMIUM_BIN: chromiumBin,
+      OCTOGEE_GH_BIN: ghBin,
     },
     toolchainEnv: {
       OCTOGEE_BUILDER_TOOLCHAIN_LOCK_SHA256: sha256('{"lockfileVersion":3}\n'),
@@ -100,7 +115,10 @@ function verify(profile: string, env: Record<string, string>) {
 }
 
 afterEach(() => {
-  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+  for (const root of roots.splice(0)) {
+    spawnSync("pkill", ["-f", join(root, "dbus-daemon")]);
+    rmSync(root, { recursive: true, force: true });
+  }
 });
 
 describe("gateway runtime image gate", () => {
@@ -198,6 +216,15 @@ describe("gateway runtime image gate", () => {
 
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("@sparticuz/chromium must not be installed");
+  });
+
+  it.each(["gateway", "isolated"])("rejects a %s image whose gh auth token leaves a session bus daemon behind", (profile) => {
+    const image = fakeImage({ ghLeaksSessionBus: true });
+
+    const result = verify(profile, { ...image.env, ...image.toolchainEnv });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("gh auth token leaves dbus-daemon processes behind");
   });
 
   it("rejects a missing system chromium", () => {

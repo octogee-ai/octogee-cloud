@@ -6,10 +6,15 @@ runtime_root="${OPENCLAW_RUNTIME_DEPS_ROOT:-/opt/openclaw-runtime-deps/npm}"
 global_root="${NPM_GLOBAL_ROOT:-$(npm root -g)}"
 tool_bin="${OCTOGEE_TOOL_BIN_DIR:-/usr/local/bin}"
 chromium_bin="${OCTOGEE_CHROMIUM_BIN:-/usr/bin/chromium}"
+gh_bin="${OCTOGEE_GH_BIN:-/usr/bin/gh}"
 
 fail() {
   echo "FATAL: $*" >&2
   exit 1
+}
+
+session_bus_daemons() {
+  pgrep -f '(^|/)dbus-daemon( |$)' | wc -l | tr -d ' ' || true
 }
 
 staged_plugin() {
@@ -38,6 +43,16 @@ test -x "$tool_bin/claude" || fail "$tool_bin/claude is not executable"
 test -x "$tool_bin/codex" || fail "$tool_bin/codex is not executable"
 test ! -e "$global_root/@sparticuz/chromium" || fail "@sparticuz/chromium must not be installed under $global_root"
 test -x "$chromium_bin" || fail "$chromium_bin is not executable"
+test -x "$gh_bin" || fail "$gh_bin is not executable"
+gh_home="$(mktemp -d)"
+buses_before="$(session_bus_daemons)"
+for _ in 1 2 3; do
+  env -u GH_TOKEN -u GITHUB_TOKEN HOME="$gh_home" "$gh_bin" auth token --hostname github.com >/dev/null 2>&1 || true
+done
+buses_after="$(session_bus_daemons)"
+rm -rf "$gh_home"
+[ "$buses_after" -le "$buses_before" ] \
+  || fail "gh auth token leaves dbus-daemon processes behind ($buses_before before three runs, $buses_after after)"
 
 if [ "$profile" = isolated ]; then
   for name in \
