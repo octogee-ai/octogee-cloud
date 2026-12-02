@@ -208,8 +208,8 @@ export interface ConvergenceHooks {
 // level-triggered loop keeps selecting the slug — and ensureSlug recognizes it and retries
 // ONLY the checkout. Restart-safe on durable disks because the marker persists with the
 // applied-fingerprint store.
-export { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale } from "./pending-clone-fingerprint.js";
-import { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale } from "./pending-clone-fingerprint.js";
+export { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale, pendingImportOnlyStale } from "./pending-clone-fingerprint.js";
+import { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale, pendingImportOnlyStale } from "./pending-clone-fingerprint.js";
 import { userClaimSlug } from "@octogee/shared/server/user-claim";
 import { configuredUserReport } from "./user-claim.js";
 
@@ -306,6 +306,32 @@ export async function ensureUserCheckoutsOnly(
   }
   settleConvergence(
     { ...input, result: { pendingProjectClones: pending } },
+    hooks,
+  );
+  return "noop";
+}
+
+export async function ensureImportedCheckoutsOnly(
+  adapter: UserLifecycleAdapter,
+  input: Omit<SettleConvergenceInput, "result">,
+  hooks: ConvergenceHooks,
+): Promise<EnsureOutcome> {
+  const { steps, pending } = adapter.projectCheckoutScope?.(input.slug) === "workspace-only"
+    ? { steps: [], pending: [] }
+    : await cloneMissingProjects(adapter, input.slug);
+  if (pending.length > 0) {
+    settleConvergence(
+      { ...input, result: { pendingProjectClones: pending } },
+      hooks,
+    );
+    return "noop";
+  }
+  if (steps.length > 0) {
+    requireFullAttachNextConverge(input.slug, hooks);
+    return "noop";
+  }
+  settleConvergence(
+    { ...input, result: { pendingProjectClones: [] } },
     hooks,
   );
   return "noop";
@@ -1774,6 +1800,18 @@ function startMaybeReconcileLoop(params: {
             convergenceHooks,
           );
         }
+        if (pendingImportOnlyStale(appliedFp.get(slug), desiredFp.get(slug))) {
+          return ensureImportedCheckoutsOnly(
+            wrappedAdapter,
+            {
+              now: Date.now(),
+              slug,
+              desiredFingerprint: desiredFp.get(slug),
+              prior: cloneRetry.get(slug),
+            },
+            convergenceHooks,
+          );
+        }
         const readCurrentEvictionBatch = createCurrentEvictionBatchReader({
           readDesired,
           pendingEvictions,
@@ -2786,6 +2824,7 @@ export async function startFleetController(
     gatewayId: opts.gatewayId,
     adapter: wrappedAdapter,
     log: opts.log,
+    liveRosterAgentIds: async () => new Set(agentIdsFromConfig((await opts.rpc.configGet()).config)),
     readTargetImportPermit: bindSharedTargetImportPermit(wrappedAdapter, opts.gatewayId),
     getMountedUsers: () => runtime.mountedCustomers,
     sourceMountRefusal: (slug: string) => runtime.mountRefusal(slug),

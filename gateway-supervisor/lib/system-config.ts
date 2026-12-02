@@ -2373,10 +2373,14 @@ export async function prepareIsolatedPrelaunchConfig(
   agents.defaults = { ...asRecord(agents.defaults), authInheritance: { agentId: SAFE_DEFAULT_AGENT_ID }, systemAgent: { agentId: SAFE_DEFAULT_AGENT_ID } };
   config.agents = agents;
   config.bindings = [];
-  for (const channel of Object.values(asRecord(config.channels) ?? {})) {
+  for (const [id, channel] of Object.entries(asRecord(config.channels) ?? {})) {
     const entry = asRecord(channel);
     if (entry) {
-      entry.enabled = false;
+      if (id === "mattermost" && !entry.botToken) {
+        if (entry.enabled !== false) entry.enabled = true;
+      } else {
+        entry.enabled = false;
+      }
       for (const account of Object.values(asRecord(entry.accounts) ?? {})) {
         const configured = asRecord(account);
         if (configured) configured.enabled = false;

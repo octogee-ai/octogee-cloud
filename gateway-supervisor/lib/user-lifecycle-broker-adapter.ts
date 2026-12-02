@@ -305,6 +305,7 @@ interface BrokerCtx {
   snapshotsBySlug: Map<string, FleetBrokerUserSnapshot>;
   projectCheckoutScope?: (slug: string) => FleetBrokerProjectCheckoutScope;
   configRemovedForEviction: Set<string>;
+  confirmedActiveRosterAgents: Set<string>;
   pendingRuntimeSecrets: Map<string, SecretMaterialLedger>;
   procRoot: string;
 }
@@ -442,6 +443,7 @@ async function releaseAgentsAndInvalidateCache(
     }
     if (failures.length) throw new AggregateError(failures, failures.map(error => error instanceof Error ? error.message : String(error)).join("; "));
   } finally {
+    for (const agentId of agentIds) ctx.confirmedActiveRosterAgents.delete(agentId);
     // Each delete rewrites the roster and prunes bindings, so any cached
     // snapshot — and its base hash — is stale the moment the first one lands.
     invalidateConfigCache(ctx);
@@ -482,6 +484,7 @@ async function detachAgentsInBatches(ctx: BrokerCtx, slug: string, agentIds: rea
       ctx.log(`[release:${slug}] agents.detachMany completed agentCount=${batch.length} elapsedMs=${Date.now() - start}`);
     }
   } finally {
+    for (const agentId of agentIds) ctx.confirmedActiveRosterAgents.delete(agentId);
     invalidateConfigCache(ctx);
   }
 }
@@ -535,7 +538,7 @@ async function deleteSupersededUserAgents(
     logPrefix: string;
     purpose: "reconcile" | "import";
   },
-): Promise<void> {
+): Promise<unknown> {
   const current = await freshRosterConfig(ctx);
   const keep = new Set(input.keepAgentIds);
   await releaseAgentsAndInvalidateCache(
@@ -549,21 +552,34 @@ async function deleteSupersededUserAgents(
     input.logPrefix,
     { purgeStore: input.purpose === "reconcile", archivedAgentIds: input.archivedAgentIds },
   );
+  return current;
 }
 
 async function ensureUserRosterAgents(
   ctx: BrokerCtx,
   agentEntries: readonly unknown[],
   logPrefix: string,
-  opts: { signal?: AbortSignal; waitForAppliedRevision?: boolean } = {},
+  opts: { signal?: AbortSignal; waitForAppliedRevision?: boolean; knownRosterConfig?: unknown } = {},
 ): Promise<void> {
   const specs = rosterAgentSpecsFromEntries(agentEntries);
   if (specs.length === 0) return;
   await Promise.all(specs.map((spec) => fsp.mkdir(spec.workspace, { recursive: true })));
-  try {
+  let pendingSpecs = specs;
+  if (specs.some((spec) => ctx.confirmedActiveRosterAgents.has(spec.agentId))) {
+    const configured = new Set(agentIdsFromConfig(
+      opts.knownRosterConfig !== undefined ? opts.knownRosterConfig : await freshRosterConfig(ctx),
+    ));
     for (const spec of specs) {
+      if (!configured.has(spec.agentId)) ctx.confirmedActiveRosterAgents.delete(spec.agentId);
+    }
+    pendingSpecs = specs.filter((spec) => !ctx.confirmedActiveRosterAgents.has(spec.agentId));
+    if (pendingSpecs.length === 0) return;
+  }
+  try {
+    for (const spec of pendingSpecs) {
       throwIfConfigApplicationWaitAborted(opts.signal);
       const [created] = await createRosterAgents([spec], { rpc: ctx.rpc, log: ctx.log, logPrefix });
+      ctx.confirmedActiveRosterAgents.add(spec.agentId);
       if (created.status === "created" && opts.waitForAppliedRevision !== false) {
         await waitForAppliedConfigRevision(ctx.rpc, spec.agentId, {
           timeoutMs: 60_000,
@@ -587,7 +603,7 @@ async function reconcileUserRosterAgents(
 ): Promise<void> {
   await input.assignedIdentity?.detachRetired?.();
   const logPrefix = `[add:${slug}]`;
-  await deleteSupersededUserAgents(ctx, {
+  const current = await deleteSupersededUserAgents(ctx, {
     slug,
     evictionSlugs,
     keepAgentIds,
@@ -595,7 +611,7 @@ async function reconcileUserRosterAgents(
     logPrefix,
     purpose: "reconcile",
   });
-  await ensureUserRosterAgents(ctx, input.agentEntries, logPrefix);
+  await ensureUserRosterAgents(ctx, input.agentEntries, logPrefix, { knownRosterConfig: current });
 }
 
 function cacheSnapshot(ctx: BrokerCtx, snapshot: FleetBrokerUserSnapshot): FleetBrokerUserSnapshot {
@@ -2408,6 +2424,7 @@ async function restoreRetainedUserRoster(
   try {
     const startedAt = Date.now();
     await ctx.rpc.agentsRestoreMany({ agents });
+    for (const agent of agents) ctx.confirmedActiveRosterAgents.add(agent.agentId);
     opts.signal?.throwIfAborted();
     await opts.assertSourceCurrent?.();
     if (authority && !isDeepStrictEqual(await targetMigrationIdentityCustody(ctx, opts.slug, opts.migrationId), authority)) {
@@ -2547,11 +2564,25 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
+function dormantChannelPatch(id: string, channel: unknown): Record<string, unknown> {
+  const entry = asRecord(channel);
+  const accounts = asRecord(entry?.accounts);
+  if (id === "mattermost" && !entry?.botToken) {
+    return {
+      enabled: true,
+      ...(accounts
+        ? { accounts: Object.fromEntries(Object.keys(accounts).map(accountId => [accountId, { enabled: false }])) }
+        : {}),
+    };
+  }
+  return { enabled: false };
+}
+
 async function keepIsolatedRuntimeDormant(ctx: BrokerCtx): Promise<void> {
   await applyConfigPatch({ buildPatch: current => ({
     cron: { enabled: false },
-    channels: Object.fromEntries(Object.keys(asRecord(asRecord(current)?.channels) ?? {})
-      .map(id => [id, { enabled: false }])),
+    channels: Object.fromEntries(Object.entries(asRecord(asRecord(current)?.channels) ?? {})
+      .map(([id, channel]) => [id, dormantChannelPatch(id, channel)])),
   }) }, { rpc: ctx.rpc, cache: ctx.configCache, log: ctx.log });
 }
 
@@ -2668,7 +2699,17 @@ async function activateImportedUser(
   );
   if (sourceIdentity) await assertSourceResumeCurrent(ctx, manifest, sourceIdentity);
   await prepareUserRuntimePublication(opts);
-  const patch = await applyOpenClawActivationManifest(safeManifest, {
+  const manifestToApply = configuredBuilder && opts.deferRuntimeVerification
+    ? {
+      ...safeManifest,
+      mattermostAccount: { ...safeManifest.mattermostAccount, enabled: false },
+      projectAgents: safeManifest.projectAgents.map((agent) => ({
+        ...agent,
+        mattermostAccount: { ...agent.mattermostAccount, enabled: false },
+      })),
+    }
+    : safeManifest;
+  const patch = await applyOpenClawActivationManifest(manifestToApply, {
     rpc: ctx.rpc,
     cache: ctx.configCache,
     signal: opts.signal,
@@ -2699,11 +2740,23 @@ async function activateImportedUser(
     },
   });
   ctx.log(`[import:${slug}] activation config patch in ${patch.elapsedMs}ms`);
-  secretMaterial.noteIf(patch.configNoop !== true, "activation config patch changed the config");
+  secretMaterial.noteIf(patch.configNoop !== true && patch.secretContractChanged !== false, "activation config patch changed the config");
   if (opts.deferRuntimeVerification) {
     const revisionWaitStartedAt = Date.now();
     await waitForAppliedConfigRevision(ctx.rpc, slug, { signal: opts.signal });
     ctx.log(`[import:${slug}] final config revision confirmed in ${Date.now() - revisionWaitStartedAt}ms`);
+    const hotReloadSecretCheck: HotReloadSecretCheck = {
+      slug,
+      agentIds: activationManifestAgentIds(safeManifest),
+      accountIds,
+      configReloadedSecrets: patch.configNoop !== true && patch.secretContractChanged === true,
+    };
+    if (
+      !secretMaterial.changed ||
+      (!secretMaterial.authStoreChanged && await secretsResolvedByConfigHotReload(ctx, `[import:${slug}]`, hotReloadSecretCheck, opts.signal))
+    ) {
+      if (ctx.pendingRuntimeSecrets.get(slug) === secretMaterial) ctx.pendingRuntimeSecrets.delete(slug);
+    }
     return { appliedFingerprint: manifest.appliedFingerprint };
   }
   const verificationPending = await settleActivatedImport(ctx, {
@@ -2909,7 +2962,10 @@ async function detachHeldImportedAgents(
       ctx.log(`[remove:${slug}] Native detached ${agentId} offline and confirmed preserved stores`);
     }
     await assertHeld();
-  } finally { invalidateConfigCache(ctx); }
+  } finally {
+    for (const agentId of agentIds) ctx.confirmedActiveRosterAgents.delete(agentId);
+    invalidateConfigCache(ctx);
+  }
 }
 
 async function removeImportedUserBySlug(
@@ -2956,9 +3012,22 @@ async function removeImportedUserBySlug(
     ctx.configRemovedForEviction.delete(slug);
     return { wasMounted: true, steps: ["config-patch-remove"], retained: true };
   }
+  const candidateAgentIds = [...new Set([...agentIdsForMigration(slug), ...(erasureAgentIds ?? [])])];
+  let toRelease: string[];
+  if (erasureAgentIds !== undefined) {
+    toRelease = candidateAgentIds;
+  } else if (candidateAgentIds.length > 0) {
+    const rostered = new Set(agentIdsFromConfig(await freshRosterConfig(ctx)));
+    toRelease = candidateAgentIds.filter((agentId) => rostered.has(agentId));
+  } else {
+    toRelease = [];
+  }
   const agentDirs = await releaseAgentState(
-    [...new Set([...agentIdsForMigration(slug), ...(erasureAgentIds ?? [])])],
-    agentStateRelease(ctx, `[remove:${slug}]`),
+    candidateAgentIds,
+    {
+      releaseAgents: () => releaseAgentsAndInvalidateCache(ctx, toRelease, `[remove:${slug}]`),
+      procRoot: ctx.procRoot,
+    },
     { ignoreReadOnlyConnections: true },
   );
   await removeDepartedUserFileState(slug, { log: ctx.log });
@@ -3001,24 +3070,48 @@ async function resumeAssignedIsolatedRuntime(ctx: BrokerCtx, slug: string): Prom
     ctx.pendingRuntimeSecrets.delete(slug);
   }
   const talk = rebuild ? undefined : asRecord(desired.talk);
+  const currentMattermostAccounts = Object.keys(asRecord(asRecord(currentChannels?.mattermost)?.accounts) ?? {})
+    .filter(id => id === `${slug}-coach` || id.startsWith(`${slug}-proj-`));
+  const desiredChannels = asRecord(desired.channels) ?? {};
+  const desiredMattermost = asRecord(desiredChannels.mattermost);
+  const desiredMattermostAccounts = asRecord(desiredMattermost?.accounts) ?? {};
+  const resumedMattermostAccounts = Object.fromEntries([
+    ...currentMattermostAccounts.map(accountId => [
+      accountId,
+      { enabled: asRecord(desiredMattermostAccounts[accountId])?.enabled ?? true },
+    ]),
+    ...Object.entries(desiredMattermostAccounts).map(([accountId, account]) => [
+      accountId,
+      { enabled: asRecord(account)?.enabled ?? true },
+    ]),
+  ]);
   await applyConfigPatch({ buildPatch: () => ({
     cron: { enabled: asRecord(desired.cron)?.enabled ?? true },
     ...(talk ? { talk: { agentId: talk.agentId ?? null } } : {}),
     channels: rebuild ? {
       mattermost: {
         enabled: true,
-        accounts: Object.fromEntries(Object.keys(asRecord(asRecord(currentChannels?.mattermost)?.accounts) ?? {})
-          .filter(id => id === `${slug}-coach` || id.startsWith(`${slug}-proj-`))
-          .map(id => [id, { enabled: true }])),
+        accounts: Object.fromEntries(currentMattermostAccounts.map(id => [id, { enabled: true }])),
       },
-    } : Object.fromEntries(Object.entries(asRecord(desired.channels) ?? {}).map(([id, channel]) => {
-      const entry = asRecord(channel);
-      const accounts = asRecord(entry?.accounts);
-      return [id, { enabled: entry?.enabled ?? true, ...(accounts ? {
-        accounts: Object.fromEntries(Object.entries(accounts).map(([accountId, account]) =>
-          [accountId, { enabled: asRecord(account)?.enabled ?? true }])),
-      } : {}) }];
-    })),
+    } : {
+      ...Object.fromEntries(Object.entries(desiredChannels).map(([id, channel]) => {
+        const entry = asRecord(channel);
+        const accounts = asRecord(entry?.accounts);
+        if (id === "mattermost") {
+          return [id, {
+            enabled: entry?.enabled ?? true,
+            ...(Object.keys(resumedMattermostAccounts).length > 0 ? { accounts: resumedMattermostAccounts } : {}),
+          }];
+        }
+        return [id, { enabled: entry?.enabled ?? true, ...(accounts ? {
+          accounts: Object.fromEntries(Object.entries(accounts).map(([accountId, account]) =>
+            [accountId, { enabled: asRecord(account)?.enabled ?? true }])),
+        } : {}) }];
+      })),
+      ...(!desiredMattermost && currentMattermostAccounts.length > 0 ? {
+        mattermost: { enabled: true, accounts: resumedMattermostAccounts },
+      } : {}),
+    },
   }) }, { rpc: ctx.rpc, cache: ctx.configCache, log: ctx.log });
   await setUserChannelsRunning(ctx.rpc, slug, true);
   await enableSystemConfigWatch(OPENCLAW_DIR, slug);
@@ -3121,6 +3214,7 @@ export function buildBrokeredLifecycleAdapter(
     snapshotsBySlug: new Map(),
     projectCheckoutScope: opts.projectCheckoutScope,
     configRemovedForEviction: new Set(),
+    confirmedActiveRosterAgents: new Set(),
     pendingRuntimeSecrets: new Map(),
     procRoot: opts.procRoot ?? PROC_ROOT,
   };

@@ -178,6 +178,9 @@ export async function deliverStagedImport(input: StagedImportInput): Promise<voi
     await installPreparedAgentStores({
       prepared,
       releaseAgent: (agentId) => releaseAgentForImport(deps, input, agentId, log),
+      ...(!offlineTarget && !input.heldTarget && (!input.activation || input.activation.live) && deps.liveRosterAgentIds
+        ? { rosteredAgentIds: deps.liveRosterAgentIds }
+        : {}),
       procRoot: deps.procRoot ?? PROC_ROOT,
       log,
     });

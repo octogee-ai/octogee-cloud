@@ -306,14 +306,23 @@ async function existingFamilyFiles(databasePath: string): Promise<string[]> {
 export async function installPreparedAgentStores(input: {
   prepared: PreparedAgentStores;
   releaseAgent: (agentId: string) => Promise<void>;
+  rosteredAgentIds?: () => Promise<ReadonlySet<string>>;
   procRoot: string;
   log?: (message: string) => void;
 }): Promise<void> {
+  let rostered: ReadonlySet<string> | undefined;
   for (const store of input.prepared.stores) {
     const occupied = await existingFamilyFiles(store.destinationPath);
     if (occupied.length > 0) {
-      input.log?.(`[agent-store-snapshot] releasing ${store.agentId} before replacing its database`);
-      await input.releaseAgent(store.agentId);
+      if (rostered === undefined && input.rosteredAgentIds) {
+        rostered = await input.rosteredAgentIds();
+      }
+      if (!rostered || rostered.has(store.agentId)) {
+        input.log?.(`[agent-store-snapshot] releasing ${store.agentId} before replacing its database`);
+        await input.releaseAgent(store.agentId);
+      } else {
+        input.log?.(`[agent-store-snapshot] ${store.agentId} is not in the live roster; skipping detach before replacing its database`);
+      }
       const family = sqliteFamily(store.destinationPath);
       const destination = readPostgresAgentAnchor(store.destinationPath);
       const incoming = readPostgresAgentAnchor(store.restoredPath);

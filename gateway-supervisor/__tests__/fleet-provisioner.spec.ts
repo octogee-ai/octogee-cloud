@@ -22,6 +22,7 @@ import {
   createVerifyAttachPending,
   permanentConfigPatchRetryReady,
   createMountRefusalReader,
+  ensureImportedCheckoutsOnly,
   ensureUserCheckoutsOnly,
   NEEDS_FULL_ATTACH_FINGERPRINT,
   evictLocalUser,
@@ -29,6 +30,7 @@ import {
   finalizeConvergedMount,
   pendingCloneAppliedFingerprint,
   pendingCloneOnlyStale,
+  pendingImportOnlyStale,
   settleConvergence,
   selectStableContentStale,
   getEvictObservedSlugs,
@@ -403,6 +405,98 @@ describe("ensureUserCheckoutsOnly — the pending-clone retry lane", () => {
       nextAt: 1_000 + cloneRetryDelayMs(3),
       fingerprint: "fp1",
     });
+  });
+});
+
+describe("ensureImportedCheckoutsOnly — the expedited import checkout lane", () => {
+  const adapterWith = (overrides: Record<string, unknown>) => ({
+    log: vi.fn(),
+    listProjectsNeedingClone: vi.fn(async () => []),
+    cloneProjectRepo: vi.fn(async () => true),
+    ...overrides,
+  }) as unknown as UserLifecycleAdapter;
+
+  it("matches only the exact desired fingerprint's import-reconcile-pending marker", () => {
+    const desired = "0123456789abcdef";
+    expect(pendingImportOnlyStale(`${desired}!import-reconcile-pending`, desired)).toBe(true);
+    expect(pendingImportOnlyStale(`${desired}!import-reconcile-pending`, "fedcba9876543210")).toBe(false);
+    expect(pendingImportOnlyStale(desired, desired)).toBe(false);
+    expect(pendingImportOnlyStale(pendingCloneAppliedFingerprint(desired), desired)).toBe(false);
+    expect(pendingImportOnlyStale(NEEDS_FULL_ATTACH_FINGERPRINT, desired)).toBe(false);
+  });
+
+  it("settles the expedited import directly when no project checkouts need cloning", async () => {
+    const desired = "0123456789abcdef";
+    const adapter = adapterWith({
+      listProjectsNeedingClone: vi.fn(async () => []),
+    });
+    const hooks = {
+      recordApplied: vi.fn(),
+      rememberRetry: vi.fn(),
+      forgetRetry: vi.fn(),
+    };
+
+    const outcome = await ensureImportedCheckoutsOnly(
+      adapter,
+      { now: 1_000, slug: "alice", desiredFingerprint: desired, prior: undefined },
+      hooks,
+    );
+
+    expect(outcome).toBe("noop");
+    expect(hooks.recordApplied).toHaveBeenCalledExactlyOnceWith("alice", desired);
+    expect(hooks.forgetRetry).toHaveBeenCalledWith("alice");
+  });
+
+  it("routes the next converge to a full attach when expedited hydration actually cloned a project", async () => {
+    const desired = "0123456789abcdef";
+    const adapter = adapterWith({
+      listProjectsNeedingClone: vi.fn()
+        .mockResolvedValueOnce([{ projectSlug: "camp", giteaRepoName: "alice-camp" }])
+        .mockResolvedValueOnce([]),
+      cloneProjectRepo: vi.fn(async () => true),
+    });
+    const hooks = {
+      recordApplied: vi.fn(),
+      rememberRetry: vi.fn(),
+      forgetRetry: vi.fn(),
+    };
+
+    const outcome = await ensureImportedCheckoutsOnly(
+      adapter,
+      { now: 1_000, slug: "alice", desiredFingerprint: desired, prior: undefined },
+      hooks,
+    );
+
+    expect(outcome).toBe("noop");
+    expect(hooks.recordApplied).toHaveBeenCalledExactlyOnceWith("alice", NEEDS_FULL_ATTACH_FINGERPRINT);
+    expect(hooks.forgetRetry).toHaveBeenCalledWith("alice");
+  });
+
+  it("parks on the pending-clone marker when an expedited checkout clone fails", async () => {
+    const desired = "0123456789abcdef";
+    const adapter = adapterWith({
+      listProjectsNeedingClone: vi.fn(async () => [
+        { projectSlug: "camp", giteaRepoName: "alice-camp" },
+      ]),
+      cloneProjectRepo: vi.fn(async () => false),
+    });
+    const hooks = {
+      recordApplied: vi.fn(),
+      rememberRetry: vi.fn(),
+      forgetRetry: vi.fn(),
+    };
+
+    await expect(ensureImportedCheckoutsOnly(
+      adapter,
+      { now: 1_000, slug: "alice", desiredFingerprint: desired, prior: undefined },
+      hooks,
+    )).rejects.toThrow(/camp/);
+
+    expect(hooks.recordApplied).toHaveBeenCalledExactlyOnceWith(
+      "alice",
+      pendingCloneAppliedFingerprint(desired),
+    );
+    expect(hooks.rememberRetry).toHaveBeenCalledOnce();
   });
 });
 
