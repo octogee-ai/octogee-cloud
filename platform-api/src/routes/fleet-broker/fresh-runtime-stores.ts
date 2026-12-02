@@ -4,10 +4,14 @@ import { createHash } from "node:crypto";
 import type {
   AgentStoreRecord, FleetRegistryRecord, GatewayRoot, PlatformStateStore, PlatformStateTransaction, Stored,
 } from "@octogee/core/platform-state";
+import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
+import { readGatewayArtifactInStore } from "@octogee/core/gateway-live-release";
+import { guestReleaseInstalled } from "@octogee/core/isolated-gateway-lifecycle";
+import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { collectStoredProjectAgentStates } from "@octogee/core/user-snapshot-mapping";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import type { FleetBrokerAgentAnchor, FleetBrokerAuxiliaryAnchor, FleetBrokerGatewayStateAnchor } from "@octogee/shared/types/fleet-broker";
-import { gatewayVmPodName } from "@octogee/shared/types/glm";
+import { gatewayVmPodName, isGatewayVmImageObservation } from "@octogee/shared/types/glm";
 import { isValidUsername, projectAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { boundGateway, FORBIDDEN, type GatewayBinding } from "./auth.js";
 import { runBrokered } from "./shared.js";
@@ -171,6 +175,52 @@ function pinnedRuntimeIsCurrent(root: GatewayRoot, runtime: FleetRegistryRecord,
     runtime.release === pinned.release && runtime.openclawHealthyBuild === pinned.openclawSourceSha;
 }
 
+type RestorePlacement = NonNullable<Awaited<ReturnType<typeof readFreshBlobRestore>>>;
+
+function plannedRestoreCustodyMatches(placement: Pick<RestorePlacement, "operation" | "user">, runtime: FleetRegistryRecord): boolean {
+  const { operation, user } = placement;
+  const intent = record(operation.restoreAttempt);
+  const fence = record(user?.fences.restoreFence);
+  const pinned = record(intent.targetRelease);
+  const candidate = readDurableRebuildCandidateHome(runtime);
+  const lease = user?.activationLease;
+  const leaseScope = lease ? { leaseId: lease.leaseId, generation: lease.generation, status: lease.status,
+    targetGatewayId: lease.targetGatewayId ?? null } : null;
+  return [
+    candidate?.phase === "preparing", candidate?.uid === operation.input.uid,
+    candidate?.sourceGatewayId === operation.input.fromGatewayId, candidate?.sourceAssignmentEpoch === operation.input.expectedSourceEpoch,
+    candidate?.instanceId === runtime.vm?.instanceId, candidate?.home,
+    isDeepStrictEqual(candidate?.home, record(intent.durableRebuildHomePromotion).targetHome),
+    isDeepStrictEqual(candidate?.targetRelease, pinned), isDeepStrictEqual(operation.input.targetRelease, pinned),
+    isDeepStrictEqual(fence.targetRelease, pinned), isDeepStrictEqual(intent.rebuildActivationScope, leaseScope),
+    isDeepStrictEqual(fence.rebuildActivationScope, leaseScope),
+    typeof intent.expectedSystemConfigCommit === "string", intent.expectedSystemConfigCommit === fence.expectedSystemConfigCommit,
+  ].every(Boolean);
+}
+
+function currentCandidateImageObservation(runtime: FleetRegistryRecord, now: number) {
+  const { vm, vmImages } = runtime;
+  if (runtime.runtime !== "gce-vm" || !vm?.instanceId || !vm.startedAt || !isGatewayVmImageObservation(vmImages) ||
+      vmImages.observedAt > now || vmImages.observedAt < now - GATEWAY_UNREACHABLE_AFTER_MS) return null;
+  return { instanceId: vm.instanceId, startedAt: vm.startedAt, vmImages };
+}
+
+async function plannedRuntimeIsCurrent(
+  tx: PlatformStateTransaction, root: GatewayRoot, runtime: FleetRegistryRecord,
+  placement: Pick<RestorePlacement, "operation" | "user">, now: number,
+): Promise<boolean> {
+  const pinned = record(placement.operation.restoreAttempt?.targetRelease);
+  const { release, openclawSourceSha, payloadHash } = pinned;
+  const image = currentCandidateImageObservation(runtime, now);
+  if (!image || typeof release !== "number" || root.liveRelease !== release ||
+      root.desiredRelease !== release || runtime.release !== release ||
+      (runtime.openclawHealthyBuild !== undefined && runtime.openclawHealthyBuild !== openclawSourceSha) ||
+      !plannedRestoreCustodyMatches(placement, runtime)) return false;
+  const payload = await readGatewayArtifactInStore(tx, root.gatewayId, release);
+  return payload !== null && payload.openclawSourceSha === openclawSourceSha && releasePayloadHash(payload) === payloadHash &&
+    guestReleaseInstalled(payload, image.instanceId, image.vmImages, image.startedAt);
+}
+
 export async function freshRebuildBlobReader(
   store: PlatformStateStore, bound: GatewayBinding, slug: string,
 ): Promise<string | null> {
@@ -178,12 +228,13 @@ export async function freshRebuildBlobReader(
     const [root, runtime] = await Promise.all([tx.gateways.roots.get(bound.gatewayId), tx.fleetRegistry.get(bound.gatewayId)]);
     if (!root?.ownerUid || root.gatewayClass !== "isolated" || !runtime || !bound.podUid) return null;
     const uid = root.ownerUid;
-    if (!currentTargetProfile(root, uid, slug, bound) || !targetWriterIsCurrent(root, runtime, bound, Date.now())) return null;
+    const now = Date.now();
+    if (!currentTargetProfile(root, uid, slug, bound) || !targetWriterIsCurrent(root, runtime, bound, now)) return null;
     const restore = await readFreshBlobRestore(tx, bound, uid, slug);
     if (!restore) return null;
     const { operation, user, assignment, scope } = restore;
     if (!admittedFreshStoreMode(operation, user?.gateway?.gatewayId, assignment?.state, bound, root) ||
-        !pinnedRuntimeIsCurrent(root, runtime, record(record(operation.restoreAttempt).targetRelease))) return null;
+        !await plannedRuntimeIsCurrent(tx, root, runtime, restore, now)) return null;
     return await freshStoreSourceExcluded(tx, scope, bound, operation) ? uid : null;
   });
 }
@@ -223,7 +274,10 @@ async function transactFreshRuntimeStores(params: FreshStoreTransaction): Promis
       !admittedFreshStoreMode(operation, user?.gateway?.gatewayId, assignment?.state, bound, root) ||
       !currentTargetProfile(root, uid, slug, bound) || !targetWriterIsCurrent(root, runtime, bound, now)) return { status: 403 };
   const intent = record(operation.restoreAttempt);
-  if (!pinnedRuntimeIsCurrent(root, runtime, record(intent.targetRelease))) return { status: 403 };
+  const pinnedRuntime = operation.input.durableRebuild === true
+    ? await plannedRuntimeIsCurrent(tx, root, runtime, { operation, user }, now)
+    : pinnedRuntimeIsCurrent(root, runtime, record(intent.targetRelease));
+  if (!pinnedRuntime) return { status: 403 };
   if (!await freshStoreSourceExcluded(tx, scope, bound, operation)) return { status: 403 };
   const roster = [workspaceDefaultAgentId(slug), ...projects.map(project => projectAgentId(slug, project.projectId))].sort();
   const patchReceipt = (updated: Data) => tx.journal.operations.patch(operationId,

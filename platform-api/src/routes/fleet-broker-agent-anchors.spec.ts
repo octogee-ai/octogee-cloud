@@ -1,3 +1,4 @@
+import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import express, { type Request, type Response } from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
@@ -271,17 +272,34 @@ describe("fresh runtime store restore", () => {
     const sharedRoot = { gatewayClass: "shared", imageProfile: "shared", ownerUid: null, builderSlug: null };
     const f = await fixture({ ...options, ...(planned ? { mirrorGatewayId: TARGET } : {}),
       root: { liveRelease: 1, ...(planned ? {} : sharedRoot), ...options.root } });
-    await f.store.fleetRegistry.patch(GATEWAY, { openclawHealthyBuild: attempt.targetRelease.openclawSourceSha,
+    await f.store.fleetRegistry.patch(GATEWAY, { ...(!planned ? { openclawHealthyBuild: attempt.targetRelease.openclawSourceSha } : {}),
       kubernetes: { status: "ready", totalPods: 1, readyPods: 1, observedAt: NOW - 500,
         pods: [{ name: POD_NAME, uid: POD_UID, nodeName: "node-a", replicaSetUid: "rs-a", instanceId: null, nodePool: null }] } });
+    const image = (name: string, digit: string) => ({ imageRepository: `registry.example/gateway/${name}`,
+      imageTag: `abcdef0@sha256:${digit.repeat(64)}` });
+    const payload = { ...image("octogee-gateway", "b"), openclawSourceSha: attempt.targetRelease.openclawSourceSha,
+      profileImages: { isolated: image("octogee-gateway-builder", "c") }, gatewayEdgeImage: image("gateway-edge", "d") };
+    const pinned = { ...attempt.targetRelease, payloadHash: releasePayloadHash(payload) };
+    const disk = { projectId: "test-project", zone: "test-zone", name: "target-home", id: "123",
+      source: "projects/test-project/zones/test-zone/disks/target-home", sizeGb: 10, diskType: "pd-balanced" };
     if (planned) {
+      await f.store.gateways.releases.createInitial({ gatewayId: GATEWAY, release: 1, createdAt: NOW - 1000,
+        createdBy: "test", sourceRelease: null, note: null, payload, payloadHash: pinned.payloadHash });
+      const containers = [{ name: "gateway", ...payload.profileImages.isolated }, { name: "gateway-edge", ...payload.gatewayEdgeImage }]
+        .map(({ name, imageRepository, imageTag }) => ({ name, running: true, imageReference: `${imageRepository}:${imageTag}`,
+          digests: [`${imageRepository}@${imageTag.split("@")[1]}`] }));
       await f.store.fleetRegistry.patch(GATEWAY, { runtime: "gce-vm",
+        vmImages: { instanceId: podUid, observedAt: NOW - 500, containers },
+        vmHome: { durableRebuildCandidate: { phase: "preparing", uid: UID, sourceGatewayId: TARGET, sourceAssignmentEpoch: 0,
+          targetRelease: pinned, instanceId: podUid, home: disk } },
         vm: { instanceId: podUid, instanceName: podName, zone: "test-zone", status: "RUNNING", internalIp: null,
           startedAt: NOW - 1_000, provisioningModel: "STANDARD", stopReason: null, updatedAt: NOW - 500 } });
       await f.store.gateways.assignments.put({ ...ASSIGNMENT, gatewayId: TARGET, state: "quiescing", updatedByOperationId: OPERATION });
     }
     await f.store.gateways.assignments.put({ ...ASSIGNMENT, state: planned ? "migrating" : "serving", updatedByOperationId: OPERATION, epoch: 1 });
-    const scoped = { ...attempt, ...(!planned ? { freshPreflight: { targetPodUid: podUid } } : {}) };
+    const scoped = { ...attempt, ...(planned ? { targetRelease: pinned, rebuildActivationScope: null,
+      expectedSystemConfigCommit: "a".repeat(40), durableRebuildHomePromotion: { targetHome: disk } }
+      : { freshPreflight: { targetPodUid: podUid } }) };
     await f.store.users.records.setFence(UID, "restoreFence", scoped);
     await f.store.users.agentStores.put(UID, {
       kind: "agent", ...ANCHOR, gatewayId: TARGET, generation: null, assignmentEpoch: 0, recordedAt: NOW - 100,
@@ -291,7 +309,7 @@ describe("fresh runtime store restore", () => {
       createdAt: NOW - 100, startedAt: NOW - 40, completedAt: null, steps: [],
       ...(!planned ? { cutoverCommittedAt: NOW - 30 } : {}),
       input: { fromGatewayId: TARGET, toGatewayId: GATEWAY, uid: UID, userSlug: "alice",
-        ...(planned ? { durableRebuild: true, expectedSourceEpoch: 0, targetInstanceId: podUid } : { durableRecovery: true }),
+        ...(planned ? { durableRebuild: true, expectedSourceEpoch: 0, targetInstanceId: podUid, targetRelease: pinned } : { durableRecovery: true }),
       },
       restoreAttempt: scoped,
     });
