@@ -265,6 +265,24 @@ describe("due user PostgreSQL erasure authority", () => {
     expect(failure).toMatchObject({ message: retained.message, cause: retained });
   });
 
+  it("erases exact retired Builder home custody before demanding runtime absence or removing stores", async () => {
+    const h = harness(); h.cleanup.currentGatewayId = "builder-old";
+    h.records["customerDeletionJobs/delete-1"]!.currentGatewayId = "builder-old";
+    const proof = { gatewayId: "builder-old", operationId: "retire-old", version: 1, completedAt: 15, runtime: "gce-vm" as const };
+    await preserveUserGatewayRetirement(h.store, "uid-1", "delete-1", proof);
+    h.records["glmGateways/builder-old"] = { gatewayId: "builder-old", docKind: "runtime", runtime: "gce-vm", retiredAt: 15,
+      lifecycle: "failed", release: 1, vmHome: { durableRebuildRetiredHome: { uid: "uid-1", operationId: "switch-one", instanceId: "42",
+        home: { projectId: "test", zone: "us-central1-a", name: "old-home", id: "90", sizeGb: 20,
+          diskType: "pd-balanced", source: "projects/test/zones/us-central1-a/disks/old-home" } } } };
+    h.deps.runtimeAbsent.mockImplementation(async () => !h.records["glmGateways/builder-old"]);
+    h.deps.ownerHomeAbsent.mockImplementation(async () => !h.records["glmGateways/builder-old"]);
+    h.deps.eraseVm.mockImplementationOnce(async () => { delete h.records["glmGateways/builder-old"]; });
+    await h.run();
+    expect(h.deps.eraseVm).toHaveBeenCalledExactlyOnceWith("uid-1");
+    expect(h.deps.runtimeAbsent).toHaveBeenCalledWith("builder-old", "gce-vm");
+    expect(h.records["customerDeletionJobs/delete-1"]!.postgresAgentStoreTargets).toEqual([h.target]);
+  });
+
   it("requires preserved user retirement and actual runtime absence", async () => {
     const h = harness(); h.cleanup.currentGatewayId = "builder-old";
     h.records["customerDeletionJobs/delete-1"]!.currentGatewayId = "builder-old";
