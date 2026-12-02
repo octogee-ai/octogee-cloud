@@ -967,14 +967,16 @@ describe("parked isolated gateway reuse", () => {
     Object.assign(user.provisioning.openclaw.activationLease, { leaseId: "lease-two", generation: 2 });
     h.docs.set("users/uid-alice", user);
     h.ensureAuthSecret.mockClear();
-    const allocate = (parkedGateway: { gatewayId: string; generation: number } | null = { gatewayId: parkedGatewayId, generation: 1 }) => allocateIsolatedGateway(
+    const allocate = (parkedGateway: { gatewayId: string; generation: number } | null = { gatewayId: parkedGatewayId, generation: 1 }, mode: "apply" | "plan" = "apply") => allocateIsolatedGateway(
       { store: h.state, readSizingKey: hobbyTier, requireOwner, mutations: unauditedLifecycleMutations, requireHomeReady: homePreparedBeforeAllocation, namespace: "test", log: vi.fn(), now: () => 3_000, ensureAuthSecret: h.ensureAuthSecret, sourceRecoveryPending },
       { ...nextRequest, ...(parkedGateway ? { parkedGateway } : {}) },
+      mode,
     );
     const run = async (parkedGateway?: { gatewayId: string; generation: number }) => (await allocate(parkedGateway)).gatewayId;
+    const plan = () => allocate(undefined, "plan");
     const retirementOf = () => h.docs.get(`glmOperations/placement-retire-uid-alice-${parkedGatewayId}-g1`);
     const blockRetirement = () => { root.retirementClaim = { operationId: "another-retirement", version: 1, claimedAt: 1, phase: "claimed" }; };
-    return { ...h, parkedGatewayId, root, allocate, run, retirementOf, blockRetirement };
+    return { ...h, parkedGatewayId, root, allocate, run, plan, retirementOf, blockRetirement };
   }
 
   function userRoots(docs: Map<string, Record<string, unknown>>): string[] {
@@ -1286,6 +1288,69 @@ describe("parked isolated gateway reuse", () => {
     expect(gatewayId).not.toBe(h.parkedGatewayId);
     expect(h.retirementOf()).toMatchObject({ input: { gatewayId: h.parkedGatewayId, reason: "parked-computer-replaced" } });
     expect(h.docs.get(`gateways/${gatewayId}`)).toMatchObject({ desiredStatus: "running", sizingProfile: "hobby", allocation: { generation: 2 } });
+  });
+
+  async function archiveParkedHome(h: Awaited<ReturnType<typeof parkedHarness>>, phase: "preparing" | "archived") {
+    await h.state.users.records.patch(request.uid, { home: { homeArchive: {
+      phase, operationId: "archive-1", gatewayId: h.parkedGatewayId, instanceId: "123",
+      ...(phase === "archived" ? {
+        snapshot: { id: "9", name: "home-archive-archive-1", projectId: "project", sizeGb: 10, sourceDisk: "projects/project/zones/zone-a/disks/home", sourceDiskId: "456" },
+        bootDisk: { id: "8", source: "projects/project/zones/zone-a/disks/boot" },
+      } : {}),
+    } as never } });
+    if (phase === "archived") h.docs.get(`glmGateways/${h.parkedGatewayId}`)!.vm = null;
+  }
+
+  function moveSharedToAnotherRelease(h: Awaited<ReturnType<typeof parkedHarness>>) {
+    const shared = h.docs.get("gateways/shared-blue/releases/3")!;
+    const payload = { ...shared.payload as ReleasePayload, openclawSourceSha: "f".repeat(40) };
+    Object.assign(shared, { payload, payloadHash: releasePayloadHash(payload) });
+  }
+
+  it.each([
+    ["same release", () => undefined],
+    ["older release", moveSharedToAnotherRelease],
+  ])("replaces a parked gateway on the %s whose VM was deleted for an archived home", async (_name, change) => {
+    const h = await parkedHarness();
+    change(h);
+    await archiveParkedHome(h, "archived");
+
+    const gatewayId = await h.run();
+
+    expect(gatewayId).not.toBe(h.parkedGatewayId);
+    expect(h.retirementOf()).toMatchObject({ input: { gatewayId: h.parkedGatewayId, reason: "parked-computer-replaced" } });
+    const owner = await h.state.users.records.get(request.uid);
+    expect(owner?.home.homeArchive).toMatchObject({ phase: "archived", operationId: "archive-1", snapshot: { id: "9" } });
+    expect(owner?.activationLease).toMatchObject({ status: "provisioning", targetGatewayId: gatewayId, generation: 2 });
+    expect(h.docs.get(`gateways/${gatewayId}`)).toMatchObject({ desiredStatus: "running", allocation: { generation: 2 } });
+  });
+
+  it("plans the replacement of an archived home's gateway without changing it", async () => {
+    const h = await parkedHarness();
+    await archiveParkedHome(h, "archived");
+
+    await expect(h.plan()).resolves.toMatchObject({ outcome: "allocated" });
+
+    expect(h.retirementOf()).toBeUndefined();
+    expect(userRoots(h.docs)).toEqual([`gateways/${h.parkedGatewayId}`]);
+  });
+
+  it("refuses to replace a parked gateway while its home is still being archived", async () => {
+    const h = await parkedHarness();
+    moveSharedToAnotherRelease(h);
+    await archiveParkedHome(h, "preparing");
+
+    await expect(h.run()).rejects.toThrow("home custody changed");
+    expect(h.retirementOf()).toBeUndefined();
+  });
+
+  it("refuses to mint while an archived home's gateway cannot be retired", async () => {
+    const h = await parkedHarness();
+    await archiveParkedHome(h, "archived");
+    h.blockRetirement();
+
+    await expect(h.run()).rejects.toThrow(`parked gateway ${h.parkedGatewayId} has an archived home and could not be retired`);
+    expect(userRoots(h.docs)).toEqual([`gateways/${h.parkedGatewayId}`]);
   });
 
   it("refuses to mint while a parked gateway from another sizing profile cannot be retired", async () => {

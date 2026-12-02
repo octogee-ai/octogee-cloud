@@ -467,6 +467,15 @@ async function resumeMatchingGuestRelease(options: {
   throw new IsolatedGatewayFenceError("The retained computer is waiting for its in-guest release");
 }
 
+async function parkedVmWasArchived(
+  state: Pick<PlatformStateStore, "users">,
+  uid: string,
+  gatewayId: string,
+): Promise<boolean> {
+  const archive = (await state.users.records.get(uid))?.home.homeArchive;
+  return archive?.phase === "archived" && archive.gatewayId === gatewayId;
+}
+
 async function resumeOrRetireParkedGateway(
   input: IsolatedLifecycleDeps & Pick<IsolatedGatewayAllocationDeps, "requireHomeReady">,
   request: AllocateIsolatedGatewayInput,
@@ -475,8 +484,9 @@ async function resumeOrRetireParkedGateway(
   mode: LifecycleMode,
 ): Promise<string | null> {
   const root = await readParkedRoot(input.store, request, parked);
+  const archived = await parkedVmWasArchived(input.store, request.uid, parked.gatewayId);
   const sameProfile = root.sizingProfile === request.sizingKey;
-  if (sameProfile) return resumeMatchingGuestRelease({ input, request, parked, root, source, mode });
+  if (sameProfile && !archived) return resumeMatchingGuestRelease({ input, request, parked, root, source, mode });
   const retirement = await retireOwnedIsolatedGateway(input, {
     uid: request.uid,
     builderSlug: request.builderSlug,
@@ -485,7 +495,8 @@ async function resumeOrRetireParkedGateway(
     reason: "parked-computer-replaced",
   }, mode);
   if (!retirement.retired) {
-    throw new IsolatedGatewayFenceError(`parked gateway ${parked.gatewayId} was not created from sizing profile ${request.sizingKey} and could not be retired`);
+    const replaced = sameProfile ? "has an archived home" : `was not created from sizing profile ${request.sizingKey}`;
+    throw new IsolatedGatewayFenceError(`parked gateway ${parked.gatewayId} ${replaced} and could not be retired`);
   }
   return null;
 }
@@ -508,6 +519,17 @@ async function matchingParkedGateway(
   }
   if (matches.length > 1) throw new IsolatedGatewayFenceError("More than one parked computer matches the current Shared release");
   return matches[0];
+}
+
+async function assertNoParkedGatewayAvailable(
+  state: Pick<PlatformStateStore, "gateways" | "fleetRegistry" | "config">,
+  request: AllocateIsolatedGatewayInput,
+  plannedReplacement: ParkedGateway | undefined,
+): Promise<void> {
+  const available = await matchingParkedGateway(state, request);
+  if (available && available.gatewayId !== plannedReplacement?.gatewayId) {
+    throw new IsolatedGatewayFenceError("A matching parked computer became available before allocation");
+  }
 }
 
 async function readAllocationSource(
@@ -656,7 +678,7 @@ export async function allocateIsolatedGateway(
       throw new IsolatedGatewayFenceError(`isolated gateway demand fence changed for ${request.uid}`);
     }
     if (await readActiveParkedPrewarm(transaction, request.uid)) throw new IsolatedGatewayFenceError("Owner computer prewarm changed before fresh allocation");
-    if (await matchingParkedGateway(transaction, request)) throw new IsolatedGatewayFenceError("A matching parked computer became available before allocation");
+    await assertNoParkedGatewayAvailable(transaction, request, mode === "plan" ? parked : undefined);
     input.requireHomeReady({ user, request, sizingProfile });
     if (mode === "plan") return;
     await writeInitialGatewayReleaseInTransaction(transaction, {

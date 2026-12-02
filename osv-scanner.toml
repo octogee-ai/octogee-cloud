@@ -84,6 +84,16 @@ ignoreUntil = 2026-12-15
 reason = "Reviewed 2026-12-02: published 2026-12-02; PAX extended headers are split on newlines instead of by length, dropping records and admitting forged fields. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-rgjp-p5j7-w36x."
 
 [[IgnoredVulns]]
+id = "GHSA-9hmx-4f52-v64x"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; decompression within the ratio limit buffers in memory without backpressure and zero-size entries queue without bound. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-9hmx-4f52-v64x."
+
+[[IgnoredVulns]]
+id = "GHSA-xm6h-2993-3ch9"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; PathReservations.getDirs() quadratic memory amplification via deeply-nested symlink linkpaths bypasses maxDepth and triggers OOM. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-xm6h-2993-3ch9."
+
+[[IgnoredVulns]]
 id = "GHSA-ph3c-p786-j4rp"
 ignoreUntil = 2026-12-15
 reason = "Reviewed 2026-12-02: published 2026-12-02; a non-finite PAX size (Infinity) passes validation, dropping entries on extraction and throwing an uncaught exception when the entries are packed again. Fixed in tar 7.5.24, inside every parent's ^7 range. gateway/isolated-toolchain and .github/clawhub-cli stay at 7.5.22: octogee-cloud's required dependency review fails any change to a tar 7.x that still has open advisories, so its lockfiles stay at 7.5.22 until tar 8 is allowed, and .github/clawhub-cli also sets a 7-day npm min-release-age that 7.5.24 clears on 2026-12-03T17:40Z. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive or repacks extracted entries. Move the remaining lockfiles to a fixed tar and drop this entry when those blocks clear. Tracking #701 and https://github.com/advisories/GHSA-ph3c-p786-j4rp."
