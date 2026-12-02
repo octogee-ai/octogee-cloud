@@ -80,17 +80,19 @@ describe("write-once package publication", () => {
     expect(() => publishObject({ kind: "root", file }, collision.run, directory)).toThrow("never overwrite it");
   });
 
-  it("refuses a dirty checkout, a root archive from another commit, or a Mattermost archive of another version", () => {
+  it("refuses a dirty checkout, an archive from another commit, or a Mattermost archive of another version", () => {
     const checkout = temp();
     mkdirSync(join(checkout, "dist"));
     writeFileSync(join(checkout, "dist/build-info.json"), JSON.stringify({ commit: sha("a") }));
-    const archives = (mattermostVersion: string) => vi.fn((command: string, args: string[]) => {
+    const archives = (mattermostVersion: string, mattermostCommit = sha("a")) => vi.fn((command: string, args: string[]) => {
       if (command === "git") return "";
-      if (args.at(-1) === "package/dist/build-info.json") return JSON.stringify({ commit: sha("a") });
-      return JSON.stringify({ version: args[1].includes("mm") ? mattermostVersion : "2026.12.1" });
+      const mattermost = args[1].includes("mm");
+      if (args.at(-1) === "package/dist/build-info.json") return JSON.stringify({ commit: mattermost ? mattermostCommit : sha("a") });
+      return JSON.stringify({ version: mattermost ? mattermostVersion : "2026.12.1" });
     });
     expect(() => checkBuiltSource({ checkout, root: "root.tgz", mattermost: "mm.tgz", sourceSha: sha("a") }, archives("2026.12.1"))).not.toThrow();
     expect(() => checkBuiltSource({ checkout, root: "root.tgz", mattermost: "mm.tgz", sourceSha: sha("a") }, archives("2026.11.9"))).toThrow("mm.tgz is version 2026.11.9, not the root package version 2026.12.1");
+    expect(() => checkBuiltSource({ checkout, root: "root.tgz", mattermost: "mm.tgz", sourceSha: sha("a") }, archives("2026.12.1", sha("b")))).toThrow(`mm.tgz was built from ${sha("b")}`);
     expect(() => checkBuiltSource({ checkout, root: "root.tgz", mattermost: "mm.tgz", sourceSha: sha("b") }, archives("2026.12.1"))).toThrow("dist/build-info.json was built from");
     expect(() => checkBuiltSource({ checkout, root: "root.tgz", mattermost: "mm.tgz", sourceSha: sha("a") }, () => " M src/file.ts")).toThrow("must be clean");
   });

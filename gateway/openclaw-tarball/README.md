@@ -189,10 +189,9 @@ node gateway/openclaw-tarball/publish.mjs --root="$ROOT_TGZ" --mattermost="$MATT
   --checkout=/path/to/openclaw --release-tag="gateway-$(git -C /path/to/openclaw rev-parse --short=12 HEAD)-$(date -u +%Y%m%d)"
 ```
 
-`publish.mjs` refuses a dirty checkout, a root archive whose `build-info.json`
+`publish.mjs` refuses a dirty checkout, either archive whose `build-info.json`
 commit is not the checkout's `HEAD`, and a Mattermost archive whose package
-version differs from the root's (the Mattermost package carries no
-`build-info.json`). It names each object after the first eight
+version differs from the root's. It names each object after the first eight
 characters of its full SHA-256, creates a missing object with
 `--if-generation-match=0`, reuses an existing object only after reading back
 its complete hash at its exact generation, and refuses a name collision instead
@@ -1986,8 +1985,10 @@ packed companion. OpenClaw's Doctor then owns retiring an obsolete exact-package
 npm install record and certifying any retained upgrade obligation. Discovery
 as `origin=bundled` alone does not transfer that repair ownership.
 
-`pack-mattermost-tarball.sh` runs OpenClaw's plugin packer and verifies compiled
-runtime output. Mattermost stays separate so its exact native channel runtime
+`pack-mattermost-tarball.sh` runs OpenClaw's plugin packer, verifies compiled
+runtime output and stamps the checkout's `dist/build-info.json` into the
+package so `publish.mjs` can prove both archives came from one commit.
+Mattermost stays separate so its exact native channel runtime
 is content-addressed independently from the root package.
 
 Use `pnpm build`, not `pnpm run build:docker`: the full build creates every

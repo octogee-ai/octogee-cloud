@@ -25,8 +25,10 @@ export function checkBuiltSource({ checkout, root, mattermost, sourceSha }, run)
   if (run("git", ["-C", checkout, "status", "--porcelain"]).trim()) throw new Error("The OpenClaw checkout must be clean");
   const built = JSON.parse(readFileSync(join(checkout, "dist/build-info.json"), "utf8")).commit;
   if (built !== sourceSha) throw new Error(`dist/build-info.json was built from ${built}, not HEAD ${sourceSha}`);
-  const info = JSON.parse(run("tar", ["-xOf", root, "package/dist/build-info.json"]));
-  if (info.commit !== sourceSha) throw new Error(`${basename(root)} was built from ${info.commit}, not HEAD ${sourceSha}`);
+  for (const archive of [root, mattermost]) {
+    const info = JSON.parse(run("tar", ["-xOf", archive, "package/dist/build-info.json"]));
+    if (info.commit !== sourceSha) throw new Error(`${basename(archive)} was built from ${info.commit}, not HEAD ${sourceSha}`);
+  }
   const packageVersion = archive => JSON.parse(run("tar", ["-xOf", archive, "package/package.json"])).version;
   const rootVersion = packageVersion(root), mattermostVersion = packageVersion(mattermost);
   if (!rootVersion || mattermostVersion !== rootVersion) throw new Error(`${basename(mattermost)} is version ${mattermostVersion}, not the root package version ${rootVersion}`);
