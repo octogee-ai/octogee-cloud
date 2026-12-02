@@ -1,3 +1,4 @@
+import { finishRebuildAwareRetirement, hasRebuildRetirementCustody, scheduleRebuildSourceRetirement } from "./lib/rebuild-source-retirement.js";
 import { deletionVerificationOwnerDigest } from "./lib/user-ops/deletion-verification.js";
 import { nativeReturnSharedStoreHandoffDenied } from "@octogee/core/fleet-state";
 import type { CompensatingNativeReturnClaimGate } from "./lib/compensating-native-return.js";
@@ -1114,6 +1115,7 @@ type GatewayConvergenceRefinement = {
 
 export async function refineGatewayConvergenceAction(input: GatewayConvergenceRefinement): Promise<GatewayConvergenceAction> {
   const { gateway, runtime, artifact, action, passDeps } = input;
+  if (gateway.desiredStatus === "retired" && hasRebuildRetirementCustody(runtime)) return { kind: "steady" };
   if (!artifact || ![action.kind === "steady", gatewayNeedsLiveVerification(gateway, runtime)].every(Boolean)) return action;
   const candidate = readDurableRebuildCandidateHome(runtime);
   if (candidate?.phase === "preparing") {
@@ -1284,6 +1286,7 @@ async function convergeAvailableGateway(
       : await readGatewayArtifactInStore(store, gateway.gatewayId, gateway.desiredRelease);
   const pendingArtifact = await readPendingGatewayArtifact(store, gateway, artifact);
   const runtime = runtimeById.get(gateway.gatewayId);
+  if (await scheduleRebuildSourceRetirement(store, gateway, runtime ?? null, Date.now())) return;
   const desiredIntent = await prepareDesiredGatewayIntent({
     passDeps,
     gateway,
@@ -3614,7 +3617,7 @@ async function buildHandlers(
       const assignments = await store.gateways.assignments.list(gatewayId);
       return assignments.map((a) => ({ uid: a.uid, slug: a.slug }));
     },
-    deleteGlmGateway: (gatewayId) => store.fleetRegistry.delete(gatewayId),
+    deleteGlmGateway: (gatewayId, claim) => finishRebuildAwareRetirement(store, gatewayId, claim, Date.now()),
     deleteGatewayPersistentVolumeClaim: createGatewayPersistentVolumeClaimDeleter(kubeOps),
     deleteGatewayKubeSecret: async (gatewayId) =>
       kubeOps.deleteSecret({ namespace: NAMESPACE, name: `gateway-auth-token-${gatewayId}` }),

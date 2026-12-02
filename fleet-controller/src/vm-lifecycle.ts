@@ -676,15 +676,17 @@ function assertRebuildCandidateInventory(deps: VmLifecycleDeps, ownerUid: string
 }
 
 async function readOwnedRebuildInventory(deps: VmLifecycleDeps, ownerUid: string): Promise<{
-  candidates: GatewayVmDescription[]; disks: RetainedUserHome[]; tracked: boolean;
+  candidates: GatewayVmDescription[]; disks: RetainedUserHome[]; retiredGateways: string[]; tracked: boolean;
 }> {
   const candidates: GatewayVmDescription[] = [];
   const disks: RetainedUserHome[] = [];
+  const retiredGateways = new Set<string>();
   let tracked = false;
   for (const runtime of await deps.store.fleetRegistry.list({ runtime: "gce-vm" })) {
     const candidate = readDurableRebuildCandidateHome(runtime);
     if (candidate?.uid === ownerUid) {
       tracked = true;
+      if (runtime.retiredAt) retiredGateways.add(runtime.gatewayId);
       if (candidate.home) disks.push(candidate.home);
       const vm = await deps.vm.find(rebuildVmName(deps.environment, ownerUid, runtime.gatewayId));
       if (vm) {
@@ -695,16 +697,22 @@ async function readOwnedRebuildInventory(deps: VmLifecycleDeps, ownerUid: string
     const retired = runtime.vmHome?.durableRebuildRetiredHome as { uid?: unknown } | undefined;
     if (retired?.uid !== ownerUid) continue;
     const retiredHome = readDurableRebuildRetiredHome(runtime);
-    if (retiredHome) disks.push(retiredHome);
+    if (retiredHome) {
+      if (!runtime.retiredAt) throw new Error("Rebuild source retirement has not finished");
+      disks.push(retiredHome);
+      retiredGateways.add(runtime.gatewayId);
+    }
   }
-  return { candidates, disks, tracked };
+  return { candidates, disks, retiredGateways: [...retiredGateways], tracked };
 }
 
 async function deleteOwnedVm(deps: VmLifecycleDeps, ownerUid: string): Promise<boolean> {
     let home = await readRetainedUserHome(deps.store, ownerUid);
     const rebuild = await readOwnedRebuildInventory(deps, ownerUid);
     if (rebuild.tracked || rebuild.disks.length) {
-      return deleteOwnedRebuildVms(deps, ownerUid, rebuild.candidates, rebuild.disks, home);
+      const deleted = await deleteOwnedRebuildVms(deps, ownerUid, rebuild.candidates, rebuild.disks, home);
+      for (const gatewayId of rebuild.retiredGateways) await deps.store.fleetRegistry.delete(gatewayId);
+      return deleted;
     }
     const description = await deps.vm.findByLabels(ownerVmLabels(deps.environment, ownerUid));
     if (!description) {

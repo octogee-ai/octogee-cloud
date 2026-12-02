@@ -1975,6 +1975,34 @@ describe("createVmGatewayRuntime.recoverUnreachable", () => {
 });
 
 describe("createVmGatewayRuntime.deleteVm", () => {
+  it("erases both the promoted Builder and its retired source without losing disk custody", async () => {
+    const oldHome = { projectId: "octogee-test", zone: stopped.zone, name: "builder-old-home", id: "907", sizeGb: 30,
+      diskType: "pd-ssd" as const, source: `projects/octogee-test/zones/${stopped.zone}/disks/builder-old-home` };
+    const promotedHome = { ...oldHome, name: "promoted-home", id: "908",
+      source: `projects/octogee-test/zones/${stopped.zone}/disks/promoted-home` };
+    const oldVm = { ...stopped, gatewayId: "b-old", instanceId: "907" };
+    const promotedVm = { ...stopped, name: "promoted", gatewayId: "b-x", instanceId: "908",
+      labels: { ...OWNER_LABELS, purpose: "octogee-rebuild-candidate" } };
+    const h = harness({
+      "users/UidA": { provisioning: { homeDisk: promotedHome } },
+      "glmGateways/b-old": { ...initialRuntimeDoc("b-old"), runtime: "gce-vm", lifecycle: "failed", retiredAt: 3,
+        vmHome: { durableRebuildRetiredHome: { uid: "UidA", operationId: "switch-one", instanceId: "907", home: oldHome } } },
+      "glmGateways/b-x": { ...initialRuntimeDoc("b-x"), runtime: "gce-vm", lifecycle: "failed", retiredAt: 4,
+        vmHome: { durableRebuildCandidate: { uid: "UidA", sourceGatewayId: "b-old", sourceAssignmentEpoch: 1, phase: "promoted",
+          instanceId: "908", home: promotedHome, targetRelease: { release: 1, openclawSourceSha: "a".repeat(40), payloadHash: "b".repeat(64) } } } },
+    }, {
+      findByLabels: vi.fn(async () => oldVm),
+      find: vi.fn(async name => ({ ...promotedVm, name })),
+      retainHome: vi.fn(async name => name === oldVm.name ? oldHome : promotedHome),
+    });
+    await expect(h.runtime.deleteVm("UidA")).resolves.toBe(true);
+    expect(h.vm.delete).toHaveBeenCalledTimes(2);
+    expect(h.vm.deleteRetainedHome).toHaveBeenCalledWith(oldHome, "UidA");
+    expect(h.vm.deleteRetainedHome).toHaveBeenCalledWith(promotedHome, "UidA");
+    expect(await h.store.fleetRegistry.get("b-old")).toBeNull();
+    expect(await h.store.fleetRegistry.get("b-x")).toBeNull();
+  });
+
   it("deletes the owner's VM wherever it is and reports absence", async () => {
     const h = harness({}, { findByLabels: vi.fn(async () => ({ ...stopped, name: "octogee-computer-test-uida-2", zone: "us-central1-a" })) });
     expect(await h.runtime.deleteVm("UidA")).toBe(true);
