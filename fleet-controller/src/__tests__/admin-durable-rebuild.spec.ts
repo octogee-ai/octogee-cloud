@@ -125,7 +125,7 @@ describe("durable rebuild operator admission", () => {
     const reconcileSurgeHandoff = vi.fn();
     const health = {
       status: "ready" as const, version: "aaaaaaa-oc2026.12.1", fleetSignatureCapability: "gateway-scoped" as const,
-      handoffReleased: false, prelaunchState: "serving" as const, mountedCustomers: [slug],
+      handoffReleased: false, publicReady: undefined as true | undefined, prelaunchState: "serving" as const, mountedCustomers: [slug],
       signedFleetState: { status: "ready", version: "aaaaaaa-oc2026.12.1", users: [slug] },
     };
     await store.fleetRegistry.patch(to, { vmHome: { durableRebuildCandidate: { ...candidate, phase: "promoted" } } });
@@ -136,6 +136,8 @@ describe("durable rebuild operator admission", () => {
       runtime: { docKind: "runtime", ...promoted }, helmObserved: null, action: { kind: "steady" } });
     await expect(refine()).resolves.toEqual({ kind: "steady" });
     health.handoffReleased = true;
+    await expect(refine()).resolves.toEqual({ kind: "steady" });
+    health.publicReady = true;
     await expect(refine()).resolves.toMatchObject({ kind: "mark-live", vmReady: { state: health.signedFleetState } });
     expect(reconcileSurgeHandoff).not.toHaveBeenCalled();
   });

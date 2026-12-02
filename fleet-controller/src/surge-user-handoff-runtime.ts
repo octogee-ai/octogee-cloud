@@ -521,6 +521,7 @@ function parseSurgePodHealth(input: {
     version: input.state.version,
     fleetSignatureCapability: input.fleetSignatureCapability,
     handoffReleased: input.ready.handoffReleased,
+    ...(input.ready.ready === true ? { publicReady: true as const } : {}),
     prelaunchState,
     ...(terminalTarget ? { terminalTarget } : {}),
     mountedCustomers: [...new Set(input.state.users)],

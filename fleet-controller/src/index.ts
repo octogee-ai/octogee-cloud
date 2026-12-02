@@ -1092,7 +1092,7 @@ async function restoredRebuildReadyVm(
   const imageTag = expectedReadyImageTag(gateway, runtime, artifact);
   if (!endpoint || !imageTag) return undefined;
   const health = await readHealth({ ...endpoint, ready: false }, gateway.gatewayId);
-  if (!health?.signedFleetState || health.status !== "ready" || !health.handoffReleased || health.prelaunchState !== "serving" ||
+  if (!health?.signedFleetState || health.status !== "ready" || !health.handoffReleased || !health.publicReady || health.prelaunchState !== "serving" ||
       health.signedFleetState.users.length !== 1 || health.signedFleetState.users[0] !== gateway.builderSlug) return undefined;
   const witness = { endpoint, state: health.signedFleetState };
   if (!matchesReadyVm(gateway.gatewayId, runtime, witness, imageTag)) return undefined;

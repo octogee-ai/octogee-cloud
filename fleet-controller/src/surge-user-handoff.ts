@@ -51,6 +51,7 @@ export interface SurgePodHealth {
   version: string;
   fleetSignatureCapability: SurgeFleetSignatureCapability;
   handoffReleased: boolean;
+  publicReady?: true;
   prelaunchState: SurgePrelaunchState;
   mountedCustomers: readonly string[];
   migratingIn?: readonly string[];
