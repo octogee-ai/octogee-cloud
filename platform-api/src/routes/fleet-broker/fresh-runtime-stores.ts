@@ -171,6 +171,37 @@ function pinnedRuntimeIsCurrent(root: GatewayRoot, runtime: FleetRegistryRecord,
     runtime.release === pinned.release && runtime.openclawHealthyBuild === pinned.openclawSourceSha;
 }
 
+export async function freshRebuildBlobReader(
+  store: PlatformStateStore, bound: GatewayBinding, slug: string,
+): Promise<string | null> {
+  return store.transaction({ label: "fleet-broker.fresh-rebuild-blob-read", readOnly: true }, async tx => {
+    const [root, runtime] = await Promise.all([tx.gateways.roots.get(bound.gatewayId), tx.fleetRegistry.get(bound.gatewayId)]);
+    if (!root?.ownerUid || root.gatewayClass !== "isolated" || !runtime || !bound.podUid) return null;
+    const uid = root.ownerUid;
+    if (!currentTargetProfile(root, uid, slug, bound) || !targetWriterIsCurrent(root, runtime, bound, Date.now())) return null;
+    const restore = await readFreshBlobRestore(tx, bound, uid, slug);
+    if (!restore) return null;
+    const { operation, user, assignment, scope } = restore;
+    if (!admittedFreshStoreMode(operation, user?.gateway?.gatewayId, assignment?.state, bound, root) ||
+        !pinnedRuntimeIsCurrent(root, runtime, record(record(operation.restoreAttempt).targetRelease))) return null;
+    return await freshStoreSourceExcluded(tx, scope, bound, operation) ? uid : null;
+  });
+}
+
+async function readFreshBlobRestore(tx: PlatformStateTransaction, bound: GatewayBinding, uid: string, slug: string) {
+  const user = await tx.users.records.get(uid);
+  const fence = record(user?.fences.restoreFence);
+  const scope = readFreshStoreScope({ uid, slug, freshRuntimeStoreRestore: {
+    migrationId: `mig-${fence.operationId}`, attemptId: fence.attemptId, assignmentEpoch: fence.assignmentEpoch,
+  } });
+  if (!scope) return null;
+  const [operation, assignment] = await Promise.all([
+    tx.journal.operations.get(scope.migrationId.slice(4)), tx.gateways.assignments.get(bound.gatewayId, uid),
+  ]);
+  if (!operation || !validFreshStorePlacement({ operation, user, assignment }, scope, bound)) return null;
+  return { operation, user, assignment, scope };
+}
+
 interface FreshStoreTransaction {
   tx: PlatformStateTransaction;
   scope: FreshStoreScope;

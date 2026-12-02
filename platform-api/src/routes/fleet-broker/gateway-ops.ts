@@ -243,7 +243,7 @@ export function installGatewayOpsRoutes(
       const accepted = await recordRevisionSystemConfigStatus(store, {
         gatewayId: bound.gatewayId,
         revisionId,
-        ...(bound.podName && bound.podUid && bound.ownerUid ? {
+        ...(bound.podName && bound.podUid ? {
           writer: { uid: bound.ownerUid, podUid: bound.podUid, podName: bound.podName },
         } : {}),
         status,
