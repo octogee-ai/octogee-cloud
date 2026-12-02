@@ -570,6 +570,28 @@ export function createTokenRefresher(deps: VmAgentDeps): TokenRefresher {
   };
 }
 
+async function refreshTokensIfDue(
+  deps: VmAgentDeps,
+  bundle: GatewayVmRuntimeBundle,
+  state: VmAgentState,
+  now: number,
+  tokenRefresher?: TokenRefresher,
+): Promise<VmAgentState> {
+  const recordedWrittenAt = tokenRefresher?.lastWrittenAt() ?? null;
+  const effectiveWrittenAt =
+    state.tokensWrittenAt !== null && recordedWrittenAt !== null
+      ? Math.max(state.tokensWrittenAt, recordedWrittenAt)
+      : (recordedWrittenAt ?? state.tokensWrittenAt);
+  const next = effectiveWrittenAt === state.tokensWrittenAt ? state : { ...state, tokensWrittenAt: effectiveWrittenAt };
+  if (next.tokensWrittenAt !== null && now - next.tokensWrittenAt < TOKEN_REFRESH_MS) return next;
+  if (tokenRefresher) {
+    const writtenAt = await tokenRefresher.refresh(bundle);
+    return { ...next, tokensWrittenAt: writtenAt ?? now };
+  }
+  await writeTokens(deps, bundle);
+  return { ...next, tokensWrittenAt: now };
+}
+
 export async function convergeOnce(
   deps: VmAgentDeps,
   state: VmAgentState,
@@ -597,17 +619,7 @@ export async function convergeOnce(
     deps.log(`[vm-agent] bundle ${bundle.version} carries no namespace; VM logs stay unlabelled until the platform is upgraded`);
   }
   const identity = await deps.metadata.instanceIdentity();
-  const now = deps.now();
-  const recordedWrittenAt = tokenRefresher?.lastWrittenAt() ?? state.tokensWrittenAt;
-  const effectiveWrittenAt =
-    state.tokensWrittenAt !== null && recordedWrittenAt !== null
-      ? Math.max(state.tokensWrittenAt, recordedWrittenAt)
-      : (recordedWrittenAt ?? state.tokensWrittenAt);
-  let next = effectiveWrittenAt === state.tokensWrittenAt ? state : { ...state, tokensWrittenAt: effectiveWrittenAt };
-  if (next.tokensWrittenAt === null || now - next.tokensWrittenAt >= TOKEN_REFRESH_MS) {
-    const writtenAt = tokenRefresher ? await tokenRefresher.refresh(bundle) : (await writeTokens(deps, bundle), now);
-    next = { ...next, tokensWrittenAt: writtenAt ?? now };
-  }
+  let next = await refreshTokensIfDue(deps, bundle, state, deps.now(), tokenRefresher);
   await ensureVolumes(deps, bundle, identity.instanceId);
   const running = await Promise.all(bundle.containers.map((c) => inspectContainer(deps.engine, `octogee-${c.name}`)));
   if (await keepAcknowledgedCheckpointHeld(deps, bundle, running, signal)) return next;

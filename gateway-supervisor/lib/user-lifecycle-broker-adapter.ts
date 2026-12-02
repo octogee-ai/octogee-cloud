@@ -448,6 +448,25 @@ async function releaseAgentsAndInvalidateCache(
 const DETACH_DRAIN_RETRY_ATTEMPTS = 4;
 const DETACH_DRAIN_RETRY_DELAY_MS = 1_000;
 
+async function detachBatchWithDrainRetry(
+  ctx: BrokerCtx,
+  slug: string,
+  batch: readonly string[],
+  assertCurrent: () => void | Promise<void>,
+): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await ctx.rpc.agentsDetachMany({ agentIds: batch });
+      return;
+    } catch (err) {
+      if (!isAgentDeletionDrainingRpcError(err) || attempt >= DETACH_DRAIN_RETRY_ATTEMPTS) throw err;
+      ctx.log(`[release:${slug}] agents.detachMany still draining (attempt ${attempt}/${DETACH_DRAIN_RETRY_ATTEMPTS}); retrying in ${DETACH_DRAIN_RETRY_DELAY_MS}ms`);
+      await delay(DETACH_DRAIN_RETRY_DELAY_MS);
+      await assertCurrent();
+    }
+  }
+}
+
 async function detachAgentsInBatches(ctx: BrokerCtx, slug: string, agentIds: readonly string[], assertCurrent: () => void | Promise<void>): Promise<void> {
   try {
     const batchSize = 5;
@@ -456,17 +475,7 @@ async function detachAgentsInBatches(ctx: BrokerCtx, slug: string, agentIds: rea
       const batch = agentIds.slice(index, index + batchSize);
       const start = Date.now();
       ctx.log(`[release:${slug}] agents.detachMany started agentCount=${batch.length}`);
-      for (let attempt = 1; ; attempt++) {
-        try {
-          await ctx.rpc.agentsDetachMany({ agentIds: batch });
-          break;
-        } catch (err) {
-          if (!isAgentDeletionDrainingRpcError(err) || attempt >= DETACH_DRAIN_RETRY_ATTEMPTS) throw err;
-          ctx.log(`[release:${slug}] agents.detachMany still draining (attempt ${attempt}/${DETACH_DRAIN_RETRY_ATTEMPTS}); retrying in ${DETACH_DRAIN_RETRY_DELAY_MS}ms`);
-          await delay(DETACH_DRAIN_RETRY_DELAY_MS);
-          await assertCurrent();
-        }
-      }
+      await detachBatchWithDrainRetry(ctx, slug, batch, assertCurrent);
       ctx.log(`[release:${slug}] agents.detachMany completed agentCount=${batch.length} elapsedMs=${Date.now() - start}`);
     }
   } finally {

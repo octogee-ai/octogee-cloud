@@ -2569,6 +2569,12 @@ export function createIsolatedSurgeGateWiring(input: IsolatedSurgeGateWiringOpti
 }
 
 
+function createProjectedTokenFreshnessProbe(): () => Promise<boolean> {
+  const tokenPath = process.env.OCTOGEE_API_SA_TOKEN_PATH?.trim();
+  if (!tokenPath) return () => Promise.resolve(true);
+  return () => isProjectedTokenFresh(tokenPath);
+}
+
 function bindSharedTargetImportPermit(adapter: { isIsolatedGateway?: () => boolean }, gatewayId: string) {
   return adapter.isIsolatedGateway?.() === true ? undefined : (slug: string) => readMigrationTargetImportPermit(gatewayId, slug);
 }
@@ -2617,13 +2623,12 @@ export async function startFleetController(
     openclawDir,
     gatewayId: opts.gatewayId,
   });
-  const projectedTokenPath = process.env.OCTOGEE_API_SA_TOKEN_PATH?.trim() || undefined;
   const readiness: FleetReadinessInput = {
     runtime,
     probeHealthz,
     brokerProfilesSettled: () => brokerProfilesSettled,
     dashboardBridgeReady: () => probeDashboardBridge().ready,
-    projectedTokenFresh: () => (projectedTokenPath ? isProjectedTokenFresh(projectedTokenPath) : Promise.resolve(true)),
+    projectedTokenFresh: createProjectedTokenFreshnessProbe(),
   };
   const waitForOpenClawUp = async (timeoutMs?: number): Promise<void> => {
     await waitForOpenClawHealthz({ probeHealthz, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
