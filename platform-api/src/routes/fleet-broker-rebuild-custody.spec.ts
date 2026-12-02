@@ -1,4 +1,5 @@
 import express from "express";
+import rateLimit from "express-rate-limit";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
@@ -73,7 +74,10 @@ function fixture({ checkpoint = false, stalePod = false, genericPreparation = fa
   };
   const store = createDocumentFixtureStore(docs);
   const createBlobSignedUrl = vi.fn(async () => ({ url: "http://local.invalid/blob", method: "GET" as const, gcsPath: "fixture", expiresAt: new Date(now).toISOString() }));
-  const app = express().use(express.json());
+  const app = express();
+  app.disable("x-powered-by");
+  app.use(rateLimit({ windowMs: 60_000, limit: 100 }));
+  app.use(express.json());
   app.use((req, _res, next) => {
     req.boundTenant = checkpoint
       ? { kind: "gateway", saName: "gateway", gatewayId: source, podName: sharedPod, podUid: stalePod ? "stale" : "active-shared" }
