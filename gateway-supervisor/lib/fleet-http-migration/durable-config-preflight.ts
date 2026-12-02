@@ -1,4 +1,4 @@
-import type { RequestHandler } from "express";
+import type { Request, Response } from "express";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { log as provisionerLog, OPENCLAW_CONFIG, OPENCLAW_DIR, CUSTOMERS_DIR, AGENTS_DIR } from "@octogee/core/config";
@@ -171,8 +171,8 @@ function validPreflightRequest(body: DurableConfigPreflightRequest, gatewayId: s
     typeof targetOpenClawSourceSha === "string" && /^[a-f0-9]{40}$/.test(targetOpenClawSourceSha);
 }
 
-export function createDurableConfigPreflightHandler(deps: MigrationHandlerDeps, processGate?: ProcessStatus): RequestHandler {
-  return (req, res) => withLogContext({}, async () => {
+export function createDurableConfigPreflightHandler(deps: MigrationHandlerDeps, processGate?: ProcessStatus) {
+  return (req: Request, res: Response) => withLogContext({}, async () => {
     const log = deps.log ?? provisionerLog;
     const body = parseAndVerifyJsonBody<DurableConfigPreflightRequest>(req, res, deps, log,
       (migrationId, gatewayId) => gatewayScopedJobId(`durable-rebuild-preflight/${migrationId}`, gatewayId));

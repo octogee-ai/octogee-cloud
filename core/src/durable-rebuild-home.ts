@@ -27,7 +27,7 @@ export function readDurableRebuildHomeDisk(value: unknown): RetainedUserHome | n
   if (!disk) throw new Error("durable rebuild home disk custody is malformed");
   const names = [disk.projectId, disk.zone, disk.name];
   if (!names.every(name => typeof name === "string" && /^[a-z][a-z0-9-]{0,62}$/.test(name)) ||
-      !/^\d+$/.test(disk.id ?? "") || disk.source !== `projects/${disk.projectId}/zones/${disk.zone}/disks/${disk.name}` ||
+      typeof disk.id !== "string" || !/^\d+$/.test(disk.id) || disk.source !== `projects/${disk.projectId}/zones/${disk.zone}/disks/${disk.name}` ||
       !Number.isSafeInteger(disk.sizeGb) || (disk.sizeGb ?? 0) < 10 || !["pd-balanced", "pd-ssd"].includes(disk.diskType ?? "")) {
     throw new Error("durable rebuild home disk custody is malformed");
   }
@@ -150,6 +150,15 @@ export async function promoteDurableRebuildHomeInTransaction(tx: PlatformStateTr
 }
 
 export function readDurableRebuildRetiredHome(runtime: Pick<FleetRegistryRecord, "vmHome"> | null | undefined): RetainedUserHome | null {
-  const retained = record(runtime?.vmHome?.durableRebuildRetiredHome);
-  return readDurableRebuildHomeDisk(retained?.home);
+  const vmHome = runtime?.vmHome;
+  if (!vmHome || !Object.hasOwn(vmHome, "durableRebuildRetiredHome")) return null;
+  const retained = record(vmHome.durableRebuildRetiredHome);
+  if (!retained || typeof retained.uid !== "string" || !retained.uid.trim() ||
+      typeof retained.operationId !== "string" || !retained.operationId.trim() ||
+      typeof retained.instanceId !== "string" || !/^\d+$/.test(retained.instanceId)) {
+    throw new Error("durable rebuild retired home custody identity is malformed");
+  }
+  const home = readDurableRebuildHomeDisk(retained.home);
+  if (!home) throw new Error("durable rebuild retired home custody has no disk");
+  return home;
 }

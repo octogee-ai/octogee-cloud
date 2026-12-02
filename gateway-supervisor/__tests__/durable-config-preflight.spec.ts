@@ -41,7 +41,7 @@ function invoke(target: "builder-b" | "builder-c", scoped: boolean, options?: {
   options?.targetHeld ? {
     status: async () => ({ role: "normal", phase: "held", mode: "held", podUid: process.env.POD_UID } as never),
   } : undefined);
-  return { result, readHeldSourceSnapshot, done: handler(req, res, () => {}) };
+  return { result, readHeldSourceSnapshot, done: handler(req, res) };
 }
 
 describe("durable config native preflight", () => {

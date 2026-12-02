@@ -12,7 +12,11 @@ const home = {
   source: "projects/test/zones/us-central1-a/disks/old-builder-home", sizeGb: 20, diskType: "pd-balanced",
 };
 
-function fixture({ status = "succeeded", ingress = true, sourceStatus = "paused", instanceId = "42", shared = false } = {}) {
+const retiredMarker = { uid, operationId: rebuild, instanceId: "42", home };
+
+function fixture({ status = "succeeded", ingress = true, sourceStatus = "paused", instanceId = "42", shared = false,
+  vmHome = { durableRebuildRetiredHome: retiredMarker } as Record<string, unknown>,
+} = {}) {
   function root(gatewayId: string, desiredStatus: string) {
     return {
       gatewayId, createdAt: 1, createdBy: "test", updatedAt: 1, updatedBy: "test",
@@ -28,7 +32,7 @@ function fixture({ status = "succeeded", ingress = true, sourceStatus = "paused"
     [`gateways/${target}/assignments/${uid}`]: { uid, slug: "alice", gatewayId: target, state: "serving", epoch: 2, source: "migrate-user" },
     [`glmGateways/${source}`]: {
       docKind: "runtime", gatewayId: source, lifecycle: "serving", release: 1, runtime: "gce-vm",
-      vm: { instanceId, status: "TERMINATED" }, vmHome: { durableRebuildRetiredHome: { uid, operationId: rebuild, instanceId: "42", home } },
+      vm: { instanceId, status: "TERMINATED" }, vmHome,
     },
     [`glmOperations/${rebuild}`]: {
       id: rebuild, status, kind: "migrate-user",
@@ -84,4 +88,28 @@ it("refuses retirement after the source VM identity changes", async () => {
   const store = fixture({ instanceId: "43" });
   await expect(schedule(store)).rejects.toThrow("source VM changed");
   expect(await store.journal.operations.get(`rebuild-retire-${rebuild}`)).toBeNull();
+});
+
+it.each([
+  null,
+  [],
+  {},
+  { uid, operationId: rebuild, instanceId: "42" },
+  { ...retiredMarker, home: null },
+  { ...retiredMarker, home: { ...home, id: 90 } },
+  { ...retiredMarker, home: { ...home, source: "projects/other/zones/us-central1-a/disks/old-builder-home" } },
+  { ...retiredMarker, uid: "" },
+  { ...retiredMarker, operationId: "" },
+  { ...retiredMarker, instanceId: 42 },
+].map(marker => [marker]))("preserves the runtime receipt if retired home custody is malformed (%j)", async marker => {
+  const store = fixture({ sourceStatus: "retired", vmHome: { durableRebuildRetiredHome: marker } });
+  const claim = { operationId: `rebuild-retire-${rebuild}`, version: 1 };
+  await expect(finishRebuildAwareRetirement(store, source, claim, 4)).rejects.toThrow(/custody/);
+  expect(await store.fleetRegistry.get(source)).toMatchObject({ vmHome: { durableRebuildRetiredHome: marker } });
+});
+
+it("finishes an ordinary retirement when there is no rebuild home marker", async () => {
+  const store = fixture({ sourceStatus: "retired", vmHome: {} });
+  await finishRebuildAwareRetirement(store, source, { operationId: "ordinary-retirement", version: 1 }, 4);
+  expect(await store.fleetRegistry.get(source)).toBeNull();
 });
