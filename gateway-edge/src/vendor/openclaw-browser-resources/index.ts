@@ -942,7 +942,7 @@ var ze = {
   menuLabel: "Agent menu",
   agents: "Agents",
   showAll: "Show all",
-  createAgent: "Create new agent",
+  createAgent: "New agent",
   newAgent: "New agent",
   creatingAgent: "Creating new agent",
   namedSettings: "{name} settings",

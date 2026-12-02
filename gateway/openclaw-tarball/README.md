@@ -360,6 +360,105 @@ Record what the path held, then replace the pod. Remove each diagnostic once
 the selected base names the path, or logs the stack and cause of a reload
 failure, natively.
 
+### December 1 main refresh
+
+The frozen OpenClaw main commit is
+`9a9a6be302d7c45155de00c5ea77edbb22e0a51d`, 639 commits past the previous
+selection. The [exact-tip push CI run](https://github.com/openclaw/openclaw/actions/runs/46770015708)
+was cancelled before any jobs were recorded. The [exact-tip scheduled full CI run](https://github.com/openclaw/openclaw/actions/runs/46770107645)
+completed with `failure` across 160 jobs: 138 passed, 10 skipped, 11 failed
+(`macos-swift (mlx)`, `macos-swift (packages)`, `checks-ui-e2e (8/10)`,
+`ios-build (tests)`, `check-dependencies`, `checks-node-compact-large-30`,
+`checks-node-compact-large-5`, `checks-node-compact-large-32`,
+`checks-node-compact-small-6`, `checks-node-compact-large-4`, and
+`openclaw/ci-gate`), and 1 cancelled (`macos-swift (tests)`). The
+[latest successful scheduled full run](https://github.com/openclaw/openclaw/actions/runs/43129347832)
+remains the November 12 UTC run on `cda0b61ac4d23fb0a5fa5530e37f9e74ce3face5`
+(151 passed, 11 skipped). Octogee qualified the frozen commit independently.
+
+The signed overlay is `eff454dd54106200ae12d9f8962cd5b730c94da1` on
+`ceckert/openclaw:gateway-refresh-20261201`. Comparing with
+`b5d0afccf14..6229a974f0f` via `git range-diff` preserves every retained
+boundary, including the Mattermost display-name session title change, both
+[retained diagnostics](#retained-failure-diagnostics), Doctor planning,
+retired-store custody and reader revival, retained cron verification, and
+roster publication, while shrinking the overlay by dropping the prior
+declaration-budget override:
+
+- Native [declaration shrinking](https://github.com/openclaw/openclaw/pull/209436)
+  (`2dd031641f5`) shrinks public plugin SDK declarations and wraps
+  `MESSAGE_ONLY_ERRORS` with `messageOnlyErrors`. The overlay adopts that
+  helper for `AgentDeletionPendingError` and drops its
+  `scripts/lib/plugin-sdk-declaration-budget.mts` ratchet override; the full
+  package build emitted 5,288,065 of 5,385,536 bytes (under the native
+  5,320,000-byte ratchet) across all 166 public subpaths.
+- Native [session prompt owner routing](https://github.com/openclaw/openclaw/pull/208879)
+  (`977c6f82133`), [direct-abort cancellation causes](https://github.com/openclaw/openclaw/pull/209944)
+  (`7182d5b264a`), [independent Talk config reload projection](https://github.com/openclaw/openclaw/pull/209994)
+  (`20c363dbd03`), [read-all guest invitation ceilings](https://github.com/openclaw/openclaw/pull/210195)
+  (`074c90554bc`), and [deferred cron-owned restart handling](https://github.com/openclaw/openclaw/pull/209477)
+  (`a329df461c5`) are adopted alongside the retained Octogee requester,
+  channel-member `none`-policy access, timeout diagnostics, and dependency-free
+  `AgentDeletionPendingError` boundaries. Queued turns still retain
+  `NativeChannelId: queued.originatingChatId` for Mattermost follow-ups.
+- `isChannelSessionMember` is extracted to
+  `src/gateway/session-sharing-channel-member.ts` and re-exported from
+  `src/gateway/session-sharing-policy.ts` to keep `session-sharing-policy.ts`
+  within the native 700-line cap without changing exports or behavior.
+- Gateway validators (`packages/gateway-protocol/src/compiled/protocol.generated/predicates.js`),
+  config baselines (`docs/.generated/config-baseline.{counts.json,sha256}`),
+  and the worker access inventory (`docs/reference/database-schemas/worker-access-inventory.md`)
+  are regenerated from `9a9a6be302d`.
+- All seven tracked upstream contributions (#167431, #178755, #186891,
+  #186893, #189418, #193636, and #196215) remain open and unmerged.
+
+Focused checks passed 709 tests across 25 files (including both retained
+diagnostics, command sender propagation, queued follow-up execution and
+steering receipts, session sharing and channel membership, strict stop and
+reload settlement, retired-agent custody and reader revival, cron migration
+and restore authority, Mattermost actions and run control, and Dashboard
+participant labels). `pnpm tsgo:prod`, `pnpm tsgo:scripts`,
+`pnpm config:channels:check`, `pnpm gateway:validators:check`,
+`pnpm config:docs:check`, and `pnpm check --stage policy` passed. Full
+`pnpm check` passed all 26 preflight guards and all 3 typecheck lanes
+(`prod`, `scripts`, `test root`), then stopped at full-tree lint on inherited
+`max-lines` errors in unmodified upstream files
+(`src/agents/code-mode-execution.ts`,
+`extensions/copilot/src/attempt-execution.ts`,
+`extensions/crabbox/src/crabbox-worker-node-enrollment.test.ts`,
+`extensions/crabbox/src/crabbox-worker-provider.ts`, and
+`extensions/workboard/browser/pages/workboard/workboard-page-sessions.test.ts`).
+
+`pnpm build package` completed with Node 24.22.2 and pinned pnpm 12.15.0 using
+`--frozen-lockfile`, matching `dist/build-info.json.commit` and a clean source
+tree. Root and Mattermost archives were packed sequentially from that build
+(`OPENCLAW_SKIP_BUILD=1`), passing `scripts/check-openclaw-package-tarball.mjs`,
+SDK and broker runtime contracts, and all 25 patched npm distribution controls
+on staged `vendor/npm.tgz` and bundled `node_modules/npm`. The Browser
+projection was regenerated from the same source.
+
+The [Linux AMD64 isolated-pair and full-plugin-installer qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/85626d30-e616-4a8f-bb1e-67ddcff616a2)
+verified installed `build-info.json`, staged/global/nested npm controls,
+CUA driver-artifacts lint, native registry refresh, bundled trust, Parallel
+and Codex source matching, and the three native Codex hook imports.
+
+The [PostgreSQL 16 + pgvector 0.8.7 qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/e8e79fcc-f2ab-468a-9722-af8483e9f49e)
+qualified all 11 routines, 15 triggers, and 321 expressions with unchanged
+definitions and passed the installed state pin-roll from `e9c9cd30`
+(`openclaw-fork-ff0f8c62.tgz#1794261747834210`) under the restricted Gateway
+role.
+
+Publication used generation-zero creation for the new root archive and verified
+complete SHA-256 readback for both objects (reusing the byte-identical
+Mattermost archive at its existing generation). The
+[GitHub prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-eff454dd5410-20261201)
+carries the same object names and hashes.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-74b5a6ad.tgz` | `1796173476196943` | `74b5a6ad19a59afaf6be53bc3fdb1d14ee5dde9fadf90e5c20edcdef8e59fdaf` |
+| `openclaw-mattermost-4a5ff4bb.tgz` | `1796053397100740` | `4a5ff4bbbb773dabdfdb3adf378f67804e15251206ef9f3014f9e1f1bc5dfceb` |
+
 ### November 30 main refresh
 
 The frozen OpenClaw main commit is
