@@ -1691,10 +1691,6 @@ export function prepareHeldBrokerNativeMountProjection(snapshot: UserSnapshot, b
   return prepareBrokerNativeMountProjection(snapshot, brokerSnapshot);
 }
 
-export function previewBrokerNativeProjectionFromSnapshot(snapshot: FleetBrokerUserSnapshot) {
-  return prepareBrokerNativeMountProjection(toUserSnapshot(snapshot), snapshot);
-}
-
 export function prepareHeldBrokerNativeProjectionFromSnapshot(snapshot: FleetBrokerUserSnapshot) {
   return prepareHeldBrokerNativeMountProjection(toUserSnapshot(snapshot), snapshot);
 }
@@ -1709,8 +1705,8 @@ async function restoreBrokerUserConfigPreferences(
   const commit = opts.expectedSystemConfigCommit;
   if (!commit) return;
   const configPath = OPENCLAW_CONFIG;
-  const accepted = readDurableConfigForProjection(slug, commit, OPENCLAW_DIR);
-  const desired = isolatedGateway ? accepted : portableAgentPreferenceConfig(accepted, agentIds);
+  const accepted = readDurableConfigForProjection(slug, commit, OPENCLAW_DIR, { retainCheckout: isolatedGateway });
+  const desired = portableAgentPreferenceConfig(accepted, agentIds, isolatedGateway);
   const contents = await fsp.readFile(configPath, "utf8");
   const baseline = asRecord(JSON.parse(contents));
   if (!baseline) throw new Error("Target runtime config baseline is invalid");

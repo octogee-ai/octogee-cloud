@@ -1,6 +1,5 @@
-
-
 import { randomBytes } from "node:crypto";
+import type { IsolatedConfigPreflightScope } from "@octogee/shared/types/fleet-broker";
 import { heldNativeSourceReconcileJobId, gatewayScopedJobId, signFleetRequest, sourceActivationReadinessJobId } from "./fleet-signature.js";
 import {
   SIGNATURE_HEADER,
@@ -309,6 +308,7 @@ export async function requestDurableRebuildPreflight(input: {
   slug: string;
   expectedSystemConfigCommit: string;
   targetOpenClawSourceSha: string;
+  isolatedCandidate?: IsolatedConfigPreflightScope;
   disklessShared?: { fromGatewayId: string; claimStartedAt: number; targetRelease: { release: number; openclawSourceSha: string; payloadHash: string } };
   fetch?: typeof globalThis.fetch;
 }): Promise<DurableRebuildPreflightReply> {
@@ -324,7 +324,8 @@ export async function requestDurableRebuildPreflight(input: {
     jobId: gatewayScopedJobId(`durable-rebuild-preflight/${migrationId}`, gatewayId),
     timeoutMs: MIGRATION_VERIFY_TIMEOUT_MS, signal: AbortSignal.timeout(MIGRATION_VERIFY_TIMEOUT_MS),
     body: { migrationId, uid, slug, gatewayId, expectedSystemConfigCommit, targetOpenClawSourceSha,
-      ...(input.disklessShared ? { disklessShared: input.disklessShared } : {}) },
+      ...(input.disklessShared ? { disklessShared: input.disklessShared } : {}),
+      ...(input.isolatedCandidate ? { isolatedCandidate: input.isolatedCandidate } : {}) },
   });
   if (!response.ok) {
     await response.body?.cancel();

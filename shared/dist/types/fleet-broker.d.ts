@@ -311,3 +311,13 @@ export interface FleetBrokerUserSnapshot {
         agentModels?: AgentModelSelections;
     };
 }
+export interface IsolatedConfigPreflightScope {
+    fromGatewayId: string;
+    sourceAssignmentEpoch: number;
+    targetInstanceId: string;
+    targetRelease: {
+        release: number;
+        openclawSourceSha: string;
+        payloadHash: string;
+    };
+}

@@ -1,6 +1,7 @@
 import type { NativeScheduleCheckpoint } from "@octogee/shared/types/fleet-controller";
 import { watchFleetAssignments } from "./fleet-assignment-watch.js";
 import type {
+  IsolatedConfigPreflightScope,
   FleetBrokerAgentAnchor,
   FleetBrokerAuxiliaryAnchor,
   FleetBrokerAgentAnchorMigration,
@@ -138,6 +139,9 @@ export interface FleetBrokerClient {
   uidForSlug(slug: string): Promise<string | null>;
   githubTokenForSync(uid: string): Promise<string | null>;
   userSnapshot(uid: string): Promise<FleetBrokerUserSnapshot | null>;
+  isolatedConfigPreflight(input: IsolatedConfigPreflightScope & {
+    uid: string; slug: string; expectedSystemConfigCommit: string;
+  }): ReturnType<FleetBrokerClient["disklessConfigPreflight"]>;
   disklessConfigPreflight(input: {
     uid: string; slug: string; migrationId: string; fromGatewayId: string; claimStartedAt: number;
     targetRelease: { release: number; openclawSourceSha: string; payloadHash: string }; expectedSystemConfigCommit: string;
@@ -549,6 +553,9 @@ export function createFleetBrokerClient(
         }
         throw err;
       }
+    },
+    async isolatedConfigPreflight(input) {
+      return postJson("/internal/fleet/user-snapshot", { gatewayId, isolatedConfigPreflight: input }, await gatewayCredentialHeaders());
     },
     async disklessConfigPreflight(input) {
       return postJson("/internal/fleet/user-snapshot", { gatewayId, disklessConfigPreflight: input }, await gatewayCredentialHeaders());

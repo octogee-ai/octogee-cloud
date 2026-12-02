@@ -116,7 +116,8 @@ export async function requestDurableRebuildPreflight(input) {
         jobId: gatewayScopedJobId(`durable-rebuild-preflight/${migrationId}`, gatewayId),
         timeoutMs: MIGRATION_VERIFY_TIMEOUT_MS, signal: AbortSignal.timeout(MIGRATION_VERIFY_TIMEOUT_MS),
         body: { migrationId, uid, slug, gatewayId, expectedSystemConfigCommit, targetOpenClawSourceSha,
-            ...(input.disklessShared ? { disklessShared: input.disklessShared } : {}) },
+            ...(input.disklessShared ? { disklessShared: input.disklessShared } : {}),
+            ...(input.isolatedCandidate ? { isolatedCandidate: input.isolatedCandidate } : {}) },
     });
     if (!response.ok) {
         await response.body?.cancel();

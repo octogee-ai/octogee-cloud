@@ -484,7 +484,7 @@ export const PORTABLE_AGENT_RUNTIME_FIELDS = [
     "bootstrapMaxChars", "bootstrapTotalMaxChars", "thinkingDefault", "verboseDefault", "timeoutSeconds",
 ];
 const PORTABLE_AGENT_PREFERENCE_FIELDS = ["name", "persona", ...PORTABLE_AGENT_RUNTIME_FIELDS];
-export function portableAgentPreferenceConfig(config, agentIds) {
+export function portableAgentPreferenceConfig(config, agentIds, includeDefaults = false) {
     const agents = record(config.agents) ?? {};
     const stored = record(agents.entries) ?? {};
     const list = Array.isArray(agents.list) ? agents.list.flatMap(value => { const entry = record(value); return entry ? [entry] : []; }) : [];
@@ -497,7 +497,10 @@ export function portableAgentPreferenceConfig(config, agentIds) {
             values.identity = safeIdentity;
         return Object.keys(values).length ? [[id, values]] : [];
     }));
-    return { agents: { entries } };
+    const storedDefaults = record(agents.defaults) ?? {};
+    const defaults = Object.fromEntries(PORTABLE_AGENT_RUNTIME_FIELDS.flatMap(key => key !== "verboseDefault" && (typeof storedDefaults[key] === "string" || typeof storedDefaults[key] === "number")
+        ? [[key, storedDefaults[key]]] : []));
+    return { agents: { entries, ...(includeDefaults ? { defaults } : {}) } };
 }
 function runtimeEntries(portable) {
     const entries = [

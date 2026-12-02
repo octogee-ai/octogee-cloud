@@ -1209,7 +1209,7 @@ export function readDurableSystemConfigHeadForSlug(
 }
 
 export function readDurableConfigForProjection(
-  slug: string, expectedCommit: string, openclawDir: string, { requireLocal = false } = {},
+  slug: string, expectedCommit: string, openclawDir: string, { retainCheckout = false } = {},
 ): UnknownRecord {
   if (!isValidUsername(slug) || !GIT_SHA_RE.test(expectedCommit)) throw new Error("Invalid durable system config source");
   const keyPath = userSshKeyPath(slug);
@@ -1230,7 +1230,14 @@ export function readDurableConfigForProjection(
     return config(checkout);
   }
 
-  if (requireLocal) throw new Error("Destination has no local durable system config checkout");
+  if (retainCheckout) {
+    if (readDurableSystemConfigHeadForSlug(slug, { openclawDir }) !== expectedCommit ||
+        !cloneOrReuseSystemConfigRepo(slug, checkout, defaultSystemConfigTemplatePath(process.env), process.env, defaultLog) ||
+        gitExec(checkout, GIT_REV_PARSE_HEAD, keyPath) !== expectedCommit) {
+      throw new Error("Could not retain the acknowledged durable system config checkout");
+    }
+    return config(checkout);
+  }
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-system-config-"));
   try {
     if (gitExec(temporary, ["init", "-q"]) === null ||

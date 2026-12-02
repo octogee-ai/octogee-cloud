@@ -69,6 +69,8 @@ export function createDurableRebuildPreflightVerifier(deps: DurableRebuildPrefli
         slug: userSlug,
         expectedSystemConfigCommit: checkpoints.commit,
         targetOpenClawSourceSha: scope.targetRelease.openclawSourceSha,
+        isolatedCandidate: { fromGatewayId, sourceAssignmentEpoch: expectedSourceEpoch,
+          targetInstanceId: scope.targetInstanceId, targetRelease: scope.targetRelease },
       });
       return {
         configRevision: response.configRevision,

@@ -604,7 +604,7 @@ export function readAcknowledgedWorkspaceAssetManifest(repoDir: string, repoName
   const blob = /^(?:100644|100755) blob ([a-f0-9]{40})\t\.files\/manifest\.json$/.exec(tree ?? "")?.[1];
   if (!blob) throw new Error("Acknowledged asset manifest is not a regular Git blob");
   const size = gitExec(repoDir, ["cat-file", "-s", blob]);
-  if (size === null || !/^[0-9]{1,8}$/.test(size) || Number(size) > 10 * 1024 * 1024) {
+  if (size === null || !/^\d{1,8}$/.test(size) || Number(size) > 10 * 1024 * 1024) {
     throw new Error("Acknowledged asset manifest size could not be verified");
   }
   const contents = gitExec(repoDir, ["cat-file", "blob", blob]);

@@ -3,14 +3,16 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { log as provisionerLog, OPENCLAW_CONFIG, OPENCLAW_DIR, CUSTOMERS_DIR, AGENTS_DIR } from "@octogee/core/config";
 import type { MigrationRequestBody } from "@octogee/shared/types/fleet-controller";
-import { parseAgentId, workspaceDefaultAgentId, projectAgentId } from "@octogee/shared/types/identity";
+import { parseAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import type { SurgeOpenClawProcessSupervisorClient } from "@octogee/shared/server/surge-openclaw-process";
 import { withLogContext } from "@octogee/shared/server/service-logger";
-import { readDurableConfigForProjection, readDurableSystemConfigHeadForSlug } from "../system-config.js";
+import { gatewayVmPodName } from "@octogee/shared/types/glm";
+import type { IsolatedConfigPreflightScope } from "@octogee/shared/types/fleet-broker";
 import { assertHeldFreshConfig, assertNoLocalAgentStores } from "../fresh-runtime-stores.js";
+import { runOpenClaw } from "../openclaw-cli.js";
 import { readInstalledOpenClawBuild, PLATFORM_OPENCLAW_BINARY } from "../openclaw-installed-build.js";
-import { previewBrokerNativeProjectionFromSnapshot } from "../user-lifecycle-broker-adapter.js";
-import { materializePrivateConfigCandidate, projectDurableConfig, validatePrivateConfigCandidate } from "../durable-config-projection.js";
+import { buildMattermostAccounts } from "../openclaw-config-users.js";
+import { projectDurableConfig, validatePrivateConfigCandidate } from "../durable-config-projection.js";
 import { createFleetBrokerClient } from "../fleet-broker-client.js";
 import { agentIdsFromConfig } from "@octogee/core/byosub-restore";
 import { gatewayScopedJobId } from "../fleet-signature.js";
@@ -21,9 +23,43 @@ interface DurableConfigPreflightRequest extends MigrationRequestBody {
   gatewayId: string;
   expectedSystemConfigCommit: string;
   targetOpenClawSourceSha: string;
+  isolatedCandidate?: IsolatedConfigPreflightScope;
   disklessShared?: { fromGatewayId: string; claimStartedAt: number; targetRelease: {
     release: number; openclawSourceSha: string; payloadHash: string;
   } };
+}
+
+function addTargetRoster(baseline: Record<string, unknown>, slug: string, agentIds: readonly string[]) {
+  if (!isRecord(baseline.agents) || new Set(agentIds).size !== agentIds.length) {
+    throw new Error("Durable preflight target has no valid agent roster");
+  }
+  const additions = Object.fromEntries(agentIds.map(id => {
+    const agent = parseAgentId(id);
+    if (agent.kind === "unknown" || agent.username !== slug) throw new Error("Durable preflight has a foreign agent");
+    const workspace = path.join(CUSTOMERS_DIR, slug, ...(agent.kind === "project" ? ["projects", agent.project] : []));
+    return [id, { workspace, agentDir: path.join(AGENTS_DIR, id, "agent") }];
+  }));
+  if (isRecord(baseline.agents.entries)) Object.assign(baseline.agents.entries, additions);
+  else if (Array.isArray(baseline.agents.list)) baseline.agents.list.push(...Object.entries(additions).map(([id, entry]) => ({ id, ...entry })));
+  else throw new Error("Durable preflight target has no explicit agent roster");
+}
+
+function addHeldMattermostBaseline(baseline: Record<string, unknown>, slug: string, agentIds: readonly string[]) {
+  const channels = isRecord(baseline.channels) ? baseline.channels : {};
+  const mattermost = isRecord(channels.mattermost) ? channels.mattermost : {};
+  const placeholderId = "a".repeat(26);
+  const coach = buildMattermostAccounts([
+    { uid: slug, slug, customerMmUserId: placeholderId, channels: [], agentProjects: new Set() },
+  ], new Map([[slug, "preflight"]]))[`${slug}-coach`];
+  if (!coach) throw new Error("Held preflight Mattermost baseline could not be built");
+  const { groups: _removeGroups, ...account } = coach;
+  const accounts = isRecord(mattermost.accounts) ? mattermost.accounts : {};
+  for (const agentId of agentIds) {
+    const agent = parseAgentId(agentId);
+    const accountId = agent.kind === "project" ? `${slug}-proj-${agent.project}` : `${slug}-coach`;
+    accounts[accountId] = { ...account, baseUrl: "http://127.0.0.1:1", enabled: false, botToken: "octogee-private-native-validation-placeholder" };
+  }
+  baseline.channels = { ...channels, mattermost: { ...mattermost, enabled: false, accounts } };
 }
 
 async function preflightDisklessShared(deps: MigrationHandlerDeps, body: DurableConfigPreflightRequest) {
@@ -54,15 +90,7 @@ async function preflightDisklessShared(deps: MigrationHandlerDeps, body: Durable
       authority.agentIds.some(id => agentIdsFromConfig(baseline).includes(id))) {
     throw new Error("Diskless Shared target has an incomplete baseline or retained runtime roster");
   }
-  const additions = Object.fromEntries(authority.agentIds.map(id => {
-    const agent = parseAgentId(id);
-    if (agent.kind === "unknown" || agent.username !== slug) throw new Error("Diskless Shared preflight has a foreign agent");
-    const workspace = path.join(CUSTOMERS_DIR, slug, ...(agent.kind === "project" ? ["projects", agent.project] : []));
-    return [id, { workspace, agentDir: path.join(AGENTS_DIR, id, "agent") }];
-  }));
-  if (isRecord(baseline.agents.entries)) Object.assign(baseline.agents.entries, additions);
-  else if (Array.isArray(baseline.agents.list)) baseline.agents.list.push(...Object.entries(additions).map(([id, entry]) => ({ id, ...entry })));
-  else throw new Error("Diskless Shared target has no explicit agent roster");
+  addTargetRoster(baseline, slug, authority.agentIds);
   const result = await projectDurableConfig(authority.desired, baseline, authority.agentIds,
     config => validatePrivateConfigCandidate(OPENCLAW_DIR, config), false);
   const observed = await prepare();
@@ -103,35 +131,53 @@ export function createDurableConfigPreflightHandler(
       return stage;
     };
     try {
+      if (body.disklessShared !== undefined && body.isolatedCandidate !== undefined) {
+        throw new Error("Conflicting preflight scopes");
+      }
       if (body.disklessShared !== undefined) {
         res.json(await preflightDisklessShared(deps, body));
         return;
       }
+      const candidate = body.isolatedCandidate;
+      if (!candidate || candidate.targetRelease?.openclawSourceSha !== targetOpenClawSourceSha ||
+          typeof candidate.targetInstanceId !== "string" ||
+          !/^\d+$/.test(candidate.targetInstanceId) || gatewayVmPodName(deps.gatewayId, candidate.targetInstanceId) !== targetPodUid) throw new Error("Isolated candidate scope is unavailable");
       const held = await assertHeldTarget();
+      if (held.role !== "normal") throw new Error("Isolated candidate is already reserved");
       await assertHeldFreshConfig();
-      if (await readInstalledOpenClawBuild(PLATFORM_OPENCLAW_BINARY) !== targetOpenClawSourceSha) {
-        throw new Error("Destination OpenClaw source changed");
-      }
-      const snapshot = await deps.readHeldSourceSnapshot?.(uid);
-      if (snapshot?.uid !== uid || snapshot.slug !== slug) throw new Error("Destination cannot read the exact owner snapshot");
-      const managed = previewBrokerNativeProjectionFromSnapshot(snapshot);
-      const desired = readDurableConfigForProjection(slug, expectedSystemConfigCommit, OPENCLAW_DIR, { requireLocal: true });
+      const broker = createFleetBrokerClient(deps.gatewayId);
+      const prepare = async () => {
+        if (await readInstalledOpenClawBuild(PLATFORM_OPENCLAW_BINARY) !== targetOpenClawSourceSha) {
+          throw new Error("Destination OpenClaw source changed");
+        }
+        const authority = await broker.isolatedConfigPreflight({ ...candidate, uid, slug, expectedSystemConfigCommit });
+        if (authority.configRevision !== expectedSystemConfigCommit || !isRecord(authority.desired) ||
+            !Array.isArray(authority.agentIds) || !authority.agentIds.includes(workspaceDefaultAgentId(slug))) {
+          throw new Error("Isolated candidate has no exact owner config revision");
+        }
+        return authority;
+      };
+      const authority = await prepare();
+      const stateDir = resolveOpenClawStateDir();
+      await assertNoLocalAgentStores(stateDir, authority.agentIds);
       const contents = await fs.readFile(OPENCLAW_CONFIG, "utf8");
       const baseline: unknown = JSON.parse(contents);
       if (!isRecord(baseline)) throw new Error("Destination config baseline is unavailable");
-      const agentIds = [workspaceDefaultAgentId(slug), ...(snapshot.projectAgents ?? []).map(agent => projectAgentId(slug, agent.projectId))];
-      await assertNoLocalAgentStores(resolveOpenClawStateDir(), agentIds);
-      const candidate = await materializePrivateConfigCandidate(OPENCLAW_DIR, baseline, managed(baseline));
-      const result = await projectDurableConfig(desired, candidate, agentIds,
-        config => validatePrivateConfigCandidate(OPENCLAW_DIR, config));
+      addTargetRoster(baseline, slug, authority.agentIds);
+      addHeldMattermostBaseline(baseline, slug, authority.agentIds);
+      const result = await projectDurableConfig(authority.desired, baseline, authority.agentIds,
+        config => validatePrivateConfigCandidate(OPENCLAW_DIR, config, (args, options) => runOpenClaw(args, {
+          ...options,
+          env: { ...options.env, OPENCLAW_AGENT_STORE_DSN: "postgresql://preflight:preflight@127.0.0.1:1/preflight" },
+        })));
       const stillHeld = await assertHeldTarget();
+      const observed = await prepare();
       if (stillHeld.role !== held.role || stillHeld.migrationId !== held.migrationId ||
-          await readInstalledOpenClawBuild(PLATFORM_OPENCLAW_BINARY) !== targetOpenClawSourceSha ||
-          readDurableSystemConfigHeadForSlug(slug) !== expectedSystemConfigCommit ||
-          await fs.readFile(OPENCLAW_CONFIG, "utf8") !== contents) {
+          JSON.stringify(observed) !== JSON.stringify(authority) || await fs.readFile(OPENCLAW_CONFIG, "utf8") !== contents) {
         throw new Error("Preflight config inputs changed");
       }
-      await assertNoLocalAgentStores(resolveOpenClawStateDir(), agentIds);
+      await assertHeldFreshConfig();
+      await assertNoLocalAgentStores(stateDir, authority.agentIds);
       res.json({ configRevision: expectedSystemConfigCommit, skippedSettings: result.skipped });
     } catch (error) {
       log(`[durable-config-preflight] ${slug}: held target preflight failed (${error instanceof Error ? error.name : "unknown"})`, { status: "failed" });

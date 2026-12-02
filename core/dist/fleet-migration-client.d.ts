@@ -1,3 +1,4 @@
+import type { IsolatedConfigPreflightScope } from "@octogee/shared/types/fleet-broker";
 import { type ScheduleCheckRequestBody, type ScheduleCheckResult, type ScheduleRemoveRequestBody, type ScheduleRemoveResult, type ScheduleRestoreRequestBody, type ScheduleRestoreResult, type ScheduleSnapshotRequestBody, type ScheduleSnapshotResult, type ScheduleTransferRequestBody, type SchedulerMigrationRequestBody, type SchedulerMigrationResult, type ExportPathsResponse, type FlushGatewayResponse, type HeldNativeSourceBinding, type HeldNativeSourceReconcileProof, type ImportResponse, type MigrationProgressRequestBody, type MigrationTransferMode, type QuiesceResponse, type RestoreMigrationResponse, type UnmountResponse, type VerifyMigrationResponse } from "@octogee/shared/types/fleet-controller";
 import type { FleetBrokerProjectCheckoutScope, FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import type { MigrationSyncMode } from "./fleet-migration.js";
@@ -151,6 +152,7 @@ export declare function requestDurableRebuildPreflight(input: {
     slug: string;
     expectedSystemConfigCommit: string;
     targetOpenClawSourceSha: string;
+    isolatedCandidate?: IsolatedConfigPreflightScope;
     disklessShared?: {
         fromGatewayId: string;
         claimStartedAt: number;

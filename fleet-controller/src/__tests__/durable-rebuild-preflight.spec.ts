@@ -58,6 +58,8 @@ describe("operator durable rebuild preflight", () => {
     expect(requestTarget).toHaveBeenCalledWith(expect.objectContaining({
       gatewayId: target, uid, slug, expectedSystemConfigCommit: configRevision,
       targetOpenClawSourceSha: scope.targetRelease.openclawSourceSha,
+      isolatedCandidate: { fromGatewayId: scope.fromGatewayId, sourceAssignmentEpoch: scope.expectedSourceEpoch,
+        targetInstanceId: scope.targetInstanceId, targetRelease: scope.targetRelease },
     }));
     expect(result).toMatchObject({
       configRevision,
