@@ -26,7 +26,7 @@ const evidence: DurableRebuildCompatibility = {
   skippedSettings: [{ path: "agents.defaults.field", reason: "target_rejected" }], heldSchedules: [],
 };
 
-function root(gatewayId: string) {
+function root(gatewayId: string, lease = { leaseId: "one", generation: 1 }) {
   return {
     gatewayId, createdAt: 1, createdBy: "test", updatedAt: 1, updatedBy: "test",
     latestRelease: 1, desiredRelease: 1, liveRelease: 1, desiredStatus: "running", configSchemaVersion: 1,
@@ -34,17 +34,18 @@ function root(gatewayId: string) {
     profile: null, sizingTier: "s", sizingProfile: "pro", gcpProject: null,
     gatewayContainerSecurityContext: null, serviceAccountName: null, serviceAccount: null, builderAccess: null,
     ownerUid: uid, builderSlug: slug, modelBrokerLimits: null,
-    allocation: { kind: "disposable-builder", schemaVersion: 1, leaseId: "one", generation: 1, claimedByUid: uid },
+    allocation: { kind: "disposable-builder", schemaVersion: 1, ...lease, claimedByUid: uid },
   };
 }
 
 function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget = true, shared = false) {
   const now = Date.now();
+  const targetLease = shared ? { leaseId: "pinned", generation: 5 } : { leaseId: "one", generation: 1 };
   function runtime(gatewayId: string, instanceId: string, held: boolean) {
     return {
       docKind: "runtime", gatewayId, release: 1, lifecycle: held ? "provisioning" : "serving", runtime: "gce-vm",
       vm: { status: "RUNNING", instanceId, instanceName: gatewayId, internalIp: "192.0.2.10", startedAt: now - 500 },
-      heartbeat: { status: held ? "booting" : "ready", configuredBuilder: { state: "claimed", generation: 1 }, startedAt: now - 400, version: "aaaaaaa-oc2026.12.1", lastHeartbeatAt: now, mountedCustomers: held ? [] : [slug],
+      heartbeat: { status: held ? "booting" : "ready", configuredBuilder: { state: "claimed", generation: held ? targetLease.generation : 1 }, startedAt: now - 400, version: "aaaaaaa-oc2026.12.1", lastHeartbeatAt: now, mountedCustomers: held ? [] : [slug],
         openclawProcess: { state: held ? "held" : "serving", migrationId: null } },
       vmImages: { instanceId, observedAt: now, containers: [
         { name: "gateway", running: true, imageReference: `${manifest.repository}/octogee-gateway-builder:aaaaaaa-oc2026.12.1@${digest("2")}`, digests: [`${manifest.repository}/octogee-gateway-builder@${digest("2")}`] },
@@ -69,7 +70,7 @@ function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget
       steps: [], createdAt: 100, startedAt: 110, completedAt: 120,
     } } : {}),
     ...(seededTarget ? {
-      [`gateways/${to}`]: root(to),
+      [`gateways/${to}`]: root(to, targetLease),
       [`glmGateways/${to}`]: { ...runtime(to, "222", true), vmHome: { durableRebuildCandidate: {
         uid, sourceGatewayId: from, sourceAssignmentEpoch: 4, phase: "preparing",
         instanceId: "222", targetRelease: { release: 1, payloadHash, openclawSourceSha: manifest.openclawSourceSha },
@@ -206,7 +207,7 @@ describe("durable rebuild operator admission", () => {
     const response = await h.call("wake", wake()).expect(202);
     expect(response.body.status).toBe("preparing");
     const candidate = response.body.toGatewayId as string;
-    const readyFixture = fixture(evidence);
+    const readyFixture = fixture(evidence, true, true);
     const runtime = (await readyFixture.store.fleetRegistry.get(to))!;
     await h.store.gateways.roots.patch(candidate, { liveRelease: 1 });
     await h.store.fleetRegistry.patch(candidate, {
