@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 
 const gate = resolve(import.meta.dirname, "../../gateway/verify-runtime-image.sh");
@@ -225,6 +225,30 @@ describe("gateway runtime image gate", () => {
 
     expect(result.status).not.toBe(0);
     expect(result.stderr).toContain("gh auth token leaves dbus-daemon processes behind");
+  });
+
+  it("checks the gh that PATH resolves when no gh is named", () => {
+    const image = fakeImage({ ghLeaksSessionBus: true });
+    const { OCTOGEE_GH_BIN: ghBin, ...env } = image.env;
+
+    const result = verify("gateway", { ...env, PATH: `${dirname(ghBin)}:${process.env.PATH ?? ""}` });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("gh auth token leaves dbus-daemon processes behind");
+  });
+
+  it("rejects an image without pgrep instead of counting no daemons", () => {
+    const image = fakeImage();
+    const bin = join(dirname(image.env.OCTOGEE_GH_BIN), "path-without-pgrep");
+    mkdirSync(bin);
+    for (const tool of ["bash", "env", "find", "mktemp", "rm", "tr", "wc"]) {
+      symlinkSync(spawnSync("bash", ["-c", `command -v ${tool}`], { encoding: "utf8" }).stdout.trim(), join(bin, tool));
+    }
+
+    const result = verify("gateway", { ...image.env, PATH: bin });
+
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("pgrep is required");
   });
 
   it("rejects a missing system chromium", () => {

@@ -6,7 +6,7 @@ runtime_root="${OPENCLAW_RUNTIME_DEPS_ROOT:-/opt/openclaw-runtime-deps/npm}"
 global_root="${NPM_GLOBAL_ROOT:-$(npm root -g)}"
 tool_bin="${OCTOGEE_TOOL_BIN_DIR:-/usr/local/bin}"
 chromium_bin="${OCTOGEE_CHROMIUM_BIN:-/usr/bin/chromium}"
-gh_bin="${OCTOGEE_GH_BIN:-/usr/bin/gh}"
+gh_bin="${OCTOGEE_GH_BIN:-$(command -v gh || true)}"
 
 fail() {
   echo "FATAL: $*" >&2
@@ -43,7 +43,8 @@ test -x "$tool_bin/claude" || fail "$tool_bin/claude is not executable"
 test -x "$tool_bin/codex" || fail "$tool_bin/codex is not executable"
 test ! -e "$global_root/@sparticuz/chromium" || fail "@sparticuz/chromium must not be installed under $global_root"
 test -x "$chromium_bin" || fail "$chromium_bin is not executable"
-test -x "$gh_bin" || fail "$gh_bin is not executable"
+test -x "$gh_bin" || fail "gh is not executable: ${gh_bin:-not on PATH}"
+command -v pgrep >/dev/null || fail "pgrep is required to count dbus-daemon processes"
 gh_home="$(mktemp -d)"
 buses_before="$(session_bus_daemons)"
 for _ in 1 2 3; do
