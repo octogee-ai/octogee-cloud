@@ -4414,8 +4414,32 @@ describe("live handoff runtime identity", () => {
     expect(h.client.transferState).not.toHaveBeenCalled();
   });
 
+  it.each(["gw-blue", "gw-green"])("waits without taking custody until %s reports its verified build", async unproven => {
+    const h = mkDeps();
+    let reported = false;
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (gatewayId, release) =>
+      gatewayId === unproven && !reported ? null : verifiedBuild(release));
+    const handler = createMigrateUserHandler(h.deps);
+
+    const result = await handler(mkOp({}), h.ctx);
+
+    expect(result).toMatchObject({
+      success: false,
+      error: `gateway compatibility pending: status 503: live handoff waits for ${unproven} to report a verified OpenClaw build`,
+      output: { gatewayCompatibilityPending: true },
+    });
+    expect(classifyOperationFailure(result.error)).toBe("transient");
+    expect(h.deps.prepareNativeVmReturn).not.toHaveBeenCalled();
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(h.deps.setAssignmentState).not.toHaveBeenCalled();
+
+    reported = true;
+    expect(await handler(mkOp({}), h.ctx)).toMatchObject({ success: true });
+    expect(h.deps.commitCutover).toHaveBeenCalledOnce();
+  });
+
   it.each([
-    null, verifiedBuild(2, "2026.7.1"), verifiedBuild(2, "a".repeat(40)),
+    verifiedBuild(2, "2026.7.1"), verifiedBuild(2, "a".repeat(40)),
     verifiedBuild(2, "d".repeat(40), `sha256:${"b".repeat(64)}`),
     { ...verifiedBuild(2), isolatedImageDigest: `sha256:${"a".repeat(64)}` },
   ])("refuses unknown or different builds before native or ordinary migration with target %j", async targetBuild => {
