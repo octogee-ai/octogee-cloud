@@ -132,7 +132,7 @@ export interface FleetBrokerClient {
   assignedUsers(opts?: { completeOnly?: boolean }): Promise<FleetBrokerUserSnapshot[]>;
   provisionedUserSlugs(): Promise<string[]>;
   assignmentRoster(): Promise<FleetBrokerAssignmentRosterEntry[]>;
-  builderIdentity(opts?: { nativeBoot?: true }): Promise<UserIdentity>;
+  builderIdentity(opts?: { nativeBoot?: true; durableRebuildHeld?: true }): Promise<UserIdentity>;
   configuredUserBootstrap(slug: string): Promise<FleetBrokerConfiguredUserBootstrap>;
   npmRegistryCredentials(slug: string): Promise<FleetBrokerNpmRegistryCredentials>;
   uidForSlug(slug: string): Promise<string | null>;
@@ -398,7 +398,7 @@ function openClawBootClient(
 async function readUserIdentity(
   gatewayId: string,
   gatewayCredentialHeaders: () => Promise<Record<string, string>>,
-  opts?: { nativeBoot?: true },
+  opts?: { nativeBoot?: true; durableRebuildHeld?: true },
 ): Promise<UserIdentity> {
   const data = await postJson<{ identity?: unknown }>(
     USER_IDENTITY_ROUTE,
