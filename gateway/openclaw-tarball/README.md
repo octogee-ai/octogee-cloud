@@ -437,8 +437,9 @@ unmodified upstream files (`src/agents/code-mode-execution.ts`,
 with zero lint errors in overlay-modified files.
 
 `pnpm build package` completed with Node 24.22.2 and pinned pnpm 12.15.0 using
-`--frozen-lockfile`, matching `dist/build-info.json.commit` (`2026.11.13`) and
-a clean source tree. Root and Mattermost archives were packed sequentially from
+`--frozen-lockfile`, matching `dist/build-info.json.commit`
+(`fff7f8dbc02a961199db3fbe814a5b002a01d674`) and `dist/build-info.json.version`
+(`2026.11.13`) on a clean source tree. Root and Mattermost archives were packed sequentially from
 that build (`OPENCLAW_SKIP_BUILD=1`), passing
 `scripts/check-openclaw-package-tarball.mjs`, Activity/Broker/Voice SDK and
 broker runtime contracts, and all 25 patched npm distribution controls on staged
@@ -1725,7 +1726,6 @@ behavior is present in the selected base and the affected consumer controls pass
 | Mattermost channel session scope | Approved `threadSessionScope: channel` keeps one session per channel while preserving reply roots in both directions. Current writers deliberately select this product behavior. | Native supports that option, or the product explicitly adopts thread sessions and adapts membership/consumers. |
 | Channel startup and strict stop | Channel startup must not borrow invoking identity; strict stop joins startup and running work, retains physical cleanup ownership, and retires only removed accounts. | Native proves hung-startup joins, late-stop retry and active-sibling preservation. |
 | Reload admission, supersession and settlement | Scoped reference-counted waiting roots, supersession wakeups and model/service debt prevent dropped work or a falsely settled baseline. New/removal-only account changes avoid unrelated global drain after successful resolution; affected existing accounts and widening fallbacks retain it. Native subscription exclusions, synchronous and post-wait checkpoints remain. The separate session-list provider-reload fix is entirely native. | Native owns equivalent scoped-account, held-root, late-join, superseded-tail and post-commit settlement behavior. |
-| Shared worker retirement | A failed concurrent admission could retire a shared entry while another lease retained it, permanently blocking later opens and secret reload. Ordinary retirement now waits for the final active release while serving existing leases; canonical close invalidates retained leases before joining client closure. The exact retiring-with-live-actor error is reproduced by removing the guard. | Native preserves serving leases through failed concurrent admission and closes or aborts retirement without stranding them. |
 | Lifecycle lease and reclamation deadline | One monotonic worker-visible budget prevents late commits. Native's five-second cap is preserved; the overlay carries one worker-visible monotonic deadline and refuses late authorization. | Native carries the same worker-visible absolute deadline and refuses cancelled, expired and late authorization, or the relevant lifecycle consumer is retired. |
 | Detach, reattach and retained PostgreSQL | Approved configured-agent transfer retains original logical/physical identity under native creation/deletion custody; missing PG anchors must refuse rather than create. Native #188350 owns unconfigured retained-store creation admission; its duplicate overlay is removed. | Native public transfer preserves namespace/history and rollback/recovery custody, or a supported migration owner replaces it. |
 | Outbound delivery custody | Retirement refuses unfinished authoritative delivery state and fences racing enqueue across all affected agent identities; empty caches are insufficient. | Native detach/deletion fences the same queue and retains idempotent receipts. |
