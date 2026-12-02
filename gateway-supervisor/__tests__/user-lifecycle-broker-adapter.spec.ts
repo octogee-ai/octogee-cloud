@@ -7520,6 +7520,34 @@ it("never detaches a foreign agent while exporting a Builder roster", async () =
   expect(rpc.agentsDetach).not.toHaveBeenCalled();
 });
 
+it("retries transient UNAVAILABLE agent drain timeouts during batched detach", async () => {
+  const workspace = "octogee-alice-coach";
+  const projects = ["one", "two"].map(project => `octogee-alice-proj-${project}-coach`);
+  const configured = [workspace, ...projects];
+  let batchAttempts = 0;
+  await withPostgresAgentConfig({}, async () => {
+    const rpc = mkGatewayRpc({
+      configGet: vi.fn(async () => configSnapshot({ agents: { entries: keyedRoster(configured) } })),
+      agentsDetachMany: vi.fn(async () => {
+        batchAttempts += 1;
+        if (batchAttempts === 1) {
+          throw new OpenclawWireError(
+            "rpc-error",
+            `timed out waiting for agent "${projects[0]}" deletion preparation`,
+            { serverCode: "UNAVAILABLE" },
+          );
+        }
+        return { ok: true, results: [] };
+      }),
+      agentsDetach: vi.fn(async ({ agentId }) => ({ ok: true, agentId })),
+    });
+    const adapter = buildBrokeredLifecycleAdapter({ client: mkClient(), rpc, log: vi.fn(), isIsolatedGateway: () => true });
+    await adapter.detachSourceAgents!("alice", [workspace, ...projects], new AbortController().signal);
+    expect(rpc.agentsDetachMany).toHaveBeenCalledTimes(2);
+    expect(rpc.agentsDetach).toHaveBeenCalledExactlyOnceWith({ agentId: workspace });
+  });
+});
+
 async function withPostgresAgentConfig(config: Record<string, unknown>, run: () => Promise<void>): Promise<void> {
   const previous = await fs.readFile(OPENCLAW_CONFIG).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return null;

@@ -348,6 +348,17 @@ export function isGatewayRestartRequiredRpcError(err: unknown): boolean {
   );
 }
 
+const AGENT_DELETION_DRAINING_MESSAGE = /timed out waiting for agent "[^"]+" (?:to drain|deletion preparation)/i;
+
+export function isAgentDeletionDrainingRpcError(err: unknown): boolean {
+  return (
+    err instanceof OpenclawWireError &&
+    err.code === "rpc-error" &&
+    (err.details as { serverCode?: unknown } | undefined)?.serverCode === "UNAVAILABLE" &&
+    AGENT_DELETION_DRAINING_MESSAGE.test(err.message)
+  );
+}
+
 export interface GatewayRpcClient {
   configGet(): Promise<ConfigGetResult>;
   configApply(config: object, baseHash: string): Promise<ConfigPatchResult>;

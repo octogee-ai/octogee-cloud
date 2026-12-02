@@ -220,6 +220,23 @@ describe("user mount configuration projection", () => {
     expect(patch.models.providers["openai-codex"]).toBeNull();
     expect(patch.bindings).toEqual([{ agentId: id }]);
   });
+
+  it("preserves skill-workshop and disabled codex boot policy without forcing a plugin reload", () => {
+    const current = {
+      plugins: {
+        enabled: true,
+        allow: ["mattermost", "skill-workshop"],
+        entries: {
+          codex: { enabled: false },
+          "skill-workshop": { enabled: true, config: { autonomous: { mode: "off" } } },
+        },
+      },
+    };
+    const patch = userMountConfigPatch(current, {}, "alice", "platform-openrouter/z-ai/glm-5.2") as any;
+    expect(patch.plugins.allow).toContain("skill-workshop");
+    expect(patch.plugins.entries["skill-workshop"]).toEqual({ enabled: true, config: { autonomous: { mode: "off" } } });
+    expect(patch.plugins.entries.codex).toEqual({ enabled: false });
+  });
 });
 
 describe("deriveDesiredByotState — gating (characterization)", () => {
@@ -1945,6 +1962,7 @@ describe("user OAuth runtime purge", () => {
       "octogee-workspace-tools",
       "parallel",
       "openai",
+      "skill-workshop",
     ]);
     expect(patch.plugins.entries.codex).toBeUndefined();
     expect(patch.plugins.entries).not.toHaveProperty("octogee-preview-tools");

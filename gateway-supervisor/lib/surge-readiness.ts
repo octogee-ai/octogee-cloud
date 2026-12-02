@@ -3,6 +3,33 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 const MARKER = ".surge-handoff-ready.json";
+const PROJECTED_TOKEN_MIN_REMAINING_MS = 30_000;
+
+export function parseJwtExpiryMs(token: string): number | null {
+  const parts = token.trim().split(".");
+  if (parts.length !== 3 || !parts[1]) return null;
+  try {
+    const payload = JSON.parse(Buffer.from(parts[1], "base64url").toString("utf8")) as { exp?: unknown };
+    return typeof payload.exp === "number" && Number.isFinite(payload.exp) ? payload.exp * 1000 : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function isProjectedTokenFresh(
+  tokenPath: string,
+  nowMs = Date.now(),
+  minRemainingMs = PROJECTED_TOKEN_MIN_REMAINING_MS,
+): Promise<boolean> {
+  try {
+    const raw = await fs.readFile(tokenPath, "utf8");
+    const expiryMs = parseJwtExpiryMs(raw);
+    if (expiryMs === null) return false;
+    return expiryMs - nowMs > minRemainingMs;
+  } catch {
+    return false;
+  }
+}
 
 export interface SurgeReadinessGate {
   released: () => Promise<boolean>;

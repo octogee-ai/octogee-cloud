@@ -873,6 +873,7 @@ export const USER_APPROVED_PLUGINS = [
   "octogee-workspace-tools",
   "parallel",
   "openai",
+  "skill-workshop",
 ] as const;
 
 const FLEET_BROKER_URL_PLACEHOLDER = "${FLEET_BROKER_URL}";
@@ -953,6 +954,7 @@ const USER_PLUGIN_ENTRIES = {
   },
   "octogee-workspace-tools": { enabled: true, config: {} },
   parallel: { enabled: true },
+  "skill-workshop": { enabled: true, config: { autonomous: { mode: "off" } } },
 } as const;
 
 function materializeUserPluginValue(value: unknown): unknown {
@@ -968,8 +970,16 @@ function materializeUserPluginValue(value: unknown): unknown {
   );
 }
 
-function userPluginEntries(): Record<string, unknown> {
-  return materializeUserPluginValue(USER_PLUGIN_ENTRIES) as Record<string, unknown>;
+function isDisabledCodexPluginEntry(value: unknown): boolean {
+  return isRecord(value) && Object.keys(value).length === 1 && value.enabled === false;
+}
+
+function userPluginEntries(currentEntries?: Record<string, unknown>): Record<string, unknown> {
+  const desired = materializeUserPluginValue(USER_PLUGIN_ENTRIES) as Record<string, unknown>;
+  if (currentEntries && isDisabledCodexPluginEntry(currentEntries.codex)) {
+    return { ...desired, codex: { enabled: false } };
+  }
+  return desired;
 }
 
 const USER_SECRET_PROVIDERS = {
@@ -1305,7 +1315,7 @@ function userSecurityProjectionPatch(current: unknown, gatewayEnv?: GatewayResol
   const pluginEntries = recordChild(recordChild(config, "plugins"), "entries");
   const pluginEntryPatch = exactObjectPatch(
     pluginEntries,
-    userPluginEntries(),
+    userPluginEntries(pluginEntries),
     gatewayEnv,
   );
   const providerEntries = recordChild(recordChild(config, "models"), "providers");

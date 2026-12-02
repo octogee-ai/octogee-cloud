@@ -227,6 +227,7 @@ export declare function isAgentDeletionPendingRpcError(err: unknown, agentId: st
  */
 export declare function isAgentNotFoundRpcError(err: unknown): boolean;
 export declare function isGatewayRestartRequiredRpcError(err: unknown): boolean;
+export declare function isAgentDeletionDrainingRpcError(err: unknown): boolean;
 export interface GatewayRpcClient {
     configGet(): Promise<ConfigGetResult>;
     configApply(config: object, baseHash: string): Promise<ConfigPatchResult>;

@@ -47,6 +47,7 @@ import {
 } from "./fleet-http-migration/index.js";
 import {
   createSurgeReadinessGate,
+  isProjectedTokenFresh,
   type SurgeReadinessGate,
 } from "./surge-readiness.js";
 import {
@@ -1049,25 +1050,29 @@ export async function probeSurgeReadiness(input: {
   probeHealthz: () => Promise<boolean>;
   brokerProfilesSettled?: boolean;
   dashboardBridgeReady?: boolean;
+  projectedTokenFresh?: boolean;
 }): Promise<{
   ready: boolean;
   openclawUp: boolean;
   brokerProfilesSettled: boolean;
   dashboardBridgeReady: boolean;
+  projectedTokenFresh: boolean;
 }> {
   const brokerProfilesSettled = input.brokerProfilesSettled ?? true;
   const dashboardBridgeReady = input.dashboardBridgeReady ?? true;
+  const projectedTokenFresh = input.projectedTokenFresh ?? true;
   if (input.processSettled === false) {
-    return { ready: false, openclawUp: false, brokerProfilesSettled, dashboardBridgeReady };
+    return { ready: false, openclawUp: false, brokerProfilesSettled, dashboardBridgeReady, projectedTokenFresh };
   }
   const openclawUp = input.runtimeStatus === "ready" && input.provisioning !== true
     ? await input.probeHealthz()
     : input.runtimeStatus === "ready";
   return {
-    ready: input.handoffReleased && openclawUp && brokerProfilesSettled && dashboardBridgeReady,
+    ready: input.handoffReleased && openclawUp && brokerProfilesSettled && dashboardBridgeReady && projectedTokenFresh,
     openclawUp,
     brokerProfilesSettled,
     dashboardBridgeReady,
+    projectedTokenFresh,
   };
 }
 
@@ -1076,6 +1081,7 @@ interface FleetReadinessInput {
   probeHealthz: () => Promise<boolean>;
   brokerProfilesSettled: () => boolean;
   dashboardBridgeReady: () => boolean;
+  projectedTokenFresh?: () => Promise<boolean>;
 }
 
 async function probeFleetReadiness(
@@ -1083,6 +1089,7 @@ async function probeFleetReadiness(
   handoffReleased: boolean,
   processSettled: boolean,
 ) {
+  const projectedTokenFresh = input.projectedTokenFresh ? await input.projectedTokenFresh() : true;
   return probeSurgeReadiness({
     runtimeStatus: input.runtime.status,
     handoffReleased,
@@ -1091,6 +1098,7 @@ async function probeFleetReadiness(
     probeHealthz: input.probeHealthz,
     brokerProfilesSettled: input.brokerProfilesSettled(),
     dashboardBridgeReady: input.dashboardBridgeReady(),
+    projectedTokenFresh,
   });
 }
 
@@ -1163,10 +1171,14 @@ export function createStartupReadinessHandler(input: {
         ? await input.prelaunchState()
         : "none";
       if (prelaunchState === "held" || prelaunchState === "hydrated") {
-        res.status(200).json({
-          ready: true, openclawUp: false,
+        const projectedTokenFresh = input.readiness.projectedTokenFresh
+          ? await input.readiness.projectedTokenFresh()
+          : true;
+        res.status(projectedTokenFresh ? 200 : 503).json({
+          ready: projectedTokenFresh, openclawUp: false,
           brokerProfilesSettled: input.readiness.brokerProfilesSettled(),
           dashboardBridgeReady: input.readiness.dashboardBridgeReady(),
+          projectedTokenFresh,
           runtimeStatus: input.readiness.runtime.status, prelaunchState,
         });
         return;
@@ -2605,11 +2617,13 @@ export async function startFleetController(
     openclawDir,
     gatewayId: opts.gatewayId,
   });
+  const projectedTokenPath = process.env.OCTOGEE_API_SA_TOKEN_PATH?.trim() || undefined;
   const readiness: FleetReadinessInput = {
     runtime,
     probeHealthz,
     brokerProfilesSettled: () => brokerProfilesSettled,
     dashboardBridgeReady: () => probeDashboardBridge().ready,
+    projectedTokenFresh: () => (projectedTokenPath ? isProjectedTokenFresh(projectedTokenPath) : Promise.resolve(true)),
   };
   const waitForOpenClawUp = async (timeoutMs?: number): Promise<void> => {
     await waitForOpenClawHealthz({ probeHealthz, ...(timeoutMs === undefined ? {} : { timeoutMs }) });

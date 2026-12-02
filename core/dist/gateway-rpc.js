@@ -96,6 +96,13 @@ export function isGatewayRestartRequiredRpcError(err) {
         err.details?.serverCode === "UNAVAILABLE" &&
         GATEWAY_RESTART_REQUIRED_MESSAGE.test(err.message));
 }
+const AGENT_DELETION_DRAINING_MESSAGE = /timed out waiting for agent "[^"]+" (?:to drain|deletion preparation)/i;
+export function isAgentDeletionDrainingRpcError(err) {
+    return (err instanceof OpenclawWireError &&
+        err.code === "rpc-error" &&
+        err.details?.serverCode === "UNAVAILABLE" &&
+        AGENT_DELETION_DRAINING_MESSAGE.test(err.message));
+}
 const SCHEDULE_TRANSFER_CRON_METHODS = ["cron.list", "cron.add", "cron.remove", "cron.scratch.get", "cron.scratch.set", "cron.update"];
 function configChangedHash(data) {
     let parsed;

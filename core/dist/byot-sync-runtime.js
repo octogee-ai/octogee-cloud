@@ -591,6 +591,7 @@ export const USER_APPROVED_PLUGINS = [
     "octogee-workspace-tools",
     "parallel",
     "openai",
+    "skill-workshop",
 ];
 const FLEET_BROKER_URL_PLACEHOLDER = "${FLEET_BROKER_URL}";
 const BROKER_TOKEN_PATH_PLACEHOLDER = "${OCTOGEE_API_SA_TOKEN_PATH}";
@@ -669,6 +670,7 @@ const USER_PLUGIN_ENTRIES = {
     },
     "octogee-workspace-tools": { enabled: true, config: {} },
     parallel: { enabled: true },
+    "skill-workshop": { enabled: true, config: { autonomous: { mode: "off" } } },
 };
 function materializeUserPluginValue(value) {
     if (value === BROKER_TOKEN_PATH_PLACEHOLDER)
@@ -683,8 +685,15 @@ function materializeUserPluginValue(value) {
         return value;
     return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, materializeUserPluginValue(child)]));
 }
-function userPluginEntries() {
-    return materializeUserPluginValue(USER_PLUGIN_ENTRIES);
+function isDisabledCodexPluginEntry(value) {
+    return isRecord(value) && Object.keys(value).length === 1 && value.enabled === false;
+}
+function userPluginEntries(currentEntries) {
+    const desired = materializeUserPluginValue(USER_PLUGIN_ENTRIES);
+    if (currentEntries && isDisabledCodexPluginEntry(currentEntries.codex)) {
+        return { ...desired, codex: { enabled: false } };
+    }
+    return desired;
 }
 const USER_SECRET_PROVIDERS = {
     "gcp-secret-manager": {
@@ -978,7 +987,7 @@ function userCommandSurfaceRemovalPatch(config) {
 function userSecurityProjectionPatch(current, gatewayEnv) {
     const config = isRecord(current) ? current : {};
     const pluginEntries = recordChild(recordChild(config, "plugins"), "entries");
-    const pluginEntryPatch = exactObjectPatch(pluginEntries, userPluginEntries(), gatewayEnv);
+    const pluginEntryPatch = exactObjectPatch(pluginEntries, userPluginEntries(pluginEntries), gatewayEnv);
     const providerEntries = recordChild(recordChild(config, "models"), "providers");
     const modelProviders = userModelProvidersPlan(providerEntries, gatewayEnv);
     const hookMappings = safeHookMappings(config);
