@@ -43,7 +43,8 @@ function legacyFixture(initialStatus: string, vmName = instanceName) {
   });
   const journal = vi.fn(async (_what: string, _uid: string, action: () => Promise<unknown>) => action());
   const provider = createUserHomeProvider({
-    store: {} as PlatformStateStore, projectId, environment: "test", request,
+    store: { users: { records: { get: async () => null } }, fleetRegistry: { getMany: async () => new Map() } } as unknown as PlatformStateStore,
+    projectId, environment: "test", request,
     vm: vm as unknown as GatewayVmClient, journal: journal as unknown as Parameters<typeof createUserHomeProvider>[0]["journal"],
   });
   return { provider, vm, journal };

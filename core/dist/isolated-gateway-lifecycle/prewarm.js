@@ -4,7 +4,7 @@ import { isGatewayVmBootRecoverySample } from "@octogee/shared/types/glm";
 import { assertGatewayRuntimeMutationUnfencedInStore, isolatedRuntimeMutationFenced } from "../gateway-retirement-claim.js";
 import { readGatewayArtifactInStore } from "../gateway-live-release.js";
 import { readSharedGatewayPoolConfigInStore } from "../shared-gateway-pool-read.js";
-import { GUEST_RELEASE_MODE, guestReleaseImagesMatch, guestReleaseInstalled, hasCompleteGuestRelease } from "./guest-release.js";
+import { GUEST_RELEASE_MODE, sameIsolatedOpenClawBuild, guestReleaseImagesMatch, guestReleaseInstalled, hasCompleteGuestRelease } from "./guest-release.js";
 import { userAllowsInteractiveAccess } from "./lease.js";
 export const PARKED_PREWARM_KIND = "prewarm-gateway";
 export const ACTIVE_PARKED_PREWARM_STATUSES = ["pending", "running"];
@@ -189,6 +189,11 @@ async function readGuestDisksForPrewarm(tx, input) {
     if (await demandSourceHasGuestRelease(tx, sharedId, request))
         return disks;
 }
+function eligiblePrewarmRelease(current, payload, root) {
+    if (current.payloadHash === releasePayloadHash(payload))
+        return root.liveRelease;
+    return sameIsolatedOpenClawBuild(current.payload, payload) ? root.latestRelease + 1 : null;
+}
 export async function startParkedGatewayPrewarm(store, operation, now, sourceVm) {
     const request = parkedPrewarmInput(operation);
     const { uid, gatewayId, generation, payload } = request;
@@ -222,9 +227,11 @@ export async function startParkedGatewayPrewarm(store, operation, now, sourceVm)
         const guestDisks = await readGuestDisksForPrewarm(tx, { request, root, owner, sharedId, epoch: assignment.epoch, sourceVm });
         if (request.mode === GUEST_RELEASE_MODE && !guestDisks)
             return { state: "ineligible" };
-        const sameRelease = release.payloadHash === releasePayloadHash(payload);
+        const nextRelease = eligiblePrewarmRelease(release, payload, { liveRelease: root.liveRelease, latestRelease: root.latestRelease });
+        if (nextRelease === null)
+            return { state: "ineligible" };
         const claim = {
-            release: sameRelease ? root.liveRelease : root.latestRelease + 1,
+            release: nextRelease,
             previousRelease: root.liveRelease, previousInstanceId: instanceId,
             sourceGatewayId: sharedId, sourceAssignmentEpoch: assignment.epoch,
             ...(guestDisks ? { guestDisks } : {}),

@@ -1,10 +1,11 @@
-import { readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
+import { immutableImageDigest, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
+import { readGatewayArtifactInStore, readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
 import type { GatewayRootPatch, PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
 import { withGatewayRuntimeMutation } from "../lib/gateway-runtime-mutation.js";
 import type { UserActivationTargetRollbackProof } from '../user-activation-roll-recovery.js';
 import type { Operation, OperationStep, StepStatus } from "@octogee/shared/types/glm";
 import type { GatewayMutableConfig } from "@octogee/shared/types/gateway-mutable-config";
-import type { GatewayDoc, ReleasePayload } from "@octogee/shared/types/gateway-releases";
+import { dualReadIsolatedProfileImage, type GatewayDoc, type ReleasePayload } from "@octogee/shared/types/gateway-releases";
 import type { OperationContext, OperationHandler, OperationResult } from "../operation-router.js";
 import { classifyOperationFailure } from "../operation-retry.js";
 
@@ -127,12 +128,28 @@ export type GatewayRolloutActivationGuard = (input: {
   operationId: string;
 }) => Promise<string | null>;
 
+type RolloutBuildReader = (tx: PlatformStateTransaction, gatewayId: string, release: number) => Promise<VerifiedOpenClawBuild | null>;
+
+async function canReuseIsolatedBuild(tx: PlatformStateTransaction, gateway: GatewayDoc, targetRelease: number, readBuild?: RolloutBuildReader): Promise<boolean> {
+  const [live, target] = await Promise.all([
+    gateway.liveRelease === null ? null : readBuild?.(tx, gateway.gatewayId, gateway.liveRelease),
+    readGatewayArtifactInStore(tx, gateway.gatewayId, targetRelease),
+  ]);
+  const targetIsolatedDigest = target?.profileImages
+    ? immutableImageDigest(dualReadIsolatedProfileImage(target.profileImages).imageTag) : null;
+  return Boolean(target && live && live.release === gateway.liveRelease && target.openclawSourceSha === live.openclawSourceSha &&
+    immutableImageDigest(target.imageTag) === live.imageDigest && targetIsolatedDigest === live.isolatedImageDigest);
+}
+
 export function activateGatewayDesiredRelease(
   store: PlatformStateStore,
   { gatewayId, targetRelease, operationId }: Parameters<RolloutDeps["activateDesiredRelease"]>[0],
   now: () => number,
-  requiresInitialGatewayRelease?: RequiresInitialGatewayRelease,
-  activationGuard?: GatewayRolloutActivationGuard,
+  { requiresInitialGatewayRelease, activationGuard, readBuild }: {
+    requiresInitialGatewayRelease?: RequiresInitialGatewayRelease;
+    activationGuard?: GatewayRolloutActivationGuard;
+    readBuild?: RolloutBuildReader;
+  } = {},
 ): ReturnType<RolloutDeps["activateDesiredRelease"]> {
   return withGatewayRuntimeMutation(store, gatewayId, async transaction => {
     const authorization = await readGatewayAuthorizationInStore(transaction, gatewayId);
@@ -148,6 +165,9 @@ export function activateGatewayDesiredRelease(
     });
     if (hold !== undefined && hold !== null) {
       return { success: false, error: `gateway ${gatewayId} rollout activation deferred; fleet will retry: ${hold}` };
+    }
+    if (config.gatewayClass === "isolated" && !await canReuseIsolatedBuild(transaction, gateway, targetRelease, readBuild)) {
+      return { success: false, error: "Changing the OpenClaw build on an existing isolated gateway requires a durable rebuild" };
     }
     await transaction.gateways.roots.patch(gatewayId, activation.patch as GatewayRootPatch);
     return { success: true };

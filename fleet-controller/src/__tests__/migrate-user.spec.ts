@@ -1,3 +1,4 @@
+import { DurableRebuildApprovalChangedError } from "@octogee/core/durable-user-rebuild";
 import { migrationSourceReady } from "../migration-root-stability.js";
 import { generateKeyPairSync } from "node:crypto";
 import { describe, it, expect, vi } from "vitest";
@@ -143,6 +144,10 @@ interface HarnessOptions {
   sourceGatewayId?: string;
 }
 
+function verifiedBuild(release: number, openclawSourceSha = "d".repeat(40), imageDigest = `sha256:${"e".repeat(64)}`) {
+  return { release, openclawSourceSha, imageDigest, isolatedImageDigest: imageDigest, payloadHash: "f".repeat(64) };
+}
+
 function mkDeps(options: HarnessOptions = {}) {
   const client = options.client ?? happyClient();
   const events: string[] = [];
@@ -169,7 +174,7 @@ function mkDeps(options: HarnessOptions = {}) {
     readOperation: vi.fn(async () => null),
     readUserAgentIds: vi.fn(async () => []),
     readGatewaySystemConfigCommit: vi.fn(async () => TARGET_SYSTEM_CONFIG_COMMIT),
-    readOpenClawBuild: vi.fn(async () => "d".repeat(40)),
+    readOpenClawBuild: vi.fn(async (_, release) => verifiedBuild(release)),
     commitCutover: vi.fn(async (commit) => {
       events.push(`cutover:${commit.fromGatewayId}->${commit.toGatewayId}:mirror=${commit.flipMirror}`);
     }),
@@ -3276,7 +3281,124 @@ describe("migrate-customer — legacy data-plane migration (shared class)", () =
   });
 });
 
+describe("planned durable rebuild", () => {
+  function fixture() {
+    const h = mkDeps();
+    const order: string[] = [];
+    const writers = {
+      source: { instanceId: "1", name: "source", zone: "zone" },
+      target: { instanceId: "2", name: "target", zone: "zone" },
+    };
+    const agentIds = ["octogee-alice-coach"];
+    const schedule = { version: 1 as const, operationId: "mig-op-1", agentIds, jobs: [], scratch: [] };
+    const workspaceCommits = { workspace: "c".repeat(40) };
+    const rebuild: NonNullable<MigrateUserDeps["plannedRebuild"]> = {
+      sourceClient: vi.fn(async () => h.client),
+      readProgress: vi.fn(async () => ({ saved: false, reserved: false, restorePending: true, writers })),
+      setSourceAdmission: vi.fn(async () => undefined),
+      verifyFreshCandidate: vi.fn(async () => {
+        order.push("fresh-candidate");
+        return { sourceHomeDiskId: "1", sourceBootDiskId: "2", targetHomeDiskId: "3", targetBootDiskId: "4" };
+      }),
+      releaseFailedCandidate: vi.fn(async () => { order.push("release-failed-candidate"); }),
+      save: vi.fn(async () => { order.push("save"); }),
+      excludeAndReserve: vi.fn(async () => {
+        order.push("exclude-and-reserve");
+        return { restorePending: true, targetEpoch: 5, expectedSystemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT, workspaceCommits, schedule };
+      }),
+      verifyFreshStoreReceipt: vi.fn(async () => { order.push("fresh-stores"); }),
+    };
+    h.deps.plannedRebuild = rebuild;
+    vi.mocked(h.deps.readUserSnapshot).mockResolvedValue({ ...SNAPSHOT, gatewayId: "gw-blue" });
+    h.deps.readDisklessRestoreAuthority = vi.fn(async () => ({
+      uid: "uid-alice", slug: "alice", fromGatewayId: "gw-blue", gatewayId: "gw-green", assignmentEpoch: 5,
+      migrationId: "mig-op-1", operationId: "op-1", attemptId: "attempt", claimStartedAt: 4_000,
+      dispatchClaimStartedAt: 4_000, dispatchedAt: 4_500, phase: "dispatched" as const,
+    }));
+    h.ctx.withUserRestoreFence = vi.fn(async (_, work) => {
+      order.push("restore-fenced");
+      await work();
+      order.push("restore-acknowledged");
+    });
+    vi.mocked(h.client.scheduler).mockImplementation(async request => {
+      order.push(request.phase);
+      return { operationId: request.migrationId, phase: request.phase, agentIds, drained: true, snapshot: schedule };
+    });
+    const op = mkOp({ input: {
+      uid: "uid-alice", userSlug: "alice", fromGatewayId: "gw-blue", toGatewayId: "gw-green", expectedSourceEpoch: 4,
+      durableRebuild: true, targetRelease: { release: 2, openclawSourceSha: "d".repeat(40), payloadHash: "f".repeat(64) },
+      sourceInstanceId: "1", targetInstanceId: "2",
+      approvedDurableInputs: {
+        configRevision: SOURCE_SYSTEM_CONFIG_COMMIT, workspaceCheckpoint: "1".repeat(64),
+        scheduleCheckpoint: "2".repeat(64), configOmissions: [], heldScheduleIds: [],
+      },
+    } });
+    return { ...h, rebuild, op, order, workspaceCommits };
+  }
+
+  it("saves before exclusion, restores fresh stores, then activates schedules after durable acknowledgement", async () => {
+    const h = fixture();
+    await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({ success: true });
+    expect(h.order).toEqual(["fresh-candidate", "export", "save", "exclude-and-reserve",
+      "restore-fenced", "fresh-stores", "stage", "restore-acknowledged", "fresh-stores", "activate"]);
+    expect(h.client.restoreTarget).toHaveBeenCalledWith(expect.objectContaining({
+      snapshot: expect.objectContaining({ gatewayId: "gw-green", runtimeMutationFenced: true }),
+      freshRuntimeStores: true, expectedSystemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT, workspaceCommits: h.workspaceCommits,
+    }));
+    expect(h.client.transferState).not.toHaveBeenCalled();
+    expect(h.deps.resolveGatewayUrl).toHaveBeenCalledWith("gw-green", { allowUnready: true });
+    expect(h.deps.readOpenClawBuild).toHaveBeenCalledWith("gw-green", 2, false, { phase: "restoring", migrationId: "mig-op-1" });
+  });
+
+  it("resumes the source and releases the held candidate when final save changes the approved data", async () => {
+    const h = fixture();
+    vi.mocked(h.rebuild.save).mockRejectedValue(new DurableRebuildApprovalChangedError("durable rebuild source data changed since preview"));
+    await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({ success: false, rolledBack: true });
+    expect(h.order).toEqual(["fresh-candidate", "export", "release-failed-candidate", "resume"]);
+    expect(h.rebuild.setSourceAdmission).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), "serving");
+    expect(h.rebuild.excludeAndReserve).not.toHaveBeenCalled();
+  });
+
+  it("keeps destination effects fenced when restore discovers an omission absent from preview", async () => {
+    const h = fixture();
+    vi.mocked(h.client.restoreTarget).mockResolvedValue({ slug: "alice", migrationId: "mig-op-1", restored: true,
+      steps: [], configOmissions: [{ path: "agents.defaults.optionalField", reason: "target_rejected" }] });
+    const outcome = await createMigrateUserHandler(h.deps)(h.op, h.ctx);
+    expect(outcome).toMatchObject({ success: false, rolledBack: false, output: { durableRebuildFencePending: true } });
+    expect(h.order).not.toContain("stage");
+    expect(h.order).not.toContain("activate");
+    expect(h.client.resume).not.toHaveBeenCalled();
+    expect(buildOperationCompletionUpdate({ op: { ...h.op, attempts: 12 }, result: outcome, steps: [], now: 5_000 })).toMatchObject({
+      status: "pending", output: { durableRebuildFencePending: true },
+    });
+  });
+
+  it("does not stage or activate schedules if destination store allocation has no durable receipt", async () => {
+    const h = fixture();
+    vi.mocked(h.rebuild.verifyFreshStoreReceipt).mockRejectedValue(new Error("fresh store receipt missing"));
+    await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({ success: false, rolledBack: false,
+      error: expect.stringContaining("fresh store receipt missing") });
+    expect(h.order).not.toContain("stage");
+    expect(h.order).not.toContain("activate");
+    expect(h.order).not.toContain("restore-acknowledged");
+  });
+});
+
 describe("direct diskless Hobby return", () => {
+  it("preserves Spot recovery fences when the Shared target cannot prove its runtime build", async () => {
+    const { deps, client, ctx } = mkDeps();
+    deps.commitDisklessSharedRecovery = vi.fn();
+    ctx.withUserRestoreFence = vi.fn();
+    vi.mocked(deps.readOpenClawBuild).mockResolvedValue(null);
+
+    expect(await createMigrateUserHandler(deps)(mkOp({ input: {
+      uid: "uid-alice", userSlug: "alice", fromGatewayId: "gw-blue", toGatewayId: "shared-green", durableRecovery: true,
+    } }), ctx)).toMatchObject({ success: false, rolledBack: false, error: expect.stringContaining("verified OpenClaw build") });
+    expect(deps.commitDisklessSharedRecovery).not.toHaveBeenCalled();
+    expect(ctx.withUserRestoreFence).not.toHaveBeenCalled();
+    expect(client.restoreTarget).not.toHaveBeenCalled();
+  });
+
   it("restores and stages on Shared without resolving a replacement or the old writer", async () => {
     const { deps, client, ctx } = mkDeps();
     const order: string[] = [];
@@ -3286,7 +3408,7 @@ describe("direct diskless Hobby return", () => {
     const job = { id: "monitor", agentId, enabled: true, declarationKey: `octogee:coach-monitor:${agentId}`,
       operatorSource: { source: { kind: "gateway", snapshot: { profileId: "old-provisioner" } } } };
     const scheduler = { agentIds: [agentId], snapshot: { version: 1, operationId: "mig-op-1", agentIds: [agentId], jobs: [job], scratch: [] } };
-    deps.commitDisklessSharedRecovery = vi.fn(async () => ({ targetEpoch: 5, restorePending: true, workspaceCommits, scheduler }));
+    deps.commitDisklessSharedRecovery = vi.fn(async ({ targetRelease }) => ({ targetRelease, targetEpoch: 5, restorePending: true, workspaceCommits, scheduler }));
     deps.readDisklessRestoreAuthority = vi.fn(async () => ({
       uid: "uid-alice", slug: "alice", fromGatewayId: "gw-blue", gatewayId: "shared-green",
       operationId: "op-1", assignmentEpoch: 5, migrationId: "mig-op-1", attemptId: "attempt", claimStartedAt: 4_000,
@@ -3319,8 +3441,11 @@ describe("direct diskless Hobby return", () => {
     } }), ctx);
     expect(result).toMatchObject({ success: true, rolledBack: false });
     expect(client.restoreTarget).toHaveBeenCalledWith(expect.objectContaining({ workspaceCommits, resume: true, gatewayId: "shared-green" }));
-    expect(client.calls).toEqual(["restore:shared-green", "verify:shared-green", "schedules:shared-green:restore"]);
-    expect(order).toEqual(["stage-requester", "held", "stage", "activate", "restore-declarations", "released"]);
+    expect(client.calls).toEqual(["restore:shared-green", "schedules:shared-green:restore", "verify:shared-green", "schedules:shared-green:restore"]);
+    expect(order).toEqual(["stage-requester", "held", "stage", "restore-declarations", "activate", "restore-declarations", "released"]);
+    expect(client.schedules).toHaveBeenNthCalledWith(1, expect.objectContaining({ records: [expect.objectContaining({
+      job: expect.objectContaining({ enabled: false }),
+    })] }));
     expect(client.scheduler).toHaveBeenCalledWith(expect.objectContaining({ phase: "stage", snapshot: expect.objectContaining({ jobs: [] }) }));
     expect(client.schedules).toHaveBeenCalledWith(expect.objectContaining({ records: [expect.objectContaining({
       sourceJobId: "monitor", agentId, job: expect.objectContaining({ declarationKey: `octogee:coach-monitor:${agentId}` }),
@@ -3450,6 +3575,25 @@ describe("migrate-customer — durable V2 migration", () => {
 
     expect(result.success).toBe(false);
     expect(result.error).toMatch(/source root ownership changed/u);
+  });
+
+  it("keeps a resumed quiescent source fenced if its target runtime changed before final transfer", async () => {
+    const { deps, ctx, client } = mkDeps({ durable: true });
+    vi.mocked(deps.readOpenClawBuild).mockImplementation(async (gatewayId, release) =>
+      gatewayId === "gw-blue" ? verifiedBuild(release) : verifiedBuild(release, "c".repeat(40)));
+    const state = {
+      phase: "sourceQuiesced" as const, operationId: "op-1", migrationId: "mig-op-1",
+      uid: "uid-alice", slug: "alice", sourceGatewayId: "gw-blue", sourceRelease: 1, sourceEpoch: 4,
+      sourceAssignmentMode: "assigned" as const, sourceSystemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT,
+      sourceRootFence: gatewayRootFence("gw-blue"), targetGatewayId: "gw-green", targetRelease: 2,
+      targetRootFence: gatewayRootFence("gw-green", 2),
+    };
+    expect(await createMigrateUserHandler(deps)(mkOp({ userMigrationV2: state }), ctx)).toMatchObject({
+      success: false, rolledBack: false, error: expect.stringContaining("same verified OpenClaw build"),
+    });
+    expect(client.transferState).not.toHaveBeenCalled();
+    expect(client.resume).not.toHaveBeenCalled();
+    expect(deps.commitV2Cutover).not.toHaveBeenCalled();
   });
 
   it("resumes a durable migration from its persisted phase without re-running earlier steps", async () => {
@@ -4250,10 +4394,41 @@ describe("source-owned user activation", () => {
 
   it("keeps Shared serving when the target uses another OpenClaw build", async () => {
     const h = activation();
-    vi.mocked(h.deps.readOpenClawBuild!).mockImplementation(async gateway => gateway === "shared-blue" ? "a".repeat(40) : "b".repeat(40));
-    expect(await createMigrateUserHandler(h.deps)(h.operation, h.ctx)).toMatchObject({ success: false, error: expect.stringContaining("same OpenClaw build") });
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (gateway, release) => verifiedBuild(release, (gateway === "shared-blue" ? "a" : "b").repeat(40)));
+    expect(await createMigrateUserHandler(h.deps)(h.operation, h.ctx)).toMatchObject({ success: false, error: expect.stringContaining("same verified OpenClaw build") });
     expect(h.client.quiesce).not.toHaveBeenCalled();
     expect(h.deps.setAssignmentState).not.toHaveBeenCalled();
+  });
+});
+
+describe("live handoff runtime identity", () => {
+  it("does not interpret an unavailable planned durable rebuild as live migration", async () => {
+    const h = mkDeps();
+    const operation = mkOp({ input: {
+      uid: "uid-alice", userSlug: "alice", fromGatewayId: "gw-blue", toGatewayId: "gw-green",
+      durableRebuild: true, expectedSourceEpoch: 4, targetRelease: verifiedBuild(2),
+    } });
+    expect(await createMigrateUserHandler(h.deps)(operation, h.ctx)).toMatchObject({
+      success: false, error: expect.stringContaining("durable rebuild"),
+    });
+    expect(h.client.transferState).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    null, verifiedBuild(2, "2026.7.1"), verifiedBuild(2, "a".repeat(40)),
+    verifiedBuild(2, "d".repeat(40), `sha256:${"b".repeat(64)}`),
+    { ...verifiedBuild(2), isolatedImageDigest: `sha256:${"a".repeat(64)}` },
+  ])("refuses unknown or different builds before native or ordinary migration with target %j", async targetBuild => {
+    const h = mkDeps();
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (gatewayId, release) =>
+      gatewayId === "gw-blue" ? verifiedBuild(release) : targetBuild);
+    expect(await createMigrateUserHandler(h.deps)(mkOp({}), h.ctx)).toMatchObject({
+      success: false, error: expect.stringContaining("verified OpenClaw build"),
+    });
+    expect(h.deps.prepareNativeVmReturn).not.toHaveBeenCalled();
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(h.client.transferState).not.toHaveBeenCalled();
+    expect(h.deps.commitCutover).not.toHaveBeenCalled();
   });
 });
 

@@ -29,6 +29,26 @@ describe("gateway system config status telemetry", () => {
     });
   });
 
+  it.each(["pod-a", "stale"])("binds only the current Spot writer's accepted config to its assignment (%s)", async podUid => {
+    const gatewayId = "walter";
+    const root = { gatewayId, createdAt: 1, createdBy: "test", updatedAt: 1, updatedBy: "test",
+      latestRelease: 7, desiredRelease: 7, liveRelease: 7, desiredStatus: "running", configSchemaVersion: 1,
+      gatewayClass: "isolated", imageProfile: "isolated", profile: null, sizingTier: "s", sizingProfile: null,
+      gcpProject: null, gatewayContainerSecurityContext: null, serviceAccountName: null, serviceAccount: null,
+      builderAccess: null, ownerUid: "uid", builderSlug: "walter", modelBrokerLimits: null,
+      ephemeralWriter: { podUid: "pod-a", podName: "octogee-gateway-walter-a" } };
+    const documents = new Map<string, Record<string, unknown>>([
+      ["glmGateways/walter", runtime], ["gateways/walter", root], ["gateways/walter/assignments/uid",
+        { gatewayId, uid: "uid", slug: "walter", state: "serving", source: "migrate-user", epoch: 3, createdAt: 1, updatedAt: 1 }],
+    ]);
+    const store = createDocumentFixtureStore(documents);
+    await recordRevisionSystemConfigStatus(store, { gatewayId, revisionId: gatewayId,
+      writer: { uid: "uid", podUid, podName: "octogee-gateway-walter-a" }, status: { state: "clean", acceptedCommit: "a".repeat(40) } });
+    const checkpoint = (await store.fleetRegistry.get(gatewayId))?.heartbeat.configStatus?.acceptedCheckpoint;
+    if (podUid === "pod-a") expect(checkpoint).toMatchObject({ uid: "uid", assignmentEpoch: 3, podUid, commit: "a".repeat(40) });
+    else expect(checkpoint).toBeUndefined();
+  });
+
   it("refuses a revision that is not the gateway or a document that is not its runtime record", async () => {
     const legacy = { docKind: "revision", gateway: "other", revisionId: "walter-r7" };
     const documents = new Map<string, Record<string, unknown>>([["glmGateways/walter", legacy]]);

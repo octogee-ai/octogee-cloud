@@ -64,6 +64,7 @@ const ROUTE_TABLE = [
   "POST /restore/:gatewayId quota > handler",
   "POST /held-native-source-reconcile/:gatewayId quota > handler",
   "POST /resume-restore/:gatewayId quota > handler",
+  "POST /durable-rebuild-preflight/:gatewayId quota > handler",
   "POST /target-import-hold/:gatewayId quota > handler",
   "POST /migration-progress/:gatewayId quota > handler",
   "POST /resume/:gatewayId quota > handler",
@@ -135,6 +136,7 @@ describe("migration route table", () => {
     const scopes: Record<string, (migrationId: string, gatewayId: string) => string> = {
       "/held-native-source-reconcile/:gatewayId": heldNativeSourceReconcileJobId,
       "/source-activation-ready/:gatewayId": sourceActivationReadinessJobId,
+      "/durable-rebuild-preflight/:gatewayId": (id, gatewayId) => gatewayScopedJobId(`durable-rebuild-preflight/${id}`, gatewayId),
     };
     for (const entry of ROUTE_TABLE) {
       const scope = scopes[entry.split(" ")[1]!] ?? gatewayScopedJobId;
@@ -150,7 +152,7 @@ describe("migration route table", () => {
     const app = migrationApp();
     const rawBody = JSON.stringify(PROBE_BODY);
     const signature = signFleetRequest(FLEET_KEY_PAIR.privateKey, gatewayScopedJobId(PROBE_BODY.migrationId, GATEWAY_ID), rawBody);
-    for (const path of ["/held-native-source-reconcile", "/source-activation-ready"]) {
+    for (const path of ["/held-native-source-reconcile", "/source-activation-ready", "/durable-rebuild-preflight"]) {
       const response = await request(app).post(`${path}/${GATEWAY_ID}`)
         .set("content-type", "application/json").set(SIGNATURE_HEADER, signature).send(rawBody);
       expect([path, response.status, response.body]).toEqual([path, 401, { error: "invalid signature" }]);

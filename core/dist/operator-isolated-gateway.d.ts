@@ -45,6 +45,7 @@ export declare function operatorIsolatedGatewayConfig(input: {
     sizingKey: string;
     sizingTier: SizingTier;
     allocationId: string;
+    allocationGeneration?: number;
 }): GatewayMutableConfig;
 export declare function giveOperatorIsolatedGateway(store: PlatformStateStore, input: {
     uid: string;

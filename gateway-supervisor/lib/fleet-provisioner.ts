@@ -58,6 +58,7 @@ import {
 import { startAfterSurgeReadiness } from "./surge-reconcile-gate.js";
 import type { DegradedSecretOwner, GatewayRpcClient } from "./gateway-rpc.js";
 import { agentIdsForMigration } from "./user-lifecycle-broker-adapter.js";
+import { assertHeldFreshConfig } from "./fresh-runtime-stores.js";
 import { createScheduleTransfer } from "./schedule-transfer.js";
 import {
   addUserToGateway,
@@ -91,7 +92,7 @@ import {
   observeDashboardControl,
   probeOpenClawHealth,
 } from "./system-config-runtime-health.js";
-import { prepareIsolatedPrelaunchConfig } from "./system-config.js";
+import { hasDurableConfigProjection, prepareIsolatedPrelaunchConfig } from "./system-config.js";
 import type { FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import {
   resetRecoveredUserRuntime,
@@ -114,6 +115,14 @@ export interface PermanentConfigPatchRetryState {
   nextAt: number;
   fingerprint: string;
   reason: string;
+}
+
+function freshTargetProcessMatches(
+  state: SurgeOpenClawProcessGateState | undefined,
+  { targetPodUid, migrationId, slug }: { targetPodUid: string; migrationId: string; slug: string },
+): state is SurgeOpenClawProcessGateState {
+  return !!state && state.podUid === targetPodUid && state.role === "normal" && state.terminalTarget?.migrationId === migrationId &&
+    state.terminalTarget.slug === slug && state.terminalTarget.targetPodUid === targetPodUid;
 }
 
 export function permanentConfigPatchRetryReady(
@@ -2785,6 +2794,43 @@ export async function startFleetController(
     prepareSurgeTarget: surgeGate.prepareSurgeTarget,
     reserveSurgeTarget: surgeGate.reserveSurgeTarget,
     surgeTargetOpenClawHeld: surgeGate.surgeTargetOpenClawHeld,
+    freshTargetResume: async ({ migrationId, slug, phase }: { migrationId: string; slug: string; phase: "ensure-process" | "publish" }) => {
+      if (configuredUserSlug(wrappedAdapter) !== slug || !hasDurableConfigProjection(openclawDir, slug) ||
+          await surgeReadiness.released()) return;
+      const targetPodUid = requireOwnPodUid("publish fresh target readiness");
+      const state = await userProcessGate?.status();
+      if (!userProcessGate || !freshTargetProcessMatches(state, { targetPodUid, migrationId, slug })) {
+        throw new Error("Fresh Builder readiness requires the exact restored target process");
+      }
+      if (phase === "ensure-process") {
+        if (!await configuredUserAssigned(slug)) throw new Error("Fresh Builder resume requires its serving assignment");
+        if (state.mode === "held" && state.phase === "held") await userProcessGate.permitNormal();
+        await waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
+        return;
+      }
+      if (state.mode !== "permitted" || state.phase !== "running") throw new Error("Fresh Builder process is not ready");
+      await surgeReadiness.release({ targetPodUid });
+    },
+    permitFreshRestoreTarget: async (request: { migrationId: string; slug: string; targetPodUid: string }) => {
+      if (!userProcessGate || configuredUserSlug(wrappedAdapter) !== request.slug ||
+          requireOwnPodUid("permit a fresh restore") !== request.targetPodUid) {
+        throw new Error("Fresh isolated restore has no matching process gate");
+      }
+      const state = await userProcessGate.status();
+      const alreadyReleased = state.role === "normal" && state.mode === "permitted" &&
+        state.terminalTarget?.migrationId === request.migrationId && state.terminalTarget.slug === request.slug &&
+        state.terminalTarget.targetPodUid === request.targetPodUid;
+      if (alreadyReleased) {
+        await waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
+        return;
+      }
+      if (reservedTargetOpenClawHeld(state, request)) {
+        await assertHeldFreshConfig();
+        await userProcessGate.permit(request);
+      }
+      await waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
+      await userProcessGate.releaseTarget(request);
+    },
     surgeSourceOpenClawHeld: (request: { migrationId: string; slug: string }) => userSourceOpenClawHeld(userProcessGate, request),
     surgeTargetLive: surgeGate.surgeTargetLive,
     admitLiveSurgeTarget: surgeGate.admitLiveSurgeTarget,

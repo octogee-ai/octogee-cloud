@@ -6062,7 +6062,7 @@ describe("createResumeHandler", () => {
       resumeUser: vi.fn(async () => { order.push("resume"); }),
       reportProvisioned: vi.fn(async () => { order.push("report"); }),
     });
-    const deps = mkDeps({ adapter });
+    const deps = mkDeps({ adapter, freshTargetResume: async ({ phase }) => { order.push(phase); } });
     const body = { migrationId: SAMPLE_QUIESCE.migrationId, slug: "chris", role: "target" as const };
     const response = mkResponse();
     await createResumeHandler(deps)(
@@ -6070,7 +6070,7 @@ describe("createResumeHandler", () => {
     );
     expect(response.getStatus()).toBe(200);
     expect(adapter.reportProvisioned).toHaveBeenCalledExactlyOnceWith({ uid: "uid-chris", slug: "chris" }, { first: false });
-    expect(order).toEqual(["resume", "report"]);
+    expect(order).toEqual(["ensure-process", "resume", "publish", "report"]);
   });
 
   it("keeps a resumed target serving and logs when its provisioned report fails", async () => {

@@ -17,9 +17,11 @@ import {
   runGatewayClassPolicy,
   checkpointDurableSystemConfigForSlug,
   readAcceptedUserConfig,
+  recordDurableConfigProjection,
   extractLegacyMattermostAccountSecrets,
   pushDirtySystemConfigForSlug,
   readDurableSystemConfigHeadForSlug,
+  readDurableConfigForProjection,
   reconcileSystemConfigSchema,
   removeLegacyMacConfig,
   removeLegacyMacState,
@@ -2316,5 +2318,103 @@ describe("Isolated prelaunch config", () => {
         fs.rmSync(scripts, { recursive: true, force: true });
       }
     });
+  });
+});
+
+describe("projected system_config checkpoint", () => {
+  it("retains the pinned checkout for a fresh restore without replacing the running baseline", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-config-projection-retain-"));
+    const remote = path.join(root, "source");
+    const openclawDir = path.join(root, "target");
+    const runtimeFile = path.join(openclawDir, "openclaw.json");
+    const desired = { agents: { defaults: { thinkingDefault: "high" } } };
+    const baseline = { cron: { enabled: false }, agents: { entries: {} } };
+    const git = (cwd: string, argv: string[]) => execFileSync("git", argv, {
+      cwd, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8",
+    }).trim();
+    try {
+      fs.mkdirSync(remote);
+      git(remote, ["init", "--initial-branch=main"]);
+      writeJson(path.join(remote, "openclaw.json"), desired);
+      git(remote, ["add", "openclaw.json"]);
+      git(remote, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-m", "source"]);
+      const revision = git(remote, ["rev-parse", "HEAD"]);
+      writeJson(runtimeFile, baseline);
+      vi.mocked(gitExec).mockImplementation((cwd, argv) => {
+        if (argv[0] === "clone") return git(cwd, ["clone", remote, argv[2]!]);
+        if (argv[0] === "ls-remote") return git(cwd, ["ls-remote", remote, "refs/heads/main"]);
+        return git(cwd, argv);
+      });
+      expect(readDurableConfigForProjection("alice", revision, openclawDir, { retainCheckout: true })).toEqual(desired);
+      expect(git(systemConfigDir(openclawDir), ["rev-parse", "HEAD"])).toBe(revision);
+      expect(JSON.parse(fs.readFileSync(runtimeFile, "utf8"))).toEqual(baseline);
+      expect(() => readDurableConfigForProjection("alice", "c".repeat(40), openclawDir, { retainCheckout: true })).toThrow("revision changed");
+    } finally {
+      vi.mocked(gitExec).mockReset().mockReturnValue("ok");
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("publishes only supported edits and deletions, rejecting invalid writes and stale revisions", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-config-projection-checkpoint-"));
+    const remote = path.join(root, "remote.git");
+    const openclawDir = path.join(root, "runtime");
+    const checkout = systemConfigDir(openclawDir);
+    const configPath = systemConfigPath(openclawDir);
+    const agent = "octogee-alice-coach";
+    const desired = {
+      agents: { defaults: { thinkingDefault: "high" }, entries: { [agent]: { name: "Original", persona: "Delete me" } } },
+    };
+    const baseline = {
+      agents: { entries: { [agent]: { name: "Original", persona: "Delete me" } } },
+    };
+    const git = (cwd: string, argv: string[]) => execFileSync("git", argv, {
+      cwd, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8",
+    }).trim();
+    const safeGit = (cwd: string, argv: string[]) => {
+      try { return git(cwd, argv); } catch { return null; }
+    };
+    try {
+      git(root, ["init", "--bare", "--initial-branch=main", remote]);
+      fs.mkdirSync(openclawDir);
+      git(root, ["clone", remote, checkout]);
+      git(checkout, ["config", "user.name", "Fixture"]);
+      git(checkout, ["config", "user.email", "fixture@example.com"]);
+      writeJson(configPath, desired);
+      git(checkout, ["add", "openclaw.json"]);
+      git(checkout, ["commit", "-m", "seed"]);
+      git(checkout, ["push", "origin", "main"]);
+      const revision = git(checkout, ["rev-parse", "HEAD"]);
+      const env = withUserClaim({ OPENCLAW_DIR: openclawDir, GATEWAY_CLASS: "isolated", GATEWAY_ID: "builder-test", API_PUBLIC_URL: "https://api.example.test" }, "alice");
+      reconcilePlatformInvariants(baseline, env);
+      assertPlatformInvariants(baseline, env);
+      writeJson(configPath, baseline);
+      recordDurableConfigProjection(openclawDir, "alice", revision, [agent], { config: baseline });
+      expect(syncSystemConfigForSlug("alice", { openclawDir, gitExec: safeGit })).toMatchObject({
+        committed: false, acceptedCommit: revision,
+      });
+
+      const edited = structuredClone(baseline);
+      edited.agents.entries[agent] = { name: "Edited" } as typeof edited.agents.entries[typeof agent];
+      writeJson(configPath, edited);
+      const validateConfig = vi.fn(() => { throw Error("native rejected"); });
+      const options = { openclawDir, env, gitExec: safeGit, validateConfig, log: () => {} };
+      expect(syncSystemConfigForSlug("alice", options)).toMatchObject({ rejected: true, pushed: false });
+      expect(git(remote, ["rev-parse", "main"])).toBe(revision);
+
+      validateConfig.mockImplementation(() => {});
+      expect(syncSystemConfigForSlug("alice", { ...options, expectedRemoteCommit: "d".repeat(40) }))
+        .toMatchObject({ pushed: false, errorCode: "projected-revision-mismatch" });
+      const checkpoint = syncSystemConfigForSlug("alice", { ...options, expectedRemoteCommit: revision });
+      expect(checkpoint.errorCode).toBeUndefined();
+      expect(checkpoint).toMatchObject({ committed: true, pushed: true });
+      expect(git(remote, ["rev-parse", "main"])).toBe(checkpoint.acceptedCommit);
+      expect(JSON.parse(git(remote, ["show", "main:openclaw.json"]))).toEqual({
+        agents: { defaults: { thinkingDefault: "high" }, entries: { [agent]: { name: "Edited" } } },
+      });
+      expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toEqual(edited);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

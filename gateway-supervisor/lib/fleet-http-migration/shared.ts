@@ -83,6 +83,8 @@ flushLocalState?: (input: {
 }) => Promise<Omit<FlushGatewayResponse, "migrationId" | "slug">>;
 prepareSurgeTarget?: (input: { migrationId: string; slug: string; targetPodUid: string }, signal?: AbortSignal) => Promise<void>;
 releaseSurgeReadiness?: (input: { migrationId: string; targetPodUid: string; importSlug?: string }) => Promise<void>;
+freshTargetResume?: (input: { migrationId: string; slug: string; phase: "ensure-process" | "publish" }) => Promise<void>;
+permitFreshRestoreTarget?: (input: { migrationId: string; slug: string; targetPodUid: string }) => Promise<void>;
 reserveSurgeTarget?: (input: { migrationId: string; slug: string }) => Promise<void>;
 surgeTargetOpenClawHeld?: (input: {
   migrationId: string;
@@ -187,7 +189,7 @@ export async function ensureMigrationSourceGiteaKey(
   slug: string,
   reason: string,
 ): Promise<void> {
-  if (reason !== "migration-final") return;
+  if (reason !== "migration-final" && reason !== "shared-durable-rebuild") return;
   await ensureMigrationGiteaKey(deps, slug, "source-flush");
 }
 

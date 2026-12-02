@@ -1,3 +1,4 @@
+import { isRetainedRebuildRetirement } from "../rebuild-source-retirement.js";
 import { isDeepStrictEqual } from "node:util";
 import {
   claimGatewayRetirementInStore,
@@ -189,7 +190,8 @@ async function finishCompletedGatewayRetirement(
     const operation = operations.get(claim.operationId) ?? null;
     if (!retirementOperationAllowsCleanup(input, gatewayId, claim.version, operation)) return null;
     proof = retirementProofForDeletion(input, gatewayId, fields, claim, operation);
-    const tenantsRemain = runtime !== null || !assignmentsEmpty || users.length > 0 ||
+    const runtimeRemains = runtime !== null && !isRetainedRebuildRetirement(runtime, input.uid);
+    const tenantsRemain = runtimeRemains || !assignmentsEmpty || users.length > 0 ||
       handoffOperationIds.some((operationId) => handoffAwaitsRelease(operations.get(operationId), input.deletionId));
     if (tenantsRemain) return null;
     return {

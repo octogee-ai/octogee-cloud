@@ -1,3 +1,4 @@
+import { builderHasDurableReleaseSelection, EnvironmentBuilderRolloutConflictError } from "./environment-builder-rollout.js";
 import { isDeepStrictEqual } from "node:util";
 import {
   isGatewayDesiredDoc,
@@ -66,6 +67,7 @@ export interface AppendGatewayReleaseArgs {
   sourceRelease: number | null;
   note: string | null;
   origin?: "automatic" | "operator";
+  environmentBuilderOwnerUid?: string;
 }
 
 export function rolloutOperationInput(
@@ -81,7 +83,7 @@ export function rolloutOperationInput(
   };
 }
 
-function currentRootForAppend(stored: unknown, args: AppendGatewayReleaseArgs): GatewayDoc {
+function currentRootForAppend(stored: unknown, args: AppendGatewayReleaseArgs): DurableGatewayRoot {
   const current = asDurableGatewayRoot(stored, args.gateway.gatewayId);
   if (!current) throw new InvalidGatewayRootError(args.gateway.gatewayId);
   assertOwnerUnchanged(current, args.gateway);
@@ -130,6 +132,9 @@ export async function appendGatewayRelease(
 ): Promise<{ release: number; operationId: string | null }> {
   return store.transaction({ label: "gateway-release.append" }, async (transaction) => {
     const current = currentRootForAppend(await transaction.gateways.roots.get(args.gateway.gatewayId), args);
+    if (args.environmentBuilderOwnerUid) {
+      await assertEnvironmentBuilderRolloutAllowed(transaction, current, args.environmentBuilderOwnerUid);
+    }
     await assertGatewayRuntimeMutationUnfencedInStore(transaction, args.gateway.gatewayId);
     const release = current.latestRelease + 1;
     await assertStoredReleaseIsNew(transaction, args.gateway.gatewayId, release);
@@ -137,6 +142,15 @@ export async function appendGatewayRelease(
     const operationId = await appendStoredGatewayRelease(transaction, args, { release, payload });
     return { release, operationId };
   });
+}
+
+async function assertEnvironmentBuilderRolloutAllowed(transaction: PlatformStateTransaction, current: DurableGatewayRoot, ownerUid: string): Promise<void> {
+  if (current.gatewayClass !== "isolated" || current.ownerUid !== ownerUid) {
+    throw new EnvironmentBuilderRolloutConflictError("Builder rollout owner has changed");
+  }
+  if (await builderHasDurableReleaseSelection(transaction, ownerUid)) {
+    throw new EnvironmentBuilderRolloutConflictError("Builder has an accepted durable release selection");
+  }
 }
 
 function rolloutOperation(args: AppendGatewayReleaseArgs, release: number, payload: ReleasePayload) {
@@ -148,7 +162,9 @@ function rolloutOperation(args: AppendGatewayReleaseArgs, release: number, paylo
     createdAt: args.now,
     startedAt: null,
     completedAt: null,
-    input: rolloutOperationInput(args.gateway.gatewayId, release, gatewayArtifactFromReleasePayload(payload)),
+    input: { ...rolloutOperationInput(args.gateway.gatewayId, release, gatewayArtifactFromReleasePayload(payload)),
+      ...(args.environmentBuilderOwnerUid ? { uid: args.environmentBuilderOwnerUid, environmentRollout: true } : {}) },
+    ...(args.environmentBuilderOwnerUid ? { inputUid: args.environmentBuilderOwnerUid } : {}),
     steps: [],
     gatewayId: args.gateway.gatewayId,
   };

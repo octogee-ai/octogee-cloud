@@ -43,7 +43,7 @@ interface PodList {
       phase?: string;
       podIP?: string;
       conditions?: Array<{ type?: string; status?: string }>;
-      containerStatuses?: Array<{ state?: { waiting?: { reason?: string } } }>;
+      containerStatuses?: Array<{ name?: string; state?: { running?: object; waiting?: { reason?: string } } }>;
     };
   }>;
 }
@@ -91,6 +91,8 @@ export function parseSurgePodSnapshot(raw: string): SurgePodSnapshot {
       name,
       podIP,
       ...surgePodImage(item),
+      ...(containerStatuses?.some(container => container.name === "gateway" && container.state?.running)
+        ? { gatewayContainerRunning: true } : {}),
       ...surgePodCheckpointRelease(labels?.["octogee.ai/checkpoint-release"]),
       ready: (conditions ?? []).some((condition) =>
         condition.type === "Ready" && condition.status === "True"),
@@ -519,6 +521,7 @@ function parseSurgePodHealth(input: {
     version: input.state.version,
     fleetSignatureCapability: input.fleetSignatureCapability,
     handoffReleased: input.ready.handoffReleased,
+    ...(input.ready.ready === true ? { publicReady: true as const } : {}),
     prelaunchState,
     ...(terminalTarget ? { terminalTarget } : {}),
     mountedCustomers: [...new Set(input.state.users)],

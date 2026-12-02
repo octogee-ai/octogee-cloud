@@ -1,3 +1,4 @@
+import { isRetainedRebuildRetirement } from "../rebuild-source-retirement.js";
 import { isDeepStrictEqual } from "node:util";
 import type { Operation } from "@octogee/shared/types/glm";
 import { AgentStoreErasureRetainedLoginError, type AgentStoreErasureCustody, type AgentStoreErasureTarget } from "@octogee/core/agent-store-credentials";
@@ -149,7 +150,9 @@ function retiredRootMatches(root: GatewayRoot | null, proof: UserGatewayRetireme
     root.retirementVersion === proof.version && root.retirementClaim?.operationId === proof.operationId);
 }
 
-async function assertUserRetirementAbsent(deps: UserAgentStoreErasureDeps, cleanup: UserCleanupContext, proof: UserGatewayRetirementProof): Promise<void> {
+async function assertUserRetirementAbsent(
+  deps: UserAgentStoreErasureDeps, cleanup: UserCleanupContext, proof: UserGatewayRetirementProof, allowRetainedRebuild: boolean,
+): Promise<void> {
   const [root, runtime, assignmentsEmpty, users, operations] = await Promise.all([
     deps.store.gateways.roots.get(proof.gatewayId),
     deps.store.fleetRegistry.get(proof.gatewayId),
@@ -157,10 +160,11 @@ async function assertUserRetirementAbsent(deps: UserAgentStoreErasureDeps, clean
     deps.store.users.records.listByGateway(proof.gatewayId, { limit: 1 }),
     deps.store.journal.operations.listByGateway(proof.gatewayId),
   ]);
-  if (!retiredRootMatches(root, proof, cleanup.uid) || runtime !== null || !assignmentsEmpty || users.length > 0 ||
+  const retained = allowRetainedRebuild && proof.runtime === "gce-vm" && isRetainedRebuildRetirement(runtime, cleanup.uid);
+  if (!retiredRootMatches(root, proof, cleanup.uid) || !assignmentsEmpty || users.length > 0 ||
       operations.some(candidate => candidate.kind === "add-gateway" &&
         (typeof candidate.createdAt !== "number" || candidate.createdAt >= proof.completedAt)) ||
-      !await deps.runtimeAbsent(proof.gatewayId, proof.runtime)) {
+      (!retained && (runtime !== null || !await deps.runtimeAbsent(proof.gatewayId, proof.runtime)))) {
     throw new Error("User PostgreSQL erasure retained a gateway runtime or changed retirement");
   }
 }
@@ -189,12 +193,14 @@ async function recordCustodySourceGateway(
   });
 }
 
-async function assertRetiredUserWriters(deps: UserAgentStoreErasureDeps, cleanup: UserCleanupContext, sourceGatewayId: string, job: UserDeletionJob): Promise<void> {
+async function assertRetiredUserWriters(
+  deps: UserAgentStoreErasureDeps, cleanup: UserCleanupContext, sourceGatewayId: string, job: UserDeletionJob, allowRetainedRebuild = false,
+): Promise<void> {
   const proofs = retirementProofs(job);
   if (!sourceGatewayId.startsWith("shared-") && !proofs.some(proof => proof.gatewayId === sourceGatewayId)) {
     throw new Error("User PostgreSQL erasure lacks its captured user retirement proof");
   }
-  for (const proof of proofs) await assertUserRetirementAbsent(deps, cleanup, proof);
+  for (const proof of proofs) await assertUserRetirementAbsent(deps, cleanup, proof, allowRetainedRebuild);
 }
 
 function sharedSourceAvailable(source: SharedAgentErasureSource | null, gatewayId: string): source is SharedAgentErasureSource {
@@ -298,7 +304,7 @@ export function createUserAgentStoreErasure(deps: UserAgentStoreErasureDeps) {
       assertCurrent,
       assertWritersStopped: async targets => {
         const { job, sourceGatewayId } = await readSourcedAuthority();
-        await assertRetiredUserWriters(deps, cleanup, sourceGatewayId, job);
+        await assertRetiredUserWriters(deps, cleanup, sourceGatewayId, job, true);
         if (sourceGatewayId.startsWith("shared-")) {
           await assertSharedUserStopped(deps, cleanup, { gatewayId: sourceGatewayId, deletionId, operation, targets, assertCurrent });
         }
@@ -310,6 +316,7 @@ export function createUserAgentStoreErasure(deps: UserAgentStoreErasureDeps) {
           await assertCurrent();
           if (!await ownerHomeAbsent(cleanup.uid)) throw new Error("User PostgreSQL erasure retained a gateway VM or home");
         }
+        await assertRetiredUserWriters(deps, cleanup, sourceGatewayId, job);
         await assertCurrent();
         return [sourceGatewayId, ...retirementProofs(job).map(proof => proof.gatewayId)];
       },

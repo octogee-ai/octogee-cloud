@@ -15,6 +15,8 @@ import {
   openRouterCatalogInputForBaseUrl,
 } from "../lib/agent-model-token-materializer.js";
 import {
+  buildSafeDefaultAgent,
+  SAFE_DEFAULT_AGENT_ID,
   gatewayAgentRoster,
   platformOpenAiEmbeddingMemorySearch,
   platformOpenAiEmbeddingsEnabled,
@@ -24,6 +26,8 @@ import { clusterIsolatedGateway, localStateStoreKind, localStateStorePath, openc
 import { applyConnectorApprovalDelivery } from "../lib/openclaw-connector-approvals.js";
 import { projectIsolatedMattermostRootEndpoint } from "@octogee/core/system-config-invariants";
 import { platformBrokerProviderDeclarations } from "../lib/system-config-invariants.js";
+import { userClaimSlug } from "@octogee/shared/server/user-claim";
+import { disableSystemConfigWatch, isSystemConfigWatchDisabled } from "../lib/system-config-watch-state.js";
 import { openClawConfigPath } from "../lib/openclaw-config-path.js";
 import {
   OPENAI_PLATFORM_PROVIDER_ID,
@@ -987,7 +991,56 @@ export async function materializeBrokerProfilesBeforeBoot(
   }
 }
 
+function prepareHeldCandidateConfig(template: string, stateRoot: string): OpenClawConfig {
+  const config = JSON.parse(fs.readFileSync(template, "utf8")) as OpenClawConfig;
+  applyPreBootPatches(config, process.env, log, { stateStore: "absent" });
+  const { id: _id, ...anchor } = buildSafeDefaultAgent({ ...process.env, OPENCLAW_DIR: stateRoot });
+  const agents = ensureNullishObjectProperty(config, "agents");
+  if (!agents) throw new Error("Fresh Builder template has invalid agents");
+  delete agents.list;
+  agents.ownership = "explicit";
+  agents.entries = { [SAFE_DEFAULT_AGENT_ID]: anchor };
+  const defaults = ensureNullishObjectProperty(agents, "defaults");
+  if (!defaults) throw new Error("Fresh Builder template has invalid agent defaults");
+  defaults.authInheritance = { agentId: SAFE_DEFAULT_AGENT_ID };
+  defaults.systemAgent = { agentId: SAFE_DEFAULT_AGENT_ID };
+  config.bindings = [];
+  for (const channel of Object.values(ensureNullishObjectProperty(config, "channels") ?? {})) {
+    if (!isPlainObject(channel)) throw new Error("Fresh Builder template has an invalid channel");
+    channel.enabled = false;
+    for (const account of Object.values(ensureNullishObjectProperty(channel, "accounts") ?? {})) {
+      if (!isPlainObject(account)) throw new Error("Fresh Builder template has an invalid account");
+      account.enabled = false;
+    }
+  }
+  const cron = ensureNullishObjectProperty(config, "cron");
+  if (!cron) throw new Error("Fresh Builder template has invalid cron configuration");
+  cron.enabled = false;
+  if (isPlainObject(config.talk)) config.talk.agentId = SAFE_DEFAULT_AGENT_ID;
+  return config;
+}
+
+async function seedHeldCandidate(template: string): Promise<void> {
+  const stateRoot = openclawStateRoot(process.env);
+  const slug = userClaimSlug();
+  if (!slug || process.env.GATEWAY_RUNTIME_KIND !== "gce-vm") throw new Error("Held Builder seed requires its candidate VM claim");
+  if (isSystemConfigWatchDisabled(stateRoot, slug)) {
+    if (!fs.existsSync(CONFIG_PATH)) throw new Error("Held Builder seed lost its runtime configuration");
+    return;
+  }
+  fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true, mode: 0o700 });
+  writeConfigAtomically(CONFIG_PATH, prepareHeldCandidateConfig(template, stateRoot));
+  await disableSystemConfigWatch(stateRoot, slug, { runtimeProjection: true });
+}
+
 async function main(): Promise<void> {
+  const heldTemplate = process.argv.indexOf("--durable-rebuild-template");
+  if (heldTemplate !== -1) {
+    const template = process.argv[heldTemplate + 1];
+    if (!template) throw new Error("Held Builder startup requires a configuration template");
+    await seedHeldCandidate(template);
+    return;
+  }
   let configRaw: string;
   try {
     configRaw = fs.readFileSync(CONFIG_PATH, "utf-8");

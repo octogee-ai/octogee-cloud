@@ -1149,6 +1149,33 @@ describe("surge OpenClaw process supervisor", () => {
 });
 
 describe("Native prelaunch boot mode", () => {
+  it("keeps a fresh rebuild stopped even with a stale readiness marker and a normal permit request", async () => {
+    const openclawDir = await temporaryOpenClawDir(), podUid = "native-candidate";
+    const socketPath = path.join(os.tmpdir(), `oc-gate-${randomUUID()}.sock`);
+    const readiness = createSurgeReadinessGate(openclawDir, podUid);
+    await readiness.release({ targetPodUid: podUid });
+    const spawnOpenClaw = vi.fn(() => new FakeChild());
+    let promoted = false;
+    const supervisor = await startSurgeOpenClawSupervisor({ openclawDir, podUid, socketPath, log: () => {},
+      durableRebuildHeld: true, spawnOpenClaw, prepareTarget: async () => {}, prepareDatabases: async () => {},
+      probeHealthz: async () => spawnOpenClaw.mock.results.at(-1)?.value.alive === true,
+      assertDurableRebuildPromoted: async () => {
+        if (!promoted) throw new Error("Durable rebuild candidate requires signed restore");
+      },
+    });
+    try {
+      const client = createSurgeOpenClawProcessSupervisorClient(openclawDir, { socketPath });
+      await expect(client.status()).resolves.toMatchObject({ role: "normal", mode: "held", phase: "held" });
+      await expect(client.permitNormal()).rejects.toThrow("Durable rebuild candidate requires signed restore");
+      expect(spawnOpenClaw).not.toHaveBeenCalled();
+      await expect(readiness.released()).resolves.toBe(false);
+      promoted = true;
+      await expect(client.permitNormal()).resolves.toMatchObject({ phase: "running" });
+      expect(spawnOpenClaw).toHaveBeenCalledOnce();
+      await expect(readiness.released()).resolves.toBe(false);
+    } finally { await supervisor.stop(); }
+  });
+
   it("holds startup when prelaunch authority changes during retained-store preparation", async () => {
     const openclawDir = await temporaryOpenClawDir(), podUid = "native-pod";
     const spawnOpenClaw = vi.fn(() => new FakeChild());

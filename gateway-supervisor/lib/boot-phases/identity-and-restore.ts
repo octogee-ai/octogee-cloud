@@ -19,6 +19,7 @@ export async function resolveUserIdentity(
   options: {
     gatewayClass: GatewayClass;
     gatewayId: string;
+    onDurableRebuildHeld?: () => void;
     signal?: AbortSignal;
   },
 ): Promise<string> {
@@ -35,7 +36,8 @@ export async function resolveUserIdentity(
       signal: options.signal,
     });
     if (result.status === 0) {
-      const builderSlug = result.stdout.trim();
+      const [builderSlug, mode] = result.stdout.trim().split("\n");
+      if (mode === "durable-rebuild-held") options.onDurableRebuildHeld?.();
       deps.log(`Pre-boot: User identity claimed for ${builderSlug}`);
       return builderSlug;
     }
@@ -146,6 +148,7 @@ export async function restoreOrSeedRuntimeState(
     gatewayId: string;
     builderSlug: string;
     openclawConfigPath: string;
+    durableRebuildHeld?: boolean;
     signal?: AbortSignal;
   },
 ): Promise<void> {
@@ -155,6 +158,18 @@ export async function restoreOrSeedRuntimeState(
       deps.fs.copyFile(deps.paths.openclawTemplate, options.openclawConfigPath);
       deps.log(`openclaw.json copied from raw template (gatewayId=${options.gatewayId})`);
     }
+    return;
+  }
+
+  if (options.durableRebuildHeld) {
+    await runUntilSuccess(deps, {
+      script: BOOT_ENTRYPOINTS.preBootConfig,
+      args: ["--durable-rebuild-template", deps.paths.openclawTemplate],
+      startMessage: "Pre-boot: preparing the held fresh Builder configuration",
+      retryMessage: "Pre-boot: held fresh Builder configuration failed",
+      fatalExitCode: 1,
+      signal: options.signal,
+    });
     return;
   }
 

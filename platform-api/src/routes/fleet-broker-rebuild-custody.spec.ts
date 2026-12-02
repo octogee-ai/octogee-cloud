@@ -1,0 +1,126 @@
+import express from "express";
+import rateLimit from "express-rate-limit";
+import request from "supertest";
+import { describe, expect, it, vi } from "vitest";
+import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
+import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
+import { gatewayVmPodName } from "@octogee/shared/types/glm";
+import { createTenantEnforcementMiddleware } from "../middleware/tenant-enforcement.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
+
+const source = "shared-17";
+const target = "builder-alice";
+const uid = "owner-one";
+const podUid = "42";
+const podName = gatewayVmPodName(target, podUid);
+const sharedPod = "octogee-gateway-shared-17-abc-123";
+const operationId = "rebuild-id";
+const sha = "a".repeat(40);
+const now = Date.now();
+const tag = "abcdef0";
+const repo = "registry.example/octogee";
+const image = (name: string, char: string) => ({ imageRepository: `${repo}/${name}`, imageTag: `${tag}@sha256:${char.repeat(64)}` });
+const payload = { ...image("octogee-gateway", "b"), openclawSourceSha: sha,
+  profileImages: { isolated: image("octogee-gateway-builder", "c") }, gatewayEdgeImage: image("gateway-edge", "d") };
+const pinned = { release: 1, openclawSourceSha: sha, payloadHash: releasePayloadHash(payload) };
+const disk = { projectId: "test-project", zone: "test-zone", name: "target-home", id: "123",
+  source: "projects/test-project/zones/test-zone/disks/target-home", sizeGb: 10, diskType: "pd-balanced" };
+const restore = {
+  operationId, uid, slug: "alice", gatewayId: target, fromGatewayId: source, assignmentEpoch: 2,
+  attemptId: "restore-2", phase: "dispatched", claimStartedAt: now, freshRuntimeStores: true,
+  targetRelease: pinned, rebuildActivationScope: null, expectedSystemConfigCommit: sha,
+  durableRebuildHomePromotion: { sourceHome: null, targetHome: disk, sourcePodUid: "active-shared", targetInstanceId: podUid },
+};
+function root(gatewayId: string, shared: boolean) {
+  return {
+    gatewayId, createdAt: 1, createdBy: "test", updatedAt: 1, updatedBy: "test", latestRelease: 1,
+    desiredRelease: 1, liveRelease: 1, desiredStatus: "running", configSchemaVersion: 1,
+    gatewayClass: shared ? "shared" : "isolated", imageProfile: shared ? "standard" : "isolated",
+    profile: null, ownerUid: shared ? null : uid, builderSlug: shared ? null : "alice",
+  };
+}
+
+function assignment(gatewayId: string, state: string, epoch: number) {
+  return { gatewayId, uid, slug: "alice", state, epoch, source: "migrate-user", updatedByOperationId: operationId };
+}
+function fixture({ checkpoint = false, stalePod = false, genericPreparation = false, foreignFence = false, multiple = false, mounted = "alice", staleImages = false, changedEdge = false, changedRelease = false } = {}) {
+  const containers = [{ name: "gateway", ...payload.profileImages.isolated }, { name: "gateway-edge", ...payload.gatewayEdgeImage }]
+    .map(({ name, imageRepository, imageTag }) => {
+      const actualTag = changedEdge && name === "gateway-edge" ? `${tag}@sha256:${"e".repeat(64)}` : imageTag;
+      return { name, running: true, imageReference: `${imageRepository}:${actualTag}`, digests: [`${imageRepository}@${actualTag.split("@")[1]}`] };
+    });
+  const docs = {
+    [`gateways/${source}`]: { ...root(source, true), ephemeralWriter: { podUid: "active-shared", podName: sharedPod } },
+    [`gateways/${target}`]: root(target, false),
+    [`gateways/${target}/releases/1`]: { gatewayId: target, release: 1, payloadHash: pinned.payloadHash,
+      payload: changedRelease ? { ...payload, openclawSourceSha: "e".repeat(40) } : payload },
+    [`glmGateways/${source}`]: { docKind: "runtime", gatewayId: source, lifecycle: "serving", release: 1, heartbeat: { mountedCustomers: [mounted] } },
+    [`glmGateways/${target}`]: { docKind: "runtime", gatewayId: target, lifecycle: "provisioning", release: 1, runtime: "gce-vm",
+      vm: { status: "RUNNING", instanceId: podUid, startedAt: now - 1000 },
+      vmImages: { instanceId: podUid, observedAt: now - (staleImages ? 2000 : 500), containers },
+      vmHome: { durableRebuildCandidate: { phase: "preparing", uid, sourceGatewayId: source, sourceAssignmentEpoch: 1,
+        targetRelease: pinned, instanceId: podUid, home: disk } },
+      heartbeat: { mountedCustomers: [], openclawProcess: { state: "held", migrationId: `mig-${operationId}` } } },
+    [`gateways/${source}/assignments/${uid}`]: assignment(source, checkpoint ? "serving" : "quiescing", 1),
+    ...(multiple ? { [`gateways/${source}/assignments/other`]: { ...assignment(source, "serving", 1), uid: "other", slug: "betty" } } : {}),
+    ...(!genericPreparation ? {
+      [`gateways/${target}/assignments/${uid}`]: assignment(target, "migrating", 2),
+      [`glmOperations/${operationId}`]: { id: operationId, kind: "migrate-user", status: "running", startedAt: now, steps: [],
+        input: { uid, userSlug: "alice", fromGatewayId: source, toGatewayId: target, durableRebuild: true, targetRelease: pinned, targetInstanceId: podUid, expectedSourceEpoch: 1 },
+        restoreAttempt: restore },
+    } : {}),
+    [`users/${uid}`]: { username: "alice", provisioning: { openclaw: { gatewayId: source,
+      ...(!genericPreparation ? { restoreFence: foreignFence ? { ...restore, attemptId: "foreign" } : restore } : {}) } } },
+  };
+  const store = createDocumentFixtureStore(docs);
+  const createBlobSignedUrl = vi.fn(async () => ({ url: "http://local.invalid/blob", method: "GET" as const, gcsPath: "fixture", expiresAt: new Date(now).toISOString() }));
+  const app = express();
+  app.disable("x-powered-by");
+  app.use(rateLimit({ windowMs: 60_000, limit: 100 }));
+  app.use(express.json());
+  app.use((req, _res, next) => {
+    req.boundTenant = checkpoint
+      ? { kind: "gateway", saName: "gateway", gatewayId: source, podName: sharedPod, podUid: stalePod ? "stale" : "active-shared" }
+      : { kind: "gateway", saName: "gateway", gatewayId: target, ownerUid: uid, podName, podUid: stalePod ? "43" : podUid };
+    next();
+  });
+  app.use(createTenantEnforcementMiddleware({ readFlowGateway: async () => null, store, onDenied: async () => {} }));
+  app.use("/internal/fleet", createFleetBrokerRoutes({ store, createBlobSignedUrl,
+    readBlobMetadata: async () => ({ generation: "10", size: "4", md5Hash: "a".repeat(22) + "==" }) }));
+  return { app, store, createBlobSignedUrl };
+}
+
+describe("Builder rebuild broker custody", () => {
+  it.each([false, true])("records the Shared checkpoint only for the published unowned writer (stale=%s)", async stalePod => {
+    const { app, store } = fixture({ checkpoint: true, stalePod });
+    await request(app).post("/internal/fleet/system-config-status")
+      .send({ gatewayId: source, revisionId: source, status: { state: "clean", acceptedCommit: sha } }).expect(204);
+    const checkpoint = (await store.fleetRegistry.get(source))?.heartbeat.configStatus?.acceptedCheckpoint;
+    if (stalePod) expect(checkpoint).toBeUndefined();
+    else expect(checkpoint).toMatchObject({ uid, assignmentEpoch: 1, commit: sha, podUid: "active-shared" });
+  });
+
+  it.each([{ multiple: true }, { mounted: "former-owner" }])("declines ambiguous Shared config telemetry %j", async state => {
+    const { app, store } = fixture({ checkpoint: true, ...state });
+    await request(app).post("/internal/fleet/system-config-status")
+      .send({ gatewayId: source, revisionId: source, status: { state: "clean", acceptedCommit: sha } }).expect(204);
+    expect((await store.fleetRegistry.get(source))?.heartbeat.configStatus?.acceptedCheckpoint).toBeUndefined();
+  });
+
+  it("authorizes exact cold-candidate pre-ack blob materialization, without opening ordinary download or another tenant", async () => {
+    const { app, createBlobSignedUrl } = fixture();
+    const materialize = (slug: string) => request(app).post("/internal/fleet/blob/materialization/read-url")
+      .send({ gatewayId: target, slug, workspace: true, path: "assets/file.bin", size: 4, sha256: sha.padEnd(64, "a") });
+    await materialize("alice").expect(200);
+    expect(createBlobSignedUrl).toHaveBeenCalledWith({ gcsPath: `customers/alice/.objects/${sha.padEnd(64, "a")}`, action: "read", generation: "10" });
+    await materialize("betty").expect(403);
+    await request(app).post("/internal/fleet/blob/download-url").send({ gatewayId: target, slug: "alice", path: "assets/file.bin" }).expect(403);
+  });
+
+  it.each([{ stalePod: true }, { genericPreparation: true }, { foreignFence: true }, { staleImages: true }, { changedEdge: true }, { changedRelease: true }])("refuses blob signing without exact restore custody %j", async opts => {
+    const { app, createBlobSignedUrl } = fixture(opts);
+    await request(app).post("/internal/fleet/blob/materialization/read-url")
+      .send({ gatewayId: target, slug: "alice", workspace: true, path: "assets/file.bin", size: 4, sha256: "a".repeat(64) }).expect(403);
+    expect(createBlobSignedUrl).not.toHaveBeenCalled();
+  });
+});

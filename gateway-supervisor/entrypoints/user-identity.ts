@@ -15,7 +15,7 @@ export const USER_IDENTITY_FATAL_EXIT = 2;
 export const USER_IDENTITY_REBOUND_EXIT = 72;
 
 export type UserIdentityBootResult =
-  | { exitCode: 0; builderSlug: string }
+  | { exitCode: 0; builderSlug: string; durableRebuildHeld?: true }
   | { exitCode: 1 | typeof USER_IDENTITY_FATAL_EXIT | typeof USER_IDENTITY_REBOUND_EXIT };
 
 export function checkCheckpointIdentity(
@@ -59,7 +59,8 @@ export async function resolveUserIdentityBoot(input: {
   }
   try {
     const claim = writeUserClaim(openclawDir, userClaimFromIdentity(identity, input.now()));
-    return { exitCode: 0, builderSlug: claim.builderSlug };
+    return { exitCode: 0, builderSlug: claim.builderSlug,
+      ...(identity.bootMode === "durable-rebuild-held" ? { durableRebuildHeld: true } : {}) };
   } catch (error) {
     if (!(error instanceof UserClaimError)) throw error;
     input.log(`[builder-identity] FATAL: ${error.message}`);
@@ -77,7 +78,7 @@ export async function runUserIdentityEntrypoint(input: Parameters<typeof resolve
   const result = await resolveUserIdentityBoot(input);
   if (result.exitCode !== 0) return result.exitCode;
   await new Promise<void>((resolve, reject) => {
-    input.stdout.write(`${result.builderSlug}\n`, (error) => (error ? reject(error) : resolve()));
+    input.stdout.write(`${result.builderSlug}\n${result.durableRebuildHeld ? "durable-rebuild-held\n" : ""}`, (error) => (error ? reject(error) : resolve()));
   });
   return 0;
 }
@@ -93,7 +94,7 @@ export async function main(): Promise<void> {
   const exitCode = await runUserIdentityEntrypoint({
     env: process.env,
     fetchIdentity: async () => {
-      const identity = await client.builderIdentity();
+      const identity = await client.builderIdentity(process.env.GATEWAY_RUNTIME_KIND === "gce-vm" ? { durableRebuildHeld: true } : undefined);
       if (checkpointClaim && !checkCheckpointIdentity(checkpointClaim, identity, await client.assignmentRoster())) {
         throw new FleetBrokerHttpError("checkpoint claim differs from the gateway assignment", 403, GATEWAY_BINDING_MISMATCH_REASON);
       }

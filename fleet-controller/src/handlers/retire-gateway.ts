@@ -34,7 +34,7 @@ export interface RetireGatewayDeps {
 
   revokeAgentStoreCredentials: (gatewayId: string, assertCurrent: () => Promise<void>) => Promise<void>;
 
-  deleteGlmGateway: (gatewayId: string) => Promise<void>;
+  deleteGlmGateway: (gatewayId: string, claim: { operationId: string; version: number }) => Promise<void>;
 
 
 
@@ -183,7 +183,7 @@ export function createRetireGatewayHandler(deps: RetireGatewayDeps): OperationHa
       );
     }
 
-    const cleanupFailure = await cleanupGatewayRecords(ctx, deps, gatewayId);
+    const cleanupFailure = await cleanupGatewayRecords(ctx, deps, gatewayId, { operationId: op.id, version: retirementClaimVersion });
     if (cleanupFailure) return cleanupFailure;
 
     await syncFleetIngress(ctx, deps);
@@ -332,9 +332,11 @@ async function cleanupGatewayRecords(
   ctx: OperationContext,
   deps: RetireGatewayDeps,
   gatewayId: string,
+  claim: { operationId: string; version: number },
 ): Promise<OperationResult | null> {
   const result = await runReportedStep(ctx, deps, "cleanup", async () => {
-    await deps.deleteGlmGateway(gatewayId);
+    await ctx.assertActiveClaim?.();
+    await deps.deleteGlmGateway(gatewayId, claim);
   });
   return result.ok
     ? null

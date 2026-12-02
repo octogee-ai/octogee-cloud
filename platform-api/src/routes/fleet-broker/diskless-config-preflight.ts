@@ -1,0 +1,178 @@
+import type { Request, Response } from "express";
+import { giteaApi } from "@octogee/core/git-host/gitea-client";
+import { workspaceGiteaOrg, systemConfigRepoName } from "@octogee/core/gitea-naming";
+import { readDisklessSharedFreshPreflight, unsettledUserFences, type DisklessSharedRecoveryInput } from "@octogee/core/fleet-state";
+import { collectStoredProjectAgentStates } from "@octogee/core/user-snapshot-mapping";
+import type { PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
+import { portableAgentPreferenceConfig } from "@octogee/shared/types/agent-import";
+import { isValidUsername, projectAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
+import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
+import { readGatewayArtifactInStore } from "@octogee/core/gateway-live-release";
+import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
+import { gatewayVmPodName } from "@octogee/shared/types/glm";
+import { FORBIDDEN, type GatewayBinding } from "./auth.js";
+
+function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+async function readAcknowledgedPreferences(slug: string, expectedCommit: string, agentIds: readonly string[], includeDefaults = false) {
+  const org = workspaceGiteaOrg(slug);
+  const repo = systemConfigRepoName();
+  const readHead = async () => record(record(await giteaApi(org, `${repo}/branches/main`, "GET", undefined, AbortSignal.timeout(10_000))).commit).id;
+  if (await readHead() !== expectedCommit) throw new Error("Gitea durable config revision changed");
+  const config = record(await giteaApi(org, `${repo}/contents/openclaw.json?ref=${expectedCommit}`, "GET", undefined, AbortSignal.timeout(10_000)));
+  if (config.type !== "file" || config.encoding !== "base64" || typeof config.content !== "string" || config.content.length > 2 * 1024 * 1024 ||
+      await readHead() !== expectedCommit) throw new Error("Gitea durable config readback did not match its required revision");
+  const value = JSON.parse(Buffer.from(config.content, "base64").toString("utf8")) as unknown;
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Gitea durable config is not an object");
+  return portableAgentPreferenceConfig(value as Record<string, unknown>, agentIds, includeDefaults);
+}
+
+function targetReleaseScope(value: unknown) {
+  const { release, payloadHash, openclawSourceSha } = record(value);
+  if (typeof release !== "number" || !Number.isSafeInteger(release) ||
+      typeof payloadHash !== "string" || !/^[a-f0-9]{64}$/.test(payloadHash) ||
+      typeof openclawSourceSha !== "string" || !/^[a-f0-9]{40}$/.test(openclawSourceSha)) return null;
+  return { release, payloadHash, openclawSourceSha };
+}
+
+function validSlug(value: unknown): value is string {
+  return typeof value === "string" && isValidUsername(value);
+}
+
+function preflightScope(body: unknown, gatewayId: string): DisklessSharedRecoveryInput | null {
+  const request = record(body);
+  const { uid, slug, migrationId, fromGatewayId, claimStartedAt } = request;
+  const targetRelease = targetReleaseScope(request.targetRelease);
+  if (typeof uid !== "string" || !uid || uid.length > 128 || uid.includes("/") || !validSlug(slug) ||
+      typeof migrationId !== "string" || !/^mig-[A-Za-z0-9_-]{1,180}$/.test(migrationId) ||
+      typeof fromGatewayId !== "string" || !fromGatewayId || !Number.isSafeInteger(claimStartedAt) ||
+      typeof claimStartedAt !== "number" || !targetRelease) return null;
+  return { uid, slug, migrationId, operationId: migrationId.slice(4), fromGatewayId, toGatewayId: gatewayId,
+    claimStartedAt, targetRelease };
+}
+
+export async function readBrokeredDisklessConfigPreflight(
+  store: PlatformStateStore, bound: GatewayBinding, req: Request, res: Response,
+): Promise<void> {
+  const input = preflightScope(req.body.disklessConfigPreflight, bound.gatewayId);
+  if (!input || !bound.podUid || bound.ownerUid !== undefined) {
+    res.status(403).json(FORBIDDEN);
+    return;
+  }
+  try {
+    const scope = await readDisklessSharedFreshPreflight({ store }, input);
+    if (!scope || scope.targetPodUid !== bound.podUid || scope.configRevision !== req.body.disklessConfigPreflight.expectedSystemConfigCommit) {
+      res.status(403).json(FORBIDDEN);
+      return;
+    }
+    const projects = await collectStoredProjectAgentStates(store, input.uid, input.slug);
+    const agentIds = [workspaceDefaultAgentId(input.slug), ...projects.map(project => projectAgentId(input.slug, project.projectId))];
+    const desired = await readAcknowledgedPreferences(input.slug, scope.configRevision, agentIds);
+    const observed = await readDisklessSharedFreshPreflight({ store }, input);
+    if (observed?.targetPodUid !== scope.targetPodUid || observed.configRevision !== scope.configRevision) {
+      res.status(403).json(FORBIDDEN);
+      return;
+    }
+    res.json({ desired, agentIds, configRevision: scope.configRevision });
+  } catch {
+    res.status(409).json({ error: "diskless_config_preflight_unavailable" });
+  }
+}
+
+function boundIsolatedInstance(bound: GatewayBinding, instanceId: unknown): instanceId is string {
+  return Boolean(bound.podUid && typeof instanceId === "string" && /^\d+$/.test(instanceId) &&
+    bound.podName === gatewayVmPodName(bound.gatewayId, instanceId));
+}
+
+function isolatedScope(body: unknown, bound: GatewayBinding) {
+  const request = record(body);
+  const { uid, slug, expectedSystemConfigCommit, fromGatewayId, sourceAssignmentEpoch, targetInstanceId } = request;
+  const targetRelease = targetReleaseScope(request.targetRelease);
+  if (typeof uid !== "string" || !uid || bound.ownerUid !== uid || !validSlug(slug) ||
+      typeof expectedSystemConfigCommit !== "string" || !/^[a-f0-9]{40}$/.test(expectedSystemConfigCommit) ||
+      typeof fromGatewayId !== "string" || !fromGatewayId || fromGatewayId === bound.gatewayId ||
+      !Number.isSafeInteger(sourceAssignmentEpoch) || !boundIsolatedInstance(bound, targetInstanceId) || !targetRelease) return null;
+  return { uid, slug, expectedSystemConfigCommit, fromGatewayId, sourceAssignmentEpoch, targetInstanceId, targetRelease, gatewayId: bound.gatewayId };
+}
+
+type IsolatedScope = NonNullable<ReturnType<typeof isolatedScope>>;
+
+async function sourceAuthorizesPreflight(tx: PlatformStateTransaction, scope: IsolatedScope): Promise<boolean> {
+  const { uid, slug, fromGatewayId, sourceAssignmentEpoch, expectedSystemConfigCommit } = scope;
+  const [user, source, assignment] = await Promise.all([
+    tx.users.records.get(uid), tx.fleetRegistry.get(fromGatewayId), tx.gateways.assignments.get(fromGatewayId, uid),
+  ]);
+  if (user?.slug !== slug || user.gateway?.gatewayId !== fromGatewayId || assignment?.slug !== slug ||
+      assignment.state !== "serving" || assignment.epoch !== sourceAssignmentEpoch ||
+      unsettledUserFences(user.fences).length > 0) return false;
+  return sourceConfigMatches(source, expectedSystemConfigCommit);
+}
+
+function sourceConfigMatches(source: Awaited<ReturnType<PlatformStateTransaction["fleetRegistry"]["get"]>>, expectedCommit: string) {
+  if (source?.runtime === "cluster") return true;
+  const config = record(source?.heartbeat.configStatus);
+  return source?.runtime === "gce-vm" && config.state === "clean" && config.acceptedCommit === expectedCommit;
+}
+
+async function candidateReleaseMatches(tx: PlatformStateTransaction, scope: IsolatedScope): Promise<boolean> {
+  const { gatewayId, targetRelease: { release, openclawSourceSha, payloadHash }, uid, slug } = scope;
+  const [root, empty, artifact] = await Promise.all([
+    tx.gateways.roots.get(gatewayId), tx.gateways.assignments.isEmpty(gatewayId),
+    readGatewayArtifactInStore(tx, gatewayId, release),
+  ]);
+  return root?.gatewayClass === "isolated" && root.ownerUid === uid && root.builderSlug === slug &&
+    root.allocation?.claimedByUid === uid && empty && root.liveRelease === release && root.desiredRelease === release &&
+    !root.runtimeRestartFence && !root.retirementClaim && artifact?.openclawSourceSha === openclawSourceSha &&
+    releasePayloadHash(artifact) === payloadHash;
+}
+
+async function heldCandidateMatches(tx: PlatformStateTransaction, scope: IsolatedScope): Promise<boolean> {
+  const { gatewayId, targetInstanceId, targetRelease } = scope;
+  const runtime = await tx.fleetRegistry.get(gatewayId);
+  if (runtime?.runtime !== "gce-vm" || runtime.vm?.instanceId !== targetInstanceId || runtime.release !== targetRelease.release ||
+      runtime.heartbeat.openclawProcess?.state !== "held" || runtime.heartbeat.openclawProcess.migrationId !== null ||
+      runtime.heartbeat.mountedCustomers.length !== 0) return false;
+  return candidateCustodyMatches(readDurableRebuildCandidateHome(runtime), scope);
+}
+
+function candidateCustodyMatches(candidate: ReturnType<typeof readDurableRebuildCandidateHome>, scope: IsolatedScope): boolean {
+  const { uid, targetInstanceId, fromGatewayId, sourceAssignmentEpoch, targetRelease } = scope;
+  return candidate?.phase === "preparing" && candidate.uid === uid && candidate.instanceId === targetInstanceId &&
+    candidate.sourceGatewayId === fromGatewayId && candidate.sourceAssignmentEpoch === sourceAssignmentEpoch &&
+    sameRelease(candidate.targetRelease, targetRelease);
+}
+
+function sameRelease(a: IsolatedScope["targetRelease"], b: IsolatedScope["targetRelease"]): boolean {
+  return a.release === b.release && a.openclawSourceSha === b.openclawSourceSha && a.payloadHash === b.payloadHash;
+}
+
+export async function readBrokeredIsolatedConfigPreflight(
+  store: PlatformStateStore, bound: GatewayBinding, req: Request, res: Response,
+): Promise<void> {
+  const scope = isolatedScope(req.body?.isolatedConfigPreflight, bound);
+  if (!scope) {
+    res.status(403).json(FORBIDDEN);
+    return;
+  }
+  const { uid, slug, expectedSystemConfigCommit } = scope;
+  const authorized = () => store.transaction({ readOnly: true, label: "fleet-broker.isolated-preflight" }, async tx =>
+    (await Promise.all([sourceAuthorizesPreflight(tx, scope), candidateReleaseMatches(tx, scope), heldCandidateMatches(tx, scope)])).every(Boolean));
+  try {
+    if (!await authorized()) {
+      res.status(403).json(FORBIDDEN);
+      return;
+    }
+    const projects = await collectStoredProjectAgentStates(store, uid, slug);
+    const agentIds = [workspaceDefaultAgentId(slug), ...projects.map(project => projectAgentId(slug, project.projectId))];
+    const desired = await readAcknowledgedPreferences(slug, expectedSystemConfigCommit, agentIds, true);
+    if (!await authorized()) {
+      res.status(403).json(FORBIDDEN);
+      return;
+    }
+    res.json({ desired, agentIds, configRevision: expectedSystemConfigCommit });
+  } catch {
+    res.status(409).json({ error: "isolated_config_preflight_unavailable" });
+  }
+}

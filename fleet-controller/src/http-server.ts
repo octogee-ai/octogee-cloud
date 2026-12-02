@@ -60,6 +60,7 @@ import {
 } from "./middleware/auth.js";
 import { addAdminStateChangesRoutes } from "./state-changes-router.js";
 import { addAdminAccountRoutes } from "./admin-account-router.js";
+import { addAdminDurableRebuildRoutes, type AdminDurableRebuildDeps } from "./admin-durable-rebuild.js";
 import { addAdminDesiredPlacementRoutes } from "./desired-placement.js";
 
 const ALLOWED_ORIGINS = new Set(publicAppOriginsFromEnv());
@@ -121,6 +122,7 @@ export interface HttpServerDeps {
   }) => Promise<unknown[]>;
   releaseEnvironment?: "test" | "prod" | null;
   releaseAuthority?: CentralReleaseAuthority;
+  verifyDurableRebuildPreflight?: AdminDurableRebuildDeps["verifyPreflight"];
   readInstalledSharedRelease?: InstalledSharedReleaseReader | undefined;
   platformArtifact?: GatewayArtifact;
   controllerStartedAt?: number;
@@ -518,6 +520,8 @@ export function createHttpServer(deps: HttpServerDeps): Express {
     store: deps.store,
     log: deps.log,
   });
+
+  addAdminDurableRebuildRoutes(adminRouter, { ...deps, verifyPreflight: deps.verifyDurableRebuildPreflight });
 
   addAdminUserDirectoryRoutes(adminRouter, {
     store: deps.store,

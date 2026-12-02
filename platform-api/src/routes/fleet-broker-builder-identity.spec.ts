@@ -100,6 +100,25 @@ const prelaunchIdentity = {
 };
 
 describe("POST /internal/fleet/builder-identity", () => {
+  it("grants held Native boot to the exact candidate while refusing legacy or replacement callers", async () => {
+    const candidate = {
+      uid: "uid-bob", sourceGatewayId: "shared-1", sourceAssignmentEpoch: 1,
+      phase: "preparing", instanceId: "4242",
+      targetRelease: { release: 1, openclawSourceSha: "a".repeat(40), payloadHash: "b".repeat(64) },
+      home: { projectId: "example", zone: "example-a", name: "candidate-home", id: "92", sizeGb: 64,
+        diskType: "pd-balanced", source: "projects/example/zones/example-a/disks/candidate-home" },
+    };
+    const runtime = { ...vmRuntime, vmHome: { durableRebuildCandidate: candidate } };
+    const candidateBoot = { durableRebuildHeld: true };
+    expect((await broker(vmCaller, runtime)(candidateBoot)).body.identity).toMatchObject({ bootMode: "durable-rebuild-held" });
+    await broker(vmCaller, runtime)({}).expect(403);
+    await broker(vmCaller, runtime)({ nativeBoot: true }).expect(403);
+    await broker(vmCaller, { ...runtime, vm: { ...vmRuntime.vm, instanceId: "4243" } })(candidateBoot).expect(403);
+    const promoted = { ...runtime, vmHome: { durableRebuildCandidate: { ...candidate, phase: "promoted" } } };
+    expect((await broker(vmCaller, promoted, { firstAssignedOwner: true })({ ...candidateBoot, nativeBoot: true })).body.identity)
+      .toMatchObject({ bootMode: "normal" });
+  });
+
   it("tells an isolated gateway's computer to prelaunch while its user is still served on a shared gateway", async () => {
     const response = await broker(vmCaller, vmRuntime)({ nativeBoot: true }).expect(200);
 

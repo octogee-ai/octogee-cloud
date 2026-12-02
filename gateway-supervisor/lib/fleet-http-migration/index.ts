@@ -24,6 +24,7 @@ import {
   createPushRsyncStateHandler,
 } from "./source-export.js";
 import { createRestoreHandler, createHeldNativeSourceReconcileHandler } from "./restore.js";
+import { createDurableConfigPreflightHandler } from "./durable-config-preflight.js";
 import { createVerifyHandler } from "./verify.js";
 import { createUnmountHandler } from "./unmount.js";
 import { createCompleteSurgeHandoffHandler, createMigrationProgressHandler, createResumeHandler } from "./resume.js";
@@ -74,6 +75,7 @@ export function registerMigrationRoutes(
   app.post("/restore/:gatewayId", quota, restore);
   app.post("/held-native-source-reconcile/:gatewayId", quota, createHeldNativeSourceReconcileHandler(migrationDeps));
   app.post("/resume-restore/:gatewayId", quota, restore);
+  app.post("/durable-rebuild-preflight/:gatewayId", quota, createDurableConfigPreflightHandler(migrationDeps, processControlDeps.processGate));
   app.post("/target-import-hold/:gatewayId", quota, createTargetImportHoldWitnessHandler(migrationDeps));
   app.post("/migration-progress/:gatewayId", quota, createMigrationProgressHandler(migrationDeps));
   app.post("/resume/:gatewayId", quota, createResumeHandler(migrationDeps));

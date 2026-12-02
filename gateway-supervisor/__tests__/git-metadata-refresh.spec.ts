@@ -23,7 +23,7 @@ vi.mock("../lib/config.js", () => ({
   AGENTS_DIR: path.join(TEST_ROOT, "agents"),
 }));
 
-const { userRepositoryHasCanonicalRemote, externalizeUserGitDir, gitExec, materializeAcknowledgedWorkspaceCommit } =
+const { userRepositoryHasCanonicalRemote, externalizeUserGitDir, gitExec, materializeAcknowledgedWorkspaceCommit, readAcknowledgedWorkspaceAssetManifest } =
   await import("../lib/git.js");
 
 const CUSTOMERS_DIR = path.join(TEST_ROOT, "customers");
@@ -349,6 +349,19 @@ describe("user Git metadata refresh", () => {
     expect(() => materializeAcknowledgedWorkspaceCommit(repoDir, "workspace", canonical.head!)).toThrow("clean canonical branch");
     expect(fs.readFileSync(path.join(repoDir, "README.md"), "utf8")).toBe("unsaved local work");
     expect(() => materializeAcknowledgedWorkspaceCommit(repoDir, "another-repo", canonical.head!)).toThrow("exact canonical Gitea");
+  });
+
+  it("reads the pinned tree's regular asset manifest and rejects a locally substituted manifest", () => {
+    const manifest = JSON.stringify({ "picture.png": { type: "blob" } });
+    const assetPath = ".files/manifest.json";
+    const canonical = createCanonicalRepo({ [assetPath]: manifest });
+    temporaryRoots.push(canonical.root);
+    const repoDir = path.join(CUSTOMERS_DIR, "assetproof");
+    writeWorktree(repoDir, { [assetPath]: manifest });
+    externalizeUserGitDir(repoDir, { fetchCanonical: fetchCanonicalFrom(canonical.bare) });
+    expect(readAcknowledgedWorkspaceAssetManifest(repoDir, "workspace", canonical.head!)).toBe(manifest);
+    fs.writeFileSync(path.join(repoDir, assetPath), "{}");
+    expect(() => readAcknowledgedWorkspaceAssetManifest(repoDir, "workspace", canonical.head!)).toThrow("acknowledged canonical checkout");
   });
 
   it("advances a clean canonical branch to the exact prefetched acknowledgement", () => {

@@ -122,6 +122,7 @@ describe("first-boot VM gateway handoff", () => {
     const unused = (name: string) => vi.fn(() => { throw new Error(`the VM handoff must not call ${name}`); });
     const deps: SurgeUserHandoffDeps = {
       reportMigrationProgress: unused("reportMigrationProgress"),
+      assertLiveHandoffBuild: unused("assertLiveHandoffBuild"),
       deleteCancelledTarget: unused("deleteCancelledTarget"),
       deleteCrashLoopingPod: unused("deleteCrashLoopingPod"),
       claimCrashLoopEviction: unused("claimCrashLoopEviction"),

@@ -1,3 +1,4 @@
+import { EnvironmentBuilderRolloutConflictError } from "./environment-builder-rollout.js";
 import { SharedHeldReturnMaintenanceConflict, type SharedHeldReturnMaintenanceAdmin, type SharedHeldReturnMaintenanceCommand } from "./shared-held-return-maintenance.js";
 export { archivedSchedulerSourceImage, archiveSchedulerCustodyMatches, enqueueParkedHomeArchive, isAuthorizedHomeArchiveOrigin, planArchiveAfterBackupRelease, planReturnedHomeArchive, readParkedHomeArchiveGrant, resolveParkedHomeArchiveGrant, retainedBootPreservesScheduler, simpleHomePreparation } from "./parked-home-archive.js";
 import { bindHeldNativeStoppedOriginal, HeldNativeReturnConflict, recordHeldNativeOriginalRestart, requestHeldNativeReturnRepair, reserveHeldNativeOfflineSource, reserveNativeReturnTargetDrain,
@@ -2543,12 +2544,8 @@ export function validateDesiredStatusPatch(
 
 export function validateDeployBody(
   body: unknown,
-): { error: RolloutBodyError } | { ok: { sourceSha: string } } {
-  if (
-    !isPlainRecord(body) ||
-    Object.keys(body).length !== 1 ||
-    !releaseSourceShaFromBody(body.sourceSha)
-  ) {
+): { error: RolloutBodyError } | { ok: { sourceSha: string; environmentBuilderOwnerUid?: string } } {
+  if (!isPlainRecord(body) || !releaseSourceShaFromBody(body.sourceSha) || !validEnvironmentBuilderRolloutBody(body)) {
     return {
       error: {
         status: 400,
@@ -2556,7 +2553,14 @@ export function validateDeployBody(
       },
     };
   }
-  return { ok: { sourceSha: body.sourceSha as string } };
+  const ownerUid = body.environmentBuilderOwnerUid;
+  return { ok: { sourceSha: body.sourceSha as string, ...(typeof ownerUid === "string" ? { environmentBuilderOwnerUid: ownerUid } : {}) } };
+}
+
+function validEnvironmentBuilderRolloutBody(body: Record<string, unknown>): boolean {
+  const expected = body.environmentBuilderOwnerUid;
+  if (!Object.hasOwn(body, "environmentBuilderOwnerUid")) return Object.keys(body).length === 1;
+  return Object.keys(body).length === 2 && typeof expected === "string" && /^[^/\s]{1,128}$/u.test(expected);
 }
 
 const ADD_GATEWAY_IMAGE_FIELDS = ["imageRepository", "imageTag"] as const;
@@ -3105,6 +3109,10 @@ async function centralManifestForSourceSha(
 }
 
 function respondCentralReleaseError(res: Response, error: unknown): boolean {
+  if (error instanceof EnvironmentBuilderRolloutConflictError) {
+    res.status(409).json({ error: error.message });
+    return true;
+  }
   if (error instanceof CentralReleaseRequestError) {
     res.status(error.status).json(error.body);
     return true;
@@ -4485,8 +4493,8 @@ export function addAdminFleetRoutes(
         res.status(resolved.error.status).json(resolved.error.body);
         return;
       }
-      const { sourceSha, manifestDigest, openclawVersion, openclawSourceSha, payloadHash, payload } = resolved.ok;
-      res.json({ sourceSha, manifestDigest, openclawVersion, openclawSourceSha, payloadHash, payload });
+      const { sourceSha, manifestDigest, openclawVersion, openclawSourceSha, openclawUpstreamRef, payloadHash, payload } = resolved.ok;
+      res.json({ sourceSha, manifestDigest, openclawVersion, openclawSourceSha, openclawUpstreamRef, payloadHash, payload });
     } catch (error) {
       next(error);
     }
@@ -5433,7 +5441,8 @@ router.get(
           res.status(503).json({ error: "immutable build manifests are unavailable" });
           return;
         }
-        const { sourceSha } = validation.ok;
+        const { sourceSha, environmentBuilderOwnerUid } = validation.ok;
+        const origin = environmentBuilderOwnerUid ? "automatic" : "operator";
         const manifest = await centralManifestForSourceSha(deps.releaseAuthority, sourceSha);
         const payload = centralGatewayReleasePayload(manifest);
         const artifact = gatewayArtifactFromReleasePayload(payload);
@@ -5455,16 +5464,18 @@ router.get(
               gatewayId: id,
               sourceSha,
               manifestDigest: manifest.manifestDigest,
+              ...(environmentBuilderOwnerUid ? { environmentBuilderOwnerUid } : {}),
             },
             action: async () => appendGatewayRelease(store, {
               gateway,
               artifact,
               payload,
               createdBy: actor.uid ?? "unknown",
-              origin: "operator",
+              origin,
+              environmentBuilderOwnerUid,
               now: Date.now(),
               sourceRelease: gateway.latestRelease,
-              note: `operator deployment of ${sourceSha}`,
+              note: `${origin} deployment of ${sourceSha}`,
             }),
           });
         } catch (error) {

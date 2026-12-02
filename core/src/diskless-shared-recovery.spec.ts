@@ -1,7 +1,8 @@
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { builderActivateOperationId, DISKLESS_ACTIVATION_WRITER_EXCLUDED } from "@octogee/shared/types/isolated-operation-ids";
+import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { describe, expect, it } from "vitest";
-import { commitCutoverAtomic, commitDisklessSharedRecovery, readDisklessActivationWriterExcluded, readUserRestoreAuthoritySnapshot } from "./fleet-state.js";
+import { acknowledgeUserRestore, migrationCancellationDeferred, commitCutoverAtomic, commitDisklessSharedRecovery, readDisklessActivationWriterExcluded, readDisklessSharedFreshPreflight, readUserRestoreAuthoritySnapshot } from "./fleet-state.js";
 
 const NOW = 10_000;
 const uid = "uid-alice";
@@ -10,7 +11,10 @@ const fromGatewayId = "builder-alice";
 const toGatewayId = "shared-blue";
 const operationId = "builder-return-builder-alice-g1";
 const migrationId = `mig-${operationId}`;
-const input = { uid, slug, fromGatewayId, toGatewayId, operationId, migrationId, claimStartedAt: 9_000 };
+const artifact = { imageRepository: "registry.example/octogee-gateway", imageTag: "abcdef0@sha256:" + "b".repeat(64),
+  openclawSourceSha: "c".repeat(40) };
+const targetRelease = { release: 1, openclawSourceSha: artifact.openclawSourceSha, payloadHash: releasePayloadHash(artifact) };
+const input = { uid, slug, fromGatewayId, toGatewayId, operationId, migrationId, targetRelease, claimStartedAt: 9_000 };
 const commits = { workspace: "a".repeat(40) };
 const agentId = "octogee-alice-coach";
 
@@ -39,7 +43,7 @@ async function harness(excluded = true, workspaceEpoch = 4) {
       uid, slug, gatewayId: fromGatewayId, state: "serving", source: "migrate-user", epoch: 4, createdAt: 1, updatedAt: 1,
     }],
     [`glmGateways/${toGatewayId}`, {
-      docKind: "runtime", gatewayId: toGatewayId, release: 1, lifecycle: "serving",
+      docKind: "runtime", gatewayId: toGatewayId, openclawHealthyBuild: artifact.openclawSourceSha, release: 1, lifecycle: "serving",
       heartbeat: { status: "ready", lastHeartbeatAt: 9_900, mountedCustomers: [] },
       kubernetes: { status: "ready", totalPods: 1, readyPods: 1, observedAt: 9_900 },
     }],
@@ -51,6 +55,10 @@ async function harness(excluded = true, workspaceEpoch = 4) {
         snapshot: { version: 1, operationId: "checkpoint-alice", agentIds: [agentId], jobs: [], scratch: [] } },
     }],
   ]);
+  for (const gatewayId of [fromGatewayId, toGatewayId]) {
+    docs.set(`gateways/${gatewayId}/releases/1`, { gatewayId, release: 1, payload: artifact,
+      payloadHash: targetRelease.payloadHash, createdBy: "test", createdAt: 1, sourceRelease: null, note: null });
+  }
   const store = createDocumentFixtureStore(docs);
   await store.journal.operations.create({
     id: operationId, kind: "migrate-user", status: "running", origin: "automatic",
@@ -65,6 +73,12 @@ async function harness(excluded = true, workspaceEpoch = 4) {
 }
 
 describe("atomic diskless Shared recovery", () => {
+  it("defers cancellation once the planned rebuild owns a saved source", () => {
+    const operation = { id: operationId, input: { durableRebuild: true, uid, fromGatewayId, toGatewayId } };
+    expect(migrationCancellationDeferred(operation, operationId)).toBe(false);
+    expect(migrationCancellationDeferred({ ...operation, sourceRuntimeRecovery: { kind: "durable-rebuild", savedAt: NOW } }, operationId)).toBe(true);
+  });
+
   it("publishes exactly one new assignment with a restore fence and reuses immutable checkpoints on retry", async () => {
     const { deps, store } = await harness();
     const result = await commitDisklessSharedRecovery(deps, input);
@@ -76,6 +90,78 @@ describe("atomic diskless Shared recovery", () => {
     expect(await readUserRestoreAuthoritySnapshot(deps, { uid, slug, gatewayId: toGatewayId })).toMatchObject({ migrationId, assignmentEpoch: 5 });
     expect(await store.users.scheduleTransfers.listUnrestored()).toEqual([]);
     await expect(commitDisklessSharedRecovery(deps, input)).resolves.toEqual(result);
+  });
+
+  it.each(["original", "another-pod"])("journals only the excluded writer's confirmed config revision (%s)", async podUid => {
+    const { docs, store, deps } = await harness();
+    docs.set(`glmGateways/${fromGatewayId}`, { docKind: "runtime", gatewayId: fromGatewayId, release: 1, lifecycle: "serving",
+      heartbeat: { status: "ready", mountedCustomers: [], lastHeartbeatAt: 8_000, configStatus: {
+        acceptedCheckpoint: { uid, assignmentEpoch: 4, observedAt: 8_000, podUid, commit: "f".repeat(40) },
+      } } });
+    await commitDisklessSharedRecovery(deps, input);
+    const intent = (await store.journal.operations.get(operationId))!.restoreAttempt!;
+    if (podUid === "original") expect(intent.sourceConfigCheckpoint).toMatchObject({ commit: "f".repeat(40), observedAt: 8_000 });
+    else expect(intent).not.toHaveProperty("sourceConfigCheckpoint");
+  });
+
+  it("refuses to attach a retained store to a different build before moving the assignment", async () => {
+    const { docs, deps, store } = await harness();
+    const key = `gateways/${fromGatewayId}/releases/1`;
+    const previous = { ...artifact, imageTag: "abcdef0@sha256:" + "e".repeat(64) };
+    docs.set(key, { ...docs.get(key)!, payload: previous, payloadHash: releasePayloadHash(previous) });
+    await expect(commitDisklessSharedRecovery(deps, input)).rejects.toThrow(/fresh stores/);
+    expect(await store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
+  });
+
+  it("binds a terminated cross-build source checkpoint and the exact native-validated Shared pod before moving custody", async () => {
+    const { docs, deps, store } = await harness();
+    const key = `gateways/${fromGatewayId}/releases/1`;
+    const previous = { ...artifact, imageTag: "abcdef0@sha256:" + "e".repeat(64), openclawSourceSha: "a".repeat(40) };
+    docs.set(key, { ...docs.get(key)!, payload: previous, payloadHash: releasePayloadHash(previous) });
+    docs.set(`glmGateways/${fromGatewayId}`, { docKind: "runtime", gatewayId: fromGatewayId, release: 1, lifecycle: "serving",
+      heartbeat: { status: "unreachable", mountedCustomers: [], lastHeartbeatAt: 8_000, configStatus: {
+        acceptedCheckpoint: { uid, assignmentEpoch: 4, observedAt: 8_000, podUid: "original", commit: "f".repeat(40) },
+      } } });
+    const targetKey = `glmGateways/${toGatewayId}`;
+    const target = docs.get(targetKey)!;
+    const pod = { uid: "shared-current", name: "octogee-gateway-shared-blue", replicaSetUid: "rs", nodeName: "available", instanceId: null, nodePool: null };
+    docs.set(targetKey, { ...target, kubernetes: { ...(target.kubernetes as object), pods: [pod] } });
+    const preflight = await readDisklessSharedFreshPreflight(deps, input);
+    expect(preflight).toEqual({ configRevision: "f".repeat(40), targetPodUid: "shared-current" });
+    await expect(commitDisklessSharedRecovery(deps, { ...input,
+      freshPreflight: { ...preflight!, targetPodUid: "replaced", configOmissions: [] } })).rejects.toThrow(/preflight changed/);
+    expect(await store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
+    const freshPreflight = { ...preflight!, configOmissions: [] };
+    const result = await commitDisklessSharedRecovery(deps, { ...input, freshPreflight });
+    expect(result.freshPreflight).toEqual(freshPreflight);
+    expect(await store.gateways.assignments.get(fromGatewayId, uid)).toBeNull();
+    expect(await readUserRestoreAuthoritySnapshot(deps, { uid, slug, gatewayId: toGatewayId }))
+      .toMatchObject({ freshRuntimeStores: true, expectedSystemConfigCommit: freshPreflight.configRevision });
+    await expect(commitDisklessSharedRecovery(deps, input)).resolves.toEqual(result);
+  });
+
+  it("holds a fresh isolated restore to its dispatched owner and verified native-store receipt", async () => {
+    const { deps, store, docs } = await harness();
+    await commitDisklessSharedRecovery(deps, input);
+    docs.set(`gateways/${toGatewayId}`, root(toGatewayId, true));
+    const op = (await store.journal.operations.get(operationId))!;
+    const attempt = { ...op.restoreAttempt!, freshRuntimeStores: true, expectedSystemConfigCommit: "f".repeat(40) };
+    await store.journal.operations.patch(operationId, { input: { ...op.input, durableRebuild: true, targetRelease }, restoreAttempt: attempt });
+    const current = (await store.users.records.get(uid))!;
+    await store.users.records.setFence(uid, "restoreFence", attempt, current.fences.restoreFence!);
+    const authority = await readUserRestoreAuthoritySnapshot(deps, { uid, slug, gatewayId: toGatewayId });
+    expect(authority).toMatchObject({ freshRuntimeStores: true, expectedSystemConfigCommit: "f".repeat(40) });
+    await expect(acknowledgeUserRestore(deps, { ...input, gatewayId: toGatewayId, attemptId: op.restoreAttempt!.attemptId as string,
+      assignmentEpoch: 5 })).rejects.toThrow(/store receipt/);
+    docs.set(`gateways/${toGatewayId}`, { ...root(toGatewayId, true), ownerUid: "another-owner" });
+    expect(await readUserRestoreAuthoritySnapshot(deps, { uid, slug, gatewayId: toGatewayId })).toBeUndefined();
+  });
+
+  it("requires the originally dispatched artifact on a restore retry", async () => {
+    const { deps } = await harness();
+    await commitDisklessSharedRecovery(deps, input);
+    await expect(commitDisklessSharedRecovery(deps, { ...input, targetRelease: { ...targetRelease, release: 2 } }))
+      .rejects.toThrow(/release/);
   });
 
   it.each([
