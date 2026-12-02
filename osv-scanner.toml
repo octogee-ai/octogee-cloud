@@ -2,3 +2,88 @@
 id = "GHSA-25mm-r35j-6hgm"
 ignoreUntil = 2026-12-15
 reason = "Reviewed 2026-12-01: published 2026-12-01; the first fixed release is tar 8.0.0 and every parent declares tar ^7. Synchronous stream extraction (tar.x({ sync: true }) without file, or a directly constructed UnpackSync) never ends after a failing entry, so a consumer awaiting completion hangs. Affected lockfiles and parents: gateway/isolated-toolchain, installed by npm ci on isolated gateways and run by the user or their agent, via firebase-tools (tar.create only) and node-gyp (async tar.extract); .github/clawhub-cli (Publish plugin workflow only) via @openclaw/plugin-inspector (x({ file, sync: true }) only). No caller in either tree uses the affected sync-stream path, so the hang is unreachable. Upgrade once a parent allows tar 8 or a patched 7.x is released. Tracking #698 and https://github.com/advisories/GHSA-25mm-r35j-6hgm."
+
+[[IgnoredVulns]]
+id = "GHSA-3wwj-8j6r-q339"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; chained in-archive symlinks let tar.x() create links that resolve outside the extraction directory. The first fixed release is tar 8.0.0 and every parent declares tar ^7. This and the other tar advisories published the same day need tar to parse an attacker-supplied archive. Affected lockfiles and parents: gateway/isolated-toolchain, installed by npm ci on isolated gateways and run by the user or their agent, via firebase-tools (tar.create of local source only) and node-gyp (async tar.extract of the Node headers tarball it downloads over HTTPS from the Node dist URL, keeping only .h and .gypi entries); .github/clawhub-cli (Publish plugin workflow only) via @openclaw/plugin-inspector (x({ file, sync: true, strict: true }) of the openclaw npm tarball after checking the registry integrity hash). Every archive these callers read is local or fetched from a pinned, integrity-checked or TLS-authenticated source; pointing node-gyp at another tarball takes the same shell access on the gateway that a write outside its extraction directory would give. No caller parses an untrusted archive, so the advisory is unreachable. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-3wwj-8j6r-q339."
+
+[[IgnoredVulns]]
+id = "GHSA-4pf9-5fpx-xmr6"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; a symlink target escapes the extraction directory through an in-archive symlink chain. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-4pf9-5fpx-xmr6."
+
+[[IgnoredVulns]]
+id = "GHSA-6wwr-g865-f46r"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; a nested symlink target escapes the extraction root. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-6wwr-g865-f46r."
+
+[[IgnoredVulns]]
+id = "GHSA-72fp-85cc-g945"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; a 4-byte zstd magic header throws an uncaught exception when the Node runtime lacks native zstd. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-72fp-85cc-g945."
+
+[[IgnoredVulns]]
+id = "GHSA-7c32-79xj-j3jp"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; a small archive exhausts memory or CPU through path-reservation bookkeeping. The first fixed release is tar 8.0.2 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-7c32-79xj-j3jp."
+
+[[IgnoredVulns]]
+id = "GHSA-98v3-7xjr-fg83"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; async extraction deadlocks when an entry's linkpath is a hierarchical relative of its own path. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-98v3-7xjr-fg83."
+
+[[IgnoredVulns]]
+id = "GHSA-ffhw-4r4q-5cwv"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; a global PAX extended header injects a linkpath into Parser entries, bypassing strict mode. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-ffhw-4r4q-5cwv."
+
+[[IgnoredVulns]]
+id = "GHSA-gvrf-jx37-rjv5"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; the lexical linkpath check lets '..' after an in-archive symlink create symlinks outside the extraction directory. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-gvrf-jx37-rjv5."
+
+[[IgnoredVulns]]
+id = "GHSA-hqgx-p3r3-2cfg"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; a backslash separator differential lets a SymbolicLink entry escape the extraction directory on non-Windows hosts. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-hqgx-p3r3-2cfg."
+
+[[IgnoredVulns]]
+id = "GHSA-jmj2-9c5q-vw73"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; entry paths ending in '/.' bypass symlink linkpath containment. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-jmj2-9c5q-vw73."
+
+[[IgnoredVulns]]
+id = "GHSA-mhqm-9wj8-w7r4"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; a nested symlink plus '..' bypasses the lexical linkpath check. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-mhqm-9wj8-w7r4."
+
+[[IgnoredVulns]]
+id = "GHSA-mpg7-vg3p-wc3m"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; newline injection in PAX extended-header records forges entry attributes. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-mpg7-vg3p-wc3m."
+
+[[IgnoredVulns]]
+id = "GHSA-p96f-8xj2-g85p"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; pending PAX size reapplication in ReadEntry smuggles a metadata body as a file. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-p96f-8xj2-g85p."
+
+[[IgnoredVulns]]
+id = "GHSA-wpwg-r92p-fjjh"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; names are cut at the first NUL with a regex that stops at line terminators, so a NUL survives into the name, crashing async extraction and creating name differentials with strip. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-wpwg-r92p-fjjh."
+
+[[IgnoredVulns]]
+id = "GHSA-qv2w-fc3h-pm27"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; the PAX size is still applied to GNU/PAX meta entries, creating an archive framing differential. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-qv2w-fc3h-pm27."
+
+[[IgnoredVulns]]
+id = "GHSA-rgjp-p5j7-w36x"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; PAX extended headers are split on newlines instead of by length, dropping records and admitting forged fields. The first fixed release is tar 8.0.0 and every parent declares tar ^7. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive. Upgrade once a parent allows tar 8. Tracking #701 and https://github.com/advisories/GHSA-rgjp-p5j7-w36x."
+
+[[IgnoredVulns]]
+id = "GHSA-ph3c-p786-j4rp"
+ignoreUntil = 2026-12-15
+reason = "Reviewed 2026-12-02: published 2026-12-02; a non-finite PAX size (Infinity) passes validation, dropping entries on extraction and throwing an uncaught exception when the entries are packed again. Fixed in tar 7.5.24, inside every parent's ^7 range. gateway/isolated-toolchain and .github/clawhub-cli stay at 7.5.22: octogee-cloud's required dependency review fails any change to a tar 7.x that still has open advisories, so its lockfiles stay at 7.5.22 until tar 8 is allowed, and .github/clawhub-cli also sets a 7-day npm min-release-age that 7.5.24 clears on 2026-12-03T17:40Z. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive or repacks extracted entries. Move the remaining lockfiles to a fixed tar and drop this entry when those blocks clear. Tracking #701 and https://github.com/advisories/GHSA-ph3c-p786-j4rp."
