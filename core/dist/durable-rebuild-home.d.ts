@@ -26,12 +26,13 @@ export interface DurableRebuildHomePromotion {
     sourcePodUid?: string;
     targetInstanceId: string;
 }
-export declare function promoteDurableRebuildHomeInTransaction(tx: PlatformStateTransaction, input: {
+type PromotionPlacement = {
     uid: string;
     fromGatewayId: string;
     gatewayId: string;
     operationId: string;
     assignmentEpoch: number;
-}, scope: DurableRebuildHomePromotion): Promise<void>;
+};
+export declare function promoteDurableRebuildHomeInTransaction(tx: PlatformStateTransaction, input: PromotionPlacement, scope: DurableRebuildHomePromotion): Promise<void>;
 export declare function readDurableRebuildRetiredHome(runtime: Pick<FleetRegistryRecord, "vmHome"> | null | undefined): RetainedUserHome | null;
 export {};

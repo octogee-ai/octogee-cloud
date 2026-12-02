@@ -80,7 +80,7 @@ export interface ControllerTaskComposition<D extends ControllerTaskDeps> {
   buildGatewayHeartbeatPollerDeps: (store: PlatformStateStore, log: (message: string) => void, privateKey: string, informer: FleetInformer) => GatewayHeartbeatPollerDeps;
   createMigrationClientUser: (store: PlatformStateStore, privateKey: string, log: (message: string) => void) => MigrationClientUser;
   buildStrandedSourceGateway: (store: PlatformStateStore, client: MigrationClientUser) => ReturnType<typeof strandedSourceGatewayCalls>;
-  resolveGatewayFleetUrl: (store: PlatformStateStore, gatewayId: string) => Promise<string>;
+  resolveGatewayFleetUrl: (store: PlatformStateStore, gatewayId: string, options?: { allowUnready: boolean }) => Promise<string>;
   createGatewayComputeClient: (store: PlatformStateStore, log: (message: string) => void) => ReturnType<typeof createGatewayVmClient>;
   migrationIdForOperation: (operationId: string) => string;
   isRecoverableGatewayRelease: (store: PlatformStateStore, gatewayId: string) => Promise<boolean>;
@@ -156,6 +156,13 @@ function adminNativeReturnOptions(deps: ControllerTaskDeps) {
 
 function stalledOperationObserverDeps<D extends ControllerTaskDeps>(controller: ControllerTaskComposition<D>, store: PlatformStateStore) {
   return { store, namespace: controller.namespace, log: controller.log, intervalMs: STALLED_OPERATION_OBSERVE_MS, now: () => Date.now() };
+}
+
+function connectorGrantRevoker(store: PlatformStateStore, log: (message: string) => void) {
+  const decryptSecret = createConnectorSecretDecryptor();
+  return (uid: string) => revokeAllConnectorGrantsForUser(uid, CONNECTOR_OAUTH_REVOCATION_TARGETS, {
+    secrets: store.secrets, decryptSecret, logger: { warn: log },
+  });
 }
 
 export function startControllerTasks<D extends ControllerTaskDeps>(controller: ControllerTaskComposition<D>, {
@@ -293,8 +300,13 @@ export function startControllerTasks<D extends ControllerTaskDeps>(controller: C
     observeEphemeralNodeExclusion: controller.observeEphemeralNodeWithCompute(deps.store, controller.log),
     ...(userHome ? { userHome } : {}),
   });
+  const verifyDurableRebuildPreflight = createDurableRebuildPreflightVerifier({
+    store: deps.store, privateKey: fleetControllerPrivateKey,
+    resolveGatewayUrl: gatewayId => controller.resolveGatewayFleetUrl(deps.store, gatewayId, { allowUnready: true }),
+    log: controller.log,
+  });
   const stopDisruptionObserver = deps.startDisruptionObserver?.() ?? (() => undefined);
-  const decryptConnectorSecret = createConnectorSecretDecryptor();
+  const revokeConnectorGrantsForUser = connectorGrantRevoker(deps.store, controller.log);
   const stopHttp = startHttpServer({
     addProductAdminRoutes,
     userAccounts,
@@ -311,12 +323,7 @@ export function startControllerTasks<D extends ControllerTaskDeps>(controller: C
     provisionGatewayAuthSecret,
     listGatewayBuilds,
     ...controller.centralReleaseRouteDeps,
-    verifyDurableRebuildPreflight: createDurableRebuildPreflightVerifier({
-      store: deps.store,
-      privateKey: fleetControllerPrivateKey,
-      resolveGatewayUrl: gatewayId => controller.resolveGatewayFleetUrl(deps.store, gatewayId),
-      log: controller.log,
-    }),
+    verifyDurableRebuildPreflight,
     platformArtifact, readInstalledSharedRelease,
     controllerStartedAt,
     provisioning: provisioning?.client ?? null,
@@ -338,12 +345,7 @@ export function startControllerTasks<D extends ControllerTaskDeps>(controller: C
       namespace: controller.namespace,
     },
     suspendAuthUser: suspendSignIn,
-    revokeConnectorGrantsForUser: (uid) =>
-      revokeAllConnectorGrantsForUser(uid, CONNECTOR_OAUTH_REVOCATION_TARGETS, {
-        secrets: deps.store.secrets,
-        decryptSecret: decryptConnectorSecret,
-        logger: { warn: controller.log },
-      }),
+    revokeConnectorGrantsForUser,
   });
   return [
     stopReconciler,
@@ -358,8 +360,7 @@ export function startControllerTasks<D extends ControllerTaskDeps>(controller: C
     stopHelmRecoverySweeper,
     stopIsolatedPodBlockerObserver,
     stopPlacement,
-    stopDisruptionObserver,
-    stopHttp,
+    stopDisruptionObserver, stopHttp,
     informer.stop,
     policyInputs.stop,
   ];

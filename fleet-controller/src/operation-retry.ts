@@ -325,6 +325,11 @@ function isHomeBackupReleasePending({ op, result }: OperationCompletionInput): b
   return op.kind === "gateway-vm" && op.input?.action === RELEASE_RESTORED_HOME_BACKUP && result.output?.homeBackupReleasePending === true;
 }
 
+function hasLevelTriggeredMigrationFence({ op, result }: OperationCompletionInput): boolean {
+  return op.kind === MIGRATE_USER_KIND && (result.output?.gatewayCompatibilityPending === true ||
+    op.input?.durableRebuild === true && result.output?.durableRebuildFencePending === true);
+}
+
 function hasLevelTriggeredFence(input: OperationCompletionInput): boolean {
   const { op, result } = input;
   if (recordOutput(result.output?.deletionBlocked)) return false;
@@ -332,8 +337,7 @@ function hasLevelTriggeredFence(input: OperationCompletionInput): boolean {
     recordOutput(result.output?.deletionFencePending) ||
     recordOutput(result.output?.deletionCleanupRetry) ||
     isHomeBackupReleasePending(input) ||
-    op.kind === MIGRATE_USER_KIND && result.output?.gatewayCompatibilityPending === true ||
-    op.kind === MIGRATE_USER_KIND && op.input?.durableRebuild === true && result.output?.durableRebuildFencePending === true ||
+    hasLevelTriggeredMigrationFence(input) ||
     op.kind === "suspend-user" ||
     op.kind === "erase-user";
 }

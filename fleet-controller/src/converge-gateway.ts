@@ -138,6 +138,7 @@ export type GatewayConvergenceAction =
   | { kind: "hold-missing-release"; error: string }
   | { kind: "hold-unreleased-chart"; error: string }
   | { kind: "upsert"; replicas: number }
+  | { kind: "mark-rebuild-installed" }
   | { kind: "mark-live"; prelaunchRefresh?: true; vmReady?: ReadyVmObservation }
   | { kind: "steady" };
 

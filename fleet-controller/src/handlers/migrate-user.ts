@@ -108,14 +108,14 @@ type PlacementResolution =
 
 interface PlannedRebuildDeps {
   sourceClient: (input: DurableRebuildRequest, source: DurableRebuildWriters["source"]) => Promise<MigrationClient>;
-  readProgress: (input: DurableRebuildRequest, allowCancelled?: boolean) => Promise<{ saved: boolean; restorePending: boolean; writers: DurableRebuildWriters }>;
+  readProgress: (input: DurableRebuildRequest, allowCancelled?: boolean) => Promise<{ saved: boolean; reserved: boolean; restorePending: boolean; writers: DurableRebuildWriters }>;
   setSourceAdmission: (input: DurableRebuildRequest, source: DurableRebuildWriters["source"], state: "quiescing" | "serving") => Promise<void>;
   verifyFreshCandidate: (input: DurableRebuildRequest, writers: DurableRebuildWriters) => Promise<DurableRebuildDisks>;
   releaseFailedCandidate: (input: DurableRebuildRequest) => Promise<void>;
   save: (input: DurableRebuildRequest, checkpoint: {
     writers: DurableRebuildWriters; disks: DurableRebuildDisks; flushStartedAt: number; systemConfigCommit: string; scheduleSnapshot: unknown;
   }) => Promise<void>;
-  excludeAndCommit: (input: DurableRebuildRequest, source: DurableRebuildWriters["source"]) => Promise<DurableRebuildRestore>;
+  excludeAndReserve: (input: DurableRebuildRequest, source: DurableRebuildWriters["source"]) => Promise<DurableRebuildRestore>;
   verifyFreshStoreReceipt: (input: DurableRebuildRequest) => Promise<void>;
 }
 
@@ -147,7 +147,7 @@ export interface MigrateUserDeps {
   readPrivateProjectAgentWorkspace?: (gatewayId: string, slug: string) => Promise<boolean | undefined>;
 
   readGatewaySystemConfigCommit: (gatewayId: string) => Promise<string | null>;
-  readOpenClawBuild: (gatewayId: string, release: number, allowHeldTarget?: boolean) => Promise<VerifiedOpenClawBuild | null>;
+  readOpenClawBuild: (gatewayId: string, release: number, allowHeldTarget?: boolean, rebuildTarget?: { phase: "held" | "restoring"; migrationId?: string }) => Promise<VerifiedOpenClawBuild | null>;
 
   commitCutover: (commit: CutoverCommit & { automatic?: boolean }) => Promise<void>;
 
@@ -425,13 +425,16 @@ function requiresSourceResumeBeforeRetry(
     phase === "finalSynced";
 }
 
+async function assertRetainedV2Claim({ input }: OrdinaryV2Execution): Promise<void> {
+  if (input.op.input.sourceTransferMode !== RETAINED_POD) return;
+  if (!input.ctx.assertActiveClaim) throw new Error("retained source requires active claim verification");
+  await input.ctx.assertActiveClaim(true);
+}
+
 async function runOrdinaryV2Iteration(
   execution: OrdinaryV2Execution,
 ): Promise<OperationResult | "continue" | "stop"> {
-  if (execution.input.op.input.sourceTransferMode === RETAINED_POD) {
-    if (!execution.input.ctx.assertActiveClaim) throw new Error('retained source requires active claim verification');
-    await execution.input.ctx.assertActiveClaim(true);
-  }
+  await assertRetainedV2Claim(execution);
   let phase = execution.state.phase;
   await execution.progress.report(phase, "running");
   try {
@@ -1551,9 +1554,10 @@ function defaultAgentAttachInProgress(error: unknown): boolean {
 
 async function verifyNativeReturnTarget(
   deps: MigrateUserDeps,
-  input: { toGatewayId: string; slug: string; migrationId: string },
+  input: { toGatewayId: string; slug: string; migrationId: string; allowUnready?: true },
 ): Promise<void> {
-  const url = await deps.resolveGatewayUrl(input.toGatewayId);
+  const url = input.allowUnready
+    ? await deps.resolveGatewayUrl(input.toGatewayId, { allowUnready: true }) : await deps.resolveGatewayUrl(input.toGatewayId);
   const client = deps.buildClient(() => url);
   const deadline = deps.now() + ADD_USER_DEADLINE_MS;
   for (;;) {
@@ -2695,10 +2699,12 @@ async function recoverDisklessScheduleDeclarations(
   if (plan.retained.length) deps.log(`[migrate-customer] ${slug}: saved ${plan.retained.length} schedules for reauthorization from their original requester`);
 }
 
-async function readDisklessCompleteSnapshot(deps: MigrateUserDeps, input: Pick<DisklessSharedRecoveryInput, "uid" | "slug" | "toGatewayId">): Promise<FleetBrokerUserSnapshot> {
+async function readDisklessCompleteSnapshot(
+  deps: MigrateUserDeps, input: Pick<DisklessSharedRecoveryInput, "uid" | "slug" | "toGatewayId">, sourceMirror?: string,
+): Promise<FleetBrokerUserSnapshot> {
   const snapshot = await deps.readUserSnapshot(input.uid, input.toGatewayId);
   if (!snapshot || snapshot.uid !== input.uid || snapshot.slug !== input.slug ||
-      snapshot.gatewayId !== input.toGatewayId || snapshot.status !== "complete") {
+      (snapshot.gatewayId !== input.toGatewayId && (!sourceMirror || snapshot.gatewayId !== sourceMirror)) || snapshot.status !== "complete") {
     throw new Error("diskless return target does not own the completed user snapshot");
   }
   return snapshot;
@@ -2717,6 +2723,12 @@ async function readDisklessTargetRelease(deps: MigrateUserDeps, gatewayId: strin
   return { release, openclawSourceSha, payloadHash };
 }
 
+function assertJournaledDisklessBuild(recovery: DisklessSharedRestore, release: DisklessSharedRecoveryInput["targetRelease"]): void {
+  if (!isDeepStrictEqual(recovery.targetRelease, release)) {
+    throw new Error("diskless return target OpenClaw build differs from the journaled release");
+  }
+}
+
 async function runDisklessSharedReturn(deps: MigrateUserDeps, op: Operation, ctx: OperationContext): Promise<OperationResult> {
   const { uid, userSlug: slug, fromGatewayId, toGatewayId } = op.input;
   if (typeof uid !== "string" || typeof slug !== "string" || typeof fromGatewayId !== "string" ||
@@ -2732,10 +2744,7 @@ async function runDisklessSharedReturn(deps: MigrateUserDeps, op: Operation, ctx
     const freshPreflight = await deps.preflightDisklessSharedRecovery?.(input);
     const recovery = await reportNativeReturnStep(deps, ctx, "cutover-firestore", () =>
       deps.commitDisklessSharedRecovery!({ ...input, ...(freshPreflight ? { freshPreflight } : {}) }));
-    if (recovery.targetRelease.release !== release.release || recovery.targetRelease.payloadHash !== release.payloadHash ||
-        recovery.targetRelease.openclawSourceSha !== release.openclawSourceSha) {
-      throw new Error("diskless return target OpenClaw build differs from the journaled release");
-    }
+    assertJournaledDisklessBuild(recovery, release);
     await ctx.reportStep(reportedToOperationStep({ name: "exclude-old-writer", status: "done" }, deps.now()));
     const client = schedulerRetirementClient(await gatewayClient(deps, [toGatewayId]), deps, {
       uid, slug, gatewayId: toGatewayId, operationId: op.id, claimedStartedAt: op.startedAt,
@@ -2779,9 +2788,12 @@ async function runDisklessSharedReturn(deps: MigrateUserDeps, op: Operation, ctx
   }
 }
 
-async function assertPlannedTargetBuild(deps: MigrateUserDeps, input: DurableRebuildRequest, allowHeld: boolean): Promise<void> {
+async function assertPlannedTargetBuild(deps: MigrateUserDeps, input: DurableRebuildRequest, phase: "held" | "restoring" | "retry"): Promise<void> {
   const target = input.targetRelease;
-  const build = await deps.readOpenClawBuild(input.toGatewayId, target.release, allowHeld);
+  const migrationId = deps.genMigrationId(input.operationId);
+  const readBuild = (phase: "held" | "restoring") =>
+    deps.readOpenClawBuild(input.toGatewayId, target.release, false, { phase, migrationId });
+  const build = phase === "retry" ? await readBuild("restoring") ?? await readBuild("held") : await readBuild(phase);
   if (!build || build.openclawSourceSha !== target.openclawSourceSha || build.payloadHash !== target.payloadHash) {
     throw new Error("durable rebuild target does not prove the selected OpenClaw build");
   }
@@ -2789,11 +2801,11 @@ async function assertPlannedTargetBuild(deps: MigrateUserDeps, input: DurableReb
 
 async function checkpointPlannedSource(
   deps: MigrateUserDeps, rebuild: PlannedRebuildDeps, input: DurableRebuildRequest,
-  writers: DurableRebuildWriters, ctx: OperationContext, trackFence: (possible: boolean) => void,
+  ctx: OperationContext, { writers, trackFence }: { writers: DurableRebuildWriters; trackFence: (possible: boolean) => void },
 ): Promise<void> {
   const { slug, fromGatewayId: gatewayId, operationId } = input;
   const migrationId = deps.genMigrationId(operationId);
-  await assertPlannedTargetBuild(deps, input, true);
+  await assertPlannedTargetBuild(deps, input, "held");
   const disks = await rebuild.verifyFreshCandidate(input, writers);
   const client = await rebuild.sourceClient(input, writers.source);
   await ctx.assertActiveClaim!();
@@ -2836,8 +2848,8 @@ async function restorePlannedDestination(
 ): Promise<OperationResult["output"]> {
   const { uid, slug, fromGatewayId, toGatewayId: gatewayId, operationId } = input;
   const migrationId = deps.genMigrationId(operationId);
-  const client = await gatewayClient(deps, [gatewayId], recovery.restorePending);
-  const snapshot = await readDisklessCompleteSnapshot(deps, { uid, slug, toGatewayId: gatewayId });
+  const client = await gatewayClient(deps, [gatewayId], true);
+  const snapshot = await readDisklessCompleteSnapshot(deps, { uid, slug, toGatewayId: gatewayId }, recovery.restorePending ? fromGatewayId : undefined);
   const scheduleRequest = { migrationId, slug, gatewayId };
   const plan = planDisklessScheduleRecovery({ snapshot: recovery.schedule, migrationId, requesterProfileId: null,
     owner: snapshot, requireReauthorization: true });
@@ -2849,13 +2861,13 @@ async function restorePlannedDestination(
   }
   if (recovery.restorePending) {
     await ctx.withUserRestoreFence!({ uid, slug, gatewayId, fromGatewayId, assignmentEpoch: recovery.targetEpoch, resume: true }, async () => {
-      await assertPlannedTargetBuild(deps, input, true);
+      await assertPlannedTargetBuild(deps, input, "retry");
       const authority = await deps.readDisklessRestoreAuthority?.({ uid, slug, gatewayId });
       if (!authority || authority.migrationId !== migrationId || authority.assignmentEpoch !== recovery.targetEpoch) {
         throw new Error("durable rebuild target does not own its dispatched restore");
       }
       const restored = await reportNativeReturnStep(deps, ctx, "restore-target", () => client.restoreTarget({
-        ...scheduleRequest, uid, resume: true, snapshot: { ...snapshot, restoreAuthority: authority, runtimeMutationFenced: true },
+        ...scheduleRequest, uid, resume: true, snapshot: { ...snapshot, gatewayId, restoreAuthority: authority, runtimeMutationFenced: true },
         freshRuntimeStores: true, workspaceCommits: recovery.workspaceCommits,
         expectedSystemConfigCommit: recovery.expectedSystemConfigCommit,
       }));
@@ -2871,13 +2883,13 @@ async function restorePlannedDestination(
         client, log: deps.log, now: deps.now, wait: deps.sleep,
       }, { ...scheduleRequest, phase: "stage", agentIds: plan.native.agentIds, snapshot: plan.native, retainNonportable: true }));
       await stageDisabledScheduleDeclarations(client, scheduleRequest, plan);
-      await reportNativeReturnStep(deps, ctx, "verify-target", () => verifyNativeReturnTarget(deps, { toGatewayId: gatewayId, slug, migrationId }));
-      await assertPlannedTargetBuild(deps, input, false);
+      await reportNativeReturnStep(deps, ctx, "verify-target", () => verifyNativeReturnTarget(deps, { toGatewayId: gatewayId, slug, migrationId, allowUnready: true }));
+      await assertPlannedTargetBuild(deps, input, "restoring");
     });
   }
   await ctx.assertActiveClaim!(true);
   await rebuild.verifyFreshStoreReceipt(input);
-  await assertPlannedTargetBuild(deps, input, false);
+  await assertPlannedTargetBuild(deps, input, "restoring");
   await reportNativeReturnStep(deps, ctx, "release-target-ingress", () =>
     client.resume({ ...scheduleRequest, role: "target", requireExactAcknowledgement: true }));
   await reportNativeReturnStep(deps, ctx, "activate-scheduler", () => client.scheduler({ ...scheduleRequest, phase: "activate" }));
@@ -2908,11 +2920,14 @@ async function runPlannedRebuild(deps: MigrateUserDeps, op: Operation, ctx: Oper
     const input = readDurableRebuildRequest(op);
     const progress = await rebuild.readProgress(input);
     fencePending = progress.saved;
-    if (!progress.saved) await checkpointPlannedSource(deps, rebuild, input, progress.writers, ctx, possible => { fencePending = possible; });
+    if (!progress.saved) await checkpointPlannedSource(deps, rebuild, input, ctx, {
+      writers: progress.writers, trackFence: possible => { fencePending = possible; },
+    });
     await ctx.assertActiveClaim!(true);
-    await assertPlannedTargetBuild(deps, input, progress.restorePending);
-    const recovery = await reportNativeReturnStep(deps, ctx, "exclude-source-and-commit", () =>
-      rebuild.excludeAndCommit(input, progress.writers.source));
+    const restorePhase = progress.restorePending ? "retry" : "restoring";
+    await assertPlannedTargetBuild(deps, input, progress.reserved ? restorePhase : "held");
+    const recovery = await reportNativeReturnStep(deps, ctx, "exclude-source-and-reserve", () =>
+      rebuild.excludeAndReserve(input, progress.writers.source));
     const output = await restorePlannedDestination(deps, rebuild, input, recovery, ctx);
     return { success: true, rolledBack: false, steps: [], output };
   } catch (error) {

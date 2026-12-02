@@ -4,6 +4,8 @@ import { describe, expect, it, vi } from "vitest";
 import { centralGatewayReleasePayload, type CentralReleaseAuthority, type ReleaseDigestManifest } from "@octogee/core/artifact-registry";
 import { createDocumentFixtureStore, FIXTURE_SIZING_PROFILES } from "@octogee/core-testing/journal-store";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
+import { markGatewayLive, markHeldRebuildInstalled, refineGatewayConvergenceAction } from "../index.js";
+import { readVerifiedGatewayOpenClawBuild } from "../lib/verified-openclaw-build.js";
 import { addAdminDurableRebuildRoutes, type DurableRebuildCompatibility } from "../admin-durable-rebuild.js";
 
 const uid = "owner-alice";
@@ -40,9 +42,9 @@ function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget
   const now = Date.now();
   function runtime(gatewayId: string, instanceId: string, held: boolean) {
     return {
-      docKind: "runtime", gatewayId, release: 1, lifecycle: "serving", runtime: "gce-vm",
-      vm: { status: "RUNNING", instanceId, startedAt: now - 500 },
-      heartbeat: { status: "ready", version: "aaaaaaa-oc2026.12.1", lastHeartbeatAt: now, mountedCustomers: held ? [] : [slug],
+      docKind: "runtime", gatewayId, release: 1, lifecycle: held ? "provisioning" : "serving", runtime: "gce-vm",
+      vm: { status: "RUNNING", instanceId, instanceName: gatewayId, internalIp: "192.0.2.10", startedAt: now - 500 },
+      heartbeat: { status: held ? "booting" : "ready", configuredBuilder: { state: "claimed", generation: 1 }, startedAt: now - 400, version: "aaaaaaa-oc2026.12.1", lastHeartbeatAt: now, mountedCustomers: held ? [] : [slug],
         openclawProcess: { state: held ? "held" : "serving", migrationId: null } },
       vmImages: { instanceId, observedAt: now, containers: [
         { name: "gateway", running: true, imageReference: `${manifest.repository}/octogee-gateway-builder:aaaaaaa-oc2026.12.1@${digest("2")}`, digests: [`${manifest.repository}/octogee-gateway-builder@${digest("2")}`] },
@@ -88,6 +90,73 @@ function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget
 }
 
 describe("durable rebuild operator admission", () => {
+  it("publishes only the measured held installation and keeps generic handoff and placement closed", async () => {
+    const { store, call } = fixture(evidence);
+    await store.gateways.roots.patch(to, { liveRelease: null });
+    const gateway = (await store.gateways.roots.get(to))!;
+    const runtime = (await store.fleetRegistry.get(to))!;
+    const reconcileSurgeHandoff = vi.fn();
+    const passDeps = { store, reconcileSurgeHandoff, log: vi.fn() };
+    const refine = () => refineGatewayConvergenceAction({ passDeps, gateway, artifact: payload,
+      runtime: { docKind: "runtime", ...runtime }, helmObserved: null, action: { kind: "steady" } });
+    await expect(refine()).resolves.toEqual({ kind: "mark-rebuild-installed" });
+    expect(reconcileSurgeHandoff).not.toHaveBeenCalled();
+    await markGatewayLive(passDeps, gateway, payload);
+    expect((await store.gateways.roots.get(to))?.liveRelease).toBeNull();
+
+    await store.fleetRegistry.patch(to, { vmImages: { ...runtime.vmImages!, instanceId: "999" } });
+    await markHeldRebuildInstalled(passDeps, gateway, payload);
+    expect((await store.gateways.roots.get(to))?.liveRelease).toBeNull();
+
+    await store.fleetRegistry.patch(to, { vmImages: runtime.vmImages });
+    await markHeldRebuildInstalled(passDeps, gateway, payload);
+    expect((await store.gateways.roots.get(to))?.liveRelease).toBe(1);
+    expect(await store.fleetRegistry.get(to)).toMatchObject({
+      lifecycle: "provisioning", heartbeat: { status: "booting", mountedCustomers: [], openclawProcess: { state: "held" } },
+    });
+    await call("preview").expect(200);
+  });
+
+  it("keeps a promoted computer out of generic handoff until signed readiness is released", async () => {
+    const { store } = fixture(evidence);
+    const runtime = (await store.fleetRegistry.get(to))!;
+    const gateway = (await store.gateways.roots.get(to))!;
+    const candidate = runtime.vmHome?.durableRebuildCandidate as Record<string, unknown>;
+    const reconcileSurgeHandoff = vi.fn();
+    const health = {
+      status: "ready" as const, version: "aaaaaaa-oc2026.12.1", fleetSignatureCapability: "gateway-scoped" as const,
+      handoffReleased: false, prelaunchState: "serving" as const, mountedCustomers: [slug],
+      signedFleetState: { status: "ready", version: "aaaaaaa-oc2026.12.1", users: [slug] },
+    };
+    await store.fleetRegistry.patch(to, { vmHome: { durableRebuildCandidate: { ...candidate, phase: "promoted" } } });
+    const readRebuildTargetHealth = vi.fn(async () => health);
+    const promoted = (await store.fleetRegistry.get(to))!;
+    const passDeps = { store, readRebuildTargetHealth, reconcileSurgeHandoff };
+    const refine = () => refineGatewayConvergenceAction({ passDeps, gateway, artifact: payload,
+      runtime: { docKind: "runtime", ...promoted }, helmObserved: null, action: { kind: "steady" } });
+    await expect(refine()).resolves.toEqual({ kind: "steady" });
+    health.handoffReleased = true;
+    await expect(refine()).resolves.toMatchObject({ kind: "mark-live", vmReady: { state: health.signedFleetState } });
+    expect(reconcileSurgeHandoff).not.toHaveBeenCalled();
+  });
+
+  it("verifies the restored Native process while public readiness remains held", async () => {
+    const { store } = fixture(evidence);
+    const listClusterPods = vi.fn();
+    const build = () => readVerifiedGatewayOpenClawBuild(store, to, 1, {
+      listClusterPods, rebuildTarget: { phase: "restoring", migrationId: "mig-rebuild" },
+    });
+    expect(await build()).toBeNull();
+    const runtime = (await store.fleetRegistry.get(to))!;
+    await store.fleetRegistry.patch(to, { openclawHealthyBuild: "f".repeat(40) });
+    await store.fleetRegistry.recordHeartbeat(to, { ...runtime.heartbeat, mountedCustomers: [slug],
+      openclawProcess: { state: "serving", migrationId: null } });
+    expect(await build()).toBeNull();
+    await store.fleetRegistry.patch(to, { openclawHealthyBuild: manifest.openclawSourceSha });
+    expect(await build()).toMatchObject({ openclawSourceSha: manifest.openclawSourceSha });
+    expect(await readVerifiedGatewayOpenClawBuild(store, to, 1, { listClusterPods })).toBeNull();
+  });
+
   it("prepares one digest-bound isolated candidate without changing the source assignment", async () => {
     const { store, call } = fixture(evidence, false);
     const requested = { sourceSha: manifest.sourceSha, manifestDigest: manifest.manifestDigest };

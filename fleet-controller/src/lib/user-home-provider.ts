@@ -2,7 +2,7 @@ import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebu
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import type { UserHomeLocation, UserHomeOwner } from "@octogee/core/isolated-gateway-lifecycle";
 import type { UserHomeMigrationDeps } from "../user-home-migration.js";
-import type { ComputeRequest, GatewayVmClient } from "./compute-vm.js";
+import type { ComputeRequest, GatewayVmClient, GatewayVmDescription } from "./compute-vm.js";
 import { PARKED_STATUSES, REBUILD_VM_PURPOSE, STOPPED_STATUSES } from "../vm-lifecycle.js";
 import type { CopyHomeDisk } from "@octogee/core/isolated-gateway-lifecycle";
 
@@ -42,6 +42,10 @@ function assertNativeHome(home: UserHomeLocation): void {
   if (home.runtime !== "gce-vm") throw new Error("home record is not a native home; retired cluster home records need operator cleanup");
 }
 
+function ownedHomeVmMatches(vm: GatewayVmDescription, uid: string, accepted: ReadonlySet<string>): boolean {
+  return vm.metadata["octogee-owner-uid"] === uid && Boolean(vm.instanceId) && accepted.has(vm.status);
+}
+
 class UserHomeProvider {
   constructor(private readonly deps: HomeProviderDeps) {}
   private get base() { return `https://compute.googleapis.com/compute/v1/projects/${this.deps.projectId}`; }
@@ -59,12 +63,18 @@ class UserHomeProvider {
     if (!/^\d+$/u.test(value.id ?? "") || !Number.isSafeInteger(sizeGb) || sizeGb < 10 || !["pd-balanced", "pd-ssd"].includes(diskType ?? "")) throw new Error("home disk identity or capacity is incomplete");
     return { projectId: this.deps.projectId, zone: match[2], name: match[3], id: value.id!, sizeGb, diskType: diskType as CopyHomeDisk["diskType"], source: `projects/${this.deps.projectId}/zones/${match[2]}/disks/${match[3]}`, ...(value.users ? { users: value.users } : {}), ...(value.labels?.["octogee-owner-uid"] ? { ownerUid: value.labels["octogee-owner-uid"] } : {}) };
   }
-  async ownedVm(uid: string, accepted: ReadonlySet<string> = STOPPED_STATUSES) {
+  async promotedVm(uid: string) {
     const user = await this.deps.store.users.records.get(uid);
     const gatewayIds = [...new Set([user?.gateway?.gatewayId, user?.home.computer?.gatewayId].filter((id): id is string => !!id))];
     const observed = await this.deps.store.fleetRegistry.getMany(gatewayIds);
-    const promoted = [...observed.values()].find(runtime => readDurableRebuildCandidateHome(runtime)?.phase === "promoted" &&
-      readDurableRebuildCandidateHome(runtime)?.home?.id === user?.home.homeDisk?.id);
+    const activeDiskId = user?.home.homeDisk?.id;
+    return [...observed.values()].find(runtime => {
+      const candidate = readDurableRebuildCandidateHome(runtime);
+      return candidate?.phase === "promoted" && candidate.home?.id === activeDiskId;
+    });
+  }
+  async ownedVm(uid: string, accepted: ReadonlySet<string> = STOPPED_STATUSES) {
+    const promoted = await this.promotedVm(uid);
     const vm = promoted?.vm;
     if (promoted && !vm?.instanceId) throw new Error("promoted owner VM identity is unavailable");
     const owned = vm
@@ -73,7 +83,7 @@ class UserHomeProvider {
     if (vm && (owned?.instanceId !== vm.instanceId || owned.gatewayId !== promoted?.gatewayId)) {
       throw new Error("promoted owner VM identity changed");
     }
-    if (owned && (owned.metadata["octogee-owner-uid"] !== uid || !owned.instanceId || !accepted.has(owned.status))) throw new Error("home migration requires a verified stopped owner VM");
+    if (owned && !ownedHomeVmMatches(owned, uid, accepted)) throw new Error("home migration requires a verified stopped owner VM");
     return owned;
   }
   async stoppedOwnedVm(uid: string) {

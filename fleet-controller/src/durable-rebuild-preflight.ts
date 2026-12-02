@@ -3,7 +3,7 @@ import { collectChannelBindings } from "@octogee/core/broker-user-snapshot";
 import { durableScheduleApprovalHash, durableWorkspaceApprovalHash } from "@octogee/core/durable-user-rebuild";
 import { parseScheduleCheckpoint, parseWorkspaceCheckpoint, unsettledUserFences } from "@octogee/core/fleet-state";
 import { requestDurableRebuildPreflight } from "@octogee/core/fleet-migration-client";
-import type { PlatformStateStore } from "@octogee/core/platform-state";
+import type { FleetRegistryRecord, PlatformStateStore, PlatformUserRecord } from "@octogee/core/platform-state";
 import { timestampMillis } from "@octogee/core/timestamps";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { planDisklessScheduleRecovery } from "./lib/diskless-schedule-recovery.js";
@@ -18,29 +18,47 @@ interface DurableRebuildPreflightDeps {
   requestTarget?: typeof requestDurableRebuildPreflight;
 }
 
+function isRebuildPreflightOwner(user: PlatformUserRecord, fromGatewayId: string): boolean {
+  return user.gateway?.gatewayId === fromGatewayId && unsettledUserFences(user.fences).length === 0;
+}
+
+function preflightSharedSourceMatches(source: FleetRegistryRecord, scope: DurableRebuildPreflightScope): boolean {
+  return source.runtime === "cluster" && source.kubernetes?.pods?.length === 1 &&
+    source.kubernetes.pods[0].uid === scope.sourcePodUid;
+}
+
+function acceptedSourceConfigCommit(source: FleetRegistryRecord, scope: DurableRebuildPreflightScope, now: number): string | null {
+  const heartbeatAt = timestampMillis(source.heartbeat.lastHeartbeatAt);
+  if (heartbeatAt == null || heartbeatAt > now || now - heartbeatAt > GATEWAY_UNREACHABLE_AFTER_MS) return null;
+  const configStatus = source.heartbeat.configStatus as { state?: unknown; acceptedCommit?: unknown } | undefined;
+  const shared = scope.sourcePodUid !== undefined;
+  const commit = shared ? scope.sourceConfigRevision : configStatus?.acceptedCommit;
+  const sourceCurrent = shared ? preflightSharedSourceMatches(source, scope) :
+    source.vm?.instanceId === scope.sourceInstanceId && configStatus?.state === "clean";
+  return sourceCurrent && typeof commit === "string" && /^[a-f0-9]{40,64}$/u.test(commit) ? commit : null;
+}
+
+function currentDurableCheckpoints(user: PlatformUserRecord, { fromGatewayId, expectedSourceEpoch }: DurableRebuildPreflightScope) {
+  const { workspaceCheckpoint, scheduleCheckpoint } = user;
+  if (!workspaceCheckpoint || !scheduleCheckpoint || ![workspaceCheckpoint, scheduleCheckpoint].every(checkpoint =>
+    checkpoint.gatewayId === fromGatewayId && checkpoint.assignmentEpoch === expectedSourceEpoch)) return null;
+  const workspace = parseWorkspaceCheckpoint(workspaceCheckpoint.commits);
+  const scheduler = parseScheduleCheckpoint(scheduleCheckpoint.snapshot);
+  return workspace && scheduler ? { workspace, scheduler } : null;
+}
+
 export function createDurableRebuildPreflightVerifier(deps: DurableRebuildPreflightDeps) {
   return async (scope: DurableRebuildPreflightScope): Promise<DurableRebuildCompatibility | null> => {
     const { uid, userSlug, fromGatewayId, toGatewayId, expectedSourceEpoch } = scope;
 
     const checkpoints = await deps.store.transaction({ label: "operator.rebuild.preflight-checkpoints", readOnly: true }, async tx => {
       const [user, source] = await Promise.all([tx.users.records.get(uid), tx.fleetRegistry.get(fromGatewayId)]);
-      const heartbeatAt = timestampMillis(source?.heartbeat.lastHeartbeatAt);
-      const now = (deps.now ?? Date.now)();
-      const configStatus = source?.heartbeat.configStatus as { state?: unknown; acceptedCommit?: unknown } | undefined;
-      const shared = scope.sourcePodUid !== undefined;
-      const commit = shared ? scope.sourceConfigRevision : configStatus?.acceptedCommit;
-      const sourceCurrent = shared ? source?.runtime === "cluster" && source.kubernetes?.pods?.length === 1 &&
-        source.kubernetes.pods[0].uid === scope.sourcePodUid : source?.vm?.instanceId === scope.sourceInstanceId && configStatus?.state === "clean";
-      if (!user || user.gateway?.gatewayId !== fromGatewayId || unsettledUserFences(user.fences).length > 0 ||
-          !sourceCurrent || typeof heartbeatAt !== "number" ||
-          heartbeatAt > now || now - heartbeatAt > GATEWAY_UNREACHABLE_AFTER_MS ||
-          typeof commit !== "string" || !/^[a-f0-9]{40,64}$/u.test(commit)) return null;
-      const { workspaceCheckpoint, scheduleCheckpoint } = user;
-      if (!workspaceCheckpoint || !scheduleCheckpoint || ![workspaceCheckpoint, scheduleCheckpoint].every(checkpoint =>
-        checkpoint.gatewayId === fromGatewayId && checkpoint.assignmentEpoch === expectedSourceEpoch)) return null;
-      const workspace = parseWorkspaceCheckpoint(workspaceCheckpoint.commits);
-      const scheduler = parseScheduleCheckpoint(scheduleCheckpoint.snapshot);
-      if (!workspace || !scheduler) return null;
+      if (!user || !source || !isRebuildPreflightOwner(user, fromGatewayId)) return null;
+      const commit = acceptedSourceConfigCommit(source, scope, (deps.now ?? Date.now)());
+      if (!commit) return null;
+      const durable = currentDurableCheckpoints(user, scope);
+      if (!durable) return null;
+      const { workspace, scheduler } = durable;
       const { bindings: channels } = await collectChannelBindings(tx, userSlug);
       const schedulePlan = planDisklessScheduleRecovery({
         snapshot: scheduler,

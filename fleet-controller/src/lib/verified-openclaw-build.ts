@@ -1,7 +1,8 @@
 import { readGatewayArtifactInStore, type GatewayStateReader } from "@octogee/core/gateway-live-release";
 import { guestReleaseInstalled, immutableGuestImageRef } from "@octogee/core/isolated-gateway-lifecycle";
 import { timestampMillis } from "@octogee/core/timestamps";
-import type { FleetRegistryRecord } from "@octogee/core/platform-state";
+import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
+import type { FleetRegistryRecord, GatewayRoot } from "@octogee/core/platform-state";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { dualReadIsolatedProfileImage, type ReleasePayload, releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { isGatewayVmImageObservation } from "@octogee/shared/types/glm";
@@ -29,48 +30,126 @@ function observedVmGatewayImage(artifact: ReleasePayload, runtime: FleetRegistry
   return vmImages.containers.find(container => container.name === "gateway")?.imageReference ?? null;
 }
 
+function freshStartedHeartbeat(runtime: FleetRegistryRecord, now: number): boolean {
+  const heartbeatAt = timestampMillis(runtime.heartbeat.lastHeartbeatAt);
+  const startedAt = timestampMillis(runtime.heartbeat.startedAt);
+  return heartbeatAt != null && heartbeatAt <= now && now - heartbeatAt <= GATEWAY_UNREACHABLE_AFTER_MS &&
+    startedAt != null && startedAt <= heartbeatAt && startedAt >= (runtime.vm?.startedAt ?? 0);
+}
+
+type RebuildProof = { phase: "held" | "restoring"; migrationId?: string };
+
+function candidateMatchesRelease(
+  root: GatewayRoot, runtime: FleetRegistryRecord,
+  candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>,
+  build: VerifiedOpenClawBuild,
+): boolean {
+  return [
+    candidate.home, root.gatewayClass === "isolated", root.desiredStatus === "running", root.builderSlug,
+    root.ownerUid === candidate.uid, !root.runtimeRestartFence, !root.retirementClaim,
+    runtime.runtime === "gce-vm", candidate.instanceId === runtime.vm?.instanceId,
+    runtime.release === build.release, candidate.targetRelease.release === build.release,
+    candidate.targetRelease.payloadHash === build.payloadHash,
+    candidate.targetRelease.openclawSourceSha === build.openclawSourceSha,
+    runtime.heartbeat.configuredBuilder?.generation === root.allocation?.generation,
+    runtime.heartbeat.configuredBuilder?.state === "claimed",
+  ].every(Boolean);
+}
+
+function candidateProcessMatches(
+  root: GatewayRoot, runtime: FleetRegistryRecord, build: VerifiedOpenClawBuild,
+  candidatePhase: "preparing" | "promoted", options: RebuildProof,
+): boolean {
+  const process = runtime.heartbeat.openclawProcess;
+  const users = runtime.heartbeat.mountedCustomers;
+  if (options.phase === "restoring") {
+    return process?.state === "serving" && runtime.openclawHealthyBuild === build.openclawSourceSha &&
+      users.length === 1 && users[0] === root.builderSlug;
+  }
+  if (candidatePhase !== "preparing" || (process?.state !== "held" && process?.state !== "hydrated")) return false;
+  if (process.migrationId === null) return users.length === 0;
+  return process.migrationId === options.migrationId && users.every(slug => slug === root.builderSlug);
+}
+
+function artifactIdentity(artifact: ReleasePayload, release: number): VerifiedOpenClawBuild | null {
+  const openclawSourceSha = artifact.openclawSourceSha;
+  const imageDigest = immutableImageDigest(artifact.imageTag);
+  const isolatedImageDigest = artifact.profileImages ? immutableImageDigest(dualReadIsolatedProfileImage(artifact.profileImages).imageTag) : null;
+  if (!openclawSourceSha || !imageDigest || isolatedImageDigest === undefined) return null;
+  return { release, openclawSourceSha, imageDigest, isolatedImageDigest, payloadHash: releasePayloadHash(artifact) };
+}
+
+function observationMatchesImage(root: GatewayRoot, artifact: ReleasePayload, observed: string | null, runtime: FleetRegistryRecord): boolean {
+  const image = gatewayImageIn(root, artifact);
+  if (!image || !observed) return false;
+  const expected = immutableGuestImageRef(`${image.imageRepository}:${image.imageTag}`);
+  const prefix = `${image.imageRepository}:`;
+  const observedTag = observed.startsWith(prefix) ? observed.slice(prefix.length) : image.imageTag;
+  return expected !== null && immutableGuestImageRef(observed) === expected &&
+    gatewayHeartbeatMatchesImageTag(runtime.heartbeat.version, observedTag);
+}
+
+export function observedRebuildCandidateBuild(
+  root: GatewayRoot, runtime: FleetRegistryRecord, artifact: ReleasePayload, now: number, options: RebuildProof,
+): VerifiedOpenClawBuild | null {
+  const candidate = readDurableRebuildCandidateHome(runtime);
+  const build = root.desiredRelease === null ? null : artifactIdentity(artifact, root.desiredRelease);
+  if (!candidate || !build?.isolatedImageDigest || !candidateMatchesRelease(root, runtime, candidate, build) ||
+      !freshStartedHeartbeat(runtime, now) || !candidateProcessMatches(root, runtime, build, candidate.phase, options)) return null;
+  const observed = observedVmGatewayImage(artifact, runtime, now);
+  return observationMatchesImage(root, artifact, observed, runtime) ? build : null;
+}
+
+interface BuildProof {
+  listClusterPods(gatewayId: string): Promise<SurgePodSnapshot>;
+  allowHeldTarget?: boolean;
+  rebuildTarget?: RebuildProof;
+  now?: number;
+}
+
+function servingReleaseMatches(root: GatewayRoot, runtime: FleetRegistryRecord, release: number): boolean {
+  return runtime.lifecycle === "serving" && runtime.release === release && root.desiredRelease === release &&
+    !root.runtimeRestartFence && !root.retirementClaim && ["running", "draining"].includes(root.desiredStatus);
+}
+
+async function verifiedServingGateway(
+  root: GatewayRoot, runtime: FleetRegistryRecord, artifact: ReleasePayload,
+  build: VerifiedOpenClawBuild, proof: BuildProof,
+): Promise<VerifiedOpenClawBuild | null> {
+  const now = proof.now ?? Date.now();
+  if (!servingReleaseMatches(root, runtime, build.release)) return null;
+  const held = proof.allowHeldTarget === true && root.gatewayClass === "isolated" &&
+    (runtime.heartbeat.openclawProcess?.state === "held" || runtime.heartbeat.openclawProcess?.state === "hydrated");
+  if (!servingHeartbeatMatches(runtime, build.openclawSourceSha, held, now)) return null;
+  const observed = runtime.runtime === "gce-vm"
+    ? observedVmGatewayImage(artifact, runtime, now)
+    : await observeClusterGatewayImage(proof.listClusterPods, root.gatewayId, held);
+  return observationMatchesImage(root, artifact, observed, runtime) ? build : null;
+}
+
+function servingHeartbeatMatches(runtime: FleetRegistryRecord, build: string, held: boolean, now: number): boolean {
+  const heartbeatAt = timestampMillis(runtime.heartbeat.lastHeartbeatAt);
+  return heartbeatAt != null && heartbeatAt <= now && now - heartbeatAt <= GATEWAY_UNREACHABLE_AFTER_MS &&
+    (held || runtime.heartbeat.status === "ready" && runtime.openclawHealthyBuild === build);
+}
+
 export async function readVerifiedGatewayOpenClawBuild(
-  store: GatewayStateReader,
-  gatewayId: string,
-  release: number,
-  proof: {
-    listClusterPods(gatewayId: string): Promise<SurgePodSnapshot>;
-    allowHeldTarget?: boolean;
-    now?: number;
-  },
+  store: GatewayStateReader, gatewayId: string, release: number, proof: BuildProof,
 ): Promise<VerifiedOpenClawBuild | null> {
   const [root, runtime, artifact] = await Promise.all([
     store.gateways.roots.get(gatewayId),
     store.fleetRegistry.get(gatewayId),
     readGatewayArtifactInStore(store, gatewayId, release),
   ]);
-  const now = proof.now ?? Date.now();
-  const build = artifact?.openclawSourceSha;
-  const imageDigest = immutableImageDigest(artifact?.imageTag);
-  if (!artifact || !build || !imageDigest || root?.liveRelease !== release ||
-      root.desiredRelease !== release || root.runtimeRestartFence || root.retirementClaim ||
-      (root.desiredStatus !== "running" && root.desiredStatus !== "draining") || runtime?.release !== release || runtime.lifecycle !== "serving") return null;
-
-  const held = proof.allowHeldTarget === true && root.gatewayClass === "isolated" &&
-    (runtime.heartbeat.openclawProcess?.state === "held" || runtime.heartbeat.openclawProcess?.state === "hydrated");
-  if (!held && (runtime.heartbeat.status !== "ready" || runtime.openclawHealthyBuild !== build)) return null;
-  const heartbeatAt = timestampMillis(runtime.heartbeat.lastHeartbeatAt);
-  if (heartbeatAt == null || heartbeatAt > now || now - heartbeatAt > GATEWAY_UNREACHABLE_AFTER_MS) return null;
-
-  const image = gatewayImageIn(root, artifact);
-  if (!image) return null;
-  const expected = immutableGuestImageRef(`${image.imageRepository}:${image.imageTag}`);
-  const observed = runtime.runtime === "gce-vm"
-    ? observedVmGatewayImage(artifact, runtime, now)
-    : await observeClusterGatewayImage(proof.listClusterPods, gatewayId, held);
-  if (!observed || !expected || immutableGuestImageRef(observed) !== expected) return null;
-  const observedTag = observed.startsWith(`${image.imageRepository}:`)
-    ? observed.slice(image.imageRepository.length + 1)
-    : image.imageTag;
-  if (!gatewayHeartbeatMatchesImageTag(runtime.heartbeat.version, observedTag)) return null;
-  const isolatedImageDigest = artifact.profileImages ? immutableImageDigest(dualReadIsolatedProfileImage(artifact.profileImages).imageTag) : null;
-  if (isolatedImageDigest === undefined) return null;
-  return { release, openclawSourceSha: build, imageDigest, isolatedImageDigest, payloadHash: releasePayloadHash(artifact) };
+  if (!root || !runtime || !artifact || root.liveRelease !== release) return null;
+  const candidate = readDurableRebuildCandidateHome(runtime);
+  const rebuildTarget = proof.rebuildTarget ?? (proof.allowHeldTarget === true ? { phase: "held" as const } : undefined);
+  if (candidate && rebuildTarget) {
+    return observedRebuildCandidateBuild(root, runtime, artifact, proof.now ?? Date.now(), rebuildTarget);
+  }
+  if (candidate?.phase === "preparing" || proof.rebuildTarget) return null;
+  const build = artifactIdentity(artifact, release);
+  return build ? verifiedServingGateway(root, runtime, artifact, build, proof) : null;
 }
 
 async function observeClusterGatewayImage(

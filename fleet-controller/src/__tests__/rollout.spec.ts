@@ -103,7 +103,7 @@ it("holds the durable desired pointer until the product activation guard allows 
   };
   const guard = vi.fn(check);
 
-  const held = await activateGatewayDesiredRelease(store, input, () => 20, undefined, guard);
+  const held = await activateGatewayDesiredRelease(store, input, () => 20, { activationGuard: guard });
   expect(held.success).toBe(false);
   if (!held.success) {
     expect(held.error).toContain("retained source recovery is pending");
@@ -112,14 +112,14 @@ it("holds the durable desired pointer until the product activation guard allows 
   expect(await store.gateways.roots.get(gatewayId)).toMatchObject({ desiredRelease: 1, updatedAt: 1 });
 
   blocked = false;
-  const mismatched = await activateGatewayDesiredRelease(store, input, () => 25, undefined, guard,
-    async () => ({ ...verified, imageDigest: "sha256:" + "a".repeat(64) }));
+  const mismatched = await activateGatewayDesiredRelease(store, input, () => 25, { activationGuard: guard,
+    readBuild: async () => ({ ...verified, imageDigest: "sha256:" + "a".repeat(64) }) });
   expect(mismatched).toMatchObject({ success: false, error: expect.stringContaining("durable rebuild") });
   expect(await store.gateways.roots.get(gatewayId)).toMatchObject({ desiredRelease: 1 });
-  await expect(activateGatewayDesiredRelease(store, input, () => 30, undefined, guard, async () => verified)).resolves.toEqual({ success: true });
+  await expect(activateGatewayDesiredRelease(store, input, () => 30, { activationGuard: guard, readBuild: async () => verified })).resolves.toEqual({ success: true });
   expect(await store.gateways.roots.get(gatewayId)).toMatchObject({ desiredRelease: 2, updatedAt: 30 });
-  await expect(activateGatewayDesiredRelease(store, input, () => 40, undefined, guard)).resolves.toMatchObject({ success: true });
-  const stale = await activateGatewayDesiredRelease(store, { ...input, targetRelease: 1 }, () => 50, undefined, guard);
+  await expect(activateGatewayDesiredRelease(store, input, () => 40, { activationGuard: guard })).resolves.toMatchObject({ success: true });
+  const stale = await activateGatewayDesiredRelease(store, { ...input, targetRelease: 1 }, () => 50, { activationGuard: guard });
   expect(stale.success).toBe(false);
   expect(guard).toHaveBeenCalledTimes(3);
 });

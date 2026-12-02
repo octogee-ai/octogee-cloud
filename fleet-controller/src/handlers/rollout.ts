@@ -128,13 +128,28 @@ export type GatewayRolloutActivationGuard = (input: {
   operationId: string;
 }) => Promise<string | null>;
 
+type RolloutBuildReader = (tx: PlatformStateTransaction, gatewayId: string, release: number) => Promise<VerifiedOpenClawBuild | null>;
+
+async function canReuseIsolatedBuild(tx: PlatformStateTransaction, gateway: GatewayDoc, targetRelease: number, readBuild?: RolloutBuildReader): Promise<boolean> {
+  const [live, target] = await Promise.all([
+    gateway.liveRelease === null ? null : readBuild?.(tx, gateway.gatewayId, gateway.liveRelease),
+    readGatewayArtifactInStore(tx, gateway.gatewayId, targetRelease),
+  ]);
+  const targetIsolatedDigest = target?.profileImages
+    ? immutableImageDigest(dualReadIsolatedProfileImage(target.profileImages).imageTag) : null;
+  return Boolean(target && live && live.release === gateway.liveRelease && target.openclawSourceSha === live.openclawSourceSha &&
+    immutableImageDigest(target.imageTag) === live.imageDigest && targetIsolatedDigest === live.isolatedImageDigest);
+}
+
 export function activateGatewayDesiredRelease(
   store: PlatformStateStore,
   { gatewayId, targetRelease, operationId }: Parameters<RolloutDeps["activateDesiredRelease"]>[0],
   now: () => number,
-  requiresInitialGatewayRelease?: RequiresInitialGatewayRelease,
-  activationGuard?: GatewayRolloutActivationGuard,
-  readBuild?: (tx: PlatformStateTransaction, gatewayId: string, release: number) => Promise<VerifiedOpenClawBuild | null>,
+  { requiresInitialGatewayRelease, activationGuard, readBuild }: {
+    requiresInitialGatewayRelease?: RequiresInitialGatewayRelease;
+    activationGuard?: GatewayRolloutActivationGuard;
+    readBuild?: RolloutBuildReader;
+  } = {},
 ): ReturnType<RolloutDeps["activateDesiredRelease"]> {
   return withGatewayRuntimeMutation(store, gatewayId, async transaction => {
     const authorization = await readGatewayAuthorizationInStore(transaction, gatewayId);
@@ -151,16 +166,8 @@ export function activateGatewayDesiredRelease(
     if (hold !== undefined && hold !== null) {
       return { success: false, error: `gateway ${gatewayId} rollout activation deferred; fleet will retry: ${hold}` };
     }
-    if (config.gatewayClass === "isolated") {
-      const [live, target] = await Promise.all([
-        gateway.liveRelease === null ? null : readBuild?.(transaction, gatewayId, gateway.liveRelease),
-        readGatewayArtifactInStore(transaction, gatewayId, targetRelease),
-      ]);
-      if (!target || !live || live.release !== gateway.liveRelease || target.openclawSourceSha !== live.openclawSourceSha ||
-          immutableImageDigest(target.imageTag) !== live.imageDigest ||
-          (target.profileImages ? immutableImageDigest(dualReadIsolatedProfileImage(target.profileImages).imageTag) : null) !== live.isolatedImageDigest) {
-        return { success: false, error: "Changing the OpenClaw build on an existing isolated gateway requires a durable rebuild" };
-      }
+    if (config.gatewayClass === "isolated" && !await canReuseIsolatedBuild(transaction, gateway, targetRelease, readBuild)) {
+      return { success: false, error: "Changing the OpenClaw build on an existing isolated gateway requires a durable rebuild" };
     }
     await transaction.gateways.roots.patch(gatewayId, activation.patch as GatewayRootPatch);
     return { success: true };

@@ -1290,6 +1290,11 @@ async function sharedForwardRecoveryPending(deps: SurgeUserHandoffDeps, input: R
     (await deps.readAssignments(input.gatewayId)).some(row => row.sharedSurgeForwardRecovery);
 }
 
+async function verifyAssignedSurgeBuild(deps: SurgeUserHandoffDeps, gatewayId: string,
+  assignments: readonly SurgeAssignment[], pods: { sourcePod: SurgePod; targetPod: SurgePod }): Promise<void> {
+  if (assignments.length > 0) await deps.assertLiveHandoffBuild({ gatewayId, ...pods });
+}
+
 async function migrateAssignmentsAndReleaseTarget(
   deps: SurgeUserHandoffDeps,
   context: {
@@ -1302,7 +1307,7 @@ async function migrateAssignmentsAndReleaseTarget(
   },
 ): Promise<void> {
   const { input, assignments, sourcePod, targetPod, ownedBy, observedPodUids } = context;
-  if (assignments.length > 0) await deps.assertLiveHandoffBuild({ gatewayId: input.gatewayId, sourcePod, targetPod });
+  await verifyAssignedSurgeBuild(deps, input.gatewayId, assignments, { sourcePod, targetPod });
   await rebindSharedForwardTargets(deps, context);
   if (await sharedSourceNeedsRecovery(deps, context)) return;
   await restoreAbandonedSurgeAssignments(

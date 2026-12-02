@@ -3294,7 +3294,7 @@ describe("planned durable rebuild", () => {
     const workspaceCommits = { workspace: "c".repeat(40) };
     const rebuild: NonNullable<MigrateUserDeps["plannedRebuild"]> = {
       sourceClient: vi.fn(async () => h.client),
-      readProgress: vi.fn(async () => ({ saved: false, restorePending: true, writers })),
+      readProgress: vi.fn(async () => ({ saved: false, reserved: false, restorePending: true, writers })),
       setSourceAdmission: vi.fn(async () => undefined),
       verifyFreshCandidate: vi.fn(async () => {
         order.push("fresh-candidate");
@@ -3302,14 +3302,14 @@ describe("planned durable rebuild", () => {
       }),
       releaseFailedCandidate: vi.fn(async () => { order.push("release-failed-candidate"); }),
       save: vi.fn(async () => { order.push("save"); }),
-      excludeAndCommit: vi.fn(async () => {
-        order.push("exclude-and-commit");
+      excludeAndReserve: vi.fn(async () => {
+        order.push("exclude-and-reserve");
         return { restorePending: true, targetEpoch: 5, expectedSystemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT, workspaceCommits, schedule };
       }),
       verifyFreshStoreReceipt: vi.fn(async () => { order.push("fresh-stores"); }),
     };
     h.deps.plannedRebuild = rebuild;
-    vi.mocked(h.deps.readUserSnapshot).mockResolvedValue({ ...SNAPSHOT, gatewayId: "gw-green" });
+    vi.mocked(h.deps.readUserSnapshot).mockResolvedValue({ ...SNAPSHOT, gatewayId: "gw-blue" });
     h.deps.readDisklessRestoreAuthority = vi.fn(async () => ({
       uid: "uid-alice", slug: "alice", fromGatewayId: "gw-blue", gatewayId: "gw-green", assignmentEpoch: 5,
       migrationId: "mig-op-1", operationId: "op-1", attemptId: "attempt", claimStartedAt: 4_000,
@@ -3339,12 +3339,15 @@ describe("planned durable rebuild", () => {
   it("saves before exclusion, restores fresh stores, then activates schedules after durable acknowledgement", async () => {
     const h = fixture();
     await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({ success: true });
-    expect(h.order).toEqual(["fresh-candidate", "export", "save", "exclude-and-commit",
+    expect(h.order).toEqual(["fresh-candidate", "export", "save", "exclude-and-reserve",
       "restore-fenced", "fresh-stores", "stage", "restore-acknowledged", "fresh-stores", "activate"]);
     expect(h.client.restoreTarget).toHaveBeenCalledWith(expect.objectContaining({
+      snapshot: expect.objectContaining({ gatewayId: "gw-green", runtimeMutationFenced: true }),
       freshRuntimeStores: true, expectedSystemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT, workspaceCommits: h.workspaceCommits,
     }));
     expect(h.client.transferState).not.toHaveBeenCalled();
+    expect(h.deps.resolveGatewayUrl).toHaveBeenCalledWith("gw-green", { allowUnready: true });
+    expect(h.deps.readOpenClawBuild).toHaveBeenCalledWith("gw-green", 2, false, { phase: "restoring", migrationId: "mig-op-1" });
   });
 
   it("resumes the source and releases the held candidate when final save changes the approved data", async () => {
@@ -3353,7 +3356,7 @@ describe("planned durable rebuild", () => {
     await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({ success: false, rolledBack: true });
     expect(h.order).toEqual(["fresh-candidate", "export", "release-failed-candidate", "resume"]);
     expect(h.rebuild.setSourceAdmission).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), "serving");
-    expect(h.rebuild.excludeAndCommit).not.toHaveBeenCalled();
+    expect(h.rebuild.excludeAndReserve).not.toHaveBeenCalled();
   });
 
   it("keeps destination effects fenced when restore discovers an omission absent from preview", async () => {
