@@ -48,7 +48,9 @@ async function fixture(shared = false) {
     [`gateways/${fromGatewayId}`]: {
       ...root(fromGatewayId), ...(shared ? { gatewayClass: "shared", imageProfile: "standard", ownerUid: null, builderSlug: null } : {}),
     },
-    [`gateways/${toGatewayId}`]: root(toGatewayId),
+    [`gateways/${toGatewayId}`]: { ...root(toGatewayId), allocation: {
+      kind: "disposable-builder", schemaVersion: 1, leaseId: "one", generation: 5, claimedByUid: uid,
+    } },
     [`gateways/${toGatewayId}/releases/2`]: { gatewayId: toGatewayId, release: 2, payload: artifact, payloadHash: targetRelease.payloadHash },
     [`glmGateways/${fromGatewayId}`]: {
       ...runtime(fromGatewayId, writers.source, "serving"),
@@ -67,7 +69,7 @@ async function fixture(shared = false) {
     [`users/${uid}`]: {
       username: slug, provisioning: { status: "complete", ...(shared ? {} : { homeDisk: sourceHome }), openclaw: {
         slug, status: "complete", gatewayId: fromGatewayId,
-        activationLease: { leaseId: "one", generation: 1, status: shared ? "parked" : "active", targetGatewayId: fromGatewayId },
+        activationLease: { leaseId: "one", generation: 5, status: shared ? "parked" : "active", targetGatewayId: fromGatewayId },
       } },
       workspaceCheckpoint: { gatewayId: fromGatewayId, assignmentEpoch: sourceEpoch, observedAt: 9_950, commits: workspace },
     },
@@ -145,6 +147,15 @@ describe("planned durable rebuild transaction", () => {
     await expect(reserveDurableRebuild(h.store, h.input, writers.source, now + 4)).resolves.toMatchObject({ restorePending: false });
   });
 
+  it("rejects a candidate prelaunched with a different activation generation before quiescing", async () => {
+    const h = await fixture();
+    const target = (await h.store.gateways.roots.get(toGatewayId))!;
+    await h.store.gateways.roots.patch(toGatewayId, { allocation: { ...target.allocation!, generation: 1 } });
+    await expect(h.quiesce()).rejects.toThrow("source activation ownership changed");
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving" });
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
+  });
+
   it("rejects verified restore acknowledgement if activation ownership changed while the destination was held", async () => {
     const h = await fixture();
     await h.quiesce();
@@ -155,7 +166,7 @@ describe("planned durable rebuild transaction", () => {
     await h.store.journal.operations.patch(operationId, { restoreAttempt: {
       ...attempt, freshRuntimeStoreReceipt: { boundAt: now + 2, anchors: [{ storeId: "fresh" }] },
     } });
-    await h.store.users.records.patchActivationLease(uid, { targetGatewayId: "other-gateway" }, { leaseId: "one", generation: 1, status: ["active"] });
+    await h.store.users.records.patchActivationLease(uid, { targetGatewayId: "other-gateway" }, { leaseId: "one", generation: 5, status: ["active"] });
     const ack = { uid, slug, gatewayId: toGatewayId, fromGatewayId, assignmentEpoch: sourceEpoch + 1, operationId,
       claimStartedAt: h.input.claimStartedAt, attemptId: attempt.attemptId as string };
     await expect(acknowledgeUserRestore({ store: h.store }, ack)).rejects.toThrow("activation lease changed before cutover");

@@ -181,18 +181,22 @@ interface CandidateIdentity {
   sourceGatewayId: string;
   sourceAssignmentEpoch: number;
   payloadHash: string;
-  allocationId: string;
+  allocation: WakeLease;
 }
 
 function requireExistingCandidate(existing: GatewayRoot, existingHash: string | undefined,
   marker: ReturnType<typeof readDurableRebuildCandidateHome>, scope: CandidateIdentity) {
-  const { uid, allocationId, payloadHash, sourceGatewayId, sourceAssignmentEpoch } = scope;
-  if (existing.ownerUid !== uid || existing.allocation?.leaseId !== allocationId || existing.desiredStatus !== "running" ||
+  const { uid, allocation, payloadHash, sourceGatewayId, sourceAssignmentEpoch } = scope;
+  if (existing.ownerUid !== uid || !candidateAllocationMatches(existing, allocation) || existing.desiredStatus !== "running" ||
       existingHash !== payloadHash || marker?.phase !== "preparing" || marker.uid !== uid ||
       marker.sourceGatewayId !== sourceGatewayId || marker.sourceAssignmentEpoch !== sourceAssignmentEpoch ||
       marker.targetRelease.payloadHash !== payloadHash) {
     throw new RebuildRequestError(409, "The recorded destination no longer matches this preparation");
   }
+}
+
+function candidateAllocationMatches(root: GatewayRoot | null, allocation: WakeLease): boolean {
+  return root?.allocation?.leaseId === allocation.leaseId && root.allocation.generation === allocation.generation;
 }
 
 async function existingCandidate(tx: PlatformStateTransaction, gatewayId: string, scope: CandidateIdentity) {
@@ -224,6 +228,12 @@ function candidateSizing(sizingKey: string | null | undefined, config: Awaited<R
   return { sizingKey, sizingTier: sizing.sizingTier };
 }
 
+function candidateAllocationIdentity(placement: readonly (string | number)[], lease: PlatformUserRecord["activationLease"]) {
+  const digest = createHash("sha256").update(JSON.stringify([...placement, lease?.leaseId, lease?.generation])).digest("hex");
+  const candidateId = `operator-rebuild-${digest}`;
+  return { candidateId, allocation: { leaseId: lease?.leaseId ?? candidateId, generation: lease?.generation ?? 1 } };
+}
+
 async function prepareCandidate(deps: AdminDurableRebuildDeps, request: ReturnType<typeof preparation>, actor: string, wakeLease?: WakeLease) {
   const { uid, sourceSha, manifestDigest, expectedSource } = request;
   const resolved = await resolveImmutableGatewayRelease(deps, sourceSha);
@@ -246,15 +256,17 @@ async function prepareCandidate(deps: AdminDurableRebuildDeps, request: ReturnTy
     if (wakeLease) assertWakeLease(user, wakeLease);
     const sizingKey = identity.sourcePodUid ? request.sizingProfile : source?.sizingProfile;
     const { sizingTier, sizingKey: key } = candidateSizing(sizingKey, config);
-    const digest = createHash("sha256").update(JSON.stringify([uid, sourceGatewayId, sourceAssignmentEpoch, manifestDigest, key, ...(wakeLease ? [wakeLease] : [])])).digest("hex");
-    const allocationId = `operator-rebuild-${digest}`;
-    const gatewayId = isolatedGatewayId(slug, 1, allocationId, sizingTier);
+    const { candidateId, allocation } = candidateAllocationIdentity(
+      [uid, sourceGatewayId, sourceAssignmentEpoch, manifestDigest, key], user.activationLease,
+    );
+    const gatewayId = isolatedGatewayId(slug, allocation.generation, candidateId, sizingTier);
     const targetRelease = { release: 1, openclawSourceSha, payloadHash };
-    const scope = { uid, sourceGatewayId, sourceAssignmentEpoch, payloadHash, allocationId };
+    const scope = { uid, sourceGatewayId, sourceAssignmentEpoch, payloadHash, allocation };
     if (await existingCandidate(tx, gatewayId, scope)) return { status: "preparing", toGatewayId: gatewayId, sourceAssignmentEpoch };
     const now = (deps.now ?? Date.now)();
     const initial = {
-      gatewayId, artifact, config: operatorIsolatedGatewayConfig({ gatewayId, uid, slug, sizingKey: key, sizingTier, allocationId }),
+      gatewayId, artifact, config: operatorIsolatedGatewayConfig({ gatewayId, uid, slug, sizingKey: key, sizingTier,
+        allocationId: allocation.leaseId, allocationGeneration: allocation.generation }),
       createdBy: actor, now, desiredStatus: "running" as const,
     };
     const { gatewayDoc } = initialGatewayReleaseDocuments(initial);
@@ -298,6 +310,9 @@ async function readScope(transaction: PlatformStateTransaction, selected: Select
   ]);
   const sourceIdentity = await readSourceIdentity(transaction, user, sourceAssignment, { source, runtime: sourceRuntime }, now);
   const { release: installedRelease, instanceId } = heldTarget(target, targetRuntime, targetEmpty, { uid, slug, sourceInstanceId: sourceIdentity.sourceInstanceId });
+  if (user.activationLease && !candidateAllocationMatches(target, user.activationLease)) {
+    throw new RebuildRequestError(409, "The prepared destination belongs to a different activation lease");
+  }
   const build = await readVerifiedGatewayOpenClawBuild(transaction, toGatewayId, installedRelease, {
     allowHeldTarget: true,
     listClusterPods: async () => { throw new Error("Expected an isolated VM"); }, now,

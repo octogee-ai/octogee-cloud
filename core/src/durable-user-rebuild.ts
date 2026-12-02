@@ -331,7 +331,9 @@ function requireSourcePlacement(state: RebuildState, input: DurableRebuildReques
   ].every(Boolean) || hasForeignSourceFence(state, input)) {
     throw new Error("durable rebuild source placement changed");
   }
-  if (!sourceLeaseMatches(user, input)) throw new Error("durable rebuild source activation ownership changed");
+  if (!sourceLeaseMatches(user, input) || !targetLeaseMatches(state.target, user)) {
+    throw new Error("durable rebuild source activation ownership changed");
+  }
   return sourceAssignment;
 }
 
@@ -357,6 +359,11 @@ function sourceLeaseMatches(user: RebuildUser, input: DurableRebuildRequest): bo
   if (!input.sourcePodUid) return lease.status === "active" && lease.targetGatewayId === input.fromGatewayId;
   return lease.status === "parked" || lease.status === "requested" ||
     (lease.status === "provisioning" && lease.targetGatewayId === input.toGatewayId);
+}
+
+function targetLeaseMatches(target: GatewayRoot, user: RebuildUser): boolean {
+  const lease = user.activationLease;
+  return !lease || (target.allocation?.leaseId === lease.leaseId && target.allocation.generation === lease.generation);
 }
 
 export async function readDurableRebuildProgress(store: PlatformStateStore, input: DurableRebuildRequest, allowCancelled = false) {
