@@ -83,7 +83,7 @@ function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget
   const verifyPreflight = vi.fn(async () => compatibility);
   const releaseAuthority = { resolveManifest: vi.fn(async () => manifest) } as unknown as CentralReleaseAuthority;
   const app = express().use(express.json());
-  app.use((req, _res, next) => { req.uid = "operator"; next(); });
+  app.use((req, _res, next) => { req.uid = req.get("x-test-operator") ?? "operator"; next(); });
   addAdminDurableRebuildRoutes(app, { store, releaseEnvironment: "test", releaseAuthority, verifyPreflight });
   const call = (action: "prepare" | "preview" | "confirm" | "wake", body: Record<string, unknown> = selection) =>
     request(app).post(`/users/${uid}/durable-rebuild/${action}`).send(body);
@@ -254,8 +254,11 @@ describe("durable rebuild operator admission", () => {
       skippedSettings: evidence.skippedSettings,
     });
     const confirmed = { ...selection, previewId: preview.body.previewId };
-    await call("confirm", confirmed).expect(202);
-    await call("confirm", confirmed).expect(202);
+    const key = preview.body.previewId;
+    const accepted = await call("confirm", confirmed).set("Idempotency-Key", key).expect(202);
+    expect((await call("confirm", confirmed).set("Idempotency-Key", key).expect(202)).body).toEqual(accepted.body);
+    await call("confirm", { ...confirmed, manifestDigest: digest("9") }).set("Idempotency-Key", key).expect(409);
+    await call("confirm", confirmed).set("Idempotency-Key", key).set("x-test-operator", "other-operator").expect(409);
     const [operation] = await store.journal.operations.listForUid(uid, { kind: "migrate-user" });
     await request(app).get(`/users/${uid}/durable-rebuild/operations/${preview.body.previewId}`).expect(200).expect(response => {
       expect(response.body).toMatchObject({ status: "pending", sourceAssignmentEpoch: 4, openclawVersion: manifest.openclawVersion });

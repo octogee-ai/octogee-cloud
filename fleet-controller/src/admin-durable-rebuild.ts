@@ -7,8 +7,9 @@ import { initialGatewayReleaseDocuments, writeInitialGatewayReleaseInTransaction
 import { hasComputerShape, operatorIsolatedGatewayConfig } from "@octogee/core/operator-isolated-gateway";
 import { admitAdminDryRunMarker } from "@octogee/core/admin-dry-run";
 import { requireClientPlacementOwner } from "@octogee/core/placement-automation-owner";
+import { FleetMutationIdempotencyError } from "@octogee/core/normal-fleet-mutation";
 import { PLACEMENT_MIGRATION_KIND } from "@octogee/core/placement-migrations";
-import type { FleetRegistryRecord, GatewayAssignment, GatewayRoot, PlatformStateStore, PlatformStateTransaction, PlatformUserRecord } from "@octogee/core/platform-state";
+import type { FleetRegistryRecord, GatewayAssignment, GatewayRoot, OperationRecord, PlatformStateStore, PlatformStateTransaction, PlatformUserRecord } from "@octogee/core/platform-state";
 import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
 import { isolatedGatewayId } from "@octogee/shared/types/isolated-gateway-id";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
@@ -370,14 +371,45 @@ function matchingOperationSelection(input: Readonly<Record<string, unknown>>, se
     input.manifestDigest === selected.manifestDigest;
 }
 
+function acceptedRebuildReceipt(operation: OperationRecord, selected: Selection, actor: string) {
+  const sourceAssignmentEpoch = operation.input.expectedSourceEpoch;
+  const { createdAt: acceptedAt, id: operationId } = operation;
+  if (operation.kind !== PLACEMENT_MIGRATION_KIND || operation.createdBy !== actor || operation.inputUid !== selected.uid ||
+      !matchingOperationSelection(operation.input, selected) || !validReceiptNumber(sourceAssignmentEpoch) || !validReceiptNumber(acceptedAt)) {
+    throw new RebuildRequestError(409, "The confirmation does not match the recorded rebuild");
+  }
+  return { operationId, sourceAssignmentEpoch, acceptedAt };
+}
+
+function validReceiptNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+async function confirmRebuild(
+  deps: AdminDurableRebuildDeps, journal: ReturnType<typeof createAdminFleetMutationRunner>, req: Request,
+  selected: Selection, previewId: string,
+) {
+  try {
+    return await journal({
+      req,
+      what: "queue durable gateway rebuild",
+      why: "operator confirmed the destination and compatibility preview",
+      target: { uid: selected.uid, gatewayId: selected.toGatewayId },
+      preActionStatus: { previewId },
+      mutation: { kind: PLACEMENT_MIGRATION_KIND, source: SOURCE, previewId, ...selected },
+      action: () => enqueueRebuild(deps, req, selected, previewId),
+    });
+  } catch (error) {
+    if (!(error instanceof FleetMutationIdempotencyError)) throw error;
+    const accepted = await deps.store.journal.operations.get(previewId);
+    if (!accepted) throw error;
+    return acceptedRebuildReceipt(accepted, selected, req.uid!);
+  }
+}
+
 async function enqueueRebuild(deps: AdminDurableRebuildDeps, req: Request, selected: Selection, operationId: string, wakeLease?: WakeLease) {
   const existing = await deps.store.journal.operations.get(operationId);
-  if (existing) {
-    if (existing.kind !== PLACEMENT_MIGRATION_KIND || !matchingOperationSelection(existing.input, selected)) {
-      throw new RebuildRequestError(409, "The confirmation does not match the recorded rebuild");
-    }
-    return { operationId, sourceAssignmentEpoch: existing.input.expectedSourceEpoch, acceptedAt: existing.createdAt };
-  }
+  if (existing) return acceptedRebuildReceipt(existing, selected, req.uid!);
   const { scope, compatibility, openclawVersion } = await readPreparedScope(deps, selected);
   if (!compatibility) throw new RebuildRequestError(409, "The exact-target compatibility and durable context preflight is unavailable");
   if (previewKey(scope, compatibility) !== operationId) throw new RebuildRequestError(409, "The rebuild preview has changed");
@@ -390,12 +422,7 @@ async function enqueueRebuild(deps: AdminDurableRebuildDeps, req: Request, selec
       assertWakeLease(await tx.users.records.get(selected.uid), wakeLease);
     }
     const replay = await tx.journal.operations.get(operationId);
-    if (replay) {
-      if (replay.kind !== PLACEMENT_MIGRATION_KIND || !matchingOperationSelection(replay.input, selected)) {
-        throw new RebuildRequestError(409, "The confirmation does not match the recorded rebuild");
-      }
-      return { operationId, sourceAssignmentEpoch: replay.input.expectedSourceEpoch, acceptedAt: replay.createdAt };
-    }
+    if (replay) return acceptedRebuildReceipt(replay, selected, req.uid!);
     const current = await readScope(tx, selected, (deps.now ?? Date.now)());
     if (previewKey(current, compatibility) !== operationId) throw new RebuildRequestError(409, "The source or destination has changed");
     const active = await tx.journal.operations.listForUid(selected.uid, { kind: PLACEMENT_MIGRATION_KIND, statuses: ["pending", "running"] });
@@ -551,7 +578,7 @@ export function addAdminDurableRebuildRoutes(router: Router, deps: AdminDurableR
       res.set("Cache-Control", "no-store").json({
         operationId: operation.id, sourceAssignmentEpoch: expectedSourceEpoch,
         sourceSha, manifestDigest, toGatewayId, openclawVersion, targetRelease,
-        status: operation.status, acceptedAt: operation.createdAt, completedAt: operation.completedAt,
+        status: operation.status, acceptedAt: operation.createdAt, acceptedBy: operation.createdBy, completedAt: operation.completedAt,
         steps: operation.steps.map(({ name, status }) => ({ name, status })),
         result: operation.output ? {
           configOmissions: operation.output.configOmissions,
@@ -567,15 +594,7 @@ export function addAdminDurableRebuildRoutes(router: Router, deps: AdminDurableR
       const selected = selection(req, true);
       const previewId: unknown = req.body.previewId;
       if (typeof previewId !== "string" || !PREVIEW_ID.test(previewId)) throw new RebuildRequestError(400, "A valid rebuild preview is required");
-      const result = await journal({
-        req,
-        what: "queue durable gateway rebuild",
-        why: "operator confirmed the destination and compatibility preview",
-        target: { uid: selected.uid, gatewayId: selected.toGatewayId },
-        preActionStatus: { previewId },
-        mutation: { kind: PLACEMENT_MIGRATION_KIND, source: SOURCE, previewId, ...selected },
-        action: () => enqueueRebuild(deps, req, selected, previewId),
-      });
+      const result = await confirmRebuild(deps, journal, req, selected, previewId);
       res.status(202).json(result);
     } catch (error) {
       respondError(error, req, res, next);
