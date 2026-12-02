@@ -2389,7 +2389,7 @@ describe("projected system_config checkpoint", () => {
       reconcilePlatformInvariants(baseline, env);
       assertPlatformInvariants(baseline, env);
       writeJson(configPath, baseline);
-      recordDurableConfigProjection(openclawDir, "alice", revision, [agent], baseline);
+      recordDurableConfigProjection(openclawDir, "alice", revision, [agent], { config: baseline });
       expect(syncSystemConfigForSlug("alice", { openclawDir, gitExec: safeGit })).toMatchObject({
         committed: false, acceptedCommit: revision,
       });

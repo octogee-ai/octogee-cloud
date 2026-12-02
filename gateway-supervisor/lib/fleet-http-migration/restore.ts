@@ -132,13 +132,7 @@ function acknowledgedWorkspaceCheckouts(body: RestoreMigrationRequestBody): Map<
   return checkouts;
 }
 
-async function checkedWorkspaceRestore(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody) {
-  const isolated = deps.adapter.isIsolatedGateway?.();
-  if (isolated !== false && !(isolated === true && body.freshRuntimeStores === true &&
-      deps.adapter.isConfiguredUser?.(body.slug) === true)) {
-    throw new Error("Acknowledged workspace restore has no matching target profile");
-  }
-  const checkouts = acknowledgedWorkspaceCheckouts(body);
+function requiredRestoreAuthority(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody) {
   const expected = body.snapshot.restoreAuthority;
   if (!expected || expected.uid !== body.uid || expected.slug !== body.slug || expected.gatewayId !== deps.gatewayId ||
       expected.migrationId !== body.migrationId || expected.phase !== "dispatched" ||
@@ -146,6 +140,28 @@ async function checkedWorkspaceRestore(deps: MigrationHandlerDeps, body: Restore
         expected.expectedSystemConfigCommit !== body.expectedSystemConfigCommit))) {
     throw new Error("Acknowledged workspace restore has no matching dispatched authority");
   }
+  return expected;
+}
+
+async function verifyRestoredWorkspaceBlobs(
+  broker: ReturnType<typeof createFleetBrokerClient>, slug: string,
+  { checkout, repo, commit, relativePath }: { checkout: string; repo: string; commit: string; relativePath: string },
+) {
+  const manifestContents = readAcknowledgedWorkspaceAssetManifest(checkout, repo, commit);
+  if (manifestContents === null) return;
+  await verifyPinnedWorkspaceBlobs(broker, {
+    slug, ...(repo === "workspace" ? {} : { project: path.basename(relativePath) }), manifestContents,
+  });
+}
+
+async function checkedWorkspaceRestore(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody) {
+  const isolated = deps.adapter.isIsolatedGateway?.();
+  if (isolated !== false && !(isolated === true && body.freshRuntimeStores === true &&
+      deps.adapter.isConfiguredUser?.(body.slug) === true)) {
+    throw new Error("Acknowledged workspace restore has no matching target profile");
+  }
+  const checkouts = acknowledgedWorkspaceCheckouts(body);
+  const expected = requiredRestoreAuthority(deps, body);
   const assertCurrent = async () => {
     const fresh = await deps.readHeldSourceSnapshot?.(body.uid);
     if (fresh?.uid !== body.uid || fresh.slug !== body.slug || fresh.gatewayId !== deps.gatewayId ||
@@ -187,21 +203,107 @@ async function checkedWorkspaceRestore(deps: MigrationHandlerDeps, body: Restore
           assertQuiet();
           materializeAcknowledgedWorkspaceCommit(checkout, repo, commit);
         }
-        if (verifyBlobs) {
-          const manifestContents = readAcknowledgedWorkspaceAssetManifest(checkout, repo, commit);
-          if (manifestContents !== null) {
-            await verifyPinnedWorkspaceBlobs(verifyBlobs, {
-              slug: body.slug, ...(repo === "workspace" ? {} : { project: path.basename(checkouts.get(repo)!) }),
-              manifestContents,
-            });
-          }
-        }
+        if (verifyBlobs) await verifyRestoredWorkspaceBlobs(verifyBlobs, body.slug, { checkout, repo, commit, relativePath: checkouts.get(repo)! });
       }
       await assertCurrent();
       if (isMounted) await assertReplayReady();
       else assertQuiet();
     },
   };
+}
+
+type WorkspaceRestore = Awaited<ReturnType<typeof checkedWorkspaceRestore>>;
+
+function replayConfigOmissions(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody) {
+  const commit = body.expectedSystemConfigCommit;
+  if (!body.freshRuntimeStores || !commit) return undefined;
+  if (deps.adapter.isIsolatedGateway?.() === true) return readDurableConfigProjectionOmissions(OPENCLAW_DIR, body.slug, commit);
+  return readConfigRestoreOmissions(OPENCLAW_DIR, body.migrationId, body.slug, commit);
+}
+
+async function permitIsolatedRestore(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody, restoreWorkspace?: WorkspaceRestore) {
+  const targetPodUid = process.env.POD_UID?.trim();
+  if (!targetPodUid || !restoreWorkspace || !deps.permitFreshRestoreTarget) {
+    throw new Error("Fresh isolated restore requires its active reserved process gate");
+  }
+  await restoreWorkspace.assertCurrent();
+  await deps.permitFreshRestoreTarget({ migrationId: body.migrationId, slug: body.slug, targetPodUid });
+  await restoreWorkspace.assertCurrent();
+}
+
+function restorationAdapter(
+  deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody, snapshot: UserSnapshot, restoreWorkspace: WorkspaceRestore | undefined,
+  reportConfigProjection: (omissions: RuntimeConfigRestoreOmission[]) => void,
+): UserLifecycleAdapter {
+  return {
+    ...deps.adapter,
+    loadUserSnapshot: async (uid) => {
+      const fresh = await deps.adapter.loadUserSnapshot(uid);
+      return uid === snapshot.uid ? fresh ?? snapshot : fresh;
+    },
+    uidForSlug: async (slug) => slug === snapshot.slug ? snapshot.uid : deps.adapter.uidForSlug(slug),
+    ...(restoreWorkspace || body.expectedSystemConfigCommit ? {
+      applyAddUserConfigPatch: async (owner, update, options) => {
+        options?.signal?.throwIfAborted();
+        await restoreWorkspace?.materialize();
+        options?.signal?.throwIfAborted();
+        return deps.adapter.applyAddUserConfigPatch(owner, update, {
+          ...options,
+          ...(body.expectedSystemConfigCommit ? {
+            expectedSystemConfigCommit: body.expectedSystemConfigCommit,
+            freshRuntimeStores: body.freshRuntimeStores,
+            reportConfigProjection,
+          } : {}),
+        });
+      },
+    } : {}),
+  };
+}
+
+async function performRestore(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody, snapshot: UserSnapshot): Promise<RestoreMigrationResponse> {
+  const restoreWorkspace = body.workspaceCommits === undefined ? undefined : await checkedWorkspaceRestore(deps, body);
+  if (restoreWorkspace?.isMounted) {
+    await restoreWorkspace.materialize();
+    const configOmissions = replayConfigOmissions(deps, body);
+    return { migrationId: body.migrationId, slug: body.slug, restored: true, steps: ["verify-restored-workspace"],
+      ...(configOmissions ? { configOmissions } : {}) };
+  }
+  await pauseSystemConfigWatchForUser(deps, body.slug);
+  if (body.freshRuntimeStores && deps.adapter.isIsolatedGateway?.() === true) await permitIsolatedRestore(deps, body, restoreWorkspace);
+  deps.adapter.markUserMigratingIn?.(body.slug);
+  deps.adapter.seedUserSnapshotForMigration?.(body.snapshot);
+  let configOmissions: RuntimeConfigRestoreOmission[] | undefined;
+  const adapter = restorationAdapter(deps, body, snapshot, restoreWorkspace, omissions => { configOmissions = omissions; });
+  const restored = await restoreUserRuntimeFromSnapshot(adapter, snapshot, {
+    ...(deps.adapter.isIsolatedGateway?.() === false ? { migrationId: body.migrationId } : {}),
+    ...(body.freshRuntimeStores ? { deferRuntimeVerification: true } : {}),
+  });
+  recordRestoredConvergence(deps, body.slug, restored);
+  return { migrationId: body.migrationId, slug: body.slug, restored: restored.restored, steps: restored.steps,
+    ...(configOmissions ? { configOmissions } : {}) };
+}
+
+function restoreRequestError(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody, requestPath: string) {
+  if (typeof body.uid !== "string" || body.uid.length === 0) return "missing uid";
+  if (body.freshRuntimeStores !== undefined && (body.freshRuntimeStores !== true || !body.expectedSystemConfigCommit)) {
+    return "invalid_fresh_runtime_store_restore";
+  }
+  if (body.expectedSystemConfigCommit !== undefined && (
+    typeof body.expectedSystemConfigCommit !== "string" || !/^[a-f0-9]{40,64}$/.test(body.expectedSystemConfigCommit) ||
+    !body.workspaceCommits || requestPath !== `/resume-restore/${deps.gatewayId}`
+  )) return "invalid durable config revision";
+  return null;
+}
+
+async function verifyFreshRestoredConversation(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody) {
+  const current = await deps.readHeldSourceSnapshot?.(body.uid);
+  if (!current?.coachToken || current.uid !== body.uid || current.slug !== body.slug || current.gatewayId !== deps.gatewayId ||
+      !current.runtimeMutationFenced || !isDeepStrictEqual(current.restoreAuthority, body.snapshot.restoreAuthority)) {
+    throw new Error("Restored conversation verification lost its assigned owner");
+  }
+  await verifyRestoredConversation(current, createChannelSessionMattermostClient({
+    token: current.coachToken, baseUrl: process.env.MM_URL ?? "",
+  }));
 }
 
 export function createRestoreHandler(deps: MigrationHandlerDeps): RequestHandler {
@@ -215,19 +317,9 @@ export function createRestoreHandler(deps: MigrationHandlerDeps): RequestHandler
       log,
     );
     if (!body) return;
-    if (typeof body.uid !== "string" || body.uid.length === 0) {
-      res.status(400).json({ error: "missing uid" });
-      return;
-    }
-    if (body.freshRuntimeStores !== undefined && (body.freshRuntimeStores !== true || !body.expectedSystemConfigCommit)) {
-      res.status(400).json({ error: "invalid_fresh_runtime_store_restore" });
-      return;
-    }
-    if (body.expectedSystemConfigCommit !== undefined && (
-      typeof body.expectedSystemConfigCommit !== "string" || !/^[a-f0-9]{40,64}$/.test(body.expectedSystemConfigCommit) ||
-      !body.workspaceCommits || req.path !== `/resume-restore/${deps.gatewayId}`
-    )) {
-      res.status(400).json({ error: "invalid durable config revision" });
+    const requestError = restoreRequestError(deps, body, req.path);
+    if (requestError) {
+      res.status(400).json({ error: requestError });
       return;
     }
     const snapshot = snapshotFromRestoreBody(body);
@@ -245,63 +337,7 @@ export function createRestoreHandler(deps: MigrationHandlerDeps): RequestHandler
       let entry = active.get(body.uid);
       if (entry && entry.identity !== identity) throw new Error("user restore is still settling under a different request");
       if (!entry) {
-        const result = Promise.resolve().then(async () => {
-          const restoreWorkspace = body.workspaceCommits === undefined ? undefined : await checkedWorkspaceRestore(deps, body);
-          if (restoreWorkspace?.isMounted) {
-            await restoreWorkspace.materialize();
-            const commit = body.expectedSystemConfigCommit;
-            const configOmissions = body.freshRuntimeStores && commit
-              ? deps.adapter.isIsolatedGateway?.() === true
-                ? readDurableConfigProjectionOmissions(OPENCLAW_DIR, body.slug, commit)
-                : readConfigRestoreOmissions(OPENCLAW_DIR, body.migrationId, body.slug, commit)
-              : undefined;
-            return { migrationId: body.migrationId, slug: body.slug, restored: true, steps: ["verify-restored-workspace"],
-              ...(configOmissions ? { configOmissions } : {}) };
-          }
-          await pauseSystemConfigWatchForUser(deps, body.slug);
-          if (body.freshRuntimeStores && deps.adapter.isIsolatedGateway?.() === true) {
-            const targetPodUid = process.env.POD_UID?.trim();
-            if (!targetPodUid || !restoreWorkspace || !deps.permitFreshRestoreTarget) {
-              throw new Error("Fresh isolated restore requires its active reserved process gate");
-            }
-            await restoreWorkspace.assertCurrent();
-            await deps.permitFreshRestoreTarget({ migrationId: body.migrationId, slug: body.slug, targetPodUid });
-            await restoreWorkspace.assertCurrent();
-          }
-          deps.adapter.markUserMigratingIn?.(body.slug);
-          deps.adapter.seedUserSnapshotForMigration?.(body.snapshot);
-          let configOmissions: RuntimeConfigRestoreOmission[] | undefined;
-          const adapter: UserLifecycleAdapter = {
-            ...deps.adapter,
-            loadUserSnapshot: async (uid) => {
-              const fresh = await deps.adapter.loadUserSnapshot(uid);
-              return uid === snapshot.uid ? fresh ?? snapshot : fresh;
-            },
-            uidForSlug: async (slug) => slug === snapshot.slug ? snapshot.uid : deps.adapter.uidForSlug(slug),
-            ...(restoreWorkspace || body.expectedSystemConfigCommit ? {
-              applyAddUserConfigPatch: async (owner, update, options) => {
-                options?.signal?.throwIfAborted();
-                await restoreWorkspace?.materialize();
-                options?.signal?.throwIfAborted();
-                return deps.adapter.applyAddUserConfigPatch(owner, update, {
-                  ...options,
-                  ...(body.expectedSystemConfigCommit ? {
-                    expectedSystemConfigCommit: body.expectedSystemConfigCommit,
-                    freshRuntimeStores: body.freshRuntimeStores,
-                    reportConfigProjection: (omissions) => { configOmissions = omissions; },
-                  } : {}),
-                });
-              },
-            } : {}),
-          };
-          const restored = await restoreUserRuntimeFromSnapshot(adapter, snapshot, {
-            ...(deps.adapter.isIsolatedGateway?.() === false ? { migrationId: body.migrationId } : {}),
-            ...(body.freshRuntimeStores ? { deferRuntimeVerification: true } : {}),
-          });
-          recordRestoredConvergence(deps, body.slug, restored);
-          return { migrationId: body.migrationId, slug: body.slug, restored: restored.restored, steps: restored.steps,
-            ...(configOmissions ? { configOmissions } : {}) };
-        });
+        const result = Promise.resolve().then(() => performRestore(deps, body, snapshot));
         entry = { identity, result };
         active.set(body.uid, entry);
         const owned = entry;
@@ -311,16 +347,7 @@ export function createRestoreHandler(deps: MigrationHandlerDeps): RequestHandler
         void result.then(release, release);
       }
       const response = await entry.result;
-      if (body.freshRuntimeStores) {
-        const current = await deps.readHeldSourceSnapshot?.(body.uid);
-        if (!current?.coachToken || current.uid !== body.uid || current.slug !== body.slug || current.gatewayId !== deps.gatewayId ||
-            !current.runtimeMutationFenced || !isDeepStrictEqual(current.restoreAuthority, body.snapshot.restoreAuthority)) {
-          throw new Error("Restored conversation verification lost its assigned owner");
-        }
-        await verifyRestoredConversation(current, createChannelSessionMattermostClient({
-          token: current.coachToken, baseUrl: process.env.MM_URL ?? "",
-        }));
-      }
+      if (body.freshRuntimeStores) await verifyFreshRestoredConversation(deps, body);
       log(
         `[migration-http] 🟢 restore migrationId=${body.migrationId} slug=${body.slug} steps=${response.steps.join(",")}`,
       );

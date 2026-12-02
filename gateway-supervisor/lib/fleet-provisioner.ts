@@ -117,6 +117,14 @@ export interface PermanentConfigPatchRetryState {
   reason: string;
 }
 
+function freshTargetProcessMatches(
+  state: SurgeOpenClawProcessGateState | undefined,
+  { targetPodUid, migrationId, slug }: { targetPodUid: string; migrationId: string; slug: string },
+): state is SurgeOpenClawProcessGateState {
+  return !!state && state.podUid === targetPodUid && state.role === "normal" && state.terminalTarget?.migrationId === migrationId &&
+    state.terminalTarget.slug === slug && state.terminalTarget.targetPodUid === targetPodUid;
+}
+
 export function permanentConfigPatchRetryReady(
   prior: PermanentConfigPatchRetryState | undefined,
   desiredFingerprint: string | undefined,
@@ -2791,9 +2799,7 @@ export async function startFleetController(
           await surgeReadiness.released()) return;
       const targetPodUid = requireOwnPodUid("publish fresh target readiness");
       const state = await userProcessGate?.status();
-      if (!state || !userProcessGate || state.podUid !== targetPodUid || state.role !== "normal" ||
-          state.terminalTarget?.migrationId !== migrationId ||
-          state.terminalTarget.slug !== slug || state.terminalTarget.targetPodUid !== targetPodUid) {
+      if (!userProcessGate || !freshTargetProcessMatches(state, { targetPodUid, migrationId, slug })) {
         throw new Error("Fresh Builder readiness requires the exact restored target process");
       }
       if (phase === "ensure-process") {

@@ -640,6 +640,12 @@ function logBootGateDecision(opts: StartSurgeOpenClawSupervisorOptions, prior: S
     + `prelaunchBoot=${Boolean(opts.prelaunchBoot)} activation=${opts.activationMigrationId ?? "none"} hold=${hold}`);
 }
 
+function matchesBootActivation(opts: StartSurgeOpenClawSupervisorOptions, prior: SurgeOpenClawProcessGateState | null): boolean {
+  if (!opts.activationMigrationId || prior?.podUid !== opts.podUid) return false;
+  if (prior.role === "target") return prior.migrationId === opts.activationMigrationId;
+  return prior.role === "normal" && prior.terminalTarget?.migrationId === opts.activationMigrationId;
+}
+
 async function initializeBootGate(input: {
   opts: StartSurgeOpenClawSupervisorOptions; gate: ReturnType<typeof createSurgeOpenClawProcessGate>;
   readiness: ReturnType<typeof createSurgeReadinessGate>; readinessReleased: () => Promise<boolean>;
@@ -647,9 +653,7 @@ async function initializeBootGate(input: {
 }): Promise<SurgeOpenClawProcessGateState> {
   const { opts, gate, readiness, readinessReleased, reapOrphanedOpenClaw } = input;
   const prior = await gate.read();
-  const matchingActivation = opts.activationMigrationId && prior?.podUid === opts.podUid &&
-    ((prior.role === "target" && prior.migrationId === opts.activationMigrationId) ||
-     (prior.role === "normal" && prior.terminalTarget?.migrationId === opts.activationMigrationId));
+  const matchingActivation = matchesBootActivation(opts, prior);
   const holdForPrelaunch = opts.durableRebuildHeld || opts.prelaunchBoot || (opts.activationMigrationId && !matchingActivation);
   if (holdForPrelaunch) {
     await readiness.hold();
@@ -750,6 +754,15 @@ function createInitialStartRecovery(input: {
     }
   };
   return { cancel: () => { cancelled = true; }, recover };
+}
+
+async function resumeSourceProcess(
+  gate: ReturnType<typeof createSurgeOpenClawProcessGate>, podUid: string,
+  input: SurgeOpenClawProcessRequest, startChild: () => Promise<SurgeOpenClawProcessGateState>,
+): Promise<SurgeOpenClawProcessGateState> {
+  await gate.resumeSource({ ...input, podUid });
+  await startChild();
+  return gate.settle({ podUid });
 }
 
 export async function startSurgeOpenClawSupervisor(
@@ -912,12 +925,6 @@ export async function startSurgeOpenClawSupervisor(
     return gate.markHeld({ podUid: opts.podUid });
   };
 
-  const resume = async (input: SurgeOpenClawProcessRequest): Promise<SurgeOpenClawProcessGateState> => {
-    await gate.resumeSource({ ...input, podUid: opts.podUid });
-    await startChild();
-    return gate.settle({ podUid: opts.podUid });
-  };
-
   const migrationHandlers: Record<
     "hold" | "rehold" | "rehold-released-target" | "claim" | "finalize-cancellation" | "release-target" | "hydrate" | "permit" | "unreserve" | "resume",
     (input: SurgeOpenClawProcessRequest) => Promise<SurgeOpenClawProcessGateState>
@@ -931,7 +938,7 @@ export async function startSurgeOpenClawSupervisor(
     hydrate: (input) => gate.hydrateTarget({ ...input, podUid: opts.podUid }),
     permit: async (input) => { await gate.permitTarget({ ...input, podUid: opts.podUid }); return startChild(); },
     unreserve: (input) => gate.unreserveTarget({ ...input, podUid: opts.podUid }),
-    resume,
+    resume: (input) => resumeSourceProcess(gate, opts.podUid, input, startChild),
   };
 
   const readinessReleased = opts.readinessReleased ?? (() => readiness.released());

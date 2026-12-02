@@ -3,7 +3,7 @@ import { giteaApi } from "@octogee/core/git-host/gitea-client";
 import { workspaceGiteaOrg, systemConfigRepoName } from "@octogee/core/gitea-naming";
 import { readDisklessSharedFreshPreflight, unsettledUserFences, type DisklessSharedRecoveryInput } from "@octogee/core/fleet-state";
 import { collectStoredProjectAgentStates } from "@octogee/core/user-snapshot-mapping";
-import type { PlatformStateStore } from "@octogee/core/platform-state";
+import type { PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
 import { portableAgentPreferenceConfig } from "@octogee/shared/types/agent-import";
 import { isValidUsername, projectAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
@@ -29,18 +29,28 @@ async function readAcknowledgedPreferences(slug: string, expectedCommit: string,
   return portableAgentPreferenceConfig(value as Record<string, unknown>, agentIds, includeDefaults);
 }
 
+function targetReleaseScope(value: unknown) {
+  const { release, payloadHash, openclawSourceSha } = record(value);
+  if (typeof release !== "number" || !Number.isSafeInteger(release) ||
+      typeof payloadHash !== "string" || !/^[a-f0-9]{64}$/.test(payloadHash) ||
+      typeof openclawSourceSha !== "string" || !/^[a-f0-9]{40}$/.test(openclawSourceSha)) return null;
+  return { release, payloadHash, openclawSourceSha };
+}
+
+function validSlug(value: unknown): value is string {
+  return typeof value === "string" && isValidUsername(value);
+}
+
 function preflightScope(body: unknown, gatewayId: string): DisklessSharedRecoveryInput | null {
   const request = record(body);
   const { uid, slug, migrationId, fromGatewayId, claimStartedAt } = request;
-  const { release, payloadHash, openclawSourceSha } = record(request.targetRelease);
-  if (typeof uid !== "string" || !uid || uid.length > 128 || uid.includes("/") || typeof slug !== "string" || !isValidUsername(slug) ||
+  const targetRelease = targetReleaseScope(request.targetRelease);
+  if (typeof uid !== "string" || !uid || uid.length > 128 || uid.includes("/") || !validSlug(slug) ||
       typeof migrationId !== "string" || !/^mig-[A-Za-z0-9_-]{1,180}$/.test(migrationId) ||
       typeof fromGatewayId !== "string" || !fromGatewayId || !Number.isSafeInteger(claimStartedAt) ||
-      typeof claimStartedAt !== "number" || !Number.isSafeInteger(release) || typeof release !== "number" ||
-      typeof payloadHash !== "string" || !/^[a-f0-9]{64}$/.test(payloadHash) ||
-      typeof openclawSourceSha !== "string" || !/^[a-f0-9]{40}$/.test(openclawSourceSha)) return null;
+      typeof claimStartedAt !== "number" || !targetRelease) return null;
   return { uid, slug, migrationId, operationId: migrationId.slice(4), fromGatewayId, toGatewayId: gatewayId,
-    claimStartedAt, targetRelease: { release, payloadHash, openclawSourceSha } };
+    claimStartedAt, targetRelease };
 }
 
 export async function readBrokeredDisklessConfigPreflight(
@@ -71,49 +81,84 @@ export async function readBrokeredDisklessConfigPreflight(
   }
 }
 
+function boundIsolatedInstance(bound: GatewayBinding, instanceId: unknown): instanceId is string {
+  return Boolean(bound.podUid && typeof instanceId === "string" && /^\d+$/.test(instanceId) &&
+    bound.podName === gatewayVmPodName(bound.gatewayId, instanceId));
+}
+
+function isolatedScope(body: unknown, bound: GatewayBinding) {
+  const request = record(body);
+  const { uid, slug, expectedSystemConfigCommit, fromGatewayId, sourceAssignmentEpoch, targetInstanceId } = request;
+  const targetRelease = targetReleaseScope(request.targetRelease);
+  if (typeof uid !== "string" || !uid || bound.ownerUid !== uid || !validSlug(slug) ||
+      typeof expectedSystemConfigCommit !== "string" || !/^[a-f0-9]{40}$/.test(expectedSystemConfigCommit) ||
+      typeof fromGatewayId !== "string" || !fromGatewayId || fromGatewayId === bound.gatewayId ||
+      !Number.isSafeInteger(sourceAssignmentEpoch) || !boundIsolatedInstance(bound, targetInstanceId) || !targetRelease) return null;
+  return { uid, slug, expectedSystemConfigCommit, fromGatewayId, sourceAssignmentEpoch, targetInstanceId, targetRelease, gatewayId: bound.gatewayId };
+}
+
+type IsolatedScope = NonNullable<ReturnType<typeof isolatedScope>>;
+
+async function sourceAuthorizesPreflight(tx: PlatformStateTransaction, scope: IsolatedScope): Promise<boolean> {
+  const { uid, slug, fromGatewayId, sourceAssignmentEpoch, expectedSystemConfigCommit } = scope;
+  const [user, source, assignment] = await Promise.all([
+    tx.users.records.get(uid), tx.fleetRegistry.get(fromGatewayId), tx.gateways.assignments.get(fromGatewayId, uid),
+  ]);
+  if (user?.slug !== slug || user.gateway?.gatewayId !== fromGatewayId || assignment?.slug !== slug ||
+      assignment.state !== "serving" || assignment.epoch !== sourceAssignmentEpoch ||
+      unsettledUserFences(user.fences).length > 0) return false;
+  return sourceConfigMatches(source, expectedSystemConfigCommit);
+}
+
+function sourceConfigMatches(source: Awaited<ReturnType<PlatformStateTransaction["fleetRegistry"]["get"]>>, expectedCommit: string) {
+  if (source?.runtime === "cluster") return true;
+  const config = record(source?.heartbeat.configStatus);
+  return source?.runtime === "gce-vm" && config.state === "clean" && config.acceptedCommit === expectedCommit;
+}
+
+async function candidateReleaseMatches(tx: PlatformStateTransaction, scope: IsolatedScope): Promise<boolean> {
+  const { gatewayId, targetRelease: { release, openclawSourceSha, payloadHash }, uid, slug } = scope;
+  const [root, empty, artifact] = await Promise.all([
+    tx.gateways.roots.get(gatewayId), tx.gateways.assignments.isEmpty(gatewayId),
+    readGatewayArtifactInStore(tx, gatewayId, release),
+  ]);
+  return root?.gatewayClass === "isolated" && root.ownerUid === uid && root.builderSlug === slug &&
+    root.allocation?.claimedByUid === uid && empty && root.liveRelease === release && root.desiredRelease === release &&
+    !root.runtimeRestartFence && !root.retirementClaim && artifact?.openclawSourceSha === openclawSourceSha &&
+    releasePayloadHash(artifact) === payloadHash;
+}
+
+async function heldCandidateMatches(tx: PlatformStateTransaction, scope: IsolatedScope): Promise<boolean> {
+  const { gatewayId, targetInstanceId, targetRelease } = scope;
+  const runtime = await tx.fleetRegistry.get(gatewayId);
+  if (runtime?.runtime !== "gce-vm" || runtime.vm?.instanceId !== targetInstanceId || runtime.release !== targetRelease.release ||
+      runtime.heartbeat.openclawProcess?.state !== "held" || runtime.heartbeat.openclawProcess.migrationId !== null ||
+      runtime.heartbeat.mountedCustomers.length !== 0) return false;
+  return candidateCustodyMatches(readDurableRebuildCandidateHome(runtime), scope);
+}
+
+function candidateCustodyMatches(candidate: ReturnType<typeof readDurableRebuildCandidateHome>, scope: IsolatedScope): boolean {
+  const { uid, targetInstanceId, fromGatewayId, sourceAssignmentEpoch, targetRelease } = scope;
+  return candidate?.phase === "preparing" && candidate.uid === uid && candidate.instanceId === targetInstanceId &&
+    candidate.sourceGatewayId === fromGatewayId && candidate.sourceAssignmentEpoch === sourceAssignmentEpoch &&
+    sameRelease(candidate.targetRelease, targetRelease);
+}
+
+function sameRelease(a: IsolatedScope["targetRelease"], b: IsolatedScope["targetRelease"]): boolean {
+  return a.release === b.release && a.openclawSourceSha === b.openclawSourceSha && a.payloadHash === b.payloadHash;
+}
+
 export async function readBrokeredIsolatedConfigPreflight(
   store: PlatformStateStore, bound: GatewayBinding, req: Request, res: Response,
 ): Promise<void> {
-  const input = record(req.body?.isolatedConfigPreflight);
-  const { uid, slug, expectedSystemConfigCommit, fromGatewayId, sourceAssignmentEpoch, targetInstanceId } = input;
-  const { release, openclawSourceSha, payloadHash } = record(input.targetRelease);
-  const { gatewayId } = bound;
-  if (typeof uid !== "string" || !uid || bound.ownerUid !== uid || !bound.podUid ||
-      typeof slug !== "string" || !isValidUsername(slug) ||
-      typeof expectedSystemConfigCommit !== "string" || !/^[a-f0-9]{40}$/.test(expectedSystemConfigCommit) ||
-      typeof fromGatewayId !== "string" || !fromGatewayId || fromGatewayId === gatewayId ||
-      !Number.isSafeInteger(sourceAssignmentEpoch) || typeof targetInstanceId !== "string" ||
-      !/^\d+$/.test(targetInstanceId) || bound.podName !== gatewayVmPodName(gatewayId, targetInstanceId) ||
-      typeof release !== "number" || !Number.isSafeInteger(release) || typeof openclawSourceSha !== "string" ||
-      !/^[a-f0-9]{40}$/.test(openclawSourceSha) || typeof payloadHash !== "string" || !/^[a-f0-9]{64}$/.test(payloadHash)) {
+  const scope = isolatedScope(req.body?.isolatedConfigPreflight, bound);
+  if (!scope) {
     res.status(403).json(FORBIDDEN);
     return;
   }
-  const authorized = () => store.transaction({ readOnly: true, label: "fleet-broker.isolated-preflight" }, async tx => {
-    const [user, source, sourceAssignment, target, runtime, empty, artifact] = await Promise.all([
-      tx.users.records.get(uid), tx.fleetRegistry.get(fromGatewayId), tx.gateways.assignments.get(fromGatewayId, uid),
-      tx.gateways.roots.get(gatewayId), tx.fleetRegistry.get(gatewayId), tx.gateways.assignments.isEmpty(gatewayId),
-      readGatewayArtifactInStore(tx, gatewayId, release),
-    ]);
-    const candidate = readDurableRebuildCandidateHome(runtime);
-    const sourceConfig = record(source?.heartbeat.configStatus);
-    return user?.slug === slug && user.gateway?.gatewayId === fromGatewayId && sourceAssignment?.slug === slug &&
-      sourceAssignment?.state === "serving" && sourceAssignment.epoch === sourceAssignmentEpoch &&
-      unsettledUserFences(user.fences).length === 0 &&
-      (source?.runtime === "cluster" || (source?.runtime === "gce-vm" && sourceConfig.state === "clean" &&
-        sourceConfig.acceptedCommit === expectedSystemConfigCommit)) &&
-      target?.gatewayClass === "isolated" && target.ownerUid === uid && target.builderSlug === slug &&
-      target.allocation?.claimedByUid === uid && empty && target.liveRelease === release &&
-      target.desiredRelease === release && !target.runtimeRestartFence && !target.retirementClaim &&
-      runtime?.runtime === "gce-vm" && runtime.vm?.instanceId === targetInstanceId && runtime.release === release &&
-      runtime.heartbeat.openclawProcess?.state === "held" && runtime.heartbeat.openclawProcess.migrationId === null &&
-      runtime.heartbeat.mountedCustomers.length === 0 &&
-      candidate?.phase === "preparing" && candidate.uid === uid && candidate.instanceId === targetInstanceId &&
-      candidate.sourceGatewayId === fromGatewayId && candidate.sourceAssignmentEpoch === sourceAssignmentEpoch &&
-      candidate.targetRelease.release === release && candidate.targetRelease.openclawSourceSha === openclawSourceSha &&
-      candidate.targetRelease.payloadHash === payloadHash && artifact?.openclawSourceSha === openclawSourceSha &&
-      releasePayloadHash(artifact) === payloadHash;
-  });
+  const { uid, slug, expectedSystemConfigCommit } = scope;
+  const authorized = () => store.transaction({ readOnly: true, label: "fleet-broker.isolated-preflight" }, async tx =>
+    (await Promise.all([sourceAuthorizesPreflight(tx, scope), candidateReleaseMatches(tx, scope), heldCandidateMatches(tx, scope)])).every(Boolean));
   try {
     if (!await authorized()) {
       res.status(403).json(FORBIDDEN);

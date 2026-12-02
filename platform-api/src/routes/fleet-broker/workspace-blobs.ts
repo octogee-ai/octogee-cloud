@@ -133,9 +133,8 @@ function installBlobMaterializationRoute(router: Router, deps: ResolvedFleetBrok
       res.status(400).json({ error: "invalid_materialization" }); return;
     }
     await runBrokered(res, async () => {
-      const gcsPath = sha256
-        ? `customers/${assigned.slug}${workspace ? "" : `/projects/${project}`}/.objects/${sha256}`
-        : gcsPathForBlob(assigned.slug, relativePath);
+      const repoPrefix = workspace ? `customers/${assigned.slug}` : `customers/${assigned.slug}/projects/${project}`;
+      const gcsPath = sha256 ? `${repoPrefix}/.objects/${sha256}` : gcsPathForBlob(assigned.slug, relativePath);
       const metadata = await deps.readBlobMetadata(gcsPath);
       const generation = typeof metadata.generation === "string" ? metadata.generation : "";
       const objectSize = typeof metadata.size === "string" && /^(0|[1-9]\d*)$/u.test(metadata.size) ? Number(metadata.size) : NaN;

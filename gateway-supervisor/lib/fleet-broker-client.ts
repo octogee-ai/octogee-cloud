@@ -492,6 +492,17 @@ export async function readMigrationTargetImportPermit(gatewayId: string, slug: s
   throw new Error(`Migration target import permit unavailable (${resp.status})`);
 }
 
+function configPreflightBroker(
+  gatewayId: string, headers: () => Promise<Record<string, string>>,
+): Pick<FleetBrokerClient, "isolatedConfigPreflight" | "disklessConfigPreflight"> {
+  return {
+    isolatedConfigPreflight: async (input) =>
+      postJson("/internal/fleet/user-snapshot", { gatewayId, isolatedConfigPreflight: input }, await headers()),
+    disklessConfigPreflight: async (input) =>
+      postJson("/internal/fleet/user-snapshot", { gatewayId, disklessConfigPreflight: input }, await headers()),
+  };
+}
+
 export function createFleetBrokerClient(
   gatewayId: string,
   revisionId = gatewayId,
@@ -554,12 +565,7 @@ export function createFleetBrokerClient(
         throw err;
       }
     },
-    async isolatedConfigPreflight(input) {
-      return postJson("/internal/fleet/user-snapshot", { gatewayId, isolatedConfigPreflight: input }, await gatewayCredentialHeaders());
-    },
-    async disklessConfigPreflight(input) {
-      return postJson("/internal/fleet/user-snapshot", { gatewayId, disklessConfigPreflight: input }, await gatewayCredentialHeaders());
-    },
+    ...configPreflightBroker(gatewayId, gatewayCredentialHeaders),
     async userSnapshot(uid) {
       try {
         const data = await postJson<{ user?: unknown }>(

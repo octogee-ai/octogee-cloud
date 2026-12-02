@@ -1,7 +1,7 @@
 import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import { isolatedBootMode } from "@octogee/core/isolated-prelaunch";
 import { assignedPodInitialBootAllowed, type AssignedPodInitialBootAuthority } from "../../lib/assigned-isolated-initial-boot.js";
-import type { PlatformStateRepositories, PlatformStateStore } from "@octogee/core/platform-state";
+import type { FleetRegistryRecord, PlatformStateRepositories, PlatformStateStore } from "@octogee/core/platform-state";
 import { gatewayVmPodName } from "@octogee/shared/types/glm";
 import { Router } from "express";
 import { logger } from "@octogee/core/http/logging";
@@ -40,6 +40,24 @@ async function podHostedIsolatedCaller(reader: Pick<PlatformStateRepositories, "
 
 const BOOT_MODE_REFUSED = Symbol("boot mode refused");
 
+function heldCandidateCanBoot(
+  bound: GatewayBinding, runtime: FleetRegistryRecord | null, candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>,
+  root: { ownerUid: string; status: string; restartFence: unknown; release: number | null },
+): boolean {
+  return Boolean(computerCaller(bound) && candidate.home && candidate.instanceId === bound.podUid &&
+    runtime?.runtime === "gce-vm" && runtime.vm?.instanceId === bound.podUid && candidate.uid === root.ownerUid &&
+    root.status === "running" && !root.restartFence && root.release === candidate.targetRelease.release);
+}
+
+async function withNativeBootMode(
+  reader: PlatformStateRepositories, gateway: NonNullable<Awaited<ReturnType<PlatformStateRepositories["gateways"]["roots"]["get"]>>>,
+  identity: Extract<UserIdentity, { state: "claimed" }>, initialBoot: boolean,
+): Promise<UserIdentity> {
+  if (initialBoot) return { ...identity, bootMode: "prelaunch" };
+  const boot = await isolatedBootMode({ reader, gateway });
+  return { ...identity, bootMode: boot.mode, ...(boot.migrationId ? { activationMigrationId: boot.migrationId } : {}) };
+}
+
 export function installUserIdentityRoute(
   router: Router,
   store: PlatformStateStore,
@@ -62,17 +80,14 @@ export function installUserIdentityRoute(
       const runtime = await transaction.fleetRegistry.get(bound.gatewayId);
       const candidate = readDurableRebuildCandidateHome(runtime);
       if (candidate?.phase === "preparing") {
-        if (req.body?.durableRebuildHeld !== true || !computerCaller(bound) || !candidate.home || candidate.instanceId !== bound.podUid ||
-            runtime?.runtime !== "gce-vm" || runtime.vm?.instanceId !== bound.podUid || candidate.uid !== identity.ownerUid ||
-            gateway.desiredStatus !== "running" || gateway.runtimeRestartFence || gateway.desiredRelease !== candidate.targetRelease.release) return BOOT_MODE_REFUSED;
+        if (req.body?.durableRebuildHeld !== true || !heldCandidateCanBoot(bound, runtime, candidate, {
+          ownerUid: identity.ownerUid, status: gateway.desiredStatus, restartFence: gateway.runtimeRestartFence, release: gateway.desiredRelease,
+        })) return BOOT_MODE_REFUSED;
         return { ...identity, bootMode: "durable-rebuild-held" as const };
       }
       if (!nativeBoot) return identity;
-      if (assignedPodInitialBoot && await assignedPodInitialBootAllowed(transaction, gateway, bound, now(), assignedPodInitialBoot)) {
-        return { ...identity, bootMode: "prelaunch" as const };
-      }
-      const boot = await isolatedBootMode({ reader: transaction, gateway });
-      return { ...identity, bootMode: boot.mode, ...(boot.migrationId ? { activationMigrationId: boot.migrationId } : {}) };
+      const initialBoot = assignedPodInitialBoot && await assignedPodInitialBootAllowed(transaction, gateway, bound, now(), assignedPodInitialBoot);
+      return withNativeBootMode(transaction, gateway, identity, initialBoot === true);
     });
     if (identity === BOOT_MODE_REFUSED) {
       logger.warn("[fleet-broker] user boot mode refused: the caller is neither the gateway's computer nor a pod of a pod-hosted gateway", {

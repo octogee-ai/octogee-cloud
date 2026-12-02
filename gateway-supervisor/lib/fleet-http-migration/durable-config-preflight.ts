@@ -102,83 +102,92 @@ async function preflightDisklessShared(deps: MigrationHandlerDeps, body: Durable
   return { configRevision: expectedSystemConfigCommit, skippedSettings: result.skipped };
 }
 
-export function createDurableConfigPreflightHandler(
-  deps: MigrationHandlerDeps, processGate?: Partial<Pick<SurgeOpenClawProcessSupervisorClient, "status">>,
-): RequestHandler {
+type ProcessStatus = Partial<Pick<SurgeOpenClawProcessSupervisorClient, "status">>;
+
+async function readHeldCandidate(
+  deps: MigrationHandlerDeps, body: DurableConfigPreflightRequest, processGate: ProcessStatus | undefined, targetPodUid: string | undefined,
+) {
+  if (!targetPodUid || deps.adapter.isIsolatedGateway?.() !== true || deps.adapter.isConfiguredUser?.(body.slug) !== true) {
+    throw new Error("Expected isolated destination is unavailable");
+  }
+  const stage = await processGate?.status?.();
+  if (stage?.podUid !== targetPodUid || stage.phase !== "held" || stage.mode !== "held" || stage.role !== "normal") {
+    throw new Error("Expected held destination is unavailable");
+  }
+  return stage;
+}
+
+async function preflightIsolatedCandidate(
+  deps: MigrationHandlerDeps, body: DurableConfigPreflightRequest, processGate?: ProcessStatus,
+) {
+  const { uid, slug, expectedSystemConfigCommit, targetOpenClawSourceSha } = body;
+  const targetPodUid = process.env.POD_UID?.trim();
+  const candidate = body.isolatedCandidate;
+  if (!candidate || candidate.targetRelease?.openclawSourceSha !== targetOpenClawSourceSha ||
+      typeof candidate.targetInstanceId !== "string" ||
+      !/^\d+$/.test(candidate.targetInstanceId) || gatewayVmPodName(deps.gatewayId, candidate.targetInstanceId) !== targetPodUid) throw new Error("Isolated candidate scope is unavailable");
+  const held = await readHeldCandidate(deps, body, processGate, targetPodUid);
+  await assertHeldFreshConfig();
+  const broker = createFleetBrokerClient(deps.gatewayId);
+  const prepare = async () => {
+    if (await readInstalledOpenClawBuild(PLATFORM_OPENCLAW_BINARY) !== targetOpenClawSourceSha) {
+      throw new Error("Destination OpenClaw source changed");
+    }
+    const authority = await broker.isolatedConfigPreflight({ ...candidate, uid, slug, expectedSystemConfigCommit });
+    if (authority.configRevision !== expectedSystemConfigCommit || !isRecord(authority.desired) ||
+        !Array.isArray(authority.agentIds) || !authority.agentIds.includes(workspaceDefaultAgentId(slug))) {
+      throw new Error("Isolated candidate has no exact owner config revision");
+    }
+    return authority;
+  };
+  const authority = await prepare();
+  const stateDir = resolveOpenClawStateDir();
+  await assertNoLocalAgentStores(stateDir, authority.agentIds);
+  const contents = await fs.readFile(OPENCLAW_CONFIG, "utf8");
+  const baseline: unknown = JSON.parse(contents);
+  if (!isRecord(baseline)) throw new Error("Destination config baseline is unavailable");
+  addTargetRoster(baseline, slug, authority.agentIds);
+  addHeldMattermostBaseline(baseline, slug, authority.agentIds);
+  const result = await projectDurableConfig(authority.desired, baseline, authority.agentIds,
+    config => validatePrivateConfigCandidate(OPENCLAW_DIR, config, (args, options) => runOpenClaw(args, {
+      ...options,
+      env: { ...options.env, OPENCLAW_AGENT_STORE_DSN: "postgresql://preflight:preflight@127.0.0.1:1/preflight" },
+    })));
+  const stillHeld = await readHeldCandidate(deps, body, processGate, targetPodUid);
+  const observed = await prepare();
+  if (stillHeld.role !== held.role || stillHeld.migrationId !== held.migrationId ||
+      JSON.stringify(observed) !== JSON.stringify(authority) || await fs.readFile(OPENCLAW_CONFIG, "utf8") !== contents) {
+    throw new Error("Preflight config inputs changed");
+  }
+  await assertHeldFreshConfig();
+  await assertNoLocalAgentStores(stateDir, authority.agentIds);
+  return { configRevision: expectedSystemConfigCommit, skippedSettings: result.skipped };
+}
+
+function validPreflightRequest(body: DurableConfigPreflightRequest, gatewayId: string): boolean {
+  const { uid, expectedSystemConfigCommit, targetOpenClawSourceSha } = body;
+  return typeof uid === "string" && Boolean(uid) && uid.length <= 128 && !uid.includes("/") &&
+    body.gatewayId === gatewayId && typeof expectedSystemConfigCommit === "string" && /^[a-f0-9]{40,64}$/.test(expectedSystemConfigCommit) &&
+    typeof targetOpenClawSourceSha === "string" && /^[a-f0-9]{40}$/.test(targetOpenClawSourceSha);
+}
+
+export function createDurableConfigPreflightHandler(deps: MigrationHandlerDeps, processGate?: ProcessStatus): RequestHandler {
   return (req, res) => withLogContext({}, async () => {
     const log = deps.log ?? provisionerLog;
     const body = parseAndVerifyJsonBody<DurableConfigPreflightRequest>(req, res, deps, log,
       (migrationId, gatewayId) => gatewayScopedJobId(`durable-rebuild-preflight/${migrationId}`, gatewayId));
     if (!body) return;
-    const { slug, uid, migrationId, expectedSystemConfigCommit, targetOpenClawSourceSha } = body;
-    if (typeof uid !== "string" || !uid || uid.length > 128 || uid.includes("/") ||
-        body.gatewayId !== deps.gatewayId || typeof expectedSystemConfigCommit !== "string" || !/^[a-f0-9]{40,64}$/.test(expectedSystemConfigCommit) ||
-        typeof targetOpenClawSourceSha !== "string" || !/^[a-f0-9]{40}$/.test(targetOpenClawSourceSha)) {
+    const { slug } = body;
+    if (!validPreflightRequest(body, deps.gatewayId)) {
       res.status(400).json({ error: "invalid_durable_config_preflight" });
       return;
     }
-    const targetPodUid = process.env.POD_UID?.trim();
-    const assertHeldTarget = async () => {
-      if (!targetPodUid || deps.adapter.isIsolatedGateway?.() !== true || deps.adapter.isConfiguredUser?.(slug) !== true) {
-        throw new Error("Expected isolated destination is unavailable");
-      }
-      const stage = await processGate?.status?.();
-      if (!stage || stage.podUid !== targetPodUid || stage.phase !== "held" || stage.mode !== "held" ||
-          (stage.role !== "normal" && !(stage.role === "target" && stage.migrationId === migrationId &&
-            stage.slug === slug && stage.targetPodUid === targetPodUid && !stage.completionStarted))) {
-        throw new Error("Expected held destination is unavailable");
-      }
-      return stage;
-    };
     try {
-      if (body.disklessShared !== undefined && body.isolatedCandidate !== undefined) {
-        throw new Error("Conflicting preflight scopes");
-      }
-      if (body.disklessShared !== undefined) {
-        res.json(await preflightDisklessShared(deps, body));
-        return;
-      }
-      const candidate = body.isolatedCandidate;
-      if (!candidate || candidate.targetRelease?.openclawSourceSha !== targetOpenClawSourceSha ||
-          typeof candidate.targetInstanceId !== "string" ||
-          !/^\d+$/.test(candidate.targetInstanceId) || gatewayVmPodName(deps.gatewayId, candidate.targetInstanceId) !== targetPodUid) throw new Error("Isolated candidate scope is unavailable");
-      const held = await assertHeldTarget();
-      if (held.role !== "normal") throw new Error("Isolated candidate is already reserved");
-      await assertHeldFreshConfig();
-      const broker = createFleetBrokerClient(deps.gatewayId);
-      const prepare = async () => {
-        if (await readInstalledOpenClawBuild(PLATFORM_OPENCLAW_BINARY) !== targetOpenClawSourceSha) {
-          throw new Error("Destination OpenClaw source changed");
-        }
-        const authority = await broker.isolatedConfigPreflight({ ...candidate, uid, slug, expectedSystemConfigCommit });
-        if (authority.configRevision !== expectedSystemConfigCommit || !isRecord(authority.desired) ||
-            !Array.isArray(authority.agentIds) || !authority.agentIds.includes(workspaceDefaultAgentId(slug))) {
-          throw new Error("Isolated candidate has no exact owner config revision");
-        }
-        return authority;
-      };
-      const authority = await prepare();
-      const stateDir = resolveOpenClawStateDir();
-      await assertNoLocalAgentStores(stateDir, authority.agentIds);
-      const contents = await fs.readFile(OPENCLAW_CONFIG, "utf8");
-      const baseline: unknown = JSON.parse(contents);
-      if (!isRecord(baseline)) throw new Error("Destination config baseline is unavailable");
-      addTargetRoster(baseline, slug, authority.agentIds);
-      addHeldMattermostBaseline(baseline, slug, authority.agentIds);
-      const result = await projectDurableConfig(authority.desired, baseline, authority.agentIds,
-        config => validatePrivateConfigCandidate(OPENCLAW_DIR, config, (args, options) => runOpenClaw(args, {
-          ...options,
-          env: { ...options.env, OPENCLAW_AGENT_STORE_DSN: "postgresql://preflight:preflight@127.0.0.1:1/preflight" },
-        })));
-      const stillHeld = await assertHeldTarget();
-      const observed = await prepare();
-      if (stillHeld.role !== held.role || stillHeld.migrationId !== held.migrationId ||
-          JSON.stringify(observed) !== JSON.stringify(authority) || await fs.readFile(OPENCLAW_CONFIG, "utf8") !== contents) {
-        throw new Error("Preflight config inputs changed");
-      }
-      await assertHeldFreshConfig();
-      await assertNoLocalAgentStores(stateDir, authority.agentIds);
-      res.json({ configRevision: expectedSystemConfigCommit, skippedSettings: result.skipped });
+      if (body.disklessShared !== undefined && body.isolatedCandidate !== undefined) throw new Error("Conflicting preflight scopes");
+      const report = body.disklessShared === undefined
+        ? await preflightIsolatedCandidate(deps, body, processGate)
+        : await preflightDisklessShared(deps, body);
+      res.json(report);
     } catch (error) {
       log(`[durable-config-preflight] ${slug}: held target preflight failed (${error instanceof Error ? error.name : "unknown"})`, { status: "failed" });
       res.status(409).json({ error: "durable_config_preflight_unavailable" });

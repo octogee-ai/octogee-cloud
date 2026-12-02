@@ -58,8 +58,10 @@ function defaultsPaths(): Field[] {
 }
 
 function aliases(path: Field): string {
-  return path.reduce((result, key, index) => /^\d+$/.test(key)
-    ? `${result}[${key}]` : `${result}${index ? "." : ""}${key}`, "");
+  return path.reduce((result, key, index) => {
+    if (/^\d+$/.test(key)) return `${result}[${key}]`;
+    return index ? `${result}.${key}` : key;
+  }, "");
 }
 
 function formatProjectionPath(path: Field): string {

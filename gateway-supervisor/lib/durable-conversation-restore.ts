@@ -12,20 +12,28 @@ function object(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
+function validParticipantIds(owner: string | null | undefined, coach: string | null | undefined): owner is string {
+  return Boolean(owner && coach && owner !== coach && MATTERMOST_ID.test(owner) && MATTERMOST_ID.test(coach));
+}
+
+function privateWorkspaceChannel(bindings: FleetBrokerUserSnapshot["channels"]): string {
+  const channels = bindings.filter(channel => channel.scope === "workspace" && channel.kind === "coach-dm");
+  const channelId = channels[0]?.channelId;
+  if (channels.length !== 1 || !channelId || !MATTERMOST_ID.test(channelId)) {
+    throw new Error("Restored Mattermost conversation has no unique workspace binding");
+  }
+  return channelId;
+}
+
 export async function verifyRestoredConversation(
   snapshot: Pick<FleetBrokerUserSnapshot, "customerMmUserId" | "coachMmUserId" | "channels">,
   client: ConversationReader,
 ): Promise<void> {
   const { customerMmUserId: owner, coachMmUserId: coach } = snapshot;
-  if (!owner || !coach || owner === coach || !MATTERMOST_ID.test(owner) || !MATTERMOST_ID.test(coach) ||
-      await client.getCurrentUserId() !== coach) {
+  if (!validParticipantIds(owner, coach) || await client.getCurrentUserId() !== coach) {
     throw new Error("Restored Mattermost agent identity does not match the owner binding");
   }
-  const channels = snapshot.channels.filter(channel => channel.scope === "workspace" && channel.kind === "coach-dm");
-  const channelId = channels[0]?.channelId;
-  if (channels.length !== 1 || !channelId || !MATTERMOST_ID.test(channelId)) {
-    throw new Error("Restored Mattermost conversation has no unique workspace binding");
-  }
+  const channelId = privateWorkspaceChannel(snapshot.channels);
   const channel = object(await client.getJson(["channels", channelId]));
   if (channel?.id !== channelId || channel.type !== "P") {
     throw new Error("Restored Mattermost agent cannot access the private workspace coach channel");

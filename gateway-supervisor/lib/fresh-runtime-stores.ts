@@ -48,6 +48,29 @@ function sourceIdentityMatches(anchor: FleetBrokerGatewayStateAnchor, fingerprin
     fingerprints.has(createHash("sha256").update(identity).digest("hex")));
 }
 
+async function retainFreshRestoreMarker(marker: string, target: unknown, missing: readonly boolean[]): Promise<void> {
+  if (await absent(marker)) {
+    if (missing.some(value => !value)) throw new Error("Fresh restore would attach an existing local agent store");
+    await fs.mkdir(path.dirname(marker), { recursive: true, mode: 0o700 });
+    await fs.writeFile(marker, JSON.stringify(target), { flag: "wx", mode: 0o600 });
+  } else if (!isDeepStrictEqual(target, JSON.parse(await fs.readFile(marker, "utf8")))) {
+    throw new Error("Fresh runtime restore custody changed");
+  }
+}
+
+function assertBrokerStoreCustody(
+  observed: Awaited<ReturnType<FleetBrokerClient["readAgentAnchors"]>>,
+  local: Awaited<ReturnType<typeof readLocalAgentAnchors>>, missing: readonly boolean[],
+): asserts observed is typeof observed & { sourceAnchorFingerprints: string[] } {
+  if (!observed.freshRuntimeStoreState || !Array.isArray(observed.sourceAnchorFingerprints) ||
+      (observed.freshRuntimeStoreState === "new" && local.length !== 0) ||
+      (observed.freshRuntimeStoreState === "bound" && !isDeepStrictEqual(local, observed.anchors)) ||
+      (observed.freshRuntimeStoreState !== "bound" && observed.anchors.length !== 0) ||
+      missing.filter(value => !value).length !== local.length) {
+    throw new Error("Fresh runtime store roster or custody changed");
+  }
+}
+
 export async function prepareFreshRuntimeUserAgentAnchors(input: {
   stateDir: string;
   authority: FleetBrokerUserRestoreAuthority;
@@ -68,21 +91,9 @@ export async function prepareFreshRuntimeUserAgentAnchors(input: {
   const target = { attemptId, uid, assignmentEpoch, agents: agentIds };
   const missing = await Promise.all(agentIds.map(agentId => checkStoreFiles(stateDir, agentStorePath(stateDir, agentId))));
   const local = await readLocalAgentAnchors(stateDir, agentIds);
-  if (await absent(marker)) {
-    if (missing.some(value => !value)) throw new Error("Fresh restore would attach an existing local agent store");
-    await fs.mkdir(path.dirname(marker), { recursive: true, mode: 0o700 });
-    await fs.writeFile(marker, JSON.stringify(target), { flag: "wx", mode: 0o600 });
-  } else if (!isDeepStrictEqual(target, JSON.parse(await fs.readFile(marker, "utf8")))) {
-    throw new Error("Fresh runtime restore custody changed");
-  }
+  await retainFreshRestoreMarker(marker, target, missing);
   const observed = await broker.readAgentAnchors(request);
-  if (!observed.freshRuntimeStoreState || !Array.isArray(observed.sourceAnchorFingerprints) ||
-      (observed.freshRuntimeStoreState === "new" && local.length !== 0) ||
-      (observed.freshRuntimeStoreState === "bound" && !isDeepStrictEqual(local, observed.anchors)) ||
-      (observed.freshRuntimeStoreState !== "bound" && observed.anchors.length !== 0) ||
-      missing.filter(value => !value).length !== local.length) {
-    throw new Error("Fresh runtime store roster or custody changed");
-  }
+  assertBrokerStoreCustody(observed, local, missing);
   const previous = new Set(observed.sourceAnchorFingerprints);
   for (const anchor of local) {
     if (sourceIdentityMatches(anchor, previous)) throw new Error("Fresh restore would attach a source agent store");
