@@ -250,8 +250,9 @@ function requireSourcePlacement(state, input, allowCancelled = false) {
     ].every(Boolean) || hasForeignSourceFence(state, input)) {
         throw new Error("durable rebuild source placement changed");
     }
-    if (!sourceLeaseMatches(user, input))
+    if (!sourceLeaseMatches(user, input) || !targetLeaseMatches(state.target, user)) {
         throw new Error("durable rebuild source activation ownership changed");
+    }
     return sourceAssignment;
 }
 function isOwnQuiesce(state, input) {
@@ -278,6 +279,10 @@ function sourceLeaseMatches(user, input) {
         return lease.status === "active" && lease.targetGatewayId === input.fromGatewayId;
     return lease.status === "parked" || lease.status === "requested" ||
         (lease.status === "provisioning" && lease.targetGatewayId === input.toGatewayId);
+}
+function targetLeaseMatches(target, user) {
+    const lease = user.activationLease;
+    return !lease || (target.allocation?.leaseId === lease.leaseId && target.allocation.generation === lease.generation);
 }
 export async function readDurableRebuildProgress(store, input, allowCancelled = false) {
     return store.transaction({ label: "durable-rebuild.read-progress", readOnly: true }, async (tx) => {

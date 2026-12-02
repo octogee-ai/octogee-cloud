@@ -697,7 +697,7 @@ async function acknowledgeReservedRebuildPlacement(tx, current, input, attempt, 
     if (!gateway || !promotion || !excludedSource || migration?.operationId !== operationId) {
         throw new Error("durable rebuild restore lost its reserved placement");
     }
-    assertReservedRebuildLease(user, attempt);
+    assertReservedRebuildLease(user, gateway, attempt);
     await promoteDurableRebuildHomeInTransaction(tx, input, promotion);
     await tx.gateways.assignments.delete(fromGatewayId, uid, { revision: excludedSource.revision, epoch: excludedSource.epoch, state: ["quiescing"] });
     await tx.gateways.assignments.patch(gatewayId, uid, { state: "serving", updatedAt: now }, { revision: assignment.revision, epoch: assignmentEpoch, state: ["migrating"] });
@@ -710,16 +710,14 @@ async function acknowledgeReservedRebuildPlacement(tx, current, input, attempt, 
         const { leaseId, generation, status } = user.activationLease;
         await tx.users.records.patchActivationLease(uid, { targetGatewayId: gatewayId,
             ...(promotion.sourcePodUid ? { status: "active" } : {}) }, { leaseId, generation, status: [status] });
-        if (gateway.allocation?.claimedByUid === uid) {
-            await tx.gateways.roots.patch(gatewayId, { allocation: { ...gateway.allocation, leaseId, generation }, updatedAt: now }, { revision: gateway.revision });
-        }
     }
 }
-function assertReservedRebuildLease(user, attempt) {
+function assertReservedRebuildLease(user, target, attempt) {
     const lease = user.activationLease;
     const current = lease ? { leaseId: lease.leaseId, generation: lease.generation, status: lease.status,
         targetGatewayId: lease.targetGatewayId ?? null } : null;
-    if (!isDeepStrictEqual(current, attempt.rebuildActivationScope)) {
+    if (!isDeepStrictEqual(current, attempt.rebuildActivationScope) ||
+        (lease && (target.allocation?.leaseId !== lease.leaseId || target.allocation.generation !== lease.generation))) {
         throw new Error("durable rebuild activation lease changed before cutover");
     }
 }
