@@ -3,7 +3,6 @@ import { isDeepStrictEqual } from "node:util";
 import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
 import type { NativeScheduleCheckpoint, RuntimeConfigRestoreOmission } from "@octogee/shared/types/fleet-controller";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
-import { resolveUserGatewayControlState } from "@octogee/shared/types/glm";
 import { parseAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { requireClientPlacementOwner } from "./placement-automation-owner.js";
 import { markAssignmentStateInTransaction } from "./fleet-state.js";
@@ -15,7 +14,6 @@ import type {
   FleetRegistryRecord, GatewayRoot, OperationRecord, PlatformStateStore, PlatformStateTransaction,
 } from "./platform-state/index.js";
 
-const CLEAR = { clear: true } as const;
 const CONFIG_COMMIT = /^[a-f0-9]{40}$/;
 const SOURCE_SHA = /^[a-f0-9]{40}$/;
 const PAYLOAD_HASH = /^[a-f0-9]{64}$/;
@@ -89,7 +87,10 @@ export function durableWorkspaceApprovalHash(commits: Readonly<Record<string, st
 }
 
 export function durableScheduleApprovalHash(snapshot: NativeScheduleCheckpoint): string {
-  const compare = (left: string, right: string) => left < right ? -1 : left > right ? 1 : 0;
+  function compare(left: string, right: string): number {
+    if (left === right) return 0;
+    return left < right ? -1 : 1;
+  }
   return checkpointHash({
     version: snapshot.version,
     agentIds: [...snapshot.agentIds].sort(),
@@ -133,44 +134,74 @@ export interface DurableRebuildRestore {
 export function normalizeDurableConfigOmissions(value: unknown): RuntimeConfigRestoreOmission[] | null {
   if (!Array.isArray(value) || value.some(entry => !entry || typeof entry.path !== "string" ||
       !entry.path || entry.path.length > 1_024 || entry.reason !== "target_rejected")) return null;
-  const normalized = value.map(({ path, reason }) => ({ path, reason })).sort((left, right) =>
-    left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
+  const normalized = value.map(({ path, reason }) => ({ path, reason })).sort((left, right) => {
+    if (left.path === right.path) return 0;
+    return left.path < right.path ? -1 : 1;
+  });
   return new Set(normalized.map(entry => entry.path)).size === normalized.length ? normalized : null;
 }
 
 export function readDurableRebuildRequest(op: Pick<OperationRecord, "id" | "startedAt" | "input">): DurableRebuildRequest {
   const { uid, userSlug: slug, fromGatewayId, toGatewayId, expectedSourceEpoch, targetRelease,
     sourceInstanceId, sourcePodUid, targetInstanceId } = op.input;
-  const wakeLease = op.input.wakeLease as DurableRebuildRequest["wakeLease"];
   const release = targetRelease as DurableRebuildRequest["targetRelease"] | undefined;
-  const approval = op.input.approvedDurableInputs as Record<string, unknown> | undefined;
+  const wakeLease = op.input.wakeLease as DurableRebuildRequest["wakeLease"];
+  const approval = readRebuildApproval(op.input.approvedDurableInputs);
+  const source = requestSource({ sourceInstanceId, sourcePodUid, targetInstanceId, wakeLease });
+  if (op.input.durableRebuild !== true || typeof uid !== "string" || !uid || typeof slug !== "string" || !slug ||
+      typeof fromGatewayId !== "string" || typeof toGatewayId !== "string" || fromGatewayId === toGatewayId ||
+      typeof expectedSourceEpoch !== "number" || !validEpoch(expectedSourceEpoch) ||
+      !validClaimStart(op.startedAt) || !source) throw invalidRequest();
+  if (!validRelease(release) || !approval) throw invalidRequest();
+  return { operationId: op.id, claimStartedAt: op.startedAt, uid, slug, fromGatewayId, toGatewayId, expectedSourceEpoch,
+    ...approval, ...source,
+    targetRelease: { release: release.release, openclawSourceSha: release.openclawSourceSha, payloadHash: release.payloadHash } };
+}
+
+function readRebuildApproval(value: unknown) {
+  const approval = value as Record<string, unknown> | undefined;
   const { configRevision: approvedConfigRevision, workspaceCheckpoint: approvedWorkspaceCheckpoint,
     scheduleCheckpoint: approvedScheduleCheckpoint } = approval ?? {};
   const approvedConfigOmissions = normalizeDurableConfigOmissions(approval?.configOmissions);
   const held = approval?.heldScheduleIds;
   const approvedHeldScheduleIds = Array.isArray(held) && held.every(id => typeof id === "string" && id.length > 0) &&
     new Set(held).size === held.length ? [...held].sort() : null;
-  const vmSource = typeof sourceInstanceId === "string" && /^\d+$/.test(sourceInstanceId) && sourcePodUid === undefined;
-  const sharedSource = typeof sourcePodUid === "string" && /^[a-z0-9-]{1,128}$/i.test(sourcePodUid) && sourceInstanceId === undefined;
-  if (op.input.durableRebuild !== true || typeof uid !== "string" || !uid || typeof slug !== "string" || !slug ||
-      typeof fromGatewayId !== "string" || typeof toGatewayId !== "string" || fromGatewayId === toGatewayId ||
-      typeof expectedSourceEpoch !== "number" || !Number.isSafeInteger(expectedSourceEpoch) || expectedSourceEpoch < 0 ||
-      !release || !Number.isSafeInteger(release.release) || release.release < 1 ||
-      !SOURCE_SHA.test(release.openclawSourceSha) || !PAYLOAD_HASH.test(release.payloadHash) ||
-      typeof approvedConfigRevision !== "string" || !CONFIG_COMMIT.test(approvedConfigRevision) ||
-      typeof approvedWorkspaceCheckpoint !== "string" || !PAYLOAD_HASH.test(approvedWorkspaceCheckpoint) ||
-      typeof approvedScheduleCheckpoint !== "string" || !PAYLOAD_HASH.test(approvedScheduleCheckpoint) ||
-      (wakeLease !== undefined && (!sharedSource || typeof wakeLease?.leaseId !== "string" || !wakeLease.leaseId ||
-        !Number.isSafeInteger(wakeLease.generation) || wakeLease.generation < 1)) ||
-      !approvedConfigOmissions || !approvedHeldScheduleIds || (!vmSource && !sharedSource) ||
-      typeof targetInstanceId !== "string" || !/^\d+$/.test(targetInstanceId) || sourceInstanceId === targetInstanceId ||
-      typeof op.startedAt !== "number" || !Number.isSafeInteger(op.startedAt) || op.startedAt <= 0) {
-    throw new Error("durable rebuild operation has no exact placement and release scope");
+  if (!approvedConfigOmissions || !approvedHeldScheduleIds ||
+      !matchesHash(approvedConfigRevision, CONFIG_COMMIT) ||
+      !matchesHash(approvedWorkspaceCheckpoint, PAYLOAD_HASH) ||
+      !matchesHash(approvedScheduleCheckpoint, PAYLOAD_HASH)) return null;
+  return { approvedConfigRevision, approvedWorkspaceCheckpoint, approvedScheduleCheckpoint, approvedConfigOmissions, approvedHeldScheduleIds };
+}
+
+function invalidRequest(): Error {
+  return new Error("durable rebuild operation has no exact placement and release scope");
+}
+function validClaimStart(value: unknown): value is number {
+  return typeof value === "number" && validPositiveInteger(value);
+}
+function validEpoch(value: number): boolean {
+  return Number.isSafeInteger(value) && value >= 0;
+}
+function validPositiveInteger(value: number): boolean {
+  return Number.isSafeInteger(value) && value > 0;
+}
+function matchesHash(value: unknown, pattern: RegExp): value is string {
+  return typeof value === "string" && pattern.test(value);
+}
+function validRelease(value: DurableRebuildRequest["targetRelease"] | undefined): value is DurableRebuildRequest["targetRelease"] {
+  return !!value && validPositiveInteger(value.release) && matchesHash(value.openclawSourceSha, SOURCE_SHA) && matchesHash(value.payloadHash, PAYLOAD_HASH);
+}
+function requestSource({ sourceInstanceId, sourcePodUid, targetInstanceId, wakeLease }: {
+  sourceInstanceId: unknown; sourcePodUid: unknown; targetInstanceId: unknown; wakeLease: DurableRebuildRequest["wakeLease"];
+}) {
+  if (!matchesHash(targetInstanceId, /^\d+$/) || targetInstanceId === sourceInstanceId) return null;
+  if (sourcePodUid === undefined && matchesHash(sourceInstanceId, /^\d+$/) && wakeLease === undefined) {
+    return { sourceInstanceId, targetInstanceId };
   }
-  return { operationId: op.id, claimStartedAt: op.startedAt, uid, slug, fromGatewayId, toGatewayId, expectedSourceEpoch,
-    approvedConfigRevision, approvedWorkspaceCheckpoint, approvedScheduleCheckpoint, approvedConfigOmissions, approvedHeldScheduleIds,
-    ...(vmSource ? { sourceInstanceId } : { sourcePodUid: sourcePodUid as string }), ...(wakeLease ? { wakeLease } : {}), targetInstanceId,
-    targetRelease: { release: release.release, openclawSourceSha: release.openclawSourceSha, payloadHash: release.payloadHash } };
+  if (sourceInstanceId !== undefined || !matchesHash(sourcePodUid, /^[a-z0-9-]{1,128}$/i)) return null;
+  if (wakeLease === undefined) return { sourcePodUid, targetInstanceId };
+  if (typeof wakeLease?.leaseId !== "string" || !wakeLease.leaseId || !validPositiveInteger(wakeLease.generation)) return null;
+  return { sourcePodUid, targetInstanceId, wakeLease };
 }
 
 function scopedVm(runtime: FleetRegistryRecord | null): DurableRebuildVm | null {
@@ -201,90 +232,139 @@ async function readRebuild(tx: PlatformStateTransaction, input: DurableRebuildRe
       tx.gateways.assignments.get(fromGatewayId, uid), tx.gateways.assignments.list(toGatewayId),
       readGatewayArtifactInStore(tx, toGatewayId, targetRelease.release), tx.users.scheduleTransfers.get(uid, `mig-${operationId}`),
     ]);
-  if (!op || op.status !== "running" || op.kind !== "migrate-user" || op.origin !== (input.wakeLease ? "automatic" : "operator") ||
-      op.input.source !== "operator-durable-rebuild" ||
-      !isDeepStrictEqual(readDurableRebuildRequest(op), input) || !user || user.slug !== input.slug ||
-      user.openclaw.status !== "complete" || user.openclaw.managedBy === "operator" ||
-      !accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle ?? undefined }) ||
-      !source || source.runtimeRestartFence || source.retirementClaim ||
-      (!input.sourcePodUid ? !ownsGateway(source, input) : source.gatewayClass !== "shared") ||
-      !ownsGateway(target, input) || target.desiredStatus !== "running" ||
-      target.liveRelease !== targetRelease.release || target.desiredRelease !== targetRelease.release ||
-      targetRuntime?.release !== targetRelease.release || targetRuntime.lifecycle !== "serving" ||
-      !targetArtifact || targetArtifact.openclawSourceSha !== targetRelease.openclawSourceSha ||
-      releasePayloadHash(targetArtifact) !== targetRelease.payloadHash) {
-    throw new Error("durable rebuild ownership, operation claim, or target release changed");
-  }
-  if (input.wakeLease && !savedRebuild(op) && op.cutoverCommittedAt === undefined) await requireClientPlacementOwner(tx);
-  const sourceVm = scopedVm(sourceRuntime);
-  const observed = sourceRuntime?.kubernetes;
-  const sharedSourceVerified = sourceRuntime?.runtime === "cluster" && observed?.totalPods === 1 &&
-    observed.readyPods === 1 && observed.pods?.length === 1 && observed.pods[0].uid === input.sourcePodUid;
-  const sourceWriter = input.sourcePodUid
-    ? sharedSourceVerified || op.cutoverCommittedAt !== undefined ? { podUid: input.sourcePodUid } : null
-    : sourceVm?.instanceId === input.sourceInstanceId ? sourceVm : null;
-  const targetVm = scopedVm(targetRuntime);
-  if (!sourceWriter || targetVm?.instanceId !== input.targetInstanceId ||
-      targetRuntime.vm?.status !== "RUNNING") {
-    throw new Error("durable rebuild requires distinct owned virtual machines");
-  }
+  if (!op || !user || !source || !target || !targetRuntime) throw rebuildOwnershipChanged();
+  if (![validOperationOwner(op, user, input), sourceRootMatches(source, input),
+    targetReleaseMatches(target, targetRuntime, targetArtifact, input)].every(Boolean)) throw rebuildOwnershipChanged();
   const saved = savedRebuild(op);
+  if (input.wakeLease && !saved && op.cutoverCommittedAt === undefined) await requireClientPlacementOwner(tx);
+  const { sourceWriter, targetVm } = requireRebuildWriters(input, { sourceRuntime, targetRuntime, op, saved });
   const candidateHome = readDurableRebuildCandidateHome(targetRuntime);
   const sourceHome = readDurableRebuildHomeDisk(user.home.homeDisk);
-  if (!candidateHome?.home || candidateHome.uid !== uid || candidateHome.instanceId !== input.targetInstanceId ||
-      candidateHome.sourceGatewayId !== fromGatewayId || candidateHome.sourceAssignmentEpoch !== input.expectedSourceEpoch ||
-      !isDeepStrictEqual(candidateHome.targetRelease, input.targetRelease) ||
-      (candidateHome.phase === "preparing" && (input.sourcePodUid ? !!sourceHome || !!user.home.computer : !sourceHome || candidateHome.home.id === sourceHome.id)) ||
-      (candidateHome.phase === "promoted" && (op.restoreAttempt?.phase !== "acknowledged" ||
-        candidateHome.home.id !== sourceHome?.id))) {
+  if (!candidateHome?.home || !candidateCustodyMatches(candidateHome, user, sourceHome, input, op)) {
     throw new Error("durable rebuild has no distinct candidate home custody");
-  }
-  if (saved && (!isDeepStrictEqual(saved.source, sourceWriter) || !isDeepStrictEqual(saved.target, targetVm))) {
-    throw new Error("durable rebuild saved virtual machine identity changed");
   }
   return { op, user, source, target, sourceAssignment, targetAssignments, saved, transfer, sourceWriter, targetVm,
     targetRuntime, candidateHome, sourceHome };
+}
+
+function requireRebuildWriters(input: DurableRebuildRequest, { sourceRuntime, targetRuntime, op, saved }: {
+  sourceRuntime: FleetRegistryRecord | null;
+  targetRuntime: FleetRegistryRecord;
+  op: OperationRecord;
+  saved: SavedRebuild | null;
+}) {
+  const sourceWriter = readSourceWriter(sourceRuntime, input, op);
+  const targetVm = scopedVm(targetRuntime);
+  if (!sourceWriter || targetVm?.instanceId !== input.targetInstanceId || targetRuntime.vm?.status !== "RUNNING") {
+    throw new Error("durable rebuild requires distinct owned virtual machines");
+  }
+  if (saved && !isDeepStrictEqual({ source: saved.source, target: saved.target }, { source: sourceWriter, target: targetVm })) {
+    throw new Error("durable rebuild saved virtual machine identity changed");
+  }
+  return { sourceWriter, targetVm };
+}
+
+function rebuildOwnershipChanged(): Error {
+  return new Error("durable rebuild ownership, operation claim, or target release changed");
+}
+
+type RebuildUser = NonNullable<Awaited<ReturnType<PlatformStateTransaction["users"]["records"]["get"]>>>;
+type RebuildArtifact = Awaited<ReturnType<typeof readGatewayArtifactInStore>>;
+
+function validOperationOwner(op: OperationRecord, user: RebuildUser, input: DurableRebuildRequest): boolean {
+  return [
+    op.status === "running", op.kind === "migrate-user", op.origin === (input.wakeLease ? "automatic" : "operator"),
+    op.input.source === "operator-durable-rebuild", isDeepStrictEqual(readDurableRebuildRequest(op), input),
+    user.slug === input.slug, user.openclaw.status === "complete", user.openclaw.managedBy !== "operator",
+    accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle ?? undefined }),
+  ].every(Boolean);
+}
+function sourceRootMatches(source: GatewayRoot, input: DurableRebuildRequest): boolean {
+  return !source.runtimeRestartFence && !source.retirementClaim &&
+    (input.sourcePodUid ? source.gatewayClass === "shared" : ownsGateway(source, input));
+}
+function targetReleaseMatches(target: GatewayRoot, runtime: FleetRegistryRecord | null, artifact: RebuildArtifact,
+  input: DurableRebuildRequest): runtime is FleetRegistryRecord {
+  const { targetRelease } = input;
+  return ownsGateway(target, input) && target.desiredStatus === "running" &&
+    target.liveRelease === targetRelease.release && target.desiredRelease === targetRelease.release &&
+    runtime?.release === targetRelease.release && ["provisioning", "serving"].includes(runtime.lifecycle) &&
+    !!artifact && artifact.openclawSourceSha === targetRelease.openclawSourceSha && releasePayloadHash(artifact) === targetRelease.payloadHash;
+}
+function readSourceWriter(runtime: FleetRegistryRecord | null, input: DurableRebuildRequest, op: OperationRecord): DurableRebuildWriter | null {
+  if (!input.sourcePodUid) {
+    const vm = scopedVm(runtime);
+    return vm?.instanceId === input.sourceInstanceId ? vm : null;
+  }
+  if (op.restoreAttempt?.phase === "dispatched" || op.cutoverCommittedAt !== undefined || sharedWriterCurrent(runtime, input.sourcePodUid)) {
+    return { podUid: input.sourcePodUid };
+  }
+  return null;
+}
+function sharedWriterCurrent(runtime: FleetRegistryRecord | null, podUid: string): boolean {
+  const observed = runtime?.kubernetes;
+  return runtime?.runtime === "cluster" && observed?.totalPods === 1 && observed.readyPods === 1 &&
+    observed.pods?.length === 1 && observed.pods[0].uid === podUid;
+}
+function candidateCustodyMatches(candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>, user: RebuildUser,
+  sourceHome: ReturnType<typeof readDurableRebuildHomeDisk>, input: DurableRebuildRequest, op: OperationRecord): boolean {
+  const distinctFromSource = input.sourcePodUid ? !sourceHome && !user.home.computer : !!sourceHome && candidate.home?.id !== sourceHome.id;
+  const phaseMatches = candidate.phase === "preparing" ? distinctFromSource :
+    op.restoreAttempt?.phase === "acknowledged" && candidate.home?.id === sourceHome?.id;
+  return phaseMatches && candidate.uid === input.uid && candidate.instanceId === input.targetInstanceId &&
+    candidate.sourceGatewayId === input.fromGatewayId && candidate.sourceAssignmentEpoch === input.expectedSourceEpoch &&
+    isDeepStrictEqual(candidate.targetRelease, input.targetRelease);
 }
 
 type RebuildState = Awaited<ReturnType<typeof readRebuild>>;
 
 function requireSourcePlacement(state: RebuildState, input: DurableRebuildRequest, allowCancelled = false) {
   const { op, user, sourceAssignment, targetAssignments, saved, source, targetRuntime } = state;
-  const expectedState = saved ? "quiescing" : sourceAssignment?.state;
-  const fenceNames = unsettledUserFences(user.fences);
-  const process = targetRuntime.heartbeat.openclawProcess;
-  const targetHeld = (process?.state === "held" && process.migrationId === null) ||
-    ((process?.state === "held" || process?.state === "hydrated") && process.migrationId === `mig-${input.operationId}`);
-  const ownQuiesce = sourceAssignment?.state === "quiescing" && sourceAssignment.updatedByOperationId === input.operationId &&
-    user.fences.migration?.operationId === input.operationId;
-  if (user.gateway?.gatewayId !== input.fromGatewayId || sourceAssignment?.epoch !== input.expectedSourceEpoch ||
-      sourceAssignment.slug !== input.slug || targetAssignments.length || sourceAssignment.state !== expectedState ||
-      (sourceAssignment.state !== "serving" && !ownQuiesce) ||
-      fenceNames.some(name => name !== "migration" && (name !== "computerRecovery" || !saved ||
-        user.fences.computerRecovery?.operationId !== input.operationId)) ||
-      (user.fences.migration && !ownQuiesce) ||
-      source.desiredStatus !== (saved && !input.sourcePodUid ? "paused" : "running") || (!allowCancelled && !saved && op.cancellationRequestedAt !== undefined) ||
-      !targetHeld) {
+  const ownQuiesce = isOwnQuiesce(state, input);
+  if (!sourceAssignment || ![
+    user.gateway?.gatewayId === input.fromGatewayId, sourceAssignment.epoch === input.expectedSourceEpoch,
+    sourceAssignment.slug === input.slug, targetAssignments.length === 0,
+    saved ? ownQuiesce : sourceAssignment.state === "serving" || ownQuiesce,
+    !user.fences.migration || ownQuiesce, targetRestoreHeld(targetRuntime, input.operationId),
+    source.desiredStatus === (saved && !input.sourcePodUid ? "paused" : "running"),
+    allowCancelled || saved || op.cancellationRequestedAt === undefined,
+  ].every(Boolean) || hasForeignSourceFence(state, input)) {
     throw new Error("durable rebuild source placement changed");
   }
-  const lease = user.activationLease;
-  const validLease = !lease || (input.sourcePodUid
-    ? (lease.status === "parked" || lease.status === "requested" ||
-        lease.status === "provisioning" && lease.targetGatewayId === input.toGatewayId)
-    : lease.status === "active" && lease.targetGatewayId === input.fromGatewayId);
-  if (!validLease || input.wakeLease && (lease?.leaseId !== input.wakeLease.leaseId ||
-      lease.generation !== input.wakeLease.generation || lease.status !== "requested")) {
-    throw new Error("durable rebuild source activation ownership changed");
-  }
+  if (!sourceLeaseMatches(user, input)) throw new Error("durable rebuild source activation ownership changed");
   return sourceAssignment;
+}
+
+function isOwnQuiesce(state: RebuildState, input: DurableRebuildRequest): boolean {
+  return state.sourceAssignment?.state === "quiescing" && state.sourceAssignment.updatedByOperationId === input.operationId &&
+    state.user.fences.migration?.operationId === input.operationId;
+}
+function targetRestoreHeld(runtime: FleetRegistryRecord, operationId: string): boolean {
+  const process = runtime.heartbeat.openclawProcess;
+  return (process?.state === "held" && process.migrationId === null) ||
+    ((process?.state === "held" || process?.state === "hydrated") && process.migrationId === `mig-${operationId}`);
+}
+function hasForeignSourceFence(state: RebuildState, input: DurableRebuildRequest): boolean {
+  return unsettledUserFences(state.user.fences).some(name => name !== "migration" &&
+    (name !== "computerRecovery" || !state.saved || state.user.fences.computerRecovery?.operationId !== input.operationId));
+}
+function sourceLeaseMatches(user: RebuildUser, input: DurableRebuildRequest): boolean {
+  const lease = user.activationLease;
+  if (input.wakeLease) {
+    return lease?.leaseId === input.wakeLease.leaseId && lease.generation === input.wakeLease.generation && lease.status === "requested";
+  }
+  if (!lease) return true;
+  if (!input.sourcePodUid) return lease.status === "active" && lease.targetGatewayId === input.fromGatewayId;
+  return lease.status === "parked" || lease.status === "requested" ||
+    (lease.status === "provisioning" && lease.targetGatewayId === input.toGatewayId);
 }
 
 export async function readDurableRebuildProgress(store: PlatformStateStore, input: DurableRebuildRequest, allowCancelled = false) {
   return store.transaction({ label: "durable-rebuild.read-progress", readOnly: true }, async tx => {
     const state = await readRebuild(tx, input);
-    if (state.op.cutoverCommittedAt === undefined) requireSourcePlacement(state, input, allowCancelled);
+    if (state.op.restoreAttempt === undefined) requireSourcePlacement(state, input, allowCancelled);
     const { saved, sourceWriter, targetVm, op } = state;
-    return { saved: saved !== null, committed: op.cutoverCommittedAt !== undefined, disks: saved?.disks,
+    return { saved: saved !== null, reserved: op.restoreAttempt !== undefined, disks: saved?.disks,
       exclusion: op.restoreAttempt?.sharedSourceExclusion as { podUid: string; excludedAgentIds: string[] } | undefined, restorePending: op.restoreAttempt?.phase !== "acknowledged",
       writers: { source: sourceWriter, target: targetVm } };
   });
@@ -320,7 +400,7 @@ export async function saveDurableRebuild(
 ): Promise<void> {
   await store.transaction({ label: "durable-rebuild.save" }, async tx => {
     const state = await readRebuild(tx, input);
-    const { source, user, sourceWriter, targetVm, sourceAssignment, candidateHome, sourceHome } = state;
+    const { source, user, sourceWriter, targetVm } = state;
     requireSourcePlacement(state, input);
     if (state.saved) return;
     const workspace = user.workspaceCheckpoint;
@@ -328,16 +408,8 @@ export async function saveDurableRebuild(
     const schedule = parseScheduleCheckpoint(checkpoint.scheduleSnapshot);
     const migrationId = `mig-${input.operationId}`;
     const disks = readDisks(checkpoint.disks);
-    if (!disks || disks.sourceHomeDiskId !== sourceHome?.id || disks.targetHomeDiskId !== candidateHome.home?.id ||
-        !isDeepStrictEqual(checkpoint.writers, { source: sourceWriter, target: targetVm }) || sourceAssignment?.state !== "quiescing" ||
-        !workspace || !commits ||
-        workspace.gatewayId !== input.fromGatewayId || workspace.assignmentEpoch !== input.expectedSourceEpoch ||
-        workspace.observedAt < checkpoint.flushStartedAt || workspace.observedAt > now + 5_000 ||
-        !schedule || schedule.operationId !== migrationId || schedule.agentIds.some(id => {
-          const agent = parseAgentId(id);
-          return agent.kind === "unknown" || agent.username !== input.slug;
-        }) ||
-        schedule.jobs.some(job => !schedule.agentIds.includes(job.agentId))) {
+    if (!disks || !workspace || !commits || !schedule || !hasSaveReceipts(state, input, checkpoint, now,
+      { disks, schedule, workspace })) {
       throw new Error("durable rebuild requires same-epoch Git, config and scheduler receipts");
     }
     if (checkpoint.systemConfigCommit !== input.approvedConfigRevision ||
@@ -366,76 +438,108 @@ export async function saveDurableRebuild(
   });
 }
 
-export async function commitDurableRebuild(
+function hasSaveReceipts(state: RebuildState, input: DurableRebuildRequest, checkpoint: { writers: DurableRebuildWriters; flushStartedAt: number },
+  now: number, verified: { disks: DurableRebuildDisks; schedule: NativeScheduleCheckpoint; workspace: NonNullable<RebuildUser["workspaceCheckpoint"]> },
+): boolean {
+  const { disks, schedule, workspace } = verified;
+  return [
+    disks.sourceHomeDiskId === state.sourceHome?.id, disks.targetHomeDiskId === state.candidateHome.home?.id,
+    isDeepStrictEqual(checkpoint.writers, { source: state.sourceWriter, target: state.targetVm }),
+    state.sourceAssignment?.state === "quiescing", workspace.gatewayId === input.fromGatewayId,
+    workspace.assignmentEpoch === input.expectedSourceEpoch, workspace.observedAt >= checkpoint.flushStartedAt,
+    workspace.observedAt <= now + 5_000, schedule.operationId === `mig-${input.operationId}`,
+    schedule.agentIds.every(id => {
+      const agent = parseAgentId(id);
+      return agent.kind !== "unknown" && agent.username === input.slug;
+    }),
+    schedule.jobs.every(job => schedule.agentIds.includes(job.agentId)),
+  ].every(Boolean);
+}
+
+function rebuildReservedSourceMatches(source: RebuildState["sourceAssignment"], input: DurableRebuildRequest, committed: boolean): boolean {
+  if (committed) return source === null;
+  return source?.state === "quiescing" && source.slug === input.slug && source.epoch === input.expectedSourceEpoch &&
+    source.updatedByOperationId === input.operationId;
+}
+
+function savedExclusionMatches(state: RebuildState, input: DurableRebuildRequest, excluded: DurableRebuildExcludedSource,
+  schedule: NativeScheduleCheckpoint): boolean {
+  const sourceIdentity = "podUid" in excluded ? { podUid: excluded.podUid } : excluded;
+  return [
+    isDeepStrictEqual(state.saved?.source, sourceIdentity),
+    !("instanceId" in excluded) || (state.source.desiredStatus === "paused" && state.source.updatedBy === input.operationId),
+    schedule.operationId === `mig-${input.operationId}`, state.transfer?.targetGatewayId === input.toGatewayId,
+    state.transfer?.sourceGatewayId === input.fromGatewayId,
+  ].every(Boolean);
+}
+function resumeReservedRebuild(state: RebuildState, input: DurableRebuildRequest, excluded: DurableRebuildExcludedSource, targetEpoch: number): boolean {
+  const { op, sourceAssignment, targetAssignments, user } = state;
+  const intent = op.restoreAttempt;
+  const [assignment] = targetAssignments;
+  const committed = op.cutoverCommittedAt !== undefined;
+  if (!intent || !assignment || ![
+    user.gateway?.gatewayId === (committed ? input.toGatewayId : input.fromGatewayId),
+    rebuildReservedSourceMatches(sourceAssignment, input, committed), targetAssignments.length === 1,
+    assignment.state === (committed ? "serving" : "migrating"), assignment.uid === input.uid,
+    assignment.epoch === targetEpoch, assignment.updatedByOperationId === input.operationId,
+    intent.freshRuntimeStores === true, isDeepStrictEqual(intent.targetRelease, input.targetRelease),
+    !("podUid" in excluded) || isDeepStrictEqual(intent.sharedSourceExclusion, excluded),
+    intent.phase === (committed ? "acknowledged" : "dispatched"),
+  ].every(Boolean)) throw new Error("durable rebuild restore ownership changed");
+  return !committed;
+}
+
+async function assertExcludedRebuildSource(tx: PlatformStateTransaction, user: RebuildUser, input: DurableRebuildRequest,
+  excludedSource: DurableRebuildExcludedSource): Promise<void> {
+  const { uid, slug, fromGatewayId } = input;
+  const fence = user.fences.computerRecovery;
+  if ("instanceId" in excludedSource && (!fence || fence.instanceId !== excludedSource.instanceId || fence.gatewayId !== fromGatewayId ||
+      fence.assignmentEpoch !== input.expectedSourceEpoch)) throw new Error("durable rebuild source exclusion fence changed");
+  if ("podUid" in excludedSource && !isDeepStrictEqual(excludedSource.excludedAgentIds, await readSharedRebuildAgentIds(tx, uid, slug))) {
+    throw new Error("durable rebuild Shared source unmount did not cover its exact agent roster");
+  }
+}
+
+export async function reserveDurableRebuild(
   store: PlatformStateStore,
   input: DurableRebuildRequest,
   excludedSource: DurableRebuildExcludedSource,
   now: number,
 ): Promise<DurableRebuildRestore> {
-  return store.transaction({ label: "durable-rebuild.commit" }, async tx => {
+  return store.transaction({ label: "durable-rebuild.reserve" }, async tx => {
     const state = await readRebuild(tx, input);
-    const { op, saved, transfer, targetAssignments, user, source, target, candidateHome, sourceHome } = state;
+    const { op, saved, transfer, user, candidateHome, sourceHome } = state;
     const targetEpoch = input.expectedSourceEpoch + 1;
-    const intent = op.restoreAttempt;
     const schedule = parseScheduleCheckpoint(transfer?.nativeExport?.snapshot);
-    const sourceIdentity = "podUid" in excludedSource ? { podUid: excludedSource.podUid } : excludedSource;
-    if (!saved || !schedule || !isDeepStrictEqual(saved.source, sourceIdentity) ||
-        ("instanceId" in excludedSource && (source.desiredStatus !== "paused" || source.updatedBy !== input.operationId)) ||
-        schedule.operationId !== `mig-${op.id}` ||
-        transfer?.targetGatewayId !== input.toGatewayId || transfer.sourceGatewayId !== input.fromGatewayId) {
+    if (!saved || !schedule || !savedExclusionMatches(state, input, excludedSource, schedule)) {
       throw new Error("durable rebuild has no saved and excluded source");
     }
     const restore = { targetEpoch, expectedSystemConfigCommit: saved.expectedSystemConfigCommit, workspaceCommits: saved.workspaceCommits, schedule };
-    if (op.cutoverCommittedAt !== undefined) {
-      const [assignment] = targetAssignments;
-      if (user.gateway?.gatewayId !== input.toGatewayId || targetAssignments.length !== 1 ||
-          assignment?.uid !== input.uid || assignment.epoch !== targetEpoch || assignment.updatedByOperationId !== input.operationId ||
-          !intent || intent.freshRuntimeStores !== true || !isDeepStrictEqual(intent.targetRelease, input.targetRelease) ||
-          ("podUid" in excludedSource && !isDeepStrictEqual(intent.sharedSourceExclusion, excludedSource)) ||
-          (intent.phase !== "dispatched" && intent.phase !== "acknowledged")) throw new Error("durable rebuild restore ownership changed");
-      return { ...restore, restorePending: intent.phase === "dispatched" };
-    }
-    const sourceAssignment = requireSourcePlacement(state, input);
+    if (op.restoreAttempt) return { ...restore, restorePending: resumeReservedRebuild(state, input, excludedSource, targetEpoch) };
+    requireSourcePlacement(state, input);
     const { uid, slug, toGatewayId, fromGatewayId, operationId, claimStartedAt } = input;
-    const fence = user.fences.computerRecovery;
-    if ("instanceId" in excludedSource && (!fence || fence.instanceId !== excludedSource.instanceId || fence.gatewayId !== fromGatewayId ||
-        fence.assignmentEpoch !== input.expectedSourceEpoch)) throw new Error("durable rebuild source exclusion fence changed");
-    if ("podUid" in excludedSource && !isDeepStrictEqual(excludedSource.excludedAgentIds, await readSharedRebuildAgentIds(tx, uid, slug))) {
-      throw new Error("durable rebuild Shared source unmount did not cover its exact agent roster");
-    }
+    await assertExcludedRebuildSource(tx, user, input, excludedSource);
     const handoff = { uid, slug, migrationId: `mig-${op.id}`, fromGatewayId, toGatewayId, stageAfterCutover: true as const };
+    const lease = user.activationLease;
     const dispatch = {
       uid, slug, gatewayId: toGatewayId, fromGatewayId, assignmentEpoch: targetEpoch, operationId, claimStartedAt,
       attemptId: `${operationId}-${claimStartedAt}`, dispatchClaimStartedAt: claimStartedAt, phase: "dispatched",
       dispatchedAt: now, targetRelease: input.targetRelease, expectedSystemConfigCommit: saved.expectedSystemConfigCommit,
       workspaceCommits: saved.workspaceCommits, freshRuntimeStores: true,
+      rebuildActivationScope: lease ? { leaseId: lease.leaseId, generation: lease.generation, status: lease.status,
+        targetGatewayId: lease.targetGatewayId ?? null } : null,
       ...("podUid" in excludedSource ? { sharedSourceExclusion: excludedSource } : {}),
       durableRebuildHomePromotion: { sourceHome, targetHome: candidateHome.home,
         ...(input.sourceInstanceId ? { sourceInstanceId: input.sourceInstanceId } : { sourcePodUid: input.sourcePodUid }),
         targetInstanceId: input.targetInstanceId },
     };
-    const control = resolveUserGatewayControlState({ ...target, builderAccess: target.builderAccess ?? undefined }, uid);
     await tx.gateways.assignments.put({
-      gatewayId: toGatewayId, uid, slug, state: "serving", source: "migrate-user",
+      gatewayId: toGatewayId, uid, slug, state: "migrating", source: "migrate-user",
       epoch: targetEpoch, createdAt: now, updatedAt: now, updatedByOperationId: operationId,
     });
-    await tx.gateways.assignments.delete(fromGatewayId, uid, { epoch: sourceAssignment.epoch });
-    await tx.users.records.setGatewayMirror(uid, {
-      gatewayId: toGatewayId, gatewayAssignedAt: now, gatewayProfile: control.gatewayProfile, controlUiEnabled: control.controlUiEnabled,
-    }, { gatewayId: fromGatewayId, revision: user.revision });
-    if (user.fences.migration) await tx.users.records.setFence(uid, "migration", CLEAR, user.fences.migration);
     await tx.users.records.setFence(uid, "restoreFence", dispatch, "absent");
-    if (user.activationLease) {
-      const { leaseId, generation, status } = user.activationLease;
-      await tx.users.records.patchActivationLease(uid, { targetGatewayId: toGatewayId,
-        ...(input.sourcePodUid ? { status: "active" as const } : {}) }, { leaseId, generation, status: [status] });
-      if (target.allocation?.claimedByUid === uid) {
-        await tx.gateways.roots.patch(toGatewayId, { allocation: { ...target.allocation, leaseId, generation }, updatedAt: now },
-          { revision: target.revision });
-      }
-    }
     await tx.journal.operations.patch(operationId, {
-      cutoverCommittedAt: now, restoreAttempt: dispatch, schedulerHandoff: handoff, lastProgressAt: now,
+      restoreAttempt: dispatch, schedulerHandoff: handoff, lastProgressAt: now,
     }, { status: ["running"], startedAt: claimStartedAt });
     return { ...restore, restorePending: true };
   });

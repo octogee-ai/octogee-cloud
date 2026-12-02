@@ -2,7 +2,7 @@ import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store"
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { describe, expect, it } from "vitest";
 import {
-  commitDurableRebuild, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
+  reserveDurableRebuild, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
   readDurableRebuildRequest, saveDurableRebuild, setDurableRebuildSourceAdmission,
 } from "./durable-user-rebuild.js";
 import { acknowledgeUserRestore, readUserRestoreAuthoritySnapshot } from "./fleet-state.js";
@@ -93,31 +93,33 @@ async function fixture(shared = false) {
 }
 
 describe("planned durable rebuild transaction", () => {
-  it("pins the quiescent source save, requires its excluded VM, then dispatches exactly one restore", async () => {
+  it("pins the quiescent source save, requires its excluded VM, then reserves exactly one non-serving restore", async () => {
     const h = await fixture();
     expect(await readDurableRebuildProgress(h.store, h.input)).toMatchObject({ saved: false, writers });
     await h.quiesce();
     await h.save();
-    await expect(commitDurableRebuild(h.store, h.input, writers.target, now + 1)).rejects.toThrow("no saved and excluded source");
+    await expect(reserveDurableRebuild(h.store, h.input, writers.target, now + 1)).rejects.toThrow("no saved and excluded source");
     expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing", epoch: sourceEpoch });
     expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
     expect(await h.store.gateways.roots.get(fromGatewayId)).toMatchObject({ desiredStatus: "paused", updatedBy: operationId });
 
-    const result = await commitDurableRebuild(h.store, h.input, writers.source, now + 1);
+    const result = await reserveDurableRebuild(h.store, h.input, writers.source, now + 1);
     expect(result).toMatchObject({ targetEpoch: sourceEpoch + 1, restorePending: true, expectedSystemConfigCommit: configRevision });
-    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toBeNull();
-    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ epoch: sourceEpoch + 1, updatedByOperationId: operationId });
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing", epoch: sourceEpoch });
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "migrating", epoch: sourceEpoch + 1, updatedByOperationId: operationId });
+    expect((await h.store.users.records.get(uid))?.gateway?.gatewayId).toBe(fromGatewayId);
+    expect((await h.store.journal.operations.get(operationId))?.cutoverCommittedAt).toBeUndefined();
     expect(await readUserRestoreAuthoritySnapshot({ store: h.store }, { uid, slug, gatewayId: toGatewayId })).toMatchObject({
       assignmentEpoch: sourceEpoch + 1, freshRuntimeStores: true, expectedSystemConfigCommit: configRevision,
     });
-    await expect(commitDurableRebuild(h.store, h.input, writers.source, now + 2)).resolves.toEqual(result);
+    await expect(reserveDurableRebuild(h.store, h.input, writers.source, now + 2)).resolves.toEqual(result);
   });
 
   it("keeps the existing home until verified restore and atomically promotes the new disk on acknowledgement", async () => {
     const h = await fixture();
     await h.quiesce();
     await h.save();
-    await commitDurableRebuild(h.store, h.input, writers.source, now + 1);
+    await reserveDurableRebuild(h.store, h.input, writers.source, now + 1);
     expect((await h.store.users.records.get(uid))?.home.homeDisk).toEqual(sourceHome);
     const op = (await h.store.journal.operations.get(operationId))!;
     const intent = op.restoreAttempt!;
@@ -126,16 +128,40 @@ describe("planned durable rebuild transaction", () => {
       claimStartedAt: h.input.claimStartedAt, attemptId: intent.attemptId as string,
     };
     await expect(acknowledgeUserRestore({ store: h.store }, ack)).rejects.toThrow("fresh runtime store receipt");
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "migrating" });
+    expect((await h.store.journal.operations.get(operationId))?.cutoverCommittedAt).toBeUndefined();
     await h.store.journal.operations.patch(operationId, { restoreAttempt: {
       ...intent, freshRuntimeStoreReceipt: { boundAt: now + 2, anchors: [{ storeId: "fresh" }] },
     } });
     await acknowledgeUserRestore({ store: h.store, now: () => new Date(now + 3) }, ack);
     const user = await h.store.users.records.get(uid);
     expect(user?.home.homeDisk).toEqual(candidateHome);
+    expect(user?.gateway?.gatewayId).toBe(toGatewayId);
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch + 1 });
+    expect((await h.store.journal.operations.get(operationId))?.cutoverCommittedAt).toBe(now + 3);
     expect(user?.fences.restoreFence).toBeUndefined();
     expect((await h.store.fleetRegistry.get(toGatewayId))?.vmHome?.durableRebuildCandidate).toMatchObject({ phase: "promoted" });
     expect((await h.store.fleetRegistry.get(fromGatewayId))?.vmHome?.durableRebuildRetiredHome).toMatchObject({ home: sourceHome });
-    await expect(commitDurableRebuild(h.store, h.input, writers.source, now + 4)).resolves.toMatchObject({ restorePending: false });
+    await expect(reserveDurableRebuild(h.store, h.input, writers.source, now + 4)).resolves.toMatchObject({ restorePending: false });
+  });
+
+  it("rejects verified restore acknowledgement if activation ownership changed while the destination was held", async () => {
+    const h = await fixture();
+    await h.quiesce();
+    await h.save();
+    await reserveDurableRebuild(h.store, h.input, writers.source, now + 1);
+    const op = (await h.store.journal.operations.get(operationId))!;
+    const attempt = op.restoreAttempt!;
+    await h.store.journal.operations.patch(operationId, { restoreAttempt: {
+      ...attempt, freshRuntimeStoreReceipt: { boundAt: now + 2, anchors: [{ storeId: "fresh" }] },
+    } });
+    await h.store.users.records.patchActivationLease(uid, { targetGatewayId: "other-gateway" }, { leaseId: "one", generation: 1, status: ["active"] });
+    const ack = { uid, slug, gatewayId: toGatewayId, fromGatewayId, assignmentEpoch: sourceEpoch + 1, operationId,
+      claimStartedAt: h.input.claimStartedAt, attemptId: attempt.attemptId as string };
+    await expect(acknowledgeUserRestore({ store: h.store }, ack)).rejects.toThrow("activation lease changed before cutover");
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "migrating" });
+    expect((await h.store.journal.operations.get(operationId))?.cutoverCommittedAt).toBeUndefined();
   });
 
   it("moves one Shared tenant after exact tenant exclusion without pausing the source or changing another tenant", async () => {
@@ -147,14 +173,14 @@ describe("planned durable rebuild transaction", () => {
     await h.quiesce();
     await h.save();
     const incomplete = { podUid: "shared-pod-uid", excludedAgentIds: [] };
-    await expect(commitDurableRebuild(h.store, h.input, incomplete, now + 1)).rejects.toThrow("exact agent roster");
+    await expect(reserveDurableRebuild(h.store, h.input, incomplete, now + 1)).rejects.toThrow("exact agent roster");
     expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
     const proof = { ...incomplete, excludedAgentIds: ["octogee-alice-coach"] };
-    await expect(commitDurableRebuild(h.store, h.input, proof, now + 1)).resolves.toMatchObject({ restorePending: true });
+    await expect(reserveDurableRebuild(h.store, h.input, proof, now + 1)).resolves.toMatchObject({ restorePending: true });
     expect(await h.store.gateways.roots.get(fromGatewayId)).toMatchObject({ desiredStatus: "running" });
     expect(await h.store.gateways.assignments.get(fromGatewayId, "uid-other")).toMatchObject({ state: "serving", epoch: 2 });
-    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toBeNull();
-    expect((await h.store.users.records.get(uid))?.activationLease).toMatchObject({ status: "active", targetGatewayId: toGatewayId });
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing", epoch: sourceEpoch });
+    expect((await h.store.users.records.get(uid))?.activationLease).toMatchObject({ status: "parked", targetGatewayId: fromGatewayId });
     const op = (await h.store.journal.operations.get(operationId))!;
     expect(op.restoreAttempt?.sharedSourceExclusion).toEqual(proof);
   });

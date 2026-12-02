@@ -2,7 +2,7 @@ import type { Request, Response } from "express";
 import { isDeepStrictEqual } from "node:util";
 import { createHash } from "node:crypto";
 import type {
-  AgentStoreRecord, FleetRegistryRecord, GatewayRoot, PlatformStateStore, Stored,
+  AgentStoreRecord, FleetRegistryRecord, GatewayRoot, PlatformStateStore, PlatformStateTransaction, Stored,
 } from "@octogee/core/platform-state";
 import { collectStoredProjectAgentStates } from "@octogee/core/user-snapshot-mapping";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
@@ -27,15 +27,24 @@ function record(value: unknown): Data {
 function targetWriterIsCurrent(
   root: GatewayRoot, runtime: FleetRegistryRecord, bound: GatewayBinding, now: number,
 ): boolean {
-  return runtime.runtime === "gce-vm"
-    ? runtime.vm?.status === "RUNNING" && runtime.vm.instanceId === bound.podUid &&
-      bound.podName === gatewayVmPodName(bound.gatewayId, bound.podUid!)
-    : runtime.kubernetes?.status === "ready" && runtime.kubernetes.totalPods === 1 &&
-      runtime.kubernetes.readyPods === 1 && runtime.kubernetes.pods?.length === 1 &&
-      runtime.kubernetes.observedAt <= now && runtime.kubernetes.observedAt >= now - GATEWAY_UNREACHABLE_AFTER_MS &&
-      runtime.kubernetes.pods[0]?.uid === bound.podUid && runtime.kubernetes.pods[0]?.name === bound.podName &&
-      (!root.ephemeralWriter || (!root.ephemeralWriter.exclusion && root.ephemeralWriter.podUid === bound.podUid &&
-        root.ephemeralWriter.podName === bound.podName));
+  if (runtime.runtime === "gce-vm") {
+    return runtime.vm?.status === "RUNNING" && runtime.vm.instanceId === bound.podUid &&
+      bound.podName === gatewayVmPodName(bound.gatewayId, bound.podUid!);
+  }
+  return clusterWriterIsCurrent(runtime, bound, now) && publishedWriterMatches(root, bound);
+}
+
+function publishedWriterMatches(root: GatewayRoot, bound: GatewayBinding): boolean {
+  const writer = root.ephemeralWriter;
+  return !writer || (!writer.exclusion && writer.podUid === bound.podUid && writer.podName === bound.podName);
+}
+
+function clusterWriterIsCurrent(runtime: FleetRegistryRecord, bound: GatewayBinding, now: number): boolean {
+  const observed = runtime.kubernetes;
+  const pod = observed?.pods?.[0];
+  return observed?.status === "ready" && observed.totalPods === 1 && observed.readyPods === 1 &&
+    observed.pods?.length === 1 && observed.observedAt <= now && observed.observedAt >= now - GATEWAY_UNREACHABLE_AFTER_MS &&
+    pod?.uid === bound.podUid && pod?.name === bound.podName;
 }
 
 function currentTargetProfile(root: GatewayRoot, uid: string, slug: string, bound: GatewayBinding): boolean {
@@ -82,94 +91,186 @@ export function freshRuntimeStoreRequest(req: Request): boolean {
   return req.body?.freshRuntimeStoreRestore !== undefined;
 }
 
+interface FreshStoreScope {
+  uid: string;
+  slug: string;
+  migrationId: string;
+  attemptId: string;
+  assignmentEpoch: number;
+  configuredAgentIds: unknown;
+}
+
+function readFreshStoreScope(body: Data): FreshStoreScope | null {
+  const { uid, slug, configuredAgentIds } = body;
+  const { migrationId, attemptId, assignmentEpoch } = record(body.freshRuntimeStoreRestore);
+  if (typeof uid !== "string" || !uid || uid.length > 128 || uid.includes("/") ||
+      typeof slug !== "string" || !isValidUsername(slug)) return null;
+  if (!validMigrationId(migrationId) || typeof attemptId !== "string" || !attemptId || attemptId.length > 256 ||
+      typeof assignmentEpoch !== "number" || !Number.isSafeInteger(assignmentEpoch) || assignmentEpoch < 0) return null;
+  return { uid, slug, migrationId, attemptId, assignmentEpoch, configuredAgentIds };
+}
+
+function validMigrationId(value: unknown): value is string {
+  return typeof value === "string" && value.length <= 200 && /^mig-[A-Za-z0-9_-]+$/.test(value);
+}
+
+function validFreshStorePlacement(
+  placement: {
+    operation: Awaited<ReturnType<PlatformStateTransaction["journal"]["operations"]["get"]>>;
+    user: Awaited<ReturnType<PlatformStateTransaction["users"]["records"]["get"]>>;
+    assignment: Awaited<ReturnType<PlatformStateTransaction["gateways"]["assignments"]["get"]>>;
+  },
+  scope: FreshStoreScope, bound: GatewayBinding,
+): boolean {
+  const { operation, user, assignment } = placement;
+  const { uid, slug, attemptId, assignmentEpoch, migrationId } = scope;
+  const operationId = migrationId.slice(4);
+  if (operation?.kind !== "migrate-user" || operation.status !== "running" || typeof operation.startedAt !== "number") return false;
+  const fromGatewayId = operation.input.fromGatewayId;
+  const intent = record(operation.restoreAttempt);
+  const fence = record(user?.fences.restoreFence);
+  const identity = { uid, slug, operationId, attemptId, assignmentEpoch, fromGatewayId, gatewayId: bound.gatewayId, phase: "dispatched",
+    claimStartedAt: operation.startedAt, freshRuntimeStores: true };
+  return [
+    operation.input.uid === uid, operation.input.userSlug === slug, operation.input.toGatewayId === bound.gatewayId,
+    typeof fromGatewayId === "string", fromGatewayId !== bound.gatewayId,
+    Object.entries(identity).every(([key, value]) => intent[key] === value && fence[key] === value),
+    user?.slug === slug, assignment?.slug === slug, assignment?.updatedByOperationId === operationId,
+    assignment?.epoch === assignmentEpoch,
+  ].every(Boolean);
+}
+
+function admittedFreshStoreMode(
+  operation: NonNullable<Awaited<ReturnType<PlatformStateTransaction["journal"]["operations"]["get"]>>>,
+  mirrorGatewayId: string | null | undefined, state: string | undefined, bound: GatewayBinding, root: GatewayRoot,
+): boolean {
+  if (operation.input.durableRebuild === true) {
+    return root.gatewayClass === "isolated" && operation.cutoverCommittedAt === undefined && state === "migrating" &&
+      mirrorGatewayId === operation.input.fromGatewayId && operation.input.targetInstanceId === bound.podUid;
+  }
+  return root.gatewayClass === "shared" && operation.input.durableRecovery === true && typeof operation.cutoverCommittedAt === "number" &&
+    mirrorGatewayId === bound.gatewayId && state === "serving" &&
+    record(record(operation.restoreAttempt).freshPreflight).targetPodUid === bound.podUid;
+}
+
+async function freshStoreSourceExcluded(tx: PlatformStateTransaction, scope: FreshStoreScope, bound: GatewayBinding,
+  operation: NonNullable<Awaited<ReturnType<PlatformStateTransaction["journal"]["operations"]["get"]>>>,
+): Promise<boolean> {
+  if (operation.input.durableRebuild !== true) {
+    return !await tx.gateways.assignments.get(operation.input.fromGatewayId as string, scope.uid);
+  }
+  const assignments = await tx.gateways.assignments.listForUid(scope.uid);
+  const source = assignments.find(row => row.gatewayId === operation.input.fromGatewayId && row.gatewayId !== bound.gatewayId);
+  return assignments.length === 2 && source?.state === "quiescing" && source.slug === scope.slug &&
+    source.epoch === operation.input.expectedSourceEpoch && source.updatedByOperationId === operation.id;
+}
+
+function pinnedRuntimeIsCurrent(root: GatewayRoot, runtime: FleetRegistryRecord, pinned: Data): boolean {
+  return typeof pinned.release === "number" && typeof pinned.openclawSourceSha === "string" &&
+    root.liveRelease === pinned.release && root.desiredRelease === pinned.release &&
+    runtime.release === pinned.release && runtime.openclawHealthyBuild === pinned.openclawSourceSha;
+}
+
+interface FreshStoreTransaction {
+  tx: PlatformStateTransaction;
+  scope: FreshStoreScope;
+  bound: GatewayBinding;
+  now: number;
+  report: StoreRestoreReport | null | undefined;
+}
+
+async function transactFreshRuntimeStores(params: FreshStoreTransaction): Promise<FreshRuntimeStoreResult> {
+  const { tx, scope, bound, now } = params;
+  const { uid, slug } = scope;
+  const operationId = scope.migrationId.slice(4);
+  const [operation, user, assignment, root, runtime, stores, projects] = await Promise.all([
+    tx.journal.operations.get(operationId), tx.users.records.get(uid),
+    tx.gateways.assignments.get(bound.gatewayId, uid), tx.gateways.roots.get(bound.gatewayId),
+    tx.fleetRegistry.get(bound.gatewayId), tx.users.agentStores.list(uid), collectStoredProjectAgentStates(tx, uid, slug),
+  ]);
+  if (!operation || !root || !runtime || !validFreshStorePlacement({ operation, user, assignment }, scope, bound) ||
+      !admittedFreshStoreMode(operation, user?.gateway?.gatewayId, assignment?.state, bound, root) ||
+      !currentTargetProfile(root, uid, slug, bound) || !targetWriterIsCurrent(root, runtime, bound, now)) return { status: 403 };
+  const intent = record(operation.restoreAttempt);
+  if (!pinnedRuntimeIsCurrent(root, runtime, record(intent.targetRelease))) return { status: 403 };
+  if (!await freshStoreSourceExcluded(tx, scope, bound, operation)) return { status: 403 };
+  const roster = [workspaceDefaultAgentId(slug), ...projects.map(project => projectAgentId(slug, project.projectId))].sort();
+  const patchReceipt = (updated: Data) => tx.journal.operations.patch(operationId,
+    { restoreAttempt: { ...intent, freshRuntimeStoreReceipt: updated } },
+    { revision: operation.revision, status: ["running"], startedAt: operation.startedAt as number });
+  return updateFreshStoreReceipt(params, { root, roster, stores, patchReceipt, intent });
+}
+
+type FreshStoreReceiptInput = {
+  root: GatewayRoot;
+  roster: string[];
+  stores: readonly Stored<AgentStoreRecord>[];
+  patchReceipt: (receipt: Data) => Promise<unknown>;
+  intent: Data;
+};
+
+async function updateFreshStoreReceipt(params: FreshStoreTransaction, { root, roster, stores, patchReceipt, intent }: FreshStoreReceiptInput): Promise<FreshRuntimeStoreResult> {
+  const { bound, now, report, scope: { configuredAgentIds } } = params;
+  if (!Array.isArray(configuredAgentIds) || !isDeepStrictEqual([...configuredAgentIds].sort(), roster)) return { status: 409 };
+  const receipt = record(intent.freshRuntimeStoreReceipt);
+  const reserved = intent.freshRuntimeStoreReceipt !== undefined;
+  if (reserved && (receipt.podUid !== bound.podUid || !isDeepStrictEqual(receipt.roster, roster) ||
+      !Array.isArray(receipt.sourceAnchors))) return { status: 403 };
+  const source = reserved ? receipt.sourceAnchors as AgentStoreRecord[] : sourceInventory(stores);
+  if (report) return reserved
+    ? bindFreshRuntimeStores(params, { root, report, roster, receipt, stores, source, patchReceipt })
+    : { status: 409 };
+  const sourceAnchorFingerprints = source.flatMap(anchor =>
+    ["id:" + anchor.storeId, "schema:" + anchor.schema].map(value => createHash("sha256").update(value).digest("hex")));
+  if (!reserved) {
+    await patchReceipt({ podUid: bound.podUid, roster, sourceAnchors: source, reservedAt: now });
+    return { status: 200, anchors: [], sourceAnchorFingerprints, freshRuntimeStoreState: "new" };
+  }
+  const anchors = Array.isArray(receipt.anchors) ? receipt.anchors as FleetBrokerAgentAnchor[] : undefined;
+  return { status: 200, anchors: anchors ?? [], sourceAnchorFingerprints, freshRuntimeStoreState: anchors ? "bound" : "staging" };
+}
+
+async function bindFreshRuntimeStores(
+  { tx, scope, bound, now }: FreshStoreTransaction,
+  { root, report, roster, receipt, stores, source, patchReceipt }: {
+    root: GatewayRoot; report: StoreRestoreReport; roster: string[]; receipt: Data;
+    stores: readonly Stored<AgentStoreRecord>[]; source: AgentStoreRecord[];
+    patchReceipt: (receipt: Data) => Promise<unknown>;
+  },
+): Promise<FreshRuntimeStoreResult> {
+  if (!exactReport(report, roster, root.gatewayClass === "isolated")) return { status: 409 };
+  const anchors = sortedAnchors(report.anchors);
+  const all = [...anchors, ...report.auxiliary, ...(report.state ? [report.state] : [])];
+  if (sourceIdentityRepeated(all, source)) return { status: 409 };
+  const auxiliary = [...report.auxiliary].sort((left, right) => left.family.localeCompare(right.family));
+  if (receipt.anchors !== undefined) {
+    return isDeepStrictEqual(receipt.anchors, anchors) && isDeepStrictEqual(receipt.state, report.state) &&
+      isDeepStrictEqual(receipt.auxiliary, auxiliary) ? { status: 204 } : { status: 409 };
+  }
+  if (!isDeepStrictEqual(sourceInventory(stores), source)) return { status: 409 };
+  const custodian = { gatewayId: bound.gatewayId, generation: root.allocation?.generation ?? null,
+    assignmentEpoch: scope.assignmentEpoch, recordedAt: now };
+  for (const anchor of source) await tx.users.agentStores.delete(scope.uid, storeKey(anchor));
+  for (const anchor of anchors) await tx.users.agentStores.put(scope.uid, { kind: "agent", ...anchor, ...custodian });
+  for (const anchor of auxiliary) await tx.users.agentStores.put(scope.uid, { kind: "auxiliary", ...anchor, ...custodian });
+  if (report.state) await tx.users.agentStores.put(scope.uid, { kind: "gateway-state", ...report.state, ...custodian });
+  await patchReceipt({ ...receipt, anchors, auxiliary, state: report.state, boundAt: now });
+  return { status: 204 };
+}
+
 export async function handleFreshRuntimeStoreRequest(
   store: PlatformStateStore, req: Request, res: Response, now: number,
   parseReport?: (slug: string, body: unknown) => StoreRestoreReport | null,
 ): Promise<void> {
   const bound = boundGateway(req, res);
   if (!bound) return;
-  const { uid, slug, configuredAgentIds } = req.body;
-  const { migrationId, attemptId, assignmentEpoch } = record(req.body.freshRuntimeStoreRestore);
-  if (!bound.podUid || !bound.podName || typeof uid !== "string" || !uid || uid.length > 128 || uid.includes("/") ||
-      typeof slug !== "string" || !isValidUsername(slug) || typeof migrationId !== "string" ||
-      !/^mig-[A-Za-z0-9_-]+$/.test(migrationId) || migrationId.length > 200 ||
-      typeof attemptId !== "string" || !attemptId || attemptId.length > 256 ||
-      !Number.isSafeInteger(assignmentEpoch) || typeof assignmentEpoch !== "number" || assignmentEpoch < 0) {
-    res.status(403).json(FORBIDDEN);
-    return;
-  }
-  const report = parseReport?.(slug, req.body);
+  const scope = readFreshStoreScope(record(req.body));
+  if (!scope || !bound.podUid || !bound.podName) { res.status(403).json(FORBIDDEN); return; }
+  const report = parseReport?.(scope.slug, req.body);
   if (parseReport && !report) { res.status(400).json({ error: "invalid_agent_anchors" }); return; }
-
   await runBrokered(res, async () => {
-    const operationId = migrationId.slice(4);
     const result = await store.transaction<FreshRuntimeStoreResult>(
-      { label: "fleet-broker.fresh-runtime-stores" }, async tx => {
-        const [operation, user, assignment, root, runtime, stores, projects] = await Promise.all([
-          tx.journal.operations.get(operationId), tx.users.records.get(uid), tx.gateways.assignments.get(bound.gatewayId, uid),
-          tx.gateways.roots.get(bound.gatewayId), tx.fleetRegistry.get(bound.gatewayId), tx.users.agentStores.list(uid),
-          collectStoredProjectAgentStates(tx, uid, slug),
-        ]);
-        const intent = record(operation?.restoreAttempt);
-        const pinned = record(intent.targetRelease);
-        const fence = record(user?.fences.restoreFence);
-        const fromGatewayId = operation?.input.fromGatewayId;
-        const scope = { uid, slug, operationId, attemptId, assignmentEpoch, fromGatewayId, gatewayId: bound.gatewayId, phase: "dispatched",
-          claimStartedAt: operation?.startedAt, freshRuntimeStores: true };
-        if (!operation || operation.kind !== "migrate-user" || operation.status !== "running" || typeof operation.startedAt !== "number" ||
-            typeof operation.cutoverCommittedAt !== "number" || (operation.input.durableRebuild !== true && operation.input.durableRecovery !== true) ||
-            operation.input.uid !== uid || operation.input.userSlug !== slug || operation.input.toGatewayId !== bound.gatewayId ||
-            typeof fromGatewayId !== "string" || fromGatewayId === bound.gatewayId ||
-            Object.entries(scope).some(([key, value]) => intent[key] !== value || fence[key] !== value) ||
-            (operation.input.durableRecovery === true && record(intent.freshPreflight).targetPodUid !== bound.podUid) ||
-            user?.slug !== slug || user.gateway?.gatewayId !== bound.gatewayId ||
-            assignment?.slug !== slug || assignment.state !== "serving" || assignment.updatedByOperationId !== operationId ||
-            assignment.epoch !== assignmentEpoch || !root || !runtime ||
-            !currentTargetProfile(root, uid, slug, bound) || !targetWriterIsCurrent(root, runtime, bound, now) ||
-            typeof pinned.release !== "number" || typeof pinned.openclawSourceSha !== "string" ||
-            root.liveRelease !== pinned.release || root.desiredRelease !== pinned.release ||
-            runtime.release !== pinned.release || runtime.openclawHealthyBuild !== pinned.openclawSourceSha ||
-            await tx.gateways.assignments.get(fromGatewayId, uid)) return { status: 403 };
-
-        const roster = [workspaceDefaultAgentId(slug), ...projects.map(project => projectAgentId(slug, project.projectId))].sort();
-        if (!isDeepStrictEqual(Array.isArray(configuredAgentIds) ? [...configuredAgentIds].sort() : null, roster)) return { status: 409 };
-        const fresh = record(intent.freshRuntimeStoreReceipt);
-        const reserved = intent.freshRuntimeStoreReceipt !== undefined;
-        if (reserved && (fresh.podUid !== bound.podUid || !isDeepStrictEqual(fresh.roster, roster) ||
-            !Array.isArray(fresh.sourceAnchors))) return { status: 403 };
-        const source = reserved ? fresh.sourceAnchors as AgentStoreRecord[] : sourceInventory(stores);
-        const patchReceipt = (receipt: Data) => tx.journal.operations.patch(operationId,
-          { restoreAttempt: { ...intent, freshRuntimeStoreReceipt: receipt } },
-          { revision: operation.revision, status: ["running"], startedAt: operation.startedAt });
-
-        if (report) {
-          if (!reserved || !exactReport(report, roster, root.gatewayClass === "isolated")) return { status: 409 };
-          const anchors = sortedAnchors(report.anchors);
-          const all = [...anchors, ...report.auxiliary, ...(report.state ? [report.state] : [])];
-          if (sourceIdentityRepeated(all, source)) return { status: 409 };
-          const auxiliary = [...report.auxiliary].sort((left, right) => left.family.localeCompare(right.family));
-          if (fresh.anchors !== undefined) {
-            return isDeepStrictEqual(fresh.anchors, anchors) && isDeepStrictEqual(fresh.state, report.state) &&
-              isDeepStrictEqual(fresh.auxiliary, auxiliary) ? { status: 204 } : { status: 409 };
-          }
-          if (!isDeepStrictEqual(sourceInventory(stores), source)) return { status: 409 };
-          const custody = { gatewayId: bound.gatewayId, generation: root.allocation?.generation ?? null, assignmentEpoch, recordedAt: now };
-          for (const anchor of source) await tx.users.agentStores.delete(uid, storeKey(anchor));
-          for (const anchor of anchors) await tx.users.agentStores.put(uid, { kind: "agent", ...anchor, ...custody });
-          for (const anchor of auxiliary) await tx.users.agentStores.put(uid, { kind: "auxiliary", ...anchor, ...custody });
-          if (report.state) await tx.users.agentStores.put(uid, { kind: "gateway-state", ...report.state, ...custody });
-          await patchReceipt({ ...fresh, anchors, auxiliary, state: report.state, boundAt: now });
-          return { status: 204 };
-        }
-        const sourceAnchorFingerprints = source.flatMap(anchor =>
-          ["id:" + anchor.storeId, "schema:" + anchor.schema].map(value => createHash("sha256").update(value).digest("hex")));
-        if (!reserved) {
-          await patchReceipt({ podUid: bound.podUid, roster, sourceAnchors: source, reservedAt: now });
-          return { status: 200, anchors: [], sourceAnchorFingerprints, freshRuntimeStoreState: "new" };
-        }
-        const anchors = Array.isArray(fresh.anchors) ? fresh.anchors as FleetBrokerAgentAnchor[] : undefined;
-        return { status: 200, anchors: anchors ?? [], sourceAnchorFingerprints, freshRuntimeStoreState: anchors ? "bound" : "staging" };
-      });
+      { label: "fleet-broker.fresh-runtime-stores" }, tx => transactFreshRuntimeStores({ tx, scope, bound, now, report }));
     if (result.status === 200) {
       res.json({ anchors: result.anchors, freshRuntimeStoreState: result.freshRuntimeStoreState,
         sourceAnchorFingerprints: result.sourceAnchorFingerprints });

@@ -4,6 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
+import { gatewayVmPodName } from "@octogee/shared/types/glm";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { RecordingDocuments } from "../test-helpers/recording-documents.js";
 import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
@@ -264,26 +265,39 @@ describe("fresh runtime store restore", () => {
     configuredAgentIds: [ANCHOR.agentId] };
   const next = { ...ANCHOR, storeId: "6b7e0f4c-5c0d-4f43-9a55-0b8f1f6f2a10", schema: "octogee_agent_6b7e0f4c5c0d4f43" };
 
-  async function freshFixture(options: Options = {}) {
-    const f = await fixture({ ...options, root: { liveRelease: 1, gatewayClass: "shared", imageProfile: "shared",
-      ownerUid: null, builderSlug: null, ...options.root } });
+  async function freshFixture(options: Options = {}, planned = false) {
+    const podUid = planned ? "12345678" : POD_UID;
+    const podName = planned ? gatewayVmPodName(GATEWAY, podUid) : POD_NAME;
+    const sharedRoot = { gatewayClass: "shared", imageProfile: "shared", ownerUid: null, builderSlug: null };
+    const f = await fixture({ ...options, ...(planned ? { mirrorGatewayId: TARGET } : {}),
+      root: { liveRelease: 1, ...(planned ? {} : sharedRoot), ...options.root } });
     await f.store.fleetRegistry.patch(GATEWAY, { openclawHealthyBuild: attempt.targetRelease.openclawSourceSha,
       kubernetes: { status: "ready", totalPods: 1, readyPods: 1, observedAt: NOW - 500,
         pods: [{ name: POD_NAME, uid: POD_UID, nodeName: "node-a", replicaSetUid: "rs-a", instanceId: null, nodePool: null }] } });
-    await f.store.gateways.assignments.put({ ...ASSIGNMENT, updatedByOperationId: OPERATION, epoch: 1 });
-    await f.store.users.records.setFence(UID, "restoreFence", attempt);
+    if (planned) {
+      await f.store.fleetRegistry.patch(GATEWAY, { runtime: "gce-vm",
+        vm: { instanceId: podUid, instanceName: podName, zone: "test-zone", status: "RUNNING", internalIp: null,
+          startedAt: NOW - 1_000, provisioningModel: "STANDARD", stopReason: null, updatedAt: NOW - 500 } });
+      await f.store.gateways.assignments.put({ ...ASSIGNMENT, gatewayId: TARGET, state: "quiescing", updatedByOperationId: OPERATION });
+    }
+    await f.store.gateways.assignments.put({ ...ASSIGNMENT, state: planned ? "migrating" : "serving", updatedByOperationId: OPERATION, epoch: 1 });
+    const scoped = { ...attempt, ...(!planned ? { freshPreflight: { targetPodUid: podUid } } : {}) };
+    await f.store.users.records.setFence(UID, "restoreFence", scoped);
     await f.store.users.agentStores.put(UID, {
       kind: "agent", ...ANCHOR, gatewayId: TARGET, generation: null, assignmentEpoch: 0, recordedAt: NOW - 100,
     });
     await f.store.journal.operations.create({
       id: OPERATION, kind: "migrate-user", status: "running", origin: "operator", createdBy: "owner",
-      createdAt: NOW - 100, startedAt: NOW - 40, completedAt: null, steps: [], cutoverCommittedAt: NOW - 30,
-      input: { fromGatewayId: TARGET, toGatewayId: GATEWAY, uid: UID, userSlug: "alice", durableRebuild: true },
-      restoreAttempt: attempt,
+      createdAt: NOW - 100, startedAt: NOW - 40, completedAt: null, steps: [],
+      ...(!planned ? { cutoverCommittedAt: NOW - 30 } : {}),
+      input: { fromGatewayId: TARGET, toGatewayId: GATEWAY, uid: UID, userSlug: "alice",
+        ...(planned ? { durableRebuild: true, expectedSourceEpoch: 0, targetInstanceId: podUid } : { durableRecovery: true }),
+      },
+      restoreAttempt: scoped,
     });
     const call = async (body: Record<string, unknown>, anchors?: typeof ANCHOR[]) => {
       const req = {
-        body: { ...body, ...SCOPE }, boundTenant: { kind: "gateway", gatewayId: GATEWAY, podName: POD_NAME, podUid: options.boundUid ?? POD_UID },
+        body: { ...body, ...SCOPE }, boundTenant: { kind: "gateway", gatewayId: GATEWAY, podName, podUid: options.boundUid ?? podUid },
       } as Request;
       const result = { status: 200, body: undefined as unknown };
       const res = {
@@ -312,6 +326,16 @@ describe("fresh runtime store restore", () => {
     expect((await f.store.journal.operations.get(OPERATION))?.restoreAttempt).toMatchObject({
       freshRuntimeStoreReceipt: { podUid: POD_UID, sourceAnchors: [{ ...ANCHOR, gatewayId: TARGET }], anchors: [next] },
     });
+  });
+
+  it("admits only the exact planned restore while the assigned destination is non-serving", async () => {
+    const f = await freshFixture({}, true);
+    expect((await f.call(restore)).body).toMatchObject({ anchors: [], freshRuntimeStoreState: "new" });
+    await f.store.gateways.assignments.patch(GATEWAY, UID, { state: "serving" });
+    expect((await f.call(restore)).status).toBe(403);
+    await f.store.gateways.assignments.patch(GATEWAY, UID, { state: "migrating" });
+    await f.store.gateways.assignments.patch(TARGET, UID, { state: "serving" });
+    expect((await f.call(restore)).status).toBe(403);
   });
 
   it("refuses a different destination pod or assignment epoch", async () => {
