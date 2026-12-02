@@ -71,6 +71,8 @@ RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
     && apt-get update && apt-get install -y --no-install-recommends gh \
     && rm -rf /var/lib/apt/lists/*
 
+ENV DBUS_SESSION_BUS_ADDRESS=disabled:
+
 RUN pip3 install --break-system-packages --no-cache-dir \
     pyyaml beautifulsoup4 pandas matplotlib
 

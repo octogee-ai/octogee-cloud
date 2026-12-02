@@ -8,9 +8,9 @@ import { afterEach, expect, it } from "vitest";
 const roots: string[] = [];
 afterEach(() => roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true })));
 
-type LaunchOptions = { keyboard?: boolean; bus?: boolean; busFailures?: number; existing?: object; identityFails?: boolean; doctorFails?: boolean; stopNode?: boolean };
+type LaunchOptions = { keyboard?: boolean; bus?: boolean; busFailures?: number; existing?: object; identityFails?: boolean; doctorFails?: boolean; stopNode?: boolean; env?: Record<string, string> };
 
-function launch({ keyboard = true, bus = true, busFailures = 0, existing, identityFails = false, doctorFails = false, stopNode = false }: LaunchOptions = {}) {
+function launch({ keyboard = true, bus = true, busFailures = 0, existing, identityFails = false, doctorFails = false, stopNode = false, env = {} }: LaunchOptions = {}) {
   const root = mkdtempSync(join(tmpdir(), "desktop-node-"));
   roots.push(root);
   const bin = join(root, "bin");
@@ -57,6 +57,8 @@ if [ "$1 $2" = "node run" ]; then
   fi
 fi`);
   if (keyboard) stub("wtype", "exit 0");
+  stub("xdotool", "exit 0");
+  stub("xdpyinfo", "exit 0");
   if (bus) {
     writeFileSync(join(root, "bus-failures"), String(busFailures));
     stub("dbus-send", `printf '%s\\n' "$DBUS_SESSION_BUS_ADDRESS $*" >> "${root}/bus-calls"
@@ -65,7 +67,7 @@ if [ "$remaining" -gt 0 ]; then echo $((remaining - 1)) > "${root}/bus-failures"
   }
   const result = spawnSync("/bin/bash", ["-c", 'umask 022; exec /bin/bash "$1"', "desktop-node-test", resolve(__dirname, "../../gateway/desktop-node.sh")], {
     encoding: "utf8", timeout: 15_000,
-    env: { PATH: bin, HOME: root, XDG_RUNTIME_DIR: runtime, OCTOGEE_DESKTOP_NODE_NAME: "test-desktop", OCTOGEE_DESKTOP_NODE_IDENTITY_PATH: identityPath, OPENCLAW_GATEWAY_PASSWORD: "fixture" },
+    env: { PATH: bin, HOME: root, XDG_RUNTIME_DIR: runtime, OCTOGEE_DESKTOP_NODE_NAME: "test-desktop", OCTOGEE_DESKTOP_NODE_IDENTITY_PATH: identityPath, OPENCLAW_GATEWAY_PASSWORD: "fixture", ...env },
   });
   const configPath = join(root, ".openclaw/openclaw.json");
   const busCallsPath = join(root, "bus-calls");
@@ -120,6 +122,15 @@ it("checks the driver and connects on the desktop's session bus once its accessi
   expect(result.stdout).toContain("node run --host 127.0.0.1 --port 18789 --display-name test-desktop");
   expect(result.stdout).toContain("display=:0");
   expect(result.stdout).toContain(`bus=unix:path=${result.runtime}/bus`);
+});
+
+it("connects an x11 node on the session bus of the desktop session that launched it", () => {
+  const result = launch({ env: { GATEWAY_COMPUTER_DESKTOP: "x11", DBUS_SESSION_BUS_ADDRESS: "unix:path=/tmp/dbus-run-session-bus" } });
+  expect(result.status).toBe(0);
+  expect(result.busCalls).toEqual([
+    "unix:path=/tmp/dbus-run-session-bus --session --print-reply --reply-timeout=5000 --dest=org.a11y.Bus /org/a11y/bus org.a11y.Bus.GetAddress",
+  ]);
+  expect(result.stdout).toContain("bus=unix:path=/tmp/dbus-run-session-bus");
 });
 
 it("keeps the CUA driver stopped until the accessibility bus answers", () => {
