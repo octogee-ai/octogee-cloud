@@ -10,7 +10,7 @@ import { findUnsafeUserGitMetadataEntry } from "@octogee/core/git-metadata";
 import {
   CODEX_SNAPSHOT_EXCLUDE_ARG,
   CODEX_STORE_EXCLUDE_ARGS,
-  CODEX_TEMP_EXCLUDE_ARG,
+  CODEX_TEMP_EXCLUDE_ARGS,
   isCodexDatabase,
   omitRawCodexDatabases,
   omitStagedCodexTemporaryFiles,
@@ -88,7 +88,7 @@ export async function copyStageToOpenClaw(
   }
   await runSpawnChecked(
     RSYNC_BIN,
-    [...STAGED_RSYNC_COPY_OPTIONS, `--exclude=/${mountMarker}`, ...CODEX_STORE_EXCLUDE_ARGS, CODEX_SNAPSHOT_EXCLUDE_ARG, CODEX_TEMP_EXCLUDE_ARG, ...(deferAgentState ? ["--exclude=/agents/"] : []), `${trimTrailingSlash(stageDir)}/`, `${trimTrailingSlash(importDir)}/`],
+    [...STAGED_RSYNC_COPY_OPTIONS, `--exclude=/${mountMarker}`, ...CODEX_STORE_EXCLUDE_ARGS, CODEX_SNAPSHOT_EXCLUDE_ARG, ...CODEX_TEMP_EXCLUDE_ARGS, ...(deferAgentState ? ["--exclude=/agents/"] : []), `${trimTrailingSlash(stageDir)}/`, `${trimTrailingSlash(importDir)}/`],
     { label: "rsync import copy", timeoutMs: MIGRATION_TRANSFER_TIMEOUT_MS },
   );
   if (baselineEntries) return;

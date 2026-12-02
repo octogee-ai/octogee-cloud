@@ -4,10 +4,12 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  TOKEN_CLOCK_JUMP_MS,
   TOKEN_REFRESH_MS,
   PREEMPTION_WATCH_RETRY_MS,
   HOME_RESTORE_RETRY_MS,
   convergeOnce,
+  createTokenRefresher,
   fetchRuntimeBundle,
   initialAgentState,
   runVmGatewayAgent,
@@ -381,6 +383,87 @@ describe("runVmGatewayAgent", () => {
     expect(docker.containers.has("octo-journal-forward")).toBe(false);
     expect(h.d.log).toHaveBeenCalledWith(expect.stringContaining("journal forwarding unavailable"));
     expect(h.d.log).toHaveBeenCalledWith(expect.stringContaining("runtime bundle not rendered yet"));
+  });
+
+  it("refreshes projected tokens immediately on wall-clock jump while the main loop is sleeping", async () => {
+    const clock = { now: 1_000 };
+    const h = deps(fakeDocker(), () => runtimeReply(bundleFixture()), clock);
+    h.d.metadata.preempted = async () => true;
+    let tokenSeq = 0;
+    h.d.metadata.identityToken = async (aud) => `id-${aud}-${++tokenSeq}`;
+
+    let sleeping = false;
+    let releaseMainSleep!: () => void;
+    const mainSleep = new Promise<void>(resolve => { releaseMainSleep = resolve; });
+    let releaseWatchTick!: () => void;
+    let watchTick = 0;
+
+    const running = runVmGatewayAgent(h.d, {
+      intervalMs: 60_000,
+      sleep: () => {
+        sleeping = true;
+        return mainSleep;
+      },
+      stop: () => sleeping,
+      tokenWatchSleep: (_ms, signal) => {
+        watchTick += 1;
+        if (watchTick === 1) {
+          return new Promise<void>(resolve => {
+            releaseWatchTick = resolve;
+            signal.addEventListener("abort", () => resolve(), { once: true });
+          });
+        }
+        return new Promise<void>(resolve => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+      },
+    });
+
+    await vi.waitFor(() => expect(sleeping).toBe(true));
+    const initialTokens = tokenSeq;
+
+    clock.now += TOKEN_CLOCK_JUMP_MS + 60_000;
+    releaseWatchTick();
+
+    await vi.waitFor(() => expect(tokenSeq).toBeGreaterThan(initialTokens));
+    expect(h.d.log).toHaveBeenCalledWith(expect.stringContaining("wall-clock jump"));
+
+    releaseMainSleep();
+    await running;
+  });
+
+  it("queues a follow-up token write when a newer bundle arrives during an in-flight refresh", async () => {
+    const clock = { now: 1_000 };
+    const h = deps(fakeDocker(), () => runtimeReply(bundleFixture()), clock);
+    const writtenAudiences: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+
+    h.d.metadata.identityToken = async (aud) => {
+      writtenAudiences.push(aud);
+      if (writtenAudiences.length === 1) await firstGate;
+      return `token-${aud}`;
+    };
+
+    const bundleA = bundleFixture();
+    const bundleB = bundleFixture({
+      version: "v2",
+      volumes: [
+        ...bundleA.volumes.filter(v => v.kind !== "identityToken"),
+        { name: "gateway-broker-sa-token", kind: "identityToken", audience: "new-audience" },
+      ],
+    });
+
+    const refresher = createTokenRefresher(h.d);
+    const firstRefresh = refresher.refresh(bundleA);
+    await vi.waitFor(() => expect(writtenAudiences).toHaveLength(1));
+
+    const secondRefresh = refresher.refresh(bundleB);
+    releaseFirst();
+    await Promise.all([firstRefresh, secondRefresh]);
+
+    expect(writtenAudiences).toContain("new-audience");
+    expect(h.files.get("/srv/octogee/tokens/gateway-broker-sa-token/token")?.content).toBe("token-new-audience");
   });
 });
 

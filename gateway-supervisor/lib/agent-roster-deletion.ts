@@ -1,7 +1,12 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
 import { agentIdsFromConfig } from "./byosub-restore.js";
 import { log as defaultLog } from "./config.js";
-import { isAgentNotFoundRpcError, type GatewayRpcClient } from "./gateway-rpc.js";
+import {
+  isAgentDeletionDrainingRpcError,
+  isAgentNotFoundRpcError,
+  type GatewayRpcClient,
+} from "./gateway-rpc.js";
 
 export type AgentDeletionStatus = "deleted" | "not-found";
 
@@ -15,9 +20,12 @@ export interface DeleteRosterAgentsOptions {
   log?: (msg: string) => void;
   logPrefix?: string;
   preserveStore?: boolean;
+  drainRetryDelayMs?: number;
 }
 
 const AGENT_DELETE_PROGRESS_INTERVAL_MS = 15_000;
+const AGENT_DELETE_DRAIN_RETRY_ATTEMPTS = 4;
+const AGENT_DELETE_DRAIN_RETRY_DELAY_MS = 1_000;
 
 export function userAgentIdsInRoster(current: unknown, slug: string): string[] {
   return agentIdsFromConfig(current).filter((agentId) => agentIdBelongsToSlug(agentId, slug));
@@ -36,9 +44,21 @@ export function schedulerHandoffAgentIds(
 }
 
 async function removeRosterAgent(opts: DeleteRosterAgentsOptions, agentId: string) {
-  if (!opts.preserveStore) return opts.rpc.agentsDelete({ agentId, deleteFiles: false });
-  if (!opts.rpc.agentsDetach) throw new Error("Gateway does not support agents.detach; update OpenClaw before moving PostgreSQL agents");
-  return opts.rpc.agentsDetach({ agentId });
+  const retryDelayMs = opts.drainRetryDelayMs ?? AGENT_DELETE_DRAIN_RETRY_DELAY_MS;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      if (!opts.preserveStore) return await opts.rpc.agentsDelete({ agentId, deleteFiles: false });
+      if (!opts.rpc.agentsDetach) throw new Error("Gateway does not support agents.detach; update OpenClaw before moving PostgreSQL agents");
+      return await opts.rpc.agentsDetach({ agentId });
+    } catch (err) {
+      if (!isAgentDeletionDrainingRpcError(err) || attempt >= AGENT_DELETE_DRAIN_RETRY_ATTEMPTS) throw err;
+      const log = opts.log ?? defaultLog;
+      const prefix = opts.logPrefix ? `${opts.logPrefix} ` : "";
+      const method = opts.preserveStore ? "agents.detach" : "agents.delete";
+      log(`${prefix}${method} agentId=${agentId} still draining (attempt ${attempt}/${AGENT_DELETE_DRAIN_RETRY_ATTEMPTS}); retrying in ${retryDelayMs}ms`);
+      await delay(retryDelayMs);
+    }
+  }
 }
 
 export async function deleteRosterAgents(

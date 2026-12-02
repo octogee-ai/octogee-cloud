@@ -3,6 +3,7 @@ import { bootRecoveryReport } from "./boot-recovery.js";
 import { prepareScratchVolumes, inspectInactiveScratchVolumes } from "./scratch.js";
 import { captureHomeSnapshot, discardHomeSnapshot } from "./home-snapshot.js";
 import { basename, dirname } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { USER_CLAIM_FILE, userClaimFromIdentity, parseUserClaimRecord } from "@octogee/shared/types/builder-identity";
 import {
   GATEWAY_HOST_DESKTOP_AUTH_DIR,
@@ -66,6 +67,8 @@ import {
 } from "./plan.js";
 
 export const TOKEN_REFRESH_MS = 20 * 60_000;
+export const TOKEN_WATCH_INTERVAL_MS = 5_000;
+export const TOKEN_CLOCK_JUMP_MS = 30_000;
 export const PREEMPTION_WATCH_RETRY_MS = 5_000;
 export const HOME_RESTORE_RETRY_MS = 60_000;
 const HOME_RESTORE_RETRY_MAX_MS = 30 * 60_000;
@@ -518,8 +521,82 @@ async function releaseHomeWriterHold(deps: VmAgentDeps, bundle: GatewayVmRuntime
   if (released) deps.log(`[vm-agent] released ${released} held home writers; no checkpoint hold is in force`);
 }
 
+export interface TokenRefresher {
+  setBundle(bundle: GatewayVmRuntimeBundle): void;
+  lastWrittenAt(): number | null;
+  refresh(bundle?: GatewayVmRuntimeBundle): Promise<number | null>;
+}
+
+export function createTokenRefresher(deps: VmAgentDeps): TokenRefresher {
+  let latestBundle: GatewayVmRuntimeBundle | null = null;
+  let bundleVersion = 0;
+  let lastWrittenAt: number | null = null;
+  let inFlight: Promise<number | null> | null = null;
+
+  const setBundle = (bundle: GatewayVmRuntimeBundle): void => {
+    if (bundle !== latestBundle) {
+      latestBundle = bundle;
+      bundleVersion += 1;
+    }
+  };
+
+  const refresh = async (bundle?: GatewayVmRuntimeBundle): Promise<number | null> => {
+    if (bundle) setBundle(bundle);
+    if (!latestBundle) return null;
+    if (!inFlight) {
+      inFlight = (async () => {
+        try {
+          for (;;) {
+            const currentBundle = latestBundle;
+            const currentVersion = bundleVersion;
+            if (!currentBundle) break;
+            await writeTokens(deps, currentBundle);
+            lastWrittenAt = deps.now();
+            if (bundleVersion === currentVersion) break;
+          }
+          return lastWrittenAt;
+        } finally {
+          inFlight = null;
+        }
+      })();
+    }
+    return inFlight;
+  };
+
+  return {
+    setBundle,
+    lastWrittenAt: () => lastWrittenAt,
+    refresh,
+  };
+}
+
+async function refreshTokensIfDue(
+  deps: VmAgentDeps,
+  bundle: GatewayVmRuntimeBundle,
+  state: VmAgentState,
+  now: number,
+  tokenRefresher?: TokenRefresher,
+): Promise<VmAgentState> {
+  const recordedWrittenAt = tokenRefresher?.lastWrittenAt() ?? null;
+  const effectiveWrittenAt =
+    state.tokensWrittenAt !== null && recordedWrittenAt !== null
+      ? Math.max(state.tokensWrittenAt, recordedWrittenAt)
+      : (recordedWrittenAt ?? state.tokensWrittenAt);
+  const next = effectiveWrittenAt === state.tokensWrittenAt ? state : { ...state, tokensWrittenAt: effectiveWrittenAt };
+  if (next.tokensWrittenAt !== null && now - next.tokensWrittenAt < TOKEN_REFRESH_MS) return next;
+  if (tokenRefresher) {
+    const writtenAt = await tokenRefresher.refresh(bundle);
+    return { ...next, tokensWrittenAt: writtenAt ?? now };
+  }
+  await writeTokens(deps, bundle);
+  return { ...next, tokensWrittenAt: now };
+}
+
 export async function convergeOnce(
-  deps: VmAgentDeps, state: VmAgentState, observeCheckpointCursor?: (cursor?: string) => void,
+  deps: VmAgentDeps,
+  state: VmAgentState,
+  observeCheckpointCursor?: (cursor?: string) => void,
+  tokenRefresher?: TokenRefresher,
 ): Promise<VmAgentState> {
   const scheduledDue = scheduledHomeCheckpointDue(state, deps.now());
   const fetched = await fetchRuntimeBundle(deps, scheduledDue);
@@ -528,6 +605,7 @@ export async function convergeOnce(
     return state;
   }
   const { bundle, homeCheckpoint: signal } = fetched;
+  tokenRefresher?.setBundle(bundle);
   observeCheckpointCursor?.(fetched.checkpointCursor);
   const requestedAt = outstandingCheckpointRequestedAt(signal);
   if (requestedAt !== null) {
@@ -541,12 +619,7 @@ export async function convergeOnce(
     deps.log(`[vm-agent] bundle ${bundle.version} carries no namespace; VM logs stay unlabelled until the platform is upgraded`);
   }
   const identity = await deps.metadata.instanceIdentity();
-  const now = deps.now();
-  let next = state;
-  if (state.tokensWrittenAt === null || now - state.tokensWrittenAt >= TOKEN_REFRESH_MS) {
-    await writeTokens(deps, bundle);
-    next = { ...next, tokensWrittenAt: now };
-  }
+  let next = await refreshTokensIfDue(deps, bundle, state, deps.now(), tokenRefresher);
   await ensureVolumes(deps, bundle, identity.instanceId);
   const running = await Promise.all(bundle.containers.map((c) => inspectContainer(deps.engine, `octogee-${c.name}`)));
   if (await keepAcknowledgedCheckpointHeld(deps, bundle, running, signal)) return next;
@@ -678,18 +751,68 @@ async function waitForAgentTick(deps: VmAgentDeps, periodic: Promise<void>, curs
   }
 }
 
-export async function runVmGatewayAgent(deps: VmAgentDeps, opts: { intervalMs: number; sleep: (ms: number) => Promise<void>; stop?: () => boolean }): Promise<void> {
-  const preemption = watchPreemption(deps, opts);
-  let state = initialAgentState();
-  while (!opts.stop?.()) {
-    let checkpointCursor: string | undefined;
-    await keepJournalForwarded(deps);
+async function watchTokenFreshness(
+  deps: VmAgentDeps,
+  refresher: TokenRefresher,
+  opts: { signal: AbortSignal; sleep: (ms: number, signal: AbortSignal) => Promise<void> },
+): Promise<void> {
+  let previousWallMs = deps.now();
+  while (!opts.signal.aborted) {
+    await opts.sleep(TOKEN_WATCH_INTERVAL_MS, opts.signal);
+    if (opts.signal.aborted) return;
+    const now = deps.now();
+    const jumpMs = now - previousWallMs;
+    previousWallMs = now;
+    const writtenAt = refresher.lastWrittenAt();
+    const jumped = jumpMs >= TOKEN_CLOCK_JUMP_MS;
+    const expired = writtenAt !== null && now - writtenAt >= TOKEN_REFRESH_MS;
+    if (!jumped && !expired) continue;
     try {
-      state = await convergeOnce(deps, state, cursor => { checkpointCursor = cursor; });
+      const refreshedAt = await refresher.refresh();
+      if (refreshedAt !== null) {
+        deps.log(
+          jumped
+            ? `[vm-agent] refreshed projected tokens after ${jumpMs}ms wall-clock jump`
+            : `[vm-agent] refreshed projected tokens on ${TOKEN_REFRESH_MS}ms schedule`,
+        );
+      }
     } catch (err) {
-      deps.log(`[vm-agent] converge failed: ${err instanceof Error ? err.message : String(err)}`);
+      deps.log(`[vm-agent] token watch refresh failed: ${err instanceof Error ? err.message : String(err)}`);
     }
-    await waitForAgentTick(deps, opts.sleep(opts.intervalMs), checkpointCursor);
+  }
+}
+
+export async function runVmGatewayAgent(
+  deps: VmAgentDeps,
+  opts: {
+    intervalMs: number;
+    sleep: (ms: number) => Promise<void>;
+    stop?: () => boolean;
+    tokenWatchSleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  },
+): Promise<void> {
+  const preemption = watchPreemption(deps, opts);
+  const refresher = createTokenRefresher(deps);
+  const tokenWatchStop = new AbortController();
+  const tokenWatch = watchTokenFreshness(deps, refresher, {
+    signal: tokenWatchStop.signal,
+    sleep: opts.tokenWatchSleep ?? ((ms, signal) => delay(ms, undefined, { signal }).catch(() => undefined)),
+  });
+  let state = initialAgentState();
+  try {
+    while (!opts.stop?.()) {
+      let checkpointCursor: string | undefined;
+      await keepJournalForwarded(deps);
+      try {
+        state = await convergeOnce(deps, state, cursor => { checkpointCursor = cursor; }, refresher);
+      } catch (err) {
+        deps.log(`[vm-agent] converge failed: ${err instanceof Error ? err.message : String(err)}`);
+      }
+      await waitForAgentTick(deps, opts.sleep(opts.intervalMs), checkpointCursor);
+    }
+  } finally {
+    tokenWatchStop.abort();
+    await tokenWatch;
   }
   await preemption;
 }

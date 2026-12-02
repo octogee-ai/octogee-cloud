@@ -101,6 +101,18 @@ describe("listSqliteStores", () => {
   it("returns nothing for a path that does not exist", async () => {
     expect(await listSqliteStores(path.join(root, "absent"))).toEqual([]);
   });
+
+  it("includes top-level codex-home databases without descending into codex-home subdirectories", async () => {
+    const dbPath = seedStore("chris", ["a"]);
+    const codexHome = path.join(agentDir("chris"), "codex-home");
+    const topLevel = path.join(codexHome, "state_1.sqlite");
+    const nested = path.join(codexHome, ".tmp", "plugins", "cache.sqlite");
+    fs.mkdirSync(path.dirname(nested), { recursive: true });
+    fs.writeFileSync(topLevel, Buffer.alloc(64));
+    fs.writeFileSync(nested, Buffer.alloc(64));
+
+    expect(await listSqliteStores(root)).toEqual([topLevel, dbPath].sort());
+  });
 });
 
 describe("findUnreadableStore", () => {

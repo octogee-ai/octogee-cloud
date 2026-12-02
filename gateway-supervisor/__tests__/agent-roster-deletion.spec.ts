@@ -207,3 +207,28 @@ it("uses detach for a PostgreSQL handoff and never falls back to delete", async 
   await expect(deleteRosterAgents(["octogee-alice-coach"], { rpc: { agentsDelete }, preserveStore: true, log: vi.fn() })).rejects.toThrow("does not support agents.detach");
   expect(agentsDelete).not.toHaveBeenCalled();
 });
+
+it("retries transient UNAVAILABLE agent drain timeouts during detach and succeeds once drained", async () => {
+  const agentsDelete = vi.fn(async () => ({ ok: true as const }));
+  let attempts = 0;
+  const agentsDetach = vi.fn(async ({ agentId }: { agentId: string }) => {
+    attempts += 1;
+    if (attempts < 3) {
+      throw new OpenclawWireError(
+        "rpc-error",
+        `timed out waiting for agent "${agentId}" to drain`,
+        { serverCode: "UNAVAILABLE" },
+      );
+    }
+    return { ok: true as const, agentId };
+  });
+  await expect(
+    deleteRosterAgents(["octogee-alice-coach"], {
+      rpc: { agentsDelete, agentsDetach },
+      preserveStore: true,
+      drainRetryDelayMs: 0,
+      log: vi.fn(),
+    }),
+  ).resolves.toEqual([{ agentId: "octogee-alice-coach", status: "deleted" }]);
+  expect(agentsDetach).toHaveBeenCalledTimes(3);
+});

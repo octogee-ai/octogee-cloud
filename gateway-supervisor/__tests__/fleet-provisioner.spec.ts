@@ -2681,6 +2681,7 @@ describe("in-pod gateway heartbeat", () => {
       openclawUp: true,
       brokerProfilesSettled: true,
       dashboardBridgeReady: true,
+      projectedTokenFresh: true,
     });
     expect(probeHealthz).toHaveBeenCalledOnce();
 
@@ -2694,6 +2695,7 @@ describe("in-pod gateway heartbeat", () => {
       openclawUp: false,
       brokerProfilesSettled: true,
       dashboardBridgeReady: true,
+      projectedTokenFresh: true,
     });
 
     probeHealthz.mockClear();
@@ -2706,6 +2708,7 @@ describe("in-pod gateway heartbeat", () => {
       openclawUp: false,
       brokerProfilesSettled: true,
       dashboardBridgeReady: true,
+      projectedTokenFresh: true,
     });
     expect(probeHealthz).not.toHaveBeenCalled();
   });
@@ -2723,6 +2726,7 @@ describe("in-pod gateway heartbeat", () => {
       openclawUp: true,
       brokerProfilesSettled: true,
       dashboardBridgeReady: true,
+      projectedTokenFresh: true,
     });
 
     expect(probeHealthz).not.toHaveBeenCalled();
