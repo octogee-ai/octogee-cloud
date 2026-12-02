@@ -115,7 +115,7 @@ async function restoreUserRuntimeFromSnapshotInner(adapter, snapshot, opts) {
     const markStep = opts.markStep ?? (() => { });
     const { slug, uid } = snapshot;
     const startedAt = Date.now();
-    adapter.log(`[restore:${slug}] starting durable restore for migration (repoUrl=${snapshot.repoUrl ? "set" : "empty"}, projects=${snapshot.projects?.length ?? 0})`);
+    adapter.log(`[restore:${slug}] starting durable restore for migration`);
     throwIfAborted(signal, uid);
     markStep("ssh-key");
     steps.push(...(await ensureSshKeyAndGitea(adapter, slug, true)));

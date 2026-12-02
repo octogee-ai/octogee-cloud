@@ -588,7 +588,7 @@ async function restoreUserRuntimeFromSnapshotInner(
   const startedAt = Date.now();
 
   adapter.log(
-    `[restore:${slug}] starting durable restore for migration (repoUrl=${snapshot.repoUrl ? "set" : "empty"}, projects=${snapshot.projects?.length ?? 0})`,
+    `[restore:${slug}] starting durable restore for migration`,
   );
 
   throwIfAborted(signal, uid);

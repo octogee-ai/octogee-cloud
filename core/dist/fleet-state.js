@@ -473,43 +473,63 @@ async function readUserRestoreAuthority(tx, input) {
     if (gateway?.runtimeRestartFence !== undefined)
         throw new UserRestoreAuthorityUnavailableError("gateway runtime restart outcome is unresolved");
     const operation = recordOrEmpty(stored);
+    const reserving = operationInputIsReservedRebuild(operation);
+    const excludedSource = reserving ? await readReservedRebuildSource(tx, input, operation) : null;
     const exact = [
-        stored !== null,
+        stored !== null, !reserving || excludedSource !== null,
         userRestoreOperationCurrent(operation, input),
-        userRestoreAssignmentCurrent(assignment, input),
+        userRestoreAssignmentCurrent(assignment, input, reserving),
     ].every(Boolean);
-    if (!exact || user === null || !userRestoreUserCurrent(user, input)) {
+    if (!exact || assignment === null || user === null || !userRestoreUserCurrent(user, input, reserving)) {
         throw new UserRestoreAuthorityUnavailableError("user restore authority changed");
     }
     const intent = recordOrEmpty(operation.restoreAttempt);
     if (intent.freshRuntimeStores === true) {
-        const selected = recordOrEmpty(intent.targetRelease);
-        const request = recordOrEmpty(operation.input);
-        const fence = recordOrEmpty(user.fences.restoreFence);
-        const isolated = gateway?.gatewayClass === "isolated";
-        if (!gateway || gateway.retirementClaim || gateway.desiredStatus !== "running" ||
-            (isolated && (request.durableRebuild !== true || gateway.ownerUid !== input.uid || gateway.builderSlug !== input.slug ||
-                !isDeepStrictEqual(request.targetRelease, selected))) ||
-            (!isolated && gateway.gatewayClass !== "shared") ||
-            fence.freshRuntimeStores !== true || !isDeepStrictEqual(fence.targetRelease, selected) ||
-            fence.expectedSystemConfigCommit !== intent.expectedSystemConfigCommit ||
-            typeof intent.expectedSystemConfigCommit !== "string" || !/^[a-f0-9]{40}$/.test(intent.expectedSystemConfigCommit) ||
-            selected.release !== gateway.liveRelease || selected.release !== gateway.desiredRelease ||
-            assignment?.updatedByOperationId !== input.operationId) {
-            throw new UserRestoreAuthorityUnavailableError("fresh store restore has lost its dispatched destination");
-        }
-        const artifact = await readGatewayArtifactInStore(tx, input.gatewayId, gateway.liveRelease);
-        if (!artifact?.openclawSourceSha || artifact.openclawSourceSha !== selected.openclawSourceSha ||
-            releasePayloadHash(artifact) !== selected.payloadHash) {
-            throw new UserRestoreAuthorityUnavailableError("fresh store restore target release changed");
-        }
+        await assertFreshUserRestoreRelease(tx, input, { user, operation, gateway, assignment, excludedSource }, intent);
     }
-    return { user, operation, gateway };
+    return { user, operation, gateway, assignment, excludedSource };
 }
-function userRestoreUserCurrent(user, input) {
+async function assertFreshUserRestoreRelease(tx, input, current, intent) {
+    const { gateway, user, operation, assignment } = current;
+    const selected = recordOrEmpty(intent.targetRelease);
+    const request = recordOrEmpty(operation.input);
+    const fence = recordOrEmpty(user.fences.restoreFence);
+    if (!gateway || !freshRestoreGatewayMatches(gateway, input, request, selected) || ![
+        fence.freshRuntimeStores === true, isDeepStrictEqual(fence.targetRelease, selected),
+        fence.expectedSystemConfigCommit === intent.expectedSystemConfigCommit,
+        typeof intent.expectedSystemConfigCommit === "string", /^[a-f0-9]{40}$/.test(String(intent.expectedSystemConfigCommit)),
+        assignment.updatedByOperationId === input.operationId,
+    ].every(Boolean)) {
+        throw new UserRestoreAuthorityUnavailableError("fresh store restore has lost its dispatched destination");
+    }
+    const artifact = await readGatewayArtifactInStore(tx, input.gatewayId, gateway.liveRelease);
+    if (!artifact?.openclawSourceSha || artifact.openclawSourceSha !== selected.openclawSourceSha ||
+        releasePayloadHash(artifact) !== selected.payloadHash) {
+        throw new UserRestoreAuthorityUnavailableError("fresh store restore target release changed");
+    }
+}
+function freshRestoreGatewayMatches(gateway, input, request, selected) {
+    if (gateway.retirementClaim || gateway.desiredStatus !== "running" ||
+        selected.release !== gateway.liveRelease || selected.release !== gateway.desiredRelease)
+        return false;
+    if (gateway.gatewayClass === "shared")
+        return request.durableRebuild !== true;
+    return gateway.gatewayClass === "isolated" && request.durableRebuild === true &&
+        gateway.ownerUid === input.uid && gateway.builderSlug === input.slug && isDeepStrictEqual(request.targetRelease, selected);
+}
+async function readReservedRebuildSource(tx, input, operation) {
+    const assignments = await tx.gateways.assignments.listForUid(input.uid);
+    const source = assignments.find(row => row.gatewayId === input.fromGatewayId);
+    return assignments.length === 2 && source?.slug === input.slug && source.state === "quiescing" &&
+        source.epoch === recordOrEmpty(operation.input).expectedSourceEpoch && source.updatedByOperationId === input.operationId ? source : null;
+}
+function operationInputIsReservedRebuild(operation) {
+    return recordOrEmpty(operation.input).durableRebuild === true && operation.cutoverCommittedAt === undefined;
+}
+function userRestoreUserCurrent(user, input, reserving) {
     return [
         user.slug === input.slug, interactiveAccess(user),
-        user.gateway?.gatewayId === input.gatewayId, user.openclaw.status === "complete",
+        user.gateway?.gatewayId === (reserving ? input.fromGatewayId : input.gatewayId), user.openclaw.status === "complete",
     ].every(Boolean);
 }
 function userRestoreOperationCurrent(operation, input) {
@@ -521,18 +541,20 @@ function userRestoreOperationCurrent(operation, input) {
         operation.cancellationRequestedAt === undefined || migrationCancellationDeferred(operation, input.operationId),
         operationInput.uid === input.uid, operationInput.toGatewayId === input.gatewayId,
         operationInput.fromGatewayId === input.fromGatewayId, input.fromGatewayId !== input.gatewayId,
-        typeof operation.cutoverCommittedAt === "number" && Number.isFinite(operation.cutoverCommittedAt) && operation.cutoverCommittedAt > 0,
+        operationInputIsReservedRebuild(operation)
+            ? recordOrEmpty(operation.restoreAttempt).phase === "dispatched"
+            : typeof operation.cutoverCommittedAt === "number" && Number.isFinite(operation.cutoverCommittedAt) && operation.cutoverCommittedAt > 0,
         handoff.uid === input.uid, handoff.slug === input.slug,
         handoff.fromGatewayId === input.fromGatewayId, handoff.toGatewayId === input.gatewayId,
     ].every(Boolean);
 }
-function userRestoreAssignmentCurrent(assignment, input) {
+function userRestoreAssignmentCurrent(assignment, input, reserving) {
     if (assignment === null)
         return false;
     return [
         assignment.uid === input.uid, assignment.slug === input.slug,
         assignment.gatewayId === input.gatewayId, assignment.epoch === input.assignmentEpoch,
-        assignment.state === "serving",
+        assignment.state === (reserving ? "migrating" : "serving"),
     ].every(Boolean);
 }
 function hasPriorUserRestoreWork(operation) {
@@ -656,15 +678,50 @@ export async function acknowledgeUserRestore(deps, input) {
                 throw new Error("user restore acknowledgement does not own the dispatch intent");
             }
         }
-        if (recordOrEmpty(current.operation.input).durableRebuild === true && attempt.durableRebuildHomePromotion !== undefined) {
-            await promoteDurableRebuildHomeInTransaction(tx, input, attempt.durableRebuildHomePromotion);
-        }
+        const reservedRebuild = operationInputIsReservedRebuild(current.operation);
+        if (reservedRebuild)
+            await acknowledgeReservedRebuildPlacement(tx, current, input, attempt, now);
         await tx.users.records.setFence(input.uid, "restoreFence", CLEAR, current.user.fences.restoreFence ?? "absent");
         await tx.journal.operations.patch(input.operationId, {
-            restoreAttempt: { ...recordOrEmpty(current.operation.restoreAttempt), phase: "acknowledged", acknowledgedAt: now },
+            restoreAttempt: { ...attempt, phase: "acknowledged", acknowledgedAt: now },
+            ...(reservedRebuild ? { cutoverCommittedAt: now } : {}),
             lastProgressAt: now,
         }, userRestoreOperationFence(input));
     });
+}
+async function acknowledgeReservedRebuildPlacement(tx, current, input, attempt, now) {
+    const { user, gateway, assignment, excludedSource } = current;
+    const { uid, fromGatewayId, gatewayId, operationId, assignmentEpoch } = input;
+    const migration = user.fences.migration;
+    const promotion = attempt.durableRebuildHomePromotion;
+    if (!gateway || !promotion || !excludedSource || migration?.operationId !== operationId) {
+        throw new Error("durable rebuild restore lost its reserved placement");
+    }
+    assertReservedRebuildLease(user, attempt);
+    await promoteDurableRebuildHomeInTransaction(tx, input, promotion);
+    await tx.gateways.assignments.delete(fromGatewayId, uid, { revision: excludedSource.revision, epoch: excludedSource.epoch, state: ["quiescing"] });
+    await tx.gateways.assignments.patch(gatewayId, uid, { state: "serving", updatedAt: now }, { revision: assignment.revision, epoch: assignmentEpoch, state: ["migrating"] });
+    const control = resolveUserGatewayControlState({ ...gateway, builderAccess: gateway.builderAccess ?? undefined }, uid);
+    await tx.users.records.setGatewayMirror(uid, {
+        gatewayId, gatewayAssignedAt: now, gatewayProfile: control.gatewayProfile, controlUiEnabled: control.controlUiEnabled,
+    }, { gatewayId: fromGatewayId });
+    await tx.users.records.setFence(uid, "migration", CLEAR, migration);
+    if (user.activationLease) {
+        const { leaseId, generation, status } = user.activationLease;
+        await tx.users.records.patchActivationLease(uid, { targetGatewayId: gatewayId,
+            ...(promotion.sourcePodUid ? { status: "active" } : {}) }, { leaseId, generation, status: [status] });
+        if (gateway.allocation?.claimedByUid === uid) {
+            await tx.gateways.roots.patch(gatewayId, { allocation: { ...gateway.allocation, leaseId, generation }, updatedAt: now }, { revision: gateway.revision });
+        }
+    }
+}
+function assertReservedRebuildLease(user, attempt) {
+    const lease = user.activationLease;
+    const current = lease ? { leaseId: lease.leaseId, generation: lease.generation, status: lease.status,
+        targetGatewayId: lease.targetGatewayId ?? null } : null;
+    if (!isDeepStrictEqual(current, attempt.rebuildActivationScope)) {
+        throw new Error("durable rebuild activation lease changed before cutover");
+    }
 }
 export function legacyForwardRecoveryMatches(operationId, input, handoff) {
     const recovery = recordOrEmpty(handoff.forwardRecovery);
@@ -1257,10 +1314,11 @@ function disklessResume(input, user, target, operation, transfer) {
         throw new FleetStatePreconditionError("diskless return target release changed after dispatch");
     }
     const commits = parseWorkspaceCheckpoint(intent.workspaceCommits);
-    if (!target || target.updatedByOperationId !== input.operationId || user.gateway?.gatewayId !== input.toGatewayId ||
-        target.state !== "serving" || target.epoch !== intent.assignmentEpoch || !commits ||
-        !transfer?.nativeExport || transfer.sourceGatewayId !== input.fromGatewayId || transfer.targetGatewayId !== input.toGatewayId ||
-        (intent.phase !== "dispatched" && intent.phase !== "acknowledged")) {
+    if (!target || !commits || !transfer?.nativeExport || ![
+        target.updatedByOperationId === input.operationId, user.gateway?.gatewayId === input.toGatewayId,
+        target.state === "serving", target.epoch === intent.assignmentEpoch, transfer.sourceGatewayId === input.fromGatewayId,
+        transfer.targetGatewayId === input.toGatewayId, ["dispatched", "acknowledged"].includes(String(intent.phase)),
+    ].every(Boolean)) {
         throw new FleetStatePreconditionError("diskless return no longer owns its restore intent");
     }
     const fresh = intent.freshPreflight;
@@ -1340,8 +1398,7 @@ export async function readDisklessSharedFreshPreflight(deps, input) {
         if (previous && releasePayloadHash(previous) === pinned.payloadHash)
             return null;
         assertDisklessTarget(toGatewayId, target, targetRuntime, pool?.sharedGatewayIds ?? [], now);
-        if (target?.liveRelease !== pinned.release || target.desiredRelease !== pinned.release ||
-            targetRuntime?.release !== pinned.release || targetRuntime.openclawHealthyBuild !== pinned.openclawSourceSha) {
+        if (!disklessTargetReleaseMatches(target, targetRuntime, pinned)) {
             throw new FleetStatePreconditionError("diskless target preflight release changed");
         }
         const artifact = await readGatewayArtifactInStore(tx, toGatewayId, pinned.release);
@@ -1353,6 +1410,40 @@ export async function readDisklessSharedFreshPreflight(deps, input) {
             throw new FleetStatePreconditionError(`diskless recovery for ${slug} needs an accepted config revision and exact target pod`);
         return { configRevision: checkpoint.commit, targetPodUid };
     });
+}
+function disklessTargetReleaseMatches(target, runtime, pinned) {
+    return target?.liveRelease === pinned.release && target.desiredRelease === pinned.release &&
+        runtime?.release === pinned.release && runtime.openclawHealthyBuild === pinned.openclawSourceSha;
+}
+function disklessDestinationArtifactMatches(artifact, pinned) {
+    return !!artifact?.openclawSourceSha && artifact.openclawSourceSha === pinned.openclawSourceSha &&
+        /@sha256:[a-f0-9]{64}$/.test(artifact.imageTag) && releasePayloadHash(artifact) === pinned.payloadHash;
+}
+async function requireDisklessDispatch(tx, input, state) {
+    const { uid, slug, fromGatewayId, toGatewayId } = input;
+    const { user, source, sourceAssignment, target, runtime, sharedGatewayIds, now } = state;
+    const previous = await readGatewayArtifactInStore(tx, fromGatewayId, source?.liveRelease ?? null);
+    const crossBuild = !previous || releasePayloadHash(previous) !== input.targetRelease.payloadHash;
+    if (crossBuild && !input.freshPreflight) {
+        throw new FleetStatePreconditionError("diskless return across different or unknown builds requires fresh stores with verified preflight");
+    }
+    const interruptedActivation = user.activationLease?.status === "activating" ? user.activationLease : null;
+    if (interruptedActivation && !await excludedDisklessActivation(tx, { uid, slug, gatewayId: fromGatewayId })) {
+        throw new FleetStatePreconditionError("diskless return has no completed exclusion of the interrupted activation");
+    }
+    assertDisklessTarget(toGatewayId, target, runtime, sharedGatewayIds, now);
+    await assertDisklessTargetCapacity(tx, toGatewayId);
+    const { workspace, schedule } = disklessCheckpointFor(user, sourceAssignment.epoch, input);
+    const anchors = await tx.users.agentStores.list(uid);
+    if (!anchors.some(anchor => defaultAgentStoreHasDisklessCustody(anchor, user, sourceAssignment))) {
+        throw new FleetStatePreconditionError("diskless return has no durable default-agent store anchor");
+    }
+    const sourceConfigCheckpoint = acceptedDisklessConfigCheckpoint(source, await tx.fleetRegistry.get(fromGatewayId), uid, sourceAssignment.epoch, now);
+    const freshPreflight = crossBuild ? input.freshPreflight : undefined;
+    if (freshPreflight && !isDeepStrictEqual({ configRevision: freshPreflight.configRevision, targetPodUid: freshPreflight.targetPodUid }, { configRevision: sourceConfigCheckpoint?.commit, targetPodUid: disklessTargetPodUid(runtime, now) })) {
+        throw new FleetStatePreconditionError("diskless fresh-store preflight changed before cutover");
+    }
+    return { workspace, schedule, interruptedActivation, sourceConfigCheckpoint, freshPreflight };
 }
 export async function commitDisklessSharedRecovery(deps, input) {
     const now = nowMs(deps);
@@ -1366,41 +1457,18 @@ export async function commitDisklessSharedRecovery(deps, input) {
         assertDisklessOperation(input, operation);
         assertDisklessOwner(user, input);
         const pinned = input.targetRelease;
-        if (!pinned || target?.liveRelease !== pinned.release || target.desiredRelease !== pinned.release ||
-            runtime?.release !== pinned.release || runtime.openclawHealthyBuild !== pinned.openclawSourceSha) {
+        if (!pinned || !disklessTargetReleaseMatches(target, runtime, pinned)) {
             throw new FleetStatePreconditionError("diskless return target release is no longer serving");
         }
         const destination = await readGatewayArtifactInStore(tx, toGatewayId, pinned.release);
-        if (!destination || !destination.openclawSourceSha || destination.openclawSourceSha !== pinned.openclawSourceSha ||
-            !/@sha256:[a-f0-9]{64}$/.test(destination.imageTag) || releasePayloadHash(destination) !== pinned.payloadHash) {
+        if (!disklessDestinationArtifactMatches(destination, pinned)) {
             throw new FleetStatePreconditionError("diskless return target release identity changed");
         }
         if (operation.cutoverCommittedAt !== undefined)
             return disklessResume(input, user, targetAssignment, operation, transfer);
         assertDisklessSource(input, user, source, sourceAssignment, targetAssignment !== null || transfer !== null);
-        const previous = await readGatewayArtifactInStore(tx, fromGatewayId, source?.liveRelease ?? null);
-        const crossBuild = !previous || releasePayloadHash(previous) !== pinned.payloadHash;
-        if (crossBuild && !input.freshPreflight) {
-            throw new FleetStatePreconditionError("diskless return across different or unknown builds requires fresh stores with verified preflight");
-        }
-        const interruptedActivation = user.activationLease?.status === "activating" ? user.activationLease : null;
-        if (interruptedActivation && !await excludedDisklessActivation(tx, { uid, slug, gatewayId: fromGatewayId })) {
-            throw new FleetStatePreconditionError("diskless return has no completed exclusion of the interrupted activation");
-        }
+        const { workspace, schedule, interruptedActivation, sourceConfigCheckpoint, freshPreflight } = await requireDisklessDispatch(tx, input, { user, source, sourceAssignment, target, runtime, sharedGatewayIds: pool?.sharedGatewayIds ?? [], now });
         const targetRootData = withoutRevision(target);
-        assertDisklessTarget(toGatewayId, target, runtime, pool?.sharedGatewayIds ?? [], now);
-        await assertDisklessTargetCapacity(tx, toGatewayId);
-        const { workspace, schedule } = disklessCheckpointFor(user, sourceAssignment.epoch, input);
-        const anchors = await tx.users.agentStores.list(uid);
-        if (!anchors.some(anchor => defaultAgentStoreHasDisklessCustody(anchor, user, sourceAssignment))) {
-            throw new FleetStatePreconditionError("diskless return has no durable default-agent store anchor");
-        }
-        const sourceConfigCheckpoint = acceptedDisklessConfigCheckpoint(source, await tx.fleetRegistry.get(fromGatewayId), uid, sourceAssignment.epoch, now);
-        const freshPreflight = crossBuild ? input.freshPreflight : undefined;
-        if (freshPreflight && (freshPreflight.configRevision !== sourceConfigCheckpoint?.commit ||
-            freshPreflight.targetPodUid !== disklessTargetPodUid(runtime, now))) {
-            throw new FleetStatePreconditionError("diskless fresh-store preflight changed before cutover");
-        }
         const scheduler = { agentIds: schedule.snapshot.agentIds, snapshot: { ...schedule.snapshot, operationId: migrationId } };
         const targetEpoch = sourceAssignment.epoch + 1;
         const intent = { uid, slug, gatewayId: toGatewayId, fromGatewayId, assignmentEpoch: targetEpoch,

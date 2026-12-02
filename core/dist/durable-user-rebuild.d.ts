@@ -66,7 +66,7 @@ export declare function normalizeDurableConfigOmissions(value: unknown): Runtime
 export declare function readDurableRebuildRequest(op: Pick<OperationRecord, "id" | "startedAt" | "input">): DurableRebuildRequest;
 export declare function readDurableRebuildProgress(store: PlatformStateStore, input: DurableRebuildRequest, allowCancelled?: boolean): Promise<{
     saved: boolean;
-    committed: boolean;
+    reserved: boolean;
     disks: DurableRebuildDisks | undefined;
     exclusion: {
         podUid: string;
@@ -74,9 +74,7 @@ export declare function readDurableRebuildProgress(store: PlatformStateStore, in
     } | undefined;
     restorePending: boolean;
     writers: {
-        source: DurableRebuildVm | {
-            podUid: string;
-        };
+        source: DurableRebuildWriter;
         target: DurableRebuildVm;
     };
 }>;
@@ -88,4 +86,4 @@ export declare function saveDurableRebuild(store: PlatformStateStore, input: Dur
     systemConfigCommit: string;
     scheduleSnapshot: unknown;
 }, now: number): Promise<void>;
-export declare function commitDurableRebuild(store: PlatformStateStore, input: DurableRebuildRequest, excludedSource: DurableRebuildExcludedSource, now: number): Promise<DurableRebuildRestore>;
+export declare function reserveDurableRebuild(store: PlatformStateStore, input: DurableRebuildRequest, excludedSource: DurableRebuildExcludedSource, now: number): Promise<DurableRebuildRestore>;

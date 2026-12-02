@@ -83,56 +83,145 @@ function selection(req: Request, confirmation: boolean): Selection {
   return { uid, toGatewayId, sourceSha, manifestDigest };
 }
 
-function preparation(req: Pick<Request, "params" | "body">) {
+function expectedAssignment(id: unknown, epoch: unknown) {
+  if (id === undefined && epoch === undefined) return null;
+  if (!isValidGatewayId(id) || typeof epoch !== "number" || !Number.isSafeInteger(epoch) || epoch < 0) {
+    throw new RebuildRequestError(400, "An exact source assignment and immutable release are required");
+  }
+  return { gatewayId: id, epoch };
+}
+
+function releaseRequest(req: Pick<Request, "params" | "body">) {
   const uid = req.params.uid;
   const body: unknown = req.body;
   if (typeof uid !== "string" || !uid || uid.length > 128 || uid.includes("/") ||
       body === null || typeof body !== "object" || Array.isArray(body)) {
     throw new RebuildRequestError(400, "An exact owner and release are required");
   }
-  const { sourceSha, manifestDigest, sourceGatewayId, sourceAssignmentEpoch, sizingProfile } = body as Record<string, unknown>;
-  const exactSource = sourceGatewayId !== undefined || sourceAssignmentEpoch !== undefined;
-  if (Object.keys(body).length !== (exactSource ? 4 : 2) + (sizingProfile === undefined ? 0 : 1) ||
-      (sizingProfile !== undefined && (typeof sizingProfile !== "string" || !/^[a-z0-9_-]{1,64}$/.test(sizingProfile))) || typeof sourceSha !== "string" || !SOURCE_SHA.test(sourceSha) ||
-      typeof manifestDigest !== "string" || !IMMUTABLE_DIGEST.test(manifestDigest) ||
-      (exactSource && (!isValidGatewayId(sourceGatewayId) || typeof sourceAssignmentEpoch !== "number" ||
-        !Number.isSafeInteger(sourceAssignmentEpoch) || sourceAssignmentEpoch < 0))) {
+  return { uid, body: body as Record<string, unknown> };
+}
+
+function preparation(req: Pick<Request, "params" | "body">) {
+  const { uid, body } = releaseRequest(req);
+  const { sourceSha, manifestDigest, sourceGatewayId, sourceAssignmentEpoch, sizingProfile } = body;
+  const expectedSource = expectedAssignment(sourceGatewayId, sourceAssignmentEpoch);
+  if (Object.keys(body).length !== (expectedSource ? 4 : 2) + (sizingProfile === undefined ? 0 : 1) ||
+      (sizingProfile !== undefined && (typeof sizingProfile !== "string" || !/^[a-z0-9_-]{1,64}$/.test(sizingProfile))) ||
+      typeof sourceSha !== "string" || !SOURCE_SHA.test(sourceSha) ||
+      typeof manifestDigest !== "string" || !IMMUTABLE_DIGEST.test(manifestDigest)) {
     throw new RebuildRequestError(400, "An exact source assignment and immutable release are required");
   }
-  return {
-    uid, sourceSha, manifestDigest,
-    ...(sizingProfile === undefined ? {} : { sizingProfile }),
-    expectedSource: exactSource ? { gatewayId: sourceGatewayId as string, epoch: sourceAssignmentEpoch as number } : null,
-  };
+  return { uid, sourceSha, manifestDigest, expectedSource, ...(sizingProfile === undefined ? {} : { sizingProfile }) };
+}
+
+function currentSharedPod(runtime: FleetRegistryRecord | null, now: number) {
+  const observed = runtime?.kubernetes;
+  if (runtime?.runtime !== "cluster" || observed?.status !== "ready" ||
+      observed.totalPods !== 1 || observed.readyPods !== 1 || observed.pods?.length !== 1 ||
+      observed.observedAt > now || now - observed.observedAt > GATEWAY_UNREACHABLE_AFTER_MS) return null;
+  return observed.pods[0].uid;
+}
+
+function hasRecoverableSharedLease(user: PlatformUserRecord) {
+  const { home, activationLease } = user;
+  return ![home.homeDisk, home.computer, home.homeArchive, home.homeStorage, home.homeMigration].some(Boolean) &&
+    activationLease && ["parked", "requested", "provisioning"].includes(activationLease.status);
+}
+
+function sameRecoveredOwner(input: Readonly<Record<string, unknown>>, user: PlatformUserRecord, assignment: GatewayAssignment) {
+  return input.durableRecovery === true && input.uid === user.uid &&
+    input.userSlug === user.slug && input.toGatewayId === assignment.gatewayId;
+}
+
+function validSourceRevision(revision: unknown): revision is string {
+  return typeof revision === "string" && SOURCE_SHA.test(revision);
+}
+
+async function sourceConfigRevision(tx: PlatformStateTransaction, user: PlatformUserRecord, assignment: GatewayAssignment) {
+  const last = assignment.updatedByOperationId ? await tx.journal.operations.get(assignment.updatedByOperationId) : null;
+  const attempt = last?.restoreAttempt;
+  const checkpoint = attempt?.sourceConfigCheckpoint as { commit?: string } | undefined;
+  const revision = attempt?.expectedSystemConfigCommit ?? checkpoint?.commit;
+  if (last?.kind !== PLACEMENT_MIGRATION_KIND || last.status !== "succeeded" || !sameRecoveredOwner(last.input, user, assignment) ||
+      attempt?.phase !== "acknowledged" || attempt.assignmentEpoch !== assignment.epoch ||
+      !validSourceRevision(revision)) {
+    throw new RebuildRequestError(409, "The Shared source has no acknowledged owner-specific durable configuration revision");
+  }
+  return revision;
+}
+
+async function readServingOwner(tx: PlatformStateTransaction, uid: string, failure: string) {
+  const [user, assignments] = await Promise.all([tx.users.records.get(uid), tx.gateways.assignments.listForUid(uid)]);
+  const serving = assignments.filter(row => row.state === "serving");
+  const assignment = serving.length === 1 ? serving[0] : undefined;
+  if (!user?.slug || user.openclaw.status !== "complete" || user.openclaw.managedBy === "operator" ||
+      !accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle }) ||
+      !assignment || user.gateway?.gatewayId !== assignment.gatewayId || assignment.slug !== user.slug ||
+      user.fences.restoreFence || user.fences.sourceTransferFence) throw new RebuildRequestError(409, failure);
+  return { user, slug: user.slug, assignment };
 }
 
 async function readSourceIdentity(tx: PlatformStateTransaction, user: PlatformUserRecord, assignment: GatewayAssignment,
-  source: GatewayRoot | null, runtime: FleetRegistryRecord | null, now: number) {
+  gateway: { source: GatewayRoot | null; runtime: FleetRegistryRecord | null }, now: number) {
+  const { source, runtime } = gateway;
   if (source?.desiredStatus !== "running" || source.retirementClaim || source.runtimeRestartFence) {
     throw new RebuildRequestError(409, "Source gateway changed before destination preparation");
   }
   if (source.gatewayClass === "isolated" && source.ownerUid === user.uid && runtime?.runtime === "gce-vm" &&
       runtime.vm?.status === "RUNNING" && runtime.vm.instanceId) return { sourceInstanceId: runtime.vm.instanceId };
-  const observed = runtime?.kubernetes;
-  const lease = user.activationLease;
-  if (source.gatewayClass !== "shared" || runtime?.runtime !== "cluster" || observed?.status !== "ready" ||
-      observed.totalPods !== 1 || observed.readyPods !== 1 || observed.pods?.length !== 1 ||
-      observed.observedAt > now || now - observed.observedAt > GATEWAY_UNREACHABLE_AFTER_MS ||
-      user.home.homeDisk || user.home.computer || user.home.homeArchive || user.home.homeStorage || user.home.homeMigration ||
-      !lease || !["parked", "requested", "provisioning"].includes(lease.status)) {
+  const sourcePodUid = currentSharedPod(runtime, now);
+  if (source.gatewayClass !== "shared" || !sourcePodUid || !hasRecoverableSharedLease(user)) {
     throw new RebuildRequestError(409, "The Shared source has no eligible activation or has retained native home custody");
   }
-  const last = assignment.updatedByOperationId ? await tx.journal.operations.get(assignment.updatedByOperationId) : null;
-  const attempt = last?.restoreAttempt;
-  const checkpoint = attempt?.sourceConfigCheckpoint as { commit?: string } | undefined;
-  const revision = attempt?.expectedSystemConfigCommit ?? checkpoint?.commit;
-  if (last?.kind !== PLACEMENT_MIGRATION_KIND || last.status !== "succeeded" || last.input.durableRecovery !== true ||
-      last.input.uid !== user.uid || last.input.userSlug !== user.slug || last.input.toGatewayId !== assignment.gatewayId ||
-      attempt?.phase !== "acknowledged" || attempt.assignmentEpoch !== assignment.epoch ||
-      typeof revision !== "string" || !SOURCE_SHA.test(revision)) {
-    throw new RebuildRequestError(409, "The Shared source has no acknowledged owner-specific durable configuration revision");
+  return { sourcePodUid, sourceConfigRevision: await sourceConfigRevision(tx, user, assignment) };
+}
+
+interface CandidateIdentity {
+  uid: string;
+  sourceGatewayId: string;
+  sourceAssignmentEpoch: number;
+  payloadHash: string;
+  allocationId: string;
+}
+
+function requireExistingCandidate(existing: GatewayRoot, existingHash: string | undefined,
+  marker: ReturnType<typeof readDurableRebuildCandidateHome>, scope: CandidateIdentity) {
+  const { uid, allocationId, payloadHash, sourceGatewayId, sourceAssignmentEpoch } = scope;
+  if (existing.ownerUid !== uid || existing.allocation?.leaseId !== allocationId || existing.desiredStatus !== "running" ||
+      existingHash !== payloadHash || marker?.phase !== "preparing" || marker.uid !== uid ||
+      marker.sourceGatewayId !== sourceGatewayId || marker.sourceAssignmentEpoch !== sourceAssignmentEpoch ||
+      marker.targetRelease.payloadHash !== payloadHash) {
+    throw new RebuildRequestError(409, "The recorded destination no longer matches this preparation");
   }
-  return { sourcePodUid: observed.pods[0].uid, sourceConfigRevision: revision };
+}
+
+async function existingCandidate(tx: PlatformStateTransaction, gatewayId: string, scope: CandidateIdentity) {
+  const { uid, sourceGatewayId } = scope;
+  const [existing, existingRelease, existingRuntime, active] = await Promise.all([
+    tx.gateways.roots.get(gatewayId), tx.gateways.releases.get(gatewayId, 1), tx.fleetRegistry.get(gatewayId),
+    tx.journal.operations.listForUid(uid, { kind: PLACEMENT_MIGRATION_KIND, statuses: ["pending", "running"] }),
+  ]);
+  if (existing) {
+    const marker = readDurableRebuildCandidateHome(existingRuntime);
+    requireExistingCandidate(existing, existingRelease?.payloadHash, marker, scope);
+    return true;
+  }
+  if (existingRuntime) throw new RebuildRequestError(409, "Orphaned destination runtime custody blocks preparation");
+  if (active.length) throw new RebuildRequestError(409, "The owner already has an active migration");
+  const owned = await tx.gateways.roots.list({ gatewayClass: "isolated", ownerUid: uid });
+  const otherRoots = owned.filter(root => root.gatewayId !== sourceGatewayId && root.desiredStatus !== "retired");
+  const otherRuntimes = await tx.fleetRegistry.getMany(otherRoots.map(root => root.gatewayId));
+  const other = [...otherRuntimes.values()].some(runtime => readDurableRebuildCandidateHome(runtime)?.phase === "preparing");
+  if (other) throw new RebuildRequestError(409, "The owner already has another prepared rebuild destination");
+  return false;
+}
+
+function candidateSizing(sizingKey: string | null | undefined, config: Awaited<ReturnType<PlatformStateTransaction["config"]["orchestrator"]["get"]>>) {
+  const sizing = typeof sizingKey === "string" ? config?.sizingProfiles?.[sizingKey] : null;
+  if (typeof sizingKey !== "string" || !sizingKey || sizing?.isolation !== "isolated" || sizing.computer.runtime !== "gce-vm" || !hasComputerShape(sizing)) {
+    throw new RebuildRequestError(409, "No supported destination sizing profile is available");
+  }
+  return { sizingKey, sizingTier: sizing.sizingTier };
 }
 
 async function prepareCandidate(deps: AdminDurableRebuildDeps, request: ReturnType<typeof preparation>, actor: string, wakeLease?: WakeLease) {
@@ -145,57 +234,27 @@ async function prepareCandidate(deps: AdminDurableRebuildDeps, request: ReturnTy
   }
   return deps.store.transaction({ label: "operator.rebuild.prepare-candidate" }, async tx => {
     if (wakeLease) await requireClientPlacementOwner(tx);
-    const [user, assignments, config] = await Promise.all([
-      tx.users.records.get(uid), tx.gateways.assignments.listForUid(uid), tx.config.orchestrator.get(),
-    ]);
-    const serving = assignments.filter(assignment => assignment.state === "serving");
-    const assignment = serving.length === 1 ? serving[0] : undefined;
-    if (!user?.slug || user.openclaw.status !== "complete" || user.openclaw.managedBy === "operator" ||
-        !accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle }) ||
-        !assignment || user.gateway?.gatewayId !== assignment.gatewayId || assignment.slug !== user.slug ||
-        user.fences.restoreFence || user.fences.sourceTransferFence ||
-        (expectedSource && (assignment.gatewayId !== expectedSource.gatewayId || assignment.epoch !== expectedSource.epoch))) {
-      throw new RebuildRequestError(409, "Source assignment changed before destination preparation");
+    const failure = "Source assignment changed before destination preparation";
+    const [{ user, slug, assignment }, config] = await Promise.all([readServingOwner(tx, uid, failure), tx.config.orchestrator.get()]);
+    if (expectedSource && (assignment.gatewayId !== expectedSource.gatewayId || assignment.epoch !== expectedSource.epoch)) {
+      throw new RebuildRequestError(409, failure);
     }
     const { gatewayId: sourceGatewayId, epoch: sourceAssignmentEpoch } = assignment;
     const [source, sourceRuntime] = await Promise.all([tx.gateways.roots.get(sourceGatewayId), tx.fleetRegistry.get(sourceGatewayId)]);
-    const identity = await readSourceIdentity(tx, user, assignment, source, sourceRuntime, (deps.now ?? Date.now)());
+    const identity = await readSourceIdentity(tx, user, assignment, { source, runtime: sourceRuntime }, (deps.now ?? Date.now)());
     if (wakeLease && !identity.sourcePodUid) throw new RebuildRequestError(409, "Pinned wake requires a Shared source");
     if (wakeLease) assertWakeLease(user, wakeLease);
     const sizingKey = identity.sourcePodUid ? request.sizingProfile : source?.sizingProfile;
-    const sizing = typeof sizingKey === "string" ? config?.sizingProfiles?.[sizingKey] : null;
-    if (typeof sizingKey !== "string" || !sizingKey || sizing?.isolation !== "isolated" || sizing.computer.runtime !== "gce-vm" || !hasComputerShape(sizing)) {
-      throw new RebuildRequestError(409, "No supported destination sizing profile is available");
-    }
-    const { sizingTier } = sizing;
-    const digest = createHash("sha256").update(JSON.stringify([uid, sourceGatewayId, sourceAssignmentEpoch, manifestDigest, sizingKey, ...(wakeLease ? [wakeLease] : [])])).digest("hex");
+    const { sizingTier, sizingKey: key } = candidateSizing(sizingKey, config);
+    const digest = createHash("sha256").update(JSON.stringify([uid, sourceGatewayId, sourceAssignmentEpoch, manifestDigest, key, ...(wakeLease ? [wakeLease] : [])])).digest("hex");
     const allocationId = `operator-rebuild-${digest}`;
-    const gatewayId = isolatedGatewayId(user.slug, 1, allocationId, sizingTier);
+    const gatewayId = isolatedGatewayId(slug, 1, allocationId, sizingTier);
     const targetRelease = { release: 1, openclawSourceSha, payloadHash };
-    const [existing, existingRelease, existingRuntime, active] = await Promise.all([
-      tx.gateways.roots.get(gatewayId), tx.gateways.releases.get(gatewayId, 1), tx.fleetRegistry.get(gatewayId),
-      tx.journal.operations.listForUid(uid, { kind: PLACEMENT_MIGRATION_KIND, statuses: ["pending", "running"] }),
-    ]);
-    if (existing) {
-      const marker = readDurableRebuildCandidateHome(existingRuntime);
-      if (existing.ownerUid !== uid || existing.allocation?.leaseId !== allocationId || existing.desiredStatus !== "running" ||
-          existingRelease?.payloadHash !== payloadHash || marker?.phase !== "preparing" || marker.uid !== uid ||
-          marker.sourceGatewayId !== sourceGatewayId || marker.sourceAssignmentEpoch !== sourceAssignmentEpoch ||
-          marker.targetRelease.payloadHash !== payloadHash) {
-        throw new RebuildRequestError(409, "The recorded destination no longer matches this preparation");
-      }
-      return { status: "preparing", toGatewayId: gatewayId, sourceAssignmentEpoch };
-    }
-    if (existingRuntime) throw new RebuildRequestError(409, "Orphaned destination runtime custody blocks preparation");
-    if (active.length) throw new RebuildRequestError(409, "The owner already has an active migration");
-    const owned = await tx.gateways.roots.list({ gatewayClass: "isolated", ownerUid: uid });
-    const otherRoots = owned.filter(root => root.gatewayId !== sourceGatewayId && root.desiredStatus !== "retired");
-    const otherRuntimes = await tx.fleetRegistry.getMany(otherRoots.map(root => root.gatewayId));
-    const other = [...otherRuntimes.values()].some(runtime => readDurableRebuildCandidateHome(runtime)?.phase === "preparing");
-    if (other) throw new RebuildRequestError(409, "The owner already has another prepared rebuild destination");
+    const scope = { uid, sourceGatewayId, sourceAssignmentEpoch, payloadHash, allocationId };
+    if (await existingCandidate(tx, gatewayId, scope)) return { status: "preparing", toGatewayId: gatewayId, sourceAssignmentEpoch };
     const now = (deps.now ?? Date.now)();
     const initial = {
-      gatewayId, artifact, config: operatorIsolatedGatewayConfig({ gatewayId, uid, slug: user.slug, sizingKey, sizingTier, allocationId }),
+      gatewayId, artifact, config: operatorIsolatedGatewayConfig({ gatewayId, uid, slug, sizingKey: key, sizingTier, allocationId }),
       createdBy: actor, now, desiredStatus: "running" as const,
     };
     const { gatewayDoc } = initialGatewayReleaseDocuments(initial);
@@ -207,42 +266,45 @@ async function prepareCandidate(deps: AdminDurableRebuildDeps, request: ReturnTy
   });
 }
 
+function emptyHeldProcess(runtime: FleetRegistryRecord) {
+  const { heartbeat } = runtime;
+  return heartbeat.openclawProcess?.state === "held" && heartbeat.openclawProcess.migrationId === null &&
+    heartbeat.mountedCustomers.length === 0;
+}
+
+function heldTarget(target: GatewayRoot | null, targetRuntime: FleetRegistryRecord | null, targetEmpty: boolean,
+  owner: { uid: string; slug: string; sourceInstanceId?: string }) {
+  const { uid, slug, sourceInstanceId } = owner;
+  if (target?.gatewayClass !== "isolated" || target.ownerUid !== uid || target.builderSlug !== slug ||
+      target.allocation?.claimedByUid !== uid || !targetEmpty || target.liveRelease === null ||
+      targetRuntime?.runtime !== "gce-vm" || !targetRuntime.vm?.instanceId || targetRuntime.vm.instanceId === sourceInstanceId ||
+      !emptyHeldProcess(targetRuntime)) {
+    throw new RebuildRequestError(409, "The destination must be a fresh owned isolated VM with effects held");
+  }
+  return { release: target.liveRelease, instanceId: targetRuntime.vm.instanceId };
+}
+
 async function readScope(transaction: PlatformStateTransaction, selected: Selection, now: number): Promise<DurableRebuildPreflightScope> {
   const { uid, toGatewayId } = selected;
-  const [user, assignments, target, targetRuntime, targetEmpty] = await Promise.all([
-    transaction.users.records.get(uid),
-    transaction.gateways.assignments.listForUid(uid),
-    transaction.gateways.roots.get(toGatewayId),
-    transaction.fleetRegistry.get(toGatewayId),
-    transaction.gateways.assignments.isEmpty(toGatewayId),
+  const failure = "The source assignment is unavailable for durable rebuild";
+  const [{ user, slug, assignment: sourceAssignment }, target, targetRuntime, targetEmpty] = await Promise.all([
+    readServingOwner(transaction, uid, failure), transaction.gateways.roots.get(toGatewayId),
+    transaction.fleetRegistry.get(toGatewayId), transaction.gateways.assignments.isEmpty(toGatewayId),
   ]);
-  const active = assignments.filter(assignment => assignment.state === "serving");
-  const sourceAssignment = active.length === 1 ? active[0] : undefined;
-  if (!user?.slug || user.openclaw.status !== "complete" || user.openclaw.managedBy === "operator" ||
-      !accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle }) || !sourceAssignment ||
-      user.gateway?.gatewayId !== sourceAssignment.gatewayId || sourceAssignment.slug !== user.slug ||
-      user.fences.restoreFence || user.fences.sourceTransferFence || sourceAssignment.gatewayId === toGatewayId) {
-    throw new RebuildRequestError(409, "The source assignment is unavailable for durable rebuild");
-  }
+  if (sourceAssignment.gatewayId === toGatewayId) throw new RebuildRequestError(409, failure);
   const fromGatewayId = sourceAssignment.gatewayId;
   const [source, sourceRuntime] = await Promise.all([
     transaction.gateways.roots.get(fromGatewayId), transaction.fleetRegistry.get(fromGatewayId),
   ]);
-  const sourceIdentity = await readSourceIdentity(transaction, user, sourceAssignment, source, sourceRuntime, now);
-  if (target?.gatewayClass !== "isolated" || target.ownerUid !== uid || target.builderSlug !== user.slug ||
-      target.allocation?.claimedByUid !== uid || !targetEmpty || target.liveRelease === null ||
-      targetRuntime?.runtime !== "gce-vm" || !targetRuntime.vm?.instanceId || targetRuntime.vm.instanceId === sourceIdentity.sourceInstanceId ||
-      targetRuntime.heartbeat.openclawProcess?.state !== "held" || targetRuntime.heartbeat.openclawProcess.migrationId !== null ||
-      targetRuntime.heartbeat.mountedCustomers.length !== 0) {
-    throw new RebuildRequestError(409, "The destination must be a fresh owned isolated VM with effects held");
-  }
-  const build = await readVerifiedGatewayOpenClawBuild(transaction, toGatewayId, target.liveRelease, {
+  const sourceIdentity = await readSourceIdentity(transaction, user, sourceAssignment, { source, runtime: sourceRuntime }, now);
+  const { release: installedRelease, instanceId } = heldTarget(target, targetRuntime, targetEmpty, { uid, slug, sourceInstanceId: sourceIdentity.sourceInstanceId });
+  const build = await readVerifiedGatewayOpenClawBuild(transaction, toGatewayId, installedRelease, {
     allowHeldTarget: true,
     listClusterPods: async () => { throw new Error("Expected an isolated VM"); }, now,
   });
   const candidate = readDurableRebuildCandidateHome(targetRuntime);
   if (!build || candidate?.phase !== "preparing" || candidate.uid !== uid || candidate.sourceGatewayId !== fromGatewayId ||
-      candidate.sourceAssignmentEpoch !== sourceAssignment.epoch || candidate.instanceId !== targetRuntime.vm.instanceId ||
+      candidate.sourceAssignmentEpoch !== sourceAssignment.epoch || candidate.instanceId !== instanceId ||
       candidate.targetRelease.release !== build.release || candidate.targetRelease.payloadHash !== build.payloadHash ||
       candidate.targetRelease.openclawSourceSha !== build.openclawSourceSha) {
     throw new RebuildRequestError(409, "The destination runtime has no verified fresh candidate custody");
@@ -250,11 +312,11 @@ async function readScope(transaction: PlatformStateTransaction, selected: Select
   const { release, openclawSourceSha, payloadHash } = build;
   return {
     ...selected,
-    userSlug: user.slug,
+    userSlug: slug,
     fromGatewayId,
     expectedSourceEpoch: sourceAssignment.epoch,
     ...sourceIdentity,
-    targetInstanceId: targetRuntime.vm.instanceId,
+    targetInstanceId: instanceId,
     targetRelease: { release, openclawSourceSha, payloadHash },
   };
 }
@@ -397,7 +459,7 @@ async function wakePinnedRebuild(deps: AdminDurableRebuildDeps, req: Request, in
   const { toGatewayId } = prepared;
   const [target, runtime] = await Promise.all([deps.store.gateways.roots.get(toGatewayId), deps.store.fleetRegistry.get(toGatewayId)]);
   const candidate = readDurableRebuildCandidateHome(runtime);
-  if (target?.liveRelease == null || !candidate?.home || runtime?.lifecycle !== "serving" ||
+  if (target?.liveRelease == null || !candidate?.home || runtime?.lifecycle !== "provisioning" ||
       runtime.heartbeat.openclawProcess?.state !== "held") return prepared;
   const selected = { uid, toGatewayId, sourceSha, manifestDigest };
   const { scope, compatibility } = await readPreparedScope(deps, selected);

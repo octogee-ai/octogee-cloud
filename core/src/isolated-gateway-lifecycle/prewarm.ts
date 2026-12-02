@@ -263,6 +263,11 @@ async function readGuestDisksForPrewarm(tx: PlatformStateTransaction, input: {
   if (await demandSourceHasGuestRelease(tx, sharedId, request)) return disks;
 }
 
+function eligiblePrewarmRelease(current: { payloadHash: string; payload: ReleasePayload }, payload: ReleasePayload, root: { liveRelease: number; latestRelease: number }): number | null {
+  if (current.payloadHash === releasePayloadHash(payload)) return root.liveRelease;
+  return sameIsolatedOpenClawBuild(current.payload, payload) ? root.latestRelease + 1 : null;
+}
+
 export async function startParkedGatewayPrewarm(
   store: PlatformStateStore,
   operation: Operation,
@@ -294,10 +299,10 @@ export async function startParkedGatewayPrewarm(
     if (!assignment || ![assignment.state === "serving", assignment.slug === root.builderSlug, release].every(Boolean)) return { state: "ineligible" };
     const guestDisks = await readGuestDisksForPrewarm(tx, { request, root, owner, sharedId, epoch: assignment.epoch, sourceVm });
     if (request.mode === GUEST_RELEASE_MODE && !guestDisks) return { state: "ineligible" };
-    const sameRelease = release!.payloadHash === releasePayloadHash(payload);
-    if (!sameRelease && !sameIsolatedOpenClawBuild(release!.payload, payload)) return { state: "ineligible" };
+    const nextRelease = eligiblePrewarmRelease(release!, payload, { liveRelease: root.liveRelease, latestRelease: root.latestRelease });
+    if (nextRelease === null) return { state: "ineligible" };
     const claim = {
-      release: sameRelease ? root.liveRelease : root.latestRelease + 1,
+      release: nextRelease,
       previousRelease: root.liveRelease, previousInstanceId: instanceId,
       sourceGatewayId: sharedId, sourceAssignmentEpoch: assignment.epoch,
       ...(guestDisks ? { guestDisks } : {}),

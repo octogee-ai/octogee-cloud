@@ -386,6 +386,20 @@ function readHeldSourceProof(
   return { verifiedAt: proof.verifiedAt, appliedFingerprint: proof.appliedFingerprint, activationManifestSha256: proof.activationManifestSha256 };
 }
 
+async function prepareRestoreStores(deps: MigrationClientDeps, request: Parameters<MigrationClient["restoreTarget"]>[0]) {
+  const { resume, uid, slug, gatewayId, migrationId, freshRuntimeStores, workspaceCommits, expectedSystemConfigCommit, snapshot } = request;
+  if (freshRuntimeStores === true) {
+    const authority = snapshot.restoreAuthority;
+    if (resume !== true || !workspaceCommits || !expectedSystemConfigCommit || !authority || authority.uid !== uid ||
+        authority.slug !== slug || authority.gatewayId !== gatewayId || authority.migrationId !== migrationId || !deps.prepareFreshAgentStores) {
+      throw new Error("Fresh runtime restore requires authorized credential-only preparation");
+    }
+    await deps.prepareFreshAgentStores(authority);
+  } else {
+    await deps.prepareAgentStores?.(gatewayId, slug);
+  }
+}
+
 export function createMigrationClient(deps: MigrationClientDeps): MigrationClient {
   const log = deps.log ?? (() => undefined);
   const quiesceMs = deps.timeouts?.quiesceMs ?? MIGRATION_QUIESCE_TIMEOUT_MS;
@@ -439,17 +453,9 @@ export function createMigrationClient(deps: MigrationClientDeps): MigrationClien
       }
       return result;
     }) as MigrationClient["schedules"],
-    async restoreTarget({ migrationId, gatewayId, transportId, uid, slug, snapshot, resume, workspaceCommits, expectedSystemConfigCommit, freshRuntimeStores }) {
-      if (freshRuntimeStores === true) {
-        const authority = snapshot.restoreAuthority;
-        if (resume !== true || !workspaceCommits || !expectedSystemConfigCommit || !authority || authority.uid !== uid ||
-            authority.slug !== slug || authority.gatewayId !== gatewayId || authority.migrationId !== migrationId || !deps.prepareFreshAgentStores) {
-          throw new Error("Fresh runtime restore requires authorized credential-only preparation");
-        }
-        await deps.prepareFreshAgentStores(authority);
-      } else {
-        await deps.prepareAgentStores?.(gatewayId, slug);
-      }
+    async restoreTarget(request) {
+      await prepareRestoreStores(deps, request);
+      const { migrationId, gatewayId, transportId, uid, slug, snapshot, resume, workspaceCommits, expectedSystemConfigCommit, freshRuntimeStores } = request;
       const res = await postSignedJson<RestoreMigrationResponse>({
         transportId: transportId ?? gatewayId,
         path: `/${resume === true ? "resume-restore" : "restore"}/${gatewayId}`,

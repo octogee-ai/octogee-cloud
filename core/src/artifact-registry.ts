@@ -498,6 +498,16 @@ function requiredObjectKeys(
   }
 }
 
+function readManifestUpstreamRef(manifest: Record<string, unknown>): string | undefined {
+  const upstreamRef = manifest.openclawUpstreamRef;
+  if (upstreamRef !== undefined && (typeof manifest.openclawSourceSha !== "string" ||
+      (upstreamRef !== "main" && (typeof upstreamRef !== "string" || !/^v\d{4}\.\d+\.\d+$/u.test(upstreamRef) ||
+        upstreamRef !== `v${manifest.openclawVersion}`)))) {
+    throw new Error("release digest manifest openclawUpstreamRef is invalid");
+  }
+  return typeof upstreamRef === "string" ? upstreamRef : undefined;
+}
+
 function validateReleaseDigestManifest(input: unknown, manifestDigest: string, expectedRepository: string): ReleaseDigestManifest {
   const manifest = plainRecord(input, "release digest manifest");
   requiredObjectKeys(
@@ -518,12 +528,7 @@ function validateReleaseDigestManifest(input: unknown, manifestDigest: string, e
   ) {
     throw new Error("release digest manifest openclawSourceSha is invalid");
   }
-  const upstreamRef = manifest.openclawUpstreamRef;
-  if (upstreamRef !== undefined && (typeof manifest.openclawSourceSha !== "string" ||
-      (upstreamRef !== "main" && (typeof upstreamRef !== "string" || !/^v\d{4}\.\d+\.\d+$/u.test(upstreamRef) ||
-        upstreamRef !== `v${manifest.openclawVersion}`)))) {
-    throw new Error("release digest manifest openclawUpstreamRef is invalid");
-  }
+  const upstreamRef = readManifestUpstreamRef(manifest);
   if (manifest.repository !== expectedRepository) {
     throw new Error("release digest manifest repository does not match CENTRAL Artifact Registry");
   }
