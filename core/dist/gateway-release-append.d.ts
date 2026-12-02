@@ -28,6 +28,7 @@ export interface AppendGatewayReleaseArgs {
     sourceRelease: number | null;
     note: string | null;
     origin?: "automatic" | "operator";
+    environmentBuilderOwnerUid?: string;
 }
 export declare function rolloutOperationInput(gatewayId: string, targetRelease: number, artifact: GatewayArtifact): Record<string, unknown>;
 export declare function appendGatewayRelease(store: PlatformStateStore, args: AppendGatewayReleaseArgs): Promise<{

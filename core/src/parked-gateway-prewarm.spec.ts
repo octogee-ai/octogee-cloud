@@ -102,6 +102,25 @@ describe("Ship retained guest release admission", () => {
     return store;
   }
 
+  it.each(["pending", "running", "succeeded"] as const)("fences automated guest prewarm after an operator rebuild is %s", async status => {
+    const store = fixture("paused", live, undefined, sourceGatewayId);
+    await store.journal.operations.create({ id: "confirmed-rebuild", kind: "migrate-user", status, origin: "operator",
+      inputUid: "alice", createdAt: 1, createdBy: "operator", startedAt: status === "pending" ? null : 2,
+      completedAt: status === "succeeded" ? 3 : null, steps: [],
+      input: { uid: "alice", source: "operator-durable-rebuild", durableRebuild: true } });
+    await expect(enqueueParkedGuestRelease(store, { ...queued, environmentRollout: true }))
+      .resolves.toMatchObject({ status: "ineligible", reason: expect.stringContaining("release selection") });
+    await expect(enqueueParkedGuestRelease(store, queued)).resolves.toMatchObject({ status: "queued" });
+  });
+
+  it("does not infer a permanent selection from a completed automatic rebuild", async () => {
+    const store = fixture("paused", live, undefined, sourceGatewayId);
+    await store.journal.operations.create({ id: "automatic-rebuild", kind: "migrate-user", status: "succeeded", origin: "automatic",
+      inputUid: "alice", createdAt: 1, createdBy: "automation", startedAt: 2, completedAt: 3, steps: [],
+      input: { uid: "alice", source: "operator-durable-rebuild", durableRebuild: true } });
+    await expect(enqueueParkedGuestRelease(store, { ...queued, environmentRollout: true })).resolves.toMatchObject({ status: "queued" });
+  });
+
   it("leaves a background guest upgrade for the post-cutover pass when the owner's Shared gateway is being replaced", async () => {
     const store = await replacing();
     await expect(enqueueParkedGuestRelease(store, queued)).resolves.toMatchObject({ status: "ineligible", reason: expect.stringContaining("Shared") });

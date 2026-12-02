@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Request, Router } from "express";
 import { resolveImmutableGatewayRelease, type CentralReleaseAuthority } from "@octogee/core/artifact-registry";
 import { createAdminFleetMutationRunner, respondToAdminFleetMutationError } from "@octogee/core/admin-fleet-router";
-import { durableRebuildCandidateRuntime, readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
+import { builderHasActiveEnvironmentRollout, durableRebuildCandidateRuntime, readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import { initialGatewayReleaseDocuments, writeInitialGatewayReleaseInTransaction } from "@octogee/core/gateway-live-release";
 import { hasComputerShape, operatorIsolatedGatewayConfig } from "@octogee/core/operator-isolated-gateway";
 import { admitAdminDryRunMarker } from "@octogee/core/admin-dry-run";
@@ -427,6 +427,9 @@ async function enqueueRebuild(deps: AdminDurableRebuildDeps, req: Request, selec
     if (previewKey(current, compatibility) !== operationId) throw new RebuildRequestError(409, "The source or destination has changed");
     const active = await tx.journal.operations.listForUid(selected.uid, { kind: PLACEMENT_MIGRATION_KIND, statuses: ["pending", "running"] });
     if (active.some(operation => operation.id !== operationId)) throw new RebuildRequestError(409, "The owner already has an active migration");
+    if (await builderHasActiveEnvironmentRollout(tx, selected.uid)) {
+      throw new RebuildRequestError(409, "The owner already has an active environment release rollout");
+    }
     const acceptedAt = (deps.now ?? Date.now)();
     if (!active.some(operation => operation.id === operationId)) {
       await tx.journal.operations.create({

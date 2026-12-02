@@ -397,6 +397,24 @@ describe("isolated gateway explicit sourceSha targeting", () => {
     });
   });
 
+  it("refuses an automated rollout after Cloud accepted an owner release selection and preserves manual deploy", async () => {
+    const { authority } = mockAuthority();
+    const id = "alice-m-12345678";
+    const h = harness({
+      [`gateways/${id}`]: gatewayRoot(id, { gatewayClass: "isolated", imageProfile: "isolated", ownerUid: "uid-alice", builderSlug: "alice" }),
+      [`gateways/${id}/releases/1`]: releaseDoc(id, PAYLOAD_OLD),
+      "glmOperations/rebuild": { id: "rebuild", kind: "migrate-user", status: "pending", origin: "operator", inputUid: "uid-alice",
+        input: { uid: "uid-alice", source: "operator-durable-rebuild", durableRebuild: true }, createdBy: "operator", createdAt: 1,
+        startedAt: null, completedAt: null, steps: [] },
+    }, { releaseAuthority: authority });
+    const deploy = () => request(h.app).post(`/gateways/${id}/deploy`);
+    await deploy().send({ sourceSha: SOURCE_SHA_B, environmentBuilderOwnerUid: "uid-other" }).expect(409);
+    const result = await deploy().send({ sourceSha: SOURCE_SHA_B, environmentBuilderOwnerUid: "uid-alice" }).expect(409);
+    expect(result.body.error).toContain("release selection");
+    expect(h.records.get(`gateways/${id}/releases/2`)).toBeUndefined();
+    await deploy().send({ sourceSha: SOURCE_SHA_B }).expect(202);
+  });
+
   it("queues parked guest release prewarm, reports already-current, and rejects ineligible gateways", async () => {
     const { authority } = mockAuthority();
     const h = harness({

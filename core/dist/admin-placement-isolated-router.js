@@ -415,6 +415,11 @@ export function addAdminPlacementIsolatedRoutes(router, deps) {
                 res.status(400).json({ error: "uid is required" });
                 return;
             }
+            if (Object.hasOwn(body, "environmentRollout") && body.environmentRollout !== true) {
+                res.status(400).json({ error: "environmentRollout must be true when supplied" });
+                return;
+            }
+            const environmentRollout = body.environmentRollout === true;
             const resolved = await resolveImmutableGatewayRelease(deps, body.sourceSha);
             if ("error" in resolved) {
                 res.status(resolved.error.status).json(resolved.error.body);
@@ -433,6 +438,7 @@ export function addAdminPlacementIsolatedRoutes(router, deps) {
                     uid,
                     sourceSha: resolved.ok.sourceSha,
                     manifestDigest: resolved.ok.manifestDigest,
+                    ...(environmentRollout ? { environmentRollout: true } : {}),
                 },
                 classifyResult: (admission) => admission.status === "ineligible"
                     ? { outcome: "failed", error: admission.reason }
@@ -443,6 +449,7 @@ export function addAdminPlacementIsolatedRoutes(router, deps) {
                     sourceSha: resolved.ok.sourceSha,
                     payload: resolved.ok.payload,
                     createdBy: actor,
+                    ...(environmentRollout ? { environmentRollout: true } : {}),
                 }),
             });
             if (result.status === "queued") {

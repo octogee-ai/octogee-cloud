@@ -1,3 +1,4 @@
+import { EnvironmentBuilderRolloutConflictError } from "./environment-builder-rollout.js";
 import { SharedHeldReturnMaintenanceConflict } from "./shared-held-return-maintenance.js";
 export { archivedSchedulerSourceImage, archiveSchedulerCustodyMatches, enqueueParkedHomeArchive, isAuthorizedHomeArchiveOrigin, planArchiveAfterBackupRelease, planReturnedHomeArchive, readParkedHomeArchiveGrant, resolveParkedHomeArchiveGrant, retainedBootPreservesScheduler, simpleHomePreparation } from "./parked-home-archive.js";
 import { bindHeldNativeStoppedOriginal, HeldNativeReturnConflict, recordHeldNativeOriginalRestart, requestHeldNativeReturnRepair, reserveHeldNativeOfflineSource, reserveNativeReturnTargetDrain } from "./held-native-return-repair.js";
@@ -1581,9 +1582,7 @@ export function validateDesiredStatusPatch(desiredStatus) {
     return { ok: desiredStatus };
 }
 export function validateDeployBody(body) {
-    if (!isPlainRecord(body) ||
-        Object.keys(body).length !== 1 ||
-        !releaseSourceShaFromBody(body.sourceSha)) {
+    if (!isPlainRecord(body) || !releaseSourceShaFromBody(body.sourceSha) || !validEnvironmentBuilderRolloutBody(body)) {
         return {
             error: {
                 status: 400,
@@ -1591,7 +1590,14 @@ export function validateDeployBody(body) {
             },
         };
     }
-    return { ok: { sourceSha: body.sourceSha } };
+    const ownerUid = body.environmentBuilderOwnerUid;
+    return { ok: { sourceSha: body.sourceSha, ...(typeof ownerUid === "string" ? { environmentBuilderOwnerUid: ownerUid } : {}) } };
+}
+function validEnvironmentBuilderRolloutBody(body) {
+    const expected = body.environmentBuilderOwnerUid;
+    if (!Object.hasOwn(body, "environmentBuilderOwnerUid"))
+        return Object.keys(body).length === 1;
+    return Object.keys(body).length === 2 && typeof expected === "string" && /^[^/\s]{1,128}$/u.test(expected);
 }
 const ADD_GATEWAY_IMAGE_FIELDS = ["imageRepository", "imageTag"];
 function validateAddGatewayRequiredFields(body) {
@@ -2015,6 +2021,10 @@ async function centralManifestForSourceSha(authority, sourceSha) {
     return manifest;
 }
 function respondCentralReleaseError(res, error) {
+    if (error instanceof EnvironmentBuilderRolloutConflictError) {
+        res.status(409).json({ error: error.message });
+        return true;
+    }
     if (error instanceof CentralReleaseRequestError) {
         res.status(error.status).json(error.body);
         return true;
@@ -3991,7 +4001,8 @@ export function addAdminFleetRoutes(router, deps) {
                 res.status(503).json({ error: "immutable build manifests are unavailable" });
                 return;
             }
-            const { sourceSha } = validation.ok;
+            const { sourceSha, environmentBuilderOwnerUid } = validation.ok;
+            const origin = environmentBuilderOwnerUid ? "automatic" : "operator";
             const manifest = await centralManifestForSourceSha(deps.releaseAuthority, sourceSha);
             const payload = centralGatewayReleasePayload(manifest);
             const artifact = gatewayArtifactFromReleasePayload(payload);
@@ -4013,16 +4024,18 @@ export function addAdminFleetRoutes(router, deps) {
                         gatewayId: id,
                         sourceSha,
                         manifestDigest: manifest.manifestDigest,
+                        ...(environmentBuilderOwnerUid ? { environmentBuilderOwnerUid } : {}),
                     },
                     action: async () => appendGatewayRelease(store, {
                         gateway,
                         artifact,
                         payload,
                         createdBy: actor.uid ?? "unknown",
-                        origin: "operator",
+                        origin,
+                        environmentBuilderOwnerUid,
                         now: Date.now(),
                         sourceRelease: gateway.latestRelease,
-                        note: `operator deployment of ${sourceSha}`,
+                        note: `${origin} deployment of ${sourceSha}`,
                     }),
                 });
             }

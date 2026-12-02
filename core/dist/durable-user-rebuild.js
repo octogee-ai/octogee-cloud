@@ -1,3 +1,4 @@
+export { builderHasActiveEnvironmentRollout } from "./environment-builder-rollout.js";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
