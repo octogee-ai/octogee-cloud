@@ -1,0 +1,26 @@
+# Installs the exact root and Mattermost pair and builds the Linux full-plugin installer.
+# Submitted by gateway/openclaw-tarball/qualify.mjs installer.
+options:
+  diskSizeGb: 120
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_32
+timeout: 1800s
+substitutions:
+  _SOURCE_SHA: ''
+  _VERSION: ''
+steps:
+- id: verify-installed-pair
+  name: node:24.22.2-bookworm
+  entrypoint: bash
+  env: ['SOURCE_SHA=${_SOURCE_SHA}', 'VERSION=${_VERSION}']
+  args: ['gateway/openclaw-tarball/qualify/verify-installed-pair.sh']
+- id: linux-full-plugin-installer
+  name: gcr.io/cloud-builders/docker
+  env: ['DOCKER_BUILDKIT=1']
+  args:
+  - build
+  - --platform=linux/amd64
+  - --file=gateway/Dockerfile.base
+  - --target=openclaw-full-plugin-installer
+  - --tag=octogee-refresh-installer:${_SOURCE_SHA}
+  - .

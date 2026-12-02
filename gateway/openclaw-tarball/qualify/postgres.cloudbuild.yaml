@@ -1,0 +1,33 @@
+# Qualifies the agent-store routine catalog and the retained-state pin roll on PostgreSQL 16 with pgvector 0.8.7.
+# Submitted by gateway/openclaw-tarball/qualify.mjs postgres.
+options:
+  diskSizeGb: 80
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_8
+timeout: 1800s
+substitutions:
+  _SOURCE_SHA: ''
+  _PREVIOUS_OBJECT: ''
+  _PREVIOUS_SHA: ''
+  _ARTIFACTS: ''
+steps:
+- id: postgres-16-pgvector
+  name: gcr.io/cloud-builders/docker
+  entrypoint: bash
+  args: ['gateway/openclaw-tarball/qualify/start-postgres.sh', 'pg-qual']
+  waitFor: ['-']
+- id: fetch-oldest-pin
+  name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+  entrypoint: bash
+  args: ['-ec', 'gcloud storage cp "gs://octogee-openclaw-fork/${_PREVIOUS_OBJECT}" previous-openclaw.tgz']
+  waitFor: ['-']
+- id: qualify-routines-and-pin-roll
+  name: node:24.22.2-bookworm
+  entrypoint: bash
+  env: ['SOURCE_SHA=${_SOURCE_SHA}', 'PREVIOUS_SHA=${_PREVIOUS_SHA}', 'DSN=postgresql://gateway_user:gateway_pass@pg-qual:5432/octogee_qual']
+  args: ['gateway/openclaw-tarball/qualify/qualify-postgres.sh']
+  waitFor: ['postgres-16-pgvector', 'fetch-oldest-pin']
+artifacts:
+  objects:
+    location: '${_ARTIFACTS}'
+    paths: ['core/src/agent-store-routines.json']
