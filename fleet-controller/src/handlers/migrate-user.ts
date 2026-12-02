@@ -2157,7 +2157,7 @@ async function assertLiveHandoffOpenClawBuild(
 }
 
 async function assertPreparationOpenClawBuild(deps: MigrateUserDeps, op: Operation, targets: MigrationTargets): Promise<void> {
-  await assertLiveHandoffOpenClawBuild(deps, targets, op.schedulerHandoff?.forwardRecovery ? "refuse" : "wait");
+  await assertLiveHandoffOpenClawBuild(deps, targets, op.schedulerHandoff === undefined ? "wait" : "refuse");
 }
 
 async function prepareMigration(

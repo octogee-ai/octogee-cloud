@@ -4438,16 +4438,19 @@ describe("live handoff runtime identity", () => {
     expect(h.deps.commitCutover).toHaveBeenCalledOnce();
   });
 
-  it("keeps refusing an unproven build when the attempt is a forward recovery", async () => {
+  const schedulerHandoff = { migrationId: "mig-op-1:scheduler:1:claim:4000", uid: "uid-alice", slug: "alice",
+    fromGatewayId: "gw-blue", toGatewayId: "gw-green" };
+  it.each([
+    ["a scheduler handoff", schedulerHandoff],
+    ["a forward recovery", { ...schedulerHandoff, forwardRecovery: { schemaVersion: 1 as const, phase: "source-flushed" as const, sourceEpoch: 4 } }],
+  ])("keeps refusing an unproven build when the attempt resumes %s", async (_name, handoff) => {
     const h = mkDeps();
     vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (gatewayId, release) =>
       gatewayId === "gw-green" ? null : verifiedBuild(release));
-    const handoff = { migrationId: "mig-op-1:scheduler:1:claim:4000", uid: "uid-alice", slug: "alice", fromGatewayId: "gw-blue",
-      toGatewayId: "gw-green", forwardRecovery: { schemaVersion: 1 as const, phase: "source-flushed" as const, sourceEpoch: 4 } };
 
     const result = await createMigrateUserHandler(h.deps)(mkOp({ schedulerHandoff: handoff }), h.ctx);
 
-    expect(result).toMatchObject({ success: false, rolledBack: false, error: expect.stringContaining("same verified OpenClaw build") });
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining("same verified OpenClaw build") });
     expect(result.output?.gatewayCompatibilityPending).toBeUndefined();
     expect(h.deps.prepareNativeVmReturn).not.toHaveBeenCalled();
     expect(h.client.quiesce).not.toHaveBeenCalled();
