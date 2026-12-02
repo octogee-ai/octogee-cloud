@@ -4,9 +4,11 @@ import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CONSOLE, PROJECT, REGION, SOURCE_STAGING, archiveBuildInfo, imagesBundle, installerBundle, postgresBundle, stageBundle,
-  submitArgs, waitForBuilds,
+  submitArgs, waitForBuilds, writeNativeDdl,
 } from "../../gateway/openclaw-tarball/qualify.mjs";
-import { checkEmittedSource, checkPinnedSource, definitionsUnchanged } from "../../core/qualify-agent-store-routines.mjs";
+import {
+  SCHEMA_PLACEHOLDER, checkEmittedSource, checkPinnedSource, definitionsUnchanged, qualifyNativeDdl,
+} from "../../core/qualify-agent-store-routines.mjs";
 
 const sha = (fill: string) => fill.repeat(40);
 const scratch: string[] = [];
@@ -54,6 +56,18 @@ describe("qualification bundles", () => {
     const options = { root: "r", sourceSha: sha("a"), previousSha: sha("e"), nativeDdl: "d" };
     expect(() => postgresBundle({ ...options, previousObject: "openclaw-fork-ff0f8c62.tgz" })).toThrow("<object name>#<generation>");
     expect(() => postgresBundle({ ...options, previousObject: "openclaw-fork-ff0f8c62.tgz#1", previousSha: "short" })).toThrow("--previous-sha");
+  });
+
+  it("emits the native DDL only from a clean checkout at the qualified source", () => {
+    const directory = temp();
+    const checkout = (head: string, dirty = "") => vi.fn((command: string, args: string[]) => {
+      if (command === "git") return args.includes("rev-parse") ? `${head}\n` : dirty;
+      return JSON.stringify({ metadata: "", agents: [`CREATE SCHEMA ${SCHEMA_PLACEHOLDER}`] });
+    });
+    const file = writeNativeDdl("/openclaw", sha("a"), directory, checkout(sha("a")));
+    expect(JSON.parse(readFileSync(file, "utf8")).agents).toEqual([`CREATE SCHEMA ${SCHEMA_PLACEHOLDER}`]);
+    expect(() => writeNativeDdl("/openclaw", sha("a"), directory, checkout(sha("b")))).toThrow(`must be clean at --source-sha ${sha("a")}; it is ${sha("b")}`);
+    expect(() => writeNativeDdl("/openclaw", sha("a"), directory, checkout(sha("a"), " M src/file.ts"))).toThrow("with uncommitted changes");
   });
 
   it("builds the image bundle from the exact octogee-cloud commit with the pinned source", () => {
@@ -125,6 +139,17 @@ describe("routine catalog source checks", () => {
   it("accepts emitted DDL only from the pinned source", () => {
     expect(() => checkEmittedSource(pin, sha("a"))).not.toThrow();
     expect(() => checkEmittedSource(pin, sha("b"))).toThrow(`came from ${sha("b")}, but current.json pins ${sha("a")}`);
+  });
+
+  it("binds the emitted DDL to the live qualification schema before running it", async () => {
+    const queries: string[] = [];
+    const client = { query: vi.fn(async (sql: string) => { queries.push(sql); return { rows: [] }; }) };
+    const nativeDdl = { metadata: `CREATE TABLE ${SCHEMA_PLACEHOLDER}.meta ()`, agents: [`CREATE FUNCTION ${SCHEMA_PLACEHOLDER}.f() RETURNS void`] };
+    const result = await qualifyNativeDdl(nativeDdl, { client, escapeIdentifier: (name: string) => `"${name}"`, schema: "qual_live" });
+    expect(queries).toContain("CREATE TABLE qual_live.meta ()");
+    expect(queries).toContain("CREATE FUNCTION qual_live.f() RETURNS void");
+    expect(queries.some(sql => sql.includes(SCHEMA_PLACEHOLDER))).toBe(false);
+    expect(result).toEqual({ routines: {}, triggers: {}, expressions: {} });
   });
 
   it("reports unchanged definitions regardless of the recorded source", () => {

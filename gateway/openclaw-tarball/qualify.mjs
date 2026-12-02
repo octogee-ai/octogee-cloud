@@ -123,8 +123,10 @@ export function cleanHead(run) {
   return run("git", ["-C", ROOT, "rev-parse", "HEAD"]).trim();
 }
 
-export function writeNativeDdl(checkout, directory, run) {
-  requireSha(run("git", ["-C", checkout, "rev-parse", "HEAD"]).trim(), "The OpenClaw checkout HEAD");
+export function writeNativeDdl(checkout, sourceSha, directory, run) {
+  const head = run("git", ["-C", checkout, "rev-parse", "HEAD"]).trim();
+  const dirty = run("git", ["-C", checkout, "status", "--porcelain"]).trim();
+  if (head !== sourceSha || dirty) throw new Error(`The OpenClaw checkout must be clean at --source-sha ${sourceSha}; it is ${head}${dirty ? " with uncommitted changes" : ""}`);
   const ddl = run(process.execPath, [join(ROOT, "core/qualify-agent-store-routines.mjs"), "--emit-ddl", checkout]);
   const file = join(directory, "native-ddl.json");
   writeFileSync(file, ddl);
@@ -189,7 +191,7 @@ const COMMANDS = {
     if (commit !== opts["source-sha"]) throw new Error(`${root} was built from ${commit}, not --source-sha`);
     const scratch = mkdtempSync(join(tmpdir(), "openclaw-native-ddl-"));
     try {
-      const nativeDdl = writeNativeDdl(resolve(opts.checkout ?? ""), scratch, run);
+      const nativeDdl = writeNativeDdl(resolve(opts.checkout ?? ""), opts["source-sha"], scratch, run);
       return submit(postgresBundle({ root, sourceSha: opts["source-sha"], previousObject: opts["previous-object"], previousSha: opts["previous-sha"], nativeDdl }), opts);
     } finally {
       rmSync(scratch, { recursive: true, force: true });

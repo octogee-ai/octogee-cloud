@@ -75,7 +75,11 @@ echo "Native config validate passed for $CLASS"
 
 if [[ "$CLASS" == isolated ]]; then
   cp "$STATE_DIR/openclaw.json" /tmp/before-doctor.json
-  openclaw doctor --fix --non-interactive --skip-recovery-backups || true
+  DOCTOR_STATUS=0
+  openclaw doctor --fix --non-interactive --skip-recovery-backups > /tmp/doctor.log 2>&1 || DOCTOR_STATUS=$?
+  cat /tmp/doctor.log
+  echo "Doctor exited $DOCTOR_STATUS"
+  grep -q "Doctor complete." /tmp/doctor.log || { echo "Doctor did not run to completion" >&2; exit 1; }
   node - /tmp/before-doctor.json "$STATE_DIR/openclaw.json" <<'NODE'
 const fs = require("node:fs");
 const [beforeFile, afterFile] = process.argv.slice(2);

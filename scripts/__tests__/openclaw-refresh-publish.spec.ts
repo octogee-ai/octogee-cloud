@@ -21,7 +21,7 @@ afterEach(() => {
 
 interface Stored { bytes: string; generation: string }
 
-function fakeCloud(initial: Record<string, Stored> = {}, releaseTarget?: string) {
+function fakeCloud(initial: Record<string, Stored> = {}, releaseTarget?: string, isPrerelease = true) {
   const bucket: Record<string, Stored> = { ...initial };
   const calls: string[][] = [];
   let created: string[] | undefined;
@@ -43,7 +43,7 @@ function fakeCloud(initial: Record<string, Stored> = {}, releaseTarget?: string)
       }
       return "";
     }
-    if (command === "gh" && args[1] === "view") return releaseTarget ? JSON.stringify({ targetCommitish: releaseTarget, isPrerelease: true }) : "";
+    if (command === "gh" && args[1] === "view") return releaseTarget ? JSON.stringify({ targetCommitish: releaseTarget, isPrerelease }) : "";
     if (command === "gh" && args[1] === "create") { created = args; return ""; }
     return "";
   });
@@ -80,13 +80,18 @@ describe("write-once package publication", () => {
     expect(() => publishObject({ kind: "root", file }, collision.run, directory)).toThrow("never overwrite it");
   });
 
-  it("refuses archives or a build directory that do not come from the clean overlay HEAD", () => {
+  it("refuses a dirty checkout, a root archive from another commit, or a Mattermost archive of another version", () => {
     const checkout = temp();
     mkdirSync(join(checkout, "dist"));
     writeFileSync(join(checkout, "dist/build-info.json"), JSON.stringify({ commit: sha("a") }));
-    const run = vi.fn((command: string, args: string[]) => (command === "git" ? "" : JSON.stringify({ commit: args[1].includes("mm") ? sha("b") : sha("a") })));
-    expect(() => checkBuiltSource({ checkout, root: "root.tgz", mattermost: "mm.tgz", sourceSha: sha("a") }, run)).toThrow(`mm.tgz was built from ${sha("b")}`);
-    expect(() => checkBuiltSource({ checkout, root: "root.tgz", mattermost: "mm.tgz", sourceSha: sha("b") }, run)).toThrow("dist/build-info.json was built from");
+    const archives = (mattermostVersion: string) => vi.fn((command: string, args: string[]) => {
+      if (command === "git") return "";
+      if (args.at(-1) === "package/dist/build-info.json") return JSON.stringify({ commit: sha("a") });
+      return JSON.stringify({ version: args[1].includes("mm") ? mattermostVersion : "2026.12.1" });
+    });
+    expect(() => checkBuiltSource({ checkout, root: "root.tgz", mattermost: "mm.tgz", sourceSha: sha("a") }, archives("2026.12.1"))).not.toThrow();
+    expect(() => checkBuiltSource({ checkout, root: "root.tgz", mattermost: "mm.tgz", sourceSha: sha("a") }, archives("2026.11.9"))).toThrow("mm.tgz is version 2026.11.9, not the root package version 2026.12.1");
+    expect(() => checkBuiltSource({ checkout, root: "root.tgz", mattermost: "mm.tgz", sourceSha: sha("b") }, archives("2026.12.1"))).toThrow("dist/build-info.json was built from");
     expect(() => checkBuiltSource({ checkout, root: "root.tgz", mattermost: "mm.tgz", sourceSha: sha("a") }, () => " M src/file.ts")).toThrow("must be clean");
   });
 
@@ -100,7 +105,7 @@ describe("write-once package publication", () => {
     const cloud = fakeCloud();
     const run = vi.fn((command: string, args: string[]) => {
       if (command === "git") return args.includes("rev-parse") ? `${sha("a")}\n` : "";
-      if (command === "tar") return JSON.stringify({ commit: sha("a") });
+      if (command === "tar") return args.at(-1) === "package/package.json" ? JSON.stringify({ version: "2026.12.1" }) : JSON.stringify({ commit: sha("a") });
       return cloud.run(command, args);
     });
     const download = vi.fn(async (url: string) => Buffer.from(url.endsWith(objectName("root", digest("root bytes"))) ? "root bytes" : "mattermost bytes"));
@@ -123,18 +128,18 @@ describe("write-once package publication", () => {
     expect(result.evidence).toContain(`| \`${expectedPin.openclawObject}\` | \`170\` | \`${digest("root bytes")}\` |`);
   });
 
-  it("keeps an existing release only when it targets the published commit, and refuses a tampered mirror", async () => {
+  it("keeps an existing release only when it is a prerelease targeting the published commit, and refuses a tampered mirror", async () => {
     const checkout = temp();
     mkdirSync(join(checkout, "dist"));
     writeFileSync(join(checkout, "dist/build-info.json"), JSON.stringify({ commit: sha("a") }));
     const root = join(checkout, "root.tgz"), mattermost = join(checkout, "mm.tgz");
     writeFileSync(root, "root bytes");
     writeFileSync(mattermost, "mattermost bytes");
-    const make = (target: string) => {
-      const cloud = fakeCloud({}, target);
+    const make = (target: string, isPrerelease = true) => {
+      const cloud = fakeCloud({}, target, isPrerelease);
       const run = vi.fn((command: string, args: string[]) => {
         if (command === "git") return args.includes("rev-parse") ? sha("a") : "";
-        if (command === "tar") return JSON.stringify({ commit: sha("a") });
+        if (command === "tar") return args.at(-1) === "package/package.json" ? JSON.stringify({ version: "2026.12.1" }) : JSON.stringify({ commit: sha("a") });
         return cloud.run(command, args);
       });
       return { cloud, run };
@@ -142,6 +147,9 @@ describe("write-once package publication", () => {
     const wrongTarget = make(sha("b"));
     await expect(publishBuild({ checkout, root, mattermost, "release-tag": "t" }, { run: wrongTarget.run, download: async () => Buffer.from(""), writePin: vi.fn() }))
       .rejects.toThrow(`Release t targets ${sha("b")}, not ${sha("a")}`);
+    const fullRelease = make(sha("a"), false);
+    await expect(publishBuild({ checkout, root, mattermost, "release-tag": "t" }, { run: fullRelease.run, download: async () => Buffer.from(""), writePin: vi.fn() }))
+      .rejects.toThrow("Release t is not a prerelease");
     const tampered = make(sha("a"));
     const writePin = vi.fn();
     await expect(publishBuild({ checkout, root, mattermost, "release-tag": "t" }, { run: tampered.run, download: async () => Buffer.from("tampered"), writePin }))

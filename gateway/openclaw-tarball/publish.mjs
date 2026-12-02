@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Publish a packed OpenClaw build write-once and pin it: publish.mjs --root=<tgz> --mattermost=<tgz> --checkout=<dir> --release-tag=<tag> [--dry-run]
+// Publish a packed OpenClaw build write-once and pin it: publish.mjs --root=<tgz> --mattermost=<tgz> --checkout=<dir> --release-tag=<tag>
 import { execFileSync } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -25,10 +25,11 @@ export function checkBuiltSource({ checkout, root, mattermost, sourceSha }, run)
   if (run("git", ["-C", checkout, "status", "--porcelain"]).trim()) throw new Error("The OpenClaw checkout must be clean");
   const built = JSON.parse(readFileSync(join(checkout, "dist/build-info.json"), "utf8")).commit;
   if (built !== sourceSha) throw new Error(`dist/build-info.json was built from ${built}, not HEAD ${sourceSha}`);
-  for (const archive of [root, mattermost]) {
-    const info = JSON.parse(run("tar", ["-xOf", archive, "package/dist/build-info.json"]));
-    if (info.commit !== sourceSha) throw new Error(`${basename(archive)} was built from ${info.commit}, not HEAD ${sourceSha}`);
-  }
+  const info = JSON.parse(run("tar", ["-xOf", root, "package/dist/build-info.json"]));
+  if (info.commit !== sourceSha) throw new Error(`${basename(root)} was built from ${info.commit}, not HEAD ${sourceSha}`);
+  const packageVersion = archive => JSON.parse(run("tar", ["-xOf", archive, "package/package.json"])).version;
+  const rootVersion = packageVersion(root), mattermostVersion = packageVersion(mattermost);
+  if (!rootVersion || mattermostVersion !== rootVersion) throw new Error(`${basename(mattermost)} is version ${mattermostVersion}, not the root package version ${rootVersion}`);
 }
 
 function describe(name, run) {
@@ -68,6 +69,7 @@ export function mirrorRelease({ repository, tag, sourceSha, objects, date }, run
   if (view) {
     const release = JSON.parse(view);
     if (release.targetCommitish !== sourceSha) throw new Error(`Release ${tag} targets ${release.targetCommitish}, not ${sourceSha}`);
+    if (release.isPrerelease !== true) throw new Error(`Release ${tag} is not a prerelease`);
   } else {
     const assets = objects.map(object => {
       const staged = join(scratch, object.name);

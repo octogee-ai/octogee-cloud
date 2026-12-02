@@ -11,9 +11,11 @@ const catalogFile = new URL("./src/agent-store-routines.json", import.meta.url);
 const USAGE = [
   "Usage:",
   "  OCTOGEE_TEST_POSTGRES_DSN=<disposable database> node core/qualify-agent-store-routines.mjs <clean OpenClaw checkout at the pinned sourceSha>",
-  "  node core/qualify-agent-store-routines.mjs --emit-ddl <OpenClaw checkout>            (prints the native DDL as JSON)",
+  "  node core/qualify-agent-store-routines.mjs --emit-ddl <clean OpenClaw checkout at the pinned sourceSha>   (prints the native DDL as JSON)",
   "  OCTOGEE_TEST_POSTGRES_DSN=<disposable database> node core/qualify-agent-store-routines.mjs --ddl=<native-ddl.json> --source-sha=<sha> [--write]",
 ].join("\n");
+
+export const SCHEMA_PLACEHOLDER = "__SCHEMA__";
 
 export function checkPinnedSource(pin, { head, dirty }) {
   if (head !== pin.sourceSha || dirty) throw new Error("OpenClaw must be clean at the exact pinned source SHA");
@@ -23,7 +25,7 @@ export function checkEmittedSource(pin, sourceSha) {
   if (sourceSha !== pin.sourceSha) throw new Error(`The native DDL came from ${sourceSha}, but current.json pins ${pin.sourceSha}`);
 }
 
-export function extractNativeDdl(checkout, schema) {
+export function extractNativeDdl(checkout) {
   return JSON.parse(execFileSync(process.execPath, ["--import", "./scripts/tsx.mjs", "--input-type=module", "-e", `
   import { postgresSchemaMetadataSql, postgresSchemaSql } from "./src/infra/database-engine/postgres-schema.ts";
   import { agentEngineSchema } from "./src/state/openclaw-agent-db-engine.ts";
@@ -37,7 +39,7 @@ export function extractNativeDdl(checkout, schema) {
     [step.fromSchema, step.schema].map(definition => ({ id: "agent", version: step.version, sqlite: "",
       search: agentEngineSchema.search, ...definition })))];
   process.stdout.write(JSON.stringify({ metadata: postgresSchemaMetadataSql,
-    agents: [...new Set(schemas.map(definition => postgresSchemaSql({ ...definition, searchExtensions }, ${JSON.stringify(schema)})))] }));
+    agents: [...new Set(schemas.map(definition => postgresSchemaSql({ ...definition, searchExtensions }, ${JSON.stringify(SCHEMA_PLACEHOLDER)})))] }));
 `], { cwd: checkout, encoding: "utf8", maxBuffer: 4 * 1024 * 1024 }));
 }
 
@@ -52,13 +54,14 @@ const sorted = table => Object.fromEntries(Object.entries(table).sort(([a], [b])
 
 export async function qualifyNativeDdl(nativeDdl, { client, escapeIdentifier, schema }) {
   const routines = {}, triggers = {}, expressions = {};
+  const bind = sql => sql.replaceAll(SCHEMA_PLACEHOLDER, schema);
   try {
     for (const agent of nativeDdl.agents) {
       await client.query("BEGIN");
       await client.query(`CREATE SCHEMA ${escapeIdentifier(schema)}`);
       await client.query(`SET LOCAL search_path = ${escapeIdentifier(schema)}`);
-      await client.query(nativeDdl.metadata);
-      await client.query(agent);
+      await client.query(bind(nativeDdl.metadata));
+      await client.query(bind(agent));
       await client.query("SET LOCAL search_path = pg_catalog");
       const { rows } = await client.query(agentStoreRoutinesQuery, [schema]);
       collect(routines, rows.map(row => [row.proname, agentStoreRoutineFingerprint(row, schema)]));
@@ -90,24 +93,27 @@ async function main(argv) {
   const { flags, positional } = options(argv);
   const [checkout] = positional;
   const schema = `octogee_qualify_${randomUUID().replaceAll("-", "")}`;
-  if (flags["emit-ddl"]) {
+  const pin = JSON.parse(readFileSync(pinFile, "utf8"));
+  const checkCheckout = () => {
     if (!checkout) throw new Error(USAGE);
-    process.stdout.write(JSON.stringify(extractNativeDdl(checkout, schema)));
+    const git = (args) => execFileSync("/usr/bin/git", ["-C", checkout, ...args], { encoding: "utf8" }).trim();
+    checkPinnedSource(pin, { head: git(["rev-parse", "HEAD"]), dirty: git(["status", "--porcelain"]) });
+  };
+  if (flags["emit-ddl"]) {
+    checkCheckout();
+    process.stdout.write(JSON.stringify(extractNativeDdl(checkout)));
     return;
   }
   const dsn = process.env.OCTOGEE_TEST_POSTGRES_DSN;
   if (!dsn) throw new Error(USAGE);
-  const pin = JSON.parse(readFileSync(pinFile, "utf8"));
   let nativeDdl;
   if (typeof flags.ddl === "string") {
     if (typeof flags["source-sha"] !== "string") throw new Error(USAGE);
     checkEmittedSource(pin, flags["source-sha"]);
     nativeDdl = JSON.parse(readFileSync(flags.ddl, "utf8"));
   } else {
-    if (!checkout) throw new Error(USAGE);
-    const git = (args) => execFileSync("/usr/bin/git", ["-C", checkout, ...args], { encoding: "utf8" }).trim();
-    checkPinnedSource(pin, { head: git(["rev-parse", "HEAD"]), dirty: git(["status", "--porcelain"]) });
-    nativeDdl = extractNativeDdl(checkout, schema);
+    checkCheckout();
+    nativeDdl = extractNativeDdl(checkout);
   }
   const { default: pg } = await import(require.resolve("pg"));
   const client = new pg.Client({ connectionString: dsn });

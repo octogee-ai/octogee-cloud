@@ -43,5 +43,6 @@ NODE
 
 echo "=== Checking the nested installed npm distribution ==="
 NESTED="$PREFIX/lib/node_modules/openclaw/node_modules/npm"
-if [ -d "$NESTED" ]; then node "$TARBALL/npm-distribution.test.mjs" "$NESTED"; fi
+test -d "$NESTED" || { echo "The installed root package has no nested npm distribution at $NESTED" >&2; exit 1; }
+node "$TARBALL/npm-distribution.test.mjs" "$NESTED"
 rm -rf "$PREFIX"

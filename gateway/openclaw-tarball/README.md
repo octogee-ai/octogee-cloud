@@ -189,13 +189,16 @@ node gateway/openclaw-tarball/publish.mjs --root="$ROOT_TGZ" --mattermost="$MATT
   --checkout=/path/to/openclaw --release-tag="gateway-$(git -C /path/to/openclaw rev-parse --short=12 HEAD)-$(date -u +%Y%m%d)"
 ```
 
-`publish.mjs` refuses a dirty checkout or an archive whose `build-info.json`
-commit is not the checkout's `HEAD`. It names each object after the first eight
+`publish.mjs` refuses a dirty checkout, a root archive whose `build-info.json`
+commit is not the checkout's `HEAD`, and a Mattermost archive whose package
+version differs from the root's (the Mattermost package carries no
+`build-info.json`). It names each object after the first eight
 characters of its full SHA-256, creates a missing object with
 `--if-generation-match=0`, reuses an existing object only after reading back
 its complete hash at its exact generation, and refuses a name collision instead
 of overwriting. It then creates the GitHub prerelease mirror at the exact
-overlay commit, or keeps an existing release only when it targets that commit,
+overlay commit, or keeps an existing release only when it is a prerelease
+targeting that commit,
 downloads every mirror asset through the same URLs `fetch-release.mjs` uses and
 checks the hashes, writes `current.json`, and prints the object, generation and
 hash table for the PR and this README. Never use retired `*-main.tgz` names.
@@ -218,14 +221,16 @@ node gateway/openclaw-tarball/qualify.mjs wait <installer build id> <postgres bu
 ```
 
 - **installer** installs the exact root and Mattermost pair in one npm prefix
-  and checks that core, Codex, Parallel and Mattermost report the same
-  `build-info.json` commit and version, runs the 25 npm distribution controls
-  on the staged and the nested installed npm, then builds the real Linux
+  and checks that core reports the source commit and that core, Codex,
+  Parallel and Mattermost report one package version, runs the 25 npm
+  distribution controls on the staged and on the nested installed npm (a
+  missing nested npm fails the build), then builds the real Linux
   `openclaw-full-plugin-installer` target of `gateway/Dockerfile.base`.
 - **postgres** starts PostgreSQL 16 with pgvector 0.8.7 and the restricted
   `gateway_user` role, qualifies `core/src/agent-store-routines.json` from the
   native DDL that `core/qualify-agent-store-routines.mjs --emit-ddl` extracts
-  from the clean checkout, and then runs the state pin roll. The oldest retained
+  from the checkout, which must be clean at `--source-sha`, and then runs the
+  state pin roll. The oldest retained
   pin is the root object of the oldest pin that created any state store still
   retained in the fleet (for the November 28 roll to `5850b4f4`, that was
   `e9c9cd30`, `openclaw-fork-ff0f8c62.tgz#1794261747834210`). The build uploads
