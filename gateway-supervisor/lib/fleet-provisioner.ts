@@ -92,7 +92,7 @@ import {
   observeDashboardControl,
   probeOpenClawHealth,
 } from "./system-config-runtime-health.js";
-import { prepareIsolatedPrelaunchConfig } from "./system-config.js";
+import { hasDurableConfigProjection, prepareIsolatedPrelaunchConfig } from "./system-config.js";
 import type { FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import {
   resetRecoveredUserRuntime,
@@ -2786,6 +2786,25 @@ export async function startFleetController(
     prepareSurgeTarget: surgeGate.prepareSurgeTarget,
     reserveSurgeTarget: surgeGate.reserveSurgeTarget,
     surgeTargetOpenClawHeld: surgeGate.surgeTargetOpenClawHeld,
+    freshTargetResume: async ({ migrationId, slug, phase }: { migrationId: string; slug: string; phase: "ensure-process" | "publish" }) => {
+      if (configuredUserSlug(wrappedAdapter) !== slug || !hasDurableConfigProjection(openclawDir, slug) ||
+          await surgeReadiness.released()) return;
+      const targetPodUid = requireOwnPodUid("publish fresh target readiness");
+      const state = await userProcessGate?.status();
+      if (!state || !userProcessGate || state.podUid !== targetPodUid || state.role !== "normal" ||
+          state.terminalTarget?.migrationId !== migrationId ||
+          state.terminalTarget.slug !== slug || state.terminalTarget.targetPodUid !== targetPodUid) {
+        throw new Error("Fresh Builder readiness requires the exact restored target process");
+      }
+      if (phase === "ensure-process") {
+        if (!await configuredUserAssigned(slug)) throw new Error("Fresh Builder resume requires its serving assignment");
+        if (state.mode === "held" && state.phase === "held") await userProcessGate.permitNormal();
+        await waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
+        return;
+      }
+      if (state.mode !== "permitted" || state.phase !== "running") throw new Error("Fresh Builder process is not ready");
+      await surgeReadiness.release({ targetPodUid });
+    },
     permitFreshRestoreTarget: async (request: { migrationId: string; slug: string; targetPodUid: string }) => {
       if (!userProcessGate || configuredUserSlug(wrappedAdapter) !== request.slug ||
           requireOwnPodUid("permit a fresh restore") !== request.targetPodUid) {

@@ -58,21 +58,24 @@ export async function runGatewayBoot(deps: BootDeps = createDefaultBootDeps()): 
     deps.log(`boot: gateway-image=${deps.env.BUILD_SHA || "unknown"}`);
 
     const { gatewayId } = ensureWorkspaceStructure(deps, openclawDir);
+    let durableRebuildHeld = false;
     const builderSlug = await resolveUserIdentity(deps, {
       gatewayClass,
       gatewayId,
+      onDurableRebuildHeld: () => { durableRebuildHeld = true; },
       signal: supervisor.shutdownSignal,
     });
     await cleanUserProjectPlaceholders(deps, gatewayClass, supervisor.shutdownSignal);
     writeGiteaSshConfig(deps, { gatewayClass, openclawDir, builderSlug });
 
     const { openclawConfigPath } = configureRuntimeEnv(deps, gatewayClass, openclawDir);
-    await claimEphemeralWriterAndRecoverLocks(deps, gatewayClass, supervisor.shutdownSignal);
+    if (!durableRebuildHeld) await claimEphemeralWriterAndRecoverLocks(deps, gatewayClass, supervisor.shutdownSignal);
     await restoreOrSeedRuntimeState(deps, {
       gatewayClass,
       gatewayId,
       builderSlug,
       openclawConfigPath,
+      durableRebuildHeld,
       signal: supervisor.shutdownSignal,
     });
 
@@ -92,7 +95,7 @@ export async function runGatewayBoot(deps: BootDeps = createDefaultBootDeps()): 
       signal: supervisor.shutdownSignal,
     });
     projectImagePlugins(deps, openclawDir);
-    await runPreBootConfigPatches(deps, {
+    if (!durableRebuildHeld) await runPreBootConfigPatches(deps, {
       gatewayClass,
       openclawConfigPath,
       signal: supervisor.shutdownSignal,

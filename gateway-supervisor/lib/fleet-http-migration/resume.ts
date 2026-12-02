@@ -127,8 +127,14 @@ export function createResumeHandler(deps: MigrationHandlerDeps): RequestHandler 
     if (!body) return;
     try {
       await ensureMigrationGiteaKey(deps, body.slug, "source-resume");
+      if (body.role === "target") {
+        await deps.freshTargetResume?.({ migrationId: body.migrationId, slug: body.slug, phase: "ensure-process" });
+      }
       await deps.adapter.resumeUser(body.slug, { migrationId: body.migrationId, ...(body.role ? { role: body.role } : {}) });
-      if (body.role === "target") await reportResumedTargetProvisioned(deps.adapter, body.slug, log);
+      if (body.role === "target") {
+        await deps.freshTargetResume?.({ migrationId: body.migrationId, slug: body.slug, phase: "publish" });
+        await reportResumedTargetProvisioned(deps.adapter, body.slug, log);
+      }
       await (deps.voiceMigration ?? updateVoiceMigration)({ slug: body.slug, operationId: body.migrationId, phase: "resume" });
       res.status(200).json({ migrationId: body.migrationId, slug: body.slug, resumed: true });
     } catch (error) {

@@ -1,3 +1,4 @@
+import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import { isolatedBootMode } from "@octogee/core/isolated-prelaunch";
 import { assignedPodInitialBootAllowed, type AssignedPodInitialBootAuthority } from "../../lib/assigned-isolated-initial-boot.js";
 import type { PlatformStateRepositories, PlatformStateStore } from "@octogee/core/platform-state";
@@ -57,7 +58,16 @@ export function installUserIdentityRoute(
       if (nativeBoot && !computerCaller(bound) && !(await podHostedIsolatedCaller(transaction, bound))) return BOOT_MODE_REFUSED;
       const gateway = await transaction.gateways.roots.get(bound.gatewayId);
       const identity = userIdentityForRoot(gateway, bound.gatewayId);
-      if (!nativeBoot || !gateway || !identity || identity.state !== "claimed") return identity;
+      if (!gateway || !identity || identity.state !== "claimed") return identity;
+      const runtime = await transaction.fleetRegistry.get(bound.gatewayId);
+      const candidate = readDurableRebuildCandidateHome(runtime);
+      if (candidate?.phase === "preparing") {
+        if (req.body?.durableRebuildHeld !== true || !computerCaller(bound) || !candidate.home || candidate.instanceId !== bound.podUid ||
+            runtime?.runtime !== "gce-vm" || runtime.vm?.instanceId !== bound.podUid || candidate.uid !== identity.ownerUid ||
+            gateway.desiredStatus !== "running" || gateway.runtimeRestartFence || gateway.desiredRelease !== candidate.targetRelease.release) return BOOT_MODE_REFUSED;
+        return { ...identity, bootMode: "durable-rebuild-held" as const };
+      }
+      if (!nativeBoot) return identity;
       if (assignedPodInitialBoot && await assignedPodInitialBootAllowed(transaction, gateway, bound, now(), assignedPodInitialBoot)) {
         return { ...identity, bootMode: "prelaunch" as const };
       }

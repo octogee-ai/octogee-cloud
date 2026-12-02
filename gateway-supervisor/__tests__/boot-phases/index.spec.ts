@@ -58,6 +58,36 @@ describe("boot-phases/index (runGatewayBoot orchestration)", () => {
     ]);
   });
 
+  it("starts the fresh held VM preflight provisioner without restoring owner state", async () => {
+    const primarySupervisor = createFakeChild(600);
+    const { deps, runMock, spawnBgMock, signalsControl } = createMockBootDeps({
+      env: {
+        GATEWAY_CLASS: "builder", GATEWAY_ID: "candidate", GATEWAY_RUNTIME_KIND: "gce-vm",
+        OPENCLAW_GATEWAY_TOKEN: "candidate-token", GATEWAY_EPHEMERAL_HOME: "true",
+      },
+      fs: { isDirectory: vi.fn(() => true) },
+    });
+    runMock.mockImplementation(async (_cmd, args) => ({
+      status: 0, stdout: args[0] === BOOT_ENTRYPOINTS.userIdentity ? "alice\ndurable-rebuild-held\n" : "",
+    }));
+    spawnBgMock.mockImplementation((_cmd, args) =>
+      args[1] === "surge-openclaw-supervisor" ? primarySupervisor.handle : createFakeChild().handle);
+
+    const boot = runGatewayBoot(deps);
+    await vi.waitFor(() => {
+      expect(spawnBgMock.mock.calls.some(([, args]) => args.includes("fleet-controller"))).toBe(true);
+    });
+    signalsControl.emit("SIGTERM");
+    primarySupervisor.exit(0);
+    expect(await boot).toBe(0);
+    const scripts = runMock.mock.calls.map(([, args]) => args);
+    expect(scripts).toContainEqual([BOOT_ENTRYPOINTS.preBootConfig, "--durable-rebuild-template", deps.paths.openclawTemplate]);
+    for (const script of [BOOT_ENTRYPOINTS.claimEphemeralWriter, BOOT_ENTRYPOINTS.systemConfigRestore, BOOT_ENTRYPOINTS.configuredUserBootstrap,
+      BOOT_ENTRYPOINTS.isolatedRuntimeStateRestore, BOOT_ENTRYPOINTS.agentAnchorRestore]) {
+      expect(scripts.some(args => args.includes(script))).toBe(false);
+    }
+  });
+
   it("runs all isolated boot phases in exact order and shuts down cleanly on SIGTERM", async () => {
     const primarySupervisor = createFakeChild(600);
     const { deps, runMock, spawnBgMock, signalsControl } = createMockBootDeps({
