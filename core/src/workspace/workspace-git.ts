@@ -1392,7 +1392,7 @@ function porcelainXyToChange(xy: string): WorkspaceGitStatusEntry["change"] {
 
 export function parseLog(stdout: string): WorkspaceGitLogEntry[] {
   if (!stdout) return [];
-  const records = stdout.split(RECORD_SEPARATOR).filter((r) => r.trim().length > 0);
+  const records = stdout.split(RECORD_SEPARATOR).map((r) => r.trimStart()).filter(Boolean);
   const out: WorkspaceGitLogEntry[] = [];
   for (const rec of records) {
     const parts = rec.split(UNIT_SEPARATOR);
