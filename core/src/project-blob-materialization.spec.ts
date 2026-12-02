@@ -3,7 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
-import { createBrokeredProjectBlobHydrator, type ProjectBlobHydrationClient } from "./project-blob-materialization.js";
+import { createBrokeredProjectBlobHydrator, verifyPinnedWorkspaceBlobs, type ProjectBlobHydrationClient } from "./project-blob-materialization.js";
 import { readProjectRestoreReady, withMaterializedProjectAssets } from "./project-asset-state.js";
 
 const roots: string[] = [];
@@ -50,4 +50,29 @@ it.skipIf(process.platform !== "linux").each(["equal", "different", "identity", 
   expect(await fs.readFile(file)).toEqual(scenario === "changed-local" ? Buffer.from("new local bytes") : original);
   expect(client.workspaceManifestReadUrl).not.toHaveBeenCalled();
   if (scenario === "quota") expect(client.blobMaterializationReadUrl).not.toHaveBeenCalled();
+});
+
+it.each(["exact", "generation", "sha256", "foreign"] as const)("checks committed workspace references using the brokered generation and content digest: %s", async scenario => {
+  const original = Buffer.from("known content");
+  const content = scenario === "sha256" ? Buffer.from("bad contents!") : original;
+  const sha256 = createHash("sha256").update(original).digest("hex");
+  // eslint-disable-next-line sonarjs/hashing -- fixture matches the object checksum
+  const md5Hash = createHash("md5").update(content).digest("base64");
+  const gcsPath = `customers/${scenario === "foreign" ? "bob" : "alice"}/.objects/${sha256}`;
+  const manifestContents = JSON.stringify({ "firmware.bin": {
+    type: "blob", gcsPath, sha256, size: original.length, mimeType: "application/octet-stream", uploadedAt: "2026-12-02",
+  } });
+  const blobMaterializationReadUrl = vi.fn<ProjectBlobHydrationClient["blobMaterializationReadUrl"]>(async () => ({
+    generation: "17", size: original.length, md5Hash,
+    download: { method: "GET", url: "https://signed.test/object", gcsPath, expiresAt: "later" },
+  }));
+  vi.stubGlobal("fetch", vi.fn(async () => new Response(content, { headers: { "x-goog-generation": scenario === "generation" ? "18" : "17" } })));
+  const result = verifyPinnedWorkspaceBlobs({ blobMaterializationReadUrl }, { slug: "alice", manifestContents });
+  if (scenario === "exact") await expect(result).resolves.toBeUndefined();
+  else {
+    const error = scenario === "foreign" ? "invalid entry" : scenario === "generation" ? "generation changed" : "content hash mismatch";
+    await expect(result).rejects.toThrow(error);
+  }
+  if (scenario === "foreign") expect(blobMaterializationReadUrl).not.toHaveBeenCalled();
+  else expect(blobMaterializationReadUrl).toHaveBeenCalledWith({ slug: "alice", path: "firmware.bin", sha256, size: original.length, workspace: true });
 });

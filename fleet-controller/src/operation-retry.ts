@@ -333,6 +333,7 @@ function hasLevelTriggeredFence(input: OperationCompletionInput): boolean {
     recordOutput(result.output?.deletionCleanupRetry) ||
     isHomeBackupReleasePending(input) ||
     op.kind === MIGRATE_USER_KIND && result.output?.gatewayCompatibilityPending === true ||
+    op.kind === MIGRATE_USER_KIND && op.input?.durableRebuild === true && result.output?.durableRebuildFencePending === true ||
     op.kind === "suspend-user" ||
     op.kind === "erase-user";
 }

@@ -177,7 +177,14 @@ export interface FleetBrokerAgentAnchorMigration {
     sourceGatewayId: string;
     sourceEpoch: number;
 }
+export interface FleetBrokerFreshRuntimeStoreRestore {
+    migrationId: string;
+    assignmentEpoch: number;
+    attemptId: string;
+}
 export interface FleetBrokerAgentAnchors {
+    freshRuntimeStoreState?: "new" | "staging" | "bound";
+    sourceAnchorFingerprints?: string[];
     sharedToShared?: true;
     builderToShared?: true;
     migration?: FleetBrokerAgentAnchorMigration;
@@ -241,6 +248,8 @@ export interface FleetBrokerPreStopFlushEvent {
     result?: FleetBrokerPreStopFlushResult;
 }
 export interface FleetBrokerUserRestoreAuthority {
+    freshRuntimeStores?: true;
+    expectedSystemConfigCommit?: string;
     uid: string;
     slug: string;
     gatewayId: string;

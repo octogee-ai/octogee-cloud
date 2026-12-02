@@ -480,6 +480,25 @@ export function validateAgentImportConfigArtifacts(value) {
         doctorCandidate: expectedCandidate,
     };
 }
+export const PORTABLE_AGENT_RUNTIME_FIELDS = [
+    "bootstrapMaxChars", "bootstrapTotalMaxChars", "thinkingDefault", "verboseDefault", "timeoutSeconds",
+];
+const PORTABLE_AGENT_PREFERENCE_FIELDS = ["name", "persona", ...PORTABLE_AGENT_RUNTIME_FIELDS];
+export function portableAgentPreferenceConfig(config, agentIds) {
+    const agents = record(config.agents) ?? {};
+    const stored = record(agents.entries) ?? {};
+    const list = Array.isArray(agents.list) ? agents.list.flatMap(value => { const entry = record(value); return entry ? [entry] : []; }) : [];
+    const entries = Object.fromEntries(agentIds.flatMap(id => {
+        const agent = record(stored[id] ?? list.find(entry => entry.id === id)) ?? {};
+        const values = Object.fromEntries(PORTABLE_AGENT_PREFERENCE_FIELDS.flatMap(key => typeof agent[key] === "string" || typeof agent[key] === "number" ? [[key, agent[key]]] : []));
+        const identity = record(agent.identity) ?? {};
+        const safeIdentity = Object.fromEntries(["name", "emoji"].flatMap(key => typeof identity[key] === "string" ? [[key, identity[key]]] : []));
+        if (Object.keys(safeIdentity).length)
+            values.identity = safeIdentity;
+        return Object.keys(values).length ? [[id, values]] : [];
+    }));
+    return { agents: { entries } };
+}
 function runtimeEntries(portable) {
     const entries = [
         ["bootstrapMaxChars", portable.bootstrapMaxChars],

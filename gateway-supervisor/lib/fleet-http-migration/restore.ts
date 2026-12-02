@@ -1,9 +1,14 @@
-import { acknowledgedWorkspaceCommitIsCurrent, materializeAcknowledgedWorkspaceCommit } from "../git.js";
+import { createChannelSessionMattermostClient } from "@octogee/core/channels/channel-session-model-control";
+import { verifyRestoredConversation } from "../durable-conversation-restore.js";
+import { createFleetBrokerClient } from "../fleet-broker-client.js";
+import { verifyPinnedWorkspaceBlobs } from "@octogee/core/project-blob-materialization";
+import { acknowledgedWorkspaceCommitIsCurrent, materializeAcknowledgedWorkspaceCommit, readAcknowledgedWorkspaceAssetManifest } from "../git.js";
+import { readConfigRestoreOmissions, readDurableConfigProjectionOmissions } from "../system-config.js";
 import { runHeldSourceReconcile } from "../held-native-source-reconcile.js";
 import type { FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import { isDeepStrictEqual } from "node:util";
 import { projectCheckoutEnabled } from "@octogee/shared/types/project";
-import { CUSTOMERS_DIR, log as provisionerLog } from "@octogee/core/config";
+import { CUSTOMERS_DIR, OPENCLAW_DIR, log as provisionerLog } from "@octogee/core/config";
 import { withLogContext } from "@octogee/shared/server/service-logger";
 import type { Request, Response, RequestHandler } from "express";
 import * as fs from "node:fs/promises";
@@ -11,6 +16,7 @@ import * as path from "node:path";
 import type {
   RestoreMigrationRequestBody,
   RestoreMigrationResponse,
+  RuntimeConfigRestoreOmission,
   HeldNativeSourceReconcileRequest,
 } from "@octogee/shared/types/fleet-controller";
 import { isValidProjectId } from "@octogee/shared/types/identity";
@@ -127,13 +133,17 @@ function acknowledgedWorkspaceCheckouts(body: RestoreMigrationRequestBody): Map<
 }
 
 async function checkedWorkspaceRestore(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody) {
-  if (deps.adapter.isIsolatedGateway?.() !== false) {
-    throw new Error("Acknowledged workspace restore requires the Shared resume route");
+  const isolated = deps.adapter.isIsolatedGateway?.();
+  if (isolated !== false && !(isolated === true && body.freshRuntimeStores === true &&
+      deps.adapter.isConfiguredUser?.(body.slug) === true)) {
+    throw new Error("Acknowledged workspace restore has no matching target profile");
   }
   const checkouts = acknowledgedWorkspaceCheckouts(body);
   const expected = body.snapshot.restoreAuthority;
   if (!expected || expected.uid !== body.uid || expected.slug !== body.slug || expected.gatewayId !== deps.gatewayId ||
-      expected.migrationId !== body.migrationId || expected.phase !== "dispatched") {
+      expected.migrationId !== body.migrationId || expected.phase !== "dispatched" ||
+      (body.freshRuntimeStores === true && (expected.freshRuntimeStores !== true ||
+        expected.expectedSystemConfigCommit !== body.expectedSystemConfigCommit))) {
     throw new Error("Acknowledged workspace restore has no matching dispatched authority");
   }
   const assertCurrent = async () => {
@@ -161,8 +171,10 @@ async function checkedWorkspaceRestore(deps: MigrationHandlerDeps, body: Restore
   if (!isMounted) assertQuiet();
   return {
     isMounted,
+    assertCurrent,
     async materialize() {
       if (isMounted) await assertReplayReady();
+      const verifyBlobs = body.freshRuntimeStores ? createFleetBrokerClient(deps.gatewayId) : undefined;
       for (const [repo, commit] of Object.entries(body.workspaceCommits!)) {
         await assertCurrent();
         const checkout = path.join(CUSTOMERS_DIR, body.slug, checkouts.get(repo)!);
@@ -174,6 +186,15 @@ async function checkedWorkspaceRestore(deps: MigrationHandlerDeps, body: Restore
         } else {
           assertQuiet();
           materializeAcknowledgedWorkspaceCommit(checkout, repo, commit);
+        }
+        if (verifyBlobs) {
+          const manifestContents = readAcknowledgedWorkspaceAssetManifest(checkout, repo, commit);
+          if (manifestContents !== null) {
+            await verifyPinnedWorkspaceBlobs(verifyBlobs, {
+              slug: body.slug, ...(repo === "workspace" ? {} : { project: path.basename(checkouts.get(repo)!) }),
+              manifestContents,
+            });
+          }
         }
       }
       await assertCurrent();
@@ -198,6 +219,17 @@ export function createRestoreHandler(deps: MigrationHandlerDeps): RequestHandler
       res.status(400).json({ error: "missing uid" });
       return;
     }
+    if (body.freshRuntimeStores !== undefined && (body.freshRuntimeStores !== true || !body.expectedSystemConfigCommit)) {
+      res.status(400).json({ error: "invalid_fresh_runtime_store_restore" });
+      return;
+    }
+    if (body.expectedSystemConfigCommit !== undefined && (
+      typeof body.expectedSystemConfigCommit !== "string" || !/^[a-f0-9]{40,64}$/.test(body.expectedSystemConfigCommit) ||
+      !body.workspaceCommits || req.path !== `/resume-restore/${deps.gatewayId}`
+    )) {
+      res.status(400).json({ error: "invalid durable config revision" });
+      return;
+    }
     const snapshot = snapshotFromRestoreBody(body);
     if (typeof snapshot === "string") {
       log(`[migration-http] 🔴 restore migrationId=${body.migrationId} slug=${body.slug}: ${snapshot}`, { status: "failed" });
@@ -217,11 +249,28 @@ export function createRestoreHandler(deps: MigrationHandlerDeps): RequestHandler
           const restoreWorkspace = body.workspaceCommits === undefined ? undefined : await checkedWorkspaceRestore(deps, body);
           if (restoreWorkspace?.isMounted) {
             await restoreWorkspace.materialize();
-            return { migrationId: body.migrationId, slug: body.slug, restored: true, steps: ["verify-restored-workspace"] };
+            const commit = body.expectedSystemConfigCommit;
+            const configOmissions = body.freshRuntimeStores && commit
+              ? deps.adapter.isIsolatedGateway?.() === true
+                ? readDurableConfigProjectionOmissions(OPENCLAW_DIR, body.slug, commit)
+                : readConfigRestoreOmissions(OPENCLAW_DIR, body.migrationId, body.slug, commit)
+              : undefined;
+            return { migrationId: body.migrationId, slug: body.slug, restored: true, steps: ["verify-restored-workspace"],
+              ...(configOmissions ? { configOmissions } : {}) };
           }
           await pauseSystemConfigWatchForUser(deps, body.slug);
+          if (body.freshRuntimeStores && deps.adapter.isIsolatedGateway?.() === true) {
+            const targetPodUid = process.env.POD_UID?.trim();
+            if (!targetPodUid || !restoreWorkspace || !deps.permitFreshRestoreTarget) {
+              throw new Error("Fresh isolated restore requires its active reserved process gate");
+            }
+            await restoreWorkspace.assertCurrent();
+            await deps.permitFreshRestoreTarget({ migrationId: body.migrationId, slug: body.slug, targetPodUid });
+            await restoreWorkspace.assertCurrent();
+          }
           deps.adapter.markUserMigratingIn?.(body.slug);
           deps.adapter.seedUserSnapshotForMigration?.(body.snapshot);
+          let configOmissions: RuntimeConfigRestoreOmission[] | undefined;
           const adapter: UserLifecycleAdapter = {
             ...deps.adapter,
             loadUserSnapshot: async (uid) => {
@@ -229,18 +278,29 @@ export function createRestoreHandler(deps: MigrationHandlerDeps): RequestHandler
               return uid === snapshot.uid ? fresh ?? snapshot : fresh;
             },
             uidForSlug: async (slug) => slug === snapshot.slug ? snapshot.uid : deps.adapter.uidForSlug(slug),
-            ...(restoreWorkspace ? {
+            ...(restoreWorkspace || body.expectedSystemConfigCommit ? {
               applyAddUserConfigPatch: async (owner, update, options) => {
                 options?.signal?.throwIfAborted();
-                await restoreWorkspace.materialize();
+                await restoreWorkspace?.materialize();
                 options?.signal?.throwIfAborted();
-                return deps.adapter.applyAddUserConfigPatch(owner, update, options);
+                return deps.adapter.applyAddUserConfigPatch(owner, update, {
+                  ...options,
+                  ...(body.expectedSystemConfigCommit ? {
+                    expectedSystemConfigCommit: body.expectedSystemConfigCommit,
+                    freshRuntimeStores: body.freshRuntimeStores,
+                    reportConfigProjection: (omissions) => { configOmissions = omissions; },
+                  } : {}),
+                });
               },
             } : {}),
           };
-          const restored = await restoreUserRuntimeFromSnapshot(adapter, snapshot, deps.adapter.isIsolatedGateway?.() === false ? { migrationId: body.migrationId } : {});
+          const restored = await restoreUserRuntimeFromSnapshot(adapter, snapshot, {
+            ...(deps.adapter.isIsolatedGateway?.() === false ? { migrationId: body.migrationId } : {}),
+            ...(body.freshRuntimeStores ? { deferRuntimeVerification: true } : {}),
+          });
           recordRestoredConvergence(deps, body.slug, restored);
-          return { migrationId: body.migrationId, slug: body.slug, restored: restored.restored, steps: restored.steps };
+          return { migrationId: body.migrationId, slug: body.slug, restored: restored.restored, steps: restored.steps,
+            ...(configOmissions ? { configOmissions } : {}) };
         });
         entry = { identity, result };
         active.set(body.uid, entry);
@@ -251,6 +311,16 @@ export function createRestoreHandler(deps: MigrationHandlerDeps): RequestHandler
         void result.then(release, release);
       }
       const response = await entry.result;
+      if (body.freshRuntimeStores) {
+        const current = await deps.readHeldSourceSnapshot?.(body.uid);
+        if (!current?.coachToken || current.uid !== body.uid || current.slug !== body.slug || current.gatewayId !== deps.gatewayId ||
+            !current.runtimeMutationFenced || !isDeepStrictEqual(current.restoreAuthority, body.snapshot.restoreAuthority)) {
+          throw new Error("Restored conversation verification lost its assigned owner");
+        }
+        await verifyRestoredConversation(current, createChannelSessionMattermostClient({
+          token: current.coachToken, baseUrl: process.env.MM_URL ?? "",
+        }));
+      }
       log(
         `[migration-http] 🟢 restore migrationId=${body.migrationId} slug=${body.slug} steps=${response.steps.join(",")}`,
       );

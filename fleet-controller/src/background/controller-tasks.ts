@@ -15,6 +15,7 @@ import type { strandedSourceGatewayCalls } from "@octogee/core/stranded-source-r
 import type { UserAccountReader } from "@octogee/core/user-account";
 import { CONNECTOR_OAUTH_REVOCATION_TARGETS } from "@octogee/shared/types/connectors";
 import type { AdminUserHome, HomeServiceJournal } from "../admin-isolated-capabilities.js";
+import { createDurableRebuildPreflightVerifier } from "../durable-rebuild-preflight.js";
 import type { AuthSecretEnsurer } from "../auth-secret-ensurer.js";
 import { createCloudLoggingSource } from "../cloud-logging-source.js";
 import { createConnectorSecretDecryptor } from "../connector-secret-decryption.js";
@@ -310,6 +311,12 @@ export function startControllerTasks<D extends ControllerTaskDeps>(controller: C
     provisionGatewayAuthSecret,
     listGatewayBuilds,
     ...controller.centralReleaseRouteDeps,
+    verifyDurableRebuildPreflight: createDurableRebuildPreflightVerifier({
+      store: deps.store,
+      privateKey: fleetControllerPrivateKey,
+      resolveGatewayUrl: gatewayId => controller.resolveGatewayFleetUrl(deps.store, gatewayId),
+      log: controller.log,
+    }),
     platformArtifact, readInstalledSharedRelease,
     controllerStartedAt,
     provisioning: provisioning?.client ?? null,

@@ -1,10 +1,11 @@
-import { readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
+import { immutableImageDigest, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
+import { readGatewayArtifactInStore, readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
 import type { GatewayRootPatch, PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
 import { withGatewayRuntimeMutation } from "../lib/gateway-runtime-mutation.js";
 import type { UserActivationTargetRollbackProof } from '../user-activation-roll-recovery.js';
 import type { Operation, OperationStep, StepStatus } from "@octogee/shared/types/glm";
 import type { GatewayMutableConfig } from "@octogee/shared/types/gateway-mutable-config";
-import type { GatewayDoc, ReleasePayload } from "@octogee/shared/types/gateway-releases";
+import { dualReadIsolatedProfileImage, type GatewayDoc, type ReleasePayload } from "@octogee/shared/types/gateway-releases";
 import type { OperationContext, OperationHandler, OperationResult } from "../operation-router.js";
 import { classifyOperationFailure } from "../operation-retry.js";
 
@@ -133,6 +134,7 @@ export function activateGatewayDesiredRelease(
   now: () => number,
   requiresInitialGatewayRelease?: RequiresInitialGatewayRelease,
   activationGuard?: GatewayRolloutActivationGuard,
+  readBuild?: (tx: PlatformStateTransaction, gatewayId: string, release: number) => Promise<VerifiedOpenClawBuild | null>,
 ): ReturnType<RolloutDeps["activateDesiredRelease"]> {
   return withGatewayRuntimeMutation(store, gatewayId, async transaction => {
     const authorization = await readGatewayAuthorizationInStore(transaction, gatewayId);
@@ -148,6 +150,17 @@ export function activateGatewayDesiredRelease(
     });
     if (hold !== undefined && hold !== null) {
       return { success: false, error: `gateway ${gatewayId} rollout activation deferred; fleet will retry: ${hold}` };
+    }
+    if (config.gatewayClass === "isolated") {
+      const [live, target] = await Promise.all([
+        gateway.liveRelease === null ? null : readBuild?.(transaction, gatewayId, gateway.liveRelease),
+        readGatewayArtifactInStore(transaction, gatewayId, targetRelease),
+      ]);
+      if (!target || !live || live.release !== gateway.liveRelease || target.openclawSourceSha !== live.openclawSourceSha ||
+          immutableImageDigest(target.imageTag) !== live.imageDigest ||
+          (target.profileImages ? immutableImageDigest(dualReadIsolatedProfileImage(target.profileImages).imageTag) : null) !== live.isolatedImageDigest) {
+        return { success: false, error: "Changing the OpenClaw build on an existing isolated gateway requires a durable rebuild" };
+      }
     }
     await transaction.gateways.roots.patch(gatewayId, activation.patch as GatewayRootPatch);
     return { success: true };

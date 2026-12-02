@@ -434,6 +434,23 @@ describe("fleet-controller entrypoint config", () => {
     }));
   });
 
+  it("verifies the owner's remote durable config while saving a Shared rebuild source", async () => {
+    const commit = "a".repeat(40);
+    const flushFiles = vi.fn(async () => {});
+    const syncSystemConfig = vi.fn();
+    const readAcceptedCommit = vi.fn(() => commit);
+    const flush = createFleetControllerRequestedFlush({
+      gatewayId: "shared-blue", gatewayClass: "shared", builderSlug: "", isolated: false,
+      flushFiles, syncSystemConfig, readAcceptedCommit, log: () => {},
+    });
+    expect(await flush({ slug: "alice", reason: "shared-durable-rebuild" })).toMatchObject({
+      ok: true, systemConfigCommit: commit,
+    });
+    expect(readAcceptedCommit).toHaveBeenCalledWith("alice");
+    expect(flushFiles).toHaveBeenCalledWith("alice");
+    expect(syncSystemConfig).not.toHaveBeenCalled();
+  });
+
   it("retains strict workspace durability for a final migration flush", async () => {
     const flushFiles = vi.fn(async () => { throw new Error("workspace push failed"); });
     const flush = createFleetControllerRequestedFlush({

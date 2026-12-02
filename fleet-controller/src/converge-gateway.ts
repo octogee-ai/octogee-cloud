@@ -52,7 +52,7 @@ export function orderGatewaysForConvergence(
   return [...gateways].sort((left, right) => left.gatewayId.localeCompare(right.gatewayId));
 }
 
-function classKnobs(gateway: DurableGateway): {
+function classKnobs(gateway: Pick<DurableGateway, "gatewayClass" | "profile" | "imageProfile">): {
   gatewayClass?: "isolated" | "shared";
   profile?: "isolated" | "standard";
   imageProfile?: "isolated" | "standard";
@@ -66,8 +66,8 @@ function classKnobs(gateway: DurableGateway): {
 
 type GatewayImage = { imageRepository: string; imageTag: string };
 
-function gatewayImageIn(
-  gateway: DurableGateway,
+export function gatewayImageIn(
+  gateway: Pick<DurableGateway, "gatewayClass" | "profile" | "imageProfile">,
   artifact: ReleasePayload,
 ): GatewayImage | null {
   if (resolveGatewayImageProfile(classKnobs(gateway)) === "standard") {

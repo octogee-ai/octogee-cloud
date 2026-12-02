@@ -1,10 +1,13 @@
+import { portableAgentPreferenceConfig } from "@octogee/shared/types/agent-import";
 import { agentIdsFromConfig } from "@octogee/core/byosub-restore";
 import { isGithubProjectCheckpoint } from "@octogee/core/workspace/workspace-git";
 import { initializeRelocatedProjectAgent, projectAgentWorkspace, restoreProjectAgentWorkspaces } from "@octogee/core/project-agent-workspaces";
 import { enableSystemConfigWatch } from "./system-config-watch-state.js";
-import { readAcceptedUserConfig } from "./system-config.js";
+import { readAcceptedUserConfig, readDurableConfigForProjection, readDurableSystemConfigHeadForSlug, recordDurableConfigProjection, hasDurableConfigProjection, recordConfigRestoreOmissions } from "./system-config.js";
+import { projectDurableConfig, projectedPreferencePatch, preserveEffectiveAgentPreferences, validatePrivateConfigCandidate } from "./durable-config-projection.js";
 import { parseAgentId, projectAgentId } from "@octogee/shared/types/identity";
 import { cloneMissingProjects, prepareUserRuntimePublication } from "./user-lifecycle.js";
+import { prepareFreshRuntimeUserAgentAnchors } from "./fresh-runtime-stores.js";
 import { prepareSharedUserAgentAnchors } from "./agent-anchor-record.js";
 import { readProjectRestoreReady, writeProjectRestoreReady } from "@octogee/core/project-asset-state";
 import { prepareUserProjectAssets } from "./user-project-assets.js";
@@ -1607,6 +1610,7 @@ type BrokerUserMountConfig = {
   bindings: ReturnType<typeof buildUserBindings>;
   normalizeAccountEndpoints: boolean;
   enableMattermost?: boolean;
+  preserveEffectivePreferences?: boolean;
 };
 
 function brokerUserMountReplacePaths(current: unknown, { snapshot, isolatedGateway, evictionSlugs }: BrokerUserMountConfig): string[] {
@@ -1629,6 +1633,8 @@ export function composeBrokerUserMountConfig(current: unknown, input: BrokerUser
   const currentCfg = current as { bindings?: Array<{ agentId?: unknown }> };
   const currentBindings = Array.isArray(currentCfg.bindings) ? currentCfg.bindings : [];
   const roster = userGatewayAgentRoster(current, snapshot.slug, ownedAgents, isolatedGateway);
+  const projectedRoster = input.preserveEffectivePreferences
+    ? roster.map(agent => preserveEffectiveAgentPreferences(current, agent, snapshot.slug)) : roster;
   const ownerCommands = isolatedGateway ? userOwnerCommandsPatch(current, snapshot.slug, ownerMmUserId) : undefined;
   const accounts = mattermostAccountEndpointsForTarget(current, { [accountId]: accountEntry, ...projectAccounts }, normalizeAccountEndpoints);
   const mountPatch = {
@@ -1636,7 +1642,7 @@ export function composeBrokerUserMountConfig(current: unknown, input: BrokerUser
     agents: {
       ownership: "explicit",
       defaults: userAgentDefaults(current, defaultAgentModelDefaults, isolatedGateway),
-      ...userAgentRosterPatch(current, snapshot.slug, rebindPlatformEmbeddingRefs(roster)),
+      ...userAgentRosterPatch(current, snapshot.slug, rebindPlatformEmbeddingRefs(projectedRoster)),
     },
     bindings: mergeUserBindings(currentBindings, [snapshot.slug, ...evictionSlugs], bindings),
     channels: {
@@ -1649,11 +1655,11 @@ export function composeBrokerUserMountConfig(current: unknown, input: BrokerUser
   return { patch: projectMountPolicy(current, mountPatch, snapshotWithResolvedPolicy(snapshot, brokerSnapshot), isolatedGateway), replacePaths: brokerUserMountReplacePaths(current, input) };
 }
 
-export function prepareHeldBrokerNativeMountProjection(snapshot: UserSnapshot, brokerSnapshot: FleetBrokerUserSnapshot) {
+function prepareBrokerNativeMountProjection(snapshot: UserSnapshot, brokerSnapshot: FleetBrokerUserSnapshot) {
   if (snapshot.uid !== brokerSnapshot.uid || snapshot.slug !== brokerSnapshot.slug || snapshot.gatewayId !== brokerSnapshot.gatewayId ||
-      brokerSnapshot.status !== "complete" || brokerSnapshot.runtimeMutationFenced !== true ||
-      brokerSnapshot.runtimeReset || brokerSnapshot.restoreAuthority || !brokerSnapshot.coachToken) {
-    throw new Error("Held Native source has no complete matching fenced owner projection");
+      brokerSnapshot.status !== "complete" || brokerSnapshot.runtimeReset ||
+      brokerSnapshot.restoreAuthority || !brokerSnapshot.coachToken) {
+    throw new Error("Native configuration has no complete matching owner projection");
   }
   const projectAgents = brokerProjectAgents(brokerSnapshot);
   const identity = resolveDefaultAgentIdentity(brokerSnapshot.coachIdentity, DEFAULT_AGENT);
@@ -1680,8 +1686,60 @@ export function prepareHeldBrokerNativeMountProjection(snapshot: UserSnapshot, b
   return (current: unknown) => composeBrokerUserMountConfig(current, input);
 }
 
+export function prepareHeldBrokerNativeMountProjection(snapshot: UserSnapshot, brokerSnapshot: FleetBrokerUserSnapshot) {
+  if (brokerSnapshot.runtimeMutationFenced !== true) throw new Error("Held Native source has no fenced owner projection");
+  return prepareBrokerNativeMountProjection(snapshot, brokerSnapshot);
+}
+
+export function previewBrokerNativeProjectionFromSnapshot(snapshot: FleetBrokerUserSnapshot) {
+  return prepareBrokerNativeMountProjection(toUserSnapshot(snapshot), snapshot);
+}
+
 export function prepareHeldBrokerNativeProjectionFromSnapshot(snapshot: FleetBrokerUserSnapshot) {
   return prepareHeldBrokerNativeMountProjection(toUserSnapshot(snapshot), snapshot);
+}
+
+async function restoreBrokerUserConfigPreferences(
+  ctx: BrokerCtx,
+  slug: string,
+  agentIds: readonly string[],
+  opts: NonNullable<AddUserConfigPatchOptions>,
+  isolatedGateway: boolean,
+): Promise<void> {
+  const commit = opts.expectedSystemConfigCommit;
+  if (!commit) return;
+  const configPath = OPENCLAW_CONFIG;
+  const accepted = readDurableConfigForProjection(slug, commit, OPENCLAW_DIR);
+  const desired = isolatedGateway ? accepted : portableAgentPreferenceConfig(accepted, agentIds);
+  const contents = await fsp.readFile(configPath, "utf8");
+  const baseline = asRecord(JSON.parse(contents));
+  if (!baseline) throw new Error("Target runtime config baseline is invalid");
+  const project = await projectDurableConfig(desired, baseline, agentIds,
+    (config) => validatePrivateConfigCandidate(OPENCLAW_DIR, config), isolatedGateway);
+  opts.signal?.throwIfAborted();
+  const patch = projectedPreferencePatch(baseline, project.config, agentIds, isolatedGateway);
+  await applyConfigPatch({
+    buildPatch: () => {
+      if (fs.readFileSync(configPath, "utf8") !== contents) throw new Error("Target runtime config changed during projection");
+      if (readDurableSystemConfigHeadForSlug(slug) !== commit) throw new Error("Durable system config revision changed");
+      return patch;
+    },
+    logPrefix: `[config-projection:${slug}]`,
+  }, {
+    rpc: convergedConfigRpc(ctx),
+    cache: ctx.configCache,
+    signal: opts.signal,
+  });
+  const applied = asRecord(JSON.parse(await fsp.readFile(configPath, "utf8")));
+  if (!applied ||
+      Object.keys(projectedPreferencePatch(applied, project.config, agentIds, isolatedGateway)).length > 0) {
+    throw new Error("Target runtime did not retain the projected preferences");
+  }
+  if (isolatedGateway) recordDurableConfigProjection(OPENCLAW_DIR, slug, commit, agentIds, applied, project.skipped);
+  if (!isolatedGateway && opts.migrationId) {
+    recordConfigRestoreOmissions(OPENCLAW_DIR, opts.migrationId, slug, commit, project.skipped);
+  }
+  opts.reportConfigProjection?.(project.skipped);
 }
 
 async function applyAddUserConfigPatch(
@@ -1694,6 +1752,11 @@ async function applyAddUserConfigPatch(
   const isolatedGateway = isConfiguredGatewayUser(snapshot.slug);
   const brokerSnapshot = await snapshotForUidWithProjectMembershipIsolation(ctx, snapshot.uid);
   if (!brokerSnapshot) throw new Error(`User snapshot unavailable for ${snapshot.slug}`);
+  if (callOpts?.expectedSystemConfigCommit &&
+      (!brokerSnapshot.restoreAuthority || brokerSnapshot.runtimeMutationFenced !== true ||
+       brokerSnapshot.restoreAuthority.phase !== "dispatched" || brokerSnapshot.restoreAuthority.slug !== snapshot.slug)) {
+    throw new Error("Config projection requires a dispatched and fenced restore");
+  }
   const defaultAgentPat = coachToken(mmUpdate, brokerSnapshot);
   if (!defaultAgentPat) {
     throw new Error(`[add:${snapshot.slug}] agent PAT unavailable from fleet broker`);
@@ -1732,6 +1795,11 @@ async function applyAddUserConfigPatch(
     { ownerMmUserId: brokerUserMattermostUserId(brokerSnapshot, snapshot), isolatedGateway });
   await initializeGithubProjectAgentWorkspaces(snapshot.slug, projectAgentEntries);
   const brokerAgentIds = [agentId, ...agentIdsFromEntries(projectAgentEntries)];
+  const freshStores = callOpts?.freshRuntimeStores && brokerSnapshot.restoreAuthority
+    ? await prepareFreshRuntimeUserAgentAnchors({
+      stateDir: resolveOpenClawStateDir(), authority: brokerSnapshot.restoreAuthority,
+      agentIds: brokerAgentIds, isolated: isolatedGateway, broker: ctx.client,
+    }) : undefined;
   await Promise.all(
     brokerAgentIds.map((id) => fsp.mkdir(path.join(AGENTS_DIR, id, "agent"), { recursive: true })),
   );
@@ -1764,7 +1832,7 @@ async function applyAddUserConfigPatch(
   const accountTokens = Object.fromEntries([[accountId, defaultAgentPat], ...projectAgents.map(agent => [`${snapshot.slug}-proj-${agent.projectId}`, agent.token])]);
   const assignedIdentity = await assignedWorkspaceIdentityRestore(ctx, { snapshot, brokerSnapshot, agentEntry, projectAgentEntries, accountEntry, projectAccounts, accountTokens, bindings, callOpts });
   await callOpts?.brokerProfilesReady;
-  const sharedAnchors = await prepareUserSharedAnchors(ctx, {
+  const sharedAnchors = freshStores ? undefined : await prepareUserSharedAnchors(ctx, {
     uid: snapshot.uid, slug: snapshot.slug, agentIds: brokerAgentIds, archivedAgentIds: archivedProjectAgentIds(brokerSnapshot),
   });
   await reconcileUserRosterAgents(
@@ -1782,9 +1850,15 @@ async function applyAddUserConfigPatch(
     || routingActivationRequired;
   await prepareAssignedUserRuntimePublication(callOpts, assignedIdentity);
   const mountConfig = {
-    enableMattermost: isolatedGateway,
+    enableMattermost: isolatedGateway && !freshStores,
+    preserveEffectivePreferences: isolatedGateway && !freshStores && hasDurableConfigProjection(OPENCLAW_DIR, snapshot.slug),
     snapshot, isolatedGateway, evictionSlugs, brokerSnapshot, projectAgents, identity, defaultAgentModelDefaults,
-    agentEntry, userAgentEntries, accountId, accountEntry, projectAccounts, bindings,
+    agentEntry, userAgentEntries, accountId,
+    accountEntry: freshStores ? { ...accountEntry, enabled: false } : accountEntry,
+    projectAccounts: freshStores ? Object.fromEntries(Object.entries(projectAccounts).map(
+      ([key, value]) => [key, { ...value, enabled: false }],
+    )) : projectAccounts,
+    bindings,
     normalizeAccountEndpoints: !ctx.isIsolatedGateway(),
   };
   const startedAt = Date.now();
@@ -1821,9 +1895,13 @@ async function applyAddUserConfigPatch(
       signal: callOpts?.signal,
     },
   );
+  if (callOpts?.expectedSystemConfigCommit) {
+    await restoreBrokerUserConfigPreferences(ctx, snapshot.slug, brokerAgentIds, callOpts, isolatedGateway);
+  }
+  await freshStores?.report();
   const mountSecretReasons = await mountPatchSecretMaterialReasons(ctx, configBefore, configPatch.noop === true);
   secretMaterial.note(mountSecretReasons);
-  await settleProjectAgentActivations(ctx, {
+  if (!freshStores) await settleProjectAgentActivations(ctx, {
     snapshot, projectAgents, channels, baseline: routingActivationBaseline,
     secretMaterial, signal: callOpts?.signal,
     hotReloadSecretCheck: {
@@ -2864,16 +2942,26 @@ async function resumeAssignedIsolatedRuntime(ctx: BrokerCtx, slug: string): Prom
     throw new Error("Target runtime activation requires its current serving assignment");
   }
   const desired = readAcceptedUserConfig(OPENCLAW_DIR);
+  const current = asRecord(await freshRosterConfig(ctx));
+  const currentChannels = asRecord(current?.channels);
+  const rebuild = hasDurableConfigProjection(OPENCLAW_DIR, slug);
   const secrets = ctx.pendingRuntimeSecrets.get(slug);
   if (secrets) {
     await reloadRuntimeSecretsIfChanged(ctx, `[resume:${slug}]`, secrets);
     ctx.pendingRuntimeSecrets.delete(slug);
   }
-  const talk = asRecord(desired.talk);
+  const talk = rebuild ? undefined : asRecord(desired.talk);
   await applyConfigPatch({ buildPatch: () => ({
     cron: { enabled: asRecord(desired.cron)?.enabled ?? true },
     ...(talk ? { talk: { agentId: talk.agentId ?? null } } : {}),
-    channels: Object.fromEntries(Object.entries(asRecord(desired.channels) ?? {}).map(([id, channel]) => {
+    channels: rebuild ? {
+      mattermost: {
+        enabled: true,
+        accounts: Object.fromEntries(Object.keys(asRecord(asRecord(currentChannels?.mattermost)?.accounts) ?? {})
+          .filter(id => id === `${slug}-coach` || id.startsWith(`${slug}-proj-`))
+          .map(id => [id, { enabled: true }])),
+      },
+    } : Object.fromEntries(Object.entries(asRecord(desired.channels) ?? {}).map(([id, channel]) => {
       const entry = asRecord(channel);
       const accounts = asRecord(entry?.accounts);
       return [id, { enabled: entry?.enabled ?? true, ...(accounts ? {
@@ -2885,6 +2973,24 @@ async function resumeAssignedIsolatedRuntime(ctx: BrokerCtx, slug: string): Prom
   await setUserChannelsRunning(ctx.rpc, slug, true);
   await enableSystemConfigWatch(OPENCLAW_DIR, slug);
   await removeActivationManifest(OPENCLAW_DIR, slug);
+}
+
+async function resumeAssignedSharedRuntime(ctx: BrokerCtx, slug: string, migrationId: string | undefined): Promise<void> {
+  if (!migrationId) throw new Error("Shared target runtime activation requires its migration");
+  const uid = await ctx.client.uidForSlug(slug);
+  const [snapshot, assignments] = await Promise.all([uid ? ctx.client.userSnapshot(uid) : null, ctx.client.assignmentRoster()]);
+  if (!uid || snapshot?.uid !== uid || snapshot.slug !== slug || snapshot.gatewayId !== process.env.GATEWAY_ID ||
+      snapshot.runtimeMutationFenced !== false || snapshot.restoreAuthority ||
+      !assignments.some(assignment => assignment.uid === uid && assignment.state === "serving")) {
+    throw new Error("Shared target runtime activation requires its current serving assignment");
+  }
+  await applyConfigPatch({ buildPatch: (current) => {
+    const accounts = asRecord(asRecord(asRecord(current)?.channels)?.mattermost)?.accounts;
+    const ownerAccounts = Object.keys(asRecord(accounts) ?? {}).filter(id => id === `${slug}-coach` || id.startsWith(`${slug}-proj-`));
+    if (!ownerAccounts.includes(`${slug}-coach`)) throw new Error("Shared target has no mounted Mattermost account");
+    return { channels: { mattermost: { accounts: Object.fromEntries(ownerAccounts.map(id => [id, { enabled: true }])) } } };
+  } }, { rpc: convergedConfigRpc(ctx), cache: ctx.configCache, log: ctx.log });
+  await setUserChannelsRunning(ctx.rpc, slug, true);
 }
 
 function runtimeUpdateOperations(ctx: BrokerCtx): Pick<UserLifecycleAdapter,
@@ -2916,7 +3022,9 @@ function runtimeUpdateOperations(ctx: BrokerCtx): Pick<UserLifecycleAdapter,
       openClawRuntimeUpdateGuard.run(() =>
         applyRemoveUserConfigPatch(ctx, slug, agentId, evictionBatch, currentEvictionBatch), { slug, evicting: evictionBatch, label: `remove:${slug}` }),
     resumeUser: (slug, resumeOptions) => openClawRuntimeUpdateGuard.run(async () => {
-      if (resumeOptions?.role === "target") return resumeAssignedIsolatedRuntime(ctx, slug);
+      if (resumeOptions?.role === "target") {
+        return ctx.isIsolatedGateway() ? resumeAssignedIsolatedRuntime(ctx, slug) : resumeAssignedSharedRuntime(ctx, slug, resumeOptions.migrationId);
+      }
       const manifest = await readActivationManifest(OPENCLAW_DIR, slug).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
         throw error;

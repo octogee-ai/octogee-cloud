@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { commitDisklessSharedRecovery, readUserRestoreAuthoritySnapshot } from "../../../fleet-state.js";
 import { initialGatewayReleaseDocuments } from "../../../gateway-live-release.js";
+import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { dsn } from "./fixtures/harness.js";
 import { lease, NOW, useUserFixture, type UserFixture } from "./fixtures/users.js";
 
@@ -9,14 +10,17 @@ const fromGatewayId = "builder-alice";
 const toGatewayId = "shared-blue";
 const operationId = "builder-return-builder-alice-g1";
 const migrationId = `mig-${operationId}`;
-const input = { uid, slug: uid, fromGatewayId, toGatewayId, operationId, migrationId, claimStartedAt: NOW };
+const artifact = { imageRepository: "registry.example/gateway", imageTag: "abcdef0@sha256:" + "b".repeat(64), openclawSourceSha: "c".repeat(40) };
+const targetRelease = { release: 1, payloadHash: releasePayloadHash(artifact), openclawSourceSha: artifact.openclawSourceSha };
+const input = { targetRelease, uid, slug: uid, fromGatewayId, toGatewayId, operationId, migrationId, claimStartedAt: NOW };
 const commits = { workspace: "a".repeat(40) };
 const agentId = "octogee-alice-coach";
 
-async function seedRecovery({ store, records, place }: UserFixture): Promise<void> {
+async function seedRecovery({ store, records, place, harness }: UserFixture): Promise<void> {
   await records.create({ uid, createdAt: NOW });
   await records.admit(uid, { slug: uid, persona: null, createdAt: NOW, provisioningStartedAt: NOW });
   await place(uid, fromGatewayId);
+  await harness.query("UPDATE $schema.gateways SET latest_release = 1, desired_release = 1, live_release = 1 WHERE gateway_id = $1", [fromGatewayId]);
   await records.patch(uid, {
     openclaw: { status: "complete" },
     workspaceCheckpoint: { gatewayId: fromGatewayId, assignmentEpoch: 0, observedAt: NOW, commits },
@@ -34,7 +38,7 @@ async function seedRecovery({ store, records, place }: UserFixture): Promise<voi
   });
   const target = initialGatewayReleaseDocuments({
     gatewayId: toGatewayId, now: NOW, createdBy: "test", desiredStatus: "running",
-    artifact: { imageRepository: "registry.example/gateway", imageTag: "abc1234" },
+    artifact,
     config: {
       configSchemaVersion: 1, profile: null, gatewayClass: "shared", imageProfile: "standard",
       sizingTier: null, gcpProject: null, gatewayContainerSecurityContext: null, serviceAccountName: null,
@@ -43,8 +47,9 @@ async function seedRecovery({ store, records, place }: UserFixture): Promise<voi
   });
   await store.gateways.roots.create({ ...target.gatewayDoc, liveRelease: 1 });
   await store.gateways.releases.createInitial(target.releaseDoc);
+  await store.gateways.releases.createInitial({ ...target.releaseDoc, gatewayId: fromGatewayId });
   await store.fleetRegistry.create({
-    gatewayId: toGatewayId, release: 1, lifecycle: "serving", createdAt: NOW, createdByOperationId: null,
+    gatewayId: toGatewayId, openclawHealthyBuild: artifact.openclawSourceSha, release: 1, lifecycle: "serving", createdAt: NOW, createdByOperationId: null,
     helm: {
       releaseName: "shared-blue", deploymentName: "shared-blue", gatewayServiceName: "shared-blue",
       gatewayEdgeServiceName: "shared-blue-edge", serviceAccountName: "shared-blue",

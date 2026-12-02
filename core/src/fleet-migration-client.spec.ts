@@ -11,6 +11,7 @@ import {
 import {
   createMigrationClient,
   requestHeldNativeSourceReconcile,
+  requestDurableRebuildPreflight,
   reportMigrationProgress,
   isDefinitiveConfigRpcRejection,
   MigrationTransportError,
@@ -47,6 +48,34 @@ function captureFetch(handler: (call: CapturedCall) => Response | Promise<Respon
 }
 
 const PRIVATE_KEY = FLEET_KEY_PAIR.privateKey;
+
+describe("durable rebuild native preflight", () => {
+  const scope = {
+    migrationId: "mig-preflight-one", gatewayUrl: "http://target", gatewayId: "target", uid: "owner",
+    slug: "alice", expectedSystemConfigCommit: "a".repeat(40), targetOpenClawSourceSha: "b".repeat(40),
+  };
+  const acknowledgement = {
+    configRevision: scope.expectedSystemConfigCommit, skippedSettings: [{ path: "agents.defaults.example", reason: "target_rejected" }],
+  };
+
+  it("scopes the signed read-only request to the target and binds the accepted config", async () => {
+    const { calls, fakeFetch } = captureFetch(() => Response.json(acknowledgement));
+    await expect(requestDurableRebuildPreflight({ ...scope, privateKey: PRIVATE_KEY, fetch: fakeFetch })).resolves.toEqual(acknowledgement);
+    const [call] = calls;
+    expect(call.url).toBe("http://target/durable-rebuild-preflight/target");
+    const job = gatewayScopedJobId("durable-rebuild-preflight/mig-preflight-one", "target");
+    const signature = call.headers[SIGNATURE_HEADER.toLowerCase()];
+    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, job, call.body!, signature)).toBe(true);
+    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, gatewayScopedJobId("mig-preflight-one", "target"), call.body!, signature)).toBe(false);
+  });
+
+  it("fails closed on a missing endpoint or a different accepted revision", async () => {
+    const { fakeFetch } = captureFetch(() => new Response(null, { status: 404 }));
+    await expect(requestDurableRebuildPreflight({ ...scope, privateKey: PRIVATE_KEY, fetch: fakeFetch })).rejects.toThrow("HTTP 404");
+    const mismatched = captureFetch(() => Response.json({ ...acknowledgement, configRevision: "c".repeat(40) }));
+    await expect(requestDurableRebuildPreflight({ ...scope, privateKey: PRIVATE_KEY, fetch: mismatched.fakeFetch })).rejects.toThrow("accepted configuration");
+  });
+});
 
 describe("MigrationClient Native source activation readiness", () => {
   const scope = { migrationId: "mig-1", gatewayId: "source", slug: "alice" };
@@ -537,6 +566,7 @@ describe("MigrationClient.restoreTarget", () => {
       fetch: fakeFetch,
     });
     const workspaceCommits = resume ? { workspace: "a".repeat(40) } : undefined;
+    const expectedSystemConfigCommit = resume ? "b".repeat(40) : undefined;
     const res = await client.restoreTarget({
       migrationId: "m1",
       gatewayId: "gw-green",
@@ -545,12 +575,14 @@ describe("MigrationClient.restoreTarget", () => {
       snapshot: SNAPSHOT,
       resume,
       workspaceCommits,
+      expectedSystemConfigCommit,
     });
     expect(ownershipPrepared).toBe(true);
     expect(res.restored).toBe(true);
     expect(calls[0].url).toBe(`https://fleet.example.com/${resume ? "resume-restore" : "restore"}/gw-green`);
     const parsed = JSON.parse(calls[0].body!);
     expect(parsed.workspaceCommits).toEqual(workspaceCommits);
+    expect(parsed.expectedSystemConfigCommit).toEqual(expectedSystemConfigCommit);
     expect(parsed).toMatchObject({
       migrationId: "m1",
       uid: "uid-alice",

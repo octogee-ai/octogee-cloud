@@ -58,6 +58,7 @@ import {
 import { startAfterSurgeReadiness } from "./surge-reconcile-gate.js";
 import type { DegradedSecretOwner, GatewayRpcClient } from "./gateway-rpc.js";
 import { agentIdsForMigration } from "./user-lifecycle-broker-adapter.js";
+import { assertHeldFreshConfig } from "./fresh-runtime-stores.js";
 import { createScheduleTransfer } from "./schedule-transfer.js";
 import {
   addUserToGateway,
@@ -2785,6 +2786,26 @@ export async function startFleetController(
     prepareSurgeTarget: surgeGate.prepareSurgeTarget,
     reserveSurgeTarget: surgeGate.reserveSurgeTarget,
     surgeTargetOpenClawHeld: surgeGate.surgeTargetOpenClawHeld,
+    permitFreshRestoreTarget: async (request: { migrationId: string; slug: string; targetPodUid: string }) => {
+      if (!userProcessGate || configuredUserSlug(wrappedAdapter) !== request.slug ||
+          requireOwnPodUid("permit a fresh restore") !== request.targetPodUid) {
+        throw new Error("Fresh isolated restore has no matching process gate");
+      }
+      const state = await userProcessGate.status();
+      const alreadyReleased = state.role === "normal" && state.mode === "permitted" &&
+        state.terminalTarget?.migrationId === request.migrationId && state.terminalTarget.slug === request.slug &&
+        state.terminalTarget.targetPodUid === request.targetPodUid;
+      if (alreadyReleased) {
+        await waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
+        return;
+      }
+      if (reservedTargetOpenClawHeld(state, request)) {
+        await assertHeldFreshConfig();
+        await userProcessGate.permit(request);
+      }
+      await waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
+      await userProcessGate.releaseTarget(request);
+    },
     surgeSourceOpenClawHeld: (request: { migrationId: string; slug: string }) => userSourceOpenClawHeld(userProcessGate, request),
     surgeTargetLive: surgeGate.surgeTargetLive,
     admitLiveSurgeTarget: surgeGate.admitLiveSurgeTarget,

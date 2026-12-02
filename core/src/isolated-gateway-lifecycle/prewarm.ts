@@ -9,7 +9,7 @@ import type { GatewayRoot } from "../platform-state/gateways.js";
 import type { PlatformUserRecord } from "../platform-state/users.js";
 import type { OperationRecord } from "../platform-state/operations.js";
 import type { PlatformStateStore, PlatformStateTransaction, Stored } from "../platform-state/store.js";
-import { GUEST_RELEASE_MODE, guestReleaseImagesMatch, guestReleaseInstalled, hasCompleteGuestRelease } from "./guest-release.js";
+import { GUEST_RELEASE_MODE, sameIsolatedOpenClawBuild, guestReleaseImagesMatch, guestReleaseInstalled, hasCompleteGuestRelease } from "./guest-release.js";
 import { userAllowsInteractiveAccess } from "./lease.js";
 
 export const PARKED_PREWARM_KIND = "prewarm-gateway";
@@ -295,6 +295,7 @@ export async function startParkedGatewayPrewarm(
     const guestDisks = await readGuestDisksForPrewarm(tx, { request, root, owner, sharedId, epoch: assignment.epoch, sourceVm });
     if (request.mode === GUEST_RELEASE_MODE && !guestDisks) return { state: "ineligible" };
     const sameRelease = release!.payloadHash === releasePayloadHash(payload);
+    if (!sameRelease && !sameIsolatedOpenClawBuild(release!.payload, payload)) return { state: "ineligible" };
     const claim = {
       release: sameRelease ? root.liveRelease : root.latestRelease + 1,
       previousRelease: root.liveRelease, previousInstanceId: instanceId,

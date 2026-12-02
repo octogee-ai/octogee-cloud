@@ -15,6 +15,7 @@ export interface ProjectBlobHydrationClient {
         path: string;
         size: number;
         sha256?: string;
+        workspace?: true;
     }): Promise<BlobMaterialization>;
 }
 export interface ProjectBlobHydration {
@@ -34,6 +35,12 @@ export type ProjectBlobHydrator = (input: {
     markRestoreReady?: boolean;
     requireRestoredCheckout?: boolean;
 }) => Promise<ProjectBlobHydration>;
+export declare function verifyPinnedWorkspaceBlobs(client: Pick<ProjectBlobHydrationClient, "blobMaterializationReadUrl">, input: {
+    slug: string;
+    project?: string;
+    manifestContents: string;
+    signal?: AbortSignal;
+}): Promise<void>;
 export declare function createBrokeredProjectBlobHydrator(client: ProjectBlobHydrationClient, usersRoot?: string): ProjectBlobHydrator;
 export declare function prepareUserProjectAssets(input: {
     projects: string;

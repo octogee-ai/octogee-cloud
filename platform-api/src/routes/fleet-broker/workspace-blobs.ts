@@ -118,21 +118,23 @@ function installBlobMaterializationRoute(router: Router, deps: ResolvedFleetBrok
     });
   });
   router.post("/blob/materialization/read-url", async (req, res) => {
-    const assigned = await requireAssignedSlug(deps.store, req, res, true);
-    if (!assigned) return;
     const body = objectBody(req);
+    const workspace = body.workspace === true;
+    const assigned = await requireAssignedSlug(deps.store, req, res, !workspace);
+    if (!assigned) return;
     const relativePath = validBlobRelativePath(body.path);
     const size = body.size;
     const sha256 = body.sha256;
     if (sha256 !== undefined && (typeof sha256 !== "string" || !/^[a-f0-9]{64}$/u.test(sha256))) {
       res.status(400).json({ error: "invalid_materialization" }); return;
     }
-    if (!/^projects\/[a-z0-9][a-z0-9-]*\/.+/u.test(relativePath) || typeof size !== "number" || !Number.isSafeInteger(size) || size < 0 || size > 512 * 1024 * 1024) {
+    const project = /^projects\/([a-z0-9][a-z0-9-]*)\/.+/u.exec(relativePath)?.[1];
+    if (!relativePath || (!workspace && !project) || typeof size !== "number" || !Number.isSafeInteger(size) || size < 0 || size > 512 * 1024 * 1024) {
       res.status(400).json({ error: "invalid_materialization" }); return;
     }
     await runBrokered(res, async () => {
       const gcsPath = sha256
-        ? `customers/${assigned.slug}/projects/${relativePath.split("/")[1]}/.objects/${sha256}`
+        ? `customers/${assigned.slug}${workspace ? "" : `/projects/${project}`}/.objects/${sha256}`
         : gcsPathForBlob(assigned.slug, relativePath);
       const metadata = await deps.readBlobMetadata(gcsPath);
       const generation = typeof metadata.generation === "string" ? metadata.generation : "";

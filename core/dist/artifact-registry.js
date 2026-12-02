@@ -255,6 +255,7 @@ export async function resolveImmutableGatewayRelease(deps, sourceSha) {
         manifestDigest: manifest.manifestDigest,
         openclawVersion: manifest.openclawVersion,
         openclawSourceSha: manifest.openclawSourceSha ?? null,
+        ...(manifest.openclawUpstreamRef === undefined ? {} : { openclawUpstreamRef: manifest.openclawUpstreamRef }),
         payloadHash: releasePayloadHash(payload),
         payload,
         artifact: gatewayArtifactFromReleasePayload(payload),
@@ -329,6 +330,12 @@ function validateReleaseDigestManifest(input, manifestDigest, expectedRepository
             !SOURCE_SHA_PATTERN.test(manifest.openclawSourceSha))) {
         throw new Error("release digest manifest openclawSourceSha is invalid");
     }
+    const upstreamRef = manifest.openclawUpstreamRef;
+    if (upstreamRef !== undefined && (typeof manifest.openclawSourceSha !== "string" ||
+        (upstreamRef !== "main" && (typeof upstreamRef !== "string" || !/^v\d{4}\.\d+\.\d+$/u.test(upstreamRef) ||
+            upstreamRef !== `v${manifest.openclawVersion}`)))) {
+        throw new Error("release digest manifest openclawUpstreamRef is invalid");
+    }
     if (manifest.repository !== expectedRepository) {
         throw new Error("release digest manifest repository does not match CENTRAL Artifact Registry");
     }
@@ -353,6 +360,7 @@ function validateReleaseDigestManifest(input, manifestDigest, expectedRepository
         ...(typeof manifest.openclawSourceSha === "string"
             ? { openclawSourceSha: manifest.openclawSourceSha }
             : {}),
+        ...(typeof upstreamRef === "string" ? { openclawUpstreamRef: upstreamRef } : {}),
         repository: expectedRepository,
         surfaces: { gateway, platform: parseSurface("platform") },
         ...(manifest.desktopImage === undefined ? {} : { desktopImage: manifest.desktopImage }),
@@ -365,6 +373,7 @@ function validateResolvedReleaseDigestManifest(manifest, expectedRepository) {
         ...(manifest.openclawSourceSha
             ? { openclawSourceSha: manifest.openclawSourceSha }
             : {}),
+        ...(manifest.openclawUpstreamRef === undefined ? {} : { openclawUpstreamRef: manifest.openclawUpstreamRef }),
         repository: manifest.repository,
         surfaces: manifest.surfaces,
     }, manifest.manifestDigest, expectedRepository);

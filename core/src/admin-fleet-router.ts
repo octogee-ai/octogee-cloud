@@ -4485,8 +4485,8 @@ export function addAdminFleetRoutes(
         res.status(resolved.error.status).json(resolved.error.body);
         return;
       }
-      const { sourceSha, manifestDigest, openclawVersion, openclawSourceSha, payloadHash, payload } = resolved.ok;
-      res.json({ sourceSha, manifestDigest, openclawVersion, openclawSourceSha, payloadHash, payload });
+      const { sourceSha, manifestDigest, openclawVersion, openclawSourceSha, openclawUpstreamRef, payloadHash, payload } = resolved.ok;
+      res.json({ sourceSha, manifestDigest, openclawVersion, openclawSourceSha, openclawUpstreamRef, payloadHash, payload });
     } catch (error) {
       next(error);
     }

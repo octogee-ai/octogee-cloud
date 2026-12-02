@@ -329,6 +329,20 @@ describe("CENTRAL release authority — Artifact Registry adapter", () => {
     await expect(createCentralReleaseAuthority({ project: "octogee", location: "us-central1", repository: "octogee" }).resolveManifest(sourceSha)).resolves.toMatchObject({ desktopImage });
   });
 
+  it.each(["main", "v2026.7.1", "v2026.7.2"])("verifies immutable upstream provenance %s", async openclawUpstreamRef => {
+    const openclawSourceSha = "9".repeat(40);
+    const archive = tarFile("release-digest-manifest.json", JSON.stringify({ ...manifest, openclawSourceSha, openclawUpstreamRef }));
+    fetchMock.mockResolvedValueOnce(jsonResponse({ version: `projects/octogee/locations/us-central1/repositories/octogee/packages/release-digest-manifest/versions/${manifestDigest}` }))
+      .mockResolvedValueOnce(jsonResponse({ schemaVersion: 2, layers: [{ digest: `sha256:${"f".repeat(64)}` }] }))
+      .mockResolvedValueOnce(new Response(archive));
+    const resolved = createCentralReleaseAuthority({ project: "octogee", location: "us-central1", repository: "octogee" }).resolveManifest(sourceSha);
+    if (openclawUpstreamRef === "v2026.7.2") {
+      await expect(resolved).rejects.toThrow("openclawUpstreamRef is invalid");
+    } else {
+      await expect(resolved).resolves.toMatchObject({ openclawSourceSha, openclawUpstreamRef });
+    }
+  });
+
   it("resolves the immutable manifest, builds the exact alias plan, and accepts a raced alias only after exact re-read", async () => {
     const authority = createCentralReleaseAuthority({
       project: "octogee",

@@ -5,6 +5,7 @@ type Gateway = { gatewayClass: "shared" | "isolated"; ownerUid: string | null; b
 
 export interface AgentStoreHandoffAuthority {
   expectedUserUid: string;
+  freshRuntimeStores?: true;
   assertCurrent(): Promise<void>;
 }
 
@@ -60,7 +61,7 @@ export function createMigrationAgentStorePreparer(deps: {
     assertUserIdentity(user, slug, authority?.expectedUserUid);
     assertGatewayOwner(gateway, gatewayId, user);
     const { assertAllowed, assertTransfer } = handoffGuard(gateway, user, authority, deps.assertSharedHandoffAllowed);
-    await assertAllowed?.();
+    if (!authority?.freshRuntimeStores) await assertAllowed?.();
     await authority?.assertCurrent();
     await deps.ensureCredentials(gatewayId);
     if (authority) {
@@ -70,6 +71,7 @@ export function createMigrationAgentStorePreparer(deps: {
       assertUserIdentity(currentUser, slug, user.uid);
       await authority.assertCurrent();
     }
+    if (authority?.freshRuntimeStores) return;
     try {
       if (assertTransfer) await deps.transferOwnership(user, gateway.gatewayClass, assertTransfer);
       else await deps.transferOwnership(user, gateway.gatewayClass);

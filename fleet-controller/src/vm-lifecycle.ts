@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
 import { HELD_NATIVE_OFFLINE_SOURCE_FENCE_KIND } from "@octogee/core/fleet-state";
 import { isDeepStrictEqual } from "node:util";
 import { rearmRestoredHomeForDemand, restoreArchivedHome } from "./lib/archived-home-restore.js";
@@ -163,6 +165,17 @@ export function ownerVmLabels(environment: string, ownerUid: string): Record<str
     "octogee-environment": environment,
     purpose: "octogee-computer",
   };
+}
+
+export const REBUILD_VM_PURPOSE = "octogee-rebuild-candidate";
+
+function rebuildVmLabels(environment: string, ownerUid: string): Record<string, string> {
+  return { ...ownerVmLabels(environment, ownerUid), purpose: REBUILD_VM_PURPOSE };
+}
+
+function rebuildVmName(environment: string, ownerUid: string, gatewayId: string): string {
+  const suffix = createHash("sha256").update(JSON.stringify([ownerUid, gatewayId])).digest("hex").slice(0, 24);
+  return gatewayVmInstanceName(environment, `rebuild-${suffix}`);
 }
 
 function boundElsewhere(description: GatewayVmDescription, gatewayId: string): boolean {
@@ -409,7 +422,9 @@ async function readVmDeploymentPrerequisiteError(deps: VmLifecycleDeps, gatewayI
   if (!description) {
     const ownerUid = nonEmptyString((await deps.store.gateways.roots.get(gatewayId))?.ownerUid);
     if (!ownerUid) return `gateway ${gatewayId}: a gce-vm isolated gateway needs an owner`;
-    description = await deps.vm.findByLabels(ownerVmLabels(deps.environment, ownerUid));
+    description = readDurableRebuildCandidateHome(data)
+      ? await deps.vm.find(rebuildVmName(deps.environment, ownerUid, gatewayId))
+      : await deps.vm.findByLabels(ownerVmLabels(deps.environment, ownerUid));
   }
   if (!description || description.status === "STOPPING") return null;
   const spec = data?.vmSpec ?? deps.vmSpec;
@@ -619,6 +634,37 @@ async function recordVmHome(deps: VmLifecycleDeps, input: { gatewayId: string; o
     }
     return home;
  }
+
+async function deleteOwnedRebuildVms(
+  deps: VmLifecycleDeps, ownerUid: string, candidates: readonly GatewayVmDescription[],
+  recordedDisks: readonly RetainedUserHome[], active: RetainedUserHome | null,
+): Promise<boolean> {
+  const disks = new Map<string, RetainedUserHome>();
+  for (const home of [...recordedDisks, ...(active ? [active] : [])]) disks.set(home.id, home);
+  const original = await deps.vm.findByLabels(ownerVmLabels(deps.environment, ownerUid));
+  const computers = original ? [...candidates, original] : candidates;
+  for (const vm of computers) {
+    const home = await deps.vm.retainHome(vm.name, vm.zone, ownerUid);
+    if (!disks.has(home.id)) {
+      await deps.store.transaction({ label: "durable-rebuild.inventory-owned-vm-home" }, async tx => {
+        const runtime = vm.gatewayId ? await tx.fleetRegistry.get(vm.gatewayId) : null;
+        const candidate = readDurableRebuildCandidateHome(runtime);
+        if (!runtime || !candidate || candidate.uid !== ownerUid || runtime.vm?.instanceId !== vm.instanceId ||
+            (candidate.instanceId && candidate.instanceId !== vm.instanceId) || (candidate.home && candidate.home.id !== home.id)) {
+          throw new Error("Unjournaled rebuild VM home must be inventoried before owner erasure");
+        }
+        await tx.fleetRegistry.patch(runtime.gatewayId, { vmHome: {
+          ...runtime.vmHome, durableRebuildCandidate: { ...candidate, instanceId: vm.instanceId, home },
+        } }, { revision: runtime.revision });
+      });
+      disks.set(home.id, home);
+    }
+    await deps.vm.delete(vm.name, vm.zone);
+  }
+  for (const home of disks.values()) await deps.vm.deleteRetainedHome(home, ownerUid);
+  await deps.store.users.records.patch(ownerUid, { home: { homeDisk: CLEAR } });
+  return true;
+}
 
 async function deleteOwnedVm(deps: VmLifecycleDeps, ownerUid: string): Promise<boolean> {
     let home = await readRetainedUserHome(deps.store, ownerUid);
@@ -1356,17 +1402,87 @@ async function locateOwnerVm(deps: VmLifecycleDeps, ownerUid: string, existing: 
   return recorded ?? deps.vm.findByLabels(ownerVmLabels(deps.environment, ownerUid));
 }
 
+async function ensureDurableRebuildVm(deps: VmLifecycleDeps, request: {
+  gatewayId: string; ownerUid: string; root: GatewayRoot | null; owner: PlatformUserRecord | null;
+  candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>;
+  input: CreateGatewayVmInput; spec: GatewayVmSpec;
+}, operations: EnsureVmOperations): Promise<GatewayVmState> {
+  const { gatewayId, root, owner, ownerUid, candidate, spec } = request;
+  if (root?.ownerUid !== ownerUid || root.gatewayClass !== "isolated" || root.desiredStatus !== "running" ||
+      root.retirementClaim || root.runtimeRestartFence || !owner || candidate.uid !== ownerUid) {
+    throw new Error("durable rebuild candidate owner or placement changed");
+  }
+  if (candidate.phase === "preparing") {
+    const source = await deps.store.gateways.assignments.get(candidate.sourceGatewayId, ownerUid);
+    const restore = owner.fences.restoreFence;
+    const isSource = owner.gateway?.gatewayId === candidate.sourceGatewayId && source?.epoch === candidate.sourceAssignmentEpoch;
+    const isFencedTarget = owner.gateway?.gatewayId === gatewayId && restore?.freshRuntimeStores === true &&
+      restore.fromGatewayId === candidate.sourceGatewayId && restore.gatewayId === gatewayId &&
+      restore.assignmentEpoch === candidate.sourceAssignmentEpoch + 1;
+    if (root.desiredRelease !== candidate.targetRelease.release || (!isSource && !isFencedTarget) ||
+        owner.home.homeArchive || owner.home.homeStorage || owner.home.homeMigration || owner.home.homeErasure) {
+      throw new Error("durable rebuild candidate source assignment or home custody changed");
+    }
+  } else if (owner.gateway?.gatewayId !== gatewayId && owner.activationLease?.targetGatewayId !== gatewayId) {
+    throw new Error("promoted durable rebuild VM is outside its active or parked placement");
+  }
+
+  const instanceName = rebuildVmName(deps.environment, ownerUid, gatewayId);
+  const input = { ...request.input, instanceName, labels: { ...request.input.labels, ...rebuildVmLabels(deps.environment, ownerUid) } };
+  let description = await deps.vm.find(instanceName);
+  if (!description) {
+    if (candidate.instanceId || candidate.home) throw new Error("durable rebuild VM disappeared with a retained home");
+    description = await operations.acquireVm(gatewayId, ownerUid, input);
+  }
+  const located = description;
+  if (located.name !== instanceName || located.gatewayId !== gatewayId || !located.instanceId ||
+      (candidate.instanceId && candidate.instanceId !== located.instanceId) ||
+      Object.entries(input.labels).some(([key, value]) => located.labels[key] !== value)) {
+    throw new Error("durable rebuild refuses to adopt another virtual machine");
+  }
+  if (TRANSITIONAL_STATUSES.has(description.status)) throw new Error("durable rebuild VM is still transitioning");
+  description = await operations.reconcileVmBinding(gatewayId, ownerUid, input, description);
+  const home = await deps.vm.retainHome(description.name, description.zone, ownerUid);
+  const activeHome = readDurableRebuildHomeDisk(owner.home.homeDisk);
+  if (candidate.phase === "preparing" &&
+      (activeHome?.id === home.id || activeHome?.source === home.source || home.name !== `${instanceName}-home`) ||
+      candidate.home && (candidate.home.id !== home.id || candidate.home.source !== home.source) ||
+      candidate.phase === "promoted" && (activeHome?.id !== home.id || activeHome.source !== home.source)) {
+    throw new Error("durable rebuild VM attached a different or source home disk");
+  }
+  if (PARKED_STATUSES.has(description.status)) {
+    if (candidate.phase === "promoted") await releaseParkedVm(deps.store, ownerUid);
+    description = await operations.wakeVm(gatewayId, description);
+  }
+  const state = stateFrom(description, deps.now(), null);
+  await deps.store.transaction({ label: "durable-rebuild.record-vm-home" }, async tx => {
+    const [runtime, currentRoot] = await Promise.all([tx.fleetRegistry.get(gatewayId), tx.gateways.roots.get(gatewayId)]);
+    const current = readDurableRebuildCandidateHome(runtime);
+    if (!runtime || currentRoot?.desiredStatus !== "running" || currentRoot.ownerUid !== ownerUid ||
+        !isDeepStrictEqual(current, candidate) || (runtime.vm?.instanceId && runtime.vm.instanceId !== state.instanceId)) {
+      throw new Error("durable rebuild candidate custody changed while allocating its VM");
+    }
+    await tx.fleetRegistry.patch(gatewayId, { runtime: "gce-vm", vmSpec: spec, vm: state,
+      vmHome: { ...runtime.vmHome, durableRebuildCandidate: { ...candidate, home, instanceId: state.instanceId } },
+    }, { revision: runtime.revision });
+  });
+  return state;
+}
+
 async function ensureBoundVm(deps: VmLifecycleDeps, request: {
   gatewayId: string; image: string; ownerUid: string | undefined; bridge: string;
 }, operations: EnsureVmOperations): Promise<GatewayVmState> {
   const { gatewayId, image, ownerUid, bridge } = request;
   if (!ownerUid) throw new Error(`gateway ${gatewayId}: a gce-vm isolated gateway needs an owner`);
   operations.assertNoneInFlight(gatewayId, ownerUid);
-  const [{ data, vm: existing }, owner] = await Promise.all([
-    readVmRecord(deps.store, gatewayId), deps.store.users.records.get(ownerUid),
+  const [{ data, vm: existing }, owner, root] = await Promise.all([
+    readVmRecord(deps.store, gatewayId), deps.store.users.records.get(ownerUid), deps.store.gateways.roots.get(gatewayId),
   ]);
   const spec = recordedSpecInConfiguredZones(data?.vmSpec, deps.vmSpec);
   const input = gatewayVmInstanceInput({ gatewayId, ownerUid, spec, environment: deps.environment, image, bridgeIp: bridge });
+  if (readDurableRebuildRetiredHome(data)) throw new Error("retired durable rebuild source home cannot resume");
+  const candidate = readDurableRebuildCandidateHome(data);
+  if (candidate) return ensureDurableRebuildVm(deps, { gatewayId, ownerUid, root, owner, candidate, input, spec }, operations);
   const archive = unhandledHomeArchive(owner);
   if (archive) return ensureSnapshotBackedVm(deps, { gatewayId, ownerUid, spec, input, archive }, operations);
   let description = await locateOwnerVm(deps, ownerUid, existing);
@@ -1536,7 +1652,9 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
       : parkedCheckpointFrom(data?.vmHome);
     const state = await parkVmInstance(deps, gatewayId, description, vm, { reason: "idle", note: ` (checkpoint ${checkpoint.outcome})` });
     const parked: ParkedVmState = { ...state, parkedCheckpoint: checkpoint };
-    await recordParkedVm(deps, gatewayId, ownerUid, parked, (await readVmRecord(deps.store, gatewayId)).data);
+    if (!readDurableRebuildRetiredHome(data) && readDurableRebuildCandidateHome(data)?.phase !== "preparing") {
+      await recordParkedVm(deps, gatewayId, ownerUid, parked, (await readVmRecord(deps.store, gatewayId)).data);
+    }
     return parked;
   }
 
@@ -1549,9 +1667,11 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
 
   async function recoverUnreachable(gatewayId: string): Promise<void> {
     const { data, vm } = await readVmRecord(deps.store, gatewayId);
+    if (readDurableRebuildRetiredHome(data)) return;
     if (!(await mayRecoverUnreachable(gatewayId, data?.runtime, vm))) return;
     const description = vm ? await deps.vm.describe(vm.instanceName, vm.zone) : null;
     if (!description) {
+      if (readDurableRebuildCandidateHome(data)) throw new Error("durable rebuild VM requires its own home recovery");
       await recoverMissingReplacement(deps, { gatewayId, data, vm, ensureVm });
       return;
     }
@@ -1611,6 +1731,10 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     },
     replaceStoppedVm: async (gatewayId, operationId, assertAuthority, options) => {
       pauses.assertNoneInFlight(gatewayId, options?.forceOwnerUid);
+      const { data } = await readVmRecord(deps.store, gatewayId);
+      if (readDurableRebuildCandidateHome(data) || readDurableRebuildRetiredHome(data)) {
+        throw new Error("durable rebuild VM replacement requires custody-aware home recovery");
+      }
       return replaceStoppedVm(deps, gatewayId, operationId, assertAuthority, options);
     },
     deleteVm: (ownerUid) => creations.deleting(ownerUid, async () => {

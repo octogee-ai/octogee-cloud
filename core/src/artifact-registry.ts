@@ -283,6 +283,7 @@ export interface ReleaseDigestManifest {
   manifestDigest: string;
   openclawVersion: string;
   openclawSourceSha?: string;
+  openclawUpstreamRef?: string;
   repository: string;
   surfaces: {
     gateway: Record<string, string>;
@@ -321,6 +322,7 @@ export interface ResolvedGatewayRelease {
   readonly manifestDigest: string;
   readonly openclawVersion: string;
   readonly openclawSourceSha: string | null;
+  readonly openclawUpstreamRef?: string;
   readonly payloadHash: string;
   readonly payload: ReleasePayload;
   readonly artifact: GatewayArtifact;
@@ -382,6 +384,7 @@ export async function resolveImmutableGatewayRelease(
     manifestDigest: manifest.manifestDigest,
     openclawVersion: manifest.openclawVersion,
     openclawSourceSha: manifest.openclawSourceSha ?? null,
+    ...(manifest.openclawUpstreamRef === undefined ? {} : { openclawUpstreamRef: manifest.openclawUpstreamRef }),
     payloadHash: releasePayloadHash(payload),
     payload,
     artifact: gatewayArtifactFromReleasePayload(payload),
@@ -515,6 +518,12 @@ function validateReleaseDigestManifest(input: unknown, manifestDigest: string, e
   ) {
     throw new Error("release digest manifest openclawSourceSha is invalid");
   }
+  const upstreamRef = manifest.openclawUpstreamRef;
+  if (upstreamRef !== undefined && (typeof manifest.openclawSourceSha !== "string" ||
+      (upstreamRef !== "main" && (typeof upstreamRef !== "string" || !/^v\d{4}\.\d+\.\d+$/u.test(upstreamRef) ||
+        upstreamRef !== `v${manifest.openclawVersion}`)))) {
+    throw new Error("release digest manifest openclawUpstreamRef is invalid");
+  }
   if (manifest.repository !== expectedRepository) {
     throw new Error("release digest manifest repository does not match CENTRAL Artifact Registry");
   }
@@ -541,6 +550,7 @@ function validateReleaseDigestManifest(input: unknown, manifestDigest: string, e
     ...(typeof manifest.openclawSourceSha === "string"
       ? { openclawSourceSha: manifest.openclawSourceSha }
       : {}),
+    ...(typeof upstreamRef === "string" ? { openclawUpstreamRef: upstreamRef } : {}),
     repository: expectedRepository,
     surfaces: { gateway, platform: parseSurface("platform") },
     ...(manifest.desktopImage === undefined ? {} : { desktopImage: manifest.desktopImage }),
@@ -558,6 +568,7 @@ function validateResolvedReleaseDigestManifest(
       ...(manifest.openclawSourceSha
         ? { openclawSourceSha: manifest.openclawSourceSha }
         : {}),
+      ...(manifest.openclawUpstreamRef === undefined ? {} : { openclawUpstreamRef: manifest.openclawUpstreamRef }),
       repository: manifest.repository,
       surfaces: manifest.surfaces,
     },

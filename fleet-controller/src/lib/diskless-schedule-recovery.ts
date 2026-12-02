@@ -62,6 +62,7 @@ export function planDisklessScheduleRecovery(input: {
   migrationId: string;
   requesterProfileId: string | null;
   owner: ScheduleOwner;
+  requireReauthorization?: boolean;
 }) {
   const snapshot = parseScheduleCheckpoint(input.snapshot);
   if (!snapshot || snapshot.operationId !== input.migrationId) throw new Error("Invalid saved diskless scheduler checkpoint");
@@ -71,7 +72,8 @@ export function planDisklessScheduleRecovery(input: {
   const scratch = new Map(snapshot.scratch.map(entry => [entry.jobId, entry.content]));
   for (const job of snapshot.jobs) {
     const source = record(record(job.operatorSource)?.source);
-    if (source?.kind !== "gateway" || (input.requesterProfileId !== null && record(source.snapshot)?.profileId === input.requesterProfileId)) {
+    if (!input.requireReauthorization && (source?.kind !== "gateway" ||
+        (input.requesterProfileId !== null && record(source.snapshot)?.profileId === input.requesterProfileId))) {
       jobs.push(job);
       continue;
     }

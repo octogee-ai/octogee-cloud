@@ -86,6 +86,14 @@ export declare function listAgentImportSourceAgents(source: unknown): Array<{
 }>;
 export declare function buildAgentImportConfigArtifacts(source: unknown, selectedAgentId: string): AgentImportConfigArtifacts;
 export declare function validateAgentImportConfigArtifacts(value: unknown): AgentImportConfigArtifacts;
+export declare const PORTABLE_AGENT_RUNTIME_FIELDS: readonly ["bootstrapMaxChars", "bootstrapTotalMaxChars", "thinkingDefault", "verboseDefault", "timeoutSeconds"];
+export declare function portableAgentPreferenceConfig(config: Record<string, unknown>, agentIds: readonly string[]): {
+    agents: {
+        entries: {
+            [k: string]: Record<string, unknown>;
+        };
+    };
+};
 export declare function planAgentImportConfig(input: AgentImportConfigArtifacts, options: {
     doctorOutcome: AgentImportDoctorOutcome;
     sourceHeartbeat?: AgentImportPortableAgent["heartbeat"];

@@ -1,4 +1,4 @@
-import express from "express";
+import express, { type Request, type Response } from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 
@@ -7,6 +7,7 @@ import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { RecordingDocuments } from "../test-helpers/recording-documents.js";
 import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
+import { handleFreshRuntimeStoreRequest } from "./fleet-broker/fresh-runtime-stores.js";
 
 const GATEWAY = "isolated-a";
 const UID = "uid-alice";
@@ -250,5 +251,73 @@ describe("an isolated source's anchor read at pre-sync, before quiesce", () => {
     const response = await read(outbound);
     expect(response.status, JSON.stringify(response.body)).toBe(200);
     expect(response.body.anchors).toEqual([ANCHOR, ARCHIVED]);
+  });
+});
+
+describe("fresh runtime store restore", () => {
+  const attempt = {
+    uid: UID, slug: "alice", gatewayId: GATEWAY, fromGatewayId: TARGET, operationId: OPERATION,
+    assignmentEpoch: 1, attemptId: "restore-1", claimStartedAt: NOW - 40, phase: "dispatched",
+    freshRuntimeStores: true, targetRelease: { release: 1, openclawSourceSha: "a".repeat(40), payloadHash: "b".repeat(64) },
+  };
+  const restore = { uid: UID, freshRuntimeStoreRestore: { migrationId: MIGRATION, assignmentEpoch: 1, attemptId: "restore-1" },
+    configuredAgentIds: [ANCHOR.agentId] };
+  const next = { ...ANCHOR, storeId: "6b7e0f4c-5c0d-4f43-9a55-0b8f1f6f2a10", schema: "octogee_agent_6b7e0f4c5c0d4f43" };
+
+  async function freshFixture(options: Options = {}) {
+    const f = await fixture({ ...options, root: { liveRelease: 1, gatewayClass: "shared", imageProfile: "shared",
+      ownerUid: null, builderSlug: null, ...options.root } });
+    await f.store.fleetRegistry.patch(GATEWAY, { openclawHealthyBuild: attempt.targetRelease.openclawSourceSha,
+      kubernetes: { status: "ready", totalPods: 1, readyPods: 1, observedAt: NOW - 500,
+        pods: [{ name: POD_NAME, uid: POD_UID, nodeName: "node-a", replicaSetUid: "rs-a", instanceId: null, nodePool: null }] } });
+    await f.store.gateways.assignments.put({ ...ASSIGNMENT, updatedByOperationId: OPERATION, epoch: 1 });
+    await f.store.users.records.setFence(UID, "restoreFence", attempt);
+    await f.store.users.agentStores.put(UID, {
+      kind: "agent", ...ANCHOR, gatewayId: TARGET, generation: null, assignmentEpoch: 0, recordedAt: NOW - 100,
+    });
+    await f.store.journal.operations.create({
+      id: OPERATION, kind: "migrate-user", status: "running", origin: "operator", createdBy: "owner",
+      createdAt: NOW - 100, startedAt: NOW - 40, completedAt: null, steps: [], cutoverCommittedAt: NOW - 30,
+      input: { fromGatewayId: TARGET, toGatewayId: GATEWAY, uid: UID, userSlug: "alice", durableRebuild: true },
+      restoreAttempt: attempt,
+    });
+    const call = async (body: Record<string, unknown>, anchors?: typeof ANCHOR[]) => {
+      const req = {
+        body: { ...body, ...SCOPE }, boundTenant: { kind: "gateway", gatewayId: GATEWAY, podName: POD_NAME, podUid: options.boundUid ?? POD_UID },
+      } as Request;
+      const result = { status: 200, body: undefined as unknown };
+      const res = {
+        req,
+        status: (code: number) => { result.status = code; return res; },
+        json: (value: unknown) => { result.body = value; return res; },
+        end: () => res,
+      } as Response;
+      await handleFreshRuntimeStoreRequest(f.store, req, res, NOW, anchors ? () => ({
+        configuredAgentIds: new Set([ANCHOR.agentId]), anchors, state: null, auxiliary: [],
+      }) : undefined);
+      return result;
+    };
+    return { store: f.store, call };
+  }
+
+  it("never hands out the old anchor, archives it and binds an idempotent complete fresh set", async () => {
+    const f = await freshFixture();
+    expect((await f.call(restore)).body).toMatchObject({ anchors: [], freshRuntimeStoreState: "new" });
+    expect((await f.call(restore)).body).toMatchObject({ anchors: [], freshRuntimeStoreState: "staging" });
+    expect((await f.call(restore, [ANCHOR])).status).toBe(409);
+    expect((await f.call(restore, [next])).status).toBe(204);
+    expect((await f.call(restore, [next])).status).toBe(204);
+    expect((await f.call(restore)).body).toMatchObject({ anchors: [next], freshRuntimeStoreState: "bound" });
+    expect((await f.store.users.agentStores.list(UID))[0]).toMatchObject({ ...next, gatewayId: GATEWAY, assignmentEpoch: 1 });
+    expect((await f.store.journal.operations.get(OPERATION))?.restoreAttempt).toMatchObject({
+      freshRuntimeStoreReceipt: { podUid: POD_UID, sourceAnchors: [{ ...ANCHOR, gatewayId: TARGET }], anchors: [next] },
+    });
+  });
+
+  it("refuses a different destination pod or assignment epoch", async () => {
+    const changed = await freshFixture({ boundUid: OTHER_POD });
+    expect((await changed.call(restore)).status).toBe(403);
+    const scoped = await freshFixture();
+    expect((await scoped.call({ ...restore, freshRuntimeStoreRestore: { ...restore.freshRuntimeStoreRestore, assignmentEpoch: 2 } })).status).toBe(403);
   });
 });

@@ -41,11 +41,13 @@ import { prepareNativeVmReturn, releaseNativeReturnSourceRecoveryHold } from "./
 import { retireNativeSchedulerBeforeStage } from "./lib/native-scheduler-retirement.js";
 import { createAbandonedNativeSchedulerRecovery } from "./lib/native-return-scheduler-recovery.js";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import {
   GLM_GATEWAYS_COLLECTION,
   resolveGatewayRuntime,
   isOperationAuditRow,
   isolatedGatewayServiceAccountName,
+  gatewayVmPodName,
   resolveGatewayClass,
   isGatewayClass,
   isGatewayProfile,
@@ -103,6 +105,7 @@ import {
 import {
   fleetControllerMayMarkGatewayLive,
   gatewayImageFor,
+  gatewayImageIn,
   gatewayReleaseAuthorizesChartDrift,
   gatewayUpsertOptsFromRelease,
   markLiveRuntimePatch,
@@ -125,6 +128,7 @@ import {
   type SurgeUserHandoffDeps,
   type SurgeUserHandoffResult,
   type SurgeReadyFleetState,
+  type SurgePod,
 } from "./surge-user-handoff.js";
 
 import { readSurgeAssignments } from "./surge-orphan-assignment.js";
@@ -178,6 +182,9 @@ import {
 } from "./operation-retry.js";
 import { createAddGatewayHandler } from "./handlers/add-gateway.js";
 import { createMigrateUserHandler, type MigrateUserDeps } from "./handlers/migrate-user.js";
+import { immutableImageDigest, readVerifiedGatewayOpenClawBuild } from "./lib/verified-openclaw-build.js";
+import { normalizeDurableConfigOmissions, commitDurableRebuild, readDurableRebuildProgress, readSharedRebuildAgentIds, saveDurableRebuild, setDurableRebuildSourceAdmission } from "@octogee/core/durable-user-rebuild";
+import { createPlannedRebuildWriters } from "./lib/planned-rebuild-writers.js";
 import type { NativeReturnBackupReaders, NativeReturnVerifiedBackup } from "./lib/held-native-return-backup.js";
 import type { ReconcileHeldNativeOfflineSource } from "./lib/held-native-return-worker.js";
 import { assertHeldNativeOfflineSourceClaimable, type HeldNativeOriginalRestartWitness, type HeldNativeReturnSelection, type HeldNativeStoppedOriginalWitness } from "@octogee/core/fleet-state";
@@ -296,7 +303,7 @@ import {
   operatorKeyIdentityFromEnvironment,
   type IdentityProvider,
 } from "@octogee/core/identity-provider";
-import { createMigrationClient } from "@octogee/core/fleet-migration-client";
+import { createMigrationClient, requestDurableRebuildPreflight } from "@octogee/core/fleet-migration-client";
 import { strandedSourceGatewayCalls } from "@octogee/core/stranded-source-restore";
 import {
   userMigrationV2GatewayRootFence,
@@ -310,6 +317,7 @@ import {
   commitCutoverAtomic,
   commitDisklessSharedRecovery,
   readDisklessActivationWriterExcluded,
+  readDisklessSharedFreshPreflight,
   readUserRestoreAuthoritySnapshot,
   markAssignmentState,
   markSharedSurgeForwardRecovery,
@@ -2328,6 +2336,31 @@ function progressJournalDeps(store: PlatformStateStore, logFn: (message: string)
   return { store, log: logFn };
 }
 
+async function assertVerifiedSurgeOpenClawBuild(
+  store: GatewayStateReader,
+  input: { gatewayId: string; sourcePod: SurgePod; targetPod: SurgePod },
+): Promise<void> {
+  const { gatewayId, sourcePod, targetPod } = input;
+  const root = await store.gateways.roots.get(gatewayId);
+  const [source, target, runtime] = await Promise.all([
+    readGatewayArtifactInStore(store, gatewayId, root?.liveRelease ?? null),
+    readGatewayArtifactInStore(store, gatewayId, root?.desiredRelease ?? null),
+    store.fleetRegistry.get(gatewayId),
+  ]);
+  const familyDigest = immutableImageDigest(source?.imageTag);
+  const sourceImage = root && source ? gatewayImageIn(root, source) : null;
+  const targetImage = root && target ? gatewayImageIn(root, target) : null;
+  const sourceDigest = immutableImageDigest(sourceImage?.imageTag);
+  const targetDigest = immutableImageDigest(targetImage?.imageTag);
+  if (!source?.openclawSourceSha || source.openclawSourceSha !== target?.openclawSourceSha ||
+      source.openclawSourceSha !== runtime?.openclawHealthyBuild || !familyDigest ||
+      familyDigest !== immutableImageDigest(target.imageTag) || !sourceDigest || sourceDigest !== targetDigest || !sourcePod.gatewayContainerRunning ||
+      sourceDigest !== immutableImageDigest(sourcePod.image) || !targetDigest || !targetPod.gatewayContainerRunning ||
+      targetDigest !== immutableImageDigest(targetPod.image)) {
+    throw new Error("Surge handoff requires the same verified OpenClaw build on source and target. Placement otherwise requires durable rebuild.");
+  }
+}
+
 function buildSurgeHandoffDeps(input: {
   store: PlatformStateStore;
   runKubectl: KubectlSubprocess;
@@ -2356,6 +2389,7 @@ function buildSurgeHandoffDeps(input: {
       claimCrashLoopEviction(store, { gatewayId, imageTag, pod, now: Date.now() }),
     readAssignments: (gatewayId, liveRoster) =>
       readSurgeAssignments({ store, gatewayId, ...(liveRoster ? { liveRoster } : {}), now: Date.now(), log }),
+    assertLiveHandoffBuild: request => assertVerifiedSurgeOpenClawBuild(store, request),
     readSystemConfigCommit: (pod) => readPodSystemConfigCommit(runKubectl, NAMESPACE, pod),
     markSharedSurgeForwardRecovery: (assignment) => markSharedSurgeForwardRecovery({ store, log }, assignment),
     rebindSharedSurgeForwardRecovery: (assignment) => rebindSharedSurgeForwardRecovery({ store, log }, assignment),
@@ -2866,6 +2900,21 @@ function createMigrationClientUser(
       resolveGatewayUrl: resolveSync,
       log: logFn,
       prepareAgentStores,
+      ...(prepareAgentStores ? { prepareFreshAgentStores: async (authority) => {
+        const { uid, gatewayId, slug } = authority;
+        await prepareAgentStores(gatewayId, slug, {
+          expectedUserUid: uid, freshRuntimeStores: true,
+          assertCurrent: async () => {
+            const [current, operation] = await Promise.all([
+              readUserRestoreAuthoritySnapshot({ store }, { uid, gatewayId, slug }),
+              store.journal.operations.get(authority.operationId),
+            ]);
+            if (!isDeepStrictEqual(current, authority) || operation?.restoreAttempt?.freshRuntimeStores !== true) {
+              throw new Error("Fresh runtime store credential authority changed");
+            }
+          },
+        });
+      } } : {}),
       resolveTransferAttemptForCleanup: input => readTransferAttemptForCleanup({ store, namespace: NAMESPACE, now: Date.now, runCommand: createSubprocessCommandRunner() }, input),
       transferState: async (request) => {
         if (request.mode === "final" && !prepareAgentStores) throw new Error("Final agent-store transfer requires ownership preparation");
@@ -3120,7 +3169,100 @@ async function buildHandlers(
     listPods: gatewayId => listSurgePods(spawnKubectl, NAMESPACE, gatewayId),
     readVmReady: probeVmReady,
   });
+  const plannedSharedSourceEndpoint = async (gatewayId: string, podUid: string) => {
+    const snapshot = await listSurgePods(spawnKubectl, NAMESPACE, gatewayId);
+    const [pod] = snapshot.pods;
+    if (snapshot.pods.length !== 1 || snapshot.observedPodUids.length !== 1 ||
+        pod?.uid !== podUid || !pod.ready || !pod.gatewayContainerRunning || pod.terminating || pod.crashLooping) {
+      throw new Error("durable rebuild Shared source no longer owns the sole ready pod");
+    }
+    return pod;
+  };
+  const plannedTargetEndpoint = async (gatewayId: string, instanceId: string) => {
+    const snapshot = await recoveryTargetEndpoints(gatewayId);
+    const [target] = snapshot.pods;
+    if (snapshot.pods.length !== 1 || snapshot.observedPodUids.length !== 1 ||
+        target?.uid !== gatewayVmPodName(gatewayId, instanceId) || target.terminating || target.crashLooping) {
+      throw new Error("durable rebuild target no longer owns the held endpoint");
+    }
+    return target;
+  };
+  const plannedWriters = GATEWAY_VM_SPEC ? createPlannedRebuildWriters(createGatewayComputeClient(store, logFn)) : null;
   const migrateUser = createMigrateUserHandler({
+    ...(plannedWriters ? { plannedRebuild: {
+      sourceClient: async (input, writer) => {
+        const gatewayId = input.fromGatewayId;
+        const url = "podUid" in writer
+          ? await plannedSharedSourceEndpoint(gatewayId, writer.podUid).then(pod =>
+              `http://${pod.podIP.includes(":") ? `[${pod.podIP}]` : pod.podIP}:${FLEET_CONTROLLER_PORT}`)
+          : await resolveGatewayFleetUrl(store, gatewayId);
+        return createMigrationClientUser(store, privateKey, logFn, fleetOps.prepareMigrationAgentStores)(() => url);
+      },
+      readProgress: (input, allowCancelled) => readDurableRebuildProgress(store, input, allowCancelled),
+      setSourceAdmission: (input, source, state) => setDurableRebuildSourceAdmission(store, input, source, state, Date.now()),
+      verifyFreshCandidate: async (input, writers) => {
+        const disks = await plannedWriters.verifyFreshCandidate(input, writers);
+        const target = await plannedTargetEndpoint(input.toGatewayId, writers.target.instanceId);
+        const progress = await readDurableRebuildProgress(store, input);
+        if (progress.saved || !isDeepStrictEqual(progress.writers, writers)) {
+          throw new Error("durable rebuild placement changed before target reservation");
+        }
+        await recoveryTargetTransport.holdTargetOpenClaw!({
+          gatewayId: input.toGatewayId, slug: input.slug, operationId: `mig-${input.operationId}`,
+          targetPod: target, reserveTarget: true,
+        });
+        return disks;
+      },
+      releaseFailedCandidate: async input => {
+        const progress = await readDurableRebuildProgress(store, input, true);
+        if (progress.saved) throw new Error("durable rebuild target reservation cannot be released after source save");
+        const target = await plannedTargetEndpoint(input.toGatewayId, progress.writers.target.instanceId);
+        await recoveryTargetTransport.unreserveTargetOpenClaw!({
+          gatewayId: input.toGatewayId, slug: input.slug, operationId: `mig-${input.operationId}`, targetPod: target,
+        });
+      },
+      save: (input, checkpoint) => saveDurableRebuild(store, input, checkpoint, Date.now()),
+      excludeAndCommit: (input, source) => runGatewayRuntimeExclusive(async () => {
+        const progress = await readDurableRebuildProgress(store, input);
+        if (!progress.saved || !progress.disks || !isDeepStrictEqual(progress.writers.source, source)) {
+          throw new Error("durable rebuild has no saved source to exclude");
+        }
+        await plannedWriters.verifyTargetDisks(input, progress.writers.target, progress.disks);
+        if ("podUid" in source) {
+          if (progress.committed) {
+            if (!progress.exclusion) throw new Error("durable rebuild Shared source has no journaled exclusion");
+            return commitDurableRebuild(store, input, progress.exclusion, Date.now());
+          }
+          const pod = await plannedSharedSourceEndpoint(input.fromGatewayId, source.podUid);
+          const agentIds = await readSharedRebuildAgentIds(store, input.uid, input.slug);
+          await callUnmountRpc(store, {
+            privateKey, gatewayId: input.fromGatewayId, slug: input.slug, log: logFn,
+            migrationId: `mig-${input.operationId}`, agentStoreErasure: { podUid: source.podUid, agentIds },
+          });
+          const confirmed = await plannedSharedSourceEndpoint(input.fromGatewayId, source.podUid);
+          const health = await recoveryTargetTransport.readPodHealth(confirmed, input.fromGatewayId);
+          if (pod.podIP !== confirmed.podIP || !health || health.status !== "ready" ||
+              health.mountedCustomers.includes(input.slug) || health.migratingIn?.includes(input.slug)) {
+            throw new Error("durable rebuild Shared source still reports the tenant mounted");
+          }
+          await plannedWriters.verifyTargetDisks(input, progress.writers.target, progress.disks);
+          return commitDurableRebuild(store, input, { podUid: source.podUid, excludedAgentIds: agentIds }, Date.now());
+        }
+        await plannedWriters.excludeSource(input, source);
+        await plannedWriters.verifyTargetDisks(input, progress.writers.target, progress.disks);
+        return commitDurableRebuild(store, input, source, Date.now());
+      }),
+      verifyFreshStoreReceipt: async input => {
+        const operation = await store.journal.operations.get(input.operationId);
+        const intent = operation?.restoreAttempt;
+        const receipt = intent?.freshRuntimeStoreReceipt as { boundAt?: unknown; anchors?: unknown } | undefined;
+        if (operation?.startedAt !== input.claimStartedAt || operation?.status !== "running" ||
+            intent?.gatewayId !== input.toGatewayId || intent.freshRuntimeStores !== true ||
+            !Number.isSafeInteger(receipt?.boundAt) || !Array.isArray(receipt?.anchors) || !receipt.anchors.length) {
+          throw new Error("durable rebuild target has not proven fresh runtime stores");
+        }
+      },
+    } } : {}),
     reconcileHeldNativeReturn: fleetOps.reconcileHeldNativeReturn,
     reconcileHeldNativeOfflineReturn: fleetOps.reconcileHeldNativeOfflineReturn,
     recoverCompensatingNativeReturn: fleetOps.recoverCompensatingNativeReturn,
@@ -3176,6 +3318,22 @@ async function buildHandlers(
       gatewayId, privateKey, privateProjectCoachSlug: slug, timeoutMs: GATEWAY_HEALTH_TIMEOUT_MS,
       fetchImpl: fetch, newRequestId: randomUUID,
     }),
+    preflightDisklessSharedRecovery: async input => {
+      const expected = await readDisklessSharedFreshPreflight(cutoverDeps, input);
+      if (!expected) return undefined;
+      const gatewayUrl = await resolveGatewayFleetUrl(store, input.toGatewayId);
+      if (!gatewayUrl) throw new Error("Diskless Shared compatibility target disappeared");
+      const response = await requestDurableRebuildPreflight({
+        gatewayUrl, privateKey, gatewayId: input.toGatewayId, uid: input.uid, slug: input.slug,
+        migrationId: input.migrationId, expectedSystemConfigCommit: expected.configRevision,
+        targetOpenClawSourceSha: input.targetRelease.openclawSourceSha, disklessShared: {
+          fromGatewayId: input.fromGatewayId, targetRelease: input.targetRelease, claimStartedAt: input.claimStartedAt,
+        },
+      });
+      const configOmissions = normalizeDurableConfigOmissions(response.skippedSettings);
+      if (!configOmissions) throw new Error("Diskless Shared target returned invalid config omissions");
+      return { ...expected, configOmissions };
+    },
     commitDisklessSharedRecovery: input => commitDisklessSharedRecovery(cutoverDeps, input),
     readExcludedDisklessActivation: input => readDisklessActivationWriterExcluded(store, input),
     readDisklessRestoreAuthority: scope => readUserRestoreAuthoritySnapshot({ store }, scope),
@@ -3183,8 +3341,10 @@ async function buildHandlers(
     saveScheduleTransfer: (uid, doc) => store.users.scheduleTransfers.put(uid, doc),
     recordScheduleRestore: (uid, migrationId, restore) => store.users.scheduleTransfers.patch(uid, migrationId, restore),
     readGatewaySystemConfigCommit: (gatewayId) => readGatewaySystemConfigCommit(store, gatewayId),
-    readOpenClawBuild: async (gatewayId, release) =>
-      (await readGatewayArtifactInStore(store, gatewayId, release))?.openclawSourceSha ?? null,
+    readOpenClawBuild: (gatewayId, release, allowHeldTarget) => readVerifiedGatewayOpenClawBuild(store, gatewayId, release, {
+      listClusterPods: id => listSurgePods(spawnKubectl, NAMESPACE, id),
+      ...(allowHeldTarget ? { allowHeldTarget: true } : {}),
+    }),
     commitCutover: async (commit) => {
       await commitCutoverAtomic(
         cutoverDeps,
@@ -3431,6 +3591,9 @@ async function buildHandlers(
     },
     activateDesiredRelease: input => activateGatewayDesiredRelease(
       store, input, Date.now, fleetOps.requiresInitialGatewayRelease, fleetOps.checkGatewayRolloutActivation,
+      (tx, id, release) => readVerifiedGatewayOpenClawBuild(tx, id, release, {
+        listClusterPods: gatewayId => listSurgePods(spawnKubectl, NAMESPACE, gatewayId),
+      }),
     ),
     requestReconcileTick: (gatewayId) => requestReconcileTickRef.fire?.(gatewayId),
     releaseRecordTimeoutMs: 60_000,

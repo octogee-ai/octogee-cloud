@@ -28,6 +28,7 @@ export interface SurgeReadyFleetState {
 
 export interface SurgePod {
   image?: string;
+  gatewayContainerRunning?: true;
   checkpointRelease?: number;
   uid: string;
   name: string;
@@ -192,6 +193,7 @@ export interface SurgeUserHandoffDeps {
     operationId: string;
     targetPod: SurgePod;
   }) => Promise<void>;
+  assertLiveHandoffBuild: (input: { gatewayId: string; sourcePod: SurgePod; targetPod: SurgePod }) => Promise<void>;
   readSystemConfigCommit: (pod: SurgePod) => Promise<string>;
   releaseTarget: (input: {
     gatewayId: string;
@@ -1300,6 +1302,7 @@ async function migrateAssignmentsAndReleaseTarget(
   },
 ): Promise<void> {
   const { input, assignments, sourcePod, targetPod, ownedBy, observedPodUids } = context;
+  if (assignments.length > 0) await deps.assertLiveHandoffBuild({ gatewayId: input.gatewayId, sourcePod, targetPod });
   await rebindSharedForwardTargets(deps, context);
   if (await sharedSourceNeedsRecovery(deps, context)) return;
   await restoreAbandonedSurgeAssignments(

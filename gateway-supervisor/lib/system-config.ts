@@ -10,6 +10,8 @@ import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import * as fs from "fs";
 import * as path from "path";
+import * as os from "node:os";
+import { assertPrivateRuntimeConfig, mergeProjectedConfigEdits, preferencesSnapshot, type ConfigProjectionOmission } from "./durable-config-projection.js";
 
 import { acquireSystemConfigSyncLeaseSync } from "@octogee/core/system-config-mutation-lease";
 
@@ -733,6 +735,15 @@ function refreshSystemConfigRepo(
     log(`[system_config] fetch failed for ${slug}/${systemConfigRepoName()}`);
     return false;
   }
+  const projected = readProjectedConfigState(path.dirname(dir), slug);
+  if (projected) {
+    const head = gitExec(dir, GIT_REV_PARSE_HEAD, sshKey);
+    const remote = gitExec(dir, ["rev-parse", "origin/main"], sshKey);
+    if (head !== projected.revision || remote !== head || projected.pending) {
+      throw new Error("Projected system config requires a reconciled durable revision before boot");
+    }
+    return true;
+  }
   if (!restoreIsolatedRuntimeProjection(slug, dir, env, sshKey, log)) return false;
   if (gitExec(dir, ["merge", "--ff-only", "origin/main"], sshKey) === null) {
     log(`[system_config] reused checkout is not a fast-forward for ${slug}/${systemConfigRepoName()}`);
@@ -1129,6 +1140,11 @@ async function restoreSystemConfigCheckout(
 
   const configPath = path.join(repoDir, OPENCLAW_CONFIG_FILENAME);
   let seeded = false;
+  if (readProjectedConfigState(openclawDir, slug)) {
+    const config = readTrackedConfigObject(fs.readFileSync(configPath, "utf8"));
+    if (!config) throw new Error("Projected runtime config is unavailable");
+    return { seeded, restored: true, configPath };
+  }
   if (!fs.existsSync(configPath)) {
     if (repositoryHasHead(slug, repoDir)) {
       const recovery = recoverRestoredSystemConfig(slug, openclawDir, repoDir, env, opts);
@@ -1190,6 +1206,42 @@ export function readDurableSystemConfigHeadForSlug(
     throw new Error(`durable system config head unavailable for ${slug}`);
   }
   return head;
+}
+
+export function readDurableConfigForProjection(
+  slug: string, expectedCommit: string, openclawDir: string, { requireLocal = false } = {},
+): UnknownRecord {
+  if (!isValidUsername(slug) || !GIT_SHA_RE.test(expectedCommit)) throw new Error("Invalid durable system config source");
+  const keyPath = userSshKeyPath(slug);
+  const config = (repo: string) => {
+    const bytes = readSystemConfigCommitBlob(repo, expectedCommit, OPENCLAW_CONFIG_FILENAME);
+    if (readDurableSystemConfigHeadForSlug(slug, { openclawDir }) !== expectedCommit) {
+      throw new Error("Durable system config revision changed");
+    }
+    const value = bytes && readTrackedConfigObject(bytes.toString("utf8"));
+    if (!value) throw new Error("Durable system config has no accepted object at the requested revision");
+    return value;
+  };
+  const checkout = systemConfigDir(openclawDir);
+  if (fs.existsSync(path.join(checkout, ".git"))) {
+    if (gitExec(checkout, GIT_REV_PARSE_HEAD, keyPath) !== expectedCommit) {
+      throw new Error("Local durable system config revision changed");
+    }
+    return config(checkout);
+  }
+
+  if (requireLocal) throw new Error("Destination has no local durable system config checkout");
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-system-config-"));
+  try {
+    if (gitExec(temporary, ["init", "-q"]) === null ||
+        gitExec(temporary, ["fetch", "--depth=1", remoteUrl(slug), MAIN_REF], keyPath) === null ||
+        gitExec(temporary, ["rev-parse", "FETCH_HEAD"], keyPath) !== expectedCommit) {
+      throw new Error("Could not fetch the acknowledged durable system config revision");
+    }
+    return config(temporary);
+  } finally {
+    fs.rmSync(temporary, { recursive: true, force: true });
+  }
 }
 
 function inspectRemoteRelation(
@@ -1732,6 +1784,190 @@ function commitValidatedCandidate(
     : committedPushSuccess(context, source, stagedFingerprint);
 }
 
+type ProjectedConfigState = {
+  slug: string;
+  revision: string;
+  agentIds: string[];
+  effective: UnknownRecord;
+  omissions: ConfigProjectionOmission[];
+  pending?: { commit: string; effective: UnknownRecord };
+};
+
+function projectedConfigPath(openclawDir: string): string {
+  return path.join(openclawDir, ".durable-config-projection.json");
+}
+
+function readProjectedConfigState(openclawDir: string, slug: string): ProjectedConfigState | undefined {
+  try {
+    const state = JSON.parse(fs.readFileSync(projectedConfigPath(openclawDir), "utf8")) as ProjectedConfigState;
+    if (state.slug !== slug || typeof state.revision !== "string" || !GIT_SHA_RE.test(state.revision) ||
+        !Array.isArray(state.agentIds) || state.agentIds.some((id) => typeof id !== "string" || !agentIdBelongsToConfigOwner(id, slug)) ||
+        !asRecord(state.effective) || !Array.isArray(state.omissions) ||
+        state.omissions.some(omission => typeof omission?.path !== "string" || omission.reason !== "target_rejected") || (state.pending && (!GIT_SHA_RE.test(state.pending.commit) || !asRecord(state.pending.effective)))) {
+      throw new Error("Durable config projection state is malformed");
+    }
+    return state;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function configRestoreReceiptPath(openclawDir: string, migrationId: string): string {
+  const id = createHash("sha256").update(migrationId).digest("hex");
+  return path.join(openclawDir, ".durable-config-restore", id + ".json");
+}
+
+export function recordConfigRestoreOmissions(
+  openclawDir: string, migrationId: string, slug: string, revision: string, omissions: ConfigProjectionOmission[],
+): void {
+  const receipt = configRestoreReceiptPath(openclawDir, migrationId);
+  fs.mkdirSync(path.dirname(receipt), { recursive: true, mode: 0o700 });
+  atomicWrite(receipt, JSON.stringify({ slug, revision, omissions }));
+}
+
+export function readConfigRestoreOmissions(
+  openclawDir: string, migrationId: string, slug: string, revision: string,
+): ConfigProjectionOmission[] {
+  const receipt = JSON.parse(fs.readFileSync(configRestoreReceiptPath(openclawDir, migrationId), "utf8"));
+  if (receipt.slug !== slug || receipt.revision !== revision || !Array.isArray(receipt.omissions) ||
+      receipt.omissions.some((item: unknown) => typeof asRecord(item)?.path !== "string" || asRecord(item)?.reason !== "target_rejected")) {
+    throw new Error("Restored Shared config projection receipt changed");
+  }
+  return receipt.omissions;
+}
+
+export function readDurableConfigProjectionOmissions(
+  openclawDir: string, slug: string, acceptedRevision: string,
+): ConfigProjectionOmission[] {
+  const state = readProjectedConfigState(openclawDir, slug);
+  if (!state || state.revision !== acceptedRevision || state.pending) {
+    throw new Error("Restored config projection receipt is missing or no longer current");
+  }
+  return state.omissions;
+}
+
+export function hasDurableConfigProjection(openclawDir: string, slug: string): boolean {
+  return readProjectedConfigState(openclawDir, slug) !== undefined;
+}
+
+function agentIdBelongsToConfigOwner(id: string, slug: string): boolean {
+  const owner = parseAgentId(id);
+  return owner.kind !== "unknown" && owner.username === slug;
+}
+
+function writeProjectedConfigState(openclawDir: string, state: ProjectedConfigState): void {
+  atomicWrite(projectedConfigPath(openclawDir), JSON.stringify(state));
+}
+
+export function recordDurableConfigProjection(
+  openclawDir: string, slug: string, revision: string, agentIds: readonly string[], effective: UnknownRecord,
+  omissions: ConfigProjectionOmission[] = [],
+): void {
+  if (!isValidUsername(slug) || !GIT_SHA_RE.test(revision) ||
+      agentIds.some((id) => !agentIdBelongsToConfigOwner(id, slug))) {
+    throw new Error("Invalid durable config projection identity");
+  }
+  const state = readProjectedConfigState(openclawDir, slug);
+  if (state && (state.revision !== revision || state.pending)) {
+    throw new Error("Durable config projection has unrecognized writer state");
+  }
+  writeProjectedConfigState(openclawDir, {
+    slug, revision, agentIds: [...agentIds], effective: preferencesSnapshot(effective, agentIds), omissions,
+  });
+}
+
+function stageProjectedPreferenceCommit(
+  context: SystemConfigSyncContext, updated: UnknownRecord, parent: string,
+): string | null {
+  const { execGit, keyPath, repoDir } = context;
+  const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-config-edit-"));
+  const stage = () => {
+    const config = path.join(temporary, OPENCLAW_CONFIG_FILENAME);
+    fs.writeFileSync(config, `${JSON.stringify(updated, null, 2)}\n`, { mode: 0o600 });
+    const blob = execGit(repoDir, ["hash-object", "-w", config], keyPath);
+    if (!blob || !GIT_SHA_RE.test(blob) ||
+        execGit(repoDir, ["read-tree", parent], keyPath) === null ||
+        execGit(repoDir, ["update-index", "--cacheinfo", `100644,${blob},${OPENCLAW_CONFIG_FILENAME}`], keyPath) === null) return null;
+    const tree = execGit(repoDir, ["write-tree"], keyPath);
+    if (!tree || !GIT_SHA_RE.test(tree)) return null;
+    const source = context.opts.source ?? "auto-watch";
+    const [, ...message] = attributedCommitArgs(`${source}: sync durable OpenClaw preferences`, source, context.env);
+    const commit = execGit(repoDir, ["commit-tree", tree, "-p", parent, ...message], keyPath);
+    return commit && GIT_SHA_RE.test(commit) ? commit : null;
+  };
+  let commit: string | null;
+  let indexRestored: boolean;
+  try {
+    commit = stage();
+  } finally {
+    indexRestored = execGit(repoDir, ["read-tree", parent], keyPath) !== null;
+    fs.rmSync(temporary, { recursive: true, force: true });
+    if (!indexRestored) context.log(`[system_config] ${context.slug}: projected config index reset failed`);
+  }
+  if (!indexRestored) throw new Error("Could not reset the system config index to its accepted revision");
+  return commit;
+}
+
+function projectedSyncFailure(context: SystemConfigSyncContext, errorCode: string): SystemConfigSyncResult {
+  recordSyncError(context.openclawDir, errorCode, context.now);
+  context.log(`[system_config] ${context.slug}: projected preference sync failed (${errorCode})`);
+  return { pushed: false, committed: false, pending: true, errorCode, processedFingerprint: context.initialFingerprint };
+}
+
+function syncProjectedPreferences(context: SystemConfigSyncContext, state: ProjectedConfigState): SystemConfigSyncResult {
+  const { execGit, repoDir, keyPath, openclawDir, repoConfigPath } = context;
+  const expected = context.opts.expectedRemoteCommit;
+  if (expected && expected !== state.revision) return projectedSyncFailure(context, "projected-revision-mismatch");
+  const head = execGit(repoDir, GIT_REV_PARSE_HEAD, keyPath);
+  let remote = remoteHeadFromLsRemote(execGit(repoDir, ["ls-remote", "origin", MAIN_REF], keyPath));
+  if (!remote || (remote !== state.revision && remote !== state.pending?.commit) ||
+      (head !== state.revision && head !== state.pending?.commit)) {
+    return projectedSyncFailure(context, "projected-revision-mismatch");
+  }
+  if (!state.pending) {
+    const bytes = acceptedCommitBlobReader(context)(repoDir, state.revision, OPENCLAW_CONFIG_FILENAME);
+    const desired = bytes && readTrackedConfigObject(bytes.toString("utf8"));
+    const effective = fs.existsSync(repoConfigPath) && readTrackedConfigObject(fs.readFileSync(repoConfigPath, "utf8"));
+    if (!desired || !effective) return projectedSyncFailure(context, "projected-config-invalid");
+    const edits = mergeProjectedConfigEdits(desired, state.effective, effective, state.agentIds);
+    if (!isDeepStrictEqual(edits, desired)) {
+      try {
+        assertPlatformInvariants(effective, context.env);
+        if (context.opts.validateConfig) context.opts.validateConfig(repoConfigPath);
+        else assertPrivateRuntimeConfig(openclawDir, effective);
+      } catch {
+        return { ...projectedSyncFailure(context, "projected-edit-rejected"), rejected: true };
+      }
+      if (systemConfigFingerprint(repoConfigPath) !== context.initialFingerprint) {
+        return projectedSyncFailure(context, "projected-config-changed");
+      }
+      const commit = stageProjectedPreferenceCommit(context, edits, state.revision);
+      if (!commit) return projectedSyncFailure(context, "projected-commit-failed");
+      state.pending = { commit, effective: preferencesSnapshot(effective, state.agentIds) };
+      writeProjectedConfigState(openclawDir, state);
+    }
+  }
+  if (state.pending) {
+    const { commit, effective } = state.pending;
+    if (remote !== commit) {
+      execGit(repoDir, ["push", `--force-with-lease=${MAIN_REF}:${state.revision}`, "origin", `${commit}:${MAIN_REF}`], keyPath);
+      remote = remoteHeadFromLsRemote(execGit(repoDir, ["ls-remote", "origin", MAIN_REF], keyPath));
+    }
+    if (remote !== commit) return projectedSyncFailure(context, "projected-push-unconfirmed");
+    if ((head !== commit && execGit(repoDir, ["update-ref", "HEAD", commit, state.revision], keyPath) === null) ||
+        execGit(repoDir, ["read-tree", commit], keyPath) === null) {
+      return projectedSyncFailure(context, "projected-checkout-reconcile-failed");
+    }
+    writeProjectedConfigState(openclawDir, { slug: state.slug, revision: commit, agentIds: state.agentIds, effective, omissions: state.omissions });
+  }
+  const acceptedCommit = state.pending?.commit ?? state.revision;
+  const configHash = systemConfigFingerprint(repoConfigPath);
+  if (configHash !== context.initialFingerprint) return projectedSyncFailure(context, "projected-config-changed");
+  recordSyncSuccess(openclawDir, acceptedCommit, configHash, context.env, context.now);
+  return { committed: !!state.pending, pushed: true, acceptedCommit, configHash, processedFingerprint: configHash };
+}
+
 function syncPreparedSystemConfig(context: SystemConfigSyncContext): SystemConfigSyncResult {
   const { repoConfigPath, repoDir, execGit, keyPath } = context;
   if (!fs.existsSync(repoConfigPath)) {
@@ -1804,6 +2040,13 @@ function syncSystemConfigUnlocked(
   const keyPath = (opts.userSshKeyPath ?? userSshKeyPath)(slug);
   const now = opts.now ?? (() => new Date());
   const env = opts.env ?? process.env;
+  const projected = readProjectedConfigState(openclawDir, slug);
+  if (projected) {
+    return syncProjectedPreferences({
+      slug, opts, pushWhenClean, log: opts.log ?? defaultLog, now, env, openclawDir, repoDir, repoConfigPath,
+      initialFingerprint: systemConfigFingerprint(repoConfigPath), execGit, keyPath,
+    }, projected);
+  }
   const convergenceFailure = convergeExpectedRemoteSystemConfig(slug, opts, {
     openclawDir,
     repoDir,
@@ -1958,6 +2201,15 @@ export function auditSystemConfigForSlug(
   const execGit = opts.gitExec ?? gitExec;
   const keyPath = (opts.userSshKeyPath ?? userSshKeyPath)(slug);
   const gitState = readSystemConfigAuditGitState(repoDir, configPath, keyPath, execGit);
+  const projection = readProjectedConfigState(openclawDir, slug);
+  if (projection && completeAuditGitState(gitState)) {
+    const config = readTrackedConfigObject(fs.readFileSync(configPath, "utf8"));
+    const needsSync = !config || !!projection.pending || gitState.head !== projection.revision ||
+      gitState.remoteHead !== projection.revision ||
+      !isDeepStrictEqual(preferencesSnapshot(config, projection.agentIds), projection.effective);
+    return { state: needsSync ? "dirty" : "clean", needsSync, head: gitState.head, remoteHead: gitState.remoteHead,
+      configHash: gitState.configHash, worktreeDirty: needsSync };
+  }
   if (!completeAuditGitState(gitState)) return unavailableAuditResult(gitState);
   const { head, remoteHead, headTree, indexTree, worktree, configHash } = gitState;
   if (auditHasRemoteConflict(repoDir, keyPath, execGit, head, remoteHead)) {

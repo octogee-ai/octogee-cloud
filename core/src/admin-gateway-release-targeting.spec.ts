@@ -29,6 +29,7 @@ const MANIFEST_B: ReleaseDigestManifest = {
   manifestDigest: MANIFEST_DIGEST,
   openclawVersion: "2026.11.11",
   openclawSourceSha: OPENCLAW_SHA_B,
+  openclawUpstreamRef: "main",
   repository: REPO,
   surfaces: {
     gateway: {
@@ -165,6 +166,7 @@ describe("GET /gateway-releases/:sourceSha", () => {
       manifestDigest: MANIFEST_DIGEST,
       openclawVersion: "2026.11.11",
       openclawSourceSha: OPENCLAW_SHA_B,
+      openclawUpstreamRef: "main",
       payloadHash: releasePayloadHash(PAYLOAD_B),
       payload: PAYLOAD_B,
     });

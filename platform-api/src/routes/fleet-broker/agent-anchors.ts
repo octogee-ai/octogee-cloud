@@ -13,6 +13,11 @@ import { configuredUserCredentialBootstrapAllowed, projectGatewayMutableConfigFo
 import { FORBIDDEN, type GatewayBinding, type IsolatedRuntimeStateScope, boundGateway, configuredUserBootstrapRequest, requireConfiguredIsolatedRuntimeState } from "./auth.js";
 import type { ResolvedFleetBrokerRouteDeps } from "./deps.js";
 import { runBrokered } from "./shared.js";
+import { freshRuntimeStoreRequest, handleFreshRuntimeStoreRequest } from "./fresh-runtime-stores.js";
+
+function hasFreshRuntimeStoreFence(user: PlatformUserRecord | null): boolean {
+  return (user?.fences.restoreFence as { freshRuntimeStores?: unknown } | undefined)?.freshRuntimeStores === true;
+}
 
 interface SharedAgentAnchorScope {
   sharedToShared?: true;
@@ -91,6 +96,14 @@ async function requireAgentAnchorScope(store: PlatformStateStore, req: Request, 
   const request = configuredUserBootstrapRequest(bound.gatewayId, bound.podName, req.body);
   if (!request) { res.status(403).json(FORBIDDEN); return null; }
   const gateway = await store.gateways.roots.get(bound.gatewayId);
+  const uid = req.body?.uid ?? bound.ownerUid ?? gateway?.ownerUid;
+  if (validAnchorUid(uid)) {
+    const user = await store.users.records.get(uid);
+    if (hasFreshRuntimeStoreFence(user)) {
+      res.status(403).json(FORBIDDEN);
+      return null;
+    }
+  }
   if (projectGatewayDesiredRootForGateway(gateway, bound.gatewayId)?.gatewayClass !== "shared") {
     if (!migrationAnchorRequest(req)) return requireNonMigratingIsolatedAgentAnchorScope(store, req, res, { bound, gateway, slug: request.slug }, now);
     if (!req.path.endsWith("/read")) { res.status(403).json(FORBIDDEN); return null; }
@@ -380,6 +393,7 @@ async function recordAgentAnchors(
       tx.gateways.roots.get(scope.gatewayId),
       tx.workspaces.projects.list(scope.slug),
     ]);
+    if (hasFreshRuntimeStoreFence(userRecord)) throw new SharedAgentAnchorCustodyError("Fresh runtime store restore is fenced");
     await assertConfiguredAnchorCustody(tx, scope, { gateway, existing, report }, now());
     const canPrune = userAgentAnchorPruningAllowed(scope, userRecord, assignment);
     const archived = archivedProjectAgentIds(scope, projects);
@@ -463,6 +477,7 @@ async function recordSharedAgentAnchors(
       tx.gateways.assignments.get(scope.gatewayId, scope.uid), tx.users.agentStores.list(scope.uid),
       tx.workspaces.projects.list(scope.slug),
     ]);
+    if (hasFreshRuntimeStoreFence(userRecord)) throw new SharedAgentAnchorCustodyError("Fresh runtime store restore is fenced");
     const current = sharedAnchorMigrationBound(scope)
       ? await recheckSharedAnchorMigration(tx, scope)
       : sharedAgentAnchorScopeCurrent(scope, gateway, userRecord, assignment);
@@ -546,6 +561,7 @@ export function installAgentAnchorRoutes(router: Router, deps: ResolvedFleetBrok
   const { store } = deps;
 
   router.post("/agent-anchors/report", async (req, res) => {
+    if (freshRuntimeStoreRequest(req)) return handleFreshRuntimeStoreRequest(store, req, res, deps.now(), reportedAgentAnchors);
     const scope = await requireAgentAnchorScope(store, req, res, deps.now());
     if (!scope) return;
     const report = reportedAgentAnchors(scope.slug, req.body);
@@ -573,6 +589,7 @@ export function installAgentAnchorRoutes(router: Router, deps: ResolvedFleetBrok
   });
 
   router.post("/agent-anchors/read", async (req, res) => {
+    if (freshRuntimeStoreRequest(req)) return handleFreshRuntimeStoreRequest(store, req, res, deps.now());
     const scope = await requireAgentAnchorScope(store, req, res, deps.now());
     if (!scope) return;
     await runBrokered(res, async () => {

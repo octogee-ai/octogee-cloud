@@ -185,7 +185,9 @@ export function createFleetControllerRequestedFlush(input: FleetControllerReques
     if (nativeReturn && (!input.isolated || !isIsolatedGatewayClassValue(input.gatewayClass) || input.builderSlug !== slug || expectedSystemConfigCommit)) {
       throw new Error("native return requires the configured user and a full-home checkpoint, not a config transfer");
     }
-    const syncSystemConfig = nativeReturn ? undefined : createFleetFlushSystemConfigSync({
+    const syncSystemConfig = nativeReturn ? undefined : reason === "shared-durable-rebuild" && !input.isolated
+      ? createFleetSystemConfigVerifyFlush(slug, undefined, input.readAcceptedCommit)
+      : createFleetFlushSystemConfigSync({
       slug,
       builderSlug: input.builderSlug,
       isolated: input.isolated,

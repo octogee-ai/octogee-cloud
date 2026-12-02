@@ -4,7 +4,7 @@ import { isGatewayVmBootRecoverySample } from "@octogee/shared/types/glm";
 import { assertGatewayRuntimeMutationUnfencedInStore, isolatedRuntimeMutationFenced } from "../gateway-retirement-claim.js";
 import { readGatewayArtifactInStore } from "../gateway-live-release.js";
 import { readSharedGatewayPoolConfigInStore } from "../shared-gateway-pool-read.js";
-import { GUEST_RELEASE_MODE, guestReleaseImagesMatch, guestReleaseInstalled, hasCompleteGuestRelease } from "./guest-release.js";
+import { GUEST_RELEASE_MODE, sameIsolatedOpenClawBuild, guestReleaseImagesMatch, guestReleaseInstalled, hasCompleteGuestRelease } from "./guest-release.js";
 import { userAllowsInteractiveAccess } from "./lease.js";
 export const PARKED_PREWARM_KIND = "prewarm-gateway";
 export const ACTIVE_PARKED_PREWARM_STATUSES = ["pending", "running"];
@@ -223,6 +223,8 @@ export async function startParkedGatewayPrewarm(store, operation, now, sourceVm)
         if (request.mode === GUEST_RELEASE_MODE && !guestDisks)
             return { state: "ineligible" };
         const sameRelease = release.payloadHash === releasePayloadHash(payload);
+        if (!sameRelease && !sameIsolatedOpenClawBuild(release.payload, payload))
+            return { state: "ineligible" };
         const claim = {
             release: sameRelease ? root.liveRelease : root.latestRelease + 1,
             previousRelease: root.liveRelease, previousInstanceId: instanceId,

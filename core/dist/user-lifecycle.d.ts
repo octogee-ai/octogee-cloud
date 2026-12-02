@@ -1,5 +1,5 @@
 import type { AgentModelSelections } from "@octogee/shared/types/agent-models";
-import type { SchedulerMigrationRequest, SchedulerMigrationResult, CustomerSnapshot } from "@octogee/shared/types/fleet-controller";
+import type { SchedulerMigrationRequest, SchedulerMigrationResult, CustomerSnapshot, RuntimeConfigRestoreOmission } from "@octogee/shared/types/fleet-controller";
 import type { FleetBrokerProjectCheckoutScope, FleetBrokerProjectAgent, FleetBrokerProjectRestore, FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import type { ProjectRepoSource } from "@octogee/shared/types/project";
 import type { MigrationActivationManifest, MigrationSourceIdentityCustody } from "./migration-activation-manifest.js";
@@ -215,6 +215,9 @@ export interface UserLifecycleAdapter {
         runtimePublication?: AddUserOptions["runtimePublication"];
         beforeRuntimePublish?: () => Promise<void>;
         migrationId?: string;
+        expectedSystemConfigCommit?: string;
+        freshRuntimeStores?: true;
+        reportConfigProjection?: (omissions: RuntimeConfigRestoreOmission[]) => void;
     }) => Promise<{
         elapsedMs: number;
         appliedFingerprint?: string;
