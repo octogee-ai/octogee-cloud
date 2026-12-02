@@ -263,6 +263,25 @@ describe("gitStatus / gitDiff / gitLog (real git)", () => {
     expect(r.entries[0].ts).toBeGreaterThan(0);
   });
 
+  it("log: every entry of a multi-commit history has a bare sha and its own subject", async () => {
+    const history = await makeRepo();
+    try {
+      for (const subject of ["second commit", "third commit"]) {
+        git(history, ["commit", "--allow-empty", "-m", subject]);
+      }
+      const r = await gitLog(history);
+      expect(r.ok).toBe(true);
+      if (!r.ok) return;
+      expect(r.entries.map((entry) => entry.subject)).toEqual(["third commit", "second commit", "initial"]);
+      for (const entry of r.entries) expect(entry.sha).toMatch(/^[0-9a-f]{40}$/);
+      expect(r.entries.map((entry) => entry.sha)).toEqual(
+        gitOutput(history, ["rev-list", "HEAD"]).split("\n"),
+      );
+    } finally {
+      await fs.rm(history, { recursive: true, force: true });
+    }
+  });
+
   it("status: NOT_A_REPO error when called against a non-git dir", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "noregit-"));
     try {

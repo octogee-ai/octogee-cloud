@@ -16,7 +16,7 @@ interface Group {
 }
 
 const REPO_ROOT = path.resolve(__dirname, "../..");
-const DATABASE_RESOURCE = 'monitored_resource="firestore.googleapis.com/Database"';
+const DATABASE_RESOURCE = 'monitored_resource="firestore_instance"';
 
 let firestoreRules: Record<string, Rule>;
 
