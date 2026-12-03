@@ -702,13 +702,20 @@ export interface SharedReplacementSupersession {
 }
 
 async function hasNoActiveSharedPlacementFence(tx: PlatformStateTransaction, user: PlatformUserRecord): Promise<boolean> {
-  const { pendingNativeSchedulerRetirement: rawRetirement, ...fences } = user.fences;
-  if (unsettledUserFences(fences).length) return false;
-  if (rawRetirement === undefined) return true;
-  const retired = record(rawRetirement);
-  if (!retired || !completedRetainedReturnMatchesUser(retired, user)) return false;
+  const { pendingNativeSchedulerRetirement: _retirement, ...fences } = user.fences;
+  return !unsettledUserFences(fences).length && await readNativeSchedulerRetirementCustody(tx, user) !== "unconfirmed";
+}
+
+export async function readNativeSchedulerRetirementCustody(
+  tx: PlatformStateTransaction, user: PlatformUserRecord,
+): Promise<"confirmed" | "unconfirmed" | "missing-journal"> {
+  const raw = user.fences.pendingNativeSchedulerRetirement;
+  if (raw === undefined) return "confirmed";
+  const retired = record(raw);
+  if (!retired || !completedRetainedReturnMatchesUser(retired, user)) return "unconfirmed";
   const operation = await tx.journal.operations.get(retired.returnOperationId as string);
-  return operation === null || completedRetainedReturnMatchesJournal(retired, operation);
+  if (operation === null) return "missing-journal";
+  return completedRetainedReturnMatchesJournal(retired, operation) ? "confirmed" : "unconfirmed";
 }
 
 function completedRetainedReturnMatchesUser(retired: Record<string, unknown>, user: PlatformUserRecord): boolean {
@@ -723,12 +730,18 @@ function completedRetainedReturnMatchesUser(retired: Record<string, unknown>, us
 }
 
 function completedRetainedReturnMatchesJournal(retired: Record<string, unknown>, operation: OperationRecord): boolean {
-  const { uid, slug, migrationId, sourceGatewayId, sharedGatewayId, cutoverCommittedAt } = retired;
+  const { uid, slug, migrationId, sourceGatewayId, sharedGatewayId, completedAt, cutoverCommittedAt } = retired;
   const handoff = operation.schedulerHandoff;
   return operation.kind === "migrate-user" && operation.status === "succeeded" && operation.cutoverCommittedAt === cutoverCommittedAt &&
+    journalCompletionCoversRetirement(operation.completedAt, completedAt) &&
     operation.input.uid === uid && operation.input.fromGatewayId === sourceGatewayId && operation.input.toGatewayId === sharedGatewayId &&
     !!handoff && handoff.migrationId === migrationId && handoff.uid === uid && handoff.slug === slug &&
     handoff.fromGatewayId === sourceGatewayId && handoff.toGatewayId === sharedGatewayId;
+}
+
+function journalCompletionCoversRetirement(journalCompletedAt: number | null, retiredCompletedAt: unknown): boolean {
+  return typeof journalCompletedAt === "number" && Number.isFinite(journalCompletedAt) &&
+    typeof retiredCompletedAt === "number" && journalCompletedAt >= retiredCompletedAt;
 }
 
 export function sharedReplacementPriorAttempt(operation: OperationRecord) {

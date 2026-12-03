@@ -88,6 +88,7 @@ export interface SharedReplacementSupersession {
     readonly at: number;
     readonly auditId: string;
 }
+export declare function readNativeSchedulerRetirementCustody(tx: PlatformStateTransaction, user: PlatformUserRecord): Promise<"confirmed" | "unconfirmed" | "missing-journal">;
 export declare function sharedReplacementPriorAttempt(operation: OperationRecord): {
     input: Record<string, unknown>;
     attempts: number;

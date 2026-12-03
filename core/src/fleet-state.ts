@@ -3,6 +3,7 @@ import { GATEWAY_UNREACHABLE_AFTER_MS, type ScheduleTransferDoc } from "@octogee
 import { workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { ephemeralSourceMatches, excludedDisklessActivation, excludedDisklessWriter } from "./isolated-gateway-lifecycle/ephemeral-recovery-state.js";
 import { parseWorkspaceCheckpoint, unsettledUserFences } from "./gateway-schedule-checkpoint.js";
+import { readNativeSchedulerRetirementCustody } from "./placement-migrations.js";
 import { promoteDurableRebuildHomeInTransaction, type DurableRebuildHomePromotion } from "./durable-rebuild-home.js";
 import { readSharedGatewayAutoscalingConfigInStore, readSharedGatewayPoolConfigInStore } from "./shared-gateway-pool-read.js";
 import { isDeepStrictEqual } from "node:util";
@@ -671,7 +672,13 @@ function freshRestoreGatewayMatches(gateway: GatewayRoot, input: UserRestoreInpu
 async function assertPlannedSharedRestoreWriter(
   tx: PlatformStateTransaction, current: UserRestoreAuthority, { request, fence, intent }: { request: Data; fence: Data; intent: Data }, now: number,
 ): Promise<void> {
-  const { gateway, operation } = current;
+  const { gateway, operation, user } = current;
+  const { pendingNativeSchedulerRetirement: _retirement, ...fences } = user.fences;
+  if (fences.migration?.operationId !== operation.id ||
+      unsettledUserFences(fences).some(name => name !== "migration" && name !== "restoreFence") ||
+      await readNativeSchedulerRetirementCustody(tx, user) !== "confirmed") {
+    throw new UserRestoreAuthorityUnavailableError("planned Shared restore fence or native retirement authority changed");
+  }
   const scope = recordOrEmpty(request.plannedSharedRestore);
   const { targetPodUid, targetPodName } = scope;
   const published = gateway?.ephemeralWriter;
