@@ -3105,6 +3105,20 @@ describe("fresh Builder restore process", () => {
     await expect(resume({ ...request, migrationId: "stale", phase: "ensure-process" })).rejects.toThrow("exact restored target");
   });
 
+  it("allows an unrelated same-build handoff after an earlier rebuild left its projection", async () => {
+    const pod = { version: 1 as const, podUid: "pod-1", targetPodUid: "pod-1", slug: "fixture-test",
+      role: "target" as const, mode: "permitted" as const, phase: "running" as const, migrationId: "ordinary-next" };
+    const resumer = createFreshBuilderResume({
+      gate: { status: async () => pod, claimTargetCompletion: vi.fn(), permit: vi.fn(), permitNormal: vi.fn(), releaseTarget: vi.fn() },
+      hasProjection: ({ migrationId }) => migrationId === "earlier-rebuild",
+      ownPodUid: () => pod.podUid, readiness: { released: async () => false, release: vi.fn() },
+      readServingAssignment: vi.fn(async () => true), assertHeldConfig: vi.fn(), waitForNative: vi.fn(),
+    });
+    await expect(resumer({ slug: pod.slug, migrationId: pod.migrationId, phase: "requires-explicit" })).resolves.toBe(false);
+    await expect(resumer({ slug: pod.slug, migrationId: "earlier-rebuild", phase: "ensure-process", assignmentEpoch: 8 }))
+      .rejects.toThrow("exact restored target");
+  });
+
   it.each(["held", "completing"] as const)("claims exact target completion and permits Native from %s", async (phase) => {
     const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" };
     const events: string[] = [];
