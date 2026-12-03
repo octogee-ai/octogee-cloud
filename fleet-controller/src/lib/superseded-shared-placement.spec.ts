@@ -1,6 +1,7 @@
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { continuousPlacementMigrationOperationId } from "@octogee/core/placement-migrations";
 import { expect, it } from "vitest";
+import { OPERATION_JOURNAL_RETENTION_MS } from "../operation-retry.js";
 import { reconcileSupersededSharedPlacement } from "./superseded-shared-placement.js";
 
 const fromGatewayId = "shared-aaaaaaaaaaaa";
@@ -46,7 +47,8 @@ it("closes only the obsolete intent after an active replacement pair changes, pr
   const {store,close} = fixture();
   await expect(close()).resolves.toBe("closed");
   await expect(close()).resolves.toBe("unaffected");
-  expect(await store.journal.operations.get(id)).toMatchObject({status:"failed",supersededBy:{targetGatewayId:replacement}});
+  expect(await store.journal.operations.get(id)).toMatchObject({ status: "failed", expireAt: 30 + OPERATION_JOURNAL_RETENTION_MS,
+    supersededBy: { targetGatewayId: replacement } });
   expect(await store.gateways.assignments.listForUid("alice")).toMatchObject([{state:"serving",gatewayId:fromGatewayId,epoch:3}]);
 });
 it("closes an already parked pre-arm attempt without unpark or claim and retains the audit evidence", async () => {

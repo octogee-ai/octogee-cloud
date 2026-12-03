@@ -3,6 +3,7 @@ import { buildOperationAuditIntent } from "@octogee/core/operation-audit";
 import { PLACEMENT_MIGRATION_ACTOR, continuousPlacementMigrationOperationId, sharedPlacementReplacementReady, sharedReplacementPriorAttempt, type SharedReplacementSupersession } from "@octogee/core/placement-migrations";
 import type { SharedPoolReplacement } from "@octogee/shared/types/shared-gateway-pool";
 import type { OperationRecord, PlatformStateTransaction, Stored } from "@octogee/core/platform-state";
+import { OPERATION_JOURNAL_RETENTION_MS } from "../operation-retry.js";
 import { untouchedSharedPlacementScope, verifiedSharedPlacementSource } from "./owner-activation-queue.js";
 
 function findSupersedingPair(replacements: readonly SharedPoolReplacement[] | undefined, source: string, target: string,
@@ -50,7 +51,7 @@ export async function reconcileSupersededSharedPlacement(tx: PlatformStateTransa
   await tx.journal.audits.create({ ...audit.document, id: audit.id, status: "completed", lifecycleStage: "action-completed",
     actionClaimId: audit.id, actionStartedAt: now, actionRecoveryCount: 0, completedAt: now, outcome: "completed" });
   await tx.journal.operations.patch(move.id, {
-    status: "failed", completedAt: now, error: "Shared replacement target changed before migration acquired runtime authority",
+    status: "failed", completedAt: now, expireAt: now + OPERATION_JOURNAL_RETENTION_MS, error: "Shared replacement target changed before migration acquired runtime authority",
     supersededBy: { ...marker },
     waitingOn: {clear:true}, nextAttemptAt: {clear:true}, queuedAt: {clear:true},
   }, {status:["pending"], startedAt:null, revision: move.revision});
