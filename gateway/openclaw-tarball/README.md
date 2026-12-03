@@ -235,9 +235,9 @@ node gateway/openclaw-tarball/qualify.mjs wait <installer build id> <postgres bu
   retained in the fleet (for the November 28 roll to `5850b4f4`, that was
   `e9c9cd30`, `openclaw-fork-ff0f8c62.tgz#1794261747834210`). The build uploads
   the qualified catalog as an artifact under
-  `gs://octogee-ci-source/openclaw-refresh/<sha12>/postgres-artifacts/`; when
-  the log reports `definitionsUnchanged=false`, commit that file and rebuild
-  `core/`.
+  `gs://octogee-ci-source/openclaw-refresh/<sha12>/postgres-artifacts/`.
+  Commit the qualified catalog and rebuild `core/` to sync the generated
+  catalog, including when only `sourceSha` changes.
 
 The pin roll installs the old and new builds in their own npm prefixes and runs
 `tests/specs/openclaw-state-pin-roll.spec.ts` against the disposable database,
@@ -483,6 +483,8 @@ objects were read back and verified at these exact generations.
 The [corrected-package PostgreSQL build](https://console.cloud.google.com/cloud-build/builds;region=us-central1/8ed1663c-7276-4f6b-8f64-d20b7dc75c9b)
 passed the retained-state upgrade. Its catalog matched the earlier qualified
 catalog byte for byte, with the same 11 routines, 15 triggers and 321 expressions.
+Core CI flagged the stale generated catalog. Rebuilding `core/` updated the
+`sourceSha` in `core/dist/agent-store-routines.json`.
 
 ### December 2 evening main refresh
 
