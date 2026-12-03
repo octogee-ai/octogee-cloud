@@ -49,6 +49,29 @@ function sourceIdentityMatches(anchor: FleetBrokerGatewayStateAnchor, fingerprin
     fingerprints.has(createHash("sha256").update(identity).digest("hex")));
 }
 
+function freshRestoreMarkerPath(stateDir: string, migrationId: string): string {
+  return path.join(stateDir, ".fresh-runtime-restore", createHash("sha256").update(migrationId).digest("hex"));
+}
+
+export async function hasExactFreshRestoreMarker(scope: {
+  stateDir: string; migrationId: string; slug: string; uid: string; assignmentEpoch?: number;
+}): Promise<boolean> {
+  const marker = freshRestoreMarkerPath(scope.stateDir, scope.migrationId);
+  await assertUserStorePath(scope.stateDir, marker);
+  try {
+    const stored = JSON.parse(await fs.readFile(marker, "utf8")) as {
+      uid?: string; attemptId?: string; assignmentEpoch?: number; agents?: string[];
+    } | null;
+    return stored?.uid === scope.uid && typeof stored.attemptId === "string" && stored.attemptId.length > 0 &&
+      Number.isSafeInteger(stored.assignmentEpoch) && (scope.assignmentEpoch === undefined || stored.assignmentEpoch === scope.assignmentEpoch) &&
+      Array.isArray(stored.agents) && stored.agents.length > 0 &&
+      stored.agents.every(agentId => typeof agentId === "string" && agentIdBelongsToSlug(agentId, scope.slug));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 async function retainFreshRestoreMarker(marker: string, target: unknown, missing: readonly boolean[]): Promise<void> {
   if (await absent(marker)) {
     if (missing.some(value => !value)) throw new Error("Fresh restore would attach an existing local agent store");
@@ -87,7 +110,7 @@ export async function prepareFreshRuntimeUserAgentAnchors(input: {
     throw new Error("Fresh runtime stores require the exact tenant roster");
   }
   const request = { uid, slug, configuredAgentIds: agentIds, freshRuntimeStoreRestore: { migrationId, assignmentEpoch, attemptId } };
-  const marker = path.join(stateDir, ".fresh-runtime-restore", createHash("sha256").update(migrationId).digest("hex"));
+  const marker = freshRestoreMarkerPath(stateDir, migrationId);
   await assertUserStorePath(stateDir, marker);
   const target = { attemptId, uid, assignmentEpoch, agents: agentIds };
   const missing = await Promise.all(agentIds.map(agentId => checkStoreFiles(stateDir, agentStorePath(stateDir, agentId))));
@@ -134,16 +157,23 @@ export async function prepareFreshRuntimeUserAgentAnchors(input: {
   };
 }
 
-export async function assertHeldFreshConfig(): Promise<void> {
-  const config = JSON.parse(await fs.readFile(OPENCLAW_CONFIG, "utf8")) as {
+export function assertHeldRestoreConfigContents(contents: string, restoredSlug?: string): void {
+  const config = JSON.parse(contents) as {
     cron?: { enabled?: boolean };
     channels?: Record<string, { enabled?: boolean; accounts?: Record<string, { enabled?: boolean }> }>;
   };
-  if (!isDeepStrictEqual(agentIdsFromConfig(config), [SAFE_DEFAULT_AGENT_ID]) || config.cron?.enabled !== false ||
+  const agents = agentIdsFromConfig(config);
+  const heldRoster = restoredSlug === undefined ? isDeepStrictEqual(agents, [SAFE_DEFAULT_AGENT_ID])
+    : agents.includes(SAFE_DEFAULT_AGENT_ID) && agents.every(agent => agent === SAFE_DEFAULT_AGENT_ID || agentIdBelongsToSlug(agent, restoredSlug));
+  if (!heldRoster || config.cron?.enabled !== false ||
       Object.values(config.channels ?? {}).some(channel => channel.enabled !== false ||
         Object.values(channel.accounts ?? {}).some(account => account.enabled !== false))) {
-    throw new Error("Fresh isolated restore requires a held gateway with only the local anchor and all effects disabled");
+    throw new Error("Fresh isolated restore requires a held gateway with its expected roster and all effects disabled");
   }
+}
+
+export async function assertHeldFreshConfig(restoredSlug?: string): Promise<void> {
+  assertHeldRestoreConfigContents(await fs.readFile(OPENCLAW_CONFIG, "utf8"), restoredSlug);
 }
 
 function sharedReleasedTenantMarker(stateDir: string, podUid: string, slug: string): string {

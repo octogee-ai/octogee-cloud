@@ -19,6 +19,7 @@ function happyClient(): MigrationClient & { calls: string[] } {
     }) as unknown as MigrationClient["schedules"],
     sourceActivationReadiness: vi.fn(async () => "ready" as const),
     resume: vi.fn(async () => undefined),
+    resumeFreshTarget: vi.fn(async () => { throw new Error("happyClient does not resume fresh targets"); }),
     restoreTarget: vi.fn(async ({ slug }) => {
       calls.push(`restore:${slug}`);
       return { migrationId: "m1", slug, restored: true, steps: ["clone-workspace-repo"] };

@@ -2,7 +2,7 @@ import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store"
 import { continuousPlacementMigrationOperationId } from "@octogee/core/placement-migrations";
 import { expect, it } from "vitest";
 import { OPERATION_JOURNAL_RETENTION_MS } from "../operation-retry.js";
-import { reconcileSupersededSharedPlacement } from "./superseded-shared-placement.js";
+import { proveSupersedableSharedDrainMove, reconcileSupersededSharedPlacement } from "./superseded-shared-placement.js";
 
 const fromGatewayId = "shared-aaaaaaaaaaaa";
 const toGatewayId = "shared-bbbbbbbbbbbb";
@@ -75,3 +75,19 @@ it.each([{ targetReady: false }, { replacementRuntime: "not-ready" }, { sourceSt
     await expect(close()).resolves.toBe("waiting");
     expect(await store.journal.operations.get(id)).toEqual(before);
   });
+
+it.each([
+  { options: {}, accepted: true },
+  { options: { wasParked: true }, accepted: true },
+  { options: { wasParked: true, incomplete: true }, accepted: false },
+  { options: { effect: true }, accepted: false },
+  { options: { otherRunning: true }, accepted: false },
+  { options: { otherAssignment: true }, accepted: false },
+  { options: { epoch: 4 }, accepted: false },
+])("proves the exact untouched current owner before creating the replacement %j", async ({ options, accepted }) => {
+  const { store } = fixture({ ...options, pair: toGatewayId });
+  const before = await store.journal.operations.get(id);
+  await expect(store.transaction({ label: "test.prove-old-drain", readOnly: true }, async tx =>
+    proveSupersedableSharedDrainMove(tx, (await tx.journal.operations.get(id))!))).resolves.toBe(accepted);
+  expect(await store.journal.operations.get(id)).toEqual(before);
+});

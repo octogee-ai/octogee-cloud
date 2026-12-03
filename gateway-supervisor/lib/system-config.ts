@@ -5,6 +5,7 @@ import { runOpenClaw, type OpenClawCommand } from "./openclaw-cli.js";
 import { redactSecrets } from "@octogee/shared/types/secret-redaction";
 import { clearMountedMarker } from "./local-default-agent-wired.js";
 import { disableSystemConfigWatch, isSystemConfigRuntimeProjection } from "./system-config-watch-state.js";
+import { assertHeldRestoreConfigContents } from "./fresh-runtime-stores.js";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
@@ -1208,8 +1209,115 @@ export function readDurableSystemConfigHeadForSlug(
   return head;
 }
 
+const HELD_RUNTIME_CONFIG_FILE = /^openclaw\.json(?:\.bak(?:\.\d+)?|\.last-good)?$/u;
+const SYSTEM_CONFIG_CHECKOUT_METADATA = [SYSTEM_CONFIG_METADATA_FILENAME, SYSTEM_CONFIG_GITIGNORE_FILENAME] as const;
+
+function readRegularHeldConfigFile(filePath: string): Buffer {
+  const file = fs.openSync(filePath, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(file);
+    if (!stat.isFile() || stat.nlink !== 1) throw new Error("Held system config has an unsafe local file");
+    return fs.readFileSync(file);
+  } finally {
+    fs.closeSync(file);
+  }
+}
+
+function readHeldSystemConfigBaseline(checkout: string, slug: string): Buffer {
+  const stateRoot = path.dirname(checkout);
+  if (!isSystemConfigRuntimeProjection(stateRoot, slug) ||
+      fs.realpathSync(checkout) !== path.join(fs.realpathSync(stateRoot), path.basename(checkout))) {
+    throw new Error("Held system config projection is unavailable");
+  }
+  for (const entry of fs.readdirSync(checkout, { withFileTypes: true })) {
+    if (entry.name === ".git" && entry.isDirectory()) continue;
+    if (!entry.isFile() || !(HELD_RUNTIME_CONFIG_FILE.test(entry.name) ||
+        SYSTEM_CONFIG_CHECKOUT_METADATA.some(name => name === entry.name))) {
+      throw new Error("Held system config contains unexpected local data");
+    }
+  }
+  const baseline = readRegularHeldConfigFile(path.join(checkout, OPENCLAW_CONFIG_FILENAME));
+  assertHeldRestoreConfigContents(baseline.toString("utf8"), slug);
+  return baseline;
+}
+
+function verifyHeldSystemConfigMetadata(destination: string, accepted: Buffer | null): void {
+  try {
+    const existing = readRegularHeldConfigFile(destination);
+    if (!accepted?.equals(existing)) {
+      throw new Error("Held system config durable metadata changed");
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (accepted) throw new Error("Held system config durable metadata is missing");
+  }
+}
+
+function retainHeldSystemConfigMetadata(source: string, checkout: string, expectedCommit: string, install: boolean): void {
+  for (const filename of SYSTEM_CONFIG_CHECKOUT_METADATA) {
+    const accepted = readSystemConfigCommitBlob(source, expectedCommit, filename);
+    const destination = path.join(checkout, filename);
+    if (accepted && install) {
+      try {
+        fs.writeFileSync(destination, accepted, { mode: 0o600, flag: "wx" });
+        continue;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      }
+    }
+    verifyHeldSystemConfigMetadata(destination, accepted);
+  }
+}
+
+function ensureHeldSystemConfigCheckout(slug: string, expectedCommit: string, openclawDir: string,
+  verify: (repo: string) => UnknownRecord): UnknownRecord {
+  const checkout = systemConfigDir(openclawDir);
+  const baseline = readHeldSystemConfigBaseline(checkout, slug);
+  const keyPath = userSshKeyPath(slug);
+  if (fs.existsSync(path.join(checkout, ".git"))) {
+    if (gitExec(checkout, GIT_REV_PARSE_HEAD, keyPath) !== expectedCommit) {
+      throw new Error("Local durable system config revision changed");
+    }
+    retainHeldSystemConfigMetadata(checkout, checkout, expectedCommit, false);
+    return verify(checkout);
+  }
+  if (readDurableSystemConfigHeadForSlug(slug, { openclawDir }) !== expectedCommit) {
+    throw new Error("Durable system config revision changed");
+  }
+  const staging = fs.mkdtempSync(path.join(openclawDir, ".held-system-config-"));
+  try {
+    const stagedCheckout = path.join(staging, "checkout");
+    const cloned = cloneOrReuseSystemConfigRepo(slug, stagedCheckout,
+      defaultSystemConfigTemplatePath(process.env), process.env, defaultLog);
+    if (!cloned || gitExec(stagedCheckout, GIT_REV_PARSE_HEAD, keyPath) !== expectedCommit) {
+      throw new Error("Could not retain the acknowledged durable system config checkout");
+    }
+    const accepted = verify(stagedCheckout);
+    if (!baseline.equals(readHeldSystemConfigBaseline(checkout, slug))) {
+      throw new Error("Held system config changed during checkout preparation");
+    }
+    const gitDir = path.join(checkout, ".git");
+    if (fs.lstatSync(gitDir, { throwIfNoEntry: false })) {
+      throw new Error("Held system config checkout appeared during preparation");
+    }
+    retainHeldSystemConfigMetadata(stagedCheckout, checkout, expectedCommit, true);
+    fs.renameSync(path.join(stagedCheckout, ".git"), gitDir);
+    return accepted;
+  } finally {
+    fs.rmSync(staging, { recursive: true, force: true });
+  }
+}
+
+function retainOrdinarySystemConfigCheckout(slug: string, expectedCommit: string, openclawDir: string, checkout: string, keyPath: string) {
+  if (readDurableSystemConfigHeadForSlug(slug, { openclawDir }) !== expectedCommit ||
+      !cloneOrReuseSystemConfigRepo(slug, checkout, defaultSystemConfigTemplatePath(process.env), process.env, defaultLog) ||
+      gitExec(checkout, GIT_REV_PARSE_HEAD, keyPath) !== expectedCommit) {
+    throw new Error("Could not retain the acknowledged durable system config checkout");
+  }
+}
+
 export function readDurableConfigForProjection(
-  slug: string, expectedCommit: string, openclawDir: string, { retainCheckout = false } = {},
+  slug: string, expectedCommit: string, openclawDir: string, { retainCheckout = false, heldRebuild = false } = {},
 ): UnknownRecord {
   if (!isValidUsername(slug) || !GIT_SHA_RE.test(expectedCommit)) throw new Error("Invalid durable system config source");
   const keyPath = userSshKeyPath(slug);
@@ -1222,6 +1330,7 @@ export function readDurableConfigForProjection(
     if (!value) throw new Error("Durable system config has no accepted object at the requested revision");
     return value;
   };
+  if (heldRebuild) return ensureHeldSystemConfigCheckout(slug, expectedCommit, openclawDir, config);
   const checkout = systemConfigDir(openclawDir);
   if (fs.existsSync(path.join(checkout, ".git"))) {
     if (gitExec(checkout, GIT_REV_PARSE_HEAD, keyPath) !== expectedCommit) {
@@ -1231,11 +1340,7 @@ export function readDurableConfigForProjection(
   }
 
   if (retainCheckout) {
-    if (readDurableSystemConfigHeadForSlug(slug, { openclawDir }) !== expectedCommit ||
-        !cloneOrReuseSystemConfigRepo(slug, checkout, defaultSystemConfigTemplatePath(process.env), process.env, defaultLog) ||
-        gitExec(checkout, GIT_REV_PARSE_HEAD, keyPath) !== expectedCommit) {
-      throw new Error("Could not retain the acknowledged durable system config checkout");
-    }
+    retainOrdinarySystemConfigCheckout(slug, expectedCommit, openclawDir, checkout, keyPath);
     return config(checkout);
   }
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-system-config-"));
@@ -1831,6 +1936,19 @@ export function recordConfigRestoreOmissions(
   const receipt = configRestoreReceiptPath(openclawDir, migrationId);
   fs.mkdirSync(path.dirname(receipt), { recursive: true, mode: 0o700 });
   atomicWrite(receipt, JSON.stringify({ slug, revision, omissions }));
+}
+
+export function hasSharedDurableConfigRestore(openclawDir: string, migrationId: string, slug: string): boolean {
+  try {
+    const receipt = JSON.parse(fs.readFileSync(configRestoreReceiptPath(openclawDir, migrationId), "utf8"));
+    if (receipt.slug !== slug || typeof receipt.revision !== "string" || !GIT_SHA_RE.test(receipt.revision)) {
+      throw new Error("Restored Shared config projection receipt changed");
+    }
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
 }
 
 export function readConfigRestoreOmissions(

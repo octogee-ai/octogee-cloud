@@ -34,6 +34,7 @@ import {
   createSchedulerReadyHandler,
   createScheduleTransferHandler,
   createResumeHandler,
+  createFreshTargetResumeHandler,
   createRestoreHandler,
   createHeldNativeSourceReconcileHandler,
   createUnmountHandler,
@@ -1118,6 +1119,28 @@ describe("held Native source maintenance admission", () => {
 });
 
 describe("createRestoreHandler", () => {
+  it("refuses to stamp a fresh Builder overlay when its restored mount marker is missing", async () => {
+    const uid = "uid-chris", slug = "chris", migrationId = "mig-1", expectedSystemConfigCommit = "a".repeat(40);
+    const restoreAuthority = { uid, slug, gatewayId: GATEWAY_ID, fromGatewayId: "old", migrationId,
+      assignmentEpoch: 2, operationId: "1", claimStartedAt: 10, phase: "dispatched" as const, attemptId: "attempt",
+      dispatchedAt: 11, dispatchClaimStartedAt: 10, freshRuntimeStores: true, expectedSystemConfigCommit };
+    const snapshot = { ...RESTORE_SNAPSHOT, agentIds: [...RESTORE_SNAPSHOT.agentIds], projects: [], channels: [],
+      runtimeMutationFenced: true, restoreAuthority };
+    const body = { migrationId, uid, slug, snapshot, freshRuntimeStores: true, expectedSystemConfigCommit,
+      workspaceCommits: { workspace: "b".repeat(40) } };
+    const completeFreshBuilderProjection = vi.fn();
+    const adapter = mkAdapter({ isIsolatedGateway: () => true, isConfiguredUser: () => true, userMountMarked: () => false });
+    const response = mkResponse();
+    const req = { ...mkRequest(body, { signature: signForPod(migrationId, JSON.stringify(body)) }),
+      path: `/resume-restore/${GATEWAY_ID}` } as Request;
+    await createRestoreHandler(mkDeps({
+      adapter, readHeldSourceSnapshot: async () => snapshot, getMountedUsers: () => [slug], completeFreshBuilderProjection,
+    }))(req, response.res);
+    expect(response.getStatus()).toBe(500);
+    expect(response.getBody()).toMatchObject({ message: expect.stringContaining("restored mount and authority") });
+    expect(completeFreshBuilderProjection).not.toHaveBeenCalled();
+  });
+
   it("refuses an acknowledged workspace restore on the ordinary restore route", async () => {
     const body = { migrationId: "mig-1", uid: "uid-chris", slug: "chris", snapshot: RESTORE_SNAPSHOT,
       workspaceCommits: { workspace: "a".repeat(40) } };
@@ -5983,14 +6006,15 @@ describe("createResumeHandler", () => {
     let releaseClaim!: () => void;
     const claimPending = new Promise<void>(resolve => { releaseClaim = resolve; });
     const adapter = mkAdapter({ gitHost: mkGitHost({ registerKey: vi.fn(() => claimPending) }) });
-    const deps = mkDeps({ adapter });
+    const deps = mkDeps({ adapter, freshTargetResume: async () => false });
     const body = { migrationId: SAMPLE_QUIESCE.migrationId, slug: "chris" };
     const response = mkResponse();
     const resumed = createResumeHandler(deps)(
       mkRequest(body, { signature: signForPod(body.migrationId, JSON.stringify(body)) }), response.res, vi.fn(),
     );
     try {
-      expect(adapter.gitHost.registerKey).toHaveBeenCalledExactlyOnceWith("chris", "ssh-ed25519 LOCAL chris@gateway");
+      await vi.waitFor(() =>
+        expect(adapter.gitHost.registerKey).toHaveBeenCalledExactlyOnceWith("chris", "ssh-ed25519 LOCAL chris@gateway"));
       expect(adapter.resumeUser).not.toHaveBeenCalled();
       expect(deps.voiceMigration).not.toHaveBeenCalled();
     } finally {
@@ -6086,21 +6110,61 @@ describe("createResumeHandler", () => {
     }
   });
 
-  it("reports the user provisioned once it resumes as the target of a cutover", async () => {
+  it("reports a failed fresh-target capability check without touching runtime activation", async () => {
+    const deps = mkDeps({
+      supportsFreshTargetResume: async () => { throw new Error("invalid saved restore marker"); },
+      freshTargetResume: vi.fn(),
+    });
+    const body = { migrationId: SAMPLE_QUIESCE.migrationId, slug: "chris", assignmentEpoch: 0, phase: "check-support" };
+    const signature = signForPod(`resume-fresh-target/${body.migrationId}`, JSON.stringify(body));
+    const response = mkResponse();
+    await createFreshTargetResumeHandler(deps)(mkRequest(body, { signature }), response.res, vi.fn());
+    expect(response.getStatus()).toBe(500);
+    expect(deps.freshTargetResume).not.toHaveBeenCalled();
+    expect(deps.log).toHaveBeenCalledWith(expect.stringContaining("check-support failed"), { status: "failed" });
+  });
+
+  it("never publishes failed activation and skips repeated effects after exact publication", async () => {
     const order: string[] = [];
+    let published = false;
     const adapter = mkAdapter({
-      resumeUser: vi.fn(async () => { order.push("resume"); }),
+      resumeUser: vi.fn(async () => { order.push("resume"); }).mockRejectedValueOnce(new Error("membership unavailable")),
       reportProvisioned: vi.fn(async () => { order.push("report"); }),
     });
-    const deps = mkDeps({ adapter, freshTargetResume: async ({ phase }) => { order.push(phase); } });
-    const body = { migrationId: SAMPLE_QUIESCE.migrationId, slug: "chris", role: "target" as const };
-    const response = mkResponse();
-    await createResumeHandler(deps)(
-      mkRequest(body, { signature: signForPod(body.migrationId, JSON.stringify(body)) }), response.res, vi.fn(),
-    );
-    expect(response.getStatus()).toBe(200);
-    expect(adapter.reportProvisioned).toHaveBeenCalledExactlyOnceWith({ uid: "uid-chris", slug: "chris" }, { first: false });
-    expect(order).toEqual(["ensure-process", "resume", "publish", "report"]);
+    const deps = mkDeps({ adapter, supportsFreshTargetResume: ({ slug }) => slug === "chris", freshTargetResume: async ({ migrationId, phase }) => {
+      if (phase === "requires-explicit") return migrationId === SAMPLE_QUIESCE.migrationId;
+      order.push(phase);
+      if (phase === "publish") published = true;
+      return published;
+    } });
+    const identity = { migrationId: SAMPLE_QUIESCE.migrationId, slug: "chris", assignmentEpoch: 7 };
+    const invoke = async (handler: ReturnType<typeof createResumeHandler>, body: { migrationId: string; [key: string]: unknown }, fresh = true) => {
+      const response = mkResponse();
+      const jobId = fresh ? `resume-fresh-target/${body.migrationId}` : body.migrationId;
+      await handler(mkRequest(body, { signature: signForPod(jobId, JSON.stringify(body)) }), response.res, vi.fn());
+      return response.getStatus();
+    };
+    expect(await invoke(createResumeHandler(deps), identity, false)).toBe(409);
+    expect(await invoke(createResumeHandler(deps), { ...identity, role: "target" }, false)).toBe(409);
+    expect(await invoke(createResumeHandler(deps), { ...identity, phase: "ensure-process" })).toBe(401);
+    const freshResume = createFreshTargetResumeHandler(deps);
+    expect(await invoke(freshResume, { ...identity, phase: "activate" }, false)).toBe(401);
+    expect(await invoke(freshResume, { ...identity, assignmentEpoch: 0, phase: "check-support" })).toBe(200);
+    expect(await invoke(freshResume, { ...identity, assignmentEpoch: 0, phase: "activate" })).toBe(400);
+    expect(order).toEqual([]);
+    expect(await invoke(freshResume, { ...identity, phase: "ensure-process" })).toBe(200);
+    expect(adapter.resumeUser).not.toHaveBeenCalled();
+    expect(published).toBe(false);
+    expect(await invoke(freshResume, { ...identity, phase: "activate" })).toBe(500);
+    expect(published).toBe(false);
+    expect(await invoke(freshResume, { ...identity, phase: "activate" })).toBe(200);
+    expect(await invoke(createFreshTargetResumeHandler(deps), { ...identity, phase: "activate" })).toBe(200);
+    expect(order).toEqual(["ensure-process", "continue-activation", "continue-activation", "resume", "publish", "report", "continue-activation", "report"]);
+    expect(adapter.resumeUser).toHaveBeenCalledTimes(2);
+    expect(adapter.reportProvisioned).toHaveBeenCalledWith({ uid: "uid-chris", slug: "chris" }, { first: false });
+    const later = { ...identity, migrationId: "later-live-transfer", role: "target" };
+    expect(await invoke(createResumeHandler(deps), later, false)).toBe(200);
+    expect(adapter.resumeUser).toHaveBeenLastCalledWith("chris", { migrationId: later.migrationId, role: "target" });
   });
 
   it("keeps a resumed target serving and logs when its provisioned report fails", async () => {

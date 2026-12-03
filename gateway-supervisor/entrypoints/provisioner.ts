@@ -255,6 +255,20 @@ export async function readUserEnsureAdmission(
   return assignment.state !== "quiescing" && !assignment.restorePending;
 }
 
+export async function readFreshBuilderServingAssignment(
+  brokerClient: Pick<FleetBrokerClient, "uidForSlug" | "userSnapshot" | "assignmentRoster">,
+  { slug, assignmentEpoch, gatewayId }: { slug: string; assignmentEpoch: number; gatewayId: string },
+): Promise<boolean> {
+  const uid = await brokerClient.uidForSlug(slug);
+  if (!uid) return false;
+  const [snapshot, roster] = await Promise.all([brokerClient.userSnapshot(uid), brokerClient.assignmentRoster()]);
+  if (snapshot?.uid !== uid || snapshot.slug !== slug || snapshot.gatewayId !== gatewayId || snapshot.status !== "complete" ||
+      snapshot.runtimeMutationFenced !== false || snapshot.restoreAuthority !== undefined || snapshot.runtimeReset !== undefined) return false;
+  const owned = roster.filter(row => row.uid === uid);
+  const assignment = owned[0];
+  return owned.length === 1 && assignment.epoch === assignmentEpoch && assignment.state === "serving" && !assignment.restorePending;
+}
+
 export function createSystemConfigMutationGatedRpc(
   rpc: GatewayRpcClient,
   openclawDir: string,
@@ -387,6 +401,8 @@ async function main(): Promise<void> {
       brokerClient,
       adapter.seedUserSnapshotForMigration,
     ),
+    readFreshTargetServing: (slug, assignmentEpoch) =>
+      readFreshBuilderServingAssignment(brokerClient, { slug, assignmentEpoch, gatewayId: entrypointConfig.gatewayId }),
     readEnsureAdmission: (uid) => readUserEnsureAdmission(brokerClient, uid),
     stampMounted: async (uid, mounted) => {
       await brokerClient.setMounted(uid, mounted);

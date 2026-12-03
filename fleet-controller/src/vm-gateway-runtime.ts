@@ -26,6 +26,7 @@ import {
   helmTemplateArgsFromUpgradeArgs,
   parseConcatenatedJson,
   renderVmRuntimeBundle,
+  vmBuilderIdentityWithRebuildAllocation,
 } from "./lib/vm-runtime-bundle.js";
 import { buildUpgradeArgs, type HelmRunner, type HelmSubprocess } from "./helm-runner.js";
 
@@ -421,12 +422,15 @@ export function createVmGatewayRuntime(deps: VmGatewayRuntimeDeps): VmGatewayRun
       const [manifests, bridge, previous] = await Promise.all([
         renderManifests(opts, desktop), bridgeIp(), deps.store.gateways.vmRuntime.get(gatewayId),
       ]);
-      const ownerUid = opts.builderIdentity?.ownerUid;
+      const builderIdentity = await vmBuilderIdentityWithRebuildAllocation({
+        runtime: previousRuntime, previous, identity: opts.builderIdentity, readRoot: () => deps.store.gateways.roots.get(gatewayId),
+      });
+      const ownerUid = builderIdentity?.ownerUid;
       const homeStorageId = ownerUid ? homeStorageIdOf(ownerUid, await deps.store.users.records.get(ownerUid)) : undefined;
       const bundle = await renderVmRuntimeBundle({
         previous,
         ...(homeStorageId ? { homeStorageId } : {}),
-        ...(opts.builderIdentity ? { builderIdentity: opts.builderIdentity } : {}),
+        ...(builderIdentity ? { builderIdentity } : {}),
         gatewayId,
         namespace: deps.namespace,
         imageRepository: opts.imageRepository,

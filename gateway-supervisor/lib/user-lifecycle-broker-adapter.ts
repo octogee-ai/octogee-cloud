@@ -3,7 +3,7 @@ import { agentIdsFromConfig } from "@octogee/core/byosub-restore";
 import { isGithubProjectCheckpoint } from "@octogee/core/workspace/workspace-git";
 import { initializeRelocatedProjectAgent, projectAgentWorkspace, restoreProjectAgentWorkspaces } from "@octogee/core/project-agent-workspaces";
 import { enableSystemConfigWatch } from "./system-config-watch-state.js";
-import { readAcceptedUserConfig, readDurableConfigForProjection, readDurableSystemConfigHeadForSlug, recordDurableConfigProjection, hasDurableConfigProjection, recordConfigRestoreOmissions } from "./system-config.js";
+import { readAcceptedUserConfig, readDurableConfigForProjection, readDurableSystemConfigHeadForSlug, recordDurableConfigProjection, hasDurableConfigProjection, hasSharedDurableConfigRestore, recordConfigRestoreOmissions } from "./system-config.js";
 import { projectDurableConfig, projectedPreferencePatch, preserveEffectiveAgentPreferences, validatePrivateConfigCandidate } from "./durable-config-projection.js";
 import { parseAgentId, projectAgentId } from "@octogee/shared/types/identity";
 import { cloneMissingProjects, prepareUserRuntimePublication } from "./user-lifecycle.js";
@@ -1727,7 +1727,9 @@ async function restoreBrokerUserConfigPreferences(
   const commit = opts.expectedSystemConfigCommit;
   if (!commit) return;
   const configPath = OPENCLAW_CONFIG;
-  const accepted = readDurableConfigForProjection(slug, commit, OPENCLAW_DIR, { retainCheckout: isolatedGateway });
+  const accepted = readDurableConfigForProjection(slug, commit, OPENCLAW_DIR, {
+    retainCheckout: isolatedGateway, heldRebuild: isolatedGateway && opts.freshRuntimeStores === true,
+  });
   const desired = portableAgentPreferenceConfig(accepted, agentIds, isolatedGateway);
   const contents = await fsp.readFile(configPath, "utf8");
   const baseline = asRecord(JSON.parse(contents));
@@ -3159,6 +3161,12 @@ function buildResumedIsolatedChannelsPatch(
   return channels;
 }
 
+function resumedOwnerMattermostAccountEnabled(config: unknown, slug: string): boolean {
+  const channels = asRecord(asRecord(config)?.channels);
+  const accounts = asRecord(asRecord(channels?.mattermost)?.accounts);
+  return asRecord(accounts?.[`${slug}-coach`])?.enabled === true;
+}
+
 async function resumeAssignedIsolatedRuntime(ctx: BrokerCtx, slug: string): Promise<void> {
   if (!ctx.isIsolatedGateway() || !isConfiguredGatewayUser(slug)) throw new Error("Target runtime activation requires its configured user");
   const uid = await ctx.client.uidForSlug(slug);
@@ -3169,9 +3177,13 @@ async function resumeAssignedIsolatedRuntime(ctx: BrokerCtx, slug: string): Prom
     throw new Error("Target runtime activation requires its current serving assignment");
   }
   const desired = readAcceptedUserConfig(OPENCLAW_DIR);
-  const current = asRecord(await freshRosterConfig(ctx));
-  const currentChannels = asRecord(current?.channels);
   const rebuild = hasDurableConfigProjection(OPENCLAW_DIR, slug);
+  let current = await freshRosterConfig(ctx);
+  if (rebuild && !resumedOwnerMattermostAccountEnabled(current, slug)) {
+    await ctx.client.reconcileProjectAgentMembership(uid);
+    current = await freshRosterConfig(ctx);
+  }
+  const currentChannels = asRecord(asRecord(current)?.channels);
   const secrets = ctx.pendingRuntimeSecrets.get(slug);
   if (secrets) {
     await reloadRuntimeSecretsIfChanged(ctx, `[resume:${slug}]`, secrets);
@@ -3197,6 +3209,11 @@ async function resumeAssignedSharedRuntime(ctx: BrokerCtx, slug: string, migrati
       snapshot.runtimeMutationFenced !== false || snapshot.restoreAuthority ||
       !assignments.some(assignment => assignment.uid === uid && assignment.state === "serving")) {
     throw new Error("Shared target runtime activation requires its current serving assignment");
+  }
+  if (hasSharedDurableConfigRestore(OPENCLAW_DIR, migrationId, slug) &&
+      !resumedOwnerMattermostAccountEnabled(await freshRosterConfig(ctx), slug)) {
+    await ctx.client.reconcileProjectAgentMembership(uid);
+    invalidateConfigCache(ctx);
   }
   await applyConfigPatch({ buildPatch: (current) => {
     const accounts = asRecord(asRecord(asRecord(current)?.channels)?.mattermost)?.accounts;

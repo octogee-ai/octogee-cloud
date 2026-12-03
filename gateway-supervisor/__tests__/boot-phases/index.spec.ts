@@ -1,5 +1,8 @@
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { BOOT_ENTRYPOINTS, runGatewayBoot } from "../../lib/boot-phases/index.js";
+import { BOOT_ENTRYPOINTS, createDefaultBootFs, runGatewayBoot } from "../../lib/boot-phases/index.js";
 import { createFakeChild, createMockBootDeps } from "./test-deps.js";
 
 describe("boot-phases/index (runGatewayBoot orchestration)", () => {
@@ -60,26 +63,46 @@ describe("boot-phases/index (runGatewayBoot orchestration)", () => {
 
   it("starts the fresh held VM preflight provisioner without restoring owner state", async () => {
     const primarySupervisor = createFakeChild(600);
+    const home = mkdtempSync(join(tmpdir(), "octogee-held-builder-"));
+    const configDir = join(home, ".openclaw", "system_config");
+    const imageExtensionsDir = join(home, "image-extensions");
+    const runtimeDepsNpmDir = join(home, "image-npm");
+    mkdirSync(imageExtensionsDir);
+    mkdirSync(runtimeDepsNpmDir);
     const { deps, runMock, spawnBgMock, signalsControl } = createMockBootDeps({
       env: {
         GATEWAY_CLASS: "builder", GATEWAY_ID: "candidate", GATEWAY_RUNTIME_KIND: "gce-vm",
-        OPENCLAW_GATEWAY_TOKEN: "candidate-token", GATEWAY_EPHEMERAL_HOME: "true",
+        OPENCLAW_GATEWAY_TOKEN: "candidate-token", GATEWAY_EPHEMERAL_HOME: "true", HOME: home,
       },
-      fs: { isDirectory: vi.fn(() => true) },
+      paths: { homeDir: home, openclawDir: join(home, ".openclaw"), imageExtensionsDir, runtimeDepsNpmDir },
+      fs: createDefaultBootFs(),
     });
-    runMock.mockImplementation(async (_cmd, args) => ({
-      status: 0, stdout: args[0] === BOOT_ENTRYPOINTS.userIdentity ? "alice\ndurable-rebuild-held\n" : "",
-    }));
+    runMock.mockImplementation(async (_cmd, args) => {
+      if (args.includes("--durable-rebuild-template")) {
+        mkdirSync(configDir, { recursive: true });
+        writeFileSync(join(configDir, "openclaw.json"), "{}");
+      }
+      return { status: 0, stdout: args[0] === BOOT_ENTRYPOINTS.userIdentity ? "alice\ndurable-rebuild-held\n" : "" };
+    });
     spawnBgMock.mockImplementation((_cmd, args) =>
       args[1] === "surge-openclaw-supervisor" ? primarySupervisor.handle : createFakeChild().handle);
 
-    const boot = runGatewayBoot(deps);
-    await vi.waitFor(() => {
-      expect(spawnBgMock.mock.calls.some(([, args]) => args.includes("fleet-controller"))).toBe(true);
-    });
-    signalsControl.emit("SIGTERM");
-    primarySupervisor.exit(0);
-    expect(await boot).toBe(0);
+    try {
+      const boot = runGatewayBoot(deps);
+      try {
+        await vi.waitFor(() => {
+          expect(spawnBgMock.mock.calls.some(([, args]) => args.includes("fleet-controller"))).toBe(true);
+        });
+        expect(existsSync(join(configDir, ".git"))).toBe(false);
+        expect(runMock.mock.calls.some(([cmd]) => cmd === deps.paths.gitBinary)).toBe(false);
+      } finally {
+        signalsControl.emit("SIGTERM");
+        primarySupervisor.exit(0);
+        expect(await boot).toBe(0);
+      }
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
     const scripts = runMock.mock.calls.map(([, args]) => args);
     expect(scripts).toContainEqual([BOOT_ENTRYPOINTS.preBootConfig, "--durable-rebuild-template", deps.paths.openclawTemplate]);
     for (const script of [BOOT_ENTRYPOINTS.claimEphemeralWriter, BOOT_ENTRYPOINTS.systemConfigRestore, BOOT_ENTRYPOINTS.configuredUserBootstrap,

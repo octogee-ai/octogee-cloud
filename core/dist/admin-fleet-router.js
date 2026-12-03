@@ -3085,6 +3085,7 @@ export function addAdminFleetRoutes(router, deps) {
         provisioningReadiness: deps.provisioningReadiness,
         readGatewayKubernetes: deps.readGatewayKubernetes,
         sourceRecoveryPending: deps.placement?.schedulerHandoffAwaitingRelease,
+        proveSharedDrainMove: deps.proveSharedDrainMove,
     });
     addAdminPlacementOwnerRoutes(router, { store, journal: runAdminFleetMutation, log: (message) => logger.info(message) });
     if (deps.placement)
