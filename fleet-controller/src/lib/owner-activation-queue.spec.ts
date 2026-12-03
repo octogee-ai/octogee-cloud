@@ -24,18 +24,21 @@ function placementOperation(id: string, uid: string, fromGatewayId: string, toGa
   };
 }
 
-function fixture(overrides: { leaseOperation?: string; anotherAssignment?: boolean; movingFence?: boolean; schedulerRetirement?: "dormant" | "active" | "wrong-home" } = {}) {
+function fixture(overrides: { leaseOperation?: string; anotherAssignment?: boolean; movingFence?: boolean; schedulerRetirement?: "dormant" | "active" | "wrong-home";
+  leaseSource?: string; leaseEpoch?: number; allocationOwner?: string; falseSharedOwner?: boolean; taskOwner?: string } = {}) {
   const root = (gatewayId: string, gatewayClass: "isolated" | "shared") =>
-    ({ gatewayId, gatewayClass, desiredRelease: 1, liveRelease: 1, latestRelease: 1, desiredStatus: "running" });
+    ({ gatewayId, gatewayClass, desiredRelease: 1, liveRelease: 1, latestRelease: 1, desiredStatus: "running",
+      ownerUid: null, builderSlug: null, allocation: null });
   const assigned = (uid: string, gatewayId: string) => ({ uid, slug: uid, gatewayId, source: "migrate-user", state: "serving",
     epoch: 8, createdAt: 1, updatedAt: 1, updatedByOperationId: null });
   const store = createDocumentFixtureStore({
-    [`gateways/${source}`]: root(source, "shared"),
+    [`gateways/${source}`]: { ...root(source, "shared"), ...(overrides.falseSharedOwner ? { ownerUid: "bob" } : {}) },
     [`gateways/${shared}`]: root(shared, "shared"),
     [`gateways/${target}`]: { ...root(target, "isolated"), ownerUid: "alice", builderSlug: "alice",
-      allocation: { kind: "disposable-builder", schemaVersion: 1, leaseId: "lease", generation: 2, claimedByUid: "alice" } },
+      allocation: { kind: "disposable-builder", schemaVersion: 1, leaseId: "lease", generation: 2, claimedByUid: overrides.allocationOwner ?? "alice" } },
     "users/alice": { username: "alice", provisioning: { openclaw: { slug: "alice", gatewayId: shared, status: "complete",
       activationLease: { leaseId: "lease", generation: 2, status: "activating", targetGatewayId: target,
+        sourceGatewayId: overrides.leaseSource ?? shared, sourceAssignmentEpoch: overrides.leaseEpoch ?? 8,
         activationOperationId: overrides.leaseOperation ?? activationId } } } },
     "users/bob": { username: "bob", provisioning: { homeDisk: home,
       ...(overrides.schedulerRetirement ? { pendingNativeSchedulerRetirement: {
@@ -58,7 +61,14 @@ function fixture(overrides: { leaseOperation?: string; anotherAssignment?: boole
     ] };
   const prove = (move: OperationRecord, candidate = activation) => store.transaction({ label: "test.activation-queue" },
     tx => verifiedIncomingSharedMoveCanYield(tx, candidate, move));
-  return { prove, activation, backingOff, untouched };
+  const putRunningTransfer = () => store.migrationTasks.claim({
+    id: "unrelated-path", kind: "workspace-sync", migrationId: "mig-independent", slug: overrides.taskOwner!,
+    mode: "pre", sourceGatewayId: "shared-another", targetGatewayId: "shared-foreign",
+    status: "running", attempt: 1, attemptId: "active-attempt", leaseOwner: null, leasePod: null,
+    leaseExpiresAt: null, leaseRestartCount: null, createdAt: 1, updatedAt: 1, startedAt: 1,
+    completedAt: null, error: null,
+  }, "absent");
+  return { prove, activation, backingOff, untouched, putRunningTransfer };
 }
 
 describe("incoming Shared operation yield", () => {
@@ -92,6 +102,21 @@ describe("incoming Shared operation yield", () => {
   it.each([["dormant", true], ["active", false], ["wrong-home", false]] as const)(
     "applies existing exact retained disk and completed-return proof for %s scheduler retirement", async (schedulerRetirement, allowed) => {
       const { prove, backingOff } = fixture({ schedulerRetirement });
+      await expect(prove(backingOff)).resolves.toBe(allowed);
+    },
+  );
+
+  it.each([
+    { leaseSource: "shared-elsewhere" }, { leaseEpoch: 7 }, { allocationOwner: "wrong" }, { falseSharedOwner: true },
+  ])("preserves FIFO when the activation source, epoch, or root custody does not match: %#", async overrides => {
+    const { prove, backingOff } = fixture(overrides);
+    await expect(prove(backingOff)).resolves.toBe(false);
+  });
+
+  it.each([["alice", false], ["bob", false], ["unrelated", true]] as const)(
+    "checks running workspace transfer authority for %s even at other endpoints", async (taskOwner, allowed) => {
+      const { prove, backingOff, putRunningTransfer } = fixture({ taskOwner });
+      await putRunningTransfer();
       await expect(prove(backingOff)).resolves.toBe(allowed);
     },
   );

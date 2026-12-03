@@ -1,6 +1,7 @@
 import { unsettledUserFences } from "@octogee/core/fleet-state";
 import { CONTINUOUS_PLACEMENT_SOURCE, PLACEMENT_MIGRATION_ACTOR } from "@octogee/core/placement-migrations";
 import type { GatewayRoot, OperationRecord, PlatformStateTransaction, PlatformUserRecord } from "@octogee/core/platform-state";
+import { isSharedPoolMemberRoot } from "@octogee/shared/types/shared-gateway-pool";
 import { builderActivateOperationId } from "@octogee/shared/types/isolated-operation-ids";
 import { isCompletedNativeReturn, readNativeSchedulerRetirement } from "./native-scheduler-retirement.js";
 import { incomingSharedPlacementTouchesOnlyActivationSource, isUnstartedSharedPlacementMove } from "../operation-queue.js";
@@ -75,23 +76,29 @@ async function ownsServingSource(tx: PlatformStateTransaction, uid: string, slug
       user.slug !== slug || user.gateway?.gatewayId !== source ||
       assigned?.gatewayId !== source || assigned.state !== "serving" || assigned.slug !== slug ||
       assigned.updatedByOperationId === operationId) return null;
-  return await hasNoActivePlacementFence(tx, user) ? user : null;
+  return await hasNoActivePlacementFence(tx, user) ? { user, assignment: assigned } : null;
 }
 
-function activationBelongsToLease(activation: OperationRecord, lease: PlatformUserRecord["activationLease"]) {
+function activationBelongsToLease(activation: OperationRecord, lease: PlatformUserRecord["activationLease"], epoch: number) {
   return lease?.status === "activating" && typeof lease.targetGatewayId === "string" &&
     lease.targetGatewayId === activation.input.toGatewayId && lease.activationOperationId === activation.id &&
+    lease.sourceGatewayId === activation.input.fromGatewayId && lease.sourceAssignmentEpoch === epoch &&
     Number.isSafeInteger(lease.generation) && lease.generation > 0 &&
     activation.id === builderActivateOperationId(lease.targetGatewayId, lease.generation);
 }
 
-function activationTargetMatches(target: GatewayRoot | null, uid: string, lease: NonNullable<PlatformUserRecord["activationLease"]>) {
-  return target?.gatewayClass === "isolated" && target.desiredStatus === "running" && target.ownerUid === uid &&
-    target.allocation?.leaseId === lease.leaseId && target.allocation?.generation === lease.generation;
+function activationTargetMatches(target: GatewayRoot | null, owner: Pick<PlatformUserRecord, "uid" | "slug">,
+  lease: NonNullable<PlatformUserRecord["activationLease"]>) {
+  const allocation = target?.allocation;
+  return target?.gatewayClass === "isolated" && target.desiredStatus === "running" &&
+    target.ownerUid === owner.uid && target.builderSlug === owner.slug &&
+    allocation?.kind === "disposable-builder" && allocation.claimedByUid === owner.uid &&
+    lease.leaseId.length > 0 && allocation.leaseId === lease.leaseId && allocation.generation === lease.generation;
 }
 
 function usableSharedRoot(root: GatewayRoot | null): boolean {
-  return root?.gatewayClass === "shared" && ["running", "draining"].includes(root.desiredStatus) &&
+  return root !== null && isSharedPoolMemberRoot(root) && ["running", "draining"].includes(root.desiredStatus) &&
+    root.ownerUid === null && root.builderSlug === null && root.allocation == null &&
     root.runtimeRestartFence === undefined && root.retirementClaim == null;
 }
 
@@ -100,13 +107,14 @@ async function verifiedOwnerActivation(tx: PlatformStateTransaction, activation:
   if (!scope || activation.kind !== MIGRATE_USER || activation.status !== "pending" || activation.origin !== "automatic" ||
       activation.createdBy !== PLACEMENT_MIGRATION_ACTOR || activation.startedAt !== null || !hasNoPlacementEffects(activation)) return false;
   const { uid, userSlug, fromGatewayId, toGatewayId } = scope;
-  const [user, source, target] = await Promise.all([
+  const [owner, source, target] = await Promise.all([
     ownsServingSource(tx, uid, userSlug, fromGatewayId, activation.id),
     tx.gateways.roots.get(fromGatewayId),
     tx.gateways.roots.get(toGatewayId),
   ]);
-  const lease = user?.activationLease;
-  return Boolean(lease && usableSharedRoot(source) && activationBelongsToLease(activation, lease) && activationTargetMatches(target, uid, lease));
+  const lease = owner?.user.activationLease;
+  return Boolean(owner && lease && usableSharedRoot(source) &&
+    activationBelongsToLease(activation, lease, owner.assignment.epoch) && activationTargetMatches(target, owner.user, lease));
 }
 
 export async function verifiedIncomingSharedMoveCanYield(
@@ -115,7 +123,7 @@ export async function verifiedIncomingSharedMoveCanYield(
   if (!incomingSharedPlacementTouchesOnlyActivationSource(move, activation) || !untouchedIncomingPlacement(move)) return false;
   const scope = placementScope(move);
   if (!scope) return false;
-  const { uid, userSlug, fromGatewayId, toGatewayId } = scope;
+  const { uid, userSlug, fromGatewayId } = scope;
   const [ownerActivation, movingOwner, source, tasks] = await Promise.all([
     verifiedOwnerActivation(tx, activation),
     ownsServingSource(tx, uid, userSlug, fromGatewayId, move.id),
@@ -123,5 +131,5 @@ export async function verifiedIncomingSharedMoveCanYield(
     tx.migrationTasks.listByStatus(["running"]),
   ]);
   return ownerActivation && movingOwner !== null && usableSharedRoot(source) &&
-    !tasks.some(task => task.slug === userSlug && (task.sourceGatewayId === fromGatewayId || task.targetGatewayId === toGatewayId));
+    !tasks.some(task => task.slug === userSlug || task.slug === activation.input.userSlug);
 }
