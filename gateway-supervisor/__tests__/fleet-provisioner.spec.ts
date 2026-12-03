@@ -3252,7 +3252,8 @@ describe("fresh Builder restore process", () => {
       assertHeldConfig: async () => { events.push("config"); },
       waitForNative: async () => { events.push("healthy"); },
     });
-    expect(events).toEqual(["config", "claim", "permit", "healthy", "release"]);
+    expect(events).toEqual(["config", "claim", "permit", "healthy"]);
+    expect(gate.releaseTarget).not.toHaveBeenCalled();
     expect(gate.claimTargetCompletion).toHaveBeenCalledWith(request);
   });
 });

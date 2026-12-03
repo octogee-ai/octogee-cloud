@@ -221,13 +221,14 @@ function replayConfigOmissions(deps: MigrationHandlerDeps, body: RestoreMigratio
   return readConfigRestoreOmissions(OPENCLAW_DIR, body.migrationId, body.slug, commit);
 }
 
-async function permitIsolatedRestore(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody, restoreWorkspace?: WorkspaceRestore) {
+async function permitIsolatedRestore(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody,
+  restoreWorkspace?: WorkspaceRestore, restoredRevision?: string) {
   const targetPodUid = process.env.POD_UID?.trim();
   if (!targetPodUid || !restoreWorkspace || !deps.permitFreshRestoreTarget || !deps.completeFreshBuilderProjection) {
     throw new Error("Fresh isolated restore requires its active reserved process gate");
   }
   await restoreWorkspace.assertCurrent();
-  await deps.permitFreshRestoreTarget({ migrationId: body.migrationId, slug: body.slug, targetPodUid });
+  await deps.permitFreshRestoreTarget({ migrationId: body.migrationId, slug: body.slug, targetPodUid }, restoredRevision);
   await restoreWorkspace.assertCurrent();
 }
 
@@ -239,6 +240,18 @@ async function completeRestoredBuilderProjection(deps: MigrationHandlerDeps, bod
   }
   await restoreWorkspace.assertCurrent();
   deps.completeFreshBuilderProjection(body.uid, body.slug, body.expectedSystemConfigCommit);
+}
+
+async function replayWorkspaceRestore(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody,
+  restoreWorkspace: NonNullable<WorkspaceRestore>): Promise<RestoreMigrationResponse> {
+  await completeRestoredBuilderProjection(deps, body, restoreWorkspace);
+  if (body.freshRuntimeStores && deps.adapter.isIsolatedGateway?.() === true) {
+    await permitIsolatedRestore(deps, body, restoreWorkspace, body.expectedSystemConfigCommit);
+  }
+  await restoreWorkspace.materialize();
+  const configOmissions = replayConfigOmissions(deps, body);
+  return { migrationId: body.migrationId, slug: body.slug, restored: true, steps: ["verify-restored-workspace"],
+    ...(configOmissions ? { configOmissions } : {}) };
 }
 
 function restorationAdapter(
@@ -272,13 +285,7 @@ function restorationAdapter(
 
 async function performRestore(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody, snapshot: UserSnapshot): Promise<RestoreMigrationResponse> {
   const restoreWorkspace = body.workspaceCommits === undefined ? undefined : await checkedWorkspaceRestore(deps, body);
-  if (restoreWorkspace?.isMounted) {
-    await completeRestoredBuilderProjection(deps, body, restoreWorkspace);
-    await restoreWorkspace.materialize();
-    const configOmissions = replayConfigOmissions(deps, body);
-    return { migrationId: body.migrationId, slug: body.slug, restored: true, steps: ["verify-restored-workspace"],
-      ...(configOmissions ? { configOmissions } : {}) };
-  }
+  if (restoreWorkspace?.isMounted) return replayWorkspaceRestore(deps, body, restoreWorkspace);
   await pauseSystemConfigWatchForUser(deps, body.slug);
   if (body.freshRuntimeStores && deps.adapter.isIsolatedGateway?.() === true) await permitIsolatedRestore(deps, body, restoreWorkspace);
   deps.adapter.markUserMigratingIn?.(body.slug);
