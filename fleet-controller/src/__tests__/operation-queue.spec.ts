@@ -704,6 +704,22 @@ describe("decideOperationClaim — FIFO per scope (an older pending op blocks a 
     expect(decision.outcome).toBe(expected);
   });
 
+  it.each([
+    { label: "proven waiting predecessor", proof: true, running: false, extra: {}, owner: "other", expected: "claim" },
+    { label: "unproven predecessor", proof: false, running: false, extra: {}, owner: "other", expected: "queue" },
+    { label: "running predecessor", proof: true, running: true, extra: {}, owner: "other", expected: "queue" },
+    { label: "same owner", proof: true, running: false, extra: {}, owner: "owner", expected: "queue" },
+    { label: "additional resource conflict", proof: true, running: false, extra: { gatewayId: "builder-target" }, owner: "other", expected: "queue" },
+  ])("lets only an unrelated proven pending arrival yield to activation: $label", ({ proof, running, extra, owner, expected }) => {
+    const arrival = { id: "incoming-placement", kind: "migrate-user", status: "pending", origin: "automatic", createdAt: 1,
+      verifiedIncomingActivationYield: proof, input: { uid: owner, source: "continuous-placement-policy",
+        fromGatewayId: "shared-old", toGatewayId: "shared-serving", ...extra } };
+    const activation = { id: "builder-activate-builder-target-g1", kind: "migrate-user", status: "pending", createdAt: 2,
+      input: { uid: "owner", source: "builder-activation-lease", fromGatewayId: "shared-serving", toGatewayId: "builder-target" } };
+    expect(decideOperationClaim({ op: activation, now, runningOpsSameKind: running ? [arrival] : [],
+      pendingOpsSameKind: running ? [] : [arrival] }).outcome).toBe(expected);
+  });
+
   it.each([true, false])("respects proven backoff past two same-lane drains only when they are untouched (untouched=%s)", unstartedPlacementMove => {
     const lane = { source: "continuous-placement-policy", fromGatewayId: "shared-draining", toGatewayId: "shared-live" };
     const head = { id: "head", kind: "migrate-user", createdAt: 1, nextAttemptAt: now + 5_000,
