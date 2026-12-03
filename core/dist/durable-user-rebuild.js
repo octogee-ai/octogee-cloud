@@ -6,7 +6,7 @@ import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-contro
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { parseAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { requireClientPlacementOwner } from "./placement-automation-owner.js";
-import { CONTINUOUS_PLACEMENT_SOURCE, continuousPlacementMigrationOperationId } from "./placement-migrations.js";
+import { CONTINUOUS_PLACEMENT_SOURCE, continuousPlacementMigrationOperationId, readNativeSchedulerRetirementCustody } from "./placement-migrations.js";
 import { markAssignmentStateInTransaction } from "./fleet-state.js";
 import { durableRebuildAllowsSourceHome, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk } from "./durable-rebuild-home.js";
 export { durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableRebuildPreparationExpired, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
@@ -19,6 +19,9 @@ const DURABLE_REBUILD = "durable-rebuild";
 const MIGRATE_USER = "migrate-user";
 export class DurableRebuildApprovalChangedError extends Error {
     name = "DurableRebuildApprovalChangedError";
+}
+export class SharedRetirementJournalMissingError extends Error {
+    name = "SharedRetirementJournalMissingError";
 }
 export async function readSharedRebuildAgentIds(state, uid, slug) {
     const [user, stores] = await Promise.all([state.users.records.get(uid), state.users.agentStores.list(uid)]);
@@ -520,9 +523,14 @@ function automaticSharedUserMatches(user, slug, gatewayId) {
     return [user.slug === slug, user.gateway?.gatewayId === gatewayId, user.openclaw.status === "complete",
         user.openclaw.managedBy !== "operator", accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle ?? undefined })].every(Boolean);
 }
-function ownsAutomaticSharedSource(user, scope) {
-    return user !== null && [automaticSharedUserMatches(user, scope.slug, scope.fromGatewayId),
-        user.fences.migration?.operationId === scope.op.id, unsettledUserFences(user.fences).every(name => name === "migration")].every(Boolean);
+function hasOnlyAutomaticSharedSourceFences(user, allowed = []) {
+    const { pendingNativeSchedulerRetirement: _retirement, ...fences } = user.fences;
+    return !unsettledUserFences(fences).some(name => !allowed.includes(name));
+}
+async function ownsAutomaticSharedSource(tx, user, scope) {
+    return user !== null && automaticSharedUserMatches(user, scope.slug, scope.fromGatewayId) &&
+        user.fences.migration?.operationId === scope.op.id && hasOnlyAutomaticSharedSourceFences(user, ["migration"]) &&
+        await readNativeSchedulerRetirementCustody(tx, user) === "confirmed";
 }
 function holdsAutomaticSharedSource(source, scope) {
     return Boolean(source && [source.gatewayId === scope.fromGatewayId, source.slug === scope.slug, source.epoch === scope.expectedSourceEpoch,
@@ -543,7 +551,7 @@ export async function saveAutomaticSharedRebuild(store, claim, checkpoint, now =
             tx.users.scheduleTransfers.get(uid, `mig-${operationId}`),
         ]);
         const [source] = assignments;
-        if (![sourceMatches, targetMatches, assignments.length === 1].every(Boolean) || !ownsAutomaticSharedSource(user, scope) ||
+        if (!user || ![sourceMatches, targetMatches, assignments.length === 1].every(Boolean) || !await ownsAutomaticSharedSource(tx, user, scope) ||
             !holdsAutomaticSharedSource(source, scope)) {
             throw new Error("automatic Shared rebuild source or destination custody changed");
         }
@@ -610,6 +618,8 @@ export async function reserveAutomaticSharedRebuild(store, claim, exclusion, now
             throw new Error("automatic Shared rebuild destination reservation changed");
         }
         if (intent) {
+            if (!committed)
+                await assertAutomaticSharedDispatchSourceFences(tx, user, op.id);
             assertExistingAutomaticSharedDispatch(scope, { target, intent, user, committed, exclusion });
             return { ...restore, restorePending: !committed };
         }
@@ -618,7 +628,7 @@ export async function reserveAutomaticSharedRebuild(store, claim, exclusion, now
             readSharedRebuildAgentIds(tx, uid, slug), tx.gateways.assignments.listForUid(uid),
         ]);
         if (![sourcePod.uid === exclusion.podUid, isDeepStrictEqual(exclusion.excludedAgentIds, roster),
-            isDeepStrictEqual(excluded, exclusion), !committed, !target, assignments.length === 1, ownsAutomaticSharedSource(user, scope),
+            isDeepStrictEqual(excluded, exclusion), !committed, !target, assignments.length === 1, await ownsAutomaticSharedSource(tx, user, scope),
         ].every(Boolean)) {
             throw new Error("automatic Shared rebuild source exclusion changed");
         }
@@ -640,6 +650,13 @@ export async function reserveAutomaticSharedRebuild(store, claim, exclusion, now
         }, { revision: op.revision, status: ["running"], startedAt: claimStartedAt });
         return { ...restore, restorePending: true };
     });
+}
+async function assertAutomaticSharedDispatchSourceFences(tx, user, operationId) {
+    if (user.fences.migration?.operationId !== operationId ||
+        !hasOnlyAutomaticSharedSourceFences(user, ["migration", "restoreFence"]) ||
+        await readNativeSchedulerRetirementCustody(tx, user) !== "confirmed") {
+        throw new Error("automatic Shared rebuild restore fence or native retirement authority changed");
+    }
 }
 function assertExistingAutomaticSharedDispatch(scope, { target, intent, user, committed, exclusion, }) {
     if (!target || ![
@@ -695,7 +712,7 @@ export async function recordAutomaticSharedPreflight(store, claim, report, now =
             targetMatches, sourceMatches, skippedSettings, !op.restoreAttempt, op.cutoverCommittedAt === undefined,
             saved.kind === DURABLE_REBUILD, saved.sharedSourceRollback === undefined, saved.sourceEpoch === expectedSourceEpoch,
             matchesHash(report.configRevision, CONFIG_COMMIT), report.configRevision === saved.expectedSystemConfigCommit,
-            ownsAutomaticSharedSource(user, scope), holdsAutomaticSharedSource(source, scope),
+            await ownsAutomaticSharedSource(tx, user, scope), holdsAutomaticSharedSource(source, scope),
         ].every(Boolean)) {
             throw new Error("automatic Shared rebuild preflight has lost its source checkpoint or exact destination");
         }
@@ -727,7 +744,7 @@ export async function beginAutomaticSharedExclusion(store, claim, now = Date.now
             automaticSharedWriterMatches(tx, toGatewayId, { ...targetPod, release: targetRelease }, "target", now), readSharedRebuildAgentIds(tx, uid, slug),
         ]);
         if (![sourceMatches, targetMatches, target === null,
-            ownsAutomaticSharedSource(user, scope), holdsAutomaticSharedSource(source, scope)].every(Boolean)) {
+            await ownsAutomaticSharedSource(tx, user, scope), holdsAutomaticSharedSource(source, scope)].every(Boolean)) {
             throw new Error("automatic Shared rebuild lost source exclusion authority");
         }
         const exclusion = { podUid: sourcePod.uid, excludedAgentIds };
@@ -754,7 +771,7 @@ export async function recordAutomaticSharedSourceExclusion(store, claim, exclusi
         ]);
         if (!recovery || ![
             isDeepStrictEqual(recovery.sharedSourceExclusionStarted, exclusion), sourcePod.uid === exclusion.podUid,
-            !op.restoreAttempt, op.cutoverCommittedAt === undefined, ownsAutomaticSharedSource(user, scope),
+            !op.restoreAttempt, op.cutoverCommittedAt === undefined, await ownsAutomaticSharedSource(tx, user, scope),
             holdsAutomaticSharedSource(assignment, scope),
         ].every(Boolean))
             throw new Error("automatic Shared source exclusion acknowledgement changed");
@@ -795,10 +812,16 @@ export async function armAutomaticSharedRebuild(store, claim, selection, now = D
         const [assignment] = assignments;
         if (!user || !assignment || ![
             from, to, transfer === null, automaticSharedUserMatches(user, slug, fromGatewayId),
-            unsettledUserFences(user.fences).length === 0, assignments.length === 1, assignment.gatewayId === fromGatewayId,
+            hasOnlyAutomaticSharedSourceFences(user), assignments.length === 1, assignment.gatewayId === fromGatewayId,
             assignment.slug === slug, assignment.state === "serving", assignment.epoch === sourceAssignmentEpoch,
             assignment.sharedSurgeForwardRecovery === undefined,
         ].every(Boolean))
+            throw new Error("automatic Shared rebuild cannot take source custody");
+        const retirement = await readNativeSchedulerRetirementCustody(tx, user);
+        if (retirement === "missing-journal") {
+            throw new SharedRetirementJournalMissingError("automatic Shared rebuild requires the prior native retirement journal");
+        }
+        if (retirement !== "confirmed")
             throw new Error("automatic Shared rebuild cannot take source custody");
         await markAssignmentStateInTransaction(tx, { gatewayId: fromGatewayId, uid, slug, epoch: sourceAssignmentEpoch,
             state: "quiescing", updatedByOperationId: claim.operationId,
@@ -824,7 +847,7 @@ export async function setAutomaticSharedSourceRollback(store, claim, phase, now 
             automaticSharedWriterMatches(tx, fromGatewayId, { ...sourcePod, release: sourceRelease }, "source", now),
         ]);
         const [source] = assignments;
-        if (!originalWriter || assignments.length !== 1 || !ownsAutomaticSharedSource(user, scope) || !holdsAutomaticSharedSource(source, scope))
+        if (!originalWriter || assignments.length !== 1 || !await ownsAutomaticSharedSource(tx, user, scope) || !holdsAutomaticSharedSource(source, scope))
             return false;
         if (phase === "complete") {
             if (saved?.sharedSourceRollback !== "started")

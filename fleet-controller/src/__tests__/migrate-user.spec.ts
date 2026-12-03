@@ -1,6 +1,7 @@
 import { acknowledgeUserRestore, beginUserRestore, readUserRestoreAuthoritySnapshot } from "@octogee/core/fleet-state";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { DurableRebuildApprovalChangedError } from "@octogee/core/durable-user-rebuild";
+import { continuousPlacementMigrationOperationId } from "@octogee/core/placement-migrations";
 import { migrationSourceReady } from "../migration-root-stability.js";
 import { generateKeyPairSync } from "node:crypto";
 import { describe, it, expect, vi } from "vitest";
@@ -5035,6 +5036,36 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     expect(owner.exclude).not.toHaveBeenCalled();
     expect((await store.journal.operations.get(operation.id))?.input.durableRebuild).toBeUndefined();
     expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving" });
+  });
+
+  it("classifies missing historical native authority as terminal before taking custody", async () => {
+    const { h, owner, operation, store, uid, fromGatewayId, toGatewayId } = await fixture();
+    const slug = "alice";
+    const id = continuousPlacementMigrationOperationId({ uid, builderSlug: slug, fromGatewayId, toGatewayId, sourceAssignmentEpoch: 4 });
+    await store.gateways.assignments.patch(fromGatewayId, uid, { state: "serving", updatedByOperationId: null });
+    await store.users.records.setFence(uid, "migration", { clear: true });
+    const disk = { id: "100", projectId: "fixture", zone: "test-zone", name: "home", sizeGb: 20,
+      diskType: "pd-balanced" as const, source: "projects/fixture/zones/test-zone/disks/home" };
+    await store.users.records.patch(uid, { home: { homeDisk: disk } });
+    await store.users.records.setFence(uid, "pendingNativeSchedulerRetirement", {
+      uid, slug, returnOperationId: "missing-prior-return", migrationId: "mig-missing-prior-return",
+      sourceGatewayId: "prior-native", sharedGatewayId: "prior-shared", instanceName: "prior-vm", instanceId: "200",
+      zone: disk.zone, homeDiskId: disk.id, homeDiskSource: disk.source, completedAt: 200, cutoverCommittedAt: 100,
+    });
+    const unarmed = { ...operation, id, input: { uid, userSlug: slug, fromGatewayId, toGatewayId, source: "continuous-placement-policy" } };
+    await store.journal.operations.create(unarmed);
+    vi.mocked(h.deps.readUser).mockResolvedValue({ slug, currentGatewayId: fromGatewayId });
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ epoch: 4, release: 1, assignmentMode: "assigned", gatewayClass: "shared" });
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
+
+    const result = await createMigrateUserHandler(h.deps)(unarmed, h.ctx);
+    expect(result.error).toBe("automatic Shared rebuild requires the prior native retirement journal");
+    expect(classifyOperationFailure(result.error)).toBe("terminal");
+    expect(buildOperationCompletionUpdate({ op: unarmed, result, steps: [], now: 5_000 })).toMatchObject({ status: "failed" });
+    expect(owner.exclude).not.toHaveBeenCalled();
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect((await store.journal.operations.get(id))?.input.durableRebuild).toBeUndefined();
+    expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving", epoch: 4 });
   });
 
   it("restores only the selected tenant and releases effects after atomic acknowledgement", async () => {

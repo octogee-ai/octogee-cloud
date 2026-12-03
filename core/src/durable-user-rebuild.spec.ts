@@ -355,6 +355,109 @@ describe("automatic Shared durable source checkpoint", () => {
     } };
   }
 
+  async function retainNativeReturn(h: Awaited<ReturnType<typeof sharedCheckpoint>>, options: {
+    completedAt?: number; priorJournal?: "missing" | "mismatch"; homeDiskId?: string;
+  } = {}) {
+    const returnOperationId = "prior-native-return";
+    const migrationId = `mig-${returnOperationId}`;
+    const sourceGatewayId = "parked-native";
+    const sharedGatewayId = "pre-bridge-shared";
+    const cutoverCommittedAt = 2_000;
+    const receipt = { uid, slug, returnOperationId, migrationId, sourceGatewayId, sharedGatewayId, instanceName: "old-vm",
+      instanceId: "123", zone: "test-zone", homeDiskId: options.homeDiskId ?? sourceHome.id, homeDiskSource: sourceHome.source,
+      completedAt: options.completedAt ?? 2_010, cutoverCommittedAt, assignmentEpoch: sourceEpoch - 2 };
+    await h.store.users.records.patch(uid, { home: { homeDisk: sourceHome } });
+    await h.store.users.records.setFence(uid, "pendingNativeSchedulerRetirement", receipt);
+    if (options.priorJournal !== "missing") {
+      await h.store.journal.operations.create({ id: returnOperationId, kind: "migrate-user", status: "succeeded", origin: "automatic",
+        createdAt: 1_000, startedAt: 1_500, completedAt: 2_010, createdBy: "test", steps: [], cutoverCommittedAt,
+        input: { uid, fromGatewayId: sourceGatewayId, toGatewayId: sharedGatewayId },
+        schedulerHandoff: { uid, slug, migrationId, fromGatewayId: sourceGatewayId, toGatewayId: options.priorJournal === "mismatch"
+          ? "unexpected-shared" : sharedGatewayId } });
+    }
+    return receipt;
+  }
+
+  async function armFromServing(h: Awaited<ReturnType<typeof sharedCheckpoint>>) {
+    const previous = (await h.store.journal.operations.get(operationId))!;
+    const placementId = continuousPlacementMigrationOperationId({ uid, builderSlug: slug, fromGatewayId, toGatewayId, sourceAssignmentEpoch: sourceEpoch });
+    await h.store.journal.operations.create({ ...previous, id: placementId, input: {
+      uid, userSlug: slug, fromGatewayId, toGatewayId, source: "continuous-placement-policy",
+    } });
+    return armAutomaticSharedRebuild(h.store, { operationId: placementId, claimStartedAt: previous.startedAt! }, h.selection, now);
+  }
+
+  it("arms a later Shared move with a proven dormant native return from a different Shared gateway", async () => {
+    const h = await sharedCheckpoint(false);
+    const retired = await retainNativeReturn(h);
+    await armFromServing(h);
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing", epoch: sourceEpoch });
+    expect((await h.store.users.records.get(uid))?.fences.pendingNativeSchedulerRetirement).toEqual(retired);
+  });
+
+  it("preserves the dormant receipt through save, preflight, exclusion, reservation and replay", async () => {
+    const h = await sharedCheckpoint();
+    const retired = await retainNativeReturn(h);
+    await h.save();
+    await h.authorizeTarget();
+    await h.beginExclusion();
+    await h.confirmExclusion();
+    await expect(h.reserve()).resolves.toMatchObject({ targetEpoch: sourceEpoch + 1, restorePending: true });
+    await expect(h.reserve()).resolves.toMatchObject({ targetEpoch: sourceEpoch + 1, restorePending: true });
+    expect((await h.store.users.records.get(uid))?.fences.pendingNativeSchedulerRetirement).toEqual(retired);
+  });
+
+  it("refuses changed native retirement or an independent fence after restore reservation", async () => {
+    const h = await sharedCheckpoint();
+    const retired = await retainNativeReturn(h);
+    await h.save();
+    await h.authorizeTarget();
+    await h.beginExclusion();
+    await h.confirmExclusion();
+    await h.reserve();
+    const op = (await h.store.journal.operations.get(operationId))!;
+    const attempt = op.restoreAttempt!;
+    const input = { uid, slug, gatewayId: toGatewayId, fromGatewayId, assignmentEpoch: sourceEpoch + 1,
+      operationId, claimStartedAt: op.startedAt!, attemptId: String(attempt.attemptId) };
+    const acknowledge = () => acknowledgeUserRestore({ store: h.store, now: () => new Date(now + 3) }, input);
+    await h.store.journal.operations.patch(operationId, { restoreAttempt: {
+      ...attempt, freshRuntimeStoreReceipt: { podUid: h.selection.target.podUid, boundAt: now + 2, anchors: [{ storeId: "fresh" }] },
+    } });
+
+    await h.store.users.records.setFence(uid, "pendingNativeSchedulerRetirement", { ...retired, completedAt: 1 });
+    await expect(h.reserve()).rejects.toThrow(/retirement|fence/);
+    await expect(acknowledge()).rejects.toThrow(/retirement|fence/);
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing", epoch: sourceEpoch });
+    await h.store.users.records.setFence(uid, "pendingNativeSchedulerRetirement", retired);
+    await h.store.users.records.setFence(uid, "computerRecovery", { operationId: "other-operation", gatewayId: fromGatewayId });
+    await expect(acknowledge()).rejects.toThrow(/retirement|fence/);
+    await h.store.users.records.setFence(uid, "computerRecovery", { clear: true });
+    await acknowledge();
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch + 1 });
+    expect((await h.store.users.records.get(uid))?.fences.pendingNativeSchedulerRetirement).toEqual(retired);
+    expect((await h.store.users.records.get(uid))?.home.homeDisk).toEqual(sourceHome);
+  });
+
+  it.each([
+    { completedAt: 1_999 },
+    { completedAt: 2_011 },
+    { homeDiskId: "999" },
+    { priorJournal: "mismatch" as const },
+  ])("preserves the serving source for unresolved native retirement %o", async options => {
+    const h = await sharedCheckpoint(false);
+    await retainNativeReturn(h, options);
+    await expect(armFromServing(h)).rejects.toThrow("cannot take source custody");
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch });
+  });
+
+  it("reports a missing prior native retirement journal before taking any Shared custody", async () => {
+    const h = await sharedCheckpoint(false);
+    await retainNativeReturn(h, { priorJournal: "missing" });
+    await expect(armFromServing(h)).rejects.toThrow("requires the prior native retirement journal");
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch });
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
+  });
+
   it("keeps a previous live attempt on its original protocol and arms a clean continuous operation atomically", async () => {
     const h = await sharedCheckpoint(false);
     const previous = (await h.store.journal.operations.get(operationId))!;
@@ -409,6 +512,7 @@ describe("automatic Shared durable source checkpoint", () => {
 
   it("reopens only the original source before exclusion and freezes rollback after exclusion dispatch", async () => {
     const recovering = await sharedCheckpoint();
+    const retired = await retainNativeReturn(recovering);
     await recovering.save();
     await recovering.authorizeTarget();
     await expect(recovering.rollback("complete")).rejects.toThrow("no dispatch");
@@ -416,6 +520,7 @@ describe("automatic Shared durable source checkpoint", () => {
     await expect(recovering.beginExclusion()).rejects.toThrow("requires its persisted preflight");
     await expect(recovering.rollback("complete")).resolves.toBe(true);
     expect(await recovering.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch });
+    expect((await recovering.store.users.records.get(uid))?.fences.pendingNativeSchedulerRetirement).toEqual(retired);
 
     const forward = await sharedCheckpoint();
     await forward.save();
