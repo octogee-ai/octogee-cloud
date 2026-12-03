@@ -83,7 +83,7 @@ flushLocalState?: (input: {
 }) => Promise<Omit<FlushGatewayResponse, "migrationId" | "slug">>;
 prepareSurgeTarget?: (input: { migrationId: string; slug: string; targetPodUid: string }, signal?: AbortSignal) => Promise<void>;
 releaseSurgeReadiness?: (input: { migrationId: string; targetPodUid: string; importSlug?: string }) => Promise<void>;
-freshTargetResume?: (input: { migrationId: string; slug: string; phase: "ensure-process" | "publish" }) => Promise<void>;
+freshTargetResume?: (input: { migrationId: string; slug: string; assignmentEpoch?: number; phase: "requires-explicit" | "ensure-process" | "continue-activation" | "publish" }) => Promise<boolean>;
 permitFreshRestoreTarget?: (input: { migrationId: string; slug: string; targetPodUid: string }, restoredRevision?: string) => Promise<void>;
 completeFreshBuilderProjection?: (uid: string, slug: string, revision: string) => void;
 reserveSurgeTarget?: (input: { migrationId: string; slug: string }) => Promise<void>;

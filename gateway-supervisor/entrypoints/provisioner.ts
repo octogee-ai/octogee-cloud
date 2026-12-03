@@ -387,6 +387,14 @@ async function main(): Promise<void> {
       brokerClient,
       adapter.seedUserSnapshotForMigration,
     ),
+    readFreshTargetServing: async (slug, assignmentEpoch) => {
+      const uid = await brokerClient.uidForSlug(slug);
+      if (!uid) return false;
+      const [snapshot, roster] = await Promise.all([brokerClient.userSnapshot(uid), brokerClient.assignmentRoster()]);
+      return snapshot?.uid === uid && snapshot.slug === slug && snapshot.gatewayId === entrypointConfig.gatewayId &&
+        snapshot.runtimeMutationFenced === false && !snapshot.restoreAuthority &&
+        roster.some(row => row.uid === uid && row.epoch === assignmentEpoch && row.state === "serving" && !row.restorePending);
+    },
     readEnsureAdmission: (uid) => readUserEnsureAdmission(brokerClient, uid),
     stampMounted: async (uid, mounted) => {
       await brokerClient.setMounted(uid, mounted);
