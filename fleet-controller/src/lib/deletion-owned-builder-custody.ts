@@ -8,12 +8,16 @@ function stoppedBuilderOwner(runtime: FleetRegistryRecord): string | undefined {
   const { vm } = runtime;
   if (runtime.lifecycle !== "failed" || runtime.runtime !== "gce-vm" || !vm?.instanceId ||
       !/^\d+$/u.test(vm.instanceId) || !["SUSPENDED", "TERMINATED"].includes(vm.status ?? "")) return;
-  const candidate = readDurableRebuildCandidateHome(runtime);
-  const retired = retiredSourceScope(runtime);
-  if (candidate && retired) return;
-  const custody = candidate ?? retired;
-  if (custody?.instanceId && custody.instanceId !== vm.instanceId) return;
-  return custody?.uid;
+  try {
+    const candidate = readDurableRebuildCandidateHome(runtime);
+    const retired = retiredSourceScope(runtime);
+    if (candidate && retired) return;
+    const custody = candidate ?? retired;
+    if (custody?.instanceId && custody.instanceId !== vm.instanceId) return;
+    return custody?.uid;
+  } catch {
+    return undefined;
+  }
 }
 
 function unassignedOwnerDeletion(user: PlatformUserRecord | null): string | undefined {
