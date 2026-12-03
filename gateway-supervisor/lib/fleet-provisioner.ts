@@ -2121,6 +2121,26 @@ function reservedIsolatedTargetMatches(state: SurgeOpenClawProcessGateState, req
     state.slug === request.slug && state.targetPodUid === request.targetPodUid;
 }
 
+export async function permitFreshBuilderRestore({ gate, request, assertHeldConfig, waitForNative }: {
+  gate: Pick<SurgeOpenClawProcessSupervisorClient, "status" | "claimTargetCompletion" | "permit" | "releaseTarget">;
+  request: IsolatedSurgeTargetRequest;
+  assertHeldConfig: () => Promise<void>;
+  waitForNative: () => Promise<void>;
+}): Promise<void> {
+  const state = await gate.status();
+  const released = state.role === "normal" && state.mode === "permitted" && releasedIsolatedTargetMatches(state, request);
+  if (state.podUid !== request.targetPodUid || (!released && !reservedIsolatedTargetMatches(state, request))) {
+    throw new Error("Fresh Builder restore does not own the target reservation");
+  }
+  if (state.mode === "held") {
+    await assertHeldConfig();
+    await gate.claimTargetCompletion(request);
+    await gate.permit(request);
+  }
+  await waitForNative();
+  if (!released) await gate.releaseTarget(request);
+}
+
 function settledUserCancellation(state: SurgeOpenClawProcessGateState): boolean {
   return state.mode === "held" && state.phase === "held";
 }
@@ -2834,20 +2854,10 @@ export async function startFleetController(
           requireOwnPodUid("permit a fresh restore") !== request.targetPodUid) {
         throw new Error("Fresh isolated restore has no matching process gate");
       }
-      const state = await userProcessGate.status();
-      const alreadyReleased = state.role === "normal" && state.mode === "permitted" &&
-        state.terminalTarget?.migrationId === request.migrationId && state.terminalTarget.slug === request.slug &&
-        state.terminalTarget.targetPodUid === request.targetPodUid;
-      if (alreadyReleased) {
-        await waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
-        return;
-      }
-      if (reservedTargetOpenClawHeld(state, request)) {
-        await assertHeldFreshConfig();
-        await userProcessGate.permit(request);
-      }
-      await waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
-      await userProcessGate.releaseTarget(request);
+      await permitFreshBuilderRestore({
+        gate: userProcessGate, request, assertHeldConfig: assertHeldFreshConfig,
+        waitForNative: () => waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS),
+      });
     },
     completeFreshBuilderProjection: (uid: string, slug: string, revision: string) => {
       const claim = readUserClaim(openclawDir, opts.gatewayId);
