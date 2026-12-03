@@ -6,7 +6,7 @@ import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-contro
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { parseAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { requireClientPlacementOwner } from "./placement-automation-owner.js";
-import { CONTINUOUS_PLACEMENT_SOURCE, continuousPlacementMigrationOperationId, hasDormantNativeSchedulerRetirement } from "./placement-migrations.js";
+import { CONTINUOUS_PLACEMENT_SOURCE, continuousPlacementMigrationOperationId, readNativeSchedulerRetirementCustody } from "./placement-migrations.js";
 import { markAssignmentStateInTransaction } from "./fleet-state.js";
 import { durableRebuildAllowsSourceHome, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk } from "./durable-rebuild-home.js";
 export { durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableRebuildPreparationExpired, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
@@ -19,6 +19,9 @@ const DURABLE_REBUILD = "durable-rebuild";
 const MIGRATE_USER = "migrate-user";
 export class DurableRebuildApprovalChangedError extends Error {
     name = "DurableRebuildApprovalChangedError";
+}
+export class SharedRetirementJournalMissingError extends Error {
+    name = "SharedRetirementJournalMissingError";
 }
 export async function readSharedRebuildAgentIds(state, uid, slug) {
     const [user, stores] = await Promise.all([state.users.records.get(uid), state.users.agentStores.list(uid)]);
@@ -520,14 +523,14 @@ function automaticSharedUserMatches(user, slug, gatewayId) {
     return [user.slug === slug, user.gateway?.gatewayId === gatewayId, user.openclaw.status === "complete",
         user.openclaw.managedBy !== "operator", accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle ?? undefined })].every(Boolean);
 }
-async function hasOnlyAutomaticSharedSourceFences(tx, user, allowed = []) {
+function hasOnlyAutomaticSharedSourceFences(user, allowed = []) {
     const { pendingNativeSchedulerRetirement: _retirement, ...fences } = user.fences;
-    const hasOtherFences = unsettledUserFences(fences).some(name => !allowed.some(approved => approved === name));
-    return !hasOtherFences && hasDormantNativeSchedulerRetirement(tx, user);
+    return !unsettledUserFences(fences).some(name => !allowed.includes(name));
 }
 async function ownsAutomaticSharedSource(tx, user, scope) {
     return user !== null && automaticSharedUserMatches(user, scope.slug, scope.fromGatewayId) &&
-        user.fences.migration?.operationId === scope.op.id && hasOnlyAutomaticSharedSourceFences(tx, user, ["migration"]);
+        user.fences.migration?.operationId === scope.op.id && hasOnlyAutomaticSharedSourceFences(user, ["migration"]) &&
+        await readNativeSchedulerRetirementCustody(tx, user) === "confirmed";
 }
 function holdsAutomaticSharedSource(source, scope) {
     return Boolean(source && [source.gatewayId === scope.fromGatewayId, source.slug === scope.slug, source.epoch === scope.expectedSourceEpoch,
@@ -615,10 +618,8 @@ export async function reserveAutomaticSharedRebuild(store, claim, exclusion, now
             throw new Error("automatic Shared rebuild destination reservation changed");
         }
         if (intent) {
-            if (!committed && (user.fences.migration?.operationId !== op.id ||
-                !await hasOnlyAutomaticSharedSourceFences(tx, user, ["migration", "restoreFence"]))) {
-                throw new Error("automatic Shared rebuild restore fence or native retirement authority changed");
-            }
+            if (!committed)
+                await assertAutomaticSharedDispatchSourceFences(tx, user, op.id);
             assertExistingAutomaticSharedDispatch(scope, { target, intent, user, committed, exclusion });
             return { ...restore, restorePending: !committed };
         }
@@ -649,6 +650,13 @@ export async function reserveAutomaticSharedRebuild(store, claim, exclusion, now
         }, { revision: op.revision, status: ["running"], startedAt: claimStartedAt });
         return { ...restore, restorePending: true };
     });
+}
+async function assertAutomaticSharedDispatchSourceFences(tx, user, operationId) {
+    if (user.fences.migration?.operationId !== operationId ||
+        !hasOnlyAutomaticSharedSourceFences(user, ["migration", "restoreFence"]) ||
+        await readNativeSchedulerRetirementCustody(tx, user) !== "confirmed") {
+        throw new Error("automatic Shared rebuild restore fence or native retirement authority changed");
+    }
 }
 function assertExistingAutomaticSharedDispatch(scope, { target, intent, user, committed, exclusion, }) {
     if (!target || ![
@@ -804,10 +812,16 @@ export async function armAutomaticSharedRebuild(store, claim, selection, now = D
         const [assignment] = assignments;
         if (!user || !assignment || ![
             from, to, transfer === null, automaticSharedUserMatches(user, slug, fromGatewayId),
-            await hasOnlyAutomaticSharedSourceFences(tx, user), assignments.length === 1, assignment.gatewayId === fromGatewayId,
+            hasOnlyAutomaticSharedSourceFences(user), assignments.length === 1, assignment.gatewayId === fromGatewayId,
             assignment.slug === slug, assignment.state === "serving", assignment.epoch === sourceAssignmentEpoch,
             assignment.sharedSurgeForwardRecovery === undefined,
         ].every(Boolean))
+            throw new Error("automatic Shared rebuild cannot take source custody");
+        const retirement = await readNativeSchedulerRetirementCustody(tx, user);
+        if (retirement === "missing-journal") {
+            throw new SharedRetirementJournalMissingError("automatic Shared rebuild requires the prior native retirement journal");
+        }
+        if (retirement !== "confirmed")
             throw new Error("automatic Shared rebuild cannot take source custody");
         await markAssignmentStateInTransaction(tx, { gatewayId: fromGatewayId, uid, slug, epoch: sourceAssignmentEpoch,
             state: "quiescing", updatedByOperationId: claim.operationId,

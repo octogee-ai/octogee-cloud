@@ -514,17 +514,19 @@ export function hasNoPlacementEffects(move) {
 }
 async function hasNoActiveSharedPlacementFence(tx, user) {
     const { pendingNativeSchedulerRetirement: _retirement, ...fences } = user.fences;
-    return !unsettledUserFences(fences).length && hasDormantNativeSchedulerRetirement(tx, user, { allowPrunedJournal: true });
+    return !unsettledUserFences(fences).length && await readNativeSchedulerRetirementCustody(tx, user) !== "unconfirmed";
 }
-export async function hasDormantNativeSchedulerRetirement(tx, user, { allowPrunedJournal = false } = {}) {
+export async function readNativeSchedulerRetirementCustody(tx, user) {
     const raw = user.fences.pendingNativeSchedulerRetirement;
     if (raw === undefined)
-        return true;
+        return "confirmed";
     const retired = record(raw);
     if (!retired || !completedRetainedReturnMatchesUser(retired, user))
-        return false;
+        return "unconfirmed";
     const operation = await tx.journal.operations.get(retired.returnOperationId);
-    return operation === null ? allowPrunedJournal : completedRetainedReturnMatchesJournal(retired, operation);
+    if (operation === null)
+        return "missing-journal";
+    return completedRetainedReturnMatchesJournal(retired, operation) ? "confirmed" : "unconfirmed";
 }
 function completedRetainedReturnMatchesUser(retired, user) {
     const { uid, slug, returnOperationId, migrationId, sourceGatewayId, sharedGatewayId, instanceName, instanceId, zone, homeDiskId, homeDiskSource, completedAt, cutoverCommittedAt } = retired;
@@ -536,12 +538,17 @@ function completedRetainedReturnMatchesUser(retired, user) {
         typeof completedAt === "number" && Number.isFinite(completedAt) && completedAt >= cutoverCommittedAt;
 }
 function completedRetainedReturnMatchesJournal(retired, operation) {
-    const { uid, slug, migrationId, sourceGatewayId, sharedGatewayId, cutoverCommittedAt } = retired;
+    const { uid, slug, migrationId, sourceGatewayId, sharedGatewayId, completedAt, cutoverCommittedAt } = retired;
     const handoff = operation.schedulerHandoff;
     return operation.kind === "migrate-user" && operation.status === "succeeded" && operation.cutoverCommittedAt === cutoverCommittedAt &&
+        journalCompletionCoversRetirement(operation.completedAt, completedAt) &&
         operation.input.uid === uid && operation.input.fromGatewayId === sourceGatewayId && operation.input.toGatewayId === sharedGatewayId &&
         !!handoff && handoff.migrationId === migrationId && handoff.uid === uid && handoff.slug === slug &&
         handoff.fromGatewayId === sourceGatewayId && handoff.toGatewayId === sharedGatewayId;
+}
+function journalCompletionCoversRetirement(journalCompletedAt, retiredCompletedAt) {
+    return typeof journalCompletedAt === "number" && Number.isFinite(journalCompletedAt) &&
+        typeof retiredCompletedAt === "number" && journalCompletedAt >= retiredCompletedAt;
 }
 export function sharedReplacementPriorAttempt(operation) {
     return { input: operation.input, attempts: operation.attempts ?? 0, attemptHistory: operation.attemptHistory ?? [],

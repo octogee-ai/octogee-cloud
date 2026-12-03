@@ -5,6 +5,9 @@ import type { OperationRecord, PlatformStateStore } from "./platform-state/index
 export declare class DurableRebuildApprovalChangedError extends Error {
     name: string;
 }
+export declare class SharedRetirementJournalMissingError extends Error {
+    name: string;
+}
 export interface DurableRebuildRequest {
     operationId: string;
     claimStartedAt: number;

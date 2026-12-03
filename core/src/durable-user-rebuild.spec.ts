@@ -440,14 +440,22 @@ describe("automatic Shared durable source checkpoint", () => {
 
   it.each([
     { completedAt: 1_999 },
+    { completedAt: 2_011 },
     { homeDiskId: "999" },
-    { priorJournal: "missing" as const },
     { priorJournal: "mismatch" as const },
   ])("preserves the serving source for unresolved native retirement %o", async options => {
     const h = await sharedCheckpoint(false);
     await retainNativeReturn(h, options);
     await expect(armFromServing(h)).rejects.toThrow("cannot take source custody");
     expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch });
+  });
+
+  it("reports a missing prior native retirement journal before taking any Shared custody", async () => {
+    const h = await sharedCheckpoint(false);
+    await retainNativeReturn(h, { priorJournal: "missing" });
+    await expect(armFromServing(h)).rejects.toThrow("requires the prior native retirement journal");
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch });
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
   });
 
   it("keeps a previous live attempt on its original protocol and arms a clean continuous operation atomically", async () => {

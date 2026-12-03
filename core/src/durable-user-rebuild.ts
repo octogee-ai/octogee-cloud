@@ -7,14 +7,14 @@ import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import type { RetainedUserHome } from "@octogee/shared/types/glm";
 import { parseAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { requireClientPlacementOwner } from "./placement-automation-owner.js";
-import { CONTINUOUS_PLACEMENT_SOURCE, continuousPlacementMigrationOperationId, hasDormantNativeSchedulerRetirement } from "./placement-migrations.js";
+import { CONTINUOUS_PLACEMENT_SOURCE, continuousPlacementMigrationOperationId, readNativeSchedulerRetirementCustody } from "./placement-migrations.js";
 import { markAssignmentStateInTransaction } from "./fleet-state.js";
 import { durableRebuildAllowsSourceHome, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk } from "./durable-rebuild-home.js";
 export { durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableRebuildPreparationExpired, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
 import { readGatewayArtifactInStore } from "./gateway-live-release.js";
 import { parseScheduleCheckpoint, parseWorkspaceCheckpoint, unsettledUserFences } from "./gateway-schedule-checkpoint.js";
 import type {
-  FleetRegistryRecord, GatewayAssignment, GatewayRoot, OperationRecord, PlatformStateStore, PlatformStateTransaction,
+  FleetRegistryRecord, GatewayAssignment, GatewayRoot, OperationRecord, PlatformStateStore, PlatformStateTransaction, UserFenceName,
 } from "./platform-state/index.js";
 
 const CONFIG_COMMIT = /^[a-f0-9]{40}$/;
@@ -25,6 +25,10 @@ const MIGRATE_USER = "migrate-user";
 
 export class DurableRebuildApprovalChangedError extends Error {
   override name = "DurableRebuildApprovalChangedError";
+}
+
+export class SharedRetirementJournalMissingError extends Error {
+  override name = "SharedRetirementJournalMissingError";
 }
 
 export interface DurableRebuildRequest {
@@ -641,17 +645,15 @@ function automaticSharedUserMatches(user: RebuildUser, slug: string, gatewayId: 
     user.openclaw.managedBy !== "operator", accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle ?? undefined })].every(Boolean);
 }
 
-async function hasOnlyAutomaticSharedSourceFences(
-  tx: PlatformStateTransaction, user: RebuildUser, allowed: readonly ("migration" | "restoreFence")[] = [],
-): Promise<boolean> {
+function hasOnlyAutomaticSharedSourceFences(user: RebuildUser, allowed: readonly UserFenceName[] = []): boolean {
   const { pendingNativeSchedulerRetirement: _retirement, ...fences } = user.fences;
-  const hasOtherFences = unsettledUserFences(fences).some(name => !allowed.some(approved => approved === name));
-  return !hasOtherFences && hasDormantNativeSchedulerRetirement(tx, user);
+  return !unsettledUserFences(fences).some(name => !allowed.includes(name));
 }
 
 async function ownsAutomaticSharedSource(tx: PlatformStateTransaction, user: RebuildUser | null, scope: AutomaticSharedScope): Promise<boolean> {
   return user !== null && automaticSharedUserMatches(user, scope.slug, scope.fromGatewayId) &&
-    user.fences.migration?.operationId === scope.op.id && hasOnlyAutomaticSharedSourceFences(tx, user, ["migration"]);
+    user.fences.migration?.operationId === scope.op.id && hasOnlyAutomaticSharedSourceFences(user, ["migration"]) &&
+    await readNativeSchedulerRetirementCustody(tx, user) === "confirmed";
 }
 
 function holdsAutomaticSharedSource(source: GatewayAssignment | undefined | null, scope: AutomaticSharedScope): source is GatewayAssignment {
@@ -754,10 +756,7 @@ export async function reserveAutomaticSharedRebuild(
       throw new Error("automatic Shared rebuild destination reservation changed");
     }
     if (intent) {
-      if (!committed && (user.fences.migration?.operationId !== op.id ||
-        !await hasOnlyAutomaticSharedSourceFences(tx, user, ["migration", "restoreFence"]))) {
-        throw new Error("automatic Shared rebuild restore fence or native retirement authority changed");
-      }
+      if (!committed) await assertAutomaticSharedDispatchSourceFences(tx, user, op.id);
       assertExistingAutomaticSharedDispatch(scope, { target, intent, user, committed, exclusion });
       return { ...restore, restorePending: !committed };
     }
@@ -788,6 +787,14 @@ export async function reserveAutomaticSharedRebuild(
     }, { revision: op.revision, status: ["running"], startedAt: claimStartedAt });
     return { ...restore, restorePending: true };
   });
+}
+
+async function assertAutomaticSharedDispatchSourceFences(tx: PlatformStateTransaction, user: RebuildUser, operationId: string): Promise<void> {
+  if (user.fences.migration?.operationId !== operationId ||
+      !hasOnlyAutomaticSharedSourceFences(user, ["migration", "restoreFence"]) ||
+      await readNativeSchedulerRetirementCustody(tx, user) !== "confirmed") {
+    throw new Error("automatic Shared rebuild restore fence or native retirement authority changed");
+  }
 }
 
 function assertExistingAutomaticSharedDispatch(scope: AutomaticSharedScope, {
@@ -962,10 +969,15 @@ export async function armAutomaticSharedRebuild(
     const [assignment] = assignments;
     if (!user || !assignment || ![
       from, to, transfer === null, automaticSharedUserMatches(user, slug, fromGatewayId),
-      await hasOnlyAutomaticSharedSourceFences(tx, user), assignments.length === 1, assignment.gatewayId === fromGatewayId,
+      hasOnlyAutomaticSharedSourceFences(user), assignments.length === 1, assignment.gatewayId === fromGatewayId,
       assignment.slug === slug, assignment.state === "serving", assignment.epoch === sourceAssignmentEpoch,
       assignment.sharedSurgeForwardRecovery === undefined,
     ].every(Boolean)) throw new Error("automatic Shared rebuild cannot take source custody");
+    const retirement = await readNativeSchedulerRetirementCustody(tx, user);
+    if (retirement === "missing-journal") {
+      throw new SharedRetirementJournalMissingError("automatic Shared rebuild requires the prior native retirement journal");
+    }
+    if (retirement !== "confirmed") throw new Error("automatic Shared rebuild cannot take source custody");
     await markAssignmentStateInTransaction(tx, { gatewayId: fromGatewayId, uid, slug, epoch: sourceAssignmentEpoch,
       state: "quiescing", updatedByOperationId: claim.operationId,
       expected: { state: "serving", updatedByOperationId: assignment.updatedByOperationId, updatedAt: assignment.updatedAt } }, now);

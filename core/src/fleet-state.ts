@@ -3,7 +3,7 @@ import { GATEWAY_UNREACHABLE_AFTER_MS, type ScheduleTransferDoc } from "@octogee
 import { workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { ephemeralSourceMatches, excludedDisklessActivation, excludedDisklessWriter } from "./isolated-gateway-lifecycle/ephemeral-recovery-state.js";
 import { parseWorkspaceCheckpoint, unsettledUserFences } from "./gateway-schedule-checkpoint.js";
-import { hasDormantNativeSchedulerRetirement } from "./placement-migrations.js";
+import { readNativeSchedulerRetirementCustody } from "./placement-migrations.js";
 import { promoteDurableRebuildHomeInTransaction, type DurableRebuildHomePromotion } from "./durable-rebuild-home.js";
 import { readSharedGatewayAutoscalingConfigInStore, readSharedGatewayPoolConfigInStore } from "./shared-gateway-pool-read.js";
 import { isDeepStrictEqual } from "node:util";
@@ -676,7 +676,7 @@ async function assertPlannedSharedRestoreWriter(
   const { pendingNativeSchedulerRetirement: _retirement, ...fences } = user.fences;
   if (fences.migration?.operationId !== operation.id ||
       unsettledUserFences(fences).some(name => name !== "migration" && name !== "restoreFence") ||
-      !await hasDormantNativeSchedulerRetirement(tx, user)) {
+      await readNativeSchedulerRetirementCustody(tx, user) !== "confirmed") {
     throw new UserRestoreAuthorityUnavailableError("planned Shared restore fence or native retirement authority changed");
   }
   const scope = recordOrEmpty(request.plannedSharedRestore);
