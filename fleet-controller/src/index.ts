@@ -172,6 +172,7 @@ import {
   type PendingOperationRef,
   usesOnlySharedDestinationWhileBackingOff,
 } from "./operation-queue.js";
+import { verifiedIncomingSharedMoveCanYield } from "./lib/owner-activation-queue.js";
 import { queuedSharedMigrationNeverTouchedDestinationInStore } from "./lib/queued-shared-migration.js";
 import { readOperationRolloutLanes, withOperationRolloutLane } from "./operation-rollout-lanes.js";
 import {
@@ -1954,6 +1955,7 @@ async function attemptClaimOrQueueOperation(
         pendingOpsSameKind = await Promise.all(pending.filter(operation => isSeriallyExclusiveKind(operation.kind))
           .map(async (pendingOperation) => ({
             heldForSharedDeparture: heldForDeparture.has(pendingOperation.id),
+            verifiedIncomingActivationYield: await verifiedIncomingSharedMoveCanYield(tx, stored, pendingOperation),
             sharedDestinationReleased: !isOperationStallParked(pendingOperation) &&
               usesOnlySharedDestinationWhileBackingOff(freshOperation, pendingOperation, Date.now()) &&
               await queuedSharedMigrationNeverTouchedDestinationInStore(tx, pendingOperation, pendingOperation.id),
