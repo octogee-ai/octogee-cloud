@@ -85,3 +85,18 @@ it("returns an explicit checkpoint receipt only for a successful strict Builder 
   checkpoint.mockRejectedValueOnce(new Error("dirty after a prior clean checkpoint"));
   expect((await perform()).status).toBe(503);
 });
+
+it.each([
+  { runtime: "cluster", ephemeral: "false" },
+  { runtime: "gce-vm", ephemeral: "true" },
+])("does not attest persistent strict checkpoints on $runtime with ephemeral=$ephemeral", async ({ runtime, ephemeral }) => {
+  vi.stubEnv("GATEWAY_RUNTIME_KIND", runtime);
+  vi.stubEnv("GATEWAY_EPHEMERAL_HOME", ephemeral);
+  const persist = vi.fn(async () => ({ projects: 1 }));
+  const a = app(persist, persist, persist);
+  const result = await request(a).post("/internal/projects/flush").set("x-k8s-sa-token", "own-token")
+    .send({ slug: "alice", requireWorkspaceCheckpoint: true });
+  expect(result.status).toBe(409);
+  expect(result.body.workspaceCheckpoint).toBeUndefined();
+  expect(persist).not.toHaveBeenCalled();
+});

@@ -211,6 +211,36 @@ async function saveGithubProjectAgents(input: { root: string; slug: string }, us
   } });
 }
 
+const SHARED_PERSISTENCE_CONCURRENCY = 5;
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  let failed = false;
+  let firstError: unknown;
+  const run = async () => {
+    while (!failed && next < items.length) {
+      const index = next++;
+      try {
+        results[index] = await worker(items[index]);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => run()));
+  if (failed) throw firstError;
+  return results;
+}
+
 export async function persistSharedUserFiles(input: { root: string; slug: string }, deps: SharedPersistenceDeps = sharedDefaults): Promise<{ projects: number }> {
   return serializePersistence(input, async () => {
     const user = await deps.readUser(input.slug);
@@ -321,18 +351,22 @@ export async function persistBuilderWorkspaceCheckpoint(
       if (!directory || !workspace) throw new Error("Workspace has pending changes or its canonical remote revision could not be confirmed");
       if (input.requireWorkspaceCheckpoint) {
         await deps.verifyPinnedBlobs({ directory, commit: workspace, slug: input.slug });
-        for (const { repository, directory: projectDirectory, commit, project } of projectCheckouts) {
+        for (const { directory: projectDirectory, commit, project } of projectCheckouts) {
           await deps.verifyPinnedBlobs({ directory: projectDirectory, commit, project, slug: input.slug });
-          if (!await deps.verifyProjectHead(projectDirectory, repository, commit)) {
-            throw new Error("Project changed during checkpoint verification");
-          }
         }
-        if (await deps.readWorkspaceCommit(directory) !== workspace) throw new Error("Workspace changed during checkpoint verification");
       }
       const current = await deps.readUser(input.slug);
       if (current.uid !== user.uid || current.slug !== user.slug || current.gatewayId !== user.gatewayId ||
           current.checkpointEpoch !== user.checkpointEpoch || !isDeepStrictEqual(userProjectCheckouts(current), projects)) {
         throw new Error("Workspace checkpoint authority changed");
+      }
+      if (input.requireWorkspaceCheckpoint) {
+        if (await deps.readWorkspaceCommit(directory) !== workspace) throw new Error("Workspace changed during checkpoint verification");
+        await mapWithConcurrency(projectCheckouts, SHARED_PERSISTENCE_CONCURRENCY, async ({ repository, directory: projectDirectory, commit }) => {
+          if (!await deps.verifyProjectHead(projectDirectory, repository, commit)) {
+            throw new Error("Project changed during checkpoint verification");
+          }
+        });
       }
       await deps.recordCheckpoint({
         uid: user.uid, gatewayId: user.gatewayId, assignmentEpoch: user.checkpointEpoch, commits: { workspace, ...commits },

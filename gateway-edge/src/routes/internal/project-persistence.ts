@@ -21,7 +21,7 @@ export function createProjectPersistenceRouter(
     const managed = shared || process.env.GATEWAY_EPHEMERAL_HOME === "true";
     const persistentBuilder = !managed && process.env.GATEWAY_RUNTIME_KIND === "gce-vm";
     const requireWorkspaceCheckpoint = req.body?.requireWorkspaceCheckpoint === true;
-    if (requireWorkspaceCheckpoint && !supportsWorkspaceCheckpoint(shared, managed, persistentBuilder)) {
+    if (requireWorkspaceCheckpoint && !persistentBuilder) {
       res.status(409).json({ error: "Workspace checkpoint is unavailable on this gateway" });
       return;
     }
@@ -51,8 +51,4 @@ function authorizeFlushOwner(slug: unknown, shared: boolean, res: Response): slu
       slug === claimedUserIdentity()?.builderSlug) return true;
   res.status(403).json({ error: "project owner differs from this user" });
   return false;
-}
-
-function supportsWorkspaceCheckpoint(shared: boolean, managed: boolean, persistentBuilder: boolean): boolean {
-  return !shared && (managed || persistentBuilder);
 }
