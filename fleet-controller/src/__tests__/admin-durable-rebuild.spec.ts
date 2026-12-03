@@ -153,6 +153,20 @@ describe("durable rebuild operator admission", () => {
     await call("preview").expect(200);
   });
 
+  it.each(["cluster", "ephemeral"] as const)("rejects an isolated %s source before target preflight", async source => {
+    const { store, call, verifyPreflight } = fixture(evidence);
+    if (source === "cluster") {
+      await store.fleetRegistry.patch(from, { runtime: "cluster", vm: null });
+    } else {
+      const { allocation } = (await store.gateways.roots.get(from))!;
+      await store.gateways.roots.patch(from, { allocation: { ...allocation!, ephemeralHomeGiB: 10 } });
+    }
+    const denied = await call("preview");
+    expect(denied.status).toBe(409);
+    expect(denied.body.error).toMatch(/running persistent Builder VM/i);
+    expect(verifyPreflight).not.toHaveBeenCalled();
+  });
+
   it("keeps a promoted computer out of generic handoff until signed readiness is released", async () => {
     const { store } = fixture(evidence);
     const runtime = (await store.fleetRegistry.get(to))!;

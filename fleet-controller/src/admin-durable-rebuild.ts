@@ -192,8 +192,8 @@ async function readServingOwner(tx: PlatformStateTransaction, uid: string, failu
 }
 
 function nativeSourceInstance(source: GatewayRoot, runtime: FleetRegistryRecord | null, uid: string): string | undefined {
-  return source.gatewayClass === "isolated" && source.ownerUid === uid && runtime?.runtime === "gce-vm" &&
-    runtime.vm?.status === "RUNNING" ? runtime.vm.instanceId ?? undefined : undefined;
+  return source.ownerUid === uid && source.allocation?.ephemeralHomeGiB === undefined &&
+    runtime?.runtime === "gce-vm" && runtime.vm?.status === "RUNNING" ? runtime.vm.instanceId ?? undefined : undefined;
 }
 
 function requireActiveBuilderOwner(user: PlatformUserRecord, assignment: GatewayAssignment, source: GatewayRoot | null) {
@@ -242,8 +242,9 @@ async function readSourceIdentity(tx: PlatformStateTransaction, user: PlatformUs
   if (source?.desiredStatus !== "running" || source.retirementClaim || source.runtimeRestartFence) {
     throw new RebuildRequestError(409, "Source gateway changed before destination preparation");
   }
-  const sourceInstanceId = nativeSourceInstance(source, runtime, user.uid);
-  if (sourceInstanceId) {
+  if (source.gatewayClass === "isolated") {
+    const sourceInstanceId = nativeSourceInstance(source, runtime, user.uid);
+    if (!sourceInstanceId) throw new RebuildRequestError(409, "A running persistent Builder VM is required for a planned rebuild");
     if (!durableRebuildAllowsSourceHome(user, assignment.gatewayId)) {
       throw new RebuildRequestError(409, "The native source has unsettled or changed home preparation custody");
     }
