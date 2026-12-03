@@ -33,6 +33,7 @@ import type { Server } from "http";
 import type { AddressInfo } from "net";
 import {
   FLEET_STATE_PATH,
+  MIGRATION_VERIFY_TIMEOUT_MS,
   type FleetHealthResponse,
   type FleetStateResponse,
   type FlushGatewayResponse,
@@ -2124,19 +2125,16 @@ function reservedIsolatedTargetMatches(state: SurgeOpenClawProcessGateState, req
     state.slug === request.slug && state.targetPodUid === request.targetPodUid;
 }
 
-export async function permitFreshBuilderRestore({ gate, request, assertHeldConfig, waitForNative }: {
+export async function permitFreshBuilderRestore({ gate, request, assertHeldConfig, waitForNative, waitForMountedReplayNative }: {
   gate: Pick<SurgeOpenClawProcessSupervisorClient, "status" | "claimTargetCompletion" | "permit">;
   request: IsolatedSurgeTargetRequest;
   assertHeldConfig: () => Promise<void>;
   waitForNative: () => Promise<void>;
+  waitForMountedReplayNative?: () => Promise<void>;
 }): Promise<void> {
   const state = await gate.status();
-  if (state.podUid === request.targetPodUid && state.role === "normal" &&
-      state.mode === "permitted" && releasedIsolatedTargetMatches(state, request)) {
-    await waitForNative();
-    return;
-  }
-  if (state.podUid !== request.targetPodUid || !reservedIsolatedTargetMatches(state, request)) {
+  const released = state.role === "normal" && state.mode === "permitted" && releasedIsolatedTargetMatches(state, request);
+  if (state.podUid !== request.targetPodUid || (!released && !reservedIsolatedTargetMatches(state, request))) {
     throw new Error("Fresh Builder restore does not own the target reservation");
   }
   if (state.mode === "held") {
@@ -2144,7 +2142,12 @@ export async function permitFreshBuilderRestore({ gate, request, assertHeldConfi
     await gate.claimTargetCompletion(request);
     await gate.permit(request);
   }
-  await waitForNative();
+  if (waitForMountedReplayNative) {
+    await waitForMountedReplayNative();
+    if (!released) await assertHeldConfig();
+  } else {
+    await waitForNative();
+  }
 }
 
 type FreshBuilderProjectionScope = { migrationId: string; slug: string; assignmentEpoch?: number };
@@ -2928,6 +2931,9 @@ export async function startFleetController(
           await assertHeldFreshConfig(restoredRevision ? request.slug : undefined);
         },
         waitForNative: () => waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS),
+        ...(restoredRevision ? { waitForMountedReplayNative: () => waitForOpenClawHealthz({
+          probeHealthz, probeAdmission: () => opts.rpc.configGet(), timeoutMs: MIGRATION_VERIFY_TIMEOUT_MS,
+        }) } : {}),
       });
     },
     completeFreshBuilderProjection: (uid: string, slug: string, revision: string) => {
