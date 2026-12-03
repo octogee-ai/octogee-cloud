@@ -1602,7 +1602,7 @@ describe("createUnmountHandler", () => {
     const run = async (requestBody: typeof body) => {
       const response = mkResponse();
       await createUnmountHandler(deps)(mkRequest(requestBody, { pathGatewayId: gatewayId,
-        signature: signForPod(requestBody.migrationId, JSON.stringify(requestBody), gatewayId) }), response.res, vi.fn());
+        signature: signForPod(requestBody.migrationId, JSON.stringify(requestBody), gatewayId) }), response.res);
       return response;
     };
     expect((await run(body)).getStatus()).toBe(200);
