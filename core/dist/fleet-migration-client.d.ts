@@ -51,6 +51,12 @@ export interface MigrationClient {
         role?: "target";
         requireExactAcknowledgement?: boolean;
     }): Promise<void>;
+    resumeFreshTarget(opts: GatewayAddress & {
+        migrationId: string;
+        slug: string;
+        assignmentEpoch: number;
+        phase: "check-support" | "ensure-process" | "activate";
+    }): Promise<void>;
     listExportPaths(opts: GatewayAddress & {
         migrationId: string;
         slug: string;

@@ -3004,11 +3004,21 @@ async function restorePlannedDestination(
   await ctx.assertActiveClaim!(true);
   await rebuild.verifyFreshStoreReceipt(input);
   await assertPlannedTargetBuild(deps, input, "restoring");
+  const scheduled = await deps.readScheduleTransfer(uid, migrationId);
+  if (!scheduled || scheduled.migrationId !== migrationId || scheduled.slug !== slug ||
+      scheduled.sourceGatewayId !== fromGatewayId || scheduled.targetGatewayId !== gatewayId) {
+    throw new Error("durable rebuild schedule custody changed");
+  }
+  if (scheduled.restoredTo !== gatewayId || scheduled.restoredAt === undefined) {
+    await reportNativeReturnStep(deps, ctx, "ensure-fresh-target-process", () =>
+      client.resumeFreshTarget({ ...scheduleRequest, assignmentEpoch: recovery.targetEpoch, phase: "ensure-process" }));
+    await reportNativeReturnStep(deps, ctx, ACTIVATE_SCHEDULER_STEP, () => client.scheduler({ ...scheduleRequest, phase: "activate" }));
+    await reportNativeReturnStep(deps, ctx, "restore-durable-schedule-declarations", () =>
+      recoverDisklessScheduleDeclarations(deps, { uid, slug, toGatewayId: gatewayId, migrationId }, client, plan));
+  }
+  await ctx.assertActiveClaim!(true);
   await reportNativeReturnStep(deps, ctx, "release-target-ingress", () =>
-    client.resume({ ...scheduleRequest, role: "target", requireExactAcknowledgement: true }));
-  await reportNativeReturnStep(deps, ctx, ACTIVATE_SCHEDULER_STEP, () => client.scheduler({ ...scheduleRequest, phase: "activate" }));
-  await reportNativeReturnStep(deps, ctx, "restore-durable-schedule-declarations", () =>
-    recoverDisklessScheduleDeclarations(deps, { uid, slug, toGatewayId: gatewayId, migrationId }, client, plan));
+    client.resumeFreshTarget({ ...scheduleRequest, assignmentEpoch: recovery.targetEpoch, phase: "activate" }));
   return { targetRelease: input.targetRelease, heldSchedules: heldScheduleIds.length,
     configOmissions: input.approvedConfigOmissions };
 }
@@ -3034,6 +3044,11 @@ async function runPlannedRebuild(deps: MigrateUserDeps, op: Operation, ctx: Oper
     const input = readDurableRebuildRequest(op);
     const progress = await rebuild.readProgress(input);
     fencePending = progress.saved;
+    const target = await gatewayClient(deps, [input.toGatewayId], true);
+    await target.resumeFreshTarget({
+      gatewayId: input.toGatewayId, migrationId: deps.genMigrationId(input.operationId), slug: input.slug,
+      phase: "check-support", assignmentEpoch: input.expectedSourceEpoch,
+    });
     if (!progress.saved) await checkpointPlannedSource(deps, rebuild, input, ctx, {
       writers: progress.writers, trackFence: possible => { fencePending = possible; },
     });

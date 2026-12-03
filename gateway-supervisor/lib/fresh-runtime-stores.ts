@@ -49,6 +49,29 @@ function sourceIdentityMatches(anchor: FleetBrokerGatewayStateAnchor, fingerprin
     fingerprints.has(createHash("sha256").update(identity).digest("hex")));
 }
 
+function freshRestoreMarkerPath(stateDir: string, migrationId: string): string {
+  return path.join(stateDir, ".fresh-runtime-restore", createHash("sha256").update(migrationId).digest("hex"));
+}
+
+export async function hasExactFreshRestoreMarker(scope: {
+  stateDir: string; migrationId: string; slug: string; uid: string; assignmentEpoch?: number;
+}): Promise<boolean> {
+  const marker = freshRestoreMarkerPath(scope.stateDir, scope.migrationId);
+  await assertUserStorePath(scope.stateDir, marker);
+  try {
+    const stored = JSON.parse(await fs.readFile(marker, "utf8")) as {
+      uid?: string; attemptId?: string; assignmentEpoch?: number; agents?: string[];
+    } | null;
+    return stored?.uid === scope.uid && typeof stored.attemptId === "string" && stored.attemptId.length > 0 &&
+      Number.isSafeInteger(stored.assignmentEpoch) && (scope.assignmentEpoch === undefined || stored.assignmentEpoch === scope.assignmentEpoch) &&
+      Array.isArray(stored.agents) && stored.agents.length > 0 &&
+      stored.agents.every(agentId => typeof agentId === "string" && agentIdBelongsToSlug(agentId, scope.slug));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 async function retainFreshRestoreMarker(marker: string, target: unknown, missing: readonly boolean[]): Promise<void> {
   if (await absent(marker)) {
     if (missing.some(value => !value)) throw new Error("Fresh restore would attach an existing local agent store");
@@ -87,7 +110,7 @@ export async function prepareFreshRuntimeUserAgentAnchors(input: {
     throw new Error("Fresh runtime stores require the exact tenant roster");
   }
   const request = { uid, slug, configuredAgentIds: agentIds, freshRuntimeStoreRestore: { migrationId, assignmentEpoch, attemptId } };
-  const marker = path.join(stateDir, ".fresh-runtime-restore", createHash("sha256").update(migrationId).digest("hex"));
+  const marker = freshRestoreMarkerPath(stateDir, migrationId);
   await assertUserStorePath(stateDir, marker);
   const target = { attemptId, uid, assignmentEpoch, agents: agentIds };
   const missing = await Promise.all(agentIds.map(agentId => checkStoreFiles(stateDir, agentStorePath(stateDir, agentId))));

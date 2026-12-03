@@ -44,6 +44,7 @@ import {
   migrationImportBusy,
   ownsFinalMigrationImport,
   registerMigrationRoutes,
+  resolveOpenClawStateDir,
   type SourceMountRefusal,
 } from "./fleet-http-migration/index.js";
 import {
@@ -59,7 +60,7 @@ import {
 import { startAfterSurgeReadiness } from "./surge-reconcile-gate.js";
 import type { DegradedSecretOwner, GatewayRpcClient } from "./gateway-rpc.js";
 import { agentIdsForMigration } from "./user-lifecycle-broker-adapter.js";
-import { assertHeldFreshConfig } from "./fresh-runtime-stores.js";
+import { assertHeldFreshConfig, hasExactFreshRestoreMarker } from "./fresh-runtime-stores.js";
 import { createScheduleTransfer } from "./schedule-transfer.js";
 import {
   addUserToGateway,
@@ -415,6 +416,7 @@ export interface StartFleetOptions {
    *  first-time users mount ahead of movers. Takes precedence over readDesiredSlugs. */
   readDesiredUsers?: () => Promise<Map<string, DesiredUser>>;
   readEnsureAdmission?: (uid: string) => Promise<boolean>;
+  readFreshTargetServing?: (slug: string, assignmentEpoch: number) => Promise<boolean>;
   stampMounted: (uid: string, mounted: boolean) => Promise<void>;
   readUserSnapshotForRuntimeReset?: (
     uid: string,
@@ -2258,6 +2260,59 @@ export async function permitFreshBuilderRestore({ gate, request, assertHeldConfi
   await waitForNative();
 }
 
+type FreshBuilderProjectionScope = { migrationId: string; slug: string; assignmentEpoch?: number };
+
+type FreshBuilderResumeOptions = {
+  hasProjection: (scope: FreshBuilderProjectionScope) => boolean | Promise<boolean>;
+  ownPodUid: () => string;
+  gate: Pick<SurgeOpenClawProcessSupervisorClient, "status" | "claimTargetCompletion" | "permit" | "permitNormal" | "releaseTarget"> | null;
+  readiness: Pick<SurgeReadinessGate, "released" | "release">;
+  readServingAssignment?: (slug: string, assignmentEpoch: number) => Promise<boolean>;
+  assertHeldConfig: (slug: string) => Promise<void>;
+  waitForNative: () => Promise<void>;
+};
+
+async function ensureFreshBuilderProcess({
+  waitForNative, assertHeldConfig, gate, state, request, released, holdEffects,
+}: Pick<FreshBuilderResumeOptions, "waitForNative" | "assertHeldConfig"> & {
+  gate: NonNullable<FreshBuilderResumeOptions["gate"]>; state: SurgeOpenClawProcessGateState;
+  request: IsolatedSurgeTargetRequest; released: boolean; holdEffects: boolean;
+}): Promise<boolean> {
+  if (state.role === "target") {
+    const assertConfig = holdEffects ? () => assertHeldConfig(request.slug) : async () => {};
+    if (state.mode !== "held") await assertConfig();
+    await permitFreshBuilderRestore({ gate, request, assertHeldConfig: assertConfig, waitForNative });
+    return false;
+  }
+  if (state.mode === "held" && state.phase === "held") await gate.permitNormal();
+  await waitForNative();
+  return released;
+}
+
+export function createFreshBuilderResume(input: FreshBuilderResumeOptions) {
+  return async ({ migrationId, slug, phase, assignmentEpoch }: {
+    migrationId: string; slug: string; assignmentEpoch?: number; phase: "requires-explicit" | "ensure-process" | "continue-activation" | "publish";
+  }): Promise<boolean> => {
+    const { gate, readiness, readServingAssignment } = input;
+    if (!await input.hasProjection({ migrationId, slug, assignmentEpoch })) return false;
+    if (phase === "requires-explicit") return true;
+    const targetPodUid = input.ownPodUid();
+    const request = { targetPodUid, migrationId, slug };
+    const state = await gate?.status();
+    const matches = freshTargetProcessMatches(state, request);
+    const released = await readiness.released();
+    if (!gate || !matches) throw new Error("Fresh Builder readiness requires the exact restored target process");
+    if (assignmentEpoch === undefined || !await readServingAssignment?.(slug, assignmentEpoch)) throw new Error("Fresh Builder resume requires its serving assignment");
+    if (phase !== "publish") return ensureFreshBuilderProcess({
+      ...input, gate, state, request, released, holdEffects: phase === "ensure-process",
+    });
+    if (state.mode !== "permitted" || state.phase !== "running") throw new Error("Fresh Builder process is not ready");
+    if (state.role === "target") await gate.releaseTarget(request);
+    else if (!released) await readiness.release({ targetPodUid });
+    return true;
+  };
+}
+
 export function markRestoredBuilderProjection({ openclawDir, gatewayId, uid, slug, revision }: {
   openclawDir: string; gatewayId: string; uid: string; slug: string; revision: string;
 }): void {
@@ -2945,6 +3000,12 @@ export async function startFleetController(
     waitForActiveProvisioningDrain: runtime.waitForProvisioningDrain,
     configuredUserAssigned,
   });
+  const hasFreshTargetProjection = async ({ slug, migrationId, assignmentEpoch }: FreshBuilderProjectionScope) => {
+    if (configuredUserSlug(wrappedAdapter) !== slug || !hasDurableConfigProjection(openclawDir, slug)) return false;
+    const claim = readUserClaim(openclawDir, opts.gatewayId);
+    return !!claim && await hasExactFreshRestoreMarker({ slug, migrationId, assignmentEpoch,
+      uid: claim.ownerUid, stateDir: resolveOpenClawStateDir() });
+  };
   const migrationDeps = {
     getHeldSourceKeeper: opts.getHeldSourceKeeper,
     readHeldSourceSnapshot: opts.readUserSnapshotForRuntimeReset,
@@ -2961,34 +3022,15 @@ export async function startFleetController(
     prepareSurgeTarget: surgeGate.prepareSurgeTarget,
     reserveSurgeTarget: surgeGate.reserveSurgeTarget,
     surgeTargetOpenClawHeld: surgeGate.surgeTargetOpenClawHeld,
-    freshTargetResume: async ({ migrationId, slug, phase }: { migrationId: string; slug: string; phase: "ensure-process" | "publish" }) => {
-      if (configuredUserSlug(wrappedAdapter) !== slug || !hasDurableConfigProjection(openclawDir, slug) ||
-          await surgeReadiness.released()) return;
-      const targetPodUid = requireOwnPodUid("publish fresh target readiness");
-      const state = await userProcessGate?.status();
-      if (!userProcessGate || !freshTargetProcessMatches(state, { targetPodUid, migrationId, slug })) {
-        throw new Error("Fresh Builder readiness requires the exact restored target process");
-      }
-      if (phase === "ensure-process") {
-        if (!await configuredUserAssigned(slug)) throw new Error("Fresh Builder resume requires its serving assignment");
-        const request = { targetPodUid, migrationId, slug };
-        const waitForNative = () => waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
-        if (state.role === "target") {
-          await permitFreshBuilderRestore({
-            gate: userProcessGate, request, assertHeldConfig: () => assertHeldFreshConfig(slug), waitForNative,
-          });
-          await userProcessGate.releaseTarget(request);
-        } else {
-          if (state.mode === "held" && state.phase === "held") await userProcessGate.permitNormal();
-          await waitForNative();
-        }
-        return;
-      }
-      if (state.role !== "normal" || state.mode !== "permitted" || state.phase !== "running") {
-        throw new Error("Fresh Builder process is not ready");
-      }
-      await surgeReadiness.release({ targetPodUid });
-    },
+    supportsFreshTargetResume: async ({ slug, migrationId }: FreshBuilderProjectionScope) =>
+      freshRebuildBuilder(slug) || await hasFreshTargetProjection({ slug, migrationId }),
+    freshTargetResume: createFreshBuilderResume({
+      hasProjection: hasFreshTargetProjection,
+      ownPodUid: () => requireOwnPodUid("publish fresh target readiness"),
+      gate: userProcessGate, readiness: surgeReadiness, readServingAssignment: opts.readFreshTargetServing,
+      assertHeldConfig: assertHeldFreshConfig,
+      waitForNative: () => waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS),
+    }),
     permitFreshRestoreTarget: async (request: IsolatedSurgeTargetRequest, restoredRevision?: string) => {
       if (!userProcessGate || !freshRebuildBuilder(request.slug) ||
           requireOwnPodUid("permit a fresh restore") !== request.targetPodUid) {
