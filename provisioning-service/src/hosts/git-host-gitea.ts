@@ -96,9 +96,12 @@ export function createGiteaGitHostAdapter(config: GiteaGitHostAdapterConfig): Gi
       throw new HostError("transient", `${operation}: git host unreachable`, { cause: error });
     }
     if (response.status === 204) return { status: 204, json: null };
-    const parsed = response.json();
-    const json = await (strictJson ? parsed : parsed.catch(() => null));
-    return { status: response.status, json };
+    try {
+      return { status: response.status, json: await response.json() };
+    } catch (error) {
+      if (strictJson) throw new HostError("transient", `${operation}: Git host returned invalid JSON`, { cause: error });
+      return { status: response.status, json: null };
+    }
   }
 
   async function exists(operation: string, path: string, signal: AbortSignal): Promise<HostResponse | null> {

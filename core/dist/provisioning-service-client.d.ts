@@ -74,7 +74,7 @@ export interface ProvisioningServiceClient {
         slug: string;
         startedAt: number;
         gitCreatedAt: number;
-    }): Promise<string>;
+    }): Promise<string | null>;
     deleteProvisioning(uid: string, sourceRevision: string): Promise<DeleteProvisioningOutcome>;
     listProvisionings(query?: UserProvisioningListQuery, options?: RequestSignalOptions): Promise<UserProvisioningList>;
     listAllProvisionings(query?: Omit<UserProvisioningListQuery, "pageToken">): Promise<UserProvisioningWatchResponse>;

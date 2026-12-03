@@ -8,7 +8,7 @@ export interface AuthorizedGitKey {
 }
 
 export interface GitHost {
-  initializeSharedSystemConfig?(input: { owner: string; startedAt: number; gitCreatedAt: number }, signal: AbortSignal): Promise<string>;
+  initializeSharedSystemConfig?(input: { owner: string; startedAt: number; gitCreatedAt: number }, signal: AbortSignal): Promise<string | null>;
   ensureOwner(input: { slug: string; knownOwner?: string }, signal: AbortSignal): Promise<{ owner: string }>;
   ensureRepository(input: { owner: string; kind: GitRepositoryKind }, signal: AbortSignal): Promise<GitRepositoryOutput>;
   listKeys(input: { owner: string; holders: string[] }, signal: AbortSignal): Promise<AuthorizedGitKey[]>;

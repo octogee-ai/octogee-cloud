@@ -135,7 +135,7 @@ type AutomaticSharedSelection = {
 type AutomaticSharedRuntime = {
   store: PlatformStateStore;
   withRuntimeLock<T>(work: () => Promise<T>): Promise<T>;
-  initializeSharedSystemConfig?: (uid: string, input: { slug: string; startedAt: number; gitCreatedAt: number }) => Promise<string>;
+  initializeSharedSystemConfig?: (uid: string, input: { slug: string; startedAt: number; gitCreatedAt: number }) => Promise<string | null>;
   assertSourceCapability(input: { gatewayUrl: string; gatewayId: string; migrationId: string; uid: string; slug: string;
     sourcePodUid: string; sourceOpenClawSourceSha: string }): Promise<void>;
   assertTargetEligibility(input: { gatewayUrl: string; gatewayId: string; migrationId: string; uid: string; slug: string;
@@ -3111,7 +3111,7 @@ async function saveAutomaticSharedSource(deps: MigrateUserDeps, owner: Automatic
     const client = await sourceRpc();
     const initializedCommit = await initializeSharedSourceConfig(owner, input, ctx);
     const result = await client.flushGateway({ ...rpc, reason: "shared-durable-rebuild" });
-    if (initializedCommit !== undefined && result.systemConfigCommit !== initializedCommit) {
+    if (typeof initializedCommit === "string" && result.systemConfigCommit !== initializedCommit) {
       throw new Error("automatic Shared rebuild source did not confirm its initial canonical config");
     }
     return result;

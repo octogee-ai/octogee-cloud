@@ -32,8 +32,9 @@ export async function serveInitialSharedConfig(
     const commit = await deps.git.initializeSharedSystemConfig({ owner: slug, startedAt, gitCreatedAt }, signal);
     response.json({ commit });
   } catch (error) {
-    if (error instanceof HostError && error.kind === "terminal") {
-      sendError(response, 409, "precondition-failed", error.message);
+    if (error instanceof HostError) {
+      sendError(response, error.kind === "terminal" ? 409 : 502,
+        error.kind === "terminal" ? "precondition-failed" : "unavailable", error.message);
       return;
     }
     throw error;

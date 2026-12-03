@@ -9,7 +9,11 @@ interface HostResponse {
 
 type Request = (method: "GET" | "POST", path: string, body?: unknown) => Promise<HostResponse>;
 const COMMIT = /^[a-f0-9]{40}$/u;
-const EMPTY_PREFERENCES = Buffer.from("{}\n").toString("base64");
+const INITIAL_CONFIG_FILES = [
+  { path: "openclaw.json", content: "{}\n" },
+  { path: ".octogee.json", content: JSON.stringify({ schemaVersion: 5, lastMigration: "initial" }, null, 2) + "\n" },
+  { path: ".gitignore", content: "*.bak\n*.tmp\n" },
+].map(({ path, content }) => ({ operation: "create", path, content: Buffer.from(content).toString("base64") }));
 
 function object(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -48,7 +52,7 @@ function createdRootCommit(response: HostResponse): string {
 export async function initializeSharedSystemConfig(
   input: { owner: string; startedAt: number; gitCreatedAt: number },
   request: Request,
-): Promise<string> {
+): Promise<string | null> {
   const { owner, startedAt, gitCreatedAt } = input;
   const path = `/repos/${encodeURIComponent(owner)}/${systemConfigRepoName()}`;
   const getRepo = () => request("GET", path);
@@ -58,7 +62,7 @@ export async function initializeSharedSystemConfig(
   if (![repo.status === 200, id !== null].every(Boolean)) throw new HostError("terminal", "Initial Shared config repository identity is unavailable");
   const main = await getMain();
   const existing = main.status === 200 ? mainRefCommit(main.json) : null;
-  if (existing) return existing;
+  if (existing) return null;
   if (main.status !== 404 || object(repo.json).empty !== true) {
     throw new HostError("terminal", "Initial Shared config repository is not proven unborn");
   }
@@ -77,15 +81,16 @@ export async function initializeSharedSystemConfig(
     new_branch: "main",
     force_push: false,
     message: "Initialize Shared owner preferences",
-    files: [{ operation: "create", path: "openclaw.json", content: EMPTY_PREFERENCES }],
+    files: INITIAL_CONFIG_FILES,
   });
   const commit = createdRootCommit(created);
-  const [readback, finalRepo, file] = await Promise.all([
-    getMain(), getRepo(), request("GET", `${path}/contents/openclaw.json?ref=${commit}`),
-  ]);
+  const files = INITIAL_CONFIG_FILES.map(async ({ path: filename, content }) => {
+    const file = await request("GET", `${path}/contents/${filename}?ref=${commit}`);
+    return file.status === 200 && object(file.json).encoding === "base64" && object(file.json).content === content;
+  });
+  const [readback, finalRepo, verifiedFiles] = await Promise.all([getMain(), getRepo(), Promise.all(files)]);
   if (![readback.status === 200, mainRefCommit(readback.json) === commit, finalRepo.status === 200,
-    repositoryIdentity(finalRepo.json, owner, startedAt, gitCreatedAt) === id,
-    file.status === 200, object(file.json).encoding === "base64", object(file.json).content === EMPTY_PREFERENCES].every(Boolean)) {
+    repositoryIdentity(finalRepo.json, owner, startedAt, gitCreatedAt) === id, ...verifiedFiles].every(Boolean)) {
     throw new HostError("terminal", "Initial Shared config canonical readback failed");
   }
   return commit;
