@@ -42,7 +42,12 @@ function handoffGuard(gateway: Gateway, user: User, authority: AgentStoreHandoff
   check: ((uid: string) => Promise<void>) | undefined) {
   if (gateway.gatewayClass !== "shared" || !check) return { assertTransfer: authority?.assertCurrent };
   const assertAllowed = () => check(user.uid);
-  return { assertAllowed, async assertTransfer() { await authority?.assertCurrent(); await assertAllowed(); } };
+  return {
+    assertAllowed,
+    async assertTransfer() {
+      await Promise.all([authority?.assertCurrent(), assertAllowed()]);
+    },
+  };
 }
 
 async function transferAgentStoreOwnership(
@@ -66,8 +71,10 @@ async function verifyCredentialAuthority(
   { gatewayId, slug, authority }: { gatewayId: string; slug: string; authority?: AgentStoreHandoffAuthority },
 ): Promise<void> {
   if (!authority) return;
-  const currentGateway = await deps.readGateway(gatewayId);
-  const currentUser = await deps.readUserBySlug(slug);
+  const [currentGateway, currentUser] = await Promise.all([
+    deps.readGateway(gatewayId),
+    deps.readUserBySlug(slug),
+  ]);
   assertGatewayUnchanged(currentGateway, gateway);
   assertUserIdentity(currentUser, slug, user.uid);
   await authority.assertCurrent();
@@ -82,20 +89,20 @@ export function createMigrationAgentStorePreparer(deps: {
 }): PrepareMigrationAgentStores {
   return async (gatewayId, slug, authority) => {
     if (authority && !authority.expectedUserUid) throw new Error("Agent-store handoff requires the claimed user identity");
-    await authority?.assertCurrent();
-    const gateway = await deps.readGateway(gatewayId);
+    const [gateway, user] = await Promise.all([
+      deps.readGateway(gatewayId),
+      deps.readUserBySlug(slug),
+    ]);
     if (!gateway) throw new Error(`Agent-store handoff requires the desired Gateway ${gatewayId}`);
-    const user = await deps.readUserBySlug(slug);
     assertUserIdentity(user, slug, authority?.expectedUserUid);
     assertGatewayOwner(gateway, gatewayId, user);
+    await authority?.assertCurrent();
     const { assertAllowed, assertTransfer } = handoffGuard(gateway, user, authority, deps.assertSharedHandoffAllowed);
     if (!authority?.freshRuntimeStores) await assertAllowed?.();
-    await authority?.assertCurrent();
     await deps.ensureCredentials(gatewayId);
     await verifyCredentialAuthority(deps, gateway, user, { gatewayId, slug, authority });
     if (authority?.freshRuntimeStores) return;
     await transferAgentStoreOwnership(deps.transferOwnership, user, gateway.gatewayClass, assertTransfer);
-    await authority?.assertCurrent();
   };
 }
 

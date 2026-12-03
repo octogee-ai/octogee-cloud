@@ -2404,6 +2404,7 @@ function controllerTaskComposition(): ControllerTaskComposition<ControllerDeps> 
     centralReleaseRouteDeps: CENTRAL_RELEASE_ROUTE_DEPS,
     requireEnv,
     startReconciler,
+    requestImmediateReconcileTick: (gatewayId) => requestReconcileTickRef.fireImmediate?.(gatewayId),
     startOperationWorker,
     startOperationQueueDrain,
     buildGatewayHeartbeatPollerDeps,

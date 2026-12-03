@@ -264,7 +264,13 @@ export interface CommitAndPushOptions {
   beforeCommit?: () => Promise<WorkspaceCommitPreparation>;
   assertCurrent?: () => Promise<void>;
   repository: CheckoutRepository;
+  skipRemoteSyncWhenClean?: boolean;
 }
+
+export type CleanSyncedCheckResult =
+  | { ok: true; synced: true; commit: string }
+  | { ok: true; synced: false }
+  | { ok: false; error: WorkspaceGitError };
 
 export interface CommitAndPushDeps {
   gitCommit: typeof gitCommit;
@@ -272,6 +278,7 @@ export interface CommitAndPushDeps {
   gitPush: typeof gitPush;
   gitHeadCommit: typeof gitHeadCommit;
   acquireMutationLease: typeof acquireWorkspaceMutationLeaseSync;
+  checkCleanSynced?: typeof checkCleanAndSyncedWithOrigin;
 }
 
 const COMMIT_AND_PUSH_DEPS: CommitAndPushDeps = {
@@ -280,6 +287,7 @@ const COMMIT_AND_PUSH_DEPS: CommitAndPushDeps = {
   gitPush,
   gitHeadCommit,
   acquireMutationLease: acquireWorkspaceMutationLeaseSync,
+  checkCleanSynced: checkCleanAndSyncedWithOrigin,
 };
 
 export type WorkspaceRemoteSyncState =
@@ -379,6 +387,8 @@ export async function commitAndPushWorkspace(
   });
   if (!lease) return { ok: false, error: { code: "WORKSPACE_BUSY", cwd: customerDir } };
   try {
+    const fastPath = await tryCleanSyncedFastPath(customerDir, options, deps);
+    if (fastPath) return fastPath;
     const prepared = await prepareWorkspaceCommit(customerDir, options);
     if (!prepared.ok) return prepared;
     const commitOptions = prepared.commitOptions;
@@ -429,6 +439,72 @@ export async function commitAndPushWorkspace(
   } finally {
     lease.release();
   }
+}
+
+async function tryCleanSyncedFastPath(
+  customerDir: string,
+  options: CommitAndPushOptions,
+  deps: CommitAndPushDeps,
+): Promise<{ ok: true; result: CommitAndPushResult } | { ok: false; error: WorkspaceGitError } | null> {
+  if (!options.skipRemoteSyncWhenClean) return null;
+  const checkCleanSynced = deps.checkCleanSynced ?? checkCleanAndSyncedWithOrigin;
+  const clean = await checkCleanSynced(customerDir, { repository: options.repository });
+  if (!clean.ok) return clean;
+  if (!clean.synced) return null;
+  return {
+    ok: true,
+    result: { committed: false, pushed: true, nothingToCommit: true, commit: clean.commit },
+  };
+}
+
+function expectedRemoteBranchForCleanSync(
+  customerDir: string,
+  parsed: { head: string; upstream: string },
+): string | null {
+  const checkpoint = checkpointBranch(customerDir);
+  if (checkpoint) {
+    return parsed.head === checkpoint && parsed.upstream === `origin/${checkpoint}` ? checkpoint : null;
+  }
+  return parsed.upstream.startsWith("origin/") ? parsed.upstream.slice("origin/".length) : null;
+}
+
+async function checkCleanAndSyncedWithOrigin(
+  customerDir: string,
+  options: { repository: CheckoutRepository },
+): Promise<CleanSyncedCheckResult> {
+  const bound = requireCheckoutRepository(customerDir, options.repository);
+  if (!bound.ok) return bound;
+  if (isTrustedGithubUserCheckout(customerDir)) return { ok: true, synced: false };
+  const status = await runGit(customerDir, ["status", "--porcelain=v2", "--branch", "-z"]);
+  if (!status.ok) return status;
+  const parsed = parsePorcelainV2CleanBranch(status.stdout);
+  if (!parsed) return { ok: true, synced: false };
+  const remoteBranch = expectedRemoteBranchForCleanSync(customerDir, parsed);
+  if (!remoteBranch) return { ok: true, synced: false };
+  const remote = await readRemoteWorkspaceBranch(customerDir, remoteBranch);
+  if (!remote.ok || remote.stdout.trim() !== `${parsed.oid}\trefs/heads/${remoteBranch}`) {
+    return { ok: true, synced: false };
+  }
+  return { ok: true, synced: true, commit: parsed.oid };
+}
+
+function parsePorcelainV2CleanBranch(stdout: string): { oid: string; head: string; upstream: string } | null {
+  let oid = "";
+  let head = "";
+  let upstream = "";
+  let ab = "";
+  for (const record of stdout.split(NUL)) {
+    if (!record) continue;
+    if (!record.startsWith("# ")) return null;
+    if (record.startsWith("# branch.oid ")) oid = record.slice("# branch.oid ".length);
+    else if (record.startsWith("# branch.head ")) head = record.slice("# branch.head ".length);
+    else if (record.startsWith("# branch.upstream ")) upstream = record.slice("# branch.upstream ".length);
+    else if (record.startsWith("# branch.ab ")) ab = record.slice("# branch.ab ".length);
+  }
+  if (!FULL_COMMIT_HASH.test(oid) || !head || head === "(detached)" || !upstream || ab !== "+0 -0") {
+    return null;
+  }
+  return { oid, head, upstream };
 }
 
 async function prepareWorkspaceCommit(

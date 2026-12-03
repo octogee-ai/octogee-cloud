@@ -186,6 +186,7 @@ const COMMIT_AND_PUSH_DEPS = {
     gitPush,
     gitHeadCommit,
     acquireMutationLease: acquireWorkspaceMutationLeaseSync,
+    checkCleanSynced: checkCleanAndSyncedWithOrigin,
 };
 export async function syncCleanWorkspaceToRemote(customerDir, options) {
     const lease = acquireWorkspaceMutationLeaseSync({
@@ -267,6 +268,9 @@ export async function commitAndPushWorkspace(customerDir, options, deps = COMMIT
     if (!lease)
         return { ok: false, error: { code: "WORKSPACE_BUSY", cwd: customerDir } };
     try {
+        const fastPath = await tryCleanSyncedFastPath(customerDir, options, deps);
+        if (fastPath)
+            return fastPath;
         const prepared = await prepareWorkspaceCommit(customerDir, options);
         if (!prepared.ok)
             return prepared;
@@ -321,6 +325,72 @@ export async function commitAndPushWorkspace(customerDir, options, deps = COMMIT
     finally {
         lease.release();
     }
+}
+async function tryCleanSyncedFastPath(customerDir, options, deps) {
+    if (!options.skipRemoteSyncWhenClean)
+        return null;
+    const checkCleanSynced = deps.checkCleanSynced ?? checkCleanAndSyncedWithOrigin;
+    const clean = await checkCleanSynced(customerDir, { repository: options.repository });
+    if (!clean.ok)
+        return clean;
+    if (!clean.synced)
+        return null;
+    return {
+        ok: true,
+        result: { committed: false, pushed: true, nothingToCommit: true, commit: clean.commit },
+    };
+}
+function expectedRemoteBranchForCleanSync(customerDir, parsed) {
+    const checkpoint = checkpointBranch(customerDir);
+    if (checkpoint) {
+        return parsed.head === checkpoint && parsed.upstream === `origin/${checkpoint}` ? checkpoint : null;
+    }
+    return parsed.upstream.startsWith("origin/") ? parsed.upstream.slice("origin/".length) : null;
+}
+async function checkCleanAndSyncedWithOrigin(customerDir, options) {
+    const bound = requireCheckoutRepository(customerDir, options.repository);
+    if (!bound.ok)
+        return bound;
+    if (isTrustedGithubUserCheckout(customerDir))
+        return { ok: true, synced: false };
+    const status = await runGit(customerDir, ["status", "--porcelain=v2", "--branch", "-z"]);
+    if (!status.ok)
+        return status;
+    const parsed = parsePorcelainV2CleanBranch(status.stdout);
+    if (!parsed)
+        return { ok: true, synced: false };
+    const remoteBranch = expectedRemoteBranchForCleanSync(customerDir, parsed);
+    if (!remoteBranch)
+        return { ok: true, synced: false };
+    const remote = await readRemoteWorkspaceBranch(customerDir, remoteBranch);
+    if (!remote.ok || remote.stdout.trim() !== `${parsed.oid}\trefs/heads/${remoteBranch}`) {
+        return { ok: true, synced: false };
+    }
+    return { ok: true, synced: true, commit: parsed.oid };
+}
+function parsePorcelainV2CleanBranch(stdout) {
+    let oid = "";
+    let head = "";
+    let upstream = "";
+    let ab = "";
+    for (const record of stdout.split(NUL)) {
+        if (!record)
+            continue;
+        if (!record.startsWith("# "))
+            return null;
+        if (record.startsWith("# branch.oid "))
+            oid = record.slice("# branch.oid ".length);
+        else if (record.startsWith("# branch.head "))
+            head = record.slice("# branch.head ".length);
+        else if (record.startsWith("# branch.upstream "))
+            upstream = record.slice("# branch.upstream ".length);
+        else if (record.startsWith("# branch.ab "))
+            ab = record.slice("# branch.ab ".length);
+    }
+    if (!FULL_COMMIT_HASH.test(oid) || !head || head === "(detached)" || !upstream || ab !== "+0 -0") {
+        return null;
+    }
+    return { oid, head, upstream };
 }
 async function prepareWorkspaceCommit(customerDir, options) {
     const bound = requireCheckoutRepository(customerDir, options.repository);

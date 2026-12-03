@@ -15,6 +15,7 @@ export interface AdminIsolatedCapabilities {
         gatewayId: string;
     }): Promise<unknown>;
     readGatewayPodDiagnostics(gatewayId: string): Promise<PodObservation>;
+    requestGatewayReconcile?: (gatewayId: string) => void;
 }
 export interface AdminPlacementIsolatedRouterDeps {
     releaseEnvironment?: "test" | "prod" | null;

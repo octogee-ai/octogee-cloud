@@ -75,6 +75,7 @@ export interface ControllerTaskComposition<D extends ControllerTaskDeps> {
   centralReleaseRouteDeps: Pick<HttpServerDeps, "releaseEnvironment" | "releaseAuthority">;
   requireEnv: (name: string, why: string) => string;
   startReconciler: (deps: D & { informer: FleetInformer }) => ControllerStopper;
+  requestImmediateReconcileTick?: (gatewayId: string) => void;
   startOperationWorker: (deps: D, informer?: FleetInformer) => ControllerStopper;
   startOperationQueueDrain: (deps: D) => ControllerStopper;
   buildGatewayHeartbeatPollerDeps: (store: PlatformStateStore, log: (message: string) => void, privateKey: string, informer: FleetInformer) => GatewayHeartbeatPollerDeps;
@@ -330,10 +331,9 @@ export function startControllerTasks<D extends ControllerTaskDeps>(controller: C
     gatewayGitKeys: provisioning?.client ?? null,
     provisioningReadiness: provisioning?.sync.readiness,
     provisioningSync: provisioning?.sync,
-    readGatewayPodDiagnostics: (gatewayId) =>
-      kubeOps.readGatewayPodDiagnostics({ namespace: controller.namespace, gatewayId }),
-    readGatewayPodDiagnosticsBatch: (gatewayIds) =>
-      kubeOps.readGatewayPodDiagnosticsBatch({ namespace: controller.namespace, gatewayIds }),
+    readGatewayPodDiagnostics: (gatewayId) => kubeOps.readGatewayPodDiagnostics({ namespace: controller.namespace, gatewayId }),
+    readGatewayPodDiagnosticsBatch: (gatewayIds) => kubeOps.readGatewayPodDiagnosticsBatch({ namespace: controller.namespace, gatewayIds }),
+    ...(controller.requestImmediateReconcileTick ? { requestGatewayReconcile: controller.requestImmediateReconcileTick } : {}),
     ...adminNativeReturnOptions(deps),
     strandedSource: strandedSourceGateway,
     ...(controller.gatewayVmSpec ? { userHome: adminUserHome(controller, deps.store, controller.gatewayVmSpec) } : {}),

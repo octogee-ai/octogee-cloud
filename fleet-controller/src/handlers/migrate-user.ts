@@ -2073,13 +2073,14 @@ async function prepareSharedSourceAgentStores(input: {
     operationId: op.id, sourceEpoch: targets.fromEpoch, claimStartedAt: requiredClaimStartedAt(op),
   };
   const assertCurrent = async () => {
-    await ctx.assertActiveClaim!();
-    await deps.assertMigrationSourcePreparationAuthority!(authority);
+    await Promise.all([
+      ctx.assertActiveClaim!(),
+      deps.assertMigrationSourcePreparationAuthority!(authority),
+    ]);
   };
   await ctx.assertActiveClaim();
   await deps.setMigrationPhase({ uid, sourceGatewayId: targets.fromGatewayId, operationId: op.id, phase: "preparing" });
   try {
-    await assertCurrent();
     await deps.prepareMigrationAgentStores(targets.fromGatewayId, slug, { expectedUserUid: uid, assertCurrent });
     await assertCurrent();
   } catch (error) {
