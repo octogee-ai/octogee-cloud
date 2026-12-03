@@ -267,6 +267,20 @@ describe("due user PostgreSQL erasure authority", () => {
     expect(failure).toMatchObject({ message: retained.message, cause: retained });
   });
 
+  it("blocks a native retirement without an independent VM evidence reader", async () => {
+    const h = harness();
+    h.cleanup.currentGatewayId = "builder-old";
+    h.records["customerDeletionJobs/delete-1"]!.currentGatewayId = "builder-old";
+    await preserveUserGatewayRetirement(h.store, "uid-1", "delete-1", {
+      gatewayId: "builder-old", operationId: "retire-old", version: 1, completedAt: 15, runtime: "gce-vm",
+    });
+    const { readRetiredNativeVmEvidence: _reader, ...deps } = h.deps;
+    await expect(createUserAgentStoreErasure(deps)(h.cleanup as never, "delete-1", h.operation as never, h.claim))
+      .rejects.toThrow("retained a gateway runtime");
+    expect(h.deps.eraseVm).not.toHaveBeenCalled();
+    expect(h.records["customerDeletionJobs/delete-1"]!.postgresAgentStoreTargets).toBeUndefined();
+  });
+
   it("deletes the exact parked ordinary Builder before requiring absence and touching PostgreSQL", async () => {
     const h = harness();
     h.cleanup.currentGatewayId = "builder-old";

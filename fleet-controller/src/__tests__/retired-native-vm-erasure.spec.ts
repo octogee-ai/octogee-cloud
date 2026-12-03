@@ -147,6 +147,38 @@ describe("parked native VM authority before account erasure", () => {
     await expect(h.run()).resolves.toBe("absent");
   });
 
+  it("does not treat an absent candidate as settled while an unfamiliar owner VM remains", async () => {
+    const h = fixture();
+    const candidateName = rebuildVmName(environment, scope.uid, retirement.gatewayId);
+    h.docs[`glmGateways/${retirement.gatewayId}`] = {
+      docKind: "runtime", gatewayId: retirement.gatewayId, runtime: "gce-vm", lifecycle: "failed", retiredAt: 3, release: 1,
+      vm: { instanceName: candidateName, instanceId: "141", zone: vm.zone, status: "SUSPENDED" },
+      vmHome: { durableRebuildCandidate: { uid: scope.uid, sourceGatewayId: "builder-from", sourceAssignmentEpoch: 1,
+        phase: "preparing", targetRelease: { release: 1, payloadHash: "1".repeat(64), openclawSourceSha: "2".repeat(40) },
+      } },
+    };
+    h.compute.describe.mockResolvedValueOnce(null);
+    h.compute.list.mockResolvedValueOnce([]).mockResolvedValueOnce([{ ...vm, instanceId: "142", gatewayId: "builder-foreign" }]);
+    await expect(h.run()).resolves.toBe("unverified");
+  });
+
+  it("allows absence during a retry when another exact retired owner VM still awaits cleanup", async () => {
+    const h = fixture();
+    const otherGateway = "builder-other";
+    const otherProof = { ...retirement, gatewayId: otherGateway, operationId: "retire-other" };
+    h.docs[`customerDeletionJobs/${scope.deletionId}`]!.retiredGatewayProofs = {
+      [retirement.gatewayId]: retirement, [otherGateway]: otherProof,
+    };
+    await h.store.users.records.patch(scope.uid, { home: { computer: {
+      instanceName: vm.name, zone: vm.zone, instanceId: vm.instanceId, gatewayId: otherGateway, parkedAt: 2,
+      checkpoint: { outcome: "stale", requestedAt: null, completedAt: null },
+    } } });
+    h.compute.list.mockResolvedValueOnce([]).mockResolvedValueOnce([{
+      ...vm, gatewayId: otherGateway, labels: { ...vm.labels, "octogee-gateway-id": otherGateway },
+    }]);
+    await expect(h.run()).resolves.toBe("absent");
+  });
+
   it("rejects when the deletion lock is replaced", async () => {
     const h = fixture();
     await h.store.users.records.patch(scope.uid, { accountLifecycle: { status: "deletion_scheduled", deletionId: "other", eraseAfter: 1 } });

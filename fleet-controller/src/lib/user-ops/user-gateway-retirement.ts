@@ -47,6 +47,15 @@ export interface UserGatewayRetirementProof {
   runtime: "cluster" | "gce-vm";
 }
 
+export function isUserGatewayRetirementProof(value: unknown): value is UserGatewayRetirementProof {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proof = value as Partial<UserGatewayRetirementProof>;
+  return typeof proof.gatewayId === "string" && typeof proof.operationId === "string" &&
+    Number.isSafeInteger(proof.version) && (proof.version ?? 0) > 0 &&
+    typeof proof.completedAt === "number" && Number.isFinite(proof.completedAt) &&
+    (proof.runtime === "cluster" || proof.runtime === "gce-vm");
+}
+
 interface RetirementCleanup {
   claimOperationId: string;
   recoveryOperationId: string | null;

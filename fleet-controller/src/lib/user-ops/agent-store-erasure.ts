@@ -16,7 +16,7 @@ import type {
 } from "@octogee/core/platform-state";
 import type { UserCleanupContext } from "../../handlers/deprovision-user.js";
 import { assertActiveOperationClaim } from "../../operation-context.js";
-import type { UserGatewayRetirementProof } from "./user-gateway-retirement.js";
+import { isUserGatewayRetirementProof, type UserGatewayRetirementProof } from "./user-gateway-retirement.js";
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
 import type { AgentStoreUnmountCoverage } from "@octogee/shared/types/fleet-controller";
 import type { RetiredNativeVmEvidence, RetiredNativeVmScope } from "./retired-native-vm-erasure.js";
@@ -48,20 +48,9 @@ export interface UserAgentStoreErasureDeps {
   unmountSharedUser(gatewayId: string, cleanup: UserCleanupContext, coverage: AgentStoreUnmountCoverage, operation: Operation): Promise<void>;
 }
 
-function isMap(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === "object" && !Array.isArray(value);
-}
-
-function validRetirementProof(value: unknown): value is UserGatewayRetirementProof {
-  return isMap(value) && typeof value.gatewayId === "string" && typeof value.operationId === "string" &&
-    Number.isSafeInteger(value.version) && (value.version as number) > 0 &&
-    typeof value.completedAt === "number" && Number.isFinite(value.completedAt) &&
-    (value.runtime === "cluster" || value.runtime === "gce-vm");
-}
-
 function retirementProofs(job: UserDeletionJob): UserGatewayRetirementProof[] {
   const values: unknown[] = Object.values(job.retiredGatewayProofs ?? {});
-  if (!values.every(validRetirementProof)) {
+  if (!values.every(isUserGatewayRetirementProof)) {
     throw new Error("User deletion retirement proof is malformed");
   }
   return values;
@@ -76,7 +65,7 @@ export async function preserveUserGatewayRetirement(
   await store.transaction({ label: "customer-deletion.preserve-gateway-retirement" }, async (transaction) => {
     const job = await transaction.jobs.deletions.get(deletionId);
     if (job === null || job.uid !== uid || !["suspending", "hibernating"].includes(job.status) ||
-        typeof job.requestedBy !== "string" || !validRetirementProof(proof)) {
+        typeof job.requestedBy !== "string" || !isUserGatewayRetirementProof(proof)) {
       throw new Error("User deletion does not own the gateway retirement proof");
     }
     const prior = job.retiredGatewayProofs?.[proof.gatewayId];
@@ -195,6 +184,7 @@ async function verifyRetiredWriter(
   if (runtimeType === "cluster" && !absent) throw blocked();
   const nativeCustody = nativeRetirementAllowsCleanup(runtime, proof, uid);
   const evidence = nativeCustody ? await deps.readRetiredNativeVmEvidence?.({ uid, deletionId, retirement: proof }) : undefined;
+  if (runtimeType === "gce-vm" && evidence === undefined) throw blocked();
   return retiredWriterNeedsCleanup({ recorded: runtime !== null, absent, evidence, prepareNativeErasure });
 }
 

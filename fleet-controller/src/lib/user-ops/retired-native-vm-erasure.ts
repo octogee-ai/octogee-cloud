@@ -6,7 +6,7 @@ import { isUserParkedVm } from "@octogee/shared/types/glm";
 import { ownerVmLabels, PARKED_STATUSES, REBUILD_VM_PURPOSE, rebuildVmName } from "../../vm-lifecycle.js";
 import type { GatewayVmClient, GatewayVmDescription } from "../compute-vm.js";
 import { isRetainedRebuildRetirement } from "../rebuild-source-retirement.js";
-import type { UserGatewayRetirementProof } from "./user-gateway-retirement.js";
+import { isUserGatewayRetirementProof, type UserGatewayRetirementProof } from "./user-gateway-retirement.js";
 
 export interface RetiredNativeVmScope {
   uid: string;
@@ -99,9 +99,28 @@ function stoppedVmMatches(observed: GatewayVmDescription | null, expected: VmCus
     Object.entries(labels).every(([name, value]) => observed.labels[name] === value)].every(Boolean);
 }
 
-async function missingVmEvidence(deps: RetiredNativeVmDeps, scope: RetiredNativeVmScope, custody: VmCustody | null) {
-  if (custody?.purpose === "octogee-computer" &&
-      (await deps.vm.list({ labels: ownerVmLabels(deps.environment, scope.uid) })).length > 0) return "unverified";
+async function otherParkedOwnerVmsMatchRetirements(deps: RetiredNativeVmDeps, scope: RetiredNativeVmScope): Promise<boolean> {
+  const remaining = await deps.vm.list({ labels: {
+    "octogee-owner-uid": scope.uid.toLowerCase(), "octogee-environment": deps.environment,
+  } });
+  if (!remaining.length) return true;
+  const job = await deps.store.jobs.deletions.get(scope.deletionId);
+  if (!job) return false;
+  for (const vm of remaining) {
+    if (!vm.gatewayId || vm.gatewayId === scope.retirement.gatewayId) return false;
+    const proof = job.retiredGatewayProofs?.[vm.gatewayId];
+    if (!isUserGatewayRetirementProof(proof) || proof.gatewayId !== vm.gatewayId) return false;
+    const otherScope = { ...scope, retirement: proof };
+    const other = await readCustody(deps, otherScope);
+    if (!other?.custody || !stoppedVmMatches(vm, other.custody, otherScope, deps.environment)) return false;
+  }
+  return true;
+}
+
+async function missingVmEvidence(deps: RetiredNativeVmDeps, scope: RetiredNativeVmScope,
+  custody: VmCustody | null,
+): Promise<RetiredNativeVmEvidence> {
+  if (!await otherParkedOwnerVmsMatchRetirements(deps, scope)) return "unverified";
   return isDeepStrictEqual(await readCustody(deps, scope), { custody }) ? "absent" : "unverified";
 }
 
