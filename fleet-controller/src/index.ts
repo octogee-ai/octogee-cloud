@@ -139,6 +139,7 @@ import {
   deleteCancelledSurgePod,
   listSurgePods,
   readPodSystemConfigCommit,
+  readSharedOpenClawLaunch,
 } from "./surge-user-handoff-runtime.js";
 import {
   createGatewayModelKeySecretEnsurer,
@@ -183,6 +184,7 @@ import {
 } from "./operation-retry.js";
 import { createAddGatewayHandler } from "./handlers/add-gateway.js";
 import { createMigrateUserHandler, type MigrateUserDeps } from "./handlers/migrate-user.js";
+import { createCentralOpenClawRuntimeComparison } from "./lib/central-openclaw-runtime.js";
 import { immutableImageDigest, observedRebuildCandidateBuild, readVerifiedGatewayOpenClawBuild } from "./lib/verified-openclaw-build.js";
 import { normalizeDurableConfigOmissions, reserveDurableRebuild, readDurableRebuildCandidateHome, readDurableRebuildProgress, readSharedRebuildAgentIds, saveDurableRebuild, setDurableRebuildSourceAdmission } from "@octogee/core/durable-user-rebuild";
 import { createPlannedRebuildWriters } from "./lib/planned-rebuild-writers.js";
@@ -447,6 +449,19 @@ const CENTRAL_RELEASE_ROUTE_DEPS = hostedRelease && (environmentName === "test" 
       }),
     } as const
   : { releaseEnvironment: null };
+
+const centralOpenClawRuntimeComparison = hostedRelease
+  ? createCentralOpenClawRuntimeComparison({
+      repository: `${hostedRelease.artifactRegistryLocation}-docker.pkg.dev/${hostedRelease.artifactRegistryProjectId}/${hostedRelease.artifactRegistryName}`,
+      accessToken: async () => {
+        const auth = new GoogleAuth({ scopes: ["https://www.googleapis.com/auth/cloud-platform.read-only"] });
+        const token = await auth.getAccessToken();
+        if (!token) throw new Error("Artifact Registry access token is unavailable");
+        return token;
+      },
+      log,
+    })
+  : undefined;
 
 const GATEWAY_VALUES_FILE = (function () {
   const explicit = process.env.GATEWAY_VALUES_FILE;
@@ -3444,6 +3459,10 @@ async function buildHandlers(
     saveScheduleTransfer: (uid, doc) => store.users.scheduleTransfers.put(uid, doc),
     recordScheduleRestore: (uid, migrationId, restore) => store.users.scheduleTransfers.patch(uid, migrationId, restore),
     readGatewaySystemConfigCommit: (gatewayId) => readGatewaySystemConfigCommit(store, gatewayId),
+    ...(centralOpenClawRuntimeComparison ? {
+      compareInstalledOpenClaw: centralOpenClawRuntimeComparison,
+      readSharedOpenClawLaunch: (pod: { name: string; uid: string }) => readSharedOpenClawLaunch(spawnKubectl, NAMESPACE, pod),
+    } : {}),
     readOpenClawBuild: (gatewayId, release, allowHeldTarget, rebuildTarget) => readVerifiedGatewayOpenClawBuild(store, gatewayId, release, {
       listClusterPods: id => listSurgePods(spawnKubectl, NAMESPACE, id),
       ...(allowHeldTarget ? { allowHeldTarget: true } : {}),

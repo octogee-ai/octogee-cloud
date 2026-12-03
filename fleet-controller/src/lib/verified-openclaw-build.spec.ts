@@ -48,6 +48,14 @@ describe("verified gateway OpenClaw build", () => {
     await expect(h.read()).resolves.toEqual({ release: 2, imageDigest: digest, isolatedImageDigest: `sha256:${"c".repeat(64)}`, openclawSourceSha, payloadHash: releasePayloadHash(payload) });
   });
 
+  it("uses the running container ID for evidence and rejects a reported immutable mismatch", async () => {
+    const h = fixture();
+    h.pod.observedGatewayImage = `docker-pullable://${payload.imageRepository}@${digest}`;
+    await expect(h.read()).resolves.toMatchObject({ observedImageReference: `${payload.imageRepository}@${digest}` });
+    h.pod.observedGatewayImage = `${payload.imageRepository}@sha256:${"c".repeat(64)}`;
+    await expect(h.read()).resolves.toBeNull();
+  });
+
   it.each([
     (h: ReturnType<typeof fixture>) => Object.assign(h.root, { desiredRelease: 3 }),
     (h: ReturnType<typeof fixture>) => Object.assign(h.runtime, { openclawHealthyBuild: "c".repeat(40) }),

@@ -4402,6 +4402,60 @@ describe("source-owned user activation", () => {
 });
 
 describe("live handoff runtime identity", () => {
+  it("hands off across image envelopes when both measured OpenClaw runtime identities match", async () => {
+    const h = mkDeps();
+    h.deps.compareInstalledOpenClaw = vi.fn(async () => "same" as const);
+    h.deps.readSharedOpenClawLaunch = vi.fn(async () => "equal-launch");
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (gatewayId, release) => ({
+      ...verifiedBuild(release, "d".repeat(40), `sha256:${(gatewayId === "gw-blue" ? "a" : "b").repeat(64)}`),
+      observedImageReference: `central/gateway@sha256:${(gatewayId === "gw-blue" ? "a" : "b").repeat(64)}`,
+      observedSharedPod: { uid: gatewayId, name: gatewayId },
+    }));
+    expect(await createMigrateUserHandler(h.deps)(mkOp({}), h.ctx)).toMatchObject({ success: true });
+    expect(h.client.quiesce).toHaveBeenCalled();
+    expect(h.deps.commitCutover).toHaveBeenCalled();
+  });
+
+  it("leaves the source untouched when the target running image changes during registry verification", async () => {
+    const h = mkDeps();
+    let verified = false;
+    h.deps.readSharedOpenClawLaunch = vi.fn(async () => "equal-launch");
+    h.deps.compareInstalledOpenClaw = vi.fn(async () => {
+      verified = true;
+      return "same" as const;
+    });
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (gatewayId, release) => {
+      const hex = gatewayId === "gw-blue" ? "a" : verified ? "c" : "b";
+      const digest = `sha256:${hex.repeat(64)}`;
+      return {
+        ...verifiedBuild(release, "d".repeat(40), digest), observedImageReference: `central/gateway@${digest}`,
+        observedSharedPod: { uid: gatewayId, name: gatewayId },
+      };
+    });
+    expect(await createMigrateUserHandler(h.deps)(mkOp({}), h.ctx)).toMatchObject({
+      success: false, error: expect.stringContaining("observed OpenClaw runtime changed during verification"),
+    });
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(h.deps.commitCutover).not.toHaveBeenCalled();
+  });
+
+  it("leaves matching packages untouched when the Shared launch environment differs", async () => {
+    const h = mkDeps();
+    h.deps.compareInstalledOpenClaw = vi.fn(async () => "same" as const);
+    h.deps.readSharedOpenClawLaunch = vi.fn(async pod => pod.uid);
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (gatewayId, release) => {
+      const digest = `sha256:${(gatewayId === "gw-blue" ? "a" : "b").repeat(64)}`;
+      return {
+        ...verifiedBuild(release, "d".repeat(40), digest), observedImageReference: `central/gateway@${digest}`,
+        observedSharedPod: { uid: gatewayId, name: gatewayId },
+      };
+    });
+    expect(await createMigrateUserHandler(h.deps)(mkOp({}), h.ctx)).toMatchObject({
+      success: false, error: expect.stringContaining("same verified OpenClaw build"),
+    });
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+  });
+
   it("does not interpret an unavailable planned durable rebuild as live migration", async () => {
     const h = mkDeps();
     const operation = mkOp({ input: {
