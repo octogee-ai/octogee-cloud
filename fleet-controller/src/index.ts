@@ -1,3 +1,4 @@
+import { isDeletionOwnedBuilderCustody } from "./lib/deletion-owned-builder-custody.js";
 import { finishRebuildAwareRetirement, hasRebuildRetirementCustody, scheduleExpiredRebuildCandidateRetirement, scheduleRebuildSourceRetirement } from "./lib/rebuild-source-retirement.js";
 import { deletionVerificationOwnerDigest } from "./lib/user-ops/deletion-verification.js";
 import { nativeReturnSharedStoreHandoffDenied } from "@octogee/core/fleet-state";
@@ -848,13 +849,14 @@ function strayGlmDocRemedy(gatewayId: string, fields: readonly string[]): string
   return `not a runtime doc of a durable gateway, fields: ${fields.join(", ") || "none"}; delete ${GLM_GATEWAYS_COLLECTION}/${gatewayId}`;
 }
 
-function classifyFleetRegistryInventory(
+async function classifyFleetRegistryInventory(
+  store: PlatformStateStore,
   inventory: FleetRegistryInventory,
   gateways: readonly DurableGateway[],
-): {
+): Promise<{
   runtimeDocs: ConvergingGatewayRuntime[];
   strayGlmDocs: StrayGlmDoc[];
-} {
+}> {
   const gatewayIds = new Set(gateways.map((gateway) => gateway.gatewayId));
   const runtimeDocs: ConvergingGatewayRuntime[] = [];
   const strayGlmDocs: StrayGlmDoc[] = inventory.foreign.map(({ gatewayId, fields }) => ({
@@ -865,7 +867,7 @@ function classifyFleetRegistryInventory(
     const runtime: ConvergingGatewayRuntime = { docKind: "runtime", ...record };
     if (gatewayIds.has(record.gatewayId)) {
       runtimeDocs.push(runtime);
-    } else {
+    } else if (!await isDeletionOwnedBuilderCustody(store, record, _revision)) {
       strayGlmDocs.push({ id: record.gatewayId, remedy: strayGlmDocRemedy(record.gatewayId, Object.keys(runtime).sort()) });
     }
   }
@@ -875,7 +877,7 @@ function classifyFleetRegistryInventory(
 async function readDurableRuntimeGateways(store: PlatformStateStore): Promise<DurableRuntimeState> {
   const [roots, inventory] = await Promise.all([store.gateways.roots.list(), store.fleetRegistry.inventory()]);
   const durable = collectDurableRuntimeRoots(roots);
-  return { ...durable, ...classifyFleetRegistryInventory(inventory, durable.gateways) };
+  return { ...durable, ...await classifyFleetRegistryInventory(store, inventory, durable.gateways) };
 }
 
 export async function readTargetedDurableRuntimeGateways(
@@ -888,7 +890,7 @@ export async function readTargetedDurableRuntimeGateways(
   }
   const [roots, inventory] = await Promise.all([store.gateways.roots.getMany(ids), store.fleetRegistry.inventory(ids)]);
   const durable = collectDurableRuntimeRoots(roots.values());
-  return { ...durable, ...classifyFleetRegistryInventory(inventory, durable.gateways) };
+  return { ...durable, ...await classifyFleetRegistryInventory(store, inventory, durable.gateways) };
 }
 
 function assertDurableRuntimeState(state: DurableRuntimeState): void {
