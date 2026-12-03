@@ -290,6 +290,39 @@ describe("durable rebuild operator admission", () => {
     expect(await store.journal.operations.listForUid(uid, { kind: "migrate-user" })).toEqual([]);
   });
 
+  it.each([
+    { phase: "copying" },
+    { phase: "complete", preparedFor: { leaseId: "origin-lease", generation: 1, sizingKey: "pro" } },
+  ])("refuses native preparation and preview with unsettled home metadata %j", async homeMigration => {
+    const { store, call, verifyPreflight } = fixture(evidence);
+    await store.users.records.setActivationLease(uid, {
+      leaseId: "origin-lease", generation: 2, entitlementTier: "pro", status: "active", targetGatewayId: from,
+    }, { leaseId: null, generation: null });
+    await store.users.records.patch(uid, {
+      home: {
+        homeDisk: { projectId: "test", zone: "us-central1-a", name: "source-home", id: "300",
+          source: "projects/test/zones/us-central1-a/disks/source-home", sizeGb: 20, diskType: "pd-balanced" },
+        homeMigration,
+      },
+    });
+    const prepared = await call("prepare", { sourceSha: manifest.sourceSha, manifestDigest: manifest.manifestDigest }).expect(409);
+    const previewed = await call("preview").expect(409);
+    expect(prepared.body.error).toMatch(/unsettled or changed home preparation custody/);
+    expect(previewed.body.error).toMatch(/unsettled or changed home preparation custody/);
+    expect(verifyPreflight).not.toHaveBeenCalled();
+  });
+
+  it("refuses Shared preparation and preview while native home erasure is unsettled", async () => {
+    const { store, call, verifyPreflight } = fixture(evidence, true, true);
+    await store.users.records.patch(uid, { home: { homeErasure: [{ diskId: "retired-home", requestedAt: 100 }] } });
+    const prepared = await call("prepare", { sourceSha: manifest.sourceSha, manifestDigest: manifest.manifestDigest,
+      sizingProfile: "pro", sourceGatewayId: from, sourceAssignmentEpoch: 4 }).expect(409);
+    const previewed = await call("preview").expect(409);
+    expect(prepared.body.error).toMatch(/retained native home custody/);
+    expect(previewed.body.error).toMatch(/retained native home custody/);
+    expect(verifyPreflight).not.toHaveBeenCalled();
+  });
+
   it("refuses an exact preview when the source assignment epoch changes", async () => {
     const { store, call } = fixture(evidence);
     const preview = await call("preview").expect(200);
