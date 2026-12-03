@@ -93,7 +93,7 @@ import {
   observeDashboardControl,
   probeOpenClawHealth,
 } from "./system-config-runtime-health.js";
-import { hasDurableConfigProjection, prepareIsolatedPrelaunchConfig } from "./system-config.js";
+import { hasDurableConfigProjection, prepareIsolatedPrelaunchConfig, readDurableConfigProjectionOmissions } from "./system-config.js";
 import type { FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import {
   resetRecoveredUserRuntime,
@@ -211,8 +211,9 @@ export interface ConvergenceHooks {
 // applied-fingerprint store.
 export { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale, pendingImportOnlyStale } from "./pending-clone-fingerprint.js";
 import { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale, pendingImportOnlyStale } from "./pending-clone-fingerprint.js";
-import { userClaimSlug } from "@octogee/shared/server/user-claim";
+import { markUserClaimOverlayApplied, readUserClaim, userClaimSlug } from "@octogee/shared/server/user-claim";
 import { configuredUserReport } from "./user-claim.js";
+import { isSystemConfigRuntimeProjection } from "./system-config-watch-state.js";
 
 export interface SettleConvergenceInput {
   now: number;
@@ -2046,9 +2047,14 @@ export const OPENCLAW_PROCESS_REPORT_TIMEOUT_MS = 1_000;
 export async function openclawProcessReport(input: {
   adapter: UserLifecycleAdapter;
   processGate: Pick<SurgeOpenClawProcessSupervisorClient, "status"> | null;
+  freshRebuildBuilder?: (slug: string) => boolean;
   log: (message: string) => void;
 }): Promise<OpenClawProcessReport | null> {
-  if (!input.processGate || configuredUserSlug(input.adapter) === null) return null;
+  if (!input.processGate) return null;
+  const configured = configuredUserSlug(input.adapter);
+  const claimed = configured ?? userClaimSlug();
+  const fresh = configured === null && claimed !== null && input.freshRebuildBuilder?.(claimed) === true;
+  if (!configured && !fresh) return null;
   let state: SurgeOpenClawProcessGateState;
   try {
     state = await input.processGate.status({ timeoutMs: OPENCLAW_PROCESS_REPORT_TIMEOUT_MS });
@@ -2057,6 +2063,11 @@ export async function openclawProcessReport(input: {
     const admitted = processReportFailures.admit("openclaw-process", message);
     if (admitted) input.log(`[fleet] OpenClaw supervisor did not answer: ${message}${admitted.note}`);
     return { state: "unavailable", migrationId: null };
+  }
+  if (fresh) {
+    return state.mode === "held" && state.phase === "held"
+      ? { state: "held", migrationId: state.migrationId ?? null }
+      : null;
   }
   const reported = await isolatedPrelaunchState(input.adapter, input.processGate, state);
   if (reported === "none") return null;
@@ -2720,6 +2731,9 @@ export async function startFleetController(
   const userProcessGate = adapter.isIsolatedGateway?.() === true
     ? opts.surgeOpenClawProcessGate ?? createSurgeOpenClawProcessSupervisorClient(openclawDir)
     : null;
+  const freshRebuildBuilder = (slug: string): boolean =>
+    process.env.OCTOGEE_DURABLE_REBUILD_HELD === "true" && userProcessGate !== null &&
+    wrappedAdapter.isConfiguredUser?.(slug) === true && isSystemConfigRuntimeProjection(openclawDir, slug);
   await clearInheritedUserMountProof(wrappedAdapter, userProcessGate, opts.log);
   const configuredUserAssigned = createConfiguredUserAssignmentMatcher(opts);
   const canReconcile = createConfiguredUserReconcileAdmission({
@@ -2844,7 +2858,9 @@ export async function startFleetController(
         users: getMountObservedSlugs(adapter),
         migratingIn: adapter.listMigratingInSlugs?.() ?? [],
         configuredBuilder: (opts.configuredUserReport ?? configuredUserReport)(),
-        openclawProcess: await openclawProcessReport({ adapter: wrappedAdapter, processGate: userProcessGate, log: opts.log }),
+        openclawProcess: await openclawProcessReport({
+          adapter: wrappedAdapter, processGate: userProcessGate, freshRebuildBuilder, log: opts.log,
+        }),
       }),
       ...(isValidUsername(privateProjectCoachSlug) ? {
         privateProjectCoachWorkspace: fleetStatePrivateProjectAgentWorkspace(readOpenClawConfig(), openclawDir, privateProjectCoachSlug),
@@ -2926,7 +2942,7 @@ export async function startFleetController(
       await surgeReadiness.release({ targetPodUid });
     },
     permitFreshRestoreTarget: async (request: { migrationId: string; slug: string; targetPodUid: string }) => {
-      if (!userProcessGate || configuredUserSlug(wrappedAdapter) !== request.slug ||
+      if (!userProcessGate || !freshRebuildBuilder(request.slug) ||
           requireOwnPodUid("permit a fresh restore") !== request.targetPodUid) {
         throw new Error("Fresh isolated restore has no matching process gate");
       }
@@ -2944,6 +2960,14 @@ export async function startFleetController(
       }
       await waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
       await userProcessGate.releaseTarget(request);
+    },
+    completeFreshBuilderProjection: (uid: string, slug: string, revision: string) => {
+      const claim = readUserClaim(openclawDir, opts.gatewayId);
+      if (!freshRebuildBuilder(slug) || claim?.ownerUid !== uid || claim.builderSlug !== slug) {
+        throw new Error("Restored Builder claim is missing or no longer current");
+      }
+      readDurableConfigProjectionOmissions(openclawDir, slug, revision);
+      markUserClaimOverlayApplied(openclawDir, opts.gatewayId, Date.now());
     },
     surgeSourceOpenClawHeld: (request: { migrationId: string; slug: string }) => userSourceOpenClawHeld(userProcessGate, request),
     surgeTargetLive: surgeGate.surgeTargetLive,
@@ -2963,6 +2987,7 @@ export async function startFleetController(
     publicKey: opts.publicKey,
     gatewayId: opts.gatewayId,
     configuredBuilder: (slug) => configuredUserSlug(wrappedAdapter) === slug,
+    freshRebuildBuilder,
     processGate: userProcessGate ?? undefined,
     unreserveConfiguredIsolatedTarget: surgeGate.unreserveSurgeTarget,
     waitForActiveProvisioningDrain: runtime.waitForProvisioningDrain,

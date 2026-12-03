@@ -223,12 +223,22 @@ function replayConfigOmissions(deps: MigrationHandlerDeps, body: RestoreMigratio
 
 async function permitIsolatedRestore(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody, restoreWorkspace?: WorkspaceRestore) {
   const targetPodUid = process.env.POD_UID?.trim();
-  if (!targetPodUid || !restoreWorkspace || !deps.permitFreshRestoreTarget) {
+  if (!targetPodUid || !restoreWorkspace || !deps.permitFreshRestoreTarget || !deps.completeFreshBuilderProjection) {
     throw new Error("Fresh isolated restore requires its active reserved process gate");
   }
   await restoreWorkspace.assertCurrent();
   await deps.permitFreshRestoreTarget({ migrationId: body.migrationId, slug: body.slug, targetPodUid });
   await restoreWorkspace.assertCurrent();
+}
+
+async function completeRestoredBuilderProjection(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody,
+  restoreWorkspace: WorkspaceRestore | undefined) {
+  if (!body.freshRuntimeStores || !body.expectedSystemConfigCommit || deps.adapter.isIsolatedGateway?.() !== true) return;
+  if (!restoreWorkspace || !deps.completeFreshBuilderProjection || deps.adapter.userMountMarked?.(body.slug) !== true) {
+    throw new Error("Fresh Builder projection completion requires its restored mount and authority");
+  }
+  await restoreWorkspace.assertCurrent();
+  deps.completeFreshBuilderProjection(body.uid, body.slug, body.expectedSystemConfigCommit);
 }
 
 function restorationAdapter(
@@ -263,6 +273,7 @@ function restorationAdapter(
 async function performRestore(deps: MigrationHandlerDeps, body: RestoreMigrationRequestBody, snapshot: UserSnapshot): Promise<RestoreMigrationResponse> {
   const restoreWorkspace = body.workspaceCommits === undefined ? undefined : await checkedWorkspaceRestore(deps, body);
   if (restoreWorkspace?.isMounted) {
+    await completeRestoredBuilderProjection(deps, body, restoreWorkspace);
     await restoreWorkspace.materialize();
     const configOmissions = replayConfigOmissions(deps, body);
     return { migrationId: body.migrationId, slug: body.slug, restored: true, steps: ["verify-restored-workspace"],
@@ -278,6 +289,7 @@ async function performRestore(deps: MigrationHandlerDeps, body: RestoreMigration
     ...(deps.adapter.isIsolatedGateway?.() === false ? { migrationId: body.migrationId } : {}),
     ...(body.freshRuntimeStores ? { deferRuntimeVerification: true } : {}),
   });
+  if (restored.restored) await completeRestoredBuilderProjection(deps, body, restoreWorkspace);
   recordRestoredConvergence(deps, body.slug, restored);
   return { migrationId: body.migrationId, slug: body.slug, restored: restored.restored, steps: restored.steps,
     ...(configOmissions ? { configOmissions } : {}) };
