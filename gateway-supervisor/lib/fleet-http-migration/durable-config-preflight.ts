@@ -8,7 +8,7 @@ import type { SurgeOpenClawProcessSupervisorClient } from "@octogee/shared/serve
 import { withLogContext } from "@octogee/shared/server/service-logger";
 import { gatewayVmPodName } from "@octogee/shared/types/glm";
 import type { IsolatedConfigPreflightScope } from "@octogee/shared/types/fleet-broker";
-import { assertHeldFreshConfig, assertNoLocalAgentStores, assertSharedFreshRuntimeEligibility, SharedRuntimeAlreadyReleasedError } from "../fresh-runtime-stores.js";
+import { assertHeldFreshConfig, assertNoLocalAgentStores, assertSharedDurableUnmountReceiptAvailable, assertSharedFreshRuntimeEligibility, SharedRuntimeAlreadyReleasedError } from "../fresh-runtime-stores.js";
 import { runOpenClaw } from "../openclaw-cli.js";
 import { readInstalledOpenClawBuild, PLATFORM_OPENCLAW_BINARY } from "../openclaw-installed-build.js";
 import { buildMattermostAccounts } from "../openclaw-config-users.js";
@@ -72,6 +72,7 @@ async function attestSharedDurableSource(deps: MigrationHandlerDeps, slug: strin
       await readInstalledOpenClawBuild(PLATFORM_OPENCLAW_BINARY) !== sourceOpenClawSourceSha) {
     throw new Error("Shared durable exclusion receipt preflight lost its exact mounted source");
   }
+  await assertSharedDurableUnmountReceiptAvailable(resolveOpenClawStateDir());
   return { sourcePodUid, sourceOpenClawSourceSha, durableExclusionReceipts: true };
 }
 

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
-import { readCompletedSharedUnmount, recordCompletedSharedUnmount, sharedUnmountIdentity } from "../fresh-runtime-stores.js";
+import { assertSharedDurableUnmountReceiptAvailable, readCompletedSharedUnmount, recordCompletedSharedUnmount, sharedUnmountIdentity } from "../fresh-runtime-stores.js";
 import { clearMigrationStaging } from "../migration-staging.js";
 import { log as provisionerLog } from "@octogee/core/config";
 import { withLogContext } from "@octogee/shared/server/service-logger";
@@ -98,6 +98,7 @@ async function completeSharedErasureUnmount(deps: MigrationHandlerDeps, body: Un
     return;
   }
   if (!deps.adapter.removeImportedUserBySlug) throw new Error("Shared user erasure requires Native user cleanup");
+  if (identity) await assertSharedDurableUnmountReceiptAvailable(stateDir);
   const result = await removeUserWithSystemConfigWatchPaused({ deps, slug: body.slug,
     remove: () => deps.adapter.removeImportedUserBySlug!(body.slug, undefined, undefined, undefined, coverage.agentIds) });
   if (result.retained || !Array.isArray(result.releasedAgentIds) ||

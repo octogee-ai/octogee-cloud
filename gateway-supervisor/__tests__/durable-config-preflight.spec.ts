@@ -1,4 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
+import * as path from "node:path";
 import type { Request, Response } from "express";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
@@ -55,7 +58,14 @@ function invoke(target: "builder-b" | "builder-c" | "shared-a", scoped: boolean,
 }
 
 describe("durable config native preflight", () => {
-  afterEach(() => vi.unstubAllEnvs());
+  let stateDir: string | undefined;
+  afterEach(async () => {
+    vi.unstubAllEnvs();
+    if (stateDir) {
+      await fs.rm(stateDir, { recursive: true, force: true });
+      stateDir = undefined;
+    }
+  });
   it("requires a phase-specific signature", async () => {
     const { result, done, readHeldSourceSnapshot } = invoke("builder-b", false);
     await done;
@@ -77,11 +87,27 @@ describe("durable config native preflight", () => {
     ["source-pod", "b", false, 409],
   ] as const)("attests source receipt support only for the exact mounted pod: %s %s %s", async (sourcePodUid, sha, mounted, status) => {
     vi.stubEnv("POD_UID", "source-pod");
+    stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "shared-source-preflight-"));
+    vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
     const sourceOpenClawSourceSha = sha.repeat(40);
     const { result, done, removeImportedUserBySlug } = invoke("shared-a", true, { sharedSource: { sourcePodUid, sourceOpenClawSourceSha, mounted } });
     await done;
     expect(result.status).toBe(status);
     if (status === 200) expect(result.body).toEqual({ sourcePodUid, sourceOpenClawSourceSha, durableExclusionReceipts: true });
+    expect(removeImportedUserBySlug).not.toHaveBeenCalled();
+    expect(await fs.readdir(stateDir)).toEqual([]);
+  });
+
+  it("refuses an exact mounted source whose receipt path cannot store a receipt", async () => {
+    vi.stubEnv("POD_UID", "source-pod");
+    stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "shared-source-preflight-"));
+    vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
+    await fs.writeFile(path.join(stateDir, ".shared-durable-unmounts"), "not a directory");
+    const { result, done, removeImportedUserBySlug } = invoke("shared-a", true, { sharedSource: {
+      sourcePodUid: "source-pod", sourceOpenClawSourceSha: "b".repeat(40), mounted: true,
+    } });
+    await done;
+    expect(result.status).toBe(409);
     expect(removeImportedUserBySlug).not.toHaveBeenCalled();
   });
 
