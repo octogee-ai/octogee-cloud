@@ -234,14 +234,17 @@ describe("/internal/platform extended API", () => {
     const next = await dispatch(app, {
       method: "POST",
       path: "/internal/platform/users/u-alice/activation-lease",
-      body: { status: "requested", leaseId: "lease-2", generation: 8, reason: "chat", sizingKey: "standard", sizingTier: "m" },
+      body: { status: "requested", leaseId: "lease-2", generation: 8, reason: "chat", sizingKey: "pro", sizingTier: "l" },
     });
 
     expect(next.status).toBe(200);
     const fresh = (await store.users.records.get("u-alice"))?.activationLease;
-    expect(fresh).toMatchObject({ leaseId: "lease-2", generation: 8, status: "requested" });
-    expect(fresh).not.toHaveProperty("targetGatewayId");
-    expect(fresh).not.toHaveProperty("activationOperationId");
+    expect(fresh).toMatchObject({
+      leaseId: "lease-2", generation: 8, status: "requested", entitlementTier: "pro", sizingTier: "l",
+    });
+    for (const field of ["targetGatewayId", "activationOperationId", "sourceGatewayId", "sourceAssignmentEpoch"]) {
+      expect(fresh).not.toHaveProperty(field);
+    }
   });
 
   it("handles user self-deletion, agent lookup, agent identity update, leases, runtime activity, model credentials, and byot sync", async () => {
