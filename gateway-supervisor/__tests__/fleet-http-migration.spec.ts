@@ -6086,7 +6086,7 @@ describe("createResumeHandler", () => {
       resumeUser: vi.fn(async () => { order.push("resume"); }).mockRejectedValueOnce(new Error("membership unavailable")),
       reportProvisioned: vi.fn(async () => { order.push("report"); }),
     });
-    const deps = mkDeps({ adapter, freshTargetResume: async ({ phase }) => {
+    const deps = mkDeps({ adapter, supportsFreshTargetResume: slug => slug === "chris", freshTargetResume: async ({ phase }) => {
       if (phase === "requires-explicit") return true;
       order.push(phase);
       if (phase === "publish") published = true;
@@ -6103,6 +6103,8 @@ describe("createResumeHandler", () => {
     expect(await invoke(createResumeHandler(deps), { ...identity, phase: "ensure-process" })).toBe(401);
     const freshResume = createFreshTargetResumeHandler(deps);
     expect(await invoke(freshResume, { ...identity, phase: "activate" }, false)).toBe(401);
+    expect(await invoke(freshResume, { ...identity, phase: "check-support" })).toBe(200);
+    expect(order).toEqual([]);
     expect(await invoke(freshResume, { ...identity, phase: "ensure-process" })).toBe(200);
     expect(adapter.resumeUser).not.toHaveBeenCalled();
     expect(published).toBe(false);
