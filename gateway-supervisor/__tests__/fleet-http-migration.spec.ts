@@ -1134,7 +1134,7 @@ describe("createRestoreHandler", () => {
       path: `/resume-restore/${GATEWAY_ID}` } as Request;
     await createRestoreHandler(mkDeps({
       adapter, readHeldSourceSnapshot: async () => snapshot, getMountedUsers: () => [slug], completeFreshBuilderProjection,
-    }))(req, response.res, vi.fn());
+    }))(req, response.res);
     expect(response.getStatus()).toBe(500);
     expect(response.getBody()).toMatchObject({ message: expect.stringContaining("restored mount and authority") });
     expect(completeFreshBuilderProjection).not.toHaveBeenCalled();
