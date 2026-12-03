@@ -133,14 +133,17 @@ export async function prepareFreshRuntimeUserAgentAnchors(input: {
   };
 }
 
-export async function assertHeldFreshConfig(): Promise<void> {
+export async function assertHeldFreshConfig(restoredSlug?: string): Promise<void> {
   const config = JSON.parse(await fs.readFile(OPENCLAW_CONFIG, "utf8")) as {
     cron?: { enabled?: boolean };
     channels?: Record<string, { enabled?: boolean; accounts?: Record<string, { enabled?: boolean }> }>;
   };
-  if (!isDeepStrictEqual(agentIdsFromConfig(config), [SAFE_DEFAULT_AGENT_ID]) || config.cron?.enabled !== false ||
+  const agents = agentIdsFromConfig(config);
+  const heldRoster = restoredSlug === undefined ? isDeepStrictEqual(agents, [SAFE_DEFAULT_AGENT_ID])
+    : agents.includes(SAFE_DEFAULT_AGENT_ID) && agents.every(agent => agent === SAFE_DEFAULT_AGENT_ID || agentIdBelongsToSlug(agent, restoredSlug));
+  if (!heldRoster || config.cron?.enabled !== false ||
       Object.values(config.channels ?? {}).some(channel => channel.enabled !== false ||
         Object.values(channel.accounts ?? {}).some(account => account.enabled !== false))) {
-    throw new Error("Fresh isolated restore requires a held gateway with only the local anchor and all effects disabled");
+    throw new Error("Fresh isolated restore requires a held gateway with its expected roster and all effects disabled");
   }
 }

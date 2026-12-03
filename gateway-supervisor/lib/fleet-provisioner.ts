@@ -119,10 +119,11 @@ export interface PermanentConfigPatchRetryState {
 
 function freshTargetProcessMatches(
   state: SurgeOpenClawProcessGateState | undefined,
-  { targetPodUid, migrationId, slug }: { targetPodUid: string; migrationId: string; slug: string },
+  request: IsolatedSurgeTargetRequest,
 ): state is SurgeOpenClawProcessGateState {
-  return !!state && state.podUid === targetPodUid && state.role === "normal" && state.terminalTarget?.migrationId === migrationId &&
-    state.terminalTarget.slug === slug && state.terminalTarget.targetPodUid === targetPodUid;
+  return !!state && state.podUid === request.targetPodUid && (state.role === "normal"
+    ? releasedIsolatedTargetMatches(state, request)
+    : reservedIsolatedTargetMatches(state, request));
 }
 
 export function permanentConfigPatchRetryReady(
@@ -2122,14 +2123,13 @@ function reservedIsolatedTargetMatches(state: SurgeOpenClawProcessGateState, req
 }
 
 export async function permitFreshBuilderRestore({ gate, request, assertHeldConfig, waitForNative }: {
-  gate: Pick<SurgeOpenClawProcessSupervisorClient, "status" | "claimTargetCompletion" | "permit" | "releaseTarget">;
+  gate: Pick<SurgeOpenClawProcessSupervisorClient, "status" | "claimTargetCompletion" | "permit">;
   request: IsolatedSurgeTargetRequest;
   assertHeldConfig: () => Promise<void>;
   waitForNative: () => Promise<void>;
 }): Promise<void> {
   const state = await gate.status();
-  const released = state.role === "normal" && state.mode === "permitted" && releasedIsolatedTargetMatches(state, request);
-  if (state.podUid !== request.targetPodUid || (!released && !reservedIsolatedTargetMatches(state, request))) {
+  if (state.podUid !== request.targetPodUid || !reservedIsolatedTargetMatches(state, request)) {
     throw new Error("Fresh Builder restore does not own the target reservation");
   }
   if (state.mode === "held") {
@@ -2138,7 +2138,6 @@ export async function permitFreshBuilderRestore({ gate, request, assertHeldConfi
     await gate.permit(request);
   }
   await waitForNative();
-  if (!released) await gate.releaseTarget(request);
 }
 
 function settledUserCancellation(state: SurgeOpenClawProcessGateState): boolean {
@@ -2842,20 +2841,34 @@ export async function startFleetController(
       }
       if (phase === "ensure-process") {
         if (!await configuredUserAssigned(slug)) throw new Error("Fresh Builder resume requires its serving assignment");
-        if (state.mode === "held" && state.phase === "held") await userProcessGate.permitNormal();
-        await waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
+        const request = { targetPodUid, migrationId, slug };
+        const waitForNative = () => waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
+        if (state.role === "target") {
+          await permitFreshBuilderRestore({
+            gate: userProcessGate, request, assertHeldConfig: () => assertHeldFreshConfig(slug), waitForNative,
+          });
+          await userProcessGate.releaseTarget(request);
+        } else {
+          if (state.mode === "held" && state.phase === "held") await userProcessGate.permitNormal();
+          await waitForNative();
+        }
         return;
       }
-      if (state.mode !== "permitted" || state.phase !== "running") throw new Error("Fresh Builder process is not ready");
+      if (state.role !== "normal" || state.mode !== "permitted" || state.phase !== "running") {
+        throw new Error("Fresh Builder process is not ready");
+      }
       await surgeReadiness.release({ targetPodUid });
     },
-    permitFreshRestoreTarget: async (request: { migrationId: string; slug: string; targetPodUid: string }) => {
+    permitFreshRestoreTarget: async (request: IsolatedSurgeTargetRequest, restoredRevision?: string) => {
       if (!userProcessGate || !freshRebuildBuilder(request.slug) ||
           requireOwnPodUid("permit a fresh restore") !== request.targetPodUid) {
         throw new Error("Fresh isolated restore has no matching process gate");
       }
       await permitFreshBuilderRestore({
-        gate: userProcessGate, request, assertHeldConfig: assertHeldFreshConfig,
+        gate: userProcessGate, request, assertHeldConfig: async () => {
+          if (restoredRevision) readDurableConfigProjectionOmissions(openclawDir, request.slug, restoredRevision);
+          await assertHeldFreshConfig(restoredRevision ? request.slug : undefined);
+        },
         waitForNative: () => waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS),
       });
     },
