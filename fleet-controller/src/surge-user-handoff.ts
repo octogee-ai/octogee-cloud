@@ -28,6 +28,7 @@ export interface SurgeReadyFleetState {
 
 export interface SurgePod {
   image?: string;
+  observedGatewayImage?: string;
   gatewayContainerRunning?: true;
   checkpointRelease?: number;
   uid: string;

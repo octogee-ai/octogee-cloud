@@ -151,7 +151,11 @@ export async function prepareCanonicalPluginRoots(
 }
 
 function replaceWithSymlink(fsApi: BootDeps["fs"], source: string, destination: string): void {
-  if (fsApi.lstat(destination) !== undefined) {
+  const existing = fsApi.lstat(destination);
+  if (existing?.isSymbolicLink()) {
+    if (fsApi.readlink(destination) === source) return;
+    fsApi.unlink(destination);
+  } else if (existing) {
     fsApi.rm(destination, { recursive: true, force: true });
   }
   fsApi.symlink(source, destination);

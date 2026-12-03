@@ -283,6 +283,19 @@ function validLeaseSizingSnapshot(body: Record<string, unknown>): boolean {
   return body.sizingTier === undefined || (isSizingTier(body.sizingTier) && isNonEmptyString(body.sizingKey));
 }
 
+function requestedLeaseIdentity(
+  body: Record<string, unknown>,
+  existing: UserActivationLease | null,
+): { leaseId: string; generation: number } {
+  const leaseId = isNonEmptyString(body.leaseId)
+    ? body.leaseId.trim()
+    : (existing?.leaseId ?? randomUUID());
+  const generation = typeof body.generation === "number" && Number.isInteger(body.generation) && body.generation > 0
+    ? body.generation
+    : (existing?.generation ?? 0) + 1;
+  return { leaseId, generation };
+}
+
 function buildNextActivationLease(
   body: Record<string, unknown>,
   existing: UserActivationLease | null,
@@ -291,14 +304,11 @@ function buildNextActivationLease(
   const statusRaw = body.status ?? "requested";
   if (typeof statusRaw !== "string" || !VALID_LEASE_STATUSES.has(statusRaw)) return null;
   if (!validLeaseSizingSnapshot(body)) return null;
-  const leaseId = isNonEmptyString(body.leaseId)
-    ? body.leaseId.trim()
-    : (existing?.leaseId ?? randomUUID());
-  const generation = typeof body.generation === "number" && Number.isInteger(body.generation) && body.generation > 0
-    ? body.generation
-    : (existing?.generation ?? 0) + 1;
+  const { leaseId, generation } = requestedLeaseIdentity(body, existing);
   const lastActiveAt = isNullableNumber(body.lastActiveAt) ? body.lastActiveAt : nowMs;
+  const sameGeneration = existing?.leaseId === leaseId && existing.generation === generation;
   return {
+    ...(sameGeneration ? existing : {}),
     ...collectLeaseExtras(body),
     leaseId,
     generation,

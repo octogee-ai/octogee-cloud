@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { DurableRebuildApprovalChangedError, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
-import type { VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
+import { compareVerifiedOpenClawBuilds, type CompareInstalledOpenClaw, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
 import type { DisklessSharedRecoveryInput, DisklessSharedRestore, readDisklessActivationWriterExcluded } from "@octogee/core/fleet-state";
 import type { FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
 import { DISKLESS_ACTIVATION_WRITER_EXCLUDED } from "@octogee/shared/types/isolated-operation-ids";
@@ -147,6 +147,8 @@ export interface MigrateUserDeps {
   readPrivateProjectAgentWorkspace?: (gatewayId: string, slug: string) => Promise<boolean | undefined>;
 
   readGatewaySystemConfigCommit: (gatewayId: string) => Promise<string | null>;
+  compareInstalledOpenClaw?: CompareInstalledOpenClaw;
+  readSharedOpenClawLaunch?: (pod: NonNullable<VerifiedOpenClawBuild["observedSharedPod"]>) => Promise<string | null>;
   readOpenClawBuild: (gatewayId: string, release: number, allowHeldTarget?: boolean, rebuildTarget?: { phase: "held" | "restoring"; migrationId?: string }) => Promise<VerifiedOpenClawBuild | null>;
 
   commitCutover: (commit: CutoverCommit & { automatic?: boolean }) => Promise<void>;
@@ -2136,16 +2138,52 @@ async function assertPrivateProjectAgentCompatibility(deps: MigrateUserDeps, op:
   throw new GatewayCompatibilityPendingError(`gateway compatibility pending: status 503: ${reason}`);
 }
 
-async function assertLiveHandoffOpenClawBuild(deps: MigrateUserDeps, targets: MigrationTargets): Promise<void> {
-  const [sourceBuild, targetBuild] = await Promise.all([
+async function confirmMeasuredOpenClawPair(
+  readPair: () => Promise<[VerifiedOpenClawBuild | null, VerifiedOpenClawBuild | null]>,
+  source: VerifiedOpenClawBuild | null,
+  target: VerifiedOpenClawBuild | null,
+  { compareInstalledOpenClaw, readSharedOpenClawLaunch }: MigrateUserDeps,
+): Promise<"same" | "changed" | "unproven"> {
+  if (!source?.observedSharedPod || !target?.observedSharedPod || !compareInstalledOpenClaw || !readSharedOpenClawLaunch) return "unproven";
+  if (await compareVerifiedOpenClawBuilds(source, target, compareInstalledOpenClaw) !== "same") return "unproven";
+  const [sourceLaunch, targetLaunch] = await Promise.all([
+    readSharedOpenClawLaunch(source.observedSharedPod), readSharedOpenClawLaunch(target.observedSharedPod),
+  ]);
+  if (!sourceLaunch || sourceLaunch !== targetLaunch) return "unproven";
+  const [currentSource, currentTarget] = await readPair();
+  return measuredPeerMatches(source, currentSource) && measuredPeerMatches(target, currentTarget) ? "same" : "changed";
+}
+
+function measuredPeerMatches(before: VerifiedOpenClawBuild, after: VerifiedOpenClawBuild | null): boolean {
+  return after !== null && before.observedSharedPod?.uid === after.observedSharedPod?.uid &&
+    before.observedImageReference === after.observedImageReference;
+}
+
+async function assertLiveHandoffOpenClawBuild(
+  deps: MigrateUserDeps, targets: MigrationTargets, unproven: "refuse" | "wait" = "refuse",
+): Promise<void> {
+  const readPair = () => Promise.all([
     deps.readOpenClawBuild(targets.fromGatewayId, targets.fromRelease),
     targets.toRelease === null ? null : deps.readOpenClawBuild(targets.toGatewayId, targets.toRelease, targets.toGatewayClass === "isolated"),
   ]);
-  if (!sourceBuild || !targetBuild || !/^[a-f0-9]{40}$/.test(sourceBuild.openclawSourceSha) ||
-      sourceBuild.openclawSourceSha !== targetBuild.openclawSourceSha || sourceBuild.imageDigest !== targetBuild.imageDigest ||
-      sourceBuild.isolatedImageDigest !== targetBuild.isolatedImageDigest) {
-    throw new Error("Live handoff requires the same verified OpenClaw build on source and target. Placement otherwise requires durable rebuild.");
+  const [source, target] = await readPair();
+  if (unproven === "wait" && targets.toRelease !== null && (!source || !target)) {
+    const pending = source ? targets.toGatewayId : targets.fromGatewayId;
+    throw new GatewayCompatibilityPendingError(
+      `gateway compatibility pending: status 503: live handoff waits for ${pending} to report a verified OpenClaw build`,
+    );
   }
+  if (await compareVerifiedOpenClawBuilds(source, target) === "same") return;
+  const comparison = await confirmMeasuredOpenClawPair(readPair, source, target, deps);
+  if (comparison === "same") return;
+  if (comparison === "changed" && unproven === "wait") {
+    throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: observed OpenClaw runtime changed during verification");
+  }
+  throw new Error("Live handoff requires the same verified OpenClaw build on source and target. Placement otherwise requires durable rebuild.");
+}
+
+async function assertPreparationOpenClawBuild(deps: MigrateUserDeps, op: Operation, targets: MigrationTargets): Promise<void> {
+  await assertLiveHandoffOpenClawBuild(deps, targets, op.schedulerHandoff === undefined ? "wait" : "refuse");
 }
 
 async function prepareMigration(
@@ -2195,7 +2233,7 @@ async function prepareMigration(
         rolledBack: false,
       };
     }
-    await assertLiveHandoffOpenClawBuild(deps, resolved.targets);
+    await assertPreparationOpenClawBuild(deps, op, resolved.targets);
     await assertPrivateProjectAgentCompatibility(deps, op, resolved.targets, { uid: request.uid, slug: user.slug });
     await assertForwardRecoveryBeforePreparation(op, resolved.targets, user.slug, request.uid, ctx);
     const automatic = resolveOperationOrigin(op.origin) === "automatic";

@@ -205,6 +205,48 @@ describe("/internal/platform extended API", () => {
     expect(mmForbiddenRes.status).toBe(403);
   });
 
+  it("keeps the stored lease when a transition names its current generation, and starts a later generation fresh", async () => {
+    const store = createDocumentFixtureStore({
+      "users/u-alice": { username: "alice", provisioning: { openclaw: { slug: "alice" } } },
+    });
+    const active = {
+      leaseId: "lease-1", generation: 7, status: "active" as const, targetGatewayId: "alice-m-1",
+      sourceGatewayId: "shared-1", sourceAssignmentEpoch: 3, activationOperationId: "builder-activate-alice-m-1-g7",
+      entitlementTier: "standard", sizingTier: "m", lastActiveAt: 100,
+    };
+    await store.users.records.setActivationLease("u-alice", active, { leaseId: null, generation: null });
+    const app = appWith({ store, now: () => 9000 });
+
+    const returning = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/users/u-alice/activation-lease",
+      body: {
+        status: "returning", leaseId: "lease-1", generation: 7, expectedLeaseId: "lease-1", expectedGeneration: 7,
+        expectedStatuses: ["active"], reason: "admin-return", metadata: { returnRequestedBy: "admin-1" },
+      },
+    });
+
+    expect(returning.status).toBe(200);
+    expect((await store.users.records.get("u-alice"))?.activationLease).toMatchObject({
+      ...active, status: "returning", reason: "admin-return", metadata: { returnRequestedBy: "admin-1" }, lastActiveAt: 9000,
+    });
+
+    const next = await dispatch(app, {
+      method: "POST",
+      path: "/internal/platform/users/u-alice/activation-lease",
+      body: { status: "requested", leaseId: "lease-2", generation: 8, reason: "chat", sizingKey: "pro", sizingTier: "l" },
+    });
+
+    expect(next.status).toBe(200);
+    const fresh = (await store.users.records.get("u-alice"))?.activationLease;
+    expect(fresh).toMatchObject({
+      leaseId: "lease-2", generation: 8, status: "requested", entitlementTier: "pro", sizingTier: "l",
+    });
+    for (const field of ["targetGatewayId", "activationOperationId", "sourceGatewayId", "sourceAssignmentEpoch"]) {
+      expect(fresh).not.toHaveProperty(field);
+    }
+  });
+
   it("handles user self-deletion, agent lookup, agent identity update, leases, runtime activity, model credentials, and byot sync", async () => {
     const store = createDocumentFixtureStore({
       "users/u-alice": {

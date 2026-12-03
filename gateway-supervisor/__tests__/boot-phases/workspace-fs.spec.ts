@@ -113,4 +113,22 @@ describe("boot-phases/workspace-fs", () => {
       "FATAL: /opt/openclaw-runtime-deps absent — required runtime plugins unavailable",
     );
   });
+
+  it("preserves the shipped extension alias across a restart and unlinks only the stale npm alias", () => {
+    const extensions = "/home/node/.openclaw/extensions";
+    const npm = "/home/node/.openclaw/npm";
+    const mounted = createMockBootDeps({
+      fs: {
+        isDirectory: vi.fn(() => true),
+        lstat: vi.fn(() => ({ isSymbolicLink: () => true })),
+        readlink: vi.fn((target) => target === extensions ? "/octogee/extensions" : "/retired/npm"),
+      },
+    });
+
+    projectImagePlugins(mounted.deps, "/home/node/.openclaw");
+
+    expect(mounted.deps.fs.rm).not.toHaveBeenCalled();
+    expect(mounted.deps.fs.unlink).toHaveBeenCalledExactlyOnceWith(npm);
+    expect(mounted.deps.fs.symlink).toHaveBeenCalledExactlyOnceWith("/opt/openclaw-runtime-deps/npm", npm);
+  });
 });
