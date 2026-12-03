@@ -1895,10 +1895,15 @@ describe("buildBrokeredLifecycleAdapter migration import activation", () => {
       } });
       await expect(fs.access(path.join(testRuntime.dir, activationManifestTarPath("tester10")))).rejects.toThrow();
       if (retained) await writeActivationManifest(testRuntime.dir, manifest);
-      vi.mocked(f.rpc.configGet).mockImplementation(async () => assignedPersonaRoster(f, [f.userDefaultAgentId, f.projectId]));
+      let mountConfigReads = 0;
       const edited = Buffer.from("# Identity\n- Name: Legitimate later author\n");
-      vi.mocked(f.rpc.agentsCreate).mockImplementation(async params => { if (params.name === f.projectId) { await fs.writeFile(path.join(f.project, "IDENTITY.md"), edited); } throw new OpenclawWireError("rpc-error", `agent "${params.name}" already exists`); });
+      vi.mocked(f.rpc.configGet).mockImplementation(async () => {
+        if (++mountConfigReads === 2) await fs.writeFile(path.join(f.project, "IDENTITY.md"), edited);
+        return assignedPersonaRoster(f, [f.userDefaultAgentId, f.projectId]);
+      });
+      vi.mocked(f.rpc.agentsCreate).mockClear();
       await f.mount();
+      expect(f.rpc.agentsCreate).not.toHaveBeenCalled();
       expect(await fs.readFile(path.join(f.project, "IDENTITY.md"))).toEqual(edited);
       await expect(fs.access(path.join(testRuntime.dir, activationManifestTarPath("tester10")))).rejects.toThrow();
     } finally { vi.unstubAllEnvs(); }
@@ -6512,6 +6517,20 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
     expect(configGet).toHaveBeenCalledTimes(5);
     expect(rpc.agentsCreate).toHaveBeenCalledOnce();
     expect(rpc.agentsDelete).not.toHaveBeenCalled();
+  });
+
+  it("clears confirmed roster state when a mount fails so recovery retries agents.create", async () => {
+    const liveRoster = { agents: { entries: keyedRoster(["octogee-alice-coach"]) } };
+    const rpc = mkRemovalRpc(liveRoster);
+    const adapter = buildBrokeredLifecycleAdapter({ client: mkClient(), rpc, log: vi.fn() });
+    routingActivationMocks.capture.mockRejectedValueOnce(new Error("mount interrupted"));
+
+    await expect(
+      adapter.applyAddUserConfigPatch(aliceSnapshot(), { _coachPersonalToken: "pat-1" }),
+    ).rejects.toThrow("mount interrupted");
+    await adapter.applyAddUserConfigPatch(aliceSnapshot(), { _coachPersonalToken: "pat-1" });
+
+    expect(rpc.agentsCreate).toHaveBeenCalledTimes(2);
   });
 
   it("creates an agent the roster does not carry yet through agents.create, not the patch alone", async () => {

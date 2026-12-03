@@ -24,6 +24,7 @@ import {
   createMountRefusalReader,
   ensureImportedCheckoutsOnly,
   ensureUserCheckoutsOnly,
+  importedRuntimeAccountsEnabled,
   NEEDS_FULL_ATTACH_FINGERPRINT,
   evictLocalUser,
   evictLocalUserIfStillUndesired,
@@ -413,6 +414,7 @@ describe("ensureImportedCheckoutsOnly — the expedited import checkout lane", (
     log: vi.fn(),
     listProjectsNeedingClone: vi.fn(async () => []),
     cloneProjectRepo: vi.fn(async () => true),
+    writeMountMarker: vi.fn(),
     ...overrides,
   }) as unknown as UserLifecycleAdapter;
 
@@ -425,11 +427,28 @@ describe("ensureImportedCheckoutsOnly — the expedited import checkout lane", (
     expect(pendingImportOnlyStale(NEEDS_FULL_ATTACH_FINGERPRINT, desired)).toBe(false);
   });
 
-  it("settles the expedited import directly when no project checkouts need cloning", async () => {
+  it("requires enabled Mattermost channel and user accounts before checkout-only settlement", () => {
+    expect(importedRuntimeAccountsEnabled({
+      channels: { mattermost: { enabled: true, accounts: { "alice-coach": { enabled: true }, "alice-proj-camp": { enabled: true } } } },
+    }, "alice")).toBe(true);
+    expect(importedRuntimeAccountsEnabled({
+      channels: { mattermost: { enabled: true, accounts: { "alice-coach": { enabled: false } } } },
+    }, "alice")).toBe(false);
+    expect(importedRuntimeAccountsEnabled({
+      channels: { mattermost: { enabled: true, accounts: { "alice-coach": { enabled: true }, "alice-proj-camp": { enabled: false } } } },
+    }, "alice")).toBe(false);
+    expect(importedRuntimeAccountsEnabled({
+      channels: { mattermost: { enabled: false, accounts: { "alice-coach": { enabled: true } } } },
+    }, "alice")).toBe(false);
+    expect(importedRuntimeAccountsEnabled({
+      channels: { mattermost: { enabled: true, accounts: {} } },
+    }, "alice")).toBe(false);
+  });
+
+  it("falls back to full attach when the imported runtime is still dormant or unresumed", async () => {
     const desired = "0123456789abcdef";
-    const adapter = adapterWith({
-      listProjectsNeedingClone: vi.fn(async () => []),
-    });
+    const adapter = adapterWith({});
+    const stampMounted = vi.fn(async () => undefined);
     const hooks = {
       recordApplied: vi.fn(),
       rememberRetry: vi.fn(),
@@ -438,11 +457,54 @@ describe("ensureImportedCheckoutsOnly — the expedited import checkout lane", (
 
     const outcome = await ensureImportedCheckoutsOnly(
       adapter,
-      { now: 1_000, slug: "alice", desiredFingerprint: desired, prior: undefined },
+      {
+        now: 1_000,
+        slug: "alice",
+        uid: "uid-alice",
+        desiredFingerprint: desired,
+        prior: undefined,
+        stampMounted,
+        importedRuntimeReady: async () => false,
+      },
+      hooks,
+    );
+
+    expect(outcome).toBeNull();
+    expect(adapter.listProjectsNeedingClone).not.toHaveBeenCalled();
+    expect(stampMounted).not.toHaveBeenCalled();
+    expect(adapter.writeMountMarker).not.toHaveBeenCalled();
+    expect(hooks.recordApplied).not.toHaveBeenCalled();
+  });
+
+  it("stamps mounted, writes the mount marker, and settles directly when accounts are enabled and no checkouts need cloning", async () => {
+    const desired = "0123456789abcdef";
+    const adapter = adapterWith({
+      listProjectsNeedingClone: vi.fn(async () => []),
+    });
+    const stampMounted = vi.fn(async () => undefined);
+    const hooks = {
+      recordApplied: vi.fn(),
+      rememberRetry: vi.fn(),
+      forgetRetry: vi.fn(),
+    };
+
+    const outcome = await ensureImportedCheckoutsOnly(
+      adapter,
+      {
+        now: 1_000,
+        slug: "alice",
+        uid: "uid-alice",
+        desiredFingerprint: desired,
+        prior: undefined,
+        stampMounted,
+        importedRuntimeReady: async () => true,
+      },
       hooks,
     );
 
     expect(outcome).toBe("noop");
+    expect(stampMounted).toHaveBeenCalledExactlyOnceWith("uid-alice", true);
+    expect(adapter.writeMountMarker).toHaveBeenCalledExactlyOnceWith("alice");
     expect(hooks.recordApplied).toHaveBeenCalledExactlyOnceWith("alice", desired);
     expect(hooks.forgetRetry).toHaveBeenCalledWith("alice");
   });
@@ -455,6 +517,7 @@ describe("ensureImportedCheckoutsOnly — the expedited import checkout lane", (
         .mockResolvedValueOnce([]),
       cloneProjectRepo: vi.fn(async () => true),
     });
+    const stampMounted = vi.fn(async () => undefined);
     const hooks = {
       recordApplied: vi.fn(),
       rememberRetry: vi.fn(),
@@ -463,11 +526,21 @@ describe("ensureImportedCheckoutsOnly — the expedited import checkout lane", (
 
     const outcome = await ensureImportedCheckoutsOnly(
       adapter,
-      { now: 1_000, slug: "alice", desiredFingerprint: desired, prior: undefined },
+      {
+        now: 1_000,
+        slug: "alice",
+        uid: "uid-alice",
+        desiredFingerprint: desired,
+        prior: undefined,
+        stampMounted,
+        importedRuntimeReady: async () => true,
+      },
       hooks,
     );
 
     expect(outcome).toBe("noop");
+    expect(stampMounted).toHaveBeenCalledExactlyOnceWith("uid-alice", true);
+    expect(adapter.writeMountMarker).toHaveBeenCalledExactlyOnceWith("alice");
     expect(hooks.recordApplied).toHaveBeenCalledExactlyOnceWith("alice", NEEDS_FULL_ATTACH_FINGERPRINT);
     expect(hooks.forgetRetry).toHaveBeenCalledWith("alice");
   });
@@ -480,6 +553,7 @@ describe("ensureImportedCheckoutsOnly — the expedited import checkout lane", (
       ]),
       cloneProjectRepo: vi.fn(async () => false),
     });
+    const stampMounted = vi.fn(async () => undefined);
     const hooks = {
       recordApplied: vi.fn(),
       rememberRetry: vi.fn(),
@@ -488,10 +562,20 @@ describe("ensureImportedCheckoutsOnly — the expedited import checkout lane", (
 
     await expect(ensureImportedCheckoutsOnly(
       adapter,
-      { now: 1_000, slug: "alice", desiredFingerprint: desired, prior: undefined },
+      {
+        now: 1_000,
+        slug: "alice",
+        uid: "uid-alice",
+        desiredFingerprint: desired,
+        prior: undefined,
+        stampMounted,
+        importedRuntimeReady: async () => true,
+      },
       hooks,
     )).rejects.toThrow(/camp/);
 
+    expect(stampMounted).toHaveBeenCalledExactlyOnceWith("uid-alice", true);
+    expect(adapter.writeMountMarker).toHaveBeenCalledExactlyOnceWith("alice");
     expect(hooks.recordApplied).toHaveBeenCalledExactlyOnceWith(
       "alice",
       pendingCloneAppliedFingerprint(desired),
