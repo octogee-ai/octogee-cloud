@@ -3322,6 +3322,7 @@ describe("planned durable rebuild", () => {
       uid: "uid-alice", slug: "alice", fromGatewayId: "gw-blue", gatewayId: "gw-green", assignmentEpoch: 5,
       migrationId: "mig-op-1", operationId: "op-1", attemptId: "attempt", claimStartedAt: 4_000,
       dispatchClaimStartedAt: 4_000, dispatchedAt: 4_500, phase: "dispatched" as const,
+      freshRuntimeStores: true as const, expectedSystemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT,
     }));
     h.ctx.withUserRestoreFence = vi.fn(async (_, work) => {
       order.push("restore-fenced");
@@ -3359,6 +3360,35 @@ describe("planned durable rebuild", () => {
     expect(h.client.transferState).not.toHaveBeenCalled();
     expect(h.deps.resolveGatewayUrl).toHaveBeenCalledWith("gw-green", { allowUnready: true });
     expect(h.deps.readOpenClawBuild).toHaveBeenCalledWith("gw-green", 2, false, { phase: "restoring", migrationId: "mig-op-1" });
+  });
+
+  it.each([true, false])("uses the private retry proof only after exact restore authority (%s)", async sameClaim => {
+    const h = fixture();
+    vi.mocked(h.rebuild.readProgress).mockResolvedValue({ saved: true, reserved: true, restorePending: true, writers: h.writers });
+    let restored = false;
+    vi.mocked(h.client.restoreTarget).mockImplementation(async request => {
+      restored = true;
+      h.order.push("restore-rpc");
+      return { migrationId: request.migrationId, slug: request.slug, restored: true, steps: [] };
+    });
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (_id, _release, _held, proof) => {
+      if (proof?.phase === "resuming") h.order.push("resuming-build");
+      if (proof?.phase !== "resuming" && !restored) return null;
+      return { ...verifiedBuild(2), openclawSourceSha: "d".repeat(40), payloadHash: "f".repeat(64) };
+    });
+    const authority = await h.deps.readDisklessRestoreAuthority!({ uid: "uid-alice", slug: "alice", gatewayId: "gw-green" });
+    vi.mocked(h.deps.readDisklessRestoreAuthority!).mockImplementation(async () => {
+      h.order.push("authority");
+      return authority && { ...authority, claimStartedAt: sameClaim ? authority.claimStartedAt : authority.claimStartedAt - 1 };
+    });
+
+    const result = await createMigrateUserHandler(h.deps)(h.op, h.ctx);
+    expect(result.success).toBe(sameClaim);
+    expect(h.order.slice(0, 7)).toEqual(sameClaim
+      ? ["resume-check-support", "exclude-and-reserve", "restore-fenced", "authority", "resuming-build", "restore-rpc", "fresh-stores"]
+      : ["resume-check-support", "exclude-and-reserve", "restore-fenced", "authority"]);
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(h.rebuild.save).not.toHaveBeenCalled();
   });
 
   it("reopens the source and refuses custody without a verified Builder workspace receipt", async () => {
