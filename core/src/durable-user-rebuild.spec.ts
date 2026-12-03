@@ -395,6 +395,34 @@ describe("automatic Shared durable source checkpoint", () => {
     expect((await h.store.users.records.get(uid))?.fences.pendingNativeSchedulerRetirement).toEqual(retired);
   });
 
+  it("keeps the platform routing fallback out of the tenant's saved and excluded roster", async () => {
+    const h = await sharedCheckpoint();
+    await h.store.users.agentStores.put(uid, {
+      kind: "agent", agentId: "octogee-unmatched-route", storeId: "routing-store", schema: "routing",
+      gatewayId: fromGatewayId, generation: null, assignmentEpoch: sourceEpoch, recordedAt: now - 100,
+    });
+    await h.save();
+    await h.authorizeTarget();
+    await h.beginExclusion();
+    await h.confirmExclusion();
+    await expect(h.reserve()).resolves.toMatchObject({ targetEpoch: sourceEpoch + 1, restorePending: true });
+  });
+
+  it.each(["octogee-unmatched-route-extra", "octogee-other-coach"])("rejects foreign or unknown anchored agent %s", async agentId => {
+    const h = await sharedCheckpoint();
+    await h.store.users.agentStores.put(uid, {
+      kind: "agent", agentId, storeId: "other-store", schema: "other",
+      gatewayId: fromGatewayId, generation: null, assignmentEpoch: sourceEpoch, recordedAt: now - 100,
+    });
+    await expect(h.save()).rejects.toThrow("agent roster is incomplete or foreign");
+  });
+
+  it("rejects a platform routing fallback declared as a tenant agent", async () => {
+    const h = await sharedCheckpoint();
+    await h.store.users.records.patch(uid, { openclaw: { agentId: "octogee-unmatched-route" } });
+    await expect(h.save()).rejects.toThrow("agent roster is incomplete or foreign");
+  });
+
   it("preserves the dormant receipt through save, preflight, exclusion, reservation and replay", async () => {
     const h = await sharedCheckpoint();
     const retired = await retainNativeReturn(h);

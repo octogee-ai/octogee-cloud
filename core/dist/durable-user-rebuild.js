@@ -23,12 +23,13 @@ export class DurableRebuildApprovalChangedError extends Error {
 export class SharedRetirementJournalMissingError extends Error {
     name = "SharedRetirementJournalMissingError";
 }
+export const SHARED_REBUILD_ROUTING_FALLBACK_AGENT_ID = "octogee-unmatched-route";
 export async function readSharedRebuildAgentIds(state, uid, slug) {
     const [user, stores] = await Promise.all([state.users.records.get(uid), state.users.agentStores.list(uid)]);
     if (user?.slug !== slug)
         throw new Error("durable rebuild Shared agent owner changed");
     const ids = [...new Set([workspaceDefaultAgentId(slug), ...(user.openclaw.agentId ? [user.openclaw.agentId] : []),
-            ...user.agents.agentIds, ...stores.flatMap(store => store.kind === "agent" ? [store.agentId] : [])])].sort();
+            ...user.agents.agentIds, ...stores.flatMap(store => store.kind === "agent" && store.agentId !== SHARED_REBUILD_ROUTING_FALLBACK_AGENT_ID ? [store.agentId] : [])])].sort();
     if (ids.length > 512 || ids.some(id => {
         const agent = parseAgentId(id);
         return agent.kind === "unknown" || agent.username !== slug;

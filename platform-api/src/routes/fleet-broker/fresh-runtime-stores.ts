@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import type {
   AgentStoreRecord, FleetRegistryRecord, GatewayRoot, PlatformStateStore, PlatformStateTransaction, Stored,
 } from "@octogee/core/platform-state";
-import { readDurableRebuildCandidateHome, readSharedRebuildAgentIds } from "@octogee/core/durable-user-rebuild";
+import { readDurableRebuildCandidateHome, readSharedRebuildAgentIds, SHARED_REBUILD_ROUTING_FALLBACK_AGENT_ID } from "@octogee/core/durable-user-rebuild";
 import { readGatewayArtifactInStore } from "@octogee/core/gateway-live-release";
 import { guestReleaseInstalled } from "@octogee/core/isolated-gateway-lifecycle";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
@@ -263,7 +263,7 @@ function freshSharedExclusionMatches(intent: Data, exclusion: Data, roster: read
   if (sourceAnchors !== undefined && !Array.isArray(sourceAnchors)) return false;
   const archivedAgents = (sourceAnchors ?? []).flatMap(value => {
     const anchor = record(value);
-    return anchor.kind === "agent" ? [anchor.agentId] : [];
+    return anchor.kind === "agent" && anchor.agentId !== SHARED_REBUILD_ROUTING_FALLBACK_AGENT_ID ? [anchor.agentId] : [];
   });
   return isDeepStrictEqual(exclusion.excludedAgentIds, [...new Set([...roster, ...archivedAgents])].sort());
 }
