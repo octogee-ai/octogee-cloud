@@ -1,7 +1,7 @@
 export { builderHasActiveEnvironmentRollout, builderHasDurableReleaseSelection, builderHasPreparedRebuildDestination } from "./environment-builder-rollout.js";
 import { type NativeScheduleCheckpoint, type RuntimeConfigRestoreOmission } from "@octogee/shared/types/fleet-controller";
 export { durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableRebuildPreparationExpired, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
-import type { OperationRecord, PlatformStateStore, PlatformStateTransaction } from "./platform-state/index.js";
+import type { OperationRecord, PlatformStateStore, PlatformStateTransaction, Stored } from "./platform-state/index.js";
 export declare class DurableRebuildApprovalChangedError extends Error {
     name: string;
 }
@@ -138,6 +138,7 @@ export declare function retryRolledBackSharedRebuild(tx: PlatformStateTransactio
     operationId: string;
     retryOperationId: string;
 }>;
+export declare function isCompensatedSharedRebuildRetryParent(tx: PlatformStateTransaction, child: Stored<OperationRecord>, parent: Stored<OperationRecord>): Promise<boolean>;
 export declare function armAutomaticSharedRebuild(store: PlatformStateStore, claim: AutomaticSharedClaim, selection: {
     sourceAssignmentEpoch: number;
     source: {

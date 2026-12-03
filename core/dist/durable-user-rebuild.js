@@ -880,8 +880,9 @@ export async function retryRolledBackSharedRebuild(tx, { operationId, auditId, n
     const result = { operationId, retryOperationId };
     const existing = await tx.journal.operations.get(retryOperationId);
     if (existing) {
-        if (!matchesSharedRetryChild(existing, previous))
+        if (!await isCompensatedSharedRebuildRetryParent(tx, existing, previous.op)) {
             throw new SharedRebuildRetryRefused("Shared rebuild retry identity is already in use");
+        }
         return result;
     }
     await requireCompensatedSharedAuthority(tx, previous, now);
@@ -904,6 +905,21 @@ async function requireSharedRetryAudit(tx, auditId, { operationId, retryOperatio
         !((audit.status === "in-progress" && audit.lifecycleStage === "action-started") ||
             (audit.status === "completed" && audit.outcome === "completed"))) {
         throw new SharedRebuildRetryRefused("Shared rebuild retry has no exact operator audit");
+    }
+}
+export async function isCompensatedSharedRebuildRetryParent(tx, child, parent) {
+    try {
+        const previous = readCompensatedSharedRebuild(parent);
+        const auditId = child.input.sharedRebuildRetryAuditId;
+        if (typeof auditId !== "string" || !matchesSharedRetryChild(child, previous))
+            return false;
+        await requireSharedRetryAudit(tx, auditId, { operationId: parent.id, retryOperationId: child.id });
+        return true;
+    }
+    catch (error) {
+        if (error instanceof SharedRebuildRetryRefused)
+            return false;
+        throw error;
     }
 }
 async function assertCompensatedSharedRetryClaim(tx, op, selection, now) {

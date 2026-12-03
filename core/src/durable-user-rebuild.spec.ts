@@ -3,7 +3,7 @@ import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { describe, expect, it } from "vitest";
 import {
   reserveDurableRebuild, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
-  readDurableRebuildRequest, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, retryRolledBackSharedRebuild, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
+  readDurableRebuildRequest, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, retryRolledBackSharedRebuild, isCompensatedSharedRebuildRetryParent, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
 } from "./durable-user-rebuild.js";
 import { runNormalFleetMutation } from "./normal-fleet-mutation.js";
 import { continuousPlacementMigrationOperationId } from "./placement-migrations.js";
@@ -434,6 +434,11 @@ describe("automatic Shared durable source checkpoint", () => {
       status: "pending", origin: "automatic", steps: [], input: { sharedRebuildRetryOf: originalId, sharedRebuildRetryAuditId: expect.any(String) },
     });
     const child = (await h.store.journal.operations.get(result.retryOperationId))!;
+    await h.store.transaction({ label: "provisioning-lineage", readOnly: true }, async tx => {
+      await expect(isCompensatedSharedRebuildRetryParent(tx, child, prior!)).resolves.toBe(true);
+      await expect(isCompensatedSharedRebuildRetryParent(tx, { ...child,
+        input: { ...child.input, sharedRebuildRetryAuditId: "wrong-audit" } }, prior!)).resolves.toBe(false);
+    });
     expect(child.sourceRuntimeRecovery).toBeUndefined();
     expect(child.restoreAttempt).toBeUndefined();
     expect(child.input.durableRebuild).toBeUndefined();
