@@ -3,7 +3,7 @@ import type { Request, Router } from "express";
 import { resolveImmutableGatewayRelease, type CentralReleaseAuthority } from "@octogee/core/artifact-registry";
 import { createAdminFleetMutationRunner, respondToAdminFleetMutationError } from "@octogee/core/admin-fleet-router";
 import { builderHasActiveEnvironmentRollout, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
-import { initialGatewayReleaseDocuments, writeInitialGatewayReleaseInTransaction } from "@octogee/core/gateway-live-release";
+import { initialGatewayReleaseDocuments, readGatewayArtifactInStore, writeInitialGatewayReleaseInTransaction } from "@octogee/core/gateway-live-release";
 import { hasComputerShape, operatorIsolatedGatewayConfig } from "@octogee/core/operator-isolated-gateway";
 import { admitAdminDryRunMarker } from "@octogee/core/admin-dry-run";
 import { requireClientPlacementOwner } from "@octogee/core/placement-automation-owner";
@@ -33,6 +33,7 @@ interface Selection {
   toGatewayId: string;
   sourceSha: string;
   manifestDigest: string;
+  ownerRequested?: true;
 }
 
 export interface DurableRebuildPreflightScope extends Selection {
@@ -42,6 +43,7 @@ export interface DurableRebuildPreflightScope extends Selection {
   sourceInstanceId?: string;
   sourcePodUid?: string;
   sourceConfigRevision?: string;
+  sourcePayloadHash?: string;
   targetInstanceId: string;
   targetRelease: Pick<VerifiedOpenClawBuild, "release" | "openclawSourceSha" | "payloadHash">;
 }
@@ -68,20 +70,15 @@ class RebuildRequestError extends Error {
   }
 }
 
-function selection(req: Request, confirmation: boolean): Selection {
-  const uid = req.params.uid;
-  const body: unknown = req.body;
-  if (typeof uid !== "string" || !uid || uid.length > 128 || uid.includes("/") ||
-      body === null || typeof body !== "object" || Array.isArray(body)) {
-    throw new RebuildRequestError(400, "An exact owner and target selection are required");
-  }
-  const { toGatewayId, sourceSha, manifestDigest } = body as Record<string, unknown>;
+function selection(req: Request, confirmation: boolean, owner: boolean): Selection {
+  const { uid, body } = releaseRequest(req, owner);
+  const { toGatewayId, sourceSha, manifestDigest } = body;
   if (Object.keys(body).length !== (confirmation ? 4 : 3) ||
       !isValidGatewayId(toGatewayId) || typeof sourceSha !== "string" || !SOURCE_SHA.test(sourceSha) ||
       typeof manifestDigest !== "string" || !IMMUTABLE_DIGEST.test(manifestDigest)) {
     throw new RebuildRequestError(400, "An exact target and immutable manifest digest are required");
   }
-  return { uid, toGatewayId, sourceSha, manifestDigest };
+  return { uid, toGatewayId, sourceSha, manifestDigest, ...(owner ? { ownerRequested: true } : {}) };
 }
 
 function expectedAssignment(id: unknown, epoch: unknown) {
@@ -92,8 +89,8 @@ function expectedAssignment(id: unknown, epoch: unknown) {
   return { gatewayId: id, epoch };
 }
 
-function releaseRequest(req: Pick<Request, "params" | "body">) {
-  const uid = req.params.uid;
+function releaseRequest(req: Pick<Request, "params" | "body" | "uid">, owner: boolean) {
+  const uid = owner ? req.uid : req.params.uid;
   const body: unknown = req.body;
   if (typeof uid !== "string" || !uid || uid.length > 128 || uid.includes("/") ||
       body === null || typeof body !== "object" || Array.isArray(body)) {
@@ -102,17 +99,33 @@ function releaseRequest(req: Pick<Request, "params" | "body">) {
   return { uid, body: body as Record<string, unknown> };
 }
 
-function preparation(req: Pick<Request, "params" | "body">) {
-  const { uid, body } = releaseRequest(req);
-  const { sourceSha, manifestDigest, sourceGatewayId, sourceAssignmentEpoch, sizingProfile } = body;
+function preparationSizing(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || !/^[a-z0-9_-]{1,64}$/.test(value)) {
+    throw new RebuildRequestError(400, "The requested Builder size is invalid");
+  }
+  return value;
+}
+
+function ownerPreparationFields(source: ReturnType<typeof expectedAssignment>, payloadHash: unknown, sizing: string | undefined) {
+  if (!source || sizing !== undefined || typeof payloadHash !== "string" || !/^[a-f0-9]{64}$/u.test(payloadHash)) {
+    throw new RebuildRequestError(400, "An owner switch requires the exact active Builder source");
+  }
+  return { ownerRequested: true as const, sourcePayloadHash: payloadHash };
+}
+
+function preparation(req: Pick<Request, "params" | "body" | "uid">, owner = false) {
+  const { uid, body } = releaseRequest(req, owner);
+  const { sourceSha, manifestDigest, sourceGatewayId, sourceAssignmentEpoch, sourcePayloadHash } = body;
   const expectedSource = expectedAssignment(sourceGatewayId, sourceAssignmentEpoch);
-  if (Object.keys(body).length !== (expectedSource ? 4 : 2) + (sizingProfile === undefined ? 0 : 1) ||
-      (sizingProfile !== undefined && (typeof sizingProfile !== "string" || !/^[a-z0-9_-]{1,64}$/.test(sizingProfile))) ||
+  const sizingProfile = preparationSizing(body.sizingProfile);
+  const ownerFields = owner ? ownerPreparationFields(expectedSource, sourcePayloadHash, sizingProfile) : undefined;
+  if (Object.keys(body).length !== (expectedSource ? 4 : 2) + Number(sizingProfile !== undefined) + Number(owner) ||
       typeof sourceSha !== "string" || !SOURCE_SHA.test(sourceSha) ||
       typeof manifestDigest !== "string" || !IMMUTABLE_DIGEST.test(manifestDigest)) {
     throw new RebuildRequestError(400, "An exact source assignment and immutable release are required");
   }
-  return { uid, sourceSha, manifestDigest, expectedSource, ...(sizingProfile === undefined ? {} : { sizingProfile }) };
+  return { uid, sourceSha, manifestDigest, expectedSource, ...ownerFields, ...(sizingProfile ? { sizingProfile } : {}) };
 }
 
 function currentSharedPod(runtime: FleetRegistryRecord | null, now: number) {
@@ -165,6 +178,40 @@ async function readServingOwner(tx: PlatformStateTransaction, uid: string, failu
 function nativeSourceInstance(source: GatewayRoot, runtime: FleetRegistryRecord | null, uid: string): string | undefined {
   return source.gatewayClass === "isolated" && source.ownerUid === uid && runtime?.runtime === "gce-vm" &&
     runtime.vm?.status === "RUNNING" ? runtime.vm.instanceId ?? undefined : undefined;
+}
+
+function requireActiveBuilderOwner(user: PlatformUserRecord, assignment: GatewayAssignment, source: GatewayRoot | null) {
+  const lease = user.activationLease;
+  if (source?.gatewayClass !== "isolated" || source.ownerUid !== user.uid || source.builderSlug !== user.slug ||
+      source.allocation?.claimedByUid !== user.uid || lease?.status !== "active" ||
+      lease.targetGatewayId !== assignment.gatewayId || lease.returnOperationId !== undefined ||
+      !candidateAllocationMatches(source, lease)) {
+    throw new RebuildRequestError(403, "An active owned Builder is required");
+  }
+}
+
+async function verifyActiveOwnerBuild(transaction: PlatformStateTransaction, source: GatewayRoot | null, now: number) {
+  if (source?.liveRelease == null) throw new RebuildRequestError(409, "The running Builder release is unavailable");
+  const build = await readVerifiedGatewayOpenClawBuild(transaction, source.gatewayId, source.liveRelease, {
+    listClusterPods: async () => { throw new Error("Expected an isolated Builder"); }, now,
+  });
+  if (!build) throw new RebuildRequestError(409, "The running Builder release is unavailable");
+  return build;
+}
+
+async function readOwnerRebuildSource(deps: AdminDurableRebuildDeps, uid: string) {
+  return deps.store.transaction({ label: "owner.rebuild.source", readOnly: true }, async tx => {
+    const { user, assignment } = await readServingOwner(tx, uid, "An active owned Builder is required");
+    const gatewayId = assignment.gatewayId;
+    const source = await tx.gateways.roots.get(gatewayId);
+    requireActiveBuilderOwner(user, assignment, source);
+    const build = await verifyActiveOwnerBuild(tx, source, (deps.now ?? Date.now)());
+    const artifact = await readGatewayArtifactInStore(tx, gatewayId, build.release);
+    if (!artifact) throw new RebuildRequestError(409, "The running Builder release is unavailable");
+    const openclawVersion = /^[a-f0-9]{7,40}-oc(\d{4}\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)(?:@|$)/u.exec(artifact.imageTag)?.[1] ?? null;
+    return { sourceGatewayId: gatewayId, sourceAssignmentEpoch: assignment.epoch,
+      running: { payloadHash: build.payloadHash, openclawSourceSha: build.openclawSourceSha, openclawVersion } };
+  });
 }
 
 async function readSourceIdentity(tx: PlatformStateTransaction, user: PlatformUserRecord, assignment: GatewayAssignment,
@@ -245,6 +292,12 @@ function candidateAllocationIdentity(placement: readonly (string | number)[], le
   return { candidateId, allocation: { leaseId: lease?.leaseId ?? candidateId, generation: lease?.generation ?? 1 } };
 }
 
+function requireExpectedSource(expected: ReturnType<typeof expectedAssignment>, assignment: GatewayAssignment, failure: string) {
+  if (expected && (assignment.gatewayId !== expected.gatewayId || assignment.epoch !== expected.epoch)) {
+    throw new RebuildRequestError(409, failure);
+  }
+}
+
 async function prepareCandidate(deps: AdminDurableRebuildDeps, request: ReturnType<typeof preparation>, actor: string, wakeLease?: WakeLease) {
   const { uid, sourceSha, manifestDigest, expectedSource } = request;
   const resolved = await resolveImmutableGatewayRelease(deps, sourceSha);
@@ -257,11 +310,14 @@ async function prepareCandidate(deps: AdminDurableRebuildDeps, request: ReturnTy
     if (wakeLease) await requireClientPlacementOwner(tx);
     const failure = "Source assignment changed before destination preparation";
     const [{ user, slug, assignment }, config] = await Promise.all([readServingOwner(tx, uid, failure), tx.config.orchestrator.get()]);
-    if (expectedSource && (assignment.gatewayId !== expectedSource.gatewayId || assignment.epoch !== expectedSource.epoch)) {
-      throw new RebuildRequestError(409, failure);
-    }
+    requireExpectedSource(expectedSource, assignment, failure);
     const { gatewayId: sourceGatewayId, epoch: sourceAssignmentEpoch } = assignment;
     const [source, sourceRuntime] = await Promise.all([tx.gateways.roots.get(sourceGatewayId), tx.fleetRegistry.get(sourceGatewayId)]);
+    if (request.ownerRequested) {
+      requireActiveBuilderOwner(user, assignment, source);
+      const build = await verifyActiveOwnerBuild(tx, source, (deps.now ?? Date.now)());
+      if (build.payloadHash !== request.sourcePayloadHash) throw new RebuildRequestError(409, "The active Builder release has changed");
+    }
     const identity = await readSourceIdentity(tx, user, assignment, { source, runtime: sourceRuntime }, (deps.now ?? Date.now)());
     if (wakeLease && !identity.sourcePodUid) throw new RebuildRequestError(409, "Pinned wake requires a Shared source");
     if (wakeLease) assertWakeLease(user, wakeLease);
@@ -307,6 +363,13 @@ function heldTarget(target: GatewayRoot | null, targetRuntime: FleetRegistryReco
   return { release: target.liveRelease, instanceId: targetRuntime.vm.instanceId };
 }
 
+async function readScopedOwnerBuild(transaction: PlatformStateTransaction, selected: Selection,
+  current: { user: PlatformUserRecord; assignment: GatewayAssignment; source: GatewayRoot | null }, now: number) {
+  if (!selected.ownerRequested) return;
+  requireActiveBuilderOwner(current.user, current.assignment, current.source);
+  return verifyActiveOwnerBuild(transaction, current.source, now);
+}
+
 async function readScope(transaction: PlatformStateTransaction, selected: Selection, now: number): Promise<DurableRebuildPreflightScope> {
   const { uid, toGatewayId } = selected;
   const failure = "The source assignment is unavailable for durable rebuild";
@@ -319,6 +382,7 @@ async function readScope(transaction: PlatformStateTransaction, selected: Select
   const [source, sourceRuntime] = await Promise.all([
     transaction.gateways.roots.get(fromGatewayId), transaction.fleetRegistry.get(fromGatewayId),
   ]);
+  const ownerBuild = await readScopedOwnerBuild(transaction, selected, { user, assignment: sourceAssignment, source }, now);
   const sourceIdentity = await readSourceIdentity(transaction, user, sourceAssignment, { source, runtime: sourceRuntime }, now);
   const { release: installedRelease, instanceId } = heldTarget(target, targetRuntime, targetEmpty, { uid, slug, sourceInstanceId: sourceIdentity.sourceInstanceId });
   if (user.activationLease && !candidateAllocationMatches(target, user.activationLease)) {
@@ -342,6 +406,7 @@ async function readScope(transaction: PlatformStateTransaction, selected: Select
     fromGatewayId,
     expectedSourceEpoch: sourceAssignment.epoch,
     ...sourceIdentity,
+    ...(ownerBuild ? { sourcePayloadHash: ownerBuild.payloadHash } : {}),
     targetInstanceId: instanceId,
     targetRelease: { release, openclawSourceSha, payloadHash },
   };
@@ -378,7 +443,7 @@ function respondError(error: unknown, req: Request, res: Parameters<typeof respo
 function matchingOperationSelection(input: Readonly<Record<string, unknown>>, selected: Selection): boolean {
   return input.source === SOURCE && input.durableRebuild === true && input.uid === selected.uid &&
     input.toGatewayId === selected.toGatewayId && input.sourceSha === selected.sourceSha &&
-    input.manifestDigest === selected.manifestDigest;
+    input.manifestDigest === selected.manifestDigest && (input.ownerRequested === true) === (selected.ownerRequested === true);
 }
 
 function acceptedRebuildReceipt(operation: OperationRecord, selected: Selection, actor: string) {
@@ -403,7 +468,7 @@ async function confirmRebuild(
     return await journal({
       req,
       what: "queue durable gateway rebuild",
-      why: "operator confirmed the destination and compatibility preview",
+      why: selected.ownerRequested ? "Builder owner confirmed the destination and compatibility preview" : "operator confirmed the destination and compatibility preview",
       target: { uid: selected.uid, gatewayId: selected.toGatewayId },
       preActionStatus: { previewId },
       mutation: { kind: PLACEMENT_MIGRATION_KIND, source: SOURCE, previewId, ...selected },
@@ -542,13 +607,45 @@ export function addAdminDurableRebuildRoutes(router: Router, deps: AdminDurableR
       respondError(error, req, res, next);
     }
   });
-  router.post(`${PATH}/prepare`, admitAdminDryRunMarker, async (req, res, next) => {
+  addDurableRebuildSelectionRoutes(router, deps, PATH, false);
+}
+
+export function addOwnerDurableRebuildRoutes(router: Router, deps: AdminDurableRebuildDeps): void {
+  router.get("/source", async (req, res, next) => {
     try {
-      const selected = preparation(req);
+      res.set("Cache-Control", "no-store").json(await readOwnerRebuildSource(deps, req.uid!));
+    } catch (error) {
+      respondError(error, req, res, next);
+    }
+  });
+  addDurableRebuildSelectionRoutes(router, deps, "", true);
+}
+
+async function readSelectionOperation(store: PlatformStateStore, uid: string, id: unknown, owner: boolean) {
+  if (owner) {
+    const user = await store.users.records.get(uid);
+    if (!user || !accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle })) {
+      throw new RebuildRequestError(403, "Owner access is unavailable");
+    }
+  }
+  const operation = typeof id === "string" && PREVIEW_ID.test(id) ? await store.journal.operations.get(id) : null;
+  if (!operation || operation.kind !== PLACEMENT_MIGRATION_KIND || operation.inputUid !== uid ||
+      operation.input.uid !== uid || operation.input.source !== SOURCE || operation.input.durableRebuild !== true ||
+      (owner && (operation.input.ownerRequested !== true || operation.createdBy !== uid))) {
+    throw new RebuildRequestError(404, "Rebuild operation not found");
+  }
+  return operation;
+}
+
+function addDurableRebuildSelectionRoutes(router: Router, deps: AdminDurableRebuildDeps, route: string, owner: boolean) {
+  const journal = createAdminFleetMutationRunner(deps.store);
+  router.post(`${route}/prepare`, admitAdminDryRunMarker, async (req, res, next) => {
+    try {
+      const selected = preparation(req, owner);
       const result = await journal({
         req,
         what: "prepare durable gateway rebuild candidate",
-        why: "operator selected an immutable destination release",
+        why: owner ? "Builder owner selected a Product-approved destination release" : "operator selected an immutable destination release",
         target: { uid: selected.uid },
         preActionStatus: { expectedSource: selected.expectedSource },
         mutation: { kind: "prepare-durable-rebuild-target", ...selected },
@@ -559,13 +656,14 @@ export function addAdminDurableRebuildRoutes(router: Router, deps: AdminDurableR
       respondError(error, req, res, next);
     }
   });
-  router.post(`${PATH}/preview`, async (req, res, next) => {
+  router.post(`${route}/preview`, async (req, res, next) => {
     try {
-      const { scope, compatibility, openclawVersion } = await readPreparedScope(deps, selection(req, false));
+      const { scope, compatibility, openclawVersion } = await readPreparedScope(deps, selection(req, false, owner));
       res.set("Cache-Control", "no-store").json({
         target: { sourceSha: scope.sourceSha, openclawVersion, ...scope.targetRelease },
         fromGatewayId: scope.fromGatewayId,
         sourceAssignmentEpoch: scope.expectedSourceEpoch,
+        ...(owner ? { sourcePayloadHash: scope.sourcePayloadHash } : {}),
         ...(compatibility ? {
           status: "ready", previewId: previewKey(scope, compatibility),
           skippedSettings: compatibility.skippedSettings, heldSchedules: compatibility.heldSchedules,
@@ -578,15 +676,12 @@ export function addAdminDurableRebuildRoutes(router: Router, deps: AdminDurableR
       respondError(error, req, res, next);
     }
   });
-  router.get(`${PATH}/operations/:id`, async (req, res, next) => {
+  router.get(`${route}/operations/:id`, async (req: Request, res, next) => {
     try {
-      const { uid, id } = req.params;
-      const operation = PREVIEW_ID.test(id) ? await deps.store.journal.operations.get(id) : null;
-      if (!operation || operation.kind !== PLACEMENT_MIGRATION_KIND || operation.inputUid !== uid ||
-          operation.input.uid !== uid || operation.input.source !== SOURCE || operation.input.durableRebuild !== true) {
-        res.status(404).json({ error: "Rebuild operation not found" });
-        return;
-      }
+      const { id } = req.params;
+      const uid = owner ? req.uid : req.params.uid;
+      if (typeof uid !== "string") throw new RebuildRequestError(404, "Rebuild operation not found");
+      const operation = await readSelectionOperation(deps.store, uid, id, owner);
       const { expectedSourceEpoch, sourceSha, manifestDigest, toGatewayId, openclawVersion, targetRelease } = operation.input;
       res.set("Cache-Control", "no-store").json({
         operationId: operation.id, sourceAssignmentEpoch: expectedSourceEpoch,
@@ -602,9 +697,9 @@ export function addAdminDurableRebuildRoutes(router: Router, deps: AdminDurableR
       respondError(error, req, res, next);
     }
   });
-  router.post(`${PATH}/confirm`, admitAdminDryRunMarker, async (req, res, next) => {
+  router.post(`${route}/confirm`, admitAdminDryRunMarker, async (req, res, next) => {
     try {
-      const selected = selection(req, true);
+      const selected = selection(req, true, owner);
       const previewId: unknown = req.body.previewId;
       if (typeof previewId !== "string" || !PREVIEW_ID.test(previewId)) throw new RebuildRequestError(400, "A valid rebuild preview is required");
       const result = await confirmRebuild(deps, journal, req, selected, previewId);
