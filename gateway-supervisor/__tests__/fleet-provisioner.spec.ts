@@ -9,6 +9,7 @@ import {
   buildFleetStateResponse,
   openclawProcessReport,
   permitFreshBuilderRestore,
+  markRestoredBuilderProjection,
   cloneRetryDelayMs,
   cloneRetryReady,
   userEnsureRetryReady,
@@ -47,6 +48,7 @@ import {
   waitForOpenClawHealthz,
   withGitKeyResync,
 } from "../lib/fleet-provisioner.js";
+import { recordDurableConfigProjection } from "../lib/system-config.js";
 import {
   addUserToGateway,
   type UserLifecycleAdapter,
@@ -74,7 +76,7 @@ import { GIT_KEY_RESYNC_INTERVAL_MS } from "../lib/git-key-resync.js";
 import { MIGRATING_IN_PIN_TTL_MS } from "@octogee/shared/types/fleet-controller";
 import { stubUserClaim } from "./helpers/user-claim.js";
 import { buildBrokeredLifecycleAdapter } from "../lib/user-lifecycle-broker-adapter.js";
-import { userClaimFromIdentity, markUserClaimOverlayApplied, writeUserClaim } from "@octogee/shared/server/user-claim";
+import { userClaimFromIdentity, markUserClaimOverlayApplied, readUserClaim, writeUserClaim } from "@octogee/shared/server/user-claim";
 
 const tmpDirs: string[] = [];
 
@@ -3255,5 +3257,51 @@ describe("fresh Builder restore process", () => {
     expect(events).toEqual(["config", "claim", "permit", "healthy"]);
     expect(gate.releaseTarget).not.toHaveBeenCalled();
     expect(gate.claimTargetCompletion).toHaveBeenCalledWith(request);
+  });
+
+  it("waits for a matching released target without changing its gate", async () => {
+    const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" };
+    const gate = {
+      status: async (): Promise<SurgeOpenClawProcessGateState> => ({
+        version: 1, podUid: request.targetPodUid, role: "normal", mode: "permitted", phase: "running", terminalTarget: request,
+      }),
+      claimTargetCompletion: vi.fn(),
+      permit: vi.fn(),
+    };
+    const assertHeldConfig = vi.fn();
+    const waitForNative = vi.fn();
+    await permitFreshBuilderRestore({ gate, request, assertHeldConfig, waitForNative });
+    expect(waitForNative).toHaveBeenCalledOnce();
+    expect(assertHeldConfig).not.toHaveBeenCalled();
+    expect(gate.claimTargetCompletion).not.toHaveBeenCalled();
+    expect(gate.permit).not.toHaveBeenCalled();
+    await expect(permitFreshBuilderRestore({
+      gate, request: { ...request, migrationId: "another-move" }, assertHeldConfig, waitForNative,
+    })).rejects.toThrow("does not own the target reservation");
+  });
+});
+
+describe("restored Builder overlay", () => {
+  it("marks only the matching owner and slug after their exact durable projection completes", () => {
+    const openclawDir = fs.mkdtempSync(path.join(os.tmpdir(), "restored-overlay-"));
+    const gatewayId = "held-builder";
+    const uid = "restore-owner";
+    const slug = "fixture-test";
+    const revision = "a".repeat(40);
+    const expected = { openclawDir, gatewayId, uid, slug, revision };
+    try {
+      writeUserClaim(openclawDir, { schemaVersion: 1, gatewayId, ownerUid: uid, builderSlug: slug,
+        leaseId: null, generation: null, claimedAt: 1, overlayAppliedAt: null });
+      expect(() => markRestoredBuilderProjection(expected)).toThrow("projection receipt");
+      recordDurableConfigProjection(openclawDir, slug, revision, [], { config: {} });
+      expect(() => markRestoredBuilderProjection({ ...expected, uid: "different-owner" })).toThrow("claim");
+      expect(() => markRestoredBuilderProjection({ ...expected, slug: "different-builder" })).toThrow("claim");
+      expect(() => markRestoredBuilderProjection({ ...expected, revision: "b".repeat(40) })).toThrow("projection receipt");
+      expect(readUserClaim(openclawDir, gatewayId)?.overlayAppliedAt).toBeNull();
+      markRestoredBuilderProjection(expected);
+      expect(readUserClaim(openclawDir, gatewayId)?.overlayAppliedAt).toEqual(expect.any(Number));
+    } finally {
+      fs.rmSync(openclawDir, { recursive: true, force: true });
+    }
   });
 });
