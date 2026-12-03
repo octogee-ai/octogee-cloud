@@ -83,6 +83,7 @@ export async function runGatewayBoot(deps: BootDeps = createDefaultBootDeps()): 
       gatewayClass,
       openclawDir,
       openclawConfigPath,
+      durableRebuildHeld,
     });
     await applyInitialConfigPolicyAndIdentityBoot(
       deps,
