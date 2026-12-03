@@ -268,7 +268,7 @@ function freshSharedExclusionMatches(intent: Data, exclusion: Data, roster: read
   return isDeepStrictEqual(exclusion.excludedAgentIds, [...new Set([...roster, ...archivedAgents])].sort());
 }
 
-export async function freshRebuildBlobReader(
+export async function readFreshRebuildRestoreSubject(
   store: PlatformStateStore, bound: GatewayBinding, slug: string,
 ): Promise<string | null> {
   return store.transaction({ label: "fleet-broker.fresh-rebuild-blob-read", readOnly: true }, async tx => {

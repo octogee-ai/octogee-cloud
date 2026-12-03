@@ -1,4 +1,5 @@
-import type { FleetRegistryRecord, PlatformStateRepositories } from "@octogee/core/platform-state";
+import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
+import type { FleetRegistryRecord, GatewayRoot, PlatformStateRepositories } from "@octogee/core/platform-state";
 import { readVmRuntimeObservation, recordVmHomeCheckpoint } from "../../lib/vm-runtime-observation.js";
 import { VM_HOME_CHECKPOINT_CONTENT_TYPE, VM_HOME_CHECKPOINT_KEEP, VM_HOME_CHECKPOINT_MAX_BYTES, vmHomeCheckpointName, isDisposableHomeCheckpoint, sameHomeCheckpoint, resolveGatewayRuntime, type GatewayVmHomeCheckpoint, type GatewayVmHomeState } from "@octogee/shared/types/glm";
 import { VmHomeCheckpointError, vmHomeCheckpointPath, vmHomeCheckpointsPrefix, vmHomeCurrentPath, validVmHomeCheckpointName, validSha256 } from "../../lib/vm-home-checkpoint.js";
@@ -8,6 +9,7 @@ import type { FleetBrokerVmHomeCheckpointCommit, FleetBrokerVmHomeCheckpointUrl,
 import { projectGatewayDesiredRootForGateway } from "@octogee/shared/types/gateway-releases";
 import { FORBIDDEN, type GatewayBinding, boundGateway } from "./auth.js";
 import type { ResolvedFleetBrokerRouteDeps } from "./deps.js";
+import { heldCandidateCanBoot } from "./builder-identity.js";
 import { finiteNonNegative, objectBody, runBrokered } from "./shared.js";
 
 export function validatedHomeRestore(home: Partial<GatewayVmHomeState> | undefined, res: Response): GatewayVmHomeCheckpoint | undefined | null {
@@ -28,11 +30,51 @@ function vmHomeBindingValid(glm: FleetRegistryRecord | undefined, bound: Gateway
     && vmHomeGatewayEligible(gateway, slug, bound.finalHomeCheckpoint === true);
 }
 
-async function requireVmHomeScope(
-  store: PlatformStateRepositories,
-  req: Request,
-  res: Response,
-): Promise<{ bound: GatewayBinding; slug: string; instanceId: string; ownerUid: string; restoreCheckpoint?: GatewayVmHomeCheckpoint } | null> {
+type VmHomeScope = { bound: GatewayBinding; slug: string; instanceId: string; ownerUid: string;
+  restoreCheckpoint?: GatewayVmHomeCheckpoint; preparing?: true; promotedInstanceId?: string };
+
+function scopedCandidateHome(glm: FleetRegistryRecord | undefined, gateway: GatewayRoot,
+  bound: GatewayBinding, restoreCheckpoint: GatewayVmHomeCheckpoint | undefined, res: Response): Partial<VmHomeScope> | null {
+  const candidate = readDurableRebuildCandidateHome(glm);
+  if (!candidate) return {};
+  if (candidate.uid !== gateway.ownerUid || candidate.sourceGatewayId === bound.gatewayId) {
+    res.status(403).json(FORBIDDEN);
+    return null;
+  }
+  if (candidate.phase === "promoted") return { promotedInstanceId: candidate.instanceId! };
+  if (!heldCandidateCanBoot(bound, glm ?? null, candidate, {
+    ownerUid: candidate.uid, status: gateway.desiredStatus, restartFence: gateway.runtimeRestartFence, release: gateway.desiredRelease,
+  })) {
+    res.status(403).json(FORBIDDEN);
+    return null;
+  }
+  if (restoreCheckpoint) {
+    res.status(409).json({ error: "unexpected_rebuild_home_restore_checkpoint" });
+    return null;
+  }
+  return { preparing: true };
+}
+
+async function readVmHomeScope(store: PlatformStateRepositories, slug: string, bound: GatewayBinding & { podUid: string },
+  res: Response): Promise<VmHomeScope | null> {
+  const [glm, root] = await Promise.all([
+    readVmRuntimeObservation(store, bound.gatewayId),
+    store.gateways.roots.get(bound.gatewayId),
+  ]);
+  const gateway = projectGatewayDesiredRootForGateway(root, bound.gatewayId);
+  if (!root || !gateway || !vmHomeBindingValid(glm, bound, gateway, slug)) {
+    res.status(403).json(FORBIDDEN);
+    return null;
+  }
+  const restoreCheckpoint = validatedHomeRestore(glm?.vmHome, res);
+  if (restoreCheckpoint === null) return null;
+  const candidate = scopedCandidateHome(glm, root, bound, restoreCheckpoint, res);
+  if (candidate === null) return null;
+  return { bound, slug, instanceId: bound.podUid, ownerUid: gateway.ownerUid as string,
+    ...(restoreCheckpoint ? { restoreCheckpoint } : {}), ...candidate };
+}
+
+async function requireVmHomeScope(store: PlatformStateRepositories, req: Request, res: Response): Promise<VmHomeScope | null> {
   const bound = boundGateway(req, res);
   if (!bound) return null;
   const slug = typeof req.body?.slug === "string" ? req.body.slug : "";
@@ -44,18 +86,14 @@ async function requireVmHomeScope(
     res.status(403).json(FORBIDDEN);
     return null;
   }
-  const [glm, root] = await Promise.all([
-    readVmRuntimeObservation(store, bound.gatewayId),
-    store.gateways.roots.get(bound.gatewayId),
-  ]);
-  const gateway = projectGatewayDesiredRootForGateway(root, bound.gatewayId);
-  if (!vmHomeBindingValid(glm, bound, gateway, slug)) {
-    res.status(403).json(FORBIDDEN);
-    return null;
-  }
-  const restoreCheckpoint = validatedHomeRestore(glm?.vmHome, res);
-  if (restoreCheckpoint === null) return null;
-  return { bound, slug, instanceId: bound.podUid, ownerUid: gateway!.ownerUid as string, ...(restoreCheckpoint ? { restoreCheckpoint } : {}) };
+  return readVmHomeScope(store, slug, { ...bound, podUid: bound.podUid }, res);
+}
+
+async function requireVmHomeWriter(store: PlatformStateRepositories, req: Request, res: Response): Promise<VmHomeScope | null> {
+  const scope = await requireVmHomeScope(store, req, res);
+  if (!scope?.preparing) return scope;
+  res.status(403).json(FORBIDDEN);
+  return null;
 }
 
 function vmHomeGatewayEligible(
@@ -83,7 +121,7 @@ export function installVmHomeRoutes(router: Router, deps: ResolvedFleetBrokerRou
   const { store, createVmHomeSignedUrl, vmHomeStore, now } = deps;
 
   router.post("/computer-home/checkpoint-url", async (req, res) => {
-    const scope = await requireVmHomeScope(store, req, res);
+    const scope = await requireVmHomeWriter(store, req, res);
     if (!scope) return;
     const size = finiteNonNegative(objectBody(req).size);
     if (size === null || size === 0 || size > VM_HOME_CHECKPOINT_MAX_BYTES) {
@@ -104,7 +142,7 @@ export function installVmHomeRoutes(router: Router, deps: ResolvedFleetBrokerRou
   });
 
   router.post("/computer-home/commit", async (req, res) => {
-    const scope = await requireVmHomeScope(store, req, res);
+    const scope = await requireVmHomeWriter(store, req, res);
     if (!scope) return;
     const body = objectBody(req);
     const name = validVmHomeCheckpointName(body.name);
@@ -141,10 +179,19 @@ export function installVmHomeRoutes(router: Router, deps: ResolvedFleetBrokerRou
   router.post("/computer-home/download-url", async (req, res) => {
     const scope = await requireVmHomeScope(store, req, res);
     if (!scope) return;
+    if (scope.preparing) {
+      res.status(404).json({ error: "no_checkpoint" });
+      return;
+    }
     await runBrokered(res, async () => {
       const current = await vmHomeStore.readCurrent(vmHomeCurrentPath(scope.slug));
       if (!current) {
         res.status(scope.restoreCheckpoint ? 409 : 404).json({ error: scope.restoreCheckpoint ? "home_restore_checkpoint_unavailable" : "no_checkpoint" });
+        return;
+      }
+      if (!scope.restoreCheckpoint && scope.promotedInstanceId &&
+          (scope.promotedInstanceId !== scope.instanceId || current.instanceId !== scope.instanceId)) {
+        res.status(404).json({ error: "no_checkpoint" });
         return;
       }
       if (scope.restoreCheckpoint && !sameHomeCheckpoint(scope.restoreCheckpoint, current)) {
@@ -172,7 +219,7 @@ export function installVmHomeRoutes(router: Router, deps: ResolvedFleetBrokerRou
   });
 
   router.post("/computer-home/prune", async (req, res) => {
-    const scope = await requireVmHomeScope(store, req, res);
+    const scope = await requireVmHomeWriter(store, req, res);
     if (!scope) return;
     await runBrokered(res, async () => {
       const current = await vmHomeStore.readCurrent(vmHomeCurrentPath(scope.slug));

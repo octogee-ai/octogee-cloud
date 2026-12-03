@@ -9,7 +9,7 @@ import { gatewayVmPodName } from "@octogee/shared/types/glm";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { RecordingDocuments } from "../test-helpers/recording-documents.js";
 import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
-import { freshRebuildBlobReader, handleFreshRuntimeStoreRequest } from "./fleet-broker/fresh-runtime-stores.js";
+import { readFreshRebuildRestoreSubject, handleFreshRuntimeStoreRequest } from "./fleet-broker/fresh-runtime-stores.js";
 
 const GATEWAY = "isolated-a";
 const UID = "uid-alice";
@@ -394,9 +394,9 @@ describe("fresh runtime store restore", () => {
     const now = vi.spyOn(Date, "now").mockReturnValue(NOW);
     try {
       const exact = { kind: "gateway" as const, gatewayId: GATEWAY, podUid: POD_UID, podName: POD_NAME };
-      await expect(freshRebuildBlobReader(f.store, exact, "alice")).resolves.toBe(UID);
-      await expect(freshRebuildBlobReader(f.store, exact, "someone-else")).resolves.toBeNull();
-      await expect(freshRebuildBlobReader(f.store, { ...exact, podUid: OTHER_POD }, "alice")).resolves.toBeNull();
+      await expect(readFreshRebuildRestoreSubject(f.store, exact, "alice")).resolves.toBe(UID);
+      await expect(readFreshRebuildRestoreSubject(f.store, exact, "someone-else")).resolves.toBeNull();
+      await expect(readFreshRebuildRestoreSubject(f.store, { ...exact, podUid: OTHER_POD }, "alice")).resolves.toBeNull();
     } finally {
       now.mockRestore();
     }
