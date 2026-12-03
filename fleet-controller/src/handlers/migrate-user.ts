@@ -1,3 +1,4 @@
+import { readInitialSharedConfigSource } from "../lib/initial-shared-config.js";
 import { isDeepStrictEqual } from "node:util";
 import { armAutomaticSharedRebuild, beginAutomaticSharedExclusion, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion,
   reserveAutomaticSharedRebuild, saveAutomaticSharedRebuild, setAutomaticSharedSourceRollback, DurableRebuildApprovalChangedError, SharedRetirementJournalMissingError, SharedRebuildRetryRefused, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
@@ -134,6 +135,7 @@ type AutomaticSharedSelection = {
 type AutomaticSharedRuntime = {
   store: PlatformStateStore;
   withRuntimeLock<T>(work: () => Promise<T>): Promise<T>;
+  initializeSharedSystemConfig?: (uid: string, input: { slug: string; startedAt: number; gitCreatedAt: number }) => Promise<string>;
   assertSourceCapability(input: { gatewayUrl: string; gatewayId: string; migrationId: string; uid: string; slug: string;
     sourcePodUid: string; sourceOpenClawSourceSha: string }): Promise<void>;
   assertTargetEligibility(input: { gatewayUrl: string; gatewayId: string; migrationId: string; uid: string; slug: string;
@@ -3105,13 +3107,35 @@ async function saveAutomaticSharedSource(deps: MigrateUserDeps, owner: Automatic
   const schedule = await reportNativeReturnStep(deps, ctx, "save-schedules", async () =>
     (await sourceRpc()).scheduler({ ...rpc, phase: "export", retainNonportable: true }));
   const flushStartedAt = deps.now();
-  const flushed = await reportNativeReturnStep(deps, ctx, "save-source", async () =>
-    (await sourceRpc()).flushGateway({ ...rpc, reason: "shared-durable-rebuild" }));
+  const flushed = await reportNativeReturnStep(deps, ctx, "save-source", async () => {
+    const client = await sourceRpc();
+    const initializedCommit = await initializeSharedSourceConfig(owner, input, ctx);
+    const result = await client.flushGateway({ ...rpc, reason: "shared-durable-rebuild" });
+    if (initializedCommit !== undefined && result.systemConfigCommit !== initializedCommit) {
+      throw new Error("automatic Shared rebuild source did not confirm its initial canonical config");
+    }
+    return result;
+  });
   if (!flushed.ok || flushed.migrationId !== migrationId || flushed.slug !== slug || !flushed.systemConfigCommit) {
     throw new Error("automatic Shared rebuild source did not acknowledge an accepted configuration");
   }
   await saveAutomaticSharedRebuild(owner.store, claim,
     { flushStartedAt, systemConfigCommit: flushed.systemConfigCommit, scheduleSnapshot: schedule.snapshot }, deps.now());
+}
+
+async function initializeSharedSourceConfig(owner: AutomaticSharedRuntime, input: AutomaticSharedRun, ctx: OperationContext) {
+  if (!owner.initializeSharedSystemConfig) return undefined;
+  const { uid, slug, fromGatewayId: gatewayId, source, claim } = input;
+  const scope = { uid, slug, gatewayId, sourcePodUid: source.uid, ...claim };
+  const original = await readInitialSharedConfigSource(owner.store, scope);
+  if (!original) return undefined;
+  await ctx.assertActiveClaim!(true);
+  const commit = await owner.initializeSharedSystemConfig(uid, { slug, ...original });
+  await ctx.assertActiveClaim!(true);
+  if (!isDeepStrictEqual(await readInitialSharedConfigSource(owner.store, scope), original)) {
+    throw new Error("automatic Shared rebuild source authority changed during config initialization");
+  }
+  return commit;
 }
 
 async function runAutomaticSharedRebuild(

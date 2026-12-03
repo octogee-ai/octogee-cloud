@@ -285,6 +285,7 @@ import {
   type ProvisioningProjectionFactory,
   type ProvisioningServiceRuntime,
 } from "./provisioning-service-runtime.js";
+import type { ProvisioningServiceClient } from "@octogee/core/provisioning-service-client";
 import type { GatewayGitKeyRelease } from "@octogee/core/gateway-root-deletion";
 import { gatewayScopedJobId, signFleetRequest } from "@octogee/core/fleet-signature";
 import {
@@ -2613,12 +2614,14 @@ function agentStoreDsns(): { adminDsn: string; clientDsn: string } {
   };
 }
 
+type ControllerProvisioningGit = GatewayGitKeyRelease & Partial<Pick<ProvisioningServiceClient, "initializeSharedSystemConfig">>;
+
 interface ControllerRuntimeSeams {
   readSizingKey: SizingKeyReader;
   accounts: UserAccountReader;
   documents: UserDocuments;
   provisioning: ErasureProvisioning | null;
-  gatewayGitKeys: GatewayGitKeyRelease | null;
+  gatewayGitKeys: ControllerProvisioningGit | null;
 }
 
 function provisioningSeams(runtime: ProvisioningServiceRuntime | null): Pick<ControllerRuntimeSeams, "provisioning" | "gatewayGitKeys"> {
@@ -3249,7 +3252,7 @@ async function buildHandlers(
     userLifecycle: ProductUserLifecycle | null;
     accounts: UserAccountReader;
     provisioning: ErasureProvisioning | null;
-    gatewayGitKeys: GatewayGitKeyRelease | null;
+    gatewayGitKeys: ControllerProvisioningGit | null;
   },
 ): Promise<OperationHandlers> {
   const { privateKey, modelKeySourceIssuer, store, deleteHostingSites, userLifecycle, accounts, provisioning, gatewayGitKeys } = fleetOps;
@@ -3334,6 +3337,8 @@ async function buildHandlers(
   const migrateUser = createMigrateUserHandler({
     automaticSharedRuntime: {
       store, withRuntimeLock: runGatewayRuntimeExclusive,
+      ...(gatewayGitKeys?.initializeSharedSystemConfig ? { initializeSharedSystemConfig: (uid, input) =>
+        gatewayGitKeys.initializeSharedSystemConfig!(uid, input) } : {}),
       assertSourceCapability: input => assertSharedDurableSourceCapability({ ...input, privateKey }),
       assertTargetEligibility: input => assertSharedFreshRuntimeEligibility({ ...input, privateKey }),
       podUrl: (gatewayId, pod) => automaticSharedPod(gatewayId, pod).then(current => fleetPodUrl(current.podIP)),
@@ -4024,7 +4029,7 @@ export interface UserRemovalOptions {
   userLifecycle: ProductUserLifecycle | null;
   accounts: UserAccountReader;
   provisioning: ErasureProvisioning | null;
-  gatewayGitKeys: GatewayGitKeyRelease | null;
+  gatewayGitKeys: ControllerProvisioningGit | null;
 }
 
 function userDataScope(cleanup: UserCleanupContext, currentOperationId: string, suspensionOperationId?: string): UserDataScope {

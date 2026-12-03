@@ -1,4 +1,5 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { FakeGitHost } from "../hosts/fake-hosts.js";
 import { CALLERS, createHarness, dsn, ROLE_TABLE, spec, TOKENS, untilSettled, type Harness } from "../__tests__/harness.js";
 
 const KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA gateway-a";
@@ -33,6 +34,26 @@ describe.skipIf(!dsn)("the provisioning HTTP API", { timeout: 30_000 }, () => {
       expect((await harness.request("PUT", "/v1/users/u1/git-keys/gw-1%2Fpod-s", { token: TOKENS.platformApi, body: { spec: { publicKey: KEY } } })).status).toBe(201);
       expect((await harness.request("GET", "/v1/users/u1/credentials/user-chat-token")).body.code).toBe("not-issued");
       expect((await harness.request("GET", "/v1/users/u1/credentials/user-chat-token", { token: TOKENS.platformApi })).body.code).toBe("not-issued");
+    });
+
+    it("lets only the provisioning writer initialize the exact current owner's private repository", async () => {
+      const commit = "c".repeat(40);
+      const initial = vi.fn(async () => commit);
+      const git = Object.assign(new FakeGitHost(), { initializeSharedSystemConfig: initial });
+      const h = await createHarness({ git });
+      const path = "/v1/users/u1/provisioning/initial-shared-system-config";
+      const body = { slug: "lin", startedAt: 1_000, gitCreatedAt: 2_000 };
+      try {
+        expect((await h.request("PUT", "/v1/users/u1/provisioning", { body: { sourceRevision: "1", spec: spec("lin") } })).status).toBe(201);
+        await untilSettled(h);
+        expect((await h.request("POST", path, { body, token: TOKENS.platformApi })).status).toBe(403);
+        expect((await h.request("POST", path, { body: { ...body, slug: "someone-else" } })).status).toBe(404);
+        expect(initial).not.toHaveBeenCalled();
+        expect(await h.request("POST", path, { body })).toMatchObject({ status: 200, body: { commit } });
+        expect(initial).toHaveBeenCalledExactlyOnceWith({ owner: "lin", startedAt: 1_000, gitCreatedAt: 2_000 }, expect.any(AbortSignal));
+      } finally {
+        await h.dispose();
+      }
     });
 
     it("refuses credentials to a caller holding only key-writer or only reader", async () => {

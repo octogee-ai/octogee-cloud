@@ -137,6 +137,7 @@ export function orderedChanges(page: UserProvisioningWatchResponse): Provisionin
 export interface ProvisioningServiceClient {
   putProvisioning(uid: string, spec: UserProvisioningSpec, options: PutProvisioningOptions): Promise<PutProvisioningResult>;
   getProvisioning(uid: string, options?: GetProvisioningOptions): Promise<UserProvisioning | null>;
+  initializeSharedSystemConfig(uid: string, input: { slug: string; startedAt: number; gitCreatedAt: number }): Promise<string>;
   deleteProvisioning(uid: string, sourceRevision: string): Promise<DeleteProvisioningOutcome>;
   listProvisionings(query?: UserProvisioningListQuery, options?: RequestSignalOptions): Promise<UserProvisioningList>;
   listAllProvisionings(query?: Omit<UserProvisioningListQuery, "pageToken">): Promise<UserProvisioningWatchResponse>;
@@ -425,6 +426,15 @@ export function createProvisioningServiceClient(options: ProvisioningServiceClie
   const userPath = (uid: string) => `users/${userSegment(uid)}/provisioning`;
 
   const client: ProvisioningServiceClient = {
+    async initializeSharedSystemConfig(uid, input) {
+      const response = await request({ method: "POST", path: `${userPath(uid)}/initial-shared-system-config`, body: input });
+      const { commit } = json<{ commit?: unknown }>(response);
+      if (typeof commit !== "string" || !/^[a-f0-9]{40}$/u.test(commit)) {
+        throw new ProvisioningServiceError(502, UNEXPECTED_RESPONSE, "Initial Shared system config returned an invalid commit");
+      }
+      return commit;
+    },
+
     async putProvisioning(uid, spec, putOptions) {
       const response = await request({
         method: "PUT",
