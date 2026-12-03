@@ -3004,11 +3004,17 @@ async function restorePlannedDestination(
   await ctx.assertActiveClaim!(true);
   await rebuild.verifyFreshStoreReceipt(input);
   await assertPlannedTargetBuild(deps, input, "restoring");
+  const scheduled = await deps.readScheduleTransfer(uid, migrationId);
+  if (scheduled?.restoredTo !== gatewayId || scheduled.restoredAt === undefined) {
+    await reportNativeReturnStep(deps, ctx, "ensure-fresh-target-process", () =>
+      client.resumeFreshTarget({ ...scheduleRequest, assignmentEpoch: recovery.targetEpoch, phase: "ensure-process" }));
+    await reportNativeReturnStep(deps, ctx, ACTIVATE_SCHEDULER_STEP, () => client.scheduler({ ...scheduleRequest, phase: "activate" }));
+    await reportNativeReturnStep(deps, ctx, "restore-durable-schedule-declarations", () =>
+      recoverDisklessScheduleDeclarations(deps, { uid, slug, toGatewayId: gatewayId, migrationId }, client, plan));
+  }
+  await ctx.assertActiveClaim!(true);
   await reportNativeReturnStep(deps, ctx, "release-target-ingress", () =>
-    client.resume({ ...scheduleRequest, role: "target", requireExactAcknowledgement: true }));
-  await reportNativeReturnStep(deps, ctx, ACTIVATE_SCHEDULER_STEP, () => client.scheduler({ ...scheduleRequest, phase: "activate" }));
-  await reportNativeReturnStep(deps, ctx, "restore-durable-schedule-declarations", () =>
-    recoverDisklessScheduleDeclarations(deps, { uid, slug, toGatewayId: gatewayId, migrationId }, client, plan));
+    client.resumeFreshTarget({ ...scheduleRequest, assignmentEpoch: recovery.targetEpoch, phase: "activate" }));
   return { targetRelease: input.targetRelease, heldSchedules: heldScheduleIds.length,
     configOmissions: input.approvedConfigOmissions };
 }

@@ -881,6 +881,19 @@ describe("MigrationClient.resume", () => {
 
 });
 
+it.each([404, 200])("never falls back to legacy resume from a fresh ensure request (HTTP %s)", async status => {
+  const { calls, fakeFetch } = captureFetch(() => Response.json({ resumed: true, migrationId: "m1", slug: "alice", phase: "activate", assignmentEpoch: 7 }, { status }));
+  const client = createMigrationClient({
+    transferState: transferNotUnderTest, privateKey: PRIVATE_KEY, resolveGatewayUrl: () => "https://target.example.com", fetch: fakeFetch,
+  });
+  const input = { migrationId: "m1", gatewayId: "target", slug: "alice", phase: "ensure-process", assignmentEpoch: 7 } as const;
+  await expect(client.resumeFreshTarget(input)).rejects.toThrow(status === 404 ? "target: 404" : "acknowledgement did not match");
+  expect(calls).toHaveLength(1);
+  expect(calls[0].url).toBe("https://target.example.com/resume-fresh-target/target");
+  expect(calls[0].headers[SIGNATURE_HEADER.toLowerCase()]).toBe(signFleetRequest(PRIVATE_KEY,
+    gatewayScopedJobId("resume-fresh-target/m1", "target"), calls[0].body!));
+});
+
 describe("MigrationClient.schedules", () => {
   const record = { sourceJobId: "job-1", agentId: "octogee-alice-coach", job: { name: "standup", schedule: { kind: "cron", expr: "0 9 * * *" } } };
 

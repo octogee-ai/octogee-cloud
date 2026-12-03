@@ -9,6 +9,7 @@ import {
   buildFleetStateResponse,
   openclawProcessReport,
   permitFreshBuilderRestore,
+  createFreshBuilderResume,
   markRestoredBuilderProjection,
   cloneRetryDelayMs,
   cloneRetryReady,
@@ -3237,6 +3238,51 @@ describe("OpenClaw process report", () => {
 });
 
 describe("fresh Builder restore process", () => {
+  it("keeps a fresh Builder private on activation failure and publishes only after a successful retry", async () => {
+    const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1", assignmentEpoch: 4 };
+    let state: SurgeOpenClawProcessGateState = {
+      ...request, version: 1, podUid: request.targetPodUid, role: "target", mode: "permitted", phase: "running",
+    };
+    let released = false;
+    const gate = {
+      status: async () => state,
+      claimTargetCompletion: vi.fn(),
+      permitNormal: vi.fn(),
+      permit: vi.fn(async () => {
+        state = { ...state, mode: "permitted", phase: "running" };
+        return state;
+      }),
+      releaseTarget: vi.fn(async () => {
+        released = true;
+        state = { version: 1, podUid: request.targetPodUid, role: "normal", mode: "permitted", phase: "running", terminalTarget: request };
+        return state;
+      }),
+    };
+    const assertHeldConfig = vi.fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValue(new Error("effects were already applied before the response failed"));
+    const resume = createFreshBuilderResume({
+      gate, hasProjection: () => true, ownPodUid: () => request.targetPodUid,
+      readiness: { released: async () => released, release: vi.fn() },
+      readServingAssignment: vi.fn(async (_slug, epoch) => epoch === 4), assertHeldConfig, waitForNative: vi.fn(),
+    });
+    await expect(resume({ ...request, assignmentEpoch: 5, phase: "ensure-process" })).rejects.toThrow("serving assignment");
+    await resume({ ...request, phase: "ensure-process" });
+    expect(released).toBe(false);
+    expect(gate.releaseTarget).not.toHaveBeenCalled();
+
+    state = { ...state, mode: "held", phase: "held" };
+    await expect(resume({ ...request, phase: "ensure-process" })).rejects.toThrow("effects were already applied");
+    await resume({ ...request, phase: "continue-activation" });
+    expect(gate.permit).toHaveBeenCalledOnce();
+    expect(released).toBe(false);
+    await resume({ ...request, phase: "publish" });
+    expect(released).toBe(true);
+    await resume({ ...request, phase: "publish" });
+    expect(gate.releaseTarget).toHaveBeenCalledExactlyOnceWith({ migrationId: request.migrationId, slug: request.slug, targetPodUid: request.targetPodUid });
+    await expect(resume({ ...request, migrationId: "stale", phase: "ensure-process" })).rejects.toThrow("exact restored target");
+  });
+
   it.each(["held", "completing"] as const)("claims exact target completion and permits Native from %s", async (phase) => {
     const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" };
     const events: string[] = [];

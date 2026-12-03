@@ -217,6 +217,19 @@ async function prepareRestoreStores(deps, request) {
         await deps.prepareAgentStores?.(gatewayId, slug);
     }
 }
+function createFreshTargetResumer(postSignedJson, timeoutMs) {
+    return async ({ migrationId, gatewayId, transportId, slug, phase, assignmentEpoch }) => {
+        const response = await postSignedJson({
+            transportId: transportId ?? gatewayId, path: `/resume-fresh-target/${gatewayId}`,
+            gatewayId, migrationId, body: { migrationId, slug, phase, assignmentEpoch }, timeoutMs,
+            jobId: gatewayScopedJobId(`resume-fresh-target/${migrationId}`, gatewayId),
+        });
+        if (response.resumed !== true || response.migrationId !== migrationId || response.slug !== slug ||
+            response.phase !== phase || response.assignmentEpoch !== assignmentEpoch) {
+            throw new Error("Fresh Builder resume acknowledgement did not match");
+        }
+    };
+}
 export function createMigrationClient(deps) {
     const log = deps.log ?? (() => undefined);
     const quiesceMs = deps.timeouts?.quiesceMs ?? MIGRATION_QUIESCE_TIMEOUT_MS;
@@ -314,6 +327,7 @@ export function createMigrationClient(deps) {
             if (requireExactAcknowledgement && (response.migrationId !== migrationId || response.slug !== slug))
                 throw new Error("source ingress resume acknowledgement did not match");
         },
+        resumeFreshTarget: createFreshTargetResumer(postSignedJson, quiesceMs),
         async listExportPaths({ migrationId, gatewayId, transportId, slug, mode }) {
             const path = `/export-paths/${gatewayId}`;
             const response = await postSigned({
