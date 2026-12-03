@@ -1,10 +1,11 @@
+import { isDeepStrictEqual } from "node:util";
 import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import { readFreshRebuildRestoreSubject } from "./fresh-runtime-stores.js";
 import type { RuntimeModelPolicy, RuntimeModelPoliciesReader } from "../../lib/product-model-access.js";
 import { collectChannelBindings, CorruptStoredFieldError, defaultAgentMattermostSecret, loadSnapshot, snapshotDefaultAgentFields, storedTimeZone } from "@octogee/core/broker-user-snapshot";
 import { mirroredState } from "@octogee/core/provisioning-mirror";
 import { holdsServiceGitKeys, routeBudget, type LegacyProvisioning } from "../../lib/legacy-provisioning.js";
-import { heldNativeReturnBlocksOwnerDestination } from "@octogee/core/fleet-state";
+import { heldNativeReturnBlocksOwnerDestination, readUserRestoreAuthoritySnapshot } from "@octogee/core/fleet-state";
 import { MalformedRecordError, type PlatformUserRecord, type GatewayRoot, type MattermostTokenSecret, type PlatformStateRepositories, type PlatformStateStore, type Stored } from "@octogee/core/platform-state";
 import { streamAssignmentChanges } from "../fleet-assignment-watch.js";
 import { Router, type Request, type Response } from "express";
@@ -13,7 +14,7 @@ import { parseAgentLook, type AgentLook } from "@octogee/shared/types/agent-look
 import { DEFAULT_AGENT_LOOK } from "@octogee/shared/types/agent-characters";
 import { isValidProjectId, isValidUsername, projectAgentId } from "@octogee/shared/types/identity";
 import { projectAgentConfigured } from "@octogee/shared/types/project";
-import type { FleetBrokerAssignmentRosterEntry, FleetBrokerConfiguredUserBootstrap, FleetBrokerConfiguredUserDesk, FleetBrokerConfiguredUserProjectCredential, FleetBrokerProjectAgent, FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
+import type { FleetBrokerAssignmentRosterEntry, FleetBrokerConfiguredUserBootstrap, FleetBrokerConfiguredUserDesk, FleetBrokerConfiguredUserProjectCredential, FleetBrokerProjectAgent, FleetBrokerUserRestoreAuthority, FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import { collectStoredProjectAgentStates } from "@octogee/core/user-snapshot-mapping";
 import { configuredUserCredentialBootstrapAllowed, projectGatewayMutableConfigForGateway } from "@octogee/core/gateway-live-release";
 import { revisionIdFromGatewayPodName } from "../../lib/gateway-pod-revision.js";
@@ -94,6 +95,18 @@ async function findUidBySlug(
   return userRecord?.slug === slug ? uid : null;
 }
 
+async function readFreshSnapshotRestoreAuthority(store: PlatformStateStore, bound: GatewayBinding, uid: string, slug: string) {
+  const authority = await readUserRestoreAuthoritySnapshot({ store }, { uid, slug, gatewayId: bound.gatewayId });
+  if (authority?.freshRuntimeStores !== true) return undefined;
+  return await readFreshRebuildRestoreSubject(store, bound, slug, authority) === uid ? authority : undefined;
+}
+
+function isReservedSharedSnapshot(gateway: GatewayRoot | null, user: Stored<PlatformUserRecord>, gatewayId: string): boolean {
+  const fence = user.fences.restoreFence;
+  return gateway?.gatewayClass === "shared" && user.gateway?.gatewayId !== gatewayId &&
+    fence?.gatewayId === gatewayId && fence.freshRuntimeStores === true;
+}
+
 async function userSnapshotAdmission(
   store: PlatformStateStore,
   bound: GatewayBinding,
@@ -101,7 +114,7 @@ async function userSnapshotAdmission(
 ): Promise<{
   userRecord: Stored<PlatformUserRecord>;
   gatewayData: GatewayRoot | undefined;
-  freshCandidate?: true;
+  freshRestoreAuthority?: FleetBrokerUserRestoreAuthority;
 } | null> {
   const { gatewayId, podName } = bound;
   const [userRecord, gateway, runtime] = await Promise.all([
@@ -111,9 +124,10 @@ async function userSnapshotAdmission(
   ]);
   const gatewayData = gateway ?? undefined;
   if (!userRecord || await heldNativeReturnBlocksOwnerDestination(store, gatewayId, userRecord)) return null;
-  if (readDurableRebuildCandidateHome(runtime)?.phase === "preparing") {
+  if (readDurableRebuildCandidateHome(runtime)?.phase === "preparing" || isReservedSharedSnapshot(gateway, userRecord, gatewayId)) {
     const slug = userRecord.slug;
-    return slug && await readFreshRebuildRestoreSubject(store, bound, slug) === uid ? { userRecord, gatewayData, freshCandidate: true } : null;
+    const freshRestoreAuthority = slug ? await readFreshSnapshotRestoreAuthority(store, bound, uid, slug) : undefined;
+    return freshRestoreAuthority ? { userRecord, gatewayData, freshRestoreAuthority } : null;
   }
   if (userRecord.gateway?.gatewayId === gatewayId) {
     return { userRecord, gatewayData };
@@ -153,15 +167,13 @@ const configPreflightReaders = {
   disklessConfigPreflight: readBrokeredDisklessConfigPreflight,
 };
 
-function bindSnapshotToRestoreDestination(snapshot: FleetBrokerUserSnapshot, gatewayId: string, freshCandidate: boolean | undefined,
-  res: Response): FleetBrokerUserSnapshot | null {
-  if (!freshCandidate) return snapshot;
-  const authority = snapshot.restoreAuthority;
-  if (authority?.gatewayId !== gatewayId || authority.freshRuntimeStores !== true) {
-    res.status(403).json(FORBIDDEN);
-    return null;
-  }
-  return { ...snapshot, gatewayId };
+async function bindSnapshotToRestoreDestination(
+  store: PlatformStateStore, bound: GatewayBinding, snapshot: FleetBrokerUserSnapshot, expected?: FleetBrokerUserRestoreAuthority,
+): Promise<FleetBrokerUserSnapshot | null> {
+  if (!expected) return snapshot;
+  if (!snapshot.runtimeMutationFenced || !isDeepStrictEqual(snapshot.restoreAuthority, expected) ||
+      !isDeepStrictEqual(await readFreshSnapshotRestoreAuthority(store, bound, snapshot.uid, snapshot.slug), expected)) return null;
+  return { ...snapshot, gatewayId: bound.gatewayId };
 }
 
 function installUserSnapshotRoute(router: Router, deps: ResolvedFleetBrokerRouteDeps): void {
@@ -181,7 +193,7 @@ function installUserSnapshotRoute(router: Router, deps: ResolvedFleetBrokerRoute
       res.status(403).json(FORBIDDEN);
       return;
     }
-    const { userRecord, gatewayData } = admission;
+    const { userRecord, gatewayData, freshRestoreAuthority } = admission;
     if (!userRecord.slug) {
       res.status(404).json({ error: "not_found" });
       return;
@@ -205,9 +217,13 @@ function installUserSnapshotRoute(router: Router, deps: ResolvedFleetBrokerRoute
       res.status(404).json({ error: "not_found" });
       return;
     }
-    const scopedSnapshot = bindSnapshotToRestoreDestination(snapshot, bound.gatewayId, admission.freshCandidate, res);
-    if (!scopedSnapshot) return;
-    res.json({ user: { ...scopedSnapshot, ...policies?.get(uid), ...(await snapshotProvisioning(uid, bound, gatewayData, deps)) } });
+    const provisioning = await snapshotProvisioning(uid, bound, gatewayData, deps);
+    const scopedSnapshot = await bindSnapshotToRestoreDestination(store, bound, snapshot, freshRestoreAuthority);
+    if (!scopedSnapshot) {
+      res.status(403).json(FORBIDDEN);
+      return;
+    }
+    res.json({ user: { ...scopedSnapshot, ...policies?.get(uid), ...provisioning } });
   });
 }
 

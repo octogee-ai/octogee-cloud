@@ -10,7 +10,7 @@ import { guestReleaseInstalled } from "@octogee/core/isolated-gateway-lifecycle"
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { collectStoredProjectAgentStates } from "@octogee/core/user-snapshot-mapping";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
-import type { FleetBrokerAgentAnchor, FleetBrokerAuxiliaryAnchor, FleetBrokerGatewayStateAnchor } from "@octogee/shared/types/fleet-broker";
+import type { FleetBrokerAgentAnchor, FleetBrokerAuxiliaryAnchor, FleetBrokerGatewayStateAnchor, FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
 import { gatewayVmPodName, isGatewayVmImageObservation } from "@octogee/shared/types/glm";
 import { isValidUsername, projectAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { boundGateway, FORBIDDEN, type GatewayBinding } from "./auth.js";
@@ -269,16 +269,26 @@ function freshSharedExclusionMatches(intent: Data, exclusion: Data, roster: read
 }
 
 export async function readFreshRebuildRestoreSubject(
-  store: PlatformStateStore, bound: GatewayBinding, slug: string,
+  store: PlatformStateStore, bound: GatewayBinding, slug: string, expected?: FleetBrokerUserRestoreAuthority,
 ): Promise<string | null> {
   return store.transaction({ label: "fleet-broker.fresh-rebuild-blob-read", readOnly: true }, async tx => {
     const runtime = await tx.fleetRegistry.get(bound.gatewayId);
-    return runtime ? freshRebuildRestoreSubject(tx, bound, slug, runtime) : null;
+    return runtime ? freshRebuildRestoreSubject(tx, bound, slug, runtime, expected) : null;
   });
 }
 
+function matchesSnapshotRestoreAuthority(restore: RestorePlacement, expected: FleetBrokerUserRestoreAuthority): boolean {
+  const { operation, scope } = restore;
+  const intent = record(operation.restoreAttempt);
+  return expected.uid === scope.uid && expected.slug === scope.slug && expected.migrationId === scope.migrationId &&
+    expected.attemptId === scope.attemptId && expected.assignmentEpoch === scope.assignmentEpoch &&
+    expected.operationId === operation.id && expected.claimStartedAt === operation.startedAt &&
+    expected.dispatchedAt === intent.dispatchedAt && expected.expectedSystemConfigCommit === intent.expectedSystemConfigCommit &&
+    (intent.dispatchClaimStartedAt === undefined || expected.dispatchClaimStartedAt === intent.dispatchClaimStartedAt);
+}
+
 async function freshRebuildRestoreSubject(
-  tx: PlatformStateTransaction, bound: GatewayBinding, slug: string, runtime: FleetRegistryRecord,
+  tx: PlatformStateTransaction, bound: GatewayBinding, slug: string, runtime: FleetRegistryRecord, expected?: FleetBrokerUserRestoreAuthority,
 ): Promise<string | null> {
   const root = await tx.gateways.roots.get(bound.gatewayId);
   if (!root || !bound.podUid) return null;
@@ -286,7 +296,7 @@ async function freshRebuildRestoreSubject(
   const now = Date.now();
   if (!uid || ![currentTargetProfile(root, uid, slug, bound), targetWriterIsCurrent(root, runtime, bound, now)].every(Boolean)) return null;
   const restore = await readFreshBlobRestore(tx, bound, uid, slug);
-  if (!restore) return null;
+  if (!restore || (expected && !matchesSnapshotRestoreAuthority(restore, expected))) return null;
   const { operation, user, assignment, scope } = restore;
   if (![operation.input.durableRebuild === true, admittedFreshStoreMode(operation, user?.gateway?.gatewayId, assignment?.state, bound, root),
     await plannedRuntimeIsCurrent(tx, root, runtime, restore, now)].every(Boolean)) return null;
