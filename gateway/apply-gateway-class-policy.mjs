@@ -21,6 +21,7 @@ import {
   OPENCLAW_TRUSTED_PROXY_AUTH,
   isPerUserControlIdentity,
   openClawIdentityScopes,
+  openClawProxyOrigin,
 } from "../shared/dist/types/openclaw-proxy-identity.js";
 import { readUserClaim } from "../shared/dist/server/user-claim.js";
 const scriptsRequire = createRequire(new URL("../scripts/package.json", import.meta.url));
@@ -1541,6 +1542,12 @@ function applyIsolatedTalkDefaults(config) {
   };
 }
 
+function applyHeldControlOriginPolicy(gateway, env) {
+  if (env.OCTOGEE_DURABLE_REBUILD_HELD !== "true") return;
+  gateway.controlUi ??= {};
+  gateway.controlUi.allowedOrigins = [openClawProxyOrigin(env)];
+}
+
 function applyControlIdentityPolicy(config, env, claim) {
   config.plugins ??= {};
   config.plugins.entries ??= {};
@@ -1555,6 +1562,7 @@ function applyControlIdentityPolicy(config, env, claim) {
     auth.mode = OPENCLAW_TRUSTED_PROXY_AUTH.mode;
     auth.trustedProxy = structuredClone(OPENCLAW_TRUSTED_PROXY_AUTH.trustedProxy);
     auth.identityScopes = openClawIdentityScopes(claim?.ownerUid);
+    applyHeldControlOriginPolicy(config.gateway, env);
     config.gateway.trustedProxies = [...OPENCLAW_TRUSTED_PROXIES];
     config.gateway.roles = withOpenClawOperatorRoles(config.gateway.roles, claim?.builderSlug);
     // Only extend an allowlist that already exists. An absent `plugins.allow`
