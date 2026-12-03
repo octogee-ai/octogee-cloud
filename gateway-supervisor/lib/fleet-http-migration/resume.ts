@@ -162,31 +162,31 @@ export function createFreshTargetResumeHandler(deps: MigrationHandlerDeps): Requ
     }
     const phase = body.phase;
     const request = { migrationId: body.migrationId, slug: body.slug, assignmentEpoch: body.assignmentEpoch };
-    if (phase === "check-support") {
-      if (await deps.supportsFreshTargetResume?.(request) !== true) {
-        res.status(409).json({ error: "Gateway does not hold this fresh Builder" });
+    try {
+      if (phase === "check-support") {
+        if (await deps.supportsFreshTargetResume?.(request) !== true) {
+          res.status(409).json({ error: "Gateway does not hold this fresh Builder" });
+          return;
+        }
+        res.status(200).json({ ...request, phase, supported: true });
         return;
       }
-      res.status(200).json({ ...request, phase, supported: true });
-      return;
-    }
-    const work = previous.then(async () => {
-      if (!await resume({ ...request, phase: "requires-explicit" })) {
-        throw new Error("Fresh Builder activation requires a restored target");
-      }
-      const published = await resume({ ...request, phase: phase === "activate" ? "continue-activation" : phase });
-      if (phase === "activate") {
-        if (!published) {
-          await ensureMigrationGiteaKey(deps, body.slug, "target-activation");
-          await deps.adapter.resumeUser(body.slug, { migrationId: body.migrationId, role: "target" });
-          await resume({ ...request, phase: "publish" });
+      const work = previous.then(async () => {
+        if (!await resume({ ...request, phase: "requires-explicit" })) {
+          throw new Error("Fresh Builder activation requires a restored target");
         }
-        await reportResumedTargetProvisioned(deps.adapter, body.slug, log);
-        await (deps.voiceMigration ?? updateVoiceMigration)({ slug: body.slug, operationId: body.migrationId, phase: "resume" });
-      }
-    });
-    previous = work.catch(() => {});
-    try {
+        const published = await resume({ ...request, phase: phase === "activate" ? "continue-activation" : phase });
+        if (phase === "activate") {
+          if (!published) {
+            await ensureMigrationGiteaKey(deps, body.slug, "target-activation");
+            await deps.adapter.resumeUser(body.slug, { migrationId: body.migrationId, role: "target" });
+            await resume({ ...request, phase: "publish" });
+          }
+          await reportResumedTargetProvisioned(deps.adapter, body.slug, log);
+          await (deps.voiceMigration ?? updateVoiceMigration)({ slug: body.slug, operationId: body.migrationId, phase: "resume" });
+        }
+      });
+      previous = work.catch(() => {});
       await work;
       res.status(200).json({ ...request, phase, resumed: true });
     } catch (error) {

@@ -6079,6 +6079,20 @@ describe("createResumeHandler", () => {
     }
   });
 
+  it("reports a failed fresh-target capability check without touching runtime activation", async () => {
+    const deps = mkDeps({
+      supportsFreshTargetResume: async () => { throw new Error("invalid saved restore marker"); },
+      freshTargetResume: vi.fn(),
+    });
+    const body = { migrationId: SAMPLE_QUIESCE.migrationId, slug: "chris", assignmentEpoch: 0, phase: "check-support" };
+    const signature = signForPod(`resume-fresh-target/${body.migrationId}`, JSON.stringify(body));
+    const response = mkResponse();
+    await createFreshTargetResumeHandler(deps)(mkRequest(body, { signature }), response.res, vi.fn());
+    expect(response.getStatus()).toBe(500);
+    expect(deps.freshTargetResume).not.toHaveBeenCalled();
+    expect(deps.log).toHaveBeenCalledWith(expect.stringContaining("check-support failed"), { status: "failed" });
+  });
+
   it("never publishes failed activation and skips repeated effects after exact publication", async () => {
     const order: string[] = [];
     let published = false;
