@@ -586,7 +586,7 @@ export async function reserveAutomaticSharedRebuild(store, claim, exclusion, now
     const { operationId, claimStartedAt } = claim;
     return store.transaction({ label: "automatic-shared-rebuild.reserve" }, async (tx) => {
         const scope = await readAutomaticSharedClaim(tx, claim);
-        const { op, uid, slug, fromGatewayId, toGatewayId, expectedSourceEpoch, sourceRelease, targetRelease, sourcePod, targetPod } = scope;
+        const { op, uid, slug, fromGatewayId, toGatewayId, expectedSourceEpoch, targetRelease, sourcePod, targetPod } = scope;
         const targetEpoch = expectedSourceEpoch + 1;
         const migrationId = `mig-${operationId}`;
         const [user, source, target, transfer, targetMatches] = await Promise.all([
@@ -607,13 +607,12 @@ export async function reserveAutomaticSharedRebuild(store, claim, exclusion, now
             assertExistingAutomaticSharedDispatch(scope, { target, intent, user, committed, exclusion });
             return { ...restore, restorePending: !committed };
         }
-        const started = saved?.sharedSourceExclusionStarted;
-        const [roster, sourceMatches, assignments] = await Promise.all([
-            readSharedRebuildAgentIds(tx, uid, slug), automaticSharedWriterMatches(tx, fromGatewayId, { ...sourcePod, release: sourceRelease }, "source", now),
-            tx.gateways.assignments.listForUid(uid),
+        const excluded = saved?.sharedSourceExclusionConfirmed;
+        const [roster, assignments] = await Promise.all([
+            readSharedRebuildAgentIds(tx, uid, slug), tx.gateways.assignments.listForUid(uid),
         ]);
-        if (![sourceMatches, sourcePod.uid === exclusion.podUid, isDeepStrictEqual(exclusion.excludedAgentIds, roster),
-            isDeepStrictEqual(started, exclusion), !committed, !target, assignments.length === 1, ownsAutomaticSharedSource(user, scope),
+        if (![sourcePod.uid === exclusion.podUid, isDeepStrictEqual(exclusion.excludedAgentIds, roster),
+            isDeepStrictEqual(excluded, exclusion), !committed, !target, assignments.length === 1, ownsAutomaticSharedSource(user, scope),
         ].every(Boolean)) {
             throw new Error("automatic Shared rebuild source exclusion changed");
         }
@@ -737,6 +736,30 @@ export async function beginAutomaticSharedExclusion(store, claim, now = Date.now
             sourceRuntimeRecovery: { ...saved, sharedSourceExclusionStarted: exclusion }, lastProgressAt: now,
         }, { revision: op.revision, status: ["running"], startedAt: claim.claimStartedAt });
         return exclusion;
+    });
+}
+export async function recordAutomaticSharedSourceExclusion(store, claim, exclusion, now = Date.now()) {
+    await store.transaction({ label: "automatic-shared-rebuild.confirm-exclusion" }, async (tx) => {
+        const scope = await readAutomaticSharedClaim(tx, claim);
+        const { op, uid, fromGatewayId, sourcePod } = scope;
+        const recovery = op.sourceRuntimeRecovery;
+        const [user, assignment] = await Promise.all([
+            tx.users.records.get(uid), tx.gateways.assignments.get(fromGatewayId, uid),
+        ]);
+        if (!recovery || ![
+            isDeepStrictEqual(recovery.sharedSourceExclusionStarted, exclusion), sourcePod.uid === exclusion.podUid,
+            !op.restoreAttempt, op.cutoverCommittedAt === undefined, ownsAutomaticSharedSource(user, scope),
+            holdsAutomaticSharedSource(assignment, scope),
+        ].every(Boolean))
+            throw new Error("automatic Shared source exclusion acknowledgement changed");
+        if (recovery.sharedSourceExclusionConfirmed !== undefined) {
+            if (isDeepStrictEqual(recovery.sharedSourceExclusionConfirmed, exclusion))
+                return;
+            throw new Error("automatic Shared source exclusion acknowledgement scope changed");
+        }
+        await tx.journal.operations.patch(claim.operationId, {
+            sourceRuntimeRecovery: { ...recovery, sharedSourceExclusionConfirmed: exclusion }, lastProgressAt: now,
+        }, { revision: op.revision, status: ["running"], startedAt: claim.claimStartedAt });
     });
 }
 export async function armAutomaticSharedRebuild(store, claim, selection, now = Date.now()) {

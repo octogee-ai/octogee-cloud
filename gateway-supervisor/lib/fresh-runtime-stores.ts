@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import type { AgentStoreUnmountCoverage } from "@octogee/shared/types/fleet-controller";
 import type { FleetBrokerGatewayStateAnchor, FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
 import { agentIdsFromConfig } from "@octogee/core/byosub-restore";
@@ -177,4 +178,37 @@ export async function assertSharedFreshRuntimeEligibility(stateDir: string, podU
     throw error;
   });
   await assertNoLocalAgentStores(stateDir, names.filter(id => agentIdBelongsToSlug(id, slug)));
+}
+
+type SharedUnmountIdentity = { migrationId: string; slug: string; podUid: string; agentIds: string[] };
+
+function sharedUnmountReceiptPath(stateDir: string, { migrationId, slug, podUid }: SharedUnmountIdentity): string {
+  const key = createHash("sha256").update(JSON.stringify([migrationId, slug, podUid])).digest("hex");
+  return path.join(stateDir, ".shared-durable-unmounts", key);
+}
+
+export function sharedUnmountIdentity(migrationId: string, slug: string, coverage: AgentStoreUnmountCoverage): SharedUnmountIdentity {
+  return { migrationId, slug, podUid: coverage.podUid, agentIds: [...coverage.agentIds].sort() };
+}
+
+export async function readCompletedSharedUnmount(stateDir: string, identity: SharedUnmountIdentity): Promise<boolean> {
+  const marker = sharedUnmountReceiptPath(stateDir, identity);
+  await assertUserStorePath(stateDir, marker);
+  if (await absent(marker)) return false;
+  if (!isDeepStrictEqual(identity, JSON.parse(await fs.readFile(marker, "utf8")))) {
+    throw new Error("Shared durable unmount receipt has different tenant coverage");
+  }
+  await assertNoLocalAgentStores(stateDir, identity.agentIds);
+  const configPath = process.env.OPENCLAW_CONFIG_PATH?.trim() || OPENCLAW_CONFIG;
+  const config: unknown = JSON.parse(await fs.readFile(configPath, "utf8"));
+  if (agentIdsFromConfig(config).some(agentId => agentIdBelongsToSlug(agentId, identity.slug))) {
+    throw new Error("Shared durable unmount receipt no longer matches the live roster");
+  }
+  return true;
+}
+
+export async function recordCompletedSharedUnmount(stateDir: string, identity: SharedUnmountIdentity): Promise<void> {
+  const marker = sharedUnmountReceiptPath(stateDir, identity);
+  await assertUserStorePath(stateDir, marker);
+  await retainFreshRestoreMarker(marker, identity, []);
 }

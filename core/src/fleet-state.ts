@@ -781,7 +781,7 @@ function resumedRestoreIntent(current: UserRestoreAuthority, input: UserRestoreI
 }
 
 export async function readUserRestoreAuthoritySnapshot(
-  deps: Pick<FleetStateDeps, "store" | "now">,
+  deps: Pick<FleetStateDeps, "store"> & { now?: FleetStateDeps["now"] },
   scope: { uid: string; slug: string; gatewayId: string },
 ): Promise<FleetBrokerUserRestoreAuthority | undefined> {
   return deps.store.transaction<FleetBrokerUserRestoreAuthority | undefined>(

@@ -118,6 +118,10 @@ export declare function beginAutomaticSharedExclusion(store: PlatformStateStore,
     podUid: string;
     excludedAgentIds: string[];
 }>;
+export declare function recordAutomaticSharedSourceExclusion(store: PlatformStateStore, claim: AutomaticSharedClaim, exclusion: {
+    podUid: string;
+    excludedAgentIds: string[];
+}, now?: number): Promise<void>;
 export declare function armAutomaticSharedRebuild(store: PlatformStateStore, claim: AutomaticSharedClaim, selection: {
     sourceAssignmentEpoch: number;
     source: {

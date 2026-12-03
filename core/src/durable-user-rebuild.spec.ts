@@ -3,7 +3,7 @@ import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { describe, expect, it } from "vitest";
 import {
   reserveDurableRebuild, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
-  readDurableRebuildRequest, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
+  readDurableRebuildRequest, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
 } from "./durable-user-rebuild.js";
 import { continuousPlacementMigrationOperationId } from "./placement-migrations.js";
 import { acknowledgeUserRestore, readUserRestoreAuthoritySnapshot } from "./fleet-state.js";
@@ -303,7 +303,9 @@ describe("automatic Shared durable source checkpoint", () => {
     const beginExclusion = () => beginAutomaticSharedExclusion(h.store, { operationId, claimStartedAt: previous.startedAt! }, now);
     const rollback = (phase: "start" | "complete") => setAutomaticSharedSourceRollback(h.store,
       { operationId, claimStartedAt: previous.startedAt! }, phase, now + 1);
-    return { ...h, save, reserve, authorizeTarget, beginExclusion, rollback, selection: { sourceAssignmentEpoch: sourceEpoch,
+    const confirmExclusion = () => recordAutomaticSharedSourceExclusion(h.store, { operationId, claimStartedAt: previous.startedAt! },
+      { podUid: sourcePod.uid, excludedAgentIds: schedule.agentIds }, now);
+    return { ...h, save, reserve, authorizeTarget, beginExclusion, confirmExclusion, rollback, selection: { sourceAssignmentEpoch: sourceEpoch,
       source: { podUid: sourcePod.uid, podName: sourcePod.name, release: sourceRelease },
       target: { podUid: targetPod.uid, podName: targetPod.name, release: targetRelease },
     } };
@@ -350,6 +352,8 @@ describe("automatic Shared durable source checkpoint", () => {
     await expect(h.reserve()).rejects.toThrow("exclusion");
     await expect(h.beginExclusion()).resolves.toEqual({ podUid: "shared-pod-uid", excludedAgentIds: schedule.agentIds });
     await expect(h.beginExclusion()).resolves.toEqual({ podUid: "shared-pod-uid", excludedAgentIds: schedule.agentIds });
+    await expect(h.reserve()).rejects.toThrow("exclusion");
+    await h.confirmExclusion();
     await expect(h.reserve(["octogee-other-coach"])).rejects.toThrow("exclusion");
     expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
     await expect(h.reserve()).resolves.toMatchObject({ targetEpoch: sourceEpoch + 1, restorePending: true });

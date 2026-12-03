@@ -4985,6 +4985,7 @@ describe("automatic unequal-runtime Shared rebuild", () => {
   it("keeps ingress and schedules fenced when the destination pod is replaced after source exclusion", async () => {
     const { h, owner, operation, store, uid, fromGatewayId, toGatewayId, order } = await fixture();
     const exclude = owner.exclude;
+    const original = (await store.fleetRegistry.get(toGatewayId))!.kubernetes!;
     owner.exclude = async request => {
       await exclude(request);
       const current = (await store.fleetRegistry.get(toGatewayId))!.kubernetes!;
@@ -4997,6 +4998,12 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
     expect(await store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
     expect(h.client.resume).not.toHaveBeenCalled();
+    const pending = (await store.journal.operations.get(operation.id))!;
+    expect(pending.sourceRuntimeRecovery?.sharedSourceExclusionConfirmed).toBeDefined();
+    await store.fleetRegistry.patch(toGatewayId, { kubernetes: original });
+    owner.exclude = vi.fn(async () => { throw new Error("the completed exclusion must not be dispatched again"); });
+    await expect(createMigrateUserHandler(h.deps)(pending, h.ctx)).resolves.toMatchObject({ success: true });
+    expect(owner.exclude).not.toHaveBeenCalled();
   });
 
   it("restores only the original source when the target preflight fails before exclusion", async () => {

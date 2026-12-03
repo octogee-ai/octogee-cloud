@@ -2292,7 +2292,7 @@ async function removeAgentDirs(agentDirs: readonly string[]): Promise<void> {
     if (!podUid) throw new Error("Shared agent store cleanup requires a pod identity");
     const owners = new Set(agentDirs.flatMap(directory => {
       const agent = parseAgentId(path.basename(directory));
-      return agent.kind === "unknown" || !fs.existsSync(path.join(directory, "agent", "openclaw-agent.sqlite")) ? [] : [agent.username];
+      return agent.kind === "unknown" ? [] : [agent.username];
     }));
     const stateDir = resolveOpenClawStateDir();
     await Promise.all([...owners].map(slug => recordReleasedSharedRuntimeTenant(stateDir, podUid, slug)));

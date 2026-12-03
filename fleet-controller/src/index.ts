@@ -3338,7 +3338,7 @@ async function buildHandlers(
       exclude: ({ gatewayId, slug, migrationId, pod, agentIds }) => runGatewayRuntimeExclusive(async () => {
         const before = await automaticSharedPod(gatewayId, pod);
         await callUnmountRpc(store, { privateKey, gatewayId, gatewayUrl: fleetPodUrl(before.podIP), slug, migrationId, log: logFn,
-          agentStoreErasure: { podUid: pod.uid, agentIds } });
+          agentStoreErasure: { podUid: pod.uid, agentIds, durableSource: true } });
         const after = await automaticSharedPod(gatewayId, pod);
         const health = await recoveryTargetTransport.readPodHealth(after, gatewayId);
         if (before.podIP !== after.podIP || !health || health.status !== "ready" ||
@@ -4472,7 +4472,7 @@ function assertExactUserUnmountResponse(value: unknown, migrationId: string, slu
   const confirmed = response?.agentStoreErasure;
   const expectedIds = [...coverage.agentIds].sort();
   if (response?.migrationId !== migrationId || response.slug !== slug || confirmed?.podUid !== coverage.podUid ||
-      !Array.isArray(confirmed.agentIds) || confirmed.agentIds.length !== expectedIds.length ||
+      confirmed.durableSource !== coverage.durableSource || !Array.isArray(confirmed.agentIds) || confirmed.agentIds.length !== expectedIds.length ||
       [...confirmed.agentIds].sort().some((id, index) => id !== expectedIds[index])) {
     throw new Error("unmount did not confirm exact user Native cleanup and source pod");
   }

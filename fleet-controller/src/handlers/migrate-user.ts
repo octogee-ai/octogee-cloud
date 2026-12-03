@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { armAutomaticSharedRebuild, beginAutomaticSharedExclusion, recordAutomaticSharedPreflight,
+import { armAutomaticSharedRebuild, beginAutomaticSharedExclusion, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion,
   reserveAutomaticSharedRebuild, saveAutomaticSharedRebuild, setAutomaticSharedSourceRollback, DurableRebuildApprovalChangedError, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { compareVerifiedOpenClawBuilds, type CompareInstalledOpenClaw, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
@@ -3142,13 +3142,15 @@ async function continueAutomaticSharedRebuild(deps: MigrateUserDeps, owner: Auto
     await recordAutomaticSharedPreflight(owner.store, claim, report, deps.now());
   }
   await ctx.assertActiveClaim!(true);
-  let exclusion = op.restoreAttempt?.sharedSourceExclusion as Awaited<ReturnType<typeof beginAutomaticSharedExclusion>> | undefined;
+  const recordedExclusion = op.restoreAttempt?.sharedSourceExclusion ?? saved.sharedSourceExclusionConfirmed;
+  let exclusion = recordedExclusion as Awaited<ReturnType<typeof beginAutomaticSharedExclusion>> | undefined;
   if (!exclusion) {
     exclusion = await beginAutomaticSharedExclusion(owner.store, claim, deps.now());
     const agentIds = exclusion.excludedAgentIds;
     await reportNativeReturnStep(deps, ctx, "exclude-source", () => owner.exclude({
       gatewayId: fromGatewayId, slug, migrationId, pod: input.source, agentIds,
     }));
+    await recordAutomaticSharedSourceExclusion(owner.store, claim, exclusion, deps.now());
   }
   const recovery = await reserveAutomaticSharedRebuild(owner.store, claim, exclusion, deps.now());
   return { success: true, rolledBack: false, steps: [], output: await restoreAutomaticSharedDestination(deps, owner, input, recovery, ctx) };
