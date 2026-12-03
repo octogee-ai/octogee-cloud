@@ -1,35 +1,43 @@
+import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
 import { buildOperationAuditIntent } from "@octogee/core/operation-audit";
-import { CONTINUOUS_PLACEMENT_SOURCE, PLACEMENT_MIGRATION_ACTOR, continuousPlacementMigrationOperationId, type SharedReplacementSupersession } from "@octogee/core/placement-migrations";
+import { PLACEMENT_MIGRATION_ACTOR, continuousPlacementMigrationOperationId, sharedPlacementGatewayAvailable, sharedReplacementPriorAttempt, type SharedReplacementSupersession } from "@octogee/core/placement-migrations";
+import type { SharedPoolReplacement } from "@octogee/shared/types/shared-gateway-pool";
 import type { OperationRecord, PlatformStateTransaction, Stored } from "@octogee/core/platform-state";
 import { untouchedSharedPlacementScope, verifiedSharedPlacementSource } from "./owner-activation-queue.js";
+
+function findSupersedingPair(replacements: readonly SharedPoolReplacement[] | undefined, source: string, target: string,
+  started: number, now: number): SharedPoolReplacement | null {
+  const pairs = replacements?.filter(pair => pair.sourceGatewayId === source);
+  const pair = pairs?.[0];
+  if (pairs?.length !== 1 || !pair || pair.targetGatewayId === target || pair.targetGatewayId === source ||
+      !pair.targetGatewayId.startsWith("shared-") || !Number.isSafeInteger(pair.updatedAt) ||
+      pair.updatedAt <= started || pair.updatedAt > now) return null;
+  return pair;
+}
 
 export async function closeSupersededSharedPlacement(tx: PlatformStateTransaction, move: Stored<OperationRecord>, now: number): Promise<boolean> {
   const scope = untouchedSharedPlacementScope(move);
   if (!scope) return false;
   const { uid, userSlug: builderSlug, fromGatewayId, toGatewayId } = scope;
   const state = await tx.controllerState.sharedPoolScaler.get();
-  const pairs = state?.replacements.filter(pair => pair.sourceGatewayId === fromGatewayId);
-  if (pairs?.length !== 1) return false;
-  const pair = pairs[0]!;
-  if (pair.targetGatewayId === toGatewayId || pair.targetGatewayId === fromGatewayId ||
-      !pair.targetGatewayId.startsWith("shared-") || !Number.isSafeInteger(pair.updatedAt) ||
-      pair.updatedAt <= move.createdAt || pair.updatedAt > now) return false;
-  const [serving, replacement] = await Promise.all([
+  const pair = findSupersedingPair(state?.replacements, fromGatewayId, toGatewayId, move.createdAt, now);
+  if (!pair) return false;
+  const [serving, replacement, otherMigrations] = await Promise.all([
     verifiedSharedPlacementSource(tx, move, scope), tx.gateways.roots.get(pair.targetGatewayId),
+    tx.journal.operations.listForUid(uid, { kind: "migrate-user", statuses: ["running"] }),
   ]);
-  const assignment = serving?.assignment;
-  if (serving?.source.desiredStatus !== "draining" || replacement?.gatewayClass !== "shared" || replacement.desiredStatus !== "running" ||
-      replacement.runtimeRestartFence || replacement.retirementClaim || !replacement.liveRelease ||
-      replacement.liveRelease !== replacement.desiredRelease || !assignment ||
-      assignment.updatedByOperationId === move.id || !Number.isSafeInteger(assignment.epoch) || assignment.epoch < 0) return false;
+  if (otherMigrations.length || !serving || !sharedPlacementGatewayAvailable(serving.source, "draining") ||
+      !sharedPlacementGatewayAvailable(replacement, "running") ||
+      !accountAllowsInteractiveAccess({ accountLifecycle: serving.user.accountLifecycle })) return false;
+  const { assignment } = serving;
+  if (!Number.isSafeInteger(assignment.epoch) || assignment.epoch < 0) return false;
   const priorId = continuousPlacementMigrationOperationId({ uid, builderSlug, fromGatewayId, toGatewayId, sourceAssignmentEpoch: assignment.epoch });
   if (priorId !== move.id) return false;
   const audit = buildOperationAuditIntent({
     actor: PLACEMENT_MIGRATION_ACTOR, forced: false, what: "Close superseded Shared placement",
     why: "A newer ready replacement superseded an intent without runtime effects",
     target: { uid, gatewayId: fromGatewayId, obsoleteTargetGatewayId: toGatewayId },
-    preActionStatus: { source: CONTINUOUS_PLACEMENT_SOURCE, attempts: move.attempts ?? 0,
-      attemptHistory: move.attemptHistory ?? [], stallPark: move.stallPark ?? null, firstStartedAt: move.firstStartedAt ?? null },
+    preActionStatus: sharedReplacementPriorAttempt(move),
     mutation: { kind: "shared-pool-replacement", operationId: move.id, sourceAssignmentEpoch: assignment.epoch,
       replacementTargetGatewayId: pair.targetGatewayId, replacementUpdatedAt: pair.updatedAt },
     idempotencyKey: `shared-pool-replacement:${move.id}:${pair.updatedAt}`, now: () => now,

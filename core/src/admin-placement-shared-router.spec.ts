@@ -961,7 +961,7 @@ describe("POST /users/:uid/placement-migrations", () => {
     });
   });
 
-  it("rearms a superseded Shared move when its exact pair and source epoch are selected again", async () => {
+  async function supersededSharedMove() {
     seed({ ...pool(), [`gateways/${SOURCE}`]: sharedRoot(SOURCE, { desiredStatus: "draining" }),
       "glmControllerState/sharedPoolScaler": { schemaVersion: 1, actionSequence: 10, lastActionAt: NOW,
         replacements: [{ sourceGatewayId: SOURCE, targetGatewayId: TARGET, updatedAt: NOW }] } });
@@ -969,10 +969,15 @@ describe("POST /users/:uid/placement-migrations", () => {
     await enqueue(body).expect(200);
     const path = `glmOperations/${PLACEMENT}`;
     const store = createDocumentFixtureStore(records);
+    const error = "automatic Shared durable rebuild pending: status 503: Shared source does not attest durable exclusion receipt support";
+    const prior = { attempts: 1, firstStartedAt: NOW - 10, lastProgressAt: NOW - 10, output: { gatewayCompatibilityPending: true },
+      attemptHistory: [{ attempt: 1, startedAt: NOW - 10, completedAt: NOW - 9, classification: "transient", error, steps: [] }],
+      stallPark: { parkedAt: NOW - 8, reason: "holding-queue", repeatedError: null, lastError: error, attempts: 1,
+        consecutiveFailures: 1, stuckSince: NOW - 10, stalledSince: NOW - 9, queuedBehind: ["queued-operation"], auditId: "stall-audit" } };
     const audit = buildOperationAuditIntent({
       actor: "glm-controller-placement-policy", forced: false, what: "Close superseded Shared placement",
       why: "A newer replacement superseded an intent without runtime effects", target: { uid: UID },
-      preActionStatus: { attempts: 1 }, mutation: {
+      preActionStatus: { input: records.get(path)!.input, ...prior }, mutation: {
         kind: "shared-pool-replacement", operationId: PLACEMENT, sourceAssignmentEpoch: 3,
         replacementTargetGatewayId: OTHER_TARGET, replacementUpdatedAt: NOW - 5,
       }, now: () => NOW - 3,
@@ -982,14 +987,36 @@ describe("POST /users/:uid/placement-migrations", () => {
     records.set(path, { ...records.get(path), status: "failed", completedAt: NOW - 3,
       supersededBy: {kind:"shared-pool-replacement", targetGatewayId:OTHER_TARGET, sourceAssignmentEpoch:3,
         replacementUpdatedAt:NOW - 5, at:NOW - 3, auditId:audit.id},
-      attempts: 1, firstStartedAt: NOW - 10, attemptHistory: [], stallPark: {parkedAt:NOW - 8} });
+      ...prior });
+    return { audit, body, path, prior, store };
+  }
+
+  it("rearms a superseded Shared move when its exact pair and source epoch are selected again", async () => {
+    const { audit, body, path, prior, store } = await supersededSharedMove();
     const result = await enqueue(body).expect(200);
     expect(result.body.outcome).toBe("rearmed");
     const row = records.get(path)!;
     expect(row.status).toBe("pending");
+    expect(await store.journal.audits.get(audit.id)).toMatchObject({ status: "completed", preActionStatus: prior });
     for (const key of ["supersededBy", "attempts", "firstStartedAt", "attemptHistory", "stallPark"]) expect(row[key]).toBeUndefined();
   });
 
+  it.each(["changed-epoch", "another-assignment", "full-destination", "older-pair", "impossible-custody", "altered-audit"])(
+    "preserves a superseded Shared move when normal replay authority fails: %s", async (condition) => {
+      const { audit, body, path, store } = await supersededSharedMove();
+      const failed = records.get(path)!;
+      if (condition === "changed-epoch") records.set(`gateways/${SOURCE}/assignments/${UID}`, assignment(SOURCE, UID, { epoch: 4 }));
+      if (condition === "another-assignment") records.set(`gateways/${OTHER_TARGET}/assignments/${UID}`, assignment(OTHER_TARGET, UID));
+      if (condition === "full-destination") records.set(`gateways/${TARGET}/assignments/uid-bob`, assignment(TARGET, "uid-bob"));
+      if (condition === "older-pair") records.set("glmControllerState/sharedPoolScaler", { schemaVersion: 1, actionSequence: 11, lastActionAt: NOW,
+        replacements: [{ sourceGatewayId: SOURCE, targetGatewayId: TARGET, updatedAt: NOW - 5 }] });
+      if (condition === "impossible-custody") records.set(path, { ...failed, restoreAttempt: { phase: "reserved" } });
+      if (condition === "altered-audit") records.set(path, { ...failed, attemptHistory: [{ attempt: 4 }] });
+      const before = records.get(path);
+      await enqueue({ ...body, ...(condition === "full-destination" ? { expectedTargetUsersAtMost: 0 } : {}) }).expect(409);
+      expect(records.get(path)).toEqual(before);
+      expect(await store.journal.audits.get(audit.id)).toMatchObject({ status: "completed" });
+    });
   it("creates a drain move while the source drains", async () => {
     seed({ ...pool(), [`gateways/${SOURCE}`]: sharedRoot(SOURCE, { desiredStatus: "draining" }) });
 

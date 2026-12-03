@@ -1,5 +1,5 @@
 import { unsettledUserFences } from "@octogee/core/fleet-state";
-import { CONTINUOUS_PLACEMENT_SOURCE, PLACEMENT_MIGRATION_ACTOR } from "@octogee/core/placement-migrations";
+import { CONTINUOUS_PLACEMENT_SOURCE, PLACEMENT_MIGRATION_ACTOR, hasNoPlacementEffects } from "@octogee/core/placement-migrations";
 import type { GatewayRoot, OperationRecord, PlatformStateTransaction, PlatformUserRecord } from "@octogee/core/platform-state";
 import { isSharedPoolMemberRoot } from "@octogee/shared/types/shared-gateway-pool";
 import { builderActivateOperationId } from "@octogee/shared/types/isolated-operation-ids";
@@ -15,16 +15,6 @@ const READ_ONLY_COMPATIBILITY_FAILURES = new Set([
   "gateway compatibility pending: status 503: Shared runtime comparison is unavailable",
   "gateway compatibility pending: status 503: observed OpenClaw runtime changed during verification",
 ]);
-
-function hasNoPlacementEffects(move: OperationRecord): boolean {
-  return [
-    move.userMigrationV2, move.sourceTransferExecution, move.schedulerHandoff, move.cutoverCommittedAt,
-    move.schedulerHandoffLost, move.schedulerHandoffReleased, move.schedulerHandoffReleasedAt,
-    move.restoreAttempt, move.restoreRuntimeRecovery, move.sourceRuntimeRecovery, move.sourceRecoveryRequestedAt,
-    move.sourceRecoverySupersededBy, move.cancellationRequestedAt, move.lastResumedAt,
-    move.retryRequestedAt, move.supersededBy, move.forceDrainRequest, move.nativeReturnSourceRecoveryReceipts,
-  ].every(value => value === undefined) && !move.progress?.length && !move.resumeCount && !move.rolledBack;
-}
 
 function progressIsOnlyClaim(move: OperationRecord): boolean {
   const first = move.attemptHistory?.[0];
