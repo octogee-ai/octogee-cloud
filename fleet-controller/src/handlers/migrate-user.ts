@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { armAutomaticSharedRebuild, beginAutomaticSharedExclusion, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion,
-  reserveAutomaticSharedRebuild, saveAutomaticSharedRebuild, setAutomaticSharedSourceRollback, DurableRebuildApprovalChangedError, SharedRetirementJournalMissingError, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
+  reserveAutomaticSharedRebuild, saveAutomaticSharedRebuild, setAutomaticSharedSourceRollback, DurableRebuildApprovalChangedError, SharedRetirementJournalMissingError, SharedRebuildRetryRefused, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { compareVerifiedOpenClawBuilds, type CompareInstalledOpenClaw, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
 import type { DisklessSharedRecoveryInput, DisklessSharedRestore, readDisklessActivationWriterExcluded } from "@octogee/core/fleet-state";
@@ -2254,6 +2254,7 @@ async function selectAutomaticSharedRebuild(deps: MigrateUserDeps, operation: Op
 async function prepareOpenClawPlacement(deps: MigrateUserDeps, op: Operation, ctx: OperationContext, targets: MigrationTargets) {
   const selection = await selectAutomaticSharedRebuild(deps, op, targets);
   if (selection && deps.automaticSharedRebuild) return deps.automaticSharedRebuild(selection, ctx);
+  if (op.input.sharedRebuildRetryOf !== undefined) throw new SharedRebuildRetryRefused("Shared rebuild retry requires the exact durable-rebuild writer pair");
   await assertPreparationOpenClawBuild(deps, op, targets);
   return null;
 }
@@ -3271,7 +3272,7 @@ function automaticSharedOwners(deps: MigrateUserDeps, owner: AutomaticSharedRunt
           targetPodUid: selection.target.podUid, targetOpenClawSourceSha: targetBuild.openclawSourceSha });
         await owner.withRuntimeLock(() => armAutomaticSharedRebuild(owner.store, claim, selection, deps.now()));
       } catch (error) {
-        if (error instanceof SharedRuntimeReentryUnavailableError || error instanceof SharedRetirementJournalMissingError) {
+        if (error instanceof SharedRuntimeReentryUnavailableError || error instanceof SharedRetirementJournalMissingError || error instanceof SharedRebuildRetryRefused) {
           return failure(error.message, false);
         }
         return failure(`automatic Shared durable rebuild pending: status 503: ${errorMessage(error)}`, false);
