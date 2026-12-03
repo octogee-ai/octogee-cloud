@@ -263,7 +263,7 @@ describe("createVmGatewayRuntime.upsertInstance", () => {
         homeDisk: oldHome,
         homeMigration: { phase: "complete", preparedFor: { leaseId: "origin-lease", generation: 2, sizingKey: "pro" } },
         openclaw: { gatewayId: "b-source", activationLease: {
-          leaseId: "origin-lease", generation: 2, sizingKey: "pro", status: "active", targetGatewayId: "b-source",
+          leaseId: "origin-lease", generation: 2, entitlementTier: "pro", status: "active", targetGatewayId: "b-source",
         } },
       } },
       "gateways/b-x": { gatewayClass: "isolated", ownerUid: "UidA", builderSlug: "mama", desiredRelease: 1 },

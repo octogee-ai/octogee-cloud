@@ -69,7 +69,7 @@ async function fixture(shared = false) {
     [`users/${uid}`]: {
       username: slug, provisioning: { status: "complete", ...(shared ? {} : { homeDisk: sourceHome }), openclaw: {
         slug, status: "complete", gatewayId: fromGatewayId,
-        activationLease: { leaseId: "one", generation: 5, status: shared ? "parked" : "active", targetGatewayId: fromGatewayId, sizingKey: "pro" },
+        activationLease: { leaseId: "one", generation: 5, status: shared ? "parked" : "active", targetGatewayId: fromGatewayId, entitlementTier: "pro" },
       } },
       workspaceCheckpoint: { gatewayId: fromGatewayId, assignmentEpoch: sourceEpoch, observedAt: 9_950, commits: workspace },
     },

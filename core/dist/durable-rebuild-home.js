@@ -84,8 +84,8 @@ function matchesHomePreparation(value, lease) {
         return false;
     return [
         typeof lease.leaseId === "string", lease.leaseId, Number.isSafeInteger(lease.generation), lease.generation > 0,
-        typeof lease.sizingKey === "string", lease.sizingKey,
-        prepared.leaseId === lease.leaseId, prepared.generation === lease.generation, prepared.sizingKey === lease.sizingKey,
+        typeof lease.entitlementTier === "string", lease.entitlementTier,
+        prepared.leaseId === lease.leaseId, prepared.generation === lease.generation, prepared.sizingKey === lease.entitlementTier,
     ].every(Boolean);
 }
 export function durableRebuildAllowsSourceHome(user, sourceGatewayId) {
