@@ -44,6 +44,7 @@ import {
   migrationImportBusy,
   ownsFinalMigrationImport,
   registerMigrationRoutes,
+  resolveOpenClawStateDir,
   type SourceMountRefusal,
 } from "./fleet-http-migration/index.js";
 import {
@@ -59,7 +60,7 @@ import {
 import { startAfterSurgeReadiness } from "./surge-reconcile-gate.js";
 import type { DegradedSecretOwner, GatewayRpcClient } from "./gateway-rpc.js";
 import { agentIdsForMigration } from "./user-lifecycle-broker-adapter.js";
-import { assertHeldFreshConfig } from "./fresh-runtime-stores.js";
+import { assertHeldFreshConfig, hasExactFreshRestoreMarker } from "./fresh-runtime-stores.js";
 import { createScheduleTransfer } from "./schedule-transfer.js";
 import {
   addUserToGateway,
@@ -2259,8 +2260,10 @@ export async function permitFreshBuilderRestore({ gate, request, assertHeldConfi
   await waitForNative();
 }
 
+type FreshBuilderProjectionScope = { migrationId: string; slug: string; assignmentEpoch?: number };
+
 type FreshBuilderResumeOptions = {
-  hasProjection: (slug: string) => boolean;
+  hasProjection: (scope: FreshBuilderProjectionScope) => boolean | Promise<boolean>;
   ownPodUid: () => string;
   gate: Pick<SurgeOpenClawProcessSupervisorClient, "status" | "claimTargetCompletion" | "permit" | "permitNormal" | "releaseTarget"> | null;
   readiness: Pick<SurgeReadinessGate, "released" | "release">;
@@ -2291,7 +2294,7 @@ export function createFreshBuilderResume(input: FreshBuilderResumeOptions) {
     migrationId: string; slug: string; assignmentEpoch?: number; phase: "requires-explicit" | "ensure-process" | "continue-activation" | "publish";
   }): Promise<boolean> => {
     const { gate, readiness, readServingAssignment } = input;
-    if (!input.hasProjection(slug)) return false;
+    if (!await input.hasProjection({ migrationId, slug, assignmentEpoch })) return false;
     const targetPodUid = input.ownPodUid();
     const request = { targetPodUid, migrationId, slug };
     const state = await gate?.status();
@@ -2997,6 +3000,12 @@ export async function startFleetController(
     waitForActiveProvisioningDrain: runtime.waitForProvisioningDrain,
     configuredUserAssigned,
   });
+  const hasFreshTargetProjection = async ({ slug, migrationId, assignmentEpoch }: FreshBuilderProjectionScope) => {
+    if (configuredUserSlug(wrappedAdapter) !== slug || !hasDurableConfigProjection(openclawDir, slug)) return false;
+    const claim = readUserClaim(openclawDir, opts.gatewayId);
+    return !!claim && await hasExactFreshRestoreMarker({ slug, migrationId, assignmentEpoch,
+      uid: claim.ownerUid, stateDir: resolveOpenClawStateDir() });
+  };
   const migrationDeps = {
     getHeldSourceKeeper: opts.getHeldSourceKeeper,
     readHeldSourceSnapshot: opts.readUserSnapshotForRuntimeReset,
@@ -3013,10 +3022,10 @@ export async function startFleetController(
     prepareSurgeTarget: surgeGate.prepareSurgeTarget,
     reserveSurgeTarget: surgeGate.reserveSurgeTarget,
     surgeTargetOpenClawHeld: surgeGate.surgeTargetOpenClawHeld,
-    supportsFreshTargetResume: (slug: string) => freshRebuildBuilder(slug) ||
-      (configuredUserSlug(wrappedAdapter) === slug && hasDurableConfigProjection(openclawDir, slug)),
+    supportsFreshTargetResume: async ({ slug, migrationId }: FreshBuilderProjectionScope) =>
+      freshRebuildBuilder(slug) || await hasFreshTargetProjection({ slug, migrationId }),
     freshTargetResume: createFreshBuilderResume({
-      hasProjection: slug => configuredUserSlug(wrappedAdapter) === slug && hasDurableConfigProjection(openclawDir, slug),
+      hasProjection: hasFreshTargetProjection,
       ownPodUid: () => requireOwnPodUid("publish fresh target readiness"),
       gate: userProcessGate, readiness: surgeReadiness, readServingAssignment: opts.readFreshTargetServing,
       assertHeldConfig: assertHeldFreshConfig,

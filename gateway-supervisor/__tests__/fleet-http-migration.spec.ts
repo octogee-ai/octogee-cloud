@@ -6116,7 +6116,7 @@ describe("createResumeHandler", () => {
       resumeUser: vi.fn(async () => { order.push("resume"); }).mockRejectedValueOnce(new Error("membership unavailable")),
       reportProvisioned: vi.fn(async () => { order.push("report"); }),
     });
-    const deps = mkDeps({ adapter, supportsFreshTargetResume: slug => slug === "chris", freshTargetResume: async ({ phase }) => {
+    const deps = mkDeps({ adapter, supportsFreshTargetResume: ({ slug }) => slug === "chris", freshTargetResume: async ({ phase }) => {
       if (phase === "requires-explicit") return true;
       order.push(phase);
       if (phase === "publish") published = true;
