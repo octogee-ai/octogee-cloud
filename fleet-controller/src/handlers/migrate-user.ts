@@ -2137,23 +2137,44 @@ async function assertPrivateProjectAgentCompatibility(deps: MigrateUserDeps, op:
   throw new GatewayCompatibilityPendingError(`gateway compatibility pending: status 503: ${reason}`);
 }
 
-async function assertLiveHandoffOpenClawBuild(deps: MigrateUserDeps, targets: MigrationTargets): Promise<void> {
+async function confirmMeasuredOpenClawPair(
+  readPair: () => Promise<[VerifiedOpenClawBuild | null, VerifiedOpenClawBuild | null]>,
+  source: VerifiedOpenClawBuild | null,
+  target: VerifiedOpenClawBuild | null,
+  compareInstalled: CompareInstalledOpenClaw | undefined,
+): Promise<"same" | "changed" | "unproven"> {
+  if (!source?.observedImageReference || !target?.observedImageReference || !compareInstalled) return "unproven";
+  if (await compareVerifiedOpenClawBuilds(source, target, compareInstalled) !== "same") return "unproven";
+  const [currentSource, currentTarget] = await readPair();
+  return currentSource?.observedImageReference === source.observedImageReference &&
+      currentTarget?.observedImageReference === target.observedImageReference ? "same" : "changed";
+}
+
+async function assertLiveHandoffOpenClawBuild(
+  deps: MigrateUserDeps, targets: MigrationTargets, unproven: "refuse" | "wait" = "refuse",
+): Promise<void> {
   const readPair = () => Promise.all([
     deps.readOpenClawBuild(targets.fromGatewayId, targets.fromRelease),
     targets.toRelease === null ? null : deps.readOpenClawBuild(targets.toGatewayId, targets.toRelease, targets.toGatewayClass === "isolated"),
   ]);
   const [source, target] = await readPair();
+  if (unproven === "wait" && targets.toRelease !== null && (!source || !target)) {
+    const pending = source ? targets.toGatewayId : targets.fromGatewayId;
+    throw new GatewayCompatibilityPendingError(
+      `gateway compatibility pending: status 503: live handoff waits for ${pending} to report a verified OpenClaw build`,
+    );
+  }
   if (await compareVerifiedOpenClawBuilds(source, target) === "same") return;
-  if (source?.observedImageReference && target?.observedImageReference && deps.compareInstalledOpenClaw) {
-    const comparison = await compareVerifiedOpenClawBuilds(source, target, deps.compareInstalledOpenClaw);
-    if (comparison === "same") {
-      const [currentSource, currentTarget] = await readPair();
-      if (currentSource?.observedImageReference === source.observedImageReference &&
-          currentTarget?.observedImageReference === target.observedImageReference) return;
-      throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: observed OpenClaw runtime changed during verification");
-    }
+  const comparison = await confirmMeasuredOpenClawPair(readPair, source, target, deps.compareInstalledOpenClaw);
+  if (comparison === "same") return;
+  if (comparison === "changed" && unproven === "wait") {
+    throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: observed OpenClaw runtime changed during verification");
   }
   throw new Error("Live handoff requires the same verified OpenClaw build on source and target. Placement otherwise requires durable rebuild.");
+}
+
+async function assertPreparationOpenClawBuild(deps: MigrateUserDeps, op: Operation, targets: MigrationTargets): Promise<void> {
+  await assertLiveHandoffOpenClawBuild(deps, targets, op.schedulerHandoff === undefined ? "wait" : "refuse");
 }
 
 async function prepareMigration(
@@ -2203,7 +2224,7 @@ async function prepareMigration(
         rolledBack: false,
       };
     }
-    await assertLiveHandoffOpenClawBuild(deps, resolved.targets);
+    await assertPreparationOpenClawBuild(deps, op, resolved.targets);
     await assertPrivateProjectAgentCompatibility(deps, op, resolved.targets, { uid: request.uid, slug: user.slug });
     await assertForwardRecoveryBeforePreparation(op, resolved.targets, user.slug, request.uid, ctx);
     const automatic = resolveOperationOrigin(op.origin) === "automatic";

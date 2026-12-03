@@ -4445,8 +4445,65 @@ describe("live handoff runtime identity", () => {
     expect(h.client.transferState).not.toHaveBeenCalled();
   });
 
+  it.each(["gw-blue", "gw-green"])("waits without taking custody until %s reports its verified build", async unproven => {
+    const h = mkDeps();
+    let reported = false;
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (gatewayId, release) =>
+      gatewayId === unproven && !reported ? null : verifiedBuild(release));
+    const handler = createMigrateUserHandler(h.deps);
+
+    const result = await handler(mkOp({}), h.ctx);
+
+    expect(result).toMatchObject({
+      success: false,
+      error: `gateway compatibility pending: status 503: live handoff waits for ${unproven} to report a verified OpenClaw build`,
+      output: { gatewayCompatibilityPending: true },
+    });
+    expect(classifyOperationFailure(result.error)).toBe("transient");
+    expect(h.deps.prepareNativeVmReturn).not.toHaveBeenCalled();
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(h.deps.setAssignmentState).not.toHaveBeenCalled();
+
+    reported = true;
+    expect(await handler(mkOp({}), h.ctx)).toMatchObject({ success: true });
+    expect(h.deps.commitCutover).toHaveBeenCalledOnce();
+  });
+
+  const schedulerHandoff = { migrationId: "mig-op-1:scheduler:1:claim:4000", uid: "uid-alice", slug: "alice",
+    fromGatewayId: "gw-blue", toGatewayId: "gw-green" };
   it.each([
-    null, verifiedBuild(2, "2026.7.1"), verifiedBuild(2, "a".repeat(40)),
+    ["a scheduler handoff", schedulerHandoff],
+    ["a forward recovery", { ...schedulerHandoff, forwardRecovery: { schemaVersion: 1 as const, phase: "source-flushed" as const, sourceEpoch: 4 } }],
+  ])("keeps refusing an unproven build when the attempt resumes %s", async (_name, handoff) => {
+    const h = mkDeps();
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (gatewayId, release) =>
+      gatewayId === "gw-green" ? null : verifiedBuild(release));
+
+    const result = await createMigrateUserHandler(h.deps)(mkOp({ schedulerHandoff: handoff }), h.ctx);
+
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining("same verified OpenClaw build") });
+    expect(result.output?.gatewayCompatibilityPending).toBeUndefined();
+    expect(h.deps.prepareNativeVmReturn).not.toHaveBeenCalled();
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(h.client.transferState).not.toHaveBeenCalled();
+    expect(h.deps.setAssignmentState).not.toHaveBeenCalled();
+    expect(h.deps.commitCutover).not.toHaveBeenCalled();
+  });
+
+  it("refuses a target without a release instead of waiting for its build", async () => {
+    const h = mkDeps();
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: null, gatewayClass: "isolated" });
+
+    const result = await createMigrateUserHandler(h.deps)(mkOp({}), h.ctx);
+
+    expect(result).toMatchObject({ success: false, error: expect.stringContaining("same verified OpenClaw build") });
+    expect(result.output?.gatewayCompatibilityPending).toBeUndefined();
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(h.deps.commitCutover).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    verifiedBuild(2, "2026.7.1"), verifiedBuild(2, "a".repeat(40)),
     verifiedBuild(2, "d".repeat(40), `sha256:${"b".repeat(64)}`),
     { ...verifiedBuild(2), isolatedImageDigest: `sha256:${"a".repeat(64)}` },
   ])("refuses unknown or different builds before native or ordinary migration with target %j", async targetBuild => {
