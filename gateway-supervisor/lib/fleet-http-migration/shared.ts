@@ -192,7 +192,7 @@ export async function ensureMigrationSourceGiteaKey(
   slug: string,
   reason: string,
 ): Promise<void> {
-  if (reason !== "migration-final" && reason !== "shared-durable-rebuild") return;
+  if (reason !== "migration-final" && reason !== "shared-durable-rebuild" && reason !== "builder-durable-rebuild") return;
   await ensureMigrationGiteaKey(deps, slug, "source-flush");
 }
 

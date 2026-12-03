@@ -3,11 +3,11 @@ import { constants } from "node:fs";
 import { lstat, open } from "node:fs/promises";
 import path from "node:path";
 import { readProjectRestoreReady, readProjectRestoreState } from "@octogee/core/project-asset-state";
-import { createBrokeredProjectBlobHydrator, prepareUserProjectAssets } from "@octogee/core/project-blob-materialization";
+import { createBrokeredProjectBlobHydrator, prepareUserProjectAssets, verifyPinnedWorkspaceBlobs } from "@octogee/core/project-blob-materialization";
 import { projectBlobHydrationClient } from "@octogee/core/workspace/project-blob-upload";
 import { logger } from "@octogee/core/http/logging";
 import { isValidProjectId, isValidUsername } from "@octogee/shared/types/identity";
-import { commitAndPushWorkspace, isTrustedGiteaUserCheckout, resolveUserDir, resolveProjectDir } from "@octogee/core/workspace/workspace-git";
+import { checkCleanAndSyncedWithOrigin, commitAndPushWorkspace, isTrustedGiteaUserCheckout, readWorkspaceManifestAtCommit, resolveUserDir, resolveProjectDir, workspaceCommitIsRemoteHead } from "@octogee/core/workspace/workspace-git";
 import type { WorkspaceGitError } from "@octogee/core/workspace/workspace-git";
 import { divertWorktreeBinaries } from "@octogee/core/workspace/binary-diversion";
 import { gatewayCredentialHeaders, internalFetch } from "@octogee/core/internal-fetch";
@@ -23,6 +23,7 @@ interface ProjectPersistenceDeps {
   readUser: (slug: string) => Promise<PersistenceUser>;
   resolveProject: typeof resolveProjectDir;
   commit: typeof commitAndPushWorkspace;
+  trustedGitea?: typeof isTrustedGiteaUserCheckout;
   divert: typeof divertWorktreeBinaries;
   prepare: (input: { root: string; slug: string; project: string }) => Promise<void>;
 }
@@ -323,7 +324,95 @@ export async function persistSharedUserFiles(input: { root: string; slug: string
   });
 }
 
-async function persistProjectsOnce(input: { root: string; slug: string }, deps: ProjectPersistenceDeps): Promise<{ projects: number }> {
+interface BuilderWorkspaceCheckpointDeps extends ProjectPersistenceDeps {
+  resolveUser: typeof resolveUserDir;
+  readWorkspaceCommit: (directory: string) => Promise<string | null>;
+  verifyProjectHead: typeof workspaceCommitIsRemoteHead;
+  verifyPinnedBlobs: (input: { directory: string; commit: string; slug: string; project?: string }) => Promise<void>;
+  recordCheckpoint: SharedPersistenceDeps["recordCheckpoint"];
+}
+
+const builderCheckpointDefaults: BuilderWorkspaceCheckpointDeps = {
+  ...defaults,
+  resolveUser: resolveUserDir,
+  async readWorkspaceCommit(directory) {
+    if (!isTrustedGiteaUserCheckout(directory, "workspace")) return null;
+    const check = await checkCleanAndSyncedWithOrigin(directory, { repository: { kind: "workspace" } });
+    return check.ok && check.synced ? check.commit : null;
+  },
+  verifyProjectHead: workspaceCommitIsRemoteHead,
+  async verifyPinnedBlobs({ directory, commit, slug, project }) {
+    const manifestContents = await readWorkspaceManifestAtCommit(directory, commit);
+    if (manifestContents === null) return;
+    const base = process.env.FLEET_BROKER_URL || process.env.OCTOGEE_API_URL;
+    if (!base) throw new Error("Workspace checkpoint requires its fleet broker");
+    await verifyPinnedWorkspaceBlobs(projectBlobHydrationClient(base), { slug, project, manifestContents });
+  },
+  recordCheckpoint: recordWorkspaceCheckpoint,
+};
+
+export async function persistBuilderWorkspaceCheckpoint(
+  input: { root: string; slug: string; requireWorkspaceCheckpoint?: boolean }, deps: BuilderWorkspaceCheckpointDeps = builderCheckpointDefaults,
+): Promise<{ projects: number }> {
+  return serializePersistence(input, async () => {
+    const commits: Record<string, string> = Object.create(null);
+    let invalidProjectCheckpoint = false;
+    const projectCheckouts: { repository: string; directory: string; commit: string; project: string }[] = [];
+    return persistProjectsOnce(input, deps, {
+      recordProject(repository, commit, directory, project) {
+        if (!commit || repository === "workspace" || Object.hasOwn(commits, repository)) {
+          invalidProjectCheckpoint = true;
+          return;
+        }
+        commits[repository] = commit;
+        projectCheckouts.push({ repository, directory, commit, project });
+      },
+      async finish(user, projects) {
+        try {
+          await publish(user, projects);
+        } catch (error) {
+          if (input.requireWorkspaceCheckpoint) throw error;
+          logger.warn("Builder workspace checkpoint unavailable after project save", { error: String(error) });
+        }
+      },
+    });
+
+    async function publish(user: PersistenceUser, projects: Map<string, ProjectRepository>): Promise<void> {
+      if (invalidProjectCheckpoint) throw new Error("Project checkpoint lacks a unique confirmed remote revision");
+      await assertCheckpointDirectory(input, null);
+      const directory = await deps.resolveUser(input.root, input.slug);
+      const workspace = directory && await deps.readWorkspaceCommit(directory);
+      if (!directory || !workspace) throw new Error("Workspace has pending changes or its canonical remote revision could not be confirmed");
+      if (input.requireWorkspaceCheckpoint) {
+        await deps.verifyPinnedBlobs({ directory, commit: workspace, slug: input.slug });
+        for (const { repository, directory: projectDirectory, commit, project } of projectCheckouts) {
+          await deps.verifyPinnedBlobs({ directory: projectDirectory, commit, project, slug: input.slug });
+          if (!await deps.verifyProjectHead(projectDirectory, repository, commit)) {
+            throw new Error("Project changed during checkpoint verification");
+          }
+        }
+        if (await deps.readWorkspaceCommit(directory) !== workspace) throw new Error("Workspace changed during checkpoint verification");
+      }
+      const current = await deps.readUser(input.slug);
+      if (current.uid !== user.uid || current.slug !== user.slug || current.gatewayId !== user.gatewayId ||
+          current.checkpointEpoch !== user.checkpointEpoch || !isDeepStrictEqual(userProjectCheckouts(current), projects)) {
+        throw new Error("Workspace checkpoint authority changed");
+      }
+      await deps.recordCheckpoint({
+        uid: user.uid, gatewayId: user.gatewayId, assignmentEpoch: user.checkpointEpoch, commits: { workspace, ...commits },
+      });
+    }
+  });
+}
+
+interface ProjectCheckpoint {
+  recordProject(repository: string, commit: string | undefined, directory: string, project: string): void;
+  finish(user: PersistenceUser, projects: Map<string, ProjectRepository>): Promise<void>;
+}
+
+async function persistProjectsOnce(
+  input: { root: string; slug: string }, deps: ProjectPersistenceDeps, checkpointReport?: ProjectCheckpoint,
+): Promise<{ projects: number }> {
   const user = await deps.readUser(input.slug);
   if (user.slug !== input.slug) throw new Error("Project persistence owner differs");
   await saveGithubProjectAgents(input, user, deps.readUser);
@@ -367,7 +456,12 @@ async function persistProjectsOnce(input: { root: string; slug: string }, deps: 
     if (!saved.result.pushed) throw new Error(`project ${project}: ${saved.result.pushError || "remote push unconfirmed"}`);
     await assertCurrent();
     if (!checkpoint) await prepareChangedProjectAssets({ ...input, project }, dir, deps);
+    if (checkpointReport) {
+      const trusted = (deps.trustedGitea ?? isTrustedGiteaUserCheckout)(dir, source);
+      checkpointReport.recordProject(source, trusted ? saved.result.commit : undefined, dir, project);
+    }
   }
+  await checkpointReport?.finish(user, projects);
   return { projects: projects.size };
 }
 

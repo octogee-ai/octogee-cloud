@@ -471,6 +471,26 @@ describe("fleet-controller entrypoint config", () => {
     expect(syncSystemConfig).not.toHaveBeenCalled();
   });
 
+  it("requires the explicit workspace checkpoint for a planned Builder rebuild only", async () => {
+    const flushFiles = vi.fn(async () => undefined);
+    const checkpointBuilderWorkspace = vi.fn(async () => { throw new Error("personal workspace has pending changes"); });
+    const flush = createFleetControllerRequestedFlush({
+      gatewayId: "builder-alice", gatewayClass: "isolated", builderSlug: "alice", isolated: true,
+      flushFiles, checkpointBuilderWorkspace, log: () => undefined,
+      syncSystemConfig: vi.fn(), readAcceptedCommit: vi.fn(() => "a".repeat(40)),
+    });
+    expect(await flush({ slug: "alice", reason: "builder-durable-rebuild" })).toMatchObject({
+      ok: false, steps: expect.arrayContaining([
+        expect.objectContaining({ name: "customer-files", status: "failed", error: "personal workspace has pending changes" }),
+      ]),
+    });
+    expect(checkpointBuilderWorkspace).toHaveBeenCalledWith("alice");
+    expect(flushFiles).not.toHaveBeenCalled();
+    await flush({ slug: "alice", reason: "migration-final" });
+    expect(flushFiles).toHaveBeenCalledWith("alice");
+    expect(checkpointBuilderWorkspace).toHaveBeenCalledOnce();
+  });
+
   it("retains strict workspace durability for a final migration flush", async () => {
     const flushFiles = vi.fn(async () => { throw new Error("workspace push failed"); });
     const flush = createFleetControllerRequestedFlush({

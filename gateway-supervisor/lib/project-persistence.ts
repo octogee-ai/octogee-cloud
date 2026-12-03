@@ -21,16 +21,27 @@ export async function persistSharedUserFiles(slug: string, deps: PersistenceClie
   return persistUserFiles(slug, deps);
 }
 
-async function persistUserFiles(slug: string, deps: PersistenceClientDeps): Promise<void> {
+export async function checkpointBuilderWorkspace(slug: string, deps: PersistenceClientDeps = defaults): Promise<void> {
+  if (!isValidUsername(slug) || userClaimSlug(deps.env) !== slug) throw new Error("workspace checkpoint requires this user's slug");
+  return persistUserFiles(slug, deps, true);
+}
+
+async function persistUserFiles(slug: string, deps: PersistenceClientDeps, requireWorkspaceCheckpoint = false): Promise<void> {
   const token = (await deps.readToken(deps.env.OCTOGEE_API_SA_TOKEN_PATH || "/var/run/secrets/octogee-gateway-broker/token")).trim();
   if (!token) throw new Error("project flush has no gateway credential");
   const response = await deps.fetch(`${(deps.env.GATEWAY_EDGE_INTERNAL_URL || "http://127.0.0.1:3001").replace(/\/$/u, "")}/internal/projects/flush`, {
     method: "POST", headers: { "content-type": "application/json", "x-k8s-sa-token": token },
-    body: JSON.stringify({ slug }), signal: AbortSignal.timeout(10 * 60_000),
+    body: JSON.stringify({ slug, ...(requireWorkspaceCheckpoint ? { requireWorkspaceCheckpoint } : {}) }), signal: AbortSignal.timeout(10 * 60_000),
   });
-  if (!response.ok) throw new Error(`project remote save failed: HTTP ${response.status}; retain local work`);
-  const result = await response.json() as { projects?: unknown };
-  if (!Number.isSafeInteger(result.projects) || Number(result.projects) < 0) throw new Error("project remote save acknowledgement is invalid");
+  if (!response.ok) {
+    if (requireWorkspaceCheckpoint) throw new Error("Workspace checkpoint could not be verified. Save pending workspace changes before retrying.");
+    throw new Error(`project remote save failed: HTTP ${response.status}; retain local work`);
+  }
+  const result = await response.json() as { projects?: unknown; workspaceCheckpoint?: unknown };
+  if (!Number.isSafeInteger(result.projects) || Number(result.projects) < 0 ||
+      (requireWorkspaceCheckpoint && result.workspaceCheckpoint !== true)) {
+    throw new Error("project remote save acknowledgement is invalid");
+  }
 }
 
 export async function persistAssignedSharedUsers(deps: {

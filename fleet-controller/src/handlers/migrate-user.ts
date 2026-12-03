@@ -2936,9 +2936,12 @@ async function checkpointPlannedSource(
       client.scheduler({ migrationId, slug, gatewayId, phase: "export", retainNonportable: true }));
     const flushStartedAt = deps.now();
     const flushed = await reportNativeReturnStep(deps, ctx, "save-source", () =>
-      client.flushGateway({ migrationId, slug, gatewayId, reason: input.sourcePodUid ? "shared-durable-rebuild" : "migration-final" }));
+      client.flushGateway({ migrationId, slug, gatewayId, reason: input.sourcePodUid ? "shared-durable-rebuild" : "builder-durable-rebuild" }));
     if (!flushed.ok || flushed.migrationId !== migrationId || flushed.slug !== slug || !flushed.systemConfigCommit) {
       throw new Error("durable rebuild source did not acknowledge an accepted configuration");
+    }
+    if (!input.sourcePodUid && flushed.workspaceCheckpoint !== true) {
+      throw new Error("durable rebuild source did not acknowledge its verified workspace checkpoint");
     }
     await ctx.assertActiveClaim!();
     await rebuild.save(input, { writers, disks, flushStartedAt, systemConfigCommit: flushed.systemConfigCommit, scheduleSnapshot: exportResult.snapshot });

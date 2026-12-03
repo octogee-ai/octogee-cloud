@@ -6,6 +6,7 @@ import { acquireWorkspaceMutationLeaseSync, projectMutationLeaseGitDir } from ".
 import { GITHUB_PROJECT_METADATA_PATHS, PROJECT_AGENT_WORKSPACE_PARTS, githubCheckpointBranch, type CheckoutRepository } from "@octogee/shared/types/project";
 import { findUnsafeGitMetadataEntry, readGitMetadataText } from "../git-metadata.js";
 import { isDuplicateAssetUpload } from "./workspace-manifest-conflict.js";
+import { MANIFEST_OBJECT_SUFFIX } from "../workspace-manifest.js";
 
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 5_000;
@@ -468,14 +469,14 @@ function expectedRemoteBranchForCleanSync(
   return parsed.upstream.startsWith("origin/") ? parsed.upstream.slice("origin/".length) : null;
 }
 
-async function checkCleanAndSyncedWithOrigin(
+export async function checkCleanAndSyncedWithOrigin(
   customerDir: string,
   options: { repository: CheckoutRepository },
 ): Promise<CleanSyncedCheckResult> {
   const bound = requireCheckoutRepository(customerDir, options.repository);
   if (!bound.ok) return bound;
   if (isTrustedGithubUserCheckout(customerDir)) return { ok: true, synced: false };
-  const status = await runGit(customerDir, ["status", "--porcelain=v2", "--branch", "-z"]);
+  const status = await runGit(customerDir, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]);
   if (!status.ok) return status;
   const parsed = parsePorcelainV2CleanBranch(status.stdout);
   if (!parsed) return { ok: true, synced: false };
@@ -486,6 +487,25 @@ async function checkCleanAndSyncedWithOrigin(
     return { ok: true, synced: false };
   }
   return { ok: true, synced: true, commit: parsed.oid };
+}
+
+export async function workspaceCommitIsRemoteHead(customerDir: string, repository: string, commit: string): Promise<boolean> {
+  if (!/^[a-f0-9]{40}$/u.test(commit) || !isTrustedGiteaUserCheckout(customerDir, repository)) return false;
+  const branch = githubCheckpointBranch(repository) ?? "main";
+  const remote = await readRemoteWorkspaceBranch(customerDir, branch);
+  return remote.ok && remote.stdout.trim() === `${commit}\trefs/heads/${branch}`;
+}
+
+export async function readWorkspaceManifestAtCommit(customerDir: string, commit: string): Promise<string | null> {
+  if (!/^[a-f0-9]{40}$/u.test(commit)) throw new Error("Workspace manifest requires an exact Git commit");
+  const tree = await runGit(customerDir, ["ls-tree", commit, "--", MANIFEST_OBJECT_SUFFIX]);
+  if (!tree.ok) throw new Error("Workspace manifest tree could not be read");
+  if (tree.stdout === "") return null;
+  const blob = /^100(?:644|755) blob ([a-f0-9]{40})\t\.files\/manifest\.json\n$/u.exec(tree.stdout)?.[1];
+  if (!blob) throw new Error("Workspace manifest is not a regular Git blob");
+  const contents = await runGit(customerDir, ["cat-file", "blob", blob]);
+  if (!contents.ok) throw new Error("Workspace manifest blob could not be read");
+  return contents.stdout;
 }
 
 function parsePorcelainV2CleanBranch(stdout: string): { oid: string; head: string; upstream: string } | null {
