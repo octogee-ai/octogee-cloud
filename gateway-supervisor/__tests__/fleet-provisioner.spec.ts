@@ -2994,6 +2994,21 @@ describe("OpenClaw process report", () => {
       .resolves.toEqual({ state: "held", migrationId: null });
   });
 
+  it("reports a confirmed fresh candidate hold before the owner overlay exists, without publishing serving", async () => {
+    stubUserClaim("fixture-test");
+    const adapter = { ...configuredAdapter, configuredUserOverlayPresent: () => false };
+    const freshRebuildBuilder = (slug: string) => slug === "fixture-test";
+    for (const [state, expected] of [
+      [{}, { state: "held", migrationId: null }],
+      [{ role: "target", migrationId: "mig-1", slug: "fixture-test" }, { state: "held", migrationId: "mig-1" }],
+      [{ mode: "permitted", phase: "running" }, null],
+    ] as const) {
+      await expect(openclawProcessReport({
+        adapter, processGate: gateAt(state), freshRebuildBuilder, log: () => undefined,
+      })).resolves.toEqual(expected);
+    }
+  });
+
   it("names the move that holds it", async () => {
     stubUserClaim("fixture-test");
     const processGate = gateAt({ role: "target", migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" });
