@@ -232,6 +232,11 @@ function hasNoRuntimeEffects(operation: Operation): boolean {
       operation.cutoverCommittedAt].every(value => value === undefined);
 }
 
+export function isUnstartedEnvironmentBuilderRollout(operation: Operation): boolean {
+  return operation.kind === "rollout" && operation.status === "pending" && operation.origin === "automatic" &&
+    operation.input?.environmentRollout === true && hasNoInvocationHistory(operation) && hasNoRuntimeEffects(operation);
+}
+
 export function isUnstartedUserReturn(operation: Operation): boolean {
   const source = inputString(operation.input, "fromGatewayId");
   const target = inputString(operation.input, "toGatewayId");

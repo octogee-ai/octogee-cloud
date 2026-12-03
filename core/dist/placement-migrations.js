@@ -7,6 +7,7 @@ import { GatewayRetirementConflictError, isolatedRuntimeMutationFenced } from ".
 import { builderReturnOperationId, isUserReturnOperationIdFor } from "@octogee/shared/types/isolated-operation-ids";
 import { nativeReturnTargetDenied, nativeReturnTargetExclusionId } from "./native-return-target-deny.js";
 import { excludedDisklessActivation, excludedDisklessWriter } from "./isolated-gateway-lifecycle/ephemeral-recovery-state.js";
+import { builderHasPreparedRebuildDestination } from "./environment-builder-rollout.js";
 import { readSharedGatewayPoolConfigInStore } from "./shared-gateway-pool-read.js";
 export const PLACEMENT_MIGRATION_KIND = "migrate-user";
 export const PLACEMENT_MIGRATION_ACTOR = "glm-controller-placement-policy";
@@ -646,6 +647,16 @@ async function placementMigrationRearm(context, transaction, userRecord, request
     }
     return rearmedPlacementMigrationPatch();
 }
+async function assertNoPreparedDestinationOnLiveReturn(transaction, user, request, now) {
+    const lease = activationLeaseOf(user.activationLease);
+    if (request.durableRecovery || request.source !== ACTIVATION_LEASE_SOURCE ||
+        request.fromGatewayId !== lease?.targetGatewayId || lease.raw.returnRequestedAt != null ||
+        request.operationId !== builderReturnOperationId(request.fromGatewayId, lease.generation))
+        return;
+    if (await builderHasPreparedRebuildDestination(transaction, request.uid, request.fromGatewayId, now)) {
+        throw new PlacementMigrationAuthorityError("Builder return is held while a durable rebuild destination is prepared");
+    }
+}
 async function assertNoOtherActivePlacementMigration(transaction, request) {
     const active = await transaction.journal.operations.listForUid(request.uid, {
         kind: PLACEMENT_MIGRATION_KIND, statuses: ["pending", "running"],
@@ -723,6 +734,7 @@ export async function enqueuePlacementMigrationInTransaction(transaction, contex
     if (disklessReplay !== undefined)
         return disklessReplay;
     if (existing === null) {
+        await assertNoPreparedDestinationOnLiveReturn(transaction, userRecord, request, context.now);
         await assertNoOtherActivePlacementMigration(transaction, request);
         await admit();
         await transaction.journal.operations.create({
@@ -751,6 +763,7 @@ export async function enqueuePlacementMigrationInTransaction(transaction, contex
     const rearm = await placementMigrationRearm(context, transaction, userRecord, request, existing);
     if (rearm === null)
         return "already-enqueued";
+    await assertNoPreparedDestinationOnLiveReturn(transaction, userRecord, request, context.now);
     await assertNoOtherActivePlacementMigration(transaction, request);
     await admit();
     await transaction.journal.operations.patch(request.operationId, rearm, {

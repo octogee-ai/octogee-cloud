@@ -1,3 +1,4 @@
+import { durableRebuildPreparationExpired, readDurableRebuildCandidateHome } from "./durable-rebuild-home.js";
 const ACTIVE = ["pending", "running"];
 export class EnvironmentBuilderRolloutConflictError extends Error {
 }
@@ -11,4 +12,10 @@ export async function builderHasActiveEnvironmentRollout(tx, uid) {
     const operations = await tx.journal.operations.listForUid(uid, { statuses: ACTIVE });
     return operations.some(operation => (operation.kind === "rollout" || operation.kind === "prewarm-gateway") &&
         operation.input.environmentRollout === true);
+}
+export async function builderHasPreparedRebuildDestination(tx, uid, sourceGatewayId, now = Date.now()) {
+    const owned = await tx.gateways.roots.list({ gatewayClass: "isolated", ownerUid: uid });
+    const candidates = owned.filter(root => root.gatewayId !== sourceGatewayId && root.desiredStatus !== "retired" && !durableRebuildPreparationExpired(root.createdAt, now)).map(root => root.gatewayId);
+    const runtimes = await tx.fleetRegistry.getMany(candidates);
+    return [...runtimes.values()].some(runtime => readDurableRebuildCandidateHome(runtime)?.phase === "preparing");
 }

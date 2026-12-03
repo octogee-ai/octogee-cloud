@@ -1,4 +1,8 @@
 import { isDeepStrictEqual } from "node:util";
+const REBUILD_PREPARATION_TTL_MS = 30 * 60_000;
+export function durableRebuildPreparationExpired(createdAt, now) {
+    return Number.isFinite(createdAt) && createdAt <= now - REBUILD_PREPARATION_TTL_MS;
+}
 function record(value) {
     return value && typeof value === "object" && !Array.isArray(value) ? value : undefined;
 }
