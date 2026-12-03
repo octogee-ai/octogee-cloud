@@ -172,6 +172,10 @@ import {
 } from "@octogee/core/internal-fetch";
 import { createModelBrokerTokenStore, type ModelBrokerTokenStore } from "@octogee/core/model-broker/tokens";
 import { normalizeTenantPolicyPath } from "./lib/tenant-route-policy.js";
+import { createWhiteboardTicketStore } from "./whiteboard/ticket-store.js";
+import { createWhiteboardCrdtServer } from "./whiteboard/rooms.js";
+import { createWhiteboardTicketRouter } from "./whiteboard/routes.js";
+import { createWhiteboardUpgradeHandler } from "./whiteboard/upgrade.js";
 
 
 setLogService("api");
@@ -674,7 +678,16 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     { accounts: brokerRecords.accounts, userSpend: { rails: modelBrokerRails, usage: brokerRecords.usage } },
     { notifications: opts.product?.notifications, productEventEmitter },
   );
-  mountClusterRoutes(app, { ...clusterRoutes, readProductModelAccess });
+  const whiteboardLog = (message: string, fields?: Record<string, unknown>) => logger.warn(message, fields ?? {});
+  const whiteboardTickets = createWhiteboardTicketStore();
+  const whiteboardCrdtServer = createWhiteboardCrdtServer({ log: whiteboardLog });
+  const whiteboardTicketRouter = createWhiteboardTicketRouter({ tickets: whiteboardTickets });
+  const whiteboardUpgrade = createWhiteboardUpgradeHandler({
+    tickets: whiteboardTickets,
+    server: whiteboardCrdtServer,
+    log: whiteboardLog,
+  });
+  mountClusterRoutes(app, { ...clusterRoutes, readProductModelAccess, whiteboardRoutes: whiteboardTicketRouter });
   mountRouteTable(app, product?.apiRoutes(productRouteDeps) ?? []);
   app.use("/api/openclaw-release", createOpenClawReleaseRoutes({
     store: platformStateStore,
@@ -720,7 +733,9 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     authorize: (upgradeReq) => authorizeVoiceRelayUpgrade(app, tenantBindingMiddleware, upgradeReq),
   });
   app.locals.attachUpgradeHandlers = (server: http.Server) => {
+    server.once("close", () => whiteboardCrdtServer.close());
     server.on("upgrade", (upgradeReq, socket, head) => {
+      if (whiteboardUpgrade(upgradeReq, socket, head)) return;
       if (openAiLiveUpgrade(upgradeReq, socket, head)) return;
       if (voiceRelayUpgrade(upgradeReq, socket, head)) return;
       socket.destroy();
