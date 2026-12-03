@@ -264,6 +264,28 @@ describe("MigrationClient transport normalization", () => {
     })).rejects.toBeInstanceOf(MigrationTransportError);
   });
 
+  it("reports an allowlisted underlying transport code without copying error text", async () => {
+    const failure = new TypeError("transport supplied private details", {
+      cause: Object.assign(new Error("private connection details"), { code: "UND_ERR_HEADERS_TIMEOUT" }),
+    });
+    const client = createMigrationClient({
+      transferState: transferNotUnderTest, privateKey: PRIVATE_KEY, resolveGatewayUrl: () => "http://destination",
+      fetch: vi.fn(async () => { throw failure; }),
+    });
+    await expect(client.restoreTarget({ migrationId: "m1", gatewayId: "destination", uid: "uid-alice", slug: "alice", snapshot: SNAPSHOT, resume: true }))
+      .rejects.toThrow(/^\/resume-restore\/destination transport failed: fetch failed \(UND_ERR_HEADERS_TIMEOUT\)$/u);
+  });
+
+  it("does not journal an unknown transport code or message", async () => {
+    const failure = Object.assign(new Error("private connection details"), { code: "PRIVATE_DIAGNOSTIC" });
+    const client = createMigrationClient({
+      transferState: transferNotUnderTest, privateKey: PRIVATE_KEY, resolveGatewayUrl: () => "http://destination",
+      fetch: vi.fn(async () => { throw failure; }),
+    });
+    await expect(client.restoreTarget({ migrationId: "m1", gatewayId: "destination", uid: "uid-alice", slug: "alice", snapshot: SNAPSHOT, resume: true }))
+      .rejects.toThrow(/^\/resume-restore\/destination transport failed: fetch failed$/u);
+  });
+
   it("normalizes a truncated successful JSON response as retryable transport loss", async () => {
     const client = createMigrationClient({
       transferState: transferNotUnderTest,
@@ -575,6 +597,22 @@ describe("MigrationClient verification errors", () => {
 });
 
 describe("MigrationClient.restoreTarget", () => {
+  it("enforces the resume-restore deadline through the acknowledgement body", async () => {
+    const client = createMigrationClient({
+      transferState: transferNotUnderTest, privateKey: PRIVATE_KEY, resolveGatewayUrl: () => "http://destination",
+      timeouts: { transferMs: 30 },
+      fetch: vi.fn(async (_url, init) => new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("{"));
+          init?.signal?.addEventListener("abort", () => controller.error(init.signal!.reason), { once: true });
+        },
+      }), { headers: { "content-type": "application/json" } })),
+    });
+    await expect(client.restoreTarget({
+      migrationId: "m1", gatewayId: "destination", uid: "uid-alice", slug: "alice", snapshot: SNAPSHOT, resume: true,
+    })).rejects.toThrow(/^\/resume-restore\/destination timed out after 30ms$/u);
+  }, 500);
+
   it.each([false, true])("POSTs the durable snapshot to the signed native restore endpoint (resume=%s)", async (resume) => {
     const { calls, fakeFetch } = captureFetch(() =>
       new Response(

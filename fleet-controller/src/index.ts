@@ -318,7 +318,7 @@ import {
   userMigrationV2GatewayRootFence,
   isUserMigrationV2Transition,
 } from "@octogee/core/user-migration-v2";
-import { abortRetainedSourceImport, createRsyncMigrationTransfer, createSubprocessCommandRunner, resolveMigrationRecoveryUrl } from "./lib/migration-rsync-transfer.js";
+import { abortRetainedSourceImport, createRsyncMigrationTransfer, createSubprocessCommandRunner, fetchFleetMigrationRequest, resolveMigrationRecoveryUrl } from "./lib/migration-rsync-transfer.js";
 import { readTransferAttemptForCleanup } from "./lib/migration-transfer-lease.js";
 import {
   beginUserRestore,
@@ -3039,6 +3039,7 @@ function createMigrationClientUser(
     return createMigrationClient({
       privateKey,
       resolveGatewayUrl: resolveSync,
+      fetch: fetchFleetMigrationRequest,
       log: logFn,
       prepareAgentStores,
       ...(prepareAgentStores ? { prepareFreshAgentStores: async (authority) => {

@@ -36,8 +36,20 @@ export function isDefinitiveConfigRpcRejection(error) {
                 rpc.status !== 408 &&
                 rpc.status !== 429);
 }
+const RESTORE_TRANSPORT_CODES = new Set([
+    "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT",
+    "UND_ERR_BODY_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET",
+]);
+function safeRestoreTransportError(error) {
+    const direct = error instanceof Error && "code" in error ? error.code : null;
+    const cause = error instanceof Error ? error.cause : null;
+    const nested = cause instanceof Error && "code" in cause ? cause.code : null;
+    const code = [nested, direct].find(value => typeof value === "string" && RESTORE_TRANSPORT_CODES.has(value));
+    return code === undefined ? "fetch failed" : `fetch failed (${code})`;
+}
 function createFetchWithTimeout(fetchImpl) {
     return async (label, url, init, timeoutMs) => {
+        const resumeRestore = label.startsWith("/resume-restore/");
         const controller = new AbortController();
         let didTimeout = false;
         const timer = setTimeout(() => {
@@ -46,13 +58,22 @@ function createFetchWithTimeout(fetchImpl) {
         }, timeoutMs);
         try {
             const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
-            return await fetchImpl(url, { ...init, signal });
+            const response = await fetchImpl(url, { ...init, signal });
+            if (!resumeRestore || response.body === null)
+                return response;
+            return new Response(await response.arrayBuffer(), {
+                status: response.status,
+                statusText: response.statusText,
+                headers: response.headers,
+            });
         }
         catch (err) {
             if (didTimeout) {
-                throw new MigrationTransportError(`${label} timed out after ${timeoutMs}ms (${url})`, { cause: err });
+                const timeout = `${label} timed out after ${timeoutMs}ms`;
+                throw new MigrationTransportError(resumeRestore ? timeout : `${timeout} (${url})`, { cause: err });
             }
-            const message = err instanceof Error ? err.message : String(err);
+            const detail = err instanceof Error ? err.message : String(err);
+            const message = resumeRestore ? safeRestoreTransportError(err) : detail;
             throw new MigrationTransportError(`${label} transport failed: ${message}`, { cause: err });
         }
         finally {

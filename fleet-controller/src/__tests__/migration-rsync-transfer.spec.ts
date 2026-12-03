@@ -1,16 +1,19 @@
 import { migrationTransferTaskId } from "@octogee/core/platform-state";
 import http from "node:http";
-import { MIGRATION_IMPORT_FINISH_TIMEOUT_MS } from "@octogee/shared/types/fleet-controller";
+import { MIGRATION_IMPORT_FINISH_TIMEOUT_MS, SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
 import { Agent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
 import type {SourceTransferExecution} from "@octogee/shared/types/glm";
 import { describe, expect, it, vi } from "vitest";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { createJournalFixtureStore, journalRowsIn } from "@octogee/core-testing/journal-store";
 import { GLM_MIGRATION_TRANSFER_TASKS_COLLECTION } from "@octogee/shared/types/glm";
+import { createMigrationClient } from "@octogee/core/fleet-migration-client";
+import { gatewayScopedJobId, verifyFleetRequest } from "@octogee/core/fleet-signature";
 import { FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
 import { readTransferAttemptForCleanup } from "../lib/migration-transfer-lease.js";
 import {
   createRsyncMigrationTransfer,
+  fetchFleetMigrationRequest,
   resolveMigrationRecoveryUrl,
   type CommandRunner,
 } from "../lib/migration-rsync-transfer";
@@ -429,6 +432,67 @@ describe("createRsyncMigrationTransfer", () => {
     await expect(transfer({ migrationId: "ownership-1", fromGatewayId: "gw-from", toGatewayId: "gw-to", slug: "alice", mode: "final" })).rejects.toThrow("ownership failed");
     expect(calls.some(url => url.includes("/finish-rsync-import/"))).toBe(false);
     expect(calls.at(-1)).toContain("/abort-rsync-import/");
+  });
+
+  it("waits for one signed resume-restore acknowledgement past the global fetch header limit", async () => {
+    const original = getGlobalDispatcher();
+    const shortHeaders = new Agent({ headersTimeout: 10 });
+    const calls: Array<{ path: string | undefined; authorized: boolean }> = [];
+    const server = http.createServer((req, res) => {
+      let raw = "";
+      req.on("data", chunk => { raw += chunk; });
+      req.on("end", () => {
+        const signature = req.headers[SIGNATURE_HEADER.toLowerCase()];
+        const authorized = typeof signature === "string" && verifyFleetRequest(
+          FLEET_KEY_PAIR.publicKey, gatewayScopedJobId("m1", "gw"), raw, signature,
+        );
+        calls.push({ path: req.url, authorized });
+        setTimeout(() => {
+          res.setHeader("content-type", "application/json");
+          res.end(JSON.stringify({ migrationId: "m1", slug: "alice", restored: true, steps: [] }));
+        }, 1_500);
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as import("node:net").AddressInfo).port;
+    const base = `http://127.0.0.1:${port}`;
+    try {
+      setGlobalDispatcher(shortHeaders);
+      await expect(fetchFleetMigrationRequest(base + "/other")).rejects.toThrow("fetch failed");
+      const expectedSystemConfigCommit = "a".repeat(40);
+      const authority = {
+        operationId: "op-1", uid: "uid-alice", slug: "alice", migrationId: "m1", gatewayId: "gw", fromGatewayId: "source",
+        attemptId: "fresh-attempt", phase: "dispatched" as const, assignmentEpoch: 3, claimStartedAt: 100,
+        dispatchedAt: 120, freshRuntimeStores: true as const, expectedSystemConfigCommit,
+      };
+      const prepareFreshAgentStores = vi.fn(async () => {
+        expect(calls).toEqual([{ path: "/other", authorized: false }]);
+      });
+      const client = createMigrationClient({
+        prepareFreshAgentStores,
+        privateKey: FLEET_KEY_PAIR.privateKey, resolveGatewayUrl: () => base, fetch: fetchFleetMigrationRequest,
+        transferState: async () => { throw new Error("rsync is not part of this restore"); },
+      });
+      await expect(client.restoreTarget({
+        migrationId: "m1", gatewayId: "gw", uid: "uid-alice", slug: "alice", resume: true,
+        freshRuntimeStores: true, expectedSystemConfigCommit, workspaceCommits: { workspace: "b".repeat(40) },
+        snapshot: {
+          uid: "uid-alice", slug: "alice", contextTemplateKey: "default", planInputs: {}, gatewayId: "gw",
+          status: "complete", agentIds: ["octogee-alice-coach"], repoUrl: null,
+          mattermostUserId: "mm-alice", customerMmUserId: "mm-alice", channels: [], projects: [],
+          ownerName: "Alice", email: "alice@example.com", displayName: "Alice", lastName: "", photoURL: "",
+          persona: null, coachToken: "local-coach", coachMmUserId: "mm-coach", restoreAuthority: authority,
+        },
+      })).resolves.toMatchObject({ restored: true });
+      expect(prepareFreshAgentStores).toHaveBeenCalledExactlyOnceWith(authority);
+      expect(calls).toEqual([{ path: "/other", authorized: false }, { path: "/resume-restore/gw", authorized: true }]);
+      expect(getGlobalDispatcher()).toBe(shortHeaders);
+    } finally {
+      setGlobalDispatcher(original);
+      await shortHeaders.close();
+      server.closeAllConnections();
+      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    }
   });
 
   it("uses a private dispatcher to outlast the production fetch header deadline", async () => {

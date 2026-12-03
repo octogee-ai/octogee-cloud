@@ -27,6 +27,13 @@ const controlDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
 const DEFAULT_WORKER_ID = `glm-${randomUUID()}`;
 const MIGRATION_TRANSFER_USER = "migration";
 
+export const fetchFleetMigrationRequest: typeof globalThis.fetch = (input, init) => {
+  const url = input instanceof Request ? input.url : input;
+  if (!new URL(url).pathname.startsWith("/resume-restore/")) return globalThis.fetch(input, init);
+  const options = { ...init, dispatcher: controlDispatcher };
+  return globalThis.fetch(input, options);
+};
+
 export interface CommandResult {
   stdout: string;
   stderr: string;
