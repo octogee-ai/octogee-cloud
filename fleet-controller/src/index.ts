@@ -190,7 +190,7 @@ import { createAddGatewayHandler } from "./handlers/add-gateway.js";
 import { createMigrateUserHandler, type MigrateUserDeps } from "./handlers/migrate-user.js";
 import { createCentralOpenClawRuntimeComparison } from "./lib/central-openclaw-runtime.js";
 import { immutableImageDigest, observedRebuildCandidateBuild, readVerifiedGatewayOpenClawBuild } from "./lib/verified-openclaw-build.js";
-import { normalizeDurableConfigOmissions, reserveDurableRebuild, readDurableRebuildCandidateHome, readDurableRebuildProgress, readSharedRebuildAgentIds, saveDurableRebuild, setDurableRebuildSourceAdmission } from "@octogee/core/durable-user-rebuild";
+import { assertPlannedRebuildReclaim, normalizeDurableConfigOmissions, reserveDurableRebuild, readDurableRebuildCandidateHome, readDurableRebuildProgress, readSharedRebuildAgentIds, saveDurableRebuild, setDurableRebuildSourceAdmission } from "@octogee/core/durable-user-rebuild";
 import { createPlannedRebuildWriters } from "./lib/planned-rebuild-writers.js";
 import type { NativeReturnBackupReaders, NativeReturnVerifiedBackup } from "./lib/held-native-return-backup.js";
 import type { ReconcileHeldNativeOfflineSource } from "./lib/held-native-return-worker.js";
@@ -1909,7 +1909,10 @@ async function allowMigrationWorkerClaim(tx: PlatformStateTransaction, operation
   }
   if (operation.schedulerHandoff?.forwardRecovery && await readNativeReturnTargetDrain(tx, operation)) return false;
   if (operation.schedulerHandoff?.forwardRecovery?.offlineSourceRecovery) return allowOfflineMigrationWorkerClaim(tx, operation, deps);
-  await assertMigrationRestartUnfenced(tx, operation.input);
+  const restoreReclaim = operation.input.durableRebuild === true && operation.input.source === "operator-durable-rebuild"
+    ? () => assertPlannedRebuildReclaim(tx, operation)
+    : undefined;
+  await assertMigrationRestartUnfenced(tx, operation.input, restoreReclaim);
   return true;
 }
 

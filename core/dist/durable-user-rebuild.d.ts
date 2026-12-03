@@ -91,6 +91,7 @@ export declare function saveDurableRebuild(store: PlatformStateStore, input: Dur
     systemConfigCommit: string;
     scheduleSnapshot: unknown;
 }, now: number): Promise<void>;
+export declare function assertPlannedRebuildReclaim(tx: PlatformStateTransaction, op: Stored<OperationRecord>): Promise<void>;
 export declare function reserveDurableRebuild(store: PlatformStateStore, input: DurableRebuildRequest, excludedSource: DurableRebuildExcludedSource, now: number): Promise<DurableRebuildRestore>;
 type SharedRebuildRelease = DurableRebuildRequest["targetRelease"];
 type AutomaticSharedClaim = {

@@ -613,7 +613,7 @@ function restoreDispatchClaim(operation, intent) {
         Array.isArray(attempt.steps) && attempt.steps.some(step => recordOrEmpty(step).name === "restore-target"));
     return candidates.length === 1 ? Number(candidates[0].startedAt) : null;
 }
-function resumedRestoreIntent(current, input) {
+export function resumedRestoreIntent(current, input) {
     const prior = recordOrEmpty(current.operation.restoreAttempt);
     const fence = recordOrEmpty(current.user.fences.restoreFence);
     const identity = ["uid", "slug", "gatewayId", "fromGatewayId", "assignmentEpoch", "operationId"];
