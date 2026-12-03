@@ -3,7 +3,7 @@ import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { describe, expect, it } from "vitest";
 import {
   reserveDurableRebuild, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
-  readDurableRebuildRequest, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, setDurableRebuildSourceAdmission,
+  readDurableRebuildRequest, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
 } from "./durable-user-rebuild.js";
 import { continuousPlacementMigrationOperationId } from "./placement-migrations.js";
 import { acknowledgeUserRestore, readUserRestoreAuthoritySnapshot } from "./fleet-state.js";
@@ -301,7 +301,9 @@ describe("automatic Shared durable source checkpoint", () => {
     const authorizeTarget = (reportRevision = configRevision) => recordAutomaticSharedPreflight(h.store,
       { operationId, claimStartedAt: previous.startedAt! }, { configRevision: reportRevision, skippedSettings: [] }, now);
     const beginExclusion = () => beginAutomaticSharedExclusion(h.store, { operationId, claimStartedAt: previous.startedAt! }, now);
-    return { ...h, save, reserve, authorizeTarget, beginExclusion, selection: { sourceAssignmentEpoch: sourceEpoch,
+    const rollback = (phase: "start" | "complete") => setAutomaticSharedSourceRollback(h.store,
+      { operationId, claimStartedAt: previous.startedAt! }, phase, now + 1);
+    return { ...h, save, reserve, authorizeTarget, beginExclusion, rollback, selection: { sourceAssignmentEpoch: sourceEpoch,
       source: { podUid: sourcePod.uid, podName: sourcePod.name, release: sourceRelease },
       target: { podUid: targetPod.uid, podName: targetPod.name, release: targetRelease },
     } };
@@ -355,6 +357,24 @@ describe("automatic Shared durable source checkpoint", () => {
     expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
     expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "migrating" });
     expect((await h.store.users.records.get(uid))?.gateway?.gatewayId).toBe(fromGatewayId);
+  });
+
+  it("reopens only the original source before exclusion and freezes rollback after exclusion dispatch", async () => {
+    const recovering = await sharedCheckpoint();
+    await recovering.save();
+    await recovering.authorizeTarget();
+    await expect(recovering.rollback("complete")).rejects.toThrow("no dispatch");
+    await expect(recovering.rollback("start")).resolves.toBe(true);
+    await expect(recovering.beginExclusion()).rejects.toThrow("requires its persisted preflight");
+    await expect(recovering.rollback("complete")).resolves.toBe(true);
+    expect(await recovering.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch });
+
+    const forward = await sharedCheckpoint();
+    await forward.save();
+    await forward.authorizeTarget();
+    await forward.beginExclusion();
+    await expect(forward.rollback("start")).resolves.toBe(false);
+    expect(await forward.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
   });
 
   it("refuses stale Git and a cross-tenant schedule before recording a checkpoint", async () => {

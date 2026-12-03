@@ -132,6 +132,9 @@ describe("brokered planned Shared config preflight", () => {
     const artifact = { imageTag: `gateway@sha256:${"e".repeat(64)}`,
       openclawSourceSha: INPUT.targetRelease.openclawSourceSha } as ReleasePayload;
     const targetRelease = { ...INPUT.targetRelease, payloadHash: releasePayloadHash(artifact) };
+    const sourceArtifact = { ...artifact, openclawSourceSha: "f".repeat(40) };
+    const sourceRelease = { ...targetRelease, openclawSourceSha: sourceArtifact.openclawSourceSha, payloadHash: releasePayloadHash(sourceArtifact) };
+    const observedSource = { build: sourceRelease.openclawSourceSha };
     const plannedSharedRestore = { targetPodName: "blue-pod", targetPodUid: "blue-uid" };
     const input = { ...INPUT, migrationId: "mig-planned", fromGatewayId, targetRelease };
     const source = { state: "quiescing", epoch: 7, slug: INPUT.slug, updatedByOperationId: "planned" };
@@ -140,7 +143,7 @@ describe("brokered planned Shared config preflight", () => {
       journal: { operations: { get: vi.fn(async () => ({ status: "running", kind: "migrate-user",
         createdAt: 9_999, startedAt: input.claimStartedAt, origin: "automatic", input: { source: "continuous-placement-policy",
           durableRebuild: true, uid: INPUT.uid, fromGatewayId, toGatewayId, userSlug: INPUT.slug, expectedSourceEpoch: 7,
-          sourcePodUid: "red-uid", plannedSharedRestore, targetRelease },
+          sourcePodUid: "red-uid", sourcePodName: "red-pod", plannedSharedRestore, sourceRelease, targetRelease },
         sourceRuntimeRecovery: { kind: "durable-rebuild", savedAt: 10_050, expectedSystemConfigCommit: COMMIT, sourceEpoch: 7, flushStartedAt: 10_010, workspaceCommits: { workspace: COMMIT } },
       })) } },
       users: { records: { get: vi.fn(async () => ({ slug: INPUT.slug, gateway: { gatewayId: fromGatewayId }, fences: { migration: { operationId: "planned" } },
@@ -148,8 +151,8 @@ describe("brokered planned Shared config preflight", () => {
         scheduleTransfers: { get: vi.fn(async () => ({ migrationId: input.migrationId, sourceGatewayId: fromGatewayId,
           slug: INPUT.slug, targetGatewayId: toGatewayId, nativeExport: { agentIds: [], snapshot: {} }, snapshotAt: 10_050 })) } },
       fleetRegistry: { get: vi.fn(async (id: string) => ({ runtime: "cluster", release: 1,
-        openclawHealthyBuild: targetRelease.openclawSourceSha,
-        kubernetes: { status: "ready", totalPods: 1, readyPods: 1, observedAt: Date.now(), pods: [id === fromGatewayId ? { uid: "red-uid", name: "red-pod" }
+        openclawHealthyBuild: id === fromGatewayId ? observedSource.build : targetRelease.openclawSourceSha,
+        kubernetes: { status: "ready", totalPods: 1, readyPods: 1, observedAt: Date.now() - 100, pods: [id === fromGatewayId ? { uid: "red-uid", name: "red-pod" }
           : { uid: plannedSharedRestore.targetPodUid, name: plannedSharedRestore.targetPodName }] } })) },
       gateways: { assignments: { get: vi.fn(async (id: string) => id === fromGatewayId ? source : null) },
         roots: { get: vi.fn(async (id: string) => root(id)) } },
@@ -161,12 +164,12 @@ describe("brokered planned Shared config preflight", () => {
       json: (body: unknown) => { result.body = body; return res; } } as Response;
     const run = (podUid = "blue-uid") => readBrokeredPlannedSharedConfigPreflight(
       { transaction } as unknown as PlatformStateStore, { kind: "gateway", gatewayId: toGatewayId, podUid, podName: "blue-pod" }, req, res);
-    mocks.artifact.mockResolvedValue(artifact);
+    mocks.artifact.mockImplementation(async (_tx, gatewayId: string) => gatewayId === fromGatewayId ? sourceArtifact : artifact);
     mocks.projects.mockResolvedValue([]);
     mocks.git.mockImplementation(async (_org, endpoint: string) => endpoint.endsWith("/branches/main")
       ? { commit: { id: COMMIT } } : { type: "file", encoding: "base64", content: Buffer.from(JSON.stringify(desired)).toString("base64") });
     mocks.git.mockClear();
-    return { run, result, source, input };
+    return { run, result, source, input, observedSource };
   }
 
   it("denies a replacement pod and a serving source before opening Gitea", async () => {
@@ -185,6 +188,14 @@ describe("brokered planned Shared config preflight", () => {
     expect(result).toEqual({ status: 200, body: { configRevision: COMMIT, agentIds: ["octogee-alice-coach"], desired: {
       agents: { entries: { "octogee-alice-coach": { name: "Alice", identity: { name: "Alice", emoji: "🐙" } } } },
     } } });
+  });
+
+  it("denies a changed installed source build in the same pod before opening Gitea", async () => {
+    const { run, result, observedSource } = fixture();
+    observedSource.build = "a".repeat(40);
+    await run();
+    expect(result.status).toBe(403);
+    expect(mocks.git).not.toHaveBeenCalled();
   });
 
   it("accepts the retained same-operation checkpoint after a new claim", async () => {

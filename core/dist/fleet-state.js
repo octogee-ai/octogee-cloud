@@ -462,7 +462,7 @@ function assertUserRestoreInput(input) {
         throw new UserRestoreAuthorityUnavailableError("user restore identity is invalid");
     }
 }
-async function readUserRestoreAuthority(tx, input) {
+async function readUserRestoreAuthority(tx, input, now) {
     assertUserRestoreInput(input);
     const [user, stored, assignment, gateway] = await Promise.all([
         tx.users.records.get(input.uid),
@@ -485,11 +485,11 @@ async function readUserRestoreAuthority(tx, input) {
     }
     const intent = recordOrEmpty(operation.restoreAttempt);
     if (intent.freshRuntimeStores === true) {
-        await assertFreshUserRestoreRelease(tx, input, { user, operation, gateway, assignment, excludedSource }, intent);
+        await assertFreshUserRestoreRelease(tx, input, { user, operation, gateway, assignment, excludedSource }, intent, now);
     }
     return { user, operation, gateway, assignment, excludedSource };
 }
-async function assertFreshUserRestoreRelease(tx, input, current, intent) {
+async function assertFreshUserRestoreRelease(tx, input, current, intent, now) {
     const { gateway, user, operation, assignment } = current;
     const selected = recordOrEmpty(intent.targetRelease);
     const request = recordOrEmpty(operation.input);
@@ -507,15 +507,45 @@ async function assertFreshUserRestoreRelease(tx, input, current, intent) {
         releasePayloadHash(artifact) !== selected.payloadHash) {
         throw new UserRestoreAuthorityUnavailableError("fresh store restore target release changed");
     }
+    if (gateway.gatewayClass === "shared" && request.durableRebuild === true) {
+        await assertPlannedSharedRestoreWriter(tx, current, { request, fence, intent }, now);
+    }
 }
 function freshRestoreGatewayMatches(gateway, input, request, selected) {
     if (gateway.retirementClaim || gateway.desiredStatus !== "running" ||
         selected.release !== gateway.liveRelease || selected.release !== gateway.desiredRelease)
         return false;
-    if (gateway.gatewayClass === "shared")
-        return request.durableRebuild !== true;
+    if (gateway.gatewayClass === "shared") {
+        return request.durableRebuild !== true || (!gateway.ownerUid && !gateway.builderSlug &&
+            request.source === "continuous-placement-policy" && isDeepStrictEqual(request.targetRelease, selected));
+    }
     return gateway.gatewayClass === "isolated" && request.durableRebuild === true &&
         gateway.ownerUid === input.uid && gateway.builderSlug === input.slug && isDeepStrictEqual(request.targetRelease, selected);
+}
+async function assertPlannedSharedRestoreWriter(tx, current, { request, fence, intent }, now) {
+    const { gateway, operation } = current;
+    const scope = recordOrEmpty(request.plannedSharedRestore);
+    const { targetPodUid, targetPodName } = scope;
+    const published = gateway?.ephemeralWriter;
+    const runtime = gateway ? await tx.fleetRegistry.get(gateway.gatewayId) : null;
+    const release = recordOrEmpty(intent.targetRelease);
+    const publishedMatches = !published || (!published.exclusion && published.podUid === targetPodUid && published.podName === targetPodName);
+    if (![
+        operation.origin === "automatic", typeof targetPodUid === "string", targetPodUid, typeof targetPodName === "string", targetPodName,
+        isDeepStrictEqual(scope, fence.plannedSharedRestore), isDeepStrictEqual(scope, intent.plannedSharedRestore), publishedMatches,
+        runtime?.release === release.release, runtime?.openclawHealthyBuild === release.openclawSourceSha,
+        matchesCurrentSharedRestorePod(runtime, scope, now),
+    ].every(Boolean))
+        throw new UserRestoreAuthorityUnavailableError("planned Shared restore has lost its destination pod");
+}
+function matchesCurrentSharedRestorePod(runtime, scope, now) {
+    const observed = runtime?.kubernetes;
+    const [pod] = observed?.pods ?? [];
+    return Boolean(observed && [
+        runtime?.runtime === "cluster", observed.observedAt <= now, observed.observedAt >= now - GATEWAY_UNREACHABLE_AFTER_MS,
+        observed.status === "ready", observed.totalPods === 1, observed.readyPods === 1, observed.pods?.length === 1,
+        pod?.uid === scope.targetPodUid, pod?.name === scope.targetPodName,
+    ].every(Boolean));
 }
 async function readReservedRebuildSource(tx, input, operation) {
     const assignments = await tx.gateways.assignments.listForUid(input.uid);
@@ -616,7 +646,7 @@ export async function readUserRestoreAuthoritySnapshot(deps, scope) {
             attemptId: fence.attemptId,
             claimStartedAt: operation.startedAt,
         };
-        const current = await readUserRestoreAuthority(tx, input);
+        const current = await readUserRestoreAuthority(tx, input, nowMs(deps));
         const intent = recordOrEmpty(current.operation.restoreAttempt);
         if (current.gateway?.gatewayClass !== "shared" && intent.freshRuntimeStores !== true) {
             throw new UserRestoreAuthorityUnavailableError("user restore requires its assigned recovery gateway");
@@ -642,7 +672,7 @@ function userRestoreOperationFence(input) {
 export async function beginUserRestore(deps, input, options = {}) {
     const now = nowMs(deps);
     return deps.store.transaction({ label: "fleet-state.beginCustomerRestore" }, async (tx) => {
-        const current = await readUserRestoreAuthority(tx, input);
+        const current = await readUserRestoreAuthority(tx, input, now);
         if (options.resume === true) {
             const resumed = resumedRestoreIntent(current, input);
             const intent = { ...recordOrEmpty(current.operation.restoreAttempt), ...resumed };
@@ -664,7 +694,7 @@ export async function beginUserRestore(deps, input, options = {}) {
 export async function acknowledgeUserRestore(deps, input) {
     const now = nowMs(deps);
     await deps.store.transaction({ label: "fleet-state.acknowledgeCustomerRestore" }, async (tx) => {
-        const current = await readUserRestoreAuthority(tx, input);
+        const current = await readUserRestoreAuthority(tx, input, now);
         const attempt = recordOrEmpty(current.operation.restoreAttempt);
         if (attempt.freshRuntimeStores === true) {
             const receipt = recordOrEmpty(attempt.freshRuntimeStoreReceipt);
@@ -694,11 +724,18 @@ async function acknowledgeReservedRebuildPlacement(tx, current, input, attempt, 
     const { uid, fromGatewayId, gatewayId, operationId, assignmentEpoch } = input;
     const migration = user.fences.migration;
     const promotion = attempt.durableRebuildHomePromotion;
-    if (!gateway || !promotion || !excludedSource || migration?.operationId !== operationId) {
+    if (!gateway || !excludedSource || migration?.operationId !== operationId) {
         throw new Error("durable rebuild restore lost its reserved placement");
     }
     assertReservedRebuildLease(user, gateway, attempt);
-    await promoteDurableRebuildHomeInTransaction(tx, input, promotion);
+    if (gateway.gatewayClass === "shared") {
+        assertPlannedSharedRestoreReceipt(attempt);
+    }
+    else {
+        if (!promotion)
+            throw new Error("durable rebuild restore lost its reserved home promotion");
+        await promoteDurableRebuildHomeInTransaction(tx, input, promotion);
+    }
     await tx.gateways.assignments.delete(fromGatewayId, uid, { revision: excludedSource.revision, epoch: excludedSource.epoch, state: ["quiescing"] });
     await tx.gateways.assignments.patch(gatewayId, uid, { state: "serving", updatedAt: now }, { revision: assignment.revision, epoch: assignmentEpoch, state: ["migrating"] });
     const control = resolveUserGatewayControlState({ ...gateway, builderAccess: gateway.builderAccess ?? undefined }, uid);
@@ -706,10 +743,17 @@ async function acknowledgeReservedRebuildPlacement(tx, current, input, attempt, 
         gatewayId, gatewayAssignedAt: now, gatewayProfile: control.gatewayProfile, controlUiEnabled: control.controlUiEnabled,
     }, { gatewayId: fromGatewayId });
     await tx.users.records.setFence(uid, "migration", CLEAR, migration);
-    if (user.activationLease) {
+    if (user.activationLease && gateway.gatewayClass === "isolated") {
         const { leaseId, generation, status } = user.activationLease;
         await tx.users.records.patchActivationLease(uid, { targetGatewayId: gatewayId,
-            ...(promotion.sourcePodUid ? { status: "active" } : {}) }, { leaseId, generation, status: [status] });
+            ...(promotion?.sourcePodUid ? { status: "active" } : {}) }, { leaseId, generation, status: [status] });
+    }
+}
+function assertPlannedSharedRestoreReceipt(attempt) {
+    const { targetPodUid } = recordOrEmpty(attempt.plannedSharedRestore);
+    const receipt = recordOrEmpty(attempt.freshRuntimeStoreReceipt);
+    if (typeof targetPodUid !== "string" || receipt.podUid !== targetPodUid || attempt.durableRebuildHomePromotion !== undefined) {
+        throw new Error("fresh Shared restore receipt does not own the reserved destination");
     }
 }
 function assertReservedRebuildLease(user, target, attempt) {
@@ -717,7 +761,8 @@ function assertReservedRebuildLease(user, target, attempt) {
     const current = lease ? { leaseId: lease.leaseId, generation: lease.generation, status: lease.status,
         targetGatewayId: lease.targetGatewayId ?? null } : null;
     if (!isDeepStrictEqual(current, attempt.rebuildActivationScope) ||
-        (lease && (target.allocation?.leaseId !== lease.leaseId || target.allocation.generation !== lease.generation))) {
+        (lease && target.gatewayClass === "isolated" &&
+            (target.allocation?.leaseId !== lease.leaseId || target.allocation.generation !== lease.generation))) {
         throw new Error("durable rebuild activation lease changed before cutover");
     }
 }

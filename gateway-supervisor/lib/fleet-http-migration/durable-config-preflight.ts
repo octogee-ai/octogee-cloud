@@ -66,8 +66,8 @@ function addHeldMattermostBaseline(baseline: Record<string, unknown>, slug: stri
 async function preflightShared(deps: MigrationHandlerDeps, body: DurableConfigPreflightRequest) {
   const { migrationId, uid, slug, expectedSystemConfigCommit, targetOpenClawSourceSha, disklessShared, plannedShared } = body;
   const scope = plannedShared ?? disklessShared;
-  if (!scope || deps.adapter.isIsolatedGateway?.() !== false || scope.targetRelease?.openclawSourceSha !== targetOpenClawSourceSha ||
-      deps.getMountedUsers?.().includes(slug) !== false) {
+  if (!scope || ![deps.adapter.isIsolatedGateway?.() === false, scope.targetRelease?.openclawSourceSha === targetOpenClawSourceSha,
+    deps.getMountedUsers?.().includes(slug) === false].every(Boolean)) {
     throw new Error("Shared preflight has no unmounted target");
   }
   const broker = createFleetBrokerClient(deps.gatewayId);

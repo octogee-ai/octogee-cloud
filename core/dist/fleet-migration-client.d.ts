@@ -162,6 +162,15 @@ export declare function requestDurableRebuildPreflight(input: {
             payloadHash: string;
         };
     };
+    plannedShared?: {
+        fromGatewayId: string;
+        claimStartedAt: number;
+        targetRelease: {
+            release: number;
+            openclawSourceSha: string;
+            payloadHash: string;
+        };
+    };
     fetch?: typeof globalThis.fetch;
 }): Promise<DurableRebuildPreflightReply>;
 export { reconcileHeldNativeSource } from "./held-native-source-reconcile.js";

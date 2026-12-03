@@ -5,7 +5,7 @@ import { giteaApi } from "@octogee/core/git-host/gitea-client";
 import { workspaceGiteaOrg, systemConfigRepoName } from "@octogee/core/gitea-naming";
 import { readDisklessSharedFreshPreflight, unsettledUserFences, type DisklessSharedRecoveryInput } from "@octogee/core/fleet-state";
 import { collectStoredProjectAgentStates } from "@octogee/core/user-snapshot-mapping";
-import type { PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
+import type { FleetRegistryRecord, PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
 import { portableAgentPreferenceConfig } from "@octogee/shared/types/agent-import";
 import { isValidUsername, projectAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
@@ -181,23 +181,30 @@ export async function readBrokeredIsolatedConfigPreflight(
 
 type PlannedSharedPreflight = DisklessSharedRecoveryInput & { expectedSystemConfigCommit: string };
 
-type SharedPreflightPod = { podName: string; podUid: string };
+type SharedPreflightPod = { podName: string; podUid: string; release: number; build: string | undefined };
 
 async function plannedSharedPod(
   tx: PlatformStateTransaction, gatewayId: string, now: number, role: "source" | "target",
-): Promise<(SharedPreflightPod & { release: number; build: string | undefined }) | null> {
+): Promise<SharedPreflightPod | null> {
   const [root, runtime] = await Promise.all([tx.gateways.roots.get(gatewayId), tx.fleetRegistry.get(gatewayId)]);
-  const writer = root?.ephemeralWriter;
-  const observation = runtime?.kubernetes;
-  const pod = observation?.pods?.[0];
-  const acceptsWork = root?.desiredStatus === "running" || (role === "source" && root?.desiredStatus === "draining");
-  if (root?.gatewayClass !== "shared" || !acceptsWork || root.retirementClaim || root.runtimeRestartFence ||
-      runtime?.runtime !== "cluster" || typeof root.liveRelease !== "number" ||
-      (role === "target" && root.liveRelease !== root.desiredRelease) || runtime.release !== root.liveRelease ||
-      observation?.status !== "ready" || observation.totalPods !== 1 || observation.readyPods !== 1 ||
-      observation.pods?.length !== 1 || observation.observedAt > now || observation.observedAt < now - GATEWAY_UNREACHABLE_AFTER_MS ||
-      !pod?.uid || !pod.name || (writer && (writer.exclusion || pod.uid !== writer.podUid || pod.name !== writer.podName))) return null;
+  if (!root || !runtime || typeof root.liveRelease !== "number") return null;
+  const pod = exactCurrentClusterPod(runtime.kubernetes, now);
+  const writer = root.ephemeralWriter;
+  const acceptsWork = root.desiredStatus === "running" || (role === "source" && root.desiredStatus === "draining");
+  if (!pod || ![root.gatewayClass === "shared", acceptsWork, !root.retirementClaim, !root.runtimeRestartFence,
+    !writer || (!writer.exclusion && pod.uid === writer.podUid && pod.name === writer.podName),
+    runtime.runtime === "cluster", role === "source" || root.liveRelease === root.desiredRelease, runtime.release === root.liveRelease,
+  ].every(Boolean)) return null;
   return { podName: pod.name, podUid: pod.uid, release: root.liveRelease, build: runtime.openclawHealthyBuild };
+}
+
+function exactCurrentClusterPod(observation: FleetRegistryRecord["kubernetes"], now: number) {
+  const [pod] = observation?.pods ?? [];
+  if (!observation || !pod?.uid || !pod.name || ![
+    observation.status === "ready", observation.totalPods === 1, observation.readyPods === 1, observation.pods?.length === 1,
+    observation.observedAt <= now, observation.observedAt >= now - GATEWAY_UNREACHABLE_AFTER_MS,
+  ].every(Boolean)) return null;
+  return { uid: pod.uid, name: pod.name };
 }
 
 function plannedSharedOperationMatches(
@@ -206,16 +213,18 @@ function plannedSharedOperationMatches(
 ) {
   const saved = record(operation?.sourceRuntimeRecovery);
   const journal = record(operation?.input);
-  return operation?.kind === "migrate-user" && operation.origin === "automatic" &&
-    operation.status === "running" && operation.startedAt === input.claimStartedAt && operation.cutoverCommittedAt === undefined &&
-    journal.source === "continuous-placement-policy" && journal.durableRebuild === true &&
-    journal.uid === input.uid && journal.userSlug === input.slug && journal.fromGatewayId === input.fromGatewayId &&
-    journal.toGatewayId === input.toGatewayId && journal.sourcePodUid === from.podUid &&
-    isDeepStrictEqual(journal.plannedSharedRestore, { targetPodUid: to.podUid, targetPodName: to.podName }) &&
-    isDeepStrictEqual(journal.targetRelease, input.targetRelease) &&
-    saved.kind === "durable-rebuild" && Number.isSafeInteger(saved.savedAt) &&
-    Number(saved.savedAt) >= Number(operation.createdAt) && saved.expectedSystemConfigCommit === input.expectedSystemConfigCommit &&
-    saved.sourceEpoch === journal.expectedSourceEpoch;
+  return operation !== null && [
+    operation.kind === "migrate-user", operation.origin === "automatic", operation.status === "running",
+    operation.startedAt === input.claimStartedAt, operation.cutoverCommittedAt === undefined,
+    journal.source === "continuous-placement-policy", journal.durableRebuild === true,
+    journal.uid === input.uid, journal.userSlug === input.slug, journal.fromGatewayId === input.fromGatewayId,
+    journal.toGatewayId === input.toGatewayId, journal.sourcePodUid === from.podUid, journal.sourcePodName === from.podName,
+    isDeepStrictEqual(journal.plannedSharedRestore, { targetPodUid: to.podUid, targetPodName: to.podName }),
+    isDeepStrictEqual(journal.targetRelease, input.targetRelease), saved.kind === "durable-rebuild",
+    saved.sharedSourceRollback === undefined, saved.sharedSourceExclusionStarted === undefined, Number.isSafeInteger(saved.savedAt),
+    Number(saved.savedAt) >= operation.createdAt, saved.expectedSystemConfigCommit === input.expectedSystemConfigCommit,
+    saved.sourceEpoch === journal.expectedSourceEpoch,
+  ].every(Boolean);
 }
 
 async function plannedSharedAuthorizesPreflight(tx: PlatformStateTransaction, bound: GatewayBinding, input: PlannedSharedPreflight) {
@@ -229,20 +238,30 @@ async function plannedSharedAuthorizesPreflight(tx: PlatformStateTransaction, bo
   ]);
   if (!source || !destination || !plannedSharedOperationMatches(operation, input, source, destination) ||
       destination.podUid !== bound.podUid || destination.podName !== bound.podName) return false;
+  const sourceRelease = targetReleaseScope(operation?.input.sourceRelease);
+  if (!sourceRelease || sourceRelease.release !== source.release || sourceRelease.openclawSourceSha !== source.build ||
+      sourceRelease.payloadHash === targetRelease.payloadHash) return false;
+  const sourceArtifact = await readGatewayArtifactInStore(tx, fromGatewayId, sourceRelease.release);
+  if (!artifactMatchesPreflight(sourceArtifact, sourceRelease)) return false;
   const saved = record(operation?.sourceRuntimeRecovery);
   const workspace = user?.workspaceCheckpoint;
-  return user?.slug === slug && user.gateway?.gatewayId === fromGatewayId && user.fences.migration?.operationId === operationId &&
-    unsettledUserFences(user.fences).every(name => name === "migration") && Number(saved.savedAt) <= now &&
-    targetAssignment === null && assignment?.state === "quiescing" && assignment.slug === slug &&
-    assignment.epoch === saved.sourceEpoch && assignment.updatedByOperationId === operationId &&
-    workspace?.gatewayId === fromGatewayId && workspace.assignmentEpoch === assignment.epoch &&
-    workspace.observedAt >= Number(saved.flushStartedAt) && workspace.observedAt <= now &&
-    isDeepStrictEqual(saved.workspaceCommits, workspace.commits) &&
-    transfer?.migrationId === migrationId && transfer.slug === slug && transfer.sourceGatewayId === fromGatewayId &&
-    transfer.targetGatewayId === toGatewayId && transfer.nativeExport !== undefined && transfer.snapshotAt === saved.savedAt &&
-    destination.release === targetRelease.release && destination.build === targetRelease.openclawSourceSha &&
-    artifact?.openclawSourceSha === targetRelease.openclawSourceSha && /@sha256:[a-f0-9]{64}$/.test(artifact.imageTag) &&
-    releasePayloadHash(artifact) === targetRelease.payloadHash;
+  return Boolean(user && assignment && workspace && transfer && [
+    user.slug === slug, user.gateway?.gatewayId === fromGatewayId, user.fences.migration?.operationId === operationId,
+    unsettledUserFences(user.fences).every(name => name === "migration"), Number(saved.savedAt) <= now, targetAssignment === null,
+    assignment.state === "quiescing", assignment.slug === slug, assignment.epoch === saved.sourceEpoch,
+    assignment.updatedByOperationId === operationId, workspace.gatewayId === fromGatewayId, workspace.assignmentEpoch === assignment.epoch,
+    workspace.observedAt >= Number(saved.flushStartedAt), workspace.observedAt <= now,
+    isDeepStrictEqual(saved.workspaceCommits, workspace.commits), transfer.migrationId === migrationId, transfer.slug === slug,
+    transfer.sourceGatewayId === fromGatewayId, transfer.targetGatewayId === toGatewayId,
+    transfer.nativeExport !== undefined, transfer.snapshotAt === saved.savedAt,
+    destination.release === targetRelease.release, destination.build === targetRelease.openclawSourceSha,
+    artifactMatchesPreflight(artifact, targetRelease),
+  ].every(Boolean));
+}
+
+function artifactMatchesPreflight(artifact: Awaited<ReturnType<typeof readGatewayArtifactInStore>>, release: PlannedSharedPreflight["targetRelease"]): boolean {
+  return artifact?.openclawSourceSha === release.openclawSourceSha && /@sha256:[a-f0-9]{64}$/.test(artifact.imageTag) &&
+    releasePayloadHash(artifact) === release.payloadHash;
 }
 
 export async function readBrokeredPlannedSharedConfigPreflight(

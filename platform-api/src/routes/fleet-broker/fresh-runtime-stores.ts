@@ -253,15 +253,19 @@ async function plannedSharedRuntimeIsCurrent(
     readGatewayArtifactInStore(tx, root.gatewayId, release),
     readSharedRebuildAgentIds(tx, user.uid, user.slug),
   ]);
+  const custody = freshSharedExclusionMatches(intent, exclusion, roster);
+  return Boolean(artifact && [artifact.openclawSourceSha === pinned.openclawSourceSha,
+    releasePayloadHash(artifact) === pinned.payloadHash, custody].every(Boolean));
+}
+
+function freshSharedExclusionMatches(intent: Data, exclusion: Data, roster: readonly string[]) {
   const { sourceAnchors } = record(intent.freshRuntimeStoreReceipt);
   if (sourceAnchors !== undefined && !Array.isArray(sourceAnchors)) return false;
   const archivedAgents = (sourceAnchors ?? []).flatMap(value => {
     const anchor = record(value);
     return anchor.kind === "agent" ? [anchor.agentId] : [];
   });
-  return Boolean(artifact && artifact.openclawSourceSha === pinned.openclawSourceSha &&
-    releasePayloadHash(artifact) === pinned.payloadHash &&
-    isDeepStrictEqual(exclusion.excludedAgentIds, [...new Set([...roster, ...archivedAgents])].sort()));
+  return isDeepStrictEqual(exclusion.excludedAgentIds, [...new Set([...roster, ...archivedAgents])].sort());
 }
 
 export async function freshRebuildBlobReader(
@@ -272,12 +276,12 @@ export async function freshRebuildBlobReader(
     if (!root || !runtime || !bound.podUid) return null;
     const uid = root.gatewayClass === "shared" ? (await tx.users.records.findBySlug(slug))?.uid : root.ownerUid;
     const now = Date.now();
-    if (!uid || !currentTargetProfile(root, uid, slug, bound) || !targetWriterIsCurrent(root, runtime, bound, now)) return null;
+    if (!uid || ![currentTargetProfile(root, uid, slug, bound), targetWriterIsCurrent(root, runtime, bound, now)].every(Boolean)) return null;
     const restore = await readFreshBlobRestore(tx, bound, uid, slug);
     if (!restore) return null;
     const { operation, user, assignment, scope } = restore;
-    if (operation.input.durableRebuild !== true || !admittedFreshStoreMode(operation, user?.gateway?.gatewayId, assignment?.state, bound, root) ||
-        !await plannedRuntimeIsCurrent(tx, root, runtime, restore, now)) return null;
+    if (![operation.input.durableRebuild === true, admittedFreshStoreMode(operation, user?.gateway?.gatewayId, assignment?.state, bound, root),
+      await plannedRuntimeIsCurrent(tx, root, runtime, restore, now)].every(Boolean)) return null;
     return await freshStoreSourceExcluded(tx, scope, bound, operation) ? uid : null;
   });
 }

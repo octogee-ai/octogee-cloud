@@ -653,7 +653,7 @@ async function assertFreshUserRestoreRelease(tx: PlatformStateTransaction, input
     throw new UserRestoreAuthorityUnavailableError("fresh store restore target release changed");
   }
   if (gateway.gatewayClass === "shared" && request.durableRebuild === true) {
-    await assertPlannedSharedRestoreWriter(tx, current, request, fence, intent, now);
+    await assertPlannedSharedRestoreWriter(tx, current, { request, fence, intent }, now);
   }
 }
 
@@ -669,24 +669,31 @@ function freshRestoreGatewayMatches(gateway: GatewayRoot, input: UserRestoreInpu
 }
 
 async function assertPlannedSharedRestoreWriter(
-  tx: PlatformStateTransaction, current: UserRestoreAuthority, request: Data, fence: Data, intent: Data, now: number,
+  tx: PlatformStateTransaction, current: UserRestoreAuthority, { request, fence, intent }: { request: Data; fence: Data; intent: Data }, now: number,
 ): Promise<void> {
   const { gateway, operation } = current;
   const scope = recordOrEmpty(request.plannedSharedRestore);
   const { targetPodUid, targetPodName } = scope;
   const published = gateway?.ephemeralWriter;
   const runtime = gateway ? await tx.fleetRegistry.get(gateway.gatewayId) : null;
+  const release = recordOrEmpty(intent.targetRelease);
+  const publishedMatches = !published || (!published.exclusion && published.podUid === targetPodUid && published.podName === targetPodName);
+  if (![
+    operation.origin === "automatic", typeof targetPodUid === "string", targetPodUid, typeof targetPodName === "string", targetPodName,
+    isDeepStrictEqual(scope, fence.plannedSharedRestore), isDeepStrictEqual(scope, intent.plannedSharedRestore), publishedMatches,
+    runtime?.release === release.release, runtime?.openclawHealthyBuild === release.openclawSourceSha,
+    matchesCurrentSharedRestorePod(runtime, scope, now),
+  ].every(Boolean)) throw new UserRestoreAuthorityUnavailableError("planned Shared restore has lost its destination pod");
+}
+
+function matchesCurrentSharedRestorePod(runtime: FleetRegistryRecord | null, scope: Data, now: number): boolean {
   const observed = runtime?.kubernetes;
   const [pod] = observed?.pods ?? [];
-  const release = recordOrEmpty(intent.targetRelease);
-  if (!observed || observed.observedAt > now || observed.observedAt < now - GATEWAY_UNREACHABLE_AFTER_MS || ![
-    operation.origin === "automatic",
-    typeof targetPodUid === "string", targetPodUid, typeof targetPodName === "string", targetPodName,
-    isDeepStrictEqual(scope, fence.plannedSharedRestore), isDeepStrictEqual(scope, intent.plannedSharedRestore),
-    !published || (!published.exclusion && published.podUid === targetPodUid && published.podName === targetPodName),
-    runtime?.runtime === "cluster", runtime?.release === release.release, runtime?.openclawHealthyBuild === release.openclawSourceSha,
-    observed.status === "ready", observed.totalPods === 1, observed.readyPods === 1, observed.pods?.length === 1, pod?.uid === targetPodUid, pod?.name === targetPodName,
-  ].every(Boolean)) throw new UserRestoreAuthorityUnavailableError("planned Shared restore has lost its destination pod");
+  return Boolean(observed && [
+    runtime?.runtime === "cluster", observed.observedAt <= now, observed.observedAt >= now - GATEWAY_UNREACHABLE_AFTER_MS,
+    observed.status === "ready", observed.totalPods === 1, observed.readyPods === 1, observed.pods?.length === 1,
+    pod?.uid === scope.targetPodUid, pod?.name === scope.targetPodName,
+  ].every(Boolean));
 }
 
 async function readReservedRebuildSource(tx: PlatformStateTransaction, input: UserRestoreInput, operation: Data): Promise<Assignment | null> {
