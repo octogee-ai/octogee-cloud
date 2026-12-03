@@ -75,11 +75,18 @@ export const GLM_GATEWAY_VM_RUNTIME_DOC = "runtime";
 export function gatewayVmRuntimeDocPath(gatewayId) {
     return `${GLM_GATEWAYS_COLLECTION}/${gatewayId}/${GLM_GATEWAY_VM_SUBCOLLECTION}/${GLM_GATEWAY_VM_RUNTIME_DOC}`;
 }
+function validRuntimeUserAllocation(identity) {
+    const { leaseId, generation } = identity;
+    return (leaseId === undefined && generation === undefined) ||
+        (typeof leaseId === "string" && leaseId.length > 0 && typeof generation === "number" &&
+            Number.isSafeInteger(generation) && generation > 0);
+}
 export function isRuntimeUserIdentity(value) {
     const identity = value;
     return !!identity && typeof identity === "object" &&
         typeof identity.ownerUid === "string" && identity.ownerUid.length > 0 &&
-        typeof identity.builderSlug === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(identity.builderSlug);
+        typeof identity.builderSlug === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(identity.builderSlug) &&
+        validRuntimeUserAllocation(identity);
 }
 function runtimeBundleImageValid(b) {
     return typeof b.imageRepository === "string" && typeof b.imageTag === "string"

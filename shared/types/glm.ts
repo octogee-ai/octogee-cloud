@@ -265,13 +265,23 @@ export type GatewayVmRuntimeVolume =
 export interface RuntimeUserIdentity {
   ownerUid: string;
   builderSlug: string;
+  leaseId?: string;
+  generation?: number;
+}
+
+function validRuntimeUserAllocation(identity: Partial<RuntimeUserIdentity>): boolean {
+  const { leaseId, generation } = identity;
+  return (leaseId === undefined && generation === undefined) ||
+    (typeof leaseId === "string" && leaseId.length > 0 && typeof generation === "number" &&
+      Number.isSafeInteger(generation) && generation > 0);
 }
 
 export function isRuntimeUserIdentity(value: unknown): value is RuntimeUserIdentity {
   const identity = value as Partial<RuntimeUserIdentity> | null;
   return !!identity && typeof identity === "object" &&
     typeof identity.ownerUid === "string" && identity.ownerUid.length > 0 &&
-    typeof identity.builderSlug === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(identity.builderSlug);
+    typeof identity.builderSlug === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(identity.builderSlug) &&
+    validRuntimeUserAllocation(identity);
 }
 
 export interface GatewayVmRuntimeBundle {

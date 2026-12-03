@@ -1,4 +1,7 @@
 import { createHash } from "node:crypto";
+import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
+import type { FleetRegistryRecord, GatewayRoot } from "@octogee/core/platform-state";
+import { isIsolatedGatewayAllocation } from "@octogee/shared/types/gateway-mutable-config";
 import {
   GATEWAY_DESKTOP_NODE_CONTAINER,
   GATEWAY_DESKTOP_NODE_NAME,
@@ -7,6 +10,7 @@ import {
   GATEWAY_DESKTOP_NODE_IDENTITY_PATH,
   GATEWAY_DESKTOP_NODE_STATE_VOLUME,
   GATEWAY_DESKTOP_RUNTIME_DIR,
+  isRuntimeUserIdentity,
   type GatewayVmDesktop,
   type GatewayVmRuntimeBundle,
   type GatewayVmRuntimeContainer,
@@ -333,11 +337,31 @@ export async function renderVmRuntimeBundle(input: RenderVmRuntimeBundleInput): 
 const PROJECT_MATERIALIZATIONS_VOLUME = "project-materializations";
 const PROJECT_MATERIALIZATIONS_MOUNT = "/work/materialized";
 
+export async function vmBuilderIdentityWithRebuildAllocation(input: {
+  runtime: Pick<FleetRegistryRecord, "vmHome"> | null;
+  previous: Pick<GatewayVmRuntimeBundle, "builderIdentity"> | null;
+  identity: RuntimeUserIdentity | undefined;
+  readRoot: () => Promise<Pick<GatewayRoot, "gatewayClass" | "ownerUid" | "builderSlug" | "allocation"> | null>;
+}): Promise<RuntimeUserIdentity | undefined> {
+  const { identity, previous } = input;
+  const candidate = readDurableRebuildCandidateHome(input.runtime);
+  if (!candidate || (candidate.phase === "promoted" && previous?.builderIdentity?.generation === undefined)) return identity;
+  const root = await input.readRoot();
+  const allocation = root?.allocation;
+  if (!identity || root?.gatewayClass !== "isolated" || root.ownerUid !== candidate.uid ||
+      identity.ownerUid !== candidate.uid || identity.builderSlug !== root.builderSlug ||
+      !isIsolatedGatewayAllocation(allocation) || allocation.claimedByUid !== candidate.uid) {
+    throw new Error("Durable rebuild VM identity lacks its exact owned allocation");
+  }
+  return { ...identity, leaseId: allocation.leaseId, generation: allocation.generation };
+}
+
 function bindUserIdentity(
   identity: RuntimeUserIdentity | undefined,
   containers: GatewayVmRuntimeContainer[],
 ): { builderIdentity?: RuntimeUserIdentity } {
   if (!identity) return {};
+  if (!isRuntimeUserIdentity(identity)) throw new Error("Invalid VM bundle user identity");
   mountUserProjects(identity, containers);
   return { builderIdentity: { ...identity } };
 }
