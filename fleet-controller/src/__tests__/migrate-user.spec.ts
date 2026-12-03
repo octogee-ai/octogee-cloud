@@ -9,7 +9,7 @@ import type { OperationRecord } from "@octogee/core/platform-state";
 import { createMigrateUserHandler, FRESH_TARGET_CONFIG_COMMIT_WAIT_MS } from "../handlers/migrate-user";
 import type { MigrateUserDeps } from "../handlers/migrate-user";
 import type { OperationContext } from "../operation-router";
-import { createMigrationClient, MigrationDrainPendingError, MigrationRpcError, MigrationTransportError, type MigrationClient } from "@octogee/core/fleet-migration-client";
+import { createMigrationClient, MigrationDrainPendingError, MigrationRpcError, MigrationTransportError, SharedRuntimeReentryUnavailableError, type MigrationClient } from "@octogee/core/fleet-migration-client";
 import {
   ADD_USER_DEADLINE_MS,
   MIGRATION_VERIFY_DEFAULT_AGENT_ATTACH_IN_PROGRESS,
@@ -4889,7 +4889,7 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     await store.users.records.setFence(uid, "migration", { state: "moving", operationId, startedAt: 4_200 }, "absent");
     const order: string[] = [];
     const owner: NonNullable<MigrateUserDeps["automaticSharedRuntime"]> = {
-      store, withRuntimeLock: work => work(), podUrl: vi.fn(async gatewayId => gatewayId), sourceRecoveryUrl: vi.fn(async gatewayId => gatewayId),
+      store, withRuntimeLock: work => work(), assertTargetEligibility: vi.fn(async () => undefined), podUrl: vi.fn(async gatewayId => gatewayId), sourceRecoveryUrl: vi.fn(async gatewayId => gatewayId),
       preflight: vi.fn(async () => { order.push("preflight"); return { configRevision: SOURCE_SYSTEM_CONFIG_COMMIT, skippedSettings: [] }; }),
       exclude: vi.fn(async () => {
         const journal = await store.journal.operations.get(operationId);
@@ -4929,6 +4929,26 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     };
     return { h, owner, operation, store, uid, fromGatewayId, toGatewayId, order };
   }
+
+  it("refuses an ineligible target before writing or quiescing the source", async () => {
+    const { h, owner, operation, store, uid, fromGatewayId, toGatewayId } = await fixture();
+    await store.gateways.assignments.patch(fromGatewayId, uid, { state: "serving", updatedByOperationId: null });
+    await store.users.records.setFence(uid, "migration", { clear: true });
+    const unarmed = { ...operation, input: { uid, userSlug: "alice", fromGatewayId, toGatewayId, source: "continuous-placement-policy" } };
+    await store.journal.operations.patch(operation.id, { input: unarmed.input });
+    vi.mocked(h.deps.readUser).mockResolvedValue({ slug: "alice", currentGatewayId: fromGatewayId });
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ epoch: 4, release: 1, assignmentMode: "assigned", gatewayClass: "shared" });
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
+    vi.mocked(owner.assertTargetEligibility).mockRejectedValueOnce(new SharedRuntimeReentryUnavailableError("Shared destination already released this tenant's local runtime"));
+    await expect(createMigrateUserHandler(h.deps)(unarmed, h.ctx)).resolves.toMatchObject({
+      success: false, error: expect.stringContaining("already released"),
+    });
+    expect(owner.assertTargetEligibility).toHaveBeenCalledTimes(1);
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(owner.exclude).not.toHaveBeenCalled();
+    expect((await store.journal.operations.get(operation.id))?.input.durableRebuild).toBeUndefined();
+    expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving" });
+  });
 
   it("restores only the selected tenant and releases effects after atomic acknowledgement", async () => {
     const { h, operation, store, uid, fromGatewayId, toGatewayId, order } = await fixture();

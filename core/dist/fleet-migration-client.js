@@ -103,8 +103,11 @@ async function isUnregisteredActivationReadinessRoute(response, path) {
         "<body>", `<pre>Cannot POST ${path}</pre>`, "</body>", "</html>", "",
     ].join("\n");
 }
-export async function requestDurableRebuildPreflight(input) {
-    const { migrationId, gatewayId, uid, slug, expectedSystemConfigCommit, targetOpenClawSourceSha } = input;
+export class SharedRuntimeReentryUnavailableError extends Error {
+    name = "SharedRuntimeReentryUnavailableError";
+}
+async function postDurableRebuildPreflight(input, body) {
+    const { migrationId, gatewayId } = input;
     const path = `/durable-rebuild-preflight/${encodeURIComponent(gatewayId)}`;
     const post = createSignedGatewayPoster({
         privateKey: input.privateKey,
@@ -114,17 +117,38 @@ export async function requestDurableRebuildPreflight(input) {
     const response = await post({
         gatewayId, transportId: gatewayId, migrationId, path,
         jobId: gatewayScopedJobId(`durable-rebuild-preflight/${migrationId}`, gatewayId),
-        timeoutMs: MIGRATION_VERIFY_TIMEOUT_MS, signal: AbortSignal.timeout(MIGRATION_VERIFY_TIMEOUT_MS),
-        body: { migrationId, uid, slug, gatewayId, expectedSystemConfigCommit, targetOpenClawSourceSha,
-            ...(input.disklessShared ? { disklessShared: input.disklessShared } : {}),
-            ...(input.plannedShared ? { plannedShared: input.plannedShared } : {}),
-            ...(input.isolatedCandidate ? { isolatedCandidate: input.isolatedCandidate } : {}) },
+        timeoutMs: MIGRATION_VERIFY_TIMEOUT_MS, signal: AbortSignal.timeout(MIGRATION_VERIFY_TIMEOUT_MS), body,
     });
     if (!response.ok) {
-        await response.body?.cancel();
+        if (response.status === 409) {
+            const failure = await migrationRpcError(path, response);
+            if (failure.details?.error === "shared_runtime_reentry_unavailable") {
+                throw new SharedRuntimeReentryUnavailableError("Shared destination already released this tenant's local runtime");
+            }
+        }
+        else {
+            await response.body?.cancel();
+        }
         throw new Error(`Target native durable rebuild preflight returned HTTP ${response.status}`);
     }
-    const reply = await readSignedJsonResponse(response, path);
+    return readSignedJsonResponse(response, path);
+}
+export async function assertSharedFreshRuntimeEligibility(input) {
+    const { migrationId, gatewayId, uid, slug, targetPodUid, targetOpenClawSourceSha } = input;
+    const reply = await postDurableRebuildPreflight(input, {
+        migrationId, uid, slug, gatewayId, targetOpenClawSourceSha, sharedEligibility: { targetPodUid },
+    });
+    if (reply?.eligible !== true || reply.targetPodUid !== targetPodUid || reply.targetOpenClawSourceSha !== targetOpenClawSourceSha) {
+        throw new Error("Target native Shared eligibility did not attest the expected destination pod and build");
+    }
+}
+export async function requestDurableRebuildPreflight(input) {
+    const { migrationId, gatewayId, uid, slug, expectedSystemConfigCommit, targetOpenClawSourceSha } = input;
+    const reply = await postDurableRebuildPreflight(input, { migrationId, uid, slug, gatewayId, expectedSystemConfigCommit, targetOpenClawSourceSha,
+        ...(input.disklessShared ? { disklessShared: input.disklessShared } : {}),
+        ...(input.plannedShared ? { plannedShared: input.plannedShared } : {}),
+        ...(input.isolatedCandidate ? { isolatedCandidate: input.isolatedCandidate } : {}),
+    });
     if (reply?.configRevision !== expectedSystemConfigCommit || !Array.isArray(reply.skippedSettings) ||
         reply.skippedSettings.length > 1_000 || !reply.skippedSettings.every(item => item && typeof item.path === "string" &&
         item.path.length > 0 && item.path.length <= 512 && item.reason === "target_rejected")) {

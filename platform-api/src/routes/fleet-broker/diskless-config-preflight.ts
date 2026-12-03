@@ -236,13 +236,11 @@ async function plannedSharedAuthorizesPreflight(tx: PlatformStateTransaction, bo
     tx.gateways.assignments.get(toGatewayId, uid), tx.users.scheduleTransfers.get(uid, migrationId),
     readGatewayArtifactInStore(tx, toGatewayId, targetRelease.release),
   ]);
-  if (!source || !destination || !plannedSharedOperationMatches(operation, input, source, destination) ||
-      destination.podUid !== bound.podUid || destination.podName !== bound.podName) return false;
-  const sourceRelease = targetReleaseScope(operation?.input.sourceRelease);
-  if (!sourceRelease || sourceRelease.release !== source.release || sourceRelease.openclawSourceSha !== source.build ||
-      sourceRelease.payloadHash === targetRelease.payloadHash) return false;
-  const sourceArtifact = await readGatewayArtifactInStore(tx, fromGatewayId, sourceRelease.release);
-  if (!artifactMatchesPreflight(sourceArtifact, sourceRelease)) return false;
+  if (!source || !destination || ![
+    plannedSharedOperationMatches(operation, input, source, destination),
+    destination.podUid === bound.podUid, destination.podName === bound.podName,
+  ].every(Boolean)) return false;
+  if (!await sourceArtifactMatchesPreflight(tx, input, source, operation?.input.sourceRelease)) return false;
   const saved = record(operation?.sourceRuntimeRecovery);
   const workspace = user?.workspaceCheckpoint;
   return Boolean(user && assignment && workspace && transfer && [
@@ -257,6 +255,15 @@ async function plannedSharedAuthorizesPreflight(tx: PlatformStateTransaction, bo
     destination.release === targetRelease.release, destination.build === targetRelease.openclawSourceSha,
     artifactMatchesPreflight(artifact, targetRelease),
   ].every(Boolean));
+}
+
+async function sourceArtifactMatchesPreflight(
+  tx: PlatformStateTransaction, input: PlannedSharedPreflight, source: SharedPreflightPod, recorded: unknown,
+): Promise<boolean> {
+  const release = targetReleaseScope(recorded);
+  if (!release || release.release !== source.release || release.openclawSourceSha !== source.build ||
+      release.payloadHash === input.targetRelease.payloadHash) return false;
+  return artifactMatchesPreflight(await readGatewayArtifactInStore(tx, input.fromGatewayId, release.release), release);
 }
 
 function artifactMatchesPreflight(artifact: Awaited<ReturnType<typeof readGatewayArtifactInStore>>, release: PlannedSharedPreflight["targetRelease"]): boolean {

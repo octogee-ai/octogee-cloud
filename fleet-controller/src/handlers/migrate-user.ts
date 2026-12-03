@@ -55,7 +55,7 @@ import type {
 } from "@octogee/shared/types/fleet-broker";
 import type { OperationContext, OperationHandler, OperationResult } from "../operation-router.js";
 import { vmPreemptionError } from "../operation-retry.js";
-import { MigrationDrainPendingError, MigrationRpcError, MigrationTransportError, type MigrationClient } from "@octogee/core/fleet-migration-client";
+import { MigrationDrainPendingError, MigrationRpcError, MigrationTransportError, SharedRuntimeReentryUnavailableError, type MigrationClient } from "@octogee/core/fleet-migration-client";
 import { heldNativeReturnBlocksDestination, retiredTargetSourceRecovery, sharedRecoveryTargetCleaned, type WorkspaceMigrationPreparationParams, type WorkspaceMigrationRecoveryParams, type WorkspaceMigrationSourcePreparationParams } from "@octogee/core/fleet-state";
 import {
   advanceUserMigrationV2,
@@ -134,10 +134,12 @@ type AutomaticSharedSelection = {
 type AutomaticSharedRuntime = {
   store: PlatformStateStore;
   withRuntimeLock<T>(work: () => Promise<T>): Promise<T>;
+  assertTargetEligibility(input: { gatewayUrl: string; gatewayId: string; migrationId: string; uid: string; slug: string;
+    targetPodUid: string; targetOpenClawSourceSha: string }): Promise<void>;
   podUrl(gatewayId: string, pod: { uid: string; name: string }): Promise<string>;
   sourceRecoveryUrl(gatewayId: string, pod: { uid: string; name: string }, slug: string): Promise<string>;
   preflight(input: { gatewayUrl: string; gatewayId: string; fromGatewayId: string; migrationId: string; uid: string; slug: string;
-    claimStartedAt: number; targetRelease: DurableRebuildRequest["targetRelease"]; expectedSystemConfigCommit: string;
+    claimStartedAt: number; targetPodUid: string; targetRelease: DurableRebuildRequest["targetRelease"]; expectedSystemConfigCommit: string;
   }): Promise<{ configRevision: string; skippedSettings: unknown }>;
   exclude(input: { gatewayId: string; migrationId: string; slug: string; pod: { uid: string; name: string }; agentIds: string[] }): Promise<void>;
 };
@@ -3135,7 +3137,7 @@ async function continueAutomaticSharedRebuild(deps: MigrateUserDeps, owner: Auto
     const gatewayUrl = await owner.podUrl(gatewayId, target);
     const report = await reportNativeReturnStep(deps, ctx, "preflight-target", () => owner.preflight({
       gatewayUrl, gatewayId, fromGatewayId, migrationId, uid, slug, expectedSystemConfigCommit,
-      claimStartedAt: claim.claimStartedAt, targetRelease: input.targetRelease,
+      claimStartedAt: claim.claimStartedAt, targetPodUid: target.uid, targetRelease: input.targetRelease,
     }));
     await recordAutomaticSharedPreflight(owner.store, claim, report, deps.now());
   }
@@ -3232,9 +3234,17 @@ function automaticSharedOwners(deps: MigrateUserDeps, owner: AutomaticSharedRunt
         ({ podName: pod.name, podUid: pod.uid, release: { release: build.release, payloadHash: build.payloadHash, openclawSourceSha: build.openclawSourceSha } });
       const claim = { operationId: operation.id, claimStartedAt: operation.startedAt };
       const selection = { sourceAssignmentEpoch, source: bind(sourceBuild, sourceBuild.observedSharedPod), target: bind(targetBuild, targetBuild.observedSharedPod) };
+      const { uid, userSlug: slug, toGatewayId: gatewayId } = operation.input;
+      if (typeof uid !== "string" || typeof slug !== "string" || typeof gatewayId !== "string") {
+        return failure("automatic Shared rebuild requires the exact policy-selected tenant and destination", false);
+      }
       try {
+        const gatewayUrl = await owner.podUrl(gatewayId, targetBuild.observedSharedPod);
+        await owner.assertTargetEligibility({ gatewayUrl, gatewayId, uid, slug, migrationId: deps.genMigrationId(operation.id),
+          targetPodUid: selection.target.podUid, targetOpenClawSourceSha: targetBuild.openclawSourceSha });
         await owner.withRuntimeLock(() => armAutomaticSharedRebuild(owner.store, claim, selection, deps.now()));
       } catch (error) {
+        if (error instanceof SharedRuntimeReentryUnavailableError) return failure(error.message, false);
         return failure(`automatic Shared durable rebuild pending: status 503: ${errorMessage(error)}`, false);
       }
       return runAutomaticSharedRebuild(deps, owner, operation, ctx);

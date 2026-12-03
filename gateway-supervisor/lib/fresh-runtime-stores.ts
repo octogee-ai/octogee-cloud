@@ -144,3 +144,37 @@ export async function assertHeldFreshConfig(): Promise<void> {
     throw new Error("Fresh isolated restore requires a held gateway with only the local anchor and all effects disabled");
   }
 }
+
+function sharedReleasedTenantMarker(stateDir: string, podUid: string, slug: string): string {
+  const key = createHash("sha256").update(JSON.stringify([podUid, slug])).digest("hex");
+  return path.join(stateDir, ".released-shared-runtime", key);
+}
+
+export async function recordReleasedSharedRuntimeTenant(stateDir: string, podUid: string, slug: string): Promise<void> {
+  const marker = sharedReleasedTenantMarker(stateDir, podUid, slug);
+  await assertUserStorePath(stateDir, marker);
+  await fs.mkdir(path.dirname(marker), { recursive: true, mode: 0o700 });
+  try {
+    await fs.writeFile(marker, "released\n", { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    await assertUserStorePath(stateDir, marker);
+  }
+}
+
+export class SharedRuntimeAlreadyReleasedError extends Error {
+  override name = "SharedRuntimeAlreadyReleasedError";
+}
+
+export async function assertSharedFreshRuntimeEligibility(stateDir: string, podUid: string, slug: string): Promise<void> {
+  const marker = sharedReleasedTenantMarker(stateDir, podUid, slug);
+  await assertUserStorePath(stateDir, marker);
+  if (!await absent(marker)) throw new SharedRuntimeAlreadyReleasedError("Shared destination already released this tenant's local runtime");
+  const root = path.join(stateDir, "agents");
+  await assertUserStorePath(stateDir, root);
+  const names = await fs.readdir(root).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  });
+  await assertNoLocalAgentStores(stateDir, names.filter(id => agentIdBelongsToSlug(id, slug)));
+}

@@ -49,3 +49,20 @@ describe("fresh runtime Native store preparation", () => {
     } finally { await f.cleanup(); }
   });
 });
+
+
+describe("same Pod former tenant store eligibility", () => {
+  it("retains a tenant's store release refusal for the same pod only", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "shared-reentry-"));
+    try {
+      const { assertSharedFreshRuntimeEligibility, recordReleasedSharedRuntimeTenant } = await import("../lib/fresh-runtime-stores.js");
+      await expect(assertSharedFreshRuntimeEligibility(root, "pod-one", "alice")).resolves.toBeUndefined();
+      await recordReleasedSharedRuntimeTenant(root, "pod-one", "alice");
+      await expect(assertSharedFreshRuntimeEligibility(root, "pod-one", "alice")).rejects.toThrow("released");
+      await expect(assertSharedFreshRuntimeEligibility(root, "pod-two", "alice")).resolves.toBeUndefined();
+      await expect(assertSharedFreshRuntimeEligibility(root, "pod-one", "bob")).resolves.toBeUndefined();
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+});

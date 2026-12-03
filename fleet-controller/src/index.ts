@@ -306,7 +306,7 @@ import {
   operatorKeyIdentityFromEnvironment,
   type IdentityProvider,
 } from "@octogee/core/identity-provider";
-import { createMigrationClient, requestDurableRebuildPreflight } from "@octogee/core/fleet-migration-client";
+import { assertSharedFreshRuntimeEligibility, createMigrationClient, requestDurableRebuildPreflight } from "@octogee/core/fleet-migration-client";
 import { strandedSourceGatewayCalls } from "@octogee/core/stranded-source-restore";
 import {
   userMigrationV2GatewayRootFence,
@@ -3322,6 +3322,7 @@ async function buildHandlers(
   const migrateUser = createMigrateUserHandler({
     automaticSharedRuntime: {
       store, withRuntimeLock: runGatewayRuntimeExclusive,
+      assertTargetEligibility: input => assertSharedFreshRuntimeEligibility({ ...input, privateKey }),
       podUrl: (gatewayId, pod) => automaticSharedPod(gatewayId, pod).then(current => fleetPodUrl(current.podIP)),
       sourceRecoveryUrl: async (gatewayId, pod, slug) => {
         const endpoint = await automaticSharedPod(gatewayId, pod);
@@ -3331,9 +3332,9 @@ async function buildHandlers(
         }
         return fleetPodUrl(endpoint.podIP);
       },
-      preflight: ({ gatewayUrl, gatewayId, fromGatewayId, migrationId, uid, slug, claimStartedAt, targetRelease, expectedSystemConfigCommit }) =>
+      preflight: ({ gatewayUrl, gatewayId, fromGatewayId, migrationId, uid, slug, claimStartedAt, targetPodUid, targetRelease, expectedSystemConfigCommit }) =>
         requestDurableRebuildPreflight({ gatewayUrl, privateKey, gatewayId, migrationId, uid, slug, expectedSystemConfigCommit,
-          targetOpenClawSourceSha: targetRelease.openclawSourceSha, plannedShared: { fromGatewayId, claimStartedAt, targetRelease } }),
+          targetOpenClawSourceSha: targetRelease.openclawSourceSha, plannedShared: { fromGatewayId, claimStartedAt, targetPodUid, targetRelease } }),
       exclude: ({ gatewayId, slug, migrationId, pod, agentIds }) => runGatewayRuntimeExclusive(async () => {
         const before = await automaticSharedPod(gatewayId, pod);
         await callUnmountRpc(store, { privateKey, gatewayId, gatewayUrl: fleetPodUrl(before.podIP), slug, migrationId, log: logFn,
