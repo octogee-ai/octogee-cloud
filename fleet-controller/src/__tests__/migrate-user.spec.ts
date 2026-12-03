@@ -3362,6 +3362,45 @@ describe("planned durable rebuild", () => {
     expect(h.deps.readOpenClawBuild).toHaveBeenCalledWith("gw-green", 2, false, { phase: "restoring", migrationId: "mig-op-1" });
   });
 
+  it.each(["transport", "http", "lost-authority"] as const)(
+    "adds sanitized isolated startup evidence only for active-authority %s failure", async scenario => {
+      const h = fixture();
+      const response = Response.json({
+        ready: false, openclawUp: true, brokerProfilesSettled: false, dashboardBridgeReady: true,
+        projectedTokenFresh: true, runtimeStatus: "booting", prelaunchState: "starting",
+        error: "private-detail", unrelated: "private-detail",
+      }, { status: 503 });
+      const fetchStartup = vi.fn(async () => response);
+      vi.stubGlobal("fetch", fetchStartup);
+      try {
+        const original = scenario === "http" ? new MigrationRpcError("existing RPC rejection", { status: 500 }) :
+          new MigrationTransportError("existing restore transport failure", { cause: new Error("private transport cause") });
+        vi.mocked(h.client.restoreTarget).mockImplementation(async request => {
+          if (scenario === "lost-authority") vi.mocked(h.deps.readDisklessRestoreAuthority!).mockResolvedValue(undefined);
+          expect(request.gatewayId).toBe("gw-green");
+          throw original;
+        });
+        const result = await createMigrateUserHandler(h.deps)(h.op, h.ctx);
+        expect(result).toMatchObject({ success: false, output: { durableRebuildFencePending: true } });
+        expect(result.error).toContain(original.message);
+        expect(result.error).not.toContain("private");
+        if (scenario === "transport") {
+          expect(fetchStartup).toHaveBeenCalledExactlyOnceWith(new URL("http://gw-green.svc:3003/startup-ready"),
+            expect.objectContaining({ method: "GET", redirect: "error", signal: expect.any(AbortSignal) }));
+          expect(result.error).toContain("startup-ready HTTP 503");
+          expect(result.error).toContain("brokerProfilesSettled=false");
+          expect(result.error).toContain("prelaunchState=starting");
+          expect(result.error).toContain("runtimeStatus=booting");
+        } else {
+          expect(fetchStartup).not.toHaveBeenCalled();
+          expect(result.error).not.toContain("startup-ready");
+        }
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
+
   it.each([true, false])("uses the private retry proof only after exact restore authority (%s)", async sameClaim => {
     const h = fixture();
     vi.mocked(h.rebuild.readProgress).mockResolvedValue({ saved: true, reserved: true, restorePending: true, writers: h.writers });
