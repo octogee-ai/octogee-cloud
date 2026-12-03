@@ -176,6 +176,7 @@ export function operatorIsolatedGatewayConfig(input: {
   sizingKey: string;
   sizingTier: SizingTier;
   allocationId: string;
+  allocationGeneration?: number;
 }): GatewayMutableConfig {
   return {
     configSchemaVersion: 1,
@@ -201,7 +202,7 @@ export function operatorIsolatedGatewayConfig(input: {
       kind: ISOLATED_ALLOCATION_KIND,
       schemaVersion: 1,
       leaseId: input.allocationId,
-      generation: 1,
+      generation: input.allocationGeneration ?? 1,
       claimedByUid: input.uid,
     },
   };

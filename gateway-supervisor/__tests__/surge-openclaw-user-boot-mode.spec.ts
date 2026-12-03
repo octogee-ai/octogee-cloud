@@ -13,6 +13,13 @@ function claimed(overrides: Partial<ClaimedUserIdentity> = {}): UserIdentity {
 const authority = JSON.stringify(["b-x", "uid-bob", "bob", "operator-bob-1", 1]);
 
 describe("an isolated gateway's user boot mode", () => {
+  it("keeps a fresh durable rebuild candidate held without legacy prelaunch", async () => {
+    const readIdentity = async (): Promise<UserIdentity> => claimed({ bootMode: "durable-rebuild-held" });
+    await expect(userBootMode({ env: COMPUTER, readIdentity })).resolves.toMatchObject({
+      prelaunchBoot: false, durableRebuildHeld: true,
+    });
+  });
+
   it("prelaunches an isolated computer when the broker says its user is still served elsewhere", async () => {
     const readIdentity = vi.fn(async () => claimed({ bootMode: "prelaunch" }));
 

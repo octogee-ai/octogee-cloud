@@ -1,3 +1,4 @@
+import { builderHasDurableReleaseSelection, EnvironmentBuilderRolloutConflictError } from "./environment-builder-rollout.js";
 import { isDeepStrictEqual } from "node:util";
 import { isGatewayDesiredDoc, isReleasePayload, releasePayloadHash, } from "@octogee/shared/types/gateway-releases";
 import { projectGatewayMutableConfigForGateway, } from "@octogee/shared/types/gateway-mutable-config";
@@ -82,6 +83,9 @@ function releasePayloadFor(args) {
 export async function appendGatewayRelease(store, args) {
     return store.transaction({ label: "gateway-release.append" }, async (transaction) => {
         const current = currentRootForAppend(await transaction.gateways.roots.get(args.gateway.gatewayId), args);
+        if (args.environmentBuilderOwnerUid) {
+            await assertEnvironmentBuilderRolloutAllowed(transaction, current, args.environmentBuilderOwnerUid);
+        }
         await assertGatewayRuntimeMutationUnfencedInStore(transaction, args.gateway.gatewayId);
         const release = current.latestRelease + 1;
         await assertStoredReleaseIsNew(transaction, args.gateway.gatewayId, release);
@@ -89,6 +93,14 @@ export async function appendGatewayRelease(store, args) {
         const operationId = await appendStoredGatewayRelease(transaction, args, { release, payload });
         return { release, operationId };
     });
+}
+async function assertEnvironmentBuilderRolloutAllowed(transaction, current, ownerUid) {
+    if (current.gatewayClass !== "isolated" || current.ownerUid !== ownerUid) {
+        throw new EnvironmentBuilderRolloutConflictError("Builder rollout owner has changed");
+    }
+    if (await builderHasDurableReleaseSelection(transaction, ownerUid)) {
+        throw new EnvironmentBuilderRolloutConflictError("Builder has an accepted durable release selection");
+    }
 }
 function rolloutOperation(args, release, payload) {
     return {
@@ -99,7 +111,9 @@ function rolloutOperation(args, release, payload) {
         createdAt: args.now,
         startedAt: null,
         completedAt: null,
-        input: rolloutOperationInput(args.gateway.gatewayId, release, gatewayArtifactFromReleasePayload(payload)),
+        input: { ...rolloutOperationInput(args.gateway.gatewayId, release, gatewayArtifactFromReleasePayload(payload)),
+            ...(args.environmentBuilderOwnerUid ? { uid: args.environmentBuilderOwnerUid, environmentRollout: true } : {}) },
+        ...(args.environmentBuilderOwnerUid ? { inputUid: args.environmentBuilderOwnerUid } : {}),
         steps: [],
         gatewayId: args.gateway.gatewayId,
     };

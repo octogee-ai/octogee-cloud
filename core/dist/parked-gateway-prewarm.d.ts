@@ -20,6 +20,7 @@ export declare function enqueueParkedGatewayPrewarm(store: PlatformStateStore, r
 type GuestReleaseRequest = Omit<ParkedGatewayPrewarmRequest, "bootImageId" | "sourceSha">;
 export type ParkedGuestReleaseRequest = GuestReleaseRequest & {
     sourceSha: string;
+    environmentRollout?: true;
 };
 type DemandGuestReleaseRequest = GuestReleaseRequest & {
     demandSource: DemandGuestSource;

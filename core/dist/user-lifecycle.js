@@ -115,7 +115,7 @@ async function restoreUserRuntimeFromSnapshotInner(adapter, snapshot, opts) {
     const markStep = opts.markStep ?? (() => { });
     const { slug, uid } = snapshot;
     const startedAt = Date.now();
-    adapter.log(`[restore:${slug}] starting durable restore for migration (repoUrl=${snapshot.repoUrl ? "set" : "empty"}, projects=${snapshot.projects?.length ?? 0})`);
+    adapter.log(`[restore:${slug}] starting durable restore for migration`);
     throwIfAborted(signal, uid);
     markStep("ssh-key");
     steps.push(...(await ensureSshKeyAndGitea(adapter, slug, true)));
@@ -157,16 +157,18 @@ async function restoreUserRuntimeFromSnapshotInner(adapter, snapshot, opts) {
     steps.push(...reassertSteps);
     const convergedState = CONVERGED_STATE_STEPS.every((step) => reassertSteps.includes(step));
     throwIfAborted(signal, uid);
-    markStep(VERIFY_CHANNEL_READY);
-    await verifyChannelReady(adapter, slug, verifyTimeoutMs);
-    steps.push(VERIFY_CHANNEL_READY);
-    throwIfAborted(signal, uid);
-    const admittedSnapshot = {
-        ...snapshot,
-        projectAgents: snapshot.projectAgents?.filter((agent) => !projectClones.pending.includes(agent.projectId)),
-    };
-    if (!await adapter.projectAgentsHealthy(admittedSnapshot)) {
-        throw new Error(`[restore:${slug}] project agents are not connected to their configured channels`);
+    if (!opts.deferRuntimeVerification) {
+        markStep(VERIFY_CHANNEL_READY);
+        await verifyChannelReady(adapter, slug, verifyTimeoutMs);
+        steps.push(VERIFY_CHANNEL_READY);
+        throwIfAborted(signal, uid);
+        const admittedSnapshot = {
+            ...snapshot,
+            projectAgents: snapshot.projectAgents?.filter((agent) => !projectClones.pending.includes(agent.projectId)),
+        };
+        if (!await adapter.projectAgentsHealthy(admittedSnapshot)) {
+            throw new Error(`[restore:${slug}] project agents are not connected to their configured channels`);
+        }
     }
     throwIfAborted(signal, uid);
     if (!opts.keepSourceQuiescing) {

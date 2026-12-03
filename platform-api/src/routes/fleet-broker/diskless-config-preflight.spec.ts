@@ -1,0 +1,126 @@
+import type { Request, Response } from "express";
+import type { PlatformStateStore } from "@octogee/core/platform-state";
+import { releasePayloadHash, type ReleasePayload } from "@octogee/shared/types/gateway-releases";
+import { describe, expect, it, vi } from "vitest";
+import { readBrokeredDisklessConfigPreflight, readBrokeredIsolatedConfigPreflight } from "./diskless-config-preflight.js";
+
+const COMMIT = "a".repeat(40);
+const INPUT = { uid: "uid-alice", slug: "alice", migrationId: "mig-spot", fromGatewayId: "builder-alice",
+  expectedSystemConfigCommit: COMMIT, claimStartedAt: 10_000,
+  targetRelease: { release: 1, payloadHash: "b".repeat(64), openclawSourceSha: "c".repeat(40) } };
+const desired = { agents: { entries: {
+  "octogee-alice-coach": { name: "Alice", workspace: "/old/host/path", identity: { name: "Alice", emoji: "🐙", theme: "old" } },
+  "octogee-other-coach": { name: "Other" },
+} }, channels: { mattermost: { botToken: "private" } } };
+const mocks = vi.hoisted(() => ({ read: vi.fn(), git: vi.fn(), projects: vi.fn(), artifact: vi.fn() }));
+vi.mock("@octogee/core/fleet-state", async (source) => ({ ...await source<object>(), readDisklessSharedFreshPreflight: mocks.read }));
+vi.mock("@octogee/core/gateway-live-release", () => ({ readGatewayArtifactInStore: mocks.artifact }));
+vi.mock("@octogee/core/git-host/gitea-client", () => ({ giteaApi: mocks.git }));
+vi.mock("@octogee/core/user-snapshot-mapping", () => ({ collectStoredProjectAgentStates: mocks.projects }));
+
+async function call(podUid: string) {
+  const result = { status: 200, body: undefined as unknown };
+  const req = { body: { disklessConfigPreflight: INPUT } } as Request;
+  const res = { status: (code: number) => { result.status = code; return res; },
+    json: (body: unknown) => { result.body = body; return res; } } as Response;
+  await readBrokeredDisklessConfigPreflight({} as PlatformStateStore,
+    { kind: "gateway", gatewayId: "shared-blue", podUid, podName: "gateway-shared-blue" }, req, res);
+  return result;
+}
+
+describe("brokered Shared diskless config preflight", () => {
+  it("never reads Gitea for a different Shared pod", async () => {
+    mocks.git.mockReset();
+    mocks.read.mockResolvedValue({ configRevision: COMMIT, targetPodUid: "current" });
+    expect((await call("other")).status).toBe(403);
+    expect(mocks.git).not.toHaveBeenCalled();
+  });
+
+  it("limits acknowledged config to the exact tenant's portable fields", async () => {
+    mocks.read.mockResolvedValue({ configRevision: COMMIT, targetPodUid: "current" });
+    mocks.projects.mockResolvedValue([]);
+    mocks.git.mockImplementation(async (_org, endpoint: string) => endpoint.endsWith("/branches/main")
+      ? { commit: { id: COMMIT } }
+      : { type: "file", encoding: "base64", content: Buffer.from(JSON.stringify(desired)).toString("base64") });
+    expect(await call("current")).toEqual({ status: 200, body: {
+      configRevision: COMMIT, agentIds: ["octogee-alice-coach"], desired: { agents: { entries: {
+        "octogee-alice-coach": { name: "Alice", identity: { name: "Alice", emoji: "🐙" } },
+      } } },
+    } });
+  });
+});
+
+describe("brokered isolated candidate preflight", () => {
+  function isolatedCandidate() {
+    const gatewayId = "builder-alice-target";
+    const targetInstanceId = "123";
+    const artifact = { openclawSourceSha: INPUT.targetRelease.openclawSourceSha } as ReleasePayload;
+    const targetRelease = { ...INPUT.targetRelease, payloadHash: releasePayloadHash(artifact) };
+    const sourceAssignmentEpoch = 7;
+    const candidate = { uid: INPUT.uid, phase: "preparing", instanceId: targetInstanceId,
+      sourceGatewayId: INPUT.fromGatewayId, sourceAssignmentEpoch, targetRelease,
+      home: { projectId: "local-test", zone: "local-test-a", name: "candidate", id: "1", sizeGb: 10, diskType: "pd-balanced",
+        source: "projects/local-test/zones/local-test-a/disks/candidate" } };
+    const user = { slug: INPUT.slug, gateway: { gatewayId: INPUT.fromGatewayId }, fences: {} };
+    const tx = {
+      users: { records: { get: vi.fn(async () => user) } },
+      fleetRegistry: { get: vi.fn(async (id: string) => id === INPUT.fromGatewayId
+        ? { runtime: "gce-vm", heartbeat: { configStatus: { state: "clean", acceptedCommit: COMMIT } } }
+        : { runtime: "gce-vm", vm: { instanceId: targetInstanceId }, release: targetRelease.release,
+          heartbeat: { openclawProcess: { state: "held", migrationId: null }, mountedCustomers: [] },
+          vmHome: { durableRebuildCandidate: candidate } }) },
+      gateways: {
+        assignments: { get: vi.fn(async () => ({ slug: INPUT.slug, state: "serving", epoch: sourceAssignmentEpoch })),
+          isEmpty: vi.fn(async () => true) },
+        roots: { get: vi.fn(async () => ({ gatewayClass: "isolated", ownerUid: INPUT.uid, builderSlug: INPUT.slug,
+          allocation: { claimedByUid: INPUT.uid }, liveRelease: targetRelease.release, desiredRelease: targetRelease.release })) },
+      },
+    };
+    const transaction = vi.fn(async (_opts, callback) => callback(tx));
+    const req = { body: { isolatedConfigPreflight: { ...INPUT, sourceAssignmentEpoch, targetInstanceId, targetRelease } } } as Request;
+    const result = { status: 200, body: undefined as unknown };
+    const res = { status: (code: number) => { result.status = code; return res; },
+      json: (body: unknown) => { result.body = body; return res; } } as Response;
+    const run = (instanceId = targetInstanceId) => readBrokeredIsolatedConfigPreflight(
+      { transaction } as unknown as PlatformStateStore, { kind: "gateway", gatewayId, ownerUid: INPUT.uid, podUid: "bound",
+        podName: `octogee-gateway-${gatewayId}-vm-${instanceId}` }, req, res);
+    mocks.artifact.mockResolvedValue(artifact);
+    mocks.projects.mockResolvedValue([]);
+    const stored = { ...desired, agents: { ...desired.agents, defaults: { timeoutSeconds: 120, model: { primary: "private" } } } };
+    mocks.git.mockImplementation(async (_org, endpoint: string) => endpoint.endsWith("/branches/main")
+      ? { commit: { id: COMMIT } } : { type: "file", encoding: "base64", content: Buffer.from(JSON.stringify(stored)).toString("base64") });
+    mocks.git.mockClear();
+    return { run, result, transaction, user };
+  }
+
+  it("denies a different VM incarnation before opening Gitea", async () => {
+    const { run, result, transaction } = isolatedCandidate();
+    await run("321");
+    expect(result.status).toBe(403);
+    expect(transaction).not.toHaveBeenCalled();
+    expect(mocks.git).not.toHaveBeenCalled();
+  });
+
+  it("supplies only the pinned owner's portable agent and default preferences", async () => {
+    const { run, result, transaction } = isolatedCandidate();
+    await run();
+    expect(result).toEqual({ status: 200, body: { configRevision: COMMIT, agentIds: ["octogee-alice-coach"], desired: {
+      agents: { entries: { "octogee-alice-coach": { name: "Alice", identity: { name: "Alice", emoji: "🐙" } } },
+        defaults: { timeoutSeconds: 120 } },
+    } } });
+    expect(transaction).toHaveBeenCalledTimes(2);
+    expect(mocks.git).toHaveBeenCalledWith(expect.any(String), expect.stringContaining(`ref=${COMMIT}`), "GET", undefined, expect.anything());
+  });
+
+  it("withholds the preferences when a source fence appears during the pinned Git read", async () => {
+    const { run, result, user } = isolatedCandidate();
+    mocks.git.mockImplementation(async (_org, endpoint: string) => {
+      if (endpoint.endsWith("/branches/main")) return { commit: { id: COMMIT } };
+      user.fences = { restoreFence: {} };
+      return { type: "file", encoding: "base64", content: Buffer.from(JSON.stringify(desired)).toString("base64") };
+    });
+    await run();
+    expect(result.status).toBe(403);
+    expect(result.body).not.toHaveProperty("desired");
+  });
+});

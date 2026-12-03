@@ -21,6 +21,11 @@ function releaseIdentity(payload) {
 export function hasCompleteGuestRelease(payload) {
     return releaseIdentity(payload) !== null;
 }
+export function sameIsolatedOpenClawBuild(current, target) {
+    const live = releaseIdentity(current);
+    const next = releaseIdentity(target);
+    return live !== null && next !== null && live.gateway === next.gateway && live.openclaw === next.openclaw;
+}
 export function guestReleaseImagesMatch(installed, desired) {
     const old = releaseIdentity(installed);
     const next = releaseIdentity(desired);

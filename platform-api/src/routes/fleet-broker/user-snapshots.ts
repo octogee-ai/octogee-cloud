@@ -17,6 +17,7 @@ import { configuredUserCredentialBootstrapAllowed, projectGatewayMutableConfigFo
 import { revisionIdFromGatewayPodName } from "../../lib/gateway-pod-revision.js";
 import { FORBIDDEN, type GatewayBinding, assignedUser, boundGateway, configuredUserBootstrapRequest, findAssignedUidBySlug, gitKeyHolder, resolveAssignedUsersRevisionGate, respondInvalidRevision } from "./auth.js";
 import type { ResolvedFleetBrokerRouteDeps } from "./deps.js";
+import { readBrokeredDisklessConfigPreflight, readBrokeredIsolatedConfigPreflight } from "./diskless-config-preflight.js";
 import { readUserAccountDocument, stringAt, userCarriesAgentId } from "./shared.js";
 
 const SNAPSHOT_SERVICE_READ_MS = 3_000;
@@ -135,6 +136,55 @@ function installAssignmentWatchRoute(router: Router, store: PlatformStateStore):
       return;
     }
     streamAssignmentChanges(req, res, store, bound.gatewayId, (message) => logger.error(message));
+  });
+}
+
+function installUserSnapshotRoute(router: Router, deps: ResolvedFleetBrokerRouteDeps): void {
+  const { records, store } = deps;
+  router.post("/user-snapshot", async (req, res) => {
+    const bound = boundGateway(req, res);
+    if (!bound) return;
+    if (req.body?.isolatedConfigPreflight !== undefined) {
+      return readBrokeredIsolatedConfigPreflight(store, bound, req, res);
+    }
+    if (req.body?.disklessConfigPreflight !== undefined) {
+      return readBrokeredDisklessConfigPreflight(store, bound, req, res);
+    }
+    const uid = typeof req.body?.uid === "string" ? req.body.uid : "";
+    if (!uid) {
+      res.status(400).json({ error: "uid_required" });
+      return;
+    }
+    const admission = await userSnapshotAdmission(store, bound.gatewayId, bound.podName, uid);
+    if (!admission) {
+      res.status(403).json(FORBIDDEN);
+      return;
+    }
+    const { userRecord, gatewayData } = admission;
+    if (!userRecord.slug) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    const policies = await hostedRuntimePolicies(deps.readRuntimePolicies, [uid], bound.gatewayId, res);
+    if (policies === null) return;
+    const snapshot = await loadSnapshot(
+      deps,
+      userRecord,
+      await readUserAccountDocument(records, uid),
+      {
+        gatewayId: bound.gatewayId,
+        modelDials: {
+          freeTierModelRef: (await deps.resolveHouseModel()).ref,
+          userAgentDefault: await deps.resolveUserAgentDefault(),
+        },
+        gatewayData,
+      },
+    );
+    if (!snapshot) {
+      res.status(404).json({ error: "not_found" });
+      return;
+    }
+    res.json({ user: { ...snapshot, ...policies?.get(uid), ...(await snapshotProvisioning(uid, bound, gatewayData, deps)) } });
   });
 }
 
@@ -262,45 +312,7 @@ export function installSnapshotRoutes(
     res.status(204).end();
   });
 
-  router.post("/user-snapshot", async (req, res) => {
-    const bound = boundGateway(req, res);
-    if (!bound) return;
-    const uid = typeof req.body?.uid === "string" ? req.body.uid : "";
-    if (!uid) {
-      res.status(400).json({ error: "uid_required" });
-      return;
-    }
-    const admission = await userSnapshotAdmission(store, bound.gatewayId, bound.podName, uid);
-    if (!admission) {
-      res.status(403).json(FORBIDDEN);
-      return;
-    }
-    const { userRecord, gatewayData } = admission;
-    if (!userRecord.slug) {
-      res.status(404).json({ error: "not_found" });
-      return;
-    }
-    const policies = await hostedRuntimePolicies(deps.readRuntimePolicies, [uid], bound.gatewayId, res);
-    if (policies === null) return;
-    const snapshot = await loadSnapshot(
-      deps,
-      userRecord,
-      await readUserAccountDocument(records, uid),
-      {
-        gatewayId: bound.gatewayId,
-        modelDials: {
-          freeTierModelRef: (await deps.resolveHouseModel()).ref,
-          userAgentDefault: await deps.resolveUserAgentDefault(),
-        },
-        gatewayData,
-      },
-    );
-    if (!snapshot) {
-      res.status(404).json({ error: "not_found" });
-      return;
-    }
-    res.json({ user: { ...snapshot, ...policies?.get(uid), ...(await snapshotProvisioning(uid, bound, gatewayData, deps)) } });
-  });
+  installUserSnapshotRoute(router, deps);
 
   router.post("/reconcile-project-coach-membership", async (req, res) => {
     const bound = boundGateway(req, res);

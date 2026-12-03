@@ -18,7 +18,7 @@ interface BlobMaterialization {
 }
 export interface ProjectBlobHydrationClient {
   workspaceManifestReadUrl(input: { slug: string; projectSlug?: string }): Promise<FleetBrokerBlobSignedUrl>;
-  blobMaterializationReadUrl(input: { slug: string; path: string; size: number; sha256?: string }): Promise<BlobMaterialization>;
+  blobMaterializationReadUrl(input: { slug: string; path: string; size: number; sha256?: string; workspace?: true }): Promise<BlobMaterialization>;
 }
 
 export interface ProjectBlobHydration {
@@ -124,27 +124,73 @@ async function prepareBlobPath(root: string, relative: string, entry: ManifestEn
   throw new Error("project blob would overwrite an existing committed file");
 }
 
-async function downloadBlob(client: Pick<ProjectBlobHydrationClient, "blobMaterializationReadUrl">, input: { slug: string; project: string; relative: string; size: number; gcsPath: string; sha256?: string } & BlobDestination): Promise<void> {
-  const signed = await client.blobMaterializationReadUrl({ slug: input.slug, path: `projects/${input.project}/${input.relative}`, size: input.size, ...(input.sha256 ? { sha256: input.sha256 } : {}) });
+type PinnedBlobRead = {
+  slug: string;
+  path: string;
+  gcsPath: string;
+  size: number;
+  sha256?: string;
+  workspace?: true;
+};
+
+async function readVerifiedBlob(
+  client: Pick<ProjectBlobHydrationClient, "blobMaterializationReadUrl">,
+  input: PinnedBlobRead,
+  consume: (chunk: Uint8Array) => Promise<void>,
+  signal = AbortSignal.timeout(DEADLINE_MS),
+): Promise<string> {
+  const { slug, path, size, sha256, workspace } = input;
+  const signed = await client.blobMaterializationReadUrl({ slug, path, size, ...(sha256 ? { sha256 } : {}), ...(workspace ? { workspace } : {}) });
   validateIdentity(signed, input);
-  const response = await fetch(signed.download.url, { method: "GET", redirect: "error", signal: AbortSignal.timeout(DEADLINE_MS) });
-  if (!response.ok) throw new Error(`project blob download failed: ${response.status}`);
+  const response = await fetch(signed.download.url, { method: "GET", redirect: "error", signal });
+  try {
+    if (!response.ok) throw new Error(`project blob download failed: ${response.status}`);
+    if (response.headers.get(signed.download.storage === "s3" ? "x-amz-version-id" : "x-goog-generation") !== signed.generation) throw new Error("project blob generation changed");
+    // eslint-disable-next-line sonarjs/hashing -- compares the trusted object checksum; not an authentication hash
+    const hash = createHash("md5");
+    const contentHash = createHash("sha256");
+    const bytes = await boundedBody(response, signed.size, async chunk => {
+      hash.update(chunk);
+      contentHash.update(chunk);
+      await consume(chunk);
+    });
+    if (bytes !== signed.size || hash.digest("base64") !== signed.md5Hash) throw new Error("project blob size or checksum mismatch");
+    const digest = contentHash.digest("hex");
+    if (sha256 && digest !== sha256) throw new Error("project blob content hash mismatch");
+    return digest;
+  } finally { await response.body?.cancel().catch(() => {}); }
+}
+
+export async function verifyPinnedWorkspaceBlobs(
+  client: Pick<ProjectBlobHydrationClient, "blobMaterializationReadUrl">,
+  input: { slug: string; project?: string; manifestContents: string; signal?: AbortSignal },
+): Promise<void> {
+  const { slug, project } = input;
+  if (!isValidUsername(slug) || (project !== undefined && !isValidProjectId(project))) throw new Error("invalid pinned workspace blob scope");
+  const prefix = project ? `customers/${slug}/projects/${project}` : `customers/${slug}`;
+  const entries = Object.entries(parseManifest(manifestObjectPath(prefix), input.manifestContents));
+  if (entries.length > 20_000) throw new Error("pinned workspace blob manifest exceeds quota");
+  const signal = input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(DEADLINE_MS)]) : AbortSignal.timeout(DEADLINE_MS);
+  for (const [relative, entry] of entries) {
+    signal.throwIfAborted();
+    if (entry.size > 512 * 1024 * 1024) throw new Error("pinned workspace blob exceeds object size limit");
+    await readVerifiedBlob(client, {
+      slug, path: project ? `projects/${project}/${relative}` : relative,
+      gcsPath: entry.gcsPath, size: entry.size, sha256: entry.sha256, ...(project ? {} : { workspace: true }),
+    }, async () => {}, signal);
+  }
+}
+
+async function downloadBlob(client: Pick<ProjectBlobHydrationClient, "blobMaterializationReadUrl">, input: { slug: string; project: string; relative: string; size: number; gcsPath: string; sha256?: string } & BlobDestination): Promise<void> {
   const staging = await fs.mkdtemp(path.join(path.dirname(input.destination), ".blob-"));
   const file = path.join(staging, "contents");
   try {
-    if (response.headers.get(signed.download.storage === "s3" ? "x-amz-version-id" : "x-goog-generation") !== signed.generation) throw new Error("project blob generation changed");
-    // eslint-disable-next-line sonarjs/hashing -- compares the trusted GCS object checksum; not an authentication hash
-    const hash = createHash("md5");
-    const contentHash = createHash("sha256");
     const output = await fs.open(file, "wx", 0o600);
-    let bytes;
+    let sha256;
     try {
-      bytes = await boundedBody(response, signed.size, async chunk => { hash.update(chunk); contentHash.update(chunk); await output.writeFile(chunk); });
+      sha256 = await readVerifiedBlob(client, { ...input, path: `projects/${input.project}/${input.relative}` }, async chunk => { await output.writeFile(chunk); });
       await output.sync();
     } finally { await output.close(); }
-    if (bytes !== signed.size || hash.digest("base64") !== signed.md5Hash) throw new Error("project blob size or checksum mismatch");
-    const sha256 = contentHash.digest("hex");
-    if (input.sha256 && sha256 !== input.sha256) throw new Error("project blob content hash mismatch");
     if (input.retained) {
       if (sha256 !== input.retained.sha256) throw new Error(`remote project asset conflicts with local work: ${input.relative}`);
       if (!sameBlobSnapshot(input.retained.stat, await fs.lstat(input.destination, { bigint: true }))) throw new Error("project blob changed during restoration");
@@ -152,7 +198,7 @@ async function downloadBlob(client: Pick<ProjectBlobHydrationClient, "blobMateri
       if (!sameBlobSnapshot(input.replacement, await fs.lstat(input.destination, { bigint: true }))) throw new Error("project blob changed during restoration");
       await fs.rename(file, input.destination);
     } else await fs.link(file, input.destination);
-  } finally { await response.body?.cancel().catch(() => {}); await fs.rm(staging, { recursive: true, force: true }); }
+  } finally { await fs.rm(staging, { recursive: true, force: true }); }
 }
 
 function validateIdentity(signed: BlobMaterialization, input: { gcsPath: string; size: number }): void {

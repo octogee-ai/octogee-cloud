@@ -892,7 +892,7 @@ describe("placement receipts", () => {
 });
 
 function allocationHarness(readSizingKey: () => Promise<"hobby" | "pro" | null> = hobbyTier) {
-  const payload = { imageRepository: "registry/images/octogee-gateway", imageTag: `abc1234@sha256:${"a".repeat(64)}`,
+  const payload = { openclawSourceSha: "1".repeat(40), imageRepository: "registry/images/octogee-gateway", imageTag: `abc1234@sha256:${"a".repeat(64)}`,
     profileImages: { builder: { imageRepository: "registry/images/octogee-gateway-builder", imageTag: `abc1234@sha256:${"b".repeat(64)}` } },
     gatewayEdgeImage: { imageRepository: "registry/images/gateway-edge", imageTag: `abc1234@sha256:${"c".repeat(64)}` },
   };
@@ -1117,6 +1117,15 @@ describe("parked isolated gateway reuse", () => {
     await expect(bootMode()).rejects.toThrow("User activation authority is inconsistent");
   });
 
+  it("refuses a guest image change on a retained home even for an already queued prewarm", async () => {
+    const h = await prewarmHarness();
+    h.setParked();
+    const candidate = { ...h.operation.input.payload, openclawSourceSha: "c".repeat(40) };
+    await expect(startParkedGatewayPrewarm(h.state, { ...h.operation, input: { ...h.operation.input, payload: candidate } }, 2100))
+      .resolves.toMatchObject({ state: "ineligible" });
+    expect(await h.state.gateways.roots.get(h.parkedGatewayId)).toMatchObject({ desiredStatus: "paused", desiredRelease: 1 });
+  });
+
   it("requires a fresh original instance report before switching the parked computer to the candidate release", async () => {
     const h = await prewarmHarness();
     h.setParked();
@@ -1186,13 +1195,14 @@ describe("parked isolated gateway reuse", () => {
     const h = await prewarmHarness();
     h.setParked();
     await h.state.journal.operations.patch(h.operation.id, { status: "succeeded", completedAt: 2_001 });
-    const payload = { ...h.docs.get("gateways/shared-blue/releases/3")!.payload as ReleasePayload, openclawSourceSha: "e".repeat(40) };
+    const old = h.docs.get("gateways/shared-blue/releases/3")!.payload as ReleasePayload;
+    const payload = { ...old, gatewayEdgeImage: { ...old.gatewayEdgeImage!, imageTag: `abc1234@sha256:${"d".repeat(64)}` } };
     h.docs.get(`glmGateways/${h.parkedGatewayId}`)!.vm = { instanceId: "123", status: "SUSPENDED" };
     await h.state.users.records.patch(request.uid, { home: { homeDisk: { id: "456" } } });
     const inputs = { uid: request.uid, gatewayId: h.parkedGatewayId, sourceSha: "a".repeat(40), createdBy: "ship-test" };
     const first = await enqueueParkedGuestRelease(h.state, { ...inputs, payload });
     const next = await enqueueParkedGuestRelease(h.state, { ...inputs, sourceSha: "b".repeat(40),
-      payload: { ...payload, openclawSourceSha: "f".repeat(40) } });
+      payload: { ...payload, gatewayEdgeImage: { ...payload.gatewayEdgeImage, imageTag: `abc1234@sha256:${"f".repeat(64)}` } } });
     if (first.status !== "queued" || next.status !== "queued") throw new Error("Expected two queued releases");
     if (status === "succeeded") await h.state.journal.operations.patch(next.operationId, { status, completedAt: 2_100 });
     const now = 2_200;
@@ -1216,7 +1226,7 @@ describe("parked isolated gateway reuse", () => {
     const h = await parkedHarness();
     const shared = h.docs.get("gateways/shared-blue/releases/3")!;
     const original = shared.payload as ReleasePayload;
-    const payload = { ...original, openclawSourceSha: "f".repeat(40) };
+    const payload = { ...original, gatewayEdgeImage: { ...original.gatewayEdgeImage!, imageTag: `abc1234@sha256:${"f".repeat(64)}` } };
     Object.assign(shared, { payload, payloadHash: releasePayloadHash(payload) });
     const homeDisk = { id: "456" };
     await h.state.users.records.patch(request.uid, { home: { homeDisk } });
@@ -1364,6 +1374,7 @@ describe("parked isolated gateway reuse", () => {
 
   it("keeps a parked same-tier gateway when the source lacks verified guest provenance", async () => {
     const h = await parkedHarness();
+    delete (h.docs.get("gateways/shared-blue/releases/3")!.payload as ReleasePayload).openclawSourceSha;
     h.docs.get(`gateways/${h.parkedGatewayId}`)!.desiredRelease = 2;
     h.blockRetirement();
 

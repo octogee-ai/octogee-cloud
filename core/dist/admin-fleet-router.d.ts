@@ -365,6 +365,7 @@ export declare function validateDeployBody(body: unknown): {
 } | {
     ok: {
         sourceSha: string;
+        environmentBuilderOwnerUid?: string;
     };
 };
 export declare function projectHandoffProgress(assignments: readonly AssignmentDoc[]): Map<string, Record<string, MigrationProgressRecord[]>>;

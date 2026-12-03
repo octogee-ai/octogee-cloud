@@ -13,6 +13,7 @@ import { brokeredGitHost } from "./gitea-admin-broker-client.js";
 import { recordServiceGitKeyHolder } from "./service-git-key-holder.js";
 import { cloneGithubProjectViaBroker } from "./github-project-clone-broker.js";
 import { replaceFileAtomically, seedFileAtomically } from "./atomic-file.js";
+import { MANIFEST_OBJECT_SUFFIX } from "@octogee/core/workspace-manifest";
 import { notesWelcomeSeed } from "@octogee/core/templates/project-seeds";
 
 import { acquireWorkspaceMutationLeaseSync, projectMutationLeaseGitDir } from "@octogee/core/workspace-mutation-lease";
@@ -592,6 +593,23 @@ export function acknowledgedWorkspaceCommitIsCurrent(repoDir: string, repoName: 
   return gitExec(repoDir, ["symbolic-ref", "--short", "HEAD"]) === branch &&
     gitExec(repoDir, ["rev-parse", "HEAD"]) === commit &&
     gitExec(repoDir, ["status", "--porcelain", "--untracked-files=no"]) === "";
+}
+
+export function readAcknowledgedWorkspaceAssetManifest(repoDir: string, repoName: string, commit: string): string | null {
+  if (!/^[a-f0-9]{40}$/.test(commit) || !acknowledgedWorkspaceCommitIsCurrent(repoDir, repoName, commit)) {
+    throw new Error("Workspace asset verification requires the acknowledged canonical checkout");
+  }
+  const tree = gitExec(repoDir, ["ls-tree", commit, "--", MANIFEST_OBJECT_SUFFIX]);
+  if (tree === "") return null;
+  const blob = /^(?:100644|100755) blob ([a-f0-9]{40})\t\.files\/manifest\.json$/.exec(tree ?? "")?.[1];
+  if (!blob) throw new Error("Acknowledged asset manifest is not a regular Git blob");
+  const size = gitExec(repoDir, ["cat-file", "-s", blob]);
+  if (size === null || !/^\d{1,8}$/.test(size) || Number(size) > 10 * 1024 * 1024) {
+    throw new Error("Acknowledged asset manifest size could not be verified");
+  }
+  const contents = gitExec(repoDir, ["cat-file", "blob", blob]);
+  if (contents === null) throw new Error("Acknowledged asset manifest could not be read");
+  return contents;
 }
 
 export function materializeAcknowledgedWorkspaceCommit(repoDir: string, repoName: string, commit: string): void {

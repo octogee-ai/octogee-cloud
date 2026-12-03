@@ -130,6 +130,7 @@ export async function requireAssignedSlug(
   req: Request,
   res: Response,
   preparingProjectRead = false,
+  restoreReader?: (bound: GatewayBinding, slug: string) => Promise<string | null>,
 ): Promise<{ bound: GatewayBinding; uid: string; slug: string } | null> {
   const bound = boundGateway(req, res);
   if (!bound) return null;
@@ -138,7 +139,7 @@ export async function requireAssignedSlug(
     res.status(400).json({ error: "invalid_slug" });
     return null;
   }
-  const assignedUid = await findAssignedUidBySlug(store, bound.gatewayId, slug);
+  const assignedUid = await findAssignedUidBySlug(store, bound.gatewayId, slug) ?? await restoreReader?.(bound, slug);
   const uid = assignedUid ?? (preparingProjectRead ? (await configuredUserNpmSubject(store, bound, slug, "preparation"))?.uid : null);
   if (!uid || (preparingProjectRead && await store.transaction({ readOnly: true, label: "fleet-broker.blob-target-import-hold" }, async tx => {
     const owner = await tx.users.records.get(uid);

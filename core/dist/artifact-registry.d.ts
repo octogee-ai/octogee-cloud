@@ -36,6 +36,7 @@ export interface ReleaseDigestManifest {
     manifestDigest: string;
     openclawVersion: string;
     openclawSourceSha?: string;
+    openclawUpstreamRef?: string;
     repository: string;
     surfaces: {
         gateway: Record<string, string>;
@@ -48,6 +49,7 @@ export interface ResolvedGatewayRelease {
     readonly manifestDigest: string;
     readonly openclawVersion: string;
     readonly openclawSourceSha: string | null;
+    readonly openclawUpstreamRef?: string;
     readonly payloadHash: string;
     readonly payload: ReleasePayload;
     readonly artifact: GatewayArtifact;

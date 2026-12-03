@@ -1,6 +1,5 @@
-
-
 import { randomBytes } from "node:crypto";
+import type { IsolatedConfigPreflightScope } from "@octogee/shared/types/fleet-broker";
 import { heldNativeSourceReconcileJobId, gatewayScopedJobId, signFleetRequest, sourceActivationReadinessJobId } from "./fleet-signature.js";
 import {
   SIGNATURE_HEADER,
@@ -57,6 +56,7 @@ export interface MigrationClientDeps {
   timeouts?: MigrationClientTimeouts;
 
   prepareAgentStores?: (gatewayId: string, slug: string) => Promise<void>;
+  prepareFreshAgentStores?: (authority: NonNullable<FleetBrokerUserSnapshot["restoreAuthority"]>) => Promise<void>;
   resolveTransferAttemptForCleanup?: (input: Parameters<MigrationClient["abortImport"]>[0]) => Promise<string | undefined>;
   transferState: MigrationClient["transferState"];
 }
@@ -111,6 +111,8 @@ export interface MigrationClient {
     slug: string;
     snapshot: FleetBrokerUserSnapshot;
     workspaceCommits?: Readonly<Record<string, string>>;
+    expectedSystemConfigCommit?: string;
+    freshRuntimeStores?: true;
   }): Promise<RestoreMigrationResponse>;
 
   transferState(opts: {
@@ -292,6 +294,55 @@ async function isUnregisteredActivationReadinessRoute(response: Response, path: 
   ].join("\n");
 }
 
+export interface DurableRebuildPreflightReply {
+  configRevision: string;
+  skippedSettings: { path: string; reason: "target_rejected" }[];
+}
+
+export async function requestDurableRebuildPreflight(input: {
+  migrationId: string;
+  gatewayUrl: string;
+  privateKey: string;
+  gatewayId: string;
+  uid: string;
+  slug: string;
+  expectedSystemConfigCommit: string;
+  targetOpenClawSourceSha: string;
+  isolatedCandidate?: IsolatedConfigPreflightScope;
+  disklessShared?: { fromGatewayId: string; claimStartedAt: number; targetRelease: { release: number; openclawSourceSha: string; payloadHash: string } };
+  fetch?: typeof globalThis.fetch;
+}): Promise<DurableRebuildPreflightReply> {
+  const { migrationId, gatewayId, uid, slug, expectedSystemConfigCommit, targetOpenClawSourceSha } = input;
+  const path = `/durable-rebuild-preflight/${encodeURIComponent(gatewayId)}`;
+  const post = createSignedGatewayPoster({
+    privateKey: input.privateKey,
+    resolveGatewayUrl: () => input.gatewayUrl,
+    fetchWithTimeout: createFetchWithTimeout(input.fetch ?? globalThis.fetch),
+  });
+  const response = await post({
+    gatewayId, transportId: gatewayId, migrationId, path,
+    jobId: gatewayScopedJobId(`durable-rebuild-preflight/${migrationId}`, gatewayId),
+    timeoutMs: MIGRATION_VERIFY_TIMEOUT_MS, signal: AbortSignal.timeout(MIGRATION_VERIFY_TIMEOUT_MS),
+    body: { migrationId, uid, slug, gatewayId, expectedSystemConfigCommit, targetOpenClawSourceSha,
+      ...(input.disklessShared ? { disklessShared: input.disklessShared } : {}),
+      ...(input.isolatedCandidate ? { isolatedCandidate: input.isolatedCandidate } : {}) },
+  });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`Target native durable rebuild preflight returned HTTP ${response.status}`);
+  }
+  const reply = await readSignedJsonResponse<Record<string, unknown>>(response, path);
+  if (reply?.configRevision !== expectedSystemConfigCommit || !Array.isArray(reply.skippedSettings) ||
+      reply.skippedSettings.length > 1_000 || !reply.skippedSettings.every(item => item && typeof item.path === "string" &&
+        item.path.length > 0 && item.path.length <= 512 && item.reason === "target_rejected")) {
+    throw new Error("Target native durable rebuild preflight did not verify the accepted configuration");
+  }
+  return {
+    configRevision: expectedSystemConfigCommit,
+    skippedSettings: reply.skippedSettings.map(({ path, reason }) => ({ path, reason })),
+  };
+}
+
 export { reconcileHeldNativeSource } from "./held-native-source-reconcile.js";
 
 export async function requestHeldNativeSourceReconcile(input: {
@@ -333,6 +384,20 @@ function readHeldSourceProof(
     throw new Error("Held source returned a mismatched reconciliation proof");
   }
   return { verifiedAt: proof.verifiedAt, appliedFingerprint: proof.appliedFingerprint, activationManifestSha256: proof.activationManifestSha256 };
+}
+
+async function prepareRestoreStores(deps: MigrationClientDeps, request: Parameters<MigrationClient["restoreTarget"]>[0]) {
+  const { resume, uid, slug, gatewayId, migrationId, freshRuntimeStores, workspaceCommits, expectedSystemConfigCommit, snapshot } = request;
+  if (freshRuntimeStores === true) {
+    const authority = snapshot.restoreAuthority;
+    if (resume !== true || !workspaceCommits || !expectedSystemConfigCommit || !authority || authority.uid !== uid ||
+        authority.slug !== slug || authority.gatewayId !== gatewayId || authority.migrationId !== migrationId || !deps.prepareFreshAgentStores) {
+      throw new Error("Fresh runtime restore requires authorized credential-only preparation");
+    }
+    await deps.prepareFreshAgentStores(authority);
+  } else {
+    await deps.prepareAgentStores?.(gatewayId, slug);
+  }
 }
 
 export function createMigrationClient(deps: MigrationClientDeps): MigrationClient {
@@ -388,14 +453,17 @@ export function createMigrationClient(deps: MigrationClientDeps): MigrationClien
       }
       return result;
     }) as MigrationClient["schedules"],
-    async restoreTarget({ migrationId, gatewayId, transportId, uid, slug, snapshot, resume, workspaceCommits }) {
-      await deps.prepareAgentStores?.(gatewayId, slug);
+    async restoreTarget(request) {
+      await prepareRestoreStores(deps, request);
+      const { migrationId, gatewayId, transportId, uid, slug, snapshot, resume, workspaceCommits, expectedSystemConfigCommit, freshRuntimeStores } = request;
       const res = await postSignedJson<RestoreMigrationResponse>({
         transportId: transportId ?? gatewayId,
         path: `/${resume === true ? "resume-restore" : "restore"}/${gatewayId}`,
         gatewayId,
         migrationId,
-        body: { migrationId, uid, slug, snapshot, ...(workspaceCommits === undefined ? {} : { workspaceCommits }) },
+        body: { migrationId, uid, slug, snapshot, ...(workspaceCommits === undefined ? {} : { workspaceCommits }),
+          ...(expectedSystemConfigCommit === undefined ? {} : { expectedSystemConfigCommit }),
+          ...(freshRuntimeStores === true ? { freshRuntimeStores } : {}) },
         timeoutMs: transferMs,
       });
       log(

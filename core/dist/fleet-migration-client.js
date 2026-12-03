@@ -103,6 +103,37 @@ async function isUnregisteredActivationReadinessRoute(response, path) {
         "<body>", `<pre>Cannot POST ${path}</pre>`, "</body>", "</html>", "",
     ].join("\n");
 }
+export async function requestDurableRebuildPreflight(input) {
+    const { migrationId, gatewayId, uid, slug, expectedSystemConfigCommit, targetOpenClawSourceSha } = input;
+    const path = `/durable-rebuild-preflight/${encodeURIComponent(gatewayId)}`;
+    const post = createSignedGatewayPoster({
+        privateKey: input.privateKey,
+        resolveGatewayUrl: () => input.gatewayUrl,
+        fetchWithTimeout: createFetchWithTimeout(input.fetch ?? globalThis.fetch),
+    });
+    const response = await post({
+        gatewayId, transportId: gatewayId, migrationId, path,
+        jobId: gatewayScopedJobId(`durable-rebuild-preflight/${migrationId}`, gatewayId),
+        timeoutMs: MIGRATION_VERIFY_TIMEOUT_MS, signal: AbortSignal.timeout(MIGRATION_VERIFY_TIMEOUT_MS),
+        body: { migrationId, uid, slug, gatewayId, expectedSystemConfigCommit, targetOpenClawSourceSha,
+            ...(input.disklessShared ? { disklessShared: input.disklessShared } : {}),
+            ...(input.isolatedCandidate ? { isolatedCandidate: input.isolatedCandidate } : {}) },
+    });
+    if (!response.ok) {
+        await response.body?.cancel();
+        throw new Error(`Target native durable rebuild preflight returned HTTP ${response.status}`);
+    }
+    const reply = await readSignedJsonResponse(response, path);
+    if (reply?.configRevision !== expectedSystemConfigCommit || !Array.isArray(reply.skippedSettings) ||
+        reply.skippedSettings.length > 1_000 || !reply.skippedSettings.every(item => item && typeof item.path === "string" &&
+        item.path.length > 0 && item.path.length <= 512 && item.reason === "target_rejected")) {
+        throw new Error("Target native durable rebuild preflight did not verify the accepted configuration");
+    }
+    return {
+        configRevision: expectedSystemConfigCommit,
+        skippedSettings: reply.skippedSettings.map(({ path, reason }) => ({ path, reason })),
+    };
+}
 export { reconcileHeldNativeSource } from "./held-native-source-reconcile.js";
 export async function requestHeldNativeSourceReconcile(input) {
     const { binding } = input;
@@ -136,6 +167,20 @@ function readHeldSourceProof(reply, binding, nonce) {
         throw new Error("Held source returned a mismatched reconciliation proof");
     }
     return { verifiedAt: proof.verifiedAt, appliedFingerprint: proof.appliedFingerprint, activationManifestSha256: proof.activationManifestSha256 };
+}
+async function prepareRestoreStores(deps, request) {
+    const { resume, uid, slug, gatewayId, migrationId, freshRuntimeStores, workspaceCommits, expectedSystemConfigCommit, snapshot } = request;
+    if (freshRuntimeStores === true) {
+        const authority = snapshot.restoreAuthority;
+        if (resume !== true || !workspaceCommits || !expectedSystemConfigCommit || !authority || authority.uid !== uid ||
+            authority.slug !== slug || authority.gatewayId !== gatewayId || authority.migrationId !== migrationId || !deps.prepareFreshAgentStores) {
+            throw new Error("Fresh runtime restore requires authorized credential-only preparation");
+        }
+        await deps.prepareFreshAgentStores(authority);
+    }
+    else {
+        await deps.prepareAgentStores?.(gatewayId, slug);
+    }
 }
 export function createMigrationClient(deps) {
     const log = deps.log ?? (() => undefined);
@@ -188,14 +233,17 @@ export function createMigrationClient(deps) {
             }
             return result;
         }),
-        async restoreTarget({ migrationId, gatewayId, transportId, uid, slug, snapshot, resume, workspaceCommits }) {
-            await deps.prepareAgentStores?.(gatewayId, slug);
+        async restoreTarget(request) {
+            await prepareRestoreStores(deps, request);
+            const { migrationId, gatewayId, transportId, uid, slug, snapshot, resume, workspaceCommits, expectedSystemConfigCommit, freshRuntimeStores } = request;
             const res = await postSignedJson({
                 transportId: transportId ?? gatewayId,
                 path: `/${resume === true ? "resume-restore" : "restore"}/${gatewayId}`,
                 gatewayId,
                 migrationId,
-                body: { migrationId, uid, slug, snapshot, ...(workspaceCommits === undefined ? {} : { workspaceCommits }) },
+                body: { migrationId, uid, slug, snapshot, ...(workspaceCommits === undefined ? {} : { workspaceCommits }),
+                    ...(expectedSystemConfigCommit === undefined ? {} : { expectedSystemConfigCommit }),
+                    ...(freshRuntimeStores === true ? { freshRuntimeStores } : {}) },
                 timeoutMs: transferMs,
             });
             log(`[migration-client] ✅ restoreTarget migrationId=${migrationId} slug=${slug} gateway=${gatewayId} steps=${res.steps.join(",")}`);

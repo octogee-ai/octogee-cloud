@@ -301,6 +301,10 @@
       "types": "./dist/fleet-state.d.ts",
       "default": "./dist/fleet-state.js"
     },
+    "./durable-user-rebuild": {
+      "types": "./dist/durable-user-rebuild.d.ts",
+      "default": "./dist/durable-user-rebuild.js"
+    },
     "./placement-refusal": {
       "types": "./dist/placement-refusal.d.ts",
       "default": "./dist/placement-refusal.js"
@@ -1162,6 +1166,9 @@
       ],
       "fleet-signature": [
         "dist/fleet-signature.d.ts"
+      ],
+      "durable-user-rebuild": [
+        "dist/durable-user-rebuild.d.ts"
       ],
       "fleet-state": [
         "dist/fleet-state.d.ts"

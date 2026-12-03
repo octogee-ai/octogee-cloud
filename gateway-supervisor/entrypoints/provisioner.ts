@@ -185,15 +185,20 @@ export function createFleetControllerRequestedFlush(input: FleetControllerReques
     if (nativeReturn && (!input.isolated || !isIsolatedGatewayClassValue(input.gatewayClass) || input.builderSlug !== slug || expectedSystemConfigCommit)) {
       throw new Error("native return requires the configured user and a full-home checkpoint, not a config transfer");
     }
-    const syncSystemConfig = nativeReturn ? undefined : createFleetFlushSystemConfigSync({
-      slug,
-      builderSlug: input.builderSlug,
-      isolated: input.isolated,
-      expectedSystemConfigCommit,
-      log: input.log,
-      sync: input.syncSystemConfig,
-      readAcceptedCommit: input.readAcceptedCommit,
-    });
+    const sharedDurable = reason === "shared-durable-rebuild" && !input.isolated;
+    const syncSystemConfig = nativeReturn ? undefined : makeConfigFlush(sharedDurable);
+    function makeConfigFlush(verifyOnly: boolean) {
+      if (verifyOnly) return createFleetSystemConfigVerifyFlush(slug, undefined, input.readAcceptedCommit);
+      return createFleetFlushSystemConfigSync({
+        slug,
+        builderSlug: input.builderSlug,
+        isolated: input.isolated,
+        expectedSystemConfigCommit,
+        log: input.log,
+        sync: input.syncSystemConfig,
+        readAcceptedCommit: input.readAcceptedCommit,
+      });
+    }
     if (reason === "migration-converge") {
       if (!syncSystemConfig) {
         throw new Error(`migration converge has no durable system config for ${slug}`);

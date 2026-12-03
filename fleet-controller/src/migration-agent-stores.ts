@@ -5,6 +5,7 @@ type Gateway = { gatewayClass: "shared" | "isolated"; ownerUid: string | null; b
 
 export interface AgentStoreHandoffAuthority {
   expectedUserUid: string;
+  freshRuntimeStores?: true;
   assertCurrent(): Promise<void>;
 }
 
@@ -44,6 +45,34 @@ function handoffGuard(gateway: Gateway, user: User, authority: AgentStoreHandoff
   return { assertAllowed, async assertTransfer() { await authority?.assertCurrent(); await assertAllowed(); } };
 }
 
+async function transferAgentStoreOwnership(
+  transfer: (user: User, target: "shared" | "isolated", assertCurrent?: () => Promise<void>) => Promise<void>,
+  user: User, target: "shared" | "isolated", assertTransfer?: () => Promise<void>,
+): Promise<void> {
+  try {
+    if (assertTransfer) await transfer(user, target, assertTransfer);
+    else await transfer(user, target);
+  } catch (error) {
+    if (isPostgresHandoffTimeout(error)) {
+      throw new Error(`agent-store handoff timeout: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+    throw error;
+  }
+}
+
+async function verifyCredentialAuthority(
+  deps: { readGateway(gatewayId: string): Promise<Gateway | null>; readUserBySlug(slug: string): Promise<User> },
+  gateway: Gateway, user: User,
+  { gatewayId, slug, authority }: { gatewayId: string; slug: string; authority?: AgentStoreHandoffAuthority },
+): Promise<void> {
+  if (!authority) return;
+  const currentGateway = await deps.readGateway(gatewayId);
+  const currentUser = await deps.readUserBySlug(slug);
+  assertGatewayUnchanged(currentGateway, gateway);
+  assertUserIdentity(currentUser, slug, user.uid);
+  await authority.assertCurrent();
+}
+
 export function createMigrationAgentStorePreparer(deps: {
   readGateway(gatewayId: string): Promise<Gateway | null>;
   readUserBySlug(slug: string): Promise<User>;
@@ -60,25 +89,12 @@ export function createMigrationAgentStorePreparer(deps: {
     assertUserIdentity(user, slug, authority?.expectedUserUid);
     assertGatewayOwner(gateway, gatewayId, user);
     const { assertAllowed, assertTransfer } = handoffGuard(gateway, user, authority, deps.assertSharedHandoffAllowed);
-    await assertAllowed?.();
+    if (!authority?.freshRuntimeStores) await assertAllowed?.();
     await authority?.assertCurrent();
     await deps.ensureCredentials(gatewayId);
-    if (authority) {
-      const currentGateway = await deps.readGateway(gatewayId);
-      const currentUser = await deps.readUserBySlug(slug);
-      assertGatewayUnchanged(currentGateway, gateway);
-      assertUserIdentity(currentUser, slug, user.uid);
-      await authority.assertCurrent();
-    }
-    try {
-      if (assertTransfer) await deps.transferOwnership(user, gateway.gatewayClass, assertTransfer);
-      else await deps.transferOwnership(user, gateway.gatewayClass);
-    } catch (error) {
-      if (isPostgresHandoffTimeout(error)) {
-        throw new Error(`agent-store handoff timeout: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
-      }
-      throw error;
-    }
+    await verifyCredentialAuthority(deps, gateway, user, { gatewayId, slug, authority });
+    if (authority?.freshRuntimeStores) return;
+    await transferAgentStoreOwnership(deps.transferOwnership, user, gateway.gatewayClass, assertTransfer);
     await authority?.assertCurrent();
   };
 }
