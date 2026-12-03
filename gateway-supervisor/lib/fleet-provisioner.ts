@@ -1931,6 +1931,12 @@ const processReportFailures = createRepeatSquelch({ windowMs: 10 * 60_000 });
 
 export const OPENCLAW_PROCESS_REPORT_TIMEOUT_MS = 1_000;
 
+function freshRebuildProcessReport(state: SurgeOpenClawProcessGateState): OpenClawProcessReport | null {
+  return state.mode === "held" && state.phase === "held"
+    ? { state: "held", migrationId: state.migrationId ?? null }
+    : null;
+}
+
 export async function openclawProcessReport(input: {
   adapter: UserLifecycleAdapter;
   processGate: Pick<SurgeOpenClawProcessSupervisorClient, "status"> | null;
@@ -1951,11 +1957,7 @@ export async function openclawProcessReport(input: {
     if (admitted) input.log(`[fleet] OpenClaw supervisor did not answer: ${message}${admitted.note}`);
     return { state: "unavailable", migrationId: null };
   }
-  if (fresh) {
-    return state.mode === "held" && state.phase === "held"
-      ? { state: "held", migrationId: state.migrationId ?? null }
-      : null;
-  }
+  if (fresh) return freshRebuildProcessReport(state);
   const reported = await isolatedPrelaunchState(input.adapter, input.processGate, state);
   if (reported === "none") return null;
   return { state: reported, migrationId: state.migrationId ?? null };
