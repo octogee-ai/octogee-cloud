@@ -1,6 +1,6 @@
 export { builderHasActiveEnvironmentRollout } from "./environment-builder-rollout.js";
 import type { NativeScheduleCheckpoint, RuntimeConfigRestoreOmission } from "@octogee/shared/types/fleet-controller";
-export { durableRebuildCandidateRuntime, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
+export { durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
 import type { OperationRecord, PlatformStateStore } from "./platform-state/index.js";
 export declare class DurableRebuildApprovalChangedError extends Error {
     name: string;

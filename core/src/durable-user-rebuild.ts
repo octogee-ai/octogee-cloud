@@ -4,11 +4,12 @@ import { isDeepStrictEqual } from "node:util";
 import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
 import type { NativeScheduleCheckpoint, RuntimeConfigRestoreOmission } from "@octogee/shared/types/fleet-controller";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
+import type { RetainedUserHome } from "@octogee/shared/types/glm";
 import { parseAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { requireClientPlacementOwner } from "./placement-automation-owner.js";
 import { markAssignmentStateInTransaction } from "./fleet-state.js";
-import { readDurableRebuildCandidateHome, readDurableRebuildHomeDisk } from "./durable-rebuild-home.js";
-export { durableRebuildCandidateRuntime, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
+import { durableRebuildAllowsSourceHome, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk } from "./durable-rebuild-home.js";
+export { durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
 import { readGatewayArtifactInStore } from "./gateway-live-release.js";
 import { parseScheduleCheckpoint, parseWorkspaceCheckpoint, unsettledUserFences } from "./gateway-schedule-checkpoint.js";
 import type {
@@ -244,6 +245,9 @@ async function readRebuild(tx: PlatformStateTransaction, input: DurableRebuildRe
   if (!candidateHome?.home || !candidateCustodyMatches(candidateHome, user, sourceHome, input, op)) {
     throw new Error("durable rebuild has no distinct candidate home custody");
   }
+  if (candidateHome.phase === "preparing" && !durableRebuildAllowsSourceHome(user, fromGatewayId)) {
+    throw new Error("durable rebuild source preparation custody changed");
+  }
   return { op, user, source, target, sourceAssignment, targetAssignments, saved, transfer, sourceWriter, targetVm,
     targetRuntime, candidateHome, sourceHome };
 }
@@ -307,9 +311,12 @@ function sharedWriterCurrent(runtime: FleetRegistryRecord | null, podUid: string
   return runtime?.runtime === "cluster" && observed?.totalPods === 1 && observed.readyPods === 1 &&
     observed.pods?.length === 1 && observed.pods[0].uid === podUid;
 }
+function candidateUsesFreshHome(target: RetainedUserHome | undefined, source: RetainedUserHome | null): boolean {
+  return Boolean(target && source && target.id !== source.id && target.source !== source.source);
+}
 function candidateCustodyMatches(candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>, user: RebuildUser,
   sourceHome: ReturnType<typeof readDurableRebuildHomeDisk>, input: DurableRebuildRequest, op: OperationRecord): boolean {
-  const distinctFromSource = input.sourcePodUid ? !sourceHome && !user.home.computer : !!sourceHome && candidate.home?.id !== sourceHome.id;
+  const distinctFromSource = input.sourcePodUid ? !sourceHome && !user.home.computer : candidateUsesFreshHome(candidate.home, sourceHome);
   const phaseMatches = candidate.phase === "preparing" ? distinctFromSource :
     op.restoreAttempt?.phase === "acknowledged" && candidate.home?.id === sourceHome?.id;
   return phaseMatches && candidate.uid === input.uid && candidate.instanceId === input.targetInstanceId &&

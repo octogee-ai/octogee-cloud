@@ -2,7 +2,7 @@ import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store"
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { describe, expect, it } from "vitest";
 import {
-  reserveDurableRebuild, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
+  reserveDurableRebuild, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
   readDurableRebuildRequest, saveDurableRebuild, setDurableRebuildSourceAdmission,
 } from "./durable-user-rebuild.js";
 import { acknowledgeUserRestore, readUserRestoreAuthoritySnapshot } from "./fleet-state.js";
@@ -69,7 +69,7 @@ async function fixture(shared = false) {
     [`users/${uid}`]: {
       username: slug, provisioning: { status: "complete", ...(shared ? {} : { homeDisk: sourceHome }), openclaw: {
         slug, status: "complete", gatewayId: fromGatewayId,
-        activationLease: { leaseId: "one", generation: 5, status: shared ? "parked" : "active", targetGatewayId: fromGatewayId },
+        activationLease: { leaseId: "one", generation: 5, status: shared ? "parked" : "active", targetGatewayId: fromGatewayId, sizingKey: "pro" },
       } },
       workspaceCheckpoint: { gatewayId: fromGatewayId, assignmentEpoch: sourceEpoch, observedAt: 9_950, commits: workspace },
     },
@@ -119,10 +119,12 @@ describe("planned durable rebuild transaction", () => {
 
   it("keeps the existing home until verified restore and atomically promotes the new disk on acknowledgement", async () => {
     const h = await fixture();
+    const homeMigration = { phase: "complete", preparedFor: { leaseId: "one", generation: 5, sizingKey: "pro" } };
+    await h.store.users.records.patch(uid, { home: { homeMigration } });
     await h.quiesce();
     await h.save();
     await reserveDurableRebuild(h.store, h.input, writers.source, now + 1);
-    expect((await h.store.users.records.get(uid))?.home.homeDisk).toEqual(sourceHome);
+    expect((await h.store.users.records.get(uid))?.home).toMatchObject({ homeDisk: sourceHome, homeMigration });
     const op = (await h.store.journal.operations.get(operationId))!;
     const intent = op.restoreAttempt!;
     const ack = {
@@ -138,6 +140,9 @@ describe("planned durable rebuild transaction", () => {
     await acknowledgeUserRestore({ store: h.store, now: () => new Date(now + 3) }, ack);
     const user = await h.store.users.records.get(uid);
     expect(user?.home.homeDisk).toEqual(candidateHome);
+    expect(user?.home.homeMigration).toBeUndefined();
+    expect(user?.activationLease).toMatchObject({ status: "active", targetGatewayId: toGatewayId });
+    expect(durableRebuildAllowsSourceHome(user!, toGatewayId)).toBe(true);
     expect(user?.gateway?.gatewayId).toBe(toGatewayId);
     expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch + 1 });
     expect((await h.store.journal.operations.get(operationId))?.cutoverCommittedAt).toBe(now + 3);
@@ -145,6 +150,45 @@ describe("planned durable rebuild transaction", () => {
     expect((await h.store.fleetRegistry.get(toGatewayId))?.vmHome?.durableRebuildCandidate).toMatchObject({ phase: "promoted" });
     expect((await h.store.fleetRegistry.get(fromGatewayId))?.vmHome?.durableRebuildRetiredHome).toMatchObject({ home: sourceHome });
     await expect(reserveDurableRebuild(h.store, h.input, writers.source, now + 4)).resolves.toMatchObject({ restorePending: false });
+  });
+
+  it.each([
+    { phase: "copying" },
+    { phase: "complete", preparedFor: { leaseId: "stale", generation: 5, sizingKey: "pro" } },
+    { phase: "complete", preparedFor: { leaseId: "one", generation: 4, sizingKey: "pro" } },
+    { phase: "complete", preparedFor: { leaseId: "one", generation: 5, sizingKey: "hobby" } },
+    { phase: "complete", preparedFor: { leaseId: "one", generation: 5, sizingKey: "pro" }, id: "retained-copy" },
+    { phase: "complete", preparedFor: { leaseId: "one", generation: 5, sizingKey: "pro" }, target: sourceHome },
+  ])("refuses unresolved or differently scoped native home preparation before source effects: %j", async homeMigration => {
+    const h = await fixture();
+    await h.store.users.records.patch(uid, { home: { homeMigration } });
+
+    await expect(h.quiesce()).rejects.toThrow("source preparation custody changed");
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch });
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
+    expect((await h.store.users.records.get(uid))?.home).toMatchObject({ homeDisk: sourceHome, homeMigration });
+  });
+
+  it("rejects a newly unsettled home at acknowledgement even after the target receipt", async () => {
+    const h = await fixture();
+    await h.quiesce();
+    await h.save();
+    await reserveDurableRebuild(h.store, h.input, writers.source, now + 1);
+    const op = (await h.store.journal.operations.get(operationId))!;
+    const intent = op.restoreAttempt!;
+    await h.store.journal.operations.patch(operationId, { restoreAttempt: {
+      ...intent, freshRuntimeStoreReceipt: { boundAt: now + 2, anchors: [{ storeId: "fresh" }] },
+    } });
+    const homeMigration = { phase: "releasing", id: "active-copy" };
+    await h.store.users.records.patch(uid, { home: { homeMigration } });
+
+    await expect(acknowledgeUserRestore({ store: h.store }, {
+      uid, slug, gatewayId: toGatewayId, fromGatewayId, assignmentEpoch: sourceEpoch + 1, operationId,
+      claimStartedAt: h.input.claimStartedAt, attemptId: intent.attemptId as string,
+    })).rejects.toThrow("home promotion lost source preparation custody");
+    expect((await h.store.users.records.get(uid))?.home).toMatchObject({ homeDisk: sourceHome, homeMigration });
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "migrating" });
+    expect((await h.store.journal.operations.get(operationId))?.cutoverCommittedAt).toBeUndefined();
   });
 
   it("rejects a candidate prelaunched with a different activation generation before quiescing", async () => {

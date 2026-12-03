@@ -59,7 +59,7 @@ function promotionTargetMatches(candidate, target, user, input, scope) {
         candidate.instanceId === scope.targetInstanceId, target.vm?.instanceId === scope.targetInstanceId,
         isDeepStrictEqual(candidate.home, scope.targetHome),
         isDeepStrictEqual(readDurableRebuildHomeDisk(user.home.homeDisk), scope.sourceHome),
-        scope.sourceHome?.id !== scope.targetHome.id,
+        scope.sourceHome?.id !== scope.targetHome.id, scope.sourceHome?.source !== scope.targetHome.source,
     ].every(Boolean);
 }
 async function retirePromotionSource(tx, { source, fence, input, scope }) {
@@ -78,8 +78,27 @@ async function retirePromotionSource(tx, { source, fence, input, scope }) {
     const retained = { operationId, uid, instanceId: scope.sourceInstanceId, home: scope.sourceHome };
     await tx.fleetRegistry.patch(fromGatewayId, { vmHome: { ...source.vmHome, durableRebuildRetiredHome: retained } }, { revision: source.revision });
 }
-function hasHeldHomeCustody({ home }) {
-    return Boolean(home.homeArchive || home.homeStorage || home.homeMigration || home.homeErasure);
+function matchesHomePreparation(value, lease) {
+    const prepared = record(value);
+    if (!prepared || Object.keys(prepared).length !== 3)
+        return false;
+    return [
+        typeof lease.leaseId === "string", lease.leaseId, Number.isSafeInteger(lease.generation), lease.generation > 0,
+        typeof lease.sizingKey === "string", lease.sizingKey,
+        prepared.leaseId === lease.leaseId, prepared.generation === lease.generation, prepared.sizingKey === lease.sizingKey,
+    ].every(Boolean);
+}
+export function durableRebuildAllowsSourceHome(user, sourceGatewayId) {
+    const { home, activationLease: lease } = user;
+    if (home.homeArchive || home.homeStorage || home.homeErasure)
+        return false;
+    const marker = home.homeMigration;
+    if (marker === undefined || marker === null)
+        return true;
+    if (marker.phase !== "complete" || Object.keys(marker).length !== 2 ||
+        lease?.status !== "active" || lease.targetGatewayId !== sourceGatewayId || !readDurableRebuildHomeDisk(home.homeDisk))
+        return false;
+    return matchesHomePreparation(marker.preparedFor, lease);
 }
 export async function promoteDurableRebuildHomeInTransaction(tx, input, scope) {
     const { uid, gatewayId, fromGatewayId, operationId, assignmentEpoch } = input;
@@ -94,14 +113,14 @@ export async function promoteDurableRebuildHomeInTransaction(tx, input, scope) {
         !promotionTargetMatches(candidate, target, user, input, scope)) {
         throw new Error("durable rebuild home promotion lost source or candidate custody");
     }
-    if (candidate.phase !== "preparing" || hasHeldHomeCustody(user)) {
-        throw new Error("durable rebuild home was already promoted without acknowledgement");
+    if (candidate.phase !== "preparing" || !durableRebuildAllowsSourceHome(user, fromGatewayId)) {
+        throw new Error("durable rebuild home promotion lost source preparation custody");
     }
     const fence = user.fences.computerRecovery;
     await retirePromotionSource(tx, { source, fence, input, scope });
     await tx.fleetRegistry.patch(gatewayId, { vmHome: { ...target.vmHome, durableRebuildCandidate: { ...candidate, phase: "promoted" } } }, { revision: target.revision });
     await tx.users.records.patch(uid, { home: {
-            homeDisk: { ...scope.targetHome }, computer: { clear: true }, homeCheckpoint: { clear: true },
+            homeDisk: { ...scope.targetHome }, computer: { clear: true }, homeCheckpoint: { clear: true }, homeMigration: { clear: true },
         } }, { revision: user.revision, gatewayId: fromGatewayId });
     if (fence)
         await tx.users.records.setFence(uid, "computerRecovery", { clear: true }, fence);
