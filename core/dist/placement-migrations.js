@@ -513,16 +513,18 @@ export function hasNoPlacementEffects(move) {
     ].every(value => value === undefined) && !move.progress?.length && !move.resumeCount && !move.rolledBack;
 }
 async function hasNoActiveSharedPlacementFence(tx, user) {
-    const { pendingNativeSchedulerRetirement: rawRetirement, ...fences } = user.fences;
-    if (unsettledUserFences(fences).length)
-        return false;
-    if (rawRetirement === undefined)
+    const { pendingNativeSchedulerRetirement: _retirement, ...fences } = user.fences;
+    return !unsettledUserFences(fences).length && hasDormantNativeSchedulerRetirement(tx, user, { allowPrunedJournal: true });
+}
+export async function hasDormantNativeSchedulerRetirement(tx, user, { allowPrunedJournal = false } = {}) {
+    const raw = user.fences.pendingNativeSchedulerRetirement;
+    if (raw === undefined)
         return true;
-    const retired = record(rawRetirement);
+    const retired = record(raw);
     if (!retired || !completedRetainedReturnMatchesUser(retired, user))
         return false;
     const operation = await tx.journal.operations.get(retired.returnOperationId);
-    return operation === null || completedRetainedReturnMatchesJournal(retired, operation);
+    return operation === null ? allowPrunedJournal : completedRetainedReturnMatchesJournal(retired, operation);
 }
 function completedRetainedReturnMatchesUser(retired, user) {
     const { uid, slug, returnOperationId, migrationId, sourceGatewayId, sharedGatewayId, instanceName, instanceId, zone, homeDiskId, homeDiskSource, completedAt, cutoverCommittedAt } = retired;

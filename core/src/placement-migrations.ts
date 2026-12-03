@@ -702,13 +702,19 @@ export interface SharedReplacementSupersession {
 }
 
 async function hasNoActiveSharedPlacementFence(tx: PlatformStateTransaction, user: PlatformUserRecord): Promise<boolean> {
-  const { pendingNativeSchedulerRetirement: rawRetirement, ...fences } = user.fences;
-  if (unsettledUserFences(fences).length) return false;
-  if (rawRetirement === undefined) return true;
-  const retired = record(rawRetirement);
+  const { pendingNativeSchedulerRetirement: _retirement, ...fences } = user.fences;
+  return !unsettledUserFences(fences).length && hasDormantNativeSchedulerRetirement(tx, user, { allowPrunedJournal: true });
+}
+
+export async function hasDormantNativeSchedulerRetirement(
+  tx: PlatformStateTransaction, user: PlatformUserRecord, { allowPrunedJournal = false } = {},
+): Promise<boolean> {
+  const raw = user.fences.pendingNativeSchedulerRetirement;
+  if (raw === undefined) return true;
+  const retired = record(raw);
   if (!retired || !completedRetainedReturnMatchesUser(retired, user)) return false;
   const operation = await tx.journal.operations.get(retired.returnOperationId as string);
-  return operation === null || completedRetainedReturnMatchesJournal(retired, operation);
+  return operation === null ? allowPrunedJournal : completedRetainedReturnMatchesJournal(retired, operation);
 }
 
 function completedRetainedReturnMatchesUser(retired: Record<string, unknown>, user: PlatformUserRecord): boolean {
