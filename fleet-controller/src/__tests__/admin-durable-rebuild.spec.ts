@@ -606,6 +606,25 @@ describe("prepared Builder candidate lifetime", () => {
     expect(await store.gateways.roots.get(to)).toMatchObject({ desiredStatus: "running" });
   });
 
+  it("rechecks destination journal custody inside the expiry retirement claim", async () => {
+    const { store } = fixture(evidence, true, false, true);
+    await store.gateways.roots.patch(to, { liveRelease: null });
+    const root = (await store.gateways.roots.get(to))!;
+    const runtime = (await store.fleetRegistry.get(to))!;
+    const expiredAt = root.createdAt + 31 * 60_000;
+    vi.spyOn(store.journal.operations, "listForUid").mockImplementationOnce(async () => {
+      await store.journal.operations.create({
+        id: "already-confirmed", kind: "migrate-user", status: "failed", origin: "operator",
+        createdBy: "test", createdAt: 1, startedAt: 2, completedAt: 3, inputUid: uid, steps: [],
+        input: { uid, fromGatewayId: from, toGatewayId: to, durableRebuild: true },
+      });
+      return [];
+    });
+    await expect(scheduleExpiredRebuildCandidateRetirement(store, root, runtime, expiredAt)).rejects.toThrow("no longer owns");
+    expect(await store.gateways.roots.get(to)).toMatchObject({ desiredStatus: "running" });
+    expect(await store.journal.operations.get(`expired-rebuild-preparation-${to}`)).toBeNull();
+  });
+
   it.each([false, true])("retires an abandoned candidate only when confirmation has not acquired custody: %s", async confirmed => {
     const { store, call } = fixture(evidence, true, false, true);
     if (confirmed) {
