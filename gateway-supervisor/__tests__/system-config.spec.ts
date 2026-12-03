@@ -2328,7 +2328,7 @@ describe("Isolated prelaunch config", () => {
 });
 
 describe("projected system_config checkpoint", () => {
-  it.each(["held-seed", "wrong-revision", "unexpected-file", "effects-enabled", "symlinked-seed"] as const)(
+  it.each(["held-seed", "legacy-no-metadata", "same-metadata-retry", "wrong-revision", "unexpected-file", "effects-enabled", "symlinked-seed"] as const)(
     "retains only an authorized checkout while preserving the live %s", async (scenario) => {
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-config-projection-retain-"));
       const remote = path.join(root, "source");
@@ -2346,15 +2346,18 @@ describe("projected system_config checkpoint", () => {
         fs.mkdirSync(remote);
         git(remote, ["init", "--initial-branch=main"]);
         writeJson(path.join(remote, "openclaw.json"), desired);
-        fs.writeFileSync(path.join(remote, ".gitignore"), "*.bak*\nopenclaw.json.last-good\n");
-        writeJson(path.join(remote, ".octogee.json"), { schemaVersion: CURRENT_SYSTEM_CONFIG_SCHEMA_VERSION });
-        git(remote, ["add", "openclaw.json", ".gitignore", ".octogee.json"]);
+        if (scenario !== "legacy-no-metadata") {
+          fs.writeFileSync(path.join(remote, ".gitignore"), "*.bak*\nopenclaw.json.last-good\n");
+          writeJson(path.join(remote, ".octogee.json"), { schemaVersion: CURRENT_SYSTEM_CONFIG_SCHEMA_VERSION });
+        }
+        git(remote, ["add", "."]);
         git(remote, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-m", "source"]);
         const revision = git(remote, ["rev-parse", "HEAD"]);
         writeJson(runtimeFile, baseline);
         writeJson(backup, baseline);
         await disableSystemConfigWatch(openclawDir, "alice", { runtimeProjection: true });
         const original = fs.readFileSync(runtimeFile);
+        if (scenario === "same-metadata-retry") fs.copyFileSync(path.join(remote, ".gitignore"), path.join(checkout, ".gitignore"));
         if (scenario === "unexpected-file") fs.writeFileSync(path.join(checkout, "private-untracked"), "known only to the target");
         if (scenario === "symlinked-seed") {
           fs.unlinkSync(runtimeFile);
@@ -2368,11 +2371,15 @@ describe("projected system_config checkpoint", () => {
         const read = (commit: string) => readDurableConfigForProjection("alice", commit, openclawDir, {
           retainCheckout: true, heldRebuild: true,
         });
-        if (scenario === "held-seed") {
+        if (["held-seed", "legacy-no-metadata", "same-metadata-retry"].includes(scenario)) {
           expect(read(revision)).toEqual(desired);
           expect(git(checkout, ["rev-parse", "HEAD"])).toBe(revision);
           expect(git(checkout, ["show", "HEAD:openclaw.json"])).toEqual(expect.stringContaining("high"));
-          expect(fs.readFileSync(path.join(checkout, ".octogee.json"))).toEqual(fs.readFileSync(path.join(remote, ".octogee.json")));
+          if (scenario === "legacy-no-metadata") {
+            expect(fs.existsSync(path.join(checkout, ".octogee.json"))).toBe(false);
+          } else {
+            expect(fs.readFileSync(path.join(checkout, ".octogee.json"))).toEqual(fs.readFileSync(path.join(remote, ".octogee.json")));
+          }
           expect(read(revision)).toEqual(desired);
           fs.writeFileSync(path.join(checkout, ".gitignore"), "unproven local edit");
           expect(() => read(revision)).toThrow("durable metadata");

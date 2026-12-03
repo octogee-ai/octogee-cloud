@@ -1241,19 +1241,31 @@ function readHeldSystemConfigBaseline(checkout: string, slug: string): Buffer {
   return baseline;
 }
 
+function verifyHeldSystemConfigMetadata(destination: string, accepted: Buffer | null): void {
+  try {
+    const existing = readRegularHeldConfigFile(destination);
+    if (!accepted?.equals(existing)) {
+      throw new Error("Held system config durable metadata changed");
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    if (accepted) throw new Error("Held system config durable metadata is missing");
+  }
+}
+
 function retainHeldSystemConfigMetadata(source: string, checkout: string, expectedCommit: string, install: boolean): void {
   for (const filename of SYSTEM_CONFIG_CHECKOUT_METADATA) {
     const accepted = readSystemConfigCommitBlob(source, expectedCommit, filename);
     const destination = path.join(checkout, filename);
-    if (fs.lstatSync(destination, { throwIfNoEntry: false })) {
-      if (!accepted?.equals(readRegularHeldConfigFile(destination))) {
-        throw new Error("Held system config durable metadata changed");
+    if (accepted && install) {
+      try {
+        fs.writeFileSync(destination, accepted, { mode: 0o600, flag: "wx" });
+        continue;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       }
-    } else if (accepted && install) {
-      fs.writeFileSync(destination, accepted, { mode: 0o600, flag: "wx" });
-    } else if (accepted) {
-      throw new Error("Held system config durable metadata is missing");
     }
+    verifyHeldSystemConfigMetadata(destination, accepted);
   }
 }
 
