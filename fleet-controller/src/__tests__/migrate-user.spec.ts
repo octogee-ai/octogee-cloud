@@ -4456,6 +4456,37 @@ describe("live handoff runtime identity", () => {
     expect(h.client.quiesce).not.toHaveBeenCalled();
   });
 
+  it("keeps a temporary registry outage pending before custody and permits the same move once proof returns", async () => {
+    const h = mkDeps();
+    let available = false;
+    h.deps.compareInstalledOpenClaw = vi.fn(async () => available ? "same" as const : "unavailable" as const);
+    h.deps.readSharedOpenClawLaunch = vi.fn(async () => "equal-launch");
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (gatewayId, release) => {
+      const digest = `sha256:${(gatewayId === "gw-blue" ? "a" : "b").repeat(64)}`;
+      return {
+        ...verifiedBuild(release, "d".repeat(40), digest), observedImageReference: `central/gateway@${digest}`,
+        observedSharedPod: { uid: gatewayId, name: gatewayId },
+      };
+    });
+    const handler = createMigrateUserHandler(h.deps);
+    const result = await handler(mkOp({}), h.ctx);
+    expect(result).toMatchObject({
+      success: false, error: expect.stringContaining("installed OpenClaw runtime verification is temporarily unavailable"),
+      output: { gatewayCompatibilityPending: true },
+    });
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(h.deps.setAssignmentState).not.toHaveBeenCalled();
+    const resumed = await handler(mkOp({ schedulerHandoff: {
+      migrationId: "existing-handoff", uid: "uid-alice", slug: "alice", fromGatewayId: "gw-blue", toGatewayId: "gw-green",
+    } }), h.ctx);
+    expect(resumed).toMatchObject({ success: false, error: expect.stringContaining("same verified OpenClaw build") });
+    expect(resumed.output?.gatewayCompatibilityPending).toBeUndefined();
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    available = true;
+    await expect(handler(mkOp({}), h.ctx)).resolves.toMatchObject({ success: true });
+    expect(h.deps.commitCutover).toHaveBeenCalledOnce();
+  });
+
   it("does not interpret an unavailable planned durable rebuild as live migration", async () => {
     const h = mkDeps();
     const operation = mkOp({ input: {

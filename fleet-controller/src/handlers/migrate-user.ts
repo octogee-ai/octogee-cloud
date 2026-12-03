@@ -2143,9 +2143,11 @@ async function confirmMeasuredOpenClawPair(
   source: VerifiedOpenClawBuild | null,
   target: VerifiedOpenClawBuild | null,
   { compareInstalledOpenClaw, readSharedOpenClawLaunch }: MigrateUserDeps,
-): Promise<"same" | "changed" | "unproven"> {
+): Promise<"same" | "changed" | "unproven" | "unavailable"> {
   if (!source?.observedSharedPod || !target?.observedSharedPod || !compareInstalledOpenClaw || !readSharedOpenClawLaunch) return "unproven";
-  if (await compareVerifiedOpenClawBuilds(source, target, compareInstalledOpenClaw) !== "same") return "unproven";
+  const comparison = await compareVerifiedOpenClawBuilds(source, target, compareInstalledOpenClaw);
+  if (comparison === "unavailable") return "unavailable";
+  if (comparison !== "same") return "unproven";
   const [sourceLaunch, targetLaunch] = await Promise.all([
     readSharedOpenClawLaunch(source.observedSharedPod), readSharedOpenClawLaunch(target.observedSharedPod),
   ]);
@@ -2176,6 +2178,9 @@ async function assertLiveHandoffOpenClawBuild(
   if (await compareVerifiedOpenClawBuilds(source, target) === "same") return;
   const comparison = await confirmMeasuredOpenClawPair(readPair, source, target, deps);
   if (comparison === "same") return;
+  if (comparison === "unavailable" && unproven === "wait") {
+    throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: installed OpenClaw runtime verification is temporarily unavailable");
+  }
   if (comparison === "changed" && unproven === "wait") {
     throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: observed OpenClaw runtime changed during verification");
   }

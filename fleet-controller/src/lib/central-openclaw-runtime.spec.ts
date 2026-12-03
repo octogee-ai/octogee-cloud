@@ -28,7 +28,7 @@ async function layer(entries: Entry[]) {
   return { tar, gzip: gzipSync(tar) };
 }
 
-async function registryFixture(options?: { changed?: Entry[]; environment?: string[]; tamper?: boolean; ancestorMode?: number; fixtureId?: string; platformIndex?: boolean }) {
+async function registryFixture(options?: { changed?: Entry[]; environment?: string[]; tamper?: boolean; ancestorMode?: number; fixtureId?: string; platformIndex?: boolean; declaredTargetLayerSize?: number }) {
   const base = await layer([{ path: plugin, contents: "bundled plugin" }]);
   const fetchable = new Map<string, Buffer>();
   const references: string[] = [];
@@ -49,7 +49,10 @@ async function registryFixture(options?: { changed?: Entry[]; environment?: stri
     const singlePlatform = {
       schemaVersion: 2,
       config: { digest: sha(config), size: config.length },
-      layers: [base, suffix].map(entry => ({ digest: sha(entry.gzip), size: entry.gzip.length })),
+      layers: [
+        { digest: sha(base.gzip), size: base.gzip.length },
+        { digest: sha(suffix.gzip), size: side === "target" ? (options?.declaredTargetLayerSize ?? suffix.gzip.length) : suffix.gzip.length },
+      ],
     };
     const manifest = Buffer.from(JSON.stringify(side === "target" && options?.platformIndex
       ? { schemaVersion: 2, manifests: [{ digest: sha(Buffer.from(JSON.stringify(singlePlatform))), platform: { os: "linux", architecture: "amd64" } }] }
@@ -101,6 +104,25 @@ describe("CENTRAL OpenClaw runtime comparison", () => {
   it("does not accept a changed traversal policy on a protected ancestor directory", async () => {
     const { compare, references } = await registryFixture({ ancestorMode: 0o700 });
     expect(await compare(...references)).toBe("different");
+  });
+
+  it("retries a transient registry timeout without caching it as an unproven artifact", async () => {
+    const { compare, request, references } = await registryFixture();
+    request.mockRejectedValueOnce(new DOMException("registry response timed out", "TimeoutError"));
+    expect(await compare(...references)).toBe("unavailable");
+    expect(await compare(...references)).toBe("same");
+  });
+
+  it("rejects oversized layer descriptors before downloading either archive", async () => {
+    const { compare, request, references } = await registryFixture({ declaredTargetLayerSize: 49 * 1024 * 1024 });
+    expect(await compare(...references)).toBe("unknown");
+    expect(request).toHaveBeenCalledTimes(4);
+  });
+
+  it("rejects a compressed layer that exceeds the declared transfer size", async () => {
+    const { compare, log, references } = await registryFixture({ declaredTargetLayerSize: 1 });
+    expect(await compare(...references)).toBe("unknown");
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("exceeds the compressed descriptor size"));
   });
 
   it("rejects runtime search path changes and registry content mismatches", async () => {
