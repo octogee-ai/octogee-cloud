@@ -1,3 +1,4 @@
+import { expiredRebuildPreparationRetirementId } from "./lib/rebuild-source-retirement.js";
 import { createHash } from "node:crypto";
 import type { Request, Router } from "express";
 import { resolveImmutableGatewayRelease, type CentralReleaseAuthority } from "@octogee/core/artifact-registry";
@@ -330,7 +331,7 @@ async function chooseCandidateGateway(transaction: PlatformStateTransaction, inp
     const gatewayId = isolatedGatewayId(input.slug, allocation.generation, candidateId, input.sizingTier);
     if (input.environment) return { gatewayId, allocation };
     const existing = await transaction.gateways.roots.get(gatewayId);
-    const expiredClaim = `expired-rebuild-preparation-${gatewayId}`;
+    const expiredClaim = expiredRebuildPreparationRetirementId(gatewayId);
     if (existing?.desiredStatus !== "retired" || existing.retirementClaim?.operationId !== expiredClaim) return { gatewayId, allocation };
   }
 }

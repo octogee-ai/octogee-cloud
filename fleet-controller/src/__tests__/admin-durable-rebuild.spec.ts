@@ -533,6 +533,33 @@ describe("prepared Builder candidate lifetime", () => {
     }
   });
 
+  it("claims retirement for a stalled candidate before any VM, heartbeat, or live release was published", async () => {
+    const { store } = fixture(evidence, true, false, true);
+    await store.gateways.roots.patch(to, { liveRelease: null });
+    const root = (await store.gateways.roots.get(to))!;
+    await store.fleetRegistry.patch(to, { vm: null, heartbeat: null, vmHome: { durableRebuildCandidate: {
+      uid, sourceGatewayId: from, sourceAssignmentEpoch: 4, phase: "preparing",
+      targetRelease: { release: 1, payloadHash, openclawSourceSha: manifest.openclawSourceSha },
+    } } });
+    await expect(scheduleExpiredRebuildCandidateRetirement(store, root, (await store.fleetRegistry.get(to))!,
+      root.createdAt + 31 * 60_000)).resolves.toBe(true);
+    expect(await store.gateways.roots.get(to)).toMatchObject({ desiredStatus: "retired", liveRelease: null });
+    expect(await store.gateways.assignments.get(from, uid)).toMatchObject({ state: "serving", epoch: 4 });
+  });
+
+  it("leaves an assigned destination running even if its preparation marker has expired", async () => {
+    const { store } = fixture(evidence, true, false, true);
+    const root = (await store.gateways.roots.get(to))!;
+    const runtime = (await store.fleetRegistry.get(to))!;
+    const expiredAt = root.createdAt + 31 * 60_000;
+    await store.gateways.assignments.put({
+      uid: "another-user", slug: "other", gatewayId: to, state: "serving", source: "migrate-user",
+      epoch: 1, createdAt: 1, updatedAt: 1,
+    });
+    await expect(scheduleExpiredRebuildCandidateRetirement(store, root, runtime, expiredAt)).resolves.toBe(false);
+    expect(await store.gateways.roots.get(to)).toMatchObject({ desiredStatus: "running" });
+  });
+
   it.each([false, true])("retires an abandoned candidate only when confirmation has not acquired custody: %s", async confirmed => {
     const { store, call } = fixture(evidence, true, false, true);
     if (confirmed) {

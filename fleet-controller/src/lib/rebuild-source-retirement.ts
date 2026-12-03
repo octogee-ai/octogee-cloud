@@ -90,12 +90,16 @@ async function unconfirmedCandidate(transaction: Pick<PlatformStateTransaction, 
   return empty && !operations.some(operation => operation.input.toGatewayId === gatewayId);
 }
 
+export function expiredRebuildPreparationRetirementId(gatewayId: string): string {
+  return `expired-rebuild-preparation-${gatewayId}`;
+}
+
 export async function scheduleExpiredRebuildCandidateRetirement(store: PlatformStateStore, gateway: CandidateRoot,
   runtime: Pick<FleetRegistryRecord, "vmHome"> | null, now: number): Promise<boolean> {
   const uid = expiredCandidateOwner(gateway, runtime, now);
   const { gatewayId } = gateway;
   if (!uid || !await unconfirmedCandidate(store, gatewayId, uid)) return false;
-  const operationId = `expired-rebuild-preparation-${gatewayId}`;
+  const operationId = expiredRebuildPreparationRetirementId(gatewayId);
   const createdBy = "durable-rebuild-preparation-expiry";
   await claimGatewayRetirementInStore({
     store, gatewayId, now, updatedBy: createdBy, operationId,
