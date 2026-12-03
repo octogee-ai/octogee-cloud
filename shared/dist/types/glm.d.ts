@@ -172,6 +172,8 @@ export type GatewayVmRuntimeVolume = {
 export interface RuntimeUserIdentity {
     ownerUid: string;
     builderSlug: string;
+    leaseId?: string;
+    generation?: number;
 }
 export declare function isRuntimeUserIdentity(value: unknown): value is RuntimeUserIdentity;
 export interface GatewayVmRuntimeBundle {

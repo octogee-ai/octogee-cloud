@@ -267,7 +267,9 @@ describe("createVmGatewayRuntime.upsertInstance", () => {
           leaseId: "origin-lease", generation: 2, entitlementTier: "pro", status: "active", targetGatewayId: "b-source",
         } },
       } },
-      "gateways/b-x": { gatewayClass: "isolated", ownerUid: "UidA", builderSlug: "mama", desiredRelease: 1 },
+      "gateways/b-x": { gatewayClass: "isolated", ownerUid: "UidA", builderSlug: "mama", desiredRelease: 1, allocation: {
+        kind: "disposable-builder", schemaVersion: 1, leaseId: "origin-lease", generation: 2, claimedByUid: "UidA",
+      } },
       "gateways/b-source": { gatewayClass: "isolated", ownerUid: "UidA", builderSlug: "mama", desiredRelease: 1 },
       "gateways/b-source/assignments/UidA": { uid: "UidA", slug: "mama", gatewayId: "b-source", epoch: 9,
         source: "migrate-user", state: "serving", createdAt: 1, updatedAt: 1 },
@@ -297,6 +299,10 @@ describe("createVmGatewayRuntime.upsertInstance", () => {
     expect(input.retainedHome).toBeUndefined();
     expect(h.vm.findByLabels).not.toHaveBeenCalled();
     expect(h.vm.stop).not.toHaveBeenCalled();
+    expect((await h.store.gateways.vmRuntime.get("b-x"))?.builderIdentity).toEqual({
+      ownerUid: "UidA", builderSlug: "mama", leaseId: "origin-lease", generation: 2,
+    });
+    expect(await h.store.gateways.vmRuntime.get("b-source")).toBeNull();
     expect((await h.store.users.records.get("UidA"))?.home).toMatchObject({
       homeDisk: oldHome, homeMigration: { phase: "complete", preparedFor: { leaseId: "origin-lease", generation: 2, sizingKey: "pro" } },
     });
