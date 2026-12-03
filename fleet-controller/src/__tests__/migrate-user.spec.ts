@@ -1,3 +1,4 @@
+import * as initialConfigAdmission from "../lib/initial-shared-config.js";
 import { acknowledgeUserRestore, beginUserRestore, readUserRestoreAuthoritySnapshot } from "@octogee/core/fleet-state";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { DurableRebuildApprovalChangedError } from "@octogee/core/durable-user-rebuild";
@@ -5088,6 +5089,37 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     expect((await store.journal.operations.get(id))?.input.durableRebuild).toBeUndefined();
     expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving", epoch: 4 });
   });
+
+  it.each(["ineligible", "existing", "created", "changed-authority", "changed-head"] as const)(
+    "keeps the signed flush authoritative for %s initial config",
+    async (scenario) => {
+      const { h, owner, operation, uid } = await fixture();
+      const original = { startedAt: 1_000, gitCreatedAt: 2_000 };
+      const admission = vi.spyOn(initialConfigAdmission, "readInitialSharedConfigSource")
+        .mockResolvedValueOnce(scenario === "ineligible" ? null : original)
+        .mockResolvedValueOnce(scenario === "changed-authority" ? null : original);
+      owner.initializeSharedSystemConfig = vi.fn(async () => {
+        if (scenario === "existing") return null;
+        return scenario === "changed-head" ? "f".repeat(40) : SOURCE_SYSTEM_CONFIG_COMMIT;
+      });
+      try {
+        const result = await createMigrateUserHandler(h.deps)(operation, h.ctx);
+        if (scenario === "changed-authority" || scenario === "changed-head") {
+          expect(result).toMatchObject({ success: false, rolledBack: true, output: {
+            sourceRecoveryReason: expect.stringContaining(scenario === "changed-authority" ? "authority changed" : "canonical config"),
+          } });
+          expect(owner.exclude).not.toHaveBeenCalled();
+        } else {
+          expect(result).toMatchObject({ success: true });
+        }
+        if (scenario === "ineligible") expect(owner.initializeSharedSystemConfig).not.toHaveBeenCalled();
+        else expect(owner.initializeSharedSystemConfig).toHaveBeenCalledExactlyOnceWith(uid, { slug: "alice", ...original });
+        expect(h.client.flushGateway).toHaveBeenCalledTimes(scenario === "changed-authority" ? 0 : 1);
+      } finally {
+        admission.mockRestore();
+      }
+    },
+  );
 
   it("restores only the selected tenant and releases effects after atomic acknowledgement", async () => {
     const { h, operation, store, uid, fromGatewayId, toGatewayId, order } = await fixture();

@@ -286,6 +286,16 @@ export function createProvisioningServiceClient(options) {
     }
     const userPath = (uid) => `users/${userSegment(uid)}/provisioning`;
     const client = {
+        async initializeSharedSystemConfig(uid, input) {
+            const response = await request({ method: "POST", path: `${userPath(uid)}/initial-shared-system-config`, body: input });
+            const { commit } = json(response);
+            if (commit === null)
+                return null;
+            if (typeof commit !== "string" || !/^[a-f0-9]{40}$/u.test(commit)) {
+                throw new ProvisioningServiceError(502, UNEXPECTED_RESPONSE, "Initial Shared system config returned an invalid commit");
+            }
+            return commit;
+        },
         async putProvisioning(uid, spec, putOptions) {
             const response = await request({
                 method: "PUT",

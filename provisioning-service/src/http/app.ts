@@ -11,6 +11,7 @@ import {
 } from "@octogee/shared/types/provisioning-service";
 import { authenticate, requireRole } from "../auth/authenticate.js";
 import type { Reviewer } from "../auth/token-review.js";
+import type { GitHost } from "../hosts/git-host.js";
 import type { CredentialStore } from "../hosts/credential-store.js";
 import type { Logger } from "../logger.js";
 import type { Metrics } from "../metrics.js";
@@ -20,12 +21,14 @@ import type { ProvisioningStore } from "../store/provisioning-store.js";
 import type { WorkQueue } from "../worker/queue.js";
 import { callerRequestLimit, callerWaitLimit, type CallerLimits } from "./caller-limits.js";
 import { ApiError, sendError } from "./errors.js";
+import { serveInitialSharedConfig } from "./initial-shared-config.js";
 import type { ProbeState } from "./probes.js";
 
 export interface AppDependencies {
   store: ProvisioningStore;
   queue: WorkQueue;
   credentials: CredentialStore;
+  git?: GitHost;
   notifier: ChangeNotifier;
   reviewer: Reviewer;
   callerNamespace: string;
@@ -167,6 +170,9 @@ export function createApp(deps: AppDependencies): express.Express {
     if (outcome.kind === "replayed") response.status(outcome.status).json(outcome.body);
     else response.status(202).json(outcome.resource);
   });
+
+  v1.post("/users/:uid/provisioning/initial-shared-system-config", requireRole("writer"), (request, response) =>
+    serveInitialSharedConfig(deps, uidOf(request), request.body, closedSignal(request, response), response));
 
   v1.get("/users/:uid/provisioning/events", requireRole("writer", "reader"), async (request, response) => {
     const items = await deps.store.events(uidOf(request));
