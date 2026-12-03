@@ -49,7 +49,7 @@ function isMap(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-function validRetirementProof(value: unknown): value is UserGatewayRetirementProof {
+export function validRetirementProof(value: unknown): value is UserGatewayRetirementProof {
   return isMap(value) && typeof value.gatewayId === "string" && typeof value.operationId === "string" &&
     Number.isSafeInteger(value.version) && (value.version as number) > 0 &&
     typeof value.completedAt === "number" && Number.isFinite(value.completedAt) &&
