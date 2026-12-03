@@ -124,7 +124,8 @@ function liveSharedRuntimeMatches(runtime, root, now) {
     return heartbeat.status === "ready" && at != null && at > 0 && at <= now && now - at <= GATEWAY_UNREACHABLE_AFTER_MS;
 }
 async function verifiedLiveSharedRelease(transaction, root, runtime, now) {
-    if (root.liveRelease === null || root.liveRelease !== root.desiredRelease || !liveSharedRuntimeMatches(runtime, root, now))
+    if (root.liveRelease === null || root.liveRelease !== root.desiredRelease || root.liveRelease !== root.latestRelease ||
+        !liveSharedRuntimeMatches(runtime, root, now))
         return null;
     const live = await transaction.gateways.releases.get(root.gatewayId, root.liveRelease);
     if (!live || live.gatewayId !== root.gatewayId || live.release !== root.liveRelease || !isReleasePayload(live.payload) ||
@@ -139,8 +140,9 @@ function touchesGateway(operation, gatewayId) {
             userMigrationV2: operation.userMigrationV2 }).has(gatewayId);
 }
 function runtimeHasNoMountedOwners(runtime) {
-    const mounted = runtime?.heartbeat.mountedCustomers;
-    return Array.isArray(mounted) && mounted.length === 0;
+    const heartbeat = runtime?.heartbeat;
+    return Array.isArray(heartbeat?.mountedCustomers) && heartbeat.mountedCustomers.length === 0 &&
+        (heartbeat.migratingIn === undefined || (Array.isArray(heartbeat.migratingIn) && heartbeat.migratingIn.length === 0));
 }
 async function proveOldTargetWork(transaction, pair, active, now, proveMove) {
     const { sourceGatewayId, targetGatewayId } = pair;
@@ -199,14 +201,18 @@ async function authorizePairReplacement(transaction, previous, write, request, p
     }
     return { ...write, replacements: write.replacements.map(item => item === next ? { ...next, updatedAt: at } : item) };
 }
+function ordinaryPairsMatchAdd(previous, next, gatewayId, replacesGatewayId) {
+    const expected = replacesGatewayId === null ? null : next.find(pair => matchesPair(pair, { sourceGatewayId: replacesGatewayId, targetGatewayId: gatewayId }));
+    return (replacesGatewayId === null || expected != null) && isDeepStrictEqual(next.filter(pair => pair !== expected), previous);
+}
 async function automationStateForAdd(transaction, write, request, proveMove) {
     const state = await assertAutomationSequence(transaction, write.expectedSequence);
     const previous = state?.replacements ?? [];
     if (request.oldPair) {
         return authorizePairReplacement(transaction, previous, write, { ...request, pair: request.oldPair }, proveMove);
     }
-    if (previous.some(pair => !write.replacements.some(item => isDeepStrictEqual(item, pair)))) {
-        throw new PreconditionFailed("adding a Shared member cannot change an existing drain pair without exact replacement authority");
+    if (!ordinaryPairsMatchAdd(previous, write.replacements, request.gatewayId, request.replacesGatewayId)) {
+        throw new PreconditionFailed("Shared member add does not have exact authority for its requested drain pairs");
     }
     return write;
 }
@@ -530,12 +536,13 @@ export function addAdminSharedPoolRoutes(router, deps) {
                 mutation: { kind: "add-gateway", gatewayId, gatewayClass: "shared", addedBy: "automation", reason, ...replacement, ...releaseMeta, imageTag: artifact.imageTag },
                 action: async () => store.transaction({ label: "admin.shared-pool.add" }, async (transaction) => {
                     const at = now();
-                    const automationWrite = await automationStateForAdd(transaction, automationState, {
-                        oldPair, gatewayId, at, artifact,
-                    }, deps.proveSharedDrainMove);
-                    if (typeof replacesGatewayId === "string") {
-                        sharedPoolMember(await transaction.gateways.roots.get(replacesGatewayId), replacesGatewayId);
+                    const replacementSource = typeof replacesGatewayId === "string" ? replacesGatewayId : null;
+                    if (replacementSource !== null) {
+                        sharedPoolMember(await transaction.gateways.roots.get(replacementSource), replacementSource);
                     }
+                    const automationWrite = await automationStateForAdd(transaction, automationState, {
+                        oldPair, gatewayId, replacesGatewayId: replacementSource, at, artifact,
+                    }, deps.proveSharedDrainMove);
                     await writeInitialGatewayReleaseInTransaction(transaction, {
                         gatewayId,
                         createdBy: SHARED_POOL_SCALER_CREATOR,

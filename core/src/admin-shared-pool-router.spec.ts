@@ -370,7 +370,7 @@ describe("POST /shared-gateways", () => {
     };
   }
 
-  it.each(["assigned target", "mounted target", "running claim", "unproven attempt", "missing proof", "empty source"] as const)(
+  it.each(["assigned target", "mounted target", "running claim", "unproven attempt", "missing proof", "empty source", "unidentified inbound", "staged release"] as const)(
     "refuses atomically replacing an old drain pair with %s", async blocker => {
       seedOldPair();
       if (blocker === "assigned target") {
@@ -384,6 +384,13 @@ describe("POST /shared-gateways", () => {
           heartbeat: { status: "ready", version: "def5678", mountedCustomers: ["owner"], lastHeartbeatAt: NOW },
         }));
       }
+      if (blocker === "unidentified inbound") {
+        const priorRuntime = records.get(`glmGateways/${targetGatewayId}`)!;
+        records.set(`glmGateways/${targetGatewayId}`, { ...priorRuntime, heartbeat: {
+          ...priorRuntime.heartbeat as Data, migratingIn: ["inbound-owner"],
+        } });
+      }
+      if (blocker === "staged release") seedMember(sourceGatewayId, { desiredStatus: "draining", latestRelease: 2 }, bridgeArtifact);
       if (blocker === "running claim") {
         records.set("glmOperations/move", { ...records.get("glmOperations/move"), status: "running", startedAt: NOW - 1 });
       }
@@ -424,6 +431,17 @@ describe("POST /shared-gateways", () => {
     await server.post("/shared-gateways").send({ ...replacementBody(), replaceOldPair: undefined }).expect(409);
     records.set("glmOperations/move", { ...records.get("glmOperations/move"), status: "running", startedAt: NOW - 1 });
     await server.post("/shared-gateways").send(replacementBody()).expect(409);
+    expect(records.has(`gateways/${thirdGatewayId}`)).toBe(false);
+  });
+
+  it("refuses injecting a drain pair via an ordinary scale-out add", async () => {
+    seedOldPair();
+    const server = request(app(undefined, { platformArtifact: bridgeArtifact, proveSharedDrainMove: async () => true }));
+    const additionalPair = { sourceGatewayId: "shared-dddddddddddd", targetGatewayId: thirdGatewayId, updatedAt: NOW };
+    await server.post("/shared-gateways").send({
+      gatewayId: thirdGatewayId, reason: "scale-out",
+      automationState: { expectedSequence: 2, replacements: [{ ...oldPair, updatedAt: 1 }, additionalPair] },
+    }).expect(409);
     expect(records.has(`gateways/${thirdGatewayId}`)).toBe(false);
   });
 
