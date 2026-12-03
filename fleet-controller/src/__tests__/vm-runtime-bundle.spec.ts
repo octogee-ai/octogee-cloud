@@ -90,6 +90,16 @@ describe("signed VM allocation for durable rebuild", () => {
     await expect(render({ builderIdentity, previous: before })).resolves.toEqual(before);
   });
 
+  it.each([{ leaseId: "old-lease" }, { generation: 2 }, { ownerUid: "UidB" }, { builderSlug: "foreign" }])(
+    "refuses a preparing candidate whose previously signed identity differs (%j)",
+    async changed => {
+      const previous = { builderIdentity: { ...identity, leaseId: allocation.leaseId, generation: allocation.generation, ...changed } };
+      await expect(vmBuilderIdentityWithRebuildAllocation({
+        identity, runtime: { vmHome: { durableRebuildCandidate: scope } }, previous, readRoot: async () => root,
+      })).rejects.toThrow("previously signed allocation");
+    },
+  );
+
   it("refuses a preparing candidate with another owner's allocation", async () => {
     await expect(vmBuilderIdentityWithRebuildAllocation({
       identity, runtime: { vmHome: { durableRebuildCandidate: scope } }, previous: null,

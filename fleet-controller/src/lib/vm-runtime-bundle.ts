@@ -337,23 +337,38 @@ export async function renderVmRuntimeBundle(input: RenderVmRuntimeBundleInput): 
 const PROJECT_MATERIALIZATIONS_VOLUME = "project-materializations";
 const PROJECT_MATERIALIZATIONS_MOUNT = "/work/materialized";
 
+function previousRebuildIdentityMatches(prior: RuntimeUserIdentity, expected: RuntimeUserIdentity): boolean {
+  return prior.ownerUid === expected.ownerUid && prior.builderSlug === expected.builderSlug &&
+    ((prior.leaseId === undefined && prior.generation === undefined) ||
+      (prior.leaseId === expected.leaseId && prior.generation === expected.generation));
+}
+
+type VmBuilderIdentityRoot = Pick<GatewayRoot, "gatewayClass" | "ownerUid" | "builderSlug" | "allocation">;
+
+function ownedRebuildIdentity(root: VmBuilderIdentityRoot | null, ownerUid: string,
+  identity: RuntimeUserIdentity | undefined): RuntimeUserIdentity {
+  const allocation = root?.allocation;
+  if (!identity || root?.gatewayClass !== "isolated" || root.ownerUid !== ownerUid || identity.ownerUid !== ownerUid ||
+      identity.builderSlug !== root.builderSlug || !isIsolatedGatewayAllocation(allocation) || allocation.claimedByUid !== ownerUid) {
+    throw new Error("Durable rebuild VM identity lacks its exact owned allocation");
+  }
+  return { ...identity, leaseId: allocation.leaseId, generation: allocation.generation };
+}
+
 export async function vmBuilderIdentityWithRebuildAllocation(input: {
   runtime: Pick<FleetRegistryRecord, "vmHome"> | null;
   previous: Pick<GatewayVmRuntimeBundle, "builderIdentity"> | null;
   identity: RuntimeUserIdentity | undefined;
-  readRoot: () => Promise<Pick<GatewayRoot, "gatewayClass" | "ownerUid" | "builderSlug" | "allocation"> | null>;
+  readRoot: () => Promise<VmBuilderIdentityRoot | null>;
 }): Promise<RuntimeUserIdentity | undefined> {
   const { identity, previous } = input;
   const candidate = readDurableRebuildCandidateHome(input.runtime);
   if (!candidate || (candidate.phase === "promoted" && previous?.builderIdentity?.generation === undefined)) return identity;
-  const root = await input.readRoot();
-  const allocation = root?.allocation;
-  if (!identity || root?.gatewayClass !== "isolated" || root.ownerUid !== candidate.uid ||
-      identity.ownerUid !== candidate.uid || identity.builderSlug !== root.builderSlug ||
-      !isIsolatedGatewayAllocation(allocation) || allocation.claimedByUid !== candidate.uid) {
-    throw new Error("Durable rebuild VM identity lacks its exact owned allocation");
+  const scopedIdentity = ownedRebuildIdentity(await input.readRoot(), candidate.uid, identity);
+  if (previous?.builderIdentity && !previousRebuildIdentityMatches(previous.builderIdentity, scopedIdentity)) {
+    throw new Error("Durable rebuild VM identity differs from its previously signed allocation");
   }
-  return { ...identity, leaseId: allocation.leaseId, generation: allocation.generation };
+  return scopedIdentity;
 }
 
 function bindUserIdentity(
