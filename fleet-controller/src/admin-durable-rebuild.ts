@@ -164,7 +164,7 @@ async function readServingOwner(tx: PlatformStateTransaction, uid: string, failu
 
 function nativeSourceInstance(source: GatewayRoot, runtime: FleetRegistryRecord | null, uid: string): string | undefined {
   return source.gatewayClass === "isolated" && source.ownerUid === uid && runtime?.runtime === "gce-vm" &&
-    runtime.vm?.status === "RUNNING" ? runtime.vm.instanceId : undefined;
+    runtime.vm?.status === "RUNNING" ? runtime.vm.instanceId ?? undefined : undefined;
 }
 
 async function readSourceIdentity(tx: PlatformStateTransaction, user: PlatformUserRecord, assignment: GatewayAssignment,
