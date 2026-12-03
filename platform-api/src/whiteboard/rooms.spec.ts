@@ -74,14 +74,22 @@ async function createTestHarness(opts: WhiteboardCrdtServerOpts = {}) {
 
   let nextId = 0;
 
-  async function connectRaw(
+  function openSocket(
     session: WhiteboardWsSession,
     wsOpts?: { autoPong?: boolean },
-  ): Promise<WebSocket> {
+  ): WebSocket {
     const path = `/session-${++nextId}`;
     sessionsByPath.set(path, session);
     const ws = new WebSocket(`${baseUrl}${path}`, wsOpts);
     cleanups.push(() => ws.terminate());
+    return ws;
+  }
+
+  async function connectRaw(
+    session: WhiteboardWsSession,
+    wsOpts?: { autoPong?: boolean },
+  ): Promise<WebSocket> {
+    const ws = openSocket(session, wsOpts);
     await once(ws, "open");
     return ws;
   }
@@ -96,7 +104,7 @@ async function createTestHarness(opts: WhiteboardCrdtServerOpts = {}) {
       for (const wake of waiters) wake();
     };
 
-    const ws = await connectRaw(session);
+    const ws = openSocket(session);
 
     ws.on("message", (raw) => {
       const decoder = decoding.createDecoder(rawToUint8Array(raw));
@@ -117,6 +125,8 @@ async function createTestHarness(opts: WhiteboardCrdtServerOpts = {}) {
       }
       notify();
     });
+
+    await once(ws, "open");
 
     doc.on("update", (update: Uint8Array, origin: unknown) => {
       if (origin === "remote" || ws.readyState !== WebSocket.OPEN) return;
