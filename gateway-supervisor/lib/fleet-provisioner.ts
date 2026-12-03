@@ -2125,12 +2125,12 @@ function reservedIsolatedTargetMatches(state: SurgeOpenClawProcessGateState, req
     state.slug === request.slug && state.targetPodUid === request.targetPodUid;
 }
 
-export async function permitFreshBuilderRestore({ gate, request, assertHeldConfig, waitForNative, waitForMountedReplayNative }: {
+export async function permitFreshBuilderRestore({ gate, request, assertHeldConfig, waitForNative, assertQuietConfig }: {
   gate: Pick<SurgeOpenClawProcessSupervisorClient, "status" | "claimTargetCompletion" | "permit">;
   request: IsolatedSurgeTargetRequest;
   assertHeldConfig: () => Promise<void>;
   waitForNative: () => Promise<void>;
-  waitForMountedReplayNative?: () => Promise<void>;
+  assertQuietConfig?: () => Promise<void>;
 }): Promise<void> {
   const state = await gate.status();
   const released = state.role === "normal" && state.mode === "permitted" && releasedIsolatedTargetMatches(state, request);
@@ -2142,12 +2142,8 @@ export async function permitFreshBuilderRestore({ gate, request, assertHeldConfi
     await gate.claimTargetCompletion(request);
     await gate.permit(request);
   }
-  if (waitForMountedReplayNative) {
-    await waitForMountedReplayNative();
-    if (!released) await assertHeldConfig();
-  } else {
-    await waitForNative();
-  }
+  await waitForNative();
+  if (!released) await assertQuietConfig?.();
 }
 
 type FreshBuilderProjectionScope = { migrationId: string; slug: string; assignmentEpoch?: number };
@@ -2925,15 +2921,17 @@ export async function startFleetController(
           requireOwnPodUid("permit a fresh restore") !== request.targetPodUid) {
         throw new Error("Fresh isolated restore has no matching process gate");
       }
+      const assertConfig = async (restoredSlug?: string) => {
+        if (restoredRevision) readDurableConfigProjectionOmissions(openclawDir, request.slug, restoredRevision);
+        await assertHeldFreshConfig(restoredSlug);
+      };
       await permitFreshBuilderRestore({
-        gate: userProcessGate, request, assertHeldConfig: async () => {
-          if (restoredRevision) readDurableConfigProjectionOmissions(openclawDir, request.slug, restoredRevision);
-          await assertHeldFreshConfig(restoredRevision ? request.slug : undefined);
-        },
-        waitForNative: () => waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS),
-        ...(restoredRevision ? { waitForMountedReplayNative: () => waitForOpenClawHealthz({
+        gate: userProcessGate, request,
+        assertHeldConfig: () => assertConfig(restoredRevision ? request.slug : undefined),
+        waitForNative: () => waitForOpenClawHealthz({
           probeHealthz, probeAdmission: () => opts.rpc.configGet(), timeoutMs: MIGRATION_VERIFY_TIMEOUT_MS,
-        }) } : {}),
+        }),
+        assertQuietConfig: () => assertConfig(request.slug),
       });
     },
     completeFreshBuilderProjection: (uid: string, slug: string, revision: string) => {
