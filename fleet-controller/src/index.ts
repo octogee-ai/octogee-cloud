@@ -1,4 +1,5 @@
 import { finishRebuildAwareRetirement, hasRebuildRetirementCustody, scheduleRebuildSourceRetirement } from "./lib/rebuild-source-retirement.js";
+import { readRetiredNativeVmEvidence } from "./lib/user-ops/retired-native-vm-erasure.js";
 import { deletionVerificationOwnerDigest } from "./lib/user-ops/deletion-verification.js";
 import { nativeReturnSharedStoreHandoffDenied } from "@octogee/core/fleet-state";
 import type { CompensatingNativeReturnClaimGate } from "./lib/compensating-native-return.js";
@@ -4045,6 +4046,9 @@ function buildEraseUserHandler({ documents, store, logFn, kubeOps, privateKey, d
       !await createGatewayComputeClient(store, logFn).findByLabels({ "octogee-gateway-id": gatewayId.toLowerCase(), "octogee-environment": VM_ENVIRONMENT }),
     ...(GATEWAY_VM_SPEC
       ? {
+          readRetiredNativeVmEvidence: (scope) => readRetiredNativeVmEvidence({
+            store, vm: createGatewayComputeClient(store, logFn), environment: VM_ENVIRONMENT,
+          }, scope),
           ownerHomeAbsent: async (uid: string) => {
             const instances = await createGatewayComputeClient(store, logFn).list({ labels: { "octogee-owner-uid": uid.toLowerCase(), "octogee-environment": VM_ENVIRONMENT } });
             const homes = await createUserHomeServices(store, logFn).provider.remainingOwnerHomes(uid);

@@ -173,7 +173,7 @@ function rebuildVmLabels(environment: string, ownerUid: string): Record<string, 
   return { ...ownerVmLabels(environment, ownerUid), purpose: REBUILD_VM_PURPOSE };
 }
 
-function rebuildVmName(environment: string, ownerUid: string, gatewayId: string): string {
+export function rebuildVmName(environment: string, ownerUid: string, gatewayId: string): string {
   const suffix = createHash("sha256").update(JSON.stringify([ownerUid, gatewayId])).digest("hex").slice(0, 24);
   return gatewayVmInstanceName(environment, `rebuild-${suffix}`);
 }
@@ -650,7 +650,8 @@ async function deleteOwnedRebuildVms(
         const runtime = vm.gatewayId ? await tx.fleetRegistry.get(vm.gatewayId) : null;
         const candidate = readDurableRebuildCandidateHome(runtime);
         if (!runtime || !candidate || candidate.uid !== ownerUid || runtime.vm?.instanceId !== vm.instanceId ||
-            (candidate.instanceId && candidate.instanceId !== vm.instanceId) || (candidate.home && candidate.home.id !== home.id)) {
+            (candidate.instanceId && candidate.instanceId !== vm.instanceId) ||
+            (candidate.home ? candidate.home.id !== home.id : home.name !== `${vm.name}-home`)) {
           throw new Error("Unjournaled rebuild VM home must be inventoried before owner erasure");
         }
         await tx.fleetRegistry.patch(runtime.gatewayId, { vmHome: {

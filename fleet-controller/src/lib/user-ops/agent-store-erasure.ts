@@ -7,6 +7,7 @@ import type {
   PlatformUserRecord,
   UserDeletionJob,
   GatewayRoot,
+  FleetRegistryRecord,
   MigrationTransferTask,
   OperationRecord,
   PlatformStateStore,
@@ -18,6 +19,7 @@ import { assertActiveOperationClaim } from "../../operation-context.js";
 import type { UserGatewayRetirementProof } from "./user-gateway-retirement.js";
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
 import type { AgentStoreUnmountCoverage } from "@octogee/shared/types/fleet-controller";
+import type { RetiredNativeVmEvidence, RetiredNativeVmScope } from "./retired-native-vm-erasure.js";
 import { isSharedPoolSlotId } from "@octogee/shared/types/shared-gateway-pool";
 
 export class UserErasureBlockedError extends Error {
@@ -40,6 +42,7 @@ export interface UserAgentStoreErasureDeps {
   sharedGatewayRetired(gatewayId: string): Promise<boolean>;
   runtimeAbsent(gatewayId: string, runtime: "cluster" | "gce-vm"): Promise<boolean>;
   ownerHomeAbsent?: (uid: string) => Promise<boolean>;
+  readRetiredNativeVmEvidence?: (scope: RetiredNativeVmScope) => Promise<RetiredNativeVmEvidence>;
   eraseVm?: (uid: string) => Promise<unknown>;
   readSharedSource(gatewayId: string): Promise<SharedAgentErasureSource | null>;
   unmountSharedUser(gatewayId: string, cleanup: UserCleanupContext, coverage: AgentStoreUnmountCoverage, operation: Operation): Promise<void>;
@@ -150,23 +153,39 @@ function retiredRootMatches(root: GatewayRoot | null, proof: UserGatewayRetireme
     root.retirementVersion === proof.version && root.retirementClaim?.operationId === proof.operationId);
 }
 
-async function assertUserRetirementAbsent(
-  deps: UserAgentStoreErasureDeps, cleanup: UserCleanupContext, proof: UserGatewayRetirementProof, allowRetainedRebuild: boolean,
-): Promise<void> {
+function retirementWasSuperseded(operations: readonly OperationRecord[], proof: UserGatewayRetirementProof): boolean {
+  return operations.some(candidate => candidate.kind === "add-gateway" &&
+    (typeof candidate.createdAt !== "number" || candidate.createdAt >= proof.completedAt));
+}
+
+function nativeRetirementAllowsCleanup(runtime: FleetRegistryRecord | null, proof: UserGatewayRetirementProof, uid: string): boolean {
+  return proof.runtime === "gce-vm" && (runtime === null ||
+    (isRetainedRebuildRetirement(runtime, uid) && typeof runtime.retiredAt === "number" && runtime.retiredAt <= proof.completedAt));
+}
+
+async function verifyRetiredWriter(
+  deps: UserAgentStoreErasureDeps, scope: { uid: string; deletionId: string },
+  proof: UserGatewayRetirementProof, prepareNativeErasure: boolean,
+): Promise<boolean> {
+  const { uid, deletionId } = scope;
+  const { gatewayId, runtime: runtimeType } = proof;
   const [root, runtime, assignmentsEmpty, users, operations] = await Promise.all([
-    deps.store.gateways.roots.get(proof.gatewayId),
-    deps.store.fleetRegistry.get(proof.gatewayId),
-    deps.store.gateways.assignments.isEmpty(proof.gatewayId),
-    deps.store.users.records.listByGateway(proof.gatewayId, { limit: 1 }),
-    deps.store.journal.operations.listByGateway(proof.gatewayId),
+    deps.store.gateways.roots.get(gatewayId),
+    deps.store.fleetRegistry.get(gatewayId),
+    deps.store.gateways.assignments.isEmpty(gatewayId),
+    deps.store.users.records.listByGateway(gatewayId, { limit: 1 }),
+    deps.store.journal.operations.listByGateway(gatewayId),
   ]);
-  const retained = allowRetainedRebuild && proof.runtime === "gce-vm" && isRetainedRebuildRetirement(runtime, cleanup.uid);
-  if (!retiredRootMatches(root, proof, cleanup.uid) || !assignmentsEmpty || users.length > 0 ||
-      operations.some(candidate => candidate.kind === "add-gateway" &&
-        (typeof candidate.createdAt !== "number" || candidate.createdAt >= proof.completedAt)) ||
-      (!retained && (runtime !== null || !await deps.runtimeAbsent(proof.gatewayId, proof.runtime)))) {
-    throw new Error("User PostgreSQL erasure retained a gateway runtime or changed retirement");
-  }
+  const blocked = () => new Error("User PostgreSQL erasure retained a gateway runtime or changed retirement");
+  if (!retiredRootMatches(root, proof, uid) || !assignmentsEmpty || users.length > 0 ||
+      retirementWasSuperseded(operations, proof)) throw blocked();
+  const absent = await deps.runtimeAbsent(gatewayId, runtimeType);
+  const nativeCustody = nativeRetirementAllowsCleanup(runtime, proof, uid);
+  const evidence = nativeCustody ? await deps.readRetiredNativeVmEvidence?.({ uid, deletionId, retirement: proof }) : undefined;
+  if (evidence === "unverified") throw blocked();
+  if (runtime === null && absent && evidence !== "parked") return false;
+  if (!prepareNativeErasure || !nativeCustody || (absent ? evidence !== "absent" : evidence !== "parked")) throw blocked();
+  return true;
 }
 
 function custodySourceGateway(records: readonly AgentStoreRecord[], slug: string): string {
@@ -193,14 +212,19 @@ async function recordCustodySourceGateway(
   });
 }
 
-async function assertRetiredUserWriters(
-  deps: UserAgentStoreErasureDeps, cleanup: UserCleanupContext, sourceGatewayId: string, job: UserDeletionJob, allowRetainedRebuild = false,
-): Promise<void> {
+async function verifyRetiredUserWriters(
+  deps: UserAgentStoreErasureDeps, input: { uid: string; deletionId: string; sourceGatewayId: string },
+  job: UserDeletionJob, prepareNativeErasure = false,
+): Promise<boolean> {
   const proofs = retirementProofs(job);
-  if (!sourceGatewayId.startsWith("shared-") && !proofs.some(proof => proof.gatewayId === sourceGatewayId)) {
+  if (!input.sourceGatewayId.startsWith("shared-") && !proofs.some(proof => proof.gatewayId === input.sourceGatewayId)) {
     throw new Error("User PostgreSQL erasure lacks its captured user retirement proof");
   }
-  for (const proof of proofs) await assertUserRetirementAbsent(deps, cleanup, proof, allowRetainedRebuild);
+  let parkedCleanup = false;
+  for (const proof of proofs) {
+    if (await verifyRetiredWriter(deps, input, proof, prepareNativeErasure)) parkedCleanup = true;
+  }
+  return parkedCleanup;
 }
 
 function sharedSourceAvailable(source: SharedAgentErasureSource | null, gatewayId: string): source is SharedAgentErasureSource {
@@ -304,19 +328,20 @@ export function createUserAgentStoreErasure(deps: UserAgentStoreErasureDeps) {
       assertCurrent,
       assertWritersStopped: async targets => {
         const { job, sourceGatewayId } = await readSourcedAuthority();
-        await assertRetiredUserWriters(deps, cleanup, sourceGatewayId, job, true);
+        const runtimeScope = { uid: cleanup.uid, deletionId, sourceGatewayId };
+        const parkedCleanup = await verifyRetiredUserWriters(deps, runtimeScope, job, true);
         if (sourceGatewayId.startsWith("shared-")) {
           await assertSharedUserStopped(deps, cleanup, { gatewayId: sourceGatewayId, deletionId, operation, targets, assertCurrent });
         }
         const ownerHomeAbsent = deps.ownerHomeAbsent;
-        if (ownerHomeAbsent && !await ownerHomeAbsent(cleanup.uid)) {
+        if (ownerHomeAbsent && (parkedCleanup || !await ownerHomeAbsent(cleanup.uid))) {
           await assertCurrent();
           if (!deps.eraseVm) throw new Error("User PostgreSQL erasure retained a gateway VM or home");
           await deps.eraseVm(cleanup.uid);
           await assertCurrent();
           if (!await ownerHomeAbsent(cleanup.uid)) throw new Error("User PostgreSQL erasure retained a gateway VM or home");
         }
-        await assertRetiredUserWriters(deps, cleanup, sourceGatewayId, job);
+        await verifyRetiredUserWriters(deps, runtimeScope, job);
         await assertCurrent();
         return [sourceGatewayId, ...retirementProofs(job).map(proof => proof.gatewayId)];
       },

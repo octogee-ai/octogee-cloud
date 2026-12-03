@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { UserErasureBlockedError, createUserAgentStoreErasure, preserveUserGatewayRetirement } from "../lib/user-ops/agent-store-erasure.js";
 import { AgentStoreErasureRetainedLoginError, type AgentStoreErasureCustody } from "@octogee/core/agent-store-credentials";
+import type { RetiredNativeVmEvidence, RetiredNativeVmScope } from "../lib/user-ops/retired-native-vm-erasure.js";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 
 function root(gatewayId: string, fields: Record<string, unknown>): Record<string, unknown> {
@@ -35,6 +36,7 @@ function harness() {
     store, now: () => 20,
     sharedGatewayRetired: vi.fn(async () => true), runtimeAbsent: vi.fn(async () => true), ownerHomeAbsent: vi.fn(async () => true),
     eraseVm: vi.fn(async (_uid: string) => undefined),
+    readRetiredNativeVmEvidence: vi.fn(async (_input: RetiredNativeVmScope): Promise<RetiredNativeVmEvidence> => "absent"),
     readSharedSource: vi.fn(async (_gatewayId: string) => ({ gatewayId: "shared-old", podUid: "pod-original", startedAt: 1,
       status: "ready", customers: ["fixture-test"], migratingIn: [] })),
     unmountSharedUser: vi.fn(async () => undefined),
@@ -265,6 +267,50 @@ describe("due user PostgreSQL erasure authority", () => {
     expect(failure).toMatchObject({ message: retained.message, cause: retained });
   });
 
+  it("deletes the exact parked ordinary Builder before requiring absence and touching PostgreSQL", async () => {
+    const h = harness();
+    h.cleanup.currentGatewayId = "builder-old";
+    h.records["customerDeletionJobs/delete-1"]!.currentGatewayId = "builder-old";
+    await preserveUserGatewayRetirement(h.store, "uid-1", "delete-1", {
+      gatewayId: "builder-old", operationId: "retire-old", version: 1, completedAt: 15, runtime: "gce-vm",
+    });
+    h.deps.runtimeAbsent.mockResolvedValue(false);
+    h.deps.ownerHomeAbsent.mockResolvedValue(false);
+    h.deps.readRetiredNativeVmEvidence.mockResolvedValueOnce("parked");
+    h.deps.eraseVm.mockImplementationOnce(async () => { h.deps.ownerHomeAbsent.mockResolvedValue(true); });
+
+    await expect(h.run()).rejects.toThrow("retained a gateway runtime");
+
+    expect(h.deps.eraseVm).toHaveBeenCalledExactlyOnceWith("uid-1");
+    expect(h.deps.readRetiredNativeVmEvidence.mock.calls).toEqual(Array.from({ length: 2 }, () => [{
+      uid: "uid-1", deletionId: "delete-1", retirement: {
+        gatewayId: "builder-old", operationId: "retire-old", version: 1, completedAt: 15, runtime: "gce-vm",
+      },
+    }]));
+    expect(h.records["customerDeletionJobs/delete-1"]!.postgresAgentStoreTargets).toBeUndefined();
+
+    h.deps.runtimeAbsent.mockResolvedValue(true);
+    await h.run();
+    expect(h.records["customerDeletionJobs/delete-1"]!.postgresAgentStoreTargets).toEqual([h.target]);
+  });
+
+  it("refuses an unproved ordinary retained VM before storage or PostgreSQL targets change", async () => {
+    const h = harness();
+    h.cleanup.currentGatewayId = "builder-old";
+    h.records["customerDeletionJobs/delete-1"]!.currentGatewayId = "builder-old";
+    await preserveUserGatewayRetirement(h.store, "uid-1", "delete-1", {
+      gatewayId: "builder-old", operationId: "retire-old", version: 1, completedAt: 15, runtime: "gce-vm",
+    });
+    h.deps.runtimeAbsent.mockResolvedValue(false);
+    h.deps.ownerHomeAbsent.mockResolvedValue(false);
+    h.deps.readRetiredNativeVmEvidence.mockResolvedValueOnce("unverified");
+
+    await expect(h.run()).rejects.toThrow("retained a gateway runtime");
+
+    expect(h.deps.eraseVm).not.toHaveBeenCalled();
+    expect(h.records["customerDeletionJobs/delete-1"]!.postgresAgentStoreTargets).toBeUndefined();
+  });
+
   it("erases exact retired Builder home custody before demanding runtime absence or removing stores", async () => {
     const h = harness(); h.cleanup.currentGatewayId = "builder-old";
     h.records["customerDeletionJobs/delete-1"]!.currentGatewayId = "builder-old";
@@ -275,6 +321,7 @@ describe("due user PostgreSQL erasure authority", () => {
         home: { projectId: "test", zone: "us-central1-a", name: "old-home", id: "90", sizeGb: 20,
           diskType: "pd-balanced", source: "projects/test/zones/us-central1-a/disks/old-home" } } } };
     h.deps.runtimeAbsent.mockImplementation(async () => !h.records["glmGateways/builder-old"]);
+    h.deps.readRetiredNativeVmEvidence.mockResolvedValueOnce("parked");
     h.deps.ownerHomeAbsent.mockImplementation(async () => !h.records["glmGateways/builder-old"]);
     h.deps.eraseVm.mockImplementationOnce(async () => { delete h.records["glmGateways/builder-old"]; });
     await h.run();

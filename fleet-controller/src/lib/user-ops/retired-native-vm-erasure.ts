@@ -1,0 +1,125 @@
+import { isDeepStrictEqual } from "node:util";
+import { readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
+import { unsettledUserFences } from "@octogee/core/fleet-state";
+import type { FleetRegistryRecord, PlatformStateStore, PlatformUserRecord } from "@octogee/core/platform-state";
+import { isUserParkedVm } from "@octogee/shared/types/glm";
+import { ownerVmLabels, PARKED_STATUSES, REBUILD_VM_PURPOSE, rebuildVmName } from "../../vm-lifecycle.js";
+import type { GatewayVmClient, GatewayVmDescription } from "../compute-vm.js";
+import { isRetainedRebuildRetirement } from "../rebuild-source-retirement.js";
+import type { UserGatewayRetirementProof } from "./user-gateway-retirement.js";
+
+export interface RetiredNativeVmScope {
+  uid: string;
+  deletionId: string;
+  retirement: UserGatewayRetirementProof;
+}
+
+export type RetiredNativeVmEvidence = "parked" | "absent" | "unverified";
+
+interface RetiredNativeVmDeps {
+  store: PlatformStateStore;
+  environment: string;
+  vm: Pick<GatewayVmClient, "list" | "describe" | "readAttachedGuestDisks">;
+}
+
+interface VmCustody {
+  name: string;
+  zone: string;
+  instanceId: string;
+  home: { name: string; id?: string } | null;
+  purpose: string;
+}
+
+function asCustody(vm: Pick<VmCustody, "name" | "zone"> & { instanceId: string | null }, home: VmCustody["home"], purpose: string): VmCustody | null {
+  if (!vm.name || !vm.zone || !vm.instanceId || !/^[1-9]\d{0,19}$/u.test(vm.instanceId)) return null;
+  return { name: vm.name, zone: vm.zone, instanceId: vm.instanceId, home, purpose };
+}
+
+function parkedOwnerCustody(owner: PlatformUserRecord, gatewayId: string): VmCustody | null {
+  const parked = owner.home.computer;
+  const home = readDurableRebuildHomeDisk(owner.home.homeDisk);
+  if (!isUserParkedVm(parked) || parked.gatewayId !== gatewayId) return null;
+  return asCustody({ name: parked.instanceName, zone: parked.zone, instanceId: parked.instanceId }, home, "octogee-computer");
+}
+
+type RecordedVm = { name: string; zone: string; instanceId: string };
+
+function rebuildCandidateCustody(runtime: FleetRegistryRecord, scope: RetiredNativeVmScope,
+  environment: string, expected: RecordedVm): VmCustody | null {
+  const candidate = readDurableRebuildCandidateHome(runtime);
+  if (candidate?.uid !== scope.uid || expected.name !== rebuildVmName(environment, scope.uid, scope.retirement.gatewayId)) return null;
+  const unfinished = candidate.phase === "preparing" && candidate.instanceId === undefined;
+  if (!unfinished && candidate.instanceId !== expected.instanceId) return null;
+  const home = candidate.home ?? (candidate.phase === "preparing" ? { name: `${expected.name}-home` } : null);
+  return asCustody(expected, home, REBUILD_VM_PURPOSE);
+}
+
+function retainedRebuildCustody(runtime: FleetRegistryRecord, scope: RetiredNativeVmScope, environment: string): VmCustody | null {
+  const { uid, retirement } = scope;
+  const vm = runtime.vm;
+  if (!isRetainedRebuildRetirement(runtime, uid) || typeof runtime.retiredAt !== "number" ||
+      runtime.retiredAt > retirement.completedAt || !vm?.instanceName || !vm.zone || !vm.instanceId) return null;
+  const expected = { name: vm.instanceName, zone: vm.zone, instanceId: vm.instanceId };
+  const candidate = rebuildCandidateCustody(runtime, scope, environment, expected);
+  if (candidate) return candidate;
+  const sourceHome = readDurableRebuildRetiredHome(runtime);
+  const source = runtime.vmHome?.durableRebuildRetiredHome as { uid?: unknown; instanceId?: unknown } | undefined;
+  if (source?.uid !== uid || source.instanceId !== vm.instanceId || !sourceHome) return null;
+  return asCustody(expected, sourceHome, "octogee-computer");
+}
+
+function ownerCanEraseRetiredVm(owner: PlatformUserRecord, deletionId: string): boolean {
+  return owner.accountLifecycle?.deletionId === deletionId &&
+    ["deletion_scheduled", "erasing"].includes(owner.accountLifecycle.status) &&
+    owner.gateway === null && unsettledUserFences(owner.fences).length === 0;
+}
+
+async function readCustody(deps: RetiredNativeVmDeps, scope: RetiredNativeVmScope): Promise<{ custody: VmCustody | null } | null> {
+  const { uid, deletionId, retirement } = scope;
+  const { gatewayId } = retirement;
+  return deps.store.transaction({ label: "customer-deletion.retired-native-vm-custody", readOnly: true }, async tx => {
+    const [owner, root, runtime, assignments, job] = await Promise.all([
+      tx.users.records.get(uid), tx.gateways.roots.get(gatewayId), tx.fleetRegistry.get(gatewayId),
+      tx.gateways.assignments.listForUid(uid), tx.jobs.deletions.get(deletionId),
+    ]);
+    if (root !== null || assignments.length > 0 || job?.uid !== uid || job.status !== "hibernating" ||
+        !isDeepStrictEqual(job.retiredGatewayProofs?.[gatewayId], retirement)) return null;
+    if (!owner) return runtime === null ? { custody: null } : null;
+    if (!ownerCanEraseRetiredVm(owner, deletionId)) return null;
+    return { custody: runtime ? retainedRebuildCustody(runtime, scope, deps.environment) : parkedOwnerCustody(owner, gatewayId) };
+  });
+}
+
+function stoppedVmMatches(observed: GatewayVmDescription | null, expected: VmCustody, scope: RetiredNativeVmScope, environment: string): boolean {
+  if (!observed || !PARKED_STATUSES.has(observed.status)) return false;
+  const labels = { ...ownerVmLabels(environment, scope.uid), purpose: expected.purpose,
+    "octogee-gateway-id": scope.retirement.gatewayId.toLowerCase() };
+  return [observed.instanceId === expected.instanceId, observed.name === expected.name, observed.zone === expected.zone,
+    observed.gatewayId === scope.retirement.gatewayId, observed.metadata["octogee-owner-uid"] === scope.uid,
+    Object.entries(labels).every(([name, value]) => observed.labels[name] === value)].every(Boolean);
+}
+
+async function missingVmEvidence(deps: RetiredNativeVmDeps, scope: RetiredNativeVmScope, custody: VmCustody | null) {
+  if (custody?.purpose === "octogee-computer" &&
+      (await deps.vm.list({ labels: ownerVmLabels(deps.environment, scope.uid) })).length > 0) return "unverified";
+  return isDeepStrictEqual(await readCustody(deps, scope), { custody }) ? "absent" : "unverified";
+}
+
+export async function readRetiredNativeVmEvidence(deps: RetiredNativeVmDeps, scope: RetiredNativeVmScope): Promise<RetiredNativeVmEvidence> {
+  const entitlement = await readCustody(deps, scope);
+  if (!entitlement) return "unverified";
+  const { custody } = entitlement;
+  const [listed, direct] = await Promise.all([
+    deps.vm.list({ labels: { "octogee-gateway-id": scope.retirement.gatewayId.toLowerCase(), "octogee-environment": deps.environment } }),
+    custody ? deps.vm.describe(custody.name, custody.zone) : null,
+  ]);
+  if (!listed.length && direct === null) return missingVmEvidence(deps, scope, custody);
+  if (!custody?.home || listed.length !== 1 || !stoppedVmMatches(listed[0]!, custody, scope, deps.environment) ||
+      !stoppedVmMatches(direct, custody, scope, deps.environment)) return "unverified";
+  const { name, zone, instanceId, home } = custody;
+  const attached = await deps.vm.readAttachedGuestDisks(name, zone, scope.uid, instanceId, home.name);
+  if (home.id && attached.homeDiskId !== home.id) return "unverified";
+  const current = await deps.vm.describe(name, zone);
+  return stoppedVmMatches(current, custody, scope, deps.environment) &&
+    isDeepStrictEqual(await readCustody(deps, scope), entitlement) ? "parked" : "unverified";
+}
