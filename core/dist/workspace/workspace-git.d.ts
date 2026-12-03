@@ -132,13 +132,26 @@ export interface CommitAndPushOptions {
     beforeCommit?: () => Promise<WorkspaceCommitPreparation>;
     assertCurrent?: () => Promise<void>;
     repository: CheckoutRepository;
+    skipRemoteSyncWhenClean?: boolean;
 }
+export type CleanSyncedCheckResult = {
+    ok: true;
+    synced: true;
+    commit: string;
+} | {
+    ok: true;
+    synced: false;
+} | {
+    ok: false;
+    error: WorkspaceGitError;
+};
 export interface CommitAndPushDeps {
     gitCommit: typeof gitCommit;
     gitPreparePush: typeof gitPreparePush;
     gitPush: typeof gitPush;
     gitHeadCommit: typeof gitHeadCommit;
     acquireMutationLease: typeof acquireWorkspaceMutationLeaseSync;
+    checkCleanSynced?: typeof checkCleanAndSyncedWithOrigin;
 }
 export type WorkspaceRemoteSyncState = "fast-forwarded" | "up-to-date" | "dirty" | "no-upstream";
 export declare function syncCleanWorkspaceToRemote(customerDir: string, options: {
@@ -167,6 +180,11 @@ export declare function commitAndPushWorkspace(customerDir: string, options: Com
     ok: false;
     error: WorkspaceGitError;
 }>;
+export declare function checkCleanAndSyncedWithOrigin(customerDir: string, options: {
+    repository: CheckoutRepository;
+}): Promise<CleanSyncedCheckResult>;
+export declare function workspaceCommitIsRemoteHead(customerDir: string, repository: string, commit: string): Promise<boolean>;
+export declare function readWorkspaceManifestAtCommit(customerDir: string, commit: string): Promise<string | null>;
 export interface WorkspaceGitBranchEntry {
     name: string;
     current: boolean;

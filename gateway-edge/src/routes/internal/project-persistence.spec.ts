@@ -54,3 +54,34 @@ it("checkpoints the whole managed workspace on an ephemeral Hobby gateway under 
   expect(managed).toHaveBeenCalledWith(expect.objectContaining({ slug: "alice" }));
   expect(projects).not.toHaveBeenCalled();
 });
+
+it("publishes a current workspace checkpoint for the authenticated persistent Builder", async () => {
+  vi.stubEnv("GATEWAY_RUNTIME_KIND", "gce-vm");
+  vi.stubEnv("GATEWAY_EPHEMERAL_HOME", "false");
+  const projects = vi.fn(async () => ({ projects: 1 }));
+  const managed = vi.fn(async () => ({ projects: 2 }));
+  const checkpoint = vi.fn(async () => ({ projects: 3 }));
+  const a = app(projects, managed, checkpoint);
+  const route = "/internal/projects/flush";
+  expect((await request(a).post(route).set("x-k8s-sa-token", "own-token").send({ slug: "bob" })).status).toBe(403);
+  expect(checkpoint).not.toHaveBeenCalled();
+  const saved = await request(a).post(route).set("x-k8s-sa-token", "own-token").send({ slug: "alice" });
+  expect(saved.status).toBe(200);
+  expect(saved.body).toEqual({ projects: 3 });
+  expect(checkpoint).toHaveBeenCalledWith(expect.objectContaining({ slug: "alice" }));
+  expect(managed).not.toHaveBeenCalled();
+});
+
+it("returns an explicit checkpoint receipt only for a successful strict Builder save", async () => {
+  vi.stubEnv("GATEWAY_RUNTIME_KIND", "gce-vm");
+  const checkpoint = vi.fn(async () => ({ projects: 1 }));
+  const a = app(undefined, undefined, checkpoint);
+  const perform = () => request(a).post("/internal/projects/flush").set("x-k8s-sa-token", "own-token")
+    .send({ slug: "alice", requireWorkspaceCheckpoint: true });
+  const confirmed = await perform();
+  expect(confirmed.status).toBe(200);
+  expect(confirmed.body).toEqual({ projects: 1, workspaceCheckpoint: true });
+  expect(checkpoint).toHaveBeenCalledWith(expect.objectContaining({ requireWorkspaceCheckpoint: true }));
+  checkpoint.mockRejectedValueOnce(new Error("dirty after a prior clean checkpoint"));
+  expect((await perform()).status).toBe(503);
+});
