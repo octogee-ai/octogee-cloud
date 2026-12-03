@@ -352,6 +352,10 @@ describe("POST /shared-gateways", () => {
       heartbeat: { status: "ready", version: "def5678", mountedCustomers: [], lastHeartbeatAt: NOW },
     }));
     seedAutomationState(2, [{ ...oldPair, updatedAt: 1 }]);
+    records.set(`gateways/${sourceGatewayId}/assignments/source-owner`, {
+      uid: "source-owner", gatewayId: sourceGatewayId, slug: "source-owner", source: "repair", state: "serving",
+      epoch: 0, createdAt: 1, updatedAt: 1, updatedByOperationId: null,
+    });
     records.set("glmOperations/move", {
       kind: "migrate-user", status: "pending", startedAt: null, completedAt: null,
       createdAt: NOW - 1, gatewayId: targetGatewayId, steps: [],
@@ -366,7 +370,7 @@ describe("POST /shared-gateways", () => {
     };
   }
 
-  it.each(["assigned target", "mounted target", "running claim", "unproven attempt", "missing proof"] as const)(
+  it.each(["assigned target", "mounted target", "running claim", "unproven attempt", "missing proof", "empty source"] as const)(
     "refuses atomically replacing an old drain pair with %s", async blocker => {
       seedOldPair();
       if (blocker === "assigned target") {
@@ -383,6 +387,7 @@ describe("POST /shared-gateways", () => {
       if (blocker === "running claim") {
         records.set("glmOperations/move", { ...records.get("glmOperations/move"), status: "running", startedAt: NOW - 1 });
       }
+      if (blocker === "empty source") records.delete(`gateways/${sourceGatewayId}/assignments/source-owner`);
       const proveSharedDrainMove = blocker === "missing proof" ? undefined : vi.fn(async () => blocker !== "unproven attempt");
       const server = request(app(undefined, { platformArtifact: bridgeArtifact, proveSharedDrainMove }));
       if (proveSharedDrainMove) expect((await server.get("/fleet/state").expect(200)).body.repointableSharedDrains).toEqual([]);

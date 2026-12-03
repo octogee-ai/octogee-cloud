@@ -153,6 +153,13 @@ async function proveOldTargetWork(transaction, pair, active, now, proveMove) {
     }
     return true;
 }
+async function hasServingRosterForReplacement(transaction, gatewayId) {
+    const [assignments, config] = await Promise.all([
+        transaction.gateways.assignments.list(gatewayId), readSharedGatewayAutoscalingOrNull(transaction),
+    ]);
+    return config?.enabled === true && assignments.length > 0 && assignments.length <= config.buildersPerGateway &&
+        assignments.every(assignment => assignment.state === "serving");
+}
 async function proveOldSharedDrain(transaction, pair, active, now, proveMove) {
     if (pair.updatedAt >= now)
         return null;
@@ -173,7 +180,8 @@ async function proveOldSharedDrain(transaction, pair, active, now, proveMove) {
     if (!sourceOpenClawSha || !targetRelease || protectedReturn ||
         transferTasks.some(task => [task.sourceGatewayId, task.targetGatewayId].some(id => id === sourceGatewayId || id === targetGatewayId)))
         return null;
-    if (!(await proveOldTargetWork(transaction, pair, active, now, proveMove)))
+    if (!(await hasServingRosterForReplacement(transaction, sourceGatewayId)) ||
+        !(await proveOldTargetWork(transaction, pair, active, now, proveMove)))
         return null;
     return { sourceOpenClawSha, oldTargetPayloadHash: targetRelease.payloadHash };
 }
