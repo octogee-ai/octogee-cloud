@@ -2257,7 +2257,7 @@ export async function permitFreshBuilderRestore({ gate, request, assertHeldConfi
   }
   if (waitForMountedReplayNative) {
     await waitForMountedReplayNative();
-    await assertHeldConfig();
+    if (!released) await assertHeldConfig();
   } else {
     await waitForNative();
   }

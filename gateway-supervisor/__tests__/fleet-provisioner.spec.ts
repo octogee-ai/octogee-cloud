@@ -3361,6 +3361,13 @@ describe("fresh Builder restore process", () => {
     expect(assertHeldConfig).not.toHaveBeenCalled();
     expect(gate.claimTargetCompletion).not.toHaveBeenCalled();
     expect(gate.permit).not.toHaveBeenCalled();
+    const waitForMountedReplayNative = vi.fn(async () => {});
+    assertHeldConfig.mockRejectedValue(new Error("serving cron is enabled"));
+    await expect(permitFreshBuilderRestore({
+      gate, request, assertHeldConfig, waitForNative, waitForMountedReplayNative,
+    })).resolves.toBeUndefined();
+    expect(waitForMountedReplayNative).toHaveBeenCalledOnce();
+    expect(assertHeldConfig).not.toHaveBeenCalled();
     await expect(permitFreshBuilderRestore({
       gate, request: { ...request, migrationId: "another-move" }, assertHeldConfig, waitForNative,
     })).rejects.toThrow("does not own the target reservation");
