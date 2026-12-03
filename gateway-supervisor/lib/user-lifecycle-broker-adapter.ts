@@ -2984,6 +2984,12 @@ async function assertSharedErasureRosterRemoved(ctx: BrokerCtx, slug: string, ag
   }
 }
 
+function resumedOwnerMattermostAccountEnabled(config: unknown, slug: string): boolean {
+  const channels = asRecord(asRecord(config)?.channels);
+  const accounts = asRecord(asRecord(channels?.mattermost)?.accounts);
+  return asRecord(accounts?.[`${slug}-coach`])?.enabled === true;
+}
+
 async function resumeAssignedIsolatedRuntime(ctx: BrokerCtx, slug: string): Promise<void> {
   if (!ctx.isIsolatedGateway() || !isConfiguredGatewayUser(slug)) throw new Error("Target runtime activation requires its configured user");
   const uid = await ctx.client.uidForSlug(slug);
@@ -2994,10 +3000,13 @@ async function resumeAssignedIsolatedRuntime(ctx: BrokerCtx, slug: string): Prom
     throw new Error("Target runtime activation requires its current serving assignment");
   }
   const desired = readAcceptedUserConfig(OPENCLAW_DIR);
-  const current = asRecord(await freshRosterConfig(ctx));
-  const currentChannels = asRecord(current?.channels);
   const rebuild = hasDurableConfigProjection(OPENCLAW_DIR, slug);
-  if (rebuild) await ctx.client.reconcileProjectAgentMembership(uid);
+  let current = await freshRosterConfig(ctx);
+  if (rebuild && !resumedOwnerMattermostAccountEnabled(current, slug)) {
+    await ctx.client.reconcileProjectAgentMembership(uid);
+    current = await freshRosterConfig(ctx);
+  }
+  const currentChannels = asRecord(asRecord(current)?.channels);
   const secrets = ctx.pendingRuntimeSecrets.get(slug);
   if (secrets) {
     await reloadRuntimeSecretsIfChanged(ctx, `[resume:${slug}]`, secrets);
@@ -3037,7 +3046,11 @@ async function resumeAssignedSharedRuntime(ctx: BrokerCtx, slug: string, migrati
       !assignments.some(assignment => assignment.uid === uid && assignment.state === "serving")) {
     throw new Error("Shared target runtime activation requires its current serving assignment");
   }
-  if (hasSharedDurableConfigRestore(OPENCLAW_DIR, migrationId, slug)) await ctx.client.reconcileProjectAgentMembership(uid);
+  if (hasSharedDurableConfigRestore(OPENCLAW_DIR, migrationId, slug) &&
+      !resumedOwnerMattermostAccountEnabled(await freshRosterConfig(ctx), slug)) {
+    await ctx.client.reconcileProjectAgentMembership(uid);
+    invalidateConfigCache(ctx);
+  }
   await applyConfigPatch({ buildPatch: (current) => {
     const accounts = asRecord(asRecord(asRecord(current)?.channels)?.mattermost)?.accounts;
     const ownerAccounts = Object.keys(asRecord(accounts) ?? {}).filter(id => id === `${slug}-coach` || id.startsWith(`${slug}-proj-`));
