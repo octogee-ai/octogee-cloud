@@ -208,7 +208,8 @@ After `current.json` names the new build, qualify it on Cloud Build with
 `gateway/openclaw-tarball/qualify.mjs`. The three configs under
 `gateway/openclaw-tarball/qualify/` are the committed harness; each submission
 stages only the files its build reads and runs in project `octogee`, region
-`us-central1`. Run the first two together, `--async`, then `qualify.mjs wait`.
+`us-central1`, as the `octogee-ci-build` service account, which reads the
+staging bucket. Run the first two together, `--async`, then `qualify.mjs wait`.
 
 ```bash
 node gateway/openclaw-tarball/qualify.mjs installer --root="$ROOT_TGZ" --mattermost="$MATTERMOST_TGZ" \

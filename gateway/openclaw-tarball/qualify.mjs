@@ -11,6 +11,7 @@ export const REGION = "us-central1";
 export const SOURCE_STAGING = "gs://octogee-ci-source/openclaw-refresh";
 export const PACKAGE_BUCKET = "gs://octogee-openclaw-fork";
 export const REGISTRY = "us-central1-docker.pkg.dev/octogee/octogee";
+export const BUILD_SERVICE_ACCOUNT = `projects/${PROJECT}/serviceAccounts/octogee-ci-build@${PROJECT}.iam.gserviceaccount.com`;
 export const CONSOLE = `https://console.cloud.google.com/cloud-build/builds;region=${REGION}`;
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const QUALIFY = "gateway/openclaw-tarball/qualify";
@@ -69,7 +70,9 @@ export function postgresBundle({ root, sourceSha, previousObject, previousSha, n
     copies: [
       ...["package.json", "package-lock.json", "qualify-agent-store-routines.mjs", "src/agent-store-routines.json"].map(name => ({ from: join(ROOT, "core", name), to: `core/${name}` })),
       { from: join(ROOT, "core/dist"), to: "core/dist" },
-      ...["package.json", "package-lock.json", "vitest.config.ts", "specs/openclaw-state-pin-roll.spec.ts"].map(name => ({ from: join(ROOT, "tests", name), to: `tests/${name}` })),
+      ...["package.json", "package-lock.json", "vitest.config.ts", "test-setup", "specs/openclaw-state-pin-roll.spec.ts"].map(name => ({ from: join(ROOT, "tests", name), to: `tests/${name}` })),
+      { from: join(ROOT, "shared/types"), to: "shared/types" },
+      { from: join(ROOT, "core/src/fixtures/deployment-targets.json"), to: "core/src/fixtures/deployment-targets.json" },
       { from: join(ROOT, "gateway/openclaw-tarball/current.json"), to: "gateway/openclaw-tarball/current.json" },
       { from: join(ROOT, "gateway/openclaw.isolated.template.json"), to: "gateway/openclaw.isolated.template.json" },
       ...qualifyFiles(["postgres.cloudbuild.yaml", "start-postgres.sh", "qualify-postgres.sh"]),
@@ -94,8 +97,8 @@ export function submitArgs(bundle, directory, { async = false } = {}) {
   const sha = bundle.substitutions._SOURCE_SHA.slice(0, 12);
   const substitutions = Object.entries(bundle.substitutions).map(([key, value]) => `${key}=${value}`).join(",");
   return [
-    "builds", "submit", `--project=${PROJECT}`, `--region=${REGION}`, `--config=${join(directory, bundle.config)}`,
-    `--substitutions=${substitutions}`, `--gcs-source-staging-dir=${SOURCE_STAGING}/${sha}/${bundle.label}`,
+    "builds", "submit", `--project=${PROJECT}`, `--region=${REGION}`, `--service-account=${BUILD_SERVICE_ACCOUNT}`,
+    `--config=${join(directory, bundle.config)}`, `--substitutions=${substitutions}`, `--gcs-source-staging-dir=${SOURCE_STAGING}/${sha}/${bundle.label}`,
     "--format=value(id)", ...(async ? ["--async"] : []), directory,
   ];
 }

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  CONSOLE, PROJECT, REGION, SOURCE_STAGING, archiveBuildInfo, imagesBundle, installerBundle, postgresBundle, stageBundle,
+  BUILD_SERVICE_ACCOUNT, CONSOLE, PROJECT, REGION, SOURCE_STAGING, archiveBuildInfo, imagesBundle, installerBundle, postgresBundle, stageBundle,
   submitArgs, waitForBuilds, writeNativeDdl,
 } from "../../gateway/openclaw-tarball/qualify.mjs";
 import {
@@ -46,7 +46,8 @@ describe("qualification bundles", () => {
     });
     const targets = bundle.copies.map(copy => copy.to);
     expect(targets).toEqual(expect.arrayContaining([
-      "core/src/agent-store-routines.json", "core/dist", "core/qualify-agent-store-routines.mjs", "tests/specs/openclaw-state-pin-roll.spec.ts",
+      "core/src/agent-store-routines.json", "core/dist", "core/qualify-agent-store-routines.mjs", "tests/vitest.config.ts", "tests/test-setup", "tests/specs/openclaw-state-pin-roll.spec.ts",
+      "shared/types", "core/src/fixtures/deployment-targets.json",
       "gateway/openclaw-tarball/current.json", "gateway/openclaw.isolated.template.json", "native-ddl.json", "new-openclaw.tgz",
     ]));
     expect(bundle.copies.find(copy => copy.to === "new-openclaw.tgz")?.from).toBe("/packed/root.tgz");
@@ -79,12 +80,12 @@ describe("qualification bundles", () => {
 });
 
 describe("Cloud Build submission", () => {
-  it("submits the staged directory to the project and region with every substitution and a source-keyed staging prefix", () => {
+  it("submits the staged directory as the CI build service account with every substitution and a source-keyed staging prefix", () => {
     const bundle = installerBundle({ root: "r", mattermost: "m", sourceSha: sha("a"), version: "2026.12.1" });
     const args = submitArgs(bundle, "/staged", { async: true });
     expect(args).toEqual([
-      "builds", "submit", `--project=${PROJECT}`, `--region=${REGION}`, "--config=/staged/gateway/openclaw-tarball/qualify/installer.cloudbuild.yaml",
-      `--substitutions=_SOURCE_SHA=${sha("a")},_VERSION=2026.12.1`, `--gcs-source-staging-dir=${SOURCE_STAGING}/${sha("a").slice(0, 12)}/installer`,
+      "builds", "submit", `--project=${PROJECT}`, `--region=${REGION}`, `--service-account=${BUILD_SERVICE_ACCOUNT}`,
+      "--config=/staged/gateway/openclaw-tarball/qualify/installer.cloudbuild.yaml", `--substitutions=_SOURCE_SHA=${sha("a")},_VERSION=2026.12.1`, `--gcs-source-staging-dir=${SOURCE_STAGING}/${sha("a").slice(0, 12)}/installer`,
       "--format=value(id)", "--async", "/staged",
     ]);
     expect(submitArgs(bundle, "/staged")).not.toContain("--async");

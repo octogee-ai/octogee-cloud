@@ -25,4 +25,4 @@ OCTOGEE_TEST_OPENCLAW_PREVIOUS_BIN=/tmp/previous-prefix/bin/openclaw \
 OCTOGEE_TEST_OPENCLAW_PREVIOUS_SHA="$PREVIOUS_SHA" \
 OCTOGEE_TEST_OPENCLAW_BIN=/tmp/new-prefix/bin/openclaw \
 OCTOGEE_TEST_POSTGRES_DSN="$DSN" \
-npx --prefix tests vitest run --config tests/vitest.config.ts tests/specs/openclaw-state-pin-roll.spec.ts
+npm --prefix tests exec -- vitest run --root tests specs/openclaw-state-pin-roll.spec.ts
