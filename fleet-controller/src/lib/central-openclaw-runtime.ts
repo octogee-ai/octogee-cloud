@@ -15,6 +15,7 @@ const MAX_EXPANDED_PAIR = 512 * 1024 * 1024;
 const MAX_PAIR_LAYERS = 160;
 const MAX_TRACKED_ENTRIES = 30_000;
 const MAX_CACHED_PAIRS = 32;
+const MAX_PENDING_PAIRS = 3;
 const REQUEST_TIMEOUT_MS = 15_000;
 const COMPARISON_TIMEOUT_MS = 120_000;
 const PROTECTED_PATHS = [
@@ -85,6 +86,7 @@ async function image(registry: Registry, reference: string): Promise<Image> {
   const [name, digest] = reference.split("@");
   const meta = await readJson(await registry(`${name}/manifests/${digest}`,
     "application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json"), digest);
+  if (Array.isArray(meta.manifests)) throw new Error("OCI index does not identify the observed platform image manifest");
   const config = descriptor(meta.config);
   if (meta.schemaVersion !== 2 || !Array.isArray(meta.layers) || config.size > MAX_JSON) throw new Error("unsupported OCI image manifest");
   const configData = await readJson(await registry(`${name}/blobs/${config.digest}`, "application/octet-stream"), config.digest);
@@ -215,7 +217,8 @@ export function createCentralOpenClawRuntimeComparison(input: Input): CompareIns
   const request = input.request ?? fetch;
   const host = input.repository.split("/")[0];
   const cached = new Map<string, Promise<OpenClawBuildComparison>>();
-  let active = false;
+  let pending = 0;
+  let queued = Promise.resolve();
   return (sourceImage, targetImage) => {
     const source = centralReference(sourceImage, input.repository);
     const target = centralReference(targetImage, input.repository);
@@ -224,19 +227,24 @@ export function createCentralOpenClawRuntimeComparison(input: Input): CompareIns
     const key = [source, target].sort().join("|");
     const prior = cached.get(key);
     if (prior) return prior;
-    if (active) return Promise.resolve("unknown");
-    active = true;
-    const deadline = AbortSignal.timeout(COMPARISON_TIMEOUT_MS);
-    const read = input.accessToken().then(token => compareImages((path, accept) => request(`https://${host}/v2/${path}`, {
-      headers: { Authorization: `Bearer ${token}`, Accept: accept }, signal: AbortSignal.any([deadline, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
-    }), source, target)).catch(error => {
+    if (pending >= MAX_PENDING_PAIRS) return Promise.resolve("unknown");
+    pending++;
+    const read = queued.then(async () => {
+      const deadline = AbortSignal.timeout(COMPARISON_TIMEOUT_MS);
+      const token = await input.accessToken();
+      return compareImages((path, accept) => request(`https://${host}/v2/${path}`, {
+        headers: { Authorization: `Bearer ${token}`, Accept: accept },
+        signal: AbortSignal.any([deadline, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
+      }), source, target);
+    }).catch(error => {
       input.log(`[openclaw-build] Could not verify installed runtime for the immutable image pair: ${error instanceof Error ? error.message : String(error)}`);
       return "unknown" as const;
     }).then(result => {
-      active = false;
+      pending--;
       if (result === "unknown") cached.delete(key);
       return result;
     });
+    queued = read.then(() => undefined);
     if (cached.size === MAX_CACHED_PAIRS) cached.delete(cached.keys().next().value!);
     cached.set(key, read);
     return read;

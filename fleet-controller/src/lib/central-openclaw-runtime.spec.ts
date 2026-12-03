@@ -28,13 +28,13 @@ async function layer(entries: Entry[]) {
   return { tar, gzip: gzipSync(tar) };
 }
 
-async function registryFixture(options?: { changed?: Entry[]; environment?: string[]; tamper?: boolean; ancestorMode?: number }) {
+async function registryFixture(options?: { changed?: Entry[]; environment?: string[]; tamper?: boolean; ancestorMode?: number; fixtureId?: string; platformIndex?: boolean }) {
   const base = await layer([{ path: plugin, contents: "bundled plugin" }]);
   const fetchable = new Map<string, Buffer>();
   const references: string[] = [];
   for (const side of ["source", "target"] as const) {
     const suffix = await layer([
-      { path: "octogee/scripts/worker.js", contents: side },
+      { path: "octogee/scripts/worker.js", contents: (options?.fixtureId ?? "") + side },
       { path: "usr/local/lib", type: "directory", mode: side === "target" ? (options?.ancestorMode ?? 0o755) : 0o755 },
       ...(side === "target" && options?.changed ? options.changed : [{ path: plugin, contents: "installed plugin" }]),
     ]);
@@ -46,11 +46,14 @@ async function registryFixture(options?: { changed?: Entry[]; environment?: stri
       },
       rootfs: { type: "layers", diff_ids: [sha(base.tar), sha(suffix.tar)] },
     }));
-    const manifest = Buffer.from(JSON.stringify({
+    const singlePlatform = {
       schemaVersion: 2,
       config: { digest: sha(config), size: config.length },
       layers: [base, suffix].map(entry => ({ digest: sha(entry.gzip), size: entry.gzip.length })),
-    }));
+    };
+    const manifest = Buffer.from(JSON.stringify(side === "target" && options?.platformIndex
+      ? { schemaVersion: 2, manifests: [{ digest: sha(Buffer.from(JSON.stringify(singlePlatform))), platform: { os: "linux", architecture: "amd64" } }] }
+      : singlePlatform));
     references.push(`${repository}/octogee-gateway@${sha(manifest)}`);
     fetchable.set(`${imagePath}/manifests/${sha(manifest)}`, manifest);
     fetchable.set(`${imagePath}/blobs/${sha(config)}`, config);
@@ -107,6 +110,36 @@ describe("CENTRAL OpenClaw runtime comparison", () => {
     const corrupted = await registryFixture({ tamper: true });
     expect(await corrupted.compare(...corrupted.references)).toBe("unknown");
     expect(corrupted.log).toHaveBeenCalledOnce();
+  });
+
+  it("requires an observed platform manifest and does not guess at an OCI index platform", async () => {
+    const { compare, log, references } = await registryFixture({ platformIndex: true });
+    expect(await compare(...references)).toBe("unknown");
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("observed platform image manifest"));
+  });
+
+  it("serializes distinct overlapping image pairs and serves both with their own evidence", async () => {
+    const first = await registryFixture({ fixtureId: "first-" });
+    const second = await registryFixture({ fixtureId: "second-" });
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const compare = createCentralOpenClawRuntimeComparison({
+      repository,
+      accessToken: async () => "reader",
+      log: vi.fn(),
+      request: async (url, init) => {
+        await gate;
+        const result = await first.request(url, init);
+        return result.status === 404 ? second.request(url, init) : result;
+      },
+    });
+    const firstResult = compare(...first.references);
+    const secondResult = compare(...second.references);
+    expect(first.request).not.toHaveBeenCalled();
+    release();
+    await expect(firstResult).resolves.toBe("same");
+    await expect(secondResult).resolves.toBe("same");
+    expect(second.request).toHaveBeenCalledTimes(6);
   });
 
   it("never retrieves evidence from an external or mutable selected image", async () => {
