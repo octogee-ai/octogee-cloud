@@ -774,6 +774,7 @@ function oe(e) {
 
 // openclaw/packages/session-url-contract/src/share.ts
 var _n = Object.freeze([
+  "access",
   "activity",
   "ai-agents",
   "appearance",
@@ -1585,6 +1586,7 @@ var Gn = {
     portals: "Portals",
     approvals: "Approvals",
     roles: "Roles",
+    access: "Remote access",
     workboard: "Workboard",
     worktrees: "Worktrees",
     projects: "Projects",
@@ -2489,7 +2491,8 @@ Do the update it asks for on this machine, confirm the installed version, and te
     title: "Link reader",
     urlPlaceholder: "Supported link URL"
   },
-  openclawId: {}
+  openclawId: {},
+  accessPage: {}
 }, z = Gn;
 
 // openclaw/ui/src/i18n/locales/en-chat-tool-labels.ts
