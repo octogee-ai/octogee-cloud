@@ -1148,7 +1148,7 @@ describe("convergeOnce", () => {
     expect(uploads()).toBe(3);
   });
 
-  it("defers only scheduled checkpoints and leaves them due when the home starts serving", async () => {
+  it("defers scheduled checkpoints for a full interval after serving while still running forced checkpoints immediately", async () => {
     const clock = { now: 1_000 };
     const docker = fakeDocker();
     let signal: { requestedAt: number | null; completedAt: number | null; deferScheduled?: true } = {
@@ -1156,12 +1156,32 @@ describe("convergeOnce", () => {
     };
     const h = deps(docker, () => runtimeReply(homeBundle(), signal), clock, { home: { dirty: true } });
     let state = await convergeOnce(h.d, initialAgentState());
+    expect(state.homeCheckpointCheckedAt).toBe(1_000);
+    expect(calls(h.fetchImpl, "/upload")).toHaveLength(0);
+
+    clock.now += 1_000;
+    signal = { requestedAt: null, completedAt: null };
     state = await convergeOnce(h.d, state);
-    expect(state.homeCheckpointCheckedAt).toBeNull();
+    expect(state.homeCheckpointCheckedAt).toBe(1_000);
     expect(docker.log).not.toContain("find /srv/octogee/volumes/data");
     expect(calls(h.fetchImpl, "/upload")).toHaveLength(0);
 
+    clock.now = 1_000 + HOME_CHECKPOINT_INTERVAL_MS - 1;
+    state = await convergeOnce(h.d, state);
+    expect(calls(h.fetchImpl, "/upload")).toHaveLength(0);
+
+    clock.now = 1_000 + HOME_CHECKPOINT_INTERVAL_MS;
+    signal = { requestedAt: null, completedAt: null, deferScheduled: true };
+    state = await convergeOnce(h.d, state);
+    expect(state.homeCheckpointCheckedAt).toBe(clock.now);
+    expect(calls(h.fetchImpl, "/upload")).toHaveLength(0);
+
+    clock.now += 1_000;
     signal = { requestedAt: null, completedAt: null };
+    state = await convergeOnce(h.d, state);
+    expect(calls(h.fetchImpl, "/upload")).toHaveLength(0);
+
+    clock.now += HOME_CHECKPOINT_INTERVAL_MS;
     state = await convergeOnce(h.d, state);
     expect(state.homeCheckpointCheckedAt).toBe(clock.now);
     expect(calls(h.fetchImpl, "/upload")).toHaveLength(1);

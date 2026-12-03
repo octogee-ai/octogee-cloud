@@ -468,7 +468,7 @@ async function checkpointHomeIfDue(
       gatewayId: deps.gatewayId, builderSlug: scope.slug, category: "home-checkpoint",
       phase: "check-home", status: "skipped", reason: "home-not-serving",
     });
-    return state;
+    return { ...state, homeCheckpointCheckedAt: now };
   }
   let reporting: Promise<void> | undefined;
   const timer = setInterval(() => {
@@ -639,7 +639,11 @@ export async function convergeOnce(
   }
   await applyDecision(deps, bundle, plan, decision, { running, vmId: identity.instanceId });
   await syncUserDesk(deps, bundle);
-  return { ...next, appliedVersion: bundle.version };
+  return {
+    ...next,
+    appliedVersion: bundle.version,
+    ...(signal.deferScheduled ? { homeCheckpointCheckedAt: deps.now() } : {}),
+  };
 }
 
 type ContainerInspection = Awaited<ReturnType<typeof inspectContainer>>;

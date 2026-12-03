@@ -74,7 +74,9 @@ export interface UserRestoreInput {
     claimStartedAt: number;
     attemptId: string;
 }
-export declare function readUserRestoreAuthoritySnapshot(deps: Pick<FleetStateDeps, "store">, scope: {
+export declare function readUserRestoreAuthoritySnapshot(deps: Pick<FleetStateDeps, "store"> & {
+    now?: FleetStateDeps["now"];
+}, scope: {
     uid: string;
     slug: string;
     gatewayId: string;

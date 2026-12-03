@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import type {
   AgentStoreRecord, FleetRegistryRecord, GatewayRoot, PlatformStateStore, PlatformStateTransaction, Stored,
 } from "@octogee/core/platform-state";
-import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
+import { readDurableRebuildCandidateHome, readSharedRebuildAgentIds } from "@octogee/core/durable-user-rebuild";
 import { readGatewayArtifactInStore } from "@octogee/core/gateway-live-release";
 import { guestReleaseInstalled } from "@octogee/core/isolated-gateway-lifecycle";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
@@ -149,8 +149,10 @@ function admittedFreshStoreMode(
   mirrorGatewayId: string | null | undefined, state: string | undefined, bound: GatewayBinding, root: GatewayRoot,
 ): boolean {
   if (operation.input.durableRebuild === true) {
-    return root.gatewayClass === "isolated" && operation.cutoverCommittedAt === undefined && state === "migrating" &&
-      mirrorGatewayId === operation.input.fromGatewayId && operation.input.targetInstanceId === bound.podUid;
+    if (operation.cutoverCommittedAt !== undefined || state !== "migrating" || mirrorGatewayId !== operation.input.fromGatewayId) return false;
+    return root.gatewayClass === "shared"
+      ? operation.origin === "automatic" && operation.input.source === "continuous-placement-policy"
+      : operation.input.targetInstanceId === bound.podUid;
   }
   return root.gatewayClass === "shared" && operation.input.durableRecovery === true && typeof operation.cutoverCommittedAt === "number" &&
     mirrorGatewayId === bound.gatewayId && state === "serving" &&
@@ -209,6 +211,7 @@ async function plannedRuntimeIsCurrent(
   tx: PlatformStateTransaction, root: GatewayRoot, runtime: FleetRegistryRecord,
   placement: Pick<RestorePlacement, "operation" | "user">, now: number,
 ): Promise<boolean> {
+  if (root.gatewayClass === "shared") return plannedSharedRuntimeIsCurrent(tx, root, runtime, placement);
   const pinned = record(placement.operation.restoreAttempt?.targetRelease);
   const { release, openclawSourceSha, payloadHash } = pinned;
   const image = currentCandidateImageObservation(runtime, now);
@@ -221,20 +224,64 @@ async function plannedRuntimeIsCurrent(
     guestReleaseInstalled(payload, image.instanceId, image.vmImages, image.startedAt);
 }
 
+async function plannedSharedRuntimeIsCurrent(
+  tx: PlatformStateTransaction, root: GatewayRoot, runtime: FleetRegistryRecord,
+  { operation, user }: Pick<RestorePlacement, "operation" | "user">,
+): Promise<boolean> {
+  if (!user?.slug || runtime.runtime !== "cluster") return false;
+  const target = runtime.kubernetes?.pods?.[0];
+  const intent = record(operation.restoreAttempt);
+  const fence = record(user.fences.restoreFence);
+  const scope = record(operation.input.plannedSharedRestore);
+  const pinned = record(intent.targetRelease);
+  const { release } = pinned;
+  const exclusion = record(intent.sharedSourceExclusion);
+  const lease = user.activationLease;
+  const leaseScope = lease ? { leaseId: lease.leaseId, generation: lease.generation, status: lease.status,
+    targetGatewayId: lease.targetGatewayId ?? null } : null;
+  if (typeof release !== "number" || ![
+    typeof target?.uid === "string", scope.targetPodUid === target?.uid, scope.targetPodName === target?.name,
+    isDeepStrictEqual(scope, intent.plannedSharedRestore), isDeepStrictEqual(scope, fence.plannedSharedRestore),
+    isDeepStrictEqual(fence.sharedSourceExclusion, exclusion), exclusion.podUid === operation.input.sourcePodUid,
+    typeof exclusion.podUid === "string", exclusion.podUid !== scope.targetPodUid,
+    isDeepStrictEqual(pinned, operation.input.targetRelease), isDeepStrictEqual(pinned, fence.targetRelease),
+    isDeepStrictEqual(intent.rebuildActivationScope, leaseScope), isDeepStrictEqual(fence.rebuildActivationScope, leaseScope),
+    typeof intent.expectedSystemConfigCommit === "string", intent.expectedSystemConfigCommit === fence.expectedSystemConfigCommit,
+    /^[a-f0-9]{40}$/.test(String(intent.expectedSystemConfigCommit)), pinnedRuntimeIsCurrent(root, runtime, pinned),
+  ].every(Boolean)) return false;
+  const [artifact, roster] = await Promise.all([
+    readGatewayArtifactInStore(tx, root.gatewayId, release),
+    readSharedRebuildAgentIds(tx, user.uid, user.slug),
+  ]);
+  const custody = freshSharedExclusionMatches(intent, exclusion, roster);
+  return Boolean(artifact && [artifact.openclawSourceSha === pinned.openclawSourceSha,
+    releasePayloadHash(artifact) === pinned.payloadHash, custody].every(Boolean));
+}
+
+function freshSharedExclusionMatches(intent: Data, exclusion: Data, roster: readonly string[]) {
+  const { sourceAnchors } = record(intent.freshRuntimeStoreReceipt);
+  if (sourceAnchors !== undefined && !Array.isArray(sourceAnchors)) return false;
+  const archivedAgents = (sourceAnchors ?? []).flatMap(value => {
+    const anchor = record(value);
+    return anchor.kind === "agent" ? [anchor.agentId] : [];
+  });
+  return isDeepStrictEqual(exclusion.excludedAgentIds, [...new Set([...roster, ...archivedAgents])].sort());
+}
+
 export async function freshRebuildBlobReader(
   store: PlatformStateStore, bound: GatewayBinding, slug: string,
 ): Promise<string | null> {
   return store.transaction({ label: "fleet-broker.fresh-rebuild-blob-read", readOnly: true }, async tx => {
     const [root, runtime] = await Promise.all([tx.gateways.roots.get(bound.gatewayId), tx.fleetRegistry.get(bound.gatewayId)]);
-    if (!root?.ownerUid || root.gatewayClass !== "isolated" || !runtime || !bound.podUid) return null;
-    const uid = root.ownerUid;
+    if (!root || !runtime || !bound.podUid) return null;
+    const uid = root.gatewayClass === "shared" ? (await tx.users.records.findBySlug(slug))?.uid : root.ownerUid;
     const now = Date.now();
-    if (!currentTargetProfile(root, uid, slug, bound) || !targetWriterIsCurrent(root, runtime, bound, now)) return null;
+    if (!uid || ![currentTargetProfile(root, uid, slug, bound), targetWriterIsCurrent(root, runtime, bound, now)].every(Boolean)) return null;
     const restore = await readFreshBlobRestore(tx, bound, uid, slug);
     if (!restore) return null;
     const { operation, user, assignment, scope } = restore;
-    if (!admittedFreshStoreMode(operation, user?.gateway?.gatewayId, assignment?.state, bound, root) ||
-        !await plannedRuntimeIsCurrent(tx, root, runtime, restore, now)) return null;
+    if (![operation.input.durableRebuild === true, admittedFreshStoreMode(operation, user?.gateway?.gatewayId, assignment?.state, bound, root),
+      await plannedRuntimeIsCurrent(tx, root, runtime, restore, now)].every(Boolean)) return null;
     return await freshStoreSourceExcluded(tx, scope, bound, operation) ? uid : null;
   });
 }

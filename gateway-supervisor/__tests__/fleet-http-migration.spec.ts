@@ -1586,6 +1586,36 @@ describe("createUnmountHandler", () => {
       if (mode === "foreign-agent" || mode === "changed-pod") expect(remove).not.toHaveBeenCalled();
     });
 
+  it("replays completed exact durable Source unmount without repeating Native cleanup after response loss", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "durable-shared-unmount-"));
+    migrationTempRoots.push(root);
+    const config = path.join(root, "openclaw.json");
+    vi.stubEnv("OPENCLAW_STATE_DIR", root);
+    vi.stubEnv("OPENCLAW_CONFIG_PATH", config);
+    vi.stubEnv("POD_UID", "shared-source-pod");
+    await fs.writeFile(config, JSON.stringify({ agents: { entries: { "octogee-bob-coach": {} } } }));
+    const gatewayId = "shared-source";
+    const coverage = { podUid: "shared-source-pod", agentIds: ["octogee-chris-coach"], durableSource: true as const };
+    const body = { ...SAMPLE_UNMOUNT, agentStoreErasure: coverage };
+    const remove = vi.fn(async () => ({ wasMounted: true, steps: [], releasedAgentIds: coverage.agentIds }));
+    const deps = mkDeps({ gatewayId, getMountedUsers: () => [], adapter: mkAdapter({ removeImportedUserBySlug: remove }) });
+    const run = async (requestBody: typeof body) => {
+      const response = mkResponse();
+      await createUnmountHandler(deps)(mkRequest(requestBody, { pathGatewayId: gatewayId,
+        signature: signForPod(requestBody.migrationId, JSON.stringify(requestBody), gatewayId) }), response.res);
+      return response;
+    };
+    expect((await run(body)).getStatus()).toBe(200);
+    const replay = await run(body);
+    expect(replay.getStatus()).toBe(200);
+    expect(replay.getBody()).toMatchObject({ unmounted: false, agentStoreErasure: coverage });
+    const incorrect = await run({ ...body, agentStoreErasure: { ...coverage, agentIds: ["octogee-chris-proj-changed-coach"] } });
+    expect(incorrect.getStatus()).toBe(500);
+    await fs.writeFile(config, JSON.stringify({ agents: { entries: { "octogee-chris-coach": {} } } }));
+    expect((await run(body)).getStatus()).toBe(500);
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
+
   it("keeps a duplicate imported-user unmount fenced after response loss", async () => {
     const adapter = mkAdapter({
       removeImportedUserBySlug: vi.fn(async () => ({ wasMounted: false, steps: [] })),

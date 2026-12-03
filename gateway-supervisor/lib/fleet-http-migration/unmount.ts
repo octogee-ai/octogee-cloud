@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
+import { readCompletedSharedUnmount, recordCompletedSharedUnmount, sharedUnmountIdentity } from "../fresh-runtime-stores.js";
 import { clearMigrationStaging } from "../migration-staging.js";
 import { log as provisionerLog } from "@octogee/core/config";
 import { withLogContext } from "@octogee/shared/server/service-logger";
@@ -16,6 +17,7 @@ import {
   removeUserWithSystemConfigWatchPaused,
   parseAndVerifyJsonBody,
   releaseVoiceHold,
+  resolveOpenClawStateDir,
   stagingIdentity,
 } from "./shared.js";
 import { rsyncImportSessions, rsyncImportFlags, stopRsyncSession, migrationImportBusy } from "./import-sessions.js";
@@ -74,6 +76,7 @@ async function removeUnmountedUserImport(
 function validSharedErasureUnmount(deps: MigrationHandlerDeps, body: UnmountRequestBody): boolean {
   const coverage = body.agentStoreErasure;
   return Boolean(coverage && deps.gatewayId.startsWith("shared-") && !deps.adapter.isIsolatedGateway?.() &&
+    (coverage.durableSource === undefined || coverage.durableSource === true) &&
     typeof coverage.podUid === "string" && coverage.podUid && coverage.podUid === process.env.POD_UID &&
     Array.isArray(coverage.agentIds) && coverage.agentIds.length <= 512 &&
     coverage.agentIds.every(id => typeof id === "string" && agentIdBelongsToSlug(id, body.slug)) &&
@@ -86,6 +89,14 @@ async function completeSharedErasureUnmount(deps: MigrationHandlerDeps, body: Un
     return;
   }
   const coverage = body.agentStoreErasure!;
+  const stateDir = resolveOpenClawStateDir();
+  const identity = coverage.durableSource ? sharedUnmountIdentity(body.migrationId, body.slug, coverage) : undefined;
+  if (identity && await readCompletedSharedUnmount(stateDir, identity)) {
+    if (deps.getMountedUsers?.().includes(body.slug) !== false) throw new Error("Shared durable unmount receipt no longer matches the mounted users");
+    res.status(200).json({ migrationId: body.migrationId, slug: body.slug, unmounted: false,
+      agentStoreErasure: coverage } satisfies UnmountResponse);
+    return;
+  }
   if (!deps.adapter.removeImportedUserBySlug) throw new Error("Shared user erasure requires Native user cleanup");
   const result = await removeUserWithSystemConfigWatchPaused({ deps, slug: body.slug,
     remove: () => deps.adapter.removeImportedUserBySlug!(body.slug, undefined, undefined, undefined, coverage.agentIds) });
@@ -94,6 +105,7 @@ async function completeSharedErasureUnmount(deps: MigrationHandlerDeps, body: Un
     throw new Error("Shared user erasure did not confirm exact Native agent cleanup");
   }
   deps.adapter.onUnmounted?.(body.slug);
+  if (identity) await recordCompletedSharedUnmount(stateDir, identity);
   res.status(200).json({ migrationId: body.migrationId, slug: body.slug, unmounted: result.wasMounted,
     agentStoreErasure: coverage } satisfies UnmountResponse);
 }

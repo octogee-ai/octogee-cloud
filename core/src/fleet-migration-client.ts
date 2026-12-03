@@ -299,6 +299,53 @@ export interface DurableRebuildPreflightReply {
   skippedSettings: { path: string; reason: "target_rejected" }[];
 }
 
+export class SharedRuntimeReentryUnavailableError extends Error {
+  override name = "SharedRuntimeReentryUnavailableError";
+}
+
+type DurablePreflightAddress = {
+  migrationId: string; gatewayUrl: string; privateKey: string; gatewayId: string; fetch?: typeof globalThis.fetch;
+};
+
+async function postDurableRebuildPreflight(input: DurablePreflightAddress, body: Record<string, unknown>) {
+  const { migrationId, gatewayId } = input;
+  const path = `/durable-rebuild-preflight/${encodeURIComponent(gatewayId)}`;
+  const post = createSignedGatewayPoster({
+    privateKey: input.privateKey,
+    resolveGatewayUrl: () => input.gatewayUrl,
+    fetchWithTimeout: createFetchWithTimeout(input.fetch ?? globalThis.fetch),
+  });
+  const response = await post({
+    gatewayId, transportId: gatewayId, migrationId, path,
+    jobId: gatewayScopedJobId(`durable-rebuild-preflight/${migrationId}`, gatewayId),
+    timeoutMs: MIGRATION_VERIFY_TIMEOUT_MS, signal: AbortSignal.timeout(MIGRATION_VERIFY_TIMEOUT_MS), body,
+  });
+  if (!response.ok) {
+    if (response.status === 409) {
+      const failure = await migrationRpcError(path, response);
+      if ((failure.details as { error?: unknown } | undefined)?.error === "shared_runtime_reentry_unavailable") {
+        throw new SharedRuntimeReentryUnavailableError("Shared destination already released this tenant's local runtime");
+      }
+    } else {
+      await response.body?.cancel();
+    }
+    throw new Error(`Target native durable rebuild preflight returned HTTP ${response.status}`);
+  }
+  return readSignedJsonResponse<Record<string, unknown>>(response, path);
+}
+
+export async function assertSharedFreshRuntimeEligibility(input: DurablePreflightAddress & {
+  uid: string; slug: string; targetPodUid: string; targetOpenClawSourceSha: string;
+}): Promise<void> {
+  const { migrationId, gatewayId, uid, slug, targetPodUid, targetOpenClawSourceSha } = input;
+  const reply = await postDurableRebuildPreflight(input, {
+    migrationId, uid, slug, gatewayId, targetOpenClawSourceSha, sharedEligibility: { targetPodUid },
+  });
+  if (reply?.eligible !== true || reply.targetPodUid !== targetPodUid || reply.targetOpenClawSourceSha !== targetOpenClawSourceSha) {
+    throw new Error("Target native Shared eligibility did not attest the expected destination pod and build");
+  }
+}
+
 export async function requestDurableRebuildPreflight(input: {
   migrationId: string;
   gatewayUrl: string;
@@ -310,28 +357,15 @@ export async function requestDurableRebuildPreflight(input: {
   targetOpenClawSourceSha: string;
   isolatedCandidate?: IsolatedConfigPreflightScope;
   disklessShared?: { fromGatewayId: string; claimStartedAt: number; targetRelease: { release: number; openclawSourceSha: string; payloadHash: string } };
+  plannedShared?: { fromGatewayId: string; claimStartedAt: number; targetPodUid: string; targetRelease: { release: number; openclawSourceSha: string; payloadHash: string } };
   fetch?: typeof globalThis.fetch;
 }): Promise<DurableRebuildPreflightReply> {
   const { migrationId, gatewayId, uid, slug, expectedSystemConfigCommit, targetOpenClawSourceSha } = input;
-  const path = `/durable-rebuild-preflight/${encodeURIComponent(gatewayId)}`;
-  const post = createSignedGatewayPoster({
-    privateKey: input.privateKey,
-    resolveGatewayUrl: () => input.gatewayUrl,
-    fetchWithTimeout: createFetchWithTimeout(input.fetch ?? globalThis.fetch),
+  const reply = await postDurableRebuildPreflight(input, { migrationId, uid, slug, gatewayId, expectedSystemConfigCommit, targetOpenClawSourceSha,
+    ...(input.disklessShared ? { disklessShared: input.disklessShared } : {}),
+    ...(input.plannedShared ? { plannedShared: input.plannedShared } : {}),
+    ...(input.isolatedCandidate ? { isolatedCandidate: input.isolatedCandidate } : {}),
   });
-  const response = await post({
-    gatewayId, transportId: gatewayId, migrationId, path,
-    jobId: gatewayScopedJobId(`durable-rebuild-preflight/${migrationId}`, gatewayId),
-    timeoutMs: MIGRATION_VERIFY_TIMEOUT_MS, signal: AbortSignal.timeout(MIGRATION_VERIFY_TIMEOUT_MS),
-    body: { migrationId, uid, slug, gatewayId, expectedSystemConfigCommit, targetOpenClawSourceSha,
-      ...(input.disklessShared ? { disklessShared: input.disklessShared } : {}),
-      ...(input.isolatedCandidate ? { isolatedCandidate: input.isolatedCandidate } : {}) },
-  });
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error(`Target native durable rebuild preflight returned HTTP ${response.status}`);
-  }
-  const reply = await readSignedJsonResponse<Record<string, unknown>>(response, path);
   if (reply?.configRevision !== expectedSystemConfigCommit || !Array.isArray(reply.skippedSettings) ||
       reply.skippedSettings.length > 1_000 || !reply.skippedSettings.every(item => item && typeof item.path === "string" &&
         item.path.length > 0 && item.path.length <= 512 && item.reason === "target_rejected")) {

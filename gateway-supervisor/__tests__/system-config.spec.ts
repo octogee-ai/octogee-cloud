@@ -2150,7 +2150,10 @@ describe("Isolated prelaunch config", () => {
     fs.mkdirSync(repo);
     const env = withUserClaim({ OPENCLAW_DIR: root, GATEWAY_CLASS: "isolated", API_PUBLIC_URL: "https://api.example.test" }, "alice");
     const config = { agents: { entries: { "octogee-alice-coach": { workspace: path.join(root, "customers/alice"), model: "custom/model" } } },
-      channels: { mattermost: { enabled: true, baseUrl: "${MM_URL}", accounts: { "alice-coach": {} } } },
+      channels: {
+        mattermost: { enabled: true, baseUrl: "${MM_URL}", accounts: { "alice-coach": {} } },
+        slack: { enabled: true, accounts: { primary: {} } },
+      },
       bindings: [{ agentId: "octogee-alice-coach" }], cron: { enabled: true },
       meta: { lastTouchedVersion: "2026.11.1", migrations: { modelPolicyAllowlist: true } } };
     writeJson(path.join(repo, "openclaw.json"), config);
@@ -2186,7 +2189,10 @@ describe("Isolated prelaunch config", () => {
       await prepareIsolatedPrelaunchConfig(root, "alice", env, nativeWrite, unchangedPolicy);
       const live = JSON.parse(fs.readFileSync(path.join(repo, "openclaw.json"), "utf8"));
       expect(Object.keys(live.agents.entries)).toEqual(["octogee-unmatched-route"]);
-      expect(live.channels.mattermost.enabled).toBe(false);
+      expect(live.channels.mattermost.enabled).toBe(true);
+      expect(live.channels.mattermost.accounts["alice-coach"].enabled).toBe(false);
+      expect(live.channels.slack.enabled).toBe(false);
+      expect(live.channels.slack.accounts.primary.enabled).toBe(false);
       expect(live.bindings).toEqual([]);
       expect(live.cron.enabled).toBe(false);
       expect(live.database).toMatchObject({ engine: "postgres", postgres: { connection: { source: "env", provider: "default", id: "OPENCLAW_AGENT_STORE_DSN" } } });

@@ -12,6 +12,8 @@ import {
   createMigrationClient,
   requestHeldNativeSourceReconcile,
   requestDurableRebuildPreflight,
+  assertSharedFreshRuntimeEligibility,
+  SharedRuntimeReentryUnavailableError,
   reportMigrationProgress,
   isDefinitiveConfigRpcRejection,
   MigrationTransportError,
@@ -67,6 +69,20 @@ describe("durable rebuild native preflight", () => {
     const signature = call.headers[SIGNATURE_HEADER.toLowerCase()];
     expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, job, call.body!, signature)).toBe(true);
     expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, gatewayScopedJobId("mig-preflight-one", "target"), call.body!, signature)).toBe(false);
+  });
+
+  it("attests the exact pod and categorizes confirmed local runtime re-entry refusal", async () => {
+    const request = { ...scope, targetPodUid: "pod-one", privateKey: PRIVATE_KEY };
+    const refused = captureFetch(() => Response.json({ error: "shared_runtime_reentry_unavailable" }, { status: 409 }));
+    await expect(assertSharedFreshRuntimeEligibility({ ...request, fetch: refused.fakeFetch }))
+      .rejects.toBeInstanceOf(SharedRuntimeReentryUnavailableError);
+    const wrong = captureFetch(() => Response.json({ eligible: true, targetOpenClawSourceSha: scope.targetOpenClawSourceSha, targetPodUid: "other" }));
+    await expect(assertSharedFreshRuntimeEligibility({ ...request, fetch: wrong.fakeFetch })).rejects.toThrow("expected destination pod");
+    const right = captureFetch(() => Response.json({ eligible: true, targetOpenClawSourceSha: scope.targetOpenClawSourceSha, targetPodUid: "pod-one" }));
+    await expect(assertSharedFreshRuntimeEligibility({ ...request, fetch: right.fakeFetch })).resolves.toBeUndefined();
+    const wireBody = JSON.parse(right.calls[0].body!);
+    expect(wireBody).toMatchObject({ sharedEligibility: { targetPodUid: "pod-one" } });
+    expect(wireBody).not.toHaveProperty("expectedSystemConfigCommit");
   });
 
   it("fails closed on a missing endpoint or a different accepted revision", async () => {

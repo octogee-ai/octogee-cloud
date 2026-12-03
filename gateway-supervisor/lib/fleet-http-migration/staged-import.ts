@@ -142,6 +142,47 @@ async function reattachOfflineUserAgents(input: StagedImportInput, prepared: Pre
   log(`[migration-rsync] final-import agent-reattach migrationId=${session.migrationId} slug=${input.slug} agents=${prepared.stores.length}`, { durationMs: Date.now() - startedAt });
 }
 
+function liveTargetRosterReader(
+  input: StagedImportInput,
+  offlineTarget: boolean,
+): (() => Promise<ReadonlySet<string>>) | undefined {
+  if (offlineTarget || input.heldTarget) return undefined;
+  if (input.activation && !input.activation.live) return undefined;
+  return input.deps.liveRosterAgentIds;
+}
+
+async function installAndUpgradeCarriedAgents(
+  input: StagedImportInput,
+  prepared: Awaited<ReturnType<typeof prepareAgentStoreSnapshots>>,
+  authorized: Awaited<ReturnType<typeof authorizeCarriedAgents>>,
+  offlineTarget: Awaited<ReturnType<typeof heldUserImport>>,
+  copyFinalFiles: () => Promise<void>,
+): Promise<void> {
+  const { deps, session, log } = input;
+  if (!offlineTarget) await copyFinalFiles();
+  const installStartedAt = Date.now();
+  const rosteredAgentIds = liveTargetRosterReader(input, Boolean(offlineTarget));
+  await installPreparedAgentStores({
+    prepared,
+    releaseAgent: (agentId) => releaseAgentForImport(deps, input, agentId, log),
+    ...(rosteredAgentIds ? { rosteredAgentIds } : {}),
+    procRoot: deps.procRoot ?? PROC_ROOT,
+    log,
+  });
+  log(`[migration-rsync] final-import agent-install migrationId=${session.migrationId} slug=${input.slug}`, { durationMs: Date.now() - installStartedAt });
+  if (authorized) {
+    const upgradeStartedAt = Date.now();
+    await upgradeCarriedAgents(input, authorized);
+    if (prepared.stores.length > 0) {
+      log(`[migration-rsync] final-import agent-upgrade migrationId=${session.migrationId} slug=${input.slug}`, { durationMs: Date.now() - upgradeStartedAt });
+    }
+  }
+  if (offlineTarget) {
+    await reattachOfflineUserAgents(input, prepared, offlineTarget);
+    await copyFinalFiles();
+  }
+}
+
 export async function deliverStagedImport(input: StagedImportInput): Promise<void> {
   const { deps, session, log } = input;
   if (input.preserveSource && input.activation && !input.activation.live) {
@@ -173,27 +214,7 @@ export async function deliverStagedImport(input: StagedImportInput): Promise<voi
   try {
     const authorized = await authorizeCarriedAgents(input, prepared);
     const offlineTarget = await heldUserImport(input);
-    if (!offlineTarget) await copyFinalFiles();
-    const installStartedAt = Date.now();
-    await installPreparedAgentStores({
-      prepared,
-      releaseAgent: (agentId) => releaseAgentForImport(deps, input, agentId, log),
-      procRoot: deps.procRoot ?? PROC_ROOT,
-      log,
-    });
-    log(`[migration-rsync] final-import agent-install migrationId=${session.migrationId} slug=${input.slug}`, { durationMs: Date.now() - installStartedAt });
-
-    if (authorized) {
-      const upgradeStartedAt = Date.now();
-      await upgradeCarriedAgents(input, authorized);
-      if (prepared.stores.length > 0) {
-        log(`[migration-rsync] final-import agent-upgrade migrationId=${session.migrationId} slug=${input.slug}`, { durationMs: Date.now() - upgradeStartedAt });
-      }
-    }
-    if (offlineTarget) {
-      await reattachOfflineUserAgents(input, prepared, offlineTarget);
-      await copyFinalFiles();
-    }
+    await installAndUpgradeCarriedAgents(input, prepared, authorized, offlineTarget, copyFinalFiles);
     await installCodexStoreSnapshots({ prepared: codex, importDir: session.importDir, procRoot: deps.procRoot ?? PROC_ROOT, log, signal: input.signal });
   } finally {
     await discardCodexStoreSnapshots(codex, log);

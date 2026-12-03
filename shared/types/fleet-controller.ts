@@ -368,6 +368,7 @@ verificationPending?: string;
 export interface AgentStoreUnmountCoverage {
   podUid: string;
   agentIds: string[];
+  durableSource?: true;
 }
 
 export interface UnmountRequestBody extends MigrationRequestBody {
