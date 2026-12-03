@@ -1,4 +1,4 @@
-import { closeSupersededSharedPlacement } from "./lib/superseded-shared-placement.js";
+import { reconcileSupersededSharedPlacement } from "./lib/superseded-shared-placement.js";
 import { isDeletionOwnedBuilderCustody } from "./lib/deletion-owned-builder-custody.js";
 import { finishRebuildAwareRetirement, hasRebuildRetirementCustody, scheduleExpiredRebuildCandidateRetirement, scheduleRebuildSourceRetirement } from "./lib/rebuild-source-retirement.js";
 import { readRetiredNativeVmEvidence } from "./lib/user-ops/retired-native-vm-erasure.js";
@@ -1929,7 +1929,7 @@ async function attemptClaimOrQueueOperation(
       await assertSharedHeldReturnMaintenanceUnfenced(tx, stored);
       const blockingArchive = GATEWAY_VM_SPEC ? await rearmArchiveBeforeAccountOperation(tx, stored) : null;
       if (blockingArchive) return queueOperationBehindHomeArchive(tx, stored, blockingArchive);
-      if (await closeSupersededSharedPlacement(tx, stored, Date.now())) return { outcome: "skipped" as const };
+      if (await reconcileSupersededSharedPlacement(tx, stored, Date.now()) !== "unaffected") return { outcome: "skipped" as const };
       const freshOperation = operationFromRecord(stored);
       if (await closeUnstartedCrossBuildEnvironmentRollout(tx, freshOperation, Date.now())) return { outcome: "skipped" as const };
       await assertOwnerOperationUnfenced(tx, op.id, freshOperation.input);

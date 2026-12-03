@@ -5,6 +5,7 @@ import { isSharedPoolMemberRoot, type SharedPoolReplacement } from "@octogee/sha
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import {
+  hasFreshReadyKubernetesObservation,
   isReleasePayload,
   projectGatewayDesiredRootForGateway,
   releasePayloadHash,
@@ -780,27 +781,37 @@ function newerPairSelectsGateway(replacements: readonly SharedPoolReplacement[] 
 }
 
 async function assertReplacementReplay(transaction: PlatformStateTransaction, user: Stored<PlatformUserRecord> | null,
-  request: EnqueuePlacementMigrationRequest, existing: Stored<OperationRecord>): Promise<void> {
+  request: EnqueuePlacementMigrationRequest, existing: Stored<OperationRecord>, now: number): Promise<void> {
   const { uid, builderSlug, fromGatewayId, toGatewayId } = request;
   const marker = replacementSupersession(existing);
   const denied = () => new PlacementMigrationAuthorityError("superseded Shared placement no longer has exact replay authority");
   if (!marker || !replayScopeMatches(request, existing, marker) || !user ||
       user.gateway?.gatewayId !== fromGatewayId || !accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle }) ||
       !await hasNoActiveSharedPlacementFence(transaction, user)) throw denied();
-  const [audit, assignments, source, target, scaler, tasks] = await Promise.all([
+  const [audit, assignments, source, target, scaler, tasks, runtime] = await Promise.all([
     transaction.journal.audits.get(marker.auditId), transaction.gateways.assignments.listForUid(uid),
     transaction.gateways.roots.get(fromGatewayId), transaction.gateways.roots.get(toGatewayId),
     transaction.controllerState.sharedPoolScaler.get(), transaction.migrationTasks.listByStatus(["running"]),
+    transaction.fleetRegistry.get(toGatewayId),
   ]);
   if (!replacementAuditMatches(audit, existing, marker) || !replacementReplayAssignmentMatches(assignments, request, existing, marker) ||
-      !sharedPlacementGatewayAvailable(source, "draining") || !sharedPlacementGatewayAvailable(target, "running") ||
+      !sharedPlacementGatewayAvailable(source, "draining") || !sharedPlacementReplacementReady(target, runtime, now) ||
       !newerPairSelectsGateway(scaler?.replacements, request, marker) || tasks.some(task => task.slug === builderSlug)) throw denied();
 }
 
 export function sharedPlacementGatewayAvailable(root: GatewayRoot | null, status: "running" | "draining"): boolean {
   if (!root || !isSharedPoolMemberRoot(root) || root.desiredStatus !== status || root.ownerUid !== null ||
       root.builderSlug !== null || root.allocation != null || root.retirementClaim != null || root.runtimeRestartFence !== undefined) return false;
-  return status === "draining" || (typeof root.liveRelease === "number" && root.liveRelease > 0 && root.liveRelease === root.desiredRelease);
+  return true;
+}
+
+export function sharedPlacementReplacementReady(root: GatewayRoot | null, runtime: FleetRegistryRecord | null, now: number): boolean {
+  if (!root || !runtime || !sharedPlacementGatewayAvailable(root, "running") || !root.liveRelease ||
+      root.liveRelease !== root.desiredRelease || runtime.gatewayId !== root.gatewayId || runtime.release !== root.liveRelease ||
+      runtime.lifecycle !== "serving" || runtime.heartbeat.status !== "ready") return false;
+  const heartbeatAt = runtime.heartbeat.lastHeartbeatAt;
+  return heartbeatAt !== null && heartbeatAt <= now && now - heartbeatAt <= GATEWAY_UNREACHABLE_AFTER_MS &&
+    hasFreshReadyKubernetesObservation(runtime, now, GATEWAY_UNREACHABLE_AFTER_MS);
 }
 
 function supersededSharedDrainMoveCanRearm(data: Record<string, unknown>, request: EnqueuePlacementMigrationRequest): boolean {
@@ -928,7 +939,7 @@ async function placementMigrationRearm(
 ): Promise<OperationPatch | null> {
   const data = existing as unknown as Record<string, unknown>;
   if (existing.supersededBy?.kind === "shared-pool-replacement") {
-    await assertReplacementReplay(transaction, userRecord, request, existing);
+    await assertReplacementReplay(transaction, userRecord, request, existing, context.now);
     return { ...rearmedPlacementMigrationPatch(), supersededBy: CLEAR, attempts: CLEAR, firstStartedAt: CLEAR,
       attemptHistory: CLEAR, stallPark: CLEAR, queuedAt: CLEAR };
   }

@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from "node:util";
 import { isSharedPoolMemberRoot } from "@octogee/shared/types/shared-gateway-pool";
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
-import { isReleasePayload, projectGatewayDesiredRootForGateway, releasePayloadHash, } from "@octogee/shared/types/gateway-releases";
+import { hasFreshReadyKubernetesObservation, isReleasePayload, projectGatewayDesiredRootForGateway, releasePayloadHash, } from "@octogee/shared/types/gateway-releases";
 import { GatewayRetirementConflictError, isolatedRuntimeMutationFenced } from "./gateway-retirement-claim.js";
 import { builderReturnOperationId, isUserReturnOperationIdFor } from "@octogee/shared/types/isolated-operation-ids";
 import { nativeReturnTargetDenied, nativeReturnTargetExclusionId } from "./native-return-target-deny.js";
@@ -582,7 +582,7 @@ function newerPairSelectsGateway(replacements, request, marker) {
     const pairs = replacements?.filter(pair => pair.sourceGatewayId === request.fromGatewayId);
     return pairs?.length === 1 && pairs[0]?.targetGatewayId === request.toGatewayId && pairs[0].updatedAt > marker.replacementUpdatedAt;
 }
-async function assertReplacementReplay(transaction, user, request, existing) {
+async function assertReplacementReplay(transaction, user, request, existing, now) {
     const { uid, builderSlug, fromGatewayId, toGatewayId } = request;
     const marker = replacementSupersession(existing);
     const denied = () => new PlacementMigrationAuthorityError("superseded Shared placement no longer has exact replay authority");
@@ -590,13 +590,14 @@ async function assertReplacementReplay(transaction, user, request, existing) {
         user.gateway?.gatewayId !== fromGatewayId || !accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle }) ||
         !await hasNoActiveSharedPlacementFence(transaction, user))
         throw denied();
-    const [audit, assignments, source, target, scaler, tasks] = await Promise.all([
+    const [audit, assignments, source, target, scaler, tasks, runtime] = await Promise.all([
         transaction.journal.audits.get(marker.auditId), transaction.gateways.assignments.listForUid(uid),
         transaction.gateways.roots.get(fromGatewayId), transaction.gateways.roots.get(toGatewayId),
         transaction.controllerState.sharedPoolScaler.get(), transaction.migrationTasks.listByStatus(["running"]),
+        transaction.fleetRegistry.get(toGatewayId),
     ]);
     if (!replacementAuditMatches(audit, existing, marker) || !replacementReplayAssignmentMatches(assignments, request, existing, marker) ||
-        !sharedPlacementGatewayAvailable(source, "draining") || !sharedPlacementGatewayAvailable(target, "running") ||
+        !sharedPlacementGatewayAvailable(source, "draining") || !sharedPlacementReplacementReady(target, runtime, now) ||
         !newerPairSelectsGateway(scaler?.replacements, request, marker) || tasks.some(task => task.slug === builderSlug))
         throw denied();
 }
@@ -604,7 +605,16 @@ export function sharedPlacementGatewayAvailable(root, status) {
     if (!root || !isSharedPoolMemberRoot(root) || root.desiredStatus !== status || root.ownerUid !== null ||
         root.builderSlug !== null || root.allocation != null || root.retirementClaim != null || root.runtimeRestartFence !== undefined)
         return false;
-    return status === "draining" || (typeof root.liveRelease === "number" && root.liveRelease > 0 && root.liveRelease === root.desiredRelease);
+    return true;
+}
+export function sharedPlacementReplacementReady(root, runtime, now) {
+    if (!root || !runtime || !sharedPlacementGatewayAvailable(root, "running") || !root.liveRelease ||
+        root.liveRelease !== root.desiredRelease || runtime.gatewayId !== root.gatewayId || runtime.release !== root.liveRelease ||
+        runtime.lifecycle !== "serving" || runtime.heartbeat.status !== "ready")
+        return false;
+    const heartbeatAt = runtime.heartbeat.lastHeartbeatAt;
+    return heartbeatAt !== null && heartbeatAt <= now && now - heartbeatAt <= GATEWAY_UNREACHABLE_AFTER_MS &&
+        hasFreshReadyKubernetesObservation(runtime, now, GATEWAY_UNREACHABLE_AFTER_MS);
 }
 function supersededSharedDrainMoveCanRearm(data, request) {
     return request.sharedDrain !== undefined &&
@@ -703,7 +713,7 @@ export async function rearmCompensatedNativeReturn(now, transaction, user, reque
 async function placementMigrationRearm(context, transaction, userRecord, request, existing) {
     const data = existing;
     if (existing.supersededBy?.kind === "shared-pool-replacement") {
-        await assertReplacementReplay(transaction, userRecord, request, existing);
+        await assertReplacementReplay(transaction, userRecord, request, existing, context.now);
         return { ...rearmedPlacementMigrationPatch(), supersededBy: CLEAR, attempts: CLEAR, firstStartedAt: CLEAR,
             attemptHistory: CLEAR, stallPark: CLEAR, queuedAt: CLEAR };
     }

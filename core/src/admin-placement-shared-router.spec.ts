@@ -1001,7 +1001,7 @@ describe("POST /users/:uid/placement-migrations", () => {
     for (const key of ["supersededBy", "attempts", "firstStartedAt", "attemptHistory", "stallPark"]) expect(row[key]).toBeUndefined();
   });
 
-  it.each(["changed-epoch", "another-assignment", "full-destination", "older-pair", "impossible-custody", "altered-audit"])(
+  it.each(["changed-epoch", "another-assignment", "full-destination", "older-pair", "impossible-custody", "altered-audit", "stale-target"])(
     "preserves a superseded Shared move when normal replay authority fails: %s", async (condition) => {
       const { audit, body, path, store } = await supersededSharedMove();
       const failed = records.get(path)!;
@@ -1011,6 +1011,7 @@ describe("POST /users/:uid/placement-migrations", () => {
       if (condition === "older-pair") records.set("glmControllerState/sharedPoolScaler", { schemaVersion: 1, actionSequence: 11, lastActionAt: NOW,
         replacements: [{ sourceGatewayId: SOURCE, targetGatewayId: TARGET, updatedAt: NOW - 5 }] });
       if (condition === "impossible-custody") records.set(path, { ...failed, restoreAttempt: { phase: "reserved" } });
+      if (condition === "stale-target") records.set(`glmGateways/${TARGET}`, runtime(TARGET, { heartbeat: { status: "ready", lastHeartbeatAt: 0 } }));
       if (condition === "altered-audit") records.set(path, { ...failed, attemptHistory: [{ attempt: 4 }] });
       const before = records.get(path);
       await enqueue({ ...body, ...(condition === "full-destination" ? { expectedTargetUsersAtMost: 0 } : {}) }).expect(409);
