@@ -126,13 +126,14 @@ export function createResumeHandler(deps: MigrationHandlerDeps): RequestHandler 
     const body = parseAndVerifyJsonBody<MigrationRequestBody & { role?: "target" }>(req, res, deps, log);
     if (!body) return;
     try {
-      await ensureMigrationGiteaKey(deps, body.slug, "source-resume");
-      if (body.role === "target") {
-        await deps.freshTargetResume?.({ migrationId: body.migrationId, slug: body.slug, phase: "ensure-process" });
+      if (body.role === "target" &&
+          await deps.freshTargetResume?.({ migrationId: body.migrationId, slug: body.slug, phase: "requires-explicit" })) {
+        res.status(409).json({ error: "Fresh Builder requires its explicit activation route" });
+        return;
       }
+      await ensureMigrationGiteaKey(deps, body.slug, "source-resume");
       await deps.adapter.resumeUser(body.slug, { migrationId: body.migrationId, ...(body.role ? { role: body.role } : {}) });
       if (body.role === "target") {
-        await deps.freshTargetResume?.({ migrationId: body.migrationId, slug: body.slug, phase: "publish" });
         await reportResumedTargetProvisioned(deps.adapter, body.slug, log);
       }
       await (deps.voiceMigration ?? updateVoiceMigration)({ slug: body.slug, operationId: body.migrationId, phase: "resume" });
@@ -141,6 +142,49 @@ export function createResumeHandler(deps: MigrationHandlerDeps): RequestHandler 
       const message = error instanceof Error ? error.message : String(error);
       log(`[migration-http] resume failed slug=${body.slug}: ${message}`);
       res.status(500).json({ error: "resume failed", message });
+    }
+  });
+}
+
+export function createFreshTargetResumeHandler(deps: MigrationHandlerDeps): RequestHandler {
+  const log = deps.log ?? provisionerLog;
+  let previous = Promise.resolve();
+  return (req, res) => withLogContext({}, async () => {
+    const body = parseAndVerifyJsonBody<MigrationRequestBody & { assignmentEpoch: number; phase?: "ensure-process" | "activate" }>(
+      req, res, deps, log, (migrationId, gatewayId) => gatewayScopedJobId(`resume-fresh-target/${migrationId}`, gatewayId),
+    );
+    if (!body) return;
+    const resume = deps.freshTargetResume;
+    if (!resume || !Number.isSafeInteger(body.assignmentEpoch) || body.assignmentEpoch <= 0 ||
+        (body.phase !== "ensure-process" && body.phase !== "activate")) {
+      res.status(400).json({ error: "invalid fresh Builder resume phase" });
+      return;
+    }
+    const phase = body.phase;
+    const request = { migrationId: body.migrationId, slug: body.slug, assignmentEpoch: body.assignmentEpoch };
+    const work = previous.then(async () => {
+      if (!await resume({ ...request, phase: "requires-explicit" })) {
+        throw new Error("Fresh Builder activation requires a restored target");
+      }
+      const published = await resume({ ...request, phase: phase === "activate" ? "continue-activation" : phase });
+      if (phase === "activate") {
+        if (!published) {
+          await ensureMigrationGiteaKey(deps, body.slug, "target-activation");
+          await deps.adapter.resumeUser(body.slug, { migrationId: body.migrationId, role: "target" });
+          await resume({ ...request, phase: "publish" });
+        }
+        await reportResumedTargetProvisioned(deps.adapter, body.slug, log);
+        await (deps.voiceMigration ?? updateVoiceMigration)({ slug: body.slug, operationId: body.migrationId, phase: "resume" });
+      }
+    });
+    previous = work.catch(() => {});
+    try {
+      await work;
+      res.status(200).json({ ...request, phase, resumed: true });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      log(`[migration-http] fresh Builder ${phase} failed slug=${body.slug}: ${message}`, { status: "failed" });
+      res.status(500).json({ error: "fresh Builder resume failed", message });
     }
   });
 }

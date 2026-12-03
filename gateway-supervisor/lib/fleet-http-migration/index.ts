@@ -27,7 +27,7 @@ import { createRestoreHandler, createHeldNativeSourceReconcileHandler } from "./
 import { createDurableConfigPreflightHandler } from "./durable-config-preflight.js";
 import { createVerifyHandler } from "./verify.js";
 import { createUnmountHandler } from "./unmount.js";
-import { createCompleteSurgeHandoffHandler, createMigrationProgressHandler, createResumeHandler } from "./resume.js";
+import { createCompleteSurgeHandoffHandler, createMigrationProgressHandler, createResumeHandler, createFreshTargetResumeHandler } from "./resume.js";
 import {
   createSchedulerMigrationHandler,
   createScheduleTransferHandler,
@@ -59,7 +59,7 @@ export {
 export { createRestoreHandler, createHeldNativeSourceReconcileHandler } from "./restore.js";
 export { createVerifyHandler } from "./verify.js";
 export { createUnmountHandler } from "./unmount.js";
-export { createCompleteSurgeHandoffHandler, createMigrationProgressHandler, createResumeHandler } from "./resume.js";
+export { createCompleteSurgeHandoffHandler, createMigrationProgressHandler, createResumeHandler, createFreshTargetResumeHandler } from "./resume.js";
 export { createSchedulerMigrationHandler, createScheduleTransferHandler, createSchedulerReadyHandler } from "./scheduler.js";
 
 // Every handler below proves a fleet-controller signature before it looks at the
@@ -79,6 +79,7 @@ export function registerMigrationRoutes(
   app.post("/target-import-hold/:gatewayId", quota, createTargetImportHoldWitnessHandler(migrationDeps));
   app.post("/migration-progress/:gatewayId", quota, createMigrationProgressHandler(migrationDeps));
   app.post("/resume/:gatewayId", quota, createResumeHandler(migrationDeps));
+  app.post("/resume-fresh-target/:gatewayId", quota, createFreshTargetResumeHandler(migrationDeps));
   app.post("/scheduler/:gatewayId", quota, createSchedulerMigrationHandler(migrationDeps));
   app.post("/scheduler-ready/:gatewayId", quota, createSchedulerReadyHandler(migrationDeps));
   app.post("/schedules/:gatewayId", quota, createScheduleTransferHandler(migrationDeps));
