@@ -101,6 +101,7 @@ async function userSnapshotAdmission(
 ): Promise<{
   userRecord: Stored<PlatformUserRecord>;
   gatewayData: GatewayRoot | undefined;
+  freshCandidate?: true;
 } | null> {
   const { gatewayId, podName } = bound;
   const [userRecord, gateway, runtime] = await Promise.all([
@@ -112,7 +113,7 @@ async function userSnapshotAdmission(
   if (!userRecord || await heldNativeReturnBlocksOwnerDestination(store, gatewayId, userRecord)) return null;
   if (readDurableRebuildCandidateHome(runtime)?.phase === "preparing") {
     const slug = userRecord.slug;
-    return slug && await readFreshRebuildRestoreSubject(store, bound, slug) === uid ? { userRecord, gatewayData } : null;
+    return slug && await readFreshRebuildRestoreSubject(store, bound, slug) === uid ? { userRecord, gatewayData, freshCandidate: true } : null;
   }
   if (userRecord.gateway?.gatewayId === gatewayId) {
     return { userRecord, gatewayData };
@@ -151,6 +152,17 @@ const configPreflightReaders = {
   isolatedConfigPreflight: readBrokeredIsolatedConfigPreflight,
   disklessConfigPreflight: readBrokeredDisklessConfigPreflight,
 };
+
+function bindSnapshotToRestoreDestination(snapshot: FleetBrokerUserSnapshot, gatewayId: string, freshCandidate: boolean | undefined,
+  res: Response): FleetBrokerUserSnapshot | null {
+  if (!freshCandidate) return snapshot;
+  const authority = snapshot.restoreAuthority;
+  if (authority?.gatewayId !== gatewayId || authority.freshRuntimeStores !== true) {
+    res.status(403).json(FORBIDDEN);
+    return null;
+  }
+  return { ...snapshot, gatewayId };
+}
 
 function installUserSnapshotRoute(router: Router, deps: ResolvedFleetBrokerRouteDeps): void {
   const { records, store } = deps;
@@ -193,7 +205,9 @@ function installUserSnapshotRoute(router: Router, deps: ResolvedFleetBrokerRoute
       res.status(404).json({ error: "not_found" });
       return;
     }
-    res.json({ user: { ...snapshot, ...policies?.get(uid), ...(await snapshotProvisioning(uid, bound, gatewayData, deps)) } });
+    const scopedSnapshot = bindSnapshotToRestoreDestination(snapshot, bound.gatewayId, admission.freshCandidate, res);
+    if (!scopedSnapshot) return;
+    res.json({ user: { ...scopedSnapshot, ...policies?.get(uid), ...(await snapshotProvisioning(uid, bound, gatewayData, deps)) } });
   });
 }
 

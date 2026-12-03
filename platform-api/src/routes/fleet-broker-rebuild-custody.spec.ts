@@ -120,9 +120,10 @@ describe("Builder rebuild broker custody", () => {
     await bootstrap(dispatched.app).expect(404);
     const response = await snapshot(dispatched.app).expect(200);
     expect(response.body.user).toMatchObject({
-      uid, runtimeMutationFenced: true,
+      uid, gatewayId: target, runtimeMutationFenced: true,
       restoreAuthority: { phase: "dispatched", gatewayId: target, freshRuntimeStores: true, expectedSystemConfigCommit: sha },
     });
+    expect((await dispatched.store.users.records.get(uid))?.gateway?.gatewayId).toBe(source);
     await snapshot(fixture({ stalePod: true }).app).expect(403);
   });
 
