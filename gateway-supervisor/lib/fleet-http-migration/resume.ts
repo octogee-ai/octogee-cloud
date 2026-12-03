@@ -155,7 +155,8 @@ export function createFreshTargetResumeHandler(deps: MigrationHandlerDeps): Requ
     );
     if (!body) return;
     const resume = deps.freshTargetResume;
-    if (!resume || !Number.isSafeInteger(body.assignmentEpoch) || body.assignmentEpoch <= 0 ||
+    if (!resume || !Number.isSafeInteger(body.assignmentEpoch) || body.assignmentEpoch < 0 ||
+        (body.assignmentEpoch === 0 && body.phase !== "check-support") ||
         (body.phase !== "check-support" && body.phase !== "ensure-process" && body.phase !== "activate")) {
       res.status(400).json({ error: "invalid fresh Builder resume phase" });
       return;
@@ -167,7 +168,7 @@ export function createFreshTargetResumeHandler(deps: MigrationHandlerDeps): Requ
         res.status(409).json({ error: "Gateway does not hold this fresh Builder" });
         return;
       }
-      res.status(200).json({ ...request, phase, resumed: true });
+      res.status(200).json({ ...request, phase, supported: true });
       return;
     }
     const work = previous.then(async () => {

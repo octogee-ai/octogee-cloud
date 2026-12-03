@@ -11,6 +11,7 @@ import { acquireSystemConfigMutationLease } from "@octogee/core/system-config-mu
 import {
   createAssignedUserReader,
   readUserEnsureAdmission,
+  readFreshBuilderServingAssignment,
   createFleetFlushSystemConfigSync,
   createFleetControllerRequestedFlush,
   createFleetSystemConfigVerifyFlush,
@@ -242,6 +243,25 @@ describe("fleet-controller entrypoint config", () => {
   it("blocks the reconciler while the assigned owner is held for an explicit restore", async () => {
     const assignmentRoster = async () => [{ uid: "returning", state: "serving" as const, epoch: 3, restorePending: true as const }];
     await expect(readUserEnsureAdmission({ assignmentRoster }, "returning")).resolves.toBe(false);
+  });
+
+  it("admits fresh activation only for the exact settled serving account and epoch", async () => {
+    const snapshot = { uid: "u1", slug: "alice", gatewayId: "gw-1", status: "complete", runtimeMutationFenced: false } as FleetBrokerUserSnapshot;
+    const serving: FleetBrokerAssignmentRosterEntry = { uid: "u1", state: "serving", epoch: 7 };
+    const broker = {
+      uidForSlug: vi.fn(async () => "u1"),
+      userSnapshot: vi.fn(async (): Promise<FleetBrokerUserSnapshot> => snapshot),
+      assignmentRoster: vi.fn(async () => [serving]),
+    };
+    const request = { slug: "alice", gatewayId: "gw-1", assignmentEpoch: 7 };
+    await expect(readFreshBuilderServingAssignment(broker, request)).resolves.toBe(true);
+    await expect(readFreshBuilderServingAssignment(broker, { ...request, assignmentEpoch: 6 })).resolves.toBe(false);
+    broker.userSnapshot.mockResolvedValueOnce({ ...snapshot, status: "provisioning" as FleetBrokerUserSnapshot["status"] });
+    await expect(readFreshBuilderServingAssignment(broker, request)).resolves.toBe(false);
+    broker.userSnapshot.mockResolvedValueOnce({ ...snapshot, runtimeReset: {} as NonNullable<FleetBrokerUserSnapshot["runtimeReset"]> });
+    await expect(readFreshBuilderServingAssignment(broker, request)).resolves.toBe(false);
+    broker.assignmentRoster.mockResolvedValueOnce([serving, { ...serving, state: "migrating", epoch: 8 }]);
+    await expect(readFreshBuilderServingAssignment(broker, request)).resolves.toBe(false);
   });
 
   it("normalizes local gateways and reads the dedicated user slug from the claim", () => {
