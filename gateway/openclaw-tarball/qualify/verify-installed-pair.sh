@@ -22,6 +22,7 @@ node - "$PREFIX" "$SOURCE_SHA" "$VERSION" <<'NODE'
 const fs = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
+const { createRequire } = require("node:module");
 const [prefix, expectedSha, expectedVersion] = process.argv.slice(2);
 const root = path.join(prefix, "lib/node_modules/openclaw");
 const info = JSON.parse(fs.readFileSync(path.join(root, "dist/build-info.json"), "utf8"));
@@ -39,6 +40,12 @@ for (const [name, version] of Object.entries(versions)) {
   if (version !== expectedVersion) throw new Error(`${name} version ${version} is not ${expectedVersion}`);
 }
 console.log("PASS: the installed pair reports one build");
+const requireOpenClaw = createRequire(path.join(root, "package.json"));
+requireOpenClaw("@homebridge/ciao/native.js");
+const { Ajv } = requireOpenClaw("@modelcontextprotocol/client/validators/ajv");
+const validate = new Ajv().compile({ type: "string" });
+if (!validate("installed") || validate(1)) throw new Error("Installed MCP schema validation failed");
+console.log("PASS: installed Ciao and MCP schema validation load their runtime dependencies");
 NODE
 
 echo "=== Checking the nested installed npm distribution ==="
