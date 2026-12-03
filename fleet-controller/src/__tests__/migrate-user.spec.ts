@@ -3307,6 +3307,8 @@ describe("planned durable rebuild", () => {
       save: vi.fn(async () => { order.push("save"); }),
       excludeAndReserve: vi.fn(async () => {
         order.push("exclude-and-reserve");
+        await h.deps.saveScheduleTransfer("uid-alice", { migrationId: "mig-op-1", slug: "alice", sourceGatewayId: "gw-blue",
+          targetGatewayId: "gw-green", records: [], skipped: [], snapshotAt: 4_800 });
         return { restorePending: true, targetEpoch: 5, expectedSystemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT, workspaceCommits, schedule };
       }),
       verifyFreshStoreReceipt: vi.fn(async () => { order.push("fresh-stores"); }),
@@ -3345,7 +3347,7 @@ describe("planned durable rebuild", () => {
   it("saves before exclusion, restores fresh stores, then activates schedules after durable acknowledgement", async () => {
     const h = fixture();
     await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({ success: true });
-    expect(h.order).toEqual(["fresh-candidate", "export", "save", "exclude-and-reserve",
+    expect(h.order).toEqual(["resume-check-support", "fresh-candidate", "export", "save", "exclude-and-reserve",
       "restore-fenced", "fresh-stores", "stage", "restore-acknowledged", "fresh-stores", "resume-ensure-process", "activate", "resume-activate"]);
     expect(h.client.restoreTarget).toHaveBeenCalledWith(expect.objectContaining({
       snapshot: expect.objectContaining({ gatewayId: "gw-green", runtimeMutationFenced: true }),
@@ -3354,6 +3356,17 @@ describe("planned durable rebuild", () => {
     expect(h.client.transferState).not.toHaveBeenCalled();
     expect(h.deps.resolveGatewayUrl).toHaveBeenCalledWith("gw-green", { allowUnready: true });
     expect(h.deps.readOpenClawBuild).toHaveBeenCalledWith("gw-green", 2, false, { phase: "restoring", migrationId: "mig-op-1" });
+  });
+
+  it("leaves the source serving when the older target lacks signed activation support", async () => {
+    const h = fixture();
+    vi.mocked(h.client.resumeFreshTarget).mockRejectedValueOnce(new Error("signed readiness route: 404"));
+    await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({
+      success: false, error: expect.stringContaining("signed readiness route: 404"),
+    });
+    expect(h.rebuild.setSourceAdmission).not.toHaveBeenCalled();
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(h.rebuild.excludeAndReserve).not.toHaveBeenCalled();
   });
 
   it("does not publish the target if its post-ack scheduler readback fails", async () => {
@@ -3366,7 +3379,8 @@ describe("planned durable rebuild", () => {
     await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({
       success: false, error: expect.stringContaining("scheduler acknowledgement unavailable"),
     });
-    expect(h.client.resumeFreshTarget).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ phase: "ensure-process" }));
+    expect(h.client.resumeFreshTarget).toHaveBeenCalledTimes(2);
+    expect(h.client.resumeFreshTarget).toHaveBeenLastCalledWith(expect.objectContaining({ phase: "ensure-process" }));
     expect(h.client.resume).not.toHaveBeenCalled();
   });
 
@@ -3382,14 +3396,15 @@ describe("planned durable rebuild", () => {
       records: [], skipped: [], snapshotAt: 5_000, restoreAttemptedTo: "gw-green", restoredTo: "gw-green", restoredAt: 6_000 });
     await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({ success: true });
     expect(h.client.scheduler).not.toHaveBeenCalled();
-    expect(h.client.resumeFreshTarget).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ phase: "activate" }));
+    expect(h.client.resumeFreshTarget).toHaveBeenCalledTimes(2);
+    expect(h.client.resumeFreshTarget).toHaveBeenLastCalledWith(expect.objectContaining({ phase: "activate" }));
   });
 
   it("resumes the source and releases the held candidate when final save changes the approved data", async () => {
     const h = fixture();
     vi.mocked(h.rebuild.save).mockRejectedValue(new DurableRebuildApprovalChangedError("durable rebuild source data changed since preview"));
     await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({ success: false, rolledBack: true });
-    expect(h.order).toEqual(["fresh-candidate", "export", "release-failed-candidate", "resume"]);
+    expect(h.order).toEqual(["resume-check-support", "fresh-candidate", "export", "release-failed-candidate", "resume"]);
     expect(h.rebuild.setSourceAdmission).toHaveBeenLastCalledWith(expect.anything(), expect.anything(), "serving");
     expect(h.rebuild.excludeAndReserve).not.toHaveBeenCalled();
   });

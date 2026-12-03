@@ -80,7 +80,7 @@ export interface MigrationClient {
   schedules(opts: ScheduleTransferRequestBody & GatewayAddress): Promise<ScheduleTransferResult>;
   sourceActivationReadiness(opts: GatewayAddress & { migrationId: string; slug: string }): Promise<"ready" | "unavailable" | "unsupported">;
   resume(opts: { migrationId: string; gatewayId: string; transportId?: string; slug: string; role?: "target"; requireExactAcknowledgement?: boolean }): Promise<void>;
-  resumeFreshTarget(opts: GatewayAddress & { migrationId: string; slug: string; assignmentEpoch: number; phase: "ensure-process" | "activate" }): Promise<void>;
+  resumeFreshTarget(opts: GatewayAddress & { migrationId: string; slug: string; assignmentEpoch: number; phase: "check-support" | "ensure-process" | "activate" }): Promise<void>;
   listExportPaths(opts: GatewayAddress & { migrationId: string; slug: string; mode: MigrationTransferMode }): Promise<ExportPathsResponse["sources"]>;
   quiesce(opts: {
     stopMattermost?: boolean;

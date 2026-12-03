@@ -3005,7 +3005,11 @@ async function restorePlannedDestination(
   await rebuild.verifyFreshStoreReceipt(input);
   await assertPlannedTargetBuild(deps, input, "restoring");
   const scheduled = await deps.readScheduleTransfer(uid, migrationId);
-  if (scheduled?.restoredTo !== gatewayId || scheduled.restoredAt === undefined) {
+  if (!scheduled || scheduled.migrationId !== migrationId || scheduled.slug !== slug ||
+      scheduled.sourceGatewayId !== fromGatewayId || scheduled.targetGatewayId !== gatewayId) {
+    throw new Error("durable rebuild schedule custody changed");
+  }
+  if (scheduled.restoredTo !== gatewayId || scheduled.restoredAt === undefined) {
     await reportNativeReturnStep(deps, ctx, "ensure-fresh-target-process", () =>
       client.resumeFreshTarget({ ...scheduleRequest, assignmentEpoch: recovery.targetEpoch, phase: "ensure-process" }));
     await reportNativeReturnStep(deps, ctx, ACTIVATE_SCHEDULER_STEP, () => client.scheduler({ ...scheduleRequest, phase: "activate" }));
@@ -3040,6 +3044,11 @@ async function runPlannedRebuild(deps: MigrateUserDeps, op: Operation, ctx: Oper
     const input = readDurableRebuildRequest(op);
     const progress = await rebuild.readProgress(input);
     fencePending = progress.saved;
+    const target = await gatewayClient(deps, [input.toGatewayId], true);
+    await target.resumeFreshTarget({
+      gatewayId: input.toGatewayId, migrationId: deps.genMigrationId(input.operationId), slug: input.slug,
+      phase: "check-support", assignmentEpoch: input.expectedSourceEpoch,
+    });
     if (!progress.saved) await checkpointPlannedSource(deps, rebuild, input, ctx, {
       writers: progress.writers, trackFence: possible => { fencePending = possible; },
     });

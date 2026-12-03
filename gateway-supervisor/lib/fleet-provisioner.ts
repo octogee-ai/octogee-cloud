@@ -3013,6 +3013,8 @@ export async function startFleetController(
     prepareSurgeTarget: surgeGate.prepareSurgeTarget,
     reserveSurgeTarget: surgeGate.reserveSurgeTarget,
     surgeTargetOpenClawHeld: surgeGate.surgeTargetOpenClawHeld,
+    supportsFreshTargetResume: (slug: string) => freshRebuildBuilder(slug) ||
+      (configuredUserSlug(wrappedAdapter) === slug && hasDurableConfigProjection(openclawDir, slug)),
     freshTargetResume: createFreshBuilderResume({
       hasProjection: slug => configuredUserSlug(wrappedAdapter) === slug && hasDurableConfigProjection(openclawDir, slug),
       ownPodUid: () => requireOwnPodUid("publish fresh target readiness"),

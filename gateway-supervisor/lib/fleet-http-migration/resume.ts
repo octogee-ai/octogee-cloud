@@ -150,18 +150,26 @@ export function createFreshTargetResumeHandler(deps: MigrationHandlerDeps): Requ
   const log = deps.log ?? provisionerLog;
   let previous = Promise.resolve();
   return (req, res) => withLogContext({}, async () => {
-    const body = parseAndVerifyJsonBody<MigrationRequestBody & { assignmentEpoch: number; phase?: "ensure-process" | "activate" }>(
+    const body = parseAndVerifyJsonBody<MigrationRequestBody & { assignmentEpoch: number; phase?: "check-support" | "ensure-process" | "activate" }>(
       req, res, deps, log, (migrationId, gatewayId) => gatewayScopedJobId(`resume-fresh-target/${migrationId}`, gatewayId),
     );
     if (!body) return;
     const resume = deps.freshTargetResume;
     if (!resume || !Number.isSafeInteger(body.assignmentEpoch) || body.assignmentEpoch <= 0 ||
-        (body.phase !== "ensure-process" && body.phase !== "activate")) {
+        (body.phase !== "check-support" && body.phase !== "ensure-process" && body.phase !== "activate")) {
       res.status(400).json({ error: "invalid fresh Builder resume phase" });
       return;
     }
     const phase = body.phase;
     const request = { migrationId: body.migrationId, slug: body.slug, assignmentEpoch: body.assignmentEpoch };
+    if (phase === "check-support") {
+      if (deps.supportsFreshTargetResume?.(body.slug) !== true) {
+        res.status(409).json({ error: "Gateway does not hold this fresh Builder" });
+        return;
+      }
+      res.status(200).json({ ...request, phase, resumed: true });
+      return;
+    }
     const work = previous.then(async () => {
       if (!await resume({ ...request, phase: "requires-explicit" })) {
         throw new Error("Fresh Builder activation requires a restored target");

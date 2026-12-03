@@ -55,7 +55,7 @@ export interface MigrationClient {
         migrationId: string;
         slug: string;
         assignmentEpoch: number;
-        phase: "ensure-process" | "activate";
+        phase: "check-support" | "ensure-process" | "activate";
     }): Promise<void>;
     listExportPaths(opts: GatewayAddress & {
         migrationId: string;
