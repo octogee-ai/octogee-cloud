@@ -1,5 +1,6 @@
 import type { RetainedUserHome } from "@octogee/shared/types/glm";
 import type { FleetRegistryRecord, PlatformStateTransaction, PlatformUserRecord } from "./platform-state/index.js";
+export declare function durableRebuildPreparationExpired(createdAt: number, now: number): boolean;
 type TargetRelease = {
     release: number;
     openclawSourceSha: string;

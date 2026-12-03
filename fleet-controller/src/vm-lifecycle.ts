@@ -1,3 +1,4 @@
+import { expiredRebuildPreparationRetirementId } from "./lib/rebuild-source-retirement.js";
 import { createHash } from "node:crypto";
 import { durableRebuildAllowsSourceHome, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
 import { HELD_NATIVE_OFFLINE_SOURCE_FENCE_KIND } from "@octogee/core/fleet-state";
@@ -1639,6 +1640,46 @@ async function hasHeldOfflineSourceFence(store: PlatformStateStore, gatewayId: s
   return root?.runtimeRestartFence?.kind === HELD_NATIVE_OFFLINE_SOURCE_FENCE_KIND;
 }
 
+async function readExpiredCandidateRetirement(store: PlatformStateStore, gatewayId: string, data: VmRuntimeFields | undefined) {
+  const candidate = readDurableRebuildCandidateHome(data);
+  if (candidate?.phase !== "preparing") return null;
+  const root = await store.gateways.roots.get(gatewayId);
+  return root?.retirementClaim?.operationId === expiredRebuildPreparationRetirementId(gatewayId) ? candidate : null;
+}
+
+async function parkExpiredCandidate(deps: VmLifecycleDeps, gatewayId: string, candidate: RebuildVmRequest["candidate"]): Promise<GatewayVmState | null> {
+  const instanceName = rebuildVmName(deps.environment, candidate.uid, gatewayId);
+  const description = await deps.vm.find(instanceName);
+  if (!description) return null;
+  assertRebuildCandidateInventory(deps, candidate.uid, description, gatewayId, candidate.instanceId);
+  if (description.name !== instanceName || description.metadata["octogee-owner-uid"] !== candidate.uid) {
+    throw new Error("Expired rebuild VM identity changed before retirement");
+  }
+  const home = await deps.vm.retainHome(instanceName, description.zone, candidate.uid);
+  const recorded = stateFrom(description, deps.now(), null);
+  await deps.store.transaction({ label: "durable-rebuild.inventory-expired-vm" }, async tx => {
+    const [root, runtime, owner, empty] = await Promise.all([
+      tx.gateways.roots.get(gatewayId), tx.fleetRegistry.get(gatewayId),
+      tx.users.records.get(candidate.uid), tx.gateways.assignments.isEmpty(gatewayId),
+    ]);
+    if (!runtime || !owner || !empty || root?.ownerUid !== candidate.uid || root.desiredStatus !== "retired" ||
+        root.retirementClaim?.operationId !== expiredRebuildPreparationRetirementId(gatewayId) ||
+        !isDeepStrictEqual(readDurableRebuildCandidateHome(runtime), candidate) ||
+        (runtime.vm?.instanceId && runtime.vm.instanceId !== recorded.instanceId)) {
+      throw new Error("Expired rebuild preparation changed before its VM could be retired");
+    }
+    verifyRebuildHome(candidate, home, readDurableRebuildHomeDisk(owner.home.homeDisk), instanceName);
+    await tx.fleetRegistry.patch(gatewayId, { vm: recorded, vmHome: {
+      ...runtime.vmHome, durableRebuildCandidate: { ...candidate, home, instanceId: recorded.instanceId },
+    } }, { revision: runtime.revision });
+  });
+  if (STOPPED_STATUSES.has(description.status)) return stateFrom(description, deps.now(), "idle");
+  await deps.vm.stop(instanceName, description.zone);
+  const stopped = verifiedStoppedVm(description, await deps.vm.describe(instanceName, description.zone));
+  deps.log(`[vm-gateway-runtime] ${gatewayId}: stopped expired rebuild VM ${instanceName} with its home retained`);
+  return stateFrom(stopped, deps.now(), "idle");
+}
+
 export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
   const creations = vmCreations(deps);
   const pauses = vmPauses(deps, creations);
@@ -1735,6 +1776,8 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     pauses.assertNoneInFlight(gatewayId);
     await creations.inserted(gatewayId);
     const { data, vm } = await readVmRecord(deps.store, gatewayId);
+    const expiredCandidate = await readExpiredCandidateRetirement(deps.store, gatewayId, data);
+    if (expiredCandidate) return parkExpiredCandidate(deps, gatewayId, expiredCandidate);
     if (!vm) return null;
     const description = await stoppableVm(deps, gatewayId, vm);
     if (!description) return null;
