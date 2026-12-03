@@ -106,9 +106,9 @@ async function missingVmEvidence(deps: RetiredNativeVmDeps, scope: RetiredNative
 }
 
 export async function readRetiredNativeVmEvidence(deps: RetiredNativeVmDeps, scope: RetiredNativeVmScope): Promise<RetiredNativeVmEvidence> {
-  const entitlement = await readCustody(deps, scope);
-  if (!entitlement) return "unverified";
-  const { custody } = entitlement;
+  const snapshot = await readCustody(deps, scope);
+  if (!snapshot) return "unverified";
+  const { custody } = snapshot;
   const [listed, direct] = await Promise.all([
     deps.vm.list({ labels: { "octogee-gateway-id": scope.retirement.gatewayId.toLowerCase(), "octogee-environment": deps.environment } }),
     custody ? deps.vm.describe(custody.name, custody.zone) : null,
@@ -121,5 +121,5 @@ export async function readRetiredNativeVmEvidence(deps: RetiredNativeVmDeps, sco
   if (home.id && attached.homeDiskId !== home.id) return "unverified";
   const current = await deps.vm.describe(name, zone);
   return stoppedVmMatches(current, custody, scope, deps.environment) &&
-    isDeepStrictEqual(await readCustody(deps, scope), entitlement) ? "parked" : "unverified";
+    isDeepStrictEqual(await readCustody(deps, scope), snapshot) ? "parked" : "unverified";
 }

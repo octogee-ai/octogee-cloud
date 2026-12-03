@@ -311,6 +311,26 @@ describe("due user PostgreSQL erasure authority", () => {
     expect(h.records["customerDeletionJobs/delete-1"]!.postgresAgentStoreTargets).toBeUndefined();
   });
 
+  it("handles historical cluster receipts only after independently verifying the exact parked native owner", async () => {
+    const h = harness();
+    h.cleanup.currentGatewayId = "builder-old";
+    h.records["customerDeletionJobs/delete-1"]!.currentGatewayId = "builder-old";
+    await preserveUserGatewayRetirement(h.store, "uid-1", "delete-1", {
+      gatewayId: "builder-old", operationId: "retire-old", version: 1, completedAt: 15, runtime: "cluster",
+    });
+    h.deps.ownerHomeAbsent.mockResolvedValue(false);
+    h.deps.readRetiredNativeVmEvidence.mockResolvedValueOnce("parked").mockResolvedValueOnce("parked");
+    h.deps.eraseVm.mockImplementationOnce(async () => { h.deps.ownerHomeAbsent.mockResolvedValue(true); });
+
+    await expect(h.run()).rejects.toThrow("retained a gateway runtime");
+    expect(h.deps.eraseVm).toHaveBeenCalledExactlyOnceWith("uid-1");
+    expect(h.records["customerDeletionJobs/delete-1"]!.postgresAgentStoreTargets).toBeUndefined();
+
+    await h.run();
+    expect(h.deps.runtimeAbsent).toHaveBeenCalledWith("builder-old", "cluster");
+    expect(h.records["customerDeletionJobs/delete-1"]!.postgresAgentStoreTargets).toEqual([h.target]);
+  });
+
   it("erases exact retired Builder home custody before demanding runtime absence or removing stores", async () => {
     const h = harness(); h.cleanup.currentGatewayId = "builder-old";
     h.records["customerDeletionJobs/delete-1"]!.currentGatewayId = "builder-old";

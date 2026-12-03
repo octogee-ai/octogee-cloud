@@ -159,8 +159,20 @@ function retirementWasSuperseded(operations: readonly OperationRecord[], proof: 
 }
 
 function nativeRetirementAllowsCleanup(runtime: FleetRegistryRecord | null, proof: UserGatewayRetirementProof, uid: string): boolean {
-  return proof.runtime === "gce-vm" && (runtime === null ||
-    (isRetainedRebuildRetirement(runtime, uid) && typeof runtime.retiredAt === "number" && runtime.retiredAt <= proof.completedAt));
+  return runtime === null ||
+    (isRetainedRebuildRetirement(runtime, uid) && typeof runtime.retiredAt === "number" && runtime.retiredAt <= proof.completedAt);
+}
+
+function retiredWriterNeedsCleanup(input: {
+  recorded: boolean; absent: boolean; evidence?: RetiredNativeVmEvidence;
+  prepareNativeErasure: boolean;
+}): boolean {
+  const { recorded, absent, evidence, prepareNativeErasure } = input;
+  if (evidence !== "unverified") {
+    if (!recorded && absent && evidence !== "parked") return false;
+    if (prepareNativeErasure && (evidence === "parked" || (absent && evidence === "absent"))) return true;
+  }
+  throw new Error("User PostgreSQL erasure retained a gateway runtime or changed retirement");
 }
 
 async function verifyRetiredWriter(
@@ -180,12 +192,10 @@ async function verifyRetiredWriter(
   if (!retiredRootMatches(root, proof, uid) || !assignmentsEmpty || users.length > 0 ||
       retirementWasSuperseded(operations, proof)) throw blocked();
   const absent = await deps.runtimeAbsent(gatewayId, runtimeType);
+  if (runtimeType === "cluster" && !absent) throw blocked();
   const nativeCustody = nativeRetirementAllowsCleanup(runtime, proof, uid);
   const evidence = nativeCustody ? await deps.readRetiredNativeVmEvidence?.({ uid, deletionId, retirement: proof }) : undefined;
-  if (evidence === "unverified") throw blocked();
-  if (runtime === null && absent && evidence !== "parked") return false;
-  if (!prepareNativeErasure || !nativeCustody || (absent ? evidence !== "absent" : evidence !== "parked")) throw blocked();
-  return true;
+  return retiredWriterNeedsCleanup({ recorded: runtime !== null, absent, evidence, prepareNativeErasure });
 }
 
 function custodySourceGateway(records: readonly AgentStoreRecord[], slug: string): string {

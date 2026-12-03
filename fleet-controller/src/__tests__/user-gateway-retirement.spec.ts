@@ -170,6 +170,23 @@ describe("owned user gateway retirement", () => {
     expect(operations).toEqual({});
   });
 
+  it("captures an ordinary native retirement from its exact parked owner when the runtime record was removed", async () => {
+    const operationId = "delete-retire-delete-1-builder-alice";
+    const roots = { "builder-alice": retiredRoot(operationId) };
+    const operations = { [operationId]: { ...retirementOperation("succeeded"), completedAt: 90 } };
+    const owner = { provisioning: { computer: {
+      gatewayId: "builder-alice", instanceId: "1234", instanceName: "parked-alice", zone: "us-central1-b",
+      parkedAt: 75, checkpoint: { outcome: "stale", requestedAt: null, completedAt: null },
+    } } };
+    const { store } = harness(roots, operations, { "uid-1": owner });
+    const preserveRetirementProof = vi.fn(async () => {});
+    await expect(ensureOwnedGatewaysRetired({ store, uid: "uid-1", gitKeys: NO_GIT_KEY_SERVICE,
+      deletionId: "delete-1", now: 100, preserveRetirementProof })).resolves.toBe("retired");
+    expect(preserveRetirementProof).toHaveBeenCalledWith({
+      gatewayId: "builder-alice", operationId, version: 1, completedAt: 90, runtime: "gce-vm",
+    });
+  });
+
   it("follows the recorded placement retirement operation after it succeeds", async () => {
     const operationId = "placement-retire-owner-builder-alice";
     const { store, deleted } = harness({ "builder-alice": retiredRoot(operationId) }, {
