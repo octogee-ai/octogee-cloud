@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
+import { durableRebuildAllowsSourceHome, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
 import { HELD_NATIVE_OFFLINE_SOURCE_FENCE_KIND } from "@octogee/core/fleet-state";
 import { isDeepStrictEqual } from "node:util";
 import { rearmRestoredHomeForDemand, restoreArchivedHome } from "./lib/archived-home-restore.js";
@@ -1493,7 +1493,7 @@ async function verifyPreparingRebuildPlacement(deps: VmLifecycleDeps, request: R
   const target = restore ? await deps.store.gateways.assignments.get(gatewayId, ownerUid) : null;
   const isFencedTarget = reservedRebuildVmMatches({ owner, request, source, target });
   if (root.desiredRelease !== candidate.targetRelease.release || (!isSource && !isFencedTarget) ||
-      owner.home.homeArchive || owner.home.homeStorage || owner.home.homeMigration || owner.home.homeErasure) {
+      !durableRebuildAllowsSourceHome(owner, candidate.sourceGatewayId)) {
     throw new Error("durable rebuild candidate source assignment or home custody changed");
   }
 }
@@ -1541,12 +1541,16 @@ function verifyRebuildHome(candidate: RebuildVmRequest["candidate"], home: Retai
 async function recordRebuildVmHome(deps: VmLifecycleDeps, { gatewayId, ownerUid, spec, candidate }: RebuildVmRequest,
   state: GatewayVmState, home: RetainedUserHome): Promise<void> {
   await deps.store.transaction({ label: "durable-rebuild.record-vm-home" }, async tx => {
-    const [runtime, currentRoot] = await Promise.all([tx.fleetRegistry.get(gatewayId), tx.gateways.roots.get(gatewayId)]);
+    const [runtime, currentRoot, owner] = await Promise.all([
+      tx.fleetRegistry.get(gatewayId), tx.gateways.roots.get(gatewayId), tx.users.records.get(ownerUid),
+    ]);
     const current = readDurableRebuildCandidateHome(runtime);
-    if (!runtime || currentRoot?.desiredStatus !== "running" || currentRoot.ownerUid !== ownerUid ||
+    if (!runtime || !owner || currentRoot?.desiredStatus !== "running" || currentRoot.ownerUid !== ownerUid ||
+        (candidate.phase === "preparing" && !durableRebuildAllowsSourceHome(owner, candidate.sourceGatewayId)) ||
         !isDeepStrictEqual(current, candidate) || (runtime.vm?.instanceId && runtime.vm.instanceId !== state.instanceId)) {
       throw new Error("durable rebuild candidate custody changed while allocating its VM");
     }
+    verifyRebuildHome(candidate, home, readDurableRebuildHomeDisk(owner.home.homeDisk), state.instanceName);
     await tx.fleetRegistry.patch(gatewayId, { runtime: "gce-vm", vmSpec: spec, vm: state,
       vmHome: { ...runtime.vmHome, durableRebuildCandidate: { ...candidate, home, instanceId: state.instanceId } },
     }, { revision: runtime.revision });

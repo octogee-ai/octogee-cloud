@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Request, Router } from "express";
 import { resolveImmutableGatewayRelease, type CentralReleaseAuthority } from "@octogee/core/artifact-registry";
 import { createAdminFleetMutationRunner, respondToAdminFleetMutationError } from "@octogee/core/admin-fleet-router";
-import { builderHasActiveEnvironmentRollout, durableRebuildCandidateRuntime, readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
+import { builderHasActiveEnvironmentRollout, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import { initialGatewayReleaseDocuments, writeInitialGatewayReleaseInTransaction } from "@octogee/core/gateway-live-release";
 import { hasComputerShape, operatorIsolatedGatewayConfig } from "@octogee/core/operator-isolated-gateway";
 import { admitAdminDryRunMarker } from "@octogee/core/admin-dry-run";
@@ -125,7 +125,7 @@ function currentSharedPod(runtime: FleetRegistryRecord | null, now: number) {
 
 function hasRecoverableSharedLease(user: PlatformUserRecord) {
   const { home, activationLease } = user;
-  return ![home.homeDisk, home.computer, home.homeArchive, home.homeStorage, home.homeMigration].some(Boolean) &&
+  return ![home.homeDisk, home.computer, home.homeArchive, home.homeStorage, home.homeMigration, home.homeErasure].some(Boolean) &&
     activationLease && ["parked", "requested", "provisioning"].includes(activationLease.status);
 }
 
@@ -162,14 +162,24 @@ async function readServingOwner(tx: PlatformStateTransaction, uid: string, failu
   return { user, slug: user.slug, assignment };
 }
 
+function nativeSourceInstance(source: GatewayRoot, runtime: FleetRegistryRecord | null, uid: string): string | undefined {
+  return source.gatewayClass === "isolated" && source.ownerUid === uid && runtime?.runtime === "gce-vm" &&
+    runtime.vm?.status === "RUNNING" ? runtime.vm.instanceId ?? undefined : undefined;
+}
+
 async function readSourceIdentity(tx: PlatformStateTransaction, user: PlatformUserRecord, assignment: GatewayAssignment,
   gateway: { source: GatewayRoot | null; runtime: FleetRegistryRecord | null }, now: number) {
   const { source, runtime } = gateway;
   if (source?.desiredStatus !== "running" || source.retirementClaim || source.runtimeRestartFence) {
     throw new RebuildRequestError(409, "Source gateway changed before destination preparation");
   }
-  if (source.gatewayClass === "isolated" && source.ownerUid === user.uid && runtime?.runtime === "gce-vm" &&
-      runtime.vm?.status === "RUNNING" && runtime.vm.instanceId) return { sourceInstanceId: runtime.vm.instanceId };
+  const sourceInstanceId = nativeSourceInstance(source, runtime, user.uid);
+  if (sourceInstanceId) {
+    if (!durableRebuildAllowsSourceHome(user, assignment.gatewayId)) {
+      throw new RebuildRequestError(409, "The native source has unsettled or changed home preparation custody");
+    }
+    return { sourceInstanceId };
+  }
   const sourcePodUid = currentSharedPod(runtime, now);
   if (source.gatewayClass !== "shared" || !sourcePodUid || !hasRecoverableSharedLease(user)) {
     throw new RebuildRequestError(409, "The Shared source has no eligible activation or has retained native home custody");

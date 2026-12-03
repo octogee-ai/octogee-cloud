@@ -1,5 +1,5 @@
 import type { RetainedUserHome } from "@octogee/shared/types/glm";
-import type { FleetRegistryRecord, PlatformStateTransaction } from "./platform-state/index.js";
+import type { FleetRegistryRecord, PlatformStateTransaction, PlatformUserRecord } from "./platform-state/index.js";
 type TargetRelease = {
     release: number;
     openclawSourceSha: string;
@@ -33,6 +33,7 @@ type PromotionPlacement = {
     operationId: string;
     assignmentEpoch: number;
 };
+export declare function durableRebuildAllowsSourceHome(user: PlatformUserRecord, sourceGatewayId: string): boolean;
 export declare function promoteDurableRebuildHomeInTransaction(tx: PlatformStateTransaction, input: PromotionPlacement, scope: DurableRebuildHomePromotion): Promise<void>;
 export declare function readDurableRebuildRetiredHome(runtime: Pick<FleetRegistryRecord, "vmHome"> | null | undefined): RetainedUserHome | null;
 export {};
