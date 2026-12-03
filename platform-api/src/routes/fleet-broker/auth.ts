@@ -232,7 +232,7 @@ export async function configuredUserNpmSubject(
 ): Promise<{ uid: string } | null> {
   if (!bound.podUid) return null;
   const [gateway, assignments] = await Promise.all([
-    store.gateways.roots.get(bound.gatewayId),
+    readUnheldGatewayForCredentials(store, bound.gatewayId),
     store.gateways.assignments.list(bound.gatewayId),
   ]);
   const ownerUid = configuredUserNpmOwnerUid({ gatewayData: gateway ?? undefined, bound, slug });
