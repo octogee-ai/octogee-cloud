@@ -2129,6 +2129,11 @@ export async function permitFreshBuilderRestore({ gate, request, assertHeldConfi
   waitForNative: () => Promise<void>;
 }): Promise<void> {
   const state = await gate.status();
+  if (state.podUid === request.targetPodUid && state.role === "normal" &&
+      state.mode === "permitted" && releasedIsolatedTargetMatches(state, request)) {
+    await waitForNative();
+    return;
+  }
   if (state.podUid !== request.targetPodUid || !reservedIsolatedTargetMatches(state, request)) {
     throw new Error("Fresh Builder restore does not own the target reservation");
   }
@@ -2138,6 +2143,17 @@ export async function permitFreshBuilderRestore({ gate, request, assertHeldConfi
     await gate.permit(request);
   }
   await waitForNative();
+}
+
+export function markRestoredBuilderProjection({ openclawDir, gatewayId, uid, slug, revision }: {
+  openclawDir: string; gatewayId: string; uid: string; slug: string; revision: string;
+}): void {
+  const claim = readUserClaim(openclawDir, gatewayId);
+  if (claim?.ownerUid !== uid || claim.builderSlug !== slug) {
+    throw new Error("Restored Builder claim is missing or no longer current");
+  }
+  readDurableConfigProjectionOmissions(openclawDir, slug, revision);
+  markUserClaimOverlayApplied(openclawDir, gatewayId, Date.now());
 }
 
 function settledUserCancellation(state: SurgeOpenClawProcessGateState): boolean {
@@ -2873,12 +2889,8 @@ export async function startFleetController(
       });
     },
     completeFreshBuilderProjection: (uid: string, slug: string, revision: string) => {
-      const claim = readUserClaim(openclawDir, opts.gatewayId);
-      if (!freshRebuildBuilder(slug) || claim?.ownerUid !== uid || claim.builderSlug !== slug) {
-        throw new Error("Restored Builder claim is missing or no longer current");
-      }
-      readDurableConfigProjectionOmissions(openclawDir, slug, revision);
-      markUserClaimOverlayApplied(openclawDir, opts.gatewayId, Date.now());
+      if (!freshRebuildBuilder(slug)) throw new Error("Restored Builder claim is missing or no longer current");
+      markRestoredBuilderProjection({ openclawDir, gatewayId: opts.gatewayId, uid, slug, revision });
     },
     surgeSourceOpenClawHeld: (request: { migrationId: string; slug: string }) => userSourceOpenClawHeld(userProcessGate, request),
     surgeTargetLive: surgeGate.surgeTargetLive,
