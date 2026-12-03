@@ -99,6 +99,7 @@ describe("the fleet Admin route table", () => {
         "POST /operations/:id/reconcile-held-native-source <anonymous>",
         "POST /operations/:id/hold-native-return-for-shared-drain <anonymous>",
         "GET /operations/parked <anonymous>",
+        "POST /operations/:id/retry-shared-rebuild <anonymous>",
         "POST /operations/:id/resume-parked <anonymous>",
         "POST /gateways/:id/recover-restore <anonymous>",
         "POST /gateways/:id/restart <anonymous>",

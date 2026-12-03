@@ -3,8 +3,9 @@ import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { describe, expect, it } from "vitest";
 import {
   reserveDurableRebuild, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
-  readDurableRebuildRequest, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
+  readDurableRebuildRequest, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, retryRolledBackSharedRebuild, isCompensatedSharedRebuildRetryParent, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
 } from "./durable-user-rebuild.js";
+import { runNormalFleetMutation } from "./normal-fleet-mutation.js";
 import { continuousPlacementMigrationOperationId } from "./placement-migrations.js";
 import { acknowledgeUserRestore, readUserRestoreAuthoritySnapshot } from "./fleet-state.js";
 
@@ -387,12 +388,145 @@ describe("automatic Shared durable source checkpoint", () => {
     return armAutomaticSharedRebuild(h.store, { operationId: placementId, claimStartedAt: previous.startedAt! }, h.selection, now);
   }
 
+  async function compensatedSharedFixture() {
+    const h = await sharedCheckpoint(false);
+    const originalId = continuousPlacementMigrationOperationId({ uid, builderSlug: slug, fromGatewayId, toGatewayId,
+      sourceAssignmentEpoch: sourceEpoch });
+    const originalInput = (await h.store.journal.operations.get(operationId))!.input;
+    const rollbackSteps = [
+      { name: "resume-source-scheduler", status: "done" as const, completedAt: now - 30 },
+      { name: "resume-source-ingress", status: "done" as const, completedAt: now - 20 },
+    ];
+    await h.store.config.orchestrator.patch({ placementAutomationOwner: "client", placementAutomationYieldedAt: now - 1000 });
+    await h.store.gateways.assignments.patch(fromGatewayId, uid, { state: "serving", updatedByOperationId: originalId,
+      updatedAt: now - 10 });
+    await h.store.journal.operations.create({
+      id: originalId, gatewayId: toGatewayId, inputUid: uid, kind: "migrate-user", origin: "automatic",
+      createdBy: "glm-controller-placement-policy", status: "failed", createdAt: now - 200, startedAt: now - 100,
+      completedAt: now - 5, attempts: 1, rolledBack: true, steps: rollbackSteps,
+      attemptHistory: [{ attempt: 1, startedAt: now - 100, completedAt: now - 5,
+        error: "automatic Shared rebuild restored its original source", classification: "terminal", steps: rollbackSteps }],
+      error: "automatic Shared rebuild restored its original source",
+      sourceRuntimeRecovery: { sharedSourceRollback: "complete" }, input: { ...originalInput, durableRebuild: true },
+    });
+    await h.store.journal.operations.delete(operationId);
+    await h.store.fleetRegistry.patch(fromGatewayId, { heartbeat: { ...((await h.store.fleetRegistry.get(fromGatewayId))!.heartbeat), mountedCustomers: [slug] } });
+    return { h, originalId, rollbackSteps };
+  }
+
+  it("explicitly creates one new attempt after full Shared source rollback and preserves the original journal", async () => {
+    const { h, originalId } = await compensatedSharedFixture();
+    const prior = await h.store.journal.operations.get(originalId);
+    const preview = () => h.store.transaction({ label: "preview-retry", readOnly: true }, tx =>
+      retryRolledBackSharedRebuild(tx, { operationId: originalId, now }));
+    const plan = await preview();
+    expect(await h.store.journal.operations.get(plan.retryOperationId)).toBeNull();
+    const result = await runNormalFleetMutation(h.store, { actor: "operator", forced: false,
+      what: "retry Shared rebuild", why: "repair accepted", target: plan, preActionStatus: {},
+      mutation: { kind: "retry-rolled-back-shared-rebuild", ...plan },
+      action: claim => h.store.transaction({ label: "retry" }, tx =>
+        retryRolledBackSharedRebuild(tx, { operationId: originalId, auditId: claim.auditId, now })),
+    });
+    expect(result.retryOperationId).not.toBe(originalId);
+    await expect(preview()).resolves.toEqual(result);
+    expect(await h.store.journal.operations.get(originalId)).toEqual(prior);
+    expect(await h.store.journal.operations.get(result.retryOperationId)).toMatchObject({
+      status: "pending", origin: "automatic", steps: [], input: { sharedRebuildRetryOf: originalId, sharedRebuildRetryAuditId: expect.any(String) },
+    });
+    const child = (await h.store.journal.operations.get(result.retryOperationId))!;
+    await h.store.transaction({ label: "provisioning-lineage", readOnly: true }, async tx => {
+      await expect(isCompensatedSharedRebuildRetryParent(tx, child, prior!)).resolves.toBe(true);
+      await expect(isCompensatedSharedRebuildRetryParent(tx, { ...child,
+        input: { ...child.input, sharedRebuildRetryAuditId: "wrong-audit" } }, prior!)).resolves.toBe(false);
+    });
+    expect(child.sourceRuntimeRecovery).toBeUndefined();
+    expect(child.restoreAttempt).toBeUndefined();
+    expect(child.input.durableRebuild).toBeUndefined();
+    await h.store.journal.operations.patch(result.retryOperationId, { status: "running", startedAt: now + 1 });
+    const claim = { operationId: result.retryOperationId, claimStartedAt: now + 1 };
+    await expect(armAutomaticSharedRebuild(h.store, claim, { ...h.selection,
+      target: { ...h.selection.target, podUid: "replacement-pod" } }, now + 1)).rejects.toThrow("original writer pair");
+    await armAutomaticSharedRebuild(h.store, claim, h.selection, now + 1);
+    expect(await h.store.journal.operations.get(result.retryOperationId)).toMatchObject({
+      input: { durableRebuild: true, sharedRebuildRetryOf: originalId },
+    });
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({
+      state: "quiescing", epoch: sourceEpoch, updatedByOperationId: result.retryOperationId,
+    });
+    await expect(preview()).resolves.toEqual(result);
+
+    await h.store.users.records.patch(uid, { workspaceCheckpoint: {
+      gatewayId: fromGatewayId, assignmentEpoch: sourceEpoch, observedAt: now + 2, commits: workspace,
+    } });
+    const checkpoint = { flushStartedAt: now + 2, systemConfigCommit: configRevision, scheduleSnapshot: schedule };
+    await expect(saveAutomaticSharedRebuild(h.store, claim, checkpoint, now + 2)).rejects.toThrow("scheduler");
+    const freshCheckpoint = { ...checkpoint, scheduleSnapshot: { ...schedule, operationId: `mig-${claim.operationId}` } };
+    const saved = await saveAutomaticSharedRebuild(h.store, claim, freshCheckpoint, now + 2);
+    await expect(saveAutomaticSharedRebuild(h.store, claim, freshCheckpoint, now + 3)).resolves.toEqual(saved);
+    expect(await h.store.users.scheduleTransfers.get(uid, schedule.operationId)).toBeNull();
+    await expect(setAutomaticSharedSourceRollback(h.store, { operationId: originalId, claimStartedAt: now - 100 },
+      "complete", now + 1)).rejects.toThrow("claim changed");
+  });
+
+  it.each(["partial compensation", "source epoch", "foreign fence", "target mounted", "active work", "source exclusion"] as const)(
+    "refuses retry after %s and leaves the original serving", async issue => {
+      const { h, originalId } = await compensatedSharedFixture();
+      const original = (await h.store.journal.operations.get(originalId))!;
+      if (issue === "partial compensation") {
+        await h.store.journal.operations.patch(originalId, { attemptHistory: original.attemptHistory?.map(attempt => ({
+          ...attempt, steps: attempt.steps.filter(step => step.name !== "resume-source-ingress"),
+        })) });
+      }
+      if (issue === "source epoch") await h.store.gateways.assignments.patch(fromGatewayId, uid, { epoch: sourceEpoch + 1 });
+      if (issue === "foreign fence") await h.store.users.records.setFence(uid, "migration", { operationId: "other", state: "moving", startedAt: now - 1 });
+      if (issue === "target mounted") {
+        const target = (await h.store.fleetRegistry.get(toGatewayId))!;
+        await h.store.fleetRegistry.patch(toGatewayId, { heartbeat: { ...target.heartbeat, mountedCustomers: [slug] } });
+      }
+      if (issue === "active work") await h.store.journal.operations.create({ ...original, id: "active-other", status: "pending" });
+      if (issue === "source exclusion") await h.store.journal.operations.patch(originalId, {
+        sourceRuntimeRecovery: { ...original.sourceRuntimeRecovery, sharedSourceExclusionStarted: { podUid: "old" } },
+      });
+      await expect(h.store.transaction({ label: "preview-refusal", readOnly: true }, tx =>
+        retryRolledBackSharedRebuild(tx, { operationId: originalId, now }))).rejects.toThrow(/rollback/);
+      expect((await h.store.gateways.assignments.get(fromGatewayId, uid))?.state).toBe("serving");
+    },
+  );
+
   it("arms a later Shared move with a proven dormant native return from a different Shared gateway", async () => {
     const h = await sharedCheckpoint(false);
     const retired = await retainNativeReturn(h);
     await armFromServing(h);
     expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing", epoch: sourceEpoch });
     expect((await h.store.users.records.get(uid))?.fences.pendingNativeSchedulerRetirement).toEqual(retired);
+  });
+
+  it("keeps the platform routing fallback out of the tenant's saved and excluded roster", async () => {
+    const h = await sharedCheckpoint();
+    await h.store.users.agentStores.put(uid, {
+      kind: "agent", agentId: "octogee-unmatched-route", storeId: "routing-store", schema: "routing",
+      gatewayId: fromGatewayId, generation: null, assignmentEpoch: sourceEpoch, recordedAt: now - 100,
+    });
+    await h.save();
+    await h.authorizeTarget();
+    await h.beginExclusion();
+    await h.confirmExclusion();
+    await expect(h.reserve()).resolves.toMatchObject({ targetEpoch: sourceEpoch + 1, restorePending: true });
+  });
+
+  it.each(["octogee-unmatched-route-extra", "octogee-other-coach"])("rejects foreign or unknown anchored agent %s", async agentId => {
+    const h = await sharedCheckpoint();
+    await h.store.users.agentStores.put(uid, {
+      kind: "agent", agentId, storeId: "other-store", schema: "other",
+      gatewayId: fromGatewayId, generation: null, assignmentEpoch: sourceEpoch, recordedAt: now - 100,
+    });
+    await expect(h.save()).rejects.toThrow("agent roster is incomplete or foreign");
+  });
+
+  it("rejects a platform routing fallback declared as a tenant agent", async () => {
+    const h = await sharedCheckpoint();
+    await h.store.users.records.patch(uid, { openclaw: { agentId: "octogee-unmatched-route" } });
+    await expect(h.save()).rejects.toThrow("agent roster is incomplete or foreign");
   });
 
   it("preserves the dormant receipt through save, preflight, exclusion, reservation and replay", async () => {

@@ -6,7 +6,7 @@ import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-contro
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { parseAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { requireClientPlacementOwner } from "./placement-automation-owner.js";
-import { CONTINUOUS_PLACEMENT_SOURCE, continuousPlacementMigrationOperationId, readNativeSchedulerRetirementCustody } from "./placement-migrations.js";
+import { CONTINUOUS_PLACEMENT_SOURCE, PLACEMENT_MIGRATION_ACTOR, continuousPlacementMigrationOperationId, readNativeSchedulerRetirementCustody } from "./placement-migrations.js";
 import { markAssignmentStateInTransaction } from "./fleet-state.js";
 import { durableRebuildAllowsSourceHome, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk } from "./durable-rebuild-home.js";
 export { durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableRebuildPreparationExpired, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
@@ -23,12 +23,13 @@ export class DurableRebuildApprovalChangedError extends Error {
 export class SharedRetirementJournalMissingError extends Error {
     name = "SharedRetirementJournalMissingError";
 }
+export const SHARED_REBUILD_ROUTING_FALLBACK_AGENT_ID = "octogee-unmatched-route";
 export async function readSharedRebuildAgentIds(state, uid, slug) {
     const [user, stores] = await Promise.all([state.users.records.get(uid), state.users.agentStores.list(uid)]);
     if (user?.slug !== slug)
         throw new Error("durable rebuild Shared agent owner changed");
     const ids = [...new Set([workspaceDefaultAgentId(slug), ...(user.openclaw.agentId ? [user.openclaw.agentId] : []),
-            ...user.agents.agentIds, ...stores.flatMap(store => store.kind === "agent" ? [store.agentId] : [])])].sort();
+            ...user.agents.agentIds, ...stores.flatMap(store => store.kind === "agent" && store.agentId !== SHARED_REBUILD_ROUTING_FALLBACK_AGENT_ID ? [store.agentId] : [])])].sort();
     if (ids.length > 512 || ids.some(id => {
         const agent = parseAgentId(id);
         return agent.kind === "unknown" || agent.username !== slug;
@@ -498,6 +499,10 @@ async function readAutomaticSharedClaim(tx, { operationId, claimStartedAt }) {
         input.durableRebuild === true, input.source === CONTINUOUS_PLACEMENT_SOURCE,
     ].every(Boolean))
         throw new Error("automatic Shared rebuild claim changed");
+    return readAutomaticSharedSelection(op);
+}
+function readAutomaticSharedSelection(op) {
+    const { input } = op;
     const { uid, slug, fromGatewayId, toGatewayId } = automaticSharedIdentity(input);
     const { expectedSourceEpoch } = input;
     const sourceRelease = input.sourceRelease;
@@ -785,6 +790,153 @@ export async function recordAutomaticSharedSourceExclusion(store, claim, exclusi
         }, { revision: op.revision, status: ["running"], startedAt: claim.claimStartedAt });
     });
 }
+export const SHARED_ROLLBACK_RETRY_MUTATION = "retry-rolled-back-shared-rebuild";
+const SHARED_SOURCE_RESTORED = "automatic Shared rebuild restored its original source";
+export class SharedRebuildRetryRefused extends Error {
+    name = "SharedRebuildRetryRefused";
+}
+function sharedRebuildRetryId(operationId) {
+    return "placement-" + createHash("sha256").update("shared-rebuild-retry\0").update(operationId).digest("hex").slice(0, 32);
+}
+function completedSharedCompensation(op) {
+    const recovery = op.sourceRuntimeRecovery;
+    const last = op.attemptHistory?.at(-1);
+    const steps = last?.steps ?? [];
+    const scheduler = steps.filter(step => step.name === "resume-source-scheduler");
+    const ingress = steps.filter(step => step.name === "resume-source-ingress");
+    const schedulerAt = scheduler[0]?.completedAt, ingressAt = ingress[0]?.completedAt;
+    return Boolean(last && typeof schedulerAt === "number" && typeof ingressAt === "number" && [
+        op.kind === MIGRATE_USER, op.origin === "automatic", op.createdBy === PLACEMENT_MIGRATION_ACTOR,
+        op.input.source === CONTINUOUS_PLACEMENT_SOURCE, op.input.durableRebuild === true, op.input.durableRecovery !== true,
+        op.status === "failed", op.rolledBack === true, op.error === SHARED_SOURCE_RESTORED,
+        op.startedAt === last.startedAt, op.completedAt === last.completedAt, op.attempts === last.attempt,
+        last.classification === "terminal", last.error === SHARED_SOURCE_RESTORED,
+        scheduler.length === 1, ingress.length === 1, scheduler[0]?.status === "done", ingress[0]?.status === "done",
+        Number.isSafeInteger(schedulerAt), Number.isSafeInteger(ingressAt),
+        last.startedAt <= schedulerAt, schedulerAt <= ingressAt, ingressAt <= last.completedAt,
+        !steps.some(step => step.name === "exclude-source" || step.name === "restore-target"),
+        recovery?.sharedSourceRollback === "complete", recovery?.sharedSourceExclusionStarted === undefined,
+        recovery?.sharedSourceExclusionConfirmed === undefined, op.restoreAttempt === undefined,
+        op.restoreRuntimeRecovery === undefined, op.cutoverCommittedAt === undefined, op.schedulerHandoff === undefined,
+        op.schedulerHandoffReleased === undefined, op.schedulerHandoffLost === undefined, op.userMigrationV2 === undefined,
+        op.sourceTransferExecution === undefined, op.cancellationRequestedAt === undefined, op.supersededBy === undefined,
+        !op.progress?.length,
+    ].every(Boolean));
+}
+function readCompensatedSharedRebuild(op) {
+    if (!op || !completedSharedCompensation(op))
+        throw new SharedRebuildRetryRefused("operation has no verified completed Shared source rollback");
+    let scope;
+    try {
+        scope = readAutomaticSharedSelection(op);
+    }
+    catch {
+        throw new SharedRebuildRetryRefused("operation has no exact Shared writer selection");
+    }
+    const { uid, slug, fromGatewayId, toGatewayId, expectedSourceEpoch, sourcePod, targetPod } = scope;
+    const predecessor = op.input.sharedRebuildRetryOf;
+    const identity = typeof predecessor === "string" ? sharedRebuildRetryId(predecessor) :
+        continuousPlacementMigrationOperationId({ uid, builderSlug: slug, fromGatewayId, toGatewayId, sourceAssignmentEpoch: expectedSourceEpoch });
+    if (op.id !== identity || op.inputUid !== uid || op.gatewayId !== toGatewayId || sourcePod.uid === targetPod.uid) {
+        throw new SharedRebuildRetryRefused("operation has no exact Shared placement identity");
+    }
+    return scope;
+}
+function matchesSharedRetryChild(child, previous) {
+    const { uid, slug, fromGatewayId, toGatewayId, op } = previous;
+    return [child.kind === MIGRATE_USER, child.origin === "automatic", child.createdBy === PLACEMENT_MIGRATION_ACTOR,
+        child.id === sharedRebuildRetryId(op.id), child.inputUid === uid, child.gatewayId === toGatewayId,
+        child.input.uid === uid, child.input.userSlug === slug, child.input.fromGatewayId === fromGatewayId,
+        child.input.toGatewayId === toGatewayId, child.input.source === CONTINUOUS_PLACEMENT_SOURCE,
+        child.input.sharedRebuildRetryOf === op.id, typeof child.input.sharedRebuildRetryAuditId === "string",
+    ].every(Boolean);
+}
+async function requireCompensatedSharedAuthority(tx, previous, now, child) {
+    await requireClientPlacementOwner(tx);
+    const { op, uid, slug, fromGatewayId, toGatewayId, expectedSourceEpoch, sourceRelease, targetRelease, sourcePod, targetPod } = previous;
+    const [user, assignments, sourceMatches, targetMatches, sourceRoot, sourceRuntime, targetRuntime, transfer, active] = await Promise.all([
+        tx.users.records.get(uid), tx.gateways.assignments.listForUid(uid),
+        automaticSharedWriterMatches(tx, fromGatewayId, { ...sourcePod, release: sourceRelease }, "source", now),
+        automaticSharedWriterMatches(tx, toGatewayId, { ...targetPod, release: targetRelease }, "target", now),
+        tx.gateways.roots.get(fromGatewayId), tx.fleetRegistry.get(fromGatewayId), tx.fleetRegistry.get(toGatewayId),
+        tx.users.scheduleTransfers.get(uid, `mig-${op.id}`), tx.journal.operations.listForUid(uid, { statuses: ["pending", "running"] }),
+    ]);
+    const [assignment] = assignments;
+    const sourceHeartbeat = sourceRuntime?.heartbeat, targetHeartbeat = targetRuntime?.heartbeat;
+    if (!user || !assignment || !sourceHeartbeat || !targetHeartbeat || ![
+        sourceMatches, targetMatches, sourceRoot?.desiredRelease === sourceRelease.release, transfer === null,
+        active.every(candidate => candidate.id === child?.id),
+        assignments.length === 1, assignment.gatewayId === fromGatewayId, assignment.slug === slug, assignment.state === "serving",
+        assignment.epoch === expectedSourceEpoch, assignment.updatedByOperationId === op.id, assignment.sharedSurgeForwardRecovery === undefined,
+        sourceHeartbeat.mountedCustomers.includes(slug), !targetHeartbeat.mountedCustomers.includes(slug),
+        !targetHeartbeat.migratingIn?.includes(slug), automaticSharedUserMatches(user, slug, fromGatewayId),
+        hasOnlyAutomaticSharedSourceFences(user), await readNativeSchedulerRetirementCustody(tx, user) === "confirmed",
+    ].every(Boolean))
+        throw new SharedRebuildRetryRefused("Shared rebuild rollback no longer has its original sole source and empty target");
+}
+export async function retryRolledBackSharedRebuild(tx, { operationId, auditId, now, }) {
+    const previous = readCompensatedSharedRebuild(await tx.journal.operations.get(operationId));
+    const retryOperationId = sharedRebuildRetryId(operationId);
+    const result = { operationId, retryOperationId };
+    const existing = await tx.journal.operations.get(retryOperationId);
+    if (existing) {
+        if (!await isCompensatedSharedRebuildRetryParent(tx, existing, previous.op)) {
+            throw new SharedRebuildRetryRefused("Shared rebuild retry identity is already in use");
+        }
+        return result;
+    }
+    await requireCompensatedSharedAuthority(tx, previous, now);
+    if (!auditId)
+        return result;
+    await requireSharedRetryAudit(tx, auditId, result);
+    const { uid, slug, fromGatewayId, toGatewayId } = previous;
+    await tx.journal.operations.create({
+        id: retryOperationId, gatewayId: toGatewayId, inputUid: uid, kind: MIGRATE_USER, origin: "automatic",
+        createdBy: PLACEMENT_MIGRATION_ACTOR, status: "pending", createdAt: now, startedAt: null, completedAt: null, steps: [],
+        input: { uid, userSlug: slug, fromGatewayId, toGatewayId, source: CONTINUOUS_PLACEMENT_SOURCE,
+            sharedRebuildRetryOf: operationId, sharedRebuildRetryAuditId: auditId },
+    });
+    return result;
+}
+async function requireSharedRetryAudit(tx, auditId, { operationId, retryOperationId }) {
+    const audit = await tx.journal.audits.get(auditId);
+    if (audit?.mutation.kind !== SHARED_ROLLBACK_RETRY_MUTATION || audit.target.operationId !== operationId ||
+        audit.target.retryOperationId !== retryOperationId || !audit.actor || audit.forced || !audit.actionClaimId ||
+        !((audit.status === "in-progress" && audit.lifecycleStage === "action-started") ||
+            (audit.status === "completed" && audit.outcome === "completed"))) {
+        throw new SharedRebuildRetryRefused("Shared rebuild retry has no exact operator audit");
+    }
+}
+export async function isCompensatedSharedRebuildRetryParent(tx, child, parent) {
+    try {
+        const previous = readCompensatedSharedRebuild(parent);
+        const auditId = child.input.sharedRebuildRetryAuditId;
+        if (typeof auditId !== "string" || !matchesSharedRetryChild(child, previous))
+            return false;
+        await requireSharedRetryAudit(tx, auditId, { operationId: parent.id, retryOperationId: child.id });
+        return true;
+    }
+    catch (error) {
+        if (error instanceof SharedRebuildRetryRefused)
+            return false;
+        throw error;
+    }
+}
+async function assertCompensatedSharedRetryClaim(tx, op, selection, now) {
+    const { sharedRebuildRetryOf, sharedRebuildRetryAuditId } = op.input;
+    if (typeof sharedRebuildRetryOf !== "string" || typeof sharedRebuildRetryAuditId !== "string") {
+        throw new SharedRebuildRetryRefused("Shared rebuild retry has no operator audit");
+    }
+    const previous = readCompensatedSharedRebuild(await tx.journal.operations.get(sharedRebuildRetryOf));
+    if (!matchesSharedRetryChild(op, previous) || ![selection.sourceAssignmentEpoch === previous.expectedSourceEpoch,
+        selection.source.podUid === previous.sourcePod.uid, selection.source.podName === previous.sourcePod.name,
+        selection.target.podUid === previous.targetPod.uid, selection.target.podName === previous.targetPod.name,
+        isDeepStrictEqual(selection.source.release, previous.sourceRelease), isDeepStrictEqual(selection.target.release, previous.targetRelease)].every(Boolean)) {
+        throw new SharedRebuildRetryRefused("Shared rebuild retry no longer matches its audited original writer pair");
+    }
+    await requireSharedRetryAudit(tx, sharedRebuildRetryAuditId, { operationId: previous.op.id, retryOperationId: op.id });
+    await requireCompensatedSharedAuthority(tx, previous, now, op);
+}
 export async function armAutomaticSharedRebuild(store, claim, selection, now = Date.now()) {
     await store.transaction({ label: "automatic-shared-rebuild.arm" }, async (tx) => {
         const op = await tx.journal.operations.get(claim.operationId);
@@ -800,7 +952,10 @@ export async function armAutomaticSharedRebuild(store, claim, selection, now = D
         ].every(Boolean))
             throw new Error("automatic Shared rebuild cannot replace existing custody");
         const { uid, slug, fromGatewayId, toGatewayId } = automaticSharedIdentity(input);
-        if (continuousPlacementMigrationOperationId({ uid, builderSlug: slug, fromGatewayId, toGatewayId, sourceAssignmentEpoch }) !== op.id) {
+        if (input.sharedRebuildRetryOf !== undefined) {
+            await assertCompensatedSharedRetryClaim(tx, op, selection, now);
+        }
+        else if (continuousPlacementMigrationOperationId({ uid, builderSlug: slug, fromGatewayId, toGatewayId, sourceAssignmentEpoch }) !== op.id) {
             throw new Error("automatic Shared rebuild placement identity changed");
         }
         const [user, assignments, from, to, transfer] = await Promise.all([

@@ -70,6 +70,11 @@ export declare function orderedChanges(page: UserProvisioningWatchResponse): Pro
 export interface ProvisioningServiceClient {
     putProvisioning(uid: string, spec: UserProvisioningSpec, options: PutProvisioningOptions): Promise<PutProvisioningResult>;
     getProvisioning(uid: string, options?: GetProvisioningOptions): Promise<UserProvisioning | null>;
+    initializeSharedSystemConfig(uid: string, input: {
+        slug: string;
+        startedAt: number;
+        gitCreatedAt: number;
+    }): Promise<string | null>;
     deleteProvisioning(uid: string, sourceRevision: string): Promise<DeleteProvisioningOutcome>;
     listProvisionings(query?: UserProvisioningListQuery, options?: RequestSignalOptions): Promise<UserProvisioningList>;
     listAllProvisionings(query?: Omit<UserProvisioningListQuery, "pageToken">): Promise<UserProvisioningWatchResponse>;

@@ -1,6 +1,7 @@
+import { readInitialSharedConfigSource } from "../lib/initial-shared-config.js";
 import { isDeepStrictEqual } from "node:util";
 import { armAutomaticSharedRebuild, beginAutomaticSharedExclusion, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion,
-  reserveAutomaticSharedRebuild, saveAutomaticSharedRebuild, setAutomaticSharedSourceRollback, DurableRebuildApprovalChangedError, SharedRetirementJournalMissingError, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
+  reserveAutomaticSharedRebuild, saveAutomaticSharedRebuild, setAutomaticSharedSourceRollback, DurableRebuildApprovalChangedError, SharedRetirementJournalMissingError, SharedRebuildRetryRefused, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { compareVerifiedOpenClawBuilds, type CompareInstalledOpenClaw, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
 import type { DisklessSharedRecoveryInput, DisklessSharedRestore, readDisklessActivationWriterExcluded } from "@octogee/core/fleet-state";
@@ -134,6 +135,7 @@ type AutomaticSharedSelection = {
 type AutomaticSharedRuntime = {
   store: PlatformStateStore;
   withRuntimeLock<T>(work: () => Promise<T>): Promise<T>;
+  initializeSharedSystemConfig?: (uid: string, input: { slug: string; startedAt: number; gitCreatedAt: number }) => Promise<string | null>;
   assertSourceCapability(input: { gatewayUrl: string; gatewayId: string; migrationId: string; uid: string; slug: string;
     sourcePodUid: string; sourceOpenClawSourceSha: string }): Promise<void>;
   assertTargetEligibility(input: { gatewayUrl: string; gatewayId: string; migrationId: string; uid: string; slug: string;
@@ -2254,6 +2256,7 @@ async function selectAutomaticSharedRebuild(deps: MigrateUserDeps, operation: Op
 async function prepareOpenClawPlacement(deps: MigrateUserDeps, op: Operation, ctx: OperationContext, targets: MigrationTargets) {
   const selection = await selectAutomaticSharedRebuild(deps, op, targets);
   if (selection && deps.automaticSharedRebuild) return deps.automaticSharedRebuild(selection, ctx);
+  if (op.input.sharedRebuildRetryOf !== undefined) throw new SharedRebuildRetryRefused("Shared rebuild retry requires the exact durable-rebuild writer pair");
   await assertPreparationOpenClawBuild(deps, op, targets);
   return null;
 }
@@ -3104,13 +3107,35 @@ async function saveAutomaticSharedSource(deps: MigrateUserDeps, owner: Automatic
   const schedule = await reportNativeReturnStep(deps, ctx, "save-schedules", async () =>
     (await sourceRpc()).scheduler({ ...rpc, phase: "export", retainNonportable: true }));
   const flushStartedAt = deps.now();
-  const flushed = await reportNativeReturnStep(deps, ctx, "save-source", async () =>
-    (await sourceRpc()).flushGateway({ ...rpc, reason: "shared-durable-rebuild" }));
+  const flushed = await reportNativeReturnStep(deps, ctx, "save-source", async () => {
+    const client = await sourceRpc();
+    const initializedCommit = await initializeSharedSourceConfig(owner, input, ctx);
+    const result = await client.flushGateway({ ...rpc, reason: "shared-durable-rebuild" });
+    if (typeof initializedCommit === "string" && result.systemConfigCommit !== initializedCommit) {
+      throw new Error("automatic Shared rebuild source did not confirm its initial canonical config");
+    }
+    return result;
+  });
   if (!flushed.ok || flushed.migrationId !== migrationId || flushed.slug !== slug || !flushed.systemConfigCommit) {
     throw new Error("automatic Shared rebuild source did not acknowledge an accepted configuration");
   }
   await saveAutomaticSharedRebuild(owner.store, claim,
     { flushStartedAt, systemConfigCommit: flushed.systemConfigCommit, scheduleSnapshot: schedule.snapshot }, deps.now());
+}
+
+async function initializeSharedSourceConfig(owner: AutomaticSharedRuntime, input: AutomaticSharedRun, ctx: OperationContext) {
+  if (!owner.initializeSharedSystemConfig) return undefined;
+  const { uid, slug, fromGatewayId: gatewayId, source, claim } = input;
+  const scope = { uid, slug, gatewayId, sourcePodUid: source.uid, ...claim };
+  const original = await readInitialSharedConfigSource(owner.store, scope);
+  if (!original) return undefined;
+  await ctx.assertActiveClaim!(true);
+  const commit = await owner.initializeSharedSystemConfig(uid, { slug, ...original });
+  await ctx.assertActiveClaim!(true);
+  if (!isDeepStrictEqual(await readInitialSharedConfigSource(owner.store, scope), original)) {
+    throw new Error("automatic Shared rebuild source authority changed during config initialization");
+  }
+  return commit;
 }
 
 async function runAutomaticSharedRebuild(
@@ -3271,7 +3296,7 @@ function automaticSharedOwners(deps: MigrateUserDeps, owner: AutomaticSharedRunt
           targetPodUid: selection.target.podUid, targetOpenClawSourceSha: targetBuild.openclawSourceSha });
         await owner.withRuntimeLock(() => armAutomaticSharedRebuild(owner.store, claim, selection, deps.now()));
       } catch (error) {
-        if (error instanceof SharedRuntimeReentryUnavailableError || error instanceof SharedRetirementJournalMissingError) {
+        if (error instanceof SharedRuntimeReentryUnavailableError || error instanceof SharedRetirementJournalMissingError || error instanceof SharedRebuildRetryRefused) {
           return failure(error.message, false);
         }
         return failure(`automatic Shared durable rebuild pending: status 503: ${errorMessage(error)}`, false);

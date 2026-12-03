@@ -6,6 +6,7 @@ import { placeholderEmail } from "@octogee/core/placeholder-email";
 import type { GitRepositoryOutput } from "@octogee/shared/types/provisioning-service";
 
 import type { AuthorizedGitKey, GitHost, GitRepositoryKind } from "./git-host.js";
+import { initializeSharedSystemConfig } from "./initial-shared-config.js";
 import { HostError, hostErrorKindForStatus } from "./host-error.js";
 import type { HostLog } from "./chat-host-mattermost.js";
 
@@ -76,7 +77,8 @@ export function createGiteaGitHostAdapter(config: GiteaGitHostAdapterConfig): Gi
     }
   }
 
-  async function request(operation: string, method: string, path: string, signal: AbortSignal, body?: unknown): Promise<HostResponse> {
+  async function request(operation: string, method: string, path: string, signal: AbortSignal, options: { body?: unknown; strictJson?: true } = {}): Promise<HostResponse> {
+    const { body, strictJson } = options;
     let response: Response;
     try {
       response = await baseFetch(`${config.apiBaseUrl}${path}`, {
@@ -93,8 +95,13 @@ export function createGiteaGitHostAdapter(config: GiteaGitHostAdapterConfig): Gi
     } catch (error) {
       throw new HostError("transient", `${operation}: git host unreachable`, { cause: error });
     }
-    const json = response.status === 204 ? null : await response.json().catch(() => null);
-    return { status: response.status, json };
+    if (response.status === 204) return { status: 204, json: null };
+    try {
+      return { status: response.status, json: await response.json() };
+    } catch (error) {
+      if (strictJson) throw new HostError("transient", `${operation}: Git host returned invalid JSON`, { cause: error });
+      return { status: response.status, json: null };
+    }
   }
 
   async function exists(operation: string, path: string, signal: AbortSignal): Promise<HostResponse | null> {
@@ -108,13 +115,13 @@ export function createGiteaGitHostAdapter(config: GiteaGitHostAdapterConfig): Gi
     const username = giteaUsername(slug);
     const path = `/users/${encodeURIComponent(username)}`;
     if (await exists("find git account", path, signal)) return;
-    const created = await request("create git account", "POST", "/admin/users", signal, {
+    const created = await request("create git account", "POST", "/admin/users", signal, { body: {
       username,
       email: placeholderEmail(slug),
       password: randomBytes(32).toString("hex"),
       must_change_password: false,
       visibility: "private",
-    });
+    } });
     if (isSuccess(created.status)) {
       config.log.info("[provisioning] git account created", { owner: slug });
       return;
@@ -158,6 +165,12 @@ export function createGiteaGitHostAdapter(config: GiteaGitHostAdapterConfig): Gi
   }
 
   return {
+    async initializeSharedSystemConfig(input, signal) {
+      const owner = giteaNaming.owner(input.owner);
+      return initializeSharedSystemConfig({ ...input, owner }, (method, path, body) =>
+        request("initialize Shared system config", method, path, signal, { body, strictJson: true }));
+    },
+
     async ensureOwner({ slug }, signal) {
       const owner = giteaNaming.owner(slug);
       await ensureAccount(slug, signal);

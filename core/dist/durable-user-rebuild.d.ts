@@ -1,7 +1,7 @@
 export { builderHasActiveEnvironmentRollout, builderHasDurableReleaseSelection, builderHasPreparedRebuildDestination } from "./environment-builder-rollout.js";
 import { type NativeScheduleCheckpoint, type RuntimeConfigRestoreOmission } from "@octogee/shared/types/fleet-controller";
 export { durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableRebuildPreparationExpired, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
-import type { OperationRecord, PlatformStateStore } from "./platform-state/index.js";
+import type { OperationRecord, PlatformStateStore, PlatformStateTransaction, Stored } from "./platform-state/index.js";
 export declare class DurableRebuildApprovalChangedError extends Error {
     name: string;
 }
@@ -46,6 +46,7 @@ export type DurableRebuildExcludedSource = DurableRebuildVm | {
     podUid: string;
     excludedAgentIds: string[];
 };
+export declare const SHARED_REBUILD_ROUTING_FALLBACK_AGENT_ID = "octogee-unmatched-route";
 export declare function readSharedRebuildAgentIds(state: Pick<PlatformStateStore, "users">, uid: string, slug: string): Promise<string[]>;
 export interface DurableRebuildWriters {
     source: DurableRebuildWriter;
@@ -125,6 +126,19 @@ export declare function recordAutomaticSharedSourceExclusion(store: PlatformStat
     podUid: string;
     excludedAgentIds: string[];
 }, now?: number): Promise<void>;
+export declare const SHARED_ROLLBACK_RETRY_MUTATION = "retry-rolled-back-shared-rebuild";
+export declare class SharedRebuildRetryRefused extends Error {
+    name: string;
+}
+export declare function retryRolledBackSharedRebuild(tx: PlatformStateTransaction, { operationId, auditId, now, }: {
+    operationId: string;
+    auditId?: string;
+    now: number;
+}): Promise<{
+    operationId: string;
+    retryOperationId: string;
+}>;
+export declare function isCompensatedSharedRebuildRetryParent(tx: PlatformStateTransaction, child: Stored<OperationRecord>, parent: Stored<OperationRecord>): Promise<boolean>;
 export declare function armAutomaticSharedRebuild(store: PlatformStateStore, claim: AutomaticSharedClaim, selection: {
     sourceAssignmentEpoch: number;
     source: {

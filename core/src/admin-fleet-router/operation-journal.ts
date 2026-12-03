@@ -9,7 +9,10 @@ import {
 } from "@octogee/shared/types/glm";
 import { isUserReturnOperationIdFor } from "@octogee/shared/types/isolated-operation-ids";
 import { isSharedPoolSlotId } from "@octogee/shared/types/shared-gateway-pool";
-import type { AdminFleetMutationRunner, FleetRouterDeps } from "../admin-fleet-router.js";
+import { respondToAdminFleetMutationError, type AdminFleetMutationRunner, type FleetRouterDeps } from "../admin-fleet-router.js";
+import { retryRolledBackSharedRebuild, SharedRebuildRetryRefused, SHARED_ROLLBACK_RETRY_MUTATION } from "../durable-user-rebuild.js";
+import { FleetMutationIdempotencyError } from "../normal-fleet-mutation.js";
+import { placementOwnerRefusalBody } from "../placement-automation-owner.js";
 import { withActorEmails } from "../admin-journal-actor.js";
 import { withSourceRecoveryPending, type SourceRecoveryPendingReader } from "../fleet-state-sections.js";
 import {
@@ -279,6 +282,38 @@ export function addAdminParkedOperationRoutes(
       res.json({ operations: parkedOperationViews(active, now), generatedAt: new Date(now).toISOString() });
     } catch (error) {
       next(error);
+    }
+  });
+
+  router.post("/operations/:id/retry-shared-rebuild", async (req, res, next) => {
+    const operationId = req.params.id as string;
+    const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+    if (!reason) { res.status(400).json({ error: "a reason is required to retry a Shared rebuild" }); return; }
+    if (!(req as ActorRequest).uid) { res.status(403).json({ error: "Authenticated operator identity is required" }); return; }
+    const witness = () => store.transaction({ label: "preview-shared-rebuild-retry", readOnly: true }, tx =>
+      retryRolledBackSharedRebuild(tx, { operationId, now: Date.now() }));
+    try {
+      if (!await store.journal.operations.get(operationId)) { res.status(404).json({ error: ERR_OPERATION_NOT_FOUND }); return; }
+      const plan = await witness();
+      const result = await runAdminFleetMutation({
+        req, what: "retry a rolled back automatic Shared rebuild", why: reason,
+        target: plan, preActionStatus: { sourceRollback: "complete" },
+        mutation: { kind: SHARED_ROLLBACK_RETRY_MUTATION, ...plan },
+        idempotencyScope: `${SHARED_ROLLBACK_RETRY_MUTATION}:${operationId}`,
+        action: claim => store.transaction({ label: "admin-shared-rebuild-retry" }, tx =>
+          retryRolledBackSharedRebuild(tx, { operationId, auditId: claim.auditId, now: Date.now() })),
+      });
+      res.status(202).json(result);
+    } catch (error) {
+      const refused = placementOwnerRefusalBody(error);
+      if (refused || error instanceof SharedRebuildRetryRefused) {
+        res.status(409).json(refused ?? { error: error instanceof Error ? error.message : "Shared rebuild retry refused" }); return;
+      }
+      if (error instanceof FleetMutationIdempotencyError && error.status === "completed") {
+        try { res.status(202).json(await witness()); } catch (replayError) { next(replayError); }
+        return;
+      }
+      respondToAdminFleetMutationError(error, req, res, next);
     }
   });
 
