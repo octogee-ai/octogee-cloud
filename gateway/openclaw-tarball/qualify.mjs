@@ -69,7 +69,7 @@ export function postgresBundle({ root, sourceSha, previousObject, previousSha, n
     copies: [
       ...["package.json", "package-lock.json", "qualify-agent-store-routines.mjs", "src/agent-store-routines.json"].map(name => ({ from: join(ROOT, "core", name), to: `core/${name}` })),
       { from: join(ROOT, "core/dist"), to: "core/dist" },
-      ...["package.json", "package-lock.json", "vitest.config.ts", "specs/openclaw-state-pin-roll.spec.ts"].map(name => ({ from: join(ROOT, "tests", name), to: `tests/${name}` })),
+      ...["package.json", "package-lock.json", "vitest.config.ts", "test-setup", "specs/openclaw-state-pin-roll.spec.ts"].map(name => ({ from: join(ROOT, "tests", name), to: `tests/${name}` })),
       { from: join(ROOT, "gateway/openclaw-tarball/current.json"), to: "gateway/openclaw-tarball/current.json" },
       { from: join(ROOT, "gateway/openclaw.isolated.template.json"), to: "gateway/openclaw.isolated.template.json" },
       ...qualifyFiles(["postgres.cloudbuild.yaml", "start-postgres.sh", "qualify-postgres.sh"]),
