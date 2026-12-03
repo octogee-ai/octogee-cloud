@@ -619,7 +619,7 @@ describe("Isolated target runtime enablement", () => {
     const migrationId = "membership-target";
     const repo = path.join(testRuntime.dir, "system_config");
     let current = { agents: { entries: keyedRoster([SAFE_DEFAULT_AGENT_ID, owner]) },
-      cron: { enabled: false }, channels: { mattermost: { enabled: false, accounts: { "alice-coach": { enabled: false } } } } };
+      cron: { enabled: false }, channels: { mattermost: { enabled: false, accounts: { "alice-coach": { enabled: false } } as Record<string, { enabled: boolean }> } } };
     const desired = { ...structuredClone(current), cron: { enabled: true },
       channels: { mattermost: { enabled: true, accounts: { "alice-coach": { enabled: true } } } } };
     const revision = "a".repeat(40);
@@ -637,6 +637,7 @@ describe("Isolated target runtime enablement", () => {
     const reconcileProjectAgentMembership = vi.fn(async () => {
       expect(current.channels.mattermost.accounts["alice-coach"].enabled).toBe(false);
       if (reconcileProjectAgentMembership.mock.calls.length === 1) throw new Error("Mattermost temporarily unavailable");
+      current.channels.mattermost.accounts["alice-proj-example"] = { enabled: false };
     });
     const enabledSchedule = vi.fn();
     const configPatch = vi.fn(async (patch: object) => {
@@ -668,8 +669,10 @@ describe("Isolated target runtime enablement", () => {
       expect(reconcileProjectAgentMembership).toHaveBeenNthCalledWith(2, "uid-alice");
       expect(current.channels.mattermost.accounts["alice-coach"].enabled).toBe(true);
       expect(current.cron.enabled).toBe(isolated);
-      reconcileProjectAgentMembership.mockResolvedValue(undefined);
+      expect(current.channels.mattermost.accounts["alice-proj-example"].enabled).toBe(true);
+      reconcileProjectAgentMembership.mockRejectedValue(new Error("Mattermost unavailable after successful ACK"));
       await resume();
+      expect(reconcileProjectAgentMembership).toHaveBeenCalledTimes(2);
       expect(enabledSchedule).toHaveBeenCalledTimes(isolated ? 1 : 0);
       expect(rpc.schedulerMigration).not.toHaveBeenCalled();
     } finally {
