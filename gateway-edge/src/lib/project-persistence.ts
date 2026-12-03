@@ -385,18 +385,22 @@ export async function persistBuilderWorkspaceCheckpoint(
       if (!directory || !workspace) throw new Error("Workspace has pending changes or its canonical remote revision could not be confirmed");
       if (input.requireWorkspaceCheckpoint) {
         await deps.verifyPinnedBlobs({ directory, commit: workspace, slug: input.slug });
-        for (const { repository, directory: projectDirectory, commit, project } of projectCheckouts) {
+        for (const { directory: projectDirectory, commit, project } of projectCheckouts) {
           await deps.verifyPinnedBlobs({ directory: projectDirectory, commit, project, slug: input.slug });
-          if (!await deps.verifyProjectHead(projectDirectory, repository, commit)) {
-            throw new Error("Project changed during checkpoint verification");
-          }
         }
-        if (await deps.readWorkspaceCommit(directory) !== workspace) throw new Error("Workspace changed during checkpoint verification");
       }
       const current = await deps.readUser(input.slug);
       if (current.uid !== user.uid || current.slug !== user.slug || current.gatewayId !== user.gatewayId ||
           current.checkpointEpoch !== user.checkpointEpoch || !isDeepStrictEqual(userProjectCheckouts(current), projects)) {
         throw new Error("Workspace checkpoint authority changed");
+      }
+      if (input.requireWorkspaceCheckpoint) {
+        if (await deps.readWorkspaceCommit(directory) !== workspace) throw new Error("Workspace changed during checkpoint verification");
+        await mapWithConcurrency(projectCheckouts, SHARED_PERSISTENCE_CONCURRENCY, async ({ repository, directory: projectDirectory, commit }) => {
+          if (!await deps.verifyProjectHead(projectDirectory, repository, commit)) {
+            throw new Error("Project changed during checkpoint verification");
+          }
+        });
       }
       await deps.recordCheckpoint({
         uid: user.uid, gatewayId: user.gatewayId, assignmentEpoch: user.checkpointEpoch, commits: { workspace, ...commits },

@@ -344,6 +344,8 @@ describe.skipIf(process.platform !== "linux")("Persistent Builder workspace chec
     await expect(persistBuilderWorkspaceCheckpoint({ root, slug: "builder", requireWorkspaceCheckpoint: true }, d))
       .rejects.toThrow(/project changed/i);
     expect(d.verifyProjectHead).toHaveBeenCalledWith(path.join(root, "builder/projects/demo"), repository, project);
+    expect(d.verifyProjectHead.mock.invocationCallOrder[0]).toBeGreaterThan(d.verifyPinnedBlobs.mock.invocationCallOrder.at(-1)!);
+    expect(d.verifyProjectHead.mock.invocationCallOrder[0]).toBeGreaterThan(d.readUser.mock.invocationCallOrder.at(-1)!);
     expect(d.prepare).not.toHaveBeenCalled();
     expect(d.recordCheckpoint).not.toHaveBeenCalled();
   });
