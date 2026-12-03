@@ -1,9 +1,10 @@
 import type { NextFunction, Request, Response } from "express";
-import type { PlatformStateRepositories } from "@octogee/core/platform-state";
+import type { PlatformStateRepositories, PlatformStateStore } from "@octogee/core/platform-state";
 import {
   configuredUserBootstrapAllowed,
 } from "@octogee/core/gateway-live-release";
 import { GATEWAY_BINDING_MISMATCH_REASON, RETIRED_VM_BINDING_DENIAL_REASON } from "@octogee/shared/types/fleet-broker";
+import { readHeldBuilderGitAccess } from "../routes/fleet-broker/fresh-runtime-stores.js";
 import { hasRunningUserMigration } from "../lib/running-user-migration.js";
 import { normalizeTenantPolicyPath } from "../lib/tenant-route-policy.js";
 import type { UserNotifier } from "../lib/user-notifications.js";
@@ -40,7 +41,7 @@ export type FlowGatewayReader = (flowId: string) => Promise<string | null>;
 
 interface EnforcementReaders {
   readFlowGateway: FlowGatewayReader;
-  store: PlatformStateRepositories;
+  store: PlatformStateStore;
   productRoutes: ProductTenantRoutes;
 }
 
@@ -60,7 +61,7 @@ export type TenantAccessRecorder = (record: TenantAccessRecord) => void;
 
 export interface TenantEnforcementOptions {
   readFlowGateway: FlowGatewayReader;
-  store: PlatformStateRepositories;
+  store: PlatformStateStore;
   onDenied?: TenantDenialReporter;
   notifyUsers?: UserNotifier;
   onAccess?: TenantAccessRecorder;
@@ -295,11 +296,15 @@ function routeIsPlatformOnly(req: Request, productRoutes: ProductTenantRoutes): 
 }
 
 async function slugAllowedForRequest(
-  store: PlatformStateRepositories,
+  store: PlatformStateStore,
   slug: string,
   bound: GatewayBinding,
   req: Request,
 ): Promise<boolean> {
+  if (routeAllowsInboundMigrationSlug(req) && !OWN_GIT_KEY_RELEASE_ROUTES.has(req.path)) {
+    const gitAccess = await readHeldBuilderGitAccess(store, bound, slug, `${req.method} ${req.path}`);
+    if (gitAccess !== "ordinary") return gitAccess === "restore";
+  }
   if (await slugBelongsToGateway(store, slug, bound.gatewayId)) return true;
   if (admitsOwnGitKeyReleaseForUnassignedSlug(bound, req, slug)) return true;
   if (!routeAllowsInboundMigrationSlug(req)) return false;
@@ -324,7 +329,7 @@ async function allUidsBelongToGateway(
 }
 
 async function allSlugsAllowedForRequest(
-  store: PlatformStateRepositories,
+  store: PlatformStateStore,
   slugs: string[],
   bound: GatewayBinding,
   req: Request,
