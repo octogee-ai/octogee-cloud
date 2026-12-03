@@ -93,6 +93,8 @@ function fixture({ checkpoint = false, stalePod = false, genericPreparation = fa
     readBlobMetadata: async () => ({ generation: "10", size: "4", md5Hash: "a".repeat(22) + "==" }) }));
   app.get("/internal/gitea/user-pubkeys", (_req, res) => { res.status(204).end(); });
   app.post("/internal/gitea/ensure-user", (_req, res) => { res.status(204).end(); });
+  app.post("/internal/gitea/ensure-project-coach-repo", (_req, res) => { res.status(204).end(); });
+  app.post("/internal/gitea/ensure-system-config-repo", (_req, res) => { res.status(204).end(); });
   app.post("/internal/gitea/archive-repo", (_req, res) => { res.status(204).end(); });
   return { app, store, createBlobSignedUrl };
 }
@@ -119,6 +121,8 @@ describe("Builder rebuild broker custody", () => {
     const listed = await request(ready.app).get("/internal/gitea/user-pubkeys").query({ slug: "alice" });
     expect(listed.status).toBe(204);
     await request(ready.app).post("/internal/gitea/ensure-user").send({ slug: "alice" }).expect(204);
+    await request(ready.app).post("/internal/gitea/ensure-project-coach-repo").send({ slug: "alice" }).expect(204);
+    await request(ready.app).post("/internal/gitea/ensure-system-config-repo").send({ slug: "alice" }).expect(403);
     await request(ready.app).get("/internal/gitea/user-pubkeys").query({ slug: "betty" }).expect(403);
     await request(ready.app).post("/internal/gitea/archive-repo").send({ org: "alice", repo: "workspace" }).expect(403);
     for (const invalid of [{ genericPreparation: true }, { stalePod: true }, { foreignFence: true }, { changedEdge: true }]) {

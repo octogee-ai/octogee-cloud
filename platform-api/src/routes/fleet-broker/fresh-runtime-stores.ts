@@ -294,12 +294,9 @@ async function freshRebuildRestoreSubject(
 }
 
 const FRESH_RESTORE_GIT_ACTIONS = new Set([
-  "GET /internal/gitea/user-pubkey",
   "GET /internal/gitea/user-pubkeys",
   "GET /internal/gitea/repo-exists",
   "POST /internal/gitea/ensure-user",
-  "POST /internal/gitea/ensure-org",
-  "POST /internal/gitea/ensure-system-config-repo",
   "POST /internal/gitea/ensure-project-coach-repo",
 ]);
 
