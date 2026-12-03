@@ -257,6 +257,7 @@ export interface GatewayPodDiagnostics {
 export interface FleetRouterDeps {
   computerReplacementEnabled?: boolean;
   provisioningReadiness?: AdminSharedPoolRouterDeps["provisioningReadiness"];
+  proveSharedDrainMove?: AdminSharedPoolRouterDeps["proveSharedDrainMove"];
   accounts: UserAccountReader;
   store: PlatformStateStore;
   logger: FleetLogger;
@@ -4479,6 +4480,7 @@ export function addAdminFleetRoutes(
     provisioningReadiness: deps.provisioningReadiness,
     readGatewayKubernetes: deps.readGatewayKubernetes,
     sourceRecoveryPending: deps.placement?.schedulerHandoffAwaitingRelease,
+    proveSharedDrainMove: deps.proveSharedDrainMove,
   });
   addAdminPlacementOwnerRoutes(router, { store, journal: runAdminFleetMutation, log: (message) => logger.info(message) });
   if (deps.placement) addAdminPlacementRoutes(router, { ...deps.placement, store, journal: runAdminFleetMutation });
