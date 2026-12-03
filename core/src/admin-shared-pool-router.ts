@@ -1,7 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { Request, Response, Router } from "express";
-import { isReleasePayload } from "@octogee/shared/types/gateway-releases";
+import { isReleasePayload, releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { gatewayHeartbeatMatchesImageTag, isGatewayImageTag } from "@octogee/shared/types/image-tag";
+import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import type { GatewayDesiredStatus, OperationStatus } from "@octogee/shared/types/glm";
 import {
   SHARED_POOL_SCALER_CREATOR,
@@ -31,6 +33,7 @@ import {
   type GatewayKubernetesReader,
   type SourceRecoveryPendingReader,
 } from "./fleet-state-sections.js";
+import { fleetOperationLockResources } from "./fleet-operation-lock.js";
 import { FleetMutationRefusedError } from "./normal-fleet-mutation.js";
 import { isNativeReturnDrainPairProtected, readNativeReturnSharedDrains } from "./held-native-return-repair.js";
 import { parkedHomeUnderSnapshotCustody } from "./parked-home-archive.js";
@@ -47,6 +50,10 @@ export const SHARED_POOL_AUTOMATION_SOURCE = "shared-pool-scaler";
 
 const OPERATION_STATUSES = ["pending", "running", "succeeded", "failed", "rolled-back"] as const satisfies readonly OperationStatus[];
 
+type SharedDrainPair = Pick<SharedPoolReplacement, "sourceGatewayId" | "targetGatewayId">;
+type RepointableSharedDrain = SharedDrainPair & { sourceOpenClawSha: string };
+type SharedDrainMoveProof = (transaction: PlatformStateTransaction, operation: Stored<OperationRecord>) => Promise<boolean>;
+
 export interface AdminSharedPoolRouterDeps {
   store: PlatformStateStore;
   observeNativeReturnSharedDrains?: boolean;
@@ -60,6 +67,7 @@ export interface AdminSharedPoolRouterDeps {
   provisioningReadiness?: ((uid: string) => ProvisioningReadiness | null) | undefined;
   readGatewayKubernetes?: GatewayKubernetesReader | undefined;
   sourceRecoveryPending?: SourceRecoveryPendingReader | undefined;
+  proveSharedDrainMove?: SharedDrainMoveProof | undefined;
 }
 
 class PreconditionFailed extends Error {}
@@ -122,12 +130,13 @@ function parseAutomationState(value: unknown): AutomationStateWrite | string {
   }
 }
 
-async function assertAutomationSequence(transaction: PlatformStateTransaction, expected: number | null): Promise<void> {
+async function assertAutomationSequence(transaction: PlatformStateTransaction, expected: number | null) {
   const state = await transaction.controllerState.sharedPoolScaler.get();
   const actual = state?.actionSequence ?? null;
   if (actual !== expected) {
     throw new PreconditionFailed(`shared gateway automation sequence is ${actual ?? "absent"}, expected ${expected ?? "absent"}`);
   }
+  return state;
 }
 
 async function writeAutomationState(
@@ -165,6 +174,167 @@ function sharedPoolMember(root: Stored<GatewayRoot> | null, gatewayId: string): 
     throw new PreconditionFailed(`gateway ${gatewayId} is not a shared pool member`);
   }
   return root;
+}
+
+function matchesPair(pair: SharedDrainPair, expected: SharedDrainPair): boolean {
+  return pair.sourceGatewayId === expected.sourceGatewayId && pair.targetGatewayId === expected.targetGatewayId;
+}
+
+function parseOldPair(value: unknown, source: unknown, target: string): SharedDrainPair | null {
+  if (!isRecord(value) || Object.keys(value).length !== 2 || !isSharedPoolSlotId(value.sourceGatewayId) ||
+      !isSharedPoolSlotId(value.targetGatewayId) || value.sourceGatewayId !== source ||
+      value.targetGatewayId === target || value.sourceGatewayId === value.targetGatewayId || source === target) return null;
+  return { sourceGatewayId: value.sourceGatewayId, targetGatewayId: value.targetGatewayId };
+}
+
+function idleSharedRoot(root: Stored<GatewayRoot> | null, status: GatewayDesiredStatus): root is Stored<GatewayRoot> {
+  return root !== null && isSharedPoolMemberRoot(root) && root.desiredStatus === status &&
+    root.ownerUid === null && root.builderSlug === null && root.allocation == null &&
+    root.runtimeRestartFence === undefined && root.retirementClaim == null;
+}
+
+function liveSharedRuntimeMatches(runtime: FleetRegistryRecord | null, root: GatewayRoot, now: number): runtime is FleetRegistryRecord {
+  if (!runtime || runtime.lifecycle !== "serving" || runtime.release !== root.liveRelease) return false;
+  const { heartbeat } = runtime;
+  const at = timestampMillis(heartbeat.lastHeartbeatAt);
+  return heartbeat.status === "ready" && at != null && at > 0 && at <= now && now - at <= GATEWAY_UNREACHABLE_AFTER_MS;
+}
+
+async function verifiedLiveSharedRelease(
+  transaction: PlatformStateTransaction, root: GatewayRoot, runtime: FleetRegistryRecord | null, now: number,
+) {
+  if (root.liveRelease === null || root.liveRelease !== root.desiredRelease || root.liveRelease !== root.latestRelease ||
+      !liveSharedRuntimeMatches(runtime, root, now)) return null;
+  const live = await transaction.gateways.releases.get(root.gatewayId, root.liveRelease);
+  if (!live || live.gatewayId !== root.gatewayId || live.release !== root.liveRelease || !isReleasePayload(live.payload) ||
+      live.payloadHash !== releasePayloadHash(live.payload) || runtime.helm.imageRepository !== live.payload.imageRepository ||
+      runtime.helm.imageTag !== live.payload.imageTag || !gatewayHeartbeatMatchesImageTag(runtime.heartbeat.version, live.payload.imageTag)) return null;
+  return { payload: live.payload, payloadHash: live.payloadHash };
+}
+
+function touchesGateway(operation: Stored<OperationRecord>, gatewayId: string): boolean {
+  return operation.gatewayId === gatewayId || operation.input.gatewayId === gatewayId ||
+    fleetOperationLockResources({ id: operation.id, kind: operation.kind, input: operation.input,
+      userMigrationV2: operation.userMigrationV2 }).has(gatewayId);
+}
+
+function runtimeHasNoMountedOwners(runtime: FleetRegistryRecord | null): boolean {
+  const heartbeat = runtime?.heartbeat;
+  return Array.isArray(heartbeat?.mountedCustomers) && heartbeat.mountedCustomers.length === 0 &&
+    (heartbeat.migratingIn === undefined || (Array.isArray(heartbeat.migratingIn) && heartbeat.migratingIn.length === 0));
+}
+
+async function proveOldTargetWork(
+  transaction: PlatformStateTransaction, pair: SharedDrainPair, active: readonly Stored<OperationRecord>[],
+  now: number, proveMove: SharedDrainMoveProof,
+): Promise<boolean> {
+  const { sourceGatewayId, targetGatewayId } = pair;
+  if (active.some(operation => operation.status === "running" && touchesGateway(operation, sourceGatewayId))) return false;
+  for (const operation of active.filter(operation => touchesGateway(operation, targetGatewayId))) {
+    if (operation.input.fromGatewayId !== sourceGatewayId || operation.input.toGatewayId !== targetGatewayId ||
+        operation.createdAt >= now || !(await proveMove(transaction, operation))) return false;
+  }
+  return true;
+}
+
+async function hasServingRosterForReplacement(transaction: PlatformStateTransaction, gatewayId: string): Promise<boolean> {
+  const [assignments, config] = await Promise.all([
+    transaction.gateways.assignments.list(gatewayId), readSharedGatewayAutoscalingOrNull(transaction),
+  ]);
+  return config?.enabled === true && assignments.length > 0 && assignments.length <= config.buildersPerGateway &&
+    assignments.every(assignment => assignment.state === "serving");
+}
+
+async function proveOldSharedDrain(
+  transaction: PlatformStateTransaction, pair: SharedPoolReplacement, active: readonly Stored<OperationRecord>[],
+  now: number, proveMove: SharedDrainMoveProof,
+) {
+  if (pair.updatedAt >= now) return null;
+  const { sourceGatewayId, targetGatewayId } = pair;
+  const [source, target, assignments, sourceRuntime, targetRuntime] = await Promise.all([
+    transaction.gateways.roots.get(sourceGatewayId), transaction.gateways.roots.get(targetGatewayId),
+    transaction.gateways.assignments.list(targetGatewayId), transaction.fleetRegistry.get(sourceGatewayId),
+    transaction.fleetRegistry.get(targetGatewayId),
+  ]);
+  if (!idleSharedRoot(source, "draining") || !idleSharedRoot(target, "running") ||
+      assignments.length !== 0 || !runtimeHasNoMountedOwners(targetRuntime)) return null;
+  const [sourceRelease, targetRelease, protectedReturn, transferTasks] = await Promise.all([
+    verifiedLiveSharedRelease(transaction, source, sourceRuntime, now), verifiedLiveSharedRelease(transaction, target, targetRuntime, now),
+    isNativeReturnDrainPairProtected(transaction, sourceGatewayId, "source"), transaction.migrationTasks.listByStatus(["running"]),
+  ]);
+  const sourceOpenClawSha = sourceRelease?.payload.openclawSourceSha;
+  if (!sourceOpenClawSha || !targetRelease || protectedReturn ||
+      transferTasks.some(task => [task.sourceGatewayId, task.targetGatewayId].some(id => id === sourceGatewayId || id === targetGatewayId))) return null;
+  if (!(await hasServingRosterForReplacement(transaction, sourceGatewayId)) ||
+      !(await proveOldTargetWork(transaction, pair, active, now, proveMove))) return null;
+  return { sourceOpenClawSha, oldTargetPayloadHash: targetRelease.payloadHash };
+}
+
+async function authorizePairReplacement(
+  transaction: PlatformStateTransaction, previous: readonly SharedPoolReplacement[], write: AutomationStateWrite,
+  request: { pair: SharedDrainPair; gatewayId: string; at: number; artifact: GatewayArtifact }, proveMove: SharedDrainMoveProof | undefined,
+): Promise<AutomationStateWrite> {
+  const { pair, gatewayId, at, artifact } = request;
+  const old = previous.find(item => matchesPair(item, pair));
+  const next = write.replacements.find(item => matchesPair(item, { sourceGatewayId: pair.sourceGatewayId, targetGatewayId: gatewayId }));
+  const unrelated = write.replacements.filter(item => item !== next);
+  if (!old || !next || !proveMove || !isDeepStrictEqual(unrelated, previous.filter(item => item !== old))) {
+    throw new PreconditionFailed("old Shared drain pair is no longer eligible for replacement");
+  }
+  const proof = await proveOldSharedDrain(transaction, old, await transaction.journal.operations.listByStatus(["pending", "running"]), at, proveMove);
+  if (!proof || proof.sourceOpenClawSha !== artifact.openclawSourceSha || proof.oldTargetPayloadHash === releasePayloadHash(artifact)) {
+    throw new PreconditionFailed("old Shared drain pair is no longer eligible for replacement");
+  }
+  return { ...write, replacements: write.replacements.map(item => item === next ? { ...next, updatedAt: at } : item) };
+}
+
+function ordinaryPairsMatchAdd(
+  previous: readonly SharedPoolReplacement[], next: readonly SharedPoolReplacement[], gatewayId: string, replacesGatewayId: string | null,
+): boolean {
+  const expected = replacesGatewayId === null ? null : next.find(pair => matchesPair(pair, { sourceGatewayId: replacesGatewayId, targetGatewayId: gatewayId }));
+  return (replacesGatewayId === null || expected != null) && isDeepStrictEqual(next.filter(pair => pair !== expected), previous);
+}
+
+async function automationStateForAdd(
+  transaction: PlatformStateTransaction, write: AutomationStateWrite,
+  request: { oldPair: SharedDrainPair | null; gatewayId: string; replacesGatewayId: string | null; at: number; artifact: GatewayArtifact },
+  proveMove: SharedDrainMoveProof | undefined,
+): Promise<AutomationStateWrite> {
+  const state = await assertAutomationSequence(transaction, write.expectedSequence);
+  const previous = state?.replacements ?? [];
+  if (request.oldPair) {
+    return authorizePairReplacement(transaction, previous, write, { ...request, pair: request.oldPair }, proveMove);
+  }
+  if (!ordinaryPairsMatchAdd(previous, write.replacements, request.gatewayId, request.replacesGatewayId)) {
+    throw new PreconditionFailed("Shared member add does not have exact authority for its requested drain pairs");
+  }
+  return write;
+}
+
+function oldPairRequest(body: Record<string, unknown>, replacesGatewayId: unknown, gatewayId: string): SharedDrainPair | string | null {
+  if (body.replaceOldPair === undefined) return null;
+  return parseOldPair(body.replaceOldPair, replacesGatewayId, gatewayId) ??
+    "replaceOldPair must name the exact source and old target of a platform replacement";
+}
+
+function sharedReplacementAddInput(replacesGatewayId: unknown, oldPair: SharedDrainPair | null) {
+  if (oldPair) return { replacesGatewayId: oldPair.sourceGatewayId, replaceOldPair: oldPair };
+  return typeof replacesGatewayId === "string" ? { replacesGatewayId } : {};
+}
+
+async function repointableSharedDrains(
+  transaction: PlatformStateTransaction, pairs: readonly SharedPoolReplacement[], now: number, proveMove: SharedDrainMoveProof,
+): Promise<RepointableSharedDrain[]> {
+  if (!pairs.length) return [];
+  const active = await transaction.journal.operations.listByStatus(["pending", "running"]);
+  const eligible: RepointableSharedDrain[] = [];
+  for (const pair of pairs) {
+    const proof = await proveOldSharedDrain(transaction, pair, active, now, proveMove);
+    if (proof) {
+      eligible.push({ sourceGatewayId: pair.sourceGatewayId, targetGatewayId: pair.targetGatewayId, sourceOpenClawSha: proof.sourceOpenClawSha });
+    }
+  }
+  return eligible;
 }
 
 async function assertAssignmentCount(transaction: PlatformStateTransaction, gatewayId: string, expected: unknown): Promise<void> {
@@ -246,6 +416,7 @@ function fleetStateUser(
 export async function readFleetState(store: PlatformStateStore, input: {
   operationStatuses: readonly OperationStatus[];
   observeNativeReturnSharedDrains?: boolean;
+  proveSharedDrainMove?: SharedDrainMoveProof | undefined;
   readInstalledSharedRelease?: InstalledSharedReleaseReader | undefined;
   platformArtifact?: GatewayArtifact | undefined;
   controllerStartedAt?: number | undefined;
@@ -273,6 +444,7 @@ export async function readFleetState(store: PlatformStateStore, input: {
         disposableGatewayIdleMs: config?.disposableGatewayIdleMs ?? null,
       },
       sharedPoolAutomation: automation,
+      ...(input.proveSharedDrainMove ? { repointableSharedDrains: await repointableSharedDrains(transaction, automation?.replacements ?? [], input.now, input.proveSharedDrainMove) } : {}),
       users: users.map((user) => fleetStateUser(user, input.provisioningReadiness)),
       gateways,
       assignments,
@@ -450,6 +622,7 @@ export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRo
       res.json(await readFleetState(store, {
         operationStatuses,
         observeNativeReturnSharedDrains: deps.observeNativeReturnSharedDrains,
+        proveSharedDrainMove: deps.proveSharedDrainMove,
         platformArtifact: deps.platformArtifact,
         readInstalledSharedRelease: deps.readInstalledSharedRelease,
         controllerStartedAt: deps.controllerStartedAt,
@@ -483,13 +656,18 @@ export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRo
         res.status(400).json({ error: "gatewayId must be shared- followed by 12 lowercase hex digits" });
         return;
       }
+      const oldPair = oldPairRequest(body, replacesGatewayId, gatewayId);
+      if (typeof oldPair === "string") {
+        res.status(400).json({ error: oldPair });
+        return;
+      }
       const release = await sharedReleaseForAdd(deps, body.sourceSha);
       if ("error" in release) {
         res.status(release.error.status).json(release.error.body);
         return;
       }
       const { artifact, releaseMeta } = release;
-      const replacement = reason === "platform-replacement" ? { replacesGatewayId } : {};
+      const replacement = sharedReplacementAddInput(replacesGatewayId, oldPair);
       await settle(res, () => journal({
         req,
         what: "add shared gateway for automation",
@@ -499,10 +677,13 @@ export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRo
         mutation: { kind: "add-gateway", gatewayId, gatewayClass: "shared", addedBy: "automation", reason, ...replacement, ...releaseMeta, imageTag: artifact.imageTag },
         action: async () => store.transaction({ label: "admin.shared-pool.add" }, async (transaction) => {
           const at = now();
-          await assertAutomationSequence(transaction, automationState.expectedSequence);
-          if (typeof replacesGatewayId === "string") {
-            sharedPoolMember(await transaction.gateways.roots.get(replacesGatewayId), replacesGatewayId);
+          const replacementSource = typeof replacesGatewayId === "string" ? replacesGatewayId : null;
+          if (replacementSource !== null) {
+            sharedPoolMember(await transaction.gateways.roots.get(replacementSource), replacementSource);
           }
+          const automationWrite = await automationStateForAdd(transaction, automationState, {
+            oldPair, gatewayId, replacesGatewayId: replacementSource, at, artifact,
+          }, deps.proveSharedDrainMove);
           await writeInitialGatewayReleaseInTransaction(transaction, {
             gatewayId,
             createdBy: SHARED_POOL_SCALER_CREATOR,
@@ -511,7 +692,7 @@ export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRo
             config: sharedSlotMutableConfig(),
             artifact,
           });
-          await writeAutomationState(transaction, automationState, at, null);
+          await writeAutomationState(transaction, automationWrite, at, null);
           const sequence = nextAutomationSequence(automationState);
           const operationId = await transaction.journal.operations.enqueue({
             kind: "add-gateway",

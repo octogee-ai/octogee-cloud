@@ -63,6 +63,7 @@ export interface GatewayPodDiagnostics {
 export interface FleetRouterDeps {
     computerReplacementEnabled?: boolean;
     provisioningReadiness?: AdminSharedPoolRouterDeps["provisioningReadiness"];
+    proveSharedDrainMove?: AdminSharedPoolRouterDeps["proveSharedDrainMove"];
     accounts: UserAccountReader;
     store: PlatformStateStore;
     logger: FleetLogger;

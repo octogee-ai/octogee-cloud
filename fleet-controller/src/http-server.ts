@@ -1,3 +1,4 @@
+import { proveSupersedableSharedDrainMove } from "./lib/superseded-shared-placement.js";
 import { deletionVerificationStatus } from "./lib/user-ops/deletion-verification.js";
 import type { SharedHeldReturnMaintenanceAdmin } from "@octogee/core/fleet-state";
 import type { InstalledSharedReleaseReader } from "@octogee/core/fleet-state-sections";
@@ -585,6 +586,7 @@ export function createHttpServer(deps: HttpServerDeps): Express {
       ...(deps.readHostedSizingKey ? { readSizingKey: deps.readHostedSizingKey } : {}),
     }),
     provisioningReadiness: deps.provisioningReadiness,
+    proveSharedDrainMove: proveSupersedableSharedDrainMove,
     ...(deps.strandedSource ? { strandedSource: deps.strandedSource } : {}),
   });
   addAdminProvisioningRoutes(adminRouter, {
