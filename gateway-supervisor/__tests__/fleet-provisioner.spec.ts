@@ -3319,6 +3319,32 @@ describe("fresh Builder restore process", () => {
     expect(gate.claimTargetCompletion).toHaveBeenCalledWith(request);
   });
 
+  it("replays the completed held mount with Native RPC and without pre-ACK model credentials", async () => {
+    const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" };
+    const gate = {
+      status: async (): Promise<SurgeOpenClawProcessGateState> => ({
+        ...request, version: 1, podUid: request.targetPodUid, role: "target", mode: "permitted", phase: "running",
+      }),
+      claimTargetCompletion: vi.fn(),
+      permit: vi.fn(),
+    };
+    const ready = vi.fn(async () => { throw new Error("held target has no standard model token"); });
+    const nativeRpc = vi.fn(async () => {});
+    const assertHeldConfig = vi.fn(async () => {});
+    await expect(permitFreshBuilderRestore({
+      gate, request, assertHeldConfig, waitForNative: ready, waitForMountedReplayNative: nativeRpc,
+    })).resolves.toBeUndefined();
+    expect(ready).not.toHaveBeenCalled();
+    expect(nativeRpc).toHaveBeenCalledOnce();
+    expect(assertHeldConfig).toHaveBeenCalledOnce();
+    expect(gate.claimTargetCompletion).not.toHaveBeenCalled();
+    expect(gate.permit).not.toHaveBeenCalled();
+    assertHeldConfig.mockRejectedValueOnce(new Error("cron is enabled"));
+    await expect(permitFreshBuilderRestore({
+      gate, request, assertHeldConfig, waitForNative: ready, waitForMountedReplayNative: nativeRpc,
+    })).rejects.toThrow("cron is enabled");
+  });
+
   it("waits for a matching released target without changing its gate", async () => {
     const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" };
     const gate = {
