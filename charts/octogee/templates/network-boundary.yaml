@@ -273,6 +273,13 @@ spec:
   policyTypes: [Ingress]
   ingress:
     - from:
+        - podSelector:
+            matchLabels:
+              app: octogee-product-api
+      ports:
+        - protocol: TCP
+          port: 8080
+    - from:
         - ipBlock:
             cidr: 35.191.0.0/16
         - ipBlock:

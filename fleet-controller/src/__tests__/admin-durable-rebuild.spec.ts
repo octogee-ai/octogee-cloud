@@ -6,7 +6,7 @@ import { createDocumentFixtureStore, FIXTURE_SIZING_PROFILES } from "@octogee/co
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { markGatewayLive, markHeldRebuildInstalled, refineGatewayConvergenceAction } from "../index.js";
 import { readVerifiedGatewayOpenClawBuild } from "../lib/verified-openclaw-build.js";
-import { addAdminDurableRebuildRoutes, type DurableRebuildCompatibility } from "../admin-durable-rebuild.js";
+import { addAdminDurableRebuildRoutes, addOwnerDurableRebuildRoutes, type DurableRebuildCompatibility } from "../admin-durable-rebuild.js";
 
 const uid = "owner-alice";
 const slug = "alice";
@@ -38,7 +38,7 @@ function root(gatewayId: string, lease = { leaseId: "one", generation: 1 }) {
   };
 }
 
-function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget = true, shared = false) {
+function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget = true, shared = false, owner = false) {
   const now = Date.now();
   const targetLease = shared ? { leaseId: "pinned", generation: 5 } : { leaseId: "one", generation: 1 };
   function runtime(gatewayId: string, instanceId: string, held: boolean) {
@@ -54,13 +54,16 @@ function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget
     };
   }
   const store = createDocumentFixtureStore({
+    "users/owner-bob": { username: "bob" },
     [`users/${uid}`]: { username: slug, provisioning: { status: "complete", openclaw: { slug, status: "complete", gatewayId: from,
-      ...(shared ? { activationLease: { leaseId: "pinned", generation: 5, status: "requested" } } : {}) } } },
+      ...(shared ? { activationLease: { leaseId: "pinned", generation: 5, status: "requested" } } : {}),
+      ...(owner ? { activationLease: { leaseId: "one", generation: 1, status: "active", targetGatewayId: from, builderSlug: slug } } : {}) } } },
     [`gateways/${from}`]: { ...root(from), ...(shared ? { gatewayClass: "shared", imageProfile: "standard",
       sizingProfile: null, runtime: "cluster", ownerUid: null, builderSlug: null, allocation: null } : {}) },
     "config/orchestrator": { sizingProfiles: FIXTURE_SIZING_PROFILES,
       ...(shared ? { placementAutomationOwner: "client", placementAutomationYieldedAt: now - 500 } : {}) },
-    [`glmGateways/${from}`]: { ...runtime(from, "111", false), ...(shared ? { runtime: "cluster", vm: null,
+    [`gateways/${from}/releases/1`]: { gatewayId: from, release: 1, payload, payloadHash, createdBy: "test", createdAt: 1, sourceRelease: null, note: null },
+    [`glmGateways/${from}`]: { ...runtime(from, "111", false), openclawHealthyBuild: manifest.openclawSourceSha, ...(shared ? { runtime: "cluster", vm: null,
       kubernetes: { status: "ready", observedAt: now, totalPods: 1, readyPods: 1, pods: [{ uid: "shared-pod-uid" }] } } : {}) },
     [`gateways/${from}/assignments/${uid}`]: { uid, slug, gatewayId: from, state: "serving", source: "migrate-user", epoch: 4, createdAt: 1, updatedAt: 1,
       ...(shared ? { updatedByOperationId: "spot-return" } : {}) },
@@ -84,7 +87,11 @@ function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget
   const releaseAuthority = { resolveManifest: vi.fn(async () => manifest) } as unknown as CentralReleaseAuthority;
   const app = express().use(express.json());
   app.use((req, _res, next) => { req.uid = req.get("x-test-operator") ?? "operator"; next(); });
-  addAdminDurableRebuildRoutes(app, { store, releaseEnvironment: "test", releaseAuthority, verifyPreflight });
+  const deps = { store, releaseEnvironment: "test" as const, releaseAuthority, verifyPreflight };
+  addAdminDurableRebuildRoutes(app, deps);
+  const ownerRouter = express.Router();
+  addOwnerDurableRebuildRoutes(ownerRouter, deps);
+  app.use("/owner", ownerRouter);
   const call = (action: "prepare" | "preview" | "confirm" | "wake", body: Record<string, unknown> = selection) =>
     request(app).post(`/users/${uid}/durable-rebuild/${action}`).send(body);
   return { app, store, call, verifyPreflight };
@@ -329,5 +336,46 @@ describe("durable rebuild operator admission", () => {
     await store.gateways.assignments.patch(from, uid, { epoch: 5 });
     await call("confirm", { ...selection, previewId: preview.body.previewId }).expect(409);
     expect(await store.journal.operations.listForUid(uid, { kind: "migrate-user" })).toEqual([]);
+  });
+});
+
+
+describe("active Builder owner authorization", () => {
+  it("binds approval to an exact active owner release and source before preparing or switching", async () => {
+    const { app, store, verifyPreflight } = fixture(evidence, true, false, true);
+    const ownerRequest = (verb: "get" | "post", action: string) => request(app)[verb](`/owner/${action}`).set("x-test-operator", uid);
+    await ownerRequest("get", "source").expect(200, { sourceGatewayId: from, sourceAssignmentEpoch: 4,
+      running: { payloadHash, openclawSourceSha: manifest.openclawSourceSha, openclawVersion: manifest.openclawVersion } });
+    await ownerRequest("post", "prepare").send({ sourceSha: manifest.sourceSha, manifestDigest: manifest.manifestDigest,
+      sourceGatewayId: from, sourceAssignmentEpoch: 4, sourcePayloadHash: "0".repeat(64) }).expect(409);
+    await ownerRequest("post", "preview").send({ ...selection, uid: "other-owner" }).expect(400);
+    expect(verifyPreflight).not.toHaveBeenCalled();
+    const preview = await ownerRequest("post", "preview").send(selection).expect(200);
+    const previewId = preview.body.previewId;
+    await ownerRequest("post", "confirm").send({ ...selection, previewId }).expect(202);
+    const operation = await store.journal.operations.get(previewId);
+    expect(operation).toMatchObject({ createdBy: uid, inputUid: uid, input: { ownerRequested: true, sourcePayloadHash: payloadHash } });
+    await ownerRequest("get", `operations/${previewId}`).expect(200);
+    await request(app).get(`/owner/operations/${previewId}`).set("x-test-operator", "owner-bob").expect(404);
+  });
+
+  it("prepares the server-selected target under the current owner and source lease", async () => {
+    const { app, store } = fixture(evidence, false, false, true);
+    const result = await request(app).post("/owner/prepare").set("x-test-operator", uid).send({
+      sourceSha: manifest.sourceSha, manifestDigest: manifest.manifestDigest,
+      sourceGatewayId: from, sourceAssignmentEpoch: 4, sourcePayloadHash: payloadHash,
+    }).expect(202);
+    expect(await store.gateways.roots.get(result.body.toGatewayId)).toMatchObject({
+      ownerUid: uid, builderSlug: slug, allocation: { leaseId: "one", generation: 1 },
+    });
+    expect(await store.fleetRegistry.get(result.body.toGatewayId)).toMatchObject({
+      vmHome: { durableRebuildCandidate: { uid, sourceGatewayId: from, sourceAssignmentEpoch: 4 } },
+    });
+  });
+
+  it("does not allow a signed-in owner without an active native Builder lease to preview", async () => {
+    const { app, verifyPreflight } = fixture(evidence);
+    await request(app).post("/owner/preview").set("x-test-operator", uid).send(selection).expect(403);
+    expect(verifyPreflight).not.toHaveBeenCalled();
   });
 });

@@ -21,6 +21,7 @@ import { createCloudLoggingSource } from "../cloud-logging-source.js";
 import { createConnectorSecretDecryptor } from "../connector-secret-decryption.js";
 import { createFleetInformer, type FleetInformer } from "../fleet-informer.js";
 import { spawnKubectl } from "../fleet-ingress.js";
+import { createBuilderOwnerProductReview } from "../middleware/builder-owner-rebuild-auth.js";
 import type { ObserveEphemeralNodeExclusion } from "../gateway-kubernetes-observation.js";
 import { startGatewayHeartbeatPoller, type GatewayHeartbeatPollerDeps } from "../gateway-heartbeat-poller.js";
 import { parseGiteaGatewayKeyGcMode, readFleetLiveKeyHolders, readLiveKeyHoldersReleasingDead, startGiteaGatewayKeyGc } from "../gitea-gateway-key-gc.js";
@@ -325,6 +326,7 @@ export function startControllerTasks<D extends ControllerTaskDeps>(controller: C
     listGatewayBuilds,
     ...controller.centralReleaseRouteDeps,
     verifyDurableRebuildPreflight,
+    reviewBuilderOwnerProduct: createBuilderOwnerProductReview(controller.namespace, spawnKubectl),
     platformArtifact, readInstalledSharedRelease,
     controllerStartedAt,
     provisioning: provisioning?.client ?? null,
