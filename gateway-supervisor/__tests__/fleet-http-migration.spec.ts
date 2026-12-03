@@ -6006,14 +6006,15 @@ describe("createResumeHandler", () => {
     let releaseClaim!: () => void;
     const claimPending = new Promise<void>(resolve => { releaseClaim = resolve; });
     const adapter = mkAdapter({ gitHost: mkGitHost({ registerKey: vi.fn(() => claimPending) }) });
-    const deps = mkDeps({ adapter });
+    const deps = mkDeps({ adapter, freshTargetResume: async () => false });
     const body = { migrationId: SAMPLE_QUIESCE.migrationId, slug: "chris" };
     const response = mkResponse();
     const resumed = createResumeHandler(deps)(
       mkRequest(body, { signature: signForPod(body.migrationId, JSON.stringify(body)) }), response.res, vi.fn(),
     );
     try {
-      expect(adapter.gitHost.registerKey).toHaveBeenCalledExactlyOnceWith("chris", "ssh-ed25519 LOCAL chris@gateway");
+      await vi.waitFor(() =>
+        expect(adapter.gitHost.registerKey).toHaveBeenCalledExactlyOnceWith("chris", "ssh-ed25519 LOCAL chris@gateway"));
       expect(adapter.resumeUser).not.toHaveBeenCalled();
       expect(deps.voiceMigration).not.toHaveBeenCalled();
     } finally {
