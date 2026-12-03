@@ -6,7 +6,7 @@ import { userDeletionRetirementOperationId } from "./user-ops/user-gateway-retir
 
 function stoppedBuilderOwner(runtime: FleetRegistryRecord): string | undefined {
   const { vm } = runtime;
-  if (runtime.lifecycle !== "failed" || runtime.runtime !== "gce-vm" || !vm?.instanceId ||
+  if (!vm?.instanceId ||
       !/^\d+$/u.test(vm.instanceId) || !["SUSPENDED", "TERMINATED"].includes(vm.status ?? "")) return;
   try {
     const candidate = readDurableRebuildCandidateHome(runtime);
@@ -36,7 +36,8 @@ function deletionRetiredGateway(job: UserDeletionJob | null, uid: string, gatewa
 
 export async function isDeletionOwnedBuilderCustody(store: PlatformStateStore, runtime: FleetRegistryRecord, revision: Revision): Promise<boolean> {
   const { gatewayId, retiredAt } = runtime;
-  if (!retiredAt || !Number.isSafeInteger(retiredAt) || retiredAt < 0) return false;
+  if (runtime.lifecycle !== "failed" || runtime.runtime !== "gce-vm" ||
+      !retiredAt || !Number.isSafeInteger(retiredAt) || retiredAt < 0) return false;
   const uid = stoppedBuilderOwner(runtime);
   if (!uid) return false;
   return store.transaction({ label: "fleet-inventory.deletion-owned-builder", readOnly: true }, async tx => {
