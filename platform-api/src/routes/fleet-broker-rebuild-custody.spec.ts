@@ -91,6 +91,9 @@ function fixture({ checkpoint = false, stalePod = false, genericPreparation = fa
   app.use(createTenantEnforcementMiddleware({ readFlowGateway: async () => null, store, onDenied: async () => {} }));
   app.use("/internal/fleet", createFleetBrokerRoutes({ store, createBlobSignedUrl,
     readBlobMetadata: async () => ({ generation: "10", size: "4", md5Hash: "a".repeat(22) + "==" }) }));
+  app.get("/internal/gitea/user-pubkeys", (_req, res) => { res.status(204).end(); });
+  app.post("/internal/gitea/ensure-user", (_req, res) => { res.status(204).end(); });
+  app.post("/internal/gitea/archive-repo", (_req, res) => { res.status(204).end(); });
   return { app, store, createBlobSignedUrl };
 }
 
@@ -109,6 +112,18 @@ describe("Builder rebuild broker custody", () => {
     await request(app).post("/internal/fleet/system-config-status")
       .send({ gatewayId: source, revisionId: source, status: { state: "clean", acceptedCommit: sha } }).expect(204);
     expect((await store.fleetRegistry.get(source))?.heartbeat.configStatus?.acceptedCheckpoint).toBeUndefined();
+  });
+
+  it("limits held Builder Git access to the dispatched restore and its own prerequisites", async () => {
+    const ready = fixture();
+    const listed = await request(ready.app).get("/internal/gitea/user-pubkeys").query({ slug: "alice" });
+    expect(listed.status).toBe(204);
+    await request(ready.app).post("/internal/gitea/ensure-user").send({ slug: "alice" }).expect(204);
+    await request(ready.app).get("/internal/gitea/user-pubkeys").query({ slug: "betty" }).expect(403);
+    await request(ready.app).post("/internal/gitea/archive-repo").send({ org: "alice", repo: "workspace" }).expect(403);
+    for (const invalid of [{ genericPreparation: true }, { stalePod: true }, { foreignFence: true }, { changedEdge: true }]) {
+      await request(fixture(invalid).app).get("/internal/gitea/user-pubkeys").query({ slug: "alice" }).expect(403);
+    }
   });
 
   it("denies ordinary owner bootstrap and full snapshots before assignment but admits the dispatched fresh restore", async () => {

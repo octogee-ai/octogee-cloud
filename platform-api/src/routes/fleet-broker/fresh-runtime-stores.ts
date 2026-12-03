@@ -272,17 +272,45 @@ export async function readFreshRebuildRestoreSubject(
   store: PlatformStateStore, bound: GatewayBinding, slug: string,
 ): Promise<string | null> {
   return store.transaction({ label: "fleet-broker.fresh-rebuild-blob-read", readOnly: true }, async tx => {
-    const [root, runtime] = await Promise.all([tx.gateways.roots.get(bound.gatewayId), tx.fleetRegistry.get(bound.gatewayId)]);
-    if (!root || !runtime || !bound.podUid) return null;
-    const uid = root.gatewayClass === "shared" ? (await tx.users.records.findBySlug(slug))?.uid : root.ownerUid;
-    const now = Date.now();
-    if (!uid || ![currentTargetProfile(root, uid, slug, bound), targetWriterIsCurrent(root, runtime, bound, now)].every(Boolean)) return null;
-    const restore = await readFreshBlobRestore(tx, bound, uid, slug);
-    if (!restore) return null;
-    const { operation, user, assignment, scope } = restore;
-    if (![operation.input.durableRebuild === true, admittedFreshStoreMode(operation, user?.gateway?.gatewayId, assignment?.state, bound, root),
-      await plannedRuntimeIsCurrent(tx, root, runtime, restore, now)].every(Boolean)) return null;
-    return await freshStoreSourceExcluded(tx, scope, bound, operation) ? uid : null;
+    const runtime = await tx.fleetRegistry.get(bound.gatewayId);
+    return runtime ? freshRebuildRestoreSubject(tx, bound, slug, runtime) : null;
+  });
+}
+
+async function freshRebuildRestoreSubject(
+  tx: PlatformStateTransaction, bound: GatewayBinding, slug: string, runtime: FleetRegistryRecord,
+): Promise<string | null> {
+  const root = await tx.gateways.roots.get(bound.gatewayId);
+  if (!root || !bound.podUid) return null;
+  const uid = root.gatewayClass === "shared" ? (await tx.users.records.findBySlug(slug))?.uid : root.ownerUid;
+  const now = Date.now();
+  if (!uid || ![currentTargetProfile(root, uid, slug, bound), targetWriterIsCurrent(root, runtime, bound, now)].every(Boolean)) return null;
+  const restore = await readFreshBlobRestore(tx, bound, uid, slug);
+  if (!restore) return null;
+  const { operation, user, assignment, scope } = restore;
+  if (![operation.input.durableRebuild === true, admittedFreshStoreMode(operation, user?.gateway?.gatewayId, assignment?.state, bound, root),
+    await plannedRuntimeIsCurrent(tx, root, runtime, restore, now)].every(Boolean)) return null;
+  return await freshStoreSourceExcluded(tx, scope, bound, operation) ? uid : null;
+}
+
+const FRESH_RESTORE_GIT_ACTIONS = new Set([
+  "GET /internal/gitea/user-pubkey",
+  "GET /internal/gitea/user-pubkeys",
+  "GET /internal/gitea/repo-exists",
+  "POST /internal/gitea/ensure-user",
+  "POST /internal/gitea/ensure-org",
+  "POST /internal/gitea/ensure-system-config-repo",
+  "POST /internal/gitea/ensure-project-coach-repo",
+]);
+
+export async function readHeldBuilderGitAccess(
+  store: PlatformStateStore, bound: GatewayBinding, slug: string, action: string,
+): Promise<"ordinary" | "restore" | "denied"> {
+  return store.transaction({ label: "fleet-broker.held-builder-git-access", readOnly: true }, async tx => {
+    const runtime = await tx.fleetRegistry.get(bound.gatewayId);
+    if (!runtime || readDurableRebuildCandidateHome(runtime)?.phase !== "preparing") return "ordinary";
+    if (!FRESH_RESTORE_GIT_ACTIONS.has(action)) return "denied";
+    return await freshRebuildRestoreSubject(tx, bound, slug, runtime) ? "restore" : "denied";
   });
 }
 
