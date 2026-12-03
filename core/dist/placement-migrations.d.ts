@@ -77,6 +77,15 @@ interface RepairedPostgresSourceObservation {
     now: number;
 }
 export declare function repairedPostgresSourceConverged(input: RepairedPostgresSourceObservation): boolean;
+export interface SharedReplacementSupersession {
+    readonly kind: "shared-pool-replacement";
+    readonly targetGatewayId: string;
+    readonly replacementUpdatedAt: number;
+    readonly sourceAssignmentEpoch: number;
+    readonly at: number;
+    readonly auditId: string;
+}
+export declare function hasNoActiveSharedPlacementFence(tx: PlatformStateTransaction, user: PlatformUserRecord): Promise<boolean>;
 export declare function rearmCompensatedNativeReturn(now: number, transaction: PlatformStateTransaction, user: Stored<PlatformUserRecord> | null, request: EnqueuePlacementMigrationRequest, operation: Stored<OperationRecord>): Promise<OperationPatch>;
 export type EnqueuePlacementMigrationOutcome = "created" | "rearmed" | "already-enqueued";
 export declare function enqueuePlacementMigrationInTransaction(transaction: PlatformStateTransaction, context: PlacementMigrationEnqueueContext, request: EnqueuePlacementMigrationRequest, admit?: () => Promise<void>): Promise<EnqueuePlacementMigrationOutcome>;

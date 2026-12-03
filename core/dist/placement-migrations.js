@@ -1,3 +1,4 @@
+import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
@@ -8,6 +9,7 @@ import { builderReturnOperationId, isUserReturnOperationIdFor } from "@octogee/s
 import { nativeReturnTargetDenied, nativeReturnTargetExclusionId } from "./native-return-target-deny.js";
 import { excludedDisklessActivation, excludedDisklessWriter } from "./isolated-gateway-lifecycle/ephemeral-recovery-state.js";
 import { builderHasPreparedRebuildDestination } from "./environment-builder-rollout.js";
+import { unsettledUserFences } from "./gateway-schedule-checkpoint.js";
 import { readSharedGatewayPoolConfigInStore } from "./shared-gateway-pool-read.js";
 export const PLACEMENT_MIGRATION_KIND = "migrate-user";
 export const PLACEMENT_MIGRATION_ACTOR = "glm-controller-placement-policy";
@@ -500,6 +502,79 @@ async function assertSharedDrainAuthority(transaction, request) {
         throw new SharedDrainSupersededError(request.fromGatewayId, `it is paired with ${pairedTargetGatewayId}`);
     }
 }
+export async function hasNoActiveSharedPlacementFence(tx, user) {
+    const { pendingNativeSchedulerRetirement: rawRetirement, ...fences } = user.fences;
+    if (unsettledUserFences(fences).length)
+        return false;
+    if (rawRetirement === undefined)
+        return true;
+    const retired = record(rawRetirement);
+    if (!retired)
+        return false;
+    const { uid, slug, returnOperationId, migrationId, sourceGatewayId, sharedGatewayId, instanceName, instanceId, zone, homeDiskId, homeDiskSource, completedAt, cutoverCommittedAt } = retired;
+    if (![returnOperationId, migrationId, sourceGatewayId, sharedGatewayId, instanceName, instanceId, zone, homeDiskId, homeDiskSource]
+        .every(value => typeof value === "string" && value.length > 0))
+        return false;
+    const home = user.home.homeDisk;
+    if (uid !== user.uid || slug !== user.slug || home?.id !== homeDiskId || home?.source !== homeDiskSource ||
+        typeof cutoverCommittedAt !== "number" || !Number.isFinite(cutoverCommittedAt) || cutoverCommittedAt <= 0 ||
+        typeof completedAt !== "number" || !Number.isFinite(completedAt) || completedAt < cutoverCommittedAt)
+        return false;
+    const operation = await tx.journal.operations.get(returnOperationId);
+    if (operation === null)
+        return true;
+    const handoff = operation.schedulerHandoff;
+    return operation.kind === "migrate-user" && operation.status === "succeeded" && operation.cutoverCommittedAt === cutoverCommittedAt &&
+        operation.input.uid === uid && operation.input.fromGatewayId === sourceGatewayId && operation.input.toGatewayId === sharedGatewayId &&
+        !!handoff && handoff.migrationId === migrationId && handoff.uid === uid && handoff.slug === slug &&
+        handoff.fromGatewayId === sourceGatewayId && handoff.toGatewayId === sharedGatewayId;
+}
+function replacementSupersession(operation) {
+    const marker = operation.supersededBy;
+    if (marker?.kind !== "shared-pool-replacement" || typeof marker.auditId !== "string" || !marker.auditId ||
+        typeof marker.targetGatewayId !== "string" || !marker.targetGatewayId.startsWith("shared-") ||
+        !Number.isSafeInteger(marker.replacementUpdatedAt) || !Number.isSafeInteger(marker.sourceAssignmentEpoch) ||
+        !Number.isSafeInteger(marker.at) || marker.at !== operation.completedAt)
+        return null;
+    return marker;
+}
+function replacementAuditMatches(audit, operation, marker) {
+    return audit?.actor === PLACEMENT_MIGRATION_ACTOR && audit.status === "completed" && audit.outcome === "completed" &&
+        audit.completedAt === marker.at && isDeepStrictEqual(audit.mutation, {
+        kind: marker.kind, operationId: operation.id, sourceAssignmentEpoch: marker.sourceAssignmentEpoch,
+        replacementTargetGatewayId: marker.targetGatewayId, replacementUpdatedAt: marker.replacementUpdatedAt,
+    });
+}
+async function assertReplacementReplay(transaction, user, request, existing) {
+    const { uid, builderSlug, fromGatewayId, toGatewayId } = request;
+    const marker = replacementSupersession(existing);
+    const denied = () => new PlacementMigrationAuthorityError("superseded Shared placement no longer has exact replay authority");
+    if (!marker || request.sharedDrain?.pairedTargetGatewayId !== toGatewayId || request.source !== CONTINUOUS_PLACEMENT_SOURCE ||
+        ![fromGatewayId, toGatewayId].every(id => id.startsWith("shared-")) || marker.targetGatewayId === toGatewayId ||
+        existing.origin !== "automatic" || existing.createdBy !== PLACEMENT_MIGRATION_ACTOR ||
+        existing.status !== "failed" || existing.startedAt !== null || existing.steps.length !== 0 ||
+        !user || user.gateway?.gatewayId !== fromGatewayId || !accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle }) ||
+        !await hasNoActiveSharedPlacementFence(transaction, user))
+        throw denied();
+    const [audit, assignments, source, target, scaler, tasks] = await Promise.all([
+        transaction.journal.audits.get(marker.auditId), transaction.gateways.assignments.listForUid(uid),
+        transaction.gateways.roots.get(fromGatewayId), transaction.gateways.roots.get(toGatewayId),
+        transaction.controllerState.sharedPoolScaler.get(), transaction.migrationTasks.listByStatus(["running"]),
+    ]);
+    const assignment = assignments[0];
+    const pairs = scaler?.replacements.filter(pair => pair.sourceGatewayId === fromGatewayId);
+    if (!replacementAuditMatches(audit, existing, marker) || assignments.length !== 1 || !retrySourceAssignmentMatches(assignment ?? null, request) ||
+        assignment?.slug !== builderSlug || assignment.epoch !== marker.sourceAssignmentEpoch || assignment.updatedByOperationId === existing.id ||
+        continuousPlacementMigrationOperationId({ ...request, sourceAssignmentEpoch: marker.sourceAssignmentEpoch }) !== existing.id ||
+        !sharedReplacementReady(source, target) || pairs?.length !== 1 || pairs[0]?.targetGatewayId !== toGatewayId ||
+        pairs[0].updatedAt <= marker.replacementUpdatedAt || tasks.some(task => task.slug === builderSlug))
+        throw denied();
+}
+function sharedReplacementReady(source, target) {
+    return source?.gatewayClass === "shared" && source.desiredStatus === "draining" && !source.retirementClaim && !source.runtimeRestartFence &&
+        target?.gatewayClass === "shared" && target.desiredStatus === "running" && !target.retirementClaim && !target.runtimeRestartFence &&
+        typeof target.liveRelease === "number" && target.liveRelease > 0 && target.liveRelease === target.desiredRelease;
+}
 function supersededSharedDrainMoveCanRearm(data, request) {
     return request.sharedDrain !== undefined &&
         data.status === "failed" &&
@@ -596,6 +671,13 @@ export async function rearmCompensatedNativeReturn(now, transaction, user, reque
 }
 async function placementMigrationRearm(context, transaction, userRecord, request, existing) {
     const data = existing;
+    if (existing.supersededBy?.kind === "shared-pool-replacement") {
+        if (!existingPlacementMigrationMatchesDemand(data, request))
+            throw new TerminalPlacementMigrationConflictError(request.operationId, existing.status);
+        await assertReplacementReplay(transaction, userRecord, request, existing);
+        return { ...rearmedPlacementMigrationPatch(), supersededBy: CLEAR, attempts: CLEAR, firstStartedAt: CLEAR,
+            attemptHistory: CLEAR, stallPark: CLEAR, queuedAt: CLEAR };
+    }
     if (existing.input.compensatingNativeReturn !== undefined) {
         return rearmCompensatedNativeReturn(context.now, transaction, userRecord, request, existing);
     }
@@ -769,6 +851,7 @@ export async function enqueuePlacementMigrationInTransaction(transaction, contex
     await transaction.journal.operations.patch(request.operationId, rearm, {
         status: [existing.status],
         startedAt: existing.startedAt,
+        revision: existing.revision,
     });
     return "rearmed";
 }

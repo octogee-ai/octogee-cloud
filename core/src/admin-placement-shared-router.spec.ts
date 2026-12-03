@@ -961,6 +961,35 @@ describe("POST /users/:uid/placement-migrations", () => {
     });
   });
 
+  it("rearms a superseded Shared move when its exact pair and source epoch are selected again", async () => {
+    seed({ ...pool(), [`gateways/${SOURCE}`]: sharedRoot(SOURCE, { desiredStatus: "draining" }),
+      "glmControllerState/sharedPoolScaler": { schemaVersion: 1, actionSequence: 10, lastActionAt: NOW,
+        replacements: [{ sourceGatewayId: SOURCE, targetGatewayId: TARGET, updatedAt: NOW }] } });
+    const body = enqueueBody({ sharedDrain: { pairedTargetGatewayId: TARGET } });
+    await enqueue(body).expect(200);
+    const path = `glmOperations/${PLACEMENT}`;
+    const store = createDocumentFixtureStore(records);
+    const audit = buildOperationAuditIntent({
+      actor: "glm-controller-placement-policy", forced: false, what: "Close superseded Shared placement",
+      why: "A newer replacement superseded an intent without runtime effects", target: { uid: UID },
+      preActionStatus: { attempts: 1 }, mutation: {
+        kind: "shared-pool-replacement", operationId: PLACEMENT, sourceAssignmentEpoch: 3,
+        replacementTargetGatewayId: OTHER_TARGET, replacementUpdatedAt: NOW - 5,
+      }, now: () => NOW - 3,
+    });
+    await store.journal.audits.create({ ...audit.document, id: audit.id, status: "completed", lifecycleStage: "action-completed",
+      actionClaimId: audit.id, actionStartedAt: NOW - 3, actionRecoveryCount: 0, completedAt: NOW - 3, outcome: "completed" });
+    records.set(path, { ...records.get(path), status: "failed", completedAt: NOW - 3,
+      supersededBy: {kind:"shared-pool-replacement", targetGatewayId:OTHER_TARGET, sourceAssignmentEpoch:3,
+        replacementUpdatedAt:NOW - 5, at:NOW - 3, auditId:audit.id},
+      attempts: 1, firstStartedAt: NOW - 10, attemptHistory: [], stallPark: {parkedAt:NOW - 8} });
+    const result = await enqueue(body).expect(200);
+    expect(result.body.outcome).toBe("rearmed");
+    const row = records.get(path)!;
+    expect(row.status).toBe("pending");
+    for (const key of ["supersededBy", "attempts", "firstStartedAt", "attemptHistory", "stallPark"]) expect(row[key]).toBeUndefined();
+  });
+
   it("creates a drain move while the source drains", async () => {
     seed({ ...pool(), [`gateways/${SOURCE}`]: sharedRoot(SOURCE, { desiredStatus: "draining" }) });
 
