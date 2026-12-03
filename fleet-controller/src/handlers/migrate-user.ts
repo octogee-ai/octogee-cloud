@@ -1,3 +1,4 @@
+import { probeRestoreStartupReadiness } from "../lib/restore-startup-readiness.js";
 import { readInitialSharedConfigSource } from "../lib/initial-shared-config.js";
 import { isDeepStrictEqual } from "node:util";
 import { armAutomaticSharedRebuild, beginAutomaticSharedExclusion, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion,
@@ -1132,6 +1133,10 @@ async function gatewayClient(deps: MigrateUserDeps, gatewayIds: string[], allowU
   const urls = new Map(await Promise.all(
     gatewayIds.map(async (gatewayId) => [gatewayId, (allowUnready ? await deps.resolveGatewayUrl(gatewayId, { allowUnready }) : await deps.resolveGatewayUrl(gatewayId))] as const),
   ));
+  return clientForResolvedGateways(deps, urls);
+}
+
+function clientForResolvedGateways(deps: MigrateUserDeps, urls: ReadonlyMap<string, string>): MigrationClient {
   return deps.buildClient((transportId) => {
     const url = urls.get(transportId);
     if (!url) throw new Error(`migration client called with unexpected gatewayId: ${transportId}`);
@@ -2976,13 +2981,27 @@ async function checkpointPlannedSource(
   }
 }
 
+async function restorePlannedTarget(
+  client: MigrationClient, request: Parameters<MigrationClient["restoreTarget"]>[0], endpoint: string,
+  assertProbeAuthority: () => Promise<boolean>,
+) {
+  try {
+    return await client.restoreTarget(request);
+  } catch (error) {
+    if (!(error instanceof MigrationTransportError) || !await assertProbeAuthority().catch(() => false)) throw error;
+    const readiness = await probeRestoreStartupReadiness(endpoint);
+    throw new MigrationTransportError(`${error.message}; ${readiness}`, { cause: error });
+  }
+}
+
 async function restorePlannedDestination(
   deps: MigrateUserDeps, rebuild: PlannedRebuildDeps, input: DurableRebuildRequest,
   recovery: DurableRebuildRestore, ctx: OperationContext,
 ): Promise<OperationResult["output"]> {
   const { uid, slug, fromGatewayId, toGatewayId: gatewayId, operationId } = input;
   const migrationId = deps.genMigrationId(operationId);
-  const client = await gatewayClient(deps, [gatewayId], true);
+  const endpoint = await deps.resolveGatewayUrl(gatewayId, { allowUnready: true });
+  const client = clientForResolvedGateways(deps, new Map([[gatewayId, endpoint]]));
   const snapshot = await readDisklessCompleteSnapshot(deps, { uid, slug, toGatewayId: gatewayId }, recovery.restorePending ? fromGatewayId : undefined);
   const scheduleRequest = { migrationId, slug, gatewayId };
   const plan = planDisklessScheduleRecovery({ snapshot: recovery.schedule, migrationId, requesterProfileId: null,
@@ -2995,15 +3014,19 @@ async function restorePlannedDestination(
   }
   if (recovery.restorePending) {
     await ctx.withUserRestoreFence!({ uid, slug, gatewayId, fromGatewayId, assignmentEpoch: recovery.targetEpoch, resume: true }, async () => {
-      const authority = await deps.readDisklessRestoreAuthority?.({ uid, slug, gatewayId });
+      const readAuthority = () => deps.readDisklessRestoreAuthority?.({ uid, slug, gatewayId });
+      const authority = await readAuthority();
       if (!plannedRestoreAuthorityMatches(authority, input, migrationId, recovery.targetEpoch)) {
         throw new Error("durable rebuild target does not own its dispatched restore");
       }
       await assertPlannedTargetBuild(deps, input, authority);
-      const restored = await reportNativeReturnStep(deps, ctx, "restore-target", () => client.restoreTarget({
+      const restored = await reportNativeReturnStep(deps, ctx, "restore-target", () => restorePlannedTarget(client, {
         ...scheduleRequest, uid, resume: true, snapshot: { ...snapshot, gatewayId, restoreAuthority: authority, runtimeMutationFenced: true },
         freshRuntimeStores: true, workspaceCommits: recovery.workspaceCommits,
         expectedSystemConfigCommit: recovery.expectedSystemConfigCommit,
+      }, endpoint, async () => {
+        await ctx.assertActiveClaim!(true);
+        return isDeepStrictEqual(await readAuthority(), authority);
       }));
       if (!restored.restored || restored.migrationId !== migrationId || restored.slug !== slug) {
         throw new Error("durable rebuild target did not acknowledge its restore");

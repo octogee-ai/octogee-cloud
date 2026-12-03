@@ -1,3 +1,4 @@
+import { OpenclawWireError } from "@octogee/shared/types/openclaw-wire-core";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -2851,6 +2852,20 @@ describe("in-pod gateway heartbeat", () => {
     expect(sleep).toHaveBeenNthCalledWith(2, 1_000);
   });
 
+  it("bounds private Native RPC admission despite a healthy HTTP endpoint", async () => {
+    let tick = 0;
+    const probeAdmission = vi.fn(async () => {
+      throw new OpenclawWireError("rpc-error", "startup sidecars pending", {
+        serverCode: "UNAVAILABLE", details: { reason: "startup-sidecars" },
+      });
+    });
+    await expect(waitForOpenClawHealthz({
+      probeHealthz: async () => true, probeAdmission, timeoutMs: 2_000, now: () => tick,
+      sleep: async ms => { tick += ms; },
+    })).rejects.toThrow("OpenClaw healthz did not answer within 2000ms");
+    expect(probeAdmission).toHaveBeenCalledTimes(3);
+  });
+
   it("uses lightweight local health without opening an authenticated RPC on every probe", async () => {
     const probeHealthz = vi.fn(async () => true);
 
@@ -3319,6 +3334,50 @@ describe("fresh Builder restore process", () => {
     expect(gate.claimTargetCompletion).toHaveBeenCalledWith(request);
   });
 
+  it("permits a cold first restore without model or Dashboard readiness and preserves held effects", async () => {
+    const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" };
+    const events: string[] = [];
+    const state: SurgeOpenClawProcessGateState = {
+      ...request, version: 1, podUid: request.targetPodUid, role: "target", mode: "held", phase: "held",
+    };
+    const gate = {
+      status: async () => state,
+      claimTargetCompletion: vi.fn(async () => { events.push("claim"); return state; }),
+      permit: vi.fn(async () => { events.push("permit"); return state; }),
+    };
+    await expect(permitFreshBuilderRestore({
+      gate, request,
+      assertHeldConfig: async () => { events.push("safe cold baseline"); },
+      waitForNative: async () => { events.push("authenticated Native"); },
+      assertQuietConfig: async () => { events.push("effects still held"); },
+    })).resolves.toBeUndefined();
+    expect(events).toEqual(["safe cold baseline", "claim", "permit", "authenticated Native", "effects still held"]);
+  });
+
+  it("replays the completed held mount with Native RPC and without pre-ACK model credentials", async () => {
+    const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" };
+    const gate = {
+      status: async (): Promise<SurgeOpenClawProcessGateState> => ({
+        ...request, version: 1, podUid: request.targetPodUid, role: "target", mode: "permitted", phase: "running",
+      }),
+      claimTargetCompletion: vi.fn(),
+      permit: vi.fn(),
+    };
+    const nativeRpc = vi.fn(async () => {});
+    const assertHeldConfig = vi.fn(async () => {});
+    await expect(permitFreshBuilderRestore({
+      gate, request, assertHeldConfig, waitForNative: nativeRpc, assertQuietConfig: assertHeldConfig,
+    })).resolves.toBeUndefined();
+    expect(nativeRpc).toHaveBeenCalledOnce();
+    expect(assertHeldConfig).toHaveBeenCalledOnce();
+    expect(gate.claimTargetCompletion).not.toHaveBeenCalled();
+    expect(gate.permit).not.toHaveBeenCalled();
+    assertHeldConfig.mockRejectedValueOnce(new Error("cron is enabled"));
+    await expect(permitFreshBuilderRestore({
+      gate, request, assertHeldConfig, waitForNative: nativeRpc, assertQuietConfig: assertHeldConfig,
+    })).rejects.toThrow("cron is enabled");
+  });
+
   it("waits for a matching released target without changing its gate", async () => {
     const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" };
     const gate = {
@@ -3335,6 +3394,13 @@ describe("fresh Builder restore process", () => {
     expect(assertHeldConfig).not.toHaveBeenCalled();
     expect(gate.claimTargetCompletion).not.toHaveBeenCalled();
     expect(gate.permit).not.toHaveBeenCalled();
+    const waitForMountedReplayNative = vi.fn(async () => {});
+    assertHeldConfig.mockRejectedValue(new Error("serving cron is enabled"));
+    await expect(permitFreshBuilderRestore({
+      gate, request, assertHeldConfig, waitForNative: waitForMountedReplayNative, assertQuietConfig: assertHeldConfig,
+    })).resolves.toBeUndefined();
+    expect(waitForMountedReplayNative).toHaveBeenCalledOnce();
+    expect(assertHeldConfig).not.toHaveBeenCalled();
     await expect(permitFreshBuilderRestore({
       gate, request: { ...request, migrationId: "another-move" }, assertHeldConfig, waitForNative,
     })).rejects.toThrow("does not own the target reservation");
