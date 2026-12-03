@@ -27,11 +27,24 @@ const controlDispatcher = new Agent({ headersTimeout: 0, bodyTimeout: 0 });
 const DEFAULT_WORKER_ID = `glm-${randomUUID()}`;
 const MIGRATION_TRANSFER_USER = "migration";
 
-export const fetchFleetMigrationRequest: typeof globalThis.fetch = (input, init) => {
-  const url = input instanceof Request ? input.url : input;
-  if (!new URL(url).pathname.startsWith("/resume-restore/")) return globalThis.fetch(input, init);
-  const options = { ...init, dispatcher: controlDispatcher };
-  return globalThis.fetch(input, options);
+export const fetchFleetMigrationRequest: typeof globalThis.fetch = async (input, init) => {
+  if (input instanceof Request || typeof init?.body !== "string" ||
+      !new URL(input).pathname.startsWith("/resume-restore/")) {
+    return globalThis.fetch(input, init);
+  }
+  const response = await undiciFetch(input, {
+    method: init.method,
+    headers: Object.fromEntries(new Headers(init.headers)),
+    body: init.body,
+    signal: init.signal,
+    redirect: init.redirect,
+    dispatcher: controlDispatcher,
+  });
+  return new Response(response.body as ReadableStream<Uint8Array> | null, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: Object.fromEntries(response.headers),
+  });
 };
 
 export interface CommandResult {
