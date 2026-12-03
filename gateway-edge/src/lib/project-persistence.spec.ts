@@ -2,7 +2,7 @@ import { mkdtemp, mkdir, rename, rm, symlink, writeFile } from "node:fs/promises
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { persistBuilderWorkspaceCheckpoint, persistUserProjects } from "./project-persistence.js";
+import { observeBuilderWorkspaceCheckpoint, persistBuilderWorkspaceCheckpoint, persistUserProjects } from "./project-persistence.js";
 import { writeProjectRestoreReady } from "@octogee/core/project-asset-state";
 import type { FleetBrokerProjectRestore } from "@octogee/shared/types/fleet-broker";
 import { logger } from "@octogee/core/http/logging";
@@ -295,7 +295,7 @@ describe.skipIf(process.platform !== "linux")("Persistent Builder workspace chec
 
   it("publishes the clean durable workspace and normally saved projects at the exact Builder epoch", async () => {
     const d = checkpointDeps();
-    await expect(persistBuilderWorkspaceCheckpoint({ root, slug: "builder" }, d)).resolves.toEqual({ projects: 1 });
+    await expect(observeBuilderWorkspaceCheckpoint({ root, slug: "builder" }, d)).resolves.toEqual({ projects: 1 });
     expect(d.commit).toHaveBeenCalledOnce();
     expect(d.commit.mock.calls[0][0]).toBe(path.join(root, "builder/projects/demo"));
     expect(d.recordCheckpoint).toHaveBeenCalledWith({
@@ -306,7 +306,7 @@ describe.skipIf(process.platform !== "linux")("Persistent Builder workspace chec
   it("retains ordinary project save and never publishes a dirty or unpushed workspace", async () => {
     const d = checkpointDeps();
     d.readWorkspaceCommit.mockResolvedValue(null);
-    await expect(persistBuilderWorkspaceCheckpoint({ root, slug: "builder", requireWorkspaceCheckpoint: true }, d)).rejects.toThrow(/workspace.*pending/i);
+    await expect(persistBuilderWorkspaceCheckpoint({ root, slug: "builder" }, d)).rejects.toThrow(/workspace.*pending/i);
     expect(d.commit).toHaveBeenCalledOnce();
     expect(d.recordCheckpoint).not.toHaveBeenCalled();
   });
@@ -314,14 +314,14 @@ describe.skipIf(process.platform !== "linux")("Persistent Builder workspace chec
   it("still acknowledges ordinary project autosave while personal files are pending", async () => {
     const d = checkpointDeps();
     d.readWorkspaceCommit.mockResolvedValue(null);
-    await expect(persistBuilderWorkspaceCheckpoint({ root, slug: "builder" }, d)).resolves.toEqual({ projects: 1 });
+    await expect(observeBuilderWorkspaceCheckpoint({ root, slug: "builder" }, d)).resolves.toEqual({ projects: 1 });
     expect(d.commit).toHaveBeenCalledOnce();
     expect(d.recordCheckpoint).not.toHaveBeenCalled();
   });
 
   it("fails strict publication on GCS mismatch or a workspace revision that moves during verification", async () => {
     const d = checkpointDeps();
-    const flush = () => persistBuilderWorkspaceCheckpoint({ root, slug: "builder", requireWorkspaceCheckpoint: true }, d);
+    const flush = () => persistBuilderWorkspaceCheckpoint({ root, slug: "builder" }, d);
     d.verifyPinnedBlobs.mockRejectedValueOnce(new Error("generation mismatch"));
     await expect(flush()).rejects.toThrow(/generation mismatch/);
     expect(d.recordCheckpoint).not.toHaveBeenCalled();
@@ -341,7 +341,7 @@ describe.skipIf(process.platform !== "linux")("Persistent Builder workspace chec
     d.readUser.mockResolvedValue(user);
     d.verifyProjectHead.mockResolvedValue(false);
     d.commit.mockResolvedValue({ ok: true, result: { pushed: true, commit: project } });
-    await expect(persistBuilderWorkspaceCheckpoint({ root, slug: "builder", requireWorkspaceCheckpoint: true }, d))
+    await expect(persistBuilderWorkspaceCheckpoint({ root, slug: "builder" }, d))
       .rejects.toThrow(/project changed/i);
     expect(d.verifyProjectHead).toHaveBeenCalledWith(path.join(root, "builder/projects/demo"), repository, project);
     expect(d.verifyProjectHead.mock.invocationCallOrder[0]).toBeGreaterThan(d.verifyPinnedBlobs.mock.invocationCallOrder.at(-1)!);
@@ -353,7 +353,7 @@ describe.skipIf(process.platform !== "linux")("Persistent Builder workspace chec
   it("refuses to publish an otherwise successful project push without its canonical binding", async () => {
     const d = checkpointDeps();
     d.trustedGitea.mockReturnValue(false);
-    await expect(persistBuilderWorkspaceCheckpoint({ root, slug: "builder", requireWorkspaceCheckpoint: true }, d))
+    await expect(persistBuilderWorkspaceCheckpoint({ root, slug: "builder" }, d))
       .rejects.toThrow(/unique confirmed remote revision/);
     expect(d.recordCheckpoint).not.toHaveBeenCalled();
   });
@@ -365,7 +365,7 @@ describe.skipIf(process.platform !== "linux")("Persistent Builder workspace chec
       d.readUser.mockResolvedValue({ ...user, checkpointEpoch: 2 });
       return workspace;
     });
-    await expect(persistBuilderWorkspaceCheckpoint({ root, slug: "builder", requireWorkspaceCheckpoint: true }, d)).rejects.toThrow(/authority changed/);
+    await expect(persistBuilderWorkspaceCheckpoint({ root, slug: "builder" }, d)).rejects.toThrow(/authority changed/);
     expect(d.recordCheckpoint).not.toHaveBeenCalled();
   });
 });
