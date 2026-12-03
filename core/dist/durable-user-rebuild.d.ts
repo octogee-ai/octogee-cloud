@@ -1,7 +1,8 @@
 export { builderHasActiveEnvironmentRollout, builderHasDurableReleaseSelection, builderHasPreparedRebuildDestination } from "./environment-builder-rollout.js";
 import { type NativeScheduleCheckpoint, type RuntimeConfigRestoreOmission } from "@octogee/shared/types/fleet-controller";
+import { readDurableRebuildCandidateHome } from "./durable-rebuild-home.js";
 export { durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableRebuildPreparationExpired, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
-import type { OperationRecord, PlatformStateStore, PlatformStateTransaction, Stored } from "./platform-state/index.js";
+import type { GatewayRoot, OperationRecord, PlatformStateStore, PlatformStateTransaction, Stored } from "./platform-state/index.js";
 export declare class DurableRebuildApprovalChangedError extends Error {
     name: string;
 }
@@ -154,3 +155,76 @@ export declare function armAutomaticSharedRebuild(store: PlatformStateStore, cla
     };
 }, now?: number): Promise<void>;
 export declare function setAutomaticSharedSourceRollback(store: PlatformStateStore, claim: AutomaticSharedClaim, phase: "start" | "complete", now?: number): Promise<boolean>;
+export declare const PARKED_DURABLE_REBUILD_ROLLBACK_FENCE = "parked-durable-rebuild-rollback";
+export declare class DurableRebuildRollbackRefused extends Error {
+    name: string;
+}
+interface DurableRebuildRollbackPlan {
+    operationId: string;
+    uid: string;
+    sourceGatewayId: string;
+    targetGatewayId: string;
+    sourceAssignmentEpoch: number;
+    targetAssignmentEpoch: number;
+    parkedAt: number;
+}
+type DurableRebuildRollbackPhase = "armed" | "target-excluded" | "scheduler-resumed" | "ingress-resumed" | "complete";
+interface DurableRebuildRollbackReceipt {
+    plan: DurableRebuildRollbackPlan;
+    auditId: string;
+    phase: DurableRebuildRollbackPhase;
+    startedAt: number;
+    sourceRelease: number;
+    sourcePayloadHash: string;
+    sourceOpenClawBuild: string;
+    sourceStoreInventoryHash: string;
+    targetExclusion?: DurableRebuildRollbackExclusion;
+}
+interface DurableRebuildRollbackExclusion {
+    instanceId: string;
+    bootDiskId: string;
+    homeDiskId: string;
+    status: "TERMINATED";
+    observedAt: number;
+}
+interface DurableRebuildRollbackRequest {
+    operationId: string;
+    now: number;
+    approval?: Omit<DurableRebuildRollbackPlan, "operationId"> & {
+        actor: string;
+        reason: string;
+        auditId: string;
+    };
+}
+export declare function requestDurableRebuildRollback(tx: PlatformStateTransaction, { operationId, now, approval }: DurableRebuildRollbackRequest): Promise<DurableRebuildRollbackPlan>;
+export declare function hasDurableRebuildRollback(op: Pick<OperationRecord, "sourceRuntimeRecovery">): boolean;
+export declare function assertDurableRebuildRollbackClaimable(tx: PlatformStateTransaction, op: Stored<OperationRecord>): Promise<void>;
+export declare function readDurableRebuildRollback(store: PlatformStateStore, operationId: string, claimStartedAt: number): Promise<{
+    receipt: DurableRebuildRollbackReceipt;
+    input: DurableRebuildRequest;
+    user: Stored<import("./platform-state/users.js").PlatformUserRecord>;
+    source: Stored<GatewayRoot>;
+    target: Stored<GatewayRoot>;
+    sourceAssignment: Stored<import("@octogee/shared/types/gateway-releases").AssignmentDoc>;
+    targetAssignment: Stored<import("@octogee/shared/types/gateway-releases").AssignmentDoc> | undefined;
+    writers: {
+        source: DurableRebuildVm;
+        target: DurableRebuildVm;
+    };
+    disks: DurableRebuildDisks;
+    op: Stored<OperationRecord>;
+}>;
+export declare function recordDurableRebuildRollbackSourceBoot(store: PlatformStateStore, operationId: string, claimStartedAt: number, observed: DurableRebuildVm & {
+    status: "RUNNING";
+    startedAt: number;
+    internalIp: string;
+    provisioningModel: "SPOT" | "STANDARD" | null;
+}, now: number): Promise<void>;
+export declare function advanceDurableRebuildRollback(store: PlatformStateStore, { operationId, claimStartedAt, observedPhase, now, targetExclusion }: {
+    operationId: string;
+    claimStartedAt: number;
+    observedPhase: DurableRebuildRollbackPhase;
+    now: number;
+    targetExclusion?: DurableRebuildRollbackExclusion;
+}): Promise<void>;
+export declare function completedDurableRebuildRollback(op: OperationRecord, targetGatewayId: string, candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>): boolean;

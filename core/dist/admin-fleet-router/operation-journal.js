@@ -1,8 +1,8 @@
-import { isOperationAuditRecord, isOperationAuditRow, } from "@octogee/shared/types/glm";
+import { isOperationAuditRecord, isOperationAuditRow, isValidGatewayId, } from "@octogee/shared/types/glm";
 import { isUserReturnOperationIdFor } from "@octogee/shared/types/isolated-operation-ids";
 import { isSharedPoolSlotId } from "@octogee/shared/types/shared-gateway-pool";
 import { respondToAdminFleetMutationError } from "../admin-fleet-router.js";
-import { retryRolledBackSharedRebuild, SharedRebuildRetryRefused, SHARED_ROLLBACK_RETRY_MUTATION } from "../durable-user-rebuild.js";
+import { DurableRebuildRollbackRefused, requestDurableRebuildRollback, retryRolledBackSharedRebuild, SharedRebuildRetryRefused, SHARED_ROLLBACK_RETRY_MUTATION, } from "../durable-user-rebuild.js";
 import { FleetMutationIdempotencyError } from "../normal-fleet-mutation.js";
 import { placementOwnerRefusalBody } from "../placement-automation-owner.js";
 import { withActorEmails } from "../admin-journal-actor.js";
@@ -195,8 +195,88 @@ export function shapeOperationsHistoryRecord(id, data) {
     }
     return { id, ...data };
 }
+const DURABLE_REBUILD_ROLLBACK_PATH = "/operations/:id/rollback-durable-rebuild";
+const DURABLE_REBUILD_ROLLBACK_MUTATION = "rollback-durable-rebuild";
+function rollbackOperationId(value) {
+    return typeof value === "string" && /^rebuild-[a-f0-9]{64}$/u.test(value);
+}
+function rollbackNumber(value) {
+    return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+function rollbackOwnerUid(value) {
+    return typeof value === "string" && /^[^/]{1,128}$/u.test(value);
+}
+function rollbackApproval(input, id) {
+    if (typeof input !== "object" || input === null || Array.isArray(input) || Object.keys(input).length !== 7)
+        return null;
+    const { operationId, parkedAt, uid, sourceGatewayId, targetGatewayId, sourceAssignmentEpoch, targetAssignmentEpoch } = input;
+    if (operationId !== id || !rollbackOwnerUid(uid) ||
+        !isValidGatewayId(sourceGatewayId) || !isValidGatewayId(targetGatewayId) || sourceGatewayId === targetGatewayId ||
+        !rollbackNumber(sourceAssignmentEpoch) || !rollbackNumber(targetAssignmentEpoch) || !rollbackNumber(parkedAt))
+        return null;
+    return { operationId, parkedAt, uid, sourceGatewayId, targetGatewayId, sourceAssignmentEpoch, targetAssignmentEpoch };
+}
+function addDurableRebuildRollbackRoutes(router, store, mutate) {
+    function respondToRollbackError(error, req, res, next) {
+        if (error instanceof DurableRebuildRollbackRefused) {
+            res.status(409).json({ error: error.message });
+            return;
+        }
+        respondToAdminFleetMutationError(error, req, res, next);
+    }
+    router.get(DURABLE_REBUILD_ROLLBACK_PATH, async (req, res, next) => {
+        const operationId = req.params.id;
+        res.set("Cache-Control", "no-store");
+        if (!req.uid) {
+            res.status(403).json({ error: "Authenticated operator identity is required" });
+            return;
+        }
+        if (!rollbackOperationId(operationId)) {
+            res.status(400).json({ error: "An exact durable rebuild operation ID is required" });
+            return;
+        }
+        try {
+            const plan = await store.transaction({ label: "preview-durable-rebuild-rollback", readOnly: true }, tx => requestDurableRebuildRollback(tx, { operationId, now: Date.now() }));
+            res.json(plan);
+        }
+        catch (error) {
+            respondToRollbackError(error, req, res, next);
+        }
+    });
+    router.post(DURABLE_REBUILD_ROLLBACK_PATH, async (req, res, next) => {
+        const operationId = req.params.id;
+        const actor = req.uid;
+        const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
+        res.set("Cache-Control", "no-store");
+        if (!actor) {
+            res.status(403).json({ error: "Authenticated operator identity is required" });
+            return;
+        }
+        const plan = rollbackOperationId(operationId) ? rollbackApproval(req.body?.plan, operationId) : null;
+        if (!plan || !reason || reason.length > 500 || Object.keys(req.body).length !== 2) {
+            res.status(400).json({ error: "An exact rollback plan and reason are required" });
+            return;
+        }
+        const { operationId: approvedOperationId, ...approved } = plan;
+        try {
+            const result = await mutate({
+                req, what: "roll back a parked durable rebuild", why: reason, target: plan,
+                preActionStatus: { parkedAt: plan.parkedAt },
+                mutation: { kind: DURABLE_REBUILD_ROLLBACK_MUTATION, ...plan },
+                idempotencyScope: `${DURABLE_REBUILD_ROLLBACK_MUTATION}:${approvedOperationId}:${plan.parkedAt}`,
+                action: claim => store.transaction({ label: "request-durable-rebuild-rollback" }, tx => requestDurableRebuildRollback(tx, { operationId: approvedOperationId, now: Date.now(),
+                    approval: { ...approved, actor, reason, auditId: claim.auditId } })),
+            });
+            res.status(202).json(result);
+        }
+        catch (error) {
+            respondToRollbackError(error, req, res, next);
+        }
+    });
+}
 export function addAdminParkedOperationRoutes(router, deps, runAdminFleetMutation) {
     const { store } = deps;
+    addDurableRebuildRollbackRoutes(router, store, runAdminFleetMutation);
     router.get("/operations/parked", async (_req, res, next) => {
         try {
             const active = await store.journal.operations.listByStatus(["pending", "running"]);

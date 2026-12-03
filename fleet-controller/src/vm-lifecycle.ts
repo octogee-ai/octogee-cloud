@@ -1,6 +1,6 @@
 import { expiredRebuildPreparationRetirementId } from "./lib/rebuild-source-retirement.js";
 import { createHash } from "node:crypto";
-import { durableRebuildAllowsSourceHome, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
+import { PARKED_DURABLE_REBUILD_ROLLBACK_FENCE, durableRebuildAllowsSourceHome, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
 import { HELD_NATIVE_OFFLINE_SOURCE_FENCE_KIND } from "@octogee/core/fleet-state";
 import { isDeepStrictEqual } from "node:util";
 import { rearmRestoredHomeForDemand, restoreArchivedHome } from "./lib/archived-home-restore.js";
@@ -1636,9 +1636,10 @@ async function finishEnsuredVm(deps: VmLifecycleDeps, request: {
   return recordEnsuredVm(deps, gatewayId, spec, description);
 }
 
-async function hasHeldOfflineSourceFence(store: PlatformStateStore, gatewayId: string): Promise<boolean> {
+async function hasExclusiveNativeRecoveryVmFence(store: PlatformStateStore, gatewayId: string): Promise<boolean> {
   const root = await store.gateways.roots.get(gatewayId);
-  return root?.runtimeRestartFence?.kind === HELD_NATIVE_OFFLINE_SOURCE_FENCE_KIND;
+  const kind = root?.runtimeRestartFence?.kind;
+  return kind === HELD_NATIVE_OFFLINE_SOURCE_FENCE_KIND || kind === PARKED_DURABLE_REBUILD_ROLLBACK_FENCE;
 }
 
 async function readExpiredCandidateRetirement(store: PlatformStateStore, gatewayId: string, data: VmRuntimeFields | undefined) {
@@ -1690,7 +1691,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
   }
 
   async function startVm(gatewayId: string, description: GatewayVmDescription, verb: "started" | "restarted"): Promise<GatewayVmDescription> {
-    await assertNotHeldOfflineSource(gatewayId);
+    await assertNoExclusiveNativeRecoveryVmFence(gatewayId);
     const started = await deps.vm.start(description.name, description.zone);
     const after = (await deps.vm.describe(description.name, description.zone)) ?? description;
     deps.log(`[vm-gateway-runtime] ${gatewayId}: ${verb} ${description.name} -> ${after.status}${started.fellBackToStandard ? " (on-demand fallback)" : ""}`);
@@ -1698,7 +1699,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
   }
 
   async function wakeVm(gatewayId: string, description: GatewayVmDescription): Promise<GatewayVmDescription> {
-    await assertNotHeldOfflineSource(gatewayId);
+    await assertNoExclusiveNativeRecoveryVmFence(gatewayId);
     return description.status === "SUSPENDED" ? resumeVm(deps, gatewayId, description) : startVm(gatewayId, description, "started");
   }
 
@@ -1759,12 +1760,12 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     return stopped;
   }
 
-  async function assertNotHeldOfflineSource(gatewayId: string): Promise<void> {
-    if (await hasHeldOfflineSourceFence(deps.store, gatewayId)) throw new Error("Native VM is reserved for offline source custody");
+  async function assertNoExclusiveNativeRecoveryVmFence(gatewayId: string): Promise<void> {
+    if (await hasExclusiveNativeRecoveryVmFence(deps.store, gatewayId)) throw new Error("Native VM is reserved for offline source custody");
   }
 
   const ensureVm: VmLifecycle["ensureVm"] = async (gatewayId, image, ownerUid, bridge) => {
-    await assertNotHeldOfflineSource(gatewayId);
+    await assertNoExclusiveNativeRecoveryVmFence(gatewayId);
     return ensureBoundVm(deps, { gatewayId, image, ownerUid, bridge }, {
       assertNoneInFlight: (id, uid) => {
         pauses.assertNoneInFlight(id, uid);
@@ -1774,6 +1775,9 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
   };
 
   async function parkVm(gatewayId: string, opts: ParkVmOptions = {}): Promise<GatewayVmState | null> {
+    if ((await deps.store.gateways.roots.get(gatewayId))?.runtimeRestartFence?.kind === PARKED_DURABLE_REBUILD_ROLLBACK_FENCE) {
+      throw new Error("Native VM is reserved for durable rebuild rollback");
+    }
     pauses.assertNoneInFlight(gatewayId);
     await creations.inserted(gatewayId);
     const { data, vm } = await readVmRecord(deps.store, gatewayId);
@@ -1795,7 +1799,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
   }
 
   async function mayRecoverUnreachable(gatewayId: string, runtime: unknown, state: GatewayVmState | null): Promise<boolean> {
-    if (await hasHeldOfflineSourceFence(deps.store, gatewayId)) return false;
+    if (await hasExclusiveNativeRecoveryVmFence(deps.store, gatewayId)) return false;
     if (resolveGatewayRuntime(runtime) !== "gce-vm") return false;
     if (state?.stopReason && FLEET_CONTROLLER_STOP_REASONS.has(state.stopReason)) return false;
     return await deps.readDesiredStatus(gatewayId) === "running";
@@ -1842,7 +1846,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     }
     if (!(await recordVm(gatewayId, stateFrom(description, deps.now(), "preempted"), "preempted"))) return;
     if (retry) {
-      await assertNotHeldOfflineSource(gatewayId);
+      await assertNoExclusiveNativeRecoveryVmFence(gatewayId);
       description = await retrySpot(deps, description);
     }
     deps.log(`[vm-gateway-runtime] ${gatewayId}: ${description.name} was preempted (${description.status}); restarting`);
