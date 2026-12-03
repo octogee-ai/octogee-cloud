@@ -38,9 +38,67 @@ function fixture() {
     fleetRegistry: { get: vi.fn(async () => runtime) },
   } as unknown as GatewayStateReader;
   const listClusterPods = vi.fn(async () => ({ observedPodUids: [pod.uid], pods: [pod] }));
-  const read = () => readVerifiedGatewayOpenClawBuild(store, gatewayId, 2, { listClusterPods, now });
+  const read = (rebuildTarget?: Parameters<typeof readVerifiedGatewayOpenClawBuild>[3]["rebuildTarget"]) =>
+    readVerifiedGatewayOpenClawBuild(store, gatewayId, 2, { listClusterPods, now, rebuildTarget });
   return { root, runtime, pod, listClusterPods, read };
 }
+
+function bootingCandidate() {
+  const h = fixture();
+  const isolated = payload.profileImages!;
+  if (!("isolated" in isolated)) throw new Error("isolated image is required");
+  const targetRelease = { release: 2, openclawSourceSha, payloadHash: releasePayloadHash(payload) };
+  const authority = { operationId: "rebuild-operation", migrationId: "mig-rebuild-operation", attemptId: "old-dispatch",
+    claimStartedAt: now - 300, dispatchClaimStartedAt: now - 460, dispatchedAt: now - 450, phase: "dispatched" as const,
+    uid: "uid-alice", slug: "alice", gatewayId, fromGatewayId: "builder-source", assignmentEpoch: 5,
+    freshRuntimeStores: true as const, expectedSystemConfigCommit: "e".repeat(40) };
+  Object.assign(h.root, { gatewayClass: "isolated", imageProfile: "isolated", ownerUid: authority.uid, builderSlug: authority.slug,
+    allocation: { kind: "disposable-builder", schemaVersion: 1, leaseId: "active", generation: 2, claimedByUid: authority.uid } });
+  const observed = {
+    instanceId: "42", observedAt, containers: Object.entries({ gateway: isolated.isolated, "gateway-edge": payload.gatewayEdgeImage! })
+      .map(([name, image]) => ({ name, running: true, imageReference: `${image.imageRepository}:${image.imageTag}`,
+        digests: [`${image.imageRepository}@${image.imageTag.split("@")[1]}`] })),
+  };
+  Object.assign(h.runtime, { runtime: "gce-vm", lifecycle: "provisioning", vm: { status: "RUNNING", instanceId: "42", startedAt: now - 500 },
+    vmImages: observed, vmHome: { durableRebuildCandidate: { phase: "preparing", uid: authority.uid,
+      sourceGatewayId: authority.fromGatewayId, sourceAssignmentEpoch: 4, targetRelease, instanceId: "42",
+      home: { id: "3", projectId: "project", zone: "zone", name: "home", sizeGb: 20, diskType: "pd-ssd",
+        source: "projects/project/zones/zone/disks/home" } } } });
+  Object.assign(h.runtime.heartbeat, { status: "booting", startedAt: now - 400, mountedCustomers: [], migratingIn: [],
+    configuredBuilder: { state: "claimed", generation: 2 }, openclawProcess: null, configStatus: { runtimeReady: true } });
+  const proof = { phase: "resuming" as const, authority, targetInstanceId: "42" };
+  return { ...h, authority, observed, proof };
+}
+
+describe("dispatched Builder resume build proof", () => {
+  it("proves the exact private booting candidate under its active restore dispatch", async () => {
+    const h = bootingCandidate();
+    await expect(h.read(h.proof)).resolves.toMatchObject({ release: 2, openclawSourceSha });
+    await expect(h.read({ phase: "held", migrationId: h.authority.migrationId })).resolves.toBeNull();
+    await expect(h.read({ phase: "restoring", migrationId: h.authority.migrationId })).resolves.toBeNull();
+    await expect(h.read()).resolves.toBeNull();
+  });
+  it.each([
+    (h: ReturnType<typeof bootingCandidate>) => { h.proof.targetInstanceId = "41"; },
+    (h: ReturnType<typeof bootingCandidate>) => { h.authority.assignmentEpoch += 1; },
+    (h: ReturnType<typeof bootingCandidate>) => { h.authority.fromGatewayId = "different-source"; },
+    (h: ReturnType<typeof bootingCandidate>) => { h.authority.uid = "different-owner"; },
+    (h: ReturnType<typeof bootingCandidate>) => { h.authority.migrationId = "different-operation"; },
+    (h: ReturnType<typeof bootingCandidate>) => Object.assign(h.runtime, { openclawHealthyBuild: "f".repeat(40) }),
+    (h: ReturnType<typeof bootingCandidate>) => Object.assign(h.runtime.heartbeat, { openclawProcess: { state: "unavailable" } }),
+    (h: ReturnType<typeof bootingCandidate>) => Object.assign(h.runtime.heartbeat, { status: "ready" }),
+    (h: ReturnType<typeof bootingCandidate>) => Object.assign(h.runtime.heartbeat, { configuredBuilder: { state: "claimed", generation: 3 } }),
+    (h: ReturnType<typeof bootingCandidate>) => Object.assign(h.runtime.heartbeat, { configStatus: { runtimeReady: false } }),
+    (h: ReturnType<typeof bootingCandidate>) => Object.assign(h.runtime.heartbeat, { mountedCustomers: ["alice"] }),
+    (h: ReturnType<typeof bootingCandidate>) => Object.assign(h.runtime.heartbeat, { migratingIn: ["alice"] }),
+    (h: ReturnType<typeof bootingCandidate>) => { h.observed.containers[1]!.digests = [`registry.example/gateway-edge@sha256:${"e".repeat(64)}`]; },
+  ])("rejects inconsistent booting candidate evidence", async change => {
+    const h = bootingCandidate();
+    change(h);
+    await expect(h.read(h.proof)).resolves.toBeNull();
+  });
+
+});
 
 describe("verified gateway OpenClaw build", () => {
   it("binds runtime evidence to the immutable release payload", async () => {

@@ -3,6 +3,7 @@ import { guestReleaseInstalled, immutableGuestImageRef } from "@octogee/core/iso
 import { timestampMillis } from "@octogee/core/timestamps";
 import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import type { FleetRegistryRecord, GatewayRoot } from "@octogee/core/platform-state";
+import type { FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { dualReadIsolatedProfileImage, type ReleasePayload, releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { isGatewayVmImageObservation } from "@octogee/shared/types/glm";
@@ -54,7 +55,8 @@ function freshStartedHeartbeat(runtime: FleetRegistryRecord, now: number): boole
     startedAt != null && startedAt <= heartbeatAt && startedAt >= (runtime.vm?.startedAt ?? 0);
 }
 
-type RebuildProof = { phase: "held" | "restoring"; migrationId?: string };
+type ReservedRebuildProof = { phase: "resuming"; authority: FleetBrokerUserRestoreAuthority; targetInstanceId: string };
+export type RebuildProof = { phase: "held" | "restoring"; migrationId?: string } | ReservedRebuildProof;
 
 function candidateMatchesRelease(
   root: GatewayRoot, runtime: FleetRegistryRecord,
@@ -73,17 +75,36 @@ function candidateMatchesRelease(
   ].every(Boolean);
 }
 
+function reservedBootingCandidateMatches(
+  root: GatewayRoot, runtime: FleetRegistryRecord, build: VerifiedOpenClawBuild,
+  candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>, options: ReservedRebuildProof,
+): boolean {
+  const { authority, targetInstanceId } = options;
+  const { heartbeat } = runtime;
+  return [
+    candidate.phase === "preparing", candidate.instanceId === targetInstanceId,
+    root.allocation?.claimedByUid === authority.uid, root.builderSlug === authority.slug,
+    candidate.sourceGatewayId === authority.fromGatewayId, candidate.sourceAssignmentEpoch + 1 === authority.assignmentEpoch,
+    root.gatewayId === authority.gatewayId, authority.phase === "dispatched", authority.freshRuntimeStores === true,
+    authority.migrationId === `mig-${authority.operationId}`,
+    heartbeat.status === "booting", heartbeat.openclawProcess == null, heartbeat.configStatus?.runtimeReady === true,
+    runtime.openclawHealthyBuild === build.openclawSourceSha,
+    heartbeat.mountedCustomers.length === 0, !heartbeat.migratingIn?.length,
+  ].every(Boolean);
+}
+
 function candidateProcessMatches(
   root: GatewayRoot, runtime: FleetRegistryRecord, build: VerifiedOpenClawBuild,
-  candidatePhase: "preparing" | "promoted", options: RebuildProof,
+  candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>, options: RebuildProof,
 ): boolean {
+  if (options.phase === "resuming") return reservedBootingCandidateMatches(root, runtime, build, candidate, options);
   const process = runtime.heartbeat.openclawProcess;
   const users = runtime.heartbeat.mountedCustomers;
   if (options.phase === "restoring") {
     return process?.state === "serving" && runtime.openclawHealthyBuild === build.openclawSourceSha &&
       users.length === 1 && users[0] === root.builderSlug;
   }
-  if (candidatePhase !== "preparing" || (process?.state !== "held" && process?.state !== "hydrated")) return false;
+  if (candidate.phase !== "preparing" || (process?.state !== "held" && process?.state !== "hydrated")) return false;
   if (process.migrationId === null) return users.length === 0;
   return process.migrationId === options.migrationId && users.every(slug => slug === root.builderSlug);
 }
@@ -112,7 +133,7 @@ export function observedRebuildCandidateBuild(
   const candidate = readDurableRebuildCandidateHome(runtime);
   const build = root.desiredRelease === null ? null : artifactIdentity(artifact, root.desiredRelease);
   if (!candidate || !build?.isolatedImageDigest || !candidateMatchesRelease(root, runtime, candidate, build) ||
-      !freshStartedHeartbeat(runtime, now) || !candidateProcessMatches(root, runtime, build, candidate.phase, options)) return null;
+      !freshStartedHeartbeat(runtime, now) || !candidateProcessMatches(root, runtime, build, candidate, options)) return null;
   const observed = observedVmGatewayImage(artifact, runtime, now);
   return observationMatchesImage(root, artifact, observed, runtime) ? build : null;
 }
