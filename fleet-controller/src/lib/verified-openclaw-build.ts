@@ -20,7 +20,7 @@ export interface VerifiedOpenClawBuild {
   observedSharedPod?: { name: string; uid: string };
 }
 
-export type OpenClawBuildComparison = "same" | "different" | "unknown";
+export type OpenClawBuildComparison = "same" | "different" | "unknown" | "unavailable";
 export type CompareInstalledOpenClaw = (sourceImage: string, targetImage: string) => Promise<OpenClawBuildComparison>;
 
 export async function compareVerifiedOpenClawBuilds(
