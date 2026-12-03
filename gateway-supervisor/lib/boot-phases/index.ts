@@ -65,6 +65,8 @@ export async function runGatewayBoot(deps: BootDeps = createDefaultBootDeps()): 
       onDurableRebuildHeld: () => { durableRebuildHeld = true; },
       signal: supervisor.shutdownSignal,
     });
+    if (durableRebuildHeld) deps.env.OCTOGEE_DURABLE_REBUILD_HELD = "true";
+    else delete deps.env.OCTOGEE_DURABLE_REBUILD_HELD;
     await cleanUserProjectPlaceholders(deps, gatewayClass, supervisor.shutdownSignal);
     writeGiteaSshConfig(deps, { gatewayClass, openclawDir, builderSlug });
 
