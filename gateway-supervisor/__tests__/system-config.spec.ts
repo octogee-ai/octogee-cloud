@@ -2322,13 +2322,17 @@ describe("Isolated prelaunch config", () => {
 });
 
 describe("projected system_config checkpoint", () => {
-  it("retains the pinned checkout for a fresh restore without replacing the running baseline", () => {
+  it.each(["held-seed", "wrong-revision", "unexpected-file", "effects-enabled", "symlinked-seed"] as const)(
+    "retains only an authorized checkout while preserving the live %s", async (scenario) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-config-projection-retain-"));
     const remote = path.join(root, "source");
     const openclawDir = path.join(root, "target");
-    const runtimeFile = path.join(openclawDir, "openclaw.json");
+    const checkout = systemConfigDir(openclawDir);
+    const runtimeFile = systemConfigPath(openclawDir);
+    const backup = path.join(checkout, "openclaw.json.bak.1");
     const desired = { agents: { defaults: { thinkingDefault: "high" } } };
-    const baseline = { cron: { enabled: false }, agents: { entries: {} } };
+    const baseline = { cron: { enabled: scenario === "effects-enabled" },
+      agents: { entries: { "octogee-unmatched-route": {}, "octogee-alice-coach": {} } } };
     const git = (cwd: string, argv: string[]) => execFileSync("git", argv, {
       cwd, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8",
     }).trim();
@@ -2336,24 +2340,48 @@ describe("projected system_config checkpoint", () => {
       fs.mkdirSync(remote);
       git(remote, ["init", "--initial-branch=main"]);
       writeJson(path.join(remote, "openclaw.json"), desired);
-      git(remote, ["add", "openclaw.json"]);
+      fs.writeFileSync(path.join(remote, ".gitignore"), "*.bak*\nopenclaw.json.last-good\n");
+      writeJson(path.join(remote, ".octogee.json"), { schemaVersion: CURRENT_SYSTEM_CONFIG_SCHEMA_VERSION });
+      git(remote, ["add", "openclaw.json", ".gitignore", ".octogee.json"]);
       git(remote, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-m", "source"]);
       const revision = git(remote, ["rev-parse", "HEAD"]);
       writeJson(runtimeFile, baseline);
+      writeJson(backup, baseline);
+      await disableSystemConfigWatch(openclawDir, "alice", { runtimeProjection: true });
+      const original = fs.readFileSync(runtimeFile);
+      if (scenario === "unexpected-file") fs.writeFileSync(path.join(checkout, "private-untracked"), "known only to the target");
+      if (scenario === "symlinked-seed") {
+        fs.unlinkSync(runtimeFile);
+        fs.symlinkSync(backup, runtimeFile);
+      }
       vi.mocked(gitExec).mockImplementation((cwd, argv) => {
         if (argv[0] === "clone") return git(cwd, ["clone", remote, argv[2]!]);
         if (argv[0] === "ls-remote") return git(cwd, ["ls-remote", remote, "refs/heads/main"]);
         return git(cwd, argv);
       });
-      expect(readDurableConfigForProjection("alice", revision, openclawDir, { retainCheckout: true })).toEqual(desired);
-      expect(git(systemConfigDir(openclawDir), ["rev-parse", "HEAD"])).toBe(revision);
-      expect(JSON.parse(fs.readFileSync(runtimeFile, "utf8"))).toEqual(baseline);
-      expect(() => readDurableConfigForProjection("alice", "c".repeat(40), openclawDir, { retainCheckout: true })).toThrow("revision changed");
+      const read = (commit: string) => readDurableConfigForProjection("alice", commit, openclawDir, {
+        retainCheckout: true, heldRebuild: true,
+      });
+      if (scenario === "held-seed") {
+        expect(read(revision)).toEqual(desired);
+        expect(git(checkout, ["rev-parse", "HEAD"])).toBe(revision);
+        expect(git(checkout, ["show", "HEAD:openclaw.json"])).toEqual(expect.stringContaining("high"));
+        expect(fs.readFileSync(path.join(checkout, ".octogee.json"))).toEqual(fs.readFileSync(path.join(remote, ".octogee.json")));
+        expect(read(revision)).toEqual(desired);
+        fs.writeFileSync(path.join(checkout, ".gitignore"), "unproven local edit");
+        expect(() => read(revision)).toThrow("durable metadata");
+      } else {
+        expect(() => read(scenario === "wrong-revision" ? "c".repeat(40) : revision)).toThrow();
+        expect(fs.existsSync(path.join(checkout, ".git"))).toBe(false);
+      }
+      expect(fs.readFileSync(runtimeFile)).toEqual(original);
+      expect(fs.readFileSync(backup)).toEqual(original);
     } finally {
       vi.mocked(gitExec).mockReset().mockReturnValue("ok");
       fs.rmSync(root, { recursive: true, force: true });
     }
-  });
+    },
+  );
 
   it("publishes only supported edits and deletions, rejecting invalid writes and stale revisions", () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-config-projection-checkpoint-"));
