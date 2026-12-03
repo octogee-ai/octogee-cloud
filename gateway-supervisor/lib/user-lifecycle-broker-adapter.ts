@@ -3,7 +3,7 @@ import { agentIdsFromConfig } from "@octogee/core/byosub-restore";
 import { isGithubProjectCheckpoint } from "@octogee/core/workspace/workspace-git";
 import { initializeRelocatedProjectAgent, projectAgentWorkspace, restoreProjectAgentWorkspaces } from "@octogee/core/project-agent-workspaces";
 import { enableSystemConfigWatch } from "./system-config-watch-state.js";
-import { readAcceptedUserConfig, readDurableConfigForProjection, readDurableSystemConfigHeadForSlug, recordDurableConfigProjection, hasDurableConfigProjection, recordConfigRestoreOmissions } from "./system-config.js";
+import { readAcceptedUserConfig, readDurableConfigForProjection, readDurableSystemConfigHeadForSlug, recordDurableConfigProjection, hasDurableConfigProjection, hasSharedDurableConfigRestore, recordConfigRestoreOmissions } from "./system-config.js";
 import { projectDurableConfig, projectedPreferencePatch, preserveEffectiveAgentPreferences, validatePrivateConfigCandidate } from "./durable-config-projection.js";
 import { parseAgentId, projectAgentId } from "@octogee/shared/types/identity";
 import { cloneMissingProjects, prepareUserRuntimePublication } from "./user-lifecycle.js";
@@ -2997,6 +2997,7 @@ async function resumeAssignedIsolatedRuntime(ctx: BrokerCtx, slug: string): Prom
   const current = asRecord(await freshRosterConfig(ctx));
   const currentChannels = asRecord(current?.channels);
   const rebuild = hasDurableConfigProjection(OPENCLAW_DIR, slug);
+  if (rebuild) await ctx.client.reconcileProjectAgentMembership(uid);
   const secrets = ctx.pendingRuntimeSecrets.get(slug);
   if (secrets) {
     await reloadRuntimeSecretsIfChanged(ctx, `[resume:${slug}]`, secrets);
@@ -3036,6 +3037,7 @@ async function resumeAssignedSharedRuntime(ctx: BrokerCtx, slug: string, migrati
       !assignments.some(assignment => assignment.uid === uid && assignment.state === "serving")) {
     throw new Error("Shared target runtime activation requires its current serving assignment");
   }
+  if (hasSharedDurableConfigRestore(OPENCLAW_DIR, migrationId, slug)) await ctx.client.reconcileProjectAgentMembership(uid);
   await applyConfigPatch({ buildPatch: (current) => {
     const accounts = asRecord(asRecord(asRecord(current)?.channels)?.mattermost)?.accounts;
     const ownerAccounts = Object.keys(asRecord(accounts) ?? {}).filter(id => id === `${slug}-coach` || id.startsWith(`${slug}-proj-`));
