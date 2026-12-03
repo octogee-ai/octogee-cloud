@@ -6116,19 +6116,20 @@ describe("createResumeHandler", () => {
       resumeUser: vi.fn(async () => { order.push("resume"); }).mockRejectedValueOnce(new Error("membership unavailable")),
       reportProvisioned: vi.fn(async () => { order.push("report"); }),
     });
-    const deps = mkDeps({ adapter, supportsFreshTargetResume: ({ slug }) => slug === "chris", freshTargetResume: async ({ phase }) => {
-      if (phase === "requires-explicit") return true;
+    const deps = mkDeps({ adapter, supportsFreshTargetResume: ({ slug }) => slug === "chris", freshTargetResume: async ({ migrationId, phase }) => {
+      if (phase === "requires-explicit") return migrationId === SAMPLE_QUIESCE.migrationId;
       order.push(phase);
       if (phase === "publish") published = true;
       return published;
     } });
     const identity = { migrationId: SAMPLE_QUIESCE.migrationId, slug: "chris", assignmentEpoch: 7 };
-    const invoke = async (handler: ReturnType<typeof createResumeHandler>, body: object, fresh = true) => {
+    const invoke = async (handler: ReturnType<typeof createResumeHandler>, body: { migrationId: string; [key: string]: unknown }, fresh = true) => {
       const response = mkResponse();
-      const jobId = fresh ? `resume-fresh-target/${identity.migrationId}` : identity.migrationId;
+      const jobId = fresh ? `resume-fresh-target/${body.migrationId}` : body.migrationId;
       await handler(mkRequest(body, { signature: signForPod(jobId, JSON.stringify(body)) }), response.res, vi.fn());
       return response.getStatus();
     };
+    expect(await invoke(createResumeHandler(deps), identity, false)).toBe(409);
     expect(await invoke(createResumeHandler(deps), { ...identity, role: "target" }, false)).toBe(409);
     expect(await invoke(createResumeHandler(deps), { ...identity, phase: "ensure-process" })).toBe(401);
     const freshResume = createFreshTargetResumeHandler(deps);
@@ -6146,6 +6147,9 @@ describe("createResumeHandler", () => {
     expect(order).toEqual(["ensure-process", "continue-activation", "continue-activation", "resume", "publish", "report", "continue-activation", "report"]);
     expect(adapter.resumeUser).toHaveBeenCalledTimes(2);
     expect(adapter.reportProvisioned).toHaveBeenCalledWith({ uid: "uid-chris", slug: "chris" }, { first: false });
+    const later = { ...identity, migrationId: "later-live-transfer", role: "target" };
+    expect(await invoke(createResumeHandler(deps), later, false)).toBe(200);
+    expect(adapter.resumeUser).toHaveBeenLastCalledWith("chris", { migrationId: later.migrationId, role: "target" });
   });
 
   it("keeps a resumed target serving and logs when its provisioned report fails", async () => {

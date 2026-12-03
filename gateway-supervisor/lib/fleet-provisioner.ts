@@ -2295,12 +2295,12 @@ export function createFreshBuilderResume(input: FreshBuilderResumeOptions) {
   }): Promise<boolean> => {
     const { gate, readiness, readServingAssignment } = input;
     if (!await input.hasProjection({ migrationId, slug, assignmentEpoch })) return false;
+    if (phase === "requires-explicit") return true;
     const targetPodUid = input.ownPodUid();
     const request = { targetPodUid, migrationId, slug };
     const state = await gate?.status();
     const matches = freshTargetProcessMatches(state, request);
     const released = await readiness.released();
-    if (phase === "requires-explicit") return !released || matches;
     if (!gate || !matches) throw new Error("Fresh Builder readiness requires the exact restored target process");
     if (assignmentEpoch === undefined || !await readServingAssignment?.(slug, assignmentEpoch)) throw new Error("Fresh Builder resume requires its serving assignment");
     if (phase !== "publish") return ensureFreshBuilderProcess({

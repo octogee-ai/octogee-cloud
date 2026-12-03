@@ -126,8 +126,7 @@ export function createResumeHandler(deps: MigrationHandlerDeps): RequestHandler 
     const body = parseAndVerifyJsonBody<MigrationRequestBody & { role?: "target" }>(req, res, deps, log);
     if (!body) return;
     try {
-      if (body.role === "target" &&
-          await deps.freshTargetResume?.({ migrationId: body.migrationId, slug: body.slug, phase: "requires-explicit" })) {
+      if (await deps.freshTargetResume?.({ migrationId: body.migrationId, slug: body.slug, phase: "requires-explicit" })) {
         res.status(409).json({ error: "Fresh Builder requires its explicit activation route" });
         return;
       }
