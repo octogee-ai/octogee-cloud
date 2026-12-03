@@ -800,9 +800,8 @@ async function assertReplacementReplay(transaction: PlatformStateTransaction, us
 }
 
 export function sharedPlacementGatewayAvailable(root: GatewayRoot | null, status: "running" | "draining"): boolean {
-  if (!root || !isSharedPoolMemberRoot(root) || root.desiredStatus !== status || root.ownerUid !== null ||
-      root.builderSlug !== null || root.allocation != null || root.retirementClaim != null || root.runtimeRestartFence !== undefined) return false;
-  return true;
+  return root !== null && isSharedPoolMemberRoot(root) && root.desiredStatus === status && root.ownerUid === null &&
+    root.builderSlug === null && root.allocation == null && root.retirementClaim == null && root.runtimeRestartFence === undefined;
 }
 
 export function sharedPlacementReplacementReady(root: GatewayRoot | null, runtime: FleetRegistryRecord | null, now: number): boolean {

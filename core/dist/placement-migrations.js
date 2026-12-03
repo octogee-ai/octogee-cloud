@@ -602,10 +602,8 @@ async function assertReplacementReplay(transaction, user, request, existing, now
         throw denied();
 }
 export function sharedPlacementGatewayAvailable(root, status) {
-    if (!root || !isSharedPoolMemberRoot(root) || root.desiredStatus !== status || root.ownerUid !== null ||
-        root.builderSlug !== null || root.allocation != null || root.retirementClaim != null || root.runtimeRestartFence !== undefined)
-        return false;
-    return true;
+    return root !== null && isSharedPoolMemberRoot(root) && root.desiredStatus === status && root.ownerUid === null &&
+        root.builderSlug === null && root.allocation == null && root.retirementClaim == null && root.runtimeRestartFence === undefined;
 }
 export function sharedPlacementReplacementReady(root, runtime, now) {
     if (!root || !runtime || !sharedPlacementGatewayAvailable(root, "running") || !root.liveRelease ||
