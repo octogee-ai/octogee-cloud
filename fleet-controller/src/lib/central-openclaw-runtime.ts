@@ -67,7 +67,7 @@ function registryUnavailable(error: unknown): boolean {
 
 function bytes(response: Response): Readable {
   const status = response.status;
-  if (status === 401 || status === 403 || status === 408 || status === 429 || status >= 500) {
+  if (status === 408 || status === 429 || status >= 500) {
     throw new RegistryUnavailableError(`registry returned ${status}`);
   }
   if (!response.ok || !response.body) throw new Error(`registry returned ${status}`);
@@ -249,6 +249,16 @@ function centralReference(reference: string, repository: string): string | null 
     : null;
 }
 
+function readRegistryAccessToken(readToken: Input["accessToken"]): Promise<string> {
+  const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  return new Promise((resolve, reject) => {
+    const timeout = () => reject(deadline.reason);
+    deadline.addEventListener("abort", timeout, { once: true });
+    void Promise.resolve().then(readToken).then(resolve, reject)
+      .finally(() => deadline.removeEventListener("abort", timeout));
+  });
+}
+
 export function createCentralOpenClawRuntimeComparison(input: Input): CompareInstalledOpenClaw {
   const request = input.request ?? fetch;
   const host = input.repository.split("/")[0];
@@ -267,16 +277,16 @@ export function createCentralOpenClawRuntimeComparison(input: Input): CompareIns
     pending++;
     const read = queued.then(async () => {
       const deadline = AbortSignal.timeout(COMPARISON_TIMEOUT_MS);
-      const token = await input.accessToken().catch(error => {
-        throw new RegistryUnavailableError("Artifact Registry credential lookup failed", { cause: error });
-      });
-      return compareImages((path, accept) => request(`https://${host}/v2/${path}`, {
-        headers: { Authorization: `Bearer ${token}`, Accept: accept },
-        signal: AbortSignal.any([deadline, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
-      }), source, target, deadline);
-    }).catch(error => {
-      input.log(`[openclaw-build] Could not verify installed runtime for the immutable image pair: ${error instanceof Error ? error.message : String(error)}`);
-      return registryUnavailable(error) ? "unavailable" as const : "unknown" as const;
+      try {
+        const token = await readRegistryAccessToken(input.accessToken);
+        return await compareImages((path, accept) => request(`https://${host}/v2/${path}`, {
+          headers: { Authorization: `Bearer ${token}`, Accept: accept },
+          signal: AbortSignal.any([deadline, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
+        }), source, target, deadline);
+      } catch (error) {
+        input.log(`[openclaw-build] Could not verify installed runtime for the immutable image pair: ${error instanceof Error ? error.message : String(error)}`);
+        return !deadline.aborted && registryUnavailable(error) ? "unavailable" as const : "unknown" as const;
+      }
     }).then(result => {
       pending--;
       if (result === "unknown" || result === "unavailable") cached.delete(key);

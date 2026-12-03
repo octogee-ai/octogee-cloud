@@ -113,6 +113,50 @@ describe("CENTRAL OpenClaw runtime comparison", () => {
     expect(await compare(...references)).toBe("same");
   });
 
+  it.each([401, 403])("treats rejected registry credentials (%d) as unproven", async status => {
+    const { compare, log, request, references } = await registryFixture();
+    request.mockResolvedValueOnce(new Response(null, { status }));
+    expect(await compare(...references)).toBe("unknown");
+    expect(log).toHaveBeenCalledWith(expect.stringContaining(`registry returned ${status}`));
+  });
+
+  it("keeps whole-proof deadline exhaustion unproven", async () => {
+    const { compare, request, references } = await registryFixture();
+    const deadline = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+    try {
+      request.mockImplementationOnce(async (_url, init) => {
+        deadline.abort(new DOMException("comparison deadline", "TimeoutError"));
+        init?.signal?.throwIfAborted();
+        return new Response(null, { status: 503 });
+      });
+      expect(await compare(...references)).toBe("unknown");
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it("bounds a stalled credential provider and lets the next comparison proceed", async () => {
+    const { references, request } = await registryFixture();
+    const credentialTimeout = new AbortController();
+    const timeout = vi.spyOn(AbortSignal, "timeout")
+      .mockReturnValueOnce(new AbortController().signal)
+      .mockReturnValueOnce(credentialTimeout.signal);
+    const accessToken = vi.fn<() => Promise<string>>()
+      .mockImplementationOnce(() => new Promise(() => undefined))
+      .mockResolvedValue("registry-reader-token");
+    const compare = createCentralOpenClawRuntimeComparison({ repository, request, accessToken, log: vi.fn() });
+    try {
+      const stalled = compare(...references);
+      await vi.waitFor(() => expect(accessToken).toHaveBeenCalledOnce());
+      credentialTimeout.abort(new DOMException("credential lookup timed out", "TimeoutError"));
+      await expect(stalled).resolves.toBe("unavailable");
+      await expect(compare(...references)).resolves.toBe("same");
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
   it("rejects oversized layer descriptors before downloading either archive", async () => {
     const { compare, request, references } = await registryFixture({ declaredTargetLayerSize: 49 * 1024 * 1024 });
     expect(await compare(...references)).toBe("unknown");
