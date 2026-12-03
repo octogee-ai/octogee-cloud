@@ -17,7 +17,7 @@ import type { FleetBrokerAssignmentRosterEntry, FleetBrokerConfiguredUserBootstr
 import { collectStoredProjectAgentStates } from "@octogee/core/user-snapshot-mapping";
 import { configuredUserCredentialBootstrapAllowed, projectGatewayMutableConfigForGateway } from "@octogee/core/gateway-live-release";
 import { revisionIdFromGatewayPodName } from "../../lib/gateway-pod-revision.js";
-import { FORBIDDEN, type GatewayBinding, assignedUser, boundGateway, configuredUserBootstrapRequest, findAssignedUidBySlug, gitKeyHolder, resolveAssignedUsersRevisionGate, respondInvalidRevision } from "./auth.js";
+import { FORBIDDEN, type GatewayBinding, boundGateway, configuredUserBootstrapRequest, findAssignedUidBySlug, gitKeyHolder, resolveAssignedUsersRevisionGate, respondInvalidRevision } from "./auth.js";
 import type { ResolvedFleetBrokerRouteDeps } from "./deps.js";
 import { readBrokeredDisklessConfigPreflight, readBrokeredIsolatedConfigPreflight, readBrokeredPlannedSharedConfigPreflight } from "./diskless-config-preflight.js";
 import { readUserAccountDocument, stringAt, userCarriesAgentId } from "./shared.js";
@@ -345,8 +345,13 @@ export function installSnapshotRoutes(
       res.status(400).json({ error: "uid_required" });
       return;
     }
-    const userRecord = await assignedUser(store, bound.gatewayId, uid);
-    if (!userRecord) {
+    const userRecord = await store.users.records.get(uid);
+    if (userRecord?.gateway?.gatewayId !== bound.gatewayId) {
+      const slug = userRecord?.slug;
+      if (slug && await readFreshRebuildRestoreSubject(store, bound, slug) === uid) {
+        res.status(204).end();
+        return;
+      }
       res.status(403).json(FORBIDDEN);
       return;
     }

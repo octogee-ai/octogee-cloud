@@ -89,14 +89,15 @@ function fixture({ checkpoint = false, stalePod = false, genericPreparation = fa
     next();
   });
   app.use(createTenantEnforcementMiddleware({ readFlowGateway: async () => null, store, onDenied: async () => {} }));
-  app.use("/internal/fleet", createFleetBrokerRoutes({ store, createBlobSignedUrl,
+  const reconcileDefaultAgentProjectMembership = vi.fn(async () => ({ pendingProjectIds: [] }));
+  app.use("/internal/fleet", createFleetBrokerRoutes({ store, createBlobSignedUrl, reconcileDefaultAgentProjectMembership,
     readBlobMetadata: async () => ({ generation: "10", size: "4", md5Hash: "a".repeat(22) + "==" }) }));
   app.get("/internal/gitea/user-pubkeys", (_req, res) => { res.status(204).end(); });
   app.post("/internal/gitea/ensure-user", (_req, res) => { res.status(204).end(); });
   app.post("/internal/gitea/ensure-project-coach-repo", (_req, res) => { res.status(204).end(); });
   app.post("/internal/gitea/ensure-system-config-repo", (_req, res) => { res.status(204).end(); });
   app.post("/internal/gitea/archive-repo", (_req, res) => { res.status(204).end(); });
-  return { app, store, createBlobSignedUrl };
+  return { app, store, createBlobSignedUrl, reconcileDefaultAgentProjectMembership };
 }
 
 describe("Builder rebuild broker custody", () => {
@@ -115,6 +116,22 @@ describe("Builder rebuild broker custody", () => {
       .send({ gatewayId: source, revisionId: source, status: { state: "clean", acceptedCommit: sha } }).expect(204);
     expect((await store.fleetRegistry.get(source))?.heartbeat.configStatus?.acceptedCheckpoint).toBeUndefined();
   });
+
+  it("defers project membership during an exact fenced restore", async () => {
+    const { app, store, reconcileDefaultAgentProjectMembership } = fixture();
+    await request(app).post("/internal/fleet/reconcile-project-coach-membership").send({ uid }).expect(204);
+    expect(reconcileDefaultAgentProjectMembership).not.toHaveBeenCalled();
+    expect((await store.users.records.get(uid))?.gateway?.gatewayId).toBe(source);
+  });
+
+  it.each([{ genericPreparation: true }, { stalePod: true }, { foreignFence: true }, { changedEdge: true }])(
+    "refuses deferred project membership without the exact target custody %j",
+    async options => {
+      const { app, reconcileDefaultAgentProjectMembership } = fixture(options);
+      await request(app).post("/internal/fleet/reconcile-project-coach-membership").send({ uid }).expect(403);
+      expect(reconcileDefaultAgentProjectMembership).not.toHaveBeenCalled();
+    },
+  );
 
   it("limits held Builder Git access to the dispatched restore and its own prerequisites", async () => {
     const ready = fixture();
