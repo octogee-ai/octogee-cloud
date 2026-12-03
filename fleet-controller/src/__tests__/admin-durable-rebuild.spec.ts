@@ -5,6 +5,7 @@ import { centralGatewayReleasePayload, type CentralReleaseAuthority, type Releas
 import { appendGatewayRelease, asDurableGatewayRoot } from "@octogee/core/gateway-release-append";
 import { gatewayArtifactFromReleasePayload } from "@octogee/core/gateway-live-release";
 import { createDocumentFixtureStore, FIXTURE_SIZING_PROFILES } from "@octogee/core-testing/journal-store";
+import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import { advanceActivationLease } from "@octogee/core/isolated-gateway-lifecycle";
 import { enqueuePlacementMigrationInTransaction } from "@octogee/core/placement-migrations";
 import { builderReturnOperationId } from "@octogee/shared/types/isolated-operation-ids";
@@ -414,7 +415,7 @@ describe("automatic environment Builder release", () => {
       const original = (await store.fleetRegistry.get(id))!;
       await store.gateways.roots.patch(id, { liveRelease: 1 });
       await store.fleetRegistry.patch(id, { ...runtime(id, "222", true), vmHome: { durableRebuildCandidate: {
-        ...original.vmHome!.durableRebuildCandidate, instanceId: "222",
+        ...readDurableRebuildCandidateHome(original)!, instanceId: "222",
         home: { projectId: "local", zone: "us-central1-a", name: "target-home", id: "400",
           source: "projects/local/zones/us-central1-a/disks/target-home", sizeGb: 20, diskType: "pd-balanced" },
       } } } as never);
@@ -518,7 +519,7 @@ describe("prepared Builder candidate lifetime", () => {
     if (mode === "explicit") await store.users.records.patchActivationLease(uid, { returnRequestedAt: now }, { leaseId: "one", generation: 1 });
     const enqueue = () => store.transaction({ label: "test.return" }, tx => enqueuePlacementMigrationInTransaction(tx, {
       requireOwner, now, operationFailureIsTransient: () => false, gatewayStartupUnavailable: () => false,
-      sourceRecoveryForwardRetryable: () => false,
+      sourceRecoveryForwardRetryable: () => false, platformArtifact: null,
     }, returnRequest));
     const advance = () => advanceActivationLease({ store, requireOwner, now: () => now }, returnLease);
     if (mode === "held") {
@@ -537,7 +538,8 @@ describe("prepared Builder candidate lifetime", () => {
     const { store } = fixture(evidence, true, false, true);
     await store.gateways.roots.patch(to, { liveRelease: null });
     const root = (await store.gateways.roots.get(to))!;
-    await store.fleetRegistry.patch(to, { vm: null, heartbeat: null, vmHome: { durableRebuildCandidate: {
+    const fixtureHeartbeat = (await store.fleetRegistry.get(to))!.heartbeat!;
+    await store.fleetRegistry.patch(to, { vm: null, heartbeat: { ...fixtureHeartbeat, lastHeartbeatAt: null }, vmHome: { durableRebuildCandidate: {
       uid, sourceGatewayId: from, sourceAssignmentEpoch: 4, phase: "preparing",
       targetRelease: { release: 1, payloadHash, openclawSourceSha: manifest.openclawSourceSha },
     } } });
@@ -554,7 +556,7 @@ describe("prepared Builder candidate lifetime", () => {
     const expiredAt = root.createdAt + 31 * 60_000;
     await store.gateways.assignments.put({
       uid: "another-user", slug: "other", gatewayId: to, state: "serving", source: "migrate-user",
-      epoch: 1, createdAt: 1, updatedAt: 1,
+      epoch: 1, createdAt: 1, updatedAt: 1, updatedByOperationId: null,
     });
     await expect(scheduleExpiredRebuildCandidateRetirement(store, root, runtime, expiredAt)).resolves.toBe(false);
     expect(await store.gateways.roots.get(to)).toMatchObject({ desiredStatus: "running" });
