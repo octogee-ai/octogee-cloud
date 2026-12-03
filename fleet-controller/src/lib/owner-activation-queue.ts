@@ -1,5 +1,5 @@
 import { unsettledUserFences } from "@octogee/core/fleet-state";
-import { CONTINUOUS_PLACEMENT_SOURCE, PLACEMENT_MIGRATION_ACTOR } from "@octogee/core/placement-migrations";
+import { CONTINUOUS_PLACEMENT_SOURCE, PLACEMENT_MIGRATION_ACTOR, hasNoPlacementEffects } from "@octogee/core/placement-migrations";
 import type { GatewayRoot, OperationRecord, PlatformStateTransaction, PlatformUserRecord } from "@octogee/core/platform-state";
 import { isSharedPoolMemberRoot } from "@octogee/shared/types/shared-gateway-pool";
 import { builderActivateOperationId } from "@octogee/shared/types/isolated-operation-ids";
@@ -15,16 +15,6 @@ const READ_ONLY_COMPATIBILITY_FAILURES = new Set([
   "gateway compatibility pending: status 503: Shared runtime comparison is unavailable",
   "gateway compatibility pending: status 503: observed OpenClaw runtime changed during verification",
 ]);
-
-function hasNoPlacementEffects(move: OperationRecord): boolean {
-  return [
-    move.userMigrationV2, move.sourceTransferExecution, move.schedulerHandoff, move.cutoverCommittedAt,
-    move.schedulerHandoffLost, move.schedulerHandoffReleased, move.schedulerHandoffReleasedAt,
-    move.restoreAttempt, move.restoreRuntimeRecovery, move.sourceRuntimeRecovery, move.sourceRecoveryRequestedAt,
-    move.sourceRecoverySupersededBy, move.cancellationRequestedAt, move.lastResumedAt,
-    move.retryRequestedAt, move.supersededBy, move.forceDrainRequest, move.nativeReturnSourceRecoveryReceipts,
-  ].every(value => value === undefined) && !move.progress?.length && !move.resumeCount && !move.rolledBack;
-}
 
 function progressIsOnlyClaim(move: OperationRecord): boolean {
   const first = move.attemptHistory?.[0];
@@ -115,6 +105,24 @@ async function verifiedOwnerActivation(tx: PlatformStateTransaction, activation:
   const lease = owner?.user.activationLease;
   return Boolean(owner && lease && usableSharedRoot(source) &&
     activationBelongsToLease(activation, lease, owner.assignment.epoch) && activationTargetMatches(target, owner.user, lease));
+}
+
+export function untouchedSharedPlacementScope(move: OperationRecord) {
+  if (move.kind !== MIGRATE_USER || !untouchedIncomingPlacement(move)) return null;
+  const scope = placementScope(move);
+  if (!scope || scope.fromGatewayId === scope.toGatewayId ||
+      ![scope.fromGatewayId, scope.toGatewayId].every(id => id.startsWith("shared-"))) return null;
+  return scope;
+}
+
+export async function verifiedSharedPlacementSource(tx: PlatformStateTransaction, move: OperationRecord,
+  { uid, userSlug, fromGatewayId }: NonNullable<ReturnType<typeof placementScope>>) {
+  const [owner, source, tasks] = await Promise.all([
+    ownsServingSource(tx, uid, userSlug, fromGatewayId, move.id), tx.gateways.roots.get(fromGatewayId),
+    tx.migrationTasks.listByStatus(["running"]),
+  ]);
+  if (!owner || !source || !usableSharedRoot(source) || tasks.some(task => task.slug === userSlug)) return null;
+  return { source, ...owner };
 }
 
 export async function verifiedIncomingSharedMoveCanYield(

@@ -48,6 +48,7 @@ export interface MountClusterRoutesOpts {
   publicProjectRoutes?: readonly RouteHandler[];
   projectsRepoSourceRoutes?: Router;
   voiceRoutes?: Router;
+  whiteboardRoutes?: Router;
   adminRoutes?: Router;
   readProductModelAccess?: ProductModelAccessReader;
 }
@@ -67,6 +68,10 @@ const WORKSPACE_ROUTES: readonly RouteHandler[] = [
   workspaceImportRepoRoutes,
   workspaceGithubReposRoutes,
 ];
+
+function workspaceRoutes(opts: MountClusterRoutesOpts): readonly RouteHandler[] {
+  return opts.whiteboardRoutes ? [...WORKSPACE_ROUTES, opts.whiteboardRoutes] : WORKSPACE_ROUTES;
+}
 
 const CHANNEL_ROUTES: readonly RouteHandler[] = [requireAuth, channelsRoutes];
 
@@ -103,7 +108,7 @@ export function mountClusterRoutes(app: Express, opts: MountClusterRoutesOpts = 
     app.all("/api/v4/*splat", opts.mmRestProxyHandler);
   }
 
-  mountGroup(app, "/api/workspace", WORKSPACE_ROUTES);
+  mountGroup(app, "/api/workspace", workspaceRoutes(opts));
   mountGroup(app, "/api/channels", CHANNEL_ROUTES);
   mountGroup(app, "/api/projects", projectRoutes(opts));
 

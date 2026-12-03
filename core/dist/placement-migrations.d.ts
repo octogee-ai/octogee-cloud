@@ -1,6 +1,8 @@
 import { type ReleasePayload } from "@octogee/shared/types/gateway-releases";
 import type { PlacementOwnerFence } from "./placement-automation-owner.js";
 import { GatewayRetirementConflictError } from "./gateway-retirement-claim.js";
+import type { FleetRegistryRecord } from "./platform-state/fleet-registry.js";
+import type { GatewayRoot } from "./platform-state/gateways.js";
 import type { OperationPatch, OperationRecord } from "./platform-state/operations.js";
 import type { PlatformStateTransaction, Stored } from "./platform-state/store.js";
 import type { PlatformUserRecord } from "./platform-state/users.js";
@@ -77,6 +79,26 @@ interface RepairedPostgresSourceObservation {
     now: number;
 }
 export declare function repairedPostgresSourceConverged(input: RepairedPostgresSourceObservation): boolean;
+export declare function hasNoPlacementEffects(move: OperationRecord): boolean;
+export interface SharedReplacementSupersession {
+    readonly kind: "shared-pool-replacement";
+    readonly targetGatewayId: string;
+    readonly replacementUpdatedAt: number;
+    readonly sourceAssignmentEpoch: number;
+    readonly at: number;
+    readonly auditId: string;
+}
+export declare function sharedReplacementPriorAttempt(operation: OperationRecord): {
+    input: Record<string, unknown>;
+    attempts: number;
+    attemptHistory: import("@octogee/shared/types/glm").OperationAttemptRecord[];
+    stallPark: import("@octogee/shared/types/glm").OperationStallPark | null;
+    firstStartedAt: number | null;
+    output: Record<string, unknown> | null;
+    lastProgressAt: number | null;
+};
+export declare function sharedPlacementGatewayAvailable(root: GatewayRoot | null, status: "running" | "draining"): boolean;
+export declare function sharedPlacementReplacementReady(root: GatewayRoot | null, runtime: FleetRegistryRecord | null, now: number): boolean;
 export declare function rearmCompensatedNativeReturn(now: number, transaction: PlatformStateTransaction, user: Stored<PlatformUserRecord> | null, request: EnqueuePlacementMigrationRequest, operation: Stored<OperationRecord>): Promise<OperationPatch>;
 export type EnqueuePlacementMigrationOutcome = "created" | "rearmed" | "already-enqueued";
 export declare function enqueuePlacementMigrationInTransaction(transaction: PlatformStateTransaction, context: PlacementMigrationEnqueueContext, request: EnqueuePlacementMigrationRequest, admit?: () => Promise<void>): Promise<EnqueuePlacementMigrationOutcome>;
