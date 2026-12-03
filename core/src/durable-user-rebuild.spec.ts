@@ -388,12 +388,17 @@ describe("automatic Shared durable source checkpoint", () => {
     return armAutomaticSharedRebuild(h.store, { operationId: placementId, claimStartedAt: previous.startedAt! }, h.selection, now);
   }
 
-  async function compensatedSharedFixture() {
+  async function compensatedSharedFixture(saveSource = false, storeTransfer = saveSource) {
     const h = await sharedCheckpoint(false);
     const originalId = continuousPlacementMigrationOperationId({ uid, builderSlug: slug, fromGatewayId, toGatewayId,
       sourceAssignmentEpoch: sourceEpoch });
     const originalInput = (await h.store.journal.operations.get(operationId))!.input;
     const rollbackSteps = [
+      ...(saveSource ? [
+        { name: "save-schedules", status: "done" as const, completedAt: now - 70 },
+        { name: "save-source", status: "done" as const, completedAt: now - 55 },
+        { name: "preflight-target", status: "failed" as const, completedAt: now - 40 },
+      ] : []),
       { name: "resume-source-scheduler", status: "done" as const, completedAt: now - 30 },
       { name: "resume-source-ingress", status: "done" as const, completedAt: now - 20 },
     ];
@@ -407,15 +412,25 @@ describe("automatic Shared durable source checkpoint", () => {
       attemptHistory: [{ attempt: 1, startedAt: now - 100, completedAt: now - 5,
         error: "automatic Shared rebuild restored its original source", classification: "terminal", steps: rollbackSteps }],
       error: "automatic Shared rebuild restored its original source",
-      sourceRuntimeRecovery: { sharedSourceRollback: "complete" }, input: { ...originalInput, durableRebuild: true },
+      sourceRuntimeRecovery: { sharedSourceRollback: "complete", ...(saveSource ? {
+        kind: "durable-rebuild", sourceEpoch, expectedSystemConfigCommit: configRevision,
+        workspaceCommits: workspace, flushStartedAt: now - 60, savedAt: now - 50,
+      } : {}) }, input: { ...originalInput, durableRebuild: true },
     });
+    if (storeTransfer) {
+      const migrationId = `mig-${originalId}`;
+      await h.store.users.scheduleTransfers.put(uid, { migrationId, slug, sourceGatewayId: fromGatewayId, targetGatewayId: toGatewayId,
+        nativeExport: { agentIds: schedule.agentIds, snapshot: { ...schedule, operationId: migrationId } },
+        records: [], skipped: [], snapshotAt: now - 50 });
+    }
     await h.store.journal.operations.delete(operationId);
     await h.store.fleetRegistry.patch(fromGatewayId, { heartbeat: { ...((await h.store.fleetRegistry.get(fromGatewayId))!.heartbeat), mountedCustomers: [slug] } });
     return { h, originalId, rollbackSteps };
   }
 
-  it("explicitly creates one new attempt after full Shared source rollback and preserves the original journal", async () => {
-    const { h, originalId } = await compensatedSharedFixture();
+  it.each([false, true])("creates a fresh attempt after full rollback with saved transfer %s", async saveSource => {
+    const { h, originalId } = await compensatedSharedFixture(saveSource);
+    const originalTransfer = await h.store.users.scheduleTransfers.get(uid, `mig-${originalId}`);
     const prior = await h.store.journal.operations.get(originalId);
     const preview = () => h.store.transaction({ label: "preview-retry", readOnly: true }, tx =>
       retryRolledBackSharedRebuild(tx, { operationId: originalId, now }));
@@ -456,17 +471,51 @@ describe("automatic Shared durable source checkpoint", () => {
     await expect(preview()).resolves.toEqual(result);
 
     await h.store.users.records.patch(uid, { workspaceCheckpoint: {
-      gatewayId: fromGatewayId, assignmentEpoch: sourceEpoch, observedAt: now + 2, commits: workspace,
+      gatewayId: fromGatewayId, assignmentEpoch: sourceEpoch, observedAt: now + 2, commits: { workspace: "d".repeat(40) },
     } });
-    const checkpoint = { flushStartedAt: now + 2, systemConfigCommit: configRevision, scheduleSnapshot: schedule };
+    const checkpoint = { flushStartedAt: now + 2, systemConfigCommit: "e".repeat(40), scheduleSnapshot: originalTransfer?.nativeExport?.snapshot ?? schedule };
     await expect(saveAutomaticSharedRebuild(h.store, claim, checkpoint, now + 2)).rejects.toThrow("scheduler");
-    const freshCheckpoint = { ...checkpoint, scheduleSnapshot: { ...schedule, operationId: `mig-${claim.operationId}` } };
+    const freshSchedule = { ...schedule, operationId: `mig-${claim.operationId}`,
+      jobs: [{ id: "new-job", agentId: schedule.agentIds[0] }] };
+    const freshCheckpoint = { ...checkpoint, scheduleSnapshot: freshSchedule };
     const saved = await saveAutomaticSharedRebuild(h.store, claim, freshCheckpoint, now + 2);
+    expect(saved).toMatchObject({ expectedSystemConfigCommit: "e".repeat(40), workspaceCommits: { workspace: "d".repeat(40) } });
+    expect(await h.store.users.scheduleTransfers.get(uid, freshSchedule.operationId)).toMatchObject({ nativeExport: { snapshot: freshSchedule } });
+    expect(await h.store.users.scheduleTransfers.get(uid, `mig-${originalId}`)).toEqual(originalTransfer);
+    expect(await h.store.journal.operations.get(originalId)).toEqual(prior);
     await expect(saveAutomaticSharedRebuild(h.store, claim, freshCheckpoint, now + 3)).resolves.toEqual(saved);
     expect(await h.store.users.scheduleTransfers.get(uid, schedule.operationId)).toBeNull();
     await expect(setAutomaticSharedSourceRollback(h.store, { operationId: originalId, claimStartedAt: now - 100 },
       "complete", now + 1)).rejects.toThrow("claim changed");
   });
+
+  it.each(["no transfer", "partial receipt", "wrong pair", "wrong export", "attempted restore", "save timestamp mismatch", "unconfirmed flush"] as const)(
+    "refuses saved rollback authority with %s", async issue => {
+      const { h, originalId } = await compensatedSharedFixture(true, issue !== "no transfer" && issue !== "partial receipt");
+      const migrationId = `mig-${originalId}`;
+      const original = (await h.store.journal.operations.get(originalId))!;
+      const transfer = (await h.store.users.scheduleTransfers.get(uid, migrationId))!;
+      if (issue === "partial receipt") {
+        await h.store.journal.operations.patch(originalId, {
+          sourceRuntimeRecovery: { sharedSourceRollback: "complete", expectedSystemConfigCommit: configRevision },
+        });
+      }
+      if (issue === "wrong pair") await h.store.users.scheduleTransfers.put(uid, { ...transfer, targetGatewayId: "foreign" });
+      if (issue === "wrong export") await h.store.users.scheduleTransfers.put(uid, { ...transfer, nativeExport: {
+        agentIds: schedule.agentIds, snapshot: { ...schedule, operationId: "foreign-operation" },
+      } });
+      if (issue === "attempted restore") await h.store.users.scheduleTransfers.put(uid, { ...transfer, restoreAttemptedAt: now - 40 });
+      if (issue === "save timestamp mismatch") await h.store.users.scheduleTransfers.put(uid, { ...transfer, snapshotAt: now - 49 });
+      if (issue === "unconfirmed flush") {
+        await h.store.journal.operations.patch(originalId, { attemptHistory: original.attemptHistory?.map(attempt => ({
+          ...attempt, steps: attempt.steps.filter(step => step.name !== "save-source"),
+        })) });
+      }
+      await expect(h.store.transaction({ label: "preview-refusal", readOnly: true }, tx =>
+        retryRolledBackSharedRebuild(tx, { operationId: originalId, now }))).rejects.toThrow(/rollback/);
+      expect((await h.store.gateways.assignments.get(fromGatewayId, uid))?.state).toBe("serving");
+    },
+  );
 
   it.each(["partial compensation", "source epoch", "foreign fence", "target mounted", "active work", "source exclusion"] as const)(
     "refuses retry after %s and leaves the original serving", async issue => {

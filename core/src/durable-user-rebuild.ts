@@ -1008,6 +1008,45 @@ function matchesSharedRetryChild(child: Stored<OperationRecord>, previous: Compe
   ].every(Boolean);
 }
 
+function completedRollbackStep(op: Stored<OperationRecord>, name: string, status: "done" | "failed"): number | undefined {
+  const steps = op.attemptHistory?.at(-1)?.steps.filter(step => step.name === name) ?? [];
+  const [step] = steps;
+  return steps.length === 1 && step?.status === status && validClaimStart(step.completedAt) ? step.completedAt : undefined;
+}
+
+function savedRollbackCheckpointMatches(previous: CompensatedSharedRebuild, savedAt: number): boolean {
+  const { op, expectedSourceEpoch } = previous;
+  const saved = op.sourceRuntimeRecovery;
+  const scheduleAt = completedRollbackStep(op, "save-schedules", "done");
+  const sourceAt = completedRollbackStep(op, "save-source", "done");
+  const failedPreflightAt = completedRollbackStep(op, "preflight-target", "failed");
+  const resumeAt = completedRollbackStep(op, "resume-source-scheduler", "done");
+  const flushAt = saved?.flushStartedAt;
+  if (!validClaimStart(scheduleAt) || !validClaimStart(sourceAt) || !validClaimStart(failedPreflightAt) ||
+      !validClaimStart(resumeAt) || !validClaimStart(flushAt) || !validClaimStart(op.startedAt)) return false;
+  return [saved?.kind === DURABLE_REBUILD, saved?.sourceEpoch === expectedSourceEpoch, saved?.savedAt === savedAt,
+    saved?.targetPreflight === undefined, matchesHash(saved?.expectedSystemConfigCommit, CONFIG_COMMIT),
+    parseWorkspaceCheckpoint(saved?.workspaceCommits) !== null, op.startedAt <= scheduleAt, scheduleAt <= flushAt,
+    flushAt <= sourceAt, sourceAt <= savedAt, savedAt <= failedPreflightAt, failedPreflightAt <= resumeAt,
+  ].every(Boolean);
+}
+
+function compensatedScheduleTransferMatches(previous: CompensatedSharedRebuild, transfer: ScheduleTransferDoc | null): boolean {
+  if (!transfer) return isDeepStrictEqual(previous.op.sourceRuntimeRecovery, { sharedSourceRollback: "complete" });
+  const { op, slug, fromGatewayId, toGatewayId } = previous;
+  const migrationId = `mig-${op.id}`;
+  const schedule = parseScheduleCheckpoint(transfer.nativeExport?.snapshot);
+  if (!schedule) return false;
+  return [transfer.migrationId === migrationId, schedule.operationId === migrationId, transfer.slug === slug,
+    transfer.sourceGatewayId === fromGatewayId, transfer.targetGatewayId === toGatewayId,
+    isDeepStrictEqual(transfer.nativeExport?.agentIds, schedule.agentIds), schedule.jobs.every(job => schedule.agentIds.includes(job.agentId)),
+    Array.isArray(transfer.records) && transfer.records.length === 0, Array.isArray(transfer.skipped) && transfer.skipped.length === 0,
+    transfer.restoreAttemptedTo === undefined, transfer.restoreAttemptedAt === undefined, transfer.restoredTo === undefined,
+    transfer.restoredAt === undefined, transfer.restoreFailures === undefined,
+    savedRollbackCheckpointMatches(previous, transfer.snapshotAt),
+  ].every(Boolean);
+}
+
 async function requireCompensatedSharedAuthority(tx: PlatformStateTransaction, previous: CompensatedSharedRebuild,
   now: number, child?: Stored<OperationRecord>): Promise<void> {
   await requireClientPlacementOwner(tx);
@@ -1022,7 +1061,7 @@ async function requireCompensatedSharedAuthority(tx: PlatformStateTransaction, p
   const [assignment] = assignments;
   const sourceHeartbeat = sourceRuntime?.heartbeat, targetHeartbeat = targetRuntime?.heartbeat;
   if (!user || !assignment || !sourceHeartbeat || !targetHeartbeat || ![
-    sourceMatches, targetMatches, sourceRoot?.desiredRelease === sourceRelease.release, transfer === null,
+    sourceMatches, targetMatches, sourceRoot?.desiredRelease === sourceRelease.release, compensatedScheduleTransferMatches(previous, transfer),
     active.every(candidate => candidate.id === child?.id),
     assignments.length === 1, assignment.gatewayId === fromGatewayId, assignment.slug === slug, assignment.state === "serving",
     assignment.epoch === expectedSourceEpoch, assignment.updatedByOperationId === op.id, assignment.sharedSurgeForwardRecovery === undefined,
