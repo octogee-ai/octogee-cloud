@@ -2,7 +2,7 @@ import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebu
 import { unsettledUserFences } from "@octogee/core/fleet-state";
 import type { FleetRegistryRecord, PlatformStateStore, PlatformUserRecord, Revision, UserDeletionJob } from "@octogee/core/platform-state";
 import { PARKED_STATUSES } from "../vm-lifecycle.js";
-import { validRetirementProof } from "./user-ops/agent-store-erasure.js";
+import { isUserGatewayRetirementProof } from "./user-ops/user-gateway-retirement.js";
 import { retiredSourceScope } from "./rebuild-source-retirement.js";
 import { userDeletionRetirementOperationId } from "./user-ops/user-gateway-retirement.js";
 
@@ -31,7 +31,7 @@ function unassignedOwnerDeletion(user: PlatformUserRecord | null): string | unde
 function deletionRetiredGateway(job: UserDeletionJob | null, uid: string, gatewayId: string, retiredAt: number): boolean {
   if (!job || job.uid !== uid || job.version !== 1 || typeof job.requestedBy !== "string" || !job.requestedBy.length || !["suspending", "hibernating"].includes(job.status)) return false;
   const proof = job.retiredGatewayProofs?.[gatewayId];
-  if (!validRetirementProof(proof) || proof.gatewayId !== gatewayId || proof.operationId !== userDeletionRetirementOperationId(job.deletionId, gatewayId)) return false;
+  if (!isUserGatewayRetirementProof(proof) || proof.gatewayId !== gatewayId || proof.operationId !== userDeletionRetirementOperationId(job.deletionId, gatewayId)) return false;
   return Number.isSafeInteger(proof.completedAt) && proof.completedAt >= retiredAt;
 }
 
