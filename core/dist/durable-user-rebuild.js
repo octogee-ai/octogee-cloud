@@ -7,7 +7,7 @@ import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { parseAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { requireClientPlacementOwner } from "./placement-automation-owner.js";
 import { CONTINUOUS_PLACEMENT_SOURCE, PLACEMENT_MIGRATION_ACTOR, continuousPlacementMigrationOperationId, readNativeSchedulerRetirementCustody } from "./placement-migrations.js";
-import { markAssignmentStateInTransaction } from "./fleet-state.js";
+import { markAssignmentStateInTransaction, resumedRestoreIntent } from "./fleet-state.js";
 import { durableRebuildAllowsSourceHome, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk } from "./durable-rebuild-home.js";
 export { durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableRebuildPreparationExpired, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
 import { readGatewayArtifactInStore } from "./gateway-live-release.js";
@@ -164,7 +164,7 @@ function savedRebuild(op) {
         return null;
     return value;
 }
-async function readRebuild(tx, input) {
+async function readRebuild(tx, input, status) {
     const { uid, operationId, fromGatewayId, toGatewayId, targetRelease } = input;
     const [op, user, source, target, sourceRuntime, targetRuntime, sourceAssignment, targetAssignments, targetArtifact, transfer] = await Promise.all([
         tx.journal.operations.get(operationId), tx.users.records.get(uid),
@@ -175,7 +175,7 @@ async function readRebuild(tx, input) {
     ]);
     if (!op || !user || !source || !target || !targetRuntime)
         throw rebuildOwnershipChanged();
-    if (![validOperationOwner(op, user, input), sourceRootMatches(source, input),
+    if (![validOperationOwner(op, user, input, status), sourceRootMatches(source, input),
         targetReleaseMatches(target, targetRuntime, targetArtifact, input)].every(Boolean))
         throw rebuildOwnershipChanged();
     const saved = savedRebuild(op);
@@ -207,10 +207,14 @@ function requireRebuildWriters(input, { sourceRuntime, targetRuntime, op, saved 
 function rebuildOwnershipChanged() {
     return new Error("durable rebuild ownership, operation claim, or target release changed");
 }
-function validOperationOwner(op, user, input) {
+function durableRebuildClaimStartedAt(op, status) {
+    return status === "running" ? op.startedAt : op.attemptHistory?.at(-1)?.startedAt ?? null;
+}
+function validOperationOwner(op, user, input, status) {
     return [
-        op.status === "running", op.kind === MIGRATE_USER, op.origin === (input.wakeLease ? "automatic" : "operator"),
-        op.input.source === "operator-durable-rebuild", isDeepStrictEqual(readDurableRebuildRequest(op), input),
+        op.status === status, op.kind === MIGRATE_USER, op.origin === (input.wakeLease ? "automatic" : "operator"),
+        op.input.source === "operator-durable-rebuild",
+        isDeepStrictEqual(readDurableRebuildRequest({ ...op, startedAt: durableRebuildClaimStartedAt(op, status) }), input),
         user.slug === input.slug, user.openclaw.status === "complete", user.openclaw.managedBy !== "operator",
         accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle ?? undefined }),
     ].every(Boolean);
@@ -301,7 +305,7 @@ function targetLeaseMatches(target, user) {
 }
 export async function readDurableRebuildProgress(store, input, allowCancelled = false) {
     return store.transaction({ label: "durable-rebuild.read-progress", readOnly: true }, async (tx) => {
-        const state = await readRebuild(tx, input);
+        const state = await readRebuild(tx, input, "running");
         if (state.op.restoreAttempt === undefined)
             requireSourcePlacement(state, input, allowCancelled);
         const { saved, sourceWriter, targetVm, op } = state;
@@ -312,7 +316,7 @@ export async function readDurableRebuildProgress(store, input, allowCancelled = 
 }
 export async function setDurableRebuildSourceAdmission(store, input, writer, gate, now) {
     await store.transaction({ label: "durable-rebuild.source-admission" }, async (tx) => {
-        const state = await readRebuild(tx, input);
+        const state = await readRebuild(tx, input, "running");
         const assignment = requireSourcePlacement(state, input, gate === "serving");
         if (state.saved || !isDeepStrictEqual(state.sourceWriter, writer) || state.op.cutoverCommittedAt !== undefined) {
             throw new Error("durable rebuild source admission no longer owns its virtual machine");
@@ -328,7 +332,7 @@ export async function setDurableRebuildSourceAdmission(store, input, writer, gat
 }
 export async function saveDurableRebuild(store, input, checkpoint, now) {
     await store.transaction({ label: "durable-rebuild.save" }, async (tx) => {
-        const state = await readRebuild(tx, input);
+        const state = await readRebuild(tx, input, "running");
         const { source, user, sourceWriter, targetVm } = state;
         requireSourcePlacement(state, input);
         if (state.saved)
@@ -421,9 +425,34 @@ async function assertExcludedRebuildSource(tx, user, input, excludedSource) {
         throw new Error("durable rebuild Shared source unmount did not cover its exact agent roster");
     }
 }
+export async function assertPlannedRebuildReclaim(tx, op) {
+    const input = readDurableRebuildRequest({ ...op, startedAt: durableRebuildClaimStartedAt(op, "pending") });
+    const state = await readRebuild(tx, input, "pending");
+    const { user, sourceWriter, transfer } = state;
+    const fence = user.fences.computerRecovery;
+    const schedule = parseScheduleCheckpoint(transfer?.nativeExport?.snapshot);
+    if (!fence || !schedule || !("instanceId" in sourceWriter) ||
+        fence.operationId !== op.id || fence.gatewayId !== input.fromGatewayId || fence.instanceId !== input.sourceInstanceId ||
+        fence.assignmentEpoch !== input.expectedSourceEpoch || !savedExclusionMatches(state, input, sourceWriter, schedule)) {
+        throw new Error("durable rebuild does not own its original computer recovery fence");
+    }
+    if (!state.op.restoreAttempt) {
+        requireSourcePlacement(state, input);
+        return;
+    }
+    const assignmentEpoch = input.expectedSourceEpoch + 1;
+    const { uid, slug, fromGatewayId, toGatewayId: gatewayId, operationId, claimStartedAt } = input;
+    if (!resumeReservedRebuild(state, input, sourceWriter, assignmentEpoch) || !isOwnQuiesce(state, input) ||
+        unsettledUserFences(user.fences).some(name => !["migration", "restoreFence", "computerRecovery"].includes(name))) {
+        throw new Error("durable rebuild no longer owns its pending restore");
+    }
+    resumedRestoreIntent({ user, operation: { ...state.op } }, {
+        uid, slug, gatewayId, fromGatewayId, assignmentEpoch, operationId, claimStartedAt,
+    });
+}
 export async function reserveDurableRebuild(store, input, excludedSource, now) {
     return store.transaction({ label: "durable-rebuild.reserve" }, async (tx) => {
-        const state = await readRebuild(tx, input);
+        const state = await readRebuild(tx, input, "running");
         const { op, saved, transfer, user, candidateHome, sourceHome } = state;
         const targetEpoch = input.expectedSourceEpoch + 1;
         const schedule = parseScheduleCheckpoint(transfer?.nativeExport?.snapshot);

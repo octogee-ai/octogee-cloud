@@ -6,7 +6,10 @@ import type { FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/flee
 import { type WorkspaceMigrationPhase } from "@octogee/shared/types/workspace-migration";
 import { type SizingKeyReader } from "./sizing-key.js";
 import { type PlacementOwnerFence } from "./placement-automation-owner.js";
-import type { PlatformStateStore, PlatformStateTransaction } from "./platform-state/index.js";
+import type { PlatformUserRecord, GatewayAssignment, GatewayRoot, PlatformStateStore, PlatformStateTransaction, Stored } from "./platform-state/index.js";
+type Data = Record<string, unknown>;
+type User = Stored<PlatformUserRecord>;
+type Assignment = Stored<GatewayAssignment>;
 export interface FleetStateDeps {
     store: PlatformStateStore;
     now?: () => Date;
@@ -74,6 +77,16 @@ export interface UserRestoreInput {
     claimStartedAt: number;
     attemptId: string;
 }
+interface UserRestoreAuthority {
+    user: User;
+    operation: Data;
+    gateway: Stored<GatewayRoot> | null;
+    assignment: Assignment;
+    excludedSource: Assignment | null;
+}
+export declare function resumedRestoreIntent(current: Pick<UserRestoreAuthority, "operation" | "user">, input: Omit<UserRestoreInput, "attemptId">): UserRestoreInput & {
+    dispatchClaimStartedAt: number;
+};
 export declare function readUserRestoreAuthoritySnapshot(deps: Pick<FleetStateDeps, "store"> & {
     now?: FleetStateDeps["now"];
 }, scope: {
