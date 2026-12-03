@@ -253,6 +253,13 @@ describe("shouldPersistClaimedOperationCompletion", () => {
 });
 
 describe("operationNeedsDurableRestartResume", () => {
+  it("re-adopts completed isolated rollback work until the existing journal can terminalize", () => {
+    expect(operationNeedsDurableRestartResume({ kind: "migrate-user", schedulerHandoffReleased: true,
+      sourceRuntimeRecovery: { parkedRollback: { phase: "complete" } } })).toBe(true);
+    expect(operationNeedsDurableRestartResume({ kind: "migrate-user", schedulerHandoffReleased: true,
+      sourceRuntimeRecovery: { kind: "durable-rebuild" } })).toBe(false);
+  });
+
   it('re-drives only the journaled Shared restore restart variant after controller loss', () => {
     expect(operationNeedsDurableRestartResume({ kind: 'restart-gateway', input: { restoreRecovery: {} } })).toBe(true);
     expect(operationNeedsDurableRestartResume({ kind: 'restart-gateway', input: { gatewayId: 'shared-1' } })).toBe(false);

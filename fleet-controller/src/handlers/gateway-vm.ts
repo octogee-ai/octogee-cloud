@@ -22,6 +22,7 @@ export interface GatewayVmDeps {
   vm: GatewayVmClient;
   replaceStoppedVm?: (gatewayId: string, operationId: string, assertAuthority: () => Promise<void>, options?: { forceOwnerUid: string; expectedInstanceId: string }) => Promise<Record<string, unknown>>;
   readGateway: (gatewayId: string) => Promise<GatewayVmRecord | null>;
+  assertRuntimeMutation: (gatewayId: string) => Promise<void>;
   writeVmState: (gatewayId: string, vm: GatewayVmState | null) => Promise<void>;
   requestHomeCheckpoint: (gatewayId: string, requestedAt: number) => Promise<void>;
   clearHomeCheckpointRequest: (gatewayId: string) => Promise<void>;
@@ -123,6 +124,8 @@ export function createGatewayVmHandler(deps: GatewayVmDeps): OperationHandler {
     const startedAt = deps.now();
     const stepName = `vm-${action}`;
     try {
+      await ctx.assertActiveClaim?.();
+      await deps.assertRuntimeMutation(gatewayId);
       const output = await run(deps, gatewayId, action, record);
       const done = step(stepName, "done", startedAt, deps.now());
       await ctx.reportStep(done);

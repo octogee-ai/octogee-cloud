@@ -1,3 +1,4 @@
+import { hasDurableRebuildRollback } from "@octogee/core/durable-user-rebuild";
 import { isAuthorizedHomeArchiveOrigin } from "@octogee/core/admin-fleet-router";
 import { RELEASE_RESTORED_HOME_BACKUP } from "@octogee/core/isolated-gateway-lifecycle";
 import { isUserActivateOperationIdFor, isUserReturnOperationIdFor } from "@octogee/shared/types/isolated-operation-ids";
@@ -170,8 +171,9 @@ export function operationNeedsDurableRestartResume(op: {
   schedulerHandoffReleased?: boolean;
   cutoverCommittedAt?: number;
   sourceTransferExecution?: SourceTransferExecution;
+  sourceRuntimeRecovery?: Record<string, unknown>;
 }): boolean {
-  return migrationCutoverNeedsRecovery(op) ||
+  return migrationNeedsRuntimeRestartResume(op) ||
     op.schedulerHandoff?.forwardRecovery !== undefined ||
     sourceTransferBlocksRelease(op.sourceTransferExecution) || op.kind === "suspend-user" ||
     (op.kind === "restart-gateway" && (op.input?.restoreRecovery !== undefined || op.input?.sourceRecovery !== undefined)) ||
@@ -576,6 +578,10 @@ export function buildOperationCompletionUpdate(
   return retry
     ? pendingCompletion(input, attempts, failure)
     : failedCompletion(input, persistedSteps, attempts, failure);
+}
+
+function migrationNeedsRuntimeRestartResume(op: Parameters<typeof operationNeedsDurableRestartResume>[0]): boolean {
+  return migrationCutoverNeedsRecovery(op) || (op.kind === MIGRATE_USER_KIND && hasDurableRebuildRollback(op));
 }
 
 function migrationCutoverNeedsRecovery(

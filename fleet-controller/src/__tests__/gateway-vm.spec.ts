@@ -37,7 +37,7 @@ function op(input: Record<string, unknown>): Operation {
 function harness(
   record: GatewayVmRecord | null,
   vm: Partial<GatewayVmClient> = {},
-  home: { completedAt?: () => number | null; cancelled?: () => boolean; parked?: UserParkedVm | null; replacement?: GatewayVmDeps["replaceStoppedVm"] } = {},
+  home: { completedAt?: () => number | null; cancelled?: () => boolean; parked?: UserParkedVm | null; replacement?: GatewayVmDeps["replaceStoppedVm"]; assertRuntimeMutation?: (gatewayId: string) => Promise<void> } = {},
 ) {
   const unused = (name: string) => vi.fn(() => { throw new Error(`the gateway-vm handler must not call vm.${name}`); });
   const client: GatewayVmClient = {
@@ -87,6 +87,7 @@ function harness(
     vm: client,
     replaceStoppedVm: home.replacement,
     readGateway: vi.fn(async () => record),
+    assertRuntimeMutation: home.assertRuntimeMutation ?? (async () => {}),
     writeVmState,
     requestHomeCheckpoint,
     readHomeCheckpointCompletedAt: vi.fn(async () => home.completedAt?.() ?? null),
@@ -118,6 +119,18 @@ const parkedFresh: UserParkedVm = {
 const gceRecord: GatewayVmRecord = { runtime: "gce-vm", vm: null };
 
 describe("gateway-vm handler", () => {
+  it.each(["start", "stop", "delete"])("refuses to %s a VM whose runtime custody changed", async action => {
+    const assertRuntimeMutation = vi.fn(async () => { throw new Error("runtime restart outcome is unresolved"); });
+    const h = harness({ runtime: "gce-vm", vm: vmState }, {}, { assertRuntimeMutation });
+    const result = await h.run({ gatewayId: description.gatewayId, action });
+    expect(result).toMatchObject({ success: false, error: "runtime restart outcome is unresolved" });
+    expect(assertRuntimeMutation).toHaveBeenCalledExactlyOnceWith(description.gatewayId);
+    expect(h.client.start).not.toHaveBeenCalled();
+    expect(h.client.stop).not.toHaveBeenCalled();
+    expect(h.client.delete).not.toHaveBeenCalled();
+    expect(h.writeVmState).not.toHaveBeenCalled();
+  });
+
   it("rejects a missing gateway, a bad action, and a cluster-runtime gateway without touching Compute", async () => {
     const missing = harness(null);
     expect(await missing.run({ gatewayId: "b-x", action: "start" })).toMatchObject({ success: false, error: /does not exist/ });

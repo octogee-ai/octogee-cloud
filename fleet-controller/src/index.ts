@@ -188,9 +188,10 @@ import {
 } from "./operation-retry.js";
 import { createAddGatewayHandler } from "./handlers/add-gateway.js";
 import { createMigrateUserHandler, type MigrateUserDeps } from "./handlers/migrate-user.js";
+import { createDurableRebuildRollbackHandler } from "./lib/durable-rebuild-rollback.js";
 import { createCentralOpenClawRuntimeComparison } from "./lib/central-openclaw-runtime.js";
 import { immutableImageDigest, observedRebuildCandidateBuild, readVerifiedGatewayOpenClawBuild } from "./lib/verified-openclaw-build.js";
-import { assertPlannedRebuildReclaim, normalizeDurableConfigOmissions, reserveDurableRebuild, readDurableRebuildCandidateHome, readDurableRebuildProgress, readSharedRebuildAgentIds, saveDurableRebuild, setDurableRebuildSourceAdmission } from "@octogee/core/durable-user-rebuild";
+import { assertDurableRebuildRollbackClaimable, hasDurableRebuildRollback, assertPlannedRebuildReclaim, normalizeDurableConfigOmissions, reserveDurableRebuild, readDurableRebuildCandidateHome, readDurableRebuildProgress, readSharedRebuildAgentIds, saveDurableRebuild, setDurableRebuildSourceAdmission } from "@octogee/core/durable-user-rebuild";
 import { createPlannedRebuildWriters } from "./lib/planned-rebuild-writers.js";
 import type { NativeReturnBackupReaders, NativeReturnVerifiedBackup } from "./lib/held-native-return-backup.js";
 import type { ReconcileHeldNativeOfflineSource } from "./lib/held-native-return-worker.js";
@@ -200,6 +201,7 @@ import {
   migrationTargetRootIsStable,
 } from "./migration-root-stability.js";
 import {
+  assertGatewayRuntimeMutationUnfencedInStore,
   verifyGatewayRetirementClaimAtomic,
 } from "@octogee/core/gateway-retirement-claim";
 import { createRetireGatewayHandler } from "./handlers/retire-gateway.js";
@@ -223,7 +225,7 @@ import { schedulerHandoffAwaitingRelease } from "./scheduler-handoff-release.js"
 import { createRecycleGatewayHandler } from "./handlers/recycle-gateway.js";
 import { createParkedPrewarmHandler } from "./handlers/parked-prewarm.js";
 import { guestReleaseInstalled, hasCompleteGuestRelease, PARKED_PREWARM_KIND } from "@octogee/core/isolated-gateway-lifecycle";
-import { createGatewayVmHandler } from "./handlers/gateway-vm.js";
+import { createGatewayVmHandler, GATEWAY_VM_ACTIONS } from "./handlers/gateway-vm.js";
 import { createHomeArchiveHandler } from "./handlers/home-archive.js";
 import { createHomeBackupReleaseHandler } from "./handlers/home-backup-release.js";
 import { RELEASE_RESTORED_HOME_BACKUP } from "@octogee/core/isolated-gateway-lifecycle";
@@ -1902,6 +1904,11 @@ async function allowOfflineMigrationWorkerClaim(tx: PlatformStateTransaction, op
 }
 
 async function allowMigrationWorkerClaim(tx: PlatformStateTransaction, operation: Stored<OperationRecord>, deps: ControllerDeps): Promise<boolean> {
+  if (hasDurableRebuildRollback(operation)) {
+    if (!GATEWAY_VM_SPEC) return false;
+    await assertDurableRebuildRollbackClaimable(tx, operation);
+    return true;
+  }
   if (operation.input.compensatingNativeReturn !== undefined) {
     if (!deps.assertCompensatingNativeReturnClaimable) return false;
     await deps.assertCompensatingNativeReturnClaimable(tx, operation);
@@ -1922,6 +1929,14 @@ async function queueOperationBehindHomeArchive(tx: PlatformStateTransaction, ope
   return { outcome: "queued" as const };
 }
 
+async function assertDirectGatewayVmClaimUnfenced(tx: PlatformStateTransaction, operation: Operation) {
+  const { action, gatewayId } = operation.input;
+  if (operation.kind === "gateway-vm" && typeof gatewayId === "string" &&
+      GATEWAY_VM_ACTIONS.some(vmAction => vmAction === action)) {
+    await assertGatewayRuntimeMutationUnfencedInStore(tx, gatewayId);
+  }
+}
+
 async function attemptClaimOrQueueOperation(
   op: Operation,
   deps: ControllerDeps,
@@ -1940,6 +1955,7 @@ async function attemptClaimOrQueueOperation(
       if (freshOperation.kind === "migrate-user") {
         if (!(await allowMigrationWorkerClaim(tx, stored, deps))) return { outcome: "skipped" as const };
       }
+      await assertDirectGatewayVmClaimUnfenced(tx, freshOperation);
       let runningOpsSameKind: OperationRef[] = [];
       let pendingOpsSameKind: PendingOperationRef[] = [];
       if (freshOperation.kind === PARKED_PREWARM_KIND) {
@@ -3332,7 +3348,13 @@ async function buildHandlers(
     }
     return target;
   };
-  const plannedWriters = GATEWAY_VM_SPEC ? createPlannedRebuildWriters(createGatewayComputeClient(store, logFn)) : null;
+  const rebuildVm = GATEWAY_VM_SPEC ? createGatewayComputeClient(store, logFn) : null;
+  const plannedWriters = rebuildVm ? createPlannedRebuildWriters(rebuildVm) : null;
+  const rollbackDurableRebuild = rebuildVm ? createDurableRebuildRollbackHandler({
+    store, vm: rebuildVm, now: Date.now,
+    buildClient: (ip, authority) => createMigrationClientUser(store, privateKey, logFn,
+      (gatewayId, slug) => fleetOps.prepareMigrationAgentStores(gatewayId, slug, authority))(() => fleetPodUrl(ip)),
+  }) : null;
   const automaticSharedPod = async (gatewayId: string, pod: { uid: string; name: string }) => {
     const resolved = await plannedSharedSourceEndpoint(gatewayId, pod.uid);
     if (resolved.name !== pod.name) throw new Error("automatic Shared rebuild pod identity changed");
@@ -3835,6 +3857,7 @@ async function buildHandlers(
   });
 
   const gatewayVm = createGatewayVmHandler({
+    assertRuntimeMutation: (gatewayId) => withGatewayRuntimeMutation(store, gatewayId, async () => undefined),
     replaceStoppedVm: async (gatewayId, operationId, assertAuthority, options) => {
       const runtime = vmGatewayRuntimeRef.current;
       if (!runtime) throw new Error("retained-home boot replacement requires configured GCE runtime");
@@ -3889,7 +3912,11 @@ async function buildHandlers(
     "gateway-vm": (op, ctx) => op.input.action === RELEASE_RESTORED_HOME_BACKUP
       ? releaseHomeBackup(op, ctx)
       : runGatewayRuntimeExclusive(() => op.input.action === "archive" ? archiveHome(op, ctx) : gatewayVm(op, ctx)),
-    [MIGRATE_USER_KIND]: migrateUser,
+    [MIGRATE_USER_KIND]: (op, ctx) => {
+      if (!hasDurableRebuildRollback(op as Operation & Pick<OperationRecord, "sourceRuntimeRecovery">)) return migrateUser(op, ctx);
+      if (!rollbackDurableRebuild) throw new Error("durable rebuild rollback virtual machine authority is unavailable");
+      return rollbackDurableRebuild(op, ctx);
+    },
     "retire-gateway": retireGateway,
     "restart-gateway": restartGateway,
     "recycle-gateway": recycleGateway,
