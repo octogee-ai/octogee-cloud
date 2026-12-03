@@ -5,12 +5,14 @@ import {
   GatewayRetirementReleaseUnconvergedError,
   GatewayRetirementTelemetryUnavailableError,
 } from "@octogee/core/gateway-retirement-claim";
+import { isUserParkedVm, type UserParkedVm } from "@octogee/shared/types/glm";
 import {
   builderActivateOperationId,
   isolatedRecoverOperationId,
   builderReturnOperationId,
 } from "@octogee/shared/types/isolated-operation-ids";
 import type {
+  FleetRegistryRecord,
   GatewayRecoveryReceipt,
   GatewayRoot,
   NewOperation,
@@ -45,6 +47,15 @@ export interface UserGatewayRetirementProof {
   runtime: "cluster" | "gce-vm";
 }
 
+export function isUserGatewayRetirementProof(value: unknown): value is UserGatewayRetirementProof {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  const proof = value as Partial<UserGatewayRetirementProof>;
+  return typeof proof.gatewayId === "string" && typeof proof.operationId === "string" &&
+    Number.isSafeInteger(proof.version) && (proof.version ?? 0) > 0 &&
+    typeof proof.completedAt === "number" && Number.isFinite(proof.completedAt) &&
+    (proof.runtime === "cluster" || proof.runtime === "gce-vm");
+}
+
 interface RetirementCleanup {
   claimOperationId: string;
   recoveryOperationId: string | null;
@@ -55,7 +66,7 @@ type RootFields = Record<string, unknown>;
 
 const USER_DELETION_ACTOR = "customer-deletion-lifecycle";
 
-function retirementOperationId(deletionId: string, gatewayId: string): string {
+export function userDeletionRetirementOperationId(deletionId: string, gatewayId: string): string {
   return `delete-retire-${deletionId}-${gatewayId}`;
 }
 
@@ -98,7 +109,7 @@ async function reconcileOwnedGatewayRetirement(
     await claimRetirement({
       store: input.store,
       gatewayId,
-      operationId: retirementOperationId(input.deletionId, gatewayId),
+      operationId: userDeletionRetirementOperationId(input.deletionId, gatewayId),
       operation: automaticRetirementOperation(input, gatewayId),
       now: input.now,
       updatedBy: USER_DELETION_ACTOR,
@@ -180,16 +191,19 @@ async function finishCompletedGatewayRetirement(
     if (root === null) return null;
     const fields = fieldsOf(root);
     const claim = unchangedRetirementClaim(input, gatewayId, root, expectedClaim);
-    const [operations, runtime, assignmentsEmpty, users, receipt] = await Promise.all([
+    const [operations, runtime, assignmentsEmpty, users, receipt, owner] = await Promise.all([
       transaction.journal.operations.getMany([claim.operationId, ...handoffOperationIds, ...(recoveryId === null ? [] : [recoveryId])]),
       transaction.fleetRegistry.get(gatewayId),
       transaction.gateways.assignments.isEmpty(gatewayId),
       transaction.users.records.listByGateway(gatewayId, { limit: 1 }),
       recoveryId === null ? null : transaction.journal.recoveryReceipts.get(recoveryId),
+      input.preserveRetirementProof ? transaction.users.records.get(input.uid) : null,
     ]);
     const operation = operations.get(claim.operationId) ?? null;
     if (!retirementOperationAllowsCleanup(input, gatewayId, claim.version, operation)) return null;
-    proof = retirementProofForDeletion(input, gatewayId, fields, claim, operation);
+    proof = retirementProofForDeletion(input, gatewayId, claim, operation, {
+      rootRuntime: fields.runtime, retainedRuntime: runtime?.runtime, parked: owner?.home.computer,
+    });
     const runtimeRemains = runtime !== null && !isRetainedRebuildRetirement(runtime, input.uid);
     const tenantsRemain = runtimeRemains || !assignmentsEmpty || users.length > 0 ||
       handoffOperationIds.some((operationId) => handoffAwaitsRelease(operations.get(operationId), input.deletionId));
@@ -259,11 +273,18 @@ function ownedRecoveryArtifacts(
   };
 }
 
-function retirementProofForDeletion(input: OwnedGatewayRetirementInput, gatewayId: string, root: RootFields, claim: { operationId: string; version: number }, operation: OperationRecord): UserGatewayRetirementProof | undefined {
+function retirementProofForDeletion(input: OwnedGatewayRetirementInput, gatewayId: string,
+  claim: { operationId: string; version: number }, operation: OperationRecord, observed: {
+    rootRuntime: unknown; retainedRuntime: FleetRegistryRecord["runtime"]; parked: UserParkedVm | undefined;
+  },
+): UserGatewayRetirementProof | undefined {
   if (!input.preserveRetirementProof) return undefined;
   const completedAt = operation.completedAt;
   if (typeof completedAt !== "number" || !Number.isFinite(completedAt)) throw new Error("retirement completion timestamp is unavailable");
-  return { gatewayId, operationId: claim.operationId, version: claim.version, completedAt, runtime: root.runtime === "gce-vm" ? "gce-vm" : "cluster" };
+  const { rootRuntime, retainedRuntime, parked } = observed;
+  const parkedHere = isUserParkedVm(parked) && parked.gatewayId === gatewayId && typeof parked.instanceId === "string";
+  const runtime = retainedRuntime === "gce-vm" || rootRuntime === "gce-vm" || parkedHere ? "gce-vm" : "cluster";
+  return { gatewayId, operationId: claim.operationId, version: claim.version, completedAt, runtime };
 }
 
 function handoffAwaitsRelease(operation: Stored<OperationRecord> | undefined, deletionId: string): boolean {
