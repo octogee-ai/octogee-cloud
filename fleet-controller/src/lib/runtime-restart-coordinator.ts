@@ -13,7 +13,7 @@ export class RuntimeRestartUntakenError extends Error {}
 export const DISPATCH_START_WINDOW_MS = 60_000;
 const DISPATCH_LIFETIME_BOUND_MS = 5 * 60_000;
 
-export async function assertMigrationRestartUnfenced(state:Pick<PlatformStateRepositories,'gateways'|'users'>,input:Record<string,unknown>):Promise<void> {
+export async function assertMigrationRestartUnfenced(state:Pick<PlatformStateRepositories,'gateways'|'users'>,input:Record<string,unknown>, assertOwnedComputerRecovery?:()=>Promise<void>):Promise<void> {
   const ids=[...new Set([input.fromGatewayId,input.toGatewayId].filter((id):id is string=>typeof id==='string'))];
   const uid = typeof input.uid === 'string' && input.uid && !input.uid.includes('/') ? input.uid : null;
   const [roots, owner] = await Promise.all([
@@ -21,7 +21,10 @@ export async function assertMigrationRestartUnfenced(state:Pick<PlatformStateRep
     uid ? state.users.records.get(uid) : null,
   ]);
   if([...roots.values()].some(root=>root.runtimeRestartFence!==undefined))throw new Error('gateway runtime restart outcome is unresolved');
-  if (owner?.fences.computerRecovery !== undefined) throw new Error('Gateway VM recovery is in progress');
+  if (owner?.fences.computerRecovery !== undefined) {
+    if (!assertOwnedComputerRecovery) throw new Error('Gateway VM recovery is in progress');
+    await assertOwnedComputerRecovery();
+  }
 }
 export async function acquireRuntimeRestart(store:PlatformStateStore,fence:RuntimeRestartFence):Promise<void> {
   await store.transaction({label:'runtime-restart.acquire'},async transaction=>{
