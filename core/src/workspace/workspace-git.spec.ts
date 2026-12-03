@@ -1035,12 +1035,13 @@ describe("commitAndPushWorkspace remote convergence", () => {
     }
   });
 
-  it("skips beforeCommit and remote SSH on clean already-pushed repos when skipRemoteSyncWhenClean is set, but pushes unpushed or dirty changes", async () => {
+  it("fast-paths clean repos only when live origin matches HEAD, and falls through on stale tracking ref, unpushed commit, or dirty tree", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "ws-clean-fastpath-"));
     const remote = path.join(root, "remote.git");
     const agent = path.join(root, "agent");
+    const canvas = path.join(root, "canvas");
+    const sshLog = path.join(root, "ssh.log");
     const testSsh = path.join(root, "test-ssh");
-    const failingSsh = path.join(root, "failing-ssh");
     const originalGitSsh = process.env.GIT_SSH;
     git(root, ["init", "--bare", "--initial-branch=main", remote]);
     git(root, ["clone", "--config", "maintenance.autoDetach=false", remote, agent]);
@@ -1050,14 +1051,20 @@ describe("commitAndPushWorkspace remote convergence", () => {
     git(agent, ["add", "."]);
     git(agent, ["commit", "-m", "seed"]);
     git(agent, ["push", "-u", "origin", "main"]);
-    await fs.writeFile(testSsh, "#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n", { mode: 0o755 });
-    await fs.writeFile(failingSsh, "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+    git(root, ["clone", "--config", "maintenance.autoDetach=false", remote, canvas]);
+    git(canvas, ["config", "user.email", "canvas@example.com"]);
+    git(canvas, ["config", "user.name", "Canvas"]);
+    await fs.writeFile(
+      testSsh,
+      `#!/bin/sh\nfor last; do :; done\ncase "$last" in\n  git-*) printf '%s\\n' "$last" >> "${sshLog}"; exec /bin/sh -c "$last";;\n  *) exit 1;;\nesac\n`,
+      { mode: 0o755 },
+    );
     git(agent, ["remote", "set-url", "origin", `ssh://git@localhost${remote}`]);
+    process.env.GIT_SSH = testSsh;
 
     try {
       const seedHead = gitOutput(agent, ["rev-parse", "HEAD"]);
       const beforeCommit = vi.fn(async () => ({ ok: true as const }));
-      process.env.GIT_SSH = failingSsh;
 
       const cleanResult = await commitAndPushWorkspace(agent, {
         repository: { kind: "workspace" },
@@ -1072,10 +1079,32 @@ describe("commitAndPushWorkspace remote convergence", () => {
         result: { committed: false, pushed: true, nothingToCommit: true, commit: seedHead },
       });
       expect(beforeCommit).not.toHaveBeenCalled();
+      const fastPathOps = (await fs.readFile(sshLog, "utf8")).trim().split("\n");
+      expect(fastPathOps).toHaveLength(1);
+      expect(fastPathOps[0]).toContain("git-upload-pack");
+
+      await fs.writeFile(path.join(canvas, "canvas.md"), "remote edit\n");
+      git(canvas, ["add", "."]);
+      git(canvas, ["commit", "-m", "remote advance"]);
+      git(canvas, ["push", "origin", "main"]);
+      const advancedHead = gitOutput(remote, ["rev-parse", "refs/heads/main"]);
+
+      const staleTrackingResult = await commitAndPushWorkspace(agent, {
+        repository: { kind: "workspace" },
+        message: "autosave",
+        author: { name: "Agent", email: "agent@example.com" },
+        beforeCommit,
+        skipRemoteSyncWhenClean: true,
+      });
+
+      expect(staleTrackingResult).toEqual({
+        ok: true,
+        result: { committed: false, pushed: true, nothingToCommit: true, commit: advancedHead },
+      });
+      expect(beforeCommit).toHaveBeenCalledTimes(1);
 
       git(agent, ["commit", "--allow-empty", "-m", "unpushed local commit"]);
       const unpushedHead = gitOutput(agent, ["rev-parse", "HEAD"]);
-      process.env.GIT_SSH = testSsh;
 
       const unpushedResult = await commitAndPushWorkspace(agent, {
         repository: { kind: "workspace" },
@@ -1089,7 +1118,7 @@ describe("commitAndPushWorkspace remote convergence", () => {
         ok: true,
         result: { committed: false, pushed: true, nothingToCommit: true, commit: unpushedHead },
       });
-      expect(beforeCommit).toHaveBeenCalledTimes(1);
+      expect(beforeCommit).toHaveBeenCalledTimes(2);
       expect(gitOutput(remote, ["rev-parse", "refs/heads/main"])).toBe(unpushedHead);
 
       await fs.writeFile(path.join(agent, "README.md"), "dirty edit\n");
@@ -1107,7 +1136,7 @@ describe("commitAndPushWorkspace remote convergence", () => {
         result: { committed: true, pushed: true, nothingToCommit: false, commit: dirtyHead },
       });
       expect(dirtyHead).not.toBe(unpushedHead);
-      expect(beforeCommit).toHaveBeenCalledTimes(2);
+      expect(beforeCommit).toHaveBeenCalledTimes(3);
     } finally {
       if (originalGitSsh === undefined) delete process.env.GIT_SSH;
       else process.env.GIT_SSH = originalGitSsh;

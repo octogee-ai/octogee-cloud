@@ -331,10 +331,8 @@ export function startControllerTasks<D extends ControllerTaskDeps>(controller: C
     gatewayGitKeys: provisioning?.client ?? null,
     provisioningReadiness: provisioning?.sync.readiness,
     provisioningSync: provisioning?.sync,
-    readGatewayPodDiagnostics: (gatewayId) =>
-      kubeOps.readGatewayPodDiagnostics({ namespace: controller.namespace, gatewayId }),
-    readGatewayPodDiagnosticsBatch: (gatewayIds) =>
-      kubeOps.readGatewayPodDiagnosticsBatch({ namespace: controller.namespace, gatewayIds }),
+    readGatewayPodDiagnostics: (gatewayId) => kubeOps.readGatewayPodDiagnostics({ namespace: controller.namespace, gatewayId }),
+    readGatewayPodDiagnosticsBatch: (gatewayIds) => kubeOps.readGatewayPodDiagnosticsBatch({ namespace: controller.namespace, gatewayIds }),
     ...(controller.requestImmediateReconcileTick ? { requestGatewayReconcile: controller.requestImmediateReconcileTick } : {}),
     ...adminNativeReturnOptions(deps),
     strandedSource: strandedSourceGateway,

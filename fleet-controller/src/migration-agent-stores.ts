@@ -74,10 +74,10 @@ async function verifyCredentialAuthority(
   const [currentGateway, currentUser] = await Promise.all([
     deps.readGateway(gatewayId),
     deps.readUserBySlug(slug),
-    authority.assertCurrent(),
   ]);
   assertGatewayUnchanged(currentGateway, gateway);
   assertUserIdentity(currentUser, slug, user.uid);
+  await authority.assertCurrent();
 }
 
 export function createMigrationAgentStorePreparer(deps: {
@@ -92,11 +92,11 @@ export function createMigrationAgentStorePreparer(deps: {
     const [gateway, user] = await Promise.all([
       deps.readGateway(gatewayId),
       deps.readUserBySlug(slug),
-      ...(authority ? [authority.assertCurrent()] : []),
     ]);
     if (!gateway) throw new Error(`Agent-store handoff requires the desired Gateway ${gatewayId}`);
     assertUserIdentity(user, slug, authority?.expectedUserUid);
     assertGatewayOwner(gateway, gatewayId, user);
+    await authority?.assertCurrent();
     const { assertAllowed, assertTransfer } = handoffGuard(gateway, user, authority, deps.assertSharedHandoffAllowed);
     if (!authority?.freshRuntimeStores) await assertAllowed?.();
     await deps.ensureCredentials(gatewayId);

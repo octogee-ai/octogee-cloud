@@ -208,7 +208,6 @@ export declare function gitPush(customerDir: string, options: {
     setUpstream?: boolean;
     commit?: string;
     repository: CheckoutRepository;
-    skipRemoteCheck?: boolean;
 }): Promise<{
     ok: true;
 } | {
@@ -218,7 +217,6 @@ export declare function gitPush(customerDir: string, options: {
 interface WorkspacePushTarget {
     branch: string;
     setUpstream: boolean;
-    remoteCommit?: string;
 }
 type GitFailure = {
     ok: false;

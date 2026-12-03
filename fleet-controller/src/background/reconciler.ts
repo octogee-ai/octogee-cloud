@@ -172,8 +172,8 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
       immediateRequested = true;
       return;
     }
+    if (retryTimer) return;
     debounceTimer = clearTimer(debounceTimer);
-    retryTimer = clearTimer(retryTimer);
     queueMicrotask(() => {
       if (!stopped) void tick();
     });
@@ -212,6 +212,7 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
     if (inFlight) return;
     debounceTimer = clearTimer(debounceTimer);
     retryTimer = clearTimer(retryTimer);
+    immediateRequested = false;
     const fullReconcile = pendingFullReconcile;
     const gatewayIds = [...pendingGatewayIds].sort(compareFingerprintKeys);
     if (!fullReconcile && gatewayIds.length === 0) return;
@@ -230,6 +231,7 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
       deps.log(
         `[glm-controller] ⚠ reconcile tick failed: ${source}${message} — retry in ${retryMs}ms`,
       );
+      immediateRequested = false;
       scheduleRetryTick();
     } finally {
       inFlight = false;
@@ -242,6 +244,8 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
         } else {
           armDebouncedTick();
         }
+      } else {
+        immediateRequested = false;
       }
     }
   };

@@ -241,4 +241,39 @@ describe("releaseSchedulerCustody", () => {
     expect(h.deps.scheduler.mock.calls.filter(([request]) => request.phase === "retire")).toHaveLength(1);
     for (const agentId of AGENTS) expect(vm.fences.has(agentId)).toBe(false);
   });
+
+  it("fences sibling concurrent agents immediately once any assertOwner check fails", async () => {
+    const AGENTS = ["octogee-alice-alpha", "octogee-alice-beta"];
+    const custody = createCronCustodyGateways({ alice: AGENTS });
+    const vm = custody.store(VM);
+    for (const agentId of AGENTS) {
+      vm.add({ agentId, name: `watch-${agentId}`, enabled: true, schedule: { kind: "event" } });
+    }
+    vm.migrate({ operationId: RETURN_HOLD, phase: "hold", agentIds: AGENTS, retainNonportable: true });
+    vm.migrate({ operationId: RETURN_HOLD, phase: "export", retainNonportable: true });
+    vm.migrate({ operationId: RETURN_HOLD, phase: "retire" });
+
+    const h = releaser(custody);
+    let releaseBetaStage!: () => void;
+    const betaStageGate = new Promise<void>(resolve => { releaseBetaStage = resolve; });
+    const realScheduler = h.deps.scheduler.getMockImplementation()!;
+    let ownerChecks = 0;
+    h.deps.assertOwner.mockImplementation(async () => {
+      ownerChecks++;
+      if (ownerChecks === 3) {
+        releaseBetaStage();
+        throw new Error("alice is no longer assigned to alice-vm");
+      }
+    });
+    h.deps.scheduler.mockImplementation(async (params) => {
+      if (params.phase === "stage" && params.agentIds?.[0] === "octogee-alice-beta") {
+        await betaStageGate;
+      }
+      return realScheduler(params);
+    });
+
+    await expect(h.run(AGENTS)).rejects.toThrow("alice is no longer assigned to alice-vm");
+    expect(h.deps.scheduler.mock.calls.filter(([request]) => request.phase === "activate")).toEqual([]);
+    expect(ownerChecks).toBe(3);
+  });
 });

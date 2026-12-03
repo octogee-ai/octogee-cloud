@@ -2084,4 +2084,50 @@ describe("startReconciler — targeted gateways ahead of a queued full reconcile
     }
     expect(tickRequests.fireImmediate).toBeUndefined();
   });
+
+  it("preserves failure retry backoff when fireImmediate is called during backoff or while a failing tick is in flight", async () => {
+    const tickRequests: ReconcileTickRequests = {};
+    const reconciled: string[][] = [];
+    let releaseFailing!: () => void;
+    const failingBlocked = new Promise<void>(resolve => { releaseFailing = resolve; });
+    let attempts = 0;
+    const reconcileGateways = vi.fn(async (gatewayIds: readonly string[]) => {
+      reconciled.push([...gatewayIds]);
+      if (++attempts === 1) {
+        await failingBlocked;
+        throw new Error("cluster unreachable");
+      }
+    });
+    const stop = startReconcileLoop({
+      informer: { subscribe: () => () => undefined },
+      log: () => undefined,
+      retryMs: 5_000,
+      tickRequests,
+      reconcileGateways,
+      reconcileAll: vi.fn(async () => undefined),
+    });
+
+    try {
+      tickRequests.fireImmediate?.("alice-s-1");
+      await Promise.resolve();
+      expect(reconciled).toEqual([["alice-s-1"]]);
+
+      tickRequests.fireImmediate?.("alice-s-2");
+      releaseFailing();
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      expect(reconciled).toEqual([["alice-s-1"]]);
+
+      tickRequests.fireImmediate?.("alice-s-3");
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      expect(reconciled).toEqual([["alice-s-1"]]);
+
+      await vi.advanceTimersByTimeAsync(4_999);
+      expect(reconciled).toEqual([["alice-s-1"]]);
+
+      await vi.advanceTimersByTimeAsync(1);
+      expect(reconciled).toEqual([["alice-s-1"], ["alice-s-1", "alice-s-2", "alice-s-3"]]);
+    } finally {
+      stop();
+    }
+  });
 });

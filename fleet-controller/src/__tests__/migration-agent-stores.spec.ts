@@ -114,35 +114,43 @@ describe("claimed agent-store recovery authority", () => {
     if (scenario === "changed-uid") expect(h.ensureCredentials).not.toHaveBeenCalled();
   });
 
-  it("parallelizes gateway, user, and authority reads before and after credentials without redundant assertCurrent calls", async () => {
+  it("parallelizes gateway and user reads then verifies authority after each read wave without redundant assertCurrent calls", async () => {
     const h = harness({ gatewayClass: "shared", ownerUid: null, builderSlug: null });
-    let active = 0;
-    let maxConcurrent = 0;
+    const events: string[] = [];
+    let activeReads = 0;
+    let maxConcurrentReads = 0;
     let releaseWave!: () => void;
     let waveBarrier = new Promise<void>(resolve => { releaseWave = resolve; });
-    const track = async <T>(work: () => Promise<T>): Promise<T> => {
+    const trackRead = async <T>(label: string, work: () => Promise<T>): Promise<T> => {
       const barrier = waveBarrier;
-      active++;
-      maxConcurrent = Math.max(maxConcurrent, active);
-      if (active === 3) {
+      activeReads++;
+      maxConcurrentReads = Math.max(maxConcurrentReads, activeReads);
+      if (activeReads === 2) {
         releaseWave();
         waveBarrier = new Promise<void>(resolve => { releaseWave = resolve; });
       }
       await barrier;
-      active--;
+      activeReads--;
+      events.push(label);
       return work();
     };
     const gw = { gatewayClass: "shared" as const, ownerUid: null, builderSlug: null };
-    h.readGateway.mockImplementation(() => track(async () => gw));
-    h.readUserBySlug.mockImplementation(() => track(async () => ({ uid: "uid-alice", slug: "alice" })));
-    const assertCurrent = vi.fn(() => track(async () => undefined));
+    h.readGateway.mockImplementation(() => trackRead("readGateway", async () => gw));
+    h.readUserBySlug.mockImplementation(() => trackRead("readUserBySlug", async () => ({ uid: "uid-alice", slug: "alice" })));
+    const assertCurrent = vi.fn(async () => {
+      expect(activeReads).toBe(0);
+      events.push("assertCurrent");
+    });
 
     await h.prepare("source", "alice", { expectedUserUid: "uid-alice", assertCurrent });
 
-    expect(maxConcurrent).toBe(3);
+    expect(maxConcurrentReads).toBe(2);
     expect(assertCurrent).toHaveBeenCalledTimes(2);
     expect(h.readGateway).toHaveBeenCalledTimes(2);
     expect(h.readUserBySlug).toHaveBeenCalledTimes(2);
+    expect(events.filter(e => e === "assertCurrent")).toHaveLength(2);
+    expect(events[2]).toBe("assertCurrent");
+    expect(events[5]).toBe("assertCurrent");
   });
 });
 

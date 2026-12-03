@@ -1,5 +1,6 @@
 import { saveProjectAgentWorkspaces } from "@octogee/core/project-agent-workspaces";
-import { lstat, readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import path from "node:path";
 import { readProjectRestoreReady, readProjectRestoreState } from "@octogee/core/project-asset-state";
 import { createBrokeredProjectBlobHydrator, prepareUserProjectAssets } from "@octogee/core/project-blob-materialization";
@@ -217,14 +218,16 @@ const SHARED_PERSISTENCE_CONCURRENCY = 5;
 
 async function hasProjectAssetManifestEntries(dir: string): Promise<boolean> {
   const manifestPath = path.join(dir, ".files", "manifest.json");
+  let handle;
   try {
-    const stat = await lstat(manifestPath);
-    if (!stat.isFile() || stat.isSymbolicLink()) return true;
-    const parsed = JSON.parse(await readFile(manifestPath, "utf8")) as unknown;
+    handle = await open(manifestPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const parsed = JSON.parse(await handle.readFile("utf8")) as unknown;
     return !parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.keys(parsed).length > 0;
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code !== "ENOENT" && code !== "ENOTDIR";
+  } finally {
+    await handle?.close();
   }
 }
 
