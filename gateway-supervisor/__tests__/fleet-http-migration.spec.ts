@@ -1118,6 +1118,28 @@ describe("held Native source maintenance admission", () => {
 });
 
 describe("createRestoreHandler", () => {
+  it("refuses to stamp a fresh Builder overlay when its restored mount marker is missing", async () => {
+    const uid = "uid-chris", slug = "chris", migrationId = "mig-1", expectedSystemConfigCommit = "a".repeat(40);
+    const restoreAuthority = { uid, slug, gatewayId: GATEWAY_ID, fromGatewayId: "old", migrationId,
+      assignmentEpoch: 2, operationId: "1", claimStartedAt: 10, phase: "dispatched" as const, attemptId: "attempt",
+      dispatchedAt: 11, dispatchClaimStartedAt: 10, freshRuntimeStores: true, expectedSystemConfigCommit };
+    const snapshot = { ...RESTORE_SNAPSHOT, agentIds: [...RESTORE_SNAPSHOT.agentIds], projects: [], channels: [],
+      runtimeMutationFenced: true, restoreAuthority };
+    const body = { migrationId, uid, slug, snapshot, freshRuntimeStores: true, expectedSystemConfigCommit,
+      workspaceCommits: { workspace: "b".repeat(40) } };
+    const completeFreshBuilderProjection = vi.fn();
+    const adapter = mkAdapter({ isIsolatedGateway: () => true, isConfiguredUser: () => true, userMountMarked: () => false });
+    const response = mkResponse();
+    const req = { ...mkRequest(body, { signature: signForPod(migrationId, JSON.stringify(body)) }),
+      path: `/resume-restore/${GATEWAY_ID}` } as Request;
+    await createRestoreHandler(mkDeps({
+      adapter, readHeldSourceSnapshot: async () => snapshot, getMountedUsers: () => [slug], completeFreshBuilderProjection,
+    }))(req, response.res, vi.fn());
+    expect(response.getStatus()).toBe(500);
+    expect(response.getBody()).toMatchObject({ message: expect.stringContaining("restored mount and authority") });
+    expect(completeFreshBuilderProjection).not.toHaveBeenCalled();
+  });
+
   it("refuses an acknowledged workspace restore on the ordinary restore route", async () => {
     const body = { migrationId: "mig-1", uid: "uid-chris", slug: "chris", snapshot: RESTORE_SNAPSHOT,
       workspaceCommits: { workspace: "a".repeat(40) } };

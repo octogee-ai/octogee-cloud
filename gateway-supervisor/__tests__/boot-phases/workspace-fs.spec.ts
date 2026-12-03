@@ -55,20 +55,25 @@ describe("boot-phases/workspace-fs", () => {
     expect(badSlug.logs).toContain("FATAL: a valid user slug is required for user SSH");
   });
 
-  it("fails on tracked git conflict and lazily quarantines non-symlink runtime roots without rm -rf", async () => {
-    const conflict = createMockBootDeps();
+  it.each([false, true])("preserves existing checkout conflict detection (held: %s)", async durableRebuildHeld => {
+    const conflict = createMockBootDeps({
+      fs: { lstat: vi.fn((target) => target.endsWith("/.git") ? { isSymbolicLink: () => false } : undefined) },
+    });
     conflict.runMock.mockResolvedValueOnce({ status: 0, stdout: "npm/pkg.json\n" });
     await expect(
       prepareCanonicalPluginRoots(conflict.deps, {
         gatewayClass: "isolated",
         openclawDir: "/home/node/.openclaw",
         openclawConfigPath: "/home/node/.openclaw/system_config/openclaw.json",
+        durableRebuildHeld,
       }),
     ).rejects.toThrow(BootExit);
     expect(conflict.logs).toContain(
       "FATAL: tracked system_config path conflicts with OpenClaw runtime root: npm",
     );
+  });
 
+  it("lazily quarantines non-symlink runtime roots without rm -rf", async () => {
     const quarantine = createMockBootDeps({
       env: { TMPDIR: "/var/tmp" },
       fs: {
