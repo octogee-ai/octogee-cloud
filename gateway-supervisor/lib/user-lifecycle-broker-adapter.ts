@@ -7,7 +7,7 @@ import { readAcceptedUserConfig, readDurableConfigForProjection, readDurableSyst
 import { projectDurableConfig, projectedPreferencePatch, preserveEffectiveAgentPreferences, validatePrivateConfigCandidate } from "./durable-config-projection.js";
 import { parseAgentId, projectAgentId } from "@octogee/shared/types/identity";
 import { cloneMissingProjects, prepareUserRuntimePublication } from "./user-lifecycle.js";
-import { prepareFreshRuntimeUserAgentAnchors } from "./fresh-runtime-stores.js";
+import { prepareFreshRuntimeUserAgentAnchors, recordReleasedSharedRuntimeTenant } from "./fresh-runtime-stores.js";
 import { prepareSharedUserAgentAnchors } from "./agent-anchor-record.js";
 import { readProjectRestoreReady, writeProjectRestoreReady } from "@octogee/core/project-asset-state";
 import { prepareUserProjectAssets } from "./user-project-assets.js";
@@ -2309,6 +2309,16 @@ async function releaseAgentState(
 }
 
 async function removeAgentDirs(agentDirs: readonly string[]): Promise<void> {
+  const podUid = process.env.POD_UID;
+  if (agentDirs.length && process.env.GATEWAY_CLASS === "shared") {
+    if (!podUid) throw new Error("Shared agent store cleanup requires a pod identity");
+    const owners = new Set(agentDirs.flatMap(directory => {
+      const agent = parseAgentId(path.basename(directory));
+      return agent.kind === "unknown" ? [] : [agent.username];
+    }));
+    const stateDir = resolveOpenClawStateDir();
+    await Promise.all([...owners].map(slug => recordReleasedSharedRuntimeTenant(stateDir, podUid, slug)));
+  }
   for (const agentDir of agentDirs) await fsp.rm(agentDir, { recursive: true, force: true });
 }
 

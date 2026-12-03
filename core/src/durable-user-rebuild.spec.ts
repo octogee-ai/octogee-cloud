@@ -3,8 +3,9 @@ import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { describe, expect, it } from "vitest";
 import {
   reserveDurableRebuild, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
-  readDurableRebuildRequest, saveDurableRebuild, setDurableRebuildSourceAdmission,
+  readDurableRebuildRequest, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
 } from "./durable-user-rebuild.js";
+import { continuousPlacementMigrationOperationId } from "./placement-migrations.js";
 import { acknowledgeUserRestore, readUserRestoreAuthoritySnapshot } from "./fleet-state.js";
 
 const now = 10_000;
@@ -18,6 +19,7 @@ const configRevision = "a".repeat(40);
 const workspace = { workspace: "b".repeat(40) };
 const schedule = { version: 1 as const, operationId: `mig-${operationId}`, agentIds: ["octogee-alice-coach"], jobs: [], scratch: [] };
 const artifact = { imageRepository: "registry.example/octogee-gateway", imageTag: `abcdef0@sha256:${"c".repeat(64)}`, openclawSourceSha: "d".repeat(40) };
+const sharedSourceArtifact = { ...artifact, openclawSourceSha: "e".repeat(40) };
 const targetRelease = { release: 2, openclawSourceSha: artifact.openclawSourceSha, payloadHash: releasePayloadHash(artifact) };
 const candidateHome = { projectId: "project", zone: "zone", name: "target-home", id: "3", sizeGb: 20,
   diskType: "pd-ssd" as const, source: "projects/project/zones/zone/disks/target-home" };
@@ -51,6 +53,7 @@ async function fixture(shared = false) {
     [`gateways/${toGatewayId}`]: { ...root(toGatewayId), allocation: {
       kind: "disposable-builder", schemaVersion: 1, leaseId: "one", generation: 5, claimedByUid: uid,
     } },
+    [`gateways/${fromGatewayId}/releases/2`]: { gatewayId: fromGatewayId, release: 2, payload: sharedSourceArtifact, payloadHash: releasePayloadHash(sharedSourceArtifact) },
     [`gateways/${toGatewayId}/releases/2`]: { gatewayId: toGatewayId, release: 2, payload: artifact, payloadHash: targetRelease.payloadHash },
     [`glmGateways/${fromGatewayId}`]: {
       ...runtime(fromGatewayId, writers.source, "serving"),
@@ -115,6 +118,58 @@ describe("planned durable rebuild transaction", () => {
       assignmentEpoch: sourceEpoch + 1, freshRuntimeStores: true, expectedSystemConfigCommit: configRevision,
     });
     await expect(reserveDurableRebuild(h.store, h.input, writers.source, now + 2)).resolves.toEqual(result);
+  });
+
+  it("keeps a planned Shared target non-serving until the exact fresh receipt is acknowledged", async () => {
+    const h = await fixture(true);
+    await h.quiesce();
+    const op = (await h.store.journal.operations.get(operationId))!;
+    const podName = "octogee-gateway-builder-to-abcdef-abcde";
+    const targetPodUid = "fresh-shared-target";
+    await h.store.gateways.roots.patch(toGatewayId, {
+      gatewayClass: "shared", imageProfile: "standard", ownerUid: null, builderSlug: null, allocation: null,
+      ephemeralWriter: { podUid: targetPodUid, podName },
+    });
+    await h.store.fleetRegistry.patch(toGatewayId, {
+      runtime: "cluster", vm: null, release: 2, openclawHealthyBuild: targetRelease.openclawSourceSha,
+      kubernetes: { observedAt: now, status: "ready", totalPods: 1, readyPods: 1,
+        pods: [{ uid: targetPodUid, name: podName, nodeName: "node", replicaSetUid: "rs", instanceId: null, nodePool: null }] },
+    });
+    await h.store.gateways.assignments.put({ uid, slug, gatewayId: toGatewayId, state: "migrating", source: "migrate-user",
+      epoch: sourceEpoch + 1, updatedByOperationId: operationId, createdAt: now, updatedAt: now });
+    const updatedInput = { ...op.input, source: "continuous-placement-policy", plannedSharedRestore: { targetPodUid, targetPodName: podName } };
+    const intent = { uid, slug, gatewayId: toGatewayId, fromGatewayId, assignmentEpoch: sourceEpoch + 1, operationId,
+      claimStartedAt: h.input.claimStartedAt, attemptId: "shared-restore", dispatchClaimStartedAt: h.input.claimStartedAt,
+      phase: "dispatched", dispatchedAt: now, targetRelease, expectedSystemConfigCommit: configRevision, freshRuntimeStores: true,
+      plannedSharedRestore: updatedInput.plannedSharedRestore, rebuildActivationScope: {
+        leaseId: "one", generation: 5, status: "parked", targetGatewayId: fromGatewayId,
+      }, sharedSourceExclusion: { podUid: "shared-pod-uid", excludedAgentIds: schedule.agentIds },
+    };
+    await h.store.users.records.setFence(uid, "restoreFence", intent);
+    await h.store.journal.operations.patch(operationId, { origin: "automatic", restoreAttempt: intent, input: updatedInput,
+      schedulerHandoff: { uid, slug, migrationId: `mig-${operationId}`, fromGatewayId, toGatewayId, stageAfterCutover: true } });
+    const userRestore = { uid, slug, gatewayId: toGatewayId, fromGatewayId, assignmentEpoch: sourceEpoch + 1,
+      operationId, claimStartedAt: h.input.claimStartedAt, attemptId: String(intent.attemptId) };
+
+    expect(await readUserRestoreAuthoritySnapshot({ store: h.store, now: () => new Date(now) }, userRestore)).toMatchObject({ freshRuntimeStores: true });
+    const acknowledge = () => acknowledgeUserRestore({ store: h.store, now: () => new Date(now + 3) }, userRestore);
+    await expect(acknowledge()).rejects.toThrow("fresh runtime store receipt");
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "migrating" });
+    await h.store.journal.operations.patch(operationId, {
+      restoreAttempt: { ...intent, freshRuntimeStoreReceipt: { podUid: targetPodUid, boundAt: now + 2, anchors: [{ storeId: "fresh" }] } },
+    });
+    const targetRuntime = (await h.store.fleetRegistry.get(toGatewayId))!;
+    const observation = targetRuntime.kubernetes!;
+    await h.store.fleetRegistry.patch(toGatewayId, { kubernetes: { ...observation, observedAt: 1 } });
+    expect(await readUserRestoreAuthoritySnapshot({ store: h.store, now: () => new Date(now + 300_000) }, userRestore)).toBeUndefined();
+    await expect(acknowledgeUserRestore({ store: h.store, now: () => new Date(now + 300_000) }, userRestore)).rejects.toThrow("destination pod");
+    await h.store.fleetRegistry.patch(toGatewayId, { kubernetes: observation });
+    await acknowledge();
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toBeNull();
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch + 1 });
+    expect((await h.store.users.records.get(uid))?.gateway?.gatewayId).toBe(toGatewayId);
+    expect((await h.store.users.records.get(uid))?.activationLease?.status).toBe("parked");
   });
 
   it("keeps the existing home until verified restore and atomically promotes the new disk on acknowledgement", async () => {
@@ -214,5 +269,122 @@ describe("planned durable rebuild transaction", () => {
     expect(await h.store.gateways.roots.get(fromGatewayId)).toMatchObject({ desiredStatus: "running" });
     expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
     expect(await h.store.journal.operations.get(operationId)).not.toHaveProperty("sourceRuntimeRecovery");
+  });
+});
+
+
+describe("automatic Shared durable source checkpoint", () => {
+  async function sharedCheckpoint(quiesce = true) {
+    const h = await fixture(true);
+    if (quiesce) await h.quiesce();
+    const previous = (await h.store.journal.operations.get(operationId))!;
+    const sourcePod = { name: "from-pod", uid: "shared-pod-uid" };
+    const targetPod = { name: "to-pod", uid: "target-pod-uid" };
+    const sourceRelease = { release: 2, openclawSourceSha: sharedSourceArtifact.openclawSourceSha, payloadHash: releasePayloadHash(sharedSourceArtifact) };
+    for (const [gatewayId, pod, build] of [[fromGatewayId, sourcePod, sourceRelease], [toGatewayId, targetPod, targetRelease]] as const) {
+      await h.store.gateways.roots.patch(gatewayId, { gatewayClass: "shared", ownerUid: null, builderSlug: null,
+        desiredStatus: gatewayId === fromGatewayId ? "draining" : "running" });
+      await h.store.fleetRegistry.patch(gatewayId, { runtime: "cluster", vm: null, release: 2,
+        openclawHealthyBuild: build.openclawSourceSha, kubernetes: { observedAt: now - 10, status: "ready", totalPods: 1, readyPods: 1,
+          pods: [{ ...pod, nodeName: "node", replicaSetUid: "rs", instanceId: null, nodePool: null }] } });
+    }
+    const plannedSharedRestore = { targetPodUid: targetPod.uid, targetPodName: targetPod.name };
+    await h.store.journal.operations.patch(operationId, { origin: "automatic", input: { ...previous.input,
+      source: "continuous-placement-policy", sourcePodUid: sourcePod.uid, sourcePodName: sourcePod.name,
+      sourceRelease, plannedSharedRestore } });
+    const save = (flushStartedAt = 9_900, scheduleSnapshot: unknown = schedule) => saveAutomaticSharedRebuild(h.store,
+      { operationId, claimStartedAt: previous.startedAt! }, { flushStartedAt, systemConfigCommit: configRevision, scheduleSnapshot }, now);
+    const reserve = (excludedAgentIds = schedule.agentIds) => reserveAutomaticSharedRebuild(h.store,
+      { operationId, claimStartedAt: previous.startedAt! }, {
+        podUid: sourcePod.uid, excludedAgentIds,
+      }, now + 1);
+    const authorizeTarget = (reportRevision = configRevision) => recordAutomaticSharedPreflight(h.store,
+      { operationId, claimStartedAt: previous.startedAt! }, { configRevision: reportRevision, skippedSettings: [] }, now);
+    const beginExclusion = () => beginAutomaticSharedExclusion(h.store, { operationId, claimStartedAt: previous.startedAt! }, now);
+    const rollback = (phase: "start" | "complete") => setAutomaticSharedSourceRollback(h.store,
+      { operationId, claimStartedAt: previous.startedAt! }, phase, now + 1);
+    const confirmExclusion = () => recordAutomaticSharedSourceExclusion(h.store, { operationId, claimStartedAt: previous.startedAt! },
+      { podUid: sourcePod.uid, excludedAgentIds: schedule.agentIds }, now);
+    return { ...h, save, reserve, authorizeTarget, beginExclusion, confirmExclusion, rollback, selection: { sourceAssignmentEpoch: sourceEpoch,
+      source: { podUid: sourcePod.uid, podName: sourcePod.name, release: sourceRelease },
+      target: { podUid: targetPod.uid, podName: targetPod.name, release: targetRelease },
+    } };
+  }
+
+  it("keeps a previous live attempt on its original protocol and arms a clean continuous operation atomically", async () => {
+    const h = await sharedCheckpoint(false);
+    const previous = (await h.store.journal.operations.get(operationId))!;
+    const placementId = continuousPlacementMigrationOperationId({ uid, builderSlug: slug, fromGatewayId, toGatewayId, sourceAssignmentEpoch: sourceEpoch });
+    await h.store.journal.operations.create({ ...previous, id: placementId, input: {
+      uid, userSlug: slug, fromGatewayId, toGatewayId, source: "continuous-placement-policy",
+    }, schedulerHandoff: { uid, slug, migrationId: `mig-${placementId}`, fromGatewayId, toGatewayId } });
+    const arm = () => armAutomaticSharedRebuild(h.store, { operationId: placementId, claimStartedAt: previous.startedAt! }, h.selection, now);
+    await expect(arm()).rejects.toThrow("existing custody");
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving" });
+    await h.store.journal.operations.delete(placementId);
+    await h.store.journal.operations.create({ ...previous, id: placementId, input: {
+      uid, userSlug: slug, fromGatewayId, toGatewayId, source: "continuous-placement-policy",
+    } });
+    await arm();
+    const op = await h.store.journal.operations.get(placementId);
+    expect(op?.input).toMatchObject({ durableRebuild: true, expectedSourceEpoch: sourceEpoch });
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing", updatedByOperationId: placementId });
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
+  });
+
+  it("persists an exact same-epoch Git and tenant schedule checkpoint before source exclusion", async () => {
+    const h = await sharedCheckpoint();
+    await h.save();
+    const op = await h.store.journal.operations.get(operationId);
+    expect(op?.sourceRuntimeRecovery).toMatchObject({ expectedSystemConfigCommit: configRevision, sourceEpoch, workspaceCommits: workspace });
+    expect(await h.store.users.scheduleTransfers.get(uid, schedule.operationId)).toMatchObject({ nativeExport: { snapshot: schedule } });
+    await expect(h.save()).resolves.toEqual(op?.sourceRuntimeRecovery);
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
+  });
+
+  it("requires the target preflight and complete source exclusion before reserving a non-serving target", async () => {
+    const h = await sharedCheckpoint();
+    await h.save();
+    await expect(h.reserve()).rejects.toThrow("preflight");
+    await expect(h.authorizeTarget("f".repeat(40))).rejects.toThrow("preflight");
+    await h.authorizeTarget();
+    await expect(h.reserve()).rejects.toThrow("exclusion");
+    await expect(h.beginExclusion()).resolves.toEqual({ podUid: "shared-pod-uid", excludedAgentIds: schedule.agentIds });
+    await expect(h.beginExclusion()).resolves.toEqual({ podUid: "shared-pod-uid", excludedAgentIds: schedule.agentIds });
+    await expect(h.reserve()).rejects.toThrow("exclusion");
+    await h.confirmExclusion();
+    await expect(h.reserve(["octogee-other-coach"])).rejects.toThrow("exclusion");
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
+    await expect(h.reserve()).resolves.toMatchObject({ targetEpoch: sourceEpoch + 1, restorePending: true });
+    await expect(h.reserve()).resolves.toMatchObject({ targetEpoch: sourceEpoch + 1, restorePending: true });
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "migrating" });
+    expect((await h.store.users.records.get(uid))?.gateway?.gatewayId).toBe(fromGatewayId);
+  });
+
+  it("reopens only the original source before exclusion and freezes rollback after exclusion dispatch", async () => {
+    const recovering = await sharedCheckpoint();
+    await recovering.save();
+    await recovering.authorizeTarget();
+    await expect(recovering.rollback("complete")).rejects.toThrow("no dispatch");
+    await expect(recovering.rollback("start")).resolves.toBe(true);
+    await expect(recovering.beginExclusion()).rejects.toThrow("requires its persisted preflight");
+    await expect(recovering.rollback("complete")).resolves.toBe(true);
+    expect(await recovering.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch });
+
+    const forward = await sharedCheckpoint();
+    await forward.save();
+    await forward.authorizeTarget();
+    await forward.beginExclusion();
+    await expect(forward.rollback("start")).resolves.toBe(false);
+    expect(await forward.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
+  });
+
+  it("refuses stale Git and a cross-tenant schedule before recording a checkpoint", async () => {
+    const h = await sharedCheckpoint();
+    await expect(h.save(9_975)).rejects.toThrow("same-epoch");
+    await expect(h.save(9_900, { ...schedule, agentIds: ["octogee-other-coach"] })).rejects.toThrow("same-epoch");
+    expect((await h.store.journal.operations.get(operationId))?.sourceRuntimeRecovery).toBeUndefined();
   });
 });

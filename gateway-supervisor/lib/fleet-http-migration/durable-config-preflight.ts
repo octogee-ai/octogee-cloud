@@ -3,12 +3,12 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { log as provisionerLog, OPENCLAW_CONFIG, OPENCLAW_DIR, CUSTOMERS_DIR, AGENTS_DIR } from "@octogee/core/config";
 import type { MigrationRequestBody } from "@octogee/shared/types/fleet-controller";
-import { parseAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
+import { isValidUsername, parseAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import type { SurgeOpenClawProcessSupervisorClient } from "@octogee/shared/server/surge-openclaw-process";
 import { withLogContext } from "@octogee/shared/server/service-logger";
 import { gatewayVmPodName } from "@octogee/shared/types/glm";
 import type { IsolatedConfigPreflightScope } from "@octogee/shared/types/fleet-broker";
-import { assertHeldFreshConfig, assertNoLocalAgentStores } from "../fresh-runtime-stores.js";
+import { assertHeldFreshConfig, assertNoLocalAgentStores, assertSharedFreshRuntimeEligibility, SharedRuntimeAlreadyReleasedError } from "../fresh-runtime-stores.js";
 import { runOpenClaw } from "../openclaw-cli.js";
 import { readInstalledOpenClawBuild, PLATFORM_OPENCLAW_BINARY } from "../openclaw-installed-build.js";
 import { buildMattermostAccounts } from "../openclaw-config-users.js";
@@ -24,6 +24,8 @@ interface DurableConfigPreflightRequest extends MigrationRequestBody {
   expectedSystemConfigCommit: string;
   targetOpenClawSourceSha: string;
   isolatedCandidate?: IsolatedConfigPreflightScope;
+  plannedShared?: NonNullable<DurableConfigPreflightRequest["disklessShared"]> & { targetPodUid: string };
+  sharedEligibility?: { targetPodUid: string };
   disklessShared?: { fromGatewayId: string; claimStartedAt: number; targetRelease: {
     release: number; openclawSourceSha: string; payloadHash: string;
   } };
@@ -62,22 +64,48 @@ function addHeldMattermostBaseline(baseline: Record<string, unknown>, slug: stri
   baseline.channels = { ...channels, mattermost: { ...mattermost, enabled: false, accounts } };
 }
 
-async function preflightDisklessShared(deps: MigrationHandlerDeps, body: DurableConfigPreflightRequest) {
-  const { migrationId, uid, slug, expectedSystemConfigCommit, targetOpenClawSourceSha, disklessShared } = body;
-  if (!disklessShared || deps.adapter.isIsolatedGateway?.() !== false || disklessShared.targetRelease?.openclawSourceSha !== targetOpenClawSourceSha ||
-      deps.getMountedUsers?.().includes(slug) !== false) {
-    throw new Error("Diskless Shared preflight has no unmounted target");
+async function verifyFreshSharedTarget(deps: MigrationHandlerDeps, body: DurableConfigPreflightRequest, targetPodUid: string) {
+  const { slug, targetOpenClawSourceSha } = body;
+  if (!targetPodUid || process.env.POD_UID !== targetPodUid || deps.adapter.isIsolatedGateway?.() !== false ||
+      deps.getMountedUsers?.().includes(slug) !== false ||
+      await readInstalledOpenClawBuild(PLATFORM_OPENCLAW_BINARY) !== targetOpenClawSourceSha) {
+    throw new Error("Shared fresh runtime eligibility lost its exact target pod");
   }
+  const stateDir = resolveOpenClawStateDir();
+  await assertSharedFreshRuntimeEligibility(stateDir, targetPodUid, slug);
+  const current: unknown = JSON.parse(await fs.readFile(OPENCLAW_CONFIG, "utf8"));
+  if (!isRecord(current) || !isRecord(current.agents) || agentIdsFromConfig(current).some(id => {
+    const agent = parseAgentId(id);
+    return agent.kind !== "unknown" && agent.username === slug;
+  })) throw new Error("Shared fresh runtime eligibility found the tenant in the target roster");
+  return { targetPodUid, targetOpenClawSourceSha, eligible: true };
+}
+
+function requireUnassignedSharedScope(deps: MigrationHandlerDeps, body: DurableConfigPreflightRequest) {
+  const { slug, targetOpenClawSourceSha, disklessShared, plannedShared } = body;
+  const scope = plannedShared ?? disklessShared;
+  if (!scope || ![deps.adapter.isIsolatedGateway?.() === false, scope.targetRelease?.openclawSourceSha === targetOpenClawSourceSha,
+    deps.getMountedUsers?.().includes(slug) === false].every(Boolean)) {
+    throw new Error("Shared preflight has no unmounted target");
+  }
+  return scope;
+}
+
+async function preflightShared(deps: MigrationHandlerDeps, body: DurableConfigPreflightRequest) {
+  const { migrationId, uid, slug, expectedSystemConfigCommit, targetOpenClawSourceSha, plannedShared } = body;
+  const scope = requireUnassignedSharedScope(deps, body);
+  if (plannedShared) await verifyFreshSharedTarget(deps, body, plannedShared.targetPodUid);
   const broker = createFleetBrokerClient(deps.gatewayId);
-  const input = { ...disklessShared, migrationId, uid, slug, expectedSystemConfigCommit };
+  const input = { fromGatewayId: scope.fromGatewayId, claimStartedAt: scope.claimStartedAt, targetRelease: scope.targetRelease,
+    migrationId, uid, slug, expectedSystemConfigCommit };
   const prepare = async () => {
     if (await readInstalledOpenClawBuild(PLATFORM_OPENCLAW_BINARY) !== targetOpenClawSourceSha) {
-      throw new Error("Diskless Shared target OpenClaw source changed");
+      throw new Error("Shared target OpenClaw source changed");
     }
-    const authority = await broker.disklessConfigPreflight(input);
+    const authority = await (plannedShared ? broker.plannedSharedConfigPreflight(input) : broker.disklessConfigPreflight(input));
     if (authority.configRevision !== expectedSystemConfigCommit || !isRecord(authority.desired) ||
         !Array.isArray(authority.agentIds) || !authority.agentIds.includes(workspaceDefaultAgentId(slug))) {
-      throw new Error("Diskless Shared preflight has no exact owner config revision");
+      throw new Error("Shared preflight has no exact owner config revision");
     }
     return authority;
   };
@@ -88,7 +116,7 @@ async function preflightDisklessShared(deps: MigrationHandlerDeps, body: Durable
   const baseline: unknown = JSON.parse(contents);
   if (!isRecord(baseline) || !isRecord(baseline.agents) ||
       authority.agentIds.some(id => agentIdsFromConfig(baseline).includes(id))) {
-    throw new Error("Diskless Shared target has an incomplete baseline or retained runtime roster");
+    throw new Error("Shared target has an incomplete baseline or retained runtime roster");
   }
   addTargetRoster(baseline, slug, authority.agentIds);
   const result = await projectDurableConfig(authority.desired, baseline, authority.agentIds,
@@ -96,9 +124,10 @@ async function preflightDisklessShared(deps: MigrationHandlerDeps, body: Durable
   const observed = await prepare();
   if (deps.getMountedUsers?.().includes(slug) !== false ||
       JSON.stringify(observed) !== JSON.stringify(authority) || await fs.readFile(OPENCLAW_CONFIG, "utf8") !== contents) {
-    throw new Error("Diskless Shared target preflight inputs changed");
+    throw new Error("Shared target preflight inputs changed");
   }
   await assertNoLocalAgentStores(stateDir, authority.agentIds);
+  if (plannedShared) await verifyFreshSharedTarget(deps, body, plannedShared.targetPodUid);
   return { configRevision: expectedSystemConfigCommit, skippedSettings: result.skipped };
 }
 
@@ -166,9 +195,11 @@ async function preflightIsolatedCandidate(
 
 function validPreflightRequest(body: DurableConfigPreflightRequest, gatewayId: string): boolean {
   const { uid, expectedSystemConfigCommit, targetOpenClawSourceSha } = body;
-  return typeof uid === "string" && Boolean(uid) && uid.length <= 128 && !uid.includes("/") &&
-    body.gatewayId === gatewayId && typeof expectedSystemConfigCommit === "string" && /^[a-f0-9]{40,64}$/.test(expectedSystemConfigCommit) &&
-    typeof targetOpenClawSourceSha === "string" && /^[a-f0-9]{40}$/.test(targetOpenClawSourceSha);
+  const requiresConfig = body.sharedEligibility === undefined;
+  const config = typeof expectedSystemConfigCommit === "string" && /^[a-f0-9]{40,64}$/.test(expectedSystemConfigCommit);
+  const validUid = typeof uid === "string" && uid.length > 0 && uid.length <= 128 && !uid.includes("/");
+  return [validUid, isValidUsername(body.slug), body.gatewayId === gatewayId, !requiresConfig || config,
+    typeof targetOpenClawSourceSha === "string", /^[a-f0-9]{40}$/.test(targetOpenClawSourceSha)].every(Boolean);
 }
 
 export function createDurableConfigPreflightHandler(deps: MigrationHandlerDeps, processGate?: ProcessStatus) {
@@ -183,14 +214,23 @@ export function createDurableConfigPreflightHandler(deps: MigrationHandlerDeps, 
       return;
     }
     try {
-      if (body.disklessShared !== undefined && body.isolatedCandidate !== undefined) throw new Error("Conflicting preflight scopes");
-      const report = body.disklessShared === undefined
+      const shared = [body.disklessShared, body.plannedShared].filter(scope => scope !== undefined);
+      if ([body.disklessShared, body.plannedShared, body.isolatedCandidate, body.sharedEligibility].filter(scope => scope !== undefined).length > 1) {
+        throw new Error("Conflicting preflight scopes");
+      }
+      if (body.sharedEligibility) {
+        res.json(await verifyFreshSharedTarget(deps, body, body.sharedEligibility.targetPodUid));
+        return;
+      }
+      const report = shared.length === 0
         ? await preflightIsolatedCandidate(deps, body, processGate)
-        : await preflightDisklessShared(deps, body);
+        : await preflightShared(deps, body);
       res.json(report);
     } catch (error) {
       log(`[durable-config-preflight] ${slug}: held target preflight failed (${error instanceof Error ? error.name : "unknown"})`, { status: "failed" });
-      res.status(409).json({ error: "durable_config_preflight_unavailable" });
+      const code = body.sharedEligibility && error instanceof SharedRuntimeAlreadyReleasedError
+        ? "shared_runtime_reentry_unavailable" : "durable_config_preflight_unavailable";
+      res.status(409).json({ error: code });
     }
   });
 }

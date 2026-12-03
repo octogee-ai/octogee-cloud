@@ -17,7 +17,7 @@ import { configuredUserCredentialBootstrapAllowed, projectGatewayMutableConfigFo
 import { revisionIdFromGatewayPodName } from "../../lib/gateway-pod-revision.js";
 import { FORBIDDEN, type GatewayBinding, assignedUser, boundGateway, configuredUserBootstrapRequest, findAssignedUidBySlug, gitKeyHolder, resolveAssignedUsersRevisionGate, respondInvalidRevision } from "./auth.js";
 import type { ResolvedFleetBrokerRouteDeps } from "./deps.js";
-import { readBrokeredDisklessConfigPreflight, readBrokeredIsolatedConfigPreflight } from "./diskless-config-preflight.js";
+import { readBrokeredDisklessConfigPreflight, readBrokeredIsolatedConfigPreflight, readBrokeredPlannedSharedConfigPreflight } from "./diskless-config-preflight.js";
 import { readUserAccountDocument, stringAt, userCarriesAgentId } from "./shared.js";
 
 const SNAPSHOT_SERVICE_READ_MS = 3_000;
@@ -139,17 +139,19 @@ function installAssignmentWatchRoute(router: Router, store: PlatformStateStore):
   });
 }
 
+const configPreflightReaders = {
+  plannedSharedConfigPreflight: readBrokeredPlannedSharedConfigPreflight,
+  isolatedConfigPreflight: readBrokeredIsolatedConfigPreflight,
+  disklessConfigPreflight: readBrokeredDisklessConfigPreflight,
+};
+
 function installUserSnapshotRoute(router: Router, deps: ResolvedFleetBrokerRouteDeps): void {
   const { records, store } = deps;
   router.post("/user-snapshot", async (req, res) => {
     const bound = boundGateway(req, res);
     if (!bound) return;
-    if (req.body?.isolatedConfigPreflight !== undefined) {
-      return readBrokeredIsolatedConfigPreflight(store, bound, req, res);
-    }
-    if (req.body?.disklessConfigPreflight !== undefined) {
-      return readBrokeredDisklessConfigPreflight(store, bound, req, res);
-    }
+    const preflight = Object.entries(configPreflightReaders).find(([scope]) => req.body?.[scope] !== undefined)?.[1];
+    if (preflight) return preflight(store, bound, req, res);
     const uid = typeof req.body?.uid === "string" ? req.body.uid : "";
     if (!uid) {
       res.status(400).json({ error: "uid_required" });

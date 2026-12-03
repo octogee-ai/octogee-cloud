@@ -9,7 +9,7 @@ import { gatewayVmPodName } from "@octogee/shared/types/glm";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { RecordingDocuments } from "../test-helpers/recording-documents.js";
 import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
-import { handleFreshRuntimeStoreRequest } from "./fleet-broker/fresh-runtime-stores.js";
+import { freshRebuildBlobReader, handleFreshRuntimeStoreRequest } from "./fleet-broker/fresh-runtime-stores.js";
 
 const GATEWAY = "isolated-a";
 const UID = "uid-alice";
@@ -266,13 +266,16 @@ describe("fresh runtime store restore", () => {
     configuredAgentIds: [ANCHOR.agentId] };
   const next = { ...ANCHOR, storeId: "6b7e0f4c-5c0d-4f43-9a55-0b8f1f6f2a10", schema: "octogee_agent_6b7e0f4c5c0d4f43" };
 
-  async function freshFixture(options: Options = {}, planned = false) {
-    const podUid = planned ? "12345678" : POD_UID;
-    const podName = planned ? gatewayVmPodName(GATEWAY, podUid) : POD_NAME;
+  async function freshFixture(options: Options = {}, mode: "spot" | "builder" | "shared" = "spot") {
+    const planned = mode !== "spot";
+    const isolated = mode === "builder";
+    const podUid = isolated ? "12345678" : POD_UID;
+    const podName = isolated ? gatewayVmPodName(GATEWAY, podUid) : POD_NAME;
     const sharedRoot = { gatewayClass: "shared", imageProfile: "shared", ownerUid: null, builderSlug: null };
     const f = await fixture({ ...options, ...(planned ? { mirrorGatewayId: TARGET } : {}),
-      root: { liveRelease: 1, ...(planned ? {} : sharedRoot), ...options.root } });
-    await f.store.fleetRegistry.patch(GATEWAY, { ...(!planned ? { openclawHealthyBuild: attempt.targetRelease.openclawSourceSha } : {}),
+      root: { liveRelease: 1, ...(isolated ? {} : sharedRoot),
+        ...options.root } });
+    await f.store.fleetRegistry.patch(GATEWAY, { ...(!isolated ? { openclawHealthyBuild: attempt.targetRelease.openclawSourceSha } : {}),
       kubernetes: { status: "ready", totalPods: 1, readyPods: 1, observedAt: NOW - 500,
         pods: [{ name: POD_NAME, uid: POD_UID, nodeName: "node-a", replicaSetUid: "rs-a", instanceId: null, nodePool: null }] } });
     const image = (name: string, digit: string) => ({ imageRepository: `registry.example/gateway/${name}`,
@@ -285,6 +288,9 @@ describe("fresh runtime store restore", () => {
     if (planned) {
       await f.store.gateways.releases.createInitial({ gatewayId: GATEWAY, release: 1, createdAt: NOW - 1000,
         createdBy: "test", sourceRelease: null, note: null, payload, payloadHash: pinned.payloadHash });
+      await f.store.gateways.assignments.put({ ...ASSIGNMENT, gatewayId: TARGET, state: "quiescing", updatedByOperationId: OPERATION });
+    }
+    if (isolated) {
       const containers = [{ name: "gateway", ...payload.profileImages.isolated }, { name: "gateway-edge", ...payload.gatewayEdgeImage }]
         .map(({ name, imageRepository, imageTag }) => ({ name, running: true, imageReference: `${imageRepository}:${imageTag}`,
           digests: [`${imageRepository}@${imageTag.split("@")[1]}`] }));
@@ -294,22 +300,28 @@ describe("fresh runtime store restore", () => {
           targetRelease: pinned, instanceId: podUid, home: disk } },
         vm: { instanceId: podUid, instanceName: podName, zone: "test-zone", status: "RUNNING", internalIp: null,
           startedAt: NOW - 1_000, provisioningModel: "STANDARD", stopReason: null, updatedAt: NOW - 500 } });
-      await f.store.gateways.assignments.put({ ...ASSIGNMENT, gatewayId: TARGET, state: "quiescing", updatedByOperationId: OPERATION });
     }
     await f.store.gateways.assignments.put({ ...ASSIGNMENT, state: planned ? "migrating" : "serving", updatedByOperationId: OPERATION, epoch: 1 });
-    const scoped = { ...attempt, ...(planned ? { targetRelease: pinned, rebuildActivationScope: null,
-      expectedSystemConfigCommit: "a".repeat(40), durableRebuildHomePromotion: { targetHome: disk } }
-      : { freshPreflight: { targetPodUid: podUid } }) };
+    const plannedSharedRestore = { targetPodUid: podUid, targetPodName: podName };
+    const scoped = { ...attempt, ...(planned ? { targetRelease: pinned, rebuildActivationScope: null, expectedSystemConfigCommit: "a".repeat(40),
+      ...(isolated ? { durableRebuildHomePromotion: { targetHome: disk } } : {
+        plannedSharedRestore, sharedSourceExclusion: { podUid: OTHER_POD, excludedAgentIds: [ANCHOR.agentId, ARCHIVED.agentId].sort() },
+      }) } : { freshPreflight: { targetPodUid: podUid } }) };
     await f.store.users.records.setFence(UID, "restoreFence", scoped);
     await f.store.users.agentStores.put(UID, {
       kind: "agent", ...ANCHOR, gatewayId: TARGET, generation: null, assignmentEpoch: 0, recordedAt: NOW - 100,
     });
+    if (mode === "shared") await f.store.users.agentStores.put(UID, {
+      kind: "agent", ...ARCHIVED, gatewayId: TARGET, generation: null, assignmentEpoch: 0, recordedAt: NOW - 100,
+    });
     await f.store.journal.operations.create({
-      id: OPERATION, kind: "migrate-user", status: "running", origin: "operator", createdBy: "owner",
+      id: OPERATION, kind: "migrate-user", status: "running", origin: mode === "shared" ? "automatic" : "operator", createdBy: "owner",
       createdAt: NOW - 100, startedAt: NOW - 40, completedAt: null, steps: [],
       ...(!planned ? { cutoverCommittedAt: NOW - 30 } : {}),
       input: { fromGatewayId: TARGET, toGatewayId: GATEWAY, uid: UID, userSlug: "alice",
-        ...(planned ? { durableRebuild: true, expectedSourceEpoch: 0, targetInstanceId: podUid, targetRelease: pinned } : { durableRecovery: true }),
+        ...(planned ? { durableRebuild: true, expectedSourceEpoch: 0, targetRelease: pinned,
+          ...(isolated ? { targetInstanceId: podUid } : { source: "continuous-placement-policy", plannedSharedRestore, sourcePodUid: OTHER_POD }),
+        } : { durableRecovery: true }),
       },
       restoreAttempt: scoped,
     });
@@ -347,7 +359,7 @@ describe("fresh runtime store restore", () => {
   });
 
   it("admits only the exact planned restore while the assigned destination is non-serving", async () => {
-    const f = await freshFixture({}, true);
+    const f = await freshFixture({}, "builder");
     expect((await f.call(restore)).body).toMatchObject({ anchors: [], freshRuntimeStoreState: "new" });
     await f.store.gateways.assignments.patch(GATEWAY, UID, { state: "serving" });
     expect((await f.call(restore)).status).toBe(403);
@@ -361,5 +373,32 @@ describe("fresh runtime store restore", () => {
     expect((await changed.call(restore)).status).toBe(403);
     const scoped = await freshFixture();
     expect((await scoped.call({ ...restore, freshRuntimeStoreRestore: { ...restore.freshRuntimeStoreRestore, assignmentEpoch: 2 } })).status).toBe(403);
+  });
+
+  it("gives only the reserved Shared writer fresh anchors while the excluded source retains the mirror", async () => {
+    const f = await freshFixture({}, "shared");
+    expect((await f.call(restore)).body).toMatchObject({ anchors: [], freshRuntimeStoreState: "new" });
+    expect((await f.call(restore, [ANCHOR])).status).toBe(409);
+    expect((await f.call(restore, [next])).status).toBe(204);
+    expect((await f.call(restore)).body).toMatchObject({ anchors: [next], freshRuntimeStoreState: "bound" });
+    expect((await f.store.journal.operations.get(OPERATION))?.restoreAttempt).toMatchObject({
+      freshRuntimeStoreReceipt: { sourceAnchors: expect.arrayContaining([expect.objectContaining({ ...ARCHIVED, gatewayId: TARGET })]) },
+    });
+    await f.store.gateways.assignments.patch(TARGET, UID, { state: "serving" });
+    expect((await f.call(restore)).status).toBe(403);
+  });
+
+  it("refuses a replacement Shared pod and never gives it the reserved blob-read authority", async () => {
+    const f = await freshFixture({ boundUid: OTHER_POD }, "shared");
+    expect((await f.call(restore)).status).toBe(403);
+    const now = vi.spyOn(Date, "now").mockReturnValue(NOW);
+    try {
+      const exact = { kind: "gateway" as const, gatewayId: GATEWAY, podUid: POD_UID, podName: POD_NAME };
+      await expect(freshRebuildBlobReader(f.store, exact, "alice")).resolves.toBe(UID);
+      await expect(freshRebuildBlobReader(f.store, exact, "someone-else")).resolves.toBeNull();
+      await expect(freshRebuildBlobReader(f.store, { ...exact, podUid: OTHER_POD }, "alice")).resolves.toBeNull();
+    } finally {
+      now.mockRestore();
+    }
   });
 });

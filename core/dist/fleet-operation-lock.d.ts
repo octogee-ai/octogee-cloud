@@ -9,6 +9,7 @@ export interface FleetOperationLockRef {
     cutoverCommittedAt?: number;
 }
 export declare function fleetOperationLockResources(operation: FleetOperationLockRef): ReadonlySet<string>;
+export declare function activeAutomaticSharedRebuild(operation: FleetOperationLockRef): boolean;
 export declare function serialLockReleasedAfterCutover(operation: FleetOperationLockRef): boolean;
 export declare function serialFleetOperationsConflict(candidate: FleetOperationLockRef, other: FleetOperationLockRef): boolean;
 export declare function findActiveGatewayMigration<T extends FleetOperationLockRef>(gatewayId: string, operations: readonly T[]): T | null;
