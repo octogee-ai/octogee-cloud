@@ -164,7 +164,7 @@ export function createFreshTargetResumeHandler(deps: MigrationHandlerDeps): Requ
     const phase = body.phase;
     const request = { migrationId: body.migrationId, slug: body.slug, assignmentEpoch: body.assignmentEpoch };
     if (phase === "check-support") {
-      if (deps.supportsFreshTargetResume?.(body.slug) !== true) {
+      if (await deps.supportsFreshTargetResume?.(request) !== true) {
         res.status(409).json({ error: "Gateway does not hold this fresh Builder" });
         return;
       }

@@ -6,7 +6,7 @@ import { describe, expect, it, vi } from "vitest";
 import type { FleetBrokerAgentAnchors } from "@octogee/shared/types/fleet-broker";
 import { agentStorePath } from "../lib/agent-anchor-record.js";
 import { publishAnchor } from "../lib/postgres-anchor-file.js";
-import { prepareFreshRuntimeUserAgentAnchors } from "../lib/fresh-runtime-stores.js";
+import { hasExactFreshRestoreMarker, prepareFreshRuntimeUserAgentAnchors } from "../lib/fresh-runtime-stores.js";
 
 const authority = {
   uid: "uid-alice", slug: "alice", migrationId: "mig-switch", operationId: "switch",
@@ -36,6 +36,19 @@ describe("fresh runtime Native store preparation", () => {
       await publishAnchor(agentStorePath(f.stateDir, agentId), source);
       await expect(prepareFreshRuntimeUserAgentAnchors(f.input)).rejects.toThrow("existing local agent store");
       expect(f.readAgentAnchors).not.toHaveBeenCalled();
+    } finally { await f.cleanup(); }
+  });
+
+  it("does not mistake a retained rebuild marker for a later same-build transfer", async () => {
+    const f = await fixture();
+    const scope = { stateDir: f.stateDir, uid: authority.uid, slug: authority.slug,
+      migrationId: authority.migrationId, assignmentEpoch: authority.assignmentEpoch };
+    try {
+      await prepareFreshRuntimeUserAgentAnchors(f.input);
+      await expect(hasExactFreshRestoreMarker(scope)).resolves.toBe(true);
+      await expect(hasExactFreshRestoreMarker({ ...scope, migrationId: "later-live-handoff" })).resolves.toBe(false);
+      await expect(hasExactFreshRestoreMarker({ ...scope, assignmentEpoch: 3 })).resolves.toBe(false);
+      await expect(hasExactFreshRestoreMarker({ ...scope, uid: "another-owner" })).resolves.toBe(false);
     } finally { await f.cleanup(); }
   });
 
