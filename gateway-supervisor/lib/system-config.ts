@@ -1938,6 +1938,19 @@ export function recordConfigRestoreOmissions(
   atomicWrite(receipt, JSON.stringify({ slug, revision, omissions }));
 }
 
+export function hasSharedDurableConfigRestore(openclawDir: string, migrationId: string, slug: string): boolean {
+  try {
+    const receipt = JSON.parse(fs.readFileSync(configRestoreReceiptPath(openclawDir, migrationId), "utf8"));
+    if (receipt.slug !== slug || typeof receipt.revision !== "string" || !GIT_SHA_RE.test(receipt.revision)) {
+      throw new Error("Restored Shared config projection receipt changed");
+    }
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 export function readConfigRestoreOmissions(
   openclawDir: string, migrationId: string, slug: string, revision: string,
 ): ConfigProjectionOmission[] {

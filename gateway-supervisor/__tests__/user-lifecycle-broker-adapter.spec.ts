@@ -47,6 +47,7 @@ import { createRestoreHandler } from "../lib/fleet-http-migration/index.js";
 import { gatewayScopedJobId, signFleetRequest } from "../lib/fleet-signature.js";
 import { FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
 import type { Request, Response as ExpressResponse } from "express";
+import { recordConfigRestoreOmissions, recordDurableConfigProjection } from "../lib/system-config.js";
 import { disableSystemConfigWatch, isSystemConfigWatchDisabled } from "../lib/system-config-watch-state.js";
 import { _resetReconcileInFlightForTests, reconcileFleet } from "../lib/reconcile-loop.js";
 
@@ -607,6 +608,84 @@ function configuredUserClient(): FleetBrokerClient {
 }
 
 describe("Isolated target runtime enablement", () => {
+  it.each(["isolated", "shared"] as const)("reconciles %s durable membership after ACK and before enabling effects", async gatewayClass => {
+    const isolated = gatewayClass === "isolated";
+    const gatewayId = isolated ? "alice-user" : "shared-blue";
+    vi.stubEnv("GATEWAY_ID", gatewayId);
+    vi.stubEnv("GATEWAY_CLASS", gatewayClass);
+    vi.stubEnv("API_PUBLIC_URL", "https://api.example.invalid");
+    if (isolated) withUserClaim({ OPENCLAW_DIR: testRuntime.dir, GATEWAY_ID: gatewayId }, "alice");
+    const owner = "octogee-alice-coach";
+    const migrationId = "membership-target";
+    const repo = path.join(testRuntime.dir, "system_config");
+    let current = { agents: { entries: keyedRoster([SAFE_DEFAULT_AGENT_ID, owner]) },
+      cron: { enabled: false }, channels: { mattermost: { enabled: false, accounts: { "alice-coach": { enabled: false } } as Record<string, { enabled: boolean }> } } };
+    const desired = { ...structuredClone(current), cron: { enabled: true },
+      channels: { mattermost: { enabled: true, accounts: { "alice-coach": { enabled: true } } } } };
+    const revision = "a".repeat(40);
+    if (isolated) {
+      await fs.mkdir(repo, { recursive: true });
+      await fs.writeFile(path.join(repo, "openclaw.json"), JSON.stringify(desired));
+      execFileSync("git", ["init", "-b", "main"], { cwd: repo });
+      execFileSync("git", ["add", "openclaw.json"], { cwd: repo });
+      execFileSync("git", ["-c", "user.name=Synthetic Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture"], { cwd: repo });
+      recordDurableConfigProjection(testRuntime.dir, "alice", revision, [owner], { config: current, omissions: [] });
+    } else {
+      recordConfigRestoreOmissions(testRuntime.dir, migrationId, "alice", revision, []);
+    }
+    let acknowledged = false;
+    const reconcileProjectAgentMembership = vi.fn(async () => {
+      expect(current.channels.mattermost.accounts["alice-coach"].enabled).toBe(false);
+      if (reconcileProjectAgentMembership.mock.calls.length === 1) throw new Error("Mattermost temporarily unavailable");
+      current.channels.mattermost.accounts["alice-proj-example"] = { enabled: false };
+    });
+    const enabledSchedule = vi.fn();
+    const configPatch = vi.fn(async (patch: object) => {
+      const previousCron = current.cron.enabled;
+      current = mergePatch(current, patch) as typeof current;
+      if (!previousCron && current.cron.enabled) enabledSchedule();
+      return { ok: true };
+    });
+    const rpc = mkGatewayRpc({
+      configGet: vi.fn(async () => configSnapshot(structuredClone(current))),
+      configPatch, configPatchAndWaitForChange: configPatch,
+    });
+    const adapter = buildBrokeredLifecycleAdapter({ client: mkClient({
+      uidForSlug: vi.fn(async () => "uid-alice"),
+      userSnapshot: vi.fn(async () => aliceSnapshot({ gatewayId, runtimeMutationFenced: !acknowledged })),
+      assignmentRoster: vi.fn(async () => [{ uid: "uid-alice", state: acknowledged ? "serving" : "migrating", epoch: 4 }]),
+      reconcileProjectAgentMembership,
+    }), rpc, log: vi.fn(), isIsolatedGateway: () => isolated });
+    patchMocks.applyConfigPatch.mockImplementation(realApplyConfigPatch);
+    try {
+      const resume = () => adapter.resumeUser("alice", { migrationId, role: "target" });
+      await expect(resume()).rejects.toThrow("requires its current serving assignment");
+      expect(reconcileProjectAgentMembership).not.toHaveBeenCalled();
+      acknowledged = true;
+      await expect(resume()).rejects.toThrow("Mattermost temporarily unavailable");
+      expect(rpc.configPatch).not.toHaveBeenCalled();
+      expect(rpc.channelsStart).not.toHaveBeenCalled();
+      await resume();
+      expect(reconcileProjectAgentMembership).toHaveBeenNthCalledWith(2, "uid-alice");
+      expect(current.channels.mattermost.accounts["alice-coach"].enabled).toBe(true);
+      expect(current.cron.enabled).toBe(isolated);
+      expect(current.channels.mattermost.accounts["alice-proj-example"].enabled).toBe(true);
+      reconcileProjectAgentMembership.mockRejectedValue(new Error("Mattermost unavailable after successful ACK"));
+      await resume();
+      expect(reconcileProjectAgentMembership).toHaveBeenCalledTimes(2);
+      expect(enabledSchedule).toHaveBeenCalledTimes(isolated ? 1 : 0);
+      expect(rpc.schedulerMigration).not.toHaveBeenCalled();
+    } finally {
+      patchMocks.applyConfigPatch.mockReset().mockResolvedValue({ mode: "rpc", attempts: 1 });
+      await fs.rm(repo, { recursive: true, force: true });
+      await fs.rm(path.join(testRuntime.dir, ".durable-config-restore"), { recursive: true, force: true });
+      await fs.rm(path.join(testRuntime.dir, "system_config.watch.disabled"), { force: true });
+      await fs.rm(path.join(testRuntime.dir, ".durable-config-projection.json"), { force: true });
+      clearUserClaim();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each([
     { assigned: true, talkAgentId: "octogee-alice-coach" },
     { assigned: true, talkAgentId: undefined },
