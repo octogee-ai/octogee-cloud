@@ -83,6 +83,21 @@ describe("surge handoff Kubernetes projection", () => {
     });
   });
 
+  it("keeps the running Gateway image ID separate from the requested image", () => {
+    const imageID = `registry.example/octogee-gateway@sha256:${"a".repeat(64)}`;
+    const image = `registry.example/octogee-gateway:requested@sha256:${"b".repeat(64)}`;
+    const snapshot = parseSurgePodSnapshot(JSON.stringify({ items: [{
+      metadata: { uid: "gateway", name: "gateway-pod" },
+      spec: { containers: [{ name: "gateway", image }] },
+      status: {
+        phase: "Running", podIP: "10.0.0.1",
+        containerStatuses: [{ name: "gateway", imageID, state: { running: {} } }],
+      },
+    }] }));
+    expect(snapshot.pods).toHaveLength(1);
+    expect(snapshot.pods[0]).toMatchObject({ observedGatewayImage: imageID, image, gatewayContainerRunning: true });
+  });
+
   it.each(["2", "02", "2.5", "0"])("projects only a canonical checkpoint release label %s", value => {
     const observed = parseSurgePodSnapshot(JSON.stringify({ items: [{
       metadata: { uid: target.uid, name: target.name, labels: { "octogee.ai/checkpoint-release": value } },

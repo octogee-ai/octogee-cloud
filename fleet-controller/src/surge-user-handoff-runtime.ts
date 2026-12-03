@@ -43,7 +43,7 @@ interface PodList {
       phase?: string;
       podIP?: string;
       conditions?: Array<{ type?: string; status?: string }>;
-      containerStatuses?: Array<{ name?: string; state?: { running?: object; waiting?: { reason?: string } } }>;
+      containerStatuses?: Array<{ name?: string; imageID?: string; state?: { running?: object; waiting?: { reason?: string } } }>;
     };
   }>;
 }
@@ -77,6 +77,12 @@ function surgePodCheckpointRelease(label: string | undefined): { checkpointRelea
     : {};
 }
 
+function runningSurgeGateway(status: NonNullable<PodList["items"]>[number]["status"]): Pick<SurgePod, "gatewayContainerRunning" | "observedGatewayImage"> {
+  const gateway = status?.containerStatuses?.find(container => container.name === "gateway" && container.state?.running);
+  if (!gateway) return {};
+  return { gatewayContainerRunning: true, ...(gateway.imageID ? { observedGatewayImage: gateway.imageID } : {}) };
+}
+
 export function parseSurgePodSnapshot(raw: string): SurgePodSnapshot {
   const parsed = JSON.parse(raw) as PodList;
   const observedPodUids: string[] = [];
@@ -91,8 +97,7 @@ export function parseSurgePodSnapshot(raw: string): SurgePodSnapshot {
       name,
       podIP,
       ...surgePodImage(item),
-      ...(containerStatuses?.some(container => container.name === "gateway" && container.state?.running)
-        ? { gatewayContainerRunning: true } : {}),
+      ...runningSurgeGateway(item.status),
       ...surgePodCheckpointRelease(labels?.["octogee.ai/checkpoint-release"]),
       ready: (conditions ?? []).some((condition) =>
         condition.type === "Ready" && condition.status === "True"),

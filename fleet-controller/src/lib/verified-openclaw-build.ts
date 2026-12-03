@@ -16,6 +16,22 @@ export interface VerifiedOpenClawBuild {
   payloadHash: string;
   imageDigest: string;
   isolatedImageDigest: string | null;
+  observedImageReference?: string;
+}
+
+export type OpenClawBuildComparison = "same" | "different" | "unknown";
+export type CompareInstalledOpenClaw = (sourceImage: string, targetImage: string) => Promise<OpenClawBuildComparison>;
+
+export async function compareVerifiedOpenClawBuilds(
+  source: VerifiedOpenClawBuild | null,
+  target: VerifiedOpenClawBuild | null,
+  compareInstalled?: CompareInstalledOpenClaw,
+): Promise<OpenClawBuildComparison> {
+  if (!source || !target || ![source, target].every(build => /^[a-f0-9]{40}$/.test(build.openclawSourceSha))) return "unknown";
+  if (source.openclawSourceSha !== target.openclawSourceSha) return "different";
+  if (source.imageDigest === target.imageDigest && source.isolatedImageDigest === target.isolatedImageDigest) return "same";
+  if (!compareInstalled || !source.observedImageReference || !target.observedImageReference) return "unknown";
+  return compareInstalled(source.observedImageReference, target.observedImageReference);
 }
 
 export function immutableImageDigest(reference: string | undefined): string | undefined {
@@ -121,10 +137,23 @@ async function verifiedServingGateway(
   const held = proof.allowHeldTarget === true && root.gatewayClass === "isolated" &&
     (runtime.heartbeat.openclawProcess?.state === "held" || runtime.heartbeat.openclawProcess?.state === "hydrated");
   if (!servingHeartbeatMatches(runtime, build.openclawSourceSha, held, now)) return null;
-  const observed = runtime.runtime === "gce-vm"
-    ? observedVmGatewayImage(artifact, runtime, now)
-    : await observeClusterGatewayImage(proof.listClusterPods, root.gatewayId, held);
-  return observationMatchesImage(root, artifact, observed, runtime) ? build : null;
+  if (runtime.runtime === "gce-vm") {
+    const observed = observedVmGatewayImage(artifact, runtime, now);
+    return observationMatchesImage(root, artifact, observed, runtime) ? build : null;
+  }
+  const pod = await observeClusterGatewayPod(proof.listClusterPods, root.gatewayId, held);
+  return verifyClusterBuild(pod, root, artifact, runtime, build);
+}
+
+function verifyClusterBuild(
+  pod: SurgePodSnapshot["pods"][number] | null, root: GatewayRoot, artifact: ReleasePayload,
+  runtime: FleetRegistryRecord, build: VerifiedOpenClawBuild,
+): VerifiedOpenClawBuild | null {
+  if (!pod?.image || !observationMatchesImage(root, artifact, pod.image, runtime)) return null;
+  const reported = pod.observedGatewayImage?.replace(/^docker-pullable:\/\//, "");
+  const measured = reported ? immutableGuestImageRef(reported) : null;
+  if (!measured) return build;
+  return measured === immutableGuestImageRef(pod.image) ? { ...build, observedImageReference: measured } : null;
 }
 
 function servingHeartbeatMatches(runtime: FleetRegistryRecord, build: string, held: boolean, now: number): boolean {
@@ -152,14 +181,14 @@ export async function readVerifiedGatewayOpenClawBuild(
   return build ? verifiedServingGateway(root, runtime, artifact, build, proof) : null;
 }
 
-async function observeClusterGatewayImage(
+async function observeClusterGatewayPod(
   listClusterPods: (gatewayId: string) => Promise<SurgePodSnapshot>,
   gatewayId: string,
   held: boolean,
-): Promise<string | null> {
+): Promise<SurgePodSnapshot["pods"][number] | null> {
   const snapshot = await listClusterPods(gatewayId);
   const active = snapshot.pods.filter(pod => !pod.terminating && !pod.crashLooping);
   if (active.length !== 1 || snapshot.observedPodUids.length !== 1) return null;
   const [pod] = active;
-  return pod?.gatewayContainerRunning && (pod.ready || held) ? pod.image ?? null : null;
+  return pod?.gatewayContainerRunning && (pod.ready || held) ? pod : null;
 }

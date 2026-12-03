@@ -1,0 +1,112 @@
+import { createHash } from "node:crypto";
+import { gzipSync } from "node:zlib";
+import { pack, type Header } from "tar-stream";
+import { describe, expect, it, vi } from "vitest";
+import { createCentralOpenClawRuntimeComparison } from "./central-openclaw-runtime.js";
+
+const repository = "example-docker.pkg.dev/project/central";
+const imagePath = "/v2/project/central/octogee-gateway";
+const plugin = "usr/local/lib/node_modules/openclaw/dist/extensions/mattermost/index.js";
+type Entry = { path: string; contents?: string; type?: Header["type"]; linkname?: string };
+
+function sha(value: Buffer): string {
+  return `sha256:${createHash("sha256").update(value).digest("hex")}`;
+}
+
+async function layer(entries: Entry[]) {
+  const archive = pack();
+  for (const { path, contents, type, linkname } of entries) {
+    archive.entry({ name: path, type, linkname }, contents ?? "");
+  }
+  archive.finalize();
+  const chunks = [];
+  for await (const chunk of archive) {
+    if (!Buffer.isBuffer(chunk)) throw new Error("fixture archive chunk is not a buffer");
+    chunks.push(chunk);
+  }
+  const tar = Buffer.concat(chunks);
+  return { tar, gzip: gzipSync(tar) };
+}
+
+async function registryFixture(options?: { changed?: Entry[]; environment?: string[]; tamper?: boolean }) {
+  const base = await layer([{ path: plugin, contents: "bundled plugin" }]);
+  const fetchable = new Map<string, Buffer>();
+  const references: string[] = [];
+  for (const side of ["source", "target"] as const) {
+    const suffix = await layer([
+      { path: "octogee/scripts/worker.js", contents: side },
+      ...(side === "target" && options?.changed ? options.changed : [{ path: plugin, contents: "installed plugin" }]),
+    ]);
+    const config = Buffer.from(JSON.stringify({
+      os: "linux", architecture: "amd64",
+      config: {
+        Env: [`BUILD_SHA=${side}`, ...(side === "target" ? options?.environment ?? [] : [])],
+        Entrypoint: ["/usr/local/bin/entrypoint.sh"],
+      },
+      rootfs: { type: "layers", diff_ids: [sha(base.tar), sha(suffix.tar)] },
+    }));
+    const manifest = Buffer.from(JSON.stringify({
+      schemaVersion: 2,
+      config: { digest: sha(config), size: config.length },
+      layers: [base, suffix].map(entry => ({ digest: sha(entry.gzip), size: entry.gzip.length })),
+    }));
+    references.push(`${repository}/octogee-gateway@${sha(manifest)}`);
+    fetchable.set(`${imagePath}/manifests/${sha(manifest)}`, manifest);
+    fetchable.set(`${imagePath}/blobs/${sha(config)}`, config);
+    fetchable.set(`${imagePath}/blobs/${sha(suffix.gzip)}`,
+      side === "target" && options?.tamper ? Buffer.from("changed in transit") : suffix.gzip);
+  }
+  const request = vi.fn<typeof fetch>(async url => {
+    const path = new URL(url.toString()).pathname;
+    const payload = fetchable.get(path);
+    return payload ? new Response(Uint8Array.from(payload)) : new Response(null, { status: 404 });
+  });
+  const log = vi.fn();
+  const compare = createCentralOpenClawRuntimeComparison({
+    repository, accessToken: async () => "registry-reader-token", log, request,
+  });
+  return { compare, request, references: references as [string, string], log };
+}
+
+describe("CENTRAL OpenClaw runtime comparison", () => {
+  it("compares the changed suffix from immutable OCI digests and reuses the verified pair", async () => {
+    const { compare, request, references: [source, target] } = await registryFixture();
+    expect(await Promise.all([compare(source, target), compare(target, source)])).toEqual(["same", "same"]);
+    expect(await compare(target, source)).toBe("same");
+    expect(request).toHaveBeenCalledTimes(6);
+    expect(request).toHaveBeenCalledWith(expect.stringContaining("https://example-docker.pkg.dev/v2/"),
+      expect.objectContaining({ headers: expect.objectContaining({ Authorization: "Bearer registry-reader-token" }) }));
+  });
+
+  it("detects a different installed Mattermost payload under the same native source", async () => {
+    const { compare, references } = await registryFixture({ changed: [{ path: plugin, contents: "different plugin bytes" }] });
+    expect(await compare(...references)).toBe("different");
+  });
+
+  it.each([
+    { path: "usr/.wh.local" },
+    { path: "usr/local/lib/node_modules/openclaw/.wh..wh..opq" },
+    { path: "usr/local/lib", type: "symlink" as const, linkname: "/mutable" },
+    { path: plugin, type: "link" as const, linkname: "/mutable/mattermost" },
+  ])("rejects unsupported runtime overlay %j before it can prove compatibility", async entry => {
+    const { compare, log, references } = await registryFixture({ changed: [entry] });
+    expect(await compare(...references)).toBe("unknown");
+    expect(log).toHaveBeenCalledOnce();
+  });
+
+  it("rejects runtime search path changes and registry content mismatches", async () => {
+    const env = await registryFixture({ environment: ["NODE_PATH=/mutable/node_modules"] });
+    expect(await env.compare(...env.references)).toBe("unknown");
+    expect(env.request).toHaveBeenCalledTimes(4);
+    const corrupted = await registryFixture({ tamper: true });
+    expect(await corrupted.compare(...corrupted.references)).toBe("unknown");
+    expect(corrupted.log).toHaveBeenCalledOnce();
+  });
+
+  it("never retrieves evidence from an external or mutable selected image", async () => {
+    const { compare, request, references: [source] } = await registryFixture();
+    expect(await compare(source, "elsewhere.invalid/image@sha256:" + "0".repeat(64))).toBe("unknown");
+    expect(await compare(source, `${repository}/octogee-gateway:latest`)).toBe("unknown");
+    expect(request).not.toHaveBeenCalled();
+  });
+});

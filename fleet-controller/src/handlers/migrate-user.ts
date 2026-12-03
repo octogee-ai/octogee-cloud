@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from "node:util";
 import { DurableRebuildApprovalChangedError, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
-import type { VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
+import { compareVerifiedOpenClawBuilds, type CompareInstalledOpenClaw, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
 import type { DisklessSharedRecoveryInput, DisklessSharedRestore, readDisklessActivationWriterExcluded } from "@octogee/core/fleet-state";
 import type { FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
 import { DISKLESS_ACTIVATION_WRITER_EXCLUDED } from "@octogee/shared/types/isolated-operation-ids";
@@ -147,6 +147,7 @@ export interface MigrateUserDeps {
   readPrivateProjectAgentWorkspace?: (gatewayId: string, slug: string) => Promise<boolean | undefined>;
 
   readGatewaySystemConfigCommit: (gatewayId: string) => Promise<string | null>;
+  compareInstalledOpenClaw?: CompareInstalledOpenClaw;
   readOpenClawBuild: (gatewayId: string, release: number, allowHeldTarget?: boolean, rebuildTarget?: { phase: "held" | "restoring"; migrationId?: string }) => Promise<VerifiedOpenClawBuild | null>;
 
   commitCutover: (commit: CutoverCommit & { automatic?: boolean }) => Promise<void>;
@@ -2137,15 +2138,22 @@ async function assertPrivateProjectAgentCompatibility(deps: MigrateUserDeps, op:
 }
 
 async function assertLiveHandoffOpenClawBuild(deps: MigrateUserDeps, targets: MigrationTargets): Promise<void> {
-  const [sourceBuild, targetBuild] = await Promise.all([
+  const readPair = () => Promise.all([
     deps.readOpenClawBuild(targets.fromGatewayId, targets.fromRelease),
     targets.toRelease === null ? null : deps.readOpenClawBuild(targets.toGatewayId, targets.toRelease, targets.toGatewayClass === "isolated"),
   ]);
-  if (!sourceBuild || !targetBuild || !/^[a-f0-9]{40}$/.test(sourceBuild.openclawSourceSha) ||
-      sourceBuild.openclawSourceSha !== targetBuild.openclawSourceSha || sourceBuild.imageDigest !== targetBuild.imageDigest ||
-      sourceBuild.isolatedImageDigest !== targetBuild.isolatedImageDigest) {
-    throw new Error("Live handoff requires the same verified OpenClaw build on source and target. Placement otherwise requires durable rebuild.");
+  const [source, target] = await readPair();
+  if (await compareVerifiedOpenClawBuilds(source, target) === "same") return;
+  if (source?.observedImageReference && target?.observedImageReference && deps.compareInstalledOpenClaw) {
+    const comparison = await compareVerifiedOpenClawBuilds(source, target, deps.compareInstalledOpenClaw);
+    if (comparison === "same") {
+      const [currentSource, currentTarget] = await readPair();
+      if (currentSource?.observedImageReference === source.observedImageReference &&
+          currentTarget?.observedImageReference === target.observedImageReference) return;
+      throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: observed OpenClaw runtime changed during verification");
+    }
   }
+  throw new Error("Live handoff requires the same verified OpenClaw build on source and target. Placement otherwise requires durable rebuild.");
 }
 
 async function prepareMigration(
