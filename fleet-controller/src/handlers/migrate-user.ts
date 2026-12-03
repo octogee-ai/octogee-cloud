@@ -2238,7 +2238,7 @@ async function selectAutomaticSharedRebuild(deps: MigrateUserDeps, operation: Op
   }
   const relation = await compareVerifiedOpenClawBuilds(sourceBuild, targetBuild, deps.compareInstalledOpenClaw);
   if (relation === "same") return null;
-  if (relation === "unknown") {
+  if (relation !== "different") {
     throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: Shared runtime comparison is unavailable");
   }
   const [sourceAgain, targetAgain] = await readPair();

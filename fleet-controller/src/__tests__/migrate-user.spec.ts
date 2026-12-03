@@ -4513,6 +4513,26 @@ describe("live handoff runtime identity", () => {
     expect(h.deps.commitCutover).not.toHaveBeenCalled();
   });
 
+  it.each(["unknown", "unavailable"] as const)("does not take custody when the installed Shared runtime proof is %s", async comparison => {
+    const h = mkDeps({ sourceGatewayId: "shared-blue" });
+    const automaticSharedRebuild = vi.fn(async () => ({ success: true, steps: [] }));
+    h.deps.compareInstalledOpenClaw = vi.fn(async () => comparison);
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, epoch: 4, assignmentMode: "assigned", gatewayClass: "shared" });
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (id, release) => {
+      const digest = `sha256:${(id === "shared-blue" ? "a" : "b").repeat(64)}`;
+      return { ...verifiedBuild(release, "c".repeat(40), digest),
+        observedSharedPod: { uid: id, name: id }, observedImageReference: `central/gateway@${digest}` };
+    });
+    const op = mkOp({ origin: "automatic", input: { uid: "uid-alice", userSlug: "alice",
+      fromGatewayId: "shared-blue", toGatewayId: "shared-green", source: "continuous-placement-policy" } });
+    await expect(createMigrateUserHandler({ ...h.deps, automaticSharedRebuild })(op, h.ctx)).resolves.toMatchObject({
+      success: false, output: { gatewayCompatibilityPending: true },
+    });
+    expect(automaticSharedRebuild).not.toHaveBeenCalled();
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+  });
+
   it("resumes an armed Shared move without looking up a new source", async () => {
     const h = mkDeps();
     const resumeAutomaticSharedRebuild = vi.fn(async () => ({ success: true, steps: [] }));
