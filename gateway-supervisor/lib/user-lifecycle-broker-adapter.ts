@@ -305,6 +305,7 @@ interface BrokerCtx {
   snapshotsBySlug: Map<string, FleetBrokerUserSnapshot>;
   projectCheckoutScope?: (slug: string) => FleetBrokerProjectCheckoutScope;
   configRemovedForEviction: Set<string>;
+  confirmedActiveRosterAgents: Set<string>;
   pendingRuntimeSecrets: Map<string, SecretMaterialLedger>;
   procRoot: string;
 }
@@ -442,6 +443,7 @@ async function releaseAgentsAndInvalidateCache(
     }
     if (failures.length) throw new AggregateError(failures, failures.map(error => error instanceof Error ? error.message : String(error)).join("; "));
   } finally {
+    for (const agentId of agentIds) ctx.confirmedActiveRosterAgents.delete(agentId);
     // Each delete rewrites the roster and prunes bindings, so any cached
     // snapshot — and its base hash — is stale the moment the first one lands.
     invalidateConfigCache(ctx);
@@ -482,6 +484,7 @@ async function detachAgentsInBatches(ctx: BrokerCtx, slug: string, agentIds: rea
       ctx.log(`[release:${slug}] agents.detachMany completed agentCount=${batch.length} elapsedMs=${Date.now() - start}`);
     }
   } finally {
+    for (const agentId of agentIds) ctx.confirmedActiveRosterAgents.delete(agentId);
     invalidateConfigCache(ctx);
   }
 }
@@ -535,7 +538,7 @@ async function deleteSupersededUserAgents(
     logPrefix: string;
     purpose: "reconcile" | "import";
   },
-): Promise<void> {
+): Promise<unknown> {
   const current = await freshRosterConfig(ctx);
   const keep = new Set(input.keepAgentIds);
   await releaseAgentsAndInvalidateCache(
@@ -549,21 +552,40 @@ async function deleteSupersededUserAgents(
     input.logPrefix,
     { purgeStore: input.purpose === "reconcile", archivedAgentIds: input.archivedAgentIds },
   );
+  return current;
+}
+
+function clearConfirmedRosterAgentsForSlug(ctx: BrokerCtx, slug: string): void {
+  for (const agentId of ctx.confirmedActiveRosterAgents) {
+    if (agentIdBelongsToSlug(agentId, slug)) ctx.confirmedActiveRosterAgents.delete(agentId);
+  }
 }
 
 async function ensureUserRosterAgents(
   ctx: BrokerCtx,
   agentEntries: readonly unknown[],
   logPrefix: string,
-  opts: { signal?: AbortSignal; waitForAppliedRevision?: boolean } = {},
+  opts: { signal?: AbortSignal; waitForAppliedRevision?: boolean; knownRosterConfig?: unknown } = {},
 ): Promise<void> {
   const specs = rosterAgentSpecsFromEntries(agentEntries);
   if (specs.length === 0) return;
   await Promise.all(specs.map((spec) => fsp.mkdir(spec.workspace, { recursive: true })));
-  try {
+  let pendingSpecs = specs;
+  if (specs.some((spec) => ctx.confirmedActiveRosterAgents.has(spec.agentId))) {
+    const configured = new Set(agentIdsFromConfig(
+      opts.knownRosterConfig !== undefined ? opts.knownRosterConfig : await freshRosterConfig(ctx),
+    ));
     for (const spec of specs) {
+      if (!configured.has(spec.agentId)) ctx.confirmedActiveRosterAgents.delete(spec.agentId);
+    }
+    pendingSpecs = specs.filter((spec) => !ctx.confirmedActiveRosterAgents.has(spec.agentId));
+    if (pendingSpecs.length === 0) return;
+  }
+  try {
+    for (const spec of pendingSpecs) {
       throwIfConfigApplicationWaitAborted(opts.signal);
       const [created] = await createRosterAgents([spec], { rpc: ctx.rpc, log: ctx.log, logPrefix });
+      ctx.confirmedActiveRosterAgents.add(spec.agentId);
       if (created.status === "created" && opts.waitForAppliedRevision !== false) {
         await waitForAppliedConfigRevision(ctx.rpc, spec.agentId, {
           timeoutMs: 60_000,
@@ -587,7 +609,7 @@ async function reconcileUserRosterAgents(
 ): Promise<void> {
   await input.assignedIdentity?.detachRetired?.();
   const logPrefix = `[add:${slug}]`;
-  await deleteSupersededUserAgents(ctx, {
+  const current = await deleteSupersededUserAgents(ctx, {
     slug,
     evictionSlugs,
     keepAgentIds,
@@ -595,7 +617,7 @@ async function reconcileUserRosterAgents(
     logPrefix,
     purpose: "reconcile",
   });
-  await ensureUserRosterAgents(ctx, input.agentEntries, logPrefix);
+  await ensureUserRosterAgents(ctx, input.agentEntries, logPrefix, { knownRosterConfig: current });
 }
 
 function cacheSnapshot(ctx: BrokerCtx, snapshot: FleetBrokerUserSnapshot): FleetBrokerUserSnapshot {
@@ -2408,6 +2430,7 @@ async function restoreRetainedUserRoster(
   try {
     const startedAt = Date.now();
     await ctx.rpc.agentsRestoreMany({ agents });
+    for (const agent of agents) ctx.confirmedActiveRosterAgents.add(agent.agentId);
     opts.signal?.throwIfAborted();
     await opts.assertSourceCurrent?.();
     if (authority && !isDeepStrictEqual(await targetMigrationIdentityCustody(ctx, opts.slug, opts.migrationId), authority)) {
@@ -2547,11 +2570,25 @@ function asRecord(value: unknown): Record<string, unknown> | undefined {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
 }
 
+function dormantChannelPatch(id: string, channel: unknown): Record<string, unknown> {
+  const entry = asRecord(channel);
+  const accounts = asRecord(entry?.accounts);
+  if (id === "mattermost" && !entry?.botToken) {
+    return {
+      enabled: true,
+      ...(accounts
+        ? { accounts: Object.fromEntries(Object.keys(accounts).map(accountId => [accountId, { enabled: false }])) }
+        : {}),
+    };
+  }
+  return { enabled: false };
+}
+
 async function keepIsolatedRuntimeDormant(ctx: BrokerCtx): Promise<void> {
   await applyConfigPatch({ buildPatch: current => ({
     cron: { enabled: false },
-    channels: Object.fromEntries(Object.keys(asRecord(asRecord(current)?.channels) ?? {})
-      .map(id => [id, { enabled: false }])),
+    channels: Object.fromEntries(Object.entries(asRecord(asRecord(current)?.channels) ?? {})
+      .map(([id, channel]) => [id, dormantChannelPatch(id, channel)])),
   }) }, { rpc: ctx.rpc, cache: ctx.configCache, log: ctx.log });
 }
 
@@ -2609,6 +2646,74 @@ function prepareImportedSharedAnchors(
   });
 }
 
+function manifestForImportActivation(
+  safeManifest: MigrationActivationManifest,
+  dormant: boolean,
+): MigrationActivationManifest {
+  if (!dormant) return safeManifest;
+  return {
+    ...safeManifest,
+    mattermostAccount: { ...safeManifest.mattermostAccount, enabled: false },
+    projectAgents: safeManifest.projectAgents.map((agent) => ({
+      ...agent,
+      mattermostAccount: { ...agent.mattermostAccount, enabled: false },
+    })),
+  };
+}
+
+function isolatedActivationPatchOptions(input: {
+  configuredBuilder: boolean;
+  slug: string;
+  ownerMmUserId: string | undefined;
+  projectSnapshot: FleetBrokerUserSnapshot | null;
+}) {
+  if (!input.configuredBuilder) return {};
+  const { slug, ownerMmUserId, projectSnapshot } = input;
+  return {
+    authInheritanceAnchor: {
+      agentId: SAFE_DEFAULT_AGENT_ID,
+      agent: buildSafeDefaultAgent(),
+    },
+    ownerCommandsPatch: (current: unknown) => userOwnerCommandsPatch(current, slug, ownerMmUserId),
+    projectCheckoutCwd: (agent: Record<string, unknown>, current: unknown) => {
+      const parsed = parseAgentId(String(agent.id));
+      if (parsed.kind !== "project" || !projectSnapshot || !githubCheckoutReady(projectSnapshot, parsed.project)) return undefined;
+      const sandbox = (agent.sandbox as ProjectRosterEntry["sandbox"])?.mode ?? projectRosterConfig(current)?.defaults?.sandbox?.mode ?? "off";
+      return sandbox === "off" ? path.join(CUSTOMERS_DIR, slug, "projects", parsed.project) : undefined;
+    },
+  };
+}
+
+async function settleDeferredImportVerification(
+  ctx: BrokerCtx,
+  input: {
+    slug: string;
+    safeManifest: MigrationActivationManifest;
+    accountIds: readonly string[];
+    patch: { configNoop?: boolean; secretContractChanged?: boolean };
+    secretMaterial: SecretMaterialLedger;
+    signal?: AbortSignal;
+  },
+): Promise<void> {
+  const { slug, safeManifest, accountIds, patch, secretMaterial, signal } = input;
+  const revisionWaitStartedAt = Date.now();
+  await waitForAppliedConfigRevision(ctx.rpc, slug, { signal });
+  ctx.log(`[import:${slug}] final config revision confirmed in ${Date.now() - revisionWaitStartedAt}ms`);
+  const hotReloadSecretCheck: HotReloadSecretCheck = {
+    slug,
+    agentIds: activationManifestAgentIds(safeManifest),
+    accountIds,
+    configReloadedSecrets: patch.configNoop !== true && patch.secretContractChanged === true,
+  };
+  const resolved = !secretMaterial.changed || (
+    !secretMaterial.authStoreChanged &&
+    await secretsResolvedByConfigHotReload(ctx, `[import:${slug}]`, hotReloadSecretCheck, signal)
+  );
+  if (resolved && ctx.pendingRuntimeSecrets.get(slug) === secretMaterial) {
+    ctx.pendingRuntimeSecrets.delete(slug);
+  }
+}
+
 async function activateImportedUser(
   ctx: BrokerCtx,
   slug: string,
@@ -2642,7 +2747,8 @@ async function activateImportedUser(
   await ensureImportedUserRoster(ctx, safeManifest, sourceIdentity, {
     ...opts, ...(sourceIdentity ? { assertSourceCurrent: () => assertSourceResumeCurrent(ctx, manifest, sourceIdentity) } : {}),
   }, sharedAnchors?.retainedSharedRoster);
-  if (configuredBuilder && opts.deferRuntimeVerification) await keepIsolatedRuntimeDormant(ctx);
+  const dormantIsolated = configuredBuilder && opts.deferRuntimeVerification === true;
+  if (dormantIsolated) await keepIsolatedRuntimeDormant(ctx);
   await restoreSourceIdentityAfterRoster(ctx, manifest, safeManifest, sourceIdentity);
   await sharedAnchors?.report();
   await materializeUserBrokerProfiles(
@@ -2668,27 +2774,13 @@ async function activateImportedUser(
   );
   if (sourceIdentity) await assertSourceResumeCurrent(ctx, manifest, sourceIdentity);
   await prepareUserRuntimePublication(opts);
-  const patch = await applyOpenClawActivationManifest(safeManifest, {
+  const patch = await applyOpenClawActivationManifest(manifestForImportActivation(safeManifest, dormantIsolated), {
     rpc: ctx.rpc,
     cache: ctx.configCache,
     signal: opts.signal,
     log: ctx.log,
     gatewayClass: ctx.isIsolatedGateway() ? "isolated" : "shared",
-    ...(configuredBuilder
-      ? {
-        authInheritanceAnchor: {
-          agentId: SAFE_DEFAULT_AGENT_ID,
-          agent: buildSafeDefaultAgent(),
-        },
-        ownerCommandsPatch: (current: unknown) => userOwnerCommandsPatch(current, slug, ownerMmUserId),
-        projectCheckoutCwd: (agent: Record<string, unknown>, current: unknown) => {
-          const parsed = parseAgentId(String(agent.id));
-          if (parsed.kind !== "project" || !projectSnapshot || !githubCheckoutReady(projectSnapshot, parsed.project)) return undefined;
-          const sandbox = (agent.sandbox as ProjectRosterEntry["sandbox"])?.mode ?? projectRosterConfig(current)?.defaults?.sandbox?.mode ?? "off";
-          return sandbox === "off" ? path.join(CUSTOMERS_DIR, slug, "projects", parsed.project) : undefined;
-        },
-      }
-      : {}),
+    ...isolatedActivationPatchOptions({ configuredBuilder, slug, ownerMmUserId, projectSnapshot }),
     onRoutingActivationRequired: (accountIds) => {
       markMattermostRoutingActivationPending(
         OPENCLAW_DIR,
@@ -2699,11 +2791,16 @@ async function activateImportedUser(
     },
   });
   ctx.log(`[import:${slug}] activation config patch in ${patch.elapsedMs}ms`);
-  secretMaterial.noteIf(patch.configNoop !== true, "activation config patch changed the config");
+  secretMaterial.noteIf(patch.configNoop !== true && patch.secretContractChanged !== false, "activation config patch changed the config");
   if (opts.deferRuntimeVerification) {
-    const revisionWaitStartedAt = Date.now();
-    await waitForAppliedConfigRevision(ctx.rpc, slug, { signal: opts.signal });
-    ctx.log(`[import:${slug}] final config revision confirmed in ${Date.now() - revisionWaitStartedAt}ms`);
+    await settleDeferredImportVerification(ctx, {
+      slug,
+      safeManifest,
+      accountIds,
+      patch,
+      secretMaterial,
+      signal: opts.signal,
+    });
     return { appliedFingerprint: manifest.appliedFingerprint };
   }
   const verificationPending = await settleActivatedImport(ctx, {
@@ -2909,7 +3006,20 @@ async function detachHeldImportedAgents(
       ctx.log(`[remove:${slug}] Native detached ${agentId} offline and confirmed preserved stores`);
     }
     await assertHeld();
-  } finally { invalidateConfigCache(ctx); }
+  } finally {
+    for (const agentId of agentIds) ctx.confirmedActiveRosterAgents.delete(agentId);
+    invalidateConfigCache(ctx);
+  }
+}
+
+async function agentIdsToReleaseForRemoval(
+  ctx: BrokerCtx,
+  candidateAgentIds: readonly string[],
+  erasureAgentIds: readonly string[] | undefined,
+): Promise<readonly string[]> {
+  if (erasureAgentIds !== undefined || candidateAgentIds.length === 0) return candidateAgentIds;
+  const rostered = new Set(agentIdsFromConfig(await freshRosterConfig(ctx)));
+  return candidateAgentIds.filter((agentId) => rostered.has(agentId));
 }
 
 async function removeImportedUserBySlug(
@@ -2956,9 +3066,14 @@ async function removeImportedUserBySlug(
     ctx.configRemovedForEviction.delete(slug);
     return { wasMounted: true, steps: ["config-patch-remove"], retained: true };
   }
+  const candidateAgentIds = [...new Set([...agentIdsForMigration(slug), ...(erasureAgentIds ?? [])])];
+  const toRelease = await agentIdsToReleaseForRemoval(ctx, candidateAgentIds, erasureAgentIds);
   const agentDirs = await releaseAgentState(
-    [...new Set([...agentIdsForMigration(slug), ...(erasureAgentIds ?? [])])],
-    agentStateRelease(ctx, `[remove:${slug}]`),
+    candidateAgentIds,
+    {
+      releaseAgents: () => releaseAgentsAndInvalidateCache(ctx, toRelease, `[remove:${slug}]`),
+      procRoot: ctx.procRoot,
+    },
     { ignoreReadOnlyConnections: true },
   );
   await removeDepartedUserFileState(slug, { log: ctx.log });
@@ -2982,6 +3097,58 @@ async function assertSharedErasureRosterRemoved(ctx: BrokerCtx, slug: string, ag
   }
 }
 
+function buildResumedIsolatedChannelsPatch(
+  slug: string,
+  desired: Record<string, unknown>,
+  currentChannels: Record<string, unknown> | undefined,
+  rebuild: boolean,
+): Record<string, unknown> {
+  const currentMattermostAccounts = Object.keys(asRecord(asRecord(currentChannels?.mattermost)?.accounts) ?? {})
+    .filter(id => id === `${slug}-coach` || id.startsWith(`${slug}-proj-`));
+  if (rebuild) {
+    return {
+      mattermost: {
+        enabled: true,
+        accounts: Object.fromEntries(currentMattermostAccounts.map(id => [id, { enabled: true }])),
+      },
+    };
+  }
+  const desiredChannels = asRecord(desired.channels) ?? {};
+  const desiredMattermost = asRecord(desiredChannels.mattermost);
+  const desiredMattermostAccounts = asRecord(desiredMattermost?.accounts) ?? {};
+  const resumedMattermostAccounts = Object.fromEntries([
+    ...currentMattermostAccounts.map(accountId => [
+      accountId,
+      { enabled: asRecord(desiredMattermostAccounts[accountId])?.enabled ?? true },
+    ]),
+    ...Object.entries(desiredMattermostAccounts).map(([accountId, account]) => [
+      accountId,
+      { enabled: asRecord(account)?.enabled ?? true },
+    ]),
+  ]);
+  const channels = Object.fromEntries(Object.entries(desiredChannels).map(([id, channel]) => {
+    const entry = asRecord(channel);
+    if (id === "mattermost") {
+      return [id, {
+        enabled: entry?.enabled ?? true,
+        ...(Object.keys(resumedMattermostAccounts).length > 0 ? { accounts: resumedMattermostAccounts } : {}),
+      }];
+    }
+    const accounts = asRecord(entry?.accounts);
+    return [id, {
+      enabled: entry?.enabled ?? true,
+      ...(accounts ? {
+        accounts: Object.fromEntries(Object.entries(accounts).map(([accountId, account]) =>
+          [accountId, { enabled: asRecord(account)?.enabled ?? true }])),
+      } : {}),
+    }];
+  }));
+  if (!desiredMattermost && currentMattermostAccounts.length > 0) {
+    channels.mattermost = { enabled: true, accounts: resumedMattermostAccounts };
+  }
+  return channels;
+}
+
 async function resumeAssignedIsolatedRuntime(ctx: BrokerCtx, slug: string): Promise<void> {
   if (!ctx.isIsolatedGateway() || !isConfiguredGatewayUser(slug)) throw new Error("Target runtime activation requires its configured user");
   const uid = await ctx.client.uidForSlug(slug);
@@ -3001,24 +3168,11 @@ async function resumeAssignedIsolatedRuntime(ctx: BrokerCtx, slug: string): Prom
     ctx.pendingRuntimeSecrets.delete(slug);
   }
   const talk = rebuild ? undefined : asRecord(desired.talk);
+  const channels = buildResumedIsolatedChannelsPatch(slug, desired, currentChannels, rebuild);
   await applyConfigPatch({ buildPatch: () => ({
     cron: { enabled: asRecord(desired.cron)?.enabled ?? true },
     ...(talk ? { talk: { agentId: talk.agentId ?? null } } : {}),
-    channels: rebuild ? {
-      mattermost: {
-        enabled: true,
-        accounts: Object.fromEntries(Object.keys(asRecord(asRecord(currentChannels?.mattermost)?.accounts) ?? {})
-          .filter(id => id === `${slug}-coach` || id.startsWith(`${slug}-proj-`))
-          .map(id => [id, { enabled: true }])),
-      },
-    } : Object.fromEntries(Object.entries(asRecord(desired.channels) ?? {}).map(([id, channel]) => {
-      const entry = asRecord(channel);
-      const accounts = asRecord(entry?.accounts);
-      return [id, { enabled: entry?.enabled ?? true, ...(accounts ? {
-        accounts: Object.fromEntries(Object.entries(accounts).map(([accountId, account]) =>
-          [accountId, { enabled: asRecord(account)?.enabled ?? true }])),
-      } : {}) }];
-    })),
+    channels,
   }) }, { rpc: ctx.rpc, cache: ctx.configCache, log: ctx.log });
   await setUserChannelsRunning(ctx.rpc, slug, true);
   await enableSystemConfigWatch(OPENCLAW_DIR, slug);
@@ -3050,7 +3204,12 @@ function runtimeUpdateOperations(ctx: BrokerCtx): Pick<UserLifecycleAdapter,
     applyAddUserConfigPatch: (snapshot, mmUpdate, callOpts) =>
       openClawRuntimeUpdateGuard.run(async () => {
         callOpts?.runtimePublication?.invalidateFingerprint();
-        return applyAddUserConfigPatch(ctx, snapshot, mmUpdate, callOpts);
+        try {
+          return await applyAddUserConfigPatch(ctx, snapshot, mmUpdate, callOpts);
+        } catch (error) {
+          clearConfirmedRosterAgentsForSlug(ctx, snapshot.slug);
+          throw error;
+        }
       }, {
         signal: callOpts?.signal,
         slug: snapshot.slug,
@@ -3075,6 +3234,7 @@ function runtimeUpdateOperations(ctx: BrokerCtx): Pick<UserLifecycleAdapter,
       if (resumeOptions?.role === "target") {
         return ctx.isIsolatedGateway() ? resumeAssignedIsolatedRuntime(ctx, slug) : resumeAssignedSharedRuntime(ctx, slug, resumeOptions.migrationId);
       }
+      clearConfirmedRosterAgentsForSlug(ctx, slug);
       const manifest = await readActivationManifest(OPENCLAW_DIR, slug).catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
         throw error;
@@ -3121,6 +3281,7 @@ export function buildBrokeredLifecycleAdapter(
     snapshotsBySlug: new Map(),
     projectCheckoutScope: opts.projectCheckoutScope,
     configRemovedForEviction: new Set(),
+    confirmedActiveRosterAgents: new Set(),
     pendingRuntimeSecrets: new Map(),
     procRoot: opts.procRoot ?? PROC_ROOT,
   };

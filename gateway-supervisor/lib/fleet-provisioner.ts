@@ -12,10 +12,11 @@ import express from "express";
 import { rateLimit } from "express-rate-limit";
 import { workspaceIdentityReady } from "@octogee/core/openclaw-workspace-bootstrap";
 import { OpenclawWireError } from "@octogee/shared/types/openclaw-wire-core";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { agentIdsFromConfig } from "./byosub-restore.js";
 import { OPENCLAW_DIR, readOpenClawConfig } from "./config.js";
-import { readActivationManifest } from "./migration-activation-manifest.js";
+import { activationManifestTarPath, readActivationManifest } from "./migration-activation-manifest.js";
 import { withUserRemoval } from "./user-removal-exclusion.js";
 import { startGitKeyResyncForPod, type GitKeyResyncRoster } from "./git-key-resync.js";
 import { clearLeftoverPreStopMarker, podPreStopMarker, type PreStopMarker } from "./prestop-marker.js";
@@ -208,8 +209,8 @@ export interface ConvergenceHooks {
 // level-triggered loop keeps selecting the slug — and ensureSlug recognizes it and retries
 // ONLY the checkout. Restart-safe on durable disks because the marker persists with the
 // applied-fingerprint store.
-export { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale } from "./pending-clone-fingerprint.js";
-import { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale } from "./pending-clone-fingerprint.js";
+export { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale, pendingImportOnlyStale } from "./pending-clone-fingerprint.js";
+import { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale, pendingImportOnlyStale } from "./pending-clone-fingerprint.js";
 import { userClaimSlug } from "@octogee/shared/server/user-claim";
 import { configuredUserReport } from "./user-claim.js";
 
@@ -308,6 +309,58 @@ export async function ensureUserCheckoutsOnly(
     { ...input, result: { pendingProjectClones: pending } },
     hooks,
   );
+  return "noop";
+}
+
+export function importedRuntimeAccountsEnabled(config: unknown, slug: string): boolean {
+  const channels = (config as {
+    channels?: { mattermost?: { enabled?: unknown; accounts?: Record<string, { enabled?: unknown }> } };
+  } | undefined)?.channels;
+  const mattermost = channels?.mattermost;
+  if (!mattermost || mattermost.enabled === false) return false;
+  const accounts = mattermost.accounts;
+  if (!accounts || typeof accounts !== "object") return false;
+  const userAccountIds = Object.keys(accounts).filter(
+    (id) => id === `${slug}-coach` || id.startsWith(`${slug}-proj-`),
+  );
+  if (!userAccountIds.includes(`${slug}-coach`)) return false;
+  return userAccountIds.every((id) => accounts[id]?.enabled !== false);
+}
+
+export async function ensureImportedCheckoutsOnly(
+  adapter: UserLifecycleAdapter,
+  input: Omit<SettleConvergenceInput, "result"> & {
+    uid: string;
+    stampMounted: (uid: string, mounted: boolean) => Promise<void>;
+    importedRuntimeReady: () => Promise<boolean>;
+  },
+  hooks: ConvergenceHooks,
+): Promise<EnsureOutcome | null> {
+  if (!(await input.importedRuntimeReady())) return null;
+  const { steps, pending } = adapter.projectCheckoutScope?.(input.slug) === "workspace-only"
+    ? { steps: [], pending: [] }
+    : await cloneMissingProjects(adapter, input.slug);
+  if (pending.length > 0) {
+    await finalizeConvergedMount({
+      ...input,
+      result: { pendingProjectClones: pending },
+      hooks,
+      writeMountMarker: adapter.writeMountMarker,
+    });
+    return "noop";
+  }
+  if (steps.length > 0) {
+    await input.stampMounted(input.uid, true);
+    adapter.writeMountMarker?.(input.slug);
+    requireFullAttachNextConverge(input.slug, hooks);
+    return "noop";
+  }
+  await finalizeConvergedMount({
+    ...input,
+    result: { pendingProjectClones: [] },
+    hooks,
+    writeMountMarker: adapter.writeMountMarker,
+  });
   return "noop";
 }
 
@@ -1610,6 +1663,115 @@ export function withGitKeyResync(
   };
 }
 
+function createReconcileEnsureSlug(params: {
+  opts: StartFleetOptions;
+  runtime: FleetRuntime;
+  canReconcile?: () => Promise<boolean>;
+  wrappedAdapter: UserLifecycleAdapter;
+  appliedFp: Map<string, string>;
+  desiredFp: Map<string, string>;
+  cloneRetry: Map<string, CloneRetryState>;
+  convergenceHooks: ConvergenceHooks;
+  readDesired: () => Promise<string[]>;
+  cancelPendingEviction: (slug: string) => void;
+  userSource: StartFleetOptions["readDesiredUsers"];
+  stampMounted: (uid: string, mounted: boolean) => Promise<void>;
+}) {
+  const {
+    opts,
+    runtime,
+    canReconcile,
+    wrappedAdapter,
+    appliedFp,
+    desiredFp,
+    cloneRetry,
+    convergenceHooks,
+    readDesired,
+    cancelPendingEviction,
+    userSource,
+    stampMounted,
+  } = params;
+  const openclawDir = opts.openclawDir ?? path.join(process.env.HOME ?? "/home/node", ".openclaw");
+  const importedRuntimeReady = async (slug: string): Promise<boolean> => {
+    if (fs.existsSync(path.join(openclawDir, activationManifestTarPath(slug)))) return false;
+    return importedRuntimeAccountsEnabled((await opts.rpc.configGet()).config, slug);
+  };
+  return (
+    slug: string,
+    evictionBatch: readonly string[],
+    pendingEvictions: () => readonly string[],
+  ) => runProvisioningWork({
+    provisioning: runtime,
+    onDeferredReleaseError: (error) => {
+      opts.log(
+        `[reconcile] provisioning lease release failed for ${slug}: ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+      );
+    },
+    work: async (onWorkSettled) => {
+      if (canReconcile && !(await canReconcile())) return "noop";
+      wrappedAdapter.cancelPendingEviction?.(slug);
+      const uid = await wrappedAdapter.uidForSlug(slug);
+      if (!uid) throw new Error(`no user doc for assigned slug ${slug}`);
+      if (opts.readUserSnapshotForRuntimeReset || opts.acknowledgeRuntimeReset) {
+        if (!opts.readUserSnapshotForRuntimeReset || !opts.acknowledgeRuntimeReset) {
+          throw new Error("recovered runtime reset requires both snapshot read and acknowledgement");
+        }
+        await consumeRecoveredUserRuntimeReset({
+          gatewayId: opts.gatewayId,
+          uid,
+          slug,
+          openclawDir,
+          readSnapshot: opts.readUserSnapshotForRuntimeReset,
+          acknowledge: opts.acknowledgeRuntimeReset,
+          log: opts.log,
+        });
+      }
+      if (pendingCloneOnlyStale(appliedFp.get(slug), desiredFp.get(slug))) {
+        return ensureUserCheckoutsOnly(
+          wrappedAdapter,
+          { now: Date.now(), slug, desiredFingerprint: desiredFp.get(slug), prior: cloneRetry.get(slug) },
+          convergenceHooks,
+        );
+      }
+      if (pendingImportOnlyStale(appliedFp.get(slug), desiredFp.get(slug))) {
+        const outcome = await ensureImportedCheckoutsOnly(
+          wrappedAdapter,
+          {
+            now: Date.now(),
+            slug,
+            uid,
+            desiredFingerprint: desiredFp.get(slug),
+            prior: cloneRetry.get(slug),
+            stampMounted,
+            importedRuntimeReady: () => importedRuntimeReady(slug),
+          },
+          convergenceHooks,
+        );
+        if (outcome !== null) return outcome;
+      }
+      const readCurrentEvictionBatch = createCurrentEvictionBatchReader({
+        readDesired,
+        pendingEvictions,
+        cancelPendingEviction,
+      });
+      return mountUserWithPublication({
+        adapter: wrappedAdapter,
+        uid,
+        slug,
+        desiredFingerprint: desiredFp.get(slug),
+        prior: cloneRetry.get(slug),
+        options: reconcileAddUserOptions(
+          userSource !== undefined, evictionBatch, readCurrentEvictionBatch,
+        ),
+        hooks: convergenceHooks,
+        stampMounted,
+        onWorkSettled,
+      });
+    },
+  });
+}
+
 function startMaybeReconcileLoop(params: {
   provision: boolean;
   opts: StartFleetOptions;
@@ -1731,68 +1893,19 @@ function startMaybeReconcileLoop(params: {
       },
     } : {}),
     onPendingEvictionCancelled: cancelPendingEviction,
-    ensureSlug: async (
-      slug: string,
-      evictionBatch: readonly string[],
-      pendingEvictions: () => readonly string[],
-    ) => runProvisioningWork({
-      provisioning: runtime,
-      onDeferredReleaseError: (error) => {
-        opts.log(
-          `[reconcile] provisioning lease release failed for ${slug}: ` +
-          `${error instanceof Error ? error.message : String(error)}`,
-        );
-      },
-      work: async (onWorkSettled) => {
-        if (canReconcile && !(await canReconcile())) return "noop";
-        wrappedAdapter.cancelPendingEviction?.(slug);
-        const uid = await wrappedAdapter.uidForSlug(slug);
-        if (!uid) throw new Error(`no user doc for assigned slug ${slug}`);
-        if (opts.readUserSnapshotForRuntimeReset || opts.acknowledgeRuntimeReset) {
-          if (!opts.readUserSnapshotForRuntimeReset || !opts.acknowledgeRuntimeReset) {
-            throw new Error("recovered runtime reset requires both snapshot read and acknowledgement");
-          }
-          await consumeRecoveredUserRuntimeReset({
-            gatewayId: opts.gatewayId,
-            uid,
-            slug,
-            openclawDir: opts.openclawDir ?? path.join(process.env.HOME ?? "/home/node", ".openclaw"),
-            readSnapshot: opts.readUserSnapshotForRuntimeReset,
-            acknowledge: opts.acknowledgeRuntimeReset,
-            log: opts.log,
-          });
-        }
-        if (pendingCloneOnlyStale(appliedFp.get(slug), desiredFp.get(slug))) {
-          return ensureUserCheckoutsOnly(
-            wrappedAdapter,
-            {
-              now: Date.now(),
-              slug,
-              desiredFingerprint: desiredFp.get(slug),
-              prior: cloneRetry.get(slug),
-            },
-            convergenceHooks,
-          );
-        }
-        const readCurrentEvictionBatch = createCurrentEvictionBatchReader({
-          readDesired,
-          pendingEvictions,
-          cancelPendingEviction,
-        });
-        return mountUserWithPublication({
-          adapter: wrappedAdapter,
-          uid,
-          slug,
-          desiredFingerprint: desiredFp.get(slug),
-          prior: cloneRetry.get(slug),
-          options: reconcileAddUserOptions(
-            userSource !== undefined, evictionBatch, readCurrentEvictionBatch,
-          ),
-          hooks: convergenceHooks,
-          stampMounted,
-          onWorkSettled,
-        });
-      },
+    ensureSlug: createReconcileEnsureSlug({
+      opts,
+      runtime,
+      canReconcile,
+      wrappedAdapter,
+      appliedFp,
+      desiredFp,
+      cloneRetry,
+      convergenceHooks,
+      readDesired,
+      cancelPendingEviction,
+      userSource,
+      stampMounted,
     }),
     onEnsureError: (slug, message, error) => {
       if (isPermanentConfigPatchFailure(error)) {
@@ -2786,6 +2899,7 @@ export async function startFleetController(
     gatewayId: opts.gatewayId,
     adapter: wrappedAdapter,
     log: opts.log,
+    liveRosterAgentIds: async () => new Set(agentIdsFromConfig((await opts.rpc.configGet()).config)),
     readTargetImportPermit: bindSharedTargetImportPermit(wrappedAdapter, opts.gatewayId),
     getMountedUsers: () => runtime.mountedCustomers,
     sourceMountRefusal: (slug: string) => runtime.mountRefusal(slug),
