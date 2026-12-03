@@ -112,12 +112,13 @@ function happyClient(): MigrationClient & { calls: string[] } {
       calls.push(`quiesce:${gatewayId}`);
       return { migrationId: "mig-op-1", slug, drained: true, runningCount: 0 };
     }) as MigrationClient["quiesce"],
-    flushGateway: vi.fn(async ({ migrationId, slug }) => ({
+    flushGateway: vi.fn(async ({ migrationId, slug, reason }) => ({
       migrationId,
       slug,
       ok: true,
       durationMs: 1,
       systemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT,
+      ...(reason === "builder-durable-rebuild" ? { workspaceCheckpoint: true as const } : {}),
       steps: [],
     })) as MigrationClient["flushGateway"],
     transferState: vi.fn(async ({ fromGatewayId, toGatewayId, slug, mode }) => {
@@ -3356,6 +3357,19 @@ describe("planned durable rebuild", () => {
     expect(h.client.transferState).not.toHaveBeenCalled();
     expect(h.deps.resolveGatewayUrl).toHaveBeenCalledWith("gw-green", { allowUnready: true });
     expect(h.deps.readOpenClawBuild).toHaveBeenCalledWith("gw-green", 2, false, { phase: "restoring", migrationId: "mig-op-1" });
+  });
+
+  it("reopens the source and refuses custody without a verified Builder workspace receipt", async () => {
+    const h = fixture();
+    vi.mocked(h.client.flushGateway).mockResolvedValueOnce({
+      migrationId: "mig-op-1", slug: "alice", ok: true, durationMs: 1, systemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT, steps: [],
+    });
+    await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({
+      success: false, error: expect.stringMatching(/verified workspace checkpoint/),
+    });
+    expect(h.rebuild.save).not.toHaveBeenCalled();
+    expect(h.rebuild.excludeAndReserve).not.toHaveBeenCalled();
+    expect(h.rebuild.setSourceAdmission).toHaveBeenLastCalledWith(expect.anything(), h.writers.source, "serving");
   });
 
   it("leaves the source serving when the older target lacks signed activation support", async () => {

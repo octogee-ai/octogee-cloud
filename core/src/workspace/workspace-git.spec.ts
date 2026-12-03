@@ -5,6 +5,8 @@ import * as path from "node:path";
 import * as os from "node:os";
 
 import {
+  checkCleanAndSyncedWithOrigin,
+  readWorkspaceManifestAtCommit,
   gitBranches,
   gitCheckout,
   gitCommit,
@@ -1064,6 +1066,13 @@ describe("commitAndPushWorkspace remote convergence", () => {
 
     try {
       const seedHead = gitOutput(agent, ["rev-parse", "HEAD"]);
+      const check = () => checkCleanAndSyncedWithOrigin(agent, { repository: { kind: "workspace" } });
+      expect(await check()).toEqual({ ok: true, synced: true, commit: seedHead });
+      await fs.writeFile(path.join(agent, "unpushed-note.md"), "retain local note");
+      expect(await check()).toEqual({ ok: true, synced: false });
+      await fs.unlink(path.join(agent, "unpushed-note.md"));
+      await fs.truncate(sshLog);
+      expect(await readWorkspaceManifestAtCommit(agent, seedHead)).toBeNull();
       const beforeCommit = vi.fn(async () => ({ ok: true as const }));
 
       const cleanResult = await commitAndPushWorkspace(agent, {
@@ -1088,6 +1097,8 @@ describe("commitAndPushWorkspace remote convergence", () => {
       git(canvas, ["commit", "-m", "remote advance"]);
       git(canvas, ["push", "origin", "main"]);
       const advancedHead = gitOutput(remote, ["rev-parse", "refs/heads/main"]);
+      expect(await check()).toEqual({ ok: true, synced: false });
+      expect(gitOutput(agent, ["rev-parse", "HEAD"])).toBe(seedHead);
 
       const staleTrackingResult = await commitAndPushWorkspace(agent, {
         repository: { kind: "workspace" },
@@ -1105,6 +1116,8 @@ describe("commitAndPushWorkspace remote convergence", () => {
 
       git(agent, ["commit", "--allow-empty", "-m", "unpushed local commit"]);
       const unpushedHead = gitOutput(agent, ["rev-parse", "HEAD"]);
+      expect(await check()).toEqual({ ok: true, synced: false });
+      expect(gitOutput(remote, ["rev-parse", "refs/heads/main"])).toBe(advancedHead);
 
       const unpushedResult = await commitAndPushWorkspace(agent, {
         repository: { kind: "workspace" },

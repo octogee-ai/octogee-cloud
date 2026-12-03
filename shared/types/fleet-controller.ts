@@ -345,6 +345,7 @@ export interface FlushGatewayResponse {
   ok: boolean;
   durationMs: number;
   systemConfigCommit?: string;
+  workspaceCheckpoint?: true;
   steps: Array<{
     name: string;
     status: "done" | "failed" | "skipped";

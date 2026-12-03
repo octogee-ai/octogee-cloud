@@ -180,9 +180,11 @@ export declare function commitAndPushWorkspace(customerDir: string, options: Com
     ok: false;
     error: WorkspaceGitError;
 }>;
-declare function checkCleanAndSyncedWithOrigin(customerDir: string, options: {
+export declare function checkCleanAndSyncedWithOrigin(customerDir: string, options: {
     repository: CheckoutRepository;
 }): Promise<CleanSyncedCheckResult>;
+export declare function workspaceCommitIsRemoteHead(customerDir: string, repository: string, commit: string): Promise<boolean>;
+export declare function readWorkspaceManifestAtCommit(customerDir: string, commit: string): Promise<string | null>;
 export interface WorkspaceGitBranchEntry {
     name: string;
     current: boolean;
