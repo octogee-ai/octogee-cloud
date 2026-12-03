@@ -7,7 +7,7 @@ import { createCentralOpenClawRuntimeComparison } from "./central-openclaw-runti
 const repository = "example-docker.pkg.dev/project/central";
 const imagePath = "/v2/project/central/octogee-gateway";
 const plugin = "usr/local/lib/node_modules/openclaw/dist/extensions/mattermost/index.js";
-type Entry = { path: string; contents?: string; type?: Header["type"]; linkname?: string };
+type Entry = { path: string; contents?: string; type?: Header["type"]; linkname?: string; mode?: number };
 
 function sha(value: Buffer): string {
   return `sha256:${createHash("sha256").update(value).digest("hex")}`;
@@ -15,8 +15,8 @@ function sha(value: Buffer): string {
 
 async function layer(entries: Entry[]) {
   const archive = pack();
-  for (const { path, contents, type, linkname } of entries) {
-    archive.entry({ name: path, type, linkname }, contents ?? "");
+  for (const { path, contents, type, linkname, mode } of entries) {
+    archive.entry({ name: path, type, linkname, mode }, contents ?? "");
   }
   archive.finalize();
   const chunks = [];
@@ -28,13 +28,14 @@ async function layer(entries: Entry[]) {
   return { tar, gzip: gzipSync(tar) };
 }
 
-async function registryFixture(options?: { changed?: Entry[]; environment?: string[]; tamper?: boolean }) {
+async function registryFixture(options?: { changed?: Entry[]; environment?: string[]; tamper?: boolean; ancestorMode?: number }) {
   const base = await layer([{ path: plugin, contents: "bundled plugin" }]);
   const fetchable = new Map<string, Buffer>();
   const references: string[] = [];
   for (const side of ["source", "target"] as const) {
     const suffix = await layer([
       { path: "octogee/scripts/worker.js", contents: side },
+      { path: "usr/local/lib", type: "directory", mode: side === "target" ? (options?.ancestorMode ?? 0o755) : 0o755 },
       ...(side === "target" && options?.changed ? options.changed : [{ path: plugin, contents: "installed plugin" }]),
     ]);
     const config = Buffer.from(JSON.stringify({
@@ -92,6 +93,11 @@ describe("CENTRAL OpenClaw runtime comparison", () => {
     const { compare, log, references } = await registryFixture({ changed: [entry] });
     expect(await compare(...references)).toBe("unknown");
     expect(log).toHaveBeenCalledOnce();
+  });
+
+  it("does not accept a changed traversal policy on a protected ancestor directory", async () => {
+    const { compare, references } = await registryFixture({ ancestorMode: 0o700 });
+    expect(await compare(...references)).toBe("different");
   });
 
   it("rejects runtime search path changes and registry content mismatches", async () => {

@@ -12,6 +12,7 @@ import {
   deleteCancelledSurgePod,
   parseSurgePodSnapshot,
   readPodSystemConfigCommit,
+  readSharedOpenClawLaunch,
   type SurgeControlClientRequest,
   type SurgeControlRequest,
 } from "../surge-user-handoff-runtime.js";
@@ -96,6 +97,19 @@ describe("surge handoff Kubernetes projection", () => {
     }] }));
     expect(snapshot.pods).toHaveLength(1);
     expect(snapshot.pods[0]).toMatchObject({ observedGatewayImage: imageID, image, gatewayContainerRunning: true });
+  });
+
+  it("binds the read-only launch probe to the exact pod and accepts only a SHA-256 result", async () => {
+    const launch = "a".repeat(64);
+    const run = vi.fn(async () => ({ code: 0, stdout: launch, stderr: "" }));
+    const pod = { name: "shared-serving", uid: "running-pod-id" };
+    await expect(readSharedOpenClawLaunch(run, "test", pod)).resolves.toBe(launch);
+    expect(run).toHaveBeenCalledWith([
+      "-n", "test", "exec", "pod/shared-serving", "-c", "gateway", "--", "/usr/local/bin/node",
+      "-e", expect.stringContaining("process.env.POD_UID"), pod.uid,
+    ], { timeoutMs: 5_000 });
+    run.mockResolvedValue({ code: 0, stdout: "arbitrary pod output", stderr: "" });
+    await expect(readSharedOpenClawLaunch(run, "test", pod)).resolves.toBeNull();
   });
 
   it.each(["2", "02", "2.5", "0"])("projects only a canonical checkpoint release label %s", value => {

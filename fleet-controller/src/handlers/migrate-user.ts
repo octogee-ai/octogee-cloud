@@ -148,6 +148,7 @@ export interface MigrateUserDeps {
 
   readGatewaySystemConfigCommit: (gatewayId: string) => Promise<string | null>;
   compareInstalledOpenClaw?: CompareInstalledOpenClaw;
+  readSharedOpenClawLaunch?: (pod: NonNullable<VerifiedOpenClawBuild["observedSharedPod"]>) => Promise<string | null>;
   readOpenClawBuild: (gatewayId: string, release: number, allowHeldTarget?: boolean, rebuildTarget?: { phase: "held" | "restoring"; migrationId?: string }) => Promise<VerifiedOpenClawBuild | null>;
 
   commitCutover: (commit: CutoverCommit & { automatic?: boolean }) => Promise<void>;
@@ -2141,13 +2142,21 @@ async function confirmMeasuredOpenClawPair(
   readPair: () => Promise<[VerifiedOpenClawBuild | null, VerifiedOpenClawBuild | null]>,
   source: VerifiedOpenClawBuild | null,
   target: VerifiedOpenClawBuild | null,
-  compareInstalled: CompareInstalledOpenClaw | undefined,
+  { compareInstalledOpenClaw, readSharedOpenClawLaunch }: MigrateUserDeps,
 ): Promise<"same" | "changed" | "unproven"> {
-  if (!source?.observedImageReference || !target?.observedImageReference || !compareInstalled) return "unproven";
-  if (await compareVerifiedOpenClawBuilds(source, target, compareInstalled) !== "same") return "unproven";
+  if (!source?.observedSharedPod || !target?.observedSharedPod || !compareInstalledOpenClaw || !readSharedOpenClawLaunch) return "unproven";
+  if (await compareVerifiedOpenClawBuilds(source, target, compareInstalledOpenClaw) !== "same") return "unproven";
+  const [sourceLaunch, targetLaunch] = await Promise.all([
+    readSharedOpenClawLaunch(source.observedSharedPod), readSharedOpenClawLaunch(target.observedSharedPod),
+  ]);
+  if (!sourceLaunch || sourceLaunch !== targetLaunch) return "unproven";
   const [currentSource, currentTarget] = await readPair();
-  return currentSource?.observedImageReference === source.observedImageReference &&
-      currentTarget?.observedImageReference === target.observedImageReference ? "same" : "changed";
+  return measuredPeerMatches(source, currentSource) && measuredPeerMatches(target, currentTarget) ? "same" : "changed";
+}
+
+function measuredPeerMatches(before: VerifiedOpenClawBuild, after: VerifiedOpenClawBuild | null): boolean {
+  return after !== null && before.observedSharedPod?.uid === after.observedSharedPod?.uid &&
+    before.observedImageReference === after.observedImageReference;
 }
 
 async function assertLiveHandoffOpenClawBuild(
@@ -2165,7 +2174,7 @@ async function assertLiveHandoffOpenClawBuild(
     );
   }
   if (await compareVerifiedOpenClawBuilds(source, target) === "same") return;
-  const comparison = await confirmMeasuredOpenClawPair(readPair, source, target, deps.compareInstalledOpenClaw);
+  const comparison = await confirmMeasuredOpenClawPair(readPair, source, target, deps);
   if (comparison === "same") return;
   if (comparison === "changed" && unproven === "wait") {
     throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: observed OpenClaw runtime changed during verification");

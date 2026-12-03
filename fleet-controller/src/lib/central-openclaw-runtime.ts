@@ -130,7 +130,7 @@ function runtimeEntry(header: Header): string | null {
     return null;
   }
   if (isRuntimeAncestor(path) && header.type !== "directory") throw new Error("OCI layer replaces a runtime ancestor");
-  if (!withinRuntime(path)) return null;
+  if (!withinRuntime(path) && !isRuntimeAncestor(path)) return null;
   if (header.type !== "directory" && header.type !== "file") throw new Error("OCI layer uses a link or special file in the runtime");
   if (Object.keys(header.pax ?? {}).some(key => !["path", "size", "mtime", "atime", "ctime"].includes(key))) {
     throw new Error("OCI layer uses unsupported runtime metadata");

@@ -139,6 +139,7 @@ import {
   deleteCancelledSurgePod,
   listSurgePods,
   readPodSystemConfigCommit,
+  readSharedOpenClawLaunch,
 } from "./surge-user-handoff-runtime.js";
 import {
   createGatewayModelKeySecretEnsurer,
@@ -3458,7 +3459,10 @@ async function buildHandlers(
     saveScheduleTransfer: (uid, doc) => store.users.scheduleTransfers.put(uid, doc),
     recordScheduleRestore: (uid, migrationId, restore) => store.users.scheduleTransfers.patch(uid, migrationId, restore),
     readGatewaySystemConfigCommit: (gatewayId) => readGatewaySystemConfigCommit(store, gatewayId),
-    ...(centralOpenClawRuntimeComparison ? { compareInstalledOpenClaw: centralOpenClawRuntimeComparison } : {}),
+    ...(centralOpenClawRuntimeComparison ? {
+      compareInstalledOpenClaw: centralOpenClawRuntimeComparison,
+      readSharedOpenClawLaunch: (pod: { name: string; uid: string }) => readSharedOpenClawLaunch(spawnKubectl, NAMESPACE, pod),
+    } : {}),
     readOpenClawBuild: (gatewayId, release, allowHeldTarget, rebuildTarget) => readVerifiedGatewayOpenClawBuild(store, gatewayId, release, {
       listClusterPods: id => listSurgePods(spawnKubectl, NAMESPACE, id),
       ...(allowHeldTarget ? { allowHeldTarget: true } : {}),

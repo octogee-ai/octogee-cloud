@@ -17,6 +17,7 @@ export interface VerifiedOpenClawBuild {
   imageDigest: string;
   isolatedImageDigest: string | null;
   observedImageReference?: string;
+  observedSharedPod?: { name: string; uid: string };
 }
 
 export type OpenClawBuildComparison = "same" | "different" | "unknown";
@@ -153,7 +154,10 @@ function verifyClusterBuild(
   const reported = pod.observedGatewayImage?.replace(/^docker-pullable:\/\//, "");
   const measured = reported ? immutableGuestImageRef(reported) : null;
   if (!measured) return build;
-  return measured === immutableGuestImageRef(pod.image) ? { ...build, observedImageReference: measured } : null;
+  if (measured !== immutableGuestImageRef(pod.image)) return null;
+  return root.gatewayClass === "shared"
+    ? { ...build, observedImageReference: measured, observedSharedPod: { name: pod.name, uid: pod.uid } }
+    : build;
 }
 
 function servingHeartbeatMatches(runtime: FleetRegistryRecord, build: string, held: boolean, now: number): boolean {
