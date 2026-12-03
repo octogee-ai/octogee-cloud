@@ -8,7 +8,7 @@ import type { SurgeOpenClawProcessSupervisorClient } from "@octogee/shared/serve
 import { withLogContext } from "@octogee/shared/server/service-logger";
 import { gatewayVmPodName } from "@octogee/shared/types/glm";
 import type { IsolatedConfigPreflightScope } from "@octogee/shared/types/fleet-broker";
-import { assertHeldFreshConfig, assertNoLocalAgentStores, assertSharedFreshRuntimeEligibility, SharedRuntimeAlreadyReleasedError } from "../fresh-runtime-stores.js";
+import { assertHeldFreshConfig, assertNoLocalAgentStores, assertSharedDurableUnmountReceiptAvailable, assertSharedFreshRuntimeEligibility, SharedRuntimeAlreadyReleasedError } from "../fresh-runtime-stores.js";
 import { runOpenClaw } from "../openclaw-cli.js";
 import { readInstalledOpenClawBuild, PLATFORM_OPENCLAW_BINARY } from "../openclaw-installed-build.js";
 import { buildMattermostAccounts } from "../openclaw-config-users.js";
@@ -26,6 +26,7 @@ interface DurableConfigPreflightRequest extends MigrationRequestBody {
   isolatedCandidate?: IsolatedConfigPreflightScope;
   plannedShared?: NonNullable<DurableConfigPreflightRequest["disklessShared"]> & { targetPodUid: string };
   sharedEligibility?: { targetPodUid: string };
+  sharedSource?: { sourcePodUid: string; sourceOpenClawSourceSha: string };
   disklessShared?: { fromGatewayId: string; claimStartedAt: number; targetRelease: {
     release: number; openclawSourceSha: string; payloadHash: string;
   } };
@@ -62,6 +63,17 @@ function addHeldMattermostBaseline(baseline: Record<string, unknown>, slug: stri
     accounts[accountId] = { ...account, baseUrl: "http://127.0.0.1:1", enabled: false, botToken: "octogee-private-native-validation-placeholder" };
   }
   baseline.channels = { ...channels, mattermost: { ...mattermost, enabled: false, accounts } };
+}
+
+async function attestSharedDurableSource(deps: MigrationHandlerDeps, slug: string,
+  { sourcePodUid, sourceOpenClawSourceSha }: NonNullable<DurableConfigPreflightRequest["sharedSource"]>) {
+  if (!sourcePodUid || process.env.POD_UID !== sourcePodUid || deps.adapter.isIsolatedGateway?.() !== false ||
+      !deps.adapter.removeImportedUserBySlug || deps.getMountedUsers?.().includes(slug) !== true ||
+      await readInstalledOpenClawBuild(PLATFORM_OPENCLAW_BINARY) !== sourceOpenClawSourceSha) {
+    throw new Error("Shared durable exclusion receipt preflight lost its exact mounted source");
+  }
+  await assertSharedDurableUnmountReceiptAvailable(resolveOpenClawStateDir());
+  return { sourcePodUid, sourceOpenClawSourceSha, durableExclusionReceipts: true };
 }
 
 async function verifyFreshSharedTarget(deps: MigrationHandlerDeps, body: DurableConfigPreflightRequest, targetPodUid: string) {
@@ -195,11 +207,12 @@ async function preflightIsolatedCandidate(
 
 function validPreflightRequest(body: DurableConfigPreflightRequest, gatewayId: string): boolean {
   const { uid, expectedSystemConfigCommit, targetOpenClawSourceSha } = body;
-  const requiresConfig = body.sharedEligibility === undefined;
+  const requiresConfig = body.sharedEligibility === undefined && body.sharedSource === undefined;
+  const artifact = body.sharedSource === undefined ? targetOpenClawSourceSha : body.sharedSource?.sourceOpenClawSourceSha;
   const config = typeof expectedSystemConfigCommit === "string" && /^[a-f0-9]{40,64}$/.test(expectedSystemConfigCommit);
   const validUid = typeof uid === "string" && uid.length > 0 && uid.length <= 128 && !uid.includes("/");
   return [validUid, isValidUsername(body.slug), body.gatewayId === gatewayId, !requiresConfig || config,
-    typeof targetOpenClawSourceSha === "string", /^[a-f0-9]{40}$/.test(targetOpenClawSourceSha)].every(Boolean);
+    typeof artifact === "string" && /^[a-f0-9]{40}$/.test(artifact)].every(Boolean);
 }
 
 export function createDurableConfigPreflightHandler(deps: MigrationHandlerDeps, processGate?: ProcessStatus) {
@@ -215,8 +228,12 @@ export function createDurableConfigPreflightHandler(deps: MigrationHandlerDeps, 
     }
     try {
       const shared = [body.disklessShared, body.plannedShared].filter(scope => scope !== undefined);
-      if ([body.disklessShared, body.plannedShared, body.isolatedCandidate, body.sharedEligibility].filter(scope => scope !== undefined).length > 1) {
+      if ([body.disklessShared, body.plannedShared, body.isolatedCandidate, body.sharedEligibility, body.sharedSource].filter(scope => scope !== undefined).length > 1) {
         throw new Error("Conflicting preflight scopes");
+      }
+      if (body.sharedSource) {
+        res.json(await attestSharedDurableSource(deps, slug, body.sharedSource));
+        return;
       }
       if (body.sharedEligibility) {
         res.json(await verifyFreshSharedTarget(deps, body, body.sharedEligibility.targetPodUid));
@@ -227,7 +244,7 @@ export function createDurableConfigPreflightHandler(deps: MigrationHandlerDeps, 
         : await preflightShared(deps, body);
       res.json(report);
     } catch (error) {
-      log(`[durable-config-preflight] ${slug}: held target preflight failed (${error instanceof Error ? error.name : "unknown"})`, { status: "failed" });
+      log(`[durable-config-preflight] ${slug}: preflight failed (${error instanceof Error ? error.name : "unknown"})`, { status: "failed" });
       const code = body.sharedEligibility && error instanceof SharedRuntimeAlreadyReleasedError
         ? "shared_runtime_reentry_unavailable" : "durable_config_preflight_unavailable";
       res.status(409).json({ error: code });

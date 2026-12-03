@@ -182,9 +182,21 @@ export async function assertSharedFreshRuntimeEligibility(stateDir: string, podU
 
 type SharedUnmountIdentity = { migrationId: string; slug: string; podUid: string; agentIds: string[] };
 
+function sharedUnmountReceiptDirectory(stateDir: string): string {
+  return path.join(stateDir, ".shared-durable-unmounts");
+}
+
+export async function assertSharedDurableUnmountReceiptAvailable(stateDir: string): Promise<void> {
+  const directory = sharedUnmountReceiptDirectory(stateDir);
+  await assertUserStorePath(stateDir, directory);
+  const parent = await absent(directory) ? stateDir : directory;
+  if (!(await fs.stat(parent)).isDirectory()) throw new Error("Shared durable unmount receipt storage is not a directory");
+  await fs.access(parent, fs.constants.W_OK | fs.constants.X_OK);
+}
+
 function sharedUnmountReceiptPath(stateDir: string, { migrationId, slug, podUid }: SharedUnmountIdentity): string {
   const key = createHash("sha256").update(JSON.stringify([migrationId, slug, podUid])).digest("hex");
-  return path.join(stateDir, ".shared-durable-unmounts", key);
+  return path.join(sharedUnmountReceiptDirectory(stateDir), key);
 }
 
 export function sharedUnmountIdentity(migrationId: string, slug: string, coverage: AgentStoreUnmountCoverage): SharedUnmountIdentity {

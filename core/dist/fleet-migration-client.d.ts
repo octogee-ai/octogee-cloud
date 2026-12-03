@@ -153,6 +153,12 @@ type DurablePreflightAddress = {
     gatewayId: string;
     fetch?: typeof globalThis.fetch;
 };
+export declare function assertSharedDurableSourceCapability(input: DurablePreflightAddress & {
+    uid: string;
+    slug: string;
+    sourcePodUid: string;
+    sourceOpenClawSourceSha: string;
+}): Promise<void>;
 export declare function assertSharedFreshRuntimeEligibility(input: DurablePreflightAddress & {
     uid: string;
     slug: string;

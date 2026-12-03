@@ -334,6 +334,19 @@ async function postDurableRebuildPreflight(input: DurablePreflightAddress, body:
   return readSignedJsonResponse<Record<string, unknown>>(response, path);
 }
 
+export async function assertSharedDurableSourceCapability(input: DurablePreflightAddress & {
+  uid: string; slug: string; sourcePodUid: string; sourceOpenClawSourceSha: string;
+}): Promise<void> {
+  const { migrationId, gatewayId, uid, slug, sourcePodUid, sourceOpenClawSourceSha } = input;
+  const error = "Shared source does not attest durable exclusion receipt support";
+  const reply = await postDurableRebuildPreflight(input, {
+    migrationId, uid, slug, gatewayId, sharedSource: { sourcePodUid, sourceOpenClawSourceSha },
+  }).catch((cause: unknown) => { throw new Error(error, { cause }); });
+  if (reply?.durableExclusionReceipts !== true || reply.sourcePodUid !== sourcePodUid || reply.sourceOpenClawSourceSha !== sourceOpenClawSourceSha) {
+    throw new Error(error);
+  }
+}
+
 export async function assertSharedFreshRuntimeEligibility(input: DurablePreflightAddress & {
   uid: string; slug: string; targetPodUid: string; targetOpenClawSourceSha: string;
 }): Promise<void> {
