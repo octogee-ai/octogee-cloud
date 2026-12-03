@@ -2,7 +2,7 @@ import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store"
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { describe, expect, it } from "vitest";
 import {
-  reserveDurableRebuild, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
+  requestDurableRebuildRollback, DurableRebuildRollbackRefused, advanceDurableRebuildRollback, assertDurableRebuildRollbackClaimable, reserveDurableRebuild, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
   readDurableRebuildRequest, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, retryRolledBackSharedRebuild, isCompensatedSharedRebuildRetryParent, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
 } from "./durable-user-rebuild.js";
 import { runNormalFleetMutation } from "./normal-fleet-mutation.js";
@@ -718,5 +718,104 @@ describe("automatic Shared durable source checkpoint", () => {
     await expect(h.save(9_975)).rejects.toThrow("same-epoch");
     await expect(h.save(9_900, { ...schedule, agentIds: ["octogee-other-coach"] })).rejects.toThrow("same-epoch");
     expect((await h.store.journal.operations.get(operationId))?.sourceRuntimeRecovery).toBeUndefined();
+  });
+});
+
+describe("parked isolated durable rebuild rollback", () => {
+  async function parked() {
+    const h = await fixture();
+    await h.quiesce();
+    await h.save();
+    await reserveDurableRebuild(h.store, h.input, writers.source, now + 1);
+    await h.store.users.agentStores.put(uid, { kind: "agent", agentId: "octogee-alice-coach", gatewayId: fromGatewayId,
+      storeId: "original", schema: "original_schema", assignmentEpoch: sourceEpoch, generation: null, recordedAt: now });
+    const parkedAt = now + 20;
+    await h.store.journal.operations.patch(operationId, {
+      status: "pending", startedAt: null,
+      attemptHistory: [{ attempt: 1, startedAt: h.input.claimStartedAt, completedAt: parkedAt - 1, error: "failed", classification: "transient", steps: [] }],
+      stallPark: { parkedAt, reason: "repeated-failure", repeatedError: "failed", lastError: "failed",
+        attempts: 2, consecutiveFailures: 2, stuckSince: now, stalledSince: now, queuedBehind: [], auditId: "stall-audit" },
+    });
+    return { ...h, parkedAt, request: (approval?: Parameters<typeof requestDurableRebuildRollback>[1]["approval"]) =>
+      h.store.transaction({ label: "rollback.spec", readOnly: !approval }, tx =>
+        requestDurableRebuildRollback(tx, { operationId, now: parkedAt + 1, approval })) };
+  }
+
+  it("revokes destination restore authority when arming a positively scoped rollback, leaving both writers denied", async () => {
+    const h = await parked();
+    const plan = await h.request();
+    expect(plan).toEqual({ operationId, uid, sourceGatewayId: fromGatewayId, targetGatewayId: toGatewayId,
+      sourceAssignmentEpoch: sourceEpoch, targetAssignmentEpoch: sourceEpoch + 1, parkedAt: h.parkedAt });
+    const approval = { ...plan, actor: "test-admin", reason: "recover original source", auditId: "approval" };
+    await expect(h.request({ ...approval, sourceAssignmentEpoch: sourceEpoch + 99 })).rejects.toThrow(DurableRebuildRollbackRefused);
+    await expect(h.request(approval)).resolves.toEqual(plan);
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing", epoch: sourceEpoch });
+    expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "migrating" });
+    expect((await h.store.users.records.get(uid))?.fences.restoreFence).toBeUndefined();
+    expect(await h.store.gateways.roots.get(toGatewayId)).toMatchObject({ desiredStatus: "paused" });
+    expect(await h.store.journal.operations.get(operationId)).toMatchObject({ status: "pending",
+      stallPark: { resumedBy: "test-admin", resumeAuditId: "approval" } });
+  });
+
+  it.each([{ gatewayId: fromGatewayId }, { expectedGatewayId: toGatewayId }, { ownerUid: uid }])(
+    "does not arm while exact matching VM work is running", async input => {
+      const h = await parked();
+      await h.store.journal.operations.create({ id: "run-vm", kind: "gateway-vm", createdBy: "admin", createdAt: now,
+        startedAt: now + 1, completedAt: null, status: "running", origin: "operator", steps: [], input });
+      const plan = await h.request();
+      await expect(h.request({ ...plan, actor: "admin", reason: "recover", auditId: "approval" })).rejects.toThrow("VM operation is already running");
+      expect((await h.store.users.records.get(uid))?.fences.restoreFence).toBeDefined();
+    },
+  );
+
+  it("reclaims the same rollback through a subsequent park and readmits the source only with exact physical exclusion", async () => {
+    const h = await parked();
+    const plan = await h.request();
+    await h.request({ ...plan, actor: "test-admin", reason: "original", auditId: "original-approval" });
+    const firstPark = (await h.store.journal.operations.get(operationId))!.stallPark!;
+    await h.store.journal.operations.patch(operationId, { stallPark: { ...firstPark, parkedAt: h.parkedAt + 10,
+      auditId: "second-park", resumedAt: h.parkedAt + 11, resumeAuditId: "later-worker-resume" } });
+    await expect(h.request()).rejects.toThrow(DurableRebuildRollbackRefused);
+    await h.store.transaction({ label: "reclaim rollback" }, async tx =>
+      assertDurableRebuildRollbackClaimable(tx, (await tx.journal.operations.get(operationId))!));
+    const claim = h.parkedAt + 12;
+    await h.store.journal.operations.patch(operationId, { status: "running", startedAt: claim });
+    const restore = (await h.store.journal.operations.get(operationId))!.restoreAttempt!;
+    await expect(acknowledgeUserRestore({ store: h.store }, {
+      uid, slug, gatewayId: toGatewayId, fromGatewayId, assignmentEpoch: sourceEpoch + 1,
+      operationId, claimStartedAt: Number(restore.claimStartedAt), attemptId: String(restore.attemptId),
+    })).rejects.toThrow();
+    const terminated = { instanceId: writers.target.instanceId, status: "TERMINATED" as const,
+      bootDiskId: "4", homeDiskId: "3", observedAt: claim + 1 };
+    const regrant = (proof = terminated) => advanceDurableRebuildRollback(h.store, { operationId, claimStartedAt: claim, observedPhase: "armed", now: claim + 2, targetExclusion: proof });
+    await expect(regrant({ ...terminated, instanceId: "foreign" })).rejects.toThrow("physical target exclusion");
+    expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
+    await regrant();
+    expect(await h.store.gateways.assignments.listForUid(uid)).toMatchObject([{ gatewayId: fromGatewayId, state: "serving", epoch: sourceEpoch }]);
+    expect(await h.store.gateways.roots.get(fromGatewayId)).toMatchObject({ desiredStatus: "running", runtimeRestartFence: { auditId: "original-approval" } });
+    for (const phase of ["target-excluded", "scheduler-resumed", "ingress-resumed"] as const) {
+      await advanceDurableRebuildRollback(h.store, { operationId, claimStartedAt: claim, observedPhase: phase, now: claim + 10 });
+    }
+    expect(await h.store.users.records.get(uid)).toMatchObject({ gateway: { gatewayId: fromGatewayId }, fences: {} });
+    expect((await h.store.users.records.get(uid))?.fences.computerRecovery).toBeUndefined();
+    expect((await h.store.gateways.roots.get(toGatewayId))?.runtimeRestartFence).toBeUndefined();
+    expect(await h.store.journal.operations.get(operationId)).toMatchObject({
+      schedulerHandoffReleased: true, sourceRuntimeRecovery: { parkedRollback: { phase: "complete", targetExclusion: terminated } },
+    });
+  });
+
+  it("refuses rollback after commit, fresh store binding, or a third assignment", async () => {
+    const committed = await parked();
+    await committed.store.journal.operations.patch(operationId, { cutoverCommittedAt: now + 5 });
+    await expect(committed.request()).rejects.toThrow(DurableRebuildRollbackRefused);
+    const bound = await parked();
+    const operation = (await bound.store.journal.operations.get(operationId))!;
+    await bound.store.journal.operations.patch(operationId, { restoreAttempt: { ...operation.restoreAttempt,
+      freshRuntimeStoreReceipt: { boundAt: now + 5, anchors: [{}] } } });
+    await expect(bound.request()).rejects.toThrow(DurableRebuildRollbackRefused);
+    const ambiguous = await parked();
+    await ambiguous.store.gateways.assignments.put({ gatewayId: "foreign", uid, slug, state: "serving",
+      source: "migrate-user", epoch: sourceEpoch + 5, updatedByOperationId: "foreign", createdAt: now, updatedAt: now });
+    await expect(ambiguous.request()).rejects.toThrow(DurableRebuildRollbackRefused);
   });
 });

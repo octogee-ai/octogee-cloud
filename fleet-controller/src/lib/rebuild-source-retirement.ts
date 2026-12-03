@@ -1,5 +1,5 @@
 import { claimGatewayRetirementInStore } from "@octogee/core/gateway-retirement-claim";
-import { durableRebuildPreparationExpired, readDurableRebuildCandidateHome, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
+import { completedDurableRebuildRollback, durableRebuildPreparationExpired, readDurableRebuildCandidateHome, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
 import type { FleetRegistryRecord, GatewayRoot, OperationRecord, PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
 
 type RebuildRetirementScope = { uid: string; operationId: string; instanceId: string };
@@ -74,20 +74,21 @@ export async function scheduleRebuildSourceRetirement(
 
 type CandidateRoot = Pick<GatewayRoot, "gatewayClass" | "ownerUid" | "desiredStatus" | "gatewayId" | "createdAt">;
 
-function expiredCandidateOwner(root: CandidateRoot, runtime: Pick<FleetRegistryRecord, "vmHome"> | null, now: number) {
+function expiredCandidate(root: CandidateRoot, runtime: Pick<FleetRegistryRecord, "vmHome"> | null, now: number) {
   if (root.gatewayClass !== "isolated" || root.desiredStatus === "retired" ||
       !durableRebuildPreparationExpired(root.createdAt, now)) return null;
   const candidate = readDurableRebuildCandidateHome(runtime);
-  return candidate?.phase === "preparing" && candidate.uid === root.ownerUid ? candidate.uid : null;
+  return candidate?.phase === "preparing" && candidate.uid === root.ownerUid ? candidate : null;
 }
 
-async function unconfirmedCandidate(transaction: Pick<PlatformStateTransaction, "gateways" | "journal">,
-  gatewayId: string, uid: string): Promise<boolean> {
+async function retirableCandidate(transaction: Pick<PlatformStateTransaction, "gateways" | "journal">,
+  gatewayId: string, candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>): Promise<boolean> {
   const [empty, operations] = await Promise.all([
     transaction.gateways.assignments.isEmpty(gatewayId),
-    transaction.journal.operations.listForUid(uid, { kind: "migrate-user" }),
+    transaction.journal.operations.listForUid(candidate.uid, { kind: "migrate-user" }),
   ]);
-  return empty && !operations.some(operation => operation.input.toGatewayId === gatewayId);
+  return empty && !operations.some(operation => operation.input.toGatewayId === gatewayId &&
+    !completedDurableRebuildRollback(operation, gatewayId, candidate));
 }
 
 export function expiredRebuildPreparationRetirementId(gatewayId: string): string {
@@ -96,9 +97,10 @@ export function expiredRebuildPreparationRetirementId(gatewayId: string): string
 
 export async function scheduleExpiredRebuildCandidateRetirement(store: PlatformStateStore, gateway: CandidateRoot,
   runtime: Pick<FleetRegistryRecord, "vmHome"> | null, now: number): Promise<boolean> {
-  const uid = expiredCandidateOwner(gateway, runtime, now);
+  const candidate = expiredCandidate(gateway, runtime, now);
   const { gatewayId } = gateway;
-  if (!uid || !await unconfirmedCandidate(store, gatewayId, uid)) return false;
+  if (!candidate || !await retirableCandidate(store, gatewayId, candidate)) return false;
+  const { uid } = candidate;
   const operationId = expiredRebuildPreparationRetirementId(gatewayId);
   const createdBy = "durable-rebuild-preparation-expiry";
   await claimGatewayRetirementInStore({
@@ -110,8 +112,10 @@ export async function scheduleExpiredRebuildCandidateRetirement(store: PlatformS
     },
     claimGuard: async ({ transaction }) => {
       const [root, current] = await Promise.all([transaction.gateways.roots.get(gatewayId), transaction.fleetRegistry.get(gatewayId)]);
-      if (!root || expiredCandidateOwner(root, current, now) !== uid || !await unconfirmedCandidate(transaction, gatewayId, uid)) {
-        throw new Error("Rebuild preparation retirement no longer owns an unconfirmed candidate");
+      const actual = root && expiredCandidate(root, current, now);
+      if (!actual || actual.uid !== uid || actual.instanceId !== candidate.instanceId ||
+          !await retirableCandidate(transaction, gatewayId, actual)) {
+        throw new Error("Rebuild preparation retirement no longer owns an expired or rolled-back candidate");
       }
     },
   });

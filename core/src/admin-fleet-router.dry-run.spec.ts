@@ -478,6 +478,13 @@ describe("every changing route", () => {
     },
     "POST /operations/:id/retry-shared-rebuild": { method: "post", path: sharedRetryPath,
       body: { reason: "verified rollback" }, seed: compensatedSharedFleet },
+    "POST /operations/:id/rollback-durable-rebuild": {
+      method: "post", path: `/operations/rebuild-${"a".repeat(64)}/rollback-durable-rebuild`,
+      body: { reason: "recover the original disposable Builder", plan: {
+        operationId: `rebuild-${"a".repeat(64)}`, uid: "uid-ada", sourceGatewayId: "iso-ada",
+        targetGatewayId: "iso-ada-replacement", sourceAssignmentEpoch: 1, targetAssignmentEpoch: 2, parkedAt: 10,
+      } },
+    },
     "POST /operations/:id/resume-parked": {
       method: "post", path: "/operations/parked-return/resume-parked", body: { reason: "restarted the target gateway" },
       seed: parkedReturnFleet,

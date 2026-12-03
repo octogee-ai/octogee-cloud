@@ -5,6 +5,7 @@ import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-li
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { parseAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
+import { assertResumableParkedOperation, resumeParkedOperationInTransaction } from "./operation-stall-park.js";
 import { requireClientPlacementOwner } from "./placement-automation-owner.js";
 import { CONTINUOUS_PLACEMENT_SOURCE, PLACEMENT_MIGRATION_ACTOR, continuousPlacementMigrationOperationId, readNativeSchedulerRetirementCustody } from "./placement-migrations.js";
 import { markAssignmentStateInTransaction, resumedRestoreIntent } from "./fleet-state.js";
@@ -153,8 +154,10 @@ function scopedVm(runtime) {
     return { name: runtime.vm.instanceName, zone: runtime.vm.zone, instanceId: runtime.vm.instanceId };
 }
 function ownsGateway(root, input) {
-    return root?.ownerUid === input.uid && root.builderSlug === input.slug && root.gatewayClass === "isolated" &&
-        !root.runtimeRestartFence && !root.retirementClaim;
+    return isolatedRebuildRootOwnsUser(root, input) && !root.runtimeRestartFence && !root.retirementClaim;
+}
+function isolatedRebuildRootOwnsUser(root, input) {
+    return root?.ownerUid === input.uid && root.builderSlug === input.slug && root.gatewayClass === "isolated";
 }
 function savedRebuild(op) {
     const value = op.sourceRuntimeRecovery;
@@ -1085,4 +1088,297 @@ export async function setAutomaticSharedSourceRollback(store, claim, phase, now 
         }, { revision: op.revision, status: ["running"], startedAt: claim.claimStartedAt });
         return true;
     });
+}
+export const PARKED_DURABLE_REBUILD_ROLLBACK_FENCE = "parked-durable-rebuild-rollback";
+export class DurableRebuildRollbackRefused extends Error {
+    name = "DurableRebuildRollbackRefused";
+}
+function requireRollback(condition, message) {
+    if (!condition)
+        throw new DurableRebuildRollbackRefused(message);
+}
+function rollbackPhase(op) {
+    return op.sourceRuntimeRecovery?.parkedRollback;
+}
+function rebuildRollbackFence(gatewayId, receipt) {
+    return { gatewayId, kind: PARKED_DURABLE_REBUILD_ROLLBACK_FENCE, attemptId: receipt.plan.operationId,
+        auditId: receipt.auditId, startedAt: receipt.startedAt, phase: "owned" };
+}
+function rollbackPlanMatches(plan, approval) {
+    const { actor, reason, auditId, ...approved } = approval;
+    return !!actor.trim() && !!reason.trim() && !!auditId &&
+        isDeepStrictEqual(plan, { ...approved, operationId: plan.operationId });
+}
+async function originalRollbackStoreInventory(tx, input) {
+    const rows = await tx.users.agentStores.list(input.uid);
+    requireRollback(rows.some(row => row.kind === "agent") &&
+        rows.every(row => row.gatewayId === input.fromGatewayId &&
+            (row.assignmentEpoch === null || row.assignmentEpoch === input.expectedSourceEpoch)), "Durable rebuild rollback lacks original source store custody");
+    const identities = rows.map(row => {
+        const name = row.kind === "agent" ? row.agentId : null;
+        return JSON.stringify([row.kind, row.kind === "auxiliary" ? row.family : name, row.schema, row.storeId]);
+    });
+    return createHash("sha256").update(JSON.stringify(identities.sort())).digest("hex");
+}
+async function readParkedRollbackPlacement(tx, op) {
+    let input;
+    let state;
+    let parkedAt;
+    try {
+        parkedAt = assertResumableParkedOperation(op, op.id).parkedAt;
+        input = readDurableRebuildRequest({ ...op, startedAt: durableRebuildClaimStartedAt(op, "pending") });
+        state = await readRebuild(tx, input, "pending");
+    }
+    catch {
+        throw new DurableRebuildRollbackRefused("A parked exact precommit isolated rebuild is required");
+    }
+    return { parkedAt, input, state };
+}
+async function readParkedIsolatedRollback(tx, op) {
+    const { parkedAt, input, state } = await readParkedRollbackPlacement(tx, op);
+    const { user, source, target, sourceWriter, targetVm, saved, transfer } = state;
+    const intent = op.restoreAttempt;
+    const schedule = parseScheduleCheckpoint(transfer?.nativeExport?.snapshot);
+    const assignments = await tx.gateways.assignments.listForUid(input.uid);
+    const sourceRelease = source.liveRelease;
+    requireRollback(input.sourceInstanceId && "instanceId" in sourceWriter && saved && schedule && sourceRelease !== null &&
+        intent?.phase === "dispatched", "Rollback requires a saved isolated source and dispatched target");
+    requireRollback([
+        op.origin === "operator", !rollbackPhase(op), op.cutoverCommittedAt === undefined, op.cancellationRequestedAt === undefined,
+        intent.freshRuntimeStoreReceipt === undefined, !target.runtimeRestartFence, !target.retirementClaim,
+        sourceRelease === source.desiredRelease, transfer?.restoredAt === undefined, transfer?.restoredTo === undefined,
+    ].every(Boolean), "Rollback requires the original isolated source and an uncommitted target with no fresh store receipt");
+    requireRollback([
+        assignments.length === 2, isOwnQuiesce(state, input), savedExclusionMatches(state, input, sourceWriter, schedule),
+        unsettledUserFences(user.fences).every(name => ["migration", "restoreFence", "computerRecovery"].includes(name)),
+        sourceLeaseMatches(user, input), targetLeaseMatches(target, user),
+    ].every(Boolean), "Rollback source, destination or lease ownership changed");
+    const fence = user.fences.restoreFence;
+    requireRollback(fence && isDeepStrictEqual(fence, intent), "Rollback target does not own its exact dispatched restore");
+    try {
+        requireRollback(resumeReservedRebuild(state, input, sourceWriter, input.expectedSourceEpoch + 1), "Target already committed");
+        await assertExcludedRebuildSource(tx, user, input, sourceWriter);
+    }
+    catch {
+        throw new DurableRebuildRollbackRefused("Rollback assignment or exclusion scope changed");
+    }
+    const artifact = await readGatewayArtifactInStore(tx, source.gatewayId, sourceRelease);
+    requireRollback(artifact, "Original source artifact is missing");
+    requireRollback([
+        matchesHash(artifact.openclawSourceSha, SOURCE_SHA), saved.disks.sourceHomeDiskId === state.sourceHome?.id,
+        saved.disks.targetHomeDiskId === state.candidateHome.home?.id, targetVm.instanceId === input.targetInstanceId,
+    ].every(Boolean), "Original source artifact or retained disk custody cannot be verified");
+    const plan = { operationId: op.id, uid: input.uid, sourceGatewayId: input.fromGatewayId,
+        targetGatewayId: input.toGatewayId, sourceAssignmentEpoch: input.expectedSourceEpoch, targetAssignmentEpoch: input.expectedSourceEpoch + 1, parkedAt };
+    return { plan, source, target, fence, sourceRelease, artifact, sourceStoreInventoryHash: await originalRollbackStoreInventory(tx, input) };
+}
+async function assertNoRunningRollbackVmConflict(tx, plan) {
+    const operationTouchesEndpoint = (operation) => {
+        if (operation.kind !== "gateway-vm")
+            return false;
+        const gateways = [operation.gatewayId, operation.input.gatewayId, operation.input.expectedGatewayId];
+        return gateways.includes(plan.sourceGatewayId) || gateways.includes(plan.targetGatewayId) || operation.input.ownerUid === plan.uid;
+    };
+    requireRollback(!(await tx.journal.operations.listByStatus(["running"])).some(operationTouchesEndpoint), "A VM operation is already running for this rollback owner or gateway");
+}
+export async function requestDurableRebuildRollback(tx, { operationId, now, approval }) {
+    const op = await tx.journal.operations.get(operationId);
+    requireRollback(op, "Operation does not exist");
+    const { plan, source, target, fence, sourceRelease, artifact, sourceStoreInventoryHash } = await readParkedIsolatedRollback(tx, op);
+    if (!approval)
+        return plan;
+    requireRollback(rollbackPlanMatches(plan, approval), "Rollback approval is stale or belongs to another scope");
+    await assertNoRunningRollbackVmConflict(tx, plan);
+    const receipt = { plan, auditId: approval.auditId, phase: "armed",
+        startedAt: now, sourceRelease, sourceStoreInventoryHash, sourceOpenClawBuild: artifact.openclawSourceSha, sourcePayloadHash: releasePayloadHash(artifact) };
+    await resumeParkedOperationInTransaction(tx, { operationId, parkedAt: plan.parkedAt, actor: approval.actor,
+        reason: approval.reason, auditId: approval.auditId, now });
+    await tx.gateways.roots.compareAndSetRuntimeRestartFence(source.gatewayId, null, rebuildRollbackFence(source.gatewayId, receipt));
+    await tx.gateways.roots.compareAndSetRuntimeRestartFence(target.gatewayId, null, rebuildRollbackFence(target.gatewayId, receipt));
+    await tx.gateways.roots.patch(target.gatewayId, { desiredStatus: "paused", updatedBy: op.id, updatedAt: now });
+    await tx.users.records.setFence(plan.uid, "restoreFence", { clear: true }, fence);
+    await tx.journal.operations.patch(op.id, { sourceRuntimeRecovery: { ...op.sourceRuntimeRecovery, parkedRollback: receipt } }, { status: ["pending"], startedAt: null });
+    return plan;
+}
+export function hasDurableRebuildRollback(op) {
+    return op.sourceRuntimeRecovery?.parkedRollback !== undefined;
+}
+function rollbackOperationScope(op) {
+    const receipt = rollbackPhase(op);
+    requireRollback(receipt && op.restoreAttempt, "Durable rebuild rollback receipt is missing");
+    requireRollback([
+        receipt.plan.operationId === op.id, op.origin === "operator", op.kind === MIGRATE_USER,
+        op.input.source === "operator-durable-rebuild", op.cutoverCommittedAt === undefined,
+        op.restoreAttempt.phase === "dispatched", op.restoreAttempt.freshRuntimeStoreReceipt === undefined,
+        !!receipt.auditId, validClaimStart(receipt.startedAt),
+    ].every(Boolean), "Durable rebuild rollback journal scope changed");
+    const { plan } = receipt;
+    const input = readDurableRebuildRequest({ ...op, startedAt: receipt.startedAt });
+    requireRollback([
+        plan.uid === input.uid, plan.sourceGatewayId === input.fromGatewayId, plan.targetGatewayId === input.toGatewayId,
+        plan.sourceAssignmentEpoch === input.expectedSourceEpoch, plan.targetAssignmentEpoch === input.expectedSourceEpoch + 1, input.sourceInstanceId,
+    ].every(Boolean), "Durable rebuild rollback placement changed");
+    return { receipt, plan, input };
+}
+function exactRollbackTargetExclusion(exclusion, receipt, writer, disks) {
+    return exclusion?.status === "TERMINATED" && exclusion.instanceId === writer.instanceId &&
+        exclusion.bootDiskId === disks.targetBootDiskId && exclusion.homeDiskId === disks.targetHomeDiskId &&
+        exclusion.observedAt >= receipt.startedAt;
+}
+function rollbackAssignmentMatches(assignment, state, epoch, input) {
+    return assignment?.state === state && assignment.slug === input.slug &&
+        assignment.epoch === epoch && assignment.updatedByOperationId === input.operationId;
+}
+function assertRollbackAssignments(assignments, receipt, input, source, target) {
+    const armed = receipt.phase === "armed";
+    const targetMatches = armed ? rollbackAssignmentMatches(target, "migrating", receipt.plan.targetAssignmentEpoch, input) : !target;
+    requireRollback([
+        ["armed", "target-excluded", "scheduler-resumed", "ingress-resumed", "complete"].includes(receipt.phase),
+        assignments.length === (armed ? 2 : 1), targetMatches,
+        rollbackAssignmentMatches(source, armed ? "quiescing" : "serving", receipt.plan.sourceAssignmentEpoch, input),
+        !source.sharedSurgeForwardRecovery, !target?.sharedSurgeForwardRecovery,
+    ].every(Boolean), "Durable rebuild rollback assignment changed");
+}
+function assertRollbackRoots(source, target, input, receipt) {
+    const complete = receipt.phase === "complete";
+    requireRollback([
+        isolatedRebuildRootOwnsUser(source, input), isolatedRebuildRootOwnsUser(target, input), !source.retirementClaim, !target.retirementClaim,
+        source.desiredRelease === receipt.sourceRelease, source.liveRelease === receipt.sourceRelease,
+        target.desiredRelease === input.targetRelease.release, target.liveRelease === input.targetRelease.release,
+        source.desiredStatus === (receipt.phase === "armed" ? "paused" : "running"), target.desiredStatus === "paused",
+        isDeepStrictEqual(source.runtimeRestartFence, complete ? undefined : rebuildRollbackFence(source.gatewayId, receipt)),
+        isDeepStrictEqual(target.runtimeRestartFence, complete ? undefined : rebuildRollbackFence(target.gatewayId, receipt)),
+    ].every(Boolean), "Durable rebuild rollback gateway restart fence changed");
+}
+function assertRollbackOwner(user, target, scope) {
+    const { receipt, input, sourceVm } = scope;
+    const { migration, computerRecovery, restoreFence } = user.fences;
+    const ownRecovery = [
+        migration?.operationId === input.operationId, computerRecovery?.operationId === input.operationId,
+        computerRecovery?.gatewayId === input.fromGatewayId, computerRecovery?.instanceId === sourceVm.instanceId,
+        computerRecovery?.assignmentEpoch === input.expectedSourceEpoch,
+    ].every(Boolean);
+    requireRollback([
+        user.slug === input.slug, user.gateway?.gatewayId === input.fromGatewayId, user.openclaw.status === "complete",
+        user.openclaw.managedBy !== "operator", sourceLeaseMatches(user, input), targetLeaseMatches(target, user),
+        accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle ?? undefined }), !restoreFence,
+        receipt.phase === "complete" ? !computerRecovery && !migration : ownRecovery,
+        unsettledUserFences(user.fences).every(name => name === "migration" || name === "computerRecovery"),
+    ].every(Boolean), "Durable rebuild rollback owner fences or active lease changed");
+}
+async function readRollbackPlacementRecords(tx, op) {
+    const { receipt, plan, input } = rollbackOperationScope(op);
+    const [user, source, target, assignments, sourceRuntime, targetRuntime, transfer, sourceArtifact] = await Promise.all([
+        tx.users.records.get(plan.uid), tx.gateways.roots.get(plan.sourceGatewayId), tx.gateways.roots.get(plan.targetGatewayId),
+        tx.gateways.assignments.listForUid(plan.uid), tx.fleetRegistry.get(plan.sourceGatewayId),
+        tx.fleetRegistry.get(plan.targetGatewayId), tx.users.scheduleTransfers.get(plan.uid, `mig-${op.id}`),
+        readGatewayArtifactInStore(tx, plan.sourceGatewayId, receipt.sourceRelease),
+    ]);
+    const sourceAssignment = assignments.find(row => row.gatewayId === plan.sourceGatewayId);
+    const targetAssignment = assignments.find(row => row.gatewayId === plan.targetGatewayId);
+    const saved = savedRebuild(op);
+    const sourceVm = scopedVm(sourceRuntime);
+    const targetVm = scopedVm(targetRuntime);
+    const candidate = readDurableRebuildCandidateHome(targetRuntime);
+    const originalHome = readDurableRebuildHomeDisk(user?.home.homeDisk);
+    requireRollback(user && source && target && sourceAssignment && sourceVm && targetVm && saved && originalHome, "Durable rebuild rollback lost original owner or writer custody");
+    requireRollback(sourceArtifact && candidate?.home, "Durable rebuild rollback lost the source artifact or candidate home");
+    return { receipt, input, user, source, target, assignments, sourceAssignment, targetAssignment, saved,
+        sourceVm, targetVm, sourceRuntime, targetRuntime, sourceArtifact, candidate, candidateHome: candidate.home, originalHome, transfer };
+}
+async function readDurableRebuildRollbackState(tx, op) {
+    const { receipt, input, user, source, target, assignments, sourceAssignment, targetAssignment, saved, sourceVm, targetVm, sourceRuntime, targetRuntime, sourceArtifact, candidate, candidateHome, originalHome, transfer } = await readRollbackPlacementRecords(tx, op);
+    requireRollback([
+        candidate.phase === "preparing", sourceArtifact.openclawSourceSha === receipt.sourceOpenClawBuild,
+        releasePayloadHash(sourceArtifact) === receipt.sourcePayloadHash,
+        sourceRuntime?.release === receipt.sourceRelease, targetRuntime?.release === input.targetRelease.release,
+    ].every(Boolean), "Durable rebuild rollback lost the exact artifact or retained home");
+    const exclusion = receipt.targetExclusion;
+    requireRollback(receipt.phase === "armed" ? exclusion === undefined : exactRollbackTargetExclusion(exclusion, receipt, targetVm, saved.disks), "Durable rebuild rollback target physical exclusion receipt changed");
+    assertRollbackAssignments(assignments, receipt, input, sourceAssignment, targetAssignment);
+    assertRollbackRoots(source, target, input, receipt);
+    assertRollbackOwner(user, target, { receipt, input, sourceVm });
+    const schedule = parseScheduleCheckpoint(transfer?.nativeExport?.snapshot);
+    requireRollback([
+        candidateCustodyMatches(candidate, user, originalHome, input, op), durableRebuildAllowsSourceHome(user, source.gatewayId),
+        sourceVm.instanceId === input.sourceInstanceId, targetVm.instanceId === input.targetInstanceId,
+        isDeepStrictEqual(saved.source, sourceVm), isDeepStrictEqual(saved.target, targetVm),
+        saved.disks.sourceHomeDiskId === originalHome.id, saved.disks.targetHomeDiskId === candidateHome.id,
+        transfer?.sourceGatewayId === source.gatewayId, transfer?.targetGatewayId === target.gatewayId,
+        transfer?.restoredAt === undefined, transfer?.restoredTo === undefined,
+        schedule?.operationId === `mig-${op.id}`, schedule && durableScheduleApprovalHash(schedule) === input.approvedScheduleCheckpoint,
+    ].every(Boolean), "Durable rebuild rollback writer, disk or scheduler custody changed");
+    requireRollback(await originalRollbackStoreInventory(tx, input) === receipt.sourceStoreInventoryHash, "Durable rebuild rollback original store identities changed");
+    return { receipt, input, user, source, target, sourceAssignment, targetAssignment,
+        writers: { source: sourceVm, target: targetVm }, disks: saved.disks };
+}
+export async function assertDurableRebuildRollbackClaimable(tx, op) {
+    requireRollback(op.status === "pending" && op.startedAt === null, "Durable rebuild rollback is no longer pending");
+    await readDurableRebuildRollbackState(tx, op);
+}
+async function readActiveDurableRebuildRollback(tx, operationId, claimStartedAt) {
+    const op = await tx.journal.operations.get(operationId);
+    requireRollback(op?.status === "running" && op.startedAt === claimStartedAt && op.cancellationRequestedAt === undefined, "Durable rebuild rollback worker claim changed");
+    return { op, ...await readDurableRebuildRollbackState(tx, op) };
+}
+export async function readDurableRebuildRollback(store, operationId, claimStartedAt) {
+    return store.transaction({ label: "durable-rebuild.rollback.read", readOnly: true }, tx => readActiveDurableRebuildRollback(tx, operationId, claimStartedAt));
+}
+export async function recordDurableRebuildRollbackSourceBoot(store, operationId, claimStartedAt, observed, now) {
+    await store.transaction({ label: "durable-rebuild.rollback.source-boot" }, async (tx) => {
+        const state = await readActiveDurableRebuildRollback(tx, operationId, claimStartedAt);
+        const { source, receipt, writers } = state;
+        const recorded = await tx.fleetRegistry.get(source.gatewayId);
+        requireRollback(receipt.targetExclusion && recorded?.vm, "Durable rebuild rollback lost boot custody");
+        requireRollback([
+            receipt.phase !== "complete", observed.instanceId === writers.source.instanceId, observed.name === writers.source.name,
+            observed.zone === writers.source.zone, observed.status === "RUNNING", !!observed.internalIp,
+            observed.startedAt >= receipt.targetExclusion.observedAt, observed.startedAt <= now,
+            observed.startedAt >= (recorded.vm.startedAt ?? 0),
+        ].every(Boolean), "Durable rebuild rollback source boot does not match its exclusion and custody");
+        const previous = recorded.vm;
+        if (previous.status === observed.status && previous.startedAt === observed.startedAt && previous.internalIp === observed.internalIp)
+            return;
+        await tx.fleetRegistry.patch(source.gatewayId, { vm: { ...previous, status: observed.status, startedAt: observed.startedAt,
+                internalIp: observed.internalIp, provisioningModel: observed.provisioningModel, stopReason: null, updatedAt: now } }, { revision: recorded.revision });
+    });
+}
+export async function advanceDurableRebuildRollback(store, { operationId, claimStartedAt, observedPhase, now, targetExclusion }) {
+    await store.transaction({ label: "durable-rebuild.rollback.advance" }, async (tx) => {
+        const state = await readActiveDurableRebuildRollback(tx, operationId, claimStartedAt);
+        const { op, receipt, source, target, sourceAssignment, targetAssignment, user } = state;
+        requireRollback(receipt.phase === observedPhase && observedPhase !== "complete" && (observedPhase === "armed" || !targetExclusion), "Durable rebuild rollback phase changed");
+        const { uid } = receipt.plan;
+        const next = { armed: "target-excluded", "target-excluded": "scheduler-resumed",
+            "scheduler-resumed": "ingress-resumed", "ingress-resumed": "complete" }[observedPhase];
+        if (observedPhase === "armed") {
+            requireRollback(targetAssignment && exactRollbackTargetExclusion(targetExclusion, receipt, state.writers.target, state.disks) &&
+                targetExclusion.observedAt <= now, "Durable rebuild rollback requires exact physical target exclusion");
+            await tx.gateways.assignments.delete(target.gatewayId, uid, { revision: targetAssignment.revision,
+                epoch: targetAssignment.epoch, state: ["migrating"] });
+            await tx.gateways.assignments.patch(source.gatewayId, uid, { state: "serving", updatedAt: now }, { revision: sourceAssignment.revision, epoch: sourceAssignment.epoch, state: ["quiescing"] });
+            await tx.gateways.roots.patch(source.gatewayId, { desiredStatus: "running", updatedAt: now, updatedBy: op.id }, { revision: source.revision });
+        }
+        if (observedPhase === "ingress-resumed") {
+            await tx.users.records.setFence(uid, "computerRecovery", { clear: true }, user.fences.computerRecovery ?? "absent");
+            await tx.users.records.setFence(uid, "migration", { clear: true }, user.fences.migration ?? "absent");
+            await tx.gateways.roots.compareAndSetRuntimeRestartFence(source.gatewayId, rebuildRollbackFence(source.gatewayId, receipt), null);
+            await tx.gateways.roots.compareAndSetRuntimeRestartFence(target.gatewayId, rebuildRollbackFence(target.gatewayId, receipt), null);
+        }
+        await tx.journal.operations.patch(operationId, { lastProgressAt: now,
+            sourceRuntimeRecovery: { ...op.sourceRuntimeRecovery, parkedRollback: { ...receipt, phase: next, ...(targetExclusion ? { targetExclusion } : {}) } },
+            ...(next === "complete" ? { schedulerHandoffReleased: true, schedulerHandoffReleasedAt: now } : {}),
+        }, { status: ["running"], startedAt: claimStartedAt, revision: op.revision });
+    });
+}
+export function completedDurableRebuildRollback(op, targetGatewayId, candidate) {
+    const receipt = rollbackPhase(op);
+    return [
+        op.kind === MIGRATE_USER, op.origin === "operator", op.status === "failed", op.rolledBack === true, op.cutoverCommittedAt === undefined,
+        receipt?.phase === "complete", receipt?.plan.operationId === op.id, receipt?.plan.uid === candidate.uid,
+        receipt?.plan.sourceGatewayId === candidate.sourceGatewayId, receipt?.plan.sourceAssignmentEpoch === candidate.sourceAssignmentEpoch,
+        receipt?.plan.targetGatewayId === targetGatewayId, receipt?.targetExclusion?.status === "TERMINATED",
+        receipt?.targetExclusion?.instanceId === candidate.instanceId, receipt?.targetExclusion?.homeDiskId === candidate.home?.id,
+        op.input.targetInstanceId === candidate.instanceId, isDeepStrictEqual(op.input.targetRelease, candidate.targetRelease),
+    ].every(Boolean);
 }

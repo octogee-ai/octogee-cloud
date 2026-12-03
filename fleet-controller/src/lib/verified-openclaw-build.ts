@@ -1,7 +1,7 @@
 import { readGatewayArtifactInStore, type GatewayStateReader } from "@octogee/core/gateway-live-release";
 import { guestReleaseInstalled, immutableGuestImageRef } from "@octogee/core/isolated-gateway-lifecycle";
 import { timestampMillis } from "@octogee/core/timestamps";
-import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
+import { PARKED_DURABLE_REBUILD_ROLLBACK_FENCE, readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import type { FleetRegistryRecord, GatewayRoot } from "@octogee/core/platform-state";
 import type { FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
@@ -216,4 +216,28 @@ async function observeClusterGatewayPod(
   if (active.length !== 1 || snapshot.observedPodUids.length !== 1) return null;
   const [pod] = active;
   return pod?.gatewayContainerRunning && (pod.ready || held) ? pod : null;
+}
+
+export async function readVerifiedRollbackSource(
+  store: GatewayStateReader, gatewayId: string, expected: {
+    operationId: string; ownerSlug: string; instanceId: string; lastStartedAt: number;
+    release: number; payloadHash: string; openclawSourceSha: string;
+  }, now: number,
+): Promise<boolean> {
+  const [root, runtime, artifact] = await Promise.all([
+    store.gateways.roots.get(gatewayId), store.fleetRegistry.get(gatewayId),
+    readGatewayArtifactInStore(store, gatewayId, expected.release),
+  ]);
+  if (!root || !runtime || !artifact || !runtime.vm) return false;
+  if (![
+    root.gatewayClass === "isolated", runtime.runtime === "gce-vm",
+    root.runtimeRestartFence?.kind === PARKED_DURABLE_REBUILD_ROLLBACK_FENCE, root.runtimeRestartFence?.attemptId === expected.operationId,
+    root.desiredStatus === "running", root.desiredRelease === expected.release, root.liveRelease === expected.release,
+    runtime.release === expected.release, runtime.vm.instanceId === expected.instanceId,
+    (runtime.vm.startedAt ?? 0) >= expected.lastStartedAt,
+    artifact.openclawSourceSha === expected.openclawSourceSha, releasePayloadHash(artifact) === expected.payloadHash,
+    servingHeartbeatMatches(runtime, expected.openclawSourceSha, false, now), freshStartedHeartbeat(runtime, now),
+    runtime.heartbeat.mountedCustomers.length === 1, runtime.heartbeat.mountedCustomers[0] === expected.ownerSlug,
+  ].every(Boolean)) return false;
+  return observationMatchesImage(root, artifact, observedVmGatewayImage(artifact, runtime, now), runtime);
 }
