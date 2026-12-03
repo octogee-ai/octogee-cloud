@@ -116,16 +116,18 @@ export async function prepareCanonicalPluginRoots(
     gatewayClass: GatewayClass;
     openclawDir: string;
     openclawConfigPath: string;
+    durableRebuildHeld?: boolean;
   },
 ): Promise<void> {
   if (options.gatewayClass === GATEWAY_CLASS_SHARED) return;
   const configDir = path.dirname(options.openclawConfigPath);
   if (configDir === options.openclawDir) return;
 
+  const unversionedHeldConfig = options.durableRebuildHeld && !deps.fs.lstat(path.join(configDir, ".git"));
   let quarantineDir = "";
   for (const runtimeName of CANONICAL_RUNTIME_ROOTS) {
     const runtimeRoot = path.join(configDir, runtimeName);
-    if (options.gatewayClass === GATEWAY_CLASS_ISOLATED) {
+    if (options.gatewayClass === GATEWAY_CLASS_ISOLATED && !unversionedHeldConfig) {
       await checkTrackedRuntimeRootConflict(deps, configDir, runtimeName);
       ensureGitExcludeEntry(deps.fs, configDir, runtimeName);
     }
