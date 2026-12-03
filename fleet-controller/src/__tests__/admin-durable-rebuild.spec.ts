@@ -49,6 +49,7 @@ function root(gatewayId: string, lease = { leaseId: "one", generation: 1 }) {
 
 function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget = true, shared = false, owner = false, environment = false) {
   const now = Date.now();
+  let observedNow: number | undefined;
   const sourceManifest: ReleaseDigestManifest = environment ? {
     ...manifest, sourceSha: "1".repeat(40), openclawSourceSha: "2".repeat(40), openclawVersion: "2026.11.13",
     surfaces: { ...manifest.surfaces, gateway: { "octogee-gateway": digest("4"), "octogee-gateway-builder": digest("5"), "gateway-edge": digest("6") } },
@@ -106,14 +107,22 @@ function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget
   const releaseAuthority = { resolveManifest: vi.fn(async () => manifest) } as unknown as CentralReleaseAuthority;
   const app = express().use(express.json());
   app.use((req, _res, next) => { req.uid = req.get("x-test-operator") ?? "operator"; next(); });
-  const deps = { store, releaseEnvironment: "test" as const, releaseAuthority, verifyPreflight };
+  const deps = { store, releaseEnvironment: "test" as const, releaseAuthority, verifyPreflight, now: () => observedNow ?? Date.now() };
   addAdminDurableRebuildRoutes(app, deps);
   const ownerRouter = express.Router();
   addOwnerDurableRebuildRoutes(ownerRouter, deps);
   app.use("/owner", ownerRouter);
   const call = (action: "prepare" | "preview" | "confirm" | "wake", body: Record<string, unknown> = selection) =>
     request(app).post(`/users/${uid}/durable-rebuild/${action}`).send(body);
-  return { app, store, call, verifyPreflight, runtime, sourcePayloadHash };
+  const advanceClock = async (time: number) => {
+    observedNow = time;
+    const source = (await store.fleetRegistry.get(from))!;
+    await store.fleetRegistry.patch(from, {
+      heartbeat: { ...source.heartbeat, lastHeartbeatAt: time },
+      vmImages: { ...source.vmImages!, observedAt: time },
+    });
+  };
+  return { app, store, call, verifyPreflight, runtime, sourcePayloadHash, advanceClock };
 }
 
 describe("durable rebuild operator admission", () => {
@@ -404,7 +413,7 @@ describe("automatic environment Builder release", () => {
   const compatible = { ...evidence, skippedSettings: [] };
 
   async function environmentFixture(compatibility: DurableRebuildCompatibility, manualPreview = false, different = true) {
-    const { app, store, runtime, sourcePayloadHash } = fixture(compatibility, manualPreview, false, true, different);
+    const { app, store, runtime, sourcePayloadHash, advanceClock } = fixture(compatibility, manualPreview, false, true, different);
     const call = () => request(app).post(`/users/${uid}/durable-rebuild/environment`).send({
       sourceSha: selection.sourceSha, manifestDigest: selection.manifestDigest, sourceGatewayId: from,
       sourceAssignmentEpoch: 4, sourcePayloadHash,
@@ -420,7 +429,7 @@ describe("automatic environment Builder release", () => {
           source: "projects/local/zones/us-central1-a/disks/target-home", sizeGb: 20, diskType: "pd-balanced" },
       } } } as never);
     };
-    return { call, installed, store };
+    return { call, installed, store, advanceClock };
   }
 
   it("queues one durable rebuild on clean preflight and reads back terminal failure without retrying", async () => {
@@ -463,6 +472,41 @@ describe("automatic environment Builder release", () => {
     });
     const result = await call().expect(409);
     expect(result.body.error).toContain("owner release selection");
+  });
+
+  it("allows one cooled-down retry of an expired uninstalled candidate only after retirement finishes", async () => {
+    const { call, store, advanceClock } = await environmentFixture(compatible);
+    const first = (await call().expect(202)).body.toGatewayId;
+    const finishExpiry = async (destination: string) => {
+      const root = (await store.gateways.roots.get(destination))!;
+      const completedAt = root.createdAt + 31 * 60_000;
+      await advanceClock(completedAt);
+      await expect(scheduleExpiredRebuildCandidateRetirement(store, root, await store.fleetRegistry.get(destination),
+        completedAt)).resolves.toBe(true);
+      const operationId = `expired-rebuild-preparation-${destination}`;
+      await store.journal.operations.patch(operationId, { status: "succeeded", completedAt });
+      return completedAt;
+    };
+    const completedAt = await finishExpiry(first);
+    expect((await call().expect(202)).body.status).toBe("blocked");
+    await advanceClock(completedAt + 31 * 60_000);
+    const second = (await call().expect(202)).body.toGatewayId;
+    expect(second).not.toBe(first);
+    expect(second).toBeTypeOf("string");
+    await advanceClock(await finishExpiry(second) + 31 * 60_000);
+    expect((await call().expect(202)).body.status).toBe("blocked");
+    expect(await store.gateways.assignments.get(from, uid)).toMatchObject({ state: "serving", epoch: 4 });
+  });
+
+  it("does not treat a receipt for different installed source bytes as the same rebuild", async () => {
+    const { call, store } = await environmentFixture(compatible);
+    await store.journal.operations.create({
+      id: "old-environment-attempt", kind: "migrate-user", status: "failed", origin: "automatic",
+      createdBy: "product", createdAt: 1, startedAt: 2, completedAt: 3, inputUid: uid, steps: [],
+      input: { environmentBuilderRollout: true, fromGatewayId: from, expectedSourceEpoch: 4, sourcePayloadHash: "f".repeat(64),
+        sourceSha: manifest.sourceSha, manifestDigest: manifest.manifestDigest },
+    });
+    expect((await call().expect(202)).body.status).toBe("preparing");
   });
 
   it("refuses the legacy environment deploy before appending a different-build release", async () => {

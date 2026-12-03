@@ -324,15 +324,22 @@ async function chooseCandidateGateway(transaction: PlatformStateTransaction, inp
   slug: string;
   sizingTier: ReturnType<typeof candidateSizing>["sizingTier"];
   environment?: true;
+  now: number;
 }) {
   for (let attempt = 0; ; attempt += 1) {
     const identity = attempt === 0 ? input.identity : [...input.identity, attempt];
     const { candidateId, allocation } = candidateAllocationIdentity(identity, input.lease, input.environment);
     const gatewayId = isolatedGatewayId(input.slug, allocation.generation, candidateId, input.sizingTier);
-    if (input.environment) return { gatewayId, allocation };
     const existing = await transaction.gateways.roots.get(gatewayId);
     const expiredClaim = expiredRebuildPreparationRetirementId(gatewayId);
     if (existing?.desiredStatus !== "retired" || existing.retirementClaim?.operationId !== expiredClaim) return { gatewayId, allocation };
+    if (input.environment) {
+      const retirement = await transaction.journal.operations.get(expiredClaim);
+      if (attempt !== 0 || existing.liveRelease !== null || retirement?.status !== "succeeded" ||
+          typeof retirement.completedAt !== "number" || !durableRebuildPreparationExpired(retirement.completedAt, input.now)) {
+        return { gatewayId, allocation };
+      }
+    }
   }
 }
 
@@ -349,6 +356,11 @@ async function verifyScopedPreparationSource(tx: PlatformStateTransaction, reque
   requireActiveBuilderOwner(owner.user, owner.assignment, owner.source);
   const build = await verifyActiveOwnerBuild(tx, owner.source, now);
   if (build.payloadHash !== request.sourcePayloadHash) throw new RebuildRequestError(409, "The active Builder release has changed");
+}
+
+function preparationIdentity(request: CandidatePreparation, assignment: GatewayAssignment, sizingKey: string) {
+  const common = [request.uid, assignment.gatewayId, assignment.epoch, request.manifestDigest, sizingKey];
+  return request.environmentBuilderRollout && request.sourcePayloadHash ? [...common, request.sourcePayloadHash] : common;
 }
 
 async function prepareCandidate(deps: AdminDurableRebuildDeps,
@@ -374,8 +386,8 @@ async function prepareCandidate(deps: AdminDurableRebuildDeps,
     const sizingKey = identity.sourcePodUid ? request.sizingProfile : source?.sizingProfile;
     const { sizingTier, sizingKey: key } = candidateSizing(sizingKey, config);
     const { gatewayId, allocation } = await chooseCandidateGateway(tx, {
-      identity: [uid, sourceGatewayId, sourceAssignmentEpoch, manifestDigest, key], lease: user.activationLease,
-      slug, sizingTier, environment: request.environmentBuilderRollout,
+      identity: preparationIdentity(request, assignment, key),
+      lease: user.activationLease, slug, sizingTier, environment: request.environmentBuilderRollout, now: (deps.now ?? Date.now)(),
     });
     const targetRelease = { release: 1, openclawSourceSha, payloadHash };
     const scope = { uid, sourceGatewayId, sourceAssignmentEpoch, payloadHash, allocation };
@@ -567,7 +579,7 @@ async function enqueueRebuild(deps: AdminDurableRebuildDeps, req: Request, selec
     if (previewKey(current, compatibility) !== operationId) throw new RebuildRequestError(409, "The source or destination has changed");
     if (selected.environmentBuilderRollout && await findEnvironmentRebuild(tx, {
       uid: selected.uid, sourceSha: selected.sourceSha, manifestDigest: selected.manifestDigest,
-      expectedSource: { gatewayId: current.fromGatewayId, epoch: current.expectedSourceEpoch },
+      expectedSource: { gatewayId: current.fromGatewayId, epoch: current.expectedSourceEpoch }, sourcePayloadHash: current.sourcePayloadHash,
     })) throw new RebuildRequestError(409, "This environment rebuild has already been journaled");
     const active = await tx.journal.operations.listForUid(selected.uid, { kind: PLACEMENT_MIGRATION_KIND, statuses: ["pending", "running"] });
     if (active.some(operation => operation.id !== operationId)) throw new RebuildRequestError(409, "The owner already has an active migration");
@@ -661,12 +673,13 @@ async function wakePinnedRebuild(deps: AdminDurableRebuildDeps, req: Request, in
 }
 
 async function findEnvironmentRebuild(tx: Pick<PlatformStateTransaction, "journal">,
-  request: Pick<CandidatePreparation, "uid" | "expectedSource" | "sourceSha" | "manifestDigest">) {
-  const { uid, expectedSource, sourceSha, manifestDigest } = request;
+  request: Pick<CandidatePreparation, "uid" | "expectedSource" | "sourceSha" | "manifestDigest" | "sourcePayloadHash">) {
+  const { uid, expectedSource, sourceSha, manifestDigest, sourcePayloadHash } = request;
   const operations = await tx.journal.operations.listForUid(uid, { kind: PLACEMENT_MIGRATION_KIND });
   return operations.find(operation => operation.input.environmentBuilderRollout === true &&
     operation.input.fromGatewayId === expectedSource?.gatewayId && operation.input.expectedSourceEpoch === expectedSource?.epoch &&
-    operation.input.sourceSha === sourceSha && operation.input.manifestDigest === manifestDigest);
+    operation.input.sourceSha === sourceSha && operation.input.manifestDigest === manifestDigest &&
+    operation.input.sourcePayloadHash === sourcePayloadHash);
 }
 
 async function readEnvironmentBuilderDisposition(deps: AdminDurableRebuildDeps, request: ReturnType<typeof preparation>) {
@@ -687,10 +700,11 @@ async function readEnvironmentBuilderDisposition(deps: AdminDurableRebuildDeps, 
     if (build.payloadHash !== request.sourcePayloadHash) throw new RebuildRequestError(409, failure);
     if (build.openclawSourceSha !== openclawSourceSha) {
       const { sizingKey, sizingTier } = candidateSizing(source?.sizingProfile, await tx.config.orchestrator.get());
-      const { candidateId, allocation } = candidateAllocationIdentity(
-        [request.uid, assignment.gatewayId, assignment.epoch, manifestDigest, sizingKey], user.activationLease, true,
-      );
-      return { status: "different" as const, toGatewayId: isolatedGatewayId(user.slug!, allocation.generation, candidateId, sizingTier) };
+      const { gatewayId } = await chooseCandidateGateway(tx, {
+        identity: [request.uid, assignment.gatewayId, assignment.epoch, manifestDigest, sizingKey, build.payloadHash],
+        lease: user.activationLease, slug: user.slug!, sizingTier, environment: true, now: (deps.now ?? Date.now)(),
+      });
+      return { status: "different" as const, toGatewayId: gatewayId };
     }
     await requireNoOtherPreparedDestination(tx, request.uid, assignment.gatewayId);
     const builderTag = artifact.profileImages ? dualReadIsolatedProfileImage(artifact.profileImages).imageTag : "";
@@ -700,11 +714,17 @@ async function readEnvironmentBuilderDisposition(deps: AdminDurableRebuildDeps, 
   });
 }
 
+function environmentPreparationBlocked(target: GatewayRoot, now: number): boolean {
+  return target.desiredStatus !== "running" || durableRebuildPreparationExpired(target.createdAt, now);
+}
+
 async function environmentBuilderRebuild(deps: AdminDurableRebuildDeps, journal: ReturnType<typeof createAdminFleetMutationRunner>,
   req: Request, input: CandidatePreparation, toGatewayId: string) {
   const { uid, sourceSha, manifestDigest } = input;
   const target = await deps.store.gateways.roots.get(toGatewayId);
-  if (target && durableRebuildPreparationExpired(target.createdAt, (deps.now ?? Date.now)())) return { status: "blocked" };
+  if (target && environmentPreparationBlocked(target, (deps.now ?? Date.now)())) {
+    return { status: "blocked" };
+  }
   if (!target) {
     const prepared = await journal({
       req, what: "prepare environment Builder release", why: "the environment release requires a fresh Builder runtime",
