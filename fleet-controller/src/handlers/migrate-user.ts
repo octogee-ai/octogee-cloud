@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from "node:util";
 import { armAutomaticSharedRebuild, beginAutomaticSharedExclusion, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion,
   reserveAutomaticSharedRebuild, saveAutomaticSharedRebuild, setAutomaticSharedSourceRollback, DurableRebuildApprovalChangedError, SharedRetirementJournalMissingError, SharedRebuildRetryRefused, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
-import { compareVerifiedOpenClawBuilds, type CompareInstalledOpenClaw, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
+import { compareVerifiedOpenClawBuilds, type CompareInstalledOpenClaw, type RebuildProof, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
 import type { DisklessSharedRecoveryInput, DisklessSharedRestore, readDisklessActivationWriterExcluded } from "@octogee/core/fleet-state";
 import type { FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
 import { DISKLESS_ACTIVATION_WRITER_EXCLUDED } from "@octogee/shared/types/isolated-operation-ids";
@@ -181,7 +181,7 @@ export interface MigrateUserDeps {
   readGatewaySystemConfigCommit: (gatewayId: string) => Promise<string | null>;
   compareInstalledOpenClaw?: CompareInstalledOpenClaw;
   readSharedOpenClawLaunch?: (pod: NonNullable<VerifiedOpenClawBuild["observedSharedPod"]>) => Promise<string | null>;
-  readOpenClawBuild: (gatewayId: string, release: number, allowHeldTarget?: boolean, rebuildTarget?: { phase: "held" | "restoring"; migrationId?: string }) => Promise<VerifiedOpenClawBuild | null>;
+  readOpenClawBuild: (gatewayId: string, release: number, allowHeldTarget?: boolean, rebuildTarget?: RebuildProof) => Promise<VerifiedOpenClawBuild | null>;
 
   commitCutover: (commit: CutoverCommit & { automatic?: boolean }) => Promise<void>;
 
@@ -2905,15 +2905,29 @@ async function runDisklessSharedReturn(deps: MigrateUserDeps, op: Operation, ctx
   }
 }
 
-async function assertPlannedTargetBuild(deps: MigrateUserDeps, input: DurableRebuildRequest, phase: "held" | "restoring" | "retry"): Promise<void> {
+async function assertPlannedTargetBuild(deps: MigrateUserDeps, input: DurableRebuildRequest,
+  phase: "held" | "restoring" | FleetBrokerUserRestoreAuthority,
+): Promise<void> {
   const target = input.targetRelease;
   const migrationId = deps.genMigrationId(input.operationId);
-  const readBuild = (phase: "held" | "restoring") =>
-    deps.readOpenClawBuild(input.toGatewayId, target.release, false, { phase, migrationId });
-  const build = phase === "retry" ? await readBuild("restoring") ?? await readBuild("held") : await readBuild(phase);
+  const readBuild = (proof: RebuildProof) => deps.readOpenClawBuild(input.toGatewayId, target.release, false, proof);
+  const build = typeof phase === "string" ? await readBuild({ phase, migrationId }) :
+    await readBuild({ phase: "restoring", migrationId }) ?? await readBuild({ phase: "held", migrationId }) ??
+    await readBuild({ phase: "resuming", authority: phase, targetInstanceId: input.targetInstanceId });
   if (!build || build.openclawSourceSha !== target.openclawSourceSha || build.payloadHash !== target.payloadHash) {
     throw new Error("durable rebuild target does not prove the selected OpenClaw build");
   }
+}
+
+function plannedRestoreAuthorityMatches(authority: FleetBrokerUserRestoreAuthority | undefined, input: DurableRebuildRequest,
+  migrationId: string, targetEpoch: number,
+): authority is FleetBrokerUserRestoreAuthority {
+  return Boolean(authority && [
+    authority.uid === input.uid, authority.slug === input.slug, authority.gatewayId === input.toGatewayId,
+    authority.fromGatewayId === input.fromGatewayId, authority.operationId === input.operationId,
+    authority.claimStartedAt === input.claimStartedAt, authority.migrationId === migrationId, authority.assignmentEpoch === targetEpoch,
+    authority.phase === "dispatched", authority.freshRuntimeStores === true, authority.expectedSystemConfigCommit === input.approvedConfigRevision,
+  ].every(Boolean));
 }
 
 async function checkpointPlannedSource(
@@ -2981,11 +2995,11 @@ async function restorePlannedDestination(
   }
   if (recovery.restorePending) {
     await ctx.withUserRestoreFence!({ uid, slug, gatewayId, fromGatewayId, assignmentEpoch: recovery.targetEpoch, resume: true }, async () => {
-      await assertPlannedTargetBuild(deps, input, "retry");
       const authority = await deps.readDisklessRestoreAuthority?.({ uid, slug, gatewayId });
-      if (!authority || authority.migrationId !== migrationId || authority.assignmentEpoch !== recovery.targetEpoch) {
+      if (!plannedRestoreAuthorityMatches(authority, input, migrationId, recovery.targetEpoch)) {
         throw new Error("durable rebuild target does not own its dispatched restore");
       }
+      await assertPlannedTargetBuild(deps, input, authority);
       const restored = await reportNativeReturnStep(deps, ctx, "restore-target", () => client.restoreTarget({
         ...scheduleRequest, uid, resume: true, snapshot: { ...snapshot, gatewayId, restoreAuthority: authority, runtimeMutationFenced: true },
         freshRuntimeStores: true, workspaceCommits: recovery.workspaceCommits,
@@ -3059,8 +3073,8 @@ async function runPlannedRebuild(deps: MigrateUserDeps, op: Operation, ctx: Oper
       writers: progress.writers, trackFence: possible => { fencePending = possible; },
     });
     await ctx.assertActiveClaim!(true);
-    const restorePhase = progress.restorePending ? "retry" : "restoring";
-    await assertPlannedTargetBuild(deps, input, progress.reserved ? restorePhase : "held");
+    if (!progress.reserved) await assertPlannedTargetBuild(deps, input, "held");
+    else if (!progress.restorePending) await assertPlannedTargetBuild(deps, input, "restoring");
     const recovery = await reportNativeReturnStep(deps, ctx, "exclude-source-and-reserve", () =>
       rebuild.excludeAndReserve(input, progress.writers.source));
     const output = await restorePlannedDestination(deps, rebuild, input, recovery, ctx);
