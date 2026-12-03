@@ -8,6 +8,7 @@ import {
   buildFleetHealthResponse,
   buildFleetStateResponse,
   openclawProcessReport,
+  permitFreshBuilderRestore,
   cloneRetryDelayMs,
   cloneRetryReady,
   userEnsureRetryReady,
@@ -3053,4 +3054,27 @@ describe("OpenClaw process report", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 10_000);
+});
+
+describe("fresh Builder restore process", () => {
+  it.each(["held", "completing"] as const)("claims exact target completion and permits Native from %s", async (phase) => {
+    const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" };
+    const events: string[] = [];
+    const state: SurgeOpenClawProcessGateState = {
+      ...request, version: 1, podUid: request.targetPodUid, role: "target", mode: "held", phase,
+    };
+    const gate = {
+      status: async () => state,
+      claimTargetCompletion: vi.fn(async () => { events.push("claim"); return state; }),
+      permit: vi.fn(async () => { events.push("permit"); return state; }),
+      releaseTarget: vi.fn(async () => { events.push("release"); return state; }),
+    };
+    await permitFreshBuilderRestore({
+      gate, request,
+      assertHeldConfig: async () => { events.push("config"); },
+      waitForNative: async () => { events.push("healthy"); },
+    });
+    expect(events).toEqual(["config", "claim", "permit", "healthy", "release"]);
+    expect(gate.claimTargetCompletion).toHaveBeenCalledWith(request);
+  });
 });
