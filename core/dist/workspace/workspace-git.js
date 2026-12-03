@@ -5,6 +5,7 @@ import { acquireWorkspaceMutationLeaseSync, projectMutationLeaseGitDir } from ".
 import { GITHUB_PROJECT_METADATA_PATHS, PROJECT_AGENT_WORKSPACE_PARTS, githubCheckpointBranch } from "@octogee/shared/types/project";
 import { findUnsafeGitMetadataEntry, readGitMetadataText } from "../git-metadata.js";
 import { isDuplicateAssetUpload } from "./workspace-manifest-conflict.js";
+import { MANIFEST_OBJECT_SUFFIX } from "../workspace-manifest.js";
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 5_000;
 const GIT_PUSH_TIMEOUT_MS = 60_000;
@@ -186,6 +187,7 @@ const COMMIT_AND_PUSH_DEPS = {
     gitPush,
     gitHeadCommit,
     acquireMutationLease: acquireWorkspaceMutationLeaseSync,
+    checkCleanSynced: checkCleanAndSyncedWithOrigin,
 };
 export async function syncCleanWorkspaceToRemote(customerDir, options) {
     const lease = acquireWorkspaceMutationLeaseSync({
@@ -267,6 +269,9 @@ export async function commitAndPushWorkspace(customerDir, options, deps = COMMIT
     if (!lease)
         return { ok: false, error: { code: "WORKSPACE_BUSY", cwd: customerDir } };
     try {
+        const fastPath = await tryCleanSyncedFastPath(customerDir, options, deps);
+        if (fastPath)
+            return fastPath;
         const prepared = await prepareWorkspaceCommit(customerDir, options);
         if (!prepared.ok)
             return prepared;
@@ -321,6 +326,95 @@ export async function commitAndPushWorkspace(customerDir, options, deps = COMMIT
     finally {
         lease.release();
     }
+}
+async function tryCleanSyncedFastPath(customerDir, options, deps) {
+    if (!options.skipRemoteSyncWhenClean)
+        return null;
+    const checkCleanSynced = deps.checkCleanSynced ?? checkCleanAndSyncedWithOrigin;
+    const clean = await checkCleanSynced(customerDir, { repository: options.repository });
+    if (!clean.ok)
+        return clean;
+    if (!clean.synced)
+        return null;
+    return {
+        ok: true,
+        result: { committed: false, pushed: true, nothingToCommit: true, commit: clean.commit },
+    };
+}
+function expectedRemoteBranchForCleanSync(customerDir, parsed) {
+    const checkpoint = checkpointBranch(customerDir);
+    if (checkpoint) {
+        return parsed.head === checkpoint && parsed.upstream === `origin/${checkpoint}` ? checkpoint : null;
+    }
+    return parsed.upstream.startsWith("origin/") ? parsed.upstream.slice("origin/".length) : null;
+}
+export async function checkCleanAndSyncedWithOrigin(customerDir, options) {
+    const bound = requireCheckoutRepository(customerDir, options.repository);
+    if (!bound.ok)
+        return bound;
+    if (isTrustedGithubUserCheckout(customerDir))
+        return { ok: true, synced: false };
+    const status = await runGit(customerDir, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]);
+    if (!status.ok)
+        return status;
+    const parsed = parsePorcelainV2CleanBranch(status.stdout);
+    if (!parsed)
+        return { ok: true, synced: false };
+    const remoteBranch = expectedRemoteBranchForCleanSync(customerDir, parsed);
+    if (!remoteBranch)
+        return { ok: true, synced: false };
+    const remote = await readRemoteWorkspaceBranch(customerDir, remoteBranch);
+    if (!remote.ok || remote.stdout.trim() !== `${parsed.oid}\trefs/heads/${remoteBranch}`) {
+        return { ok: true, synced: false };
+    }
+    return { ok: true, synced: true, commit: parsed.oid };
+}
+export async function workspaceCommitIsRemoteHead(customerDir, repository, commit) {
+    if (!/^[a-f0-9]{40}$/u.test(commit) || !isTrustedGiteaUserCheckout(customerDir, repository))
+        return false;
+    const branch = githubCheckpointBranch(repository) ?? "main";
+    const remote = await readRemoteWorkspaceBranch(customerDir, branch);
+    return remote.ok && remote.stdout.trim() === `${commit}\trefs/heads/${branch}`;
+}
+export async function readWorkspaceManifestAtCommit(customerDir, commit) {
+    if (!/^[a-f0-9]{40}$/u.test(commit))
+        throw new Error("Workspace manifest requires an exact Git commit");
+    const tree = await runGit(customerDir, ["ls-tree", commit, "--", MANIFEST_OBJECT_SUFFIX]);
+    if (!tree.ok)
+        throw new Error("Workspace manifest tree could not be read");
+    if (tree.stdout === "")
+        return null;
+    const blob = /^100(?:644|755) blob ([a-f0-9]{40})\t\.files\/manifest\.json\n$/u.exec(tree.stdout)?.[1];
+    if (!blob)
+        throw new Error("Workspace manifest is not a regular Git blob");
+    const contents = await runGit(customerDir, ["cat-file", "blob", blob]);
+    if (!contents.ok)
+        throw new Error("Workspace manifest blob could not be read");
+    return contents.stdout;
+}
+function parsePorcelainV2CleanBranch(stdout) {
+    let oid = "";
+    let head = "";
+    let upstream = "";
+    let ab = "";
+    for (const record of stdout.split(NUL)) {
+        if (!record)
+            continue;
+        if (!record.startsWith("# "))
+            return null;
+        if (record.startsWith("# branch.oid "))
+            oid = record.slice("# branch.oid ".length);
+        else if (record.startsWith("# branch.head "))
+            head = record.slice("# branch.head ".length);
+        else if (record.startsWith("# branch.upstream "))
+            upstream = record.slice("# branch.upstream ".length);
+        else if (record.startsWith("# branch.ab "))
+            ab = record.slice("# branch.ab ".length);
+    }
+    if (!FULL_COMMIT_HASH.test(oid) || !head || head === "(detached)" || !upstream || ab !== "+0 -0") {
+        return null;
+    }
+    return { oid, head, upstream };
 }
 async function prepareWorkspaceCommit(customerDir, options) {
     const bound = requireCheckoutRepository(customerDir, options.repository);

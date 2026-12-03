@@ -1,7 +1,7 @@
 import { startGatewayScheduleObserver } from "../lib/gateway-schedule-observer.js";
 import "../src/main.js";
 import { createBrokeredProjectBlobHydrator } from "../lib/project-blob-materialization.js";
-import { persistUserProjects, persistSharedUserFiles, persistAssignedSharedUsers, startProjectAutosave } from "../lib/project-persistence.js";
+import { checkpointBuilderWorkspace, persistUserProjects, persistSharedUserFiles, persistAssignedSharedUsers, startProjectAutosave } from "../lib/project-persistence.js";
 import { createServiceLogger } from "@octogee/shared/server/service-logger";
 const runtimeLogger = createServiceLogger("provisioner");
 import { CONFIG_RELOAD_DEADLINE_MS } from "@octogee/shared/types/fleet-controller";
@@ -161,6 +161,7 @@ export interface FleetControllerRequestedFlushDeps {
   builderSlug: string;
   isolated: boolean;
   flushFiles: (slug: string) => Promise<unknown>;
+  checkpointBuilderWorkspace?: (slug: string) => Promise<unknown>;
   syncBlobs?: (slug: string) => Promise<void>;
   log: (message: string) => void;
   syncSystemConfig?: typeof syncSystemConfigForSlug;
@@ -210,15 +211,30 @@ export function createFleetControllerRequestedFlush(input: FleetControllerReques
         log: input.log,
       });
     }
-    return runGatewayPreStopFlush({
-      gatewayId: input.gatewayId,
-      gatewayClass: input.gatewayClass,
-      flushFiles: () => input.flushFiles(slug),
-      syncBlobs: input.syncBlobs ? () => input.syncBlobs!(slug) : undefined,
-      syncSystemConfig,
-      log: input.log,
-    });
+    return runRequestedFileFlush(input, { slug, reason, syncSystemConfig });
   };
+}
+
+async function runRequestedFileFlush(
+  input: FleetControllerRequestedFlushDeps,
+  { slug, reason, syncSystemConfig }: {
+    slug: string;
+    reason: string;
+    syncSystemConfig: Parameters<typeof runGatewayPreStopFlush>[0]["syncSystemConfig"];
+  },
+) {
+  const strictWorkspace = reason === "builder-durable-rebuild";
+  const flushFiles = strictWorkspace ? input.checkpointBuilderWorkspace : input.flushFiles;
+  if (!flushFiles) throw new Error("Builder workspace checkpoint is unavailable");
+  const receipt = await runGatewayPreStopFlush({
+    gatewayId: input.gatewayId,
+    gatewayClass: input.gatewayClass,
+    flushFiles: () => flushFiles(slug),
+    syncBlobs: input.syncBlobs ? () => input.syncBlobs!(slug) : undefined,
+    syncSystemConfig,
+    log: input.log,
+  });
+  return strictWorkspace && receipt.ok ? { ...receipt, workspaceCheckpoint: true as const } : receipt;
 }
 
 export function createAssignedUserReader(
@@ -422,6 +438,7 @@ async function main(): Promise<void> {
       builderSlug,
       isolated,
       flushFiles: (slug) => flushUserFiles(slug, { persistProjects }),
+      checkpointBuilderWorkspace: isolated ? (slug) => flushUserFiles(slug, { persistProjects: checkpointBuilderWorkspace }) : undefined,
       syncBlobs: isolated
         ? undefined
         : (slug) => blobSyncForSlug(slug, {
