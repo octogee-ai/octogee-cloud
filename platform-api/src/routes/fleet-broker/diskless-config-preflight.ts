@@ -10,6 +10,7 @@ import { portableAgentPreferenceConfig } from "@octogee/shared/types/agent-impor
 import { isValidUsername, projectAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import { readGatewayArtifactInStore } from "@octogee/core/gateway-live-release";
+import { readNativeSchedulerRetirementCustody } from "@octogee/core/placement-migrations";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { gatewayVmPodName } from "@octogee/shared/types/glm";
 import { FORBIDDEN, type GatewayBinding } from "./auth.js";
@@ -243,9 +244,11 @@ async function plannedSharedAuthorizesPreflight(tx: PlatformStateTransaction, bo
   if (!await sourceArtifactMatchesPreflight(tx, input, source, operation?.input.sourceRelease)) return false;
   const saved = record(operation?.sourceRuntimeRecovery);
   const workspace = user?.workspaceCheckpoint;
-  return Boolean(user && assignment && workspace && transfer && [
+  if (!user || !assignment || !workspace || !transfer) return false;
+  const { pendingNativeSchedulerRetirement: _retirement, ...fences } = user.fences;
+  return [
     user.slug === slug, user.gateway?.gatewayId === fromGatewayId, user.fences.migration?.operationId === operationId,
-    unsettledUserFences(user.fences).every(name => name === "migration"), Number(saved.savedAt) <= now, targetAssignment === null,
+    unsettledUserFences(fences).every(name => name === "migration"), Number(saved.savedAt) <= now, targetAssignment === null,
     assignment.state === "quiescing", assignment.slug === slug, assignment.epoch === saved.sourceEpoch,
     assignment.updatedByOperationId === operationId, workspace.gatewayId === fromGatewayId, workspace.assignmentEpoch === assignment.epoch,
     workspace.observedAt >= Number(saved.flushStartedAt), workspace.observedAt <= now,
@@ -254,7 +257,7 @@ async function plannedSharedAuthorizesPreflight(tx: PlatformStateTransaction, bo
     transfer.nativeExport !== undefined, transfer.snapshotAt === saved.savedAt,
     destination.release === targetRelease.release, destination.build === targetRelease.openclawSourceSha,
     artifactMatchesPreflight(artifact, targetRelease),
-  ].every(Boolean));
+  ].every(Boolean) && await readNativeSchedulerRetirementCustody(tx, user) === "confirmed";
 }
 
 async function sourceArtifactMatchesPreflight(

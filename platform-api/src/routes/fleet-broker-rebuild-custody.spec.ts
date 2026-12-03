@@ -191,3 +191,96 @@ describe("Builder rebuild broker custody", () => {
     expect(createBlobSignedUrl).not.toHaveBeenCalled();
   });
 });
+
+const sharedTarget = "shared-18";
+const sharedTargetPod = { uid: "target-cluster-pod", name: "octogee-gateway-shared-18-abc-123" };
+
+async function plannedSharedFixture() {
+  const claimStartedAt = Date.now() - 500;
+  const plannedSharedRestore = { targetPodUid: sharedTargetPod.uid, targetPodName: sharedTargetPod.name };
+  const sharedSourceExclusion = { podUid: "active-shared", excludedAgentIds: ["octogee-alice-coach"] };
+  const authority = {
+    operationId, uid, slug: "alice", gatewayId: sharedTarget, fromGatewayId: source, assignmentEpoch: 2,
+    attemptId: "restore-shared-2", phase: "dispatched", claimStartedAt, dispatchedAt: claimStartedAt + 100,
+    freshRuntimeStores: true, targetRelease: pinned, rebuildActivationScope: null, expectedSystemConfigCommit: sha,
+    plannedSharedRestore, sharedSourceExclusion,
+  };
+  const store = createDocumentFixtureStore({
+    [`gateways/${source}`]: { ...root(source, true), desiredStatus: "draining" },
+    [`gateways/${sharedTarget}`]: root(sharedTarget, true),
+    [`gateways/${sharedTarget}/releases/1`]: { gatewayId: sharedTarget, release: 1, payload, payloadHash: pinned.payloadHash },
+    [`glmGateways/${sharedTarget}`]: {
+      docKind: "runtime", gatewayId: sharedTarget, lifecycle: "serving", release: 1, runtime: "cluster", openclawHealthyBuild: sha,
+      heartbeat: { mountedCustomers: [] }, kubernetes: {
+        status: "ready", totalPods: 1, readyPods: 1, observedAt: claimStartedAt,
+        pods: [sharedTargetPod],
+      },
+    },
+    [`gateways/${source}/assignments/${uid}`]: assignment(source, "quiescing", 1),
+    [`gateways/${sharedTarget}/assignments/${uid}`]: assignment(sharedTarget, "migrating", 2),
+    [`glmOperations/${operationId}`]: {
+      id: operationId, kind: "migrate-user", status: "running", origin: "automatic", startedAt: claimStartedAt,
+      steps: [], inputUid: uid, gatewayId: sharedTarget,
+      input: { uid, userSlug: "alice", fromGatewayId: source, toGatewayId: sharedTarget,
+        source: "continuous-placement-policy", durableRebuild: true, targetRelease: pinned, expectedSourceEpoch: 1,
+        plannedSharedRestore, sourcePodUid: "active-shared" },
+      restoreAttempt: authority,
+      schedulerHandoff: { uid, slug: "alice", fromGatewayId: source, toGatewayId: sharedTarget, migrationId: `mig-${operationId}` },
+    },
+    [`users/${uid}`]: { username: "alice", provisioning: { openclaw: { gatewayId: source, status: "complete",
+      restoreFence: authority, migration: { operationId, state: "migrating", phase: "transferring" } } } },
+    "users/foreign": { username: "betty", provisioning: { openclaw: { gatewayId: source, status: "complete" } } },
+  });
+  await store.secrets.put(uid, { kind: "coach-mattermost", secretId: "coachMattermost", projectId: null,
+    personalToken: "fixture-coach-token", mattermostUserId: "fixture-coach-id", createdAt: claimStartedAt, rotatedAt: null });
+  const targetTenant = { kind: "gateway" as const, saName: "gateway", gatewayId: sharedTarget,
+    podUid: sharedTargetPod.uid, podName: sharedTargetPod.name };
+  const sourceTenant = { ...targetTenant, gatewayId: source, podName: sharedPod, podUid: "active-shared" };
+  const server = (boundTenant = targetTenant, beforeSnapshotLookup?: () => Promise<void>) => {
+    const app = express();
+    app.disable("x-powered-by");
+    app.use(rateLimit({ windowMs: 60_000, limit: 100 }));
+    app.use(express.json());
+    app.use((req, _res, next) => { req.boundTenant = boundTenant; next(); });
+    app.use(createTenantEnforcementMiddleware({ readFlowGateway: async () => null, store, onDenied: async () => {} }));
+    app.use("/internal/fleet", createFleetBrokerRoutes({ store, readRuntimePolicies: async () => {
+      await beforeSnapshotLookup?.();
+      return new Map([[uid, {
+        resolvedPolicy: { modelAccess: "house_only", spendWeekUsd: 10, spendWindowUsd: 2, toolAccess: false, houseFallback: true },
+        contextTemplateKey: "free", contextFilePolicy: { templateKey: "free", removedFiles: [] },
+      }]]);
+    } }));
+    return app;
+  };
+  return { store, server, targetTenant, sourceTenant, authority };
+}
+
+describe("Reserved Shared rebuild user snapshot", () => {
+  it("projects the exact fenced target snapshot while the owner mirror and source authorization stay at the source", async () => {
+    const f = await plannedSharedFixture();
+    const target = await request(f.server()).post("/internal/fleet/user-snapshot").send({ uid }).expect(200);
+    expect(target.body.user).toMatchObject({ uid, gatewayId: sharedTarget, runtimeMutationFenced: true,
+      coachToken: "fixture-coach-token", restoreAuthority: { gatewayId: sharedTarget, operationId, phase: "dispatched",
+        attemptId: f.authority.attemptId, assignmentEpoch: 2, freshRuntimeStores: true, expectedSystemConfigCommit: sha } });
+    const sourceResponse = await request(f.server(f.sourceTenant)).post("/internal/fleet/user-snapshot").send({ uid }).expect(200);
+    expect(sourceResponse.body.user).toMatchObject({ uid, gatewayId: source, coachToken: "fixture-coach-token", runtimeMutationFenced: true });
+    expect(sourceResponse.body.user.restoreAuthority).toBeUndefined();
+    expect((await f.store.users.records.get(uid))?.gateway?.gatewayId).toBe(source);
+  });
+
+  it("refuses foreign users, stale target pods, and an unbound target assignment", async () => {
+    const f = await plannedSharedFixture();
+    const foreign = await request(f.server()).post("/internal/fleet/user-snapshot").send({ uid: "foreign" }).expect(403);
+    const stale = await request(f.server({ ...f.targetTenant, podUid: "old-pod" })).post("/internal/fleet/user-snapshot").send({ uid }).expect(403);
+    await f.store.gateways.assignments.patch(sharedTarget, uid, { updatedByOperationId: "other-operation" });
+    const foreignAssignment = await request(f.server()).post("/internal/fleet/user-snapshot").send({ uid }).expect(403);
+    expect([foreign.body.user, stale.body.user, foreignAssignment.body.user]).toEqual([undefined, undefined, undefined]);
+  });
+
+  it("refuses the snapshot if exact target custody is superseded during the runtime policy lookup", async () => {
+    const f = await plannedSharedFixture();
+    const revoke = vi.fn(async () => { await f.store.users.records.setFence(uid, "restoreFence", { clear: true }); });
+    await request(f.server(f.targetTenant, revoke)).post("/internal/fleet/user-snapshot").send({ uid }).expect(403);
+    expect(revoke).toHaveBeenCalledOnce();
+  });
+});

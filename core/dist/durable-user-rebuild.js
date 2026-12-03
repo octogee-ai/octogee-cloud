@@ -851,6 +851,45 @@ function matchesSharedRetryChild(child, previous) {
         child.input.sharedRebuildRetryOf === op.id, typeof child.input.sharedRebuildRetryAuditId === "string",
     ].every(Boolean);
 }
+function completedRollbackStep(op, name, status) {
+    const steps = op.attemptHistory?.at(-1)?.steps.filter(step => step.name === name) ?? [];
+    const [step] = steps;
+    return steps.length === 1 && step?.status === status && validClaimStart(step.completedAt) ? step.completedAt : undefined;
+}
+function savedRollbackCheckpointMatches(previous, savedAt) {
+    const { op, expectedSourceEpoch } = previous;
+    const saved = op.sourceRuntimeRecovery;
+    const scheduleAt = completedRollbackStep(op, "save-schedules", "done");
+    const sourceAt = completedRollbackStep(op, "save-source", "done");
+    const failedPreflightAt = completedRollbackStep(op, "preflight-target", "failed");
+    const resumeAt = completedRollbackStep(op, "resume-source-scheduler", "done");
+    const flushAt = saved?.flushStartedAt;
+    if (!validClaimStart(scheduleAt) || !validClaimStart(sourceAt) || !validClaimStart(failedPreflightAt) ||
+        !validClaimStart(resumeAt) || !validClaimStart(flushAt) || !validClaimStart(op.startedAt))
+        return false;
+    return [saved?.kind === DURABLE_REBUILD, saved?.sourceEpoch === expectedSourceEpoch, saved?.savedAt === savedAt,
+        saved?.targetPreflight === undefined, matchesHash(saved?.expectedSystemConfigCommit, CONFIG_COMMIT),
+        parseWorkspaceCheckpoint(saved?.workspaceCommits) !== null, op.startedAt <= scheduleAt, scheduleAt <= flushAt,
+        flushAt <= sourceAt, sourceAt <= savedAt, savedAt <= failedPreflightAt, failedPreflightAt <= resumeAt,
+    ].every(Boolean);
+}
+function compensatedScheduleTransferMatches(previous, transfer) {
+    if (!transfer)
+        return isDeepStrictEqual(previous.op.sourceRuntimeRecovery, { sharedSourceRollback: "complete" });
+    const { op, slug, fromGatewayId, toGatewayId } = previous;
+    const migrationId = `mig-${op.id}`;
+    const schedule = parseScheduleCheckpoint(transfer.nativeExport?.snapshot);
+    if (!schedule)
+        return false;
+    return [transfer.migrationId === migrationId, schedule.operationId === migrationId, transfer.slug === slug,
+        transfer.sourceGatewayId === fromGatewayId, transfer.targetGatewayId === toGatewayId,
+        isDeepStrictEqual(transfer.nativeExport?.agentIds, schedule.agentIds), schedule.jobs.every(job => schedule.agentIds.includes(job.agentId)),
+        Array.isArray(transfer.records) && transfer.records.length === 0, Array.isArray(transfer.skipped) && transfer.skipped.length === 0,
+        transfer.restoreAttemptedTo === undefined, transfer.restoreAttemptedAt === undefined, transfer.restoredTo === undefined,
+        transfer.restoredAt === undefined, transfer.restoreFailures === undefined,
+        savedRollbackCheckpointMatches(previous, transfer.snapshotAt),
+    ].every(Boolean);
+}
 async function requireCompensatedSharedAuthority(tx, previous, now, child) {
     await requireClientPlacementOwner(tx);
     const { op, uid, slug, fromGatewayId, toGatewayId, expectedSourceEpoch, sourceRelease, targetRelease, sourcePod, targetPod } = previous;
@@ -864,7 +903,7 @@ async function requireCompensatedSharedAuthority(tx, previous, now, child) {
     const [assignment] = assignments;
     const sourceHeartbeat = sourceRuntime?.heartbeat, targetHeartbeat = targetRuntime?.heartbeat;
     if (!user || !assignment || !sourceHeartbeat || !targetHeartbeat || ![
-        sourceMatches, targetMatches, sourceRoot?.desiredRelease === sourceRelease.release, transfer === null,
+        sourceMatches, targetMatches, sourceRoot?.desiredRelease === sourceRelease.release, compensatedScheduleTransferMatches(previous, transfer),
         active.every(candidate => candidate.id === child?.id),
         assignments.length === 1, assignment.gatewayId === fromGatewayId, assignment.slug === slug, assignment.state === "serving",
         assignment.epoch === expectedSourceEpoch, assignment.updatedByOperationId === op.id, assignment.sharedSurgeForwardRecovery === undefined,

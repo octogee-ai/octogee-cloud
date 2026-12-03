@@ -126,7 +126,17 @@ describe("brokered isolated candidate preflight", () => {
 });
 
 describe("brokered planned Shared config preflight", () => {
-  function fixture() {
+  function fixture({ keepRetirement = false }: { keepRetirement?: boolean } = {}) {
+    const retired = { uid: INPUT.uid, slug: INPUT.slug, returnOperationId: "prior-native-return",
+      migrationId: "mig-prior-native-return", sourceGatewayId: "prior-native", sharedGatewayId: "prior-shared",
+      instanceName: "old-vm", instanceId: "123", zone: "local-a", homeDiskId: "disk-1", homeDiskSource: "disks/home",
+      completedAt: 5_002, cutoverCommittedAt: 5_001 };
+    const homeDisk = { id: retired.homeDiskId, source: retired.homeDiskSource };
+    const evidence = { record: { kind: "migrate-user", status: "succeeded", completedAt: 5_003, cutoverCommittedAt: 5_001,
+      input: { uid: INPUT.uid, fromGatewayId: retired.sourceGatewayId, toGatewayId: retired.sharedGatewayId },
+      schedulerHandoff: { uid: INPUT.uid, slug: INPUT.slug, migrationId: retired.migrationId,
+        fromGatewayId: retired.sourceGatewayId, toGatewayId: retired.sharedGatewayId },
+    } as Record<string, unknown> | null };
     const fromGatewayId = "shared-red";
     const toGatewayId = "shared-blue";
     const artifact = { imageTag: `gateway@sha256:${"e".repeat(64)}`,
@@ -136,17 +146,20 @@ describe("brokered planned Shared config preflight", () => {
     const sourceRelease = { ...targetRelease, openclawSourceSha: sourceArtifact.openclawSourceSha, payloadHash: releasePayloadHash(sourceArtifact) };
     const observedSource = { build: sourceRelease.openclawSourceSha };
     const plannedSharedRestore = { targetPodName: "blue-pod", targetPodUid: "blue-uid" };
-    const input = { ...INPUT, migrationId: "mig-planned", fromGatewayId, targetRelease };
-    const source = { state: "quiescing", epoch: 7, slug: INPUT.slug, updatedByOperationId: "planned" };
+    const operationId = "placement-" + "9".repeat(32);
+    const fences: Record<string, unknown> = { migration: { operationId } };
+    if (keepRetirement) fences.pendingNativeSchedulerRetirement = retired;
+    const input = { ...INPUT, migrationId: `mig-${operationId}`, fromGatewayId, targetRelease };
+    const source = { state: "quiescing", epoch: 7, slug: INPUT.slug, updatedByOperationId: operationId };
     const root = (id: string) => ({ gatewayClass: "shared", desiredStatus: id === fromGatewayId ? "draining" : "running", liveRelease: 1, desiredRelease: 1 });
     const tx = {
-      journal: { operations: { get: vi.fn(async () => ({ status: "running", kind: "migrate-user",
+      journal: { operations: { get: vi.fn(async (id: string) => id === retired.returnOperationId ? evidence.record : ({ status: "running", kind: "migrate-user",
         createdAt: 9_999, startedAt: input.claimStartedAt, origin: "automatic", input: { source: "continuous-placement-policy",
           durableRebuild: true, uid: INPUT.uid, fromGatewayId, toGatewayId, userSlug: INPUT.slug, expectedSourceEpoch: 7,
           sourcePodUid: "red-uid", sourcePodName: "red-pod", plannedSharedRestore, sourceRelease, targetRelease },
         sourceRuntimeRecovery: { kind: "durable-rebuild", savedAt: 10_050, expectedSystemConfigCommit: COMMIT, sourceEpoch: 7, flushStartedAt: 10_010, workspaceCommits: { workspace: COMMIT } },
       })) } },
-      users: { records: { get: vi.fn(async () => ({ slug: INPUT.slug, gateway: { gatewayId: fromGatewayId }, fences: { migration: { operationId: "planned" } },
+      users: { records: { get: vi.fn(async () => ({ uid: INPUT.uid, slug: INPUT.slug, gateway: { gatewayId: fromGatewayId }, fences, home: { homeDisk },
         workspaceCheckpoint: { gatewayId: fromGatewayId, assignmentEpoch: 7, observedAt: 10_020, commits: { workspace: COMMIT } } })) },
         scheduleTransfers: { get: vi.fn(async () => ({ migrationId: input.migrationId, sourceGatewayId: fromGatewayId,
           slug: INPUT.slug, targetGatewayId: toGatewayId, nativeExport: { agentIds: [], snapshot: {} }, snapshotAt: 10_050 })) } },
@@ -169,7 +182,7 @@ describe("brokered planned Shared config preflight", () => {
     mocks.git.mockImplementation(async (_org, endpoint: string) => endpoint.endsWith("/branches/main")
       ? { commit: { id: COMMIT } } : { type: "file", encoding: "base64", content: Buffer.from(JSON.stringify(desired)).toString("base64") });
     mocks.git.mockClear();
-    return { run, result, source, input, observedSource };
+    return { run, result, source, input, observedSource, evidence, fences };
   }
 
   it("denies a replacement pod and a serving source before opening Gitea", async () => {
@@ -188,6 +201,39 @@ describe("brokered planned Shared config preflight", () => {
     expect(result).toEqual({ status: 200, body: { configRevision: COMMIT, agentIds: ["octogee-alice-coach"], desired: {
       agents: { entries: { "octogee-alice-coach": { name: "Alice", identity: { name: "Alice", emoji: "🐙" } } } },
     } } });
+  });
+
+  it("reads the portable config for a retry child with a proved dormant native retirement", async () => {
+    const { run, result, fences } = fixture({ keepRetirement: true });
+    await run();
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ configRevision: COMMIT, agentIds: ["octogee-alice-coach"] });
+    expect(fences.pendingNativeSchedulerRetirement).toHaveProperty("returnOperationId", "prior-native-return");
+  });
+
+  it.each(["missing journal", "late retirement", "independent fence"] as const)(
+    "refuses %s before opening the private config", async failure => {
+      const { run, result, evidence, fences } = fixture({ keepRetirement: true });
+      if (failure === "missing journal") evidence.record = null;
+      if (failure === "late retirement") evidence.record = { ...evidence.record, completedAt: 5_001 };
+      if (failure === "independent fence") fences.restoreFence = {};
+      await run();
+      expect(result.status).toBe(403);
+      expect(mocks.git).not.toHaveBeenCalled();
+    },
+  );
+
+  it("reproves the dormant native journal before returning preferences after the Gitea read", async () => {
+    const { run, result, evidence } = fixture({ keepRetirement: true });
+    mocks.git.mockImplementation(async (_org, endpoint: string) => {
+      if (endpoint.endsWith("/branches/main")) return { commit: { id: COMMIT } };
+      evidence.record = null;
+      return { type: "file", encoding: "base64", content: Buffer.from(JSON.stringify(desired)).toString("base64") };
+    });
+    await run();
+    expect(mocks.git).toHaveBeenCalled();
+    expect(result.status).toBe(403);
+    expect(result.body).not.toHaveProperty("desired");
   });
 
   it("denies a changed installed source build in the same pod before opening Gitea", async () => {
