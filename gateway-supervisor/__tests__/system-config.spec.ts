@@ -2330,62 +2330,62 @@ describe("Isolated prelaunch config", () => {
 describe("projected system_config checkpoint", () => {
   it.each(["held-seed", "wrong-revision", "unexpected-file", "effects-enabled", "symlinked-seed"] as const)(
     "retains only an authorized checkout while preserving the live %s", async (scenario) => {
-    const root = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-config-projection-retain-"));
-    const remote = path.join(root, "source");
-    const openclawDir = path.join(root, "target");
-    const checkout = systemConfigDir(openclawDir);
-    const runtimeFile = systemConfigPath(openclawDir);
-    const backup = path.join(checkout, "openclaw.json.bak.1");
-    const desired = { agents: { defaults: { thinkingDefault: "high" } } };
-    const baseline = { cron: { enabled: scenario === "effects-enabled" },
-      agents: { entries: { "octogee-unmatched-route": {}, "octogee-alice-coach": {} } } };
-    const git = (cwd: string, argv: string[]) => execFileSync("git", argv, {
-      cwd, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8",
-    }).trim();
-    try {
-      fs.mkdirSync(remote);
-      git(remote, ["init", "--initial-branch=main"]);
-      writeJson(path.join(remote, "openclaw.json"), desired);
-      fs.writeFileSync(path.join(remote, ".gitignore"), "*.bak*\nopenclaw.json.last-good\n");
-      writeJson(path.join(remote, ".octogee.json"), { schemaVersion: CURRENT_SYSTEM_CONFIG_SCHEMA_VERSION });
-      git(remote, ["add", "openclaw.json", ".gitignore", ".octogee.json"]);
-      git(remote, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-m", "source"]);
-      const revision = git(remote, ["rev-parse", "HEAD"]);
-      writeJson(runtimeFile, baseline);
-      writeJson(backup, baseline);
-      await disableSystemConfigWatch(openclawDir, "alice", { runtimeProjection: true });
-      const original = fs.readFileSync(runtimeFile);
-      if (scenario === "unexpected-file") fs.writeFileSync(path.join(checkout, "private-untracked"), "known only to the target");
-      if (scenario === "symlinked-seed") {
-        fs.unlinkSync(runtimeFile);
-        fs.symlinkSync(backup, runtimeFile);
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-config-projection-retain-"));
+      const remote = path.join(root, "source");
+      const openclawDir = path.join(root, "target");
+      const checkout = systemConfigDir(openclawDir);
+      const runtimeFile = systemConfigPath(openclawDir);
+      const backup = path.join(checkout, "openclaw.json.bak.1");
+      const desired = { agents: { defaults: { thinkingDefault: "high" } } };
+      const baseline = { cron: { enabled: scenario === "effects-enabled" },
+        agents: { entries: { "octogee-unmatched-route": {}, "octogee-alice-coach": {} } } };
+      const git = (cwd: string, argv: string[]) => execFileSync("git", argv, {
+        cwd, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8",
+      }).trim();
+      try {
+        fs.mkdirSync(remote);
+        git(remote, ["init", "--initial-branch=main"]);
+        writeJson(path.join(remote, "openclaw.json"), desired);
+        fs.writeFileSync(path.join(remote, ".gitignore"), "*.bak*\nopenclaw.json.last-good\n");
+        writeJson(path.join(remote, ".octogee.json"), { schemaVersion: CURRENT_SYSTEM_CONFIG_SCHEMA_VERSION });
+        git(remote, ["add", "openclaw.json", ".gitignore", ".octogee.json"]);
+        git(remote, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.com", "commit", "-m", "source"]);
+        const revision = git(remote, ["rev-parse", "HEAD"]);
+        writeJson(runtimeFile, baseline);
+        writeJson(backup, baseline);
+        await disableSystemConfigWatch(openclawDir, "alice", { runtimeProjection: true });
+        const original = fs.readFileSync(runtimeFile);
+        if (scenario === "unexpected-file") fs.writeFileSync(path.join(checkout, "private-untracked"), "known only to the target");
+        if (scenario === "symlinked-seed") {
+          fs.unlinkSync(runtimeFile);
+          fs.symlinkSync(backup, runtimeFile);
+        }
+        vi.mocked(gitExec).mockImplementation((cwd, argv) => {
+          if (argv[0] === "clone") return git(cwd, ["clone", remote, argv[2]!]);
+          if (argv[0] === "ls-remote") return git(cwd, ["ls-remote", remote, "refs/heads/main"]);
+          return git(cwd, argv);
+        });
+        const read = (commit: string) => readDurableConfigForProjection("alice", commit, openclawDir, {
+          retainCheckout: true, heldRebuild: true,
+        });
+        if (scenario === "held-seed") {
+          expect(read(revision)).toEqual(desired);
+          expect(git(checkout, ["rev-parse", "HEAD"])).toBe(revision);
+          expect(git(checkout, ["show", "HEAD:openclaw.json"])).toEqual(expect.stringContaining("high"));
+          expect(fs.readFileSync(path.join(checkout, ".octogee.json"))).toEqual(fs.readFileSync(path.join(remote, ".octogee.json")));
+          expect(read(revision)).toEqual(desired);
+          fs.writeFileSync(path.join(checkout, ".gitignore"), "unproven local edit");
+          expect(() => read(revision)).toThrow("durable metadata");
+        } else {
+          expect(() => read(scenario === "wrong-revision" ? "c".repeat(40) : revision)).toThrow();
+          expect(fs.existsSync(path.join(checkout, ".git"))).toBe(false);
+        }
+        expect(fs.readFileSync(runtimeFile)).toEqual(original);
+        expect(fs.readFileSync(backup)).toEqual(original);
+      } finally {
+        vi.mocked(gitExec).mockReset().mockReturnValue("ok");
+        fs.rmSync(root, { recursive: true, force: true });
       }
-      vi.mocked(gitExec).mockImplementation((cwd, argv) => {
-        if (argv[0] === "clone") return git(cwd, ["clone", remote, argv[2]!]);
-        if (argv[0] === "ls-remote") return git(cwd, ["ls-remote", remote, "refs/heads/main"]);
-        return git(cwd, argv);
-      });
-      const read = (commit: string) => readDurableConfigForProjection("alice", commit, openclawDir, {
-        retainCheckout: true, heldRebuild: true,
-      });
-      if (scenario === "held-seed") {
-        expect(read(revision)).toEqual(desired);
-        expect(git(checkout, ["rev-parse", "HEAD"])).toBe(revision);
-        expect(git(checkout, ["show", "HEAD:openclaw.json"])).toEqual(expect.stringContaining("high"));
-        expect(fs.readFileSync(path.join(checkout, ".octogee.json"))).toEqual(fs.readFileSync(path.join(remote, ".octogee.json")));
-        expect(read(revision)).toEqual(desired);
-        fs.writeFileSync(path.join(checkout, ".gitignore"), "unproven local edit");
-        expect(() => read(revision)).toThrow("durable metadata");
-      } else {
-        expect(() => read(scenario === "wrong-revision" ? "c".repeat(40) : revision)).toThrow();
-        expect(fs.existsSync(path.join(checkout, ".git"))).toBe(false);
-      }
-      expect(fs.readFileSync(runtimeFile)).toEqual(original);
-      expect(fs.readFileSync(backup)).toEqual(original);
-    } finally {
-      vi.mocked(gitExec).mockReset().mockReturnValue("ok");
-      fs.rmSync(root, { recursive: true, force: true });
-    }
     },
   );
 
@@ -2415,10 +2415,15 @@ describe("projected system_config checkpoint", () => {
       git(checkout, ["config", "user.name", "Fixture"]);
       git(checkout, ["config", "user.email", "fixture@example.com"]);
       writeJson(configPath, desired);
-      git(checkout, ["add", "openclaw.json"]);
+      const trackedCompanion = "owner-metadata.md";
+      const companionContents = "Already tracked in the accepted revision";
+      fs.writeFileSync(path.join(checkout, trackedCompanion), companionContents);
+      git(checkout, ["add", "openclaw.json", trackedCompanion]);
       git(checkout, ["commit", "-m", "seed"]);
       git(checkout, ["push", "origin", "main"]);
       const revision = git(checkout, ["rev-parse", "HEAD"]);
+      fs.rmSync(path.join(checkout, trackedCompanion));
+      expect(git(checkout, ["status", "--porcelain"])).toBe(`D ${trackedCompanion}`);
       const env = withUserClaim({ OPENCLAW_DIR: openclawDir, GATEWAY_CLASS: "isolated", GATEWAY_ID: "builder-test", API_PUBLIC_URL: "https://api.example.test" }, "alice");
       reconcilePlatformInvariants(baseline, env);
       assertPlatformInvariants(baseline, env);
@@ -2446,6 +2451,7 @@ describe("projected system_config checkpoint", () => {
       expect(JSON.parse(git(remote, ["show", "main:openclaw.json"]))).toEqual({
         agents: { defaults: { thinkingDefault: "high" }, entries: { [agent]: { name: "Edited" } } },
       });
+      expect(git(remote, ["show", `main:${trackedCompanion}`])).toBe(companionContents);
       expect(JSON.parse(fs.readFileSync(configPath, "utf8"))).toEqual(edited);
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
