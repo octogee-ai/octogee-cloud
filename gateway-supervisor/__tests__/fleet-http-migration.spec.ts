@@ -6133,7 +6133,8 @@ describe("createResumeHandler", () => {
     expect(await invoke(createResumeHandler(deps), { ...identity, phase: "ensure-process" })).toBe(401);
     const freshResume = createFreshTargetResumeHandler(deps);
     expect(await invoke(freshResume, { ...identity, phase: "activate" }, false)).toBe(401);
-    expect(await invoke(freshResume, { ...identity, phase: "check-support" })).toBe(200);
+    expect(await invoke(freshResume, { ...identity, assignmentEpoch: 0, phase: "check-support" })).toBe(200);
+    expect(await invoke(freshResume, { ...identity, assignmentEpoch: 0, phase: "activate" })).toBe(400);
     expect(order).toEqual([]);
     expect(await invoke(freshResume, { ...identity, phase: "ensure-process" })).toBe(200);
     expect(adapter.resumeUser).not.toHaveBeenCalled();

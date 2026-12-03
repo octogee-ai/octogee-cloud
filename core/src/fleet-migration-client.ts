@@ -452,12 +452,13 @@ function createFreshTargetResumer(
   postSignedJson: <Response>(request: SignedGatewayPost) => Promise<Response>, timeoutMs: number,
 ): MigrationClient["resumeFreshTarget"] {
   return async ({ migrationId, gatewayId, transportId, slug, phase, assignmentEpoch }) => {
-    const response = await postSignedJson<{ resumed?: boolean; migrationId?: string; slug?: string; phase?: string; assignmentEpoch?: number }>({
+    const response = await postSignedJson<{ resumed?: boolean; supported?: boolean; migrationId?: string; slug?: string; phase?: string; assignmentEpoch?: number }>({
       transportId: transportId ?? gatewayId, path: `/resume-fresh-target/${gatewayId}`,
       gatewayId, migrationId, body: { migrationId, slug, phase, assignmentEpoch }, timeoutMs,
       jobId: gatewayScopedJobId(`resume-fresh-target/${migrationId}`, gatewayId),
     });
-    if (response.resumed !== true || response.migrationId !== migrationId || response.slug !== slug ||
+    const acknowledged = phase === "check-support" ? response.supported === true : response.resumed === true;
+    if (!acknowledged || response.migrationId !== migrationId || response.slug !== slug ||
         response.phase !== phase || response.assignmentEpoch !== assignmentEpoch) {
       throw new Error("Fresh Builder resume acknowledgement did not match");
     }
