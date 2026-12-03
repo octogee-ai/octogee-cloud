@@ -1,13 +1,15 @@
 import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import { unsettledUserFences } from "@octogee/core/fleet-state";
 import type { FleetRegistryRecord, PlatformStateStore, PlatformUserRecord, Revision, UserDeletionJob } from "@octogee/core/platform-state";
+import { PARKED_STATUSES } from "../vm-lifecycle.js";
+import { isUserGatewayRetirementProof } from "./user-ops/user-gateway-retirement.js";
 import { retiredSourceScope } from "./rebuild-source-retirement.js";
 import { userDeletionRetirementOperationId } from "./user-ops/user-gateway-retirement.js";
 
 function stoppedBuilderOwner(runtime: FleetRegistryRecord): string | undefined {
   const { vm } = runtime;
   if (!vm?.instanceId ||
-      !/^\d+$/u.test(vm.instanceId) || !["SUSPENDED", "TERMINATED"].includes(vm.status ?? "")) return;
+      !/^\d+$/u.test(vm.instanceId) || !PARKED_STATUSES.has(vm.status ?? "")) return;
   try {
     const candidate = readDurableRebuildCandidateHome(runtime);
     const retired = retiredSourceScope(runtime);
@@ -27,11 +29,10 @@ function unassignedOwnerDeletion(user: PlatformUserRecord | null): string | unde
 }
 
 function deletionRetiredGateway(job: UserDeletionJob | null, uid: string, gatewayId: string, retiredAt: number): boolean {
-  if (!job || job.uid !== uid || job.version !== 1 || !job.requestedBy || !["suspending", "hibernating"].includes(job.status)) return false;
+  if (!job || job.uid !== uid || job.version !== 1 || typeof job.requestedBy !== "string" || !job.requestedBy.length || !["suspending", "hibernating"].includes(job.status)) return false;
   const proof = job.retiredGatewayProofs?.[gatewayId];
-  if (!proof || proof.gatewayId !== gatewayId || proof.operationId !== userDeletionRetirementOperationId(job.deletionId, gatewayId)) return false;
-  return typeof proof.version === "number" && Number.isSafeInteger(proof.version) && proof.version > 0 &&
-    typeof proof.completedAt === "number" && Number.isSafeInteger(proof.completedAt) && proof.completedAt >= retiredAt;
+  if (!isUserGatewayRetirementProof(proof) || proof.gatewayId !== gatewayId || proof.operationId !== userDeletionRetirementOperationId(job.deletionId, gatewayId)) return false;
+  return Number.isSafeInteger(proof.completedAt) && proof.completedAt >= retiredAt;
 }
 
 export async function isDeletionOwnedBuilderCustody(store: PlatformStateStore, runtime: FleetRegistryRecord, revision: Revision): Promise<boolean> {
