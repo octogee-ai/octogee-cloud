@@ -14,11 +14,11 @@ export async function closeSupersededSharedPlacement(tx: PlatformStateTransactio
   if (pair.targetGatewayId === toGatewayId || pair.targetGatewayId === fromGatewayId ||
       !pair.targetGatewayId.startsWith("shared-") || !Number.isSafeInteger(pair.updatedAt) ||
       pair.updatedAt <= move.createdAt || pair.updatedAt > now) return false;
-  const [source, replacement, assignment] = await Promise.all([
+  const [serving, replacement] = await Promise.all([
     verifiedSharedPlacementSource(tx, move, scope), tx.gateways.roots.get(pair.targetGatewayId),
-    tx.gateways.assignments.get(fromGatewayId, uid),
   ]);
-  if (source?.desiredStatus !== "draining" || replacement?.gatewayClass !== "shared" || replacement.desiredStatus !== "running" ||
+  const assignment = serving?.assignment;
+  if (serving?.source.desiredStatus !== "draining" || replacement?.gatewayClass !== "shared" || replacement.desiredStatus !== "running" ||
       replacement.runtimeRestartFence || replacement.retirementClaim || !replacement.liveRelease ||
       replacement.liveRelease !== replacement.desiredRelease || !assignment ||
       assignment.updatedByOperationId === move.id || !Number.isSafeInteger(assignment.epoch) || assignment.epoch < 0) return false;
