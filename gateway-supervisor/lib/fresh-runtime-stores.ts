@@ -133,8 +133,8 @@ export async function prepareFreshRuntimeUserAgentAnchors(input: {
   };
 }
 
-export async function assertHeldFreshConfig(restoredSlug?: string): Promise<void> {
-  const config = JSON.parse(await fs.readFile(OPENCLAW_CONFIG, "utf8")) as {
+export function assertHeldRestoreConfigContents(contents: string, restoredSlug?: string): void {
+  const config = JSON.parse(contents) as {
     cron?: { enabled?: boolean };
     channels?: Record<string, { enabled?: boolean; accounts?: Record<string, { enabled?: boolean }> }>;
   };
@@ -146,4 +146,8 @@ export async function assertHeldFreshConfig(restoredSlug?: string): Promise<void
         Object.values(channel.accounts ?? {}).some(account => account.enabled !== false))) {
     throw new Error("Fresh isolated restore requires a held gateway with its expected roster and all effects disabled");
   }
+}
+
+export async function assertHeldFreshConfig(restoredSlug?: string): Promise<void> {
+  assertHeldRestoreConfigContents(await fs.readFile(OPENCLAW_CONFIG, "utf8"), restoredSlug);
 }

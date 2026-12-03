@@ -1705,7 +1705,9 @@ async function restoreBrokerUserConfigPreferences(
   const commit = opts.expectedSystemConfigCommit;
   if (!commit) return;
   const configPath = OPENCLAW_CONFIG;
-  const accepted = readDurableConfigForProjection(slug, commit, OPENCLAW_DIR, { retainCheckout: isolatedGateway });
+  const accepted = readDurableConfigForProjection(slug, commit, OPENCLAW_DIR, {
+    retainCheckout: isolatedGateway, heldRebuild: isolatedGateway && opts.freshRuntimeStores === true,
+  });
   const desired = portableAgentPreferenceConfig(accepted, agentIds, isolatedGateway);
   const contents = await fsp.readFile(configPath, "utf8");
   const baseline = asRecord(JSON.parse(contents));
