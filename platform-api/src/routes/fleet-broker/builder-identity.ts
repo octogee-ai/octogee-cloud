@@ -40,12 +40,13 @@ async function podHostedIsolatedCaller(reader: Pick<PlatformStateRepositories, "
 
 const BOOT_MODE_REFUSED = Symbol("boot mode refused");
 
-function heldCandidateCanBoot(
+export function heldCandidateCanBoot(
   bound: GatewayBinding, runtime: FleetRegistryRecord | null, candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>,
   root: { ownerUid: string; status: string; restartFence: unknown; release: number | null },
 ): boolean {
   return Boolean(computerCaller(bound) && candidate.home && candidate.instanceId === bound.podUid &&
     runtime?.runtime === "gce-vm" && runtime.vm?.instanceId === bound.podUid && candidate.uid === root.ownerUid &&
+    candidate.sourceGatewayId !== bound.gatewayId && (bound.ownerUid === undefined || bound.ownerUid === candidate.uid) &&
     root.status === "running" && !root.restartFence && root.release === candidate.targetRelease.release);
 }
 

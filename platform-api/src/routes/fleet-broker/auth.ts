@@ -1,3 +1,4 @@
+import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import { gatewayKeyOwnerId } from "@octogee/core/gitea-naming";
 import { heldNativeReturnBlocksOwnerDestination } from "@octogee/core/fleet-state";
 import type { PlatformUserRecord, GatewayAssignment, GatewayRoot, PlatformStateRepositories, PlatformStateStore, Stored } from "@octogee/core/platform-state";
@@ -62,6 +63,7 @@ export async function findAssignedOrInboundMigratingOrConfiguredUserByAgentId(
   podName: string | undefined,
   agentId: string,
 ): Promise<Stored<PlatformUserRecord> | null> {
+  if (readDurableRebuildCandidateHome(await store.fleetRegistry.get(gatewayId))?.phase === "preparing") return null;
   const admitted = await findAssignedOrInboundMigratingUserByAgentId(store, gatewayId, agentId);
   if (admitted) return admitted;
 
@@ -79,13 +81,18 @@ export async function findAssignedOrInboundMigratingOrConfiguredUserByAgentId(
     })) ?? null;
 }
 
+async function readUnheldGatewayForCredentials(store: PlatformStateRepositories, gatewayId: string): Promise<Stored<GatewayRoot> | null> {
+  const [gateway, runtime] = await Promise.all([store.gateways.roots.get(gatewayId), store.fleetRegistry.get(gatewayId)]);
+  return readDurableRebuildCandidateHome(runtime)?.phase === "preparing" ? null : gateway;
+}
+
 export async function configuredUserSlugCredentialBootstrapAllowed(
   store: PlatformStateRepositories,
   gatewayId: string,
   podName: string | undefined,
   slug: string,
 ): Promise<boolean> {
-  const gateway = await store.gateways.roots.get(gatewayId);
+  const gateway = await readUnheldGatewayForCredentials(store, gatewayId);
   const root = projectGatewayDesiredRootForGateway(gateway ?? undefined, gatewayId);
   if (!root) return false;
   const uid = root.ownerUid;
@@ -225,7 +232,7 @@ export async function configuredUserNpmSubject(
 ): Promise<{ uid: string } | null> {
   if (!bound.podUid) return null;
   const [gateway, assignments] = await Promise.all([
-    store.gateways.roots.get(bound.gatewayId),
+    readUnheldGatewayForCredentials(store, bound.gatewayId),
     store.gateways.assignments.list(bound.gatewayId),
   ]);
   const ownerUid = configuredUserNpmOwnerUid({ gatewayData: gateway ?? undefined, bound, slug });
@@ -273,7 +280,7 @@ export async function readIsolatedRuntimeStateScope(
   store: PlatformStateRepositories,
   input: { gatewayId: string; podName: string | undefined; slug: string },
 ): Promise<IsolatedRuntimeStateScope | null> {
-  const gateway = (await store.gateways.roots.get(input.gatewayId)) ?? undefined;
+  const gateway = (await readUnheldGatewayForCredentials(store, input.gatewayId)) ?? undefined;
   const config = projectGatewayMutableConfigForGateway(gateway, input.gatewayId);
   const uid = config?.ownerUid;
   const allocation = config?.allocation;

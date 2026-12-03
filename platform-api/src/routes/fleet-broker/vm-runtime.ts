@@ -1,3 +1,5 @@
+import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
+import { heldCandidateCanBoot } from "./builder-identity.js";
 import { builderActivateOperationId } from "@octogee/shared/types/isolated-operation-ids";
 import { CHECKPOINT_CURSOR_HEADER, createVmCheckpointWaiter, vmCheckpointCursor, vmRuntimeCheckpointSignal } from "../../lib/vm-checkpoint-watch.js";
 import type { PlatformUserRecord, FleetRegistryRecord, GatewayRoot, PlatformStateRepositories } from "@octogee/core/platform-state";
@@ -173,6 +175,51 @@ async function respondVmCheckpointWait(
   }
 }
 
+async function heldRuntimeCheckpointSignal(
+  store: PlatformStateRepositories, bound: GatewayBinding, observation: FleetRegistryRecord | undefined, res: Response,
+): Promise<GatewayVmRuntimeResponse["homeCheckpoint"] | false | undefined> {
+  const candidate = readDurableRebuildCandidateHome(observation);
+  if (candidate?.phase !== "preparing") return undefined;
+  const root = await store.gateways.roots.get(bound.gatewayId);
+  if (!root || root.ownerUid === null || root.gatewayClass !== "isolated" || root.retirementClaim != null ||
+      !heldCandidateCanBoot(bound, observation ?? null, candidate, {
+        ownerUid: root.ownerUid, status: root.desiredStatus, restartFence: root.runtimeRestartFence, release: root.desiredRelease,
+      })) {
+    res.status(403).json(FORBIDDEN);
+    return false;
+  }
+  if (observation?.vmHome?.restoreCheckpoint !== undefined) {
+    res.status(409).json({ error: "unexpected_rebuild_home_restore_checkpoint" });
+    return false;
+  }
+  return { requestedAt: null, completedAt: null, deferScheduled: true };
+}
+
+async function readRuntimeBundleCheckpoint(
+  store: PlatformStateRepositories, bound: GatewayBinding,
+  { observation, bundle }: { observation: FleetRegistryRecord | undefined; bundle: GatewayVmRuntimeResponse["bundle"] },
+  req: Request, res: Response,
+): Promise<GatewayVmRuntimeResponse | null> {
+  const held = await heldRuntimeCheckpointSignal(store, bound, observation, res);
+  if (held === false) return null;
+  if (held) {
+    if (bundle.homeRestoreCheckpoint !== undefined) {
+      res.status(409).json({ error: "unexpected_rebuild_home_restore_checkpoint" });
+      return null;
+    }
+    return { bundle, homeCheckpoint: held };
+  }
+  const home = observation?.vmHome;
+  const restoreCheckpoint = validatedHomeRestore(home, res);
+  if (restoreCheckpoint === null) return null;
+  const deferScheduled = objectBody(req).checkScheduledHomeCheckpoint === true && !homeCheckpointOutstanding(home) &&
+    await shouldDeferScheduledVmCheckpoint(store, bound, observation);
+  return {
+    bundle: { ...bundle, ...(restoreCheckpoint ? { homeRestoreCheckpoint: restoreCheckpoint } : {}) },
+    homeCheckpoint: { ...vmRuntimeCheckpointSignal(home), ...(deferScheduled ? { deferScheduled: true } : {}) },
+  };
+}
+
 export function installVmRuntimeRoutes(router: Router, deps: ResolvedFleetBrokerRouteDeps): void {
   const { store } = deps;
   const waitForChange = createVmCheckpointWaiter(store);
@@ -197,15 +244,8 @@ export function installVmRuntimeRoutes(router: Router, deps: ResolvedFleetBroker
     if (!(await recordVmImageReport(deps, req, res, bound))) return;
     if (!(await recordVmPreemptionNotice(deps, req, res, bound, observation))) return;
     if (!(await recordVmDiskReport(deps, req, res, bound, observation))) return;
-    const home = observation?.vmHome;
-    const restoreCheckpoint = validatedHomeRestore(home, res);
-    if (restoreCheckpoint === null) return;
-    const deferScheduled = objectBody(req).checkScheduledHomeCheckpoint === true &&
-      !homeCheckpointOutstanding(home) && await shouldDeferScheduledVmCheckpoint(store, bound, observation);
-    const response: GatewayVmRuntimeResponse = {
-      bundle: { ...bundle, ...(restoreCheckpoint ? { homeRestoreCheckpoint: restoreCheckpoint } : {}) },
-      homeCheckpoint: { ...vmRuntimeCheckpointSignal(home), ...(deferScheduled ? { deferScheduled: true } : {}) },
-    };
+    const response = await readRuntimeBundleCheckpoint(store, bound, { observation, bundle }, req, res);
+    if (!response) return;
     const checkpointCursor = vmCheckpointCursor(observation, bound.podUid);
     if (checkpointCursor !== null) res.set(CHECKPOINT_CURSOR_HEADER, checkpointCursor);
     res.set("cache-control", "no-store");

@@ -1,7 +1,7 @@
 import { isBlobObjectVersion } from "@octogee/shared/types/fleet-broker";
 import { Router } from "express";
 import { MANIFEST_OBJECT_SUFFIX } from "@octogee/core/workspace-manifest";
-import { freshRebuildBlobReader } from "./fresh-runtime-stores.js";
+import { readFreshRebuildRestoreSubject } from "./fresh-runtime-stores.js";
 import { requireAssignedSlug } from "./auth.js";
 import type { ResolvedFleetBrokerRouteDeps } from "./deps.js";
 import { finiteNonNegative, objectBody, runBrokered } from "./shared.js";
@@ -121,7 +121,7 @@ function installBlobMaterializationRoute(router: Router, deps: ResolvedFleetBrok
   router.post("/blob/materialization/read-url", async (req, res) => {
     const body = objectBody(req);
     const workspace = body.workspace === true;
-    const assigned = await requireAssignedSlug(deps.store, req, res, !workspace, (bound, slug) => freshRebuildBlobReader(deps.store, bound, slug));
+    const assigned = await requireAssignedSlug(deps.store, req, res, !workspace, (bound, slug) => readFreshRebuildRestoreSubject(deps.store, bound, slug));
     if (!assigned) return;
     const relativePath = validBlobRelativePath(body.path);
     const size = body.size;

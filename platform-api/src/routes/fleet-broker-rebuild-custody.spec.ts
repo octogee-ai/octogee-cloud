@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { gatewayVmPodName } from "@octogee/shared/types/glm";
+import { configuredUserPreparationAllowed } from "../lib/user-preparation.js";
 import { createTenantEnforcementMiddleware } from "../middleware/tenant-enforcement.js";
 import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 
@@ -27,7 +28,7 @@ const disk = { projectId: "test-project", zone: "test-zone", name: "target-home"
   source: "projects/test-project/zones/test-zone/disks/target-home", sizeGb: 10, diskType: "pd-balanced" };
 const restore = {
   operationId, uid, slug: "alice", gatewayId: target, fromGatewayId: source, assignmentEpoch: 2,
-  attemptId: "restore-2", phase: "dispatched", claimStartedAt: now, freshRuntimeStores: true,
+  attemptId: "restore-2", phase: "dispatched", claimStartedAt: now, dispatchedAt: now + 1, freshRuntimeStores: true,
   targetRelease: pinned, rebuildActivationScope: null, expectedSystemConfigCommit: sha,
   durableRebuildHomePromotion: { sourceHome: null, targetHome: disk, sourcePodUid: "active-shared", targetInstanceId: podUid },
 };
@@ -36,7 +37,8 @@ function root(gatewayId: string, shared: boolean) {
     gatewayId, createdAt: 1, createdBy: "test", updatedAt: 1, updatedBy: "test", latestRelease: 1,
     desiredRelease: 1, liveRelease: 1, desiredStatus: "running", configSchemaVersion: 1,
     gatewayClass: shared ? "shared" : "isolated", imageProfile: shared ? "standard" : "isolated",
-    profile: null, ownerUid: shared ? null : uid, builderSlug: shared ? null : "alice",
+    profile: null, sizingTier: null, gcpProject: null, gatewayContainerSecurityContext: null,
+    serviceAccountName: null, serviceAccount: null, builderAccess: null, modelBrokerLimits: null, ownerUid: shared ? null : uid, builderSlug: shared ? null : "alice",
   };
 }
 
@@ -57,6 +59,7 @@ function fixture({ checkpoint = false, stalePod = false, genericPreparation = fa
     [`glmGateways/${source}`]: { docKind: "runtime", gatewayId: source, lifecycle: "serving", release: 1, heartbeat: { mountedCustomers: [mounted] } },
     [`glmGateways/${target}`]: { docKind: "runtime", gatewayId: target, lifecycle: "provisioning", release: 1, runtime: "gce-vm",
       vm: { status: "RUNNING", instanceId: podUid, startedAt: now - 1000 },
+      vmInstance: { ownerUid: uid, builderSlug: "alice" },
       vmImages: { instanceId: podUid, observedAt: now - (staleImages ? 2000 : 500), containers },
       vmHome: { durableRebuildCandidate: { phase: "preparing", uid, sourceGatewayId: source, sourceAssignmentEpoch: 1,
         targetRelease: pinned, instanceId: podUid, home: disk } },
@@ -65,11 +68,12 @@ function fixture({ checkpoint = false, stalePod = false, genericPreparation = fa
     ...(multiple ? { [`gateways/${source}/assignments/other`]: { ...assignment(source, "serving", 1), uid: "other", slug: "betty" } } : {}),
     ...(!genericPreparation ? {
       [`gateways/${target}/assignments/${uid}`]: assignment(target, "migrating", 2),
-      [`glmOperations/${operationId}`]: { id: operationId, kind: "migrate-user", status: "running", startedAt: now, steps: [],
+      [`glmOperations/${operationId}`]: { id: operationId, kind: "migrate-user", status: "running", startedAt: now, steps: [], inputUid: uid, gatewayId: target,
         input: { uid, userSlug: "alice", fromGatewayId: source, toGatewayId: target, durableRebuild: true, targetRelease: pinned, targetInstanceId: podUid, expectedSourceEpoch: 1 },
-        restoreAttempt: restore },
+        restoreAttempt: restore,
+        schedulerHandoff: { uid, slug: "alice", fromGatewayId: source, toGatewayId: target, migrationId: `mig-${operationId}:scheduler:1:claim:${now}` } },
     } : {}),
-    [`users/${uid}`]: { username: "alice", provisioning: { openclaw: { gatewayId: source,
+    [`users/${uid}`]: { username: "alice", provisioning: { openclaw: { gatewayId: source, status: "complete",
       ...(!genericPreparation ? { restoreFence: foreignFence ? { ...restore, attemptId: "foreign" } : restore } : {}) } } },
   };
   const store = createDocumentFixtureStore(docs);
@@ -105,6 +109,33 @@ describe("Builder rebuild broker custody", () => {
     await request(app).post("/internal/fleet/system-config-status")
       .send({ gatewayId: source, revisionId: source, status: { state: "clean", acceptedCommit: sha } }).expect(204);
     expect((await store.fleetRegistry.get(source))?.heartbeat.configStatus?.acceptedCheckpoint).toBeUndefined();
+  });
+
+  it("denies ordinary owner bootstrap and full snapshots before assignment but admits the dispatched fresh restore", async () => {
+    const cold = fixture({ genericPreparation: true });
+    const bootstrap = (app: ReturnType<typeof fixture>["app"]) => request(app).post("/internal/fleet/configured-builder-bootstrap")
+      .send({ gatewayId: target, revisionId: target, slug: "alice" });
+    const snapshot = (app: ReturnType<typeof fixture>["app"]) =>
+      request(app).post("/internal/fleet/user-snapshot").send({ gatewayId: target, uid });
+    await bootstrap(cold.app).expect(404);
+    await snapshot(cold.app).expect(403);
+    const dispatched = fixture();
+    await bootstrap(dispatched.app).expect(404);
+    const response = await snapshot(dispatched.app).expect(200);
+    expect(response.body.user).toMatchObject({
+      uid, gatewayId: target, runtimeMutationFenced: true,
+      restoreAuthority: { phase: "dispatched", gatewayId: target, freshRuntimeStores: true, expectedSystemConfigCommit: sha },
+    });
+    expect((await dispatched.store.users.records.get(uid))?.gateway?.gatewayId).toBe(source);
+    await snapshot(fixture({ stalePod: true }).app).expect(403);
+  });
+
+  it("denies generic workspace preparation and NPM credentials on a held candidate during a running restore", async () => {
+    const { app, store } = fixture();
+    const bound = { kind: "gateway" as const, gatewayId: target, podName, podUid, ownerUid: uid };
+    await expect(configuredUserPreparationAllowed(store, bound, "alice", uid)).resolves.toBe(false);
+    await request(app).post("/internal/fleet/npm-registry-credentials")
+      .send({ gatewayId: target, slug: "alice" }).expect(403);
   });
 
   it("authorizes exact cold-candidate pre-ack blob materialization, without opening ordinary download or another tenant", async () => {

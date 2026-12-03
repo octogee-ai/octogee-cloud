@@ -70,6 +70,24 @@ describe("POST /internal/fleet/vm-runtime", () => {
     expect(requested.body.homeCheckpoint).toEqual({ requestedAt: 50, completedAt: null });
   });
 
+  it("keeps the exact held candidate cold-boot bundle and suppresses every ordinary checkpoint request", async () => {
+    const root = { gatewayId: "b-x", gatewayClass: "isolated", desiredStatus: "running", desiredRelease: 1, latestRelease: 1,
+      ownerUid: "uid-bob", builderSlug: "bob" };
+    const candidate = { phase: "preparing", uid: "uid-bob", sourceGatewayId: "old-builder", sourceAssignmentEpoch: 3, instanceId: "4242",
+      targetRelease: { release: 1, payloadHash: "b".repeat(64), openclawSourceSha: "c".repeat(40) },
+      home: { projectId: "test", zone: "us-central1-a", name: "fresh-home", id: "772", sizeGb: 20, diskType: "pd-balanced",
+        source: "projects/test/zones/us-central1-a/disks/fresh-home" } };
+    const home = { checkpointRequestedAt: 5_000, durableRebuildCandidate: candidate };
+    const docs = { [BUNDLE]: bundle, [RUNTIME]: runtime({ vm: { instanceId: "4242" }, vmHome: home }), "gateways/b-x": root };
+    const exact = { ...vmBound, podName: "octogee-gateway-b-x-vm-4242" };
+    expect((await post(appWith(docs, exact)).expect(200)).body).toEqual({
+      bundle, homeCheckpoint: { requestedAt: null, completedAt: null, deferScheduled: true },
+    });
+    await post(appWith(docs, { ...exact, podUid: "9332" })).expect(403);
+    const restoreCheckpoint = { name: "20260905T101500Z.tar.gz", size: 2048, sha256: "a".repeat(64), instanceId: "previous", completedAt: 1000 };
+    await post(appWith({ ...docs, [RUNTIME]: runtime({ vm: { instanceId: "4242" }, vmHome: { ...home, restoreCheckpoint } }) }, exact)).expect(409);
+  });
+
   it("defers scheduled checkpoints for the exact owner activation until placement commits", async () => {
     const root = {
       gatewayId: "b-x", gatewayClass: "isolated", desiredStatus: "running", desiredRelease: 1, latestRelease: 1,

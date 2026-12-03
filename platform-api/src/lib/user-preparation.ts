@@ -1,3 +1,4 @@
+import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import type { FleetRegistryRecord, PlatformStateRepositories } from "@octogee/core/platform-state";
 import { gatewayVmPodName, resolveGatewayRuntime } from "@octogee/shared/types/glm";
 import { configuredUserCredentialBootstrapAllowed } from "@octogee/core/gateway-live-release";
@@ -30,7 +31,7 @@ export async function configuredUserPreparationAllowed(
   ]);
   const sourceGatewayId = user?.gateway?.gatewayId;
   if (!sourceGatewayId || sourceGatewayId === bound.gatewayId || user.slug !== slug) return false;
-  if (!runtime || !preparationRuntimeMatches(runtime, bound, slug, ownerUid)) return false;
+  if (!runtime || readDurableRebuildCandidateHome(runtime)?.phase === "preparing" || !preparationRuntimeMatches(runtime, bound, slug, ownerUid)) return false;
   const matching = operations.filter((operation) => preparationOperationMatches(operation as unknown as Record<string, unknown>, operation.id, { ownerUid, sourceGatewayId, targetGatewayId: bound.gatewayId, slug }));
   return matching.length === 1;
 }

@@ -1,7 +1,7 @@
 import express from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
-import { VM_HOME_CHECKPOINT_KEEP, VM_HOME_CHECKPOINT_MAX_BYTES, type GatewayVmHomeCheckpoint } from "@octogee/shared/types/glm";
+import { gatewayVmPodName, VM_HOME_CHECKPOINT_KEEP, VM_HOME_CHECKPOINT_MAX_BYTES, type GatewayVmHomeCheckpoint } from "@octogee/shared/types/glm";
 import { gcsBlobStore } from "../lib/runtime-blob-store.js";
 import { VmHomeCheckpointError, type VmHomeStore } from "../lib/vm-home-checkpoint.js";
 import type { BoundTenant } from "../lib/sa-to-tenant.js";
@@ -57,6 +57,17 @@ function glmDoc(overrides: Record<string, unknown> = {}): Record<string, unknown
 
 const current: GatewayVmHomeCheckpoint = { name: CHECKPOINT_NAME, size: 2048, sha256: SHA, instanceId: "4141", completedAt: NOW - 60_000 };
 
+const candidateDisk = { projectId: "test", zone: "us-central1-a", name: "fresh-home", id: "777",
+  source: "projects/test/zones/us-central1-a/disks/fresh-home", sizeGb: 20, diskType: "pd-balanced" };
+const candidateTarget = { release: 1, payloadHash: "b".repeat(64), openclawSourceSha: "c".repeat(40) };
+const freshVmBound = { ...vmBound, podName: gatewayVmPodName("b-x", "4242") };
+function candidateObservation(overrides: Record<string, unknown> = {}, vmHome: Record<string, unknown> = {}) {
+  return glmDoc({ vmHome: { ...vmHome, durableRebuildCandidate: {
+    phase: "preparing", uid: "uid-bob", sourceGatewayId: "source-builder", sourceAssignmentEpoch: 3,
+    instanceId: "4242", home: candidateDisk, targetRelease: candidateTarget, ...overrides,
+  } } });
+}
+
 function harness(input: {
   docs?: Record<string, Record<string, unknown>>;
   bound?: BoundTenant | null;
@@ -96,6 +107,80 @@ function harness(input: {
 }
 
 describe("vm-home checkpoint routes", () => {
+  it("signals a cold held VM to boot a fresh home without reading, signing or mutating the owner's checkpoint", async () => {
+    const h = harness({ bound: freshVmBound,
+      docs: { "glmGateways/b-x": candidateObservation() },
+      store: { readCurrent: vi.fn(async () => current) },
+    });
+    await h.post("download-url", {}).expect(404);
+    await h.post("checkpoint-url", { size: 2048 }).expect(403);
+    await h.post("commit", { name: CHECKPOINT_NAME, size: 2048, sha256: SHA }).expect(403);
+    await h.post("prune", {}).expect(403);
+    expect(h.store.readCurrent).not.toHaveBeenCalled();
+    expect(h.store.commit).not.toHaveBeenCalled();
+    expect(h.store.prune).not.toHaveBeenCalled();
+    expect(h.createBlobSignedUrl).not.toHaveBeenCalled();
+  });
+
+  it.each([{ instanceId: "4444" }, { uid: "foreign" }, { sourceGatewayId: "b-x" }])(
+    "fails closed when candidate custody does not match: %#", async changed => {
+      const h = harness({ bound: freshVmBound, docs: { "glmGateways/b-x": candidateObservation(changed) },
+        store: { readCurrent: vi.fn(async () => current) } });
+      await h.post("download-url", {}).expect(403);
+      expect(h.store.readCurrent).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses a conflicting explicit checkpoint on the held fresh disk", async () => {
+    const h = harness({ bound: freshVmBound,
+      docs: { "glmGateways/b-x": candidateObservation({}, { restoreCheckpoint: current }) },
+      store: { readCurrent: vi.fn(async () => current) },
+    });
+    await h.post("download-url", {}).expect(409);
+    expect(h.store.readCurrent).not.toHaveBeenCalled();
+  });
+
+  it("preserves ordinary checkpoint recovery while excluding the source VM's implicit checkpoint after promotion", async () => {
+    const previous = harness({ bound: freshVmBound, docs: { "glmGateways/b-x": candidateObservation({ phase: "promoted" }) },
+      store: { readCurrent: vi.fn(async () => current) } });
+    await previous.post("download-url", {}).expect(404);
+    expect(previous.createBlobSignedUrl).not.toHaveBeenCalled();
+    const own = harness({ bound: freshVmBound, docs: { "glmGateways/b-x": candidateObservation({ phase: "promoted" }) },
+      store: { readCurrent: vi.fn(async () => ({ ...current, instanceId: "4242" })) } });
+    await own.post("download-url", {}).expect(200);
+    expect(own.createBlobSignedUrl).toHaveBeenCalledOnce();
+  });
+
+  it("admits the exact authorized checkpoint from the former promoted VM only on the currently bound replacement", async () => {
+    const saved = { ...current, instanceId: "4242", generation: "23" };
+    const phase = { phase: "promoted" };
+    const rebound = { ...freshVmBound, podUid: "5555", podName: gatewayVmPodName("b-x", "5555") };
+    const guest = { instanceId: "5555" };
+    const docs = (home: ReturnType<typeof candidateObservation>) => ({ "glmGateways/b-x": { ...home, vm: guest } });
+    const withCheckpoint = docs(candidateObservation(phase, { restoreCheckpoint: saved }));
+    const backing = { readCurrent: vi.fn(async () => saved) };
+    const admitted = harness({ docs: withCheckpoint, bound: rebound, store: backing });
+    await admitted.post("download-url", {}).expect(200);
+    expect(admitted.createBlobSignedUrl).toHaveBeenCalledWith(expect.objectContaining({ action: "read", generation: "23" }));
+    const unrequested = harness({ docs: docs(candidateObservation(phase)), bound: rebound, store: backing });
+    await unrequested.post("download-url", {}).expect(404);
+    expect(unrequested.createBlobSignedUrl).not.toHaveBeenCalled();
+    const staleCaller = harness({ docs: withCheckpoint, bound: freshVmBound, store: backing });
+    await staleCaller.post("download-url", {}).expect(403);
+    expect(staleCaller.createBlobSignedUrl).not.toHaveBeenCalled();
+  });
+
+  it("never issues a checkpoint for a malformed or foreign promoted marker", async () => {
+    for (const marker of [{ phase: "promoted", uid: "foreign" }, { phase: "promoted", home: null }]) {
+      const h = harness({ docs: { "glmGateways/b-x": candidateObservation(marker) }, bound: freshVmBound,
+        store: { readCurrent: vi.fn(async () => current) } });
+      const response = await h.post("download-url", {});
+      expect(response.status).toBe(marker.home === null ? 500 : 403);
+      expect(h.store.readCurrent).not.toHaveBeenCalled();
+      expect(h.createBlobSignedUrl).not.toHaveBeenCalled();
+    }
+  });
+
   it("keeps home checkpoint signing on GCS when platform blobs use S3", async () => {
     vi.stubEnv("BLOB_STORE_BACKEND", "s3");
     const signer = vi.spyOn(gcsBlobStore, "signedUrl").mockResolvedValue({
