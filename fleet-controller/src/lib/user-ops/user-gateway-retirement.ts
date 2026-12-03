@@ -55,7 +55,7 @@ type RootFields = Record<string, unknown>;
 
 const USER_DELETION_ACTOR = "customer-deletion-lifecycle";
 
-function retirementOperationId(deletionId: string, gatewayId: string): string {
+export function userDeletionRetirementOperationId(deletionId: string, gatewayId: string): string {
   return `delete-retire-${deletionId}-${gatewayId}`;
 }
 
@@ -98,7 +98,7 @@ async function reconcileOwnedGatewayRetirement(
     await claimRetirement({
       store: input.store,
       gatewayId,
-      operationId: retirementOperationId(input.deletionId, gatewayId),
+      operationId: userDeletionRetirementOperationId(input.deletionId, gatewayId),
       operation: automaticRetirementOperation(input, gatewayId),
       now: input.now,
       updatedBy: USER_DELETION_ACTOR,

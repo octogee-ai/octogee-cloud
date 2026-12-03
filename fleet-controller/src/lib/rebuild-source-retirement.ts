@@ -4,7 +4,7 @@ import type { FleetRegistryRecord, GatewayRoot, OperationRecord, PlatformStateSt
 
 type RebuildRetirementScope = { uid: string; operationId: string; instanceId: string };
 
-function retiredSourceScope(runtime: Pick<FleetRegistryRecord, "vmHome"> | null | undefined): RebuildRetirementScope | null {
+export function retiredSourceScope(runtime: Pick<FleetRegistryRecord, "vmHome"> | null | undefined): RebuildRetirementScope | null {
   if (!readDurableRebuildRetiredHome(runtime)) return null;
   const marker = runtime?.vmHome?.durableRebuildRetiredHome as Partial<RebuildRetirementScope>;
   if (typeof marker.uid !== "string" || !marker.uid || typeof marker.operationId !== "string" ||

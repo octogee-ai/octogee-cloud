@@ -1,0 +1,33 @@
+import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
+import { expect, it } from "vitest";
+import { readTargetedDurableRuntimeGateways } from "../index.js";
+
+const gatewayId = "builder-candidate";
+const uid = "alice";
+const deletionId = "delete-alice";
+function fixture({ jobOwner = uid, status = "SUSPENDED", assigned = false, completedAt = 3, operationId = "delete-retire-delete-alice-builder-candidate" } = {}) {
+  return createDocumentFixtureStore({
+    [`users/${uid}`]: { username: uid, accountLifecycle: { status: "deletion_scheduled", deletionId, eraseAfter: 2 } },
+    [`customerDeletionJobs/${deletionId}`]: { version: 1, uid: jobOwner, status: "hibernating", requestedBy: uid,
+      retiredGatewayProofs: { [gatewayId]: { runtime: "cluster", gatewayId, version: 1, operationId, completedAt } } },
+    [`glmGateways/${gatewayId}`]: { docKind: "runtime", gatewayId, lifecycle: "failed", release: 1, runtime: "gce-vm", retiredAt: 2,
+      vm: { instanceId: "421", status }, vmHome: { durableRebuildCandidate: { uid, phase: "preparing", sourceGatewayId: "builder-old",
+        sourceAssignmentEpoch: 1, targetRelease: { release: 1, payloadHash: "b".repeat(64), openclawSourceSha: "c".repeat(40) } } } },
+    ...(assigned ? { [`gateways/${gatewayId}/assignments/${uid}`]: { uid, slug: uid, gatewayId, epoch: 1, state: "serving", source: "migrate-user" } } : {}),
+  });
+}
+
+it("excludes stopped deletion-owned Builder custody from serving inventory and retains it for erasure", async () => {
+  const store = fixture();
+  await expect(readTargetedDurableRuntimeGateways(store, [gatewayId])).resolves.toEqual({
+    gateways: [], runtimeDocs: [], invalidRootIds: [], strayGlmDocs: [],
+  });
+  expect(await store.fleetRegistry.get(gatewayId)).toMatchObject({ retiredAt: 2 });
+});
+
+it.each([{ jobOwner: "other" }, { status: "RUNNING" }, { assigned: true }, { completedAt: 1 }, { operationId: "unrelated" }])(
+  "refuses an orphan with conflicting custody %j", async options => {
+    const result = await readTargetedDurableRuntimeGateways(fixture(options), [gatewayId]);
+    expect(result.strayGlmDocs.map(doc => doc.id)).toEqual([gatewayId]);
+  },
+);
