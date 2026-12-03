@@ -143,6 +143,28 @@ export interface DurableRebuildPreflightReply {
         reason: "target_rejected";
     }[];
 }
+export declare class SharedRuntimeReentryUnavailableError extends Error {
+    name: string;
+}
+type DurablePreflightAddress = {
+    migrationId: string;
+    gatewayUrl: string;
+    privateKey: string;
+    gatewayId: string;
+    fetch?: typeof globalThis.fetch;
+};
+export declare function assertSharedDurableSourceCapability(input: DurablePreflightAddress & {
+    uid: string;
+    slug: string;
+    sourcePodUid: string;
+    sourceOpenClawSourceSha: string;
+}): Promise<void>;
+export declare function assertSharedFreshRuntimeEligibility(input: DurablePreflightAddress & {
+    uid: string;
+    slug: string;
+    targetPodUid: string;
+    targetOpenClawSourceSha: string;
+}): Promise<void>;
 export declare function requestDurableRebuildPreflight(input: {
     migrationId: string;
     gatewayUrl: string;
@@ -156,6 +178,16 @@ export declare function requestDurableRebuildPreflight(input: {
     disklessShared?: {
         fromGatewayId: string;
         claimStartedAt: number;
+        targetRelease: {
+            release: number;
+            openclawSourceSha: string;
+            payloadHash: string;
+        };
+    };
+    plannedShared?: {
+        fromGatewayId: string;
+        claimStartedAt: number;
+        targetPodUid: string;
         targetRelease: {
             release: number;
             openclawSourceSha: string;

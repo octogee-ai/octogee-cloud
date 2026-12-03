@@ -10,6 +10,7 @@ import type { CompareInstalledOpenClaw, OpenClawBuildComparison } from "./verifi
 const DIGEST = /^sha256:[a-f0-9]{64}$/;
 const MAX_JSON = 512 * 1024;
 const MAX_COMPRESSED_PAIR = 96 * 1024 * 1024;
+const MAX_COMPRESSED_LAYER = 48 * 1024 * 1024;
 const MAX_EXPANDED_LAYER = 192 * 1024 * 1024;
 const MAX_EXPANDED_PAIR = 512 * 1024 * 1024;
 const MAX_PAIR_LAYERS = 160;
@@ -17,7 +18,7 @@ const MAX_TRACKED_ENTRIES = 30_000;
 const MAX_CACHED_PAIRS = 32;
 const MAX_PENDING_PAIRS = 3;
 const REQUEST_TIMEOUT_MS = 15_000;
-const COMPARISON_TIMEOUT_MS = 120_000;
+const COMPARISON_TIMEOUT_MS = 180_000;
 const PROTECTED_PATHS = [
   "usr/local/lib/node_modules/openclaw", "usr/local/bin/node", "usr/local/bin/openclaw",
   "usr/local/bin/entrypoint.sh", "octogee/gateway/bundled-entrypoint-runner.sh",
@@ -48,8 +49,28 @@ function digestOf(data: Uint8Array): string {
   return `sha256:${createHash("sha256").update(data).digest("hex")}`;
 }
 
+class RegistryUnavailableError extends Error {}
+
+const TRANSIENT_NETWORK_CODES = new Set([
+  "ABORT_ERR", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN",
+  "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT", "UND_ERR_SOCKET",
+]);
+
+function registryUnavailable(error: unknown): boolean {
+  if (error instanceof RegistryUnavailableError) return true;
+  if (!(error instanceof Error)) return false;
+  const code = (error as NodeJS.ErrnoException).code;
+  return ["TimeoutError", "AbortError"].includes(error.name) ||
+    TRANSIENT_NETWORK_CODES.has(code ?? "") ||
+    (error.cause instanceof Error && error.cause !== error && registryUnavailable(error.cause));
+}
+
 function bytes(response: Response): Readable {
-  if (!response.ok || !response.body) throw new Error(`registry returned ${response.status}`);
+  const status = response.status;
+  if (status === 408 || status === 429 || status >= 500) {
+    throw new RegistryUnavailableError(`registry returned ${status}`);
+  }
+  if (!response.ok || !response.body) throw new Error(`registry returned ${status}`);
   return Readable.from(response.body);
 }
 
@@ -103,7 +124,7 @@ function layerSuffixes(source: Image, target: Image): [Layer[], Layer[]] {
   const prefix = firstChange < 0 ? source.layers.length : firstChange;
   const tail: [Layer[], Layer[]] = [source.layers.slice(prefix), target.layers.slice(prefix)];
   const work = tail.flat();
-  if (prefix === 0 || work.length > MAX_PAIR_LAYERS ||
+  if (prefix === 0 || work.length > MAX_PAIR_LAYERS || work.some(layer => layer.size > MAX_COMPRESSED_LAYER) ||
       work.reduce((total, entry) => total + entry.size, 0) > MAX_COMPRESSED_PAIR) throw new Error("OCI runtime comparison exceeds its budget");
   return tail;
 }
@@ -156,7 +177,25 @@ function meter(limit: number) {
   };
 }
 
-async function scanLayer(response: Response, layer: Layer, files: RuntimeFiles, expandedLimit: number): Promise<number> {
+async function readCompressedLayer(response: Response, layer: Layer): Promise<Buffer> {
+  const archive = Buffer.alloc(layer.size);
+  let offset = 0;
+  for await (const data of bytes(response)) {
+    if (!(data instanceof Uint8Array) || offset + data.length > archive.length) {
+      throw new Error("OCI layer exceeds the compressed descriptor size");
+    }
+    archive.set(data, offset);
+    offset += data.length;
+  }
+  if (offset !== layer.size || digestOf(archive) !== layer.digest) {
+    throw new Error("OCI layer compressed digest or size mismatch");
+  }
+  return archive;
+}
+
+async function scanLayer(
+  archive: Buffer, layer: Layer, files: RuntimeFiles, expandedLimit: number, signal: AbortSignal,
+): Promise<number> {
   const unpack = extract();
   unpack.on("entry", (header, stream, next) => {
     let path: string | null;
@@ -174,18 +213,14 @@ async function scanLayer(response: Response, layer: Layer, files: RuntimeFiles, 
     });
     stream.resume();
   });
-  const compressed = meter(layer.size);
   const expanded = meter(Math.min(expandedLimit, MAX_EXPANDED_LAYER));
-  await pipeline(bytes(response), compressed.stream, createGunzip(), expanded.stream, unpack);
-  const packed = compressed.result();
+  await pipeline(Readable.from([archive]), createGunzip(), expanded.stream, unpack, { signal });
   const tar = expanded.result();
-  if (packed.count !== layer.size || packed.digest !== layer.digest || tar.digest !== layer.diffId) {
-    throw new Error("OCI layer digest or size mismatch");
-  }
+  if (tar.digest !== layer.diffId) throw new Error("OCI layer root filesystem digest mismatch");
   return tar.count;
 }
 
-async function compareImages(registry: Registry, source: string, target: string): Promise<OpenClawBuildComparison> {
+async function compareImages(registry: Registry, source: string, target: string, signal: AbortSignal): Promise<OpenClawBuildComparison> {
   const [left, right] = await Promise.all([image(registry, source), image(registry, target)]);
   if (!isDeepStrictEqual(left.launch, right.launch)) return "unknown";
   const [leftLayers, rightLayers] = layerSuffixes(left, right);
@@ -195,7 +230,8 @@ async function compareImages(registry: Registry, source: string, target: string)
     const name = reference.split("@")[0];
     for (const layer of layers) {
       const response = await registry(`${name}/blobs/${layer.digest}`, "application/octet-stream");
-      expanded += await scanLayer(response, layer, files, MAX_EXPANDED_PAIR - expanded);
+      const archive = await readCompressedLayer(response, layer);
+      expanded += await scanLayer(archive, layer, files, MAX_EXPANDED_PAIR - expanded, signal);
     }
     return files;
   }
@@ -213,6 +249,16 @@ function centralReference(reference: string, repository: string): string | null 
     : null;
 }
 
+function readRegistryAccessToken(readToken: Input["accessToken"]): Promise<string> {
+  const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  return new Promise((resolve, reject) => {
+    const timeout = () => reject(deadline.reason);
+    deadline.addEventListener("abort", timeout, { once: true });
+    void Promise.resolve().then(readToken).then(resolve, reject)
+      .finally(() => deadline.removeEventListener("abort", timeout));
+  });
+}
+
 export function createCentralOpenClawRuntimeComparison(input: Input): CompareInstalledOpenClaw {
   const request = input.request ?? fetch;
   const host = input.repository.split("/")[0];
@@ -227,21 +273,23 @@ export function createCentralOpenClawRuntimeComparison(input: Input): CompareIns
     const key = [source, target].sort().join("|");
     const prior = cached.get(key);
     if (prior) return prior;
-    if (pending >= MAX_PENDING_PAIRS) return Promise.resolve("unknown");
+    if (pending >= MAX_PENDING_PAIRS) return Promise.resolve("unavailable");
     pending++;
     const read = queued.then(async () => {
       const deadline = AbortSignal.timeout(COMPARISON_TIMEOUT_MS);
-      const token = await input.accessToken();
-      return compareImages((path, accept) => request(`https://${host}/v2/${path}`, {
-        headers: { Authorization: `Bearer ${token}`, Accept: accept },
-        signal: AbortSignal.any([deadline, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
-      }), source, target);
-    }).catch(error => {
-      input.log(`[openclaw-build] Could not verify installed runtime for the immutable image pair: ${error instanceof Error ? error.message : String(error)}`);
-      return "unknown" as const;
+      try {
+        const token = await readRegistryAccessToken(input.accessToken);
+        return await compareImages((path, accept) => request(`https://${host}/v2/${path}`, {
+          headers: { Authorization: `Bearer ${token}`, Accept: accept },
+          signal: AbortSignal.any([deadline, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]),
+        }), source, target, deadline);
+      } catch (error) {
+        input.log(`[openclaw-build] Could not verify installed runtime for the immutable image pair: ${error instanceof Error ? error.message : String(error)}`);
+        return !deadline.aborted && registryUnavailable(error) ? "unavailable" as const : "unknown" as const;
+      }
     }).then(result => {
       pending--;
-      if (result === "unknown") cached.delete(key);
+      if (result === "unknown" || result === "unavailable") cached.delete(key);
       return result;
     });
     queued = read.then(() => undefined);

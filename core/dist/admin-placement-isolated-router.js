@@ -647,6 +647,8 @@ function addIsolatedGatewayVerbs({ deps, journal, lifecycle, verb }) {
                     return { uid: input.uid, gatewayId: null, outcome: refreshed ? "refreshed" : "already-current" };
                 }
                 const allocation = await allocateIsolatedGateway(allocationDeps, request);
+                if (allocation.gatewayId)
+                    deps.capabilities.requestGatewayReconcile?.(allocation.gatewayId);
                 return { uid: input.uid, ...allocation };
             },
         });

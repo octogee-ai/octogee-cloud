@@ -1,6 +1,6 @@
-export { builderHasActiveEnvironmentRollout } from "./environment-builder-rollout.js";
-import type { NativeScheduleCheckpoint, RuntimeConfigRestoreOmission } from "@octogee/shared/types/fleet-controller";
-export { durableRebuildCandidateRuntime, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
+export { builderHasActiveEnvironmentRollout, builderHasDurableReleaseSelection, builderHasPreparedRebuildDestination } from "./environment-builder-rollout.js";
+import { type NativeScheduleCheckpoint, type RuntimeConfigRestoreOmission } from "@octogee/shared/types/fleet-controller";
+export { durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableRebuildPreparationExpired, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
 import type { OperationRecord, PlatformStateStore } from "./platform-state/index.js";
 export declare class DurableRebuildApprovalChangedError extends Error {
     name: string;
@@ -88,3 +88,51 @@ export declare function saveDurableRebuild(store: PlatformStateStore, input: Dur
     scheduleSnapshot: unknown;
 }, now: number): Promise<void>;
 export declare function reserveDurableRebuild(store: PlatformStateStore, input: DurableRebuildRequest, excludedSource: DurableRebuildExcludedSource, now: number): Promise<DurableRebuildRestore>;
+type SharedRebuildRelease = DurableRebuildRequest["targetRelease"];
+type AutomaticSharedClaim = {
+    operationId: string;
+    claimStartedAt: number;
+};
+export declare function saveAutomaticSharedRebuild(store: PlatformStateStore, claim: AutomaticSharedClaim, checkpoint: AutomaticSharedCheckpoint, now?: number): Promise<Readonly<Record<string, unknown>> | {
+    kind: string;
+    sourceEpoch: number;
+    expectedSystemConfigCommit: string;
+    workspaceCommits: Readonly<Record<string, string>>;
+    flushStartedAt: number;
+    savedAt: number;
+}>;
+type AutomaticSharedCheckpoint = {
+    flushStartedAt: number;
+    systemConfigCommit: string;
+    scheduleSnapshot: unknown;
+};
+export declare function reserveAutomaticSharedRebuild(store: PlatformStateStore, claim: AutomaticSharedClaim, exclusion: {
+    podUid: string;
+    excludedAgentIds: string[];
+}, now?: number): Promise<DurableRebuildRestore>;
+export declare function recordAutomaticSharedPreflight(store: PlatformStateStore, claim: AutomaticSharedClaim, report: {
+    configRevision: string;
+    skippedSettings: unknown;
+}, now?: number): Promise<void>;
+export declare function beginAutomaticSharedExclusion(store: PlatformStateStore, claim: AutomaticSharedClaim, now?: number): Promise<{
+    podUid: string;
+    excludedAgentIds: string[];
+}>;
+export declare function recordAutomaticSharedSourceExclusion(store: PlatformStateStore, claim: AutomaticSharedClaim, exclusion: {
+    podUid: string;
+    excludedAgentIds: string[];
+}, now?: number): Promise<void>;
+export declare function armAutomaticSharedRebuild(store: PlatformStateStore, claim: AutomaticSharedClaim, selection: {
+    sourceAssignmentEpoch: number;
+    source: {
+        podUid: string;
+        podName: string;
+        release: SharedRebuildRelease;
+    };
+    target: {
+        podUid: string;
+        podName: string;
+        release: SharedRebuildRelease;
+    };
+}, now?: number): Promise<void>;
+export declare function setAutomaticSharedSourceRollback(store: PlatformStateStore, claim: AutomaticSharedClaim, phase: "start" | "complete", now?: number): Promise<boolean>;

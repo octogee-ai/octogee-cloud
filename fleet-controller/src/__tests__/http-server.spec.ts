@@ -730,6 +730,34 @@ describe("createHttpServer — admin gateway routes", () => {
     expect(res.text.split(`event: placement-reset\ndata: {"collection":"${collection}"`)).toHaveLength(3);
   });
 
+  it("wakes placement when configuredBuilder transitions from undefined to claimed with null generation", async () => {
+    type RuntimeRow = Extract<WatchEvent<"fleetRegistry">, { kind: "snapshot" }>["records"][number];
+    const now = Date.now();
+    const initial = {
+      ...servingRuntime("isolated-fixture", { heartbeat: { lastHeartbeatAt: now, configuredBuilder: undefined } }),
+      release: 1,
+      revision: "test-revision",
+    } as RuntimeRow;
+    const claimed = {
+      ...servingRuntime("isolated-fixture", { heartbeat: { lastHeartbeatAt: now + 1, configuredBuilder: { state: "claimed", generation: null } } }),
+      release: 1,
+      revision: "test-revision",
+    } as RuntimeRow;
+    const watches = createWatchRegistry({
+      script: (watchAggregate) => watchAggregate === "fleetRegistry" ? [
+        { kind: "snapshot", cursor: FIXTURE_CURSOR, records: [initial] },
+        { kind: "changes", cursor: FIXTURE_CURSOR, changes: [{ type: "modified", key: "isolated-fixture", record: claimed }] },
+      ] : [SNAPSHOT],
+    });
+    const res = await request(createHttpServer(buildDeps(store, {}, watches)))
+      .get("/api/admin/fleet-events?placement=1&once=1")
+      .set("Authorization", "Bearer admin-token")
+      .timeout(500);
+
+    expect(res.status).toBe(200);
+    expect(res.text).toContain('event: placement-changed\ndata: {"collection":"glmGateways"');
+  });
+
   it.each([
     { leaseStatus: "activating", operationStatus: "rolled-back", operationPrefix: "builder-activate", boundary: "after", terminalBeforeWatch: true },
     { leaseStatus: "returning", operationStatus: "succeeded", operationPrefix: "builder-return", boundary: "after", terminalBeforeWatch: true },

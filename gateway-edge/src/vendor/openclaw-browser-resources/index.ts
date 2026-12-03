@@ -1785,6 +1785,7 @@ var Gn = {
       loadFailed: "Could not open details. Try again, or open this person\u2019s Activity page.",
       ariaLabel: "Activity for {name}",
       person: "Person",
+      guest: "Guest",
       idleFor: "Idle for",
       localTime: "{time} local time",
       viewingNow: "Viewing now",

@@ -1,5 +1,6 @@
 import { saveProjectAgentWorkspaces } from "@octogee/core/project-agent-workspaces";
-import { lstat } from "node:fs/promises";
+import { constants } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import path from "node:path";
 import { readProjectRestoreReady, readProjectRestoreState } from "@octogee/core/project-asset-state";
 import { createBrokeredProjectBlobHydrator, prepareUserProjectAssets } from "@octogee/core/project-blob-materialization";
@@ -91,9 +92,10 @@ async function readPersistenceUser(slug: string): Promise<PersistenceUser> {
   const gatewayId = process.env.GATEWAY_ID;
   const base = (process.env.FLEET_BROKER_URL || process.env.OCTOGEE_API_URL)?.replace(/\/$/u, "");
   if (!isValidGatewayId(gatewayId) || !base) throw new Error("Project persistence requires its gateway and fleet broker");
+  const headers = { "content-type": "application/json", ...await gatewayCredentialHeaders() };
   const post = async (route: string, body: object) => {
     const response = await internalFetch(`${base}/internal/fleet/${route}`, {
-      method: "POST", headers: { "content-type": "application/json", ...await gatewayCredentialHeaders() },
+      method: "POST", headers,
       body: JSON.stringify({ gatewayId, ...body }),
     });
     if (!response.ok) throw new Error(`Project checkpoint admission failed: HTTP ${response.status}`);
@@ -101,9 +103,11 @@ async function readPersistenceUser(slug: string): Promise<PersistenceUser> {
   };
   const { uid } = await post("uid-for-slug", { slug }) as { uid?: unknown };
   if (typeof uid !== "string" || !uid) throw new Error("Project checkpoint owner is unavailable");
-  const { user } = await post("user-snapshot", { uid }) as { user?: FleetBrokerUserSnapshot };
+  const [{ user }, { assignments }] = await Promise.all([
+    post("user-snapshot", { uid }) as Promise<{ user?: FleetBrokerUserSnapshot }>,
+    post("assignment-roster", { revisionId: gatewayId }) as Promise<{ assignments?: FleetBrokerAssignmentRosterEntry[] }>,
+  ]);
   assertPersistenceUser(user, { uid, slug, gatewayId });
-  const { assignments } = await post("assignment-roster", { revisionId: gatewayId }) as { assignments?: FleetBrokerAssignmentRosterEntry[] };
   return { ...user, checkpointEpoch: checkpointAssignmentEpoch(assignments, uid) };
 }
 
@@ -210,14 +214,66 @@ async function saveGithubProjectAgents(input: { root: string; slug: string }, us
   } });
 }
 
+const SHARED_PERSISTENCE_CONCURRENCY = 5;
+
+async function hasProjectAssetManifestEntries(dir: string): Promise<boolean> {
+  const manifestPath = path.join(dir, ".files", "manifest.json");
+  let handle;
+  try {
+    handle = await open(manifestPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const parsed = JSON.parse(await handle.readFile("utf8")) as unknown;
+    return !parsed || typeof parsed !== "object" || Array.isArray(parsed) || Object.keys(parsed).length > 0;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code !== "ENOENT" && code !== "ENOTDIR";
+  } finally {
+    await handle?.close();
+  }
+}
+
+async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T) => Promise<R>,
+): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  let failed = false;
+  let firstError: unknown;
+  const run = async () => {
+    while (!failed && next < items.length) {
+      const index = next++;
+      try {
+        results[index] = await worker(items[index]);
+      } catch (error) {
+        if (!failed) {
+          failed = true;
+          firstError = error;
+        }
+        return;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => run()));
+  if (failed) throw firstError;
+  return results;
+}
+
 export async function persistSharedUserFiles(input: { root: string; slug: string }, deps: SharedPersistenceDeps = sharedDefaults): Promise<{ projects: number }> {
   return serializePersistence(input, async () => {
     const user = await deps.readUser(input.slug);
     await saveGithubProjectAgents(input, user, deps.readUser);
     const projects = sharedGiteaProjects(user);
-    const commits = new Map<string, string>();
     const workspace: ProjectRepository = { repo: "workspace", checkout: { kind: "workspace" } };
-    for (const [project, repository] of [[null, workspace], ...projects] as Array<[string | null, ProjectRepository]>) {
+    const entries: Array<[string | null, ProjectRepository]> = [[null, workspace], ...projects];
+    const targets = await Promise.all(entries.map(async ([project, repository]) => {
+      await assertCheckpointDirectory(input, project);
+      const dir = project === null ? await deps.resolveUser(input.root, input.slug) : await deps.resolveProject(input.root, input.slug, project);
+      if (!dir || !deps.trustedGitea(dir, repository.repo)) throw new Error("Shared checkpoint canonical Gitea checkout is unavailable");
+      const skipRemoteSyncWhenClean = project === null || Boolean(githubCheckpointBranch(repository.repo)) || !await hasProjectAssetManifestEntries(dir);
+      return { project, repository, dir, skipRemoteSyncWhenClean };
+    }));
+    const savedCommits = await mapWithConcurrency(targets, SHARED_PERSISTENCE_CONCURRENCY, async ({ project, repository, dir, skipRemoteSyncWhenClean }) => {
       const { repo } = repository;
       const assertCurrent = async () => {
         await assertCheckpointDirectory(input, project);
@@ -227,16 +283,14 @@ export async function persistSharedUserFiles(input: { root: string; slug: string
           throw new Error("Shared checkpoint authority changed");
         }
       };
-      await assertCurrent();
-      const dir = project === null ? await deps.resolveUser(input.root, input.slug) : await deps.resolveProject(input.root, input.slug, project);
-      if (!dir || !deps.trustedGitea(dir, repo)) throw new Error("Shared checkpoint canonical Gitea checkout is unavailable");
       const saved = await deps.commit(dir, {
         message: "autosave: workspace changes", author: { name: "Octogee autosave", email: `${input.slug}@octogee.com` },
         assertCurrent,
         repository: repository.checkout,
+        skipRemoteSyncWhenClean,
         beforeCommit: async () => {
-          await assertCurrent();
           if (githubCheckpointBranch(repo)) return { ok: true };
+          await assertCurrent();
           const excludePaths = project === null ? ["projects", PROJECT_AGENT_WORKSPACE_PARTS.join("/")] : [];
           const gcsPrefix = project ? `customers/${input.slug}/projects/${project}` : `customers/${input.slug}`;
           const result = await deps.divert(dir, { slug: input.slug, projectSlug: project, gcsPrefix }, { excludePaths });
@@ -249,11 +303,21 @@ export async function persistSharedUserFiles(input: { root: string; slug: string
         throw new Error(`Shared checkpoint failed: ${saved.error.code}`);
       }
       if (!saved.result.pushed || !saved.result.commit) throw new Error(`Workspace checkpoint remote push unconfirmed: ${saved.result.pushError || repo}`);
-      await assertCurrent();
-      commits.set(repo, saved.result.commit);
+      return [repo, saved.result.commit] as const;
+    });
+    await Promise.all(targets.map(({ project }) => assertCheckpointDirectory(input, project)));
+    const current = await deps.readUser(input.slug);
+    if (current.uid !== user.uid || current.gatewayId !== user.gatewayId || current.checkpointEpoch !== user.checkpointEpoch) {
+      throw new Error("Shared checkpoint authority changed");
+    }
+    const currentProjects = sharedGiteaProjects(current);
+    for (const { project, repository } of targets) {
+      if (project !== null && !sameProjectRepository(currentProjects.get(project), repository)) {
+        throw new Error("Shared checkpoint authority changed");
+      }
     }
     await deps.recordCheckpoint({
-      uid: user.uid, gatewayId: user.gatewayId, assignmentEpoch: user.checkpointEpoch, commits: Object.fromEntries(commits),
+      uid: user.uid, gatewayId: user.gatewayId, assignmentEpoch: user.checkpointEpoch, commits: Object.fromEntries(savedCommits),
     });
     return { projects: projects.size };
   });

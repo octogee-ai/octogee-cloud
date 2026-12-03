@@ -1,8 +1,11 @@
+import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
+import { isSharedPoolMemberRoot, type SharedPoolReplacement } from "@octogee/shared/types/shared-gateway-pool";
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import {
+  hasFreshReadyKubernetesObservation,
   isReleasePayload,
   projectGatewayDesiredRootForGateway,
   releasePayloadHash,
@@ -18,6 +21,8 @@ import type { PlatformStateTransaction, Stored } from "./platform-state/store.js
 import type { PlatformUserRecord } from "./platform-state/users.js";
 import { nativeReturnTargetDenied, nativeReturnTargetExclusionId } from "./native-return-target-deny.js";
 import { excludedDisklessActivation, excludedDisklessWriter } from "./isolated-gateway-lifecycle/ephemeral-recovery-state.js";
+import { builderHasPreparedRebuildDestination } from "./environment-builder-rollout.js";
+import { unsettledUserFences } from "./gateway-schedule-checkpoint.js";
 import { readSharedGatewayPoolConfigInStore } from "./shared-gateway-pool-read.js";
 
 export const PLACEMENT_MIGRATION_KIND = "migrate-user";
@@ -677,6 +682,137 @@ async function assertSharedDrainAuthority(
   }
 }
 
+export function hasNoPlacementEffects(move: OperationRecord): boolean {
+  return [
+    move.userMigrationV2, move.sourceTransferExecution, move.schedulerHandoff, move.cutoverCommittedAt,
+    move.schedulerHandoffLost, move.schedulerHandoffReleased, move.schedulerHandoffReleasedAt,
+    move.restoreAttempt, move.restoreRuntimeRecovery, move.sourceRuntimeRecovery, move.sourceRecoveryRequestedAt,
+    move.sourceRecoverySupersededBy, move.sourceRecoveryRequestedBy, move.cancellationRequestedAt, move.cancelledByDeletionId, move.lastResumedAt,
+    move.retryRequestedAt, move.retryRequestedBy, move.supersededBy, move.forceDrainRequest, move.nativeReturnSourceRecoveryReceipts,
+  ].every(value => value === undefined) && !move.progress?.length && !move.resumeCount && !move.rolledBack;
+}
+
+export interface SharedReplacementSupersession {
+  readonly kind: "shared-pool-replacement";
+  readonly targetGatewayId: string;
+  readonly replacementUpdatedAt: number;
+  readonly sourceAssignmentEpoch: number;
+  readonly at: number;
+  readonly auditId: string;
+}
+
+async function hasNoActiveSharedPlacementFence(tx: PlatformStateTransaction, user: PlatformUserRecord): Promise<boolean> {
+  const { pendingNativeSchedulerRetirement: rawRetirement, ...fences } = user.fences;
+  if (unsettledUserFences(fences).length) return false;
+  if (rawRetirement === undefined) return true;
+  const retired = record(rawRetirement);
+  if (!retired || !completedRetainedReturnMatchesUser(retired, user)) return false;
+  const operation = await tx.journal.operations.get(retired.returnOperationId as string);
+  return operation === null || completedRetainedReturnMatchesJournal(retired, operation);
+}
+
+function completedRetainedReturnMatchesUser(retired: Record<string, unknown>, user: PlatformUserRecord): boolean {
+  const { uid, slug, returnOperationId, migrationId, sourceGatewayId, sharedGatewayId,
+    instanceName, instanceId, zone, homeDiskId, homeDiskSource, completedAt, cutoverCommittedAt } = retired;
+  const home = user.home.homeDisk;
+  return [returnOperationId, migrationId, sourceGatewayId, sharedGatewayId, instanceName, instanceId, zone, homeDiskId, homeDiskSource]
+    .every(value => typeof value === "string" && value.length > 0) &&
+    uid === user.uid && slug === user.slug && home?.id === homeDiskId && home?.source === homeDiskSource &&
+    typeof cutoverCommittedAt === "number" && Number.isFinite(cutoverCommittedAt) && cutoverCommittedAt > 0 &&
+    typeof completedAt === "number" && Number.isFinite(completedAt) && completedAt >= cutoverCommittedAt;
+}
+
+function completedRetainedReturnMatchesJournal(retired: Record<string, unknown>, operation: OperationRecord): boolean {
+  const { uid, slug, migrationId, sourceGatewayId, sharedGatewayId, cutoverCommittedAt } = retired;
+  const handoff = operation.schedulerHandoff;
+  return operation.kind === "migrate-user" && operation.status === "succeeded" && operation.cutoverCommittedAt === cutoverCommittedAt &&
+    operation.input.uid === uid && operation.input.fromGatewayId === sourceGatewayId && operation.input.toGatewayId === sharedGatewayId &&
+    !!handoff && handoff.migrationId === migrationId && handoff.uid === uid && handoff.slug === slug &&
+    handoff.fromGatewayId === sourceGatewayId && handoff.toGatewayId === sharedGatewayId;
+}
+
+export function sharedReplacementPriorAttempt(operation: OperationRecord) {
+  return { input: operation.input, attempts: operation.attempts ?? 0, attemptHistory: operation.attemptHistory ?? [],
+    stallPark: operation.stallPark ?? null, firstStartedAt: operation.firstStartedAt ?? null, output: operation.output ?? null,
+    lastProgressAt: operation.lastProgressAt ?? null };
+}
+
+function replacementSupersession(operation: Stored<OperationRecord>): SharedReplacementSupersession | null {
+  const marker = operation.supersededBy;
+  if (marker?.kind !== "shared-pool-replacement" || typeof marker.auditId !== "string" || !marker.auditId ||
+      typeof marker.targetGatewayId !== "string" || !marker.targetGatewayId.startsWith("shared-") ||
+      !Number.isSafeInteger(marker.replacementUpdatedAt) || !Number.isSafeInteger(marker.sourceAssignmentEpoch) ||
+      !Number.isSafeInteger(marker.at) || marker.at !== operation.completedAt) return null;
+  return marker as unknown as SharedReplacementSupersession;
+}
+
+function replacementAuditMatches(audit: Awaited<ReturnType<PlatformStateTransaction["journal"]["audits"]["get"]>>,
+  operation: Stored<OperationRecord>, marker: SharedReplacementSupersession): boolean {
+  return audit?.actor === PLACEMENT_MIGRATION_ACTOR && audit.status === "completed" && audit.outcome === "completed" &&
+    audit.completedAt === marker.at && isDeepStrictEqual(audit.preActionStatus, sharedReplacementPriorAttempt(operation)) &&
+    isDeepStrictEqual(audit.mutation, {
+      kind: marker.kind, operationId: operation.id, sourceAssignmentEpoch: marker.sourceAssignmentEpoch,
+      replacementTargetGatewayId: marker.targetGatewayId, replacementUpdatedAt: marker.replacementUpdatedAt,
+    });
+}
+
+function replayScopeMatches(request: EnqueuePlacementMigrationRequest, existing: Stored<OperationRecord>, marker: SharedReplacementSupersession): boolean {
+  const { fromGatewayId, toGatewayId } = request;
+  return request.sharedDrain?.pairedTargetGatewayId === toGatewayId && request.source === CONTINUOUS_PLACEMENT_SOURCE &&
+    [fromGatewayId, toGatewayId].every(id => id.startsWith("shared-")) && marker.targetGatewayId !== toGatewayId &&
+    existing.origin === "automatic" && existing.createdBy === PLACEMENT_MIGRATION_ACTOR &&
+    existing.status === "failed" && existing.startedAt === null && existing.steps.length === 0 &&
+    existingPlacementMigrationMatchesDemand(existing as unknown as Record<string, unknown>, request) &&
+    hasNoPlacementEffects({ ...existing, supersededBy: undefined }) &&
+    continuousPlacementMigrationOperationId({ ...request, sourceAssignmentEpoch: marker.sourceAssignmentEpoch }) === existing.id;
+}
+
+function replacementReplayAssignmentMatches(assignments: readonly GatewayAssignment[], request: EnqueuePlacementMigrationRequest,
+  existing: OperationRecord, marker: SharedReplacementSupersession): boolean {
+  const assignment = assignments[0] ?? null;
+  return assignments.length === 1 && retrySourceAssignmentMatches(assignment, request) &&
+    assignment.slug === request.builderSlug && assignment.epoch === marker.sourceAssignmentEpoch && assignment.updatedByOperationId !== existing.id;
+}
+
+function newerPairSelectsGateway(replacements: readonly SharedPoolReplacement[] | undefined, request: EnqueuePlacementMigrationRequest,
+  marker: SharedReplacementSupersession): boolean {
+  const pairs = replacements?.filter(pair => pair.sourceGatewayId === request.fromGatewayId);
+  return pairs?.length === 1 && pairs[0]?.targetGatewayId === request.toGatewayId && pairs[0].updatedAt > marker.replacementUpdatedAt;
+}
+
+async function assertReplacementReplay(transaction: PlatformStateTransaction, user: Stored<PlatformUserRecord> | null,
+  request: EnqueuePlacementMigrationRequest, existing: Stored<OperationRecord>, now: number): Promise<void> {
+  const { uid, builderSlug, fromGatewayId, toGatewayId } = request;
+  const marker = replacementSupersession(existing);
+  const denied = () => new PlacementMigrationAuthorityError("superseded Shared placement no longer has exact replay authority");
+  if (!marker || !replayScopeMatches(request, existing, marker) || !user ||
+      user.gateway?.gatewayId !== fromGatewayId || !accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle }) ||
+      !await hasNoActiveSharedPlacementFence(transaction, user)) throw denied();
+  const [audit, assignments, source, target, scaler, tasks, runtime] = await Promise.all([
+    transaction.journal.audits.get(marker.auditId), transaction.gateways.assignments.listForUid(uid),
+    transaction.gateways.roots.get(fromGatewayId), transaction.gateways.roots.get(toGatewayId),
+    transaction.controllerState.sharedPoolScaler.get(), transaction.migrationTasks.listByStatus(["running"]),
+    transaction.fleetRegistry.get(toGatewayId),
+  ]);
+  if (!replacementAuditMatches(audit, existing, marker) || !replacementReplayAssignmentMatches(assignments, request, existing, marker) ||
+      !sharedPlacementGatewayAvailable(source, "draining") || !sharedPlacementReplacementReady(target, runtime, now) ||
+      !newerPairSelectsGateway(scaler?.replacements, request, marker) || tasks.some(task => task.slug === builderSlug)) throw denied();
+}
+
+export function sharedPlacementGatewayAvailable(root: GatewayRoot | null, status: "running" | "draining"): boolean {
+  return root !== null && isSharedPoolMemberRoot(root) && root.desiredStatus === status && root.ownerUid === null &&
+    root.builderSlug === null && root.allocation == null && root.retirementClaim == null && root.runtimeRestartFence === undefined;
+}
+
+export function sharedPlacementReplacementReady(root: GatewayRoot | null, runtime: FleetRegistryRecord | null, now: number): boolean {
+  if (!root || !runtime || !sharedPlacementGatewayAvailable(root, "running") || !root.liveRelease ||
+      root.liveRelease !== root.desiredRelease || runtime.gatewayId !== root.gatewayId || runtime.release !== root.liveRelease ||
+      runtime.lifecycle !== "serving" || runtime.heartbeat.status !== "ready") return false;
+  const heartbeatAt = runtime.heartbeat.lastHeartbeatAt;
+  return heartbeatAt !== null && heartbeatAt <= now && now - heartbeatAt <= GATEWAY_UNREACHABLE_AFTER_MS &&
+    hasFreshReadyKubernetesObservation(runtime, now, GATEWAY_UNREACHABLE_AFTER_MS);
+}
+
 function supersededSharedDrainMoveCanRearm(data: Record<string, unknown>, request: EnqueuePlacementMigrationRequest): boolean {
   return request.sharedDrain !== undefined &&
     data.status === "failed" &&
@@ -801,6 +937,11 @@ async function placementMigrationRearm(
   existing: Stored<OperationRecord>,
 ): Promise<OperationPatch | null> {
   const data = existing as unknown as Record<string, unknown>;
+  if (existing.supersededBy?.kind === "shared-pool-replacement") {
+    await assertReplacementReplay(transaction, userRecord, request, existing, context.now);
+    return { ...rearmedPlacementMigrationPatch(), supersededBy: CLEAR, attempts: CLEAR, firstStartedAt: CLEAR,
+      attemptHistory: CLEAR, stallPark: CLEAR, queuedAt: CLEAR };
+  }
   if (existing.input.compensatingNativeReturn !== undefined) {
     return rearmCompensatedNativeReturn(context.now, transaction, userRecord, request, existing);
   }
@@ -853,6 +994,17 @@ async function placementMigrationRearm(
 }
 
 export type EnqueuePlacementMigrationOutcome = "created" | "rearmed" | "already-enqueued";
+
+async function assertNoPreparedDestinationOnLiveReturn(transaction: PlatformStateTransaction,
+  user: Stored<PlatformUserRecord>, request: EnqueuePlacementMigrationRequest, now: number) {
+  const lease = activationLeaseOf(user.activationLease);
+  if (request.durableRecovery || request.source !== ACTIVATION_LEASE_SOURCE ||
+      request.fromGatewayId !== lease?.targetGatewayId || lease.raw.returnRequestedAt != null ||
+      request.operationId !== builderReturnOperationId(request.fromGatewayId, lease.generation)) return;
+  if (await builderHasPreparedRebuildDestination(transaction, request.uid, request.fromGatewayId, now)) {
+    throw new PlacementMigrationAuthorityError("Builder return is held while a durable rebuild destination is prepared");
+  }
+}
 
 async function assertNoOtherActivePlacementMigration(
   transaction: PlatformStateTransaction,
@@ -949,6 +1101,7 @@ export async function enqueuePlacementMigrationInTransaction(
   const disklessReplay = await disklessPlacementReplay(transaction, userRecord, request, existing, admit);
   if (disklessReplay !== undefined) return disklessReplay;
   if (existing === null) {
+    await assertNoPreparedDestinationOnLiveReturn(transaction, userRecord, request, context.now);
     await assertNoOtherActivePlacementMigration(transaction, request);
     await admit();
     await transaction.journal.operations.create({
@@ -976,11 +1129,13 @@ export async function enqueuePlacementMigrationInTransaction(
   }
   const rearm = await placementMigrationRearm(context, transaction, userRecord, request, existing);
   if (rearm === null) return "already-enqueued";
+  await assertNoPreparedDestinationOnLiveReturn(transaction, userRecord, request, context.now);
   await assertNoOtherActivePlacementMigration(transaction, request);
   await admit();
   await transaction.journal.operations.patch(request.operationId, rearm, {
     status: [existing.status],
     startedAt: existing.startedAt,
+    revision: existing.revision,
   });
   return "rearmed";
 }

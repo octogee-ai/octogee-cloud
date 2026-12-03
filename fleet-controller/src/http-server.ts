@@ -60,7 +60,8 @@ import {
 } from "./middleware/auth.js";
 import { addAdminStateChangesRoutes } from "./state-changes-router.js";
 import { addAdminAccountRoutes } from "./admin-account-router.js";
-import { addAdminDurableRebuildRoutes, type AdminDurableRebuildDeps } from "./admin-durable-rebuild.js";
+import { createRequireBuilderOwnerRebuild } from "./middleware/builder-owner-rebuild-auth.js";
+import { addAdminDurableRebuildRoutes, addOwnerDurableRebuildRoutes, type AdminDurableRebuildDeps } from "./admin-durable-rebuild.js";
 import { addAdminDesiredPlacementRoutes } from "./desired-placement.js";
 
 const ALLOWED_ORIGINS = new Set(publicAppOriginsFromEnv());
@@ -123,6 +124,7 @@ export interface HttpServerDeps {
   releaseEnvironment?: "test" | "prod" | null;
   releaseAuthority?: CentralReleaseAuthority;
   verifyDurableRebuildPreflight?: AdminDurableRebuildDeps["verifyPreflight"];
+  reviewBuilderOwnerProduct?: (token: string) => Promise<boolean>;
   readInstalledSharedRelease?: InstalledSharedReleaseReader | undefined;
   platformArtifact?: GatewayArtifact;
   controllerStartedAt?: number;
@@ -130,6 +132,7 @@ export interface HttpServerDeps {
   readGatewayPodDiagnosticsBatch?: (
     gatewayIds: readonly string[],
   ) => Promise<Record<string, GatewayPodDiagnostics>>;
+  requestGatewayReconcile?: (gatewayId: string) => void;
   heldNativeReturnRepairAvailable?: boolean;
   sharedHeldReturnMaintenance?: SharedHeldReturnMaintenanceAdmin;
   requestNativeReturnSourceRecovery?: (input: { uid: string; operationId: string; requestedAt: number; requestedBy: string }) => Promise<boolean>;
@@ -210,7 +213,8 @@ function heartbeatExpiresAt(runtime: WatchRecords["fleetRegistry"]): number | un
 const runtimePlacementFingerprint: PlacementFingerprint<"fleetRegistry"> = (runtime) =>
   [runtime.gatewayId, JSON.stringify([runtime.release, runtime.lifecycle, runtime.vm?.status, runtime.vm?.instanceId,
     runtime.kubernetes?.status, runtime.heartbeat.status, runtime.heartbeat.version,
-    runtime.heartbeat.configuredBuilder?.generation, [...runtime.heartbeat.mountedCustomers].sort(),
+    runtime.heartbeat.configuredBuilder?.state, runtime.heartbeat.configuredBuilder?.generation,
+    [...runtime.heartbeat.mountedCustomers].sort(),
     (heartbeatExpiresAt(runtime) ?? 0) > Date.now()])];
 
 const migrationPlacementFingerprint: PlacementFingerprint<"operations"> = (operation) =>
@@ -470,6 +474,17 @@ export function createHttpServer(deps: HttpServerDeps): Express {
 
   addHealthAndMetricsRoutes(app);
 
+  if (deps.reviewBuilderOwnerProduct) {
+    const ownerRebuild = Router();
+    ownerRebuild.use(rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: "draft-7", legacyHeaders: false }));
+    ownerRebuild.use(createRequireBuilderOwnerRebuild({ ...deps, review: deps.reviewBuilderOwnerProduct }));
+    ownerRebuild.use(rateLimit({
+      windowMs: 60_000, limit: 30, standardHeaders: "draft-7", legacyHeaders: false, keyGenerator: req => req.uid!,
+    }));
+    addOwnerDurableRebuildRoutes(ownerRebuild, { ...deps, verifyPreflight: deps.verifyDurableRebuildPreflight });
+    app.use("/internal/builder-owner-rebuild", ownerRebuild);
+  }
+
   const adminRouter = Router();
   adminRouter.use(rateLimit({
     windowMs: 60_000, limit: 1200, standardHeaders: false, legacyHeaders: false,
@@ -565,6 +580,7 @@ export function createHttpServer(deps: HttpServerDeps): Express {
       namespace: deps.logs.namespace,
       log: deps.log,
       readGatewayPodDiagnostics: deps.readGatewayPodDiagnostics,
+      ...(deps.requestGatewayReconcile ? { requestGatewayReconcile: deps.requestGatewayReconcile } : {}),
       ...(deps.userHome ? { userHome: deps.userHome } : {}),
       ...(deps.readHostedSizingKey ? { readSizingKey: deps.readHostedSizingKey } : {}),
     }),

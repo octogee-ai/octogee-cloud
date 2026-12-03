@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -51,4 +51,45 @@ it("reports a shared project checkout of another repository and records no check
     code: "REPOSITORY_MISMATCH", slug: "alice", project: "demo", expectedRepositoryId: 42, recordedRepositoryId: 41,
   });
   expect(d.recordCheckpoint).not.toHaveBeenCalled();
+});
+
+it("commits shared repos concurrently with deduplicated readUser calls and sets skipRemoteSyncWhenClean based on asset manifest entries", async () => {
+  await mkdir(path.join(root, "alice", "projects", "assets", ".files"), { recursive: true });
+  await writeFile(path.join(root, "alice", "projects", "assets", ".files", "manifest.json"), JSON.stringify({ "logo.png": { type: "blob" } }));
+  const d = deps();
+  d.readUser.mockImplementation(async (slug: string) => ({
+    uid: `uid-${slug}`, slug, gatewayId: "shared-one", status: "complete" as const, checkpointEpoch: 3,
+    projects: [
+      { projectSlug: "demo", giteaRepoName: "demo", giteaRepoId: 42, provisioningState: "active" },
+      { projectSlug: "assets", giteaRepoName: "assets", giteaRepoId: 43, provisioningState: "active" },
+    ],
+  }));
+  let inFlight = 0;
+  let maxInFlight = 0;
+  let release!: () => void;
+  const barrier = new Promise<void>(resolve => { release = resolve; });
+  const skipFlags = new Map<string, boolean | undefined>();
+  d.commit.mockImplementation(async (dir: string, options: { repository: { kind: string }; skipRemoteSyncWhenClean?: boolean }) => {
+    const rel = path.relative(root, dir);
+    skipFlags.set(rel, options.skipRemoteSyncWhenClean);
+    inFlight++;
+    maxInFlight = Math.max(maxInFlight, inFlight);
+    if (inFlight === 3) release();
+    await barrier;
+    inFlight--;
+    const hashChar = rel === "alice" ? "a" : rel.endsWith("demo") ? "b" : "c";
+    return { ok: true as const, result: { committed: false, pushed: true, nothingToCommit: true, commit: hashChar.repeat(40) } };
+  });
+
+  await expect(persistSharedUserFiles({ root, slug: "alice" }, d as never)).resolves.toEqual({ projects: 2 });
+
+  expect(maxInFlight).toBe(3);
+  expect(d.readUser).toHaveBeenCalledTimes(2);
+  expect(skipFlags.get("alice")).toBe(true);
+  expect(skipFlags.get("alice/projects/demo")).toBe(true);
+  expect(skipFlags.get("alice/projects/assets")).toBe(false);
+  expect(d.recordCheckpoint).toHaveBeenCalledExactlyOnceWith({
+    uid: "uid-alice", gatewayId: "shared-one", assignmentEpoch: 3,
+    commits: { workspace: "a".repeat(40), demo: "b".repeat(40), assets: "c".repeat(40) },
+  });
 });

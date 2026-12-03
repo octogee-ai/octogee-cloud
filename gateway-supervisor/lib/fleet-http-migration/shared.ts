@@ -111,6 +111,7 @@ upgradeImportedAgents?: typeof upgradeImportedAgentStores;
 surgeReleaseInProgress?: () => boolean;
 openMigrationTlsEndpoint?: OpenMigrationTlsEndpoint;
 reserveLoopbackPort?: () => Promise<number>;
+liveRosterAgentIds?: () => Promise<ReadonlySet<string>>;
 procRoot?: string;
 }
 

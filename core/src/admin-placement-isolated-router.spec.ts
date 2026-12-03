@@ -656,6 +656,20 @@ describe("POST /users/:uid/isolated-gateway/allocate", () => {
     expect(storedLease()).toMatchObject({ status: "provisioning", targetGatewayId: gatewayId });
   });
 
+  it("nudges targeted gateway reconciliation after allocation completes, but not on dry-run or refreshOnly", async () => {
+    const requestGatewayReconcile = vi.fn();
+    const server = app({ requestGatewayReconcile });
+
+    await request(server).post(`/users/${OWNER}/isolated-gateway/allocate?dryRun=true`).send(body).expect(200);
+    expect(requestGatewayReconcile).not.toHaveBeenCalled();
+
+    await request(server).post(`/users/${OWNER}/isolated-gateway/allocate`).send({ ...body, refreshOnly: true }).expect(200);
+    expect(requestGatewayReconcile).not.toHaveBeenCalled();
+
+    const res = await request(server).post(`/users/${OWNER}/isolated-gateway/allocate`).send(body).expect(200);
+    expect(requestGatewayReconcile).toHaveBeenCalledExactlyOnceWith(res.body.gatewayId);
+  });
+
   it("carries trusted owner metadata into provisioning an older requested lease", async () => {
     docs.set(`users/${OWNER}`, withHome({ id: "home-copy-1", phase: "complete", tier: "default", preparedFor }, {
       ...requested, builderSlug: undefined, requestedAt: undefined, cause: undefined,

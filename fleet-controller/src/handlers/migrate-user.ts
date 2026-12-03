@@ -1,5 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
-import { DurableRebuildApprovalChangedError, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
+import { armAutomaticSharedRebuild, beginAutomaticSharedExclusion, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion,
+  reserveAutomaticSharedRebuild, saveAutomaticSharedRebuild, setAutomaticSharedSourceRollback, DurableRebuildApprovalChangedError, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
+import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { compareVerifiedOpenClawBuilds, type CompareInstalledOpenClaw, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
 import type { DisklessSharedRecoveryInput, DisklessSharedRestore, readDisklessActivationWriterExcluded } from "@octogee/core/fleet-state";
 import type { FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
@@ -53,7 +55,7 @@ import type {
 } from "@octogee/shared/types/fleet-broker";
 import type { OperationContext, OperationHandler, OperationResult } from "../operation-router.js";
 import { vmPreemptionError } from "../operation-retry.js";
-import { MigrationDrainPendingError, MigrationRpcError, MigrationTransportError, type MigrationClient } from "@octogee/core/fleet-migration-client";
+import { MigrationDrainPendingError, MigrationRpcError, MigrationTransportError, SharedRuntimeReentryUnavailableError, type MigrationClient } from "@octogee/core/fleet-migration-client";
 import { heldNativeReturnBlocksDestination, retiredTargetSourceRecovery, sharedRecoveryTargetCleaned, type WorkspaceMigrationPreparationParams, type WorkspaceMigrationRecoveryParams, type WorkspaceMigrationSourcePreparationParams } from "@octogee/core/fleet-state";
 import {
   advanceUserMigrationV2,
@@ -79,6 +81,9 @@ import {
 } from "@octogee/core/fleet-migration-runner";
 
 const RETAINED_POD = "retained-pod";
+const SOURCE_QUIESCE_STEP = "quiesce-source";
+const ACTIVATE_SCHEDULER_STEP = "activate-scheduler";
+const TARGET_VERIFY_STEP = "verify-target";
 const RELEASED_ISOLATED_TARGET_ERROR = "User activation target released before cutover; source recovery required";
 const DEFAULT_AGENT_ATTACH_POLL_MS = 5_000;
 export const FRESH_TARGET_CONFIG_COMMIT_WAIT_MS = 120_000;
@@ -119,7 +124,32 @@ interface PlannedRebuildDeps {
   verifyFreshStoreReceipt: (input: DurableRebuildRequest) => Promise<void>;
 }
 
+type AutomaticSharedSelection = {
+  operation: Operation;
+  sourceAssignmentEpoch: number;
+  sourceBuild: VerifiedOpenClawBuild;
+  targetBuild: VerifiedOpenClawBuild;
+};
+
+type AutomaticSharedRuntime = {
+  store: PlatformStateStore;
+  withRuntimeLock<T>(work: () => Promise<T>): Promise<T>;
+  assertSourceCapability(input: { gatewayUrl: string; gatewayId: string; migrationId: string; uid: string; slug: string;
+    sourcePodUid: string; sourceOpenClawSourceSha: string }): Promise<void>;
+  assertTargetEligibility(input: { gatewayUrl: string; gatewayId: string; migrationId: string; uid: string; slug: string;
+    targetPodUid: string; targetOpenClawSourceSha: string }): Promise<void>;
+  podUrl(gatewayId: string, pod: { uid: string; name: string }): Promise<string>;
+  sourceRecoveryUrl(gatewayId: string, pod: { uid: string; name: string }, slug: string): Promise<string>;
+  preflight(input: { gatewayUrl: string; gatewayId: string; fromGatewayId: string; migrationId: string; uid: string; slug: string;
+    claimStartedAt: number; targetPodUid: string; targetRelease: DurableRebuildRequest["targetRelease"]; expectedSystemConfigCommit: string;
+  }): Promise<{ configRevision: string; skippedSettings: unknown }>;
+  exclude(input: { gatewayId: string; migrationId: string; slug: string; pod: { uid: string; name: string }; agentIds: string[] }): Promise<void>;
+};
+
 export interface MigrateUserDeps {
+  automaticSharedRuntime?: AutomaticSharedRuntime;
+  automaticSharedRebuild?: (selection: AutomaticSharedSelection, ctx: OperationContext) => Promise<OperationResult>;
+  resumeAutomaticSharedRebuild?: OperationHandler;
   plannedRebuild?: PlannedRebuildDeps;
   preflightDisklessSharedRecovery?: (input: DisklessSharedRecoveryInput) => Promise<DisklessSharedRecoveryInput["freshPreflight"]>;
   commitDisklessSharedRecovery?: (input: DisklessSharedRecoveryInput) => Promise<DisklessSharedRestore>;
@@ -1005,7 +1035,7 @@ async function quiesceNativeReturnSource(
     migrationId, gatewayId, slug, schedulerHandoff: true, schedulerMigrationId: handoff.migrationId, retainNonportable: true,
   });
   try {
-    await step("quiesce-source", quiesce);
+    await step(SOURCE_QUIESCE_STEP, quiesce);
   } catch (error) {
     const hold = reportedAbandonedNativeScheduler(error, { gatewayId, slug, operationId });
     const recover = input.deps.recoverAbandonedNativeScheduler;
@@ -1015,7 +1045,7 @@ async function quiesceNativeReturnSource(
       fromGatewayId: gatewayId, toGatewayId: targets.toGatewayId, uid, slug, operationId,
       claimedStartedAt: op.startedAt, sourceEpoch: targets.fromEpoch, hold,
     }, client.scheduler, assertActiveClaim));
-    await step("quiesce-source", quiesce);
+    await step(SOURCE_QUIESCE_STEP, quiesce);
   }
 }
 
@@ -1448,9 +1478,9 @@ async function completeNativeReturn(
     logNativePark(deps, input, parked);
     if (input.handoff) {
       const handoff = input.handoff;
-      await reportNativeReturnStep(deps, ctx, "activate-scheduler", () => activateSharedSchedules(deps, ctx, handoff));
+      await reportNativeReturnStep(deps, ctx, ACTIVATE_SCHEDULER_STEP, () => activateSharedSchedules(deps, ctx, handoff));
     }
-    await reportNativeReturnStep(deps, ctx, "verify-target", () => verifyNativeReturnTarget(deps, input));
+    await reportNativeReturnStep(deps, ctx, TARGET_VERIFY_STEP, () => verifyNativeReturnTarget(deps, input));
     await native.acknowledgeCompletedSchedulerHandoff();
     return { steps: [], success: true, rolledBack: false, output: { nativeSourcePark: { ...parked } } };
   } catch (error) {
@@ -1887,7 +1917,7 @@ function userActivationDeferredForIdle(op: Operation, previous: SchedulerHandoff
   return op.input.recoverSourceOnly !== true && userActivationSourceRecoveryPending(op) &&
     previous.toGatewayId === op.input.toGatewayId &&
     lastStep?.status === "skipped" &&
-    (lastStep.name === "wait-for-active-work" || lastStep.name === "quiesce-source");
+    (lastStep.name === "wait-for-active-work" || lastStep.name === SOURCE_QUIESCE_STEP);
 }
 
 async function resumePreviousSource(
@@ -2045,13 +2075,14 @@ async function prepareSharedSourceAgentStores(input: {
     operationId: op.id, sourceEpoch: targets.fromEpoch, claimStartedAt: requiredClaimStartedAt(op),
   };
   const assertCurrent = async () => {
-    await ctx.assertActiveClaim!();
-    await deps.assertMigrationSourcePreparationAuthority!(authority);
+    await Promise.all([
+      ctx.assertActiveClaim!(),
+      deps.assertMigrationSourcePreparationAuthority!(authority),
+    ]);
   };
   await ctx.assertActiveClaim();
   await deps.setMigrationPhase({ uid, sourceGatewayId: targets.fromGatewayId, operationId: op.id, phase: "preparing" });
   try {
-    await assertCurrent();
     await deps.prepareMigrationAgentStores(targets.fromGatewayId, slug, { expectedUserUid: uid, assertCurrent });
     await assertCurrent();
   } catch (error) {
@@ -2086,8 +2117,8 @@ async function clearFailedSourcePreparation(input: {
   }
 }
 
-function migrationPlacementFailure(op: Operation, failure: { error: string }): { error: string; rolledBack?: false } {
-  if (op.schedulerHandoff?.forwardRecovery && /: revision-not-ready(?: \(.+\))?$/u.test(failure.error)) {
+function migrationPlacementFailure(op: Operation, failure: { error: string; rolledBack?: false }): { error: string; rolledBack?: false } {
+  if (failure.rolledBack !== false && op.schedulerHandoff?.forwardRecovery && /: revision-not-ready(?: \(.+\))?$/u.test(failure.error)) {
     return { error: `migration forward recovery pending: status 503: ${failure.error}`, rolledBack: false };
   }
   return failure;
@@ -2143,9 +2174,11 @@ async function confirmMeasuredOpenClawPair(
   source: VerifiedOpenClawBuild | null,
   target: VerifiedOpenClawBuild | null,
   { compareInstalledOpenClaw, readSharedOpenClawLaunch }: MigrateUserDeps,
-): Promise<"same" | "changed" | "unproven"> {
+): Promise<"same" | "changed" | "unproven" | "unavailable"> {
   if (!source?.observedSharedPod || !target?.observedSharedPod || !compareInstalledOpenClaw || !readSharedOpenClawLaunch) return "unproven";
-  if (await compareVerifiedOpenClawBuilds(source, target, compareInstalledOpenClaw) !== "same") return "unproven";
+  const comparison = await compareVerifiedOpenClawBuilds(source, target, compareInstalledOpenClaw);
+  if (comparison === "unavailable") return "unavailable";
+  if (comparison !== "same") return "unproven";
   const [sourceLaunch, targetLaunch] = await Promise.all([
     readSharedOpenClawLaunch(source.observedSharedPod), readSharedOpenClawLaunch(target.observedSharedPod),
   ]);
@@ -2176,6 +2209,9 @@ async function assertLiveHandoffOpenClawBuild(
   if (await compareVerifiedOpenClawBuilds(source, target) === "same") return;
   const comparison = await confirmMeasuredOpenClawPair(readPair, source, target, deps);
   if (comparison === "same") return;
+  if (comparison === "unavailable" && unproven === "wait") {
+    throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: installed OpenClaw runtime verification is temporarily unavailable");
+  }
   if (comparison === "changed" && unproven === "wait") {
     throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: observed OpenClaw runtime changed during verification");
   }
@@ -2184,6 +2220,58 @@ async function assertLiveHandoffOpenClawBuild(
 
 async function assertPreparationOpenClawBuild(deps: MigrateUserDeps, op: Operation, targets: MigrationTargets): Promise<void> {
   await assertLiveHandoffOpenClawBuild(deps, targets, op.schedulerHandoff === undefined ? "wait" : "refuse");
+}
+
+async function selectAutomaticSharedRebuild(deps: MigrateUserDeps, operation: Operation, targets: MigrationTargets,
+): Promise<AutomaticSharedSelection | null> {
+  if (targets.toRelease === null || ![
+    deps.automaticSharedRebuild, operation.origin === "automatic", operation.input.source === "continuous-placement-policy",
+    !operation.schedulerHandoff, !operation.userMigrationV2, !operation.sourceTransferExecution, !operation.progress?.length,
+    operation.cutoverCommittedAt === undefined, targets.fromGatewayClass === "shared", targets.toGatewayClass === "shared",
+    targets.sourceAssignmentMode === "assigned",
+  ].every(Boolean)) return null;
+  const targetRelease = targets.toRelease;
+  const readPair = () => Promise.all([
+    deps.readOpenClawBuild(targets.fromGatewayId, targets.fromRelease),
+    deps.readOpenClawBuild(targets.toGatewayId, targetRelease),
+  ]);
+  const [sourceBuild, targetBuild] = await readPair();
+  if (!sourceBuild?.observedSharedPod || !targetBuild?.observedSharedPod) {
+    throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: Shared placement lacks exact OpenClaw pod evidence");
+  }
+  const relation = await compareVerifiedOpenClawBuilds(sourceBuild, targetBuild, deps.compareInstalledOpenClaw);
+  if (relation === "same") return null;
+  if (relation !== "different") {
+    throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: Shared runtime comparison is unavailable");
+  }
+  const [sourceAgain, targetAgain] = await readPair();
+  if (!measuredPeerMatches(sourceBuild, sourceAgain) || !measuredPeerMatches(targetBuild, targetAgain)) {
+    throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: observed OpenClaw runtime changed during verification");
+  }
+  return { operation, sourceAssignmentEpoch: targets.fromEpoch, sourceBuild, targetBuild };
+}
+
+async function prepareOpenClawPlacement(deps: MigrateUserDeps, op: Operation, ctx: OperationContext, targets: MigrationTargets) {
+  const selection = await selectAutomaticSharedRebuild(deps, op, targets);
+  if (selection && deps.automaticSharedRebuild) return deps.automaticSharedRebuild(selection, ctx);
+  await assertPreparationOpenClawBuild(deps, op, targets);
+  return null;
+}
+
+async function recoverBeforeMigrationPreparation(deps: MigrateUserDeps, op: Operation, ctx: OperationContext, user: UserGatewayInfo, uid: string) {
+  const rebuilt = await resumePreviousSchedulerAttempt(deps, op, ctx, user, uid);
+  return sourceOnlyRecoveryResult(op, rebuilt, ctx, deps.now());
+}
+
+async function resolveDeclaredMigrationTargets(deps: MigrateUserDeps, user: UserGatewayInfo,
+  request: { uid: string; toGatewayId: string }, migrationInput: MigrateUserInput,
+) {
+  const resolved = await resolveMigrationTargets(deps, request.uid, user, request.toGatewayId);
+  if ("targets" in resolved && declaredMigrationSourceChanged(migrationInput, resolved.targets.fromGatewayId)) {
+    return { error: `declared source ${migrationInput.fromGatewayId} does not match resolved source ${resolved.targets.fromGatewayId}`,
+      rolledBack: false as const };
+  }
+  return resolved;
 }
 
 async function prepareMigration(
@@ -2216,24 +2304,12 @@ async function prepareMigration(
   const migrationId = deps.genMigrationId(op.id);
 
   try {
-    const sourceRecovered = await resumePreviousSchedulerAttempt(deps, op, ctx, user, request.uid);
-    const rollback = await sourceOnlyRecoveryResult(op, sourceRecovered, ctx, deps.now());
+    const rollback = await recoverBeforeMigrationPreparation(deps, op, ctx, user, request.uid);
     if (rollback) return { result: rollback };
-    const resolved = await resolveMigrationTargets(
-      deps,
-      request.uid,
-      user,
-      request.toGatewayId,
-    );
+    const resolved = await resolveDeclaredMigrationTargets(deps, user, request, migrationInput);
     if ("error" in resolved) return migrationPlacementFailure(op, resolved);
-    if (declaredMigrationSourceChanged(migrationInput, resolved.targets.fromGatewayId)) {
-      return {
-        error:
-          `declared source ${migrationInput.fromGatewayId} does not match resolved source ${resolved.targets.fromGatewayId}`,
-        rolledBack: false,
-      };
-    }
-    await assertPreparationOpenClawBuild(deps, op, resolved.targets);
+    const sharedRebuild = await prepareOpenClawPlacement(deps, op, ctx, resolved.targets);
+    if (sharedRebuild) return { result: sharedRebuild };
     await assertPrivateProjectAgentCompatibility(deps, op, resolved.targets, { uid: request.uid, slug: user.slug });
     await assertForwardRecoveryBeforePreparation(op, resolved.targets, user.slug, request.uid, ctx);
     const automatic = resolveOperationOrigin(op.origin) === "automatic";
@@ -2481,7 +2557,7 @@ async function executeMigrationAttempt(
       await ctx.reportStep(step);
       if (step.name === "rollback:unmount-target" && step.status === "done") targetUnmountConfirmed = true;
       if (["keys-sync-state", "pre-sync-state", "wait-for-active-work"].includes(step.name) && step.status === "failed") preparationFailed = true;
-      if (["final-sync-state", "verify-target"].includes(step.name) && step.status === "failed") postQuiesceFailed = true;
+      if (["final-sync-state", TARGET_VERIFY_STEP].includes(step.name) && step.status === "failed") postQuiesceFailed = true;
       if (step.name === "final-sync-state" && step.status === "failed") targetReleased = releasedTargetImportFailure(step.error, prepared.toGatewayId, prepared.migrationId);
       await progress.report(step.name, step.status, step.status === "running" ? step.startedAt : step.completedAt);
     },
@@ -2798,7 +2874,7 @@ async function runDisklessSharedReturn(deps: MigrateUserDeps, op: Operation, ctx
       if (current.release !== release.release || current.payloadHash !== release.payloadHash || current.openclawSourceSha !== release.openclawSourceSha) {
         throw new Error("diskless return target OpenClaw build changed during restore");
       }
-      await reportNativeReturnStep(deps, ctx, "activate-scheduler", () => client.scheduler({ ...scheduler, phase: "activate" }));
+      await reportNativeReturnStep(deps, ctx, ACTIVATE_SCHEDULER_STEP, () => client.scheduler({ ...scheduler, phase: "activate" }));
       await reportNativeReturnStep(deps, ctx, "restore-durable-schedule-declarations", () => recoverDisklessScheduleDeclarations(deps, input, client, plan));
     };
     if (recovery.restorePending) {
@@ -2808,7 +2884,7 @@ async function runDisklessSharedReturn(deps: MigrateUserDeps, op: Operation, ctx
           ...scheduler, phase: "stage", agentIds: plan.native.agentIds, snapshot: plan.native, retainNonportable: true,
         }));
         await stageDisabledScheduleDeclarations(client, scheduler, plan);
-        await reportNativeReturnStep(deps, ctx, "verify-target", () => verifyNativeReturnTarget(deps, input));
+        await reportNativeReturnStep(deps, ctx, TARGET_VERIFY_STEP, () => verifyNativeReturnTarget(deps, input));
         if (!recovery.freshPreflight) await finishSchedules();
       });
     } else if (!recovery.freshPreflight) {
@@ -2850,7 +2926,7 @@ async function checkpointPlannedSource(
   trackFence(true);
   await rebuild.setSourceAdmission(input, writers.source, "quiescing");
   try {
-    const drained = await reportNativeReturnStep(deps, ctx, "quiesce-source", () =>
+    const drained = await reportNativeReturnStep(deps, ctx, SOURCE_QUIESCE_STEP, () =>
       client.quiesce({ migrationId, slug, gatewayId, timeoutMs: 60_000, stopMattermost: true,
         schedulerHandoff: true, schedulerMigrationId: migrationId, retainNonportable: true }));
     if (!drained.drained || drained.runningCount !== 0 || drained.migrationId !== migrationId || drained.slug !== slug) {
@@ -2921,7 +2997,7 @@ async function restorePlannedDestination(
         client, log: deps.log, now: deps.now, wait: deps.sleep,
       }, { ...scheduleRequest, phase: "stage", agentIds: plan.native.agentIds, snapshot: plan.native, retainNonportable: true }));
       await stageDisabledScheduleDeclarations(client, scheduleRequest, plan);
-      await reportNativeReturnStep(deps, ctx, "verify-target", () => verifyNativeReturnTarget(deps, { toGatewayId: gatewayId, slug, migrationId, allowUnready: true }));
+      await reportNativeReturnStep(deps, ctx, TARGET_VERIFY_STEP, () => verifyNativeReturnTarget(deps, { toGatewayId: gatewayId, slug, migrationId, allowUnready: true }));
       await assertPlannedTargetBuild(deps, input, "restoring");
     });
   }
@@ -2930,7 +3006,7 @@ async function restorePlannedDestination(
   await assertPlannedTargetBuild(deps, input, "restoring");
   await reportNativeReturnStep(deps, ctx, "release-target-ingress", () =>
     client.resume({ ...scheduleRequest, role: "target", requireExactAcknowledgement: true }));
-  await reportNativeReturnStep(deps, ctx, "activate-scheduler", () => client.scheduler({ ...scheduleRequest, phase: "activate" }));
+  await reportNativeReturnStep(deps, ctx, ACTIVATE_SCHEDULER_STEP, () => client.scheduler({ ...scheduleRequest, phase: "activate" }));
   await reportNativeReturnStep(deps, ctx, "restore-durable-schedule-declarations", () =>
     recoverDisklessScheduleDeclarations(deps, { uid, slug, toGatewayId: gatewayId, migrationId }, client, plan));
   return { targetRelease: input.targetRelease, heldSchedules: heldScheduleIds.length,
@@ -2977,7 +3053,217 @@ async function runPlannedRebuild(deps: MigrateUserDeps, op: Operation, ctx: Oper
   }
 }
 
-export function createMigrateUserHandler(deps: MigrateUserDeps): OperationHandler {
+function readAutomaticSharedRun(op: Operation) {
+  const { uid, userSlug: slug, fromGatewayId, toGatewayId, plannedSharedRestore, sourcePodName, sourcePodUid, targetRelease } = op.input;
+  const target = plannedSharedRestore as { targetPodUid?: unknown; targetPodName?: unknown } | undefined;
+  const release = targetRelease as DurableRebuildRequest["targetRelease"] | undefined;
+  if (typeof uid !== "string" || typeof slug !== "string" || typeof fromGatewayId !== "string" || typeof toGatewayId !== "string" ||
+      typeof sourcePodName !== "string" || typeof sourcePodUid !== "string" || typeof target?.targetPodUid !== "string" ||
+      typeof target.targetPodName !== "string" || !release || typeof release.release !== "number" || !op.startedAt) {
+    throw new Error("automatic Shared durable rebuild intent is incomplete");
+  }
+  return { uid, slug, fromGatewayId, toGatewayId, targetRelease: release, source: { uid: sourcePodUid, name: sourcePodName },
+    target: { uid: target.targetPodUid, name: target.targetPodName }, claim: { operationId: op.id, claimStartedAt: op.startedAt } };
+}
+
+type AutomaticSharedRun = ReturnType<typeof readAutomaticSharedRun>;
+
+async function saveAutomaticSharedSource(deps: MigrateUserDeps, owner: AutomaticSharedRuntime, input: AutomaticSharedRun, ctx: OperationContext) {
+  const { fromGatewayId: gatewayId, slug, claim, source } = input;
+  const migrationId = deps.genMigrationId(claim.operationId);
+  const rpc = { migrationId, gatewayId, slug };
+  const sourceRpc = async () => {
+    await ctx.assertActiveClaim!();
+    const url = await owner.podUrl(gatewayId, source);
+    return deps.buildClient(() => url);
+  };
+  const drained = await reportNativeReturnStep(deps, ctx, SOURCE_QUIESCE_STEP, async () => (await sourceRpc()).quiesce({
+    ...rpc, timeoutMs: 60_000, stopMattermost: true, schedulerHandoff: true, schedulerMigrationId: migrationId, retainNonportable: true,
+  }));
+  if (!drained.drained || drained.runningCount !== 0 || drained.migrationId !== migrationId || drained.slug !== slug) {
+    throw new Error("automatic Shared rebuild source has unsettled work");
+  }
+  const schedule = await reportNativeReturnStep(deps, ctx, "save-schedules", async () =>
+    (await sourceRpc()).scheduler({ ...rpc, phase: "export", retainNonportable: true }));
+  const flushStartedAt = deps.now();
+  const flushed = await reportNativeReturnStep(deps, ctx, "save-source", async () =>
+    (await sourceRpc()).flushGateway({ ...rpc, reason: "shared-durable-rebuild" }));
+  if (!flushed.ok || flushed.migrationId !== migrationId || flushed.slug !== slug || !flushed.systemConfigCommit) {
+    throw new Error("automatic Shared rebuild source did not acknowledge an accepted configuration");
+  }
+  await saveAutomaticSharedRebuild(owner.store, claim,
+    { flushStartedAt, systemConfigCommit: flushed.systemConfigCommit, scheduleSnapshot: schedule.snapshot }, deps.now());
+}
+
+async function runAutomaticSharedRebuild(
+  deps: MigrateUserDeps, owner: AutomaticSharedRuntime, operation: Operation, ctx: OperationContext,
+): Promise<OperationResult> {
+  let armed: AutomaticSharedRun | undefined;
+  try {
+    if (!ctx.assertActiveClaim || !ctx.withUserRestoreFence) throw new Error("automatic Shared rebuild restore fence is unavailable");
+    const op = await owner.store.journal.operations.get(operation.id);
+    if (!op || op.startedAt !== operation.startedAt || op.status !== "running") throw new Error("automatic Shared rebuild claim changed");
+    const input = readAutomaticSharedRun(op);
+    armed = input;
+    if (op.sourceRuntimeRecovery?.sharedSourceRollback === "complete") return { success: false, rolledBack: true, steps: [], error: "automatic Shared rebuild restored its original source" };
+    if (op.sourceRuntimeRecovery?.sharedSourceRollback === "started") throw new Error("automatic Shared source rollback is being resumed");
+    return await continueAutomaticSharedRebuild(deps, owner, op, input, ctx);
+  } catch (error) {
+    const failureReason = errorMessage(error);
+    if (armed && !(error instanceof MigrationDrainPendingError)) {
+      try {
+        if (await recoverAutomaticSharedSource(deps, owner, armed, ctx)) return {
+          success: false, rolledBack: true, steps: [], error: "automatic Shared rebuild restored its original source",
+          output: { sourceRecoveryReason: failureReason },
+        };
+      } catch (rollbackError) {
+        deps.log(`automatic Shared rebuild source recovery pending: ${errorMessage(rollbackError)}`);
+      }
+    }
+    return { ...failure(`automatic Shared durable rebuild pending: status 503: ${failureReason}`, false),
+      output: { durableRebuildFencePending: true } };
+  }
+}
+
+async function continueAutomaticSharedRebuild(deps: MigrateUserDeps, owner: AutomaticSharedRuntime,
+  op: Pick<Operation, "id"> & { sourceRuntimeRecovery?: Record<string, unknown>; restoreAttempt?: Record<string, unknown> },
+  input: AutomaticSharedRun, ctx: OperationContext,
+): Promise<OperationResult> {
+  const { uid, slug, fromGatewayId, toGatewayId: gatewayId, target, claim } = input;
+  const migrationId = deps.genMigrationId(claim.operationId);
+  if (!op.sourceRuntimeRecovery) await saveAutomaticSharedSource(deps, owner, input, ctx);
+  const saved = (await owner.store.journal.operations.get(op.id))?.sourceRuntimeRecovery;
+  const expectedSystemConfigCommit = saved?.expectedSystemConfigCommit;
+  if (!saved || typeof expectedSystemConfigCommit !== "string") throw new Error("automatic Shared rebuild lost its accepted revision");
+  if (!saved.targetPreflight) {
+    await ctx.assertActiveClaim!();
+    const gatewayUrl = await owner.podUrl(gatewayId, target);
+    const report = await reportNativeReturnStep(deps, ctx, "preflight-target", () => owner.preflight({
+      gatewayUrl, gatewayId, fromGatewayId, migrationId, uid, slug, expectedSystemConfigCommit,
+      claimStartedAt: claim.claimStartedAt, targetPodUid: target.uid, targetRelease: input.targetRelease,
+    }));
+    await recordAutomaticSharedPreflight(owner.store, claim, report, deps.now());
+  }
+  await ctx.assertActiveClaim!(true);
+  const recordedExclusion = op.restoreAttempt?.sharedSourceExclusion ?? saved.sharedSourceExclusionConfirmed;
+  let exclusion = recordedExclusion as Awaited<ReturnType<typeof beginAutomaticSharedExclusion>> | undefined;
+  if (!exclusion) {
+    exclusion = await beginAutomaticSharedExclusion(owner.store, claim, deps.now());
+    const agentIds = exclusion.excludedAgentIds;
+    await reportNativeReturnStep(deps, ctx, "exclude-source", () => owner.exclude({
+      gatewayId: fromGatewayId, slug, migrationId, pod: input.source, agentIds,
+    }));
+    await recordAutomaticSharedSourceExclusion(owner.store, claim, exclusion, deps.now());
+  }
+  const recovery = await reserveAutomaticSharedRebuild(owner.store, claim, exclusion, deps.now());
+  return { success: true, rolledBack: false, steps: [], output: await restoreAutomaticSharedDestination(deps, owner, input, recovery, ctx) };
+}
+
+async function recoverAutomaticSharedSource(deps: MigrateUserDeps, owner: AutomaticSharedRuntime, input: AutomaticSharedRun,
+  ctx: OperationContext,
+): Promise<boolean> {
+  const { claim, slug, fromGatewayId: gatewayId, source } = input;
+  await ctx.assertActiveClaim!(true);
+  if (!await setAutomaticSharedSourceRollback(owner.store, claim, "start", deps.now())) return false;
+  const url = await owner.sourceRecoveryUrl(gatewayId, source, slug);
+  const client = deps.buildClient(() => url);
+  const rpc = { migrationId: deps.genMigrationId(claim.operationId), gatewayId, slug };
+  await reportNativeReturnStep(deps, ctx, "resume-source-scheduler", () => client.scheduler({ ...rpc, phase: "resume" }));
+  await reportNativeReturnStep(deps, ctx, "resume-source-ingress", () => client.resume({ ...rpc, requireExactAcknowledgement: true }));
+  await owner.sourceRecoveryUrl(gatewayId, source, slug);
+  return setAutomaticSharedSourceRollback(owner.store, claim, "complete", deps.now());
+}
+
+async function restoreAutomaticSharedDestination(deps: MigrateUserDeps, owner: AutomaticSharedRuntime, input: AutomaticSharedRun,
+  recovery: DurableRebuildRestore, ctx: OperationContext,
+): Promise<OperationResult["output"]> {
+  const { uid, slug, fromGatewayId, toGatewayId: gatewayId, target, claim, targetRelease } = input;
+  const migrationId = deps.genMigrationId(claim.operationId);
+  const rpc = { migrationId, slug, gatewayId };
+  const assertTarget = async () => {
+    await ctx.assertActiveClaim!(true);
+    const proof = await deps.readOpenClawBuild(gatewayId, targetRelease.release);
+    if (!proof || proof.payloadHash !== targetRelease.payloadHash || proof.openclawSourceSha !== targetRelease.openclawSourceSha ||
+        !isDeepStrictEqual(proof.observedSharedPod, target)) throw new Error("automatic Shared rebuild no longer owns the measured target build");
+    const url = await owner.podUrl(gatewayId, target);
+    return deps.buildClient(() => url);
+  };
+  const op = await owner.store.journal.operations.get(claim.operationId);
+  const preflight = op?.sourceRuntimeRecovery?.targetPreflight as { skippedSettings?: unknown } | undefined;
+  const expectedOmissions = normalizeDurableConfigOmissions(preflight?.skippedSettings);
+  if (!expectedOmissions) throw new Error("automatic Shared rebuild lost its preflight result");
+  const snapshot = await readDisklessCompleteSnapshot(deps, input, recovery.restorePending ? fromGatewayId : undefined);
+  const plan = planDisklessScheduleRecovery({ snapshot: recovery.schedule, migrationId, owner: snapshot, requireReauthorization: true,
+    requesterProfileId: null });
+  if (recovery.restorePending) {
+    await ctx.withUserRestoreFence!({ uid, slug, gatewayId, fromGatewayId, assignmentEpoch: recovery.targetEpoch, resume: true }, async () => {
+      const client = await assertTarget();
+      const authority = await deps.readDisklessRestoreAuthority?.({ uid, slug, gatewayId });
+      if (!authority || authority.migrationId !== migrationId || authority.assignmentEpoch !== recovery.targetEpoch) {
+        throw new Error("automatic Shared rebuild has lost its current dispatch authority");
+      }
+      const restored = await reportNativeReturnStep(deps, ctx, "restore-target", () => client.restoreTarget({
+        ...rpc, uid, resume: true, snapshot: { ...snapshot, gatewayId, restoreAuthority: authority, runtimeMutationFenced: true },
+        freshRuntimeStores: true, workspaceCommits: recovery.workspaceCommits, expectedSystemConfigCommit: recovery.expectedSystemConfigCommit,
+      }));
+      if (!restored.restored || restored.migrationId !== migrationId || restored.slug !== slug ||
+          !isDeepStrictEqual(normalizeDurableConfigOmissions(restored.configOmissions ?? []), expectedOmissions)) {
+        throw new Error("automatic Shared rebuild did not reproduce its verified config projection");
+      }
+      await reportNativeReturnStep(deps, ctx, "stage-durable-scheduler", () => callReleasedTargetScheduler({
+        client, log: deps.log, now: deps.now, wait: deps.sleep,
+      }, { ...rpc, phase: "stage", agentIds: plan.native.agentIds, snapshot: plan.native, retainNonportable: true }));
+      await stageDisabledScheduleDeclarations(client, rpc, plan);
+      const verified = await reportNativeReturnStep(deps, ctx, TARGET_VERIFY_STEP, () => client.verifyTarget(rpc));
+      if (!verified.ready) throw new Error("automatic Shared rebuild target is not ready");
+      await assertTarget();
+    });
+  }
+  const client = await assertTarget();
+  await reportNativeReturnStep(deps, ctx, "release-target-ingress", () => client.resume({ ...rpc, role: "target", requireExactAcknowledgement: true }));
+  await reportNativeReturnStep(deps, ctx, ACTIVATE_SCHEDULER_STEP, () => client.scheduler({ ...rpc, phase: "activate" }));
+  await reportNativeReturnStep(deps, ctx, "restore-durable-schedule-declarations", () =>
+    recoverDisklessScheduleDeclarations(deps, { uid, slug, toGatewayId: gatewayId, migrationId }, client, plan));
+  return { targetRelease, configOmissions: expectedOmissions,
+    heldSchedules: new Set([...plan.retained.flatMap(job => job.sourceJobId ? [job.sourceJobId] : []),
+      ...(recovery.schedule.retainedJobIds ?? [])]).size };
+}
+
+function automaticSharedOwners(deps: MigrateUserDeps, owner: AutomaticSharedRuntime): Partial<MigrateUserDeps> {
+  return {
+    automaticSharedRebuild: async ({ operation, sourceAssignmentEpoch, sourceBuild, targetBuild }, ctx) => {
+      if (!operation.startedAt || !sourceBuild.observedSharedPod || !targetBuild.observedSharedPod) {
+        return failure("automatic Shared rebuild requires its exact claimed writer pair", false);
+      }
+      const bind = (build: VerifiedOpenClawBuild, pod: NonNullable<VerifiedOpenClawBuild["observedSharedPod"]>) =>
+        ({ podName: pod.name, podUid: pod.uid, release: { release: build.release, payloadHash: build.payloadHash, openclawSourceSha: build.openclawSourceSha } });
+      const claim = { operationId: operation.id, claimStartedAt: operation.startedAt };
+      const selection = { sourceAssignmentEpoch, source: bind(sourceBuild, sourceBuild.observedSharedPod), target: bind(targetBuild, targetBuild.observedSharedPod) };
+      const { uid, userSlug: slug, fromGatewayId, toGatewayId: gatewayId } = operation.input;
+      if (typeof uid !== "string" || typeof slug !== "string" || typeof fromGatewayId !== "string" || typeof gatewayId !== "string") {
+        return failure("automatic Shared rebuild requires the exact policy-selected tenant and destination", false);
+      }
+      try {
+        const migrationId = deps.genMigrationId(operation.id);
+        const sourceUrl = await owner.podUrl(fromGatewayId, sourceBuild.observedSharedPod);
+        await owner.assertSourceCapability({ gatewayUrl: sourceUrl, gatewayId: fromGatewayId, uid, slug, migrationId,
+          sourcePodUid: selection.source.podUid, sourceOpenClawSourceSha: sourceBuild.openclawSourceSha });
+        const gatewayUrl = await owner.podUrl(gatewayId, targetBuild.observedSharedPod);
+        await owner.assertTargetEligibility({ gatewayUrl, gatewayId, uid, slug, migrationId,
+          targetPodUid: selection.target.podUid, targetOpenClawSourceSha: targetBuild.openclawSourceSha });
+        await owner.withRuntimeLock(() => armAutomaticSharedRebuild(owner.store, claim, selection, deps.now()));
+      } catch (error) {
+        if (error instanceof SharedRuntimeReentryUnavailableError) return failure(error.message, false);
+        return failure(`automatic Shared durable rebuild pending: status 503: ${errorMessage(error)}`, false);
+      }
+      return runAutomaticSharedRebuild(deps, owner, operation, ctx);
+    },
+    resumeAutomaticSharedRebuild: (operation, ctx) => runAutomaticSharedRebuild(deps, owner, operation, ctx),
+  };
+}
+
+export function createMigrateUserHandler(input: MigrateUserDeps): OperationHandler {
+  const deps = input.automaticSharedRuntime ? { ...input, ...automaticSharedOwners(input, input.automaticSharedRuntime) } : input;
   const runLiveMigration: OperationHandler = async (op, ctx) => {
     if (op.input.sourceTransferMode !== undefined && op.input.sourceTransferMode !== RETAINED_POD) throw new Error('unsupported source transfer mode');
     if (op.input.sourceTransferMode === RETAINED_POD && (!deps.observeSourceTransfer || (typeof op.input.fromGatewayId !== 'string' || !op.input.fromGatewayId.startsWith('shared-')))) throw new Error('retained source transfer requires a Shared source');
@@ -3003,6 +3289,10 @@ export function createMigrateUserHandler(deps: MigrateUserDeps): OperationHandle
     ));
   };
   return (op, ctx) => {
+    if (op.input.durableRebuild === true && op.input.plannedSharedRestore !== undefined) {
+      return deps.resumeAutomaticSharedRebuild?.(op, ctx) ??
+        Promise.resolve(failure("automatic Shared durable rebuild owner is unavailable", false));
+    }
     if (op.input.durableRebuild === true) return runPlannedRebuild(deps, op, ctx);
     if (op.input.durableRecovery === true) return runDisklessSharedReturn(deps, op, ctx);
     return runLiveMigration(op, ctx);

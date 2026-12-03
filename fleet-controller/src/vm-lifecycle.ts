@@ -1,5 +1,6 @@
+import { expiredRebuildPreparationRetirementId } from "./lib/rebuild-source-retirement.js";
 import { createHash } from "node:crypto";
-import { readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
+import { durableRebuildAllowsSourceHome, readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
 import { HELD_NATIVE_OFFLINE_SOURCE_FENCE_KIND } from "@octogee/core/fleet-state";
 import { isDeepStrictEqual } from "node:util";
 import { rearmRestoredHomeForDemand, restoreArchivedHome } from "./lib/archived-home-restore.js";
@@ -173,7 +174,7 @@ function rebuildVmLabels(environment: string, ownerUid: string): Record<string, 
   return { ...ownerVmLabels(environment, ownerUid), purpose: REBUILD_VM_PURPOSE };
 }
 
-function rebuildVmName(environment: string, ownerUid: string, gatewayId: string): string {
+export function rebuildVmName(environment: string, ownerUid: string, gatewayId: string): string {
   const suffix = createHash("sha256").update(JSON.stringify([ownerUid, gatewayId])).digest("hex").slice(0, 24);
   return gatewayVmInstanceName(environment, `rebuild-${suffix}`);
 }
@@ -650,7 +651,8 @@ async function deleteOwnedRebuildVms(
         const runtime = vm.gatewayId ? await tx.fleetRegistry.get(vm.gatewayId) : null;
         const candidate = readDurableRebuildCandidateHome(runtime);
         if (!runtime || !candidate || candidate.uid !== ownerUid || runtime.vm?.instanceId !== vm.instanceId ||
-            (candidate.instanceId && candidate.instanceId !== vm.instanceId) || (candidate.home && candidate.home.id !== home.id)) {
+            (candidate.instanceId && candidate.instanceId !== vm.instanceId) ||
+            (candidate.home ? candidate.home.id !== home.id : home.name !== `${vm.name}-home`)) {
           throw new Error("Unjournaled rebuild VM home must be inventoried before owner erasure");
         }
         await tx.fleetRegistry.patch(runtime.gatewayId, { vmHome: {
@@ -1493,7 +1495,7 @@ async function verifyPreparingRebuildPlacement(deps: VmLifecycleDeps, request: R
   const target = restore ? await deps.store.gateways.assignments.get(gatewayId, ownerUid) : null;
   const isFencedTarget = reservedRebuildVmMatches({ owner, request, source, target });
   if (root.desiredRelease !== candidate.targetRelease.release || (!isSource && !isFencedTarget) ||
-      owner.home.homeArchive || owner.home.homeStorage || owner.home.homeMigration || owner.home.homeErasure) {
+      !durableRebuildAllowsSourceHome(owner, candidate.sourceGatewayId)) {
     throw new Error("durable rebuild candidate source assignment or home custody changed");
   }
 }
@@ -1541,12 +1543,16 @@ function verifyRebuildHome(candidate: RebuildVmRequest["candidate"], home: Retai
 async function recordRebuildVmHome(deps: VmLifecycleDeps, { gatewayId, ownerUid, spec, candidate }: RebuildVmRequest,
   state: GatewayVmState, home: RetainedUserHome): Promise<void> {
   await deps.store.transaction({ label: "durable-rebuild.record-vm-home" }, async tx => {
-    const [runtime, currentRoot] = await Promise.all([tx.fleetRegistry.get(gatewayId), tx.gateways.roots.get(gatewayId)]);
+    const [runtime, currentRoot, owner] = await Promise.all([
+      tx.fleetRegistry.get(gatewayId), tx.gateways.roots.get(gatewayId), tx.users.records.get(ownerUid),
+    ]);
     const current = readDurableRebuildCandidateHome(runtime);
-    if (!runtime || currentRoot?.desiredStatus !== "running" || currentRoot.ownerUid !== ownerUid ||
+    if (!runtime || !owner || currentRoot?.desiredStatus !== "running" || currentRoot.ownerUid !== ownerUid ||
+        (candidate.phase === "preparing" && !durableRebuildAllowsSourceHome(owner, candidate.sourceGatewayId)) ||
         !isDeepStrictEqual(current, candidate) || (runtime.vm?.instanceId && runtime.vm.instanceId !== state.instanceId)) {
       throw new Error("durable rebuild candidate custody changed while allocating its VM");
     }
+    verifyRebuildHome(candidate, home, readDurableRebuildHomeDisk(owner.home.homeDisk), state.instanceName);
     await tx.fleetRegistry.patch(gatewayId, { runtime: "gce-vm", vmSpec: spec, vm: state,
       vmHome: { ...runtime.vmHome, durableRebuildCandidate: { ...candidate, home, instanceId: state.instanceId } },
     }, { revision: runtime.revision });
@@ -1633,6 +1639,46 @@ async function finishEnsuredVm(deps: VmLifecycleDeps, request: {
 async function hasHeldOfflineSourceFence(store: PlatformStateStore, gatewayId: string): Promise<boolean> {
   const root = await store.gateways.roots.get(gatewayId);
   return root?.runtimeRestartFence?.kind === HELD_NATIVE_OFFLINE_SOURCE_FENCE_KIND;
+}
+
+async function readExpiredCandidateRetirement(store: PlatformStateStore, gatewayId: string, data: VmRuntimeFields | undefined) {
+  const candidate = readDurableRebuildCandidateHome(data);
+  if (candidate?.phase !== "preparing") return null;
+  const root = await store.gateways.roots.get(gatewayId);
+  return root?.retirementClaim?.operationId === expiredRebuildPreparationRetirementId(gatewayId) ? candidate : null;
+}
+
+async function parkExpiredCandidate(deps: VmLifecycleDeps, gatewayId: string, candidate: RebuildVmRequest["candidate"]): Promise<GatewayVmState | null> {
+  const instanceName = rebuildVmName(deps.environment, candidate.uid, gatewayId);
+  const description = await deps.vm.find(instanceName);
+  if (!description) return null;
+  assertRebuildCandidateInventory(deps, candidate.uid, description, gatewayId, candidate.instanceId);
+  if (description.name !== instanceName || description.metadata["octogee-owner-uid"] !== candidate.uid) {
+    throw new Error("Expired rebuild VM identity changed before retirement");
+  }
+  const home = await deps.vm.retainHome(instanceName, description.zone, candidate.uid);
+  const recorded = stateFrom(description, deps.now(), null);
+  await deps.store.transaction({ label: "durable-rebuild.inventory-expired-vm" }, async tx => {
+    const [root, runtime, owner, empty] = await Promise.all([
+      tx.gateways.roots.get(gatewayId), tx.fleetRegistry.get(gatewayId),
+      tx.users.records.get(candidate.uid), tx.gateways.assignments.isEmpty(gatewayId),
+    ]);
+    if (!runtime || !owner || !empty || root?.ownerUid !== candidate.uid || root.desiredStatus !== "retired" ||
+        root.retirementClaim?.operationId !== expiredRebuildPreparationRetirementId(gatewayId) ||
+        !isDeepStrictEqual(readDurableRebuildCandidateHome(runtime), candidate) ||
+        (runtime.vm?.instanceId && runtime.vm.instanceId !== recorded.instanceId)) {
+      throw new Error("Expired rebuild preparation changed before its VM could be retired");
+    }
+    verifyRebuildHome(candidate, home, readDurableRebuildHomeDisk(owner.home.homeDisk), instanceName);
+    await tx.fleetRegistry.patch(gatewayId, { vm: recorded, vmHome: {
+      ...runtime.vmHome, durableRebuildCandidate: { ...candidate, home, instanceId: recorded.instanceId },
+    } }, { revision: runtime.revision });
+  });
+  if (STOPPED_STATUSES.has(description.status)) return stateFrom(description, deps.now(), "idle");
+  await deps.vm.stop(instanceName, description.zone);
+  const stopped = verifiedStoppedVm(description, await deps.vm.describe(instanceName, description.zone));
+  deps.log(`[vm-gateway-runtime] ${gatewayId}: stopped expired rebuild VM ${instanceName} with its home retained`);
+  return stateFrom(stopped, deps.now(), "idle");
 }
 
 export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
@@ -1731,6 +1777,8 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     pauses.assertNoneInFlight(gatewayId);
     await creations.inserted(gatewayId);
     const { data, vm } = await readVmRecord(deps.store, gatewayId);
+    const expiredCandidate = await readExpiredCandidateRetirement(deps.store, gatewayId, data);
+    if (expiredCandidate) return parkExpiredCandidate(deps, gatewayId, expiredCandidate);
     if (!vm) return null;
     const description = await stoppableVm(deps, gatewayId, vm);
     if (!description) return null;

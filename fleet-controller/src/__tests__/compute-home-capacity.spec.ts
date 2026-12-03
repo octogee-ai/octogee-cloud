@@ -41,3 +41,19 @@ describe("retained home capacity", () => {
     await expect(unchanged.client.expandHome(home, "Owner", 50)).rejects.toThrow(/capacity/);
   });
 });
+
+it("refuses a protected but differently named home before reading or changing any candidate disk", async () => {
+  const request = vi.fn<ComputeRequest>(async () => { throw new Error("unexpected disk request"); });
+  const client = createVmHomeClient({
+    projectId: home.projectId, request, waitForOperation: async () => {}, journalHomeResize: async (_input, action) => action(),
+    readInstance: async () => ({
+      id: "55", metadata: { items: [{ key: "octogee-owner-uid", value: "Owner" }] }, disks: [
+        { boot: true, source: `projects/test/zones/${home.zone}/disks/boot` },
+        { boot: false, source: home.source, deviceName: "octogee-home", autoDelete: false },
+      ],
+    }),
+  });
+  await expect(client.readAttachedGuestDisks("candidate-vm", home.zone, "Owner", "55", "candidate-vm-home"))
+    .rejects.toThrow("Attached guest home name changed");
+  expect(request).not.toHaveBeenCalled();
+});

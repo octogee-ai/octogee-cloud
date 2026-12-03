@@ -154,6 +154,15 @@ describe("serialFleetOperationsConflict", () => {
       )).toBe(false);
     });
 
+    it("retains the destination lock after durable Shared acknowledgement until effects are released", () => {
+      const durable = { ...committed, status: "running", input: {
+        ...committed.input, source: "continuous-placement-policy", durableRebuild: true, plannedSharedRestore: { targetPodUid: "p" },
+      } };
+      const rollout = { id: "next-roll", kind: "rollout", input: { gatewayId: "shared-1" } };
+      expect(serialFleetOperationsConflict(rollout, durable)).toBe(true);
+      expect(serialFleetOperationsConflict(rollout, { ...durable, status: "succeeded" })).toBe(false);
+    });
+
     it("keeps the lock until the cutover is recorded", () => {
       const { cutoverCommittedAt: _released, ...inFlight } = committed;
       expect(serialFleetOperationsConflict(

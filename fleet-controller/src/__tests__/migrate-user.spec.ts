@@ -1,3 +1,5 @@
+import { acknowledgeUserRestore, beginUserRestore, readUserRestoreAuthoritySnapshot } from "@octogee/core/fleet-state";
+import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { DurableRebuildApprovalChangedError } from "@octogee/core/durable-user-rebuild";
 import { migrationSourceReady } from "../migration-root-stability.js";
 import { generateKeyPairSync } from "node:crypto";
@@ -7,7 +9,7 @@ import type { OperationRecord } from "@octogee/core/platform-state";
 import { createMigrateUserHandler, FRESH_TARGET_CONFIG_COMMIT_WAIT_MS } from "../handlers/migrate-user";
 import type { MigrateUserDeps } from "../handlers/migrate-user";
 import type { OperationContext } from "../operation-router";
-import { createMigrationClient, MigrationDrainPendingError, MigrationRpcError, MigrationTransportError, type MigrationClient } from "@octogee/core/fleet-migration-client";
+import { createMigrationClient, MigrationDrainPendingError, MigrationRpcError, MigrationTransportError, SharedRuntimeReentryUnavailableError, type MigrationClient } from "@octogee/core/fleet-migration-client";
 import {
   ADD_USER_DEADLINE_MS,
   MIGRATION_VERIFY_DEFAULT_AGENT_ATTACH_IN_PROGRESS,
@@ -4456,6 +4458,90 @@ describe("live handoff runtime identity", () => {
     expect(h.client.quiesce).not.toHaveBeenCalled();
   });
 
+  it("keeps a temporary registry outage pending before custody and permits the same move once proof returns", async () => {
+    const h = mkDeps();
+    let available = false;
+    h.deps.compareInstalledOpenClaw = vi.fn(async () => available ? "same" as const : "unavailable" as const);
+    h.deps.readSharedOpenClawLaunch = vi.fn(async () => "equal-launch");
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (gatewayId, release) => {
+      const digest = `sha256:${(gatewayId === "gw-blue" ? "a" : "b").repeat(64)}`;
+      return {
+        ...verifiedBuild(release, "d".repeat(40), digest), observedImageReference: `central/gateway@${digest}`,
+        observedSharedPod: { uid: gatewayId, name: gatewayId },
+      };
+    });
+    const handler = createMigrateUserHandler(h.deps);
+    const result = await handler(mkOp({}), h.ctx);
+    expect(result).toMatchObject({
+      success: false, error: expect.stringContaining("installed OpenClaw runtime verification is temporarily unavailable"),
+      output: { gatewayCompatibilityPending: true },
+    });
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(h.deps.setAssignmentState).not.toHaveBeenCalled();
+    const resumed = await handler(mkOp({ schedulerHandoff: {
+      migrationId: "existing-handoff", uid: "uid-alice", slug: "alice", fromGatewayId: "gw-blue", toGatewayId: "gw-green",
+    } }), h.ctx);
+    expect(resumed).toMatchObject({ success: false, error: expect.stringContaining("same verified OpenClaw build") });
+    expect(resumed.output?.gatewayCompatibilityPending).toBeUndefined();
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    available = true;
+    await expect(handler(mkOp({}), h.ctx)).resolves.toMatchObject({ success: true });
+    expect(h.deps.commitCutover).toHaveBeenCalledOnce();
+  });
+
+  it("routes a continuous Shared move across verified OpenClaw builds through the durable placement owner", async () => {
+    const h = mkDeps({ sourceGatewayId: "shared-blue" });
+    const sourceBuild = { ...verifiedBuild(1, "a".repeat(40)),
+      observedSharedPod: { uid: "blue-pod", name: "blue-pod" }, observedImageReference: "blue-image" };
+    const targetBuild = { ...verifiedBuild(2, "b".repeat(40)),
+      observedSharedPod: { uid: "green-pod", name: "green-pod" }, observedImageReference: "green-image" };
+    const automaticSharedRebuild = vi.fn(async () => ({ success: true, rolledBack: false, steps: [] }));
+    const operation = mkOp({ origin: "automatic", input: {
+      uid: "uid-alice", userSlug: "alice", fromGatewayId: "shared-blue", toGatewayId: "shared-green",
+      source: "continuous-placement-policy",
+    } });
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, epoch: 4, assignmentMode: "assigned", gatewayClass: "shared" });
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async gatewayId => gatewayId === "shared-blue" ? sourceBuild : targetBuild);
+    const deps = { ...h.deps, automaticSharedRebuild };
+
+    await expect(createMigrateUserHandler(deps)(operation, h.ctx)).resolves.toMatchObject({ success: true });
+    expect(automaticSharedRebuild).toHaveBeenCalledWith(expect.objectContaining({
+      operation, sourceAssignmentEpoch: 4, sourceBuild, targetBuild,
+    }), h.ctx);
+    expect(h.client.transferState).not.toHaveBeenCalled();
+    expect(h.deps.commitCutover).not.toHaveBeenCalled();
+  });
+
+  it.each(["unknown", "unavailable"] as const)("does not take custody when the installed Shared runtime proof is %s", async comparison => {
+    const h = mkDeps({ sourceGatewayId: "shared-blue" });
+    const automaticSharedRebuild = vi.fn(async () => ({ success: true, steps: [] }));
+    h.deps.compareInstalledOpenClaw = vi.fn(async () => comparison);
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, epoch: 4, assignmentMode: "assigned", gatewayClass: "shared" });
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (id, release) => {
+      const digest = `sha256:${(id === "shared-blue" ? "a" : "b").repeat(64)}`;
+      return { ...verifiedBuild(release, "c".repeat(40), digest),
+        observedSharedPod: { uid: id, name: id }, observedImageReference: `central/gateway@${digest}` };
+    });
+    const op = mkOp({ origin: "automatic", input: { uid: "uid-alice", userSlug: "alice",
+      fromGatewayId: "shared-blue", toGatewayId: "shared-green", source: "continuous-placement-policy" } });
+    await expect(createMigrateUserHandler({ ...h.deps, automaticSharedRebuild })(op, h.ctx)).resolves.toMatchObject({
+      success: false, output: { gatewayCompatibilityPending: true },
+    });
+    expect(automaticSharedRebuild).not.toHaveBeenCalled();
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+  });
+
+  it("resumes an armed Shared move without looking up a new source", async () => {
+    const h = mkDeps();
+    const resumeAutomaticSharedRebuild = vi.fn(async () => ({ success: true, steps: [] }));
+    const operation = mkOp({ origin: "automatic", input: { durableRebuild: true, plannedSharedRestore: { targetPodUid: "pod" } } });
+    await expect(createMigrateUserHandler({ ...h.deps, resumeAutomaticSharedRebuild })(operation, h.ctx)).resolves.toMatchObject({ success: true });
+    expect(resumeAutomaticSharedRebuild).toHaveBeenCalledWith(operation, h.ctx);
+    expect(h.deps.resolveSourcePlacement).not.toHaveBeenCalled();
+  });
+
   it("does not interpret an unavailable planned durable rebuild as live migration", async () => {
     const h = mkDeps();
     const operation = mkOp({ input: {
@@ -4770,5 +4856,182 @@ describe("a return requested right after its isolated gateway resumes", () => {
       attempt, error: absent, classification: "transient",
     })));
     expect(h.deps.commitCutover).not.toHaveBeenCalled();
+  });
+});
+
+describe("automatic unequal-runtime Shared rebuild", () => {
+  async function fixture() {
+    const h = mkDeps();
+    const uid = "uid-alice";
+    const slug = "alice";
+    const fromGatewayId = "gw-blue";
+    const toGatewayId = "gw-green";
+    const operationId = "op-1";
+    const workspaceCommits = { workspace: "b".repeat(40) };
+    const sourceArtifact = { imageRepository: "registry.example/gateway", imageTag: `b1e0123@sha256:${"1".repeat(64)}`, openclawSourceSha: "b".repeat(40) };
+    const targetArtifact = { imageRepository: "registry.example/gateway", imageTag: `c0e0123@sha256:${"2".repeat(64)}`, openclawSourceSha: "c".repeat(40) };
+    const sourceRelease = { release: 1, openclawSourceSha: sourceArtifact.openclawSourceSha, payloadHash: releasePayloadHash(sourceArtifact) };
+    const targetRelease = { release: 2, openclawSourceSha: targetArtifact.openclawSourceSha, payloadHash: releasePayloadHash(targetArtifact) };
+    const source = { uid: "source-pod", name: "blue-pod" };
+    const target = { uid: "target-pod", name: "green-pod" };
+    const root = (gatewayId: string, release: number) => ({ gatewayId, gatewayClass: "shared", imageProfile: "standard",
+      desiredStatus: "running", latestRelease: release, liveRelease: release, desiredRelease: release, createdAt: 1, createdBy: "test", updatedAt: 1, updatedBy: "test",
+      configSchemaVersion: 1, sizingTier: "s", sizingProfile: "hobby", profile: null, gcpProject: null,
+      gatewayContainerSecurityContext: null, serviceAccountName: null, serviceAccount: null, builderAccess: null,
+      ownerUid: null, builderSlug: null, modelBrokerLimits: null });
+    const runtime = (gatewayId: string, pod: typeof source, build: typeof sourceRelease) => ({ docKind: "runtime", gatewayId, runtime: "cluster",
+      release: build.release, lifecycle: "serving", heartbeat: { status: "ready", lastHeartbeatAt: 4_900, mountedCustomers: [] }, openclawHealthyBuild: build.openclawSourceSha, kubernetes: {
+        observedAt: 4_900, status: "ready", totalPods: 1, readyPods: 1,
+        pods: [{ ...pod, nodeName: "node", replicaSetUid: "rs", instanceId: null, nodePool: null }],
+      },
+    });
+    const assign = (gatewayId: string, owner: string, ownerSlug: string, moving = false) => ({ uid: owner, slug: ownerSlug, gatewayId, source: "migrate-user",
+      state: moving ? "quiescing" : "serving", epoch: 4, createdAt: 1, updatedAt: 4_200, updatedByOperationId: moving ? operationId : null });
+    const store = createDocumentFixtureStore({
+      [`gateways/${fromGatewayId}`]: root(fromGatewayId, 1),
+      [`gateways/${toGatewayId}`]: root(toGatewayId, 2),
+      [`gateways/${fromGatewayId}/releases/1`]: { gatewayId: fromGatewayId, release: 1, payload: sourceArtifact, payloadHash: sourceRelease.payloadHash },
+      [`gateways/${toGatewayId}/releases/2`]: { gatewayId: toGatewayId, release: 2, payload: targetArtifact, payloadHash: targetRelease.payloadHash },
+      [`glmGateways/${fromGatewayId}`]: runtime(fromGatewayId, source, sourceRelease),
+      [`glmGateways/${toGatewayId}`]: runtime(toGatewayId, target, targetRelease),
+      [`gateways/${fromGatewayId}/assignments/${uid}`]: assign(fromGatewayId, uid, slug, true),
+      [`gateways/${fromGatewayId}/assignments/uid-bob`]: assign(fromGatewayId, "uid-bob", "bob"),
+      [`gateways/${toGatewayId}/assignments/uid-joe`]: assign(toGatewayId, "uid-joe", "joe"),
+      [`users/${uid}`]: { username: slug, provisioning: { status: "complete", openclaw: { slug, status: "complete", gatewayId: fromGatewayId } },
+        workspaceCheckpoint: { gatewayId: fromGatewayId, assignmentEpoch: 4, observedAt: 5_000, commits: workspaceCommits },
+      },
+    });
+    const operation = mkOp({ origin: "automatic", input: { uid, userSlug: slug, fromGatewayId, toGatewayId, expectedSourceEpoch: 4,
+      source: "continuous-placement-policy", durableRebuild: true, sourcePodUid: source.uid, sourcePodName: source.name,
+      targetRelease, sourceRelease, plannedSharedRestore: { targetPodUid: target.uid, targetPodName: target.name },
+    } });
+    await store.journal.operations.create(operation);
+    await store.users.records.setFence(uid, "migration", { state: "moving", operationId, startedAt: 4_200 }, "absent");
+    const order: string[] = [];
+    const owner: NonNullable<MigrateUserDeps["automaticSharedRuntime"]> = {
+      store, withRuntimeLock: work => work(), assertSourceCapability: vi.fn(async () => undefined), assertTargetEligibility: vi.fn(async () => undefined), podUrl: vi.fn(async gatewayId => gatewayId), sourceRecoveryUrl: vi.fn(async gatewayId => gatewayId),
+      preflight: vi.fn(async () => { order.push("preflight"); return { configRevision: SOURCE_SYSTEM_CONFIG_COMMIT, skippedSettings: [] }; }),
+      exclude: vi.fn(async () => {
+        const journal = await store.journal.operations.get(operationId);
+        expect(journal?.sourceRuntimeRecovery?.sharedSourceExclusionStarted).toEqual({ podUid: source.uid, excludedAgentIds: ["octogee-alice-coach"] });
+        order.push("exclude");
+      }),
+    };
+    h.deps.automaticSharedRuntime = owner;
+    h.deps.readDisklessRestoreAuthority = scope => readUserRestoreAuthoritySnapshot({ store, now: () => new Date(5_000) }, scope);
+    vi.mocked(h.deps.readUserSnapshot).mockImplementation(async () => ({ ...SNAPSHOT, gatewayId: (await store.users.records.get(uid))!.gateway!.gatewayId }));
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async gatewayId => gatewayId === fromGatewayId
+      ? { ...verifiedBuild(1), ...sourceRelease, observedSharedPod: source }
+      : { ...verifiedBuild(2), ...targetRelease, observedSharedPod: target });
+    vi.mocked(h.client.scheduler).mockImplementation(async ({ migrationId, phase }) => {
+      order.push(phase);
+      return { operationId: migrationId, phase, agentIds: ["octogee-alice-coach"], drained: true,
+        snapshot: { version: 1, operationId: migrationId, agentIds: ["octogee-alice-coach"], jobs: [], scratch: [] } };
+    });
+    vi.mocked(h.client.resume).mockImplementation(async ({ role }) => { if (role === "target") order.push("ingress"); });
+    const onRestore = async () => {
+      order.push("restore");
+      expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
+      expect(await store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "migrating" });
+      const journal = (await store.journal.operations.get(operationId))!;
+      await store.journal.operations.patch(operationId, { restoreAttempt: { ...journal.restoreAttempt,
+        freshRuntimeStoreReceipt: { podUid: target.uid, boundAt: 5_000, anchors: [{ storeId: "fresh" }] },
+      } });
+      return { migrationId: "mig-op-1", slug, restored: true, steps: [] };
+    };
+    vi.mocked(h.client.restoreTarget).mockImplementation(onRestore);
+    h.ctx.withUserRestoreFence = async (scope, work) => {
+      const state = { store, now: () => new Date(5_000) };
+      const dispatch = await beginUserRestore(state, { ...scope, operationId, claimStartedAt: 4_000, attemptId: "resume" }, { resume: true });
+      await work();
+      await acknowledgeUserRestore(state, dispatch);
+      order.push("ack");
+    };
+    return { h, owner, operation, store, uid, fromGatewayId, toGatewayId, order };
+  }
+
+  it.each(["old source", "ineligible target"] as const)("refuses an %s before writing or quiescing the source", async (refusal) => {
+    const { h, owner, operation, store, uid, fromGatewayId, toGatewayId } = await fixture();
+    await store.gateways.assignments.patch(fromGatewayId, uid, { state: "serving", updatedByOperationId: null });
+    await store.users.records.setFence(uid, "migration", { clear: true });
+    const unarmed = { ...operation, input: { uid, userSlug: "alice", fromGatewayId, toGatewayId, source: "continuous-placement-policy" } };
+    await store.journal.operations.patch(operation.id, { input: unarmed.input });
+    vi.mocked(h.deps.readUser).mockResolvedValue({ slug: "alice", currentGatewayId: fromGatewayId });
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ epoch: 4, release: 1, assignmentMode: "assigned", gatewayClass: "shared" });
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
+    if (refusal === "old source") {
+      vi.mocked(owner.assertSourceCapability).mockRejectedValueOnce(new Error("source lacks durable exclusion receipt support"));
+    } else {
+      vi.mocked(owner.assertTargetEligibility).mockRejectedValueOnce(new SharedRuntimeReentryUnavailableError("Shared destination already released this tenant's local runtime"));
+    }
+    await expect(createMigrateUserHandler(h.deps)(unarmed, h.ctx)).resolves.toMatchObject({
+      success: false, error: expect.stringContaining(refusal === "old source" ? "durable exclusion receipt support" : "already released"),
+    });
+    expect(owner.assertSourceCapability).toHaveBeenCalledTimes(1);
+    expect(owner.assertTargetEligibility).toHaveBeenCalledTimes(refusal === "old source" ? 0 : 1);
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(owner.exclude).not.toHaveBeenCalled();
+    expect((await store.journal.operations.get(operation.id))?.input.durableRebuild).toBeUndefined();
+    expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving" });
+  });
+
+  it("restores only the selected tenant and releases effects after atomic acknowledgement", async () => {
+    const { h, operation, store, uid, fromGatewayId, toGatewayId, order } = await fixture();
+    const result = await createMigrateUserHandler(h.deps)(operation, h.ctx);
+    expect(result.error).toBeUndefined();
+    expect(result).toMatchObject({ success: true });
+    expect(order).toEqual(["export", "preflight", "exclude", "restore", "stage", "ack", "ingress", "activate"]);
+    expect(await store.gateways.assignments.get(fromGatewayId, uid)).toBeNull();
+    expect(await store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "serving", epoch: 5 });
+    expect(await store.gateways.assignments.get(fromGatewayId, "uid-bob")).toMatchObject({ state: "serving", epoch: 4 });
+    expect(await store.gateways.assignments.get(toGatewayId, "uid-joe")).toMatchObject({ state: "serving", epoch: 4 });
+  });
+
+  it("keeps ingress and schedules fenced when the destination pod is replaced after source exclusion", async () => {
+    const { h, owner, operation, store, uid, fromGatewayId, toGatewayId, order } = await fixture();
+    const exclude = owner.exclude;
+    const original = (await store.fleetRegistry.get(toGatewayId))!.kubernetes!;
+    owner.exclude = async request => {
+      await exclude(request);
+      const current = (await store.fleetRegistry.get(toGatewayId))!.kubernetes!;
+      await store.fleetRegistry.patch(toGatewayId, { kubernetes: { ...current, pods: current.pods!.map(pod => ({ ...pod, uid: "replacement" })) } });
+    };
+    await expect(createMigrateUserHandler(h.deps)(operation, h.ctx)).resolves.toMatchObject({
+      success: false, rolledBack: false, output: { durableRebuildFencePending: true },
+    });
+    expect(order).toEqual(["export", "preflight", "exclude"]);
+    expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
+    expect(await store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
+    expect(h.client.resume).not.toHaveBeenCalled();
+    const pending = (await store.journal.operations.get(operation.id))!;
+    expect(pending.sourceRuntimeRecovery?.sharedSourceExclusionConfirmed).toBeDefined();
+    await store.fleetRegistry.patch(toGatewayId, { kubernetes: original });
+    owner.exclude = vi.fn(async () => { throw new Error("the completed exclusion must not be dispatched again"); });
+    await expect(createMigrateUserHandler(h.deps)(pending, h.ctx)).resolves.toMatchObject({ success: true });
+    expect(owner.exclude).not.toHaveBeenCalled();
+  });
+
+  it("restores only the original source when the target preflight fails before exclusion", async () => {
+    const { h, owner, operation, store, uid, fromGatewayId, toGatewayId, order } = await fixture();
+    vi.mocked(owner.preflight).mockRejectedValueOnce(new Error("stale destination baseline"));
+    await expect(createMigrateUserHandler(h.deps)(operation, h.ctx)).resolves.toMatchObject({
+      success: false, rolledBack: true, output: { sourceRecoveryReason: expect.stringContaining("stale destination baseline") },
+    });
+    expect(order).toEqual(["export", "resume"]);
+    expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving", epoch: 4 });
+    expect(await store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
+    expect(owner.exclude).not.toHaveBeenCalled();
+  });
+
+  it("leaves the target non-serving on restore failure and retraces no source work on retry", async () => {
+    const { h, operation, store, uid, fromGatewayId, toGatewayId, order } = await fixture();
+    vi.mocked(h.client.restoreTarget).mockRejectedValueOnce(new Error("native restoration unavailable"));
+    const run = createMigrateUserHandler(h.deps);
+    await expect(run(operation, h.ctx)).resolves.toMatchObject({ success: false, rolledBack: false });
+    expect(order).toEqual(["export", "preflight", "exclude"]);
+    expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
+    expect(await store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "migrating" });
+    await expect(run((await store.journal.operations.get(operation.id))!, h.ctx)).resolves.toMatchObject({ success: true });
+    expect(order).toEqual(["export", "preflight", "exclude", "restore", "stage", "ack", "ingress", "activate"]);
   });
 });

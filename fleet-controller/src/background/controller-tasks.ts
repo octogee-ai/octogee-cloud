@@ -21,6 +21,7 @@ import { createCloudLoggingSource } from "../cloud-logging-source.js";
 import { createConnectorSecretDecryptor } from "../connector-secret-decryption.js";
 import { createFleetInformer, type FleetInformer } from "../fleet-informer.js";
 import { spawnKubectl } from "../fleet-ingress.js";
+import { createBuilderOwnerProductReview } from "../middleware/builder-owner-rebuild-auth.js";
 import type { ObserveEphemeralNodeExclusion } from "../gateway-kubernetes-observation.js";
 import { startGatewayHeartbeatPoller, type GatewayHeartbeatPollerDeps } from "../gateway-heartbeat-poller.js";
 import { parseGiteaGatewayKeyGcMode, readFleetLiveKeyHolders, readLiveKeyHoldersReleasingDead, startGiteaGatewayKeyGc } from "../gitea-gateway-key-gc.js";
@@ -75,6 +76,7 @@ export interface ControllerTaskComposition<D extends ControllerTaskDeps> {
   centralReleaseRouteDeps: Pick<HttpServerDeps, "releaseEnvironment" | "releaseAuthority">;
   requireEnv: (name: string, why: string) => string;
   startReconciler: (deps: D & { informer: FleetInformer }) => ControllerStopper;
+  requestImmediateReconcileTick?: (gatewayId: string) => void;
   startOperationWorker: (deps: D, informer?: FleetInformer) => ControllerStopper;
   startOperationQueueDrain: (deps: D) => ControllerStopper;
   buildGatewayHeartbeatPollerDeps: (store: PlatformStateStore, log: (message: string) => void, privateKey: string, informer: FleetInformer) => GatewayHeartbeatPollerDeps;
@@ -324,16 +326,16 @@ export function startControllerTasks<D extends ControllerTaskDeps>(controller: C
     listGatewayBuilds,
     ...controller.centralReleaseRouteDeps,
     verifyDurableRebuildPreflight,
+    reviewBuilderOwnerProduct: createBuilderOwnerProductReview(controller.namespace, spawnKubectl),
     platformArtifact, readInstalledSharedRelease,
     controllerStartedAt,
     provisioning: provisioning?.client ?? null,
     gatewayGitKeys: provisioning?.client ?? null,
     provisioningReadiness: provisioning?.sync.readiness,
     provisioningSync: provisioning?.sync,
-    readGatewayPodDiagnostics: (gatewayId) =>
-      kubeOps.readGatewayPodDiagnostics({ namespace: controller.namespace, gatewayId }),
-    readGatewayPodDiagnosticsBatch: (gatewayIds) =>
-      kubeOps.readGatewayPodDiagnosticsBatch({ namespace: controller.namespace, gatewayIds }),
+    readGatewayPodDiagnostics: (gatewayId) => kubeOps.readGatewayPodDiagnostics({ namespace: controller.namespace, gatewayId }),
+    readGatewayPodDiagnosticsBatch: (gatewayIds) => kubeOps.readGatewayPodDiagnosticsBatch({ namespace: controller.namespace, gatewayIds }),
+    ...(controller.requestImmediateReconcileTick ? { requestGatewayReconcile: controller.requestImmediateReconcileTick } : {}),
     ...adminNativeReturnOptions(deps),
     strandedSource: strandedSourceGateway,
     ...(controller.gatewayVmSpec ? { userHome: adminUserHome(controller, deps.store, controller.gatewayVmSpec) } : {}),

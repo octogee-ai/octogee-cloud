@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { createServer } from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -21,6 +21,7 @@ import {
 import type { DockerEngine } from "../src/docker-engine";
 import { parseRegistryCredentials } from "../src/registry-credentials";
 import { scratchVolumeName } from "../src/scratch.js";
+import { createHomeFs } from "../src/home-fs.js";
 import { HOME_CHECKPOINT_INTERVAL_MS } from "../src/home-checkpoint";
 import { bundleFixture } from "./fixture";
 import { planBundle } from "../src/plan.js";
@@ -206,6 +207,34 @@ const homeBundle = (overrides: Parameters<typeof bundleFixture>[0] = {}) => bund
 
 const runtimeReply = (bundle: ReturnType<typeof bundleFixture>, homeCheckpoint = { requestedAt: null as number | null, completedAt: null as number | null }): Reply =>
   ({ status: 200, body: { bundle, homeCheckpoint } });
+
+it("cold-boots an empty held Builder home without obtaining a source checkpoint or owner bootstrap", async () => {
+  const stateRoot = await mkdtemp(join(tmpdir(), "held-builder-home-"));
+  const docker = fakeDocker();
+  const bundle = homeBundle();
+  const h = deps(docker, () => ({ status: 200, body: {
+    bundle, homeCheckpoint: { requestedAt: null, completedAt: null, deferScheduled: true },
+  } }), { now: 1_000 }, { routes: {
+    "/internal/fleet/configured-builder-bootstrap": () => ({ status: 404, body: { error: "configured_builder_bootstrap_unavailable" } }),
+  } });
+  try {
+    h.d.stateRoot = stateRoot;
+    h.d.home.fs = createHomeFs(stateRoot);
+    const state = await convergeOnce(h.d, initialAgentState());
+    expect(state.appliedVersion).toBe(bundle.version);
+    expect(docker.containers.get("octogee-gateway")?.running).toBe(true);
+    const calls = vi.mocked(h.fetchImpl).mock.calls.map(([url]) => String(url));
+    expect(calls.filter(url => url.includes("/computer-home/"))).toEqual([
+      expect.stringContaining("/computer-home/download-url"),
+    ]);
+    expect(calls.some(url => url.includes("/configured-builder-bootstrap"))).toBe(true);
+    expect(calls.some(url => url.includes("storage.example"))).toBe(false);
+    expect(docker.log).not.toContain("desktop stop-home");
+    expect(await readdir(stateRoot)).toEqual([]);
+  } finally {
+    await rm(stateRoot, { recursive: true, force: true });
+  }
+});
 
 it("retains old and orphan caches through runtime replacement and steady convergence without exclusive custody", async () => {
   const docker = fakeDocker();
@@ -1148,7 +1177,7 @@ describe("convergeOnce", () => {
     expect(uploads()).toBe(3);
   });
 
-  it("defers only scheduled checkpoints and leaves them due when the home starts serving", async () => {
+  it("defers scheduled checkpoints for a full interval after serving while still running forced checkpoints immediately", async () => {
     const clock = { now: 1_000 };
     const docker = fakeDocker();
     let signal: { requestedAt: number | null; completedAt: number | null; deferScheduled?: true } = {
@@ -1156,12 +1185,32 @@ describe("convergeOnce", () => {
     };
     const h = deps(docker, () => runtimeReply(homeBundle(), signal), clock, { home: { dirty: true } });
     let state = await convergeOnce(h.d, initialAgentState());
+    expect(state.homeCheckpointCheckedAt).toBe(1_000);
+    expect(calls(h.fetchImpl, "/upload")).toHaveLength(0);
+
+    clock.now += 1_000;
+    signal = { requestedAt: null, completedAt: null };
     state = await convergeOnce(h.d, state);
-    expect(state.homeCheckpointCheckedAt).toBeNull();
+    expect(state.homeCheckpointCheckedAt).toBe(1_000);
     expect(docker.log).not.toContain("find /srv/octogee/volumes/data");
     expect(calls(h.fetchImpl, "/upload")).toHaveLength(0);
 
+    clock.now = 1_000 + HOME_CHECKPOINT_INTERVAL_MS - 1;
+    state = await convergeOnce(h.d, state);
+    expect(calls(h.fetchImpl, "/upload")).toHaveLength(0);
+
+    clock.now = 1_000 + HOME_CHECKPOINT_INTERVAL_MS;
+    signal = { requestedAt: null, completedAt: null, deferScheduled: true };
+    state = await convergeOnce(h.d, state);
+    expect(state.homeCheckpointCheckedAt).toBe(clock.now);
+    expect(calls(h.fetchImpl, "/upload")).toHaveLength(0);
+
+    clock.now += 1_000;
     signal = { requestedAt: null, completedAt: null };
+    state = await convergeOnce(h.d, state);
+    expect(calls(h.fetchImpl, "/upload")).toHaveLength(0);
+
+    clock.now += HOME_CHECKPOINT_INTERVAL_MS;
     state = await convergeOnce(h.d, state);
     expect(state.homeCheckpointCheckedAt).toBe(clock.now);
     expect(calls(h.fetchImpl, "/upload")).toHaveLength(1);

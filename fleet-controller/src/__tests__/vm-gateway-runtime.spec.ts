@@ -1,5 +1,6 @@
 import { RetainedBootSchedulerLineageError } from "../lib/retained-boot-image.js";
 import { createVmHomeClient } from "../lib/compute-home.js";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi, type Mock } from "vitest";
 import { MissingRecordError, type FleetRegistryRecord } from "@octogee/core/platform-state";
@@ -259,7 +260,13 @@ describe("createVmGatewayRuntime.upsertInstance", () => {
     const scope = { uid: "UidA", sourceGatewayId: "b-source", sourceAssignmentEpoch: 9, phase: "preparing",
       targetRelease: { release: 1, openclawSourceSha: "a".repeat(40), payloadHash: "b".repeat(64) } };
     return { oldHome, docs: {
-      "users/UidA": { provisioning: { homeDisk: oldHome, openclaw: { gatewayId: "b-source" } } },
+      "users/UidA": { provisioning: {
+        homeDisk: oldHome,
+        homeMigration: { phase: "complete", preparedFor: { leaseId: "origin-lease", generation: 2, sizingKey: "pro" } },
+        openclaw: { gatewayId: "b-source", activationLease: {
+          leaseId: "origin-lease", generation: 2, entitlementTier: "pro", status: "active", targetGatewayId: "b-source",
+        } },
+      } },
       "gateways/b-x": { gatewayClass: "isolated", ownerUid: "UidA", builderSlug: "mama", desiredRelease: 1 },
       "gateways/b-source": { gatewayClass: "isolated", ownerUid: "UidA", builderSlug: "mama", desiredRelease: 1 },
       "gateways/b-source/assignments/UidA": { uid: "UidA", slug: "mama", gatewayId: "b-source", epoch: 9,
@@ -290,10 +297,78 @@ describe("createVmGatewayRuntime.upsertInstance", () => {
     expect(input.retainedHome).toBeUndefined();
     expect(h.vm.findByLabels).not.toHaveBeenCalled();
     expect(h.vm.stop).not.toHaveBeenCalled();
-    expect((await h.store.users.records.get("UidA"))?.home.homeDisk).toEqual(oldHome);
+    expect((await h.store.users.records.get("UidA"))?.home).toMatchObject({
+      homeDisk: oldHome, homeMigration: { phase: "complete", preparedFor: { leaseId: "origin-lease", generation: 2, sizingKey: "pro" } },
+    });
     expect((await h.store.fleetRegistry.get("b-x"))?.vmHome?.durableRebuildCandidate).toMatchObject({
       phase: "preparing", home: { id: "888" }, instanceId: "4343",
     });
+  });
+
+  it.each(["owned", "foreign", "absent"] as const)("only stops an expired unrecorded VM whose exact custody is proven: %s", async mode => {
+    const { docs, oldHome } = rebuildPlacement();
+    Object.assign(docs["gateways/b-x"], { desiredStatus: "retired", liveRelease: null, retirementVersion: 1,
+      retirementClaim: { operationId: "expired-rebuild-preparation-b-x", version: 1, phase: "claimed",
+        previousDesiredStatus: "running", claimedAt: 900, liveRelease: null, liveRuntimeIdentity: null } });
+    const suffix = createHash("sha256").update(JSON.stringify(["UidA", "b-x"])).digest("hex").slice(0, 24);
+    const name = `octogee-computer-test-rebuild-${suffix}`;
+    const vm = { ...running, name, instanceId: "4343", labels: {
+      ...OWNER_LABELS, purpose: mode === "foreign" ? "unknown" : "octogee-rebuild-candidate",
+    }, metadata: { ...running.metadata, "octogee-owner-uid": "UidA" } };
+    const h = harness(docs, {
+      find: vi.fn(async () => mode === "absent" ? null : vm),
+      describe: vi.fn(async () => ({ ...vm, status: "TERMINATED", internalIp: null })),
+      retainHome: vi.fn(async () => ({ ...oldHome, id: "888", name: `${name}-home`,
+        source: `projects/octogee-test/zones/us-west1-b/disks/${name}-home` })),
+    });
+    const remove = h.runtime.removeInstance({ namespace: "octogee-test", gatewayId: "b-x" });
+    if (mode === "foreign") {
+      await expect(remove).rejects.toThrow("candidate changed");
+    } else await remove;
+    expect(h.vm.find).toHaveBeenCalledWith(name);
+    if (mode === "owned") {
+      expect(h.vm.stop).toHaveBeenCalledExactlyOnceWith(name, vm.zone);
+      expect((await h.store.fleetRegistry.get("b-x"))?.vmHome?.durableRebuildCandidate).toMatchObject({
+        instanceId: "4343", home: { id: "888" },
+      });
+    } else {
+      expect(h.vm.stop).not.toHaveBeenCalled();
+      expect(h.vm.retainHome).not.toHaveBeenCalled();
+    }
+    expect((await h.store.users.records.get("UidA"))?.home.homeDisk).toEqual(oldHome);
+    expect(await h.store.gateways.assignments.get("b-source", "UidA")).toMatchObject({ state: "serving", epoch: 9 });
+  });
+
+  it("refuses candidate creation while a completed home copy still retains disk custody", async () => {
+    const { docs, oldHome } = rebuildPlacement();
+    Object.assign(docs["users/UidA"].provisioning.homeMigration, { id: "completed-copy", target: oldHome });
+    const h = harness(docs);
+    await expect(h.runtime.upsertInstance(upsertOpts)).rejects.toThrow("source assignment or home custody changed");
+    expect(h.vm.create).not.toHaveBeenCalled();
+    expect(h.vm.stop).not.toHaveBeenCalled();
+  });
+
+  it("does not record an allocated candidate when source home preparation changes meanwhile", async () => {
+    const { docs, oldHome } = rebuildPlacement();
+    let candidate: GatewayVmDescription | undefined;
+    const h = harness(docs, {
+      find: vi.fn(async () => candidate ?? null),
+      create: vi.fn(async input => {
+        candidate = { ...running, name: input.instanceName, instanceId: "4343", labels: input.labels,
+          metadata: input.metadata, gatewayId: "b-x" };
+        return { description: candidate, provisioningModel: "SPOT", fellBackToStandard: false, alreadyExisted: false };
+      }),
+      retainHome: vi.fn(async name => {
+        await h.store.users.records.patch("UidA", { home: { homeMigration: { phase: "copying" } } });
+        return { ...oldHome, name: `${name}-home`, id: "888",
+          source: `projects/octogee-test/zones/us-west1-b/disks/${name}-home` };
+      }),
+    });
+    await createVm(h);
+    await expect(h.runtime.upsertInstance(upsertOpts)).rejects.toThrow("candidate custody changed while allocating its VM");
+    expect(h.vm.create).toHaveBeenCalledTimes(1);
+    expect((await h.store.fleetRegistry.get("b-x"))?.vmHome?.durableRebuildCandidate).not.toHaveProperty("instanceId");
+    expect((await h.store.users.records.get("UidA"))?.home.homeDisk).toEqual(oldHome);
   });
 
   it("refuses to prepare a candidate once the source epoch changes", async () => {

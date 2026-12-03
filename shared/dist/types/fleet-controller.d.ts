@@ -248,6 +248,7 @@ export interface ImportResponse {
 export interface AgentStoreUnmountCoverage {
     podUid: string;
     agentIds: string[];
+    durableSource?: true;
 }
 export interface UnmountRequestBody extends MigrationRequestBody {
     agentStoreErasure?: AgentStoreUnmountCoverage;

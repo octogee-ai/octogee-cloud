@@ -142,6 +142,7 @@ export interface FleetBrokerClient {
   isolatedConfigPreflight(input: IsolatedConfigPreflightScope & {
     uid: string; slug: string; expectedSystemConfigCommit: string;
   }): ReturnType<FleetBrokerClient["disklessConfigPreflight"]>;
+  plannedSharedConfigPreflight: FleetBrokerClient["disklessConfigPreflight"];
   disklessConfigPreflight(input: {
     uid: string; slug: string; migrationId: string; fromGatewayId: string; claimStartedAt: number;
     targetRelease: { release: number; openclawSourceSha: string; payloadHash: string }; expectedSystemConfigCommit: string;
@@ -494,10 +495,12 @@ export async function readMigrationTargetImportPermit(gatewayId: string, slug: s
 
 function configPreflightBroker(
   gatewayId: string, headers: () => Promise<Record<string, string>>,
-): Pick<FleetBrokerClient, "isolatedConfigPreflight" | "disklessConfigPreflight"> {
+): Pick<FleetBrokerClient, "isolatedConfigPreflight" | "disklessConfigPreflight" | "plannedSharedConfigPreflight"> {
   return {
     isolatedConfigPreflight: async (input) =>
       postJson("/internal/fleet/user-snapshot", { gatewayId, isolatedConfigPreflight: input }, await headers()),
+    plannedSharedConfigPreflight: async (input) =>
+      postJson("/internal/fleet/user-snapshot", { gatewayId, plannedSharedConfigPreflight: input }, await headers()),
     disklessConfigPreflight: async (input) =>
       postJson("/internal/fleet/user-snapshot", { gatewayId, disklessConfigPreflight: input }, await headers()),
   };

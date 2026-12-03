@@ -11,9 +11,10 @@ export interface FleetOperationLockRef {
   cutoverCommittedAt?: number;
 }
 
+const MIGRATE_USER = "migrate-user";
 const SERIAL_KINDS: ReadonlySet<string> = new Set([
   "rollout",
-  "migrate-user",
+  MIGRATE_USER,
 ]);
 const ACTIVE_STATUSES: ReadonlySet<string> = new Set(["pending", "running"]);
 const RESOURCE_FIELDS = [
@@ -46,12 +47,19 @@ export function fleetOperationLockResources(
   ]);
 }
 
+export function activeAutomaticSharedRebuild(operation: FleetOperationLockRef): boolean {
+  if (operation.kind !== MIGRATE_USER || !ACTIVE_STATUSES.has(operation.status ?? "") ||
+      !operation.input || typeof operation.input !== "object") return false;
+  const input = operation.input as Record<string, unknown>;
+  return input.source === "continuous-placement-policy" && input.durableRebuild === true && input.plannedSharedRestore !== undefined;
+}
+
 export function serialLockReleasedAfterCutover(operation: FleetOperationLockRef): boolean {
-  return operation.kind === "migrate-user" && typeof operation.cutoverCommittedAt === "number";
+  return operation.kind === MIGRATE_USER && typeof operation.cutoverCommittedAt === "number" && !activeAutomaticSharedRebuild(operation);
 }
 
 function nativeReturnBlocksSourceRollout(rollout: FleetOperationLockRef, returning: FleetOperationLockRef): boolean {
-  if (rollout.kind !== "rollout" || rollout.rolloutLane === "cluster" || returning.kind !== "migrate-user" ||
+  if (rollout.kind !== "rollout" || rollout.rolloutLane === "cluster" || returning.kind !== MIGRATE_USER ||
       (returning.status !== undefined && !ACTIVE_STATUSES.has(returning.status))) return false;
   const source = stringFields(returning.input, ["fromGatewayId"])[0];
   const rolloutGateway = stringFields(rollout.input, ["gatewayId"])[0];
@@ -82,7 +90,7 @@ export function findActiveGatewayMigration<T extends FleetOperationLockRef>(
   operations: readonly T[],
 ): T | null {
   return operations.find((operation) =>
-    operation.kind === "migrate-user" &&
+    operation.kind === MIGRATE_USER &&
     ACTIVE_STATUSES.has(operation.status ?? "") &&
     fleetOperationLockResources(operation).has(gatewayId)
   ) ?? null;

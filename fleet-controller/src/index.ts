@@ -1,4 +1,7 @@
-import { finishRebuildAwareRetirement, hasRebuildRetirementCustody, scheduleRebuildSourceRetirement } from "./lib/rebuild-source-retirement.js";
+import { reconcileSupersededSharedPlacement } from "./lib/superseded-shared-placement.js";
+import { isDeletionOwnedBuilderCustody } from "./lib/deletion-owned-builder-custody.js";
+import { finishRebuildAwareRetirement, hasRebuildRetirementCustody, scheduleExpiredRebuildCandidateRetirement, scheduleRebuildSourceRetirement } from "./lib/rebuild-source-retirement.js";
+import { readRetiredNativeVmEvidence } from "./lib/user-ops/retired-native-vm-erasure.js";
 import { deletionVerificationOwnerDigest } from "./lib/user-ops/deletion-verification.js";
 import { nativeReturnSharedStoreHandoffDenied } from "@octogee/core/fleet-state";
 import type { CompensatingNativeReturnClaimGate } from "./lib/compensating-native-return.js";
@@ -33,7 +36,7 @@ import { runGatewayRuntimeExclusive, withGatewayRuntimeMutation } from './lib/ga
 import { createRetainedSourceTransfer, type RetainedSourceContext } from './lib/retained-source-transfer.js';
 import { sourceTransferBlocksRelease } from './lib/source-transfer-execution.js';
 import { reportMigrationProgress } from "@octogee/core/fleet-migration-client";
-import { fleetOperationLockResources } from "@octogee/core/fleet-operation-lock";
+import { activeAutomaticSharedRebuild, fleetOperationLockResources } from "@octogee/core/fleet-operation-lock";
 import { journalHandoffProgress, journalOperationProgress, type ProgressJournalDeps } from "./migration-progress-journal.js";
 import { operationScopedLog } from "./operation-log-scope.js";
 import { createNativeReturnSourceRecoveryOwner } from "./native-return-source-recovery.js";
@@ -172,6 +175,7 @@ import {
   type PendingOperationRef,
   usesOnlySharedDestinationWhileBackingOff,
 } from "./operation-queue.js";
+import { verifiedIncomingSharedMoveCanYield } from "./lib/owner-activation-queue.js";
 import { queuedSharedMigrationNeverTouchedDestinationInStore } from "./lib/queued-shared-migration.js";
 import { readOperationRolloutLanes, withOperationRolloutLane } from "./operation-rollout-lanes.js";
 import {
@@ -231,6 +235,7 @@ import { pausedIsolatedRetirementSourceFencedOff } from "./lib/native-retirement
 import { clearHomeCheckpointRequest, readHomeCheckpointCompletedAt, requestHomeCheckpoint } from "./lib/home-checkpoint.js";
 import { clearParkedVm, readParkedVm } from "./lib/parked-vm.js";
 import {
+  closeUnstartedCrossBuildEnvironmentRollout,
   createRolloutHandler,
   initialGatewayReleasePending,
   type RequiresInitialGatewayRelease,
@@ -306,7 +311,7 @@ import {
   operatorKeyIdentityFromEnvironment,
   type IdentityProvider,
 } from "@octogee/core/identity-provider";
-import { createMigrationClient, requestDurableRebuildPreflight } from "@octogee/core/fleet-migration-client";
+import { assertSharedDurableSourceCapability, assertSharedFreshRuntimeEligibility, createMigrationClient, requestDurableRebuildPreflight } from "@octogee/core/fleet-migration-client";
 import { strandedSourceGatewayCalls } from "@octogee/core/stranded-source-restore";
 import {
   userMigrationV2GatewayRootFence,
@@ -789,8 +794,16 @@ async function gatewayDesiredRootPresent(state: GatewayRootReader, gatewayId: st
 }
 
 async function gatewayRuntimeMutationAllowed(store: PlatformStateStore, gatewayId: string): Promise<boolean> {
-  return withGatewayRuntimeMutation(store, gatewayId, async transaction =>
-    (await readGatewayAuthorizationInStore(transaction, gatewayId)) !== null);
+  return withGatewayRuntimeMutation(store, gatewayId, async transaction => {
+    const authorization = await readGatewayAuthorizationInStore(transaction, gatewayId);
+    if (!authorization) return false;
+    if (!gatewayId.startsWith("shared-")) return true;
+    const moves = await transaction.journal.operations.listByKind("migrate-user", ["pending", "running"]);
+    return !moves.some(({ id, kind, status, input }) => {
+      const operation = { id, kind, status, input };
+      return activeAutomaticSharedRebuild(operation) && fleetOperationLockResources(operation).has(gatewayId);
+    });
+  });
 }
 
 async function syncFleetIngressIfConfigured(
@@ -839,13 +852,14 @@ function strayGlmDocRemedy(gatewayId: string, fields: readonly string[]): string
   return `not a runtime doc of a durable gateway, fields: ${fields.join(", ") || "none"}; delete ${GLM_GATEWAYS_COLLECTION}/${gatewayId}`;
 }
 
-function classifyFleetRegistryInventory(
+async function classifyFleetRegistryInventory(
+  store: PlatformStateStore,
   inventory: FleetRegistryInventory,
   gateways: readonly DurableGateway[],
-): {
+): Promise<{
   runtimeDocs: ConvergingGatewayRuntime[];
   strayGlmDocs: StrayGlmDoc[];
-} {
+}> {
   const gatewayIds = new Set(gateways.map((gateway) => gateway.gatewayId));
   const runtimeDocs: ConvergingGatewayRuntime[] = [];
   const strayGlmDocs: StrayGlmDoc[] = inventory.foreign.map(({ gatewayId, fields }) => ({
@@ -856,7 +870,7 @@ function classifyFleetRegistryInventory(
     const runtime: ConvergingGatewayRuntime = { docKind: "runtime", ...record };
     if (gatewayIds.has(record.gatewayId)) {
       runtimeDocs.push(runtime);
-    } else {
+    } else if (!await isDeletionOwnedBuilderCustody(store, record, _revision)) {
       strayGlmDocs.push({ id: record.gatewayId, remedy: strayGlmDocRemedy(record.gatewayId, Object.keys(runtime).sort()) });
     }
   }
@@ -866,7 +880,7 @@ function classifyFleetRegistryInventory(
 async function readDurableRuntimeGateways(store: PlatformStateStore): Promise<DurableRuntimeState> {
   const [roots, inventory] = await Promise.all([store.gateways.roots.list(), store.fleetRegistry.inventory()]);
   const durable = collectDurableRuntimeRoots(roots);
-  return { ...durable, ...classifyFleetRegistryInventory(inventory, durable.gateways) };
+  return { ...durable, ...await classifyFleetRegistryInventory(store, inventory, durable.gateways) };
 }
 
 export async function readTargetedDurableRuntimeGateways(
@@ -879,7 +893,7 @@ export async function readTargetedDurableRuntimeGateways(
   }
   const [roots, inventory] = await Promise.all([store.gateways.roots.getMany(ids), store.fleetRegistry.inventory(ids)]);
   const durable = collectDurableRuntimeRoots(roots.values());
-  return { ...durable, ...classifyFleetRegistryInventory(inventory, durable.gateways) };
+  return { ...durable, ...await classifyFleetRegistryInventory(store, inventory, durable.gateways) };
 }
 
 function assertDurableRuntimeState(state: DurableRuntimeState): void {
@@ -1301,7 +1315,9 @@ async function convergeAvailableGateway(
       : await readGatewayArtifactInStore(store, gateway.gatewayId, gateway.desiredRelease);
   const pendingArtifact = await readPendingGatewayArtifact(store, gateway, artifact);
   const runtime = runtimeById.get(gateway.gatewayId);
-  if (await scheduleRebuildSourceRetirement(store, gateway, runtime ?? null, Date.now())) return;
+  const now = Date.now();
+  if (await scheduleRebuildSourceRetirement(store, gateway, runtime ?? null, now) ||
+      await scheduleExpiredRebuildCandidateRetirement(store, gateway, runtime ?? null, now)) return;
   const desiredIntent = await prepareDesiredGatewayIntent({
     passDeps,
     gateway,
@@ -1913,7 +1929,9 @@ async function attemptClaimOrQueueOperation(
       await assertSharedHeldReturnMaintenanceUnfenced(tx, stored);
       const blockingArchive = GATEWAY_VM_SPEC ? await rearmArchiveBeforeAccountOperation(tx, stored) : null;
       if (blockingArchive) return queueOperationBehindHomeArchive(tx, stored, blockingArchive);
+      if (await reconcileSupersededSharedPlacement(tx, stored, Date.now()) !== "unaffected") return { outcome: "skipped" as const };
       const freshOperation = operationFromRecord(stored);
+      if (await closeUnstartedCrossBuildEnvironmentRollout(tx, freshOperation, Date.now())) return { outcome: "skipped" as const };
       await assertOwnerOperationUnfenced(tx, op.id, freshOperation.input);
       if (freshOperation.kind === "migrate-user") {
         if (!(await allowMigrationWorkerClaim(tx, stored, deps))) return { outcome: "skipped" as const };
@@ -1933,6 +1951,7 @@ async function attemptClaimOrQueueOperation(
           isSeriallyExclusiveKind(runningOperation.kind) ? [{
             id: runningOperation.id,
             kind: runningOperation.kind,
+            status: runningOperation.status,
             input: runningOperation.input,
             schedulerHandoff: runningOperation.schedulerHandoff,
             userMigrationV2: runningOperation.userMigrationV2,
@@ -1941,11 +1960,13 @@ async function attemptClaimOrQueueOperation(
         pendingOpsSameKind = await Promise.all(pending.filter(operation => isSeriallyExclusiveKind(operation.kind))
           .map(async (pendingOperation) => ({
             heldForSharedDeparture: heldForDeparture.has(pendingOperation.id),
+            verifiedIncomingActivationYield: await verifiedIncomingSharedMoveCanYield(tx, stored, pendingOperation),
             sharedDestinationReleased: !isOperationStallParked(pendingOperation) &&
               usesOnlySharedDestinationWhileBackingOff(freshOperation, pendingOperation, Date.now()) &&
               await queuedSharedMigrationNeverTouchedDestinationInStore(tx, pendingOperation, pendingOperation.id),
             id: pendingOperation.id,
             kind: pendingOperation.kind,
+            status: pendingOperation.status,
             unstartedPlacementMove: isUnstartedSharedPlacementMove(pendingOperation),
             origin: pendingOperation.origin,
             unstartedBuilderReturn: isUnstartedUserReturn(pendingOperation),
@@ -2394,6 +2415,7 @@ function controllerTaskComposition(): ControllerTaskComposition<ControllerDeps> 
     centralReleaseRouteDeps: CENTRAL_RELEASE_ROUTE_DEPS,
     requireEnv,
     startReconciler,
+    requestImmediateReconcileTick: (gatewayId) => requestReconcileTickRef.fireImmediate?.(gatewayId),
     startOperationWorker,
     startOperationQueueDrain,
     buildGatewayHeartbeatPollerDeps,
@@ -3304,7 +3326,40 @@ async function buildHandlers(
     return target;
   };
   const plannedWriters = GATEWAY_VM_SPEC ? createPlannedRebuildWriters(createGatewayComputeClient(store, logFn)) : null;
+  const automaticSharedPod = async (gatewayId: string, pod: { uid: string; name: string }) => {
+    const resolved = await plannedSharedSourceEndpoint(gatewayId, pod.uid);
+    if (resolved.name !== pod.name) throw new Error("automatic Shared rebuild pod identity changed");
+    return resolved;
+  };
   const migrateUser = createMigrateUserHandler({
+    automaticSharedRuntime: {
+      store, withRuntimeLock: runGatewayRuntimeExclusive,
+      assertSourceCapability: input => assertSharedDurableSourceCapability({ ...input, privateKey }),
+      assertTargetEligibility: input => assertSharedFreshRuntimeEligibility({ ...input, privateKey }),
+      podUrl: (gatewayId, pod) => automaticSharedPod(gatewayId, pod).then(current => fleetPodUrl(current.podIP)),
+      sourceRecoveryUrl: async (gatewayId, pod, slug) => {
+        const endpoint = await automaticSharedPod(gatewayId, pod);
+        const health = await recoveryTargetTransport.readPodHealth(endpoint, gatewayId);
+        if (!health || health.status !== "ready" || !health.mountedCustomers.includes(slug) || health.migratingIn?.includes(slug)) {
+          throw new Error("automatic Shared rebuild cannot recover its original mounted source");
+        }
+        return fleetPodUrl(endpoint.podIP);
+      },
+      preflight: ({ gatewayUrl, gatewayId, fromGatewayId, migrationId, uid, slug, claimStartedAt, targetPodUid, targetRelease, expectedSystemConfigCommit }) =>
+        requestDurableRebuildPreflight({ gatewayUrl, privateKey, gatewayId, migrationId, uid, slug, expectedSystemConfigCommit,
+          targetOpenClawSourceSha: targetRelease.openclawSourceSha, plannedShared: { fromGatewayId, claimStartedAt, targetPodUid, targetRelease } }),
+      exclude: ({ gatewayId, slug, migrationId, pod, agentIds }) => runGatewayRuntimeExclusive(async () => {
+        const before = await automaticSharedPod(gatewayId, pod);
+        await callUnmountRpc(store, { privateKey, gatewayId, gatewayUrl: fleetPodUrl(before.podIP), slug, migrationId, log: logFn,
+          agentStoreErasure: { podUid: pod.uid, agentIds, durableSource: true } });
+        const after = await automaticSharedPod(gatewayId, pod);
+        const health = await recoveryTargetTransport.readPodHealth(after, gatewayId);
+        if (before.podIP !== after.podIP || !health || health.status !== "ready" ||
+            health.mountedCustomers.includes(slug) || health.migratingIn?.includes(slug)) {
+          throw new Error("automatic Shared rebuild source still reports the tenant mounted");
+        }
+      }),
+    },
     ...(plannedWriters ? { plannedRebuild: {
       sourceClient: async (input, writer) => {
         const gatewayId = input.fromGatewayId;
@@ -4001,6 +4056,9 @@ function buildEraseUserHandler({ documents, store, logFn, kubeOps, privateKey, d
       !await createGatewayComputeClient(store, logFn).findByLabels({ "octogee-gateway-id": gatewayId.toLowerCase(), "octogee-environment": VM_ENVIRONMENT }),
     ...(GATEWAY_VM_SPEC
       ? {
+          readRetiredNativeVmEvidence: (scope) => readRetiredNativeVmEvidence({
+            store, vm: createGatewayComputeClient(store, logFn), environment: VM_ENVIRONMENT,
+          }, scope),
           ownerHomeAbsent: async (uid: string) => {
             const instances = await createGatewayComputeClient(store, logFn).list({ labels: { "octogee-owner-uid": uid.toLowerCase(), "octogee-environment": VM_ENVIRONMENT } });
             const homes = await createUserHomeServices(store, logFn).provider.remainingOwnerHomes(uid);
@@ -4369,6 +4427,7 @@ export async function callUnmountRpc(
     timeoutMs?: number;
     allowUnready?: boolean;
     migrationId?: string;
+    gatewayUrl?: string;
     agentStoreErasure?: import("@octogee/shared/types/fleet-controller").AgentStoreUnmountCoverage;
   },
 ): Promise<void> {
@@ -4381,7 +4440,7 @@ export async function callUnmountRpc(
     timeoutMs = MIGRATION_UNMOUNT_TIMEOUT_MS,
   } = opts;
 
-  const url = await resolveGatewayFleetUrl(state, gatewayId, { allowUnready: opts.allowUnready === true });
+  const url = opts.gatewayUrl ?? await resolveGatewayFleetUrl(state, gatewayId, { allowUnready: opts.allowUnready === true });
   const migrationId = opts.migrationId ?? `${tag}-${Date.now()}-${randomUUID().slice(0, 8)}`;
   const body = JSON.stringify({ migrationId, slug, ...(opts.agentStoreErasure ? { agentStoreErasure: opts.agentStoreErasure } : {}) });
   const signature = signFleetRequest(
@@ -4429,7 +4488,7 @@ function assertExactUserUnmountResponse(value: unknown, migrationId: string, slu
   const confirmed = response?.agentStoreErasure;
   const expectedIds = [...coverage.agentIds].sort();
   if (response?.migrationId !== migrationId || response.slug !== slug || confirmed?.podUid !== coverage.podUid ||
-      !Array.isArray(confirmed.agentIds) || confirmed.agentIds.length !== expectedIds.length ||
+      confirmed.durableSource !== coverage.durableSource || !Array.isArray(confirmed.agentIds) || confirmed.agentIds.length !== expectedIds.length ||
       [...confirmed.agentIds].sort().some((id, index) => id !== expectedIds[index])) {
     throw new Error("unmount did not confirm exact user Native cleanup and source pod");
   }

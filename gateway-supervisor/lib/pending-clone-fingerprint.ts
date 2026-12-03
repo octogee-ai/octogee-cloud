@@ -30,3 +30,10 @@ export function pendingImportAppliedFingerprint(fingerprint: string): string | u
   if (!/^[0-9a-f]{16}$/.test(base)) return undefined;
   return base + IMPORT_RECONCILE_PENDING_SUFFIX;
 }
+
+export function pendingImportOnlyStale(
+  applied: string | undefined,
+  desired: string | undefined,
+): boolean {
+  return applied !== undefined && desired !== undefined && applied === pendingImportAppliedFingerprint(desired);
+}

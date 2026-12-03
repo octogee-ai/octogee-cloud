@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isDeepStrictEqual } from "node:util";
+import type { AgentStoreUnmountCoverage } from "@octogee/shared/types/fleet-controller";
 import type { FleetBrokerGatewayStateAnchor, FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
 import { agentIdsFromConfig } from "@octogee/core/byosub-restore";
@@ -143,4 +144,83 @@ export async function assertHeldFreshConfig(): Promise<void> {
         Object.values(channel.accounts ?? {}).some(account => account.enabled !== false))) {
     throw new Error("Fresh isolated restore requires a held gateway with only the local anchor and all effects disabled");
   }
+}
+
+function sharedReleasedTenantMarker(stateDir: string, podUid: string, slug: string): string {
+  const key = createHash("sha256").update(JSON.stringify([podUid, slug])).digest("hex");
+  return path.join(stateDir, ".released-shared-runtime", key);
+}
+
+export async function recordReleasedSharedRuntimeTenant(stateDir: string, podUid: string, slug: string): Promise<void> {
+  const marker = sharedReleasedTenantMarker(stateDir, podUid, slug);
+  await assertUserStorePath(stateDir, marker);
+  await fs.mkdir(path.dirname(marker), { recursive: true, mode: 0o700 });
+  try {
+    await fs.writeFile(marker, "released\n", { flag: "wx", mode: 0o600 });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    await assertUserStorePath(stateDir, marker);
+  }
+}
+
+export class SharedRuntimeAlreadyReleasedError extends Error {
+  override name = "SharedRuntimeAlreadyReleasedError";
+}
+
+export async function assertSharedFreshRuntimeEligibility(stateDir: string, podUid: string, slug: string): Promise<void> {
+  const marker = sharedReleasedTenantMarker(stateDir, podUid, slug);
+  await assertUserStorePath(stateDir, marker);
+  if (!await absent(marker)) throw new SharedRuntimeAlreadyReleasedError("Shared destination already released this tenant's local runtime");
+  const root = path.join(stateDir, "agents");
+  await assertUserStorePath(stateDir, root);
+  const names = await fs.readdir(root).catch(error => {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw error;
+  });
+  await assertNoLocalAgentStores(stateDir, names.filter(id => agentIdBelongsToSlug(id, slug)));
+}
+
+type SharedUnmountIdentity = { migrationId: string; slug: string; podUid: string; agentIds: string[] };
+
+function sharedUnmountReceiptDirectory(stateDir: string): string {
+  return path.join(stateDir, ".shared-durable-unmounts");
+}
+
+export async function assertSharedDurableUnmountReceiptAvailable(stateDir: string): Promise<void> {
+  const directory = sharedUnmountReceiptDirectory(stateDir);
+  await assertUserStorePath(stateDir, directory);
+  const parent = await absent(directory) ? stateDir : directory;
+  if (!(await fs.stat(parent)).isDirectory()) throw new Error("Shared durable unmount receipt storage is not a directory");
+  await fs.access(parent, fs.constants.W_OK | fs.constants.X_OK);
+}
+
+function sharedUnmountReceiptPath(stateDir: string, { migrationId, slug, podUid }: SharedUnmountIdentity): string {
+  const key = createHash("sha256").update(JSON.stringify([migrationId, slug, podUid])).digest("hex");
+  return path.join(sharedUnmountReceiptDirectory(stateDir), key);
+}
+
+export function sharedUnmountIdentity(migrationId: string, slug: string, coverage: AgentStoreUnmountCoverage): SharedUnmountIdentity {
+  return { migrationId, slug, podUid: coverage.podUid, agentIds: [...coverage.agentIds].sort() };
+}
+
+export async function readCompletedSharedUnmount(stateDir: string, identity: SharedUnmountIdentity): Promise<boolean> {
+  const marker = sharedUnmountReceiptPath(stateDir, identity);
+  await assertUserStorePath(stateDir, marker);
+  if (await absent(marker)) return false;
+  if (!isDeepStrictEqual(identity, JSON.parse(await fs.readFile(marker, "utf8")))) {
+    throw new Error("Shared durable unmount receipt has different tenant coverage");
+  }
+  await assertNoLocalAgentStores(stateDir, identity.agentIds);
+  const configPath = process.env.OPENCLAW_CONFIG_PATH?.trim() || OPENCLAW_CONFIG;
+  const config: unknown = JSON.parse(await fs.readFile(configPath, "utf8"));
+  if (agentIdsFromConfig(config).some(agentId => agentIdBelongsToSlug(agentId, identity.slug))) {
+    throw new Error("Shared durable unmount receipt no longer matches the live roster");
+  }
+  return true;
+}
+
+export async function recordCompletedSharedUnmount(stateDir: string, identity: SharedUnmountIdentity): Promise<void> {
+  const marker = sharedUnmountReceiptPath(stateDir, identity);
+  await assertUserStorePath(stateDir, marker);
+  await retainFreshRestoreMarker(marker, identity, []);
 }
