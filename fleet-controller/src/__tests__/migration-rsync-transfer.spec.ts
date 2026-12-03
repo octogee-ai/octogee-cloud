@@ -463,7 +463,7 @@ describe("createRsyncMigrationTransfer", () => {
       const authority = {
         operationId: "op-1", uid: "uid-alice", slug: "alice", migrationId: "m1", gatewayId: "gw", fromGatewayId: "source",
         attemptId: "fresh-attempt", phase: "dispatched" as const, assignmentEpoch: 3, claimStartedAt: 100,
-        dispatchedAt: 120, freshRuntimeStores: true as const, expectedSystemConfigCommit,
+        dispatchClaimStartedAt: 110, dispatchedAt: 120, freshRuntimeStores: true as const, expectedSystemConfigCommit,
       };
       const prepareFreshAgentStores = vi.fn(async () => {
         expect(calls).toEqual([{ path: "/other", authorized: false }]);
@@ -478,7 +478,7 @@ describe("createRsyncMigrationTransfer", () => {
         freshRuntimeStores: true, expectedSystemConfigCommit, workspaceCommits: { workspace: "b".repeat(40) },
         snapshot: {
           uid: "uid-alice", slug: "alice", contextTemplateKey: "default", planInputs: {}, gatewayId: "gw",
-          status: "complete", agentIds: ["octogee-alice-coach"], repoUrl: null,
+          status: "complete", agentIds: ["octogee-alice-coach"], repoUrl: "git@gitea:alice/workspace.git",
           mattermostUserId: "mm-alice", customerMmUserId: "mm-alice", channels: [], projects: [],
           ownerName: "Alice", email: "alice@example.com", displayName: "Alice", lastName: "", photoURL: "",
           persona: null, coachToken: "local-coach", coachMmUserId: "mm-coach", restoreAuthority: authority,
