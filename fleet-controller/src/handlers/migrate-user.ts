@@ -2136,16 +2136,28 @@ async function assertPrivateProjectAgentCompatibility(deps: MigrateUserDeps, op:
   throw new GatewayCompatibilityPendingError(`gateway compatibility pending: status 503: ${reason}`);
 }
 
-async function assertLiveHandoffOpenClawBuild(deps: MigrateUserDeps, targets: MigrationTargets): Promise<void> {
+async function assertLiveHandoffOpenClawBuild(
+  deps: MigrateUserDeps, targets: MigrationTargets, unproven: "refuse" | "wait" = "refuse",
+): Promise<void> {
   const [sourceBuild, targetBuild] = await Promise.all([
     deps.readOpenClawBuild(targets.fromGatewayId, targets.fromRelease),
     targets.toRelease === null ? null : deps.readOpenClawBuild(targets.toGatewayId, targets.toRelease, targets.toGatewayClass === "isolated"),
   ]);
+  if (unproven === "wait" && targets.toRelease !== null && (!sourceBuild || !targetBuild)) {
+    const pending = sourceBuild ? targets.toGatewayId : targets.fromGatewayId;
+    throw new GatewayCompatibilityPendingError(
+      `gateway compatibility pending: status 503: live handoff waits for ${pending} to report a verified OpenClaw build`,
+    );
+  }
   if (!sourceBuild || !targetBuild || !/^[a-f0-9]{40}$/.test(sourceBuild.openclawSourceSha) ||
       sourceBuild.openclawSourceSha !== targetBuild.openclawSourceSha || sourceBuild.imageDigest !== targetBuild.imageDigest ||
       sourceBuild.isolatedImageDigest !== targetBuild.isolatedImageDigest) {
     throw new Error("Live handoff requires the same verified OpenClaw build on source and target. Placement otherwise requires durable rebuild.");
   }
+}
+
+async function assertPreparationOpenClawBuild(deps: MigrateUserDeps, op: Operation, targets: MigrationTargets): Promise<void> {
+  await assertLiveHandoffOpenClawBuild(deps, targets, op.schedulerHandoff === undefined ? "wait" : "refuse");
 }
 
 async function prepareMigration(
@@ -2195,7 +2207,7 @@ async function prepareMigration(
         rolledBack: false,
       };
     }
-    await assertLiveHandoffOpenClawBuild(deps, resolved.targets);
+    await assertPreparationOpenClawBuild(deps, op, resolved.targets);
     await assertPrivateProjectAgentCompatibility(deps, op, resolved.targets, { uid: request.uid, slug: user.slug });
     await assertForwardRecoveryBeforePreparation(op, resolved.targets, user.slug, request.uid, ctx);
     const automatic = resolveOperationOrigin(op.origin) === "automatic";
