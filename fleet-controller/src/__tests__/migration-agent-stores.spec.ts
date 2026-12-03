@@ -113,6 +113,37 @@ describe("claimed agent-store recovery authority", () => {
     expect(h.transferOwnership).not.toHaveBeenCalled();
     if (scenario === "changed-uid") expect(h.ensureCredentials).not.toHaveBeenCalled();
   });
+
+  it("parallelizes gateway, user, and authority reads before and after credentials without redundant assertCurrent calls", async () => {
+    const h = harness({ gatewayClass: "shared", ownerUid: null, builderSlug: null });
+    let active = 0;
+    let maxConcurrent = 0;
+    let releaseWave!: () => void;
+    let waveBarrier = new Promise<void>(resolve => { releaseWave = resolve; });
+    const track = async <T>(work: () => Promise<T>): Promise<T> => {
+      const barrier = waveBarrier;
+      active++;
+      maxConcurrent = Math.max(maxConcurrent, active);
+      if (active === 3) {
+        releaseWave();
+        waveBarrier = new Promise<void>(resolve => { releaseWave = resolve; });
+      }
+      await barrier;
+      active--;
+      return work();
+    };
+    const gw = { gatewayClass: "shared" as const, ownerUid: null, builderSlug: null };
+    h.readGateway.mockImplementation(() => track(async () => gw));
+    h.readUserBySlug.mockImplementation(() => track(async () => ({ uid: "uid-alice", slug: "alice" })));
+    const assertCurrent = vi.fn(() => track(async () => undefined));
+
+    await h.prepare("source", "alice", { expectedUserUid: "uid-alice", assertCurrent });
+
+    expect(maxConcurrent).toBe(3);
+    expect(assertCurrent).toHaveBeenCalledTimes(2);
+    expect(h.readGateway).toHaveBeenCalledTimes(2);
+    expect(h.readUserBySlug).toHaveBeenCalledTimes(2);
+  });
 });
 
 describe("migration agent-store inventory", () => {

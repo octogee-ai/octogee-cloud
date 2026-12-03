@@ -60,6 +60,7 @@ export interface AdminIsolatedCapabilities {
   readSizingKey?: IsolatedLifecycleDeps["readSizingKey"];
   ensureAuthSecret(input: { namespace: string; gatewayId: string }): Promise<unknown>;
   readGatewayPodDiagnostics(gatewayId: string): Promise<PodObservation>;
+  requestGatewayReconcile?: (gatewayId: string) => void;
 }
 
 export interface AdminPlacementIsolatedRouterDeps {
@@ -711,6 +712,7 @@ function addIsolatedGatewayVerbs({ deps, journal, lifecycle, verb }: IsolatedRou
           return { uid: input.uid, gatewayId: null, outcome: refreshed ? "refreshed" : "already-current" };
         }
         const allocation = await allocateIsolatedGateway(allocationDeps, request);
+        if (allocation.gatewayId) deps.capabilities.requestGatewayReconcile?.(allocation.gatewayId);
         return { uid: input.uid, ...allocation };
       },
     });

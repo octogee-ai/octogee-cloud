@@ -13,16 +13,21 @@ export function schedulerReleaseId(operationId, agentId) {
     return `mig-${operationId}:release:${agentId}`;
 }
 export async function releaseSchedulerCustody(deps, scope, agentIds) {
-    const outcomes = [];
-    for (const agentId of [...new Set(agentIds)].sort())
-        outcomes.push(await releaseAgent(deps, scope, agentId));
-    return outcomes;
+    const sorted = [...new Set(agentIds)].sort();
+    if (sorted.length === 0)
+        return [];
+    await deps.assertOwner();
+    const retiring = new Map();
+    return Promise.all(sorted.map(agentId => releaseAgent(deps, scope, agentId, retiring)));
 }
-async function releaseAgent(deps, scope, agentId) {
+async function releaseAgent(deps, scope, agentId, retiring) {
     let holder = null;
     let migrationId = schedulerReleaseId(scope.operationId, agentId);
+    let checkedOwner = true;
     for (;;) {
-        await deps.assertOwner();
+        if (!checkedOwner)
+            await deps.assertOwner();
+        checkedOwner = false;
         const refusal = await stageThenActivate(deps, scope, migrationId, agentId);
         if (refusal === null) {
             deps.log(`[scheduler-custody] ${scope.slug}: released the scheduler custody of ${agentId} on ${scope.gatewayId}${heldBy(holder)} with ${migrationId} op=${scope.operationId}`);
@@ -44,12 +49,23 @@ async function releaseAgent(deps, scope, agentId) {
             migrationId = holder;
             continue;
         }
-        const retiring = holder;
+        const targetHolder = holder;
         await deps.assertOwner();
-        const retireRefusal = await attempt(() => deps.scheduler({ gatewayId: scope.gatewayId, slug: scope.slug, migrationId: retiring, phase: "retire" }));
+        const retireRefusal = await retireHolder(deps, scope, targetHolder, retiring);
         if (retireRefusal !== null)
-            return failed(agentId, retiring, retireRefusal);
+            return failed(agentId, targetHolder, retireRefusal);
     }
+}
+async function retireHolder(deps, scope, migrationId, retiring) {
+    const existing = retiring.get(migrationId);
+    if (existing)
+        return existing;
+    const pending = attempt(() => deps.scheduler({ gatewayId: scope.gatewayId, slug: scope.slug, migrationId, phase: "retire" }));
+    retiring.set(migrationId, pending);
+    const refusal = await pending;
+    if (refusal !== null && retiring.get(migrationId) === pending)
+        retiring.delete(migrationId);
+    return refusal;
 }
 async function attempt(work) {
     try {

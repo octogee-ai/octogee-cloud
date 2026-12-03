@@ -1034,6 +1034,86 @@ describe("commitAndPushWorkspace remote convergence", () => {
       await fs.rm(root, { recursive: true, force: true });
     }
   });
+
+  it("skips beforeCommit and remote SSH on clean already-pushed repos when skipRemoteSyncWhenClean is set, but pushes unpushed or dirty changes", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "ws-clean-fastpath-"));
+    const remote = path.join(root, "remote.git");
+    const agent = path.join(root, "agent");
+    const testSsh = path.join(root, "test-ssh");
+    const failingSsh = path.join(root, "failing-ssh");
+    const originalGitSsh = process.env.GIT_SSH;
+    git(root, ["init", "--bare", "--initial-branch=main", remote]);
+    git(root, ["clone", "--config", "maintenance.autoDetach=false", remote, agent]);
+    git(agent, ["config", "user.email", "agent@example.com"]);
+    git(agent, ["config", "user.name", "Agent"]);
+    await fs.writeFile(path.join(agent, "README.md"), "seed\n");
+    git(agent, ["add", "."]);
+    git(agent, ["commit", "-m", "seed"]);
+    git(agent, ["push", "-u", "origin", "main"]);
+    await fs.writeFile(testSsh, "#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n", { mode: 0o755 });
+    await fs.writeFile(failingSsh, "#!/bin/sh\nexit 99\n", { mode: 0o755 });
+    git(agent, ["remote", "set-url", "origin", `ssh://git@localhost${remote}`]);
+
+    try {
+      const seedHead = gitOutput(agent, ["rev-parse", "HEAD"]);
+      const beforeCommit = vi.fn(async () => ({ ok: true as const }));
+      process.env.GIT_SSH = failingSsh;
+
+      const cleanResult = await commitAndPushWorkspace(agent, {
+        repository: { kind: "workspace" },
+        message: "autosave",
+        author: { name: "Agent", email: "agent@example.com" },
+        beforeCommit,
+        skipRemoteSyncWhenClean: true,
+      });
+
+      expect(cleanResult).toEqual({
+        ok: true,
+        result: { committed: false, pushed: true, nothingToCommit: true, commit: seedHead },
+      });
+      expect(beforeCommit).not.toHaveBeenCalled();
+
+      git(agent, ["commit", "--allow-empty", "-m", "unpushed local commit"]);
+      const unpushedHead = gitOutput(agent, ["rev-parse", "HEAD"]);
+      process.env.GIT_SSH = testSsh;
+
+      const unpushedResult = await commitAndPushWorkspace(agent, {
+        repository: { kind: "workspace" },
+        message: "autosave",
+        author: { name: "Agent", email: "agent@example.com" },
+        beforeCommit,
+        skipRemoteSyncWhenClean: true,
+      });
+
+      expect(unpushedResult).toEqual({
+        ok: true,
+        result: { committed: false, pushed: true, nothingToCommit: true, commit: unpushedHead },
+      });
+      expect(beforeCommit).toHaveBeenCalledTimes(1);
+      expect(gitOutput(remote, ["rev-parse", "refs/heads/main"])).toBe(unpushedHead);
+
+      await fs.writeFile(path.join(agent, "README.md"), "dirty edit\n");
+      const dirtyResult = await commitAndPushWorkspace(agent, {
+        repository: { kind: "workspace" },
+        message: "autosave",
+        author: { name: "Agent", email: "agent@example.com" },
+        beforeCommit,
+        skipRemoteSyncWhenClean: true,
+      });
+
+      const dirtyHead = gitOutput(remote, ["rev-parse", "refs/heads/main"]);
+      expect(dirtyResult).toEqual({
+        ok: true,
+        result: { committed: true, pushed: true, nothingToCommit: false, commit: dirtyHead },
+      });
+      expect(dirtyHead).not.toBe(unpushedHead);
+      expect(beforeCommit).toHaveBeenCalledTimes(2);
+    } finally {
+      if (originalGitSsh === undefined) delete process.env.GIT_SSH;
+      else process.env.GIT_SSH = originalGitSsh;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("syncCleanWorkspaceToRemote", () => {

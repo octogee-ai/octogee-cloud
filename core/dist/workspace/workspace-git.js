@@ -186,6 +186,7 @@ const COMMIT_AND_PUSH_DEPS = {
     gitPush,
     gitHeadCommit,
     acquireMutationLease: acquireWorkspaceMutationLeaseSync,
+    checkCleanSynced: checkCleanAndSyncedWithOrigin,
 };
 export async function syncCleanWorkspaceToRemote(customerDir, options) {
     const lease = acquireWorkspaceMutationLeaseSync({
@@ -267,6 +268,18 @@ export async function commitAndPushWorkspace(customerDir, options, deps = COMMIT
     if (!lease)
         return { ok: false, error: { code: "WORKSPACE_BUSY", cwd: customerDir } };
     try {
+        if (options.skipRemoteSyncWhenClean) {
+            const checkCleanSynced = deps.checkCleanSynced ?? checkCleanAndSyncedWithOrigin;
+            const clean = await checkCleanSynced(customerDir, { repository: options.repository });
+            if (!clean.ok)
+                return clean;
+            if (clean.synced) {
+                return {
+                    ok: true,
+                    result: { committed: false, pushed: true, nothingToCommit: true, commit: clean.commit },
+                };
+            }
+        }
         const prepared = await prepareWorkspaceCommit(customerDir, options);
         if (!prepared.ok)
             return prepared;
@@ -301,7 +314,19 @@ export async function commitAndPushWorkspace(customerDir, options, deps = COMMIT
         const head = await deps.gitHeadCommit(customerDir);
         if (!head.ok)
             return head;
-        const pushRes = await deps.gitPush(customerDir, { ...prepareRes.target, commit: head.commit, repository: options.repository });
+        if (prepareRes.target.remoteCommit === head.commit) {
+            return {
+                ok: true,
+                result: { committed, pushed: true, nothingToCommit: !committed, commit: head.commit },
+            };
+        }
+        const pushRes = await deps.gitPush(customerDir, {
+            branch: prepareRes.target.branch,
+            setUpstream: prepareRes.target.setUpstream,
+            commit: head.commit,
+            repository: options.repository,
+            ...(prepareRes.target.remoteCommit !== undefined ? { skipRemoteCheck: true } : {}),
+        });
         if (!pushRes.ok) {
             return {
                 ok: true,
@@ -321,6 +346,53 @@ export async function commitAndPushWorkspace(customerDir, options, deps = COMMIT
     finally {
         lease.release();
     }
+}
+async function checkCleanAndSyncedWithOrigin(customerDir, options) {
+    const bound = requireCheckoutRepository(customerDir, options.repository);
+    if (!bound.ok)
+        return bound;
+    if (isTrustedGithubUserCheckout(customerDir))
+        return { ok: true, synced: false };
+    const status = await runGit(customerDir, ["status", "--porcelain=v2", "--branch", "-z"]);
+    if (!status.ok)
+        return status;
+    const parsed = parsePorcelainV2CleanBranch(status.stdout);
+    if (!parsed)
+        return { ok: true, synced: false };
+    const checkpoint = checkpointBranch(customerDir);
+    if (checkpoint) {
+        if (parsed.head !== checkpoint || parsed.upstream !== `origin/${checkpoint}`) {
+            return { ok: true, synced: false };
+        }
+    }
+    else if (!parsed.upstream.startsWith("origin/")) {
+        return { ok: true, synced: false };
+    }
+    return { ok: true, synced: true, commit: parsed.oid };
+}
+function parsePorcelainV2CleanBranch(stdout) {
+    let oid = "";
+    let head = "";
+    let upstream = "";
+    let ab = "";
+    for (const record of stdout.split(NUL)) {
+        if (!record)
+            continue;
+        if (!record.startsWith("# "))
+            return null;
+        if (record.startsWith("# branch.oid "))
+            oid = record.slice("# branch.oid ".length);
+        else if (record.startsWith("# branch.head "))
+            head = record.slice("# branch.head ".length);
+        else if (record.startsWith("# branch.upstream "))
+            upstream = record.slice("# branch.upstream ".length);
+        else if (record.startsWith("# branch.ab "))
+            ab = record.slice("# branch.ab ".length);
+    }
+    if (!FULL_COMMIT_HASH.test(oid) || !head || head === "(detached)" || !upstream || ab !== "+0 -0") {
+        return null;
+    }
+    return { oid, head, upstream };
 }
 async function prepareWorkspaceCommit(customerDir, options) {
     const bound = requireCheckoutRepository(customerDir, options.repository);
@@ -401,18 +473,22 @@ export async function gitPush(customerDir, options) {
         const checked = await assertCheckpointBranch(customerDir, checkpoint);
         if (!checked.ok)
             return checked;
-        return pushWorkspaceBranch(customerDir, { branch: checkpoint, ...(options.commit ? { commit: options.commit } : {}) });
+        return pushWorkspaceBranch(customerDir, {
+            branch: checkpoint,
+            ...(options.commit ? { commit: options.commit } : {}),
+            ...(options.skipRemoteCheck ? { skipRemoteCheck: true } : {}),
+        });
     }
-    const { branch, setUpstream, commit } = options;
-    return pushWorkspaceBranch(customerDir, { branch, setUpstream, commit });
+    const { branch, setUpstream, commit, skipRemoteCheck } = options;
+    return pushWorkspaceBranch(customerDir, { branch, setUpstream, commit, skipRemoteCheck });
 }
 async function pushWorkspaceBranch(customerDir, options) {
-    const { branch, commit, setUpstream } = options;
+    const { branch, commit, setUpstream, skipRemoteCheck } = options;
     if (commit !== undefined && (!branch || !FULL_COMMIT_HASH.test(commit))) {
         return { ok: false, error: { code: "INTERNAL", message: "pinned push requires a branch and a full commit hash" } };
     }
     if (branch && !setUpstream)
-        return pushTrackedWorkspaceBranch(customerDir, branch, commit);
+        return pushTrackedWorkspaceBranch(customerDir, branch, commit, skipRemoteCheck);
     const args = branch
         ? ["push", "--set-upstream", END_OF_OPTIONS, "origin", `HEAD:refs/heads/${branch}`]
         : ["push", END_OF_OPTIONS];
@@ -436,20 +512,29 @@ function readRemoteWorkspaceBranch(customerDir, branch) {
         timeoutMs: GIT_PUSH_TIMEOUT_MS,
     });
 }
-async function pushTrackedWorkspaceBranch(customerDir, branch, commit) {
-    const head = commit === undefined ? await runGit(customerDir, ["rev-parse", "HEAD"]) : { ok: true, stdout: commit };
-    if (!head.ok)
-        return head;
-    const remote = await readRemoteWorkspaceBranch(customerDir, branch);
-    if (!remote.ok)
-        return remote;
-    const sha = head.stdout.trim();
-    if (/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u.test(sha) && remote.stdout.trim() === `${sha}\trefs/heads/${branch}`)
-        return { ok: true };
+async function pushTrackedWorkspaceBranch(customerDir, branch, commit, skipRemoteCheck = false) {
+    if (!skipRemoteCheck) {
+        const head = commit === undefined ? await runGit(customerDir, ["rev-parse", "HEAD"]) : { ok: true, stdout: commit };
+        if (!head.ok)
+            return head;
+        const remote = await readRemoteWorkspaceBranch(customerDir, branch);
+        if (!remote.ok)
+            return remote;
+        const sha = head.stdout.trim();
+        if (/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/u.test(sha) && remote.stdout.trim() === `${sha}\trefs/heads/${branch}`)
+            return { ok: true };
+    }
     const pushed = await runGit(customerDir, ["push", END_OF_OPTIONS, "origin", `${commit ?? "HEAD"}:refs/heads/${branch}`], {
         timeoutMs: GIT_PUSH_TIMEOUT_MS,
     });
     return pushed.ok ? { ok: true } : pushed;
+}
+async function readRemoteTrackingCommit(cwd, remoteRef) {
+    const resolved = await runGit(cwd, ["rev-parse", "--verify", "--quiet", `${remoteRef}^{commit}`]);
+    if (!resolved.ok)
+        return undefined;
+    const sha = resolved.stdout.trim();
+    return FULL_COMMIT_HASH.test(sha) ? sha : undefined;
 }
 async function prepareCheckpointPush(cwd, branch) {
     const remote = `refs/remotes/origin/${branch}`;
@@ -467,7 +552,8 @@ async function prepareCheckpointPush(cwd, branch) {
     else if (behind.error.code !== "GIT_FAILED" || behind.error.status !== 1) {
         return behind;
     }
-    return { ok: true, target: { branch, setUpstream: false } };
+    const remoteCommit = await readRemoteTrackingCommit(cwd, remote);
+    return { ok: true, target: { branch, setUpstream: false, ...(remoteCommit ? { remoteCommit } : {}) } };
 }
 export async function gitPreparePush(customerDir, options) {
     const bound = requireCheckoutRepository(customerDir, options.repository);
@@ -500,7 +586,11 @@ export async function gitPreparePush(customerDir, options) {
         return syncResult;
     return {
         ok: true,
-        target: { branch: upstreamResult.branch, setUpstream: false },
+        target: {
+            branch: upstreamResult.branch,
+            setUpstream: false,
+            ...(syncResult.remoteCommit ? { remoteCommit: syncResult.remoteCommit } : {}),
+        },
     };
 }
 async function readOriginUpstream(customerDir, branch) {
@@ -547,6 +637,7 @@ async function prepareUntrackedBranchPush(customerDir, options) {
         "origin",
         `refs/heads/${options.branch}`,
     ], { timeoutMs: GIT_PUSH_TIMEOUT_MS });
+    let remoteCommit;
     if (remoteBranchResult.ok) {
         const syncResult = await gitRebaseOntoRemoteBranch(customerDir, {
             author: options.author,
@@ -554,6 +645,7 @@ async function prepareUntrackedBranchPush(customerDir, options) {
         });
         if (!syncResult.ok)
             return syncResult;
+        remoteCommit = syncResult.remoteCommit;
     }
     else if (!remoteBranchIsMissing(remoteBranchResult)) {
         return remoteBranchResult;
@@ -565,7 +657,7 @@ async function prepareUntrackedBranchPush(customerDir, options) {
     }
     return {
         ok: true,
-        target: { branch: options.branch, setUpstream: false },
+        target: { branch: options.branch, setUpstream: false, ...(remoteCommit ? { remoteCommit } : {}) },
     };
 }
 function remoteBranchIsMissing(result) {
@@ -597,12 +689,13 @@ async function requireSharedProjectHistory(cwd, remote) {
     return ancestor;
 }
 async function gitRebaseOntoRemoteBranch(customerDir, options) {
+    const remoteRef = `refs/remotes/origin/${options.branch}`;
     const fetchResult = await runGit(customerDir, [
         "fetch",
         "--no-tags",
         END_OF_OPTIONS,
         "origin",
-        `+refs/heads/${options.branch}:refs/remotes/origin/${options.branch}`,
+        `+refs/heads/${options.branch}:${remoteRef}`,
     ], { timeoutMs: GIT_PUSH_TIMEOUT_MS });
     if (!fetchResult.ok)
         return fetchResult;
@@ -616,11 +709,13 @@ async function gitRebaseOntoRemoteBranch(customerDir, options) {
         "-c", `user.email=${options.author.email}`,
         "rebase", END_OF_OPTIONS, `origin/${options.branch}`,
     ], { timeoutMs: GIT_COMMIT_TIMEOUT_MS });
-    if (rebaseResult.ok)
-        return { ok: true };
+    if (rebaseResult.ok) {
+        return { ok: true, remoteCommit: await readRemoteTrackingCommit(customerDir, remoteRef) };
+    }
     const resolution = await resolveDuplicateAssetUpload(customerDir, options.author);
-    if (resolution?.ok)
-        return { ok: true };
+    if (resolution?.ok) {
+        return { ok: true, remoteCommit: await readRemoteTrackingCommit(customerDir, remoteRef) };
+    }
     const abortResult = await runGit(customerDir, ["rebase", "--abort"], { timeoutMs: GIT_COMMIT_TIMEOUT_MS });
     if (!abortResult.ok) {
         return {

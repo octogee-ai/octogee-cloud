@@ -29,6 +29,7 @@ export interface AdminIsolatedCapabilityInputs {
   namespace: string;
   log(message: string): void;
   readGatewayPodDiagnostics?: (gatewayId: string) => Promise<GatewayPodDiagnostics>;
+  requestGatewayReconcile?: AdminIsolatedCapabilities["requestGatewayReconcile"];
   runKubectl?: KubectlSubprocess;
   userHome?: AdminUserHome;
 }
@@ -95,6 +96,7 @@ export function adminIsolatedCapabilities(inputs: AdminIsolatedCapabilityInputs)
     sourceRecoveryPending: adminPlacementCapabilities.schedulerHandoffAwaitingRelease,
     ensureAuthSecret: (input) => authSecrets.ensureAuthSecret(input),
     readGatewayPodDiagnostics,
+    ...(inputs.requestGatewayReconcile ? { requestGatewayReconcile: inputs.requestGatewayReconcile } : {}),
     ...(readSizingKey ? { readSizingKey } : {}),
     ...(inputs.userHome ? { home: adminHomeCapabilities(inputs.userHome) } : {}),
   };

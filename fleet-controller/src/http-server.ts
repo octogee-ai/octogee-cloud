@@ -130,6 +130,7 @@ export interface HttpServerDeps {
   readGatewayPodDiagnosticsBatch?: (
     gatewayIds: readonly string[],
   ) => Promise<Record<string, GatewayPodDiagnostics>>;
+  requestGatewayReconcile?: (gatewayId: string) => void;
   heldNativeReturnRepairAvailable?: boolean;
   sharedHeldReturnMaintenance?: SharedHeldReturnMaintenanceAdmin;
   requestNativeReturnSourceRecovery?: (input: { uid: string; operationId: string; requestedAt: number; requestedBy: string }) => Promise<boolean>;
@@ -210,7 +211,8 @@ function heartbeatExpiresAt(runtime: WatchRecords["fleetRegistry"]): number | un
 const runtimePlacementFingerprint: PlacementFingerprint<"fleetRegistry"> = (runtime) =>
   [runtime.gatewayId, JSON.stringify([runtime.release, runtime.lifecycle, runtime.vm?.status, runtime.vm?.instanceId,
     runtime.kubernetes?.status, runtime.heartbeat.status, runtime.heartbeat.version,
-    runtime.heartbeat.configuredBuilder?.generation, [...runtime.heartbeat.mountedCustomers].sort(),
+    runtime.heartbeat.configuredBuilder?.state, runtime.heartbeat.configuredBuilder?.generation,
+    [...runtime.heartbeat.mountedCustomers].sort(),
     (heartbeatExpiresAt(runtime) ?? 0) > Date.now()])];
 
 const migrationPlacementFingerprint: PlacementFingerprint<"operations"> = (operation) =>
@@ -565,6 +567,7 @@ export function createHttpServer(deps: HttpServerDeps): Express {
       namespace: deps.logs.namespace,
       log: deps.log,
       readGatewayPodDiagnostics: deps.readGatewayPodDiagnostics,
+      ...(deps.requestGatewayReconcile ? { requestGatewayReconcile: deps.requestGatewayReconcile } : {}),
       ...(deps.userHome ? { userHome: deps.userHome } : {}),
       ...(deps.readHostedSizingKey ? { readSizingKey: deps.readHostedSizingKey } : {}),
     }),

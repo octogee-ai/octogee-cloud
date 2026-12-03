@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { startReconcileLoop, type ReconcileTickRequests } from "../background/reconciler";
 import {
   readGatewayConvergenceInstances,
   processOperation,
@@ -2043,5 +2044,44 @@ describe("startReconciler — targeted gateways ahead of a queued full reconcile
     stop();
 
     expect(events.filter((event) => event.startsWith("converge:"))).toEqual(["converge:fleet"]);
+  });
+
+  it("fires a targeted immediate reconcile without debounce while preserving single-flight execution", async () => {
+    const tickRequests: ReconcileTickRequests = {};
+    const reconciled: string[][] = [];
+    let releaseFirst!: () => void;
+    const firstBlocked = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const reconcileGateways = vi.fn(async (gatewayIds: readonly string[]) => {
+      reconciled.push([...gatewayIds]);
+      if (reconciled.length === 1) await firstBlocked;
+    });
+    const reconcileAll = vi.fn(async () => undefined);
+    const stop = startReconcileLoop({
+      informer: { subscribe: () => () => undefined },
+      log: () => undefined,
+      retryMs: 5_000,
+      tickRequests,
+      reconcileGateways,
+      reconcileAll,
+    });
+
+    try {
+      tickRequests.fireImmediate?.("alice-s-1");
+      await Promise.resolve();
+      expect(reconciled).toEqual([["alice-s-1"]]);
+      expect(reconcileAll).not.toHaveBeenCalled();
+
+      tickRequests.fireImmediate?.("alice-s-2");
+      await Promise.resolve();
+      expect(reconciled).toEqual([["alice-s-1"]]);
+
+      releaseFirst();
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      expect(reconciled).toEqual([["alice-s-1"], ["alice-s-2"]]);
+      expect(reconcileAll).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
+    expect(tickRequests.fireImmediate).toBeUndefined();
   });
 });

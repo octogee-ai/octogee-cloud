@@ -9,6 +9,7 @@ export const GATEWAY_RECHECK_MS = 5_000;
 
 export interface ReconcileTickRequests {
   fire?: (gatewayId?: string) => void;
+  fireImmediate?: (gatewayId: string) => void;
   recheck?: (gatewayId: string) => void;
 }
 
@@ -144,6 +145,7 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
   let retryTimer: NodeJS.Timeout | null = null;
   let refreshTimer: NodeJS.Timeout | null = null;
   let inFlight = false;
+  let immediateRequested = false;
   let pendingFullReconcile = false;
   const pendingGatewayIds = new Set<string>();
   let stopped = false;
@@ -163,7 +165,21 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
     else pendingFullReconcile = true;
     armDebouncedTick();
   };
+  const scheduleImmediateTick = (gatewayId: string) => {
+    if (stopped) return;
+    pendingGatewayIds.add(gatewayId);
+    if (inFlight) {
+      immediateRequested = true;
+      return;
+    }
+    debounceTimer = clearTimer(debounceTimer);
+    retryTimer = clearTimer(retryTimer);
+    queueMicrotask(() => {
+      if (!stopped) void tick();
+    });
+  };
   deps.tickRequests.fire = scheduleDebouncedTick;
+  deps.tickRequests.fireImmediate = scheduleImmediateTick;
 
   const recheckTimers = new Map<string, NodeJS.Timeout>();
   const scheduleGatewayRecheck = (gatewayId: string) => {
@@ -218,7 +234,14 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
     } finally {
       inFlight = false;
       if (!stopped && hasPendingReconcile() && !retryTimer) {
-        armDebouncedTick();
+        if (immediateRequested) {
+          immediateRequested = false;
+          queueMicrotask(() => {
+            if (!stopped) void tick();
+          });
+        } else {
+          armDebouncedTick();
+        }
       }
     }
   };
@@ -257,6 +280,9 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
     if (deps.tickRequests.fire === scheduleDebouncedTick) {
       deps.tickRequests.fire = undefined;
     }
+    if (deps.tickRequests.fireImmediate === scheduleImmediateTick) {
+      deps.tickRequests.fireImmediate = undefined;
+    }
     if (deps.tickRequests.recheck === scheduleGatewayRecheck) {
       deps.tickRequests.recheck = undefined;
     }
@@ -265,6 +291,7 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
     if (debounceTimer) clearTimeout(debounceTimer);
     if (retryTimer) clearTimeout(retryTimer);
     if (refreshTimer) clearInterval(refreshTimer);
+    immediateRequested = false;
     pendingFullReconcile = false;
     pendingGatewayIds.clear();
   };
