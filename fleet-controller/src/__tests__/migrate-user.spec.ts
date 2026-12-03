@@ -5038,6 +5038,27 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving" });
   });
 
+  it("does not fall through into live handoff when an operator-authorized retry now sees matching builds", async () => {
+    const { h, owner, operation, store, uid, fromGatewayId, toGatewayId } = await fixture();
+    await store.gateways.assignments.patch(fromGatewayId, uid, { state: "serving" });
+    await store.users.records.setFence(uid, "migration", { clear: true });
+    const unarmed = { ...operation, input: { uid, userSlug: "alice", fromGatewayId, toGatewayId,
+      source: "continuous-placement-policy", sharedRebuildRetryOf: "previous-placement" } };
+    await store.journal.operations.patch(operation.id, { input: unarmed.input });
+    vi.mocked(h.deps.readUser).mockResolvedValue({ slug: "alice", currentGatewayId: fromGatewayId });
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ epoch: 4, release: 1, assignmentMode: "assigned", gatewayClass: "shared" });
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
+    const pair = (await h.deps.readOpenClawBuild(fromGatewayId, 1))!;
+    vi.mocked(h.deps.readOpenClawBuild).mockResolvedValue(pair);
+    await expect(createMigrateUserHandler(h.deps)(unarmed, h.ctx)).resolves.toMatchObject({
+      success: false, error: "Shared rebuild retry requires the exact durable-rebuild writer pair",
+    });
+    expect(owner.assertSourceCapability).not.toHaveBeenCalled();
+    expect(h.client.quiesce).not.toHaveBeenCalled();
+    expect(h.client.transferState).not.toHaveBeenCalled();
+    expect((await store.gateways.assignments.get(fromGatewayId, uid))?.state).toBe("serving");
+  });
+
   it("classifies missing historical native authority as terminal before taking custody", async () => {
     const { h, owner, operation, store, uid, fromGatewayId, toGatewayId } = await fixture();
     const slug = "alice";

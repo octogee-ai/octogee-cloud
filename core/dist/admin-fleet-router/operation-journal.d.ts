@@ -1,5 +1,5 @@
 import type { Router } from "express";
-import type { AdminFleetMutationRunner, FleetRouterDeps } from "../admin-fleet-router.js";
+import { type AdminFleetMutationRunner, type FleetRouterDeps } from "../admin-fleet-router.js";
 import type { OperationRecord } from "../platform-state/operations.js";
 import type { PlatformStateStore, Stored } from "../platform-state/store.js";
 export declare const OPERATION_LOOKUP_MAX_IDS = 200;
