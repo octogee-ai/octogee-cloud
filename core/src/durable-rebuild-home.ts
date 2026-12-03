@@ -2,6 +2,12 @@ import { isDeepStrictEqual } from "node:util";
 import type { RetainedUserHome } from "@octogee/shared/types/glm";
 import type { FleetRegistryRecord, PlatformStateTransaction, PlatformUserRecord, Stored } from "./platform-state/index.js";
 
+const REBUILD_PREPARATION_TTL_MS = 30 * 60_000;
+
+export function durableRebuildPreparationExpired(createdAt: number, now: number): boolean {
+  return Number.isFinite(createdAt) && createdAt <= now - REBUILD_PREPARATION_TTL_MS;
+}
+
 type TargetRelease = { release: number; openclawSourceSha: string; payloadHash: string };
 
 export interface DurableRebuildCandidateScope {

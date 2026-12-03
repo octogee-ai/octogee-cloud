@@ -1,6 +1,6 @@
 import { claimGatewayRetirementInStore } from "@octogee/core/gateway-retirement-claim";
-import { readDurableRebuildCandidateHome, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
-import type { FleetRegistryRecord, GatewayRoot, OperationRecord, PlatformStateStore } from "@octogee/core/platform-state";
+import { durableRebuildPreparationExpired, readDurableRebuildCandidateHome, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
+import type { FleetRegistryRecord, GatewayRoot, OperationRecord, PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
 
 type RebuildRetirementScope = { uid: string; operationId: string; instanceId: string };
 
@@ -67,6 +67,52 @@ export async function scheduleRebuildSourceRetirement(
       ]);
       if (!root || !empty || !samePausedRebuildSource(root, current, scope) ||
           !completedRebuildOwnsSource(operation, gatewayId, scope)) throw new Error("Rebuild retirement source custody changed");
+    },
+  });
+  return true;
+}
+
+type CandidateRoot = Pick<GatewayRoot, "gatewayClass" | "ownerUid" | "desiredStatus" | "gatewayId" | "createdAt">;
+
+function expiredCandidateOwner(root: CandidateRoot, runtime: Pick<FleetRegistryRecord, "vmHome"> | null, now: number) {
+  if (root.gatewayClass !== "isolated" || root.desiredStatus === "retired" ||
+      !durableRebuildPreparationExpired(root.createdAt, now)) return null;
+  const candidate = readDurableRebuildCandidateHome(runtime);
+  return candidate?.phase === "preparing" && candidate.uid === root.ownerUid ? candidate.uid : null;
+}
+
+async function unconfirmedCandidate(transaction: Pick<PlatformStateTransaction, "gateways" | "journal">,
+  gatewayId: string, uid: string): Promise<boolean> {
+  const [empty, operations] = await Promise.all([
+    transaction.gateways.assignments.isEmpty(gatewayId),
+    transaction.journal.operations.listForUid(uid, { kind: "migrate-user" }),
+  ]);
+  return empty && !operations.some(operation => operation.input.toGatewayId === gatewayId);
+}
+
+export function expiredRebuildPreparationRetirementId(gatewayId: string): string {
+  return `expired-rebuild-preparation-${gatewayId}`;
+}
+
+export async function scheduleExpiredRebuildCandidateRetirement(store: PlatformStateStore, gateway: CandidateRoot,
+  runtime: Pick<FleetRegistryRecord, "vmHome"> | null, now: number): Promise<boolean> {
+  const uid = expiredCandidateOwner(gateway, runtime, now);
+  const { gatewayId } = gateway;
+  if (!uid || !await unconfirmedCandidate(store, gatewayId, uid)) return false;
+  const operationId = expiredRebuildPreparationRetirementId(gatewayId);
+  const createdBy = "durable-rebuild-preparation-expiry";
+  await claimGatewayRetirementInStore({
+    store, gatewayId, now, updatedBy: createdBy, operationId,
+    operation: {
+      gatewayId, kind: "retire-gateway", origin: "automatic", status: "pending",
+      createdBy, createdAt: now, startedAt: null, completedAt: null, steps: [],
+      input: { gatewayId, uid, expiredDurableRebuildPreparation: true },
+    },
+    claimGuard: async ({ transaction }) => {
+      const [root, current] = await Promise.all([transaction.gateways.roots.get(gatewayId), transaction.fleetRegistry.get(gatewayId)]);
+      if (!root || expiredCandidateOwner(root, current, now) !== uid || !await unconfirmedCandidate(transaction, gatewayId, uid)) {
+        throw new Error("Rebuild preparation retirement no longer owns an unconfirmed candidate");
+      }
     },
   });
   return true;

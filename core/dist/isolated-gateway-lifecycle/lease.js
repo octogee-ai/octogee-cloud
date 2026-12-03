@@ -1,3 +1,4 @@
+import { builderHasPreparedRebuildDestination } from "../environment-builder-rollout.js";
 import { planReturnedHomeArchive } from "../parked-home-archive.js";
 import { randomUUID } from "node:crypto";
 import { planRestoredHomeBackupRelease } from "./home-backup-release.js";
@@ -253,6 +254,16 @@ function newHomeAdmitted(user, lease) {
         fieldMap(migration.proof)?.status === "ready" && fieldMap(migration.target)?.id === fieldMap(home.disk)?.id &&
         user.gateway?.gatewayId === lease.targetGatewayId);
 }
+async function assertPreparedDestinationDoesNotBlockReturn(transaction, lease, request, now) {
+    if (request.toStatus !== "returning" || typeof lease.targetGatewayId !== "string" || lease.returnRequestedAt != null)
+        return;
+    if (!await builderHasPreparedRebuildDestination(transaction, request.uid, lease.targetGatewayId, now))
+        return;
+    const operation = request.operationId ? await transaction.journal.operations.get(request.operationId) : null;
+    if (operation?.input.durableRecovery !== true) {
+        throw new IsolatedGatewayFenceError("Builder return is held while a durable rebuild destination is prepared");
+    }
+}
 export async function advanceActivationLease(input, given, mode = "apply") {
     await input.store.transaction({ label: "disposable-gateway.advance-lease", readOnly: mode === "plan" }, async (transaction) => {
         await input.requireOwner(transaction);
@@ -271,6 +282,7 @@ export async function advanceActivationLease(input, given, mode = "apply") {
             }
             throw new IsolatedGatewayFenceError(`activation lease for ${request.uid} changed`);
         }
+        await assertPreparedDestinationDoesNotBlockReturn(transaction, lease, request, now);
         if (mode === "plan")
             return;
         const admitHome = request.toStatus === "active" && newHomeAdmitted(user, lease);

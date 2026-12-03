@@ -2,9 +2,18 @@ import express from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 import { centralGatewayReleasePayload, type CentralReleaseAuthority, type ReleaseDigestManifest } from "@octogee/core/artifact-registry";
+import { appendGatewayRelease, asDurableGatewayRoot } from "@octogee/core/gateway-release-append";
+import { gatewayArtifactFromReleasePayload } from "@octogee/core/gateway-live-release";
 import { createDocumentFixtureStore, FIXTURE_SIZING_PROFILES } from "@octogee/core-testing/journal-store";
+import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
+import { advanceActivationLease } from "@octogee/core/isolated-gateway-lifecycle";
+import { enqueuePlacementMigrationInTransaction } from "@octogee/core/placement-migrations";
+import { builderReturnOperationId } from "@octogee/shared/types/isolated-operation-ids";
+import { scheduleExpiredRebuildCandidateRetirement } from "../lib/rebuild-source-retirement.js";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { markGatewayLive, markHeldRebuildInstalled, refineGatewayConvergenceAction } from "../index.js";
+import { closeUnstartedCrossBuildEnvironmentRollout } from "../handlers/rollout.js";
+import { operationFromRecord } from "../background/operation-worker.js";
 import { readVerifiedGatewayOpenClawBuild } from "../lib/verified-openclaw-build.js";
 import { addAdminDurableRebuildRoutes, addOwnerDurableRebuildRoutes, type DurableRebuildCompatibility } from "../admin-durable-rebuild.js";
 
@@ -38,18 +47,29 @@ function root(gatewayId: string, lease = { leaseId: "one", generation: 1 }) {
   };
 }
 
-function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget = true, shared = false, owner = false) {
+function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget = true, shared = false, owner = false, environment = false) {
   const now = Date.now();
+  let observedNow: number | undefined;
+  const sourceManifest: ReleaseDigestManifest = environment ? {
+    ...manifest, sourceSha: "1".repeat(40), openclawSourceSha: "2".repeat(40), openclawVersion: "2026.11.13",
+    surfaces: { ...manifest.surfaces, gateway: { "octogee-gateway": digest("4"), "octogee-gateway-builder": digest("5"), "gateway-edge": digest("6") } },
+  } : manifest;
+  const sourcePayload = centralGatewayReleasePayload(sourceManifest);
+  const sourcePayloadHash = releasePayloadHash(sourcePayload);
   const targetLease = shared ? { leaseId: "pinned", generation: 5 } : { leaseId: "one", generation: 1 };
   function runtime(gatewayId: string, instanceId: string, held: boolean) {
+    const installed = held ? manifest : sourceManifest;
+    const builderDigest = installed.surfaces.gateway["octogee-gateway-builder"];
+    const edgeDigest = installed.surfaces.gateway["gateway-edge"];
+    const tag = `${installed.sourceSha.slice(0, 7)}-oc${installed.openclawVersion}`;
     return {
       docKind: "runtime", gatewayId, release: 1, lifecycle: held ? "provisioning" : "serving", runtime: "gce-vm",
       vm: { status: "RUNNING", instanceId, instanceName: gatewayId, internalIp: "192.0.2.10", startedAt: now - 500 },
-      heartbeat: { status: held ? "booting" : "ready", configuredBuilder: { state: "claimed", generation: held ? targetLease.generation : 1 }, startedAt: now - 400, version: "aaaaaaa-oc2026.12.1", lastHeartbeatAt: now, mountedCustomers: held ? [] : [slug],
+      heartbeat: { status: held ? "booting" : "ready", configuredBuilder: { state: "claimed", generation: held ? targetLease.generation : 1 }, startedAt: now - 400, version: tag, lastHeartbeatAt: now, mountedCustomers: held ? [] : [slug],
         openclawProcess: { state: held ? "held" : "serving", migrationId: null } },
       vmImages: { instanceId, observedAt: now, containers: [
-        { name: "gateway", running: true, imageReference: `${manifest.repository}/octogee-gateway-builder:aaaaaaa-oc2026.12.1@${digest("2")}`, digests: [`${manifest.repository}/octogee-gateway-builder@${digest("2")}`] },
-        { name: "gateway-edge", running: true, imageReference: `${manifest.repository}/gateway-edge:aaaaaaa-oc2026.12.1@${digest("3")}`, digests: [`${manifest.repository}/gateway-edge@${digest("3")}`] },
+        { name: "gateway", running: true, imageReference: `${installed.repository}/octogee-gateway-builder:${tag}@${builderDigest}`, digests: [`${installed.repository}/octogee-gateway-builder@${builderDigest}`] },
+        { name: "gateway-edge", running: true, imageReference: `${installed.repository}/gateway-edge:${tag}@${edgeDigest}`, digests: [`${installed.repository}/gateway-edge@${edgeDigest}`] },
       ] },
     };
   }
@@ -62,8 +82,8 @@ function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget
       sizingProfile: null, runtime: "cluster", ownerUid: null, builderSlug: null, allocation: null } : {}) },
     "config/orchestrator": { sizingProfiles: FIXTURE_SIZING_PROFILES,
       ...(shared ? { placementAutomationOwner: "client", placementAutomationYieldedAt: now - 500 } : {}) },
-    [`gateways/${from}/releases/1`]: { gatewayId: from, release: 1, payload, payloadHash, createdBy: "test", createdAt: 1, sourceRelease: null, note: null },
-    [`glmGateways/${from}`]: { ...runtime(from, "111", false), openclawHealthyBuild: manifest.openclawSourceSha, ...(shared ? { runtime: "cluster", vm: null,
+    [`gateways/${from}/releases/1`]: { gatewayId: from, release: 1, payload: sourcePayload, payloadHash: sourcePayloadHash, createdBy: "test", createdAt: 1, sourceRelease: null, note: null },
+    [`glmGateways/${from}`]: { ...runtime(from, "111", false), openclawHealthyBuild: sourceManifest.openclawSourceSha, ...(shared ? { runtime: "cluster", vm: null,
       kubernetes: { status: "ready", observedAt: now, totalPods: 1, readyPods: 1, pods: [{ uid: "shared-pod-uid" }] } } : {}) },
     [`gateways/${from}/assignments/${uid}`]: { uid, slug, gatewayId: from, state: "serving", source: "migrate-user", epoch: 4, createdAt: 1, updatedAt: 1,
       ...(shared ? { updatedByOperationId: "spot-return" } : {}) },
@@ -73,7 +93,7 @@ function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget
       steps: [], createdAt: 100, startedAt: 110, completedAt: 120,
     } } : {}),
     ...(seededTarget ? {
-      [`gateways/${to}`]: root(to, targetLease),
+      [`gateways/${to}`]: { ...root(to, targetLease), createdAt: now - 1000 },
       [`glmGateways/${to}`]: { ...runtime(to, "222", true), vmHome: { durableRebuildCandidate: {
         uid, sourceGatewayId: from, sourceAssignmentEpoch: 4, phase: "preparing",
         instanceId: "222", targetRelease: { release: 1, payloadHash, openclawSourceSha: manifest.openclawSourceSha },
@@ -87,14 +107,22 @@ function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget
   const releaseAuthority = { resolveManifest: vi.fn(async () => manifest) } as unknown as CentralReleaseAuthority;
   const app = express().use(express.json());
   app.use((req, _res, next) => { req.uid = req.get("x-test-operator") ?? "operator"; next(); });
-  const deps = { store, releaseEnvironment: "test" as const, releaseAuthority, verifyPreflight };
+  const deps = { store, releaseEnvironment: "test" as const, releaseAuthority, verifyPreflight, now: () => observedNow ?? Date.now() };
   addAdminDurableRebuildRoutes(app, deps);
   const ownerRouter = express.Router();
   addOwnerDurableRebuildRoutes(ownerRouter, deps);
   app.use("/owner", ownerRouter);
   const call = (action: "prepare" | "preview" | "confirm" | "wake", body: Record<string, unknown> = selection) =>
     request(app).post(`/users/${uid}/durable-rebuild/${action}`).send(body);
-  return { app, store, call, verifyPreflight };
+  const advanceClock = async (time: number) => {
+    observedNow = time;
+    const source = (await store.fleetRegistry.get(from))!;
+    await store.fleetRegistry.patch(from, {
+      heartbeat: { ...source.heartbeat, lastHeartbeatAt: time },
+      vmImages: { ...source.vmImages!, observedAt: time },
+    });
+  };
+  return { app, store, call, verifyPreflight, runtime, sourcePayloadHash, advanceClock };
 }
 
 describe("durable rebuild operator admission", () => {
@@ -377,5 +405,239 @@ describe("active Builder owner authorization", () => {
     const { app, verifyPreflight } = fixture(evidence);
     await request(app).post("/owner/preview").set("x-test-operator", uid).send(selection).expect(403);
     expect(verifyPreflight).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("automatic environment Builder release", () => {
+  const compatible = { ...evidence, skippedSettings: [] };
+
+  async function environmentFixture(compatibility: DurableRebuildCompatibility, manualPreview = false, different = true) {
+    const { app, store, runtime, sourcePayloadHash, advanceClock } = fixture(compatibility, manualPreview, false, true, different);
+    const call = () => request(app).post(`/users/${uid}/durable-rebuild/environment`).send({
+      sourceSha: selection.sourceSha, manifestDigest: selection.manifestDigest, sourceGatewayId: from,
+      sourceAssignmentEpoch: 4, sourcePayloadHash,
+    });
+    const installed = async () => {
+      const candidates = await store.gateways.roots.list({ gatewayClass: "isolated", ownerUid: uid });
+      const id = candidates.find(item => item.gatewayId !== from)!.gatewayId;
+      const original = (await store.fleetRegistry.get(id))!;
+      await store.gateways.roots.patch(id, { liveRelease: 1 });
+      await store.fleetRegistry.patch(id, { ...runtime(id, "222", true), vmHome: { durableRebuildCandidate: {
+        ...readDurableRebuildCandidateHome(original)!, instanceId: "222",
+        home: { projectId: "local", zone: "us-central1-a", name: "target-home", id: "400",
+          source: "projects/local/zones/us-central1-a/disks/target-home", sizeGb: 20, diskType: "pd-balanced" },
+      } } } as never);
+    };
+    return { call, installed, store, advanceClock };
+  }
+
+  it("queues one durable rebuild on clean preflight and reads back terminal failure without retrying", async () => {
+    const { call, installed, store } = await environmentFixture(compatible);
+    expect((await call().expect(202)).body.status).toBe("preparing");
+    await installed();
+    const queued = await call().expect(202);
+    expect(queued.body.status).toBe("queued");
+    const opId = queued.body.operationId;
+    expect(await store.journal.operations.get(opId)).toMatchObject({
+      origin: "automatic", input: { durableRebuild: true, environmentBuilderRollout: true, fromGatewayId: from },
+    });
+    await store.journal.operations.patch(opId, { status: "failed" });
+    await call().expect(200, { status: "existing", operationId: opId, operationStatus: "failed" });
+    expect(await store.gateways.assignments.get(from, uid)).toMatchObject({ state: "serving", epoch: 4 });
+    expect(await store.journal.operations.listForUid(uid, { kind: "migrate-user" })).toHaveLength(1);
+  });
+
+  it("keeps material omissions for explicit review while leaving the source serving", async () => {
+    const { call, installed, store } = await environmentFixture(evidence);
+    await call().expect(202);
+    await installed();
+    expect((await call().expect(202)).body.status).toBe("review-required");
+    expect(await store.journal.operations.listForUid(uid, { kind: "migrate-user" })).toHaveLength(0);
+    expect(await store.gateways.assignments.get(from, uid)).toMatchObject({ state: "serving", epoch: 4 });
+  });
+
+  it("preserves a manual prepared destination instead of adopting it into automatic rollout", async () => {
+    const { call, store } = await environmentFixture(compatible, true);
+    await call().expect(409);
+    expect(await store.journal.operations.listForUid(uid, { kind: "migrate-user" })).toHaveLength(0);
+  });
+
+  it("refuses an accepted explicit owner release even if Product pin observation is stale", async () => {
+    const { call, store } = await environmentFixture(compatible);
+    await store.journal.operations.create({
+      id: "owner-previous-choice", kind: "migrate-user", status: "succeeded", origin: "operator",
+      createdBy: uid, createdAt: 1, startedAt: 2, completedAt: 3, inputUid: uid, steps: [],
+      input: { source: "operator-durable-rebuild", durableRebuild: true },
+    });
+    const result = await call().expect(409);
+    expect(result.body.error).toContain("owner release selection");
+  });
+
+  it("allows one cooled-down retry of an expired uninstalled candidate only after retirement finishes", async () => {
+    const { call, store, advanceClock } = await environmentFixture(compatible);
+    const first = (await call().expect(202)).body.toGatewayId;
+    const finishExpiry = async (destination: string) => {
+      const root = (await store.gateways.roots.get(destination))!;
+      const completedAt = root.createdAt + 31 * 60_000;
+      await advanceClock(completedAt);
+      await expect(scheduleExpiredRebuildCandidateRetirement(store, root, await store.fleetRegistry.get(destination),
+        completedAt)).resolves.toBe(true);
+      const operationId = `expired-rebuild-preparation-${destination}`;
+      await store.journal.operations.patch(operationId, { status: "succeeded", completedAt });
+      return completedAt;
+    };
+    const completedAt = await finishExpiry(first);
+    expect((await call().expect(202)).body.status).toBe("blocked");
+    await advanceClock(completedAt + 31 * 60_000);
+    const second = (await call().expect(202)).body.toGatewayId;
+    expect(second).not.toBe(first);
+    expect(second).toBeTypeOf("string");
+    await advanceClock(await finishExpiry(second) + 31 * 60_000);
+    expect((await call().expect(202)).body.status).toBe("blocked");
+    expect(await store.gateways.assignments.get(from, uid)).toMatchObject({ state: "serving", epoch: 4 });
+  });
+
+  it("does not treat a receipt for different installed source bytes as the same rebuild", async () => {
+    const { call, store } = await environmentFixture(compatible);
+    await store.journal.operations.create({
+      id: "old-environment-attempt", kind: "migrate-user", status: "failed", origin: "automatic",
+      createdBy: "product", createdAt: 1, startedAt: 2, completedAt: 3, inputUid: uid, steps: [],
+      input: { environmentBuilderRollout: true, fromGatewayId: from, expectedSourceEpoch: 4, sourcePayloadHash: "f".repeat(64),
+        sourceSha: manifest.sourceSha, manifestDigest: manifest.manifestDigest },
+    });
+    expect((await call().expect(202)).body.status).toBe("preparing");
+  });
+
+  it("refuses the legacy environment deploy before appending a different-build release", async () => {
+    const { store } = await environmentFixture(compatible);
+    const gateway = asDurableGatewayRoot(await store.gateways.roots.get(from), from)!;
+    await expect(appendGatewayRelease(store, { gateway, artifact: gatewayArtifactFromReleasePayload(payload), payload,
+      createdBy: "product", now: 200, sourceRelease: 1, note: null, origin: "automatic", environmentBuilderOwnerUid: uid,
+    })).rejects.toThrow("requires durable rebuild");
+    expect(await store.gateways.releases.get(from, 2)).toBeNull();
+  });
+
+  it.each(["unstarted", "started", "operator"] as const)("closes only an untouched, incompatible automatic rollout before custody: %s", async mode => {
+    const { store } = await environmentFixture(compatible);
+    const now = Date.now();
+    await store.gateways.releases.append({
+      gatewayId: from, expectedLatestRelease: 1, createdAt: now, createdBy: "product",
+      sourceRelease: 1, payload, payloadHash, note: null, activate: false, updatedBy: "product",
+    });
+    const operationId = "legacy-environment-rollout";
+    await store.journal.operations.create({
+      id: operationId, kind: "rollout", status: "pending", origin: mode === "operator" ? "operator" : "automatic",
+      createdBy: "product", createdAt: now, startedAt: null, completedAt: null, inputUid: uid, steps: [],
+      ...(mode === "started" ? { firstStartedAt: now } : {}),
+      input: { gatewayId: from, targetRelease: 2, uid, environmentRollout: true, imageTag: gatewayArtifactFromReleasePayload(payload).imageTag },
+    });
+    const operation = operationFromRecord((await store.journal.operations.get(operationId))!);
+    const result = await store.transaction({ label: "test.close-legacy-environment-rollout" },
+      tx => closeUnstartedCrossBuildEnvironmentRollout(tx, operation, now));
+    const obsolete = mode === "unstarted";
+    expect(result).toBe(obsolete);
+    expect(await store.journal.operations.get(operationId)).toMatchObject({
+      status: obsolete ? "failed" : "pending", startedAt: null, completedAt: obsolete ? now : null,
+    });
+    expect(await store.gateways.assignments.get(from, uid)).toMatchObject({ state: "serving", epoch: 4 });
+  });
+
+  it("retains ordinary deploy for an exact equal verified build", async () => {
+    const { call } = await environmentFixture(compatible, false, false);
+    expect((await call().expect(200)).body).toEqual({ status: "use-live-deploy" });
+  });
+});
+
+
+describe("prepared Builder candidate lifetime", () => {
+  const returnId = builderReturnOperationId(from, 1);
+  const returnRequest = { uid, builderSlug: slug, fromGatewayId: from, toGatewayId: "shared-target",
+    source: "builder-activation-lease" as const, operationId: returnId };
+  const returnLease = { uid, leaseId: "one", generation: 1, fromStatus: "active" as const, toStatus: "returning" as const };
+  const requireOwner = async () => undefined;
+
+  it.each(["held", "expired", "explicit"] as const)("treats idle and explicitly requested returns differently with a %s preparation", async mode => {
+    const { store } = fixture(evidence, true, false, true);
+    const now = Date.now() + (mode === "expired" ? 31 * 60_000 : 0);
+    if (mode === "explicit") await store.users.records.patchActivationLease(uid, { returnRequestedAt: now }, { leaseId: "one", generation: 1 });
+    const enqueue = () => store.transaction({ label: "test.return" }, tx => enqueuePlacementMigrationInTransaction(tx, {
+      requireOwner, now, operationFailureIsTransient: () => false, gatewayStartupUnavailable: () => false,
+      sourceRecoveryForwardRetryable: () => false, platformArtifact: null,
+    }, returnRequest));
+    const advance = () => advanceActivationLease({ store, requireOwner, now: () => now }, returnLease);
+    if (mode === "held") {
+      await expect(enqueue()).rejects.toThrow("prepared");
+      await expect(advance()).rejects.toThrow("prepared");
+      expect(await store.journal.operations.get(returnId)).toBeNull();
+      expect((await store.users.records.get(uid))?.activationLease?.status).toBe("active");
+    } else {
+      await expect(enqueue()).resolves.toBe("created");
+      await advance();
+      expect((await store.users.records.get(uid))?.activationLease?.status).toBe("returning");
+    }
+  });
+
+  it("claims retirement for a stalled candidate before any VM, heartbeat, or live release was published", async () => {
+    const { store } = fixture(evidence, true, false, true);
+    await store.gateways.roots.patch(to, { liveRelease: null });
+    const root = (await store.gateways.roots.get(to))!;
+    const fixtureHeartbeat = (await store.fleetRegistry.get(to))!.heartbeat!;
+    await store.fleetRegistry.patch(to, { vm: null, heartbeat: { ...fixtureHeartbeat, lastHeartbeatAt: null }, vmHome: { durableRebuildCandidate: {
+      uid, sourceGatewayId: from, sourceAssignmentEpoch: 4, phase: "preparing",
+      targetRelease: { release: 1, payloadHash, openclawSourceSha: manifest.openclawSourceSha },
+    } } });
+    await expect(scheduleExpiredRebuildCandidateRetirement(store, root, (await store.fleetRegistry.get(to))!,
+      root.createdAt + 31 * 60_000)).resolves.toBe(true);
+    expect(await store.gateways.roots.get(to)).toMatchObject({ desiredStatus: "retired", liveRelease: null });
+    expect(await store.gateways.assignments.get(from, uid)).toMatchObject({ state: "serving", epoch: 4 });
+  });
+
+  it("leaves an assigned destination running even if its preparation marker has expired", async () => {
+    const { store } = fixture(evidence, true, false, true);
+    const root = (await store.gateways.roots.get(to))!;
+    const runtime = (await store.fleetRegistry.get(to))!;
+    const expiredAt = root.createdAt + 31 * 60_000;
+    await store.gateways.assignments.put({
+      uid: "another-user", slug: "other", gatewayId: to, state: "serving", source: "migrate-user",
+      epoch: 1, createdAt: 1, updatedAt: 1, updatedByOperationId: null,
+    });
+    await expect(scheduleExpiredRebuildCandidateRetirement(store, root, runtime, expiredAt)).resolves.toBe(false);
+    expect(await store.gateways.roots.get(to)).toMatchObject({ desiredStatus: "running" });
+  });
+
+  it("rechecks destination journal custody inside the expiry retirement claim", async () => {
+    const { store } = fixture(evidence, true, false, true);
+    await store.gateways.roots.patch(to, { liveRelease: null });
+    const root = (await store.gateways.roots.get(to))!;
+    const runtime = (await store.fleetRegistry.get(to))!;
+    const expiredAt = root.createdAt + 31 * 60_000;
+    vi.spyOn(store.journal.operations, "listForUid").mockImplementationOnce(async () => {
+      await store.journal.operations.create({
+        id: "already-confirmed", kind: "migrate-user", status: "failed", origin: "operator",
+        createdBy: "test", createdAt: 1, startedAt: 2, completedAt: 3, inputUid: uid, steps: [],
+        input: { uid, fromGatewayId: from, toGatewayId: to, durableRebuild: true },
+      });
+      return [];
+    });
+    await expect(scheduleExpiredRebuildCandidateRetirement(store, root, runtime, expiredAt)).rejects.toThrow("no longer owns");
+    expect(await store.gateways.roots.get(to)).toMatchObject({ desiredStatus: "running" });
+    expect(await store.journal.operations.get(`expired-rebuild-preparation-${to}`)).toBeNull();
+  });
+
+  it.each([false, true])("retires an abandoned candidate only when confirmation has not acquired custody: %s", async confirmed => {
+    const { store, call } = fixture(evidence, true, false, true);
+    if (confirmed) {
+      const preview = await call("preview").expect(200);
+      await call("confirm", { ...selection, previewId: preview.body.previewId }).expect(202);
+    }
+    const root = (await store.gateways.roots.get(to))!;
+    const runtime = (await store.fleetRegistry.get(to))!;
+    await expect(scheduleExpiredRebuildCandidateRetirement(store, root, runtime, root.createdAt + 29 * 60_000)).resolves.toBe(false);
+    const expiredAt = root.createdAt + 31 * 60_000;
+    await store.fleetRegistry.patch(to, { heartbeat: { ...runtime.heartbeat!, lastHeartbeatAt: expiredAt } });
+    await expect(scheduleExpiredRebuildCandidateRetirement(store, root, runtime, expiredAt)).resolves.toBe(!confirmed);
+    expect((await store.gateways.roots.get(to))?.desiredStatus).toBe(confirmed ? "running" : "retired");
+    expect(await store.gateways.assignments.get(from, uid)).toMatchObject({ state: "serving", epoch: 4 });
   });
 });

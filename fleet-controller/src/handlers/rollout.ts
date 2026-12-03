@@ -1,3 +1,4 @@
+import { isUnstartedEnvironmentBuilderRollout } from "../operation-queue.js";
 import { immutableImageDigest, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
 import { readGatewayArtifactInStore, readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
 import type { GatewayRootPatch, PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
@@ -139,6 +140,26 @@ async function canReuseIsolatedBuild(tx: PlatformStateTransaction, gateway: Gate
     ? immutableImageDigest(dualReadIsolatedProfileImage(target.profileImages).imageTag) : null;
   return Boolean(target && live && live.release === gateway.liveRelease && target.openclawSourceSha === live.openclawSourceSha &&
     immutableImageDigest(target.imageTag) === live.imageDigest && targetIsolatedDigest === live.isolatedImageDigest);
+}
+
+export async function closeUnstartedCrossBuildEnvironmentRollout(tx: PlatformStateTransaction, op: Operation, now: number): Promise<boolean> {
+  if (!isUnstartedEnvironmentBuilderRollout(op)) return false;
+  const input = parseRollTarget(op.input as RolloutInput);
+  if (typeof input === "string") return false;
+  const root = await tx.gateways.roots.get(input.gatewayId);
+  if (root?.gatewayClass !== "isolated" || root.ownerUid !== op.input?.uid ||
+      root.liveRelease === null || root.liveRelease !== root.desiredRelease || root.liveRelease === input.targetRelease) return false;
+  const [live, target] = await Promise.all([
+    readGatewayArtifactInStore(tx, input.gatewayId, root.liveRelease),
+    readGatewayArtifactInStore(tx, input.gatewayId, input.targetRelease),
+  ]);
+  if (!live?.openclawSourceSha || !target?.openclawSourceSha || live.openclawSourceSha === target.openclawSourceSha) return false;
+  await tx.journal.operations.patch(op.id, {
+    status: "failed", completedAt: now, waitingOn: { clear: true },
+    error: "Changing the OpenClaw build on an existing Builder requires durable rebuild",
+    output: { durableRebuildRequired: true },
+  }, { status: ["pending"], startedAt: null });
+  return true;
 }
 
 export function activateGatewayDesiredRelease(

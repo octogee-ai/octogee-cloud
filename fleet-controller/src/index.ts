@@ -1,4 +1,4 @@
-import { finishRebuildAwareRetirement, hasRebuildRetirementCustody, scheduleRebuildSourceRetirement } from "./lib/rebuild-source-retirement.js";
+import { finishRebuildAwareRetirement, hasRebuildRetirementCustody, scheduleExpiredRebuildCandidateRetirement, scheduleRebuildSourceRetirement } from "./lib/rebuild-source-retirement.js";
 import { readRetiredNativeVmEvidence } from "./lib/user-ops/retired-native-vm-erasure.js";
 import { deletionVerificationOwnerDigest } from "./lib/user-ops/deletion-verification.js";
 import { nativeReturnSharedStoreHandoffDenied } from "@octogee/core/fleet-state";
@@ -232,6 +232,7 @@ import { pausedIsolatedRetirementSourceFencedOff } from "./lib/native-retirement
 import { clearHomeCheckpointRequest, readHomeCheckpointCompletedAt, requestHomeCheckpoint } from "./lib/home-checkpoint.js";
 import { clearParkedVm, readParkedVm } from "./lib/parked-vm.js";
 import {
+  closeUnstartedCrossBuildEnvironmentRollout,
   createRolloutHandler,
   initialGatewayReleasePending,
   type RequiresInitialGatewayRelease,
@@ -1310,7 +1311,9 @@ async function convergeAvailableGateway(
       : await readGatewayArtifactInStore(store, gateway.gatewayId, gateway.desiredRelease);
   const pendingArtifact = await readPendingGatewayArtifact(store, gateway, artifact);
   const runtime = runtimeById.get(gateway.gatewayId);
-  if (await scheduleRebuildSourceRetirement(store, gateway, runtime ?? null, Date.now())) return;
+  const now = Date.now();
+  if (await scheduleRebuildSourceRetirement(store, gateway, runtime ?? null, now) ||
+      await scheduleExpiredRebuildCandidateRetirement(store, gateway, runtime ?? null, now)) return;
   const desiredIntent = await prepareDesiredGatewayIntent({
     passDeps,
     gateway,
@@ -1923,6 +1926,7 @@ async function attemptClaimOrQueueOperation(
       const blockingArchive = GATEWAY_VM_SPEC ? await rearmArchiveBeforeAccountOperation(tx, stored) : null;
       if (blockingArchive) return queueOperationBehindHomeArchive(tx, stored, blockingArchive);
       const freshOperation = operationFromRecord(stored);
+      if (await closeUnstartedCrossBuildEnvironmentRollout(tx, freshOperation, Date.now())) return { outcome: "skipped" as const };
       await assertOwnerOperationUnfenced(tx, op.id, freshOperation.input);
       if (freshOperation.kind === "migrate-user") {
         if (!(await allowMigrationWorkerClaim(tx, stored, deps))) return { outcome: "skipped" as const };
