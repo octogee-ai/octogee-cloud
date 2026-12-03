@@ -84,7 +84,8 @@ flushLocalState?: (input: {
 prepareSurgeTarget?: (input: { migrationId: string; slug: string; targetPodUid: string }, signal?: AbortSignal) => Promise<void>;
 releaseSurgeReadiness?: (input: { migrationId: string; targetPodUid: string; importSlug?: string }) => Promise<void>;
 freshTargetResume?: (input: { migrationId: string; slug: string; phase: "ensure-process" | "publish" }) => Promise<void>;
-permitFreshRestoreTarget?: (input: { migrationId: string; slug: string; targetPodUid: string }) => Promise<void>;
+permitFreshRestoreTarget?: (input: { migrationId: string; slug: string; targetPodUid: string }, restoredRevision?: string) => Promise<void>;
+completeFreshBuilderProjection?: (uid: string, slug: string, revision: string) => void;
 reserveSurgeTarget?: (input: { migrationId: string; slug: string }) => Promise<void>;
 surgeTargetOpenClawHeld?: (input: {
   migrationId: string;

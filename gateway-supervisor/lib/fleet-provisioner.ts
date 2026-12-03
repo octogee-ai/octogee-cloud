@@ -93,7 +93,7 @@ import {
   observeDashboardControl,
   probeOpenClawHealth,
 } from "./system-config-runtime-health.js";
-import { hasDurableConfigProjection, prepareIsolatedPrelaunchConfig } from "./system-config.js";
+import { hasDurableConfigProjection, prepareIsolatedPrelaunchConfig, readDurableConfigProjectionOmissions } from "./system-config.js";
 import type { FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import {
   resetRecoveredUserRuntime,
@@ -120,10 +120,11 @@ export interface PermanentConfigPatchRetryState {
 
 function freshTargetProcessMatches(
   state: SurgeOpenClawProcessGateState | undefined,
-  { targetPodUid, migrationId, slug }: { targetPodUid: string; migrationId: string; slug: string },
+  request: IsolatedSurgeTargetRequest,
 ): state is SurgeOpenClawProcessGateState {
-  return !!state && state.podUid === targetPodUid && state.role === "normal" && state.terminalTarget?.migrationId === migrationId &&
-    state.terminalTarget.slug === slug && state.terminalTarget.targetPodUid === targetPodUid;
+  return !!state && state.podUid === request.targetPodUid && (state.role === "normal"
+    ? releasedIsolatedTargetMatches(state, request)
+    : reservedIsolatedTargetMatches(state, request));
 }
 
 export function permanentConfigPatchRetryReady(
@@ -211,8 +212,9 @@ export interface ConvergenceHooks {
 // applied-fingerprint store.
 export { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale, pendingImportOnlyStale } from "./pending-clone-fingerprint.js";
 import { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale, pendingImportOnlyStale } from "./pending-clone-fingerprint.js";
-import { userClaimSlug } from "@octogee/shared/server/user-claim";
+import { markUserClaimOverlayApplied, readUserClaim, userClaimSlug } from "@octogee/shared/server/user-claim";
 import { configuredUserReport } from "./user-claim.js";
+import { isSystemConfigRuntimeProjection } from "./system-config-watch-state.js";
 
 export interface SettleConvergenceInput {
   now: number;
@@ -2043,12 +2045,23 @@ const processReportFailures = createRepeatSquelch({ windowMs: 10 * 60_000 });
 
 export const OPENCLAW_PROCESS_REPORT_TIMEOUT_MS = 1_000;
 
+function freshRebuildProcessReport(state: SurgeOpenClawProcessGateState): OpenClawProcessReport | null {
+  return state.mode === "held" && state.phase === "held"
+    ? { state: "held", migrationId: state.migrationId ?? null }
+    : null;
+}
+
 export async function openclawProcessReport(input: {
   adapter: UserLifecycleAdapter;
   processGate: Pick<SurgeOpenClawProcessSupervisorClient, "status"> | null;
+  freshRebuildBuilder?: (slug: string) => boolean;
   log: (message: string) => void;
 }): Promise<OpenClawProcessReport | null> {
-  if (!input.processGate || configuredUserSlug(input.adapter) === null) return null;
+  if (!input.processGate) return null;
+  const configured = configuredUserSlug(input.adapter);
+  const claimed = configured ?? userClaimSlug();
+  const fresh = configured === null && claimed !== null && input.freshRebuildBuilder?.(claimed) === true;
+  if (!configured && !fresh) return null;
   let state: SurgeOpenClawProcessGateState;
   try {
     state = await input.processGate.status({ timeoutMs: OPENCLAW_PROCESS_REPORT_TIMEOUT_MS });
@@ -2058,6 +2071,7 @@ export async function openclawProcessReport(input: {
     if (admitted) input.log(`[fleet] OpenClaw supervisor did not answer: ${message}${admitted.note}`);
     return { state: "unavailable", migrationId: null };
   }
+  if (fresh) return freshRebuildProcessReport(state);
   const reported = await isolatedPrelaunchState(input.adapter, input.processGate, state);
   if (reported === "none") return null;
   return { state: reported, migrationId: state.migrationId ?? null };
@@ -2219,6 +2233,40 @@ function releasedIsolatedTargetMatches(
 function reservedIsolatedTargetMatches(state: SurgeOpenClawProcessGateState, request: IsolatedSurgeTargetRequest): boolean {
   return state.role === "target" && state.migrationId === request.migrationId &&
     state.slug === request.slug && state.targetPodUid === request.targetPodUid;
+}
+
+export async function permitFreshBuilderRestore({ gate, request, assertHeldConfig, waitForNative }: {
+  gate: Pick<SurgeOpenClawProcessSupervisorClient, "status" | "claimTargetCompletion" | "permit">;
+  request: IsolatedSurgeTargetRequest;
+  assertHeldConfig: () => Promise<void>;
+  waitForNative: () => Promise<void>;
+}): Promise<void> {
+  const state = await gate.status();
+  if (state.podUid === request.targetPodUid && state.role === "normal" &&
+      state.mode === "permitted" && releasedIsolatedTargetMatches(state, request)) {
+    await waitForNative();
+    return;
+  }
+  if (state.podUid !== request.targetPodUid || !reservedIsolatedTargetMatches(state, request)) {
+    throw new Error("Fresh Builder restore does not own the target reservation");
+  }
+  if (state.mode === "held") {
+    await assertHeldConfig();
+    await gate.claimTargetCompletion(request);
+    await gate.permit(request);
+  }
+  await waitForNative();
+}
+
+export function markRestoredBuilderProjection({ openclawDir, gatewayId, uid, slug, revision }: {
+  openclawDir: string; gatewayId: string; uid: string; slug: string; revision: string;
+}): void {
+  const claim = readUserClaim(openclawDir, gatewayId);
+  if (claim?.ownerUid !== uid || claim.builderSlug !== slug) {
+    throw new Error("Restored Builder claim is missing or no longer current");
+  }
+  readDurableConfigProjectionOmissions(openclawDir, slug, revision);
+  markUserClaimOverlayApplied(openclawDir, gatewayId, Date.now());
 }
 
 function settledUserCancellation(state: SurgeOpenClawProcessGateState): boolean {
@@ -2720,6 +2768,9 @@ export async function startFleetController(
   const userProcessGate = adapter.isIsolatedGateway?.() === true
     ? opts.surgeOpenClawProcessGate ?? createSurgeOpenClawProcessSupervisorClient(openclawDir)
     : null;
+  const freshRebuildBuilder = (slug: string): boolean =>
+    process.env.OCTOGEE_DURABLE_REBUILD_HELD === "true" && userProcessGate !== null &&
+    wrappedAdapter.isConfiguredUser?.(slug) === true && isSystemConfigRuntimeProjection(openclawDir, slug);
   await clearInheritedUserMountProof(wrappedAdapter, userProcessGate, opts.log);
   const configuredUserAssigned = createConfiguredUserAssignmentMatcher(opts);
   const canReconcile = createConfiguredUserReconcileAdmission({
@@ -2844,7 +2895,9 @@ export async function startFleetController(
         users: getMountObservedSlugs(adapter),
         migratingIn: adapter.listMigratingInSlugs?.() ?? [],
         configuredBuilder: (opts.configuredUserReport ?? configuredUserReport)(),
-        openclawProcess: await openclawProcessReport({ adapter: wrappedAdapter, processGate: userProcessGate, log: opts.log }),
+        openclawProcess: await openclawProcessReport({
+          adapter: wrappedAdapter, processGate: userProcessGate, freshRebuildBuilder, log: opts.log,
+        }),
       }),
       ...(isValidUsername(privateProjectCoachSlug) ? {
         privateProjectCoachWorkspace: fleetStatePrivateProjectAgentWorkspace(readOpenClawConfig(), openclawDir, privateProjectCoachSlug),
@@ -2918,32 +2971,40 @@ export async function startFleetController(
       }
       if (phase === "ensure-process") {
         if (!await configuredUserAssigned(slug)) throw new Error("Fresh Builder resume requires its serving assignment");
-        if (state.mode === "held" && state.phase === "held") await userProcessGate.permitNormal();
-        await waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
+        const request = { targetPodUid, migrationId, slug };
+        const waitForNative = () => waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
+        if (state.role === "target") {
+          await permitFreshBuilderRestore({
+            gate: userProcessGate, request, assertHeldConfig: () => assertHeldFreshConfig(slug), waitForNative,
+          });
+          await userProcessGate.releaseTarget(request);
+        } else {
+          if (state.mode === "held" && state.phase === "held") await userProcessGate.permitNormal();
+          await waitForNative();
+        }
         return;
       }
-      if (state.mode !== "permitted" || state.phase !== "running") throw new Error("Fresh Builder process is not ready");
+      if (state.role !== "normal" || state.mode !== "permitted" || state.phase !== "running") {
+        throw new Error("Fresh Builder process is not ready");
+      }
       await surgeReadiness.release({ targetPodUid });
     },
-    permitFreshRestoreTarget: async (request: { migrationId: string; slug: string; targetPodUid: string }) => {
-      if (!userProcessGate || configuredUserSlug(wrappedAdapter) !== request.slug ||
+    permitFreshRestoreTarget: async (request: IsolatedSurgeTargetRequest, restoredRevision?: string) => {
+      if (!userProcessGate || !freshRebuildBuilder(request.slug) ||
           requireOwnPodUid("permit a fresh restore") !== request.targetPodUid) {
         throw new Error("Fresh isolated restore has no matching process gate");
       }
-      const state = await userProcessGate.status();
-      const alreadyReleased = state.role === "normal" && state.mode === "permitted" &&
-        state.terminalTarget?.migrationId === request.migrationId && state.terminalTarget.slug === request.slug &&
-        state.terminalTarget.targetPodUid === request.targetPodUid;
-      if (alreadyReleased) {
-        await waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
-        return;
-      }
-      if (reservedTargetOpenClawHeld(state, request)) {
-        await assertHeldFreshConfig();
-        await userProcessGate.permit(request);
-      }
-      await waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS);
-      await userProcessGate.releaseTarget(request);
+      await permitFreshBuilderRestore({
+        gate: userProcessGate, request, assertHeldConfig: async () => {
+          if (restoredRevision) readDurableConfigProjectionOmissions(openclawDir, request.slug, restoredRevision);
+          await assertHeldFreshConfig(restoredRevision ? request.slug : undefined);
+        },
+        waitForNative: () => waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS),
+      });
+    },
+    completeFreshBuilderProjection: (uid: string, slug: string, revision: string) => {
+      if (!freshRebuildBuilder(slug)) throw new Error("Restored Builder claim is missing or no longer current");
+      markRestoredBuilderProjection({ openclawDir, gatewayId: opts.gatewayId, uid, slug, revision });
     },
     surgeSourceOpenClawHeld: (request: { migrationId: string; slug: string }) => userSourceOpenClawHeld(userProcessGate, request),
     surgeTargetLive: surgeGate.surgeTargetLive,
@@ -2963,6 +3024,7 @@ export async function startFleetController(
     publicKey: opts.publicKey,
     gatewayId: opts.gatewayId,
     configuredBuilder: (slug) => configuredUserSlug(wrappedAdapter) === slug,
+    freshRebuildBuilder,
     processGate: userProcessGate ?? undefined,
     unreserveConfiguredIsolatedTarget: surgeGate.unreserveSurgeTarget,
     waitForActiveProvisioningDrain: runtime.waitForProvisioningDrain,

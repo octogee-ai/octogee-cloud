@@ -56,6 +56,29 @@ beforeEach(() => { vi.stubEnv("POD_UID", "target-pod"); });
 afterEach(() => vi.unstubAllEnvs());
 
 describe("surge OpenClaw process control handlers", () => {
+  it("allows only a signed fresh candidate target reservation before the owner overlay exists", async () => {
+    const body = { migrationId: "fresh-rebuild", slug: "fixture-test", targetPodUid: "target-pod", receivingPodUid: "target-pod" };
+    const hydrate = vi.fn(async () => ({ ...GATE_STATE, ...gateRequest(body) }));
+    const hold = vi.fn();
+    const resume = vi.fn();
+    const deps = { publicKey: PUBLIC_KEY, gatewayId: GATEWAY_ID, configuredBuilder: () => false,
+      freshRebuildBuilder: (slug: string) => slug === body.slug,
+      processGate: { hold, resume, hydrate, unreserve: vi.fn(), finalizeTargetCancellation: vi.fn() } };
+    const reserved = { ...body, reserveTarget: true };
+    const res = response();
+    await createHoldSurgeOpenClawHandler(deps)(request(reserved, signForPod(body.migrationId, JSON.stringify(reserved))) as never, res as never, vi.fn());
+    expect(res.result().status).toBe(200);
+    expect(hydrate).toHaveBeenCalledWith(gateRequest(body));
+
+    for (const handler of [createHoldSurgeOpenClawHandler(deps), createResumeSurgeOpenClawHandler(deps)]) {
+      const denied = response();
+      await handler(request(body, signForPod(body.migrationId, JSON.stringify(body))) as never, denied as never, vi.fn());
+      expect(denied.result().status).toBe(409);
+    }
+    expect(hold).not.toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
+  });
+
   it.each(["foreign", "missing"] as const)("refuses a signed hold at the wrong or unbound receiving allocation before gate effects: %s", async scenario => {
     const hold = vi.fn(async () => ({ ...GATE_STATE, role: "source" as const }));
     const drain = vi.fn();
