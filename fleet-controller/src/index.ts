@@ -306,7 +306,7 @@ import {
   operatorKeyIdentityFromEnvironment,
   type IdentityProvider,
 } from "@octogee/core/identity-provider";
-import { assertSharedFreshRuntimeEligibility, createMigrationClient, requestDurableRebuildPreflight } from "@octogee/core/fleet-migration-client";
+import { assertSharedDurableSourceCapability, assertSharedFreshRuntimeEligibility, createMigrationClient, requestDurableRebuildPreflight } from "@octogee/core/fleet-migration-client";
 import { strandedSourceGatewayCalls } from "@octogee/core/stranded-source-restore";
 import {
   userMigrationV2GatewayRootFence,
@@ -3322,6 +3322,7 @@ async function buildHandlers(
   const migrateUser = createMigrateUserHandler({
     automaticSharedRuntime: {
       store, withRuntimeLock: runGatewayRuntimeExclusive,
+      assertSourceCapability: input => assertSharedDurableSourceCapability({ ...input, privateKey }),
       assertTargetEligibility: input => assertSharedFreshRuntimeEligibility({ ...input, privateKey }),
       podUrl: (gatewayId, pod) => automaticSharedPod(gatewayId, pod).then(current => fleetPodUrl(current.podIP)),
       sourceRecoveryUrl: async (gatewayId, pod, slug) => {

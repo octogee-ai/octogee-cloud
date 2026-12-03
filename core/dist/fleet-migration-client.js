@@ -133,6 +133,16 @@ async function postDurableRebuildPreflight(input, body) {
     }
     return readSignedJsonResponse(response, path);
 }
+export async function assertSharedDurableSourceCapability(input) {
+    const { migrationId, gatewayId, uid, slug, sourcePodUid, sourceOpenClawSourceSha } = input;
+    const error = "Shared source does not attest durable exclusion receipt support";
+    const reply = await postDurableRebuildPreflight(input, {
+        migrationId, uid, slug, gatewayId, sharedSource: { sourcePodUid, sourceOpenClawSourceSha },
+    }).catch((cause) => { throw new Error(error, { cause }); });
+    if (reply?.durableExclusionReceipts !== true || reply.sourcePodUid !== sourcePodUid || reply.sourceOpenClawSourceSha !== sourceOpenClawSourceSha) {
+        throw new Error(error);
+    }
+}
 export async function assertSharedFreshRuntimeEligibility(input) {
     const { migrationId, gatewayId, uid, slug, targetPodUid, targetOpenClawSourceSha } = input;
     const reply = await postDurableRebuildPreflight(input, {

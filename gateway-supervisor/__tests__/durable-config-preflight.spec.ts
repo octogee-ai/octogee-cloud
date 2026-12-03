@@ -6,21 +6,30 @@ import { createDurableConfigPreflightHandler } from "../lib/fleet-http-migration
 import type { MigrationHandlerDeps } from "../lib/fleet-http-migration/shared.js";
 import { gatewayScopedJobId, signFleetRequest } from "../lib/fleet-signature.js";
 
+vi.mock("../lib/openclaw-installed-build.js", () => ({
+  readInstalledOpenClawBuild: async () => "b".repeat(40),
+  PLATFORM_OPENCLAW_BINARY: "/usr/local/bin/openclaw",
+}));
+
 const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
   publicKeyEncoding: { type: "spki", format: "pem" },
   privateKeyEncoding: { type: "pkcs8", format: "pem" },
 });
 
-function invoke(target: "builder-b" | "builder-c", scoped: boolean, options?: {
+function invoke(target: "builder-b" | "builder-c" | "shared-a", scoped: boolean, options?: {
   candidate?: { targetInstanceId: string; targetRelease: { openclawSourceSha: string } };
   targetHeld?: boolean;
+  sharedSource?: { sourcePodUid: string; sourceOpenClawSourceSha: string; mounted: boolean };
 }) {
   const readHeldSourceSnapshot = vi.fn();
-  const gatewayId = "builder-b";
+  const gatewayId = options?.sharedSource ? "shared-a" : "builder-b";
+  const removeImportedUserBySlug = vi.fn();
   const migrationId = "mig-preview-1";
   const rawBody = JSON.stringify({
     migrationId, gatewayId, uid: "uid-alice", slug: "alice",
-    expectedSystemConfigCommit: "a".repeat(40), targetOpenClawSourceSha: "b".repeat(40),
+    ...(options?.sharedSource
+      ? { sharedSource: { sourcePodUid: options.sharedSource.sourcePodUid, sourceOpenClawSourceSha: options.sharedSource.sourceOpenClawSourceSha } }
+      : { expectedSystemConfigCommit: "a".repeat(40), targetOpenClawSourceSha: "b".repeat(40) }),
     ...(options?.candidate ? { isolatedCandidate: options.candidate } : {}),
   });
   const signature = signFleetRequest(privateKey,
@@ -36,12 +45,13 @@ function invoke(target: "builder-b" | "builder-c", scoped: boolean, options?: {
   } as Response;
   const handler = createDurableConfigPreflightHandler({
     publicKey, gatewayId, readHeldSourceSnapshot, log: () => {},
-    adapter: { isIsolatedGateway: () => true, isConfiguredUser: () => true },
+    getMountedUsers: () => options?.sharedSource?.mounted ? ["alice"] : [],
+    adapter: { isIsolatedGateway: () => !options?.sharedSource, isConfiguredUser: () => true, removeImportedUserBySlug },
   } as unknown as MigrationHandlerDeps,
   options?.targetHeld ? {
     status: async () => ({ role: "normal", phase: "held", mode: "held", podUid: process.env.POD_UID } as never),
   } : undefined);
-  return { result, readHeldSourceSnapshot, done: handler(req, res) };
+  return { result, readHeldSourceSnapshot, removeImportedUserBySlug, done: handler(req, res) };
 }
 
 describe("durable config native preflight", () => {
@@ -58,6 +68,21 @@ describe("durable config native preflight", () => {
     await done;
     expect(result).toEqual({ status: 409, body: { error: "durable_config_preflight_unavailable" } });
     expect(readHeldSourceSnapshot).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["source-pod", "b", true, 200],
+    ["replacement-pod", "b", true, 409],
+    ["source-pod", "c", true, 409],
+    ["source-pod", "b", false, 409],
+  ] as const)("attests source receipt support only for the exact mounted pod: %s %s %s", async (sourcePodUid, sha, mounted, status) => {
+    vi.stubEnv("POD_UID", "source-pod");
+    const sourceOpenClawSourceSha = sha.repeat(40);
+    const { result, done, removeImportedUserBySlug } = invoke("shared-a", true, { sharedSource: { sourcePodUid, sourceOpenClawSourceSha, mounted } });
+    await done;
+    expect(result.status).toBe(status);
+    if (status === 200) expect(result.body).toEqual({ sourcePodUid, sourceOpenClawSourceSha, durableExclusionReceipts: true });
+    expect(removeImportedUserBySlug).not.toHaveBeenCalled();
   });
 
   it("rejects a held candidate request addressed to a different VM instance", async () => {

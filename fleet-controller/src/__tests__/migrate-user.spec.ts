@@ -4909,7 +4909,7 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     await store.users.records.setFence(uid, "migration", { state: "moving", operationId, startedAt: 4_200 }, "absent");
     const order: string[] = [];
     const owner: NonNullable<MigrateUserDeps["automaticSharedRuntime"]> = {
-      store, withRuntimeLock: work => work(), assertTargetEligibility: vi.fn(async () => undefined), podUrl: vi.fn(async gatewayId => gatewayId), sourceRecoveryUrl: vi.fn(async gatewayId => gatewayId),
+      store, withRuntimeLock: work => work(), assertSourceCapability: vi.fn(async () => undefined), assertTargetEligibility: vi.fn(async () => undefined), podUrl: vi.fn(async gatewayId => gatewayId), sourceRecoveryUrl: vi.fn(async gatewayId => gatewayId),
       preflight: vi.fn(async () => { order.push("preflight"); return { configRevision: SOURCE_SYSTEM_CONFIG_COMMIT, skippedSettings: [] }; }),
       exclude: vi.fn(async () => {
         const journal = await store.journal.operations.get(operationId);
@@ -4950,7 +4950,7 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     return { h, owner, operation, store, uid, fromGatewayId, toGatewayId, order };
   }
 
-  it("refuses an ineligible target before writing or quiescing the source", async () => {
+  it.each(["old source", "ineligible target"] as const)("refuses an %s before writing or quiescing the source", async (refusal) => {
     const { h, owner, operation, store, uid, fromGatewayId, toGatewayId } = await fixture();
     await store.gateways.assignments.patch(fromGatewayId, uid, { state: "serving", updatedByOperationId: null });
     await store.users.records.setFence(uid, "migration", { clear: true });
@@ -4959,11 +4959,16 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     vi.mocked(h.deps.readUser).mockResolvedValue({ slug: "alice", currentGatewayId: fromGatewayId });
     vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ epoch: 4, release: 1, assignmentMode: "assigned", gatewayClass: "shared" });
     vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
-    vi.mocked(owner.assertTargetEligibility).mockRejectedValueOnce(new SharedRuntimeReentryUnavailableError("Shared destination already released this tenant's local runtime"));
+    if (refusal === "old source") {
+      vi.mocked(owner.assertSourceCapability).mockRejectedValueOnce(new Error("source lacks durable exclusion receipt support"));
+    } else {
+      vi.mocked(owner.assertTargetEligibility).mockRejectedValueOnce(new SharedRuntimeReentryUnavailableError("Shared destination already released this tenant's local runtime"));
+    }
     await expect(createMigrateUserHandler(h.deps)(unarmed, h.ctx)).resolves.toMatchObject({
-      success: false, error: expect.stringContaining("already released"),
+      success: false, error: expect.stringContaining(refusal === "old source" ? "durable exclusion receipt support" : "already released"),
     });
-    expect(owner.assertTargetEligibility).toHaveBeenCalledTimes(1);
+    expect(owner.assertSourceCapability).toHaveBeenCalledTimes(1);
+    expect(owner.assertTargetEligibility).toHaveBeenCalledTimes(refusal === "old source" ? 0 : 1);
     expect(h.client.quiesce).not.toHaveBeenCalled();
     expect(owner.exclude).not.toHaveBeenCalled();
     expect((await store.journal.operations.get(operation.id))?.input.durableRebuild).toBeUndefined();

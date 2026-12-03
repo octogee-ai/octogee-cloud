@@ -134,6 +134,8 @@ type AutomaticSharedSelection = {
 type AutomaticSharedRuntime = {
   store: PlatformStateStore;
   withRuntimeLock<T>(work: () => Promise<T>): Promise<T>;
+  assertSourceCapability(input: { gatewayUrl: string; gatewayId: string; migrationId: string; uid: string; slug: string;
+    sourcePodUid: string; sourceOpenClawSourceSha: string }): Promise<void>;
   assertTargetEligibility(input: { gatewayUrl: string; gatewayId: string; migrationId: string; uid: string; slug: string;
     targetPodUid: string; targetOpenClawSourceSha: string }): Promise<void>;
   podUrl(gatewayId: string, pod: { uid: string; name: string }): Promise<string>;
@@ -3236,13 +3238,17 @@ function automaticSharedOwners(deps: MigrateUserDeps, owner: AutomaticSharedRunt
         ({ podName: pod.name, podUid: pod.uid, release: { release: build.release, payloadHash: build.payloadHash, openclawSourceSha: build.openclawSourceSha } });
       const claim = { operationId: operation.id, claimStartedAt: operation.startedAt };
       const selection = { sourceAssignmentEpoch, source: bind(sourceBuild, sourceBuild.observedSharedPod), target: bind(targetBuild, targetBuild.observedSharedPod) };
-      const { uid, userSlug: slug, toGatewayId: gatewayId } = operation.input;
-      if (typeof uid !== "string" || typeof slug !== "string" || typeof gatewayId !== "string") {
+      const { uid, userSlug: slug, fromGatewayId, toGatewayId: gatewayId } = operation.input;
+      if (typeof uid !== "string" || typeof slug !== "string" || typeof fromGatewayId !== "string" || typeof gatewayId !== "string") {
         return failure("automatic Shared rebuild requires the exact policy-selected tenant and destination", false);
       }
       try {
+        const migrationId = deps.genMigrationId(operation.id);
+        const sourceUrl = await owner.podUrl(fromGatewayId, sourceBuild.observedSharedPod);
+        await owner.assertSourceCapability({ gatewayUrl: sourceUrl, gatewayId: fromGatewayId, uid, slug, migrationId,
+          sourcePodUid: selection.source.podUid, sourceOpenClawSourceSha: sourceBuild.openclawSourceSha });
         const gatewayUrl = await owner.podUrl(gatewayId, targetBuild.observedSharedPod);
-        await owner.assertTargetEligibility({ gatewayUrl, gatewayId, uid, slug, migrationId: deps.genMigrationId(operation.id),
+        await owner.assertTargetEligibility({ gatewayUrl, gatewayId, uid, slug, migrationId,
           targetPodUid: selection.target.podUid, targetOpenClawSourceSha: targetBuild.openclawSourceSha });
         await owner.withRuntimeLock(() => armAutomaticSharedRebuild(owner.store, claim, selection, deps.now()));
       } catch (error) {
