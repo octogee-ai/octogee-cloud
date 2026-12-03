@@ -351,8 +351,20 @@ const builderCheckpointDefaults: BuilderWorkspaceCheckpointDeps = {
   recordCheckpoint: recordWorkspaceCheckpoint,
 };
 
+export async function observeBuilderWorkspaceCheckpoint(
+  input: { root: string; slug: string }, deps: BuilderWorkspaceCheckpointDeps = builderCheckpointDefaults,
+): Promise<{ projects: number }> {
+  return saveBuilderProjectsWithCheckpoint(input, deps, false);
+}
+
 export async function persistBuilderWorkspaceCheckpoint(
-  input: { root: string; slug: string; requireWorkspaceCheckpoint?: boolean }, deps: BuilderWorkspaceCheckpointDeps = builderCheckpointDefaults,
+  input: { root: string; slug: string }, deps: BuilderWorkspaceCheckpointDeps = builderCheckpointDefaults,
+): Promise<{ projects: number }> {
+  return saveBuilderProjectsWithCheckpoint(input, deps, true);
+}
+
+async function saveBuilderProjectsWithCheckpoint(
+  input: { root: string; slug: string }, deps: BuilderWorkspaceCheckpointDeps, requireWorkspaceCheckpoint: boolean,
 ): Promise<{ projects: number }> {
   return serializePersistence(input, async () => {
     const commits: Record<string, string> = Object.create(null);
@@ -371,7 +383,7 @@ export async function persistBuilderWorkspaceCheckpoint(
         try {
           await publish(user, projects);
         } catch (error) {
-          if (input.requireWorkspaceCheckpoint) throw error;
+          if (requireWorkspaceCheckpoint) throw error;
           logger.warn("Builder workspace checkpoint unavailable after project save", { error: String(error) });
         }
       },
@@ -383,7 +395,7 @@ export async function persistBuilderWorkspaceCheckpoint(
       const directory = await deps.resolveUser(input.root, input.slug);
       const workspace = directory && await deps.readWorkspaceCommit(directory);
       if (!directory || !workspace) throw new Error("Workspace has pending changes or its canonical remote revision could not be confirmed");
-      if (input.requireWorkspaceCheckpoint) {
+      if (requireWorkspaceCheckpoint) {
         await deps.verifyPinnedBlobs({ directory, commit: workspace, slug: input.slug });
         for (const { directory: projectDirectory, commit, project } of projectCheckouts) {
           await deps.verifyPinnedBlobs({ directory: projectDirectory, commit, project, slug: input.slug });
@@ -394,7 +406,7 @@ export async function persistBuilderWorkspaceCheckpoint(
           current.checkpointEpoch !== user.checkpointEpoch || !isDeepStrictEqual(userProjectCheckouts(current), projects)) {
         throw new Error("Workspace checkpoint authority changed");
       }
-      if (input.requireWorkspaceCheckpoint) {
+      if (requireWorkspaceCheckpoint) {
         if (await deps.readWorkspaceCommit(directory) !== workspace) throw new Error("Workspace changed during checkpoint verification");
         await mapWithConcurrency(projectCheckouts, SHARED_PERSISTENCE_CONCURRENCY, async ({ repository, directory: projectDirectory, commit }) => {
           if (!await deps.verifyProjectHead(projectDirectory, repository, commit)) {

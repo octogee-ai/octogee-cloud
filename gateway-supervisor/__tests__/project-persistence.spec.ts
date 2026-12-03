@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { persistUserProjects, persistSharedUserFiles, persistAssignedSharedUsers, startProjectAutosave } from "../lib/project-persistence.js";
+import { checkpointBuilderWorkspace, persistUserProjects, persistSharedUserFiles, persistAssignedSharedUsers, startProjectAutosave } from "../lib/project-persistence.js";
 import { withUserClaim } from "./helpers/user-claim.js";
 
 afterEach(() => vi.useRealTimers());
@@ -36,6 +36,21 @@ describe("project remote save client", () => {
     deps.readToken.mockResolvedValue("");
     await expect(persistUserProjects("alice", deps)).rejects.toThrow(/credential/);
   });
+  it("requires the dedicated checkpoint route and its explicit persistence receipt", async () => {
+    const deps = {
+      env: withUserClaim({}, "alice"),
+      readToken: vi.fn(async () => "jwt"),
+      fetch: vi.fn(async () => Response.json({ projects: 0 })).mockResolvedValueOnce(Response.json({ projects: 0, workspaceCheckpoint: true })),
+    };
+    await expect(checkpointBuilderWorkspace("bob", deps)).rejects.toThrow(/slug/);
+    await checkpointBuilderWorkspace("alice", deps);
+    expect(deps.fetch).toHaveBeenCalledExactlyOnceWith("http://127.0.0.1:3001/internal/projects/checkpoint", expect.objectContaining({
+      headers: expect.objectContaining({ "x-k8s-sa-token": "jwt" }),
+      body: '{"slug":"alice"}',
+    }));
+    await expect(checkpointBuilderWorkspace("alice", deps)).rejects.toThrow(/acknowledgement/);
+  });
+
   it.each([new Response("", { status: 503 }), Response.json({ projects: "1" }), Response.json({})])("refuses an unsuccessful or malformed acknowledgement", async response => {
     await expect(persistUserProjects("alice", { env: withUserClaim({}, "alice"), readToken: async () => "jwt", fetch: vi.fn(async () => response) })).rejects.toThrow();
   });

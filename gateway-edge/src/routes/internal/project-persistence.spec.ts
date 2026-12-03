@@ -75,13 +75,13 @@ it("publishes a current workspace checkpoint for the authenticated persistent Bu
 it("returns an explicit checkpoint receipt only for a successful strict Builder save", async () => {
   vi.stubEnv("GATEWAY_RUNTIME_KIND", "gce-vm");
   const checkpoint = vi.fn(async () => ({ projects: 1 }));
-  const a = app(undefined, undefined, checkpoint);
-  const perform = () => request(a).post("/internal/projects/flush").set("x-k8s-sa-token", "own-token")
-    .send({ slug: "alice", requireWorkspaceCheckpoint: true });
+  const a = app(undefined, undefined, undefined, checkpoint);
+  const perform = () => request(a).post("/internal/projects/checkpoint").set("x-k8s-sa-token", "own-token")
+    .send({ slug: "alice" });
   const confirmed = await perform();
   expect(confirmed.status).toBe(200);
   expect(confirmed.body).toEqual({ projects: 1, workspaceCheckpoint: true });
-  expect(checkpoint).toHaveBeenCalledWith(expect.objectContaining({ requireWorkspaceCheckpoint: true }));
+  expect(checkpoint).toHaveBeenCalledWith(expect.objectContaining({ slug: "alice" }));
   checkpoint.mockRejectedValueOnce(new Error("dirty after a prior clean checkpoint"));
   expect((await perform()).status).toBe(503);
 });
@@ -93,10 +93,23 @@ it.each([
   vi.stubEnv("GATEWAY_RUNTIME_KIND", runtime);
   vi.stubEnv("GATEWAY_EPHEMERAL_HOME", ephemeral);
   const persist = vi.fn(async () => ({ projects: 1 }));
-  const a = app(persist, persist, persist);
-  const result = await request(a).post("/internal/projects/flush").set("x-k8s-sa-token", "own-token")
-    .send({ slug: "alice", requireWorkspaceCheckpoint: true });
+  const a = app(persist, persist, persist, persist);
+  const result = await request(a).post("/internal/projects/checkpoint").set("x-k8s-sa-token", "own-token")
+    .send({ slug: "alice" });
   expect(result.status).toBe(409);
   expect(result.body.workspaceCheckpoint).toBeUndefined();
   expect(persist).not.toHaveBeenCalled();
+});
+
+it("does not accept a request-controlled checkpoint mode on the ordinary flush route", async () => {
+  vi.stubEnv("GATEWAY_RUNTIME_KIND", "gce-vm");
+  const observe = vi.fn(async () => ({ projects: 1 }));
+  const strictlyVerify = vi.fn(async () => ({ projects: 2 }));
+  const a = app(undefined, undefined, observe, strictlyVerify);
+  const response = await request(a).post("/internal/projects/flush").set("x-k8s-sa-token", "own-token")
+    .send({ slug: "alice", requireWorkspaceCheckpoint: true });
+  expect(response.status).toBe(200);
+  expect(response.body).toEqual({ projects: 1 });
+  expect(observe).toHaveBeenCalledOnce();
+  expect(strictlyVerify).not.toHaveBeenCalled();
 });
