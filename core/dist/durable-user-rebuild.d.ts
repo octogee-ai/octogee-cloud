@@ -46,6 +46,7 @@ export type DurableRebuildExcludedSource = DurableRebuildVm | {
     podUid: string;
     excludedAgentIds: string[];
 };
+export declare const SHARED_REBUILD_ROUTING_FALLBACK_AGENT_ID = "octogee-unmatched-route";
 export declare function readSharedRebuildAgentIds(state: Pick<PlatformStateStore, "users">, uid: string, slug: string): Promise<string[]>;
 export interface DurableRebuildWriters {
     source: DurableRebuildWriter;

@@ -327,7 +327,7 @@ describe("fresh runtime store restore", () => {
     });
     const call = async (body: Record<string, unknown>, anchors?: typeof ANCHOR[]) => {
       const req = {
-        body: { ...body, ...SCOPE }, boundTenant: { kind: "gateway", gatewayId: GATEWAY, podName, podUid: options.boundUid ?? podUid },
+        originalUrl: "/internal/fleet/agent-anchors", body: { ...body, ...SCOPE }, boundTenant: { kind: "gateway", gatewayId: GATEWAY, podName, podUid: options.boundUid ?? podUid },
       } as Request;
       const result = { status: 200, body: undefined as unknown };
       const res = {
@@ -377,12 +377,16 @@ describe("fresh runtime store restore", () => {
 
   it("gives only the reserved Shared writer fresh anchors while the excluded source retains the mirror", async () => {
     const f = await freshFixture({}, "shared");
+    const fallback = { agentId: "octogee-unmatched-route", storeId: "4b7e0f4c-5c0d-4f43-9a55-0b8f1f6f2a10", schema: "octogee_agent_4b7e0f4c5c0d4f43" };
+    await f.store.users.agentStores.put(UID, { kind: "agent", ...fallback, gatewayId: TARGET,
+      generation: null, assignmentEpoch: 0, recordedAt: NOW - 100 });
     expect((await f.call(restore)).body).toMatchObject({ anchors: [], freshRuntimeStoreState: "new" });
     expect((await f.call(restore, [ANCHOR])).status).toBe(409);
     expect((await f.call(restore, [next])).status).toBe(204);
     expect((await f.call(restore)).body).toMatchObject({ anchors: [next], freshRuntimeStoreState: "bound" });
     expect((await f.store.journal.operations.get(OPERATION))?.restoreAttempt).toMatchObject({
-      freshRuntimeStoreReceipt: { sourceAnchors: expect.arrayContaining([expect.objectContaining({ ...ARCHIVED, gatewayId: TARGET })]) },
+      freshRuntimeStoreReceipt: { sourceAnchors: expect.arrayContaining([expect.objectContaining({ ...ARCHIVED, gatewayId: TARGET }),
+        expect.objectContaining({ ...fallback, gatewayId: TARGET })]) },
     });
     await f.store.gateways.assignments.patch(TARGET, UID, { state: "serving" });
     expect((await f.call(restore)).status).toBe(403);
