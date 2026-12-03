@@ -378,6 +378,112 @@ Record what the path held, then replace the pod. Remove each diagnostic once
 the selected base names the path, or logs the stack and cause of a reload
 failure, natively.
 
+### December 3 main refresh
+
+OpenClaw main was frozen at `fdf666d03d196f843f0d559a20bf560badf8882b`
+(package version `2026.12.1`), 269 commits past the December 2 evening
+base. The [exact-tip push CI](https://github.com/openclaw/openclaw/actions/runs/47103978252)
+passed `security-fast` and skipped 41 jobs. The
+[December 3 scheduled full run](https://github.com/openclaw/openclaw/actions/runs/47087179039)
+on `93f0d7106d12fe2ebad22d4a9f8a32c3c2eb0f3f` passed 145 jobs,
+skipped 11 and failed seven. The
+[latest successful scheduled full run](https://github.com/openclaw/openclaw/actions/runs/43129347832)
+was November 12 UTC at `cda0b61ac4d23fb0a5fa5530e37f9e74ce3face5`.
+
+The overlay is `95d25f69d9dedfc2c5b7a1189486e5bdf6a0dd08` on
+`ceckert/openclaw:gateway-refresh-20261203`. The range-diff maps all 20
+commits from the December 2 evening overlay. Eighteen carry identical diffs.
+The squashed patch preserves upstream's Doctor recovery reporting, empty
+approvals reload test and Talk capability declarations alongside the retained
+Doctor backup control and source-equivalent reload tests. The generation
+commit refreshes the Gateway validators, config baselines and worker access
+inventory. [OpenClaw #210294](https://github.com/openclaw/openclaw/pull/210294)
+removed the upstream file-length policy, so the overlay's old ratchet entries
+and allocations were retired with it.
+
+Native queued-work recovery, revocation across paired workers and Codex
+approval consumption now cover more of the upstream paths. The overlay
+continues to supply hosted channel membership sync, requester facts and
+reviewer selection, with the same detach, restore, scoped reload and
+Mattermost contracts. All seven tracked upstream contributions remain open.
+
+`pnpm build package` passed on Node 24.22.2 with pinned pnpm 12.15.0 and a
+frozen lockfile. The clean build and both sequentially packed archives report
+the overlay's exact commit and package version. The root tarball integrity
+check, Activity, Broker and Voice SDK contracts, broker runtime check and all
+25 staged npm distribution checks passed. The Gateway edge Browser projection
+was regenerated from the same source.
+
+Focused OpenClaw checks passed 529 tests across 25 files, covering the
+SQLite diagnostics and worker owners, managed config reload and retirement,
+hosted requester and reviewer authority, channel membership, detach and restore
+custody, cron migration, Doctor policy, Mattermost and Dashboard participant
+labels. Production and script typechecks and the native channel metadata,
+Gateway validators and config baseline checks passed. The Cloud release,
+qualification harness, base image and Browser provenance suites passed 45 tests.
+
+The native aggregate check passed preflight, typechecking and lint. Its
+format check flagged `src/gateway/server-methods/gateway-client-identity.ts`,
+so the final policy stage was skipped.
+
+Publication created both objects with generation-zero writes and checked the
+full hashes at the returned generations. The
+[prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-95d25f69d9de-20261203)
+targets the overlay commit and serves the same verified archives.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-730f3fdb.tgz` | `1796302433277350` | `730f3fdbf640460aa92a9a2b4305ca74c8175d198bd007eaaddfdca517dacaa8` |
+| `openclaw-mattermost-65de1365.tgz` | `1796302444057649` | `65de1365169caf2bf54963f711c529b6dbba108f368806b5651e7cee766d9a2a` |
+
+The workspace UI snapshot changes mobile Browser dropdown behavior and was
+qualified independently in [octogee #6134](https://github.com/octogee-ai/octogee/pull/6134).
+
+The [PostgreSQL qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/cd52dd0a-88a7-49db-aa97-268297ba401a)
+passed the installed retained-state upgrade from `e9c9cd30` using the
+restricted Gateway role. It qualified 11 routines, 15 triggers and 321
+expressions with `definitionsUnchanged=true`. The catalog changes only
+`sourceSha`.
+
+The [installer qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/8dd0f55c-8e98-4518-a07d-37ca33828b54)
+passed installed-pair verification. The actual Linux AMD64
+`openclaw-full-plugin-installer` image passed Codex source matching and then
+failed the native-hook import gate. The installed `ajv` dependency could not
+resolve `fast-deep-equal` (`MODULE_NOT_FOUND`). The refresh stopped at this
+build failure before image qualification and the Cloud PR.
+
+#### Installer packaging repair
+
+The original root archive included patched Ciao but omitted its dependency
+closure. npm installed Ajv without `fast-deep-equal`, which both Ciao and Ajv
+declare. The failure reproduced on Linux AMD64 immediately after installing
+the root archive with npm 12.2.1.
+
+The repaired root packer materializes source-owned bundles from the frozen
+pnpm installation, then stages the patched npm distribution separately. It
+keeps the exact overlay commit and reuses the verified Mattermost archive.
+The original install failed to compile an Ajv schema. The replacement passed
+tarball integrity, Ajv schema compilation and all three Codex native-hook
+imports on the same Linux AMD64 image.
+
+The [repaired installer build](https://console.cloud.google.com/cloud-build/builds;region=us-central1/e2e04064-6a60-4bc1-889b-bf7a0477ccf5)
+passed the installed-pair checks and built the Linux AMD64
+`openclaw-full-plugin-installer`, including native registry refresh, Codex and
+Parallel source matching, and all three Codex native-hook imports.
+
+The [replacement prerelease](https://github.com/ceckert/openclaw/releases/tag/gateway-95d25f69d9de-20261203-pm)
+mirrors the corrected root object and the verified Mattermost object. Both
+objects were read back and verified at these exact generations.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-d3041948.tgz` | `1796310773653315` | `d3041948e6399e5f13f12423d7a9f70a9aab5a1bb2e875ac0cce474d57cbb0aa` |
+| `openclaw-mattermost-65de1365.tgz` | `1796302444057649` | `65de1365169caf2bf54963f711c529b6dbba108f368806b5651e7cee766d9a2a` |
+
+The [corrected-package PostgreSQL build](https://console.cloud.google.com/cloud-build/builds;region=us-central1/8ed1663c-7276-4f6b-8f64-d20b7dc75c9b)
+passed the retained-state upgrade. Its catalog matched the earlier qualified
+catalog byte for byte, with the same 11 routines, 15 triggers and 321 expressions.
+
 ### December 2 evening main refresh
 
 The frozen OpenClaw main commit is
@@ -2086,6 +2192,11 @@ manifest, changelog, and docs-map changes after packing, including pack failures
 It vendors root
 `workspace:*` dependencies and always compiles Codex/Parallel companions from
 the same checkout, independently of npm publication status.
+OpenClaw's bundle materializer stages the runtime dependencies of each
+source-owned bundle from the frozen pnpm installation. This includes the
+patched Ciao package and its dependencies. The packer then stages the separately
+patched npm distribution. Installer qualification loads Ciao and compiles an
+MCP schema from the installed package to check dependency resolution.
 
 Image assembly installs Parallel into the host's bundled plugin tree and sets
 its native `openclaw.build.bundledDist` declaration to `true`. Source-match
