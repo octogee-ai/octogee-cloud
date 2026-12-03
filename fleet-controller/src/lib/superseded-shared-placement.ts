@@ -16,24 +16,39 @@ function findSupersedingPair(replacements: readonly SharedPoolReplacement[] | un
   return pair;
 }
 
+async function verifySupersedableSharedDrainAuthority(tx: PlatformStateTransaction, move: Stored<OperationRecord>,
+  scope: NonNullable<ReturnType<typeof untouchedSharedPlacementScope>>) {
+  const { uid, userSlug: builderSlug, fromGatewayId, toGatewayId } = scope;
+  const [serving, otherMigrations] = await Promise.all([
+    verifiedSharedPlacementSource(tx, move, scope),
+    tx.journal.operations.listForUid(uid, { kind: "migrate-user", statuses: ["running"] }),
+  ]);
+  if (otherMigrations.length || !serving || !accountAllowsInteractiveAccess({ accountLifecycle: serving.user.accountLifecycle })) return null;
+  const { assignment } = serving;
+  if (!Number.isSafeInteger(assignment.epoch) || assignment.epoch < 0) return null;
+  const priorId = continuousPlacementMigrationOperationId({ uid, builderSlug, fromGatewayId, toGatewayId, sourceAssignmentEpoch: assignment.epoch });
+  return priorId === move.id ? serving : null;
+}
+
+export async function proveSupersedableSharedDrainMove(tx: PlatformStateTransaction, move: Stored<OperationRecord>): Promise<boolean> {
+  const scope = untouchedSharedPlacementScope(move);
+  return scope !== null && (await verifySupersedableSharedDrainAuthority(tx, move, scope)) !== null;
+}
+
 export async function reconcileSupersededSharedPlacement(tx: PlatformStateTransaction, move: Stored<OperationRecord>,
   now: number): Promise<"unaffected" | "waiting" | "closed"> {
   const scope = untouchedSharedPlacementScope(move);
   if (!scope) return "unaffected";
-  const { uid, userSlug: builderSlug, fromGatewayId, toGatewayId } = scope;
+  const { uid, fromGatewayId, toGatewayId } = scope;
   const state = await tx.controllerState.sharedPoolScaler.get();
   const pair = findSupersedingPair(state?.replacements, fromGatewayId, toGatewayId, move.createdAt, now);
   if (!pair) return "unaffected";
-  const [serving, replacement, otherMigrations, runtime] = await Promise.all([
-    verifiedSharedPlacementSource(tx, move, scope), tx.gateways.roots.get(pair.targetGatewayId),
-    tx.journal.operations.listForUid(uid, { kind: "migrate-user", statuses: ["running"] }),
+  const [serving, replacement, runtime] = await Promise.all([
+    verifySupersedableSharedDrainAuthority(tx, move, scope), tx.gateways.roots.get(pair.targetGatewayId),
     tx.fleetRegistry.get(pair.targetGatewayId),
   ]);
-  if (otherMigrations.length || !serving || !accountAllowsInteractiveAccess({ accountLifecycle: serving.user.accountLifecycle })) return "unaffected";
+  if (!serving) return "unaffected";
   const { assignment } = serving;
-  if (!Number.isSafeInteger(assignment.epoch) || assignment.epoch < 0) return "unaffected";
-  const priorId = continuousPlacementMigrationOperationId({ uid, builderSlug, fromGatewayId, toGatewayId, sourceAssignmentEpoch: assignment.epoch });
-  if (priorId !== move.id) return "unaffected";
   if (serving.source.desiredStatus !== "draining" || !sharedPlacementReplacementReady(replacement, runtime, now)) return "waiting";
   const audit = buildOperationAuditIntent({
     actor: PLACEMENT_MIGRATION_ACTOR, forced: false, what: "Close superseded Shared placement",
