@@ -310,6 +310,7 @@ export async function requestDurableRebuildPreflight(input: {
   targetOpenClawSourceSha: string;
   isolatedCandidate?: IsolatedConfigPreflightScope;
   disklessShared?: { fromGatewayId: string; claimStartedAt: number; targetRelease: { release: number; openclawSourceSha: string; payloadHash: string } };
+  plannedShared?: { fromGatewayId: string; claimStartedAt: number; targetRelease: { release: number; openclawSourceSha: string; payloadHash: string } };
   fetch?: typeof globalThis.fetch;
 }): Promise<DurableRebuildPreflightReply> {
   const { migrationId, gatewayId, uid, slug, expectedSystemConfigCommit, targetOpenClawSourceSha } = input;
@@ -325,6 +326,7 @@ export async function requestDurableRebuildPreflight(input: {
     timeoutMs: MIGRATION_VERIFY_TIMEOUT_MS, signal: AbortSignal.timeout(MIGRATION_VERIFY_TIMEOUT_MS),
     body: { migrationId, uid, slug, gatewayId, expectedSystemConfigCommit, targetOpenClawSourceSha,
       ...(input.disklessShared ? { disklessShared: input.disklessShared } : {}),
+      ...(input.plannedShared ? { plannedShared: input.plannedShared } : {}),
       ...(input.isolatedCandidate ? { isolatedCandidate: input.isolatedCandidate } : {}) },
   });
   if (!response.ok) {

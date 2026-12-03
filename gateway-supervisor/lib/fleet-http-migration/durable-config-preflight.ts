@@ -24,6 +24,7 @@ interface DurableConfigPreflightRequest extends MigrationRequestBody {
   expectedSystemConfigCommit: string;
   targetOpenClawSourceSha: string;
   isolatedCandidate?: IsolatedConfigPreflightScope;
+  plannedShared?: DurableConfigPreflightRequest["disklessShared"];
   disklessShared?: { fromGatewayId: string; claimStartedAt: number; targetRelease: {
     release: number; openclawSourceSha: string; payloadHash: string;
   } };
@@ -62,22 +63,23 @@ function addHeldMattermostBaseline(baseline: Record<string, unknown>, slug: stri
   baseline.channels = { ...channels, mattermost: { ...mattermost, enabled: false, accounts } };
 }
 
-async function preflightDisklessShared(deps: MigrationHandlerDeps, body: DurableConfigPreflightRequest) {
-  const { migrationId, uid, slug, expectedSystemConfigCommit, targetOpenClawSourceSha, disklessShared } = body;
-  if (!disklessShared || deps.adapter.isIsolatedGateway?.() !== false || disklessShared.targetRelease?.openclawSourceSha !== targetOpenClawSourceSha ||
+async function preflightShared(deps: MigrationHandlerDeps, body: DurableConfigPreflightRequest) {
+  const { migrationId, uid, slug, expectedSystemConfigCommit, targetOpenClawSourceSha, disklessShared, plannedShared } = body;
+  const scope = plannedShared ?? disklessShared;
+  if (!scope || deps.adapter.isIsolatedGateway?.() !== false || scope.targetRelease?.openclawSourceSha !== targetOpenClawSourceSha ||
       deps.getMountedUsers?.().includes(slug) !== false) {
-    throw new Error("Diskless Shared preflight has no unmounted target");
+    throw new Error("Shared preflight has no unmounted target");
   }
   const broker = createFleetBrokerClient(deps.gatewayId);
-  const input = { ...disklessShared, migrationId, uid, slug, expectedSystemConfigCommit };
+  const input = { ...scope, migrationId, uid, slug, expectedSystemConfigCommit };
   const prepare = async () => {
     if (await readInstalledOpenClawBuild(PLATFORM_OPENCLAW_BINARY) !== targetOpenClawSourceSha) {
-      throw new Error("Diskless Shared target OpenClaw source changed");
+      throw new Error("Shared target OpenClaw source changed");
     }
-    const authority = await broker.disklessConfigPreflight(input);
+    const authority = await (plannedShared ? broker.plannedSharedConfigPreflight(input) : broker.disklessConfigPreflight(input));
     if (authority.configRevision !== expectedSystemConfigCommit || !isRecord(authority.desired) ||
         !Array.isArray(authority.agentIds) || !authority.agentIds.includes(workspaceDefaultAgentId(slug))) {
-      throw new Error("Diskless Shared preflight has no exact owner config revision");
+      throw new Error("Shared preflight has no exact owner config revision");
     }
     return authority;
   };
@@ -88,7 +90,7 @@ async function preflightDisklessShared(deps: MigrationHandlerDeps, body: Durable
   const baseline: unknown = JSON.parse(contents);
   if (!isRecord(baseline) || !isRecord(baseline.agents) ||
       authority.agentIds.some(id => agentIdsFromConfig(baseline).includes(id))) {
-    throw new Error("Diskless Shared target has an incomplete baseline or retained runtime roster");
+    throw new Error("Shared target has an incomplete baseline or retained runtime roster");
   }
   addTargetRoster(baseline, slug, authority.agentIds);
   const result = await projectDurableConfig(authority.desired, baseline, authority.agentIds,
@@ -96,7 +98,7 @@ async function preflightDisklessShared(deps: MigrationHandlerDeps, body: Durable
   const observed = await prepare();
   if (deps.getMountedUsers?.().includes(slug) !== false ||
       JSON.stringify(observed) !== JSON.stringify(authority) || await fs.readFile(OPENCLAW_CONFIG, "utf8") !== contents) {
-    throw new Error("Diskless Shared target preflight inputs changed");
+    throw new Error("Shared target preflight inputs changed");
   }
   await assertNoLocalAgentStores(stateDir, authority.agentIds);
   return { configRevision: expectedSystemConfigCommit, skippedSettings: result.skipped };
@@ -183,10 +185,11 @@ export function createDurableConfigPreflightHandler(deps: MigrationHandlerDeps, 
       return;
     }
     try {
-      if (body.disklessShared !== undefined && body.isolatedCandidate !== undefined) throw new Error("Conflicting preflight scopes");
-      const report = body.disklessShared === undefined
+      const shared = [body.disklessShared, body.plannedShared].filter(scope => scope !== undefined);
+      if (shared.length + Number(body.isolatedCandidate !== undefined) > 1) throw new Error("Conflicting preflight scopes");
+      const report = shared.length === 0
         ? await preflightIsolatedCandidate(deps, body, processGate)
-        : await preflightDisklessShared(deps, body);
+        : await preflightShared(deps, body);
       res.json(report);
     } catch (error) {
       log(`[durable-config-preflight] ${slug}: held target preflight failed (${error instanceof Error ? error.name : "unknown"})`, { status: "failed" });

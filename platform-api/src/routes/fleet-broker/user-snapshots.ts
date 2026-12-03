@@ -17,7 +17,7 @@ import { configuredUserCredentialBootstrapAllowed, projectGatewayMutableConfigFo
 import { revisionIdFromGatewayPodName } from "../../lib/gateway-pod-revision.js";
 import { FORBIDDEN, type GatewayBinding, assignedUser, boundGateway, configuredUserBootstrapRequest, findAssignedUidBySlug, gitKeyHolder, resolveAssignedUsersRevisionGate, respondInvalidRevision } from "./auth.js";
 import type { ResolvedFleetBrokerRouteDeps } from "./deps.js";
-import { readBrokeredDisklessConfigPreflight, readBrokeredIsolatedConfigPreflight } from "./diskless-config-preflight.js";
+import { readBrokeredDisklessConfigPreflight, readBrokeredIsolatedConfigPreflight, readBrokeredPlannedSharedConfigPreflight } from "./diskless-config-preflight.js";
 import { readUserAccountDocument, stringAt, userCarriesAgentId } from "./shared.js";
 
 const SNAPSHOT_SERVICE_READ_MS = 3_000;
@@ -144,6 +144,9 @@ function installUserSnapshotRoute(router: Router, deps: ResolvedFleetBrokerRoute
   router.post("/user-snapshot", async (req, res) => {
     const bound = boundGateway(req, res);
     if (!bound) return;
+    if (req.body?.plannedSharedConfigPreflight !== undefined) {
+      return readBrokeredPlannedSharedConfigPreflight(store, bound, req, res);
+    }
     if (req.body?.isolatedConfigPreflight !== undefined) {
       return readBrokeredIsolatedConfigPreflight(store, bound, req, res);
     }

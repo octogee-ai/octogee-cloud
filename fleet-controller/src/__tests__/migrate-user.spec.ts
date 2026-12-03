@@ -4487,6 +4487,28 @@ describe("live handoff runtime identity", () => {
     expect(h.deps.commitCutover).toHaveBeenCalledOnce();
   });
 
+  it("routes a continuous Shared move across verified OpenClaw builds through the durable placement owner", async () => {
+    const h = mkDeps({ sourceGatewayId: "shared-blue" });
+    const sourceBuild = verifiedBuild(1, "a".repeat(40));
+    const targetBuild = verifiedBuild(2, "b".repeat(40));
+    const automaticSharedRebuild = vi.fn(async () => ({ success: true, rolledBack: false, steps: [] }));
+    const operation = mkOp({ origin: "automatic", input: {
+      uid: "uid-alice", userSlug: "alice", fromGatewayId: "shared-blue", toGatewayId: "shared-green",
+      source: "continuous-placement-policy",
+    } });
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, epoch: 4, assignmentMode: "assigned", gatewayClass: "shared" });
+    vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async gatewayId => gatewayId === "shared-blue" ? sourceBuild : targetBuild);
+    const deps = { ...h.deps, automaticSharedRebuild };
+
+    await expect(createMigrateUserHandler(deps)(operation, h.ctx)).resolves.toMatchObject({ success: true });
+    expect(automaticSharedRebuild).toHaveBeenCalledWith(expect.objectContaining({
+      operation, sourceAssignmentEpoch: 4, sourceBuild, targetBuild,
+    }));
+    expect(h.client.transferState).not.toHaveBeenCalled();
+    expect(h.deps.commitCutover).not.toHaveBeenCalled();
+  });
+
   it("does not interpret an unavailable planned durable rebuild as live migration", async () => {
     const h = mkDeps();
     const operation = mkOp({ input: {
