@@ -181,10 +181,16 @@ async function requireMigratingAgentAnchorScope(
   store: PlatformStateStore, req: Request, res: Response,
   bound: GatewayBinding, slug: string,
 ): Promise<SharedAgentAnchorScope | null> {
-  const scope = await store.transaction({ label: "fleet-broker.migrating-anchor-scope", readOnly: true }, (tx) => sharedAgentAnchorMigrationScope(tx, {
-    gatewayId: bound.gatewayId, podUid: bound.podUid, slug, migrationId: req.body.migration?.migrationId ?? req.body.migrationId, expected: req.body.migration,
-  }));
-  if (!scope || (req.body.uid !== undefined && req.body.uid !== scope.uid) ||
+  const uid: unknown = req.body.uid;
+  const migrationId: unknown = req.body.migration?.migrationId ?? req.body.migrationId;
+  const request = { gatewayId: bound.gatewayId, podUid: bound.podUid, slug, migrationId, expected: req.body.migration };
+  const scope = await store.transaction({ label: "fleet-broker.migrating-anchor-scope", readOnly: true }, async tx => {
+    const migrationScope = await sharedAgentAnchorMigrationScope(tx, request);
+    if (migrationScope || !req.path.endsWith("/read") || request.expected !== undefined ||
+        typeof migrationId !== "string" || !migrationId.startsWith("surge-") || !validAnchorUid(uid)) return migrationScope;
+    return sharedAssignedSourceSurgeAnchorScope(tx, { ...request, uid });
+  });
+  if (!scope || (uid !== undefined && uid !== scope.uid) ||
       (req.path.endsWith("/report") && (!req.body.migration || req.body.assignmentEpoch !== scope.assignmentEpoch || req.body.assignmentState !== scope.assignmentState))) {
     res.status(403).json(FORBIDDEN); return null;
   }

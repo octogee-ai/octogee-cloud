@@ -9,6 +9,8 @@ const SOURCE = "shared-source";
 const UID = "uid-alice";
 const POD_NAME = "octogee-gateway-shared-source-5bc59-p946t";
 const POD_UID = "5c3cb6d0-ba45-4908-ac88-9136a92bedd9";
+const SURGE_TARGET_POD_UID = "bbc1dc69-2131-4d70-b497-74b1a2304886";
+const SURGE_MIGRATION = `surge-${SOURCE}-${SURGE_TARGET_POD_UID}`;
 const OPERATION = "placement-move";
 const MIGRATION = `mig-${OPERATION}`;
 const NOW = 1_800_000_000_000;
@@ -31,10 +33,14 @@ async function sourceMoving(
     quiesced = false,
     callerGatewayId = SOURCE,
     operationPatch = {},
+    surge = false,
+    callerPodUid = POD_UID,
   }: {
     quiesced?: boolean;
     callerGatewayId?: string;
     operationPatch?: Record<string, unknown>;
+    surge?: boolean;
+    callerPodUid?: string;
   } = {},
 ) {
   const store = createDocumentFixtureStore({
@@ -42,12 +48,16 @@ async function sourceMoving(
     [`gateways/${target.gatewayId}`]: root(target.gatewayId, target.gatewayClass),
     [`users/${UID}`]: { username: "alice", provisioning: { openclaw: { gatewayId: SOURCE, slug: "alice", status: "complete" } } },
   });
+  const operationId = surge ? SURGE_MIGRATION : OPERATION;
   await store.gateways.assignments.put({
     uid: UID, slug: "alice", gatewayId: SOURCE, source: "onboarding", epoch: 3, createdAt: NOW - 1_000, updatedAt: NOW - 1_000,
-    ...(quiesced ? { state: "quiescing", updatedByOperationId: OPERATION } : { state: "serving", updatedByOperationId: null }),
+    ...(quiesced ? { state: "quiescing", updatedByOperationId: operationId } : { state: "serving", updatedByOperationId: null }),
+    ...(quiesced && surge ? { sharedSurgeForwardRecovery: {
+      operationId, targetPodUid: SURGE_TARGET_POD_UID, receivingPodUid: SURGE_TARGET_POD_UID,
+    } } : {}),
   });
-  await store.users.records.setFence(UID, "migration", { operationId: OPERATION, state: "moving", startedAt: NOW - 80 });
-  await store.journal.operations.create({
+  await store.users.records.setFence(UID, "migration", { operationId, state: "moving", startedAt: NOW - 80 });
+  if (!surge) await store.journal.operations.create({
     id: OPERATION, kind: "migrate-user", status: "running", origin: "automatic", createdBy: "glm-controller-placement-policy",
     createdAt: NOW - 100, startedAt: NOW - 40, completedAt: null, steps: [],
     input: { fromGatewayId: SOURCE, toGatewayId: target.gatewayId, uid: UID, userSlug: "alice", source: "continuous-placement-policy" },
@@ -59,7 +69,7 @@ async function sourceMoving(
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
-    req.boundTenant = { kind: "gateway", gatewayId: callerGatewayId, podName: POD_NAME, podUid: POD_UID };
+    req.boundTenant = { kind: "gateway", gatewayId: callerGatewayId, podName: POD_NAME, podUid: callerPodUid };
     next();
   });
   app.use("/internal/fleet", createFleetBrokerRoutes({ store, now: () => NOW }));
@@ -70,6 +80,38 @@ async function sourceMoving(
     report: (body: Record<string, unknown>) => post("report", body),
   });
 }
+
+describe("a Shared surge source exporting its quiesced user's state", () => {
+  const target = { gatewayId: SOURCE, gatewayClass: "shared" as const };
+
+  it("reads the assigned user's anchors with the exact surge ID and the source Pod binding", async () => {
+    const read = await sourceMoving(target, { quiesced: true, surge: true });
+    const response = await read({ uid: UID, migrationId: SURGE_MIGRATION });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect(response.body).toEqual({
+      anchors: [COACH, SHELVED], assignment: { uid: UID, epoch: 3, state: "quiescing" },
+    });
+  });
+
+  it.each([
+    ["missing owner", true, { migrationId: SURGE_MIGRATION }],
+    ["wrong owner", true, { uid: "another-user", migrationId: SURGE_MIGRATION }],
+    ["wrong surge", true, { uid: UID, migrationId: `surge-${SOURCE}-${POD_UID}` }],
+    ["serving assignment", false, { uid: UID, migrationId: SURGE_MIGRATION }],
+  ] as const)("refuses the surge source read for a %s", async (_reason, quiesced, body) => {
+    const read = await sourceMoving(target, { quiesced, surge: true });
+    expect((await read(body)).status).toBe(403);
+  });
+
+  it("preserves the receiving Pod proof and refuses a migration report from the source Pod", async () => {
+    const receive = await sourceMoving(target, { quiesced: true, surge: true, callerPodUid: SURGE_TARGET_POD_UID });
+    const result = await receive({ uid: UID, migrationId: SURGE_MIGRATION }).expect(200);
+    expect(result.body.migration).toMatchObject({ migrationId: SURGE_MIGRATION, sourceGatewayId: SOURCE, sourceEpoch: 3 });
+    const source = await sourceMoving(target, { quiesced: true, surge: true });
+    await source.report({ uid: UID, migration: result.body.migration, assignmentEpoch: 3, assignmentState: "quiescing",
+      anchors: [COACH], configuredAgentIds: [COACH.agentId] }).expect(403);
+  });
+});
 
 describe.each([
   ["an isolated gateway", { gatewayId: "lin-s-target", gatewayClass: "isolated" as const }],
