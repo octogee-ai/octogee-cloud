@@ -56,6 +56,23 @@ it.each(["source", "digest"])("refuses a registry manifest with a different %s",
     .rejects.toThrow("does not match the immutable Gateway release");
 });
 
+it.each(["same-native", "different-native", "different-pair-digest"])(
+  "independently verifies the recovery and paired manifests (%s)", async scenario => {
+    const nativeSha = "a".repeat(40);
+    const candidate = { ...manifest, openclawSourceSha: nativeSha };
+    const pair = { ...manifest, sourceSha: "d".repeat(40), openclawSourceSha: nativeSha };
+    const pairedPayload = centralGatewayReleasePayload(pair);
+    if (scenario === "different-native") pair.openclawSourceSha = "b".repeat(40);
+    if (scenario === "different-pair-digest") pairedPayload.imageTag = pairedPayload.imageTag.replace("b".repeat(64), "e".repeat(64));
+    const scoped = { ...recovery, payload: centralGatewayReleasePayload(candidate), pairedRelease: { sourceSha: pair.sourceSha, payload: pairedPayload } };
+    const authority = { resolveManifest: vi.fn(async (sha: string) => sha === candidate.sourceSha ? candidate : pair) };
+    const resolved = resolveSharedSourceRecovery({ ...op, input: { ...op.input, sourceRecovery: scoped } }, candidate.sourceSha, payload, authority);
+    if (scenario === "same-native") await expect(resolved).resolves.toEqual(scoped);
+    else await expect(resolved).rejects.toThrow("does not match the immutable Gateway release");
+    expect(authority.resolveManifest.mock.calls).toEqual([[candidate.sourceSha], [pair.sourceSha]]);
+  },
+);
+
 it("checks the live paired release before reserving the source and resumes its own fence", async () => {
   const now = 1000, source = "shared-source", target = "shared-target", owner = "owner";
   const agentId = "octogee-owner-coach";

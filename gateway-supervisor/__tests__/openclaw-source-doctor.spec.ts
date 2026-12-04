@@ -51,7 +51,7 @@ async function postgresFixture() {
   const metadata = new Map(expectedAnchors.map(anchor => [anchor.schema, { store_id: anchor.storeId, version: 31, role: "agent", agent_id: anchor.agentId, schema_version: 31, history: ["original turn"] }]));
   const selected = expectedAnchors.slice(0, 2), agentIds = selected.map(store => store.agentId);
   const assertCurrent = vi.fn(async () => {});
-  const query = vi.fn(async (anchor: { schema: string }) => [metadata.get(anchor.schema)!]);
+  const query = vi.fn(async (anchor: { schema: string }, _sql?: string) => [metadata.get(anchor.schema)!] as Record<string, unknown>[]);
   const run = vi.fn<OpenClawCommand>(async (args, { env }) => {
     expect(env.OPENCLAW_STATE_DIR).not.toBe(root);
     expect(env.OPENCLAW_GATEWAY_TOKEN).toBeUndefined();
@@ -82,6 +82,43 @@ async function postgresFixture() {
     run, query: query as unknown as typeof import("@octogee/core/agent-postgres").queryAgentStore, assertCurrent, expectedAnchors: selected };
   return { root, expectedAnchors, metadata, agentIds, input, run, query, assertCurrent };
 }
+
+it.each(["preserved", "wrong-state-store", "foreign-job", "changed-anchor"] as const)(
+  "proves PostgreSQL scheduler state and roster before and after Native Doctor (%s)", async scenario => {
+    const f = await postgresFixture();
+    const schedulerFile = path.join(f.root, "state/openclaw.sqlite");
+    const stateAnchor = { storeId: "00000000-0000-4000-8000-000000000099", schema: "gateway_state" };
+    await fs.mkdir(path.dirname(schedulerFile), { recursive: true });
+    const db = new DatabaseSync(schedulerFile);
+    db.exec("CREATE TABLE openclaw_engine_anchor(store_id TEXT, engine TEXT, schema TEXT)");
+    db.prepare("INSERT INTO openclaw_engine_anchor VALUES (?, 'postgres', ?)").run(stateAnchor.storeId, stateAnchor.schema);
+    db.close();
+    const query = f.query.getMockImplementation()!, run = f.run.getMockImplementation()!;
+    f.query.mockImplementation(async (anchor, sql) => {
+      if (anchor.schema !== stateAnchor.schema) return query(anchor, sql);
+      if (sql?.includes("openclaw_schema_meta")) return [{ store_id: scenario === "wrong-state-store" ? f.expectedAnchors[0]!.storeId : stateAnchor.storeId }];
+      expect(sql).toBe("SELECT DISTINCT agent_id FROM $schema.cron_jobs");
+      return [{ agent_id: scenario === "foreign-job" ? "octogee-foreign-coach" : f.agentIds[0] }];
+    });
+    f.run.mockImplementation(async (args, options) => {
+      if (options.env.OPENCLAW_STATE_DIR !== f.root) return run(args, options);
+      expect(args).toEqual(["doctor", "--fix", "--non-interactive"]);
+      if (scenario === "changed-anchor") await fs.writeFile(schedulerFile, "changed");
+      return { code: 0, stdout: "" };
+    });
+    const before = await fs.readFile(schedulerFile);
+    const repair = repairSourceDoctorAgentStores(f.agentIds, { ...f.input, schedulerStateRecovery: true });
+    if (scenario === "preserved") {
+      await repair;
+      expect(await fs.readFile(schedulerFile)).toEqual(before);
+      expect(f.query.mock.calls.filter(([, sql]) => sql?.includes("cron_jobs"))).toHaveLength(3);
+    } else {
+      await expect(repair).rejects.toThrow(scenario === "wrong-state-store" ? "holds state store" :
+        scenario === "foreign-job" ? "outside the captured source roster" : "scheduler source Doctor");
+      if (scenario !== "changed-anchor") expect(f.run).not.toHaveBeenCalled();
+    }
+  },
+);
 
 it("isolates PostgreSQL Doctor from original shared state and foreign agents, preserving anchor UUIDs and history", async () => {
   const f = await postgresFixture();
