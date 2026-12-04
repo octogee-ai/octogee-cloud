@@ -1,4 +1,5 @@
-import type { GatewayAssignment } from "./platform-state/gateways.js";
+import { type ReleasePayload } from "@octogee/shared/types/gateway-releases";
+import type { GatewayAssignment, GatewayRoot } from "./platform-state/gateways.js";
 import type { PlatformStateTransaction, UntypedRecord } from "./platform-state/store.js";
 export interface SourceRecoveryAssignment {
     uid: string;
@@ -24,6 +25,7 @@ export interface SharedSourceRecoveryAuthority {
 export declare class SharedSourceRecoveryConflict extends Error {
 }
 export declare function readPostgresSourceAgentStores(transaction: PlatformStateTransaction, assignments: readonly SourceRecoveryAssignment[]): Promise<SourceRecoveryAgentStore[]>;
+export declare function assertPairedSharedRecoveryRelease(transaction: PlatformStateTransaction, source: GatewayRoot, payload: ReleasePayload, now: number): Promise<void>;
 export declare function readSharedSourceRecoveryAuthority(transaction: PlatformStateTransaction, gatewayId: string, ownOperationId?: string, predecessorId?: string): Promise<SharedSourceRecoveryAuthority>;
 export declare function assertSharedSourceRecoveryUnchanged(current: SharedSourceRecoveryAuthority, captured: SharedSourceRecoveryAuthority): void;
 export interface SharedSourceRecoverySupersession {

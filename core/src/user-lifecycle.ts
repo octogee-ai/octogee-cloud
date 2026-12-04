@@ -477,10 +477,16 @@ export async function prepareUserRuntimePublication(options: { signal?: AbortSig
   options.signal?.throwIfAborted();
 }
 
+interface RestoreUserRuntimeOptions extends AddUserOptions {
+  keepSourceQuiescing?: true;
+  deferWorkspaceContextReassert?: true;
+  skipWorkspaceTemplateSeeding?: true;
+}
+
 export async function restoreUserRuntimeFromSnapshot(
   adapter: UserLifecycleAdapter,
   snapshot: UserSnapshot,
-  opts: AddUserOptions & { keepSourceQuiescing?: true } = {},
+  opts: RestoreUserRuntimeOptions = {},
 ): Promise<RestoreUserRuntimeResult> {
   return withLogContext({}, async () => {
     setLogContext({ builderSlug: snapshot.slug, category: "lifecycle" });
@@ -576,7 +582,7 @@ function raceWithSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 async function restoreUserRuntimeFromSnapshotInner(
   adapter: UserLifecycleAdapter,
   snapshot: UserSnapshot,
-  opts: AddUserOptions & { markStep?: MarkStep; keepSourceQuiescing?: true },
+  opts: RestoreUserRuntimeOptions & { markStep?: MarkStep },
 ): Promise<RestoreUserRuntimeResult> {
   const verifyTimeoutMs = opts.verifyTimeoutMs ?? VERIFY_ACCOUNT_TIMEOUT_MS;
   const usersDir = opts.usersDir ?? "/home/node/.openclaw/customers";
@@ -597,14 +603,17 @@ async function restoreUserRuntimeFromSnapshotInner(
   throwIfAborted(signal, uid);
 
   markStep("workspace-repo");
+  const seedTemplates = opts.skipWorkspaceTemplateSeeding !== true;
   const workspaceSteps = snapshot.repoUrl
-    ? await convergeWorkspaceCheckout(adapter, uid, snapshot, ctx)
+    ? await convergeWorkspaceCheckout(adapter, uid, snapshot, ctx, { seedTemplates })
     : [];
   steps.push(...workspaceSteps);
-  if (!workspaceSteps.includes("write-templates")) {
+  if (!workspaceSteps.includes("clone-workspace-repo")) {
     adapter.ensureUserDirectories(slug);
-    await adapter.writeUserTemplateFiles(ctx);
-    steps.push("write-templates");
+    if (seedTemplates) {
+      await adapter.writeUserTemplateFiles(ctx);
+      steps.push("write-templates");
+    }
   }
   throwIfAborted(signal, uid);
 
@@ -633,7 +642,7 @@ async function restoreUserRuntimeFromSnapshotInner(
   throwIfAborted(signal, uid);
 
   markStep("reassert-converged");
-  const reassertSteps = await reassertConvergedState(adapter, snapshot);
+  const reassertSteps = await reassertConvergedState(adapter, snapshot, opts.deferWorkspaceContextReassert !== true);
   steps.push(...reassertSteps);
   const convergedState = CONVERGED_STATE_STEPS.every((step) => reassertSteps.includes(step));
   throwIfAborted(signal, uid);
@@ -1126,7 +1135,7 @@ async function provisionWorkspace(
     : await ensureSshKeyAndGitea(adapter, slug)));
   markStep("workspace-repo");
   steps.push(...(through
-    ? await convergeWorkspaceCheckout(adapter, uid, snapshot, ctx, "service")
+    ? await convergeWorkspaceCheckout(adapter, uid, snapshot, ctx, { path: "service" })
     : await ensureWorkspaceRepo(adapter, uid, snapshot, ctx)));
   markStep("project-clones");
   const projectClones = rehydratesProjectCheckouts(adapter, snapshot)
@@ -1239,19 +1248,19 @@ async function convergeWorkspaceCheckout(
   uid: string,
   snapshot: UserSnapshot,
   ctx: UserContext,
-  path: ProvisioningPath = "gateway",
+  { path = "gateway", seedTemplates = true }: { path?: ProvisioningPath; seedTemplates?: boolean } = {},
 ): Promise<AddUserStep[]> {
   const { slug } = snapshot;
   if (adapter.hasWorkspaceGitDir(slug)) {
     if (adapter.hasGitRemote(slug)) return [];
     if (snapshot.repoUrl) {
       adapter.log(`[add:${slug}] workspace Git metadata is incomplete; repairing from canonical Gitea`);
-      return cloneExistingWorkspaceRepo(adapter, snapshot, ctx);
+      return cloneExistingWorkspaceRepo(adapter, snapshot, ctx, seedTemplates);
     }
     return recoverMissingWorkspaceRemote(adapter, uid, ctx, path);
   }
   if (snapshot.repoUrl) {
-    return cloneExistingWorkspaceRepo(adapter, snapshot, ctx);
+    return cloneExistingWorkspaceRepo(adapter, snapshot, ctx, seedTemplates);
   }
   return initNewWorkspaceRepo(adapter, uid, ctx, path);
 }
@@ -1276,6 +1285,7 @@ async function cloneExistingWorkspaceRepo(
   adapter: UserLifecycleAdapter,
   snapshot: UserSnapshot,
   ctx: UserContext,
+  seedTemplates: boolean,
 ): Promise<AddUserStep[]> {
   const { slug, repoUrl } = snapshot;
   if (adapter.hasUserDir(slug) && !adapter.hasWorkspaceGitDir(slug)) {
@@ -1287,11 +1297,9 @@ async function cloneExistingWorkspaceRepo(
     throw new Error(`[add:${slug}] workspace clone from ${repoUrl} failed`);
   }
   adapter.ensureUserDirectories(slug);
-  await adapter.writeUserTemplateFiles(ctx);
-  adapter.log(
-    `[add:${slug}] workspace cloned from Gitea; template files ensured`,
-  );
-  return ["clone-workspace-repo", "write-templates"];
+  if (seedTemplates) await adapter.writeUserTemplateFiles(ctx);
+  adapter.log(`[add:${slug}] workspace cloned from Gitea`);
+  return seedTemplates ? ["clone-workspace-repo", "write-templates"] : ["clone-workspace-repo"];
 }
 
 async function initNewWorkspaceRepo(
@@ -1390,6 +1398,7 @@ async function refreshSnapshotForReassert(
 async function reassertConvergedState(
   adapter: UserLifecycleAdapter,
   snapshot: UserSnapshot,
+  reassertContextFiles = true,
 ): Promise<AddUserStep[]> {
   const refreshed = await refreshSnapshotForReassert(adapter, snapshot);
   const userData = byotUserDataFromSnapshot(refreshed);
@@ -1403,6 +1412,8 @@ async function reassertConvergedState(
       `[add:${snapshot.slug}] ⚠ byot re-assert failed (non-fatal; retry on next sync/re-mount): ${String(err)}`,
     );
   }
+
+  if (!reassertContextFiles) return steps;
 
   try {
     await adapter.reassertConvergedContextFilesForUser(userData);

@@ -191,7 +191,7 @@ import { createMigrateUserHandler, type MigrateUserDeps } from "./handlers/migra
 import { createDurableRebuildRollbackHandler } from "./lib/durable-rebuild-rollback.js";
 import { createCentralOpenClawRuntimeComparison } from "./lib/central-openclaw-runtime.js";
 import { immutableImageDigest, observedRebuildCandidateBuild, readVerifiedGatewayOpenClawBuild } from "./lib/verified-openclaw-build.js";
-import { assertDurableRebuildRollbackClaimable, hasDurableRebuildRollback, assertPlannedRebuildReclaim, normalizeDurableConfigOmissions, reserveDurableRebuild, readDurableRebuildCandidateHome, readDurableRebuildProgress, readSharedRebuildAgentIds, saveDurableRebuild, setDurableRebuildSourceAdmission } from "@octogee/core/durable-user-rebuild";
+import { assertDurableRebuildRollbackClaimable, hasDurableRebuildRollback, assertPlannedRebuildReclaim, normalizeDurableConfigOmissions, recordDurableRebuildTargetProgress, reserveDurableRebuild, readDurableRebuildCandidateHome, readDurableRebuildProgress, readSharedRebuildAgentIds, saveDurableRebuild, setDurableRebuildSourceAdmission } from "@octogee/core/durable-user-rebuild";
 import { createPlannedRebuildWriters } from "./lib/planned-rebuild-writers.js";
 import type { NativeReturnBackupReaders, NativeReturnVerifiedBackup } from "./lib/held-native-return-backup.js";
 import type { ReconcileHeldNativeOfflineSource } from "./lib/held-native-return-worker.js";
@@ -329,7 +329,7 @@ import {
   commitDisklessSharedRecovery,
   readDisklessActivationWriterExcluded,
   readDisklessSharedFreshPreflight,
-  readUserRestoreAuthoritySnapshot,
+  hasBoundFreshBuilderRestoreStores, readUserRestoreAuthoritySnapshot,
   markAssignmentState,
   markSharedSurgeForwardRecovery,
   rebindSharedSurgeForwardRecovery,
@@ -3466,6 +3466,7 @@ async function buildHandlers(
           throw new Error("durable rebuild target has not proven fresh runtime stores");
         }
       },
+      recordTargetProgress: (input, phase) => recordDurableRebuildTargetProgress(store, input, phase, Date.now()),
     } } : {}),
     reconcileHeldNativeReturn: fleetOps.reconcileHeldNativeReturn,
     reconcileHeldNativeOfflineReturn: fleetOps.reconcileHeldNativeOfflineReturn,
@@ -3549,11 +3550,19 @@ async function buildHandlers(
       compareInstalledOpenClaw: centralOpenClawRuntimeComparison,
       readSharedOpenClawLaunch: (pod: { name: string; uid: string }) => readSharedOpenClawLaunch(spawnKubectl, NAMESPACE, pod),
     } : {}),
-    readOpenClawBuild: (gatewayId, release, allowHeldTarget, rebuildTarget) => readVerifiedGatewayOpenClawBuild(store, gatewayId, release, {
-      listClusterPods: id => listSurgePods(spawnKubectl, NAMESPACE, id),
-      ...(allowHeldTarget ? { allowHeldTarget: true } : {}),
-      ...(rebuildTarget ? { rebuildTarget } : {}),
-    }),
+    readOpenClawBuild: (gatewayId, release, allowHeldTarget, rebuildTarget) => {
+      const listClusterPods = (id: string) => listSurgePods(spawnKubectl, NAMESPACE, id);
+      if (rebuildTarget?.phase !== "resuming") {
+        return readVerifiedGatewayOpenClawBuild(store, gatewayId, release, { listClusterPods, allowHeldTarget, rebuildTarget });
+      }
+      return store.transaction({ label: "planned-rebuild.prove-private-resume-build", readOnly: true }, async tx => {
+        const now = Date.now();
+        const boundFreshStores = await hasBoundFreshBuilderRestoreStores(tx, { ...rebuildTarget, now });
+        return readVerifiedGatewayOpenClawBuild(tx, gatewayId, release, {
+          listClusterPods, now, rebuildTarget: { ...rebuildTarget, boundFreshStores },
+        });
+      });
+    },
     commitCutover: async (commit) => {
       await commitCutoverAtomic(
         cutoverDeps,
@@ -3822,7 +3831,10 @@ async function buildHandlers(
 
   const restartGateway = createRestartGatewayHandler({
     recoverRestore: (op, ctx) => fleetOps.runRuntimeRecovery(() => recoverSharedRestoreRuntime({ store, namespace: NAMESPACE, sourceSha: process.env.BUILD_SHA ?? '', runKubectl: spawnKubectl }, op, ctx)),
-    recoverSource: (op, ctx) => fleetOps.runRuntimeRecovery(() => recoverSharedSourceRuntime({ store, namespace: NAMESPACE, sourceSha: process.env.BUILD_SHA ?? '', runKubectl: spawnKubectl }, op, ctx)),
+    recoverSource: (op, ctx) => fleetOps.runRuntimeRecovery(() => recoverSharedSourceRuntime({
+      store, namespace: NAMESPACE, sourceSha: process.env.BUILD_SHA ?? '', runKubectl: spawnKubectl,
+      releaseAuthority: CENTRAL_RELEASE_ROUTE_DEPS.releaseAuthority,
+    }, op, ctx)),
     kubeOps: {...kubeOps,restartOpenClawInPlace: async ({name}) => {
       const gatewayId=name.slice('octogee-gateway-'.length);
       if(name!==deploymentNameForInstance(gatewayId))throw new Error('gateway restart deployment identity mismatch');

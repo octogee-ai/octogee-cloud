@@ -55,8 +55,10 @@ function freshStartedHeartbeat(runtime: FleetRegistryRecord, now: number): boole
     startedAt != null && startedAt <= heartbeatAt && startedAt >= (runtime.vm?.startedAt ?? 0);
 }
 
-type ReservedRebuildProof = { phase: "resuming"; authority: FleetBrokerUserRestoreAuthority; targetInstanceId: string };
-export type RebuildProof = { phase: "held" | "restoring"; migrationId?: string } | ReservedRebuildProof;
+type ReservedRebuildProof = { phase: "resuming"; authority: FleetBrokerUserRestoreAuthority; targetInstanceId: string;
+  boundFreshStores?: boolean; requireRestoredProcess?: true };
+type AcknowledgedRebuildProof = { phase: "acknowledged"; migrationId: string; uid: string; targetInstanceId: string };
+export type RebuildProof = { phase: "held" | "restoring"; migrationId?: string } | ReservedRebuildProof | AcknowledgedRebuildProof;
 
 function candidateMatchesRelease(
   root: GatewayRoot, runtime: FleetRegistryRecord,
@@ -75,19 +77,24 @@ function candidateMatchesRelease(
   ].every(Boolean);
 }
 
-function reservedBootingCandidateMatches(
+function reservedUnmountedCandidateMatches(
   root: GatewayRoot, runtime: FleetRegistryRecord, build: VerifiedOpenClawBuild,
   candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>, options: ReservedRebuildProof,
 ): boolean {
   const { authority, targetInstanceId } = options;
   const { heartbeat } = runtime;
+  const process = heartbeat.openclawProcess;
+  const privateProcess = process == null ? options.requireRestoredProcess !== true :
+    options.boundFreshStores === true && heartbeat.status === "ready" &&
+      process.state === "serving" && process.migrationId === authority.migrationId;
   return [
     candidate.phase === "preparing", candidate.instanceId === targetInstanceId,
     root.allocation?.claimedByUid === authority.uid, root.builderSlug === authority.slug,
     candidate.sourceGatewayId === authority.fromGatewayId, candidate.sourceAssignmentEpoch + 1 === authority.assignmentEpoch,
     root.gatewayId === authority.gatewayId, authority.phase === "dispatched", authority.freshRuntimeStores === true,
     authority.migrationId === `mig-${authority.operationId}`,
-    heartbeat.status === "booting", heartbeat.openclawProcess == null, heartbeat.configStatus?.runtimeReady === true,
+    heartbeat.status === "booting" || heartbeat.status === "ready",
+    privateProcess, heartbeat.configStatus?.runtimeReady === true,
     runtime.openclawHealthyBuild === build.openclawSourceSha,
     heartbeat.mountedCustomers.length === 0, !heartbeat.migratingIn?.length,
   ].every(Boolean);
@@ -97,7 +104,8 @@ function candidateProcessMatches(
   root: GatewayRoot, runtime: FleetRegistryRecord, build: VerifiedOpenClawBuild,
   candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>, options: RebuildProof,
 ): boolean {
-  if (options.phase === "resuming") return reservedBootingCandidateMatches(root, runtime, build, candidate, options);
+  if (options.phase === "resuming") return reservedUnmountedCandidateMatches(root, runtime, build, candidate, options);
+  if (options.phase === "acknowledged") return acknowledgedCandidateMatches(root, runtime, build, candidate, options);
   const process = runtime.heartbeat.openclawProcess;
   const users = runtime.heartbeat.mountedCustomers;
   if (options.phase === "restoring") {
@@ -107,6 +115,15 @@ function candidateProcessMatches(
   if (candidate.phase !== "preparing" || (process?.state !== "held" && process?.state !== "hydrated")) return false;
   if (process.migrationId === null) return users.length === 0;
   return process.migrationId === options.migrationId && users.every(slug => slug === root.builderSlug);
+}
+
+function acknowledgedCandidateMatches(root: GatewayRoot, runtime: FleetRegistryRecord, build: VerifiedOpenClawBuild,
+  candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>, options: AcknowledgedRebuildProof): boolean {
+  const { mountedCustomers: users, openclawProcess: process, migratingIn, status } = runtime.heartbeat;
+  const privateProcess = users.length === 0 && process?.migrationId === options.migrationId && !migratingIn?.length;
+  const mountedOwner = users.length === 1 && users[0] === root.builderSlug;
+  return candidate.phase === "promoted" && candidate.uid === options.uid && candidate.instanceId === options.targetInstanceId &&
+    status === "ready" && process?.state === "serving" && runtime.openclawHealthyBuild === build.openclawSourceSha && (privateProcess || mountedOwner);
 }
 
 function artifactIdentity(artifact: ReleasePayload, release: number): VerifiedOpenClawBuild | null {

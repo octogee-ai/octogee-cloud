@@ -141,6 +141,8 @@ export interface DurableRebuildRestore {
   expectedSystemConfigCommit: string;
   workspaceCommits: Readonly<Record<string, string>>;
   schedule: NativeScheduleCheckpoint;
+  schedulerMigrationId?: string;
+  schedulerActivated?: true;
 }
 
 export function normalizeDurableConfigOmissions(value: unknown): RuntimeConfigRestoreOmission[] | null {
@@ -574,7 +576,13 @@ export async function reserveDurableRebuild(
       throw new Error("durable rebuild has no saved and excluded source");
     }
     const restore = { targetEpoch, expectedSystemConfigCommit: saved.expectedSystemConfigCommit, workspaceCommits: saved.workspaceCommits, schedule };
-    if (op.restoreAttempt) return { ...restore, restorePending: resumeReservedRebuild(state, input, excludedSource, targetEpoch) };
+    const sourceRuntimeRecovery = withTargetRebuildScheduler(op);
+    const schedulerMigrationId = sourceRuntimeRecovery.targetSchedulerMigrationId;
+    const claim = { status: ["running"] as const, startedAt: input.claimStartedAt };
+    if (op.restoreAttempt) {
+      const restorePending = resumeReservedRebuild(state, input, excludedSource, targetEpoch);
+      return resumeTargetRebuildScheduler(tx, op, claim, { ...restore, restorePending }, sourceRuntimeRecovery);
+    }
     requireSourcePlacement(state, input);
     const { uid, slug, toGatewayId, fromGatewayId, operationId, claimStartedAt } = input;
     await assertExcludedRebuildSource(tx, user, input, excludedSource);
@@ -598,10 +606,63 @@ export async function reserveDurableRebuild(
     });
     await tx.users.records.setFence(uid, "restoreFence", dispatch, "absent");
     await tx.journal.operations.patch(operationId, {
-      restoreAttempt: dispatch, schedulerHandoff: handoff, lastProgressAt: now,
-    }, { status: ["running"], startedAt: claimStartedAt });
-    return { ...restore, restorePending: true };
+      restoreAttempt: dispatch, schedulerHandoff: handoff, sourceRuntimeRecovery, lastProgressAt: now,
+    }, claim);
+    return { ...restore, restorePending: true, schedulerMigrationId };
   });
+}
+
+function withTargetRebuildScheduler(op: Stored<OperationRecord>) {
+  const targetSchedulerMigrationId = `mig-${op.id}-declarations`;
+  const recorded = op.sourceRuntimeRecovery?.targetSchedulerMigrationId;
+  if (recorded !== undefined && recorded !== targetSchedulerMigrationId) {
+    throw new Error("durable rebuild target scheduler identity changed");
+  }
+  return { ...op.sourceRuntimeRecovery, targetSchedulerMigrationId };
+}
+
+async function resumeTargetRebuildScheduler(
+  tx: PlatformStateTransaction, op: Stored<OperationRecord>, claim: { status: readonly ["running"]; startedAt: number },
+  restore: DurableRebuildRestore, sourceRuntimeRecovery: ReturnType<typeof withTargetRebuildScheduler>,
+): Promise<DurableRebuildRestore> {
+  if (op.sourceRuntimeRecovery?.targetSchedulerMigrationId === undefined) {
+    if (!restore.restorePending) return restore;
+    await tx.journal.operations.patch(op.id, { sourceRuntimeRecovery }, claim);
+  }
+  return { ...restore, schedulerMigrationId: sourceRuntimeRecovery.targetSchedulerMigrationId,
+    ...(Number.isSafeInteger(op.sourceRuntimeRecovery?.targetSchedulerActivatedAt) ? { schedulerActivated: true } : {}) };
+}
+
+export async function recordDurableRebuildTargetProgress(store: PlatformStateStore, input: DurableRebuildRequest,
+  phase: "scheduler-activated" | "serving", now: number): Promise<void> {
+  await store.transaction({ label: "durable-rebuild.target-progress" }, async tx => {
+    const state = await readRebuild(tx, input, "running");
+    const { op, sourceWriter } = state;
+    const recovery = withTargetRebuildScheduler(op);
+    const exclusion = "instanceId" in sourceWriter ? sourceWriter : op.restoreAttempt?.sharedSourceExclusion as DurableRebuildExcludedSource | undefined;
+    if (!exclusion || op.sourceRuntimeRecovery?.targetSchedulerMigrationId !== recovery.targetSchedulerMigrationId ||
+        resumeReservedRebuild(state, input, exclusion, input.expectedSourceEpoch + 1)) {
+      throw new Error("durable rebuild target progress lost its acknowledged placement");
+    }
+    const schedulerActivatedAt = op.sourceRuntimeRecovery?.targetSchedulerActivatedAt;
+    if (phase === "scheduler-activated") {
+      if (Number.isSafeInteger(schedulerActivatedAt)) return;
+    } else {
+      if (!Number.isSafeInteger(schedulerActivatedAt)) throw new Error("durable rebuild target scheduler is not activated");
+      if (Number.isSafeInteger(op.sourceRuntimeRecovery?.targetServingAt)) return;
+      await recordActiveTargetAvailability(tx, state.user, input, now);
+    }
+    const milestone = phase === "scheduler-activated" ? { targetSchedulerActivatedAt: now } : { targetServingAt: now };
+    await tx.journal.operations.patch(op.id, { sourceRuntimeRecovery: { ...recovery, ...milestone }, lastProgressAt: now },
+      { status: ["running"], startedAt: input.claimStartedAt });
+  });
+}
+
+async function recordActiveTargetAvailability(tx: PlatformStateTransaction, user: RebuildUser, input: DurableRebuildRequest, now: number) {
+  const lease = user.activationLease;
+  if (lease?.status !== "active" || lease.targetGatewayId !== input.toGatewayId) return;
+  await tx.users.records.patchActivationLease(input.uid, { recoveryReadyAt: now },
+    { leaseId: lease.leaseId, generation: lease.generation, status: ["active"] });
 }
 
 type SharedRebuildRelease = DurableRebuildRequest["targetRelease"];
@@ -1625,6 +1686,11 @@ export async function advanceDurableRebuildRollback(
       await tx.gateways.roots.patch(source.gatewayId, { desiredStatus: "running", updatedAt: now, updatedBy: op.id }, { revision: source.revision });
     }
     if (observedPhase === "ingress-resumed") {
+      const lease = user.activationLease;
+      if (lease?.status === "active") {
+        await tx.users.records.patchActivationLease(uid, { recoveryReadyAt: now },
+          { leaseId: lease.leaseId, generation: lease.generation, status: ["active"] });
+      }
       await tx.users.records.setFence(uid, "computerRecovery", { clear: true }, user.fences.computerRecovery ?? "absent");
       await tx.users.records.setFence(uid, "migration", { clear: true }, user.fences.migration ?? "absent");
       await tx.gateways.roots.compareAndSetRuntimeRestartFence(source.gatewayId, rebuildRollbackFence(source.gatewayId, receipt), null);
