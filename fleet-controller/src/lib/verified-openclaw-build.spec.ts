@@ -101,6 +101,20 @@ describe("dispatched Builder resume build proof", () => {
     await expect(h.read({ ...proof, boundFreshStores: true })).resolves.toMatchObject({ release: 2, openclawSourceSha });
   });
 
+  it("proves post-acknowledgement continuation while the exact promoted process is still private", async () => {
+    const h = dispatchedCandidate();
+    const proof = { phase: "acknowledged" as const, migrationId: h.authority.migrationId, uid: h.authority.uid, targetInstanceId: "42" };
+    Object.assign(h.runtime.heartbeat, { status: "ready", openclawProcess: { state: "serving", migrationId: h.authority.migrationId } });
+    await expect(h.read(proof)).resolves.toBeNull();
+    Object.assign(h.runtime.vmHome!.durableRebuildCandidate!, { phase: "promoted" });
+    await expect(h.read(proof)).resolves.toMatchObject({ release: 2, openclawSourceSha });
+    await expect(h.read({ ...proof, targetInstanceId: "43" })).resolves.toBeNull();
+    await expect(h.read({ ...proof, migrationId: "foreign" })).resolves.toBeNull();
+    await expect(h.read({ phase: "restoring", migrationId: proof.migrationId })).resolves.toBeNull();
+    Object.assign(h.runtime.heartbeat, { mountedCustomers: [h.authority.slug], openclawProcess: { state: "serving", migrationId: null } });
+    await expect(h.read(proof)).resolves.toMatchObject({ release: 2, openclawSourceSha });
+  });
+
   it.each([
     (h: ReturnType<typeof dispatchedCandidate>) => { h.proof.targetInstanceId = "41"; },
     (h: ReturnType<typeof dispatchedCandidate>) => { h.authority.assignmentEpoch += 1; },

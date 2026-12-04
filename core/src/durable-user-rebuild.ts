@@ -142,6 +142,7 @@ export interface DurableRebuildRestore {
   workspaceCommits: Readonly<Record<string, string>>;
   schedule: NativeScheduleCheckpoint;
   schedulerMigrationId?: string;
+  schedulerActivated?: true;
 }
 
 export function normalizeDurableConfigOmissions(value: unknown): RuntimeConfigRestoreOmission[] | null {
@@ -628,7 +629,40 @@ async function resumeTargetRebuildScheduler(
     if (!restore.restorePending) return restore;
     await tx.journal.operations.patch(op.id, { sourceRuntimeRecovery }, claim);
   }
-  return { ...restore, schedulerMigrationId: sourceRuntimeRecovery.targetSchedulerMigrationId };
+  return { ...restore, schedulerMigrationId: sourceRuntimeRecovery.targetSchedulerMigrationId,
+    ...(Number.isSafeInteger(op.sourceRuntimeRecovery?.targetSchedulerActivatedAt) ? { schedulerActivated: true } : {}) };
+}
+
+export async function recordDurableRebuildTargetProgress(store: PlatformStateStore, input: DurableRebuildRequest,
+  phase: "scheduler-activated" | "serving", now: number): Promise<void> {
+  await store.transaction({ label: "durable-rebuild.target-progress" }, async tx => {
+    const state = await readRebuild(tx, input, "running");
+    const { op, sourceWriter } = state;
+    const recovery = withTargetRebuildScheduler(op);
+    const exclusion = "instanceId" in sourceWriter ? sourceWriter : op.restoreAttempt?.sharedSourceExclusion as DurableRebuildExcludedSource | undefined;
+    if (!exclusion || op.sourceRuntimeRecovery?.targetSchedulerMigrationId !== recovery.targetSchedulerMigrationId ||
+        resumeReservedRebuild(state, input, exclusion, input.expectedSourceEpoch + 1)) {
+      throw new Error("durable rebuild target progress lost its acknowledged placement");
+    }
+    const schedulerActivatedAt = op.sourceRuntimeRecovery?.targetSchedulerActivatedAt;
+    if (phase === "scheduler-activated") {
+      if (Number.isSafeInteger(schedulerActivatedAt)) return;
+    } else {
+      if (!Number.isSafeInteger(schedulerActivatedAt)) throw new Error("durable rebuild target scheduler is not activated");
+      if (Number.isSafeInteger(op.sourceRuntimeRecovery?.targetServingAt)) return;
+      await recordActiveTargetAvailability(tx, state.user, input, now);
+    }
+    const milestone = phase === "scheduler-activated" ? { targetSchedulerActivatedAt: now } : { targetServingAt: now };
+    await tx.journal.operations.patch(op.id, { sourceRuntimeRecovery: { ...recovery, ...milestone }, lastProgressAt: now },
+      { status: ["running"], startedAt: input.claimStartedAt });
+  });
+}
+
+async function recordActiveTargetAvailability(tx: PlatformStateTransaction, user: RebuildUser, input: DurableRebuildRequest, now: number) {
+  const lease = user.activationLease;
+  if (lease?.status !== "active" || lease.targetGatewayId !== input.toGatewayId) return;
+  await tx.users.records.patchActivationLease(input.uid, { recoveryReadyAt: now },
+    { leaseId: lease.leaseId, generation: lease.generation, status: ["active"] });
 }
 
 type SharedRebuildRelease = DurableRebuildRequest["targetRelease"];

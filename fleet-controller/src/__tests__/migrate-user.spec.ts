@@ -3316,6 +3316,7 @@ describe("planned durable rebuild", () => {
           schedulerMigrationId: "mig-op-1-declarations" };
       }),
       verifyFreshStoreReceipt: vi.fn(async () => { order.push("fresh-stores"); }),
+      recordTargetProgress: vi.fn(async () => undefined),
     };
     h.deps.plannedRebuild = rebuild;
     vi.mocked(h.deps.readUserSnapshot).mockResolvedValue({ ...SNAPSHOT, gatewayId: "gw-blue" });
@@ -3546,6 +3547,40 @@ describe("planned durable rebuild", () => {
     expect(h.client.scheduler).not.toHaveBeenCalled();
     expect(h.client.resumeFreshTarget).toHaveBeenCalledTimes(2);
     expect(h.client.resumeFreshTarget).toHaveBeenLastCalledWith(expect.objectContaining({ phase: "activate" }));
+  });
+
+  it("replays signed publication after a lost post-config reply without requiring an already public roster or repeating activation", async () => {
+    const h = fixture();
+    vi.mocked(h.rebuild.readProgress).mockResolvedValue({ saved: true, reserved: true, restorePending: false, writers: h.writers });
+    vi.mocked(h.deps.readUserSnapshot).mockResolvedValue({ ...SNAPSHOT, gatewayId: "gw-green" });
+    vi.mocked(h.deps.readScheduleTransfer).mockResolvedValue({ migrationId: "mig-op-1", slug: "alice", sourceGatewayId: "gw-blue",
+      targetGatewayId: "gw-green", records: [], skipped: [], snapshotAt: 5_000 });
+    let activationSaved = false;
+    vi.mocked(h.rebuild.excludeAndReserve).mockImplementation(async () => ({ restorePending: false, targetEpoch: 5,
+      expectedSystemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT, workspaceCommits: h.workspaceCommits, schedule: h.schedule,
+      schedulerMigrationId: "mig-op-1-declarations", ...(activationSaved ? { schedulerActivated: true } : {}) }));
+    vi.mocked(h.rebuild.recordTargetProgress).mockImplementation(async (_, phase) => { if (phase === "scheduler-activated") activationSaved = true; });
+    let published = false;
+    let effectsOn = false;
+    vi.mocked(h.client.resumeFreshTarget).mockImplementation(async request => {
+      if (request.phase === "ensure-process" && effectsOn) throw new Error("already applying target effects");
+      if (request.phase !== "activate") return;
+      if (!effectsOn) { effectsOn = true; throw new Error("lost response before publication"); }
+      published = true;
+    });
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (_id, _release, _held, proof) =>
+      proof?.phase === "restoring" && !published ? null :
+        { ...verifiedBuild(2), openclawSourceSha: "d".repeat(40), payloadHash: "f".repeat(64) });
+    const run = createMigrateUserHandler(h.deps);
+    await expect(run(h.op, h.ctx)).resolves.toMatchObject({ success: false, error: expect.stringContaining("lost response before publication") });
+    expect(activationSaved).toBe(true);
+    await expect(run(h.op, h.ctx)).resolves.toMatchObject({ success: true });
+    expect(h.client.scheduler).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ phase: "activate", migrationId: "mig-op-1-declarations" }));
+    expect(vi.mocked(h.client.resumeFreshTarget).mock.calls.map(([request]) => request.phase)).toEqual([
+      "check-support", "ensure-process", "activate", "check-support", "activate",
+    ]);
+    expect(h.rebuild.recordTargetProgress).toHaveBeenLastCalledWith(expect.anything(), "serving");
+    expect(h.client.restoreTarget).not.toHaveBeenCalled();
   });
 
   it("resumes the source and releases the held candidate when final save changes the approved data", async () => {

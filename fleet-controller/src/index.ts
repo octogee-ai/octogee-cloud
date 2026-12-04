@@ -191,7 +191,7 @@ import { createMigrateUserHandler, type MigrateUserDeps } from "./handlers/migra
 import { createDurableRebuildRollbackHandler } from "./lib/durable-rebuild-rollback.js";
 import { createCentralOpenClawRuntimeComparison } from "./lib/central-openclaw-runtime.js";
 import { immutableImageDigest, observedRebuildCandidateBuild, readVerifiedGatewayOpenClawBuild } from "./lib/verified-openclaw-build.js";
-import { assertDurableRebuildRollbackClaimable, hasDurableRebuildRollback, assertPlannedRebuildReclaim, normalizeDurableConfigOmissions, reserveDurableRebuild, readDurableRebuildCandidateHome, readDurableRebuildProgress, readSharedRebuildAgentIds, saveDurableRebuild, setDurableRebuildSourceAdmission } from "@octogee/core/durable-user-rebuild";
+import { assertDurableRebuildRollbackClaimable, hasDurableRebuildRollback, assertPlannedRebuildReclaim, normalizeDurableConfigOmissions, recordDurableRebuildTargetProgress, reserveDurableRebuild, readDurableRebuildCandidateHome, readDurableRebuildProgress, readSharedRebuildAgentIds, saveDurableRebuild, setDurableRebuildSourceAdmission } from "@octogee/core/durable-user-rebuild";
 import { createPlannedRebuildWriters } from "./lib/planned-rebuild-writers.js";
 import type { NativeReturnBackupReaders, NativeReturnVerifiedBackup } from "./lib/held-native-return-backup.js";
 import type { ReconcileHeldNativeOfflineSource } from "./lib/held-native-return-worker.js";
@@ -3466,6 +3466,7 @@ async function buildHandlers(
           throw new Error("durable rebuild target has not proven fresh runtime stores");
         }
       },
+      recordTargetProgress: (input, phase) => recordDurableRebuildTargetProgress(store, input, phase, Date.now()),
     } } : {}),
     reconcileHeldNativeReturn: fleetOps.reconcileHeldNativeReturn,
     reconcileHeldNativeOfflineReturn: fleetOps.reconcileHeldNativeOfflineReturn,

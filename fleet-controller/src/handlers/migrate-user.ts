@@ -125,6 +125,7 @@ interface PlannedRebuildDeps {
   }) => Promise<void>;
   excludeAndReserve: (input: DurableRebuildRequest, source: DurableRebuildWriters["source"]) => Promise<DurableRebuildRestore>;
   verifyFreshStoreReceipt: (input: DurableRebuildRequest) => Promise<void>;
+  recordTargetProgress: (input: DurableRebuildRequest, phase: "scheduler-activated" | "serving") => Promise<void>;
 }
 
 type AutomaticSharedSelection = {
@@ -2948,6 +2949,8 @@ function plannedRestoreAuthorityMatches(authority: FleetBrokerUserRestoreAuthori
   ].every(Boolean));
 }
 
+type PlannedBuilderSchedulePlan = ReturnType<typeof planDisklessScheduleRecovery>;
+
 async function checkpointPlannedSource(
   deps: MigrateUserDeps, rebuild: PlannedRebuildDeps, input: DurableRebuildRequest,
   ctx: OperationContext, { writers, trackFence }: { writers: DurableRebuildWriters; trackFence: (possible: boolean) => void },
@@ -3009,7 +3012,7 @@ async function restorePlannedTarget(
 
 async function stagePlannedBuilderSchedules(
   deps: MigrateUserDeps, client: MigrationClient, request: { migrationId: string; slug: string; gatewayId: string },
-  plan: ReturnType<typeof planDisklessScheduleRecovery>, schedulerMigrationId: string | undefined,
+  plan: PlannedBuilderSchedulePlan, schedulerMigrationId: string | undefined,
 ): Promise<void> {
   const agentIds = plan.native.agentIds;
   if (schedulerMigrationId === undefined) {
@@ -3070,8 +3073,19 @@ async function restorePlannedDestination(
       await waitForPlannedTargetBuild(deps, input, { phase: "resuming", authority, targetInstanceId: input.targetInstanceId, requireRestoredProcess: true });
     });
   }
+  await finishPlannedDestination(deps, rebuild, input, ctx, { client, recovery, plan });
+  return { targetRelease: input.targetRelease, heldSchedules: heldScheduleIds.length, configOmissions: input.approvedConfigOmissions };
+}
+
+async function finishPlannedDestination(deps: MigrateUserDeps, rebuild: PlannedRebuildDeps, input: DurableRebuildRequest,
+  ctx: OperationContext, { client, recovery, plan }: { client: MigrationClient; recovery: DurableRebuildRestore; plan: PlannedBuilderSchedulePlan },
+): Promise<void> {
+  const { uid, slug, fromGatewayId, toGatewayId: gatewayId, operationId } = input;
+  const migrationId = deps.genMigrationId(operationId);
+  const scheduleRequest = { migrationId, slug, gatewayId };
   await ctx.assertActiveClaim!(true);
   await rebuild.verifyFreshStoreReceipt(input);
+  await waitForPlannedTargetBuild(deps, input, { phase: "acknowledged", migrationId, uid, targetInstanceId: input.targetInstanceId });
   const scheduled = await deps.readScheduleTransfer(uid, migrationId);
   if (!scheduled || scheduled.migrationId !== migrationId || scheduled.slug !== slug ||
       scheduled.sourceGatewayId !== fromGatewayId || scheduled.targetGatewayId !== gatewayId) {
@@ -3080,24 +3094,35 @@ async function restorePlannedDestination(
   const schedulesPending = scheduled.restoredTo !== gatewayId || scheduled.restoredAt === undefined;
   const reauthorizeSchedules = () => reportNativeReturnStep(deps, ctx, "restore-durable-schedule-declarations", () =>
     recoverDisklessScheduleDeclarations(deps, { uid, slug, toGatewayId: gatewayId, migrationId }, client, plan));
-  if (schedulesPending) {
+  if (schedulesPending && recovery.schedulerActivated !== true) {
+    await ctx.assertActiveClaim!(true);
     await reportNativeReturnStep(deps, ctx, "ensure-fresh-target-process", () =>
       client.resumeFreshTarget({ ...scheduleRequest, assignmentEpoch: recovery.targetEpoch, phase: "ensure-process" }));
-    await reportNativeReturnStep(deps, ctx, ACTIVATE_SCHEDULER_STEP, () => client.scheduler({
+    const activation = await reportNativeReturnStep(deps, ctx, ACTIVATE_SCHEDULER_STEP, () => client.scheduler({
       ...scheduleRequest, migrationId: recovery.schedulerMigrationId ?? migrationId, phase: "activate",
     }));
+    if (recovery.schedulerMigrationId !== undefined) {
+      assertPlannedSchedulerActivation(activation, recovery.schedulerMigrationId, plan.native.agentIds);
+      await rebuild.recordTargetProgress(input, "scheduler-activated");
+    }
     if (recovery.schedulerMigrationId === undefined) await reauthorizeSchedules();
   }
   await ctx.assertActiveClaim!(true);
   await reportNativeReturnStep(deps, ctx, "release-target-ingress", () =>
     client.resumeFreshTarget({ ...scheduleRequest, assignmentEpoch: recovery.targetEpoch, phase: "activate" }));
   await waitForPlannedTargetBuild(deps, input, { phase: "restoring", migrationId });
-  if (schedulesPending && recovery.schedulerMigrationId !== undefined) {
+  if (recovery.schedulerMigrationId !== undefined) {
     await ctx.assertActiveClaim!(true);
-    await reauthorizeSchedules();
+    await rebuild.recordTargetProgress(input, "serving");
+    if (schedulesPending) await reauthorizeSchedules();
   }
-  return { targetRelease: input.targetRelease, heldSchedules: heldScheduleIds.length,
-    configOmissions: input.approvedConfigOmissions };
+}
+
+function assertPlannedSchedulerActivation(result: Awaited<ReturnType<MigrationClient["scheduler"]>>, migrationId: string, agentIds: readonly string[]) {
+  if (result.operationId !== migrationId || result.phase !== "activate" || !result.drained ||
+      !isDeepStrictEqual([...result.agentIds].sort(), [...agentIds].sort())) {
+    throw new Error("durable rebuild target scheduler did not confirm the activated declaration scope");
+  }
 }
 
 async function stageDisabledScheduleDeclarations(
@@ -3131,7 +3156,6 @@ async function runPlannedRebuild(deps: MigrateUserDeps, op: Operation, ctx: Oper
     });
     await ctx.assertActiveClaim!(true);
     if (!progress.reserved) await assertPlannedTargetBuild(deps, input, "held");
-    else if (!progress.restorePending) await assertPlannedTargetBuild(deps, input, "restoring");
     const recovery = await reportNativeReturnStep(deps, ctx, "exclude-source-and-reserve", () =>
       rebuild.excludeAndReserve(input, progress.writers.source));
     const output = await restorePlannedDestination(deps, rebuild, input, recovery, ctx);

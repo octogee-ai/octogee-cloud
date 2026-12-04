@@ -68,6 +68,7 @@ export interface DurableRebuildRestore {
     workspaceCommits: Readonly<Record<string, string>>;
     schedule: NativeScheduleCheckpoint;
     schedulerMigrationId?: string;
+    schedulerActivated?: true;
 }
 export declare function normalizeDurableConfigOmissions(value: unknown): RuntimeConfigRestoreOmission[] | null;
 export declare function readDurableRebuildRequest(op: Pick<OperationRecord, "id" | "startedAt" | "input">): DurableRebuildRequest;
@@ -95,6 +96,7 @@ export declare function saveDurableRebuild(store: PlatformStateStore, input: Dur
 }, now: number): Promise<void>;
 export declare function assertPlannedRebuildReclaim(tx: PlatformStateTransaction, op: Stored<OperationRecord>): Promise<void>;
 export declare function reserveDurableRebuild(store: PlatformStateStore, input: DurableRebuildRequest, excludedSource: DurableRebuildExcludedSource, now: number): Promise<DurableRebuildRestore>;
+export declare function recordDurableRebuildTargetProgress(store: PlatformStateStore, input: DurableRebuildRequest, phase: "scheduler-activated" | "serving", now: number): Promise<void>;
 type SharedRebuildRelease = DurableRebuildRequest["targetRelease"];
 type AutomaticSharedClaim = {
     operationId: string;
