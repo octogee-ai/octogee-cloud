@@ -43,7 +43,7 @@ function fixture() {
   return { root, runtime, pod, listClusterPods, read };
 }
 
-function bootingCandidate() {
+function dispatchedCandidate() {
   const h = fixture();
   const isolated = payload.profileImages!;
   if (!("isolated" in isolated)) throw new Error("isolated image is required");
@@ -71,31 +71,35 @@ function bootingCandidate() {
 }
 
 describe("dispatched Builder resume build proof", () => {
-  it("proves the exact private booting candidate under its active restore dispatch", async () => {
-    const h = bootingCandidate();
+  it.each(["booting", "ready"])("proves the exact private %s candidate only under its active restore dispatch", async status => {
+    const h = dispatchedCandidate();
+    Object.assign(h.runtime.heartbeat, { status });
     await expect(h.read(h.proof)).resolves.toMatchObject({ release: 2, openclawSourceSha });
     await expect(h.read({ phase: "held", migrationId: h.authority.migrationId })).resolves.toBeNull();
     await expect(h.read({ phase: "restoring", migrationId: h.authority.migrationId })).resolves.toBeNull();
     await expect(h.read()).resolves.toBeNull();
   });
   it.each([
-    (h: ReturnType<typeof bootingCandidate>) => { h.proof.targetInstanceId = "41"; },
-    (h: ReturnType<typeof bootingCandidate>) => { h.authority.assignmentEpoch += 1; },
-    (h: ReturnType<typeof bootingCandidate>) => { h.authority.fromGatewayId = "different-source"; },
-    (h: ReturnType<typeof bootingCandidate>) => { h.authority.uid = "different-owner"; },
-    (h: ReturnType<typeof bootingCandidate>) => { h.authority.migrationId = "different-operation"; },
-    (h: ReturnType<typeof bootingCandidate>) => Object.assign(h.runtime, { openclawHealthyBuild: "f".repeat(40) }),
-    (h: ReturnType<typeof bootingCandidate>) => Object.assign(h.runtime.heartbeat, { openclawProcess: { state: "unavailable" } }),
-    (h: ReturnType<typeof bootingCandidate>) => Object.assign(h.runtime.heartbeat, { status: "ready" }),
-    (h: ReturnType<typeof bootingCandidate>) => Object.assign(h.runtime.heartbeat, { configuredBuilder: { state: "claimed", generation: 3 } }),
-    (h: ReturnType<typeof bootingCandidate>) => Object.assign(h.runtime.heartbeat, { configStatus: { runtimeReady: false } }),
-    (h: ReturnType<typeof bootingCandidate>) => Object.assign(h.runtime.heartbeat, { mountedCustomers: ["alice"] }),
-    (h: ReturnType<typeof bootingCandidate>) => Object.assign(h.runtime.heartbeat, { migratingIn: ["alice"] }),
-    (h: ReturnType<typeof bootingCandidate>) => { h.observed.containers[1]!.digests = [`registry.example/gateway-edge@sha256:${"e".repeat(64)}`]; },
-  ])("rejects inconsistent booting candidate evidence", async change => {
-    const h = bootingCandidate();
-    change(h);
-    await expect(h.read(h.proof)).resolves.toBeNull();
+    (h: ReturnType<typeof dispatchedCandidate>) => { h.proof.targetInstanceId = "41"; },
+    (h: ReturnType<typeof dispatchedCandidate>) => { h.authority.assignmentEpoch += 1; },
+    (h: ReturnType<typeof dispatchedCandidate>) => { h.authority.fromGatewayId = "different-source"; },
+    (h: ReturnType<typeof dispatchedCandidate>) => { h.authority.uid = "different-owner"; },
+    (h: ReturnType<typeof dispatchedCandidate>) => { h.authority.migrationId = "different-operation"; },
+    (h: ReturnType<typeof dispatchedCandidate>) => Object.assign(h.runtime, { openclawHealthyBuild: "f".repeat(40) }),
+    (h: ReturnType<typeof dispatchedCandidate>) => Object.assign(h.runtime.heartbeat, { openclawProcess: { state: "unavailable" } }),
+    (h: ReturnType<typeof dispatchedCandidate>) => Object.assign(h.runtime.heartbeat, { status: "failed" }),
+    (h: ReturnType<typeof dispatchedCandidate>) => Object.assign(h.runtime.heartbeat, { configuredBuilder: { state: "claimed", generation: 3 } }),
+    (h: ReturnType<typeof dispatchedCandidate>) => Object.assign(h.runtime.heartbeat, { configStatus: { runtimeReady: false } }),
+    (h: ReturnType<typeof dispatchedCandidate>) => Object.assign(h.runtime.heartbeat, { mountedCustomers: ["alice"] }),
+    (h: ReturnType<typeof dispatchedCandidate>) => Object.assign(h.runtime.heartbeat, { migratingIn: ["alice"] }),
+    (h: ReturnType<typeof dispatchedCandidate>) => { h.observed.containers[1]!.digests = [`registry.example/gateway-edge@sha256:${"e".repeat(64)}`]; },
+  ])("rejects inconsistent dispatched candidate evidence regardless of readiness", async change => {
+    for (const status of ["booting", "ready"]) {
+      const h = dispatchedCandidate();
+      Object.assign(h.runtime.heartbeat, { status });
+      change(h);
+      await expect(h.read(h.proof)).resolves.toBeNull();
+    }
   });
 
 });

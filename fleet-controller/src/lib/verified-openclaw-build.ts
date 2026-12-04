@@ -75,7 +75,7 @@ function candidateMatchesRelease(
   ].every(Boolean);
 }
 
-function reservedBootingCandidateMatches(
+function reservedUnmountedCandidateMatches(
   root: GatewayRoot, runtime: FleetRegistryRecord, build: VerifiedOpenClawBuild,
   candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>, options: ReservedRebuildProof,
 ): boolean {
@@ -87,7 +87,8 @@ function reservedBootingCandidateMatches(
     candidate.sourceGatewayId === authority.fromGatewayId, candidate.sourceAssignmentEpoch + 1 === authority.assignmentEpoch,
     root.gatewayId === authority.gatewayId, authority.phase === "dispatched", authority.freshRuntimeStores === true,
     authority.migrationId === `mig-${authority.operationId}`,
-    heartbeat.status === "booting", heartbeat.openclawProcess == null, heartbeat.configStatus?.runtimeReady === true,
+    heartbeat.status === "booting" || heartbeat.status === "ready",
+    heartbeat.openclawProcess == null, heartbeat.configStatus?.runtimeReady === true,
     runtime.openclawHealthyBuild === build.openclawSourceSha,
     heartbeat.mountedCustomers.length === 0, !heartbeat.migratingIn?.length,
   ].every(Boolean);
@@ -97,7 +98,7 @@ function candidateProcessMatches(
   root: GatewayRoot, runtime: FleetRegistryRecord, build: VerifiedOpenClawBuild,
   candidate: NonNullable<ReturnType<typeof readDurableRebuildCandidateHome>>, options: RebuildProof,
 ): boolean {
-  if (options.phase === "resuming") return reservedBootingCandidateMatches(root, runtime, build, candidate, options);
+  if (options.phase === "resuming") return reservedUnmountedCandidateMatches(root, runtime, build, candidate, options);
   const process = runtime.heartbeat.openclawProcess;
   const users = runtime.heartbeat.mountedCustomers;
   if (options.phase === "restoring") {
