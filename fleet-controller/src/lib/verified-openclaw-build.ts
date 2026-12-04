@@ -55,7 +55,8 @@ function freshStartedHeartbeat(runtime: FleetRegistryRecord, now: number): boole
     startedAt != null && startedAt <= heartbeatAt && startedAt >= (runtime.vm?.startedAt ?? 0);
 }
 
-type ReservedRebuildProof = { phase: "resuming"; authority: FleetBrokerUserRestoreAuthority; targetInstanceId: string; boundFreshStores?: boolean };
+type ReservedRebuildProof = { phase: "resuming"; authority: FleetBrokerUserRestoreAuthority; targetInstanceId: string;
+  boundFreshStores?: boolean; requireRestoredProcess?: true };
 export type RebuildProof = { phase: "held" | "restoring"; migrationId?: string } | ReservedRebuildProof;
 
 function candidateMatchesRelease(
@@ -82,8 +83,9 @@ function reservedUnmountedCandidateMatches(
   const { authority, targetInstanceId } = options;
   const { heartbeat } = runtime;
   const process = heartbeat.openclawProcess;
-  const privateProcess = process == null || (options.boundFreshStores === true && heartbeat.status === "ready" &&
-    process.state === "serving" && process.migrationId === authority.migrationId);
+  const privateProcess = process == null ? options.requireRestoredProcess !== true :
+    options.boundFreshStores === true && heartbeat.status === "ready" &&
+      process.state === "serving" && process.migrationId === authority.migrationId;
   return [
     candidate.phase === "preparing", candidate.instanceId === targetInstanceId,
     root.allocation?.claimedByUid === authority.uid, root.builderSlug === authority.slug,

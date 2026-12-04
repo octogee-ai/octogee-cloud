@@ -88,6 +88,7 @@ const ACTIVATE_SCHEDULER_STEP = "activate-scheduler";
 const TARGET_VERIFY_STEP = "verify-target";
 const RELEASED_ISOLATED_TARGET_ERROR = "User activation target released before cutover; source recovery required";
 const DEFAULT_AGENT_ATTACH_POLL_MS = 5_000;
+const BUILDER_BUILD_OBSERVATION_TIMEOUT_MS = 90_000;
 export const FRESH_TARGET_CONFIG_COMMIT_WAIT_MS = 120_000;
 const TARGET_CONFIG_COMMIT_POLL_MS = 5_000;
 
@@ -2924,6 +2925,18 @@ async function assertPlannedTargetBuild(deps: MigrateUserDeps, input: DurableReb
   }
 }
 
+async function waitForPlannedTargetBuild(deps: MigrateUserDeps, input: DurableRebuildRequest, proof: RebuildProof): Promise<void> {
+  const target = input.targetRelease;
+  const deadline = deps.now() + BUILDER_BUILD_OBSERVATION_TIMEOUT_MS;
+  for (;;) {
+    const build = await deps.readOpenClawBuild(input.toGatewayId, target.release, false, proof);
+    if (build?.openclawSourceSha === target.openclawSourceSha && build.payloadHash === target.payloadHash) return;
+    const remaining = deadline - deps.now();
+    if (build || remaining <= 0) throw new Error("durable rebuild target does not prove the selected OpenClaw build");
+    await deps.sleep(Math.min(DEFAULT_AGENT_ATTACH_POLL_MS, remaining));
+  }
+}
+
 function plannedRestoreAuthorityMatches(authority: FleetBrokerUserRestoreAuthority | undefined, input: DurableRebuildRequest,
   migrationId: string, targetEpoch: number,
 ): authority is FleetBrokerUserRestoreAuthority {
@@ -3054,12 +3067,11 @@ async function restorePlannedDestination(
       await reportNativeReturnStep(deps, ctx, "stage-durable-scheduler", () =>
         stagePlannedBuilderSchedules(deps, client, scheduleRequest, plan, recovery.schedulerMigrationId));
       await reportNativeReturnStep(deps, ctx, TARGET_VERIFY_STEP, () => verifyNativeReturnTarget(deps, { toGatewayId: gatewayId, slug, migrationId, allowUnready: true }));
-      await assertPlannedTargetBuild(deps, input, "restoring");
+      await waitForPlannedTargetBuild(deps, input, { phase: "resuming", authority, targetInstanceId: input.targetInstanceId, requireRestoredProcess: true });
     });
   }
   await ctx.assertActiveClaim!(true);
   await rebuild.verifyFreshStoreReceipt(input);
-  await assertPlannedTargetBuild(deps, input, "restoring");
   const scheduled = await deps.readScheduleTransfer(uid, migrationId);
   if (!scheduled || scheduled.migrationId !== migrationId || scheduled.slug !== slug ||
       scheduled.sourceGatewayId !== fromGatewayId || scheduled.targetGatewayId !== gatewayId) {
@@ -3079,6 +3091,7 @@ async function restorePlannedDestination(
   await ctx.assertActiveClaim!(true);
   await reportNativeReturnStep(deps, ctx, "release-target-ingress", () =>
     client.resumeFreshTarget({ ...scheduleRequest, assignmentEpoch: recovery.targetEpoch, phase: "activate" }));
+  await waitForPlannedTargetBuild(deps, input, { phase: "restoring", migrationId });
   if (schedulesPending && recovery.schedulerMigrationId !== undefined) {
     await ctx.assertActiveClaim!(true);
     await reauthorizeSchedules();

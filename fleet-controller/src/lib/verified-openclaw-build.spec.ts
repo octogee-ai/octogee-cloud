@@ -92,6 +92,15 @@ describe("dispatched Builder resume build proof", () => {
     await expect(h.read(anchored)).resolves.toBeNull();
   });
 
+  it("requires the exact held deployment to have its restored native process before cutover", async () => {
+    const h = dispatchedCandidate();
+    const proof = { ...h.proof, requireRestoredProcess: true as const };
+    await expect(h.read({ ...proof, boundFreshStores: true })).resolves.toBeNull();
+    Object.assign(h.runtime.heartbeat, { status: "ready", openclawProcess: { state: "serving", migrationId: h.authority.migrationId } });
+    await expect(h.read(proof)).resolves.toBeNull();
+    await expect(h.read({ ...proof, boundFreshStores: true })).resolves.toMatchObject({ release: 2, openclawSourceSha });
+  });
+
   it.each([
     (h: ReturnType<typeof dispatchedCandidate>) => { h.proof.targetInstanceId = "41"; },
     (h: ReturnType<typeof dispatchedCandidate>) => { h.authority.assignmentEpoch += 1; },

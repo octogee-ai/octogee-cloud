@@ -3363,6 +3363,29 @@ describe("planned durable rebuild", () => {
     expect(h.deps.readOpenClawBuild).toHaveBeenCalledWith("gw-green", 2, false, { phase: "restoring", migrationId: "mig-op-1" });
   });
 
+  it("proves the privately restored process before acknowledgement and waits for the serving roster after publication", async () => {
+    const h = fixture();
+    const reserve = vi.mocked(h.rebuild.excludeAndReserve).getMockImplementation()!;
+    vi.mocked(h.rebuild.excludeAndReserve).mockImplementation(async (...args) => ({ ...await reserve(...args), schedulerMigrationId: "mig-op-1-declarations" }));
+    const build = { ...verifiedBuild(2), openclawSourceSha: "d".repeat(40), payloadHash: "f".repeat(64) };
+    let servingReads = 0;
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (_id, _release, _held, proof) => {
+      if (h.order.includes("fresh-stores") && !h.order.includes("restore-acknowledged")) {
+        if (proof?.phase !== "resuming" || !proof.requireRestoredProcess) return null;
+        h.order.push("private-process-verified");
+      }
+      if (h.order.includes("restore-acknowledged") && proof?.phase === "restoring") {
+        if (!h.order.includes("resume-activate") || ++servingReads === 1) return null;
+        h.order.push("serving-build-verified");
+      }
+      return build;
+    });
+    await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({ success: true });
+    expect(servingReads).toBe(2);
+    expect(h.order.slice(-11)).toEqual(["restore-fenced", "fresh-stores", "abort", "stage", "private-process-verified",
+      "restore-acknowledged", "fresh-stores", "resume-ensure-process", "activate", "resume-activate", "serving-build-verified"]);
+  });
+
   it("replaces the exact legacy stage with disabled declarations and reauthorizes only after serving", async () => {
     const h = fixture();
     const agentId = "octogee-alice-coach";
