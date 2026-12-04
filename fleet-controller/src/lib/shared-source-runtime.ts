@@ -15,7 +15,13 @@ import { isReleasePayload, type ReleasePayload } from '@octogee/shared/types/gat
 type Row = UntypedRecord;
 type ReleaseAuthority = Pick<CentralReleaseAuthority, 'resolveManifest'>;
 type Deps = SharedPodRecoveryDeps & { releaseAuthority?: ReleaseAuthority };
-interface SourceRecovery extends SharedSourceRecoveryAuthority { sourceSha: string; images: Record<string, string>; payload?: ReleasePayload; supersede?: SharedSourceRecoverySupersession }
+interface SourceRecovery extends SharedSourceRecoveryAuthority {
+  sourceSha: string;
+  images: Record<string, string>;
+  payload?: ReleasePayload;
+  supersede?: SharedSourceRecoverySupersession;
+  pairedRelease?: { sourceSha: string; payload: ReleasePayload };
+}
 const object = (value: unknown): Row => value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {};
 
 function assertSourceRecoveryPayload(input: Row): void {
@@ -26,12 +32,22 @@ function assertSourceRecoveryPayload(input: Row): void {
   }
 }
 
-async function assertRegistryRecoveryBuild(input: Row, authority: ReleaseAuthority | undefined): Promise<void> {
-  if (!authority || !input.postgresAgentStores) throw new Error('source recovery build identity is unavailable');
-  const manifest = await authority.resolveManifest(input.sourceSha);
-  if (manifest.sourceSha !== input.sourceSha || !isDeepStrictEqual(input.payload, centralGatewayReleasePayload(manifest))) {
+async function assertRegistryRecoveryBuild(sourceSha: string, payload: unknown, authority: ReleaseAuthority | undefined): Promise<void> {
+  if (!authority || !isReleasePayload(payload)) throw new Error('source recovery build identity is unavailable');
+  const manifest = await authority.resolveManifest(sourceSha);
+  if (manifest.sourceSha !== sourceSha || !isDeepStrictEqual(payload, centralGatewayReleasePayload(manifest))) {
     throw new Error('source recovery payload does not match the immutable Gateway release');
   }
+}
+
+async function assertRegistryRecoveryPair(input: Row, authority: ReleaseAuthority | undefined): Promise<void> {
+  const { sourceSha, payload } = object(input.pairedRelease);
+  if (!input.postgresAgentStores || typeof sourceSha !== 'string' || !/^[a-f0-9]{40}$/.test(sourceSha) ||
+      sourceSha === input.sourceSha || !isReleasePayload(payload) || !payload.openclawSourceSha ||
+      payload.openclawSourceSha !== input.payload?.openclawSourceSha) {
+    throw new Error('source recovery and paired releases require the same immutable OpenClaw build');
+  }
+  await assertRegistryRecoveryBuild(sourceSha, payload, authority);
 }
 
 export async function resolveSharedSourceRecovery(
@@ -45,7 +61,11 @@ export async function resolveSharedSourceRecovery(
   assertRecoveryImages(object(input.images), input.sourceSha, release);
   if (Object.keys(object(input.images)).length !== 2) throw new Error('source recovery image surface is invalid');
   assertSourceRecoveryPayload(input);
-  if (input.sourceSha !== deployedSha) await assertRegistryRecoveryBuild(input, authority);
+  if (input.sourceSha !== deployedSha || input.pairedRelease !== undefined) {
+    if (!input.postgresAgentStores) throw new Error('source recovery build identity is unavailable');
+    await assertRegistryRecoveryBuild(input.sourceSha, input.payload, authority);
+  }
+  if (input.pairedRelease !== undefined) await assertRegistryRecoveryPair(input, authority);
   return input as SourceRecovery;
 }
 async function authority(tx: PlatformStateTransaction, op: Operation, input: SourceRecovery): Promise<Stored<GatewayRoot>> {
@@ -86,8 +106,8 @@ export async function reserveSharedSourceRecovery(deps: Deps, op: Operation, inp
   await deps.store.transaction({ label: 'shared-source-runtime.reserve' }, async tx => {
     const root = await authority(tx, op, input);
     const existing = root.runtimeRestartFence;
-    if (input.sourceSha !== deps.sourceSha && existing?.attemptId !== op.id) {
-      await assertPairedSharedRecoveryRelease(tx, root, input.payload!, (deps.now ?? Date.now)());
+    if ((input.sourceSha !== deps.sourceSha || input.pairedRelease) && existing?.attemptId !== op.id) {
+      await assertPairedSharedRecoveryRelease(tx, root, input.pairedRelease?.payload ?? input.payload!, (deps.now ?? Date.now)());
     }
     if (existing !== undefined) {
       if (existing.attemptId === op.id) { assertOwnedFence(existing, op, input, pod); return; }

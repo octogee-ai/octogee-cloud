@@ -3,7 +3,7 @@ import { SharedHeldReturnMaintenanceConflict } from "./shared-held-return-mainte
 export { archivedSchedulerSourceImage, archiveSchedulerCustodyMatches, enqueueParkedHomeArchive, isAuthorizedHomeArchiveOrigin, planArchiveAfterBackupRelease, planReturnedHomeArchive, readParkedHomeArchiveGrant, resolveParkedHomeArchiveGrant, retainedBootPreservesScheduler, simpleHomePreparation } from "./parked-home-archive.js";
 import { bindHeldNativeStoppedOriginal, HeldNativeReturnConflict, recordHeldNativeOriginalRestart, requestHeldNativeReturnRepair, reserveHeldNativeOfflineSource, reserveNativeReturnTargetDrain } from "./held-native-return-repair.js";
 import { migrationCancellationDeferred } from "./fleet-state.js";
-import { readSharedSourceRecoveryAuthority, readSharedSourceRecoverySupersession, SharedSourceRecoveryConflict } from "./shared-source-recovery.js";
+import { assertPairedSharedRecoveryRelease, readSharedSourceRecoveryAuthority, readSharedSourceRecoverySupersession, SharedSourceRecoveryConflict } from "./shared-source-recovery.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { GATEWAY_IMAGE_PROFILES, GATEWAY_PROFILES, NEW_GATEWAY_ID_REQUIREMENT, isValidNewGatewayId, isGatewayClass, isGatewayProfile, resolveGatewayClass, resolveGatewayImageProfile, resolveGatewayRuntime, isGatewayRuntime, deriveGatewayIdentity, } from "@octogee/shared/types/glm";
@@ -1424,10 +1424,26 @@ function validRecoverySupersession(body) {
         !body.supersedeRecoveryId.includes("/"));
 }
 function validSourceRecoveryBody(body) {
-    const predecessorId = body.supersedeRecoveryId;
+    const predecessorId = body.supersedeRecoveryId, pairedSourceSha = body.pairedSourceSha;
     return typeof body.sourceSha === "string" && /^[a-f0-9]{40}$/.test(body.sourceSha) &&
-        Object.keys(body).every(key => ["sourceSha", "supersedeRecoveryId"].includes(key)) &&
+        Object.keys(body).every(key => ["sourceSha", "supersedeRecoveryId", "pairedSourceSha"].includes(key)) &&
+        (pairedSourceSha === undefined || (typeof pairedSourceSha === "string" && /^[a-f0-9]{40}$/.test(pairedSourceSha) && pairedSourceSha !== body.sourceSha)) &&
         (predecessorId === undefined || (typeof predecessorId === "string" && Boolean(predecessorId) && !predecessorId.includes("/")));
+}
+async function readRecoveryPairedRelease(store, authority, gatewayId, sourceSha, recoveryPayload) {
+    if (sourceSha === undefined)
+        return undefined;
+    const payload = centralGatewayReleasePayload(await centralManifestForSourceSha(authority, sourceSha));
+    if (!recoveryPayload.openclawSourceSha || payload.openclawSourceSha !== recoveryPayload.openclawSourceSha) {
+        throw new SharedSourceRecoveryConflict("source recovery and paired releases require the same immutable OpenClaw build");
+    }
+    await store.transaction({ label: "admin.fleet.recoverSourcePair", readOnly: true }, async (transaction) => {
+        const root = await transaction.gateways.roots.get(gatewayId);
+        if (!root)
+            throw new SharedSourceRecoveryConflict("source recovery gateway authority is unavailable");
+        await assertPairedSharedRecoveryRelease(transaction, root, payload, Date.now());
+    });
+    return { sourceSha, payload };
 }
 function validRestoreRecoveryBody(body) {
     return typeof body.sourceSha === "string" && /^[a-f0-9]{40}$/.test(body.sourceSha) &&
@@ -3669,6 +3685,7 @@ export function addAdminFleetRoutes(router, deps) {
     router.post("/gateways/:id/recover-source", async (req, res, next) => {
         try {
             const gatewayId = req.params.id, body = req.body ?? {}, sourceSha = body.sourceSha, predecessorId = body.supersedeRecoveryId;
+            const pairedSourceSha = body.pairedSourceSha;
             if (!validSourceRecoveryBody(body)) {
                 res.status(400).json({ error: "sourceSha is required" });
                 return;
@@ -3683,6 +3700,7 @@ export function addAdminFleetRoutes(router, deps) {
             const { source, supersede } = captured;
             const manifest = await centralManifestForSourceSha(deps.releaseAuthority, sourceSha);
             const payload = centralGatewayReleasePayload(manifest);
+            const pairedRelease = await readRecoveryPairedRelease(store, deps.releaseAuthority, gatewayId, pairedSourceSha, payload);
             if (supersede) {
                 const priorPayload = centralGatewayReleasePayload(await centralManifestForSourceSha(deps.releaseAuthority, supersede.input.sourceRecovery.sourceSha));
                 const priorImages = { gateway: `${priorPayload.imageRepository}:${priorPayload.imageTag}`,
@@ -3691,7 +3709,8 @@ export function addAdminFleetRoutes(router, deps) {
                     throw new SharedSourceRecoveryConflict("source recovery predecessor immutable build changed");
                 }
             }
-            const input = { gatewayId, sourceRecovery: { sourceSha, ...source, ...(source.postgresAgentStores ? { payload } : {}), ...(supersede ? { supersede } : {}), images: {
+            const input = { gatewayId, sourceRecovery: { sourceSha, ...source, ...(source.postgresAgentStores ? { payload } : {}),
+                    ...(supersede ? { supersede } : {}), ...(pairedRelease ? { pairedRelease } : {}), images: {
                         gateway: `${payload.imageRepository}:${payload.imageTag}`,
                         "gateway-edge": `${payload.gatewayEdgeImage.imageRepository}:${payload.gatewayEdgeImage.imageTag}`,
                     } } };
