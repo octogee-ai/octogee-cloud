@@ -457,6 +457,12 @@ vi.mock("../lib/mattermost-routing-activation.js", () => ({
   stopStaleMattermostRoutingAccounts: routingActivationMocks.stopStale,
 }));
 
+const freshRuntimeStoreMocks = vi.hoisted(() => ({ prepare: vi.fn() }));
+vi.mock("../lib/fresh-runtime-stores.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../lib/fresh-runtime-stores.js")>(),
+  prepareFreshRuntimeUserAgentAnchors: freshRuntimeStoreMocks.prepare,
+}));
+
 function mkClient(overrides: Partial<FleetBrokerClient> = {}): FleetBrokerClient {
   return {
     assignedUsers: vi.fn(async () => []),
@@ -5534,6 +5540,64 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
     expect(events).toEqual(["patch", "remove-secret"]);
   });
 
+  it.each(["admitted", "unapplied", "shared"] as const)(
+    "scopes Native bootstrap suppression to the fresh isolated roster (%s)",
+    async (mode) => {
+      const isolated = mode !== "shared";
+      vi.stubEnv("GATEWAY_CLASS", isolated ? "isolated" : "shared");
+      if (isolated) stubUserClaim("alice");
+      const expectedSystemConfigCommit = "a".repeat(40);
+      const gatewayId = "alice-user";
+      const snapshot = aliceSnapshot({
+        gatewayId, status: "complete", runtimeMutationFenced: true,
+        restoreAuthority: { uid: "uid-alice", slug: "alice", gatewayId, fromGatewayId: "source",
+          migrationId: "rebuild", assignmentEpoch: 1, operationId: "operation", attemptId: "attempt",
+          phase: "dispatched", claimStartedAt: 1, dispatchedAt: 2, dispatchClaimStartedAt: 1,
+          freshRuntimeStores: true, expectedSystemConfigCommit },
+      });
+      const initial = { agents: { entries: {}, defaults: { skipBootstrap: false } },
+        cron: { enabled: false }, channels: { mattermost: { enabled: false, accounts: {} } } };
+      let current = structuredClone(initial);
+      freshRuntimeStoreMocks.prepare.mockResolvedValueOnce({ report: vi.fn() });
+      const agentsCreate = vi.fn(async () => { throw new Error(`Native saw skipBootstrap=${current.agents.defaults.skipBootstrap}`); });
+      const configPatch = vi.fn(async (patch: object) => {
+        if (mode === "admitted") current = mergePatch(current, patch) as typeof initial;
+        return { ok: true };
+      });
+      const rpc = mkGatewayRpc({ ...rosterRpc(initial), agentsCreate,
+        configGet: vi.fn(async () => configSnapshot(structuredClone(current))),
+        configPatch, configPatchAndWaitForChange: configPatch,
+      });
+      if (isolated) patchMocks.applyConfigPatch.mockImplementationOnce(realApplyConfigPatch);
+      const adapter = buildBrokeredLifecycleAdapter({
+        client: mkClient({ userSnapshot: vi.fn(async () => snapshot) }),
+        rpc, log: vi.fn(), isIsolatedGateway: () => isolated,
+      });
+
+      const mount = adapter.applyAddUserConfigPatch(snapshot, null, {
+        expectedSystemConfigCommit, freshRuntimeStores: true,
+        ...(isolated ? {} : { beforeRuntimePublish: async () => undefined }),
+      });
+      if (mode === "admitted") {
+        await expect(mount).rejects.toThrow("Native saw skipBootstrap=true");
+        expect(agentsCreate).toHaveBeenCalledTimes(1);
+      } else if (mode === "unapplied") {
+        await expect(mount).rejects.toThrow("Target Native did not apply pinned workspace bootstrap policy");
+        expect(agentsCreate).not.toHaveBeenCalled();
+      } else {
+        await expect(mount).rejects.toThrow("Native saw skipBootstrap=false");
+        expect(agentsCreate).toHaveBeenCalledTimes(1);
+      }
+      if (isolated) {
+        expect(configPatch).toHaveBeenCalledWith({ agents: { defaults: { skipBootstrap: true } } }, expect.anything(), undefined);
+      } else {
+        expect(configPatch).not.toHaveBeenCalled();
+      }
+      expect(current.cron.enabled).toBe(false);
+      expect(current.channels.mattermost.enabled).toBe(false);
+    },
+  );
+
   it("registers Mattermost before activating the first configured owner's routing after prelaunch", async () => {
     vi.stubEnv("GATEWAY_CLASS", "isolated");
     stubUserClaim("alice");
@@ -5551,6 +5615,7 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
       const patch = buildPatch(config);
       registered = patch.channels?.mattermost?.enabled === true;
       expect(patch.channels?.mattermost?.accounts).toHaveProperty("alice-coach");
+      expect(patch.agents?.defaults).not.toHaveProperty("skipBootstrap");
       return { mode: "rpc", attempts: 1 };
     });
     routingActivationMocks.activate.mockImplementationOnce(async () => {

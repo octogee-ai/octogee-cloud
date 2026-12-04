@@ -1755,6 +1755,9 @@ async function restoreBrokerUserConfigPreferences(
       Object.keys(projectedPreferencePatch(applied, project.config, agentIds, isolatedGateway)).length > 0) {
     throw new Error("Target runtime did not retain the projected preferences");
   }
+  if (isolatedGateway && opts.freshRuntimeStores && !nativeWorkspaceBootstrapDisabled(applied)) {
+    throw new Error("Target runtime did not retain pinned workspace bootstrap policy");
+  }
   if (isolatedGateway) recordDurableConfigProjection(OPENCLAW_DIR, slug, commit, agentIds, { config: applied, omissions: project.skipped });
   if (!isolatedGateway && opts.migrationId) {
     recordConfigRestoreOmissions(OPENCLAW_DIR, opts.migrationId, slug, commit, project.skipped);
@@ -1777,15 +1780,31 @@ function requiredRestoreMountToken(
   return defaultAgentPat;
 }
 
+function nativeWorkspaceBootstrapDisabled(config: unknown): boolean {
+  return asRecord(asRecord(asRecord(config)?.agents)?.defaults)?.skipBootstrap === true;
+}
+
+async function disableHeldNativeWorkspaceBootstrap(ctx: BrokerCtx, signal?: AbortSignal): Promise<void> {
+  await applyConfigPatch({
+    buildPatch: (current) => nativeWorkspaceBootstrapDisabled(current) ? {} : { agents: { defaults: { skipBootstrap: true } } },
+    logPrefix: "[restore] pinned workspace bootstrap policy",
+  }, { rpc: convergedConfigRpc(ctx), cache: ctx.configCache, signal });
+  if (!nativeWorkspaceBootstrapDisabled(await freshRosterConfig(ctx))) {
+    throw new Error("Target Native did not apply pinned workspace bootstrap policy");
+  }
+}
+
 async function prepareFreshBrokerMount(
   ctx: BrokerCtx, brokerSnapshot: FleetBrokerUserSnapshot, callOpts: AddUserConfigPatchOptions,
   { brokerAgentIds, isolatedGateway }: { brokerAgentIds: string[]; isolatedGateway: boolean },
 ) {
-  return callOpts?.freshRuntimeStores && brokerSnapshot.restoreAuthority
-    ? prepareFreshRuntimeUserAgentAnchors({
-      stateDir: resolveOpenClawStateDir(), authority: brokerSnapshot.restoreAuthority,
-      agentIds: brokerAgentIds, isolated: isolatedGateway, broker: ctx.client,
-    }) : undefined;
+  if (!callOpts?.freshRuntimeStores || !brokerSnapshot.restoreAuthority) return undefined;
+  const fresh = await prepareFreshRuntimeUserAgentAnchors({
+    stateDir: resolveOpenClawStateDir(), authority: brokerSnapshot.restoreAuthority,
+    agentIds: brokerAgentIds, isolated: isolatedGateway, broker: ctx.client,
+  });
+  if (isolatedGateway && ctx.isIsolatedGateway()) await disableHeldNativeWorkspaceBootstrap(ctx, callOpts.signal);
+  return fresh;
 }
 
 function configureMountEffects(input: BrokerUserMountConfig, fresh: boolean): BrokerUserMountConfig {
