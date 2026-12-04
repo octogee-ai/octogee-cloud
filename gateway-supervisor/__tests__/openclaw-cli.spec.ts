@@ -34,11 +34,11 @@ vi.mock("node:child_process", async importOriginal => {
     execFile: vi.fn((file: string, args: string[], options: ExecFileOptions,
       callback: (error: ExecFileException | null, stdout: Buffer, stderr: Buffer) => void) => {
       expect(file).toBe("/usr/local/bin/openclaw");
-      const explicitTimeouts = new Map([["configuredTimeout", 300_000], ["doctor", 420_000]]);
+      const explicitTimeouts = new Map([["configuredTimeout", 300_000]]);
       const testTimeout = explicitTimeouts.get(args[0]!) ?? 180_000;
-      expect(options.timeout).toBe(testTimeout);
+      if (args[0] !== "doctor") expect(options.timeout).toBe(testTimeout);
       expect(options).not.toHaveProperty("timeoutMs");
-      expect(options).not.toHaveProperty("sourceSchedulerDoctor");
+      expect(options).not.toHaveProperty("sourceDoctor");
       const child = real.execFile(process.execPath, ["-e", fixture, args[0]], { ...options, timeout: 2500, encoding: "buffer" }, (error, stdout, stderr) => {
         if (args[0] === "closedStdinSuccess" || args[0] === "closedStdinFailure") {
           child.stdin?.emit("error", Object.assign(new Error("private pipe detail"), { code: args[0] === "closedStdinSuccess" ? "EPIPE" : "ECONNRESET" }));
@@ -59,16 +59,20 @@ describe("noninteractive OpenClaw command", () => {
     await expect(runOpenClaw(["configuredTimeout"], { env: process.env, timeoutMs: 300_000 })).resolves.toEqual({ code: 0, stdout: "received EOF", stderr: "" });
   });
 
-  it("allows seven minutes only for the noninteractive source scheduler Doctor", async () => {
-    const args = ["doctor", "--fix", "--non-interactive"];
-    await expect(runOpenClaw(args, { env: process.env, timeoutMs: 420_000, sourceSchedulerDoctor: true }))
-      .resolves.toEqual({ code: 0, stdout: "received EOF", stderr: "" });
-    const calls = vi.mocked(execFile).mock.calls.length;
-    await expect(runOpenClaw(args, { env: process.env, timeoutMs: 420_000 })).rejects.toThrow("300000ms");
-    await expect(runOpenClaw(["doctor"], { env: process.env, timeoutMs: 420_000, sourceSchedulerDoctor: true })).rejects.toThrow("300000ms");
-    await expect(runOpenClaw(args, { env: process.env, timeoutMs: 420_001, sourceSchedulerDoctor: true })).rejects.toThrow("420000ms");
-    expect(vi.mocked(execFile).mock.calls).toHaveLength(calls);
-  });
+  it.each([["postgres", 360_000], ["scheduler", 420_000]] as const)(
+    "allows the %s budget only for the noninteractive source Doctor",
+    async (sourceDoctor, timeoutMs) => {
+      const args = ["doctor", "--fix", "--non-interactive"];
+      await expect(runOpenClaw(args, { env: process.env, timeoutMs, sourceDoctor }))
+        .resolves.toEqual({ code: 0, stdout: "received EOF", stderr: "" });
+      expect(execFile).toHaveBeenLastCalledWith("/usr/local/bin/openclaw", args, expect.objectContaining({ timeout: timeoutMs }), expect.any(Function));
+      const calls = vi.mocked(execFile).mock.calls.length;
+      await expect(runOpenClaw(args, { env: process.env, timeoutMs })).rejects.toThrow("300000ms");
+      await expect(runOpenClaw(["doctor"], { env: process.env, timeoutMs, sourceDoctor })).rejects.toThrow("300000ms");
+      await expect(runOpenClaw(args, { env: process.env, timeoutMs: timeoutMs + 1, sourceDoctor })).rejects.toThrow(`${timeoutMs}ms`);
+      expect(vi.mocked(execFile).mock.calls).toHaveLength(calls);
+    },
+  );
 
   it.each([0, -1, 300_001, Infinity, NaN, 1.5])("refuses invalid timeout %s before child spawn", async timeoutMs => {
     const calls = vi.mocked(execFile).mock.calls.length;

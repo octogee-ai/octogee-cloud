@@ -8,7 +8,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { readPostgresAgentAnchor, queryAgentStore, type PostgresAgentAnchor } from "@octogee/core/agent-postgres";
-import { runOpenClaw, SOURCE_SCHEDULER_DOCTOR_TIMEOUT_MS, type OpenClawCommand } from "./openclaw-cli.js";
+import { runOpenClaw, SOURCE_DOCTOR_TIMEOUT_MS, type OpenClawCommand } from "./openclaw-cli.js";
 import { readOpenClawFileSnapshot, readPostgresAnchorSnapshot, sameOpenClawFileSnapshot } from "./openclaw-file-snapshot.js";
 import { verifyGatewayStateAnchorInPostgres } from "./agent-anchor-record.js";
 
@@ -16,7 +16,6 @@ import { runWithSourceDoctorDiagnostics, type SourceDoctorDiagnosticContext } fr
 
 const DEFAULT_OPENCLAW_STATE_DIR = "/home/node/.openclaw";
 const UNMATCHED_ROUTE_AGENT_ID = "octogee-unmatched-route";
-const POSTGRES_DOCTOR_TIMEOUT_MS = 300_000;
 
 async function assertCanonicalSources(agentIds: string[], root: string): Promise<void> {
   for (const agentId of agentIds) {
@@ -374,7 +373,7 @@ export async function repairSourceDoctorAgentStores(agentIds: string[], input: P
       assertSourceAnchors(stores);
     });
     const result = await phase("postgres-doctor", () => run(["doctor", "--fix", "--non-interactive"], {
-      ...commandOptions, timeoutMs: POSTGRES_DOCTOR_TIMEOUT_MS,
+      ...commandOptions, timeoutMs: SOURCE_DOCTOR_TIMEOUT_MS.postgres, sourceDoctor: "postgres",
     }));
     if (!input.schedulerStateRecovery) await seal(result);
     await input.assertCurrent();
@@ -387,7 +386,7 @@ export async function repairSourceDoctorAgentStores(agentIds: string[], input: P
       assertSourceAnchors(stores);
       await assertSchedulerSourceRoster(stores, input, schedulerAnchor);
       const scheduler = await phase("source-scheduler-doctor", () => run(["doctor", "--fix", "--non-interactive"], {
-        env, timeoutMs: SOURCE_SCHEDULER_DOCTOR_TIMEOUT_MS, sourceSchedulerDoctor: true,
+        env, timeoutMs: SOURCE_DOCTOR_TIMEOUT_MS.scheduler, sourceDoctor: "scheduler",
       }));
       await seal(scheduler);
       await input.assertCurrent();
