@@ -94,6 +94,11 @@ export declare function readUserRestoreAuthoritySnapshot(deps: Pick<FleetStateDe
     slug: string;
     gatewayId: string;
 }): Promise<FleetBrokerUserRestoreAuthority | undefined>;
+export declare function hasBoundFreshBuilderRestoreStores(tx: PlatformStateTransaction, scope: {
+    authority: FleetBrokerUserRestoreAuthority;
+    targetInstanceId: string;
+    now: number;
+}): Promise<boolean>;
 export declare function beginUserRestore(deps: FleetStateDeps, input: UserRestoreInput, options?: {
     resume?: boolean;
 }): Promise<UserRestoreInput>;

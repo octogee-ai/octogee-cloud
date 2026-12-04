@@ -329,7 +329,7 @@ import {
   commitDisklessSharedRecovery,
   readDisklessActivationWriterExcluded,
   readDisklessSharedFreshPreflight,
-  readUserRestoreAuthoritySnapshot,
+  hasBoundFreshBuilderRestoreStores, readUserRestoreAuthoritySnapshot,
   markAssignmentState,
   markSharedSurgeForwardRecovery,
   rebindSharedSurgeForwardRecovery,
@@ -3549,11 +3549,19 @@ async function buildHandlers(
       compareInstalledOpenClaw: centralOpenClawRuntimeComparison,
       readSharedOpenClawLaunch: (pod: { name: string; uid: string }) => readSharedOpenClawLaunch(spawnKubectl, NAMESPACE, pod),
     } : {}),
-    readOpenClawBuild: (gatewayId, release, allowHeldTarget, rebuildTarget) => readVerifiedGatewayOpenClawBuild(store, gatewayId, release, {
-      listClusterPods: id => listSurgePods(spawnKubectl, NAMESPACE, id),
-      ...(allowHeldTarget ? { allowHeldTarget: true } : {}),
-      ...(rebuildTarget ? { rebuildTarget } : {}),
-    }),
+    readOpenClawBuild: (gatewayId, release, allowHeldTarget, rebuildTarget) => {
+      const listClusterPods = (id: string) => listSurgePods(spawnKubectl, NAMESPACE, id);
+      if (rebuildTarget?.phase !== "resuming") {
+        return readVerifiedGatewayOpenClawBuild(store, gatewayId, release, { listClusterPods, allowHeldTarget, rebuildTarget });
+      }
+      return store.transaction({ label: "planned-rebuild.prove-private-resume-build", readOnly: true }, async tx => {
+        const now = Date.now();
+        const boundFreshStores = await hasBoundFreshBuilderRestoreStores(tx, { ...rebuildTarget, now });
+        return readVerifiedGatewayOpenClawBuild(tx, gatewayId, release, {
+          listClusterPods, now, rebuildTarget: { ...rebuildTarget, boundFreshStores },
+        });
+      });
+    },
     commitCutover: async (commit) => {
       await commitCutoverAtomic(
         cutoverDeps,

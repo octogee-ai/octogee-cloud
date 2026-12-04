@@ -79,6 +79,19 @@ describe("dispatched Builder resume build proof", () => {
     await expect(h.read({ phase: "restoring", migrationId: h.authority.migrationId })).resolves.toBeNull();
     await expect(h.read()).resolves.toBeNull();
   });
+  it("admits a ready process with the same migration, empty mounts, and verified bound stores only for private retry", async () => {
+    const h = dispatchedCandidate();
+    Object.assign(h.runtime.heartbeat, { status: "ready", openclawProcess: { state: "serving", migrationId: h.authority.migrationId } });
+    const anchored = { ...h.proof, boundFreshStores: true };
+    await expect(h.read(anchored)).resolves.toMatchObject({ release: 2, openclawSourceSha });
+    await expect(h.read(h.proof)).resolves.toBeNull();
+    await expect(h.read({ phase: "held", migrationId: h.authority.migrationId })).resolves.toBeNull();
+    await expect(h.read({ phase: "restoring", migrationId: h.authority.migrationId })).resolves.toBeNull();
+    await expect(h.read()).resolves.toBeNull();
+    Object.assign(h.runtime.heartbeat, { openclawProcess: { state: "serving", migrationId: "different-operation" } });
+    await expect(h.read(anchored)).resolves.toBeNull();
+  });
+
   it.each([
     (h: ReturnType<typeof dispatchedCandidate>) => { h.proof.targetInstanceId = "41"; },
     (h: ReturnType<typeof dispatchedCandidate>) => { h.authority.assignmentEpoch += 1; },

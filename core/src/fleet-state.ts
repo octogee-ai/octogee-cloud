@@ -831,6 +831,44 @@ export async function readUserRestoreAuthoritySnapshot(
   });
 }
 
+function hasBoundStoreRoster(receipt: Data): boolean {
+  const { anchors, roster } = receipt;
+  if (!Array.isArray(anchors) || !anchors.length || !Array.isArray(roster) || anchors.length !== roster.length) return false;
+  const agentIds = anchors.map(raw => recordOrEmpty(raw).agentId);
+  return agentIds.every(id => typeof id === "string" && id.length > 0) &&
+    new Set(agentIds).size === agentIds.length && isDeepStrictEqual([...agentIds].sort(), [...roster].sort());
+}
+
+export async function hasBoundFreshBuilderRestoreStores(tx: PlatformStateTransaction, scope: {
+  authority: FleetBrokerUserRestoreAuthority; targetInstanceId: string; now: number;
+}): Promise<boolean> {
+  const { authority, targetInstanceId, now } = scope;
+  try {
+    const current = await readUserRestoreAuthority(tx, authority, now);
+    const { operation, gateway, user, assignment } = current;
+    const intent = recordOrEmpty(operation.restoreAttempt);
+    const request = recordOrEmpty(operation.input);
+    const fence = recordOrEmpty(user.fences.restoreFence);
+    const resumed = resumedRestoreIntent(current, authority);
+    const receipt = recordOrEmpty(intent.freshRuntimeStoreReceipt);
+    if (![
+      operationInputIsReservedRebuild(operation), gateway?.gatewayClass === "isolated", assignment.state === "migrating",
+      request.source === "operator-durable-rebuild", request.targetInstanceId === targetInstanceId, /^\d+$/.test(targetInstanceId),
+      authority.phase === "dispatched", authority.migrationId === `mig-${authority.operationId}`,
+      resumed.attemptId === authority.attemptId, resumed.dispatchClaimStartedAt === authority.dispatchClaimStartedAt,
+      authority.dispatchedAt === intent.dispatchedAt, intent.claimStartedAt === authority.claimStartedAt,
+      fence.claimStartedAt === authority.claimStartedAt, authority.freshRuntimeStores === true, intent.freshRuntimeStores === true,
+      typeof authority.expectedSystemConfigCommit === "string", intent.expectedSystemConfigCommit === authority.expectedSystemConfigCommit,
+      receipt.podUid === targetInstanceId, Number.isSafeInteger(receipt.reservedAt), Number.isSafeInteger(receipt.boundAt),
+      authority.dispatchedAt <= Number(receipt.reservedAt), Number(receipt.reservedAt) <= Number(receipt.boundAt), Number(receipt.boundAt) <= now,
+    ].every(Boolean)) return false;
+    return hasBoundStoreRoster(receipt);
+  } catch (error) {
+    if (error instanceof UserRestoreAuthorityUnavailableError || error instanceof MalformedRecordError) return false;
+    throw error;
+  }
+}
+
 function userRestoreOperationFence(input: UserRestoreInput) {
   return { status: ["running"] as const, startedAt: input.claimStartedAt };
 }
