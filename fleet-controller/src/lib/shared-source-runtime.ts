@@ -75,7 +75,7 @@ function assertOwnedFence(fence: Row, op: Operation, input: SourceRecovery, pod:
   }
   if (target.schedulerStateRecovery !== input.schedulerStateRecovery) throw new Error('source recovery scheduler custody changed');
 }
-async function reserve(deps: Deps, op: Operation, input: SourceRecovery, pod: Row, workload?: SourceRecoveryWorkload): Promise<void> {
+export async function reserveSharedSourceRecovery(deps: Deps, op: Operation, input: SourceRecovery, pod: Row, workload?: SourceRecoveryWorkload): Promise<void> {
   await deps.store.transaction({ label: 'shared-source-runtime.reserve' }, async tx => {
     const root = await authority(tx, op, input);
     const existing = root.runtimeRestartFence;
@@ -211,7 +211,7 @@ export async function recoverSharedSourceRuntime(deps: Deps, op: Operation, ctx:
   const workload = input.postgresAgentStores ? await captureSourceRecoveryWorkload(deps, gatewayId, pod,
     ownsPausedSourceWorkload(ownFence, op, input)) : undefined;
   await preflightNewPostgresSource({ deps, op, input, ctx, pod, ownFence });
-  await reserve(deps, op, input, pod, workload);
+  await reserveSharedSourceRecovery(deps, op, input, pod, workload);
   const saved = await dispatch(deps, op, input, pod);
   if (workload) await pinSourceRecoveryImages(deps, workload, input.images, saved.target.originalImages, async () => {
     await ctx.assertActiveClaim!();

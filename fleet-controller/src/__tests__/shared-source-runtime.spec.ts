@@ -1,7 +1,10 @@
 import { expect, it, vi } from "vitest";
 import { centralGatewayReleasePayload } from "@octogee/core/artifact-registry";
+import { readSharedSourceRecoveryAuthority } from "@octogee/core/shared-source-recovery";
+import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import type { Operation } from "@octogee/shared/types/glm";
-import { resolveSharedSourceRecovery } from "../lib/shared-source-runtime.js";
+import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
+import { reserveSharedSourceRecovery, resolveSharedSourceRecovery } from "../lib/shared-source-runtime.js";
 
 const manifest = {
   sourceSha: "c".repeat(40),
@@ -51,4 +54,54 @@ it.each(["source", "digest"])("refuses a registry manifest with a different %s",
   else returned.surfaces.gateway["octogee-gateway"] = "sha256:" + "e".repeat(64);
   await expect(resolveSharedSourceRecovery(op, oldBootstrapSha, payload, { resolveManifest: async () => returned }))
     .rejects.toThrow("does not match the immutable Gateway release");
+});
+
+it("checks the live paired release before reserving the source and resumes its own fence", async () => {
+  const now = 1000, source = "shared-source", target = "shared-target", owner = "owner";
+  const agentId = "octogee-owner-coach";
+  const root = { gatewayId: source, gatewayClass: "shared", ownerUid: null, builderSlug: null,
+    desiredStatus: "draining", liveRelease: 1, desiredRelease: 1, latestRelease: 1 };
+  const rows = new Map<string, Record<string, unknown>>([
+    [`gateways/${source}`, root],
+    [`gateways/${target}`, { ...root, gatewayId: target, desiredStatus: "running", addedBy: "automation" }],
+    [`gateways/${source}/assignments/${owner}`, { gatewayId: source, uid: owner, slug: owner, source: "onboarding",
+      state: "serving", epoch: 1, createdAt: 1, updatedAt: 1, updatedByOperationId: null }],
+    [`users/${owner}`, { username: owner, provisioning: { openclaw: { gatewayId: source, status: "complete" } } }],
+    [`users/${owner}/agentStores/${agentId}`, { agentId, gatewayId: source, assignmentEpoch: 1,
+      storeId: "00000000-0000-4000-8000-000000000001", schema: "agent_owner", recordedAt: 1 }],
+    [`gateways/${target}/releases/1`, { gatewayId: target, release: 1, payload, payloadHash: releasePayloadHash(payload) }],
+    ["glmControllerState/sharedPoolScaler", { schemaVersion: 1, actionSequence: 1, lastActionAt: 1,
+      replacements: [{ sourceGatewayId: source, targetGatewayId: target, updatedAt: 1 }] }],
+  ]);
+  const setReplacementReady = (ready: boolean) => rows.set(`glmGateways/${target}`, {
+    docKind: "runtime", gatewayId: target, release: 1, lifecycle: "serving",
+    heartbeat: { status: "ready", lastHeartbeatAt: now, mountedCustomers: [] },
+    kubernetes: { status: ready ? "ready" : "not-ready", totalPods: 1, readyPods: ready ? 1 : 0, observedAt: now },
+  });
+  const store = createDocumentFixtureStore(rows);
+  const captured = await store.transaction({ label: "test.capture", readOnly: true }, tx => readSharedSourceRecoveryAuthority(tx, source));
+  const input = { ...recovery, ...captured };
+  const operation = { ...op, input: { gatewayId: source, sourceRecovery: input } };
+  rows.set(`glmOperations/${op.id}`, operation);
+  const deps = { store, namespace: "test", sourceSha: oldBootstrapSha, runKubectl: vi.fn(), now: () => now };
+  const pod = { metadata: { uid: "source-pod-uid", name: "source-pod" }, spec: { containers: [
+    { name: "gateway", image: "old-gateway" }, { name: "gateway-edge", image: "old-edge" },
+  ] } };
+  const workload = { deploymentName: "source-deployment", deploymentUid: "deployment-uid",
+    replicaSetName: "source-replicaset", replicaSetUid: "replicaset-uid" };
+  const reserve = () => reserveSharedSourceRecovery(deps, operation, input, pod, workload);
+  const fence = async () => (await store.gateways.roots.get(source))?.runtimeRestartFence;
+
+  setReplacementReady(false);
+  await expect(reserve()).rejects.toThrow("ready paired Shared replacement");
+  expect(await fence()).toBeUndefined();
+
+  setReplacementReady(true);
+  await expect(reserve()).resolves.toBeUndefined();
+  const owned = await fence();
+  expect(owned).toMatchObject({ attemptId: operation.id, phase: "reserved" });
+
+  setReplacementReady(false);
+  await expect(reserve()).resolves.toBeUndefined();
+  expect(await fence()).toEqual(owned);
 });
