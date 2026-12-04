@@ -8,7 +8,7 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { readPostgresAgentAnchor, queryAgentStore, type PostgresAgentAnchor } from "@octogee/core/agent-postgres";
-import { runOpenClaw, type OpenClawCommand } from "./openclaw-cli.js";
+import { runOpenClaw, SOURCE_SCHEDULER_DOCTOR_TIMEOUT_MS, type OpenClawCommand } from "./openclaw-cli.js";
 import { readOpenClawFileSnapshot, readPostgresAnchorSnapshot, sameOpenClawFileSnapshot } from "./openclaw-file-snapshot.js";
 import { verifyGatewayStateAnchorInPostgres } from "./agent-anchor-record.js";
 
@@ -387,7 +387,7 @@ export async function repairSourceDoctorAgentStores(agentIds: string[], input: P
       assertSourceAnchors(stores);
       await assertSchedulerSourceRoster(stores, input, schedulerAnchor);
       const scheduler = await phase("source-scheduler-doctor", () => run(["doctor", "--fix", "--non-interactive"], {
-        env, timeoutMs: POSTGRES_DOCTOR_TIMEOUT_MS,
+        env, timeoutMs: SOURCE_SCHEDULER_DOCTOR_TIMEOUT_MS, sourceSchedulerDoctor: true,
       }));
       await seal(scheduler);
       await input.assertCurrent();
