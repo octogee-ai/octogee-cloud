@@ -1,0 +1,62 @@
+import { isDeepStrictEqual } from "node:util";
+import { immutableGuestImageRef } from "@octogee/core/isolated-gateway-lifecycle";
+import type { GatewayRoot, OperationRecord, PlatformStateStore } from "@octogee/core/platform-state";
+import type { ReleasePayload } from "@octogee/shared/types/gateway-releases";
+import type { SurgePod } from "../surge-user-handoff.js";
+
+export function receiptFields(value: unknown): Readonly<Record<string, unknown>> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+export function recoveredRolloutReceiptMatches(recovery: OperationRecord | null, rollout: OperationRecord): boolean {
+  if (recovery?.kind !== "restart-gateway" || recovery.status !== "succeeded") return false;
+  const receipt = recovery.sourceRuntimeRecovery;
+  const { gatewayId, targetRelease } = rollout.input;
+  if (!receipt || receipt.gatewayId !== gatewayId || recovery.input.gatewayId !== gatewayId ||
+      typeof receipt.podUid !== "string" || !receipt.podUid) return false;
+  const release = receiptFields(receipt.release);
+  return release.operationId === rollout.id && release.release === targetRelease && receiptFields(receipt.managementHealth).health === true;
+}
+
+function observedImage(reference: string | undefined) {
+  return reference ? immutableGuestImageRef(reference.replace(/^docker-pullable:\/\//, "")) : null;
+}
+
+function podRunsImage(pod: SurgePod, image: string): boolean {
+  return pod.gatewayContainerRunning === true && !pod.terminating && !pod.crashLooping &&
+    observedImage(pod.image) === image && observedImage(pod.observedGatewayImage) === image;
+}
+
+function evidenceMatchesPods(recovery: OperationRecord, sourcePod: SurgePod, target: ReleasePayload, image: string): boolean {
+  const receipt = receiptFields(recovery.sourceRuntimeRecovery);
+  const installed = receiptFields(receipt.installedImage);
+  const management = receiptFields(receipt.managementHealth);
+  const observed = typeof installed.gatewayImageId === "string" ? observedImage(installed.gatewayImageId) : null;
+  return receipt.podUid === sourcePod.uid && installed.podUid === sourcePod.uid && observed === image &&
+    management.attemptId === recovery.id && isDeepStrictEqual(receiptFields(recovery.input.sourceRecovery).payload, target);
+}
+
+function drainingRecoveredRoot(root: GatewayRoot | null): root is GatewayRoot {
+  return root !== null && root.gatewayClass === "shared" && root.desiredStatus === "draining" &&
+    !root.runtimeRestartFence && !root.retirementClaim && root.desiredRelease !== root.liveRelease;
+}
+
+export async function recoveredSharedSurgeBuildMatches(
+  store: Pick<PlatformStateStore, "journal">,
+  { root, target, healthyBuild, sourcePod, targetPod }: {
+    root: GatewayRoot | null; target: ReleasePayload | null; healthyBuild: string | null | undefined; sourcePod: SurgePod; targetPod: SurgePod;
+  },
+): Promise<boolean> {
+  if (!drainingRecoveredRoot(root)) return false;
+  if (!target?.openclawSourceSha || healthyBuild !== target.openclawSourceSha || !sourcePod.ready || sourcePod.uid === targetPod.uid) return false;
+  const image = immutableGuestImageRef(`${target.imageRepository}:${target.imageTag}`);
+  if (!image || !podRunsImage(sourcePod, image) || !podRunsImage(targetPod, image)) return false;
+  const rollouts = (await store.journal.operations.listByKind("rollout", ["running"])).filter(rollout =>
+    rollout.origin === "operator" && rollout.input.gatewayId === root.gatewayId &&
+    rollout.input.targetRelease === root.desiredRelease && rollout.input.imageRepository === target.imageRepository &&
+    rollout.input.imageTag === target.imageTag);
+  if (rollouts.length !== 1) return false;
+  const rollout = rollouts[0]!;
+  const recovery = await store.journal.operations.get(rollout.createdBy);
+  return recovery !== null && recoveredRolloutReceiptMatches(recovery, rollout) && evidenceMatchesPods(recovery, sourcePod, target, image);
+}
