@@ -59,14 +59,19 @@ async function hasNoActivePlacementFence(tx: PlatformStateTransaction, user: Pla
   return isCompletedNativeReturn((await tx.journal.operations.get(dormant.returnOperationId)) ?? undefined, dormant);
 }
 
-async function ownsServingSource(tx: PlatformStateTransaction, uid: string, slug: string, source: string, operationId: string) {
+async function readServingSource(tx: PlatformStateTransaction, uid: string, slug: string, source: string, operationId: string) {
   const [user, assignments] = await Promise.all([tx.users.records.get(uid), tx.gateways.assignments.listForUid(uid)]);
   const assigned = assignments[0];
   if (assignments.length !== 1 || !user || user.openclaw.managedBy === "operator" ||
       user.slug !== slug || user.gateway?.gatewayId !== source ||
       assigned?.gatewayId !== source || assigned.state !== "serving" || assigned.slug !== slug ||
       assigned.updatedByOperationId === operationId) return null;
-  return await hasNoActivePlacementFence(tx, user) ? { user, assignment: assigned } : null;
+  return { user, assignment: assigned };
+}
+
+async function ownsServingSource(tx: PlatformStateTransaction, uid: string, slug: string, source: string, operationId: string) {
+  const owner = await readServingSource(tx, uid, slug, source, operationId);
+  return owner && await hasNoActivePlacementFence(tx, owner.user) ? owner : null;
 }
 
 function activationBelongsToLease(activation: OperationRecord, lease: PlatformUserRecord["activationLease"], epoch: number) {
@@ -157,36 +162,66 @@ function recoveredRolloutReceiptMatches(recovery: OperationRecord | null, rollou
   return release.operationId === rollout.id && release.release === targetRelease && receiptFields(receipt.managementHealth).health === true;
 }
 
+async function hasCompletedDetachedReturn(tx: PlatformStateTransaction, user: PlatformUserRecord): Promise<boolean> {
+  const { pendingNativeSchedulerRetirement, ...otherFences } = user.fences;
+  if (user.home.homeDisk || user.home.homeArchive || unsettledUserFences(otherFences).length) return false;
+  const retirement = readNativeSchedulerRetirement(pendingNativeSchedulerRetirement);
+  if (!retirement || retirement.uid !== user.uid || retirement.slug !== user.slug || retirement.completedAt === undefined) return false;
+  const returned = await tx.journal.operations.get(retirement.returnOperationId);
+  return returned !== null && returned.completedAt !== null && returned.completedAt >= retirement.completedAt &&
+    isCompletedNativeReturn(returned, retirement);
+}
+
+function recoveryCapturedAssignment(assignments: readonly unknown[], scope: NonNullable<ReturnType<typeof placementScope>>, epoch: number): boolean {
+  return assignments.some(value => {
+    const captured = receiptFields(value);
+    return captured.uid === scope.uid && captured.slug === scope.userSlug && captured.assignmentEpoch === epoch &&
+      receiptFields(captured.assignment).gatewayId === scope.fromGatewayId;
+  });
+}
+
 async function pairedMoveCanYield(
-  tx: PlatformStateTransaction, move: OperationRecord, fromGatewayId: string, toGatewayId: string,
+  tx: PlatformStateTransaction, move: OperationRecord, fromGatewayId: string, toGatewayId: string, assignments: readonly unknown[],
 ): Promise<boolean> {
   const scope = untouchedSharedPlacementScope(move);
   if (!scope || scope.fromGatewayId !== fromGatewayId || scope.toGatewayId !== toGatewayId) return false;
-  const current = await verifiedSharedPlacementSource(tx, move, scope);
-  return current !== null && move.id === continuousPlacementMigrationOperationId({
-    uid: scope.uid, builderSlug: scope.userSlug, fromGatewayId, toGatewayId, sourceAssignmentEpoch: current.assignment.epoch,
-  });
+  const { uid, userSlug } = scope;
+  const [owner, tasks] = await Promise.all([
+    readServingSource(tx, uid, userSlug, fromGatewayId, move.id), tx.migrationTasks.listByStatus(["running"]),
+  ]);
+  if (!owner || tasks.some(task => task.slug === userSlug)) return false;
+  const epoch = owner.assignment.epoch;
+  if (!recoveryCapturedAssignment(assignments, scope, epoch) || move.id !== continuousPlacementMigrationOperationId({
+    uid, builderSlug: userSlug, fromGatewayId, toGatewayId, sourceAssignmentEpoch: epoch,
+  })) return false;
+  return await hasNoActivePlacementFence(tx, owner.user) || await hasCompletedDetachedReturn(tx, owner.user);
+}
+
+function pendingSharedRolloutGateway(rollout: OperationRecord): string | null {
+  const { gatewayId } = rollout.input;
+  return rollout.kind === "rollout" && rollout.status === "pending" && rollout.origin === "operator" &&
+    typeof gatewayId === "string" && gatewayId.startsWith("shared-") ? gatewayId : null;
 }
 
 export async function sharedDeparturesYieldingToRecoveredRollout(
   tx: PlatformStateTransaction, rollout: OperationRecord, pending: readonly OperationRecord[],
 ): Promise<Set<string>> {
   const yielding = new Set<string>();
-  const { gatewayId, targetRelease } = rollout.input;
-  if (rollout.kind !== "rollout" || rollout.status !== "pending" || rollout.origin !== "operator" ||
-      typeof gatewayId !== "string" || !gatewayId.startsWith("shared-")) return yielding;
+  const gatewayId = pendingSharedRolloutGateway(rollout);
+  if (!gatewayId) return yielding;
   const [recovery, root, scaler] = await Promise.all([
     tx.journal.operations.get(rollout.createdBy),
     tx.gateways.roots.get(gatewayId),
     tx.controllerState.sharedPoolScaler.get(),
   ]);
   if (!recoveredRolloutReceiptMatches(recovery, rollout) || !usableSharedRoot(root) ||
-      root.desiredStatus !== "draining" || root.desiredRelease !== targetRelease) return yielding;
+      root.desiredStatus !== "draining" || root.desiredRelease !== rollout.input.targetRelease) return yielding;
 
   const replacements = scaler?.replacements.filter(pair => pair.sourceGatewayId === gatewayId) ?? [];
-  if (replacements.length !== 1) return yielding;
+  const assignments = receiptFields(recovery?.input.sourceRecovery).assignments;
+  if (replacements.length !== 1 || !Array.isArray(assignments)) return yielding;
   for (const move of pending) {
-    if (await pairedMoveCanYield(tx, move, gatewayId, replacements[0]!.targetGatewayId)) yielding.add(move.id);
+    if (await pairedMoveCanYield(tx, move, gatewayId, replacements[0]!.targetGatewayId, assignments)) yielding.add(move.id);
   }
   return yielding;
 }

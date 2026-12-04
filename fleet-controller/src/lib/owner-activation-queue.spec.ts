@@ -26,17 +26,29 @@ function placementOperation(id: string, uid: string, fromGatewayId: string, toGa
 }
 
 function fixture(overrides: { leaseOperation?: string; anotherAssignment?: boolean; movingFence?: boolean; schedulerRetirement?: "dormant" | "active" | "wrong-home";
-  leaseSource?: string; leaseEpoch?: number; allocationOwner?: string; falseSharedOwner?: boolean; taskOwner?: string; recovered?: boolean } = {}) {
+  leaseSource?: string; leaseEpoch?: number; allocationOwner?: string; falseSharedOwner?: boolean; taskOwner?: string; recovered?: boolean; detachedReturn?: "completed" | "missing" | "mismatch" } = {}) {
   const root = (gatewayId: string, gatewayClass: "isolated" | "shared") =>
     ({ gatewayId, gatewayClass, desiredRelease: 1, liveRelease: 1, latestRelease: 1, desiredStatus: "running",
       ownerUid: null, builderSlug: null, allocation: null });
   const assigned = (uid: string, gatewayId: string) => ({ uid, slug: uid, gatewayId, source: "migrate-user", state: "serving",
     epoch: 8, createdAt: 1, updatedAt: 1, updatedByOperationId: null });
+  const previousShared = "shared-previous";
+  const detached = overrides.detachedReturn;
   const store = createDocumentFixtureStore({
+    ...(detached && detached !== "missing" ? {
+      [`glmOperations/${pendingRetirement.returnOperationId}`]: {
+        kind: "migrate-user", status: "succeeded", completedAt: 5, cutoverCommittedAt: 3,
+        input: { uid: "bob", fromGatewayId: pendingRetirement.sourceGatewayId, toGatewayId: previousShared },
+        schedulerHandoff: { uid: "bob", slug: "bob", migrationId: detached === "mismatch" ? "other-migration" : pendingRetirement.migrationId,
+          fromGatewayId: pendingRetirement.sourceGatewayId, toGatewayId: previousShared },
+      },
+    } : {}),
     [`gateways/${source}`]: { ...root(source, "shared"), ...(overrides.falseSharedOwner ? { ownerUid: "bob" } : {}),
       ...(overrides.recovered ? { desiredStatus: "draining", desiredRelease: 2, latestRelease: 2 } : {}) },
     ...(overrides.recovered ? { "glmOperations/recovery": { kind: "restart-gateway", status: "succeeded",
-      createdBy: "operator", createdAt: 1, startedAt: 2, completedAt: 9, input: { gatewayId: source }, steps: [],
+      createdBy: "operator", createdAt: 1, startedAt: 2, completedAt: 9, input: { gatewayId: source,
+        sourceRecovery: { assignments: [{ uid: "bob", slug: "bob", assignmentEpoch: 8, assignment: { gatewayId: source } }] },
+      }, steps: [],
       sourceRuntimeRecovery: { gatewayId: source, podUid: "recovered-pod",
         release: { release: 2, operationId: "recovered-rollout" }, managementHealth: { health: true } },
     } } : {}),
@@ -47,7 +59,7 @@ function fixture(overrides: { leaseOperation?: string; anotherAssignment?: boole
       activationLease: { leaseId: "lease", generation: 2, status: "activating", targetGatewayId: target,
         sourceGatewayId: overrides.leaseSource ?? shared, sourceAssignmentEpoch: overrides.leaseEpoch ?? 8,
         activationOperationId: overrides.leaseOperation ?? activationId } } } },
-    "users/bob": { username: "bob", provisioning: { homeDisk: home,
+    "users/bob": { username: "bob", provisioning: { ...(detached ? { pendingNativeSchedulerRetirement: { ...pendingRetirement, sharedGatewayId: previousShared } } : { homeDisk: home }),
       ...(overrides.schedulerRetirement ? { pendingNativeSchedulerRetirement: {
         ...pendingRetirement,
         ...(overrides.schedulerRetirement === "active" ? { completedAt: undefined, cutoverCommittedAt: undefined } : {}),
@@ -161,4 +173,20 @@ describe("rollout after stopped-source recovery", () => {
     await expect(matches([{ ...untouched, id }], { ...rollout, input: { ...rollout.input, targetRelease: 3 } })).resolves.toEqual(new Set());
     await expect(matches([{ ...untouched, id }], { ...rollout, createdBy: "normal-operator" })).resolves.toEqual(new Set());
   });
+  it.each([
+    ["completed", false, true], ["missing", false, false], ["mismatch", false, false], ["completed", true, false],
+  ] as const)("requires the terminal journal for a detached return (%s) with an active fence (%s)", async (detachedReturn, movingFence, yields) => {
+    const { store, untouched } = fixture({ recovered: true, detachedReturn, movingFence });
+    await store.controllerState.sharedPoolScaler.put({ schemaVersion: 1, actionSequence: 1, lastActionAt: 5,
+      replacements: [{ sourceGatewayId: source, targetGatewayId: shared, updatedAt: 5 }] }, "absent");
+    const id = continuousPlacementMigrationOperationId({
+      uid: "bob", builderSlug: "bob", fromGatewayId: source, toGatewayId: shared, sourceAssignmentEpoch: 8,
+    });
+    const rollout: OperationRecord = { id: "recovered-rollout", kind: "rollout", status: "pending", origin: "operator",
+      createdBy: "recovery", createdAt: 10, startedAt: null, completedAt: null, input: { gatewayId: source, targetRelease: 2 }, steps: [] };
+    const matches = store.transaction({ label: "test.recovered-rollout-queue" }, tx =>
+      sharedDeparturesYieldingToRecoveredRollout(tx, rollout, [{ ...untouched, id }]));
+    await expect(matches).resolves.toEqual(new Set(yields ? [id] : []));
+  });
+
 });
