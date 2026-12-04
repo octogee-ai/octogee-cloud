@@ -176,6 +176,7 @@ import {
   usesOnlySharedDestinationWhileBackingOff,
 } from "./operation-queue.js";
 import { sharedDeparturesYieldingToRecoveredRollout, verifiedIncomingSharedMoveCanYield } from "./lib/owner-activation-queue.js";
+import { recoveredSharedSurgeBuildMatches } from "./lib/recovered-shared-rollout.js";
 import { queuedSharedMigrationNeverTouchedDestinationInStore } from "./lib/queued-shared-migration.js";
 import { readOperationRolloutLanes, withOperationRolloutLane } from "./operation-rollout-lanes.js";
 import {
@@ -2503,7 +2504,7 @@ function surgeBuildMatches(source: ObservedSurgeArtifact | null, target: Observe
 }
 
 async function assertVerifiedSurgeOpenClawBuild(
-  store: GatewayStateReader,
+  store: GatewayStateReader & Pick<PlatformStateStore, "journal">,
   input: { gatewayId: string; sourcePod: SurgePod; targetPod: SurgePod },
 ): Promise<void> {
   const { gatewayId, sourcePod, targetPod } = input;
@@ -2516,7 +2517,9 @@ async function assertVerifiedSurgeOpenClawBuild(
   const live = source ? { payload: source, image: root && gatewayImageIn(root, source) } : null;
   const intended = target ? { payload: target, image: root && gatewayImageIn(root, target) } : null;
   const sameBuild = surgeBuildMatches(live, intended, runtime?.openclawHealthyBuild, { sourcePod, targetPod });
-  if (!sameBuild) {
+  if (!sameBuild && !await recoveredSharedSurgeBuildMatches(store, {
+    root, target, healthyBuild: runtime?.openclawHealthyBuild, sourcePod, targetPod,
+  })) {
     throw new Error("Surge handoff requires the same verified OpenClaw build on source and target. Placement otherwise requires durable rebuild.");
   }
 }

@@ -5,6 +5,7 @@ import { isSharedPoolMemberRoot } from "@octogee/shared/types/shared-gateway-poo
 import { builderActivateOperationId } from "@octogee/shared/types/isolated-operation-ids";
 import { isCompletedNativeReturn, readNativeSchedulerRetirement } from "./native-scheduler-retirement.js";
 import { incomingSharedPlacementTouchesOnlyActivationSource, isUnstartedSharedPlacementMove } from "../operation-queue.js";
+import { receiptFields, recoveredRolloutReceiptMatches } from "./recovered-shared-rollout.js";
 
 const MIGRATE_USER = "migrate-user";
 
@@ -147,20 +148,6 @@ export async function verifiedIncomingSharedMoveCanYield(
     !tasks.some(task => task.slug === userSlug || task.slug === activation.input.userSlug);
 }
 
-
-function receiptFields(value: unknown): Readonly<Record<string, unknown>> {
-  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
-}
-
-function recoveredRolloutReceiptMatches(recovery: OperationRecord | null, rollout: OperationRecord): boolean {
-  if (recovery?.kind !== "restart-gateway" || recovery.status !== "succeeded") return false;
-  const receipt = recovery.sourceRuntimeRecovery;
-  const { gatewayId, targetRelease } = rollout.input;
-  if (!receipt || receipt.gatewayId !== gatewayId || recovery.input.gatewayId !== gatewayId ||
-      typeof receipt.podUid !== "string" || !receipt.podUid) return false;
-  const release = receiptFields(receipt.release);
-  return release.operationId === rollout.id && release.release === targetRelease && receiptFields(receipt.managementHealth).health === true;
-}
 
 async function hasCompletedDetachedReturn(tx: PlatformStateTransaction, user: PlatformUserRecord): Promise<boolean> {
   const { pendingNativeSchedulerRetirement, ...otherFences } = user.fences;
