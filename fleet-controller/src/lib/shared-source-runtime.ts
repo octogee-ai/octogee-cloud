@@ -2,7 +2,8 @@ import { assertSourceRecoveryDiscovery } from './shared-source-discovery.js';
 import { managementHealthDriverSource } from './runtime-restart-driver.js';
 import { isDeepStrictEqual } from 'node:util';
 import type { Operation } from '@octogee/shared/types/glm';
-import { assertSharedSourceRecoveryUnchanged, assertSharedSourceRecoveryPredecessor, readSharedSourceRecoveryAuthority, type SharedSourceRecoveryAuthority, type SharedSourceRecoverySupersession } from '@octogee/core/shared-source-recovery';
+import { centralGatewayReleasePayload, type CentralReleaseAuthority } from '@octogee/core/artifact-registry';
+import { assertPairedSharedRecoveryRelease, assertSharedSourceRecoveryUnchanged, assertSharedSourceRecoveryPredecessor, readSharedSourceRecoveryAuthority, type SharedSourceRecoveryAuthority, type SharedSourceRecoverySupersession } from '@octogee/core/shared-source-recovery';
 import type { GatewayRoot, GatewayRuntimeRestartFenceValue, PlatformStateTransaction, Stored, UntypedRecord } from '@octogee/core/platform-state';
 import type { OperationContext } from '../operation-router.js';
 import { assertRecoveryImages, existingOwnedPod, imagePatch, json, recoveredPodReady, type RecoveryRelease, type SharedPodRecoveryDeps } from './shared-restore-runtime.js';
@@ -12,21 +13,31 @@ import { recordRecoveredGatewayReleaseInStore } from '@octogee/core/gateway-rele
 import { isReleasePayload, type ReleasePayload } from '@octogee/shared/types/gateway-releases';
 
 type Row = UntypedRecord;
-type Deps = SharedPodRecoveryDeps;
+type ReleaseAuthority = Pick<CentralReleaseAuthority, 'resolveManifest'>;
+type Deps = SharedPodRecoveryDeps & { releaseAuthority?: ReleaseAuthority };
 interface SourceRecovery extends SharedSourceRecoveryAuthority { sourceSha: string; images: Record<string, string>; payload?: ReleasePayload; supersede?: SharedSourceRecoverySupersession }
 const object = (value: unknown): Row => value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {};
-function sourceRecovery(op: Operation, deployedSha: string, release: RecoveryRelease): SourceRecovery {
+export async function resolveSharedSourceRecovery(
+  op: Operation, deployedSha: string, release: RecoveryRelease, authority?: ReleaseAuthority,
+): Promise<SourceRecovery> {
   const input = object(op.input.sourceRecovery);
   if (op.kind !== 'restart-gateway' || typeof op.input.gatewayId !== 'string' || !op.input.gatewayId || op.input.gatewayId.includes('/') ||
-    op.input.restoreRecovery !== undefined || input.sourceSha !== deployedSha || !/^[a-f0-9]{40}$/.test(input.sourceSha)) {
+    op.input.restoreRecovery !== undefined || typeof input.sourceSha !== 'string' || !/^[a-f0-9]{40}$/.test(input.sourceSha)) {
     throw new Error('source recovery build identity is unavailable');
   }
-  assertRecoveryImages(object(input.images), deployedSha, release);
+  assertRecoveryImages(object(input.images), input.sourceSha, release);
   if (Object.keys(object(input.images)).length !== 2) throw new Error('source recovery image surface is invalid');
   if (input.postgresAgentStores && (!isReleasePayload(input.payload) ||
       input.images.gateway !== `${input.payload.imageRepository}:${input.payload.imageTag}` ||
       input.images['gateway-edge'] !== `${input.payload.gatewayEdgeImage?.imageRepository}:${input.payload.gatewayEdgeImage?.imageTag}`)) {
     throw new Error('PostgreSQL source recovery requires its immutable release payload');
+  }
+  if (input.sourceSha !== deployedSha) {
+    if (!authority || !input.postgresAgentStores) throw new Error('source recovery build identity is unavailable');
+    const manifest = await authority.resolveManifest(input.sourceSha);
+    if (manifest.sourceSha !== input.sourceSha || !isDeepStrictEqual(input.payload, centralGatewayReleasePayload(manifest))) {
+      throw new Error('source recovery payload does not match the immutable Gateway release');
+    }
   }
   return input as SourceRecovery;
 }
@@ -68,6 +79,9 @@ async function reserve(deps: Deps, op: Operation, input: SourceRecovery, pod: Ro
   await deps.store.transaction({ label: 'shared-source-runtime.reserve' }, async tx => {
     const root = await authority(tx, op, input);
     const existing = root.runtimeRestartFence;
+    if (input.sourceSha !== deps.sourceSha && existing?.attemptId !== op.id) {
+      await assertPairedSharedRecoveryRelease(tx, root, input.payload!, (deps.now ?? Date.now)());
+    }
     if (existing !== undefined) {
       if (existing.attemptId === op.id) { assertOwnedFence(existing, op, input, pod); return; }
       await transferPredecessor({ deps, tx, op, input, pod, root, workload }); return;
@@ -183,7 +197,8 @@ async function preflightNewPostgresSource(request: {
   if (currentPod.metadata?.uid !== pod.metadata.uid || currentPod.metadata.deletionTimestamp) throw new Error('source discovery Pod custody changed');
 }
 export async function recoverSharedSourceRuntime(deps: Deps, op: Operation, ctx: OperationContext): Promise<void> {
-  const input = sourceRecovery(op, deps.sourceSha, platformGatewayArtifactFromEnvironment()), gatewayId = op.input.gatewayId as string;
+  const input = await resolveSharedSourceRecovery(op, deps.sourceSha, platformGatewayArtifactFromEnvironment(), deps.releaseAuthority);
+  const gatewayId = op.input.gatewayId as string;
   if (!ctx.assertActiveClaim) throw new Error('source recovery operation claim is unavailable');
   await ctx.assertActiveClaim();
   const prior = object((await deps.store.journal.operations.get(op.id))?.sourceRuntimeRecovery);

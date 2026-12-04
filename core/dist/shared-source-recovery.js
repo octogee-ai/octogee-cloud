@@ -1,13 +1,16 @@
 import { projectAgentId } from "@octogee/shared/types/identity";
 import { projectAgentConfigured } from "@octogee/shared/types/project";
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
+import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { isDeepStrictEqual } from "node:util";
 import { operationAuditMutationFingerprint } from "./operation-audit.js";
+import { CONTINUOUS_PLACEMENT_SOURCE, PLACEMENT_MIGRATION_ACTOR, continuousPlacementMigrationOperationId, hasNoPlacementEffects, sharedPlacementReplacementReady } from "./placement-migrations.js";
 export class SharedSourceRecoveryConflict extends Error {
 }
 const UNMATCHED_ROUTE_AGENT_ID = "octogee-unmatched-route";
 const STORE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const SCHEMA_PATTERN = /^[a-z_][a-z0-9_]{0,62}$/;
+const SOURCE_CAPABILITY_FAILURE = "automatic Shared durable rebuild pending: status 503: Shared source does not attest durable exclusion receipt support";
 const conflict = (message) => { throw new SharedSourceRecoveryConflict(message); };
 function rootIdentity(root) {
     return Object.fromEntries(["gatewayId", "gatewayClass", "ownerUid", "builderSlug", "desiredStatus", "desiredRelease", "liveRelease", "latestRelease"]
@@ -84,11 +87,51 @@ function pristineOutbound(row, gatewayId, sourceUids) {
             "firstStartedAt", "lastProgressAt", "resumeCount", "lastResumedAt", "error", "output", "rolledBack"]
             .every(key => row[key] === undefined)].every(Boolean);
 }
-function competingSourceOperation(operation, request) {
-    const row = operation;
-    return operation.id !== request.ownOperationId &&
-        (operationTouchesSource(row, request.gatewayId) || request.sourceUids.has(row.input?.uid)) &&
-        !(request.fenced && pristineOutbound(row, request.gatewayId, request.sourceUids));
+function sourceCapabilityRetry(operation) {
+    const history = operation.attemptHistory ?? [];
+    const first = history[0], last = history.at(-1);
+    return first !== undefined && last !== undefined && operation.attempts === history.length &&
+        operation.firstStartedAt === first.startedAt && operation.lastProgressAt === last.startedAt &&
+        operation.output === undefined &&
+        operation.error?.startsWith(`attempt ${history.length} failed (transient): ${SOURCE_CAPABILITY_FAILURE}`) === true &&
+        history.every((attempt, index) => attempt.attempt === index + 1 && attempt.classification === "transient" &&
+            attempt.error === SOURCE_CAPABILITY_FAILURE && attempt.steps.length === 0 &&
+            Number.isSafeInteger(attempt.startedAt) && Number.isSafeInteger(attempt.completedAt) &&
+            attempt.startedAt >= (history[index - 1]?.completedAt ?? 1) && attempt.completedAt >= attempt.startedAt);
+}
+function recoverablePairedDrain(operation, assignment, gatewayId, replacement, sourceUids) {
+    const input = operation.input;
+    if (!assignment || !replacement || operation.kind !== "migrate-user" || operation.status !== "pending" ||
+        operation.origin !== "automatic" || operation.createdBy !== PLACEMENT_MIGRATION_ACTOR ||
+        operation.startedAt !== null || operation.completedAt !== null || operation.steps.length ||
+        !hasNoPlacementEffects(operation) || Object.keys(input).length !== 5 ||
+        input.source !== CONTINUOUS_PLACEMENT_SOURCE || input.fromGatewayId !== gatewayId ||
+        input.toGatewayId !== replacement || input.userSlug !== assignment.slug)
+        return false;
+    return operation.id === continuousPlacementMigrationOperationId({ uid: assignment.uid, builderSlug: assignment.slug,
+        fromGatewayId: gatewayId, toGatewayId: replacement, sourceAssignmentEpoch: assignment.assignmentEpoch }) &&
+        (pristineOutbound(operation, gatewayId, sourceUids) || sourceCapabilityRetry(operation));
+}
+async function pairedDrainTarget(transaction, root) {
+    if (root.desiredStatus !== "draining" || !root.gatewayId.startsWith("shared-"))
+        return undefined;
+    const scaler = await transaction.controllerState.sharedPoolScaler.get();
+    const pairs = scaler?.replacements?.filter(pair => pair.sourceGatewayId === root.gatewayId);
+    const target = pairs?.[0]?.targetGatewayId;
+    return pairs?.length === 1 && target?.startsWith("shared-") && target !== root.gatewayId ? target : undefined;
+}
+export async function assertPairedSharedRecoveryRelease(transaction, source, payload, now) {
+    const targetId = await pairedDrainTarget(transaction, source);
+    if (!targetId)
+        return conflict("source recovery requires a paired Shared replacement");
+    const [target, runtime] = await Promise.all([transaction.gateways.roots.get(targetId), transaction.fleetRegistry.get(targetId)]);
+    if (!sharedPlacementReplacementReady(target, runtime, now) || !target?.liveRelease) {
+        return conflict("source recovery requires a ready paired Shared replacement");
+    }
+    const liveRelease = await transaction.gateways.releases.get(targetId, target.liveRelease);
+    if (!liveRelease || liveRelease.payloadHash !== releasePayloadHash(payload)) {
+        conflict("source recovery release does not match the paired Shared replacement");
+    }
 }
 async function assertNoSourceTransferTask(transaction, gatewayId) {
     const tasks = await transaction.migrationTasks.listByStatus(["running"]);
@@ -105,9 +148,14 @@ export async function readSharedSourceRecoveryAuthority(transaction, gatewayId, 
     const assignments = roster.map(assignmentIdentity).sort((a, b) => a.uid.localeCompare(b.uid));
     if (!assignments.length || new Set(assignments.map(row => row.slug)).size !== assignments.length)
         conflict("source recovery roster is unavailable");
-    const sourceUids = new Set(assignments.map(row => row.uid));
+    const byUid = new Map(assignments.map(row => [row.uid, row]));
+    const sourceUids = new Set(byUid.keys());
     const fenced = [ownOperationId, predecessorId].some(owner => ownedSourceFence(root, owner, assignments));
-    if (active.some(operation => competingSourceOperation(operation, { gatewayId, ownOperationId, sourceUids, fenced }))) {
+    const competing = active.filter(operation => operation.id !== ownOperationId &&
+        (operationTouchesSource(operation, gatewayId) || sourceUids.has(operation.input.uid)) &&
+        !(fenced && pristineOutbound(operation, gatewayId, sourceUids)));
+    const replacement = competing.length ? await pairedDrainTarget(transaction, root) : undefined;
+    if (competing.some(operation => !recoverablePairedDrain(operation, byUid.get(operation.input.uid), gatewayId, replacement, sourceUids))) {
         conflict("another source operation is active");
     }
     const users = await transaction.users.records.getMany(assignments.map(row => row.uid));

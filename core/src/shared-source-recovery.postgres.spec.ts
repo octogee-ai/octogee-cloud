@@ -1,8 +1,10 @@
 import { expect, it } from "vitest";
 import type { DocumentData } from "firebase-admin/firestore";
 import { Firestore as FirestoreClient } from "firebase-admin/firestore";
-import { assertSharedSourceRecoveryPredecessor, readPostgresSourceAgentStores, readSharedSourceRecoveryAuthority, type SourceRecoveryAssignment } from "./shared-source-recovery.js";
+import { assertPairedSharedRecoveryRelease, assertSharedSourceRecoveryPredecessor, readPostgresSourceAgentStores, readSharedSourceRecoveryAuthority, type SourceRecoveryAssignment } from "./shared-source-recovery.js";
+import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { buildOperationAuditIntent, operationAuditMutationFingerprint } from "./operation-audit.js";
+import { continuousPlacementMigrationOperationId } from "./placement-migrations.js";
 import { MalformedRecordError } from "./platform-state/errors.js";
 import type { PlatformStateTransaction } from "./platform-state/store.js";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
@@ -138,6 +140,76 @@ it("allows unrelated active housekeeping and transfer tasks", async () => {
   f.rows["glmMigrationTransferTasks/task"] = { status: "running", sourceGatewayId: "unrelated", targetGatewayId: "another" };
   f.rows["glmOperations/housekeeping"] = { kind: "housekeeping", status: "running", input: {} };
   await expect(f.read()).resolves.toHaveProperty("postgresAgentStores");
+});
+
+const sourceCapabilityError = "automatic Shared durable rebuild pending: status 503: Shared source does not attest durable exclusion receipt support";
+
+function blockedSourceDrain() {
+  const f = authorityFixture();
+  const input = { uid: identity.uid, userSlug: identity.slug, fromGatewayId: "shared-old", toGatewayId: "shared-new", source: "continuous-placement-policy" };
+  const operationId = continuousPlacementMigrationOperationId({ ...input, builderSlug: identity.slug, sourceAssignmentEpoch: identity.assignmentEpoch });
+  const operation = {
+    ...fixture(), status: "pending", startedAt: null, completedAt: null, attempts: 2, input,
+    rolledBack: undefined, schedulerHandoff: undefined, steps: [],
+    firstStartedAt: 100, lastProgressAt: 300,
+    error: `attempt 2 failed (transient): ${sourceCapabilityError} — retrying in 120s`,
+    attemptHistory: [
+      { attempt: 1, startedAt: 100, completedAt: 101, error: sourceCapabilityError, classification: "transient", steps: [] },
+      { attempt: 2, startedAt: 300, completedAt: 301, error: sourceCapabilityError, classification: "transient", steps: [] },
+    ],
+    stallPark: { parkedAt: 400, reason: "holding-queue", repeatedError: sourceCapabilityError, lastError: sourceCapabilityError,
+      attempts: 2, consecutiveFailures: 2, stuckSince: 100, stalledSince: 301, queuedBehind: [], auditId: "stall-audit" },
+  };
+  const operationPath = `glmOperations/${operationId}`;
+  f.rows[operationPath] = operation;
+  const scaler = { schemaVersion: 1, actionSequence: 1, lastActionAt: 1,
+    replacements: [{ sourceGatewayId: input.fromGatewayId, targetGatewayId: input.toGatewayId, updatedAt: 1 }] };
+  f.rows["glmControllerState/sharedPoolScaler"] = scaler;
+  return { ...f, operation, operationPath, scaler };
+}
+
+it("admits source recovery alongside an exact parked Shared drain that failed before taking custody", async () => {
+  const f = blockedSourceDrain(), before = structuredClone(f.rows);
+  await expect(f.read()).resolves.toHaveProperty("postgresAgentStores");
+  expect(f.rows).toEqual(before);
+});
+
+it("admits source recovery alongside a pristine move to its paired Shared replacement", async () => {
+  const f = blockedSourceDrain();
+  f.rows[f.operationPath] = { kind: "migrate-user", status: "pending", origin: "automatic",
+    createdBy: "glm-controller-placement-policy", input: f.operation.input, startedAt: null, completedAt: null, steps: [] };
+  await expect(f.read()).resolves.toHaveProperty("postgresAgentStores");
+});
+
+it.each(["running", "runtime-effects", "recorded-step", "different-error", "foreign-pair", "wrong-operation-id"])(
+  "refuses a competing drain with %s", async change => {
+    const f = blockedSourceDrain();
+    if (change === "running") Object.assign(f.operation, { status: "running", startedAt: 310 });
+    if (change === "runtime-effects") Object.assign(f.operation, { cutoverCommittedAt: 311 });
+    if (change === "recorded-step") Object.assign(f.operation.attemptHistory[0]!, { steps: [{ name: "quiesce-source", status: "done" }] });
+    if (change === "different-error") f.operation.attemptHistory[0]!.error = "another transient migration failure";
+    if (change === "foreign-pair") f.scaler.replacements[0]!.targetGatewayId = "shared-alternate";
+    if (change === "wrong-operation-id") {
+      delete f.rows[f.operationPath];
+      f.rows["glmOperations/placement-foreign"] = f.operation;
+    }
+    await expect(f.read()).rejects.toThrow("another source operation is active");
+  },
+);
+
+it.each(["ready", "stale", "different-build", "unpaired"])("checks the %s paired replacement release before recovery", async state => {
+  const f = blockedSourceDrain(), now = 1000;
+  const desired = { imageRepository: "registry.example/gateway", imageTag: "abcdef0" };
+  const live = state === "different-build" ? { ...desired, imageTag: "abcdef1" } : desired;
+  f.rows["gateways/shared-new"] = { ...f.rows["gateways/shared-old"], gatewayId: "shared-new", desiredStatus: "running", addedBy: "automation" };
+  f.rows["glmGateways/shared-new"] = { docKind: "runtime", gatewayId: "shared-new", release: 1, lifecycle: "serving",
+    heartbeat: { status: "ready", lastHeartbeatAt: now, mountedCustomers: [] },
+    kubernetes: { status: "ready", totalPods: 1, readyPods: 1, observedAt: state === "stale" ? -1_000_000 : now } };
+  f.rows["gateways/shared-new/releases/1"] = { gatewayId: "shared-new", release: 1, payload: live, payloadHash: releasePayloadHash(live) };
+  if (state === "unpaired") f.scaler.replacements.length = 0;
+  const verify = readOnly(f.rows, async tx => assertPairedSharedRecoveryRelease(tx, (await tx.gateways.roots.get("shared-old"))!, desired, now));
+  if (state === "ready") await expect(verify).resolves.toBeUndefined();
+  else await expect(verify).rejects.toThrow("paired Shared replacement");
 });
 
 
