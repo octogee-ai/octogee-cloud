@@ -956,8 +956,9 @@ async function acknowledgeReservedRebuildPlacement(
   await tx.users.records.setFence(uid, "migration", CLEAR, migration);
   if (user.activationLease && gateway.gatewayClass === "isolated") {
     const { leaseId, generation, status } = user.activationLease;
+    const nextStatus = promotion?.sourcePodUid ? "active" : status;
     await tx.users.records.patchActivationLease(uid, { targetGatewayId: gatewayId,
-      ...(promotion?.sourcePodUid ? { status: "active" as const } : {}) }, { leaseId, generation, status: [status] });
+      ...(nextStatus === "active" ? { status: nextStatus, activeAt: now } : {}) }, { leaseId, generation, status: [status] });
   }
 }
 

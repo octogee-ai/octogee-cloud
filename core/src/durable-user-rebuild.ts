@@ -141,6 +141,7 @@ export interface DurableRebuildRestore {
   expectedSystemConfigCommit: string;
   workspaceCommits: Readonly<Record<string, string>>;
   schedule: NativeScheduleCheckpoint;
+  schedulerMigrationId?: string;
 }
 
 export function normalizeDurableConfigOmissions(value: unknown): RuntimeConfigRestoreOmission[] | null {
@@ -574,7 +575,13 @@ export async function reserveDurableRebuild(
       throw new Error("durable rebuild has no saved and excluded source");
     }
     const restore = { targetEpoch, expectedSystemConfigCommit: saved.expectedSystemConfigCommit, workspaceCommits: saved.workspaceCommits, schedule };
-    if (op.restoreAttempt) return { ...restore, restorePending: resumeReservedRebuild(state, input, excludedSource, targetEpoch) };
+    const sourceRuntimeRecovery = withTargetRebuildScheduler(op);
+    const schedulerMigrationId = sourceRuntimeRecovery.targetSchedulerMigrationId;
+    const claim = { status: ["running"] as const, startedAt: input.claimStartedAt };
+    if (op.restoreAttempt) {
+      const restorePending = resumeReservedRebuild(state, input, excludedSource, targetEpoch);
+      return resumeTargetRebuildScheduler(tx, op, claim, { ...restore, restorePending }, sourceRuntimeRecovery);
+    }
     requireSourcePlacement(state, input);
     const { uid, slug, toGatewayId, fromGatewayId, operationId, claimStartedAt } = input;
     await assertExcludedRebuildSource(tx, user, input, excludedSource);
@@ -598,10 +605,30 @@ export async function reserveDurableRebuild(
     });
     await tx.users.records.setFence(uid, "restoreFence", dispatch, "absent");
     await tx.journal.operations.patch(operationId, {
-      restoreAttempt: dispatch, schedulerHandoff: handoff, lastProgressAt: now,
-    }, { status: ["running"], startedAt: claimStartedAt });
-    return { ...restore, restorePending: true };
+      restoreAttempt: dispatch, schedulerHandoff: handoff, sourceRuntimeRecovery, lastProgressAt: now,
+    }, claim);
+    return { ...restore, restorePending: true, schedulerMigrationId };
   });
+}
+
+function withTargetRebuildScheduler(op: Stored<OperationRecord>) {
+  const targetSchedulerMigrationId = `mig-${op.id}-declarations`;
+  const recorded = op.sourceRuntimeRecovery?.targetSchedulerMigrationId;
+  if (recorded !== undefined && recorded !== targetSchedulerMigrationId) {
+    throw new Error("durable rebuild target scheduler identity changed");
+  }
+  return { ...op.sourceRuntimeRecovery, targetSchedulerMigrationId };
+}
+
+async function resumeTargetRebuildScheduler(
+  tx: PlatformStateTransaction, op: Stored<OperationRecord>, claim: { status: readonly ["running"]; startedAt: number },
+  restore: DurableRebuildRestore, sourceRuntimeRecovery: ReturnType<typeof withTargetRebuildScheduler>,
+): Promise<DurableRebuildRestore> {
+  if (op.sourceRuntimeRecovery?.targetSchedulerMigrationId === undefined) {
+    if (!restore.restorePending) return restore;
+    await tx.journal.operations.patch(op.id, { sourceRuntimeRecovery }, claim);
+  }
+  return { ...restore, schedulerMigrationId: sourceRuntimeRecovery.targetSchedulerMigrationId };
 }
 
 type SharedRebuildRelease = DurableRebuildRequest["targetRelease"];
@@ -1625,6 +1652,11 @@ export async function advanceDurableRebuildRollback(
       await tx.gateways.roots.patch(source.gatewayId, { desiredStatus: "running", updatedAt: now, updatedBy: op.id }, { revision: source.revision });
     }
     if (observedPhase === "ingress-resumed") {
+      const lease = user.activationLease;
+      if (lease?.status === "active") {
+        await tx.users.records.patchActivationLease(uid, { activeAt: now },
+          { leaseId: lease.leaseId, generation: lease.generation, status: ["active"] });
+      }
       await tx.users.records.setFence(uid, "computerRecovery", { clear: true }, user.fences.computerRecovery ?? "absent");
       await tx.users.records.setFence(uid, "migration", { clear: true }, user.fences.migration ?? "absent");
       await tx.gateways.roots.compareAndSetRuntimeRestartFence(source.gatewayId, rebuildRollbackFence(source.gatewayId, receipt), null);

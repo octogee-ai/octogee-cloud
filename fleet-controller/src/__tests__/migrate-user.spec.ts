@@ -3312,7 +3312,8 @@ describe("planned durable rebuild", () => {
         order.push("exclude-and-reserve");
         await h.deps.saveScheduleTransfer("uid-alice", { migrationId: "mig-op-1", slug: "alice", sourceGatewayId: "gw-blue",
           targetGatewayId: "gw-green", records: [], skipped: [], snapshotAt: 4_800 });
-        return { restorePending: true, targetEpoch: 5, expectedSystemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT, workspaceCommits, schedule };
+        return { restorePending: true, targetEpoch: 5, expectedSystemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT, workspaceCommits, schedule,
+          schedulerMigrationId: "mig-op-1-declarations" };
       }),
       verifyFreshStoreReceipt: vi.fn(async () => { order.push("fresh-stores"); }),
     };
@@ -3352,7 +3353,7 @@ describe("planned durable rebuild", () => {
     const h = fixture();
     await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({ success: true });
     expect(h.order).toEqual(["resume-check-support", "fresh-candidate", "export", "save", "exclude-and-reserve",
-      "restore-fenced", "fresh-stores", "stage", "restore-acknowledged", "fresh-stores", "resume-ensure-process", "activate", "resume-activate"]);
+      "restore-fenced", "fresh-stores", "abort", "stage", "restore-acknowledged", "fresh-stores", "resume-ensure-process", "activate", "resume-activate"]);
     expect(h.client.restoreTarget).toHaveBeenCalledWith(expect.objectContaining({
       snapshot: expect.objectContaining({ gatewayId: "gw-green", runtimeMutationFenced: true }),
       freshRuntimeStores: true, expectedSystemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT, workspaceCommits: h.workspaceCommits,
@@ -3360,6 +3361,45 @@ describe("planned durable rebuild", () => {
     expect(h.client.transferState).not.toHaveBeenCalled();
     expect(h.deps.resolveGatewayUrl).toHaveBeenCalledWith("gw-green", { allowUnready: true });
     expect(h.deps.readOpenClawBuild).toHaveBeenCalledWith("gw-green", 2, false, { phase: "restoring", migrationId: "mig-op-1" });
+  });
+
+  it("replaces the exact legacy stage with disabled declarations and reauthorizes only after serving", async () => {
+    const h = fixture();
+    const agentId = "octogee-alice-coach";
+    const schedulerMigrationId = "mig-op-1-declarations";
+    const native = { ...h.schedule, jobs: [{
+      id: "saved-coach-monitor", agentId, name: "Coach monitor", enabled: true,
+      declarationKey: `octogee:coach-monitor:${agentId}`, schedule: { kind: "every", everyMs: 1800000 },
+    }] };
+    vi.mocked(h.deps.readUserSnapshot).mockResolvedValue({
+      ...SNAPSHOT, gatewayId: "gw-blue",
+      channels: [{ scope: "workspace", kind: "coach-dm", channelId: "a".repeat(26) }],
+    });
+    const reserve = vi.mocked(h.rebuild.excludeAndReserve).getMockImplementation()!;
+    vi.mocked(h.rebuild.excludeAndReserve).mockImplementation(async (...args) => ({
+      ...await reserve(...args), schedule: native, schedulerMigrationId,
+    }));
+    vi.mocked(h.client.schedules).mockImplementation(async request => {
+      h.order.push("reauthorize-declaration");
+      expect(request).toMatchObject({ op: "restore", migrationId: "mig-op-1", reconcileDeclarations: true,
+        records: [{ sourceJobId: "saved-coach-monitor", job: { enabled: true } }] });
+      return { migrationId: request.migrationId, slug: request.slug, op: "restore", created: 0, existing: 1, failed: [] };
+    });
+    await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({ success: true });
+    expect(h.client.scheduler).toHaveBeenCalledWith(expect.objectContaining({
+      gatewayId: "gw-green", migrationId: "mig-op-1", phase: "abort", agentIds: [agentId],
+    }));
+    expect(h.client.scheduler).toHaveBeenCalledWith(expect.objectContaining({
+      gatewayId: "gw-green", migrationId: schedulerMigrationId, phase: "stage",
+      snapshot: expect.objectContaining({ operationId: schedulerMigrationId,
+        jobs: [expect.objectContaining({ id: "saved-coach-monitor", agentId, enabled: false })] }),
+    }));
+    expect(h.client.scheduler).toHaveBeenCalledWith(expect.objectContaining({
+      gatewayId: "gw-green", migrationId: schedulerMigrationId, phase: "activate",
+    }));
+    expect(h.order.slice(-6)).toEqual(["restore-acknowledged", "fresh-stores", "resume-ensure-process",
+      "activate", "resume-activate", "reauthorize-declaration"]);
+    expect(h.client.schedules).toHaveBeenCalledTimes(1);
   });
 
   it.each(["transport", "http", "lost-authority"] as const)(

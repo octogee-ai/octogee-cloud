@@ -67,6 +67,7 @@ export interface DurableRebuildRestore {
     expectedSystemConfigCommit: string;
     workspaceCommits: Readonly<Record<string, string>>;
     schedule: NativeScheduleCheckpoint;
+    schedulerMigrationId?: string;
 }
 export declare function normalizeDurableConfigOmissions(value: unknown): RuntimeConfigRestoreOmission[] | null;
 export declare function readDurableRebuildRequest(op: Pick<OperationRecord, "id" | "startedAt" | "input">): DurableRebuildRequest;
