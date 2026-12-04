@@ -1383,7 +1383,7 @@ export async function advanceDurableRebuildRollback(store, { operationId, claimS
         if (observedPhase === "ingress-resumed") {
             const lease = user.activationLease;
             if (lease?.status === "active") {
-                await tx.users.records.patchActivationLease(uid, { activeAt: now }, { leaseId: lease.leaseId, generation: lease.generation, status: ["active"] });
+                await tx.users.records.patchActivationLease(uid, { recoveryReadyAt: now }, { leaseId: lease.leaseId, generation: lease.generation, status: ["active"] });
             }
             await tx.users.records.setFence(uid, "computerRecovery", { clear: true }, user.fences.computerRecovery ?? "absent");
             await tx.users.records.setFence(uid, "migration", { clear: true }, user.fences.migration ?? "absent");

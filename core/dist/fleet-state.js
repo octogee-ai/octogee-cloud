@@ -792,7 +792,7 @@ async function acknowledgeReservedRebuildPlacement(tx, current, input, attempt, 
         const { leaseId, generation, status } = user.activationLease;
         const nextStatus = promotion?.sourcePodUid ? "active" : status;
         await tx.users.records.patchActivationLease(uid, { targetGatewayId: gatewayId,
-            ...(nextStatus === "active" ? { status: nextStatus, activeAt: now } : {}) }, { leaseId, generation, status: [status] });
+            ...(nextStatus === "active" ? { status: nextStatus, recoveryReadyAt: now } : {}) }, { leaseId, generation, status: [status] });
     }
 }
 function assertPlannedSharedRestoreReceipt(attempt) {

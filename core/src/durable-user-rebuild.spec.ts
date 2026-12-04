@@ -243,7 +243,7 @@ describe("planned durable rebuild transaction", () => {
     const user = await h.store.users.records.get(uid);
     expect(user?.home.homeDisk).toEqual(candidateHome);
     expect(user?.home.homeMigration).toBeUndefined();
-    expect(user?.activationLease).toMatchObject({ status: "active", targetGatewayId: toGatewayId, activeAt: now + 3 });
+    expect(user?.activationLease).toMatchObject({ status: "active", targetGatewayId: toGatewayId, recoveryReadyAt: now + 3 });
     expect(durableRebuildAllowsSourceHome(user!, toGatewayId)).toBe(true);
     expect(user?.gateway?.gatewayId).toBe(toGatewayId);
     expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch + 1 });
@@ -851,7 +851,7 @@ describe("parked isolated durable rebuild rollback", () => {
       await advanceDurableRebuildRollback(h.store, { operationId, claimStartedAt: claim, observedPhase: phase, now: claim + 10 });
     }
     expect(await h.store.users.records.get(uid)).toMatchObject({ gateway: { gatewayId: fromGatewayId }, fences: {},
-      activationLease: { status: "active", targetGatewayId: fromGatewayId, activeAt: claim + 10 } });
+      activationLease: { status: "active", targetGatewayId: fromGatewayId, recoveryReadyAt: claim + 10 } });
     expect((await h.store.users.records.get(uid))?.fences.computerRecovery).toBeUndefined();
     expect((await h.store.gateways.roots.get(toGatewayId))?.runtimeRestartFence).toBeUndefined();
     expect(await h.store.journal.operations.get(operationId)).toMatchObject({
