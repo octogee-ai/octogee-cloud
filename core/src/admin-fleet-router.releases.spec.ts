@@ -1259,7 +1259,7 @@ describe('POST /gateways/:id/recover-source', () => {
     expect(recovery.failedExports).toBeUndefined();
     for (const [key, value] of Object.entries(before)) expect(store.get(key)).toEqual(value);
   });
-  it.each(["ready", "different-native", "wrong-pair"])("requires the exact ready pair when recovering with a new supervisor (%s)", async scenario => {
+  it.each(["ready", "different-native", "wrong-pair", "missing-anchor"])("requires the exact ready pair and agent custody when recovering with a new supervisor (%s)", async scenario => {
     const seed = sourceSeed(), candidate = immutableBuild(), pair = immutableBuild("b".repeat(40));
     const livePair = scenario === "wrong-pair" ? immutableBuild("c".repeat(40)) : pair;
     const payload = centralGatewayReleasePayload(livePair);
@@ -1272,6 +1272,7 @@ describe('POST /gateways/:id/recover-source', () => {
     seed["glmControllerState/sharedPoolScaler"] = { schemaVersion: 1, actionSequence: 1, lastActionAt: now,
       replacements: [{ sourceGatewayId: "shared-0", targetGatewayId: "shared-new", updatedAt: now }] };
     if (scenario === "different-native") pair.openclawSourceSha = "4".repeat(40);
+    if (scenario === "missing-anchor") delete seed["users/source-user-0/agentStores/octogee-jdog99-coach"];
     const releaseAuthority = { ...buildAuthority(candidate), resolveManifest: vi.fn(async (sha: string) => sha === pair.sourceSha ? pair : candidate) };
     const { app, store } = mkApp(seed, { releaseAuthority });
     await request(app).post("/gateways/shared-0/recover-source").send({ sourceSha: candidate.sourceSha, pairedSourceSha: pair.sourceSha })

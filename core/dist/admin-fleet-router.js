@@ -1430,9 +1430,11 @@ function validSourceRecoveryBody(body) {
         (pairedSourceSha === undefined || (typeof pairedSourceSha === "string" && /^[a-f0-9]{40}$/.test(pairedSourceSha) && pairedSourceSha !== body.sourceSha)) &&
         (predecessorId === undefined || (typeof predecessorId === "string" && Boolean(predecessorId) && !predecessorId.includes("/")));
 }
-async function readRecoveryPairedRelease(store, authority, gatewayId, sourceSha, recoveryPayload) {
+async function readRecoveryPairedRelease(store, authority, gatewayId, { sourceSha, recoveryPayload, agentStores }) {
     if (sourceSha === undefined)
         return undefined;
+    if (!agentStores?.length)
+        throw new SharedSourceRecoveryConflict("paired source recovery requires PostgreSQL agent custody");
     const payload = centralGatewayReleasePayload(await centralManifestForSourceSha(authority, sourceSha));
     if (!recoveryPayload.openclawSourceSha || payload.openclawSourceSha !== recoveryPayload.openclawSourceSha) {
         throw new SharedSourceRecoveryConflict("source recovery and paired releases require the same immutable OpenClaw build");
@@ -3700,7 +3702,9 @@ export function addAdminFleetRoutes(router, deps) {
             const { source, supersede } = captured;
             const manifest = await centralManifestForSourceSha(deps.releaseAuthority, sourceSha);
             const payload = centralGatewayReleasePayload(manifest);
-            const pairedRelease = await readRecoveryPairedRelease(store, deps.releaseAuthority, gatewayId, pairedSourceSha, payload);
+            const pairedRelease = await readRecoveryPairedRelease(store, deps.releaseAuthority, gatewayId, {
+                sourceSha: pairedSourceSha, recoveryPayload: payload, agentStores: source.postgresAgentStores,
+            });
             if (supersede) {
                 const priorPayload = centralGatewayReleasePayload(await centralManifestForSourceSha(deps.releaseAuthority, supersede.input.sourceRecovery.sourceSha));
                 const priorImages = { gateway: `${priorPayload.imageRepository}:${priorPayload.imageTag}`,

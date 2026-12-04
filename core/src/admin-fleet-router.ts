@@ -2304,10 +2304,14 @@ async function readRecoveryPairedRelease(
   store: PlatformStateStore,
   authority: CentralReleaseAuthority,
   gatewayId: string,
-  sourceSha: string | undefined,
-  recoveryPayload: ReturnType<typeof centralGatewayReleasePayload>,
+  { sourceSha, recoveryPayload, agentStores }: {
+    sourceSha?: string;
+    recoveryPayload: ReturnType<typeof centralGatewayReleasePayload>;
+    agentStores?: readonly unknown[];
+  },
 ) {
   if (sourceSha === undefined) return undefined;
+  if (!agentStores?.length) throw new SharedSourceRecoveryConflict("paired source recovery requires PostgreSQL agent custody");
   const payload = centralGatewayReleasePayload(await centralManifestForSourceSha(authority, sourceSha));
   if (!recoveryPayload.openclawSourceSha || payload.openclawSourceSha !== recoveryPayload.openclawSourceSha) {
     throw new SharedSourceRecoveryConflict("source recovery and paired releases require the same immutable OpenClaw build");
@@ -5181,7 +5185,9 @@ router.get(
       const { source, supersede } = captured;
       const manifest = await centralManifestForSourceSha(deps.releaseAuthority, sourceSha);
       const payload = centralGatewayReleasePayload(manifest);
-      const pairedRelease = await readRecoveryPairedRelease(store, deps.releaseAuthority, gatewayId, pairedSourceSha, payload);
+      const pairedRelease = await readRecoveryPairedRelease(store, deps.releaseAuthority, gatewayId, {
+        sourceSha: pairedSourceSha, recoveryPayload: payload, agentStores: source.postgresAgentStores,
+      });
       if (supersede) {
         const priorPayload = centralGatewayReleasePayload(await centralManifestForSourceSha(deps.releaseAuthority, supersede.input.sourceRecovery.sourceSha));
         const priorImages = { gateway: `${priorPayload.imageRepository}:${priorPayload.imageTag}`,
