@@ -130,7 +130,8 @@ it("isolates PostgreSQL Doctor from original shared state and foreign agents, pr
     expect(f.metadata.get(f.expectedAnchors[index]!.schema)!.history).toEqual(["original turn"]);
   }
   expect(f.run.mock.calls.map(([args]) => args[0])).toEqual(["database", "setup", "doctor"]);
-  expect(f.run.mock.calls.map(([, options]) => options.timeoutMs)).toEqual([180_000, undefined, 300_000]);
+  expect(f.run.mock.calls.map(([, options]) => options.timeoutMs)).toEqual([180_000, undefined, 360_000]);
+  expect(f.run.mock.calls.map(([, options]) => options.sourceDoctor)).toEqual([undefined, undefined, "postgres"]);
   expect(f.assertCurrent).toHaveBeenCalled();
   for (const [, { env }] of f.run.mock.calls) await expect(fs.stat(env.OPENCLAW_STATE_DIR!)).rejects.toMatchObject({ code: "ENOENT" });
 });
@@ -537,7 +538,7 @@ it('repairs source scheduler state only under explicit authority after privately
   f.run.mockImplementation(async (args, options) => {
     if (options.env.OPENCLAW_STATE_DIR !== f.root) return original(args, options);
     expect(args).toEqual(['doctor', '--fix', '--non-interactive']);
-    expect(options).toMatchObject({ timeoutMs: 420_000, sourceSchedulerDoctor: true });
+    expect(options).toMatchObject({ timeoutMs: 420_000, sourceDoctor: "scheduler" });
     expect(f.metadata.get('agent_0')!.version).toBe(33);
     const config = JSON.parse(await fs.readFile(path.join(f.root, 'openclaw.json'), 'utf8'));
     expect(Object.keys(config.agents.entries).sort()).toEqual(f.agentIds.toSorted());
