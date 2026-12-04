@@ -537,7 +537,7 @@ it('repairs source scheduler state only under explicit authority after privately
   f.run.mockImplementation(async (args, options) => {
     if (options.env.OPENCLAW_STATE_DIR !== f.root) return original(args, options);
     expect(args).toEqual(['doctor', '--fix', '--non-interactive']);
-    expect(options.timeoutMs).toBe(300_000);
+    expect(options).toMatchObject({ timeoutMs: 420_000, sourceSchedulerDoctor: true });
     expect(f.metadata.get('agent_0')!.version).toBe(33);
     const config = JSON.parse(await fs.readFile(path.join(f.root, 'openclaw.json'), 'utf8'));
     expect(Object.keys(config.agents.entries).sort()).toEqual(f.agentIds.toSorted());
