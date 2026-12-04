@@ -1,4 +1,5 @@
 import type { Request, Router, Response } from "express";
+import { mountProjectRepositoryAccessRoute } from "./project-repository-access.js";
 import { getConnector } from "@octogee/core/connectors";
 import { getFreshAccessTokenFromStore as defaultGetFreshAccessToken } from "@octogee/core/connectors/connector-tokens";
 import {
@@ -905,5 +906,6 @@ export function mountPlatformProjectRepoRoutes(router: Router, deps: PlatformSta
   mountProjectFileRoutes(router, deps);
   mountProjectCommitRoutes(router, deps);
   mountGithubExportRoute(router, deps);
+  mountProjectRepositoryAccessRoute(router, deps);
   mountProjectIssueRoutes(router, deps);
 }

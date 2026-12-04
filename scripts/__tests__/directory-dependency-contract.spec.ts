@@ -124,7 +124,7 @@ describe("directory dependency repository contract", () => {
       expectBefore(dockerStage(api, "builder"), `COPY ${source}/dist`, "RUN npm ci --ignore-scripts");
     }
     expectBefore(dockerStage(api, "builder"), "COPY platform-api/.npmrc", "RUN npm ci --ignore-scripts");
-    const apiRuntimeInstall = "RUN npm ci --omit=dev --ignore-scripts\nRUN npm rebuild";
+    const apiRuntimeInstall = "RUN npm ci --omit=dev --ignore-scripts";
     for (const source of ["core", "shared"]) {
       expectLastBefore(api, `COPY ${source}/package.json`, apiRuntimeInstall);
       expectLastBefore(api, `COPY ${source}/dist`, apiRuntimeInstall);
