@@ -1,5 +1,5 @@
 import { unsettledUserFences } from "@octogee/core/fleet-state";
-import { CONTINUOUS_PLACEMENT_SOURCE, PLACEMENT_MIGRATION_ACTOR, hasNoPlacementEffects } from "@octogee/core/placement-migrations";
+import { CONTINUOUS_PLACEMENT_SOURCE, PLACEMENT_MIGRATION_ACTOR, continuousPlacementMigrationOperationId, hasNoPlacementEffects } from "@octogee/core/placement-migrations";
 import type { GatewayRoot, OperationRecord, PlatformStateTransaction, PlatformUserRecord } from "@octogee/core/platform-state";
 import { isSharedPoolMemberRoot } from "@octogee/shared/types/shared-gateway-pool";
 import { builderActivateOperationId } from "@octogee/shared/types/isolated-operation-ids";
@@ -86,7 +86,7 @@ function activationTargetMatches(target: GatewayRoot | null, owner: Pick<Platfor
     lease.leaseId.length > 0 && allocation.leaseId === lease.leaseId && allocation.generation === lease.generation;
 }
 
-function usableSharedRoot(root: GatewayRoot | null): boolean {
+function usableSharedRoot(root: GatewayRoot | null): root is GatewayRoot {
   return root !== null && isSharedPoolMemberRoot(root) && ["running", "draining"].includes(root.desiredStatus) &&
     root.ownerUid === null && root.builderSlug === null && root.allocation == null &&
     root.runtimeRestartFence === undefined && root.retirementClaim == null;
@@ -140,4 +140,53 @@ export async function verifiedIncomingSharedMoveCanYield(
   ]);
   return ownerActivation && movingOwner !== null && usableSharedRoot(source) &&
     !tasks.some(task => task.slug === userSlug || task.slug === activation.input.userSlug);
+}
+
+
+function receiptFields(value: unknown): Readonly<Record<string, unknown>> {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+function recoveredRolloutReceiptMatches(recovery: OperationRecord | null, rollout: OperationRecord): boolean {
+  if (recovery?.kind !== "restart-gateway" || recovery.status !== "succeeded") return false;
+  const receipt = recovery.sourceRuntimeRecovery;
+  const { gatewayId, targetRelease } = rollout.input;
+  if (!receipt || receipt.gatewayId !== gatewayId || recovery.input.gatewayId !== gatewayId ||
+      typeof receipt.podUid !== "string" || !receipt.podUid) return false;
+  const release = receiptFields(receipt.release);
+  return release.operationId === rollout.id && release.release === targetRelease && receiptFields(receipt.managementHealth).health === true;
+}
+
+async function pairedMoveCanYield(
+  tx: PlatformStateTransaction, move: OperationRecord, fromGatewayId: string, toGatewayId: string,
+): Promise<boolean> {
+  const scope = untouchedSharedPlacementScope(move);
+  if (!scope || scope.fromGatewayId !== fromGatewayId || scope.toGatewayId !== toGatewayId) return false;
+  const current = await verifiedSharedPlacementSource(tx, move, scope);
+  return current !== null && move.id === continuousPlacementMigrationOperationId({
+    uid: scope.uid, builderSlug: scope.userSlug, fromGatewayId, toGatewayId, sourceAssignmentEpoch: current.assignment.epoch,
+  });
+}
+
+export async function sharedDeparturesYieldingToRecoveredRollout(
+  tx: PlatformStateTransaction, rollout: OperationRecord, pending: readonly OperationRecord[],
+): Promise<Set<string>> {
+  const yielding = new Set<string>();
+  const { gatewayId, targetRelease } = rollout.input;
+  if (rollout.kind !== "rollout" || rollout.status !== "pending" || rollout.origin !== "operator" ||
+      typeof gatewayId !== "string" || !gatewayId.startsWith("shared-")) return yielding;
+  const [recovery, root, scaler] = await Promise.all([
+    tx.journal.operations.get(rollout.createdBy),
+    tx.gateways.roots.get(gatewayId),
+    tx.controllerState.sharedPoolScaler.get(),
+  ]);
+  if (!recoveredRolloutReceiptMatches(recovery, rollout) || !usableSharedRoot(root) ||
+      root.desiredStatus !== "draining" || root.desiredRelease !== targetRelease) return yielding;
+
+  const replacements = scaler?.replacements.filter(pair => pair.sourceGatewayId === gatewayId) ?? [];
+  if (replacements.length !== 1) return yielding;
+  for (const move of pending) {
+    if (await pairedMoveCanYield(tx, move, gatewayId, replacements[0]!.targetGatewayId)) yielding.add(move.id);
+  }
+  return yielding;
 }
