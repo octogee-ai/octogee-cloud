@@ -633,6 +633,8 @@ describe("Isolated target runtime enablement", () => {
     } else {
       recordConfigRestoreOmissions(testRuntime.dir, migrationId, "alice", revision, []);
     }
+    const reassertContext = contextFileConvergenceMocks.reassertConvergedContextFilesForSlug;
+    reassertContext.mockClear();
     let acknowledged = false;
     const reconcileProjectAgentMembership = vi.fn(async () => {
       expect(current.channels.mattermost.accounts["alice-coach"].enabled).toBe(false);
@@ -661,18 +663,23 @@ describe("Isolated target runtime enablement", () => {
       const resume = () => adapter.resumeUser("alice", { migrationId, role: "target" });
       await expect(resume()).rejects.toThrow("requires its current serving assignment");
       expect(reconcileProjectAgentMembership).not.toHaveBeenCalled();
+      expect(reassertContext).not.toHaveBeenCalled();
       acknowledged = true;
       await expect(resume()).rejects.toThrow("Mattermost temporarily unavailable");
       expect(rpc.configPatch).not.toHaveBeenCalled();
+      expect(reassertContext).not.toHaveBeenCalled();
       expect(rpc.channelsStart).not.toHaveBeenCalled();
       await resume();
       expect(reconcileProjectAgentMembership).toHaveBeenNthCalledWith(2, "uid-alice");
+      expect(reassertContext).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ username: "alice" }));
+      expect(reassertContext.mock.invocationCallOrder[0]).toBeLessThan(configPatch.mock.invocationCallOrder[0]!);
       expect(current.channels.mattermost.accounts["alice-coach"].enabled).toBe(true);
       expect(current.cron.enabled).toBe(isolated);
       expect(current.channels.mattermost.accounts["alice-proj-example"].enabled).toBe(true);
       reconcileProjectAgentMembership.mockRejectedValue(new Error("Mattermost unavailable after successful ACK"));
       await resume();
       expect(reconcileProjectAgentMembership).toHaveBeenCalledTimes(2);
+      expect(reassertContext).toHaveBeenCalledTimes(1);
       expect(enabledSchedule).toHaveBeenCalledTimes(isolated ? 1 : 0);
       expect(rpc.schedulerMigration).not.toHaveBeenCalled();
     } finally {

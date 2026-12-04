@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { provisionDefaultAgentAutomation } from "./gateway-rpc.js";
 import {
@@ -2663,6 +2667,31 @@ describe("restoreUserRuntimeFromSnapshot — blob backfill stays out of the migr
     const incomplete = await restoreUserRuntimeFromSnapshot(makeAdapter(state), state.user!);
     expect(incomplete.restored).toBe(true);
     expect(incomplete.convergedState).toBe(false);
+  });
+
+  it("leaves the pinned workspace clean during a held restore while reasserting BYOT", async () => {
+    const workspace = mkdtempSync(join(tmpdir(), "held-workspace-"));
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: workspace, encoding: "utf8" }).trim();
+    try {
+      git("init", "--quiet");
+      const agents = join(workspace, "AGENTS.md");
+      writeFileSync(agents, "Pinned context\n");
+      git("add", "AGENTS.md");
+      git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "checkpoint");
+      const revision = git("rev-parse", "HEAD");
+      const state = makeState(snap({ status: "complete" }), emptyDisk());
+      const adapter = makeAdapter(state);
+      adapter.reassertConvergedContextFilesForUser = async () => { writeFileSync(agents, "Current context\n"); };
+
+      const restore = () => restoreUserRuntimeFromSnapshot(adapter, state.user!, { deferWorkspaceContextReassert: true });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        expect((await restore()).steps).toContain("byot-reassert");
+        expect(git("rev-parse", "HEAD")).toBe(revision);
+        expect(git("status", "--porcelain")).toBe("");
+      }
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
   });
 
   it("stamps the mount marker once the restored runtime is verified", async () => {

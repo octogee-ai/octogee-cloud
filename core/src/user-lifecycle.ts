@@ -477,10 +477,15 @@ export async function prepareUserRuntimePublication(options: { signal?: AbortSig
   options.signal?.throwIfAborted();
 }
 
+interface RestoreUserRuntimeOptions extends AddUserOptions {
+  keepSourceQuiescing?: true;
+  deferWorkspaceContextReassert?: true;
+}
+
 export async function restoreUserRuntimeFromSnapshot(
   adapter: UserLifecycleAdapter,
   snapshot: UserSnapshot,
-  opts: AddUserOptions & { keepSourceQuiescing?: true } = {},
+  opts: RestoreUserRuntimeOptions = {},
 ): Promise<RestoreUserRuntimeResult> {
   return withLogContext({}, async () => {
     setLogContext({ builderSlug: snapshot.slug, category: "lifecycle" });
@@ -576,7 +581,7 @@ function raceWithSignal<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
 async function restoreUserRuntimeFromSnapshotInner(
   adapter: UserLifecycleAdapter,
   snapshot: UserSnapshot,
-  opts: AddUserOptions & { markStep?: MarkStep; keepSourceQuiescing?: true },
+  opts: RestoreUserRuntimeOptions & { markStep?: MarkStep },
 ): Promise<RestoreUserRuntimeResult> {
   const verifyTimeoutMs = opts.verifyTimeoutMs ?? VERIFY_ACCOUNT_TIMEOUT_MS;
   const usersDir = opts.usersDir ?? "/home/node/.openclaw/customers";
@@ -633,7 +638,7 @@ async function restoreUserRuntimeFromSnapshotInner(
   throwIfAborted(signal, uid);
 
   markStep("reassert-converged");
-  const reassertSteps = await reassertConvergedState(adapter, snapshot);
+  const reassertSteps = await reassertConvergedState(adapter, snapshot, opts.deferWorkspaceContextReassert !== true);
   steps.push(...reassertSteps);
   const convergedState = CONVERGED_STATE_STEPS.every((step) => reassertSteps.includes(step));
   throwIfAborted(signal, uid);
@@ -1390,6 +1395,7 @@ async function refreshSnapshotForReassert(
 async function reassertConvergedState(
   adapter: UserLifecycleAdapter,
   snapshot: UserSnapshot,
+  reassertContextFiles = true,
 ): Promise<AddUserStep[]> {
   const refreshed = await refreshSnapshotForReassert(adapter, snapshot);
   const userData = byotUserDataFromSnapshot(refreshed);
@@ -1403,6 +1409,8 @@ async function reassertConvergedState(
       `[add:${snapshot.slug}] ⚠ byot re-assert failed (non-fatal; retry on next sync/re-mount): ${String(err)}`,
     );
   }
+
+  if (!reassertContextFiles) return steps;
 
   try {
     await adapter.reassertConvergedContextFilesForUser(userData);

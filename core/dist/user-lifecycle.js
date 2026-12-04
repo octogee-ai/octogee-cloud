@@ -153,7 +153,7 @@ async function restoreUserRuntimeFromSnapshotInner(adapter, snapshot, opts) {
     steps.push(CONFIG_PATCH);
     throwIfAborted(signal, uid);
     markStep("reassert-converged");
-    const reassertSteps = await reassertConvergedState(adapter, snapshot);
+    const reassertSteps = await reassertConvergedState(adapter, snapshot, opts.deferWorkspaceContextReassert !== true);
     steps.push(...reassertSteps);
     const convergedState = CONVERGED_STATE_STEPS.every((step) => reassertSteps.includes(step));
     throwIfAborted(signal, uid);
@@ -697,7 +697,7 @@ async function refreshSnapshotForReassert(adapter, snapshot) {
 // provision AND re-mount, but they are independent failure domains: one
 // failing must never skip the other, and neither should cost a user a
 // second Firestore read.
-async function reassertConvergedState(adapter, snapshot) {
+async function reassertConvergedState(adapter, snapshot, reassertContextFiles = true) {
     const refreshed = await refreshSnapshotForReassert(adapter, snapshot);
     const userData = byotUserDataFromSnapshot(refreshed);
     const steps = [];
@@ -708,6 +708,8 @@ async function reassertConvergedState(adapter, snapshot) {
     catch (err) {
         adapter.log(`[add:${snapshot.slug}] ⚠ byot re-assert failed (non-fatal; retry on next sync/re-mount): ${String(err)}`);
     }
+    if (!reassertContextFiles)
+        return steps;
     try {
         await adapter.reassertConvergedContextFilesForUser(userData);
         steps.push("context-files-reassert");

@@ -352,9 +352,11 @@ export declare function prepareUserRuntimePublication(options?: {
     signal?: AbortSignal;
     beforeRuntimePublish?: () => Promise<void>;
 }): Promise<void>;
-export declare function restoreUserRuntimeFromSnapshot(adapter: UserLifecycleAdapter, snapshot: UserSnapshot, opts?: AddUserOptions & {
+interface RestoreUserRuntimeOptions extends AddUserOptions {
     keepSourceQuiescing?: true;
-}): Promise<RestoreUserRuntimeResult>;
+    deferWorkspaceContextReassert?: true;
+}
+export declare function restoreUserRuntimeFromSnapshot(adapter: UserLifecycleAdapter, snapshot: UserSnapshot, opts?: RestoreUserRuntimeOptions): Promise<RestoreUserRuntimeResult>;
 export declare function cloneProjectsFromSnapshot(adapter: UserLifecycleAdapter, snapshot: UserSnapshot, options?: {
     signal?: AbortSignal;
 }): Promise<{

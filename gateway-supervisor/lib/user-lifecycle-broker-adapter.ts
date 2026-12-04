@@ -3167,12 +3167,29 @@ function resumedOwnerMattermostAccountEnabled(config: unknown, slug: string): bo
   return asRecord(accounts?.[`${slug}-coach`])?.enabled === true;
 }
 
+function reassertAssignedRuntimeWorkspaceContext(snapshot: FleetBrokerUserSnapshot): void {
+  reassertConvergedContextFilesForSlug({
+    username: snapshot.slug,
+    planInputs: snapshot.planInputs,
+    timeZone: snapshot.timeZone ?? null,
+    contextFilePolicy: snapshot.contextFilePolicy,
+  });
+}
+
+function hasServingRuntimeSnapshot(
+  snapshot: FleetBrokerUserSnapshot | null,
+  uid: string,
+  slug: string,
+): snapshot is FleetBrokerUserSnapshot {
+  return snapshot?.uid === uid && snapshot.slug === slug && snapshot.gatewayId === process.env.GATEWAY_ID &&
+    snapshot.runtimeMutationFenced === false && !snapshot.restoreAuthority;
+}
+
 async function resumeAssignedIsolatedRuntime(ctx: BrokerCtx, slug: string): Promise<void> {
   if (!ctx.isIsolatedGateway() || !isConfiguredGatewayUser(slug)) throw new Error("Target runtime activation requires its configured user");
   const uid = await ctx.client.uidForSlug(slug);
   const [snapshot, assignments] = await Promise.all([uid ? ctx.client.userSnapshot(uid) : null, ctx.client.assignmentRoster()]);
-  if (!uid || !snapshot || snapshot.gatewayId !== process.env.GATEWAY_ID || snapshot.slug !== slug ||
-      snapshot.runtimeMutationFenced !== false ||
+  if (!uid || !hasServingRuntimeSnapshot(snapshot, uid, slug) ||
       !assignments.some(assignment => assignment.uid === uid && assignment.state === "serving")) {
     throw new Error("Target runtime activation requires its current serving assignment");
   }
@@ -3181,6 +3198,7 @@ async function resumeAssignedIsolatedRuntime(ctx: BrokerCtx, slug: string): Prom
   let current = await freshRosterConfig(ctx);
   if (rebuild && !resumedOwnerMattermostAccountEnabled(current, slug)) {
     await ctx.client.reconcileProjectAgentMembership(uid);
+    reassertAssignedRuntimeWorkspaceContext(snapshot);
     current = await freshRosterConfig(ctx);
   }
   const currentChannels = asRecord(asRecord(current)?.channels);
@@ -3205,14 +3223,14 @@ async function resumeAssignedSharedRuntime(ctx: BrokerCtx, slug: string, migrati
   if (!migrationId) throw new Error("Shared target runtime activation requires its migration");
   const uid = await ctx.client.uidForSlug(slug);
   const [snapshot, assignments] = await Promise.all([uid ? ctx.client.userSnapshot(uid) : null, ctx.client.assignmentRoster()]);
-  if (!uid || snapshot?.uid !== uid || snapshot.slug !== slug || snapshot.gatewayId !== process.env.GATEWAY_ID ||
-      snapshot.runtimeMutationFenced !== false || snapshot.restoreAuthority ||
+  if (!uid || !hasServingRuntimeSnapshot(snapshot, uid, slug) ||
       !assignments.some(assignment => assignment.uid === uid && assignment.state === "serving")) {
     throw new Error("Shared target runtime activation requires its current serving assignment");
   }
   if (hasSharedDurableConfigRestore(OPENCLAW_DIR, migrationId, slug) &&
       !resumedOwnerMattermostAccountEnabled(await freshRosterConfig(ctx), slug)) {
     await ctx.client.reconcileProjectAgentMembership(uid);
+    reassertAssignedRuntimeWorkspaceContext(snapshot);
     invalidateConfigCache(ctx);
   }
   await applyConfigPatch({ buildPatch: (current) => {
