@@ -16,6 +16,7 @@ export interface UserActivationLease {
     readonly sourceGatewayId?: string;
     readonly sourceAssignmentEpoch?: number;
     readonly lastActiveAt?: number | null;
+    readonly recoveryReadyAt?: number;
     readonly [field: string]: unknown;
 }
 export interface ActivationLeaseFence {

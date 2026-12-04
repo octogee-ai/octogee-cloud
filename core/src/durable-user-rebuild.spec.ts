@@ -3,7 +3,7 @@ import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { describe, expect, it } from "vitest";
 import {
   requestDurableRebuildRollback, DurableRebuildRollbackRefused, advanceDurableRebuildRollback, assertDurableRebuildRollbackClaimable, reserveDurableRebuild, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
-  readDurableRebuildRequest, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, retryRolledBackSharedRebuild, isCompensatedSharedRebuildRetryParent, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
+  readDurableRebuildRequest, recordDurableRebuildTargetProgress, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, retryRolledBackSharedRebuild, isCompensatedSharedRebuildRetryParent, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
 } from "./durable-user-rebuild.js";
 import { runNormalFleetMutation } from "./normal-fleet-mutation.js";
 import { continuousPlacementMigrationOperationId } from "./placement-migrations.js";
@@ -110,7 +110,13 @@ describe("planned durable rebuild transaction", () => {
     expect(await h.store.gateways.roots.get(fromGatewayId)).toMatchObject({ desiredStatus: "paused", updatedBy: operationId });
 
     const result = await reserveDurableRebuild(h.store, h.input, writers.source, now + 1);
-    expect(result).toMatchObject({ targetEpoch: sourceEpoch + 1, restorePending: true, expectedSystemConfigCommit: configRevision });
+    expect(result).toMatchObject({ targetEpoch: sourceEpoch + 1, restorePending: true,
+      expectedSystemConfigCommit: configRevision, schedulerMigrationId: "mig-op-1-declarations" });
+    const recovery = (await h.store.journal.operations.get(operationId))?.sourceRuntimeRecovery;
+    expect(recovery?.targetSchedulerMigrationId).toBe(result.schedulerMigrationId);
+    const { targetSchedulerMigrationId: _legacy, ...previousRecovery } = recovery!;
+    await h.store.journal.operations.patch(operationId, { sourceRuntimeRecovery: previousRecovery });
+    await expect(reserveDurableRebuild(h.store, h.input, writers.source, now + 2)).resolves.toEqual(result);
     expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing", epoch: sourceEpoch });
     expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "migrating", epoch: sourceEpoch + 1, updatedByOperationId: operationId });
     expect((await h.store.users.records.get(uid))?.gateway?.gatewayId).toBe(fromGatewayId);
@@ -228,6 +234,7 @@ describe("planned durable rebuild transaction", () => {
       claimStartedAt: h.input.claimStartedAt, attemptId: intent.attemptId as string,
     };
     await expect(acknowledgeUserRestore({ store: h.store }, ack)).rejects.toThrow("fresh runtime store receipt");
+    await expect(recordDurableRebuildTargetProgress(h.store, h.input, "scheduler-activated", now + 2)).rejects.toThrow("acknowledged placement");
     expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "migrating" });
     expect((await h.store.journal.operations.get(operationId))?.cutoverCommittedAt).toBeUndefined();
     await h.store.journal.operations.patch(operationId, { restoreAttempt: {
@@ -237,7 +244,7 @@ describe("planned durable rebuild transaction", () => {
     const user = await h.store.users.records.get(uid);
     expect(user?.home.homeDisk).toEqual(candidateHome);
     expect(user?.home.homeMigration).toBeUndefined();
-    expect(user?.activationLease).toMatchObject({ status: "active", targetGatewayId: toGatewayId });
+    expect(user?.activationLease).toMatchObject({ status: "active", targetGatewayId: toGatewayId, recoveryReadyAt: now + 3 });
     expect(durableRebuildAllowsSourceHome(user!, toGatewayId)).toBe(true);
     expect(user?.gateway?.gatewayId).toBe(toGatewayId);
     expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch + 1 });
@@ -245,7 +252,21 @@ describe("planned durable rebuild transaction", () => {
     expect(user?.fences.restoreFence).toBeUndefined();
     expect((await h.store.fleetRegistry.get(toGatewayId))?.vmHome?.durableRebuildCandidate).toMatchObject({ phase: "promoted" });
     expect((await h.store.fleetRegistry.get(fromGatewayId))?.vmHome?.durableRebuildRetiredHome).toMatchObject({ home: sourceHome });
-    await expect(reserveDurableRebuild(h.store, h.input, writers.source, now + 4)).resolves.toMatchObject({ restorePending: false });
+    await expect(reserveDurableRebuild(h.store, h.input, writers.source, now + 4)).resolves.toMatchObject({
+      restorePending: false, schedulerMigrationId: "mig-op-1-declarations",
+    });
+    await expect(recordDurableRebuildTargetProgress(h.store, h.input, "serving", now + 4)).rejects.toThrow("scheduler is not activated");
+    await recordDurableRebuildTargetProgress(h.store, h.input, "scheduler-activated", now + 4);
+    await expect(reserveDurableRebuild(h.store, h.input, writers.source, now + 5)).resolves.toMatchObject({ schedulerActivated: true });
+    await recordDurableRebuildTargetProgress(h.store, h.input, "serving", now + 5);
+    await recordDurableRebuildTargetProgress(h.store, h.input, "serving", now + 6);
+    expect((await h.store.users.records.get(uid))?.activationLease?.recoveryReadyAt).toBe(now + 5);
+    const recovery = (await h.store.journal.operations.get(operationId))!.sourceRuntimeRecovery!;
+    const { targetSchedulerMigrationId: _legacy, ...previousRecovery } = recovery;
+    await h.store.journal.operations.patch(operationId, { sourceRuntimeRecovery: previousRecovery });
+    const legacy = await reserveDurableRebuild(h.store, h.input, writers.source, now + 5);
+    expect(legacy).toMatchObject({ restorePending: false });
+    expect(legacy).not.toHaveProperty("schedulerMigrationId");
   });
 
   it.each([
@@ -836,7 +857,8 @@ describe("parked isolated durable rebuild rollback", () => {
     for (const phase of ["target-excluded", "scheduler-resumed", "ingress-resumed"] as const) {
       await advanceDurableRebuildRollback(h.store, { operationId, claimStartedAt: claim, observedPhase: phase, now: claim + 10 });
     }
-    expect(await h.store.users.records.get(uid)).toMatchObject({ gateway: { gatewayId: fromGatewayId }, fences: {} });
+    expect(await h.store.users.records.get(uid)).toMatchObject({ gateway: { gatewayId: fromGatewayId }, fences: {},
+      activationLease: { status: "active", targetGatewayId: fromGatewayId, recoveryReadyAt: claim + 10 } });
     expect((await h.store.users.records.get(uid))?.fences.computerRecovery).toBeUndefined();
     expect((await h.store.gateways.roots.get(toGatewayId))?.runtimeRestartFence).toBeUndefined();
     expect(await h.store.journal.operations.get(operationId)).toMatchObject({

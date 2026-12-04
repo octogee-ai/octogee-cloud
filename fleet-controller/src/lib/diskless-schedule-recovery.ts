@@ -86,5 +86,34 @@ export function planDisklessScheduleRecovery(input: {
     }
   }
   const nativeIds = new Set(jobs.map(job => job.id));
-  return { native: { ...snapshot, jobs, scratch: snapshot.scratch.filter(entry => nativeIds.has(entry.jobId)) }, declarations, retained };
+  const declarationIds = new Set(declarations.map(declaration => declaration.sourceJobId));
+  return {
+    native: { ...snapshot, jobs, scratch: snapshot.scratch.filter(entry => nativeIds.has(entry.jobId)) },
+    declarations,
+    declarationScratch: snapshot.scratch.filter(entry => declarationIds.has(entry.jobId)),
+    retained,
+  };
+}
+
+export function stageDisklessScheduleRecovery(
+  plan: ReturnType<typeof planDisklessScheduleRecovery>,
+  operationId: string,
+): NativeScheduleCheckpoint {
+  if (plan.native.jobs.length) throw new Error("Planned Builder schedule staging requires reauthorized declarations");
+  const jobs = plan.declarations.map(({ sourceJobId, agentId, job }) => ({
+    ...job,
+    id: sourceJobId,
+    agentId,
+    enabled: false,
+    state: {},
+    createdAtMs: 0,
+    updatedAtMs: 0,
+  }));
+  return {
+    version: 1,
+    operationId,
+    agentIds: plan.native.agentIds,
+    jobs,
+    scratch: plan.declarationScratch,
+  };
 }

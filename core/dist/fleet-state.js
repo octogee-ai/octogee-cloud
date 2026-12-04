@@ -789,10 +789,17 @@ async function acknowledgeReservedRebuildPlacement(tx, current, input, attempt, 
     }, { gatewayId: fromGatewayId });
     await tx.users.records.setFence(uid, "migration", CLEAR, migration);
     if (user.activationLease && gateway.gatewayClass === "isolated") {
-        const { leaseId, generation, status } = user.activationLease;
-        await tx.users.records.patchActivationLease(uid, { targetGatewayId: gatewayId,
-            ...(promotion?.sourcePodUid ? { status: "active" } : {}) }, { leaseId, generation, status: [status] });
+        await assignReservedRebuildLease(tx, { uid, gatewayId, lease: user.activationLease, activates: Boolean(promotion?.sourcePodUid), now });
     }
+}
+async function assignReservedRebuildLease(tx, input) {
+    const { uid, gatewayId, lease, activates, now } = input;
+    const { leaseId, generation, status } = lease;
+    const nextStatus = activates ? "active" : status;
+    await tx.users.records.patchActivationLease(uid, { targetGatewayId: gatewayId,
+        ...(nextStatus === "active" ? { status: nextStatus, recoveryReadyAt: now } : {}),
+        ...(activates && status !== "active" && lease.activeAt === undefined ? { activeAt: now } : {}),
+    }, { leaseId, generation, status: [status] });
 }
 function assertPlannedSharedRestoreReceipt(attempt) {
     const { targetPodUid } = recordOrEmpty(attempt.plannedSharedRestore);
