@@ -1,7 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
+import { continuousPlacementMigrationOperationId } from "@octogee/core/placement-migrations";
 import type { OperationRecord } from "@octogee/core/platform-state";
-import { verifiedIncomingSharedMoveCanYield } from "./owner-activation-queue.js";
+import { sharedDeparturesYieldingToRecoveredRollout, verifiedIncomingSharedMoveCanYield } from "./owner-activation-queue.js";
 
 const source = "shared-old";
 const shared = "shared-live";
@@ -25,14 +26,20 @@ function placementOperation(id: string, uid: string, fromGatewayId: string, toGa
 }
 
 function fixture(overrides: { leaseOperation?: string; anotherAssignment?: boolean; movingFence?: boolean; schedulerRetirement?: "dormant" | "active" | "wrong-home";
-  leaseSource?: string; leaseEpoch?: number; allocationOwner?: string; falseSharedOwner?: boolean; taskOwner?: string } = {}) {
+  leaseSource?: string; leaseEpoch?: number; allocationOwner?: string; falseSharedOwner?: boolean; taskOwner?: string; recovered?: boolean } = {}) {
   const root = (gatewayId: string, gatewayClass: "isolated" | "shared") =>
     ({ gatewayId, gatewayClass, desiredRelease: 1, liveRelease: 1, latestRelease: 1, desiredStatus: "running",
       ownerUid: null, builderSlug: null, allocation: null });
   const assigned = (uid: string, gatewayId: string) => ({ uid, slug: uid, gatewayId, source: "migrate-user", state: "serving",
     epoch: 8, createdAt: 1, updatedAt: 1, updatedByOperationId: null });
   const store = createDocumentFixtureStore({
-    [`gateways/${source}`]: { ...root(source, "shared"), ...(overrides.falseSharedOwner ? { ownerUid: "bob" } : {}) },
+    [`gateways/${source}`]: { ...root(source, "shared"), ...(overrides.falseSharedOwner ? { ownerUid: "bob" } : {}),
+      ...(overrides.recovered ? { desiredStatus: "draining", desiredRelease: 2, latestRelease: 2 } : {}) },
+    ...(overrides.recovered ? { "glmOperations/recovery": { kind: "restart-gateway", status: "succeeded",
+      createdBy: "operator", createdAt: 1, startedAt: 2, completedAt: 9, input: { gatewayId: source }, steps: [],
+      sourceRuntimeRecovery: { gatewayId: source, podUid: "recovered-pod",
+        release: { release: 2, operationId: "recovered-rollout" }, managementHealth: { health: true } },
+    } } : {}),
     [`gateways/${shared}`]: root(shared, "shared"),
     [`gateways/${target}`]: { ...root(target, "isolated"), ownerUid: "alice", builderSlug: "alice",
       allocation: { kind: "disposable-builder", schemaVersion: 1, leaseId: "lease", generation: 2, claimedByUid: overrides.allocationOwner ?? "alice" } },
@@ -68,7 +75,7 @@ function fixture(overrides: { leaseOperation?: string; anotherAssignment?: boole
     leaseExpiresAt: null, leaseRestartCount: null, createdAt: 1, updatedAt: 1, startedAt: 1,
     completedAt: null, error: null,
   }, "absent");
-  return { prove, activation, backingOff, untouched, putRunningTransfer };
+  return { store, prove, activation, backingOff, untouched, putRunningTransfer };
 }
 
 describe("incoming Shared operation yield", () => {
@@ -130,5 +137,28 @@ describe("incoming Shared operation yield", () => {
     await expect(fenced.prove(fenced.backingOff)).resolves.toBe(false);
     const { prove, activation, untouched } = fixture();
     await expect(prove(untouched, { ...activation, input: { ...activation.input, recoverSourceOnly: true } })).resolves.toBe(false);
+  });
+});
+
+describe("rollout after stopped-source recovery", () => {
+  it("lets the proven rollout precede only the paired, effectless moves on the current assignment", async () => {
+    const { store, untouched, backingOff } = fixture({ recovered: true });
+    await store.controllerState.sharedPoolScaler.put({ schemaVersion: 1, actionSequence: 1, lastActionAt: 5,
+      replacements: [{ sourceGatewayId: source, targetGatewayId: shared, updatedAt: 5 }] }, "absent");
+    const id = continuousPlacementMigrationOperationId({
+      uid: "bob", builderSlug: "bob", fromGatewayId: source, toGatewayId: shared, sourceAssignmentEpoch: 8,
+    });
+    const rollout: OperationRecord = { id: "recovered-rollout", kind: "rollout", status: "pending",
+      origin: "operator", createdBy: "recovery", createdAt: 10, startedAt: null, completedAt: null,
+      input: { gatewayId: source, targetRelease: 2 }, steps: [] };
+    const matches = (moves: OperationRecord[], candidate = rollout) =>
+      store.transaction({ label: "test.recovered-rollout-queue" }, tx => sharedDeparturesYieldingToRecoveredRollout(tx, candidate, moves));
+    await expect(matches([{ ...untouched, id }])).resolves.toEqual(new Set([id]));
+    await expect(matches([{ ...backingOff, id }])).resolves.toEqual(new Set([id]));
+    await expect(matches([{ ...untouched, id: "stale-assignment" }, { ...untouched, id, restoreAttempt: {} }])).resolves.toEqual(new Set());
+    await expect(matches([{ ...untouched, id, input: { ...untouched.input, toGatewayId: "shared-foreign" } }])).resolves.toEqual(new Set());
+    await expect(matches([{ ...untouched, id }], { ...rollout, id: "different-rollout" })).resolves.toEqual(new Set());
+    await expect(matches([{ ...untouched, id }], { ...rollout, input: { ...rollout.input, targetRelease: 3 } })).resolves.toEqual(new Set());
+    await expect(matches([{ ...untouched, id }], { ...rollout, createdBy: "normal-operator" })).resolves.toEqual(new Set());
   });
 });
