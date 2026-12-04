@@ -121,14 +121,17 @@ async function restoreUserRuntimeFromSnapshotInner(adapter, snapshot, opts) {
     steps.push(...(await ensureSshKeyAndGitea(adapter, slug, true)));
     throwIfAborted(signal, uid);
     markStep("workspace-repo");
+    const seedTemplates = opts.skipWorkspaceTemplateSeeding !== true;
     const workspaceSteps = snapshot.repoUrl
-        ? await convergeWorkspaceCheckout(adapter, uid, snapshot, ctx)
+        ? await convergeWorkspaceCheckout(adapter, uid, snapshot, ctx, { seedTemplates })
         : [];
     steps.push(...workspaceSteps);
-    if (!workspaceSteps.includes("write-templates")) {
+    if (!workspaceSteps.includes("clone-workspace-repo")) {
         adapter.ensureUserDirectories(slug);
-        await adapter.writeUserTemplateFiles(ctx);
-        steps.push("write-templates");
+        if (seedTemplates) {
+            await adapter.writeUserTemplateFiles(ctx);
+            steps.push("write-templates");
+        }
     }
     throwIfAborted(signal, uid);
     markStep("project-clones");
@@ -507,7 +510,7 @@ async function provisionWorkspace(adapter, snapshot, ctx, markStep, through) {
         : await ensureSshKeyAndGitea(adapter, slug)));
     markStep("workspace-repo");
     steps.push(...(through
-        ? await convergeWorkspaceCheckout(adapter, uid, snapshot, ctx, "service")
+        ? await convergeWorkspaceCheckout(adapter, uid, snapshot, ctx, { path: "service" })
         : await ensureWorkspaceRepo(adapter, uid, snapshot, ctx)));
     markStep("project-clones");
     const projectClones = rehydratesProjectCheckouts(adapter, snapshot)
@@ -582,19 +585,19 @@ async function ensureWorkspaceRepo(adapter, uid, snapshot, ctx) {
     await adapter.gitHost.ensureRepo(snapshot.slug, { kind: "system-config" });
     return convergeWorkspaceCheckout(adapter, uid, snapshot, ctx);
 }
-async function convergeWorkspaceCheckout(adapter, uid, snapshot, ctx, path = "gateway") {
+async function convergeWorkspaceCheckout(adapter, uid, snapshot, ctx, { path = "gateway", seedTemplates = true } = {}) {
     const { slug } = snapshot;
     if (adapter.hasWorkspaceGitDir(slug)) {
         if (adapter.hasGitRemote(slug))
             return [];
         if (snapshot.repoUrl) {
             adapter.log(`[add:${slug}] workspace Git metadata is incomplete; repairing from canonical Gitea`);
-            return cloneExistingWorkspaceRepo(adapter, snapshot, ctx);
+            return cloneExistingWorkspaceRepo(adapter, snapshot, ctx, seedTemplates);
         }
         return recoverMissingWorkspaceRemote(adapter, uid, ctx, path);
     }
     if (snapshot.repoUrl) {
-        return cloneExistingWorkspaceRepo(adapter, snapshot, ctx);
+        return cloneExistingWorkspaceRepo(adapter, snapshot, ctx, seedTemplates);
     }
     return initNewWorkspaceRepo(adapter, uid, ctx, path);
 }
@@ -608,7 +611,7 @@ async function recoverMissingWorkspaceRemote(adapter, uid, ctx, path) {
     adapter.log(`[add:${ctx.slug}] workspace remote recovered + Firestore updated (${repoUrl})`);
     return ["init-workspace-repo"];
 }
-async function cloneExistingWorkspaceRepo(adapter, snapshot, ctx) {
+async function cloneExistingWorkspaceRepo(adapter, snapshot, ctx, seedTemplates) {
     const { slug, repoUrl } = snapshot;
     if (adapter.hasUserDir(slug) && !adapter.hasWorkspaceGitDir(slug)) {
         adapter.log(`[add:${slug}] removing partial workspace before clone; projects stay`);
@@ -619,9 +622,10 @@ async function cloneExistingWorkspaceRepo(adapter, snapshot, ctx) {
         throw new Error(`[add:${slug}] workspace clone from ${repoUrl} failed`);
     }
     adapter.ensureUserDirectories(slug);
-    await adapter.writeUserTemplateFiles(ctx);
-    adapter.log(`[add:${slug}] workspace cloned from Gitea; template files ensured`);
-    return ["clone-workspace-repo", "write-templates"];
+    if (seedTemplates)
+        await adapter.writeUserTemplateFiles(ctx);
+    adapter.log(`[add:${slug}] workspace cloned from Gitea`);
+    return seedTemplates ? ["clone-workspace-repo", "write-templates"] : ["clone-workspace-repo"];
 }
 async function initNewWorkspaceRepo(adapter, uid, ctx, path) {
     adapter.ensureUserDirectories(ctx.slug);

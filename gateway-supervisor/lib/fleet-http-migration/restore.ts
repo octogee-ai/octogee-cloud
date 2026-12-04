@@ -294,6 +294,7 @@ async function performRestore(deps: MigrationHandlerDeps, body: RestoreMigration
   const adapter = restorationAdapter(deps, body, snapshot, restoreWorkspace, omissions => { configOmissions = omissions; });
   const restored = await restoreUserRuntimeFromSnapshot(adapter, snapshot, {
     ...(deps.adapter.isIsolatedGateway?.() === false ? { migrationId: body.migrationId } : {}),
+    ...(restoreWorkspace ? { skipWorkspaceTemplateSeeding: true } : {}),
     ...(body.freshRuntimeStores ? { deferRuntimeVerification: true, deferWorkspaceContextReassert: true } : {}),
   });
   if (restored.restored) await completeRestoredBuilderProjection(deps, body, restoreWorkspace);

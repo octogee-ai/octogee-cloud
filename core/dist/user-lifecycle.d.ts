@@ -355,6 +355,7 @@ export declare function prepareUserRuntimePublication(options?: {
 interface RestoreUserRuntimeOptions extends AddUserOptions {
     keepSourceQuiescing?: true;
     deferWorkspaceContextReassert?: true;
+    skipWorkspaceTemplateSeeding?: true;
 }
 export declare function restoreUserRuntimeFromSnapshot(adapter: UserLifecycleAdapter, snapshot: UserSnapshot, opts?: RestoreUserRuntimeOptions): Promise<RestoreUserRuntimeResult>;
 export declare function cloneProjectsFromSnapshot(adapter: UserLifecycleAdapter, snapshot: UserSnapshot, options?: {
