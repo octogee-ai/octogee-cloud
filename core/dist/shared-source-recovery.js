@@ -99,14 +99,18 @@ function sourceCapabilityRetry(operation) {
             Number.isSafeInteger(attempt.startedAt) && Number.isSafeInteger(attempt.completedAt) &&
             attempt.startedAt >= (history[index - 1]?.completedAt ?? 1) && attempt.completedAt >= attempt.startedAt);
 }
+function isPendingDrainWithoutEffects(operation) {
+    return operation.kind === "migrate-user" && operation.status === "pending" &&
+        operation.origin === "automatic" && operation.createdBy === PLACEMENT_MIGRATION_ACTOR &&
+        operation.startedAt === null && operation.completedAt === null && operation.steps.length === 0 &&
+        hasNoPlacementEffects(operation);
+}
 function recoverablePairedDrain(operation, assignment, gatewayId, replacement, sourceUids) {
+    if (!assignment || !replacement || !isPendingDrainWithoutEffects(operation))
+        return false;
     const input = operation.input;
-    if (!assignment || !replacement || operation.kind !== "migrate-user" || operation.status !== "pending" ||
-        operation.origin !== "automatic" || operation.createdBy !== PLACEMENT_MIGRATION_ACTOR ||
-        operation.startedAt !== null || operation.completedAt !== null || operation.steps.length ||
-        !hasNoPlacementEffects(operation) || Object.keys(input).length !== 5 ||
-        input.source !== CONTINUOUS_PLACEMENT_SOURCE || input.fromGatewayId !== gatewayId ||
-        input.toGatewayId !== replacement || input.userSlug !== assignment.slug)
+    if (Object.keys(input).length !== 5 || input.source !== CONTINUOUS_PLACEMENT_SOURCE ||
+        input.fromGatewayId !== gatewayId || input.toGatewayId !== replacement || input.userSlug !== assignment.slug)
         return false;
     return operation.id === continuousPlacementMigrationOperationId({ uid: assignment.uid, builderSlug: assignment.slug,
         fromGatewayId: gatewayId, toGatewayId: replacement, sourceAssignmentEpoch: assignment.assignmentEpoch }) &&

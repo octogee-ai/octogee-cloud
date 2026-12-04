@@ -17,6 +17,23 @@ type ReleaseAuthority = Pick<CentralReleaseAuthority, 'resolveManifest'>;
 type Deps = SharedPodRecoveryDeps & { releaseAuthority?: ReleaseAuthority };
 interface SourceRecovery extends SharedSourceRecoveryAuthority { sourceSha: string; images: Record<string, string>; payload?: ReleasePayload; supersede?: SharedSourceRecoverySupersession }
 const object = (value: unknown): Row => value && typeof value === 'object' && !Array.isArray(value) ? value as Row : {};
+
+function assertSourceRecoveryPayload(input: Row): void {
+  if (input.postgresAgentStores && (!isReleasePayload(input.payload) ||
+      input.images.gateway !== `${input.payload.imageRepository}:${input.payload.imageTag}` ||
+      input.images['gateway-edge'] !== `${input.payload.gatewayEdgeImage?.imageRepository}:${input.payload.gatewayEdgeImage?.imageTag}`)) {
+    throw new Error('PostgreSQL source recovery requires its immutable release payload');
+  }
+}
+
+async function assertRegistryRecoveryBuild(input: Row, authority: ReleaseAuthority | undefined): Promise<void> {
+  if (!authority || !input.postgresAgentStores) throw new Error('source recovery build identity is unavailable');
+  const manifest = await authority.resolveManifest(input.sourceSha);
+  if (manifest.sourceSha !== input.sourceSha || !isDeepStrictEqual(input.payload, centralGatewayReleasePayload(manifest))) {
+    throw new Error('source recovery payload does not match the immutable Gateway release');
+  }
+}
+
 export async function resolveSharedSourceRecovery(
   op: Operation, deployedSha: string, release: RecoveryRelease, authority?: ReleaseAuthority,
 ): Promise<SourceRecovery> {
@@ -27,18 +44,8 @@ export async function resolveSharedSourceRecovery(
   }
   assertRecoveryImages(object(input.images), input.sourceSha, release);
   if (Object.keys(object(input.images)).length !== 2) throw new Error('source recovery image surface is invalid');
-  if (input.postgresAgentStores && (!isReleasePayload(input.payload) ||
-      input.images.gateway !== `${input.payload.imageRepository}:${input.payload.imageTag}` ||
-      input.images['gateway-edge'] !== `${input.payload.gatewayEdgeImage?.imageRepository}:${input.payload.gatewayEdgeImage?.imageTag}`)) {
-    throw new Error('PostgreSQL source recovery requires its immutable release payload');
-  }
-  if (input.sourceSha !== deployedSha) {
-    if (!authority || !input.postgresAgentStores) throw new Error('source recovery build identity is unavailable');
-    const manifest = await authority.resolveManifest(input.sourceSha);
-    if (manifest.sourceSha !== input.sourceSha || !isDeepStrictEqual(input.payload, centralGatewayReleasePayload(manifest))) {
-      throw new Error('source recovery payload does not match the immutable Gateway release');
-    }
-  }
+  assertSourceRecoveryPayload(input);
+  if (input.sourceSha !== deployedSha) await assertRegistryRecoveryBuild(input, authority);
   return input as SourceRecovery;
 }
 async function authority(tx: PlatformStateTransaction, op: Operation, input: SourceRecovery): Promise<Stored<GatewayRoot>> {
