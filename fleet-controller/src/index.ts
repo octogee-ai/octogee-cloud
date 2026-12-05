@@ -191,6 +191,7 @@ import { createAddGatewayHandler } from "./handlers/add-gateway.js";
 import { createMigrateUserHandler, type MigrateUserDeps } from "./handlers/migrate-user.js";
 import { createDurableRebuildRollbackHandler } from "./lib/durable-rebuild-rollback.js";
 import { createCentralOpenClawRuntimeComparison } from "./lib/central-openclaw-runtime.js";
+import { createPairedSharedRuntimeComparison } from "./lib/paired-shared-runtime-comparison.js";
 import { immutableImageDigest, observedRebuildCandidateBuild, readVerifiedGatewayOpenClawBuild } from "./lib/verified-openclaw-build.js";
 import { assertDurableRebuildRollbackClaimable, hasDurableRebuildRollback, assertPlannedRebuildReclaim, normalizeDurableConfigOmissions, recordDurableRebuildTargetProgress, reserveDurableRebuild, readDurableRebuildCandidateHome, readDurableRebuildProgress, readSharedRebuildAgentIds, saveDurableRebuild, setDurableRebuildSourceAdmission } from "@octogee/core/durable-user-rebuild";
 import { createPlannedRebuildWriters } from "./lib/planned-rebuild-writers.js";
@@ -3554,6 +3555,7 @@ async function buildHandlers(
     readGatewaySystemConfigCommit: (gatewayId) => readGatewaySystemConfigCommit(store, gatewayId),
     ...(centralOpenClawRuntimeComparison ? {
       compareInstalledOpenClaw: centralOpenClawRuntimeComparison,
+      comparePairedSharedRuntime: createPairedSharedRuntimeComparison({ store, runKubectl: spawnKubectl, namespace: NAMESPACE, log: logFn }),
       readSharedOpenClawLaunch: (pod: { name: string; uid: string }) => readSharedOpenClawLaunch(spawnKubectl, NAMESPACE, pod),
     } : {}),
     readOpenClawBuild: (gatewayId, release, allowHeldTarget, rebuildTarget) => {

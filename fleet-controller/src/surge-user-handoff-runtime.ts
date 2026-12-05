@@ -43,7 +43,7 @@ interface PodList {
       phase?: string;
       podIP?: string;
       conditions?: Array<{ type?: string; status?: string }>;
-      containerStatuses?: Array<{ name?: string; imageID?: string; state?: { running?: object; waiting?: { reason?: string } } }>;
+      containerStatuses?: Array<{ name?: string; imageID?: string; containerID?: string; state?: { running?: object; waiting?: { reason?: string } } }>;
     };
   }>;
 }
@@ -77,10 +77,11 @@ function surgePodCheckpointRelease(label: string | undefined): { checkpointRelea
     : {};
 }
 
-function runningSurgeGateway(status: NonNullable<PodList["items"]>[number]["status"]): Pick<SurgePod, "gatewayContainerRunning" | "observedGatewayImage"> {
+function runningSurgeGateway(status: NonNullable<PodList["items"]>[number]["status"]): Pick<SurgePod, "gatewayContainerRunning" | "observedGatewayImage" | "gatewayContainerId"> {
   const gateway = status?.containerStatuses?.find(container => container.name === "gateway" && container.state?.running);
   if (!gateway) return {};
-  return { gatewayContainerRunning: true, ...(gateway.imageID ? { observedGatewayImage: gateway.imageID } : {}) };
+  return { gatewayContainerRunning: true, ...(gateway.imageID ? { observedGatewayImage: gateway.imageID } : {}),
+    ...(gateway.containerID ? { gatewayContainerId: gateway.containerID } : {}) };
 }
 
 export function parseSurgePodSnapshot(raw: string): SurgePodSnapshot {

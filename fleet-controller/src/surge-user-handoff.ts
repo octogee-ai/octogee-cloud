@@ -30,6 +30,7 @@ export interface SurgePod {
   image?: string;
   observedGatewayImage?: string;
   gatewayContainerRunning?: true;
+  gatewayContainerId?: string;
   checkpointRelease?: number;
   uid: string;
   name: string;

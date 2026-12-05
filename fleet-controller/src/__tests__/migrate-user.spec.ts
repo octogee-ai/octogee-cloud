@@ -4635,6 +4635,23 @@ describe("source-owned user activation", () => {
 });
 
 describe("live handoff runtime identity", () => {
+  it.each(["same", "unknown"] as const)("keeps the paired measurement result %s after the registry budget is exceeded", async result => {
+    const h = mkDeps();
+    vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, epoch: 4, assignmentMode: "assigned", gatewayClass: "shared" });
+    h.deps.compareInstalledOpenClaw = vi.fn(async () => "budget-exceeded" as const);
+    h.deps.comparePairedSharedRuntime = vi.fn(async () => result);
+    h.deps.readSharedOpenClawLaunch = vi.fn(async () => "equal-launch");
+    vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (gatewayId, release) => {
+      const digest = `sha256:${(gatewayId === "gw-blue" ? "a" : "b").repeat(64)}`;
+      return { ...verifiedBuild(release, "d".repeat(40), digest), observedImageReference: `central/gateway@${digest}`,
+        observedSharedPod: { uid: gatewayId, name: gatewayId }, observedSharedContainerId: `runtime-${gatewayId}` };
+    });
+    const outcome = await createMigrateUserHandler(h.deps)(mkOp({}), h.ctx);
+    expect(h.deps.comparePairedSharedRuntime).toHaveBeenCalledWith(expect.objectContaining({ fromGatewayId: "gw-blue", toGatewayId: "gw-green" }));
+    expect(outcome.success).toBe(result === "same");
+    expect(h.deps.commitCutover).toHaveBeenCalledTimes(result === "same" ? 1 : 0);
+  });
+
   it("hands off across image envelopes when both measured OpenClaw runtime identities match", async () => {
     const h = mkDeps();
     h.deps.compareInstalledOpenClaw = vi.fn(async () => "same" as const);
@@ -4744,7 +4761,7 @@ describe("live handoff runtime identity", () => {
     expect(h.deps.commitCutover).not.toHaveBeenCalled();
   });
 
-  it.each(["unknown", "unavailable"] as const)("does not take custody when the installed Shared runtime proof is %s", async comparison => {
+  it.each(["unknown", "unavailable", "budget-exceeded"] as const)("does not take custody when the installed Shared runtime proof is %s", async comparison => {
     const h = mkDeps({ sourceGatewayId: "shared-blue" });
     const automaticSharedRebuild = vi.fn(async () => ({ success: true, steps: [] }));
     h.deps.compareInstalledOpenClaw = vi.fn(async () => comparison);

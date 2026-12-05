@@ -159,7 +159,7 @@ describe("CENTRAL OpenClaw runtime comparison", () => {
 
   it("rejects oversized layer descriptors before downloading either archive", async () => {
     const { compare, request, references } = await registryFixture({ declaredTargetLayerSize: 49 * 1024 * 1024 });
-    expect(await compare(...references)).toBe("unknown");
+    expect(await compare(...references)).toBe("budget-exceeded");
     expect(request).toHaveBeenCalledTimes(4);
   });
 
