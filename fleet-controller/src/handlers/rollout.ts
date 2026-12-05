@@ -3,6 +3,7 @@ import { immutableImageDigest, type VerifiedOpenClawBuild } from "../lib/verifie
 import { readGatewayArtifactInStore, readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
 import type { GatewayRootPatch, PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
 import { withGatewayRuntimeMutation } from "../lib/gateway-runtime-mutation.js";
+import { rolloutConvergenceTimeoutMessage } from "../lib/rollout-convergence-timeout.js";
 import type { UserActivationTargetRollbackProof } from '../user-activation-roll-recovery.js';
 import type { Operation, OperationStep, StepStatus } from "@octogee/shared/types/glm";
 import type { GatewayMutableConfig } from "@octogee/shared/types/gateway-mutable-config";
@@ -428,10 +429,7 @@ async function awaitConvergence(
     if (elapsed >= deps.convergeTimeoutMs) {
       return {
         success: false,
-        error:
-          `roll of ${target.gatewayId} to ${target.imageTag} did not converge within ` +
-          `${deps.convergeTimeoutMs}ms` +
-          timeoutContext(narration),
+        error: rolloutConvergenceTimeoutMessage(target.gatewayId, target.imageTag, deps.convergeTimeoutMs) + timeoutContext(narration),
       };
     }
     await deps.wait(deps.pollIntervalMs);

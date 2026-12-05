@@ -3,6 +3,7 @@ import type { GatewayRoot, OperationRecord, PlatformStateStore } from "@octogee/
 import type { ReleasePayload } from "@octogee/shared/types/gateway-releases";
 import type { SurgePod } from "../surge-user-handoff.js";
 import { recoveredSharedSurgeBuildMatches } from "./recovered-shared-rollout.js";
+import { rolloutConvergenceTimeoutMessage } from "./rollout-convergence-timeout.js";
 
 const gatewayId = "shared-source";
 const digest = `sha256:${"a".repeat(64)}`;
@@ -43,15 +44,15 @@ function fixture() {
   return { ledger, rollout, recovery, matches, assignments, custody };
 }
 
-function timedOutRollout(f: ReturnType<typeof fixture>): OperationRecord {
-  const message = `roll of ${gatewayId} to ${target.imageTag} did not converge within 2700000ms — last status: converging r1 → r2`;
+function timedOutRollout(f: ReturnType<typeof fixture>, timeoutMs: number): OperationRecord {
+  const message = rolloutConvergenceTimeoutMessage(gatewayId, target.imageTag, timeoutMs) + " — last status: converging r1 → r2";
   return { ...f.rollout, status: "failed", completedAt: 30, error: message,
     steps: [{ name: "release-roll", status: "failed", startedAt: 6, completedAt: 30, error: message }] };
 }
 
-function terminalFixture(rolloutPatch?: Partial<OperationRecord>) {
+function terminalFixture(rolloutPatch?: Partial<OperationRecord>, timeoutMs = 2_700_000) {
   const f = fixture();
-  const terminal = { ...timedOutRollout(f), ...rolloutPatch };
+  const terminal = { ...timedOutRollout(f, timeoutMs), ...rolloutPatch };
   f.ledger.listByKind.mockResolvedValue([]);
   f.ledger.get.mockImplementation(async id => id === terminal.id ? terminal : f.recovery);
   return f;
@@ -88,8 +89,8 @@ describe("recovered Shared surge build proof", () => {
     await expect(matches()).resolves.toBe(false);
   });
 
-  it("continues the same durably owned Shared surge after the exact rollout times out", async () => {
-    const f = terminalFixture();
+  it.each([2_700_000, 3_000_000])("continues the same durably owned Shared surge after a %dms convergence timeout", async timeoutMs => {
+    const f = terminalFixture(undefined, timeoutMs);
     await expect(f.matches()).resolves.toBe(true);
   });
 

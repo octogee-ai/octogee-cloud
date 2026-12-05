@@ -3,6 +3,7 @@ import { immutableGuestImageRef } from "@octogee/core/isolated-gateway-lifecycle
 import type { GatewayRoot, OperationRecord, PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
 import type { ReleasePayload } from "@octogee/shared/types/gateway-releases";
 import type { SurgePod } from "../surge-user-handoff.js";
+import { isRolloutConvergenceTimeoutMessage } from "./rollout-convergence-timeout.js";
 
 export function receiptFields(value: unknown): Readonly<Record<string, unknown>> {
   return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -54,9 +55,8 @@ function matchesDesiredRollout(rollout: OperationRecord, root: GatewayRoot, targ
 }
 
 function recordedRolloutConvergenceTimeout(rollout: OperationRecord, root: GatewayRoot, target: ReleasePayload): boolean {
-  const timeout = `roll of ${root.gatewayId} to ${target.imageTag} did not converge within 2700000ms`;
   return rollout.status === "failed" && rollout.rolledBack !== true && typeof rollout.completedAt === "number" &&
-    (rollout.error === timeout || rollout.error?.startsWith(timeout + " — ") === true) &&
+    isRolloutConvergenceTimeoutMessage(root.gatewayId, target.imageTag, rollout.error) &&
     rollout.steps.some(step => step.name === "release-roll" && step.status === "failed" && step.error === rollout.error);
 }
 
