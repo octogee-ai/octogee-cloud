@@ -378,6 +378,85 @@ Record what the path held, then replace the pod. Remove each diagnostic once
 the selected base names the path, or logs the stack and cause of a reload
 failure, natively.
 
+### December 5 main refresh
+
+OpenClaw main was frozen at `73e195a4cf820e4b9d05bb3af7ee6f8693bfc338`
+(package version `2026.12.3`), 1,000 commits past the December 3 base.
+The [exact-tip push CI](https://github.com/openclaw/openclaw/actions/runs/47525788329)
+passed `security-fast` and skipped 41 jobs. The
+[scheduled full run on the preceding commit](https://github.com/openclaw/openclaw/actions/runs/47524953397)
+failed. The [latest successful scheduled full run](https://github.com/openclaw/openclaw/actions/runs/43129347832)
+was November 12 UTC at `cda0b61ac4d23fb0a5fa5530e37f9e74ce3face5`.
+
+The overlay at `89fb6215237249a17981a10327e2cf5b5de2da19` is published on
+[`ceckert/openclaw:gateway-refresh-20261205`](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261205).
+The range-diff maps all 20 previous patches. Twelve have identical diffs.
+Three follow-up commits adapt native imports, update the Mattermost routing
+fixture, and preserve creation custody through native SQLite worker admission.
+The rebase carries native deletion lease and retry handling into the retained
+detach path, keeps merged-profile lookup alongside channel membership, and
+preserves native SQLite descriptor retention. Mattermost channel sessions use
+the native host ingress API and still preserve each post's reply root.
+The removed shadowed update handler's fixture followed its native removal.
+Hosted requester facts, reviewer selection, scoped reload, detach and restore
+custody, and cron authority remain in the overlay.
+
+The clean upstream and overlay passed `pnpm build package` on Node 24.22.2 with
+pinned pnpm 12.15.0 and a frozen lockfile. Production, script and root test
+typechecks, 113 npm package lock checks, configuration generators, and the
+policy checks passed. Repository-wide lint passed on the final retry. The full formatter still
+flags only `src/gateway/server-methods/gateway-client-identity.ts`, unchanged
+from the December 3 overlay. Changed-file formatting passed.
+
+The first staging attempt was interrupted after six Mattermost tests reported
+a stale fixture calling the removed context helper. The corrected fixture runs
+through the native ingress API, and all 16 Mattermost routing and reaction
+tests pass. The first attempt's package objects and mirror were absent when
+checked. The cron restore tests passed on rerun with local process inspection
+available. Focused controls also passed for SQLite custody, requester facts,
+and channel membership. The final SQLite repair passed both recreation
+integration cases, all three local detach cases, and 17 custody and admission
+controls. Two PostgreSQL-specific detach cases require a local DSN and skipped.
+
+Both archives report the exact overlay commit and package version. Artifact
+integrity, Activity, Broker and Voice SDK contracts, broker runtime checks and
+25 staged npm distribution checks passed. The Gateway edge Browser projection
+was regenerated from the same source. All 53 local package, base-image,
+Browser provenance, publication and qualification harness tests passed.
+
+Publication created both objects with generation-zero writes and verified
+their full hashes at the recorded generations. The
+[prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-89fb62152372-20261205)
+targets the exact overlay and serves the same verified archives.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-adb8fedf.tgz` | `1796484037102184` | `adb8fedfb549567c466da598fe75b2d8850138a24a89cf0d9c05b64ce9ac7071` |
+| `openclaw-mattermost-fc395575.tgz` | `1796484048631729` | `fc3955752246ea9088eb469a965880cbff1092df5e0a84ed038430909c5e330c` |
+
+The [installer qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/d2dc4700-9ed2-4163-9ea5-cc336d0b9e81)
+passed the installed package pair and built the Linux AMD64
+`openclaw-full-plugin-installer` target.
+
+The [PostgreSQL qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/c3d704ea-4a9d-48c2-80f2-c3843efddb3e)
+passed the installed retained-state upgrade from `e9c9cd30` using the
+restricted Gateway role. It qualified 11 routines, 15 triggers and 321
+expressions with `definitionsUnchanged=true` relative to the earlier candidate.
+Compared with Cloud main, the catalog adds a
+`session_transcript_fts_search_sync` fingerprint. The source and compiled
+catalogs were rebuilt from artifact generation `1796484467169968`.
+
+The earlier [prerelease](https://github.com/ceckert/openclaw/releases/tag/gateway-032bf41c12ee-20261205)
+passed [installer](https://console.cloud.google.com/cloud-build/builds;region=us-central1/eff37acf-99db-41b5-a0d3-186c3d2dbe92),
+[PostgreSQL](https://console.cloud.google.com/cloud-build/builds;region=us-central1/c6b10865-097f-4c79-ae36-c68bf4fbb06b),
+and [Shared and Builder image qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/b39771d2-eeb2-4de9-8745-9b9da9483968).
+Two additional local recreation integrations failed on that pin. Its immutable
+artifacts remain available, and the final release supersedes it.
+
+The workspace UI candidate changes mobile Browser dropdown handling and other
+shipped JavaScript. It passed the app typecheck and 104 focused surface and
+snapshot tests against the product consumer tree.
+
 ### December 3 main refresh
 
 OpenClaw main was frozen at `fdf666d03d196f843f0d559a20bf560badf8882b`
