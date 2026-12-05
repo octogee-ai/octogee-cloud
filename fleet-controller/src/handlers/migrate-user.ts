@@ -5,6 +5,7 @@ import { armAutomaticSharedRebuild, beginAutomaticSharedExclusion, recordAutomat
   reserveAutomaticSharedRebuild, saveAutomaticSharedRebuild, setAutomaticSharedSourceRollback, DurableRebuildApprovalChangedError, SharedRetirementJournalMissingError, SharedRebuildRetryRefused, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { compareVerifiedOpenClawBuilds, type CompareInstalledOpenClaw, type RebuildProof, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
+import type { ComparePairedSharedRuntime } from "../lib/paired-shared-runtime-comparison.js";
 import type { DisklessSharedRecoveryInput, DisklessSharedRestore, readDisklessActivationWriterExcluded } from "@octogee/core/fleet-state";
 import type { FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
 import { DISKLESS_ACTIVATION_WRITER_EXCLUDED } from "@octogee/shared/types/isolated-operation-ids";
@@ -183,6 +184,7 @@ export interface MigrateUserDeps {
 
   readGatewaySystemConfigCommit: (gatewayId: string) => Promise<string | null>;
   compareInstalledOpenClaw?: CompareInstalledOpenClaw;
+  comparePairedSharedRuntime?: ComparePairedSharedRuntime;
   readSharedOpenClawLaunch?: (pod: NonNullable<VerifiedOpenClawBuild["observedSharedPod"]>) => Promise<string | null>;
   readOpenClawBuild: (gatewayId: string, release: number, allowHeldTarget?: boolean, rebuildTarget?: RebuildProof) => Promise<VerifiedOpenClawBuild | null>;
 
@@ -2178,14 +2180,24 @@ async function assertPrivateProjectAgentCompatibility(deps: MigrateUserDeps, op:
   throw new GatewayCompatibilityPendingError(`gateway compatibility pending: status 503: ${reason}`);
 }
 
+async function compareSharedPlacementBuilds(
+  deps: MigrateUserDeps, targets: MigrationTargets, source: VerifiedOpenClawBuild | null, target: VerifiedOpenClawBuild | null,
+) {
+  const comparison = await compareVerifiedOpenClawBuilds(source, target, deps.compareInstalledOpenClaw);
+  if (comparison !== "budget-exceeded") return comparison;
+  if (targets.fromGatewayClass !== "shared" || targets.toGatewayClass !== "shared" || !source || !target) return "unknown";
+  return await deps.comparePairedSharedRuntime?.({ fromGatewayId: targets.fromGatewayId, toGatewayId: targets.toGatewayId, source, target }) ?? "unknown";
+}
+
 async function confirmMeasuredOpenClawPair(
   readPair: () => Promise<[VerifiedOpenClawBuild | null, VerifiedOpenClawBuild | null]>,
   source: VerifiedOpenClawBuild | null,
   target: VerifiedOpenClawBuild | null,
-  { compareInstalledOpenClaw, readSharedOpenClawLaunch }: MigrateUserDeps,
+  deps: MigrateUserDeps, targets: MigrationTargets,
 ): Promise<"same" | "changed" | "unproven" | "unavailable"> {
-  if (!source?.observedSharedPod || !target?.observedSharedPod || !compareInstalledOpenClaw || !readSharedOpenClawLaunch) return "unproven";
-  const comparison = await compareVerifiedOpenClawBuilds(source, target, compareInstalledOpenClaw);
+  const { readSharedOpenClawLaunch } = deps;
+  if (!source?.observedSharedPod || !target?.observedSharedPod || !deps.compareInstalledOpenClaw || !readSharedOpenClawLaunch) return "unproven";
+  const comparison = await compareSharedPlacementBuilds(deps, targets, source, target);
   if (comparison === "unavailable") return "unavailable";
   if (comparison !== "same") return "unproven";
   const [sourceLaunch, targetLaunch] = await Promise.all([
@@ -2198,6 +2210,7 @@ async function confirmMeasuredOpenClawPair(
 
 function measuredPeerMatches(before: VerifiedOpenClawBuild, after: VerifiedOpenClawBuild | null): boolean {
   return after !== null && before.observedSharedPod?.uid === after.observedSharedPod?.uid &&
+    before.observedSharedContainerId === after.observedSharedContainerId &&
     before.observedImageReference === after.observedImageReference;
 }
 
@@ -2216,7 +2229,7 @@ async function assertLiveHandoffOpenClawBuild(
     );
   }
   if (await compareVerifiedOpenClawBuilds(source, target) === "same") return;
-  const comparison = await confirmMeasuredOpenClawPair(readPair, source, target, deps);
+  const comparison = await confirmMeasuredOpenClawPair(readPair, source, target, deps, targets);
   if (comparison === "same") return;
   if (comparison === "unavailable" && unproven === "wait") {
     throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: installed OpenClaw runtime verification is temporarily unavailable");
@@ -2248,7 +2261,7 @@ async function selectAutomaticSharedRebuild(deps: MigrateUserDeps, operation: Op
   if (!sourceBuild?.observedSharedPod || !targetBuild?.observedSharedPod) {
     throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: Shared placement lacks exact OpenClaw pod evidence");
   }
-  const relation = await compareVerifiedOpenClawBuilds(sourceBuild, targetBuild, deps.compareInstalledOpenClaw);
+  const relation = await compareSharedPlacementBuilds(deps, targets, sourceBuild, targetBuild);
   if (relation === "same") return null;
   if (relation !== "different") {
     throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: Shared runtime comparison is unavailable");

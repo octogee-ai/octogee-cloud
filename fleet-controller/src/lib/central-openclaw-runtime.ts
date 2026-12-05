@@ -50,6 +50,7 @@ function digestOf(data: Uint8Array): string {
 }
 
 class RegistryUnavailableError extends Error {}
+class RegistryComparisonBudgetError extends Error {}
 
 const TRANSIENT_NETWORK_CODES = new Set([
   "ABORT_ERR", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EAI_AGAIN",
@@ -124,8 +125,9 @@ function layerSuffixes(source: Image, target: Image): [Layer[], Layer[]] {
   const prefix = firstChange < 0 ? source.layers.length : firstChange;
   const tail: [Layer[], Layer[]] = [source.layers.slice(prefix), target.layers.slice(prefix)];
   const work = tail.flat();
-  if (prefix === 0 || work.length > MAX_PAIR_LAYERS || work.some(layer => layer.size > MAX_COMPRESSED_LAYER) ||
-      work.reduce((total, entry) => total + entry.size, 0) > MAX_COMPRESSED_PAIR) throw new Error("OCI runtime comparison exceeds its budget");
+  if (prefix === 0) throw new Error("OCI runtime images lack a shared layer prefix");
+  if (work.length > MAX_PAIR_LAYERS || work.some(layer => layer.size > MAX_COMPRESSED_LAYER) ||
+      work.reduce((total, entry) => total + entry.size, 0) > MAX_COMPRESSED_PAIR) throw new RegistryComparisonBudgetError("OCI runtime comparison exceeds its budget");
   return tail;
 }
 
@@ -285,6 +287,7 @@ export function createCentralOpenClawRuntimeComparison(input: Input): CompareIns
         }), source, target, deadline);
       } catch (error) {
         input.log(`[openclaw-build] Could not verify installed runtime for the immutable image pair: ${error instanceof Error ? error.message : String(error)}`);
+        if (error instanceof RegistryComparisonBudgetError) return "budget-exceeded" as const;
         return !deadline.aborted && registryUnavailable(error) ? "unavailable" as const : "unknown" as const;
       }
     }).then(result => {

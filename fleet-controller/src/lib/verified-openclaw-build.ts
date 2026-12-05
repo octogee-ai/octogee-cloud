@@ -19,9 +19,10 @@ export interface VerifiedOpenClawBuild {
   isolatedImageDigest: string | null;
   observedImageReference?: string;
   observedSharedPod?: { name: string; uid: string };
+  observedSharedContainerId?: string;
 }
 
-export type OpenClawBuildComparison = "same" | "different" | "unknown" | "unavailable";
+export type OpenClawBuildComparison = "same" | "different" | "unknown" | "unavailable" | "budget-exceeded";
 export type CompareInstalledOpenClaw = (sourceImage: string, targetImage: string) => Promise<OpenClawBuildComparison>;
 
 export async function compareVerifiedOpenClawBuilds(
@@ -193,9 +194,9 @@ function verifyClusterBuild(
   const measured = reported ? immutableGuestImageRef(reported) : null;
   if (!measured) return build;
   if (measured !== immutableGuestImageRef(pod.image)) return null;
-  return root.gatewayClass === "shared"
-    ? { ...build, observedImageReference: measured, observedSharedPod: { name: pod.name, uid: pod.uid } }
-    : build;
+  if (root.gatewayClass !== "shared") return build;
+  return { ...build, observedImageReference: measured, observedSharedPod: { name: pod.name, uid: pod.uid },
+    ...(pod.gatewayContainerId ? { observedSharedContainerId: pod.gatewayContainerId } : {}) };
 }
 
 function servingHeartbeatMatches(runtime: FleetRegistryRecord, build: string, held: boolean, now: number): boolean {
