@@ -1729,7 +1729,7 @@
     "rimraf@>=4.2.0 <6.1.4": "^6.1.4"
   },
   "devDependencies": {
-    "@aws-sdk/client-sts": "^3.1176.0",
+    "@aws-sdk/client-sts": "^3.1179.0",
     "@google-cloud/kms": "^6.3.0",
     "@google-cloud/storage": "^8.4.0",
     "@octogee/core-testing": "file:../core-testing",
