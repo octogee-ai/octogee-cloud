@@ -1,4 +1,4 @@
-OpenClaw source 95d25f69d9dedfc2c5b7a1189486e5bdf6a0dd08
+OpenClaw source 89fb6215237249a17981a10327e2cf5b5de2da19
 
 MIT License
 

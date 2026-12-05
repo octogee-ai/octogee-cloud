@@ -1,5 +1,5 @@
 {
-  "sourceSha": "95d25f69d9dedfc2c5b7a1189486e5bdf6a0dd08",
+  "sourceSha": "89fb6215237249a17981a10327e2cf5b5de2da19",
   "routines": {
     "memory_index_chunks_search_sync": [
       "2d8d1fc22ff8f8d631ea85fa92758c3ce290f085bac3ded62f2995fe1361d9cd"
@@ -31,6 +31,7 @@
       "4d617c9234c4889c4fd0ebec017fc61f82b361014df615738e0f95adef00043d"
     ],
     "session_transcript_fts_search_sync": [
+      "5f4c1d0a50bb70f0e32e278cd21a3cb23cb5f8ed14442ea5a1100270bb3701a9",
       "1e8d50cc932c9e724f478c161cb70b0ab9676b15b01ff42c4915ca968518b040"
     ],
     "standing_intents_search_sync": [
