@@ -378,6 +378,45 @@ Record what the path held, then replace the pod. Remove each diagnostic once
 the selected base names the path, or logs the stack and cause of a reload
 failure, natively.
 
+### December 5 PostgreSQL reload correction
+
+The OpenClaw upstream base remains `73e195a4cf820e4b9d05bb3af7ee6f8693bfc338`
+(version `2026.12.3`). The correction at
+`a7495aa4fd7932a35dad15299cfc1c89df589e83` preserves the original 23 overlay
+commits and adds one commit. The comparison maps all 23 original patches
+without changes. [Corrected overlay branch](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261205-pm)
+
+Both isolated Kind attempts on the earlier package failed during
+`final-sync-state` after a saved configuration change failed to apply. A
+local live detach with PostgreSQL for shared and agent stores reproduced the
+same receipt and captured a synchronous plugin metadata read attempting to
+open PostgreSQL on the Gateway main thread. The fix prepares that metadata
+through the existing database worker and rechecks the reload transaction
+before applying it. [First attempt](https://github.com/octogee-ai/octogee-cloud/actions/runs/47557869654/attempts/1) ·
+[Second attempt](https://github.com/octogee-ai/octogee-cloud/actions/runs/47557869654/attempts/2) ·
+[Source reload stack captured by Kind](https://github.com/octogee-ai/octogee-cloud/actions/runs/47570829569)
+
+The exact source passed the six detach integration cases, 161 reload tests,
+the provider-switch end-to-end test, the core typecheck, and formatting for the
+affected files. Broader test typechecks flagged errors in untouched fixtures.
+Both archives identify this overlay SHA and version, and passed the package
+integrity checks. The Browser projection was regenerated from the same source.
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-c056a1f1.tgz` | `1796505799589600` | `c056a1f120ff0ff350b59a8cdc76736cf4fef7d0d0dd4c9523891ab8bfd6d023` |
+| `openclaw-mattermost-175d2984.tgz` | `1796505809885569` | `175d298408f475c0ae6cee67568374a726cc83d32df8f80d94beb8f50824da9d` |
+
+The package generations and prerelease mirror assets were verified against
+the recorded hashes. [Corrected prerelease](https://github.com/ceckert/openclaw/releases/tag/gateway-a7495aa4fd79-20261205)
+
+The [installer qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/ed47459f-824e-4f62-a278-ecc3a0cc4013) passed
+the exact installed package pair and built the Linux AMD64 full installer.
+The [PostgreSQL qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/b86df87a-d449-45a4-a5d7-3fd8603203f2) passed the retained-state
+upgrade from `e9c9cd30` with 11 routines, 15 triggers, and 321 expressions.
+Definitions matched the previous catalog. Both catalog copies come from the
+qualified artifact at generation `1796506264681853`.
+
 ### December 5 main refresh
 
 OpenClaw main was frozen at `73e195a4cf820e4b9d05bb3af7ee6f8693bfc338`
