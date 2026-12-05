@@ -16,7 +16,7 @@ const sourcePod: SurgePod = { uid: "original", name: "original-pod", podIP: "10.
 const targetPod: SurgePod = { ...sourcePod, uid: "target", name: "target-pod", podIP: "10.0.0.2", ready: false };
 
 function fixture() {
-  const root = { gatewayId, gatewayClass: "shared", desiredStatus: "draining", liveRelease: 1, desiredRelease: 2 } as GatewayRoot;
+  const root = { gatewayId, gatewayClass: "shared", desiredStatus: "draining", latestRelease: 2, liveRelease: 1, desiredRelease: 2 } as GatewayRoot;
   const rollout: OperationRecord = { id: "linked-rollout", kind: "rollout", status: "running",
     origin: "operator", createdBy: "recovery", createdAt: 5, startedAt: 6, completedAt: null, steps: [],
     input: { gatewayId, targetRelease: 2, imageTag: target.imageTag, imageRepository: target.imageRepository } };
@@ -26,11 +26,35 @@ function fixture() {
     sourceRuntimeRecovery: { gatewayId, podUid: sourcePod.uid, release: { operationId: rollout.id, release: 2 },
       installedImage: { podUid: sourcePod.uid, gatewayImageId: observed },
       managementHealth: { attemptId: "recovery", health: true } } };
-  const ledger = { listByKind: vi.fn(async () => [rollout]), get: vi.fn(async () => recovery) };
-  const store = { journal: { operations: ledger } } as unknown as Pick<PlatformStateStore, "journal">;
+  const ledger = { listByKind: vi.fn(async () => [rollout]), get: vi.fn<(id: string) => Promise<OperationRecord | null>>(async () => recovery) };
+  const migrationId = `surge-${gatewayId}-${targetPod.uid}`;
+  const custody = { gatewayId, uid: "synthetic-user", slug: "fixture", state: "quiescing", updatedByOperationId: migrationId,
+    sharedSurgeForwardRecovery: { operationId: migrationId, targetPodUid: targetPod.uid, receivingPodUid: targetPod.uid } };
+  const assignments = { list: vi.fn(async () => [custody]) };
+  const candidateUser = { gateway: { gatewayId }, slug: custody.slug, fences: { migration: { operationId: migrationId, state: "moving" } } };
+  const repositories = { journal: { operations: ledger }, gateways: {
+    roots: { get: vi.fn(async () => root) }, releases: { get: vi.fn(async () => ({ createdBy: recovery.id })) }, assignments,
+  }, users: { records: { get: vi.fn(async () => candidateUser) } } };
+  const store = { ...repositories,
+    transaction: (_options: unknown, callback: (tx: typeof repositories) => unknown) => callback(repositories),
+  } as unknown as PlatformStateStore;
   const original = { root, target, healthyBuild: target.openclawSourceSha, sourcePod, targetPod };
   const matches = (options: Partial<typeof original> = {}) => recoveredSharedSurgeBuildMatches(store, { ...original, ...options });
-  return { ledger, rollout, recovery, matches };
+  return { ledger, rollout, recovery, matches, assignments, custody };
+}
+
+function timedOutRollout(f: ReturnType<typeof fixture>): OperationRecord {
+  const message = `roll of ${gatewayId} to ${target.imageTag} did not converge within 2700000ms — last status: converging r1 → r2`;
+  return { ...f.rollout, status: "failed", completedAt: 30, error: message,
+    steps: [{ name: "release-roll", status: "failed", startedAt: 6, completedAt: 30, error: message }] };
+}
+
+function terminalFixture(rolloutPatch?: Partial<OperationRecord>) {
+  const f = fixture();
+  const terminal = { ...timedOutRollout(f), ...rolloutPatch };
+  f.ledger.listByKind.mockResolvedValue([]);
+  f.ledger.get.mockImplementation(async id => id === terminal.id ? terminal : f.recovery);
+  return f;
 }
 
 describe("recovered Shared surge build proof", () => {
@@ -62,5 +86,25 @@ describe("recovered Shared surge build proof", () => {
       ...recovery.sourceRuntimeRecovery, installedImage: { podUid: sourcePod.uid, gatewayImageId: staleImage },
     } });
     await expect(matches()).resolves.toBe(false);
+  });
+
+  it("continues the same durably owned Shared surge after the exact rollout times out", async () => {
+    const f = terminalFixture();
+    await expect(f.matches()).resolves.toBe(true);
+  });
+
+  it("refuses a timed-out rollout without the forward marker for the current receiving Pod", async () => {
+    const f = terminalFixture();
+    f.assignments.list.mockResolvedValueOnce([]);
+    await expect(f.matches()).resolves.toBe(false);
+    f.custody.sharedSurgeForwardRecovery.receivingPodUid = "another-pod";
+    await expect(f.matches()).resolves.toBe(false);
+  });
+
+  it("refuses a failed rollout with a different error or a competing active rollout", async () => {
+    await expect(terminalFixture({ error: "desired authority lost" }).matches()).resolves.toBe(false);
+    const f = terminalFixture();
+    f.ledger.listByKind.mockResolvedValue([{ ...f.rollout, id: "competing-rollout", status: "pending", input: { ...f.rollout.input, targetRelease: 3 } }]);
+    await expect(f.matches()).resolves.toBe(false);
   });
 });

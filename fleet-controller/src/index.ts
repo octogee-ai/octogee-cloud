@@ -2504,7 +2504,7 @@ function surgeBuildMatches(source: ObservedSurgeArtifact | null, target: Observe
 }
 
 async function assertVerifiedSurgeOpenClawBuild(
-  store: GatewayStateReader & Pick<PlatformStateStore, "journal">,
+  store: GatewayStateReader & Pick<PlatformStateStore, "journal" | "transaction">,
   input: { gatewayId: string; sourcePod: SurgePod; targetPod: SurgePod },
 ): Promise<void> {
   const { gatewayId, sourcePod, targetPod } = input;
