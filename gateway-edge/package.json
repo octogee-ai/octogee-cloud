@@ -35,7 +35,7 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@aws-sdk/client-sts": "^3.1176.0",
+    "@aws-sdk/client-sts": "^3.1179.0",
     "@google-cloud/kms": "^6.3.0",
     "@google-cloud/secret-manager": "^8.0.0",
     "@google-cloud/storage": "^9.0.0",
