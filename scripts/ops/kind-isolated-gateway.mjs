@@ -34,6 +34,8 @@ const MIGRATION_IN_FLIGHT = new Set(["pending", "running"]);
 const MARKER_READ_FAILURE_LIMIT = 3;
 const LOG_TAIL_LINES = 40;
 const EVENT_LIMIT = 20;
+const RELOAD_DIAGNOSTIC = /\[reload\] config reload (?:failed|deferred|skipped|disabled)\b|prepared model runtime reload failed after config commit:/;
+const STACK_LINE = /^(?:[ \t]+at |Caused by:)/;
 const SECRET_PATTERNS = [
   [/\b(bearer|basic)\s+[a-z0-9._~+/=-]+/gi, "$1 [redacted]"],
   [/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted]"],
@@ -159,7 +161,35 @@ function migrationOperationId(response, what) {
   return operationId;
 }
 
-export async function waitForMigration(deps, operationId, gatewayId) {
+function reloadDiagnosticLines(log) {
+  const diagnostics = [];
+  let events = 0;
+  let remainingStackLines = 0;
+  for (const line of log.split("\n")) {
+    if (RELOAD_DIAGNOSTIC.test(line)) {
+      if (events === 5) break;
+      events += 1;
+      diagnostics.push(line);
+      remainingStackLines = 29;
+    } else if (remainingStackLines > 0 && STACK_LINE.test(line)) {
+      diagnostics.push(line);
+      remainingStackLines -= 1;
+    } else {
+      remainingStackLines = 0;
+    }
+  }
+  return diagnostics.length ? diagnostics : ["No matching config reload events recorded"];
+}
+
+function migrationFailure(deps, sourceGatewayId, operation, message) {
+  const diagnostics = section(`Source Gateway ${sourceGatewayId} config reload diagnostics`, () => {
+    const since = Number.isFinite(operation?.createdAt) ? new Date(operation.createdAt).toISOString() : undefined;
+    return reloadDiagnosticLines(deps.gatewayLog(sourceGatewayId, since));
+  });
+  return new Error(redactSecrets([message, ...diagnostics].join("\n")));
+}
+
+export async function waitForMigration(deps, operationId, gatewayId, sourceGatewayId) {
   const migration = `migration ${operationId} to ${gatewayId}`;
   let operation = null;
   try {
@@ -169,9 +199,12 @@ export async function waitForMigration(deps, operationId, gatewayId) {
       return !MIGRATION_IN_FLIGHT.has(operation.status);
     }, { timeoutMs: MIGRATION_TIMEOUT_MS, intervalMs: 5_000, label: `${migration} to finish` }, deps.clock);
   } catch (error) {
-    throw new Error(operation ? `${error.message}; it is ${migrationState(operation)}` : error.message);
+    const message = operation ? `${error.message}; it is ${migrationState(operation)}` : error.message;
+    throw migrationFailure(deps, sourceGatewayId, operation, message);
   }
-  if (operation.status !== "succeeded") throw new Error(`${migration} ended ${migrationState(operation)}`);
+  if (operation.status !== "succeeded") {
+    throw migrationFailure(deps, sourceGatewayId, operation, `${migration} ended ${migrationState(operation)}`);
+  }
   deps.log(`${migration} succeeded`);
 }
 
@@ -350,7 +383,7 @@ async function restoreOnSharedAndMoveOut(deps, options, project, active) {
   const gatewayId = moved?.gatewayId;
   if (typeof gatewayId !== "string" || gatewayId === "") throw new Error(`${moving} answered without a gateway id`);
   try {
-    await waitForMigration(deps, migrationOperationId(moved, moving), gatewayId);
+    await waitForMigration(deps, migrationOperationId(moved, moving), gatewayId, options.gateway);
     await waitForUserMount(deps, options, gatewayId);
   } catch (error) {
     throw new Error(redactSecrets(`${error.message}\n${gatewayDiagnostics(deps, gatewayId)}`));
@@ -362,8 +395,8 @@ async function restoreOnSharedAndMoveOut(deps, options, project, active) {
 async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId }, { project, active, collaboration }) {
   const { log, clock } = deps;
   await waitForWorkspaceIdentities(deps, gatewayId);
+  await waitForMigration(deps, operationId, gatewayId, options.gateway);
   await waitForUserMount(deps, options, gatewayId);
-  await waitForMigration(deps, operationId, gatewayId);
   requireBoundHome(deps, gatewayId);
   if (collaboration) await verifyProjectCollaboration(deps, collaboration, "after the owner moved to an isolated gateway");
   const roundTrip = await coachRoundTrip(deps, options,
@@ -393,7 +426,7 @@ async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId 
   log(`Removed the generated SOUL.md from ${options.user}'s project ${active.slug} on ${gatewayId}`);
 
   const returning = deps.fleet(["user", "migrate", options.user, `--to=${options.gateway}`, "--apply"]).response;
-  await waitForMigration(deps, migrationOperationId(returning, `user migrate --to=${options.gateway}`), options.gateway);
+  await waitForMigration(deps, migrationOperationId(returning, `user migrate --to=${options.gateway}`), options.gateway, gatewayId);
   await waitForUserMount(deps, options, options.gateway, BOOT_TIMEOUT_MS);
   if (collaboration) {
     await verifyProjectCollaboration(deps, collaboration, "after the owner returned to the shared gateway");
@@ -434,7 +467,8 @@ export function isolatedDependencies(base, options) {
     removeGatewayFile: (gatewayId, path) => {
       gatewayExec(gatewayId, 'test -f "$1" && rm "$1"', [path]);
     },
-    gatewayLog: gatewayId => command("kubectl", [...kubectl, "logs", deployment(gatewayId), "-c", "gateway", "--tail=5000"]),
+    gatewayLog: (gatewayId, since) => command("kubectl",
+      [...kubectl, "logs", deployment(gatewayId), "-c", "gateway", "--tail=5000", ...(since ? [`--since-time=${since}`] : [])]),
     previousGatewayLog: gatewayId => command("kubectl",
       [...kubectl, "logs", deployment(gatewayId), "-c", "gateway", "--previous", `--tail=${LOG_TAIL_LINES}`]),
     gatewayPods: gatewayId => JSON.parse(command("kubectl",

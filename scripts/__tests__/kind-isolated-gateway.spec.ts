@@ -35,8 +35,10 @@ interface Scenario {
   identityReadyAfterBoot?: boolean;
   identityReadyAfterResume?: boolean;
   log?: string;
+  sharedLog?: string;
   lastError?: string | null;
   homeSurvives?: boolean;
+  isolatedNeverMounted?: boolean;
   gatewayStartsAfterMs?: number;
   markerReadError?: string;
   previousLog?: string;
@@ -85,9 +87,9 @@ function cluster(scenario: Scenario = {}) {
   let detached = false;
   let restored = false;
   let returned = false;
-  const operations = new Map<string, { finishesAt: number; ends: NonNullable<Migration["ends"]> }>();
+  const operations = new Map<string, { createdAt: number; finishesAt: number; ends: NonNullable<Migration["ends"]> }>();
   const startMigration = (id: string, migration: Migration | undefined, defaultMs: number) => {
-    operations.set(id, { finishesAt: now + (migration?.finishesAfterMs ?? defaultMs), ends: migration?.ends ?? SUCCEEDED });
+    operations.set(id, { createdAt: now, finishesAt: now + (migration?.finishesAfterMs ?? defaultMs), ends: migration?.ends ?? SUCCEEDED });
   };
   const inFlight = (id: string) => {
     const operation = operations.get(id);
@@ -107,8 +109,10 @@ function cluster(scenario: Scenario = {}) {
     if (scenario.homeSurvives === false) home.clear();
     home.set(BOOT_FILE, `boot-${boots}`);
     if (identityReady) home.set(READY_FILE, `boot-${boots}`);
-    mounted = ISOLATED;
-    isolatedMounted = ["lin"];
+    if (!scenario.isolatedNeverMounted) {
+      mounted = ISOLATED;
+      isolatedMounted = ["lin"];
+    }
   };
   const settle = () => {
     if (resumedProcessStartsAt === null || now < resumedProcessStartsAt) return;
@@ -159,8 +163,8 @@ function cluster(scenario: Scenario = {}) {
         const operation = operations.get(args[2]);
         if (!operation) throw new Error(`octogee-fleet --env=kind ops inspect ${args[2]} exited with 1: operation not found`);
         return { operation: inFlight(args[2])
-          ? { id: args[2], kind: "migrate-user", status: "running", steps: [{ name: "import", status: "succeeded" }, { name: "cutover-firestore", status: "running" }] }
-          : { id: args[2], kind: "migrate-user", ...operation.ends } };
+          ? { id: args[2], kind: "migrate-user", createdAt: operation.createdAt, status: "running", steps: [{ name: "import", status: "succeeded" }, { name: "cutover-firestore", status: "running" }] }
+          : { id: args[2], kind: "migrate-user", createdAt: operation.createdAt, ...operation.ends } };
       }
       if (noun === "user" && verb === "issue-passwords") {
         return { dryRun: false, response: { chat: { username: "lin", password: "chat-pass" }, git: { username: "ws-lin", password: "git" } } };
@@ -261,7 +265,10 @@ function cluster(scenario: Scenario = {}) {
     },
     writeGatewayFile: (_gatewayId: string, path: string, content: string) => { home.set(path, content); },
     removeGatewayFile: (gatewayId: string, path: string) => { events.push(`remove ${gatewayId} ${path}`); },
-    gatewayLog: () => scenario.log ?? "",
+    gatewayLog: (gatewayId: string, since?: string) => {
+      events.push(`gateway log ${gatewayId}${since ? ` since ${since}` : ""}`);
+      return (gatewayId === "shared-a" ? scenario.sharedLog : scenario.log) ?? "";
+    },
     previousGatewayLog: () => {
       if (scenario.previousLog === undefined) throw new Error("previous terminated container \"gateway\" not found");
       return scenario.previousLog;
@@ -403,6 +410,37 @@ describe("kind isolated gateway smoke", () => {
       `Timed out after 600s waiting for migration ${MIGRATION_TO_ISOLATED} to ${ISOLATED} to finish; it is running at step cutover-firestore`,
     );
     expect(events).not.toContain("chat post");
+  });
+
+  it("reports a final-sync failure and its source reload stack before waiting for a mount that cannot happen", async () => {
+    const reloadError = "2026-12-05T19:19:33Z [reload] config reload failed: Error: could not apply config";
+    const sharedLog = [
+      reloadError,
+      "    at reloadConfig (config-reload.js:300:12)",
+      "Caused by: Error: unable to read postgresql://gateway:fixture-password@localhost/state",
+      "    at openStore (worker.js:10:8)",
+      ...Array.from({ length: 60 }, () => "[scheduler] unrelated log line"),
+    ].join("\n");
+    const { deps, events } = cluster({
+      isolatedNeverMounted: true,
+      sharedLog,
+      migrationToIsolated: { ends: { status: "failed", steps: [
+        { name: "final-sync-state", status: "failed", error: "Gateway config was saved but application failed" },
+      ] } },
+    });
+
+    const failure = await run(deps, options).then(() => "", (error: Error) => error.message);
+
+    expect(failure).toContain("ended failed at step final-sync-state: Gateway config was saved but application failed");
+    expect(failure).toContain("Source Gateway shared-a config reload diagnostics");
+    expect(failure).toContain(reloadError);
+    expect(failure).toContain("at reloadConfig (config-reload.js:300:12)");
+    expect(failure).toContain("Caused by: Error: unable to read postgresql://[redacted]@localhost/state");
+    expect(failure).toContain("at openStore (worker.js:10:8)");
+    expect(failure).not.toContain("fixture-password");
+    expect(failure).not.toContain("unrelated log line");
+    expect(events).toContain("gateway log shared-a since 1970-01-01T00:00:00.000Z");
+    expect(deps.clock.now()).toBeLessThan(600_000);
   });
 
   it("does not retire the isolated gateway when the return to the shared gateway fails", async () => {
