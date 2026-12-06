@@ -1,4 +1,9 @@
 [[IgnoredVulns]]
+id = "GHSA-9239-v992-p74f"
+ignoreUntil = 2026-12-15
+reason = "Reviewed on 2026-12-06. tar 8.0.0 fixes decompression memory exhaustion. tar 8.1.3 still lacks the streaming extract interface called by node-gyp. Only the isolated toolchain retains tar 7. Firebase tooling only creates archives. node-gyp reads release headers by default, and users can supply archives to their own process, with exhaustion contained to their dedicated VM. ClawHub CI uses tar 8. Remove when the remaining parents support tar 8. Tracking #701 and https://github.com/advisories/GHSA-9239-v992-p74f."
+
+[[IgnoredVulns]]
 id = "GHSA-25mm-r35j-6hgm"
 ignoreUntil = 2026-12-15
 reason = "Reviewed 2026-12-01: published 2026-12-01; the first fixed release is tar 8.0.0 and every parent declares tar ^7. Synchronous stream extraction (tar.x({ sync: true }) without file, or a directly constructed UnpackSync) never ends after a failing entry, so a consumer awaiting completion hangs. Affected lockfiles and parents: gateway/isolated-toolchain, installed by npm ci on isolated gateways and run by the user or their agent, via firebase-tools (tar.create only) and node-gyp (async tar.extract); .github/clawhub-cli (Publish plugin workflow only) via @openclaw/plugin-inspector (x({ file, sync: true }) only). No caller in either tree uses the affected sync-stream path, so the hang is unreachable. Upgrade once a parent allows tar 8 or a patched 7.x is released. Tracking #698 and https://github.com/advisories/GHSA-25mm-r35j-6hgm."
@@ -96,4 +101,4 @@ reason = "Reviewed 2026-12-02: published 2026-12-02; PathReservations.getDirs() 
 [[IgnoredVulns]]
 id = "GHSA-ph3c-p786-j4rp"
 ignoreUntil = 2026-12-15
-reason = "Reviewed 2026-12-02: published 2026-12-02; a non-finite PAX size (Infinity) passes validation, dropping entries on extraction and throwing an uncaught exception when the entries are packed again. Fixed in tar 7.5.24, inside every parent's ^7 range. gateway/isolated-toolchain and .github/clawhub-cli stay at 7.5.22: octogee-cloud's required dependency review fails any change to a tar 7.x that still has open advisories, so its lockfiles stay at 7.5.22 until tar 8 is allowed, and .github/clawhub-cli also sets a 7-day npm min-release-age that 7.5.24 clears on 2026-12-03T17:40Z. Callers and reachability as reviewed under GHSA-3wwj-8j6r-q339: no caller parses an untrusted archive or repacks extracted entries. Move the remaining lockfiles to a fixed tar and drop this entry when those blocks clear. Tracking #701 and https://github.com/advisories/GHSA-ph3c-p786-j4rp."
+reason = "Reviewed on 2026-12-06. tar 7.5.24 fixes extraction and repacking errors from a non-finite PAX size. Only gateway/isolated-toolchain still uses tar 7.5.22. Dependency review blocks new tar 7.x versions with open advisories and node-gyp still needs the tar 7 interface. The toolchain's callers do not repack extracted entries. Move it to a fixed tar and remove this entry when the parent is compatible. Tracking #701 and https://github.com/advisories/GHSA-ph3c-p786-j4rp."
