@@ -140,6 +140,16 @@ describe("POST /internal/fleet/vm-runtime", () => {
       "gateways/b-x": { ...root, allocation: null },
       "users/uid-bob": user("shared-1"),
     })).toEqual(periodic);
+
+    const provisioning = appWith({
+      [BUNDLE]: bundle,
+      [RUNTIME]: runtime({ lifecycle: "provisioning", vm: { instanceId: "4242" } }),
+      "gateways/b-x": { ...root, allocation: null },
+    }, vmBound);
+    expect((await post(provisioning, { checkScheduledHomeCheckpoint: true }).expect(200)).body.homeCheckpoint).toEqual(deferred);
+    expect(provisioning.documents.reads).not.toContain("gateways/b-x");
+    expect(provisioning.documents.reads).not.toContain("users/uid-bob");
+
     const forced = appWith({
       ...docs,
       [RUNTIME]: runtime({ vm: { instanceId: "4242" }, vmHome: { checkpointRequestedAt: 50 } }),
