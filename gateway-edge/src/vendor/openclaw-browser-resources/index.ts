@@ -1,8 +1,8 @@
 // @ts-nocheck
 var pn = Object.create;
 var ue = Object.defineProperty;
-var fn = Object.getOwnPropertyDescriptor;
-var gn = Object.getOwnPropertyNames;
+var gn = Object.getOwnPropertyDescriptor;
+var fn = Object.getOwnPropertyNames;
 var mn = Object.getPrototypeOf, hn = Object.prototype.hasOwnProperty;
 var yn = (e, n) => () => {
   try {
@@ -11,10 +11,10 @@ var yn = (e, n) => () => {
     throw n = 0, a;
   }
 };
-var bn = (e, n, a, c) => {
+var bn = (e, n, a, l) => {
   if (n && typeof n == "object" || typeof n == "function")
-    for (let p of gn(n))
-      !hn.call(e, p) && p !== a && ue(e, p, { get: () => n[p], enumerable: !(c = fn(n, p)) || c.enumerable });
+    for (let p of fn(n))
+      !hn.call(e, p) && p !== a && ue(e, p, { get: () => n[p], enumerable: !(l = gn(n, p)) || l.enumerable });
   return e;
 };
 var wn = (e, n, a) => (a = e != null ? pn(mn(e)) : {}, bn(
@@ -35,21 +35,21 @@ var Fe = yn((Ue, J) => {
       threeOctet: new RegExp(`^${n}\\.${n}\\.${n}$`, "i"),
       twoOctet: new RegExp(`^${n}\\.${n}$`, "i"),
       longValue: new RegExp(`^${n}$`, "i")
-    }, c = new RegExp("^0[0-7]+$", "i"), p = new RegExp("^0x[a-f0-9]+$", "i"), g = "%[0-9a-z]{1,}", y = "(?:[0-9a-f]+::?)+", m = {
-      zoneIndex: new RegExp(g, "i"),
-      native: new RegExp(`^(::)?(${y})?([0-9a-f]+)?(::)?(${g})?$`, "i"),
-      deprecatedTransitional: new RegExp(`^(?:::)(${n}\\.${n}\\.${n}\\.${n}(${g})?)$`, "i"),
-      transitional: new RegExp(`^((?:${y})|(?:::)(?:${y})?)${n}\\.${n}\\.${n}\\.${n}(${g})?$`, "i")
+    }, l = new RegExp("^0[0-7]+$", "i"), p = new RegExp("^0x[a-f0-9]+$", "i"), f = "%[0-9a-z]{1,}", y = "(?:[0-9a-f]+::?)+", m = {
+      zoneIndex: new RegExp(f, "i"),
+      native: new RegExp(`^(::)?(${y})?([0-9a-f]+)?(::)?(${f})?$`, "i"),
+      deprecatedTransitional: new RegExp(`^(?:::)(${n}\\.${n}\\.${n}\\.${n}(${f})?)$`, "i"),
+      transitional: new RegExp(`^((?:${y})|(?:::)(?:${y})?)${n}\\.${n}\\.${n}\\.${n}(${f})?$`, "i")
     };
     function k(t, r) {
       if (t.indexOf("::") !== t.lastIndexOf("::"))
         return null;
-      let s = 0, o = -1, d = (t.match(m.zoneIndex) || [])[0], i, l;
+      let s = 0, o = -1, d = (t.match(m.zoneIndex) || [])[0], i, c;
       for (d && (d = d.substring(1), t = t.replace(/%.+$/, "")); (o = t.indexOf(":", o + 1)) >= 0; )
         s++;
       if (t.substr(0, 2) === "::" && s--, t.substr(-2, 2) === "::" && s--, s >= r)
         return null;
-      for (l = r - s, i = ":"; l--; )
+      for (c = r - s, i = ":"; c--; )
         i += "0:";
       return t = t.replace("::", i), t[0] === ":" && (t = t.slice(1)), t[t.length - 1] === ":" && (t = t.slice(0, -1)), r = (function() {
         let b = t.split(":"), C = [];
@@ -76,7 +76,7 @@ var Fe = yn((Ue, J) => {
       if (p.test(t))
         return parseInt(t, 16);
       if (t[0] === "0" && !isNaN(parseInt(t[1], 10))) {
-        if (c.test(t))
+        if (l.test(t))
           return parseInt(t, 8);
         throw new Error(`ipaddr: cannot parse ${t} as octal`);
       }
@@ -152,12 +152,12 @@ var Fe = yn((Ue, J) => {
           252: 2,
           254: 1,
           255: 0
-        }, d, i, l;
+        }, d, i, c;
         for (d = 3; d >= 0; d -= 1)
           if (i = this.octets[d], i in o) {
-            if (l = o[i], s && l !== 0)
+            if (c = o[i], s && c !== 0)
               return null;
-            l !== 8 && (s = !0), r += l;
+            c !== 8 && (s = !0), r += c;
           } else
             return null;
         return 32 - r;
@@ -206,8 +206,8 @@ var Fe = yn((Ue, J) => {
         for (r = this.parseCIDR(t), o = r[0].toByteArray(), i = this.subnetMaskFromPrefixLength(r[1]).toByteArray(), d = [], s = 0; s < 4; )
           d.push(parseInt(o[s], 10) & parseInt(i[s], 10)), s++;
         return new this(d);
-      } catch (l) {
-        throw new Error("ipaddr: the address does not have IPv4 CIDR format", { cause: l });
+      } catch (c) {
+        throw new Error("ipaddr: the address does not have IPv4 CIDR format", { cause: c });
       }
     }, u.IPv4.parse = function(t) {
       let r = this.parser(t);
@@ -233,8 +233,8 @@ var Fe = yn((Ue, J) => {
       if (r = t.match(a.fourOctet))
         return (function() {
           let d = r.slice(1, 6), i = [];
-          for (let l = 0; l < d.length; l++)
-            s = d[l], i.push(M(s));
+          for (let c = 0; c < d.length; c++)
+            s = d[c], i.push(M(s));
           return i;
         })();
       if (r = t.match(a.longValue)) {
@@ -358,8 +358,8 @@ var Fe = yn((Ue, J) => {
           65534: 1,
           65535: 0
         }, d, i;
-        for (let l = 7; l >= 0; l -= 1)
-          if (d = this.parts[l], d in o) {
+        for (let c = 7; c >= 0; c -= 1)
+          if (d = this.parts[c], d in o) {
             if (i = o[d], s && i !== 0)
               return null;
             i !== 16 && (s = !0), r += i;
@@ -397,12 +397,12 @@ var Fe = yn((Ue, J) => {
       }, t.prototype.toRFC5952String = function() {
         let r = /((^|:)(0(:|$)){2,})/g, s = "";
         this.zoneId && (s = `%${this.zoneId}`);
-        let o = this.toNormalizedString(), d = o.slice(0, o.length - s.length), i = 0, l = -1, b = -1, C;
+        let o = this.toNormalizedString(), d = o.slice(0, o.length - s.length), i = 0, c = -1, b = -1, C;
         for (; C = r.exec(d); ) {
           let S = (C[0].match(/0/g) || []).length;
-          S > b && (b = S, i = C.index, l = C[0].length);
+          S > b && (b = S, i = C.index, c = C[0].length);
         }
-        return l < 0 ? d + s : `${d.substring(0, i)}::${d.substring(i + l)}${s}`;
+        return c < 0 ? d + s : `${d.substring(0, i)}::${d.substring(i + c)}${s}`;
       }, t.prototype.toString = function() {
         return this.toRFC5952String();
       }, t;
@@ -440,8 +440,8 @@ var Fe = yn((Ue, J) => {
         for (r = this.parseCIDR(t), o = r[0].toByteArray(), i = this.subnetMaskFromPrefixLength(r[1]).toByteArray(), d = [], s = 0; s < 16; )
           d.push(parseInt(o[s], 10) & parseInt(i[s], 10)), s++;
         return new this(d);
-      } catch (l) {
-        throw new Error("ipaddr: the address does not have IPv6 CIDR format", { cause: l });
+      } catch (c) {
+        throw new Error("ipaddr: the address does not have IPv6 CIDR format", { cause: c });
       }
     }, u.IPv6.parse = function(t) {
       let r = this.parser(t);
@@ -458,12 +458,12 @@ var Fe = yn((Ue, J) => {
         }), o;
       throw new Error("ipaddr: string is not formatted like an IPv6 CIDR range");
     }, u.IPv6.parser = function(t) {
-      let r, s, o, d, i, l;
+      let r, s, o, d, i, c;
       if (o = t.match(m.deprecatedTransitional))
         return this.parser(`::ffff:${o[1]}`);
       if (m.native.test(t))
         return k(t, 8);
-      if ((o = t.match(m.transitional)) && (l = o[6] || "", r = o[1], o[1].endsWith("::") || (r = r.slice(0, -1)), r = k(r + l, 6), r && r.parts)) {
+      if ((o = t.match(m.transitional)) && (c = o[6] || "", r = o[1], o[1].endsWith("::") || (r = r.slice(0, -1)), r = k(r + c, 6), r && r.parts)) {
         for (i = [
           parseInt(o[2]),
           parseInt(o[3]),
@@ -516,12 +516,12 @@ var Fe = yn((Ue, J) => {
       let r = this.parse(t);
       return r.kind() === "ipv6" && r.isIPv4MappedAddress() ? r.toIPv4Address() : r;
     }, u.subnetMatch = function(t, r, s) {
-      let o, d, i, l;
+      let o, d, i, c;
       s == null && (s = "unicast");
       for (d in r)
         if (Object.prototype.hasOwnProperty.call(r, d)) {
           for (i = r[d], i[0] && !(i[0] instanceof Array) && (i = [i]), o = 0; o < i.length; o++)
-            if (l = i[o], t.kind() === l[0].kind() && t.match.apply(t, l))
+            if (c = i[o], t.kind() === c[0].kind() && t.match.apply(t, c))
               return d;
         }
       return s;
@@ -560,7 +560,7 @@ function pe(e) {
   if (n.target === "node" && ee(n.node, 256))
     return { ...a, target: "node", node: n.node };
 }
-function fe(e) {
+function ge(e) {
   return JSON.stringify([e.target, e.node, e.profile, e.targetId]);
 }
 
@@ -574,7 +574,7 @@ function x(e) {
 function T(e) {
   return x(e) ?? void 0;
 }
-function f(e) {
+function g(e) {
   return typeof e == "string" && e.trim() ? e : void 0;
 }
 
@@ -585,34 +585,34 @@ function U(e) {
 var xn = 2147e6, Ot = Math.floor(xn / 1e3);
 
 // openclaw/packages/gateway-client/src/session-projection-message-identity.ts
-function ge(e) {
+function fe(e) {
   return typeof e == "number" && Number.isSafeInteger(e) && e > 0 ? e : null;
 }
 function me(e, n) {
   let a = w(w(e)?.__openclaw);
-  return ge(a?.seq) ?? ge(n?.messageSeq);
+  return fe(a?.seq) ?? fe(n?.messageSeq);
 }
 function G(e) {
   let n = x(e);
   return n?.endsWith(":user") ? n.slice(0, -5) || null : n;
 }
 function ne(e, n) {
-  let a = w(e), c = x(a?.role)?.toLowerCase();
-  if (!a || !c)
+  let a = w(e), l = x(a?.role)?.toLowerCase();
+  if (!a || !l)
     return null;
-  let p = w(a.__openclaw), g = x(p?.importedFrom), y = x(p?.cliSessionId), m = x(p?.externalId), k = w(p?.transcriptPosition), R = x(k?.source), I = !(R !== null && R.length <= 128 && typeof k?.rawSeq == "number" && Number.isSafeInteger(k.rawSeq) && k.rawSeq >= 0) && !!(g || y || m), u = x(p?.idempotencyKey) ?? x(a.idempotencyKey) ?? x(n?.idempotencyKey) ?? x(n?.clientRunId), t = G(u), r = G(n?.runId), s = G(p?.runId), o = G(
+  let p = w(a.__openclaw), f = x(p?.importedFrom), y = x(p?.cliSessionId), m = x(p?.externalId), k = w(p?.transcriptPosition), R = x(k?.source), I = !(R !== null && R.length <= 128 && typeof k?.rawSeq == "number" && Number.isSafeInteger(k.rawSeq) && k.rawSeq >= 0) && !!(f || y || m), u = x(p?.idempotencyKey) ?? x(a.idempotencyKey) ?? x(n?.idempotencyKey) ?? x(n?.clientRunId), t = G(u), r = G(n?.runId), s = G(p?.runId), o = G(
     w(a.openclawStreamFallback)?.runId
-  ), d = x(p?.mirrorOrigin) !== null, i = c === "assistant" && x(a.api)?.toLowerCase() === "cli", l = i && t?.startsWith("cli-assistant:") ? x(t.slice(14)) : t, b = c === "assistant" ? s ?? r ?? o ?? (i || !d ? l : null) : s ?? l ?? r;
+  ), d = x(p?.mirrorOrigin) !== null, i = l === "assistant" && x(a.api)?.toLowerCase() === "cli", c = i && t?.startsWith("cli-assistant:") ? x(t.slice(14)) : t, b = l === "assistant" ? s ?? r ?? o ?? (i || !d ? c : null) : s ?? c ?? r;
   return {
-    role: c,
+    role: l,
     id: x(p?.id) ?? x(n?.messageId),
     sequence: me(e, n),
     idempotencyKey: u,
-    sendId: c === "user" ? t ?? b : null,
+    sendId: l === "user" ? t ?? b : null,
     runId: b,
     isImported: I,
     // Imported IDs belong to their provider and CLI session, never the native ID namespace.
-    externalSource: I && g && y && m ? JSON.stringify([g, y, m]) : null
+    externalSource: I && f && y && m ? JSON.stringify([f, y, m]) : null
   };
 }
 
@@ -620,10 +620,10 @@ function ne(e, n) {
 var Cn = /* @__PURE__ */ Symbol.for(
   "openclaw.provider-auth-persistence-error"
 ), ye, be, he = class extends (be = AggregateError, ye = Cn, be) {
-  constructor(a, c, { cause: p }) {
-    super([c, p], a, { cause: p });
+  constructor(a, l, { cause: p }) {
+    super([l, p], a, { cause: p });
     this[ye] = !0;
-    this.persistenceError = c, this.cleanupError = p;
+    this.persistenceError = l, this.cleanupError = p;
   }
 };
 
@@ -641,16 +641,16 @@ function O(e) {
 
 // openclaw/src/chat/canvas-render.ts
 function Sn(e) {
-  let n = f(e?.viewId);
+  let n = g(e?.viewId);
   if (!n || n.length > 128)
     return;
-  let a = f(e?.serverName), c = f(e?.toolName), p = f(e?.uiResourceUri), g = f(e?.toolCallId), y = f(e?.originSessionKey), m = e?.resultMetaState === "unavailable" ? "unavailable" : void 0;
-  return !!(a && a.length <= 256 && c && c.length <= 256 && p?.startsWith("ui://") && p.length <= 2048 && g && g.length <= 512) ? {
+  let a = g(e?.serverName), l = g(e?.toolName), p = g(e?.uiResourceUri), f = g(e?.toolCallId), y = g(e?.originSessionKey), m = e?.resultMetaState === "unavailable" ? "unavailable" : void 0;
+  return !!(a && a.length <= 256 && l && l.length <= 256 && p?.startsWith("ui://") && p.length <= 2048 && f && f.length <= 512) ? {
     viewId: n,
     serverName: a,
-    toolName: c,
+    toolName: l,
     uiResourceUri: p,
-    toolCallId: g,
+    toolCallId: f,
     ...y && y.length <= 512 ? { originSessionKey: y } : {},
     ...m ? { resultMetaState: m } : {}
   } : { viewId: n };
@@ -663,14 +663,14 @@ function xe(e) {
 }
 function Ce(e) {
   let n = h(e);
-  if (!n || f(n?.kind)?.trim().toLowerCase() !== "canvas")
+  if (!n || g(n?.kind)?.trim().toLowerCase() !== "canvas")
     return;
-  let c = h(n.presentation), p = h(n.view), g = h(n.source), y = Sn(h(n.mcpApp)), m = y?.viewId, R = f(c?.target) ?? f(n?.target) ?? "assistant_message";
+  let l = h(n.presentation), p = h(n.view), f = h(n.source), y = Sn(h(n.mcpApp)), m = y?.viewId, R = g(l?.target) ?? g(n?.target) ?? "assistant_message";
   if (R !== "assistant_message" && R !== "node_panel")
     return;
-  let M = f(c?.title) ?? f(p?.title), I = Tn(
-    U(c?.preferred_height) ?? U(c?.preferredHeight) ?? U(p?.preferred_height) ?? U(p?.preferredHeight)
-  ), u = f(c?.class_name) ?? f(c?.className), t = f(c?.style), r = f(c?.sandbox), s = f(p?.url) ?? f(p?.entryUrl), o = f(p?.id) ?? f(p?.docId), d = f(p?.boardWidgetName), i = xe(d) ? d : void 0, l = {
+  let M = g(l?.title) ?? g(p?.title), I = Tn(
+    U(l?.preferred_height) ?? U(l?.preferredHeight) ?? U(p?.preferred_height) ?? U(p?.preferredHeight)
+  ), u = g(l?.class_name) ?? g(l?.className), t = g(l?.style), r = g(l?.sandbox), s = g(p?.url) ?? g(p?.entryUrl), o = g(p?.id) ?? g(p?.docId), d = g(p?.boardWidgetName), i = xe(d) ? d : void 0, c = {
     kind: "canvas",
     surface: R,
     render: "url",
@@ -680,11 +680,11 @@ function Ce(e) {
     ...y ? { mcpApp: y } : {}
   };
   if (m && o === m)
-    return { ...l, viewId: o };
-  let b = s ?? (f(g?.type)?.trim().toLowerCase() === "url" ? f(g?.url) : void 0);
+    return { ...c, viewId: o };
+  let b = s ?? (g(f?.type)?.trim().toLowerCase() === "url" ? g(f?.url) : void 0);
   if (b)
     return {
-      ...l,
+      ...c,
       url: b,
       ...s && o ? { viewId: o } : {},
       ...u ? { className: u } : {},
@@ -746,9 +746,9 @@ function Re(e) {
   let a = O(n);
   if (!a)
     return !1;
-  let c = X(a);
-  if (c !== void 0)
-    return c;
+  let l = X(a);
+  if (l !== void 0)
+    return l;
   if ("error" in a) {
     let p = a.error;
     if (typeof p == "string")
@@ -855,32 +855,32 @@ function Y(e) {
     pattern: new RegExp(`(?:^|\\r?\\n)[ \\t]*${B(e)}[ \\t]*(?=\\r?\\n|$)`, "g")
   };
 }
-var si = Y(Un), ai = Y(Fn), di = Y(Oe), ci = Y(Ne);
-var jn = [
+var si = Y(Un), ai = Y(Fn), di = Y(Oe), li = Y(Ne);
+var $n = [
   "OpenClaw runtime context for the active user request in this turn. Do not reply to or describe this context. Use it to continue answering the active user request now. Do not wait for another message.",
   "OpenClaw runtime context for the immediately preceding user message.",
   "OpenClaw runtime event."
-], $n = new RegExp(
-  jn.flatMap((e) => {
+], jn = new RegExp(
+  $n.flatMap((e) => {
     let n = e.split(". ");
-    return n.map((a, c) => n.slice(c).join(". "));
+    return n.map((a, l) => n.slice(l).join(". "));
   }).map((e) => e.split(/\s+/).map(B).join("\\s+")).join("|")
 ), Bn = new RegExp(
   De.split(/\s+/).map(B).join("\\s+")
-), li = new RegExp(
-  `^[ \\t]*(?:${$n.source})\\s+${Bn.source}[ \\t]*(?:\\r?\\n|$)`,
+), ci = new RegExp(
+  `^[ \\t]*(?:${jn.source})\\s+${Bn.source}[ \\t]*(?:\\r?\\n|$)`,
   "gm"
 );
 
 // openclaw/packages/net-policy/src/ip.ts
-var je = wn(Fe(), 1);
-var Ni = [je.default.IPv4.parse("198.18.0.0"), 15];
+var $e = wn(Fe(), 1);
+var Ni = [$e.default.IPv4.parse("198.18.0.0"), 15];
 
 // openclaw/packages/tool-call-repair/src/grammar.ts
-var ji = new TextEncoder();
+var $i = new TextEncoder();
 
 // openclaw/src/shared/clawhub-recommendations.ts
-var $e = [
+var je = [
   "type",
   "id",
   "name",
@@ -889,7 +889,7 @@ var $e = [
   "installed",
   "official",
   "kind"
-], Ts = /* @__PURE__ */ new Set([...$e, "pluginId"]), ks = /* @__PURE__ */ new Set([...$e, "registry", "skillRef"]);
+], Ts = /* @__PURE__ */ new Set([...je, "pluginId"]), ks = /* @__PURE__ */ new Set([...je, "registry", "skillRef"]);
 
 // openclaw/src/shared/plugin-inline-view.ts
 var Ms = 16 * 1024;
@@ -901,8 +901,8 @@ function de(e) {
 
 // openclaw/ui/src/lib/chat/tool-call-diff.ts
 function Be(e) {
-  let n = L(e), a = n?.added, c = n?.removed;
-  return typeof a == "number" && Number.isInteger(a) && a >= 0 && typeof c == "number" && Number.isInteger(c) && c >= 0 ? { added: a, removed: c } : void 0;
+  let n = L(e), a = n?.added, l = n?.removed;
+  return typeof a == "number" && Number.isInteger(a) && a >= 0 && typeof l == "number" && Number.isInteger(l) && l >= 0 ? { added: a, removed: l } : void 0;
 }
 
 // openclaw/src/agents/agent-activity-presentation.ts
@@ -990,7 +990,6 @@ var Gn = {
     dashboard: "Dashboard"
   },
   common: {
-    reportBug: "Report a bug",
     suggestFeature: "Suggest a feature",
     showDetails: "Show details",
     uploadsDisabled: "File and image uploads are disabled.",
@@ -1086,9 +1085,7 @@ var Gn = {
     importing: "Importing\u2026",
     unsavedChanges: "You have unsaved changes",
     working: "Working",
-    showQr: "Show QR",
     relink: "Relink",
-    waitForScan: "Wait for scan",
     logout: "Logout",
     skipToMainContent: "Skip to main content"
   },
@@ -1474,7 +1471,6 @@ var Gn = {
   skillStatus: {},
   nav: {
     automationFailure: "An automation needs attention",
-    unreadAutomations: "{count} unread",
     gateway: {
       sectionLabel: "Gateway",
       primaryTag: "primary",
@@ -1599,7 +1595,7 @@ var Gn = {
     cron: "Automations",
     skills: "Skills",
     plugins: "Plugins",
-    clawhub: "ClawHub",
+    customize: "Customize",
     skillWorkshop: "Skill workshop",
     devices: "Devices",
     templates: "Templates",
@@ -1690,7 +1686,9 @@ var Gn = {
     close: "Close assistant sidebar",
     resize: "Resize assistant sidebar",
     dockBottom: "Dock assistant sidebar at bottom",
-    dockRight: "Dock assistant sidebar at right"
+    dockRight: "Dock assistant sidebar at right",
+    expand: "Expand assistant sidebar",
+    collapse: "Collapse assistant sidebar"
   },
   custodian: {
     title: {},
@@ -1722,7 +1720,8 @@ var Gn = {
   pluginsPage: {
     installed: "Installed",
     official: "Official",
-    install: "Install"
+    install: "Install",
+    needsAttention: "Needs attention"
   },
   labsPage: {
     sectionDescription: "Changes save without restarting the Gateway.",
@@ -2133,6 +2132,12 @@ Do the update it asks for on this machine, confirm the installed version, and te
       runningSetup: "Running setup",
       provisioningEnvironment: "Provisioning environment",
       startingFromSnapshot: "Starting from snapshot",
+      allocating: "Allocating cloud device",
+      booting: "Booting cloud device",
+      "preparing-repository": "Preparing repository",
+      enrolling: "Enrolling cloud device",
+      starting: "Starting",
+      saving: "Saving snapshot",
       preparingCloudEnvironment: "Preparing cloud environment",
       savingSnapshot: "Saving snapshot",
       preparingContext: "Preparing reply",
@@ -2501,6 +2506,9 @@ Do the update it asks for on this machine, confirm the installed version, and te
 var Ke = {
   chat: {
     toolCards: {
+      subagentResultDeliveryFailed: "Couldn\u2019t deliver subagent result",
+      subagentResultsDeliveryFailed: "Couldn\u2019t deliver subagent results",
+      subagentResult: "Subagent result",
       patch: {
         move: "Move {source} \u2192 {path}",
         add: "Add {path}",
@@ -2791,18 +2799,18 @@ var Ke = {
   }
 }, qe = Object.assign(
   () => {
-    let { activity: e, review: n, verbs: a, ...c } = Ke.chat.toolCards;
-    Object.assign(z.chat.toolCards, c), Object.assign(z.chat.toolCards.activity, e), Object.assign(z.chat.toolCards.review, n), Object.assign(z.chat.toolCards.verbs, a);
+    let { activity: e, review: n, verbs: a, ...l } = Ke.chat.toolCards;
+    Object.assign(z.chat.toolCards, l), Object.assign(z.chat.toolCards.activity, e), Object.assign(z.chat.toolCards.review, n), Object.assign(z.chat.toolCards.verbs, a);
   },
   { catalog: Ke }
 );
 
 // openclaw/ui/src/lib/protocol-validators.generated/activity.js
-function j(e) {
-  let n = 0, a = 0, c = 0;
+function $(e) {
+  let n = 0, a = 0, l = 0;
   for (; a < e.length; ) {
     let p = e.charCodeAt(a++) >> 10;
-    n += +((c << 8 | p) !== 13879), c = p;
+    n += +((l << 8 | p) !== 13879), l = p;
   }
   return n;
 }
@@ -2825,23 +2833,23 @@ var Ye = [
   (n, a) => Ye[0].test(n) || Je(e[n])
 ) && (e.delegation === void 0 || !("delegation" in e) || Vn(e.delegation)) && rt(e.itemId) && ot(e.phase) && He(e.kind) && He(e.title) && (e.status === void 0 || !("status" in e) || dt(e.status)) && (e.name === void 0 || !("name" in e) || N(e.name)) && (e.meta === void 0 || !("meta" in e) || N(e.meta)) && (e.commandBearing === void 0 || !("commandBearing" in e) || Q(e.commandBearing)) && (e.toolCallId === void 0 || !("toolCallId" in e) || N(e.toolCallId)) && (e.unpairedCall === void 0 || !("unpairedCall" in e) || Q(e.unpairedCall)) && (e.startedAt === void 0 || !("startedAt" in e) || Xe(e.startedAt)) && (e.endedAt === void 0 || !("endedAt" in e) || Xe(e.endedAt)) && (e.error === void 0 || !("error" in e) || N(e.error)) && (e.summary === void 0 || !("summary" in e) || N(e.summary)) && (e.progressText === void 0 || !("progressText" in e) || N(e.progressText)) && (e.suppressChannelProgress === void 0 || !("suppressChannelProgress" in e) || Q(e.suppressChannelProgress)) && (e.hideFromChannelProgress === void 0 || !("hideFromChannelProgress" in e) || Q(e.hideFromChannelProgress)) && (e.approvalId === void 0 || !("approvalId" in e) || N(e.approvalId)) && (e.approvalSlug === void 0 || !("approvalSlug" in e) || N(e.approvalSlug)), Je = (e) => !1, Vn = (e) => Array.isArray(e) && e.every((n, a) => Hn(n)) && e.length <= 32, Hn = (e) => typeof e == "object" && e !== null && !Array.isArray(e) && "runId" in e && "childSessionKey" in e && "status" in e && Object.getOwnPropertyNames(e).every(
   (n, a) => Ye[1].test(n) || Je(e[n])
-) && Xn(e.runId) && Yn(e.childSessionKey) && (e.label === void 0 || !("label" in e) || Ve(e.label)) && (e.groupId === void 0 || !("groupId" in e) || Ve(e.groupId)) && (e.runtimeMs === void 0 || !("runtimeMs" in e) || Jn(e.runtimeMs)) && Qn(e.status), Xn = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && j(e) >= 1) && (e.length <= 256 || e.length <= 512 && j(e) <= 256), Yn = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && j(e) >= 1) && (e.length <= 1024 || e.length <= 2048 && j(e) <= 1024), Ve = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && j(e) >= 1) && (e.length <= 512 || e.length <= 1024 && j(e) <= 512), Jn = (e) => Number.isFinite(e) && e >= 0 && e <= 9007199254740991, Qn = (e) => Zn(e) || et(e) || Qe(e) || nt(e) || tt(e), Zn = (e) => typeof e == "string" && e === "accepted", et = (e) => typeof e == "string" && e === "done", Qe = (e) => typeof e == "string" && e === "failed", nt = (e) => typeof e == "string" && e === "killed", tt = (e) => typeof e == "string" && e === "timeout", rt = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && j(e) >= 1), ot = (e) => it(e) || st(e) || at(e), it = (e) => typeof e == "string" && e === "start", st = (e) => typeof e == "string" && e === "update", at = (e) => typeof e == "string" && e === "end", He = (e) => typeof e == "string", dt = (e) => ct(e) || lt(e) || Qe(e) || ut(e) || pt(e), ct = (e) => typeof e == "string" && e === "running", lt = (e) => typeof e == "string" && e === "completed", ut = (e) => typeof e == "string" && e === "blocked", pt = (e) => typeof e == "string" && e === "skipped", N = (e) => typeof e == "string", Q = (e) => typeof e == "boolean", Xe = (e) => Number.isFinite(e);
+) && Xn(e.runId) && Yn(e.childSessionKey) && (e.label === void 0 || !("label" in e) || Ve(e.label)) && (e.groupId === void 0 || !("groupId" in e) || Ve(e.groupId)) && (e.runtimeMs === void 0 || !("runtimeMs" in e) || Jn(e.runtimeMs)) && Qn(e.status), Xn = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && $(e) >= 1) && (e.length <= 256 || e.length <= 512 && $(e) <= 256), Yn = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && $(e) >= 1) && (e.length <= 1024 || e.length <= 2048 && $(e) <= 1024), Ve = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && $(e) >= 1) && (e.length <= 512 || e.length <= 1024 && $(e) <= 512), Jn = (e) => Number.isFinite(e) && e >= 0 && e <= 9007199254740991, Qn = (e) => Zn(e) || et(e) || Qe(e) || nt(e) || tt(e), Zn = (e) => typeof e == "string" && e === "accepted", et = (e) => typeof e == "string" && e === "done", Qe = (e) => typeof e == "string" && e === "failed", nt = (e) => typeof e == "string" && e === "killed", tt = (e) => typeof e == "string" && e === "timeout", rt = (e) => typeof e == "string" && (e.length >= 2 || e.length >= 1 && $(e) >= 1), ot = (e) => it(e) || st(e) || at(e), it = (e) => typeof e == "string" && e === "start", st = (e) => typeof e == "string" && e === "update", at = (e) => typeof e == "string" && e === "end", He = (e) => typeof e == "string", dt = (e) => lt(e) || ct(e) || Qe(e) || ut(e) || pt(e), lt = (e) => typeof e == "string" && e === "running", ct = (e) => typeof e == "string" && e === "completed", ut = (e) => typeof e == "string" && e === "blocked", pt = (e) => typeof e == "string" && e === "skipped", N = (e) => typeof e == "string", Q = (e) => typeof e == "boolean", Xe = (e) => Number.isFinite(e);
 var Ze = (e) => Kn(e);
 
 // openclaw/ui/src/lib/chat/prepared-activity.ts
-function ce(e) {
+function le(e) {
   let n = h(e)?.activity;
   return Array.isArray(n) ? n.filter(Ze) : [];
 }
 
 // openclaw/ui/src/lib/chat/tool-call-grouping.ts
 qe();
-var ft = /* @__PURE__ */ new Set([
+var gt = /* @__PURE__ */ new Set([
   "knowledge_remember",
   "knowledge_edit_body",
   "knowledge_save_page",
   "knowledge_create_claim"
-]), ld = new Map([
+]), cd = new Map([
   ["skills_read", "reads"],
   ["skills_search", "searches"],
   ["memory_search", "searches"],
@@ -2850,7 +2858,7 @@ var ft = /* @__PURE__ */ new Set([
   ["knowledge_record", "memory"],
   ["knowledge_records", "memory"],
   ["knowledge_lookup", "memory"],
-  ...[...ft].map((e) => [e, "memory"]),
+  ...[...gt].map((e) => [e, "memory"]),
   ["sessions_send", "messages"],
   ["conversations_send", "messages"],
   ["agents_wait", "waits"],
@@ -2863,9 +2871,9 @@ function en(e) {
 }
 
 // openclaw/ui/src/lib/chat/tool-cards.ts
-var gt = /* @__PURE__ */ Symbol("projectedStopNames");
+var ft = /* @__PURE__ */ Symbol("projectedStopNames");
 function mt(e) {
-  return f(e.messageId) ?? f(w(e.__openclaw)?.id);
+  return g(e.messageId) ?? g(w(e.__openclaw)?.id);
 }
 function nn(e) {
   let n = w(w(e)?.__openclaw), a = w(n?.toolOutput);
@@ -2892,8 +2900,8 @@ function bt(e) {
     return e.content;
   if (Array.isArray(e.content)) {
     let n = e.content.flatMap((a) => {
-      let c = L(a)?.text;
-      return typeof c == "string" ? [c] : [];
+      let l = L(a)?.text;
+      return typeof l == "string" ? [l] : [];
     });
     if (n.length > 0)
       return n.join(`
@@ -2902,9 +2910,9 @@ function bt(e) {
 }
 function wt(...e) {
   for (let n of e) {
-    let a = L(n), c = a?.exitCode ?? a?.exit_code;
-    if (typeof c == "number" && Number.isInteger(c))
-      return c;
+    let a = L(n), l = a?.exitCode ?? a?.exit_code;
+    if (typeof l == "number" && Number.isInteger(l))
+      return l;
   }
 }
 function sn(e) {
@@ -2929,8 +2937,8 @@ function an(e, n) {
   if (e.activity?.unpairedCall)
     return n === !0 && e.live === !0 && e.completed !== !0 ? "running" : "unrecorded";
   if (e.activity) {
-    let { status: a, phase: c } = e.activity;
-    return a === "failed" || a === "blocked" ? a : a === "completed" ? "succeeded" : n === !0 && e.live === !0 && (a === "running" || c !== "end" && e.completed !== !0) ? "running" : "unknown";
+    let { status: a, phase: l } = e.activity;
+    return a === "failed" || a === "blocked" ? a : a === "completed" ? "succeeded" : n === !0 && e.live === !0 && (a === "running" || l !== "end" && e.completed !== !0) ? "running" : "unknown";
   }
   return tn(e) ? "failed" : n === !0 && e.live === !0 && e.completed !== !0 ? "running" : e.completed === !0 || e.live !== !0 && e.outputText !== void 0 ? "succeeded" : "unrecorded";
 }
@@ -2943,16 +2951,16 @@ function Ct(e, n) {
   return a?.surface === "assistant_message" ? { ...a, surface: "assistant_message" } : xt(n);
 }
 function St(e, n, a) {
-  let c = Ct(e, n);
-  if (c)
-    return { preview: c };
-  let p = w(w(e)?.browserTab), g = pe(p);
-  return a !== "browser" || !p || !g ? {} : { browserTab: g };
+  let l = Ct(e, n);
+  if (l)
+    return { preview: l };
+  let p = w(w(e)?.browserTab), f = pe(p);
+  return a !== "browser" || !p || !f ? {} : { browserTab: f };
 }
 function rn(e, n) {
   return Ie(e) ?? T(e.callId) ?? T(n.toolCallId) ?? T(n.tool_call_id) ?? T(n.toolUseId) ?? T(n.tool_use_id);
 }
-function le(e, n) {
+function ce(e, n) {
   return T(e.name) ?? T(n.toolName) ?? T(n.tool_name) ?? "tool";
 }
 function Tt(e) {
@@ -2961,38 +2969,38 @@ function Tt(e) {
 }
 var kt = 0;
 function on(e) {
-  let n = e, a = w(n.__openclaw), c = a?.catalogSource === !0, p = typeof n.role == "string" ? n.role.toLowerCase() : "", g = de(e) || p === "tool" || p === "function" || typeof n.toolName == "string" || typeof n.tool_name == "string", y = ht(n.content), m = X(n), k = n.__openclawToolStreamLive === !0, R = k ? en(n.__openclawToolStreamLiveOutput) : void 0, M = Be(n.__openclawToolStreamDiffStat), I = [], u = /* @__PURE__ */ new WeakSet(), t = mt(n), r = ne(n)?.runId ?? f(n.runId), s = (i, l, b = !1) => {
-    let C = bt(i), S = i.details ?? n.details, E = w(i.__openclaw), D = X(i) ?? m ?? (c ? !1 : void 0), $ = !c && C ? O(C.trim()) : void 0, W = c ? void 0 : w(S)?.bridgeDispatchStarted ?? $?.bridgeDispatchStarted, A = wt(i, S, $, b ? void 0 : n), v = i.subagentCollectionErrors ?? n.subagentCollectionErrors;
+  let n = e, a = w(n.__openclaw), l = a?.catalogSource === !0, p = typeof n.role == "string" ? n.role.toLowerCase() : "", f = de(e) || p === "tool" || p === "function" || typeof n.toolName == "string" || typeof n.tool_name == "string", y = ht(n.content), m = X(n), k = n.__openclawToolStreamLive === !0, R = k ? en(n.__openclawToolStreamLiveOutput) : void 0, M = Be(n.__openclawToolStreamDiffStat), I = [], u = /* @__PURE__ */ new WeakSet(), t = mt(n), r = ne(n)?.runId ?? g(n.runId), s = (i, c, b = !1) => {
+    let C = bt(i), S = i.details ?? n.details, E = w(i.__openclaw), D = X(i) ?? m ?? (l ? !1 : void 0), j = !l && C ? O(C.trim()) : void 0, W = l ? void 0 : w(S)?.bridgeDispatchStarted ?? j?.bridgeDispatchStarted, A = wt(i, S, j, b ? void 0 : n), v = i.subagentCollectionErrors ?? n.subagentCollectionErrors;
     return {
       outputText: C,
       ...typeof v == "number" && v > 0 ? { subagentCollectionErrors: v } : {},
-      ...c && E?.catalogTruncated === !0 ? { catalogTruncated: !0 } : {},
-      resultMessageId: c ? void 0 : !b && E && Object.hasOwn(E, "id") ? f(E.id) : t,
+      ...l && E?.catalogTruncated === !0 ? { catalogTruncated: !0 } : {},
+      resultMessageId: l ? void 0 : !b && E && Object.hasOwn(E, "id") ? g(E.id) : t,
       outputTruncated: (E && Object.hasOwn(E, "truncated") ? E : w(n.__openclaw))?.truncated === !0,
       toolOutput: nn(i) ?? nn(n),
       ...S !== void 0 ? { details: S } : {},
       ...D !== void 0 ? { isError: D } : {},
       ...A !== void 0 ? { exitCode: A } : {},
       ...typeof W == "boolean" ? { bridgeDispatchStarted: W } : {},
-      ...c ? {} : St(S, C, l)
+      ...l ? {} : St(S, C, c)
     };
   };
   for (let i = 0; i < y.length; i++) {
-    let l = y[i] ?? {}, b = re(l.type) || typeof l.name == "string" && (l.arguments != null || l.args != null || l.input != null);
-    if (!b && !H(l.type))
+    let c = y[i] ?? {}, b = re(c.type) || typeof c.name == "string" && (c.arguments != null || c.args != null || c.input != null);
+    if (!b && !H(c.type))
       continue;
-    let C = f(l.runId) ?? r, S = f(l.parentToolCallId), E = rn(l, n), D = le(l, n), $ = {
+    let C = g(c.runId) ?? r, S = g(c.parentToolCallId), E = rn(c, n), D = ce(c, n), j = {
       id: E ?? `${D}:${i}`,
       ...E ? { callId: E } : {},
       ...C ? { runId: C } : {},
       ...S ? { parentToolCallId: S } : {},
       name: D,
       messageId: t
-    }, W = l.details ?? n.details;
+    }, W = c.details ?? n.details;
     if (b) {
-      let _ = yt(l.arguments ?? l.args ?? l.input);
+      let _ = yt(c.arguments ?? c.args ?? c.input);
       I.push({
-        ...$,
+        ...j,
         args: _,
         inputText: Tt(_),
         ...W !== void 0 ? { details: W } : {},
@@ -3005,12 +3013,12 @@ function on(e) {
       });
       continue;
     }
-    let A = I.find((_) => _.id === $.id) ?? I.find(
+    let A = I.find((_) => _.id === j.id) ?? I.find(
       (_) => (
         // Same-name fallback belongs to legacy blocks missing an explicit identity.
         (!E || !_.callId) && _.name === D && _.outputText === void 0 && !u.has(_)
       )
-    ), v = g ? le({}, n) : void 0, un = v && v !== "browser" ? v : A?.name ?? v ?? D, q = s(l, un);
+    ), v = f ? ce({}, n) : void 0, un = v && v !== "browser" ? v : A?.name ?? v ?? D, q = s(c, un);
     if (A) {
       u.add(A), A.callId ??= E, A.runId ??= C, A.parentToolCallId ??= S, k || (A.completed = !0), Object.assign(A, q, {
         preview: q.preview,
@@ -3019,16 +3027,16 @@ function on(e) {
       continue;
     }
     I.push({
-      ...$,
+      ...j,
       completed: !0,
       ...q
     });
   }
-  if (g && I.length === 0) {
-    let i = typeof n.toolName == "string" && n.toolName || typeof n.tool_name == "string" && n.tool_name || "tool", l = rn({}, n);
+  if (f && I.length === 0) {
+    let i = typeof n.toolName == "string" && n.toolName || typeof n.tool_name == "string" && n.tool_name || "tool", c = rn({}, n);
     I.push({
-      id: l ?? `${le({}, n)}:0`,
-      ...l ? { callId: l } : {},
+      id: c ?? `${ce({}, n)}:0`,
+      ...c ? { callId: c } : {},
       ...r ? { runId: r } : {},
       name: i,
       completed: de(e) || p === "tool" || p === "function",
@@ -3037,13 +3045,13 @@ function on(e) {
     });
   }
   let o = new Map(
-    ce(e).filter((i) => !i.suppressChannelProgress).map((i) => [i.toolCallId ?? i.itemId, i])
+    le(e).filter((i) => !i.suppressChannelProgress).map((i) => [i.toolCallId ?? i.itemId, i])
   ), d;
-  for (let [i, l] of I.entries()) {
-    let b = l.callId ? n[gt]?.get(l.callId) : void 0;
-    b && (l.recordedStopName = b), c && a?.catalogTruncated === !0 && (l.catalogTruncated = !0);
-    let C = l.callId ? o.get(l.callId) : void 0;
-    C && (l.activity = C), !(!l.browserTab || l.callId || l.messageId) && (d ??= ++kt, l.previewRevision = `${d}:${i}`);
+  for (let [i, c] of I.entries()) {
+    let b = c.callId ? n[ft]?.get(c.callId) : void 0;
+    b && (c.recordedStopName = b), l && a?.catalogTruncated === !0 && (c.catalogTruncated = !0);
+    let C = c.callId ? o.get(c.callId) : void 0;
+    C && (c.activity = C), !(!c.browserTab || c.callId || c.messageId) && (d ??= ++kt, c.previewRevision = `${d}:${i}`);
   }
   return I;
 }
@@ -3053,37 +3061,37 @@ function dn(e) {
   let n = oe(e), a = n.toolCards;
   if (a)
     return a;
-  let c = on(e);
-  return n.toolCards = c, c;
+  let l = on(e);
+  return n.toolCards = l, l;
 }
 
 // openclaw/ui/src/lib/chat/browser-tab-preview.ts
 function It(e) {
   return e.callId ?? e.messageId ?? e.previewRevision;
 }
-var cn = /* @__PURE__ */ new WeakMap(), Rt = /* @__PURE__ */ new Map();
-function ln(e, n) {
-  let a = cn.get(e);
+var ln = /* @__PURE__ */ new WeakMap(), Rt = /* @__PURE__ */ new Map();
+function cn(e, n) {
+  let a = ln.get(e);
   if (a?.toolMessages === n)
     return a.latest;
-  let c;
-  for (let g of [e, n])
-    for (let y of g)
+  let l;
+  for (let f of [e, n])
+    for (let y of f)
       if (P(y))
         for (let m of dn(y)) {
           let k = It(m);
           if (m.browserTab && k && an(m, !1) === "succeeded") {
-            let R = fe(m.browserTab);
-            c ??= /* @__PURE__ */ new Map(), c.delete(R), c.set(R, { tab: m.browserTab, revision: k });
+            let R = ge(m.browserTab);
+            l ??= /* @__PURE__ */ new Map(), l.delete(R), l.set(R, { tab: m.browserTab, revision: k });
           }
         }
-  let p = c ?? Rt;
-  return cn.set(e, { toolMessages: n, latest: p }), p;
+  let p = l ?? Rt;
+  return ln.set(e, { toolMessages: n, latest: p }), p;
 }
 
 // gateway-edge/openclaw-browser-resources/entry.ts
 function Ld(e, n) {
-  return [...ln(e, []).values()].filter((c) => c.tab.target === "host" && c.tab.profile === n).at(-1) ?? null;
+  return [...cn(e, []).values()].filter((l) => l.tab.target === "host" && l.tab.profile === n).at(-1) ?? null;
 }
 export {
   Ld as latestNativeBrowserTab

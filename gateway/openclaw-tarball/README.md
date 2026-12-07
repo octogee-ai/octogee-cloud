@@ -378,6 +378,73 @@ Record what the path held, then replace the pod. Remove each diagnostic once
 the selected base names the path, or logs the stack and cause of a reload
 failure, natively.
 
+### December 6 main refresh
+
+OpenClaw main was frozen at `1fdf95213ca4f8444954d51611eddcad191c2622`
+(version `2026.12.3`). The exact-tip push CI was canceled before any jobs ran.
+The latest successful scheduled full run passed 151 jobs at
+`442b2db488921f0a9fc4130ab9c07ddf9633fede`.
+[Exact-tip CI](https://github.com/openclaw/openclaw/actions/runs/47735201327) ·
+[Latest green full CI](https://github.com/openclaw/openclaw/actions/runs/47672942747)
+
+The overlay at `2b09324344f32aea45399c957d6d3447c7933c03` retains all 24
+patches from the December 5 PostgreSQL reload correction. The range-diff pairs
+all 24. It shows 22 identical patches, the first patch adapted to current native
+paths, and regenerated validators and inventories. The rebase carries the
+native human-ingress check into collaborative steering, keeps native reply
+thread and queued group history, and preserves the platform's membership
+checks in linked session rows. The native reload planner still reads plugin
+metadata synchronously. The overlay carries the worker-backed reload fix.
+[Overlay branch](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261206)
+
+The frozen native checkout and the overlay passed `pnpm build package` with
+Node 24.22.2, pnpm 12.15.0 and the frozen lockfile. Both build-info files match
+their clean checkout's HEAD. Preflight, production, script and root test
+typechecks, lint, channel configuration, generated configuration and validator
+checks passed on the overlay. Full-tree formatting reports only
+`src/gateway/server-methods/gateway-client-identity.ts`, byte-identical to the
+December 5 overlay. The policy stage passed separately.
+
+All 57 focused Gateway, Mattermost, steering, membership and diagnostics tests
+passed. The first local detach run lacked PostgreSQL search extensions. All
+six detach cases passed after the test database enabled vector, pg_trgm and
+unaccent to match Cloud Build. The archive integrity and both source stamps
+passed. The 25 patched npm controls passed on the staged and independently
+installed copies. The Browser resources were regenerated from the same source.
+
+The package bucket created both objects write-once and verified their hashes
+at the generations below. The prerelease mirror serves the same verified
+archives and its tag points to the exact overlay commit.
+[Prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-2b09324344f3-20261206)
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-0df2e31f.tgz` | `1796611913096263` | `0df2e31fe9884cd6ddb3f05a613ca32d5df3f487017aecb861bae82e4198fd65` |
+| `openclaw-mattermost-75b7cc93.tgz` | `1796611925827561` | `75b7cc93370e2cc893a4840c4317af4388f254591f8d28c129cfc032c355b31c` |
+
+The separate workspace UI candidate includes the native change to Desktop host
+setup and passed the product app typecheck and 146 focused product tests.
+[Workspace UI PR](https://github.com/octogee-ai/octogee/pull/6161)
+
+The installer qualification verified source-matched OpenClaw, Codex, Parallel
+and Mattermost, checked the installed patched npm distribution, and built
+the Linux AMD64 full plugin installer target.
+[Installer qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/ae766a7d-a43e-4414-aa90-71c59cfa587e)
+
+The PostgreSQL 16 qualification passed the installed retained-state upgrade
+from `e9c9cd30` under the restricted Gateway role. It qualified 15 routines,
+19 triggers and 325 expressions with `definitionsUnchanged=false`. The
+source catalog comes from generation `1796612502826580`, and the compiled
+catalog was rebuilt from it.
+[PostgreSQL qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/3d59759c-9d75-4bca-b81c-efdff07810ce)
+
+The first Shared and Builder image qualification stopped during Shared image
+assembly. Native validation rejected `agents.defaults.compaction.mode`.
+Both Gateway templates now use native compaction defaults. OpenClaw removed
+the mode selector as part of its compaction update.
+[First image attempt](https://console.cloud.google.com/cloud-build/builds;region=us-central1/38f20d26-23eb-431f-8e47-a6df563f15dc) ·
+[OpenClaw compaction update](https://github.com/openclaw/openclaw/pull/213437)
+
 ### December 5 PostgreSQL reload correction
 
 The OpenClaw upstream base remains `73e195a4cf820e4b9d05bb3af7ee6f8693bfc338`
