@@ -438,6 +438,13 @@ source catalog comes from generation `1796612502826580`, and the compiled
 catalog was rebuilt from it.
 [PostgreSQL qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/3d59759c-9d75-4bca-b81c-efdff07810ce)
 
+The first Shared and Builder image qualification stopped during Shared image
+assembly. Native validation rejected `agents.defaults.compaction.mode`.
+Both Gateway templates now use native compaction defaults. OpenClaw removed
+the mode selector as part of its compaction update.
+[First image attempt](https://console.cloud.google.com/cloud-build/builds;region=us-central1/38f20d26-23eb-431f-8e47-a6df563f15dc) ·
+[OpenClaw compaction update](https://github.com/openclaw/openclaw/pull/213437)
+
 ### December 5 PostgreSQL reload correction
 
 The OpenClaw upstream base remains `73e195a4cf820e4b9d05bb3af7ee6f8693bfc338`

@@ -93,9 +93,6 @@
         "mode": "cache-ttl",
         "ttl": "1h"
       },
-      "compaction": {
-        "mode": "safeguard"
-      },
       "maxConcurrent": 8,
       "subagents": {
         "maxConcurrent": 8,
