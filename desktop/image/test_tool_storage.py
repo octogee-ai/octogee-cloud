@@ -287,6 +287,17 @@ class BootReconciliation(ToolStorage):
         if "show" in argv:
             return types.SimpleNamespace(stdout="inactive\ninactive\ninactive\n", returncode=0)
         if "ls" in argv:
+            if "--missing" in argv:
+                config = self.home / ".config/mise/config.toml"
+                installed = {version.name for version in (self.home / ".local/share/mise/installs/node").glob("*") if version.is_dir()}
+                missing_rows = []
+                if config.exists() and "[tools]" in config.read_text():
+                    for line in config.read_text().splitlines():
+                        if line.strip().startswith("node ="):
+                            wanted = line.split("=", 1)[1].strip().strip('"')
+                            if wanted not in installed:
+                                missing_rows.append({"version": wanted, "installed": False})
+                return types.SimpleNamespace(stdout=json.dumps({"node": missing_rows} if missing_rows else {}), returncode=0)
             rows = [{"version": version.name, "installed": True, "install_path": str(version)} for version in (self.home / ".local/share/mise/installs/node").glob("*") if version.is_dir()]
             return types.SimpleNamespace(stdout=json.dumps({"node": rows}), returncode=0)
         if "install" in argv:
@@ -306,8 +317,15 @@ class BootReconciliation(ToolStorage):
         reconcile(self.home, self.tools, self.cache, run=self.command, processes=lambda _uid: [])
         self.assertTrue((self.home / ".local/share/mise").is_symlink())
         self.assertTrue((self.home / ".config/octogee/mise-installs.json").is_file())
+        self.assertFalse(any("install" in argv for argv in self.calls))
+        self.assertEqual(sum("--installed" in argv for argv in self.calls), 1)
+        self.assertEqual(sum("--missing" in argv for argv in self.calls), 1)
         unit = (Path(__file__).parent / "rootfs/etc/systemd/system/octo-home-disk.service").read_text()
         self.assertIn("ExecStartPost=/usr/local/bin/octo-desktop-tool-storage --reconcile", unit)
+        limine = (Path(__file__).parent / "rootfs/etc/systemd/system/octo-limine-enroll.service").read_text()
+        self.assertIn("octo-gateway-agent.service", limine)
+        self.assertIn("Nice=19", limine)
+        self.assertIn("IOSchedulingClass=idle", limine)
         migration = (Path(__file__).parent / "rootfs/etc/systemd/system/octo-home-migrate.service").read_text()
         self.assertIn("After=octo-home-disk.service user@1000.service", migration)
         for file in ("sshd.service.d/10-octogee-home-authorization.conf", "user@1000.service.d/10-octogee-home.conf", "octo-desktop.service"):
@@ -390,7 +408,7 @@ class BootReconciliation(ToolStorage):
     def test_failed_config_rebuild_keeps_declared_config_and_allows_boot_retry(self):
         config = self.home / ".config/mise/config.toml"
         config.parent.mkdir(parents=True, exist_ok=True)
-        config.write_text('[tools]\nnode = "99.0.0"\n')
+        config.write_text('[tools]\nnode = "100.0.0"\n')
         original = self.install.read_text()
         def fail(argv, **kwargs):
             if "install" in argv: raise subprocess.CalledProcessError(1, argv)
@@ -399,12 +417,12 @@ class BootReconciliation(ToolStorage):
         with contextlib.redirect_stderr(errors):
             SCRIPT["reconcile_boot"](self.home, self.tools, self.cache, run=fail, processes=lambda _uid: [])
         self.assertIn("mise tool rebuild pending (CalledProcessError)", errors.getvalue())
-        self.assertEqual(config.read_text(), '[tools]\nnode = "99.0.0"\n')
+        self.assertEqual(config.read_text(), '[tools]\nnode = "100.0.0"\n')
         self.assertEqual(self.install.read_text(), original)
         self.calls.clear()
         SCRIPT["reconcile_boot"](self.home, self.tools, self.cache, run=self.command, processes=lambda _uid: [])
         self.assertTrue(any(argv[-1] == "install" for argv in self.calls))
-        self.assertEqual(config.read_text(), '[tools]\nnode = "99.0.0"\n')
+        self.assertEqual(config.read_text(), '[tools]\nnode = "100.0.0"\n')
 
     def test_hanging_rebuild_has_a_bounded_timeout_and_retains_pending_requests(self):
         SCRIPT["reconcile_boot"](self.home, self.tools, self.cache, run=self.command, processes=lambda _uid: [])
@@ -485,6 +503,7 @@ class BootReconciliation(ToolStorage):
             SCRIPT["reconcile_boot"](self.home, self.tools, self.cache, run=self.command, processes=lambda _uid: next(observed))
 
     def test_unavailable_tool_executable_remains_a_strict_boot_failure(self):
+        (self.home / ".config/mise/config.toml").write_text('[tools]\nnode = "100.0.0"\n')
         def missing(argv, **kwargs):
             if "install" in argv: raise FileNotFoundError("missing /usr/bin/mise")
             return self.command(argv, **kwargs)
