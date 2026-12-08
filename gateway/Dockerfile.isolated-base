@@ -58,6 +58,65 @@ COPY gateway/isolated-toolchain/preinstall.mjs /tmp/isolated-toolchain-preinstal
 RUN node /tmp/isolated-toolchain-preinstall.mjs /tmp/isolated-toolchain-validation \
     && chmod -R a+rX /tmp/isolated-toolchain-validation
 
+FROM ${GATEWAY_SYSTEM_IMAGE} AS isolated-standalone-tools
+
+USER root
+COPY --from=isolated-base-inputs --chown=node:node /tmp/isolated-base-inputs.json /octogee/toolchain/base-inputs.json
+
+RUN set -eu; \
+    test "$(dpkg --print-architecture)" = amd64; \
+    GCLOUD_VERSION="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.gcloud.version)')"; \
+    GCLOUD_SHA256="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.gcloud.sha256)')"; \
+    GH_VERSION="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.gh.version)')"; \
+    HELM_VERSION="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.helm.version)')"; \
+    TERRAFORM_VERSION="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.terraform.version)')"; \
+    YQ_VERSION="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.yq.version)')"; \
+    mkdir -p /out/usr/lib /out/usr/local/bin; \
+    curl -fsSL --retry 3 --retry-all-errors \
+      "https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-${GCLOUD_VERSION}-linux-x86_64.tar.gz" \
+      -o /tmp/gcloud.tgz; \
+    echo "${GCLOUD_SHA256}  /tmp/gcloud.tgz" | sha256sum -c -; \
+    tar -xzf /tmp/gcloud.tgz -C /out/usr/lib; \
+    CLOUDSDK_PYTHON=/usr/bin/python3 /out/usr/lib/google-cloud-sdk/bin/gcloud components install kubectl gke-gcloud-auth-plugin --quiet; \
+    rm -rf /out/usr/lib/google-cloud-sdk/.install/.backup /out/usr/lib/google-cloud-sdk/platform/bundledpythonunix; \
+    find /out/usr/lib/google-cloud-sdk -type d -name __pycache__ -exec rm -rf {} +; \
+    for command in bq gcloud gke-gcloud-auth-plugin gsutil kubectl; do \
+      ln -s "/usr/lib/google-cloud-sdk/bin/${command}" "/out/usr/local/bin/${command}"; \
+    done; \
+    GH_FILE="gh_${GH_VERSION}_linux_amd64.tar.gz"; \
+    GH_URL="https://github.com/cli/cli/releases/download/v${GH_VERSION}"; \
+    curl -fsSL --retry 3 --retry-all-errors "${GH_URL}/gh_${GH_VERSION}_checksums.txt" -o /tmp/gh-checksums; \
+    curl -fsSL --retry 3 --retry-all-errors "${GH_URL}/${GH_FILE}" -o "/tmp/${GH_FILE}"; \
+    (cd /tmp && grep "  ${GH_FILE}$" gh-checksums | sha256sum -c -); \
+    tar -xzf "/tmp/${GH_FILE}" -C /tmp; \
+    install -m 0755 "/tmp/gh_${GH_VERSION}_linux_amd64/bin/gh" /out/usr/local/bin/gh; \
+    HELM_FILE="helm-v${HELM_VERSION}-linux-amd64.tar.gz"; \
+    curl -fsSL --retry 3 --retry-all-errors "https://get.helm.sh/${HELM_FILE}" -o "/tmp/${HELM_FILE}"; \
+    curl -fsSL --retry 3 --retry-all-errors "https://get.helm.sh/${HELM_FILE}.sha256sum" -o /tmp/helm-sha256; \
+    echo "$(cut -d' ' -f1 /tmp/helm-sha256)  /tmp/${HELM_FILE}" | sha256sum -c -; \
+    tar -xzf "/tmp/${HELM_FILE}" -C /tmp; \
+    install -m 0755 /tmp/linux-amd64/helm /out/usr/local/bin/helm; \
+    TERRAFORM_FILE="terraform_${TERRAFORM_VERSION}_linux_amd64.zip"; \
+    TERRAFORM_URL="https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}"; \
+    curl -fsSL --retry 3 --retry-all-errors "${TERRAFORM_URL}/terraform_${TERRAFORM_VERSION}_SHA256SUMS" -o /tmp/terraform-sha256; \
+    curl -fsSL --retry 3 --retry-all-errors "${TERRAFORM_URL}/${TERRAFORM_FILE}" -o "/tmp/${TERRAFORM_FILE}"; \
+    (cd /tmp && grep "  ${TERRAFORM_FILE}$" terraform-sha256 | sha256sum -c -); \
+    unzip -q "/tmp/${TERRAFORM_FILE}" -d /tmp/terraform; \
+    install -m 0755 /tmp/terraform/terraform /out/usr/local/bin/terraform; \
+    YQ_URL="https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}"; \
+    curl -fsSL --retry 3 --retry-all-errors "${YQ_URL}/yq_linux_amd64" -o /tmp/yq; \
+    curl -fsSL --retry 3 --retry-all-errors "${YQ_URL}/checksums" -o /tmp/yq-checksums; \
+    curl -fsSL --retry 3 --retry-all-errors "${YQ_URL}/checksums_hashes_order" -o /tmp/yq-order; \
+    YQ_SHA256_COLUMN="$(tr ' \t' '\n\n' < /tmp/yq-order | grep -nxF SHA-256 | head -1 | cut -d: -f1)"; \
+    test -n "$YQ_SHA256_COLUMN"; \
+    YQ_SHA256="$(awk -v column="$((YQ_SHA256_COLUMN+1))" '$1=="yq_linux_amd64"{print $column}' /tmp/yq-checksums)"; \
+    echo "${YQ_SHA256}  /tmp/yq" | sha256sum -c -; \
+    install -m 0755 /tmp/yq /out/usr/local/bin/yq; \
+    rm -rf /tmp/gcloud.tgz /tmp/gh-checksums "/tmp/${GH_FILE}" "/tmp/gh_${GH_VERSION}_linux_amd64" \
+      /tmp/helm-sha256 "/tmp/${HELM_FILE}" /tmp/linux-amd64 \
+      /tmp/terraform-sha256 "/tmp/${TERRAFORM_FILE}" /tmp/terraform \
+      /tmp/yq /tmp/yq-checksums /tmp/yq-order
+
 FROM ${GATEWAY_SYSTEM_IMAGE} AS isolated-base-system
 
 USER root
@@ -74,56 +133,16 @@ RUN set -eu; \
     git lfs install --system; \
     rm -rf /var/lib/apt/lists/*
 
+ENV CLOUDSDK_PYTHON=/usr/bin/python3
+COPY --link --from=isolated-standalone-tools /out/usr/lib/google-cloud-sdk /usr/lib/google-cloud-sdk
+COPY --link --from=isolated-standalone-tools /out/usr/local/bin/ /usr/local/bin/
+
 RUN set -eu; \
-    test "$(dpkg --print-architecture)" = amd64; \
     GCLOUD_VERSION="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.gcloud.version)')"; \
-    GCLOUD_SHA256="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.gcloud.sha256)')"; \
     GH_VERSION="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.gh.version)')"; \
     HELM_VERSION="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.helm.version)')"; \
     TERRAFORM_VERSION="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.terraform.version)')"; \
     YQ_VERSION="$(node -e 'process.stdout.write(require("/octogee/toolchain/base-inputs.json").standaloneTools.yq.version)')"; \
-    curl -fsSL --retry 3 --retry-all-errors \
-      "https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/google-cloud-cli-${GCLOUD_VERSION}-linux-x86_64.tar.gz" \
-      -o /tmp/gcloud.tgz; \
-    echo "${GCLOUD_SHA256}  /tmp/gcloud.tgz" | sha256sum -c -; \
-    tar -xzf /tmp/gcloud.tgz -C /usr/lib; \
-    /usr/lib/google-cloud-sdk/bin/gcloud components install kubectl gke-gcloud-auth-plugin --quiet; \
-    for command in bq gcloud gke-gcloud-auth-plugin gsutil kubectl; do \
-      ln -s "/usr/lib/google-cloud-sdk/bin/${command}" "/usr/local/bin/${command}"; \
-    done; \
-    GH_FILE="gh_${GH_VERSION}_linux_amd64.tar.gz"; \
-    GH_URL="https://github.com/cli/cli/releases/download/v${GH_VERSION}"; \
-    curl -fsSL --retry 3 --retry-all-errors "${GH_URL}/gh_${GH_VERSION}_checksums.txt" -o /tmp/gh-checksums; \
-    curl -fsSL --retry 3 --retry-all-errors "${GH_URL}/${GH_FILE}" -o "/tmp/${GH_FILE}"; \
-    (cd /tmp && grep "  ${GH_FILE}$" gh-checksums | sha256sum -c -); \
-    tar -xzf "/tmp/${GH_FILE}" -C /tmp; \
-    install -m 0755 "/tmp/gh_${GH_VERSION}_linux_amd64/bin/gh" /usr/local/bin/gh; \
-    HELM_FILE="helm-v${HELM_VERSION}-linux-amd64.tar.gz"; \
-    curl -fsSL --retry 3 --retry-all-errors "https://get.helm.sh/${HELM_FILE}" -o "/tmp/${HELM_FILE}"; \
-    curl -fsSL --retry 3 --retry-all-errors "https://get.helm.sh/${HELM_FILE}.sha256sum" -o /tmp/helm-sha256; \
-    echo "$(cut -d' ' -f1 /tmp/helm-sha256)  /tmp/${HELM_FILE}" | sha256sum -c -; \
-    tar -xzf "/tmp/${HELM_FILE}" -C /tmp; \
-    install -m 0755 /tmp/linux-amd64/helm /usr/local/bin/helm; \
-    TERRAFORM_FILE="terraform_${TERRAFORM_VERSION}_linux_amd64.zip"; \
-    TERRAFORM_URL="https://releases.hashicorp.com/terraform/${TERRAFORM_VERSION}"; \
-    curl -fsSL --retry 3 --retry-all-errors "${TERRAFORM_URL}/terraform_${TERRAFORM_VERSION}_SHA256SUMS" -o /tmp/terraform-sha256; \
-    curl -fsSL --retry 3 --retry-all-errors "${TERRAFORM_URL}/${TERRAFORM_FILE}" -o "/tmp/${TERRAFORM_FILE}"; \
-    (cd /tmp && grep "  ${TERRAFORM_FILE}$" terraform-sha256 | sha256sum -c -); \
-    unzip -q "/tmp/${TERRAFORM_FILE}" -d /tmp/terraform; \
-    install -m 0755 /tmp/terraform/terraform /usr/local/bin/terraform; \
-    YQ_URL="https://github.com/mikefarah/yq/releases/download/v${YQ_VERSION}"; \
-    curl -fsSL --retry 3 --retry-all-errors "${YQ_URL}/yq_linux_amd64" -o /tmp/yq; \
-    curl -fsSL --retry 3 --retry-all-errors "${YQ_URL}/checksums" -o /tmp/yq-checksums; \
-    curl -fsSL --retry 3 --retry-all-errors "${YQ_URL}/checksums_hashes_order" -o /tmp/yq-order; \
-    YQ_SHA256_COLUMN="$(tr ' \t' '\n\n' < /tmp/yq-order | grep -nxF SHA-256 | head -1 | cut -d: -f1)"; \
-    test -n "$YQ_SHA256_COLUMN"; \
-    YQ_SHA256="$(awk -v column="$((YQ_SHA256_COLUMN+1))" '$1=="yq_linux_amd64"{print $column}' /tmp/yq-checksums)"; \
-    echo "${YQ_SHA256}  /tmp/yq" | sha256sum -c -; \
-    install -m 0755 /tmp/yq /usr/local/bin/yq; \
-    rm -rf /tmp/gcloud.tgz /tmp/gh-checksums "/tmp/${GH_FILE}" "/tmp/gh_${GH_VERSION}_linux_amd64" \
-      /tmp/helm-sha256 "/tmp/${HELM_FILE}" /tmp/linux-amd64 \
-      /tmp/terraform-sha256 "/tmp/${TERRAFORM_FILE}" /tmp/terraform \
-      /tmp/yq /tmp/yq-checksums /tmp/yq-order; \
     BASE_COMMANDS="$(node -e 'const m=require("/octogee/toolchain/base-inputs.json"); process.stdout.write(m.groups.filter((g)=>g.enabled&&g.delivery==="base").flatMap((g)=>g.commands||[]).join(" "))')"; \
     for command in $BASE_COMMANDS; do command -v "$command" >/dev/null; done; \
     gcloud --version | grep -F "Google Cloud SDK ${GCLOUD_VERSION}"; \
@@ -144,7 +163,7 @@ COPY --chown=node:node gateway/isolated-toolchain/package-lock.json /octogee/too
 COPY --chown=node:node gateway/isolated-toolchain/vendor/picomatch/picomatch-4.0.7-e1f8b86c.tgz /octogee/toolchain/vendor/picomatch/
 COPY --chown=node:node gateway/isolated-toolchain/groups.json /octogee/toolchain/groups.json
 COPY --chown=node:node gateway/stamp-claude-first-run.mjs /octogee/gateway/stamp-claude-first-run.mjs
-COPY --from=isolated-toolchain-validation /tmp/isolated-toolchain-validation/ /opt/octogee/toolchains/image/
+COPY --link --from=isolated-toolchain-validation /tmp/isolated-toolchain-validation/ /opt/octogee/toolchains/image/
 COPY --from=isolated-toolchain-validation --chown=node:node /tmp/isolated-toolchain-verified /octogee/toolchain/.install-verified
 
 RUN test -n "$BUILDER_TOOLCHAIN_LOCK_SHA256" \

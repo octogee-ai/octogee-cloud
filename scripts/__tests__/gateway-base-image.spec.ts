@@ -81,7 +81,12 @@ describe("gateway base image", () => {
     expect(isolatedBase).toContain("ARG GATEWAY_BASE_IMAGE");
     expect(isolatedBase).toContain("FROM ${GATEWAY_BASE_IMAGE} AS openclaw-runtime");
     expect(isolatedBase).toContain("FROM ${GATEWAY_SYSTEM_IMAGE} AS isolated-toolchain-validation");
+    expect(isolatedBase).toContain("FROM ${GATEWAY_SYSTEM_IMAGE} AS isolated-standalone-tools");
     expect(isolatedBase).toContain("FROM ${GATEWAY_SYSTEM_IMAGE} AS isolated-base-system");
+    expect(isolatedBase).toContain("ENV CLOUDSDK_PYTHON=/usr/bin/python3");
+    expect(isolatedBase).toContain("rm -rf /out/usr/lib/google-cloud-sdk/.install/.backup /out/usr/lib/google-cloud-sdk/platform/bundledpythonunix");
+    expect(isolatedBase).toContain("COPY --link --from=isolated-standalone-tools /out/usr/lib/google-cloud-sdk /usr/lib/google-cloud-sdk");
+    expect(isolatedBase).toContain("COPY --link --from=isolated-toolchain-validation /tmp/isolated-toolchain-validation/ /opt/octogee/toolchains/image/");
     expect(isolatedBase.indexOf("COPY --link --from=openclaw-runtime")).toBeGreaterThan(
       isolatedBase.indexOf("/tmp/isolated-toolchain-validation/ /opt/octogee/toolchains/image/"),
     );
