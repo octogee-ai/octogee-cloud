@@ -378,6 +378,73 @@ Record what the path held, then replace the pod. Remove each diagnostic once
 the selected base names the path, or logs the stack and cause of a reload
 failure, natively.
 
+### December 7 main refresh
+
+OpenClaw main was frozen at `ab3f6967397c13a9dff802d5a5963f0cac5e0c5a`
+(version `2026.12.4`). The exact-tip push ran `security-fast` successfully
+and skipped 41 jobs. The last successful scheduled full CI run passed 151
+jobs at `442b2db488921f0a9fc4130ab9c07ddf9633fede`.
+[Exact-tip CI](https://github.com/openclaw/openclaw/actions/runs/47981241564) ·
+[Last green full CI](https://github.com/openclaw/openclaw/actions/runs/47672942747)
+
+The range-diff accounts for all 24 December 6 commits. It pairs 18 unchanged
+and five adapted commits, drops the reload diagnostics patch now provided by
+native `8da9c4adf3e`, and adds two fixture corrections for the retained async
+registry loader and native publication and lifecycle call signatures. Native `c948c0b9ded` owns Mattermost session-title selection,
+and native `a43b781772e` owns PostgreSQL reload planning. The overlay keeps
+its corresponding event-plan and detach integration tests. Native
+`8c6f04ffbf0` and its follow-ups supply deferred agent republishing. The rebase
+keeps the overlay's startup deletion guard, session membership invalidation
+and approval cancellation alongside the current native owners. Gateway
+validators, config baselines and the worker inventory were regenerated.
+
+The preceding cloud head passed Checks and Build main. Its Shared Kind smoke
+passed and its Isolated Kind smoke failed during `final-sync-state` with
+`unsupported relation kind`. Both native agent-store schemas still create
+`openclaw_search_case_map` as a view. Cloud's schema transfer currently rejects
+views. The installer, retained-state rolling upgrade and image tests do not
+qualify the Shared-to-Isolated ownership transfer.
+[Prior Isolated Kind smoke](https://github.com/octogee-ai/octogee-cloud/actions/runs/47746046446/job/146388018219)
+
+The separately tested workspace UI snapshot changes Browser resource handling.
+The app typecheck, 106 focused app tests and 40 snapshot contract tests passed.
+[Workspace UI draft](https://github.com/octogee-ai/octogee/pull/6203)
+The final overlay is `b715e39c61695f74b6bb46459a48162945d65e97`.
+The native and overlay full package builds passed with the frozen lockfile,
+Node 24.22.2 and pnpm 12.15.0. Both build-info files match their clean
+checkout. Production and test typechecks, 270 focused tests, channel
+configuration, generated protocol validators, lint and policy checks passed.
+Full-tree formatting flagged only `src/gateway/server-methods/gateway-client-identity.ts`,
+whose bytes match the December 6 overlay.
+[Overlay branch](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261207)
+
+The newer overlay commits change only test fixtures. Regenerating the UI
+candidate from the final source changed its provenance and license source
+headers. GitHub Required checks passed on the draft's existing head.
+
+Both source stamps and the root tarball integrity check passed. All 25 staged
+npm distribution controls passed. The bucket created both objects write-once
+and verified their hashes at the generations below. The mirror assets match
+those hashes and the prerelease tag points to the overlay commit.
+[Prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-b715e39c6169-20261207)
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-796d5bca.tgz` | `1796704224772435` | `796d5bca5349d91759c0efee42e113ec7917e17048d588c2cd25295397944474` |
+| `openclaw-mattermost-c1bfbaaf.tgz` | `1796704235863666` | `c1bfbaaf0bd0cff5b26f9ca5abf6ca811e324e24f3115f7e124797e95294b3e9` |
+
+PostgreSQL 16 qualification passed the installed state upgrade from
+`e9c9cd30` under the restricted Gateway role. It verified 15 routines,
+19 triggers and 325 expressions. The definitions matched December 6, and
+both the source and compiled catalog now name the candidate from generation
+`1796704668490625`.
+[PostgreSQL qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/8fcc118b-685f-41a0-a9cb-846ddf2e508c)
+
+Installer qualification passed. It verified source-matched OpenClaw, Codex,
+Parallel and Mattermost, the installed npm controls, and the Linux AMD64
+full plugin installer target.
+[Installer qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/73139b68-d477-4bf1-8a57-e83025c07835)
+
 ### December 6 main refresh
 
 OpenClaw main was frozen at `1fdf95213ca4f8444954d51611eddcad191c2622`

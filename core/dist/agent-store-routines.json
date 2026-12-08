@@ -1,5 +1,5 @@
 {
-    "sourceSha": "2b09324344f32aea45399c957d6d3447c7933c03",
+    "sourceSha": "b715e39c61695f74b6bb46459a48162945d65e97",
     "routines": {
         "memory_index_chunks_fold_sync": [
             "acb5058d81c33c6db68b55ea8da55cbde0c7756bff5366b97bcdec39073ae3f7"
@@ -1142,6 +1142,9 @@
         ],
         "index:transcript_rewrite_watermarks:transcript_rewrite_watermarks_pkey": [
             "8bd37207312178b6d82f11806e685c2c505f9d9b012680328e1611e981899112"
+        ],
+        "view:openclaw_search_case_map:openclaw_search_case_map": [
+            "d3487e07266308faf64da075f2196594ab9c7a38d792706633fb901c386addac"
         ]
     }
 }

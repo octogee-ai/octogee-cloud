@@ -1,9 +1,11 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import pg from "pg";
 import { describe, expect, it } from "vitest";
-import { createAgentStoreCredentialProvisioner, createAgentStoreOwnershipTransferer } from "./agent-store-credentials.js";
+import { createAgentStoreCredentialProvisioner, createAgentStoreOwnershipTransferer, eraseUserAgentStores, type AgentStoreErasureCustody } from "./agent-store-credentials.js";
 
 const dsn = process.env.OCTOGEE_TEST_POSTGRES_DSN;
+const nativeDdlPath = process.env.OCTOGEE_TEST_NATIVE_AGENT_DDL;
 
 function query(client: pg.Client, sql: string, values?: unknown[]) {
   return client.query(sql, values);
@@ -75,6 +77,75 @@ describe.skipIf(!dsn)("bound agent-store handoff", () => {
       await pending?.catch(() => {});
       for (const namespace of [schema, other]) await query(admin, `DROP SCHEMA IF EXISTS ${pg.escapeIdentifier(namespace)} CASCADE`);
       await shared.end(); await admin.end();
+    }
+  });
+});
+
+describe.skipIf(!dsn || !nativeDdlPath)("handoff of the pinned OpenClaw search view", () => {
+  it.each(["native", "changed-definition", "view-options", "view-grant", "extra-view", "view-dependency"])("preserves ownership and access for %s", async scenario => {
+    const suffix = randomUUID().replaceAll("-", ""), storeId = randomUUID();
+    const user = { uid: suffix, slug: suffix }, schema = `search_${suffix}`, agentId = `octogee-${suffix}-coach`;
+    const namespace = pg.escapeIdentifier(schema);
+    const view = `${namespace}.openclaw_search_case_map`;
+    const other = pg.escapeIdentifier(`search_neighbour_${suffix}`);
+    const { agents } = JSON.parse(readFileSync(nativeDdlPath!, "utf8")) as { agents: string[] };
+    const statement = agents.find(sql => sql.includes("CREATE VIEW openclaw_search_case_map"))
+      ?.match(/CREATE VIEW openclaw_search_case_map AS SELECT[\s\S]+?;/u)?.[0];
+    if (!statement) throw new Error("Pinned OpenClaw DDL is missing the search case-map view");
+    const provision = createAgentStoreCredentialProvisioner(dsn!, dsn!);
+    const shared = new pg.Client({ connectionString: await provision({ gatewayClass: "shared", gatewayId: `shared-${suffix}`, token: "synthetic" }, async () => {}) });
+    const isolated = new pg.Client({ connectionString: await provision({ gatewayClass: "isolated", gatewayId: `isolated-${suffix}`, token: "synthetic", user }, async () => {}) });
+    const admin = new pg.Client({ connectionString: dsn });
+    await shared.connect(); await isolated.connect(); await admin.connect();
+    try {
+      await query(shared, `CREATE SCHEMA ${namespace}`);
+      await query(shared, `CREATE TABLE ${namespace}.schema_meta (meta_key TEXT, role TEXT, agent_id TEXT)`);
+      await query(shared, `INSERT INTO ${namespace}.schema_meta VALUES ('primary', 'agent', $1)`, [agentId]);
+      await query(shared, `CREATE TABLE ${namespace}.openclaw_schema_meta (store TEXT, store_id TEXT)`);
+      await query(shared, `INSERT INTO ${namespace}.openclaw_schema_meta VALUES ('agent', $1)`, [storeId]);
+      const definition = scenario === "changed-definition"
+        ? "CREATE VIEW openclaw_search_case_map AS SELECT '{}'::jsonb AS substitutions, '[a-z]'::text AS pattern;"
+        : statement;
+      await query(shared, definition.replace("CREATE VIEW openclaw_search_case_map", `CREATE VIEW ${view}`));
+      if (scenario === "view-options") await query(shared, `ALTER VIEW ${view} SET (security_barrier = true)`);
+      if (scenario === "view-grant") await query(shared, `GRANT SELECT ON ${view} TO PUBLIC`);
+      if (scenario === "extra-view") await query(shared, `CREATE VIEW ${namespace}.surprise AS SELECT 1`);
+      if (scenario === "view-dependency") await query(shared, `CREATE OR REPLACE VIEW ${view}
+        AS SELECT '{}'::jsonb AS substitutions, agent_id AS pattern FROM ${namespace}.schema_meta`);
+
+      const before = (await query(shared, `SELECT * FROM ${view}`)).rows;
+      const transfer = createAgentStoreOwnershipTransferer(dsn!, async () => [{ schema, storeId, agentId }]);
+      if (scenario === "native") {
+        const catalogQuery = "SELECT $1::regclass::oid AS oid, pg_get_viewdef($1::regclass) AS definition";
+        const catalog = (await query(shared, catalogQuery, [view])).rows;
+        await transfer(user, "isolated");
+        expect((await query(isolated, catalogQuery, [view])).rows).toEqual(catalog);
+        expect((await query(isolated, `SELECT * FROM ${view}`)).rows).toEqual(before);
+        await expect(query(shared, `SELECT * FROM ${view}`)).rejects.toMatchObject({ code: "42501" });
+        await transfer(user, "shared");
+        await expect(query(isolated, `SELECT * FROM ${view}`)).rejects.toMatchObject({ code: "42501" });
+      } else {
+        await expect(transfer(user, "isolated")).rejects.toThrow(/unsafe agent-store schema/);
+        await expect(query(isolated, `SELECT * FROM ${view}`)).rejects.toMatchObject({ code: "42501" });
+      }
+      expect((await query(shared, `SELECT * FROM ${view}`)).rows).toEqual(before);
+      if (scenario === "native") {
+        const guards: AgentStoreErasureCustody = {
+          assertCurrent: async () => {},
+          assertWritersStopped: async () => [],
+          bindTargets: async targets => targets,
+        };
+        await query(shared, `CREATE SCHEMA ${other}`);
+        await query(shared, `CREATE VIEW ${other}.foreign_reference AS SELECT * FROM ${view}`);
+        await expect(eraseUserAgentStores(dsn!, user, guards)).rejects.toThrow("external or foreign-owned dependency");
+        expect((await query(shared, `SELECT * FROM ${other}.foreign_reference`)).rows).toEqual(before);
+        await query(shared, `DROP VIEW ${other}.foreign_reference`);
+        await eraseUserAgentStores(dsn!, user, guards);
+        expect((await query(admin, "SELECT 1 FROM pg_namespace WHERE nspname = $1", [schema])).rowCount).toBe(0);
+      }
+    } finally {
+      await query(admin, `DROP SCHEMA IF EXISTS ${other}, ${namespace} CASCADE`);
+      await shared.end(); await isolated.end(); await admin.end();
     }
   });
 });
