@@ -71,7 +71,8 @@ describe("required core PostgreSQL CI", () => {
 
   it("uses an isolated non-superuser owner and runs every required PG suite after pinned catalog qualification", () => {
     runCorePostgresChecks();
-    const qualifier = calls.findIndex(call => call.args.some(arg => arg.endsWith("qualify-agent-store-routines.mjs")));
+    const extraction = calls.findIndex(call => call.args.includes("--emit-ddl"));
+    const qualifier = calls.findIndex(call => call.args.includes("--write"));
     const checkout = calls.findIndex(call => call.command === "git" && call.args.includes("checkout"));
     const dependencies = calls.findIndex(call => call.command === "corepack");
     expect(checkout).toBeGreaterThan(-1);
@@ -79,10 +80,16 @@ describe("required core PostgreSQL CI", () => {
     expect(calls[checkout].args).toEqual(["-C", join(directory, "native"), "checkout", "--detach", fetched.args.at(-1)]);
     expect(calls[dependencies].args).toEqual(["pnpm", "--filter", ".", "install", "--frozen-lockfile", "--ignore-scripts"]);
     expect(dependencies).toBeGreaterThan(checkout);
-    expect(qualifier).toBeGreaterThan(dependencies);
+    expect(extraction).toBeGreaterThan(dependencies);
+    expect(calls[extraction].args.slice(1)).toEqual(["--emit-ddl", join(directory, "native")]);
+    expect(qualifier).toBeGreaterThan(extraction);
     const diff = calls.findIndex(call => call.command === "git" && call.args.includes("diff"));
     const integration = calls.findIndex(call => call.command === "npm" && call.args[0] === "test");
-    expect(qualifier).toBeGreaterThan(-1);
+    const nativeDdlPath = join(directory, "native-ddl.json");
+    expect(calls[qualifier].args.slice(1)).toEqual([
+      `--ddl=${nativeDdlPath}`, `--source-sha=${fetched.args.at(-1)}`, "--write",
+    ]);
+    expect(calls[integration].env!.OCTOGEE_TEST_NATIVE_AGENT_DDL).toBe(nativeDdlPath);
     expect(diff).toBeGreaterThan(qualifier);
     expect(integration).toBeGreaterThan(diff);
     expect(calls[integration].args).toEqual(["test", "--", "src/agent-store-postgres.integration.spec.ts", "src/agent-store-recovery.integration.spec.ts", "src/agent-store-handoff.integration.spec.ts", "src/agent-store-credential-retirement.integration.spec.ts", "src/agent-store-reset.integration.spec.ts", "src/platform-state/postgres/__tests__/migrate.integration.spec.ts", "src/platform-state/postgres/__tests__/neutral-stored-names.integration.spec.ts", "src/platform-state/postgres/__tests__/transaction.integration.spec.ts", "src/platform-state/postgres/__tests__/records.integration.spec.ts", "src/platform-state/postgres/__tests__/journal.integration.spec.ts", "src/platform-state/postgres/__tests__/watch.integration.spec.ts", "src/platform-state/postgres/__tests__/expiry.integration.spec.ts", "src/platform-state/postgres/__tests__/users.integration.spec.ts", "src/platform-state/postgres/__tests__/user-fences.integration.spec.ts", "src/platform-state/postgres/__tests__/diskless-shared-recovery.integration.spec.ts", "src/platform-state/postgres/__tests__/user-queries.integration.spec.ts", "src/platform-state/postgres/__tests__/user-subcollections.integration.spec.ts", "src/platform-state/postgres/__tests__/user-accounts.integration.spec.ts", "src/platform-state-user-accounts.integration.spec.ts", "src/platform-user-admin.integration.spec.ts", "src/platform-state/postgres/__tests__/users-watch.integration.spec.ts", "src/platform-state/postgres/__tests__/workspaces.integration.spec.ts", "src/platform-state/postgres/__tests__/secrets.integration.spec.ts", "src/platform-state/postgres/__tests__/runtime-secret-store.integration.spec.ts", "src/model-broker-usage-ledger.integration.spec.ts", "src/platform-state/postgres/__tests__/jobs.integration.spec.ts", "src/platform-state/postgres/__tests__/gateways.integration.spec.ts", "src/platform-state/postgres/__tests__/fleet-registry.integration.spec.ts", "src/platform-state/postgres/__tests__/controller-state.integration.spec.ts", "src/platform-state/postgres/__tests__/migration-tasks.integration.spec.ts", "src/platform-state/postgres/__tests__/config.integration.spec.ts", "src/admin-placement-shared-router.integration.spec.ts", "src/isolated-gateway-lifecycle/owner-fence.integration.spec.ts", "src/admin-placement-isolated-router.integration.spec.ts", "src/placement-automation-handoff.integration.spec.ts", "src/provisioning-sync.integration.spec.ts", "--maxWorkers=1", "--no-file-parallelism"]);
@@ -137,8 +144,8 @@ describe("required core PostgreSQL CI", () => {
 
       expect(calls.some(call => call.command === "git" && call.args.includes("fetch"))).toBe(false);
       expect(calls.some(call => call.command === "corepack")).toBe(false);
-      const qualifier = calls.find(call => call.args.some(arg => arg.endsWith("qualify-agent-store-routines.mjs")));
-      expect(qualifier?.args[1]).toBe(cached);
+      const extraction = calls.find(call => call.args.includes("--emit-ddl"));
+      expect(extraction?.args.slice(1)).toEqual(["--emit-ddl", cached]);
     } finally {
       rmSync(cacheDir, { recursive: true, force: true });
     }

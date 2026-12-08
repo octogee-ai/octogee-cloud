@@ -59,7 +59,8 @@ async function transferSchemaOwnership(client, schema, owner, family) {
     }
     const changes = [`ALTER SCHEMA ${identifier(schema)} OWNER TO ${identifier(owner)}`];
     for (const object of objects.rows) {
-        const kind = object.relkind === "S" ? "SEQUENCE" : object.relkind === "v" ? "VIEW" : "TABLE";
+        const tableKind = object.relkind === "v" ? "VIEW" : "TABLE";
+        const kind = object.relkind === "S" ? "SEQUENCE" : tableKind;
         changes.push(`ALTER ${kind} ${identifier(schema)}.${identifier(object.relname)} OWNER TO ${identifier(owner)}`);
     }
     for (const { signature } of functions.rows) {
