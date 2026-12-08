@@ -2,6 +2,8 @@ ARG OPENCLAW_BASE_IMAGE=octogee-gateway-base
 ARG RUNTIME_BASE_IMAGE=${OPENCLAW_BASE_IMAGE}
 ARG GATEWAY_SYSTEM_IMAGE=${OPENCLAW_BASE_IMAGE}
 
+FROM ${OPENCLAW_BASE_IMAGE} AS openclaw-base
+
 FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-dependencies
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -42,14 +44,11 @@ FROM scratch AS product
 COPY gateway/extensions/platform/ /gateway/extensions/
 COPY templates/tiers/ /templates/tiers/
 
-FROM ${OPENCLAW_BASE_IMAGE} AS gateway-build
+FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-build
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 USER root
-RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
-    && rm -rf /var/lib/apt/lists/*
-
 WORKDIR /octogee/scripts
 
 COPY --from=gateway-dependencies /octogee /octogee
@@ -141,7 +140,8 @@ RUN /octogee/scripts/node_modules/.bin/esbuild /octogee/bundled-extensions/octog
 # up Ready with fewer plugins than configured and only `openclaw` CLI output
 # names the missing module. Load each bundle here, where a failure can still
 # stop the image from being pushed, and refuse any leftover node_modules.
-RUN node /octogee/gateway/verify-extension-bundles.mjs /octogee/extensions /usr/local/lib/node_modules/openclaw
+RUN --mount=type=bind,from=openclaw-base,source=/usr/local/lib/node_modules/openclaw,target=/usr/local/lib/node_modules/openclaw,readonly \
+    node /octogee/gateway/verify-extension-bundles.mjs /octogee/extensions /usr/local/lib/node_modules/openclaw
 
 FROM gateway-build AS gateway-payload
 

@@ -5,12 +5,14 @@ set -euo pipefail
 : "${VERSION:?VERSION is required}"
 TARBALL=gateway/openclaw-tarball
 
-echo "=== Staging vendored npm from the root archive ==="
-bash "$TARBALL/extract-npm.sh" "$TARBALL/openclaw-fork.tgz"
-STAGED_NPM=$(mktemp -d)
-tar -xzf "$TARBALL/npm-fork.tgz" -C "$STAGED_NPM" --strip-components=1
-node "$TARBALL/npm-distribution.test.mjs" "$STAGED_NPM"
-rm -rf "$STAGED_NPM"
+if [[ "${SKIP_STAGED_NPM_EXTRACT:-0}" != "1" ]]; then
+  echo "=== Staging vendored npm from the root archive ==="
+  bash "$TARBALL/extract-npm.sh" "$TARBALL/openclaw-fork.tgz"
+  STAGED_NPM=$(mktemp -d)
+  tar -xzf "$TARBALL/npm-fork.tgz" -C "$STAGED_NPM" --strip-components=1
+  node "$TARBALL/npm-distribution.test.mjs" "$STAGED_NPM"
+  rm -rf "$STAGED_NPM"
+fi
 
 echo "=== Installing the root and Mattermost pair in one prefix ==="
 PREFIX=$(mktemp -d)

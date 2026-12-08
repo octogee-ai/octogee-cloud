@@ -126,6 +126,26 @@ describe("public platform image plan", () => {
     }
   });
 
+  it("caches every gateway target in the registry for refresh qualification and lets the gateway base reuse the installer cache", () => {
+    const refreshRegistry = "us-central1-docker.pkg.dev/octogee/octogee";
+    const { target } = plan({
+      registry: refreshRegistry, platform: "linux/amd64", cache: "registry",
+      images: ["octogee-gateway", "octogee-gateway-builder"], load: true, tagPrefix: `${refreshRegistry}/`,
+    });
+    for (const name of ["octogee-gateway-system", "octogee-gateway-builder-base", "octogee-gateway", "octogee-gateway-builder"]) {
+      const ref = `type=registry,ref=${refreshRegistry}/cache/openclaw-refresh-${name}-linux-amd64:buildcache`;
+      expect(target[name]["cache-from"]).toEqual([ref]);
+      expect(target[name]["cache-to"]).toEqual([`${ref},mode=max`]);
+    }
+    expect(target["octogee-gateway-base"]["cache-from"]).toEqual([
+      `type=registry,ref=${refreshRegistry}/cache/openclaw-refresh-octogee-gateway-base-linux-amd64:buildcache`,
+      `type=registry,ref=${refreshRegistry}/cache/openclaw-refresh-installer-linux-amd64:buildcache`,
+    ]);
+    expect(target["octogee-gateway-base"]["cache-to"]).toEqual([
+      `type=registry,ref=${refreshRegistry}/cache/openclaw-refresh-octogee-gateway-base-linux-amd64:buildcache,mode=max`,
+    ]);
+  });
+
   it("tags images under a prefix to push them to a local registry", () => {
     const { target } = plan({ push: true, tagPrefix: "kind-registry:5000/octogee/" });
     expect(target["gateway-edge"]).toMatchObject({ output: ["type=image,push=true"], tags: ["kind-registry:5000/octogee/gateway-edge:aaaaaaa"] });

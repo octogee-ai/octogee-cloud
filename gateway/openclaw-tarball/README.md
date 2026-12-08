@@ -212,13 +212,19 @@ stages only the files its build reads and runs in project `octogee`, region
 staging bucket. Run the first two together, `--async`, then `qualify.mjs wait`.
 
 ```bash
-node gateway/openclaw-tarball/qualify.mjs installer --root="$ROOT_TGZ" --mattermost="$MATTERMOST_TGZ" \
+node gateway/openclaw-tarball/qualify.mjs installer --from-pin --checkout=/path/to/openclaw \
   --source-sha="$SOURCE_SHA" --async
-node gateway/openclaw-tarball/qualify.mjs postgres --root="$ROOT_TGZ" --checkout=/path/to/openclaw \
+node gateway/openclaw-tarball/qualify.mjs postgres --from-pin --checkout=/path/to/openclaw \
   --source-sha="$SOURCE_SHA" --previous-object=<oldest retained root object>#<generation> \
   --previous-sha=<its source sha> --async
 node gateway/openclaw-tarball/qualify.mjs wait <installer build id> <postgres build id>
 ```
+
+Pass `--root="$ROOT_TGZ"` (and `--mattermost="$MATTERMOST_TGZ"` for `installer`)
+instead of `--from-pin` only when qualifying unpublished local tarballs before
+`publish.mjs`. With `--from-pin`, Cloud Build fetches the published archives
+directly from `gs://octogee-openclaw-fork` and verifies the SHA-256 hashes from
+`current.json`.
 
 - **installer** installs the exact root and Mattermost pair in one npm prefix
   and checks that core reports the source commit and that core, Codex,

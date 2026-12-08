@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  BUILD_SERVICE_ACCOUNT, CONSOLE, PROJECT, REGION, SOURCE_STAGING, archiveBuildInfo, imagesBundle, installerBundle, postgresBundle, stageBundle,
+  BUILD_SERVICE_ACCOUNT, CONSOLE, PROJECT, REGION, REGISTRY, SOURCE_STAGING, archiveBuildInfo, imagesBundle, installerBundle, postgresBundle, publishedPinFor, resolvePinnedVersion, stageBundle,
   submitArgs, waitForBuilds, writeNativeDdl,
 } from "../../gateway/openclaw-tarball/qualify.mjs";
 import {
@@ -25,12 +25,26 @@ describe("qualification bundles", () => {
   it("stages the packed pair where Dockerfile.base reads them and records the build identity", () => {
     const bundle = installerBundle({ root: "/packed/root.tgz", mattermost: "/packed/mm.tgz", sourceSha: sha("a"), version: "2026.12.1" });
     expect(bundle.config).toBe("gateway/openclaw-tarball/qualify/installer.cloudbuild.yaml");
-    expect(bundle.substitutions).toEqual({ _SOURCE_SHA: sha("a"), _VERSION: "2026.12.1" });
+    expect(bundle.substitutions).toEqual({ _SOURCE_SHA: sha("a"), _VERSION: "2026.12.1", _REGISTRY: REGISTRY });
     expect(bundle.copies).toEqual(expect.arrayContaining([
       { from: "/packed/root.tgz", to: "gateway/openclaw-tarball/openclaw-fork.tgz" },
       { from: "/packed/mm.tgz", to: "gateway/openclaw-tarball/openclaw-mattermost-fork.tgz" },
     ]));
     expect(bundle.copies.find(copy => copy.to === "gateway")?.exclude).toEqual(["node_modules", ".tgz"]);
+  });
+
+  it("omits local archive uploads when qualifying already-published installer objects", () => {
+    const published = {
+      openclawObject: "openclaw-fork-11111111.tgz", openclawSha256: "1".repeat(64),
+      mattermostObject: "openclaw-mattermost-22222222.tgz", mattermostSha256: "2".repeat(64),
+    };
+    const bundle = installerBundle({ published, sourceSha: sha("a"), version: "2026.12.1" });
+    expect(bundle.substitutions).toEqual({
+      _SOURCE_SHA: sha("a"), _VERSION: "2026.12.1", _REGISTRY: REGISTRY,
+      _OPENCLAW_OBJECT: published.openclawObject, _OPENCLAW_SHA256: published.openclawSha256,
+      _MATTERMOST_OBJECT: published.mattermostObject, _MATTERMOST_SHA256: published.mattermostSha256,
+    });
+    expect(bundle.copies.some(copy => copy.to.endsWith(".tgz"))).toBe(false);
   });
 
   it("refuses an installer bundle without a full source SHA or a version", () => {
@@ -51,6 +65,35 @@ describe("qualification bundles", () => {
       "gateway/openclaw-tarball/current.json", "gateway/openclaw.isolated.template.json", "native-ddl.json", "new-openclaw.tgz",
     ]));
     expect(bundle.copies.find(copy => copy.to === "new-openclaw.tgz")?.from).toBe("/packed/root.tgz");
+  });
+
+  it("omits uploading the new archive into the PostgreSQL bundle when qualifying from the published pin", () => {
+    const published = { openclawObject: "openclaw-fork-11111111.tgz", openclawSha256: "1".repeat(64) };
+    const bundle = postgresBundle({
+      published, sourceSha: sha("a"), previousObject: "openclaw-fork-ff0f8c62.tgz#1794261747834210", previousSha: sha("e"), nativeDdl: "/scratch/native-ddl.json",
+    });
+    expect(bundle.substitutions).toMatchObject({ _NEW_OBJECT: published.openclawObject, _NEW_SHA256: published.openclawSha256 });
+    expect(bundle.copies.some(copy => copy.to === "new-openclaw.tgz")).toBe(false);
+  });
+
+  it("validates the published pin file against --source-sha and resolves the pinned package version", () => {
+    const dir = temp();
+    const pinFile = join(dir, "current.json");
+    const valid = {
+      sourceSha: sha("a"),
+      openclawObject: "openclaw-fork-11111111.tgz", openclawSha256: "1".repeat(64),
+      mattermostObject: "openclaw-mattermost-22222222.tgz", mattermostSha256: "2".repeat(64),
+    };
+    writeFileSync(pinFile, JSON.stringify(valid));
+    expect(publishedPinFor(sha("a"), pinFile)).toEqual(valid);
+    expect(() => publishedPinFor(sha("b"), pinFile)).toThrow(`current.json pins ${sha("a")}, not --source-sha ${sha("b")}`);
+    writeFileSync(pinFile, JSON.stringify({ ...valid, openclawSha256: "" }));
+    expect(() => publishedPinFor(sha("a"), pinFile)).toThrow("current.json is missing openclawSha256");
+
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ version: "2026.12.4" }));
+    expect(resolvePinnedVersion({ version: "2026.12.5", checkout: dir })).toBe("2026.12.5");
+    expect(resolvePinnedVersion({ checkout: dir })).toBe("2026.12.4");
+    expect(resolvePinnedVersion({})).toBe("");
   });
 
   it("refuses a previous pin that is not a generation-pinned object", () => {
@@ -85,7 +128,7 @@ describe("Cloud Build submission", () => {
     const args = submitArgs(bundle, "/staged", { async: true });
     expect(args).toEqual([
       "builds", "submit", `--project=${PROJECT}`, `--region=${REGION}`, `--service-account=${BUILD_SERVICE_ACCOUNT}`,
-      "--config=/staged/gateway/openclaw-tarball/qualify/installer.cloudbuild.yaml", `--substitutions=_SOURCE_SHA=${sha("a")},_VERSION=2026.12.1`, `--gcs-source-staging-dir=${SOURCE_STAGING}/${sha("a").slice(0, 12)}/installer`,
+      "--config=/staged/gateway/openclaw-tarball/qualify/installer.cloudbuild.yaml", `--substitutions=_SOURCE_SHA=${sha("a")},_VERSION=2026.12.1,_REGISTRY=${REGISTRY}`, `--gcs-source-staging-dir=${SOURCE_STAGING}/${sha("a").slice(0, 12)}/installer`,
       "--format=value(id)", "--async", "/staged",
     ]);
     expect(submitArgs(bundle, "/staged")).not.toContain("--async");

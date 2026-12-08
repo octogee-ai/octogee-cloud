@@ -160,6 +160,37 @@ describe("write-once package publication", () => {
     expect(writePin).not.toHaveBeenCalled();
   });
 
+  it("publishes root and mattermost concurrently when runAsync is provided", async () => {
+    const checkout = temp();
+    mkdirSync(join(checkout, "dist"));
+    writeFileSync(join(checkout, "dist/build-info.json"), JSON.stringify({ commit: sha("a") }));
+    const root = join(checkout, "root.tgz"), mattermost = join(checkout, "mm.tgz");
+    writeFileSync(root, "root bytes");
+    writeFileSync(mattermost, "mattermost bytes");
+    const cloud = fakeCloud();
+    const run = vi.fn((command: string, args: string[]) => {
+      if (command === "git") return args.includes("rev-parse") ? `${sha("a")}\n` : "";
+      if (command === "tar") return args.at(-1) === "package/package.json" ? JSON.stringify({ version: "2026.12.1" }) : JSON.stringify({ commit: sha("a") });
+      return cloud.run(command, args);
+    });
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const runAsync = vi.fn(async (command: string, args: string[]) => {
+      inFlight += 1;
+      peakInFlight = Math.max(peakInFlight, inFlight);
+      await new Promise(done => setTimeout(done, 10));
+      try {
+        return cloud.run(command, args);
+      } finally {
+        inFlight -= 1;
+      }
+    });
+    const download = vi.fn(async (url: string) => Buffer.from(url.endsWith(objectName("root", digest("root bytes"))) ? "root bytes" : "mattermost bytes"));
+    const result = await publishBuild({ checkout, root, mattermost, "release-tag": "gateway-aaaaaaaaaaaa-20261208" }, { run, runAsync, download, writePin: vi.fn() });
+    expect(peakInFlight).toBe(2);
+    expect(result.objects.map(object => object.outcome)).toEqual(["created", "created"]);
+  });
+
   it("requires the checkout and both archives", async () => {
     await expect(publishBuild({ root: "r", mattermost: "m" }, { run: vi.fn(), download: vi.fn() })).rejects.toThrow("--checkout is required");
   });

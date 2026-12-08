@@ -1,12 +1,15 @@
 #!/usr/bin/env node
 // Publish a packed OpenClaw build write-once and pin it: publish.mjs --root=<tgz> --mattermost=<tgz> --checkout=<dir> --release-tag=<tag>
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { copyFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { releaseAssets } from "./fetch-release.mjs";
+
+const execFileAsync = promisify(execFile);
 
 export const BUCKET = "gs://octogee-openclaw-fork";
 export const RELEASE_REPOSITORY = "ceckert/openclaw";
@@ -88,11 +91,11 @@ export function mirrorRelease({ repository, tag, sourceSha, objects, date }, run
 
 export async function verifyMirror({ repository, tag, objects }, download) {
   const pin = pinFor({ sourceSha: "0".repeat(40), objects, repository, tag });
-  for (const asset of releaseAssets(pin)) {
+  await Promise.all(releaseAssets(pin).map(async asset => {
     const bytes = await download(asset.url);
     const actual = sha256(bytes);
     if (actual !== asset.sha256) throw new Error(`Mirror asset ${asset.name} has sha256 ${actual}, not ${asset.sha256}`);
-  }
+  }));
   return objects.map(object => `https://github.com/${repository}/releases/download/${tag}/${object.name}`);
 }
 
@@ -111,7 +114,32 @@ export function evidenceTable(objects) {
   return ["| Object | Generation | SHA-256 |", "| --- | --- | --- |", ...objects.map(object => `| \`${object.name}\` | \`${object.generation}\` | \`${object.sha256}\` |`)].join("\n");
 }
 
-export async function publishBuild(options, { run, download, writePin = pin => writeFileSync(pinFile, `${JSON.stringify(pin, null, 2)}\n`) }) {
+async function publishObjectAsync({ kind, file }, runAsync, scratch) {
+  const hash = sha256File(file);
+  const name = objectName(kind, hash);
+  const describeAsync = async () => {
+    const output = await runAsync("gcloud", ["storage", "objects", "describe", `${BUCKET}/${name}`, "--format=json"], { allowFailure: true });
+    return output ? JSON.parse(output) : null;
+  };
+  let existing = await describeAsync();
+  let outcome = "reused";
+  if (!existing) {
+    await runAsync("gcloud", ["storage", "cp", "--if-generation-match=0", file, `${BUCKET}/${name}`]);
+    existing = await describeAsync();
+    outcome = "created";
+    if (!existing) throw new Error(`${name} is missing after its write-once copy`);
+  }
+  const generation = String(existing.generation);
+  if (!/^\d+$/.test(generation)) throw new Error(`${name} has no generation`);
+  const readbackFile = join(scratch, `readback-${name}`);
+  await runAsync("gcloud", ["storage", "cp", `${BUCKET}/${name}#${generation}`, readbackFile]);
+  const published = sha256File(readbackFile);
+  const matches = timingSafeEqual(Buffer.from(published, "hex"), Buffer.from(hash, "hex"));
+  if (!matches) throw new Error(`${name}#${generation} holds sha256 ${published}, not the packed ${hash}; never overwrite it`);
+  return { kind, name, generation, sha256: hash, outcome };
+}
+
+export async function publishBuild(options, { run, runAsync, download, writePin = pin => writeFileSync(pinFile, `${JSON.stringify(pin, null, 2)}\n`) }) {
   for (const key of ["checkout", "root", "mattermost"]) if (typeof options[key] !== "string" || !options[key]) throw new Error(`--${key} is required`);
   const checkout = resolve(options.checkout);
   const root = resolve(options.root), mattermost = resolve(options.mattermost);
@@ -123,10 +151,15 @@ export async function publishBuild(options, { run, download, writePin = pin => w
   const repository = options["release-repository"] ?? RELEASE_REPOSITORY;
   const scratch = mkdtempSync(join(tmpdir(), "openclaw-publish-"));
   try {
-    const objects = [
-      { ...publishObject({ kind: "root", file: root }, run, scratch), file: root },
-      { ...publishObject({ kind: "mattermost", file: mattermost }, run, scratch), file: mattermost },
-    ];
+    const objects = runAsync
+      ? await Promise.all([
+          publishObjectAsync({ kind: "root", file: root }, runAsync, scratch).then(object => ({ ...object, file: root })),
+          publishObjectAsync({ kind: "mattermost", file: mattermost }, runAsync, scratch).then(object => ({ ...object, file: mattermost })),
+        ])
+      : [
+          { ...publishObject({ kind: "root", file: root }, run, scratch), file: root },
+          { ...publishObject({ kind: "mattermost", file: mattermost }, run, scratch), file: mattermost },
+        ];
     const date = new Date().toISOString().slice(0, 10);
     const mirror = await mirrorRelease({ repository, tag, sourceSha, objects, date }, run, scratch, download);
     const pin = pinFor({ sourceSha, objects, repository, tag });
@@ -146,6 +179,18 @@ const run = (command, args, { allowFailure = false } = {}) => {
   }
 };
 
+const runAsync = async (command, args, { allowFailure = false } = {}) => {
+  try {
+    const { stdout, stderr } = await execFileAsync(command, args, { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    if (!allowFailure && stderr) process.stderr.write(stderr);
+    return stdout;
+  } catch (error) {
+    if (allowFailure) return "";
+    if (error?.stderr) process.stderr.write(error.stderr);
+    throw error;
+  }
+};
+
 async function download(url) {
   const response = await fetch(url, { redirect: "follow" });
   if (!response.ok) throw new Error(`Downloading ${url} returned ${response.status}`);
@@ -158,7 +203,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? "").href) {
     return [key, value.length ? value.join("=") : true];
   }));
   try {
-    const result = await publishBuild(options, { run, download });
+    const result = await publishBuild(options, { run, runAsync, download });
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
   } catch (error) {
     console.error(error instanceof Error ? error.message : error);

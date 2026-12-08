@@ -43,42 +43,61 @@ function qualifyFiles(names) {
   return names.map(name => ({ from: join(ROOT, QUALIFY, name), to: `${QUALIFY}/${name}` }));
 }
 
-export function installerBundle({ root, mattermost, sourceSha, version }) {
+export function installerBundle({ root, mattermost, published, sourceSha, version }) {
   requireSha(sourceSha, "--source-sha");
   if (!version) throw new Error("The package version is required");
+  const copies = [
+    { from: join(ROOT, ".dockerignore"), to: ".dockerignore" },
+    { from: join(ROOT, "gateway"), to: "gateway", exclude: ["node_modules", ".tgz"] },
+  ];
+  const substitutions = { _SOURCE_SHA: sourceSha, _VERSION: version, _REGISTRY: REGISTRY };
+  if (published) {
+    Object.assign(substitutions, {
+      _OPENCLAW_OBJECT: published.openclawObject,
+      _OPENCLAW_SHA256: published.openclawSha256,
+      _MATTERMOST_OBJECT: published.mattermostObject,
+      _MATTERMOST_SHA256: published.mattermostSha256,
+    });
+  } else {
+    copies.push({ from: root, to: STAGED.root }, { from: mattermost, to: STAGED.mattermost });
+  }
   return {
     label: "installer",
     config: `${QUALIFY}/installer.cloudbuild.yaml`,
-    substitutions: { _SOURCE_SHA: sourceSha, _VERSION: version },
-    copies: [
-      { from: join(ROOT, ".dockerignore"), to: ".dockerignore" },
-      { from: join(ROOT, "gateway"), to: "gateway", exclude: ["node_modules", ".tgz"] },
-      { from: root, to: STAGED.root },
-      { from: mattermost, to: STAGED.mattermost },
-    ],
+    substitutions,
+    copies,
   };
 }
 
-export function postgresBundle({ root, sourceSha, previousObject, previousSha, nativeDdl }) {
+export function postgresBundle({ root, published, sourceSha, previousObject, previousSha, nativeDdl }) {
   requireSha(sourceSha, "--source-sha");
   requireSha(previousSha, "--previous-sha");
   if (!/^openclaw-fork-[a-f0-9]{8}\.tgz#\d+$/.test(previousObject ?? "")) throw new Error("--previous-object must be <object name>#<generation>");
+  const substitutions = {
+    _SOURCE_SHA: sourceSha, _PREVIOUS_OBJECT: previousObject, _PREVIOUS_SHA: previousSha,
+    _ARTIFACTS: `${SOURCE_STAGING}/${sourceSha.slice(0, 12)}/postgres-artifacts`,
+  };
+  const copies = [
+    ...["package.json", "package-lock.json", "qualify-agent-store-routines.mjs", "src/agent-store-routines.json"].map(name => ({ from: join(ROOT, "core", name), to: `core/${name}` })),
+    { from: join(ROOT, "core/dist"), to: "core/dist" },
+    ...["package.json", "package-lock.json", "vitest.config.ts", "test-setup", "specs/openclaw-state-pin-roll.spec.ts"].map(name => ({ from: join(ROOT, "tests", name), to: `tests/${name}` })),
+    { from: join(ROOT, "shared/types"), to: "shared/types" },
+    { from: join(ROOT, "core/src/fixtures/deployment-targets.json"), to: "core/src/fixtures/deployment-targets.json" },
+    { from: join(ROOT, "gateway/openclaw-tarball/current.json"), to: "gateway/openclaw-tarball/current.json" },
+    { from: join(ROOT, "gateway/openclaw.isolated.template.json"), to: "gateway/openclaw.isolated.template.json" },
+    ...qualifyFiles(["postgres.cloudbuild.yaml", "start-postgres.sh", "qualify-postgres.sh", "fetch-published-tarballs.sh"]),
+    { from: nativeDdl, to: "native-ddl.json" },
+  ];
+  if (published) {
+    Object.assign(substitutions, { _NEW_OBJECT: published.openclawObject, _NEW_SHA256: published.openclawSha256 });
+  } else {
+    copies.push({ from: root, to: "new-openclaw.tgz" });
+  }
   return {
     label: "postgres",
     config: `${QUALIFY}/postgres.cloudbuild.yaml`,
-    substitutions: { _SOURCE_SHA: sourceSha, _PREVIOUS_OBJECT: previousObject, _PREVIOUS_SHA: previousSha, _ARTIFACTS: `${SOURCE_STAGING}/${sourceSha.slice(0, 12)}/postgres-artifacts` },
-    copies: [
-      ...["package.json", "package-lock.json", "qualify-agent-store-routines.mjs", "src/agent-store-routines.json"].map(name => ({ from: join(ROOT, "core", name), to: `core/${name}` })),
-      { from: join(ROOT, "core/dist"), to: "core/dist" },
-      ...["package.json", "package-lock.json", "vitest.config.ts", "test-setup", "specs/openclaw-state-pin-roll.spec.ts"].map(name => ({ from: join(ROOT, "tests", name), to: `tests/${name}` })),
-      { from: join(ROOT, "shared/types"), to: "shared/types" },
-      { from: join(ROOT, "core/src/fixtures/deployment-targets.json"), to: "core/src/fixtures/deployment-targets.json" },
-      { from: join(ROOT, "gateway/openclaw-tarball/current.json"), to: "gateway/openclaw-tarball/current.json" },
-      { from: join(ROOT, "gateway/openclaw.isolated.template.json"), to: "gateway/openclaw.isolated.template.json" },
-      ...qualifyFiles(["postgres.cloudbuild.yaml", "start-postgres.sh", "qualify-postgres.sh"]),
-      { from: nativeDdl, to: "native-ddl.json" },
-      { from: root, to: "new-openclaw.tgz" },
-    ],
+    substitutions,
+    copies,
   };
 }
 
@@ -181,21 +200,54 @@ function submit(bundle, { async, dryRun }) {
   }
 }
 
+export function publishedPinFor(sourceSha, pinPath = join(ROOT, "gateway/openclaw-tarball/current.json")) {
+  const pin = JSON.parse(readFileSync(pinPath, "utf8"));
+  if (pin.sourceSha !== sourceSha) throw new Error(`current.json pins ${pin.sourceSha}, not --source-sha ${sourceSha}`);
+  for (const key of ["openclawObject", "openclawSha256", "mattermostObject", "mattermostSha256"]) {
+    if (typeof pin[key] !== "string" || !pin[key]) throw new Error(`current.json is missing ${key}`);
+  }
+  return pin;
+}
+
+export function resolvePinnedVersion(opts) {
+  if (typeof opts.version === "string" && opts.version) return opts.version;
+  if (typeof opts.checkout === "string" && opts.checkout) {
+    return JSON.parse(readFileSync(join(resolve(opts.checkout), "package.json"), "utf8")).version ?? "";
+  }
+  return "";
+}
+
 const COMMANDS = {
   installer: opts => {
+    if (opts["from-pin"] === true && (opts.root || opts.mattermost)) {
+      throw new Error("--from-pin cannot be combined with --root or --mattermost");
+    }
+    const usePin = opts["from-pin"] === true || (!opts.root && !opts.mattermost);
+    if (usePin) {
+      const published = publishedPinFor(opts["source-sha"]);
+      return submit(installerBundle({ published, sourceSha: opts["source-sha"], version: resolvePinnedVersion(opts) }), opts);
+    }
     const root = requireFile(opts.root, "--root");
     const { commit, version } = archiveBuildInfo(root, run);
     if (commit !== opts["source-sha"]) throw new Error(`${root} was built from ${commit}, not --source-sha`);
     return submit(installerBundle({ root, mattermost: requireFile(opts.mattermost, "--mattermost"), sourceSha: opts["source-sha"], version }), opts);
   },
   postgres: opts => {
-    const root = requireFile(opts.root, "--root");
-    const { commit } = archiveBuildInfo(root, run);
-    if (commit !== opts["source-sha"]) throw new Error(`${root} was built from ${commit}, not --source-sha`);
+    if (opts["from-pin"] === true && opts.root) {
+      throw new Error("--from-pin cannot be combined with --root");
+    }
+    const usePin = opts["from-pin"] === true || !opts.root;
+    const published = usePin ? publishedPinFor(opts["source-sha"]) : undefined;
+    let root;
+    if (!published) {
+      root = requireFile(opts.root, "--root");
+      const { commit } = archiveBuildInfo(root, run);
+      if (commit !== opts["source-sha"]) throw new Error(`${root} was built from ${commit}, not --source-sha`);
+    }
     const scratch = mkdtempSync(join(tmpdir(), "openclaw-native-ddl-"));
     try {
       const nativeDdl = writeNativeDdl(resolve(opts.checkout ?? ""), opts["source-sha"], scratch, run);
-      return submit(postgresBundle({ root, sourceSha: opts["source-sha"], previousObject: opts["previous-object"], previousSha: opts["previous-sha"], nativeDdl }), opts);
+      return submit(postgresBundle({ root, published, sourceSha: opts["source-sha"], previousObject: opts["previous-object"], previousSha: opts["previous-sha"], nativeDdl }), opts);
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
@@ -211,8 +263,8 @@ async function cli([command, ...rest]) {
   if (!Object.hasOwn(COMMANDS, command ?? "")) {
     throw new Error([
       "Usage:",
-      "  qualify.mjs installer --root=<openclaw tgz> --mattermost=<mattermost tgz> --source-sha=<sha> [--async] [--dry-run]",
-      "  qualify.mjs postgres --root=<openclaw tgz> --checkout=<clean OpenClaw checkout> --source-sha=<sha> --previous-object=<name#generation> --previous-sha=<sha> [--async] [--dry-run]",
+      "  qualify.mjs installer (--root=<openclaw tgz> --mattermost=<mattermost tgz> | --from-pin [--version=<ver>|--checkout=<dir>]) --source-sha=<sha> [--async] [--dry-run]",
+      "  qualify.mjs postgres [--root=<openclaw tgz> | --from-pin] --checkout=<clean OpenClaw checkout> --source-sha=<sha> --previous-object=<name#generation> --previous-sha=<sha> [--async] [--dry-run]",
       "  qualify.mjs images [--async] [--dry-run]   (from a clean octogee-cloud checkout whose current.json names the build)",
       "  qualify.mjs wait <build id>...",
     ].join("\n"));

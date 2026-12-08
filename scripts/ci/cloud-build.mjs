@@ -74,10 +74,19 @@ function checkContexts(name, contexts = {}) {
   if (outside.length) throw new Error(`${name} needs build contexts outside the platform tree: ${outside.join(", ")}`);
 }
 
-function cacheFor(cache, name, platform) {
-  if (cache !== "gha" || uncached.includes(name)) return {};
-  const scope = `${CACHE_PREFIX}-${name}-${platform.replace("/", "-")}`;
-  return { "cache-from": [`type=gha,scope=${scope}`], "cache-to": [`type=gha,scope=${scope},mode=max`] };
+function cacheFor(cache, name, platform, registry) {
+  const suffix = platform.replace("/", "-");
+  if (cache === "gha") {
+    if (uncached.includes(name)) return {};
+    const scope = `${CACHE_PREFIX}-${name}-${suffix}`;
+    return { "cache-from": [`type=gha,scope=${scope}`], "cache-to": [`type=gha,scope=${scope},mode=max`] };
+  }
+  if (cache === "registry") {
+    const ref = target => `type=registry,ref=${registry}/cache/openclaw-refresh-${target}-${suffix}:buildcache`;
+    const extraFrom = name === GATEWAY_BASE ? [ref("installer")] : [];
+    return { "cache-from": [ref(name), ...extraFrom], "cache-to": [`${ref(name)},mode=max`] };
+  }
+  return {};
 }
 
 function resolvedBaseTags({ load, push, tagPrefix, baseTag, isolatedBaseTag }, wanted) {
@@ -129,7 +138,7 @@ function bakeTarget(name, source, options) {
   if (definition.contexts && Object.keys(definition.contexts).length === 0) delete definition.contexts;
   if (!existsSync(join(root, definition.dockerfile))) throw new Error(`${name} has no Dockerfile at ${definition.dockerfile}`);
   return {
-    ...definition, context, platforms: [platform], ...outputFor({ ...options, name, short: sha.slice(0, 7) }), ...cacheFor(cache, name, platform),
+    ...definition, context, platforms: [platform], ...outputFor({ ...options, name, short: sha.slice(0, 7) }), ...cacheFor(cache, name, platform, options.registry),
     attest: ["type=provenance,disabled=true", "type=sbom,disabled=true"],
     labels: { ...definition.labels, "org.opencontainers.image.source": SOURCE_REPOSITORY },
   };
