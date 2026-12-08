@@ -7,9 +7,17 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NOVNC_VERSION="${NOVNC_VERSION:-1.7.0}"
 NOVNC_SHA256="${NOVNC_SHA256:-b1003a11b6e6e8d8f7f5e5586daae7f8ca651d8aee0aa155ff9ac841c48f52c6}"
 WEBSOCKIFY_VERSION="${WEBSOCKIFY_VERSION:-0.13.0}"
-HYPRBARS_COMMIT="${HYPRBARS_COMMIT:-7644cecdb947060682891a0db2a0cdc5c0b9e704}"
 
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S) [customize]" "$*"; }
+
+select_hyprbars_commit() {
+  local version="${1%-*}"
+  case "${version##*:}" in
+    0.56.0|0.56.1|0.56.2) printf '%s\n' 7644cecdb947060682891a0db2a0cdc5c0b9e704 ;;
+    0.57.0|0.57.1|0.57.2) printf '%s\n' 2e03a09a92ba8b0adcd2840a69d84ffc2174b886 ;;
+    *) printf 'No Hyprbars pin for installed Hyprland %s\n' "$1" >&2; return 1 ;;
+  esac
+}
 
 record_image_identity() {
   local installed
@@ -110,16 +118,18 @@ for tip in welcome wifi; do
   printf '#!/bin/bash\n' > "/usr/share/omarchy/install/user/first-run/${tip}.sh"
 done
 
-log "hyprbars ${HYPRBARS_COMMIT} for $(pacman -Q hyprland)"
+hyprland_version="$(pacman -Q hyprland | cut -d' ' -f2)"
+hyprbars_commit="${HYPRBARS_COMMIT:-$(select_hyprbars_commit "$hyprland_version")}"
+log "hyprbars ${hyprbars_commit} for Hyprland ${hyprland_version}"
 rm -rf /tmp/hyprland-plugins
 git -C /tmp init -q hyprland-plugins
 git -C /tmp/hyprland-plugins remote add origin https://github.com/hyprwm/hyprland-plugins
-git -C /tmp/hyprland-plugins fetch -q --depth 1 origin "$HYPRBARS_COMMIT"
+git -C /tmp/hyprland-plugins fetch -q --depth 1 origin "$hyprbars_commit"
 git -C /tmp/hyprland-plugins checkout -q --detach FETCH_HEAD
-[[ "$(git -C /tmp/hyprland-plugins rev-parse HEAD)" == "$HYPRBARS_COMMIT" ]] || { echo "hyprland-plugins checkout is not ${HYPRBARS_COMMIT}" >&2; exit 1; }
+[[ "$(git -C /tmp/hyprland-plugins rev-parse HEAD)" == "$hyprbars_commit" ]] || { echo "hyprland-plugins checkout is not ${hyprbars_commit}" >&2; exit 1; }
 make -C /tmp/hyprland-plugins/hyprbars >/tmp/hyprbars.log 2>&1 || { tail -30 /tmp/hyprbars.log; exit 1; }
 install -m 0644 /tmp/hyprland-plugins/hyprbars/hyprbars.so /usr/share/omarchy/octo-desktop/hyprbars.so
-printf 'hyprbars=%s\nhyprland=%s\n' "$HYPRBARS_COMMIT" "$(pacman -Q hyprland | cut -d' ' -f2)" > /usr/share/omarchy/octo-desktop/hyprbars.built-for
+printf 'hyprbars=%s\nhyprland=%s\n' "$hyprbars_commit" "$hyprland_version" > /usr/share/omarchy/octo-desktop/hyprbars.built-for
 rm -rf /tmp/hyprland-plugins /tmp/hyprbars.log
 
 log "Familiar theme background"

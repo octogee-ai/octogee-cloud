@@ -132,3 +132,22 @@ record_image_identity`], {
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+it.each([
+  ["0.56.2-4", "7644cecdb947060682891a0db2a0cdc5c0b9e704"],
+  ["0.57.0-2", "2e03a09a92ba8b0adcd2840a69d84ffc2174b886"],
+  ["0.57.2-12", "2e03a09a92ba8b0adcd2840a69d84ffc2174b886"],
+  ["1:0.57.2-12", "2e03a09a92ba8b0adcd2840a69d84ffc2174b886"],
+  ["0.57.3-1", null],
+])("selects the release-matched Hyprbars commit for Hyprland %s", (version, commit) => {
+  const source = readFileSync(path.resolve("../desktop/image/customize.sh"), "utf8");
+  const select = source.match(/^select_hyprbars_commit\(\) \{[\s\S]*?^\}/m)?.[0] ?? "";
+  const result = spawnSync("bash", ["-c", `${select}\nselect_hyprbars_commit "$1"`, "hyprbars-pin", version], { encoding: "utf8" });
+  if (commit) {
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim()).toBe(commit);
+  } else {
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain(`No Hyprbars pin for installed Hyprland ${version}`);
+  }
+});
