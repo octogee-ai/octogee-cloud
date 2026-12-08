@@ -143,7 +143,7 @@ describe("owner-only VM egress routes", () => {
     const { app, egress, service } = await harness();
     await service.setMode("desktop");
     const upgrades = new WsUpgradeRouter();
-    egress.attachWs(upgrades, (origin) => origin === "https://app.octogee.com");
+    egress.attachWs(upgrades, (origin) => origin === "https://app.example.com");
     const server = http.createServer(app);
     servers.push(server);
     server.on("upgrade", (req, socket, head) => { if (!upgrades.dispatch(req, socket, head)) socket.destroy(); });
@@ -156,24 +156,24 @@ describe("owner-only VM egress routes", () => {
     const [foreignError] = (await once(foreignOrigin, "error")) as [Error];
     expect(foreignError.message).toContain("403");
 
-    const bogus = new WebSocket(`ws://127.0.0.1:${port}/computer/egress/00000000-0000-4000-8000-000000000000`, { headers: { origin: "https://app.octogee.com" } });
+    const bogus = new WebSocket(`ws://127.0.0.1:${port}/computer/egress/00000000-0000-4000-8000-000000000000`, { headers: { origin: "https://app.example.com" } });
     sockets.push(bogus);
     const [bogusError] = (await once(bogus, "error")) as [Error];
     expect(bogusError.message).toContain("401");
 
     const ticket = await mint();
-    const shell = new WebSocket(`ws://127.0.0.1:${port}/computer/egress/${ticket}`, { headers: { origin: "https://app.octogee.com" } });
+    const shell = new WebSocket(`ws://127.0.0.1:${port}/computer/egress/${ticket}`, { headers: { origin: "https://app.example.com" } });
     sockets.push(shell);
     await once(shell, "open");
     await vi.waitFor(() => expect(service.status().shell).toBe("connected"));
 
-    const replay = new WebSocket(`ws://127.0.0.1:${port}/computer/egress/${ticket}`, { headers: { origin: "https://app.octogee.com" } });
+    const replay = new WebSocket(`ws://127.0.0.1:${port}/computer/egress/${ticket}`, { headers: { origin: "https://app.example.com" } });
     sockets.push(replay);
     const [replayError] = (await once(replay, "error")) as [Error];
     expect(replayError.message).toContain("401");
     expect(service.status().shell).toBe("connected");
 
-    const replacement = new WebSocket(`ws://127.0.0.1:${port}/computer/egress/${await mint()}`, { headers: { origin: "https://app.octogee.com" } });
+    const replacement = new WebSocket(`ws://127.0.0.1:${port}/computer/egress/${await mint()}`, { headers: { origin: "https://app.example.com" } });
     sockets.push(replacement);
     const replacementOpened = once(replacement, "open");
     const [code] = (await once(shell, "close")) as [number];

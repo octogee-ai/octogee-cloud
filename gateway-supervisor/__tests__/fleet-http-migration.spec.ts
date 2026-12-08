@@ -34,13 +34,14 @@ import {
   createSchedulerReadyHandler,
   createScheduleTransferHandler,
   createResumeHandler,
+  createFreshTargetResumeHandler,
   createRestoreHandler,
   createHeldNativeSourceReconcileHandler,
   createUnmountHandler,
   createVerifyHandler,
   findPathTraversalViolation,
   type MigrationHandlerDeps,
-} from "../lib/fleet-http-migration.js";
+} from "../lib/fleet-http-migration/index.js";
 import { heldNativeSourceReconcileJobId, gatewayScopedJobId, signFleetRequest, sourceActivationReadinessJobId } from "../lib/fleet-signature.js";
 import { reserveLoopbackPort } from "../lib/migration-rsync-tls.js";
 import { liveImportAdmissionPath } from "../lib/migration-staging.js";
@@ -1118,6 +1119,28 @@ describe("held Native source maintenance admission", () => {
 });
 
 describe("createRestoreHandler", () => {
+  it("refuses to stamp a fresh Builder overlay when its restored mount marker is missing", async () => {
+    const uid = "uid-chris", slug = "chris", migrationId = "mig-1", expectedSystemConfigCommit = "a".repeat(40);
+    const restoreAuthority = { uid, slug, gatewayId: GATEWAY_ID, fromGatewayId: "old", migrationId,
+      assignmentEpoch: 2, operationId: "1", claimStartedAt: 10, phase: "dispatched" as const, attemptId: "attempt",
+      dispatchedAt: 11, dispatchClaimStartedAt: 10, freshRuntimeStores: true, expectedSystemConfigCommit };
+    const snapshot = { ...RESTORE_SNAPSHOT, agentIds: [...RESTORE_SNAPSHOT.agentIds], projects: [], channels: [],
+      runtimeMutationFenced: true, restoreAuthority };
+    const body = { migrationId, uid, slug, snapshot, freshRuntimeStores: true, expectedSystemConfigCommit,
+      workspaceCommits: { workspace: "b".repeat(40) } };
+    const completeFreshBuilderProjection = vi.fn();
+    const adapter = mkAdapter({ isIsolatedGateway: () => true, isConfiguredUser: () => true, userMountMarked: () => false });
+    const response = mkResponse();
+    const req = { ...mkRequest(body, { signature: signForPod(migrationId, JSON.stringify(body)) }),
+      path: `/resume-restore/${GATEWAY_ID}` } as Request;
+    await createRestoreHandler(mkDeps({
+      adapter, readHeldSourceSnapshot: async () => snapshot, getMountedUsers: () => [slug], completeFreshBuilderProjection,
+    }))(req, response.res);
+    expect(response.getStatus()).toBe(500);
+    expect(response.getBody()).toMatchObject({ message: expect.stringContaining("restored mount and authority") });
+    expect(completeFreshBuilderProjection).not.toHaveBeenCalled();
+  });
+
   it("refuses an acknowledged workspace restore on the ordinary restore route", async () => {
     const body = { migrationId: "mig-1", uid: "uid-chris", slug: "chris", snapshot: RESTORE_SNAPSHOT,
       workspaceCommits: { workspace: "a".repeat(40) } };
@@ -1585,6 +1608,36 @@ describe("createUnmountHandler", () => {
       }
       if (mode === "foreign-agent" || mode === "changed-pod") expect(remove).not.toHaveBeenCalled();
     });
+
+  it("replays completed exact durable Source unmount without repeating Native cleanup after response loss", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "durable-shared-unmount-"));
+    migrationTempRoots.push(root);
+    const config = path.join(root, "openclaw.json");
+    vi.stubEnv("OPENCLAW_STATE_DIR", root);
+    vi.stubEnv("OPENCLAW_CONFIG_PATH", config);
+    vi.stubEnv("POD_UID", "shared-source-pod");
+    await fs.writeFile(config, JSON.stringify({ agents: { entries: { "octogee-bob-coach": {} } } }));
+    const gatewayId = "shared-source";
+    const coverage = { podUid: "shared-source-pod", agentIds: ["octogee-chris-coach"], durableSource: true as const };
+    const body = { ...SAMPLE_UNMOUNT, agentStoreErasure: coverage };
+    const remove = vi.fn(async () => ({ wasMounted: true, steps: [], releasedAgentIds: coverage.agentIds }));
+    const deps = mkDeps({ gatewayId, getMountedUsers: () => [], adapter: mkAdapter({ removeImportedUserBySlug: remove }) });
+    const run = async (requestBody: typeof body) => {
+      const response = mkResponse();
+      await createUnmountHandler(deps)(mkRequest(requestBody, { pathGatewayId: gatewayId,
+        signature: signForPod(requestBody.migrationId, JSON.stringify(requestBody), gatewayId) }), response.res);
+      return response;
+    };
+    expect((await run(body)).getStatus()).toBe(200);
+    const replay = await run(body);
+    expect(replay.getStatus()).toBe(200);
+    expect(replay.getBody()).toMatchObject({ unmounted: false, agentStoreErasure: coverage });
+    const incorrect = await run({ ...body, agentStoreErasure: { ...coverage, agentIds: ["octogee-chris-proj-changed-coach"] } });
+    expect(incorrect.getStatus()).toBe(500);
+    await fs.writeFile(config, JSON.stringify({ agents: { entries: { "octogee-chris-coach": {} } } }));
+    expect((await run(body)).getStatus()).toBe(500);
+    expect(remove).toHaveBeenCalledTimes(1);
+  });
 
   it("keeps a duplicate imported-user unmount fenced after response loss", async () => {
     const adapter = mkAdapter({
@@ -5233,9 +5286,9 @@ describe("PostgreSQL agent anchors across an rsync carry", () => {
     };
   }
 
-  async function restartedMigrationHandlers(): Promise<typeof import("../lib/fleet-http-migration.js")> {
+  async function restartedMigrationHandlers(): Promise<typeof import("../lib/fleet-http-migration/index.js")> {
     vi.resetModules();
-    return import("../lib/fleet-http-migration.js");
+    return import("../lib/fleet-http-migration/index.js");
   }
 
   function expectNoHeldGateCalls(deps: MigrationHandlerDeps): void {
@@ -5953,14 +6006,15 @@ describe("createResumeHandler", () => {
     let releaseClaim!: () => void;
     const claimPending = new Promise<void>(resolve => { releaseClaim = resolve; });
     const adapter = mkAdapter({ gitHost: mkGitHost({ registerKey: vi.fn(() => claimPending) }) });
-    const deps = mkDeps({ adapter });
+    const deps = mkDeps({ adapter, freshTargetResume: async () => false });
     const body = { migrationId: SAMPLE_QUIESCE.migrationId, slug: "chris" };
     const response = mkResponse();
     const resumed = createResumeHandler(deps)(
       mkRequest(body, { signature: signForPod(body.migrationId, JSON.stringify(body)) }), response.res, vi.fn(),
     );
     try {
-      expect(adapter.gitHost.registerKey).toHaveBeenCalledExactlyOnceWith("chris", "ssh-ed25519 LOCAL chris@gateway");
+      await vi.waitFor(() =>
+        expect(adapter.gitHost.registerKey).toHaveBeenCalledExactlyOnceWith("chris", "ssh-ed25519 LOCAL chris@gateway"));
       expect(adapter.resumeUser).not.toHaveBeenCalled();
       expect(deps.voiceMigration).not.toHaveBeenCalled();
     } finally {
@@ -6056,21 +6110,61 @@ describe("createResumeHandler", () => {
     }
   });
 
-  it("reports the user provisioned once it resumes as the target of a cutover", async () => {
+  it("reports a failed fresh-target capability check without touching runtime activation", async () => {
+    const deps = mkDeps({
+      supportsFreshTargetResume: async () => { throw new Error("invalid saved restore marker"); },
+      freshTargetResume: vi.fn(),
+    });
+    const body = { migrationId: SAMPLE_QUIESCE.migrationId, slug: "chris", assignmentEpoch: 0, phase: "check-support" };
+    const signature = signForPod(`resume-fresh-target/${body.migrationId}`, JSON.stringify(body));
+    const response = mkResponse();
+    await createFreshTargetResumeHandler(deps)(mkRequest(body, { signature }), response.res, vi.fn());
+    expect(response.getStatus()).toBe(500);
+    expect(deps.freshTargetResume).not.toHaveBeenCalled();
+    expect(deps.log).toHaveBeenCalledWith(expect.stringContaining("check-support failed"), { status: "failed" });
+  });
+
+  it("never publishes failed activation and skips repeated effects after exact publication", async () => {
     const order: string[] = [];
+    let published = false;
     const adapter = mkAdapter({
-      resumeUser: vi.fn(async () => { order.push("resume"); }),
+      resumeUser: vi.fn(async () => { order.push("resume"); }).mockRejectedValueOnce(new Error("membership unavailable")),
       reportProvisioned: vi.fn(async () => { order.push("report"); }),
     });
-    const deps = mkDeps({ adapter });
-    const body = { migrationId: SAMPLE_QUIESCE.migrationId, slug: "chris", role: "target" as const };
-    const response = mkResponse();
-    await createResumeHandler(deps)(
-      mkRequest(body, { signature: signForPod(body.migrationId, JSON.stringify(body)) }), response.res, vi.fn(),
-    );
-    expect(response.getStatus()).toBe(200);
-    expect(adapter.reportProvisioned).toHaveBeenCalledExactlyOnceWith({ uid: "uid-chris", slug: "chris" }, { first: false });
-    expect(order).toEqual(["resume", "report"]);
+    const deps = mkDeps({ adapter, supportsFreshTargetResume: ({ slug }) => slug === "chris", freshTargetResume: async ({ migrationId, phase }) => {
+      if (phase === "requires-explicit") return migrationId === SAMPLE_QUIESCE.migrationId;
+      order.push(phase);
+      if (phase === "publish") published = true;
+      return published;
+    } });
+    const identity = { migrationId: SAMPLE_QUIESCE.migrationId, slug: "chris", assignmentEpoch: 7 };
+    const invoke = async (handler: ReturnType<typeof createResumeHandler>, body: { migrationId: string; [key: string]: unknown }, fresh = true) => {
+      const response = mkResponse();
+      const jobId = fresh ? `resume-fresh-target/${body.migrationId}` : body.migrationId;
+      await handler(mkRequest(body, { signature: signForPod(jobId, JSON.stringify(body)) }), response.res, vi.fn());
+      return response.getStatus();
+    };
+    expect(await invoke(createResumeHandler(deps), identity, false)).toBe(409);
+    expect(await invoke(createResumeHandler(deps), { ...identity, role: "target" }, false)).toBe(409);
+    expect(await invoke(createResumeHandler(deps), { ...identity, phase: "ensure-process" })).toBe(401);
+    const freshResume = createFreshTargetResumeHandler(deps);
+    expect(await invoke(freshResume, { ...identity, phase: "activate" }, false)).toBe(401);
+    expect(await invoke(freshResume, { ...identity, assignmentEpoch: 0, phase: "check-support" })).toBe(200);
+    expect(await invoke(freshResume, { ...identity, assignmentEpoch: 0, phase: "activate" })).toBe(400);
+    expect(order).toEqual([]);
+    expect(await invoke(freshResume, { ...identity, phase: "ensure-process" })).toBe(200);
+    expect(adapter.resumeUser).not.toHaveBeenCalled();
+    expect(published).toBe(false);
+    expect(await invoke(freshResume, { ...identity, phase: "activate" })).toBe(500);
+    expect(published).toBe(false);
+    expect(await invoke(freshResume, { ...identity, phase: "activate" })).toBe(200);
+    expect(await invoke(createFreshTargetResumeHandler(deps), { ...identity, phase: "activate" })).toBe(200);
+    expect(order).toEqual(["ensure-process", "continue-activation", "continue-activation", "resume", "publish", "report", "continue-activation", "report"]);
+    expect(adapter.resumeUser).toHaveBeenCalledTimes(2);
+    expect(adapter.reportProvisioned).toHaveBeenCalledWith({ uid: "uid-chris", slug: "chris" }, { first: false });
+    const later = { ...identity, migrationId: "later-live-transfer", role: "target" };
+    expect(await invoke(createResumeHandler(deps), later, false)).toBe(200);
+    expect(adapter.resumeUser).toHaveBeenLastCalledWith("chris", { migrationId: later.migrationId, role: "target" });
   });
 
   it("keeps a resumed target serving and logs when its provisioned report fails", async () => {
@@ -6638,5 +6732,123 @@ describe("prepared migration staging", () => {
     const abort = { migrationId, slug: "chris", mode: "final", rpcPhase: "abort-rsync-import" };
     await createAbortRsyncImportHandler(deps)(mkRequest(abort, { signature: signForPod(migrationId, JSON.stringify(abort)) }), mkResponse().res, vi.fn());
     await expect(fs.stat(stageDir)).rejects.toMatchObject({ code: "ENOENT" });
+  });
+});
+
+describe("a shared user's migration across the phase handlers", () => {
+  const SOURCE_GATEWAY_ID = "gw-source";
+  type Handler = ReturnType<typeof createQuiesceHandler>;
+
+  function fakeRsyncClient(stageDir: () => string) {
+    return async (args: string[]) => {
+      for (const source of args.filter(arg => arg.includes("/./"))) {
+        const [cwd, relative] = source.split("/./") as [string, string];
+        const destination = path.join(stageDir(), relative);
+        if (args.includes("--delete-delay")) await fs.rm(destination, { recursive: true, force: true });
+        await fs.cp(path.join(cwd, relative), destination, { recursive: true });
+      }
+    };
+  }
+
+  it("pre-copies, quiesces, carries the final state, verifies the target, unmounts the source and repeats cleanup idempotently", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "migration-phase-flow-"));
+    migrationTempRoots.push(root);
+    const sourceRoot = path.join(root, "source");
+    const importDir = path.join(root, "target");
+    await fs.mkdir(path.join(sourceRoot, "customers/chris/projects/app"), { recursive: true });
+    await fs.mkdir(importDir, { recursive: true });
+    await fs.writeFile(path.join(sourceRoot, "customers/chris/projects/app/README.md"), "pre-copy draft");
+    await fs.writeFile(path.join(sourceRoot, "customers/chris/notes.md"), "removed before the final sync");
+
+    const removeImportedUserBySlug = vi.fn(async () => ({ wasMounted: true, steps: ["config-patch-remove" as const, "delete-dir" as const] }));
+    const source = mkDeps({
+      gatewayId: SOURCE_GATEWAY_ID,
+      adapter: mkAdapter({
+        listExportPaths: vi.fn(async () => [{ cwd: sourceRoot, path: "customers/chris" }]),
+        removeImportedUserBySlug,
+      }),
+      pauseSystemConfigWatch: vi.fn(async () => undefined),
+    });
+    const target = mkDeps({
+      adapter: mkAdapter({ isIsolatedGateway: () => false, uidForSlug: vi.fn(async () => null), loadUserSnapshot: vi.fn(),
+        prepareImportDir: vi.fn(async () => importDir) }),
+      waitForRsyncReady: vi.fn(async () => undefined),
+    });
+    const migrationId = "phase-flow";
+    const transferKey = "e".repeat(64);
+    let stageDir = "";
+    const rsyncClient = fakeRsyncClient(() => stageDir);
+    const isClient = (args: string[]) => args.some(arg => arg.startsWith("rsync://"));
+    const localSpawn = await realMigrationSpawn();
+    spawnMock.mockImplementation((command: string, args: string[], options: import("node:child_process").SpawnOptions) => {
+      if (args.includes("--daemon")) return mkFakeChild();
+      if (!isClient(args)) return localSpawn(command, args, options);
+      const child = mkFakeChild({ holdExit: true });
+      void rsyncClient(args).then(() => {
+        child.exitCode = 0;
+        child.emit("exit", 0, null);
+        child.emit("close", 0, null);
+      });
+      return child;
+    });
+    const call = async (handler: Handler, body: Record<string, unknown>, gatewayId = GATEWAY_ID) => {
+      const response = mkResponse();
+      const signature = signForPod(migrationId, JSON.stringify(body), gatewayId);
+      await handler(mkRequest(body, { signature, pathGatewayId: gatewayId, localAddress: TARGET_POD_IP }), response.res, vi.fn());
+      return response;
+    };
+    const transfer = async (mode: "pre" | "final") => {
+      const prepared = await call(createPrepareRsyncImportHandler(target),
+        { migrationId, slug: "chris", mode, rpcPhase: "prepare-rsync-import", transferUser: "migration", transferKey });
+      expect(prepared.getStatus()).toBe(200);
+      const offer = prepared.getBody() as { host: string; port: number; module: string; certificatePem: string };
+      const daemon = spawnMock.mock.calls.findLast(([, args]) => (args as string[]).includes("--daemon"))!;
+      const configPath = (daemon[1] as string[]).find(arg => arg.startsWith("--config="))!.slice(9);
+      stageDir = /^\s*path = (.+)$/mu.exec(await fs.readFile(configPath, "utf8"))![1]!;
+      if (mode === "final") await writeSharedTargetManifest(stageDir, importDir);
+      const pushed = await call(createPushRsyncStateHandler(source), {
+        migrationId, slug: "chris", mode, rpcPhase: "push-rsync-state", targetHost: offer.host, targetPort: offer.port,
+        targetCertificatePem: offer.certificatePem, transferUser: "migration", transferKey,
+      }, SOURCE_GATEWAY_ID);
+      expect(pushed.getStatus()).toBe(200);
+      const client = spawnMock.mock.calls.findLast(([, args]) => isClient(args as string[]))!;
+      expect((client[1] as string[]).at(-1)).toBe(`rsync://migration@${offer.host}/${offer.module}/`);
+      const env = Object.values((client[2] as { env: NodeJS.ProcessEnv }).env);
+      expect(env.some(value => value?.includes(`-connect ${offer.host}:${offer.port}`))).toBe(true);
+      return call(createFinishRsyncImportHandler(target), { migrationId, slug: "chris", mode, rpcPhase: "finish-rsync-import" });
+    };
+
+    expect((await transfer("pre")).getStatus()).toBe(200);
+    const preStage = stageDir;
+
+    const quiesced = await call(createQuiesceHandler(source), { migrationId, slug: "chris", timeoutMs: 5_000 }, SOURCE_GATEWAY_ID);
+    expect(quiesced.getBody()).toEqual({ migrationId, slug: "chris", drained: true, runningCount: 0 });
+    await fs.writeFile(path.join(sourceRoot, "customers/chris/projects/app/README.md"), "final source checkout");
+    await fs.rm(path.join(sourceRoot, "customers/chris/notes.md"));
+
+    const finished = await transfer("final");
+    expect(stageDir).toBe(preStage);
+    expect(finished.getStatus()).toBe(200);
+    expect(finished.getBody()).toEqual({ migrationId, slug: "chris", imported: true });
+    expect(await fs.readFile(path.join(importDir, "customers/chris/projects/app/README.md"), "utf8")).toBe("final source checkout");
+    await expect(fs.stat(path.join(importDir, "customers/chris/notes.md"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    const verified = await call(createVerifyHandler(target), { migrationId, slug: "chris" });
+    expect(verified.getStatus()).toBe(200);
+    expect(verified.getBody()).toMatchObject({ ready: true });
+
+    const unmounted = await call(createUnmountHandler(source), { migrationId, slug: "chris" }, SOURCE_GATEWAY_ID);
+    expect(unmounted.getStatus()).toBe(200);
+    expect(unmounted.getBody()).toMatchObject({ unmounted: true });
+    expect(removeImportedUserBySlug).toHaveBeenCalledExactlyOnceWith("chris");
+
+    const abort = { migrationId, slug: "chris", mode: "final", rpcPhase: "abort-rsync-import" };
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const aborted = await call(createAbortRsyncImportHandler(target), abort);
+      expect(aborted.getStatus()).toBe(200);
+      expect(aborted.getBody()).toEqual({ migrationId, slug: "chris", imported: false });
+      await expect(fs.stat(preStage)).rejects.toMatchObject({ code: "ENOENT" });
+    }
+    expect(await fs.readFile(path.join(importDir, "customers/chris/projects/app/README.md"), "utf8")).toBe("final source checkout");
   });
 });

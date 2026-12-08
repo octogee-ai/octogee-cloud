@@ -237,7 +237,7 @@ function connect(opts: { ticketPath?: string; origin?: string } = {}): Promise<
   const path = opts.ticketPath ?? `/api/openclaw/ws/${TICKET}`;
   return new Promise((resolve, reject) => {
     const ws = new WsClient(`ws://127.0.0.1:${port}${path}`, {
-      headers: { origin: opts.origin ?? 'https://app.octogee.com' },
+      headers: { origin: opts.origin ?? 'https://app.example.com' },
     });
     const timer = setTimeout(() => reject(new Error('handshake timed out')), 4_000);
     ws.on('unexpected-response', (_req, res) => {

@@ -41,7 +41,7 @@ vi.mock("../lib/git-host.js", () => {
 });
 
 const projectProvisioning = vi.hoisted(() => ({
-  ensureProjectGiteaRepo: vi.fn(async () => ({ created: true })),
+  ensureProjectGiteaRepo: vi.fn(async () => ({ created: true, repositoryId: 42 })),
   deleteProjectGiteaRepo: vi.fn(async () => {}),
 }));
 
@@ -142,6 +142,7 @@ function gitReadyResource(): UserProvisioning {
     uid: "uid-acme",
     generation: 1,
     resourceVersion: "3",
+    sourceRevision: "1",
     spec: {
       slug: "acme",
       displayName: { first: "Ada", last: "Acme" },
@@ -195,7 +196,7 @@ describe("internal gitea-admin route", () => {
     vi.spyOn(platformStateStore.users.records, "listByGateway");
     vi.spyOn(platformStateStore.users.records, "findBySlug");
     vi.spyOn(platformStateStore.journal.operations, "listForUid");
-    projectProvisioning.ensureProjectGiteaRepo.mockReset().mockResolvedValue({ created: true });
+    projectProvisioning.ensureProjectGiteaRepo.mockReset().mockResolvedValue({ created: true, repositoryId: 42 });
     projectProvisioning.deleteProjectGiteaRepo.mockReset().mockResolvedValue(undefined);
   });
 
@@ -270,6 +271,18 @@ describe("internal gitea-admin route", () => {
     expect(res.body).toEqual({ registeredOn: "git-host" });
     expect(gitHost().registerKey).toHaveBeenCalledWith("acme", "ssh-ed25519 AAA", WALTER_KEY_OWNER);
     expect(warned).toHaveBeenCalledWith(expect.stringContaining("not configured"), expect.objectContaining({ slug: "acme" }));
+  });
+
+  it("denies Git restoration prerequisites on a held destination before signed dispatch", async () => {
+    assignUser("acme", "source");
+    mocks.docs.set("gateways/walter", isolatedGateway({ ownerUid: "uid-acme" }));
+    mocks.docs.set("glmGateways/walter", { docKind: "runtime", gatewayId: "walter", runtime: "gce-vm", release: 1, lifecycle: "provisioning", vmHome: {
+      durableRebuildCandidate: { phase: "preparing", uid: "uid-acme", sourceGatewayId: "source", sourceAssignmentEpoch: 1,
+        targetRelease: { release: 1, openclawSourceSha: "a".repeat(40), payloadHash: "b".repeat(64) } },
+    } });
+    const router = app("walter", "walter", null, "octogee-gateway-walter-vm-41");
+    await request(router).get("/internal/gitea/user-pubkeys").query({ slug: "acme" }).expect(403);
+    expect(gitHost().listKeys).not.toHaveBeenCalled();
   });
 
   it("ensure-user → 403 when slug is not assigned to this gateway, before touching Gitea", async () => {
@@ -516,7 +529,7 @@ describe("internal gitea-admin route", () => {
     const res = await authed(request(app()).post("/internal/gitea/provision-project-repo")).send(input);
 
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ created: true });
+    expect(res.body).toEqual({ created: true, repositoryId: 42 });
     expect(projectProvisioning.ensureProjectGiteaRepo).toHaveBeenCalledWith({ ...input, githubBacked: false });
   });
 

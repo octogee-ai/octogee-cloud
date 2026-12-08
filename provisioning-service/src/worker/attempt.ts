@@ -43,7 +43,13 @@ interface Snapshot {
   keys: SnapshotKey[];
 }
 
-type SnapshotKey = GitKeyRow & { backing_off: boolean };
+type SnapshotKey = GitKeyRow & { backing_off: boolean; put_expired: boolean };
+
+const KEY_PUT_EXPIRY = "1 hour";
+
+function putPending(key: SnapshotKey): boolean {
+  return key.put_sequence > key.observed_put_sequence && !key.put_expired;
+}
 
 interface Failure {
   reason: ProvisioningConditionReason;
@@ -154,11 +160,12 @@ function deletionsFirst(keys: readonly SnapshotKey[]): SnapshotKey[] {
 
 interface KeyListing {
   current(): Promise<AuthorizedGitKey[]>;
-  changed(): void;
+  changed(publicKey: string): void;
+  touchedSince(writes: number, publicKey: string): boolean;
   readonly writes: number;
 }
 
-type KeyHold = "written" | "confirm";
+type KeyHold = "written" | "observed" | "confirm";
 
 interface HeldKey {
   key: SnapshotKey;
@@ -167,7 +174,7 @@ interface HeldKey {
 }
 
 function unsettled(listing: KeyListing, held: readonly HeldKey[]): HeldKey[] {
-  return held.filter((entry) => entry.hold === "confirm" || listing.writes > entry.writes);
+  return held.filter((entry) => entry.hold !== "written" || listing.writes > entry.writes);
 }
 
 function holdsKey(present: readonly AuthorizedGitKey[], key: GitKeyRow): boolean {
@@ -443,14 +450,15 @@ class Attempt {
 
   private keyListing(owner: string, keys: readonly SnapshotKey[]): KeyListing {
     let present: AuthorizedGitKey[] | null = null;
-    let writes = 0;
+    const written: string[] = [];
     return {
       current: async () => {
         present ??= await this.hostCall("git", "listKeys", () => this.deps.git.listKeys({ owner, holders: keys.map((key) => key.holder) }, this.signal));
         return present;
       },
-      changed: () => { present = null; writes += 1; },
-      get writes() { return writes; },
+      changed: (publicKey) => { present = null; written.push(publicKeyIdentity(publicKey)); },
+      touchedSince: (writes, publicKey) => written.slice(writes).includes(publicKeyIdentity(publicKey)),
+      get writes() { return written.length; },
     };
   }
 
@@ -458,7 +466,7 @@ class Attempt {
     const refused: string[] = [];
     for (const { key, hold } of held) {
       if (holdsKey(present, key)) {
-        if (hold === "confirm") await this.writeKeyStatus(key, { type: "Registered", status: "True", reason: "Converged" }, key.public_key);
+        if (hold !== "written") await this.writeKeyStatus(key, { type: "Registered", status: "True", reason: "Converged" }, key.public_key);
         continue;
       }
       const refusal = lostKey(present, key);
@@ -528,8 +536,12 @@ class Attempt {
       present = await listing.current();
     } catch (error) {
       if (error instanceof LeaseLostError || this.leaseLost) throw error;
-      for (const { key } of pending.filter((entry) => entry.hold === "confirm")) await this.writeParkedKeyFailure(key, error);
-      this.deps.log.error("confirming a parked user's git keys on the git host failed; its put rows back off and its other rows are observed on the next pass", { uid: this.claim.uid, error: message(error) });
+      for (const entry of pending.filter(({ hold }) => hold !== "written")) {
+        if (entry.hold === "observed" && !listing.touchedSince(entry.writes, entry.key.public_key)) {
+          await this.writeKeyStatus(entry.key, { type: "Registered", status: "True", reason: "Converged" }, entry.key.public_key);
+        } else await this.writeParkedKeyFailure(entry.key, error);
+      }
+      this.deps.log.error("confirming a parked user's git keys on the git host failed; put rows the pass registered or whose key it moved back off, put rows it saw holding their keys are recorded registered, and its other rows are observed on the next pass", { uid: this.claim.uid, error: message(error) });
       return;
     }
     await this.settleHeldKeys(present, pending);
@@ -546,7 +558,7 @@ class Attempt {
 
   private async recordParkedListingFailure(keys: readonly SnapshotKey[], error: unknown): Promise<void> {
     for (const key of keys.filter((candidate) => !candidate.backing_off)) {
-      if (key.deletion_requested_at !== null || key.put_sequence > key.observed_put_sequence) await this.writeParkedKeyFailure(key, error);
+      if (key.deletion_requested_at !== null || putPending(key)) await this.writeParkedKeyFailure(key, error);
       else await this.backOffUnobservedKey(key);
     }
     this.deps.log.error("listing a parked user's git keys failed; its rows back off and are observed again after that", { uid: this.claim.uid, error: message(error) });
@@ -610,32 +622,35 @@ class Attempt {
     });
     if (stale.length > 0 && key.backing_off && key.deletion_requested_at === null) return "backing-off";
     for (const publicKey of stale) {
-      listing.changed();
+      listing.changed(publicKey);
       await this.hostCall("git", "releaseKey", () => this.deps.git.releaseKey({ owner, publicKey, holder: key.holder }, this.signal));
     }
     return "released";
   }
 
   private async reconcileKey(owner: string, key: SnapshotKey, listing: KeyListing): Promise<KeyHold | null> {
-    const putPending = key.put_sequence > key.observed_put_sequence;
+    const put = putPending(key);
     const released = key.deletion_requested_at !== null;
-    if ((putPending || released) && await this.releaseStaleKeys(owner, key, listing) === "backing-off") return null;
+    if (key.put_expired && !released) {
+      this.deps.log.warn(`an unobserved git key put expired: nothing put it again for ${KEY_PUT_EXPIRY}, so it is observed without writing the key, like a reconcile without a put`, { uid: this.claim.uid, holder: key.holder });
+    }
+    if ((put || released) && await this.releaseStaleKeys(owner, key, listing) === "backing-off") return null;
     if (released) {
       await this.deleteReleasedRow(key);
       return null;
     }
     const present = await listing.current();
     if (holdsKey(present, key)) {
-      if (putPending) return "confirm";
+      if (put) return "observed";
       await this.writeKeyStatus(key, { type: "Registered", status: "True", reason: "Converged" }, key.public_key);
       return "written";
     }
     if (key.backing_off) return null;
-    if (!putPending) throw observedMismatch(key, hostMismatch(present, key));
+    if (!put) throw observedMismatch(key, hostMismatch(present, key));
     if (heldElsewhere(present, key)) {
       this.deps.log.info("adopting the identical git key the user's account holds under another managed title, at its gateway's put", { uid: this.claim.uid, holder: key.holder });
     }
-    listing.changed();
+    listing.changed(key.public_key);
     try {
       await this.hostCall("git", "registerKey", () => this.deps.git.registerKey({ owner, publicKey: key.public_key, holder: key.holder }, this.signal));
     } catch (error) {
@@ -726,7 +741,9 @@ export async function runAttempt(deps: AttemptDependencies, claim: Claim): Promi
     `SELECT generation, spec, outputs, conditions FROM ${t("provisionings")} WHERE uid = $1`, [claim.uid]);
   if (!loaded.rows[0]) return { state: "gone" };
   const keys = await deps.db.pool.query<SnapshotKey>(
-    `SELECT *, (retry_after IS NOT NULL AND retry_after > now()) AS backing_off FROM ${t("git_keys")} WHERE uid = $1 ORDER BY holder`, [claim.uid]);
+    `SELECT *, (retry_after IS NOT NULL AND retry_after > now()) AS backing_off,
+        (put_sequence > observed_put_sequence AND last_put_at < now() - $2::interval) AS put_expired
+      FROM ${t("git_keys")} WHERE uid = $1 ORDER BY last_put_at, holder`, [claim.uid, KEY_PUT_EXPIRY]);
   const attempt = new Attempt(deps, claim, { ...loaded.rows[0], keys: keys.rows });
   return claim.keysOnly ? attempt.runParkedKeys() : attempt.run();
 }

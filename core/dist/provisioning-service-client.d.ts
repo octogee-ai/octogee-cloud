@@ -8,6 +8,10 @@ export interface ProvisioningServiceRetryPolicy {
 }
 export declare const DEFAULT_PROVISIONING_SERVICE_RETRY: ProvisioningServiceRetryPolicy;
 export type ProvisioningServiceRequestOutcome = "ok" | "client-error" | "server-error" | "unreachable" | "aborted";
+export interface GitKeyHolderListing {
+    holders: GitKeyHolderSummary[];
+    asOf: Date;
+}
 export interface ProvisioningServiceClientOptions {
     readonly baseUrl: string;
     readonly tokenPath: string;
@@ -27,6 +31,10 @@ export declare class ProvisioningServiceError extends Error {
     get transient(): boolean;
 }
 export type DeleteProvisioningOutcome = "deleted" | "unnameable";
+export interface PutProvisioningOptions {
+    readonly sourceRevision: string;
+    readonly expectedResourceVersion?: string;
+}
 export interface PutProvisioningResult {
     readonly outcome: "created" | "changed" | "unchanged";
     readonly resource: UserProvisioning;
@@ -60,11 +68,14 @@ export type ProvisioningChange = {
 export declare function compareResourceVersions(left: string, right: string): number;
 export declare function orderedChanges(page: UserProvisioningWatchResponse): ProvisioningChange[];
 export interface ProvisioningServiceClient {
-    putProvisioning(uid: string, spec: UserProvisioningSpec, options?: {
-        expectedResourceVersion?: string;
-    }): Promise<PutProvisioningResult>;
+    putProvisioning(uid: string, spec: UserProvisioningSpec, options: PutProvisioningOptions): Promise<PutProvisioningResult>;
     getProvisioning(uid: string, options?: GetProvisioningOptions): Promise<UserProvisioning | null>;
-    deleteProvisioning(uid: string): Promise<DeleteProvisioningOutcome>;
+    initializeSharedSystemConfig(uid: string, input: {
+        slug: string;
+        startedAt: number;
+        gitCreatedAt: number;
+    }): Promise<string | null>;
+    deleteProvisioning(uid: string, sourceRevision: string): Promise<DeleteProvisioningOutcome>;
     listProvisionings(query?: UserProvisioningListQuery, options?: RequestSignalOptions): Promise<UserProvisioningList>;
     listAllProvisionings(query?: Omit<UserProvisioningListQuery, "pageToken">): Promise<UserProvisioningWatchResponse>;
     watchProvisionings(options: WatchProvisioningsOptions): Promise<UserProvisioningWatchResponse>;
@@ -76,8 +87,10 @@ export interface ProvisioningServiceClient {
     deleteGitKey(uid: string, holder: string, options: {
         expectedPublicKey: string;
     } & RequestSignalOptions): Promise<DeleteGitKeyOutcome>;
-    listGitKeyHolders(options?: RequestSignalOptions): Promise<GitKeyHolderSummary[]>;
-    releaseGitKeyHolder(holder: string, options?: RequestSignalOptions): Promise<GitKeyRelease>;
+    listGitKeyHolders(options?: RequestSignalOptions): Promise<GitKeyHolderListing>;
+    releaseGitKeyHolder(holder: string, options: {
+        putBefore: Date;
+    } & RequestSignalOptions): Promise<GitKeyRelease>;
     releaseGatewayGitKeys(gatewayId: string, options?: RequestSignalOptions): Promise<GitKeyRelease>;
 }
 export interface ProvisioningServiceConfig {

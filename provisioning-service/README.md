@@ -11,9 +11,9 @@ The types are `@octogee/shared/types/provisioning-service`.
 
 | Method and path | Effect | Answers |
 | --- | --- | --- |
-| `PUT /v1/users/{uid}/provisioning` | Body `{ spec, expectedResourceVersion? }`. Creates or replaces the spec; `generation` grows only when the spec differs; work is enqueued in the same transaction. | `201` created, `202` changed, `200` unchanged; body is the `UserProvisioning` |
+| `PUT /v1/users/{uid}/provisioning` | Body `{ spec, sourceRevision, expectedResourceVersion? }`. Creates or replaces the spec; `generation` grows only when the spec differs; work is enqueued in the same transaction. | `201` created, `202` changed, `200` unchanged; body is the `UserProvisioning`; `409 stale-source-revision` |
 | `GET /v1/users/{uid}/provisioning` | Read one. `?waitForGeneration=N&timeoutSeconds=T` holds until `status.observedGeneration >= N` or the work parks. | `200`, `404` |
-| `DELETE /v1/users/{uid}/provisioning` | Stops managing the user and its git keys, at a new resource version that the watch reports as a deletion. A waiter on the user answers `404`. Deletes nothing in the chat or git host. | `204`, `409 work-running` |
+| `DELETE /v1/users/{uid}/provisioning` | Body `{ sourceRevision }`. Stops managing the user and its git keys, at a new resource version that the watch reports as a deletion. A waiter on the user answers `404`. Deletes nothing in the chat or git host. | `204`, `409 work-running`, `409 stale-source-revision` |
 | `GET /v1/provisionings` | List: `?ready=true\|false&reason=<Reason>&workState=queued\|running\|retrying\|parked&limit=&pageToken=`. Answers `{ items, resourceVersion, nextPageToken? }`. | `200` |
 | `GET /v1/provisionings?watch=true&resourceVersion=V&timeoutSeconds=T&limit=L` | Returns at once with the changes after `V`, oldest first and at most `L` (default and maximum 500), or holds until one happens or the timeout passes. Answers `{ items, deleted?, resourceVersion }`: `items` are the resources changed, `deleted` is `[{ uid, resourceVersion }]` for each user deleted, present only when there is one. Apply both in `resourceVersion` order, since a uid can be deleted and created again. Ask again from the returned version, which is the last change's when the page was cut short. | `200`, `410 resource-version-expired` |
 | `POST /v1/users/{uid}/provisioning/retry` | Body `{ expectedAttempts? }`. Makes parked or retrying work due now. Honours `Idempotency-Key` for 24 hours. | `202`, `409 precondition-failed`, `409 not-retryable`, `409 idempotency-conflict` |
@@ -22,10 +22,21 @@ The types are `@octogee/shared/types/provisioning-service`.
 | `GET /v1/users/{uid}/git-keys/{holder}` | Reads the key. | `200`; body is the `GitKey`; `404` when there is none |
 | `DELETE /v1/users/{uid}/git-keys/{holder}` | Releases the key. Optional body `{ expectedPublicKey }` releases it only while the row still holds that key, compared by key material. | `202`, `409 precondition-failed` when the row holds another key |
 | `GET /v1/git-key-holders` | Lists every holder with live rows. | `200`; body `{ holders: [{ holder, gatewayId }] }` |
-| `DELETE /v1/git-key-holders/{holder}` | Releases every user's key for one holder that is gone. | `202`; body `{ remaining }`, the holder's rows not yet released from the git host |
+| `DELETE /v1/git-key-holders/{holder}` | Releases every user's key for one holder that is gone. With body `{ putBefore }`, an ISO 8601 time, it releases only rows last put before then, so a holder that came back keeps the rows it put again. | `202`; body `{ remaining }`, the holder's rows not yet released from the git host |
 | `DELETE /v1/gateways/{gatewayId}/git-keys` | Releases every user's key for every holder of a retired gateway. | `202`; body `{ remaining }`, the gateway's rows not yet released from the git host |
 | `GET /v1/users/{uid}/credentials/{name}` | `{ name, value, version }`, `Cache-Control: no-store`. Names: `agent-chat-token`, `user-chat-token`. | `200`, `404`, `409 not-issued` |
 | `GET /healthz`, `/readyz`, `/metrics` | Unauthenticated, no tenant data. `/readyz` and `/metrics` answer from a database check and work snapshot each replica takes every 5 seconds. | `200`, `503` |
+
+`sourceRevision` is the revision of the caller's record the write was computed
+from, a decimal string below 2^63; the fleet controller sends the user record's
+platform-state revision. The service keeps the latest one on the resource and,
+for each deleted user, the highest one a delete carried. A write or delete older
+than the resource's answers `409 stale-source-revision`, and so does a write
+that would recreate a deleted user from a revision at or below its deletion's.
+So a write computed before a deletion cannot bring the user back, whichever
+process sends it; a readmission carries a newer revision and creates the user
+afresh. A write with an unchanged spec and a newer revision records the
+revision at a new resource version and keeps the generation.
 
 A holder is one gateway pod: `<gatewayId>/<podName>`, URL-encoded as one path
 segment. Each pod holds its own key, so two pods of one gateway, as during a
@@ -126,7 +137,13 @@ error from the git host and any failed release (a deleted key's included),
 fails the attempt as before, so it is retried or parked.
 
 The service writes a key to the git host only in an attempt that follows a put,
-one that starts while `putSequence` is above `observedPutSequence`. A reconcile
+one that starts while `putSequence` is above `observedPutSequence`. A put
+expires when nothing has put the row again for an hour without it being
+observed, such as one that failed before its user's work parked. An expired put
+is observed without writing the key, as a reconcile without a put is, and a
+warning names its uid and holder, so a much later retry cannot replace a key
+the pod registered since. A live gateway whose key is not registered puts it
+again on every resync, every 10 minutes, so its put does not expire. A reconcile
 without a new put only reads the host and reports. When the host does not hold
 the row's key under its title, it records `Registered=False` with reason
 `GitKeyNotOnHost`, or `GitKeyReplacedOnHost` when a different key is there,
@@ -137,8 +154,9 @@ changes. Releasing a row marked for deletion is the one write without a put; a
 reconcile without a put never releases an old key under the row's title either.
 
 When two rows of one user have a pending put of the same key in one attempt,
-the rows are processed in holder name order, so the holder that sorts last ends
-with the key. The other row is written `GitKeyHeldElsewhere` once, with its put
+the rows are processed in the order they were last put, so the holder that put
+last ends with the key, whichever order the puts arrived in. A later reconcile
+without a new put leaves that holder with the key. The other row is written `GitKeyHeldElsewhere` once, with its put
 observed, and is never reported `Registered=True` for that put. A row
 registered earlier whose key a put row of the same attempt adopts is rewritten
 `GitKeyHeldElsewhere` the same way. A put key the git host no longer lists at
@@ -150,12 +168,19 @@ leaving out rows marked for release. Every replica exports the whole table's
 counts, so aggregate it with `max`, not `sum`. A count that fails is logged at
 error level and the gauge exports nothing until one succeeds; readiness does
 not depend on it. The `ProvisioningGitKeyNotOnHost` alert fires on mismatched
-rows; the service's warning and error log lines name each row's uid and holder.
+rows, and `ProvisioningGitKeyHeldElsewhere` on rows refused as held elsewhere
+for an hour, longer than a handoff between gateways takes to settle; the
+service's warning and error log lines name each row's uid and holder.
+
+The alert ships with the monitoring chart, not with this service, so a service
+release does not change it. `scripts/setup-monitoring.sh` applies the chart's
+rules, and `scripts/verify-monitoring.sh` fails, naming each alert, while the
+rules deployed on the cluster differ from the checkout.
 
 A refused or mismatched key backs off per row: 1 minute, doubling to at most 6
 hours (the exponent stops at 20 refusals), shown as `status.nextAttemptAt`. The user's work is scheduled for that
-time, and the key is read again then. A put resets the backoff and is tried at
-once. A put row whose old key could not be released waits for its backoff
+time, and the key is read again then. A put or a release request resets the
+backoff and is tried at once. A put row whose old key could not be released waits for its backoff
 before that release is tried again. A refusal or failure written while a later
 put had already cleared the backoff says that the later put is processed next
 instead of naming a next attempt time.
@@ -206,8 +231,11 @@ returns the row to parked with its attempts, running no other step. When the
 pass cannot read the git host's key list, every row it was due to process backs
 off, so the wait doubles with each failed listing up to 6 hours: a released or
 put row records the failure as below, and a row that was only to be observed
-keeps its condition and takes the backoff alone. A successful observation of a
-registered row clears it. A put for a
+keeps its condition and takes the backoff alone. When the list the pass reads
+again to confirm its writes fails, a put row the pass registered, or whose key
+another row of the pass moved, records the failure as below; a put row the
+first list showed already holding its key is recorded registered. A successful
+observation of a registered row clears it. A put for a
 user whose git account does not exist yet is refused once with `GitNotReady`
 and logged. A put that marked a running attempt dirty is
 therefore still processed when that attempt's lease expires on its last
@@ -240,17 +268,10 @@ COMMIT;
 - A token issued by the chat host but not stored, because the attempt lost its
   lease or the write failed, stays valid on the chat host; nothing revokes it.
 - A stored token is not checked against the chat host again on resync.
-- When two holders of one user put the same key and one attempt processes both
-  puts, the holder whose name sorts last ends with the key, not the one that
-  put last. The other holder's row reports `GitKeyHeldElsewhere`, and its
-  gateway must put again to take the key.
 - A row that reports `GitKeyHeldElsewhere` keeps that reason when the key later
   disappears from wherever it was held, because the user's key list does not
   show another account's keys or unmanaged titles. Such a row is not counted by
   the `ProvisioningGitKeyNotOnHost` alert; its gateway's next put registers it.
-- An unobserved put has no expiry: a put that failed before its user's work
-  parked is registered by the first attempt or key pass that runs for it later,
-  however long after.
 - The conformance suite runs the implementation with in-process fake host
   adapters, so it cannot yet assert host resource counts, account adoption, host
   fault injection, the absence of overlapping host calls for one user, or
@@ -315,6 +336,20 @@ Tests that need PostgreSQL read `OCTOGEE_TEST_POSTGRES_DSN` and are skipped
 without it. `node ../scripts/ci/provisioning-service-postgres.mjs` starts a
 private PostgreSQL 16 and runs them and the conformance suite, as the checks
 workflow does.
+
+## Verify existing users
+
+`src/tools/verify-existing.ts` checks, without writing to either host, that the
+real chat and git host adapters find every listed user's resources and agree
+with the ids the platform recorded. Its input is the JSON array a read-only
+query produces from the platform database, where the platform API and fleet
+controller keep their tables in the `platform` schema. The tool's usage text
+holds the query and the environment it reads:
+
+```bash
+npm run build
+node dist/src/tools/verify-existing.js --help
+```
 
 ## Conformance suite
 

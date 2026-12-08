@@ -33,12 +33,14 @@ function fixtureStore(opts: {
   flows?: Record<string, FlowDoc>;
   operations?: Record<string, OperationDoc>;
   gateways?: Record<string, Record<string, unknown>>;
+  runtimes?: Record<string, Record<string, unknown>>;
 }) {
   return createDocumentFixtureStore({
     ...documentsAt("users", opts.users),
     ...documentsAt("byosubFlows", opts.flows),
     ...documentsAt("glmOperations", opts.operations),
     ...documentsAt("gateways", opts.gateways),
+    ...documentsAt("glmGateways", opts.runtimes),
   });
 }
 
@@ -60,6 +62,7 @@ function app(opts: {
   flows?: Record<string, FlowDoc>;
   operations?: Record<string, OperationDoc>;
   gateways?: Record<string, Record<string, unknown>>;
+  runtimes?: Record<string, Record<string, unknown>>;
   onDenied?: TenantDenialReporter;
   onAccess?: (record: TenantAccessRecord) => void;
   handlerStatus?: number;
@@ -85,6 +88,7 @@ function app(opts: {
     flows: opts.flows,
     operations: opts.operations,
     gateways: opts.gateways,
+    runtimes: opts.runtimes,
   };
   const enforcement = createTenantEnforcementMiddleware({
     onDenied: opts.onDenied ?? (async () => {}),
@@ -246,7 +250,7 @@ describe("tenant enforcement middleware", () => {
 
 function disposableClaim(uid: string, extra: Record<string, unknown> = {}) {
   return {
-    gatewayId: "ceckert-s-072b95aa",
+    gatewayId: "fixture-s-072b95aa",
     createdAt: 1,
     createdBy: "glm-controller",
     updatedAt: 1,
@@ -263,7 +267,7 @@ function disposableClaim(uid: string, extra: Record<string, unknown> = {}) {
     gatewayClass: "isolated",
     desiredStatus: "running",
     ownerUid: uid,
-    builderSlug: "ceckert",
+    builderSlug: "fixture",
     allocation: {
       kind: "disposable-builder",
       schemaVersion: 1,
@@ -277,16 +281,16 @@ function disposableClaim(uid: string, extra: Record<string, unknown> = {}) {
 
 const CLAIMING_GATEWAY = {
   kind: "gateway",
-  gatewayId: "ceckert-s-072b95aa",
-  ownerUid: "uid-ceckert",
+  gatewayId: "fixture-s-072b95aa",
+  ownerUid: "uid-fixture",
 } as const;
 
 // The user mirror still names the shared slot until activation completes, so a
 // booting disposable isolated cannot bootstrap unless its own claim counts.
 const STILL_ON_SHARED = {
-  "uid-ceckert": {
-    username: "ceckert",
-    provisioning: { openclaw: { slug: "ceckert", gatewayId: "shared-0" } },
+  "uid-fixture": {
+    username: "fixture",
+    provisioning: { openclaw: { slug: "fixture", gatewayId: "shared-0" } },
   },
 };
 
@@ -294,10 +298,10 @@ const STILL_ON_SHARED = {
     const res = await request(app({
       boundTenant: CLAIMING_GATEWAY,
       users: STILL_ON_SHARED,
-      gateways: { "ceckert-s-072b95aa": disposableClaim("uid-ceckert") },
+      gateways: { "fixture-s-072b95aa": disposableClaim("uid-fixture") },
     }))
       .post("/internal/fleet/system-config-status")
-      .send({ uid: "uid-ceckert" });
+      .send({ uid: "uid-fixture" });
 
     expect(res.status).toBe(200);
   });
@@ -311,7 +315,7 @@ const STILL_ON_SHARED = {
           provisioning: { openclaw: { slug: "other", gatewayId: "shared-0" } },
         },
       },
-      gateways: { "ceckert-s-072b95aa": disposableClaim("uid-ceckert") },
+      gateways: { "fixture-s-072b95aa": disposableClaim("uid-fixture") },
     }))
       .post("/internal/fleet/system-config-status")
       .send({ uid: "uid-other" });
@@ -324,11 +328,11 @@ const STILL_ON_SHARED = {
       boundTenant: CLAIMING_GATEWAY,
       users: STILL_ON_SHARED,
       gateways: {
-        "ceckert-s-072b95aa": disposableClaim("uid-ceckert", { desiredStatus: "retired" }),
+        "fixture-s-072b95aa": disposableClaim("uid-fixture", { desiredStatus: "retired" }),
       },
     }))
       .post("/internal/fleet/system-config-status")
-      .send({ uid: "uid-ceckert" });
+      .send({ uid: "uid-fixture" });
 
     expect(res.status).toBe(403);
   });
@@ -1139,6 +1143,19 @@ const STILL_ON_SHARED = {
       .query({ slug: "victim" });
 
     expect(res.status).toBe(200);
+  });
+
+  it("denies generic Git prerequisites on a held Builder VM before dispatched restore", async () => {
+    const boundTenant = { ...WALTER, podName: "octogee-gateway-walter-vm-41", podUid: "41" } as const;
+    const target = app({ boundTenant, gateways: { walter: configuredWalter() },
+      runtimes: { walter: { docKind: "runtime", gatewayId: "walter", runtime: "gce-vm", release: 1, lifecycle: "provisioning",
+        vmHome: { durableRebuildCandidate: { phase: "preparing", uid: "victim", sourceGatewayId: "other",
+          sourceAssignmentEpoch: 0, targetRelease: { release: 1, openclawSourceSha: "a".repeat(40), payloadHash: "b".repeat(64) },
+        } },
+      } },
+    });
+    const response = await request(target).get("/internal/gitea/user-pubkey").query({ slug: "victim" });
+    expect(response.status).toBe(403);
   });
 
   it("passes configured user credential bootstrap to its stricter route-level authorization", async () => {

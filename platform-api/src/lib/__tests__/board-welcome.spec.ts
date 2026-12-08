@@ -22,11 +22,11 @@ beforeEach(() => {
 
 describe("seedBoardWelcomeIssue", () => {
   it("creates the welcome card in the todo column as the workspace owner", async () => {
-    await seedBoardWelcomeIssue({ workspaceId: "alice", slug: "rocket", name: "Rocket" });
+    await seedBoardWelcomeIssue({ workspaceId: "alice", slug: "rocket", name: "Rocket", repositoryId: 42 });
 
     expect(h.createIssue).toHaveBeenCalledTimes(1);
     const [target, input] = h.createIssue.mock.calls[0] as [
-      { provider: string; org: string; repoName: string; sudoUser: string; projectSlug: string },
+      { provider: string; org: string; repoName: string; sudoUser: string; projectSlug: string; repository: unknown },
       { title: string; body: string; status: string },
     ];
     expect(target.provider).toBe("gitea");
@@ -34,6 +34,7 @@ describe("seedBoardWelcomeIssue", () => {
     expect(target.repoName).toBe("rocket");
     expect(target.sudoUser).toBe("ws-alice");
     expect(target.projectSlug).toBe("rocket");
+    expect(target.repository).toEqual({ kind: "repository", id: 42 });
     expect(input.title).toBe(BOARD_WELCOME_TITLE);
     expect(input.status).toBe("todo");
     expect(input.body).toContain("Rocket");
@@ -43,7 +44,7 @@ describe("seedBoardWelcomeIssue", () => {
     h.createIssue.mockRejectedValueOnce(new Error("gitea down"));
 
     await expect(
-      seedBoardWelcomeIssue({ workspaceId: "alice", slug: "rocket", name: "Rocket" }),
+      seedBoardWelcomeIssue({ workspaceId: "alice", slug: "rocket", name: "Rocket", repositoryId: 42 }),
     ).resolves.toBeUndefined();
 
     expect(h.warn).toHaveBeenCalledTimes(1);

@@ -16,14 +16,12 @@ import {
   type AgentModelSelections,
 } from "@octogee/shared/types/agent-models";
 import { resolveUserByosubCredentialRefs } from "@octogee/shared/types/model-credentials";
-import { agentModelCatalog } from "../lib/agent-model-catalog.js";
+import { agentModelCatalog, houseModelOption } from "../lib/agent-model-catalog.js";
+import type { ProductModelAccessReader } from "../lib/product-model-access.js";
 import { userEntitlements } from "@octogee/shared/types/user-entitlements";
 import {
   userAgentModelDefaultFromDoc,
-  type UserAgentModelDefault,
 } from "@octogee/shared/types/platform-config";
-
-const router: Router = Router();
 
 function agentIdParam(req: Request): string {
   const value = req.params.agentId;
@@ -51,16 +49,17 @@ async function readModelCredential(uid: string): Promise<ModelCredentialRecord |
 // empty "Choose a model…". An unreadable doc serves the compiled default.
 async function platformAgentModelDefault(
   logWarn: (msg: string) => void,
-): Promise<UserAgentModelDefault> {
+) {
   try {
-    return userAgentModelDefaultFromDoc((await platformStateStore.config.platform.get("models"))?.value);
+    const config = (await platformStateStore.config.platform.get("models"))?.value;
+    return { platformDefault: userAgentModelDefaultFromDoc(config), houseModel: houseModelOption(config?.freeTierModelRef) };
   } catch (err) {
     logWarn(
       `[agent-models] platform default dial read failed — serving the compiled default: ${
         err instanceof Error ? err.message : String(err)
       }`,
     );
-    return userAgentModelDefaultFromDoc(undefined);
+    return { platformDefault: userAgentModelDefaultFromDoc(undefined), houseModel: houseModelOption(undefined) };
   }
 }
 
@@ -97,6 +96,7 @@ function triggerAgentModelSync(args: {
   const projection = byotSnapshotProjection(args.credential, args.agentModels);
   const user = (args.req.user ?? {}) as Record<string, unknown>;
   triggerGatewayModelCredentialSync({
+    ownerUid: args.uid,
     gatewayId,
     userData: {
       byotActive: projection.byotActive,
@@ -109,37 +109,13 @@ function triggerAgentModelSync(args: {
   });
 }
 
-router.get("/", authenticationFailureLimit, requireAuthenticatedUid, authenticatedRequestLimit(120), requireActiveAccount, async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const uid = req.uid!;
-    const [selections, platformDefault, subscriptionProviders] = await Promise.all([
-      readAgentModelSelections(platformStateStore.users, uid),
-      platformAgentModelDefault((m) => logger.warn(m)),
-      readSubscriptionProviders(uid),
-    ]);
-    const policy = userEntitlements().policy(req.user ?? {});
-    const slug = slugFromRequest(req);
-    res.json({
-      ...userEntitlements().productProjection?.agentModels(req.user ?? {}),
-      modelAccess: policy.modelAccess,
-      builderTools: policy.toolAccess,
-      ...(slug ? { coachAgentId: `octogee-${slug}-coach` } : {}),
-      byosub: subscriptionProviders.length > 0 && await isIsolatedRuntime(req),
-      subscriptionProviders,
-      catalog: agentModelCatalog(subscriptionProviders),
-      selections,
-      platformDefault,
-    });
-  } catch (e) { next(e); }
-});
-
 type SelectionGate =
   | { ok: true; slug: string; selection: AgentModelSelection | null; credential: ModelCredentialRecord | null }
   | { ok: false; status: number; error: string };
 
 async function gateSelectionRequest(
   req: Request,
-  opts: { requireSelection: boolean },
+  opts: { requireSelection: boolean; readProductModelAccess?: ProductModelAccessReader },
 ): Promise<SelectionGate> {
   const uid = req.uid!;
   const slug = slugFromRequest(req);
@@ -148,9 +124,12 @@ async function gateSelectionRequest(
   if (!agentIdBelongsToSlug(agentId, slug)) {
     return { ok: false, status: 403, error: `Agent ${agentId} is not yours` };
   }
-  const policy = userEntitlements().policy(req.user ?? {});
-  if (policy.modelAccess === "house_only") {
-    return { ok: false, status: 402, error: "The model picker is available on paid plans" };
+  const modelAccess = await selectionModelAccess(req, opts.readProductModelAccess);
+  if (!modelAccess) return { ok: false, status: 503, error: "Model access is unavailable." };
+  const subscriptionProviders = await readSubscriptionProviders(uid);
+  const byosub = subscriptionProviders.length > 0 && await isIsolatedRuntime(req);
+  if (modelAccess === "house_only" && !byosub) {
+    return { ok: false, status: 402, error: "Model selection is locked on the Free allowance." };
   }
 
   if (!opts.requireSelection) {
@@ -161,8 +140,8 @@ async function gateSelectionRequest(
   if (!selection) {
     return { ok: false, status: 400, error: "primary (and optional fallbacks) must be valid model refs" };
   }
-  const [credential, subscriptionProviders] = await Promise.all([readModelCredential(uid), readSubscriptionProviders(uid)]);
-  if (!(subscriptionProviders.length > 0 && await isIsolatedRuntime(req))) {
+  const credential = await readModelCredential(uid);
+  if (!byosub) {
     const allowed = new Set(platformModelRefs());
     const strangers = [selection.primary, ...selection.fallbacks].filter((ref) => !allowed.has(ref));
     if (strangers.length > 0) {
@@ -176,49 +155,92 @@ async function gateSelectionRequest(
   return { ok: true, slug, selection, credential };
 }
 
-router.put("/:agentId", authenticationFailureLimit, requireAuthenticatedUid, authenticatedRequestLimit(30), requireActiveAccount, async (req: Request, res: Response, next: NextFunction) => {
+async function selectionModelAccess(req: Request, readProductModelAccess?: ProductModelAccessReader) {
+  if (!readProductModelAccess) return userEntitlements().policy(req.user ?? {}).modelAccess;
   try {
-    const uid = req.uid!;
-    const agentId = agentIdParam(req);
-    const gate = await gateSelectionRequest(req, { requireSelection: true });
-    if (!gate.ok) { res.status(gate.status).json({ error: gate.error }); return; }
-    const selection = gate.selection!;
-    await platformStateStore.users.agentModels.put({
-      uid,
-      agentId,
-      primary: selection.primary,
-      fallbacks: selection.fallbacks,
-      updatedAt: { serverNow: true },
-    });
+    return await readProductModelAccess(req.uid!);
+  } catch (error) {
+    logger.warn("Agent model access unavailable", { uid: req.uid, error: error instanceof Error ? error.message : String(error) });
+    return null;
+  }
+}
 
-    const agentModels = await readAgentModelSelections(platformStateStore.users, uid);
-    triggerAgentModelSync({ req, uid, slug: gate.slug, credential: gate.credential, agentModels });
-    logger.info(
-      `[agent-models] ${gate.slug}: ${agentId} → ${selection.primary}` +
-        (selection.fallbacks.length ? ` (fallback ${selection.fallbacks.join(", ")})` : ""),
-    );
+export function createAgentModelRoutes(readProductModelAccess?: ProductModelAccessReader): Router {
+  const router = Router();
+  router.get("/", authenticationFailureLimit, requireAuthenticatedUid, authenticatedRequestLimit(120), requireActiveAccount, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const uid = req.uid!;
+      const [selections, defaults, subscriptionProviders] = await Promise.all([
+        readAgentModelSelections(platformStateStore.users, uid),
+        platformAgentModelDefault((m) => logger.warn(m)),
+        readSubscriptionProviders(uid),
+      ]);
+      const policy = userEntitlements().policy(req.user ?? {});
+      const modelAccess = await selectionModelAccess(req, readProductModelAccess);
+      if (!modelAccess) { res.status(503).json({ error: "Model access is unavailable." }); return; }
+      const slug = slugFromRequest(req);
+      const byosub = subscriptionProviders.length > 0 && await isIsolatedRuntime(req);
+      res.json({
+        ...userEntitlements().productProjection?.agentModels(req.user ?? {}),
+        modelAccess: byosub ? "catalog" : modelAccess,
+        builderTools: policy.toolAccess,
+        ...(slug ? { coachAgentId: `octogee-${slug}-coach` } : {}),
+        byosub,
+        subscriptionProviders,
+        catalog: agentModelCatalog(subscriptionProviders),
+        selections,
+        platformDefault: defaults.platformDefault,
+        ...(modelAccess === "house_only" && !byosub ? { lockedModel: defaults.houseModel } : {}),
+      });
+    } catch (e) { next(e); }
+  });
 
-    res.json({ ok: true, agentId, selection });
-  } catch (e) { next(e); }
-});
+  router.put("/:agentId", authenticationFailureLimit, requireAuthenticatedUid, authenticatedRequestLimit(30), requireActiveAccount, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const uid = req.uid!;
+      const agentId = agentIdParam(req);
+      const gate = await gateSelectionRequest(req, { requireSelection: true, readProductModelAccess });
+      if (!gate.ok) { res.status(gate.status).json({ error: gate.error }); return; }
+      const selection = gate.selection!;
+      await platformStateStore.users.agentModels.put({
+        uid,
+        agentId,
+        primary: selection.primary,
+        fallbacks: selection.fallbacks,
+        updatedAt: { serverNow: true },
+      });
 
-router.delete("/:agentId", authenticationFailureLimit, requireAuthenticatedUid, authenticatedRequestLimit(30), requireActiveAccount, async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const uid = req.uid!;
-    const agentId = agentIdParam(req);
-    const gate = await gateSelectionRequest(req, { requireSelection: false });
-    if (!gate.ok) { res.status(gate.status).json({ error: gate.error }); return; }
+      const agentModels = await readAgentModelSelections(platformStateStore.users, uid);
+      triggerAgentModelSync({ req, uid, slug: gate.slug, credential: gate.credential, agentModels });
+      logger.info(
+        `[agent-models] ${gate.slug}: ${agentId} → ${selection.primary}` +
+          (selection.fallbacks.length ? ` (fallback ${selection.fallbacks.join(", ")})` : ""),
+      );
 
-    await platformStateStore.users.agentModels.delete(uid, agentId);
+      res.json({ ok: true, agentId, selection });
+    } catch (e) { next(e); }
+  });
 
-    const agentModels = await readAgentModelSelections(platformStateStore.users, uid);
-    triggerAgentModelSync({ req, uid, slug: gate.slug, credential: gate.credential, agentModels });
-    logger.info(
-      `[agent-models] ${gate.slug}: ${agentId} pick removed — class default re-asserts on next sync`,
-    );
+  router.delete("/:agentId", authenticationFailureLimit, requireAuthenticatedUid, authenticatedRequestLimit(30), requireActiveAccount, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const uid = req.uid!;
+      const agentId = agentIdParam(req);
+      const gate = await gateSelectionRequest(req, { requireSelection: false, readProductModelAccess });
+      if (!gate.ok) { res.status(gate.status).json({ error: gate.error }); return; }
 
-    res.json({ ok: true, agentId });
-  } catch (e) { next(e); }
-});
+      await platformStateStore.users.agentModels.delete(uid, agentId);
 
-export default router;
+      const agentModels = await readAgentModelSelections(platformStateStore.users, uid);
+      triggerAgentModelSync({ req, uid, slug: gate.slug, credential: gate.credential, agentModels });
+      logger.info(
+        `[agent-models] ${gate.slug}: ${agentId} pick removed — class default re-asserts on next sync`,
+      );
+
+      res.json({ ok: true, agentId });
+    } catch (e) { next(e); }
+  });
+
+  return router;
+}
+
+export default createAgentModelRoutes();

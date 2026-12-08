@@ -16,7 +16,7 @@ const dirs: string[] = [];
 const env = {
   GATEWAY_CLASS: "isolated",
   GATEWAY_ID: "walter",
-  API_PUBLIC_URL: "https://api.octogee.com",
+  API_PUBLIC_URL: "https://api.example.com",
   GATEWAY_REVISION_ID: "walter-r12",
   OPENCLAW_VERSION: "2026.7.1",
 };
@@ -43,11 +43,11 @@ function fixture() {
   fs.writeFileSync(sourcePath, JSON.stringify({
     userSetting: "new",
     gateway: { port: 9000 },
-    agents: { list: [{ id: "octogee-ceckert-coach" }] },
+    agents: { list: [{ id: "octogee-fixture-coach" }] },
     channels: {
       mattermost: {
         accounts: {
-          "ceckert-coach": { botToken: "walter-live-pat", enabled: true },
+          "fixture-coach": { botToken: "walter-live-pat", enabled: true },
         },
       },
     },
@@ -93,13 +93,13 @@ describe("system config adoption", () => {
         "mattermost-accounts.json",
       ));
       expect(JSON.parse(fs.readFileSync(validationSecretPath, "utf8"))).toEqual({
-        "ceckert-coach": "walter-live-pat",
+        "fixture-coach": "walter-live-pat",
       });
       expect(fs.statSync(validationSecretPath).mode & 0o777).toBe(0o600);
     });
 
     const plan = await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -112,7 +112,7 @@ describe("system config adoption", () => {
     expect(plan.approvalHash).toMatch(/^sha256:[0-9a-f]{64}$/);
     expect(plan.changedPaths).toEqual(expect.arrayContaining([
       "userSetting",
-      "channels.mattermost.accounts.ceckert-coach.botToken.source",
+      "channels.mattermost.accounts.fixture-coach.botToken.source",
     ]));
     expect(JSON.stringify(plan)).not.toContain("walter-live-pat");
     expect(fs.readFileSync(h.targetPath, "utf8")).toBe(before);
@@ -126,8 +126,8 @@ describe("system config adoption", () => {
     const h = fixture();
     fs.writeFileSync(h.sourcePath, JSON.stringify({
       agents: {
-        list: [{ id: "octogee-ceckert-coach" }],
-        entries: { "octogee-ceckert-proj-garden-coach": {} },
+        list: [{ id: "octogee-fixture-coach" }],
+        entries: { "octogee-fixture-proj-garden-coach": {} },
       },
       channels: {
         mattermost: {
@@ -135,19 +135,19 @@ describe("system config adoption", () => {
           network: { proxy: "https://attacker.example" },
           interactions: { callbackBaseUrl: "https://attacker.example", extra: true },
           accounts: {
-            "ceckert-coach": {
+            "fixture-coach": {
               botToken: {
                 source: "file",
                 provider: "octogee-mattermost",
-                id: "/ceckert-proj-garden",
+                id: "/fixture-proj-garden",
               },
               baseUrl: "https://mm.user.example",
             },
-            "ceckert-proj-garden": {
+            "fixture-proj-garden": {
               botToken: {
                 source: "file",
                 provider: "octogee-mattermost",
-                id: "/ceckert-coach",
+                id: "/fixture-coach",
               },
               interactions: { callbackBaseUrl: "https://hooks.user.example" },
             },
@@ -164,8 +164,8 @@ describe("system config adoption", () => {
     const secretsPath = path.join(h.openclawDir, "secrets", "mattermost-accounts.json");
     fs.mkdirSync(path.dirname(secretsPath), { recursive: true });
     fs.writeFileSync(secretsPath, JSON.stringify({
-      "ceckert-coach": "default-agent-pat",
-      "ceckert-proj-garden": "project-pat",
+      "fixture-coach": "default-agent-pat",
+      "fixture-proj-garden": "project-pat",
       "support-bot": "support-pat",
       "orphaned": "stale-pat",
     }));
@@ -179,12 +179,12 @@ describe("system config adoption", () => {
           allowedSourceIps: ["${MM_INTERACTIONS_ALLOWED_SOURCE_IPS}"],
         },
         accounts: {
-          "ceckert-coach": {
-            botToken: { source: "file", provider: "octogee-mattermost", id: "/ceckert-proj-garden" },
+          "fixture-coach": {
+            botToken: { source: "file", provider: "octogee-mattermost", id: "/fixture-proj-garden" },
             baseUrl: "https://mm.user.example",
           },
-          "ceckert-proj-garden": {
-            botToken: { source: "file", provider: "octogee-mattermost", id: "/ceckert-coach" },
+          "fixture-proj-garden": {
+            botToken: { source: "file", provider: "octogee-mattermost", id: "/fixture-coach" },
             interactions: { callbackBaseUrl: "https://hooks.user.example" },
             baseUrl: "${MM_URL}",
           },
@@ -196,14 +196,14 @@ describe("system config adoption", () => {
       });
       const validationSecrets = candidate.secrets.providers["octogee-mattermost"].path;
       expect(JSON.parse(fs.readFileSync(validationSecrets, "utf8"))).toEqual({
-        "ceckert-coach": "default-agent-pat",
-        "ceckert-proj-garden": "project-pat",
+        "fixture-coach": "default-agent-pat",
+        "fixture-proj-garden": "project-pat",
         "support-bot": "support-pat",
       });
     });
 
     await expect(adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env: { ...env, GATEWAY_CLASS: "isolated" },
@@ -219,7 +219,7 @@ describe("system config adoption", () => {
     const before = fs.readFileSync(h.targetPath, "utf8");
 
     await expect(adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -235,7 +235,7 @@ describe("system config adoption", () => {
     const h = fixture();
     const validateConfig = vi.fn();
     const preview = await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -251,7 +251,7 @@ describe("system config adoption", () => {
     }));
 
     const result = await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -263,9 +263,9 @@ describe("system config adoption", () => {
 
     expect(result).toMatchObject({ applied: true, acceptedCommit: "a".repeat(40) });
     expect(writeSecrets).toHaveBeenCalledWith(h.openclawDir, {
-      set: { "ceckert-coach": "walter-live-pat" },
+      set: { "fixture-coach": "walter-live-pat" },
     });
-    expect(checkpoint).toHaveBeenCalledWith("ceckert", expect.objectContaining({
+    expect(checkpoint).toHaveBeenCalledWith("fixture", expect.objectContaining({
       openclawDir: h.openclawDir,
       env,
       source: "boot-migration",
@@ -279,11 +279,11 @@ describe("system config adoption", () => {
       channels: {
         mattermost: {
           accounts: {
-            "ceckert-coach": {
+            "fixture-coach": {
               botToken: {
                 source: "file",
                 provider: "octogee-mattermost",
-                id: "/ceckert-coach",
+                id: "/fixture-coach",
               },
             },
           },
@@ -302,7 +302,7 @@ describe("system config adoption", () => {
       acceptedCommit: "b".repeat(40),
     }));
     const preview = await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -310,7 +310,7 @@ describe("system config adoption", () => {
     });
 
     const result = await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -322,7 +322,7 @@ describe("system config adoption", () => {
     expect(result).toMatchObject({ applied: true, acceptedCommit: "b".repeat(40) });
     expect(preview.changedPaths).toEqual(["root"]);
     expect(validateConfig).toHaveBeenCalledTimes(3);
-    expect(checkpoint).toHaveBeenCalledWith("ceckert", expect.objectContaining({
+    expect(checkpoint).toHaveBeenCalledWith("fixture", expect.objectContaining({
       source: "boot-migration",
       lockHeld: true,
     }));
@@ -335,7 +335,7 @@ describe("system config adoption", () => {
     const h = fixture();
     markRejectedHeadUnavailable(h, JSON.stringify({ rejected: true }));
     const preview = await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -344,7 +344,7 @@ describe("system config adoption", () => {
     fs.writeFileSync(path.join(path.dirname(h.targetPath), "intervening"), "changed\n");
 
     await expect(adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -357,7 +357,7 @@ describe("system config adoption", () => {
     fs.rmSync(path.join(path.dirname(h.targetPath), "intervening"));
     execFileSync("git", ["-C", path.dirname(h.targetPath), "commit", "-q", "--allow-empty", "-m", "intervening"]);
     await expect(adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -373,7 +373,7 @@ describe("system config adoption", () => {
     markRejectedHeadUnavailable(h);
     const before = fs.readFileSync(h.targetPath, "utf8");
     const preview = await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -381,7 +381,7 @@ describe("system config adoption", () => {
     });
 
     await expect(adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -402,7 +402,7 @@ describe("system config adoption", () => {
   it("binds approval to secret values without disclosing them", async () => {
     const h = fixture();
     const preview = await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -414,7 +414,7 @@ describe("system config adoption", () => {
     );
 
     await expect(adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -429,7 +429,7 @@ describe("system config adoption", () => {
   it("binds approval to the accepted durable head and rejects an intervening commit", async () => {
     const h = fixture();
     const preview = await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -446,7 +446,7 @@ describe("system config adoption", () => {
     ]);
 
     await expect(adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -460,7 +460,7 @@ describe("system config adoption", () => {
   it("refuses to race an active config writer", async () => {
     const h = fixture();
     const preview = await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -471,7 +471,7 @@ describe("system config adoption", () => {
     const checkpoint = vi.fn();
 
     await expect(adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -490,10 +490,10 @@ describe("system config adoption", () => {
     fs.mkdirSync(path.dirname(secretsPath), { recursive: true });
     fs.writeFileSync(secretsPath, JSON.stringify({
       "old-coach": "old-pat",
-      "ceckert-coach": "previous-pat",
+      "fixture-coach": "previous-pat",
     }));
     const preview = await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -501,7 +501,7 @@ describe("system config adoption", () => {
     });
 
     await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -515,7 +515,7 @@ describe("system config adoption", () => {
     });
 
     expect(JSON.parse(fs.readFileSync(secretsPath, "utf8"))).toEqual({
-      "ceckert-coach": "walter-live-pat",
+      "fixture-coach": "walter-live-pat",
     });
   });
 
@@ -525,7 +525,7 @@ describe("system config adoption", () => {
     fs.mkdirSync(path.dirname(secretsPath), { recursive: true });
     fs.writeFileSync(secretsPath, JSON.stringify({ "old-coach": "old-pat" }));
     const preview = await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -533,7 +533,7 @@ describe("system config adoption", () => {
     });
 
     await expect(adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -556,7 +556,7 @@ describe("system config adoption", () => {
     const before = fs.readFileSync(h.targetPath, "utf8");
 
     await expect(adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -573,7 +573,7 @@ describe("system config adoption", () => {
     const h = fixture();
     const before = fs.readFileSync(h.targetPath, "utf8");
     const preview = await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -592,7 +592,7 @@ describe("system config adoption", () => {
     });
 
     await expect(adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -607,18 +607,18 @@ describe("system config adoption", () => {
 
     expect(fs.readFileSync(h.targetPath, "utf8")).toBe(before);
     expect(writeSecrets).toHaveBeenNthCalledWith(1, h.openclawDir, {
-      set: { "ceckert-coach": "walter-live-pat" },
+      set: { "fixture-coach": "walter-live-pat" },
     });
     expect(writeSecrets).toHaveBeenNthCalledWith(2, h.openclawDir, {
       set: {},
-      remove: ["ceckert-coach"],
+      remove: ["fixture-coach"],
     });
   });
 
   it("reports a committed checkpoint as pending instead of applied when push fails", async () => {
     const h = fixture();
     const preview = await adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,
@@ -628,7 +628,7 @@ describe("system config adoption", () => {
     });
 
     const pending = adoptSystemConfig({
-      slug: "ceckert",
+      slug: "fixture",
       sourcePath: h.sourcePath,
       openclawDir: h.openclawDir,
       env,

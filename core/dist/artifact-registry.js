@@ -1,8 +1,9 @@
-import { isReleasePayload } from "@octogee/shared/types/gateway-releases";
+import { isReleasePayload, releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { GoogleAuth } from "google-auth-library";
 import { gunzipSync } from "node:zlib";
 import { IMAGE_TAG_PATTERN } from "./image-tag.js";
 import { deploymentSettingsForRuntime, requireHostedDeploymentSettings } from "./deployment-environment.js";
+import { gatewayArtifactFromReleasePayload } from "./gateway-live-release.js";
 function registryCoordinates(overrides) {
     if (overrides.project && overrides.location && overrides.repository) {
         return {
@@ -169,6 +170,9 @@ export async function removeKeepTag(opts) {
 const SOURCE_SHA_PATTERN = /^[a-f0-9]{40}$/;
 const DIGEST_PATTERN = /^sha256:[a-f0-9]{64}$/;
 const OPENCLAW_VERSION_PATTERN = /^\d{4}\.\d+\.\d+(?:-[A-Za-z0-9.]+)?$/;
+export function isFullSourceSha(value) {
+    return typeof value === "string" && SOURCE_SHA_PATTERN.test(value);
+}
 // The manifest is a lookup for release invariant 1 — the bytes are already
 // built — not an approval system. A schema version or an unfamiliar surface key
 // says nothing about whether those bytes exist, so gating on either blocks a
@@ -205,6 +209,64 @@ export function centralGatewayReleasePayload(manifest) {
         throw new Error("CENTRAL release manifest cannot produce a valid gateway release payload");
     }
     return payload;
+}
+const MAX_CACHED_RELEASES_PER_AUTHORITY = 128;
+const resolvedReleaseCache = new WeakMap();
+function cacheForAuthority(authority) {
+    let cache = resolvedReleaseCache.get(authority);
+    if (!cache) {
+        cache = new Map();
+        resolvedReleaseCache.set(authority, cache);
+    }
+    return cache;
+}
+export async function resolveImmutableGatewayRelease(deps, sourceSha) {
+    if (!isFullSourceSha(sourceSha)) {
+        return { error: { status: 400, body: { error: "sourceSha must be an exact 40-character lowercase SHA" } } };
+    }
+    if (!deps.releaseEnvironment || !deps.releaseAuthority) {
+        return { error: { status: 503, body: { error: "immutable build manifests are unavailable" } } };
+    }
+    const cache = cacheForAuthority(deps.releaseAuthority);
+    const cached = cache.get(sourceSha);
+    if (cached)
+        return { ok: cached };
+    let manifest;
+    try {
+        manifest = await deps.releaseAuthority.resolveManifest(sourceSha);
+    }
+    catch (error) {
+        if (error instanceof ReleaseDigestManifestNotFoundError) {
+            return { error: { status: 404, body: { error: "no build manifest for sourceSha", sourceSha } } };
+        }
+        throw error;
+    }
+    if (manifest.sourceSha !== sourceSha) {
+        return {
+            error: {
+                status: 409,
+                body: { error: "release manifest sourceSha does not match the requested SHA" },
+            },
+        };
+    }
+    const payload = centralGatewayReleasePayload(manifest);
+    const resolved = {
+        sourceSha,
+        manifestDigest: manifest.manifestDigest,
+        openclawVersion: manifest.openclawVersion,
+        openclawSourceSha: manifest.openclawSourceSha ?? null,
+        ...(manifest.openclawUpstreamRef === undefined ? {} : { openclawUpstreamRef: manifest.openclawUpstreamRef }),
+        payloadHash: releasePayloadHash(payload),
+        payload,
+        artifact: gatewayArtifactFromReleasePayload(payload),
+    };
+    if (cache.size >= MAX_CACHED_RELEASES_PER_AUTHORITY) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined)
+            cache.delete(oldest);
+    }
+    cache.set(sourceSha, resolved);
+    return { ok: resolved };
 }
 export class ReleaseDigestAliasError extends Error {
     aliasOutcomes;
@@ -254,6 +316,15 @@ function requiredObjectKeys(value, expected, description) {
         throw new Error(`${description} is missing: ${missing.join(", ")}`);
     }
 }
+function readManifestUpstreamRef(manifest) {
+    const upstreamRef = manifest.openclawUpstreamRef;
+    if (upstreamRef !== undefined && (typeof manifest.openclawSourceSha !== "string" ||
+        (upstreamRef !== "main" && (typeof upstreamRef !== "string" || !/^v\d{4}\.\d+\.\d+$/u.test(upstreamRef) ||
+            upstreamRef !== `v${manifest.openclawVersion}`)))) {
+        throw new Error("release digest manifest openclawUpstreamRef is invalid");
+    }
+    return typeof upstreamRef === "string" ? upstreamRef : undefined;
+}
 function validateReleaseDigestManifest(input, manifestDigest, expectedRepository) {
     const manifest = plainRecord(input, "release digest manifest");
     requiredObjectKeys(manifest, ["sourceSha", "openclawVersion", "repository", "surfaces"], "release digest manifest");
@@ -268,6 +339,7 @@ function validateReleaseDigestManifest(input, manifestDigest, expectedRepository
             !SOURCE_SHA_PATTERN.test(manifest.openclawSourceSha))) {
         throw new Error("release digest manifest openclawSourceSha is invalid");
     }
+    const upstreamRef = readManifestUpstreamRef(manifest);
     if (manifest.repository !== expectedRepository) {
         throw new Error("release digest manifest repository does not match CENTRAL Artifact Registry");
     }
@@ -292,6 +364,7 @@ function validateReleaseDigestManifest(input, manifestDigest, expectedRepository
         ...(typeof manifest.openclawSourceSha === "string"
             ? { openclawSourceSha: manifest.openclawSourceSha }
             : {}),
+        ...(typeof upstreamRef === "string" ? { openclawUpstreamRef: upstreamRef } : {}),
         repository: expectedRepository,
         surfaces: { gateway, platform: parseSurface("platform") },
         ...(manifest.desktopImage === undefined ? {} : { desktopImage: manifest.desktopImage }),
@@ -304,6 +377,7 @@ function validateResolvedReleaseDigestManifest(manifest, expectedRepository) {
         ...(manifest.openclawSourceSha
             ? { openclawSourceSha: manifest.openclawSourceSha }
             : {}),
+        ...(manifest.openclawUpstreamRef === undefined ? {} : { openclawUpstreamRef: manifest.openclawUpstreamRef }),
         repository: manifest.repository,
         surfaces: manifest.surfaces,
     }, manifest.manifestDigest, expectedRepository);

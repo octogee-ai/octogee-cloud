@@ -23,7 +23,10 @@ import { platformStateStore } from "@octogee/core/identity/platform-state-store"
 import { requireActiveAccount, requireAuthenticatedUid } from "@octogee/core/http/auth";
 import { logger } from "@octogee/core/http/logging";
 
-const router: Router = Router();
+import { readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
+import { readSubscriptionIntegration } from "@octogee/core/model-credential-records";
+import { resolveUserByosubCredentialRefs } from "@octogee/shared/types/model-credentials";
+import type { ProductModelAccessReader } from "../lib/product-model-access.js";
 const MATTERMOST_ID = /^[a-z0-9]{26}$/;
 const channelSessionModelRateLimit = rateLimit({
   windowMs: 60_000,
@@ -253,29 +256,64 @@ async function executeModelOperation(request: ModelOperationRequest): Promise<Re
   }
 }
 
-router.get("/:channelId", authenticationFailureLimit, requireAuthenticatedUid, authenticatedRequestLimit(120), requireActiveAccount, async (req: Request, res: Response, next: NextFunction) => {
+async function allowHostedModelMutation(
+  request: ModelOperationRequest,
+  res: Response,
+  readProductModelAccess: ProductModelAccessReader,
+): Promise<boolean> {
+  const operation = request.operation.operation;
+  if (operation !== "setSessionModel" && operation !== "resetSessionModel") return true;
+  const uid = request.authorization.target.ownerUid;
   try {
-    const channelId = channelIdParam(req);
-    if (!channelId) { res.status(400).json({ error: "Invalid channel ID" }); return; }
-    const authorization = await authorizeChannel(req.uid!, channelId);
-    if (!authorization) { res.status(404).json({ error: "Channel model controls unavailable" }); return; }
-    if (authorization.forbidden) { res.status(403).json({ error: "Channel access denied" }); return; }
-    const selections = await readAgentModelSelections(platformStateStore.users, authorization.target.ownerUid);
-    res.json({
-      channelId,
-      agentId: authorization.target.agentId,
-      workspaceSlug: authorization.target.workspaceSlug,
-      ...(authorization.target.projectId ? { projectId: authorization.target.projectId } : {}),
-      defaultModel: selections[authorization.target.agentId] ?? null,
-    });
-  } catch (error) { handleRouteError(error, res, next); }
-});
+    if (await readProductModelAccess(uid) === "catalog") return true;
+    const [owner, integration] = await Promise.all([
+      platformStateStore.users.records.get(uid),
+      readSubscriptionIntegration(platformStateStore.users, uid),
+    ]);
+    const gatewayId = owner?.gateway?.gatewayId;
+    if (gatewayId && resolveUserByosubCredentialRefs(uid, integration).refs.length > 0) {
+      const gateway = await readGatewayAuthorizationInStore(platformStateStore, gatewayId);
+      if (gateway?.kind === "durable" && gateway.config.gatewayClass === "isolated") return true;
+    }
+  } catch (error) {
+    logger.error("Channel session model access unavailable", { uid, error: error instanceof Error ? error.message : String(error) });
+    res.status(503).json({ error: "Model access is unavailable." });
+    return false;
+  }
+  res.status(402).json({ error: "Model selection is locked on the Free allowance." });
+  return false;
+}
 
-router.post("/:channelId", authenticationFailureLimit, requireAuthenticatedUid, channelSessionModelRateLimit, requireActiveAccount, async (req: Request, res: Response, next: NextFunction) => {
-  try {
-    const request = await resolveModelOperationRequest(req, res);
-    if (request) res.json(await executeModelOperation(request));
-  } catch (error) { handleRouteError(error, res, next); }
-});
+export function createChannelSessionModelRoutes(readProductModelAccess?: ProductModelAccessReader): Router {
+  const router = Router();
+  router.get("/:channelId", authenticationFailureLimit, requireAuthenticatedUid, authenticatedRequestLimit(120), requireActiveAccount, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const channelId = channelIdParam(req);
+      if (!channelId) { res.status(400).json({ error: "Invalid channel ID" }); return; }
+      const authorization = await authorizeChannel(req.uid!, channelId);
+      if (!authorization) { res.status(404).json({ error: "Channel model controls unavailable" }); return; }
+      if (authorization.forbidden) { res.status(403).json({ error: "Channel access denied" }); return; }
+      const selections = await readAgentModelSelections(platformStateStore.users, authorization.target.ownerUid);
+      res.json({
+        channelId,
+        agentId: authorization.target.agentId,
+        workspaceSlug: authorization.target.workspaceSlug,
+        ...(authorization.target.projectId ? { projectId: authorization.target.projectId } : {}),
+        defaultModel: selections[authorization.target.agentId] ?? null,
+      });
+    } catch (error) { handleRouteError(error, res, next); }
+  });
 
-export default router;
+  router.post("/:channelId", authenticationFailureLimit, requireAuthenticatedUid, channelSessionModelRateLimit, requireActiveAccount, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const request = await resolveModelOperationRequest(req, res);
+      if (!request) return;
+      if (readProductModelAccess && !await allowHostedModelMutation(request, res, readProductModelAccess)) return;
+      res.json(await executeModelOperation(request));
+    } catch (error) { handleRouteError(error, res, next); }
+  });
+
+  return router;
+}
+
+export default createChannelSessionModelRoutes();

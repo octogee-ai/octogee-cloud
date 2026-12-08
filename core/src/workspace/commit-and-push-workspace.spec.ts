@@ -54,8 +54,7 @@ describe("commitAndPushWorkspace", () => {
       return { ok: true };
     };
     const r = await commitAndPushWorkspace(
-      "/d",
-      { message: "m", author },
+      "/d", { repository: { kind: "workspace" }, message: "m", author },
       mutationDeps(commitOk(true), push, vi.fn(), prepare),
     );
     expect(r).toEqual({ ok: true, result: { committed: false, pushed: true, nothingToCommit: true, commit: HEAD } });
@@ -78,8 +77,7 @@ describe("commitAndPushWorkspace", () => {
       return { ok: true };
     };
     const r = await commitAndPushWorkspace(
-      "/d",
-      { message: "m", author },
+      "/d", { repository: { kind: "workspace" }, message: "m", author },
       mutationDeps(commit, push, release, prepare),
     );
     expect(r).toEqual({ ok: true, result: { committed: true, pushed: true, nothingToCommit: false, commit: HEAD } });
@@ -95,8 +93,7 @@ describe("commitAndPushWorkspace", () => {
     });
 
     const result = await commitAndPushWorkspace(
-      "/d",
-      { message: "m", author },
+      "/d", { repository: { kind: "workspace" }, message: "m", author },
       mutationDeps(commitOk(false), push, vi.fn(), prepare),
     );
 
@@ -108,14 +105,14 @@ describe("commitAndPushWorkspace", () => {
       branch: "feature/agent-edit",
       setUpstream: true,
       commit: HEAD,
+      repository: { kind: "workspace" },
     });
   });
 
   it("returns committed-but-not-pushed (with pushError) when push fails — not fatal", async () => {
     const head = vi.fn(headOk);
     const r = await commitAndPushWorkspace(
-      "/d",
-      { message: "m", author },
+      "/d", { repository: { kind: "workspace" }, message: "m", author },
       mutationDeps(commitOk(false), pushFail, vi.fn(), prepareMain, head),
     );
     expect(r.ok).toBe(true);
@@ -139,7 +136,7 @@ describe("commitAndPushWorkspace", () => {
       return { ok: true, commit: HEAD };
     };
 
-    const result = await commitAndPushWorkspace("/d", { message: "m", author }, mutationDeps(commitOk(false), push, vi.fn(), prepareMain, head));
+    const result = await commitAndPushWorkspace("/d", { repository: { kind: "workspace" }, message: "m", author }, mutationDeps(commitOk(false), push, vi.fn(), prepareMain, head));
 
     expect(order).toEqual(["head", "push"]);
     expect(result).toMatchObject({ ok: true, result: { pushed: true, commit: HEAD } });
@@ -150,7 +147,7 @@ describe("commitAndPushWorkspace", () => {
     const head: HeadFn = async () => ({ ok: false, error: { code: "INTERNAL", message: "HEAD is not a full commit hash" } });
 
     const push = vi.fn(pushOk);
-    const r = await commitAndPushWorkspace("/d", { message: "m", author }, mutationDeps(commitOk(false), push, release, prepareMain, head));
+    const r = await commitAndPushWorkspace("/d", { repository: { kind: "workspace" }, message: "m", author }, mutationDeps(commitOk(false), push, release, prepareMain, head));
 
     expect(r).toEqual({ ok: false, error: { code: "INTERNAL", message: "HEAD is not a full commit hash" } });
     expect(push).not.toHaveBeenCalled();
@@ -165,8 +162,7 @@ describe("commitAndPushWorkspace", () => {
     });
 
     const r = await commitAndPushWorkspace(
-      "/d",
-      { message: "m", author },
+      "/d", { repository: { kind: "workspace" }, message: "m", author },
       mutationDeps(commitOk(false), push, vi.fn(), prepare),
     );
 
@@ -188,7 +184,7 @@ describe("commitAndPushWorkspace", () => {
       pushed = true;
       return { ok: true };
     };
-    const r = await commitAndPushWorkspace("/d", { message: "m", author }, mutationDeps(commitFail, push));
+    const r = await commitAndPushWorkspace("/d", { repository: { kind: "workspace" }, message: "m", author }, mutationDeps(commitFail, push));
     expect(r.ok).toBe(false);
     expect(pushed).toBe(false);
   });
@@ -203,7 +199,7 @@ describe("commitAndPushWorkspace", () => {
       acquireMutationLease: () => null,
     };
 
-    const result = await commitAndPushWorkspace("/d", { message: "m", author }, deps);
+    const result = await commitAndPushWorkspace("/d", { repository: { kind: "workspace" }, message: "m", author }, deps);
 
     expect(result).toEqual({
       ok: false,

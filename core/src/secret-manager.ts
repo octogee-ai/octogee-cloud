@@ -154,6 +154,16 @@ export async function addSecretVersionKeepingLatest(
   };
 }
 
+export async function secretExists(name: string): Promise<boolean> {
+  try {
+    await client().getSecret({ name: fqSecretName(name) });
+    return true;
+  } catch (error) {
+    if ((error as { code?: number } | null)?.code === 5) return false;
+    throw error;
+  }
+}
+
 export async function readSecret(
   name: string,
   version = "latest",

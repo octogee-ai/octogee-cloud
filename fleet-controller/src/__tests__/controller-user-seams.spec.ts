@@ -3,7 +3,7 @@ import { operatorRailRegistry } from "@octogee/core/model-broker/rails";
 import { UNCONFIGURED_MODEL_BROKER_USAGE } from "@octogee/core/model-broker/usage";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { describe, expect, it, vi } from "vitest";
-import { controllerUserSeams } from "../index.js";
+import { controllerUserSeams, resolveAdminIdentity } from "../index.js";
 import { noUserPolicyInputs } from "../user-placement-document.js";
 
 const ADA = { uid: "u-ada", name: "ada", email: "ada@example.test", createdAt: 1, revision: "1" };
@@ -72,5 +72,25 @@ describe("controller user seams", () => {
       expect(factory).toHaveBeenCalledWith(store);
     }
     expect(product.userPolicyInputs).toHaveBeenCalledWith(store, log);
+  });
+
+  it("wires stock OIDC identity from environment when product.adminIdentity is unset", () => {
+    const provider = resolveAdminIdentity(undefined, {
+      FLEET_OIDC_ISSUER: "https://idp.example.invalid/tenant",
+      FLEET_OIDC_AUDIENCE: "fleet-admin",
+      FLEET_OIDC_JWKS_URI: "https://idp.example.invalid/.well-known/jwks.json",
+    });
+    expect(provider.issuers).toEqual(["https://idp.example.invalid/tenant"]);
+
+    const custom = {
+      issuers: ["https://custom.example.invalid"],
+      verifyBearer: vi.fn(),
+    };
+    const overridden = resolveAdminIdentity(custom, {
+      FLEET_OIDC_ISSUER: "https://idp.example.invalid/tenant",
+      FLEET_OIDC_AUDIENCE: "fleet-admin",
+      FLEET_OIDC_JWKS_URI: "https://idp.example.invalid/.well-known/jwks.json",
+    });
+    expect(overridden.issuers).toEqual(["https://custom.example.invalid"]);
   });
 });

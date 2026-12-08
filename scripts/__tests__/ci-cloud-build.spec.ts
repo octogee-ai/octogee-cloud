@@ -1,18 +1,18 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { buildkitImagePaths, cloudBakePlan, copyPublished, digestsFromMetadata, imageManifest, imagePaths, mergeCommands, productFindings, resolvePublished } from "../ci/cloud-build.mjs";
+import { buildkitImagePaths, cloudBakePlan, copyPublished, copyPublishedAsync, digestsFromMetadata, imageManifest, imagePaths, mergeCommands, productFindings, resolvePublished } from "../ci/cloud-build.mjs";
 import { IMAGE_BUILDS } from "../ci/image-build.mjs";
 
 const root = fileURLToPath(new URL("../..", import.meta.url));
 const registry = "ghcr.io/octogee-ai/octogee-cloud";
 const sha = "a".repeat(40);
-const images = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "octogee-gateway", "vm-bridge", "provisioning-service"];
-const amd64Images = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "octogee-gateway", "octogee-gateway-builder", "vm-bridge", "provisioning-service"];
+const images = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "octogee-gateway", "vm-bridge", "provisioning-service", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"];
+const amd64Images = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "octogee-gateway", "octogee-gateway-builder", "vm-bridge", "provisioning-service", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"];
 const plan = (overrides: Record<string, unknown> = {}) =>
   cloudBakePlan({ registry, sha, platform: "linux/arm64", root, ...overrides });
 const fileSha256 = (path: string) => createHash("sha256").update(readFileSync(join(root, path))).digest("hex");
@@ -35,6 +35,9 @@ describe("public platform image plan", () => {
     expect(target["glm-controller"].dockerfile).toBe("fleet-controller/Dockerfile");
     expect(target["vm-bridge"].dockerfile).toBe("vm-bridge/Dockerfile");
     expect(target["provisioning-service"].dockerfile).toBe("provisioning-service/Dockerfile");
+    expect(target["npm-cache-proxy"].dockerfile).toBe("npm-cache-proxy/Dockerfile");
+    expect(target["gateway-router"].dockerfile).toBe("gateway-router/Dockerfile");
+    expect(target["mattermost-callback-router"].dockerfile).toBe("mattermost-callback-router/Dockerfile");
     expect(target["octogee-gateway-base"].output).toEqual(["type=cacheonly"]);
     expect(target["octogee-gateway-system"].output).toEqual(["type=cacheonly"]);
   });
@@ -123,15 +126,63 @@ describe("public platform image plan", () => {
     }
   });
 
+  it("caches every gateway target in the registry for refresh qualification and lets the gateway base reuse the installer cache", () => {
+    const refreshRegistry = "us-central1-docker.pkg.dev/octogee/octogee";
+    const { target } = plan({
+      registry: refreshRegistry, platform: "linux/amd64", cache: "registry",
+      images: ["octogee-gateway", "octogee-gateway-builder"], load: true, tagPrefix: `${refreshRegistry}/`,
+    });
+    for (const name of ["octogee-gateway-system", "octogee-gateway-builder-base", "octogee-gateway", "octogee-gateway-builder"]) {
+      const ref = `type=registry,ref=${refreshRegistry}/cache/openclaw-refresh-${name}-linux-amd64:buildcache`;
+      expect(target[name]["cache-from"]).toEqual([ref]);
+      expect(target[name]["cache-to"]).toEqual([`${ref},mode=max`]);
+    }
+    expect(target["octogee-gateway-base"]["cache-from"]).toEqual([
+      `type=registry,ref=${refreshRegistry}/cache/openclaw-refresh-octogee-gateway-base-linux-amd64:buildcache`,
+      `type=registry,ref=${refreshRegistry}/cache/openclaw-refresh-installer-linux-amd64:buildcache`,
+    ]);
+    expect(target["octogee-gateway-base"]["cache-to"]).toEqual([
+      `type=registry,ref=${refreshRegistry}/cache/openclaw-refresh-octogee-gateway-base-linux-amd64:buildcache,mode=max`,
+    ]);
+  });
+
   it("tags images under a prefix to push them to a local registry", () => {
     const { target } = plan({ push: true, tagPrefix: "kind-registry:5000/octogee/" });
     expect(target["gateway-edge"]).toMatchObject({ output: ["type=image,push=true"], tags: ["kind-registry:5000/octogee/gateway-edge:aaaaaaa"] });
     expect(target["octogee-gateway-base"].tags).toBeUndefined();
   });
 
+  it("loads content-addressed gateway bases alongside qualified images when explicit base tags are requested", () => {
+    const baseTag = `inputs-${"b".repeat(64)}`;
+    const isolatedBaseTag = `${baseTag}-builder-${"c".repeat(12)}`;
+    const { group, target } = plan({
+      platform: "linux/amd64",
+      images: ["octogee-gateway", "octogee-gateway-builder"],
+      load: true,
+      tagPrefix: "us-central1-docker.pkg.dev/octogee/octogee/",
+      baseTag,
+      isolatedBaseTag,
+    });
+    expect(group.default.targets).toEqual([
+      "octogee-gateway-base", "octogee-gateway-builder-base", "octogee-gateway", "octogee-gateway-builder",
+    ]);
+    expect(target["octogee-gateway-base"]).toMatchObject({
+      output: ["type=docker"],
+      tags: [`us-central1-docker.pkg.dev/octogee/octogee/octogee-gateway-base:${baseTag}`],
+    });
+    expect(target["octogee-gateway-builder-base"]).toMatchObject({
+      output: ["type=docker"],
+      tags: [`us-central1-docker.pkg.dev/octogee/octogee/octogee-gateway-builder-base:${isolatedBaseTag}`],
+    });
+  });
+
   it.each([
     [{ push: true }, "tag prefix"],
     [{ push: true, load: true, tagPrefix: "x/" }, "either load or push"],
+    [{ platform: "linux/amd64", images: ["octogee-gateway"], baseTag: `inputs-${"b".repeat(64)}` }, "Base image tags require load or push"],
+    [{ platform: "linux/amd64", images: ["octogee-gateway"], load: true, tagPrefix: "x/", baseTag: "latest" }, "immutable gateway base tag"],
+    [{ platform: "linux/amd64", images: ["octogee-gateway", "octogee-gateway-builder"], load: true, tagPrefix: "x/", baseTag: `inputs-${"b".repeat(64)}`, isolatedBaseTag: `inputs-${"d".repeat(64)}-builder-${"c".repeat(12)}` }, "must derive from the gateway base tag"],
+    [{ platform: "linux/amd64", images: ["octogee-gateway"], load: true, tagPrefix: "x/", isolatedBaseTag: `inputs-${"b".repeat(64)}-builder-${"c".repeat(12)}` }, "octogee-gateway-builder-base is not in this build plan"],
     [{ platform: "linux/s390x" }, "Unsupported platform"],
     [{ images: ["artifact-worker"] }, "Unknown platform image"],
     [{ images: ["octogee-gateway-builder"] }, "octogee-gateway-builder is not published for linux/arm64"],
@@ -263,6 +314,10 @@ describe("published image copy", () => {
       const copied = await withTools({ docker }, () => copyPublished({ registry, sha, platform: "linux/amd64", tagPrefix: "x/" })) as { images: Record<string, string> };
       expect(Object.keys(copied.images)).toEqual(amd64Images);
       expect(readFileSync(calls, "utf8")).toContain(`--tag=x/octogee-gateway-builder:aaaaaaa ${registry}/octogee-gateway-builder@${digest(1)}`);
+
+      const copiedAsync = await withTools({ docker }, () => copyPublishedAsync({ registry, sha, platform: "linux/amd64", tagPrefix: "y/" })) as { images: Record<string, string> };
+      expect(Object.keys(copiedAsync.images)).toEqual(amd64Images);
+      expect(readFileSync(calls, "utf8")).toContain(`--tag=y/octogee-gateway-builder:aaaaaaa ${registry}/octogee-gateway-builder@${digest(1)}`);
     } finally {
       rmSync(directory, { recursive: true, force: true });
     }
@@ -359,6 +414,17 @@ describe("product tripwire", () => {
       "app/provisioning-service/dist/src/main.js.map",
       "app/provisioning-service/dist/src/product-offer.js",
     ], withService)).toEqual(["app/provisioning-service/dist/src/product-offer.js"]);
+  });
+
+  it("traces copied Project Home assets back to the platform API source", () => {
+    const imageDirectory = "octogee-api/dist/octogee-api/src/project-home";
+    const unexpectedAsset = `${imageDirectory}/unexpected.css`;
+    expect(productFindings([
+      `${imageDirectory}/index.html`,
+      `${imageDirectory}/project-home.css`,
+      `${imageDirectory}/project-home.js`,
+      unexpectedAsset,
+    ], path => existsSync(join(root, path)))).toEqual([unexpectedAsset]);
   });
 
   it("flags compiled or copied modules with no platform source, product directories and product packages", () => {

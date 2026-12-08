@@ -162,12 +162,14 @@ phase is recorded, so an interrupted move continues from where it stopped.
 | Platform API | `platform-api/` | Deployment `octogee-api` | Serves most HTTP routes and brokers chat credentials and per-pod Git keys for gateways. |
 | Provisioning service | [`provisioning-service/`](../provisioning-service/README.md) | Deployment `provisioning-service`, when enabled | Reconciles chat and Git resources from specs written by the fleet controller. Adopts an existing bot by its recorded ID, issues chat credentials and manages per-pod Git keys. |
 | LLM broker | `llm-broker/` | Deployment `llm-broker`, from the `llm-broker` image | Holds the model provider keys and meters every call. An agent calls it with a credential the platform issued to that agent. |
-| npm cache proxy | `platform-api/` (`src/npm-cache-proxy.ts`) | Deployment `octogee-npm-cache-proxy` | An npm registry proxy with a cache. |
-| Edge | `gateway-edge/` | Container `gateway-edge` in each gateway pod; Deployments `gateway-router` and `mattermost-callback-router` | One codebase, three roles. As a sidecar in each gateway pod it serves the user's workspace files and proxies the Mattermost WebSocket. As the gateway router it sends `/g/<gatewayId>/*` to that gateway's sidecar. As the Mattermost callback router it receives Mattermost's callbacks. |
+| npm cache proxy | `npm-cache-proxy/` | Deployment `octogee-npm-cache-proxy`, from the `npm-cache-proxy` image | An npm registry proxy with a cache. It serves a gateway only with a capability the platform API issued. |
+| Edge | `gateway-edge/` | Container `gateway-edge` in each gateway pod | Serves the user's workspace files and proxies the Mattermost WebSocket. |
+| Gateway router | `gateway-router/` | Deployment `gateway-router`, from the `gateway-router` image | Sends public `/g/<gatewayId>/*` traffic to that gateway's edge sidecar, or to its VM's edge for a gateway on a virtual machine. |
+| Mattermost callback router | `mattermost-callback-router/` | Deployment `mattermost-callback-router`, from the `mattermost-callback-router` image | Receives Mattermost's interaction callbacks and slash commands, signs each with the agent control router key, and forwards it to that gateway's edge, its VM's edge, or the platform API. |
 | Gateway image | [`gateway/`](../gateway/README.md) | Container `gateway` in each gateway pod, one Helm release of `charts/octogee-gateway` per gateway | OpenClaw, the gateway supervisor, and the platform's OpenClaw extensions under `gateway/extensions/platform/`. [OpenClaw compatibility](openclaw-compatibility.md) lists the patches the OpenClaw build carries. |
-| Gateway supervisor | [`gateway-supervisor/`](../gateway-supervisor/README.md) | Boot steps and runners in the `gateway` container, installed at `/octogee/scripts` | The pod's boot steps, the runners that supervise OpenClaw and set up each user, and the VM agent. Its README lists each entrypoint and what starts it. |
+| Gateway supervisor | [`gateway-supervisor/`](../gateway-supervisor/README.md) | Boot steps and runners in the `gateway` container, installed at `/octogee/scripts` | The pod's boot steps and the runners that supervise OpenClaw and set up each user. Its README lists each entrypoint and what starts it. |
 | Provisioner | [`gateway-supervisor/entrypoints/provisioner.ts`](../gateway-supervisor/README.md#the-provisioner) | A process in the `gateway` container | Mounts assigned users, configures OpenClaw and registers each pod's Git key through the platform API. When the provisioning service is disabled, it also requests chat and Git setup through the fleet broker. |
-| VM agent | [`gateway-supervisor/entrypoints/vm-gateway-agent.ts`](../gateway-supervisor/entrypoints/vm-gateway-agent.ts) | A container on an isolated gateway's virtual machine, run from the gateway image | Mounts the VM's home disk, starts the gateway container and reports to the platform API. |
+| VM agent | [`vm-gateway-agent/`](../vm-gateway-agent/src/main.ts) | A container on an isolated gateway's virtual machine, run from the gateway image, which copies the package to `/octogee/scripts/lib/vm-gateway-agent/` | Mounts the VM's home disk, starts the gateway container and reports to the platform API. |
 | Isolated gateway VM image | [`desktop/`](../desktop/README.md) | A Google Cloud virtual machine | The virtual machine image for an isolated gateway that runs on a VM, which adds a desktop. Google Cloud only today. |
 | VM bridge | [`vm-bridge/`](../vm-bridge/README.md) | Deployment `octogee-vm-bridge` | A TCP proxy through which a gateway on a virtual machine reaches the platform API, the LLM broker, the npm cache proxy, Mattermost and Gitea. Installed only when `global.computer.enabled` is set. |
 
@@ -245,6 +247,23 @@ fails if a platform entrypoint loads the Firebase SDK.
   tokens bound to the calling gateway, plus dedicated bearers and HMAC
   signatures. A broker releases a credential only after checking which gateway
   is asking and which user that gateway serves.
+
+### User authentication without Firebase
+
+The stock platform installs a [`UserIdentityProvider`](../core/src/user-identity-provider.ts).
+Its `verifyBearer` method identifies the caller, and `loadUser` loads the Cloud
+account. By default the API verifies the user's session or personal access
+token with Mattermost and maps the immutable Mattermost account ID to the
+provisioned platform UID. PostgreSQL holds the account and project membership.
+Gitea uses its own sign-in. Project home uses the Mattermost session and the
+same user-facing API as any other client.
+
+For an external OIDC issuer, set `octogee-api.oidc.issuer`, `.audience`, and
+`.jwksUri` in the Helm values. The [OIDC adapter](../platform-api/src/lib/oidc-user-identity-provider.ts)
+checks signed ID tokens and uses the subject (`sub`) as the platform UID, so
+provision the account under that UID. Opaque Mattermost tokens still use the
+Mattermost adapter. An application using OIDC supplies its own browser sign-in
+flow. Operator sign-in for Fleet uses a [separate identity interface](../core/src/identity-provider.ts).
 
 ## Replaceable parts
 

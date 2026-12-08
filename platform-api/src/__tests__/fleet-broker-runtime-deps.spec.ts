@@ -1,4 +1,4 @@
-import { readFileSync, existsSync } from "node:fs";
+import { readFileSync, readdirSync, existsSync } from "node:fs";
 import { dirname, resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { builtinModules } from "node:module";
@@ -11,7 +11,10 @@ import { describe, it, expect } from "vitest";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const API_DIR = resolve(HERE, "..", "..");
 const REPO = resolve(API_DIR, "..");
-const BROKER = join(API_DIR, "src", "routes", "fleet-broker.ts");
+const BROKER_DIR = join(API_DIR, "src", "routes", "fleet-broker");
+const BROKER_FILES = readdirSync(BROKER_DIR)
+  .filter((name) => name.endsWith(".ts") && !name.endsWith(".spec.ts"))
+  .map((name) => join(BROKER_DIR, name));
 
 const BUILTINS = new Set([...builtinModules, ...builtinModules.map((m) => `node:${m}`)]);
 const apiPkg = JSON.parse(readFileSync(join(API_DIR, "package.json"), "utf8")) as {
@@ -91,12 +94,12 @@ function dynamicImportTargets(file: string): string[] {
 
 describe("fleet-broker runtime deps are vendored by octogee-api", () => {
   it("dynamically imports route services at runtime (guard is exercising something)", () => {
-    expect(dynamicImportTargets(BROKER).length).toBeGreaterThan(0);
+    expect(BROKER_FILES.flatMap(dynamicImportTargets).length).toBeGreaterThan(0);
   });
 
   it("declares every npm package its dynamically-imported closure needs", () => {
     const missing: Record<string, string> = {};
-    for (const target of dynamicImportTargets(BROKER)) {
+    for (const target of BROKER_FILES.flatMap(dynamicImportTargets)) {
       for (const [pkg, importer] of externalPackages(target)) {
         if (!DECLARED.has(pkg)) missing[pkg] = importer;
       }

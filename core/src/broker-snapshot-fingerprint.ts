@@ -59,13 +59,11 @@ function fnv1a64Hex(input: string): string {
 function projectCloneKey(project: FleetBrokerProjectRestore): string {
   const repoSource = project.repoSource;
   if (repoSource?.workingCopy?.ready) return `${project.projectSlug}@${project.giteaRepoName}`;
-  return repoSource?.provider === "github"
-    ? `${project.projectSlug}@github:${repoSource.owner}/${repoSource.repo}`
-    : project.projectSlug;
+  if (repoSource?.provider === "github") return `${project.projectSlug}@github:${repoSource.owner}/${repoSource.repo}`;
+  return project.giteaRepoId === undefined ? project.projectSlug : `${project.projectSlug}@${project.giteaRepoId}`;
 }
 
 export function snapshotConfigFingerprint(snapshot: FleetBrokerUserSnapshot, now: Date = new Date()): string {
-  const entitlements = userEntitlements();
   const configSlice = {
     projectCoachMembershipIsolationVersion: 1,
     // Order-independent: bindings/accounts are keyed, not positional.
@@ -90,8 +88,8 @@ export function snapshotConfigFingerprint(snapshot: FleetBrokerUserSnapshot, now
     customerMmUserId: snapshot.customerMmUserId,
     systemConfig: snapshot.systemConfig ?? null,
     byotActive: snapshot.byotActive ?? false,
-    plan: entitlements.policy(snapshot.planInputs, now),
-    contextFilePolicy: entitlements.contextFilePolicy(snapshot.planInputs, now),
+    plan: snapshot.resolvedPolicy ?? userEntitlements().policy(snapshot.planInputs, now),
+    contextFilePolicy: snapshot.contextFilePolicy ?? userEntitlements().contextFilePolicy(snapshot.planInputs, now),
     contextTemplateKey: snapshot.contextTemplateKey,
     // The operator's house model dial: a flip must re-ensure every mounted
     // house-only user, not wait for the next roll.

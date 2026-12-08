@@ -13,7 +13,7 @@ function runningTask(overrides: Partial<MigrationTransferTask> = {}): MigrationT
     id: TASK_ID,
     kind: "gateway-rsync-transfer",
     migrationId: "mig/1",
-    slug: "ceckert",
+    slug: "fixture",
     mode: "pre",
     sourceGatewayId: "shared-0",
     targetGatewayId: "walter",

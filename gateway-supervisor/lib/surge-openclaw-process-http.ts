@@ -8,7 +8,7 @@ import type {
   SurgeOpenClawProcessGateState,
   SurgeOpenClawProcessRequest,
   SurgeOpenClawProcessSupervisorClient,
-} from "./surge-openclaw-process-gate.js";
+} from "@octogee/shared/server/surge-openclaw-process";
 
 type SurgeOpenClawProcessOperation = "hold" | "resume" | "unreserve";
 type SurgeOpenClawProcessHandlerGate = Pick<
@@ -20,6 +20,7 @@ export interface SurgeOpenClawProcessHandlerDeps {
   publicKey: string;
   gatewayId: string;
   configuredBuilder: (slug: string) => boolean;
+  freshRebuildBuilder?: (slug: string) => boolean;
   processGate?: SurgeOpenClawProcessHandlerGate & Partial<Pick<SurgeOpenClawProcessSupervisorClient, "status" | "hydrate">>;
   unreserveConfiguredIsolatedTarget?: (request: SurgeOpenClawProcessRequest) => Promise<SurgeOpenClawProcessGateState>;
   waitForActiveProvisioningDrain?: () => Promise<void>;
@@ -87,11 +88,14 @@ function parseAndVerify(
 }
 
 function requireConfiguredUser(
-  request: SurgeOpenClawProcessRequest,
+  operation: SurgeOpenClawProcessOperation,
+  request: SurgeOpenClawProcessRequest & { inspectTarget?: boolean; reserveTarget?: boolean },
   res: Response,
   deps: SurgeOpenClawProcessHandlerDeps,
 ): (SurgeOpenClawProcessHandlerGate & Partial<Pick<SurgeOpenClawProcessSupervisorClient, "status" | "hydrate">>) | null {
-  if (!deps.processGate || !deps.configuredBuilder(request.slug)) {
+  const targetControl = operation === "unreserve" || operation === "hold" && (request.inspectTarget || request.reserveTarget);
+  if (!deps.processGate ||
+      (!deps.configuredBuilder(request.slug) && !(targetControl && deps.freshRebuildBuilder?.(request.slug)))) {
     res.status(409).json({ error: "configured user OpenClaw process control is unavailable" });
     return null;
   }
@@ -145,7 +149,7 @@ function createHandler(
   return async (req, res) => {
     const request = parseAndVerify(req, res, deps);
     if (!request) return;
-    const gate = requireConfiguredUser(request, res, deps);
+    const gate = requireConfiguredUser(operation, request, res, deps);
     if (!gate) return;
     try {
       const state = await processRequest(operation, request, gate, deps);

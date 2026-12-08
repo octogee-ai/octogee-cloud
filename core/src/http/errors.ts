@@ -10,7 +10,7 @@ const STATUS_MAP: Record<string, number> = {
   "Admin access required": 403,
 };
 
-class ApiError extends Error {
+export class ApiError extends Error {
   constructor(
     public statusCode: number,
     message: string,

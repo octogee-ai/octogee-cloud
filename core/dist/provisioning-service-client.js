@@ -79,18 +79,17 @@ function errorMessage(error) {
 function isRecord(value) {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
-async function errorFromResponse(response) {
-    const text = await response.text();
+function errorFromAnswer(answer, retryAfter) {
     let body = null;
     try {
-        body = JSON.parse(text);
+        body = JSON.parse(answer.text);
     }
     catch {
         body = null;
     }
     const code = isRecord(body) && typeof body.code === "string" ? body.code : UNEXPECTED_RESPONSE;
-    const message = isRecord(body) && typeof body.error === "string" ? body.error : `provisioning service answered ${response.status}`;
-    return new ProvisioningServiceError(response.status, code, message, retryAfterMs(response.headers.get("retry-after")));
+    const message = isRecord(body) && typeof body.error === "string" ? body.error : `provisioning service answered ${answer.status}`;
+    return new ProvisioningServiceError(answer.status, code, message, retryAfterMs(retryAfter));
 }
 function outcomeOf(error) {
     if (!(error instanceof ProvisioningServiceError))
@@ -122,15 +121,14 @@ function credentialFrom(text, name) {
 function abortedError(input) {
     return new ProvisioningServiceError(0, "aborted", `provisioning service ${input.method} ${input.path} was aborted by its caller`);
 }
-async function json(response, emptyBody) {
-    const text = await response.text();
-    if (text === "" && emptyBody !== undefined)
+function json(answer, emptyBody) {
+    if (answer.text === "" && emptyBody !== undefined)
         return emptyBody;
     try {
-        return JSON.parse(text);
+        return JSON.parse(answer.text);
     }
     catch (error) {
-        throw new ProvisioningServiceError(response.status, UNEXPECTED_RESPONSE, `provisioning service answered unreadable JSON: ${errorMessage(error)}`);
+        throw new ProvisioningServiceError(answer.status, UNEXPECTED_RESPONSE, `provisioning service answered unreadable JSON: ${errorMessage(error)}`);
     }
 }
 function gitKeyMethods(request) {
@@ -142,7 +140,7 @@ function gitKeyMethods(request) {
                 body: { spec },
                 ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }),
             });
-            return { outcome: PUT_OUTCOMES[response.status] ?? "unchanged", key: await json(response) };
+            return { outcome: PUT_OUTCOMES[response.status] ?? "unchanged", key: json(response) };
         },
         async getGitKey(uid, holder, keyOptions) {
             const response = await request({
@@ -171,15 +169,17 @@ function gitKeyMethods(request) {
         },
         async listGitKeyHolders(keyOptions) {
             const response = await request({ method: "GET", path: "git-key-holders", ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }) });
-            return (await json(response)).holders;
+            const { holders, asOf } = json(response);
+            return { holders, asOf: new Date(asOf) };
         },
         async releaseGitKeyHolder(holder, keyOptions) {
             const response = await request({
                 method: "DELETE",
                 path: `git-key-holders/${encodeURIComponent(holder)}`,
-                ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }),
+                body: { putBefore: keyOptions.putBefore.toISOString() },
+                ...(keyOptions.signal === undefined ? {} : { signal: keyOptions.signal }),
             });
-            return gitKeyRelease(await json(response));
+            return gitKeyRelease(json(response));
         },
         async releaseGatewayGitKeys(gatewayId, keyOptions) {
             const response = await request({
@@ -187,7 +187,7 @@ function gitKeyMethods(request) {
                 path: `gateways/${encodeURIComponent(gatewayId)}/git-keys`,
                 ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }),
             });
-            return gitKeyRelease(await json(response));
+            return gitKeyRelease(json(response));
         },
     };
 }
@@ -243,13 +243,27 @@ export function createProvisioningServiceClient(options) {
             throw new ProvisioningServiceError(0, "unreachable", `provisioning service ${input.method} ${input.path} failed: ${errorMessage(error)}`);
         }
     }
+    async function read(response, input) {
+        try {
+            return { status: response.status, text: await response.text() };
+        }
+        catch (error) {
+            if (input.signal?.aborted === true)
+                throw abortedError(input);
+            const brokeOff = `provisioning service ${input.method} ${input.path} broke off its answer: ${errorMessage(error)}`;
+            if (input.method === "GET")
+                throw new ProvisioningServiceError(0, "unreachable", brokeOff);
+            throw new ProvisioningServiceError(0, UNEXPECTED_RESPONSE, `${brokeOff}; not retried, since the service may already have applied it`);
+        }
+    }
     async function attempt(input) {
         let response = await once(input, false);
         if (response.status === 401)
             response = await once(input, true);
+        const answer = await read(response, input);
         if (response.ok || (input.allowNotFound === true && response.status === 404))
-            return response;
-        throw await errorFromResponse(response);
+            return answer;
+        throw errorFromAnswer(answer, response.headers.get("retry-after"));
     }
     async function request(input) {
         for (let attemptIndex = 0;; attemptIndex += 1) {
@@ -272,13 +286,27 @@ export function createProvisioningServiceClient(options) {
     }
     const userPath = (uid) => `users/${userSegment(uid)}/provisioning`;
     const client = {
+        async initializeSharedSystemConfig(uid, input) {
+            const response = await request({ method: "POST", path: `${userPath(uid)}/initial-shared-system-config`, body: input });
+            const { commit } = json(response);
+            if (commit === null)
+                return null;
+            if (typeof commit !== "string" || !/^[a-f0-9]{40}$/u.test(commit)) {
+                throw new ProvisioningServiceError(502, UNEXPECTED_RESPONSE, "Initial Shared system config returned an invalid commit");
+            }
+            return commit;
+        },
         async putProvisioning(uid, spec, putOptions) {
             const response = await request({
                 method: "PUT",
                 path: userPath(uid),
-                body: { spec, ...(putOptions?.expectedResourceVersion === undefined ? {} : { expectedResourceVersion: putOptions.expectedResourceVersion }) },
+                body: {
+                    spec,
+                    sourceRevision: putOptions.sourceRevision,
+                    ...(putOptions.expectedResourceVersion === undefined ? {} : { expectedResourceVersion: putOptions.expectedResourceVersion }),
+                },
             });
-            return { outcome: PUT_OUTCOMES[response.status] ?? "unchanged", resource: await json(response) };
+            return { outcome: PUT_OUTCOMES[response.status] ?? "unchanged", resource: json(response) };
         },
         async getProvisioning(uid, getOptions) {
             const timeoutSeconds = getOptions?.timeoutSeconds;
@@ -292,11 +320,11 @@ export function createProvisioningServiceClient(options) {
             });
             return response.status === 404 ? null : json(response);
         },
-        async deleteProvisioning(uid) {
+        async deleteProvisioning(uid, sourceRevision) {
             if (!isAddressableUid(uid))
                 return "unnameable";
             try {
-                await request({ method: "DELETE", path: userPath(uid), allowNotFound: true });
+                await request({ method: "DELETE", path: userPath(uid), body: { sourceRevision }, allowNotFound: true });
             }
             catch (error) {
                 if (error instanceof ProvisioningServiceError && error.status === 400 && error.code === "invalid-request")
@@ -374,7 +402,7 @@ export function createProvisioningServiceClient(options) {
                     return null;
                 throw error;
             }
-            return credentialFrom(await response.text(), name);
+            return credentialFrom(response.text, name);
         },
         ...gitKeyMethods(request),
     };

@@ -1,3 +1,4 @@
+import { type CheckoutRepository } from "@octogee/shared/types/project";
 export declare const WORKSPACE_GIT_AUTHORIZATION_BROKER_PATH = "/internal/workspace-git/authorize";
 export declare const WORKSPACE_GIT_AUTHORIZATION_TIMEOUT_MS = 5000;
 export interface WorkspaceGitLane {
@@ -14,6 +15,7 @@ export interface WorkspaceGitAuthorization {
         name: string;
         email: string;
     };
+    repository: CheckoutRepository;
 }
 export type WorkspaceGitDeniedStatus = 400 | 403 | 404 | 409 | 422;
 export type WorkspaceGitAuthorizationOutcome = {

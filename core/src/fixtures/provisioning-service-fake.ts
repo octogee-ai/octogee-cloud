@@ -56,13 +56,14 @@ function send(res: ServerResponse, status: number, body?: unknown, headers: Reco
 
 type FakeErrorCode = Extract<
   ProvisioningErrorBody["code"],
-  "invalid-request" | "unauthenticated" | "precondition-failed" | "not-found" | "forbidden" | "not-issued" | "resource-version-expired" | "unavailable"
+  "invalid-request" | "unauthenticated" | "precondition-failed" | "stale-source-revision" | "not-found" | "forbidden" | "not-issued" | "resource-version-expired" | "unavailable"
 >;
 
 const FAKE_ERROR_MESSAGES: Record<FakeErrorCode, string> = {
   "invalid-request": "uid is not a valid identifier",
   unauthenticated: "token review failed",
   "precondition-failed": "the precondition no longer holds",
+  "stale-source-revision": "the source revision does not follow this user's provisioning or its deletion",
   "not-found": "no such provisioning or route",
   forbidden: "this caller lacks the credential-reader role",
   "not-issued": "this credential has not been issued yet",
@@ -104,6 +105,66 @@ function changePage(
     ...(deleted.length > 0 ? { deleted } : {}),
     resourceVersion: String(page.at(-1)?.version ?? state.counter),
   };
+}
+
+type FakeSourceRevisions = ReturnType<typeof createFakeSourceRevisions>;
+
+function createFakeSourceRevisions() {
+  const deleted = new Map<string, bigint>();
+  return {
+    admit(uid: string, existing: UserProvisioning | undefined, body: unknown, res: ServerResponse, request: "write" | "delete"): bigint | null {
+      const value = (body as { sourceRevision?: unknown } | undefined)?.sourceRevision;
+      if (typeof value !== "string" || !/^\d{1,19}$/.test(value)) {
+        fail(res, 400, "invalid-request");
+        return null;
+      }
+      const sourceRevision = BigInt(value);
+      const floor = deleted.get(uid);
+      const stale = existing !== undefined
+        ? sourceRevision < BigInt(existing.sourceRevision)
+        : request === "write" && floor !== undefined && sourceRevision <= floor;
+      if (stale) {
+        fail(res, 409, "stale-source-revision");
+        return null;
+      }
+      if (request === "delete" && (floor === undefined || sourceRevision > floor)) deleted.set(uid, sourceRevision);
+      return sourceRevision;
+    },
+    created(uid: string): void {
+      deleted.delete(uid);
+    },
+  };
+}
+
+interface FakeProvisioningPut {
+  readonly uid: string;
+  readonly existing: UserProvisioning | undefined;
+  readonly body: unknown;
+}
+
+function putFakeProvisioning(
+  state: { sources: FakeSourceRevisions; bump: (uid: string, resource: UserProvisioning) => UserProvisioning },
+  { uid, existing, body }: FakeProvisioningPut,
+  res: ServerResponse,
+): void {
+  const write = body as { spec: UserProvisioningSpec; expectedResourceVersion?: string };
+  const sourceRevision = state.sources.admit(uid, existing, body, res, "write");
+  if (sourceRevision === null) return;
+  if (write.expectedResourceVersion !== undefined && write.expectedResourceVersion !== (existing?.resourceVersion ?? "")) {
+    fail(res, 409, "precondition-failed");
+    return;
+  }
+  const written = String(sourceRevision);
+  if (!existing) {
+    state.sources.created(uid);
+    send(res, 201, state.bump(uid, { uid, generation: 1, resourceVersion: "0", sourceRevision: written, spec: write.spec, status: IDLE_STATUS }));
+    return;
+  }
+  if (JSON.stringify(existing.spec) === JSON.stringify(write.spec)) {
+    send(res, 200, written === existing.sourceRevision ? existing : state.bump(uid, { ...existing, sourceRevision: written }));
+    return;
+  }
+  send(res, 202, state.bump(uid, { ...existing, generation: existing.generation + 1, sourceRevision: written, spec: write.spec }));
 }
 
 const POD_NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -212,7 +273,7 @@ function routeFakeUserGitKey(gitKeys: FakeGitKeys, resources: Map<string, UserPr
 function routeFakeGitKeyRelease(gitKeys: FakeGitKeys, recorded: FakeProvisioningRequest, pathname: string, res: ServerResponse): boolean {
   const holderMatch = GIT_KEY_HOLDER_PATH.exec(pathname);
   const gatewayMatch = GATEWAY_GIT_KEYS_PATH.exec(pathname);
-  if (pathname === "/v1/git-key-holders" && recorded.method === "GET") send(res, 200, { holders: gitKeys.holders() });
+  if (pathname === "/v1/git-key-holders" && recorded.method === "GET") send(res, 200, { holders: gitKeys.holders(), asOf: new Date().toISOString() });
   else if (recorded.method !== "DELETE") return false;
   else if (holderMatch) {
     const holder = decodeURIComponent(holderMatch[1]);
@@ -238,6 +299,7 @@ export async function startFakeProvisioningService(options: { tokens?: string[] 
   const requests: FakeProvisioningRequest[] = [];
   const resources = new Map<string, UserProvisioning>();
   const changes: FakeChange[] = [];
+  const sources = createFakeSourceRevisions();
   const events = new Map<string, ProvisioningAttempt[]>();
   const retries = new Map<string, unknown>();
   const failures: Array<{ status: number; retryAfterSeconds?: number }> = [];
@@ -306,30 +368,16 @@ export async function startFakeProvisioningService(options: { tokens?: string[] 
     send(res, 202, answer);
   }
 
-  function put(uid: string, existing: UserProvisioning | undefined, body: unknown, res: ServerResponse): void {
-    const write = body as { spec: UserProvisioningSpec; expectedResourceVersion?: string };
-    if (write.expectedResourceVersion !== undefined && write.expectedResourceVersion !== (existing?.resourceVersion ?? "")) {
-      fail(res, 409, "precondition-failed");
-      return;
-    }
-    if (!existing) {
-      send(res, 201, bump(uid, { uid, generation: 1, resourceVersion: "0", spec: write.spec, status: IDLE_STATUS }));
-      return;
-    }
-    if (JSON.stringify(existing.spec) === JSON.stringify(write.spec)) {
-      send(res, 200, existing);
-      return;
-    }
-    send(res, 202, bump(uid, { ...existing, generation: existing.generation + 1, spec: write.spec }));
+  function deleteProvisioning(uid: string, existing: UserProvisioning | undefined, body: unknown, res: ServerResponse): void {
+    if (sources.admit(uid, existing, body, res, "delete") === null) return;
+    remove(uid);
+    send(res, 204);
   }
 
   function user(uid: string, suffix: string | undefined, recorded: FakeProvisioningRequest, res: ServerResponse): void {
     const existing = resources.get(uid);
-    if (recorded.method === "PUT" && suffix === undefined) return put(uid, existing, recorded.body, res);
-    if (recorded.method === "DELETE" && suffix === undefined) {
-      remove(uid);
-      return send(res, 204);
-    }
+    if (recorded.method === "PUT" && suffix === undefined) return putFakeProvisioning({ sources, bump }, { uid, existing, body: recorded.body }, res);
+    if (recorded.method === "DELETE" && suffix === undefined) return deleteProvisioning(uid, existing, recorded.body, res);
     if (!existing) return fail(res, 404, "not-found");
     if (suffix === "/events") return send(res, 200, { items: events.get(uid) ?? [] });
     if (suffix === "/retry") return retry(uid, existing, recorded, res);

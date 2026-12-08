@@ -5,6 +5,8 @@ import * as path from "node:path";
 import * as os from "node:os";
 
 import {
+  checkCleanAndSyncedWithOrigin,
+  readWorkspaceManifestAtCommit,
   gitBranches,
   gitCheckout,
   gitCommit,
@@ -69,7 +71,7 @@ describe("GitHub checkout publication boundary", () => {
       await fs.mkdir(path.dirname(metadata), { recursive: true });
       await fs.rename(path.join(repo, ".git"), metadata);
       await fs.writeFile(`${metadata}.octogee-trusted-v3`, "octogee-customer-git-v3\ngithub:alice/orbit\n");
-      expect(await gitPush(repo, { branch: "main" })).toEqual({
+      expect(await gitPush(repo, { repository: { kind: "github-checkout" }, branch: "main" })).toEqual({
         ok: false,
         error: { code: "INTERNAL", message: "GitHub project changes must be published through a pull request" },
       });
@@ -263,6 +265,25 @@ describe("gitStatus / gitDiff / gitLog (real git)", () => {
     expect(r.entries[0].ts).toBeGreaterThan(0);
   });
 
+  it("log: every entry of a multi-commit history has a bare sha and its own subject", async () => {
+    const history = await makeRepo();
+    try {
+      for (const subject of ["second commit", "third commit"]) {
+        git(history, ["commit", "--allow-empty", "-m", subject]);
+      }
+      const r = await gitLog(history);
+      expect(r.ok).toBe(true);
+      if (!r.ok) return;
+      expect(r.entries.map((entry) => entry.subject)).toEqual(["third commit", "second commit", "initial"]);
+      for (const entry of r.entries) expect(entry.sha).toMatch(/^[0-9a-f]{40}$/);
+      expect(r.entries.map((entry) => entry.sha)).toEqual(
+        gitOutput(history, ["rev-list", "HEAD"]).split("\n"),
+      );
+    } finally {
+      await fs.rm(history, { recursive: true, force: true });
+    }
+  });
+
   it("status: NOT_A_REPO error when called against a non-git dir", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "noregit-"));
     try {
@@ -300,7 +321,7 @@ git(repo, ["config", "--unset", "diff.external"]);
     await fs.writeFile(path.join(repo, ".gitattributes"), "payload.txt filter=octogee-test\n");
     await fs.writeFile(path.join(repo, "payload.txt"), "payload\n");
 
-    const r = await gitCommit(repo, {
+    const r = await gitCommit(repo, { repository: { kind: "workspace" },
       message: "must not execute",
       author: { name: "Owner", email: "owner@example.com" },
     });
@@ -319,7 +340,7 @@ describe("platform-owned user Git metadata", () => {
     const release = vi.fn();
     const gitCommit = vi.fn(async () => ({ ok: true as const, result: { sha: "local", empty: false } }));
     const gitPush = vi.fn(async () => ({ ok: true as const }));
-    const save = commitAndPushWorkspace("/private/synthetic/user", {
+    const save = commitAndPushWorkspace("/private/synthetic/user", { repository: { kind: "workspace" },
       message: "checkpoint", author: { name: "Alice", email: "alice@example.test" },
       beforeCommit: async () => { if (phase === "divert") { current = false; } return { ok: true }; },
       assertCurrent: async () => { if (!current) throw new Error("custody changed"); },
@@ -461,8 +482,7 @@ describe("platform-owned user Git metadata", () => {
     const acquireMutationLease = vi.fn(() => ({ release }) as unknown as ReturnType<CommitAndPushDeps["acquireMutationLease"]>);
     try {
       const result = await commitAndPushWorkspace(
-        customerDir,
-        { message: "checkpoint", author: { name: "Owner", email: "owner@example.com" } },
+        customerDir, { repository: { kind: "workspace" }, message: "checkpoint", author: { name: "Owner", email: "owner@example.com" } },
         {
           acquireMutationLease,
           gitCommit: vi.fn(async () => ({ ok: true as const, result: { sha: "", empty: true } })),
@@ -562,8 +582,7 @@ describe("platform-owned user Git metadata", () => {
     const customerDir = await makeRepo();
     const beforeCommit = vi.fn(async () => ({ ok: true as const }));
     const result = await commitAndPushWorkspace(
-      customerDir,
-      {
+      customerDir, { repository: { kind: "workspace" },
         message: "checkpoint",
         author: { name: "Owner", email: "owner@example.com" },
         beforeCommit,
@@ -613,7 +632,7 @@ describe("platform-owned user Git metadata", () => {
       await fs.writeFile(path.join(repo, ".gitattributes"), "payload.txt filter=octogee-test\n");
       await fs.writeFile(path.join(repo, "payload.txt"), "payload\n");
 
-      const result = await gitCommit(repo, {
+      const result = await gitCommit(repo, { repository: { kind: "workspace" },
         message: "platform metadata only",
         author: { name: "Owner", email: "owner@example.com" },
       });
@@ -650,7 +669,7 @@ describe("platform-owned user Git metadata", () => {
       await fs.writeFile(path.join(repo, ".gitattributes"), "payload.txt filter=octogee-test\n");
       await fs.writeFile(path.join(repo, "payload.txt"), "payload\n");
 
-      const result = await gitCommit(repo, {
+      const result = await gitCommit(repo, { repository: { kind: "workspace" },
         message: "must not execute project filter",
         author: { name: "Owner", email: "owner@example.com" },
       });
@@ -683,7 +702,7 @@ describe("gitCommit (Phase 6.C.2)", () => {
 
   it("commits modified working tree with workspace owner author override (transient -c flags)", async () => {
     await fs.writeFile(path.join(repo, "README.md"), "changed\n");
-    const r = await gitCommit(repo, {
+    const r = await gitCommit(repo, { repository: { kind: "workspace" },
       message: "Owner-driven change",
       author: { name: "Bob Owner", email: "bob@example.com" },
     });
@@ -703,7 +722,7 @@ const cfg = spawnSync("git", ["config", "user.email"], { cwd: repo, encoding: "u
   });
 
   it("returns empty: true when nothing is staged (clean tree commit is a no-op)", async () => {
-    const r = await gitCommit(repo, {
+    const r = await gitCommit(repo, { repository: { kind: "workspace" },
       message: "nothing to commit",
       author: { name: "Bob", email: "b@x" },
     });
@@ -714,7 +733,7 @@ const cfg = spawnSync("git", ["config", "user.email"], { cwd: repo, encoding: "u
   });
 
   it("rejects empty / whitespace-only commit messages", async () => {
-    const r = await gitCommit(repo, {
+    const r = await gitCommit(repo, { repository: { kind: "workspace" },
       message: "   ",
       author: { name: "Bob", email: "b@x" },
     });
@@ -722,7 +741,7 @@ const cfg = spawnSync("git", ["config", "user.email"], { cwd: repo, encoding: "u
   });
 
   it("rejects pathologically long commit messages (>5000 chars)", async () => {
-    const r = await gitCommit(repo, {
+    const r = await gitCommit(repo, { repository: { kind: "workspace" },
       message: "x".repeat(5_001),
       author: { name: "Bob", email: "b@x" },
     });
@@ -732,7 +751,7 @@ const cfg = spawnSync("git", ["config", "user.email"], { cwd: repo, encoding: "u
   it("captures all working-tree changes (added + modified + deleted) in one commit", async () => {
     await fs.writeFile(path.join(repo, "newfile.ts"), "new\n");
     await fs.writeFile(path.join(repo, "README.md"), "modified again\n");
-    const r = await gitCommit(repo, {
+    const r = await gitCommit(repo, { repository: { kind: "workspace" },
       message: "multi",
       author: { name: "Bob", email: "b@x" },
     });
@@ -753,7 +772,7 @@ const cfg = spawnSync("git", ["config", "user.email"], { cwd: repo, encoding: "u
     await fs.writeFile(path.join(projectDir, "index.html"), "<h1>hi</h1>\n");
     await fs.writeFile(path.join(repo, "notes.md"), "workspace change\n");
 
-    const r = await gitCommit(repo, {
+    const r = await gitCommit(repo, { repository: { kind: "workspace" },
       message: "workspace lane",
       author: { name: "Bob", email: "b@x" },
     });
@@ -804,7 +823,7 @@ let repo: string;
   });
 
   it("returns GIT_FAILED when no `origin` remote is configured (helper surfaces git's error structurally)", async () => {
-    const r = await gitPush(repo);
+    const r = await gitPush(repo, { repository: { kind: "workspace" } });
     expect(r.ok).toBe(false);
     if (r.ok) return;
     expect(r.error.code).toBe("GIT_FAILED");
@@ -813,7 +832,7 @@ let repo: string;
   it("returns NOT_A_REPO when called against a non-git dir", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "noregit-push-"));
     try {
-      const r = await gitPush(dir);
+      const r = await gitPush(dir, { repository: { kind: "workspace" } });
       expect(r.ok).toBe(false);
       if (r.ok) return;
       expect(r.error.code).toBe("NOT_A_REPO");
@@ -824,7 +843,7 @@ let repo: string;
 
   it("--end-of-options keeps a `-`-prefixed branch from being parsed as a flag (no remote-spec injection)", async () => {
 
-const r = await gitPush(repo, { branch: "-deletes-everything" });
+const r = await gitPush(repo, { repository: { kind: "workspace" }, branch: "-deletes-everything" });
     expect(r.ok).toBe(false);
     if (r.ok) return;
 
@@ -839,7 +858,7 @@ const canary = path.join(repo, ".pwned-via-ext-canary");
     try {
 
 git(repo, ["remote", "rename", "evil", "origin"]);
-      const r = await gitPush(repo);
+      const r = await gitPush(repo, { repository: { kind: "workspace" } });
       expect(r.ok).toBe(false);
       if (r.ok) return;
 
@@ -866,7 +885,7 @@ describe("commitAndPushWorkspace remote convergence", () => {
       git(checkout, ["remote", "add", "origin", `ssh://git@localhost${remote}`]);
       const accepted = gitOutput(checkout, ["rev-parse", "HEAD"]);
       git(checkout, ["commit", "--allow-empty", "-m", "concurrent local update"]);
-      expect(await gitPush(checkout, { branch: "main", commit: accepted })).toEqual({ ok: true });
+      expect(await gitPush(checkout, { repository: { kind: "workspace" }, branch: "main", commit: accepted })).toEqual({ ok: true });
       expect(gitOutput(remote, ["rev-parse", "main"])).toBe(accepted);
       expect(gitOutput(checkout, ["rev-parse", "HEAD"])).not.toBe(accepted);
     } finally {
@@ -912,7 +931,7 @@ describe("commitAndPushWorkspace remote convergence", () => {
       git(canvas, ["push", "origin", "main"]);
 
       await fs.writeFile(path.join(agent, "agent.md"), "local agent\n");
-      const result = await commitAndPushWorkspace(agent, {
+      const result = await commitAndPushWorkspace(agent, { repository: { kind: "workspace" },
         message: "agent update",
         author: { name: "Agent", email: "agent@octogee.local" },
       });
@@ -937,7 +956,7 @@ describe("commitAndPushWorkspace remote convergence", () => {
         ok: true,
       });
       await fs.writeFile(path.join(agent, "feature.md"), "branch edit\n");
-      const branchResult = await commitAndPushWorkspace(agent, {
+      const branchResult = await commitAndPushWorkspace(agent, { repository: { kind: "workspace" },
         message: "feature update",
         author: { name: "Agent", email: "agent@octogee.local" },
       });
@@ -978,7 +997,7 @@ describe("commitAndPushWorkspace remote convergence", () => {
       git(canvas, ["push", "origin", "main"]);
       await fs.writeFile(path.join(agent, "README.md"), "agent conflicting edit\n");
 
-      const conflictResult = await commitAndPushWorkspace(agent, {
+      const conflictResult = await commitAndPushWorkspace(agent, { repository: { kind: "workspace" },
         message: "agent conflicting update",
         author: { name: "Agent", email: "agent@octogee.local" },
       });
@@ -1011,6 +1030,126 @@ describe("commitAndPushWorkspace remote convergence", () => {
       );
       expect(remoteMainReadme.status, remoteMainReadme.stderr).toBe(0);
       expect(remoteMainReadme.stdout).toBe("canvas conflict winner\n");
+    } finally {
+      if (originalGitSsh === undefined) delete process.env.GIT_SSH;
+      else process.env.GIT_SSH = originalGitSsh;
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fast-paths clean repos only when live origin matches HEAD, and falls through on stale tracking ref, unpushed commit, or dirty tree", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "ws-clean-fastpath-"));
+    const remote = path.join(root, "remote.git");
+    const agent = path.join(root, "agent");
+    const canvas = path.join(root, "canvas");
+    const sshLog = path.join(root, "ssh.log");
+    const testSsh = path.join(root, "test-ssh");
+    const originalGitSsh = process.env.GIT_SSH;
+    git(root, ["init", "--bare", "--initial-branch=main", remote]);
+    git(root, ["clone", "--config", "maintenance.autoDetach=false", remote, agent]);
+    git(agent, ["config", "user.email", "agent@example.com"]);
+    git(agent, ["config", "user.name", "Agent"]);
+    await fs.writeFile(path.join(agent, "README.md"), "seed\n");
+    git(agent, ["add", "."]);
+    git(agent, ["commit", "-m", "seed"]);
+    git(agent, ["push", "-u", "origin", "main"]);
+    git(root, ["clone", "--config", "maintenance.autoDetach=false", remote, canvas]);
+    git(canvas, ["config", "user.email", "canvas@example.com"]);
+    git(canvas, ["config", "user.name", "Canvas"]);
+    await fs.writeFile(
+      testSsh,
+      `#!/bin/sh\nfor last; do :; done\ncase "$last" in\n  git-*) printf '%s\\n' "$last" >> "${sshLog}"; exec /bin/sh -c "$last";;\n  *) exit 1;;\nesac\n`,
+      { mode: 0o755 },
+    );
+    git(agent, ["remote", "set-url", "origin", `ssh://git@localhost${remote}`]);
+    process.env.GIT_SSH = testSsh;
+
+    try {
+      const seedHead = gitOutput(agent, ["rev-parse", "HEAD"]);
+      const check = () => checkCleanAndSyncedWithOrigin(agent, { repository: { kind: "workspace" } });
+      expect(await check()).toEqual({ ok: true, synced: true, commit: seedHead });
+      await fs.writeFile(path.join(agent, "unpushed-note.md"), "retain local note");
+      expect(await check()).toEqual({ ok: true, synced: false });
+      await fs.unlink(path.join(agent, "unpushed-note.md"));
+      await fs.truncate(sshLog);
+      expect(await readWorkspaceManifestAtCommit(agent, seedHead)).toBeNull();
+      const beforeCommit = vi.fn(async () => ({ ok: true as const }));
+
+      const cleanResult = await commitAndPushWorkspace(agent, {
+        repository: { kind: "workspace" },
+        message: "autosave",
+        author: { name: "Agent", email: "agent@example.com" },
+        beforeCommit,
+        skipRemoteSyncWhenClean: true,
+      });
+
+      expect(cleanResult).toEqual({
+        ok: true,
+        result: { committed: false, pushed: true, nothingToCommit: true, commit: seedHead },
+      });
+      expect(beforeCommit).not.toHaveBeenCalled();
+      const fastPathOps = (await fs.readFile(sshLog, "utf8")).trim().split("\n");
+      expect(fastPathOps).toHaveLength(1);
+      expect(fastPathOps[0]).toContain("git-upload-pack");
+
+      await fs.writeFile(path.join(canvas, "canvas.md"), "remote edit\n");
+      git(canvas, ["add", "."]);
+      git(canvas, ["commit", "-m", "remote advance"]);
+      git(canvas, ["push", "origin", "main"]);
+      const advancedHead = gitOutput(remote, ["rev-parse", "refs/heads/main"]);
+      expect(await check()).toEqual({ ok: true, synced: false });
+      expect(gitOutput(agent, ["rev-parse", "HEAD"])).toBe(seedHead);
+
+      const staleTrackingResult = await commitAndPushWorkspace(agent, {
+        repository: { kind: "workspace" },
+        message: "autosave",
+        author: { name: "Agent", email: "agent@example.com" },
+        beforeCommit,
+        skipRemoteSyncWhenClean: true,
+      });
+
+      expect(staleTrackingResult).toEqual({
+        ok: true,
+        result: { committed: false, pushed: true, nothingToCommit: true, commit: advancedHead },
+      });
+      expect(beforeCommit).toHaveBeenCalledTimes(1);
+
+      git(agent, ["commit", "--allow-empty", "-m", "unpushed local commit"]);
+      const unpushedHead = gitOutput(agent, ["rev-parse", "HEAD"]);
+      expect(await check()).toEqual({ ok: true, synced: false });
+      expect(gitOutput(remote, ["rev-parse", "refs/heads/main"])).toBe(advancedHead);
+
+      const unpushedResult = await commitAndPushWorkspace(agent, {
+        repository: { kind: "workspace" },
+        message: "autosave",
+        author: { name: "Agent", email: "agent@example.com" },
+        beforeCommit,
+        skipRemoteSyncWhenClean: true,
+      });
+
+      expect(unpushedResult).toEqual({
+        ok: true,
+        result: { committed: false, pushed: true, nothingToCommit: true, commit: unpushedHead },
+      });
+      expect(beforeCommit).toHaveBeenCalledTimes(2);
+      expect(gitOutput(remote, ["rev-parse", "refs/heads/main"])).toBe(unpushedHead);
+
+      await fs.writeFile(path.join(agent, "README.md"), "dirty edit\n");
+      const dirtyResult = await commitAndPushWorkspace(agent, {
+        repository: { kind: "workspace" },
+        message: "autosave",
+        author: { name: "Agent", email: "agent@example.com" },
+        beforeCommit,
+        skipRemoteSyncWhenClean: true,
+      });
+
+      const dirtyHead = gitOutput(remote, ["rev-parse", "refs/heads/main"]);
+      expect(dirtyResult).toEqual({
+        ok: true,
+        result: { committed: true, pushed: true, nothingToCommit: false, commit: dirtyHead },
+      });
+      expect(dirtyHead).not.toBe(unpushedHead);
+      expect(beforeCommit).toHaveBeenCalledTimes(3);
     } finally {
       if (originalGitSsh === undefined) delete process.env.GIT_SSH;
       else process.env.GIT_SSH = originalGitSsh;
@@ -1056,7 +1195,7 @@ describe("syncCleanWorkspaceToRemote", () => {
       git(canvas, ["push", "origin", "main"]);
 
       expect(await fs.readFile(path.join(agent, "README.md"), "utf8")).toBe("before Canvas\n");
-      await expect(syncCleanWorkspaceToRemote(agent)).resolves.toEqual({
+      await expect(syncCleanWorkspaceToRemote(agent, { repository: { kind: "workspace" } })).resolves.toEqual({
         ok: true,
         result: { state: "fast-forwarded" },
       });
@@ -1073,7 +1212,7 @@ describe("syncCleanWorkspaceToRemote", () => {
     try {
       await fs.writeFile(path.join(repo, "README.md"), "uncommitted agent work\n");
 
-      await expect(syncCleanWorkspaceToRemote(repo)).resolves.toEqual({
+      await expect(syncCleanWorkspaceToRemote(repo, { repository: { kind: "workspace" } })).resolves.toEqual({
         ok: true,
         result: { state: "dirty" },
       });
@@ -1109,7 +1248,7 @@ let repo: string;
     await fs.chmod(hook, 0o755);
     await fs.writeFile(path.join(repo, "README.md"), "trigger commit\n");
     try {
-      const r = await gitCommit(repo, {
+      const r = await gitCommit(repo, { repository: { kind: "workspace" },
         message: "trigger hook",
         author: { name: "Owner", email: "owner@example.com" },
       });
@@ -1133,7 +1272,7 @@ const canary = path.join(repo, ".pwned-via-hookspath-canary");
     git(repo, ["config", "core.hooksPath", hooksDir]);
     await fs.writeFile(path.join(repo, "README.md"), "trigger commit 2\n");
     try {
-      const r = await gitCommit(repo, {
+      const r = await gitCommit(repo, { repository: { kind: "workspace" },
         message: "trigger hookspath",
         author: { name: "Owner", email: "owner@example.com" },
       });

@@ -76,6 +76,14 @@ export class FirestoreFields {
             throw this.malformed(path, "a map or absent", value);
         return value;
     }
+    nullableStringOrMap(path) {
+        const value = this.value(path);
+        if (value === undefined || value === null)
+            return null;
+        if (typeof value === "string" || isPlainObject(value))
+            return value;
+        throw this.malformed(path, "a string, map, or absent", value);
+    }
     oneOf(path, allowed) {
         const value = this.value(path);
         if (!allowed.includes(value))
@@ -136,9 +144,12 @@ export function workspaceProjectFromData(workspaceSlug, projectSlug, data) {
     return {
         workspaceSlug,
         projectSlug,
+        ...(data.name !== undefined ? { name: fields.nullableString("name") } : {}),
+        ...(data.tagline !== undefined ? { tagline: fields.nullableString("tagline") } : {}),
         ownerUid: fields.string("ownerUid"),
         ownerActive: fields.nullableBoolean("ownerActive"),
         giteaRepoName: fields.nullableString("giteaRepoName"),
+        ...(data.giteaRepoId !== undefined && data.giteaRepoId !== null ? { giteaRepoId: fields.number("giteaRepoId") } : {}),
         provisioningState: fields.nullableString("provisioningState"),
         provisioningError: fields.nullableString("provisioningError"),
         provisioningCleanup: fields.nullableMap("provisioningCleanup"),
@@ -151,6 +162,11 @@ export function workspaceProjectFromData(workspaceSlug, projectSlug, data) {
         commercialLifecycleStatus: fields.nullableString("commercialLifecycle.status"),
         repoSource: fields.nullableMap("repoSource"),
         agent: fields.nullableMap("agent"),
+        ...(data.canvasFile !== undefined ? { canvasFile: fields.nullableString("canvasFile") } : {}),
+        ...(data.recipe !== undefined ? { recipe: fields.nullableStringOrMap("recipe") } : {}),
+        ...(data.previewSettings !== undefined ? { previewSettings: fields.nullableMap("previewSettings") } : {}),
+        ...(data.memberCount !== undefined ? { memberCount: fields.nullableNumber("memberCount") } : {}),
+        ...(data.pendingDeletion !== undefined ? { pendingDeletion: fields.nullableBoolean("pendingDeletion") ?? false } : {}),
         updatedAt: fields.nullableNumber("updatedAt"),
     };
 }
@@ -169,6 +185,7 @@ export function workspaceChannelFromData(scope, channelId, data) {
         channelId,
         kind: fields.nullableString("kind"),
         mattermostChannelId: fields.nullableString("mattermost.channelId"),
+        ...(data.purpose !== undefined ? { purpose: fields.nullableString("purpose") } : {}),
         archivedAt: fields.nullableNumber("archivedAt"),
         createdBy: fields.nullableString("createdBy"),
         createdAt: fields.nullableNumber("createdAt"),

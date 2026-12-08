@@ -121,9 +121,10 @@ export function createVmHomeClient(deps: {
     return { boot: boot.source, home: home.source };
   }
 
-  async function readAttachedGuestDisks(instanceName: string, zone: string, ownerUid: string, instanceId: string) {
+  async function readAttachedGuestDisks(instanceName: string, zone: string, ownerUid: string, instanceId: string, expectedHomeName?: string) {
     const disks = guestReleaseAttachments(await readInstance(instanceName, zone), ownerUid, instanceId);
     const homeDisk = homeName(disks.home, zone);
+    if (expectedHomeName !== undefined && homeDisk !== expectedHomeName) throw new Error("Attached guest home name changed");
     const [baseDisk, dataDisk] = await Promise.all([readHome(homeName(disks.boot, zone), zone), readHome(homeDisk, zone)]);
     const retained = retainedHome(dataDisk, homeDisk, zone);
     assertRetainedHomeDisk(dataDisk, retained, ownerUid, "guest release");

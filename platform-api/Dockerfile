@@ -14,6 +14,7 @@ FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f
 RUN rm -rf /usr/local/lib/node_modules/npm
 COPY --from=platform-npm /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
 WORKDIR /octogee-api
+RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
 
 # Packed internal directory dependencies must be present at their declared sibling paths.
 COPY core/package.json /core/package.json
@@ -25,6 +26,8 @@ COPY core-testing/dist /core-testing/dist
 COPY platform-api/.npmrc platform-api/package.json platform-api/package-lock.json* ./
 COPY platform-api/vendor/picomatch/ ./vendor/picomatch/
 RUN npm ci --ignore-scripts
+RUN --network=none cd node_modules/better-sqlite3 \
+    && node /usr/local/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js rebuild --release --nodedir=/usr/local --jobs=2
 
 COPY scripts/ops/sync-local-file-deps.mjs /scripts/ops/sync-local-file-deps.mjs
 COPY platform-api/tsconfig.json ./
@@ -34,7 +37,7 @@ RUN npm run build
 
 # ── Runtime stage ────────────────────────────────────────────────────
 FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072
-ARG OS_PACKAGE_REFRESH=2026-11-11
+ARG OS_PACKAGE_REFRESH=2026-12-07
 RUN test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules/npm
@@ -49,8 +52,8 @@ COPY shared/dist /shared/dist
 COPY platform-api/.npmrc platform-api/package.json platform-api/package-lock.json* ./
 COPY platform-api/vendor/picomatch/ ./vendor/picomatch/
 RUN npm ci --omit=dev --ignore-scripts
-RUN npm rebuild better-sqlite3 --foreground-scripts \
-    && node -e "const Database = require('better-sqlite3'); const db = new Database(':memory:'); db.close()"
+COPY --from=builder /octogee-api/node_modules/better-sqlite3/build/Release/better_sqlite3.node ./node_modules/better-sqlite3/build/Release/better_sqlite3.node
+RUN --network=none node -e "const Database = require('better-sqlite3'); const db = new Database(':memory:'); db.close()"
 
 COPY --from=builder /octogee-api/dist ./dist
 

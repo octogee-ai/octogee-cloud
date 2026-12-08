@@ -111,9 +111,19 @@ spec:
             - name: GATEWAY_SERVICE_ACCOUNT
               value: {{ .Values.gatewayServiceAccount | quote }}
             {{- end }}
-            {{- with .Values.featureFlags.enabled }}
+            {{- $featureFlags := "" -}}
+            {{- if .Values.enabledFeatureFlags }}
+              {{- if kindIs "string" .Values.enabledFeatureFlags }}
+                {{- $featureFlags = .Values.enabledFeatureFlags -}}
+              {{- else }}
+                {{- $featureFlags = join "," .Values.enabledFeatureFlags -}}
+              {{- end }}
+            {{- else if (.Values.featureFlags).enabled }}
+              {{- $featureFlags = join "," .Values.featureFlags.enabled -}}
+            {{- end }}
+            {{- with $featureFlags }}
             - name: ENABLED_FEATURE_FLAGS
-              value: {{ join "," . | quote }}
+              value: {{ . | quote }}
             {{- end }}
             {{- include "octogee.blobStoreEnv" . | nindent 12 }}
             {{- with (include "octogee.platformStateEnv" .) }}{{ . | nindent 12 }}{{ end }}
@@ -136,6 +146,74 @@ spec:
               value: {{ . | quote }}
             - name: PROVISIONING_SERVICE_TOKEN_PATH
               value: /var/run/secrets/provisioning-service/token
+            {{- end }}
+            {{- with .Values.placeholderEmailDomain }}
+            - name: OCTOGEE_PLACEHOLDER_EMAIL_DOMAIN
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.productApiServiceAccount }}
+            - name: PRODUCT_API_SERVICE_ACCOUNT
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.internalUpstreamRoutes }}
+            - name: INTERNAL_UPSTREAM_ROUTES
+              {{- if kindIs "string" . }}
+              value: {{ . | quote }}
+              {{- else }}
+              value: {{ . | toJson | quote }}
+              {{- end }}
+            {{- end }}
+            {{- with .Values.internalProxySigningKeySecretName }}
+            - name: INTERNAL_PROXY_SIGNING_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: {{ $.Values.internalProxySigningKeySecretKey | default "signing-key" | quote }}
+                  optional: false
+            {{- end }}
+            {{- if (.Values.global).requireOwnerGrants }}
+            - name: LLM_BROKER_REQUIRE_OWNER_GRANTS
+              value: "true"
+            {{- end }}
+            {{- with .Values.productModelAccessUrl }}
+            - name: PRODUCT_MODEL_ACCESS_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.productFeatureFlagsUrl }}
+            - name: PRODUCT_FEATURE_FLAGS_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.productSizingKeysUrl }}
+            - name: PRODUCT_SIZING_KEYS_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.productEventsWebhookUrl }}
+            - name: PRODUCT_EVENTS_WEBHOOK_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if .Values.productEventsIncludeChatPosts }}
+            - name: PRODUCT_EVENTS_INCLUDE_CHAT_POSTS
+              value: "true"
+            {{- end }}
+            {{- with (.Values.oidc).issuer }}
+            - name: USER_OIDC_ISSUER
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with (.Values.oidc).audience }}
+            - name: USER_OIDC_AUDIENCE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with (.Values.oidc).jwksUri }}
+            - name: USER_OIDC_JWKS_URI
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.agentChannelPurposeTemplate }}
+            - name: AGENT_CHANNEL_PURPOSE_TEMPLATE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.llmBrokerUrl }}
+            - name: LLM_BROKER_URL
+              value: {{ . | quote }}
             {{- end }}
             {{- $secretEnv := .Values.secrets }}
             {{- range $path, $_ := .Files.Glob "**/secret-env.yaml" }}
@@ -182,6 +260,11 @@ spec:
               mountPath: /var/run/secrets/provisioning-service
               readOnly: true
             {{- end }}
+            {{- if or .Values.productModelAccessUrl .Values.productFeatureFlagsUrl .Values.productSizingKeysUrl }}
+            - name: product-model-access-token
+              mountPath: /var/run/secrets/product-model-access
+              readOnly: true
+            {{- end }}
             {{- with $productPod.volumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -211,6 +294,15 @@ spec:
               - serviceAccountToken:
                   path: token
                   audience: provisioning-service
+                  expirationSeconds: 3600
+        {{- end }}
+        {{- if or .Values.productModelAccessUrl .Values.productFeatureFlagsUrl .Values.productSizingKeysUrl }}
+        - name: product-model-access-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: octogee-product-model-access
                   expirationSeconds: 3600
         {{- end }}
         {{- with $productPod.volumes }}

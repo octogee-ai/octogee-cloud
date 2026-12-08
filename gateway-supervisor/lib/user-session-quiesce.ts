@@ -14,7 +14,7 @@ import {
   readAgentSessions,
   readAgentSessionsAtPath,
   resolveOpenClawStateDir,
-} from "./fleet-http-migration.js";
+} from "./fleet-http-migration/index.js";
 import type { GatewayRpcClient, GatewaySessionSummary } from "./gateway-rpc.js";
 
 export interface UserSessionStore {

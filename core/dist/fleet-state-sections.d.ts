@@ -14,12 +14,34 @@ export declare const UNKNOWN_GATEWAY_KUBERNETES: GatewayKubernetesReading;
 export declare function parseFleetStateSections(raw: unknown): FleetStateSection[] | null;
 export declare function platformArtifactHash(artifact: GatewayArtifact | undefined): string | null;
 export declare function latestReleasePayloadHash(transaction: PlatformStateTransaction, root: Stored<GatewayRoot>): Promise<string | null>;
-export type InstalledSharedReleaseReader = (gateway: GatewayRoot, current: ReleasePayload, requested: ReleasePayload) => Promise<boolean>;
+export type InstalledSharedReleaseReader = {
+    (gateway: GatewayRoot, current: ReleasePayload, requested: ReleasePayload): Promise<boolean>;
+    installedPayloadHash?(gateway: GatewayRoot, latest: ReleasePayload): Promise<string | null | undefined>;
+};
+export interface GatewayReleaseSummary {
+    readonly latestRelease: number;
+    readonly liveRelease: number | null;
+    readonly latestPayloadHash: string | null;
+    readonly installedPayloadHash?: string | null;
+    readonly livePayloadHash: string | null;
+    readonly imageTag: string | null;
+    readonly builderImageTag: string | null;
+    readonly gatewayEdgeImageTag: string | null;
+    readonly openclawSourceSha: string | null;
+}
+export declare function readGatewayReleaseRows(gateways: PlatformStateTransaction["gateways"], roots: readonly Stored<GatewayRoot>[]): Promise<{
+    root: Stored<GatewayRoot>;
+    payload: ReleasePayload | null;
+    hash: string | null;
+    verified: boolean;
+    summary: GatewayReleaseSummary;
+}[]>;
 export declare function readSharedReleaseRows(gateways: PlatformStateTransaction["gateways"], roots: readonly Stored<GatewayRoot>[]): Promise<{
     root: Stored<GatewayRoot>;
     payload: ReleasePayload | null;
     hash: string | null;
     verified: boolean;
+    summary: GatewayReleaseSummary;
 }[]>;
 export declare function selectSharedReleases(rows: Awaited<ReturnType<typeof readSharedReleaseRows>>, artifact: GatewayArtifact | undefined, readInstalled?: InstalledSharedReleaseReader): Promise<{
     platformArtifactHash: string | null;
@@ -27,6 +49,9 @@ export declare function selectSharedReleases(rows: Awaited<ReturnType<typeof rea
         [k: string]: string | null;
     };
     platformCurrentSharedGatewayIds: string[];
+    gatewayReleases: {
+        [k: string]: GatewayReleaseSummary;
+    };
 }>;
 export declare function readSharedGatewayAutoscalingOrNull(transaction: PlatformStateTransaction): Promise<import("@octogee/shared/types/shared-gateway-pool").SharedGatewayAutoscalingConfig | null>;
 export interface FleetStateSectionsInput<User extends {

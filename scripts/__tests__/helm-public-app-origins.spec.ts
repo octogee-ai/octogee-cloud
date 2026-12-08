@@ -63,7 +63,6 @@ describe("browser origins reach runtime pods from the environment values", () =>
       SITE_URL: target.siteOrigin,
     });
     expect((rendered["octogee-api"] as { env: Record<string, string> }).env.API_PUBLIC_URL).toBe(target.siteOrigin);
-    expect((rendered.opsAgent as { appUrl?: string }).appUrl).toBe(target.appOrigin);
   });
 
   it("shared chart defaults carry no origins", () => {

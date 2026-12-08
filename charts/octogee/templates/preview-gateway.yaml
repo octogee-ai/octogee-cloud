@@ -2,6 +2,8 @@
 {{- $preview := .Values.previewGateway -}}
 {{- $name := $preview.name | default "preview-gateway" -}}
 {{- $backend := printf "%s-backend" $name -}}
+{{- $backendServiceName := $preview.backendServiceName | default "octogee-api" -}}
+{{- $backendServicePort := int ($preview.backendServicePort | default 3001) -}}
 {{- $host := printf "*.%s" $preview.domain -}}
 apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
@@ -51,11 +53,15 @@ metadata:
 spec:
   type: ClusterIP
   selector:
-    app: octogee-api
+    app: {{ $backendServiceName }}
   ports:
     - name: http
       port: 80
+      {{- if and (eq $backendServiceName "octogee-api") (eq $backendServicePort 3001) }}
       targetPort: http
+      {{- else }}
+      targetPort: {{ $backendServicePort }}
+      {{- end }}
 ---
 apiVersion: networking.gke.io/v1
 kind: GCPBackendPolicy

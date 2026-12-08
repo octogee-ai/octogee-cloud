@@ -71,6 +71,20 @@ describe("createUnmountFromGateway — durable runtime resolution", () => {
     expect(deps.isGatewayAbsent).not.toHaveBeenCalled();
   });
 
+  it("uses retirement evidence only for the suspension of the captured isolated gateway", async () => {
+    const scope = { uid: "owner", deletionId: "deletion" };
+    const deps = mkDeps({
+      resolveGatewayUnmountTarget: vi.fn(async () => null),
+      isInactiveRetiredNativeVmForSuspension: vi.fn(async () => true),
+    });
+    const unmount = createUnmountFromGateway(deps);
+    await expect(unmount("builder-old", "owner")).rejects.toThrow(/no validated serving revision/);
+    await expect(unmount("shared-old", "owner", scope)).rejects.toThrow(/no validated serving revision/);
+    await expect(unmount("builder-old", "owner", scope)).resolves.toBe("skipped-no-live-pod");
+    expect(deps.isInactiveRetiredNativeVmForSuspension).toHaveBeenCalledExactlyOnceWith("builder-old", scope);
+    expect(deps.unmountRpc).not.toHaveBeenCalled();
+  });
+
   it("throws when the gateway has no validated serving revision", async () => {
     const deps = mkDeps({ resolveGatewayUnmountTarget: vi.fn(async () => null) });
     const unmount = createUnmountFromGateway(deps);

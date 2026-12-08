@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import * as os from "node:os";
-import { exportCodexStoreSnapshots, installCodexStoreSnapshots, isCodexDatabase, omitRawCodexDatabases, prepareCodexStoreSnapshots } from "../lib/codex-store-snapshot.js";
+import { exportCodexStoreSnapshots, installCodexStoreSnapshots, isCodexDatabase, isCodexTemporaryDirectory, omitRawCodexDatabases, omitStagedCodexTemporaryFiles, prepareCodexStoreSnapshots } from "../lib/codex-store-snapshot.js";
 import { sourceTransferRsyncArgs } from "../lib/source-transfer-rsync.js";
 
 const roots: string[] = [];
@@ -189,8 +189,11 @@ it("strips unverified received Codex families without touching required OpenClaw
 it("does not export retained Codex temporary helpers while preserving durable homes and workspace context", async () => {
   const f = await fixture();
   const temporary = path.join(f.source, home, "tmp/arg0/codex-arg0l58nfp");
+  const dotTemporary = path.join(f.source, home, ".tmp/plugins/nested");
   await fs.mkdir(temporary, { recursive: true });
+  await fs.mkdir(dotTemporary, { recursive: true });
   await fs.symlink("/usr/local/lib/node_modules/@openai/codex/bin/codex", path.join(temporary, "apply_patch"));
+  await fs.writeFile(path.join(dotTemporary, "scratch.bin"), "scratch");
   for (const name of ["auth.json", "config.toml", "session.jsonl"]) await fs.writeFile(path.join(f.source, home, name), name);
   const context = "customers/alice/.codex/tmp/context.txt";
   await fs.mkdir(path.dirname(path.join(f.source, context)), { recursive: true });
@@ -199,7 +202,15 @@ it("does not export retained Codex temporary helpers while preserving durable ho
   const args = sourceTransferRsyncArgs(sources, "/unused", "unused").filter(arg => arg.startsWith("--exclude="));
   execFileSync("rsync", ["-a", "--relative", ...args, ...sources.map(source => source.path), `${f.target}/`], { cwd: f.source });
   await expect(fs.lstat(path.join(f.target, home, "tmp"))).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(fs.lstat(path.join(f.target, home, ".tmp"))).rejects.toMatchObject({ code: "ENOENT" });
   for (const name of ["auth.json", "config.toml", "session.jsonl"]) expect(await fs.readFile(path.join(f.target, home, name), "utf8")).toBe(name);
   expect(await fs.readFile(path.join(f.target, context), "utf8")).toBe("durable user context");
   expect(await fs.readlink(path.join(temporary, "apply_patch"))).toBe("/usr/local/lib/node_modules/@openai/codex/bin/codex");
+
+  expect(isCodexTemporaryDirectory(`${home}/tmp`)).toBe(true);
+  expect(isCodexTemporaryDirectory(`${home}/.tmp`)).toBe(true);
+  await fs.mkdir(path.join(f.stage, home, "tmp"), { recursive: true });
+  await fs.mkdir(path.join(f.stage, home, ".tmp"), { recursive: true });
+  const omitted = await omitStagedCodexTemporaryFiles(f.stage, f.log);
+  expect([...omitted].sort()).toEqual([`${home}/.tmp`, `${home}/tmp`]);
 });

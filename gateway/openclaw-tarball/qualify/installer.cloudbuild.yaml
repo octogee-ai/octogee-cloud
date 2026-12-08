@@ -1,0 +1,77 @@
+# Installs the exact root and Mattermost pair and builds the Linux full-plugin installer.
+# Submitted by gateway/openclaw-tarball/qualify.mjs installer.
+options:
+  diskSizeGb: 120
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_32
+timeout: 1800s
+substitutions:
+  _SOURCE_SHA: ''
+  _VERSION: ''
+  _REGISTRY: ''
+  _OPENCLAW_OBJECT: ''
+  _OPENCLAW_SHA256: ''
+  _MATTERMOST_OBJECT: ''
+  _MATTERMOST_SHA256: ''
+steps:
+- id: fetch-and-auth
+  name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+  entrypoint: bash
+  env:
+  - 'DOCKER_CONFIG=/docker-auth'
+  - 'REGISTRY=${_REGISTRY}'
+  - 'OPENCLAW_OBJECT=${_OPENCLAW_OBJECT}'
+  - 'OPENCLAW_SHA256=${_OPENCLAW_SHA256}'
+  - 'MATTERMOST_OBJECT=${_MATTERMOST_OBJECT}'
+  - 'MATTERMOST_SHA256=${_MATTERMOST_SHA256}'
+  volumes:
+  - name: docker-auth
+    path: /docker-auth
+  args:
+  - -ec
+  - |
+    bash gateway/openclaw-tarball/qualify/docker-auth.sh
+    bash gateway/openclaw-tarball/qualify/fetch-published-tarballs.sh \
+      "$${OPENCLAW_OBJECT}" gateway/openclaw-tarball/openclaw-fork.tgz "$${OPENCLAW_SHA256}" \
+      "$${MATTERMOST_OBJECT}" gateway/openclaw-tarball/openclaw-mattermost-fork.tgz "$${MATTERMOST_SHA256}"
+  waitFor: ['-']
+- id: extract-npm
+  name: node:24.22.2-bookworm
+  entrypoint: bash
+  args:
+  - -ec
+  - |
+    TARBALL=gateway/openclaw-tarball
+    bash "$$TARBALL/extract-npm.sh" "$$TARBALL/openclaw-fork.tgz"
+    STAGED_NPM=$$(mktemp -d)
+    tar -xzf "$$TARBALL/npm-fork.tgz" -C "$$STAGED_NPM" --strip-components=1
+    node "$$TARBALL/npm-distribution.test.mjs" "$$STAGED_NPM"
+    rm -rf "$$STAGED_NPM"
+  waitFor: ['fetch-and-auth']
+- id: verify-installed-pair
+  name: node:24.22.2-bookworm
+  entrypoint: bash
+  env: ['SOURCE_SHA=${_SOURCE_SHA}', 'VERSION=${_VERSION}', 'SKIP_STAGED_NPM_EXTRACT=1']
+  args: ['gateway/openclaw-tarball/qualify/verify-installed-pair.sh']
+  waitFor: ['extract-npm']
+- id: linux-full-plugin-installer
+  name: docker:29-cli
+  entrypoint: sh
+  env: ['DOCKER_CONFIG=/docker-auth']
+  volumes:
+  - name: docker-auth
+    path: /docker-auth
+  args:
+  - -ec
+  - |
+    docker buildx create --name gateway-refresh-installer --driver docker-container --use
+    docker buildx build \
+      --platform=linux/amd64 \
+      --file=gateway/Dockerfile.base \
+      --target=openclaw-full-plugin-installer \
+      --cache-from="type=registry,ref=${_REGISTRY}/cache/openclaw-refresh-octogee-gateway-base-linux-amd64:buildcache" \
+      --cache-from="type=registry,ref=${_REGISTRY}/cache/openclaw-refresh-installer-linux-amd64:buildcache" \
+      --cache-to="type=registry,ref=${_REGISTRY}/cache/openclaw-refresh-installer-linux-amd64:buildcache,mode=max" \
+      --output=type=cacheonly \
+      .
+  waitFor: ['extract-npm']

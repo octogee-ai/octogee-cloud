@@ -63,6 +63,11 @@ vi.mock("child_process", async () => {
 vi.mock("./internal-fetch", () => ({ internalFetch: vi.fn() }));
 
 import {
+  installUserEntitlements,
+  staticUserEntitlements,
+  userEntitlements,
+} from "@octogee/shared/types/user-entitlements";
+import {
   ISOLATED_CODEX_APP_SERVER,
   applyByotState,
   deriveDesiredByotState,
@@ -70,6 +75,8 @@ import {
   defaultAgentFullAgentList,
   HOUSE_MODEL_DEFAULT_AGENT_TOOLS,
   STANDARD_CODEX_APP_SERVER,
+  platformDefaultAgentModelInputForUser,
+  platformProjectAgentModelForUser,
 } from "./byot-sync.js";
 import {
   triggerSecretsReload,
@@ -212,6 +219,23 @@ describe("user mount configuration projection", () => {
     expect(patch.plugins.entries.codex).toBeNull();
     expect(patch.models.providers["openai-codex"]).toBeNull();
     expect(patch.bindings).toEqual([{ agentId: id }]);
+  });
+
+  it("preserves skill-workshop and disabled codex boot policy without forcing a plugin reload", () => {
+    const current = {
+      plugins: {
+        enabled: true,
+        allow: ["mattermost", "skill-workshop"],
+        entries: {
+          codex: { enabled: false },
+          "skill-workshop": { enabled: true, config: { autonomous: { mode: "off" } } },
+        },
+      },
+    };
+    const patch = userMountConfigPatch(current, {}, "alice", "platform-openrouter/z-ai/glm-5.2") as any;
+    expect(patch.plugins.allow).toContain("skill-workshop");
+    expect(patch.plugins.entries["skill-workshop"]).toEqual({ enabled: true, config: { autonomous: { mode: "off" } } });
+    expect(patch.plugins.entries.codex).toEqual({ enabled: false });
   });
 });
 
@@ -534,14 +558,26 @@ describe("restoreOauthStoreForSlug — post-boot-mount oauth-store materializati
       },
     });
 
+    const nativeHome = mk();
+    const nativePath = path.join(nativeHome, ".claude", ".credentials.json");
+    fs.mkdirSync(path.dirname(nativePath), { recursive: true });
+    fs.writeFileSync(nativePath, "{}");
+    const projectAgent = "octogee-tester-70-proj-demo-coach";
+    seedAgent(oc, projectAgent);
+    writeAuthProfileStore(codexAgentDir(oc, projectAgent), {
+      version: 1, profiles: { "anthropic:claude-cli": { type: "oauth", provider: "claude-cli" } },
+    });
     await restoreOauthStoreForSlug("tester-70", {
       fetchByosubCreds: async () => [
         { provider: "openai", secretName: "byosub-uid-openai", credential: codexBlob() },
       ],
       openclawDir: oc,
-      agentIds: [],
+      agentIds: [projectAgent],
+      claudeCliNativeHomeDir: nativeHome,
     });
 
+    expect(fs.existsSync(nativePath)).toBe(false);
+    expect(readAuthProfileStore(codexAgentDir(oc, projectAgent))).toBeNull();
     const shared = readAuthProfileStore(sharedAuthAgentDir(oc)) as { profiles: Record<string, unknown> };
     expect(shared.profiles["anthropic:claude-cli"]).toBeUndefined();
     expect(shared.profiles["openai:octogee-chatgpt"]).toMatchObject({ access: "acc-1" });
@@ -1034,6 +1070,14 @@ describe("tier-derived agent tools — house_only trims the model-visible tool s
       source: "house-model",
     });
     expect(patch?.agents.list[0].tools).toEqual(HOUSE_MODEL_DEFAULT_AGENT_TOOLS);
+  });
+
+  it("retains gateway tools when a tool-enabled account uses the house model", () => {
+    const patch = byosDefaultAgentConfigPatch({
+      slug: "tester-70", model: "platform-meta/muse-ember-1.0", source: "house-model", inheritTools: true,
+    });
+    expect(patch?.agents.list[0].model).toEqual({ primary: "platform-meta/muse-ember-1.0", fallbacks: [] });
+    expect(patch?.agents.list[0]).not.toHaveProperty("tools");
   });
 
   it("catalog-access (BYOK) entry carries NO tools override — inherits the gateway default", () => {
@@ -1767,7 +1811,7 @@ describe("user OAuth runtime purge", () => {
   });
 
   it("keeps gateway token references when synchronization runs in the sidecar", () => {
-    vi.stubEnv("MM_SITE_URL", "https://mattermost-test.octogee.com");
+    vi.stubEnv("MM_SITE_URL", "https://mattermost-test.example.com");
     vi.stubEnv("FLEET_BROKER_URL", "http://127.0.0.1:3003");
     vi.stubEnv("OCTOGEE_API_SA_TOKEN_PATH", "/var/run/secrets/octogee-api/token");
     vi.stubEnv("CUSTOMERS_DIR", "/home/node/customers");
@@ -1782,7 +1826,7 @@ describe("user OAuth runtime purge", () => {
       ) as any;
 
       expect(patch.plugins.entries["octogee-chat-tools"].config).toEqual({
-        siteUrl: "https://mattermost-test.octogee.com",
+        siteUrl: "https://mattermost-test.example.com",
         brokerUrl: "http://127.0.0.1:3003",
         tokenPath: "${OCTOGEE_API_SA_TOKEN_PATH}",
         customersRoot: "/home/node/customers",
@@ -1918,6 +1962,7 @@ describe("user OAuth runtime purge", () => {
       "octogee-workspace-tools",
       "parallel",
       "openai",
+      "skill-workshop",
     ]);
     expect(patch.plugins.entries.codex).toBeUndefined();
     expect(patch.plugins.entries).not.toHaveProperty("octogee-preview-tools");
@@ -4068,4 +4113,89 @@ it("rewrites platform catalogs without credential markers during user OAuth clea
     expect(providers["platform-vertex"]).toMatchObject({ api: "anthropic-messages", baseUrl: "http://broker.invalid/vertex" });
     expect(providers["platform-vertex"].models).toContainEqual(expect.objectContaining({ id: "claude-sonnet-5" }));
   } finally { vi.unstubAllEnvs(); fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+describe("wire-supplied resolvedPolicy under staticUserEntitlements", () => {
+  const HOUSE_ONLY_POLICY = {
+    modelAccess: "house_only" as const,
+    spendWeekUsd: 1,
+    spendWindowUsd: 1,
+    toolAccess: false,
+    houseFallback: true,
+  };
+
+  it("deriveDesiredByotState, platformDefaultAgentModelInputForUser, and platformProjectAgentModelForUser honor resolvedPolicy", () => {
+    const previous = userEntitlements();
+    installUserEntitlements(staticUserEntitlements);
+    try {
+      const userData = {
+        username: "tester-70",
+        byotActive: false,
+        planInputs: {},
+        resolvedPolicy: HOUSE_ONLY_POLICY,
+        freeTierModelRef: "platform-openai/gpt-5.4-mini",
+        builderAgentDefault: { primary: "anthropic/claude-sonnet-4-6", fallbacks: [] },
+        provisioning: { openclaw: { status: "complete" } },
+      };
+
+      expect(deriveDesiredByotState(userData).defaultAgentModelInput).toEqual({
+        slug: "tester-70",
+        model: "platform-openai/gpt-5.4-mini",
+        source: "house-model",
+      });
+      expect(platformDefaultAgentModelInputForUser("tester-70", userData)).toEqual({
+        slug: "tester-70",
+        model: "platform-openai/gpt-5.4-mini",
+        source: "house-model",
+      });
+      expect(platformProjectAgentModelForUser("tester-70", userData)).toBeNull();
+    } finally {
+      installUserEntitlements(previous);
+    }
+  });
+
+  it("syncByotForUser pins project defaults from wire-supplied resolvedPolicy even under staticUserEntitlements", async () => {
+    const previous = userEntitlements();
+    installUserEntitlements(staticUserEntitlements);
+    try {
+      const applyAgentModelOverrides = vi.fn(async () => false);
+      const applyDefaultAgentModelPatch = vi.fn(async () => false);
+      const applyByotState = vi.fn(async () => false);
+
+      await syncByotForUser(
+        {
+          username: "tester-70",
+          byotActive: false,
+          planInputs: {},
+          resolvedPolicy: HOUSE_ONLY_POLICY,
+          freeTierModelRef: "platform-openai/gpt-5.4-mini",
+          provisioning: { openclaw: { status: "complete" } },
+        },
+        {
+          isIsolatedGateway: () => false,
+          isSharedGateway: () => true,
+          usesLlmBrokerToken: () => true,
+          applyByotState,
+          applyDefaultAgentModelPatch,
+          applyAgentModelOverrides,
+          materializePlatformBrokerSurfaces: async () => false,
+          purgeUserOauthRuntime: async () => ({ changed: false, resetCount: 0 }),
+          logFn: () => {},
+        },
+      );
+
+      expect(applyDefaultAgentModelPatch).toHaveBeenCalledWith({
+        slug: "tester-70",
+        model: "platform-openai/gpt-5.4-mini",
+        source: "house-model",
+      });
+      expect(applyAgentModelOverrides).toHaveBeenCalledWith(
+        "tester-70",
+        undefined,
+        { houseOnly: false, projectAgentDefault: { primary: "platform-openai/gpt-5.4-mini", fallbacks: [] } },
+      );
+    } finally {
+      installUserEntitlements(previous);
+    }
+  });
 });

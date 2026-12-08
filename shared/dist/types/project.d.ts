@@ -74,6 +74,7 @@ export interface Project {
     provisioningError?: string | null;
     pendingVisibility?: ProjectVisibility | null;
     giteaRepoName: string | null;
+    giteaRepoId?: number | null;
     repoSource?: ProjectRepoSource | null;
     /** Owner-controlled: should this project be checked out on the user's gateway?
      *  Distinct from provisioningState, which is the server's record of what provisioning
@@ -96,3 +97,22 @@ export interface Project {
 }
 export declare const PROJECT_AGENT_WORKSPACE_PARTS: readonly [".system", "project-coaches"];
 export declare const PROJECT_AGENT_REPO = "project_coaches";
+export type CheckoutRepository = {
+    readonly kind: 'repository';
+    readonly id: number;
+} | {
+    readonly kind: 'unrecorded-project';
+} | {
+    readonly kind: 'project-checkpoint';
+} | {
+    readonly kind: 'github-checkout';
+} | {
+    readonly kind: 'workspace';
+};
+export declare function isGiteaRepositoryId(value: unknown): value is number;
+export declare function giteaProjectCheckoutRepository(giteaRepoId: unknown): CheckoutRepository;
+export declare function parseCheckoutRepository(value: unknown): CheckoutRepository | null;
+export declare function projectCheckoutRepository(project: {
+    giteaRepoId?: unknown;
+    repoSource?: unknown;
+}): CheckoutRepository;

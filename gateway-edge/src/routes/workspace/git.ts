@@ -192,6 +192,12 @@ function respondGitError(res: Response, err: WorkspaceGitError): void {
       logger.warn("workspace-git: git command failed", { status: err.status, stderr: err.stderr });
       res.status(500).json({ error: "git command failed", code: err.code, status: err.status });
       return;
+    case "REPOSITORY_MISMATCH":
+      logger.error("workspace-git: checkout belongs to another repository; nothing was written", {
+        code: err.code, cwd: err.cwd, expectedRepositoryId: err.expected, recordedRepositoryId: err.recorded,
+      });
+      res.status(409).json({ error: "checkout belongs to another repository", code: err.code });
+      return;
     case "INTERNAL":
       logger.error("workspace-git: internal error", { message: err.message });
       res.status(500).json({ error: "internal error", code: err.code });
@@ -350,7 +356,7 @@ const gitCommitHandler: AuthorizedHandler = async (req, res, _next, target) => {
       }
       const mutation = await runWorkspaceGitMutation(
         dir,
-        () => gitCommit(dir, { message, author: target.commitAuthor }),
+        () => gitCommit(dir, { message, author: target.commitAuthor, repository: target.repository }),
       );
       if (!mutation.ok) {
         respondGitError(res, mutation.error);
@@ -385,7 +391,7 @@ const gitPushHandler: AuthorizedHandler = async (req, res, _next, target) => {
       }
       const mutation = await runWorkspaceGitMutation(
         dir,
-        () => gitPush(dir, { branch }),
+        () => gitPush(dir, { branch, repository: target.repository }),
       );
       if (!mutation.ok) {
         respondGitError(res, mutation.error);

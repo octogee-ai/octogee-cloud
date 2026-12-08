@@ -18,11 +18,11 @@ on Google Compute Engine.
 | Path | What it is |
 | --- | --- |
 | [`image/`](image/README.md) | The reproducible VM image build: `build.sh`, the in-guest `pipeline.sh` and `customize.sh`, the boot test `test.sh`, the guest overlay in `image/rootfs/` (systemd units, Chromium policy, SSH key installer), and Python tests for the overlay's scripts |
-| `rootfs/` | The desktop session scripts and assets the VM image and the container recipe share: `octo-desktop-session`, `octo-desktop-control` (the control API), `octo-desktop-browser`, `octo-desktop-style`, and the session's themes and plugins under `rootfs/usr/share/omarchy/octo-desktop/` |
+| `rootfs/` | The desktop session scripts and assets the VM image and the development container share: `octo-desktop-session`, `octo-desktop-control` (the control API), `octo-desktop-browser`, `octo-desktop-style`, and the session's themes and plugins under `rootfs/usr/share/omarchy/octo-desktop/` |
 | `acceptance/` | Acceptance scripts run against a booted desktop: accessibility, browser, native computer use, resize |
-| `Dockerfile`, `docker-compose*.yml`, `measure.sh` | A container recipe that runs the same session in Docker, for development and measurement |
+| `Dockerfile`, `docker-compose*.yml`, `measure.sh` | The [development container](docs/development-container.md): the same session in Docker, for development and measurement |
 | `hobby/` | A separate experiment: an X11 desktop inside the isolated gateway image under gVisor, with its benchmark |
-| [`docs/container-recipe.md`](docs/container-recipe.md) | Working notes from the spike that led to the image: the container recipe, the Control UI panels, the browser and computer acceptance, the control API and measurements |
+| [`docs/session.md`](docs/session.md) | The desktop session: the Control UI panels, the control API, Chromium, and the OpenClaw browser and computer acceptance |
 
 ## How it runs
 
@@ -34,8 +34,8 @@ home disk at `/srv/octogee`, start Docker and the desktop, and start
 `octo-gateway-agent.service`. That service waits for the `gateway-id`,
 `gateway-image` and `octogee-api-url` metadata, pulls the gateway image with
 the VM's service account, and runs the VM gateway agent
-([`gateway-supervisor/entrypoints/vm-gateway-agent.ts`](../gateway-supervisor/entrypoints/vm-gateway-agent.ts),
-[`gateway-supervisor/lib/vm-gateway-agent/`](../gateway-supervisor/lib/vm-gateway-agent/)) from that
+([`vm-gateway-agent/`](../vm-gateway-agent/), which the gateway image carries at
+`/octogee/scripts/lib/vm-gateway-agent/`) from that
 image against the host Docker socket. The agent runs the gateway and
 gateway-edge containers. [`image/README.md`](image/README.md#what-runs-on-the-vm-at-boot)
 lists every unit.
@@ -50,7 +50,8 @@ the agent's computer and browser tools.
 | Peer | Over | For |
 | --- | --- | --- |
 | The Compute Engine metadata server | HTTP | Gateway identity, image and API address, SSH keys, the restore gate |
-| The container registry | Docker, with the VM's service account | The gateway and gateway-edge images |
+| The container registry | Docker, with the registry's [credential provider](image/README.md#registry-credentials) | The gateway and gateway-edge images |
+| Secret Manager | HTTPS, with the VM's service account | The pull credential of a `secret-ref` registry |
 | The platform services | The [VM bridge](../vm-bridge/README.md)'s internal load balancer | The platform API, the LLM broker, the npm cache proxy, Mattermost and Gitea, reached by the gateway containers |
 | Object storage | Signed URLs from the platform API's fleet broker | Home checkpoints, so a replaced VM restores the user's home |
 
@@ -76,9 +77,13 @@ desktop/image/test.sh --project <project> --image <candidate-name> --stop-start
 `build.sh` needs the isolated gateway and gateway-edge images by digest in
 `OCTOGEE_DESKTOP_GATEWAY_IMAGE` and `OCTOGEE_DESKTOP_EDGE_IMAGE`, and preloads
 them onto the boot disk. They must come from the registry named in
-`OCTOGEE_DESKTOP_REGISTRY` (default `ghcr.io/octogee-ai/octogee-cloud`). The VM
-gets credentials only for a Google registry. Other registries must allow
-anonymous pulls.
+`OCTOGEE_DESKTOP_REGISTRY` (default `ghcr.io/octogee-ai/octogee-cloud`). A
+Google registry pulls with the VM's identity. A private registry outside Google
+pulls with the `username:password` in the Secret Manager secret version named
+by `OCTOGEE_DESKTOP_REGISTRY_SECRET`, offered to that registry's host only.
+Any other registry pulls anonymously.
+[Registry credentials](image/README.md#registry-credentials) describes the
+providers.
 [`image/README.md`](image/README.md) covers the build
 steps, the pins, acceptance and publication to the image family.
 
@@ -91,7 +96,14 @@ npx vitest run __tests__/desktop-*.spec.ts __tests__/vm-gateway-agent
 ```
 
 Those specs run the Python tests under `image/` with `python3` and check the
-session scripts and image build scripts.
+session scripts and image build scripts. The VM agent's own specs run in its
+package:
+
+```bash
+cd vm-gateway-agent
+npm ci
+npm test
+```
 
 To run the session in Docker on an x86_64 Linux host:
 
@@ -100,5 +112,5 @@ cd desktop
 OCTO_COMPOSITOR=labwc docker compose up --build
 ```
 
-[`docs/container-recipe.md`](docs/container-recipe.md#run) explains the
-compositor choice and the ports.
+[The development container guide](docs/development-container.md) explains the
+compositor choice, the ports and how it differs from the VM.

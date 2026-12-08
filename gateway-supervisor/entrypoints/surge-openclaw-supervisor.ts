@@ -14,16 +14,15 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 
+import { createSurgeOpenClawProcessGate, surgeOpenClawGatePhase } from "../lib/surge-openclaw-process-gate.js";
 import {
-  createSurgeOpenClawProcessGate,
-  surgeOpenClawGatePhase,
   isSurgeOpenClawProcessSupervisorAction,
   surgeOpenClawProcessActionNamesMigration,
   surgeOpenClawProcessSocketPath,
   type SurgeOpenClawProcessGateState,
   type SurgeOpenClawProcessRequest,
   type SurgeOpenClawProcessSupervisorRequest,
-} from "../lib/surge-openclaw-process-gate.js";
+} from "@octogee/shared/server/surge-openclaw-process";
 import { createSurgeReadinessGate } from "../lib/surge-readiness.js";
 import { prepareOpenClawSqliteJournals } from "../lib/openclaw-sqlite-journal-preflight.js";
 import { prepareGatewayStateStore } from "../lib/gateway-state-store-preparation.js";
@@ -60,6 +59,8 @@ export interface StartSurgeOpenClawSupervisorOptions {
   stopGraceMs?: number;
   readinessReleased?: () => Promise<boolean>;
   prelaunchBoot?: boolean;
+  durableRebuildHeld?: true;
+  assertDurableRebuildPromoted?: () => Promise<void>;
   preparePrelaunch?: (assertHeld: () => Promise<void>) => Promise<void>;
   assertPrelaunchAuthority?: () => Promise<void>;
   prepareSystemStore?: (assertStopped: () => Promise<void>) => Promise<void>;
@@ -639,6 +640,12 @@ function logBootGateDecision(opts: StartSurgeOpenClawSupervisorOptions, prior: S
     + `prelaunchBoot=${Boolean(opts.prelaunchBoot)} activation=${opts.activationMigrationId ?? "none"} hold=${hold}`);
 }
 
+function matchesBootActivation(opts: StartSurgeOpenClawSupervisorOptions, prior: SurgeOpenClawProcessGateState | null): boolean {
+  if (!opts.activationMigrationId || prior?.podUid !== opts.podUid) return false;
+  if (prior.role === "target") return prior.migrationId === opts.activationMigrationId;
+  return prior.role === "normal" && prior.terminalTarget?.migrationId === opts.activationMigrationId;
+}
+
 async function initializeBootGate(input: {
   opts: StartSurgeOpenClawSupervisorOptions; gate: ReturnType<typeof createSurgeOpenClawProcessGate>;
   readiness: ReturnType<typeof createSurgeReadinessGate>; readinessReleased: () => Promise<boolean>;
@@ -646,18 +653,18 @@ async function initializeBootGate(input: {
 }): Promise<SurgeOpenClawProcessGateState> {
   const { opts, gate, readiness, readinessReleased, reapOrphanedOpenClaw } = input;
   const prior = await gate.read();
-  const matchingActivation = opts.activationMigrationId && prior?.podUid === opts.podUid &&
-    ((prior.role === "target" && prior.migrationId === opts.activationMigrationId) ||
-     (prior.role === "normal" && prior.terminalTarget?.migrationId === opts.activationMigrationId));
-  const holdForPrelaunch = opts.prelaunchBoot || (opts.activationMigrationId && !matchingActivation);
+  const matchingActivation = matchesBootActivation(opts, prior);
+  const holdForPrelaunch = opts.durableRebuildHeld || opts.prelaunchBoot || (opts.activationMigrationId && !matchingActivation);
   if (holdForPrelaunch) {
     await readiness.hold();
     await reapOrphanedOpenClaw();
   }
-  const released = await readinessReleased();
+  const released = !opts.durableRebuildHeld && await readinessReleased();
   logBootGateDecision(opts, prior, released, Boolean(holdForPrelaunch));
   let initial = await gate.ensure({ podUid: opts.podUid, readinessReleased: released });
-  if (holdForPrelaunch && !matchingActivation) initial = await gate.holdPrelaunch({ podUid: opts.podUid });
+  if (holdForPrelaunch && !matchingActivation && (!opts.durableRebuildHeld || initial.role !== "target")) {
+    initial = await gate.holdPrelaunch({ podUid: opts.podUid });
+  }
   if (opts.prelaunchBoot) {
     if (!opts.preparePrelaunch) throw new Error("Isolated prelaunch config preparation is unavailable");
     const assertHeld = async () => {
@@ -747,6 +754,15 @@ function createInitialStartRecovery(input: {
     }
   };
   return { cancel: () => { cancelled = true; }, recover };
+}
+
+async function resumeSourceProcess(
+  gate: ReturnType<typeof createSurgeOpenClawProcessGate>, podUid: string,
+  input: SurgeOpenClawProcessRequest, startChild: () => Promise<SurgeOpenClawProcessGateState>,
+): Promise<SurgeOpenClawProcessGateState> {
+  await gate.resumeSource({ ...input, podUid });
+  await startChild();
+  return gate.settle({ podUid });
 }
 
 export async function startSurgeOpenClawSupervisor(
@@ -885,7 +901,14 @@ export async function startSurgeOpenClawSupervisor(
     stopChild,
   });
 
+  const assertNormalStartAuthorized = async () => {
+    if (!opts.durableRebuildHeld) return;
+    if (!opts.assertDurableRebuildPromoted) throw new Error("Durable rebuild candidate requires signed restore");
+    await opts.assertDurableRebuildPromoted();
+  };
+
   const permitNormal = async (awaitReady: boolean): Promise<SurgeOpenClawProcessGateState> => {
+    await assertNormalStartAuthorized();
     const permitted = await gate.permitNormal({ podUid: opts.podUid });
     if (awaitReady) return startChild(true);
     if (!child) {
@@ -902,12 +925,6 @@ export async function startSurgeOpenClawSupervisor(
     return gate.markHeld({ podUid: opts.podUid });
   };
 
-  const resume = async (input: SurgeOpenClawProcessRequest): Promise<SurgeOpenClawProcessGateState> => {
-    await gate.resumeSource({ ...input, podUid: opts.podUid });
-    await startChild();
-    return gate.settle({ podUid: opts.podUid });
-  };
-
   const migrationHandlers: Record<
     "hold" | "rehold" | "rehold-released-target" | "claim" | "finalize-cancellation" | "release-target" | "hydrate" | "permit" | "unreserve" | "resume",
     (input: SurgeOpenClawProcessRequest) => Promise<SurgeOpenClawProcessGateState>
@@ -921,7 +938,7 @@ export async function startSurgeOpenClawSupervisor(
     hydrate: (input) => gate.hydrateTarget({ ...input, podUid: opts.podUid }),
     permit: async (input) => { await gate.permitTarget({ ...input, podUid: opts.podUid }); return startChild(); },
     unreserve: (input) => gate.unreserveTarget({ ...input, podUid: opts.podUid }),
-    resume,
+    resume: (input) => resumeSourceProcess(gate, opts.podUid, input, startChild),
   };
 
   const readinessReleased = opts.readinessReleased ?? (() => readiness.released());
@@ -944,7 +961,7 @@ export async function startSurgeOpenClawSupervisor(
   // A gate read must never queue behind a start or stop; the readiness probe
   // calls it while a permit holds the lane.
   const initialStart = createInitialStartRecovery({ log: opts.log, sleep, signal: shutdown.signal, runSerial,
-    restart: async () => { await gate.permitNormal({ podUid: opts.podUid }); await startChild(); } });
+    restart: async () => { await assertNormalStartAuthorized(); await gate.permitNormal({ podUid: opts.podUid }); await startChild(); } });
   const server = createServer(supervisorRequestListener(serializedGateRequests({ dispatch, runSerial, cancelInitialStart: initialStart.cancel, log: opts.log }), opts.log));
   await new Promise<void>((resolve, reject) => {
     server.once("error", reject);
@@ -983,6 +1000,7 @@ export function createSurgeOpenClawBootWatcher(input: {
 
 export interface UserBootMode {
   prelaunchBoot: boolean;
+  durableRebuildHeld?: true;
   activationMigrationId?: string;
   userAuthorityKey?: string;
 }
@@ -1001,6 +1019,7 @@ export async function userBootMode(input: {
   if (identity.state !== "claimed" || !identity.bootMode) throw new Error("Native user boot mode is unavailable");
   return {
     prelaunchBoot: identity.bootMode === "prelaunch",
+    ...(identity.bootMode === "durable-rebuild-held" ? { durableRebuildHeld: true } : {}),
     ...(identity.activationMigrationId ? { activationMigrationId: identity.activationMigrationId } : {}),
     userAuthorityKey: userAllocationKey(identity),
   };
@@ -1049,7 +1068,9 @@ async function main(): Promise<void> {
   });
   const { readBootMode, readAllocationAuthority } = userAuthorityReaders({
     env: process.env,
-    readIdentity: (opts) => createFleetBrokerClient(gatewayId, revisionId).builderIdentity(opts),
+    readIdentity: (opts) => createFleetBrokerClient(gatewayId, revisionId).builderIdentity(
+      process.env.GATEWAY_RUNTIME_KIND === "gce-vm" ? { ...opts, durableRebuildHeld: true } : opts,
+    ),
   });
   const boot = await readBootMode();
   await recoverIsolatedPodGatewayLocks({
@@ -1065,6 +1086,12 @@ async function main(): Promise<void> {
     log,
     bootWatcher,
     ...boot,
+    assertDurableRebuildPromoted: async () => {
+      const current = await readBootMode();
+      if (current.durableRebuildHeld || !boot.userAuthorityKey || current.userAuthorityKey !== boot.userAuthorityKey) {
+        throw new Error("Durable rebuild candidate requires signed restore");
+      }
+    },
     prepareSystemStore: (assertStopped) => prepareUserSystemStore({ root: openclawDir, assertCurrent: assertStopped, log,
       readAuthority: readAllocationAuthority }),
     assertPrelaunchAuthority: async () => {

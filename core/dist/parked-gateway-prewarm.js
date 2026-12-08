@@ -1,3 +1,4 @@
+import { builderHasDurableReleaseSelection } from "./environment-builder-rollout.js";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { activeParkedPrewarmGatewayIds, PARKED_PREWARM_KIND, parkedPrewarmInput, latestGuestReleaseRequest } from "./isolated-gateway-lifecycle/prewarm.js";
 import { GUEST_RELEASE_MODE, guestReleaseImagesMatch, guestReleaseInstalled } from "./isolated-gateway-lifecycle/guest-release.js";
@@ -73,9 +74,16 @@ async function replacingParkedOwnerSource(tx, request, owner) {
     const scaler = await tx.controllerState.sharedPoolScaler.get();
     return scaler?.replacements.some(replacement => replacement.sourceGatewayId === source) === true;
 }
+function pendingGuestRelease(relevant, input) {
+    const latest = latestGuestReleaseRequest(relevant, input);
+    const active = latest?.status === "pending" || latest?.status === "running";
+    const duplicate = active && guestReleaseImagesMatch(parkedPrewarmInput(latest).payload, input.payload) ? latest.id : undefined;
+    return { latest, active, duplicate };
+}
 function enqueueGuestRelease(store, request) {
     const { gatewayId, uid, payload, createdBy } = request;
     const origin = "sourceSha" in request ? { sourceSha: request.sourceSha } : { demandSource: request.demandSource };
+    const environmentRollout = "environmentRollout" in request && request.environmentRollout === true;
     return store.transaction({ label: "isolated-gateway.enqueue-guest-release" }, async (tx) => {
         const [root, owner, runtime] = await Promise.all([
             tx.gateways.roots.get(gatewayId), tx.users.records.get(uid), tx.fleetRegistry.get(gatewayId),
@@ -83,15 +91,17 @@ function enqueueGuestRelease(store, request) {
         if (!guestReleaseRootMatches(root, owner, uid)) {
             return { status: "ineligible", reason: "parked owner, allocation or home custody changed" };
         }
-        const input = { uid, gatewayId, generation: root.allocation.generation, ...origin, mode: GUEST_RELEASE_MODE, payload };
+        if (environmentRollout && await builderHasDurableReleaseSelection(tx, uid)) {
+            return { status: "ineligible", reason: "Builder has an accepted durable release selection" };
+        }
+        const input = { uid, gatewayId, generation: root.allocation.generation, ...origin, mode: GUEST_RELEASE_MODE, payload,
+            ...(environmentRollout ? { environmentRollout: true } : {}) };
         parkedPrewarmInput({ input });
         const history = await tx.journal.operations.listForUid(uid, { kind: PARKED_PREWARM_KIND });
         const relevant = history.filter(op => op.gatewayId === gatewayId && op.input.generation === input.generation);
-        const latest = latestGuestReleaseRequest(relevant, input);
-        const active = latest?.status === "pending" || latest?.status === "running";
-        if (active && guestReleaseImagesMatch(parkedPrewarmInput(latest).payload, payload)) {
-            return { status: "queued", operationId: latest.id };
-        }
+        const { latest, active, duplicate } = pendingGuestRelease(relevant, input);
+        if (duplicate)
+            return { status: "queued", operationId: duplicate };
         const prewarming = activeParkedPrewarmGatewayIds(relevant).has(gatewayId);
         if (root.desiredStatus !== "paused" && (root.desiredStatus !== "running" || !prewarming)) {
             return { status: "ineligible", reason: "gateway is no longer parked" };

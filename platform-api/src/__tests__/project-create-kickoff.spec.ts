@@ -67,7 +67,11 @@ it("queues the kickoff of a UI project when a delivery intent store is installed
 
   await create();
 
-  expect(h.docs.get(PROJECT)!.agent).toMatchObject({ kickoff: { status: "pending" } });
+  expect(h.docs.get(PROJECT)).toMatchObject({
+    name: "Orbit",
+    tagline: "Ship it",
+    agent: { kickoff: { status: "pending" } },
+  });
   expect(h.logger.warn).not.toHaveBeenCalledWith(expect.stringContaining("Kickoff skipped"));
 });
 

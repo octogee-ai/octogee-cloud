@@ -1,7 +1,11 @@
+import { userEntitlements } from '@octogee/shared/types/user-entitlements';
+import { userAccountFromData, noUserAccounts } from '@octogee/core/user-account';
+import { installUserAccounts } from '@octogee/core/identity/user-accounts';
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import request from 'supertest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import type { ProductModelAccessReader } from '../lib/product-model-access.js';
 import { createOpenClawRuntimeBrokerRoutes } from './openclaw-runtime-broker.js';
 import { createDocumentFixtureStore } from '@octogee/core-testing/journal-store';
 import { createTenantEnforcementMiddleware } from '../middleware/tenant-enforcement.js';
@@ -21,6 +25,7 @@ function harness(
   payloadPatch: Record<string, unknown> = {},
   ownerGateway = gatewayId,
   tenant: Express.Request['boundTenant'] = { kind: 'gateway', gatewayId, ownerUid: 'owner' },
+  readProductModelAccess?: ProductModelAccessReader,
 ) {
   const { gatewayId: _, ...payload } = scope;
   const ticket = { uid: 'member', gatewayId, purpose: 'openclaw-ws', expiresAt: Date.now() + 30_000, payload: { ...payload, ...payloadPatch } };
@@ -39,12 +44,13 @@ function harness(
     enforceWhen: req => req.path === conversationAccessPath || req.path === runControlPath,
     onAccess: () => {},
   }));
-  app.use('/internal/openclaw', createOpenClawRuntimeBrokerRoutes({ store, readSizingKey: async () => null }));
+  app.use('/internal/openclaw', createOpenClawRuntimeBrokerRoutes({ store, readSizingKey: async () => null, readProductModelAccess }));
   const ticketWrites = () => docs.writes.filter((write) => write.path.startsWith('gatewayTickets/'));
   return {
     ticketWrites,
     post: () => request(app).post('/internal/openclaw/ws/redeem').send({ ticketId: 'ticket', purpose: 'openclaw-ws' }),
     access: () => request(app).post(conversationAccessPath).send({ uid: 'member', channelId: scope.channelId, threadRootPostId }),
+    modelAccess: (uid: string) => request(app).post(conversationAccessPath).send({ uid, channelId: scope.channelId, includeModelAccess: true }),
     runControl: (actor: { senderId?: string; uid?: string; gatewayId?: string }) => request(app).post(runControlPath).send({ ...actor, channelId: scope.channelId }),
   };
 }
@@ -74,6 +80,48 @@ describe('channel-scoped native Activity authority', () => {
     authorize.mockResolvedValueOnce(null); expect((await h.access()).status).toBe(403);
     const platform = harness({}, gatewayId, { kind: 'platform', actor: 'cron' });
     expect((await platform.access()).status).toBe(403);
+  });
+  it('discloses the model lock only to the owner and lifts it for catalog access', async () => {
+    const h = harness();
+    const policy = userEntitlements();
+    const defaults = policy.policy({});
+    const get = vi.fn(async (uid: string) => userAccountFromData(uid, {}));
+    installUserAccounts({ ...noUserAccounts, get });
+    const resolve = vi.spyOn(policy, 'policy');
+    try {
+      await h.modelAccess('member').expect(403);
+      expect(get).not.toHaveBeenCalled();
+      get.mockRejectedValueOnce(new Error('unavailable'));
+      const unavailable = await h.modelAccess('owner').expect(503);
+      expect(unavailable.body).toMatchObject({ ...scope, error: 'model_access_unavailable' });
+      resolve.mockReturnValue({ ...defaults, modelAccess: 'house_only' });
+      expect((await h.modelAccess('owner').expect(200)).body.lockedModel).toEqual({ ref: expect.any(String), label: expect.any(String) });
+      resolve.mockReturnValue({ ...defaults, modelAccess: 'catalog' });
+      expect((await h.modelAccess('owner').expect(200)).body.lockedModel).toBeNull();
+    } finally {
+      resolve.mockRestore();
+      installUserAccounts(noUserAccounts);
+    }
+  });
+  it('uses current hosted allowance only for authorized owner model requests and fails closed', async () => {
+    const get = vi.fn(async (uid: string) => userAccountFromData(uid, {}));
+    const hosted = vi.fn<ProductModelAccessReader>()
+      .mockResolvedValueOnce('house_only')
+      .mockResolvedValueOnce('catalog')
+      .mockRejectedValueOnce(new Error('unavailable'));
+    const h = harness({}, gatewayId, undefined, hosted);
+    installUserAccounts({ ...noUserAccounts, get });
+    try {
+      await h.access().expect(200);
+      await h.modelAccess('member').expect(403);
+      expect(hosted).not.toHaveBeenCalled();
+      expect((await h.modelAccess('owner').expect(200)).body.lockedModel).toEqual({ ref: expect.any(String), label: expect.any(String) });
+      expect((await h.modelAccess('owner').expect(200)).body.lockedModel).toBeNull();
+      expect((await h.modelAccess('owner').expect(503)).body.error).toBe('model_access_unavailable');
+      expect(hosted.mock.calls).toEqual([['owner'], ['owner'], ['owner']]);
+    } finally {
+      installUserAccounts(noUserAccounts);
+    }
   });
   it('binds run controls to the calling gateway and the verified Mattermost identity', async () => {
     const h = harness();

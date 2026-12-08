@@ -11,6 +11,7 @@ import {
   type WorkspaceGitError,
 } from "../workspace/workspace-git.js";
 import { isValidProjectId } from "@octogee/shared/types/identity";
+import type { CheckoutRepository } from "@octogee/shared/types/project";
 import { resolveCommitAuthor } from "../workspace/route-helpers.js";
 import { logger } from "../http/logging.js";
 import { verifyWorkspaceCommitProofViaBroker } from "../internal-brokers/workspace-commit-proof-broker.js";
@@ -88,9 +89,9 @@ router.post("/commit", clientRequestLimit(1200, true), async (req: Request, res:
   }
   const { agentId, slug, project, message } = parsed;
 
-  let authorized: boolean;
+  let repository: CheckoutRepository | null;
   try {
-    authorized = await verifyWorkspaceCommitProofViaBroker(req, { agentId, slug, project });
+    repository = await verifyWorkspaceCommitProofViaBroker(req, { agentId, slug, project });
   } catch (error) {
     logger.warn(
       `internal/workspace/commit: identity proof lookup failed slug=${slug}: ${error instanceof Error ? error.message : String(error)}`,
@@ -98,7 +99,7 @@ router.post("/commit", clientRequestLimit(1200, true), async (req: Request, res:
     res.status(503).json({ error: "Agent identity verification temporarily unavailable.", code: "PROOF_UNAVAILABLE" });
     return;
   }
-  if (!authorized) {
+  if (!repository) {
     logger.warn(`internal/workspace/commit: rejected agent identity proof slug=${slug}`);
     res.status(403).json({ error: "Agent identity proof rejected.", code: "PROOF_REJECTED" });
     return;
@@ -138,6 +139,7 @@ router.post("/commit", clientRequestLimit(1200, true), async (req: Request, res:
   const r = await commitAndPushWorkspace(dir, {
     message,
     author,
+    repository,
     beforeCommit: async () => {
       if (githubProject) return { ok: true };
       const diverted = await divertBinaries(dir, slug, project);
@@ -162,6 +164,13 @@ router.post("/commit", clientRequestLimit(1200, true), async (req: Request, res:
         code: r.error.code,
         paths: r.error.paths,
       });
+      return;
+    }
+    if (r.error.code === "REPOSITORY_MISMATCH") {
+      logger.error(
+        `internal/workspace/commit: checkout belongs to another repository slug=${slug} project=${project} expected=${r.error.expected} recorded=${r.error.recorded}`,
+      );
+      res.status(409).json({ error: "The project checkout belongs to another repository; nothing was saved.", code: r.error.code });
       return;
     }
     logger.warn(

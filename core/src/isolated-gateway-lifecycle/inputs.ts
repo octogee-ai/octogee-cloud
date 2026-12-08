@@ -1,5 +1,6 @@
 import { builderActivateOperationId } from "@octogee/shared/types/isolated-operation-ids";
 import type { SizingTier } from "@octogee/shared/types/sizing";
+import type { GatewayArtifact } from "../gateway-live-release.js";
 import { runNormalFleetMutation, type NormalFleetMutationInput } from "../normal-fleet-mutation.js";
 import type { SizingKeyReader } from "../sizing-key.js";
 import type { PlacementOwnerFence } from "../placement-automation-owner.js";
@@ -74,6 +75,8 @@ export interface AllocateIsolatedGatewayInput {
   sizingKey: string;
   sizingTier: SizingTier;
   parkedGateway?: { gatewayId: string; generation: number };
+  sourceSha?: string;
+  targetArtifact?: GatewayArtifact;
 }
 
 export interface SizingKeyTransitionInput {

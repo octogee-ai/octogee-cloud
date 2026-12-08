@@ -16,6 +16,7 @@ export interface UserActivationLease {
     readonly sourceGatewayId?: string;
     readonly sourceAssignmentEpoch?: number;
     readonly lastActiveAt?: number | null;
+    readonly recoveryReadyAt?: number;
     readonly [field: string]: unknown;
 }
 export interface ActivationLeaseFence {
@@ -177,6 +178,8 @@ export interface PlatformUserRecord {
     readonly activationLease: UserActivationLease | null;
     readonly fences: UserFences;
     readonly home: UserHomeState;
+    readonly displayName?: string | null;
+    readonly avatarObjectPath?: string | null;
     readonly scheduleCheckpoint?: UserScheduleCheckpoint;
     readonly workspaceCheckpoint?: UserWorkspaceCheckpoint;
 }
@@ -204,6 +207,8 @@ export interface UserPatch {
     };
     readonly accountLifecycle?: Clearable<AccountLifecycle>;
     readonly home?: RecordPatch<UserHomeState>;
+    readonly displayName?: Clearable<string | null>;
+    readonly avatarObjectPath?: Clearable<string | null>;
     readonly scheduleCheckpoint?: Clearable<UserScheduleCheckpoint>;
     readonly workspaceCheckpoint?: Clearable<UserWorkspaceCheckpoint>;
 }
@@ -413,6 +418,7 @@ export interface SubscriptionFlowRecord {
 export type NewSubscriptionFlow = Omit<SubscriptionFlowRecord, "consumedAt" | "captureClaimId" | "captureClaimedAt" | "modelPinnedAt">;
 export type SubscriptionFlowProgress = Partial<Pick<SubscriptionFlowRecord, "consumedAt" | "captureClaimId" | "captureClaimedAt" | "modelPinnedAt">>;
 export interface SubscriptionFlowsRepository {
+    deleteForProvider(uid: string, provider: SubscriptionProvider): Promise<void>;
     get(flowId: string): Promise<Stored<SubscriptionFlowRecord> | null>;
     create(flow: NewSubscriptionFlow): Promise<void>;
     update(flowId: string, progress: SubscriptionFlowProgress): Promise<void>;

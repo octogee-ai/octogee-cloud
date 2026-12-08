@@ -29,7 +29,7 @@ const h = vi.hoisted(() => ({
     coachUserId: "agent-mm",
   } as ProjectUpdate | null,
   mmApi: vi.fn(),
-  provisionProjectRepo: vi.fn(),
+  provisionProjectRepoResult: vi.fn(),
   provisionProjectAgent: vi.fn(),
   logger: {
     error: vi.fn(),
@@ -95,7 +95,7 @@ vi.mock("../lib/mattermost.js", () => ({
 }));
 
 vi.mock("../routes/projects/provisioning.js", () => ({
-  provisionProjectRepo: (...args: unknown[]) => h.provisionProjectRepo(...args),
+  provisionProjectRepoResult: (...args: unknown[]) => h.provisionProjectRepoResult(...args),
 }));
 
 vi.mock("../lib/project-agent-service.js", () => ({
@@ -162,7 +162,7 @@ beforeEach(() => {
     if (method === "POST" && path === "/channels/channel-1/members") return { ok: true };
     throw new Error(`unexpected Mattermost call: ${method ?? "GET"} ${path}`);
   });
-  h.provisionProjectRepo.mockReset().mockResolvedValue(null);
+  h.provisionProjectRepoResult.mockReset().mockResolvedValue({ created: false, repositoryId: 42, error: null });
   installProjectStarterFiles(PLATFORM_RECIPE_STARTER_FILES);
   h.provisionProjectAgent.mockReset().mockResolvedValue({ status: 200, body: { success: true } });
   h.logger.error.mockReset();
@@ -186,7 +186,7 @@ describe("POST /api/projects/:wid/:pid/retry-provisioning", () => {
     expect(h.mmApi).toHaveBeenCalledWith("/channels/channel-1/members", "POST", { user_id: "owner-mm" });
     expect(h.mmApi).not.toHaveBeenCalledWith("/channels/channel-1/members", "POST", { user_id: "agent-mm" });
     expect(h.provisionProjectAgent).toHaveBeenCalledWith({ uid: "owner-1", workspaceId: "mira" }, "orbit");
-    expect(h.provisionProjectRepo).toHaveBeenCalledWith({
+    expect(h.provisionProjectRepoResult).toHaveBeenCalledWith({
       workspaceId: "mira",
       slug: "orbit",
       name: "Orbit",
@@ -211,6 +211,7 @@ describe("POST /api/projects/:wid/:pid/retry-provisioning", () => {
       visibility: "public",
       pendingVisibility: null,
       giteaRepoName: "orbit",
+      giteaRepoId: 42,
       updatedAt: { serverNow: true },
     });
   });
@@ -225,7 +226,7 @@ describe("POST /api/projects/:wid/:pid/retry-provisioning", () => {
 
     expect(h.projectUpdates).toEqual([]);
     expect(h.mmApi).not.toHaveBeenCalled();
-    expect(h.provisionProjectRepo).not.toHaveBeenCalled();
+    expect(h.provisionProjectRepoResult).not.toHaveBeenCalled();
   });
 
   it("refuses to revive a project whose presentation document is marked for deletion", async () => {
@@ -240,7 +241,7 @@ describe("POST /api/projects/:wid/:pid/retry-provisioning", () => {
 
     expect(h.docs.get(PROJECT)).toMatchObject({ provisioningState: "failed" });
     expect(h.mmApi).not.toHaveBeenCalled();
-    expect(h.provisionProjectRepo).not.toHaveBeenCalled();
+    expect(h.provisionProjectRepoResult).not.toHaveBeenCalled();
   });
 
   it("rejects retrying an active project with its primary channel already recorded", async () => {
@@ -268,11 +269,11 @@ describe("POST /api/projects/:wid/:pid/retry-provisioning", () => {
 
     await request(app()).post("/api/projects/mira/orbit/retry-provisioning").expect(200);
 
-    expect(h.provisionProjectRepo).toHaveBeenCalledWith(expect.objectContaining({ githubBacked: true }));
+    expect(h.provisionProjectRepoResult).toHaveBeenCalledWith(expect.objectContaining({ githubBacked: true }));
   });
 
   it("returns an unexpectedly interrupted retry to failed so the owner can try again", async () => {
-    h.provisionProjectRepo.mockRejectedValueOnce(new Error("broker connection reset"));
+    h.provisionProjectRepoResult.mockRejectedValueOnce(new Error("broker connection reset"));
 
     await request(app()).post("/api/projects/mira/orbit/retry-provisioning").expect(500);
 
@@ -319,7 +320,7 @@ describe("POST /api/projects/:wid/:pid/retry-provisioning", () => {
       .expect(200);
 
     expect(h.mmApi).toHaveBeenCalledWith("/channels/legacy-channel/privacy", "PUT", { privacy: "P" });
-    expect(h.provisionProjectRepo).toHaveBeenCalled();
+    expect(h.provisionProjectRepoResult).toHaveBeenCalled();
   });
 
   it("reseeds against the recipe the project already carries", async () => {
@@ -329,7 +330,7 @@ describe("POST /api/projects/:wid/:pid/retry-provisioning", () => {
       .post("/api/projects/mira/orbit/retry-provisioning")
       .expect(200);
 
-    expect(h.provisionProjectRepo).toHaveBeenCalledWith(
+    expect(h.provisionProjectRepoResult).toHaveBeenCalledWith(
       expect.objectContaining({ recipe: "astro-static" }),
     );
   });
@@ -342,7 +343,7 @@ describe("POST /api/projects/:wid/:pid/retry-provisioning", () => {
       .post("/api/projects/mira/orbit/retry-provisioning")
       .expect(200);
 
-    expect(h.provisionProjectRepo).toHaveBeenCalledWith(
+    expect(h.provisionProjectRepoResult).toHaveBeenCalledWith(
       expect.objectContaining({ projectType: "game", recipe: "vite-static" }),
     );
   });
@@ -366,7 +367,7 @@ describe("POST /api/projects/:wid/:pid/retry-provisioning", () => {
       recipe: "vite-static",
       starter: "phone",
     });
-    expect(h.provisionProjectRepo).toHaveBeenCalledWith(expect.objectContaining({ starterFiles }));
+    expect(h.provisionProjectRepoResult).toHaveBeenCalledWith(expect.objectContaining({ starterFiles }));
   });
 
   it("keeps a GitHub-backed project on the recipe seed during retry", async () => {
@@ -380,7 +381,7 @@ describe("POST /api/projects/:wid/:pid/retry-provisioning", () => {
       .expect(200);
 
     expect(provide).not.toHaveBeenCalled();
-    expect(h.provisionProjectRepo).toHaveBeenCalledWith(expect.not.objectContaining({ starterFiles: expect.anything() }));
+    expect(h.provisionProjectRepoResult).toHaveBeenCalledWith(expect.not.objectContaining({ starterFiles: expect.anything() }));
   });
 
   it("keeps the project failed when the product's starter files fail", async () => {
@@ -393,7 +394,7 @@ describe("POST /api/projects/:wid/:pid/retry-provisioning", () => {
       .post("/api/projects/mira/orbit/retry-provisioning")
       .expect(502, { error: "Retry failed — could not prepare starter files" });
 
-    expect(h.provisionProjectRepo).not.toHaveBeenCalled();
+    expect(h.provisionProjectRepoResult).not.toHaveBeenCalled();
     expect(h.projectUpdates.at(-1)).toEqual({
       provisioningState: "failed",
       provisioningError: "starter files could not be prepared: templates missing",
@@ -405,7 +406,7 @@ describe("POST /api/projects/:wid/:pid/retry-provisioning", () => {
   });
 
   it("keeps the project failed when repository reconciliation reports an error", async () => {
-    h.provisionProjectRepo.mockResolvedValueOnce("Gitea unreachable");
+    h.provisionProjectRepoResult.mockResolvedValueOnce({ created: false, error: "Gitea unreachable" });
 
     await request(app())
       .post("/api/projects/mira/orbit/retry-provisioning")
@@ -461,7 +462,7 @@ describe("POST /api/projects/:wid/:pid/retry-provisioning", () => {
 
     expect(h.projectUpdates).toEqual([]);
     expect(h.mmApi).not.toHaveBeenCalled();
-    expect(h.provisionProjectRepo).not.toHaveBeenCalled();
+    expect(h.provisionProjectRepoResult).not.toHaveBeenCalled();
   });
 
   it("restores product fields an interrupted create never wrote", async () => {

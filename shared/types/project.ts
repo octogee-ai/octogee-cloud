@@ -147,6 +147,7 @@ provisioningError?: string | null;
 
 pendingVisibility?: ProjectVisibility | null;
   giteaRepoName: string | null;
+  giteaRepoId?: number | null;
   repoSource?: ProjectRepoSource | null;
 
 /** Owner-controlled: should this project be checked out on the user's gateway?
@@ -172,3 +173,37 @@ canvasFile: string;
 
 export const PROJECT_AGENT_WORKSPACE_PARTS = [".system", "project-coaches"] as const;
 export const PROJECT_AGENT_REPO = "project_coaches";
+
+export type CheckoutRepository =
+  | { readonly kind: 'repository'; readonly id: number }
+  | { readonly kind: 'unrecorded-project' }
+  | { readonly kind: 'project-checkpoint' }
+  | { readonly kind: 'github-checkout' }
+  | { readonly kind: 'workspace' };
+
+const UNBOUND_CHECKOUT_KINDS = ['unrecorded-project', 'project-checkpoint', 'github-checkout', 'workspace'] as const;
+
+export function isGiteaRepositoryId(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+
+export function giteaProjectCheckoutRepository(giteaRepoId: unknown): CheckoutRepository {
+  if (giteaRepoId === undefined || giteaRepoId === null) return { kind: 'unrecorded-project' };
+  if (!isGiteaRepositoryId(giteaRepoId)) throw new Error('project has an invalid Gitea repository ID');
+  return { kind: 'repository', id: giteaRepoId };
+}
+
+export function parseCheckoutRepository(value: unknown): CheckoutRepository | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const { kind, id } = value as { kind?: unknown; id?: unknown };
+  if (kind === 'repository') return isGiteaRepositoryId(id) ? { kind, id } : null;
+  if (id !== undefined) return null;
+  return UNBOUND_CHECKOUT_KINDS.find(candidate => candidate === kind) ? { kind } as CheckoutRepository : null;
+}
+
+export function projectCheckoutRepository(project: { giteaRepoId?: unknown; repoSource?: unknown }): CheckoutRepository {
+  const github = projectRepoSourceFromDoc(project.repoSource);
+  if (github?.workingCopy?.ready) return { kind: 'project-checkpoint' };
+  if (github) return { kind: 'github-checkout' };
+  return giteaProjectCheckoutRepository(project.giteaRepoId);
+}

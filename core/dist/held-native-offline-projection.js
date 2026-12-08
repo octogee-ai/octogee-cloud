@@ -27,15 +27,16 @@ function safeByotBase(snapshot) {
     }
 }
 function projectRestoreFields(snapshot) {
-    return snapshot.projects.map(({ projectSlug, giteaRepoName, repoSource, provisioningState, checkoutEnabled, recipe }) => {
+    return snapshot.projects.map(({ projectSlug, giteaRepoName, giteaRepoId, repoSource, provisioningState, checkoutEnabled, recipe }) => {
+        const repository = giteaRepoId === undefined ? { giteaRepoName } : { giteaRepoName, giteaRepoId };
         if (!repoSource)
-            return { projectSlug, giteaRepoName, repoSource, provisioningState, checkoutEnabled, recipe };
+            return { projectSlug, ...repository, repoSource, provisioningState, checkoutEnabled, recipe };
         const { provider, owner, repo, workingCopy } = repoSource;
         const checkout = workingCopy && {
             id: workingCopy.id, repositoryId: workingCopy.repositoryId, baseBranch: workingCopy.baseBranch,
             baseCommit: workingCopy.baseCommit, ready: workingCopy.ready,
         };
-        return { projectSlug, giteaRepoName, repoSource: { provider, owner, repo, workingCopy: checkout },
+        return { projectSlug, ...repository, repoSource: { provider, owner, repo, workingCopy: checkout },
             provisioningState, checkoutEnabled, recipe };
     });
 }

@@ -29,10 +29,15 @@ export async function renderReleaseHelmValues(sourceSha: string, authority?: Pic
     global: { projectRunnerImage: image("platform", "octogee-project-runner") },
     "octogee-api": { image: image("platform", "octogee-api") },
     llmBroker: { image: image("platform", "llm-broker") },
-    artifactWorker: { image: image("platform", "artifact-worker") },
-    opsAgent: { image: image("platform", "octogee-ops-agent") },
-    "gateway-edge": { image: edge },
+    "gateway-edge": {
+      image: edge,
+      ...("gateway-router" in manifest.surfaces.platform ? { router: { image: image("platform", "gateway-router") } } : {}),
+    },
     ...("provisioning-service" in manifest.surfaces.platform ? { provisioningService: { image: image("platform", "provisioning-service") } } : {}),
+    ...("npm-cache-proxy" in manifest.surfaces.platform ? { npmCacheProxy: { image: image("platform", "npm-cache-proxy") } } : {}),
+    ...("mattermost-callback-router" in manifest.surfaces.platform
+      ? { mattermostCallbackRouter: { image: image("platform", "mattermost-callback-router") } }
+      : {}),
     "glm-controller": {
       image: image("platform", "glm-controller"),
       platformRelease: {

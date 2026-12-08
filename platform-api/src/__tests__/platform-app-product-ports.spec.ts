@@ -11,6 +11,7 @@ vi.mock("@octogee/core/identity/platform-state-store", async (importOriginal) =>
 });
 
 const { createPlatformApp } = await import("../app.js");
+const { platformStateStore } = await import("@octogee/core/identity/platform-state-store");
 const { FeaturePolicy, configuredFeatureFlagProvider } = await import("../lib/feature-policy.js");
 const { NO_PROJECT_PRESENTATION, projectPresentation, installProjectPresentation } =
   await import("@octogee/core/identity/project-presentation");
@@ -29,6 +30,7 @@ const { NO_CONNECTOR_DISCONNECTED, connectorDisconnected, installConnectorDiscon
 const { noUserAccounts } = await import("@octogee/core/user-account");
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   installProjectPresentation(NO_PROJECT_PRESENTATION);
   installWorkspaceStorageAccounting(NO_WORKSPACE_STORAGE_ACCOUNTING);
   installProjectAgentDeliveryIntents(NO_PROJECT_AGENT_DELIVERY_INTENTS);
@@ -81,12 +83,12 @@ describe("createPlatformApp product ports", () => {
       .toThrow("The product's broker records must supply a user account reader");
   });
 
-  it("leaves workspace storage unaccounted without a product", () => {
+  it("installs platform state workspace storage accounting without a product", () => {
     installWorkspaceStorageAccounting({ ...NO_WORKSPACE_STORAGE_ACCOUNTING });
 
     createPlatformApp();
 
-    expect(workspaceStorageAccounting()).toBe(NO_WORKSPACE_STORAGE_ACCOUNTING);
+    expect(workspaceStorageAccounting()).toBe(platformStateStore.storageAccounting);
   });
 
   it("installs the product's workspace storage accounting", () => {
@@ -97,12 +99,12 @@ describe("createPlatformApp product ports", () => {
     expect(workspaceStorageAccounting()).toBe(accounting);
   });
 
-  it("records no project agent delivery intents without a product", () => {
+  it("installs platform state project agent delivery intents without a product", () => {
     installProjectAgentDeliveryIntents({ ...NO_PROJECT_AGENT_DELIVERY_INTENTS });
 
     createPlatformApp();
 
-    expect(projectAgentDeliveryIntents()).toBe(NO_PROJECT_AGENT_DELIVERY_INTENTS);
+    expect(projectAgentDeliveryIntents()).toBe(platformStateStore.projectAgentDeliveryIntents);
   });
 
   it("installs the product's project agent delivery intents", () => {
@@ -167,5 +169,14 @@ describe("createPlatformApp product ports", () => {
     createPlatformApp({ product: productWith({ projectCreateAdmission: admission }) });
 
     expect(projectCreateAdmission()).toBe(admission);
+  });
+
+  it("installs webhook fallback for connector disconnect when PRODUCT_EVENTS_WEBHOOK_URL is configured and no product callback is supplied", () => {
+    vi.stubEnv("PRODUCT_EVENTS_WEBHOOK_URL", "http://product-api.internal:3002");
+    vi.stubEnv("INTERNAL_PROXY_SIGNING_KEY", "test-signing-key");
+
+    createPlatformApp();
+
+    expect(connectorDisconnected()).not.toBe(NO_CONNECTOR_DISCONNECTED);
   });
 });

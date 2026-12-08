@@ -116,6 +116,19 @@ describe("releaseUserPlacement", () => {
     expect(records["users/uid-1"]).toEqual({ username: "alice", provisioning: { openclaw: { status: "complete" } } });
   });
 
+  it("clears the Builder activation lease so the retired Builder no longer projects as active", async () => {
+    const records = placementRecords({
+      activationLease: {
+        status: "active", leaseId: "lease-1", generation: 2,
+        sourceGatewayId: "shared-0", targetGatewayId: "alice-s-1", requestedAt: 1,
+      },
+    });
+
+    await releaseUserPlacement(createDocumentFixtureStore(records), "uid-1", "shared-0");
+
+    expect(records["users/uid-1"]).toEqual({ username: "alice", provisioning: { openclaw: {} } });
+  });
+
   it("releases the gateway the mirror names now as well as the one captured at suspension time", async () => {
     const records = placementRecords({ gatewayId: "shared-1" }, ["shared-0", "shared-1", "shared-2"]);
 

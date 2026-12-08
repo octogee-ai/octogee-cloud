@@ -54,3 +54,62 @@ it("checkpoints the whole managed workspace on an ephemeral Hobby gateway under 
   expect(managed).toHaveBeenCalledWith(expect.objectContaining({ slug: "alice" }));
   expect(projects).not.toHaveBeenCalled();
 });
+
+it("publishes a current workspace checkpoint for the authenticated persistent Builder", async () => {
+  vi.stubEnv("GATEWAY_RUNTIME_KIND", "gce-vm");
+  vi.stubEnv("GATEWAY_EPHEMERAL_HOME", "false");
+  const projects = vi.fn(async () => ({ projects: 1 }));
+  const managed = vi.fn(async () => ({ projects: 2 }));
+  const checkpoint = vi.fn(async () => ({ projects: 3 }));
+  const a = app(projects, managed, checkpoint);
+  const route = "/internal/projects/flush";
+  expect((await request(a).post(route).set("x-k8s-sa-token", "own-token").send({ slug: "bob" })).status).toBe(403);
+  expect(checkpoint).not.toHaveBeenCalled();
+  const saved = await request(a).post(route).set("x-k8s-sa-token", "own-token").send({ slug: "alice" });
+  expect(saved.status).toBe(200);
+  expect(saved.body).toEqual({ projects: 3 });
+  expect(checkpoint).toHaveBeenCalledWith(expect.objectContaining({ slug: "alice" }));
+  expect(managed).not.toHaveBeenCalled();
+});
+
+it("returns an explicit checkpoint receipt only for a successful strict Builder save", async () => {
+  vi.stubEnv("GATEWAY_RUNTIME_KIND", "gce-vm");
+  const checkpoint = vi.fn(async () => ({ projects: 1 }));
+  const a = app(undefined, undefined, undefined, checkpoint);
+  const perform = () => request(a).post("/internal/projects/checkpoint").set("x-k8s-sa-token", "own-token")
+    .send({ slug: "alice" });
+  const confirmed = await perform();
+  expect(confirmed.status).toBe(200);
+  expect(confirmed.body).toEqual({ projects: 1, workspaceCheckpoint: true });
+  expect(checkpoint).toHaveBeenCalledWith(expect.objectContaining({ slug: "alice" }));
+  checkpoint.mockRejectedValueOnce(new Error("dirty after a prior clean checkpoint"));
+  expect((await perform()).status).toBe(503);
+});
+
+it.each([
+  { runtime: "cluster", ephemeral: "false" },
+  { runtime: "gce-vm", ephemeral: "true" },
+])("does not attest persistent strict checkpoints on $runtime with ephemeral=$ephemeral", async ({ runtime, ephemeral }) => {
+  vi.stubEnv("GATEWAY_RUNTIME_KIND", runtime);
+  vi.stubEnv("GATEWAY_EPHEMERAL_HOME", ephemeral);
+  const persist = vi.fn(async () => ({ projects: 1 }));
+  const a = app(persist, persist, persist, persist);
+  const result = await request(a).post("/internal/projects/checkpoint").set("x-k8s-sa-token", "own-token")
+    .send({ slug: "alice" });
+  expect(result.status).toBe(409);
+  expect(result.body.workspaceCheckpoint).toBeUndefined();
+  expect(persist).not.toHaveBeenCalled();
+});
+
+it("does not accept a request-controlled checkpoint mode on the ordinary flush route", async () => {
+  vi.stubEnv("GATEWAY_RUNTIME_KIND", "gce-vm");
+  const observe = vi.fn(async () => ({ projects: 1 }));
+  const strictlyVerify = vi.fn(async () => ({ projects: 2 }));
+  const a = app(undefined, undefined, observe, strictlyVerify);
+  const response = await request(a).post("/internal/projects/flush").set("x-k8s-sa-token", "own-token")
+    .send({ slug: "alice", requireWorkspaceCheckpoint: true });
+  expect(response.status).toBe(200);
+  expect(response.body).toEqual({ projects: 1 });
+  expect(observe).toHaveBeenCalledOnce();
+  expect(strictlyVerify).not.toHaveBeenCalled();
+});

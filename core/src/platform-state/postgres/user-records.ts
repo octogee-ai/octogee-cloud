@@ -92,6 +92,8 @@ const COLUMNS = {
   homeErasure: column("homeErasure", "jsonb"),
   homeCapacity: column("homeCapacity", "jsonb"),
   projectStorageNativeBoot: column("projectStorageNativeBoot", "jsonb"),
+  displayName: column("displayName", "text"),
+  avatarObjectPath: column("avatarObjectPath", "text"),
 } as const;
 
 type GroupColumns = Readonly<Record<string, ColumnSpec>>;
@@ -100,6 +102,8 @@ const TOP_LEVEL_COLUMNS: GroupColumns = {
   slug: COLUMNS.slug,
   workspaceId: COLUMNS.workspaceId,
   role: COLUMNS.role,
+  displayName: COLUMNS.displayName,
+  avatarObjectPath: COLUMNS.avatarObjectPath,
   scheduleCheckpoint: COLUMNS.scheduleCheckpoint,
   workspaceCheckpoint: COLUMNS.workspaceCheckpoint,
 };
@@ -346,6 +350,8 @@ export function decodeUserRow(row: Row): Stored<PlatformUserRecord> {
     activationLease: fields.lease(),
     fences: decodeFences(fields),
     home: decodeHome(fields),
+    ...present({ displayName: fields.optional<string>("display_name") }),
+    ...present({ avatarObjectPath: fields.optional<string>("avatar_object_path") }),
     ...present({ scheduleCheckpoint: fields.map<UserScheduleCheckpoint>("schedule_checkpoint") }),
     ...present({ workspaceCheckpoint: fields.map<UserWorkspaceCheckpoint>("workspace_checkpoint") }),
     revision: revisionOf(row),

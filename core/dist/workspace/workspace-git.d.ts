@@ -1,4 +1,5 @@
 import { acquireWorkspaceMutationLeaseSync } from "../workspace-mutation-lease.js";
+import { type CheckoutRepository } from "@octogee/shared/types/project";
 export type WorkspaceGitError = {
     code: "NOT_A_REPO";
     cwd: string;
@@ -25,6 +26,11 @@ export type WorkspaceGitError = {
     code: "BLOB_DIVERSION_FAILED";
     cwd: string;
     paths: string[];
+} | {
+    code: "REPOSITORY_MISMATCH";
+    cwd: string;
+    expected: number | null;
+    recorded: number | null;
 } | {
     code: "INTERNAL";
     message: string;
@@ -91,6 +97,7 @@ export declare function gitCommit(customerDir: string, options: {
     message: string;
     author: CommitAuthor;
     excludePaths?: string[];
+    repository: CheckoutRepository;
 }): Promise<{
     ok: true;
     result: CommitResult;
@@ -124,16 +131,32 @@ export interface CommitAndPushOptions {
     author: CommitAuthor;
     beforeCommit?: () => Promise<WorkspaceCommitPreparation>;
     assertCurrent?: () => Promise<void>;
+    repository: CheckoutRepository;
+    skipRemoteSyncWhenClean?: boolean;
 }
+export type CleanSyncedCheckResult = {
+    ok: true;
+    synced: true;
+    commit: string;
+} | {
+    ok: true;
+    synced: false;
+} | {
+    ok: false;
+    error: WorkspaceGitError;
+};
 export interface CommitAndPushDeps {
     gitCommit: typeof gitCommit;
     gitPreparePush: typeof gitPreparePush;
     gitPush: typeof gitPush;
     gitHeadCommit: typeof gitHeadCommit;
     acquireMutationLease: typeof acquireWorkspaceMutationLeaseSync;
+    checkCleanSynced?: typeof checkCleanAndSyncedWithOrigin;
 }
 export type WorkspaceRemoteSyncState = "fast-forwarded" | "up-to-date" | "dirty" | "no-upstream";
-export declare function syncCleanWorkspaceToRemote(customerDir: string): Promise<{
+export declare function syncCleanWorkspaceToRemote(customerDir: string, options: {
+    repository: CheckoutRepository;
+}): Promise<{
     ok: true;
     result: {
         state: WorkspaceRemoteSyncState;
@@ -157,6 +180,11 @@ export declare function commitAndPushWorkspace(customerDir: string, options: Com
     ok: false;
     error: WorkspaceGitError;
 }>;
+export declare function checkCleanAndSyncedWithOrigin(customerDir: string, options: {
+    repository: CheckoutRepository;
+}): Promise<CleanSyncedCheckResult>;
+export declare function workspaceCommitIsRemoteHead(customerDir: string, repository: string, commit: string): Promise<boolean>;
+export declare function readWorkspaceManifestAtCommit(customerDir: string, commit: string): Promise<string | null>;
 export interface WorkspaceGitBranchEntry {
     name: string;
     current: boolean;
@@ -177,10 +205,11 @@ export declare function gitCheckout(customerDir: string, options: {
     ok: false;
     error: WorkspaceGitError;
 }>;
-export declare function gitPush(customerDir: string, options?: {
+export declare function gitPush(customerDir: string, options: {
     branch?: string;
     setUpstream?: boolean;
     commit?: string;
+    repository: CheckoutRepository;
 }): Promise<{
     ok: true;
 } | {
@@ -201,6 +230,7 @@ type WorkspacePushPreparation = {
 } | GitFailure;
 export declare function gitPreparePush(customerDir: string, options: {
     author: CommitAuthor;
+    repository: CheckoutRepository;
 }): Promise<WorkspacePushPreparation>;
 export declare const WORKSPACE_GIT_HARDENING_PINS: ReadonlyArray<string>;
 export declare const WORKSPACE_GIT_HARDENING_ENV: Readonly<Record<string, string>>;

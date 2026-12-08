@@ -2,12 +2,13 @@ import { Express, RequestHandler, Router } from "express";
 
 import mattermostRoutes from "./mattermost.js";
 import openclawRoutes from "./openclaw.js";
-import agentModelRoutes from "./agent-models.js";
-import channelSessionModelRoutes from "./channel-session-models.js";
+import agentModelRoutes, { createAgentModelRoutes } from "./agent-models.js";
+import channelSessionModelRoutes, { createChannelSessionModelRoutes } from "./channel-session-models.js";
 import modelCredentialRoutes from "./model-credentials.js";
 import adminRoutes from "./admin.js";
 import connectRoutes from "./connect.js";
 import isolatedGatewaysRoutes from "./user/gateways.js";
+import projectHomeRoutes from "./user/project-home.js";
 import voiceRoutes from "./voice.js";
 
 import workspaceDisplayNameRoutes from "./workspace/display-name.js";
@@ -32,8 +33,8 @@ import projectsRepoSourceRoutes from "./projects/repo-source.js";
 import githubPullRequestRoutes from "./projects/github-pull-request.js";
 import projectsSettingsRoutes from "./projects/settings.js";
 
-import internalWorkspaceCommitRoutes from "@octogee/core/http-candidates/workspace-commit-router";
 
+import type { ProductModelAccessReader } from "../lib/product-model-access.js";
 import { requireAuth } from "@octogee/core/http/auth";
 
 export type ClusterRouteTable = readonly (readonly [string, RequestHandler | Router])[];
@@ -47,7 +48,9 @@ export interface MountClusterRoutesOpts {
   publicProjectRoutes?: readonly RouteHandler[];
   projectsRepoSourceRoutes?: Router;
   voiceRoutes?: Router;
+  whiteboardRoutes?: Router;
   adminRoutes?: Router;
+  readProductModelAccess?: ProductModelAccessReader;
 }
 
 type RouteHandler = RequestHandler | Router;
@@ -65,6 +68,10 @@ const WORKSPACE_ROUTES: readonly RouteHandler[] = [
   workspaceImportRepoRoutes,
   workspaceGithubReposRoutes,
 ];
+
+function workspaceRoutes(opts: MountClusterRoutesOpts): readonly RouteHandler[] {
+  return opts.whiteboardRoutes ? [...WORKSPACE_ROUTES, opts.whiteboardRoutes] : WORKSPACE_ROUTES;
+}
 
 const CHANNEL_ROUTES: readonly RouteHandler[] = [requireAuth, channelsRoutes];
 
@@ -93,10 +100,7 @@ const PUBLIC_API_ROUTES: readonly (readonly [string, RouteHandler])[] = [
   ["/api/connect", connectRoutes],
   ["/api/builder", isolatedGatewaysRoutes],
   ["/api/voice", voiceRoutes],
-];
-
-const INTERNAL_ROUTES: readonly (readonly [string, RouteHandler])[] = [
-  ["/internal/workspace", internalWorkspaceCommitRoutes],
+  ["/api/project-home", projectHomeRoutes],
 ];
 
 export function mountClusterRoutes(app: Express, opts: MountClusterRoutesOpts = {}): void {
@@ -104,7 +108,7 @@ export function mountClusterRoutes(app: Express, opts: MountClusterRoutesOpts = 
     app.all("/api/v4/*splat", opts.mmRestProxyHandler);
   }
 
-  mountGroup(app, "/api/workspace", WORKSPACE_ROUTES);
+  mountGroup(app, "/api/workspace", workspaceRoutes(opts));
   mountGroup(app, "/api/channels", CHANNEL_ROUTES);
   mountGroup(app, "/api/projects", projectRoutes(opts));
 
@@ -115,11 +119,12 @@ export function mountClusterRoutes(app: Express, opts: MountClusterRoutesOpts = 
   mountRouteTable(app, PUBLIC_API_ROUTES.map(([path, route]) => {
     if (path === "/api/builder") return [path, opts.isolatedGatewaysRoutes ?? route] as const;
     if (path === "/api/voice") return [path, opts.voiceRoutes ?? route] as const;
+    if (path === "/api/agent-models" && opts.readProductModelAccess) return [path, createAgentModelRoutes(opts.readProductModelAccess)] as const;
+    if (path === "/api/channel-session-models" && opts.readProductModelAccess) return [path, createChannelSessionModelRoutes(opts.readProductModelAccess)] as const;
     if (path === "/api/admin") return [path, opts.adminRoutes ?? route] as const;
     return [path, route] as const;
   }));
   mountRouteTable(app, opts.productRoutes ?? []);
-  mountRouteTable(app, INTERNAL_ROUTES);
 }
 
 function mountGroup(app: Express, path: string, routes: readonly RouteHandler[]): void {

@@ -8,7 +8,7 @@ import { createStubHost, REPO_ROOT, type StubHost } from "./deploy/stub-host";
 
 const SCRIPT = join(REPO_ROOT, "scripts/ops/kind-install.sh");
 const REGISTRY = "ghcr.io/octogee-ai/octogee-cloud";
-const IMAGES = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "octogee-gateway"];
+const IMAGES = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "gateway-router", "mattermost-callback-router", "octogee-gateway"];
 const AMD64_IMAGES = [...IMAGES, "octogee-gateway-builder"];
 const PUBLISHED = "b".repeat(40);
 const CHECKOUT = "c".repeat(40);
@@ -93,8 +93,8 @@ describe("kind-install.sh", () => {
     expect(result.status).toBe(0);
     expect(result.stdout).toContain("Skipping octogee-gateway-builder: the isolated gateway image is published only for linux/amd64, so isolated gateways will not run on this linux/arm64 host");
     expect(inspected()).toEqual(IMAGES.map(name => `docker KUBECONFIG=unset buildx imagetools inspect ${REGISTRY}/${name}:${PUBLISHED} --raw`));
-    expect(copies()).toEqual(IMAGES.map(name =>
-      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:bbbbbbb ${REGISTRY}/${name}@${ARM64}`));
+    expect(copies().sort()).toEqual(IMAGES.map(name =>
+      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:bbbbbbb ${REGISTRY}/${name}@${ARM64}`).sort());
     expect(host.calls().filter(call => call.includes(" bake "))).toEqual([]);
     expect(json("digests.json")).toEqual({ platform: "linux/arm64", sha: PUBLISHED, images: Object.fromEntries(IMAGES.map(name => [name, ARM64])) });
     const values = json("images.yaml");
@@ -102,6 +102,7 @@ describe("kind-install.sh", () => {
     expect(values["glm-controller"].platformRelease).toMatchObject({ sourceSha: PUBLISHED, gatewayImageTag: `bbbbbbb@${ARM64}` });
     expect(values["octogee-api"].replicas).toBeUndefined();
     expect(values).not.toHaveProperty("mattermost");
+    expect(values).not.toHaveProperty("npmCacheProxy");
   });
 
   const manifest = (sha = CHECKOUT, images = IMAGES) => {
@@ -110,7 +111,7 @@ describe("kind-install.sh", () => {
       registry: REGISTRY,
       sha,
       images: Object.fromEntries(images.map((name, index) => [name, {
-        platforms: { "linux/amd64": `sha256:${String(index + 3).repeat(64)}`, "linux/arm64": ARM64 },
+        platforms: { "linux/amd64": `sha256:${(index + 3).toString(16).repeat(64)}`, "linux/arm64": ARM64 },
       }])),
     }));
     return file;
@@ -121,12 +122,14 @@ describe("kind-install.sh", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(result.stdout).not.toContain("Skipping");
     expect(inspected()).toEqual([]);
-    expect(copies()).toEqual(AMD64_IMAGES.map((name, index) =>
-      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:ccccccc ${REGISTRY}/${name}@sha256:${String(index + 3).repeat(64)}`));
+    expect(copies().sort()).toEqual(AMD64_IMAGES.map((name, index) =>
+      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:ccccccc ${REGISTRY}/${name}@sha256:${(index + 3).toString(16).repeat(64)}`).sort());
     expect(json("digests.json").images["glm-controller"]).toBe(`sha256:${"3".repeat(64)}`);
     const values = json("images.yaml");
     expect(values["glm-controller"].image.digest).toBe(`sha256:${"3".repeat(64)}`);
-    expect(values["glm-controller"].platformRelease.builderImageTag).toBe(`ccccccc@sha256:${"8".repeat(64)}`);
+    expect(values["glm-controller"].platformRelease.builderImageTag).toBe(`ccccccc@sha256:${"a".repeat(64)}`);
+    expect(values["gateway-edge"].router.image).toEqual({ repository: "localhost:5001/octogee/gateway-router", tag: "ccccccc", digest: `sha256:${"7".repeat(64)}` });
+    expect(values.mattermostCallbackRouter.image).toEqual({ repository: "localhost:5001/octogee/mattermost-callback-router", tag: "ccccccc", digest: `sha256:${"8".repeat(64)}` });
     expect(values.global).toBeUndefined();
   });
 
@@ -134,9 +137,18 @@ describe("kind-install.sh", () => {
     const extra = [...IMAGES, "vm-bridge"];
     const result = run(["up", "--pull", `--manifest=${manifest(CHECKOUT, extra)}`, `--images=${extra.join(",")}`], "x86_64");
     expect(result.status, result.stderr).toBe(0);
-    expect(copies()).toEqual(extra.map((name, index) =>
-      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:ccccccc ${REGISTRY}/${name}@sha256:${String(index + 3).repeat(64)}`));
-    expect(json("images.yaml").global.computer.bridge.image).toEqual({ repository: "localhost:5001/octogee/vm-bridge", tag: "ccccccc", digest: `sha256:${"8".repeat(64)}` });
+    expect(copies().sort()).toEqual(extra.map((name, index) =>
+      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:ccccccc ${REGISTRY}/${name}@sha256:${(index + 3).toString(16).repeat(64)}`).sort());
+    expect(json("images.yaml").global.computer.bridge.image).toEqual({ repository: "localhost:5001/octogee/vm-bridge", tag: "ccccccc", digest: `sha256:${"a".repeat(64)}` });
+  });
+
+  it("copies the npm cache proxy image only when asked, and points the proxy at it", () => {
+    const extra = [...IMAGES, "npm-cache-proxy"];
+    const result = run(["up", "--pull", `--manifest=${manifest(CHECKOUT, extra)}`, `--images=${extra.join(",")}`], "x86_64");
+    expect(result.status, result.stderr).toBe(0);
+    expect(copies()).toContain(
+      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/npm-cache-proxy:ccccccc ${REGISTRY}/npm-cache-proxy@sha256:${"a".repeat(64)}`);
+    expect(json("images.yaml").npmCacheProxy).toEqual({ image: { repository: "localhost:5001/octogee/npm-cache-proxy", tag: "ccccccc", digest: `sha256:${"a".repeat(64)}` } });
   });
 
   it("refuses the isolated gateway image on an arm64 host before copying any image", () => {
@@ -175,7 +187,7 @@ describe("kind-install.sh", () => {
     const result = run(["up", "--pull"], "x86_64");
     expect(result.status).toBe(0);
     expect(inspected()[0]).toBe(`docker KUBECONFIG=unset buildx imagetools inspect ${REGISTRY}/glm-controller:${CHECKOUT} --raw`);
-    expect(copies()[0]).toBe(
+    expect(copies()).toContain(
       `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/glm-controller:ccccccc ${REGISTRY}/glm-controller@${AMD64}`);
     expect(json("digests.json").platform).toBe("linux/amd64");
   });

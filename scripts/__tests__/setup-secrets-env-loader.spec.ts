@@ -126,13 +126,13 @@ describe("setup-secrets env loader", () => {
     writeFileSync(
       envFile,
       [
-        `RESEND_FROM_EMAIL="notifications@octogee.com"`,
+        `RESEND_FROM_EMAIL="notifications@example.com"`,
         `RESEND_FROM_NAME="Octogee"`,
         `UNQUOTED_VALUE=plain`,
       ].join("\n"),
     );
 
-    expect(runLoader(envFile)).toBe("notifications@octogee.com\nOctogee\nplain\n");
+    expect(runLoader(envFile)).toBe("notifications@example.com\nOctogee\nplain\n");
   });
 
   it("preserves already-exported values when the .env file contains a blank assignment", () => {
@@ -252,13 +252,6 @@ describe("setup-secrets env loader", () => {
     ]) {
       expect(verify).toContain(entry);
     }
-  });
-
-  it("captures the Ops Agent bearer in the selected environment file", () => {
-    const setup = readFileSync(setupSecretsPath, "utf-8");
-
-    expect(setup).toContain('configured_secret_value "${OPS_AGENT_BEARER_TOKEN:-}"');
-    expect(setup).toContain('save_env_file_value "$ENV_FILE" OPS_AGENT_BEARER_TOKEN "$OPS_AGENT_BEARER_TOKEN"');
   });
 
   it("materializes the complete shared gateway auth-secret set", () => {

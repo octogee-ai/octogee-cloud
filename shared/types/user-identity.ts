@@ -12,7 +12,7 @@ export interface ClaimedUserIdentity {
   builderSlug: string;
   leaseId: string | null;
   generation: number | null;
-  bootMode?: "prelaunch" | "normal" | "activating";
+  bootMode?: "prelaunch" | "normal" | "activating" | "durable-rebuild-held";
   activationMigrationId?: string;
 }
 
@@ -48,7 +48,7 @@ function claimedIdentityFields(value: Record<string, unknown>): boolean {
 
 function parseClaimedIdentity(value: Record<string, unknown>): ClaimedUserIdentity | null {
   if (value.state !== "claimed" || !claimedIdentityFields(value) ||
-      (value.bootMode !== undefined && value.bootMode !== "prelaunch" && value.bootMode !== "normal" && value.bootMode !== "activating")) return null;
+      (value.bootMode !== undefined && value.bootMode !== "prelaunch" && value.bootMode !== "normal" && value.bootMode !== "activating" && value.bootMode !== "durable-rebuild-held")) return null;
   if (value.bootMode === "activating" && (typeof value.activationMigrationId !== "string" || !value.activationMigrationId)) return null;
   return {
     gatewayId: value.gatewayId as string,
@@ -57,7 +57,7 @@ function parseClaimedIdentity(value: Record<string, unknown>): ClaimedUserIdenti
     builderSlug: value.builderSlug as string,
     leaseId: value.leaseId as string | null,
     generation: value.generation as number | null,
-    ...(value.bootMode !== undefined ? { bootMode: value.bootMode as "prelaunch" | "normal" | "activating" } : {}),
+    ...(value.bootMode !== undefined ? { bootMode: value.bootMode as ClaimedUserIdentity["bootMode"] } : {}),
     ...(value.bootMode === "activating" ? { activationMigrationId: value.activationMigrationId as string } : {}),
   };
 }

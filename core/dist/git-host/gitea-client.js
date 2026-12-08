@@ -33,7 +33,7 @@ export function getToken() {
         throw new Error("GITEA_TOKEN not configured");
     return token;
 }
-async function giteaFetch({ token, org, path, method, body, allow404, sudo, }) {
+async function giteaFetch({ token, org, path, method, body, allow404, sudo, signal, }) {
     // Defense at the impersonation sink: the Sudo header carries a privileged identity,
     // so reject anything that isn't a clean Gitea username (no CRLF/space → no header
     // injection), regardless of how callers derived it.
@@ -48,6 +48,7 @@ async function giteaFetch({ token, org, path, method, body, allow404, sudo, }) {
     const url = giteaEndpoint(`repos/${segments.join("/")}`, query);
     const resp = await fetch(url, {
         method,
+        signal,
         redirect: "error",
         headers: {
             Authorization: `token ${token}`,
@@ -72,8 +73,8 @@ async function giteaFetch({ token, org, path, method, body, allow404, sudo, }) {
         return null;
     return resp.json();
 }
-export async function giteaApi(org, path, method = "GET", body) {
-    return giteaFetch({ token: getToken(), org, path, method, body, allow404: false });
+export async function giteaApi(org, path, method = "GET", body, signal) {
+    return giteaFetch({ token: getToken(), org, path, method, body, allow404: false, signal });
 }
 export async function giteaApiAs(token, org, path, method = "GET", body) {
     return giteaFetch({ token, org, path, method, body, allow404: false });
@@ -168,18 +169,26 @@ async function giteaAdminFetch(method, path, body, allow404, quietErrorStatuses 
     }
     return resp.json();
 }
+function repositoryIdOf(value, org, repo) {
+    assertExpectedRepo(value, org, repo);
+    const id = value.id;
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) {
+        throw new Error(`Gitea returned an invalid repository ID for ${org}/${repo}`);
+    }
+    return id;
+}
 export async function createProjectGiteaRepo(org, repoName, description, privateRepo, { defaultBranch = "main", autoInit = true } = {}) {
     const repoPath = `repos/${giteaName(org)}/${giteaName(repoName)}`;
     const path = `orgs/${giteaName(org)}/repos`;
+    let created;
     try {
-        await giteaAdminFetch("POST", path, {
+        created = await giteaAdminFetch("POST", path, {
             name: repoName,
             description,
             private: privateRepo,
             auto_init: autoInit,
             default_branch: defaultBranch,
         }, false, [409]);
-        return true;
     }
     catch (err) {
         if (err?.status === 409) {
@@ -187,15 +196,16 @@ export async function createProjectGiteaRepo(org, repoName, description, private
             if (existing === null) {
                 throw new Error(`Gitea repo conflict without existing repo for ${org}/${repoName}`);
             }
-            assertExpectedRepo(existing, org, repoName);
+            const repositoryId = repositoryIdOf(existing, org, repoName);
             const record = existing;
             if (record.private !== privateRepo || record.default_branch !== defaultBranch) {
                 throw new Error(`Gitea repo configuration mismatch for ${org}/${repoName}`);
             }
-            return false;
+            return { created: false, repositoryId };
         }
         throw err;
     }
+    return { created: true, repositoryId: repositoryIdOf(created, org, repoName) };
 }
 export async function giteaWriteFile(org, repoName, filePath, content, commitMessage) {
     const path = giteaContentPath(org, repoName, filePath);

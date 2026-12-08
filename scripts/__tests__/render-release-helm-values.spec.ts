@@ -11,7 +11,7 @@ const manifest: ReleaseDigestManifest = {
   manifestDigest: digest, repository: "us-central1-docker.pkg.dev/octogee/octogee",
   surfaces: {
     gateway: Object.fromEntries(["gateway-edge", "octogee-gateway", "octogee-gateway-builder"].map(name => [name, digest])),
-    platform: Object.fromEntries(["glm-controller", "octogee-api", "llm-broker", "artifact-worker", "octogee-ops-agent", "octogee-project-runner"].map(name => [name, digest])),
+    platform: Object.fromEntries(["glm-controller", "octogee-api", "llm-broker", "octogee-project-runner"].map(name => [name, digest])),
   },
 };
 
@@ -26,7 +26,7 @@ describe("operator Helm release selection", () => {
         gatewayImageTag: `${sourceSha.slice(0, 7)}-oc${manifest.openclawVersion}@${digest}`, builderImageTag: `${sourceSha.slice(0, 7)}-oc${manifest.openclawVersion}@${digest}`,
         gatewayEdgeImageTag: `${sourceSha.slice(0, 7)}-oc${manifest.openclawVersion}@${digest}` },
     });
-    for (const key of ["octogee-api", "llmBroker", "artifactWorker", "opsAgent", "gateway-edge"]) {
+    for (const key of ["octogee-api", "llmBroker", "gateway-edge"]) {
       expect(values[key].image).toMatchObject({ tag: sourceSha.slice(0, 7), digest });
     }
     expect(values.llmBroker.image.repository).toBe(`${manifest.repository}/llm-broker`);
@@ -43,15 +43,40 @@ describe("operator Helm release selection", () => {
     });
   });
 
-  it("pins the provisioning service to the selected family only when that family built it", async () => {
+  it.each([
+    ["provisioning-service", "provisioningService"],
+    ["npm-cache-proxy", "npmCacheProxy"],
+  ])("pins %s to the selected family only when that family built it", async (image, key) => {
     const withService = structuredClone(manifest);
-    withService.surfaces.platform["provisioning-service"] = `sha256:${"f".repeat(64)}`;
+    withService.surfaces.platform[image] = `sha256:${"f".repeat(64)}`;
     const values = JSON.parse(await renderReleaseHelmValues(sourceSha, { resolveManifest: async () => withService }));
-    expect(values.provisioningService.image).toEqual({
-      repository: `${manifest.repository}/provisioning-service`, tag: sourceSha.slice(0, 7), digest: `sha256:${"f".repeat(64)}`,
+    expect(values[key].image).toEqual({
+      repository: `${manifest.repository}/${image}`, tag: sourceSha.slice(0, 7), digest: `sha256:${"f".repeat(64)}`,
     });
     const without = JSON.parse(await renderReleaseHelmValues(sourceSha, { resolveManifest: async () => manifest }));
-    expect(without.provisioningService).toBeUndefined();
+    expect(without[key]).toBeUndefined();
+  });
+
+  it("pins the gateway router to the selected family only when that family built it", async () => {
+    const withRouter = structuredClone(manifest);
+    withRouter.surfaces.platform["gateway-router"] = `sha256:${"f".repeat(64)}`;
+    const values = JSON.parse(await renderReleaseHelmValues(sourceSha, { resolveManifest: async () => withRouter }));
+    expect(values["gateway-edge"].router.image).toEqual({
+      repository: `${manifest.repository}/gateway-router`, tag: sourceSha.slice(0, 7), digest: `sha256:${"f".repeat(64)}`,
+    });
+    const without = JSON.parse(await renderReleaseHelmValues(sourceSha, { resolveManifest: async () => manifest }));
+    expect(without["gateway-edge"].router).toBeUndefined();
+  });
+
+  it("pins the Mattermost callback router to the selected family only when that family built it", async () => {
+    const withRouter = structuredClone(manifest);
+    withRouter.surfaces.platform["mattermost-callback-router"] = `sha256:${"e".repeat(64)}`;
+    const values = JSON.parse(await renderReleaseHelmValues(sourceSha, { resolveManifest: async () => withRouter }));
+    expect(values.mattermostCallbackRouter.image).toEqual({
+      repository: `${manifest.repository}/mattermost-callback-router`, tag: sourceSha.slice(0, 7), digest: `sha256:${"e".repeat(64)}`,
+    });
+    const without = JSON.parse(await renderReleaseHelmValues(sourceSha, { resolveManifest: async () => manifest }));
+    expect(without.mattermostCallbackRouter).toBeUndefined();
   });
 
   it("gives Shared allocation the exact canonical family used by user deployment", async () => {

@@ -345,6 +345,21 @@ def record_tools(home, tools, run=subprocess.run, rebuild_complete=False):
         return {"rebuildable": False}
 
 
+def configured_tools_missing(home, run=subprocess.run):
+    try:
+        output = mise(home, ["ls", "--missing", "--json", "--offline"], run).stdout
+        missing = json.loads(output)
+    except (ValueError, subprocess.SubprocessError):
+        return True
+    if not isinstance(missing, dict):
+        return True
+    return any(
+        not isinstance(rows, list)
+        or any(not isinstance(row, dict) or not row.get("installed", False) for row in rows)
+        for rows in missing.values()
+    )
+
+
 def reconcile_boot(home, tools, cache, run=subprocess.run, processes=owner_processes):
     home, tools, cache = (Path(value) for value in (home, tools, cache))
     writer_fence(home, run, processes)
@@ -369,8 +384,9 @@ def reconcile_boot(home, tools, cache, run=subprocess.run, processes=owner_proce
         writer_fence(home, run, processes)
         project_tree(home / ".local/share/mise", tools, home.stat())
         missing = []
+        prior_pending = pending_requests(home)
         if previous:
-            requests = pending_requests(home) + (previous["requests"] if previous.get("rebuildable") else [])
+            requests = prior_pending + (previous["requests"] if previous.get("rebuildable") else [])
             for request in requests:
                 if not isinstance(request, str) or request.startswith("-") or any(value.isspace() for value in request):
                     raise RuntimeError("tool rebuild request is malformed")
@@ -378,14 +394,17 @@ def reconcile_boot(home, tools, cache, run=subprocess.run, processes=owner_proce
             missing = sorted(set(requests) - set(current["requests"]))
             if missing:
                 write_ledger(home, {**current, "pendingRequests": missing})
-        deadline = time.monotonic() + 180
-        try:
-            if missing:
-                install_before_deadline(home, ["install", "--", *missing], run, deadline)
-            install_before_deadline(home, ["install"], run, deadline)
-        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
-            print(f"mise tool rebuild pending ({type(error).__name__}); retained declarations will retry on the next boot", file=sys.stderr)
-        else:
+        if missing or configured_tools_missing(home, run):
+            deadline = time.monotonic() + 180
+            try:
+                if missing:
+                    install_before_deadline(home, ["install", "--", *missing], run, deadline)
+                install_before_deadline(home, ["install"], run, deadline)
+            except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as error:
+                print(f"mise tool rebuild pending ({type(error).__name__}); retained declarations will retry on the next boot", file=sys.stderr)
+            else:
+                record_tools(home, tools, run, rebuild_complete=True)
+        elif prior_pending:
             record_tools(home, tools, run, rebuild_complete=True)
     writer_fence(home, run, processes)
     for source, target in [(home / ".cache/mise", cache / "mise"), (home / ".npm", cache / "npm")]:

@@ -1,0 +1,31 @@
+{
+  "name": "@octogee/vm-gateway-agent",
+  "version": "1.0.0",
+  "description": "The VM agent: runs on an isolated gateway's virtual machine, starts its gateway containers and keeps its home disk",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "prebuild": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
+    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "start": "node dist/main.js",
+    "pretest": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
+    "test": "vitest run",
+    "pretypecheck": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
+    "typecheck": "tsc --noEmit -p tsconfig.spec.json"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@octogee/shared": "file:../shared"
+  },
+  "devDependencies": {
+    "@types/node": "^26.3.0",
+    "typescript": "^7.0.2",
+    "vitest": "^5.1.2"
+  }
+}

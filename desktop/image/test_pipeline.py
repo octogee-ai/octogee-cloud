@@ -7,6 +7,7 @@ import tempfile
 import unittest
 
 REGISTRY = 'registry.example/operator'
+PROVIDER_VERSION = 'projects/fixture/secrets/registry-pull/versions/3'
 
 class FailureEvidenceTests(unittest.TestCase):
     def run_failure(self, started=True, running=True, upload_fails=False):
@@ -103,8 +104,11 @@ echo "DISK=$DISK"
 
 
 class GatewayPreloadTests(unittest.TestCase):
-    def preload(self, fail=False, customize=False, scratch_fail=False, registry=REGISTRY, image_registry=None):
+    def preload(self, fail=False, customize=False, scratch_fail=False, registry=REGISTRY, image_registry=None, version_ref=None):
         image_registry = image_registry or registry
+        environment = {key: value for key, value in os.environ.items() if key != 'OCTOGEE_DESKTOP_REGISTRY_SECRET'}
+        if version_ref is not None:
+            environment['OCTOGEE_DESKTOP_REGISTRY_SECRET'] = version_ref
         functions = Path(__file__).with_name('pipeline.sh').read_text().split('mkdir -p "$WORK"', 1)[0]
         with tempfile.TemporaryDirectory() as directory:
             result = subprocess.run(['bash', '-c', functions + r'''
@@ -123,6 +127,7 @@ guest_ssh() {
     touch "$WORK/home-required"
   fi
   if [[ "$*" == */root/.docker/config.json* ]]; then cat > "$WORK/docker-config"; fi
+  if [[ "$*" == */etc/octogee-registry-credentials* ]]; then cat > "$WORK/providers"; fi
   if [[ "$*" == *docker\ pull* ]]; then
     cat > "$WORK/pull-input"
     [[ "$TEST_FAIL" == 0 ]] || return 37
@@ -132,7 +137,7 @@ tar() { :; }
 guest_scp() { :; }
 if [[ "$TEST_CUSTOMIZE" == 1 ]]; then customize_guest; else preload_gateway_image; fi
 echo PRELOAD_DONE
-'''], env={**os.environ, 'OMARCHY_VERSION': 'fixture', 'OMARCHY_ISO_SHA256': 'fixture',
+'''], env={**environment, 'OMARCHY_VERSION': 'fixture', 'OMARCHY_ISO_SHA256': 'fixture',
                     'IMAGE_NAME': 'candidate', 'IMAGE_BUCKET': 'gs://fixture', 'DISK_GB': '40',
                     'IMAGE_DEVICE': '/dev/fixture', 'EVIDENCE_WORK': directory, 'TEST_PAYLOAD': str(Path(__file__).resolve().parent),
                     'OCTOGEE_DESKTOP_REGISTRY': registry,
@@ -142,6 +147,7 @@ echo PRELOAD_DONE
             commands = (Path(directory) / 'commands').read_text() if (Path(directory) / 'commands').exists() else ''
             token = (Path(directory) / 'pull-input').read_text() if (Path(directory) / 'pull-input').exists() else ''
             config = (Path(directory) / 'docker-config').read_text() if (Path(directory) / 'docker-config').exists() else ''
+            self.providers = (Path(directory) / 'providers').read_text() if (Path(directory) / 'providers').exists() else ''
             return result, commands, token, config
 
     def test_preloads_the_digest_through_the_credential_helper_without_a_stored_login(self):
@@ -179,6 +185,35 @@ echo PRELOAD_DONE
         self.assertEqual(config, '{"credHelpers": {"us-central1-docker.pkg.dev": "octogee"}}\n')
         self.assertLess(commands.index('install -D -m 0644 /dev/stdin /root/.docker/config.json'), commands.index('docker pull'))
         self.assertEqual(token, 'fixture-access-token')
+
+    def test_unconfigured_registry_records_an_anonymous_provider(self):
+        result, commands, _, config = self.preload()
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(config, '{}\n')
+        self.assertEqual(self.providers, 'registry.example anonymous\n')
+        self.assertLess(commands.index('install -D -m 0644 /dev/stdin /etc/octogee-registry-credentials'), commands.index('docker pull'))
+
+    def test_google_registry_records_the_google_identity_provider(self):
+        result, _, _, _ = self.preload(registry='us-central1-docker.pkg.dev/example/images')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.providers, 'us-central1-docker.pkg.dev google-identity\n')
+
+    def test_secret_ref_registry_preloads_through_the_helper_with_the_scoped_secret(self):
+        result, commands, token, config = self.preload(registry='registry.example:5000/operator', version_ref=PROVIDER_VERSION)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(config, '{"credHelpers": {"registry.example:5000": "octogee"}}\n')
+        self.assertEqual(self.providers, f'registry.example:5000 secret-ref {PROVIDER_VERSION}\n')
+        self.assertLess(commands.index('install -D -m 0644 /dev/stdin /etc/octogee-registry-credentials'), commands.index('docker pull'))
+        self.assertIn('docker pull --quiet registry.example:5000/operator/gateway-edge@sha256:' + 'b' * 64, commands)
+        self.assertEqual(token, 'fixture-access-token')
+        self.assertNotIn('fixture-access-token', commands + result.stdout + result.stderr)
+
+    def test_malformed_secret_ref_stops_the_preload_before_the_guest_changes(self):
+        result, commands, token, _ = self.preload(version_ref='registry-pull')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('invalid OCTOGEE_DESKTOP_REGISTRY_SECRET', result.stderr)
+        self.assertEqual(commands, '')
+        self.assertEqual(token, '')
 
     def test_preload_refuses_an_image_outside_the_configured_registry(self):
         result, commands, token, _ = self.preload(image_registry='registry.example/other')

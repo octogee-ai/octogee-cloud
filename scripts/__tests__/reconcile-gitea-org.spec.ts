@@ -15,7 +15,7 @@ describe("parseReconcileArgs", () => {
 
   it("--apply flips apply true", () => {
     expect(
-      parseReconcileArgs(["--env=prod", "--slug=ceckert", "--apply"]).apply,
+      parseReconcileArgs(["--env=prod", "--slug=fixture", "--apply"]).apply,
     ).toBe(true);
   });
 

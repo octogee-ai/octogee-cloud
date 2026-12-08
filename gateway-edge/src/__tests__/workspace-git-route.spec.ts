@@ -46,6 +46,7 @@ function grant(overrides: Partial<Extract<WorkspaceGitAuthorizationOutcome, { ki
       projectSlug: "orbit",
       githubToken: "gh-member-token",
       commitAuthor: { name: "Mem Ber", email: "member@example.com" },
+      repository: { kind: "repository" as const, id: 42 },
       ...overrides,
     },
   };
@@ -122,7 +123,7 @@ describe("gateway-local workspace git authorization", () => {
   });
 
   it.each(["status", "diff", "log", "branches"])("answers 503 CUSTOMER_DIR_MISSING for /git/%s when an authorized workspace is not mounted", async (name) => {
-    h.authorize.mockResolvedValueOnce(grant({ projectSlug: null, githubToken: null }));
+    h.authorize.mockResolvedValueOnce(grant({ projectSlug: null, githubToken: null, repository: { kind: "workspace" } }));
     h.resolveUserDir.mockResolvedValueOnce(null);
     const res = await request(app())
       .get(`/api/g/walter/workspace/git/${name}?slug=alice`)
@@ -180,6 +181,7 @@ describe("gateway-local workspace git authorization", () => {
     expect(h.gitCommit).toHaveBeenCalledWith("/customers/alice/projects/orbit", {
       message: "ship it",
       author: { name: "Mem Ber", email: "member@example.com" },
+      repository: { kind: "repository", id: 42 },
     });
   });
 
@@ -194,7 +196,7 @@ describe("gateway-local workspace git authorization", () => {
   });
 
   it("pushes a gitea-backed workspace tree without a github token", async () => {
-    h.authorize.mockResolvedValueOnce(grant({ projectSlug: null, githubToken: null }));
+    h.authorize.mockResolvedValueOnce(grant({ projectSlug: null, githubToken: null, repository: { kind: "workspace" } }));
     const res = await request(app())
       .post("/api/g/walter/workspace/git/push")
       .set("authorization", BEARER)
@@ -202,6 +204,6 @@ describe("gateway-local workspace git authorization", () => {
 
     expect(res.status).toBe(200);
     expect(h.resolveUserDir).toHaveBeenCalledWith(expect.any(String), "alice");
-    expect(h.gitPush).toHaveBeenCalledWith("/customers/alice", { branch: undefined });
+    expect(h.gitPush).toHaveBeenCalledWith("/customers/alice", { branch: undefined, repository: { kind: "workspace" } });
   });
 });

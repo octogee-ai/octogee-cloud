@@ -25,8 +25,9 @@ function prelaunchLease(gateway, user, activationBoot = false) {
         typeof lease.sourceGatewayId === "string",
         lease.sourceGatewayId !== gateway.gatewayId,
         user.gateway?.gatewayId === lease.sourceGatewayId,
-        user.slug === gateway.builderSlug,
-        lease.builderSlug === gateway.builderSlug,
+        user.uid === gateway.ownerUid,
+        typeof user.slug === "string" && user.slug === gateway.builderSlug,
+        lease.builderSlug === gateway.builderSlug || lease.builderSlug === undefined,
         Number.isSafeInteger(lease.sourceAssignmentEpoch),
     ].every(Boolean) ? lease : null;
 }
@@ -153,7 +154,7 @@ export async function isolatedBootMode(input) {
         return operatorBootMode(input);
     const lease = user.activationLease;
     if (!activationLeaseMatches(gateway, lease)) {
-        if (await isolatedPrelaunchReserved(input))
+        if (await isolatedPrelaunchReserved({ ...input, activationBoot: true }))
             return { mode: "prelaunch" };
         throw new Error("User activation authority is inconsistent");
     }

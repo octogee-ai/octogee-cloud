@@ -43,10 +43,11 @@ import { mattermostAccountSecretRef } from "../lib/mattermost-account-secrets.js
 import { readProjectRestoreReady } from "@octogee/core/project-asset-state";
 import { recordIsolatedNativeInitialState } from "../lib/isolated-native-initial-state.js";
 import { activationManifestTarPath, captureTargetWorkspaceIdentities, restoreTargetWorkspaceIdentities, captureSourceWorkspaceIdentities, writeActivationManifest, readActivationManifest as realReadActivationManifest } from "@octogee/core/migration-activation-manifest";
-import { createRestoreHandler } from "../lib/fleet-http-migration.js";
+import { createRestoreHandler } from "../lib/fleet-http-migration/index.js";
 import { gatewayScopedJobId, signFleetRequest } from "../lib/fleet-signature.js";
 import { FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
 import type { Request, Response as ExpressResponse } from "express";
+import { recordConfigRestoreOmissions, recordDurableConfigProjection } from "../lib/system-config.js";
 import { disableSystemConfigWatch, isSystemConfigWatchDisabled } from "../lib/system-config-watch-state.js";
 import { _resetReconcileInFlightForTests, reconcileFleet } from "../lib/reconcile-loop.js";
 
@@ -304,8 +305,8 @@ vi.mock('../lib/openclaw-cli.js', async importOriginal => ({
   runOpenClaw: offlineDetachMocks.run,
 }));
 const supervisorMocks = vi.hoisted(() => ({ status: vi.fn() }));
-vi.mock('../lib/surge-openclaw-process-gate.js', async importOriginal => ({
-  ...await importOriginal<typeof import('../lib/surge-openclaw-process-gate.js')>(),
+vi.mock('@octogee/shared/server/surge-openclaw-process', async importOriginal => ({
+  ...await importOriginal<typeof import('@octogee/shared/server/surge-openclaw-process')>(),
   createSurgeOpenClawProcessSupervisorClient: () => ({ status: supervisorMocks.status }),
 }));
 const restoreDefaultAgentWorkspaces = vi.hoisted(() => vi.fn());
@@ -454,6 +455,12 @@ vi.mock("../lib/mattermost-routing-activation.js", () => ({
   discardMattermostRoutingActivationForUsers: routingActivationMocks.discardForUsers,
   mattermostRoutingActivationPending: () => routingActivationMocks.pending,
   stopStaleMattermostRoutingAccounts: routingActivationMocks.stopStale,
+}));
+
+const freshRuntimeStoreMocks = vi.hoisted(() => ({ prepare: vi.fn() }));
+vi.mock("../lib/fresh-runtime-stores.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../lib/fresh-runtime-stores.js")>(),
+  prepareFreshRuntimeUserAgentAnchors: freshRuntimeStoreMocks.prepare,
 }));
 
 function mkClient(overrides: Partial<FleetBrokerClient> = {}): FleetBrokerClient {
@@ -607,6 +614,91 @@ function configuredUserClient(): FleetBrokerClient {
 }
 
 describe("Isolated target runtime enablement", () => {
+  it.each(["isolated", "shared"] as const)("reconciles %s durable membership after ACK and before enabling effects", async gatewayClass => {
+    const isolated = gatewayClass === "isolated";
+    const gatewayId = isolated ? "alice-user" : "shared-blue";
+    vi.stubEnv("GATEWAY_ID", gatewayId);
+    vi.stubEnv("GATEWAY_CLASS", gatewayClass);
+    vi.stubEnv("API_PUBLIC_URL", "https://api.example.invalid");
+    if (isolated) withUserClaim({ OPENCLAW_DIR: testRuntime.dir, GATEWAY_ID: gatewayId }, "alice");
+    const owner = "octogee-alice-coach";
+    const migrationId = "membership-target";
+    const repo = path.join(testRuntime.dir, "system_config");
+    let current = { agents: { entries: keyedRoster([SAFE_DEFAULT_AGENT_ID, owner]) },
+      cron: { enabled: false }, channels: { mattermost: { enabled: false, accounts: { "alice-coach": { enabled: false } } as Record<string, { enabled: boolean }> } } };
+    const desired = { ...structuredClone(current), cron: { enabled: true },
+      channels: { mattermost: { enabled: true, accounts: { "alice-coach": { enabled: true } } } } };
+    const revision = "a".repeat(40);
+    if (isolated) {
+      await fs.mkdir(repo, { recursive: true });
+      await fs.writeFile(path.join(repo, "openclaw.json"), JSON.stringify(desired));
+      execFileSync("git", ["init", "-b", "main"], { cwd: repo });
+      execFileSync("git", ["add", "openclaw.json"], { cwd: repo });
+      execFileSync("git", ["-c", "user.name=Synthetic Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture"], { cwd: repo });
+      recordDurableConfigProjection(testRuntime.dir, "alice", revision, [owner], { config: current, omissions: [] });
+    } else {
+      recordConfigRestoreOmissions(testRuntime.dir, migrationId, "alice", revision, []);
+    }
+    const reassertContext = contextFileConvergenceMocks.reassertConvergedContextFilesForSlug;
+    reassertContext.mockClear();
+    let acknowledged = false;
+    const reconcileProjectAgentMembership = vi.fn(async () => {
+      expect(current.channels.mattermost.accounts["alice-coach"].enabled).toBe(false);
+      if (reconcileProjectAgentMembership.mock.calls.length === 1) throw new Error("Mattermost temporarily unavailable");
+      current.channels.mattermost.accounts["alice-proj-example"] = { enabled: false };
+    });
+    const enabledSchedule = vi.fn();
+    const configPatch = vi.fn(async (patch: object) => {
+      const previousCron = current.cron.enabled;
+      current = mergePatch(current, patch) as typeof current;
+      if (!previousCron && current.cron.enabled) enabledSchedule();
+      return { ok: true };
+    });
+    const rpc = mkGatewayRpc({
+      configGet: vi.fn(async () => configSnapshot(structuredClone(current))),
+      configPatch, configPatchAndWaitForChange: configPatch,
+    });
+    const adapter = buildBrokeredLifecycleAdapter({ client: mkClient({
+      uidForSlug: vi.fn(async () => "uid-alice"),
+      userSnapshot: vi.fn(async () => aliceSnapshot({ gatewayId, runtimeMutationFenced: !acknowledged })),
+      assignmentRoster: vi.fn(async () => [{ uid: "uid-alice", state: acknowledged ? "serving" : "migrating", epoch: 4 }]),
+      reconcileProjectAgentMembership,
+    }), rpc, log: vi.fn(), isIsolatedGateway: () => isolated });
+    patchMocks.applyConfigPatch.mockImplementation(realApplyConfigPatch);
+    try {
+      const resume = () => adapter.resumeUser("alice", { migrationId, role: "target" });
+      await expect(resume()).rejects.toThrow("requires its current serving assignment");
+      expect(reconcileProjectAgentMembership).not.toHaveBeenCalled();
+      expect(reassertContext).not.toHaveBeenCalled();
+      acknowledged = true;
+      await expect(resume()).rejects.toThrow("Mattermost temporarily unavailable");
+      expect(rpc.configPatch).not.toHaveBeenCalled();
+      expect(reassertContext).not.toHaveBeenCalled();
+      expect(rpc.channelsStart).not.toHaveBeenCalled();
+      await resume();
+      expect(reconcileProjectAgentMembership).toHaveBeenNthCalledWith(2, "uid-alice");
+      expect(reassertContext).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ username: "alice" }));
+      expect(reassertContext.mock.invocationCallOrder[0]).toBeLessThan(configPatch.mock.invocationCallOrder[0]!);
+      expect(current.channels.mattermost.accounts["alice-coach"].enabled).toBe(true);
+      expect(current.cron.enabled).toBe(isolated);
+      expect(current.channels.mattermost.accounts["alice-proj-example"].enabled).toBe(true);
+      reconcileProjectAgentMembership.mockRejectedValue(new Error("Mattermost unavailable after successful ACK"));
+      await resume();
+      expect(reconcileProjectAgentMembership).toHaveBeenCalledTimes(2);
+      expect(reassertContext).toHaveBeenCalledTimes(1);
+      expect(enabledSchedule).toHaveBeenCalledTimes(isolated ? 1 : 0);
+      expect(rpc.schedulerMigration).not.toHaveBeenCalled();
+    } finally {
+      patchMocks.applyConfigPatch.mockReset().mockResolvedValue({ mode: "rpc", attempts: 1 });
+      await fs.rm(repo, { recursive: true, force: true });
+      await fs.rm(path.join(testRuntime.dir, ".durable-config-restore"), { recursive: true, force: true });
+      await fs.rm(path.join(testRuntime.dir, "system_config.watch.disabled"), { force: true });
+      await fs.rm(path.join(testRuntime.dir, ".durable-config-projection.json"), { force: true });
+      clearUserClaim();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it.each([
     { assigned: true, talkAgentId: "octogee-alice-coach" },
     { assigned: true, talkAgentId: undefined },
@@ -673,6 +765,217 @@ describe("Isolated target runtime enablement", () => {
         expect(current).toEqual(dormant);
         expect(isSystemConfigWatchDisabled(testRuntime.dir, "alice")).toBe(true);
       }
+    } finally {
+      patchMocks.applyConfigPatch.mockReset().mockResolvedValue({ mode: "rpc", attempts: 1 });
+      await fs.rm(repo, { recursive: true, force: true });
+      await fs.rm(path.join(testRuntime.dir, "system_config.watch.disabled"), { force: true });
+      clearUserClaim();
+      if (previousGatewayId === undefined) delete process.env.GATEWAY_ID;
+      else process.env.GATEWAY_ID = previousGatewayId;
+      if (previousGatewayClass === undefined) delete process.env.GATEWAY_CLASS;
+      else process.env.GATEWAY_CLASS = previousGatewayClass;
+      if (previousApiOrigin === undefined) delete process.env.API_PUBLIC_URL;
+      else process.env.API_PUBLIC_URL = previousApiOrigin;
+    }
+  });
+
+  it("re-enables imported Mattermost accounts on a fresh VM without flipping channel-level enabled or running redundant secrets.reload", async () => {
+    const previousGatewayId = process.env.GATEWAY_ID;
+    const previousGatewayClass = process.env.GATEWAY_CLASS;
+    const previousApiOrigin = process.env.API_PUBLIC_URL;
+    process.env.GATEWAY_ID = "alice-user";
+    process.env.GATEWAY_CLASS = "isolated";
+    process.env.API_PUBLIC_URL = "https://api.example.invalid";
+    withUserClaim({ OPENCLAW_DIR: testRuntime.dir, GATEWAY_ID: "alice-user" }, "alice");
+    const repo = path.join(testRuntime.dir, "system_config");
+    const desired = {
+      cron: { enabled: true },
+      channels: {
+        mattermost: { enabled: true, accounts: {} },
+        slack: { enabled: true, accounts: { primary: {} } },
+      },
+    };
+    let current = {
+      agents: { entries: keyedRoster([SAFE_DEFAULT_AGENT_ID]) },
+      cron: { enabled: true },
+      channels: {
+        mattermost: {
+          enabled: true,
+          accounts: {
+            "alice-coach": { enabled: true, botToken: "live-token" },
+            "alice-proj-orbit": { enabled: true, botToken: "live-proj-token" },
+          },
+        },
+        slack: { enabled: true, accounts: { primary: { enabled: true } } },
+      },
+    };
+    await fs.mkdir(repo, { recursive: true });
+    await fs.writeFile(path.join(repo, "openclaw.json"), JSON.stringify(desired));
+    execFileSync("git", ["init", "-b", "main"], { cwd: repo });
+    execFileSync("git", ["add", "openclaw.json"], { cwd: repo });
+    execFileSync("git", ["-c", "user.name=Synthetic Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture"], { cwd: repo });
+    patchMocks.applyConfigPatch.mockClear();
+    patchMocks.applyConfigPatch.mockImplementation(realApplyConfigPatch);
+    secretMocks.materializeActivationManifestSecret.mockResolvedValueOnce({
+      manifest: {
+        slug: "alice",
+        appliedFingerprint: "fp-alice",
+        agentId: "octogee-alice-coach",
+        accountId: "alice-coach",
+        agent: { id: "octogee-alice-coach", workspace: path.join(testRuntime.dir, "customers/alice") },
+        mattermostAccount: { botToken: { source: "file", provider: "octogee-mattermost", id: "/alice-coach" } },
+        projectAgents: [{
+          agentId: "octogee-alice-proj-orbit-coach",
+          accountId: "alice-proj-orbit",
+          agent: { id: "octogee-alice-proj-orbit-coach", workspace: path.join(testRuntime.dir, "customers/alice/projects/orbit") },
+          mattermostAccount: { botToken: { source: "file", provider: "octogee-mattermost", id: "/alice-proj-orbit" } },
+        }],
+      },
+      secretsChanged: true,
+    });
+    brokerCatalogMocks.materializeBrokerProfilesForAgents.mockReturnValueOnce({ materialized: 0, deferred: [] });
+    modelCredentialMocks.restoreModelCredentialOauthStoreForSlug.mockResolvedValueOnce({
+      restored: false, present: false, providers: [],
+    });
+    mocks.readActivationManifest.mockResolvedValueOnce({
+      slug: "alice",
+      appliedFingerprint: "fp-alice",
+      agentId: "octogee-alice-coach",
+      accountId: "alice-coach",
+      agent: { id: "octogee-alice-coach", workspace: path.join(testRuntime.dir, "customers/alice") },
+      mattermostAccount: { botToken: "pat-1" },
+      projectAgents: [{
+        agentId: "octogee-alice-proj-orbit-coach",
+        accountId: "alice-proj-orbit",
+        agent: { id: "octogee-alice-proj-orbit-coach", workspace: path.join(testRuntime.dir, "customers/alice/projects/orbit") },
+        mattermostAccount: { botToken: "pat-proj" },
+      }],
+    });
+    mocks.applyOpenClawActivationManifest.mockResolvedValueOnce({
+      elapsedMs: 12,
+      routingActivationRequired: false,
+      restartExistingAccountIds: [],
+      configNoop: false,
+      secretContractChanged: true,
+    });
+    mocks.removeActivationManifest.mockReset().mockResolvedValue(undefined);
+    const channelEnabledTransitions: boolean[] = [];
+    const rpc = mkGatewayRpc({
+      configGet: vi.fn(async () => configSnapshot(structuredClone(current))),
+      configPatch: vi.fn(async (patch) => {
+        current = mergePatch(current, patch) as typeof current;
+        channelEnabledTransitions.push(current.channels.mattermost.enabled);
+        return { ok: true };
+      }),
+      degradedSecretsStatus: vi.fn(async () => []),
+      secretsReload: vi.fn(async () => ({ ok: true, warningCount: 0 })),
+    });
+    const adapter = buildBrokeredLifecycleAdapter({
+      client: mkClient({
+        uidForSlug: vi.fn(async () => "uid-alice"),
+        userSnapshot: vi.fn(async () => aliceSnapshot({ gatewayId: "alice-user" })),
+        assignmentRoster: vi.fn(async () => [{ uid: "uid-alice", state: "serving", epoch: 4 }]),
+      }),
+      rpc,
+      log: vi.fn(),
+      isIsolatedGateway: () => true,
+    });
+    try {
+      await adapter.activateImportedUser("alice", { deferRuntimeVerification: true });
+      expect(current.channels.mattermost.enabled).toBe(true);
+      expect(current.channels.mattermost.accounts["alice-coach"].enabled).toBe(false);
+      expect(current.channels.mattermost.accounts["alice-proj-orbit"].enabled).toBe(false);
+      expect(current.channels.slack.enabled).toBe(false);
+
+      await adapter.resumeUser("alice", { migrationId: "mig-1", role: "target" });
+      expect(channelEnabledTransitions).toEqual([true, true]);
+      expect(current.channels.mattermost.accounts["alice-coach"].enabled).toBe(true);
+      expect(current.channels.mattermost.accounts["alice-proj-orbit"].enabled).toBe(true);
+      expect(current.channels.slack.enabled).toBe(true);
+      expect(rpc.degradedSecretsStatus).toHaveBeenCalledOnce();
+      expect(rpc.secretsReload).not.toHaveBeenCalled();
+    } finally {
+      patchMocks.applyConfigPatch.mockReset().mockResolvedValue({ mode: "rpc", attempts: 1 });
+      await fs.rm(repo, { recursive: true, force: true });
+      await fs.rm(path.join(testRuntime.dir, "system_config.watch.disabled"), { force: true });
+      clearUserClaim();
+      if (previousGatewayId === undefined) delete process.env.GATEWAY_ID;
+      else process.env.GATEWAY_ID = previousGatewayId;
+      if (previousGatewayClass === undefined) delete process.env.GATEWAY_CLASS;
+      else process.env.GATEWAY_CLASS = previousGatewayClass;
+      if (previousApiOrigin === undefined) delete process.env.API_PUBLIC_URL;
+      else process.env.API_PUBLIC_URL = previousApiOrigin;
+    }
+  });
+
+  it("still runs secrets.reload on target resume when deferred import restored OAuth credentials", async () => {
+    const previousGatewayId = process.env.GATEWAY_ID;
+    const previousGatewayClass = process.env.GATEWAY_CLASS;
+    const previousApiOrigin = process.env.API_PUBLIC_URL;
+    process.env.GATEWAY_ID = "alice-user";
+    process.env.GATEWAY_CLASS = "isolated";
+    process.env.API_PUBLIC_URL = "https://api.example.invalid";
+    withUserClaim({ OPENCLAW_DIR: testRuntime.dir, GATEWAY_ID: "alice-user" }, "alice");
+    const repo = path.join(testRuntime.dir, "system_config");
+    const desired = { cron: { enabled: true }, channels: { mattermost: { enabled: true, accounts: {} } } };
+    let current = {
+      agents: { entries: keyedRoster([SAFE_DEFAULT_AGENT_ID]) },
+      cron: { enabled: true },
+      channels: { mattermost: { enabled: true, accounts: { "alice-coach": { enabled: false } } } },
+    };
+    await fs.mkdir(repo, { recursive: true });
+    await fs.writeFile(path.join(repo, "openclaw.json"), JSON.stringify(desired));
+    execFileSync("git", ["init", "-b", "main"], { cwd: repo });
+    execFileSync("git", ["add", "openclaw.json"], { cwd: repo });
+    execFileSync("git", ["-c", "user.name=Synthetic Test", "-c", "user.email=test@example.invalid", "commit", "-m", "fixture"], { cwd: repo });
+    patchMocks.applyConfigPatch.mockClear();
+    patchMocks.applyConfigPatch.mockImplementation(realApplyConfigPatch);
+    brokerCatalogMocks.materializeBrokerProfilesForAgents.mockReturnValueOnce({ materialized: 0, deferred: [] });
+    modelCredentialMocks.restoreModelCredentialOauthStoreForSlug.mockResolvedValueOnce({
+      restored: true, present: true, providers: ["openai"],
+    });
+    mocks.readActivationManifest.mockResolvedValueOnce({
+      slug: "alice",
+      appliedFingerprint: "fp-alice",
+      agentId: "octogee-alice-coach",
+      accountId: "alice-coach",
+      agent: { id: "octogee-alice-coach", workspace: path.join(testRuntime.dir, "customers/alice") },
+      mattermostAccount: { botToken: "pat-1" },
+      projectAgents: [],
+    });
+    mocks.applyOpenClawActivationManifest.mockResolvedValueOnce({
+      elapsedMs: 12,
+      routingActivationRequired: false,
+      restartExistingAccountIds: [],
+      configNoop: false,
+      secretContractChanged: true,
+    });
+    mocks.removeActivationManifest.mockReset().mockResolvedValue(undefined);
+    const rpc = mkGatewayRpc({
+      configGet: vi.fn(async () => configSnapshot(structuredClone(current))),
+      configPatch: vi.fn(async (patch) => {
+        current = mergePatch(current, patch) as typeof current;
+        return { ok: true };
+      }),
+      degradedSecretsStatus: vi.fn(async () => []),
+      secretsReload: vi.fn(async () => ({ ok: true, warningCount: 0 })),
+    });
+    const adapter = buildBrokeredLifecycleAdapter({
+      client: mkClient({
+        uidForSlug: vi.fn(async () => "uid-alice"),
+        userSnapshot: vi.fn(async () => aliceSnapshot({ gatewayId: "alice-user" })),
+        assignmentRoster: vi.fn(async () => [{ uid: "uid-alice", state: "serving", epoch: 4 }]),
+      }),
+      rpc,
+      log: vi.fn(),
+      isIsolatedGateway: () => true,
+    });
+    try {
+      await adapter.activateImportedUser("alice", { deferRuntimeVerification: true });
+      expect(rpc.secretsReload).not.toHaveBeenCalled();
+
+      await adapter.resumeUser("alice", { migrationId: "mig-1", role: "target" });
+      expect(rpc.secretsReload).toHaveBeenCalledOnce();
     } finally {
       patchMocks.applyConfigPatch.mockReset().mockResolvedValue({ mode: "rpc", attempts: 1 });
       await fs.rm(repo, { recursive: true, force: true });
@@ -1684,10 +1987,15 @@ describe("buildBrokeredLifecycleAdapter migration import activation", () => {
       } });
       await expect(fs.access(path.join(testRuntime.dir, activationManifestTarPath("tester10")))).rejects.toThrow();
       if (retained) await writeActivationManifest(testRuntime.dir, manifest);
-      vi.mocked(f.rpc.configGet).mockImplementation(async () => assignedPersonaRoster(f, [f.userDefaultAgentId, f.projectId]));
+      let mountConfigReads = 0;
       const edited = Buffer.from("# Identity\n- Name: Legitimate later author\n");
-      vi.mocked(f.rpc.agentsCreate).mockImplementation(async params => { if (params.name === f.projectId) { await fs.writeFile(path.join(f.project, "IDENTITY.md"), edited); } throw new OpenclawWireError("rpc-error", `agent "${params.name}" already exists`); });
+      vi.mocked(f.rpc.configGet).mockImplementation(async () => {
+        if (++mountConfigReads === 2) await fs.writeFile(path.join(f.project, "IDENTITY.md"), edited);
+        return assignedPersonaRoster(f, [f.userDefaultAgentId, f.projectId]);
+      });
+      vi.mocked(f.rpc.agentsCreate).mockClear();
       await f.mount();
+      expect(f.rpc.agentsCreate).not.toHaveBeenCalled();
       expect(await fs.readFile(path.join(f.project, "IDENTITY.md"))).toEqual(edited);
       await expect(fs.access(path.join(testRuntime.dir, activationManifestTarPath("tester10")))).rejects.toThrow();
     } finally { vi.unstubAllEnvs(); }
@@ -2643,9 +2951,15 @@ describe("buildBrokeredLifecycleAdapter migration import activation", () => {
       expect(Object.keys(current.agents.entries)).toEqual([SAFE_DEFAULT_AGENT_ID, ...agentIds]);
       for (const id of agentIds) expect(current.agents.entries[id]).toEqual(expect.objectContaining({ model: "native-model" }));
       expect(current.cron).toEqual({ enabled: false, maxConcurrentRuns: 3 });
-      expect(current.channels.mattermost).toEqual({ enabled: false, baseUrl: "https://chat.example.invalid", accounts: {
+      expect(current.channels.mattermost).toEqual({ enabled: true, baseUrl: "https://chat.example.invalid", accounts: {
         "tester10-coach": { enabled: false }, "tester10-proj-orbit": { enabled: false },
       } });
+      const appliedManifest = mocks.applyOpenClawActivationManifest.mock.calls.at(-1)![0] as {
+        mattermostAccount: { enabled?: boolean };
+        projectAgents: Array<{ mattermostAccount: { enabled?: boolean } }>;
+      };
+      expect(appliedManifest.mattermostAccount.enabled).toBe(false);
+      expect(appliedManifest.projectAgents[0].mattermostAccount.enabled).toBe(false);
       expect(rpc.channelsStart).not.toHaveBeenCalled();
       expect(mocks.removeActivationManifest).not.toHaveBeenCalled();
     } finally {
@@ -3730,6 +4044,41 @@ describe("buildBrokeredLifecycleAdapter remove config patch", () => {
     } finally {
       if (configBefore) await fs.writeFile(OPENCLAW_CONFIG, configBefore);
       else await fs.rm(OPENCLAW_CONFIG, { force: true });
+    }
+  });
+
+  it("skips agents.detach for already-absent agents during non-erasure unmount while removing all agent dirs", async () => {
+    const configBefore = await fs.readFile(OPENCLAW_CONFIG).catch(() => null);
+    const oldStateDir = process.env.OPENCLAW_STATE_DIR;
+    const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "unmount-absent-agents-"));
+    process.env.OPENCLAW_STATE_DIR = stateDir;
+    const procRoot = path.join(stateDir, "proc");
+    await fs.mkdir(procRoot, { recursive: true });
+    const coachDir = path.join(stateDir, "agents", "octogee-alice-coach");
+    const projectDir = path.join(stateDir, "agents", "octogee-alice-proj-orbit-coach");
+    const customerDir = path.join(testRuntime.dir, "customers", "alice");
+    await fs.mkdir(path.join(coachDir, "agent"), { recursive: true });
+    await fs.mkdir(path.join(projectDir, "agent"), { recursive: true });
+    await fs.mkdir(customerDir, { recursive: true });
+    await fs.writeFile(OPENCLAW_CONFIG, JSON.stringify({ database: { families: { agent: { engine: "postgres" } } } }));
+    const agentsDetach = vi.fn(async ({ agentId }: { agentId: string }) => ({ ok: true as const, agentId, failed: [] }));
+    const rpc = mkRemovalRpc({ agents: { entries: keyedRoster(["octogee-bob-coach"]) } }, { agentsDetach });
+    const adapter = buildBrokeredLifecycleAdapter({ client: mkClient(), rpc, procRoot, log: vi.fn() });
+    try {
+      await expect(adapter.removeImportedUserBySlug!("alice")).resolves.toMatchObject({
+        wasMounted: true,
+        steps: ["config-patch-remove", "delete-dir"],
+      });
+      expect(agentsDetach).not.toHaveBeenCalled();
+      expect(fsSync.existsSync(coachDir)).toBe(false);
+      expect(fsSync.existsSync(projectDir)).toBe(false);
+      expect(fsSync.existsSync(customerDir)).toBe(false);
+    } finally {
+      if (oldStateDir === undefined) delete process.env.OPENCLAW_STATE_DIR;
+      else process.env.OPENCLAW_STATE_DIR = oldStateDir;
+      if (configBefore) await fs.writeFile(OPENCLAW_CONFIG, configBefore);
+      else await fs.rm(OPENCLAW_CONFIG, { force: true });
+      await fs.rm(stateDir, { recursive: true, force: true });
     }
   });
 
@@ -5191,6 +5540,64 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
     expect(events).toEqual(["patch", "remove-secret"]);
   });
 
+  it.each(["admitted", "unapplied", "shared"] as const)(
+    "scopes Native bootstrap suppression to the fresh isolated roster (%s)",
+    async (mode) => {
+      const isolated = mode !== "shared";
+      vi.stubEnv("GATEWAY_CLASS", isolated ? "isolated" : "shared");
+      if (isolated) stubUserClaim("alice");
+      const expectedSystemConfigCommit = "a".repeat(40);
+      const gatewayId = "alice-user";
+      const snapshot = aliceSnapshot({
+        gatewayId, status: "complete", runtimeMutationFenced: true,
+        restoreAuthority: { uid: "uid-alice", slug: "alice", gatewayId, fromGatewayId: "source",
+          migrationId: "rebuild", assignmentEpoch: 1, operationId: "operation", attemptId: "attempt",
+          phase: "dispatched", claimStartedAt: 1, dispatchedAt: 2, dispatchClaimStartedAt: 1,
+          freshRuntimeStores: true, expectedSystemConfigCommit },
+      });
+      const initial = { agents: { entries: {}, defaults: { skipBootstrap: false } },
+        cron: { enabled: false }, channels: { mattermost: { enabled: false, accounts: {} } } };
+      let current = structuredClone(initial);
+      freshRuntimeStoreMocks.prepare.mockResolvedValueOnce({ report: vi.fn() });
+      const agentsCreate = vi.fn(async () => { throw new Error(`Native saw skipBootstrap=${current.agents.defaults.skipBootstrap}`); });
+      const configPatch = vi.fn(async (patch: object) => {
+        if (mode === "admitted") current = mergePatch(current, patch) as typeof initial;
+        return { ok: true };
+      });
+      const rpc = mkGatewayRpc({ ...rosterRpc(initial), agentsCreate,
+        configGet: vi.fn(async () => configSnapshot(structuredClone(current))),
+        configPatch, configPatchAndWaitForChange: configPatch,
+      });
+      if (isolated) patchMocks.applyConfigPatch.mockImplementationOnce(realApplyConfigPatch);
+      const adapter = buildBrokeredLifecycleAdapter({
+        client: mkClient({ userSnapshot: vi.fn(async () => snapshot) }),
+        rpc, log: vi.fn(), isIsolatedGateway: () => isolated,
+      });
+
+      const mount = adapter.applyAddUserConfigPatch(snapshot, null, {
+        expectedSystemConfigCommit, freshRuntimeStores: true,
+        ...(isolated ? {} : { beforeRuntimePublish: async () => undefined }),
+      });
+      if (mode === "admitted") {
+        await expect(mount).rejects.toThrow("Native saw skipBootstrap=true");
+        expect(agentsCreate).toHaveBeenCalledTimes(1);
+      } else if (mode === "unapplied") {
+        await expect(mount).rejects.toThrow("Target Native did not apply pinned workspace bootstrap policy");
+        expect(agentsCreate).not.toHaveBeenCalled();
+      } else {
+        await expect(mount).rejects.toThrow("Native saw skipBootstrap=false");
+        expect(agentsCreate).toHaveBeenCalledTimes(1);
+      }
+      if (isolated) {
+        expect(configPatch).toHaveBeenCalledWith({ agents: { defaults: { skipBootstrap: true } } }, expect.anything(), undefined);
+      } else {
+        expect(configPatch).not.toHaveBeenCalled();
+      }
+      expect(current.cron.enabled).toBe(false);
+      expect(current.channels.mattermost.enabled).toBe(false);
+    },
+  );
+
   it("registers Mattermost before activating the first configured owner's routing after prelaunch", async () => {
     vi.stubEnv("GATEWAY_CLASS", "isolated");
     stubUserClaim("alice");
@@ -5208,6 +5615,7 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
       const patch = buildPatch(config);
       registered = patch.channels?.mattermost?.enabled === true;
       expect(patch.channels?.mattermost?.accounts).toHaveProperty("alice-coach");
+      expect(patch.agents?.defaults).not.toHaveProperty("skipBootstrap");
       return { mode: "rpc", attempts: 1 };
     });
     routingActivationMocks.activate.mockImplementationOnce(async () => {
@@ -6257,8 +6665,23 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
     await adapter.applyAddUserConfigPatch(aliceSnapshot(), { _coachPersonalToken: "pat-1" });
     await adapter.applyAddUserConfigPatch(aliceSnapshot(), { _coachPersonalToken: "pat-1" });
 
-    expect(configGet).toHaveBeenCalledTimes(6);
+    expect(configGet).toHaveBeenCalledTimes(5);
+    expect(rpc.agentsCreate).toHaveBeenCalledOnce();
     expect(rpc.agentsDelete).not.toHaveBeenCalled();
+  });
+
+  it("clears confirmed roster state when a mount fails so recovery retries agents.create", async () => {
+    const liveRoster = { agents: { entries: keyedRoster(["octogee-alice-coach"]) } };
+    const rpc = mkRemovalRpc(liveRoster);
+    const adapter = buildBrokeredLifecycleAdapter({ client: mkClient(), rpc, log: vi.fn() });
+    routingActivationMocks.capture.mockRejectedValueOnce(new Error("mount interrupted"));
+
+    await expect(
+      adapter.applyAddUserConfigPatch(aliceSnapshot(), { _coachPersonalToken: "pat-1" }),
+    ).rejects.toThrow("mount interrupted");
+    await adapter.applyAddUserConfigPatch(aliceSnapshot(), { _coachPersonalToken: "pat-1" });
+
+    expect(rpc.agentsCreate).toHaveBeenCalledTimes(2);
   });
 
   it("creates an agent the roster does not carry yet through agents.create, not the patch alone", async () => {
@@ -7520,6 +7943,34 @@ it("never detaches a foreign agent while exporting a Builder roster", async () =
   expect(rpc.agentsDetach).not.toHaveBeenCalled();
 });
 
+it("retries transient UNAVAILABLE agent drain timeouts during batched detach", async () => {
+  const workspace = "octogee-alice-coach";
+  const projects = ["one", "two"].map(project => `octogee-alice-proj-${project}-coach`);
+  const configured = [workspace, ...projects];
+  let batchAttempts = 0;
+  await withPostgresAgentConfig({}, async () => {
+    const rpc = mkGatewayRpc({
+      configGet: vi.fn(async () => configSnapshot({ agents: { entries: keyedRoster(configured) } })),
+      agentsDetachMany: vi.fn(async () => {
+        batchAttempts += 1;
+        if (batchAttempts === 1) {
+          throw new OpenclawWireError(
+            "rpc-error",
+            `timed out waiting for agent "${projects[0]}" deletion preparation`,
+            { serverCode: "UNAVAILABLE" },
+          );
+        }
+        return { ok: true, results: [] };
+      }),
+      agentsDetach: vi.fn(async ({ agentId }) => ({ ok: true, agentId })),
+    });
+    const adapter = buildBrokeredLifecycleAdapter({ client: mkClient(), rpc, log: vi.fn(), isIsolatedGateway: () => true });
+    await adapter.detachSourceAgents!("alice", [workspace, ...projects], new AbortController().signal);
+    expect(rpc.agentsDetachMany).toHaveBeenCalledTimes(2);
+    expect(rpc.agentsDetach).toHaveBeenCalledExactlyOnceWith({ agentId: workspace });
+  });
+});
+
 async function withPostgresAgentConfig(config: Record<string, unknown>, run: () => Promise<void>): Promise<void> {
   const previous = await fs.readFile(OPENCLAW_CONFIG).catch((error: NodeJS.ErrnoException) => {
     if (error.code === "ENOENT") return null;
@@ -7687,4 +8138,46 @@ it("purges a retired configured user PostgreSQL project without deleting importe
     expect(rpc.agentsDelete).toHaveBeenCalledExactlyOnceWith({ agentId: retiredId, deleteFiles: false });
     expect(agentsDetach).not.toHaveBeenCalled();
   });
+});
+
+it("threads wire-resolved resolvedPolicy and contextFilePolicy from the cached broker snapshot into reassert calls", async () => {
+  modelCredentialMocks.syncModelCredentialsForUser.mockClear();
+  contextFileConvergenceMocks.reassertConvergedContextFilesForSlug.mockClear();
+  const resolvedPolicy = {
+    modelAccess: "house_only" as const,
+    spendWeekUsd: 1,
+    spendWindowUsd: 1,
+    toolAccess: false,
+    houseFallback: true,
+  };
+  const contextFilePolicy = {
+    templateKey: "compact",
+    removedFiles: ["BOOTSTRAP.md"],
+  };
+  const snapshot = aliceSnapshot({ resolvedPolicy, contextFilePolicy });
+  const adapter = buildBrokeredLifecycleAdapter({
+    client: mkClient({ userSnapshot: vi.fn(async () => snapshot) }),
+    rpc: {} as unknown as GatewayRpcClient,
+    log: vi.fn(),
+  });
+
+  await adapter.loadUserSnapshot(snapshot.uid);
+
+  const userData = {
+    username: snapshot.slug,
+    timeZone: null,
+    planInputs: {},
+    byotActive: false,
+    provisioning: { openclaw: { status: "complete" as const } },
+  };
+  await adapter.reassertByotForUser(userData);
+  await adapter.reassertConvergedContextFilesForUser(userData);
+
+  expect(modelCredentialMocks.syncModelCredentialsForUser).toHaveBeenCalledWith(
+    expect.objectContaining({ ...userData, resolvedPolicy }),
+    expect.objectContaining({ applyConfigPatch: expect.any(Function) }),
+  );
+  expect(contextFileConvergenceMocks.reassertConvergedContextFilesForSlug).toHaveBeenCalledWith(
+    expect.objectContaining({ ...userData, contextFilePolicy }),
+  );
 });

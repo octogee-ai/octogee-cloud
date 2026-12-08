@@ -25,9 +25,11 @@ export interface AdminUserHome {
 }
 
 export interface AdminIsolatedCapabilityInputs {
+  readSizingKey?: AdminIsolatedCapabilities["readSizingKey"];
   namespace: string;
   log(message: string): void;
   readGatewayPodDiagnostics?: (gatewayId: string) => Promise<GatewayPodDiagnostics>;
+  requestGatewayReconcile?: AdminIsolatedCapabilities["requestGatewayReconcile"];
   runKubectl?: KubectlSubprocess;
   userHome?: AdminUserHome;
 }
@@ -82,7 +84,7 @@ export function adminHomeCapabilities(userHome: AdminUserHome): HomeCapabilities
 }
 
 export function adminIsolatedCapabilities(inputs: AdminIsolatedCapabilityInputs): AdminIsolatedCapabilities | undefined {
-  const { readGatewayPodDiagnostics } = inputs;
+  const { readGatewayPodDiagnostics, readSizingKey } = inputs;
   if (!readGatewayPodDiagnostics) return undefined;
   const authSecrets = createAuthSecretEnsurer({
     runKubectl: inputs.runKubectl ?? ((args, options) => spawnKubectl(args, options)),
@@ -94,6 +96,8 @@ export function adminIsolatedCapabilities(inputs: AdminIsolatedCapabilityInputs)
     sourceRecoveryPending: adminPlacementCapabilities.schedulerHandoffAwaitingRelease,
     ensureAuthSecret: (input) => authSecrets.ensureAuthSecret(input),
     readGatewayPodDiagnostics,
+    ...(inputs.requestGatewayReconcile ? { requestGatewayReconcile: inputs.requestGatewayReconcile } : {}),
+    ...(readSizingKey ? { readSizingKey } : {}),
     ...(inputs.userHome ? { home: adminHomeCapabilities(inputs.userHome) } : {}),
   };
 }

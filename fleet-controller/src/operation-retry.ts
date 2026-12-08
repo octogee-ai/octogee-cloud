@@ -1,3 +1,4 @@
+import { hasDurableRebuildRollback } from "@octogee/core/durable-user-rebuild";
 import { isAuthorizedHomeArchiveOrigin } from "@octogee/core/admin-fleet-router";
 import { RELEASE_RESTORED_HOME_BACKUP } from "@octogee/core/isolated-gateway-lifecycle";
 import { isUserActivateOperationIdFor, isUserReturnOperationIdFor } from "@octogee/shared/types/isolated-operation-ids";
@@ -170,8 +171,9 @@ export function operationNeedsDurableRestartResume(op: {
   schedulerHandoffReleased?: boolean;
   cutoverCommittedAt?: number;
   sourceTransferExecution?: SourceTransferExecution;
+  sourceRuntimeRecovery?: Record<string, unknown>;
 }): boolean {
-  return migrationCutoverNeedsRecovery(op) ||
+  return migrationNeedsRuntimeRestartResume(op) ||
     op.schedulerHandoff?.forwardRecovery !== undefined ||
     sourceTransferBlocksRelease(op.sourceTransferExecution) || op.kind === "suspend-user" ||
     (op.kind === "restart-gateway" && (op.input?.restoreRecovery !== undefined || op.input?.sourceRecovery !== undefined)) ||
@@ -325,6 +327,11 @@ function isHomeBackupReleasePending({ op, result }: OperationCompletionInput): b
   return op.kind === "gateway-vm" && op.input?.action === RELEASE_RESTORED_HOME_BACKUP && result.output?.homeBackupReleasePending === true;
 }
 
+function hasLevelTriggeredMigrationFence({ op, result }: OperationCompletionInput): boolean {
+  return op.kind === MIGRATE_USER_KIND && (result.output?.gatewayCompatibilityPending === true ||
+    op.input?.durableRebuild === true && result.output?.durableRebuildFencePending === true);
+}
+
 function hasLevelTriggeredFence(input: OperationCompletionInput): boolean {
   const { op, result } = input;
   if (recordOutput(result.output?.deletionBlocked)) return false;
@@ -332,7 +339,7 @@ function hasLevelTriggeredFence(input: OperationCompletionInput): boolean {
     recordOutput(result.output?.deletionFencePending) ||
     recordOutput(result.output?.deletionCleanupRetry) ||
     isHomeBackupReleasePending(input) ||
-    op.kind === MIGRATE_USER_KIND && result.output?.gatewayCompatibilityPending === true ||
+    hasLevelTriggeredMigrationFence(input) ||
     op.kind === "suspend-user" ||
     op.kind === "erase-user";
 }
@@ -571,6 +578,10 @@ export function buildOperationCompletionUpdate(
   return retry
     ? pendingCompletion(input, attempts, failure)
     : failedCompletion(input, persistedSteps, attempts, failure);
+}
+
+function migrationNeedsRuntimeRestartResume(op: Parameters<typeof operationNeedsDurableRestartResume>[0]): boolean {
+  return migrationCutoverNeedsRecovery(op) || (op.kind === MIGRATE_USER_KIND && hasDurableRebuildRollback(op));
 }
 
 function migrationCutoverNeedsRecovery(

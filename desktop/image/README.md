@@ -18,6 +18,7 @@ trust boundaries.
 export OCTOGEE_DESKTOP_REGISTRY=<your registry>   # default ghcr.io/octogee-ai/octogee-cloud
 export OCTOGEE_DESKTOP_GATEWAY_IMAGE="$OCTOGEE_DESKTOP_REGISTRY/octogee-gateway-builder@sha256:<digest>"
 export OCTOGEE_DESKTOP_EDGE_IMAGE="$OCTOGEE_DESKTOP_REGISTRY/gateway-edge@sha256:<digest>"
+export OCTOGEE_DESKTOP_REGISTRY_SECRET=projects/<project>/secrets/<secret>/versions/<version>   # optional, private registry outside Google
 desktop/image/build.sh --project <test-project>
 ```
 
@@ -27,12 +28,52 @@ from, as `host[:port]/repository`. It defaults to the public release registry.
 pinned by digest, in exactly that registry. Any other image stops the build
 before a VM starts, and the error names both the image and the registry.
 
-The factory writes `/root/.docker/config.json` for that registry's host. A
-Google registry host (`<region>-docker.pkg.dev` or `gcr.io`) is routed to
-`docker-credential-octogee`, which hands Docker the builder's Google access
-token at build time and the VM's on the booted VM. Every other host gets no
-credential helper and pulls anonymously, so a private registry that is not a
-Google registry cannot be used.
+### Registry credentials
+
+Each registry host pulls through one credential provider:
+
+| Provider | Chosen when | Credential |
+| --- | --- | --- |
+| `google-identity` | The host is `<region>-docker.pkg.dev` or `gcr.io` | The builder's Google access token at build time, the VM's on the booted VM |
+| `secret-ref` | `OCTOGEE_DESKTOP_REGISTRY_SECRET` is set | The `username:password` held in that Secret Manager secret version |
+| `anonymous` | Any other host | None |
+
+The factory records the registry's provider in
+`/etc/octogee-registry-credentials` as one line, `<host> <provider>
+[<secret version>]`. It holds only the secret's name. It also writes
+`/root/.docker/config.json`, which routes a `google-identity` or `secret-ref`
+host to `docker-credential-octogee` and leaves every other host without a
+helper.
+
+The helper answers only for the host Docker asks about, and only with that
+host's provider. For a `secret-ref` host it reads the secret version from
+Secret Manager with the same Google access token and hands Docker the username
+and password on its standard output. The token goes to `curl` on standard
+input. The credential is never written to disk, never placed in process
+arguments and never logged. A host with no entry is never offered another
+host's credential: Google hosts keep the VM identity and every other host
+pulls anonymously. `octo-gateway-agent` hands the same file to the VM agent,
+which applies the same rules when it pulls bundle images through the Docker
+Engine API.
+
+`OCTOGEE_DESKTOP_REGISTRY_SECRET` must name a version
+(`projects/<project>/secrets/<secret>/versions/<n|latest>`), and it is refused
+for a Google registry host. Grant `roles/secretmanager.secretAccessor` on that
+secret to the nested builder VM's service account (`--service-account`, or the
+project's default compute account), to the account `gcloud` runs as for a
+`--base-cache` build, and to the isolated gateway VM's service account. Secret
+Manager accepts only the `cloud-platform` access scope, so `build.sh` adds it
+to the nested builder's `storage-rw,logging-write` scopes when the secret is
+set; a builder kept from an earlier run with `--keep-builder` keeps its old
+scopes. The fleet controller already creates gateway VMs with `cloud-platform`.
+
+Docker Hub is one host whether it is written `docker.io`, `index.docker.io` or
+`registry-1.docker.io`: the provider file records it as `docker.io`, and the
+Docker config routes Docker's Hub server URL, `https://index.docker.io/v1/`,
+and each of those three host names to the helper, whichever one the image
+references use.
+A missing secret fails the pull with an error that names the secret and the
+host, and a secret that does not hold `username:password` fails the same way.
 
 1. Creates a nested-virt builder VM (`n2-standard-8`, Debian 12) with a second
    40 GB pd-ssd (`<builder>-image`, auto-deleted with the builder) that will
@@ -201,7 +242,7 @@ and Chromium actually showing the Desk.
 | `octo-desktop.service` | as `octo`, on the user manager's session bus `/run/user/1000/bus` with AT-SPI running: Hyprland on the `vkms` output at 1440x900, wayvnc, noVNC over websockify, the control API, Chromium with its accessibility tree exposed; everything bound to 127.0.0.1 |
 | `octo-desktop-lifecycle.service` | root-only Unix socket for checkpoint freeze/thaw and restore stop/start of the desktop plus applications in `user@1000.service`; `stop-home` allows a full-home restore only behind a closed restore gate with the desktop, user manager and sshd inactive and no `octo` processes, and `start` refuses while the gate exists, then starts the user manager, `octo-home-migrate` and the desktop in that order, and sshd whether or not they started |
 | `octo-metadata-ssh-keys.service` | installs `octo:` keys from GCE metadata before sshd |
-| `octo-gateway-agent.service` | blocks the metadata server for uid 1000, polls instance metadata until `gateway-id`, `gateway-image`, and `octogee-api-url` are set, then pulls the gateway image with the VM's service account and runs the registration agent (`gateway-supervisor/lib/vm-gateway-agent`) from that image against the host Docker socket, with the home disk mounted at `/srv/octogee` and no view of the boot disk's `/home/octo`. It wants `octo-home-migrate` without requiring it, so it still restarts after a failed migration; Docker keeps requiring the migration. A new image pull requires at least 16 GiB free on the Docker boot filesystem; an already-cached image can start below that threshold |
+| `octo-gateway-agent.service` | blocks the metadata server for uid 1000, polls instance metadata until `gateway-id`, `gateway-image`, and `octogee-api-url` are set, then pulls the gateway image with the VM's service account and runs the registration agent (`vm-gateway-agent/`) from that image against the host Docker socket, with the home disk mounted at `/srv/octogee` and no view of the boot disk's `/home/octo`. It wants `octo-home-migrate` without requiring it, so it still restarts after a failed migration; Docker keeps requiring the migration. A new image pull requires at least 16 GiB free on the Docker boot filesystem; an already-cached image can start below that threshold |
 | `docker.service` | hosts the gateway and gateway-edge containers the agent manages |
 
 Power: `HandlePowerKey=poweroff`, so a GCE stop completes on the ACPI signal
@@ -251,7 +292,7 @@ boots as before.
 | noVNC, websockify | `customize.sh` |
 | hyprbars (hyprwm/hyprland-plugins commit) | `customize.sh` (`HYPRBARS_COMMIT`) |
 | Dock + window switcher shell plugins | `rootfs/usr/share/omarchy/octo-desktop/plugins/provenance.json` |
-| Session scripts | `../rootfs` (shared with the container spike) |
+| Session scripts | `../rootfs` (shared with the [development container](../docs/development-container.md)) |
 
 ## Results
 
@@ -282,6 +323,25 @@ clean exit; the seal removes the build key so the poweroff rides the same SSH
 session; the builder needs `/dev/kvm` opened; `gcloud compute ssh` with the
 default RSA key was refused by fresh VMs on 2026-09-05 while an ed25519 key
 delivered the same way worked, so the orchestrator uses its own ed25519 key.
+
+### Why `vkms` and `vgem`
+
+A Compute Engine guest has no VGA or virtio-gpu device and no `/dev/dri`, and
+Hyprland's backend needs both a KMS display and a render node. `vkms` supplies
+the display and `vgem` the render node; either alone fails (`vkms` only:
+"Can't create renderer, no matching devices"; `vgem` only: "not a KMS
+device"). Both are stock modules in the Arch kernel Omarchy ships and absent
+from Debian's cloud and full kernels, which is why the desktop is a VM rather
+than a container on a GKE node.
+
+The spike that chose this measured Omarchy installed unattended under QEMU/KVM
+on a Compute Engine host (4 vCPU / 8 GiB), then as a native VM:
+
+| Guest shape | Hyprland up | Chromium mapped | Screenshot | Settled CPU / guest mem |
+| --- | --- | --- | --- | --- |
+| virtio-vga display device | 0.71 s | 2.5 s | 0.14 s | 2.1 GiB used (Hyprland ~230% at 75 Hz before `vfr`) |
+| no display device, `vkms` + `vgem` loaded | 0.43 s | 3.2 s | 0.09 s | Hyprland 0%, Chromium 0%, 1.9 GiB used |
+| native Compute Engine VM (n2-standard-4) | 0.46 s | 4.2 s | 0.10 s | Hyprland 0%, Chromium 0%, 2.4 GiB used |
 
 ## Candidate acceptance and publication
 

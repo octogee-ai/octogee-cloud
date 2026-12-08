@@ -1,0 +1,54 @@
+# Builds the complete Shared and Builder images from the exact octogee-cloud HEAD with the pinned packages and
+# qualifies them: real config writers, strict isolated Doctor comparison, plugins, native hooks, Skills and Memory
+# workers and a Gateway health check. Nothing is pushed; the build log is the evidence.
+# Submitted by gateway/openclaw-tarball/qualify.mjs images.
+options:
+  diskSizeGb: 220
+  logging: CLOUD_LOGGING_ONLY
+  machineType: E2_HIGHCPU_32
+timeout: 3600s
+substitutions:
+  _CLOUD_SHA: ''
+  _SOURCE_SHA: ''
+  _REGISTRY: ''
+steps:
+- id: docker-auth
+  name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
+  entrypoint: bash
+  env: ['DOCKER_CONFIG=/docker-auth', 'REGISTRY=${_REGISTRY}']
+  volumes:
+  - name: docker-auth
+    path: /docker-auth
+  args: ['gateway/openclaw-tarball/qualify/docker-auth.sh']
+  waitFor: ['-']
+- id: fetch-pinned-packages
+  name: node:24.22.2-bookworm
+  entrypoint: bash
+  args: ['-ec', 'node gateway/openclaw-tarball/fetch-release.mjs --to=gateway/openclaw-tarball && bash gateway/openclaw-tarball/extract-npm.sh gateway/openclaw-tarball/openclaw-fork.tgz']
+  waitFor: ['-']
+- id: postgres-16-pgvector
+  name: gcr.io/cloud-builders/docker
+  entrypoint: bash
+  args: ['gateway/openclaw-tarball/qualify/start-postgres.sh', 'pg-images']
+  waitFor: ['-']
+- id: plan-gateway-images
+  name: node:24.22.2-bookworm
+  entrypoint: bash
+  env: ['CLOUD_SHA=${_CLOUD_SHA}', 'REGISTRY=${_REGISTRY}']
+  args: ['gateway/openclaw-tarball/qualify/plan-images.sh']
+  waitFor: ['fetch-pinned-packages']
+- id: build-shared-and-builder
+  name: docker:29-cli
+  entrypoint: sh
+  env: ['DOCKER_CONFIG=/docker-auth']
+  volumes:
+  - name: docker-auth
+    path: /docker-auth
+  args: ['-ec', 'docker buildx create --name gateway-refresh --driver docker-container --use && docker buildx bake --file=gateway/openclaw-tarball/qualify/bake.json']
+  waitFor: ['plan-gateway-images', 'docker-auth']
+- id: verify-shared-and-builder
+  name: gcr.io/cloud-builders/docker
+  entrypoint: bash
+  env: ['CLOUD_SHA=${_CLOUD_SHA}', 'SOURCE_SHA=${_SOURCE_SHA}', 'REGISTRY=${_REGISTRY}', 'DSN=postgresql://gateway_user:gateway_pass@pg-images:5432/octogee_qual']
+  args: ['gateway/openclaw-tarball/qualify/verify-images.sh']
+  waitFor: ['build-shared-and-builder', 'postgres-16-pgvector']

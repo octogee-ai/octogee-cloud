@@ -33,6 +33,8 @@ gatewayChart: /charts/octogee-gateway
 # targets, in the shape of core/src/deployment-targets.json. Empty uses the
 # bundled registry.
 deploymentTargets: {}
+deploymentTargetsPath: ""
+placeholderEmailDomain: ""
 
 # Values for every gateway release, used instead of the target's
 # gatewayValuesFile inside the baked chart. Empty uses that file.
@@ -62,6 +64,10 @@ env:
   mmUrl: ""
   systemNotificationUrl: ""
 
+# Product sizing callback URL. When set, the controller authenticates with a
+# projected service account token for the audience octogee-product-model-access.
+productSizingKeysUrl: ""
+
 # The provisioning service's in-cluster base URL. Empty turns the fleet
 # controller's provisioning spec writes, result mirror and Admin API
 # provisioning routes off. When set, the controller authenticates with a
@@ -78,18 +84,17 @@ fleetIdentity:
   # fleet command line signs short-lived tokens with the matching private key.
   operatorKeySecretName: ""
 
+oidc:
+  issuer: ""
+  audience: ""
+  jwksUri: ""
+
 # Gitea gateway SSH key sweep: dry-run logs per-user managed-key counts,
 # enforce deletes keys whose owning gateway pod or VM is gone.
 # legacy governs legacy-titled keys separately: enforce deletes those whose key
 # material no live gateway serving that user holds under its owner title.
 giteaGatewayKeyGc:
   mode: enforce
-
-posthog:
-  host: ""
-  projectId: ""
-  personalApiKeySecretName: posthog-cloud
-  personalApiKeySecretKey: personal_api_key
 
 modelKeyIssuer:
   enabled: true

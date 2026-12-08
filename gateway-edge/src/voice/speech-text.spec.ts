@@ -14,7 +14,7 @@ describe("prepareSpeechText", () => {
       "console.log('hi')",
       "```",
       "> Remember: bring the card.",
-      "See https://octogee.com for more [[reply_to_x]]",
+      "See https://example.com for more [[reply_to_x]]",
     ].join("\n");
     expect(prepareSpeechText(md)).toBe(
       "Your day. Here's what I found — two things: Call Dr. Lee at 3pm (details). Pick up the prescription. (code omitted). Remember: bring the card. See a link for more.",

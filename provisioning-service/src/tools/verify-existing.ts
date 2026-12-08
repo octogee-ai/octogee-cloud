@@ -26,7 +26,9 @@ Environment, the names the provisioning service reads:
   PROVISIONING_GIT_HOST_URL (the git host root; the API is under /api/v1),
   PROVISIONING_GIT_HOST_ADMIN_TOKEN
 
-users.json is the output of this query against the platform database:
+users.json is the output of this read-only query against the platform database.
+The platform API and fleet controller keep their tables in the "platform"
+schema, so the query names it on every table:
   SELECT json_agg(json_build_object(
     'uid', u.uid, 'slug', u.slug, 'email', COALESCE(a.email, ''),
     'stored', json_build_object(
@@ -34,15 +36,15 @@ users.json is the output of this query against the platform database:
       'generalChannelId', g.channel_host_channel_id,
       'agentChannelId', c.channel_host_channel_id,
       'agentBotUserId', ca.external_user_id)))
-  FROM users u
-  LEFT JOIN user_accounts a ON a.uid = u.uid
-  LEFT JOIN workspaces w ON w.slug = u.slug
-  LEFT JOIN channel_identities cu ON cu.owner_kind = 'user' AND cu.owner_id = u.uid
+  FROM platform.users u
+  LEFT JOIN platform.user_accounts a ON a.uid = u.uid
+  LEFT JOIN platform.workspaces w ON w.slug = u.slug
+  LEFT JOIN platform.channel_identities cu ON cu.owner_kind = 'user' AND cu.owner_id = u.uid
     AND cu.channel_provider = 'managed' AND cu.channel_installation = 'default'
-  LEFT JOIN channel_identities ca ON ca.owner_kind = 'agent' AND ca.owner_id = u.uid
+  LEFT JOIN platform.channel_identities ca ON ca.owner_kind = 'agent' AND ca.owner_id = u.uid
     AND ca.channel_provider = 'managed' AND ca.channel_installation = 'default'
-  LEFT JOIN workspace_channels g ON g.workspace_slug = u.slug AND g.project_slug = '' AND g.channel_id = 'general'
-  LEFT JOIN workspace_channels c ON c.workspace_slug = u.slug AND c.project_slug = '' AND c.channel_id = 'coach-dm'
+  LEFT JOIN platform.workspace_channels g ON g.workspace_slug = u.slug AND g.project_slug = '' AND g.channel_id = 'general'
+  LEFT JOIN platform.workspace_channels c ON c.workspace_slug = u.slug AND c.project_slug = '' AND c.channel_id = 'coach-dm'
   WHERE u.admitted AND u.slug IS NOT NULL;
 
 Optional per user: "displayName": {"first", "last"}, "agentChannel" (default

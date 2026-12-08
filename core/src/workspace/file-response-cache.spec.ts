@@ -14,6 +14,7 @@ const target: FileTarget = {
   provider: "gitea",
   org: "alice",
   repoName: "workspace",
+  repository: { kind: "workspace" },
   gcsPrefix: "customers/alice",
   sudoUser: "ws-alice",
   brokered: false,

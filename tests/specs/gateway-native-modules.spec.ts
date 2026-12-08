@@ -143,9 +143,12 @@ describe("octogee-api Obsidian Headless native dependency", () => {
     });
   });
 
-  it("installs dependencies inertly before rebuilding the one approved native module", () => {
+  it("compiles only the pinned SQLite binding without a network and copies it into an inert runtime install", () => {
     expect(dockerfile).toContain("RUN npm ci --omit=dev --ignore-scripts");
-    expect(dockerfile).toContain("RUN npm rebuild better-sqlite3 --foreground-scripts");
+    expect(dockerfile).toContain("RUN --network=none cd node_modules/better-sqlite3");
+    expect(dockerfile).toContain("node-gyp/bin/node-gyp.js rebuild --release --nodedir=/usr/local");
+    expect(dockerfile).toContain("COPY --from=builder /octogee-api/node_modules/better-sqlite3/build/Release/better_sqlite3.node ./node_modules/better-sqlite3/build/Release/better_sqlite3.node");
+    expect(dockerfile).not.toContain("npm rebuild better-sqlite3");
   });
 
   it("fails the image build when the SQLite binding cannot load", () => {

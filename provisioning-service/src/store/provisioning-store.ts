@@ -32,6 +32,7 @@ interface ProvisioningRow {
   uid: string;
   generation: number;
   resource_version: string;
+  source_revision: string;
   spec: UserProvisioningSpec;
   observed_generation: number;
   conditions: ProvisioningCondition<UserProvisioningConditionType>[];
@@ -59,6 +60,7 @@ interface GitKeyRow {
   retry_after: Date | null;
   put_sequence: number;
   observed_put_sequence: number;
+  last_put_at: Date;
 }
 
 export type WriteOutcome = "created" | "changed" | "unchanged";
@@ -83,6 +85,7 @@ export function toResource(row: ProvisioningRow): UserProvisioning {
     uid: row.uid,
     generation: row.generation,
     resourceVersion: String(row.resource_version),
+    sourceRevision: String(row.source_revision),
     spec: row.spec,
     status: {
       observedGeneration: row.observed_generation,
@@ -96,6 +99,12 @@ export function toResource(row: ProvisioningRow): UserProvisioning {
       },
     },
   };
+}
+
+interface KeyRowSelector {
+  column: "holder" | "gateway_id";
+  value: string;
+  putBefore: Date | null;
 }
 
 export function toGitKey(row: GitKeyRow): GitKey {
@@ -115,6 +124,10 @@ export function toGitKey(row: GitKeyRow): GitKey {
       observedPutSequence: row.observed_put_sequence,
     },
   };
+}
+
+function staleSource(message: string): ApiError {
+  return new ApiError(409, "stale-source-revision", message);
 }
 
 function whereClause(conditions: string[]): string {
@@ -140,7 +153,7 @@ export class ProvisioningStore {
 
   private get selectResource(): string {
     const t = this.db.table;
-    return `SELECT p.uid, p.generation, p.resource_version, p.spec, p.observed_generation, p.conditions, p.outputs,
+    return `SELECT p.uid, p.generation, p.resource_version, p.source_revision, p.spec, p.observed_generation, p.conditions, p.outputs,
         w.state, w.due_at, w.attempts, w.last_attempt_at, w.lease_expires_at,
         (SELECT array_agg(c.name ORDER BY c.name) FROM ${t("credentials")} c WHERE c.uid = p.uid) AS credential_names
       FROM ${t("provisionings")} p JOIN ${t("provisioning_work")} w ON w.uid = p.uid`;
@@ -155,31 +168,53 @@ export class ProvisioningStore {
     return this.readResource(this.db.pool as unknown as pg.ClientBase, uid);
   }
 
-  async put(uid: string, spec: UserProvisioningSpec, expectedResourceVersion: string | undefined): Promise<{ outcome: WriteOutcome; resource: UserProvisioning }> {
+  async put(uid: string, spec: UserProvisioningSpec, write: { sourceRevision: bigint; expectedResourceVersion?: string }): Promise<{ outcome: WriteOutcome; resource: UserProvisioning }> {
     const t = this.db.table;
+    const { sourceRevision, expectedResourceVersion } = write;
     return this.db.write(async (client, bumpVersion) => {
-      const { rows } = await client.query<{ resource_version: string; generation: number; spec: UserProvisioningSpec }>(
-        `SELECT resource_version, generation, spec FROM ${t("provisionings")} WHERE uid = $1 FOR UPDATE`, [uid]);
+      const { rows } = await client.query<{ resource_version: string; source_revision: string; spec: UserProvisioningSpec }>(
+        `SELECT resource_version, source_revision, spec FROM ${t("provisionings")} WHERE uid = $1 FOR UPDATE`, [uid]);
       const current = rows[0];
+      if (current && sourceRevision < BigInt(current.source_revision)) {
+        throw staleSource(`sourceRevision ${sourceRevision} is older than this provisioning's ${current.source_revision}`);
+      }
+      if (!current) {
+        const deleted = await this.deletedSourceRevision(client, uid);
+        if (deleted !== null && sourceRevision <= deleted) {
+          throw staleSource(`sourceRevision ${sourceRevision} does not follow the deletion of this user's provisioning at ${deleted}; a readmission needs a newer one`);
+        }
+      }
       if (expectedResourceVersion !== undefined && current?.resource_version !== expectedResourceVersion) {
         throw new ApiError(409, "precondition-failed", "expectedResourceVersion no longer holds");
       }
       if (current && sameJson(current.spec, spec)) {
+        if (sourceRevision > BigInt(current.source_revision)) {
+          const version = await bumpVersion(uid);
+          await client.query(`UPDATE ${t("provisionings")} SET resource_version = $2, source_revision = $3 WHERE uid = $1`,
+            [uid, version.toString(), sourceRevision.toString()]);
+        }
         return { outcome: "unchanged" as const, resource: (await this.readResource(client, uid))! };
       }
       const version = await bumpVersion(uid);
       if (!current) {
         await client.query(
-          `INSERT INTO ${t("provisionings")} (uid, generation, resource_version, spec, conditions, outputs) VALUES ($1, 1, $2, $3, $4, '{}'::jsonb)`,
-          [uid, version.toString(), JSON.stringify(spec), JSON.stringify(pendingConditions(USER_PROVISIONING_CONDITION_TYPES, new Date()))]);
+          `INSERT INTO ${t("provisionings")} (uid, generation, resource_version, source_revision, spec, conditions, outputs) VALUES ($1, 1, $2, $3, $4, $5, '{}'::jsonb)`,
+          [uid, version.toString(), sourceRevision.toString(), JSON.stringify(spec), JSON.stringify(pendingConditions(USER_PROVISIONING_CONDITION_TYPES, new Date()))]);
         await client.query(`INSERT INTO ${t("provisioning_work")} (uid, state, due_at) VALUES ($1, 'queued', now())`, [uid]);
+        await client.query(`DELETE FROM ${t("deleted_sources")} WHERE uid = $1`, [uid]);
         return { outcome: "created" as const, resource: (await this.readResource(client, uid))! };
       }
-      await client.query(`UPDATE ${t("provisionings")} SET generation = generation + 1, resource_version = $2, spec = $3 WHERE uid = $1`,
-        [uid, version.toString(), JSON.stringify(spec)]);
+      await client.query(`UPDATE ${t("provisionings")} SET generation = generation + 1, resource_version = $2, source_revision = $3, spec = $4 WHERE uid = $1`,
+        [uid, version.toString(), sourceRevision.toString(), JSON.stringify(spec)]);
       await this.makeDue(client, uid);
       return { outcome: "changed" as const, resource: (await this.readResource(client, uid))! };
     });
+  }
+
+  private async deletedSourceRevision(client: pg.ClientBase, uid: string): Promise<bigint | null> {
+    const { rows } = await client.query<{ source_revision: string }>(
+      `SELECT source_revision FROM ${this.db.table("deleted_sources")} WHERE uid = $1`, [uid]);
+    return rows[0] ? BigInt(rows[0].source_revision) : null;
   }
 
   private async makeDue(client: pg.ClientBase, uid: string): Promise<void> {
@@ -201,14 +236,22 @@ export class ProvisioningStore {
        WHERE uid = $1`, [uid]);
   }
 
-  async delete(uid: string): Promise<void> {
+  async delete(uid: string, sourceRevision: bigint): Promise<void> {
     const t = this.db.table;
     await this.db.write(async (client, bumpVersion) => {
-      const { rows } = await client.query<{ running: boolean }>(
-        `SELECT (w.state = 'running' AND w.lease_expires_at > now()) AS running
+      const { rows } = await client.query<{ running: boolean; source_revision: string }>(
+        `SELECT (w.state = 'running' AND w.lease_expires_at > now()) AS running, p.source_revision
            FROM ${t("provisionings")} p JOIN ${t("provisioning_work")} w ON w.uid = p.uid WHERE p.uid = $1 FOR UPDATE OF p`, [uid]);
-      if (!rows[0]) return;
-      if (rows[0].running) throw new ApiError(409, "work-running", "an attempt is running for this user; ask again when it finishes");
+      const current = rows[0];
+      if (current && sourceRevision < BigInt(current.source_revision)) {
+        throw staleSource(`sourceRevision ${sourceRevision} is older than this provisioning's ${current.source_revision}`);
+      }
+      if (current?.running) throw new ApiError(409, "work-running", "an attempt is running for this user; ask again when it finishes");
+      await client.query(
+        `INSERT INTO ${t("deleted_sources")} AS d (uid, source_revision) VALUES ($1, $2)
+           ON CONFLICT (uid) DO UPDATE SET source_revision = GREATEST(d.source_revision, EXCLUDED.source_revision)`,
+        [uid, sourceRevision.toString()]);
+      if (!current) return;
       await client.query(`DELETE FROM ${t("provisionings")} WHERE uid = $1`, [uid]);
       const version = await bumpVersion(uid);
       await client.query(`INSERT INTO ${t("deletions")} (resource_version, uid) VALUES ($1, $2)`, [version.toString(), uid]);
@@ -353,7 +396,7 @@ export class ProvisioningStore {
       if (current && current.public_key === spec.publicKey && current.deletion_requested_at === null) {
         const keyVersion = await bumpVersion(uid);
         const touched = (await client.query<GitKeyRow>(
-          `UPDATE ${t("git_keys")} SET put_sequence = put_sequence + 1, refusals = 0, retry_after = NULL, resource_version = $3
+          `UPDATE ${t("git_keys")} SET put_sequence = put_sequence + 1, last_put_at = clock_timestamp(), refusals = 0, retry_after = NULL, resource_version = $3
             WHERE uid = $1 AND holder = $2 RETURNING *`, [uid, holder, keyVersion.toString()])).rows[0];
         await this.makeKeyWorkDue(client, uid);
         return { outcome: "unchanged" as const, key: toGitKey(touched) };
@@ -368,7 +411,7 @@ export class ProvisioningStore {
       } else {
         written = (await client.query<GitKeyRow>(
           `UPDATE ${t("git_keys")} SET generation = generation + 1, resource_version = $3, public_key = $4, deletion_requested_at = NULL,
-              refusals = 0, retry_after = NULL, put_sequence = put_sequence + 1
+              refusals = 0, retry_after = NULL, put_sequence = put_sequence + 1, last_put_at = clock_timestamp()
             WHERE uid = $1 AND holder = $2 RETURNING *`, [uid, holder, keyVersion.toString(), spec.publicKey])).rows[0];
       }
       await client.query(`UPDATE ${t("provisionings")} SET resource_version = $2 WHERE uid = $1`, [uid, userVersion.toString()]);
@@ -392,7 +435,7 @@ export class ProvisioningStore {
       if (expectedPublicKey !== null && publicKeyIdentity(rows[0].public_key) !== publicKeyIdentity(expectedPublicKey)) {
         throw new ApiError(409, "precondition-failed", "the git key now holds another public key");
       }
-      await this.markKeyForRelease(client, bumpVersion, uid, "holder", holder);
+      await this.markKeyForRelease(client, bumpVersion, uid, { column: "holder", value: holder, putBefore: null });
     });
   }
 
@@ -400,30 +443,32 @@ export class ProvisioningStore {
     client: pg.PoolClient,
     bumpVersion: (uid: string) => Promise<bigint>,
     uid: string,
-    column: "holder" | "gateway_id",
-    value: string,
+    { column, value, putBefore }: KeyRowSelector,
   ): Promise<void> {
     const t = this.db.table;
     const keyVersion = await bumpVersion(uid);
     const userVersion = await bumpVersion(uid);
     await client.query(
-      `UPDATE ${t("git_keys")} SET deletion_requested_at = now(), resource_version = $3
-        WHERE uid = $1 AND ${column} = $2 AND deletion_requested_at IS NULL`, [uid, value, keyVersion.toString()]);
+      `UPDATE ${t("git_keys")} SET deletion_requested_at = now(), refusals = 0, retry_after = NULL, resource_version = $3
+        WHERE uid = $1 AND ${column} = $2 AND deletion_requested_at IS NULL AND ($4::timestamptz IS NULL OR last_put_at < $4)`,
+      [uid, value, keyVersion.toString(), putBefore]);
     await client.query(`UPDATE ${t("provisionings")} SET resource_version = $2 WHERE uid = $1`, [uid, userVersion.toString()]);
     await this.makeKeyWorkDue(client, uid);
   }
 
-  async releaseGitKeys(column: "holder" | "gateway_id", value: string): Promise<GitKeyRelease> {
+  async releaseGitKeys(column: "holder" | "gateway_id", value: string, putBefore: Date | null = null): Promise<GitKeyRelease> {
     const t = this.db.table;
     return this.db.write(async (client, bumpVersion) => {
       const { rows: users } = await client.query<{ uid: string }>(
-        `SELECT DISTINCT uid FROM ${t("git_keys")} WHERE ${column} = $1 AND deletion_requested_at IS NULL ORDER BY uid`, [value]);
+        `SELECT DISTINCT uid FROM ${t("git_keys")}
+          WHERE ${column} = $1 AND deletion_requested_at IS NULL AND ($2::timestamptz IS NULL OR last_put_at < $2) ORDER BY uid`, [value, putBefore]);
       for (const { uid } of users) {
         await client.query(`SELECT 1 FROM ${t("provisionings")} WHERE uid = $1 FOR UPDATE`, [uid]);
         const held = await client.query(
-          `SELECT 1 FROM ${t("git_keys")} WHERE uid = $1 AND ${column} = $2 AND deletion_requested_at IS NULL FOR UPDATE`, [uid, value]);
+          `SELECT 1 FROM ${t("git_keys")}
+            WHERE uid = $1 AND ${column} = $2 AND deletion_requested_at IS NULL AND ($3::timestamptz IS NULL OR last_put_at < $3) FOR UPDATE`, [uid, value, putBefore]);
         if (held.rowCount === 0) continue;
-        await this.markKeyForRelease(client, bumpVersion, uid, column, value);
+        await this.markKeyForRelease(client, bumpVersion, uid, { column, value, putBefore });
       }
       const { rows } = await client.query<{ remaining: string }>(
         `SELECT count(*) AS remaining FROM ${t("git_keys")} WHERE ${column} = $1`, [value]);
@@ -431,10 +476,11 @@ export class ProvisioningStore {
     });
   }
 
-  async listGitKeyHolders(): Promise<GitKeyHolderSummary[]> {
+  async listGitKeyHolders(): Promise<{ holders: GitKeyHolderSummary[]; asOf: Date }> {
+    const { rows: [clock] } = await this.db.pool.query<{ as_of: Date }>("SELECT now() AS as_of");
     const { rows } = await this.db.pool.query<{ holder: string; gateway_id: string }>(
       `SELECT holder, min(gateway_id) AS gateway_id FROM ${this.db.table("git_keys")} GROUP BY holder ORDER BY holder`);
-    return rows.map((row) => ({ holder: row.holder, gatewayId: row.gateway_id }));
+    return { holders: rows.map((row) => ({ holder: row.holder, gatewayId: row.gateway_id })), asOf: clock!.as_of };
   }
 }
 

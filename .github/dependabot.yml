@@ -7,6 +7,8 @@ updates:
       - /core/src/templates/project-seeds/vite-static
       - /core-testing
       - /gateway-edge
+      - /gateway-router
+      - /mattermost-callback-router
       - /fleet-controller
       - /gateway/extensions/platform/octogee-access-tools
       - /gateway/extensions/platform/octogee-activity-tools
@@ -18,8 +20,10 @@ updates:
       - /gateway/extensions/platform/octogee-workspace-tools
       - /gateway/isolated-toolchain
       - /llm-broker
+      - /npm-cache-proxy
       - /platform-api
       - /gateway-supervisor
+      - /vm-gateway-agent
       - /scripts
       - /shared
       - /tests

@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import * as fs from "fs";
 import * as os from "os";
 import { requireAuth, requireInternalServiceAuth } from "@octogee/core/http/auth";
-import { platformStateStore } from "@octogee/core/identity/platform-state-store";
+import { platformStateStore, withSubscriptionOwner } from "@octogee/core/identity/platform-state-store";
 import type {
   ModelCredentialInput,
   PlatformStateTransaction,
@@ -15,6 +15,7 @@ import type {
 import { readSubscriptionIntegration } from "@octogee/core/model-credential-records";
 import {
   deleteSecret,
+  secretExists,
   writeSecret,
   addSecretVersionIfExists,
 } from "@octogee/core/secret-store";
@@ -283,11 +284,13 @@ function slugFromManagedAgentId(agentId: string): string | null {
 }
 
 function triggerUnifiedByosSync(args: {
+  uid: string;
   gatewayId: string;
   slug: string;
   provider: ModelCredentialOAuthProviderId;
 }): void {
   triggerGatewayModelCredentialSync({
+    ownerUid: args.uid,
     gatewayId: args.gatewayId,
     userData: {
       byotActive: true,
@@ -302,6 +305,7 @@ function triggerUnifiedByosSync(args: {
 function triggerUnifiedByosOffSync(req: Request, resolved: { gatewayId: string; slug: string }): void {
   const user = (req.user ?? {}) as Record<string, unknown>;
   triggerGatewayModelCredentialSync({
+    ownerUid: req.uid,
     gatewayId: resolved.gatewayId,
     userData: {
       byotActive: false,
@@ -322,7 +326,7 @@ function triggerUnifiedByosSyncForFlow(
     logger.warn(`BYOS sync trigger skipped for malformed agentId=${flow.agentId}`);
     return;
   }
-  triggerUnifiedByosSync({ gatewayId: flow.gatewayId, slug, provider });
+  triggerUnifiedByosSync({ uid: flow.uid, gatewayId: flow.gatewayId, slug, provider });
 }
 
 interface SubscriptionLinkWrite {
@@ -516,6 +520,7 @@ async function applyRemainingByosubSignal(
     byosubSecretName(uid, remainingProvider.provider),
   );
   triggerUnifiedByosSync({
+    uid,
     gatewayId: resolved.gatewayId,
     slug: resolved.slug,
     provider: remainingProvider.entry.id,
@@ -584,35 +589,109 @@ router.post(
         return;
       }
       const provider = entry.oauth.secretProvider as ByosubProvider;
-      const resolved = await resolveUserGateway(uid);
-      const { clearUserSignal, remainingProvider } = await disconnectProviderFromUserIntegration(uid, provider);
-      if (resolved) {
-        for (const agentId of resolved.agentIds) {
-          await cleanupGeneratedByosubCredentialsBestEffort(provider, agentId);
+      await withSubscriptionOwner(uid, async () => {
+        const resolved = await resolveUserGateway(uid);
+        const { clearUserSignal, remainingProvider } = await disconnectProviderFromUserIntegration(uid, provider);
+        if (resolved) {
+          for (const agentId of resolved.agentIds) {
+            await cleanupGeneratedByosubCredentialsBestEffort(provider, agentId);
+          }
         }
-      }
-      if (resolved && clearUserSignal) triggerUnifiedByosOffSync(req, resolved);
+        if (resolved && clearUserSignal) triggerUnifiedByosOffSync(req, resolved);
 
-      if (clearUserSignal) {
-        await clearUserByosubSignal(uid);
-      } else if (remainingProvider && resolved) {
-        await applyRemainingByosubSignal(uid, resolved, remainingProvider);
-      }
-      await retargetSubscriptionModels(uid, entry.id, remainingProvider?.entry.id ?? null);
-      await writeByosubIntegration({
-        uid,
-        provider,
-        modelCredentialProvider: entry.id,
-        status: "disconnected",
-        ...(resolved ? { gatewayId: resolved.gatewayId } : {}),
+        if (clearUserSignal) {
+          await clearUserByosubSignal(uid);
+        } else if (remainingProvider && resolved) {
+          await applyRemainingByosubSignal(uid, resolved, remainingProvider);
+        }
+        await retargetSubscriptionModels(uid, entry.id, remainingProvider?.entry.id ?? null);
+        await writeByosubIntegration({
+          uid,
+          provider,
+          modelCredentialProvider: entry.id,
+          status: "disconnected",
+          ...(resolved ? { gatewayId: resolved.gatewayId } : {}),
+        });
+
+        res.json({ ok: true });
       });
-
-      res.json({ ok: true });
     } catch (e) {
       next(e);
     }
   },
 );
+
+async function storedSubscription(uid: string, provider: ByosubProvider) {
+  const [links, active, stored] = await Promise.all([
+    platformStateStore.users.subscriptionLinks.list(uid),
+    platformStateStore.users.modelCredentials.get(uid),
+    secretExists(byosubSecretName(uid, provider)),
+  ]);
+  const link = links.find(candidate => candidate.provider === provider);
+  const selected = active?.mode === "oauth" && active.secretName === byosubSecretName(uid, provider);
+  return { provider, linked: selected || Boolean(link && link.status !== "disconnected"), stored, checkedAt: Date.now() };
+}
+
+async function updateRevokedSelection(
+  uid: string,
+  removed: ModelCredentialOAuthProviderId,
+  remaining: RemainingByosubProvider | null,
+) {
+  const active = await platformStateStore.users.modelCredentials.get(uid);
+  if (active && active.mode !== "oauth") return false;
+  if (active?.provider === removed) {
+    if (remaining) await flipUnifiedByosSignal(uid, remaining.entry.id, byosubSecretName(uid, remaining.provider));
+    else await clearUserByosubSignal(uid);
+  }
+  return true;
+}
+
+async function revokeStoredSubscription(req: Request, uid: string, entry: ModelCredentialOAuthCatalogEntry) {
+  const provider = entry.oauth.secretProvider;
+  const resolved = await resolveUserGateway(uid);
+  const { remainingProvider } = await disconnectProviderFromUserIntegration(uid, provider);
+  await platformStateStore.users.subscriptionFlows.deleteForProvider(uid, provider);
+  await writeByosubIntegration({
+    uid, provider, modelCredentialProvider: entry.id, status: "disconnected", reason: "revoked",
+    gatewayId: resolved?.gatewayId,
+  });
+  const syncSubscription = await updateRevokedSelection(uid, entry.id, remainingProvider);
+  await deleteSecret(byosubSecretName(uid, provider));
+  if (resolved && process.env.GATEWAY_ID === resolved.gatewayId && await hasPrivateSubscriptionGateway(resolved.gatewayId)) {
+    for (const agentId of resolved.agentIds) await cleanupGeneratedByosubCredentialsBestEffort(provider, agentId);
+  }
+  await retargetSubscriptionModels(uid, entry.id, remainingProvider?.entry.id ?? null);
+  if (syncSubscription && resolved) {
+    if (remainingProvider) triggerUnifiedByosSync({ uid, ...resolved, provider: remainingProvider.entry.id });
+    else triggerUnifiedByosOffSync(req, resolved);
+  }
+}
+
+function storedSubscriptionHandler(revoke: boolean) {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const uid = req.uid!;
+      const entry = providerEntryFromSubscriptionProvider(req.body?.provider);
+      if (!entry) {
+        res.status(400).json({ error: "supported provider required" });
+        return;
+      }
+      const provider = entry.oauth.secretProvider;
+      const report = await withSubscriptionOwner(uid, async () => {
+        if (revoke) {
+          await revokeStoredSubscription(req, uid, entry);
+        }
+        return storedSubscription(uid, provider);
+      });
+      res.set("Cache-Control", "no-store").json(report);
+    } catch (error) {
+      next(error);
+    }
+  };
+}
+
+router.post("/verify", requireAuth, storedSubscriptionHandler(false));
+router.post("/revoke", requireAuth, storedSubscriptionHandler(true));
 
 // Claude SUBSCRIPTION capture — paste-token, no device-auth ceremony. The user
 // runs `claude setup-token` themselves and pastes the bearer here; we validate,
@@ -658,28 +737,32 @@ router.post(
         });
         return;
       }
-      const secretName = byosubSecretName(uid, entry.oauth.secretProvider);
-      await writeSecret({
-        name: secretName,
-        value: b.token.trim(),
-        labels: { byosub: "true", provider: entry.oauth.secretProvider },
+      const token = b.token.trim();
+      await withSubscriptionOwner(uid, async () => {
+        const secretName = byosubSecretName(uid, entry.oauth.secretProvider);
+        await writeSecret({
+          name: secretName,
+          value: token,
+          labels: { byosub: "true", provider: entry.oauth.secretProvider },
+        });
+        await flipUnifiedByosSignal(uid, entry.id, secretName);
+        const unpinned = await pinFailure(uid, entry.id, resolved.agentIds);
+        await writeByosubIntegration({
+          uid,
+          provider: entry.oauth.subscriptionProvider,
+          modelCredentialProvider: entry.id,
+          status: "connected",
+          gatewayId: resolved.gatewayId,
+        });
+        triggerUnifiedByosSync({
+          uid,
+          gatewayId: resolved.gatewayId,
+          slug: resolved.slug,
+          provider: entry.id,
+        });
+        if (unpinned) throw unpinned;
+        res.json({ ok: true, secretName });
       });
-      await flipUnifiedByosSignal(uid, entry.id, secretName);
-      const unpinned = await pinFailure(uid, entry.id, resolved.agentIds);
-      await writeByosubIntegration({
-        uid,
-        provider: entry.oauth.subscriptionProvider,
-        modelCredentialProvider: entry.id,
-        status: "connected",
-        gatewayId: resolved.gatewayId,
-      });
-      triggerUnifiedByosSync({
-        gatewayId: resolved.gatewayId,
-        slug: resolved.slug,
-        provider: entry.id,
-      });
-      if (unpinned) throw unpinned;
-      res.json({ ok: true, secretName });
     } catch (e) {
       next(e);
     }
@@ -696,80 +779,88 @@ router.post(
         res.status(400).json({ error: "flowId and credential required" });
         return;
       }
-      const flow = await readFlow(b.flowId);
-      if (!flow) {
+      const binding = await readFlow(b.flowId);
+      if (!binding) {
         res.status(400).json({ error: "unknown flow" });
         return;
       }
-      if (!requestGatewayMatchesBinding(req, flow.gatewayId)) {
+      if (!requestGatewayMatchesBinding(req, binding.gatewayId)) {
         res.status(403).json({ error: "forbidden" });
         return;
       }
-      if (!await hasPrivateSubscriptionGateway(flow.gatewayId)) {
+      if (!await hasPrivateSubscriptionGateway(binding.gatewayId)) {
         res.status(409).json({
           code: "subscription-runtime-required",
           error: "A private isolated runtime is required before connecting a personal subscription",
         });
         return;
       }
-      const entry = oauthEntryFromFlow(flow);
+      const entry = oauthEntryFromFlow(binding);
       if (!entry) {
         res
           .status(400)
-          .json({ error: `Unsupported provider: ${flow.provider}` });
+          .json({ error: `Unsupported provider: ${binding.provider}` });
         return;
       }
       const signalProvider = entry.id;
       const secretProvider = entry.oauth.secretProvider;
-      const secretName = byosubSecretName(flow.uid, secretProvider);
+      const secretName = byosubSecretName(binding.uid, secretProvider);
 
-      if (flow.consumedAt) {
-        await replayConsumedCapture({
-          flowId: b.flowId,
-          flow,
-          provider: secretProvider,
-          modelCredentialProvider: signalProvider,
-          secretName,
-        });
-        res.json({ ok: true, secretName, alreadyConsumed: true });
-        return;
-      }
-      const v = validateCredentialForEntry(entry, b.credential);
-      if (!v.ok) {
-        res.status(400).json({ error: `invalid credential: ${v.reason}` });
-        return;
-      }
-      const captureClaimId = await claimByosubCapture(b.flowId, flow);
-      await writeSecret({
-        name: secretName,
-        value: b.credential,
-        labels: { byosub: "true", provider: secretProvider },
-      });
-      let agentIds: readonly string[];
-      try {
-        agentIds = await commitByosubCapture({
-          flowId: b.flowId,
-          flow,
-          provider: secretProvider,
-          modelCredentialProvider: signalProvider,
-          secretName,
-          captureClaimId,
-        });
-      } catch (error) {
-        try {
-          await deleteSecret(secretName);
-        } catch (cleanupError) {
-          throw new AggregateError(
-            [error, cleanupError],
-            "BYOS credential commit and compensating deletion failed",
-          );
+      const { flowId, credential } = b;
+      await withSubscriptionOwner(binding.uid, async () => {
+        const flow = await readFlow(flowId);
+        if (!sameFlowOwner(binding, flow)) {
+          res.status(409).json({ error: "Sign-in has been removed. Start a new sign-in." });
+          return;
         }
-        throw error;
-      }
-      const unpinned = await pinAndRecord(b.flowId, flow.uid, signalProvider, agentIds, pinSubscriptionModel);
-      triggerUnifiedByosSyncForFlow(flow, signalProvider);
-      if (unpinned) throw unpinned;
-      res.json({ ok: true, secretName });
+        if (flow.consumedAt) {
+          await replayConsumedCapture({
+            flowId,
+            flow,
+            provider: secretProvider,
+            modelCredentialProvider: signalProvider,
+            secretName,
+          });
+          res.json({ ok: true, secretName, alreadyConsumed: true });
+          return;
+        }
+        const v = validateCredentialForEntry(entry, credential);
+        if (!v.ok) {
+          res.status(400).json({ error: `invalid credential: ${v.reason}` });
+          return;
+        }
+        const captureClaimId = await claimByosubCapture(flowId, flow);
+        await writeSecret({
+          name: secretName,
+          value: credential,
+          labels: { byosub: "true", provider: secretProvider },
+        });
+        let agentIds: readonly string[];
+        try {
+          agentIds = await commitByosubCapture({
+            flowId,
+            flow,
+            provider: secretProvider,
+            modelCredentialProvider: signalProvider,
+            secretName,
+            captureClaimId,
+          });
+        } catch (error) {
+          try {
+            await deleteSecret(secretName);
+          } catch (cleanupError) {
+            throw new AggregateError(
+              [error, cleanupError],
+              "BYOS credential commit and compensating deletion failed",
+            );
+          }
+          throw error;
+        }
+        const unpinned = await pinAndRecord(flowId, flow.uid, signalProvider, agentIds, pinSubscriptionModel);
+        triggerUnifiedByosSyncForFlow(flow, signalProvider);
+        if (unpinned) throw unpinned;
+        res.json({ ok: true, secretName });
+      }, "wait");
     } catch (e) {
       next(e);
     }
@@ -817,20 +908,23 @@ router.post(
         res.json({ ok: true, noop: true });
         return;
       }
-      const link = (await platformStateStore.users.subscriptionLinks.list(assignedUid))
-        .find((candidate) => candidate.provider === provider);
-      if (link?.status !== "connected" || link.updatedAt >= b.observedAt) {
-        res.json({ ok: true, noop: true });
-        return;
-      }
-      await writeByosubIntegration({
-        uid: assignedUid,
-        provider,
-        modelCredentialProvider: entry.id,
-        status: "needs_reauth",
-        gatewayId: b.gatewayId,
-      });
-      res.json({ ok: true });
+      const { observedAt } = b;
+      await withSubscriptionOwner(assignedUid, async () => {
+        const link = (await platformStateStore.users.subscriptionLinks.list(assignedUid))
+          .find((candidate) => candidate.provider === provider);
+        if (link?.status !== "connected" || link.updatedAt >= observedAt) {
+          res.json({ ok: true, noop: true });
+          return;
+        }
+        await writeByosubIntegration({
+          uid: assignedUid,
+          provider,
+          modelCredentialProvider: entry.id,
+          status: "needs_reauth",
+          gatewayId: b.gatewayId,
+        });
+        res.json({ ok: true });
+      }, "wait");
     } catch (e) {
       next(e);
     }
@@ -875,21 +969,24 @@ router.post(
         res.json({ ok: true, noop: true });
         return;
       }
-      const integration = await readSubscriptionIntegration(platformStateStore.users, assignedUid);
-      const ref = resolveUserByosubCredentialRefs(assignedUid, integration).refs.find(
-        (candidate) => candidate.provider === "openai",
-      );
-      if (!ref) {
-        res.json({ ok: true, noop: true });
-        return;
-      }
+      const { credential } = b;
+      await withSubscriptionOwner(assignedUid, async () => {
+        const integration = await readSubscriptionIntegration(platformStateStore.users, assignedUid);
+        const ref = resolveUserByosubCredentialRefs(assignedUid, integration).refs.find(
+          (candidate) => candidate.provider === "openai",
+        );
+        if (!ref) {
+          res.json({ ok: true, noop: true });
+          return;
+        }
 
-      const w = await addSecretVersionIfExists(ref.secretName, b.credential);
-      if (!w.ok) {
-        res.json({ ok: true, noop: true });
-        return;
-      }
-      res.json({ ok: true, secretName: ref.secretName });
+        const w = await addSecretVersionIfExists(ref.secretName, credential);
+        if (!w.ok) {
+          res.json({ ok: true, noop: true });
+          return;
+        }
+        res.json({ ok: true, secretName: ref.secretName });
+      }, "wait");
     } catch (e) {
       next(e);
     }

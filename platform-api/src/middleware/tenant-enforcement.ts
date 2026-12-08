@@ -1,9 +1,10 @@
 import type { NextFunction, Request, Response } from "express";
-import type { PlatformStateRepositories } from "@octogee/core/platform-state";
+import type { PlatformStateRepositories, PlatformStateStore } from "@octogee/core/platform-state";
 import {
   configuredUserBootstrapAllowed,
 } from "@octogee/core/gateway-live-release";
 import { GATEWAY_BINDING_MISMATCH_REASON, RETIRED_VM_BINDING_DENIAL_REASON } from "@octogee/shared/types/fleet-broker";
+import { readHeldBuilderGitAccess } from "../routes/fleet-broker/fresh-runtime-stores.js";
 import { hasRunningUserMigration } from "../lib/running-user-migration.js";
 import { normalizeTenantPolicyPath } from "../lib/tenant-route-policy.js";
 import type { UserNotifier } from "../lib/user-notifications.js";
@@ -40,7 +41,7 @@ export type FlowGatewayReader = (flowId: string) => Promise<string | null>;
 
 interface EnforcementReaders {
   readFlowGateway: FlowGatewayReader;
-  store: PlatformStateRepositories;
+  store: PlatformStateStore;
   productRoutes: ProductTenantRoutes;
 }
 
@@ -60,7 +61,7 @@ export type TenantAccessRecorder = (record: TenantAccessRecord) => void;
 
 export interface TenantEnforcementOptions {
   readFlowGateway: FlowGatewayReader;
-  store: PlatformStateRepositories;
+  store: PlatformStateStore;
   onDenied?: TenantDenialReporter;
   notifyUsers?: UserNotifier;
   onAccess?: TenantAccessRecorder;
@@ -77,13 +78,22 @@ function logAccess(record: TenantAccessRecord): void {
   });
 }
 
+function matchesPolicyRoute(path: string, entry: string): boolean {
+  const normalizedPath = normalizeTenantPolicyPath(path);
+  const normalizedEntry = normalizeTenantPolicyPath(entry);
+  return normalizedPath === normalizedEntry || normalizedPath.startsWith(`${normalizedEntry}/`);
+}
+
 function platformBindingAuthorized(bound: PlatformBinding, path: string, productRoutes: ProductTenantRoutes): boolean {
-  if (productRoutes.platformActorRoutes[bound.actor]?.includes(path)) return true;
+  if (productRoutes.platformActorRoutes[bound.actor]?.some((entry) => matchesPolicyRoute(path, entry))) return true;
   if (bound.actor === "artifact-worker") {
     return path === "/internal/chat-artifacts" || path.startsWith("/internal/chat-artifacts/");
   }
   if (bound.actor === "npm-cache-proxy") {
     return path === "/internal/fleet/npm-cache-authorize";
+  }
+  if (bound.actor === "product-api") {
+    return matchesPolicyRoute(path, "/internal/platform");
   }
   return false;
 }
@@ -111,6 +121,7 @@ export const SELF_SCOPED_INTERNAL_BROKER_ROUTES = new Set([
   "/internal/fleet/builder-identity",
   "/internal/fleet/npm-registry-credentials",
   "/internal/fleet/user-snapshot",
+  "/internal/fleet/reconcile-project-coach-membership",
   "/internal/fleet/migration/target-import-permit",
   "/internal/fleet/builder-runtime-state/download-url",
   "/internal/fleet/builder-runtime-state/snapshot-urls",
@@ -155,7 +166,7 @@ export const FINAL_HOME_CHECKPOINT_ROUTES = new Set([
 
 function isSelfScopedInternalBrokerRoute(path: string, productRoutes: ProductTenantRoutes): boolean {
   return SELF_SCOPED_INTERNAL_BROKER_ROUTES.has(path) ||
-    productRoutes.selfScopedBrokerRoutes.includes(path) ||
+    productRoutes.selfScopedBrokerRoutes.some((entry) => matchesPolicyRoute(path, entry)) ||
     path === "/internal/agent-imports" || path.startsWith("/internal/agent-imports/");
 }
 
@@ -281,15 +292,20 @@ function routeRequiresTargetUser(req: Request, productRoutes: ProductTenantRoute
 }
 
 function routeIsPlatformOnly(req: Request, productRoutes: ProductTenantRoutes): boolean {
-  return productRoutes.platformOnlyRoutes.includes(normalizeTenantPolicyPath(req.path));
+  return matchesPolicyRoute(req.path, "/internal/platform") ||
+    productRoutes.platformOnlyRoutes.some((entry) => matchesPolicyRoute(req.path, entry));
 }
 
 async function slugAllowedForRequest(
-  store: PlatformStateRepositories,
+  store: PlatformStateStore,
   slug: string,
   bound: GatewayBinding,
   req: Request,
 ): Promise<boolean> {
+  if (routeAllowsInboundMigrationSlug(req) && !OWN_GIT_KEY_RELEASE_ROUTES.has(req.path)) {
+    const gitAccess = await readHeldBuilderGitAccess(store, bound, slug, `${req.method} ${req.path}`);
+    if (gitAccess !== "ordinary") return gitAccess === "restore";
+  }
   if (await slugBelongsToGateway(store, slug, bound.gatewayId)) return true;
   if (admitsOwnGitKeyReleaseForUnassignedSlug(bound, req, slug)) return true;
   if (!routeAllowsInboundMigrationSlug(req)) return false;
@@ -314,7 +330,7 @@ async function allUidsBelongToGateway(
 }
 
 async function allSlugsAllowedForRequest(
-  store: PlatformStateRepositories,
+  store: PlatformStateStore,
   slugs: string[],
   bound: GatewayBinding,
   req: Request,

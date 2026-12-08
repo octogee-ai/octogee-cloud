@@ -1,3 +1,4 @@
+import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { describe, expect, it, vi } from "vitest";
 import { gatewayUpsertOptsFromRelease } from "../converge-gateway.js";
 import { createHelmSubprocessRunner, sharedRuntimeIntentForValues } from "../helm-runner.js";
@@ -105,6 +106,71 @@ describe("selecting the installed Shared release", () => {
   });
 });
 
+describe("observing the installed immutable Shared release across chart changes", () => {
+  const namespace = "test";
+  const deployment = (gatewayImage: string, edgeImage: string) => ({
+    apiVersion: "apps/v1",
+    kind: "Deployment",
+    metadata: { name: `octogee-gateway-${gateway.gatewayId}`, namespace },
+    spec: { template: {
+      metadata: { labels: { "gateway-id": gateway.gatewayId, "gateway-class": "shared" } },
+      spec: { containers: [{ name: "gateway", image: gatewayImage }, { name: "gateway-edge", image: edgeImage }] },
+    } },
+  });
+  const gatewayImage = `${before.imageRepository}:${before.imageTag}`;
+  const edgeImage = `${before.gatewayEdgeImage.imageRepository}:${before.gatewayEdgeImage.imageTag}`;
+  const legacyService = [
+    "apiVersion: v1",
+    "kind: Service",
+    "metadata:",
+    "  name: gateway-edge-shared-aaaaaaaaaaaa",
+    "  labels:",
+    "    app.kubernetes.io/name: earlier-value",
+    "    app.kubernetes.io/name: current-value",
+    "---",
+    "",
+  ].join("\n");
+
+
+  const duplicateKeys = {
+    image: ['"image":', '"image":"registry/octogee-gateway:contradictory","image":'],
+    kind: ['"kind":"Deployment"', '"kind":"Service","kind":"Deployment"'],
+  } as const;
+  it.each<[string, string, string | null | undefined, string | null | undefined, (keyof typeof duplicateKeys)?]>([
+    [gatewayImage, edgeImage, edgeImage, releasePayloadHash(before)],
+    ["registry/octogee-gateway:retagged", edgeImage, edgeImage, null],
+    [gatewayImage, "registry/gateway-edge:retagged", edgeImage, null],
+    [gatewayImage, edgeImage, "registry/gateway-edge:retagged", null],
+    [gatewayImage, edgeImage, edgeImage, null, "image"],
+    [gatewayImage, edgeImage, edgeImage, null, "kind"],
+    [gatewayImage, edgeImage, null, null],
+    [gatewayImage, edgeImage, undefined, undefined],
+  ])("uses the deployed revision and observed image pins instead of today's chart %#", async (renderedGateway, renderedEdge, liveEdge, expected, duplicateKey) => {
+    const rendered = JSON.stringify(deployment(renderedGateway, renderedEdge));
+    const replacement = duplicateKey && duplicateKeys[duplicateKey];
+    const manifest = legacyService + (replacement ? rendered.replace(replacement[0], replacement[1]) : rendered);
+    const runHelm = vi.fn(async () => ({
+      code: 0, stderr: "", stdout: JSON.stringify({
+        info: { status: "deployed" }, version: 4, manifest,
+        config: {
+          gatewayId: gateway.gatewayId, gatewayClass: "shared", imageTag: before.imageTag,
+          image: { repository: before.imageRepository },
+          gatewayEdge: { image: { repository: before.gatewayEdgeImage.imageRepository, tag: before.gatewayEdgeImage.imageTag } },
+          chartFingerprint: instance.chartFingerprint, deploymentIntentFingerprint: instance.deploymentIntentFingerprint,
+          sharedRuntimeIntent: instance.sharedRuntimeIntent.fingerprint,
+        },
+      }),
+    }));
+    const runKubectl = liveEdge === undefined ? undefined : vi.fn(async () => ({
+      code: 0, stderr: "", stdout: liveEdge === null ? "" : JSON.stringify(deployment(gatewayImage, liveEdge)),
+    }));
+    const helm = createHelmSubprocessRunner({ log: () => {}, runHelm, runKubectl });
+    const read = installedSharedReleaseReader({ ...settings, chartFingerprint: "e".repeat(64), valuesFile: "/new-values" }, helm, () => {});
+    expect(await read.installedPayloadHash(gateway, before)).toBe(expected);
+    expect(runHelm).toHaveBeenCalledExactlyOnceWith(["status", `octogee-gw-${gateway.gatewayId}`, "-n", namespace, "-o", "json"], 10_000);
+  });
+});
+
 describe("an installed Shared release observation that fails", () => {
   const noFile = { ...settings, valuesFile: undefined };
   const immutable = gatewayUpsertOptsFromRelease({ ...noFile, gateway, artifact: before, replicas: 1 });
@@ -117,12 +183,23 @@ describe("an installed Shared release observation that fails", () => {
     const helm = createHelmSubprocessRunner({ log: () => {}, runHelm: async () => ({ stdout: "", stderr: "", code: 0 }) });
     helm.readSharedInstallation = async () => {
       if (outcome.observation === "unreadable") throw new Error("helm status octogee-gw-shared-aaaaaaaaaaaa (ns=test) failed (code=128): helm terminated by signal SIGTERM");
-      return observed;
+      return { ...observed, softwareMatches: outcome.manifestMatches };
     };
     helm.matchesDeployedManifest = async () => outcome.manifestMatches;
     const read = installedSharedReleaseReader(noFile, helm, line => lines.push(line), () => clock.now);
     return { read, outcome, lines };
   }
+
+  it("distinguishes a matching installation, observed drift, and unavailable Helm evidence", async () => {
+    const { read, outcome } = reader({ now: 1_000 });
+    outcome.observation = "unreadable";
+    expect(await read.installedPayloadHash(gateway, before)).toBeUndefined();
+    outcome.observation = "installed";
+    outcome.manifestMatches = false;
+    expect(await read.installedPayloadHash(gateway, before)).toBeNull();
+    outcome.manifestMatches = true;
+    expect(await read.installedPayloadHash(gateway, before)).toBe(releasePayloadHash(before));
+  });
 
   it("keeps a verified release current and names the failure", async () => {
     const clock = { now: 1_000 };

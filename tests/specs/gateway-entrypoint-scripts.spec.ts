@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { existsSync, readFileSync } from "fs";
+import { existsSync, readdirSync, readFileSync } from "fs";
 import path from "path";
 
 const platformRoot = path.resolve(__dirname, "../..");
@@ -7,6 +7,15 @@ const entrypoint = readFileSync(
   path.join(platformRoot, "gateway/entrypoint.sh"),
   "utf8",
 );
+const bootPhasesDir = path.join(platformRoot, "gateway-supervisor/lib/boot-phases");
+const bootSources = [
+  entrypoint,
+  readFileSync(path.join(platformRoot, "gateway-supervisor/entrypoints/gateway-boot.ts"), "utf8"),
+  ...readdirSync(bootPhasesDir)
+    .filter((name) => name.endsWith(".ts"))
+    .sort()
+    .map((name) => readFileSync(path.join(bootPhasesDir, name), "utf8")),
+].join("\n");
 const dockerfile = readFileSync(
   path.join(platformRoot, "gateway/Dockerfile"),
   "utf8",
@@ -15,7 +24,7 @@ const dockerfile = readFileSync(
 function entrypointScripts(): string[] {
   const re = /\/octogee\/scripts\/([A-Za-z0-9_.\-/]+\.(?:ts|mjs|js))\b/g;
   const out = new Set<string>();
-  for (const m of entrypoint.matchAll(re)) {
+  for (const m of bootSources.matchAll(re)) {
     const rel = `gateway-supervisor/${m[1]}`;
     if (!rel.startsWith("gateway-supervisor/node_modules/")) out.add(rel);
   }
@@ -25,7 +34,7 @@ function entrypointScripts(): string[] {
 function entrypointInfraGatewayScripts(): string[] {
   const re = /\/octogee\/gateway\/([A-Za-z0-9_.\-/]+\.(?:mjs|js|sh|json))\b/g;
   const out = new Set<string>();
-  for (const m of entrypoint.matchAll(re)) {
+  for (const m of bootSources.matchAll(re)) {
     out.add(`gateway/${m[1]}`);
   }
   return [...out].sort();
@@ -63,15 +72,23 @@ const covered = (p: string) =>
   p.startsWith("gateway-supervisor/node_modules/");
 
 describe("gateway entrypoint ↔ Dockerfile coverage", () => {
+  it("delegates entrypoint.sh directly to the typed gateway-boot entrypoint", () => {
+    expect(entrypoint.trim().split("\n")).toEqual([
+      "#!/bin/sh",
+      'exec /octogee/gateway/bundled-entrypoint-runner.sh /octogee/scripts/entrypoints/gateway-boot.ts "$@"',
+    ]);
+  });
+
   it("finds the entry scripts (sanity — regex still matches)", () => {
     expect(entrypointScripts().length).toBeGreaterThan(0);
+    expect(entrypointScripts()).toContain("gateway-supervisor/entrypoints/gateway-boot.ts");
   });
 
   it("every script the entrypoint runs is COPYed into the gateway image", () => {
     const uncovered = entrypointScripts().filter((p) => !covered(p));
     expect(
       uncovered,
-      `entrypoint.sh runs these but gateway/Dockerfile never COPYs them ` +
+      `gateway boot runs these but gateway/Dockerfile never COPYs them ` +
         `→ ERR_MODULE_NOT_FOUND crash-loop at boot: ${uncovered.join(", ")}`,
     ).toEqual([]);
   });
@@ -80,7 +97,7 @@ describe("gateway entrypoint ↔ Dockerfile coverage", () => {
     const missing = entrypointScripts().filter(
       (p) => !existsSync(path.join(platformRoot, p)),
     );
-    expect(missing, `entrypoint.sh references nonexistent scripts: ${missing.join(", ")}`).toEqual([]);
+    expect(missing, `gateway boot references nonexistent scripts: ${missing.join(", ")}`).toEqual([]);
   });
 
   it("standard-image gateway scripts the entrypoint runs exist and are COPYed into the standard gateway image", () => {
@@ -92,10 +109,10 @@ describe("gateway entrypoint ↔ Dockerfile coverage", () => {
     ]);
     const uncopied = scripts.filter((p) => !isolatedBaseScripts.has(p) && !copied.has(p));
 
-    expect(missing, `entrypoint.sh references nonexistent gateway files: ${missing.join(", ")}`).toEqual([]);
+    expect(missing, `gateway boot references nonexistent gateway files: ${missing.join(", ")}`).toEqual([]);
     expect(
       uncopied,
-      `entrypoint.sh runs these but gateway/Dockerfile never COPYs them: ${uncopied.join(", ")}`,
+      `gateway boot runs these but gateway/Dockerfile never COPYs them: ${uncopied.join(", ")}`,
     ).toEqual([]);
   });
 
@@ -109,8 +126,8 @@ describe("gateway entrypoint ↔ Dockerfile coverage", () => {
     expect(dockerfile).not.toContain("/opt/octogee/capabilities/");
   });
 
-it("does not reinstate the unconditional openclaw file-log mirror", () => {
-    expect(entrypoint).not.toContain("tail -F /tmp/openclaw-1000");
-    expect(entrypoint).not.toContain("[openclaw-file]");
+  it("does not reinstate the unconditional openclaw file-log mirror", () => {
+    expect(bootSources).not.toContain("tail -F /tmp/openclaw-1000");
+    expect(bootSources).not.toContain("[openclaw-file]");
   });
 });

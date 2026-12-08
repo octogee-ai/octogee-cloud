@@ -4,6 +4,7 @@
 {{- if not (regexMatch "^[a-f0-9]{40}$" $sourceSha) -}}
 {{- fail "glm-controller.platformRelease.sourceSha must be the selected full 40-character immutable build SHA" -}}
 {{- end -}}
+{{- $sizingKeysUrl := .Values.productSizingKeysUrl -}}
 {{- $productPod := dict -}}
 {{- with .Files.Get "product/pod.yaml" -}}
 {{- $productPod = tpl . $ | fromYaml -}}
@@ -94,6 +95,24 @@ spec:
                   name: {{ . | quote }}
                   key: public-key
             {{- end }}
+            {{- with .Values.oidc }}
+            {{- with .issuer }}
+            - name: FLEET_OIDC_ISSUER
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .audience }}
+            - name: FLEET_OIDC_AUDIENCE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .jwksUri }}
+            - name: FLEET_OIDC_JWKS_URI
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
+            {{- with .Values.placeholderEmailDomain }}
+            - name: OCTOGEE_PLACEHOLDER_EMAIL_DOMAIN
+              value: {{ . | quote }}
+            {{- end }}
             - name: DEPLOYMENT_TARGET_ID
               value: {{ required "global.deploymentTargetId is required" (.Values.global).deploymentTargetId | quote }}
             {{- with (dig "computer" "testHomeArchiveGrant" "" (.Values.global | default dict)) }}
@@ -114,6 +133,9 @@ spec:
             {{- if .Values.deploymentTargets }}
             - name: OCTOGEE_DEPLOYMENT_TARGETS
               value: /etc/octogee/configuration/deployment-targets.json
+            {{- else if .Values.deploymentTargetsPath }}
+            - name: OCTOGEE_DEPLOYMENT_TARGETS
+              value: {{ .Values.deploymentTargetsPath | quote }}
             {{- end }}
             {{- if .Values.gatewayValues }}
             - name: GATEWAY_VALUES_FILE
@@ -188,6 +210,10 @@ spec:
             - name: PROVISIONING_SERVICE_TOKEN_PATH
               value: /var/run/secrets/provisioning-service/token
             {{- end }}
+            {{- with $sizingKeysUrl }}
+            - name: PRODUCT_SIZING_KEYS_URL
+              value: {{ . | quote }}
+            {{- end }}
             {{- with $productPod.env }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -200,21 +226,6 @@ spec:
                   key: {{ .secretKey }}
                   optional: {{ .optional | default false }}
             {{- end }}
-            {{- end }}
-            {{- if and .Values.posthog.host .Values.posthog.projectId }}
-            - name: POSTHOG_HOST
-              value: {{ .Values.posthog.host | quote }}
-            - name: POSTHOG_PROJECT_ID
-              value: {{ .Values.posthog.projectId | quote }}
-            # Required, not optional: erasure config is all-three-or-nothing, so a
-            # missing secret would ship a partial set and fail every erase-customer
-            # op on config instead of refusing to start.
-            - name: POSTHOG_PERSONAL_API_KEY
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.posthog.personalApiKeySecretName | quote }}
-                  key: {{ .Values.posthog.personalApiKeySecretKey | quote }}
-                  optional: false
             {{- end }}
             - name: HTTP_PORT
               value: {{ .Values.http.port | quote }}
@@ -315,7 +326,7 @@ spec:
             {{- toYaml .Values.resources | nindent 12 }}
           {{- $configuration := or .Values.deploymentTargets .Values.gatewayValues }}
           {{- $provisioningService := (.Values.provisioningService).url }}
-          {{- if or $productPod.volumeMounts $configuration $provisioningService }}
+          {{- if or $productPod.volumeMounts $configuration $provisioningService $sizingKeysUrl }}
           volumeMounts:
             {{- with $productPod.volumeMounts }}
             {{- toYaml . | nindent 12 }}
@@ -325,13 +336,18 @@ spec:
               mountPath: /etc/octogee/configuration
               readOnly: true
             {{- end }}
+            {{- if $sizingKeysUrl }}
+            - name: product-model-access-token
+              mountPath: /var/run/secrets/product-model-access
+              readOnly: true
+            {{- end }}
             {{- if $provisioningService }}
             - name: provisioning-service-token
               mountPath: /var/run/secrets/provisioning-service
               readOnly: true
             {{- end }}
           {{- end }}
-      {{- if or $productPod.volumes $configuration $provisioningService }}
+      {{- if or $productPod.volumes $configuration $provisioningService $sizingKeysUrl }}
       volumes:
         {{- with $productPod.volumes }}
         {{- toYaml . | nindent 8 }}
@@ -340,6 +356,15 @@ spec:
         - name: configuration
           configMap:
             name: glm-controller-configuration
+        {{- end }}
+        {{- if $sizingKeysUrl }}
+        - name: product-model-access-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: octogee-product-model-access
+                  expirationSeconds: 3600
         {{- end }}
         {{- if $provisioningService }}
         - name: provisioning-service-token

@@ -125,6 +125,10 @@
       "types": "./dist/octogee-api/src/lib/openclaw-profile-appearance.d.ts",
       "default": "./dist/octogee-api/src/lib/openclaw-profile-appearance.js"
     },
+    "./lib/product-event-emitter": {
+      "types": "./dist/octogee-api/src/lib/product-event-emitter.d.ts",
+      "default": "./dist/octogee-api/src/lib/product-event-emitter.js"
+    },
     "./lib/project-agent-delivery": {
       "types": "./dist/octogee-api/src/lib/project-agent-delivery.d.ts",
       "default": "./dist/octogee-api/src/lib/project-agent-delivery.js"
@@ -209,6 +213,10 @@
       "types": "./dist/octogee-api/src/lib/workspace-conversation.d.ts",
       "default": "./dist/octogee-api/src/lib/workspace-conversation.js"
     },
+    "./middleware/internal-upstream-proxy": {
+      "types": "./dist/octogee-api/src/middleware/internal-upstream-proxy.d.ts",
+      "default": "./dist/octogee-api/src/middleware/internal-upstream-proxy.js"
+    },
     "./middleware/tenant-binding": {
       "types": "./dist/octogee-api/src/middleware/tenant-binding.d.ts",
       "default": "./dist/octogee-api/src/middleware/tenant-binding.js"
@@ -225,10 +233,6 @@
       "types": "./dist/octogee-api/src/model-credentials/provider-probe.d.ts",
       "default": "./dist/octogee-api/src/model-credentials/provider-probe.js"
     },
-    "./npm-cache-proxy": {
-      "types": "./dist/octogee-api/src/npm-cache-proxy.d.ts",
-      "default": "./dist/octogee-api/src/npm-cache-proxy.js"
-    },
     "./routes/admin": {
       "types": "./dist/octogee-api/src/routes/admin.d.ts",
       "default": "./dist/octogee-api/src/routes/admin.js"
@@ -236,6 +240,10 @@
     "./routes/agent-import-broker": {
       "types": "./dist/octogee-api/src/routes/agent-import-broker.d.ts",
       "default": "./dist/octogee-api/src/routes/agent-import-broker.js"
+    },
+    "./routes/agent-import-reaper": {
+      "types": "./dist/octogee-api/src/routes/agent-import-reaper.d.ts",
+      "default": "./dist/octogee-api/src/routes/agent-import-reaper.js"
     },
     "./routes/agent-models": {
       "types": "./dist/octogee-api/src/routes/agent-models.d.ts",
@@ -262,8 +270,12 @@
       "default": "./dist/octogee-api/src/routes/connector-token-broker.js"
     },
     "./routes/fleet-broker": {
-      "types": "./dist/octogee-api/src/routes/fleet-broker.d.ts",
-      "default": "./dist/octogee-api/src/routes/fleet-broker.js"
+      "types": "./dist/octogee-api/src/routes/fleet-broker/index.d.ts",
+      "default": "./dist/octogee-api/src/routes/fleet-broker/index.js"
+    },
+    "./routes/internal/platform-state-api": {
+      "types": "./dist/octogee-api/src/routes/internal/platform-state-api.d.ts",
+      "default": "./dist/octogee-api/src/routes/internal/platform-state-api.js"
     },
     "./routes/model-key-issuer": {
       "types": "./dist/octogee-api/src/routes/model-key-issuer.d.ts",
@@ -276,6 +288,10 @@
     "./routes/openclaw-control-broker": {
       "types": "./dist/octogee-api/src/routes/openclaw-control-broker.d.ts",
       "default": "./dist/octogee-api/src/routes/openclaw-control-broker.js"
+    },
+    "./routes/openclaw-release": {
+      "types": "./dist/octogee-api/src/routes/openclaw-release.d.ts",
+      "default": "./dist/octogee-api/src/routes/openclaw-release.js"
     },
     "./routes/openclaw-runtime-broker": {
       "types": "./dist/octogee-api/src/routes/openclaw-runtime-broker.d.ts",
@@ -332,10 +348,9 @@
   },
   "scripts": {
     "prebuild": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
-    "build": "tsc && tsc-alias -p tsconfig.json && npm run verify:no-alias-leakage",
+    "build": "tsc && tsc-alias -p tsconfig.json && cp -R src/project-home dist/octogee-api/src/ && npm run verify:no-alias-leakage",
     "build:watch": "tsc --watch",
     "start": "node dist/octogee-api/src/main.js",
-    "start:npm-cache-proxy": "node dist/octogee-api/src/npm-cache-proxy.js",
     "dev": "OCTOGEE_ALLOW_LOCAL_ORIGINS=true tsx watch src/main.ts",
     "pretest": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "test": "vitest run --exclude 'src/__tests__/**/*.emulator.spec.ts'",
@@ -352,11 +367,11 @@
   },
   "dependencies": {
     "@aws-sdk/client-s3": "3.1164.0",
-    "@aws-sdk/client-sts": "^3.1175.0",
+    "@aws-sdk/client-sts": "^3.1179.0",
     "@aws-sdk/s3-request-presigner": "3.1164.0",
     "@google-cloud/kms": "^6.3.0",
     "@google-cloud/secret-manager": "^8.0.0",
-    "@google-cloud/storage": "^8.4.0",
+    "@google-cloud/storage": "^9.0.0",
     "@octogee/core": "file:../core",
     "@octogee/shared": "file:../shared",
     "busboy": "^1.6.0",
@@ -366,28 +381,31 @@
     "google-auth-library": "^11.0.2",
     "helmet": "^8.3.0",
     "jszip": "^3.10.2",
+    "lib0": "^0.2.120",
     "obsidian-headless": "0.0.14",
     "prom-client": "^15.1.3",
     "resend": "^6.37.0",
     "sharp": "^0.35.5",
     "undici": "^8.12.4",
     "unique-names-generator": "^4.7.1",
-    "ws": "^8.23.0"
+    "ws": "^8.23.1",
+    "y-protocols": "^1.0.7",
+    "yjs": "^13.6.33"
   },
   "devDependencies": {
     "@octogee/core-testing": "file:../core-testing",
     "@types/busboy": "^1.5.5",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
-    "@types/node": "^26.3.0",
+    "@types/node": "^26.6.6",
     "@types/supertest": "^7.2.1",
     "@types/ws": "^8.18.1",
     "@vitest/coverage-v8": "^5.1.0",
-    "supertest": "^7.2.2",
+    "supertest": "^7.3.2",
     "tsc-alias": "^1.9.10",
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "allowScripts": {
     "@firebase/util": false,

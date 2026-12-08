@@ -1,6 +1,7 @@
+const MIGRATE_USER = "migrate-user";
 const SERIAL_KINDS = new Set([
     "rollout",
-    "migrate-user",
+    MIGRATE_USER,
 ]);
 const ACTIVE_STATUSES = new Set(["pending", "running"]);
 const RESOURCE_FIELDS = [
@@ -27,11 +28,18 @@ export function fleetOperationLockResources(operation) {
         ]),
     ]);
 }
+export function activeAutomaticSharedRebuild(operation) {
+    if (operation.kind !== MIGRATE_USER || !ACTIVE_STATUSES.has(operation.status ?? "") ||
+        !operation.input || typeof operation.input !== "object")
+        return false;
+    const input = operation.input;
+    return input.source === "continuous-placement-policy" && input.durableRebuild === true && input.plannedSharedRestore !== undefined;
+}
 export function serialLockReleasedAfterCutover(operation) {
-    return operation.kind === "migrate-user" && typeof operation.cutoverCommittedAt === "number";
+    return operation.kind === MIGRATE_USER && typeof operation.cutoverCommittedAt === "number" && !activeAutomaticSharedRebuild(operation);
 }
 function nativeReturnBlocksSourceRollout(rollout, returning) {
-    if (rollout.kind !== "rollout" || rollout.rolloutLane === "cluster" || returning.kind !== "migrate-user" ||
+    if (rollout.kind !== "rollout" || rollout.rolloutLane === "cluster" || returning.kind !== MIGRATE_USER ||
         (returning.status !== undefined && !ACTIVE_STATUSES.has(returning.status)))
         return false;
     const source = stringFields(returning.input, ["fromGatewayId"])[0];
@@ -56,7 +64,7 @@ export function serialFleetOperationsConflict(candidate, other) {
         candidate.rolloutLane === other.rolloutLane);
 }
 export function findActiveGatewayMigration(gatewayId, operations) {
-    return operations.find((operation) => operation.kind === "migrate-user" &&
+    return operations.find((operation) => operation.kind === MIGRATE_USER &&
         ACTIVE_STATUSES.has(operation.status ?? "") &&
         fleetOperationLockResources(operation).has(gatewayId)) ?? null;
 }

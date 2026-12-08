@@ -1,10 +1,12 @@
 import type { NativeScheduleCheckpoint } from "@octogee/shared/types/fleet-controller";
 import { watchFleetAssignments } from "./fleet-assignment-watch.js";
 import type {
+  IsolatedConfigPreflightScope,
   FleetBrokerAgentAnchor,
   FleetBrokerAuxiliaryAnchor,
   FleetBrokerAgentAnchorMigration,
   FleetBrokerAgentAnchors,
+  FleetBrokerFreshRuntimeStoreRestore,
   FleetBrokerGatewayStateAnchor,
   FleetBrokerAssignmentRosterEntry,
   FleetBrokerBlobSignedUrl,
@@ -131,12 +133,20 @@ export interface FleetBrokerClient {
   assignedUsers(opts?: { completeOnly?: boolean }): Promise<FleetBrokerUserSnapshot[]>;
   provisionedUserSlugs(): Promise<string[]>;
   assignmentRoster(): Promise<FleetBrokerAssignmentRosterEntry[]>;
-  builderIdentity(opts?: { nativeBoot?: true }): Promise<UserIdentity>;
+  builderIdentity(opts?: { nativeBoot?: true; durableRebuildHeld?: true }): Promise<UserIdentity>;
   configuredUserBootstrap(slug: string): Promise<FleetBrokerConfiguredUserBootstrap>;
   npmRegistryCredentials(slug: string): Promise<FleetBrokerNpmRegistryCredentials>;
   uidForSlug(slug: string): Promise<string | null>;
   githubTokenForSync(uid: string): Promise<string | null>;
   userSnapshot(uid: string): Promise<FleetBrokerUserSnapshot | null>;
+  isolatedConfigPreflight(input: IsolatedConfigPreflightScope & {
+    uid: string; slug: string; expectedSystemConfigCommit: string;
+  }): ReturnType<FleetBrokerClient["disklessConfigPreflight"]>;
+  plannedSharedConfigPreflight: FleetBrokerClient["disklessConfigPreflight"];
+  disklessConfigPreflight(input: {
+    uid: string; slug: string; migrationId: string; fromGatewayId: string; claimStartedAt: number;
+    targetRelease: { release: number; openclawSourceSha: string; payloadHash: string }; expectedSystemConfigCommit: string;
+  }): Promise<{ desired: Record<string, unknown>; agentIds: string[]; configRevision: string }>;
   reconcileProjectAgentMembership(uid: string): Promise<void>;
   setProvisioningStatus(
     uid: string,
@@ -165,7 +175,7 @@ export interface FleetBrokerClient {
     slug: string;
     path: string;
   }): Promise<FleetBrokerBlobSignedUrl>;
-  blobMaterializationReadUrl(input: { slug: string; path: string; size: number; sha256?: string }): Promise<FleetBrokerBlobMaterialization>;
+  blobMaterializationReadUrl(input: { slug: string; path: string; size: number; sha256?: string; workspace?: true }): Promise<FleetBrokerBlobMaterialization>;
   blobUploadUrl(input: {
     slug: string;
     path: string;
@@ -191,8 +201,8 @@ export interface FleetBrokerClient {
   isolatedRuntimeStatePrune(input: {
     slug: string;
   }): Promise<FleetBrokerIsolatedRuntimeStatePruneResult>;
-  reportAgentAnchors(input: { slug: string; uid?: string; migration?: FleetBrokerAgentAnchorMigration; assignmentEpoch?: number; assignmentState?: "serving" | "quiescing"; anchors: FleetBrokerAgentAnchor[]; configuredAgentIds: string[]; state?: FleetBrokerGatewayStateAnchor; auxiliary?: FleetBrokerAuxiliaryAnchor[] }): Promise<void>;
-  readAgentAnchors(input: { slug: string; uid?: string; migrationId?: string }): Promise<FleetBrokerAgentAnchors>;
+  reportAgentAnchors(input: { slug: string; uid?: string; migration?: FleetBrokerAgentAnchorMigration; assignmentEpoch?: number; assignmentState?: "serving" | "quiescing"; anchors: FleetBrokerAgentAnchor[]; configuredAgentIds: string[]; freshRuntimeStoreRestore?: FleetBrokerFreshRuntimeStoreRestore; state?: FleetBrokerGatewayStateAnchor; auxiliary?: FleetBrokerAuxiliaryAnchor[] }): Promise<void>;
+  readAgentAnchors(input: { slug: string; uid?: string; migrationId?: string; freshRuntimeStoreRestore?: FleetBrokerFreshRuntimeStoreRestore; configuredAgentIds?: string[] }): Promise<FleetBrokerAgentAnchors>;
   claimOpenClawBoot(input: { releaseKey: string; openclawBuild?: string }): Promise<FleetBrokerOpenClawBootClaim>;
   completeOpenClawBoot(input: { releaseKey: string; openclawBuild?: string }): Promise<void>;
   completeOpenClawDoctor(input: { releaseKey: string; requestId: string; verifiedAgentIds: string[] }): Promise<void>;
@@ -393,7 +403,7 @@ function openClawBootClient(
 async function readUserIdentity(
   gatewayId: string,
   gatewayCredentialHeaders: () => Promise<Record<string, string>>,
-  opts?: { nativeBoot?: true },
+  opts?: { nativeBoot?: true; durableRebuildHeld?: true },
 ): Promise<UserIdentity> {
   const data = await postJson<{ identity?: unknown }>(
     USER_IDENTITY_ROUTE,
@@ -483,6 +493,19 @@ export async function readMigrationTargetImportPermit(gatewayId: string, slug: s
   throw new Error(`Migration target import permit unavailable (${resp.status})`);
 }
 
+function configPreflightBroker(
+  gatewayId: string, headers: () => Promise<Record<string, string>>,
+): Pick<FleetBrokerClient, "isolatedConfigPreflight" | "disklessConfigPreflight" | "plannedSharedConfigPreflight"> {
+  return {
+    isolatedConfigPreflight: async (input) =>
+      postJson("/internal/fleet/user-snapshot", { gatewayId, isolatedConfigPreflight: input }, await headers()),
+    plannedSharedConfigPreflight: async (input) =>
+      postJson("/internal/fleet/user-snapshot", { gatewayId, plannedSharedConfigPreflight: input }, await headers()),
+    disklessConfigPreflight: async (input) =>
+      postJson("/internal/fleet/user-snapshot", { gatewayId, disklessConfigPreflight: input }, await headers()),
+  };
+}
+
 export function createFleetBrokerClient(
   gatewayId: string,
   revisionId = gatewayId,
@@ -545,6 +568,7 @@ export function createFleetBrokerClient(
         throw err;
       }
     },
+    ...configPreflightBroker(gatewayId, gatewayCredentialHeaders),
     async userSnapshot(uid) {
       try {
         const data = await postJson<{ user?: unknown }>(

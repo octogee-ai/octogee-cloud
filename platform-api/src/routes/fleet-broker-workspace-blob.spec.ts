@@ -19,7 +19,7 @@ import { SIDECAR_BROKER_TOKEN_AUDIENCE, SIDECAR_BROKER_TOKEN_HEADER } from "@oct
 import { storeWorkspaceBlob, WorkspaceStorageQuotaError } from "@octogee/core/workspace/workspace-blob";
 import { divertWorktreeBinaries } from "@octogee/core/workspace/binary-diversion";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 import { MAX_UPLOAD_BYTES } from "./workspace/upload.js";
 
 class ReadOnlyDocuments extends Map<string, Record<string, unknown>> {

@@ -75,7 +75,14 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24.22.1
+      - name: Cache octogee-fleet binary
+        id: fleet-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/bin/octogee-fleet
+          key: octogee-fleet-${{ runner.os }}-${{ env.OCTOGEE_FLEET_COMMIT }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        if: steps.fleet-cache.outputs.cache-hit != 'true'
         with:
           go-version: '1.27.4'
           cache: false
@@ -86,6 +93,7 @@ jobs:
           run-id: ${{ needs.build.outputs.run-id }}
           github-token: ${{ github.token }}
       - name: Install octogee-fleet
+        if: steps.fleet-cache.outputs.cache-hit != 'true'
         run: GOBIN="$RUNNER_TEMP/bin" go install "github.com/octogee-ai/octogee-fleet@${OCTOGEE_FLEET_COMMIT}"
       - name: Install the published images
         env:
@@ -146,7 +154,14 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24.22.1
+      - name: Cache octogee-fleet binary
+        id: fleet-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/bin/octogee-fleet
+          key: octogee-fleet-${{ runner.os }}-${{ env.OCTOGEE_FLEET_COMMIT }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        if: steps.fleet-cache.outputs.cache-hit != 'true'
         with:
           go-version: '1.27.4'
           cache: false
@@ -157,6 +172,7 @@ jobs:
           run-id: ${{ needs.build.outputs.run-id }}
           github-token: ${{ github.token }}
       - name: Install octogee-fleet
+        if: steps.fleet-cache.outputs.cache-hit != 'true'
         run: GOBIN="$RUNNER_TEMP/bin" go install "github.com/octogee-ai/octogee-fleet@${OCTOGEE_FLEET_COMMIT}"
       - name: Install the published images
         env:
@@ -168,7 +184,9 @@ jobs:
           fi
           OCTOGEE_KIND_STATE="$RUNNER_TEMP/kind-state" \
             scripts/ops/kind-install.sh up --pull --manifest="$RUNNER_TEMP/build-manifest/image-manifest.json"
-      - name: Give a user an isolated gateway that runs as a pod, park, resume and retire it
+      - name: Run the isolated gateway lifecycle smoke
+        env:
+          OCTOGEE_KIND_ISOLATED_TEAMMATE: ada
         run: |
           node scripts/ops/kind-isolated-gateway.mjs --state="$RUNNER_TEMP/kind-state/octogee" \
             --fleet="$RUNNER_TEMP/bin/octogee-fleet" --model=platform-openrouter/meta/muse-ember

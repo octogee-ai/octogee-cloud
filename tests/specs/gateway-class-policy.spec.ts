@@ -768,7 +768,7 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
 
   it.each([
     ["shared", { gatewayClass: "shared" as const }],
-    ["isolated", { gatewayClass: "isolated" as const, gatewayId: "alice-s-12345678", apiOrigin: "https://api-test.octogee.com" }],
+    ["isolated", { gatewayClass: "isolated" as const, gatewayId: "alice-s-12345678", apiOrigin: "https://api-test.example.com" }],
   ])("projects %s platform-agent Mattermost accounts identically at boot and in the core invariant", (gatewayClass, context) => {
     const owner = "a".repeat(26);
     const accounts = () => ({
@@ -840,7 +840,7 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
     const context = {
       gatewayClass: "isolated" as const,
       gatewayId: "alice-s-12345678",
-      apiOrigin: "https://api-test.octogee.com",
+      apiOrigin: "https://api-test.example.com",
     };
     const config: Record<string, unknown> = {
       agents: {
@@ -2213,6 +2213,28 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
     expect(out.gateway.roles.definitions.member.scopes).not.toContain("operator.admin");
     expect(out.gateway.roles.definitions.admin.scopes).toContain("operator.admin");
     expect(out.gateway.roles.definitions.member.agents).toEqual(["octogee-team-workspace-coach"]);
+  });
+
+  it("sets the held per-user control origin to the API origin before Native identity starts", () => {
+    const { config } = runPolicyWithDir("isolated", {
+      gateway: { controlUi: { allowedOrigins: ["http://localhost:18789", "https://unrelated.example"] } },
+      cron: { enabled: false },
+    }, JEFE.setup, {
+      ...JEFE.env,
+      API_PUBLIC_URL: "https://api.example.com/",
+      OCTOGEE_DURABLE_REBUILD_HELD: "true",
+    });
+    expect(config.gateway.controlUi.allowedOrigins).toEqual(["https://api.example.com"]);
+    expect(config.gateway.auth.mode).toBe("trusted-proxy");
+    expect(config.cron.enabled).toBe(false);
+  });
+
+  it("rejects a non-origin API URL during held per-user startup", () => {
+    expect(() => runPolicyWithDir("isolated", {}, JEFE.setup, {
+      ...JEFE.env,
+      API_PUBLIC_URL: "https://api.example.com/path",
+      OCTOGEE_DURABLE_REBUILD_HELD: "true",
+    })).toThrow("per-user proxy authentication requires API_PUBLIC_URL to be an HTTP(S) origin");
   });
 
   it("grants no owner identity scope or member agents without a user claim, whatever the environment says", () => {

@@ -8,7 +8,6 @@ export function renderDeploymentTargetHelmValues(settings) {
     const registry = settings.artifactRegistryRepository;
     const dataProject = settings.firebaseProjectId;
     const mattermostInternalUrl = `http://mattermost.${settings.namespace}.svc.cluster.local:8065`;
-    const opsAgentLoggingResourceName = `projects/${settings.clusterProjectId}/locations/global/buckets/ops-agent-${settings.secretNameSuffix}/views/ops-agent`;
     const iapOAuthClientCredentialsSecretName = settings.region === "us-west1"
         ? ""
         : "iap-oauth-credentials";
@@ -62,15 +61,6 @@ llmBroker:
   image:
     repository: ${quoted(`${registry}/octogee-api`)}
   gcpServiceAccount: ${quoted(`octogee-llm-broker@${dataProject}.iam.gserviceaccount.com`)}
-artifactWorker:
-  image:
-    repository: ${quoted(`${registry}/artifact-worker`)}
-opsAgent:
-  image:
-    repository: ${quoted(`${registry}/octogee-ops-agent`)}
-  gcpServiceAccount: ${quoted(`octogee-ops-agent@${dataProject}.iam.gserviceaccount.com`)}
-  loggingProjectId: ${quoted(settings.clusterProjectId)}
-  loggingResourceName: ${quoted(opsAgentLoggingResourceName)}
 serviceAccount:
   gcpServiceAccount: ${quoted(`octogee-gateway@${dataProject}.iam.gserviceaccount.com`)}
 glm-controller:

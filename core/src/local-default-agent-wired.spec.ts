@@ -219,22 +219,22 @@ describe("configuredUserPortableStatePlanFromConfig", () => {
     const plan = configuredUserPortableStatePlanFromConfig({
       agents: {
         list: [
-          { id: "octogee-ceckert-coach", default: true, workspace: `${stateDir}/customers/ceckert` },
-          { id: "octogee-ceckert-proj-site-coach", workspace: `${stateDir}/customers/ceckert/projects/site` },
+          { id: "octogee-fixture-coach", default: true, workspace: `${stateDir}/customers/fixture` },
+          { id: "octogee-fixture-proj-site-coach", workspace: `${stateDir}/customers/fixture/projects/site` },
         ],
       },
     }, stateDir);
 
-    expect(plan.paths).toContainEqual({ relativePath: "customers/ceckert", kind: "directory" });
-    expect(configuredUserStatePlanAllowsEntry("customers/ceckert/projects/site/README.md", plan)).toBe(true);
+    expect(plan.paths).toContainEqual({ relativePath: "customers/fixture", kind: "directory" });
+    expect(configuredUserStatePlanAllowsEntry("customers/fixture/projects/site/README.md", plan)).toBe(true);
     expect(() => configuredUserPortableStatePlanFromConfig({
-      agents: { list: [{ id: "octogee-ceckert-coach", workspace: `${stateDir}/customers/other` }] },
+      agents: { list: [{ id: "octogee-fixture-coach", workspace: `${stateDir}/customers/other` }] },
     }, stateDir)).toThrow(/canonical workspace root/);
   });
 
   it.each(["list", "entries"])("reads the exact private project workspace from a configured user %s roster", (shape) => {
-    const id = "octogee-ceckert-proj-site-coach";
-    const relativePath = "customers/ceckert/.system/project-coaches/site";
+    const id = "octogee-fixture-proj-site-coach";
+    const relativePath = "customers/fixture/.system/project-coaches/site";
     const agent = { workspace: `${stateDir}/${relativePath}`, agentDir: `${stateDir}/agents/${id}/agent` };
     const configPath = writeConfig({ agents: shape === "list" ? { list: [{ id, ...agent }] } : { entries: { [id]: agent } } });
 
@@ -245,25 +245,25 @@ describe("configuredUserPortableStatePlanFromConfig", () => {
     expect(plan.sessionStorePaths).toEqual([`agents/${id}/sessions/sessions.json`]);
     expect(plan.paths).toContainEqual({ relativePath, kind: "directory" });
     expect(configuredUserStatePlanAllowsEntry(`${relativePath}/IDENTITY.md`, plan)).toBe(true);
-    expect(configuredUserStatePlanAllowsEntry("customers/ceckert/.system/project-coaches/other/IDENTITY.md", plan)).toBe(false);
+    expect(configuredUserStatePlanAllowsEntry("customers/fixture/.system/project-coaches/other/IDENTITY.md", plan)).toBe(false);
   });
 
   it.each([
     "customers/other/.system/project-coaches/site",
-    "customers/ceckert/.system/project-coaches/other",
-    "customers/ceckert/.system/project-coaches",
-    "customers/ceckert/.system/project-coaches/site/nested",
-    "customers/ceckert/.system/other/site",
-    "customers/ceckert/.system/project-coaches/site/../other",
+    "customers/fixture/.system/project-coaches/other",
+    "customers/fixture/.system/project-coaches",
+    "customers/fixture/.system/project-coaches/site/nested",
+    "customers/fixture/.system/other/site",
+    "customers/fixture/.system/project-coaches/site/../other",
   ])("refuses private project workspace outside the exact owner and project: %s", (workspace) => {
     expect(() => configuredUserPortableStatePlan(writeConfig({ agents: { entries: {
-      "octogee-ceckert-proj-site-coach": { workspace: `${stateDir}/${workspace}` },
+      "octogee-fixture-proj-site-coach": { workspace: `${stateDir}/${workspace}` },
     } } }), stateDir)).toThrow();
   });
 
-  it.each(["octogee-ceckert-coach", "custom-agent"])("does not grant %s a private project workspace", (id) => {
+  it.each(["octogee-fixture-coach", "custom-agent"])("does not grant %s a private project workspace", (id) => {
     expect(() => configuredUserPortableStatePlan(writeConfig({ agents: { entries: {
-      [id]: { workspace: `${stateDir}/customers/ceckert/.system/project-coaches/site` },
+      [id]: { workspace: `${stateDir}/customers/fixture/.system/project-coaches/site` },
     } } }), stateDir)).toThrow(/canonical workspace root/);
   });
 
@@ -314,31 +314,31 @@ describe("assertConfiguredUserPortableStatePlanOnDisk", () => {
   function seededStateDir(): string {
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-state-"));
     tmp.push(stateDir);
-    fs.mkdirSync(path.join(stateDir, "customers/ceckert/workspace/node_modules/.bin"), { recursive: true });
-    fs.mkdirSync(path.join(stateDir, "agents/octogee-ceckert-coach/agent"), { recursive: true });
-    fs.mkdirSync(path.join(stateDir, "agents/octogee-ceckert-coach/sessions"), { recursive: true });
+    fs.mkdirSync(path.join(stateDir, "customers/fixture/workspace/node_modules/.bin"), { recursive: true });
+    fs.mkdirSync(path.join(stateDir, "agents/octogee-fixture-coach/agent"), { recursive: true });
+    fs.mkdirSync(path.join(stateDir, "agents/octogee-fixture-coach/sessions"), { recursive: true });
     fs.mkdirSync(path.join(stateDir, "memory"), { recursive: true });
-    fs.writeFileSync(path.join(stateDir, "memory/octogee-ceckert-coach.sqlite"), "");
-    fs.writeFileSync(path.join(stateDir, "agents/octogee-ceckert-coach/sessions/sessions.json"), "{}");
+    fs.writeFileSync(path.join(stateDir, "memory/octogee-fixture-coach.sqlite"), "");
+    fs.writeFileSync(path.join(stateDir, "agents/octogee-fixture-coach/sessions/sessions.json"), "{}");
     return stateDir;
   }
   const plan = configuredUserPortableStatePlanFromConfig({
-    agents: { list: [{ id: "octogee-ceckert-coach", default: true, workspace: "/home/node/.openclaw/customers/ceckert" }] },
+    agents: { list: [{ id: "octogee-fixture-coach", default: true, workspace: "/home/node/.openclaw/customers/fixture" }] },
   }, "/home/node/.openclaw");
 
   it("tolerates symlinks inside user content (npm .bin shims, cloned repos)", () => {
     const stateDir = seededStateDir();
-    fs.writeFileSync(path.join(stateDir, "customers/ceckert/workspace/node_modules/tsc.js"), "");
-    fs.symlinkSync("../tsc.js", path.join(stateDir, "customers/ceckert/workspace/node_modules/.bin/tsc"));
-    fs.symlinkSync("/nonexistent/target", path.join(stateDir, "customers/ceckert/workspace/dangling"));
+    fs.writeFileSync(path.join(stateDir, "customers/fixture/workspace/node_modules/tsc.js"), "");
+    fs.symlinkSync("../tsc.js", path.join(stateDir, "customers/fixture/workspace/node_modules/.bin/tsc"));
+    fs.symlinkSync("/nonexistent/target", path.join(stateDir, "customers/fixture/workspace/dangling"));
 
     expect(() => assertConfiguredUserPortableStatePlanOnDisk(stateDir, plan)).not.toThrow();
   });
 
   it("still rejects a plan directory that is a file and a plan file that is a directory", () => {
     const stateDir = seededStateDir();
-    fs.rmSync(path.join(stateDir, "memory/octogee-ceckert-coach.sqlite"));
-    fs.mkdirSync(path.join(stateDir, "memory/octogee-ceckert-coach.sqlite"));
+    fs.rmSync(path.join(stateDir, "memory/octogee-fixture-coach.sqlite"));
+    fs.mkdirSync(path.join(stateDir, "memory/octogee-fixture-coach.sqlite"));
 
     expect(() => assertConfiguredUserPortableStatePlanOnDisk(stateDir, plan)).toThrow(/is not a file/);
   });
@@ -355,9 +355,9 @@ describe("assertConfiguredUserPortableStatePlanOnDisk", () => {
     }
 
     it.each([
-      "agents/octogee-ceckert-coach/agent/openclaw-agent.sqlite.plugin-model-catalog.lock",
-      "agents/octogee-ceckert-coach/agent/openclaw-agent.sqlite-journal",
-      "agents/octogee-ceckert-coach/agent/openclaw-agent.sqlite.tmp-0f8fad5b-d9cb-469f-a165-70867728950e",
+      "agents/octogee-fixture-coach/agent/openclaw-agent.sqlite.plugin-model-catalog.lock",
+      "agents/octogee-fixture-coach/agent/openclaw-agent.sqlite-journal",
+      "agents/octogee-fixture-coach/agent/openclaw-agent.sqlite.tmp-0f8fad5b-d9cb-469f-a165-70867728950e",
     ])("passes when the removed entry is a lock or SQLite volatile file: %s", (relativePath) => {
       const stateDir = seededStateDir();
       removeBeforeLstat(stateDir, relativePath);
@@ -366,9 +366,9 @@ describe("assertConfiguredUserPortableStatePlanOnDisk", () => {
     });
 
     it.each([
-      "agents/octogee-ceckert-coach/agent/models.json",
-      "agents/octogee-ceckert-coach/sessions/session-1.jsonl",
-      "customers/ceckert/workspace/notes.md",
+      "agents/octogee-fixture-coach/agent/models.json",
+      "agents/octogee-fixture-coach/sessions/session-1.jsonl",
+      "customers/fixture/workspace/notes.md",
     ])("still fails when the removed entry is user data: %s", (relativePath) => {
       const stateDir = seededStateDir();
       removeBeforeLstat(stateDir, relativePath);

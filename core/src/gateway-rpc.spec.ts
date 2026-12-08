@@ -2241,7 +2241,7 @@ expect(captured?.auth).toBeUndefined();
   });
 
   it("excludes service probes from Online with backend mode while preserving trusted-proxy authentication", async () => {
-    vi.stubEnv("API_PUBLIC_URL", "https://api-test.octogee.com/");
+    vi.stubEnv("API_PUBLIC_URL", "https://api-test.example.com/");
     const network = vi.mocked(os.networkInterfaces).mockReturnValue({
       lo: [{ address: "127.0.0.1", family: "IPv4", internal: true, netmask: "255.0.0.0", mac: "00:00:00:00:00:00", cidr: "127.0.0.1/8" }],
       eth0: [{ address: "10.8.0.4", family: "IPv4", internal: false, netmask: "255.255.255.0", mac: "00:00:00:00:00:01", cidr: "10.8.0.4/24" }],
@@ -2293,7 +2293,7 @@ expect(captured?.auth).toBeUndefined();
       "x-octogee-user": "svc:octogee-provisioner",
       "x-octogee-proxy": "1",
       "x-forwarded-for": "10.8.0.4",
-      origin: "https://api-test.octogee.com",
+      origin: "https://api-test.example.com",
     });
     expect(captured?.client).toMatchObject({ id: "openclaw-control-ui", mode: "backend" });
     expect(captured?.auth).toBeUndefined();

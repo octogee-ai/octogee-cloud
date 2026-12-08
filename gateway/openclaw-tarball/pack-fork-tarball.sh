@@ -169,12 +169,6 @@ for ext in codex parallel; do
   echo "  vendored source-matched companion: $name@$ver -> $vendtgz" >&2
 done
 
-node -e '
-  const fs = require("node:fs");
-  const p = JSON.parse(fs.readFileSync("package.json", "utf8"));
-  p.bundleDependencies = [...new Set([...(p.bundleDependencies ?? []), "npm"])];
-  fs.writeFileSync("package.json", JSON.stringify(p, null, 2) + "\n");
-'
 (
   package_stage="$(mktemp -d)"
   trap 'rm -rf "$package_stage"' EXIT
@@ -201,6 +195,30 @@ node -e '
       fs.chmodSync(target, file.mode);
     }
   ' "$FORK_DIR" "$package_stage"
+  node --import ./scripts/tsx.mjs --input-type=module -e '
+    import fs from "node:fs";
+    import path from "node:path";
+    import { listBundleDependencies } from "./scripts/lib/package-bundle-dependencies.mts";
+    import { materializeMissingBundledDependencies } from "./scripts/lib/package-bundled-links.mts";
+    import { DEFAULT_PACKAGE_PACK_TIMEOUT_MS } from "./scripts/lib/packed-openclaw-tarballs.mts";
+
+    const source = process.cwd();
+    const stage = process.argv[1];
+    const manifestPath = path.join(stage, "package.json");
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    const sourceBundles = listBundleDependencies(manifest).filter((name) => name !== "npm");
+    const writeManifest = () => fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + "\n");
+    manifest.bundleDependencies = sourceBundles;
+    delete manifest.bundledDependencies;
+    writeManifest();
+
+    const bundleOwners = new Map(sourceBundles.map((name) => [name, source]));
+    await materializeMissingBundledDependencies(
+      source, stage, DEFAULT_PACKAGE_PACK_TIMEOUT_MS, bundleOwners,
+    );
+    manifest.bundleDependencies = [...sourceBundles, "npm"];
+    writeManifest();
+  ' "$package_stage/package"
   rm -rf "$package_stage/package/node_modules/npm"
   mkdir -p "$package_stage/package/node_modules/npm"
   tar -xzf "$FORK_DIR/vendor/npm.tgz" -C "$package_stage/package/node_modules/npm" --strip-components=1

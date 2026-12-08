@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { BoundTenant } from '../lib/sa-to-tenant.js';
 import { createDocumentFixtureStore } from '@octogee/core-testing/journal-store';
 import { NO_BROKER_RECORDS, type BrokerRecords } from '../lib/broker-records.js';
-import { createFleetBrokerRoutes } from './fleet-broker.js';
+import { createFleetBrokerRoutes } from './fleet-broker/index.js';
 
 function harness(bound: BoundTenant | null, greeting: unknown) {
   const user = { username: 'alice', provisioning: { openclaw: { gatewayId: 'shared-test', status: 'complete', greeting } } };

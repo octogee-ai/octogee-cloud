@@ -8,7 +8,7 @@ const NOW = 1_762_500_000_000;
 function stored(overrides: Record<string, unknown> = {}): Record<string, unknown> {
   return {
     uid: "uid-a",
-    slug: "ceckert",
+    slug: "fixture",
     gatewayId: "walter",
     source: "migrate-user",
     state: "quiescing",
@@ -33,7 +33,7 @@ describe("decodeGatewayAssignmentData", () => {
   it("returns exactly the fence and identity values the document stores", () => {
     expect(decodeGatewayAssignmentData("walter", "uid-a", stored())).toEqual({
       uid: "uid-a",
-      slug: "ceckert",
+      slug: "fixture",
       gatewayId: "walter",
       source: "migrate-user",
       state: "quiescing",

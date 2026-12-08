@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { logger } from "@octogee/core/http/logging";
 import { RecordingDocuments } from "../test-helpers/recording-documents.js";
-import { createFleetBrokerRoutes, type ProvisionedUserReport } from "./fleet-broker.js";
+import { createFleetBrokerRoutes, type ProvisionedUserReport } from "./fleet-broker/index.js";
 
 const GATEWAY_ID = "shared-blue";
 

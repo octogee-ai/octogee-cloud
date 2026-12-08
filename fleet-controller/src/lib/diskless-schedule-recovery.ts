@@ -62,6 +62,7 @@ export function planDisklessScheduleRecovery(input: {
   migrationId: string;
   requesterProfileId: string | null;
   owner: ScheduleOwner;
+  requireReauthorization?: boolean;
 }) {
   const snapshot = parseScheduleCheckpoint(input.snapshot);
   if (!snapshot || snapshot.operationId !== input.migrationId) throw new Error("Invalid saved diskless scheduler checkpoint");
@@ -71,7 +72,8 @@ export function planDisklessScheduleRecovery(input: {
   const scratch = new Map(snapshot.scratch.map(entry => [entry.jobId, entry.content]));
   for (const job of snapshot.jobs) {
     const source = record(record(job.operatorSource)?.source);
-    if (source?.kind !== "gateway" || (input.requesterProfileId !== null && record(source.snapshot)?.profileId === input.requesterProfileId)) {
+    if (!input.requireReauthorization && (source?.kind !== "gateway" ||
+        (input.requesterProfileId !== null && record(source.snapshot)?.profileId === input.requesterProfileId))) {
       jobs.push(job);
       continue;
     }
@@ -84,5 +86,34 @@ export function planDisklessScheduleRecovery(input: {
     }
   }
   const nativeIds = new Set(jobs.map(job => job.id));
-  return { native: { ...snapshot, jobs, scratch: snapshot.scratch.filter(entry => nativeIds.has(entry.jobId)) }, declarations, retained };
+  const declarationIds = new Set(declarations.map(declaration => declaration.sourceJobId));
+  return {
+    native: { ...snapshot, jobs, scratch: snapshot.scratch.filter(entry => nativeIds.has(entry.jobId)) },
+    declarations,
+    declarationScratch: snapshot.scratch.filter(entry => declarationIds.has(entry.jobId)),
+    retained,
+  };
+}
+
+export function stageDisklessScheduleRecovery(
+  plan: ReturnType<typeof planDisklessScheduleRecovery>,
+  operationId: string,
+): NativeScheduleCheckpoint {
+  if (plan.native.jobs.length) throw new Error("Planned Builder schedule staging requires reauthorized declarations");
+  const jobs = plan.declarations.map(({ sourceJobId, agentId, job }) => ({
+    ...job,
+    id: sourceJobId,
+    agentId,
+    enabled: false,
+    state: {},
+    createdAtMs: 0,
+    updatedAtMs: 0,
+  }));
+  return {
+    version: 1,
+    operationId,
+    agentIds: plan.native.agentIds,
+    jobs,
+    scratch: plan.declarationScratch,
+  };
 }

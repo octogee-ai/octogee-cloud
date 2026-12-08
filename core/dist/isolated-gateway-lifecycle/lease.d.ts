@@ -9,6 +9,7 @@ export declare function exactLeaseFence(lease: UserActivationLease, status: User
     generation: number;
     status: import("../platform-state/users.js").UserActivationLeaseStatus[];
 };
+export declare function withActivationRequestSnapshot(lease: UserActivationLease, builderSlug: string | null, acceptedAt?: number): UserActivationLease;
 export declare function canonicalAdvanceOperationId(lease: UserActivationLease, toStatus: AdvanceActivationLeaseInput["toStatus"]): string | undefined;
 export declare function nextActivationLease(lease: UserActivationLease, request: AdvanceActivationLeaseInput, now: number): UserActivationLease | null;
 export declare function activationLeaseAdvanceAlreadyApplied(lease: UserActivationLease, request: AdvanceActivationLeaseInput): boolean;

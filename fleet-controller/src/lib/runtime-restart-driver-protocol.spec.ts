@@ -24,9 +24,9 @@ it.each(['shared','per-user'])('uses %s auth and binds same-wire boot through re
   const address=server.address();if(!address || typeof address==='string')throw Error('missing address');
   await writeFile(join(dir,'config.json'),JSON.stringify({gateway:{port:address.port,auth:{token:'private-test-token'}}}));
   await writeFile(join(dir,'device.json'),JSON.stringify(generateIdentity()));
-  vi.stubEnv('OPENCLAW_CONFIG_PATH',join(dir,'config.json'));vi.stubEnv('OCTOGEE_PROVISIONER_IDENTITY_PATH',join(dir,'device.json'));vi.stubEnv('OPENCLAW_CONTROL_IDENTITY',controlIdentity);vi.stubEnv('API_PUBLIC_URL','https://api-test.octogee.com');vi.stubEnv('OPENCLAW_GATEWAY_TOKEN','');
+  vi.stubEnv('OPENCLAW_CONFIG_PATH',join(dir,'config.json'));vi.stubEnv('OCTOGEE_PROVISIONER_IDENTITY_PATH',join(dir,'device.json'));vi.stubEnv('OPENCLAW_CONTROL_IDENTITY',controlIdentity);vi.stubEnv('API_PUBLIC_URL','https://api-test.example.com');vi.stubEnv('OPENCLAW_GATEWAY_TOKEN','');
   const deps=await createRestartDriverDeps(fileURLToPath(new URL('../../package.json',import.meta.url)));
-  expect(await proveRuntimeRestart('attempt-wire',deps,5000)).toMatchObject({beforeBootId:'boot-before',afterBootId:'boot-after',ready:true});
+  expect(await proveRuntimeRestart('attempt-wire',deps,Date.now()+60_000,5000)).toMatchObject({beforeBootId:'boot-before',afterBootId:'boot-after',ready:true});
   expect(restartCount).toBe(1);expect(calls).toEqual(['connect','gateway.restart.request','connect','health']);
   expect(()=>new Script(runtimeRestartDriverSource())).not.toThrow();
  } finally {for(const ws of wsServer.clients){ws.terminate();}await new Promise<void>(r=>wsServer.close(()=>r()));await new Promise<void>(r=>server.close(()=>r()));await rm(dir,{recursive:true,force:true});}

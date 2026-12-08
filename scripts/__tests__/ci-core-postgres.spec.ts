@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -70,7 +71,8 @@ describe("required core PostgreSQL CI", () => {
 
   it("uses an isolated non-superuser owner and runs every required PG suite after pinned catalog qualification", () => {
     runCorePostgresChecks();
-    const qualifier = calls.findIndex(call => call.args.some(arg => arg.endsWith("qualify-agent-store-routines.mjs")));
+    const extraction = calls.findIndex(call => call.args.includes("--emit-ddl"));
+    const qualifier = calls.findIndex(call => call.args.includes("--write"));
     const checkout = calls.findIndex(call => call.command === "git" && call.args.includes("checkout"));
     const dependencies = calls.findIndex(call => call.command === "corepack");
     expect(checkout).toBeGreaterThan(-1);
@@ -78,10 +80,16 @@ describe("required core PostgreSQL CI", () => {
     expect(calls[checkout].args).toEqual(["-C", join(directory, "native"), "checkout", "--detach", fetched.args.at(-1)]);
     expect(calls[dependencies].args).toEqual(["pnpm", "--filter", ".", "install", "--frozen-lockfile", "--ignore-scripts"]);
     expect(dependencies).toBeGreaterThan(checkout);
-    expect(qualifier).toBeGreaterThan(dependencies);
+    expect(extraction).toBeGreaterThan(dependencies);
+    expect(calls[extraction].args.slice(1)).toEqual(["--emit-ddl", join(directory, "native")]);
+    expect(qualifier).toBeGreaterThan(extraction);
     const diff = calls.findIndex(call => call.command === "git" && call.args.includes("diff"));
     const integration = calls.findIndex(call => call.command === "npm" && call.args[0] === "test");
-    expect(qualifier).toBeGreaterThan(-1);
+    const nativeDdlPath = join(directory, "native-ddl.json");
+    expect(calls[qualifier].args.slice(1)).toEqual([
+      `--ddl=${nativeDdlPath}`, `--source-sha=${fetched.args.at(-1)}`, "--write",
+    ]);
+    expect(calls[integration].env!.OCTOGEE_TEST_NATIVE_AGENT_DDL).toBe(nativeDdlPath);
     expect(diff).toBeGreaterThan(qualifier);
     expect(integration).toBeGreaterThan(diff);
     expect(calls[integration].args).toEqual(["test", "--", "src/agent-store-postgres.integration.spec.ts", "src/agent-store-recovery.integration.spec.ts", "src/agent-store-handoff.integration.spec.ts", "src/agent-store-credential-retirement.integration.spec.ts", "src/agent-store-reset.integration.spec.ts", "src/platform-state/postgres/__tests__/migrate.integration.spec.ts", "src/platform-state/postgres/__tests__/neutral-stored-names.integration.spec.ts", "src/platform-state/postgres/__tests__/transaction.integration.spec.ts", "src/platform-state/postgres/__tests__/records.integration.spec.ts", "src/platform-state/postgres/__tests__/journal.integration.spec.ts", "src/platform-state/postgres/__tests__/watch.integration.spec.ts", "src/platform-state/postgres/__tests__/expiry.integration.spec.ts", "src/platform-state/postgres/__tests__/users.integration.spec.ts", "src/platform-state/postgres/__tests__/user-fences.integration.spec.ts", "src/platform-state/postgres/__tests__/diskless-shared-recovery.integration.spec.ts", "src/platform-state/postgres/__tests__/user-queries.integration.spec.ts", "src/platform-state/postgres/__tests__/user-subcollections.integration.spec.ts", "src/platform-state/postgres/__tests__/user-accounts.integration.spec.ts", "src/platform-state-user-accounts.integration.spec.ts", "src/platform-user-admin.integration.spec.ts", "src/platform-state/postgres/__tests__/users-watch.integration.spec.ts", "src/platform-state/postgres/__tests__/workspaces.integration.spec.ts", "src/platform-state/postgres/__tests__/secrets.integration.spec.ts", "src/platform-state/postgres/__tests__/runtime-secret-store.integration.spec.ts", "src/model-broker-usage-ledger.integration.spec.ts", "src/platform-state/postgres/__tests__/jobs.integration.spec.ts", "src/platform-state/postgres/__tests__/gateways.integration.spec.ts", "src/platform-state/postgres/__tests__/fleet-registry.integration.spec.ts", "src/platform-state/postgres/__tests__/controller-state.integration.spec.ts", "src/platform-state/postgres/__tests__/migration-tasks.integration.spec.ts", "src/platform-state/postgres/__tests__/config.integration.spec.ts", "src/admin-placement-shared-router.integration.spec.ts", "src/isolated-gateway-lifecycle/owner-fence.integration.spec.ts", "src/admin-placement-isolated-router.integration.spec.ts", "src/placement-automation-handoff.integration.spec.ts", "src/provisioning-sync.integration.spec.ts", "--maxWorkers=1", "--no-file-parallelism"]);
@@ -120,5 +128,63 @@ describe("required core PostgreSQL CI", () => {
     expect(calls.some(call => call.command === "git" && call.args.includes("restore"))).toBe(false);
     expect(calls.at(-1)?.args).toContain("stop");
     expect(existsSync(directory)).toBe(false);
+  });
+
+  it("reuses a cached pinned OpenClaw checkout when OCTOGEE_CI_NATIVE_CACHE_DIR already holds it", () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "oc-native-cache-"));
+    try {
+      const { sourceSha } = JSON.parse(readFileSync(new URL("../../gateway/openclaw-tarball/current.json", import.meta.url), "utf8"));
+      const cached = join(cacheDir, sourceSha);
+      mkdirSync(join(cached, "node_modules"), { recursive: true });
+      writeFileSync(join(cached, "package.json"), "{}");
+      writeFileSync(join(cached, "node_modules/.modules.yaml"), "hoistedDependencies: {}\n");
+      vi.stubEnv("OCTOGEE_CI_NATIVE_CACHE_DIR", cacheDir);
+
+      runCorePostgresChecks();
+
+      expect(calls.some(call => call.command === "git" && call.args.includes("fetch"))).toBe(false);
+      expect(calls.some(call => call.command === "corepack")).toBe(false);
+      const extraction = calls.find(call => call.args.includes("--emit-ddl"));
+      expect(extraction?.args.slice(1)).toEqual(["--emit-ddl", cached]);
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
+  });
+
+  it("populates OCTOGEE_CI_NATIVE_CACHE_DIR atomically with intact pnpm symlinks and cleans staging on failure", () => {
+    const cacheDir = mkdtempSync(join(tmpdir(), "oc-native-cache-miss-"));
+    try {
+      const { sourceSha } = JSON.parse(readFileSync(new URL("../../gateway/openclaw-tarball/current.json", import.meta.url), "utf8"));
+      vi.stubEnv("OCTOGEE_CI_NATIVE_CACHE_DIR", cacheDir);
+      const baseImpl = exec.getMockImplementation()!;
+      exec.mockImplementation((command: string, args: string[], options: { cwd?: string; env?: NodeJS.ProcessEnv }) => {
+        const result = baseImpl(command, args, options);
+        if (command === "corepack" && options.cwd) {
+          mkdirSync(join(options.cwd, "node_modules/.pnpm/pkg@1/node_modules/pkg"), { recursive: true });
+          writeFileSync(join(options.cwd, "node_modules/.pnpm/pkg@1/node_modules/pkg/index.js"), "export default 1;\n");
+          symlinkSync(".pnpm/pkg@1/node_modules/pkg", join(options.cwd, "node_modules/pkg"));
+          writeFileSync(join(options.cwd, "node_modules/.modules.yaml"), "hoistedDependencies: {}\n");
+          writeFileSync(join(options.cwd, "package.json"), "{}");
+        }
+        return result;
+      });
+
+      runCorePostgresChecks();
+      const cached = join(cacheDir, sourceSha);
+      expect(existsSync(join(cached, "package.json"))).toBe(true);
+      expect(existsSync(join(cached, "node_modules/pkg/index.js"))).toBe(true);
+
+      rmSync(cached, { recursive: true, force: true });
+      preparationFails = true;
+      expect(() => runCorePostgresChecks()).toThrow("frozen dependency preparation failed");
+      expect(readdirSync(cacheDir)).toEqual([]);
+
+      preparationFails = false;
+      exec.mockImplementation(baseImpl);
+      expect(() => runCorePostgresChecks()).toThrow("Prepared Native checkout is incomplete");
+      expect(readdirSync(cacheDir)).toEqual([]);
+    } finally {
+      rmSync(cacheDir, { recursive: true, force: true });
+    }
   });
 });

@@ -126,10 +126,10 @@ function attestWorkspace(database: DatabaseSync, key: string, workspacePath: str
 
 function userAgentIds(): string[] {
   return [
-    "octogee-ceckert-test-coach",
-    "octogee-ceckert-test-proj-cityscout-coach",
-    "octogee-ceckert-test-proj-efoilmeet-coach",
-    "octogee-ceckert-test-proj-hedgeherd-coach",
+    "octogee-fixture-test-coach",
+    "octogee-fixture-test-proj-cityscout-coach",
+    "octogee-fixture-test-proj-efoilmeet-coach",
+    "octogee-fixture-test-proj-hedgeherd-coach",
   ];
 }
 
@@ -138,7 +138,7 @@ describe("recovered user runtime reset", () => {
     const openclawDir = temporaryOpenClawDir();
     const state = stateDatabase(openclawDir);
     const userIds = userAgentIds();
-    const userRoot = path.join(openclawDir, "customers", "ceckert-test");
+    const userRoot = path.join(openclawDir, "customers", "fixture-test");
     fs.mkdirSync(userRoot, { recursive: true });
     fs.writeFileSync(path.join(userRoot, "AGENTS.md"), "user context");
     for (const project of ["cityscout", "efoilmeet", "hedgeherd"]) {
@@ -152,9 +152,9 @@ describe("recovered user runtime reset", () => {
       createAgentDatabase(openclawDir, peer, "healthy");
       registerAgent(state, openclawDir, peer);
     }
-    attestWorkspace(state, "ceckert-root", userRoot);
+    attestWorkspace(state, "fixture-root", userRoot);
     for (const project of ["cityscout", "efoilmeet", "hedgeherd"]) {
-      attestWorkspace(state, `ceckert-${project}`, path.join(userRoot, "projects", project));
+      attestWorkspace(state, `fixture-${project}`, path.join(userRoot, "projects", project));
     }
     const peerWorkspace = path.join(openclawDir, "customers", "aug292");
     fs.mkdirSync(peerWorkspace, { recursive: true });
@@ -164,8 +164,8 @@ describe("recovered user runtime reset", () => {
 
     const result = resetRecoveredUserRuntime({
       openclawDir,
-      uid: "uid-ceckert",
-      slug: "ceckert-test",
+      uid: "uid-fixture",
+      slug: "fixture-test",
       agentIds: userIds,
       procRoot: procRootHolding([agentDatabasePath(openclawDir, peers[0]!)]),
     });
@@ -185,11 +185,11 @@ describe("recovered user runtime reset", () => {
     expect(observed.prepare("SELECT agent_id FROM agent_databases ORDER BY agent_id").all())
       .toEqual(peers.map((agent_id) => ({ agent_id })));
     expect(observed.prepare("SELECT workspace_key FROM workspace_setup_state ORDER BY workspace_key").all())
-      .toEqual([{ workspace_key: "aug292-root" }, { workspace_key: "ceckert-root" }]);
+      .toEqual([{ workspace_key: "aug292-root" }, { workspace_key: "fixture-root" }]);
     expect(observed.prepare("SELECT workspace_key FROM workspace_path_aliases ORDER BY workspace_key").all())
-      .toEqual([{ workspace_key: "aug292-root" }, { workspace_key: "ceckert-root" }]);
+      .toEqual([{ workspace_key: "aug292-root" }, { workspace_key: "fixture-root" }]);
     expect(observed.prepare("SELECT workspace_key FROM workspace_generated_bootstrap_hashes ORDER BY workspace_key").all())
-      .toEqual([{ workspace_key: "aug292-root" }, { workspace_key: "ceckert-root" }]);
+      .toEqual([{ workspace_key: "aug292-root" }, { workspace_key: "fixture-root" }]);
     observed.close();
     expect(peers.every((peer) => fs.existsSync(agentDatabasePath(openclawDir, peer)))).toBe(true);
   });
@@ -197,15 +197,15 @@ describe("recovered user runtime reset", () => {
   it("clears only the selected private workspace's stale setup state for a GitHub-backed agent", () => {
     const openclawDir = temporaryOpenClawDir();
     const state = stateDatabase(openclawDir);
-    const customerDir = path.join(openclawDir, "customers", "ceckert-test");
+    const customerDir = path.join(openclawDir, "customers", "fixture-test");
     const checkout = path.join(customerDir, "projects", "orbit");
     const workspace = path.join(customerDir, ".system", "project-coaches", "orbit");
     attestWorkspace(state, "checkout", checkout);
     attestWorkspace(state, "private", workspace);
     state.close();
     const result = resetRecoveredUserRuntime({
-      openclawDir, uid: "uid-ceckert", slug: "ceckert-test",
-      agentIds: ["octogee-ceckert-test-proj-orbit-coach"], githubProjectIds: new Set(["orbit"]), procRoot: procRootHolding([]),
+      openclawDir, uid: "uid-fixture", slug: "fixture-test",
+      agentIds: ["octogee-fixture-test-proj-orbit-coach"], githubProjectIds: new Set(["orbit"]), procRoot: procRootHolding([]),
     });
     expect(result.clearedWorkspaceAttestations).toEqual([workspace]);
   });
@@ -213,7 +213,7 @@ describe("recovered user runtime reset", () => {
   it("keeps a PostgreSQL agent anchor and its registration, since the agent's content lives in PostgreSQL", () => {
     const openclawDir = temporaryOpenClawDir();
     const state = stateDatabase(openclawDir);
-    const agentId = "octogee-ceckert-test-coach";
+    const agentId = "octogee-fixture-test-coach";
     const databasePath = createAgentDatabase(openclawDir, agentId, "postgres-anchor");
     registerAgent(state, openclawDir, agentId);
     state.close();
@@ -221,8 +221,8 @@ describe("recovered user runtime reset", () => {
 
     const result = resetRecoveredUserRuntime({
       openclawDir,
-      uid: "uid-ceckert",
-      slug: "ceckert-test",
+      uid: "uid-fixture",
+      slug: "fixture-test",
       agentIds: [agentId],
     });
 
@@ -237,15 +237,15 @@ describe("recovered user runtime reset", () => {
   it("fails closed instead of discarding a user store with durable content", () => {
     const openclawDir = temporaryOpenClawDir();
     const state = stateDatabase(openclawDir);
-    const agentId = "octogee-ceckert-test-coach";
+    const agentId = "octogee-fixture-test-coach";
     createAgentDatabase(openclawDir, agentId, "populated-without-auth");
     registerAgent(state, openclawDir, agentId);
     state.close();
 
     expect(() => resetRecoveredUserRuntime({
       openclawDir,
-      uid: "uid-ceckert",
-      slug: "ceckert-test",
+      uid: "uid-fixture",
+      slug: "fixture-test",
       agentIds: [agentId],
     })).toThrow(/durable content/u);
     expect(fs.existsSync(agentDatabasePath(openclawDir, agentId))).toBe(true);
@@ -254,7 +254,7 @@ describe("recovered user runtime reset", () => {
   it("does not reset an actively leased user database", () => {
     const openclawDir = temporaryOpenClawDir();
     const state = stateDatabase(openclawDir);
-    const agentId = "octogee-ceckert-test-coach";
+    const agentId = "octogee-fixture-test-coach";
     createAgentDatabase(openclawDir, agentId, "empty");
     registerAgent(state, openclawDir, agentId);
     state.prepare(
@@ -264,8 +264,8 @@ describe("recovered user runtime reset", () => {
 
     expect(() => resetRecoveredUserRuntime({
       openclawDir,
-      uid: "uid-ceckert",
-      slug: "ceckert-test",
+      uid: "uid-fixture",
+      slug: "fixture-test",
       agentIds: [agentId],
       procRoot: procRootHolding([]),
     })).toThrow(/actively leased/u);
@@ -275,7 +275,7 @@ describe("recovered user runtime reset", () => {
   it("refuses to reset a store a process still holds open, before changing state", () => {
     const openclawDir = temporaryOpenClawDir();
     const state = stateDatabase(openclawDir);
-    const agentId = "octogee-ceckert-test-coach";
+    const agentId = "octogee-fixture-test-coach";
     createAgentDatabase(openclawDir, agentId, "empty");
     registerAgent(state, openclawDir, agentId);
     state.close();
@@ -283,8 +283,8 @@ describe("recovered user runtime reset", () => {
 
     expect(() => resetRecoveredUserRuntime({
       openclawDir,
-      uid: "uid-ceckert",
-      slug: "ceckert-test",
+      uid: "uid-fixture",
+      slug: "fixture-test",
       agentIds: [agentId],
       procRoot: procRootHolding([`${shm} (deleted)`]),
     })).toThrow(`agent database files are still held open: ${shm}`);
@@ -298,8 +298,8 @@ describe("recovered user runtime reset", () => {
     const openclawDir = temporaryOpenClawDir();
     expect(() => resetRecoveredUserRuntime({
       openclawDir,
-      uid: "uid-ceckert",
-      slug: "ceckert-test",
+      uid: "uid-fixture",
+      slug: "fixture-test",
       agentIds: ["octogee-aug292-coach"],
     })).toThrow(/foreign agent/u);
   });

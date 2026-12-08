@@ -1,3 +1,4 @@
+import { parseCheckoutRepository } from "@octogee/shared/types/project";
 import { sidecarBrokerHeaders } from "../internal-fetch.js";
 import { internalFetch } from "../internal-fetch.js";
 const PROOF_TIMESTAMP_HEADER = "x-octogee-agent-proof-timestamp";
@@ -42,9 +43,12 @@ export async function verifyWorkspaceCommitProofViaBroker(req, target, env = pro
         }),
     });
     if (res.status === 403)
-        return false;
-    if (res.status !== 204) {
+        return null;
+    if (res.status !== 200) {
         throw new WorkspaceCommitProofBrokerError(res.status, `proof broker HTTP ${res.status}`);
     }
-    return true;
+    const repository = parseCheckoutRepository((await res.json())?.repository);
+    if (!repository)
+        throw new WorkspaceCommitProofBrokerError(res.status, "proof broker returned no checkout repository");
+    return repository;
 }

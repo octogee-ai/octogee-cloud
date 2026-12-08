@@ -48,6 +48,7 @@ type GiteaFetchOptions = {
   body: unknown | undefined;
   allow404: boolean;
   sudo?: string;
+  signal?: AbortSignal;
 };
 
 async function giteaFetch({
@@ -58,6 +59,7 @@ async function giteaFetch({
   body,
   allow404,
   sudo,
+  signal,
 }: GiteaFetchOptions): Promise<unknown | null> {
   // Defense at the impersonation sink: the Sudo header carries a privileged identity,
   // so reject anything that isn't a clean Gitea username (no CRLF/space → no header
@@ -73,6 +75,7 @@ async function giteaFetch({
   const url = giteaEndpoint(`repos/${segments.join("/")}`, query);
   const resp = await fetch(url, {
     method,
+    signal,
     redirect: "error",
     headers: {
       Authorization: `token ${token}`,
@@ -96,8 +99,8 @@ async function giteaFetch({
   return resp.json();
 }
 
-export async function giteaApi(org: string, path: string, method = "GET", body?: unknown): Promise<unknown> {
-  return giteaFetch({ token: getToken(), org, path, method, body, allow404: false }) as Promise<unknown>;
+export async function giteaApi(org: string, path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<unknown> {
+  return giteaFetch({ token: getToken(), org, path, method, body, allow404: false, signal }) as Promise<unknown>;
 }
 
 export async function giteaApiAs(token: string, org: string, path: string, method = "GET", body?: unknown): Promise<unknown> {
@@ -221,24 +224,38 @@ async function giteaAdminFetch(
   return resp.json();
 }
 
+export interface CreatedProjectGiteaRepo {
+  created: boolean;
+  repositoryId: number;
+}
+
+function repositoryIdOf(value: unknown, org: string, repo: string): number {
+  assertExpectedRepo(value, org, repo);
+  const id = (value as Record<string, unknown>).id;
+  if (typeof id !== "number" || !Number.isSafeInteger(id) || id < 1) {
+    throw new Error(`Gitea returned an invalid repository ID for ${org}/${repo}`);
+  }
+  return id;
+}
+
 export async function createProjectGiteaRepo(
   org: string,
   repoName: string,
   description: string,
   privateRepo: boolean,
   { defaultBranch = "main", autoInit = true } = {},
-): Promise<boolean> {
+): Promise<CreatedProjectGiteaRepo> {
   const repoPath = `repos/${giteaName(org)}/${giteaName(repoName)}`;
   const path = `orgs/${giteaName(org)}/repos`;
+  let created: unknown;
   try {
-    await giteaAdminFetch("POST", path, {
+    created = await giteaAdminFetch("POST", path, {
       name: repoName,
       description,
       private: privateRepo,
       auto_init: autoInit,
       default_branch: defaultBranch,
     }, false, [409]);
-    return true;
   } catch (err) {
     if ((err as Error & { status?: number })?.status === 409) {
       const existing = await giteaAdminFetch(
@@ -250,15 +267,16 @@ export async function createProjectGiteaRepo(
       if (existing === null) {
         throw new Error(`Gitea repo conflict without existing repo for ${org}/${repoName}`);
       }
-      assertExpectedRepo(existing, org, repoName);
+      const repositoryId = repositoryIdOf(existing, org, repoName);
       const record = existing as Record<string, unknown>;
       if (record.private !== privateRepo || record.default_branch !== defaultBranch) {
         throw new Error(`Gitea repo configuration mismatch for ${org}/${repoName}`);
       }
-      return false;
+      return { created: false, repositoryId };
     }
     throw err;
   }
+  return { created: true, repositoryId: repositoryIdOf(created, org, repoName) };
 }
 
 export async function giteaWriteFile(

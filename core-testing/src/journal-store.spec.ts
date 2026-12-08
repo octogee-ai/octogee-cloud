@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { FenceMismatchError, MalformedRecordError, MissingRecordError, type SharedPoolScalerState } from "@octogee/core/platform-state";
+import {
+  DeliveryIntentReplacedError,
+  FenceMismatchError,
+  MalformedRecordError,
+  MissingRecordError,
+  WorkspaceStorageQuotaError,
+  type ChatArtifactJob,
+  type SharedPoolScalerState,
+} from "@octogee/core/platform-state";
 import { createDocumentFixtureStore } from "./journal-store.js";
 
 describe("journal fixture store user records", () => {
@@ -140,5 +148,259 @@ describe("journal fixture store operations", () => {
     const ids = [await enqueue(), await enqueue()];
     expect(new Set(ids).size).toBe(2);
     expect(await store.journal.operations.getMany(ids)).toHaveProperty("size", 2);
+  });
+});
+
+describe("journal fixture store platform-api promotions", () => {
+  it("stores and patches workspace project and channel metadata and user appearance fields", async () => {
+    const store = createDocumentFixtureStore(new Map());
+    await store.users.records.create({ uid: "u1", createdAt: 100 });
+    await store.users.records.patch("u1", { displayName: "Ada Lovelace", avatarObjectPath: "avatars/u1.jpg" });
+    expect(await store.users.records.get("u1")).toMatchObject({
+      displayName: "Ada Lovelace",
+      avatarObjectPath: "avatars/u1.jpg",
+    });
+
+    await store.workspaces.projects.put({
+      workspaceSlug: "acme",
+      projectSlug: "site",
+      ownerUid: "u1",
+      ownerActive: true,
+      giteaRepoName: "acme-site",
+      provisioningState: "active",
+      provisioningError: null,
+      pendingVisibility: null,
+      visibility: "private",
+      checkoutEnabled: true,
+      status: "active",
+      archived: false,
+      archivedAt: null,
+      commercialLifecycleStatus: null,
+      repoSource: null,
+      agent: null,
+      canvasFile: "HOME.md",
+      recipe: { id: "vite" },
+      previewSettings: { port: 5173 },
+      memberCount: 3,
+      pendingDeletion: false,
+      updatedAt: 100,
+    });
+    expect(await store.workspaces.projects.get("acme", "site")).toMatchObject({
+      canvasFile: "HOME.md",
+      recipe: { id: "vite" },
+      previewSettings: { port: 5173 },
+      memberCount: 3,
+      pendingDeletion: false,
+    });
+    await store.workspaces.projects.patch("acme", "site", {
+      canvasFile: "DOCS.md",
+      memberCount: 4,
+      pendingDeletion: true,
+    });
+    expect(await store.workspaces.projects.get("acme", "site")).toMatchObject({
+      canvasFile: "DOCS.md",
+      memberCount: 4,
+      pendingDeletion: true,
+    });
+
+    const scope = { workspaceSlug: "acme", projectSlug: "site" };
+    await store.workspaces.channels.put({
+      scope,
+      channelId: "general",
+      kind: "general",
+      mattermostChannelId: "mm-ch-1",
+      purpose: "Project discussion",
+      archivedAt: null,
+      createdBy: "u1",
+      createdAt: 100,
+    });
+    expect(await store.workspaces.channels.get(scope, "general")).toMatchObject({ purpose: "Project discussion" });
+    await store.workspaces.channels.patch(scope, "general", { purpose: "Updated purpose" });
+    expect(await store.workspaces.channels.get(scope, "general")).toMatchObject({ purpose: "Updated purpose" });
+  });
+
+  it("manages chat artifact jobs, claimable queries, and atomic transactions", async () => {
+    const store = createDocumentFixtureStore(new Map());
+    const baseJob: ChatArtifactJob = {
+      schemaVersion: 1,
+      artifactId: "a".repeat(64),
+      ownerUid: "u1",
+      workspaceSlug: "acme",
+      workspaceOwnerUid: "u1",
+      request: {
+        mattermostFileId: "f".repeat(26),
+        channelId: "c".repeat(26),
+        sourcePostId: "p".repeat(26),
+        runRootPostId: "r".repeat(26),
+        filename: "report.pdf",
+        mediaType: "application/pdf",
+        byteLength: 1024,
+      },
+      status: "queued",
+      attempt: 0,
+      createdAt: "2026-07-13T12:00:00.000Z",
+      updatedAt: "2026-07-13T12:00:00.000Z",
+    };
+
+    const created = await store.chatArtifacts.createIfAbsent(baseJob);
+    expect(created).toEqual(baseJob);
+    expect(await store.chatArtifacts.findClaimable("2026-07-13T12:00:01.000Z", 10)).toEqual([baseJob.artifactId]);
+
+    const leased = await store.chatArtifacts.transact(baseJob.artifactId, (current) => ({
+      ...current!,
+      status: "processing",
+      attempt: 1,
+      lease: { workerId: "w-1", tokenHash: "h".repeat(64), expiresAt: "2026-07-13T12:05:00.000Z" },
+    }));
+    expect(leased.status).toBe("processing");
+    expect(await store.chatArtifacts.findClaimable("2026-07-13T12:04:59.000Z", 10)).toEqual([]);
+    expect(await store.chatArtifacts.findClaimable("2026-07-13T12:05:00.000Z", 10)).toEqual([baseJob.artifactId]);
+
+    const repeat = await store.chatArtifacts.createIfAbsent({ ...baseJob, status: "failed" });
+    expect(repeat.status).toBe("processing");
+  });
+
+  it("accounts for workspace storage reservations, quota limits, rollbacks, and releases", async () => {
+    const store = createDocumentFixtureStore(new Map());
+    const reservation = await store.storageAccounting.reserve({
+      slug: "acme",
+      path: "docs/a.png",
+      newSize: 600,
+      manifestBytes: 0,
+      manifestPathBytes: 0,
+      limitBytes: 1_000,
+    });
+    await expect(store.storageAccounting.reserve({
+      slug: "acme",
+      path: "docs/a.png",
+      newSize: 100,
+      manifestBytes: 600,
+      manifestPathBytes: 600,
+      limitBytes: 1_000,
+    })).rejects.toThrow("already has a pending write");
+
+    await store.storageAccounting.finalize(reservation);
+    await expect(store.storageAccounting.reserve({
+      slug: "acme",
+      path: "docs/b.png",
+      newSize: 500,
+      manifestBytes: 600,
+      manifestPathBytes: 0,
+      limitBytes: 1_000,
+    })).rejects.toBeInstanceOf(WorkspaceStorageQuotaError);
+
+    const second = await store.storageAccounting.reserve({
+      slug: "acme",
+      path: "docs/b.png",
+      newSize: 400,
+      manifestBytes: 600,
+      manifestPathBytes: 0,
+      limitBytes: 1_000,
+    });
+    await store.storageAccounting.rollback(second);
+    await store.storageAccounting.release({ slug: "acme", path: "docs/a.png", removedBytes: 600 });
+
+    const fresh = await store.storageAccounting.reserve({
+      slug: "acme",
+      path: "docs/c.png",
+      newSize: 900,
+      manifestBytes: 0,
+      manifestPathBytes: 0,
+      limitBytes: 1_000,
+    });
+    expect(fresh.previousSize).toBe(0);
+  });
+
+  it("manages project agent delivery intents, optimistic fencing, and handoff generations", async () => {
+    const store = createDocumentFixtureStore(new Map());
+    const target = { workspaceId: "acme", projectSlug: "site" };
+    expect(store.projectAgentDeliveryIntents.recordsIntents).toBe(true);
+
+    const opened = await store.projectAgentDeliveryIntents.openIntent(target, "kickoff", { startedAt: 1_000 });
+    expect(opened).toMatchObject({ created: true, startedAt: 1_000, postAttempted: false });
+
+    const secondHandle = await store.projectAgentDeliveryIntents.openIntent(target, "kickoff", { startedAt: 2_000 });
+    expect(secondHandle).toMatchObject({ created: false, startedAt: 1_000, postAttempted: false });
+
+    await opened.update({ postAttempted: true, recoveryBefore: "cursor-1" });
+    expect(await store.projectAgentDeliveryIntents.readIntent(target, "kickoff")).toEqual({
+      startedAt: 1_000,
+      postAttempted: true,
+      recoveryBefore: "cursor-1",
+    });
+    await expect(secondHandle.update({ postAttempted: true })).rejects.toBeInstanceOf(DeliveryIntentReplacedError);
+
+    await opened.update({ recoveryBefore: null });
+    expect(await store.projectAgentDeliveryIntents.readIntent(target, "kickoff")).toEqual({
+      startedAt: 1_000,
+      postAttempted: true,
+      recoveryBefore: undefined,
+    });
+
+    const identity = { name: "Chip", emoji: "C", persona: "Helpful" };
+    await store.projectAgentDeliveryIntents.writeHandoff(target, { message: "v2", identity, generation: 2 });
+    await store.projectAgentDeliveryIntents.writeHandoff(target, { message: "v1", identity, generation: 1 });
+    expect(await store.projectAgentDeliveryIntents.readHandoff(target)).toEqual({
+      message: "v2",
+      identity,
+      generation: 2,
+    });
+  });
+
+  it("deletes control sessions matching a revoked attachmentId", async () => {
+    const store = createDocumentFixtureStore(new Map());
+    await store.access.controlSessions.put({
+      sessionHash: "s1",
+      uid: "u1",
+      gatewayId: "g1",
+      createdAt: 100,
+      expiresAt: 1_000,
+      attachmentId: "att-1",
+      grant: {},
+    });
+    await store.access.controlSessions.put({
+      sessionHash: "s2",
+      uid: "u1",
+      gatewayId: "g1",
+      createdAt: 100,
+      expiresAt: 1_000,
+      attachmentId: "att-2",
+      grant: {},
+    });
+
+    await store.access.controlSessions.deleteByAttachmentId("att-1");
+    expect(await store.access.controlSessions.get("s1")).toBeNull();
+    expect(await store.access.controlSessions.get("s2")).not.toBeNull();
+  });
+
+  it("round-trips workspace project recipes as string, object, or null", async () => {
+    const store = createDocumentFixtureStore(new Map());
+    await store.workspaces.projects.put({
+      workspaceSlug: "acme",
+      projectSlug: "site",
+      ownerUid: "u1",
+      ownerActive: true,
+      giteaRepoName: "acme-site",
+      provisioningState: "active",
+      provisioningError: null,
+      pendingVisibility: null,
+      visibility: "private",
+      checkoutEnabled: true,
+      status: "active",
+      archived: false,
+      archivedAt: null,
+      commercialLifecycleStatus: null,
+      repoSource: null,
+      agent: null,
+      recipe: "astro-static",
+      updatedAt: 100,
+    });
+    expect((await store.workspaces.projects.get("acme", "site"))?.recipe).toBe("astro-static");
+
+    await store.workspaces.projects.patch("acme", "site", { recipe: { id: "vite-static", version: 2 } });
+    expect((await store.workspaces.projects.get("acme", "site"))?.recipe).toEqual({ id: "vite-static", version: 2 });
+
+    await store.workspaces.projects.patch("acme", "site", { recipe: null });
+    expect((await store.workspaces.projects.get("acme", "site"))?.recipe).toBeNull();
   });
 });

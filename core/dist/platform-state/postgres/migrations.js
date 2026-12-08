@@ -1389,6 +1389,215 @@ const OPERATION_STALL_PARK = `
 ALTER TABLE operations
   ADD COLUMN stall_park jsonb CHECK (stall_park IS NULL OR jsonb_typeof(stall_park) = 'object');
 `;
+const MODEL_BROKER_CONTROL_LEDGER = String.raw `
+ALTER TABLE model_broker_usage_events ADD COLUMN IF NOT EXISTS seq BIGSERIAL NOT NULL;
+CREATE INDEX IF NOT EXISTS model_broker_usage_events_seq_idx ON model_broker_usage_events (seq);
+CREATE INDEX IF NOT EXISTS model_broker_usage_events_owner_idx ON model_broker_usage_events (owner_key);
+
+CREATE TABLE model_broker_owner_grants (
+  owner_uid   text PRIMARY KEY CHECK (owner_uid <> ''),
+  grant_json  jsonb NOT NULL CHECK (jsonb_typeof(grant_json) = 'object'),
+  updated_at  bigint NOT NULL
+);
+
+CREATE TABLE model_broker_balances (
+  owner_uid   text PRIMARY KEY CHECK (owner_uid <> ''),
+  balance_usd double precision NOT NULL,
+  updated_at  bigint NOT NULL
+);
+
+CREATE TABLE model_broker_balance_adjustments (
+  idempotency_key text PRIMARY KEY CHECK (idempotency_key <> ''),
+  owner_uid       text NOT NULL CHECK (owner_uid <> ''),
+  delta_usd       double precision NOT NULL,
+  created_at      bigint NOT NULL
+);
+CREATE INDEX model_broker_balance_adjustments_owner_idx ON model_broker_balance_adjustments (owner_uid);
+
+CREATE TABLE model_broker_funded_budgets (
+  ledger_key    text PRIMARY KEY CHECK (ledger_key <> ''),
+  owner_uid     text NOT NULL CHECK (owner_uid <> ''),
+  binding       jsonb NOT NULL CHECK (jsonb_typeof(binding) = 'object'),
+  charge_usd    double precision NOT NULL DEFAULT 0 CHECK (charge_usd >= 0),
+  request_count bigint NOT NULL DEFAULT 0 CHECK (request_count >= 0),
+  total_tokens  bigint NOT NULL DEFAULT 0 CHECK (total_tokens >= 0),
+  updated_at    bigint NOT NULL,
+  expires_at    bigint NOT NULL
+);
+CREATE INDEX model_broker_funded_budgets_owner_idx ON model_broker_funded_budgets (owner_uid);
+`;
+const PLATFORM_API_STATE_PROMOTIONS = String.raw `
+ALTER TABLE workspace_projects
+  ADD COLUMN canvas_file text,
+  ADD COLUMN recipe jsonb,
+  ADD COLUMN preview_settings jsonb,
+  ADD COLUMN member_count integer CHECK (member_count IS NULL OR member_count >= 0),
+  ADD COLUMN pending_deletion boolean;
+
+ALTER TABLE workspace_channels
+  ADD COLUMN purpose text;
+
+ALTER TABLE users
+  ADD COLUMN display_name text,
+  ADD COLUMN avatar_object_path text;
+
+CREATE INDEX control_sessions_attachment_idx
+  ON control_sessions (attachment_id)
+  WHERE attachment_id IS NOT NULL;
+
+CREATE TABLE chat_artifact_jobs (
+  artifact_id          text PRIMARY KEY CHECK (artifact_id <> ''),
+  owner_uid            text NOT NULL CHECK (owner_uid <> ''),
+  workspace_slug       text NOT NULL CHECK (workspace_slug <> ''),
+  workspace_owner_uid  text NOT NULL CHECK (workspace_owner_uid <> ''),
+  status               text NOT NULL CHECK (status IN ('queued', 'processing', 'ready', 'unsupported', 'failed')),
+  attempt              integer NOT NULL CHECK (attempt >= 0),
+  lease_expires_at     text,
+  job                  jsonb NOT NULL CHECK (jsonb_typeof(job) = 'object'),
+  created_at           text NOT NULL,
+  updated_at           text NOT NULL,
+  revision             bigint NOT NULL DEFAULT nextval('record_revision_seq')
+);
+CREATE INDEX chat_artifact_jobs_claimable_idx
+  ON chat_artifact_jobs (status, lease_expires_at)
+  WHERE status IN ('queued', 'processing');
+CREATE TRIGGER chat_artifact_jobs_revision BEFORE UPDATE ON chat_artifact_jobs
+  FOR EACH ROW EXECUTE FUNCTION bump_revision();
+
+CREATE TABLE workspace_storage_accounting (
+  workspace_slug  text PRIMARY KEY CHECK (workspace_slug <> ''),
+  used_bytes      bigint NOT NULL CHECK (used_bytes >= 0),
+  limit_bytes     bigint NOT NULL CHECK (limit_bytes >= 0),
+  revision        bigint NOT NULL DEFAULT nextval('record_revision_seq')
+);
+CREATE TRIGGER workspace_storage_accounting_revision BEFORE UPDATE ON workspace_storage_accounting
+  FOR EACH ROW EXECUTE FUNCTION bump_revision();
+
+CREATE TABLE workspace_storage_accounting_entries (
+  workspace_slug       text NOT NULL CHECK (workspace_slug <> ''),
+  path                 text NOT NULL CHECK (path <> ''),
+  size_bytes           bigint NOT NULL CHECK (size_bytes >= 0),
+  previous_size_bytes  bigint NOT NULL DEFAULT 0 CHECK (previous_size_bytes >= 0),
+  pending              boolean NOT NULL DEFAULT false,
+  reservation_id       text,
+  reserved_at          bigint,
+  revision             bigint NOT NULL DEFAULT nextval('record_revision_seq'),
+  PRIMARY KEY (workspace_slug, path)
+);
+CREATE TRIGGER workspace_storage_accounting_entries_revision BEFORE UPDATE ON workspace_storage_accounting_entries
+  FOR EACH ROW EXECUTE FUNCTION bump_revision();
+
+CREATE TABLE project_agent_delivery_intents (
+  workspace_slug   text NOT NULL CHECK (workspace_slug <> ''),
+  project_slug     text NOT NULL CHECK (project_slug <> ''),
+  kind             text NOT NULL CHECK (kind IN ('handoff', 'kickoff')),
+  started_at       bigint NOT NULL,
+  post_attempted   boolean NOT NULL DEFAULT false,
+  recovery_before  text,
+  revision         bigint NOT NULL DEFAULT nextval('record_revision_seq'),
+  PRIMARY KEY (workspace_slug, project_slug, kind)
+);
+CREATE TRIGGER project_agent_delivery_intents_revision BEFORE UPDATE ON project_agent_delivery_intents
+  FOR EACH ROW EXECUTE FUNCTION bump_revision();
+
+CREATE TABLE project_agent_handoffs (
+  workspace_slug   text NOT NULL CHECK (workspace_slug <> ''),
+  project_slug     text NOT NULL CHECK (project_slug <> ''),
+  generation       integer NOT NULL CHECK (generation >= 0),
+  message          text NOT NULL,
+  identity         jsonb NOT NULL CHECK (jsonb_typeof(identity) = 'object'),
+  revision         bigint NOT NULL DEFAULT nextval('record_revision_seq'),
+  PRIMARY KEY (workspace_slug, project_slug)
+);
+CREATE TRIGGER project_agent_handoffs_revision BEFORE UPDATE ON project_agent_handoffs
+  FOR EACH ROW EXECUTE FUNCTION bump_revision();
+`;
+const PROJECT_MEMBERSHIP_GRANTS = `
+CREATE TABLE project_membership_grants (
+  workspace_slug text NOT NULL,
+  project_slug   text NOT NULL,
+  uid            text NOT NULL,
+  id             text NOT NULL,
+  chat_user_id   text NOT NULL,
+  team_id        text NOT NULL,
+  channel_id     text NOT NULL,
+  repo           text NOT NULL,
+  repo_id        text NOT NULL,
+  git_username   text NOT NULL,
+  manage_chat    boolean NOT NULL,
+  manage_git     boolean NOT NULL,
+  revision       bigint NOT NULL DEFAULT nextval('record_revision_seq'),
+  PRIMARY KEY (workspace_slug, project_slug, uid),
+  FOREIGN KEY (workspace_slug, project_slug) REFERENCES workspace_projects (workspace_slug, project_slug) ON DELETE CASCADE
+);
+`;
+const PROJECT_DISPLAY_FIELDS = `
+ALTER TABLE workspace_projects
+  ADD COLUMN name text,
+  ADD COLUMN tagline text;
+`;
+const PROJECT_MEMBERSHIP_TEAMS = `
+ALTER TABLE project_membership_grants
+  DROP CONSTRAINT project_membership_grants_workspace_slug_project_slug_fkey,
+  ADD CONSTRAINT project_membership_grants_project_fk
+    FOREIGN KEY (workspace_slug, project_slug) REFERENCES workspace_projects (workspace_slug, project_slug) ON DELETE RESTRICT;
+CREATE TABLE project_membership_teams (
+  team_id      text NOT NULL,
+  chat_user_id text NOT NULL,
+  manage_team  boolean NOT NULL,
+  revision     bigint NOT NULL DEFAULT nextval('record_revision_seq'),
+  PRIMARY KEY (team_id, chat_user_id)
+);
+INSERT INTO project_membership_teams (team_id, chat_user_id, manage_team)
+  SELECT DISTINCT team_id, chat_user_id, false FROM project_membership_grants;
+CREATE INDEX project_membership_grants_team_idx ON project_membership_grants (team_id, chat_user_id);
+`;
+const PROJECT_GIT_REPOSITORY_ID = `
+ALTER TABLE workspace_projects
+  ADD COLUMN git_repo_id bigint CHECK (git_repo_id > 0);
+`;
+const DELETION_VERIFICATION_OWNER = `
+ALTER TABLE user_deletion_jobs ADD COLUMN verification_owner_digest text;
+CREATE INDEX chat_artifact_jobs_owner_idx ON chat_artifact_jobs (owner_uid, artifact_id);
+CREATE INDEX user_deletion_jobs_reserved_slug_idx ON user_deletion_jobs (slug) WHERE slug IS NOT NULL;
+
+CREATE FUNCTION assert_deletion_slug_unreserved() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+DECLARE assigning_uid text;
+BEGIN
+  IF TG_TABLE_NAME = 'users' THEN assigning_uid := NEW.uid;
+  ELSE assigning_uid := NEW.owner_uid;
+  END IF;
+  IF EXISTS (
+    SELECT 1 FROM user_deletion_jobs
+    WHERE slug = NEW.slug AND uid IS DISTINCT FROM assigning_uid AND status <> 'verified'
+  ) THEN
+    RAISE EXCEPTION 'Workspace slug is reserved for erasure' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER users_respect_deletion_slug BEFORE INSERT OR UPDATE OF slug, uid ON users
+  FOR EACH ROW EXECUTE FUNCTION assert_deletion_slug_unreserved();
+CREATE TRIGGER workspaces_respect_deletion_slug BEFORE INSERT OR UPDATE OF slug, owner_uid ON workspaces
+  FOR EACH ROW EXECUTE FUNCTION assert_deletion_slug_unreserved();
+
+CREATE FUNCTION assert_deletion_artifact_unreserved() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM user_deletion_jobs
+    WHERE uid IS DISTINCT FROM NEW.owner_uid AND status = 'hibernating'
+      AND (cleanup_context -> 'chatArtifactIds') ? NEW.artifact_id
+  ) THEN
+    RAISE EXCEPTION 'Chat artifact is reserved for erasure' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER chat_artifacts_respect_deletion_reservation BEFORE INSERT OR UPDATE OF owner_uid ON chat_artifact_jobs
+  FOR EACH ROW EXECUTE FUNCTION assert_deletion_artifact_unreserved();
+`;
 export const PLATFORM_STATE_MIGRATIONS = [
     { version: 1, name: "core-schema", sql: CORE_SCHEMA },
     { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1417,4 +1626,11 @@ export const PLATFORM_STATE_MIGRATIONS = [
     { version: 25, name: "native-scheduler-export", sql: NATIVE_SCHEDULER_EXPORT },
     { version: 26, name: "ephemeral-gateway-recovery-state", sql: EPHEMERAL_GATEWAY_RECOVERY_STATE },
     { version: 27, name: "operation-stall-park", sql: OPERATION_STALL_PARK },
+    { version: 28, name: "model-broker-control-ledger", sql: MODEL_BROKER_CONTROL_LEDGER },
+    { version: 29, name: "platform-api-state-promotions", sql: PLATFORM_API_STATE_PROMOTIONS },
+    { version: 30, name: "project-membership-grants", sql: PROJECT_MEMBERSHIP_GRANTS },
+    { version: 31, name: "project-display-fields", sql: PROJECT_DISPLAY_FIELDS },
+    { version: 32, name: "project-membership-teams", sql: PROJECT_MEMBERSHIP_TEAMS },
+    { version: 33, name: "deletion-verification-owner", sql: DELETION_VERIFICATION_OWNER },
+    { version: 34, name: "project-git-repository-id", sql: PROJECT_GIT_REPOSITORY_ID },
 ];

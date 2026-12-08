@@ -11,6 +11,10 @@ import {
 import {
   createMigrationClient,
   requestHeldNativeSourceReconcile,
+  requestDurableRebuildPreflight,
+  assertSharedDurableSourceCapability,
+  assertSharedFreshRuntimeEligibility,
+  SharedRuntimeReentryUnavailableError,
   reportMigrationProgress,
   isDefinitiveConfigRpcRejection,
   MigrationTransportError,
@@ -47,6 +51,65 @@ function captureFetch(handler: (call: CapturedCall) => Response | Promise<Respon
 }
 
 const PRIVATE_KEY = FLEET_KEY_PAIR.privateKey;
+
+describe("durable rebuild native preflight", () => {
+  const scope = {
+    migrationId: "mig-preflight-one", gatewayUrl: "http://target", gatewayId: "target", uid: "owner",
+    slug: "alice", expectedSystemConfigCommit: "a".repeat(40), targetOpenClawSourceSha: "b".repeat(40),
+  };
+  const acknowledgement = {
+    configRevision: scope.expectedSystemConfigCommit, skippedSettings: [{ path: "agents.defaults.example", reason: "target_rejected" }],
+  };
+
+  it("scopes the signed read-only request to the target and binds the accepted config", async () => {
+    const { calls, fakeFetch } = captureFetch(() => Response.json(acknowledgement));
+    await expect(requestDurableRebuildPreflight({ ...scope, privateKey: PRIVATE_KEY, fetch: fakeFetch })).resolves.toEqual(acknowledgement);
+    const [call] = calls;
+    expect(call.url).toBe("http://target/durable-rebuild-preflight/target");
+    const job = gatewayScopedJobId("durable-rebuild-preflight/mig-preflight-one", "target");
+    const signature = call.headers[SIGNATURE_HEADER.toLowerCase()];
+    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, job, call.body!, signature)).toBe(true);
+    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, gatewayScopedJobId("mig-preflight-one", "target"), call.body!, signature)).toBe(false);
+  });
+
+  it("attests the exact pod and categorizes confirmed local runtime re-entry refusal", async () => {
+    const request = { ...scope, targetPodUid: "pod-one", privateKey: PRIVATE_KEY };
+    const refused = captureFetch(() => Response.json({ error: "shared_runtime_reentry_unavailable" }, { status: 409 }));
+    await expect(assertSharedFreshRuntimeEligibility({ ...request, fetch: refused.fakeFetch }))
+      .rejects.toBeInstanceOf(SharedRuntimeReentryUnavailableError);
+    const wrong = captureFetch(() => Response.json({ eligible: true, targetOpenClawSourceSha: scope.targetOpenClawSourceSha, targetPodUid: "other" }));
+    await expect(assertSharedFreshRuntimeEligibility({ ...request, fetch: wrong.fakeFetch })).rejects.toThrow("expected destination pod");
+    const right = captureFetch(() => Response.json({ eligible: true, targetOpenClawSourceSha: scope.targetOpenClawSourceSha, targetPodUid: "pod-one" }));
+    await expect(assertSharedFreshRuntimeEligibility({ ...request, fetch: right.fakeFetch })).resolves.toBeUndefined();
+    const wireBody = JSON.parse(right.calls[0].body!);
+    expect(wireBody).toMatchObject({ sharedEligibility: { targetPodUid: "pod-one" } });
+    expect(wireBody).not.toHaveProperty("expectedSystemConfigCommit");
+  });
+
+  it("requires positive receipt capability from the exact source Pod and build", async () => {
+    const request = { migrationId: scope.migrationId, gatewayUrl: "http://source", gatewayId: "shared-a",
+      uid: scope.uid, slug: scope.slug, sourcePodUid: "source-pod", sourceOpenClawSourceSha: "c".repeat(40), privateKey: PRIVATE_KEY };
+    const unsupported = captureFetch(() => Response.json({ error: "invalid_durable_config_preflight" }, { status: 400 }));
+    await expect(assertSharedDurableSourceCapability({ ...request, fetch: unsupported.fakeFetch })).rejects.toThrow("receipt support");
+    const reply = { sourcePodUid: request.sourcePodUid, sourceOpenClawSourceSha: request.sourceOpenClawSourceSha, durableExclusionReceipts: true };
+    const wrong = captureFetch(() => Response.json({ ...reply, sourcePodUid: "replacement-pod" }));
+    await expect(assertSharedDurableSourceCapability({ ...request, fetch: wrong.fakeFetch })).rejects.toThrow("receipt support");
+    const right = captureFetch(() => Response.json(reply));
+    await assertSharedDurableSourceCapability({ ...request, fetch: right.fakeFetch });
+    const [call] = right.calls;
+    expect(call.url).toBe("http://source/durable-rebuild-preflight/shared-a");
+    expect(JSON.parse(call.body!)).toMatchObject({ sharedSource: { sourcePodUid: request.sourcePodUid, sourceOpenClawSourceSha: request.sourceOpenClawSourceSha } });
+    const job = gatewayScopedJobId(`durable-rebuild-preflight/${request.migrationId}`, request.gatewayId);
+    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, job, call.body!, call.headers[SIGNATURE_HEADER.toLowerCase()])).toBe(true);
+  });
+
+  it("fails closed on a missing endpoint or a different accepted revision", async () => {
+    const { fakeFetch } = captureFetch(() => new Response(null, { status: 404 }));
+    await expect(requestDurableRebuildPreflight({ ...scope, privateKey: PRIVATE_KEY, fetch: fakeFetch })).rejects.toThrow("HTTP 404");
+    const mismatched = captureFetch(() => Response.json({ ...acknowledgement, configRevision: "c".repeat(40) }));
+    await expect(requestDurableRebuildPreflight({ ...scope, privateKey: PRIVATE_KEY, fetch: mismatched.fakeFetch })).rejects.toThrow("accepted configuration");
+  });
+});
 
 describe("MigrationClient Native source activation readiness", () => {
   const scope = { migrationId: "mig-1", gatewayId: "source", slug: "alice" };
@@ -199,6 +262,28 @@ describe("MigrationClient transport normalization", () => {
       gatewayId: "source",
       slug: "alice",
     })).rejects.toBeInstanceOf(MigrationTransportError);
+  });
+
+  it("reports an allowlisted underlying transport code without copying error text", async () => {
+    const failure = new TypeError("transport supplied private details", {
+      cause: Object.assign(new Error("private connection details"), { code: "UND_ERR_HEADERS_TIMEOUT" }),
+    });
+    const client = createMigrationClient({
+      transferState: transferNotUnderTest, privateKey: PRIVATE_KEY, resolveGatewayUrl: () => "http://destination",
+      fetch: vi.fn(async () => { throw failure; }),
+    });
+    await expect(client.restoreTarget({ migrationId: "m1", gatewayId: "destination", uid: "uid-alice", slug: "alice", snapshot: SNAPSHOT, resume: true }))
+      .rejects.toThrow(/^\/resume-restore\/destination transport failed: fetch failed \(UND_ERR_HEADERS_TIMEOUT\)$/u);
+  });
+
+  it("does not journal an unknown transport code or message", async () => {
+    const failure = Object.assign(new Error("private connection details"), { code: "PRIVATE_DIAGNOSTIC" });
+    const client = createMigrationClient({
+      transferState: transferNotUnderTest, privateKey: PRIVATE_KEY, resolveGatewayUrl: () => "http://destination",
+      fetch: vi.fn(async () => { throw failure; }),
+    });
+    await expect(client.restoreTarget({ migrationId: "m1", gatewayId: "destination", uid: "uid-alice", slug: "alice", snapshot: SNAPSHOT, resume: true }))
+      .rejects.toThrow(/^\/resume-restore\/destination transport failed: fetch failed$/u);
   });
 
   it("normalizes a truncated successful JSON response as retryable transport loss", async () => {
@@ -445,6 +530,41 @@ describe("MigrationClient.unmount", () => {
   });
 });
 
+describe("MigrationClient.listExportPaths", () => {
+  const client = (handler: () => Response) => {
+    const captured = captureFetch(handler);
+    return { ...captured, client: createMigrationClient({ transferState: transferNotUnderTest, privateKey: PRIVATE_KEY, resolveGatewayUrl: () => "https://fleet.example.com", fetch: captured.fakeFetch }) };
+  };
+  const list = (c: ReturnType<typeof createMigrationClient>) => c.listExportPaths({ migrationId: "m1", gatewayId: "gw-source", slug: "alice", mode: "keys" });
+
+  it("POSTs the signed mode to /export-paths/{gatewayId} and answers the listed sources", async () => {
+    const sources = [{ cwd: "/home/node/.octogee", path: "customer-keys/alice" }];
+    const { calls, client: c } = client(() => Response.json({ migrationId: "m1", slug: "alice", sources }));
+
+    await expect(list(c)).resolves.toEqual(sources);
+
+    expect(calls[0].url).toBe("https://fleet.example.com/export-paths/gw-source");
+    expect(JSON.parse(calls[0].body!)).toEqual({ migrationId: "m1", slug: "alice", mode: "keys" });
+    expect(calls[0].headers[SIGNATURE_HEADER.toLowerCase()]).toBe(signFleetRequest(PRIVATE_KEY, gatewayScopedJobId("m1", "gw-source"), calls[0].body!));
+  });
+
+  it("answers no sources when the gateway has nothing to export", async () => {
+    const { client: c } = client(() => Response.json({ error: "no export paths", message: "nothing to export" }, { status: 404 }));
+
+    await expect(list(c)).resolves.toEqual([]);
+  });
+
+  it.each<[string, () => Response, string]>([
+    ["a 404 from a route the gateway does not serve", () => Response.json({ error: "not found" }, { status: 404 }), "404"],
+    ["a failed listing", () => Response.json({ error: "export-paths failed" }, { status: 500 }), "500"],
+    ["an answer for another migration", () => Response.json({ migrationId: "m2", slug: "alice", sources: [] }), "acknowledgement mismatch"],
+  ])("throws on %s", async (_name, handler, message) => {
+    const { client: c } = client(handler);
+
+    await expect(list(c)).rejects.toThrow(message);
+  });
+});
+
 describe("MigrationClient verification errors", () => {
   it("retains structured readiness details for scoped recovery without parsing error messages", async () => {
     const details = {
@@ -477,6 +597,22 @@ describe("MigrationClient verification errors", () => {
 });
 
 describe("MigrationClient.restoreTarget", () => {
+  it("enforces the resume-restore deadline through the acknowledgement body", async () => {
+    const client = createMigrationClient({
+      transferState: transferNotUnderTest, privateKey: PRIVATE_KEY, resolveGatewayUrl: () => "http://destination",
+      timeouts: { transferMs: 30 },
+      fetch: vi.fn(async (_url, init) => new Response(new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("{"));
+          init?.signal?.addEventListener("abort", () => controller.error(init.signal!.reason), { once: true });
+        },
+      }), { headers: { "content-type": "application/json" } })),
+    });
+    await expect(client.restoreTarget({
+      migrationId: "m1", gatewayId: "destination", uid: "uid-alice", slug: "alice", snapshot: SNAPSHOT, resume: true,
+    })).rejects.toThrow(/^\/resume-restore\/destination timed out after 30ms$/u);
+  }, 500);
+
   it.each([false, true])("POSTs the durable snapshot to the signed native restore endpoint (resume=%s)", async (resume) => {
     const { calls, fakeFetch } = captureFetch(() =>
       new Response(
@@ -502,6 +638,7 @@ describe("MigrationClient.restoreTarget", () => {
       fetch: fakeFetch,
     });
     const workspaceCommits = resume ? { workspace: "a".repeat(40) } : undefined;
+    const expectedSystemConfigCommit = resume ? "b".repeat(40) : undefined;
     const res = await client.restoreTarget({
       migrationId: "m1",
       gatewayId: "gw-green",
@@ -510,12 +647,14 @@ describe("MigrationClient.restoreTarget", () => {
       snapshot: SNAPSHOT,
       resume,
       workspaceCommits,
+      expectedSystemConfigCommit,
     });
     expect(ownershipPrepared).toBe(true);
     expect(res.restored).toBe(true);
     expect(calls[0].url).toBe(`https://fleet.example.com/${resume ? "resume-restore" : "restore"}/gw-green`);
     const parsed = JSON.parse(calls[0].body!);
     expect(parsed.workspaceCommits).toEqual(workspaceCommits);
+    expect(parsed.expectedSystemConfigCommit).toEqual(expectedSystemConfigCommit);
     expect(parsed).toMatchObject({
       migrationId: "m1",
       uid: "uid-alice",
@@ -778,6 +917,19 @@ describe("MigrationClient.resume", () => {
     else await expect(result).rejects.toThrow("resume acknowledgement did not match");
   });
 
+});
+
+it.each([404, 200])("never falls back to legacy resume from a fresh ensure request (HTTP %s)", async status => {
+  const { calls, fakeFetch } = captureFetch(() => Response.json({ resumed: true, migrationId: "m1", slug: "alice", phase: "activate", assignmentEpoch: 7 }, { status }));
+  const client = createMigrationClient({
+    transferState: transferNotUnderTest, privateKey: PRIVATE_KEY, resolveGatewayUrl: () => "https://target.example.com", fetch: fakeFetch,
+  });
+  const input = { migrationId: "m1", gatewayId: "target", slug: "alice", phase: "ensure-process", assignmentEpoch: 7 } as const;
+  await expect(client.resumeFreshTarget(input)).rejects.toThrow(status === 404 ? "target: 404" : "acknowledgement did not match");
+  expect(calls).toHaveLength(1);
+  expect(calls[0].url).toBe("https://target.example.com/resume-fresh-target/target");
+  expect(calls[0].headers[SIGNATURE_HEADER.toLowerCase()]).toBe(signFleetRequest(PRIVATE_KEY,
+    gatewayScopedJobId("resume-fresh-target/m1", "target"), calls[0].body!));
 });
 
 describe("MigrationClient.schedules", () => {

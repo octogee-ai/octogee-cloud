@@ -36,7 +36,7 @@ function helmTemplate(setValues: Record<string, string> = {}, chartPath = CHART_
     "octogee-glm-controller",
     chartPath,
     "--set",
-    "global.publicAppOrigins[0]=https://app-test.octogee.com",
+    "global.publicAppOrigins[0]=https://app-test.example.com",
     "--namespace=octogee-test",
   ];
   for (const [k, v] of Object.entries({ ...REQUIRED_VALUES, ...setValues })) {
@@ -73,6 +73,25 @@ describe("glm-controller chart", () => {
     expect(deployment).not.toContain("key: migration-user");
     expect(migration).toContain("key: migration-user");
     expect(migration).toContain("key: migration-password");
+  });
+
+  it("projects a Product sizing token only when the callback is configured", () => {
+    const endpoint = "http://product-api:3002/internal/product/model-access/sizing-key";
+    const spec = (values: Record<string, string> = {}) =>
+      parse(findDoc(helmTemplate(values), "Deployment", "glm-controller") ?? "").spec.template.spec;
+    const disabled = spec();
+    expect(disabled.containers[0].env).not.toContainEqual(expect.objectContaining({ name: "PRODUCT_SIZING_KEYS_URL" }));
+    expect(disabled.volumes ?? []).not.toContainEqual(expect.objectContaining({ name: "product-model-access-token" }));
+
+    const enabled = spec({ productSizingKeysUrl: endpoint });
+    expect(enabled.containers[0].env).toContainEqual({ name: "PRODUCT_SIZING_KEYS_URL", value: endpoint });
+    expect(enabled.containers[0].volumeMounts).toContainEqual({
+      name: "product-model-access-token", mountPath: "/var/run/secrets/product-model-access", readOnly: true,
+    });
+    expect(enabled.volumes).toContainEqual({
+      name: "product-model-access-token",
+      projected: { sources: [{ serviceAccountToken: { audience: "octogee-product-model-access", path: "token", expirationSeconds: 3600 } }] },
+    });
   });
 
   it("runs the migration from the directory the image and the package's start script build into", () => {
@@ -434,5 +453,41 @@ describe("glm-controller chart", () => {
       name: "provisioning-service-token",
       projected: { sources: [{ serviceAccountToken: { path: "token", audience: "provisioning-service", expirationSeconds: 3600 } }] },
     });
+  });
+
+  it("passes OIDC identity, placeholder email domain, and deploymentTargetsPath only when set", () => {
+    const off = findDoc(helmTemplate(), "Deployment", "glm-controller") ?? "";
+    expect(off).not.toContain("FLEET_OIDC_ISSUER");
+    expect(off).not.toContain("FLEET_OIDC_AUDIENCE");
+    expect(off).not.toContain("FLEET_OIDC_JWKS_URI");
+    expect(off).not.toContain("OCTOGEE_PLACEHOLDER_EMAIL_DOMAIN");
+    expect(off).not.toContain("OCTOGEE_DEPLOYMENT_TARGETS");
+
+    const on = parse(findDoc(helmTemplate({
+      "oidc.issuer": "https://idp.example/tenant",
+      "oidc.audience": "fleet-admin",
+      "oidc.jwksUri": "https://idp.example/.well-known/jwks.json",
+      placeholderEmailDomain: "users.example",
+      deploymentTargetsPath: "/etc/custom/deployment-targets.json",
+    }), "Deployment", "glm-controller") ?? "");
+    const env = Object.fromEntries(
+      on.spec.template.spec.containers[0].env.map((entry: { name: string; value?: string }) => [entry.name, entry.value]),
+    );
+    expect(env.FLEET_OIDC_ISSUER).toBe("https://idp.example/tenant");
+    expect(env.FLEET_OIDC_AUDIENCE).toBe("fleet-admin");
+    expect(env.FLEET_OIDC_JWKS_URI).toBe("https://idp.example/.well-known/jwks.json");
+    expect(env.OCTOGEE_PLACEHOLDER_EMAIL_DOMAIN).toBe("users.example");
+    expect(env.OCTOGEE_DEPLOYMENT_TARGETS).toBe("/etc/custom/deployment-targets.json");
+
+    const both = parse(findDoc(helmTemplate({
+      "deploymentTargets.activeTargets.kind": "kind",
+      deploymentTargetsPath: "/etc/custom/deployment-targets.json",
+    }), "Deployment", "glm-controller") ?? "");
+    const targetEntries = both.spec.template.spec.containers[0].env.filter(
+      (entry: { name: string }) => entry.name === "OCTOGEE_DEPLOYMENT_TARGETS",
+    );
+    expect(targetEntries).toEqual([
+      { name: "OCTOGEE_DEPLOYMENT_TARGETS", value: "/etc/octogee/configuration/deployment-targets.json" },
+    ]);
   });
 });

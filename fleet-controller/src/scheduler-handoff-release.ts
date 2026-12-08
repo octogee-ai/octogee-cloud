@@ -7,6 +7,7 @@ import { queuedSharedMigrationOwnsSourceInStore } from './lib/queued-shared-migr
 export interface SchedulerHandoffReleaseDeps {
   store: PlatformStateStore;
   gatewayExists: (gatewayId: string) => Promise<boolean>;
+  migrationIdForOperation: (operationId: string) => string;
   scheduler: (
     gatewayId: string,
     request: Pick<SchedulerMigrationRequestBody, "migrationId" | "slug" | "phase" | "agentIds" | "snapshot" | "retainNonportable">,
@@ -129,6 +130,55 @@ async function releaseHandoff(deps: SchedulerHandoffReleaseDeps, operation: List
   return true;
 }
 
+async function acknowledgeRestoredSharedSource(deps: SchedulerHandoffReleaseDeps, listed: ListedOperation): Promise<boolean> {
+  const handoff = listed.schedulerHandoff;
+  const checkpoint = handoff?.forwardRecovery;
+  const completedAt = listed.completedAt;
+  if (!isHandoff(handoff) || !checkpoint || typeof completedAt !== "number") return false;
+  const recoverableSharedMove = [
+    handoff.scheduleTransfer === true, handoff.stageAfterCutover === undefined, handoff.sourceRecovery === undefined,
+    checkpoint.schemaVersion === 1, checkpoint.phase === "source-flushed", checkpoint.sourceReconcile === undefined,
+    checkpoint.offlineSourceRecovery === undefined, checkpoint.sharedTargetImportHold === undefined, checkpoint.targetReleased === undefined,
+    listed.kind === "migrate-user", listed.status === "failed", listed.schedulerHandoffReleased === false,
+    listed.schedulerHandoffLost === undefined, listed.cutoverCommittedAt === undefined, listed.userMigrationV2 === undefined,
+    listed.sourceTransferExecution === undefined, listed.cancellationRequestedAt === undefined, listed.input.recoverSourceOnly !== true,
+    listed.input.uid === handoff.uid, listed.input.fromGatewayId === handoff.fromGatewayId,
+    listed.input.toGatewayId === handoff.toGatewayId, handoff.fromGatewayId !== handoff.toGatewayId,
+  ].every(Boolean);
+  if (!recoverableSharedMove) return false;
+
+  const { uid, slug, fromGatewayId, toGatewayId } = handoff;
+  const migrationId = deps.migrationIdForOperation(listed.id);
+  return deps.store.transaction({ label: "scheduler-handoff-release.acknowledge-restored-source" }, async tx => {
+    const op = await tx.journal.operations.get(listed.id);
+    if (!op || op.revision !== listed.revision) return false;
+    const [owner, assignments, source, transfer] = await Promise.all([
+      tx.users.records.get(uid),
+      tx.gateways.assignments.listForUid(uid),
+      tx.gateways.roots.get(fromGatewayId),
+      tx.users.scheduleTransfers.get(uid, migrationId),
+    ]);
+    const [assignment] = assignments;
+    if (!owner || !assignment || !transfer) return false;
+    const sourceIsServing = [
+      source?.gatewayClass === "shared", owner.gateway?.gatewayId === fromGatewayId, owner.slug === slug,
+      owner.fences.migration === undefined, owner.fences.sourceTransferFence === undefined, owner.fences.restoreFence === undefined,
+      assignments.length === 1, assignment.gatewayId === fromGatewayId, assignment.slug === slug,
+      assignment.state === "serving", assignment.epoch === checkpoint.sourceEpoch, assignment.updatedByOperationId === op.id,
+      assignment.updatedAt >= completedAt, assignment.sharedSurgeForwardRecovery === undefined,
+    ].every(Boolean);
+    const schedulesRestored = [
+      transfer.slug === slug, transfer.sourceGatewayId === fromGatewayId, transfer.targetGatewayId === toGatewayId,
+      transfer.restoredTo === fromGatewayId, typeof transfer.restoredAt === "number" && transfer.restoredAt >= completedAt,
+    ].every(Boolean);
+    if (!sourceIsServing || !schedulesRestored) return false;
+
+    await tx.journal.operations.patch(op.id, { schedulerHandoffReleased: true, schedulerHandoffReleasedAt: deps.now() },
+      { revision: listed.revision });
+    return true;
+  });
+}
+
 async function closeOrphanedForwardRecovery(deps: SchedulerHandoffReleaseDeps, listed: ListedOperation): Promise<boolean> {
   const closed = await closeWhenUserLeftBothGateways(deps, listed);
   deps.log(closed
@@ -155,6 +205,10 @@ async function releaseFailedHandoff(deps: SchedulerHandoffReleaseDeps, operation
   const id = operation.id;
   if (operation.schedulerHandoff?.forwardRecovery !== undefined ||
       ["sourceQuiesced", "finalSynced", "targetVerified", "cutover", "sourceRetired", "complete"].includes(operation.userMigrationV2?.phase ?? "")) {
+    if (await acknowledgeRestoredSharedSource(deps, operation)) {
+      deps.log(`[scheduler-handoff-release] acknowledged restored source for ${id}`);
+      return true;
+    }
     return closeOrphanedForwardRecovery(deps, operation);
   }
   if (sourceRecoveryOwns(operation, id)) return false;

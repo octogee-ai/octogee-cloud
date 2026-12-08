@@ -42,7 +42,7 @@ jobs:
             exit 1
           fi
           status=0
-          "$RUNNER_TEMP/bin/osv-scanner" scan source "${lockfiles[@]}" --all-packages --format json --output-file "$RUNNER_TEMP/osv.json" || status=$?
+          "$RUNNER_TEMP/bin/osv-scanner" scan source "${lockfiles[@]}" --config=osv-scanner.toml --all-packages --format json --output-file "$RUNNER_TEMP/osv.json" || status=$?
           if [[ "$status" == 0 || "$status" == 1 ]]; then
             jq -er --argjson expected "${#lockfiles[@]}" '
               [.results[]?.source.path] | unique | length |
@@ -76,7 +76,7 @@ jobs:
           digest="sha256:$(printf '%064d' 0)"
           tag=aaaaaaa
           args=()
-          for image in octogee-api gateway-edge glm-controller; do
+          for image in octogee-api glm-controller; do
             args+=(--set-string "$image.image.repository=registry.example/$image"
               --set-string "$image.image.tag=$tag" --set-string "$image.image.digest=$digest")
           done
@@ -84,6 +84,10 @@ jobs:
           helm template octogee charts/octogee --namespace octogee-local -f scripts/ops/kind/values.yaml "${args[@]}" \
             --set-string llmBroker.image.repository=registry.example/llm-broker \
             --set-string "llmBroker.image.tag=$tag" --set-string "llmBroker.image.digest=$digest" \
+            --set-string gateway-edge.router.image.repository=registry.example/gateway-router \
+            --set-string "gateway-edge.router.image.tag=$tag" --set-string "gateway-edge.router.image.digest=$digest" \
+            --set-string mattermostCallbackRouter.image.repository=registry.example/mattermost-callback-router \
+            --set-string "mattermostCallbackRouter.image.tag=$tag" --set-string "mattermostCallbackRouter.image.digest=$digest" \
             --set-string "glm-controller.platformRelease.sourceSha=$(printf 'a%.0s' {1..40})" \
             --set-string glm-controller.platformRelease.gatewayImageRepository=registry.example/octogee-gateway \
             --set-string "glm-controller.platformRelease.gatewayImageTag=$tag@$digest" \

@@ -1,3 +1,4 @@
+import { OpenclawWireError } from "@octogee/shared/types/openclaw-wire-core";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as net from "node:net";
@@ -8,6 +9,9 @@ import {
   buildFleetHealthResponse,
   buildFleetStateResponse,
   openclawProcessReport,
+  permitFreshBuilderRestore,
+  createFreshBuilderResume,
+  markRestoredBuilderProjection,
   cloneRetryDelayMs,
   cloneRetryReady,
   userEnsureRetryReady,
@@ -22,13 +26,16 @@ import {
   createVerifyAttachPending,
   permanentConfigPatchRetryReady,
   createMountRefusalReader,
+  ensureImportedCheckoutsOnly,
   ensureUserCheckoutsOnly,
+  importedRuntimeAccountsEnabled,
   NEEDS_FULL_ATTACH_FINGERPRINT,
   evictLocalUser,
   evictLocalUserIfStillUndesired,
   finalizeConvergedMount,
   pendingCloneAppliedFingerprint,
   pendingCloneOnlyStale,
+  pendingImportOnlyStale,
   settleConvergence,
   selectStableContentStale,
   getEvictObservedSlugs,
@@ -43,16 +50,18 @@ import {
   waitForOpenClawHealthz,
   withGitKeyResync,
 } from "../lib/fleet-provisioner.js";
+import { recordDurableConfigProjection } from "../lib/system-config.js";
 import {
   addUserToGateway,
   type UserLifecycleAdapter,
 } from "../lib/user-lifecycle.js";
-import { createSurgeOpenClawProcessGate, createSurgeOpenClawProcessSupervisorClient } from "../lib/surge-openclaw-process-gate.js";
+import { createSurgeOpenClawProcessGate } from "../lib/surge-openclaw-process-gate.js";
+import { createSurgeOpenClawProcessSupervisorClient } from "@octogee/shared/server/surge-openclaw-process";
 import type {
   SurgeOpenClawProcessGateState,
   SurgeOpenClawProcessRequest,
   SurgeOpenClawProcessSupervisorClient,
-} from "../lib/surge-openclaw-process-gate.js";
+} from "@octogee/shared/server/surge-openclaw-process";
 import type { SurgeReadinessGate } from "../lib/surge-readiness.js";
 import { openClawRuntimeUpdateGuard } from "../lib/openclaw-runtime-update-guard.js";
 import { _resetReconcileInFlightForTests, startReconcileLoop } from "../lib/reconcile-loop.js";
@@ -69,7 +78,7 @@ import { GIT_KEY_RESYNC_INTERVAL_MS } from "../lib/git-key-resync.js";
 import { MIGRATING_IN_PIN_TTL_MS } from "@octogee/shared/types/fleet-controller";
 import { stubUserClaim } from "./helpers/user-claim.js";
 import { buildBrokeredLifecycleAdapter } from "../lib/user-lifecycle-broker-adapter.js";
-import { userClaimFromIdentity, markUserClaimOverlayApplied, writeUserClaim } from "@octogee/shared/server/user-claim";
+import { userClaimFromIdentity, markUserClaimOverlayApplied, readUserClaim, writeUserClaim } from "@octogee/shared/server/user-claim";
 
 const tmpDirs: string[] = [];
 
@@ -405,6 +414,181 @@ describe("ensureUserCheckoutsOnly — the pending-clone retry lane", () => {
   });
 });
 
+describe("ensureImportedCheckoutsOnly — the expedited import checkout lane", () => {
+  const adapterWith = (overrides: Record<string, unknown>) => ({
+    log: vi.fn(),
+    listProjectsNeedingClone: vi.fn(async () => []),
+    cloneProjectRepo: vi.fn(async () => true),
+    writeMountMarker: vi.fn(),
+    ...overrides,
+  }) as unknown as UserLifecycleAdapter;
+
+  it("matches only the exact desired fingerprint's import-reconcile-pending marker", () => {
+    const desired = "0123456789abcdef";
+    expect(pendingImportOnlyStale(`${desired}!import-reconcile-pending`, desired)).toBe(true);
+    expect(pendingImportOnlyStale(`${desired}!import-reconcile-pending`, "fedcba9876543210")).toBe(false);
+    expect(pendingImportOnlyStale(desired, desired)).toBe(false);
+    expect(pendingImportOnlyStale(pendingCloneAppliedFingerprint(desired), desired)).toBe(false);
+    expect(pendingImportOnlyStale(NEEDS_FULL_ATTACH_FINGERPRINT, desired)).toBe(false);
+  });
+
+  it("requires enabled Mattermost channel and user accounts before checkout-only settlement", () => {
+    expect(importedRuntimeAccountsEnabled({
+      channels: { mattermost: { enabled: true, accounts: { "alice-coach": { enabled: true }, "alice-proj-camp": { enabled: true } } } },
+    }, "alice")).toBe(true);
+    expect(importedRuntimeAccountsEnabled({
+      channels: { mattermost: { enabled: true, accounts: { "alice-coach": { enabled: false } } } },
+    }, "alice")).toBe(false);
+    expect(importedRuntimeAccountsEnabled({
+      channels: { mattermost: { enabled: true, accounts: { "alice-coach": { enabled: true }, "alice-proj-camp": { enabled: false } } } },
+    }, "alice")).toBe(false);
+    expect(importedRuntimeAccountsEnabled({
+      channels: { mattermost: { enabled: false, accounts: { "alice-coach": { enabled: true } } } },
+    }, "alice")).toBe(false);
+    expect(importedRuntimeAccountsEnabled({
+      channels: { mattermost: { enabled: true, accounts: {} } },
+    }, "alice")).toBe(false);
+  });
+
+  it("falls back to full attach when the imported runtime is still dormant or unresumed", async () => {
+    const desired = "0123456789abcdef";
+    const adapter = adapterWith({});
+    const stampMounted = vi.fn(async () => undefined);
+    const hooks = {
+      recordApplied: vi.fn(),
+      rememberRetry: vi.fn(),
+      forgetRetry: vi.fn(),
+    };
+
+    const outcome = await ensureImportedCheckoutsOnly(
+      adapter,
+      {
+        now: 1_000,
+        slug: "alice",
+        uid: "uid-alice",
+        desiredFingerprint: desired,
+        prior: undefined,
+        stampMounted,
+        importedRuntimeReady: async () => false,
+      },
+      hooks,
+    );
+
+    expect(outcome).toBeNull();
+    expect(adapter.listProjectsNeedingClone).not.toHaveBeenCalled();
+    expect(stampMounted).not.toHaveBeenCalled();
+    expect(adapter.writeMountMarker).not.toHaveBeenCalled();
+    expect(hooks.recordApplied).not.toHaveBeenCalled();
+  });
+
+  it("stamps mounted, writes the mount marker, and settles directly when accounts are enabled and no checkouts need cloning", async () => {
+    const desired = "0123456789abcdef";
+    const adapter = adapterWith({
+      listProjectsNeedingClone: vi.fn(async () => []),
+    });
+    const stampMounted = vi.fn(async () => undefined);
+    const hooks = {
+      recordApplied: vi.fn(),
+      rememberRetry: vi.fn(),
+      forgetRetry: vi.fn(),
+    };
+
+    const outcome = await ensureImportedCheckoutsOnly(
+      adapter,
+      {
+        now: 1_000,
+        slug: "alice",
+        uid: "uid-alice",
+        desiredFingerprint: desired,
+        prior: undefined,
+        stampMounted,
+        importedRuntimeReady: async () => true,
+      },
+      hooks,
+    );
+
+    expect(outcome).toBe("noop");
+    expect(stampMounted).toHaveBeenCalledExactlyOnceWith("uid-alice", true);
+    expect(adapter.writeMountMarker).toHaveBeenCalledExactlyOnceWith("alice");
+    expect(hooks.recordApplied).toHaveBeenCalledExactlyOnceWith("alice", desired);
+    expect(hooks.forgetRetry).toHaveBeenCalledWith("alice");
+  });
+
+  it("routes the next converge to a full attach when expedited hydration actually cloned a project", async () => {
+    const desired = "0123456789abcdef";
+    const adapter = adapterWith({
+      listProjectsNeedingClone: vi.fn()
+        .mockResolvedValueOnce([{ projectSlug: "camp", giteaRepoName: "alice-camp" }])
+        .mockResolvedValueOnce([]),
+      cloneProjectRepo: vi.fn(async () => true),
+    });
+    const stampMounted = vi.fn(async () => undefined);
+    const hooks = {
+      recordApplied: vi.fn(),
+      rememberRetry: vi.fn(),
+      forgetRetry: vi.fn(),
+    };
+
+    const outcome = await ensureImportedCheckoutsOnly(
+      adapter,
+      {
+        now: 1_000,
+        slug: "alice",
+        uid: "uid-alice",
+        desiredFingerprint: desired,
+        prior: undefined,
+        stampMounted,
+        importedRuntimeReady: async () => true,
+      },
+      hooks,
+    );
+
+    expect(outcome).toBe("noop");
+    expect(stampMounted).toHaveBeenCalledExactlyOnceWith("uid-alice", true);
+    expect(adapter.writeMountMarker).toHaveBeenCalledExactlyOnceWith("alice");
+    expect(hooks.recordApplied).toHaveBeenCalledExactlyOnceWith("alice", NEEDS_FULL_ATTACH_FINGERPRINT);
+    expect(hooks.forgetRetry).toHaveBeenCalledWith("alice");
+  });
+
+  it("parks on the pending-clone marker when an expedited checkout clone fails", async () => {
+    const desired = "0123456789abcdef";
+    const adapter = adapterWith({
+      listProjectsNeedingClone: vi.fn(async () => [
+        { projectSlug: "camp", giteaRepoName: "alice-camp" },
+      ]),
+      cloneProjectRepo: vi.fn(async () => false),
+    });
+    const stampMounted = vi.fn(async () => undefined);
+    const hooks = {
+      recordApplied: vi.fn(),
+      rememberRetry: vi.fn(),
+      forgetRetry: vi.fn(),
+    };
+
+    await expect(ensureImportedCheckoutsOnly(
+      adapter,
+      {
+        now: 1_000,
+        slug: "alice",
+        uid: "uid-alice",
+        desiredFingerprint: desired,
+        prior: undefined,
+        stampMounted,
+        importedRuntimeReady: async () => true,
+      },
+      hooks,
+    )).rejects.toThrow(/camp/);
+
+    expect(stampMounted).toHaveBeenCalledExactlyOnceWith("uid-alice", true);
+    expect(adapter.writeMountMarker).toHaveBeenCalledExactlyOnceWith("alice");
+    expect(hooks.recordApplied).toHaveBeenCalledExactlyOnceWith(
+      "alice",
+      pendingCloneAppliedFingerprint(desired),
+    );
+    expect(hooks.rememberRetry).toHaveBeenCalledOnce();
+  });
+});
+
 describe("selectStableContentStale", () => {
   it("re-ensures a migrated target after cutover when its fingerprint was intentionally withheld", () => {
     const pending = new Map<string, string>();
@@ -631,18 +815,18 @@ function configuredUserLifecycleAdapter(input: {
     listProjectsNeedingClone: vi.fn(async () => []),
     log: () => undefined,
     isIsolatedGateway: () => true,
-    isConfiguredUser: (slug: string) => slug === "ceckert-test",
+    isConfiguredUser: (slug: string) => slug === "fixture-test",
     configuredUserOverlayPresent: () => true,
     uidForSlug: async () => "uid-user",
     loadUserSnapshot: async () => ({
       uid: "uid-user",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       contextTemplateKey: "default",
       planInputs: { tier: "trial" },
       gatewayId: "gw-user",
       status: "complete" as const,
       agentIds: [],
-      repoUrl: "http://gitea/octogee/ceckert-test-workspace",
+      repoUrl: "http://gitea/octogee/fixture-test-workspace",
       mattermostUserId: null,
       channels: [],
       ownerName: "User",
@@ -687,7 +871,7 @@ function configuredUserLifecycleAdapter(input: {
       input.writeMountMarker?.();
     },
     userMountMarked: () => mountMarked,
-    listLocalUserSlugs: () => mountMarked ? ["ceckert-test"] : [],
+    listLocalUserSlugs: () => mountMarked ? ["fixture-test"] : [],
   } as unknown as UserLifecycleAdapter;
   return { adapter, calls };
 }
@@ -695,28 +879,28 @@ function configuredUserLifecycleAdapter(input: {
 describe("configured user surge release", () => {
   it("matches configured user ownership against the authoritative desired roster", async () => {
     const readDesiredUsers = vi.fn(async () => new Map([
-      ["ceckert-test", { uid: "uid-user", fingerprint: "fingerprint", lane: "move" as const, ensureAllowed: true }],
+      ["fixture-test", { uid: "uid-user", fingerprint: "fingerprint", lane: "move" as const, ensureAllowed: true }],
     ]));
     const matches = createConfiguredUserAssignmentMatcher({
       readDesiredUsers,
     });
 
-    await expect(matches("ceckert-test")).resolves.toBe(true);
+    await expect(matches("fixture-test")).resolves.toBe(true);
     await expect(matches("other-user")).resolves.toBe(false);
     expect(readDesiredUsers).toHaveBeenCalledTimes(2);
   });
 
   it("keeps an unassigned prelaunch empty until canonical migration reserves it", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     try {
       let mounted = false;
       const events: string[] = [];
       const adapter = {
         isIsolatedGateway: () => true,
-        isConfiguredUser: (slug: string) => slug === "ceckert-test",
+        isConfiguredUser: (slug: string) => slug === "fixture-test",
         configuredUserOverlayPresent: () => true,
-        listLocalUserSlugs: () => mounted ? ["ceckert-test"] : [],
+        listLocalUserSlugs: () => mounted ? ["fixture-test"] : [],
         userMountMarked: () => mounted,
         hasWorkspaceGitDir: () => true,
         hasGitRemote: () => true,
@@ -773,7 +957,7 @@ describe("configured user surge release", () => {
       const attachConfiguredUserBeforeOpenClaw = vi.fn(async () => {
         events.push("attach");
         mounted = true;
-        return "ceckert-test";
+        return "fixture-test";
       });
       const surgeReadiness = {
         release: vi.fn(async () => {
@@ -807,7 +991,7 @@ describe("configured user surge release", () => {
 
       await wiring.reserveSurgeTarget({
         migrationId: "mig-user",
-        slug: "ceckert-test",
+        slug: "fixture-test",
       });
       await wiring.releaseSurgeReadiness({
         migrationId: "mig-user",
@@ -834,7 +1018,7 @@ describe("configured user surge release", () => {
   });
 
   it("mounts the held imported tree before permitting OpenClaw and releases the target without waiting on its agent", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
@@ -842,9 +1026,9 @@ describe("configured user surge release", () => {
       let mounted = false;
       const adapter = {
         isIsolatedGateway: () => true,
-        isConfiguredUser: (slug: string) => slug === "ceckert-test",
+        isConfiguredUser: (slug: string) => slug === "fixture-test",
         configuredUserOverlayPresent: () => true,
-        listLocalUserSlugs: () => mounted ? ["ceckert-test"] : [],
+        listLocalUserSlugs: () => mounted ? ["fixture-test"] : [],
         userMountMarked: () => mounted,
         userDefaultAgentWiredInOpenclawConfig: () => true,
         waitForAccountHealthy: async () => {
@@ -864,7 +1048,7 @@ describe("configured user surge release", () => {
             mode: "held" as const,
             phase: "held" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -877,7 +1061,7 @@ describe("configured user surge release", () => {
             mode: "held" as const,
             phase: "completing" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -891,7 +1075,7 @@ describe("configured user surge release", () => {
             mode: "permitted" as const,
             phase: "running" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -916,7 +1100,7 @@ describe("configured user surge release", () => {
         events.push("attach");
         vi.setSystemTime(Date.now() + 5_000);
         mounted = true;
-        return "ceckert-test";
+        return "fixture-test";
       });
       const configuredUserAssigned = vi.fn(async () => false);
       const log = vi.fn();
@@ -952,17 +1136,17 @@ describe("configured user surge release", () => {
       ]);
       expect(vi.mocked(processGate.permit)).toHaveBeenCalledWith({
         migrationId: "mig-user",
-        slug: "ceckert-test",
+        slug: "fixture-test",
         targetPodUid: "target-pod",
       });
       expect(vi.mocked(processGate.releaseTarget)).toHaveBeenCalledWith({
         migrationId: "mig-user",
-        slug: "ceckert-test",
+        slug: "fixture-test",
         targetPodUid: "target-pod",
       });
       expect(configuredUserAssigned).not.toHaveBeenCalled();
       expect(vi.mocked(surgeReadiness.release)).not.toHaveBeenCalled();
-      expect(log).toHaveBeenCalledWith("[surge-handoff] configured user OpenClaw ready 42000ms after permit: ceckert-test");
+      expect(log).toHaveBeenCalledWith("[surge-handoff] configured user OpenClaw ready 42000ms after permit: fixture-test");
     } finally {
       vi.useRealTimers();
       vi.unstubAllEnvs();
@@ -971,7 +1155,7 @@ describe("configured user surge release", () => {
 
   it("does not reconcile a released-marker target until its user process gate is permitted", async () => {
     vi.useFakeTimers();
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     try {
       let mode: "held" | "permitted" = "held";
       const logs: string[] = [];
@@ -983,7 +1167,7 @@ describe("configured user surge release", () => {
           mode,
           phase: mode === "held" ? "held" as const : "running" as const,
           migrationId: "mig-user",
-          slug: "ceckert-test",
+          slug: "fixture-test",
           targetPodUid: "target-pod",
         })),
       } as unknown as SurgeOpenClawProcessSupervisorClient;
@@ -994,7 +1178,7 @@ describe("configured user surge release", () => {
       });
       const getMountObserved = vi.fn(() => [] as string[]);
       const getEvictObserved = vi.fn(() => ["stale"]);
-      const readDesired = vi.fn(async () => ["ceckert-test"]);
+      const readDesired = vi.fn(async () => ["fixture-test"]);
       const add = vi.fn();
       const mount = vi.fn();
       const workspace = vi.fn();
@@ -1143,7 +1327,7 @@ describe("configured user surge release", () => {
   });
 
   it("defers target release until an actual deadline-raced user clone settles", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     try {
       const events: string[] = [];
@@ -1186,7 +1370,7 @@ describe("configured user surge release", () => {
           mode: "held" as const,
           phase: "held" as const,
           migrationId: "mig-user",
-          slug: "ceckert-test",
+          slug: "fixture-test",
           targetPodUid: "target-pod",
         })),
         claimTargetCompletion: vi.fn(async () => {
@@ -1198,7 +1382,7 @@ describe("configured user surge release", () => {
             mode: "held" as const,
             phase: "completing" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -1211,7 +1395,7 @@ describe("configured user surge release", () => {
             mode: "permitted" as const,
             phase: "running" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -1236,8 +1420,8 @@ describe("configured user surge release", () => {
         await addUserToGateway(input.adapter, "uid-user", {
           onWorkSettled: input.onWorkSettled,
         });
-        input.adapter.writeMountMarker?.("ceckert-test");
-        return "ceckert-test";
+        input.adapter.writeMountMarker?.("fixture-test");
+        return "fixture-test";
       });
       const surgeReadiness = {
         release: vi.fn(async () => {
@@ -1293,7 +1477,7 @@ describe("configured user surge release", () => {
   });
 
   it("holds reservation and release through the actual ensure stamp and marker tail", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     try {
       const events: string[] = [];
@@ -1315,7 +1499,7 @@ describe("configured user surge release", () => {
           const result = await addUserToGateway(adapter, "uid-user", { onWorkSettled });
           await finalizeConvergedMount({
             now: 1_000,
-            slug: "ceckert-test",
+            slug: "fixture-test",
             uid: "uid-user",
             desiredFingerprint: "fp-user",
             prior: undefined,
@@ -1344,7 +1528,7 @@ describe("configured user surge release", () => {
           mode: "held" as const,
           phase: "held" as const,
           migrationId: "mig-user",
-          slug: "ceckert-test",
+          slug: "fixture-test",
           targetPodUid: "target-pod",
         })),
         hydrate: vi.fn(async () => ({
@@ -1354,7 +1538,7 @@ describe("configured user surge release", () => {
           mode: "held" as const,
           phase: "held" as const,
           migrationId: "mig-user",
-          slug: "ceckert-test",
+          slug: "fixture-test",
           targetPodUid: "target-pod",
         })),
         claimTargetCompletion: vi.fn(async () => {
@@ -1366,7 +1550,7 @@ describe("configured user surge release", () => {
             mode: "held" as const,
             phase: "completing" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -1379,7 +1563,7 @@ describe("configured user surge release", () => {
             mode: "permitted" as const,
             phase: "running" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -1398,7 +1582,7 @@ describe("configured user surge release", () => {
       } as unknown as SurgeOpenClawProcessSupervisorClient;
       const attachConfiguredUserBeforeOpenClaw = vi.fn(async () => {
         events.push("attach");
-        return "ceckert-test";
+        return "fixture-test";
       });
       const surgeReadiness = {
         release: vi.fn(async () => {
@@ -1428,7 +1612,7 @@ describe("configured user surge release", () => {
       let reserved = false;
       const reservation = wiring.reserveSurgeTarget({
         migrationId: "mig-user",
-        slug: "ceckert-test",
+        slug: "fixture-test",
       }).then(() => {
         reserved = true;
       });
@@ -1467,13 +1651,13 @@ describe("configured user surge release", () => {
   });
 
   it("does not mutate a target cancelled after its completion claim", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     try {
       const counter = createProvisioningCounter();
       const request = {
         migrationId: "mig-user",
-        slug: "ceckert-test",
+        slug: "fixture-test",
         targetPodUid: "target-pod",
       };
       let state: Record<string, unknown> = {
@@ -1519,11 +1703,11 @@ describe("configured user surge release", () => {
         permit: vi.fn(),
         hold: vi.fn(),
       } as unknown as SurgeOpenClawProcessSupervisorClient;
-      const attachConfiguredUserBeforeOpenClaw = vi.fn(async () => "ceckert-test");
+      const attachConfiguredUserBeforeOpenClaw = vi.fn(async () => "fixture-test");
       const wiring = createIsolatedSurgeGateWiring({
         adapter: {
           isIsolatedGateway: () => true,
-          isConfiguredUser: (slug: string) => slug === "ceckert-test",
+          isConfiguredUser: (slug: string) => slug === "fixture-test",
           configuredUserOverlayPresent: () => true,
           listLocalUserSlugs: () => [],
           userMountMarked: () => false,
@@ -1568,13 +1752,13 @@ describe("configured user surge release", () => {
   });
 
   it("does not publish readiness when a matching hold finishes during post-permit verification", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     try {
       const counter = createProvisioningCounter();
       const request = {
         migrationId: "mig-user",
-        slug: "ceckert-test",
+        slug: "fixture-test",
         targetPodUid: "target-pod",
       };
       let state: Record<string, unknown> = {
@@ -1681,9 +1865,9 @@ describe("configured user surge release", () => {
   });
 
   it.each(["podUid", "targetPodUid", "migrationId", "slug"] as const)("does not preserve a failed target with mismatched %s", async field => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
-    const request = { migrationId: "mig-user", slug: "ceckert-test", targetPodUid: "target-pod" };
+    const request = { migrationId: "mig-user", slug: "fixture-test", targetPodUid: "target-pod" };
     const initial: SurgeOpenClawProcessGateState = { version: 1, podUid: "target-pod", role: "target", mode: "held", phase: "held", ...request };
     let state = initial;
     const processGate = {
@@ -1708,12 +1892,12 @@ describe("configured user surge release", () => {
   });
 
   it("finishes explicit cancellation while failure cleanup is already finalizing", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-cancel-"));
     tmpDirs.push(dir);
     const gate = createSurgeOpenClawProcessGate(dir);
-    const request = { migrationId: "mig-user", slug: "ceckert-test", targetPodUid: "target-pod" };
+    const request = { migrationId: "mig-user", slug: "fixture-test", targetPodUid: "target-pod" };
     const identity = { ...request, podUid: request.targetPodUid };
     const finish = Promise.withResolvers<void>();
     let finalization: Promise<SurgeOpenClawProcessGateState> | undefined;
@@ -1760,9 +1944,9 @@ describe("configured user surge release", () => {
   });
 
   it.each(["success", "retry", "cleanup-failed", "hold-lost", "assigned", "assigned-after-drain", "residue", "warm", "warm-replay", "released", "prelaunch-failed"] as const)("keeps exact cancellation custody through imported cleanup: %s", async scenario => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
-    const request = { migrationId: "cleanup-op", slug: "ceckert-test", targetPodUid: "target-pod" };
+    const request = { migrationId: "cleanup-op", slug: "fixture-test", targetPodUid: "target-pod" };
     let state: SurgeOpenClawProcessGateState = { version: 1, podUid: "target-pod", role: "target", mode: "permitted", phase: "running", ...request };
     const warm = scenario === "warm" || scenario === "warm-replay" || scenario === "prelaunch-failed";
     if (scenario === "residue" || warm) state = { version: 1, podUid: "target-pod", role: "normal", mode: warm ? "permitted" : "held", phase: warm ? "running" : "held" };
@@ -1812,10 +1996,10 @@ describe("configured user surge release", () => {
         expect(processGate.permitNormal).not.toHaveBeenCalled();
       } else if (warm) {
         await expect(cancel).resolves.toMatchObject({ role: "normal", mode: "permitted", terminalTarget: request });
-        expect(events).toEqual(["stop-normal", "reserve", "drain", "cleanup", "prelaunch:ceckert-test", "permit-normal"]);
+        expect(events).toEqual(["stop-normal", "reserve", "drain", "cleanup", "prelaunch:fixture-test", "permit-normal"]);
         if (scenario === "warm-replay") {
           await expect(wiring.unreserveSurgeTarget(request, cleanup)).resolves.toMatchObject({ role: "normal", mode: "permitted", terminalTarget: request });
-          expect(events.slice(6)).toEqual(["restop", "drain", "cleanup", "finalize", "prelaunch:ceckert-test", "permit-normal"]);
+          expect(events.slice(6)).toEqual(["restop", "drain", "cleanup", "finalize", "prelaunch:fixture-test", "permit-normal"]);
         }
       } else if (scenario === "released") {
         await expect(cancel).resolves.toMatchObject({ role: "normal", mode: "held", terminalTarget: request });
@@ -1841,10 +2025,10 @@ describe("configured user surge release", () => {
     { runtimeKind: "cluster", expectedArg: { awaitReady: false } },
     { runtimeKind: "gce-vm", expectedArg: undefined },
   ] as const)("passes awaitReady=$expectedArg on warm isolated prelaunch restart for $runtimeKind", async ({ runtimeKind, expectedArg }) => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     vi.stubEnv("GATEWAY_RUNTIME_KIND", runtimeKind);
-    const request = { migrationId: "cleanup-runtime-kind", slug: "ceckert-test", targetPodUid: "target-pod" };
+    const request = { migrationId: "cleanup-runtime-kind", slug: "fixture-test", targetPodUid: "target-pod" };
     let state: SurgeOpenClawProcessGateState = { version: 1, podUid: "target-pod", role: "normal", mode: "permitted", phase: "running" };
     const processGate = {
       status: async () => state,
@@ -1873,13 +2057,13 @@ describe("configured user surge release", () => {
   });
 
   it("reholds, drains, and finalizes a permitted target unreserve without raw fallback", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     try {
       const counter = createProvisioningCounter();
       const request = {
         migrationId: "mig-user",
-        slug: "ceckert-test",
+        slug: "fixture-test",
         targetPodUid: "target-pod",
       };
       const permitted = {
@@ -2148,7 +2332,7 @@ describe("configured user surge release", () => {
   );
 
   it("shares an in-progress target release only with the same migration and target", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     vi.stubEnv("POD_UID", "target-pod");
     try {
       const events: string[] = [];
@@ -2159,9 +2343,9 @@ describe("configured user surge release", () => {
       let mounted = false;
       const adapter = {
         isIsolatedGateway: () => true,
-        isConfiguredUser: (slug: string) => slug === "ceckert-test",
+        isConfiguredUser: (slug: string) => slug === "fixture-test",
         configuredUserOverlayPresent: () => true,
-        listLocalUserSlugs: () => mounted ? ["ceckert-test"] : [],
+        listLocalUserSlugs: () => mounted ? ["fixture-test"] : [],
         userMountMarked: () => mounted,
         hasWorkspaceGitDir: () => true,
         hasGitRemote: () => true,
@@ -2176,7 +2360,7 @@ describe("configured user surge release", () => {
             mode: "held" as const,
             phase: "held" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -2189,7 +2373,7 @@ describe("configured user surge release", () => {
             mode: "held" as const,
             phase: "completing" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -2202,7 +2386,7 @@ describe("configured user surge release", () => {
             mode: "permitted" as const,
             phase: "running" as const,
             migrationId: "mig-user",
-            slug: "ceckert-test",
+            slug: "fixture-test",
             targetPodUid: "target-pod",
           };
         }),
@@ -2222,7 +2406,7 @@ describe("configured user surge release", () => {
         events.push("attach");
         await attach;
         mounted = true;
-        return "ceckert-test";
+        return "fixture-test";
       });
       const surgeReadiness = {
         release: vi.fn(async () => {
@@ -2668,6 +2852,20 @@ describe("in-pod gateway heartbeat", () => {
     expect(sleep).toHaveBeenNthCalledWith(2, 1_000);
   });
 
+  it("bounds private Native RPC admission despite a healthy HTTP endpoint", async () => {
+    let tick = 0;
+    const probeAdmission = vi.fn(async () => {
+      throw new OpenclawWireError("rpc-error", "startup sidecars pending", {
+        serverCode: "UNAVAILABLE", details: { reason: "startup-sidecars" },
+      });
+    });
+    await expect(waitForOpenClawHealthz({
+      probeHealthz: async () => true, probeAdmission, timeoutMs: 2_000, now: () => tick,
+      sleep: async ms => { tick += ms; },
+    })).rejects.toThrow("OpenClaw healthz did not answer within 2000ms");
+    expect(probeAdmission).toHaveBeenCalledTimes(3);
+  });
+
   it("uses lightweight local health without opening an authenticated RPC on every probe", async () => {
     const probeHealthz = vi.fn(async () => true);
 
@@ -2680,6 +2878,7 @@ describe("in-pod gateway heartbeat", () => {
       openclawUp: true,
       brokerProfilesSettled: true,
       dashboardBridgeReady: true,
+      projectedTokenFresh: true,
     });
     expect(probeHealthz).toHaveBeenCalledOnce();
 
@@ -2693,6 +2892,7 @@ describe("in-pod gateway heartbeat", () => {
       openclawUp: false,
       brokerProfilesSettled: true,
       dashboardBridgeReady: true,
+      projectedTokenFresh: true,
     });
 
     probeHealthz.mockClear();
@@ -2705,6 +2905,7 @@ describe("in-pod gateway heartbeat", () => {
       openclawUp: false,
       brokerProfilesSettled: true,
       dashboardBridgeReady: true,
+      projectedTokenFresh: true,
     });
     expect(probeHealthz).not.toHaveBeenCalled();
   });
@@ -2722,6 +2923,7 @@ describe("in-pod gateway heartbeat", () => {
       openclawUp: true,
       brokerProfilesSettled: true,
       dashboardBridgeReady: true,
+      projectedTokenFresh: true,
     });
 
     expect(probeHealthz).not.toHaveBeenCalled();
@@ -2967,7 +3169,7 @@ describe("createVerifyAttachPending", () => {
 describe("OpenClaw process report", () => {
   const configuredAdapter = {
     isIsolatedGateway: () => true,
-    isConfiguredUser: (slug: string) => slug === "ceckert-test",
+    isConfiguredUser: (slug: string) => slug === "fixture-test",
     configuredUserOverlayPresent: () => true,
     userMountMarked: () => false,
   } as unknown as UserLifecycleAdapter;
@@ -2984,14 +3186,29 @@ describe("OpenClaw process report", () => {
   });
 
   it("reports a hold that no move owns", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     await expect(openclawProcessReport({ adapter: configuredAdapter, processGate: gateAt({}), log: () => undefined }))
       .resolves.toEqual({ state: "held", migrationId: null });
   });
 
+  it("reports a confirmed fresh candidate hold before the owner overlay exists, without publishing serving", async () => {
+    stubUserClaim("fixture-test");
+    const adapter = { ...configuredAdapter, configuredUserOverlayPresent: () => false };
+    const freshRebuildBuilder = (slug: string) => slug === "fixture-test";
+    for (const [state, expected] of [
+      [{}, { state: "held", migrationId: null }],
+      [{ role: "target", migrationId: "mig-1", slug: "fixture-test" }, { state: "held", migrationId: "mig-1" }],
+      [{ mode: "permitted", phase: "running" }, null],
+    ] as const) {
+      await expect(openclawProcessReport({
+        adapter, processGate: gateAt(state), freshRebuildBuilder, log: () => undefined,
+      })).resolves.toEqual(expected);
+    }
+  });
+
   it("names the move that holds it", async () => {
-    stubUserClaim("ceckert-test");
-    const processGate = gateAt({ role: "target", migrationId: "mig-1", slug: "ceckert-test", targetPodUid: "pod-1" });
+    stubUserClaim("fixture-test");
+    const processGate = gateAt({ role: "target", migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" });
     await expect(openclawProcessReport({ adapter: configuredAdapter, processGate, log: () => undefined }))
       .resolves.toEqual({ state: "held", migrationId: "mig-1" });
   });
@@ -3000,13 +3217,13 @@ describe("OpenClaw process report", () => {
     ["starting", "starting"],
     ["running", "serving"],
   ] as const)("reports a permitted OpenClaw in phase %s as %s", async (phase, expected) => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     await expect(openclawProcessReport({ adapter: configuredAdapter, processGate: gateAt({ mode: "permitted", phase }), log: () => undefined }))
       .resolves.toEqual({ state: expected, migrationId: null });
   });
 
   it("reports and logs a supervisor that does not answer", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     const log = vi.fn();
     const processGate = { status: async () => { throw new Error("connect ENOENT supervisor.sock"); } };
     await expect(openclawProcessReport({ adapter: configuredAdapter, processGate, log }))
@@ -3015,7 +3232,7 @@ describe("OpenClaw process report", () => {
   });
 
   it("answers unavailable well inside the heartbeat deadline when the supervisor accepts and never answers", async () => {
-    stubUserClaim("ceckert-test");
+    stubUserClaim("fixture-test");
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oc-gate-"));
     const socketPath = path.join(dir, "gate.sock");
     const accepted = new Set<net.Socket>();
@@ -3033,4 +3250,184 @@ describe("OpenClaw process report", () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   }, 10_000);
+});
+
+describe("fresh Builder restore process", () => {
+  it("keeps a fresh Builder private on activation failure and publishes only after a successful retry", async () => {
+    const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1", assignmentEpoch: 4 };
+    let state: SurgeOpenClawProcessGateState = {
+      ...request, version: 1, podUid: request.targetPodUid, role: "target", mode: "permitted", phase: "running",
+    };
+    let released = false;
+    const gate = {
+      status: async () => state,
+      claimTargetCompletion: vi.fn(),
+      permitNormal: vi.fn(),
+      permit: vi.fn(async () => {
+        state = { ...state, mode: "permitted", phase: "running" };
+        return state;
+      }),
+      releaseTarget: vi.fn(async () => {
+        released = true;
+        state = { version: 1, podUid: request.targetPodUid, role: "normal", mode: "permitted", phase: "running", terminalTarget: request };
+        return state;
+      }),
+    };
+    const assertHeldConfig = vi.fn()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValue(new Error("effects were already applied before the response failed"));
+    const resume = createFreshBuilderResume({
+      gate, hasProjection: () => true, ownPodUid: () => request.targetPodUid,
+      readiness: { released: async () => released, release: vi.fn() },
+      readServingAssignment: vi.fn(async (_slug, epoch) => epoch === 4), assertHeldConfig, waitForNative: vi.fn(),
+    });
+    await expect(resume({ ...request, assignmentEpoch: 5, phase: "ensure-process" })).rejects.toThrow("serving assignment");
+    await resume({ ...request, phase: "ensure-process" });
+    expect(released).toBe(false);
+    expect(gate.releaseTarget).not.toHaveBeenCalled();
+
+    state = { ...state, mode: "held", phase: "held" };
+    await expect(resume({ ...request, phase: "ensure-process" })).rejects.toThrow("effects were already applied");
+    await resume({ ...request, phase: "continue-activation" });
+    expect(gate.permit).toHaveBeenCalledOnce();
+    expect(released).toBe(false);
+    await resume({ ...request, phase: "publish" });
+    expect(released).toBe(true);
+    await resume({ ...request, phase: "publish" });
+    expect(gate.releaseTarget).toHaveBeenCalledExactlyOnceWith({ migrationId: request.migrationId, slug: request.slug, targetPodUid: request.targetPodUid });
+    await expect(resume({ ...request, migrationId: "stale", phase: "ensure-process" })).rejects.toThrow("exact restored target");
+  });
+
+  it("allows an unrelated same-build handoff after an earlier rebuild left its projection", async () => {
+    const pod = { version: 1 as const, podUid: "pod-1", targetPodUid: "pod-1", slug: "fixture-test",
+      role: "target" as const, mode: "permitted" as const, phase: "running" as const, migrationId: "ordinary-next" };
+    const resumer = createFreshBuilderResume({
+      gate: { status: async () => pod, claimTargetCompletion: vi.fn(), permit: vi.fn(), permitNormal: vi.fn(), releaseTarget: vi.fn() },
+      hasProjection: ({ migrationId }) => migrationId === "earlier-rebuild",
+      ownPodUid: () => pod.podUid, readiness: { released: async () => false, release: vi.fn() },
+      readServingAssignment: vi.fn(async () => true), assertHeldConfig: vi.fn(), waitForNative: vi.fn(),
+    });
+    await expect(resumer({ slug: pod.slug, migrationId: pod.migrationId, phase: "requires-explicit" })).resolves.toBe(false);
+    await expect(resumer({ slug: pod.slug, migrationId: "earlier-rebuild", phase: "ensure-process", assignmentEpoch: 8 }))
+      .rejects.toThrow("exact restored target");
+  });
+
+  it.each(["held", "completing"] as const)("claims exact target completion and permits Native from %s", async (phase) => {
+    const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" };
+    const events: string[] = [];
+    const state: SurgeOpenClawProcessGateState = {
+      ...request, version: 1, podUid: request.targetPodUid, role: "target", mode: "held", phase,
+    };
+    const gate = {
+      status: async () => state,
+      claimTargetCompletion: vi.fn(async () => { events.push("claim"); return state; }),
+      permit: vi.fn(async () => { events.push("permit"); return state; }),
+      releaseTarget: vi.fn(async () => { events.push("release"); return state; }),
+    };
+    await permitFreshBuilderRestore({
+      gate, request,
+      assertHeldConfig: async () => { events.push("config"); },
+      waitForNative: async () => { events.push("healthy"); },
+    });
+    expect(events).toEqual(["config", "claim", "permit", "healthy"]);
+    expect(gate.releaseTarget).not.toHaveBeenCalled();
+    expect(gate.claimTargetCompletion).toHaveBeenCalledWith(request);
+  });
+
+  it("permits a cold first restore without model or Dashboard readiness and preserves held effects", async () => {
+    const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" };
+    const events: string[] = [];
+    const state: SurgeOpenClawProcessGateState = {
+      ...request, version: 1, podUid: request.targetPodUid, role: "target", mode: "held", phase: "held",
+    };
+    const gate = {
+      status: async () => state,
+      claimTargetCompletion: vi.fn(async () => { events.push("claim"); return state; }),
+      permit: vi.fn(async () => { events.push("permit"); return state; }),
+    };
+    await expect(permitFreshBuilderRestore({
+      gate, request,
+      assertHeldConfig: async () => { events.push("safe cold baseline"); },
+      waitForNative: async () => { events.push("authenticated Native"); },
+      assertQuietConfig: async () => { events.push("effects still held"); },
+    })).resolves.toBeUndefined();
+    expect(events).toEqual(["safe cold baseline", "claim", "permit", "authenticated Native", "effects still held"]);
+  });
+
+  it("replays the completed held mount with Native RPC and without pre-ACK model credentials", async () => {
+    const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" };
+    const gate = {
+      status: async (): Promise<SurgeOpenClawProcessGateState> => ({
+        ...request, version: 1, podUid: request.targetPodUid, role: "target", mode: "permitted", phase: "running",
+      }),
+      claimTargetCompletion: vi.fn(),
+      permit: vi.fn(),
+    };
+    const nativeRpc = vi.fn(async () => {});
+    const assertHeldConfig = vi.fn(async () => {});
+    await expect(permitFreshBuilderRestore({
+      gate, request, assertHeldConfig, waitForNative: nativeRpc, assertQuietConfig: assertHeldConfig,
+    })).resolves.toBeUndefined();
+    expect(nativeRpc).toHaveBeenCalledOnce();
+    expect(assertHeldConfig).toHaveBeenCalledOnce();
+    expect(gate.claimTargetCompletion).not.toHaveBeenCalled();
+    expect(gate.permit).not.toHaveBeenCalled();
+    assertHeldConfig.mockRejectedValueOnce(new Error("cron is enabled"));
+    await expect(permitFreshBuilderRestore({
+      gate, request, assertHeldConfig, waitForNative: nativeRpc, assertQuietConfig: assertHeldConfig,
+    })).rejects.toThrow("cron is enabled");
+  });
+
+  it("waits for a matching released target without changing its gate", async () => {
+    const request = { migrationId: "mig-1", slug: "fixture-test", targetPodUid: "pod-1" };
+    const gate = {
+      status: async (): Promise<SurgeOpenClawProcessGateState> => ({
+        version: 1, podUid: request.targetPodUid, role: "normal", mode: "permitted", phase: "running", terminalTarget: request,
+      }),
+      claimTargetCompletion: vi.fn(),
+      permit: vi.fn(),
+    };
+    const assertHeldConfig = vi.fn();
+    const waitForNative = vi.fn();
+    await permitFreshBuilderRestore({ gate, request, assertHeldConfig, waitForNative });
+    expect(waitForNative).toHaveBeenCalledOnce();
+    expect(assertHeldConfig).not.toHaveBeenCalled();
+    expect(gate.claimTargetCompletion).not.toHaveBeenCalled();
+    expect(gate.permit).not.toHaveBeenCalled();
+    const waitForMountedReplayNative = vi.fn(async () => {});
+    assertHeldConfig.mockRejectedValue(new Error("serving cron is enabled"));
+    await expect(permitFreshBuilderRestore({
+      gate, request, assertHeldConfig, waitForNative: waitForMountedReplayNative, assertQuietConfig: assertHeldConfig,
+    })).resolves.toBeUndefined();
+    expect(waitForMountedReplayNative).toHaveBeenCalledOnce();
+    expect(assertHeldConfig).not.toHaveBeenCalled();
+    await expect(permitFreshBuilderRestore({
+      gate, request: { ...request, migrationId: "another-move" }, assertHeldConfig, waitForNative,
+    })).rejects.toThrow("does not own the target reservation");
+  });
+});
+
+describe("restored Builder overlay", () => {
+  it("marks only the matching owner and slug after their exact durable projection completes", () => {
+    const openclawDir = fs.mkdtempSync(path.join(os.tmpdir(), "restored-overlay-"));
+    const gatewayId = "held-builder";
+    const uid = "restore-owner";
+    const slug = "fixture-test";
+    const revision = "a".repeat(40);
+    const expected = { openclawDir, gatewayId, uid, slug, revision };
+    try {
+      writeUserClaim(openclawDir, { schemaVersion: 1, gatewayId, ownerUid: uid, builderSlug: slug,
+        leaseId: null, generation: null, claimedAt: 1, overlayAppliedAt: null });
+      expect(() => markRestoredBuilderProjection(expected)).toThrow("projection receipt");
+      recordDurableConfigProjection(openclawDir, slug, revision, [], { config: {} });
+      expect(() => markRestoredBuilderProjection({ ...expected, uid: "different-owner" })).toThrow("claim");
+      expect(() => markRestoredBuilderProjection({ ...expected, slug: "different-builder" })).toThrow("claim");
+      expect(() => markRestoredBuilderProjection({ ...expected, revision: "b".repeat(40) })).toThrow("projection receipt");
+      expect(readUserClaim(openclawDir, gatewayId)?.overlayAppliedAt).toBeNull();
+      markRestoredBuilderProjection(expected);
+      expect(readUserClaim(openclawDir, gatewayId)?.overlayAppliedAt).toEqual(expect.any(Number));
+    } finally {
+      fs.rmSync(openclawDir, { recursive: true, force: true });
+    }
+  });
 });

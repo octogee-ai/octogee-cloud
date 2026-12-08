@@ -22,6 +22,30 @@ describe("octogee-api feature flags", () => {
     expect(apiEnv().find((entry) => entry.name === "ENABLED_FEATURE_FLAGS")).toBeUndefined();
   });
 
+  it.each([
+    ["productFeatureFlagsUrl", "PRODUCT_FEATURE_FLAGS_URL", "feature-flags"],
+    ["productSizingKeysUrl", "PRODUCT_SIZING_KEYS_URL", "product/model-access/sizing-key"],
+  ])("projects the existing authenticated Product callback token for %s alone", (chartValue, envName, callbackPath) => {
+    const url = `http://product-api:3002/internal/${callbackPath}`;
+    const extraValues = [
+      "octogee-api:",
+      `  ${chartValue}: ${url}`,
+    ].join("\n");
+    const deployment = findDoc(chart.helmTemplate({ extraValues }), "Deployment", "octogee-api");
+    const pod = parse(deployment!).spec.template.spec;
+    expect(pod.containers[0].env).toContainEqual({
+      name: envName,
+      value: url,
+    });
+    expect(pod.containers[0].volumeMounts).toContainEqual({
+      name: "product-model-access-token", mountPath: "/var/run/secrets/product-model-access", readOnly: true,
+    });
+    expect(pod.volumes).toContainEqual({
+      name: "product-model-access-token",
+      projected: { sources: [{ serviceAccountToken: { path: "token", audience: "octogee-product-model-access", expirationSeconds: 3600 } }] },
+    });
+  });
+
   it("passes the enabled flags to octogee-api as one comma-separated list", () => {
     const env = apiEnv([
       "octogee-api:",

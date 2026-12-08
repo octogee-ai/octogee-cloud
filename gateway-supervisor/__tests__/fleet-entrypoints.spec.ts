@@ -11,6 +11,7 @@ import { acquireSystemConfigMutationLease } from "@octogee/core/system-config-mu
 import {
   createAssignedUserReader,
   readUserEnsureAdmission,
+  readFreshBuilderServingAssignment,
   createFleetFlushSystemConfigSync,
   createFleetControllerRequestedFlush,
   createFleetSystemConfigVerifyFlush,
@@ -244,6 +245,25 @@ describe("fleet-controller entrypoint config", () => {
     await expect(readUserEnsureAdmission({ assignmentRoster }, "returning")).resolves.toBe(false);
   });
 
+  it("admits fresh activation only for the exact settled serving account and epoch", async () => {
+    const snapshot = { uid: "u1", slug: "alice", gatewayId: "gw-1", status: "complete", runtimeMutationFenced: false } as FleetBrokerUserSnapshot;
+    const serving: FleetBrokerAssignmentRosterEntry = { uid: "u1", state: "serving", epoch: 7 };
+    const broker = {
+      uidForSlug: vi.fn(async () => "u1"),
+      userSnapshot: vi.fn(async (): Promise<FleetBrokerUserSnapshot> => snapshot),
+      assignmentRoster: vi.fn(async () => [serving]),
+    };
+    const request = { slug: "alice", gatewayId: "gw-1", assignmentEpoch: 7 };
+    await expect(readFreshBuilderServingAssignment(broker, request)).resolves.toBe(true);
+    await expect(readFreshBuilderServingAssignment(broker, { ...request, assignmentEpoch: 6 })).resolves.toBe(false);
+    broker.userSnapshot.mockResolvedValueOnce({ ...snapshot, status: "provisioning" as FleetBrokerUserSnapshot["status"] });
+    await expect(readFreshBuilderServingAssignment(broker, request)).resolves.toBe(false);
+    broker.userSnapshot.mockResolvedValueOnce({ ...snapshot, runtimeReset: {} as NonNullable<FleetBrokerUserSnapshot["runtimeReset"]> });
+    await expect(readFreshBuilderServingAssignment(broker, request)).resolves.toBe(false);
+    broker.assignmentRoster.mockResolvedValueOnce([serving, { ...serving, state: "migrating", epoch: 8 }]);
+    await expect(readFreshBuilderServingAssignment(broker, request)).resolves.toBe(false);
+  });
+
   it("normalizes local gateways and reads the dedicated user slug from the claim", () => {
     expect(resolveFleetControllerEntrypointConfig(withUserClaim({
       BUILD_SHA: "abc123",
@@ -432,6 +452,43 @@ describe("fleet-controller entrypoint config", () => {
       expectedRemoteCommit: expectedSystemConfigCommit,
       source: "migration-checkpoint",
     }));
+  });
+
+  it("verifies the owner's remote durable config while saving a Shared rebuild source", async () => {
+    const commit = "a".repeat(40);
+    const flushFiles = vi.fn(async () => {});
+    const syncSystemConfig = vi.fn();
+    const readAcceptedCommit = vi.fn(() => commit);
+    const flush = createFleetControllerRequestedFlush({
+      gatewayId: "shared-blue", gatewayClass: "shared", builderSlug: "", isolated: false,
+      flushFiles, syncSystemConfig, readAcceptedCommit, log: () => {},
+    });
+    expect(await flush({ slug: "alice", reason: "shared-durable-rebuild" })).toMatchObject({
+      ok: true, systemConfigCommit: commit,
+    });
+    expect(readAcceptedCommit).toHaveBeenCalledWith("alice");
+    expect(flushFiles).toHaveBeenCalledWith("alice");
+    expect(syncSystemConfig).not.toHaveBeenCalled();
+  });
+
+  it("requires the explicit workspace checkpoint for a planned Builder rebuild only", async () => {
+    const flushFiles = vi.fn(async () => undefined);
+    const checkpointBuilderWorkspace = vi.fn(async () => { throw new Error("personal workspace has pending changes"); });
+    const flush = createFleetControllerRequestedFlush({
+      gatewayId: "builder-alice", gatewayClass: "isolated", builderSlug: "alice", isolated: true,
+      flushFiles, checkpointBuilderWorkspace, log: () => undefined,
+      syncSystemConfig: vi.fn(), readAcceptedCommit: vi.fn(() => "a".repeat(40)),
+    });
+    expect(await flush({ slug: "alice", reason: "builder-durable-rebuild" })).toMatchObject({
+      ok: false, steps: expect.arrayContaining([
+        expect.objectContaining({ name: "customer-files", status: "failed", error: "personal workspace has pending changes" }),
+      ]),
+    });
+    expect(checkpointBuilderWorkspace).toHaveBeenCalledWith("alice");
+    expect(flushFiles).not.toHaveBeenCalled();
+    await flush({ slug: "alice", reason: "migration-final" });
+    expect(flushFiles).toHaveBeenCalledWith("alice");
+    expect(checkpointBuilderWorkspace).toHaveBeenCalledOnce();
   });
 
   it("retains strict workspace durability for a final migration flush", async () => {

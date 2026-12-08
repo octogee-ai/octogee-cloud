@@ -12,10 +12,11 @@ import express from "express";
 import { rateLimit } from "express-rate-limit";
 import { workspaceIdentityReady } from "@octogee/core/openclaw-workspace-bootstrap";
 import { OpenclawWireError } from "@octogee/shared/types/openclaw-wire-core";
+import * as fs from "node:fs";
 import * as path from "node:path";
 import { agentIdsFromConfig } from "./byosub-restore.js";
 import { OPENCLAW_DIR, readOpenClawConfig } from "./config.js";
-import { readActivationManifest } from "./migration-activation-manifest.js";
+import { activationManifestTarPath, readActivationManifest } from "./migration-activation-manifest.js";
 import { withUserRemoval } from "./user-removal-exclusion.js";
 import { startGitKeyResyncForPod, type GitKeyResyncRoster } from "./git-key-resync.js";
 import { clearLeftoverPreStopMarker, podPreStopMarker, type PreStopMarker } from "./prestop-marker.js";
@@ -33,6 +34,7 @@ import type { Server } from "http";
 import type { AddressInfo } from "net";
 import {
   FLEET_STATE_PATH,
+  MIGRATION_VERIFY_TIMEOUT_MS,
   type FleetHealthResponse,
   type FleetStateResponse,
   type FlushGatewayResponse,
@@ -40,51 +42,26 @@ import {
 } from "@octogee/shared/types/fleet-controller";
 import { createFleetStateHandler } from "./fleet-state-http.js";
 import {
-  createActivateImportHandler,
-  createActivationManifestExportHandler,
-  createSourceActivationReadinessHandler,
-  createAbortRsyncImportHandler,
-  createExportPathsHandler,
-  createFlushHandler,
-  createFinishRsyncImportHandler,
-  createPrepareImportHandler,
-  createPrepareRsyncImportHandler,
-  createPushRsyncStateHandler,
-  createMigrationProgressHandler,
-  createTargetImportHoldWitnessHandler,
-  createQuiesceHandler,
-  createSchedulerMigrationHandler,
-  createSchedulerReadyHandler,
-  createScheduleTransferHandler,
-  createResumeHandler,
-  createRestoreHandler,
-  createHeldNativeSourceReconcileHandler,
-  createUnmountHandler,
-  createVerifyHandler,
-  createCompleteSurgeHandoffHandler,
   migrationImportBusy,
   ownsFinalMigrationImport,
-  type MigrationHandlerDeps,
+  registerMigrationRoutes,
+  resolveOpenClawStateDir,
   type SourceMountRefusal,
-} from "./fleet-http-migration.js";
+} from "./fleet-http-migration/index.js";
 import {
   createSurgeReadinessGate,
+  isProjectedTokenFresh,
   type SurgeReadinessGate,
 } from "./surge-readiness.js";
 import {
   createSurgeOpenClawProcessSupervisorClient,
   type SurgeOpenClawProcessGateState,
   type SurgeOpenClawProcessSupervisorClient,
-} from "./surge-openclaw-process-gate.js";
-import {
-  createHoldSurgeOpenClawHandler,
-  createResumeSurgeOpenClawHandler,
-  createUnreserveSurgeOpenClawHandler,
-  type SurgeOpenClawProcessHandlerDeps,
-} from "./surge-openclaw-process-http.js";
+} from "@octogee/shared/server/surge-openclaw-process";
 import { startAfterSurgeReadiness } from "./surge-reconcile-gate.js";
 import type { DegradedSecretOwner, GatewayRpcClient } from "./gateway-rpc.js";
 import { agentIdsForMigration } from "./user-lifecycle-broker-adapter.js";
+import { assertHeldFreshConfig, hasExactFreshRestoreMarker } from "./fresh-runtime-stores.js";
 import { createScheduleTransfer } from "./schedule-transfer.js";
 import {
   addUserToGateway,
@@ -118,7 +95,7 @@ import {
   observeDashboardControl,
   probeOpenClawHealth,
 } from "./system-config-runtime-health.js";
-import { prepareIsolatedPrelaunchConfig } from "./system-config.js";
+import { hasDurableConfigProjection, prepareIsolatedPrelaunchConfig, readDurableConfigProjectionOmissions } from "./system-config.js";
 import type { FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import {
   resetRecoveredUserRuntime,
@@ -141,6 +118,15 @@ export interface PermanentConfigPatchRetryState {
   nextAt: number;
   fingerprint: string;
   reason: string;
+}
+
+function freshTargetProcessMatches(
+  state: SurgeOpenClawProcessGateState | undefined,
+  request: IsolatedSurgeTargetRequest,
+): state is SurgeOpenClawProcessGateState {
+  return !!state && state.podUid === request.targetPodUid && (state.role === "normal"
+    ? releasedIsolatedTargetMatches(state, request)
+    : reservedIsolatedTargetMatches(state, request));
 }
 
 export function permanentConfigPatchRetryReady(
@@ -226,10 +212,11 @@ export interface ConvergenceHooks {
 // level-triggered loop keeps selecting the slug — and ensureSlug recognizes it and retries
 // ONLY the checkout. Restart-safe on durable disks because the marker persists with the
 // applied-fingerprint store.
-export { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale } from "./pending-clone-fingerprint.js";
-import { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale } from "./pending-clone-fingerprint.js";
-import { userClaimSlug } from "@octogee/shared/server/user-claim";
+export { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale, pendingImportOnlyStale } from "./pending-clone-fingerprint.js";
+import { NEEDS_FULL_ATTACH_FINGERPRINT, pendingCloneAppliedFingerprint, pendingCloneOnlyStale, pendingImportOnlyStale } from "./pending-clone-fingerprint.js";
+import { markUserClaimOverlayApplied, readUserClaim, userClaimSlug } from "@octogee/shared/server/user-claim";
 import { configuredUserReport } from "./user-claim.js";
+import { isSystemConfigRuntimeProjection } from "./system-config-watch-state.js";
 
 export interface SettleConvergenceInput {
   now: number;
@@ -329,6 +316,58 @@ export async function ensureUserCheckoutsOnly(
   return "noop";
 }
 
+export function importedRuntimeAccountsEnabled(config: unknown, slug: string): boolean {
+  const channels = (config as {
+    channels?: { mattermost?: { enabled?: unknown; accounts?: Record<string, { enabled?: unknown }> } };
+  } | undefined)?.channels;
+  const mattermost = channels?.mattermost;
+  if (!mattermost || mattermost.enabled === false) return false;
+  const accounts = mattermost.accounts;
+  if (!accounts || typeof accounts !== "object") return false;
+  const userAccountIds = Object.keys(accounts).filter(
+    (id) => id === `${slug}-coach` || id.startsWith(`${slug}-proj-`),
+  );
+  if (!userAccountIds.includes(`${slug}-coach`)) return false;
+  return userAccountIds.every((id) => accounts[id]?.enabled !== false);
+}
+
+export async function ensureImportedCheckoutsOnly(
+  adapter: UserLifecycleAdapter,
+  input: Omit<SettleConvergenceInput, "result"> & {
+    uid: string;
+    stampMounted: (uid: string, mounted: boolean) => Promise<void>;
+    importedRuntimeReady: () => Promise<boolean>;
+  },
+  hooks: ConvergenceHooks,
+): Promise<EnsureOutcome | null> {
+  if (!(await input.importedRuntimeReady())) return null;
+  const { steps, pending } = adapter.projectCheckoutScope?.(input.slug) === "workspace-only"
+    ? { steps: [], pending: [] }
+    : await cloneMissingProjects(adapter, input.slug);
+  if (pending.length > 0) {
+    await finalizeConvergedMount({
+      ...input,
+      result: { pendingProjectClones: pending },
+      hooks,
+      writeMountMarker: adapter.writeMountMarker,
+    });
+    return "noop";
+  }
+  if (steps.length > 0) {
+    await input.stampMounted(input.uid, true);
+    adapter.writeMountMarker?.(input.slug);
+    requireFullAttachNextConverge(input.slug, hooks);
+    return "noop";
+  }
+  await finalizeConvergedMount({
+    ...input,
+    result: { pendingProjectClones: [] },
+    hooks,
+    writeMountMarker: adapter.writeMountMarker,
+  });
+  return "noop";
+}
+
 export function registerByosubDeviceAuth(
   app: express.Express,
   opts: StartFleetOptions,
@@ -378,6 +417,7 @@ export interface StartFleetOptions {
    *  first-time users mount ahead of movers. Takes precedence over readDesiredSlugs. */
   readDesiredUsers?: () => Promise<Map<string, DesiredUser>>;
   readEnsureAdmission?: (uid: string) => Promise<boolean>;
+  readFreshTargetServing?: (slug: string, assignmentEpoch: number) => Promise<boolean>;
   stampMounted: (uid: string, mounted: boolean) => Promise<void>;
   readUserSnapshotForRuntimeReset?: (
     uid: string,
@@ -1077,25 +1117,29 @@ export async function probeSurgeReadiness(input: {
   probeHealthz: () => Promise<boolean>;
   brokerProfilesSettled?: boolean;
   dashboardBridgeReady?: boolean;
+  projectedTokenFresh?: boolean;
 }): Promise<{
   ready: boolean;
   openclawUp: boolean;
   brokerProfilesSettled: boolean;
   dashboardBridgeReady: boolean;
+  projectedTokenFresh: boolean;
 }> {
   const brokerProfilesSettled = input.brokerProfilesSettled ?? true;
   const dashboardBridgeReady = input.dashboardBridgeReady ?? true;
+  const projectedTokenFresh = input.projectedTokenFresh ?? true;
   if (input.processSettled === false) {
-    return { ready: false, openclawUp: false, brokerProfilesSettled, dashboardBridgeReady };
+    return { ready: false, openclawUp: false, brokerProfilesSettled, dashboardBridgeReady, projectedTokenFresh };
   }
   const openclawUp = input.runtimeStatus === "ready" && input.provisioning !== true
     ? await input.probeHealthz()
     : input.runtimeStatus === "ready";
   return {
-    ready: input.handoffReleased && openclawUp && brokerProfilesSettled && dashboardBridgeReady,
+    ready: input.handoffReleased && openclawUp && brokerProfilesSettled && dashboardBridgeReady && projectedTokenFresh,
     openclawUp,
     brokerProfilesSettled,
     dashboardBridgeReady,
+    projectedTokenFresh,
   };
 }
 
@@ -1104,6 +1148,7 @@ interface FleetReadinessInput {
   probeHealthz: () => Promise<boolean>;
   brokerProfilesSettled: () => boolean;
   dashboardBridgeReady: () => boolean;
+  projectedTokenFresh?: () => Promise<boolean>;
 }
 
 async function probeFleetReadiness(
@@ -1111,6 +1156,7 @@ async function probeFleetReadiness(
   handoffReleased: boolean,
   processSettled: boolean,
 ) {
+  const projectedTokenFresh = input.projectedTokenFresh ? await input.projectedTokenFresh() : true;
   return probeSurgeReadiness({
     runtimeStatus: input.runtime.status,
     handoffReleased,
@@ -1119,6 +1165,7 @@ async function probeFleetReadiness(
     probeHealthz: input.probeHealthz,
     brokerProfilesSettled: input.brokerProfilesSettled(),
     dashboardBridgeReady: input.dashboardBridgeReady(),
+    projectedTokenFresh,
   });
 }
 
@@ -1191,10 +1238,14 @@ export function createStartupReadinessHandler(input: {
         ? await input.prelaunchState()
         : "none";
       if (prelaunchState === "held" || prelaunchState === "hydrated") {
-        res.status(200).json({
-          ready: true, openclawUp: false,
+        const projectedTokenFresh = input.readiness.projectedTokenFresh
+          ? await input.readiness.projectedTokenFresh()
+          : true;
+        res.status(projectedTokenFresh ? 200 : 503).json({
+          ready: projectedTokenFresh, openclawUp: false,
           brokerProfilesSettled: input.readiness.brokerProfilesSettled(),
           dashboardBridgeReady: input.readiness.dashboardBridgeReady(),
+          projectedTokenFresh,
           runtimeStatus: input.readiness.runtime.status, prelaunchState,
         });
         return;
@@ -1617,6 +1668,115 @@ export function withGitKeyResync(
   };
 }
 
+function createReconcileEnsureSlug(params: {
+  opts: StartFleetOptions;
+  runtime: FleetRuntime;
+  canReconcile?: () => Promise<boolean>;
+  wrappedAdapter: UserLifecycleAdapter;
+  appliedFp: Map<string, string>;
+  desiredFp: Map<string, string>;
+  cloneRetry: Map<string, CloneRetryState>;
+  convergenceHooks: ConvergenceHooks;
+  readDesired: () => Promise<string[]>;
+  cancelPendingEviction: (slug: string) => void;
+  userSource: StartFleetOptions["readDesiredUsers"];
+  stampMounted: (uid: string, mounted: boolean) => Promise<void>;
+}) {
+  const {
+    opts,
+    runtime,
+    canReconcile,
+    wrappedAdapter,
+    appliedFp,
+    desiredFp,
+    cloneRetry,
+    convergenceHooks,
+    readDesired,
+    cancelPendingEviction,
+    userSource,
+    stampMounted,
+  } = params;
+  const openclawDir = opts.openclawDir ?? path.join(process.env.HOME ?? "/home/node", ".openclaw");
+  const importedRuntimeReady = async (slug: string): Promise<boolean> => {
+    if (fs.existsSync(path.join(openclawDir, activationManifestTarPath(slug)))) return false;
+    return importedRuntimeAccountsEnabled((await opts.rpc.configGet()).config, slug);
+  };
+  return (
+    slug: string,
+    evictionBatch: readonly string[],
+    pendingEvictions: () => readonly string[],
+  ) => runProvisioningWork({
+    provisioning: runtime,
+    onDeferredReleaseError: (error) => {
+      opts.log(
+        `[reconcile] provisioning lease release failed for ${slug}: ` +
+        `${error instanceof Error ? error.message : String(error)}`,
+      );
+    },
+    work: async (onWorkSettled) => {
+      if (canReconcile && !(await canReconcile())) return "noop";
+      wrappedAdapter.cancelPendingEviction?.(slug);
+      const uid = await wrappedAdapter.uidForSlug(slug);
+      if (!uid) throw new Error(`no user doc for assigned slug ${slug}`);
+      if (opts.readUserSnapshotForRuntimeReset || opts.acknowledgeRuntimeReset) {
+        if (!opts.readUserSnapshotForRuntimeReset || !opts.acknowledgeRuntimeReset) {
+          throw new Error("recovered runtime reset requires both snapshot read and acknowledgement");
+        }
+        await consumeRecoveredUserRuntimeReset({
+          gatewayId: opts.gatewayId,
+          uid,
+          slug,
+          openclawDir,
+          readSnapshot: opts.readUserSnapshotForRuntimeReset,
+          acknowledge: opts.acknowledgeRuntimeReset,
+          log: opts.log,
+        });
+      }
+      if (pendingCloneOnlyStale(appliedFp.get(slug), desiredFp.get(slug))) {
+        return ensureUserCheckoutsOnly(
+          wrappedAdapter,
+          { now: Date.now(), slug, desiredFingerprint: desiredFp.get(slug), prior: cloneRetry.get(slug) },
+          convergenceHooks,
+        );
+      }
+      if (pendingImportOnlyStale(appliedFp.get(slug), desiredFp.get(slug))) {
+        const outcome = await ensureImportedCheckoutsOnly(
+          wrappedAdapter,
+          {
+            now: Date.now(),
+            slug,
+            uid,
+            desiredFingerprint: desiredFp.get(slug),
+            prior: cloneRetry.get(slug),
+            stampMounted,
+            importedRuntimeReady: () => importedRuntimeReady(slug),
+          },
+          convergenceHooks,
+        );
+        if (outcome !== null) return outcome;
+      }
+      const readCurrentEvictionBatch = createCurrentEvictionBatchReader({
+        readDesired,
+        pendingEvictions,
+        cancelPendingEviction,
+      });
+      return mountUserWithPublication({
+        adapter: wrappedAdapter,
+        uid,
+        slug,
+        desiredFingerprint: desiredFp.get(slug),
+        prior: cloneRetry.get(slug),
+        options: reconcileAddUserOptions(
+          userSource !== undefined, evictionBatch, readCurrentEvictionBatch,
+        ),
+        hooks: convergenceHooks,
+        stampMounted,
+        onWorkSettled,
+      });
+    },
+  });
+}
+
 function startMaybeReconcileLoop(params: {
   provision: boolean;
   opts: StartFleetOptions;
@@ -1738,68 +1898,19 @@ function startMaybeReconcileLoop(params: {
       },
     } : {}),
     onPendingEvictionCancelled: cancelPendingEviction,
-    ensureSlug: async (
-      slug: string,
-      evictionBatch: readonly string[],
-      pendingEvictions: () => readonly string[],
-    ) => runProvisioningWork({
-      provisioning: runtime,
-      onDeferredReleaseError: (error) => {
-        opts.log(
-          `[reconcile] provisioning lease release failed for ${slug}: ` +
-          `${error instanceof Error ? error.message : String(error)}`,
-        );
-      },
-      work: async (onWorkSettled) => {
-        if (canReconcile && !(await canReconcile())) return "noop";
-        wrappedAdapter.cancelPendingEviction?.(slug);
-        const uid = await wrappedAdapter.uidForSlug(slug);
-        if (!uid) throw new Error(`no user doc for assigned slug ${slug}`);
-        if (opts.readUserSnapshotForRuntimeReset || opts.acknowledgeRuntimeReset) {
-          if (!opts.readUserSnapshotForRuntimeReset || !opts.acknowledgeRuntimeReset) {
-            throw new Error("recovered runtime reset requires both snapshot read and acknowledgement");
-          }
-          await consumeRecoveredUserRuntimeReset({
-            gatewayId: opts.gatewayId,
-            uid,
-            slug,
-            openclawDir: opts.openclawDir ?? path.join(process.env.HOME ?? "/home/node", ".openclaw"),
-            readSnapshot: opts.readUserSnapshotForRuntimeReset,
-            acknowledge: opts.acknowledgeRuntimeReset,
-            log: opts.log,
-          });
-        }
-        if (pendingCloneOnlyStale(appliedFp.get(slug), desiredFp.get(slug))) {
-          return ensureUserCheckoutsOnly(
-            wrappedAdapter,
-            {
-              now: Date.now(),
-              slug,
-              desiredFingerprint: desiredFp.get(slug),
-              prior: cloneRetry.get(slug),
-            },
-            convergenceHooks,
-          );
-        }
-        const readCurrentEvictionBatch = createCurrentEvictionBatchReader({
-          readDesired,
-          pendingEvictions,
-          cancelPendingEviction,
-        });
-        return mountUserWithPublication({
-          adapter: wrappedAdapter,
-          uid,
-          slug,
-          desiredFingerprint: desiredFp.get(slug),
-          prior: cloneRetry.get(slug),
-          options: reconcileAddUserOptions(
-            userSource !== undefined, evictionBatch, readCurrentEvictionBatch,
-          ),
-          hooks: convergenceHooks,
-          stampMounted,
-          onWorkSettled,
-        });
-      },
+    ensureSlug: createReconcileEnsureSlug({
+      opts,
+      runtime,
+      canReconcile,
+      wrappedAdapter,
+      appliedFp,
+      desiredFp,
+      cloneRetry,
+      convergenceHooks,
+      readDesired,
+      cancelPendingEviction,
+      userSource,
+      stampMounted,
     }),
     onEnsureError: (slug, message, error) => {
       if (isPermanentConfigPatchFailure(error)) {
@@ -1937,12 +2048,23 @@ const processReportFailures = createRepeatSquelch({ windowMs: 10 * 60_000 });
 
 export const OPENCLAW_PROCESS_REPORT_TIMEOUT_MS = 1_000;
 
+function freshRebuildProcessReport(state: SurgeOpenClawProcessGateState): OpenClawProcessReport | null {
+  return state.mode === "held" && state.phase === "held"
+    ? { state: "held", migrationId: state.migrationId ?? null }
+    : null;
+}
+
 export async function openclawProcessReport(input: {
   adapter: UserLifecycleAdapter;
   processGate: Pick<SurgeOpenClawProcessSupervisorClient, "status"> | null;
+  freshRebuildBuilder?: (slug: string) => boolean;
   log: (message: string) => void;
 }): Promise<OpenClawProcessReport | null> {
-  if (!input.processGate || configuredUserSlug(input.adapter) === null) return null;
+  if (!input.processGate) return null;
+  const configured = configuredUserSlug(input.adapter);
+  const claimed = configured ?? userClaimSlug();
+  const fresh = configured === null && claimed !== null && input.freshRebuildBuilder?.(claimed) === true;
+  if (!configured && !fresh) return null;
   let state: SurgeOpenClawProcessGateState;
   try {
     state = await input.processGate.status({ timeoutMs: OPENCLAW_PROCESS_REPORT_TIMEOUT_MS });
@@ -1952,6 +2074,7 @@ export async function openclawProcessReport(input: {
     if (admitted) input.log(`[fleet] OpenClaw supervisor did not answer: ${message}${admitted.note}`);
     return { state: "unavailable", migrationId: null };
   }
+  if (fresh) return freshRebuildProcessReport(state);
   const reported = await isolatedPrelaunchState(input.adapter, input.processGate, state);
   if (reported === "none") return null;
   return { state: reported, migrationId: state.migrationId ?? null };
@@ -2021,57 +2144,6 @@ function wrapAdapterWithRuntime(
       runtime.mountedCustomers = runtime.mountedCustomers.filter((s) => s !== slug);
     },
   };
-}
-
-
-// Every handler below proves a fleet-controller signature before it looks at the
-// path's gatewayId (rejectMisaddressedGateway), so an unsigned caller cannot use
-// the rejection to learn which gateway answers here.
-function registerMigrationRoutes(
-  app: express.Express,
-  migrationDeps: MigrationHandlerDeps,
-  processControlDeps: SurgeOpenClawProcessHandlerDeps,
-): void {
-  const quota = rateLimit({ windowMs: 60_000, limit: 1200, standardHeaders: "draft-7", legacyHeaders: false });
-  const restore = createRestoreHandler(migrationDeps);
-  app.post("/restore/:gatewayId", quota, restore);
-  app.post("/held-native-source-reconcile/:gatewayId", quota, createHeldNativeSourceReconcileHandler(migrationDeps));
-  app.post("/resume-restore/:gatewayId", quota, restore);
-  app.post("/target-import-hold/:gatewayId", quota, createTargetImportHoldWitnessHandler(migrationDeps));
-  app.post("/migration-progress/:gatewayId", quota, createMigrationProgressHandler(migrationDeps));
-  app.post("/resume/:gatewayId", quota, createResumeHandler(migrationDeps));
-  app.post("/scheduler/:gatewayId", quota, createSchedulerMigrationHandler(migrationDeps));
-  app.post("/scheduler-ready/:gatewayId", quota, createSchedulerReadyHandler(migrationDeps));
-  app.post("/schedules/:gatewayId", quota, createScheduleTransferHandler(migrationDeps));
-  app.post("/quiesce/:gatewayId", quota, createQuiesceHandler(migrationDeps));
-  app.post("/flush/:gatewayId", quota, createFlushHandler(migrationDeps));
-  app.post("/verify/:gatewayId", quota, createVerifyHandler(migrationDeps));
-  app.post("/export-paths/:gatewayId", quota, createExportPathsHandler(migrationDeps));
-  app.post("/source-activation-ready/:gatewayId", quota, createSourceActivationReadinessHandler(migrationDeps));
-  app.post(
-    "/export-activation-manifest/:gatewayId", quota,
-    createActivationManifestExportHandler(migrationDeps),
-  );
-  app.post("/prepare-import/:gatewayId", quota, createPrepareImportHandler(migrationDeps));
-  app.post("/activate-import/:gatewayId", quota, createActivateImportHandler(migrationDeps));
-  app.post("/prepare-rsync-import/:gatewayId", quota, createPrepareRsyncImportHandler(migrationDeps));
-  app.post("/push-rsync-state/:gatewayId", quota, createPushRsyncStateHandler(migrationDeps));
-  app.post("/finish-rsync-import/:gatewayId", quota, createFinishRsyncImportHandler(migrationDeps));
-  app.post("/abort-rsync-import/:gatewayId", quota, createAbortRsyncImportHandler(migrationDeps));
-  app.post(
-    "/hold-surge-openclaw/:gatewayId", quota,
-    createHoldSurgeOpenClawHandler(processControlDeps),
-  );
-  app.post(
-    "/resume-surge-openclaw/:gatewayId", quota,
-    createResumeSurgeOpenClawHandler(processControlDeps),
-  );
-  app.post(
-    "/unreserve-surge-openclaw/:gatewayId", quota,
-    createUnreserveSurgeOpenClawHandler(processControlDeps),
-  );
-  app.post("/complete-surge-handoff/:gatewayId", quota, createCompleteSurgeHandoffHandler(migrationDeps));
-  app.post("/unmount/:gatewayId", quota, createUnmountHandler(migrationDeps));
 }
 
 interface IsolatedSurgeGateWiring {
@@ -2164,6 +2236,91 @@ function releasedIsolatedTargetMatches(
 function reservedIsolatedTargetMatches(state: SurgeOpenClawProcessGateState, request: IsolatedSurgeTargetRequest): boolean {
   return state.role === "target" && state.migrationId === request.migrationId &&
     state.slug === request.slug && state.targetPodUid === request.targetPodUid;
+}
+
+export async function permitFreshBuilderRestore({ gate, request, assertHeldConfig, waitForNative, assertQuietConfig }: {
+  gate: Pick<SurgeOpenClawProcessSupervisorClient, "status" | "claimTargetCompletion" | "permit">;
+  request: IsolatedSurgeTargetRequest;
+  assertHeldConfig: () => Promise<void>;
+  waitForNative: () => Promise<void>;
+  assertQuietConfig?: () => Promise<void>;
+}): Promise<void> {
+  const state = await gate.status();
+  const released = state.role === "normal" && state.mode === "permitted" && releasedIsolatedTargetMatches(state, request);
+  if (state.podUid !== request.targetPodUid || (!released && !reservedIsolatedTargetMatches(state, request))) {
+    throw new Error("Fresh Builder restore does not own the target reservation");
+  }
+  if (state.mode === "held") {
+    await assertHeldConfig();
+    await gate.claimTargetCompletion(request);
+    await gate.permit(request);
+  }
+  await waitForNative();
+  if (!released) await assertQuietConfig?.();
+}
+
+type FreshBuilderProjectionScope = { migrationId: string; slug: string; assignmentEpoch?: number };
+
+type FreshBuilderResumeOptions = {
+  hasProjection: (scope: FreshBuilderProjectionScope) => boolean | Promise<boolean>;
+  ownPodUid: () => string;
+  gate: Pick<SurgeOpenClawProcessSupervisorClient, "status" | "claimTargetCompletion" | "permit" | "permitNormal" | "releaseTarget"> | null;
+  readiness: Pick<SurgeReadinessGate, "released" | "release">;
+  readServingAssignment?: (slug: string, assignmentEpoch: number) => Promise<boolean>;
+  assertHeldConfig: (slug: string) => Promise<void>;
+  waitForNative: () => Promise<void>;
+};
+
+async function ensureFreshBuilderProcess({
+  waitForNative, assertHeldConfig, gate, state, request, released, holdEffects,
+}: Pick<FreshBuilderResumeOptions, "waitForNative" | "assertHeldConfig"> & {
+  gate: NonNullable<FreshBuilderResumeOptions["gate"]>; state: SurgeOpenClawProcessGateState;
+  request: IsolatedSurgeTargetRequest; released: boolean; holdEffects: boolean;
+}): Promise<boolean> {
+  if (state.role === "target") {
+    const assertConfig = holdEffects ? () => assertHeldConfig(request.slug) : async () => {};
+    if (state.mode !== "held") await assertConfig();
+    await permitFreshBuilderRestore({ gate, request, assertHeldConfig: assertConfig, waitForNative });
+    return false;
+  }
+  if (state.mode === "held" && state.phase === "held") await gate.permitNormal();
+  await waitForNative();
+  return released;
+}
+
+export function createFreshBuilderResume(input: FreshBuilderResumeOptions) {
+  return async ({ migrationId, slug, phase, assignmentEpoch }: {
+    migrationId: string; slug: string; assignmentEpoch?: number; phase: "requires-explicit" | "ensure-process" | "continue-activation" | "publish";
+  }): Promise<boolean> => {
+    const { gate, readiness, readServingAssignment } = input;
+    if (!await input.hasProjection({ migrationId, slug, assignmentEpoch })) return false;
+    if (phase === "requires-explicit") return true;
+    const targetPodUid = input.ownPodUid();
+    const request = { targetPodUid, migrationId, slug };
+    const state = await gate?.status();
+    const matches = freshTargetProcessMatches(state, request);
+    const released = await readiness.released();
+    if (!gate || !matches) throw new Error("Fresh Builder readiness requires the exact restored target process");
+    if (assignmentEpoch === undefined || !await readServingAssignment?.(slug, assignmentEpoch)) throw new Error("Fresh Builder resume requires its serving assignment");
+    if (phase !== "publish") return ensureFreshBuilderProcess({
+      ...input, gate, state, request, released, holdEffects: phase === "ensure-process",
+    });
+    if (state.mode !== "permitted" || state.phase !== "running") throw new Error("Fresh Builder process is not ready");
+    if (state.role === "target") await gate.releaseTarget(request);
+    else if (!released) await readiness.release({ targetPodUid });
+    return true;
+  };
+}
+
+export function markRestoredBuilderProjection({ openclawDir, gatewayId, uid, slug, revision }: {
+  openclawDir: string; gatewayId: string; uid: string; slug: string; revision: string;
+}): void {
+  const claim = readUserClaim(openclawDir, gatewayId);
+  if (claim?.ownerUid !== uid || claim.builderSlug !== slug) {
+    throw new Error("Restored Builder claim is missing or no longer current");
+  }
+  readDurableConfigProjectionOmissions(openclawDir, slug, revision);
+  markUserClaimOverlayApplied(openclawDir, gatewayId, Date.now());
 }
 
 function settledUserCancellation(state: SurgeOpenClawProcessGateState): boolean {
@@ -2636,6 +2793,12 @@ export function createIsolatedSurgeGateWiring(input: IsolatedSurgeGateWiringOpti
 }
 
 
+function createProjectedTokenFreshnessProbe(): () => Promise<boolean> {
+  const tokenPath = process.env.OCTOGEE_API_SA_TOKEN_PATH?.trim();
+  if (!tokenPath) return () => Promise.resolve(true);
+  return () => isProjectedTokenFresh(tokenPath);
+}
+
 function bindSharedTargetImportPermit(adapter: { isIsolatedGateway?: () => boolean }, gatewayId: string) {
   return adapter.isIsolatedGateway?.() === true ? undefined : (slug: string) => readMigrationTargetImportPermit(gatewayId, slug);
 }
@@ -2659,6 +2822,9 @@ export async function startFleetController(
   const userProcessGate = adapter.isIsolatedGateway?.() === true
     ? opts.surgeOpenClawProcessGate ?? createSurgeOpenClawProcessSupervisorClient(openclawDir)
     : null;
+  const freshRebuildBuilder = (slug: string): boolean =>
+    process.env.OCTOGEE_DURABLE_REBUILD_HELD === "true" && userProcessGate !== null &&
+    wrappedAdapter.isConfiguredUser?.(slug) === true && isSystemConfigRuntimeProjection(openclawDir, slug);
   await clearInheritedUserMountProof(wrappedAdapter, userProcessGate, opts.log);
   const configuredUserAssigned = createConfiguredUserAssignmentMatcher(opts);
   const canReconcile = createConfiguredUserReconcileAdmission({
@@ -2689,6 +2855,7 @@ export async function startFleetController(
     probeHealthz,
     brokerProfilesSettled: () => brokerProfilesSettled,
     dashboardBridgeReady: () => probeDashboardBridge().ready,
+    projectedTokenFresh: createProjectedTokenFreshnessProbe(),
   };
   const waitForOpenClawUp = async (timeoutMs?: number): Promise<void> => {
     await waitForOpenClawHealthz({ probeHealthz, ...(timeoutMs === undefined ? {} : { timeoutMs }) });
@@ -2782,7 +2949,9 @@ export async function startFleetController(
         users: getMountObservedSlugs(adapter),
         migratingIn: adapter.listMigratingInSlugs?.() ?? [],
         configuredBuilder: (opts.configuredUserReport ?? configuredUserReport)(),
-        openclawProcess: await openclawProcessReport({ adapter: wrappedAdapter, processGate: userProcessGate, log: opts.log }),
+        openclawProcess: await openclawProcessReport({
+          adapter: wrappedAdapter, processGate: userProcessGate, freshRebuildBuilder, log: opts.log,
+        }),
       }),
       ...(isValidUsername(privateProjectCoachSlug) ? {
         privateProjectCoachWorkspace: fleetStatePrivateProjectAgentWorkspace(readOpenClawConfig(), openclawDir, privateProjectCoachSlug),
@@ -2830,6 +2999,12 @@ export async function startFleetController(
     waitForActiveProvisioningDrain: runtime.waitForProvisioningDrain,
     configuredUserAssigned,
   });
+  const hasFreshTargetProjection = async ({ slug, migrationId, assignmentEpoch }: FreshBuilderProjectionScope) => {
+    if (configuredUserSlug(wrappedAdapter) !== slug || !hasDurableConfigProjection(openclawDir, slug)) return false;
+    const claim = readUserClaim(openclawDir, opts.gatewayId);
+    return !!claim && await hasExactFreshRestoreMarker({ slug, migrationId, assignmentEpoch,
+      uid: claim.ownerUid, stateDir: resolveOpenClawStateDir() });
+  };
   const migrationDeps = {
     getHeldSourceKeeper: opts.getHeldSourceKeeper,
     readHeldSourceSnapshot: opts.readUserSnapshotForRuntimeReset,
@@ -2837,6 +3012,7 @@ export async function startFleetController(
     gatewayId: opts.gatewayId,
     adapter: wrappedAdapter,
     log: opts.log,
+    liveRosterAgentIds: async () => new Set(agentIdsFromConfig((await opts.rpc.configGet()).config)),
     readTargetImportPermit: bindSharedTargetImportPermit(wrappedAdapter, opts.gatewayId),
     getMountedUsers: () => runtime.mountedCustomers,
     sourceMountRefusal: (slug: string) => runtime.mountRefusal(slug),
@@ -2845,6 +3021,37 @@ export async function startFleetController(
     prepareSurgeTarget: surgeGate.prepareSurgeTarget,
     reserveSurgeTarget: surgeGate.reserveSurgeTarget,
     surgeTargetOpenClawHeld: surgeGate.surgeTargetOpenClawHeld,
+    supportsFreshTargetResume: async ({ slug, migrationId }: FreshBuilderProjectionScope) =>
+      freshRebuildBuilder(slug) || await hasFreshTargetProjection({ slug, migrationId }),
+    freshTargetResume: createFreshBuilderResume({
+      hasProjection: hasFreshTargetProjection,
+      ownPodUid: () => requireOwnPodUid("publish fresh target readiness"),
+      gate: userProcessGate, readiness: surgeReadiness, readServingAssignment: opts.readFreshTargetServing,
+      assertHeldConfig: assertHeldFreshConfig,
+      waitForNative: () => waitForOpenClawUp(USER_POST_START_HEALTH_TIMEOUT_MS),
+    }),
+    permitFreshRestoreTarget: async (request: IsolatedSurgeTargetRequest, restoredRevision?: string) => {
+      if (!userProcessGate || !freshRebuildBuilder(request.slug) ||
+          requireOwnPodUid("permit a fresh restore") !== request.targetPodUid) {
+        throw new Error("Fresh isolated restore has no matching process gate");
+      }
+      const assertConfig = async (restoredSlug?: string) => {
+        if (restoredRevision) readDurableConfigProjectionOmissions(openclawDir, request.slug, restoredRevision);
+        await assertHeldFreshConfig(restoredSlug);
+      };
+      await permitFreshBuilderRestore({
+        gate: userProcessGate, request,
+        assertHeldConfig: () => assertConfig(restoredRevision ? request.slug : undefined),
+        waitForNative: () => waitForOpenClawHealthz({
+          probeHealthz, probeAdmission: () => opts.rpc.configGet(), timeoutMs: MIGRATION_VERIFY_TIMEOUT_MS,
+        }),
+        assertQuietConfig: () => assertConfig(request.slug),
+      });
+    },
+    completeFreshBuilderProjection: (uid: string, slug: string, revision: string) => {
+      if (!freshRebuildBuilder(slug)) throw new Error("Restored Builder claim is missing or no longer current");
+      markRestoredBuilderProjection({ openclawDir, gatewayId: opts.gatewayId, uid, slug, revision });
+    },
     surgeSourceOpenClawHeld: (request: { migrationId: string; slug: string }) => userSourceOpenClawHeld(userProcessGate, request),
     surgeTargetLive: surgeGate.surgeTargetLive,
     admitLiveSurgeTarget: surgeGate.admitLiveSurgeTarget,
@@ -2863,6 +3070,7 @@ export async function startFleetController(
     publicKey: opts.publicKey,
     gatewayId: opts.gatewayId,
     configuredBuilder: (slug) => configuredUserSlug(wrappedAdapter) === slug,
+    freshRebuildBuilder,
     processGate: userProcessGate ?? undefined,
     unreserveConfiguredIsolatedTarget: surgeGate.unreserveSurgeTarget,
     waitForActiveProvisioningDrain: runtime.waitForProvisioningDrain,

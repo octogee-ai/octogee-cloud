@@ -1,6 +1,6 @@
 import express, { type RequestHandler } from "express";
 import request from "supertest";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { durableGatewayRoot } from "@octogee/core-testing/admin-fleet-route-app";
@@ -8,11 +8,14 @@ import type { FundedBudget } from "@octogee/core/model-broker/budget";
 import {
   createModelBrokerRailRegistry,
   operatorRail,
+  platformRailRegistry,
+  platformBalanceLedger,
   type ModelBrokerRail,
   type OwnerRailProfile,
 } from "@octogee/core/model-broker/rails";
 import { InMemoryModelBrokerUsageStore } from "@octogee/core/model-broker/usage";
 import type { UserAccount } from "@octogee/core/user-account";
+import type { HostedModelGrants } from "../lib/hosted-model-broker.js";
 import { NO_BROKER_RECORDS } from "../lib/broker-records.js";
 import { createByokBrokerRoutes } from "./byok-broker.js";
 
@@ -87,7 +90,7 @@ function account(meter: string): UserAccount {
   };
 }
 
-function server(meter: string, usage: InMemoryModelBrokerUsageStore) {
+function server(meter: string, usage: InMemoryModelBrokerUsageStore, hostedModelGrants?: HostedModelGrants) {
   const app = express();
   app.use(express.json());
   app.use(((req, _res, next) => {
@@ -105,13 +108,14 @@ function server(meter: string, usage: InMemoryModelBrokerUsageStore) {
     records: {
       ...NO_BROKER_RECORDS,
       accounts: {
-        get: async (uid) => (uid === UID ? account(meter) : null),
+        get: async (uid) => (uid === UID && !hostedModelGrants ? account(meter) : null),
         getMany: async () => new Map(),
         list: async () => new Map(),
       },
       usage,
     },
-    rails,
+    rails: hostedModelGrants ? platformRailRegistry() : rails,
+    hostedModelGrants,
     now: () => NOW,
     verifyOwnerWorkspaceTurn: async () => true,
   }));
@@ -203,5 +207,98 @@ describe("POST /internal/byok/agent-usage-status", () => {
       blocked: false,
       reason: "window_exhausted",
     });
+  });
+});
+
+it("uses a durable funded grant and its active unlock cap without account plan metadata", async () => {
+  const usage = new InMemoryModelBrokerUsageStore();
+  const fundedBudget: FundedBudget = {
+    ...budget,
+    unlockSchedule: [{ atMs: NOW - 3600, capUsd: 6 }, { atMs: NOW + 3600, capUsd: 8 }],
+  };
+  usage.fundedBudgetLedgers.set(budget.ledgerKey, {
+    ...budget.ledgerBinding,
+    ownerUid: UID,
+    chargeUsd: 4.9,
+    requestCount: 1,
+    totalTokens: 1,
+    updatedAt: NOW,
+    expiresAt: new Date(NOW + budget.ledgerRetentionMs),
+  });
+  const resolve = vi.fn<HostedModelGrants["resolve"]>().mockResolvedValue({
+    rail: "funded_budget",
+    fundedBudget,
+    limits: { spendWindowUsd: null, spendWeekUsd: null, requestsPerMinute: null },
+    policy: { freeTier: false, houseFallback: false },
+  });
+  const app = server("not-a-plan-source", usage, { resolve, mint: vi.fn() });
+  const response = await request(app).post("/internal/byok/agent-usage-status").send({ agentId: AGENT_ID }).expect(200);
+
+  expect(resolve).toHaveBeenCalledExactlyOnceWith({ gatewayId: GATEWAY_ID, ownerUid: UID, now: NOW });
+  expect(response.body.spend).toMatchObject({
+    rail: "funded_budget",
+    meter: { kind: "funded_budget", usedUsd: 4.9, availableUsd: 6, hardCapUsd: 8 },
+    throttle: { blocked: false },
+  });
+  resolve.mockRejectedValueOnce(new Error("grant not yet published"));
+  await request(app).post("/internal/byok/agent-usage-status").send({ agentId: AGENT_ID }).expect(503);
+});
+
+it("reports Free house-model spend windows at zero credit and a balance when credits arrive", async () => {
+  const usage = new InMemoryModelBrokerUsageStore();
+  const resolve = vi.fn<HostedModelGrants["resolve"]>().mockResolvedValue({
+    rail: "prepaid_balance",
+    limits: { spendWindowUsd: 2, spendWeekUsd: 20, requestsPerMinute: null },
+    policy: { freeTier: false, houseFallback: true },
+  });
+  const app = server("not-a-plan-source", usage, { resolve, mint: vi.fn() });
+  const read = () => request(app).post("/internal/byok/agent-usage-status").send({ agentId: AGENT_ID }).expect(200);
+  const before = await read();
+  expect(before.body.spend).toMatchObject({
+    meter: { kind: "spend_windows", window: { usedUsd: 0, limitUsd: 2 } },
+    throttle: { blocked: false, reason: "house_only" },
+  });
+
+  await usage.recordUsage({
+    eventId: "prior-house-charge", requestId: "prior", provider: "anthropic", gatewayId: GATEWAY_ID,
+    ownerUid: UID, model: "claude-sonnet-4-5", method: "POST", path: "/v1/messages", upstreamStatus: 200,
+    usage: { inputTokens: 1, outputTokens: 1, cacheCreationInputTokens: 0, cacheReadInputTokens: 0 },
+    chargeUsd: 2, now: NOW,
+  });
+
+  const free = await read();
+  expect(free.body.spend).toMatchObject({
+    meter: { kind: "spend_windows", window: { usedUsd: 2, limitUsd: 2 } },
+    throttle: { blocked: true, reason: "window_exhausted" },
+  });
+
+  usage.setBalance(platformBalanceLedger(UID), 3);
+  const prepaid = await read();
+  expect(prepaid.body.spend).toMatchObject({
+    meter: { kind: "balance", balanceUsd: 3 },
+    throttle: { blocked: false },
+  });
+
+  usage.setBalance(platformBalanceLedger(UID), 0);
+  resolve.mockResolvedValueOnce({
+    rail: "prepaid_balance",
+    limits: { spendWindowUsd: null, spendWeekUsd: null, requestsPerMinute: null },
+    policy: { freeTier: false, houseFallback: false },
+  });
+  const noFallback = await read();
+  expect(noFallback.body.spend).toMatchObject({
+    meter: { kind: "balance", balanceUsd: 0 },
+    throttle: { blocked: true, reason: "balance_exhausted" },
+  });
+
+  resolve.mockResolvedValueOnce({
+    rail: "prepaid_balance",
+    limits: { spendWindowUsd: null, spendWeekUsd: null, requestsPerMinute: null },
+    policy: { freeTier: false, houseFallback: true },
+  });
+  const unmetered = await read();
+  expect(unmetered.body.spend).toMatchObject({
+    meter: { kind: "unmetered" },
+    throttle: { blocked: false, reason: "house_only" },
   });
 });

@@ -1,0 +1,66 @@
+import { describe, expect, it } from "vitest";
+import { parse } from "yaml";
+
+import { findDoc, useUmbrellaChart } from "./helpers/umbrella-chart";
+
+const chart = useUmbrellaChart("octogee-mattermost-callback-router-");
+const DIGEST = `sha256:${"3".repeat(64)}`;
+
+const IMAGE = {
+  "mattermostCallbackRouter.image.repository": "registry.example/mattermost-callback-router",
+  "mattermostCallbackRouter.image.tag": "ccccccc",
+  "mattermostCallbackRouter.image.digest": DIGEST,
+};
+
+interface RouterContainer {
+  name: string;
+  image: string;
+  command?: string[];
+  args?: string[];
+  env: Array<{ name: string; value?: string; valueFrom?: { secretKeyRef?: { name: string; key: string } } }>;
+}
+
+function routerContainer(sets: Record<string, string> = IMAGE): RouterContainer {
+  const deployment = findDoc(chart.helmTemplate({ sets }), "Deployment", "mattermost-callback-router");
+  expect(deployment, "the callback router renders its Deployment").not.toBeNull();
+  const parsed = parse(deployment!) as { spec: { template: { spec: { containers: RouterContainer[] } } } };
+  return parsed.spec.template.spec.containers[0]!;
+}
+
+describe("the Mattermost callback router", () => {
+  it("runs its own image's entry point, not the gateway-edge image in a router mode", () => {
+    const container = routerContainer();
+
+    expect(container.image).toBe(`registry.example/mattermost-callback-router:ccccccc@${DIGEST}`);
+    expect(container.command).toBeUndefined();
+    expect(container.args).toBeUndefined();
+    expect(container.env.map((entry) => entry.name)).not.toContain("GATEWAY_EDGE_MODE");
+  });
+
+  it("signs with the agent-control-router private key", () => {
+    const key = routerContainer().env.find((entry) => entry.name === "AGENT_CONTROL_ROUTER_KEY");
+
+    expect(key?.valueFrom?.secretKeyRef).toEqual({ name: "agent-control-router", key: "secret" });
+  });
+
+  it("reads the VM routes table when the computer is enabled", () => {
+    const container = routerContainer({
+      ...IMAGE,
+      "global.computer.enabled": "true",
+      "global.computer.cidr": "10.8.0.0/16",
+      "global.computer.projectId": "example",
+      "global.computer.serviceAccountEmail": "vm@example.iam.gserviceaccount.com",
+      "global.computer.kubernetesApiHost": "10.0.0.1",
+      "global.computer.vmSpec.machineType": "n2-standard-2",
+      "global.computer.bridge.image.tag": "aaaaaaa",
+      "global.computer.bridge.image.digest": DIGEST,
+    });
+
+    expect(container.env).toContainEqual({ name: "GATEWAY_VM_ROUTES_FILE", value: "/etc/octogee/vm-routes/routes.json" });
+  });
+
+  it.each(["repository", "tag", "digest"])("stops at render when mattermostCallbackRouter.image.%s is empty", (field) => {
+    expect(() => chart.helmTemplate({ sets: { ...IMAGE, [`mattermostCallbackRouter.image.${field}`]: "" } }))
+      .toThrow(`mattermostCallbackRouter.image.${field} is required`);
+  });
+});

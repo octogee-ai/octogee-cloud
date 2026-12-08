@@ -7,7 +7,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { IMAGE_BUILDS, PLATFORM_CONTEXT, imagePlan } from "./image-build.mjs";
 import { gatewayBakePlan } from "./gateway-bake.mjs";
 
-export const PLATFORM_IMAGES = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "octogee-gateway", "octogee-gateway-builder", "vm-bridge", "provisioning-service"];
+export const PLATFORM_IMAGES = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "octogee-gateway", "octogee-gateway-builder", "vm-bridge", "provisioning-service", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"];
 export const PLATFORMS = ["linux/amd64", "linux/arm64"];
 export const SOURCE_REPOSITORY = "https://github.com/octogee-ai/octogee-cloud";
 export const CACHE_PREFIX = "octogee-cloud";
@@ -74,13 +74,42 @@ function checkContexts(name, contexts = {}) {
   if (outside.length) throw new Error(`${name} needs build contexts outside the platform tree: ${outside.join(", ")}`);
 }
 
-function cacheFor(cache, name, platform) {
-  if (cache !== "gha" || uncached.includes(name)) return {};
-  const scope = `${CACHE_PREFIX}-${name}-${platform.replace("/", "-")}`;
-  return { "cache-from": [`type=gha,scope=${scope}`], "cache-to": [`type=gha,scope=${scope},mode=max`] };
+function cacheFor(cache, name, platform, registry) {
+  const suffix = platform.replace("/", "-");
+  if (cache === "gha") {
+    if (uncached.includes(name)) return {};
+    const scope = `${CACHE_PREFIX}-${name}-${suffix}`;
+    return { "cache-from": [`type=gha,scope=${scope}`], "cache-to": [`type=gha,scope=${scope},mode=max`] };
+  }
+  if (cache === "registry") {
+    const ref = target => `type=registry,ref=${registry}/cache/openclaw-refresh-${target}-${suffix}:buildcache`;
+    const extraFrom = name === GATEWAY_BASE ? [ref("installer")] : [];
+    return { "cache-from": [ref(name), ...extraFrom], "cache-to": [`${ref(name)},mode=max`] };
+  }
+  return {};
 }
 
-function outputFor({ name, registry, push, load, tagPrefix, short }) {
+function resolvedBaseTags({ load, push, tagPrefix, baseTag, isolatedBaseTag }, wanted) {
+  if (!baseTag && !isolatedBaseTag) return {};
+  if (!load && !push) throw new Error("Base image tags require load or push");
+  if (!tagPrefix) throw new Error("A tag prefix is required to load or push tagged images");
+  const tags = {};
+  if (baseTag) {
+    if (!/^inputs-[a-f0-9]{64}$/.test(baseTag)) throw new Error("An immutable gateway base tag is required");
+    if (!wanted.has(GATEWAY_BASE)) throw new Error(`${GATEWAY_BASE} is not in this build plan`);
+    tags[GATEWAY_BASE] = baseTag;
+  }
+  if (isolatedBaseTag) {
+    if (!/^inputs-[a-f0-9]{64}-builder-[a-f0-9]{12}$/.test(isolatedBaseTag)) throw new Error("An immutable isolated gateway base tag is required");
+    if (baseTag && !isolatedBaseTag.startsWith(`${baseTag}-`)) throw new Error("Isolated gateway base tag must derive from the gateway base tag");
+    if (!wanted.has(ISOLATED_BASE)) throw new Error(`${ISOLATED_BASE} is not in this build plan`);
+    tags[ISOLATED_BASE] = isolatedBaseTag;
+  }
+  return tags;
+}
+
+function outputFor({ name, registry, push, load, tagPrefix, short, baseTags }) {
+  if (baseTags?.[name]) return { output: [load ? "type=docker" : "type=image,push=true"], tags: [`${tagPrefix}${name}:${baseTags[name]}`] };
   if (unpublished.includes(name)) return { output: ["type=cacheonly"] };
   if (load || push) {
     if (!tagPrefix) throw new Error("A tag prefix is required to load or push tagged images");
@@ -90,8 +119,9 @@ function outputFor({ name, registry, push, load, tagPrefix, short }) {
 }
 
 const planOptions = ({
-  registry, sha, platform, root = ".", context = root, load = false, push = false, tagPrefix = "", cache = "", images = imagesFor(platform),
-}) => ({ registry, sha, platform, root, context, load, push, tagPrefix, cache, images });
+  registry, sha, platform, root = ".", context = root, load = false, push = false, tagPrefix = "", cache = "",
+  baseTag = "", isolatedBaseTag = "", images = imagesFor(platform),
+}) => ({ registry, sha, platform, root, context, load, push, tagPrefix, cache, baseTag, isolatedBaseTag, images });
 
 const revisionLabel = sha => ({ labels: { "org.opencontainers.image.revision": sha } });
 
@@ -108,7 +138,7 @@ function bakeTarget(name, source, options) {
   if (definition.contexts && Object.keys(definition.contexts).length === 0) delete definition.contexts;
   if (!existsSync(join(root, definition.dockerfile))) throw new Error(`${name} has no Dockerfile at ${definition.dockerfile}`);
   return {
-    ...definition, context, platforms: [platform], ...outputFor({ ...options, name, short: sha.slice(0, 7) }), ...cacheFor(cache, name, platform),
+    ...definition, context, platforms: [platform], ...outputFor({ ...options, name, short: sha.slice(0, 7) }), ...cacheFor(cache, name, platform, options.registry),
     attest: ["type=provenance,disabled=true", "type=sbom,disabled=true"],
     labels: { ...definition.labels, "org.opencontainers.image.source": SOURCE_REPOSITORY },
   };
@@ -122,9 +152,10 @@ export function cloudBakePlan(input) {
   checkImages(images, platform);
   const wanted = new Set(images);
   for (const image of images) (stagesOf[image] ?? []).forEach(stage => wanted.add(stage));
+  const baseTags = resolvedBaseTags(options, wanted);
   const gateway = [...wanted].some(name => name.startsWith("octogee-gateway") || name === "gateway-edge") ? gatewayTargets(registry, sha, root, wanted) : {};
-  const target = Object.fromEntries([...wanted].map(name => [name, bakeTarget(name, sourceFor(name, gateway, options), options)]));
-  return { group: { default: { targets: images } }, target };
+  const target = Object.fromEntries([...wanted].map(name => [name, bakeTarget(name, sourceFor(name, gateway, options), { ...options, baseTags })]));
+  return { group: { default: { targets: [...Object.keys(baseTags), ...images] } }, target };
 }
 
 export function digestsFromMetadata(metadata, images = PLATFORM_IMAGES) {
@@ -175,6 +206,7 @@ const SERVICE_SOURCE_DIRS = { "fleet-controller": "fleet-controller", "gateway-e
 const SERVICE_PACKAGES = "fleet-controller|gateway-edge|llm-broker|octogee-api";
 const sourceOf = path => path.replace(/^[^/]+/, directory => SERVICE_SOURCE_DIRS[directory]);
 const sourceRules = [
+  [/(?:^|\/)octogee-api\/dist\/(octogee-api\/src\/project-home\/.+)$/, path => [sourceOf(path)]],
   [new RegExp(`(?:^|/)(?:${SERVICE_PACKAGES})/dist/((?:${SERVICE_PACKAGES})/src/.+?)(?:\\.d\\.ts|\\.js\\.map|\\.js)$`), path => [`${sourceOf(path)}.ts`, `${sourceOf(path)}.tsx`]],
   [new RegExp(`(?:^|/)((?:${SERVICE_PACKAGES})/src/.+)$`), path => [sourceOf(path)]],
   [/(?:^|\/)llm-broker\/dist\/(.+?)(?:\.d\.ts|\.js\.map|\.js)$/, path => [`llm-broker/src/${path}.ts`]],
@@ -263,6 +295,27 @@ function docker(args) {
   return result.stdout;
 }
 
+async function dockerAsync(args) {
+  // eslint-disable-next-line sonarjs/no-os-command-from-path -- docker is the build runner's own tool.
+  const child = spawn("docker", args, { stdio: ["ignore", "pipe", "inherit"] });
+  const stdout = collect(child.stdout);
+  await exited(child, `docker ${args.slice(0, 3).join(" ")}`);
+  return stdout();
+}
+
+async function mapConcurrent(items, limit, worker) {
+  const results = new Array(items.length);
+  let next = 0;
+  const runWorker = async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await worker(items[index], index);
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, runWorker));
+  return results;
+}
+
 function options(argv) {
   return Object.fromEntries(argv.filter(arg => arg.startsWith("--")).map(arg => {
     const [key, ...value] = arg.slice(2).split("=");
@@ -321,45 +374,57 @@ export function copyPublished({ registry, sha, platform, tagPrefix, manifest, im
   return { platform, images: digests };
 }
 
+export async function copyPublishedAsync({ registry, sha, platform, tagPrefix, manifest, images }) {
+  if (!tagPrefix) throw new Error("A tag prefix is required to copy published images");
+  const digests = resolvePublished({ registry, sha, platform, manifest, images });
+  await mapConcurrent(Object.entries(digests), 4, ([name, digest]) =>
+    dockerAsync(["buildx", "imagetools", "create", "--prefer-index=false", `--tag=${tagPrefix}${name}:${sha.slice(0, 7)}`, `${registry}/${name}@${digest}`]));
+  return { platform, images: digests };
+}
+
 const selectedImages = opts => (typeof opts.images === "string" ? { images: opts.images.split(",") } : {});
 
 async function tripwire(opts) {
   const root = opts.root ?? ".";
   const { platform, images: pushed } = JSON.parse(readFileSync(opts.digests, "utf8"));
-  const checked = [];
-  const failures = [];
-  for (const [name, digest] of Object.entries(pushed)) {
+  const outcomes = await mapConcurrent(Object.entries(pushed), 4, async ([name, digest]) => {
     const image = `${opts.registry}/${name}@${digest}`;
-    if (opts.pull === true && opts.buildkit !== true) docker(["pull", "--quiet", image]);
+    if (opts.pull === true && opts.buildkit !== true) await dockerAsync(["pull", "--quiet", image]);
     const paths = await (opts.buildkit === true ? buildkitImagePaths(image, platform) : imagePaths(image));
     const findings = productFindings(paths, path => existsSync(join(root, path)));
-    if (findings.length) failures.push(`${image} carries files that are not platform source:\n${findings.slice(0, 50).join("\n")}`);
-    checked.push(image);
-  }
+    return {
+      image,
+      failure: findings.length ? `${image} carries files that are not platform source:\n${findings.slice(0, 50).join("\n")}` : null,
+    };
+  });
+  const failures = outcomes.map(outcome => outcome.failure).filter(Boolean);
   if (failures.length) throw new Error(failures.join("\n"));
-  return { checked };
+  return { checked: outcomes.map(outcome => outcome.image) };
 }
 
-function publish(opts) {
+async function publish(opts) {
   const digests = readDigestDirectory(opts.digests);
-  for (const args of mergeCommands({ registry: opts.registry, sha: opts.sha, digests })) docker(args);
-  const indexes = Object.fromEntries(PLATFORM_IMAGES.map(name => [
-    name, JSON.parse(docker(["buildx", "imagetools", "inspect", `${opts.registry}/${name}:${opts.sha}`, "--format", "{{json .Manifest}}"])).digest,
-  ]));
-  return imageManifest({ registry: opts.registry, sha: opts.sha, digests, indexes });
+  await mapConcurrent(mergeCommands({ registry: opts.registry, sha: opts.sha, digests }), 4, args => dockerAsync(args));
+  const indexEntries = await mapConcurrent(PLATFORM_IMAGES, 4, async name => [
+    name, JSON.parse(await dockerAsync(["buildx", "imagetools", "inspect", `${opts.registry}/${name}:${opts.sha}`, "--format", "{{json .Manifest}}"])).digest,
+  ]);
+  return imageManifest({ registry: opts.registry, sha: opts.sha, digests, indexes: Object.fromEntries(indexEntries) });
 }
 
 const COMMANDS = {
   plan: opts => cloudBakePlan({
     registry: opts.registry, sha: opts.sha, platform: opts.platform, root: opts.root, context: opts.context ?? opts.root,
-    load: opts.load === true, push: opts.push === true, tagPrefix: opts["tag-prefix"], cache: opts.cache, ...selectedImages(opts),
+    load: opts.load === true, push: opts.push === true, tagPrefix: opts["tag-prefix"], cache: opts.cache,
+    baseTag: typeof opts["base-tag"] === "string" ? opts["base-tag"] : "",
+    isolatedBaseTag: typeof opts["isolated-base-tag"] === "string" ? opts["isolated-base-tag"] : "",
+    ...selectedImages(opts),
   }),
   digests: opts => {
     if (!PLATFORMS.includes(opts.platform)) throw new Error(`Unsupported platform: ${opts.platform}`);
     return { platform: opts.platform, images: digestsFromMetadata(JSON.parse(readFileSync(opts.metadata, "utf8")), selectedImages(opts).images ?? imagesFor(opts.platform)) };
   },
   resolve: opts => ({ platform: opts.platform, sha: opts.sha, images: resolvePublished({ registry: opts.registry, sha: opts.sha, platform: opts.platform, manifest: opts.manifest, ...selectedImages(opts) }) }),
-  copy: opts => copyPublished({ registry: opts.registry, sha: opts.sha, platform: opts.platform, tagPrefix: opts["tag-prefix"], manifest: opts.manifest, ...selectedImages(opts) }),
+  copy: opts => copyPublishedAsync({ registry: opts.registry, sha: opts.sha, platform: opts.platform, tagPrefix: opts["tag-prefix"], manifest: opts.manifest, ...selectedImages(opts) }),
   publish,
   tripwire,
 };

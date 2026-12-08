@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { BoundTenant } from "../lib/sa-to-tenant.js";
 import { createJournalFixtureStore, fixtureDocumentsAt, journalRowsAtPaths } from "@octogee/core-testing/journal-store";
 import { RecordingDocuments } from "../test-helpers/recording-documents.js";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 
 const bundle = {
   version: "v1", gatewayId: "b-x", namespace: "octogee-test", imageRepository: "r", imageTag: "t", desktop: "omarchy", init: null,
@@ -70,6 +70,24 @@ describe("POST /internal/fleet/vm-runtime", () => {
     expect(requested.body.homeCheckpoint).toEqual({ requestedAt: 50, completedAt: null });
   });
 
+  it("keeps the exact held candidate cold-boot bundle and suppresses every ordinary checkpoint request", async () => {
+    const root = { gatewayId: "b-x", gatewayClass: "isolated", desiredStatus: "running", desiredRelease: 1, latestRelease: 1,
+      ownerUid: "uid-bob", builderSlug: "bob" };
+    const candidate = { phase: "preparing", uid: "uid-bob", sourceGatewayId: "old-builder", sourceAssignmentEpoch: 3, instanceId: "4242",
+      targetRelease: { release: 1, payloadHash: "b".repeat(64), openclawSourceSha: "c".repeat(40) },
+      home: { projectId: "test", zone: "us-central1-a", name: "fresh-home", id: "772", sizeGb: 20, diskType: "pd-balanced",
+        source: "projects/test/zones/us-central1-a/disks/fresh-home" } };
+    const home = { checkpointRequestedAt: 5_000, durableRebuildCandidate: candidate };
+    const docs = { [BUNDLE]: bundle, [RUNTIME]: runtime({ vm: { instanceId: "4242" }, vmHome: home }), "gateways/b-x": root };
+    const exact = { ...vmBound, podName: "octogee-gateway-b-x-vm-4242" };
+    expect((await post(appWith(docs, exact)).expect(200)).body).toEqual({
+      bundle, homeCheckpoint: { requestedAt: null, completedAt: null, deferScheduled: true },
+    });
+    await post(appWith(docs, { ...exact, podUid: "9332" })).expect(403);
+    const restoreCheckpoint = { name: "20260905T101500Z.tar.gz", size: 2048, sha256: "a".repeat(64), instanceId: "previous", completedAt: 1000 };
+    await post(appWith({ ...docs, [RUNTIME]: runtime({ vm: { instanceId: "4242" }, vmHome: { ...home, restoreCheckpoint } }) }, exact)).expect(409);
+  });
+
   it("defers scheduled checkpoints for the exact owner activation until placement commits", async () => {
     const root = {
       gatewayId: "b-x", gatewayClass: "isolated", desiredStatus: "running", desiredRelease: 1, latestRelease: 1,
@@ -80,7 +98,7 @@ describe("POST /internal/fleet/vm-runtime", () => {
     const docs = { [BUNDLE]: bundle, [RUNTIME]: runtime({ vm: { instanceId: "4242" } }), "gateways/b-x": root };
     const lease = {
       leaseId: "bob-2", generation: 2, status: "activating", targetGatewayId: "b-x", sourceGatewayId: "shared-1",
-      builderSlug: "bob", activationOperationId: "builder-activate-b-x-g2",
+      builderSlug: "bob", sourceAssignmentEpoch: 4, activationOperationId: "builder-activate-b-x-g2",
     };
     const user = (gatewayId: string, activationLease: Record<string, unknown> = lease) => ({
       username: "bob", provisioning: { openclaw: { gatewayId, activationLease } },
@@ -98,6 +116,14 @@ describe("POST /internal/fleet/vm-runtime", () => {
     expect(heartbeat.documents.reads).not.toContain("users/uid-bob");
 
     expect(await signal({ "users/uid-bob": user("shared-1") })).toEqual(deferred);
+    const oldLease = { ...lease, builderSlug: undefined };
+    const sourcePath = "gateways/shared-1/assignments/uid-bob";
+    const source = { uid: "uid-bob", slug: "bob", gatewayId: "shared-1", source: "onboarding", state: "serving", epoch: 4 };
+    const oldOwner = { "users/uid-bob": user("shared-1", oldLease) };
+    expect(await signal(oldOwner)).toEqual(periodic);
+    expect(await signal({ ...oldOwner, [sourcePath]: source })).toEqual(deferred);
+    expect(await signal({ ...oldOwner, [sourcePath]: { ...source, epoch: 5 } })).toEqual(periodic);
+    expect(await signal({ ...oldOwner, [sourcePath]: { ...source, state: "quiescing" } })).toEqual(periodic);
     expect(await signal({ "users/uid-bob": user("shared-1", {
       ...lease, status: "provisioning", activationOperationId: undefined,
     }) })).toEqual(deferred);
@@ -114,6 +140,16 @@ describe("POST /internal/fleet/vm-runtime", () => {
       "gateways/b-x": { ...root, allocation: null },
       "users/uid-bob": user("shared-1"),
     })).toEqual(periodic);
+
+    const provisioning = appWith({
+      [BUNDLE]: bundle,
+      [RUNTIME]: runtime({ lifecycle: "provisioning", vm: { instanceId: "4242" } }),
+      "gateways/b-x": { ...root, allocation: null },
+    }, vmBound);
+    expect((await post(provisioning, { checkScheduledHomeCheckpoint: true }).expect(200)).body.homeCheckpoint).toEqual(deferred);
+    expect(provisioning.documents.reads).not.toContain("gateways/b-x");
+    expect(provisioning.documents.reads).not.toContain("users/uid-bob");
+
     const forced = appWith({
       ...docs,
       [RUNTIME]: runtime({ vm: { instanceId: "4242" }, vmHome: { checkpointRequestedAt: 50 } }),

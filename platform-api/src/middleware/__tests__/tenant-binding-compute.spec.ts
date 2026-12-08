@@ -8,7 +8,7 @@ import { K8S_SA_TOKEN_HEADER, createTenantBindingMetrics, createTenantBindingMid
 import { createGatewayCredentialAuth } from "../gateway-credential-auth.js";
 import { createTenantEnforcementMiddleware } from "../tenant-enforcement.js";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
-import { createFleetBrokerRoutes } from "../../routes/fleet-broker.js";
+import { createFleetBrokerRoutes } from "../../routes/fleet-broker/index.js";
 import type { ReviewResult, Reviewer } from "../../lib/token-review.js";
 
 const TOKEN = `${"a".repeat(24)}.${"b".repeat(24)}.${"c".repeat(24)}`;

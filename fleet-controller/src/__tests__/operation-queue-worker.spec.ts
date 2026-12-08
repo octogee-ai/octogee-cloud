@@ -1,3 +1,6 @@
+import { durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildRequest, reserveDurableRebuild,
+  saveDurableRebuild, setDurableRebuildSourceAdmission } from "@octogee/core/durable-user-rebuild";
+import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import type { FleetInformer, MirrorSubscriber } from "../fleet-informer.js";
 import type { DurableGateway } from "../converge-gateway.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -1280,8 +1283,9 @@ describe("verified user erasure completion", () => {
   it("trims the deletion job to its anonymous archive in the same transaction that scrubs the operation", async () => {
     const { db, store, documents } = createOperationsFixture({ "erase-1": erasure() }, { documents: {
       "customerDeletionJobs/del-1": {
-        version: 1, uid: "alice", slug: "alice", status: "hibernating", requestedBy: "alice", requestedAt: 1, eraseAfter: 2,
-        erasureOperationId: "erase-1", cleanupContext: { slug: "alice" }, stripeCustomerIds: ["cus_1"],
+        version: 1, uid: "alice", slug: "alice", status: "verified_pending_completion", requestedBy: "alice", requestedAt: 1, eraseAfter: 2,
+        erasureOperationId: "erase-1", archiveId: "archive-1", verifiedAt: 3,
+        cleanupContext: { slug: "alice" }, stripeCustomerIds: ["cus_1"],
         posthogErasure: { personUuids: ["person-1"], requestedPersonUuids: ["person-1"] },
       },
     } });
@@ -1289,7 +1293,8 @@ describe("verified user erasure completion", () => {
     await drainPendingOperationsOnce(buildDeps(db, { "erase-user": verified }));
 
     expect(documents.get("customerDeletionJobs/del-1")).toEqual({
-      version: 1, status: "verified", requestedAt: 1, eraseAfter: 2, archiveId: "archive-1", completedAt: expect.any(Number),
+      version: 1, status: "verified", requestedAt: 1, eraseAfter: 2, archiveId: "archive-1", verifiedAt: 3, completedAt: expect.any(Number),
+      verificationOwnerDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
     });
     const operation = store.get("erase-1")!;
     expect(operation.status).toBe("succeeded");
@@ -1309,6 +1314,81 @@ describe("verified user erasure completion", () => {
 });
 
 describe("claim admission fences", () => {
+  function plannedRebuildQueue() {
+    const id = "rebuild-test", uid = "uid-alice", slug = "alice", epoch = 4;
+    const from = "builder-from", to = "builder-to";
+    const cfg = "a".repeat(40), workspace = { workspace: "b".repeat(40) };
+    const schedule = { version: 1 as const, operationId: `mig-${id}`, agentIds: ["octogee-alice-coach"], jobs: [], scratch: [] };
+    const artifact = { imageRepository: "registry.example/gateway", imageTag: `abcdef0@sha256:${"c".repeat(64)}`, openclawSourceSha: "d".repeat(40) };
+    const targetRelease = { release: 1, openclawSourceSha: artifact.openclawSourceSha, payloadHash: releasePayloadHash(artifact) };
+    const home = (id: string, name: string) => ({ projectId: "project", zone: "zone", name, id, sizeGb: 20, diskType: "pd-ssd",
+      source: `projects/project/zones/zone/disks/${name}` });
+    const root = (gatewayId: string) => ({ gatewayId, gatewayClass: "isolated", imageProfile: "isolated", ownerUid: uid, builderSlug: slug,
+      createdAt: 1, createdBy: "test", updatedAt: 1, updatedBy: "test", configSchemaVersion: 1, sizingTier: "s", sizingProfile: "hobby" });
+    const writers = { source: { name: "from", zone: "zone", instanceId: "1" }, target: { name: "to", zone: "zone", instanceId: "2" } };
+    const runtime = (vm: typeof writers.source, state: string) => ({ runtime: "gce-vm", lifecycle: "serving",
+      heartbeat: { status: "ready", lastHeartbeatAt: Date.now(), mountedCustomers: [], openclawProcess: { state, migrationId: null } },
+      vm: { instanceId: vm.instanceId, instanceName: vm.name, zone: vm.zone, status: "RUNNING" } });
+    const queue = createOperationsFixture({
+      [id]: baseOp({ id, kind: "migrate-user", origin: "operator", input: { uid, userSlug: slug, fromGatewayId: from, toGatewayId: to,
+        source: "operator-durable-rebuild", durableRebuild: true, expectedSourceEpoch: epoch, sourceInstanceId: "1", targetInstanceId: "2",
+        targetRelease, approvedDurableInputs: { configRevision: cfg, workspaceCheckpoint: durableWorkspaceApprovalHash(workspace),
+          scheduleCheckpoint: durableScheduleApprovalHash(schedule), configOmissions: [], heldScheduleIds: [] } } }),
+    }, {
+      gateways: { [from]: root(from), [to]: root(to) },
+      runtimes: { [from]: runtime(writers.source, "serving"), [to]: { ...runtime(writers.target, "held"), vmHome: { durableRebuildCandidate: {
+        uid, sourceGatewayId: from, sourceAssignmentEpoch: epoch, targetRelease, phase: "preparing", home: home("3", "target-home"), instanceId: "2",
+      } } } },
+      users: { [uid]: { username: slug, provisioning: { status: "complete", homeDisk: home("1", "source-home"),
+        openclaw: { slug, status: "complete", gatewayId: from } } } },
+      documents: { [`gateways/${to}/releases/1`]: { gatewayId: to, release: 1, payload: artifact, payloadHash: targetRelease.payloadHash },
+        [`gateways/${from}/assignments/${uid}`]: { uid, slug, gatewayId: from, state: "serving", source: "migrate-user", epoch, createdAt: 1, updatedAt: 1 } },
+    });
+    const save = async (op: Operation, reserve: boolean) => {
+      const input = readDurableRebuildRequest(op);
+      const quiesceAt = Date.now();
+      await setDurableRebuildSourceAdmission(queue.db, input, writers.source, "quiescing", quiesceAt);
+      await queue.db.users.records.patch(uid, { workspaceCheckpoint: { gatewayId: from, assignmentEpoch: epoch, observedAt: quiesceAt, commits: workspace } });
+      await saveDurableRebuild(queue.db, input, { writers, disks: { sourceHomeDiskId: "1", sourceBootDiskId: "4", targetHomeDiskId: "3",
+        targetBootDiskId: "5" }, flushStartedAt: quiesceAt, systemConfigCommit: cfg, scheduleSnapshot: schedule }, Date.now());
+      if (reserve) await reserveDurableRebuild(queue.db, input, writers.source, Date.now());
+    };
+    return { ...queue, id, uid, from, to, epoch, save };
+  }
+
+  it.each(["saved", "reserved", "wrong instance", "foreign recovery", "runtime restart", "missing restore fence"] as const)(
+    "reclaims only an exactly owned %s planned restore", async scenario => {
+      const { db, id, uid, from, to, epoch, save } = plannedRebuildQueue();
+      const reserve = scenario !== "saved";
+      const retryPending = vi.fn<OperationHandler>(async op => {
+        await save(op, reserve);
+        return { success: false, rolledBack: false, steps: [], error: "durable rebuild pending: status 503",
+          output: { durableRebuildFencePending: true } };
+      });
+      await drainPendingOperationsOnce(buildDeps(db, { "migrate-user": retryPending }));
+      expect(retryPending).toHaveBeenCalledTimes(1);
+      const saved = await db.journal.operations.get(id);
+      expect(saved).toMatchObject({ status: "pending", attempts: 1, sourceRuntimeRecovery: { kind: "durable-rebuild" } });
+      expect(saved?.restoreAttempt?.phase).toBe(reserve ? "dispatched" : undefined);
+      await db.journal.operations.patch(id, { nextAttemptAt: Date.now() - 1 });
+      if (scenario === "wrong instance" || scenario === "foreign recovery") {
+        await db.users.records.setFence(uid, "computerRecovery", { operationId: scenario === "foreign recovery" ? "other" : id,
+          gatewayId: from, instanceId: scenario === "wrong instance" ? "wrong" : "1", assignmentEpoch: epoch });
+      }
+      if (scenario === "runtime restart") {
+        await db.gateways.roots.patch(from, { runtimeRestartFence: { attemptId: "other", gatewayId: from, kind: "process", phase: "dispatched", startedAt: 1 } });
+      }
+      if (scenario === "missing restore fence") await db.users.records.setFence(uid, "restoreFence", { clear: true });
+      const resumed = vi.fn<OperationHandler>(async () => ({ success: true, steps: [] }));
+      await drainPendingOperationsOnce(buildDeps(db, { "migrate-user": resumed }));
+      const allowed = scenario === "saved" || scenario === "reserved";
+      expect(resumed).toHaveBeenCalledTimes(allowed ? 1 : 0);
+      expect((await db.journal.operations.get(id))?.status).toBe(allowed ? "succeeded" : "pending");
+      expect(await db.gateways.assignments.get(from, uid)).toMatchObject({ state: "quiescing", epoch });
+      if (reserve) expect(await db.gateways.assignments.get(to, uid)).toMatchObject({ state: "migrating", epoch: epoch + 1 });
+    },
+  );
+
   it.each([
     ["another VM recovery owns the user", { users: { alice: { provisioning: { computerRecovery: { operationId: "recover-1" } } } } }],
     ["a gateway runtime restart outcome is unresolved", { gateways: { "shared-a": { gatewayId: "shared-a", gatewayClass: "shared",

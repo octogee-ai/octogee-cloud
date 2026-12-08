@@ -84,7 +84,7 @@ export interface SyncByotForUserDeps {
 }
 type SyncByotUserData = Parameters<typeof deriveDesiredByotState>[0];
 export declare function agentIdsForSlug(slug: string, config: unknown): string[];
-export declare const USER_APPROVED_PLUGINS: readonly ["mattermost", "anthropic", "memory-core", "octogee-chat-tools", "octogee-activity-tools", "octogee-connector-tools", "octogee-access-tools", "octogee-project-tools", "octogee-board-tools", "octogee-status-tools", "octogee-broker-tools", "octogee-ops-tools", "octogee-web-tools", "octogee-workspace-tools", "parallel", "openai"];
+export declare const USER_APPROVED_PLUGINS: readonly ["mattermost", "anthropic", "memory-core", "octogee-chat-tools", "octogee-activity-tools", "octogee-connector-tools", "octogee-access-tools", "octogee-project-tools", "octogee-board-tools", "octogee-status-tools", "octogee-broker-tools", "octogee-ops-tools", "octogee-web-tools", "octogee-workspace-tools", "parallel", "openai", "skill-workshop"];
 export type GatewayResolutionEnv = Readonly<Record<string, string | undefined>>;
 export declare function userSecurityProjectionReplacePaths(current: unknown): string[];
 export declare function userOauthRuntimeConfigPatch(current: unknown, slug: string, safeModelRef: string, opts?: {

@@ -78,7 +78,7 @@ spec:
     matchExpressions:
       - key: app
         operator: In
-        values: [cloud-sql-proxy, glm-controller, llm-broker, octogee-api, octogee-ops-agent, octogee-native-context-worker]
+        values: [cloud-sql-proxy, glm-controller, llm-broker, octogee-api]
   policyTypes: [Egress]
   egress:
     - to:
@@ -107,7 +107,7 @@ spec:
     matchExpressions:
       - key: app
         operator: In
-        values: [cloud-sql-proxy, gitea, glm-controller, llm-broker, mattermost, octogee-api, octogee-ops-agent, octogee-native-context-worker]
+        values: [cloud-sql-proxy, gitea, glm-controller, llm-broker, mattermost, octogee-api]
   policyTypes: [Egress]
   egress:
     - to:
@@ -141,7 +141,7 @@ spec:
             matchExpressions:
               - key: app
                 operator: In
-                values: [glm-controller, llm-broker, mattermost-callback-router, octogee-artifact-worker, octogee-gateway, octogee-vm-bridge]
+                values: [glm-controller, llm-broker, mattermost-callback-router, octogee-gateway, octogee-vm-bridge]
       ports:
         - protocol: TCP
           port: 3001
@@ -195,13 +195,6 @@ spec:
       ports:
         - protocol: TCP
           port: 3000
-    - to:
-        - podSelector:
-            matchLabels:
-              app: octogee-ops-agent
-      ports:
-        - protocol: TCP
-          port: 3010
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -279,6 +272,13 @@ spec:
       app: glm-controller
   policyTypes: [Ingress]
   ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app: octogee-product-api
+      ports:
+        - protocol: TCP
+          port: 8080
     - from:
         - ipBlock:
             cidr: 35.191.0.0/16

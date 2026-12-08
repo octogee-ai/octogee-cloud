@@ -4,7 +4,7 @@ import { useUmbrellaChart } from "./helpers/umbrella-chart";
 
 const chart = useUmbrellaChart("octogee-release-image-required-");
 
-const releaseImages = ["octogee-api", "llmBroker", "gateway-edge", "glm-controller", "mattermost"];
+const releaseImages = ["octogee-api", "llmBroker", "mattermostCallbackRouter", "glm-controller", "mattermost"];
 
 describe("platform chart without a release image", () => {
   it.each(releaseImages.flatMap((image) => ["tag", "digest"].map((field) => [image, field])))(

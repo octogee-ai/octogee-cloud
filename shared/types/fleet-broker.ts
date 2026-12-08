@@ -4,6 +4,7 @@ import type { ProjectAgentIdentity, ProjectAgentStatus } from "./project.js";
 import type { AssignmentState } from "./gateway-releases.js";
 import type { GatewayVmEgressState } from "./glm.js";
 import type { ProjectRepoSource } from "./project.js";
+import type { ContextFilePolicy, UserPolicy } from "./user-entitlements.js";
 
 export type FleetBrokerProvisioningStatus = "" | "provisioning" | "complete";
 export type FleetBrokerMattermostUpdate = Record<string, unknown>;
@@ -18,6 +19,7 @@ export interface FleetBrokerChannelBinding {
 export interface FleetBrokerProjectRestore {
   projectSlug: string;
   giteaRepoName: string | null;
+  giteaRepoId?: number;
   repoSource?: ProjectRepoSource | null;
   provisioningState?: string;
   // Owner-controlled checkout switch. Absent means enabled; only an explicit
@@ -149,6 +151,21 @@ export interface FleetBrokerNpmRegistryCredentials {
   expiresAt: string;
 }
 
+export const NPM_CACHE_CAPABILITY_AUDIENCE = "octogee-npm-cache-proxy";
+
+export interface NpmCacheCapabilitySubject {
+  gatewayId: string;
+  uid: string;
+  slug: string;
+  podUid: string;
+}
+
+export interface NpmCacheCapabilityAuthorization extends NpmCacheCapabilitySubject {
+  audience: typeof NPM_CACHE_CAPABILITY_AUDIENCE;
+  expiresAt: string;
+  maxRequests: number;
+}
+
 export interface FleetBrokerUserRuntimeReset {
   status: "pending";
   uid: string;
@@ -204,7 +221,15 @@ export interface FleetBrokerAgentAnchorMigration {
   sourceEpoch: number;
 }
 
+export interface FleetBrokerFreshRuntimeStoreRestore {
+  migrationId: string;
+  assignmentEpoch: number;
+  attemptId: string;
+}
+
 export interface FleetBrokerAgentAnchors {
+  freshRuntimeStoreState?: "new" | "staging" | "bound";
+  sourceAnchorFingerprints?: string[];
   sharedToShared?: true;
   builderToShared?: true;
   migration?: FleetBrokerAgentAnchorMigration;
@@ -270,6 +295,8 @@ export interface FleetBrokerPreStopFlushEvent {
 }
 
 export interface FleetBrokerUserRestoreAuthority {
+  freshRuntimeStores?: true;
+  expectedSystemConfigCommit?: string;
   uid: string;
   slug: string;
   gatewayId: string;
@@ -289,6 +316,8 @@ export interface FleetBrokerUserSnapshot {
   slug: string;
   contextTemplateKey: string;
   planInputs: Record<string, unknown>;
+  resolvedPolicy?: UserPolicy;
+  contextFilePolicy?: ContextFilePolicy;
   gatewayId: string;
   status: FleetBrokerProvisioningStatus;
   agentIds: string[];
@@ -328,4 +357,11 @@ export interface FleetBrokerUserSnapshot {
     byot?: { provider?: string; baseUrl?: string; model?: string };
     agentModels?: AgentModelSelections;
   };
+}
+
+export interface IsolatedConfigPreflightScope {
+  fromGatewayId: string;
+  sourceAssignmentEpoch: number;
+  targetInstanceId: string;
+  targetRelease: { release: number; openclawSourceSha: string; payloadHash: string };
 }

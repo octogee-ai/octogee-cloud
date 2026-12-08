@@ -11,7 +11,7 @@ import { FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
 
 const PRIVATE_KEY = FLEET_KEY_PAIR.privateKey;
 const PUBLIC_KEY = FLEET_KEY_PAIR.publicKey;
-const GATEWAY_ID = "user-ceckert-test";
+const GATEWAY_ID = "user-fixture-test";
 
 // The fleet controller scopes each pod-addressed signature to the gateway it addresses.
 function signForPod(jobId: string, rawBody: string, gatewayId: string = GATEWAY_ID): string {
@@ -56,13 +56,36 @@ beforeEach(() => { vi.stubEnv("POD_UID", "target-pod"); });
 afterEach(() => vi.unstubAllEnvs());
 
 describe("surge OpenClaw process control handlers", () => {
+  it("allows only a signed fresh candidate target reservation before the owner overlay exists", async () => {
+    const body = { migrationId: "fresh-rebuild", slug: "fixture-test", targetPodUid: "target-pod", receivingPodUid: "target-pod" };
+    const hydrate = vi.fn(async () => ({ ...GATE_STATE, ...gateRequest(body) }));
+    const hold = vi.fn();
+    const resume = vi.fn();
+    const deps = { publicKey: PUBLIC_KEY, gatewayId: GATEWAY_ID, configuredBuilder: () => false,
+      freshRebuildBuilder: (slug: string) => slug === body.slug,
+      processGate: { hold, resume, hydrate, unreserve: vi.fn(), finalizeTargetCancellation: vi.fn() } };
+    const reserved = { ...body, reserveTarget: true };
+    const res = response();
+    await createHoldSurgeOpenClawHandler(deps)(request(reserved, signForPod(body.migrationId, JSON.stringify(reserved))) as never, res as never, vi.fn());
+    expect(res.result().status).toBe(200);
+    expect(hydrate).toHaveBeenCalledWith(gateRequest(body));
+
+    for (const handler of [createHoldSurgeOpenClawHandler(deps), createResumeSurgeOpenClawHandler(deps)]) {
+      const denied = response();
+      await handler(request(body, signForPod(body.migrationId, JSON.stringify(body))) as never, denied as never, vi.fn());
+      expect(denied.result().status).toBe(409);
+    }
+    expect(hold).not.toHaveBeenCalled();
+    expect(resume).not.toHaveBeenCalled();
+  });
+
   it.each(["foreign", "missing"] as const)("refuses a signed hold at the wrong or unbound receiving allocation before gate effects: %s", async scenario => {
     const hold = vi.fn(async () => ({ ...GATE_STATE, role: "source" as const }));
     const drain = vi.fn();
     const handler = createHoldSurgeOpenClawHandler({ publicKey: PUBLIC_KEY, gatewayId: GATEWAY_ID,
       configuredBuilder: () => true, processGate: { hold, resume: vi.fn(), unreserve: vi.fn(), finalizeTargetCancellation: vi.fn() },
       waitForActiveProvisioningDrain: drain });
-    const body = { migrationId: "abandoned-target", slug: "ceckert-test", targetPodUid: "old-pod",
+    const body = { migrationId: "abandoned-target", slug: "fixture-test", targetPodUid: "old-pod",
       ...(scenario === "foreign" ? { receivingPodUid: "old-pod" } : {}) };
     const res = response();
     await handler(request(body, signForPod(body.migrationId, JSON.stringify(body))) as never, res as never, vi.fn());
@@ -76,12 +99,12 @@ describe("surge OpenClaw process control handlers", () => {
     const handler = createHoldSurgeOpenClawHandler({
       publicKey: PUBLIC_KEY,
       gatewayId: GATEWAY_ID,
-      configuredBuilder: (slug) => slug === "ceckert-test",
+      configuredBuilder: (slug) => slug === "fixture-test",
       processGate: { hold, resume: vi.fn(), unreserve: vi.fn(), finalizeTargetCancellation: vi.fn() },
     });
     const body = {
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
       receivingPodUid: "target-pod",
     };
@@ -111,13 +134,13 @@ describe("surge OpenClaw process control handlers", () => {
     const handler = createHoldSurgeOpenClawHandler({
       publicKey: PUBLIC_KEY,
       gatewayId: GATEWAY_ID,
-      configuredBuilder: (slug) => slug === "ceckert-test",
+      configuredBuilder: (slug) => slug === "fixture-test",
       processGate: { hold, resume: vi.fn(), unreserve: vi.fn(), finalizeTargetCancellation: vi.fn() },
       waitForActiveProvisioningDrain,
     });
     const body = {
       migrationId: "surge-gateway-source",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
       receivingPodUid: "source-pod",
     };
@@ -161,13 +184,13 @@ describe("surge OpenClaw process control handlers", () => {
     const handler = createHoldSurgeOpenClawHandler({
       publicKey: PUBLIC_KEY,
       gatewayId: GATEWAY_ID,
-      configuredBuilder: (slug) => slug === "ceckert-test",
+      configuredBuilder: (slug) => slug === "fixture-test",
       processGate: { hold, resume: vi.fn(), unreserve: vi.fn(), finalizeTargetCancellation },
       waitForActiveProvisioningDrain,
     });
     const body = {
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
       receivingPodUid: "target-pod",
     };
@@ -206,7 +229,7 @@ describe("surge OpenClaw process control handlers", () => {
     });
     const body = {
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
       receivingPodUid: "target-pod",
     };
@@ -233,12 +256,12 @@ describe("surge OpenClaw process control handlers", () => {
     const handler = createUnreserveSurgeOpenClawHandler({
       publicKey: PUBLIC_KEY,
       gatewayId: GATEWAY_ID,
-      configuredBuilder: (slug) => slug === "ceckert-test",
+      configuredBuilder: (slug) => slug === "fixture-test",
       processGate: { hold: vi.fn(), resume: vi.fn(), unreserve, finalizeTargetCancellation: vi.fn() },
     });
     const body = {
       migrationId: "surge-gateway-target",
-      slug: "ceckert-test",
+      slug: "fixture-test",
       targetPodUid: "target-pod",
       receivingPodUid: "target-pod",
     };

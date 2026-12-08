@@ -6,6 +6,7 @@ import {
   parseConcatenatedJson,
   renderDesktopNode,
   renderVmRuntimeBundle,
+  vmBuilderIdentityWithRebuildAllocation,
 } from "../lib/vm-runtime-bundle";
 
 const manifests = JSON.parse(
@@ -55,6 +56,55 @@ describe("helmTemplateArgsFromUpgradeArgs", () => {
       "--server-side=true", "--force-conflicts", "--take-ownership", "--wait", "--timeout=10m",
     ])).toEqual(["template", "octogee-gw-b-x", "/chart", "-n", "ns", "--set-string", "gatewayId=b-x"]);
     expect(() => helmTemplateArgsFromUpgradeArgs(["status", "x"])).toThrow(/upgrade --install/);
+  });
+});
+
+describe("signed VM allocation for durable rebuild", () => {
+  const identity = { ownerUid: "UidA", builderSlug: "mama" };
+  const allocation = { kind: "disposable-builder" as const, schemaVersion: 1 as const, leaseId: "lease-3",
+    generation: 3, claimedByUid: identity.ownerUid };
+  const root = { gatewayClass: "isolated" as const, ...identity, allocation };
+  const scope = { uid: identity.ownerUid, sourceGatewayId: "b-source", sourceAssignmentEpoch: 1, phase: "preparing" as const,
+    targetRelease: { release: 1, payloadHash: "a".repeat(64), openclawSourceSha: "b".repeat(40) } };
+
+  it("does not read or introduce an allocation into an already-running ordinary source bundle", async () => {
+    const readRoot = vi.fn(async () => root);
+    const before = await render({ builderIdentity: identity });
+    const builderIdentity = await vmBuilderIdentityWithRebuildAllocation({ identity, runtime: null, previous: before, readRoot });
+    await expect(render({ builderIdentity, previous: before })).resolves.toEqual(before);
+    expect(readRoot).not.toHaveBeenCalled();
+  });
+
+  it("keeps the prepared allocation across promotion, without adding one to pre-existing promoted bundles", async () => {
+    const readRoot = vi.fn(async () => root);
+    const allocated = { ...identity, leaseId: allocation.leaseId, generation: allocation.generation };
+    const runtime = { vmHome: { durableRebuildCandidate: { ...scope, phase: "promoted" as const, instanceId: "4343",
+      home: { projectId: "test", zone: "test-zone", name: "target-home", id: "888", sizeGb: 50, diskType: "pd-ssd" as const,
+        source: "projects/test/zones/test-zone/disks/target-home" } } } };
+    await expect(vmBuilderIdentityWithRebuildAllocation({ identity, runtime, previous: { builderIdentity: identity }, readRoot }))
+      .resolves.toEqual(identity);
+    expect(readRoot).not.toHaveBeenCalled();
+    const before = await render({ builderIdentity: allocated });
+    const builderIdentity = await vmBuilderIdentityWithRebuildAllocation({ identity, runtime, previous: before, readRoot });
+    expect(builderIdentity).toEqual(allocated);
+    await expect(render({ builderIdentity, previous: before })).resolves.toEqual(before);
+  });
+
+  it.each([{ leaseId: "old-lease" }, { generation: 2 }, { ownerUid: "UidB" }, { builderSlug: "foreign" }])(
+    "refuses a preparing candidate whose previously signed identity differs (%j)",
+    async changed => {
+      const previous = { builderIdentity: { ...identity, leaseId: allocation.leaseId, generation: allocation.generation, ...changed } };
+      await expect(vmBuilderIdentityWithRebuildAllocation({
+        identity, runtime: { vmHome: { durableRebuildCandidate: scope } }, previous, readRoot: async () => root,
+      })).rejects.toThrow("previously signed allocation");
+    },
+  );
+
+  it("refuses a preparing candidate with another owner's allocation", async () => {
+    await expect(vmBuilderIdentityWithRebuildAllocation({
+      identity, runtime: { vmHome: { durableRebuildCandidate: scope } }, previous: null,
+      readRoot: async () => ({ ...root, allocation: { ...allocation, claimedByUid: "UidB" } }),
+    })).rejects.toThrow("lacks its exact owned allocation");
   });
 });
 
@@ -136,6 +186,14 @@ describe("renderVmRuntimeBundle", () => {
     expect(bundle.init?.mounts).not.toContainEqual(projectMount);
     expect(Object.values(bundle.containers.map(container => container.env))).not.toContainEqual(expect.objectContaining({ GATEWAY_BUILDER_SLUG: expect.anything() }));
   });
+
+  it.each([{ generation: 3 }, { leaseId: "lease" }, { leaseId: "lease", generation: 0 }])(
+    "rejects a partial or invalid allocation before signing a VM bundle (%j)",
+    async allocation => {
+      const builderIdentity = { ownerUid: "UidA", builderSlug: "mama", ...allocation };
+      await expect(render({ builderIdentity })).rejects.toThrow("Invalid VM bundle user identity");
+    },
+  );
 
   it("renders a bundle without user identity when the gateway has none", async () => {
     const bundle = await render();

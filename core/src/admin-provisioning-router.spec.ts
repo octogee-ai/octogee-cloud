@@ -61,7 +61,7 @@ beforeEach(async () => {
     readToken: async () => "token",
     retry: { attempts: 1, baseDelayMs: 1, maxDelayMs: 1 },
   });
-  await client.putProvisioning("u1", SPEC);
+  await client.putProvisioning("u1", SPEC, { sourceRevision: "1" });
 });
 
 afterEach(async () => {

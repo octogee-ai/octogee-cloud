@@ -172,6 +172,8 @@ export type GatewayVmRuntimeVolume = {
 export interface RuntimeUserIdentity {
     ownerUid: string;
     builderSlug: string;
+    leaseId?: string;
+    generation?: number;
 }
 export declare function isRuntimeUserIdentity(value: unknown): value is RuntimeUserIdentity;
 export interface GatewayVmRuntimeBundle {
@@ -281,6 +283,7 @@ export declare const GATEWAY_DESKTOP_NODE_IDENTITY_DIR = "/run/octogee/desktop-n
 export declare const GATEWAY_DESKTOP_NODE_IDENTITY_PATH = "/run/octogee/desktop-node-identity/identity.json";
 export declare const GATEWAY_DESKTOP_NODE_NAME = "octogee-desktop";
 export declare const GATEWAY_DESKTOP_RUNTIME_DIR = "/run/user/1000";
+export declare const GATEWAY_HOST_DESKTOP_AUTH_DIR = "/run/octogee-desktop-vnc";
 export declare function gatewayVmInstanceName(environment: string, ownerUid: string): string;
 export interface GatewayModelBrokerLimits {
     spendWindowUsd?: number | null;

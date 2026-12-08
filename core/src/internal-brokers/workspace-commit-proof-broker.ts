@@ -1,4 +1,5 @@
 import type { Request } from "express";
+import { parseCheckoutRepository, type CheckoutRepository } from "@octogee/shared/types/project";
 import { sidecarBrokerHeaders } from "../internal-fetch.js";
 
 import { internalFetch } from "../internal-fetch.js";
@@ -35,7 +36,7 @@ export async function verifyWorkspaceCommitProofViaBroker(
   req: Request,
   target: WorkspaceCommitProofTarget,
   env: Record<string, string | undefined> = process.env,
-): Promise<boolean> {
+): Promise<CheckoutRepository | null> {
   const baseUrl = trimBaseUrl(requiredEnv("WORKSPACE_COMMIT_PROOF_BROKER_URL", env));
   const gatewayId = requiredEnv("GATEWAY_ID", env);
   const res = await internalFetch(
@@ -57,9 +58,11 @@ export async function verifyWorkspaceCommitProofViaBroker(
       }),
     },
   );
-  if (res.status === 403) return false;
-  if (res.status !== 204) {
+  if (res.status === 403) return null;
+  if (res.status !== 200) {
     throw new WorkspaceCommitProofBrokerError(res.status, `proof broker HTTP ${res.status}`);
   }
-  return true;
+  const repository = parseCheckoutRepository(((await res.json()) as { repository?: unknown } | null)?.repository);
+  if (!repository) throw new WorkspaceCommitProofBrokerError(res.status, "proof broker returned no checkout repository");
+  return repository;
 }

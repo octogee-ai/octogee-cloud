@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { SCHEDULE_TRANSFERS_SUBCOLLECTION } from "@octogee/shared/types/fleet-controller";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { releaseAbandonedSchedulerHandoffs } from "../scheduler-handoff-release.js";
 
@@ -19,7 +20,7 @@ describe("abandoned forward migration fences", () => {
     const scheduler = vi.fn();
     const transaction = vi.spyOn(store, "transaction");
     expect(await releaseAbandonedSchedulerHandoffs({
-      store, gatewayExists: vi.fn(async () => true), scheduler, log: vi.fn(), now: () => 1000,
+      store, gatewayExists: vi.fn(async () => true), migrationIdForOperation: id => `mig-${id}`, scheduler, log: vi.fn(), now: () => 1000,
     })).toEqual({ released: 0 });
     expect(scheduler).not.toHaveBeenCalled();
     expect(transaction).not.toHaveBeenCalled();
@@ -39,7 +40,7 @@ describe("abandoned forward migration fences", () => {
       const scheduler = vi.fn();
       const log = vi.fn();
       const result = await releaseAbandonedSchedulerHandoffs({
-        store: createDocumentFixtureStore(records), gatewayExists: async id => liveGateways.includes(id), scheduler, log, now: () => 2000,
+        store: createDocumentFixtureStore(records), gatewayExists: async id => liveGateways.includes(id), migrationIdForOperation: id => `mig-${id}`, scheduler, log, now: () => 2000,
       });
       return { result, scheduler, log };
     };
@@ -68,6 +69,85 @@ describe("abandoned forward migration fences", () => {
     });
   });
 
+  describe("a failed shared move restored to serving on the original source", () => {
+    const operationPath = "glmOperations/move";
+    const sourcePath = "gateways/shared-old/assignments/alice";
+    const receiptPath = `users/alice/${SCHEDULE_TRANSFERS_SUBCOLLECTION}/mig-move`;
+    const restoredRecords = (): Record<string, Record<string, unknown>> => ({
+      [operationPath]: {
+        kind: "migrate-user", status: "failed", completedAt: 1200, schedulerHandoffReleased: false,
+        schedulerHandoff: {
+          migrationId: "mig-move:scheduler:1:claim:500", uid: "alice", slug: "alice", scheduleTransfer: true,
+          fromGatewayId: "shared-old", toGatewayId: "shared-new",
+          forwardRecovery: { schemaVersion: 1, phase: "source-flushed", sourceEpoch: 15 },
+        },
+        input: { uid: "alice", userSlug: "alice", fromGatewayId: "shared-old", toGatewayId: "shared-new" },
+      },
+      "gateways/shared-old": { gatewayId: "shared-old", gatewayClass: "shared", desiredRelease: 1, latestRelease: 1, desiredStatus: "running" },
+      "users/alice": { provisioning: { openclaw: { slug: "alice", gatewayId: "shared-old" } } },
+      [receiptPath]: {
+        migrationId: "mig-move", slug: "alice", sourceGatewayId: "shared-old", targetGatewayId: "shared-new",
+        records: [], skipped: [], snapshotAt: 900, restoredTo: "shared-old", restoredAt: 1250,
+      },
+      [sourcePath]: {
+        uid: "alice", slug: "alice", gatewayId: "shared-old", source: "onboarding", epoch: 15,
+        state: "serving", updatedByOperationId: "move", updatedAt: 1300,
+      },
+    });
+    const reconcile = async (records: Record<string, Record<string, unknown>>) => {
+      const scheduler = vi.fn();
+      const result = await releaseAbandonedSchedulerHandoffs({
+        store: createDocumentFixtureStore(records), gatewayExists: async id => id === "shared-old",
+        migrationIdForOperation: id => `mig-${id}`, scheduler, log: vi.fn(), now: () => 2000,
+      });
+      expect(scheduler).not.toHaveBeenCalled();
+      return result;
+    };
+
+    it("acknowledges only the handoff and can repeat without changing history", async () => {
+      const records = restoredRecords();
+      const before = structuredClone(records);
+      expect(await reconcile(records)).toEqual({ released: 1 });
+      expect(records).toEqual({
+        ...before, [operationPath]: { ...before[operationPath], schedulerHandoffReleased: true, schedulerHandoffReleasedAt: 2000 },
+      });
+      expect(await reconcile(records)).toEqual({ released: 0 });
+    });
+
+    it.each([
+      ["source still quiescing", { state: "quiescing" }],
+      ["another operation owns the serving assignment", { updatedByOperationId: "other" }],
+      ["serving assignment belongs to a different epoch", { epoch: 16 }],
+      ["source assignment predates failure", { updatedAt: 1199 }],
+    ])("keeps the handoff pending when %s", async (_description, assignment) => {
+      const records = restoredRecords();
+      Object.assign(records[sourcePath], assignment);
+      expect(await reconcile(records)).toEqual({ released: 0 });
+      expect(records[operationPath].schedulerHandoffReleased).toBe(false);
+    });
+
+    it("leaves the handoff pending when the canonical schedule receipt is missing", async () => {
+      const records = restoredRecords();
+      delete records[receiptPath];
+      expect(await reconcile(records)).toEqual({ released: 0 });
+      expect(records[operationPath].schedulerHandoffReleased).toBe(false);
+    });
+
+    it.each([
+      ["awaiting restore", undefined, 0],
+      ["restored to the target", "shared-new", 0],
+      ["restored to the source", "shared-old", 1],
+    ])("checks the canonical schedule receipt when it is %s", async (_description, restoredTo, released) => {
+      const records = restoredRecords();
+      records[receiptPath] = {
+        migrationId: "mig-move", slug: "alice", sourceGatewayId: "shared-old", targetGatewayId: "shared-new",
+        records: [], skipped: [], snapshotAt: 900, ...(restoredTo ? { restoredTo, restoredAt: 1250 } : {}),
+      };
+      expect(await reconcile(records)).toEqual({ released });
+      expect(records[operationPath].schedulerHandoffReleased).toBe(released === 1);
+    });
+  });
+
   it("keeps releasing other handoffs when one operation's records are malformed", async () => {
     const handoff = (uid: string) => ({ migrationId: `mig-${uid}`, fromGatewayId: "shared-a", toGatewayId: "shared-b", uid, slug: uid });
     const records: Record<string, Record<string, unknown>> = {
@@ -81,7 +161,7 @@ describe("abandoned forward migration fences", () => {
     };
     const log = vi.fn();
     expect(await releaseAbandonedSchedulerHandoffs({
-      store: createDocumentFixtureStore(records), gatewayExists: async () => true, scheduler: vi.fn(), log, now: () => 1000,
+      store: createDocumentFixtureStore(records), gatewayExists: async () => true, migrationIdForOperation: id => `mig-${id}`, scheduler: vi.fn(), log, now: () => 1000,
     })).toEqual({ released: 1 });
     expect(records["glmOperations/never-held"]).toMatchObject({ schedulerHandoffReleased: true, schedulerHandoffReleasedAt: 1000 });
     expect(records["glmOperations/committed"]).toMatchObject({ status: "failed", schedulerHandoffReleased: false });

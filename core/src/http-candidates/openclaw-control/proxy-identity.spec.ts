@@ -116,7 +116,7 @@ async function mockGateway(
 
 function identityFor(gateway: MockGateway, env: NodeJS.ProcessEnv = {}) {
   return createOpenClawControlProxyIdentity({
-    env: { OPENCLAW_CONTROL_IDENTITY: "per-user", OPENCLAW_GATEWAY_TOKEN: "pod-secret", API_PUBLIC_URL: "https://api-test.octogee.com/", ...env },
+    env: { OPENCLAW_CONTROL_IDENTITY: "per-user", OPENCLAW_GATEWAY_TOKEN: "pod-secret", API_PUBLIC_URL: "https://api-test.example.com/", ...env },
     upstreamBase: () => gateway.base,
     timeoutMs: 2_000,
     podAddress: () => "10.8.0.4",
@@ -136,7 +136,7 @@ describe("OpenClaw control proxy identity", () => {
     const key = `agent:octogee-alice-coach:mattermost:group:${"a".repeat(26)}`;
     const load = vi.fn(async () => [{ key, displayName: "General" }]);
     const identity = createOpenClawControlProxyIdentity({
-      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", API_PUBLIC_URL: "https://api-test.octogee.com" }, upstreamBase: () => gateway.base,
+      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", API_PUBLIC_URL: "https://api-test.example.com" }, upstreamBase: () => gateway.base,
       podAddress: () => "10.8.0.4", loadChannelMemberships: load,
       loadAppearance: async () => ({ displayName: null, avatar: null }),
     });
@@ -172,7 +172,7 @@ describe("OpenClaw control proxy identity", () => {
   it("preserves the initialized owner when first encountered as a chat author and after native edits", async () => {
     const gateway = await mockGateway([{ id: "owner-profile", aliases: ["owner"], role: "admin" }]);
     const identity = createOpenClawControlProxyIdentity({
-      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", API_PUBLIC_URL: "https://api-test.octogee.com" },
+      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", API_PUBLIC_URL: "https://api-test.example.com" },
       upstreamBase: () => gateway.base, podAddress: () => "10.8.0.4",
       loadAppearance: async () => ({ displayName: "Owner", avatar: null }),
       loadChatAppearance: async () => ({ uid: "owner", username: "owner", mattermostUserId: "m".repeat(26), appearance: { displayName: "Owner", avatar: null } }),
@@ -189,7 +189,7 @@ describe("OpenClaw control proxy identity", () => {
     const gateway = await mockGateway([{ id: "author-profile", aliases: ["uid-author"], role: "member", displayName: "Author" }]);
     const read = vi.fn(async () => Buffer.from("avatar"));
     const identity = createOpenClawControlProxyIdentity({
-      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", API_PUBLIC_URL: "https://api-test.octogee.com" },
+      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", API_PUBLIC_URL: "https://api-test.example.com" },
       upstreamBase: () => gateway.base, podAddress: () => "10.8.0.4",
       loadChatAppearance: async () => ({ uid: "uid-author", username: "builder-slug", mattermostUserId: "m".repeat(26), appearance: { displayName: "Author", avatar: { revision: "one", read } } }),
     });
@@ -207,7 +207,7 @@ describe("OpenClaw control proxy identity", () => {
     const appearance = { displayName: "Chris", avatar: { revision: "upload-1", read } };
     const loadAppearance = vi.fn(async () => appearance);
     const identity = createOpenClawControlProxyIdentity({
-      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", API_PUBLIC_URL: "https://api-test.octogee.com" },
+      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", API_PUBLIC_URL: "https://api-test.example.com" },
       upstreamBase: () => gateway.base, podAddress: () => "10.8.0.4", loadAppearance,
     });
     await identity.syncProfile(helper);
@@ -232,7 +232,7 @@ describe("OpenClaw control proxy identity", () => {
   it("refreshes appearance without reassigning roles on an established connection", async () => {
     const gateway = await mockGateway([{ id: "person", aliases: ["uid-helper"], role: "member" }]);
     const identity = createOpenClawControlProxyIdentity({
-      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", API_PUBLIC_URL: "https://api-test.octogee.com" },
+      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", API_PUBLIC_URL: "https://api-test.example.com" },
       upstreamBase: () => gateway.base, podAddress: () => "10.8.0.4",
       loadAppearance: async () => ({ displayName: "Chris", avatar: null }),
     });
@@ -245,7 +245,7 @@ describe("OpenClaw control proxy identity", () => {
     const gateway = await mockGateway();
     const loadAppearance = vi.fn(async (session: { uid: string }) => ({ displayName: session.uid, avatar: null }));
     const identity = createOpenClawControlProxyIdentity({
-      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", API_PUBLIC_URL: "https://api-test.octogee.com" },
+      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", API_PUBLIC_URL: "https://api-test.example.com" },
       upstreamBase: () => gateway.base, podAddress: () => "10.8.0.4", loadAppearance,
     });
     await Promise.all([identity.syncProfile(helper), identity.syncProfile(helper),
@@ -258,7 +258,7 @@ describe("OpenClaw control proxy identity", () => {
     const gateway = await mockGateway([{ id: "person", aliases: ["uid-helper"], role: "admin" }]);
     const read = vi.fn(async () => Buffer.from("avatar"));
     const identity = createOpenClawControlProxyIdentity({
-      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", API_PUBLIC_URL: "https://api-test.octogee.com" },
+      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", API_PUBLIC_URL: "https://api-test.example.com" },
       upstreamBase: () => gateway.base, podAddress: () => "10.8.0.4",
       loadAppearance: async () => ({ displayName: null, avatar: { revision: "one", read } }),
     });
@@ -272,9 +272,9 @@ describe("OpenClaw control proxy identity", () => {
 
   it("uses the configured API origin for user and service connections", async () => {
     const identity = identityFor(await mockGateway());
-    expect(identity.serviceHeaders().origin).toBe("https://api-test.octogee.com");
+    expect(identity.serviceHeaders().origin).toBe("https://api-test.example.com");
     expect(identity.userHeaders(helper, { socket: { remoteAddress: "10.1.2.3" } as never }).origin)
-      .toBe("https://api-test.octogee.com");
+      .toBe("https://api-test.example.com");
   });
 
   it("preserves native role changes, including an explicit default, on reconnect", async () => {
@@ -289,7 +289,7 @@ describe("OpenClaw control proxy identity", () => {
   });
   it("keeps devices stable across native role changes and leaves scope capping to OpenClaw", () => {
     const identity = createOpenClawControlProxyIdentity({
-      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", OPENCLAW_GATEWAY_TOKEN: "pod-secret", API_PUBLIC_URL: "https://api.octogee.com" },
+      env: { OPENCLAW_CONTROL_IDENTITY: "per-user", OPENCLAW_GATEWAY_TOKEN: "pod-secret", API_PUBLIC_URL: "https://api.example.com" },
       upstreamBase: () => new URL("http://127.0.0.1:18789"),
     });
     expect(identity.deviceIdentity(helper)).toEqual(identity.deviceIdentity(helper));

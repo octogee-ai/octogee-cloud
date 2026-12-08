@@ -12,14 +12,65 @@ import {
   operation,
   placedUser,
   restoreRecoveryFleet,
+  release,
   send,
   servingSharedGateway,
   sourceRecoveryFleet,
   type ChangingRequest,
   type Seed,
 } from "@octogee/core-testing/admin-dry-run-app";
+import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
+import { continuousPlacementMigrationOperationId } from "./placement-migrations.js";
 import { FIXTURE_SIZING_PROFILES } from "@octogee/core-testing/journal-store";
 import { PARKED_OPERATION_WAITING_ON } from "./operation-stall-park.js";
+
+const compensatedScope = { uid: "uid-retry", builderSlug: "retry", fromGatewayId: "shared-a",
+  toGatewayId: "shared-b", sourceAssignmentEpoch: 1 };
+const compensatedId = continuousPlacementMigrationOperationId(compensatedScope);
+const sharedRetryPath = `/operations/${compensatedId}/retry-shared-rebuild`;
+function compensatedSharedFleet(): Seed {
+  const { uid, builderSlug, fromGatewayId, toGatewayId, sourceAssignmentEpoch } = compensatedScope;
+  const now = Date.now();
+  const source = servingSharedGateway(fromGatewayId), target = servingSharedGateway(toGatewayId);
+  const artifact = (digest: string, sha: string) => ({ imageRepository: "registry.example/gateway",
+    imageTag: `abcdef0@sha256:${digest.repeat(64)}`, openclawSourceSha: sha.repeat(40) });
+  const sourcePayload = artifact("a", "c"), targetPayload = artifact("b", "d");
+  const witness = (payload: ReturnType<typeof artifact>) => ({ release: 1, payloadHash: releasePayloadHash(payload),
+    openclawSourceSha: payload.openclawSourceSha });
+  const observed = (pod: string, sha: string, mountedCustomers: string[]) => ({
+    runtime: "cluster", openclawHealthyBuild: sha, kubernetes: { status: "ready", totalPods: 1,
+      readyPods: 1, observedAt: now - 50, pods: [{ uid: pod, name: pod }] },
+    heartbeat: { status: "ready", lastHeartbeatAt: now - 50, mountedCustomers },
+  });
+  const steps = [{ name: "resume-source-scheduler", status: "done", completedAt: now - 30 },
+    { name: "resume-source-ingress", status: "done", completedAt: now - 20 }];
+  const error = "automatic Shared rebuild restored its original source";
+  const completedAt = now - 10, startedAt = now - 100;
+  const user = placedUser(uid, builderSlug, fromGatewayId);
+  const assignment = `gateways/${fromGatewayId}/assignments/${uid}`;
+  return {
+    ...FLEET, ...source, ...target, ...user,
+    "config/orchestrator": { ...FLEET["config/orchestrator"], placementAutomationOwner: "client",
+      placementAutomationYieldedAt: now - 200 },
+    [assignment]: { ...user[assignment], updatedByOperationId: compensatedId, updatedAt: now - 15 },
+    ...release(fromGatewayId, 1, sourcePayload), ...release(toGatewayId, 1, targetPayload),
+    [`glmGateways/${fromGatewayId}`]: { ...source[`glmGateways/${fromGatewayId}`],
+      ...observed("source-pod", sourcePayload.openclawSourceSha, [builderSlug]) },
+    [`glmGateways/${toGatewayId}`]: { ...target[`glmGateways/${toGatewayId}`],
+      ...observed("target-pod", targetPayload.openclawSourceSha, []) },
+    ...operation(compensatedId, { kind: "migrate-user", status: "failed", origin: "automatic",
+      createdBy: "glm-controller-placement-policy", inputUid: uid, gatewayId: toGatewayId, createdAt: now - 150,
+      startedAt, completedAt, rolledBack: true, attempts: 1, error, steps,
+      attemptHistory: [{ attempt: 1, startedAt, completedAt, classification: "terminal", steps, error }],
+      sourceRuntimeRecovery: { sharedSourceRollback: "complete" },
+      input: { uid, userSlug: builderSlug, fromGatewayId, toGatewayId, source: "continuous-placement-policy",
+        durableRebuild: true, expectedSourceEpoch: sourceAssignmentEpoch, sourcePodUid: "source-pod", sourcePodName: "source-pod",
+        sourceRelease: witness(sourcePayload), targetRelease: witness(targetPayload),
+        plannedSharedRestore: { targetPodUid: "target-pod", targetPodName: "target-pod" },
+      },
+    }),
+  };
+}
 
 function parkedReturnFleet(): Seed {
   return {
@@ -364,6 +415,10 @@ describe("every changing route", () => {
     "POST /users": { method: "post", path: "/users", body: { name: "lin", email: "lin@example.com" } },
     "POST /users/:uid/one-time-passwords": { method: "post", path: "/users/uid-ada/one-time-passwords" },
     "POST /users/:uid/delete": { method: "post", path: "/users/uid-ada/delete", body: { eraseNow: false } },
+    "POST /users/:uid/first-placement": {
+      method: "post", path: "/users/uid-bo/first-placement",
+      body: { gatewayId: "shared-b", slug: "bo", expectedTargetUsersAtMost: 0 },
+    },
     "POST /users/:uid/assign": {
       method: "post", path: "/users/uid-bo/assign", body: { gatewayId: "shared-b" },
       seed: () => ({ ...FLEET, "users/uid-bo": { username: "bo", onboardingStep: "complete", provisioning: { status: "complete", openclaw: { slug: "bo" } } } }),
@@ -421,6 +476,15 @@ describe("every changing route", () => {
         sourceEpoch: heldNative.sourceEpoch, schedulerMigrationId: heldNative.schedulerMigrationId,
         replacementGatewayId: sharedDrainPeer, oldPodUid: "old-pod", replacementPodUid: "peer-pod", ownerCount: 1 },
     },
+    "POST /operations/:id/retry-shared-rebuild": { method: "post", path: sharedRetryPath,
+      body: { reason: "verified rollback" }, seed: compensatedSharedFleet },
+    "POST /operations/:id/rollback-durable-rebuild": {
+      method: "post", path: `/operations/rebuild-${"a".repeat(64)}/rollback-durable-rebuild`,
+      body: { reason: "recover the original disposable Builder", plan: {
+        operationId: `rebuild-${"a".repeat(64)}`, uid: "uid-ada", sourceGatewayId: "iso-ada",
+        targetGatewayId: "iso-ada-replacement", sourceAssignmentEpoch: 1, targetAssignmentEpoch: 2, parkedAt: 10,
+      } },
+    },
     "POST /operations/:id/resume-parked": {
       method: "post", path: "/operations/parked-return/resume-parked", body: { reason: "restarted the target gateway" },
       seed: parkedReturnFleet,
@@ -470,6 +534,17 @@ describe("every changing route", () => {
     expect(res.status).toBe(200);
     expect(h.snapshot()).toBe(before);
     for (const effect of Object.values(h.effects)) expect(effect).not.toHaveBeenCalled();
+  });
+
+  it("creates only the audited retry child and repeats the same result with the same idempotency key", async () => {
+    const h = harness(compensatedSharedFleet());
+    const apply = () => request(h.app).post(sharedRetryPath).set("Idempotency-Key", "explicit-shared-retry")
+      .send({ reason: "repaired source config" }).expect(202);
+    const first = await apply();
+    expect(first.body).toMatchObject({ operationId: compensatedId, retryOperationId: expect.any(String) });
+    const after = h.snapshot();
+    await expect(apply().then(result => result.body)).resolves.toEqual(first.body);
+    expect(h.snapshot()).toEqual(after);
   });
 
   it("refuses unconfigured Shared maintenance and rejects caller-supplied observations", async () => {

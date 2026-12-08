@@ -7,6 +7,7 @@ import {
   runWithOperationAuditIntent,
   type OperationAuditIntentInput,
 } from "./operation-audit.js";
+import { MalformedRecordError } from "./platform-state/errors.js";
 import type { PlatformStateStore, WatchSubscription } from "./platform-state/store.js";
 import {
   backoffDelayMs,
@@ -30,6 +31,7 @@ export const PROVISIONING_SYNC_CONCURRENCY = 4;
 export const PROVISIONING_SYNC_RETRY = { baseDelayMs: 5_000, maxDelayMs: 600_000 } as const;
 export const PROVISIONING_SYNC_RESYNC_MS = 10 * 60_000;
 const FLEET_CONTROLLER_ACTOR = "fleet-controller";
+const NO_OBSERVED_SOURCE_REVISION = "0";
 
 export type SpecWriteOutcome = "created" | "changed" | "unchanged" | "not-admitted" | "being-erased";
 
@@ -178,6 +180,17 @@ async function refusalReason(store: PlatformStateStore, resource: UserProvisioni
   return mismatch ?? `a chat account the platform holds differs from the provisioning service's chat user ${chat?.userId}`;
 }
 
+async function deleteKeepingNewer(
+  cache: Map<string, UserProvisioning>,
+  uid: string,
+  remove: () => Promise<DeleteProvisioningOutcome>,
+): Promise<DeleteProvisioningOutcome> {
+  const deleted = cache.get(uid);
+  const outcome = await remove();
+  if (cache.get(uid) === deleted) cache.delete(uid);
+  return outcome;
+}
+
 interface DeleterInput {
   readonly deps: ProvisioningSyncDeps;
   readonly cache: Map<string, UserProvisioning>;
@@ -204,8 +217,8 @@ function createProvisioningDeleter({ deps, cache, counters, specs, now, retryDel
       if (user.admitted && !userBeingErased(user)) specs.enqueue(uid);
       return;
     }
-    const outcome = await deps.client.deleteProvisioning(uid);
-    cache.delete(uid);
+    const sourceRevision = cache.get(uid)?.sourceRevision ?? NO_OBSERVED_SOURCE_REVISION;
+    const outcome = await deleteKeepingNewer(cache, uid, () => deps.client.deleteProvisioning(uid, sourceRevision));
     if (outcome === "unnameable") {
       counters.deletes.unnameable += 1;
       deps.log(`[provisioning] ⚠ the provisioning service cannot name ${uid}, so it holds no provisioning of it to delete`);
@@ -231,11 +244,24 @@ function createProvisioningDeleter({ deps, cache, counters, specs, now, retryDel
     },
   });
 
+  async function readableUsers(uids: readonly string[]): Promise<ReadonlyMap<string, unknown>> {
+    let remaining = uids;
+    for (;;) {
+      try {
+        return await deps.store.users.records.getMany(remaining);
+      } catch (error) {
+        const key = error instanceof MalformedRecordError ? error.record.key : undefined;
+        if (key === undefined || !remaining.includes(key)) throw error;
+        remaining = remaining.filter((uid) => uid !== key);
+      }
+    }
+  }
+
   async function deleteOrphans(): Promise<void> {
     const uids = [...cache.keys()];
     let users: ReadonlyMap<string, unknown>;
     try {
-      users = await deps.store.users.records.getMany(uids);
+      users = await readableUsers(uids);
     } catch (error) {
       deps.log(`[provisioning] ⚠ could not read the user records behind ${uids.length} provisionings: ${errorMessage(error)}; checking each one`);
       users = new Map();
@@ -259,14 +285,16 @@ export async function markCloudTeardown(
 }
 
 async function deleteBetweenSpecWrites(
+  deps: Pick<ProvisioningSyncDeps, "store" | "client">,
   specs: KeyedRetryQueue,
   cache: Map<string, UserProvisioning>,
-  client: Pick<ProvisioningServiceClient, "deleteProvisioning">,
   uid: string,
 ): Promise<DeleteProvisioningOutcome> {
-  const outcome = await specs.exclusive(uid, () => client.deleteProvisioning(uid));
-  cache.delete(uid);
-  return outcome;
+  return specs.exclusive(uid, async () => {
+    const user = await deps.store.users.records.get(uid);
+    const sourceRevision = user?.revision ?? cache.get(uid)?.sourceRevision ?? NO_OBSERVED_SOURCE_REVISION;
+    return deleteKeepingNewer(cache, uid, () => deps.client.deleteProvisioning(uid, sourceRevision));
+  });
 }
 
 const MIRROR_NOTICES: Partial<Record<ProvisioningMirrorOutcome, (uid: string) => string>> = {
@@ -323,7 +351,7 @@ export function createProvisioningSync(deps: ProvisioningSyncDeps): Provisioning
     const spec = await readDesiredProvisioningSpec(deps, uid, cache);
     const seen = cache.get(uid);
     if (seen !== undefined && sameProvisioningSpec(seen.spec, spec)) return "unchanged";
-    const written = await deps.client.putProvisioning(uid, spec);
+    const written = await deps.client.putProvisioning(uid, spec, { sourceRevision: user.revision });
     remember(written.resource);
     if (written.outcome !== "unchanged") {
       deps.log(`[provisioning] ${written.outcome} the spec of ${uid} at generation ${written.resource.generation}`);
@@ -356,14 +384,13 @@ export function createProvisioningSync(deps: ProvisioningSyncDeps): Provisioning
   async function recordMirror(resource: UserProvisioning, outcome: ProvisioningMirrorOutcome): Promise<void> {
     const uid = resource.uid;
     counters.mirrors[outcome] += 1;
-    if (outcome === "written" || outcome === "unchanged") refusals.delete(uid);
     const notice = MIRROR_NOTICES[outcome];
     if (notice !== undefined) deps.log(notice(uid));
     if (outcome === "chat-id-mismatch" || outcome === "slug-mismatch") {
       const reason = await refusalReason(deps.store, resource, outcome);
       refusals.set(uid, { uid, outcome, reason, since: refusals.get(uid)?.since ?? new Date(now()).toISOString() });
       deps.log(`[provisioning] ❌ not mirroring ${uid}: ${reason}`);
-    }
+    } else if (outcome !== "chat-not-ready") refusals.delete(uid);
   }
 
   const mirrors: KeyedRetryQueue = createKeyedRetryQueue({
@@ -372,8 +399,8 @@ export function createProvisioningSync(deps: ProvisioningSyncDeps): Provisioning
     retryDelayMs,
     process: async (uid) => {
       const resource = cache.get(uid);
-      if (resource === undefined) return;
-      await recordMirror(resource, await mirrorUserProvisioning(deps, resource));
+      if (resource === undefined) refusals.delete(uid);
+      else await recordMirror(resource, await mirrorUserProvisioning(deps, resource));
     },
     onError: (uid, error, attempts) => {
       counters.mirrors.failed += 1;
@@ -404,6 +431,7 @@ export function createProvisioningSync(deps: ProvisioningSyncDeps): Provisioning
   async function resync(): Promise<void> {
     await snapshot;
     for (const user of await deps.store.users.records.listAdmitted()) specs.enqueue(user.uid);
+    for (const uid of refusals.keys()) mirrors.enqueue(uid);
     await deleteOrphans();
   }
 
@@ -445,9 +473,9 @@ export function createProvisioningSync(deps: ProvisioningSyncDeps): Provisioning
     },
     observed: (uid) => cache.get(uid),
     markDirty: (uid) => specs.enqueue(uid),
-    deleteProvisioning: (uid) => deleteBetweenSpecWrites(specs, cache, deps.client, uid),
+    deleteProvisioning: (uid) => deleteBetweenSpecWrites(deps, specs, cache, uid),
     specFailures: () => [...failures.values()],
-    mirrorRefusals: () => [...refusals.values()],
+    mirrorRefusals: () => [...refusals.values()].filter((refusal) => cache.has(refusal.uid)),
     resync,
     writeSpec,
     backfill,

@@ -17,7 +17,7 @@ import { gatewayVmPodName } from "@octogee/shared/types/glm";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { nativeReturnTargetExclusionId, NATIVE_RETURN_TARGET_EXCLUSION } from "@octogee/core/fleet-state";
 import { buildOperationAuditIntent } from "@octogee/core/operation-audit";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 
 function harness(metadata: Record<string, unknown> = { generation: "17", size: "3", md5Hash: "kAFQmDzST7DWlj99KOF/cg==" }) {
   const store = createDocumentFixtureStore({ "users/uid-owner": { username: "owner", provisioning: { openclaw: { gatewayId: "b-owner" } } } });
@@ -60,6 +60,14 @@ describe("tenant-bound project blob materialization", () => {
       .send({ slug: "owner", path: "projects/app/a", sha256: "../other", size: 3 });
     expect(invalid.status).toBe(400);
     expect(h.readBlobMetadata).not.toHaveBeenCalled();
+  });
+  it("signs a workspace-root immutable reference for the assigned owner", async () => {
+    const h = harness();
+    const sha256 = "a".repeat(64);
+    const result = await request(h.app).post("/internal/fleet/blob/materialization/read-url")
+      .send({ slug: "owner", path: "images/a.png", workspace: true, sha256, size: 3 });
+    expect(result.status).toBe(200);
+    expect(h.createBlobSignedUrl).toHaveBeenCalledWith({ gcsPath: `customers/owner/.objects/${sha256}`, action: "read", generation: "17" });
   });
   it("pins a size-checked object generation and returns its trusted checksum", async () => {
     const h = harness();
@@ -153,6 +161,14 @@ describe("source-owned held target project reads", () => {
     }
     expect(h.owner.provisioning.openclaw.gatewayId).toBe("shared-source");
     expect(h.readBlobMetadata).toHaveBeenCalledOnce(); expect(h.createBlobSignedUrl).toHaveBeenCalledTimes(2);
+  });
+  it("does not extend held preparation credentials to workspace-root blob verification", async () => {
+    const h = preparingHarness();
+    const result = await request(h.app).post("/internal/fleet/blob/materialization/read-url")
+      .set(GATEWAY_CREDENTIAL_TOKEN_HEADER, JWT).send({ slug: "owner", path: "images/a.png", workspace: true, size: 3 });
+    expect(result.status).toBe(403);
+    expect(h.readBlobMetadata).not.toHaveBeenCalled();
+    expect(h.createBlobSignedUrl).not.toHaveBeenCalled();
   });
   it.each(["missing-operation", "duplicate-operation", "unrelated-target", "ended-operation", "cancelled", "cutover", "changed-instance", "changed-source", "retired", "wrong-credential"])("refuses %s before reading or signing GCS", async scenario => {
     const h = preparingHarness(scenario);

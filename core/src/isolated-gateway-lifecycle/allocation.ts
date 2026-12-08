@@ -35,7 +35,7 @@ import {
   type IsolatedLifecycleDeps,
   type LifecycleMode,
 } from "./inputs.js";
-import { exactLeaseFence, userAllowsInteractiveAccess } from "./lease.js";
+import { exactLeaseFence, userAllowsInteractiveAccess, withActivationRequestSnapshot } from "./lease.js";
 import { retireOwnedIsolatedGateway } from "./retirement.js";
 import { enqueueDemandGuestRelease } from "../parked-gateway-prewarm.js";
 import { GUEST_RELEASE_MODE, guestReleaseImagesMatch, guestReleaseInstalled, hasCompleteGuestRelease } from "./guest-release.js";
@@ -121,6 +121,7 @@ function allocationLeaseMatches(
   return lease.leaseId === request.leaseId &&
     lease.generation === request.generation &&
     lease.status === "requested" &&
+    (lease.builderSlug === undefined || lease.builderSlug === request.builderSlug) &&
     lease.targetGatewayId === undefined &&
     lease.sourceGatewayId === request.sourceGatewayId &&
     lease.sourceAssignmentEpoch === request.sourceAssignmentEpoch;
@@ -283,8 +284,13 @@ async function assertParkedGatewayRuntimeUnfenced(
   }
 }
 
-function provisioningLease(lease: UserActivationLease, targetGatewayId: string, now: number): UserActivationLease {
-  return { ...lease, status: "provisioning", targetGatewayId, provisionedAt: now };
+function provisioningLease(
+  lease: UserActivationLease,
+  builderSlug: string,
+  targetGatewayId: string,
+  now: number,
+): UserActivationLease {
+  return { ...withActivationRequestSnapshot(lease, builderSlug), status: "provisioning", targetGatewayId, provisionedAt: now };
 }
 
 function assertParkedRootResumable(input: {
@@ -409,7 +415,7 @@ async function resumeParkedIsolatedGateway(
       }, { revision: stored!.revision });
       await transaction.users.records.setActivationLease(
         request.uid,
-        provisioningLease(lease, parked.gatewayId, now),
+        provisioningLease(lease, request.builderSlug, parked.gatewayId, now),
         exactLeaseFence(lease, ["requested"]),
       );
     }));
@@ -461,6 +467,15 @@ async function resumeMatchingGuestRelease(options: {
   throw new IsolatedGatewayFenceError("The retained computer is waiting for its in-guest release");
 }
 
+async function parkedVmWasArchived(
+  state: Pick<PlatformStateStore, "users">,
+  uid: string,
+  gatewayId: string,
+): Promise<boolean> {
+  const archive = (await state.users.records.get(uid))?.home.homeArchive;
+  return archive?.phase === "archived" && archive.gatewayId === gatewayId;
+}
+
 async function resumeOrRetireParkedGateway(
   input: IsolatedLifecycleDeps & Pick<IsolatedGatewayAllocationDeps, "requireHomeReady">,
   request: AllocateIsolatedGatewayInput,
@@ -469,8 +484,9 @@ async function resumeOrRetireParkedGateway(
   mode: LifecycleMode,
 ): Promise<string | null> {
   const root = await readParkedRoot(input.store, request, parked);
+  const archived = await parkedVmWasArchived(input.store, request.uid, parked.gatewayId);
   const sameProfile = root.sizingProfile === request.sizingKey;
-  if (sameProfile) return resumeMatchingGuestRelease({ input, request, parked, root, source, mode });
+  if (sameProfile && !archived) return resumeMatchingGuestRelease({ input, request, parked, root, source, mode });
   const retirement = await retireOwnedIsolatedGateway(input, {
     uid: request.uid,
     builderSlug: request.builderSlug,
@@ -479,7 +495,8 @@ async function resumeOrRetireParkedGateway(
     reason: "parked-computer-replaced",
   }, mode);
   if (!retirement.retired) {
-    throw new IsolatedGatewayFenceError(`parked gateway ${parked.gatewayId} was not created from sizing profile ${request.sizingKey} and could not be retired`);
+    const replaced = sameProfile ? "has an archived home" : `was not created from sizing profile ${request.sizingKey}`;
+    throw new IsolatedGatewayFenceError(`parked gateway ${parked.gatewayId} ${replaced} and could not be retired`);
   }
   return null;
 }
@@ -504,6 +521,17 @@ async function matchingParkedGateway(
   return matches[0];
 }
 
+async function assertNoParkedGatewayAvailable(
+  state: Pick<PlatformStateStore, "gateways" | "fleetRegistry" | "config">,
+  request: AllocateIsolatedGatewayInput,
+  plannedReplacement: ParkedGateway | undefined,
+): Promise<void> {
+  const available = await matchingParkedGateway(state, request);
+  if (available && available.gatewayId !== plannedReplacement?.gatewayId) {
+    throw new IsolatedGatewayFenceError("A matching parked computer became available before allocation");
+  }
+}
+
 async function readAllocationSource(
   store: PlatformStateStore,
   request: AllocateIsolatedGatewayInput,
@@ -520,6 +548,9 @@ async function readAllocationSource(
   );
   if (release === null) {
     throw new IsolatedGatewayFenceError(`isolated gateway source ${request.sourceGatewayId} is unavailable`);
+  }
+  if (request.targetArtifact !== undefined) {
+    return { release, artifact: request.targetArtifact };
   }
   const artifact = await readGatewayArtifactInStore(store, request.sourceGatewayId, release);
   if (!artifact) {
@@ -647,7 +678,7 @@ export async function allocateIsolatedGateway(
       throw new IsolatedGatewayFenceError(`isolated gateway demand fence changed for ${request.uid}`);
     }
     if (await readActiveParkedPrewarm(transaction, request.uid)) throw new IsolatedGatewayFenceError("Owner computer prewarm changed before fresh allocation");
-    if (await matchingParkedGateway(transaction, request)) throw new IsolatedGatewayFenceError("A matching parked computer became available before allocation");
+    await assertNoParkedGatewayAvailable(transaction, request, mode === "plan" ? parked : undefined);
     input.requireHomeReady({ user, request, sizingProfile });
     if (mode === "plan") return;
     await writeInitialGatewayReleaseInTransaction(transaction, {
@@ -660,7 +691,7 @@ export async function allocateIsolatedGateway(
     });
     await transaction.users.records.setActivationLease(
       request.uid,
-      provisioningLease(lease, gatewayId, now),
+      provisioningLease(lease, request.builderSlug, gatewayId, now),
       exactLeaseFence(lease, ["requested"]),
     );
   }));
@@ -692,9 +723,54 @@ function refreshedSourceAssignmentMatches(
     typeof assigned.epoch === "number" && Number.isSafeInteger(assigned.epoch) && assigned.epoch >= 0;
 }
 
+function hasLegacyAllocationSizing(lease: UserActivationLease | null, sizingKey: string): boolean {
+  return lease?.sizingKey === sizingKey && lease.entitlementTier === undefined && lease.sizingTier === undefined;
+}
+
+function allocationSnapshotIsCurrent(
+  request: AllocateIsolatedGatewayInput,
+  sizingKey: string,
+  sizingTier: string,
+  sourceGatewayId: string,
+  sourceAssignmentEpoch: number | undefined,
+): boolean {
+  return sizingKey === request.sizingKey && sizingTier === request.sizingTier &&
+    sourceGatewayId === request.sourceGatewayId && sourceAssignmentEpoch === request.sourceAssignmentEpoch;
+}
+
+type RefreshRequestedAllocationInput = AllocateIsolatedGatewayInput & { refreshOnly?: true };
+
+async function assertCurrentRefreshOnlyLease(
+  input: IsolatedLifecycleDeps,
+  request: RefreshRequestedAllocationInput,
+): Promise<void> {
+  if (!request.refreshOnly) return;
+  const { store, readSizingKey } = input;
+  await withCurrentSizingKey({ store, readSizingKey, uid: request.uid, now: input.now() },
+    ({ sizingKey, profile, assertCurrent }) => store.transaction({
+      label: "disposable-gateway.verify-current-allocation",
+      readOnly: true,
+    }, async (transaction) => {
+      await input.requireOwner(transaction);
+      const [current, root, assigned] = await Promise.all([
+        transaction.users.records.get(request.uid),
+        transaction.gateways.roots.get(request.sourceGatewayId),
+        transaction.gateways.assignments.get(request.sourceGatewayId, request.uid),
+      ]);
+      assertCurrent(current);
+      const lease = current?.activationLease;
+      if (!current || !lease || !assigned ||
+          !refreshFenceHolds({ current, lease, assigned, root, request, sourceGatewayId: request.sourceGatewayId }) ||
+          !allocationSizingKeyMatches(request, lease, sizingKey, profile) ||
+          !allocationAssignmentMatches(request, assigned)) {
+        throw new IsolatedGatewayFenceError(`isolated gateway demand fence changed for ${request.uid}`);
+      }
+    }));
+}
+
 export async function refreshRequestedAllocation(
   input: IsolatedLifecycleDeps,
-  request: AllocateIsolatedGatewayInput,
+  request: RefreshRequestedAllocationInput,
   mode: LifecycleMode = "apply",
 ): Promise<boolean> {
   await checkPlacementOwner(input);
@@ -706,11 +782,16 @@ export async function refreshRequestedAllocation(
   const sourceGatewayId = initial.gateway?.gatewayId;
   if (!sourceGatewayId) throw new IsolatedGatewayFenceError("Isolated allocation has no current source");
   const sourceAssignmentEpoch = (await input.store.gateways.assignments.get(sourceGatewayId, request.uid))?.epoch;
-  if (sizingKey === request.sizingKey && sizingProfile.sizingTier === request.sizingTier &&
-      sourceGatewayId === request.sourceGatewayId && sourceAssignmentEpoch === request.sourceAssignmentEpoch) return false;
+  const repairsLegacySizing = hasLegacyAllocationSizing(initial.activationLease, sizingKey) && sizingKey === request.sizingKey;
+  if (!repairsLegacySizing && allocationSnapshotIsCurrent(
+    request, sizingKey, sizingProfile.sizingTier, sourceGatewayId, sourceAssignmentEpoch,
+  )) {
+    await assertCurrentRefreshOnlyLease(input, request);
+    return false;
+  }
   const refresh = () => {
       const sizingKeyRead = { store: input.store, readSizingKey: input.readSizingKey, uid: request.uid, now: input.now() };
-      return withCurrentSizingKey(sizingKeyRead, ({ sizingKey: currentSizingKey, assertCurrent }) => input.store.transaction({ label: "disposable-gateway.refresh-allocation", readOnly: mode === "plan" }, async (transaction) => {
+      return withCurrentSizingKey(sizingKeyRead, ({ sizingKey: currentSizingKey, profile: currentProfile, assertCurrent }) => input.store.transaction({ label: "disposable-gateway.refresh-allocation", readOnly: mode === "plan" }, async (transaction) => {
         await input.requireOwner(transaction);
         const [current, root, assigned] = await Promise.all([
           transaction.users.records.get(request.uid),
@@ -720,6 +801,8 @@ export async function refreshRequestedAllocation(
         assertCurrent(current);
         const lease = current?.activationLease ?? null;
         if (!current || !lease || !assigned || currentSizingKey !== sizingKey ||
+            currentProfile?.isolation !== "isolated" || currentProfile.sizingTier !== sizingProfile.sizingTier ||
+            (repairsLegacySizing && !hasLegacyAllocationSizing(lease, sizingKey)) ||
             !refreshFenceHolds({ current, lease, assigned, root, request, sourceGatewayId })) {
           throw new IsolatedGatewayFenceError("Isolated allocation changed before refreshing its source or tier");
         }

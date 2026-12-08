@@ -96,6 +96,22 @@ spec:
             - name: PLATFORM_CREDIT_MARKUP_MULTIPLIER
               value: {{ . | quote }}
             {{- end }}
+            {{- with .Values.llmBroker.budgetInterruptionWebhookUrl }}
+            - name: LLM_BROKER_BUDGET_INTERRUPTION_WEBHOOK_URL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- with .Values.llmBroker.controlAllowedServiceAccounts }}
+            - name: LLM_BROKER_CONTROL_ALLOWED_SAS
+              {{- if kindIs "string" . }}
+              value: {{ . | quote }}
+              {{- else }}
+              value: {{ join "," . | quote }}
+              {{- end }}
+            {{- end }}
+            {{- with .Values.llmBroker.controlTokenAudience }}
+            - name: LLM_BROKER_CONTROL_TOKEN_AUDIENCE
+              value: {{ . | quote }}
+            {{- end }}
             - name: PLATFORM_VERTEX_ENABLED
               value: {{ .Values.llmBroker.vertex.enabled | quote }}
             - name: PLATFORM_VERTEX_PROJECT_ID
@@ -104,6 +120,8 @@ spec:
               value: {{ .Values.llmBroker.vertex.location | quote }}
             - name: PLATFORM_VERTEX_MODEL_PRICES
               value: {{ required "llmBroker.vertex.modelPrices is required" .Values.llmBroker.vertex.modelPrices | toJson | quote }}
+            - name: LLM_BROKER_REQUIRE_OWNER_GRANTS
+              value: {{ .Values.global.requireOwnerGrants | quote }}
             - name: LLM_BROKER_VERTEX_HOUSE_MODEL
               value: {{ .Values.llmBroker.vertex.houseModel | quote }}
             - name: ANTHROPIC_API_KEY
@@ -155,6 +173,11 @@ spec:
             - name: octogee-api-sa-token
               mountPath: /var/run/secrets/octogee-api
               readOnly: true
+            {{- if or .Values.llmBroker.controlAllowedServiceAccounts .Values.llmBroker.controlTokenAudience }}
+            - name: kubernetes-api-identity
+              mountPath: /var/run/secrets/kubernetes-api
+              readOnly: true
+            {{- end }}
       volumes:
         - name: octogee-api-sa-token
           projected:
@@ -163,6 +186,19 @@ spec:
                   path: token
                   audience: octogee-api
                   expirationSeconds: 3600
+        {{- if or .Values.llmBroker.controlAllowedServiceAccounts .Values.llmBroker.controlTokenAudience }}
+        - name: kubernetes-api-identity
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - key: ca.crt
+                      path: ca.crt
+        {{- end }}
 ---
 apiVersion: v1
 kind: Service

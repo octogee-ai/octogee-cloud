@@ -12,7 +12,7 @@ const REQUIRED_VALUES: Record<string, string> = {
   "gatewayEdge.image.repository": "registry.example/gateway-edge",
   "env.mmSiteUrl": "https://mm-test.example.com",
   "env.mmInternalUrl": "http://mattermost.octogee-test.svc.cluster.local:8065",
-  "gatewayEdge.publicAppOrigins[0]": "https://app-test.octogee.com",
+  "gatewayEdge.publicAppOrigins[0]": "https://app-test.example.com",
 };
 
 const USER_VALUES: Record<string, string> = {
@@ -71,7 +71,7 @@ describe("charts/octogee-gateway/ — User identity is never rendered", () => {
     const { pod } = renderPod("origin-proof", values);
     const edge = pod.spec.containers.find((container) => container.name === "gateway-edge")!;
     expect(edge.env?.filter((entry) => entry.name === "PUBLIC_APP_ORIGINS"))
-      .toEqual([{ name: "PUBLIC_APP_ORIGINS", value: "https://app-test.octogee.com" }]);
+      .toEqual([{ name: "PUBLIC_APP_ORIGINS", value: "https://app-test.example.com" }]);
   });
 
   it.each([

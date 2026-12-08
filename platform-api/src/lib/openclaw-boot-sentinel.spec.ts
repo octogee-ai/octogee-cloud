@@ -2,8 +2,8 @@ import { describe, expect, it } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { createOpenClawBootSentinelStore } from "./openclaw-boot-sentinel.js";
 
-const gatewayId = "ceckert-m-f6736258";
-const boot = { gatewayId, podName: "octogee-gateway-ceckert-m-f6736258-abc123-def45", podUid: "boot-1", releaseKey: "62cab13@sha256:abc" };
+const gatewayId = "fixture-m-f6736258";
+const boot = { gatewayId, podName: "octogee-gateway-fixture-m-f6736258-abc123-def45", podUid: "boot-1", releaseKey: "62cab13@sha256:abc" };
 
 const runtime = { docKind: "runtime", gatewayId, release: 1, lifecycle: "serving", status: "running" };
 

@@ -87,6 +87,12 @@ it("holds the durable desired pointer until the product activation guard allows 
   };
   const store = createDocumentFixtureStore({ [`gateways/${gatewayId}`]: gateway }, { serializeTransactions: true });
   const input = { gatewayId, targetRelease: 2, operationId: "queued-rollout" };
+  const verified = { release: 1, isolatedImageDigest: null, openclawSourceSha: "c".repeat(40), imageDigest: "sha256:" + "d".repeat(64), payloadHash: "e".repeat(64) };
+  const payload = mkPayload({ imageTag: "abcdef0@" + verified.imageDigest, openclawSourceSha: verified.openclawSourceSha,
+    gatewayEdgeImage: undefined });
+  delete payload.gatewayEdgeImage;
+  await store.gateways.releases.createInitial({ gatewayId, release: 2, payload, payloadHash: "a".repeat(64),
+    sourceRelease: 1, createdAt: 1, createdBy: "test", note: null });
   let blocked = true;
   const check: GatewayRolloutActivationGuard = async ({ gateway, config, targetRelease, operationId, listGatewayAssignments, readOperationAudit }) => {
     expect([gateway.gatewayId, gateway.desiredRelease, targetRelease, operationId]).toEqual([gatewayId, 1, 2, input.operationId]);
@@ -97,7 +103,7 @@ it("holds the durable desired pointer until the product activation guard allows 
   };
   const guard = vi.fn(check);
 
-  const held = await activateGatewayDesiredRelease(store, input, () => 20, undefined, guard);
+  const held = await activateGatewayDesiredRelease(store, input, () => 20, { activationGuard: guard });
   expect(held.success).toBe(false);
   if (!held.success) {
     expect(held.error).toContain("retained source recovery is pending");
@@ -106,12 +112,16 @@ it("holds the durable desired pointer until the product activation guard allows 
   expect(await store.gateways.roots.get(gatewayId)).toMatchObject({ desiredRelease: 1, updatedAt: 1 });
 
   blocked = false;
-  await expect(activateGatewayDesiredRelease(store, input, () => 30, undefined, guard)).resolves.toEqual({ success: true });
+  const mismatched = await activateGatewayDesiredRelease(store, input, () => 25, { activationGuard: guard,
+    readBuild: async () => ({ ...verified, imageDigest: "sha256:" + "a".repeat(64) }) });
+  expect(mismatched).toMatchObject({ success: false, error: expect.stringContaining("durable rebuild") });
+  expect(await store.gateways.roots.get(gatewayId)).toMatchObject({ desiredRelease: 1 });
+  await expect(activateGatewayDesiredRelease(store, input, () => 30, { activationGuard: guard, readBuild: async () => verified })).resolves.toEqual({ success: true });
   expect(await store.gateways.roots.get(gatewayId)).toMatchObject({ desiredRelease: 2, updatedAt: 30 });
-  await expect(activateGatewayDesiredRelease(store, input, () => 40, undefined, guard)).resolves.toMatchObject({ success: true });
-  const stale = await activateGatewayDesiredRelease(store, { ...input, targetRelease: 1 }, () => 50, undefined, guard);
+  await expect(activateGatewayDesiredRelease(store, input, () => 40, { activationGuard: guard })).resolves.toMatchObject({ success: true });
+  const stale = await activateGatewayDesiredRelease(store, { ...input, targetRelease: 1 }, () => 50, { activationGuard: guard });
   expect(stale.success).toBe(false);
-  expect(guard).toHaveBeenCalledTimes(2);
+  expect(guard).toHaveBeenCalledTimes(3);
 });
 
 describe("rollout op — durable root validation", () => {

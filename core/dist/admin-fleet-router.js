@@ -1,14 +1,15 @@
+import { EnvironmentBuilderRolloutConflictError } from "./environment-builder-rollout.js";
 import { SharedHeldReturnMaintenanceConflict } from "./shared-held-return-maintenance.js";
 export { archivedSchedulerSourceImage, archiveSchedulerCustodyMatches, enqueueParkedHomeArchive, isAuthorizedHomeArchiveOrigin, planArchiveAfterBackupRelease, planReturnedHomeArchive, readParkedHomeArchiveGrant, resolveParkedHomeArchiveGrant, retainedBootPreservesScheduler, simpleHomePreparation } from "./parked-home-archive.js";
 import { bindHeldNativeStoppedOriginal, HeldNativeReturnConflict, recordHeldNativeOriginalRestart, requestHeldNativeReturnRepair, reserveHeldNativeOfflineSource, reserveNativeReturnTargetDrain } from "./held-native-return-repair.js";
 import { migrationCancellationDeferred } from "./fleet-state.js";
-import { readSharedSourceRecoveryAuthority, readSharedSourceRecoverySupersession, SharedSourceRecoveryConflict } from "./shared-source-recovery.js";
+import { assertPairedSharedRecoveryRelease, readSharedSourceRecoveryAuthority, readSharedSourceRecoverySupersession, SharedSourceRecoveryConflict } from "./shared-source-recovery.js";
 import { randomUUID } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { isOperationAuditRecord, isOperationAuditRow, GATEWAY_IMAGE_PROFILES, GATEWAY_PROFILES, NEW_GATEWAY_ID_REQUIREMENT, isValidNewGatewayId, isGatewayClass, isGatewayProfile, resolveGatewayClass, resolveGatewayImageProfile, resolveGatewayRuntime, isGatewayRuntime, deriveGatewayIdentity, } from "@octogee/shared/types/glm";
+import { GATEWAY_IMAGE_PROFILES, GATEWAY_PROFILES, NEW_GATEWAY_ID_REQUIREMENT, isValidNewGatewayId, isGatewayClass, isGatewayProfile, resolveGatewayClass, resolveGatewayImageProfile, resolveGatewayRuntime, isGatewayRuntime, deriveGatewayIdentity, } from "@octogee/shared/types/glm";
 import { DEFAULT_DISPOSABLE_GATEWAY_IDLE_MS, } from "@octogee/shared/types/platform-config";
 import { accountAllowsInteractiveAccess, } from "@octogee/shared/types/account-lifecycle";
-import { isReleasePayload, isGatewayRuntimeDoc, } from "@octogee/shared/types/gateway-releases";
+import { isReleasePayload, } from "@octogee/shared/types/gateway-releases";
 import { isGatewayPodReplacements, summarizeGatewayPodReplacements, } from "@octogee/shared/types/gateway-pod-replacements";
 import { GATEWAY_CONFIG_SCHEMA_VERSION, InitialGatewayReleaseConflictError, gatewayArtifactFromReleasePayload, isGatewayMutableConfigForGateway, writeInitialGatewayReleaseInStore, } from "./gateway-live-release.js";
 import { projectReleaseHistory } from "./gateway-release-history.js";
@@ -18,32 +19,33 @@ import { readSharedGatewayPoolConfigInStore, } from "./shared-gateway-pool-read.
 import { SIZING_TIERS, resolveSizingTier, } from "@octogee/shared/types/sizing";
 import { GCE_E2_SPOT_PRICE_MULTIPLIER, SPOT_PRICE_MULTIPLIER, estimateGatewayMonthlyCost, estimateVmGatewayMonthlyCost, } from "@octogee/shared/types/cost-estimator";
 import { isIsolatedGatewayAllocation } from "@octogee/shared/types/gateway-mutable-config";
-import { migrationTransferTaskId, retargetedMigrationTransferId } from "./platform-state/migration-tasks.js";
 import { GATEWAY_UNREACHABLE_AFTER_MS, parseOpenClawProcessReport } from "@octogee/shared/types/fleet-controller";
-import { builderReturnOperationId, isUserReturnOperationIdFor, placementRetireOperationId, } from "@octogee/shared/types/isolated-operation-ids";
-import { withActorEmails } from "./admin-journal-actor.js";
+import { builderReturnOperationId, placementRetireOperationId, } from "@octogee/shared/types/isolated-operation-ids";
 import { AdminDryRunPlanned, admitAdminDryRunMarker, isAdminDryRun, refuseUnansweredAdminDryRun, respondToAdminDryRun, } from "./admin-dry-run.js";
 import { addAdminComputerRoutes } from "./admin-vm-router.js";
 import { addAdminUserRoutes } from "./admin-user-router.js";
 import { addAdminSharedPoolRoutes } from "./admin-shared-pool-router.js";
-import { withSourceRecoveryPending } from "./fleet-state-sections.js";
 import { addAdminPlacementOwnerRoutes } from "./admin-placement-owner-router.js";
 import { addAdminPlacementRoutes } from "./admin-placement-router.js";
 import { addAdminPlacementSharedRoutes } from "./admin-placement-shared-router.js";
 import { addAdminPlacementIsolatedRoutes } from "./admin-placement-isolated-router.js";
 import { addAdminStrandedSourceRoutes } from "./admin-stranded-source-router.js";
+import { addAdminOperationReadRoutes, addAdminParkedOperationRoutes } from "./admin-fleet-router/operation-journal.js";
+import { addAdminUserAssignmentRoutes, addAdminUserMoveRoutes } from "./admin-fleet-router/user-placement.js";
+import { ADMIN_FLEET_REQUEST_REASON, asStringOrNull, coerceNumberOrNull, createOperation, durableRootOf, ERR_GATEWAY_NOT_FOUND, ERR_USER_NOT_FOUND, exactRuntimeDoc, inFlightOperationsForUid, isPlainRecord, OP_KIND_MIGRATE_USER, operationDocs, readDurableGatewayRuntime, recordDoc, ROLLED_BACK_STATUS, runtimeRecordDoc, } from "./admin-fleet-router/shared.js";
+export { ADMIN_FLEET_REQUEST_REASON, asStringOrNull, createOperation, ERR_USER_NOT_FOUND, inFlightOperationsForUid, isPlainRecord, OP_KIND_MIGRATE_USER, readGatewayRegistrationReadiness, } from "./admin-fleet-router/shared.js";
+export { ERR_TARGET_GATEWAY_NOT_READY, isInFlightUserMigration } from "./admin-fleet-router/user-placement.js";
+export { OPERATION_LOOKUP_MAX_IDS, retryTransferTargetGatewayId, shapeOperationsHistoryRecord } from "./admin-fleet-router/operation-journal.js";
 import { GatewayRetirementConflictError, assertGatewayRuntimeMutationUnfencedInStore, isolatedRuntimeMutationFenced, claimGatewayRetirementInStore, } from "./gateway-retirement-claim.js";
-import { commitOperatorPlacement, planOperatorPlacement, SHARED_GATEWAY_MIRROR, } from "./operator-placement.js";
 import { appendGatewayRelease, asDurableGatewayRoot, InvalidGatewayRootError, StaleGatewayReleaseError, } from "./gateway-release-append.js";
 import { findActiveGatewayMigration, GatewayMigrationInFlightError, } from "./fleet-operation-lock.js";
 import { buildUserDeletionSchedule } from "@octogee/shared/types/account-lifecycle";
 import { buildUserDeletionPlan } from "./user-deletion-plan.js";
 import { FleetMutationIdempotencyError, runNormalFleetMutation, } from "./normal-fleet-mutation.js";
 import { OperationAuditIdempotencyConflictError } from "./operation-audit.js";
-import { failedRetirementOf, giveOperatorIsolatedGateway, movesTouchingGateway, rearmFailedRetirement, isolatedGatewayRetireRefusal, operatorAllocationId, ownIsolatedGatewayTargetRefusal, planOperatorIsolatedGateway, } from "./operator-isolated-gateway.js";
+import { failedRetirementOf, movesTouchingGateway, rearmFailedRetirement, isolatedGatewayRetireRefusal, } from "./operator-isolated-gateway.js";
 import { readReleaseStatus, summarizeReleaseStatus } from "./release-status.js";
-import { assertResumableParkedOperation, ParkedOperationResumeRefused, parkedOperationViews, resumeParkedOperationInTransaction, } from "./operation-stall-park.js";
-import { centralGatewayReleasePayload, ReleaseDigestManifestNotFoundError, } from "./artifact-registry.js";
+import { centralGatewayReleasePayload, ReleaseDigestManifestNotFoundError, resolveImmutableGatewayRelease, } from "./artifact-registry.js";
 function rejectPersistenceInBody(body) {
     if (body.persistence === undefined)
         return null;
@@ -300,16 +302,6 @@ function userDocData(userRecord, account) {
 function userDocument(userRecord, account) {
     const data = userDocData(userRecord, account);
     return { id: userRecord.uid, data: () => data };
-}
-function recordDoc(id, record) {
-    const { revision: _revision, id: _id, ...data } = record;
-    return { id, data: () => data };
-}
-function operationDocs(operations) {
-    return operations.map((operation) => recordDoc(operation.id, operation));
-}
-function runtimeRecordDoc(record) {
-    return recordDoc(record.gatewayId, { docKind: "runtime", ...record });
 }
 async function readFleetSnapshot(store) {
     const [roots, runtimes, userRecords, assignments] = await Promise.all([
@@ -988,32 +980,6 @@ function shouldProjectDesiredOnlyGateway(glmDoc) {
     const desiredStatus = projectDesiredStatus(glmDoc);
     return desiredStatus !== null && desiredStatus !== "retired";
 }
-export function isPlainRecord(v) {
-    return !!v && typeof v === "object" && !Array.isArray(v);
-}
-function exactRuntimeDoc(root, data) {
-    if (!isGatewayRuntimeDoc(data) || data.gatewayId !== root.gatewayId) {
-        return null;
-    }
-    return data;
-}
-function runtimeHeartbeat(runtime) {
-    return runtime && isPlainRecord(runtime.heartbeat) ? runtime.heartbeat : null;
-}
-function durableRootOf(stored, gatewayId) {
-    return stored === null ? null : asDurableGatewayRoot(recordDoc(gatewayId, stored).data(), gatewayId);
-}
-async function readDurableGatewayRuntime(store, gatewayId) {
-    const [stored, registry] = await Promise.all([
-        store.gateways.roots.get(gatewayId),
-        store.fleetRegistry.get(gatewayId),
-    ]);
-    const root = durableRootOf(stored, gatewayId);
-    if (!root)
-        return null;
-    const runtime = registry === null ? null : exactRuntimeDoc(root, runtimeRecordDoc(registry).data());
-    return { root, runtime, heartbeat: runtimeHeartbeat(runtime) };
-}
 async function retirementRefusal(store, gatewayId, runtime, asked) {
     if (asked.blockingMove)
         return { error: `user migration is in flight for gateway ${gatewayId}`, gatewayId };
@@ -1053,16 +1019,6 @@ function gatewayRetirementBlocker(gatewayId, runtime) {
         };
     }
     return null;
-}
-export async function readGatewayRegistrationReadiness(store, gatewayId) {
-    const runtime = await readDurableGatewayRuntime(store, gatewayId);
-    return {
-        registered: runtime !== null,
-        gatewayClass: runtime?.root.gatewayClass ?? null,
-        status: runtime?.root.desiredStatus === "running"
-            ? asStringOrNull(runtime.heartbeat?.status)
-            : null,
-    };
 }
 function projectGatewayStorage(glmDoc) {
     return {
@@ -1455,66 +1411,8 @@ export function rollupFleetStats(gateways) {
         },
     };
 }
-const ERR_GATEWAY_NOT_FOUND = "gateway not found";
 const ERR_GATEWAY_OPERATION_IN_FLIGHT = "another operation is already pending or running for this gateway";
-export const ERR_USER_NOT_FOUND = "user not found";
-const ERR_OPERATION_NOT_FOUND = "operation not found";
-export const OPERATION_LOOKUP_MAX_IDS = 200;
-function parseOperationLookupIds(raw) {
-    if (raw === undefined)
-        return "ids is required: a comma-separated list of operation ids";
-    if (typeof raw !== "string")
-        return "ids must be given once, as a comma-separated list";
-    const ids = raw.split(",");
-    if (ids.some((id) => id === ""))
-        return "ids must not be empty or contain an empty operation id";
-    if (ids.length > OPERATION_LOOKUP_MAX_IDS)
-        return `ids holds ${ids.length} operation ids, more than ${OPERATION_LOOKUP_MAX_IDS}`;
-    if (new Set(ids).size !== ids.length)
-        return "ids must not repeat an operation id";
-    return ids;
-}
-function operationReadShape(record, sourceRecoveryPending) {
-    const [doc] = operationDocs([record]);
-    const shaped = shapeOperationsHistoryRecord(doc.id, doc.data());
-    const annotated = withSourceRecoveryPending(record, sourceRecoveryPending);
-    return "sourceRecoveryPending" in annotated ? { ...shaped, sourceRecoveryPending: annotated.sourceRecoveryPending } : shaped;
-}
-async function readReturnKeysTransferTarget({ migrationTasks }, input, migrationId, expectedTarget) {
-    const taskId = migrationTransferTaskId({ migrationId, mode: "keys" });
-    const task = await migrationTasks.get(taskId);
-    if (!task)
-        return undefined;
-    if (task.kind !== "gateway-rsync-transfer" || task.migrationId !== migrationId ||
-        task.slug !== input.userSlug || task.sourceGatewayId !== input.fromGatewayId ||
-        task.mode !== "keys" || !isSharedPoolSlotId(task.targetGatewayId) ||
-        (expectedTarget !== undefined && task.targetGatewayId !== expectedTarget)) {
-        throw new Error(`return transfer task ${taskId} does not match its lease operation`);
-    }
-    return task.targetGatewayId;
-}
-export async function retryTransferTargetGatewayId(store, operation) {
-    const { input, id } = operation;
-    if (operation.kind !== "migrate-user" || operation.origin !== "automatic" ||
-        operation.createdBy !== "glm-controller-placement-policy" ||
-        !["failed", ROLLED_BACK_STATUS].includes(operation.status) || !operation.retryRequestedAt ||
-        input.source !== "builder-activation-lease" || !isUserReturnOperationIdFor(id, input.fromGatewayId)) {
-        return undefined;
-    }
-    const migrationId = `mig-${id}`;
-    const currentTarget = input.toGatewayId;
-    if (isSharedPoolSlotId(currentTarget) && operation.gatewayId === currentTarget) {
-        const retargeted = retargetedMigrationTransferId(migrationId, currentTarget);
-        const target = await readReturnKeysTransferTarget(store, input, retargeted, currentTarget);
-        if (target !== undefined)
-            return target;
-    }
-    return readReturnKeysTransferTarget(store, input, migrationId);
-}
-export const ERR_TARGET_GATEWAY_NOT_READY = "target gateway not ready";
-export const ADMIN_FLEET_REQUEST_REASON = "Admin fleet request";
 const OP_KIND_RESTART_GATEWAY = "restart-gateway";
-const ROLLED_BACK_STATUS = "rolled-back";
 function validRecoveryOperationId(value) {
     return typeof value === "string" && Boolean(value) && value.length <= 256 && !value.includes("/");
 }
@@ -1526,10 +1424,28 @@ function validRecoverySupersession(body) {
         !body.supersedeRecoveryId.includes("/"));
 }
 function validSourceRecoveryBody(body) {
-    const predecessorId = body.supersedeRecoveryId;
+    const predecessorId = body.supersedeRecoveryId, pairedSourceSha = body.pairedSourceSha;
     return typeof body.sourceSha === "string" && /^[a-f0-9]{40}$/.test(body.sourceSha) &&
-        Object.keys(body).every(key => ["sourceSha", "supersedeRecoveryId"].includes(key)) &&
+        Object.keys(body).every(key => ["sourceSha", "supersedeRecoveryId", "pairedSourceSha"].includes(key)) &&
+        (pairedSourceSha === undefined || (typeof pairedSourceSha === "string" && /^[a-f0-9]{40}$/.test(pairedSourceSha) && pairedSourceSha !== body.sourceSha)) &&
         (predecessorId === undefined || (typeof predecessorId === "string" && Boolean(predecessorId) && !predecessorId.includes("/")));
+}
+async function readRecoveryPairedRelease(store, authority, gatewayId, { sourceSha, recoveryPayload, agentStores }) {
+    if (sourceSha === undefined)
+        return undefined;
+    if (!agentStores?.length)
+        throw new SharedSourceRecoveryConflict("paired source recovery requires PostgreSQL agent custody");
+    const payload = centralGatewayReleasePayload(await centralManifestForSourceSha(authority, sourceSha));
+    if (!recoveryPayload.openclawSourceSha || payload.openclawSourceSha !== recoveryPayload.openclawSourceSha) {
+        throw new SharedSourceRecoveryConflict("source recovery and paired releases require the same immutable OpenClaw build");
+    }
+    await store.transaction({ label: "admin.fleet.recoverSourcePair", readOnly: true }, async (transaction) => {
+        const root = await transaction.gateways.roots.get(gatewayId);
+        if (!root)
+            throw new SharedSourceRecoveryConflict("source recovery gateway authority is unavailable");
+        await assertPairedSharedRecoveryRelease(transaction, root, payload, Date.now());
+    });
+    return { sourceSha, payload };
 }
 function validRestoreRecoveryBody(body) {
     return typeof body.sourceSha === "string" && /^[a-f0-9]{40}$/.test(body.sourceSha) &&
@@ -1575,7 +1491,6 @@ function restoreRecoveryOperationInput(input) {
             images: { gateway: `${payload.imageRepository}:${payload.imageTag}`,
                 "gateway-edge": `${payload.gatewayEdgeImage.imageRepository}:${payload.gatewayEdgeImage.imageTag}` } } };
 }
-export const OP_KIND_MIGRATE_USER = "migrate-user";
 const BUILDS_SERVICE_ALLOWLIST = new Set([
     "octogee-gateway",
     "gateway-edge",
@@ -1631,12 +1546,6 @@ function releaseNumberOrNull(value) {
 function recordOrNull(value) {
     return value && typeof value === "object" && !Array.isArray(value) ? value : null;
 }
-export function asStringOrNull(v) {
-    return typeof v === "string" && v.length > 0 ? v : null;
-}
-function coerceNumberOrNull(v) {
-    return typeof v === "number" && Number.isFinite(v) ? v : null;
-}
 export function toMillis(v) {
     if (v == null)
         return null;
@@ -1691,9 +1600,7 @@ export function validateDesiredStatusPatch(desiredStatus) {
     return { ok: desiredStatus };
 }
 export function validateDeployBody(body) {
-    if (!isPlainRecord(body) ||
-        Object.keys(body).length !== 1 ||
-        !releaseSourceShaFromBody(body.sourceSha)) {
+    if (!isPlainRecord(body) || !releaseSourceShaFromBody(body.sourceSha) || !validEnvironmentBuilderRolloutBody(body)) {
         return {
             error: {
                 status: 400,
@@ -1701,7 +1608,14 @@ export function validateDeployBody(body) {
             },
         };
     }
-    return { ok: { sourceSha: body.sourceSha } };
+    const ownerUid = body.environmentBuilderOwnerUid;
+    return { ok: { sourceSha: body.sourceSha, ...(typeof ownerUid === "string" ? { environmentBuilderOwnerUid: ownerUid } : {}) } };
+}
+function validEnvironmentBuilderRolloutBody(body) {
+    const expected = body.environmentBuilderOwnerUid;
+    if (!Object.hasOwn(body, "environmentBuilderOwnerUid"))
+        return Object.keys(body).length === 1;
+    return Object.keys(body).length === 2 && typeof expected === "string" && /^[^/\s]{1,128}$/u.test(expected);
 }
 const ADD_GATEWAY_IMAGE_FIELDS = ["imageRepository", "imageTag"];
 function validateAddGatewayRequiredFields(body) {
@@ -1952,70 +1866,6 @@ function shapeDrawerOperation(id, data) {
         out.rolledBack = data.rolledBack;
     return out;
 }
-function shapeInvalidOperationAuditHistoryRecord(id, data) {
-    return {
-        id,
-        recordType: "audit",
-        invalid: true,
-        schemaVersion: typeof data.schemaVersion === "number" ? data.schemaVersion : null,
-        status: "invalid",
-        lifecycleStage: "invalid",
-        createdAt: typeof data.createdAt === "number" && Number.isFinite(data.createdAt)
-            ? data.createdAt
-            : 0,
-        completedAt: null,
-        error: "Unsupported or malformed operation audit record",
-    };
-}
-function shapeAuditHistoryPreCreatedAtFields(data) {
-    return {
-        ...(data.aliasOutcomes ? { aliasOutcomes: data.aliasOutcomes } : {}),
-        ...(data.releaseRollout ? { releaseRollout: data.releaseRollout } : {}),
-        ...(data.testProvenance ? { testProvenance: data.testProvenance } : {}),
-        ...(data.outcome ? { outcome: data.outcome } : {}),
-        ...(data.partialOutcome ? { partialOutcome: data.partialOutcome } : {}),
-    };
-}
-function shapeAuditHistoryActionFields(data) {
-    return {
-        ...(data.actionClaimId ? { actionClaimId: data.actionClaimId } : {}),
-        ...(data.actionStartedAt !== undefined ? { actionStartedAt: data.actionStartedAt } : {}),
-        ...(data.actionRecoveryCount !== undefined
-            ? { actionRecoveryCount: data.actionRecoveryCount }
-            : {}),
-    };
-}
-function shapeAuditHistoryErrorField(data) {
-    return {
-        ...(typeof data.error === "string" ? { error: data.error } : {}),
-    };
-}
-function shapeValidOperationAuditHistoryRecord(id, data) {
-    return {
-        id,
-        recordType: data.recordType,
-        schemaVersion: data.schemaVersion,
-        status: data.status,
-        lifecycleStage: data.lifecycleStage,
-        idempotencyKey: data.idempotencyKey,
-        mutationFingerprint: data.mutationFingerprint,
-        mutation: data.mutation,
-        kind: data.mutation.kind,
-        actor: data.actor,
-        createdBy: data.actor,
-        forced: data.forced,
-        what: data.what,
-        why: data.why,
-        target: data.target,
-        preActionStatus: data.preActionStatus,
-        aliasPlan: data.aliasPlan,
-        ...shapeAuditHistoryPreCreatedAtFields(data),
-        createdAt: data.createdAt,
-        ...shapeAuditHistoryActionFields(data),
-        completedAt: data.completedAt,
-        ...shapeAuditHistoryErrorField(data),
-    };
-}
 function attachHandoffProgress(gateways, byGateway) {
     for (const gateway of gateways) {
         gateway.handoffProgress = byGateway.get(gateway.gateway) ?? {};
@@ -2035,74 +1885,6 @@ export function projectHandoffProgress(assignments) {
         byGateway.set(assignment.gatewayId, slugs);
     }
     return byGateway;
-}
-function isUnresolvedMigrationFailure(data) {
-    return data.kind === OP_KIND_MIGRATE_USER && (data.status === "failed" || data.status === ROLLED_BACK_STATUS);
-}
-async function listUnresolvedOperationDocs(store, limit) {
-    const [inFlight, assignments] = await Promise.all([
-        store.journal.operations.listByStatus(["pending", "running"]),
-        store.gateways.assignments.listAll(),
-    ]);
-    const inFlightIds = new Set(inFlight.map((operation) => operation.id));
-    const pointed = new Set();
-    for (const assignment of assignments) {
-        const operationId = asStringOrNull(assignment.updatedByOperationId);
-        if (operationId && !inFlightIds.has(operationId))
-            pointed.add(operationId);
-    }
-    const pointedOperations = await store.journal.operations.getMany([...pointed]);
-    const pointedFailures = [...pointedOperations.values()].filter((operation) => isUnresolvedMigrationFailure({ ...operation }));
-    const createdAt = (operation) => coerceNumberOrNull(operation.createdAt) ?? 0;
-    const newestFirst = (operations) => operations.sort((a, b) => createdAt(b) - createdAt(a));
-    const inFlightCapped = newestFirst([...inFlight]).slice(0, limit);
-    return operationDocs(newestFirst([...pointedFailures, ...inFlightCapped]));
-}
-const JOURNAL_STATUS_FILTERS = [
-    "pending",
-    "running",
-    "succeeded",
-    "failed",
-    ROLLED_BACK_STATUS,
-    "recorded",
-    "in-progress",
-    "completed",
-];
-const JOURNAL_SCAN_PAGE_SIZE = 100;
-function isJournalStatusFilter(value) {
-    return JOURNAL_STATUS_FILTERS.includes(value);
-}
-async function listJournalDocsWithStatus(store, status, limit) {
-    const matching = [];
-    let after = null;
-    do {
-        const page = await store.journal.listRecent(after === null ? { limit: JOURNAL_SCAN_PAGE_SIZE } : { limit: JOURNAL_SCAN_PAGE_SIZE, after });
-        for (const record of page.items) {
-            if (record.status !== status)
-                continue;
-            matching.push(record);
-            if (matching.length === limit)
-                return operationDocs(matching);
-        }
-        after = page.next;
-    } while (after !== null);
-    return operationDocs(matching);
-}
-async function listOperationDocsForStatus(store, status, limit) {
-    if (status === undefined)
-        return operationDocs((await store.journal.listRecent({ limit })).items);
-    if (status === "unresolved")
-        return listUnresolvedOperationDocs(store, limit);
-    return listJournalDocsWithStatus(store, status, limit);
-}
-export function shapeOperationsHistoryRecord(id, data) {
-    if (isOperationAuditRow(data) && !isOperationAuditRecord(data)) {
-        return shapeInvalidOperationAuditHistoryRecord(id, data);
-    }
-    if (isOperationAuditRecord(data)) {
-        return shapeValidOperationAuditHistoryRecord(id, data);
-    }
-    return { id, ...data };
 }
 async function projectGatewaySummaryWithDiagnostics(deps, doc, glmDoc, now) {
     const summary = projectGatewaySummary(doc, glmDoc, now);
@@ -2191,34 +1973,6 @@ async function projectGatewaySummariesWithDiagnostics(deps, summaries, readBatch
         }));
     }
 }
-function operationGatewayId(input) {
-    for (const field of ["gatewayId", "toGatewayId", "fromGatewayId"]) {
-        const value = input[field];
-        if (typeof value === "string")
-            return value;
-    }
-    return null;
-}
-export async function createOperation(store, opts) {
-    return store.transaction({ label: "admin.fleet.createOperation" }, (transaction) => transaction.journal.operations.enqueue(operationDoc(opts, Date.now())));
-}
-function operationDoc(opts, createdAt) {
-    const gatewayId = operationGatewayId(opts.input);
-    const inputUid = typeof opts.input.uid === "string" ? opts.input.uid : null;
-    return {
-        kind: opts.kind,
-        status: "pending",
-        createdBy: opts.createdBy,
-        ...(opts.origin ? { origin: opts.origin } : {}),
-        createdAt,
-        startedAt: null,
-        completedAt: null,
-        input: opts.input,
-        steps: [],
-        ...(gatewayId !== null ? { gatewayId } : {}),
-        ...(inputUid !== null ? { inputUid } : {}),
-    };
-}
 async function readGatewayDoc(store, gatewayId) {
     return durableRootOf(await store.gateways.roots.get(gatewayId), gatewayId);
 }
@@ -2285,6 +2039,10 @@ async function centralManifestForSourceSha(authority, sourceSha) {
     return manifest;
 }
 function respondCentralReleaseError(res, error) {
+    if (error instanceof EnvironmentBuilderRolloutConflictError) {
+        res.status(409).json({ error: error.message });
+        return true;
+    }
     if (error instanceof CentralReleaseRequestError) {
         res.status(error.status).json(error.body);
         return true;
@@ -2938,14 +2696,6 @@ async function gatewayPatchRefusal(transaction, gatewayId) {
     }
     return null;
 }
-const IN_FLIGHT_OPERATION_STATUSES = ["pending", "running"];
-export function inFlightOperationsForUid(transaction, uid) {
-    return transaction.journal.operations.listForUid(uid, { statuses: [...IN_FLIGHT_OPERATION_STATUSES] });
-}
-export function isInFlightUserMigration(operation) {
-    return operation.kind === OP_KIND_MIGRATE_USER &&
-        (operation.status === "pending" || operation.status === "running");
-}
 function gatewayCreationBodyError(body) {
     const persistenceError = rejectPersistenceInBody(body);
     if (persistenceError)
@@ -3283,60 +3033,9 @@ export async function retryActivationLeaseReturn(transaction, input) {
     });
     return { kind: "retried" };
 }
-function sendOperatorPlacementRefusal(res, refusal, uid, gatewayId) {
-    if (refusal.reason === "user-not-found") {
-        res.status(404).json({ error: ERR_USER_NOT_FOUND, uid });
-        return;
-    }
-    if (refusal.reason === "gateway-not-found") {
-        res.status(404).json({ error: ERR_GATEWAY_NOT_FOUND, gatewayId });
-        return;
-    }
-    res.status(refusal.reason === "gateway-not-shared" ? 400 : 409).json({ error: refusal.message, reason: refusal.reason, uid, gatewayId });
-}
-async function servingSharedReleaseBlocker(transaction, input) {
-    if (input.gatewayId !== input.expectedGatewayId)
-        return `user is on ${input.gatewayId ?? "no gateway"}, not ${input.expectedGatewayId}`;
-    const [root, assignment] = await Promise.all([
-        transaction.gateways.roots.get(input.gatewayId),
-        transaction.gateways.assignments.get(input.gatewayId, input.uid),
-    ]);
-    if (root?.gatewayClass !== "shared")
-        return "not on a shared gateway";
-    if (assignment?.state !== "serving")
-        return `assignment is ${assignment?.state ?? "missing"}`;
-    const operation = input.operations[0];
-    return operation ? `operation ${operation.id} is ${operation.status}` : null;
-}
-function userMountOf(userRecord) {
-    return { currentGatewayId: userRecord?.gateway?.gatewayId ?? null, builderSlug: userRecord?.slug ?? null };
-}
 export async function readPlatformRuntimeConfig(store) {
     const config = await store.config.orchestrator.get();
     return { disposableGatewayIdleMs: config?.disposableGatewayIdleMs ?? DEFAULT_DISPOSABLE_GATEWAY_IDLE_MS };
-}
-async function setOperatorParkedIsolatedGatewayStatus(transaction, gatewayId, input) {
-    const gateway = await transaction.gateways.roots.get(gatewayId);
-    if (gateway?.gatewayClass !== "isolated")
-        return { dedicated: false };
-    if (gateway.ownerUid !== input.uid || gateway.desiredStatus === "retired" || gateway.runtimeRestartFence !== undefined || gateway.retirementClaim != null) {
-        return { dedicated: true, error: "dedicated gateway ownership or runtime outcome must settle before changing parking" };
-    }
-    await transaction.gateways.roots.patch(gatewayId, { desiredStatus: input.desiredStatus, updatedAt: Date.now(), updatedBy: input.actor ?? "unknown" });
-    return { dedicated: true };
-}
-async function updateOperatorParkingGateway(transaction, input) {
-    if (!input.gatewayId)
-        return { dedicated: false };
-    const assignment = await transaction.gateways.assignments.get(input.gatewayId, input.uid);
-    if (assignment && assignment.state !== "serving")
-        return { dedicated: false, error: `user roster state ${assignment.state} must settle before changing parking` };
-    const gateway = await setOperatorParkedIsolatedGatewayStatus(transaction, input.gatewayId, { ...input, desiredStatus: input.park ? "paused" : "running" });
-    if (gateway.error)
-        return gateway;
-    if (input.park && !gateway.dedicated)
-        await transaction.gateways.assignments.delete(input.gatewayId, input.uid);
-    return gateway;
 }
 export function createAdminFleetMutationRunner(store) {
     return async function runAdminFleetMutation(input) {
@@ -3395,6 +3094,8 @@ export function addAdminFleetRoutes(router, deps) {
     addAdminSharedPoolRoutes(router, {
         store,
         observeNativeReturnSharedDrains: deps.releaseEnvironment === "test",
+        releaseEnvironment: deps.releaseEnvironment,
+        releaseAuthority: deps.releaseAuthority,
         platformArtifact: deps.platformArtifact,
         readInstalledSharedRelease: deps.readInstalledSharedRelease,
         controllerStartedAt: deps.controllerStartedAt,
@@ -3402,6 +3103,7 @@ export function addAdminFleetRoutes(router, deps) {
         provisioningReadiness: deps.provisioningReadiness,
         readGatewayKubernetes: deps.readGatewayKubernetes,
         sourceRecoveryPending: deps.placement?.schedulerHandoffAwaitingRelease,
+        proveSharedDrainMove: deps.proveSharedDrainMove,
     });
     addAdminPlacementOwnerRoutes(router, { store, journal: runAdminFleetMutation, log: (message) => logger.info(message) });
     if (deps.placement)
@@ -3409,9 +3111,23 @@ export function addAdminFleetRoutes(router, deps) {
     if (deps.placementShared)
         addAdminPlacementSharedRoutes(router, { ...deps.placementShared, store, journal: runAdminFleetMutation });
     if (deps.isolated)
-        addAdminPlacementIsolatedRoutes(router, { store, releaseEnvironment: deps.releaseEnvironment, journal: runAdminFleetMutation, accounts: deps.accounts, capabilities: deps.isolated, log: (message) => deps.logger.info(message), warn: (message) => deps.logger.warn(message) });
+        addAdminPlacementIsolatedRoutes(router, { store, releaseEnvironment: deps.releaseEnvironment, releaseAuthority: deps.releaseAuthority, journal: runAdminFleetMutation, accounts: deps.accounts, capabilities: deps.isolated, log: (message) => deps.logger.info(message), warn: (message) => deps.logger.warn(message) });
     if (deps.strandedSource)
         addAdminStrandedSourceRoutes(router, { ...deps.strandedSource, store, journal: runAdminFleetMutation, log: (message) => logger.info(message) });
+    router.get("/gateway-releases/:sourceSha", async (req, res, next) => {
+        try {
+            const resolved = await resolveImmutableGatewayRelease(deps, req.params.sourceSha);
+            if ("error" in resolved) {
+                res.status(resolved.error.status).json(resolved.error.body);
+                return;
+            }
+            const { sourceSha, manifestDigest, openclawVersion, openclawSourceSha, openclawUpstreamRef, payloadHash, payload } = resolved.ok;
+            res.json({ sourceSha, manifestDigest, openclawVersion, openclawSourceSha, openclawUpstreamRef, payloadHash, payload });
+        }
+        catch (error) {
+            next(error);
+        }
+    });
     async function handleActiveUserDeletion(input) {
         const lifecycle = input.lifecycle;
         if (!userDeletionIsActive(lifecycle))
@@ -3697,57 +3413,7 @@ export function addAdminFleetRoutes(router, deps) {
             next(e);
         }
     });
-    router.post("/users/:uid/assign", async (req, res, next) => {
-        try {
-            const uid = req.params.uid;
-            const body = req.body;
-            if (!body.gatewayId || typeof body.gatewayId !== "string") {
-                res.status(400).json({ error: "missing gatewayId in body" });
-                return;
-            }
-            const targetGatewayId = body.gatewayId;
-            const plan = await planOperatorPlacement(store, { uid, gatewayId: targetGatewayId });
-            if (plan.kind === "refused") {
-                sendOperatorPlacementRefusal(res, plan, uid, targetGatewayId);
-                return;
-            }
-            const repair = plan.currentGatewayId === targetGatewayId;
-            const { placement, operationId } = await runAdminFleetMutation({
-                req,
-                what: "assign user to gateway",
-                why: ADMIN_FLEET_REQUEST_REASON,
-                target: { uid, gatewayId: targetGatewayId },
-                preActionStatus: { gatewayId: plan.currentGatewayId },
-                mutation: {
-                    kind: "assign-user",
-                    uid,
-                    gatewayId: targetGatewayId,
-                    assignmentWrite: repair ? "create-if-missing" : "upsert",
-                },
-                classifyResult: (result) => result.placement.kind === "refused"
-                    ? { outcome: "failed", error: result.placement.message }
-                    : { outcome: "completed" },
-                action: async (claim) => ({
-                    placement: await commitOperatorPlacement(store, { uid, gatewayId: targetGatewayId, source: "repair", now: Date.now() }),
-                    operationId: claim.auditId,
-                }),
-            });
-            if (placement.kind === "refused") {
-                sendOperatorPlacementRefusal(res, placement, uid, targetGatewayId);
-                return;
-            }
-            res.status(repair ? 200 : 202).json({
-                uid,
-                gatewayId: targetGatewayId,
-                gatewayProfile: SHARED_GATEWAY_MIRROR.gatewayProfile,
-                ...(repair ? { repaired: true } : {}),
-                operationId,
-            });
-        }
-        catch (e) {
-            next(e);
-        }
-    });
+    addAdminUserAssignmentRoutes(router, deps, runAdminFleetMutation);
     router.post("/gateways", async (req, res, next) => {
         try {
             const actor = req;
@@ -3989,6 +3655,11 @@ export function addAdminFleetRoutes(router, deps) {
                             },
                             now: createdAt,
                             updatedBy: createdBy,
+                            claimGuard: async ({ transaction }) => {
+                                if (!await transaction.gateways.assignments.isEmpty(id)) {
+                                    throw new GatewayRetirementConflictError(`gateway ${id} still has assigned users`);
+                                }
+                            },
                             supersededMoves: {
                                 operationIds: moves.waiting,
                                 cancelledBecause: `cancelled: gateway ${id} was retired by ${createdBy}`,
@@ -4016,6 +3687,7 @@ export function addAdminFleetRoutes(router, deps) {
     router.post("/gateways/:id/recover-source", async (req, res, next) => {
         try {
             const gatewayId = req.params.id, body = req.body ?? {}, sourceSha = body.sourceSha, predecessorId = body.supersedeRecoveryId;
+            const pairedSourceSha = body.pairedSourceSha;
             if (!validSourceRecoveryBody(body)) {
                 res.status(400).json({ error: "sourceSha is required" });
                 return;
@@ -4030,6 +3702,9 @@ export function addAdminFleetRoutes(router, deps) {
             const { source, supersede } = captured;
             const manifest = await centralManifestForSourceSha(deps.releaseAuthority, sourceSha);
             const payload = centralGatewayReleasePayload(manifest);
+            const pairedRelease = await readRecoveryPairedRelease(store, deps.releaseAuthority, gatewayId, {
+                sourceSha: pairedSourceSha, recoveryPayload: payload, agentStores: source.postgresAgentStores,
+            });
             if (supersede) {
                 const priorPayload = centralGatewayReleasePayload(await centralManifestForSourceSha(deps.releaseAuthority, supersede.input.sourceRecovery.sourceSha));
                 const priorImages = { gateway: `${priorPayload.imageRepository}:${priorPayload.imageTag}`,
@@ -4038,7 +3713,8 @@ export function addAdminFleetRoutes(router, deps) {
                     throw new SharedSourceRecoveryConflict("source recovery predecessor immutable build changed");
                 }
             }
-            const input = { gatewayId, sourceRecovery: { sourceSha, ...source, ...(source.postgresAgentStores ? { payload } : {}), ...(supersede ? { supersede } : {}), images: {
+            const input = { gatewayId, sourceRecovery: { sourceSha, ...source, ...(source.postgresAgentStores ? { payload } : {}),
+                    ...(supersede ? { supersede } : {}), ...(pairedRelease ? { pairedRelease } : {}), images: {
                         gateway: `${payload.imageRepository}:${payload.imageTag}`,
                         "gateway-edge": `${payload.gatewayEdgeImage.imageRepository}:${payload.gatewayEdgeImage.imageTag}`,
                     } } };
@@ -4214,49 +3890,7 @@ export function addAdminFleetRoutes(router, deps) {
             next(error);
         }
     });
-    router.get("/operations/parked", async (_req, res, next) => {
-        try {
-            const active = await store.journal.operations.listByStatus(["pending", "running"]);
-            const now = Date.now();
-            res.json({ operations: parkedOperationViews(active, now), generatedAt: new Date(now).toISOString() });
-        }
-        catch (error) {
-            next(error);
-        }
-    });
-    router.post("/operations/:id/resume-parked", async (req, res, next) => {
-        try {
-            const operationId = req.params.id;
-            const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
-            if (reason.length === 0) {
-                res.status(400).json({ error: "a reason is required to resume a parked operation" });
-                return;
-            }
-            const actor = req.uid;
-            if (!actor) {
-                res.status(403).json({ error: "Authenticated operator identity is required" });
-                return;
-            }
-            const park = assertResumableParkedOperation(await store.journal.operations.get(operationId), operationId);
-            const resumed = await runAdminFleetMutation({
-                req, what: "resume a parked operation", why: reason,
-                target: { operationId }, preActionStatus: { park },
-                mutation: { kind: "resume-parked-operation", operationId, parkedAt: park.parkedAt },
-                idempotencyScope: `resume-parked-operation:${operationId}:${park.parkedAt}`,
-                action: (claim) => store.transaction({ label: "admin-resume-parked-operation" }, (tx) => resumeParkedOperationInTransaction(tx, {
-                    operationId, parkedAt: park.parkedAt, actor, reason, auditId: claim.auditId, now: Date.now(),
-                })),
-            });
-            res.status(202).json({ operationId, park: resumed });
-        }
-        catch (error) {
-            if (error instanceof ParkedOperationResumeRefused) {
-                res.status(/does not exist/.test(error.message) ? 404 : 409).json({ error: error.message });
-                return;
-            }
-            next(error);
-        }
-    });
+    addAdminParkedOperationRoutes(router, deps, runAdminFleetMutation);
     router.post("/gateways/:id/recover-restore", async (req, res, next) => {
         try {
             const id = req.params.id;
@@ -4391,7 +4025,8 @@ export function addAdminFleetRoutes(router, deps) {
                 res.status(503).json({ error: "immutable build manifests are unavailable" });
                 return;
             }
-            const { sourceSha } = validation.ok;
+            const { sourceSha, environmentBuilderOwnerUid } = validation.ok;
+            const origin = environmentBuilderOwnerUid ? "automatic" : "operator";
             const manifest = await centralManifestForSourceSha(deps.releaseAuthority, sourceSha);
             const payload = centralGatewayReleasePayload(manifest);
             const artifact = gatewayArtifactFromReleasePayload(payload);
@@ -4413,16 +4048,18 @@ export function addAdminFleetRoutes(router, deps) {
                         gatewayId: id,
                         sourceSha,
                         manifestDigest: manifest.manifestDigest,
+                        ...(environmentBuilderOwnerUid ? { environmentBuilderOwnerUid } : {}),
                     },
                     action: async () => appendGatewayRelease(store, {
                         gateway,
                         artifact,
                         payload,
                         createdBy: actor.uid ?? "unknown",
-                        origin: "operator",
+                        origin,
+                        environmentBuilderOwnerUid,
                         now: Date.now(),
                         sourceRelease: gateway.latestRelease,
-                        note: `operator deployment of ${sourceSha}`,
+                        note: `${origin} deployment of ${sourceSha}`,
                     }),
                 });
             }
@@ -4535,324 +4172,7 @@ export function addAdminFleetRoutes(router, deps) {
             next(e);
         }
     });
-    router.get("/user-by-slug/:slug", async (req, res, next) => {
-        try {
-            const slug = req.params.slug;
-            const userRecord = await store.users.records.findBySlug(slug);
-            if (userRecord) {
-                res.json({ uid: userRecord.uid, currentGatewayId: userRecord.gateway?.gatewayId ?? null });
-                return;
-            }
-            res.status(404).json({ error: "user not found", slug });
-        }
-        catch (e) {
-            next(e);
-        }
-    });
-    function parsePlacementCommand(body) {
-        const command = (body ?? {});
-        const park = command.managedBy === "operator" && command.gatewayId === null;
-        const release = command.managedBy === "cowboy" && command.gatewayId === undefined;
-        if (!park && !release)
-            return { error: "choose operator with gatewayId=null to park, or cowboy to release" };
-        const expectedGatewayId = command.expectedGatewayId;
-        if (expectedGatewayId === undefined)
-            return { park, release, expectedGatewayId };
-        if (!release || typeof expectedGatewayId !== "string" || expectedGatewayId === "") {
-            return { error: "expectedGatewayId names the shared gateway a user is released on, and only with cowboy" };
-        }
-        return { park, release, expectedGatewayId };
-    }
-    async function findInFlightMigrateOp(uid) {
-        const operation = (await inFlightOperationsForUid(store, uid)).find(isInFlightUserMigration);
-        return operation ? { id: operation.id } : null;
-    }
-    router.patch("/users/:uid/placement", async (req, res, next) => {
-        try {
-            const command = parsePlacementCommand(req.body);
-            if ("error" in command) {
-                res.status(400).json({ error: command.error });
-                return;
-            }
-            const { park, release, expectedGatewayId } = command;
-            const uid = req.params.uid;
-            const before = await store.users.records.get(uid);
-            const outcome = await runAdminFleetMutation({
-                req,
-                what: park ? "park user" : "release user to the fleet controller",
-                why: ADMIN_FLEET_REQUEST_REASON,
-                target: { uid },
-                preActionStatus: { gatewayId: before?.gateway?.gatewayId ?? null },
-                mutation: { kind: park ? "park-user" : "place-user", uid },
-                classifyResult: result => result.status >= 400
-                    ? { outcome: "failed", error: String(result.body.error) }
-                    : { outcome: "completed" },
-                action: () => store.transaction({ label: "admin.fleet.customerPlacement" }, async (transaction) => {
-                    const [userRecord, operations] = await Promise.all([
-                        transaction.users.records.get(uid),
-                        inFlightOperationsForUid(transaction, uid),
-                    ]);
-                    if (!userRecord)
-                        return { status: 404, body: { error: ERR_USER_NOT_FOUND, uid } };
-                    if (isolatedRuntimeMutationFenced(userRecord))
-                        return { status: 409, body: { error: "user restore or source transfer is unresolved — cannot change placement", uid } };
-                    const inFlight = operations.find(isInFlightUserMigration);
-                    if (inFlight)
-                        return { status: 409, body: { error: "user migration is pending or running — cannot change placement", operationId: inFlight.id, uid } };
-                    const gatewayId = userRecord.gateway?.gatewayId ?? null;
-                    if (typeof expectedGatewayId === "string") {
-                        const blocker = await servingSharedReleaseBlocker(transaction, { uid, gatewayId, expectedGatewayId, operations });
-                        if (blocker !== null)
-                            return { status: 409, body: { code: "precondition-failed", error: blocker, uid } };
-                    }
-                    const gateway = await updateOperatorParkingGateway(transaction, { gatewayId, uid, actor: req.uid, park });
-                    if (gateway.error)
-                        return { status: 409, body: { error: gateway.error, uid } };
-                    if (release) {
-                        const provisioningComplete = (userRecord.provisioning.status ?? userRecord.openclaw.status) === "complete";
-                        await transaction.users.records.patch(uid, {
-                            openclaw: { managedBy: "cowboy" },
-                            ...(provisioningComplete ? { provisioning: { status: "complete" } } : {}),
-                        });
-                        return { status: 200, body: { uid, managedBy: "cowboy" } };
-                    }
-                    await transaction.users.records.patch(uid, { openclaw: { managedBy: "operator" } });
-                    if (gateway.dedicated) {
-                        return { status: 200, body: { uid, parked: true, gatewayId, managedBy: "operator" } };
-                    }
-                    await transaction.users.records.setGatewayMirror(uid, { clear: true });
-                    return { status: 200, body: { uid, parked: true, managedBy: "operator" } };
-                }),
-            });
-            res.status(outcome.status).json(outcome.body);
-        }
-        catch (error) {
-            next(error);
-        }
-    });
-    router.post("/users/:uid/isolated-gateway", async (req, res, next) => {
-        try {
-            const uid = req.params.uid;
-            const sizingProfile = (req.body ?? {}).sizingProfile;
-            const planned = await planOperatorIsolatedGateway(store, { uid, sizingProfile });
-            if ("refusal" in planned) {
-                res.status(planned.refusal.status).json(planned.refusal.body);
-                return;
-            }
-            const allocationId = operatorAllocationId();
-            const outcome = await runAdminFleetMutation({
-                req,
-                what: "move user to an isolated gateway",
-                idempotencyScope: "give user an isolated gateway",
-                why: ADMIN_FLEET_REQUEST_REASON,
-                target: { uid },
-                preActionStatus: { gatewayId: planned.sourceGatewayId },
-                mutation: {
-                    kind: "move-to-isolated-gateway",
-                    uid,
-                    sizingProfile: planned.sizingKey,
-                    fromGatewayId: planned.sourceGatewayId,
-                },
-                classifyResult: (result) => result.status >= 400
-                    ? { outcome: "failed", error: String(result.body.error) }
-                    : { outcome: "completed" },
-                action: () => giveOperatorIsolatedGateway(store, {
-                    uid,
-                    sizingProfile,
-                    actor: req.uid ?? "unknown",
-                    allocationId,
-                    now: Date.now(),
-                }),
-            });
-            res.status(outcome.status).json(outcome.body);
-        }
-        catch (error) {
-            next(error);
-        }
-    });
-    router.post("/users/:uid/migrate", async (req, res, next) => {
-        try {
-            const uid = req.params.uid;
-            const body = req.body;
-            if (typeof body.to !== "string" || body.to.length === 0) {
-                res
-                    .status(400)
-                    .json({ error: "missing target gateway", required: ["to"] });
-                return;
-            }
-            const inFlight = await findInFlightMigrateOp(uid);
-            if (inFlight) {
-                res.status(409).json({
-                    error: "a migration for this user is already pending or running",
-                    operationId: inFlight.id,
-                    uid,
-                });
-                return;
-            }
-            // Registration is either doc; readiness comes from the relocated
-            // glmGateways/{id}.heartbeat (cutover step 2).
-            const target = await readGatewayRegistrationReadiness(store, body.to);
-            if (!target.registered) {
-                res.status(404).json({
-                    error: "target gateway not registered",
-                    gatewayId: body.to,
-                });
-                return;
-            }
-            if (target.gatewayClass !== "shared") {
-                const refusal = await ownIsolatedGatewayTargetRefusal(store, uid, body.to);
-                if (refusal) {
-                    res.status(refusal.status).json(refusal.body);
-                    return;
-                }
-            }
-            if (target.status !== "ready") {
-                res.status(409).json({
-                    error: ERR_TARGET_GATEWAY_NOT_READY,
-                    gatewayId: body.to,
-                    status: target.status ?? "unknown",
-                });
-                return;
-            }
-            const { currentGatewayId, builderSlug } = userMountOf(await store.users.records.get(uid));
-            if (currentGatewayId === body.to) {
-                res.status(409).json({
-                    error: "user is already mounted on the target gateway",
-                    uid,
-                    gatewayId: body.to,
-                });
-                return;
-            }
-            const actor = req;
-            const createdBy = actor.uid ?? "unknown";
-            const operationId = await runAdminFleetMutation({
-                req,
-                what: "migrate user",
-                why: ADMIN_FLEET_REQUEST_REASON,
-                target: { uid, gatewayId: body.to },
-                preActionStatus: { gatewayId: currentGatewayId ?? null },
-                mutation: {
-                    kind: OP_KIND_MIGRATE_USER,
-                    uid,
-                    ...(currentGatewayId ? { fromGatewayId: currentGatewayId } : {}),
-                    toGatewayId: body.to,
-                },
-                action: async () => createOperation(store, {
-                    kind: OP_KIND_MIGRATE_USER,
-                    createdBy,
-                    input: {
-                        uid,
-                        ...(builderSlug ? { userSlug: builderSlug } : {}),
-                        ...(currentGatewayId ? { fromGatewayId: currentGatewayId } : {}),
-                        toGatewayId: body.to,
-                    },
-                }),
-            });
-            res.status(202).json({ operationId });
-        }
-        catch (e) {
-            next(e);
-        }
-    });
-    // Clears the user's gateway placement so they land in pending-placement:
-    // deletes gateways/{gw}/assignments/{uid} AND clears the user mirror fields in
-    // ONE transaction (same all-or-nothing discipline as commitCutoverAtomic). The
-    // guard runs INSIDE that transaction — it re-reads the in-flight migrate ops
-    // (a migrate enqueued between check and commit conflicts the txn's query read
-    // and retries) and the assignment doc's durable `state`, refusing (409) if a
-    // migrate op is pending/running OR the durable roster state is not "serving"
-    // (a terminal failed roll can leave the user quiescing with no live op).
-    // Never destructive beyond the placement: the user + workspace stay put.
-    router.post("/users/:uid/unassign", async (req, res, next) => {
-        try {
-            const uid = req.params.uid;
-            const userBefore = await store.users.records.get(uid);
-            const preActionGatewayId = userBefore?.gateway?.gatewayId ?? null;
-            const outcome = await runAdminFleetMutation({
-                req,
-                what: "unassign user from gateway",
-                why: ADMIN_FLEET_REQUEST_REASON,
-                target: { uid },
-                preActionStatus: { gatewayId: preActionGatewayId },
-                mutation: {
-                    kind: "unassign-user",
-                    uid,
-                    ...(preActionGatewayId ? { gatewayId: preActionGatewayId } : {}),
-                },
-                classifyResult: (result) => result.status >= 400
-                    ? {
-                        outcome: "failed",
-                        error: typeof result.body.error === "string"
-                            ? result.body.error
-                            : `unassign returned ${result.status}`,
-                    }
-                    : { outcome: "completed" },
-                action: async (claim) => store.transaction({ label: "admin.fleet.unassignCustomer" }, async (transaction) => {
-                    const userRecord = await transaction.users.records.get(uid);
-                    if (!userRecord) {
-                        return { status: 404, body: { error: ERR_USER_NOT_FOUND, uid } };
-                    }
-                    if (isolatedRuntimeMutationFenced(userRecord)) {
-                        const action = userRecord.fences.restoreFence !== undefined ? "restore" : "source transfer";
-                        return { status: 409, body: { error: `user ${action} outcome is unresolved — cannot unassign`, uid } };
-                    }
-                    const currentGatewayId = userRecord.gateway?.gatewayId ?? null;
-                    if (!currentGatewayId) {
-                        return { status: 409, body: { error: "user is already unassigned", uid } };
-                    }
-                    const [assignment, operations] = await Promise.all([
-                        transaction.gateways.assignments.get(currentGatewayId, uid),
-                        inFlightOperationsForUid(transaction, uid),
-                    ]);
-                    const inFlight = operations.find(isInFlightUserMigration);
-                    if (inFlight) {
-                        return {
-                            status: 409,
-                            body: {
-                                error: "a migration for this user is pending or running — let it finish or fail before unassigning",
-                                operationId: inFlight.id,
-                                uid,
-                            },
-                        };
-                    }
-                    if (assignment && assignment.state !== "serving") {
-                        return {
-                            status: 409,
-                            body: {
-                                error: `user is mid-migration (roster state ${assignment.state}) — cannot unassign until the migration settles`,
-                                uid,
-                                state: assignment.state,
-                            },
-                        };
-                    }
-                    await transaction.gateways.assignments.delete(currentGatewayId, uid);
-                    await transaction.users.records.setGatewayMirror(uid, { clear: true });
-                    return {
-                        status: 200,
-                        body: {
-                            unassigned: true,
-                            uid,
-                            from: currentGatewayId,
-                            operationId: claim.auditId,
-                        },
-                        from: currentGatewayId,
-                    };
-                }),
-            });
-            if (outcome.status === 200) {
-                const actor = req.uid ?? "unknown";
-                deps.logger.info("admin unassigned user from gateway", {
-                    actor,
-                    uid,
-                    from: outcome.from,
-                });
-            }
-            res.status(outcome.status).json(outcome.body);
-        }
-        catch (e) {
-            next(e);
-        }
-    });
+    addAdminUserMoveRoutes(router, deps, runAdminFleetMutation);
     router.post("/rollouts", async (req, res, next) => {
         try {
             const body = req.body;
@@ -4944,67 +4264,7 @@ export function addAdminFleetRoutes(router, deps) {
             next(e);
         }
     });
-    router.get("/operations", async (req, res, next) => {
-        try {
-            const limit = Math.min(100, Math.max(1, parseInt(req.query.limit ?? "25", 10)));
-            const status = req.query.status;
-            if (status !== undefined && status !== "unresolved" && !isJournalStatusFilter(status)) {
-                res.status(400).json({
-                    error: `status must be omitted, "unresolved", or one of: ${JOURNAL_STATUS_FILTERS.join(", ")}`,
-                    got: status,
-                });
-                return;
-            }
-            const docs = await listOperationDocsForStatus(store, status, limit);
-            const operations = await withActorEmails(accounts, docs.map((doc) => shapeOperationsHistoryRecord(doc.id, doc.data())));
-            res.json({ operations, generatedAt: new Date().toISOString() });
-        }
-        catch (e) {
-            next(e);
-        }
-    });
-    router.get("/operations/lookup", async (req, res, next) => {
-        try {
-            const ids = parseOperationLookupIds(req.query.ids);
-            if (typeof ids === "string") {
-                res.status(400).json({ error: ids });
-                return;
-            }
-            const { present, missing } = await store.transaction({ label: "admin-operation-lookup", readOnly: true }, async (tx) => {
-                const found = await tx.journal.operations.getMany(ids);
-                const present = await Promise.all(ids.flatMap((id) => {
-                    const record = found.get(id);
-                    if (record === undefined)
-                        return [];
-                    return [retryTransferTargetGatewayId(tx, record).then(targetGatewayId => {
-                            const shaped = operationReadShape(record, deps.placement?.schedulerHandoffAwaitingRelease);
-                            return targetGatewayId ? { ...shaped, retryTransferTargetGatewayId: targetGatewayId } : shaped;
-                        })];
-                }));
-                return { present, missing: ids.filter(id => !found.has(id)) };
-            });
-            const operations = await withActorEmails(accounts, present);
-            res.json({ operations, missing, generatedAt: new Date().toISOString() });
-        }
-        catch (e) {
-            next(e);
-        }
-    });
-    router.get("/operations/:id", async (req, res, next) => {
-        try {
-            const id = req.params.id;
-            const record = await store.journal.getRecord(id);
-            if (!record) {
-                res.status(404).json({ error: ERR_OPERATION_NOT_FOUND, operationId: id });
-                return;
-            }
-            const [operation] = await withActorEmails(accounts, [operationReadShape(record, deps.placement?.schedulerHandoffAwaitingRelease)]);
-            res.json({ operation });
-        }
-        catch (e) {
-            next(e);
-        }
-    });
+    addAdminOperationReadRoutes(router, deps);
     router.use(refuseUnansweredAdminDryRun);
     router.use(respondToAdminFleetMutationError);
     return router;

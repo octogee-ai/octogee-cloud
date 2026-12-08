@@ -38,10 +38,10 @@ describe("Mattermost account SecretRefs", () => {
   });
 
   it("uses JSON Pointer ids with the platform file provider", () => {
-    expect(mattermostAccountSecretRef("ceckert/coach~blue")).toEqual({
+    expect(mattermostAccountSecretRef("fixture/coach~blue")).toEqual({
       source: "file",
       provider: "octogee-mattermost",
-      id: "/ceckert~1coach~0blue",
+      id: "/fixture~1coach~0blue",
     });
   });
 
@@ -49,13 +49,13 @@ describe("Mattermost account SecretRefs", () => {
     const openclawDir = tempOpenClawDir();
 
     await updateMattermostAccountSecrets(openclawDir, {
-      set: { "ceckert-coach": "default-agent-pat" },
+      set: { "fixture-coach": "default-agent-pat" },
     });
 
     const secretPath = mattermostAccountSecretsPath(openclawDir);
     expect(secretPath).not.toContain("system_config");
     expect(JSON.parse(fs.readFileSync(secretPath, "utf8"))).toEqual({
-      "ceckert-coach": "default-agent-pat",
+      "fixture-coach": "default-agent-pat",
     });
     expect(fs.statSync(secretPath).mode & 0o777).toBe(0o600);
     expect(fs.readdirSync(path.dirname(secretPath))).toEqual(["mattermost-accounts.json"]);

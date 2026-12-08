@@ -134,7 +134,25 @@ rm -f /tmp/limine-update.log
 sed -i -E 's/^#?timeout:.*/timeout: 0/' /boot/limine.conf
 grep -q '^timeout: 0' /boot/limine.conf || printf 'timeout: 0\n' >> /boot/limine.conf
 systemctl unmask NetworkManager-wait-online.service
-systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-metadata-ssh-keys.timer octo-gateway-agent.service sshd.service NetworkManager.service NetworkManager-wait-online.service docker.service
+if [[ "${BASE_ONLY:-0}" == 1 ]]; then
+  install -d /usr/share/octogee-image-stage/systemd
+  for dropin in docker.service.d/10-octogee-home.conf sshd.service.d/10-octogee-home-authorization.conf user@1000.service.d/10-octogee-home.conf; do
+    install -d "/usr/share/octogee-image-stage/systemd/$(dirname "$dropin")"
+    mv "/etc/systemd/system/$dropin" "/usr/share/octogee-image-stage/systemd/$dropin"
+  done
+  install -d /etc/systemd/system/sshd.service.d
+  cat > /etc/systemd/system/sshd.service.d/10-octogee-preload-keys.conf <<'DROPIN'
+[Unit]
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStartPre=/usr/local/bin/octo-metadata-ssh-keys
+DROPIN
+  systemctl enable octo-metadata-ssh-keys.timer sshd.service NetworkManager.service NetworkManager-wait-online.service docker.service
+else
+  systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-metadata-ssh-keys.timer octo-gateway-agent.service sshd.service NetworkManager.service NetworkManager-wait-online.service docker.service
+fi
 systemctl disable sddm.service
 systemctl mask sddm.service
 systemctl disable --now cups.service cups.path avahi-daemon.service bluetooth.service >/dev/null 2>&1 || true

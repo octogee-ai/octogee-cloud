@@ -115,20 +115,23 @@ async function restoreUserRuntimeFromSnapshotInner(adapter, snapshot, opts) {
     const markStep = opts.markStep ?? (() => { });
     const { slug, uid } = snapshot;
     const startedAt = Date.now();
-    adapter.log(`[restore:${slug}] starting durable restore for migration (repoUrl=${snapshot.repoUrl ? "set" : "empty"}, projects=${snapshot.projects?.length ?? 0})`);
+    adapter.log(`[restore:${slug}] starting durable restore for migration`);
     throwIfAborted(signal, uid);
     markStep("ssh-key");
     steps.push(...(await ensureSshKeyAndGitea(adapter, slug, true)));
     throwIfAborted(signal, uid);
     markStep("workspace-repo");
+    const seedTemplates = opts.skipWorkspaceTemplateSeeding !== true;
     const workspaceSteps = snapshot.repoUrl
-        ? await convergeWorkspaceCheckout(adapter, uid, snapshot, ctx)
+        ? await convergeWorkspaceCheckout(adapter, uid, snapshot, ctx, { seedTemplates })
         : [];
     steps.push(...workspaceSteps);
-    if (!workspaceSteps.includes("write-templates")) {
+    if (!workspaceSteps.includes("clone-workspace-repo")) {
         adapter.ensureUserDirectories(slug);
-        await adapter.writeUserTemplateFiles(ctx);
-        steps.push("write-templates");
+        if (seedTemplates) {
+            await adapter.writeUserTemplateFiles(ctx);
+            steps.push("write-templates");
+        }
     }
     throwIfAborted(signal, uid);
     markStep("project-clones");
@@ -153,20 +156,22 @@ async function restoreUserRuntimeFromSnapshotInner(adapter, snapshot, opts) {
     steps.push(CONFIG_PATCH);
     throwIfAborted(signal, uid);
     markStep("reassert-converged");
-    const reassertSteps = await reassertConvergedState(adapter, snapshot);
+    const reassertSteps = await reassertConvergedState(adapter, snapshot, opts.deferWorkspaceContextReassert !== true);
     steps.push(...reassertSteps);
     const convergedState = CONVERGED_STATE_STEPS.every((step) => reassertSteps.includes(step));
     throwIfAborted(signal, uid);
-    markStep(VERIFY_CHANNEL_READY);
-    await verifyChannelReady(adapter, slug, verifyTimeoutMs);
-    steps.push(VERIFY_CHANNEL_READY);
-    throwIfAborted(signal, uid);
-    const admittedSnapshot = {
-        ...snapshot,
-        projectAgents: snapshot.projectAgents?.filter((agent) => !projectClones.pending.includes(agent.projectId)),
-    };
-    if (!await adapter.projectAgentsHealthy(admittedSnapshot)) {
-        throw new Error(`[restore:${slug}] project agents are not connected to their configured channels`);
+    if (!opts.deferRuntimeVerification) {
+        markStep(VERIFY_CHANNEL_READY);
+        await verifyChannelReady(adapter, slug, verifyTimeoutMs);
+        steps.push(VERIFY_CHANNEL_READY);
+        throwIfAborted(signal, uid);
+        const admittedSnapshot = {
+            ...snapshot,
+            projectAgents: snapshot.projectAgents?.filter((agent) => !projectClones.pending.includes(agent.projectId)),
+        };
+        if (!await adapter.projectAgentsHealthy(admittedSnapshot)) {
+            throw new Error(`[restore:${slug}] project agents are not connected to their configured channels`);
+        }
     }
     throwIfAborted(signal, uid);
     if (!opts.keepSourceQuiescing) {
@@ -189,9 +194,16 @@ function githubRepoSourceOf(target) {
 }
 function projectCloneOptions(target, signal) {
     const repoSource = githubRepoSourceOf(target);
-    if (!repoSource && !signal)
+    if (!repoSource && !signal && target.giteaRepoId === undefined)
         return undefined;
-    return { ...(repoSource ? { repoSource } : {}), ...(signal ? { signal } : {}) };
+    return {
+        ...(repoSource ? { repoSource } : {}),
+        ...(target.giteaRepoId !== undefined ? { giteaRepoId: target.giteaRepoId } : {}),
+        ...(signal ? { signal } : {}),
+    };
+}
+function withProjectRepositoryId(options, target) {
+    return target.giteaRepoId === undefined ? options : { ...options, giteaRepoId: target.giteaRepoId };
 }
 function projectCloneSourceLabel(target) {
     const repoSource = githubRepoSourceOf(target);
@@ -224,7 +236,7 @@ export async function cloneProjectsFromSnapshot(adapter, snapshot, options = {})
         try {
             const cloned = await adapter.cloneProjectRepo(snapshot.slug, project.projectSlug, project.giteaRepoName, githubRepoSourceOf(project)
                 ? projectCloneOptions(project)
-                : refreshOptions);
+                : withProjectRepositoryId(refreshOptions, project));
             options.signal?.throwIfAborted();
             if (cloned)
                 steps.push("project-clone");
@@ -498,7 +510,7 @@ async function provisionWorkspace(adapter, snapshot, ctx, markStep, through) {
         : await ensureSshKeyAndGitea(adapter, slug)));
     markStep("workspace-repo");
     steps.push(...(through
-        ? await convergeWorkspaceCheckout(adapter, uid, snapshot, ctx, "service")
+        ? await convergeWorkspaceCheckout(adapter, uid, snapshot, ctx, { path: "service" })
         : await ensureWorkspaceRepo(adapter, uid, snapshot, ctx)));
     markStep("project-clones");
     const projectClones = rehydratesProjectCheckouts(adapter, snapshot)
@@ -573,19 +585,19 @@ async function ensureWorkspaceRepo(adapter, uid, snapshot, ctx) {
     await adapter.gitHost.ensureRepo(snapshot.slug, { kind: "system-config" });
     return convergeWorkspaceCheckout(adapter, uid, snapshot, ctx);
 }
-async function convergeWorkspaceCheckout(adapter, uid, snapshot, ctx, path = "gateway") {
+async function convergeWorkspaceCheckout(adapter, uid, snapshot, ctx, { path = "gateway", seedTemplates = true } = {}) {
     const { slug } = snapshot;
     if (adapter.hasWorkspaceGitDir(slug)) {
         if (adapter.hasGitRemote(slug))
             return [];
         if (snapshot.repoUrl) {
             adapter.log(`[add:${slug}] workspace Git metadata is incomplete; repairing from canonical Gitea`);
-            return cloneExistingWorkspaceRepo(adapter, snapshot, ctx);
+            return cloneExistingWorkspaceRepo(adapter, snapshot, ctx, seedTemplates);
         }
         return recoverMissingWorkspaceRemote(adapter, uid, ctx, path);
     }
     if (snapshot.repoUrl) {
-        return cloneExistingWorkspaceRepo(adapter, snapshot, ctx);
+        return cloneExistingWorkspaceRepo(adapter, snapshot, ctx, seedTemplates);
     }
     return initNewWorkspaceRepo(adapter, uid, ctx, path);
 }
@@ -599,7 +611,7 @@ async function recoverMissingWorkspaceRemote(adapter, uid, ctx, path) {
     adapter.log(`[add:${ctx.slug}] workspace remote recovered + Firestore updated (${repoUrl})`);
     return ["init-workspace-repo"];
 }
-async function cloneExistingWorkspaceRepo(adapter, snapshot, ctx) {
+async function cloneExistingWorkspaceRepo(adapter, snapshot, ctx, seedTemplates) {
     const { slug, repoUrl } = snapshot;
     if (adapter.hasUserDir(slug) && !adapter.hasWorkspaceGitDir(slug)) {
         adapter.log(`[add:${slug}] removing partial workspace before clone; projects stay`);
@@ -610,9 +622,10 @@ async function cloneExistingWorkspaceRepo(adapter, snapshot, ctx) {
         throw new Error(`[add:${slug}] workspace clone from ${repoUrl} failed`);
     }
     adapter.ensureUserDirectories(slug);
-    await adapter.writeUserTemplateFiles(ctx);
-    adapter.log(`[add:${slug}] workspace cloned from Gitea; template files ensured`);
-    return ["clone-workspace-repo", "write-templates"];
+    if (seedTemplates)
+        await adapter.writeUserTemplateFiles(ctx);
+    adapter.log(`[add:${slug}] workspace cloned from Gitea`);
+    return seedTemplates ? ["clone-workspace-repo", "write-templates"] : ["clone-workspace-repo"];
 }
 async function initNewWorkspaceRepo(adapter, uid, ctx, path) {
     adapter.ensureUserDirectories(ctx.slug);
@@ -688,7 +701,7 @@ async function refreshSnapshotForReassert(adapter, snapshot) {
 // provision AND re-mount, but they are independent failure domains: one
 // failing must never skip the other, and neither should cost a user a
 // second Firestore read.
-async function reassertConvergedState(adapter, snapshot) {
+async function reassertConvergedState(adapter, snapshot, reassertContextFiles = true) {
     const refreshed = await refreshSnapshotForReassert(adapter, snapshot);
     const userData = byotUserDataFromSnapshot(refreshed);
     const steps = [];
@@ -699,6 +712,8 @@ async function reassertConvergedState(adapter, snapshot) {
     catch (err) {
         adapter.log(`[add:${snapshot.slug}] ⚠ byot re-assert failed (non-fatal; retry on next sync/re-mount): ${String(err)}`);
     }
+    if (!reassertContextFiles)
+        return steps;
     try {
         await adapter.reassertConvergedContextFilesForUser(userData);
         steps.push("context-files-reassert");

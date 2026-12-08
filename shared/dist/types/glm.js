@@ -75,11 +75,18 @@ export const GLM_GATEWAY_VM_RUNTIME_DOC = "runtime";
 export function gatewayVmRuntimeDocPath(gatewayId) {
     return `${GLM_GATEWAYS_COLLECTION}/${gatewayId}/${GLM_GATEWAY_VM_SUBCOLLECTION}/${GLM_GATEWAY_VM_RUNTIME_DOC}`;
 }
+function validRuntimeUserAllocation(identity) {
+    const { leaseId, generation } = identity;
+    return (leaseId === undefined && generation === undefined) ||
+        (typeof leaseId === "string" && leaseId.length > 0 && typeof generation === "number" &&
+            Number.isSafeInteger(generation) && generation > 0);
+}
 export function isRuntimeUserIdentity(value) {
     const identity = value;
     return !!identity && typeof identity === "object" &&
         typeof identity.ownerUid === "string" && identity.ownerUid.length > 0 &&
-        typeof identity.builderSlug === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(identity.builderSlug);
+        typeof identity.builderSlug === "string" && /^[a-z0-9]+(?:-[a-z0-9]+)*$/u.test(identity.builderSlug) &&
+        validRuntimeUserAllocation(identity);
 }
 function runtimeBundleImageValid(b) {
     return typeof b.imageRepository === "string" && typeof b.imageTag === "string"
@@ -201,6 +208,7 @@ export const GATEWAY_DESKTOP_NODE_IDENTITY_DIR = "/run/octogee/desktop-node-iden
 export const GATEWAY_DESKTOP_NODE_IDENTITY_PATH = `${GATEWAY_DESKTOP_NODE_IDENTITY_DIR}/identity.json`;
 export const GATEWAY_DESKTOP_NODE_NAME = "octogee-desktop";
 export const GATEWAY_DESKTOP_RUNTIME_DIR = "/run/user/1000";
+export const GATEWAY_HOST_DESKTOP_AUTH_DIR = "/run/octogee-desktop-vnc";
 const GCE_INSTANCE_NAME_MAX = 63;
 const GCE_INSTANCE_NAME_HASH_LENGTH = 8;
 function fnv1a32Hex(input) {

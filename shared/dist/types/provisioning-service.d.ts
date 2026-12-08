@@ -80,12 +80,17 @@ export interface UserProvisioning {
     uid: string;
     generation: number;
     resourceVersion: string;
+    sourceRevision: string;
     spec: UserProvisioningSpec;
     status: UserProvisioningStatus;
 }
 export interface PutUserProvisioningRequest {
     spec: UserProvisioningSpec;
+    sourceRevision: string;
     expectedResourceVersion?: string;
+}
+export interface DeleteUserProvisioningRequest {
+    sourceRevision: string;
 }
 export interface GitKeySpec {
     publicKey: string;
@@ -113,6 +118,7 @@ export interface GitKeyHolderSummary {
 }
 export interface GitKeyHoldersResponse {
     holders: GitKeyHolderSummary[];
+    asOf: string;
 }
 export interface GitKeyRelease {
     remaining: number;
@@ -178,7 +184,7 @@ export interface ProvisioningAttempt {
 export interface ProvisioningEventsResponse {
     items: ProvisioningAttempt[];
 }
-export declare const PROVISIONING_ERROR_CODES: readonly ["invalid-request", "unauthenticated", "forbidden", "not-found", "precondition-failed", "idempotency-conflict", "work-running", "not-retryable", "not-issued", "resource-version-expired", "rate-limited", "unavailable"];
+export declare const PROVISIONING_ERROR_CODES: readonly ["invalid-request", "unauthenticated", "forbidden", "not-found", "precondition-failed", "stale-source-revision", "idempotency-conflict", "work-running", "not-retryable", "not-issued", "resource-version-expired", "rate-limited", "unavailable"];
 export type ProvisioningErrorCode = (typeof PROVISIONING_ERROR_CODES)[number];
 export interface ProvisioningErrorBody {
     code: ProvisioningErrorCode;

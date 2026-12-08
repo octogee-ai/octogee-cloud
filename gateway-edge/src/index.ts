@@ -11,11 +11,13 @@ import { errorHandler } from "@octogee/core/http/errors";
 import { logger } from "@octogee/core/http/logging";
 import { helmetMiddleware, dashboardAssetRateLimit } from "@octogee/core/http/security";
 import { requireAuthenticatedUid } from "@octogee/core/http/auth";
-import { authenticationFailureLimit } from "@octogee/core/http/authenticated-request-limit";
+import { authenticatedRequestLimit, authenticationFailureLimit } from "@octogee/core/http/authenticated-request-limit";
 import { installBodyParsers } from "@octogee/core/http/body-parsers";
 
 import { mountApi } from "./routes/mount-api.js";
 import automationsRoutes from "./routes/automations.js";
+import { chatModel } from "./routes/chat-model.js";
+import { workspaceAgentProfile } from "./routes/workspace-agent-profile.js";
 import gitRoutes from "./routes/workspace/git.js";
 import byosubHealthRoutes from "./routes/byosub-health.js";
 import { createByosubAuthRouter } from "./routes/byosub-auth.js";
@@ -31,9 +33,6 @@ import { createAgentImportsRouter } from "./routes/agent-imports.js";
 import { createAgentExportsRouter } from "./routes/agent-exports.js";
 import { createAgentImportRuntime, invokeLocalOpenClaw } from "./lib/agent-import-runtime.js";
 import { startDesktopNodePairing } from "./lib/desktop-node-pairing.js";
-import { createGatewayRouter, type GatewayRouterSurface } from "./public-router.js";
-import { createVmRoutesResolver } from "./vm-routes.js";
-import { gatewayEdgeServiceName } from "@octogee/shared/types/gateway-releases";
 import {
   createRollRosterGate,
   createRollRosterStore,
@@ -52,7 +51,6 @@ import {
 } from "@octogee/core/identity/user-identity";
 import { chatProxyOwnsHttpPath } from "./chat-proxy/http-paths.js";
 import { stripGatewayPrefix } from "./chat-proxy/gateway-prefix.js";
-import { gatewayEdgeMode } from "./lib/gateway-edge-mode.js";
 import { validateRequiredEnv } from "./lib/required-env.js";
 import type { WsUpgradeRouter } from "@octogee/core/ws/upgrade-router";
 import {
@@ -233,6 +231,7 @@ app.use("/internal/computer", createInternalVmRouter({ controlUrl: vmControlUrl 
 
 mountSidecarLocalitySurface(app, {
   dashboardEnabled: process.env.OPENCLAW_DASHBOARD_BRIDGE_ENABLED === "true",
+  agentProfileEnabled: process.env.GATEWAY_AGENT_PROFILE_ENABLED === "true",
   openClawControlMetrics,
   openClawControlAuthorizationCache,
 });
@@ -245,6 +244,7 @@ return app;
 let nativeMobileGateway: ReturnType<typeof createMobileGateway> | undefined;
 function mountSidecarLocalitySurface(app: Express, options: {
   dashboardEnabled: boolean;
+  agentProfileEnabled: boolean;
   openClawControlMetrics: OpenClawControlMetrics;
   openClawControlAuthorizationCache: OpenClawControlAuthorizationCache;
 }): void {
@@ -260,6 +260,14 @@ function mountSidecarLocalitySurface(app: Express, options: {
   mountApi(app, "/channel-agent-readiness", createChannelAgentReadinessRouter());
   if (process.env.GATEWAY_ID && process.env.OPENCLAW_RUNTIME_BROKER_URL) {
     app.use("/api/g/:gatewayId/chat-run", channelRunControlsFromEnv(process.env.GATEWAY_ID));
+  }
+  const chatModelPath = "/api/g/:gatewayId/chat-model";
+  app.get(chatModelPath, authenticationFailureLimit, requireAuthenticatedUid, authenticatedRequestLimit(60), chatModel);
+  app.post(chatModelPath, authenticationFailureLimit, requireAuthenticatedUid, authenticatedRequestLimit(30), chatModel);
+  if (options.agentProfileEnabled) {
+    const agentProfilePath = "/api/g/:gatewayId/workspace/agent-profile";
+    app.get(agentProfilePath, workspaceAgentProfile);
+    app.post(agentProfilePath, workspaceAgentProfile);
   }
   const workspaceLocality = Router({ mergeParams: true });
   workspaceLocality.use(gitRoutes);
@@ -347,53 +355,6 @@ export function dispatchGatewayEdgeRequest(
 }
 
 if (process.env.NODE_ENV !== "test") {
-  const vmRoutesFile = process.env.GATEWAY_VM_ROUTES_FILE;
-  const resolveVmOrigin = vmRoutesFile
-    ? createVmRoutesResolver({
-        filePath: vmRoutesFile,
-        edgePort: 3001,
-        log: (message, meta) => logger.warn(message, meta),
-        logInfo: (message, meta) => logger.info(message, meta),
-      })
-    : undefined;
-  if (gatewayEdgeMode() === "agent-control-router") {
-    const { createAgentControlCallbackRouter } = await import("@octogee/core/http-candidates/agent-control-callback-router");
-    const namespace = process.env.K8S_NAMESPACE || "default";
-    const router = createAgentControlCallbackRouter({
-      namespace,
-      signingKey: process.env.AGENT_CONTROL_ROUTER_KEY ?? "",
-      resolveVmOrigin,
-      log: (message, meta) => logger.error(message, meta),
-    });
-    router.listen(PORT, () => {
-      logger.info(`mattermost-callback-router boot — listening on port ${PORT}`, {
-        port: PORT,
-        namespace,
-        sha: process.env.BUILD_SHA || "unknown",
-      });
-    });
-  } else if (gatewayEdgeMode() === "router") {
-    const namespace = process.env.K8S_NAMESPACE || "default";
-    const routerLog = (message: string, meta?: Record<string, unknown>) => logger.error(message, meta);
-    const server = createGatewayRouter({
-      namespace,
-      log: routerLog,
-      ...(resolveVmOrigin
-        ? {
-            targetOriginForGateway: (_surface: GatewayRouterSurface, serviceId: string) =>
-              resolveVmOrigin(serviceId)
-              ?? `http://${gatewayEdgeServiceName(serviceId)}.${namespace}.svc.cluster.local:3001`,
-          }
-        : {}),
-    });
-    server.listen(PORT, () => {
-      logger.info(`gateway-router boot — listening on port ${PORT}`, {
-        port: PORT,
-        namespace: process.env.K8S_NAMESPACE || "default",
-        sha: process.env.BUILD_SHA || "unknown",
-      });
-    });
-  } else {
   const env = process.env.K8S_NAMESPACE || process.env.NODE_ENV || "development";
   const isProd = env !== "development" && env !== "local" && env !== "test";
   const { missing } = validateRequiredEnv(process.env, {
@@ -541,7 +502,6 @@ if (process.env.NODE_ENV !== "test") {
     });
     process.exit(1);
   });
-  }
 }
 
 export default app;

@@ -1,4 +1,4 @@
-ARG OS_PACKAGE_REFRESH=2026-11-11
+ARG OS_PACKAGE_REFRESH=2026-12-07
 
 FROM node:26.13.0-trixie-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072 AS gateway-debian
 
@@ -34,11 +34,9 @@ RUN --mount=type=bind,source=gateway/openclaw-tarball/npm-fork.tgz,target=/tmp/n
 
 ENV HOME=/home/node
 
-FROM gateway-core-system AS gateway-runtime-system
+FROM gateway-core-system AS gateway-workstation-system
 
 ARG FD_VERSION=10.5.2
-ARG CLAUDE_CODE_VERSION=2.1.322
-ARG CODEX_VERSION=0.167.1
 
 RUN chmod 1777 /tmp && apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-pip python3-venv sqlite3 xxd \
@@ -64,6 +62,13 @@ RUN chmod 1777 /tmp && apt-get update && apt-get install -y --no-install-recomme
 RUN sed -i 's|^Exec=/usr/bin/chromium %U$|Exec=/usr/local/bin/octo-desktop-browser --new-window %U|' /usr/share/applications/chromium.desktop \
     && grep -qxF 'Exec=/usr/local/bin/octo-desktop-browser --new-window %U' /usr/share/applications/chromium.desktop
 
+ENV DBUS_SESSION_BUS_ADDRESS=disabled:
+
+FROM gateway-workstation-system AS gateway-runtime-system
+
+ARG CLAUDE_CODE_VERSION=2.1.322
+ARG CODEX_VERSION=0.167.1
+
 RUN curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg \
       | dd of=/usr/share/keyrings/githubcli-archive-keyring.gpg 2>/dev/null \
     && echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" \
@@ -84,7 +89,7 @@ RUN npm install --global --ignore-scripts --no-audit --no-fund \
     && test "$(node -p "require('$(npm root -g)/@openai/codex/package.json').version")" = "$CODEX_VERSION"
 
 
-FROM gateway-runtime-system AS gateway-system
+FROM gateway-workstation-system AS gateway-system
 
 RUN apt-get update && apt-get install -y --no-install-recommends build-essential \
     && rm -rf /var/lib/apt/lists/*

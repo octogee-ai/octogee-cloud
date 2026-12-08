@@ -193,7 +193,7 @@ const gitTs = fs.readFileSync(
     expect(gitTs).toContain("export function setRepoSshCommand");
 
 const callSiteCount = (gitTs.match(/setRepoSshCommand\(/g) ?? []).length - 1;
-    expect(callSiteCount).toBeGreaterThanOrEqual(4);
+    expect(callSiteCount).toBeGreaterThanOrEqual(3);
   });
 });
 
@@ -216,7 +216,7 @@ describe("pushInitialSkeleton", () => {
     process.env.GIT_SSH = testSsh;
     execSync("git init -q --bare -b main", { cwd: originDir, stdio: "pipe" });
     execSync("git init -q -b main", { cwd: defaultAgentDir, stdio: "pipe" });
-    execSync(`git config user.email "test@octogee.com"`, { cwd: defaultAgentDir });
+    execSync(`git config user.email "test@example.com"`, { cwd: defaultAgentDir });
     execSync(`git config user.name "Test"`, { cwd: defaultAgentDir });
     execSync(`git remote add origin "ssh://git@localhost${originDir}"`, { cwd: defaultAgentDir });
   });

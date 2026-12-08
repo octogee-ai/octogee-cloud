@@ -196,6 +196,7 @@ export interface OpenClawDashboardBridgeCapability extends OpenClawDashboardBrid
 }
 
 export interface GatewayConfigStatus {
+  acceptedCheckpoint?: { uid: string; assignmentEpoch: number; podUid: string; commit: string; observedAt: number };
   observedAt?: unknown;
   runtimeReady?: boolean;
   openclawVersion?: string;
@@ -344,6 +345,7 @@ export interface FlushGatewayResponse {
   ok: boolean;
   durationMs: number;
   systemConfigCommit?: string;
+  workspaceCheckpoint?: true;
   steps: Array<{
     name: string;
     status: "done" | "failed" | "skipped";
@@ -367,6 +369,7 @@ verificationPending?: string;
 export interface AgentStoreUnmountCoverage {
   podUid: string;
   agentIds: string[];
+  durableSource?: true;
 }
 
 export interface UnmountRequestBody extends MigrationRequestBody {
@@ -385,6 +388,13 @@ export interface RestoreMigrationRequestBody extends MigrationRequestBody {
   uid: string;
   snapshot: FleetBrokerUserSnapshot;
   workspaceCommits?: Readonly<Record<string, string>>;
+  expectedSystemConfigCommit?: string;
+  freshRuntimeStores?: true;
+}
+
+export interface RuntimeConfigRestoreOmission {
+  path: string;
+  reason: "target_rejected";
 }
 
 export interface RestoreMigrationResponse {
@@ -392,6 +402,7 @@ export interface RestoreMigrationResponse {
   slug: string;
   restored: boolean;
   steps: string[];
+  configOmissions?: RuntimeConfigRestoreOmission[];
 }
 
 export interface VerifyMigrationRequestBody extends MigrationRequestBody {

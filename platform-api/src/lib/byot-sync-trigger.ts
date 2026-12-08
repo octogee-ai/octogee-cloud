@@ -10,19 +10,16 @@ import {
   resolveHouseModel,
   type UserAgentModelDefault,
 } from "@octogee/shared/types/platform-config";
+import { userEntitlements, type UserPolicy } from "@octogee/shared/types/user-entitlements";
+
+import { productModelAccessFromEnvironment } from "./product-model-access.js";
 
 export interface ModelCredentialSyncUserData {
   byotActive?: boolean;
   username?: string;
   planInputs: Record<string, unknown>;
-  // The operator's house model dial. Stamped onto every push payload by
-  // postGatewayModelCredentialSync — a payload without it makes the pod-side
-  // derive fall back to its compiled constant, silently reverting a dialed
-  // fleet; the snapshot fingerprint wouldn't change, so reconcile can't repair
-  // the drift until the next mount/roll.
+  resolvedPolicy?: UserPolicy;
   freeTierModelRef?: string;
-  // The operator's default agent dial, stamped alongside the house model
-  // dial: the {primary, fallbacks} a catalog agent runs with no explicit pick.
   builderAgentDefault?: UserAgentModelDefault;
   provisioning?: { openclaw?: { status?: string } };
   systemConfig?: {
@@ -38,7 +35,7 @@ export interface ModelCredentialSyncUserData {
   };
 }
 
-export interface GatewayModelCredentialSyncEnv {
+export interface GatewayModelCredentialSyncEnv extends NodeJS.ProcessEnv {
   K8S_NAMESPACE?: string;
   GATEWAY_EDGE_INTERNAL_URL_TEMPLATE?: string;
   BYOT_SYNC_INTERNAL_SIGNING_SECRET?: string;
@@ -98,8 +95,19 @@ async function platformModelDialsForSync(logWarn: (msg: string) => void): Promis
   }
 }
 
+async function resolveSyncPolicy(env: GatewayModelCredentialSyncEnv, ownerUid: string | undefined, data: ModelCredentialSyncUserData): Promise<UserPolicy> {
+  const hosted = productModelAccessFromEnvironment(env);
+  if (!hosted) return data.resolvedPolicy ?? userEntitlements().policy(data.planInputs ?? {});
+  if (!ownerUid) throw new Error("Missing owner UID for hosted model credential sync");
+  const policy = (await hosted.readRuntimePolicies([ownerUid])).get(ownerUid);
+  if (!policy) throw new Error("Missing owner policy for hosted model credential sync");
+  if (policy.inactive) throw new Error("Inactive owner is ineligible for hosted model credential sync");
+  return policy.resolvedPolicy;
+}
+
 export async function postGatewayModelCredentialSync(args: {
   gatewayId: string;
+  ownerUid?: string;
   userData: ModelCredentialSyncUserData;
   env?: GatewayModelCredentialSyncEnv;
   fetchImpl?: typeof fetch;
@@ -112,15 +120,17 @@ export async function postGatewayModelCredentialSync(args: {
   }
   const logWarn = args.logWarn ?? ((m: string) => logger.warn(m));
   if (!isSafeGatewayId(args.gatewayId)) throw new Error(`invalid gatewayId ${JSON.stringify(args.gatewayId)}`);
-  const [dials, runtime] = await Promise.all([
+  const [dials, runtime, resolvedPolicy] = await Promise.all([
     platformModelDialsForSync(logWarn),
     env.GATEWAY_EDGE_INTERNAL_URL_TEMPLATE
       ? undefined
       : platformStateStore.fleetRegistry.get(args.gatewayId).then((record) => record ?? undefined),
+    resolveSyncPolicy(env, args.ownerUid, args.userData),
   ]);
   const userData: ModelCredentialSyncUserData = {
     ...dials,
     ...args.userData,
+    resolvedPolicy,
   };
   const body = JSON.stringify(userData);
   const authHeaders = createModelCredentialSyncAuthHeaders({ body: userData, gatewayId: args.gatewayId, secret: signingSecret });
@@ -143,6 +153,7 @@ export async function postGatewayModelCredentialSync(args: {
 
 export function triggerGatewayModelCredentialSync(args: {
   gatewayId: string;
+  ownerUid?: string;
   userData: ModelCredentialSyncUserData;
   env?: GatewayModelCredentialSyncEnv;
   fetchImpl?: typeof fetch;

@@ -124,7 +124,7 @@ export interface GatewayVmClient {
   archiveDisksAbsent(home: RetainedUserHome, boot: ArchivedBootDisk): Promise<boolean>;
   expandHome(home: RetainedUserHome, ownerUid: string, sizeGb: number): Promise<RetainedUserHome>;
   retainHome(instanceName: string, zone: string, ownerUid: string): Promise<RetainedUserHome>;
-  readAttachedGuestDisks(instanceName: string, zone: string, ownerUid: string, instanceId: string): Promise<RetainedGuestDisks>;
+  readAttachedGuestDisks(instanceName: string, zone: string, ownerUid: string, instanceId: string, expectedHomeName?: string): Promise<RetainedGuestDisks>;
   verifyDetachedHome(home: RetainedUserHome, ownerUid: string): Promise<void>;
   deleteRetainedHome(home: RetainedUserHome, ownerUid: string): Promise<void>;
   deleteRetainingHome(instanceName: string, zone: string, ownerUid: string, home: RetainedUserHome, instanceId: string): Promise<void>;

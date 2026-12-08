@@ -12,18 +12,43 @@ export function heldSchedulerMigration(error) {
 export function schedulerReleaseId(operationId, agentId) {
     return `mig-${operationId}:release:${agentId}`;
 }
-export async function releaseSchedulerCustody(deps, scope, agentIds) {
-    const outcomes = [];
-    for (const agentId of [...new Set(agentIds)].sort())
-        outcomes.push(await releaseAgent(deps, scope, agentId));
-    return outcomes;
+function createOwnershipFence(assertOwner) {
+    const fence = {
+        hasError: false,
+        error: undefined,
+        async check() {
+            if (fence.hasError)
+                throw fence.error;
+            try {
+                await assertOwner();
+            }
+            catch (error) {
+                if (!fence.hasError) {
+                    fence.hasError = true;
+                    fence.error = error;
+                }
+                throw error;
+            }
+            if (fence.hasError)
+                throw fence.error;
+        },
+    };
+    return fence;
 }
-async function releaseAgent(deps, scope, agentId) {
+export async function releaseSchedulerCustody(deps, scope, agentIds) {
+    const sorted = [...new Set(agentIds)].sort();
+    if (sorted.length === 0)
+        return [];
+    const fence = createOwnershipFence(deps.assertOwner);
+    const retiring = new Map();
+    return Promise.all(sorted.map(agentId => releaseAgent(deps, scope, agentId, fence, retiring)));
+}
+async function releaseAgent(deps, scope, agentId, fence, retiring) {
     let holder = null;
     let migrationId = schedulerReleaseId(scope.operationId, agentId);
     for (;;) {
-        await deps.assertOwner();
-        const refusal = await stageThenActivate(deps, scope, migrationId, agentId);
+        await fence.check();
+        const refusal = await stageThenActivate(deps, scope, migrationId, agentId, fence);
         if (refusal === null) {
             deps.log(`[scheduler-custody] ${scope.slug}: released the scheduler custody of ${agentId} on ${scope.gatewayId}${heldBy(holder)} with ${migrationId} op=${scope.operationId}`);
             return { agentId, outcome: "released", holder };
@@ -44,12 +69,25 @@ async function releaseAgent(deps, scope, agentId) {
             migrationId = holder;
             continue;
         }
-        const retiring = holder;
-        await deps.assertOwner();
-        const retireRefusal = await attempt(() => deps.scheduler({ gatewayId: scope.gatewayId, slug: scope.slug, migrationId: retiring, phase: "retire" }));
+        const targetHolder = holder;
+        await fence.check();
+        const retireRefusal = await retireHolder(deps, scope, targetHolder, retiring);
         if (retireRefusal !== null)
-            return failed(agentId, retiring, retireRefusal);
+            return failed(agentId, targetHolder, retireRefusal);
     }
+}
+async function retireHolder(deps, scope, migrationId, retiring) {
+    const existing = retiring.get(migrationId);
+    if (existing)
+        return await existing.promise;
+    const entry = {
+        promise: attempt(() => deps.scheduler({ gatewayId: scope.gatewayId, slug: scope.slug, migrationId, phase: "retire" })),
+    };
+    retiring.set(migrationId, entry);
+    const refusal = await entry.promise;
+    if (refusal !== null && retiring.get(migrationId) === entry)
+        retiring.delete(migrationId);
+    return refusal;
 }
 async function attempt(work) {
     try {
@@ -66,14 +104,14 @@ function failed(agentId, holder, refusal) {
 function heldBy(holder) {
     return holder === null ? "" : ` held by ${holder}`;
 }
-async function stageThenActivate(deps, scope, migrationId, agentId) {
+async function stageThenActivate(deps, scope, migrationId, agentId, fence) {
     const target = { gatewayId: scope.gatewayId, slug: scope.slug, migrationId };
     const snapshot = { version: 1, operationId: migrationId, agentIds: [agentId], jobs: [], scratch: [] };
     const stageRefusal = await attempt(() => deps.scheduler({ ...target, phase: "stage", agentIds: [agentId], snapshot, retainNonportable: true }));
     if (stageRefusal !== null)
         return stageRefusal;
     try {
-        await deps.assertOwner();
+        await fence.check();
     }
     catch (error) {
         deps.log(`[scheduler-custody] ❌ ${scope.slug}: stopped before activating ${migrationId} on ${scope.gatewayId}: ${errorText(error)} op=${scope.operationId}`);

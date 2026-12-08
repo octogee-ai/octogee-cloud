@@ -3,9 +3,10 @@ import { lstatSync, promises as fs } from "node:fs";
 import * as path from "node:path";
 
 import { acquireWorkspaceMutationLeaseSync, projectMutationLeaseGitDir } from "../workspace-mutation-lease.js";
-import { GITHUB_PROJECT_METADATA_PATHS, PROJECT_AGENT_WORKSPACE_PARTS, githubCheckpointBranch } from "@octogee/shared/types/project";
+import { GITHUB_PROJECT_METADATA_PATHS, PROJECT_AGENT_WORKSPACE_PARTS, githubCheckpointBranch, type CheckoutRepository } from "@octogee/shared/types/project";
 import { findUnsafeGitMetadataEntry, readGitMetadataText } from "../git-metadata.js";
 import { isDuplicateAssetUpload } from "./workspace-manifest-conflict.js";
+import { MANIFEST_OBJECT_SUFFIX } from "../workspace-manifest.js";
 
 const MAX_OUTPUT_BYTES = 4 * 1024 * 1024;
 const GIT_TIMEOUT_MS = 5_000;
@@ -27,6 +28,7 @@ export type WorkspaceGitError =
   | { code: "OUTPUT_TOO_LARGE"; cwd: string; cap: number }
   | { code: "WORKSPACE_BUSY"; cwd: string }
   | { code: "BLOB_DIVERSION_FAILED"; cwd: string; paths: string[] }
+  | { code: "REPOSITORY_MISMATCH"; cwd: string; expected: number | null; recorded: number | null }
   | { code: "INTERNAL"; message: string };
 
 export const OPENCLAW_WORKSPACE_SCRATCH_PATH = ".openclaw/tmp";
@@ -200,8 +202,10 @@ async function stageWorkspaceCommit(
 
 export async function gitCommit(
   customerDir: string,
-  options: { message: string; author: CommitAuthor; excludePaths?: string[] },
+  options: { message: string; author: CommitAuthor; excludePaths?: string[]; repository: CheckoutRepository },
 ): Promise<{ ok: true; result: CommitResult } | { ok: false; error: WorkspaceGitError }> {
+  const bound = requireCheckoutRepository(customerDir, options.repository);
+  if (!bound.ok) return bound;
   const message = options.message.trim();
   if (!message || message.length > 5_000) {
     return { ok: false, error: { code: "INTERNAL", message: "commit message empty or too long" } };
@@ -260,7 +264,14 @@ export interface CommitAndPushOptions {
   author: CommitAuthor;
   beforeCommit?: () => Promise<WorkspaceCommitPreparation>;
   assertCurrent?: () => Promise<void>;
+  repository: CheckoutRepository;
+  skipRemoteSyncWhenClean?: boolean;
 }
+
+export type CleanSyncedCheckResult =
+  | { ok: true; synced: true; commit: string }
+  | { ok: true; synced: false }
+  | { ok: false; error: WorkspaceGitError };
 
 export interface CommitAndPushDeps {
   gitCommit: typeof gitCommit;
@@ -268,6 +279,7 @@ export interface CommitAndPushDeps {
   gitPush: typeof gitPush;
   gitHeadCommit: typeof gitHeadCommit;
   acquireMutationLease: typeof acquireWorkspaceMutationLeaseSync;
+  checkCleanSynced?: typeof checkCleanAndSyncedWithOrigin;
 }
 
 const COMMIT_AND_PUSH_DEPS: CommitAndPushDeps = {
@@ -276,6 +288,7 @@ const COMMIT_AND_PUSH_DEPS: CommitAndPushDeps = {
   gitPush,
   gitHeadCommit,
   acquireMutationLease: acquireWorkspaceMutationLeaseSync,
+  checkCleanSynced: checkCleanAndSyncedWithOrigin,
 };
 
 export type WorkspaceRemoteSyncState =
@@ -286,6 +299,7 @@ export type WorkspaceRemoteSyncState =
 
 export async function syncCleanWorkspaceToRemote(
   customerDir: string,
+  options: { repository: CheckoutRepository },
 ): Promise<
   | { ok: true; result: { state: WorkspaceRemoteSyncState } }
   | { ok: false; error: WorkspaceGitError }
@@ -296,6 +310,8 @@ export async function syncCleanWorkspaceToRemote(
   });
   if (!lease) return { ok: false, error: { code: "WORKSPACE_BUSY", cwd: customerDir } };
   try {
+    const bound = requireCheckoutRepository(customerDir, options.repository);
+    if (!bound.ok) return bound;
     const statusResult = await gitStatus(customerDir);
     if (!statusResult.ok) return statusResult;
     if (statusResult.entries.length > 0) {
@@ -372,12 +388,11 @@ export async function commitAndPushWorkspace(
   });
   if (!lease) return { ok: false, error: { code: "WORKSPACE_BUSY", cwd: customerDir } };
   try {
-    let commitOptions: Parameters<typeof gitCommit>[1] = options;
-    if (options.beforeCommit) {
-      const prepared = await options.beforeCommit();
-      if (!prepared.ok) return prepared;
-      if (prepared.excludePaths?.length) commitOptions = { ...options, excludePaths: prepared.excludePaths };
-    }
+    const fastPath = await tryCleanSyncedFastPath(customerDir, options, deps);
+    if (fastPath) return fastPath;
+    const prepared = await prepareWorkspaceCommit(customerDir, options);
+    if (!prepared.ok) return prepared;
+    const commitOptions = prepared.commitOptions;
     await options.assertCurrent?.();
     const checkpoint = checkpointBranch(customerDir);
     const commitRes = await deps.gitCommit(customerDir, commitOptions);
@@ -391,7 +406,7 @@ export async function commitAndPushWorkspace(
     }
     const prepareRes = checkpoint
       ? await prepareCheckpointPush(customerDir, checkpoint)
-      : await deps.gitPreparePush(customerDir, { author: options.author });
+      : await deps.gitPreparePush(customerDir, { author: options.author, repository: options.repository });
     if (!prepareRes.ok) {
       return {
         ok: true,
@@ -406,7 +421,7 @@ export async function commitAndPushWorkspace(
     await options.assertCurrent?.();
     const head = await deps.gitHeadCommit(customerDir);
     if (!head.ok) return head;
-    const pushRes = await deps.gitPush(customerDir, { ...prepareRes.target, commit: head.commit });
+    const pushRes = await deps.gitPush(customerDir, { ...prepareRes.target, commit: head.commit, repository: options.repository });
     if (!pushRes.ok) {
       return {
         ok: true,
@@ -425,6 +440,103 @@ export async function commitAndPushWorkspace(
   } finally {
     lease.release();
   }
+}
+
+async function tryCleanSyncedFastPath(
+  customerDir: string,
+  options: CommitAndPushOptions,
+  deps: CommitAndPushDeps,
+): Promise<{ ok: true; result: CommitAndPushResult } | { ok: false; error: WorkspaceGitError } | null> {
+  if (!options.skipRemoteSyncWhenClean) return null;
+  const checkCleanSynced = deps.checkCleanSynced ?? checkCleanAndSyncedWithOrigin;
+  const clean = await checkCleanSynced(customerDir, { repository: options.repository });
+  if (!clean.ok) return clean;
+  if (!clean.synced) return null;
+  return {
+    ok: true,
+    result: { committed: false, pushed: true, nothingToCommit: true, commit: clean.commit },
+  };
+}
+
+function expectedRemoteBranchForCleanSync(
+  customerDir: string,
+  parsed: { head: string; upstream: string },
+): string | null {
+  const checkpoint = checkpointBranch(customerDir);
+  if (checkpoint) {
+    return parsed.head === checkpoint && parsed.upstream === `origin/${checkpoint}` ? checkpoint : null;
+  }
+  return parsed.upstream.startsWith("origin/") ? parsed.upstream.slice("origin/".length) : null;
+}
+
+export async function checkCleanAndSyncedWithOrigin(
+  customerDir: string,
+  options: { repository: CheckoutRepository },
+): Promise<CleanSyncedCheckResult> {
+  const bound = requireCheckoutRepository(customerDir, options.repository);
+  if (!bound.ok) return bound;
+  if (isTrustedGithubUserCheckout(customerDir)) return { ok: true, synced: false };
+  const status = await runGit(customerDir, ["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"]);
+  if (!status.ok) return status;
+  const parsed = parsePorcelainV2CleanBranch(status.stdout);
+  if (!parsed) return { ok: true, synced: false };
+  const remoteBranch = expectedRemoteBranchForCleanSync(customerDir, parsed);
+  if (!remoteBranch) return { ok: true, synced: false };
+  const remote = await readRemoteWorkspaceBranch(customerDir, remoteBranch);
+  if (!remote.ok || remote.stdout.trim() !== `${parsed.oid}\trefs/heads/${remoteBranch}`) {
+    return { ok: true, synced: false };
+  }
+  return { ok: true, synced: true, commit: parsed.oid };
+}
+
+export async function workspaceCommitIsRemoteHead(customerDir: string, repository: string, commit: string): Promise<boolean> {
+  if (!/^[a-f0-9]{40}$/u.test(commit) || !isTrustedGiteaUserCheckout(customerDir, repository)) return false;
+  const branch = githubCheckpointBranch(repository) ?? "main";
+  const remote = await readRemoteWorkspaceBranch(customerDir, branch);
+  return remote.ok && remote.stdout.trim() === `${commit}\trefs/heads/${branch}`;
+}
+
+export async function readWorkspaceManifestAtCommit(customerDir: string, commit: string): Promise<string | null> {
+  if (!/^[a-f0-9]{40}$/u.test(commit)) throw new Error("Workspace manifest requires an exact Git commit");
+  const tree = await runGit(customerDir, ["ls-tree", commit, "--", MANIFEST_OBJECT_SUFFIX]);
+  if (!tree.ok) throw new Error("Workspace manifest tree could not be read");
+  if (tree.stdout === "") return null;
+  const blob = /^100(?:644|755) blob ([a-f0-9]{40})\t\.files\/manifest\.json\n$/u.exec(tree.stdout)?.[1];
+  if (!blob) throw new Error("Workspace manifest is not a regular Git blob");
+  const contents = await runGit(customerDir, ["cat-file", "blob", blob]);
+  if (!contents.ok) throw new Error("Workspace manifest blob could not be read");
+  return contents.stdout;
+}
+
+function parsePorcelainV2CleanBranch(stdout: string): { oid: string; head: string; upstream: string } | null {
+  let oid = "";
+  let head = "";
+  let upstream = "";
+  let ab = "";
+  for (const record of stdout.split(NUL)) {
+    if (!record) continue;
+    if (!record.startsWith("# ")) return null;
+    if (record.startsWith("# branch.oid ")) oid = record.slice("# branch.oid ".length);
+    else if (record.startsWith("# branch.head ")) head = record.slice("# branch.head ".length);
+    else if (record.startsWith("# branch.upstream ")) upstream = record.slice("# branch.upstream ".length);
+    else if (record.startsWith("# branch.ab ")) ab = record.slice("# branch.ab ".length);
+  }
+  if (!FULL_COMMIT_HASH.test(oid) || !head || head === "(detached)" || !upstream || ab !== "+0 -0") {
+    return null;
+  }
+  return { oid, head, upstream };
+}
+
+async function prepareWorkspaceCommit(
+  customerDir: string,
+  options: CommitAndPushOptions,
+): Promise<{ ok: true; commitOptions: Parameters<typeof gitCommit>[1] } | GitFailure> {
+  const bound = requireCheckoutRepository(customerDir, options.repository);
+  if (!bound.ok) return bound;
+  if (!options.beforeCommit) return { ok: true, commitOptions: options };
+  const prepared = await options.beforeCommit();
+  if (!prepared.ok) return prepared;
+  return { ok: true, commitOptions: prepared.excludePaths?.length ? { ...options, excludePaths: prepared.excludePaths } : options };
 }
 
 function describeGitError(err: WorkspaceGitError): string {
@@ -495,8 +607,10 @@ async function assertCheckpointBranch(cwd: string, branch: string): Promise<{ ok
 
 export async function gitPush(
   customerDir: string,
-  options: { branch?: string; setUpstream?: boolean; commit?: string } = {},
+  options: { branch?: string; setUpstream?: boolean; commit?: string; repository: CheckoutRepository },
 ): Promise<{ ok: true } | { ok: false; error: WorkspaceGitError }> {
+  const bound = requireCheckoutRepository(customerDir, options.repository);
+  if (!bound.ok) return bound;
   if (isTrustedGithubUserCheckout(customerDir)) {
     return { ok: false, error: { code: "INTERNAL", message: GITHUB_PUBLISH_REQUIRED } };
   }
@@ -509,7 +623,8 @@ export async function gitPush(
     if (!checked.ok) return checked;
     return pushWorkspaceBranch(customerDir, { branch: checkpoint, ...(options.commit ? { commit: options.commit } : {}) });
   }
-  return pushWorkspaceBranch(customerDir, options);
+  const { branch, setUpstream, commit } = options;
+  return pushWorkspaceBranch(customerDir, { branch, setUpstream, commit });
 }
 
 async function pushWorkspaceBranch(
@@ -585,8 +700,10 @@ async function prepareCheckpointPush(cwd: string, branch: string): Promise<Works
 
 export async function gitPreparePush(
   customerDir: string,
-  options: { author: CommitAuthor },
+  options: { author: CommitAuthor; repository: CheckoutRepository },
 ): Promise<WorkspacePushPreparation> {
+  const bound = requireCheckoutRepository(customerDir, options.repository);
+  if (!bound.ok) return bound;
   const branchResult = await runGit(customerDir, ["branch", "--show-current"]);
   if (!branchResult.ok) return branchResult;
   const branch = branchResult.stdout.trim();
@@ -677,6 +794,10 @@ async function prepareUntrackedBranchPush(
   } else if (!remoteBranchIsMissing(remoteBranchResult)) {
     return remoteBranchResult;
   }
+  if (!remoteBranchResult.ok && userGitIdentity(customerDir)?.projectSlug) {
+    const related = await requireSharedRemoteHeadHistory(customerDir);
+    if (!related.ok) return related;
+  }
   return {
     ok: true,
     target: { branch: options.branch, setUpstream: false },
@@ -691,6 +812,27 @@ function gitConfigIsMissing(
   result: GitRunOk | { ok: false; error: WorkspaceGitError },
 ): boolean {
   return !result.ok && result.error.code === "GIT_FAILED" && result.error.status === 1;
+}
+
+async function requireSharedRemoteHeadHistory(cwd: string): Promise<{ ok: true } | GitFailure> {
+  const advertised = await runGit(cwd, ["ls-remote", "--exit-code", END_OF_OPTIONS, "origin", "HEAD"], {
+    timeoutMs: GIT_PUSH_TIMEOUT_MS,
+  });
+  if (!advertised.ok) return remoteBranchIsMissing(advertised) ? { ok: true } : advertised;
+  const fetched = await runGit(cwd, ["fetch", "--no-tags", END_OF_OPTIONS, "origin", "HEAD"], {
+    timeoutMs: GIT_PUSH_TIMEOUT_MS,
+  });
+  if (!fetched.ok) return fetched;
+  return requireSharedProjectHistory(cwd, "FETCH_HEAD");
+}
+
+async function requireSharedProjectHistory(cwd: string, remote: string): Promise<{ ok: true } | GitFailure> {
+  const ancestor = await runGit(cwd, ["merge-base", "HEAD", remote]);
+  if (ancestor.ok) return { ok: true };
+  if (ancestor.error.code === "GIT_FAILED" && ancestor.error.status === 1) {
+    return { ok: false, error: { code: "INTERNAL", message: "project checkout and remote branch have no shared Git history" } };
+  }
+  return ancestor;
 }
 
 async function gitRebaseOntoRemoteBranch(
@@ -709,6 +851,10 @@ async function gitRebaseOntoRemoteBranch(
     { timeoutMs: GIT_PUSH_TIMEOUT_MS },
   );
   if (!fetchResult.ok) return fetchResult;
+  if (userGitIdentity(customerDir)?.projectSlug) {
+    const related = await requireSharedProjectHistory(customerDir, `origin/${options.branch}`);
+    if (!related.ok) return related;
+  }
 
   const rebaseResult = await runGit(
     customerDir,
@@ -841,6 +987,7 @@ interface UserGitIdentity {
   usersRoot: string;
   slug: string;
   repoName: string;
+  projectSlug: string | null;
   metadataDir: string;
 }
 
@@ -859,6 +1006,7 @@ function userGitIdentity(cwd: string): UserGitIdentity | null {
       usersRoot,
       slug,
       repoName: "workspace",
+      projectSlug: null,
       metadataDir: path.join(metadataRoot, slug, "workspace.git"),
     };
   }
@@ -868,6 +1016,7 @@ function userGitIdentity(cwd: string): UserGitIdentity | null {
       usersRoot,
       slug,
       repoName: projectSlug,
+      projectSlug,
       metadataDir: path.join(metadataRoot, slug, "projects", `${projectSlug}.git`),
     };
   }
@@ -995,12 +1144,40 @@ export function isTrustedGiteaUserCheckout(cwd: string, repoName: string): boole
   const identity = userGitIdentity(cwd);
   if (!identity || !isSafeSlug(repoName)) return false;
   try {
-    return readGitMetadataText(`${identity.metadataDir}.octogee-trusted-v3`, 1024) ===
-      `octogee-customer-git-v3\ngitea:${repoName}\n`;
+    return giteaReceiptSource(readGitMetadataText(`${identity.metadataDir}.octogee-trusted-v3`, 1024))?.repoName === repoName;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
     throw error;
   }
+}
+
+const GITEA_RECEIPT = /^octogee-customer-git-v3\ngitea:([^@\n]+)(?:@([1-9]\d{0,15}))?\n$/u;
+
+function giteaReceiptSource(receipt: string | null): { repoName: string; repositoryId: number | null } | null {
+  const match = GITEA_RECEIPT.exec(receipt ?? "");
+  if (!match) return null;
+  const repositoryId = match[2] === undefined ? null : Number(match[2]);
+  if (repositoryId !== null && !Number.isSafeInteger(repositoryId)) return null;
+  return { repoName: match[1], repositoryId };
+}
+
+function requireCheckoutRepository(cwd: string, repository: CheckoutRepository): { ok: true } | GitFailure {
+  const identity = userGitIdentity(cwd);
+  if (repository.kind === "workspace") {
+    if (identity?.projectSlug) {
+      return { ok: false, error: { code: "INTERNAL", message: "a project checkout cannot be written as the workspace repository" } };
+    }
+    return { ok: true };
+  }
+  const receipt = identity ? readGitMetadataText(`${identity.metadataDir}.octogee-trusted-v3`, 1024) : null;
+  const source = giteaReceiptSource(receipt);
+  const expected = repository.kind === "repository" ? repository.id : null;
+  if (repository.kind === "repository" && !source) {
+    return { ok: false, error: { code: "INTERNAL", message: "repository binding requires a canonical Gitea checkout" } };
+  }
+  const recorded = source?.repositoryId ?? null;
+  if (recorded === expected) return { ok: true };
+  return { ok: false, error: { code: "REPOSITORY_MISMATCH", cwd, expected, recorded } };
 }
 
 // eslint-disable-next-line complexity -- validates both canonical receipt grammars and their exact remote projections
@@ -1016,8 +1193,8 @@ function expectedUserRemoteUrl(
   }
   const source = lines[1] ?? "";
   if (source.startsWith("gitea:")) {
-    const repoName = source.slice("gitea:".length);
-    if (!isSafeSlug(repoName)) return null;
+    const repoName = giteaReceiptSource(receiptContents)?.repoName;
+    if (!repoName || !isSafeSlug(repoName)) return null;
     const host = process.env.GIT_SSH_HOST?.trim() || "gitea";
     return `git@${host}:${identity.slug}/${repoName}.git`;
   }
@@ -1039,7 +1216,7 @@ function checkpointBranch(cwd: string, contents?: string): string | null {
   const identity = userGitIdentity(cwd);
   if (!identity) return null;
   const receipt = contents ?? readGitMetadataText(`${identity.metadataDir}.octogee-trusted-v3`, 1024);
-  const repo = /^octogee-customer-git-v3\ngitea:([^\n]+)\n$/u.exec(receipt ?? "")?.[1];
+  const repo = giteaReceiptSource(receipt)?.repoName;
   return repo ? githubCheckpointBranch(repo) : null;
 }
 const MALFORMED_REPOSITORY = "<malformed>";
@@ -1311,7 +1488,7 @@ function porcelainXyToChange(xy: string): WorkspaceGitStatusEntry["change"] {
 
 export function parseLog(stdout: string): WorkspaceGitLogEntry[] {
   if (!stdout) return [];
-  const records = stdout.split(RECORD_SEPARATOR).filter((r) => r.trim().length > 0);
+  const records = stdout.split(RECORD_SEPARATOR).map((r) => r.trimStart()).filter(Boolean);
   const out: WorkspaceGitLogEntry[] = [];
   for (const rec of records) {
     const parts = rec.split(UNIT_SEPARATOR);

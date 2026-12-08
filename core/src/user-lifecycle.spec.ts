@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, it, expect, beforeEach, vi } from "vitest";
 import { provisionDefaultAgentAutomation } from "./gateway-rpc.js";
 import {
@@ -1697,7 +1701,7 @@ const adapter = makeAdapter(state);
     expect(state.errorLogs).toContainEqual(expect.stringContaining("could not give up the key whose registration failed"));
   });
 
-  it("self-heals stale Gitea-side key on existing-key path (the ceckert bug)", async () => {
+  it("self-heals stale Gitea-side key on existing-key path (the fixture bug)", async () => {
 
 const state = makeState(
       snap({
@@ -1903,6 +1907,17 @@ const state = makeState(
     ]);
     expect(result.steps).toContain("project-clone");
     expect(result.pendingProjectClones).toEqual([]);
+  });
+
+  it("passes the project's repository ID to the clone", async () => {
+    const state = makeState(mountedSnapshot(), mountedDisk());
+    state.pendingProjects = [{ projectSlug: "camp", giteaRepoName: "test-camp", giteaRepoId: 42 }];
+
+    await addUserToGateway(makeAdapter(state), "uid-test");
+
+    expect(state.cloneProjectCalls).toEqual([
+      { projectSlug: "camp", giteaRepoName: "test-camp", opts: { giteaRepoId: 42 } },
+    ]);
   });
 
   it("does not pass a GitHub credential for a Gitea-only project", async () => {
@@ -2533,6 +2548,18 @@ describe("restoreUserRuntimeFromSnapshot — blob backfill stays out of the migr
     expect(second.opts?.signal).toBe(controller.signal);
   });
 
+  it("refreshes snapshot projects against their repository IDs", async () => {
+    const state = makeState(snap({ status: "complete", projects: [
+      { projectSlug: "first", giteaRepoName: "first", giteaRepoId: 42 },
+      { projectSlug: "second", giteaRepoName: "second" },
+    ] }), emptyDisk());
+    const adapter = makeAdapter(state);
+    await cloneProjectsFromSnapshot(adapter, state.user!);
+    const [first, second] = state.cloneProjectCalls;
+    expect(first.opts).toMatchObject({ refreshRemote: true, giteaRepoId: 42 });
+    expect(second.opts).not.toHaveProperty("giteaRepoId");
+  });
+
   it("does not start the next snapshot project after its owning request aborts", async () => {
     const state = makeState(snap({ status: "complete", projects: [
       { projectSlug: "first", giteaRepoName: "first" },
@@ -2640,6 +2667,51 @@ describe("restoreUserRuntimeFromSnapshot — blob backfill stays out of the migr
     const incomplete = await restoreUserRuntimeFromSnapshot(makeAdapter(state), state.user!);
     expect(incomplete.restored).toBe(true);
     expect(incomplete.convergedState).toBe(false);
+  });
+
+  it.each([false, true])("preserves a pinned workspace and committed deletion during a held restore (needs clone=%s)", async (needsClone) => {
+    const workspace = mkdtempSync(join(tmpdir(), "held-workspace-"));
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: workspace, encoding: "utf8" }).trim();
+    try {
+      git("init", "--quiet");
+      const agents = join(workspace, "AGENTS.md");
+      writeFileSync(agents, "Pinned context\n");
+      const soul = join(workspace, "SOUL.md");
+      const gitignore = join(workspace, ".gitignore");
+      writeFileSync(soul, "Template later deleted by owner\n");
+      writeFileSync(gitignore, "local-only/\n");
+      git("add", "AGENTS.md", "SOUL.md", ".gitignore");
+      git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "onboarding");
+      git("rm", "SOUL.md");
+      git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "checkpoint");
+      const revision = git("rev-parse", "HEAD");
+      const state = makeState(snap({ status: "complete", repoUrl: "git@gitea:test/workspace.git" }), emptyDisk());
+      const adapter = makeAdapter(state);
+      let cloned = !needsClone;
+      adapter.hasWorkspaceGitDir = () => cloned;
+      adapter.hasGitRemote = () => cloned;
+      adapter.cloneWorkspaceRepo = vi.fn(async () => { cloned = true; return true; });
+      adapter.ensureUserDirectories = vi.fn();
+      adapter.writeUserTemplateFiles = async () => {
+        writeFileSync(soul, "Recreated template\n");
+        writeFileSync(gitignore, "managed-only/\n");
+      };
+      adapter.reassertConvergedContextFilesForUser = async () => { writeFileSync(agents, "Current context\n"); };
+
+      const restore = () => restoreUserRuntimeFromSnapshot(adapter, state.user!, {
+        deferWorkspaceContextReassert: true, skipWorkspaceTemplateSeeding: true,
+      });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        expect((await restore()).steps).toContain("byot-reassert");
+        expect(git("rev-parse", "HEAD")).toBe(revision);
+        expect(git("status", "--porcelain")).toBe("");
+        expect(existsSync(soul)).toBe(false);
+      }
+      expect(adapter.cloneWorkspaceRepo).toHaveBeenCalledTimes(needsClone ? 1 : 0);
+      expect(adapter.ensureUserDirectories).toHaveBeenCalled();
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
   });
 
   it("stamps the mount marker once the restored runtime is verified", async () => {

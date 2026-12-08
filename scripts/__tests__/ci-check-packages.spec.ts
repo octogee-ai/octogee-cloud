@@ -15,7 +15,7 @@ describe("package checks selected before runner allocation", () => {
   });
 
   it("keeps repository, cross-component and release checks with the changed service's whole suite", () => {
-    expect(names(["platform-api/src/routes/fleet-broker.ts"])).toEqual([
+    expect(names(["platform-api/src/routes/fleet-broker/index.ts"])).toEqual([
       "scripts", "platform-api", "tests", "release-artifacts",
     ]);
   });
@@ -29,6 +29,14 @@ describe("package checks selected before runner allocation", () => {
   it("keeps repository checks for documentation without treating shipped Markdown as documentation", () => {
     expect(names(["docs/kind.md", "README.md"])).toEqual(always);
     expect(names(["templates/shared/AGENTS.md"])).toEqual(names([], true));
+  });
+
+  it("scopes desktop, charts, terraform, and vm-bridge changes without running core or unrelated services", () => {
+    expect(names(["desktop/image/build.sh"])).toEqual(["scripts", "gateway-supervisor", "vm-gateway-agent", "tests", "release-artifacts", "libraries"]);
+    expect(names(["vm-gateway-agent/src/agent.ts"])).toEqual(["scripts", "vm-gateway-agent", "tests", "release-artifacts"]);
+    expect(names(["charts/octogee/values.yaml"])).toEqual(["scripts", "gateway-edge", "tests", "release-artifacts"]);
+    expect(names(["terraform/modules/gke/main.tf"])).toEqual(always);
+    expect(names(["vm-bridge/Dockerfile"])).toEqual(always);
   });
 
   it.each([

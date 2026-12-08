@@ -35,8 +35,10 @@ export function platformReleaseValues({ tag, manifest, openclawSourceSha }) {
     global: { computer: { bridge: { image: image("vm-bridge") } } },
     "octogee-api": { image: image("octogee-api") },
     llmBroker: { image: image("llm-broker") },
-    [GATEWAY_EDGE]: { image: image(GATEWAY_EDGE) },
+    [GATEWAY_EDGE]: { router: { image: image("gateway-router") } },
     provisioningService: { image: image("provisioning-service") },
+    npmCacheProxy: { image: image("npm-cache-proxy") },
+    mattermostCallbackRouter: { image: image("mattermost-callback-router") },
     "glm-controller": {
       image: image("glm-controller"),
       platformRelease: {
@@ -70,6 +72,8 @@ export const PUBLISHED_CHARTS = [
       "--set", "global.computer.projectId=example", "--set", "global.computer.serviceAccountEmail=vm@example.iam.gserviceaccount.com",
       "--set", "global.computer.kubernetesApiHost=10.0.0.1", "--set", "global.computer.vmSpec.machineType=n2-standard-2",
       "--set", "provisioningService.enabled=true",
+      "--set", "npmCacheProxy.enabled=true", "--set", "npmCacheProxy.gcpServiceAccount=npm-cache-proxy@example.iam.gserviceaccount.com",
+      "--set", "npmCacheProxy.upstreamRegistryUrl=https://us-npm.pkg.dev/example-project/npm/",
     ],
   },
   {

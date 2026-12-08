@@ -2,7 +2,12 @@ import express from "express";
 import request from "supertest";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { docs } = vi.hoisted(() => ({ docs: {} as Record<string, Record<string, unknown> | undefined> }));
+const { docs, readSizingKey } = vi.hoisted(() => ({
+  docs: {} as Record<string, Record<string, unknown> | undefined>,
+  readSizingKey: vi.fn(async () => "default"),
+}));
+
+vi.mock("@octogee/core/identity/user-accounts", () => ({ readSizingKey }));
 
 vi.mock("@octogee/core/http/auth", () => ({
   requireAuth: (req: express.Request, _res: express.Response, next: express.NextFunction) => {
@@ -70,9 +75,42 @@ async function listedGateway() {
 
 describe("the signed-in user's gateway list", () => {
   beforeEach(() => {
+    readSizingKey.mockClear();
     for (const path of Object.keys(docs)) delete docs[path];
     docs["users/alice"] = { provisioning: { openclaw: { slug: "alice", gatewayId: "gw-alice" } } };
     docs["gateways/gw-alice"] = isolatedRoot("gw-alice");
+  });
+
+  it("lists the owner's per-user dashboard without a sizing profile", async () => {
+    docs["gateways/gw-alice"] = { ...isolatedRoot("gw-alice"), builderAccess: { controlUiEnabled: true, controlIdentity: "per-user" } };
+    expect(await listedGateway()).toMatchObject({ gatewayId: "gw-alice", via: "owner" });
+    expect(readSizingKey).not.toHaveBeenCalled();
+  });
+
+  it("checks the owner's per-user dashboard readiness without a sizing profile", async () => {
+    docs["gateways/gw-alice"] = { ...isolatedRoot("gw-alice"), builderAccess: { controlUiEnabled: true, controlIdentity: "per-user" } };
+    const app = express();
+    app.use(createIsolatedGatewayRoutes());
+    const response = await request(app).post("/gateways/gw-alice/openclaw-ticket").set("authorization", "alice");
+    expect(response.status).toBe(409);
+    expect(response.body).toMatchObject({ error: "gateway-not-ready" });
+    expect(readSizingKey).not.toHaveBeenCalled();
+  });
+
+  it("uses the owner's current sizing entitlement for a member dashboard ticket", async () => {
+    docs["gateways/gw-alice"] = { ...isolatedRoot("gw-alice"), builderAccess: { controlUiEnabled: true, controlIdentity: "per-user" } };
+    docs["workspaces/alice"] = { id: "alice", ownerUid: "alice" };
+    docs["workspaces/alice/members/bob"] = {
+      role: "member", canonicalSource: "mattermost-general", canonicalState: "active",
+      mattermostChannelId: "a".repeat(26), mattermostUserId: "b".repeat(26),
+    };
+    docs["config/orchestrator"] = { sizingProfiles: { pro: { isolation: "shared" } } };
+    const readOwnerSizingKey = vi.fn().mockResolvedValueOnce("pro").mockResolvedValueOnce(null);
+    const app = express();
+    app.use(createIsolatedGatewayRoutes({ readOwnerSizingKey }));
+    await request(app).post("/gateways/gw-alice/openclaw-ticket").set("authorization", "bob").expect(409);
+    await request(app).post("/gateways/gw-alice/openclaw-ticket").set("authorization", "bob").expect(404);
+    expect(readOwnerSizingKey).toHaveBeenCalledWith("alice", expect.any(Number));
   });
 
   it("says a gateway running on a VM has a desktop", async () => {

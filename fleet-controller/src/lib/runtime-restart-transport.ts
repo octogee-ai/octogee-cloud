@@ -1,6 +1,7 @@
+import {isDeepStrictEqual} from 'node:util';
 import type {PlatformStateStore} from '@octogee/core/platform-state';
 import type {KubectlSubprocess,KubectlSubprocessResult} from '../fleet-ingress.js';
-import {coordinateRuntimeRestart, type RuntimeRestartFence, type RuntimeRestartObservation} from './runtime-restart-coordinator.js';
+import {coordinateRuntimeRestart, DISPATCH_START_WINDOW_MS, RuntimeRestartUntakenError, type RuntimeRestartFence, type RuntimeRestartObservation} from './runtime-restart-coordinator.js';
 import {managementHealthDriverSource,runtimeRestartDriverSource} from './runtime-restart-driver.js';
 
 interface KubeObject {metadata:{uid:string;name:string;resourceVersion:string;generation?:number;deletionTimestamp?:string;annotations?:Record<string,string>;ownerReferences?:Array<{uid:string}>};spec?:{replicas?:number;template?:{metadata?:{annotations?:Record<string,string>}}};status?:{phase?:string;observedGeneration?:number;updatedReplicas?:number;readyReplicas?:number;availableReplicas?:number;conditions?:Array<{type:string;status:string}>}}
@@ -45,15 +46,25 @@ export async function restartGatewayProcess(deps:Deps,gatewayId:string):Promise<
     const pod=pods[0]!;
     const beforeBootId=await probeGatewayBoot(deps,pod.metadata.name,fence.attemptId);
     const bound={...fence,target:{podName:pod.metadata.name,podUid:pod.metadata.uid,beforeBootId}};await save(bound);
-    await save({...bound,phase:'dispatched'});
-    const result=await deps.runKubectl(['-n',deps.namespace,'exec',pod.metadata.name,'-c','gateway','-i','--','node','--input-type=commonjs','-',fence.attemptId],{stdin:runtimeRestartDriverSource(),timeoutMs:210_000});
-    if(result.code!==0)throw new Error(`gateway process restart outcome is unresolved (${kubectlFailure(result)})`);
-    const receipt=JSON.parse(result.stdout.trim()) as Record<string,unknown>;
-    validateProcessRestartReceipt(receipt,fence.attemptId);
-    const current=await json(deps,['get','pod',pod.metadata.name]);
-    if(current.metadata.uid!==pod.metadata.uid || current.metadata.deletionTimestamp)throw new Error('gateway restarted pod identity changed');
-    await save({...bound,phase:'acknowledged',acknowledgement:receipt});
-  },fence=>observeRuntimeRestart(deps,fence));
+    await dispatchProcessRestart(deps,bound,save);
+  },{observe:fence=>observeRuntimeRestart(deps,fence),redispatch:(fence,save)=>dispatchProcessRestart(deps,fence,save)});
+}
+async function dispatchProcessRestart(deps:Deps,fence:RuntimeRestartFence,save:(next:RuntimeRestartFence)=>Promise<void>):Promise<void> {
+  const target=fence.target;
+  if(fence.kind!=='process' || fence.phase==='acknowledged' || typeof target?.podName!=='string' || typeof target.podUid!=='string')throw new Error('gateway restart bound pod unavailable');
+  const now=deps.now??Date.now;
+  const dispatchedAt=now();
+  const dispatched:RuntimeRestartFence={...fence,phase:'dispatched',target:{...target,dispatchedAt}};
+  await save(dispatched);
+  if(!isDeepStrictEqual((await deps.store.gateways.roots.get(fence.gatewayId))?.runtimeRestartFence,dispatched))throw new Error('gateway process restart fence changed before the restart was sent');
+  if(now()-dispatchedAt>=DISPATCH_START_WINDOW_MS)throw new Error('gateway process restart dispatch window passed before the restart was sent');
+  const result=await deps.runKubectl(['-n',deps.namespace,'exec',target.podName,'-c','gateway','-i','--','node','--input-type=commonjs','-',fence.attemptId,String(dispatchedAt+DISPATCH_START_WINDOW_MS)],{stdin:runtimeRestartDriverSource(),timeoutMs:210_000});
+  if(result.code!==0)throw new Error(`gateway process restart outcome is unresolved (${kubectlFailure(result)})`);
+  const receipt=JSON.parse(result.stdout.trim()) as Record<string,unknown>;
+  validateProcessRestartReceipt(receipt,fence.attemptId);
+  const current=await json(deps,['get','pod',target.podName]);
+  if(current.metadata.uid!==target.podUid || current.metadata.deletionTimestamp)throw new Error('gateway restarted pod identity changed');
+  await save({...dispatched,phase:'acknowledged',acknowledgement:receipt});
 }
 function deploymentMatches(deployment:KubeObject,fence:RuntimeRestartFence):boolean {
   const desired=deployment.spec?.replicas??0;const status=deployment.status;
@@ -99,7 +110,7 @@ export async function restartGatewayDeployment(deps:Deps,gatewayId:string):Promi
     validateDeploymentAcknowledgement(deployment,updated,fence.attemptId);
     const acknowledged:RuntimeRestartFence={...bound,phase:'acknowledged',acknowledgement:{generation:updated.metadata.generation!}};await save(acknowledged);
     await waitForDeployment(deps,name,gatewayId,acknowledged);
-  },fence=>observeRuntimeRestart(deps,fence));
+  },{observe:fence=>observeRuntimeRestart(deps,fence)});
 }
 
 async function observeDispatchedProcess(deps:Deps,fence:RuntimeRestartFence):Promise<void> {
@@ -108,7 +119,7 @@ async function observeDispatchedProcess(deps:Deps,fence:RuntimeRestartFence):Pro
   const pod=await optionalJson(deps,['get','pod',target.podName]);
   if(!pod || pod.metadata.uid!==target.podUid || ['Succeeded','Failed'].includes(pod.status?.phase??''))return;
   if(typeof target.beforeBootId!=='string')throw new Error(`gateway process restart outcome is unresolved while its bound pod ${target.podName} still runs`);
-  if(await probeGatewayBoot(deps,target.podName,fence.attemptId)===target.beforeBootId)throw new Error(`gateway process restart outcome is unresolved while its bound pod ${target.podName} still runs boot ${target.beforeBootId}`);
+  if(await probeGatewayBoot(deps,target.podName,fence.attemptId)===target.beforeBootId)throw new RuntimeRestartUntakenError(`gateway process restart outcome is unresolved while its bound pod ${target.podName} still runs boot ${target.beforeBootId}`);
 }
 async function observeDispatchedDeployment(deps:Deps,fence:RuntimeRestartFence):Promise<RuntimeRestartObservation> {
   const target=fence.target;

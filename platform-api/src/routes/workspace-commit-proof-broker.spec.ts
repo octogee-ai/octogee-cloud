@@ -11,7 +11,7 @@ import {
 import { createWorkspaceCommitProofBrokerRoutes } from "./workspace-commit-proof-broker.js";
 
 const NOW = Date.now();
-const target = { agentId: "octogee-acme-coach", slug: "acme", project: null };
+const target: { agentId: string; slug: string; project: string | null } = { agentId: "octogee-acme-coach", slug: "acme", project: null };
 
 
 function app(store: PlatformStateStore, bound = true): Express {
@@ -55,13 +55,48 @@ const records = {
 };
 
 describe("workspace commit proof broker", () => {
-  it("returns no secret when a sidecar-authenticated gateway presents a valid proof", async () => {
+  it("returns only the workspace checkout repository when a sidecar-authenticated gateway presents a valid proof", async () => {
     const res = await request(app(createDocumentFixtureStore(records)))
       .post("/internal/workspace-commit/verify-proof")
       .send(requestBody())
-      .expect(204);
+      .expect(200);
 
-    expect(res.text).toBe("");
+    expect(res.body).toEqual({ repository: { kind: "workspace" } });
+  });
+
+  it.each([
+    ["the project's current repository ID", { giteaRepoId: 42 }, { kind: "repository", id: 42 }],
+    ["an unrecorded repository for a project created before IDs were kept", {}, { kind: "unrecorded-project" }],
+    ["the checkpoint checkout of a ready GitHub working copy", {
+      repoSource: {
+        provider: "github", owner: "octo", repo: "app",
+        workingCopy: { id: "0123456789abcdef0123456789abcdef", repositoryId: 7, baseBranch: "main", baseCommit: "a".repeat(40), ready: true },
+      },
+    }, { kind: "project-checkpoint" }],
+  ])("returns %s for a project commit", async (_case, fields, repository) => {
+    const projectTarget = { ...target, project: "orbit" };
+    const store = createDocumentFixtureStore({
+      ...records,
+      "workspaces/acme/projects/orbit": { ownerUid: "owner-acme", giteaRepoName: "orbit", ...fields },
+    });
+
+    const res = await request(app(store))
+      .post("/internal/workspace-commit/verify-proof")
+      .send(requestBody(projectTarget, projectTarget))
+      .expect(200);
+
+    expect(res.body).toEqual({ repository });
+  });
+
+  it("refuses a project commit when the project no longer exists", async () => {
+    const projectTarget = { ...target, project: "orbit" };
+
+    const res = await request(app(createDocumentFixtureStore(records)))
+      .post("/internal/workspace-commit/verify-proof")
+      .send(requestBody(projectTarget, projectTarget))
+      .expect(404);
+
+    expect(res.body).toEqual({ error: "not_found" });
   });
 
   it("rejects an unbound gateway, mismatched claimed target, and invalid proof", async () => {

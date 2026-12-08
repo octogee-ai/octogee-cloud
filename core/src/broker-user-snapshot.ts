@@ -7,7 +7,7 @@ import { userEntitlements } from "@octogee/shared/types/user-entitlements";
 import { readWorkspaceMigrationMarker } from "@octogee/shared/types/workspace-migration";
 import { readUserRestoreAuthoritySnapshot } from "./fleet-state.js";
 import { isolatedRuntimeMutationFenced } from "./gateway-retirement-claim.js";
-import type { GatewayRoot, MattermostTokenSecret, PlatformStateRepositories, PlatformStateStore, PlatformUserRecord, Stored } from "./platform-state/index.js";
+import type { GatewayRoot, MattermostTokenSecret, PlatformStateRepositories, PlatformStateStore, PlatformUserRecord, Stored, WorkspaceProject } from "./platform-state/index.js";
 import { collectArchivedAgentProjectIds, collectStoredProjectAgentStates, readByotSnapshotProjection } from "./user-snapshot-mapping.js";
 
 export interface BrokerSnapshotDocuments {
@@ -87,29 +87,36 @@ async function collectProjects(
     deps.store.workspaces.projects.list(slug),
     deps.records.userDocuments.projectRecipes(slug),
   ]);
-  return projects.map((project) => {
-    const out: FleetBrokerProjectRestore = {
-      projectSlug: project.projectSlug,
-      giteaRepoName: project.giteaRepoName,
-    };
-    if (project.provisioningState !== null) {
-      out.provisioningState = project.provisioningState;
-    }
-    if (project.checkoutEnabled === false) {
-      out.checkoutEnabled = false;
-    }
-    const recipe = recipes.get(project.projectSlug);
-    if (recipe !== undefined) {
-      out.recipe = recipe;
-    }
-    const repoSource = projectRepoSourceFromDoc(project.repoSource ?? undefined);
-    if (repoSource) {
-      out.repoSource = repoSource;
-      if (repoSource.workingCopy?.ready) out.giteaRepoName = githubCheckpointRepo(repoSource.workingCopy.id);
-      else if (repoSource.workingCopy) out.checkoutEnabled = false;
-    }
-    return out;
-  });
+  return projects.map((project) => projectRestoreFromRecord(project, recipes.get(project.projectSlug)));
+}
+
+export function projectRestoreFromRecord(
+  project: WorkspaceProject,
+  recipe: string | undefined,
+): FleetBrokerProjectRestore {
+  const out: FleetBrokerProjectRestore = {
+    projectSlug: project.projectSlug,
+    giteaRepoName: project.giteaRepoName,
+  };
+  if (project.provisioningState !== null) {
+    out.provisioningState = project.provisioningState;
+  }
+  if (project.checkoutEnabled === false) {
+    out.checkoutEnabled = false;
+  }
+  if (recipe !== undefined) {
+    out.recipe = recipe;
+  }
+  const repoSource = projectRepoSourceFromDoc(project.repoSource ?? undefined);
+  if (repoSource) {
+    out.repoSource = repoSource;
+    if (repoSource.workingCopy?.ready) out.giteaRepoName = githubCheckpointRepo(repoSource.workingCopy.id);
+    else if (repoSource.workingCopy) out.checkoutEnabled = false;
+  }
+  if (project.giteaRepoId !== undefined && out.giteaRepoName === project.giteaRepoName) {
+    out.giteaRepoId = project.giteaRepoId;
+  }
+  return out;
 }
 
 export function projectCheckoutScopeForGatewayRoot(
@@ -224,6 +231,8 @@ export function snapshotBaseFields(
     ...entitlements.previousImageFields("user-snapshot", { ...account, persona: userRecord.persona }),
     contextTemplateKey: entitlements.seedContextTemplateKey(planInputs),
     planInputs,
+    resolvedPolicy: entitlements.policy(planInputs),
+    contextFilePolicy: entitlements.contextFilePolicy(planInputs),
     gatewayId: userRecord.gateway?.gatewayId ?? "",
     status: snapshotProvisioningStatus(userRecord),
     agentIds: [...userRecord.agents.agentIds],

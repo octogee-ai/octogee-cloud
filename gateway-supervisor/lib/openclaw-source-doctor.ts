@@ -8,14 +8,14 @@ import * as path from "node:path";
 import * as os from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { readPostgresAgentAnchor, queryAgentStore, type PostgresAgentAnchor } from "@octogee/core/agent-postgres";
-import { runOpenClaw, type OpenClawCommand } from "./openclaw-cli.js";
+import { runOpenClaw, SOURCE_DOCTOR_TIMEOUT_MS, type OpenClawCommand } from "./openclaw-cli.js";
 import { readOpenClawFileSnapshot, readPostgresAnchorSnapshot, sameOpenClawFileSnapshot } from "./openclaw-file-snapshot.js";
+import { verifyGatewayStateAnchorInPostgres } from "./agent-anchor-record.js";
 
 import { runWithSourceDoctorDiagnostics, type SourceDoctorDiagnosticContext } from "./source-doctor-diagnostics.js";
 
 const DEFAULT_OPENCLAW_STATE_DIR = "/home/node/.openclaw";
 const UNMATCHED_ROUTE_AGENT_ID = "octogee-unmatched-route";
-const POSTGRES_DOCTOR_TIMEOUT_MS = 300_000;
 
 async function assertCanonicalSources(agentIds: string[], root: string): Promise<void> {
   for (const agentId of agentIds) {
@@ -248,21 +248,58 @@ async function narrowServingConfig(snapshot: Awaited<ReturnType<typeof captureSe
   assertSourceAnchors(stores);
 }
 
-async function assertSchedulerSourceRoster(stores: SourceAgentStore[], input: PostgresSourceDoctorOptions): Promise<void> {
-  if (!input.schedulerStateRecovery) return;
+async function postgresSchedulerOwners(
+  file: string,
+  anchor: PostgresAgentAnchor,
+  snapshot: ReturnType<typeof readOpenClawFileSnapshot>,
+  stores: SourceAgentStore[],
+  input: PostgresSourceDoctorOptions,
+) {
+  if (stores.some(store => store.anchor.storeId === anchor.storeId || store.anchor.schema === anchor.schema)) {
+    throw new Error("scheduler source Doctor state anchor aliases an agent store");
+  }
+  const query = input.query ?? queryAgentStore;
+  await input.assertCurrent();
+  await verifyGatewayStateAnchorInPostgres(anchor, query);
+  const rows = await query(anchor, "SELECT DISTINCT agent_id FROM $schema.cron_jobs");
+  await input.assertCurrent();
+  if (!sameOpenClawFileSnapshot(snapshot, readOpenClawFileSnapshot(file))) {
+    throw new Error("scheduler source Doctor PostgreSQL state anchor changed");
+  }
+  return rows;
+}
+
+async function assertSchedulerSourceRoster(
+  stores: SourceAgentStore[],
+  input: PostgresSourceDoctorOptions,
+  retainedPostgres?: ReturnType<typeof readOpenClawFileSnapshot>,
+): Promise<ReturnType<typeof readOpenClawFileSnapshot> | undefined> {
+  if (!input.schedulerStateRecovery) return undefined;
   if (!input.expectedAnchors) throw new Error("scheduler source Doctor requires the complete captured PostgreSQL roster");
   const env = input.env ?? process.env;
   const file = path.join(env.OPENCLAW_STATE_DIR || env.OPENCLAW_DIR || DEFAULT_OPENCLAW_STATE_DIR, "state/openclaw.sqlite");
   const stat = await fs.lstat(file);
-  if (!stat.isFile() || stat.nlink !== 1 || await fs.realpath(file) !== path.resolve(file) || readPostgresAgentAnchor(file)) throw new Error("scheduler source Doctor requires canonical SQLite gateway state");
+  if (!stat.isFile() || stat.nlink !== 1 || await fs.realpath(file) !== path.resolve(file)) throw new Error("scheduler source Doctor requires canonical gateway state");
+  const current = retainedPostgres && readOpenClawFileSnapshot(file);
+  if (current && !sameOpenClawFileSnapshot(retainedPostgres, current)) {
+    throw new Error("scheduler source Doctor PostgreSQL state anchor changed");
+  }
   const owners = new Set(stores.map(store => store.agentId));
-  const db = new DatabaseSync(file, { readOnly: true });
-  try {
-    const rows = db.prepare("SELECT DISTINCT agent_id FROM cron_jobs").all();
-    if (rows.some(row => !owners.has(typeof row.agent_id === "string" && row.agent_id ? row.agent_id : UNMATCHED_ROUTE_AGENT_ID))) {
-      throw new Error("scheduler source Doctor found cron jobs outside the captured source roster");
-    }
-  } finally { db.close(); }
+  const anchor = readPostgresAgentAnchor(file);
+  let rows: Array<{ agent_id?: unknown }>;
+  let snapshot: ReturnType<typeof readOpenClawFileSnapshot> | undefined;
+  if (anchor) {
+    snapshot = current || readOpenClawFileSnapshot(file);
+    rows = await postgresSchedulerOwners(file, anchor, snapshot, stores, input);
+  } else {
+    const db = new DatabaseSync(file, { readOnly: true });
+    try { rows = db.prepare("SELECT DISTINCT agent_id FROM cron_jobs").all(); }
+    finally { db.close(); }
+  }
+  if (rows.some(row => !owners.has(typeof row.agent_id === "string" && row.agent_id ? row.agent_id : UNMATCHED_ROUTE_AGENT_ID))) {
+    throw new Error("scheduler source Doctor found cron jobs outside the captured source roster");
+  }
+  return snapshot;
 }
 
 export async function repairSourceDoctorAgentStores(agentIds: string[], input: PostgresSourceDoctorOptions): Promise<void> {
@@ -272,7 +309,7 @@ export async function repairSourceDoctorAgentStores(agentIds: string[], input: P
   const selected = await postgresSourceStores(agentIds, env);
   assertRecordedSourceAnchors(selected, input.expectedAnchors);
   const stores = await includeSourceServiceStore(selected, input);
-  await assertSchedulerSourceRoster(stores, input);
+  const schedulerAnchor = await assertSchedulerSourceRoster(stores, input);
   const servingProjection = sourceServingConfig(servingConfig.config, stores, env);
   for (const store of stores) {
     for (const suffix of ["-wal", "-shm", "-journal"]) {
@@ -336,7 +373,7 @@ export async function repairSourceDoctorAgentStores(agentIds: string[], input: P
       assertSourceAnchors(stores);
     });
     const result = await phase("postgres-doctor", () => run(["doctor", "--fix", "--non-interactive"], {
-      ...commandOptions, timeoutMs: POSTGRES_DOCTOR_TIMEOUT_MS,
+      ...commandOptions, timeoutMs: SOURCE_DOCTOR_TIMEOUT_MS.postgres, sourceDoctor: "postgres",
     }));
     if (!input.schedulerStateRecovery) await seal(result);
     await input.assertCurrent();
@@ -347,14 +384,15 @@ export async function repairSourceDoctorAgentStores(agentIds: string[], input: P
     if (input.schedulerStateRecovery) {
       await input.assertCurrent();
       assertSourceAnchors(stores);
-      await assertSchedulerSourceRoster(stores, input);
+      await assertSchedulerSourceRoster(stores, input, schedulerAnchor);
       const scheduler = await phase("source-scheduler-doctor", () => run(["doctor", "--fix", "--non-interactive"], {
-        env, timeoutMs: POSTGRES_DOCTOR_TIMEOUT_MS,
+        env, timeoutMs: SOURCE_DOCTOR_TIMEOUT_MS.scheduler, sourceDoctor: "scheduler",
       }));
       await seal(scheduler);
       await input.assertCurrent();
       assertSourceAnchors(stores);
       if (scheduler.code !== 0) throw new Error(`source scheduler Doctor failed (exit ${scheduler.code}); source remains fenced`);
+      await assertSchedulerSourceRoster(stores, input, schedulerAnchor);
       await phase("scheduler-post-metadata", () => verifyPostgresSourceMetadata(stores, bound, true));
     }
   });

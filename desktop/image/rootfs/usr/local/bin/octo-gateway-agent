@@ -4,6 +4,7 @@ set -euo pipefail
 STATE_ROOT="${OCTO_VM_STATE_ROOT:-/srv/octogee}"
 META="http://169.254.169.254/computeMetadata/v1"
 ASSIGNMENT_POLL_SECONDS="${OCTO_ASSIGNMENT_POLL_SECONDS:-5}"
+REGISTRY_CREDENTIALS_FILE="${OCTOGEE_REGISTRY_CREDENTIALS_FILE:-/etc/octogee-registry-credentials}"
 
 meta() { curl -fsS --connect-timeout 2 --max-time 5 -H 'Metadata-Flavor: Google' "$META/$1"; }
 attr() { curl -fsS --connect-timeout 2 --max-time 5 -H 'Metadata-Flavor: Google' "$META/instance/attributes/$1" 2>/dev/null || true; }
@@ -74,6 +75,9 @@ while :; do
 done
 echo "octo-gateway-agent: assigned to gateway $GATEWAY_ID"
 
+registry_credentials=""
+[ ! -f "$REGISTRY_CREDENTIALS_FILE" ] || registry_credentials="$(cat "$REGISTRY_CREDENTIALS_FILE")"
+
 docker rm -f octo-gateway-agent >/dev/null 2>&1 || true
 docker run --rm --name octo-gateway-agent \
   --network host --user 0:0 \
@@ -84,6 +88,7 @@ docker run --rm --name octo-gateway-agent \
   -e GATEWAY_ID="$GATEWAY_ID" \
   -e OCTOGEE_API_URL="$OCTOGEE_API_URL" \
   -e VM_STATE_ROOT="$STATE_ROOT" \
+  -e OCTOGEE_REGISTRY_CREDENTIALS="$registry_credentials" \
   -w /octogee/scripts \
   "$GATEWAY_IMAGE" /octogee/scripts/entrypoints/vm-gateway-agent.ts &
 agent_pid=$!

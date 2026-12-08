@@ -1,3 +1,10 @@
+import { userAccounts } from "@octogee/core/identity/user-accounts";
+import { readSubscriptionIntegration } from "@octogee/core/model-credential-records";
+import { readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
+import { resolveUserByosubCredentialRefs } from "@octogee/shared/types/model-credentials";
+import { userEntitlements } from "@octogee/shared/types/user-entitlements";
+import type { ProductModelAccessReader } from "../lib/product-model-access.js";
+import { houseModelOption } from "../lib/agent-model-catalog.js";
 import { brokerRequestLimit } from "../middleware/broker-request-limit.js";
 import { isCanonicalWorkspaceMembership } from "@octogee/core/gateway-principal-access";
 import { notifyNativeFinalReply, parseFinalReply, ReplyBindingDeniedError, type FinalReplyIdentity, type FinalReplyTarget } from "@octogee/core/native-final-reply";
@@ -52,17 +59,27 @@ import {
   PlatformStateActivityWriteReceiptStore,
   type ActivityReceiptClaimInput,
   type ActivityWriteReceiptStore,
-} from "@octogee/core/http-candidates/chat-proxy/openclaw/activity-write-receipts";
+} from "@octogee/core/platform-state/activity-write-receipts";
 type GatewayBinding = Extract<Express.Request["boundTenant"], { kind: "gateway" }>;
 
 export type SessionChannelPurposeReader = (channel: WorkspaceChannel) => Promise<string>;
 export const NO_SESSION_CHANNEL_PURPOSE: SessionChannelPurposeReader = async () => "";
+
+export function platformStateSessionChannelPurpose(
+  store: Pick<PlatformStateRepositories, "workspaces">,
+): SessionChannelPurposeReader {
+  return async (channel) => {
+    const stored = await store.workspaces.channels.get(channel.scope, channel.channelId);
+    return typeof stored?.purpose === "string" ? stored.purpose : "";
+  };
+}
 
 interface RuntimeBrokerDeps {
   store: PlatformStateStore;
   readSizingKey: SizingKeyReader;
   readSessionChannelPurpose: SessionChannelPurposeReader;
   notifyFinalReply?: FinalReplyNotifier;
+  readProductModelAccess?: ProductModelAccessReader;
 }
 
 interface AgentIdentity {
@@ -924,6 +941,21 @@ async function redeemWsTicket(
   });
 }
 
+async function conversationModelLock({ store, readProductModelAccess }: RuntimeBrokerDeps, uid: string, gatewayId: string) {
+  const account = await userAccounts().get(uid);
+  if (!account) throw new Error("Model allowance account unavailable");
+  const access = readProductModelAccess
+    ? await readProductModelAccess(uid)
+    : userEntitlements().policy(account.planInputs).modelAccess;
+  if (access === "catalog") return null;
+  const integration = await readSubscriptionIntegration(store.users, uid);
+  if (resolveUserByosubCredentialRefs(uid, integration).refs.length > 0) {
+    const authorization = await readGatewayAuthorizationInStore(store, gatewayId);
+    if (authorization?.kind === "durable" && authorization.config.gatewayClass === "isolated") return null;
+  }
+  return houseModelOption((await store.config.platform.get("models"))?.value.freeTierModelRef);
+}
+
 function mountUserAndWsRoutes(router: Router, deps: RuntimeBrokerDeps): void {
   router.post('/activity/conversation-access', async (req, res) => {
     const bound = boundGateway(req, res);
@@ -935,7 +967,16 @@ function mountUserAndWsRoutes(router: Router, deps: RuntimeBrokerDeps): void {
     if (!safeDocId(uid) || !MATTERMOST_ID_RE.test(channelId) || (threadRootPostId !== undefined && !isMattermostPostId(threadRootPostId))) { res.status(400).json({ error: 'invalid_activity_channel' }); return; }
     const scope = await resolveActivityConversation({ users: deps.store.users.records, uid, channelId, ...(threadRootPostId === undefined ? {} : { threadRootPostId }) });
     if (!scope || scope.gatewayId !== bound.gatewayId) { forbidden(res); return; }
-    res.set('Cache-Control', 'no-store').json(scope);
+    res.set('Cache-Control', 'no-store');
+    if (req.body.includeModelAccess !== true) { res.json(scope); return; }
+    if (scope.ownerUid !== uid) { forbidden(res); return; }
+    try {
+      const lockedModel = await conversationModelLock(deps, scope.ownerUid, bound.gatewayId);
+      res.json({ ...scope, lockedModel });
+    } catch (error) {
+      logger.warn('Conversation model access unavailable', { uid, error: error instanceof Error ? error.message : String(error) });
+      res.status(503).json({ ...scope, error: 'model_access_unavailable' });
+    }
   });
   router.post('/activity/run-control-access', async (req, res) => {
     const bound = boundGateway(req, res);
@@ -1339,6 +1380,7 @@ export function createOpenClawRuntimeBrokerRoutes(opts: {
   readSizingKey: SizingKeyReader;
   readSessionChannelPurpose?: SessionChannelPurposeReader;
   notifyFinalReply?: FinalReplyNotifier;
+  readProductModelAccess?: ProductModelAccessReader;
 }): Router {
   const router = Router();
   const deps: RuntimeBrokerDeps = {
@@ -1346,6 +1388,7 @@ export function createOpenClawRuntimeBrokerRoutes(opts: {
     readSizingKey: opts.readSizingKey,
     readSessionChannelPurpose: opts.readSessionChannelPurpose ?? NO_SESSION_CHANNEL_PURPOSE,
     notifyFinalReply: opts.notifyFinalReply,
+    readProductModelAccess: opts.readProductModelAccess,
   };
   mountUserAndWsRoutes(router, deps);
   mountActivityRoutes(router, deps);

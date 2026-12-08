@@ -42,6 +42,7 @@ vi.mock("@octogee/core/internal-brokers/workspace-git-authorization-broker", asy
         projectSlug: args.projectSlug,
         githubToken: result.target.githubToken ?? null,
         commitAuthor: resolveCommitAuthor(user, args.slug),
+        repository: result.target.repository,
       },
     };
   };

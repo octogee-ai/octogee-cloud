@@ -26,6 +26,10 @@ global:
 npmCacheProxy:
   enabled: false
 
+mattermostCallbackRouter:
+  image:
+    repository: __AR_REPOSITORY__/mattermost-callback-router
+
 cloud-sql-proxy:
   enabled: true
   connectionName: "__CLOUD_SQL_CONNECTION__"
@@ -77,8 +81,9 @@ gitea:
 gateway-edge:
   cloudArmor:
     enabled: false
-  image:
-    repository: __AR_REPOSITORY__/gateway-edge
+  router:
+    image:
+      repository: __AR_REPOSITORY__/gateway-router
   env:
     FIREBASE_PROJECT_ID: "__FIREBASE_PROJECT__"
     GCLOUD_PROJECT: "__FIREBASE_PROJECT__"
@@ -142,18 +147,6 @@ llmBroker:
     repository: __AR_REPOSITORY__/octogee-api
   gcpServiceAccount: octogee-llm-broker@__FIREBASE_PROJECT__.iam.gserviceaccount.com
   prepaidCreditMarkupMultiplier: "1.25"
-
-artifactWorker:
-  image:
-    repository: __AR_REPOSITORY__/artifact-worker
-
-opsAgent:
-  image:
-    repository: __AR_REPOSITORY__/octogee-ops-agent
-  gcpServiceAccount: octogee-ops-agent@__FIREBASE_PROJECT__.iam.gserviceaccount.com
-  loggingProjectId: __CLUSTER_PROJECT__
-  loggingResourceName: projects/__CLUSTER_PROJECT__/locations/global/buckets/ops-agent-test/views/ops-agent
-  appUrl: "__APP_ORIGIN__"
 
 networkPolicy:
   agentStorePostgresCidr: "__AGENT_STORE_POSTGRES_CIDR__"

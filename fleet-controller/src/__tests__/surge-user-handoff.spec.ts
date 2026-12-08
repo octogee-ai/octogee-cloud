@@ -10,6 +10,18 @@ import { oldPod, targetPod, abandonedPodUid, abandonedOperationId,
 const harness = (input: Parameters<typeof createSurgeHandoffHarness>[1] = {}) => createSurgeHandoffHarness(vi.fn, input);
 
 describe("surge user handoff", () => {
+  it("stops before quiescing users when the replacement runtime is unverified", async () => {
+    const h = harness({ assignments: [assignment("u1", "alice")] });
+    vi.mocked(h.deps.assertLiveHandoffBuild).mockRejectedValue(new Error("durable rebuild required"));
+    await expect(reconcileSurgeUserHandoff(h.deps, {
+      gatewayId: "default", desiredImageTag: "new-sha", requiresUserMigration: true,
+    })).rejects.toThrow("durable rebuild required");
+    expect(h.deps.markAssignment).not.toHaveBeenCalled();
+    expect(h.deps.quiesce).not.toHaveBeenCalled();
+    expect(h.deps.transfer).not.toHaveBeenCalled();
+    expect(h.deps.releaseTarget).not.toHaveBeenCalled();
+  });
+
   it("does not mark an edge-only checkpoint rollout live from its old gateway image", async () => {
     const source = { ...oldPod, checkpointRelease: 1 };
     const h = harness({ pods: [source], assignments: [assignment("u1", "alice")] });

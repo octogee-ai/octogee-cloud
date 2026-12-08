@@ -69,7 +69,7 @@ export async function startService(options: ServiceOptions): Promise<RunningServ
   await probes.refresh();
   probes.start();
   const app = createApp({
-    store, queue, credentials, notifier, reviewer: options.reviewer, callerNamespace: options.callerNamespace,
+    store, queue, credentials, git: options.git, notifier, reviewer: options.reviewer, callerNamespace: options.callerNamespace,
     roleTable: options.roleTable, metrics, log: options.log, limits: options.limits, probes,
   });
   const server: Server = await new Promise((resolve, reject) => {

@@ -103,6 +103,30 @@ describe("model broker with no product rails", () => {
     });
   });
 
+  it.each(["provider mismatch", "resolver failure"] as const)("enforces the configured allowance on %s", async (scenario) => {
+    const store = new InMemoryModelBrokerTokenStore();
+    const operator = operatorRailRegistry().rail("operator");
+    const fetchImpl = vi.fn();
+    const app = createLlmBrokerApp({
+      store, usageStore: new InMemoryModelBrokerUsageStore(), fetchImpl,
+      rails: createModelBrokerRailRegistry({
+        rails: [{ ...operator, requiresGate: () => true, gate: async () => ({
+          kind: "state", degrade: true, degradeReason: "free", houseModelDial: true,
+          windowCostUsd: 0, weekCostUsd: 0, balanceUsd: null,
+        }) }], defaultRailId: "operator",
+      }),
+      providerKeys: { anthropic: "test-key" },
+      requireHouseModelProvider: true,
+      resolveHouseModel: async () => {
+        if (scenario === "resolver failure") throw new Error("unavailable");
+        return { ref: "platform-openrouter/example", provider: "openrouter", upstreamModelId: "example" };
+      },
+    });
+    const issued = await store.issueToken({ gatewayId: "jack", ownerUid: "uid-jack", provider: "anthropic", secretName: "test" });
+    await request(app).post("/v1/messages").set("x-api-key", issued.token).send({ model: "claude-sonnet-4-6", messages: [] }).expect(scenario === "provider mismatch" ? 402 : 503);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
   it("keeps no prepaid balance on the usage store", () => {
     const usageStore = new InMemoryModelBrokerUsageStore();
     expect("readCreditBalance" in usageStore).toBe(false);

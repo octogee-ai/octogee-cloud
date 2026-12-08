@@ -23,6 +23,7 @@ export interface ErasureDeletionJob {
   productContext: ProductContext;
   archiveId: string | null;
   cleanupContext: UserCleanupContext | null;
+  suspensionOperationId?: string;
 }
 
 export interface EraseUserDeps {
@@ -43,10 +44,12 @@ export interface EraseUserDeps {
   cloudErase: (
     cleanup: UserCleanupContext,
     currentOperationId: string,
+    suspensionOperationId?: string,
   ) => Promise<NukeCloudStepResult[]>;
   verifyErasure: (
     cleanup: UserCleanupContext,
     currentOperationId: string,
+    suspensionOperationId?: string,
   ) => Promise<string[]>;
   finalizeVerifiedErasure: (
     deletionId: string,
@@ -307,7 +310,7 @@ async function eraseUserData(
       ? deletionBlocked(deletionId, "erase-agent-stores", error)
       : cleanupRetry(deletionId, error);
   }
-  const cloudResults = await deps.cloudErase(cleanup, op.id);
+  const cloudResults = await deps.cloudErase(cleanup, op.id, job.suspensionOperationId);
   await reportCloudErasure(cloudResults, ctx, deps);
   const failures = cloudResults.filter((result) => !result.ok && !result.skipped);
   if (failures.length > 0) {
@@ -317,7 +320,7 @@ async function eraseUserData(
     );
   }
 
-  const remaining = await deps.verifyErasure(cleanup, op.id);
+  const remaining = await deps.verifyErasure(cleanup, op.id, job.suspensionOperationId);
   if (remaining.length > 0) {
     return cleanupRetry(
       deletionId,

@@ -51,7 +51,7 @@ async function harness() {
     omitHandoff = false;
   const expiresAtMs = Date.now() + 300000;
   const setupPayload = {
-    url: `wss://api.octogee.com/g/walter/openclaw/mobile/${ID}`,
+    url: `wss://api.example.com/g/walter/openclaw/mobile/${ID}`,
     bootstrapToken: 'native-setup-bootstrap',
     expiresAtMs,
   };
@@ -220,7 +220,7 @@ async function harness() {
       GATEWAY_PROFILE: 'isolated',
       OPENCLAW_CONTROL_IDENTITY: 'per-user',
       OPENCLAW_GATEWAY_URL: `http://127.0.0.1:${nativePort}`,
-      API_PUBLIC_URL: 'https://api.octogee.com',
+      API_PUBLIC_URL: 'https://api.example.com',
       OPENCLAW_DIR: '/private/tmp/mobile-test',
     },
     broker,

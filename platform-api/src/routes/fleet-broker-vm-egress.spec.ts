@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import type { BoundTenant } from "../lib/sa-to-tenant.js";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { RecordingDocuments } from "../test-helpers/recording-documents.js";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 
 class VanishingDocuments extends RecordingDocuments {
   constructor(seed: Record<string, Record<string, unknown>>, private readonly vanishAfterRead: ReadonlySet<string>) {

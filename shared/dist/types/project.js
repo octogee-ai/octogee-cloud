@@ -64,3 +64,32 @@ export function projectRepoSourceFromDoc(value) {
 }
 export const PROJECT_AGENT_WORKSPACE_PARTS = [".system", "project-coaches"];
 export const PROJECT_AGENT_REPO = "project_coaches";
+const UNBOUND_CHECKOUT_KINDS = ['unrecorded-project', 'project-checkpoint', 'github-checkout', 'workspace'];
+export function isGiteaRepositoryId(value) {
+    return typeof value === 'number' && Number.isSafeInteger(value) && value > 0;
+}
+export function giteaProjectCheckoutRepository(giteaRepoId) {
+    if (giteaRepoId === undefined || giteaRepoId === null)
+        return { kind: 'unrecorded-project' };
+    if (!isGiteaRepositoryId(giteaRepoId))
+        throw new Error('project has an invalid Gitea repository ID');
+    return { kind: 'repository', id: giteaRepoId };
+}
+export function parseCheckoutRepository(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value))
+        return null;
+    const { kind, id } = value;
+    if (kind === 'repository')
+        return isGiteaRepositoryId(id) ? { kind, id } : null;
+    if (id !== undefined)
+        return null;
+    return UNBOUND_CHECKOUT_KINDS.find(candidate => candidate === kind) ? { kind } : null;
+}
+export function projectCheckoutRepository(project) {
+    const github = projectRepoSourceFromDoc(project.repoSource);
+    if (github?.workingCopy?.ready)
+        return { kind: 'project-checkpoint' };
+    if (github)
+        return { kind: 'github-checkout' };
+    return giteaProjectCheckoutRepository(project.giteaRepoId);
+}

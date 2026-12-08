@@ -14,6 +14,7 @@ import {
   waitFor,
   waitForUserMount,
 } from "./kind-agent-round-trip.mjs";
+import { revokeProjectCollaboration, startProjectCollaboration, verifyProjectCollaboration } from "./kind-project-collaboration.mjs";
 
 export const POD_SIZING_PROFILE = "pod-s";
 export const POD_PROFILE = {
@@ -33,6 +34,8 @@ const MIGRATION_IN_FLIGHT = new Set(["pending", "running"]);
 const MARKER_READ_FAILURE_LIMIT = 3;
 const LOG_TAIL_LINES = 40;
 const EVENT_LIMIT = 20;
+const RELOAD_DIAGNOSTIC = /\[reload\] config reload (?:failed|deferred|skipped|disabled)\b|prepared model runtime reload failed after config commit:/;
+const STACK_LINE = /^(?:[ \t]+at |Caused by:)/;
 const SECRET_PATTERNS = [
   [/\b(bearer|basic)\s+[a-z0-9._~+/=-]+/gi, "$1 [redacted]"],
   [/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, "[redacted]"],
@@ -158,7 +161,35 @@ function migrationOperationId(response, what) {
   return operationId;
 }
 
-export async function waitForMigration(deps, operationId, gatewayId) {
+function reloadDiagnosticLines(log) {
+  const diagnostics = [];
+  let events = 0;
+  let remainingStackLines = 0;
+  for (const line of log.split("\n")) {
+    if (RELOAD_DIAGNOSTIC.test(line)) {
+      if (events === 5) break;
+      events += 1;
+      diagnostics.push(line);
+      remainingStackLines = 29;
+    } else if (remainingStackLines > 0 && STACK_LINE.test(line)) {
+      diagnostics.push(line);
+      remainingStackLines -= 1;
+    } else {
+      remainingStackLines = 0;
+    }
+  }
+  return diagnostics.length ? diagnostics : ["No matching config reload events recorded"];
+}
+
+function migrationFailure(deps, sourceGatewayId, operation, message) {
+  const diagnostics = section(`Source Gateway ${sourceGatewayId} config reload diagnostics`, () => {
+    const since = Number.isFinite(operation?.createdAt) ? new Date(operation.createdAt).toISOString() : undefined;
+    return reloadDiagnosticLines(deps.gatewayLog(sourceGatewayId, since));
+  });
+  return new Error(redactSecrets([message, ...diagnostics].join("\n")));
+}
+
+export async function waitForMigration(deps, operationId, gatewayId, sourceGatewayId) {
   const migration = `migration ${operationId} to ${gatewayId}`;
   let operation = null;
   try {
@@ -168,9 +199,12 @@ export async function waitForMigration(deps, operationId, gatewayId) {
       return !MIGRATION_IN_FLIGHT.has(operation.status);
     }, { timeoutMs: MIGRATION_TIMEOUT_MS, intervalMs: 5_000, label: `${migration} to finish` }, deps.clock);
   } catch (error) {
-    throw new Error(operation ? `${error.message}; it is ${migrationState(operation)}` : error.message);
+    const message = operation ? `${error.message}; it is ${migrationState(operation)}` : error.message;
+    throw migrationFailure(deps, sourceGatewayId, operation, message);
   }
-  if (operation.status !== "succeeded") throw new Error(`${migration} ended ${migrationState(operation)}`);
+  if (operation.status !== "succeeded") {
+    throw migrationFailure(deps, sourceGatewayId, operation, `${migration} ended ${migrationState(operation)}`);
+  }
   deps.log(`${migration} succeeded`);
 }
 
@@ -318,6 +352,7 @@ export async function run(deps, options) {
   const user = await placeOnSharedGateway(deps, options);
   const project = { uid: user.id, ...await giveProject(deps, options, user.id, "Harbor") };
   const active = await giveProject(deps, options, user.id, "Tide");
+  const collaboration = options.teammate ? await startProjectCollaboration(deps, options, active.slug) : null;
 
   deps.setSizingProfile(POD_SIZING_PROFILE, POD_PROFILE);
   log(`Set sizing profile ${POD_SIZING_PROFILE} to a pod with a ${POD_PROFILE.computer.homeSizeGiB} GiB home`);
@@ -329,7 +364,7 @@ export async function run(deps, options) {
   log(`Gave ${options.user} isolated gateway ${gatewayId} in migration ${operationId}`);
   let roundTrip;
   try {
-    roundTrip = await serveParkResumeAndRetire(deps, options, { gatewayId, operationId }, { project, active });
+    roundTrip = await serveParkResumeAndRetire(deps, options, { gatewayId, operationId }, { project, active, collaboration });
   } catch (error) {
     throw new Error(redactSecrets(`${error.message}\n${gatewayDiagnostics(deps, gatewayId)}`));
   }
@@ -348,7 +383,7 @@ async function restoreOnSharedAndMoveOut(deps, options, project, active) {
   const gatewayId = moved?.gatewayId;
   if (typeof gatewayId !== "string" || gatewayId === "") throw new Error(`${moving} answered without a gateway id`);
   try {
-    await waitForMigration(deps, migrationOperationId(moved, moving), gatewayId);
+    await waitForMigration(deps, migrationOperationId(moved, moving), gatewayId, options.gateway);
     await waitForUserMount(deps, options, gatewayId);
   } catch (error) {
     throw new Error(redactSecrets(`${error.message}\n${gatewayDiagnostics(deps, gatewayId)}`));
@@ -357,14 +392,16 @@ async function restoreOnSharedAndMoveOut(deps, options, project, active) {
   return { secondGatewayId: gatewayId };
 }
 
-async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId }, { project, active }) {
+async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId }, { project, active, collaboration }) {
   const { log, clock } = deps;
   await waitForWorkspaceIdentities(deps, gatewayId);
+  await waitForMigration(deps, operationId, gatewayId, options.gateway);
   await waitForUserMount(deps, options, gatewayId);
-  await waitForMigration(deps, operationId, gatewayId);
   requireBoundHome(deps, gatewayId);
+  if (collaboration) await verifyProjectCollaboration(deps, collaboration, "after the owner moved to an isolated gateway");
   const roundTrip = await coachRoundTrip(deps, options,
-    { sql: GATEWAY_LEDGER_SQL, variables: { gateway: gatewayId }, caller: `isolated gateway ${gatewayId}` });
+    { sql: GATEWAY_LEDGER_SQL, variables: { gateway: gatewayId }, caller: `isolated gateway ${gatewayId}` },
+    collaboration?.owner.chat);
   deps.sql(ARCHIVE_PROJECT_SQL, { uid: project.uid, project: project.slug });
   log(`Archived ${options.user}'s project ${project.slug} while they are on ${gatewayId}`);
 
@@ -389,8 +426,12 @@ async function serveParkResumeAndRetire(deps, options, { gatewayId, operationId 
   log(`Removed the generated SOUL.md from ${options.user}'s project ${active.slug} on ${gatewayId}`);
 
   const returning = deps.fleet(["user", "migrate", options.user, `--to=${options.gateway}`, "--apply"]).response;
-  await waitForMigration(deps, migrationOperationId(returning, `user migrate --to=${options.gateway}`), options.gateway);
+  await waitForMigration(deps, migrationOperationId(returning, `user migrate --to=${options.gateway}`), options.gateway, gatewayId);
   await waitForUserMount(deps, options, options.gateway, BOOT_TIMEOUT_MS);
+  if (collaboration) {
+    await verifyProjectCollaboration(deps, collaboration, "after the owner returned to the shared gateway");
+    await revokeProjectCollaboration(deps, collaboration);
+  }
   await waitFor(() => {
     const gateway = (deps.fleet(["gateway", "ls"]).gateways ?? []).find(entry => entry.gatewayId === gatewayId);
     return Array.isArray(gateway?.mountedUsers) && gateway.mountedUsers.length === 0;
@@ -426,7 +467,8 @@ export function isolatedDependencies(base, options) {
     removeGatewayFile: (gatewayId, path) => {
       gatewayExec(gatewayId, 'test -f "$1" && rm "$1"', [path]);
     },
-    gatewayLog: gatewayId => command("kubectl", [...kubectl, "logs", deployment(gatewayId), "-c", "gateway", "--tail=5000"]),
+    gatewayLog: (gatewayId, since) => command("kubectl",
+      [...kubectl, "logs", deployment(gatewayId), "-c", "gateway", "--tail=5000", ...(since ? [`--since-time=${since}`] : [])]),
     previousGatewayLog: gatewayId => command("kubectl",
       [...kubectl, "logs", deployment(gatewayId), "-c", "gateway", "--previous", `--tail=${LOG_TAIL_LINES}`]),
     gatewayPods: gatewayId => JSON.parse(command("kubectl",
@@ -447,8 +489,14 @@ export function isolatedDependencies(base, options) {
   };
 }
 
+export function parseIsolatedGatewayArgs(argv, env = process.env) {
+  const teammate = env.OCTOGEE_KIND_ISOLATED_TEAMMATE;
+  const args = teammate ? [`--teammate=${teammate}`, ...argv] : argv;
+  return parseArgs(args, { allowTeammate: true });
+}
+
 async function main() {
-  const options = parseArgs(process.argv.slice(2));
+  const options = parseIsolatedGatewayArgs(process.argv.slice(2));
   const base = await kindDependencies(options);
   try {
     const deps = isolatedDependencies(base, options);

@@ -352,9 +352,9 @@ describe('connector registry (gateway-edge)', () => {
 
 describe('connectorRedirectUri', () => {
   it('derives the callback from API_PUBLIC_URL by default', () => {
-    process.env.API_PUBLIC_URL = 'https://api-test.octogee.com';
+    process.env.API_PUBLIC_URL = 'https://api-test.example.com';
     expect(connectorRedirectUri(getConnector('github')!)).toBe(
-      'https://api-test.octogee.com/api/connect/github/callback',
+      'https://api-test.example.com/api/connect/github/callback',
     );
   });
 

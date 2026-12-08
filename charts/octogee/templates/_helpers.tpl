@@ -65,6 +65,21 @@ gateway-router Service to the selected gateway's internal services.
             name: {{ $routerSvc }}
             port:
               name: http
+{{- range (.Values.edgeIngress.extraApiRoutes | default list) }}
+{{- $path := required "edgeIngress.extraApiRoutes[].path is required" .path }}
+{{- $port := required "edgeIngress.extraApiRoutes[].servicePort is required" .servicePort }}
+      - path: {{ ternary $path (trimSuffix "/*" $path) $gke }}
+        pathType: {{ .pathType | default (ternary "ImplementationSpecific" (ternary "Prefix" "Exact" (hasSuffix "/*" $path)) $gke) }}
+        backend:
+          service:
+            name: {{ required "edgeIngress.extraApiRoutes[].serviceName is required" .serviceName }}
+            port:
+              {{- if kindIs "string" $port }}
+              name: {{ $port }}
+              {{- else }}
+              number: {{ $port }}
+              {{- end }}
+{{- end }}
       - path: {{ ternary "/api/*" "/api" $gke }}
         pathType: {{ ternary "ImplementationSpecific" "Prefix" $gke }}
         backend:

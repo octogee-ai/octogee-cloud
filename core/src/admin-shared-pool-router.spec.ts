@@ -21,7 +21,7 @@ const PREVIOUS: ReleasePayload = {
   imageTag: `def5678@sha256:${"d".repeat(64)}`,
 };
 
-function app(provisioningReadiness?: AdminSharedPoolRouterDeps["provisioningReadiness"]) {
+function app(provisioningReadiness?: AdminSharedPoolRouterDeps["provisioningReadiness"], options: Partial<AdminSharedPoolRouterDeps> = {}) {
   const store = createDocumentFixtureStore(records, { serializeTransactions: true });
   const server = express();
   server.use(express.json());
@@ -36,6 +36,7 @@ function app(provisioningReadiness?: AdminSharedPoolRouterDeps["provisioningRead
     journal: createAdminFleetMutationRunner(store),
     now: () => NOW,
     provisioningReadiness,
+    ...options,
   });
   server.use((error: Error, _req: express.Request, res: express.Response, _next: express.NextFunction) => {
     res.status(500).json({ error: error.message });
@@ -266,8 +267,22 @@ describe("POST /shared-gateways/:id/desired-status", () => {
     }
   });
 
-  it("refuses a shared gateway an operator added", async () => {
+  it("manages a shared gateway an operator added", async () => {
     seedMember("shared-aaaaaaaaaaaa", { createdBy: "operator:ada" });
+    seedAutomationState(3);
+
+    const res = await send({}).expect(200);
+
+    expect(res.body).toMatchObject({
+      gatewayId: "shared-aaaaaaaaaaaa",
+      fromDesiredStatus: "running",
+      toDesiredStatus: "draining",
+    });
+    expect(records.get("gateways/shared-aaaaaaaaaaaa")).toMatchObject({ desiredStatus: "draining" });
+  });
+
+  it("refuses a non-shared or owner-bound gateway", async () => {
+    seedMember("shared-aaaaaaaaaaaa", { gatewayClass: "isolated", ownerUid: "u1" });
     seedAutomationState(3);
 
     const res = await send({}).expect(409);
@@ -320,6 +335,135 @@ describe("POST /shared-gateways", () => {
       actionSequence: 3,
       replacements: [{ sourceGatewayId: "shared-aaaaaaaaaaaa", targetGatewayId: "shared-cccccccccccc" }],
     });
+  });
+
+  const sourceGatewayId = "shared-aaaaaaaaaaaa", targetGatewayId = "shared-bbbbbbbbbbbb";
+  const oldPair = { sourceGatewayId, targetGatewayId };
+  const thirdGatewayId = "shared-cccccccccccc";
+  const sourceOpenClawSha = "1".repeat(40);
+  const bridgeArtifact = { ...PLATFORM, openclawSourceSha: sourceOpenClawSha };
+  const hintedPair = { ...oldPair, sourceOpenClawSha };
+
+  function seedOldPair() {
+    seedMember(sourceGatewayId, { desiredStatus: "draining" }, bridgeArtifact);
+    seedMember(targetGatewayId, {}, PREVIOUS);
+    records.set(`glmGateways/${targetGatewayId}`, runtime(targetGatewayId, {
+      helm: { imageRepository: PREVIOUS.imageRepository, imageTag: PREVIOUS.imageTag },
+      heartbeat: { status: "ready", version: "def5678", mountedCustomers: [], lastHeartbeatAt: NOW },
+    }));
+    seedAutomationState(2, [{ ...oldPair, updatedAt: 1 }]);
+    records.set(`gateways/${sourceGatewayId}/assignments/source-owner`, {
+      uid: "source-owner", gatewayId: sourceGatewayId, slug: "source-owner", source: "repair", state: "serving",
+      epoch: 0, createdAt: 1, updatedAt: 1, updatedByOperationId: null,
+    });
+    records.set("glmOperations/move", {
+      kind: "migrate-user", status: "pending", startedAt: null, completedAt: null,
+      createdAt: NOW - 1, gatewayId: targetGatewayId, steps: [],
+      input: { fromGatewayId: sourceGatewayId, toGatewayId: targetGatewayId },
+    });
+  }
+
+  function replacementBody(gatewayId = thirdGatewayId) {
+    return {
+      gatewayId, reason: "platform-replacement", replacesGatewayId: sourceGatewayId, replaceOldPair: oldPair,
+      automationState: { expectedSequence: 2, replacements: [{ sourceGatewayId, targetGatewayId: gatewayId, updatedAt: NOW - 1 }] },
+    };
+  }
+
+  it.each(["assigned target", "mounted target", "running claim", "unproven attempt", "missing proof", "empty source", "unidentified inbound", "staged release"] as const)(
+    "refuses atomically replacing an old drain pair with %s", async blocker => {
+      seedOldPair();
+      if (blocker === "assigned target") {
+        records.set(`gateways/${targetGatewayId}/assignments/owner`, {
+          uid: "owner", gatewayId: targetGatewayId, slug: "owner", source: "repair", state: "serving",
+          epoch: 0, createdAt: 1, updatedAt: 1, updatedByOperationId: null,
+        });
+      }
+      if (blocker === "mounted target") {
+        records.set(`glmGateways/${targetGatewayId}`, runtime(targetGatewayId, {
+          heartbeat: { status: "ready", version: "def5678", mountedCustomers: ["owner"], lastHeartbeatAt: NOW },
+        }));
+      }
+      if (blocker === "unidentified inbound") {
+        const priorRuntime = records.get(`glmGateways/${targetGatewayId}`)!;
+        records.set(`glmGateways/${targetGatewayId}`, { ...priorRuntime, heartbeat: {
+          ...priorRuntime.heartbeat as Data, migratingIn: ["inbound-owner"],
+        } });
+      }
+      if (blocker === "staged release") seedMember(sourceGatewayId, { desiredStatus: "draining", latestRelease: 2 }, bridgeArtifact);
+      if (blocker === "running claim") {
+        records.set("glmOperations/move", { ...records.get("glmOperations/move"), status: "running", startedAt: NOW - 1 });
+      }
+      if (blocker === "empty source") records.delete(`gateways/${sourceGatewayId}/assignments/source-owner`);
+      const proveSharedDrainMove = blocker === "missing proof" ? undefined : vi.fn(async () => blocker !== "unproven attempt");
+      const server = request(app(undefined, { platformArtifact: bridgeArtifact, proveSharedDrainMove }));
+      if (proveSharedDrainMove) expect((await server.get("/fleet/state").expect(200)).body.repointableSharedDrains).toEqual([]);
+      const result = await server.post("/shared-gateways").send(replacementBody()).expect(409);
+
+      expect(result.body.code).toBe("precondition-failed");
+      expect(records.has(`gateways/${thirdGatewayId}`)).toBe(false);
+      expect(records.get("glmControllerState/sharedPoolScaler")).toMatchObject({ actionSequence: 2, replacements: [oldPair] });
+    },
+  );
+
+  it("rechecks the projected pair at commit and preserves movable rows for existing deferred repair", async () => {
+    seedOldPair();
+    const proveSharedDrainMove = vi.fn(async () => true);
+    const server = request(app(undefined, { platformArtifact: bridgeArtifact, proveSharedDrainMove }));
+    expect((await server.get("/fleet/state").expect(200)).body.repointableSharedDrains).toEqual([hintedPair]);
+    expect(proveSharedDrainMove).toHaveBeenCalledTimes(1);
+    const result = await server.post("/shared-gateways").send(replacementBody()).expect(202);
+    expect(proveSharedDrainMove).toHaveBeenCalledTimes(2);
+    expect(records.get("glmOperations/move")).toMatchObject({ status: "pending", startedAt: null });
+    expect(records.get(`gateways/${sourceGatewayId}`)).toMatchObject({ desiredStatus: "draining" });
+    expect(records.get(`gateways/${targetGatewayId}`)).toMatchObject({ desiredStatus: "running" });
+    expect(records.get(`glmOperations/${result.body.operationId}`)).toMatchObject({ input: { replaceOldPair: oldPair } });
+    expect(records.get("glmControllerState/sharedPoolScaler")).toMatchObject({
+      actionSequence: 3, replacements: [{ sourceGatewayId, targetGatewayId: thirdGatewayId, updatedAt: NOW }],
+    });
+  });
+
+  it("refuses stale projected pairs and pair edits through an ordinary add", async () => {
+    seedOldPair();
+    const proveSharedDrainMove = vi.fn(async () => true);
+    const server = request(app(undefined, { platformArtifact: bridgeArtifact, proveSharedDrainMove }));
+    expect((await server.get("/fleet/state").expect(200)).body.repointableSharedDrains).toEqual([hintedPair]);
+    await server.post("/shared-gateways").send({ ...replacementBody(), replaceOldPair: undefined }).expect(409);
+    records.set("glmOperations/move", { ...records.get("glmOperations/move"), status: "running", startedAt: NOW - 1 });
+    await server.post("/shared-gateways").send(replacementBody()).expect(409);
+    expect(records.has(`gateways/${thirdGatewayId}`)).toBe(false);
+  });
+
+  it("refuses injecting a drain pair via an ordinary scale-out add", async () => {
+    seedOldPair();
+    const server = request(app(undefined, { platformArtifact: bridgeArtifact, proveSharedDrainMove: async () => true }));
+    const additionalPair = { sourceGatewayId: "shared-dddddddddddd", targetGatewayId: thirdGatewayId, updatedAt: NOW };
+    await server.post("/shared-gateways").send({
+      gatewayId: thirdGatewayId, reason: "scale-out",
+      automationState: { expectedSequence: 2, replacements: [{ ...oldPair, updatedAt: 1 }, additionalPair] },
+    }).expect(409);
+    expect(records.has(`gateways/${thirdGatewayId}`)).toBe(false);
+  });
+
+  it("mints at most one slot for concurrent replacement attempts on the same sequence", async () => {
+    seedOldPair();
+    const server = request(app(undefined, { platformArtifact: bridgeArtifact, proveSharedDrainMove: async () => true }));
+    const other = "shared-dddddddddddd";
+    const results = await Promise.all([
+      server.post("/shared-gateways").send(replacementBody()),
+      server.post("/shared-gateways").send(replacementBody(other)),
+    ]);
+    expect(results.map(result => result.status).sort()).toEqual([202, 409]);
+    expect([thirdGatewayId, other].filter(gatewayId => records.has(`gateways/${gatewayId}`))).toHaveLength(1);
+  });
+
+  it("refuses a selected artifact whose native source SHA differs from the verified drain source", async () => {
+    seedOldPair();
+    const server = request(app(undefined, { platformArtifact: { ...PLATFORM, openclawSourceSha: "2".repeat(40) },
+      proveSharedDrainMove: async () => true }));
+    expect((await server.get("/fleet/state").expect(200)).body.repointableSharedDrains).toEqual([hintedPair]);
+    await server.post("/shared-gateways").send(replacementBody()).expect(409);
+    expect(records.has(`gateways/${thirdGatewayId}`)).toBe(false);
   });
 
   it("keeps the last status change on record", async () => {

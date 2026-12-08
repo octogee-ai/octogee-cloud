@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { ownerAutomationDefinition } from "@octogee/shared/types/automations";
-import { planDisklessScheduleRecovery } from "./diskless-schedule-recovery.js";
+import { stageDisklessScheduleRecovery, planDisklessScheduleRecovery } from "./diskless-schedule-recovery.js";
 
 const agentId = "octogee-alice-coach";
 const coachChannelId = "a".repeat(26);
@@ -43,4 +43,47 @@ it("retains requester-bound jobs with another owner or expanded tool permissions
   const recovery = plan([job("first", declaration), job("second", broad)]);
   expect(recovery.declarations).toEqual([]);
   expect(recovery.retained.map(entry => entry.sourceJobId)).toEqual(["first", "second"]);
+});
+
+
+it("stages the canonical tenant monitor disabled under the signed child with its source ID and scratch", () => {
+  const recovery = plan([job("source-monitor", {
+    declarationKey: `octogee:coach-monitor:${agentId}`,
+    name: "source name",
+    payload: { kind: "agentTurn", message: "source authority" },
+    requester: { uid: "source" },
+    state: { nextRunAtMs: 2 },
+  })]);
+  const staged = stageDisklessScheduleRecovery(recovery, "scheduler-child");
+  expect(staged).toMatchObject({ version: 1, operationId: "scheduler-child", agentIds: [agentId],
+    jobs: [{ id: "source-monitor", agentId, enabled: false, declarationKey: `octogee:coach-monitor:${agentId}`,
+      name: `Proactive check (${agentId})`, state: {}, createdAtMs: expect.any(Number), updatedAtMs: expect.any(Number),
+      delivery: { channel: "mattermost", to: `channel:${coachChannelId}` } }],
+    scratch: [{ jobId: "source-monitor", content: "scratch for source-monitor", revision: 1, updatedAtMs: 42, sourceSha256: null }],
+  });
+  expect(staged.jobs[0]).not.toHaveProperty("operatorSource");
+  expect(staged.jobs[0]).not.toHaveProperty("requester");
+  expect(staged.jobs[0].payload).not.toEqual({ kind: "agentTurn", message: "source authority" });
+  expect(stageDisklessScheduleRecovery(recovery, "scheduler-child")).toEqual(staged);
+  expect(recovery.declarations[0].job.enabled).toBe(true);
+});
+
+it("stages the exact canonical owner declaration without retaining source requester authority", () => {
+  const canonical = ownerAutomationDefinition({ ...owner, agentId, coachChannelId, ownerMattermostUserId: "mm-alice" },
+    { key: "briefing", name: "Briefing", prompt: "Summarize my calendar", schedule: { expr: "0 9 * * *", tz: "UTC" } });
+  const planned = plan([job("owner-job", { ...canonical, enabled: false, proof: "source proof", requester: "source requester" })]);
+  expect(stageDisklessScheduleRecovery(planned, "child").jobs).toEqual([{
+    ...canonical, id: "owner-job", enabled: false, createdAtMs: 0, updatedAtMs: 0, state: {},
+  }]);
+  expect(planned.declarations[0].job.enabled).toBe(false);
+});
+
+it("refuses raw Native jobs and excludes held source rows from the stage", () => {
+  expect(() => stageDisklessScheduleRecovery(plan([job("shared-service")]), "child"))
+    .toThrow("requires reauthorized declarations");
+  const held = plan([job("different-user")]);
+  expect(stageDisklessScheduleRecovery(held, "child")).toEqual({
+    version: 1, operationId: "child", agentIds: [agentId], jobs: [], scratch: [],
+  });
+  expect(held.retained).toEqual([expect.objectContaining({ sourceJobId: "different-user" })]);
 });

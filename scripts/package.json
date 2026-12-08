@@ -33,17 +33,17 @@
     "google-auth-library": "^11.0.2",
     "picocolors": "1.1.1",
     "tsx": "^4.23.15",
-    "ws": "^8.23.0",
+    "ws": "^8.23.1",
     "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@octogee/core-testing": "file:../core-testing",
-    "@types/node": "^26.3.0",
+    "@types/node": "^26.6.6",
     "@types/supertest": "^7.2.1",
     "@types/ws": "^8.18.1",
-    "supertest": "^7.2.2",
+    "supertest": "^7.3.2",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "overrides": {
     "@modelcontextprotocol/sdk": {

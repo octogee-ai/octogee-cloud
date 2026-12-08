@@ -1,7 +1,7 @@
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { hasFreshReadyKubernetesObservation, isReleasePayload, projectGatewayDesiredRootForGateway, releasePayloadHash, } from "@octogee/shared/types/gateway-releases";
 import { gatewayArtifactFromReleasePayload } from "./gateway-live-release.js";
-import { PlacementOwnerRefusedError, requireFleetControllerPlacementOwner } from "./placement-automation-owner.js";
+import { PLACEMENT_OWNER_REFUSAL_CODE, PlacementOwnerRefusedError, requireFleetControllerPlacementOwner } from "./placement-automation-owner.js";
 import { readSharedGatewayPoolConfigInStore } from "./shared-gateway-pool-read.js";
 import { FleetMutationIdempotencyError, FleetMutationRefusedError, runNormalFleetMutation, } from "./normal-fleet-mutation.js";
 const ACTOR = "glm-controller-placement-policy";
@@ -155,8 +155,12 @@ async function appendRecoveryRollback(deps, input) {
         return await deps.store.transaction({ label: "shared-gateway-roll-recovery.append" }, (transaction) => appendSharedRollRecoveryInTransaction(transaction, input, { now: deps.now(), requireOwner: requireFleetControllerPlacementOwner }));
     }
     catch (error) {
-        if (error instanceof PlacementOwnerRefusedError)
-            throw new FleetMutationRefusedError(error);
+        if (error instanceof PlacementOwnerRefusedError) {
+            throw new FleetMutationRefusedError(error, {
+                summary: "placement ownership changed before the supersede was written",
+                details: { reasonCode: PLACEMENT_OWNER_REFUSAL_CODE },
+            });
+        }
         throw error;
     }
 }
@@ -232,65 +236,74 @@ export async function appendSharedRollRecoveryInTransaction(transaction, input, 
 }
 export async function supersedeRollingSharedGatewayRoll(deps, input) {
     await deps.store.transaction({ label: "shared-gateway-roll-recovery.owner", readOnly: true }, requireFleetControllerPlacementOwner);
-    try {
-        return await runNormalFleetMutation(deps.store, {
-            actor: ACTOR,
-            forced: false,
-            what: "supersede rolling shared gateway",
-            why: "shared gateway recovery",
-            target: { gatewayId: input.targetGatewayId },
-            preActionStatus: {
-                sourceGatewayId: input.sourceGatewayId,
-                expectedLiveRelease: input.expectedLiveRelease,
-                expectedDesiredRelease: input.expectedDesiredRelease,
-            },
-            mutation: {
-                kind: "supersede-rolling-shared-gateway",
-                sourceGatewayId: input.sourceGatewayId,
-                targetGatewayId: input.targetGatewayId,
-                expectedLiveRelease: input.expectedLiveRelease,
-                expectedDesiredRelease: input.expectedDesiredRelease,
-            },
-            idempotencyKey: recoveryIdempotencyKey(input),
-            now: deps.now,
-            action: () => appendRecoveryRollback(deps, input),
-            classifyResult: (result) => result.kind === "scheduled"
-                ? {
-                    outcome: "completed",
-                    releaseRollout: {
-                        releaseId: `${input.targetGatewayId}/${result.release}`,
-                        rolloutOperationId: result.operationId,
-                    },
-                }
-                : {
-                    outcome: "partial",
-                    partialOutcome: {
-                        summary: "shared peer recovery no longer eligible",
-                        details: { targetGatewayId: input.targetGatewayId },
-                    },
-                },
-        });
-    }
-    catch (error) {
-        if (!(error instanceof FleetMutationIdempotencyError))
-            throw error;
-        const audit = await deps.store.journal.audits.get(error.auditId);
-        const linkage = audit?.releaseRollout;
-        if (audit?.status === "completed" &&
-            linkage &&
-            typeof linkage === "object" &&
-            typeof linkage.rolloutOperationId === "string" &&
-            typeof linkage.releaseId === "string") {
-            const releaseId = linkage.releaseId;
-            const release = Number(releaseId.split("/").at(-1));
-            if (Number.isSafeInteger(release) && release >= 1) {
-                return {
-                    kind: "already-scheduled",
-                    release,
-                    operationId: linkage.rolloutOperationId,
-                };
-            }
+    let idempotencyKey = recoveryIdempotencyKey(input);
+    for (;;) {
+        try {
+            return await supersedeUnderKey(deps, input, idempotencyKey);
         }
-        throw error;
+        catch (error) {
+            if (!(error instanceof FleetMutationIdempotencyError))
+                throw error;
+            const audit = await deps.store.journal.audits.get(error.auditId);
+            const scheduled = scheduledByAudit(audit);
+            if (scheduled !== null)
+                return scheduled;
+            if (audit?.status !== "failed" || !refusedByPlacementOwner(audit))
+                throw error;
+            idempotencyKey = `${recoveryIdempotencyKey(input)}:after:${error.auditId}`;
+        }
     }
+}
+function supersedeUnderKey(deps, input, idempotencyKey) {
+    return runNormalFleetMutation(deps.store, {
+        actor: ACTOR,
+        forced: false,
+        what: "supersede rolling shared gateway",
+        why: "shared gateway recovery",
+        target: { gatewayId: input.targetGatewayId },
+        preActionStatus: {
+            sourceGatewayId: input.sourceGatewayId,
+            expectedLiveRelease: input.expectedLiveRelease,
+            expectedDesiredRelease: input.expectedDesiredRelease,
+        },
+        mutation: {
+            kind: "supersede-rolling-shared-gateway",
+            sourceGatewayId: input.sourceGatewayId,
+            targetGatewayId: input.targetGatewayId,
+            expectedLiveRelease: input.expectedLiveRelease,
+            expectedDesiredRelease: input.expectedDesiredRelease,
+        },
+        idempotencyKey,
+        now: deps.now,
+        action: () => appendRecoveryRollback(deps, input),
+        classifyResult: (result) => result.kind === "scheduled"
+            ? {
+                outcome: "completed",
+                releaseRollout: {
+                    releaseId: `${input.targetGatewayId}/${result.release}`,
+                    rolloutOperationId: result.operationId,
+                },
+            }
+            : {
+                outcome: "partial",
+                partialOutcome: {
+                    summary: "shared peer recovery no longer eligible",
+                    details: { targetGatewayId: input.targetGatewayId },
+                },
+            },
+    });
+}
+function refusedByPlacementOwner(audit) {
+    const details = audit.partialOutcome?.details;
+    return details?.reasonCode === PLACEMENT_OWNER_REFUSAL_CODE;
+}
+function scheduledByAudit(audit) {
+    const linkage = audit?.releaseRollout;
+    if (audit?.status !== "completed" || !linkage || typeof linkage !== "object")
+        return null;
+    const { rolloutOperationId, releaseId } = linkage;
+    if (typeof rolloutOperationId !== "string" || typeof releaseId !== "string")
+        return null;
+    const release = Number(releaseId.split("/").at(-1));
+    return Number.isSafeInteger(release) && release >= 1 ? { kind: "already-scheduled", release, operationId: rolloutOperationId } : null;
 }

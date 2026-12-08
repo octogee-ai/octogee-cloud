@@ -12,8 +12,8 @@ import {
 } from "./fleet-migration.js";
 
 const baseCtx = {
-  slug: "ceckert",
-  uid: "uid-ceckert",
+  slug: "fixture",
+  uid: "uid-fixture",
   fromGatewayId: "gw-prod",
   toGatewayId: "gw-prod-v2",
 } as const;
@@ -30,7 +30,7 @@ describe("nextMigrationStep — forward path", () => {
       mode: "keys",
       from: "gw-prod",
       to: "gw-prod-v2",
-      slug: "ceckert",
+      slug: "fixture",
     });
   });
 
@@ -39,13 +39,13 @@ describe("nextMigrationStep — forward path", () => {
     expect(step).toEqual({
       action: "quiesce-source",
       gateway: "gw-prod",
-      slug: "ceckert",
+      slug: "fixture",
     });
   });
 
   it("keys-synced prepares the destination while the source still serves", () => {
     expect(nextMigrationStep(s("keys-synced"))).toEqual({
-      action: "sync-state", mode: "pre", from: "gw-prod", to: "gw-prod-v2", slug: "ceckert",
+      action: "sync-state", mode: "pre", from: "gw-prod", to: "gw-prod-v2", slug: "fixture",
     });
   });
 
@@ -54,7 +54,7 @@ describe("nextMigrationStep — forward path", () => {
     expect(step).toEqual({
       action: "flush-source",
       gateway: "gw-prod",
-      slug: "ceckert",
+      slug: "fixture",
     });
   });
 
@@ -65,7 +65,7 @@ describe("nextMigrationStep — forward path", () => {
       mode: "final",
       from: "gw-prod",
       to: "gw-prod-v2",
-      slug: "ceckert",
+      slug: "fixture",
     });
   });
 
@@ -74,7 +74,7 @@ describe("nextMigrationStep — forward path", () => {
     expect(step).toEqual({
       action: "verify-target",
       gateway: "gw-prod-v2",
-      slug: "ceckert",
+      slug: "fixture",
     });
   });
 
@@ -82,7 +82,7 @@ describe("nextMigrationStep — forward path", () => {
     const step = nextMigrationStep(s("target-verified"));
     expect(step).toEqual({
       action: "cutover-firestore",
-      uid: "uid-ceckert",
+      uid: "uid-fixture",
       from: "gw-prod",
       to: "gw-prod-v2",
     });
@@ -94,7 +94,7 @@ describe("nextMigrationStep — forward path", () => {
       action: "unmount-gateway",
       role: "source",
       gateway: "gw-prod",
-      slug: "ceckert",
+      slug: "fixture",
     });
   });
 
@@ -171,7 +171,7 @@ describe("rollbackPlan — pre-cutover", () => {
       action: "unmount-gateway",
       role: "target",
       gateway: "gw-prod-v2",
-      slug: "ceckert",
+      slug: "fixture",
     });
   });
 
@@ -184,7 +184,7 @@ describe("rollbackPlan — pre-cutover", () => {
           action: "unmount-gateway",
           role: "target",
           gateway: "gw-prod-v2",
-          slug: "ceckert",
+          slug: "fixture",
         },
       ]);
     }
@@ -197,7 +197,7 @@ describe("rollbackPlan — post-cutover", () => {
     expect(plan).toEqual([
       {
         action: "cutover-firestore",
-        uid: "uid-ceckert",
+        uid: "uid-fixture",
         from: "gw-prod-v2", // current owner (we just flipped to it)
         to: "gw-prod", // restore source
       },
@@ -205,7 +205,7 @@ describe("rollbackPlan — post-cutover", () => {
         action: "unmount-gateway",
         role: "target",
         gateway: "gw-prod-v2", // unmount the TARGET, not source
-        slug: "ceckert",
+        slug: "fixture",
       },
     ]);
   });
@@ -239,17 +239,17 @@ describe("describeStep", () => {
   });
 
   it("includes the slug + gateway in quiesce + unmount descriptions", () => {
-    const q = describeStep({ action: "quiesce-source", gateway: "gw-prod", slug: "ceckert" });
-    expect(q).toContain("ceckert");
+    const q = describeStep({ action: "quiesce-source", gateway: "gw-prod", slug: "fixture" });
+    expect(q).toContain("fixture");
     expect(q).toContain("gw-prod");
 
     const u = describeStep({
       action: "unmount-gateway",
       role: "source",
       gateway: "gw-prod",
-      slug: "ceckert",
+      slug: "fixture",
     });
-    expect(u).toContain("ceckert");
+    expect(u).toContain("fixture");
     expect(u).toContain("gw-prod");
   });
 

@@ -22,6 +22,7 @@ export interface UserDeletionJob {
     readonly cloudErasedAt?: number;
     readonly verifiedAt?: number;
     readonly completedAt?: number;
+    readonly verificationOwnerDigest?: string;
     readonly updatedAt?: number;
 }
 export type UserDeletionJobPatch = RecordPatch<Omit<UserDeletionJob, "retiredGatewayProofs">, "deletionId" | "version" | "requestedAt"> & {

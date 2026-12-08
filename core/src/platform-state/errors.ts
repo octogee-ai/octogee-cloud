@@ -31,6 +31,8 @@ export type PlatformAggregate =
   | "workspace-member"
   | "workspace-project"
   | "workspace-project-member"
+  | "project-membership-grant"
+  | "project-membership-team"
   | "workspace-channel"
   | "activity-receipt"
   | "builder-agent-identity"
@@ -46,7 +48,11 @@ export type PlatformAggregate =
   | "anonymous-operational-archive"
   | "agent-import"
   | "agent-import-pointer"
-  | "model-broker-usage";
+  | "model-broker-usage"
+  | "chat-artifact-job"
+  | "workspace-storage-accounting"
+  | "project-agent-delivery-intent"
+  | "project-agent-handoff";
 
 export type PlatformStateBackend = "firestore" | "postgresql";
 

@@ -1,5 +1,5 @@
 import type { AgentModelSelections } from "@octogee/shared/types/agent-models";
-import type { SchedulerMigrationRequest, SchedulerMigrationResult, CustomerSnapshot } from "@octogee/shared/types/fleet-controller";
+import type { SchedulerMigrationRequest, SchedulerMigrationResult, CustomerSnapshot, RuntimeConfigRestoreOmission } from "@octogee/shared/types/fleet-controller";
 import type { FleetBrokerProjectCheckoutScope, FleetBrokerProjectAgent, FleetBrokerProjectRestore, FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import type { ProjectRepoSource } from "@octogee/shared/types/project";
 import type { MigrationActivationManifest, MigrationSourceIdentityCustody } from "./migration-activation-manifest.js";
@@ -57,10 +57,12 @@ export interface ReassertUserData {
 export interface ProjectCloneTarget {
     projectSlug: string;
     giteaRepoName: string | null;
+    giteaRepoId?: number;
     repoSource?: ProjectRepoSource | null;
 }
 export interface ProjectCloneOptions {
     repoSource?: ProjectRepoSource | null;
+    giteaRepoId?: number;
     refreshRemote?: boolean;
     refreshLeaseDeadlineMs?: number;
     signal?: AbortSignal;
@@ -213,6 +215,9 @@ export interface UserLifecycleAdapter {
         runtimePublication?: AddUserOptions["runtimePublication"];
         beforeRuntimePublish?: () => Promise<void>;
         migrationId?: string;
+        expectedSystemConfigCommit?: string;
+        freshRuntimeStores?: true;
+        reportConfigProjection?: (omissions: RuntimeConfigRestoreOmission[]) => void;
     }) => Promise<{
         elapsedMs: number;
         appliedFingerprint?: string;
@@ -347,9 +352,12 @@ export declare function prepareUserRuntimePublication(options?: {
     signal?: AbortSignal;
     beforeRuntimePublish?: () => Promise<void>;
 }): Promise<void>;
-export declare function restoreUserRuntimeFromSnapshot(adapter: UserLifecycleAdapter, snapshot: UserSnapshot, opts?: AddUserOptions & {
+interface RestoreUserRuntimeOptions extends AddUserOptions {
     keepSourceQuiescing?: true;
-}): Promise<RestoreUserRuntimeResult>;
+    deferWorkspaceContextReassert?: true;
+    skipWorkspaceTemplateSeeding?: true;
+}
+export declare function restoreUserRuntimeFromSnapshot(adapter: UserLifecycleAdapter, snapshot: UserSnapshot, opts?: RestoreUserRuntimeOptions): Promise<RestoreUserRuntimeResult>;
 export declare function cloneProjectsFromSnapshot(adapter: UserLifecycleAdapter, snapshot: UserSnapshot, options?: {
     signal?: AbortSignal;
 }): Promise<{

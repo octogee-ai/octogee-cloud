@@ -171,8 +171,8 @@ function mutableConfig(
     serviceAccountName: null,
     serviceAccount: null,
     builderAccess: { controlUiEnabled: true },
-    ownerUid: "uid-ceckert",
-    builderSlug: "ceckert",
+    ownerUid: "uid-fixture",
+    builderSlug: "fixture",
     modelBrokerLimits: null,
     preemption: null,
     ...overrides,
@@ -253,7 +253,7 @@ describe("gateway durable configuration authorization", () => {
     expect(gatewayAuthorizationFromRootDocument(durableGateway(), "walter")).toMatchObject({
       kind: "durable",
       gateway: { gatewayId: "walter" },
-      config: { ownerUid: "uid-ceckert" },
+      config: { ownerUid: "uid-fixture" },
     });
     expect(gatewayAuthorizationFromRootDocument(durableGateway(), "other")).toBeNull();
   });
@@ -267,7 +267,7 @@ describe("gateway durable configuration authorization", () => {
     expect(authorization).toMatchObject({
       kind: "durable",
       gateway: { gatewayId: "walter" },
-      config: { ownerUid: "uid-ceckert" },
+      config: { ownerUid: "uid-fixture" },
     });
     expect(authorization?.config).not.toHaveProperty("coOwnerUids");
     expect(
@@ -316,7 +316,7 @@ describe("gateway durable configuration authorization", () => {
       kind: "durable",
       config: {
         gatewayClass: "isolated",
-        ownerUid: "uid-ceckert",
+        ownerUid: "uid-fixture",
         builderAccess: { controlUiEnabled: true },
       },
     });
@@ -331,7 +331,7 @@ describe("gateway durable configuration authorization", () => {
       "gateways/walter": durableGateway(),
       "glmGateways/walter": {
         gatewayId: "walter",
-        ownerUid: "uid-ceckert",
+        ownerUid: "uid-fixture",
         gatewayClass: "shared",
         profile: "standard",
       },
@@ -344,7 +344,7 @@ describe("gateway durable configuration authorization", () => {
       "gateways/walter": durableGateway({ configSchemaVersion: undefined }),
       "glmGateways/walter": {
         gatewayId: "walter",
-        ownerUid: "uid-ceckert",
+        ownerUid: "uid-fixture",
         gatewayClass: "isolated",
       },
     };
@@ -356,7 +356,7 @@ describe("gateway durable configuration authorization", () => {
     const docs: Docs = {
       "glmGateways/walter": {
         gatewayId: "walter",
-        ownerUid: "uid-ceckert",
+        ownerUid: "uid-fixture",
         gatewayClass: "isolated",
         builderAccess: { controlUiEnabled: true },
       },
@@ -368,7 +368,7 @@ describe("gateway durable configuration authorization", () => {
   it("does not authorize a runtime realization without a durable root", async () => {
     const docs: Docs = {
       "glmGateways/walter": servingRuntime({
-        ownerUid: "uid-ceckert",
+        ownerUid: "uid-fixture",
         gatewayClass: "isolated",
       }),
     };
@@ -381,7 +381,7 @@ describe("gateway durable configuration authorization", () => {
       "gateways/walter": { gatewayId: "walter", desiredStatus: "running" },
       "glmGateways/walter": {
         gatewayId: "walter",
-        ownerUid: "uid-ceckert",
+        ownerUid: "uid-fixture",
         gatewayClass: "isolated",
         builderAccess: { controlUiEnabled: true },
       },
@@ -418,7 +418,7 @@ describe("gateway durable configuration authorization", () => {
     expect(rendered).toMatchObject({
       imageTag: "deadbee",
       gatewayClass: "isolated",
-      ownerUid: "uid-ceckert",
+      ownerUid: "uid-fixture",
     });
     expect(rendered).not.toHaveProperty("configSchemaVersion");
   });

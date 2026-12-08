@@ -78,12 +78,12 @@ describe("shared Mattermost routing safety", () => {
   });
 
   it("leaves an isolated gateway pinned to its own agent", () => {
-    const config: any = { agents: { list: [{ id: "octogee-ceckert-coach", default: true }] } };
+    const config: any = { agents: { list: [{ id: "octogee-fixture-coach", default: true }] } };
 
     expect(
       applySharedMattermostRoutingSafetyPatch(config, { GATEWAY_CLASS: "isolated" }, vi.fn()),
     ).toBe(false);
-    expect(config.agents.list).toEqual([{ id: "octogee-ceckert-coach", default: true }]);
+    expect(config.agents.list).toEqual([{ id: "octogee-fixture-coach", default: true }]);
   });
 
   it("repairs an explicit keyed shared roster that still carries a legacy default marker", () => {
@@ -92,7 +92,7 @@ describe("shared Mattermost routing safety", () => {
         ownership: "explicit",
         entries: {
           "octogee-unmatched-route": { default: true },
-          "octogee-ceckert-test-coach": {},
+          "octogee-fixture-test-coach": {},
         },
       },
     };
@@ -104,7 +104,7 @@ describe("shared Mattermost routing safety", () => {
       ownership: "explicit",
       entries: expect.objectContaining({
         "octogee-unmatched-route": expect.not.objectContaining({ default: expect.anything() }),
-        "octogee-ceckert-test-coach": {},
+        "octogee-fixture-test-coach": {},
       }),
     });
   });
@@ -114,14 +114,14 @@ describe("shared Mattermost routing safety", () => {
       agents: {
         list: [
           { id: "octogee-mike-coach", default: true },
-          { id: "octogee-ceckert-coach" },
+          { id: "octogee-fixture-coach" },
         ],
       },
       channels: {
         mattermost: {
           accounts: {
             "mike-coach": {},
-            "ceckert-coach": {},
+            "fixture-coach": {},
           },
         },
       },
@@ -135,10 +135,10 @@ describe("shared Mattermost routing safety", () => {
           },
         },
         {
-          agentId: "octogee-ceckert-coach",
+          agentId: "octogee-fixture-coach",
           match: {
             channel: "mattermost",
-            accountId: "ceckert-coach",
+            accountId: "fixture-coach",
             peer: { kind: "group", id: "cccccccccccccccccccccccccc" },
           },
         },
@@ -160,8 +160,8 @@ describe("shared Mattermost routing safety", () => {
         match: { channel: "mattermost", accountId: "mike-coach" },
       },
       {
-        agentId: "octogee-ceckert-coach",
-        match: { channel: "mattermost", accountId: "ceckert-coach" },
+        agentId: "octogee-fixture-coach",
+        match: { channel: "mattermost", accountId: "fixture-coach" },
       },
     ]));
   });
@@ -217,11 +217,11 @@ describe("shared Mattermost routing safety", () => {
   it("removes every account route when the deterministic managed agent is absent", () => {
     const config: any = {
       agents: { list: [{ id: "octogee-mike-coach", default: true }] },
-      channels: { mattermost: { accounts: { "ceckert-coach": {} } } },
+      channels: { mattermost: { accounts: { "fixture-coach": {} } } },
       bindings: [
         {
           agentId: "octogee-mike-coach",
-          match: { channel: "mattermost", accountId: "ceckert-coach" },
+          match: { channel: "mattermost", accountId: "fixture-coach" },
         },
       ],
     };
@@ -231,21 +231,21 @@ describe("shared Mattermost routing safety", () => {
 
     expect(config.bindings).toEqual([]);
     expect(log).toHaveBeenCalledWith(
-      "refused account route without managed agent for ceckert-coach",
+      "refused account route without managed agent for fixture-coach",
     );
   });
 
   it("never promotes a foreign peer into the deterministic account route", () => {
     const config: any = {
       agents: {
-        list: [{ id: "octogee-mike-coach" }, { id: "octogee-ceckert-coach" }],
+        list: [{ id: "octogee-mike-coach" }, { id: "octogee-fixture-coach" }],
       },
-      channels: { mattermost: { accounts: { "ceckert-coach": {} } } },
+      channels: { mattermost: { accounts: { "fixture-coach": {} } } },
       bindings: [{
         agentId: "octogee-mike-coach",
         match: {
           channel: "mattermost",
-          accountId: "ceckert-coach",
+          accountId: "fixture-coach",
           peer: { kind: "group", id: "cccccccccccccccccccccccccc" },
         },
       }],
@@ -254,8 +254,8 @@ describe("shared Mattermost routing safety", () => {
     applySharedMattermostRoutingSafetyPatch(config, { GATEWAY_CLASS: "shared" }, vi.fn());
 
     expect(config.bindings).toEqual([{
-      agentId: "octogee-ceckert-coach",
-      match: { channel: "mattermost", accountId: "ceckert-coach" },
+      agentId: "octogee-fixture-coach",
+      match: { channel: "mattermost", accountId: "fixture-coach" },
     }]);
   });
 
@@ -263,10 +263,10 @@ describe("shared Mattermost routing safety", () => {
     const config: any = {
       agents: {
         entries: {
-          "octogee-ceckert-coach": { model: "platform/one" },
+          "octogee-fixture-coach": { model: "platform/one" },
         },
       },
-      channels: { mattermost: { accounts: { "ceckert-coach": {} } } },
+      channels: { mattermost: { accounts: { "fixture-coach": {} } } },
       bindings: [],
     };
 
@@ -277,8 +277,8 @@ describe("shared Mattermost routing safety", () => {
     );
 
     expect(config.bindings).toEqual([{
-      agentId: "octogee-ceckert-coach",
-      match: { channel: "mattermost", accountId: "ceckert-coach" },
+      agentId: "octogee-fixture-coach",
+      match: { channel: "mattermost", accountId: "fixture-coach" },
     }]);
   });
 });
@@ -1380,9 +1380,9 @@ describe("applyPreBootPatches — no-change reporting", () => {
           },
           commands: { native: false },
           accounts: {
-            "ceckert-coach": {
+            "fixture-coach": {
               threadSessionScope: "channel",
-              botToken: { source: "file", provider: "octogee-mattermost", id: "/ceckert-coach" },
+              botToken: { source: "file", provider: "octogee-mattermost", id: "/fixture-coach" },
               commands: { native: false },
             },
           },
@@ -1402,7 +1402,7 @@ describe("applyPreBootPatches — no-change reporting", () => {
 
 describe("slugFromManagedAgentId", () => {
   it("extracts the workspace slug from a canonical agent id", () => {
-    expect(slugFromManagedAgentId("octogee-ceckert-coach")).toBe("ceckert");
+    expect(slugFromManagedAgentId("octogee-fixture-coach")).toBe("fixture");
   });
 
   it("returns null for non-default agent ids (ops/tools/etc.)", () => {
@@ -1418,11 +1418,11 @@ describe("slugFromManagedAgentId", () => {
 
 describe("pickSoleTenantSlug", () => {
   it("returns the unique slug when one agent is present", () => {
-    expect(pickSoleTenantSlug(["octogee-ceckert-coach"])).toBe("ceckert");
+    expect(pickSoleTenantSlug(["octogee-fixture-coach"])).toBe("fixture");
   });
 
   it("returns null when multiple distinct tenants are mounted (multi-tenant cattle)", () => {
-    expect(pickSoleTenantSlug(["octogee-ceckert-coach", "octogee-walter-coach"]))
+    expect(pickSoleTenantSlug(["octogee-fixture-coach", "octogee-walter-coach"]))
       .toBeNull();
   });
 
@@ -1432,8 +1432,8 @@ describe("pickSoleTenantSlug", () => {
   });
 
   it("treats duplicate ids for the same tenant as a single tenant", () => {
-    expect(pickSoleTenantSlug(["octogee-ceckert-coach", "octogee-ceckert-coach"]))
-      .toBe("ceckert");
+    expect(pickSoleTenantSlug(["octogee-fixture-coach", "octogee-fixture-coach"]))
+      .toBe("fixture");
   });
 });
 
@@ -1474,21 +1474,21 @@ describe("hydrateGitIdentity — always produces a working gitconfig, never bloc
   it("writes the slug-derived identity for a single-tenant gateway", () => {
     const writeFile = vi.fn();
     const changed = hydrateGitIdentity(baseDeps({
-      agentIds: ["octogee-ceckert-coach"],
+      agentIds: ["octogee-fixture-coach"],
       writeFile,
     }));
     expect(changed).toBe(true);
     expect(writeFile).toHaveBeenCalledOnce();
     const [p, content] = writeFile.mock.calls[0];
     expect(p).toBe("/home/node/.gitconfig");
-    expect(content).toMatch(/name = ceckert/);
-    expect(content).toMatch(/email = ceckert@users\.noreply\.octogee\.com/);
+    expect(content).toMatch(/name = fixture/);
+    expect(content).toMatch(/email = fixture@users\.noreply\.octogee\.com/);
   });
 
   it("writes generic identity for multi-tenant cattle (git still works; per-agent isolation is Phase 2)", () => {
     const writeFile = vi.fn();
     const changed = hydrateGitIdentity(baseDeps({
-      agentIds: ["octogee-ceckert-coach", "octogee-walter-coach"],
+      agentIds: ["octogee-fixture-coach", "octogee-walter-coach"],
       writeFile,
     }));
     expect(changed).toBe(true);
@@ -1510,7 +1510,7 @@ describe("hydrateGitIdentity — always produces a working gitconfig, never bloc
   it("idempotent: existing ~/.gitconfig is preserved (operator customizations win)", () => {
     const writeFile = vi.fn();
     const changed = hydrateGitIdentity(baseDeps({
-      agentIds: ["octogee-ceckert-coach"],
+      agentIds: ["octogee-fixture-coach"],
       fileExists: () => true,
       writeFile,
     }));
@@ -1534,7 +1534,7 @@ describe("hydrateGitIdentity — always produces a working gitconfig, never bloc
     const writeFile = vi.fn();
     const logFn = vi.fn();
     const changed = hydrateGitIdentity(baseDeps({
-      agentIds: ["octogee-ceckert-coach"],
+      agentIds: ["octogee-fixture-coach"],
       fileExists: () => { throw new Error("EACCES: permission denied"); },
       writeFile,
       logFn,
@@ -1547,12 +1547,12 @@ describe("hydrateGitIdentity — always produces a working gitconfig, never bloc
   it("strips control characters from the slug-derived identity", () => {
     const writeFile = vi.fn();
     hydrateGitIdentity(baseDeps({
-      agentIds: ["octogee-ce\tck\u0000ert-coach"],
+      agentIds: ["octogee-fi\tx\u0000ture-coach"],
       writeFile,
     }));
     const content = writeFile.mock.calls[0][1] as string;
-    expect(content).toContain("\tname = ceckert\n");
-    expect(content).toContain("\temail = ceckert@users.noreply.octogee.com\n");
+    expect(content).toContain("\tname = fixture\n");
+    expect(content).toContain("\temail = fixture@users.noreply.octogee.com\n");
   });
 
   it("writes generic identity when cleaning empties the slug", () => {

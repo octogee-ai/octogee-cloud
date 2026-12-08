@@ -4,7 +4,7 @@ import { describe, expect, it } from "vitest";
 import {
   parseSystemConfigObservedStatus,
   resolveAssignedUsersRevisionGate,
-} from "./fleet-broker.js";
+} from "./fleet-broker/index.js";
 import { revisionIdFromGatewayPodName } from "../lib/gateway-pod-revision.js";
 
 function gatewayStateStore(data: Record<string, unknown> | undefined) {

@@ -16,7 +16,7 @@ import { openClawOperatorRoles } from "@octogee/shared/types/openclaw-proxy-iden
 const user = {
   gatewayClass: "isolated" as const,
   gatewayId: "walter",
-  apiOrigin: "https://api.octogee.com",
+  apiOrigin: "https://api.example.com",
 };
 
 const sharedGateway = { gatewayClass: "shared" as const };
@@ -776,7 +776,7 @@ describe("system config platform invariants", () => {
       gateway: {
         terminal: userOwned.gateway.terminal,
         controlUi: {
-          allowedOrigins: ["https://api.octogee.com"],
+          allowedOrigins: ["https://api.example.com"],
           basePath: "/g/walter/openclaw",
         },
       },
@@ -1161,7 +1161,7 @@ const PRE_NATIVE_ROLE_SET = {
 
 describe("per-user user role definitions", () => {
   const context = {
-    gatewayClass: "isolated" as const, gatewayId: "jefe", apiOrigin: "https://api.octogee.com",
+    gatewayClass: "isolated" as const, gatewayId: "jefe", apiOrigin: "https://api.example.com",
     controlIdentity: "per-user" as const, workspaceSlug: "jefe",
   };
 

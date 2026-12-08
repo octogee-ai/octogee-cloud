@@ -111,6 +111,7 @@ function userResource(user: { uid: string; slug: string }, version: number, park
     uid: user.uid,
     generation: 1,
     resourceVersion: String(version),
+    sourceRevision: "1",
     spec: {
       slug: user.slug,
       displayName: { first: user.slug, last: "" },

@@ -48,35 +48,35 @@ describe('isAllowedWsOrigin — env unset (local dev fallback)', () => {
 
 describe('isAllowedWsOrigin — env set', () => {
   it('allows exact match in the configured list', () => {
-    process.env[ENV_KEY] = 'https://app.octogee.com';
-    expect(isAllowedWsOrigin('https://app.octogee.com')).toBe(true);
+    process.env[ENV_KEY] = 'https://app.example.com';
+    expect(isAllowedWsOrigin('https://app.example.com')).toBe(true);
   });
 
   it('allows any of multiple configured origins', () => {
-    process.env[ENV_KEY] = 'https://app.octogee.com,https://app-octogee-test.web.app';
-    expect(isAllowedWsOrigin('https://app.octogee.com')).toBe(true);
+    process.env[ENV_KEY] = 'https://app.example.com,https://app-octogee-test.web.app';
+    expect(isAllowedWsOrigin('https://app.example.com')).toBe(true);
     expect(isAllowedWsOrigin('https://app-octogee-test.web.app')).toBe(true);
   });
 
   it('rejects origins not in the configured list', () => {
-    process.env[ENV_KEY] = 'https://app.octogee.com';
+    process.env[ENV_KEY] = 'https://app.example.com';
     expect(isAllowedWsOrigin('https://app-octogee-test.web.app')).toBe(false);
     expect(isAllowedWsOrigin('http://localhost:4322')).toBe(false);
   });
 
   it('handles whitespace in the comma-separated list', () => {
-    process.env[ENV_KEY] = ' https://app.octogee.com , https://app-octogee-test.web.app ';
-    expect(isAllowedWsOrigin('https://app.octogee.com')).toBe(true);
+    process.env[ENV_KEY] = ' https://app.example.com , https://app-octogee-test.web.app ';
+    expect(isAllowedWsOrigin('https://app.example.com')).toBe(true);
     expect(isAllowedWsOrigin('https://app-octogee-test.web.app')).toBe(true);
   });
 
   it('does NOT fall back to localhost when env is set but localhost is not in list', () => {
-    process.env[ENV_KEY] = 'https://app.octogee.com';
+    process.env[ENV_KEY] = 'https://app.example.com';
     expect(isAllowedWsOrigin('http://localhost:4322')).toBe(false);
   });
 
   it('rejects undefined even when env is set', () => {
-    process.env[ENV_KEY] = 'https://app.octogee.com';
+    process.env[ENV_KEY] = 'https://app.example.com';
     expect(isAllowedWsOrigin(undefined)).toBe(false);
   });
 });
@@ -112,7 +112,7 @@ describe('warnIfWsOriginsMisconfigured', () => {
   });
 
   it('says nothing when origins are configured', () => {
-    process.env[ENV_KEY] = 'https://app.octogee.com';
+    process.env[ENV_KEY] = 'https://app.example.com';
     const log = vi.fn();
     warnIfWsOriginsMisconfigured(log);
     expect(log).not.toHaveBeenCalled();

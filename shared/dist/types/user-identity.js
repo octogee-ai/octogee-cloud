@@ -23,7 +23,7 @@ function claimedIdentityFields(value) {
 }
 function parseClaimedIdentity(value) {
     if (value.state !== "claimed" || !claimedIdentityFields(value) ||
-        (value.bootMode !== undefined && value.bootMode !== "prelaunch" && value.bootMode !== "normal" && value.bootMode !== "activating"))
+        (value.bootMode !== undefined && value.bootMode !== "prelaunch" && value.bootMode !== "normal" && value.bootMode !== "activating" && value.bootMode !== "durable-rebuild-held"))
         return null;
     if (value.bootMode === "activating" && (typeof value.activationMigrationId !== "string" || !value.activationMigrationId))
         return null;

@@ -14,6 +14,11 @@
       "run": "cd gateway-supervisor\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm test\n"
     },
     {
+      "name": "vm-gateway-agent",
+      "installs": "vm-gateway-agent",
+      "run": "cd vm-gateway-agent\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm run build\nnpm test\n"
+    },
+    {
       "name": "core",
       "installs": "core",
       "postgres": true,
@@ -36,9 +41,24 @@
       "run": "cd gateway-edge\nnpm run typecheck\nnpm test\n"
     },
     {
+      "name": "gateway-router",
+      "installs": "gateway-router",
+      "run": "cd gateway-router\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm test\n"
+    },
+    {
+      "name": "mattermost-callback-router",
+      "installs": "mattermost-callback-router",
+      "run": "cd mattermost-callback-router\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm test\n"
+    },
+    {
       "name": "llm-broker",
       "installs": "llm-broker",
       "run": "cd llm-broker\nnpm run typecheck\nnpm test\n"
+    },
+    {
+      "name": "npm-cache-proxy",
+      "installs": "npm-cache-proxy",
+      "run": "cd npm-cache-proxy\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm test\n"
     },
     {
       "name": "platform-api",

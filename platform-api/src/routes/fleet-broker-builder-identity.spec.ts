@@ -4,7 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import type { BoundTenant } from "../lib/sa-to-tenant.js";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 
 const vmCaller: BoundTenant = {
   kind: "gateway",
@@ -61,6 +61,7 @@ type BrokerOptions = Partial<Pick<Parameters<typeof createFleetBrokerRoutes>[0],
   firstAssignedOwner?: boolean;
   root?: Record<string, unknown>;
   mirrorGatewayId?: string;
+  activationLease?: Record<string, unknown>;
 };
 function broker(caller: BoundTenant, runtime: Record<string, unknown>, options: BrokerOptions = {}) {
   const app = express();
@@ -81,7 +82,7 @@ function broker(caller: BoundTenant, runtime: Record<string, unknown>, options: 
         "gateways/b-x/assignments/uid-bob": { uid: "uid-bob", slug: "bob", gatewayId: "b-x", source: "onboarding", state: "serving", epoch: 0 },
       }),
       "users/uid-bob": {
-        username: "bob", provisioning: { openclaw: { gatewayId: options.mirrorGatewayId ?? (options.firstAssignedOwner ? "b-x" : "shared-1"), slug: "bob" } },
+        username: "bob", provisioning: { openclaw: { gatewayId: options.mirrorGatewayId ?? (options.firstAssignedOwner ? "b-x" : "shared-1"), slug: "bob", activationLease: options.activationLease } },
       },
     }),
   }));
@@ -99,11 +100,55 @@ const prelaunchIdentity = {
 };
 
 describe("POST /internal/fleet/builder-identity", () => {
+  it("grants held Native boot to the exact candidate while refusing legacy or replacement callers", async () => {
+    const candidate = {
+      uid: "uid-bob", sourceGatewayId: "shared-1", sourceAssignmentEpoch: 1,
+      phase: "preparing", instanceId: "4242",
+      targetRelease: { release: 1, openclawSourceSha: "a".repeat(40), payloadHash: "b".repeat(64) },
+      home: { projectId: "example", zone: "example-a", name: "candidate-home", id: "92", sizeGb: 64,
+        diskType: "pd-balanced", source: "projects/example/zones/example-a/disks/candidate-home" },
+    };
+    const runtime = { ...vmRuntime, vmHome: { durableRebuildCandidate: candidate } };
+    const candidateBoot = { durableRebuildHeld: true };
+    expect((await broker(vmCaller, runtime)(candidateBoot)).body.identity).toMatchObject({ bootMode: "durable-rebuild-held" });
+    await broker(vmCaller, runtime)({}).expect(403);
+    await broker(vmCaller, runtime)({ nativeBoot: true }).expect(403);
+    await broker(vmCaller, { ...runtime, vm: { ...vmRuntime.vm, instanceId: "4243" } })(candidateBoot).expect(403);
+    const promoted = { ...runtime, vmHome: { durableRebuildCandidate: { ...candidate, phase: "promoted" } } };
+    expect((await broker(vmCaller, promoted, { firstAssignedOwner: true })({ ...candidateBoot, nativeBoot: true })).body.identity)
+      .toMatchObject({ bootMode: "normal" });
+  });
+
   it("tells an isolated gateway's computer to prelaunch while its user is still served on a shared gateway", async () => {
     const response = await broker(vmCaller, vmRuntime)({ nativeBoot: true }).expect(200);
 
     expect(response.body).toEqual({ identity: prelaunchIdentity });
   });
+
+  it("prelaunches a resumed computer with an exact older lease missing the owner slug", async () => {
+    const lease = {
+      leaseId: "lease-12", generation: 12, status: "provisioning", targetGatewayId: "b-x",
+      sourceGatewayId: "shared-1", sourceAssignmentEpoch: 1,
+    };
+    const root = {
+      allocation: { kind: "disposable-builder", schemaVersion: 1, leaseId: "lease-12", generation: 12, claimedByUid: "uid-bob" },
+    };
+    const response = await broker(vmCaller, vmRuntime, { root, activationLease: lease })({ nativeBoot: true }).expect(200);
+    expect(response.body.identity).toMatchObject({ bootMode: "prelaunch", builderSlug: "bob", generation: 12 });
+  });
+
+  it.each([{ builderSlug: "another-owner" }, { sourceAssignmentEpoch: 2 }, { generation: 13 }])(
+    "keeps prelaunch closed when the resumed lease disagrees with authority %j", async (change) => {
+      const response = await broker(vmCaller, vmRuntime, {
+        root: { allocation: { kind: "disposable-builder", schemaVersion: 1, leaseId: "lease-12", generation: 12, claimedByUid: "uid-bob" } },
+        activationLease: {
+          leaseId: "lease-12", generation: 12, status: "provisioning", targetGatewayId: "b-x",
+          sourceGatewayId: "shared-1", sourceAssignmentEpoch: 1, ...change,
+        },
+      })({ nativeBoot: true });
+      expect(response.status).toBe(500);
+    },
+  );
 
   it("tells a pod-hosted isolated gateway's pod to prelaunch the same way", async () => {
     const response = await broker(podCaller, podRuntime)({ nativeBoot: true }).expect(200);

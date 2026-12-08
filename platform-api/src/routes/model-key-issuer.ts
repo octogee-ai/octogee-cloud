@@ -11,6 +11,7 @@ import {
   envDefaultModelBrokerLimits,
   resolveOwnerModelBrokerGrant,
   type ModelBrokerGrantReaders,
+  type LiveOwnerGrantResolver,
 } from "@octogee/core/model-broker/limits";
 import {
   GATEWAY_ID_REQUIREMENT,
@@ -22,6 +23,7 @@ export interface ModelKeyIssuerRouteDeps extends ModelBrokerGrantReaders {
   bearerToken?: string;
   ttlSeconds?: number | null;
   defaultLimits?: Partial<ModelBrokerTokenLimits> | null;
+  mintHostedModelGrant?: LiveOwnerGrantResolver;
   rails?: ModelBrokerRailRegistry;
   now?: () => number;
   randomBytes?: (size: number) => Buffer;
@@ -132,7 +134,9 @@ export function createModelKeyIssuerRoutes(deps: ModelKeyIssuerRouteDeps): Route
         return;
       }
       const issuedAt = now();
-      const grant = await resolveOwnerModelBrokerGrant({
+      const grant = deps.mintHostedModelGrant
+        ? await deps.mintHostedModelGrant({ gatewayId: parsed.gatewayId, ownerUid: parsed.ownerUid ?? null, now: issuedAt })
+        : await resolveOwnerModelBrokerGrant({
         state: deps.state,
         accounts: deps.accounts,
         gatewayId: parsed.gatewayId,

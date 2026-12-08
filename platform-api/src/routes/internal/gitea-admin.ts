@@ -18,6 +18,7 @@ import {
 } from "@octogee/core/gitea-naming";
 import type { PlatformUserRecord } from "@octogee/core/platform-state";
 import { platformStateStore } from "@octogee/core/identity/platform-state-store";
+import { readHeldBuilderGitAccess } from "../fleet-broker/fresh-runtime-stores.js";
 import { gitHost } from "../../lib/git-host.js";
 import { projectStarterFilesProblem, type ProjectStarterFile } from "../../lib/project-starter-files.js";
 import { requireInternalServiceAuth } from "@octogee/core/http/auth";
@@ -213,7 +214,12 @@ async function requireUserAccess(req: Request, res: Response, slug: string): Pro
   }
 
   try {
-    const access = await userAccessForGateway(caller, slug);
+    const bound = req.boundTenant;
+    const heldAccess = bound?.kind === "gateway"
+      ? await readHeldBuilderGitAccess(platformStateStore, bound, slug, `${req.method} /internal/gitea${req.path}`)
+      : "denied";
+    if (heldAccess === "restore") return "serving";
+    const access = heldAccess === "ordinary" ? await userAccessForGateway(caller, slug) : null;
     if (!access) res.status(403).json({ error: "slug is not assigned to this gateway" });
     return access;
   } catch (err) {

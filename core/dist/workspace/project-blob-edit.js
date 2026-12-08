@@ -144,6 +144,7 @@ export async function commitLocalProjectAsset(input) {
     const result = await commitAndPushWorkspace(dir, {
         message: `assets: ${contents ? "save" : "delete"} ${name}`,
         author: { name: target.slug, email: `${target.slug}@octogee.com` },
+        repository: target.repository,
         beforeCommit: async () => {
             const other = await divert(dir, target, undefined, { retainLocalFiles: true });
             if (other.failures.length)

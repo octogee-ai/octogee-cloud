@@ -13,6 +13,10 @@
       "types": "./dist/platform-state/index.d.ts",
       "default": "./dist/platform-state/index.js"
     },
+    "./platform-state/activity-write-receipts": {
+      "types": "./dist/platform-state/activity-write-receipts.d.ts",
+      "default": "./dist/platform-state/activity-write-receipts.js"
+    },
     "./platform-state/documents/config": {
       "types": "./dist/platform-state/documents/config.d.ts",
       "default": "./dist/platform-state/documents/config.js"
@@ -173,6 +177,10 @@
       "types": "./dist/platform-state-user-accounts.d.ts",
       "default": "./dist/platform-state-user-accounts.js"
     },
+    "./product-policy-callback": {
+      "types": "./dist/product-policy-callback.d.ts",
+      "default": "./dist/product-policy-callback.js"
+    },
     "./sizing-key": {
       "types": "./dist/sizing-key.d.ts",
       "default": "./dist/sizing-key.js"
@@ -292,6 +300,10 @@
     "./fleet-state": {
       "types": "./dist/fleet-state.d.ts",
       "default": "./dist/fleet-state.js"
+    },
+    "./durable-user-rebuild": {
+      "types": "./dist/durable-user-rebuild.d.ts",
+      "default": "./dist/durable-user-rebuild.js"
     },
     "./placement-refusal": {
       "types": "./dist/placement-refusal.d.ts",
@@ -870,9 +882,9 @@
       "types": "./dist/http/bridge-log.d.ts",
       "default": "./dist/http/bridge-log.js"
     },
-    "./http-candidates/agent-control-callback-router": {
-      "types": "./dist/http-candidates/agent-control-callback-router.d.ts",
-      "default": "./dist/http-candidates/agent-control-callback-router.js"
+    "./http/agent-control-signatures": {
+      "types": "./dist/http/agent-control-signatures.d.ts",
+      "default": "./dist/http/agent-control-signatures.js"
     },
     "./http-candidates/workspace-commit-router": {
       "types": "./dist/http-candidates/workspace-commit-router.d.ts",
@@ -885,10 +897,6 @@
     "./channels/channel-session-model-control": {
       "types": "./dist/channels/channel-session-model-control.d.ts",
       "default": "./dist/channels/channel-session-model-control.js"
-    },
-    "./http-candidates/chat-proxy/openclaw/activity-write-receipts": {
-      "types": "./dist/http-candidates/chat-proxy/openclaw/activity-write-receipts.d.ts",
-      "default": "./dist/http-candidates/chat-proxy/openclaw/activity-write-receipts.js"
     },
     "./http-candidates/chat-proxy/openclaw/authenticated-upstream": {
       "types": "./dist/http-candidates/chat-proxy/openclaw/authenticated-upstream.d.ts",
@@ -1087,6 +1095,9 @@
       "auth-profile-sqlite": [
         "dist/auth-profile-sqlite.d.ts"
       ],
+      "product-policy-callback": [
+        "dist/product-policy-callback.d.ts"
+      ],
       "sizing-key": [
         "dist/sizing-key.d.ts"
       ],
@@ -1155,6 +1166,9 @@
       ],
       "fleet-signature": [
         "dist/fleet-signature.d.ts"
+      ],
+      "durable-user-rebuild": [
+        "dist/durable-user-rebuild.d.ts"
       ],
       "fleet-state": [
         "dist/fleet-state.d.ts"
@@ -1561,8 +1575,8 @@
       "http/bridge-log": [
         "dist/http/bridge-log.d.ts"
       ],
-      "http-candidates/agent-control-callback-router": [
-        "dist/http-candidates/agent-control-callback-router.d.ts"
+      "http/agent-control-signatures": [
+        "dist/http/agent-control-signatures.d.ts"
       ],
       "http-candidates/workspace-commit-router": [
         "dist/http-candidates/workspace-commit-router.d.ts"
@@ -1573,8 +1587,8 @@
       "channels/channel-session-model-control": [
         "dist/channels/channel-session-model-control.d.ts"
       ],
-      "http-candidates/chat-proxy/openclaw/activity-write-receipts": [
-        "dist/http-candidates/chat-proxy/openclaw/activity-write-receipts.d.ts"
+      "platform-state/activity-write-receipts": [
+        "dist/platform-state/activity-write-receipts.d.ts"
       ],
       "http-candidates/chat-proxy/openclaw/authenticated-upstream": [
         "dist/http-candidates/chat-proxy/openclaw/authenticated-upstream.d.ts"
@@ -1704,7 +1718,7 @@
     "jszip": "^3.10.2",
     "pg": "^8.23.1",
     "unique-names-generator": "^4.7.1",
-    "ws": "^8.23.0"
+    "ws": "^8.23.1"
   },
   "overrides": {
     "brace-expansion@>=2.0.0 <3.0.0": "2.1.7",
@@ -1715,18 +1729,18 @@
     "rimraf@>=4.2.0 <6.1.4": "^6.1.4"
   },
   "devDependencies": {
-    "@aws-sdk/client-sts": "^3.1175.0",
+    "@aws-sdk/client-sts": "^3.1179.0",
     "@google-cloud/kms": "^6.3.0",
     "@google-cloud/storage": "^8.4.0",
     "@octogee/core-testing": "file:../core-testing",
     "@octogee/shared": "file:../shared",
     "@types/cors": "^2.8.19",
     "@types/supertest": "^7.2.1",
-    "firebase-admin": "^14.5.0",
+    "firebase-admin": "^14.5.1",
     "sharp": "^0.35.5",
     "supertest": "^7.3.2",
     "typescript": "^7.0.2",
-    "vitest": "^5.1.1"
+    "vitest": "^5.1.2"
   },
   "peerDependencies": {
     "@aws-sdk/client-sts": "^3.1175.0",

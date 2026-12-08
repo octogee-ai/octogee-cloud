@@ -222,3 +222,57 @@ it.each(["same-readonly", "same-writable", "writable-sidecar", "different-store"
     expect(await fs.stat(incoming)).toBeDefined();
   }
 });
+
+it("skips releaseAgent for occupied stores not in the live roster while preserving held-file checks", async () => {
+  const rostered = await fixture("octogee-alice-coach");
+  const absent = await fixture("octogee-alice-proj-orbit-coach");
+  const rosteredIncoming = path.join(rostered.root, "incoming-rostered.sqlite");
+  const absentIncoming = path.join(absent.root, "incoming-absent.sqlite");
+  await fs.copyFile(rostered.file, rosteredIncoming);
+  await fs.copyFile(absent.file, absentIncoming);
+  const proc = path.join(rostered.root, "proc");
+  const fds = path.join(proc, "456", "fd");
+  const info = path.join(proc, "456", "fdinfo");
+  await fs.mkdir(fds, { recursive: true });
+  await fs.mkdir(info, { recursive: true });
+  await fs.symlink(absent.file, path.join(fds, "7"));
+  await fs.writeFile(path.join(info, "7"), "flags:\t02100002\n");
+  const rosteredAgentIds = vi.fn(async () => new Set([rostered.agentId]));
+  const releaseAgent = vi.fn(async () => undefined);
+
+  await expect(installPreparedAgentStores({
+    prepared: {
+      landingRoot: null,
+      stores: [
+        { agentId: rostered.agentId, restoredPath: rosteredIncoming, destinationPath: rostered.file },
+        { agentId: absent.agentId, restoredPath: absentIncoming, destinationPath: absent.file },
+      ],
+    },
+    releaseAgent,
+    rosteredAgentIds,
+    procRoot: proc,
+  })).rejects.toThrow(/still held open/);
+  expect(rosteredAgentIds).toHaveBeenCalledTimes(1);
+  expect(releaseAgent).toHaveBeenCalledExactlyOnceWith(rostered.agentId);
+
+  await fs.rm(path.join(fds, "7"));
+  await fs.copyFile(rostered.file, rosteredIncoming);
+  rosteredAgentIds.mockClear();
+  releaseAgent.mockClear();
+
+  await expect(installPreparedAgentStores({
+    prepared: {
+      landingRoot: null,
+      stores: [
+        { agentId: rostered.agentId, restoredPath: rosteredIncoming, destinationPath: rostered.file },
+        { agentId: absent.agentId, restoredPath: absentIncoming, destinationPath: absent.file },
+      ],
+    },
+    releaseAgent,
+    rosteredAgentIds,
+    procRoot: proc,
+  })).resolves.toBeUndefined();
+  expect(rosteredAgentIds).toHaveBeenCalledTimes(1);
+  expect(releaseAgent).toHaveBeenCalledExactlyOnceWith(rostered.agentId);
+  expect(await fs.stat(absent.file)).toBeDefined();
+});

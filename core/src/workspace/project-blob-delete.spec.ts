@@ -5,7 +5,7 @@ vi.mock("../git-host/gitea-client.js", () => ({ giteaApiAsUserAllowNotFound: asy
 vi.mock("./route-helpers.js", () => ({ targetGiteaApi: h.write }));
 import { removeUploadedWorkspaceBlob } from "./project-blob-edit.js";
 it("versions a project asset deletion without cloud-write authority or erasing prior versions", async () => {
-  await expect(removeUploadedWorkspaceBlob({ slug: "alice", projectSlug: "demo", provider: "gitea", org: "alice", repoName: "demo", gcsPrefix: "customers/alice/projects/demo", sudoUser: "ws-alice" }, "asset.bin")).resolves.toBeUndefined();
+  await expect(removeUploadedWorkspaceBlob({ slug: "alice", projectSlug: "demo", provider: "gitea", org: "alice", repoName: "demo", repository: { kind: "unrecorded-project" }, gcsPrefix: "customers/alice/projects/demo", sudoUser: "ws-alice" }, "asset.bin")).resolves.toBeUndefined();
   expect(JSON.parse(Buffer.from((h.write.mock.calls[0] as unknown as [unknown, unknown, unknown, { content: string }])[3].content, "base64").toString())).toEqual({});
   expect(h.removeLegacy).not.toHaveBeenCalled();
 });

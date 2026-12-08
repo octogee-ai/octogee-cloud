@@ -5,6 +5,7 @@ import { Registry, collectDefaultMetrics, Counter, Histogram } from "prom-client
 import { createCorsMiddleware } from "@octogee/core/http/cors";
 import { requestLogger, logger, setLogService } from "@octogee/core/http/logging";
 import { mattermostChannelHostFromEnv } from "@octogee/core/channel-host";
+import { createProjectHomeUiRoutes } from "./routes/project-home-ui.js";
 import { createMattermostCommandRoutes } from "./routes/mattermost-commands.js";
 
 import { errorHandler } from "@octogee/core/http/errors";
@@ -24,16 +25,37 @@ import {
   type UserEntitlementResolver,
 } from "@octogee/shared/types/user-entitlements";
 import { createInternalGiteaAdminRoutes } from "./routes/internal/gitea-admin.js";
+import { createPlatformStateApiRoutes } from "./routes/internal/platform-state-api.js";
+import { createOpenClawReleaseRoutes } from "./routes/openclaw-release.js";
+import { createAgentImportReaperRoutes } from "./routes/agent-import-reaper.js";
+import {
+  createInternalUpstreamProxyMiddleware,
+  matchInternalUpstreamRoute,
+  mergeInternalUpstreamTenantRoutes,
+  parseInternalUpstreamRoutes,
+  stripInboundVerifiedTenantHeaders,
+  type InternalUpstreamRoute,
+  type OutboundRequestFn,
+} from "./middleware/internal-upstream-proxy.js";
+import { productEventEmitterFromEnv, type ProductEventEmitter } from "./lib/product-event-emitter.js";
 import { legacyProvisioningFromEnvironment } from "./lib/legacy-provisioning.js";
 import { installBodyParsers } from "@octogee/core/http/body-parsers";
 import { createMattermostMintRoutes, createMmRestProxyHandler } from "./routes/mattermost-proxy.js";
-import { createOpenClawRuntimeBrokerRoutes, type SessionChannelPurposeReader } from "./routes/openclaw-runtime-broker.js";
-import { createConnectorTokenBrokerRoutes, type PublicCanvasFileReader } from "./routes/connector-token-broker.js";
+import {
+  createOpenClawRuntimeBrokerRoutes,
+  platformStateSessionChannelPurpose,
+  type SessionChannelPurposeReader,
+} from "./routes/openclaw-runtime-broker.js";
+import {
+  createConnectorTokenBrokerRoutes,
+  platformStatePublicCanvasFile,
+  type PublicCanvasFileReader,
+} from "./routes/connector-token-broker.js";
 import { createWorkspaceCommitProofBrokerRoutes } from "./routes/workspace-commit-proof-broker.js";
 import { createOwnerAutomationAuthorizationBrokerRoutes } from "./routes/owner-automation-authorization-broker.js";
 import { subscriptionFlowGatewayReader, createByokBrokerRoutes } from "./routes/byok-broker.js";
 import { createGatewayVmContextRoutes } from "./routes/gateway-vm-context.js";
-import { createFleetBrokerRoutes, type ProvisionedUserReport } from "./routes/fleet-broker.js";
+import { createFleetBrokerRoutes, type ProvisionedUserReport } from "./routes/fleet-broker/index.js";
 import type { AssignedPodInitialBootAuthority } from "./lib/assigned-isolated-initial-boot.js";
 import { createOpenClawControlBrokerRoutes } from "./routes/openclaw-control-broker.js";
 import { createAutomationAuthorizationBrokerRoutes } from "./routes/automation-authorization-broker.js";
@@ -47,10 +69,14 @@ import { createAgentImportBrokerRoutes } from "./routes/agent-import-broker.js";
 import { createModelKeyIssuerRoutes } from "./routes/model-key-issuer.js";
 import type { FundedBudgetInterruption } from "@octogee/core/model-broker/budget";
 import { operatorRailRegistry, type ModelBrokerRailRegistry } from "@octogee/core/model-broker/rails";
+import { hostedModelBrokerFromEnvironment } from "./lib/hosted-model-broker.js";
+import { productModelAccessFromEnvironment } from "./lib/product-model-access.js";
+import { productSizingKeysFromEnvironment } from "@octogee/core/product-policy-callback";
+import type { SizingKeyReader } from "@octogee/core/sizing-key";
 import { platformStateBrokerRecords, type BrokerRecords } from "./lib/broker-records.js";
 import { createFeatureRoutes } from "./routes/features.js";
 import type { ProductNotifications } from "./lib/user-notifications.js";
-import { FeaturePolicy, configuredFeatureFlagProvider } from "./lib/feature-policy.js";
+import { featurePolicyFromEnvironment, type FeaturePolicy } from "./lib/feature-policy.js";
 import { createIsolatedGatewayRoutes } from "./routes/user/gateways.js";
 import { createProjectCreateRoutes } from "./routes/projects/create.js";
 import { createProjectRepoSourceRoutes } from "./routes/projects/repo-source.js";
@@ -73,7 +99,6 @@ import { gcsBucket } from "@octogee/core/workspace/gcs-bucket";
 import { installProjectPresentation, NO_PROJECT_PRESENTATION, type ProjectPresentation } from "@octogee/core/identity/project-presentation";
 import {
   installProjectAgentDeliveryIntents,
-  NO_PROJECT_AGENT_DELIVERY_INTENTS,
   type ProjectAgentDeliveryIntents,
 } from "./lib/project-agent-delivery-intents.js";
 import {
@@ -86,12 +111,15 @@ import {
   PLATFORM_RECIPE_STARTER_FILES,
   type ProjectStarterFiles,
 } from "./lib/project-starter-files.js";
-import { installUserAccounts, readSizingKey } from "@octogee/core/identity/user-accounts";
+import { installUserAccounts, readSizingKey as readLocalSizingKey } from "@octogee/core/identity/user-accounts";
 import { installAgentIdentity } from "./lib/agent-identity.js";
 import type { AuthUserSuspension } from "./lib/user-deletion-deps.js";
-import type { UserProfileAppearanceSource } from "./lib/openclaw-profile-appearance.js";
+import {
+  platformStateUserProfileAppearance,
+  type UserProfileAppearanceSource,
+} from "./lib/openclaw-profile-appearance.js";
 import { installConnectorDisconnected, NO_CONNECTOR_DISCONNECTED, type ConnectorDisconnected } from "./lib/connector-disconnect.js";
-import { installWorkspaceStorageAccounting, NO_WORKSPACE_STORAGE_ACCOUNTING, type WorkspaceStorageAccounting } from "@octogee/shared/types/workspace-storage-quota";
+import { installWorkspaceStorageAccounting, type WorkspaceStorageAccounting } from "@octogee/shared/types/workspace-storage-quota";
 import { noUserAccounts } from "@octogee/core/user-account";
 import { platformStateStore } from "@octogee/core/identity/platform-state-store";
 import {
@@ -107,6 +135,7 @@ import {
   requireActiveAccount,
   requireAuth,
   requireAuthenticatedUid,
+  requireSocialNotificationAuth,
 } from "@octogee/core/http/auth";
 import {
   IN_CLUSTER_IDENTITY_CA_PATH,
@@ -143,6 +172,10 @@ import {
 } from "@octogee/core/internal-fetch";
 import { createModelBrokerTokenStore, type ModelBrokerTokenStore } from "@octogee/core/model-broker/tokens";
 import { normalizeTenantPolicyPath } from "./lib/tenant-route-policy.js";
+import { createWhiteboardTicketStore } from "./whiteboard/ticket-store.js";
+import { createWhiteboardCrdtServer } from "./whiteboard/rooms.js";
+import { createWhiteboardTicketRouter } from "./whiteboard/routes.js";
+import { createWhiteboardUpgradeHandler } from "./whiteboard/upgrade.js";
 
 
 setLogService("api");
@@ -213,6 +246,7 @@ export interface ProductRuntime {
   adminUserDirectory?: AdminUserDirectorySource;
   addAdminRoutes?: ProductAdminRoutes;
   platformConfigFields?: () => Record<string, unknown>;
+  deleteAgentImportBlobs?: (prefix: string) => Promise<void>;
   clusterRoutes(deps: ProductRouteDeps): ClusterRouteTable;
   apiRoutes(deps: ProductRouteDeps): ClusterRouteTable;
   internalRoutes(deps: ProductRouteDeps): ClusterRouteTable;
@@ -250,6 +284,12 @@ export interface PlatformAppOptions {
   voiceRelayConfig?: VoiceRelayConfig | null;
   voiceOpenAiApiKey?: string | null;
   appOrigin?: string;
+  internalUpstreamRoutes?: readonly InternalUpstreamRoute[];
+  internalProxySigningKey?: string;
+  internalProxyTimeoutMs?: number;
+  internalProxyHttpRequest?: OutboundRequestFn;
+  internalProxyHttpsRequest?: OutboundRequestFn;
+  productEventEmitter?: ProductEventEmitter | null;
 }
 
 function chatArtifactRoutes(jobs: ArtifactJobStore) {
@@ -312,7 +352,10 @@ export interface TenantBindingScope {
   shouldEnforce(req: Request): boolean;
 }
 
-export function createTenantBindingScope(productRoutes: ProductTenantRoutes): TenantBindingScope {
+export function createTenantBindingScope(
+  productRoutes: ProductTenantRoutes,
+  internalUpstreamRoutes: readonly InternalUpstreamRoute[] = [],
+): TenantBindingScope {
   const tenantBoundApiRoutes = new Set([...TENANT_BOUND_API_ROUTES, ...productRoutes.tenantBoundApiRoutes]);
   const shouldAttempt = (path: string): boolean => {
     const normalized = normalizeTenantPolicyPath(path);
@@ -321,7 +364,13 @@ export function createTenantBindingScope(productRoutes: ProductTenantRoutes): Te
   };
   return {
     shouldAttempt,
-    shouldEnforce: (req) => shouldAttempt(req.path) && Boolean(req.boundTenant || req.get("x-k8s-sa-token")),
+    shouldEnforce: (req) => {
+      if (!shouldAttempt(req.path)) return false;
+      if (req.boundTenant || req.get("x-k8s-sa-token")) return true;
+      const normalized = normalizeTenantPolicyPath(req.path);
+      if (normalized === "/internal/platform" || normalized.startsWith("/internal/platform/")) return true;
+      return matchInternalUpstreamRoute(req.path, internalUpstreamRoutes) !== null;
+    },
   };
 }
 
@@ -339,15 +388,19 @@ function mountRouteTable(app: ReturnType<typeof express>, routes: ClusterRouteTa
 }
 
 function clusterRouteOverrides(
-  featurePolicy: FeaturePolicy,
+  { featurePolicy, readSizingKey }: { featurePolicy: FeaturePolicy; readSizingKey: SizingKeyReader },
   voiceCatalog: VoiceCatalog,
   product: ProductRuntime | undefined,
   admin: { accounts: UserAccountReader; userSpend: AdminUserSpendDeps },
-  notifications?: ProductNotifications,
+  events: { notifications?: ProductNotifications; productEventEmitter?: ProductEventEmitter | null } = {},
 ) {
   const { accounts, userSpend } = admin;
   return {
-    mmRestProxyHandler: createMmRestProxyHandler(platformStateStore, notifications),
+    mmRestProxyHandler: createMmRestProxyHandler(
+      platformStateStore,
+      events.notifications,
+      events.productEventEmitter,
+    ),
     mattermostMintRoutes: createMattermostMintRoutes(platformStateStore),
     productRoutes: product?.clusterRoutes({ featurePolicy }) ?? [],
     publicProjectRoutes: product?.publicProjectRoutes,
@@ -361,7 +414,7 @@ function clusterRouteOverrides(
       addAdminRoutes: product?.addAdminRoutes,
       platformConfigFields: product?.platformConfigFields,
     }),
-    isolatedGatewaysRoutes: createIsolatedGatewayRoutes({ featurePolicy }),
+    isolatedGatewaysRoutes: createIsolatedGatewayRoutes({ featurePolicy, readOwnerSizingKey: readSizingKey }),
     projectsCreateRoutes: createProjectCreateRoutes({ featurePolicy, prewarmProjectRunCapacity: product?.prewarmProjectCapacity }),
     projectsRepoSourceRoutes: createProjectRepoSourceRoutes({ featurePolicy }),
     voiceRoutes: createVoiceRoutes({ featurePolicy, catalog: voiceCatalog, resolveChannel: async (uid, channelId) => {
@@ -468,17 +521,39 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     appOrigin,
     readGithubToken: readFreshGithubToken,
   });
+  const internalUpstreamRoutes = opts.internalUpstreamRoutes ?? parseInternalUpstreamRoutes(process.env.INTERNAL_UPSTREAM_ROUTES);
+  const internalProxySigningKey = opts.internalProxySigningKey ?? process.env.INTERNAL_PROXY_SIGNING_KEY ?? "";
+  const productEventEmitter = opts.productEventEmitter === undefined
+    ? productEventEmitterFromEnv(process.env)
+    : opts.productEventEmitter;
+  const internalUpstreamProxy = internalUpstreamRoutes.length > 0
+    ? createInternalUpstreamProxyMiddleware({
+        routes: internalUpstreamRoutes,
+        signingKey: internalProxySigningKey,
+        timeoutMs: opts.internalProxyTimeoutMs,
+        httpRequest: opts.internalProxyHttpRequest,
+        httpsRequest: opts.internalProxyHttpsRequest,
+      })
+    : null;
   installProjectPresentation(product?.projectPresentation ?? NO_PROJECT_PRESENTATION);
-  installProjectAgentDeliveryIntents(product?.projectAgentDeliveryIntents ?? NO_PROJECT_AGENT_DELIVERY_INTENTS);
+  installProjectAgentDeliveryIntents(
+    product?.projectAgentDeliveryIntents ?? platformStateStore.projectAgentDeliveryIntents,
+  );
   installProjectCreateAdmission(product?.projectCreateAdmission ?? ADMIT_EVERY_PROJECT_CREATE);
   installProjectStarterFiles(product?.projectStarterFiles ?? PLATFORM_RECIPE_STARTER_FILES);
-  installWorkspaceStorageAccounting(product?.workspaceStorageAccounting ?? NO_WORKSPACE_STORAGE_ACCOUNTING);
-  installConnectorDisconnected(product?.connectorDisconnected ?? NO_CONNECTOR_DISCONNECTED);
+  installWorkspaceStorageAccounting(
+    product?.workspaceStorageAccounting ?? platformStateStore.storageAccounting,
+  );
+  installConnectorDisconnected(
+    product?.connectorDisconnected ?? productEventEmitter?.connectorDisconnected ?? NO_CONNECTOR_DISCONNECTED,
+  );
   mountRouteTable(app, product?.routesBeforeMiddleware ?? []);
-  const featurePolicy = opts.featurePolicy ?? product?.featurePolicy ?? new FeaturePolicy(configuredFeatureFlagProvider(process.env), { logger });
+  const featurePolicy = opts.featurePolicy ?? product?.featurePolicy ?? featurePolicyFromEnvironment(process.env, { logger });
   const productRouteDeps: ProductRouteDeps = { featurePolicy };
-  const modelBrokerRails = opts.product?.modelBrokerRails ?? operatorRailRegistry();
-  const brokerRecords = product?.brokerRecords ?? platformStateBrokerRecords(platformStateStore);
+  const hostedModelBroker = hostedModelBrokerFromEnvironment(platformStateStore);
+  const modelBrokerRails = hostedModelBroker?.rails ?? opts.product?.modelBrokerRails ?? operatorRailRegistry();
+  const baseBrokerRecords = product?.brokerRecords ?? platformStateBrokerRecords(platformStateStore);
+  const brokerRecords = hostedModelBroker ? { ...baseBrokerRecords, usage: hostedModelBroker.usage } : baseBrokerRecords;
   if (brokerRecords.accounts === noUserAccounts) {
     throw new Error("The product's broker records must supply a user account reader");
   }
@@ -496,14 +571,17 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     store: platformStateStore,
     metrics: tenantBindingMetrics,
   });
-  const tenantRoutes = product?.tenantRoutes ?? NO_PRODUCT_TENANT_ROUTES;
-  const tenantBindingScope = createTenantBindingScope(tenantRoutes);
+  const tenantRoutes = mergeInternalUpstreamTenantRoutes(
+    product?.tenantRoutes ?? NO_PRODUCT_TENANT_ROUTES,
+    internalUpstreamRoutes,
+  );
+  const tenantBindingScope = createTenantBindingScope(tenantRoutes, internalUpstreamRoutes);
   const tenantEnforcementMiddleware = createTenantEnforcementMiddleware({
     readFlowGateway: subscriptionFlowGatewayReader(platformStateStore.users),
     store: platformStateStore,
     enforceWhen: tenantBindingScope.shouldEnforce,
     productRoutes: tenantRoutes,
-    notifyUsers: opts.product?.notifications?.notifyUsers,
+    notifyUsers: opts.product?.notifications?.notifyUsers ?? productEventEmitter?.notifyUsers,
   });
   const gatewayCredentialReviewer = opts.gatewayCredentialReviewer ?? createGatewayIdentityReviewer({
     reviewerTokenPath: IN_CLUSTER_IDENTITY_TOKEN_PATH,
@@ -536,6 +614,10 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   app.use(helmetMiddleware);
   app.use(createCorsMiddleware());
   app.use(httpRequestMetrics);
+  app.use((req, _res, next) => {
+    stripInboundVerifiedTenantHeaders(req);
+    next();
+  });
 
   app.use(requestLogger);
   app.use("/internal/mattermost/commands", createMattermostCommandRoutes({
@@ -546,6 +628,9 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   }));
 
   installBodyParsers(app);
+  if (process.env.PROJECT_HOME_ENABLED === "true") {
+    app.use("/project-home", createProjectHomeUiRoutes());
+  }
   mountDiagnosticRoutes(app, metricsRegistry, tenantBindingHealth);
   app.use("/api/features", createFeatureRoutes({ featurePolicy }));
   mountRouteTable(app, product?.routesBeforeTenantBinding?.(productRouteDeps) ?? []);
@@ -577,32 +662,62 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     }
     sidecarBrokerAuth(req, res, next);
   });
+  if (internalUpstreamProxy) {
+    app.use(internalUpstreamProxy);
+  }
   const voiceRelayConfig = opts.voiceRelayConfig === undefined ? parseVoiceRelayConfig() : opts.voiceRelayConfig;
   const voiceOpenAiApiKey = opts.voiceOpenAiApiKey === undefined ? process.env.VOICE_OPENAI_API_KEY?.trim() || null : opts.voiceOpenAiApiKey;
   const voiceRelayLog = (message: string, fields?: Record<string, unknown>) => logger.warn(message, fields ?? {});
-  mountClusterRoutes(app, clusterRouteOverrides(
-    featurePolicy,
+  const productModelAccess = productModelAccessFromEnvironment(process.env);
+  const readProductModelAccess = productModelAccess?.readModelAccess;
+  const readSizingKey = productSizingKeysFromEnvironment(process.env) ?? readLocalSizingKey;
+  const clusterRoutes = clusterRouteOverrides(
+    { featurePolicy, readSizingKey },
     voiceOpenAiApiKey ? createOpenAiVoiceCatalog(voiceOpenAiApiKey) : createVoiceCatalog(voiceRelayConfig, { log: voiceRelayLog }),
     product,
     { accounts: brokerRecords.accounts, userSpend: { rails: modelBrokerRails, usage: brokerRecords.usage } },
-    opts.product?.notifications,
-  ));
+    { notifications: opts.product?.notifications, productEventEmitter },
+  );
+  const whiteboardLog = (message: string, fields?: Record<string, unknown>) => logger.warn(message, fields ?? {});
+  const whiteboardTickets = createWhiteboardTicketStore();
+  const whiteboardCrdtServer = createWhiteboardCrdtServer({ log: whiteboardLog });
+  const whiteboardTicketRouter = createWhiteboardTicketRouter({ tickets: whiteboardTickets });
+  const whiteboardUpgrade = createWhiteboardUpgradeHandler({
+    tickets: whiteboardTickets,
+    server: whiteboardCrdtServer,
+    log: whiteboardLog,
+  });
+  mountClusterRoutes(app, { ...clusterRoutes, readProductModelAccess, whiteboardRoutes: whiteboardTicketRouter });
   mountRouteTable(app, product?.apiRoutes(productRouteDeps) ?? []);
+  app.use("/api/openclaw-release", createOpenClawReleaseRoutes({
+    store: platformStateStore,
+    authenticate: requireAuth,
+    log: (message, fields) => logger.warn(message, fields),
+  }));
+  app.use("/api/agent-import-reaper", createAgentImportReaperRoutes({
+    store: platformStateStore,
+    deleteBlobs: product?.deleteAgentImportBlobs,
+    deleteExportBlobs: (prefix) => runtimeBlobStore().deletePrefix(prefix),
+    requireBearer: requireSocialNotificationAuth,
+    now: Date.now,
+  }));
   mountRouteTable(app, product?.internalRoutes(productRouteDeps) ?? []);
-  const chatArtifacts = product?.chatArtifactJobs ? chatArtifactRoutes(product.chatArtifactJobs) : null;
-  if (chatArtifacts) app.use("/api/chat/artifacts", chatArtifacts.public);
+  app.use("/internal/platform", createPlatformStateApiRoutes({ store: platformStateStore }));
+  const chatArtifacts = chatArtifactRoutes(product?.chatArtifactJobs ?? platformStateStore.chatArtifacts);
+  app.use("/api/chat/artifacts", chatArtifacts.public);
   // octogee-api-only: Gitea admin broker. Gateway provisioners call this with
   // their projected gateway KSA token; octogee-api holds the Gitea admin token.
   const legacyProvisioning = legacyProvisioningFromEnvironment(process.env);
   app.use("/internal/gitea", createInternalGiteaAdminRoutes({ legacyProvisioning }));
-  if (chatArtifacts) app.use("/internal/chat-artifacts", chatArtifacts.worker);
+  app.use("/internal/chat-artifacts", chatArtifacts.worker);
   // octogee-api-only: broker the gateway-edge OpenClaw runtime Firestore
   // dependencies so cattle pods do not need ADC/datastore reach.
   app.use("/internal/openclaw", createOpenClawRuntimeBrokerRoutes({
     store: platformStateStore,
     readSizingKey,
-    readSessionChannelPurpose: product?.sessionChannelPurpose,
-    notifyFinalReply: opts.product?.notifications?.notifyFinalReply,
+    readProductModelAccess,
+    readSessionChannelPurpose: product?.sessionChannelPurpose ?? platformStateSessionChannelPurpose(platformStateStore),
+    notifyFinalReply: opts.product?.notifications?.notifyFinalReply ?? productEventEmitter?.notifyFinalReply,
   }));
   // octogee-api-only: voice relay. gateway-edge Talk engines stream microphone
   // audio and fetch speech here so provider keys never reach a gateway pod.
@@ -618,7 +733,9 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     authorize: (upgradeReq) => authorizeVoiceRelayUpgrade(app, tenantBindingMiddleware, upgradeReq),
   });
   app.locals.attachUpgradeHandlers = (server: http.Server) => {
+    server.once("close", () => whiteboardCrdtServer.close());
     server.on("upgrade", (upgradeReq, socket, head) => {
+      if (whiteboardUpgrade(upgradeReq, socket, head)) return;
       if (openAiLiveUpgrade(upgradeReq, socket, head)) return;
       if (voiceRelayUpgrade(upgradeReq, socket, head)) return;
       socket.destroy();
@@ -630,28 +747,33 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   app.use("/internal/fleet", createFleetBrokerRoutes({
     store: platformStateStore,
     records: brokerRecords,
+    readRuntimePolicies: productModelAccess?.readRuntimePolicies,
     modelBrokerRails,
-    onBudgetInterruption: product?.onBudgetInterruption,
-    onUserProvisioned: product?.onUserProvisioned,
+    hostedModelGrants: hostedModelBroker?.grants,
+    onBudgetInterruption: product?.onBudgetInterruption ?? productEventEmitter?.onBudgetInterruption,
+    onUserProvisioned: product?.onUserProvisioned ?? productEventEmitter?.onUserProvisioned,
     provisioningProjection: product?.provisioningProjection,
     assignedPodInitialBoot: product?.assignedPodInitialBoot,
     legacyProvisioning,
   }));
   // octogee-api-only: broker sidecar GitHub file-browser token reads
   // so cattle pods do not need Firestore or KMS access to user secrets.
-  app.use("/internal/connectors", createConnectorTokenBrokerRoutes({ store: platformStateStore, readPublicCanvasFile: product?.publicCanvasFile }));
+  app.use("/internal/connectors", createConnectorTokenBrokerRoutes({
+    store: platformStateStore,
+    readPublicCanvasFile: product?.publicCanvasFile ?? platformStatePublicCanvasFile(platformStateStore),
+  }));
   app.use("/internal/workspace-commit", createWorkspaceCommitProofBrokerRoutes({ store: platformStateStore }));
   app.use("/internal/owner-automations", createOwnerAutomationAuthorizationBrokerRoutes({ store: platformStateStore }));
   // octogee-api-only: materialize BYOK creds for cattle gateways that can't reach
   // Secret Manager — BYOSUB OAuth (scoped to the caller's user integration) and
   // byok-* API keys (roster-scoped to the gateway's assigned slugs).
-  app.use("/internal/byok", createByokBrokerRoutes({ store: platformStateStore, records: brokerRecords, rails: modelBrokerRails }));
+  app.use("/internal/byok", createByokBrokerRoutes({ store: platformStateStore, records: brokerRecords, rails: modelBrokerRails, hostedModelGrants: hostedModelBroker?.grants }));
   app.use("/internal/computer", createGatewayVmContextRoutes({ store: platformStateStore }));
   app.use("/internal/openclaw-control", createOpenClawControlBrokerRoutes({
     store: platformStateStore,
     readSizingKey,
     sessionChecks: product?.controlSessionChecks,
-    userProfile: product?.userProfileAppearance,
+    userProfile: product?.userProfileAppearance ?? platformStateUserProfileAppearance(platformStateStore, runtimeBlobStore),
   }));
   app.use(
     "/internal/automations",
@@ -704,6 +826,7 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     "/internal/model-keys",
     createModelKeyIssuerRoutes({
       rails: modelBrokerRails,
+      mintHostedModelGrant: hostedModelBroker?.grants.mint,
       tokens: opts.modelKeyTokenStore ?? createModelBrokerTokenStore(platformStateStore),
       state: platformStateStore,
       accounts: brokerRecords.accounts,

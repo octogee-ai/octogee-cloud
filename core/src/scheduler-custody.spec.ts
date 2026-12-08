@@ -202,4 +202,78 @@ describe("releaseSchedulerCustody", () => {
     h.deps.scheduler.mockRejectedValueOnce(new MigrationRpcError(`/scheduler/${VM}: 400 {"error":"invalid scheduler migration request"}`, { status: 400 }));
     expect(await h.run()).toEqual([expect.objectContaining({ outcome: "failed", transient: false })]);
   });
+
+  it("releases multiple agents in parallel, returns sorted outcomes, and deduplicates shared holder retire", async () => {
+    const AGENTS = ["octogee-alice-zeta", "octogee-alice-alpha", "octogee-alice-mid"];
+    const custody = createCronCustodyGateways({ alice: AGENTS });
+    const vm = custody.store(VM);
+    for (const agentId of AGENTS) {
+      vm.add({ agentId, name: `watch-${agentId}`, enabled: true, schedule: { kind: "event" } });
+    }
+    vm.migrate({ operationId: RETURN_HOLD, phase: "hold", agentIds: AGENTS, retainNonportable: true });
+    vm.migrate({ operationId: RETURN_HOLD, phase: "export", retainNonportable: true });
+
+    const h = releaser(custody, { [RETURN]: returned });
+    const realScheduler = h.deps.scheduler.getMockImplementation()!;
+    let inFlightStages = 0;
+    let maxConcurrentStages = 0;
+    let releaseGate!: () => void;
+    const allStaged = new Promise<void>(resolve => { releaseGate = resolve; });
+    h.deps.scheduler.mockImplementation(async (params) => {
+      if (params.phase === "stage" && maxConcurrentStages < AGENTS.length) {
+        inFlightStages++;
+        maxConcurrentStages = Math.max(maxConcurrentStages, inFlightStages);
+        if (inFlightStages === AGENTS.length) releaseGate();
+        await allStaged;
+        inFlightStages--;
+      }
+      return realScheduler(params);
+    });
+
+    const outcomes = await h.run(["octogee-alice-zeta", "octogee-alice-alpha", "octogee-alice-mid", "octogee-alice-alpha"]);
+
+    expect(maxConcurrentStages).toBe(AGENTS.length);
+    expect(outcomes).toEqual([
+      { agentId: "octogee-alice-alpha", outcome: "released", holder: RETURN_HOLD },
+      { agentId: "octogee-alice-mid", outcome: "released", holder: RETURN_HOLD },
+      { agentId: "octogee-alice-zeta", outcome: "released", holder: RETURN_HOLD },
+    ]);
+    expect(h.deps.scheduler.mock.calls.filter(([request]) => request.phase === "retire")).toHaveLength(1);
+    for (const agentId of AGENTS) expect(vm.fences.has(agentId)).toBe(false);
+  });
+
+  it("fences sibling concurrent agents immediately once any assertOwner check fails", async () => {
+    const AGENTS = ["octogee-alice-alpha", "octogee-alice-beta"];
+    const custody = createCronCustodyGateways({ alice: AGENTS });
+    const vm = custody.store(VM);
+    for (const agentId of AGENTS) {
+      vm.add({ agentId, name: `watch-${agentId}`, enabled: true, schedule: { kind: "event" } });
+    }
+    vm.migrate({ operationId: RETURN_HOLD, phase: "hold", agentIds: AGENTS, retainNonportable: true });
+    vm.migrate({ operationId: RETURN_HOLD, phase: "export", retainNonportable: true });
+    vm.migrate({ operationId: RETURN_HOLD, phase: "retire" });
+
+    const h = releaser(custody);
+    let releaseBetaStage!: () => void;
+    const betaStageGate = new Promise<void>(resolve => { releaseBetaStage = resolve; });
+    const realScheduler = h.deps.scheduler.getMockImplementation()!;
+    let ownerChecks = 0;
+    h.deps.assertOwner.mockImplementation(async () => {
+      ownerChecks++;
+      if (ownerChecks === 3) {
+        releaseBetaStage();
+        throw new Error("alice is no longer assigned to alice-vm");
+      }
+    });
+    h.deps.scheduler.mockImplementation(async (params) => {
+      if (params.phase === "stage" && params.agentIds?.[0] === "octogee-alice-beta") {
+        await betaStageGate;
+      }
+      return realScheduler(params);
+    });
+
+    await expect(h.run(AGENTS)).rejects.toThrow("alice is no longer assigned to alice-vm");
+    expect(h.deps.scheduler.mock.calls.filter(([request]) => request.phase === "activate")).toEqual([]);
+    expect(ownerChecks).toBe(3);
+  });
 });

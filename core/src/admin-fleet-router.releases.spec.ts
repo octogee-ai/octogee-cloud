@@ -3,6 +3,7 @@ import request from "supertest";
 
 import { ERR_SHARED_GATEWAY_NOT_ROLLED_IN_PLACE } from "./admin-fleet-router.js";
 import { isPlainObject } from "./platform-state/documents/secrets.js";
+import { centralGatewayReleasePayload } from "./artifact-registry.js";
 import {
   REPO,
   auditsIn,
@@ -540,6 +541,106 @@ describe("admin target resolution", () => {
     };
     return { ...seed, ...extra };
   }
+
+  describe("automated first placement", () => {
+    const path = "/users/uid-alice/first-placement";
+    const body = { gatewayId: "shared-target", slug: "alice", expectedTargetUsersAtMost: 0 };
+    const sourcePath = "gateways/shared-target/assignments/uid-alice";
+    const runtimePath = `${GLM_GATEWAYS_COLLECTION}/shared-target`;
+    const userPath = "users/uid-alice";
+    const seat = (uid: string, gatewayId: string) => ({
+      uid, slug: uid, gatewayId, state: "serving", source: "onboarding", epoch: 0, createdAt: 1, updatedAt: 1,
+    });
+    const seed = (openclaw: Record<string, unknown> = {}) => {
+      const records = seedServingGateway("shared-target", sharedPayload());
+      records[runtimePath].kubernetes = { status: "ready", totalPods: 1, readyPods: 1, observedAt: Date.now() };
+      records[userPath] = {
+        username: "alice", onboardingStep: "complete",
+        provisioning: {
+          status: "in_progress",
+          openclaw: {
+            slug: "alice",
+            activationLease: { leaseId: "desired-placement", generation: 1, status: "parked", desiredPlacement: { desiredMode: "shared" } },
+            ...openclaw,
+          },
+        },
+      };
+      return records;
+    };
+
+    it("places an admitted signup once and replays without rewriting its serving assignment", async () => {
+      const { app, store } = mkApp(seed());
+      expect(await request(app).post(path).send(body)).toMatchObject({
+        status: 202, body: { uid: "uid-alice", gatewayId: "shared-target", outcome: "assigned" },
+      });
+      const assigned = store.get(sourcePath);
+      expect(assigned).toMatchObject({ uid: "uid-alice", slug: "alice", epoch: 0, source: "onboarding", state: "serving" });
+      expect(store.get(userPath)).toMatchObject({
+        provisioning: { openclaw: { gatewayId: "shared-target", activationLease: { status: "parked" } } },
+      });
+      expect(await request(app).post(path).send(body)).toMatchObject({
+        status: 200, body: { outcome: "already-assigned" },
+      });
+      expect(store.get(sourcePath)).toEqual(assigned);
+    });
+
+    it.each([
+      ["operator hold", { managedBy: "operator" }],
+      ["unbacked gateway mirror", { gatewayId: "shared-other" }],
+      ["active lease", { activationLease: { leaseId: "lease", generation: 1, status: "active" } }],
+      ["migration fence", { migration: { state: "moving", operationId: "other-op", startedAt: 1 } }],
+    ])("refuses a signup with %s without changing its placement", async (_case, openclaw) => {
+      const records = seed(openclaw);
+      const { app, store } = mkApp(records);
+      const before = structuredClone(records[userPath]);
+      expect(await request(app).post(path).send(body)).toMatchObject({ status: 409, body: { code: "precondition-failed" } });
+      expect(store.get(sourcePath)).toBeUndefined();
+      expect(store.get(userPath)).toEqual(before);
+    });
+
+    it.each([
+      ["an assignment on another gateway", { "gateways/shared-other/assignments/uid-alice": seat("uid-alice", "shared-other") }],
+      ["target load increased", { "gateways/shared-target/assignments/bob": seat("bob", "shared-target") }],
+      ["inbound migration", { "glmOperations/inbound": { kind: "migrate-user", status: "pending", input: { uid: "bob", toGatewayId: "shared-target" } } }],
+    ])("does not write when there is %s", async (_case, other) => {
+      const { app, store } = mkApp({ ...seed(), ...other });
+      expect(await request(app).post(path).send(body)).toMatchObject({ status: 409, body: { code: "precondition-failed" } });
+      expect(store.get(sourcePath)).toBeUndefined();
+    });
+
+    it("checks target capacity even if the caller claims a larger load bound", async () => {
+      const { app, store } = mkApp({
+        ...seed(),
+        "config/orchestrator": { sharedGatewayAutoscaling: { enabled: true, buildersPerGateway: 2 } },
+        "gateways/shared-target/assignments/bob": seat("bob", "shared-target"),
+        "gateways/shared-target/assignments/cora": seat("cora", "shared-target"),
+      });
+      expect(await request(app).post(path).send({ ...body, expectedTargetUsersAtMost: 100 })).toMatchObject({
+        status: 409, body: { code: "precondition-failed", reasonCode: "gateway-at-capacity" },
+      });
+      expect(store.get(sourcePath)).toBeUndefined();
+    });
+
+    it("refuses an operator assignment that arrives before the guarded transaction", async () => {
+      const acquired = "gateways/shared-other/assignments/uid-alice";
+      const { app, store } = mkApp(seed(), {
+        beforeFirstTransaction: state => state.set(acquired, seat("uid-alice", "shared-other")),
+      });
+      expect(await request(app).post(path).send(body)).toMatchObject({
+        status: 409, body: { code: "precondition-failed", reasonCode: "assigned-elsewhere" },
+      });
+      expect(store.get(sourcePath)).toBeUndefined();
+      expect(store.get(acquired)).toEqual(seat("uid-alice", "shared-other"));
+    });
+
+    it("refuses a target without a fresh ready Kubernetes observation", async () => {
+      const records = seed();
+      delete records[runtimePath].kubernetes;
+      const { app, store } = mkApp(records);
+      expect(await request(app).post(path).send(body)).toMatchObject({ status: 409, body: { code: "precondition-failed" } });
+      expect(store.get(sourcePath)).toBeUndefined();
+    });
+  });
 
   it("assigns a user held by the operator and leaves the hold in place", async () => {
     const { app, store } = mkApp(assignSeed({ managedBy: "operator" }));
@@ -1157,6 +1258,28 @@ describe('POST /gateways/:id/recover-source', () => {
     expect(recovery.postgresAgentStores).toHaveLength(2);
     expect(recovery.failedExports).toBeUndefined();
     for (const [key, value] of Object.entries(before)) expect(store.get(key)).toEqual(value);
+  });
+  it.each(["ready", "different-native", "wrong-pair", "missing-anchor"])("requires the exact ready pair and agent custody when recovering with a new supervisor (%s)", async scenario => {
+    const seed = sourceSeed(), candidate = immutableBuild(), pair = immutableBuild("b".repeat(40));
+    const livePair = scenario === "wrong-pair" ? immutableBuild("c".repeat(40)) : pair;
+    const payload = centralGatewayReleasePayload(livePair);
+    Object.assign(seed, seedNewSchemaGateway("shared-new", payload));
+    seed["gateways/shared-new"].liveRelease = 1;
+    const now = Date.now();
+    seed["glmGateways/shared-new"] = { docKind: "runtime", gatewayId: "shared-new", release: 1, lifecycle: "serving",
+      heartbeat: { status: "ready", lastHeartbeatAt: now, mountedCustomers: [] },
+      kubernetes: { status: "ready", totalPods: 1, readyPods: 1, observedAt: now } };
+    seed["glmControllerState/sharedPoolScaler"] = { schemaVersion: 1, actionSequence: 1, lastActionAt: now,
+      replacements: [{ sourceGatewayId: "shared-0", targetGatewayId: "shared-new", updatedAt: now }] };
+    if (scenario === "different-native") pair.openclawSourceSha = "4".repeat(40);
+    if (scenario === "missing-anchor") delete seed["users/source-user-0/agentStores/octogee-jdog99-coach"];
+    const releaseAuthority = { ...buildAuthority(candidate), resolveManifest: vi.fn(async (sha: string) => sha === pair.sourceSha ? pair : candidate) };
+    const { app, store } = mkApp(seed, { releaseAuthority });
+    await request(app).post("/gateways/shared-0/recover-source").send({ sourceSha: candidate.sourceSha, pairedSourceSha: pair.sourceSha })
+      .expect(scenario === "ready" ? 202 : 409);
+    const ops = opsIn(store, "restart-gateway");
+    if (scenario === "ready") expect(sourceRecoveryOf(ops[0]).pairedRelease).toEqual({ sourceSha: pair.sourceSha, payload });
+    else expect(ops).toHaveLength(0);
   });
   it.each(['assignment', 'user', 'anchor', 'active-operation', 'active-transfer'])('rejects changed %s custody before journaling', async change => {
     const seed = sourceSeed(), manifest = immutableBuild();

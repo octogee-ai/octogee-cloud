@@ -1,3 +1,5 @@
+import { proveSupersedableSharedDrainMove } from "./lib/superseded-shared-placement.js";
+import { deletionVerificationStatus } from "./lib/user-ops/deletion-verification.js";
 import type { SharedHeldReturnMaintenanceAdmin } from "@octogee/core/fleet-state";
 import type { InstalledSharedReleaseReader } from "@octogee/core/fleet-state-sections";
 
@@ -15,6 +17,7 @@ import type { GatewayGitKeyRelease } from "@octogee/core/gateway-root-deletion";
 import { adminPlacementSharedCapabilities } from "./admin-placement-shared-capabilities.js";
 import { adminIsolatedCapabilities, type AdminUserHome } from "./admin-isolated-capabilities.js";
 import type { UserAccounts, UserSignInHosts } from "@octogee/core/admin-user-router";
+import type { SizingKeyReader } from "@octogee/core/sizing-key";
 import type { UserAccountReader } from "@octogee/core/user-account";
 import {
   addAdminFleetRoutes,
@@ -56,6 +59,11 @@ import {
   createRequireAdmin,
   type RequireAdminDeps,
 } from "./middleware/auth.js";
+import { addAdminStateChangesRoutes } from "./state-changes-router.js";
+import { addAdminAccountRoutes } from "./admin-account-router.js";
+import { createRequireBuilderOwnerRebuild } from "./middleware/builder-owner-rebuild-auth.js";
+import { addAdminDurableRebuildRoutes, addOwnerDurableRebuildRoutes, type AdminDurableRebuildDeps } from "./admin-durable-rebuild.js";
+import { addAdminDesiredPlacementRoutes } from "./desired-placement.js";
 
 const ALLOWED_ORIGINS = new Set(publicAppOriginsFromEnv());
 
@@ -116,6 +124,8 @@ export interface HttpServerDeps {
   }) => Promise<unknown[]>;
   releaseEnvironment?: "test" | "prod" | null;
   releaseAuthority?: CentralReleaseAuthority;
+  verifyDurableRebuildPreflight?: AdminDurableRebuildDeps["verifyPreflight"];
+  reviewBuilderOwnerProduct?: (token: string) => Promise<boolean>;
   readInstalledSharedRelease?: InstalledSharedReleaseReader | undefined;
   platformArtifact?: GatewayArtifact;
   controllerStartedAt?: number;
@@ -123,11 +133,13 @@ export interface HttpServerDeps {
   readGatewayPodDiagnosticsBatch?: (
     gatewayIds: readonly string[],
   ) => Promise<Record<string, GatewayPodDiagnostics>>;
+  requestGatewayReconcile?: (gatewayId: string) => void;
   heldNativeReturnRepairAvailable?: boolean;
   sharedHeldReturnMaintenance?: SharedHeldReturnMaintenanceAdmin;
   requestNativeReturnSourceRecovery?: (input: { uid: string; operationId: string; requestedAt: number; requestedBy: string }) => Promise<boolean>;
   strandedSource?: StrandedSourceGatewayCalls;
   userHome?: AdminUserHome;
+  readHostedSizingKey?: SizingKeyReader;
   suspendAuthUser: (uid: string) => Promise<void>;
   revokeConnectorGrantsForUser: (uid: string) => Promise<void>;
   fleetEventListenerLingerMs?: number;
@@ -202,7 +214,8 @@ function heartbeatExpiresAt(runtime: WatchRecords["fleetRegistry"]): number | un
 const runtimePlacementFingerprint: PlacementFingerprint<"fleetRegistry"> = (runtime) =>
   [runtime.gatewayId, JSON.stringify([runtime.release, runtime.lifecycle, runtime.vm?.status, runtime.vm?.instanceId,
     runtime.kubernetes?.status, runtime.heartbeat.status, runtime.heartbeat.version,
-    runtime.heartbeat.configuredBuilder?.generation, [...runtime.heartbeat.mountedCustomers].sort(),
+    runtime.heartbeat.configuredBuilder?.state, runtime.heartbeat.configuredBuilder?.generation,
+    [...runtime.heartbeat.mountedCustomers].sort(),
     (heartbeatExpiresAt(runtime) ?? 0) > Date.now()])];
 
 const migrationPlacementFingerprint: PlacementFingerprint<"operations"> = (operation) =>
@@ -462,6 +475,17 @@ export function createHttpServer(deps: HttpServerDeps): Express {
 
   addHealthAndMetricsRoutes(app);
 
+  if (deps.reviewBuilderOwnerProduct) {
+    const ownerRebuild = Router();
+    ownerRebuild.use(rateLimit({ windowMs: 60_000, limit: 300, standardHeaders: "draft-7", legacyHeaders: false }));
+    ownerRebuild.use(createRequireBuilderOwnerRebuild({ ...deps, review: deps.reviewBuilderOwnerProduct }));
+    ownerRebuild.use(rateLimit({
+      windowMs: 60_000, limit: 30, standardHeaders: "draft-7", legacyHeaders: false, keyGenerator: req => req.uid!,
+    }));
+    addOwnerDurableRebuildRoutes(ownerRebuild, { ...deps, verifyPreflight: deps.verifyDurableRebuildPreflight });
+    app.use("/internal/builder-owner-rebuild", ownerRebuild);
+  }
+
   const adminRouter = Router();
   adminRouter.use(rateLimit({
     windowMs: 60_000, limit: 1200, standardHeaders: false, legacyHeaders: false,
@@ -490,6 +514,30 @@ export function createHttpServer(deps: HttpServerDeps): Express {
       lingerMs: deps.fleetEventListenerLingerMs ?? FLEET_EVENT_LINGER_MS_DEFAULT,
     }),
   );
+  addAdminStateChangesRoutes(adminRouter, {
+    store: deps.store,
+    log: deps.log,
+  });
+  adminRouter.get("/users/:uid/deletions/:deletionId", async (req, res) => {
+    const { uid, deletionId } = req.params;
+    const status = deletionVerificationStatus(await deps.store.jobs.deletions.get(deletionId), uid);
+    res.set("Cache-Control", "no-store");
+    if (status === null) {
+      res.status(404).json({ error: "deletion_not_found" });
+      return;
+    }
+    res.json({ deletionId, status });
+  });
+  addAdminAccountRoutes(adminRouter, {
+    store: deps.store,
+    log: deps.log,
+  });
+  addAdminDesiredPlacementRoutes(adminRouter, {
+    store: deps.store,
+    log: deps.log,
+  });
+
+  addAdminDurableRebuildRoutes(adminRouter, { ...deps, verifyPreflight: deps.verifyDurableRebuildPreflight });
 
   addAdminUserDirectoryRoutes(adminRouter, {
     store: deps.store,
@@ -533,9 +581,12 @@ export function createHttpServer(deps: HttpServerDeps): Express {
       namespace: deps.logs.namespace,
       log: deps.log,
       readGatewayPodDiagnostics: deps.readGatewayPodDiagnostics,
+      ...(deps.requestGatewayReconcile ? { requestGatewayReconcile: deps.requestGatewayReconcile } : {}),
       ...(deps.userHome ? { userHome: deps.userHome } : {}),
+      ...(deps.readHostedSizingKey ? { readSizingKey: deps.readHostedSizingKey } : {}),
     }),
     provisioningReadiness: deps.provisioningReadiness,
+    proveSharedDrainMove: proveSupersedableSharedDrainMove,
     ...(deps.strandedSource ? { strandedSource: deps.strandedSource } : {}),
   });
   addAdminProvisioningRoutes(adminRouter, {

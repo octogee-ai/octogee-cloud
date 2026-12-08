@@ -41,6 +41,11 @@ export const DEFAULT_PROVISIONING_SERVICE_RETRY: ProvisioningServiceRetryPolicy 
 
 export type ProvisioningServiceRequestOutcome = "ok" | "client-error" | "server-error" | "unreachable" | "aborted";
 
+export interface GitKeyHolderListing {
+  holders: GitKeyHolderSummary[];
+  asOf: Date;
+}
+
 export interface ProvisioningServiceClientOptions {
   readonly baseUrl: string;
   readonly tokenPath: string;
@@ -72,6 +77,11 @@ export class ProvisioningServiceError extends Error {
 }
 
 export type DeleteProvisioningOutcome = "deleted" | "unnameable";
+
+export interface PutProvisioningOptions {
+  readonly sourceRevision: string;
+  readonly expectedResourceVersion?: string;
+}
 
 export interface PutProvisioningResult {
   readonly outcome: "created" | "changed" | "unchanged";
@@ -125,9 +135,10 @@ export function orderedChanges(page: UserProvisioningWatchResponse): Provisionin
 }
 
 export interface ProvisioningServiceClient {
-  putProvisioning(uid: string, spec: UserProvisioningSpec, options?: { expectedResourceVersion?: string }): Promise<PutProvisioningResult>;
+  putProvisioning(uid: string, spec: UserProvisioningSpec, options: PutProvisioningOptions): Promise<PutProvisioningResult>;
   getProvisioning(uid: string, options?: GetProvisioningOptions): Promise<UserProvisioning | null>;
-  deleteProvisioning(uid: string): Promise<DeleteProvisioningOutcome>;
+  initializeSharedSystemConfig(uid: string, input: { slug: string; startedAt: number; gitCreatedAt: number }): Promise<string | null>;
+  deleteProvisioning(uid: string, sourceRevision: string): Promise<DeleteProvisioningOutcome>;
   listProvisionings(query?: UserProvisioningListQuery, options?: RequestSignalOptions): Promise<UserProvisioningList>;
   listAllProvisionings(query?: Omit<UserProvisioningListQuery, "pageToken">): Promise<UserProvisioningWatchResponse>;
   watchProvisionings(options: WatchProvisioningsOptions): Promise<UserProvisioningWatchResponse>;
@@ -137,8 +148,8 @@ export interface ProvisioningServiceClient {
   putGitKey(uid: string, holder: string, spec: GitKeySpec, options?: RequestSignalOptions): Promise<PutGitKeyResult>;
   getGitKey(uid: string, holder: string, options?: RequestSignalOptions): Promise<GitKey | null>;
   deleteGitKey(uid: string, holder: string, options: { expectedPublicKey: string } & RequestSignalOptions): Promise<DeleteGitKeyOutcome>;
-  listGitKeyHolders(options?: RequestSignalOptions): Promise<GitKeyHolderSummary[]>;
-  releaseGitKeyHolder(holder: string, options?: RequestSignalOptions): Promise<GitKeyRelease>;
+  listGitKeyHolders(options?: RequestSignalOptions): Promise<GitKeyHolderListing>;
+  releaseGitKeyHolder(holder: string, options: { putBefore: Date } & RequestSignalOptions): Promise<GitKeyRelease>;
   releaseGatewayGitKeys(gatewayId: string, options?: RequestSignalOptions): Promise<GitKeyRelease>;
 }
 
@@ -185,21 +196,25 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-async function errorFromResponse(response: Response): Promise<ProvisioningServiceError> {
-  const text = await response.text();
+interface Answer {
+  readonly status: number;
+  readonly text: string;
+}
+
+function errorFromAnswer(answer: Answer, retryAfter: string | null): ProvisioningServiceError {
   let body: unknown = null;
   try {
-    body = JSON.parse(text);
+    body = JSON.parse(answer.text);
   } catch {
     body = null;
   }
   const code = isRecord(body) && typeof body.code === "string" ? body.code : UNEXPECTED_RESPONSE;
-  const message = isRecord(body) && typeof body.error === "string" ? body.error : `provisioning service answered ${response.status}`;
+  const message = isRecord(body) && typeof body.error === "string" ? body.error : `provisioning service answered ${answer.status}`;
   return new ProvisioningServiceError(
-    response.status,
+    answer.status,
     code as ProvisioningServiceError["code"],
     message,
-    retryAfterMs(response.headers.get("retry-after")),
+    retryAfterMs(retryAfter),
   );
 }
 
@@ -245,19 +260,18 @@ function abortedError(input: RequestInput): ProvisioningServiceError {
   return new ProvisioningServiceError(0, "aborted", `provisioning service ${input.method} ${input.path} was aborted by its caller`);
 }
 
-async function json<T>(response: Response, emptyBody?: T): Promise<T> {
-  const text = await response.text();
-  if (text === "" && emptyBody !== undefined) return emptyBody;
+function json<T>(answer: Answer, emptyBody?: T): T {
+  if (answer.text === "" && emptyBody !== undefined) return emptyBody;
   try {
-    return JSON.parse(text) as T;
+    return JSON.parse(answer.text) as T;
   } catch (error) {
-    throw new ProvisioningServiceError(response.status, UNEXPECTED_RESPONSE, `provisioning service answered unreadable JSON: ${errorMessage(error)}`);
+    throw new ProvisioningServiceError(answer.status, UNEXPECTED_RESPONSE, `provisioning service answered unreadable JSON: ${errorMessage(error)}`);
   }
 }
 
 type GitKeyMethods = Pick<ProvisioningServiceClient, "putGitKey" | "getGitKey" | "deleteGitKey" | "listGitKeyHolders" | "releaseGitKeyHolder" | "releaseGatewayGitKeys">;
 
-function gitKeyMethods(request: (input: RequestInput) => Promise<Response>): GitKeyMethods {
+function gitKeyMethods(request: (input: RequestInput) => Promise<Answer>): GitKeyMethods {
   return {
     async putGitKey(uid, holder, spec, keyOptions) {
       const response = await request({
@@ -266,7 +280,7 @@ function gitKeyMethods(request: (input: RequestInput) => Promise<Response>): Git
         body: { spec },
         ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }),
       });
-      return { outcome: PUT_OUTCOMES[response.status] ?? "unchanged", key: await json<GitKey>(response) };
+      return { outcome: PUT_OUTCOMES[response.status] ?? "unchanged", key: json<GitKey>(response) };
     },
 
     async getGitKey(uid, holder, keyOptions) {
@@ -296,16 +310,18 @@ function gitKeyMethods(request: (input: RequestInput) => Promise<Response>): Git
 
     async listGitKeyHolders(keyOptions) {
       const response = await request({ method: "GET", path: "git-key-holders", ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }) });
-      return (await json<GitKeyHoldersResponse>(response)).holders;
+      const { holders, asOf } = json<GitKeyHoldersResponse>(response);
+      return { holders, asOf: new Date(asOf) };
     },
 
     async releaseGitKeyHolder(holder, keyOptions) {
       const response = await request({
         method: "DELETE",
         path: `git-key-holders/${encodeURIComponent(holder)}`,
-        ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }),
+        body: { putBefore: keyOptions.putBefore.toISOString() },
+        ...(keyOptions.signal === undefined ? {} : { signal: keyOptions.signal }),
       });
-      return gitKeyRelease(await json<unknown>(response));
+      return gitKeyRelease(json<unknown>(response));
     },
 
     async releaseGatewayGitKeys(gatewayId, keyOptions) {
@@ -314,7 +330,7 @@ function gitKeyMethods(request: (input: RequestInput) => Promise<Response>): Git
         path: `gateways/${encodeURIComponent(gatewayId)}/git-keys`,
         ...(keyOptions?.signal === undefined ? {} : { signal: keyOptions.signal }),
       });
-      return gitKeyRelease(await json<unknown>(response));
+      return gitKeyRelease(json<unknown>(response));
     },
   };
 }
@@ -371,14 +387,26 @@ export function createProvisioningServiceClient(options: ProvisioningServiceClie
     }
   }
 
-  async function attempt(input: RequestInput): Promise<Response> {
-    let response = await once(input, false);
-    if (response.status === 401) response = await once(input, true);
-    if (response.ok || (input.allowNotFound === true && response.status === 404)) return response;
-    throw await errorFromResponse(response);
+  async function read(response: Response, input: RequestInput): Promise<Answer> {
+    try {
+      return { status: response.status, text: await response.text() };
+    } catch (error) {
+      if (input.signal?.aborted === true) throw abortedError(input);
+      const brokeOff = `provisioning service ${input.method} ${input.path} broke off its answer: ${errorMessage(error)}`;
+      if (input.method === "GET") throw new ProvisioningServiceError(0, "unreachable", brokeOff);
+      throw new ProvisioningServiceError(0, UNEXPECTED_RESPONSE, `${brokeOff}; not retried, since the service may already have applied it`);
+    }
   }
 
-  async function request(input: RequestInput): Promise<Response> {
+  async function attempt(input: RequestInput): Promise<Answer> {
+    let response = await once(input, false);
+    if (response.status === 401) response = await once(input, true);
+    const answer = await read(response, input);
+    if (response.ok || (input.allowNotFound === true && response.status === 404)) return answer;
+    throw errorFromAnswer(answer, response.headers.get("retry-after"));
+  }
+
+  async function request(input: RequestInput): Promise<Answer> {
     for (let attemptIndex = 0; ; attemptIndex += 1) {
       try {
         if (input.signal?.aborted === true) throw abortedError(input);
@@ -398,13 +426,27 @@ export function createProvisioningServiceClient(options: ProvisioningServiceClie
   const userPath = (uid: string) => `users/${userSegment(uid)}/provisioning`;
 
   const client: ProvisioningServiceClient = {
+    async initializeSharedSystemConfig(uid, input) {
+      const response = await request({ method: "POST", path: `${userPath(uid)}/initial-shared-system-config`, body: input });
+      const { commit } = json<{ commit?: unknown }>(response);
+      if (commit === null) return null;
+      if (typeof commit !== "string" || !/^[a-f0-9]{40}$/u.test(commit)) {
+        throw new ProvisioningServiceError(502, UNEXPECTED_RESPONSE, "Initial Shared system config returned an invalid commit");
+      }
+      return commit;
+    },
+
     async putProvisioning(uid, spec, putOptions) {
       const response = await request({
         method: "PUT",
         path: userPath(uid),
-        body: { spec, ...(putOptions?.expectedResourceVersion === undefined ? {} : { expectedResourceVersion: putOptions.expectedResourceVersion }) },
+        body: {
+          spec,
+          sourceRevision: putOptions.sourceRevision,
+          ...(putOptions.expectedResourceVersion === undefined ? {} : { expectedResourceVersion: putOptions.expectedResourceVersion }),
+        },
       });
-      return { outcome: PUT_OUTCOMES[response.status] ?? "unchanged", resource: await json<UserProvisioning>(response) };
+      return { outcome: PUT_OUTCOMES[response.status] ?? "unchanged", resource: json<UserProvisioning>(response) };
     },
 
     async getProvisioning(uid, getOptions) {
@@ -420,10 +462,10 @@ export function createProvisioningServiceClient(options: ProvisioningServiceClie
       return response.status === 404 ? null : json<UserProvisioning>(response);
     },
 
-    async deleteProvisioning(uid) {
+    async deleteProvisioning(uid, sourceRevision) {
       if (!isAddressableUid(uid)) return "unnameable";
       try {
-        await request({ method: "DELETE", path: userPath(uid), allowNotFound: true });
+        await request({ method: "DELETE", path: userPath(uid), body: { sourceRevision }, allowNotFound: true });
       } catch (error) {
         if (error instanceof ProvisioningServiceError && error.status === 400 && error.code === "invalid-request") return "unnameable";
         throw error;
@@ -492,7 +534,7 @@ export function createProvisioningServiceClient(options: ProvisioningServiceClie
     },
 
     async getCredential(uid, name, credentialOptions) {
-      let response: Response;
+      let response: Answer;
       try {
         response = await request({
           method: "GET",
@@ -503,7 +545,7 @@ export function createProvisioningServiceClient(options: ProvisioningServiceClie
         if (error instanceof ProvisioningServiceError && error.status === 409 && error.code === "not-issued") return null;
         throw error;
       }
-      return credentialFrom(await response.text(), name);
+      return credentialFrom(response.text, name);
     },
     ...gitKeyMethods(request),
   };

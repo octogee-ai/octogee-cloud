@@ -1,16 +1,33 @@
-
-
 import { describe, expect, it } from "vitest";
 import { spawnSync } from "node:child_process";
-import { lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 
 const repoRoot = path.resolve(__dirname, "../..");
-const entrypoint = readFileSync(
-  path.join(repoRoot, "gateway/entrypoint.sh"),
-  "utf8",
-);
+const tsxLoader = path.join(repoRoot, "gateway-supervisor/node_modules/tsx/dist/loader.mjs");
+const bootModule = path.join(repoRoot, "gateway-supervisor/lib/boot-phases/index.ts");
+const bootPhasesDir = path.join(repoRoot, "gateway-supervisor/lib/boot-phases");
+
+const entrypoint = readFileSync(path.join(repoRoot, "gateway/entrypoint.sh"), "utf8");
+const bootIndexFile = readFileSync(path.join(bootPhasesDir, "index.ts"), "utf8");
+const bootIndex = bootIndexFile.slice(bootIndexFile.indexOf("export async function runGatewayBoot"));
+const envAndClass = readFileSync(path.join(bootPhasesDir, "env-and-class.ts"), "utf8");
+const workspaceFs = readFileSync(path.join(bootPhasesDir, "workspace-fs.ts"), "utf8");
+const identityAndRestore = readFileSync(path.join(bootPhasesDir, "identity-and-restore.ts"), "utf8");
+const preBootConfig = readFileSync(path.join(bootPhasesDir, "pre-boot-config.ts"), "utf8");
+const processSupervisor = readFileSync(path.join(bootPhasesDir, "process-supervisor.ts"), "utf8");
+const bootTypes = readFileSync(path.join(bootPhasesDir, "types.ts"), "utf8");
+
+const allBootSources = [
+  entrypoint,
+  readFileSync(path.join(repoRoot, "gateway-supervisor/entrypoints/gateway-boot.ts"), "utf8"),
+  ...readdirSync(bootPhasesDir)
+    .filter((name) => name.endsWith(".ts"))
+    .sort()
+    .map((name) => readFileSync(path.join(bootPhasesDir, name), "utf8")),
+].join("\n");
+
 const fleetController = readFileSync(
   path.join(repoRoot, "gateway-supervisor/entrypoints/provisioner.ts"),
   "utf8",
@@ -24,11 +41,19 @@ const gatewayValues = readFileSync(
   "utf8",
 );
 
+function runTsxEval(script: string, env: NodeJS.ProcessEnv = process.env) {
+  return spawnSync(
+    process.execPath,
+    ["--import", tsxLoader, "--input-type=module", "-e", script, bootModule],
+    { encoding: "utf8", env, timeout: 10_000 },
+  );
+}
+
 describe("gateway/entrypoint.sh — no permanent platform persona", () => {
   it("does not bootstrap a bot, PAT, operator agent id, or ops workspace", () => {
-    expect(entrypoint).not.toMatch(/bootstrap-mac-ops|MAC_OPS|MM_BOT_USERNAME/);
-    expect(entrypoint).not.toMatch(/OPERATOR_AGENT_(?:ID|SLUG)|octogee-ops-/);
-    expect(entrypoint).not.toMatch(/workspace\/ops/);
+    expect(allBootSources).not.toMatch(/bootstrap-mac-ops|MAC_OPS|MM_BOT_USERNAME/);
+    expect(allBootSources).not.toMatch(/OPERATOR_AGENT_(?:ID|SLUG)|octogee-ops-/);
+    expect(allBootSources).not.toMatch(/workspace\/ops/);
   });
 });
 
@@ -68,138 +93,160 @@ describe("User plugin-root preparation", () => {
   });
 });
 
+const PREPARE_PLUGIN_ROOTS_SCRIPT = `
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const env = { ...process.env };
+const deps = mod.createDefaultBootDeps({ env, log: (msg) => console.log(msg) });
+try {
+  await mod.prepareCanonicalPluginRoots(deps, {
+    gatewayClass: "isolated",
+    openclawDir: env.OPENCLAW_DIR,
+    openclawConfigPath: env.OPENCLAW_CONFIG_PATH,
+  });
+} catch (error) {
+  if (error instanceof mod.BootExit) process.exit(error.exitCode);
+  throw error;
+}
+`;
+
 function preparePluginRoots(root: string) {
-  const start = entrypoint.indexOf('if [ "$GATEWAY_CLASS_EFFECTIVE" != "shared" ]; then', entrypoint.indexOf("# ── Prepare canonical plugin roots"));
-  const end = entrypoint.indexOf('\nchmod 600 "$OPENCLAW_CONFIG_PATH"', start);
   spawnSync("git", ["init", "-q", path.join(root, "system_config")], { stdio: "ignore" });
-  return spawnSync("sh", ["-c", `set -e\nlog() { printf '%s\\n' "$*"; }\n${entrypoint.slice(start, end)}`], {
-    encoding: "utf8",
-    env: { ...process.env, GATEWAY_CLASS_EFFECTIVE: "isolated", OPENCLAW_DIR: root, OPENCLAW_CONFIG_PATH: path.join(root, "system_config", "openclaw.json") },
+  return runTsxEval(PREPARE_PLUGIN_ROOTS_SCRIPT, {
+    ...process.env,
+    GATEWAY_CLASS_EFFECTIVE: "isolated",
+    OPENCLAW_DIR: root,
+    OPENCLAW_CONFIG_PATH: path.join(root, "system_config", "openclaw.json"),
   });
 }
 
 describe("Gateway startup state authority", () => {
+  const STATE_AUTHORITY_SCRIPT = `
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const env = { ...process.env };
+const deps = mod.createDefaultBootDeps({ env });
+mod.prepareBaseEnvAndValidate(deps);
+process.stdout.write(JSON.stringify({ state: env.OPENCLAW_STATE_DIR, config: env.OPENCLAW_CONFIG_PATH }));
+`;
+
   it.each([undefined, "/unexpected-state"])("pins preparation children to the canonical state when inherited state is %s", (inheritedState) => {
-    const setup = entrypoint.slice(0, entrypoint.indexOf("# Consistent ISO timestamp logging"));
     const configPath = "/home/node/.openclaw/system_config/openclaw.json";
-    const run = spawnSync("sh", ["-c", `${setup}\n"$1" -e 'process.stdout.write(JSON.stringify({state:process.env.OPENCLAW_STATE_DIR,config:process.env.OPENCLAW_CONFIG_PATH}))'`, "_", process.execPath], {
-      encoding: "utf8",
-      env: { ...process.env, OCTOGEE_LIBEXEC_DIR: path.join(repoRoot, "gateway"), GATEWAY_CLASS: "isolated", GATEWAY_RUNTIME_KIND: "", OPENCLAW_STATE_DIR: inheritedState, OPENCLAW_CONFIG_PATH: configPath },
-    });
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      GATEWAY_CLASS: "isolated",
+      GATEWAY_RUNTIME_KIND: "",
+      OPENCLAW_CONFIG_PATH: configPath,
+    };
+    if (inheritedState === undefined) delete env.OPENCLAW_STATE_DIR;
+    else env.OPENCLAW_STATE_DIR = inheritedState;
+    const run = runTsxEval(STATE_AUTHORITY_SCRIPT, env);
     expect(run.status, run.stderr).toBe(0);
     expect(JSON.parse(run.stdout)).toEqual({ state: "/home/node/.openclaw", config: configPath });
   });
 });
 
-describe("gateway/entrypoint.sh — identity-pure boot (GATEWAY-SIMPLE-ROLL-SPEC)", () => {
+describe("gateway-boot — identity-pure boot (GATEWAY-SIMPLE-ROLL-SPEC)", () => {
   it("consults no roll, fleet, or boot-transaction state anywhere in boot", () => {
-    expect(entrypoint).not.toMatch(/system-config-roll-boot/);
-    expect(entrypoint).not.toMatch(/system-config-boot-transaction/);
-    expect(entrypoint).not.toMatch(/system-config-status-server/);
-    expect(entrypoint).not.toMatch(/SYSTEM_CONFIG_BOOT_ROLE/);
-    expect(entrypoint).not.toMatch(/boot-accepted/);
-    expect(entrypoint).not.toMatch(/source-frozen|target-candidate/);
-    expect(entrypoint).not.toMatch(/GATEWAY_REVISION_ID/);
+    expect(allBootSources).not.toMatch(/system-config-roll-boot/);
+    expect(allBootSources).not.toMatch(/system-config-boot-transaction/);
+    expect(allBootSources).not.toMatch(/system-config-status-server/);
+    expect(allBootSources).not.toMatch(/SYSTEM_CONFIG_BOOT_ROLE/);
+    expect(allBootSources).not.toMatch(/boot-accepted/);
+    expect(allBootSources).not.toMatch(/source-frozen|target-candidate/);
+    expect(allBootSources).not.toMatch(/GATEWAY_REVISION_ID/);
   });
 
   it("restores owner-bound runtime system_config before OpenClaw starts", () => {
-    const restoreIdx = entrypoint.indexOf("system-config-restore.ts");
+    const restoreIdx = bootIndex.indexOf("restoreOrSeedRuntimeState");
+    const openclawStartIdx = bootIndex.indexOf("startOpenClawRuntime");
     expect(restoreIdx).toBeGreaterThan(-1);
-    const openclawStartIdx = entrypoint.indexOf("openclaw gateway run");
     expect(openclawStartIdx).toBeGreaterThan(-1);
     expect(restoreIdx).toBeLessThan(openclawStartIdx);
+    expect(bootTypes).toContain("/octogee/scripts/entrypoints/system-config-restore.ts");
   });
 
   it("recovers an earlier gateway container's locks once OpenClaw's config path is set and before any step can take them", () => {
-    const step = `GATEWAY_CLASS="$GATEWAY_CLASS_EFFECTIVE" "$TSX" /octogee/scripts/entrypoints/recover-restarted-gateway-container-locks.ts\n`;
-    const recoverIdx = entrypoint.indexOf(step);
-    expect(recoverIdx).toBeGreaterThan(-1);
-    const configPathIdx = entrypoint.indexOf(`export OPENCLAW_CONFIG_PATH="\${OPENCLAW_CONFIG_PATH:-$OPENCLAW_DIR/openclaw.json}"\nfi\n`);
-    expect(configPathIdx).toBeGreaterThan(-1);
-    expect(recoverIdx).toBeGreaterThan(configPathIdx);
-    for (const later of ["system-config-restore.ts", "isolated-runtime-state-restore.ts", "agent-anchor-restore.ts", "pre-boot-config.ts",
-      "surge-openclaw-supervisor.ts", "openclaw gateway run"]) {
-      expect(entrypoint.indexOf(later)).toBeGreaterThan(recoverIdx);
+    const configIdx = bootIndex.indexOf("configureRuntimeEnv");
+    const recoverIdx = bootIndex.indexOf("claimEphemeralWriterAndRecoverLocks");
+    expect(configIdx).toBeGreaterThan(-1);
+    expect(recoverIdx).toBeGreaterThan(configIdx);
+    for (const later of [
+      "restoreOrSeedRuntimeState",
+      "prepareCanonicalPluginRoots",
+      "runPreBootConfigPatches",
+      "startOpenClawRuntime",
+    ]) {
+      expect(bootIndex.indexOf(later)).toBeGreaterThan(recoverIdx);
     }
-    expect(entrypoint.lastIndexOf("\nif [", recoverIdx)).toBeLessThan(entrypoint.lastIndexOf("\nfi\n", recoverIdx));
+    expect(identityAndRestore).toContain("BOOT_ENTRYPOINTS.recoverLocks");
+    expect(identityAndRestore).toContain("GATEWAY_CLASS: gatewayClass");
   });
 
   it("hydrates the configured user credential after restore and before OpenClaw", () => {
-    const restoreIdx = entrypoint.indexOf("system-config-restore.ts");
-    const hydrateIdx = entrypoint.indexOf("configured-user-bootstrap.ts");
-    const openclawIdx = entrypoint.indexOf("openclaw gateway run");
+    const restoreIdx = identityAndRestore.indexOf("BOOT_ENTRYPOINTS.systemConfigRestore");
+    const hydrateIdx = identityAndRestore.indexOf("BOOT_ENTRYPOINTS.configuredUserBootstrap");
     expect(hydrateIdx).toBeGreaterThan(restoreIdx);
-    expect(openclawIdx).toBeGreaterThan(hydrateIdx);
+    expect(bootIndex.indexOf("restoreOrSeedRuntimeState")).toBeLessThan(
+      bootIndex.indexOf("startOpenClawRuntime"),
+    );
   });
 
   it("quarantines persisted shared gateway user cron host-execution rows before OpenClaw starts", () => {
-    const quarantineIdx = entrypoint.indexOf("quarantine-user-cron-jobs.mjs");
-    const openclawIdx = entrypoint.indexOf("openclaw gateway run");
-    expect(quarantineIdx).toBeGreaterThan(-1);
-    expect(quarantineIdx).toBeLessThan(openclawIdx);
-    const block = entrypoint.slice(entrypoint.indexOf("if [", quarantineIdx), openclawIdx);
-    expect(block).toMatch(/GATEWAY_CLASS_EFFECTIVE[^\n]*= "shared"/);
-    expect(block).toMatch(/node "\$USER_CRON_QUARANTINE"/);
+    expect(bootTypes).toContain("/octogee/gateway/quarantine-user-cron-jobs.mjs");
+    expect(preBootConfig).toContain("deps.paths.quarantineUserCronJobs");
+    expect(bootIndex.indexOf("runPreBootConfigPatches")).toBeLessThan(
+      bootIndex.indexOf("startOpenClawRuntime"),
+    );
   });
 
   it("gates system_config restore on non-shared class and explicit user slug", () => {
-    const restoreBlock = entrypoint.slice(
-      entrypoint.indexOf("Owner-bound runtime system_config restore"),
-      entrypoint.indexOf("apply-gateway-class-policy.mjs"),
-    );
-    expect(restoreBlock).toMatch(/GATEWAY_CLASS_EFFECTIVE/);
-    expect(restoreBlock).toMatch(/!= "shared"/);
-    expect(restoreBlock).toMatch(/\$\{BUILDER_SLUG\}/);
+    expect(identityAndRestore).toMatch(/options\.gatewayClass === GATEWAY_CLASS_SHARED/);
+    expect(identityAndRestore).toContain("${options.builderSlug}");
   });
 
   it("reads the user identity from the broker before any owner-scoped pre-boot step", () => {
-    const identityIdx = entrypoint.indexOf("/octogee/scripts/entrypoints/user-identity.ts");
-    const identityBlock = entrypoint.slice(entrypoint.indexOf("# ── User identity"), entrypoint.indexOf('GIT_SSH_HOST="'));
+    const identityIdx = bootIndex.indexOf("resolveUserIdentity");
     expect(identityIdx).toBeGreaterThan(-1);
-    expect(identityIdx).toBeLessThan(entrypoint.indexOf("IdentityFile"));
-    expect(identityIdx).toBeLessThan(entrypoint.indexOf("system-config-restore.ts"));
-    expect(identityBlock).toMatch(/BUILDER_SLUG=\$\("\$TSX" \/octogee\/scripts\/entrypoints\/user-identity\.ts\)/);
-    expect(identityBlock).toMatch(/identity_status" -eq 2[\s\S]*?exit 2/);
-    expect(identityBlock).toMatch(/sleep 5/);
-    expect(entrypoint).not.toMatch(/GATEWAY_BUILDER_SLUG|GATEWAY_OWNER_UID/);
-    expect(entrypoint).not.toMatch(/UNOWNED_OPERATOR_PREWARM/);
+    expect(identityIdx).toBeLessThan(bootIndex.indexOf("writeGiteaSshConfig"));
+    expect(identityIdx).toBeLessThan(bootIndex.indexOf("restoreOrSeedRuntimeState"));
+    expect(identityAndRestore).toContain("BOOT_ENTRYPOINTS.userIdentity");
+    expect(identityAndRestore).toContain("IDENTITY_FATAL_EXIT");
+    expect(allBootSources).not.toMatch(/GATEWAY_BUILDER_SLUG|GATEWAY_OWNER_UID/);
+    expect(allBootSources).not.toMatch(/UNOWNED_OPERATOR_PREWARM/);
   });
 
   it("retries restore and hydration against the data plane without exiting", () => {
-    expect(entrypoint).toMatch(/until "\$TSX" \/octogee\/scripts\/entrypoints\/system-config-restore\.ts/);
-    expect(entrypoint).toMatch(/until "\$TSX" \/octogee\/scripts\/entrypoints\/configured-user-bootstrap\.ts/);
-    const retryIdx = entrypoint.indexOf("until \"$TSX\" /octogee/scripts/entrypoints/system-config-restore.ts");
-    const retryBlock = entrypoint.slice(retryIdx, entrypoint.indexOf("else", retryIdx));
-    expect(retryBlock).toMatch(/sleep 5/);
-    expect(retryBlock).not.toMatch(/exit\s+[1-9]/);
+    expect(identityAndRestore).toContain("runUntilSuccess");
+    expect(identityAndRestore).toContain("BOOT_ENTRYPOINTS.systemConfigRestore");
+    expect(identityAndRestore).toContain("BOOT_ENTRYPOINTS.configuredUserBootstrap");
+    expect(identityAndRestore).toContain("deps.sleep(retryDelayMs");
   });
 
   it("restores the user PostgreSQL identity before OpenClaw", () => {
-    const hydrateIdx = entrypoint.indexOf("configured-user-bootstrap.ts");
-    const runtimeRestoreIdx = entrypoint.indexOf("isolated-runtime-state-restore.ts");
-    const supervisorIdx = entrypoint.indexOf("supervise_runner surge-openclaw-supervisor");
-
+    const hydrateIdx = identityAndRestore.indexOf("BOOT_ENTRYPOINTS.configuredUserBootstrap");
+    const runtimeRestoreIdx = identityAndRestore.indexOf("BOOT_ENTRYPOINTS.isolatedRuntimeStateRestore");
     expect(runtimeRestoreIdx).toBeGreaterThan(hydrateIdx);
-    expect(runtimeRestoreIdx).toBeLessThan(supervisorIdx);
+    expect(bootIndex.indexOf("restoreOrSeedRuntimeState")).toBeLessThan(
+      bootIndex.indexOf("startOpenClawRuntime"),
+    );
   });
 
   it("lands recorded PostgreSQL agent anchors after the runtime-state restore and before OpenClaw", () => {
-    const runtimeRestoreIdx = entrypoint.indexOf("isolated-runtime-state-restore.ts");
-    const anchorIdx = entrypoint.indexOf("agent-anchor-restore.ts");
-    const supervisorIdx = entrypoint.indexOf("supervise_runner surge-openclaw-supervisor");
-
+    const runtimeRestoreIdx = identityAndRestore.indexOf("BOOT_ENTRYPOINTS.isolatedRuntimeStateRestore");
+    const anchorIdx = identityAndRestore.indexOf("BOOT_ENTRYPOINTS.agentAnchorRestore");
     expect(anchorIdx).toBeGreaterThan(runtimeRestoreIdx);
-    expect(anchorIdx).toBeLessThan(supervisorIdx);
-    expect(entrypoint).toMatch(/until "\$TSX" \/octogee\/scripts\/entrypoints\/agent-anchor-restore\.ts/);
+    expect(bootIndex.indexOf("restoreOrSeedRuntimeState")).toBeLessThan(
+      bootIndex.indexOf("startOpenClawRuntime"),
+    );
   });
 
   it("starts the probed runner plane only after the actual OpenClaw process", () => {
-    const restoreIdx = entrypoint.indexOf("system-config-restore.ts");
-    const openclawIdx = entrypoint.indexOf("openclaw gateway run");
-    const fleetControllerIdx = entrypoint.indexOf("supervise_runner fleet-controller");
-
-    expect(fleetControllerIdx).toBeGreaterThan(restoreIdx);
-    expect(fleetControllerIdx).toBeGreaterThan(openclawIdx);
+    const restoreIdx = bootIndex.indexOf("restoreOrSeedRuntimeState");
+    const openclawIdx = bootIndex.indexOf("startOpenClawRuntime");
+    const auxIdx = bootIndex.indexOf("startAuxiliaryRunners");
+    expect(auxIdx).toBeGreaterThan(restoreIdx);
+    expect(auxIdx).toBeGreaterThan(openclawIdx);
     expect(gatewayDeployment).toMatch(/startupProbe:[\s\S]*?path:\s*\/startup-ready[\s\S]*?port:\s*\{\{ \.Values\.env\.fleetControllerPort/);
     expect(gatewayValues).toMatch(
       /startup:\s+initialDelaySeconds:\s*15\s+periodSeconds:\s*10\s+failureThreshold:\s*60/,
@@ -207,215 +254,177 @@ describe("gateway/entrypoint.sh — identity-pure boot (GATEWAY-SIMPLE-ROLL-SPEC
   });
 
   it("prepares canonical plugin roots before Native startup", () => {
-    const restoreIdx = entrypoint.indexOf("system-config-restore.ts");
-    const hydrateIdx = entrypoint.indexOf("configured-user-bootstrap.ts");
-    const pluginRootsIdx = entrypoint.indexOf(
-      "Prepare canonical plugin roots",
-    );
-    const watcherIdx = entrypoint.indexOf("supervise_runner system-config-watch");
-    const openclawIdx = entrypoint.indexOf("openclaw gateway run");
+    const restoreIdx = bootIndex.indexOf("restoreOrSeedRuntimeState");
+    const pluginRootsIdx = bootIndex.indexOf("prepareCanonicalPluginRoots");
+    const openclawIdx = bootIndex.indexOf("startOpenClawRuntime");
+    const auxIdx = bootIndex.indexOf("startAuxiliaryRunners");
 
     expect(pluginRootsIdx).toBeGreaterThan(restoreIdx);
-    expect(pluginRootsIdx).toBeGreaterThan(hydrateIdx);
-    expect(pluginRootsIdx).toBeLessThan(watcherIdx);
     expect(pluginRootsIdx).toBeLessThan(openclawIdx);
-    expect(entrypoint).toMatch(/for runtime_name in npm extensions/);
-    expect(entrypoint).toMatch(/\.git\/info\/exclude/);
-    expect(entrypoint).toMatch(/git -C "\$OPENCLAW_CONFIG_DIR" ls-files/);
-    expect(entrypoint).toMatch(/mktemp -d/);
-    expect(entrypoint).toMatch(/mv "\$runtime_root" "\$RUNTIME_ROOT_QUARANTINE\//);
-    expect(entrypoint).not.toMatch(/rm -rf "\$OPENCLAW_CONFIG_DIR\//);
+    expect(pluginRootsIdx).toBeLessThan(auxIdx);
+    expect(workspaceFs).toContain('CANONICAL_RUNTIME_ROOTS = ["npm", "extensions"]');
+    expect(workspaceFs).toContain('".git", "info", "exclude"');
+    expect(workspaceFs).toContain('"ls-files"');
+    expect(workspaceFs).toContain("deps.fs.mkdtemp");
+    expect(workspaceFs).toContain("deps.fs.rename(runtimeRoot");
+    expect(workspaceFs).not.toMatch(/deps\.fs\.rm\(runtimeRoot/);
   });
 
   it("keeps one supervised config watcher for isolated gateways", () => {
-    expect(entrypoint).toMatch(/supervise_runner\s+system-config-watch\s+5000\s+"\$TSX"/);
-    expect(entrypoint.match(/supervise_runner\s+system-config-watch/g)).toHaveLength(1);
-    const watcherIdx = entrypoint.indexOf("supervise_runner system-config-watch");
-    const guard = entrypoint.slice(entrypoint.lastIndexOf("if [", watcherIdx), watcherIdx);
-    expect(guard).toMatch(/"\$GATEWAY_CLASS_EFFECTIVE" = "isolated"/);
+    expect(processSupervisor.match(/name:\s*"system-config-watch"/g)).toHaveLength(1);
+    expect(processSupervisor).toContain("BOOT_ENTRYPOINTS.systemConfigWatch");
   });
 
   it("claims the user identity before any owner-scoped pre-boot step and never boots unclaimed", () => {
-    const identityBlock = entrypoint.slice(entrypoint.indexOf("# ── User identity"), entrypoint.indexOf('GIT_SSH_HOST="'));
-    expect(identityBlock).toMatch(/identity_status" -eq 2 \]; then\s+log "FATAL/);
-    expect(identityBlock).not.toMatch(/-eq 3/);
-    expect(entrypoint).not.toMatch(/STANDBY|OVERLAY_GATE|await-overlay/);
-    const restoreIdx = entrypoint.indexOf("system-config-restore.ts");
-    expect(entrypoint.slice(entrypoint.lastIndexOf("if [", restoreIdx), restoreIdx)).toMatch(/"\$GATEWAY_CLASS_EFFECTIVE" != "shared"/);
-    for (const userOnly of ["clean-user-project-placeholders.ts", "IdentityFile", "mark-overlay-applied"]) {
-      const idx = entrypoint.indexOf(userOnly);
-      expect(entrypoint.slice(entrypoint.lastIndexOf("if [", idx), idx), userOnly).toMatch(/"\$GATEWAY_CLASS_EFFECTIVE" = "isolated"/);
-    }
-    for (const runner of ["github-cli-auth-hydrate.ts", "isolated-toolchain-hydrator.ts", "system-config-watch.ts"]) {
-      const idx = entrypoint.indexOf(`/octogee/scripts/entrypoints/${runner}`);
-      expect(entrypoint.slice(entrypoint.lastIndexOf("\n", idx), idx), runner).toMatch(/supervise_runner \S+ \d+ "\$TSX" $/);
-    }
+    expect(identityAndRestore).toContain("IDENTITY_FATAL_EXIT = 2");
+    expect(allBootSources).not.toMatch(/STANDBY|OVERLAY_GATE|await-overlay/);
+    expect(bootIndex.indexOf("resolveUserIdentity")).toBeLessThan(
+      bootIndex.indexOf("cleanUserProjectPlaceholders"),
+    );
+    expect(bootIndex.indexOf("resolveUserIdentity")).toBeLessThan(
+      bootIndex.indexOf("writeGiteaSshConfig"),
+    );
+    expect(bootIndex.indexOf("resolveUserIdentity")).toBeLessThan(
+      bootIndex.indexOf("restoreOrSeedRuntimeState"),
+    );
   });
 
   it("stamps a claimed boot's overlay after its config is composed and before OpenClaw starts", () => {
-    const stampIdx = entrypoint.indexOf("user-claim.ts mark-overlay-applied");
-    expect(stampIdx).toBeGreaterThan(entrypoint.lastIndexOf('node "$CLASS_POLICY"'));
-    expect(stampIdx).toBeGreaterThan(entrypoint.indexOf("ensure-configured-agent-runtime-dirs.ts"));
-    expect(stampIdx).toBeLessThan(entrypoint.indexOf("supervise_runner surge-openclaw-supervisor"));
+    const runtimeDirsIdx = preBootConfig.indexOf("BOOT_ENTRYPOINTS.ensureConfiguredAgentRuntimeDirs");
+    const markIdx = preBootConfig.indexOf("mark-overlay-applied");
+    expect(markIdx).toBeGreaterThan(runtimeDirsIdx);
+    expect(bootIndex.indexOf("runPreBootConfigPatches")).toBeLessThan(
+      bootIndex.indexOf("startOpenClawRuntime"),
+    );
   });
 
   it("starts OpenClaw before the durable watcher and auxiliary runners", () => {
-    const watcherIdx = entrypoint.indexOf("supervise_runner system-config-watch");
-    const fleetIdx = entrypoint.indexOf("supervise_runner fleet-controller");
-    const openclawIdx = entrypoint.indexOf("openclaw gateway run");
-    expect(watcherIdx).toBeGreaterThan(openclawIdx);
-    expect(fleetIdx).toBeGreaterThan(openclawIdx);
-    expect(entrypoint).toContain("OpenClaw gateway healthy; starting auxiliary runners");
+    expect(bootIndex.indexOf("startAuxiliaryRunners")).toBeGreaterThan(
+      bootIndex.indexOf("startOpenClawRuntime"),
+    );
+    expect(processSupervisor).toContain("OpenClaw gateway healthy; starting auxiliary runners");
   });
 
   it("delegates the user OpenClaw process to the hold-capable surge supervisor", () => {
-    const supervisorIdx = entrypoint.indexOf("supervise_runner surge-openclaw-supervisor");
-    const directStartIdx = entrypoint.indexOf("openclaw gateway run");
+    const supervisorIdx = processSupervisor.indexOf('name: "surge-openclaw-supervisor"');
+    const directStartIdx = processSupervisor.indexOf('"gateway", "run", "--bind", "lan", "--port", "18789"');
     expect(supervisorIdx).toBeGreaterThan(-1);
-    const branchIdx = entrypoint.lastIndexOf('if [ "$GATEWAY_CLASS_EFFECTIVE" = "isolated" ]; then', supervisorIdx);
-    expect(branchIdx).toBeGreaterThan(-1);
-    const nearestGuard = entrypoint.lastIndexOf("if [", supervisorIdx);
-    expect(nearestGuard, "every user boot starts the supervisor").toBe(branchIdx);
-    expect(supervisorIdx).toBeLessThan(directStartIdx);
-    const userBranch = entrypoint.slice(supervisorIdx, directStartIdx);
-    expect(userBranch).not.toMatch(/until curl/);
-    expect(entrypoint).not.toContain("OPENCLAW_SKIP_CHANNELS");
+    expect(directStartIdx).toBeGreaterThan(supervisorIdx);
+    const userBranch = processSupervisor.slice(supervisorIdx, directStartIdx);
+    expect(userBranch).not.toContain("waitForSharedOpenClawHealthy");
+    expect(allBootSources).not.toContain("OPENCLAW_SKIP_CHANNELS");
   });
 
   it("does not launch OpenClaw validation, Doctor, checkpoint, or session migration CLIs during boot", () => {
-    expect(entrypoint).not.toContain("openclaw config validate");
-    expect(entrypoint).not.toContain("openclaw secrets audit");
-    expect(entrypoint).not.toContain("openclaw doctor");
-    expect(entrypoint).not.toContain("system-config-checkpoint.ts");
-    expect(entrypoint).not.toContain("OPENCLAW_SESSION_SQLITE_MIGRATION_MODE");
+    expect(allBootSources).not.toContain("openclaw config validate");
+    expect(allBootSources).not.toContain("openclaw secrets audit");
+    expect(allBootSources).not.toContain("openclaw doctor");
+    expect(allBootSources).not.toContain("system-config-checkpoint.ts");
+    expect(allBootSources).not.toContain("OPENCLAW_SESSION_SQLITE_MIGRATION_MODE");
   });
 
   it("hardens the active config unconditionally — no role-dependent permission arms", () => {
-    const hardenBlock = entrypoint.slice(
-      entrypoint.indexOf("# ── Harden file permissions"),
-      entrypoint.indexOf("# ── Project immutable plugin extensions"),
-    );
-    expect(hardenBlock).toMatch(/chmod 600 "\$OPENCLAW_CONFIG_PATH"/);
-    expect(hardenBlock).not.toMatch(/SYSTEM_CONFIG_BOOT_ROLE/);
-    expect(hardenBlock).not.toMatch(/FATAL/);
+    expect(preBootConfig).toContain("deps.fs.chmod(options.openclawConfigPath, 0o600)");
+    expect(preBootConfig).toContain('deps.log("File permissions hardened")');
+    expect(preBootConfig).not.toMatch(/SYSTEM_CONFIG_BOOT_ROLE/);
   });
 
   it("runs pre-boot env patches without requiring the removed Firebase SA key", () => {
-    const prebootBlock = entrypoint.slice(
-      entrypoint.indexOf("Pre-boot: sync env/runtime config"),
-      entrypoint.indexOf("Start OpenClaw before auxiliary runners"),
-    );
-    expect(prebootBlock).toMatch(/OPENCLAW_CONFIG_PATH/);
-    expect(prebootBlock).not.toMatch(/SA_KEY_PATH/);
-    expect(prebootBlock).not.toMatch(/octogee-test-sa-key\.json/);
+    expect(preBootConfig).toContain("BOOT_ENTRYPOINTS.preBootConfig");
+    expect(allBootSources).not.toMatch(/SA_KEY_PATH/);
+    expect(allBootSources).not.toMatch(/octogee-test-sa-key\.json/);
   });
 });
 
-describe("gateway/entrypoint.sh — isolated-only user runtime", () => {
+describe("gateway-boot — isolated-only user runtime", () => {
   it("rejects retired user gateway classes and profiles", () => {
-    expect(entrypoint).toMatch(/shared\|isolated/);
-    expect(entrypoint).toMatch(/GATEWAY_CLASS must be shared or isolated/);
-    expect(entrypoint).toMatch(/GATEWAY_PROFILE must be standard or isolated/);
-    expect(entrypoint).not.toMatch(/shared\|user\|operator|standard\|user\|operator/);
+    expect(envAndClass).toContain("GATEWAY_CLASS must be shared or isolated");
+    expect(envAndClass).toContain("GATEWAY_PROFILE must be standard or isolated");
+    expect(allBootSources).not.toMatch(/shared\|user\|operator|standard\|user\|operator/);
   });
 
   it("loads the native-agent bootstrap only for isolated gateways without weakening Agent policy", () => {
-    const stamperRegion = entrypoint.match(
-      /[\s\S]{0,200}stamp-claude-first-run\.mjs[\s\S]{0,250}/,
-    )?.[0];
-    expect(stamperRegion).toMatch(/GATEWAY_CLASS_EFFECTIVE[\s\S]*= "isolated"[\s\S]*-f/);
-    expect(entrypoint).not.toMatch(/apply-isolated-codex-sandbox\.mjs/);
-    expect(entrypoint).not.toMatch(/apply-operator-codex-sandbox\.mjs/);
-    expect(entrypoint).not.toMatch(/operator\.env/);
+    expect(processSupervisor).toMatch(
+      /gatewayClass === GATEWAY_CLASS_ISOLATED && deps\.fs\.isFile\(deps\.paths\.stampClaudeFirstRun\)/,
+    );
+    expect(allBootSources).not.toMatch(/apply-isolated-codex-sandbox\.mjs/);
+    expect(allBootSources).not.toMatch(/apply-operator-codex-sandbox\.mjs/);
+    expect(allBootSources).not.toMatch(/operator\.env/);
   });
 
   it("converges user GitHub auth and defers native runtime stamping", () => {
-    const healthyIdx = entrypoint.indexOf("OpenClaw gateway healthy");
-    const fleetIdx = entrypoint.indexOf("supervise_runner fleet-controller");
-    const stamperIdx = entrypoint.indexOf("stamp-claude-first-run.mjs");
-    expect(entrypoint).toContain("supervise_runner github-cli-auth");
-    expect(entrypoint).toContain("github-cli-auth-hydrate.ts");
-    expect(fleetIdx).toBeGreaterThan(healthyIdx);
-    expect(stamperIdx).toBeGreaterThan(healthyIdx);
+    expect(processSupervisor).toContain('name: "github-cli-auth"');
+    expect(bootTypes).toContain("/octogee/scripts/entrypoints/github-cli-auth-hydrate.ts");
+    expect(processSupervisor.indexOf("stampClaudeFirstRun")).toBeGreaterThan(
+      processSupervisor.indexOf("OpenClaw gateway healthy"),
+    );
   });
 });
 
-describe("gateway/entrypoint.sh — supervised in-pod runners + metrics", () => {
+describe("gateway-boot — supervised in-pod runners + metrics", () => {
   it("routes only non-code auxiliary runners through supervise-runner on user gateways", () => {
-    const runners: Record<string, string> = {
-      "fleet-controller": "5000",
-      "byosub-syncback": "30000",
-      "isolated-toolchain-hydrator": "30000",
-    };
-    for (const [runner, restartDelayMs] of Object.entries(runners)) {
-      expect(entrypoint).toMatch(
-        new RegExp(`supervise_runner\\s+${runner}\\s+${restartDelayMs}\\b`),
+    const runners: Array<[string, string]> = [
+      ["fleet-controller", "5_000"],
+      ["byosub-syncback", "30_000"],
+      ["isolated-toolchain-hydrator", "30_000"],
+    ];
+    for (const [runner, restartDelay] of runners) {
+      expect(processSupervisor).toMatch(
+        new RegExp(`name:\\s*"${runner}",\\s*restartDelayMs:\\s*${restartDelay}`),
       );
     }
   });
 
   it("does not start the Firebase-backed local provisioner in gateway pods", () => {
-    expect(entrypoint).not.toMatch(/supervise_runner\s+provisioner\b/);
-    expect(entrypoint).not.toMatch(/entrypoints\/local-provisioner\.ts/);
+    expect(allBootSources).not.toMatch(/name:\s*"provisioner"/);
+    expect(allBootSources).not.toMatch(/entrypoints\/local-provisioner\.ts/);
   });
 
   it("never starts site-build-api inside the credential-bearing gateway container", () => {
-    expect(entrypoint).not.toMatch(/supervise_runner\s+site-build\b/);
-    expect(entrypoint).toContain("site-build-api disabled");
+    expect(allBootSources).not.toMatch(/name:\s*"site-build"/);
+    expect(processSupervisor).toContain("site-build-api disabled");
   });
 
   it("never starts the retired in-gateway preview proxy", () => {
-    expect(entrypoint).not.toMatch(/supervise_runner\s+preview-proxy\b/);
+    expect(allBootSources).not.toMatch(/name:\s*"preview-proxy"/);
   });
 
   it("starts the always-on runner-metrics-exporter", () => {
-    expect(entrypoint).toMatch(/runner-metrics-exporter\.ts/);
+    expect(bootTypes).toContain("/octogee/scripts/entrypoints/runner-metrics-exporter.ts");
+    expect(processSupervisor).toContain("startMetricsExporter");
   });
 
-  it("supervise_runner keeps a thin guard so a dead supervisor restarts", () => {
-    const fnRegion = entrypoint.slice(
-      entrypoint.indexOf("supervise_runner() {"),
-      entrypoint.indexOf("supervise_runner fleet-controller"),
-    );
-    expect(fnRegion).toMatch(/while true/);
-    expect(fnRegion).toMatch(/\$SUPERVISE/);
-    expect(fnRegion).toMatch(/--restart-delay-ms=\$\{_restart_delay_ms\}/);
-    expect(entrypoint).toMatch(/SUPERVISE=[^\n]*supervise-runner\.ts/);
+  it("superviseRunner keeps a thin guard so a dead supervisor restarts", () => {
+    expect(processSupervisor).toContain("BOOT_ENTRYPOINTS.superviseRunner");
+    expect(processSupervisor).toContain("--restart-delay-ms=${spec.restartDelayMs}");
+    expect(processSupervisor).toContain("while (!shuttingDown)");
   });
 
-  it("forwards SIGTERM to the process group and joins OpenClaw before returning its status", () => {
-    const shutdownIdx = entrypoint.indexOf("shutdown() {");
-    const trapIdx = entrypoint.indexOf("trap shutdown TERM INT");
-    const fleetIdx = entrypoint.indexOf("supervise_runner fleet-controller");
-    const shutdown = entrypoint.slice(shutdownIdx, trapIdx);
-    expect(shutdown).toMatch(/kill -TERM 0/);
-    const wait = 'wait "$OPENCLAW_PID" || _shutdown_status=$?';
-    const exit = 'exit "$_shutdown_status"';
-    expect(shutdown).toContain(wait);
-    expect(shutdown).toContain(exit);
-    expect(shutdown.indexOf(wait)).toBeLessThan(shutdown.indexOf(exit));
-    expect(trapIdx).toBeLessThan(fleetIdx);
-    expect(entrypoint.match(/trap shutdown TERM INT/g)).toHaveLength(1);
+  it("forwards SIGTERM to children and joins OpenClaw before returning its status", () => {
+    expect(processSupervisor).toContain('deps.signals.on("SIGTERM", onSignal)');
+    expect(processSupervisor).toContain('deps.signals.on("SIGINT", onSignal)');
+    expect(processSupervisor).toContain("primary.waitForExit().then((code) => resolveShutdown(code))");
     expect(gatewayDeployment).toMatch(/kind:\s*Deployment/);
     expect(gatewayDeployment).not.toMatch(/restartPolicy:\s*(?:Never|OnFailure)/);
   });
 });
 
-describe("gateway/entrypoint.sh — a dead OpenClaw process exits the shared container", () => {
+describe("gateway-boot — a dead OpenClaw process exits the shared container", () => {
   it("waits on the OpenClaw PID after the runners start and leaves isolated pods on the supervisor", () => {
-    const tail = entrypoint.slice(entrypoint.indexOf("supervise_runner byosub-syncback"));
-    expect(tail).toMatch(/if \[ "\$GATEWAY_CLASS_EFFECTIVE" = "shared" \]; then\s+exit_when_openclaw_dies "\$OPENCLAW_PID"\s+else\s+wait\s+fi/);
-    expect(entrypoint.slice(0, entrypoint.indexOf("supervise_runner fleet-controller")))
-      .toContain("exit_when_openclaw_dies() {");
+    expect(processSupervisor).toContain("exitWhenOpenClawDies(deps, supervisor, openclaw)");
+    expect(bootIndex.indexOf("awaitLifecycleExit")).toBeGreaterThan(
+      bootIndex.indexOf("startAuxiliaryRunners"),
+    );
   });
 
   it("runs the same pre-stop flush the kubelet path runs before exiting", () => {
-    expect(entrypoint).toMatch(/PRESTOP_FLUSH="timeout 10s \$TSX \/octogee\/scripts\/entrypoints\/prestop-flush\.ts"/);
-    expect(exitWhenOpenClawDiesFunction()).toMatch(/\$PRESTOP_FLUSH \|\| log/);
+    expect(bootTypes).toContain("DEFAULT_PRESTOP_FLUSH_TIMEOUT_MS = 10_000");
+    expect(bootTypes).toContain("/octogee/scripts/entrypoints/prestop-flush.ts");
+    expect(processSupervisor).toContain("BOOT_ENTRYPOINTS.prestopFlush");
     expect(gatewayDeployment).toMatch(/timeout \{\{ \.Values\.preStopFlush\.timeoutSeconds \| default 10 \}\}s [^\n]*prestop-flush\.ts/);
   });
 
-  describe("exit_when_openclaw_dies (POSIX sh harness)", () => {
+  describe("exitWhenOpenClawDies (child-process harness)", () => {
     it("exits the container with OpenClaw's status after logging FATAL and flushing", () => {
       const run = runExitWhenOpenClawDies({ childExit: "kill -ABRT $$", flushExit: 0 });
       expect(run.status).toBe(134);
@@ -439,44 +448,41 @@ describe("gateway/entrypoint.sh — a dead OpenClaw process exits the shared con
   });
 });
 
-function exitWhenOpenClawDiesFunction(): string {
-  const start = entrypoint.indexOf("exit_when_openclaw_dies() {");
-  expect(start).toBeGreaterThan(-1);
-  const end = entrypoint.indexOf("\n}\n", start);
-  return entrypoint.slice(start, end + 3);
-}
+const EXIT_WHEN_OPENCLAW_DIES_HARNESS = `
+import { pathToFileURL } from "node:url";
+const mod = await import(pathToFileURL(process.argv[1]).href);
+const env = { ...process.env };
+const deps = mod.createDefaultBootDeps({
+  env,
+  paths: { ...mod.createDefaultBootPaths(env), bundledRunner: env.TEST_FLUSH_RUNNER },
+  log: (msg) => console.log("[entrypoint] " + msg),
+});
+const supervisor = mod.createProcessSupervisor(deps);
+const child = deps.spawn.spawnBackground("/bin/sh", ["-c", env.TEST_CHILD_EXIT], { env });
+supervisor.trackChild(child);
+supervisor.setPrimaryOpenClaw(child);
+const status = await mod.exitWhenOpenClawDies(deps, supervisor, child);
+supervisor.dispose();
+process.exit(status);
+`;
 
 function runExitWhenOpenClawDies(input: { childExit: string; flushExit: number }) {
   const dir = mkdtempSync(path.join(tmpdir(), "openclaw-exit-"));
-  const flush = path.join(dir, "flush.sh");
-  writeFileSync(flush, `#!/bin/sh\necho flush-ran\nexit ${input.flushExit}\n`, { mode: 0o755 });
-  const harness = path.join(dir, "harness.sh");
-  writeFileSync(
-    harness,
-    [
-      "#!/bin/sh",
-      "set -e",
-      'log() { echo "[entrypoint] $*"; }',
-      `PRESTOP_FLUSH="${flush}"`,
-      exitWhenOpenClawDiesFunction(),
-      `sh -c '${input.childExit}' &`,
-      "OPENCLAW_PID=$!",
-      "sleep 0.2",
-      'exit_when_openclaw_dies "$OPENCLAW_PID"',
-      'echo "unreachable"',
-    ].join("\n"),
-    { mode: 0o755 },
-  );
-  const result = spawnSync("bash", ["-c", 'set -m; sh "$1" & wait $!', "_", harness], {
-    encoding: "utf8",
-    timeout: 10_000,
-  });
-  expect(result.stdout).not.toContain("unreachable");
-  return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+  try {
+    const flush = path.join(dir, "flush.sh");
+    writeFileSync(flush, `#!/bin/sh\necho flush-ran\nexit ${input.flushExit}\n`, { mode: 0o755 });
+    const result = runTsxEval(EXIT_WHEN_OPENCLAW_DIES_HARNESS, {
+      ...process.env,
+      TEST_FLUSH_RUNNER: flush,
+      TEST_CHILD_EXIT: input.childExit,
+    });
+    return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 describe("gateway-supervisor/entrypoints/provisioner.ts — db-less local persistence loops", () => {
-
   it("keeps brokered GCS blob sync wired into the live gateway controller", () => {
     expect(fleetController).toMatch(/blobSyncAllWithOptions/);
     expect(fleetController).toMatch(/createBrokeredBlobStore/);
@@ -496,10 +502,10 @@ describe("per-user control identity — pod token stays out of the OpenClaw proc
   );
 
   it("exports the in-pod relay credential under its own name before OpenClaw starts", () => {
-    const relayExport = entrypoint.indexOf('export OCTOGEE_POD_RELAY_TOKEN="$OPENCLAW_GATEWAY_TOKEN"');
-    const openClawStart = entrypoint.indexOf("openclaw gateway run");
-    expect(relayExport).toBeGreaterThan(-1);
-    expect(relayExport).toBeLessThan(openClawStart);
+    expect(envAndClass).toContain("deps.env.OCTOGEE_POD_RELAY_TOKEN = deps.env.OPENCLAW_GATEWAY_TOKEN");
+    expect(bootIndex.indexOf("configureRuntimeEnv")).toBeLessThan(
+      bootIndex.indexOf("startOpenClawRuntime"),
+    );
   });
 
   it("spawns the user OpenClaw process through the identity-aware environment filter", () => {

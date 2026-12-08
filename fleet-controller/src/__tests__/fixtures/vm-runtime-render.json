@@ -406,7 +406,7 @@
         },
         {
          "name": "MM_SITE_URL",
-         "value": "https://mattermost-test.octogee.com"
+         "value": "https://mattermost-test.example.com"
         },
         {
          "name": "MM_INTERACTIONS_CALLBACK_BASE_URL",
@@ -426,11 +426,11 @@
         },
         {
          "name": "API_PUBLIC_URL",
-         "value": "https://api-test.octogee.com"
+         "value": "https://api-test.example.com"
         },
         {
          "name": "APP_URL",
-         "value": "https://app-test.octogee.com"
+         "value": "https://app-test.example.com"
         },
         {
          "name": "OPENCLAW_LOG_LEVEL",
@@ -696,11 +696,11 @@
         },
         {
          "name": "OCTOGEE_ALLOWED_WS_ORIGINS",
-         "value": "https://app-test.octogee.com,https://app-octogee-test.web.app"
+         "value": "https://app-test.example.com,https://app-octogee-test.web.app"
         },
         {
          "name": "GITEA_PUBLIC_BASE_URL",
-         "value": "https://git-test.octogee.com"
+         "value": "https://git-test.example.com"
         },
         {
          "name": "AGENT_CONTROL_ROUTER_PUBLIC_KEY",
@@ -735,11 +735,11 @@
         },
         {
          "name": "API_PUBLIC_URL",
-         "value": "https://api-test.octogee.com"
+         "value": "https://api-test.example.com"
         },
         {
          "name": "APP_URL",
-         "value": "https://app-test.octogee.com"
+         "value": "https://app-test.example.com"
         },
         {
          "name": "FIREBASE_PROJECT_ID",

@@ -222,6 +222,7 @@ function importRepoContext(slug: string, request: ImportRepoRequest, blobStore?:
       provider: "gitea",
       org: workspaceGiteaOrg(slug),
       repoName: workspaceRepoName(),
+      repository: { kind: "workspace" },
       gcsPrefix: `customers/${slug}`,
       blobStore,
       sudoUser: `ws-${slug}`,

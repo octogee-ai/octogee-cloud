@@ -108,16 +108,17 @@ describe("mountClusterRoutes", () => {
     expect(useCalls(app, "/api/auth/mattermost")[0].handlers).toEqual([mattermostMintRoutes]);
   });
 
-  it("keeps internal cluster routes as the final mount tail", () => {
+  it("leaves the workspace commit to the gateway edge, which holds the working tree, and mounts no internal route", () => {
     const app = recordingApp();
 
     mountClusterRoutes(app);
 
-    const tail = app.calls.slice(-1).map((c) => c.path);
-    expect(tail).toEqual(["/internal/workspace"]);
+    const paths = app.calls.map((c) => c.path);
+    expect(paths).not.toContain("/internal/workspace");
+    expect(paths.filter((path) => path.startsWith("/internal/"))).toEqual([]);
   });
 
-  it("mounts injected product routes after the platform table and before the internal tail", () => {
+  it("mounts injected product routes last, after the platform table", () => {
     const app = recordingApp();
     const billing = Router();
     const posts = Router();
@@ -125,7 +126,7 @@ describe("mountClusterRoutes", () => {
     mountClusterRoutes(app, { productRoutes: [["/api/billing", billing], ["/api/posts", posts]] });
 
     const paths = app.calls.map((c) => c.path);
-    expect(paths.slice(-3)).toEqual(["/api/billing", "/api/posts", "/internal/workspace"]);
+    expect(paths.slice(-2)).toEqual(["/api/billing", "/api/posts"]);
     expect(useCalls(app, "/api/billing")[0].handlers).toEqual([billing]);
     expect(paths.indexOf("/api/voice")).toBeLessThan(paths.indexOf("/api/billing"));
   });
@@ -178,7 +179,7 @@ describe("mountClusterRoutes", () => {
       "/api/connect",
       "/api/builder",
       "/api/voice",
-      "/internal/workspace",
+      "/api/project-home",
     ]);
   });
 });

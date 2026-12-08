@@ -1,4 +1,4 @@
-import type { FleetBrokerProjectAgent } from "@octogee/shared/types/fleet-broker";
+import type { FleetBrokerProjectAgent, FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import type { UserSnapshot } from "./user-lifecycle.js";
 import type { MattermostTokenSecret } from "./platform-state/secrets.js";
 import type { PlatformStateRepositories } from "./platform-state/store.js";
@@ -23,5 +23,5 @@ export interface ByotSnapshotProjection {
 export declare function readAgentModelSelections(users: Pick<UserRepositories, "agentModels">, uid: string): Promise<AgentModelSelections>;
 export declare function byotSnapshotProjection(credential: ModelCredentialRecord | null, agentModels: AgentModelSelections): ByotSnapshotProjection;
 export declare function readByotSnapshotProjection(users: Pick<UserRepositories, "agentModels" | "modelCredentials">, uid: string): Promise<ByotSnapshotProjection>;
-export declare function mapUserDocToSnapshot(uid: string, data: Record<string, unknown>, channels: UserSnapshot["channels"]): UserSnapshot;
+export declare function mapUserDocToSnapshot(uid: string, data: Record<string, unknown>, channels: UserSnapshot["channels"]): UserSnapshot & Pick<FleetBrokerUserSnapshot, "resolvedPolicy" | "contextFilePolicy">;
 export { snapshotConfigFingerprint } from "./broker-snapshot-fingerprint.js";

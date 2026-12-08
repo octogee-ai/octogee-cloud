@@ -1,3 +1,4 @@
+import { builderHasDurableReleaseSelection, builderHasPreparedRebuildDestination, EnvironmentBuilderRolloutConflictError } from "./environment-builder-rollout.js";
 import { isDeepStrictEqual } from "node:util";
 import { isGatewayDesiredDoc, isReleasePayload, releasePayloadHash, } from "@octogee/shared/types/gateway-releases";
 import { projectGatewayMutableConfigForGateway, } from "@octogee/shared/types/gateway-mutable-config";
@@ -82,13 +83,34 @@ function releasePayloadFor(args) {
 export async function appendGatewayRelease(store, args) {
     return store.transaction({ label: "gateway-release.append" }, async (transaction) => {
         const current = currentRootForAppend(await transaction.gateways.roots.get(args.gateway.gatewayId), args);
+        const payload = releasePayloadFor(args);
+        if (args.environmentBuilderOwnerUid) {
+            await assertEnvironmentBuilderRolloutAllowed(transaction, current, args.environmentBuilderOwnerUid, payload, args.now);
+        }
         await assertGatewayRuntimeMutationUnfencedInStore(transaction, args.gateway.gatewayId);
         const release = current.latestRelease + 1;
         await assertStoredReleaseIsNew(transaction, args.gateway.gatewayId, release);
-        const payload = releasePayloadFor(args);
         const operationId = await appendStoredGatewayRelease(transaction, args, { release, payload });
         return { release, operationId };
     });
+}
+async function assertEnvironmentBuilderRolloutAllowed(transaction, current, ownerUid, target, now) {
+    if (current.gatewayClass !== "isolated" || current.ownerUid !== ownerUid) {
+        throw new EnvironmentBuilderRolloutConflictError("Builder rollout owner has changed");
+    }
+    if (await builderHasDurableReleaseSelection(transaction, ownerUid)) {
+        throw new EnvironmentBuilderRolloutConflictError("Builder has an accepted durable release selection");
+    }
+    if (await builderHasPreparedRebuildDestination(transaction, ownerUid, current.gatewayId, now)) {
+        throw new EnvironmentBuilderRolloutConflictError("Builder has a prepared durable rebuild destination");
+    }
+    if (current.liveRelease === null || !target.openclawSourceSha)
+        return;
+    const live = await transaction.gateways.releases.get(current.gatewayId, current.liveRelease);
+    if (isReleasePayload(live?.payload) && live.payloadHash === releasePayloadHash(live.payload) &&
+        live.payload.openclawSourceSha && live.payload.openclawSourceSha !== target.openclawSourceSha) {
+        throw new EnvironmentBuilderRolloutConflictError("Changing the OpenClaw build on an existing Builder requires durable rebuild");
+    }
 }
 function rolloutOperation(args, release, payload) {
     return {
@@ -99,7 +121,9 @@ function rolloutOperation(args, release, payload) {
         createdAt: args.now,
         startedAt: null,
         completedAt: null,
-        input: rolloutOperationInput(args.gateway.gatewayId, release, gatewayArtifactFromReleasePayload(payload)),
+        input: { ...rolloutOperationInput(args.gateway.gatewayId, release, gatewayArtifactFromReleasePayload(payload)),
+            ...(args.environmentBuilderOwnerUid ? { uid: args.environmentBuilderOwnerUid, environmentRollout: true } : {}) },
+        ...(args.environmentBuilderOwnerUid ? { inputUid: args.environmentBuilderOwnerUid } : {}),
         steps: [],
         gatewayId: args.gateway.gatewayId,
     };

@@ -16,7 +16,7 @@ supplies the packages. The goal is to carry no patches.
 Every recut starts from the question "does upstream already do this?". A patch
 stays only for a reproduced bug or a behavior the platform depends on, and each
 one has a written removal condition. Fixes that upstream accepted are dropped
-from the overlay once the selected base contains them. So far 22 of our
+from the overlay once the selected base contains them. So far 23 of our
 pull requests have been merged upstream and many former patches are gone.
 
 For an operator this means two things. You can read every patch, because the
@@ -26,21 +26,25 @@ image, most visibly when users move between gateways.
 
 ## What octogee-cloud needs from OpenClaw
 
-These families support features the platform depends on. The table reflects
-the November 16, 2026 refresh. "No pull request" means the fix exists only in
-the overlay.
+These families support features the platform depends on. The
+[November 28 assessment](../gateway/openclaw-tarball/README.md#november-28-main-refresh)
+records the native retired-agent deletion, retained-roster config writer and
+healthy-store Doctor planning adopted in that refresh. "No pull request"
+means the fix exists only in the overlay.
 
 | Capability | octogee-cloud feature | On stock OpenClaw | Upstream | The patch can go when |
 | --- | --- | --- | --- | --- |
 | Detach an agent and reattach it on another gateway, keeping its PostgreSQL store, identity and history | Moving a user between a shared and an isolated gateway | No public transfer that keeps store identity and history; a move would recreate the agent | [#178755](https://github.com/openclaw/openclaw/pull/178755), open, needs PostgreSQL reattachment work and review. Empty recreation of retained stores ([#188350](https://github.com/openclaw/openclaw/pull/188350)) and keeping a held store apart until it is restored ([#198180](https://github.com/openclaw/openclaw/pull/198180)) are now native, both merged | Native transfer keeps namespace, history and rollback custody |
 | Keep no descriptor on a detached agent's database | Moving a user back to a shared gateway they left | Session maintenance reopens the departed agent's database and holds it until restart, so the return can fail as "still held open" | Issue [#195523](https://github.com/openclaw/openclaw/issues/195523) (config-reload variant), open; [#196215](https://github.com/openclaw/openclaw/pull/196215), open, refuses every retention and would also refuse re-creating a returning PostgreSQL agent | The selected base keeps no descriptor for a detached agent and still re-admits a returning one |
+| Authorize explicit cleanup of a retired agent store through its live cleanup owner | Retained agents can be deleted while ordinary readers stay fenced out | Native deletion supplies the cleanup journal and path checks. Shared worker admission still needs the overlay's scoped owner and lease checks before descriptor publication | No pull request | Native deletion and worker admission enforce the same owner, path and lease checks |
+| Route recognized retained cron tables through offline Doctor repair | Recovering retained agent state | Native Doctor supplies healthy-store planning. The overlay retains the offline digest and row-ID checks before conversion | No pull request | Native repair owns the retained format or that format is retired |
 | Recreate an agent during a live import onto a reused home | Moving a user back to an isolated gateway | `agents.create` fails in config preflight when the retained store is replaced | No pull request | The selected base carries an equivalent fix |
 | Refuse to retire an agent while it has unfinished outbound deliveries | Pending deliveries survive a move | Queued replies can be lost or sent from the wrong gateway | No dedicated pull request; related fix [#163685](https://github.com/openclaw/openclaw/pull/163685) merged | Native detach and deletion fence the same queue |
 | Hand over scheduled jobs with hold, export, activation, rollback and drain | Schedules move once and only once | Plain cron create and delete; no two-gateway handoff | No pull request | Native migration offers equivalent activation, rollback and drain |
 | Admit only recognized older schedule and state formats when restoring | Moving users whose data predates the current schema | Unknown partial schemas could be admitted | No pull request | Those retained input formats are retired |
 | Reload only the account that changed; leave siblings running | Adding or removing a user on a shared gateway | Unrelated accounts drain and reconnect | [#167431](https://github.com/openclaw/openclaw/pull/167431), open, needs maintainer security approval | Native scoped reload passes the same controls |
 | Strict channel stop that joins startup and cleanup and retires only removed accounts | Removing a user from a shared gateway | A hung startup or late stop can leave work running or stop a sibling | No dedicated pull request; part of the [#167431](https://github.com/openclaw/openclaw/pull/167431) area | Native proves hung-startup joins and sibling preservation |
-| Shared worker and lifecycle lease retirement with one visible deadline | Many agents on one gateway; agent removal | A failed concurrent admission can strand a shared worker and block secret reloads | No pull request | Native keeps serving leases through failed admission and refuses late authorization |
+| Lifecycle lease and reclamation deadline with one visible deadline | Many agents on one gateway; session reclamation | Worker reclamation lacks a single worker-visible monotonic deadline and can commit late | No pull request; shared-worker lease retirement ([#202277](https://github.com/openclaw/openclaw/pull/202277)) is now native and dropped | Native carries the same worker-visible absolute deadline and refuses late authorization |
 | Channel membership as an authoritative, revocable grant | Chat-channel access on a shared gateway | Native filters invite-only and linked sessions but has no authoritative empty-set sync or revocation for this policy | No pull request; native [#194791](https://github.com/openclaw/openclaw/pull/194791) (merged) covers part | Native membership methods give equivalent revocation |
 | One session per Mattermost channel that keeps reply threads | Chat-channel semantics on a shared gateway | Thread-scoped sessions only | No pull request | Native supports the option, or the platform adopts thread sessions |
 | Requester identity carried through queued work, one approval reviewer, and a separate verified creator for scheduled runs | Knowing who asked for an action when approvals are involved | Requester facts can be lost across queued or held continuations and voice consults | No pull request; earlier fix [#159396](https://github.com/openclaw/openclaw/pull/159396) merged | Native propagation passes delayed-continuation controls and exposes a verified job creator |
@@ -61,6 +65,7 @@ the overlay.
 | Dashboard participant labels | Shows who said what in the embedded dashboard | No pull request |
 | `doctor --skip-recovery-backups` | Store import and upgrade paths that already keep their own backups | No pull request |
 | SQLite worker path and config reload failure diagnostics | Name the path behind a non-regular database file, and log a failed reload's stack and cause | No pull request |
+| Lazy offline Doctor and migration-writer imports during startup | Cuts converged Gateway boot latency and pre-server RSS by deferring migration/Doctor imports until needed | [#216005](https://github.com/openclaw/openclaw/pull/216005), open |
 | npm 12.2.1 distribution patch | Packaging: dependency fixes that upstream npm does not ship yet | Not an OpenClaw change |
 | Generated schemas and test support | Describe the retained APIs above | Go with their features |
 

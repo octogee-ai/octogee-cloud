@@ -1,3 +1,4 @@
+import type { UserPolicy } from "@octogee/shared/types/user-entitlements";
 import { applyByotState, byosDefaultAgentConfigPatch, defaultAgentFullAgentList, deriveDesiredByotState, type ByotInput, type DefaultAgentModelInput, type DefaultAgentModelPatch, type HouseModelDefaultAgentModelInput } from "./byot-sync.js";
 type LegacyByotSyncUserData = Parameters<typeof deriveDesiredByotState>[0];
 type LegacyByotSystemConfig = NonNullable<LegacyByotSyncUserData["systemConfig"]>;
@@ -13,6 +14,7 @@ type ModelCredentialSystemConfig = LegacyByotSystemConfig & {
 };
 export type ModelCredentialSyncUserData = Omit<LegacyByotSyncUserData, "systemConfig"> & {
     systemConfig?: ModelCredentialSystemConfig;
+    resolvedPolicy?: UserPolicy;
 };
 export type ModelCredentialSyncInput = ByotInput;
 export type ModelCredentialDefaultAgentModelInput = DefaultAgentModelInput;

@@ -1,17 +1,52 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { runGithubCliAuthConvergence } from "../entrypoints/github-cli-auth-hydrate.js";
+import {
+  createDefaultBootDeps,
+  startOpenClawRuntime,
+  type ProcessSupervisor,
+  type SupervisedRunnerSpec,
+} from "../lib/boot-phases/index.js";
 import { GithubCliAuthError, type GithubCliAuthResult } from "../lib/github-cli-auth-hydrate.js";
 
-const repoRoot = path.resolve(__dirname, "../..");
-
 describe("User GitHub credentials", () => {
-  it("starts supervised GitHub auth convergence on every user boot before OpenClaw", () => {
-    const entrypoint = readFileSync(path.join(repoRoot, "gateway/entrypoint.sh"), "utf8");
+  it("starts supervised GitHub auth convergence on every user boot before OpenClaw", async () => {
+    const started: Array<{ kind: "runner" | "primary"; spec: SupervisedRunnerSpec }> = [];
+    const supervisor: ProcessSupervisor = {
+      shutdownSignal: new AbortController().signal,
+      isShuttingDown: () => false,
+      setPrimaryOpenClaw: vi.fn(),
+      getPrimaryOpenClaw: () => null,
+      trackChild: vi.fn(),
+      superviseRunner: (spec) => { started.push({ kind: "runner", spec }); },
+      supervisePrimaryRunner: (spec) => { started.push({ kind: "primary", spec }); },
+      startMetricsExporter: vi.fn(),
+      markExitingWithoutSignal: vi.fn(),
+      signalChildren: vi.fn(),
+      waitForShutdown: vi.fn(async () => 0),
+      dispose: vi.fn(),
+    };
+    const deps = createDefaultBootDeps({ env: { BUILD_SHA: "test-sha" }, log: vi.fn() });
 
-    expect(entrypoint).toMatch(/if \[ "\$GATEWAY_CLASS_EFFECTIVE" = "isolated" \]; then\n(?: {2}#[^\n]*\n)* {2}supervise_runner github-cli-auth 5000 "\$TSX" \/octogee\/scripts\/entrypoints\/github-cli-auth-hydrate\.ts\n/);
-    expect(entrypoint.indexOf("github-cli-auth-hydrate.ts")).toBeLessThan(entrypoint.indexOf("supervise_runner surge-openclaw-supervisor"));
+    await startOpenClawRuntime(deps, supervisor, "isolated");
+
+    expect(started).toHaveLength(2);
+    expect(started[0]).toMatchObject({
+      kind: "runner",
+      spec: {
+        name: "github-cli-auth",
+        restartDelayMs: 5_000,
+        runnerCommand: "/octogee/gateway/bundled-entrypoint-runner.sh",
+        entrypointPath: "/octogee/scripts/entrypoints/github-cli-auth-hydrate.ts",
+      },
+    });
+    expect(started[1]).toMatchObject({
+      kind: "primary",
+      spec: {
+        name: "surge-openclaw-supervisor",
+        restartDelayMs: 5_000,
+        entrypointPath: "/octogee/scripts/entrypoints/surge-openclaw-supervisor.ts",
+      },
+    });
   });
 
   it("retries failures, refreshes again, and stops on shutdown without exposing raw errors", async () => {

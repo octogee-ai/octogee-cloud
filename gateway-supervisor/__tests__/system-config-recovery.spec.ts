@@ -101,7 +101,7 @@ describe("system config accepted-head recovery", () => {
 
     expect(convergeSystemConfigToRemoteCommit({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       expectedCommit,
       env,
       gitExec,
@@ -166,7 +166,7 @@ describe("system config accepted-head recovery", () => {
 
     expect(convergeSystemConfigToRemoteCommit({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       expectedCommit: sourceCommit,
       env,
       gitExec,
@@ -207,7 +207,7 @@ describe("system config accepted-head recovery", () => {
 
     expect(convergeSystemConfigToRemoteCommit({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       expectedCommit: sourceCommit,
       env,
       gitExec,
@@ -252,7 +252,7 @@ describe("system config accepted-head recovery", () => {
 
     expect(convergeSystemConfigToRemoteCommit({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       expectedCommit: sourceCommit,
       env,
       gitExec,
@@ -304,7 +304,7 @@ describe("system config accepted-head recovery", () => {
 
     expect(convergeSystemConfigToRemoteCommit({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       expectedCommit: "--upload-pack=evil",
       env,
       gitExec,
@@ -337,7 +337,7 @@ describe("system config accepted-head recovery", () => {
 
     expect(recoverSystemConfigHead({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       env,
       gitExec: localGitExec,
       readCommitBlob: readSystemConfigCommitBlob,
@@ -379,7 +379,7 @@ describe("system config accepted-head recovery", () => {
 
     const result = recoverSystemConfigHead({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       env,
       gitExec,
       validateConfig: (candidatePath) => {
@@ -422,7 +422,7 @@ describe("system config accepted-head recovery", () => {
 
     expect(recoverSystemConfigHead({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       env,
       gitExec,
       validateConfig: () => {
@@ -444,7 +444,7 @@ describe("system config accepted-head recovery", () => {
 
     expect(recoverSystemConfigHead({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       env,
       gitExec,
       validateConfig: vi.fn(() => {
@@ -460,7 +460,7 @@ describe("system config accepted-head recovery", () => {
 
     expect(recoverSystemConfigHead({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       env,
       gitExec,
       validateConfig: vi.fn(),
@@ -483,7 +483,7 @@ describe("system config accepted-head recovery", () => {
     });
     const options = {
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       env,
       gitExec,
       validateConfig: vi.fn(),
@@ -516,7 +516,7 @@ describe("system config accepted-head recovery", () => {
 
     expect(recoverSystemConfigHead({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       env,
       gitExec,
       validateConfig: vi.fn(),
@@ -554,7 +554,7 @@ describe("system config accepted-head recovery", () => {
 
     expect(recoverSystemConfigHead({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       env,
       gitExec,
       validateConfig: vi.fn(),
@@ -596,7 +596,7 @@ describe("system config accepted-head recovery", () => {
 
     expect(recoverSystemConfigHead({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       env,
       gitExec,
       validateConfig: vi.fn(),
@@ -636,7 +636,7 @@ describe("system config accepted-head recovery", () => {
 
     expect(recoverSystemConfigHead({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       env,
       gitExec,
       validateConfig: vi.fn(),
@@ -671,7 +671,7 @@ describe("system config accepted-head recovery", () => {
 
     expect(recoverSystemConfigHead({
       ...h,
-      slug: "ceckert",
+      slug: "fixture",
       env,
       gitExec,
       validateConfig: vi.fn(),

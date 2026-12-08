@@ -7,7 +7,7 @@ export interface ClaimedUserIdentity {
     builderSlug: string;
     leaseId: string | null;
     generation: number | null;
-    bootMode?: "prelaunch" | "normal" | "activating";
+    bootMode?: "prelaunch" | "normal" | "activating" | "durable-rebuild-held";
     activationMigrationId?: string;
 }
 export type UserIdentity = ClaimedUserIdentity | {

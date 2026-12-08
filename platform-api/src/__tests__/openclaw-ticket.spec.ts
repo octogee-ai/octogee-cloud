@@ -42,7 +42,7 @@ async function seedGatewayUser(gatewayId: string): Promise<void> {
 describe("POST /api/openclaw/ticket", () => {
   beforeEach(() => {
     h.documents.clear();
-    vi.stubEnv("API_PUBLIC_URL", "https://chat-proxy.test.octogee.com");
+    vi.stubEnv("API_PUBLIC_URL", "https://chat-proxy.test.example.com");
   });
 
   it("rejects unauthenticated requests with 401", async () => {
@@ -59,7 +59,7 @@ describe("POST /api/openclaw/ticket", () => {
     const res = await postTicket();
     expect(res.status).toBe(200);
     expect(res.body.wsTicket).toMatch(/^[0-9a-f-]{36}$/);
-    expect(res.body.proxyUrl).toBe("https://chat-proxy.test.octogee.com");
+    expect(res.body.proxyUrl).toBe("https://chat-proxy.test.example.com");
   });
 
   it("stores an openclaw-ws ticket for the caller that expires in about 30 seconds", async () => {

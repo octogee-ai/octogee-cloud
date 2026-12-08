@@ -8,7 +8,7 @@ export type ErasureProvisioning = Pick<ProvisioningSync, "deleteProvisioning">;
 
 type PlatformWrite = (transaction: PlatformStateTransaction) => Promise<void>;
 
-async function platformStateReferences(store: PlatformStateStore, uid: string, currentOperationId: string) {
+async function platformStateReferences(store: PlatformStateStore, uid: string, currentOperationId: string, suspensionOperationId?: string) {
   const [operations, receipts, assignments, members, projectMembers, tokens, pointers, accessRecords] = await Promise.all([
     store.journal.operations.listReferencingUid(uid),
     store.journal.recoveryReceipts.listReferencingUid(uid),
@@ -20,7 +20,7 @@ async function platformStateReferences(store: PlatformStateStore, uid: string, c
     store.access.listRecordsForUid(uid),
   ]);
   return {
-    operations: operations.filter((operation) => operation.id !== currentOperationId),
+    operations: operations.filter((operation) => operation.id !== currentOperationId && operation.id !== suspensionOperationId),
     receipts,
     assignments,
     members,
@@ -71,7 +71,7 @@ export async function eraseUserRecords(
   scope: UserDataScope,
 ): Promise<void> {
   const { uid, slug, currentOperationId } = scope;
-  const writes = platformStateReferenceDeletes(await platformStateReferences(store, uid, currentOperationId));
+  const writes = platformStateReferenceDeletes(await platformStateReferences(store, uid, currentOperationId, scope.suspensionOperationId));
   await product?.eraseRecords(scope);
   for (let offset = 0; offset < writes.length; offset += PLATFORM_WRITE_BATCH_SIZE) {
     const chunk = writes.slice(offset, offset + PLATFORM_WRITE_BATCH_SIZE);
@@ -80,6 +80,7 @@ export async function eraseUserRecords(
     });
   }
   await store.access.eraseForUid(uid);
+  await store.chatArtifacts.deleteForOwner(uid);
   await store.workspaces.agentIdentities.delete(uid);
   if (slug) await store.workspaces.records.delete(slug);
   await store.users.records.delete(uid);
@@ -92,7 +93,7 @@ export async function remainingUserRecords(
   scope: UserDataScope,
 ): Promise<string[]> {
   const [platform, productRecords] = await Promise.all([
-    remainingPlatformUserState(store, scope.uid, scope.slug, scope.currentOperationId),
+    remainingPlatformUserState(store, scope.uid, scope.slug, scope.currentOperationId, scope.suspensionOperationId),
     product?.remaining(scope) ?? [],
   ]);
   return Array.from(new Set([...platform, ...productRecords])).sort();
@@ -103,13 +104,15 @@ export async function remainingPlatformUserState(
   uid: string,
   slug: string,
   currentOperationId: string,
+  suspensionOperationId?: string,
 ): Promise<string[]> {
-  const [user, agentIdentity, workspace, ownedGateways, references] = await Promise.all([
+  const [user, agentIdentity, workspace, ownedGateways, references, artifacts] = await Promise.all([
     store.users.records.get(uid),
     store.workspaces.agentIdentities.get(uid),
     slug ? store.workspaces.records.get(slug) : null,
     store.gateways.roots.list({ ownerUid: uid }),
-    platformStateReferences(store, uid, currentOperationId),
+    platformStateReferences(store, uid, currentOperationId, suspensionOperationId),
+    store.chatArtifacts.listForOwner(uid),
   ]);
   return Array.from(new Set([
     ...(user === null ? [] : [`users/${uid}`]),
@@ -117,5 +120,6 @@ export async function remainingPlatformUserState(
     ...(workspace === null ? [] : [`workspaces/${slug}`]),
     ...ownedGateways.map((root) => `gateways/${root.gatewayId}`),
     ...platformStateReferencePaths(references),
+    ...artifacts.map(({ artifactId }) => `chatArtifactJobs/${artifactId}`),
   ])).sort();
 }

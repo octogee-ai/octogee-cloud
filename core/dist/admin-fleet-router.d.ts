@@ -18,12 +18,15 @@ import { type AdminPlacementCapabilities } from "./admin-placement-router.js";
 import { type AdminPlacementSharedCapabilities } from "./admin-placement-shared-router.js";
 import { type AdminIsolatedCapabilities } from "./admin-placement-isolated-router.js";
 import { type AdminStrandedSourceCapabilities } from "./admin-stranded-source-router.js";
+import { type FirestoreDocLike, type GlmDoc } from "./admin-fleet-router/shared.js";
+export { ADMIN_FLEET_REQUEST_REASON, asStringOrNull, createOperation, ERR_USER_NOT_FOUND, inFlightOperationsForUid, isPlainRecord, OP_KIND_MIGRATE_USER, readGatewayRegistrationReadiness, type ActorRequest, } from "./admin-fleet-router/shared.js";
+export { ERR_TARGET_GATEWAY_NOT_READY, isInFlightUserMigration } from "./admin-fleet-router/user-placement.js";
+export { OPERATION_LOOKUP_MAX_IDS, retryTransferTargetGatewayId, shapeOperationsHistoryRecord } from "./admin-fleet-router/operation-journal.js";
 import { type DurableGatewayRoot } from "./gateway-release-append.js";
 import { type NormalFleetMutationResult } from "./normal-fleet-mutation.js";
 import { type OperationAuditActionClaim } from "./operation-audit.js";
 import { type UserAccountReader } from "./user-account.js";
-import type { OperationRecord } from "./platform-state/operations.js";
-import type { OpaqueMap, PlatformStateStore, PlatformStateTransaction, Stored } from "./platform-state/store.js";
+import type { OpaqueMap, PlatformStateStore, PlatformStateTransaction } from "./platform-state/store.js";
 import { type CentralReleaseAuthority } from "./artifact-registry.js";
 export interface FleetLogger {
     info: (msg: string, meta?: Record<string, unknown>) => void;
@@ -60,6 +63,7 @@ export interface GatewayPodDiagnostics {
 export interface FleetRouterDeps {
     computerReplacementEnabled?: boolean;
     provisioningReadiness?: AdminSharedPoolRouterDeps["provisioningReadiness"];
+    proveSharedDrainMove?: AdminSharedPoolRouterDeps["proveSharedDrainMove"];
     accounts: UserAccountReader;
     store: PlatformStateStore;
     logger: FleetLogger;
@@ -100,12 +104,6 @@ export interface FleetRouterDeps {
     strandedSource?: AdminStrandedSourceCapabilities;
 }
 export type DeletionProductContextDiscovery = (uid: string) => Promise<OpaqueMap>;
-export type ActorRequest = Request & {
-    uid?: string;
-    user?: {
-        email?: string | null;
-    };
-};
 interface GatewayMonthlyCostUsd {
     compute: number;
     onDemandCompute: number;
@@ -139,11 +137,6 @@ declare function resolveSizingForResponse(glmDoc: Record<string, unknown> | unde
     monthlyCostUsd: GatewayMonthlyCostUsd;
 };
 export declare function resolveFleetNamespace(env?: NodeJS.ProcessEnv): string;
-type GlmDoc = Record<string, unknown>;
-interface FirestoreDocLike {
-    id: string;
-    data(): GlmDoc;
-}
 export declare const ERR_SHARED_GATEWAY_NOT_ROLLED_IN_PLACE = "a shared gateway is not rolled in place; add a shared gateway on the new build, move its users to it, then retire this one";
 type AdminPlacementDriftState = "healthy" | "not-serving" | "pointer-drift" | "assigned-not-mounted" | "mounted-orphan" | "missing-gateway" | "in-flight";
 type AdminPlacementWarningCode = "default-gateway-missing" | "default-gateway-retired" | "default-gateway-not-shared" | "not-serving" | "pointer-drift" | "assigned-not-mounted" | "mounted-orphan" | "migration-in-flight" | "account-deletion-pending" | "shared-gateway-behind-platform-build";
@@ -223,12 +216,6 @@ declare function projectLastError(raw: unknown): {
     message?: string;
     at: string | null;
 } | null;
-export declare function isPlainRecord(v: unknown): v is Record<string, unknown>;
-export declare function readGatewayRegistrationReadiness(store: PlatformStateStore, gatewayId: string): Promise<{
-    registered: boolean;
-    status: string | null;
-    gatewayClass: DurableGatewayRoot["gatewayClass"] | null;
-}>;
 type ProjectedGatewayStorage = {
     mode: "emptyDir" | "pvc" | "gce-vm-disk";
     pvcName: string | null;
@@ -340,12 +327,6 @@ export declare function rollupFleetStats(gateways: ReadonlyArray<ReturnType<type
         }>;
     };
 };
-export declare const ERR_USER_NOT_FOUND = "user not found";
-export declare const OPERATION_LOOKUP_MAX_IDS = 200;
-export declare function retryTransferTargetGatewayId(store: Pick<PlatformStateStore, "migrationTasks">, operation: Stored<OperationRecord>): Promise<string | undefined>;
-export declare const ERR_TARGET_GATEWAY_NOT_READY = "target gateway not ready";
-export declare const ADMIN_FLEET_REQUEST_REASON = "Admin fleet request";
-export declare const OP_KIND_MIGRATE_USER = "migrate-user";
 export interface AdminGatewayControlProjection {
     desiredStatus: string;
     desiredRelease: number | null;
@@ -364,13 +345,6 @@ export interface AdminGatewayControlProjection {
     vm: GatewayVmState | null;
 }
 export declare function projectGatewayControl(root: DurableGatewayRoot, glmData: Record<string, unknown> | undefined): AdminGatewayControlProjection;
-interface NewOperationInput {
-    kind: "add-gateway" | typeof OP_KIND_MIGRATE_USER | "retire-gateway" | "restart-gateway" | "rollout" | "deprovision-user" | "suspend-user" | "erase-user";
-    createdBy: string;
-    origin?: "automatic" | "operator";
-    input: Record<string, unknown>;
-}
-export declare function asStringOrNull(v: unknown): string | null;
 export declare function toMillis(v: unknown): number | null;
 interface RolloutBodyError {
     status: number;
@@ -392,11 +366,10 @@ export declare function validateDeployBody(body: unknown): {
 } | {
     ok: {
         sourceSha: string;
+        environmentBuilderOwnerUid?: string;
     };
 };
 export declare function projectHandoffProgress(assignments: readonly AssignmentDoc[]): Map<string, Record<string, MigrationProgressRecord[]>>;
-export declare function shapeOperationsHistoryRecord(id: string, data: Record<string, unknown>): Record<string, unknown>;
-export declare function createOperation(store: PlatformStateStore, opts: NewOperationInput): Promise<string>;
 export type UserSelfDeletionOutcome = {
     kind: "not-found";
 } | {
@@ -449,8 +422,6 @@ type ReasonedActivationLeaseMutationOutcome = {
 export declare function classifyActivationLeaseTermination(result: ActivationLeaseTerminationOutcome): NormalFleetMutationResult;
 export declare function classifyActivationLeaseReturn(result: ActivationLeaseReturnOutcome): NormalFleetMutationResult;
 export declare function classifyReasonedActivationLeaseMutation(result: ReasonedActivationLeaseMutationOutcome): NormalFleetMutationResult;
-export declare function inFlightOperationsForUid(transaction: Pick<PlatformStateTransaction, "journal">, uid: string): Promise<readonly Stored<OperationRecord>[]>;
-export declare function isInFlightUserMigration(operation: OperationRecord): boolean;
 export declare function requestActivationLeaseTermination(transaction: PlatformStateTransaction, input: {
     uid: string;
     leaseId: string;

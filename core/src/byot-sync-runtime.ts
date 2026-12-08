@@ -11,6 +11,7 @@ import {
   deriveDesiredByotState,
   HOUSE_MODEL_DEFAULT_AGENT_TOOLS,
   isPlatformProviderRef,
+  houseModelRefFrom,
   platformDefaultAgentModelInputForUser,
   platformProjectAgentModelForUser,
   ISOLATED_CODEX_APP_SERVER,
@@ -27,6 +28,7 @@ import {
   OPENAI_CODEX_DEFAULT_PROFILE_ID,
 } from "./model-credential-materializer.js";
 import {
+  claudeCliNativeCredentialsPath,
   codexAgentDir,
   purgeUserOauthRuntimeArtifacts,
   removeStaleCodexAuthJson,
@@ -642,51 +644,51 @@ function claudeCliHomeOption(explicit: string | undefined): { claudeCliNativeHom
   return claudeCliNativeHomeDir ? { claudeCliNativeHomeDir } : {};
 }
 
-async function inheritSharedSubscription({
-  slug,
-  openclawDir,
-  agentIds,
-  providers,
-  restore,
-  logFn,
-}: {
+async function reconcileSubscriptionProfiles(input: {
   slug: string;
   openclawDir: string;
-  agentIds: readonly string[] | undefined;
+  agentIds?: readonly string[] | undefined;
   providers: readonly ByosubProvider[];
+  shared: boolean;
   restore: { restored: number; failed: number; skipped: number };
-  logFn: (m: string) => void;
+  claudeHome: string | undefined;
+  logFn: (message: string) => void;
 }): Promise<void> {
-  if (restore.failed > 0 || restore.restored + restore.skipped === 0) return;
-  const disconnected = SUBSCRIPTION_PROVIDERS.filter((provider) => !providers.includes(provider));
-  if (await removeSubscriptionProfiles(sharedAuthAgentDir(openclawDir), disconnected)) {
-    logFn(`[byot-sync] ${slug}: dropped disconnected subscription(s) ${disconnected.join(", ")} from the shared store`);
+  const { openclawDir, providers, shared, logFn, restore } = input;
+  if (restore.failed > 0) return;
+  const disconnected = SUBSCRIPTION_PROVIDERS.filter(provider => !providers.includes(provider));
+  let removed = shared && await removeSubscriptionProfiles(sharedAuthAgentDir(openclawDir), disconnected);
+  for (const agentId of input.agentIds ?? mountedAgentIdsForSlug(input.slug)) {
+    const agentDir = codexAgentDir(openclawDir, agentId);
+    if (await removeSubscriptionProfiles(agentDir, disconnected)) removed = true;
+    if (shared && await removeSubscriptionProfiles(agentDir, providers)) {
+      logFn(`[byot-sync] ${input.slug}: ${agentId} inherits the shared subscription credential`);
+    }
+    if ((shared || disconnected.includes("openai")) && removeStaleCodexAuthJson(openclawDir, agentId)) {
+      logFn(`[byot-sync] ${input.slug}: removed stale Codex auth.json for ${agentId}`);
+    }
   }
-  for (const agentId of agentIds ?? mountedAgentIdsForSlug(slug)) {
-    if (await removeSubscriptionProfiles(codexAgentDir(openclawDir, agentId), providers)) {
-      logFn(`[byot-sync] ${slug}: ${agentId} now inherits the shared subscription credential`);
-    }
-    if (removeStaleCodexAuthJson(openclawDir, agentId)) {
-      logFn(`[byot-sync] ${slug}: removed the stale codex-home auth.json for ${agentId} (OpenClaw reads only its auth store)`);
-    }
+  const claudeHome = input.claudeHome ?? claudeCliNativeHomeDirForGateway();
+  if (removed && disconnected.includes("anthropic") && claudeHome) {
+    fs.rmSync(claudeCliNativeCredentialsPath(claudeHome), { force: true });
   }
 }
 
 export async function restoreOauthStoreForSlug(
   slug: string,
-  deps?: {
+  deps: {
     fetchByosubCreds?: (agentId: string) => Promise<ByosubCred[] | null>;
     openclawDir?: string;
     claudeCliNativeHomeDir?: string;
     agentIds?: readonly string[];
     logFn?: (m: string) => void;
-  },
+  } = {},
 ): Promise<OauthStoreRestoreResult> {
   const userDefaultAgentId = `octogee-${slug}-coach`;
-  const logFn = deps?.logFn ?? log;
+  const logFn = deps.logFn ?? log;
   try {
-    const fetchByosubCreds = deps?.fetchByosubCreds ?? brokerFetchByosubCreds;
-    const ocDir = deps?.openclawDir ?? OPENCLAW_DIR;
+    const fetchByosubCreds = deps.fetchByosubCreds ?? brokerFetchByosubCreds;
+    const ocDir = deps.openclawDir ?? OPENCLAW_DIR;
     const creds = await fetchByosubCreds(userDefaultAgentId);
     if (!creds || creds.length === 0) {
       return { restored: false, present: false, providers: [] };
@@ -698,12 +700,13 @@ export async function restoreOauthStoreForSlug(
       plan,
       fetchSecret: credentialFromBrokerResponse(creds),
       logFn,
-      ...claudeCliHomeOption(deps?.claudeCliNativeHomeDir),
+      ...claudeCliHomeOption(deps.claudeCliNativeHomeDir),
     });
     const present = r.restored > 0 || r.skipped > 0;
-    if (shared) {
-      await inheritSharedSubscription({ slug, openclawDir: ocDir, agentIds: deps?.agentIds, providers, restore: r, logFn });
-    }
+    if (present) await reconcileSubscriptionProfiles({
+      slug, openclawDir: ocDir, agentIds: deps.agentIds, providers, shared, restore: r,
+      claudeHome: deps.claudeCliNativeHomeDir, logFn,
+    });
 
     return { restored: r.restored > 0, present, providers };
   } catch (e) {
@@ -870,6 +873,7 @@ export const USER_APPROVED_PLUGINS = [
   "octogee-workspace-tools",
   "parallel",
   "openai",
+  "skill-workshop",
 ] as const;
 
 const FLEET_BROKER_URL_PLACEHOLDER = "${FLEET_BROKER_URL}";
@@ -950,6 +954,7 @@ const USER_PLUGIN_ENTRIES = {
   },
   "octogee-workspace-tools": { enabled: true, config: {} },
   parallel: { enabled: true },
+  "skill-workshop": { enabled: true, config: { autonomous: { mode: "off" } } },
 } as const;
 
 function materializeUserPluginValue(value: unknown): unknown {
@@ -965,8 +970,16 @@ function materializeUserPluginValue(value: unknown): unknown {
   );
 }
 
-function userPluginEntries(): Record<string, unknown> {
-  return materializeUserPluginValue(USER_PLUGIN_ENTRIES) as Record<string, unknown>;
+function isDisabledCodexPluginEntry(value: unknown): boolean {
+  return isRecord(value) && Object.keys(value).length === 1 && value.enabled === false;
+}
+
+function userPluginEntries(currentEntries?: Record<string, unknown>): Record<string, unknown> {
+  const desired = materializeUserPluginValue(USER_PLUGIN_ENTRIES) as Record<string, unknown>;
+  if (currentEntries && isDisabledCodexPluginEntry(currentEntries.codex)) {
+    return { ...desired, codex: { enabled: false } };
+  }
+  return desired;
 }
 
 const USER_SECRET_PROVIDERS = {
@@ -1302,7 +1315,7 @@ function userSecurityProjectionPatch(current: unknown, gatewayEnv?: GatewayResol
   const pluginEntries = recordChild(recordChild(config, "plugins"), "entries");
   const pluginEntryPatch = exactObjectPatch(
     pluginEntries,
-    userPluginEntries(),
+    userPluginEntries(pluginEntries),
     gatewayEnv,
   );
   const providerEntries = recordChild(recordChild(config, "models"), "providers");
@@ -2115,7 +2128,7 @@ function userByotGate(
 }
 
 function safeUserModelRef(userData: SyncByotUserData, houseOnly: boolean): string {
-  if (houseOnly) return DEFAULT_HOUSE_MODEL_REF;
+  if (houseOnly) return houseModelRefFrom(userData.freeTierModelRef);
   return parseUserAgentModelDefault(userData.builderAgentDefault)?.primary ??
     DEFAULT_HOUSE_MODEL_REF;
 }
@@ -2143,6 +2156,13 @@ async function applyUserAgentModelOverrides(
     logFn: (message: string) => void;
   },
 ): Promise<void> {
+  if (opts.houseOnly && userData.provisioning?.openclaw?.status === "complete") {
+    await actions.applyAgentModelOverrides(slug, undefined, {
+      houseOnly: false,
+      projectAgentDefault: { primary: houseModelRefFrom(userData.freeTierModelRef), fallbacks: [] },
+    });
+    return;
+  }
   const projectAgentDefault = userData.provisioning?.openclaw?.status === "complete"
     ? platformProjectAgentModelForUser(slug, userData)
     : null;
@@ -2178,7 +2198,7 @@ export async function syncByotForUser(
   const logFn = deps?.logFn ?? log;
   const userGate = userByotGate(user, shared, desired, userData, logFn);
   const effectiveDesired = userGate.desired;
-  const houseOnly = userEntitlements().policy(userData.planInputs).modelAccess === "house_only";
+  const houseOnly = (userData.resolvedPolicy ?? userEntitlements().policy(userData.planInputs)).modelAccess === "house_only" && !effectiveDesired.enabled;
   const oauthPurge = await purgeUserOauthIfRequired(
     user,
     slug,
@@ -2242,7 +2262,7 @@ function platformDefaultSelection(
   userData: SyncByotUserData,
   houseOnly: boolean,
 ): AgentModelSelections[string] {
-  if (houseOnly) return { primary: DEFAULT_HOUSE_MODEL_REF, fallbacks: [] };
+  if (houseOnly) return { primary: houseModelRefFrom(userData.freeTierModelRef), fallbacks: [] };
   return parseUserAgentModelDefault(userData.builderAgentDefault) ?? {
     primary: DEFAULT_HOUSE_MODEL_REF,
     fallbacks: [],

@@ -72,6 +72,9 @@ octogee-api:
     MM_URL: http://mattermost.octogee-local.svc.cluster.local:8065
     MM_INTERNAL_URL: http://mattermost.octogee-local.svc.cluster.local:8065
     APP_URL: http://localhost:4322
+    PROJECT_HOME_ENABLED: "true"
+    MM_PUBLIC_URL: http://localhost:8065
+    GITEA_PUBLIC_URL: http://localhost:3000
     API_PUBLIC_URL: http://localhost:3001
     SITE_URL: http://localhost:4321
     PREVIEW_PUBLIC_URL: http://localhost:3001
@@ -182,8 +185,3 @@ llmBroker:
 npmCacheProxy:
   enabled: false
 
-artifactWorker:
-  enabled: false
-
-opsAgent:
-  enabled: false

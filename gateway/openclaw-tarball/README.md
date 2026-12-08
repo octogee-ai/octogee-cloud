@@ -2,8 +2,49 @@
 
 Octogee uses a released OpenClaw tag or an explicitly selected main snapshot,
 plus the smallest overlay justified by demonstrated product gaps. `current.json` selects
-two write-once GCS artifacts. Build main resolves their generations and produces
-an immutable, digest-addressed image family. Building never deploys TEST or PROD.
+two write-once package archives. Build main downloads them from the pinned
+release and produces an immutable, digest-addressed image family. Building
+never deploys TEST or PROD.
+
+## Maintaining the pin
+
+The patch inventory, what each retained patch does for the platform and what
+removes it, is in [OpenClaw compatibility](../../docs/openclaw-compatibility.md).
+This README is the procedure and the evidence for each refresh.
+
+**Who updates it.** A maintainer opens one Octogee pull request that changes
+`current.json` and records the refresh in [Current Gateway overlay](#current-gateway-overlay).
+Nothing updates the pin automatically. The steps below need the overlay fork,
+the package bucket and the release mirror, which pull request jobs cannot
+reach, so the author runs them and records the results in the pull request.
+
+**What it pins.** `sourceSha` is the exact overlay commit the packages were
+built from. `openclawObject` and `mattermostObject` name the two archives, and
+`openclawSha256` and `mattermostSha256` are their full hashes; each object name
+ends in the first eight characters of its hash. `releaseRepository` and
+`releaseTag` name the GitHub release that mirrors both archives.
+
+**How the source revision is verified.** The full build writes
+`dist/build-info.json`, whose `commit` must equal the clean overlay checkout's
+`HEAD`, and that commit is `sourceSha`. The release tag must point at the same
+commit. Installing the root and Mattermost archives together must report that
+build-info for core, Codex, Parallel and Mattermost alike.
+
+**Which checks validate it.**
+
+- Build main's "Stage the pinned OpenClaw build" step runs `fetch-release.mjs`,
+  which refuses a pin without full hashes or whose object names do not match
+  them, and refuses a downloaded archive whose SHA-256 differs from the pin.
+  `scripts/__tests__/openclaw-release.spec.ts` covers those refusals.
+- The gateway base image build (`gateway/Dockerfile.base`) installs the staged
+  archives and fails unless the bundled Codex and Parallel plugins install from
+  the staged OpenClaw package and carry its version.
+- The `core` check qualifies `core/src/agent-store-routines.json` against
+  `sourceSha` (`scripts/ci/core-postgres.mjs`) and fails on drift, and
+  `scripts/__tests__/openclaw-browser-resources-provenance.spec.ts` fails when
+  gateway-edge's Browser resources name a different source.
+- Kind smoke installs the resulting images and runs the shared and isolated
+  gateway smokes.
 
 ## Refresh a tag or selected main snapshot
 
@@ -24,13 +65,14 @@ Adopt OpenClaw's canonical schemas and migration owners rather than maintaining
 an Octogee schema fork. Keep these decisions and consumer adaptations in the
 canonical recut, not a parallel runtime update path.
 
-1. Fetch upstream in a clean OpenClaw checkout (`origin`: `openclaw/openclaw`,
-   `ceckert`: the fork). For a tag, record the annotated tag object and peeled
-   commit. For main, inspect the jobs of the most recent successful **full** CI
-   run, not just a green fast/security-only push run. Record its exact head SHA,
-   run URL and skipped jobs. A newer tip is not automatically a better candidate.
-   An operator may instead select a newer main for independent qualification;
-   record that exception and its CI limitations explicitly.
+1. Start from current Octogee main in an isolated worktree. Fetch upstream
+   OpenClaw (`origin` is `openclaw/openclaw` and `ceckert` is the overlay fork).
+   Use separate OpenClaw worktrees for the native baseline and the overlay.
+   For a tag, record the annotated tag object and peeled commit. For a main
+   refresh, record the selected tip's exact SHA, CI run URL and job coverage.
+   Check the most recent successful full CI run for context. When the operator
+   selects latest main and the exact tip ran only fast checks, independently
+   qualify the frozen tip and record the missing lanes.
 2. Lock that full SHA before starting. Rebase only the justified overlay onto it,
    checking each changed boundary. Do not chase a moving tip during the build. Drop
    adopted behavior, unused capabilities and optimizations that change upstream
@@ -75,8 +117,10 @@ cat dist/build-info.json
 ```
 
 Record incomplete or inherited failing checks precisely; never describe a
-partial run as aggregate `pnpm check` success. Keep single-purpose patches
-and concise evidence in the PR, not historical benchmark diaries here.
+partial run as aggregate `pnpm check` success. Install `rg` on the Linux
+qualification worker for the native SQLite worker check. If full-tree lint
+fails, compare failures on the clean native and overlay trees and record
+the remaining gaps. Keep single-purpose patches and concise evidence in the PR.
 
 ## Package and publish
 
@@ -130,44 +174,88 @@ Before publication:
   Platform Dockerfiles stage npm 12.2.1 with this same distribution patch and
   run the same 25 controls before copying only the patched npm tree into runtimes;
   the patch and test bytes are platform/site release and per-image fingerprint inputs.
-- Install the exact root and Mattermost pair in an isolated npm prefix and
-  verify installed build-info. Core, Codex, Parallel and Mattermost must come
-  from the same checkout, not merely share a version.
-- Stage the vendored npm archive before building the actual Linux
-  `openclaw-full-plugin-installer` target in `gateway/Dockerfile.base`.
-
-  ```bash
-  bash gateway/openclaw-tarball/extract-npm.sh gateway/openclaw-tarball/openclaw-fork.tgz
-  ```
-
-  Its native registry refresh, bundled-trust
-  check, source-match verification and three native-hook imports must pass.
-  Recipe fixtures alone are not installed-image proof.
+- Let `qualify.mjs installer` (below) install the exact root and Mattermost
+  pair in one isolated npm prefix, verify installed build-info and the nested
+  npm controls, and build the actual Linux `openclaw-full-plugin-installer`
+  target in `gateway/Dockerfile.base`. Core, Codex, Parallel and Mattermost
+  must come from the same checkout, not merely share a version. Its native
+  registry refresh, bundled-trust check, source-match verification and three
+  native-hook imports must pass. Recipe fixtures alone are not installed-image
+  proof.
 - Confirm the native prepack/postpack lifecycle leaves the source clean.
 
 ```bash
-ROOT_SHA256=$(shasum -a 256 "$ROOT_TGZ" | awk '{print $1}')
-ROOT_OBJECT="openclaw-fork-${ROOT_SHA256:0:8}.tgz"
-MATTERMOST_SHA256=$(shasum -a 256 "$MATTERMOST_TGZ" | awk '{print $1}')
-MATTERMOST_OBJECT="openclaw-mattermost-${MATTERMOST_SHA256:0:8}.tgz"
-
-gcloud storage cp --if-generation-match=0 "$ROOT_TGZ" \
-  "gs://octogee-openclaw-fork/${ROOT_OBJECT}"
-gcloud storage cp --if-generation-match=0 "$MATTERMOST_TGZ" \
-  "gs://octogee-openclaw-fork/${MATTERMOST_OBJECT}"
+node gateway/openclaw-tarball/publish.mjs --root="$ROOT_TGZ" --mattermost="$MATTERMOST_TGZ" \
+  --checkout=/path/to/openclaw --release-tag="gateway-$(git -C /path/to/openclaw rev-parse --short=12 HEAD)-$(date -u +%Y%m%d)"
 ```
 
-Never overwrite an object or use retired `*-main.tgz` names. If an object
-already exists, verify its complete hash before reuse; an eight-character
-name is not proof. Read back published generations and hashes. Set
-`upstreamRef`, `sourceSha`, `openclawObject` and `mattermostObject` in
-`current.json`. Push the
-exact overlay branch; use `--force-with-lease` only when rewriting a previously
-published branch.
+`publish.mjs` refuses a dirty checkout, either archive whose `build-info.json`
+commit is not the checkout's `HEAD`, and a Mattermost archive whose package
+version differs from the root's. It names each object after the first eight
+characters of its full SHA-256, creates a missing object with
+`--if-generation-match=0`, reuses an existing object only after reading back
+its complete hash at its exact generation, and refuses a name collision instead
+of overwriting. It then creates the GitHub prerelease mirror at the exact
+overlay commit, or keeps an existing release only when it is a prerelease
+targeting that commit,
+downloads every mirror asset through the same URLs `fetch-release.mjs` uses and
+checks the hashes, writes `current.json`, and prints the object, generation and
+hash table for the PR and this README. Never use retired `*-main.tgz` names.
+Push the exact overlay branch; use `--force-with-lease` only when rewriting a
+previously published branch.
 
-After changing the source pin, regenerate `core/src/agent-store-routines.json`
-with `core/qualify-agent-store-routines.mjs` against disposable PostgreSQL
-16 with pgvector 0.8.7, then rebuild `core/`.
+After `current.json` names the new build, qualify it on Cloud Build with
+`gateway/openclaw-tarball/qualify.mjs`. The three configs under
+`gateway/openclaw-tarball/qualify/` are the committed harness; each submission
+stages only the files its build reads and runs in project `octogee`, region
+`us-central1`, as the `octogee-ci-build` service account, which reads the
+staging bucket. Run the first two together, `--async`, then `qualify.mjs wait`.
+
+```bash
+node gateway/openclaw-tarball/qualify.mjs installer --from-pin --checkout=/path/to/openclaw \
+  --source-sha="$SOURCE_SHA" --async
+node gateway/openclaw-tarball/qualify.mjs postgres --from-pin --checkout=/path/to/openclaw \
+  --source-sha="$SOURCE_SHA" --previous-object=<oldest retained root object>#<generation> \
+  --previous-sha=<its source sha> --async
+node gateway/openclaw-tarball/qualify.mjs wait <installer build id> <postgres build id>
+```
+
+Pass `--root="$ROOT_TGZ"` (and `--mattermost="$MATTERMOST_TGZ"` for `installer`)
+instead of `--from-pin` only when qualifying unpublished local tarballs before
+`publish.mjs`. With `--from-pin`, Cloud Build fetches the published archives
+directly from `gs://octogee-openclaw-fork` and verifies the SHA-256 hashes from
+`current.json`.
+
+- **installer** installs the exact root and Mattermost pair in one npm prefix
+  and checks that core reports the source commit and that core, Codex,
+  Parallel and Mattermost report one package version, runs the 25 npm
+  distribution controls on the staged and on the nested installed npm (a
+  missing nested npm fails the build), then builds the real Linux
+  `openclaw-full-plugin-installer` target of `gateway/Dockerfile.base`.
+- **postgres** starts PostgreSQL 16 with pgvector 0.8.7 and the restricted
+  `gateway_user` role, qualifies `core/src/agent-store-routines.json` from the
+  native DDL that `core/qualify-agent-store-routines.mjs --emit-ddl` extracts
+  from the checkout, which must be clean at `--source-sha`, and then runs the
+  state pin roll. The oldest retained
+  pin is the root object of the oldest pin that created any state store still
+  retained in the fleet (for the November 28 roll to `5850b4f4`, that was
+  `e9c9cd30`, `openclaw-fork-ff0f8c62.tgz#1794261747834210`). The build uploads
+  the qualified catalog as an artifact under
+  `gs://octogee-ci-source/openclaw-refresh/<sha12>/postgres-artifacts/`.
+  Commit the qualified catalog and rebuild `core/` to sync the generated
+  catalog, including when only `sourceSha` changes.
+
+The pin roll installs the old and new builds in their own npm prefixes and runs
+`tests/specs/openclaw-state-pin-roll.spec.ts` against the disposable database,
+reached the way gateways connect: a non-superuser role holding only `CONNECT,
+CREATE`, like the roles `core/src/agent-store-credentials.ts` provisions. The
+spec creates state with the older pin, then writes an isolated agent entry with
+the new build twice. It checks that the setup rows survive, that
+`workspace_setup_state.bootstrap_deferred` is a nullable `bigint` with no
+default, and that the seal changes when the column was missing or the schema
+version advanced and stays stable on the second write. Its `pin_roll_*` schemas
+are dropped afterwards. PR CI cannot run any of this, because it needs the
+fork objects and PR jobs have no cloud credentials.
 
 gateway-edge's Browser resource projection ships from the same source.
 Regenerate it from the same clean checkout before publishing, so `sourceSha`
@@ -183,37 +271,59 @@ adapter files in `gateway-edge/openclaw-browser-resources/`.
 bundle names a source other than `sourceSha`, or when those files changed
 without a rebuild.
 
-Once `current.json` names the new build, run the state pin-roll ceremony.
-
-- **Who runs it.** It is a manual step: whoever prepares the roll PR runs it before
-  opening that PR. PR CI cannot run it, because it needs the fork objects from the
-  bucket, and PR jobs have no cloud credentials.
-- **Install.** Install two root objects, each in its own npm prefix:
-  - the root object of the oldest pin that created any state store still retained
-    in the fleet (for the roll to `92373b3c`, that is `e9c9cd30`)
-  - the new root object
-- **Run.** Run `tests/specs/openclaw-state-pin-roll.spec.ts` with:
-  - `OCTOGEE_TEST_OPENCLAW_PREVIOUS_BIN` and `OCTOGEE_TEST_OPENCLAW_PREVIOUS_SHA`:
-    the older pin's binary and its full source SHA
-  - `OCTOGEE_TEST_OPENCLAW_BIN`: the new build
-  - `OCTOGEE_TEST_POSTGRES_DSN`: a disposable database, reached the way gateways
-    connect. That is a non-superuser role holding only `CONNECT, CREATE` on the
-    database, like the roles `core/src/agent-store-credentials.ts` provisions.
-
-The spec creates state with the older pin, then writes an isolated agent entry with
-the new build twice. It checks that:
-
-- the setup rows survive
-- `workspace_setup_state.bootstrap_deferred` is a nullable `bigint` with no default
-- the seal changes when the column was missing or the schema version advanced, and stays stable on the second write
-
-Its `pin_roll_*` schemas are dropped afterwards.
+Hosted consumers select their workspace UI source independently of the Gateway
+release. During a daily refresh, compare the candidate's consumed UI source and
+adapter changes against the consumer's recorded snapshot. If that review finds
+a change to shipped component behavior, presentation, or assets, qualify the
+result against the complete consumer tree and open a separate product PR.
+Retain the existing workspace UI and its provenance when the candidate only
+changes the Gateway source, build output metadata, or source notices.
 
 Update the Current overlay assessment below in the same Octogee PR. This README
 is deliberately a gateway build input, including for artifact-only recuts.
-Run focused artifact/base-image tests, evaluate feedback and wait for final-head
-CI. After merge, Build main produces images, not a deployment. Environment
-selection and rollout are a separate operator step.
+When qualifying on Linux Cloud Build, skip a redundant local macOS
+`pnpm build package` (keep focused local tests, generators and typechecks) and
+run PostgreSQL 16 qualification in parallel with the Linux package build so
+routine-catalog qualification and conformance overlap with packaging.
+A hosted UI update can use `app/openclaw-islands/build.mjs` from its selected
+clean source without a separate Control UI build.
+
+Run focused artifact and base-image tests. Then, from the clean final
+`octogee-cloud` PR head, build and qualify the complete Shared and Builder
+images:
+
+```bash
+node gateway/openclaw-tarball/qualify.mjs images
+```
+
+It archives exactly `HEAD`, fetches the pinned packages through
+`fetch-release.mjs`, bakes `octogee-gateway` and `octogee-gateway-builder` for
+`linux/amd64` with the gateway bases built in the same run, and checks each
+complete image against its real pre-boot config writer and class policy, native
+`config validate`, the strict isolated Doctor comparison, the plugin registry
+and bundled plugins, the three native Codex hook imports, the Skills and Memory
+workers, and a Gateway `/healthz` answer. Nothing is pushed: neither Build main
+here nor the product's Build gateway consumes a pre-published gateway base, so
+the Cloud Build id and log are the evidence. Record the build id in the PR.
+
+Merge after final-head CI and the image qualification pass. Verify the
+merge commit on main and track its Checks, Build main and Kind smoke runs
+separately before opening the downstream `octogee` pin PR so downstream checks
+reuse `octogee-cloud` Checks results.
+
+Once Octogee's independent Gateway publisher is available, dispatch the build
+workflow with the verified cloud SHA:
+
+```sh
+gh workflow run gateway-release.yml --repo octogee-ai/octogee --ref main -f platform_sha=<verified-cloud-sha>
+```
+
+Track `Build gateway` for the hosted Gateway and Builder release. It consumes
+the qualified stock images on GHCR, publishes the existing release manifest
+under the Cloud SHA, and triggers `Build cloud VM` after success. Keep the
+hosted workspace UI snapshot on its own source and send meaningful UI changes
+through a separate product PR. Operators can select the published release SHA
+once the workflow qualifies it.
 
 ## Current Gateway overlay
 
@@ -502,7 +612,6 @@ behavior is present in the selected base and the affected consumer controls pass
 | Mattermost channel session scope | Approved `threadSessionScope: channel` keeps one session per channel while preserving reply roots in both directions. Current writers deliberately select this product behavior. | Native supports that option, or the product explicitly adopts thread sessions and adapts membership/consumers. |
 | Channel startup and strict stop | Channel startup must not borrow invoking identity; strict stop joins startup and running work, retains physical cleanup ownership, and retires only removed accounts. | Native proves hung-startup joins, late-stop retry and active-sibling preservation. |
 | Reload admission, supersession and settlement | Scoped reference-counted waiting roots, supersession wakeups and model/service debt prevent dropped work or a falsely settled baseline. New/removal-only account changes avoid unrelated global drain after successful resolution; affected existing accounts and widening fallbacks retain it. Native subscription exclusions, synchronous and post-wait checkpoints remain. The separate session-list provider-reload fix is entirely native. | Native owns equivalent scoped-account, held-root, late-join, superseded-tail and post-commit settlement behavior. |
-| Shared worker retirement | A failed concurrent admission could retire a shared entry while another lease retained it, permanently blocking later opens and secret reload. Ordinary retirement now waits for the final active release while serving existing leases; canonical close invalidates retained leases before joining client closure. The exact retiring-with-live-actor error is reproduced by removing the guard. | Native preserves serving leases through failed concurrent admission and closes or aborts retirement without stranding them. |
 | Lifecycle lease and reclamation deadline | One monotonic worker-visible budget prevents late commits. Native's five-second cap is preserved; the overlay carries one worker-visible monotonic deadline and refuses late authorization. | Native carries the same worker-visible absolute deadline and refuses cancelled, expired and late authorization, or the relevant lifecycle consumer is retired. |
 | Detach, reattach and retained PostgreSQL | Approved configured-agent transfer retains original logical/physical identity under native creation/deletion custody; missing PG anchors must refuse rather than create. Native #188350 owns unconfigured retained-store creation admission; its duplicate overlay is removed. | Native public transfer preserves namespace/history and rollback/recovery custody, or a supported migration owner replaces it. |
 | Outbound delivery custody | Retirement refuses unfinished authoritative delivery state and fences racing enqueue across all affected agent identities; empty caches are insufficient. | Native detach/deletion fences the same queue and retains idempotent receipts. |

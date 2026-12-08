@@ -1,3 +1,7 @@
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { deletionVerificationOwnerDigest } from "../lib/user-ops/deletion-verification.js";
 import request from "supertest";
 import type { Express } from "express";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
@@ -8,6 +12,8 @@ import { noAdminUserDirectorySource } from "@octogee/core/admin-user-directory-r
 import { operatorRailRegistry } from "@octogee/core/model-broker/rails";
 import { InMemoryModelBrokerUsageStore } from "@octogee/core/model-broker/usage";
 import { userAccountFromData, type UserAccountReader } from "@octogee/core/user-account";
+import { commitCutoverAtomic } from "@octogee/core/fleet-state";
+import { controllerSizingReaders } from "../user-documents.js";
 import { createLogger } from "../lib/logger.js";
 import type { GatewayPodDiagnostics } from "../lib/kube-ops.js";
 import {
@@ -346,13 +352,97 @@ describe("createHttpServer — admin gateway routes", () => {
 
   beforeEach(() => {
     store = emptyStore();
-    store.users["admin-uid"] = { email: "admin@octogee.com" };
+    store.users["admin-uid"] = { email: "admin@example.com" };
     store.configs["admin-uid"] = { role: "admin" };
-    store.users["user-uid"] = { email: "user@octogee.com" };
+    store.users["user-uid"] = { email: "user@example.com" };
     store.configs["user-uid"] = { role: "user" };
   });
 
   afterEach(() => vi.unstubAllEnvs());
+
+  it("uses the configured Product sizing reader for controller lease routes and fails closed during cutover", async () => {
+    const uid = "user-uid";
+    const gatewayId = "user-builder";
+    store.users[uid] = { username: "user", provisioning: { status: "complete", openclaw: {
+      gatewayId, slug: "user", activationLease: { leaseId: "lease", generation: 1, status: "active",
+        cause: "manual", builderSlug: "user", sourceGatewayId: "shared-one", sourceAssignmentEpoch: 1,
+        entitlementTier: "hobby", sizingTier: "s", targetGatewayId: gatewayId, requestedAt: 1 },
+    } } };
+    const directory = await mkdtemp(join(tmpdir(), "controller-sizing-"));
+    try {
+      const tokenPath = join(directory, "token");
+      await writeFile(tokenPath, "projected-token");
+      const url = "http://product-api:3002/internal/product/model-access/sizing-key";
+      const fetchSizing = vi.fn<typeof fetch>()
+        .mockResolvedValueOnce(Response.json({ sizingKey: "pro" }))
+        .mockResolvedValueOnce(Response.json({}, { status: 503 }))
+        .mockResolvedValueOnce(Response.json({}, { status: 503 }));
+      vi.stubGlobal("fetch", fetchSizing);
+      const localAccount = vi.fn(async () => undefined);
+      const sizing = controllerSizingReaders({ account: localAccount }, {
+        PRODUCT_SIZING_KEYS_URL: url, PRODUCT_MODEL_ACCESS_TOKEN_PATH: tokenPath,
+      });
+      expect(sizing.readSizingKey).toBe(sizing.readHostedSizingKey);
+      const deps = buildDeps(store, {
+        readHostedSizingKey: sizing.readHostedSizingKey,
+        readGatewayPodDiagnostics: async () => {
+          throw new Error("Sizing transitions do not read Pod diagnostics");
+        },
+      });
+      await deps.store.config.orchestrator.patch({ placementAutomationOwner: "client", placementAutomationYieldedAt: 1 });
+      const submit = () => request(createHttpServer(deps))
+        .post(`/api/admin/users/${uid}/activation-lease/sizing-transition`)
+        .set("Authorization", "Bearer admin-token")
+        .send({ leaseId: "lease", generation: 1, targetGatewayId: gatewayId, sizingKey: "pro" });
+      await submit().expect(200);
+      expect(fetchSizing).toHaveBeenCalledWith(new URL(url), expect.objectContaining({
+        method: "POST", body: JSON.stringify({ uid }), headers: {
+          authorization: "Bearer projected-token", "content-type": "application/json",
+        },
+      }));
+      const lease = (await deps.store.users.records.get(uid))?.activationLease;
+      expect(lease).toMatchObject({ status: "active", returnReason: "tier-change" });
+      await submit().expect(500);
+      const rootFence = { gatewayId, updatedAt: 1, latestRelease: 1, desiredRelease: 1, liveRelease: 1,
+        gatewayClass: "isolated" as const, ownerUid: uid, builderSlug: "user", configHash: "test-fence" };
+      await expect(commitCutoverAtomic({ readSizingKey: sizing.readSizingKey, store: deps.store, log: deps.log }, {
+        uid, slug: "user", fromGatewayId: gatewayId, toGatewayId: "next-builder", flipMirror: true, assignment: null,
+        userMigrationV2Fence: {
+          uid, slug: "user", operationId: "move-user", migrationId: "migration-one",
+          sourceGatewayId: gatewayId, sourceEpoch: 1, sourceRelease: 1, sourceAssignmentMode: "assigned",
+          sourceRootFence: rootFence, targetGatewayId: "next-builder", targetRelease: 1,
+          targetRootFence: { ...rootFence, gatewayId: "next-builder" },
+        },
+      })).rejects.toThrow("Product sizing key returned HTTP 503");
+      expect(await deps.store.users.records.get(uid)).toMatchObject({ gateway: { gatewayId }, activationLease: lease });
+      expect(localAccount).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("serves deletion verification only to an admin requesting the matching owner and operation", async () => {
+    const deps = buildDeps(store);
+    const job = { deletionId: "del-1", version: 1 as const, requestedAt: 1, eraseAfter: 2 };
+    await deps.store.jobs.deletions.create({ ...job, uid: "user-uid", status: "hibernating" });
+    const app = createHttpServer(deps);
+    const status = (uid: string, id = job.deletionId, token = "admin-token") =>
+      request(app).get(`/api/admin/users/${uid}/deletions/${id}`).set("Authorization", `Bearer ${token}`);
+    await status("user-uid", "del-1", "user-token").expect(403);
+    const pending = await status("user-uid").expect(200, { deletionId: "del-1", status: "pending" });
+    expect(pending.headers["cache-control"]).toBe("no-store");
+    await status("other").expect(404);
+    await deps.store.jobs.deletions.patch("del-1", {
+      uid: { clear: true }, status: "verified", archiveId: "archive-1", completedAt: 4, verifiedAt: 3,
+      verificationOwnerDigest: deletionVerificationOwnerDigest("del-1", "user-uid"),
+    });
+    await status("user-uid").expect(200, { deletionId: "del-1", status: "verified" });
+    await status("other").expect(404);
+    await deps.store.jobs.deletions.create({ ...job, deletionId: "legacy", status: "verified", archiveId: "archive-2" });
+    await status("user-uid", "legacy").expect(404);
+    await status("user-uid", "missing").expect(404);
+  });
 
   it("requires the TEST held return backend before reserving a repair", async () => {
     const route = "/api/admin/operations/builder-return-owner-builder-g4/reconcile-held-native-source";
@@ -638,6 +728,34 @@ describe("createHttpServer — admin gateway routes", () => {
     expect(res.text).not.toContain(key);
     expect(res.text).not.toContain("private failure details");
     expect(res.text.split(`event: placement-reset\ndata: {"collection":"${collection}"`)).toHaveLength(3);
+  });
+
+  it("wakes placement when configuredBuilder transitions from undefined to claimed with null generation", async () => {
+    type RuntimeRow = Extract<WatchEvent<"fleetRegistry">, { kind: "snapshot" }>["records"][number];
+    const now = Date.now();
+    const initial = {
+      ...servingRuntime("isolated-fixture", { heartbeat: { lastHeartbeatAt: now, configuredBuilder: undefined } }),
+      release: 1,
+      revision: "test-revision",
+    } as RuntimeRow;
+    const claimed = {
+      ...servingRuntime("isolated-fixture", { heartbeat: { lastHeartbeatAt: now + 1, configuredBuilder: { state: "claimed", generation: null } } }),
+      release: 1,
+      revision: "test-revision",
+    } as RuntimeRow;
+    const watches = createWatchRegistry({
+      script: (watchAggregate) => watchAggregate === "fleetRegistry" ? [
+        { kind: "snapshot", cursor: FIXTURE_CURSOR, records: [initial] },
+        { kind: "changes", cursor: FIXTURE_CURSOR, changes: [{ type: "modified", key: "isolated-fixture", record: claimed }] },
+      ] : [SNAPSHOT],
+    });
+    const res = await request(createHttpServer(buildDeps(store, {}, watches)))
+      .get("/api/admin/fleet-events?placement=1&once=1")
+      .set("Authorization", "Bearer admin-token")
+      .timeout(500);
+
+    expect(res.status).toBe(200);
+    expect(res.text).toContain('event: placement-changed\ndata: {"collection":"glmGateways"');
   });
 
   it.each([
@@ -1208,7 +1326,10 @@ describe("createHttpServer — admin gateway routes", () => {
   it("serves the stranded source repair only to admins, and only when the controller can resume a gateway's ingress", async () => {
     const path = "/api/admin/users/ghost/restore-serving";
     const resumeSourceIngress = vi.fn(async () => undefined);
-    const app = createHttpServer(buildDeps(store, { strandedSource: { resumeSourceIngress, restoreSourceSchedules: async () => "none" } }));
+    const app = createHttpServer(buildDeps(store, { strandedSource: {
+      resumeSourceIngress, restoreSourceSchedules: async () => "none", readSourceHome: async () => "present",
+      discardTargetCopy: async () => ({ wasMounted: false }), settleSchedulesWithoutHome: async () => "none",
+    } }));
 
     await request(app).post(path).expect(401);
     await request(app).post(path).set("Authorization", "Bearer user-token").expect(403);
@@ -1218,6 +1339,50 @@ describe("createHttpServer — admin gateway routes", () => {
     const unmounted = await request(createHttpServer(buildDeps(store))).post(path).set("Authorization", "Bearer admin-token").expect(404);
     expect(unmounted.body).not.toEqual(reached.body);
     expect(resumeSourceIngress).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["post", "/api/admin/users/user-uid/first-placement", { gatewayId: "shared-a", slug: "user", expectedTargetUsersAtMost: 0 }],
+    ["post", "/api/admin/users/user-uid/assign", { gatewayId: "shared-a" }],
+    ["get", "/api/admin/user-by-slug/user", undefined],
+    ["patch", "/api/admin/users/user-uid/placement", { managedBy: "operator", gatewayId: null }],
+    ["post", "/api/admin/users/user-uid/isolated-gateway", { sizingProfile: "hobby" }],
+    ["post", "/api/admin/users/user-uid/migrate", { to: "shared-a" }],
+    ["post", "/api/admin/users/user-uid/unassign", {}],
+  ] as const)("refuses %s %s to a caller who is not an admin before it journals anything", async (method, path, body) => {
+    const app = createHttpServer(buildDeps(store));
+    const send = (token?: string) => {
+      const pending = request(app)[method](path);
+      if (token) pending.set("Authorization", `Bearer ${token}`);
+      return body === undefined ? pending : pending.send(body);
+    };
+
+    await send().expect(401);
+    await send("user-token").expect(403, { error: "Admin access required" });
+
+    const journal = await request(app).get("/api/admin/operations").set("Authorization", "Bearer admin-token").expect(200);
+    expect(journal.body.operations).toEqual([]);
+  });
+
+  it.each([
+    ["get", "/api/admin/operations", undefined],
+    ["get", "/api/admin/operations/lookup?ids=op-1", undefined],
+    ["get", "/api/admin/operations/op-1", undefined],
+    ["get", "/api/admin/operations/parked", undefined],
+    ["post", "/api/admin/operations/op-1/resume-parked", { reason: "restarted the target gateway" }],
+  ] as const)("refuses the operation journal route %s %s to a caller who is not an admin", async (method, path, body) => {
+    const app = createHttpServer(buildDeps(store));
+    const send = (token?: string) => {
+      const pending = request(app)[method](path);
+      if (token) pending.set("Authorization", `Bearer ${token}`);
+      return body === undefined ? pending : pending.send(body);
+    };
+
+    await send().expect(401);
+    await send("user-token").expect(403, { error: "Admin access required" });
+
+    const journal = await request(app).get("/api/admin/operations").set("Authorization", "Bearer admin-token").expect(200);
+    expect(journal.body.operations).toEqual([]);
   });
 
   it("serves sizing profiles to admins and answers a dry run of a write ahead of the fleet routes' refusal", async () => {
@@ -1259,7 +1424,7 @@ describe("createHttpServer — admin gateway routes", () => {
     expect(reached).not.toHaveBeenCalled();
 
     await request(app).post("/api/admin/users/u1/ops").set("Authorization", "Bearer admin-token").expect(200);
-    expect(reached).toHaveBeenCalledExactlyOnceWith({ adminUid: "admin-uid", adminEmail: "admin@octogee.com", store: deps.store });
+    expect(reached).toHaveBeenCalledExactlyOnceWith({ adminUid: "admin-uid", adminEmail: "admin@example.com", store: deps.store });
   });
 
   it("serves product admin routes only when the product supplies them", async () => {
@@ -1381,7 +1546,7 @@ describe("createHttpServer — fleet-events watcher sharing", () => {
 
   beforeEach(() => {
     store = emptyStore();
-    store.users["admin-uid"] = { email: "admin@octogee.com" };
+    store.users["admin-uid"] = { email: "admin@example.com" };
     store.configs["admin-uid"] = { role: "admin" };
   });
 

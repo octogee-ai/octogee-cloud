@@ -76,6 +76,7 @@ export function createSurgeHandoffHarness(spy: <T extends (...args: never[]) => 
   const operationId = "surge-default-target-uid";
   const deps: SurgeUserHandoffDeps = {
     reportMigrationProgress: spy(async () => undefined),
+    assertLiveHandoffBuild: spy(async () => undefined),
     recordMigrationProgress: spy(async () => undefined),
     listPods: spy(async () => {
       const pods = input.pods ?? [oldPod, targetPod];

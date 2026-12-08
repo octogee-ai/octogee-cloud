@@ -5,7 +5,7 @@ import { REPO_ROOT, type StubHost, createStubHost, stubUname } from "./stub-host
 
 const CLOUD_SETTINGS = {
   DOMAIN: "platform.your-company.com",
-  ACME_EMAIL: "ops@octogee.com",
+  ACME_EMAIL: "ops@example.com",
   GCP_PROJECT: "stub-project",
   GCP_REGION: "us-central1",
   AWS_REGION: "us-east-1",
@@ -122,7 +122,7 @@ describe("verifying the machine", () => {
   it("rejects a domain written as a URL", () => {
     stubUname(host, "Linux", "6.17.0-arch1-1");
     stubTools(GCP_TOOLS);
-    const run = install(["--target=gcp", "--check-only"], { ...CLOUD_SETTINGS, DOMAIN: "https://chat.octogee.com" });
+    const run = install(["--target=gcp", "--check-only"], { ...CLOUD_SETTINGS, DOMAIN: "https://chat.example.com" });
     expect(run.status).toBe(1);
     expect(run.stdout).toContain("is not a valid domain");
   });

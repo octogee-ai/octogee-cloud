@@ -1,5 +1,6 @@
 import { RetainedBootSchedulerLineageError } from "../lib/retained-boot-image.js";
 import { createVmHomeClient } from "../lib/compute-home.js";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { describe, expect, it, vi, type Mock } from "vitest";
 import { MissingRecordError, type FleetRegistryRecord } from "@octogee/core/platform-state";
@@ -253,6 +254,138 @@ describe("gatewayVmInstanceInput", () => {
 });
 
 describe("createVmGatewayRuntime.upsertInstance", () => {
+  function rebuildPlacement() {
+    const oldHome = { projectId: "octogee-test", zone: "us-west1-b", name: "old-home", id: "777", sizeGb: 30,
+      diskType: "pd-ssd" as const, source: "projects/octogee-test/zones/us-west1-b/disks/old-home" };
+    const scope = { uid: "UidA", sourceGatewayId: "b-source", sourceAssignmentEpoch: 9, phase: "preparing",
+      targetRelease: { release: 1, openclawSourceSha: "a".repeat(40), payloadHash: "b".repeat(64) } };
+    return { oldHome, docs: {
+      "users/UidA": { provisioning: {
+        homeDisk: oldHome,
+        homeMigration: { phase: "complete", preparedFor: { leaseId: "origin-lease", generation: 2, sizingKey: "pro" } },
+        openclaw: { gatewayId: "b-source", activationLease: {
+          leaseId: "origin-lease", generation: 2, entitlementTier: "pro", status: "active", targetGatewayId: "b-source",
+        } },
+      } },
+      "gateways/b-x": { gatewayClass: "isolated", ownerUid: "UidA", builderSlug: "mama", desiredRelease: 1, allocation: {
+        kind: "disposable-builder", schemaVersion: 1, leaseId: "origin-lease", generation: 2, claimedByUid: "UidA",
+      } },
+      "gateways/b-source": { gatewayClass: "isolated", ownerUid: "UidA", builderSlug: "mama", desiredRelease: 1 },
+      "gateways/b-source/assignments/UidA": { uid: "UidA", slug: "mama", gatewayId: "b-source", epoch: 9,
+        source: "migrate-user", state: "serving", createdAt: 1, updatedAt: 1 },
+      "glmGateways/b-x": { ...initialRuntimeDoc("b-x"), runtime: "gce-vm", vmHome: { durableRebuildCandidate: scope } },
+      "glmGateways/b-source": { ...initialRuntimeDoc("b-source"), runtime: "gce-vm", vm: { ...recorded } },
+    } };
+  }
+
+  it("allocates candidate-specific VM and disk custody without finding or reusing the owner VM", async () => {
+    const { docs, oldHome } = rebuildPlacement();
+    let candidate: GatewayVmDescription | null = null;
+    const h = harness(docs, {
+      find: vi.fn(async () => candidate),
+      findByLabels: vi.fn(async () => ({ ...running, gatewayId: "b-source" })),
+      create: vi.fn(async input => {
+        candidate = { ...running, name: input.instanceName, instanceId: "4343", labels: input.labels,
+          metadata: input.metadata, gatewayId: "b-x" };
+        return { description: candidate, provisioningModel: "SPOT", fellBackToStandard: false, alreadyExisted: false };
+      }),
+      retainHome: vi.fn(async name => ({ ...oldHome, name: `${name}-home`, id: "888",
+        source: `projects/octogee-test/zones/us-west1-b/disks/${name}-home` })),
+    });
+    await deployCreatingVm(h);
+    const [input] = h.vm.create.mock.calls[0];
+    expect(input.instanceName).toMatch(/^octogee-computer-test-rebuild-/);
+    expect(input.labels).toMatchObject({ purpose: "octogee-rebuild-candidate", "octogee-owner-uid": "uida" });
+    expect(input.retainedHome).toBeUndefined();
+    expect(h.vm.findByLabels).not.toHaveBeenCalled();
+    expect(h.vm.stop).not.toHaveBeenCalled();
+    expect((await h.store.gateways.vmRuntime.get("b-x"))?.builderIdentity).toEqual({
+      ownerUid: "UidA", builderSlug: "mama", leaseId: "origin-lease", generation: 2,
+    });
+    expect(await h.store.gateways.vmRuntime.get("b-source")).toBeNull();
+    expect((await h.store.users.records.get("UidA"))?.home).toMatchObject({
+      homeDisk: oldHome, homeMigration: { phase: "complete", preparedFor: { leaseId: "origin-lease", generation: 2, sizingKey: "pro" } },
+    });
+    expect((await h.store.fleetRegistry.get("b-x"))?.vmHome?.durableRebuildCandidate).toMatchObject({
+      phase: "preparing", home: { id: "888" }, instanceId: "4343",
+    });
+  });
+
+  it.each(["owned", "foreign", "absent"] as const)("only stops an expired unrecorded VM whose exact custody is proven: %s", async mode => {
+    const { docs, oldHome } = rebuildPlacement();
+    Object.assign(docs["gateways/b-x"], { desiredStatus: "retired", liveRelease: null, retirementVersion: 1,
+      retirementClaim: { operationId: "expired-rebuild-preparation-b-x", version: 1, phase: "claimed",
+        previousDesiredStatus: "running", claimedAt: 900, liveRelease: null, liveRuntimeIdentity: null } });
+    const suffix = createHash("sha256").update(JSON.stringify(["UidA", "b-x"])).digest("hex").slice(0, 24);
+    const name = `octogee-computer-test-rebuild-${suffix}`;
+    const vm = { ...running, name, instanceId: "4343", labels: {
+      ...OWNER_LABELS, purpose: mode === "foreign" ? "unknown" : "octogee-rebuild-candidate",
+    }, metadata: { ...running.metadata, "octogee-owner-uid": "UidA" } };
+    const h = harness(docs, {
+      find: vi.fn(async () => mode === "absent" ? null : vm),
+      describe: vi.fn(async () => ({ ...vm, status: "TERMINATED", internalIp: null })),
+      retainHome: vi.fn(async () => ({ ...oldHome, id: "888", name: `${name}-home`,
+        source: `projects/octogee-test/zones/us-west1-b/disks/${name}-home` })),
+    });
+    const remove = h.runtime.removeInstance({ namespace: "octogee-test", gatewayId: "b-x" });
+    if (mode === "foreign") {
+      await expect(remove).rejects.toThrow("candidate changed");
+    } else await remove;
+    expect(h.vm.find).toHaveBeenCalledWith(name);
+    if (mode === "owned") {
+      expect(h.vm.stop).toHaveBeenCalledExactlyOnceWith(name, vm.zone);
+      expect((await h.store.fleetRegistry.get("b-x"))?.vmHome?.durableRebuildCandidate).toMatchObject({
+        instanceId: "4343", home: { id: "888" },
+      });
+    } else {
+      expect(h.vm.stop).not.toHaveBeenCalled();
+      expect(h.vm.retainHome).not.toHaveBeenCalled();
+    }
+    expect((await h.store.users.records.get("UidA"))?.home.homeDisk).toEqual(oldHome);
+    expect(await h.store.gateways.assignments.get("b-source", "UidA")).toMatchObject({ state: "serving", epoch: 9 });
+  });
+
+  it("refuses candidate creation while a completed home copy still retains disk custody", async () => {
+    const { docs, oldHome } = rebuildPlacement();
+    Object.assign(docs["users/UidA"].provisioning.homeMigration, { id: "completed-copy", target: oldHome });
+    const h = harness(docs);
+    await expect(h.runtime.upsertInstance(upsertOpts)).rejects.toThrow("source assignment or home custody changed");
+    expect(h.vm.create).not.toHaveBeenCalled();
+    expect(h.vm.stop).not.toHaveBeenCalled();
+  });
+
+  it("does not record an allocated candidate when source home preparation changes meanwhile", async () => {
+    const { docs, oldHome } = rebuildPlacement();
+    let candidate: GatewayVmDescription | undefined;
+    const h = harness(docs, {
+      find: vi.fn(async () => candidate ?? null),
+      create: vi.fn(async input => {
+        candidate = { ...running, name: input.instanceName, instanceId: "4343", labels: input.labels,
+          metadata: input.metadata, gatewayId: "b-x" };
+        return { description: candidate, provisioningModel: "SPOT", fellBackToStandard: false, alreadyExisted: false };
+      }),
+      retainHome: vi.fn(async name => {
+        await h.store.users.records.patch("UidA", { home: { homeMigration: { phase: "copying" } } });
+        return { ...oldHome, name: `${name}-home`, id: "888",
+          source: `projects/octogee-test/zones/us-west1-b/disks/${name}-home` };
+      }),
+    });
+    await createVm(h);
+    await expect(h.runtime.upsertInstance(upsertOpts)).rejects.toThrow("candidate custody changed while allocating its VM");
+    expect(h.vm.create).toHaveBeenCalledTimes(1);
+    expect((await h.store.fleetRegistry.get("b-x"))?.vmHome?.durableRebuildCandidate).not.toHaveProperty("instanceId");
+    expect((await h.store.users.records.get("UidA"))?.home.homeDisk).toEqual(oldHome);
+  });
+
+  it("refuses to prepare a candidate once the source epoch changes", async () => {
+    const { docs } = rebuildPlacement();
+    docs["gateways/b-source/assignments/UidA"].epoch = 10;
+    const h = harness(docs);
+    await expect(h.runtime.upsertInstance(upsertOpts)).rejects.toThrow("source assignment or home custody changed");
+    expect(h.vm.create).not.toHaveBeenCalled();
+    expect(h.vm.stop).not.toHaveBeenCalled();
+  });
+
   it("serializes route reads and publication so a slow snapshot cannot remove a concurrently started VM", async () => {
     let release!: () => void;
     let entered!: () => void;
@@ -1101,6 +1234,24 @@ describe("createVmGatewayRuntime creating a fresh VM", () => {
 describe("suspend parking", () => {
   const suspendedElsewhere = { ...suspended, gatewayId: "b-old" };
 
+  it("parks a VM and withdraws its route without rendering or replacing the installed bundle", async () => {
+    let current = running;
+    const h = harness({
+      "glmGateways/b-x": { ...initialRuntimeDoc("b-x"), runtime: "gce-vm", vm: { ...recorded } },
+    }, {
+      describe: vi.fn(async () => current),
+      suspend: vi.fn(async () => { current = suspended; }),
+    });
+
+    await expect(h.runtime.pauseVm("b-x", "UidA")).rejects.toMatchObject({ name: "VmPausePendingError" });
+    await vi.waitFor(() => expect(h.creationSettled).toHaveBeenCalledWith("b-x"));
+
+    expect(h.docs["glmGateways/b-x"].vm).toMatchObject({ status: "SUSPENDED" });
+    expect(h.routesPublished()).toEqual([{}]);
+    expect(h.helmCalls).toEqual([]);
+    expect(h.docs["glmGateways/b-x"].vmInstance).toBeUndefined();
+  });
+
   it("defers a converging VM pause while other gateways progress, then publishes the verified result", async () => {
     let current = running;
     let finish: () => void = () => {};
@@ -1905,6 +2056,34 @@ describe("createVmGatewayRuntime.recoverUnreachable", () => {
 });
 
 describe("createVmGatewayRuntime.deleteVm", () => {
+  it("erases both the promoted Builder and its retired source without losing disk custody", async () => {
+    const oldHome = { projectId: "octogee-test", zone: stopped.zone, name: "builder-old-home", id: "907", sizeGb: 30,
+      diskType: "pd-ssd" as const, source: `projects/octogee-test/zones/${stopped.zone}/disks/builder-old-home` };
+    const promotedHome = { ...oldHome, name: "promoted-home", id: "908",
+      source: `projects/octogee-test/zones/${stopped.zone}/disks/promoted-home` };
+    const oldVm = { ...stopped, gatewayId: "b-old", instanceId: "907" };
+    const promotedVm = { ...stopped, name: "promoted", gatewayId: "b-x", instanceId: "908",
+      labels: { ...OWNER_LABELS, purpose: "octogee-rebuild-candidate" } };
+    const h = harness({
+      "users/UidA": { provisioning: { homeDisk: promotedHome } },
+      "glmGateways/b-old": { ...initialRuntimeDoc("b-old"), runtime: "gce-vm", lifecycle: "failed", retiredAt: 3,
+        vmHome: { durableRebuildRetiredHome: { uid: "UidA", operationId: "switch-one", instanceId: "907", home: oldHome } } },
+      "glmGateways/b-x": { ...initialRuntimeDoc("b-x"), runtime: "gce-vm", lifecycle: "failed", retiredAt: 4,
+        vmHome: { durableRebuildCandidate: { uid: "UidA", sourceGatewayId: "b-old", sourceAssignmentEpoch: 1, phase: "promoted",
+          instanceId: "908", home: promotedHome, targetRelease: { release: 1, openclawSourceSha: "a".repeat(40), payloadHash: "b".repeat(64) } } } },
+    }, {
+      findByLabels: vi.fn(async () => oldVm),
+      find: vi.fn(async name => ({ ...promotedVm, name })),
+      retainHome: vi.fn(async name => name === oldVm.name ? oldHome : promotedHome),
+    });
+    await expect(h.runtime.deleteVm("UidA")).resolves.toBe(true);
+    expect(h.vm.delete).toHaveBeenCalledTimes(2);
+    expect(h.vm.deleteRetainedHome).toHaveBeenCalledWith(oldHome, "UidA");
+    expect(h.vm.deleteRetainedHome).toHaveBeenCalledWith(promotedHome, "UidA");
+    expect(await h.store.fleetRegistry.get("b-old")).toBeNull();
+    expect(await h.store.fleetRegistry.get("b-x")).toBeNull();
+  });
+
   it("deletes the owner's VM wherever it is and reports absence", async () => {
     const h = harness({}, { findByLabels: vi.fn(async () => ({ ...stopped, name: "octogee-computer-test-uida-2", zone: "us-central1-a" })) });
     expect(await h.runtime.deleteVm("UidA")).toBe(true);
@@ -2493,7 +2672,7 @@ describe("GCS-backed disposable isolated parking", () => {
     const retained = harness({ ...gateway, "users/UidA": { provisioning: { homeCheckpoint: saved, homeDisk: home } } }, {
       describe: vi.fn(async () => null), readFamilyImage: vi.fn(async () => accepted), readImage: vi.fn(async () => accepted),
     });
-    await retained.runtime.upsertInstance(upsertOpts);
+    await createVm(retained);
     expect(retained.vm.create).toHaveBeenCalledWith(expect.objectContaining({ retainedHome: expect.objectContaining(home) }));
     expect(retained.vm.create.mock.calls[0][0].metadata).not.toHaveProperty("octogee-home-restore");
   });
@@ -2642,7 +2821,7 @@ describe("stopped retained-home boot replacement", () => {
       readFamilyImage: vi.fn(async () => accepted),
       readImage: vi.fn(async () => accepted),
     });
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
     expect(h.vm.deleteRetainingHome).toHaveBeenCalledWith(VM, ownedStopped.zone, "UidA", expect.objectContaining(home), "4242");
     expect(h.vm.create).toHaveBeenCalledWith(expect.objectContaining({ retainedHome: expect.objectContaining(home), image: expect.objectContaining(accepted) }));
     expect(h.vm.start).not.toHaveBeenCalled();
@@ -2789,7 +2968,7 @@ describe("stopped retained-home boot replacement", () => {
       readFamilyImage: vi.fn(async () => accepted),
       readImage: vi.fn(async () => accepted),
     });
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
     expect(h.vm.stop).toHaveBeenCalledWith(VM, ownedStopped.zone);
     expect(h.vm.resume).not.toHaveBeenCalled();
     expect(h.vm.deleteRetainingHome).toHaveBeenCalledWith(VM, ownedStopped.zone, "UidA", expect.objectContaining(home), "4242");
@@ -2846,7 +3025,7 @@ describe("stopped retained-home boot replacement", () => {
       readBootImage: vi.fn(async () => CURRENT_IMAGE),
       readFamilyImage: vi.fn(async () => accepted), readImage: vi.fn(async () => accepted),
     });
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
     expect(h.journalBootUpgrade).toHaveBeenCalledTimes(1);
     expect(h.journalBootUpgrade).toHaveBeenCalledWith({ gatewayId: "b-x", ownerUid: "UidA", instanceId: "4242", imageId: accepted.id }, expect.any(Function));
   });
@@ -2860,7 +3039,7 @@ describe("stopped retained-home boot replacement", () => {
       readBootImage: vi.fn(async () => CURRENT_IMAGE),
       readFamilyImage: vi.fn(async () => accepted), readImage: vi.fn(async () => accepted),
     }, undefined, {}, { clock: { now: receipt.observedAt + 300_000 } });
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
     expect(h.vm.deleteRetainingHome).toHaveBeenCalledWith(VM, ownedStopped.zone, "UidA", expect.objectContaining(home), "4242");
     expect(h.vm.create).toHaveBeenCalledWith(expect.objectContaining({ retainedHome: expect.objectContaining(home), image: expect.objectContaining(accepted) }));
     expect(h.vm.start).not.toHaveBeenCalled();
@@ -2918,7 +3097,7 @@ describe("stopped retained-home boot replacement", () => {
       readBootImage: vi.fn(async () => CURRENT_IMAGE),
       readFamilyImage: vi.fn(async () => accepted), readImage: vi.fn(async () => accepted),
     });
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
     expect(h.vm.deleteRetainingHome).toHaveBeenCalled();
     expect(h.vm.create).toHaveBeenCalledWith(expect.objectContaining({ retainedHome: expect.objectContaining(home) }));
     expect(h.log).toHaveBeenCalledWith(expect.stringContaining("unsaved project work"));
@@ -2941,7 +3120,7 @@ describe("stopped retained-home boot replacement", () => {
     });
     await expect(h.runtime.upsertInstance(upsertOpts)).rejects.toThrow("acknowledgement lost");
     expect(h.vm.start).not.toHaveBeenCalled();
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
     expect(h.vm.create).toHaveBeenCalledWith(expect.objectContaining({ retainedHome: expect.objectContaining(home), image: expect.objectContaining(accepted) }));
   });
   it("keeps the source when the admitted image family changes during replacement", async () => {
@@ -3058,18 +3237,39 @@ describe("stopped retained-home boot replacement", () => {
     const h = harness({ "glmGateways/b-x": { runtime: "gce-vm" }, "users/UidA": { provisioning: { homeDisk: home } } }, {
       describe: vi.fn(async () => null), readFamilyImage: vi.fn(async () => accepted), readImage: vi.fn(async () => accepted),
     });
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
     expect(h.vm.create).toHaveBeenCalledWith(expect.objectContaining({ retainedHome: expect.objectContaining(home), image: expect.objectContaining(accepted), zones: [home.zone], imageProject: home.projectId }));
     expect(h.vm.list).not.toHaveBeenCalled();
     expect(h.vm.deleteRetainedHome).not.toHaveBeenCalled();
     expect(readPath(h.docs["users/UidA"], "provisioning.homeDisk.bootImage")).toMatchObject({ homeId: home.id, id: accepted.id });
   });
+  it("runs retained-home VM creation asynchronously without blocking another gateway", async () => {
+    let finishFirst!: () => void;
+    const firstPending = new Promise<void>((resolve) => { finishFirst = resolve; });
+    const create = vi.fn(async (input: { instanceName: string; machineType: string }) => {
+      if (input.instanceName.includes("uida")) await firstPending;
+      return { description: { ...running, name: input.instanceName, machineType: input.machineType }, provisioningModel: "SPOT" as const, fellBackToStandard: false, alreadyExisted: false };
+    });
+    const h = harness({
+      "glmGateways/b-x": { runtime: "gce-vm" },
+      "glmGateways/b-y": { runtime: "gce-vm" },
+      "users/UidA": { provisioning: { homeDisk: home } },
+      "users/UidB": { provisioning: { openclaw: { gatewayId: "b-y" } } },
+    }, { describe: vi.fn(async () => null), create, readFamilyImage: vi.fn(async () => accepted), readImage: vi.fn(async () => accepted) });
+    await expect(h.runtime.upsertInstance(upsertOpts)).rejects.toBeInstanceOf(VmCreationPendingError);
+    await expect(h.runtime.upsertInstance({ ...upsertOpts, gatewayId: "b-y", builderIdentity: { ownerUid: "UidB", builderSlug: "bob" } })).rejects.toBeInstanceOf(VmCreationPendingError);
+    await vi.waitFor(() => expect(h.creationSettled).toHaveBeenCalledWith("b-y"));
+    expect(h.creationSettled).not.toHaveBeenCalledWith("b-x");
+    finishFirst();
+    await vi.waitFor(() => expect(h.creationSettled).toHaveBeenCalledWith("b-x"));
+  });
   it("keeps the selected image across a failed creation and changed family head", async () => {
     const create = vi.fn().mockRejectedValueOnce(new Error("capacity exhausted")).mockResolvedValue({ description: running, provisioningModel: "SPOT", alreadyExisted: false });
     const family = vi.fn().mockResolvedValueOnce(accepted).mockResolvedValue({ ...accepted, id: "333" });
     const h = harness({ "glmGateways/b-x": { runtime: "gce-vm" }, "users/UidA": { provisioning: { homeDisk: home } } }, { describe: vi.fn(async () => null), create, readFamilyImage: family, readImage: vi.fn(async () => accepted) });
-    await expect(h.runtime.upsertInstance(upsertOpts)).rejects.toThrow("capacity exhausted");
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
+    expect(h.log).toHaveBeenCalledWith(expect.stringContaining("capacity exhausted"));
+    await createVm(h);
     expect(family).toHaveBeenCalledTimes(1);
     expect(create.mock.calls[1][0].image.id).toBe(accepted.id);
   });

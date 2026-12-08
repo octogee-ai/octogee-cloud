@@ -100,8 +100,8 @@ function env(port?: number, openclawDir = "/home/node/.openclaw"): NodeJS.Proces
     GATEWAY_REVISION_ID: "walter-r7",
     GATEWAY_CLASS: "isolated",
     GATEWAY_PROFILE: "isolated",
-    API_PUBLIC_URL: "https://api.octogee.com",
-    APP_URL: "https://app.octogee.com",
+    API_PUBLIC_URL: "https://api.example.com",
+    APP_URL: "https://app.example.com",
     OPENCLAW_GATEWAY_URL: `http://127.0.0.1:${port ?? 18789}`,
     OPENCLAW_GATEWAY_TOKEN: "gateway-secret",
     OPENCLAW_DIR: openclawDir,
@@ -137,7 +137,7 @@ it.each(["admin", "member"] as const)("forwards parameterless reads for %s throu
   router.attach(edge);
   const edgePort = await listen(edge);
   const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-    headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+    headers: { cookie: issue(manager), origin: "https://api.example.com" },
   });
   const method = profile === "admin" ? "terminal.list" : "status";
   try {
@@ -319,7 +319,7 @@ describe("OpenClaw Dashboard HTTP surface", () => {
     expect(navigation.type).toBe("text/html");
     expect(navigation.text).toContain("OpenClaw Dashboard");
     expect(navigation.text).toContain("octogee-openclaw-dashboard-error");
-    expect(navigation.text).toContain('"https://app.octogee.com"');
+    expect(navigation.text).toContain('"https://app.example.com"');
     expect(navigation.text).not.toContain('postMessage({type:"octogee-openclaw-dashboard-error"},"*")');
     expect(asset.status).toBe(401);
     expect(asset.body).toEqual({ error: "dashboard-session-invalid", relaunch: true });
@@ -376,10 +376,10 @@ describe("OpenClaw Dashboard HTTP surface", () => {
     expect(captured.cookie).toBeUndefined();
     expect(captured["x-forwarded-for"]).toBeUndefined();
     expect(captured["x-openclaw-token"]).toBeUndefined();
-    expect(captured.origin).toBe("https://api.octogee.com");
+    expect(captured.origin).toBe("https://api.example.com");
     expect(captured["accept-encoding"]).toBe("identity");
     expect(response.headers["content-security-policy"]).toBe(
-      "default-src 'self'; frame-ancestors https://app.octogee.com; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' data:",
+      "default-src 'self'; frame-ancestors https://app.example.com; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self' data:",
     );
     expect(response.headers["x-frame-options"]).toBeUndefined();
     expect(response.headers["cross-origin-resource-policy"]).toBe("cross-origin");
@@ -683,10 +683,10 @@ describe("OpenClaw Dashboard HTTP surface", () => {
 
   it("rejects malformed or non-HTTPS Dashboard frame origins", () => {
     for (const APP_URL of [
-      "https://app.octogee.com/path",
-      "https://app.octogee.com?leak=1",
-      "https://user@app.octogee.com",
-      "http://app.octogee.com",
+      "https://app.example.com/path",
+      "https://app.example.com?leak=1",
+      "https://user@app.example.com",
+      "http://app.example.com",
       "ftp://localhost",
     ]) {
       expect(() => createOpenClawControlHttpRouter({
@@ -809,7 +809,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     router.attach(edge);
     const edgePort = await listen(edge);
     const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-      headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+      headers: { cookie: issue(manager), origin: "https://api.example.com" },
     });
     const messages: Array<{ id: string; ok: boolean; payload: unknown }> = [];
     let closeCode: number | undefined;
@@ -848,7 +848,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     router.attach(edge);
     const port = await listen(edge);
     const browser = new WebSocket(`ws://127.0.0.1:${port}/openclaw/desktop/observe?token=stolen`, {
-      headers: { origin: "https://api.octogee.com" },
+      headers: { origin: "https://api.example.com" },
     });
     const status = await new Promise<number | undefined>((resolve, reject) => {
       browser.on("unexpected-response", (_req, response) => { response.resume(); resolve(response.statusCode); });
@@ -889,7 +889,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
       authorize: async () => allowed, authorizationIntervalMs: 20, loadGatewayToken: async () => "gateway-secret" });
     router.attach(edge);
     const edgePort = await listen(edge);
-    const headers = { cookie, origin: "https://api.octogee.com" };
+    const headers = { cookie, origin: "https://api.example.com" };
     const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, { headers });
     const messages: any[] = [];
     browser.on("message", (data) => {
@@ -978,7 +978,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     authorize.mockResolvedValue(allowed);
 
     const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-      headers: { cookie, origin: "https://api.octogee.com" },
+      headers: { cookie, origin: "https://api.example.com" },
     });
     try {
       const status = await new Promise<number | undefined>((resolve) => {
@@ -1015,7 +1015,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     const edgePort = await listen(edge);
     const outcome = await new Promise<{ status: number; errorCode: string | undefined }>((resolve, reject) => {
       const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-        headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+        headers: { cookie: issue(manager), origin: "https://api.example.com" },
       });
       browser.once("unexpected-response", (_request, response) => {
         const errorCode = response.headers["x-octogee-ws-error"];
@@ -1048,7 +1048,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
       reconcilePlatformInvariants(currentConfig, {
         gatewayClass: "isolated",
         gatewayId: "walter",
-        apiOrigin: "https://api.octogee.com",
+        apiOrigin: "https://api.example.com",
       });
       let upstreamSocket: WebSocket | undefined;
       let retainedMutationLease: { release(): Promise<void> } | undefined;
@@ -1107,7 +1107,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
       router.attach(edge);
       const edgePort = await listen(edge);
       const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-        headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+        headers: { cookie: issue(manager), origin: "https://api.example.com" },
       });
       const browserClosed = new Promise<void>((resolve) => browser.once("close", () => resolve()));
       let collisionObserved!: () => void;
@@ -1267,7 +1267,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     router.attach(edge);
     const edgePort = await listen(edge);
     const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-      headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+      headers: { cookie: issue(manager), origin: "https://api.example.com" },
     });
     const hello = new Promise<Record<string, unknown>>((resolve, reject) => {
       const deadline = setTimeout(() => reject(new Error("delayed connect did not complete")), 1_000);
@@ -1401,7 +1401,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
       headers: {
         cookie: issue(manager),
-        origin: "https://api.octogee.com",
+        origin: "https://api.example.com",
         authorization: "Bearer browser-token",
         "x-forwarded-for": "forged",
       },
@@ -1518,7 +1518,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     router.attach(edge);
     const edgePort = await listen(edge);
     const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-      headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+      headers: { cookie: issue(manager), origin: "https://api.example.com" },
     });
     const response = await new Promise<Record<string, unknown>>((resolve, reject) => {
       const deadline = setTimeout(() => reject(new Error("hidden method was not forwarded")), 1_000);
@@ -1586,7 +1586,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     router.attach(edge);
     const edgePort = await listen(edge);
     const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-      headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+      headers: { cookie: issue(manager), origin: "https://api.example.com" },
     });
     const received: Record<string, unknown>[] = [];
     browser.on("message", (data) => {
@@ -1675,7 +1675,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     router.attach(edge);
     const edgePort = await listen(edge);
     const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-      headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+      headers: { cookie: issue(manager), origin: "https://api.example.com" },
     });
     let timedOutFrame: Record<string, unknown> | undefined;
     const statusFrame = await new Promise<Record<string, unknown>>((resolve, reject) => {
@@ -1753,7 +1753,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     router.attach(edge);
     const edgePort = await listen(edge);
     const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-      headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+      headers: { cookie: issue(manager), origin: "https://api.example.com" },
     });
     browser.on("message", (data) => {
       const frame = JSON.parse(data.toString()) as Record<string, unknown>;
@@ -1813,7 +1813,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     router.attach(edge);
     const edgePort = await listen(edge);
     const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-      headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+      headers: { cookie: issue(manager), origin: "https://api.example.com" },
     });
     const timeoutFrame = await new Promise<Record<string, unknown>>((resolve, reject) => {
       browser.on("error", reject);
@@ -1895,7 +1895,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     const edgePort = await listen(edge);
     const browserFrames: Array<Record<string, unknown>> = [];
     const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-      headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+      headers: { cookie: issue(manager), origin: "https://api.example.com" },
     });
     const completed = new Promise<void>((resolve, reject) => {
       const deadline = setTimeout(() => reject(new Error(`timed-id reuse did not settle: ${JSON.stringify(browserFrames)}`)), 1_000);
@@ -1983,7 +1983,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     router.attach(edge);
     const edgePort = await listen(edge);
     const first = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-      headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+      headers: { cookie: issue(manager), origin: "https://api.example.com" },
     });
     await new Promise<void>((resolve, reject) => {
       const deadline = setTimeout(() => reject(new Error("quarantined socket stayed open")), 1_000);
@@ -2024,7 +2024,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     });
 
     const second = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-      headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+      headers: { cookie: issue(manager), origin: "https://api.example.com" },
     });
     await new Promise<void>((resolve, reject) => {
       const deadline = setTimeout(() => reject(new Error("socket lease was not released")), 1_000);
@@ -2073,7 +2073,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     router.attach(edge);
     const edgePort = await listen(edge);
     const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-      headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+      headers: { cookie: issue(manager), origin: "https://api.example.com" },
     });
     await new Promise<void>((resolve, reject) => {
       browser.once("open", resolve);
@@ -2137,7 +2137,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     router.attach(edge);
     const edgePort = await listen(edge);
     const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
-      headers: { cookie: issue(manager), origin: "https://api.octogee.com" },
+      headers: { cookie: issue(manager), origin: "https://api.example.com" },
     });
     await new Promise<void>((resolve, reject) => {
       const deadline = setTimeout(() => reject(new Error("status RPC was not forwarded")), 1_000);
@@ -2176,7 +2176,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     const openclawDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-fence-"));
     tempDirs.push(openclawDir);
     const config: Record<string, unknown> = { agents: { defaults: { timeoutSeconds: 60 } } };
-    reconcilePlatformInvariants(config, { gatewayClass: "isolated", gatewayId: "walter", apiOrigin: "https://api.octogee.com", controlIdentity: "per-user", ownerUid: CLAIMED_ALICE.ownerUid, workspaceSlug: CLAIMED_ALICE.builderSlug });
+    reconcilePlatformInvariants(config, { gatewayClass: "isolated", gatewayId: "walter", apiOrigin: "https://api.example.com", controlIdentity: "per-user", ownerUid: CLAIMED_ALICE.ownerUid, workspaceSlug: CLAIMED_ALICE.builderSlug });
     const calls: string[] = [];
     const upstream = http.createServer();
     const wss = new WebSocketServer({ server: upstream });
@@ -2210,7 +2210,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     });
     router.attach(edge);
     const edgePort = await listen(edge);
-    const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, { headers: { cookie: issue(manager), origin: "https://api.octogee.com" } });
+    const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, { headers: { cookie: issue(manager), origin: "https://api.example.com" } });
     const seen: Record<string, Record<string, unknown>> = {};
     const result = await new Promise<Record<string, unknown>>((resolve, reject) => {
       browser.once("error", reject);
@@ -2247,7 +2247,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     const openclawDir = fs.mkdtempSync(path.join(os.tmpdir(), "openclaw-native-config-"));
     tempDirs.push(openclawDir);
     const config: Record<string, unknown> = { agents: { defaults: { timeoutSeconds: 60 } } };
-    reconcilePlatformInvariants(config, { gatewayClass: "isolated", gatewayId: "walter", apiOrigin: "https://api.octogee.com", controlIdentity: "per-user", ownerUid: CLAIMED_ALICE.ownerUid, workspaceSlug: CLAIMED_ALICE.builderSlug });
+    reconcilePlatformInvariants(config, { gatewayClass: "isolated", gatewayId: "walter", apiOrigin: "https://api.example.com", controlIdentity: "per-user", ownerUid: CLAIMED_ALICE.ownerUid, workspaceSlug: CLAIMED_ALICE.builderSlug });
     const retained: Array<{ release(): Promise<void> }> = [];
     const calls: Array<{ method: string; user: string | undefined }> = [];
     const upstream = http.createServer();
@@ -2285,7 +2285,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     });
     router.attach(edge);
     const edgePort = await listen(edge);
-    const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, { headers: { cookie: issue(manager), origin: "https://api.octogee.com" } });
+    const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, { headers: { cookie: issue(manager), origin: "https://api.example.com" } });
     const result = await new Promise<Record<string, unknown>>((resolve, reject) => {
       browser.once("error", reject);
       browser.once("close", () => resolve({ closed: true }));
@@ -2360,7 +2360,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
       router.attach(edge);
       const port = await listen(edge);
       const browser = new WebSocket(`ws://127.0.0.1:${port}/openclaw`, {
-        headers: { cookie: issue(manager), origin: "https://api.octogee.com" } });
+        headers: { cookie: issue(manager), origin: "https://api.example.com" } });
       const frames: Array<Record<string, unknown>> = [];
       browser.on("message", (data) => {
         const frame = JSON.parse(data.toString()); frames.push(frame);
@@ -2507,7 +2507,7 @@ describe("OpenClaw Dashboard WebSocket surface", () => {
     const browser = new WebSocket(`ws://127.0.0.1:${edgePort}/openclaw`, {
       headers: {
         cookie: issue(manager),
-        origin: "https://api.octogee.com",
+        origin: "https://api.example.com",
         "x-octogee-user": "forged-uid",
         "x-octogee-proxy": "1",
       },

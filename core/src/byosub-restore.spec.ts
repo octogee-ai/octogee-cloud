@@ -95,8 +95,8 @@ describe("isSafeAgentId (shared path-safety boundary)", () => {
 
 describe("codexHomeDir / codexAuthJsonPath (shared codex-home path atom)", () => {
   it("composes the per-agent codex-home — the C1a/A/B invariant path", () => {
-    expect(codexHomeDir(OC, "octogee-ceckert-coach")).toBe(
-      "/home/node/.openclaw/agents/octogee-ceckert-coach/agent/codex-home",
+    expect(codexHomeDir(OC, "octogee-fixture-coach")).toBe(
+      "/home/node/.openclaw/agents/octogee-fixture-coach/agent/codex-home",
     );
   });
 
@@ -1296,7 +1296,7 @@ describe("agentIdsFromConfig", () => {
       agentIdsFromConfig({
         agents: {
           list: [
-            { id: "octogee-ceckert-coach" },
+            { id: "octogee-fixture-coach" },
             { id: "octogee-ops-gw-walter" },
             {},
             { id: "" },
@@ -1305,7 +1305,7 @@ describe("agentIdsFromConfig", () => {
           ],
         },
       }),
-    ).toEqual(["octogee-ceckert-coach", "octogee-ops-gw-walter"]);
+    ).toEqual(["octogee-fixture-coach", "octogee-ops-gw-walter"]);
   });
 
   // OpenClaw 2026.7.2 migrates agents.list to keyed agents.entries at pre-boot
@@ -1319,12 +1319,12 @@ describe("agentIdsFromConfig", () => {
         agents: {
           entries: {
             main: { model: "x" },
-            "octogee-ceckert-coach": { model: "y" },
-            "octogee-ceckert-proj-cityscout-coach": {},
+            "octogee-fixture-coach": { model: "y" },
+            "octogee-fixture-proj-cityscout-coach": {},
           },
         },
       }),
-    ).toEqual(["main", "octogee-ceckert-coach", "octogee-ceckert-proj-cityscout-coach"]);
+    ).toEqual(["main", "octogee-fixture-coach", "octogee-fixture-proj-cityscout-coach"]);
   });
 
   it("ignores keys a removal nulled out rather than reporting a dead agent", () => {

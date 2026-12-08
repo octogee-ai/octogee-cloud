@@ -58,6 +58,33 @@ describe("user erasure cleanup without a product", () => {
     expect([...records.keys()]).toEqual(["users/uid-bo"]);
   });
 
+  it("keeps suspension evidence available until the separate verification step succeeds", async () => {
+    stubCleanupEnvironment("gcs");
+    const records = adaRecords();
+    records.set("glmOperations/suspend-1", {
+      kind: "suspend-user", status: "succeeded", input: { uid: SCOPE.uid, deletionId: "delete-1" },
+      inputUid: SCOPE.uid, createdBy: SCOPE.uid, createdAt: 1,
+      steps: [{ name: "unmount-gateway", status: "done" }],
+    });
+    const store = createDocumentFixtureStore(records);
+    await buildUserCloudCleanupDeps(store, vi.fn(), undefined, null).eraseUserRecords({
+      ...SCOPE, suspensionOperationId: "suspend-1",
+    });
+
+    expect(await store.journal.operations.get("suspend-1")).toMatchObject({ status: "succeeded" });
+    await expect(remainingPlatformUserState(store, SCOPE.uid, SCOPE.slug, SCOPE.currentOperationId, "suspend-1"))
+      .resolves.toEqual([]);
+  });
+
+  it("rejects storage erasure when the cleanup slug now belongs to another workspace owner", async () => {
+    stubCleanupEnvironment("gcs");
+    const records = adaRecords();
+    records.delete("users/uid-ada");
+    records.set("workspaces/ada", { id: "ada", slug: "ada", ownerUid: "uid-bo" });
+    const deps = buildUserCloudCleanupDeps(createDocumentFixtureStore(records), vi.fn(), undefined, null);
+    await expect(deps.deleteUserStorage(SCOPE)).rejects.toThrow("workspace slug belongs to a different owner");
+  });
+
   it("has no sign-in or computer home to delete", () => {
     stubCleanupEnvironment("gcs");
 
@@ -68,11 +95,11 @@ describe("user erasure cleanup without a product", () => {
   });
 
   it("refuses to report storage erased when no blob store can erase it", async () => {
-    stubCleanupEnvironment("gcs");
+    stubCleanupEnvironment("missing");
 
     const deps = buildUserCloudCleanupDeps(createDocumentFixtureStore({}), vi.fn(), undefined, null);
 
-    await expect(deps.deleteUserStorage(SCOPE)).rejects.toThrow("user blob erasure is not available for BLOB_STORE_BACKEND=gcs");
+    await expect(deps.deleteUserStorage(SCOPE)).rejects.toThrow("user blob erasure is not available for BLOB_STORE_BACKEND=missing");
   });
 });
 
@@ -108,7 +135,7 @@ describe("user erasure cleanup with a product", () => {
   });
 
   it("hands storage, computer home and sign-in erasure to the product", async () => {
-    stubCleanupEnvironment("gcs");
+    stubCleanupEnvironment("product");
     const data = productData();
 
     const deps = buildUserCloudCleanupDeps(createDocumentFixtureStore({}), vi.fn(), undefined, withProductData(data));

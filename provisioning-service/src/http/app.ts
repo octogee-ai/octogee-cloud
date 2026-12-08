@@ -11,21 +11,24 @@ import {
 } from "@octogee/shared/types/provisioning-service";
 import { authenticate, requireRole } from "../auth/authenticate.js";
 import type { Reviewer } from "../auth/token-review.js";
+import type { GitHost } from "../hosts/git-host.js";
 import type { CredentialStore } from "../hosts/credential-store.js";
 import type { Logger } from "../logger.js";
 import type { Metrics } from "../metrics.js";
-import { parseGitKeyHolder, parseGitKeyRelease, parseGitKeySpec, parseUserProvisioningSpec, validIdentifier } from "../resources/validate.js";
+import { parseGitKeyHolder, parseGitKeyHolderRelease, parseGitKeyRelease, parseGitKeySpec, parseSourceRevision, parseUserProvisioningSpec, validIdentifier } from "../resources/validate.js";
 import type { ChangeNotifier } from "../store/change-notifier.js";
 import type { ProvisioningStore } from "../store/provisioning-store.js";
 import type { WorkQueue } from "../worker/queue.js";
 import { callerRequestLimit, callerWaitLimit, type CallerLimits } from "./caller-limits.js";
 import { ApiError, sendError } from "./errors.js";
+import { serveInitialSharedConfig } from "./initial-shared-config.js";
 import type { ProbeState } from "./probes.js";
 
 export interface AppDependencies {
   store: ProvisioningStore;
   queue: WorkQueue;
   credentials: CredentialStore;
+  git?: GitHost;
   notifier: ChangeNotifier;
   reviewer: Reviewer;
   callerNamespace: string;
@@ -112,13 +115,14 @@ export function createApp(deps: AppDependencies): express.Express {
 
   v1.put("/users/:uid/provisioning", requireRole("writer"), async (request, response) => {
     const uid = uidOf(request);
-    const body = (request.body ?? {}) as { spec?: unknown; expectedResourceVersion?: unknown };
+    const body = (request.body ?? {}) as { spec?: unknown; sourceRevision?: unknown; expectedResourceVersion?: unknown };
     const spec = parseUserProvisioningSpec(body.spec);
+    const sourceRevision = parseSourceRevision(body.sourceRevision);
     const expected = body.expectedResourceVersion;
     if (expected !== undefined && (typeof expected !== "string" || !/^\d+$/.test(expected))) {
       throw new ApiError(400, INVALID, "expectedResourceVersion must be a resource version string");
     }
-    const { outcome, resource } = await deps.store.put(uid, spec, expected);
+    const { outcome, resource } = await deps.store.put(uid, spec, { sourceRevision, expectedResourceVersion: expected });
     deps.notifier.wakeAll();
     response.status(WRITE_STATUS[outcome]).json(resource);
   });
@@ -145,7 +149,9 @@ export function createApp(deps: AppDependencies): express.Express {
   });
 
   v1.delete("/users/:uid/provisioning", requireRole("writer"), async (request, response) => {
-    await deps.store.delete(uidOf(request));
+    const uid = uidOf(request);
+    const sourceRevision = parseSourceRevision(((request.body ?? {}) as { sourceRevision?: unknown }).sourceRevision);
+    await deps.store.delete(uid, sourceRevision);
     deps.notifier.wakeAll();
     response.status(204).end();
   });
@@ -164,6 +170,9 @@ export function createApp(deps: AppDependencies): express.Express {
     if (outcome.kind === "replayed") response.status(outcome.status).json(outcome.body);
     else response.status(202).json(outcome.resource);
   });
+
+  v1.post("/users/:uid/provisioning/initial-shared-system-config", requireRole("writer"), (request, response) =>
+    serveInitialSharedConfig(deps, uidOf(request), request.body, closedSignal(request, response), response));
 
   v1.get("/users/:uid/provisioning/events", requireRole("writer", "reader"), async (request, response) => {
     const items = await deps.store.events(uidOf(request));
@@ -235,12 +244,13 @@ export function createApp(deps: AppDependencies): express.Express {
   });
 
   v1.get("/git-key-holders", requireRole("key-retirer"), async (_request, response) => {
-    response.json({ holders: await deps.store.listGitKeyHolders() });
+    const { holders, asOf } = await deps.store.listGitKeyHolders();
+    response.json({ holders, asOf: asOf.toISOString() });
   });
 
   v1.delete("/git-key-holders/:holder", requireRole("key-retirer"), async (request, response) => {
     const { holder } = parseGitKeyHolder(String(request.params.holder));
-    const released = await deps.store.releaseGitKeys("holder", holder);
+    const released = await deps.store.releaseGitKeys("holder", holder, parseGitKeyHolderRelease(request.body));
     deps.notifier.wakeAll();
     response.status(202).json(released);
   });

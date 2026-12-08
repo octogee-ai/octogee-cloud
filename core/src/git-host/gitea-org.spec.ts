@@ -70,10 +70,10 @@ describe("gateway-edge gitea client — per-workspace org", () => {
     );
   });
 
-  it("createProjectGiteaRepo posts to /orgs/{org}/repos", async () => {
-    fetchMock.mockResolvedValueOnce(res(201, {}));
+  it("createProjectGiteaRepo posts to /orgs/{org}/repos and returns the created repository ID", async () => {
+    fetchMock.mockResolvedValueOnce(res(201, { id: 42, name: "my-game", owner: { login: "alice" } }));
     const { createProjectGiteaRepo } = await import("./gitea-client.js");
-    await expect(createProjectGiteaRepo("alice", "my-game", "desc", true)).resolves.toBe(true);
+    await expect(createProjectGiteaRepo("alice", "my-game", "desc", true)).resolves.toEqual({ created: true, repositoryId: 42 });
     expect(fetchMock.mock.calls[0][0]).toBe(
       "http://gitea.test:3000/api/v1/orgs/alice/repos",
     );
@@ -84,13 +84,14 @@ describe("gateway-edge gitea client — per-workspace org", () => {
     fetchMock
       .mockResolvedValueOnce(res(409, { message: "already exists" }))
       .mockResolvedValueOnce(res(200, {
+        id: 41,
         name: "my-game",
         owner: { login: "alice" },
         private: true,
         default_branch: "main",
       }));
     const { createProjectGiteaRepo } = await import("./gitea-client.js");
-    await expect(createProjectGiteaRepo("alice", "my-game", "desc", true)).resolves.toBe(false);
+    await expect(createProjectGiteaRepo("alice", "my-game", "desc", true)).resolves.toEqual({ created: false, repositoryId: 41 });
     expect(fetchMock.mock.calls.map(([url]) => url)).toEqual([
       "http://gitea.test:3000/api/v1/orgs/alice/repos",
       "http://gitea.test:3000/api/v1/repos/alice/my-game",
@@ -100,9 +101,9 @@ describe("gateway-edge gitea client — per-workspace org", () => {
   });
 
   it.each([
-    ["owner", { name: "my-game", owner: { login: "victim" }, private: true, default_branch: "main" }],
-    ["privacy", { name: "my-game", owner: { login: "alice" }, private: false, default_branch: "main" }],
-    ["default branch", { name: "my-game", owner: { login: "alice" }, private: true, default_branch: "master" }],
+    ["owner", { id: 41, name: "my-game", owner: { login: "victim" }, private: true, default_branch: "main" }],
+    ["privacy", { id: 41, name: "my-game", owner: { login: "alice" }, private: false, default_branch: "main" }],
+    ["default branch", { id: 41, name: "my-game", owner: { login: "alice" }, private: true, default_branch: "master" }],
   ])("rejects a create conflict when the existing repo has mismatched %s", async (_label, existing) => {
     fetchMock
       .mockResolvedValueOnce(res(409, { message: "already exists" }))
@@ -111,6 +112,26 @@ describe("gateway-edge gitea client — per-workspace org", () => {
     await expect(createProjectGiteaRepo("alice", "my-game", "desc", true)).rejects.toThrow(
       /binding mismatch|configuration mismatch/,
     );
+  });
+
+  it.each([
+    ["missing", undefined],
+    ["zero", 0],
+    ["fractional", 4.2],
+    ["string", "42"],
+    ["unsafe", Number.MAX_SAFE_INTEGER + 1],
+  ])("rejects a created repo whose repository ID is %s", async (_label, id) => {
+    fetchMock.mockResolvedValueOnce(res(201, { id, name: "my-game", owner: { login: "alice" } }));
+    const { createProjectGiteaRepo } = await import("./gitea-client.js");
+    await expect(createProjectGiteaRepo("alice", "my-game", "desc", true)).rejects.toThrow(
+      "Gitea returned an invalid repository ID for alice/my-game",
+    );
+  });
+
+  it("rejects a created repo bound to another owner", async () => {
+    fetchMock.mockResolvedValueOnce(res(201, { id: 42, name: "my-game", owner: { login: "victim" } }));
+    const { createProjectGiteaRepo } = await import("./gitea-client.js");
+    await expect(createProjectGiteaRepo("alice", "my-game", "desc", true)).rejects.toThrow(/binding mismatch/);
   });
 
   it("rejects a create conflict when no expected repo can be read back", async () => {

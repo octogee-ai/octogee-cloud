@@ -24,6 +24,7 @@ import { projectRepoProvider, removeProjectPlatformRecords } from "./project-pla
 import { projectCreateAdmission } from "./project-create-admission.js";
 import {
   isValidProjectStarter,
+  projectStarterFilesProblem,
   requestProjectStarterFiles,
   type ProjectStarterFile,
 } from "./project-starter-files.js";
@@ -44,6 +45,7 @@ export interface ProjectCreateActor {
     repoSource: { provider: "github"; owner: string; repo: string },
   ) => Promise<ProjectCreateResult | null>;
   source?: "ui" | "agent";
+  starterFiles?: ProjectStarterFile[];
 }
 
 export type ProjectCreateInput = FleetBrokerProjectCreateInput;
@@ -168,7 +170,7 @@ export async function createProjectForActor(
   const proofFailure = await proveCreateRepoSource(actor, plan);
   if (proofFailure) return proofFailure;
 
-  const starterFiles = await projectCreateStarterFiles(plan);
+  const starterFiles = await projectCreateStarterFiles(actor, plan);
   if (!starterFiles.ok) return starterFiles.result;
 
   const reservationFailure = await reserveProvisioningProject(plan);
@@ -188,8 +190,8 @@ export async function createProjectForActor(
     await writeProjectProductFields(plan);
     await writeProjectOwnerMember(plan);
     const channel = await provisionProjectMattermost(plan, chat, artifacts);
-    await provisionProjectCodeRepo(plan, starterFiles.files, artifacts);
-    await markProjectActive(plan);
+    const repositoryId = await provisionProjectCodeRepo(plan, starterFiles.files, artifacts);
+    await markProjectActive(plan, repositoryId);
     await provisionProjectAgentByDefault(plan);
     logger.info(`[projects] Created project ${plan.workspaceId}/${plan.slug}`, {
       source: plan.source,
@@ -249,9 +251,15 @@ async function admitProjectCreate(plan: ProjectCreatePlan): Promise<ProjectCreat
 }
 
 async function projectCreateStarterFiles(
+  actor: ProjectCreateActor,
   plan: ProjectCreatePlan,
 ): Promise<{ ok: true; files: ProjectStarterFile[] | null } | { ok: false; result: ProjectCreateResult }> {
   if (plan.ghRepoSource) return { ok: true, files: null };
+  if (actor.starterFiles !== undefined) {
+    const problem = projectStarterFilesProblem(actor.starterFiles);
+    if (problem) return { ok: false, result: bad(400, problem) };
+    return { ok: true, files: actor.starterFiles };
+  }
   const outcome = await requestProjectStarterFiles({
     uid: plan.uid,
     workspaceId: plan.workspaceId,
@@ -428,6 +436,8 @@ async function reserveProvisioningProject(plan: ProjectCreatePlan): Promise<Proj
     await projects.put({
       workspaceSlug: plan.workspaceId,
       projectSlug: plan.slug,
+      name: plan.trimmedName,
+      tagline: plan.trimmedTagline,
       ownerUid: plan.uid,
       ownerActive: true,
       giteaRepoName: plan.giteaRepoName,
@@ -579,7 +589,7 @@ async function provisionProjectCodeRepo(
   plan: ProjectCreatePlan,
   starterFiles: ProjectStarterFile[] | null,
   artifacts: ProjectProvisioningArtifacts,
-): Promise<void> {
+): Promise<number> {
   const repoResult = await provisionProjectRepoResult({
     workspaceId: plan.workspaceId,
     slug: plan.slug,
@@ -592,7 +602,7 @@ async function provisionProjectCodeRepo(
     ...(starterFiles ? { starterFiles } : {}),
   });
   artifacts.repoCreated = repoResult.created;
-  if (!repoResult.error) return;
+  if (repoResult.error === null) return repoResult.repositoryId;
   throw new ProjectProvisioningError(
     repoResult.error,
     "Project provisioning failed - could not create code repo",
@@ -742,8 +752,9 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function markProjectActive(plan: ProjectCreatePlan): Promise<void> {
+async function markProjectActive(plan: ProjectCreatePlan, giteaRepoId: number): Promise<void> {
   await platformStateStore.workspaces.projects.patch(plan.workspaceId, plan.slug, {
+    giteaRepoId,
     provisioningState: "active",
     provisioningError: null,
     visibility: plan.targetVisibility,

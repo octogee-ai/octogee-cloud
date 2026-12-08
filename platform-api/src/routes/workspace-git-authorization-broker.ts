@@ -115,6 +115,7 @@ async function authorize(req: Request, res: Response, deps: WorkspaceGitAuthoriz
     projectSlug: body.projectSlug,
     githubToken: null,
     commitAuthor: resolveCommitAuthor(req.user, body.slug),
+    repository: result.target.repository,
   };
   res.set("cache-control", "no-store").json(authorization);
 }

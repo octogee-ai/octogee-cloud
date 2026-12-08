@@ -8,6 +8,7 @@ import {
   type FeaturePolicy as FeaturePolicyContract,
   type FeatureSubject,
 } from "@octogee/shared/types/feature-flags";
+import { PRODUCT_FEATURE_FLAGS_REQUEST_TIMEOUT_MS, productFeatureFlagsFromEnvironment } from "./product-feature-flags.js";
 
 export interface FeatureFlagProvider {
   evaluate(subject: FeatureSubject, keys: readonly FeatureFlagKey[]): Promise<{
@@ -48,7 +49,9 @@ function within<T>(operation: Promise<T>, timeoutMs: number): Promise<T> {
 }
 
 function unavailableReason(error: unknown): "timeout" | "provider_error" {
-  return error instanceof FeatureEvaluationTimeout ? "timeout" : "provider_error";
+  return error instanceof FeatureEvaluationTimeout || (error instanceof DOMException && error.name === "TimeoutError")
+    ? "timeout"
+    : "provider_error";
 }
 
 export class FeaturePolicy implements FeaturePolicyContract {
@@ -156,4 +159,14 @@ export function configuredFeatureFlagProvider(env: NodeJS.ProcessEnv): FeatureFl
     );
   }
   return new StaticFeatureFlagProvider(keys.filter(isFeatureFlagKey));
+}
+
+
+export function featurePolicyFromEnvironment(
+  env: NodeJS.ProcessEnv,
+  { logger }: { logger?: FeaturePolicyLogger } = {},
+): FeaturePolicy {
+  const remote = productFeatureFlagsFromEnvironment(env);
+  const timeoutMs = remote ? PRODUCT_FEATURE_FLAGS_REQUEST_TIMEOUT_MS + 500 : undefined;
+  return new FeaturePolicy(remote ?? configuredFeatureFlagProvider(env), { logger, timeoutMs });
 }

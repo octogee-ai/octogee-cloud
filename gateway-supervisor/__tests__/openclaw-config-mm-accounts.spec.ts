@@ -198,7 +198,7 @@ describe("gatewayAgentRoster", () => {
   it("uses a non-user sentinel without a legacy default marker on a shared gateway", () => {
     const roster = gatewayAgentRoster([
       { id: "octogee-mike-coach", default: true },
-      { id: "octogee-ceckert-coach" },
+      { id: "octogee-fixture-coach" },
     ], "");
 
     expect(roster[0]).toMatchObject({
@@ -208,17 +208,17 @@ describe("gatewayAgentRoster", () => {
     expect(roster[0]).not.toHaveProperty("heartbeat");
     expect(roster.slice(1)).toEqual([
       { id: "octogee-mike-coach" },
-      { id: "octogee-ceckert-coach" },
+      { id: "octogee-fixture-coach" },
     ]);
   });
 
   it("keeps a dedicated gateway free of legacy default markers", () => {
     expect(gatewayAgentRoster([
       { id: "octogee-mike-coach" },
-      { id: "octogee-ceckert-coach" },
-    ], "ceckert")).toEqual([
+      { id: "octogee-fixture-coach" },
+    ], "fixture")).toEqual([
       { id: "octogee-mike-coach" },
-      { id: "octogee-ceckert-coach" },
+      { id: "octogee-fixture-coach" },
     ]);
   });
 
@@ -250,14 +250,14 @@ describe("gatewayAgentRoster", () => {
 describe("mattermostAccountBindingsNeedActivation", () => {
   it("does not restart for a new peer channel once that account's stable route is already live", () => {
     const account = {
-      agentId: "octogee-ceckert-coach",
-      match: { channel: "mattermost" as const, accountId: "ceckert-coach" },
+      agentId: "octogee-fixture-coach",
+      match: { channel: "mattermost" as const, accountId: "fixture-coach" },
     };
     const newPeer = {
-      agentId: "octogee-ceckert-coach",
+      agentId: "octogee-fixture-coach",
       match: {
         channel: "mattermost" as const,
-        accountId: "ceckert-coach",
+        accountId: "fixture-coach",
         peer: { kind: "group" as const, id: "new-project-channel" },
       },
     };
@@ -267,11 +267,11 @@ describe("mattermostAccountBindingsNeedActivation", () => {
 
   it("requires activation when a new project bot account route is introduced", () => {
     const current = [{
-      agentId: "octogee-ceckert-coach",
-      match: { channel: "mattermost", accountId: "ceckert-coach" },
+      agentId: "octogee-fixture-coach",
+      match: { channel: "mattermost", accountId: "fixture-coach" },
     }];
     const desired = buildUserBindings([{
-      slug: "ceckert",
+      slug: "fixture",
       channels: [],
       agentProjects: new Set(["gardyn"]),
     }]);
@@ -281,7 +281,7 @@ describe("mattermostAccountBindingsNeedActivation", () => {
 
   it("requires activation when a foreign agent still owns a desired account route", () => {
     const desired = buildUserBindings([{
-      slug: "ceckert",
+      slug: "fixture",
       channels: [{ channelId: "gardyn" }],
     }]);
     const current = [
@@ -290,7 +290,7 @@ describe("mattermostAccountBindingsNeedActivation", () => {
         agentId: "octogee-mike-coach",
         match: {
           channel: "mattermost",
-          accountId: "ceckert-coach",
+          accountId: "fixture-coach",
           peer: { kind: "group", id: "gardyn" },
         },
       },
@@ -301,7 +301,7 @@ describe("mattermostAccountBindingsNeedActivation", () => {
 
   it("marks a still-configured foreign account when its poisoned user route is removed", () => {
     const desired = buildUserBindings([{
-      slug: "ceckert",
+      slug: "fixture",
       channels: [{ channelId: "gardyn" }],
     }]);
     const current = [
@@ -311,7 +311,7 @@ describe("mattermostAccountBindingsNeedActivation", () => {
         match: { channel: "mattermost", accountId: "mike-coach" },
       },
       {
-        agentId: "octogee-ceckert-coach",
+        agentId: "octogee-fixture-coach",
         match: {
           channel: "mattermost",
           accountId: "mike-coach",
@@ -323,7 +323,7 @@ describe("mattermostAccountBindingsNeedActivation", () => {
         match: { channel: "mattermost", accountId: "jack-coach" },
       },
       {
-        agentId: "octogee-ceckert-proj-retired-coach",
+        agentId: "octogee-fixture-proj-retired-coach",
         match: {
           channel: "mattermost",
           accountId: "jack-coach",

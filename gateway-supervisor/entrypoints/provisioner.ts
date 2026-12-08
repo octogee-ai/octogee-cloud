@@ -1,7 +1,7 @@
 import { startGatewayScheduleObserver } from "../lib/gateway-schedule-observer.js";
 import "../src/main.js";
 import { createBrokeredProjectBlobHydrator } from "../lib/project-blob-materialization.js";
-import { persistUserProjects, persistSharedUserFiles, persistAssignedSharedUsers, startProjectAutosave } from "../lib/project-persistence.js";
+import { checkpointBuilderWorkspace, persistUserProjects, persistSharedUserFiles, persistAssignedSharedUsers, startProjectAutosave } from "../lib/project-persistence.js";
 import { createServiceLogger } from "@octogee/shared/server/service-logger";
 const runtimeLogger = createServiceLogger("provisioner");
 import { CONFIG_RELOAD_DEADLINE_MS } from "@octogee/shared/types/fleet-controller";
@@ -161,6 +161,7 @@ export interface FleetControllerRequestedFlushDeps {
   builderSlug: string;
   isolated: boolean;
   flushFiles: (slug: string) => Promise<unknown>;
+  checkpointBuilderWorkspace?: (slug: string) => Promise<unknown>;
   syncBlobs?: (slug: string) => Promise<void>;
   log: (message: string) => void;
   syncSystemConfig?: typeof syncSystemConfigForSlug;
@@ -185,15 +186,20 @@ export function createFleetControllerRequestedFlush(input: FleetControllerReques
     if (nativeReturn && (!input.isolated || !isIsolatedGatewayClassValue(input.gatewayClass) || input.builderSlug !== slug || expectedSystemConfigCommit)) {
       throw new Error("native return requires the configured user and a full-home checkpoint, not a config transfer");
     }
-    const syncSystemConfig = nativeReturn ? undefined : createFleetFlushSystemConfigSync({
-      slug,
-      builderSlug: input.builderSlug,
-      isolated: input.isolated,
-      expectedSystemConfigCommit,
-      log: input.log,
-      sync: input.syncSystemConfig,
-      readAcceptedCommit: input.readAcceptedCommit,
-    });
+    const sharedDurable = reason === "shared-durable-rebuild" && !input.isolated;
+    const syncSystemConfig = nativeReturn ? undefined : makeConfigFlush(sharedDurable);
+    function makeConfigFlush(verifyOnly: boolean) {
+      if (verifyOnly) return createFleetSystemConfigVerifyFlush(slug, undefined, input.readAcceptedCommit);
+      return createFleetFlushSystemConfigSync({
+        slug,
+        builderSlug: input.builderSlug,
+        isolated: input.isolated,
+        expectedSystemConfigCommit,
+        log: input.log,
+        sync: input.syncSystemConfig,
+        readAcceptedCommit: input.readAcceptedCommit,
+      });
+    }
     if (reason === "migration-converge") {
       if (!syncSystemConfig) {
         throw new Error(`migration converge has no durable system config for ${slug}`);
@@ -205,15 +211,30 @@ export function createFleetControllerRequestedFlush(input: FleetControllerReques
         log: input.log,
       });
     }
-    return runGatewayPreStopFlush({
-      gatewayId: input.gatewayId,
-      gatewayClass: input.gatewayClass,
-      flushFiles: () => input.flushFiles(slug),
-      syncBlobs: input.syncBlobs ? () => input.syncBlobs!(slug) : undefined,
-      syncSystemConfig,
-      log: input.log,
-    });
+    return runRequestedFileFlush(input, { slug, reason, syncSystemConfig });
   };
+}
+
+async function runRequestedFileFlush(
+  input: FleetControllerRequestedFlushDeps,
+  { slug, reason, syncSystemConfig }: {
+    slug: string;
+    reason: string;
+    syncSystemConfig: Parameters<typeof runGatewayPreStopFlush>[0]["syncSystemConfig"];
+  },
+) {
+  const strictWorkspace = reason === "builder-durable-rebuild";
+  const flushFiles = strictWorkspace ? input.checkpointBuilderWorkspace : input.flushFiles;
+  if (!flushFiles) throw new Error("Builder workspace checkpoint is unavailable");
+  const receipt = await runGatewayPreStopFlush({
+    gatewayId: input.gatewayId,
+    gatewayClass: input.gatewayClass,
+    flushFiles: () => flushFiles(slug),
+    syncBlobs: input.syncBlobs ? () => input.syncBlobs!(slug) : undefined,
+    syncSystemConfig,
+    log: input.log,
+  });
+  return strictWorkspace && receipt.ok ? { ...receipt, workspaceCheckpoint: true as const } : receipt;
 }
 
 export function createAssignedUserReader(
@@ -248,6 +269,20 @@ export async function readUserEnsureAdmission(
   const assignment = (await brokerClient.assignmentRoster()).find((row) => row.uid === uid);
   if (!assignment) throw new Error(`missing canonical assignment for ${uid}`);
   return assignment.state !== "quiescing" && !assignment.restorePending;
+}
+
+export async function readFreshBuilderServingAssignment(
+  brokerClient: Pick<FleetBrokerClient, "uidForSlug" | "userSnapshot" | "assignmentRoster">,
+  { slug, assignmentEpoch, gatewayId }: { slug: string; assignmentEpoch: number; gatewayId: string },
+): Promise<boolean> {
+  const uid = await brokerClient.uidForSlug(slug);
+  if (!uid) return false;
+  const [snapshot, roster] = await Promise.all([brokerClient.userSnapshot(uid), brokerClient.assignmentRoster()]);
+  if (snapshot?.uid !== uid || snapshot.slug !== slug || snapshot.gatewayId !== gatewayId || snapshot.status !== "complete" ||
+      snapshot.runtimeMutationFenced !== false || snapshot.restoreAuthority !== undefined || snapshot.runtimeReset !== undefined) return false;
+  const owned = roster.filter(row => row.uid === uid);
+  const assignment = owned[0];
+  return owned.length === 1 && assignment.epoch === assignmentEpoch && assignment.state === "serving" && !assignment.restorePending;
 }
 
 export function createSystemConfigMutationGatedRpc(
@@ -382,6 +417,8 @@ async function main(): Promise<void> {
       brokerClient,
       adapter.seedUserSnapshotForMigration,
     ),
+    readFreshTargetServing: (slug, assignmentEpoch) =>
+      readFreshBuilderServingAssignment(brokerClient, { slug, assignmentEpoch, gatewayId: entrypointConfig.gatewayId }),
     readEnsureAdmission: (uid) => readUserEnsureAdmission(brokerClient, uid),
     stampMounted: async (uid, mounted) => {
       await brokerClient.setMounted(uid, mounted);
@@ -401,6 +438,7 @@ async function main(): Promise<void> {
       builderSlug,
       isolated,
       flushFiles: (slug) => flushUserFiles(slug, { persistProjects }),
+      checkpointBuilderWorkspace: isolated ? (slug) => flushUserFiles(slug, { persistProjects: checkpointBuilderWorkspace }) : undefined,
       syncBlobs: isolated
         ? undefined
         : (slug) => blobSyncForSlug(slug, {

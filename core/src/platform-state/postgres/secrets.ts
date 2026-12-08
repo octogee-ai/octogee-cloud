@@ -393,6 +393,15 @@ function createControlSessionsRepository(session: PostgresSession): ControlSessi
     async delete(sessionHash) {
       await deleteRecord(session, "access.controlSessions.delete", { table: CONTROL_SESSIONS_TABLE, key: [sessionHash] });
     },
+
+    async deleteByAttachmentId(attachmentId) {
+      await session.write(
+        "access.controlSessions.deleteByAttachmentId",
+        { aggregate: "control-session", key: `attachment:${attachmentId}` },
+        "DELETE FROM $schema.control_sessions WHERE attachment_id = $1::text",
+        [attachmentId],
+      );
+    },
   };
 }
 

@@ -2,6 +2,11 @@ import type { GatewayRuntime } from "@octogee/shared/types/glm";
 
 export type UnmountOutcome = "unmounted" | "skipped-no-live-pod";
 
+export interface SuspensionUnmountScope {
+  uid: string;
+  deletionId: string;
+}
+
 export interface GatewayUnmountTarget {
   gatewayId: string;
   revisionId: string;
@@ -13,6 +18,7 @@ export interface UnmountFromGatewayDeps {
   resolveGatewayUnmountTarget: (gatewayId: string) => Promise<GatewayUnmountTarget | null>;
   isRetiredSharedGateway: (gatewayId: string) => Promise<boolean>;
   isGatewayAbsent: (gatewayId: string) => Promise<boolean>;
+  isInactiveRetiredNativeVmForSuspension?: (gatewayId: string, scope: SuspensionUnmountScope) => Promise<boolean>;
 
   isRuntimeAbsent: (gatewayId: string, revisionId: string) => Promise<boolean>;
 
@@ -46,22 +52,32 @@ function describeFailure(err: TypeError): string {
   return cause ? `${err.message} (${cause})` : err.message;
 }
 
+async function skipRetiredGatewayUnmount(
+  deps: UnmountFromGatewayDeps, gatewayId: string, slug: string, suspension?: SuspensionUnmountScope,
+): Promise<boolean> {
+  if (/^shared-/.test(gatewayId)) {
+    if (!await deps.isRetiredSharedGateway(gatewayId)) return false;
+    deps.log(`[deprovision] unmount skipped for ${slug}: Shared gateway ${gatewayId} has completed retirement and no runtime`);
+    return true;
+  }
+  if (await deps.isGatewayAbsent(gatewayId)) {
+    deps.log(`[deprovision] unmount skipped for ${slug}: Isolated gateway ${gatewayId} has no root record, runtime record, deployment, pods or tenant references`);
+    return true;
+  }
+  if (!suspension || !await deps.isInactiveRetiredNativeVmForSuspension?.(gatewayId, suspension)) return false;
+  deps.log(`[deprovision] unmount skipped for ${slug}: gateway ${gatewayId} has verified inactive native retirement custody`);
+  return true;
+}
+
 export function createUnmountFromGateway(
   deps: UnmountFromGatewayDeps,
-): (gatewayId: string, slug: string) => Promise<UnmountOutcome> {
+): (gatewayId: string, slug: string, suspension?: SuspensionUnmountScope) => Promise<UnmountOutcome> {
   const retryDeadlineMs = deps.retryDeadlineMs ?? DEFAULT_RETRY_DEADLINE_MS;
   const retryIntervalMs = deps.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS;
 
-  return async (gatewayId, slug) => {
+  return async (gatewayId, slug, suspension) => {
     const target = await deps.resolveGatewayUnmountTarget(gatewayId);
-    if (!target && await deps.isRetiredSharedGateway(gatewayId)) {
-      deps.log(`[deprovision] unmount skipped for ${slug}: Shared gateway ${gatewayId} has completed retirement and no runtime`);
-      return "skipped-no-live-pod";
-    }
-    if (!target && !/^shared-/.test(gatewayId) && await deps.isGatewayAbsent(gatewayId)) {
-      deps.log(`[deprovision] unmount skipped for ${slug}: Isolated gateway ${gatewayId} has no root record, runtime record, deployment, pods or tenant references`);
-      return "skipped-no-live-pod";
-    }
+    if (!target && await skipRetiredGatewayUnmount(deps, gatewayId, slug, suspension)) return "skipped-no-live-pod";
     if (!target || target.gatewayId !== gatewayId) {
       throw new Error(`gateway ${gatewayId} has no validated serving revision`);
     }

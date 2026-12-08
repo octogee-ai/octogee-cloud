@@ -6,7 +6,7 @@ import { startFakeProvisioningService, type FakeProvisioningService } from "./fi
 import { operationAuditDocumentId } from "./operation-audit.js";
 import { MalformedRecordError } from "./platform-state/errors.js";
 import type { PlatformStateStore } from "./platform-state/store.js";
-import { createProvisioningServiceClient } from "./provisioning-service-client.js";
+import { createProvisioningServiceClient, type ProvisioningServiceClient } from "./provisioning-service-client.js";
 import { mirrorUserProvisioning } from "./provisioning-mirror.js";
 import { desiredUserProvisioningSpec } from "./provisioning-spec.js";
 import {
@@ -54,6 +54,7 @@ let secretPuts: UserSecretInput[];
 let watchers: Array<{ aggregate: string; listener: { onEvent: (event: unknown) => void } }>;
 let secretPutFailure: boolean;
 let unreadableUsers: Set<string>;
+let userReads: string[];
 const stoppers: Array<() => void> = [];
 
 function seedUser(uid: string, slug: string, admitted = true): void {
@@ -102,6 +103,7 @@ function store(): PlatformStateStore {
             get(recordsTarget, method, recordsReceiver) {
               if (method === "get") {
                 return async (uid: string) => {
+                  userReads.push(uid);
                   if (unreadableUsers.has(uid)) throw unreadable(uid);
                   return recordsTarget.get(uid);
                 };
@@ -206,6 +208,7 @@ async function deleteUser(uid: string): Promise<void> {
 }
 
 const puts = () => fake.requests.filter((request) => request.method === "PUT");
+const revisionOf = async (uid: string) => (await store().users.records.get(uid))!.revision;
 const audit = () => records.get(`glmOperations/${operationAuditDocumentId(PROVISIONING_SPEC_BACKFILL_KEY)}`);
 
 beforeAll(() => {
@@ -221,6 +224,7 @@ beforeEach(async () => {
   secretPuts = [];
   secretPutFailure = false;
   unreadableUsers = new Set();
+  userReads = [];
   watchers = [];
 });
 
@@ -516,6 +520,67 @@ describe("platform chat secrets", () => {
     expect(instance.mirrorRefusals()).toEqual([expect.objectContaining({ uid: "u1", outcome: "chat-id-mismatch", reason: expect.stringContaining("mm-earlier") })]);
   });
 
+  async function refusedUser(): Promise<ProvisioningSync> {
+    records.set("users/u1", { username: "lin", onboardingStep: "complete", provisioning: { status: "in_progress" }, mattermost: { userId: "mm-earlier" } });
+    const instance = started(sync());
+    await instance.snapshotLoaded();
+    await until(() => fake.resources.has("u1"));
+    fake.issueCredential("u1", "user-chat-token", USER_TOKEN);
+    fake.issueCredential("u1", "agent-chat-token", AGENT_TOKEN);
+    fake.setStatus("u1", CHAT_READY);
+    await until(() => instance.mirrorRefusals().length === 1);
+    return instance;
+  }
+
+  it("re-checks a refused mirror on resync and clears the refusal once the identity is corrected", async () => {
+    const instance = await refusedUser();
+    records.set("users/u1", { username: "lin", onboardingStep: "complete", provisioning: { status: "in_progress" }, mattermost: { userId: "mm-user" } });
+
+    await instance.resync();
+    await until(() => instance.counters.mirrors.written + instance.counters.mirrors.unchanged >= 1);
+
+    expect(instance.mirrorRefusals()).toEqual([]);
+  });
+
+  it("keeps a refusal while chat is not ready, since the identity was not checked again", async () => {
+    const instance = await refusedUser();
+    const notReadyBefore = instance.counters.mirrors["chat-not-ready"];
+
+    fake.setStatus("u1", { observedGeneration: 1, conditions: [] });
+    await until(() => instance.counters.mirrors["chat-not-ready"] > notReadyBefore);
+
+    expect(instance.mirrorRefusals()).toEqual([expect.objectContaining({ uid: "u1", outcome: "chat-id-mismatch" })]);
+  });
+
+  it("drops the refusal of a user who is removed, without waiting for a resync", async () => {
+    const instance = await refusedUser();
+
+    await deleteUser("u1");
+    await until(() => instance.counters.deletes.deleted === 1);
+
+    expect(instance.mirrorRefusals()).toEqual([]);
+  });
+
+  it("drops the refusal of a user who is being erased once a resync mirrors them again", async () => {
+    const instance = await refusedUser();
+
+    await markCloudTeardown(store(), "u1");
+    await instance.resync();
+    await until(() => instance.counters.mirrors["being-erased"] >= 1);
+
+    expect(instance.mirrorRefusals()).toEqual([]);
+  });
+
+  it("keeps reporting a refusal that still holds after resync", async () => {
+    const instance = await refusedUser();
+    const refusalsBefore = instance.counters.mirrors["chat-id-mismatch"];
+
+    await instance.resync();
+    await until(() => instance.counters.mirrors["chat-id-mismatch"] > refusalsBefore);
+
+    expect(instance.mirrorRefusals()).toEqual([expect.objectContaining({ uid: "u1", outcome: "chat-id-mismatch" })]);
+  });
+
   it("leaves the user record untouched and logs no token when a secret write fails", async () => {
     secretPutFailure = true;
     const instance = await chatReadyWithoutWaiting();
@@ -551,7 +616,7 @@ describe("a cloud teardown of a user not scheduled for deletion", () => {
     const putsBefore = puts().length;
 
     await markCloudTeardown(store(), "u1");
-    await expect(client().deleteProvisioning("u1")).resolves.toBe("deleted");
+    await expect(client().deleteProvisioning("u1", await revisionOf("u1"))).resolves.toBe("deleted");
     await until(() => instance.observed("u1") === undefined && instance.counters.specWrites["being-erased"] >= 1);
     await emitBuilders([{ type: "modified", key: "u1" }]);
     await instance.resync();
@@ -605,6 +670,61 @@ describe("a cloud teardown of a user not scheduled for deletion", () => {
     expect(fake.resources.has("u1")).toBe(false);
   });
 
+  it("refuses a second writer's spec that read the user before the teardown, and provisions the user again once re-admitted", async () => {
+    const instance = await chatReadyUser();
+    let entered: () => void = () => undefined;
+    const putEntered = new Promise<void>((resolve) => { entered = resolve; });
+    let release: () => void = () => undefined;
+    const putReleased = new Promise<void>((resolve) => { release = resolve; });
+    const service = client();
+    const otherWriter = createProvisioningSync({
+      store: store(),
+      client: {
+        ...service,
+        putProvisioning: async (uid, spec, options) => {
+          entered();
+          await putReleased;
+          return service.putProvisioning(uid, spec, options);
+        },
+      },
+      documents: { account: async (uid) => ACCOUNTS[uid] },
+      projection: recordingProjection(),
+      proxyUrl: null,
+      log: logInto(),
+    });
+    const staleWrite = otherWriter.writeSpec("u1").catch((error: unknown) => error);
+    await putEntered;
+
+    await markCloudTeardown(store(), "u1");
+    await expect(instance.deleteProvisioning("u1")).resolves.toBe("deleted");
+    release();
+
+    await expect(staleWrite).resolves.toMatchObject({ status: 409, code: "stale-source-revision" });
+    expect(fake.resources.has("u1")).toBe(false);
+
+    await store().users.records.patch("u1", { accountLifecycle: { status: "active" } });
+    await emitBuilders([{ type: "modified", key: "u1" }]);
+    await until(() => fake.resources.has("u1"));
+    expect(fake.resources.get("u1")?.generation).toBe(1);
+  });
+
+  it("refuses a second writer's spec that read the user before its record was deleted, and provisions a readmitted user", async () => {
+    const instance = await chatReadyUser();
+    const staleRevision = (await store().users.records.get("u1"))!.revision;
+
+    await markCloudTeardown(store(), "u1");
+    await expect(instance.deleteProvisioning("u1")).resolves.toBe("deleted");
+    await deleteUser("u1");
+    const stale = await client().putProvisioning("u1", desiredUserProvisioningSpec("u1", ACCOUNTS.u1), { sourceRevision: staleRevision })
+      .catch((error: unknown) => error);
+    expect(stale).toMatchObject({ status: 409, code: "stale-source-revision" });
+
+    seedUser("u1", "lin");
+    await emitBuilders([{ type: "added", key: "u1" }]);
+    await until(() => fake.resources.has("u1"));
+    expect(BigInt(fake.resources.get("u1")!.sourceRevision)).toBeGreaterThan(BigInt(staleRevision));
+  });
+
   it("keeps a scheduled deletion's id and erase time when it marks the teardown", async () => {
     seedUser("u1", "lin");
     const scheduled = { status: "deletion_scheduled" as const, deletionId: "d1", suspendedAt: 1, eraseAfter: 2 };
@@ -627,7 +747,7 @@ describe("users being erased", () => {
     const instance = await chatReadyUser();
     await store().users.records.patch("u1", { accountLifecycle: scheduledDeletion });
 
-    await expect(client().deleteProvisioning("u1")).resolves.toBe("deleted");
+    await expect(client().deleteProvisioning("u1", await revisionOf("u1"))).resolves.toBe("deleted");
     const putsAfterDelete = puts().length;
     await until(() => instance.observed("u1") === undefined && instance.counters.specWrites["being-erased"] >= 1);
     await instance.resync();
@@ -644,7 +764,7 @@ describe("users being erased", () => {
   it("keeps a removed hint from re-provisioning a user being erased", async () => {
     const instance = await chatReadyUser();
     await store().users.records.patch("u1", { accountLifecycle: scheduledDeletion });
-    await client().deleteProvisioning("u1");
+    await client().deleteProvisioning("u1", await revisionOf("u1"));
     await until(() => instance.observed("u1") === undefined);
     const putsAfterDelete = puts().length;
 
@@ -711,7 +831,7 @@ describe("chat accounts the platform already holds", () => {
 
   it("refuses inside the write when another writer records a different chat account after the check", async () => {
     seedUser("u1", "lin");
-    await client().putProvisioning("u1", desiredUserProvisioningSpec("u1", ACCOUNTS.u1));
+    await client().putProvisioning("u1", desiredUserProvisioningSpec("u1", ACCOUNTS.u1), { sourceRevision: await revisionOf("u1") });
     fake.issueCredential("u1", "user-chat-token", USER_TOKEN);
     fake.issueCredential("u1", "agent-chat-token", AGENT_TOKEN);
     const resource = fake.setStatus("u1", CHAT_READY);
@@ -750,6 +870,40 @@ describe("removed users", () => {
     expect(instance.observed("u1")).toBeUndefined();
   });
 
+  it("keeps a newer provisioning the watch applied while its delete was in flight", async () => {
+    seedUser("u1", "lin");
+    const real = client();
+    let recreatedVersion: string | undefined;
+    const racing: ProvisioningServiceClient = {
+      ...real,
+      async deleteProvisioning(uid, sourceRevision) {
+        const outcome = await real.deleteProvisioning(uid, sourceRevision);
+        const readmitted = String(BigInt(sourceRevision) + 1n);
+        const recreated = await client().putProvisioning(uid, desiredUserProvisioningSpec(uid, ACCOUNTS.u1), { sourceRevision: readmitted });
+        recreatedVersion = recreated.resource.resourceVersion;
+        await until(() => instance.observed(uid)?.resourceVersion === recreatedVersion);
+        return outcome;
+      },
+    };
+    const instance = started(createProvisioningSync({
+      store: store(),
+      client: racing,
+      documents: { account: async (uid) => ACCOUNTS[uid] },
+      projection: recordingProjection(),
+      proxyUrl: null,
+      log: logInto(),
+      watchTimeoutSeconds: 1,
+      retry: { baseDelayMs: 1, maxDelayMs: 2 },
+    }));
+    await instance.snapshotLoaded();
+    await until(() => instance.observed("u1") !== undefined);
+
+    await deleteUser("u1");
+    await until(() => instance.counters.deletes.deleted === 1);
+
+    expect(instance.observed("u1")?.resourceVersion).toBe(recreatedVersion);
+  });
+
   it("retries the delete until the service confirms it", async () => {
     const instance = await chatReadyUser();
     fake.failNext(503, 4);
@@ -763,7 +917,7 @@ describe("removed users", () => {
 
   it("deletes a provisioning whose user was removed while the fleet controller was down", async () => {
     seedUser("u1", "lin");
-    await client().putProvisioning("u1", desiredUserProvisioningSpec("u1", ACCOUNTS.u1));
+    await client().putProvisioning("u1", desiredUserProvisioningSpec("u1", ACCOUNTS.u1), { sourceRevision: await revisionOf("u1") });
     records.delete("users/u1");
 
     const instance = started(sync());
@@ -784,6 +938,30 @@ describe("removed users", () => {
     expect(deletesOf("u1")).toHaveLength(0);
     expect(fake.resources.has("u1")).toBe(true);
     expect(logs.some((line) => line.includes("❌ not deleting the provisioning of u1"))).toBe(true);
+  });
+
+  it("re-checks only the unreadable record when one user in a resync cannot be decoded", async () => {
+    seedUser("u1", "lin");
+    seedUser("u2", "ada");
+    const instance = started(sync());
+    await instance.snapshotLoaded();
+    await until(() => fake.resources.has("u1") && fake.resources.has("u2"));
+    await until(() => instance.observed("u1") !== undefined && instance.observed("u2") !== undefined);
+    unreadableUsers.add("u2");
+    userReads = [];
+    logs.length = 0;
+
+    await instance.resync();
+    await until(() => instance.counters.deletes.unreadable >= 1);
+
+    expect(userReads.filter((uid) => uid === "u1")).toEqual(["u1"]);
+    expect(instance.counters.deletes.kept).toBe(0);
+    expect(logs.filter((line) => line.includes("not deleting the provisioning of") && !line.includes(" of u2 "))).toEqual([]);
+    expect(logs.filter((line) => line.includes("kept the provisioning"))).toEqual([]);
+    expect(logs.filter((line) => line.includes("checking each one"))).toEqual([]);
+    expect(logs.filter((line) => line.includes("❌ not deleting the provisioning of u2"))).toHaveLength(instance.counters.deletes.unreadable);
+    expect(fake.resources.has("u1")).toBe(true);
+    expect(fake.resources.has("u2")).toBe(true);
   });
 
   it("counts a removed user whose uid the service cannot name as nothing to delete, without retrying", async () => {
@@ -825,12 +1003,17 @@ describe("removed users", () => {
     expect(fake.resources.get("u1")?.status.outputs.chat).toBeUndefined();
   });
 
-  it("forgets a provisioning the service deleted and sends a fresh spec for a user who is still admitted", async () => {
+  it("forgets a provisioning the service deleted and sends a fresh spec once the user record moves past the deletion", async () => {
     const instance = await chatReadyUser();
     const putsBefore = puts().length;
 
-    await client().deleteProvisioning("u1");
-    await until(() => fake.resources.get("u1")?.generation === 1 && puts().length === putsBefore + 1);
+    await client().deleteProvisioning("u1", await revisionOf("u1"));
+    await until(() => instance.observed("u1") === undefined && instance.counters.specWrites.failed >= 1);
+    expect(fake.resources.has("u1")).toBe(false);
+    expect(instance.specFailures()).toEqual([expect.objectContaining({ uid: "u1", reason: expect.stringContaining("source revision does not follow") })]);
+
+    await store().users.records.patch("u1", { accountLifecycle: { status: "active" } });
+    await until(() => fake.resources.get("u1")?.generation === 1 && puts().length > putsBefore + 1);
 
     expect(fake.resources.get("u1")?.status.outputs.chat).toBeUndefined();
     expect(instance.observed("u1")?.status.outputs.chat).toBeUndefined();
@@ -838,9 +1021,10 @@ describe("removed users", () => {
 
   it("forgets a deleted provisioning and writes nothing for a user who is gone", async () => {
     const instance = await chatReadyUser();
+    const deletedRevision = await revisionOf("u1");
     records.delete("users/u1");
 
-    await client().deleteProvisioning("u1");
+    await client().deleteProvisioning("u1", deletedRevision);
     await until(() => instance.observed("u1") === undefined);
     await instance.resync();
 
@@ -850,7 +1034,7 @@ describe("removed users", () => {
 
   it("refuses to mirror a user whose record vanishes between the read and the write", async () => {
     seedUser("u1", "lin");
-    await client().putProvisioning("u1", desiredUserProvisioningSpec("u1", ACCOUNTS.u1));
+    await client().putProvisioning("u1", desiredUserProvisioningSpec("u1", ACCOUNTS.u1), { sourceRevision: await revisionOf("u1") });
     fake.issueCredential("u1", "user-chat-token", USER_TOKEN);
     fake.issueCredential("u1", "agent-chat-token", AGENT_TOKEN);
     const resource = fake.setStatus("u1", CHAT_READY);
@@ -879,6 +1063,7 @@ describe("resource versions", () => {
       uid: "u1",
       generation: 1,
       resourceVersion,
+      sourceRevision: "1",
       spec: { ...desiredUserProvisioningSpec("u1", ACCOUNTS.u1), email },
       status: { observedGeneration: 0, conditions: [], outputs: { credentials: [] }, work: { state: "queued", attempts: 0, nextAttemptAt: null, lastAttemptAt: null } },
     }) as UserProvisioning;

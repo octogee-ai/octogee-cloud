@@ -197,12 +197,12 @@ vi.mock("@octogee/core/http/auth", () => ({
 
   requireAdmin: (req: any, _res: any, next: any) => {
     req.uid = "admin-user";
-    req.user = { email: "admin@octogee.com" };
+    req.user = { email: "admin@example.com" };
     next();
   },
   requireAuth: (req: any, _res: any, next: any) => {
     req.uid = "admin-user";
-    req.user = usersDocs["admin-user"] ?? { email: "admin@octogee.com" };
+    req.user = usersDocs["admin-user"] ?? { email: "admin@example.com" };
     next();
   },
 }));
@@ -1706,21 +1706,21 @@ describe("GET /api/admin/gateways/:id/details — drawer payload", () => {
     usersDocs = {
       "uid-alice": {
         username: "alice",
-        email: "alice@octogee.com",
+        email: "alice@example.com",
         throttleLevel: 0,
         lastActive: "2026-05-04T09:00:00Z",
         provisioning: { openclaw: { slug: "alice", gatewayId: "default" } },
       },
       "uid-bob": {
         username: "bob",
-        email: "bob@octogee.com",
+        email: "bob@example.com",
         throttleLevel: 2,
         lastActive: "2026-05-04T08:30:00Z",
         provisioning: { openclaw: { slug: "bob", gatewayId: "default" } },
       },
       "uid-carol": {
         username: "carol",
-        email: "carol@octogee.com",
+        email: "carol@example.com",
         provisioning: { openclaw: { slug: "carol", gatewayId: "gw-other" } },
       },
     };
@@ -1760,7 +1760,7 @@ describe("GET /api/admin/gateways/:id/details — drawer payload", () => {
     expect(alice).toMatchObject({
       uid: "uid-alice",
       username: "alice",
-      email: "alice@octogee.com",
+      email: "alice@example.com",
     });
     expect(res.body.recentOperations).toHaveLength(1);
     expect(res.body.recentOperations[0].id).toBe("op-this-gw");

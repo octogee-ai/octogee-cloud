@@ -1,3 +1,4 @@
+import { builderHasPreparedRebuildDestination } from "../environment-builder-rollout.js";
 import { planReturnedHomeArchive, type ParkedHomeArchiveGrant } from "../parked-home-archive.js";
 import { randomUUID } from "node:crypto";
 import { planRestoredHomeBackupRelease } from "./home-backup-release.js";
@@ -34,6 +35,26 @@ export function userAllowsInteractiveAccess(user: PlatformUserRecord): boolean {
 
 export function exactLeaseFence(lease: UserActivationLease, status: UserActivationLease["status"][]) {
   return { leaseId: lease.leaseId, generation: lease.generation, status };
+}
+
+function activationSnapshotText(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
+}
+
+export function withActivationRequestSnapshot(
+  lease: UserActivationLease,
+  builderSlug: string | null,
+  acceptedAt?: number,
+): UserActivationLease {
+  const metadata = fieldMap(lease.metadata);
+  const snapshot = {
+    builderSlug: lease.builderSlug ?? builderSlug,
+    cause: lease.cause ?? activationSnapshotText(metadata?.cause) ?? activationSnapshotText(lease.reason),
+    eventKey: lease.eventKey ?? activationSnapshotText(metadata?.eventKey),
+    requestedBy: lease.requestedBy ?? activationSnapshotText(metadata?.createdBy),
+    requestedAt: readMillis(lease.requestedAt) ?? acceptedAt ?? readMillis(metadata?.observedAt),
+  };
+  return { ...lease, ...Object.fromEntries(Object.entries(snapshot).filter(([, value]) => value != null)) };
 }
 
 function activationLeaseTransitionPatch(
@@ -328,6 +349,16 @@ function newHomeAdmitted(user: PlatformUserRecord, lease: UserActivationLease): 
       user.gateway?.gatewayId === lease.targetGatewayId);
 }
 
+async function assertPreparedDestinationDoesNotBlockReturn(transaction: PlatformStateTransaction,
+  lease: UserActivationLease, request: AdvanceActivationLeaseInput, now: number): Promise<void> {
+  if (request.toStatus !== "returning" || typeof lease.targetGatewayId !== "string" || lease.returnRequestedAt != null) return;
+  if (!await builderHasPreparedRebuildDestination(transaction, request.uid, lease.targetGatewayId, now)) return;
+  const operation = request.operationId ? await transaction.journal.operations.get(request.operationId) : null;
+  if (operation?.input.durableRecovery !== true) {
+    throw new IsolatedGatewayFenceError("Builder return is held while a durable rebuild destination is prepared");
+  }
+}
+
 export async function advanceActivationLease(
   input: Pick<IsolatedLifecycleDeps, "store" | "now" | "requireOwner">,
   given: AdvanceActivationLeaseInput,
@@ -342,13 +373,15 @@ export async function advanceActivationLease(
     }
     const request = withCanonicalOperationId(lease, given);
     const now = input.now();
-    const next = nextActivationLease(lease, request, now);
+    const snapshot = withActivationRequestSnapshot(lease, user.slug);
+    const next = nextActivationLease(snapshot, request, now);
     if (!next) {
       if (activationLeaseAdvanceAlreadyApplied(lease, request)) {
         return;
       }
       throw new IsolatedGatewayFenceError(`activation lease for ${request.uid} changed`);
     }
+    await assertPreparedDestinationDoesNotBlockReturn(transaction, lease, request, now);
     if (mode === "plan") return;
     const admitHome = request.toStatus === "active" && newHomeAdmitted(user, lease);
     const backupRelease = request.toStatus === "active" ? await planRestoredHomeBackupRelease(transaction, user, lease, now) : null;
@@ -356,13 +389,13 @@ export async function advanceActivationLease(
       await transaction.users.placementReceipts.create(request.uid, buildPlacementReceipt({
         kind: "activated",
         uid: request.uid,
-        lease,
+        lease: snapshot,
         leaseId: request.leaseId,
         generation: request.generation,
         now,
         overrides: {
-          wakeDurationMs: durationSince(readMillis(lease.requestedAt), now),
-          operationId: leaseString(lease, "activationOperationId"),
+          wakeDurationMs: durationSince(readMillis(snapshot.requestedAt), now),
+          operationId: leaseString(snapshot, "activationOperationId"),
         },
       }));
     }
@@ -411,8 +444,9 @@ export async function completeActivationLease(
     if (!sourceGatewayId || sourceGatewayId === request.targetGatewayId) {
       throw new IsolatedGatewayFenceError(`User ${request.uid} has not returned from ${request.targetGatewayId}`);
     }
+    const snapshot = withActivationRequestSnapshot(lease, user.slug);
     const completed = (sourceAssignmentEpoch: number) => nextCompletedActivationLease({
-      lease,
+      lease: snapshot,
       user,
       sizingKey,
       sizingProfile,
@@ -432,7 +466,7 @@ export async function completeActivationLease(
     await transaction.users.placementReceipts.create(request.uid, buildPlacementReceipt({
       kind: "returned",
       uid: request.uid,
-      lease,
+      lease: snapshot,
       leaseId: request.leaseId,
       generation: request.generation,
       now,

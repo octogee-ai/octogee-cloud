@@ -41,6 +41,11 @@ WebSocket upgrades and allow time for live connections to drain. Restrict
 direct operator access to service dashboards and use the fleet controller's
 operator authentication for the Admin API. [Gateway routing and authentication](architecture.md)
 
+To offer Project home to your team, enable it in the platform API and configure
+the browser-facing chat and Git origins. Give provisioned users the
+`/project-home/` URL on your HTTPS API host. They sign in with their own
+Mattermost accounts. [Project home Helm settings](team-project.md#configure-a-hosted-installation)
+
 For the shared GKE ingress, put these settings in the environment's Helm
 values. Replace the example hosts and address name. This excerpt supplies
 the edge values for a deployment whose identities, database connection,

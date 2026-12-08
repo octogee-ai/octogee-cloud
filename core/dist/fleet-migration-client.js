@@ -36,8 +36,20 @@ export function isDefinitiveConfigRpcRejection(error) {
                 rpc.status !== 408 &&
                 rpc.status !== 429);
 }
+const RESTORE_TRANSPORT_CODES = new Set([
+    "ECONNREFUSED", "ECONNRESET", "EHOSTUNREACH", "ENETUNREACH", "ETIMEDOUT",
+    "UND_ERR_BODY_TIMEOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_SOCKET",
+]);
+function safeRestoreTransportError(error) {
+    const direct = error instanceof Error && "code" in error ? error.code : null;
+    const cause = error instanceof Error ? error.cause : null;
+    const nested = cause instanceof Error && "code" in cause ? cause.code : null;
+    const code = [nested, direct].find(value => typeof value === "string" && RESTORE_TRANSPORT_CODES.has(value));
+    return code === undefined ? "fetch failed" : `fetch failed (${code})`;
+}
 function createFetchWithTimeout(fetchImpl) {
     return async (label, url, init, timeoutMs) => {
+        const resumeRestore = label.startsWith("/resume-restore/");
         const controller = new AbortController();
         let didTimeout = false;
         const timer = setTimeout(() => {
@@ -46,13 +58,22 @@ function createFetchWithTimeout(fetchImpl) {
         }, timeoutMs);
         try {
             const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
-            return await fetchImpl(url, { ...init, signal });
+            const response = await fetchImpl(url, { ...init, signal });
+            if (!resumeRestore || response.body === null)
+                return response;
+            return new Response(await response.arrayBuffer(), {
+                status: response.status,
+                statusText: response.statusText,
+                headers: response.headers,
+            });
         }
         catch (err) {
             if (didTimeout) {
-                throw new MigrationTransportError(`${label} timed out after ${timeoutMs}ms (${url})`, { cause: err });
+                const timeout = `${label} timed out after ${timeoutMs}ms`;
+                throw new MigrationTransportError(resumeRestore ? timeout : `${timeout} (${url})`, { cause: err });
             }
-            const message = err instanceof Error ? err.message : String(err);
+            const detail = err instanceof Error ? err.message : String(err);
+            const message = resumeRestore ? safeRestoreTransportError(err) : detail;
             throw new MigrationTransportError(`${label} transport failed: ${message}`, { cause: err });
         }
         finally {
@@ -103,6 +124,72 @@ async function isUnregisteredActivationReadinessRoute(response, path) {
         "<body>", `<pre>Cannot POST ${path}</pre>`, "</body>", "</html>", "",
     ].join("\n");
 }
+export class SharedRuntimeReentryUnavailableError extends Error {
+    name = "SharedRuntimeReentryUnavailableError";
+}
+async function postDurableRebuildPreflight(input, body) {
+    const { migrationId, gatewayId } = input;
+    const path = `/durable-rebuild-preflight/${encodeURIComponent(gatewayId)}`;
+    const post = createSignedGatewayPoster({
+        privateKey: input.privateKey,
+        resolveGatewayUrl: () => input.gatewayUrl,
+        fetchWithTimeout: createFetchWithTimeout(input.fetch ?? globalThis.fetch),
+    });
+    const response = await post({
+        gatewayId, transportId: gatewayId, migrationId, path,
+        jobId: gatewayScopedJobId(`durable-rebuild-preflight/${migrationId}`, gatewayId),
+        timeoutMs: MIGRATION_VERIFY_TIMEOUT_MS, signal: AbortSignal.timeout(MIGRATION_VERIFY_TIMEOUT_MS), body,
+    });
+    if (!response.ok) {
+        if (response.status === 409) {
+            const failure = await migrationRpcError(path, response);
+            if (failure.details?.error === "shared_runtime_reentry_unavailable") {
+                throw new SharedRuntimeReentryUnavailableError("Shared destination already released this tenant's local runtime");
+            }
+        }
+        else {
+            await response.body?.cancel();
+        }
+        throw new Error(`Target native durable rebuild preflight returned HTTP ${response.status}`);
+    }
+    return readSignedJsonResponse(response, path);
+}
+export async function assertSharedDurableSourceCapability(input) {
+    const { migrationId, gatewayId, uid, slug, sourcePodUid, sourceOpenClawSourceSha } = input;
+    const error = "Shared source does not attest durable exclusion receipt support";
+    const reply = await postDurableRebuildPreflight(input, {
+        migrationId, uid, slug, gatewayId, sharedSource: { sourcePodUid, sourceOpenClawSourceSha },
+    }).catch((cause) => { throw new Error(error, { cause }); });
+    if (reply?.durableExclusionReceipts !== true || reply.sourcePodUid !== sourcePodUid || reply.sourceOpenClawSourceSha !== sourceOpenClawSourceSha) {
+        throw new Error(error);
+    }
+}
+export async function assertSharedFreshRuntimeEligibility(input) {
+    const { migrationId, gatewayId, uid, slug, targetPodUid, targetOpenClawSourceSha } = input;
+    const reply = await postDurableRebuildPreflight(input, {
+        migrationId, uid, slug, gatewayId, targetOpenClawSourceSha, sharedEligibility: { targetPodUid },
+    });
+    if (reply?.eligible !== true || reply.targetPodUid !== targetPodUid || reply.targetOpenClawSourceSha !== targetOpenClawSourceSha) {
+        throw new Error("Target native Shared eligibility did not attest the expected destination pod and build");
+    }
+}
+export async function requestDurableRebuildPreflight(input) {
+    const { migrationId, gatewayId, uid, slug, expectedSystemConfigCommit, targetOpenClawSourceSha } = input;
+    const reply = await postDurableRebuildPreflight(input, { migrationId, uid, slug, gatewayId, expectedSystemConfigCommit, targetOpenClawSourceSha,
+        ...(input.disklessShared ? { disklessShared: input.disklessShared } : {}),
+        ...(input.plannedShared ? { plannedShared: input.plannedShared } : {}),
+        ...(input.isolatedCandidate ? { isolatedCandidate: input.isolatedCandidate } : {}),
+    });
+    if (reply?.configRevision !== expectedSystemConfigCommit || !Array.isArray(reply.skippedSettings) ||
+        reply.skippedSettings.length > 1_000 || !reply.skippedSettings.every(item => item && typeof item.path === "string" &&
+        item.path.length > 0 && item.path.length <= 512 && item.reason === "target_rejected")) {
+        throw new Error("Target native durable rebuild preflight did not verify the accepted configuration");
+    }
+    return {
+        configRevision: expectedSystemConfigCommit,
+        skippedSettings: reply.skippedSettings.map(({ path, reason }) => ({ path, reason })),
+    };
+}
 export { reconcileHeldNativeSource } from "./held-native-source-reconcile.js";
 export async function requestHeldNativeSourceReconcile(input) {
     const { binding } = input;
@@ -136,6 +223,34 @@ function readHeldSourceProof(reply, binding, nonce) {
         throw new Error("Held source returned a mismatched reconciliation proof");
     }
     return { verifiedAt: proof.verifiedAt, appliedFingerprint: proof.appliedFingerprint, activationManifestSha256: proof.activationManifestSha256 };
+}
+async function prepareRestoreStores(deps, request) {
+    const { resume, uid, slug, gatewayId, migrationId, freshRuntimeStores, workspaceCommits, expectedSystemConfigCommit, snapshot } = request;
+    if (freshRuntimeStores === true) {
+        const authority = snapshot.restoreAuthority;
+        if (resume !== true || !workspaceCommits || !expectedSystemConfigCommit || !authority || authority.uid !== uid ||
+            authority.slug !== slug || authority.gatewayId !== gatewayId || authority.migrationId !== migrationId || !deps.prepareFreshAgentStores) {
+            throw new Error("Fresh runtime restore requires authorized credential-only preparation");
+        }
+        await deps.prepareFreshAgentStores(authority);
+    }
+    else {
+        await deps.prepareAgentStores?.(gatewayId, slug);
+    }
+}
+function createFreshTargetResumer(postSignedJson, timeoutMs) {
+    return async ({ migrationId, gatewayId, transportId, slug, phase, assignmentEpoch }) => {
+        const response = await postSignedJson({
+            transportId: transportId ?? gatewayId, path: `/resume-fresh-target/${gatewayId}`,
+            gatewayId, migrationId, body: { migrationId, slug, phase, assignmentEpoch }, timeoutMs,
+            jobId: gatewayScopedJobId(`resume-fresh-target/${migrationId}`, gatewayId),
+        });
+        const acknowledged = phase === "check-support" ? response.supported === true : response.resumed === true;
+        if (!acknowledged || response.migrationId !== migrationId || response.slug !== slug ||
+            response.phase !== phase || response.assignmentEpoch !== assignmentEpoch) {
+            throw new Error("Fresh Builder resume acknowledgement did not match");
+        }
+    };
 }
 export function createMigrationClient(deps) {
     const log = deps.log ?? (() => undefined);
@@ -188,14 +303,17 @@ export function createMigrationClient(deps) {
             }
             return result;
         }),
-        async restoreTarget({ migrationId, gatewayId, transportId, uid, slug, snapshot, resume, workspaceCommits }) {
-            await deps.prepareAgentStores?.(gatewayId, slug);
+        async restoreTarget(request) {
+            await prepareRestoreStores(deps, request);
+            const { migrationId, gatewayId, transportId, uid, slug, snapshot, resume, workspaceCommits, expectedSystemConfigCommit, freshRuntimeStores } = request;
             const res = await postSignedJson({
                 transportId: transportId ?? gatewayId,
                 path: `/${resume === true ? "resume-restore" : "restore"}/${gatewayId}`,
                 gatewayId,
                 migrationId,
-                body: { migrationId, uid, slug, snapshot, ...(workspaceCommits === undefined ? {} : { workspaceCommits }) },
+                body: { migrationId, uid, slug, snapshot, ...(workspaceCommits === undefined ? {} : { workspaceCommits }),
+                    ...(expectedSystemConfigCommit === undefined ? {} : { expectedSystemConfigCommit }),
+                    ...(freshRuntimeStores === true ? { freshRuntimeStores } : {}) },
                 timeoutMs: transferMs,
             });
             log(`[migration-client] ✅ restoreTarget migrationId=${migrationId} slug=${slug} gateway=${gatewayId} steps=${res.steps.join(",")}`);
@@ -230,6 +348,24 @@ export function createMigrationClient(deps) {
                 throw new Error(`source ingress did not resume for ${slug}`);
             if (requireExactAcknowledgement && (response.migrationId !== migrationId || response.slug !== slug))
                 throw new Error("source ingress resume acknowledgement did not match");
+        },
+        resumeFreshTarget: createFreshTargetResumer(postSignedJson, quiesceMs),
+        async listExportPaths({ migrationId, gatewayId, transportId, slug, mode }) {
+            const path = `/export-paths/${gatewayId}`;
+            const response = await postSigned({
+                transportId: transportId ?? gatewayId, path, gatewayId, migrationId, body: { migrationId, slug, mode }, timeoutMs: quiesceMs,
+            });
+            if (!response.ok) {
+                const error = await migrationRpcError(path, response);
+                if (error.status === 404 && error.details.error === "no export paths")
+                    return [];
+                throw error;
+            }
+            const result = await readSignedJsonResponse(response, path);
+            if (result.migrationId !== migrationId || result.slug !== slug || !Array.isArray(result.sources)) {
+                throw new Error("export paths acknowledgement mismatch");
+            }
+            return result.sources;
         },
         async quiesce({ migrationId, gatewayId, transportId, slug, timeoutMs, stopMattermost, schedulerHandoff, schedulerMigrationId, retainNonportable }) {
             const handoff = schedulerHandoff

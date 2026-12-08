@@ -12,7 +12,7 @@ import type { ChatOutputs, UserProvisioning } from "@octogee/shared/types/provis
 import { NO_BROKER_RECORDS, type BrokerRecords } from "../lib/broker-records.js";
 import { createLegacyProvisioning, type LegacyProvisioning } from "../lib/legacy-provisioning.js";
 import { RecordingDocuments } from "../test-helpers/recording-documents.js";
-import { createFleetBrokerRoutes } from "./fleet-broker.js";
+import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
 
 const GATEWAY_ID = "shared-blue";
 const POD_NAME = "octogee-gateway-shared-blue-5bc59-p946t";
@@ -26,6 +26,7 @@ function provisioningResource(chat: ChatOutputs): UserProvisioning {
     uid: "uid-alice",
     generation: 1,
     resourceVersion: "4",
+    sourceRevision: "1",
     spec: {
       slug: "alice",
       displayName: { first: "Alice", last: "" },

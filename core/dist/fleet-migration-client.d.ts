@@ -1,4 +1,5 @@
-import { type ScheduleCheckRequestBody, type ScheduleCheckResult, type ScheduleRemoveRequestBody, type ScheduleRemoveResult, type ScheduleRestoreRequestBody, type ScheduleRestoreResult, type ScheduleSnapshotRequestBody, type ScheduleSnapshotResult, type ScheduleTransferRequestBody, type SchedulerMigrationRequestBody, type SchedulerMigrationResult, type FlushGatewayResponse, type HeldNativeSourceBinding, type HeldNativeSourceReconcileProof, type ImportResponse, type MigrationProgressRequestBody, type QuiesceResponse, type RestoreMigrationResponse, type UnmountResponse, type VerifyMigrationResponse } from "@octogee/shared/types/fleet-controller";
+import type { IsolatedConfigPreflightScope } from "@octogee/shared/types/fleet-broker";
+import { type ScheduleCheckRequestBody, type ScheduleCheckResult, type ScheduleRemoveRequestBody, type ScheduleRemoveResult, type ScheduleRestoreRequestBody, type ScheduleRestoreResult, type ScheduleSnapshotRequestBody, type ScheduleSnapshotResult, type ScheduleTransferRequestBody, type SchedulerMigrationRequestBody, type SchedulerMigrationResult, type ExportPathsResponse, type FlushGatewayResponse, type HeldNativeSourceBinding, type HeldNativeSourceReconcileProof, type ImportResponse, type MigrationProgressRequestBody, type MigrationTransferMode, type QuiesceResponse, type RestoreMigrationResponse, type UnmountResponse, type VerifyMigrationResponse } from "@octogee/shared/types/fleet-controller";
 import type { FleetBrokerProjectCheckoutScope, FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import type { MigrationSyncMode } from "./fleet-migration.js";
 export interface MigrationClientTimeouts {
@@ -14,6 +15,7 @@ export interface MigrationClientDeps {
     log?: (msg: string) => void;
     timeouts?: MigrationClientTimeouts;
     prepareAgentStores?: (gatewayId: string, slug: string) => Promise<void>;
+    prepareFreshAgentStores?: (authority: NonNullable<FleetBrokerUserSnapshot["restoreAuthority"]>) => Promise<void>;
     resolveTransferAttemptForCleanup?: (input: Parameters<MigrationClient["abortImport"]>[0]) => Promise<string | undefined>;
     transferState: MigrationClient["transferState"];
 }
@@ -49,6 +51,17 @@ export interface MigrationClient {
         role?: "target";
         requireExactAcknowledgement?: boolean;
     }): Promise<void>;
+    resumeFreshTarget(opts: GatewayAddress & {
+        migrationId: string;
+        slug: string;
+        assignmentEpoch: number;
+        phase: "check-support" | "ensure-process" | "activate";
+    }): Promise<void>;
+    listExportPaths(opts: GatewayAddress & {
+        migrationId: string;
+        slug: string;
+        mode: MigrationTransferMode;
+    }): Promise<ExportPathsResponse["sources"]>;
     quiesce(opts: {
         stopMattermost?: boolean;
         schedulerHandoff?: boolean;
@@ -77,6 +90,8 @@ export interface MigrationClient {
         slug: string;
         snapshot: FleetBrokerUserSnapshot;
         workspaceCommits?: Readonly<Record<string, string>>;
+        expectedSystemConfigCommit?: string;
+        freshRuntimeStores?: true;
     }): Promise<RestoreMigrationResponse>;
     transferState(opts: {
         migrationId: string;
@@ -127,6 +142,66 @@ export declare class MigrationTransportError extends Error {
     });
 }
 export declare function isDefinitiveConfigRpcRejection(error: unknown): boolean;
+export interface DurableRebuildPreflightReply {
+    configRevision: string;
+    skippedSettings: {
+        path: string;
+        reason: "target_rejected";
+    }[];
+}
+export declare class SharedRuntimeReentryUnavailableError extends Error {
+    name: string;
+}
+type DurablePreflightAddress = {
+    migrationId: string;
+    gatewayUrl: string;
+    privateKey: string;
+    gatewayId: string;
+    fetch?: typeof globalThis.fetch;
+};
+export declare function assertSharedDurableSourceCapability(input: DurablePreflightAddress & {
+    uid: string;
+    slug: string;
+    sourcePodUid: string;
+    sourceOpenClawSourceSha: string;
+}): Promise<void>;
+export declare function assertSharedFreshRuntimeEligibility(input: DurablePreflightAddress & {
+    uid: string;
+    slug: string;
+    targetPodUid: string;
+    targetOpenClawSourceSha: string;
+}): Promise<void>;
+export declare function requestDurableRebuildPreflight(input: {
+    migrationId: string;
+    gatewayUrl: string;
+    privateKey: string;
+    gatewayId: string;
+    uid: string;
+    slug: string;
+    expectedSystemConfigCommit: string;
+    targetOpenClawSourceSha: string;
+    isolatedCandidate?: IsolatedConfigPreflightScope;
+    disklessShared?: {
+        fromGatewayId: string;
+        claimStartedAt: number;
+        targetRelease: {
+            release: number;
+            openclawSourceSha: string;
+            payloadHash: string;
+        };
+    };
+    plannedShared?: {
+        fromGatewayId: string;
+        claimStartedAt: number;
+        targetPodUid: string;
+        targetRelease: {
+            release: number;
+            openclawSourceSha: string;
+            payloadHash: string;
+        };
+    };
+    fetch?: typeof globalThis.fetch;
+}): Promise<DurableRebuildPreflightReply>;
 export { reconcileHeldNativeSource } from "./held-native-source-reconcile.js";
 export declare function requestHeldNativeSourceReconcile(input: {
     binding: HeldNativeSourceBinding;

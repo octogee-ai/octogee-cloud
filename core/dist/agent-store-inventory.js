@@ -32,10 +32,11 @@ export async function listSqliteStores(root) {
     return stores.sort();
 }
 async function collectSqliteStores(dir, stores) {
+    const skipSubdirectories = path.basename(dir) === "codex-home";
     for (const dirent of await fs.readdir(dir, { withFileTypes: true })) {
         const abs = path.join(dir, dirent.name);
         if (dirent.isDirectory()) {
-            if (!isDoctorMigrationBackupDir(dirent.name))
+            if (!skipSubdirectories && !isDoctorMigrationBackupDir(dirent.name))
                 await collectSqliteStores(abs, stores);
             continue;
         }

@@ -131,6 +131,17 @@ describe("brokered adapter — GitHub-backed project checkout source", () => {
     ]);
   });
 
+  it("compares the checkout with the project's repository ID and carries it into the needs-clone target", async () => {
+    const { adapter } = mkAdapter([
+      { projectSlug: "camp", giteaRepoName: "alice-camp", giteaRepoId: 42, provisioningState: "active" },
+    ]);
+
+    await expect(adapter.listProjectsNeedingClone("alice")).resolves.toEqual([
+      { projectSlug: "camp", giteaRepoName: "alice-camp", giteaRepoId: 42 },
+    ]);
+    expect(gitMocks.projectCheckoutMatchesSource).toHaveBeenCalledWith("alice", "camp", "alice-camp", null, 42);
+  });
+
   it("keeps an active project with no checkout source pending, and says so", async () => {
     const { adapter, log } = mkAdapter([
       { projectSlug: "orphan", giteaRepoName: null, provisioningState: "active" },

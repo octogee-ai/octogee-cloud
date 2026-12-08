@@ -5,7 +5,7 @@ import type {
   OperationResult,
 } from "../operation-router.js";
 import type { UserCleanupContext } from "./deprovision-user.js";
-import type { UnmountOutcome } from "../lib/user-ops/unmount-gateway.js";
+import type { SuspensionUnmountScope, UnmountOutcome } from "../lib/user-ops/unmount-gateway.js";
 import type {
   ProductContext,
   ProductUserSuspension,
@@ -37,6 +37,7 @@ export interface UserSuspensionDeps {
   unmountFromGateway: (
     gatewayId: string,
     slug: string,
+    scope: SuspensionUnmountScope,
   ) => Promise<UnmountOutcome>;
   releasePlacement: (uid: string, capturedGatewayId: string | null) => Promise<void>;
   revokeConnectorGrants: (uid: string) => Promise<void>;
@@ -170,7 +171,7 @@ export function createSuspendUserHandler(
     await product?.afterVisibilityDeactivation(productJob, steps);
     if (cleanup.currentGatewayId && cleanup.slug) {
       await run("unmount-gateway", () =>
-        deps.unmountFromGateway(cleanup.currentGatewayId!, cleanup.slug));
+        deps.unmountFromGateway(cleanup.currentGatewayId!, cleanup.slug, { uid, deletionId }));
     } else {
       await skip("unmount-gateway");
     }

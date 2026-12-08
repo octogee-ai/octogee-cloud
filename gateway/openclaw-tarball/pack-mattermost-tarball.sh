@@ -23,6 +23,11 @@ if [ ! -f "$STAGE_DIR/package/dist/index.js" ]; then
   echo "FATAL: Mattermost artifact is missing compiled runtime output" >&2
   exit 1
 fi
+if [ ! -f "$FORK_DIR/dist/build-info.json" ]; then
+  echo "FATAL: the OpenClaw checkout has no dist/build-info.json; build it first" >&2
+  exit 1
+fi
+cp "$FORK_DIR/dist/build-info.json" "$STAGE_DIR/package/dist/build-info.json"
 mkdir -p "$OUT_DIR"
 rm -f "$OUT_DIR"/openclaw-mattermost-[0-9]*.tgz
 (

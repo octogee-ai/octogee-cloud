@@ -81,9 +81,48 @@ for resource_and_name in \
   read -r resource name <<<"$resource_and_name"
   assert_release_ownership "$resource" "$name" monitoring
 done
-for monitor in gmp-kube-state-metrics octogee-api octogee-gateway gateway-edge gitea glm-controller; do
+for monitor in gmp-kube-state-metrics octogee-api octogee-gateway gateway-edge gitea glm-controller provisioning-service; do
   assert_release_ownership clusterpodmonitoring "$monitor"
 done
+
+provisioning_deployment="$(kubectl get deployment provisioning-service --namespace "$TARGET_NAMESPACE" \
+  --context "$TARGET_KUBE_CONTEXT" --ignore-not-found -o name)" || {
+  echo "Could not look up the provisioning-service deployment in $TARGET_NAMESPACE" >&2
+  exit 1
+}
+if [[ -z "$provisioning_deployment" ]]; then
+  echo "provisioning-service is not deployed in $TARGET_NAMESPACE; skipping its scrape check"
+else
+  monitor_app="$(kubectl get clusterpodmonitoring provisioning-service --context "$TARGET_KUBE_CONTEXT" \
+    -o jsonpath='{.spec.selector.matchLabels.app}')"
+  pod_app="$(kubectl get deployment provisioning-service --namespace "$TARGET_NAMESPACE" --context "$TARGET_KUBE_CONTEXT" \
+    -o jsonpath='{.spec.template.metadata.labels.app}')"
+  [[ -n "$monitor_app" && "$monitor_app" == "$pod_app" ]] || {
+    echo "ClusterPodMonitoring provisioning-service selects app=$monitor_app but the deployment's pods are app=$pod_app" >&2
+    exit 1
+  }
+  up_query="$(node -e 'process.stdout.write(encodeURIComponent(process.argv[1]))' \
+    "up{job=\"provisioning-service\",namespace=\"$TARGET_NAMESPACE\"}")"
+  up_result="$(kubectl get \
+    --raw="/api/v1/namespaces/monitoring/services/http:gmp-frontend:9090/proxy/api/v1/query?query=$up_query" \
+    --context="$TARGET_KUBE_CONTEXT" --request-timeout=15s)" || {
+    echo "Could not query provisioning-service scrape status through gmp-frontend" >&2
+    exit 1
+  }
+  printf '%s' "$up_result" | node -e '
+const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+const series = result.data?.result ?? [];
+if (result.status !== "success" || series.length === 0) {
+  console.error("provisioning-service has no scraped targets");
+  process.exit(1);
+}
+const down = series.filter((sample) => sample.value?.[1] !== "1").map((sample) => sample.metric?.pod ?? "unknown pod");
+if (down.length > 0) {
+  console.error("provisioning-service scrape is failing for " + down.join(", "));
+  process.exit(1);
+}
+'
+fi
 rules_count=0
 while IFS= read -r rules_file; do
   rules_name="$(awk '/^metadata:/ { in_metadata = 1; next } in_metadata && /^  name:/ { print $2; exit }' "$rules_file")"
@@ -94,6 +133,8 @@ done < <(find "$REPO_DIR/charts/monitoring" -path "$REPO_DIR/charts/monitoring/t
 [[ "$rules_count" -gt 0 ]] || { echo "No alert rule sources found" >&2; exit 1; }
 prod_namespace="$(octogee_deployment_target_field --environment=prod namespace)"
 test_namespace="$(octogee_deployment_target_field --environment=test namespace)"
+kubectl get clusterrules --context "$TARGET_KUBE_CONTEXT" -o json |
+  node "$SCRIPT_DIR/lib/monitoring-rules.mjs" "$REPO_DIR/charts/monitoring" "$prod_namespace|$test_namespace"
 for namespace in "$prod_namespace" "$test_namespace"; do
   assert_release_ownership networkpolicy allow-gateway-edge-monitoring-scrape "$namespace"
 done

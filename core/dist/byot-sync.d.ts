@@ -1,3 +1,4 @@
+import { type UserPolicy } from "@octogee/shared/types/user-entitlements";
 import { type AgentModelSelections } from "@octogee/shared/types/agent-models";
 import { type UserAgentModelDefault } from "@octogee/shared/types/platform-config";
 import { type ModelCredentialConfigInput } from "./model-credential-materializer.js";
@@ -6,6 +7,7 @@ export interface HouseModelDefaultAgentModelInput {
     slug: string;
     model: string;
     source: "house-model";
+    inheritTools?: true;
 }
 export type ByotDefaultAgentModelInput = ByotInput & {
     houseModelRef?: string;
@@ -43,6 +45,7 @@ export interface DefaultAgentModelPatch {
 }
 export declare const STANDARD_CODEX_APP_SERVER: CodexAppServerPatch;
 export declare const ISOLATED_CODEX_APP_SERVER: CodexAppServerPatch;
+export declare function houseModelRefFrom(ref: unknown): string;
 export declare function isPlatformProviderRef(ref: string): boolean;
 export declare function byosDefaultAgentConfigPatch(input: DefaultAgentModelInput | null): DefaultAgentModelPatch | null;
 export declare function convergedDefaultAgentToolsValue(existing: unknown, tools: HouseModelDefaultAgentToolsBlock | null): Record<string, unknown> | undefined;
@@ -59,6 +62,7 @@ export declare function deriveDesiredByotState(userData: {
     byotActive?: boolean;
     username?: string;
     planInputs: Record<string, unknown>;
+    resolvedPolicy?: UserPolicy;
     freeTierModelRef?: unknown;
     builderAgentDefault?: unknown;
     provisioning?: {
