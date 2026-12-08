@@ -22,7 +22,7 @@ if 'ssh' in args and os.environ.get('BUILD_CASE') == 'pipeline-died':
     if 'tail -n +2 ' in args[-1]: print("  [guest] fatal: unable to access 'https://source.example/tool/': The requested URL returned error: 503")
     if 'kill -0' in args[-1]: print('dead')
 elif 'ssh' in args and 'tail -n' in args[-1]: print('PIPELINE_DONE')
-if 'ssh' in args and 'cat ~/image-build/omarchy-version' in args[-1]: print('4.5.0-2')
+if 'ssh' in args and 'cat ~/image-build/omarchy-version' in args[-1]: print('4.6.0-1')
 '''
 DEFAULT_REGISTRY = 'ghcr.io/octogee-ai/octogee-cloud'
 REGISTRY = 'registry.example/operator'
