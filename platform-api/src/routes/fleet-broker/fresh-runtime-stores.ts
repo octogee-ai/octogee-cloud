@@ -10,7 +10,7 @@ import { guestReleaseInstalled } from "@octogee/core/isolated-gateway-lifecycle"
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { collectStoredProjectAgentStates } from "@octogee/core/user-snapshot-mapping";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
-import type { FleetBrokerAgentAnchor, FleetBrokerAuxiliaryAnchor, FleetBrokerGatewayStateAnchor, FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
+import { activeAgentProjectIds, type FleetBrokerAgentAnchor, type FleetBrokerAuxiliaryAnchor, type FleetBrokerGatewayStateAnchor, type FleetBrokerUserRestoreAuthority } from "@octogee/shared/types/fleet-broker";
 import { gatewayVmPodName, isGatewayVmImageObservation } from "@octogee/shared/types/glm";
 import { isValidUsername, projectAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { boundGateway, FORBIDDEN, type GatewayBinding } from "./auth.js";
@@ -361,7 +361,7 @@ async function transactFreshRuntimeStores(params: FreshStoreTransaction): Promis
     : pinnedRuntimeIsCurrent(root, runtime, record(intent.targetRelease));
   if (!pinnedRuntime) return { status: 403 };
   if (!await freshStoreSourceExcluded(tx, scope, bound, operation)) return { status: 403 };
-  const roster = [workspaceDefaultAgentId(slug), ...projects.map(project => projectAgentId(slug, project.projectId))].sort();
+  const roster = [workspaceDefaultAgentId(slug), ...[...activeAgentProjectIds(projects)].map(projectId => projectAgentId(slug, projectId))].sort();
   const patchReceipt = (updated: Data) => tx.journal.operations.patch(operationId,
     { restoreAttempt: { ...intent, freshRuntimeStoreReceipt: updated } },
     { revision: operation.revision, status: ["running"], startedAt: operation.startedAt as number });

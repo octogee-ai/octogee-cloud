@@ -1,3 +1,8 @@
+export function activeAgentProjectIds(projectAgents) {
+    return new Set(projectAgents
+        .filter((project) => project.enabled && project.status !== "error" && typeof project.token === "string" && project.token.length > 0)
+        .map((project) => project.projectId));
+}
 export function isBlobObjectVersion(version, storage) {
     if (typeof version !== "string")
         return false;

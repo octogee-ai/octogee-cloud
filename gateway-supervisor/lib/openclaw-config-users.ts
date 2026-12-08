@@ -1,3 +1,4 @@
+import { activeAgentProjectIds } from "@octogee/shared/types/fleet-broker";
 import { PROJECT_AGENT_WORKSPACE_PARTS, type ProjectAgentIdentity } from "@octogee/shared/types/project";
 import { parseAgentId, projectAgentId } from "@octogee/shared/types/identity";
 import { PLATFORM_MATTERMOST_BASE_URL } from "@octogee/shared/types/openclaw-mattermost-accounts";
@@ -16,6 +17,7 @@ import {
 } from "./mattermost-account-secrets.js";
 import { userClaimSlug } from "@octogee/shared/server/user-claim";
 
+export { activeAgentProjectIds };
 export {
   PLATFORM_EMBEDDING_SECRET_PREFIX,
   platformOpenAiEmbeddingSecretId,
@@ -390,19 +392,6 @@ export interface ProjectAgentState {
   enabled: boolean;
   mmUserId: string | null;
   token: string | null;
-}
-
-// A project agent is ACTIVE (routable, gets an agent entry + account +
-// bindings) only once it is enabled AND its MM bot PAT is minted. Everything
-// keys off this one predicate so the config can never half-include an agent.
-export function activeAgentProjectIds(
-  projectAgents: ReadonlyArray<ProjectAgentState>,
-): Set<string> {
-  return new Set(
-    projectAgents
-      .filter((p) => p.enabled && p.status !== "error" && typeof p.token === "string" && p.token.length > 0)
-      .map((p) => p.projectId),
-  );
 }
 
 export interface ProjectAgentsBuildInput {
