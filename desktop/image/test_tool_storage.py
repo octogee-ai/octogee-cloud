@@ -524,4 +524,26 @@ class BootReconciliation(ToolStorage):
         self.assertFalse((self.tools / "installs/node/99.0.0").exists())
         self.assertFalse(any("node@99.0.0" in argv for argv in self.calls))
 
+    def test_configured_tools_missing_fails_safe_and_queries_mise_without_home_config(self):
+        config = self.home / ".config/mise/config.toml"
+        if config.exists():
+            config.unlink()
+        for label, reply in (
+            ("non_home_missing_tool", lambda argv, **_kw: types.SimpleNamespace(stdout=json.dumps({"node": [{"version": "24.0.0", "installed": False}]}), returncode=0)),
+            ("malformed_json", lambda argv, **_kw: types.SimpleNamespace(stdout="{not-json", returncode=0)),
+            ("non_dict_payload", lambda argv, **_kw: types.SimpleNamespace(stdout="[]", returncode=0)),
+            ("non_list_rows", lambda argv, **_kw: types.SimpleNamespace(stdout=json.dumps({"node": "bad"}), returncode=0)),
+            ("non_dict_row", lambda argv, **_kw: types.SimpleNamespace(stdout=json.dumps({"node": ["bad"]}), returncode=0)),
+            ("subprocess_error", lambda argv, **_kw: (_ for _ in ()).throw(subprocess.CalledProcessError(1, argv))),
+        ):
+            with self.subTest(label=label):
+                self.calls.clear()
+                def run_case(argv, **kwargs):
+                    self.calls.append(argv)
+                    if "--missing" in argv:
+                        return reply(argv, **kwargs)
+                    return self.command(argv, **kwargs)
+                SCRIPT["reconcile_boot"](self.home, self.tools, self.cache, run=run_case, processes=lambda _uid: [])
+                self.assertTrue(any(argv[-1] == "install" for argv in self.calls))
+
 if __name__ == "__main__": unittest.main()

@@ -345,24 +345,7 @@ def record_tools(home, tools, run=subprocess.run, rebuild_complete=False):
         return {"rebuildable": False}
 
 
-def has_mise_config(home):
-    for relative in (
-        ".config/mise/config.toml",
-        ".config/mise/config.local.toml",
-        ".mise/config.toml",
-        ".mise.toml",
-        "mise.toml",
-        ".tool-versions",
-    ):
-        if (home / relative).exists():
-            return True
-    conf_d = home / ".config/mise/conf.d"
-    return conf_d.is_dir() and any(conf_d.iterdir())
-
-
 def configured_tools_missing(home, run=subprocess.run):
-    if not has_mise_config(home):
-        return False
     try:
         output = mise(home, ["ls", "--missing", "--json", "--offline"], run).stdout
         missing = json.loads(output)
@@ -371,7 +354,8 @@ def configured_tools_missing(home, run=subprocess.run):
     if not isinstance(missing, dict):
         return True
     return any(
-        isinstance(rows, list) and any(not isinstance(row, dict) or not row.get("installed", False) for row in rows)
+        not isinstance(rows, list)
+        or any(not isinstance(row, dict) or not row.get("installed", False) for row in rows)
         for rows in missing.values()
     )
 
