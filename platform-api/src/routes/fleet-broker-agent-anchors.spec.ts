@@ -4,6 +4,7 @@ import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
+import { projectAgentSecretDocId } from "@octogee/core/mattermost/project-agent";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { gatewayVmPodName } from "@octogee/shared/types/glm";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
@@ -390,6 +391,16 @@ describe("fresh runtime store restore", () => {
     });
     await f.store.gateways.assignments.patch(TARGET, UID, { state: "serving" });
     expect((await f.call(restore)).status).toBe(403);
+  });
+
+  it("rebuilds the mounted Shared roster while retaining an archived project credential", async () => {
+    const f = await freshFixture({}, "shared");
+    await f.store.secrets.put(UID, {
+      kind: "project-agent-mattermost", secretId: projectAgentSecretDocId("shelved"), projectId: "shelved",
+      personalToken: "fixture-project-token", mattermostUserId: "fixture-project-user", createdAt: NOW, rotatedAt: null,
+    });
+    expect((await f.call(restore)).body).toMatchObject({ anchors: [], freshRuntimeStoreState: "new" });
+    expect((await f.call({ ...restore, configuredAgentIds: [ANCHOR.agentId, ARCHIVED.agentId] })).status).toBe(409);
   });
 
   it("refuses a replacement Shared pod and never gives it the reserved blob-read authority", async () => {

@@ -67,6 +67,9 @@ export interface FleetBrokerProjectAgent {
     mmUserId: string | null;
     token: string | null;
 }
+export declare function activeAgentProjectIds(projectAgents: ReadonlyArray<Pick<FleetBrokerProjectAgent, "projectId" | "enabled" | "token"> & {
+    status?: string | null;
+}>): Set<string>;
 export interface FleetBrokerDefaultAgentIdentity {
     name: string;
     emoji: string;

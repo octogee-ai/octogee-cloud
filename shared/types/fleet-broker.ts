@@ -84,6 +84,14 @@ export interface FleetBrokerProjectAgent {
   token: string | null;
 }
 
+export function activeAgentProjectIds(
+  projectAgents: ReadonlyArray<Pick<FleetBrokerProjectAgent, "projectId" | "enabled" | "token"> & { status?: string | null }>,
+): Set<string> {
+  return new Set(projectAgents
+    .filter((project) => project.enabled && project.status !== "error" && typeof project.token === "string" && project.token.length > 0)
+    .map((project) => project.projectId));
+}
+
 export interface FleetBrokerDefaultAgentIdentity {
   name: string;
   emoji: string;
