@@ -2,7 +2,7 @@ import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store"
 import { describe, expect, it, vi } from "vitest";
 import { rebuildVmName } from "../vm-lifecycle.js";
 import type { GatewayVmDescription } from "../lib/compute-vm.js";
-import { readRetiredNativeVmEvidence } from "../lib/user-ops/retired-native-vm-erasure.js";
+import { isInactiveRetiredNativeVmForSuspension, readRetiredNativeVmEvidence } from "../lib/user-ops/retired-native-vm-erasure.js";
 
 const retirement = { gatewayId: "builder-old", operationId: "retire-old", version: 1, completedAt: 4, runtime: "gce-vm" } as const;
 const scope = { uid: "UidOwner", retirement, deletionId: "delete-1" };
@@ -50,6 +50,22 @@ describe("parked native VM authority before account erasure", () => {
     expect(h.compute.readAttachedGuestDisks).toHaveBeenCalledExactlyOnceWith(vm.name, vm.zone, scope.uid, vm.instanceId, home.name);
     expect(h.compute.describe.mock.calls).toEqual([[vm.name, vm.zone], [vm.name, vm.zone]]);
   });
+
+  it.each(["parked", "running", "wrong-job", "missing-proof"])(
+    "checks the suspending owner's retired native runtime without advancing erasure: %s", async scenario => {
+      const h = fixture();
+      const job = h.docs[`customerDeletionJobs/${scope.deletionId}`]!;
+      job.version = 1;
+      job.status = scenario === "wrong-job" ? "hibernating" : "suspending";
+      job.requestedBy = "operator";
+      job.currentGatewayId = retirement.gatewayId;
+      if (scenario === "missing-proof") job.retiredGatewayProofs = {};
+      if (scenario === "running") h.compute.describe.mockResolvedValue({ ...vm, status: "RUNNING" });
+      const deps = { store: h.store, vm: h.compute, environment };
+      await expect(isInactiveRetiredNativeVmForSuspension(deps, scope.uid, scope.deletionId, retirement.gatewayId)).resolves.toBe(scenario === "parked");
+      if (scenario === "parked") await expect(h.run()).resolves.toBe("unverified");
+    },
+  );
 
   it("recognizes exact retired candidate custody with its own home", async () => {
     const h = fixture();

@@ -1,7 +1,7 @@
 import { createNativeReturnTargetRetirementVerifier } from "../lib/native-return-target-retirement.js";
 import { describe, expect, it, vi } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
-import { isRetiredSharedGateway, retiredSharedGatewayRuntimeAbsent } from "../lib/user-ops/retired-shared-gateway.js";
+import { isRetiredSharedGateway, isRetiredSharedGatewayForDeletion, retiredSharedGatewayRuntimeAbsent } from "../lib/user-ops/retired-shared-gateway.js";
 
 const gatewayId = "shared-9b3b204b1371";
 const operationId = `shared-pool-retire-${gatewayId}`;
@@ -98,6 +98,32 @@ describe("retired Shared gateway unmount proof", () => {
     });
     await expect(h.run()).resolves.toBe(false);
   });
+});
+
+describe("Shared retirement proof for account deletion", () => {
+  it.each(["completed", "missing-step", "missing-actor", "retained-data", "recreated", "live-runtime"])(
+    "admits an operator retirement only with complete read-only evidence: %s", async scenario => {
+      const h = harness();
+      delete h.records[`glmOperations/${operationId}`];
+      const retired = {
+        kind: "retire-gateway", status: "succeeded", gatewayId, createdAt: 100, completedAt: 200,
+        createdBy: scenario === "missing-actor" ? undefined : "operator@example.test",
+        input: { gatewayId, retirementClaimVersion: 1, retainData: scenario === "retained-data" },
+        steps: [
+          { name: "helm-uninstall", status: "done" },
+          { name: "revoke-agent-store-credentials", status: scenario === "missing-step" ? "skipped" : "done" },
+          { name: "delete-pvc", status: "done" },
+        ],
+      };
+      h.records["glmOperations/operator-retire"] = retired;
+      if (scenario === "recreated") {
+        h.records["glmOperations/new-add"] = { gatewayId, kind: "add-gateway", status: "succeeded", createdAt: 150 };
+      }
+      if (scenario === "live-runtime") h.readRuntimeAbsent.mockResolvedValue(false);
+      await expect(isRetiredSharedGatewayForDeletion(h.store, gatewayId, h.readRuntimeAbsent)).resolves.toBe(scenario === "completed");
+      await expect(h.run()).resolves.toBe(false);
+    },
+  );
 });
 
 describe("retired Shared Kubernetes absence", () => {

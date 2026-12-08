@@ -1,7 +1,7 @@
 import { isDeepStrictEqual } from "node:util";
 import { readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
 import { unsettledUserFences } from "@octogee/core/fleet-state";
-import type { FleetRegistryRecord, PlatformStateStore, PlatformUserRecord } from "@octogee/core/platform-state";
+import type { FleetRegistryRecord, PlatformStateStore, PlatformStateTransaction, PlatformUserRecord, UserDeletionJob } from "@octogee/core/platform-state";
 import { isUserParkedVm } from "@octogee/shared/types/glm";
 import { ownerVmLabels, PARKED_STATUSES, REBUILD_VM_PURPOSE, rebuildVmName } from "../../vm-lifecycle.js";
 import type { GatewayVmClient, GatewayVmDescription } from "../compute-vm.js";
@@ -15,6 +15,10 @@ export interface RetiredNativeVmScope {
 }
 
 export type RetiredNativeVmEvidence = "parked" | "absent" | "unverified";
+
+interface NativeVmEvidenceScope extends RetiredNativeVmScope {
+  suspensionGatewayId?: string;
+}
 
 interface RetiredNativeVmDeps {
   store: PlatformStateStore;
@@ -74,7 +78,18 @@ function ownerCanEraseRetiredVm(owner: PlatformUserRecord, deletionId: string): 
     owner.gateway === null && unsettledUserFences(owner.fences).length === 0;
 }
 
-async function readCustody(deps: RetiredNativeVmDeps, scope: RetiredNativeVmScope): Promise<{ custody: VmCustody | null } | null> {
+async function suspensionGatewayUnassigned(
+  tx: PlatformStateTransaction, gatewayId: string, job: UserDeletionJob, suspensionGatewayId: string,
+): Promise<boolean> {
+  if (job.currentGatewayId !== suspensionGatewayId || job.version !== 1 || !job.requestedBy?.trim()) return false;
+  const [gatewayEmpty, gatewayUsers] = await Promise.all([
+    tx.gateways.assignments.isEmpty(gatewayId),
+    tx.users.records.listByGateway(gatewayId, { limit: 1 }),
+  ]);
+  return gatewayEmpty && gatewayUsers.length === 0;
+}
+
+async function readCustody(deps: RetiredNativeVmDeps, scope: NativeVmEvidenceScope): Promise<{ custody: VmCustody | null } | null> {
   const { uid, deletionId, retirement } = scope;
   const { gatewayId } = retirement;
   return deps.store.transaction({ label: "customer-deletion.retired-native-vm-custody", readOnly: true }, async tx => {
@@ -82,8 +97,10 @@ async function readCustody(deps: RetiredNativeVmDeps, scope: RetiredNativeVmScop
       tx.users.records.get(uid), tx.gateways.roots.get(gatewayId), tx.fleetRegistry.get(gatewayId),
       tx.gateways.assignments.listForUid(uid), tx.jobs.deletions.get(deletionId),
     ]);
-    if (root !== null || assignments.length > 0 || job?.uid !== uid || job.status !== "hibernating" ||
+    const jobStatus = scope.suspensionGatewayId ? "suspending" : "hibernating";
+    if (root !== null || assignments.length > 0 || job?.uid !== uid || job.status !== jobStatus ||
         !isDeepStrictEqual(job.retiredGatewayProofs?.[gatewayId], retirement)) return null;
+    if (scope.suspensionGatewayId && !await suspensionGatewayUnassigned(tx, gatewayId, job, scope.suspensionGatewayId)) return null;
     if (!owner) return runtime === null ? { custody: null } : null;
     if (!ownerCanEraseRetiredVm(owner, deletionId)) return null;
     return { custody: runtime ? retainedRebuildCustody(runtime, scope, deps.environment) : parkedOwnerCustody(owner, gatewayId) };
@@ -99,7 +116,7 @@ function stoppedVmMatches(observed: GatewayVmDescription | null, expected: VmCus
     Object.entries(labels).every(([name, value]) => observed.labels[name] === value)].every(Boolean);
 }
 
-async function otherParkedOwnerVmsMatchRetirements(deps: RetiredNativeVmDeps, scope: RetiredNativeVmScope): Promise<boolean> {
+async function otherParkedOwnerVmsMatchRetirements(deps: RetiredNativeVmDeps, scope: NativeVmEvidenceScope): Promise<boolean> {
   const remaining = await deps.vm.list({ labels: {
     "octogee-owner-uid": scope.uid.toLowerCase(), "octogee-environment": deps.environment,
   } });
@@ -117,7 +134,7 @@ async function otherParkedOwnerVmsMatchRetirements(deps: RetiredNativeVmDeps, sc
   return true;
 }
 
-async function missingVmEvidence(deps: RetiredNativeVmDeps, scope: RetiredNativeVmScope,
+async function missingVmEvidence(deps: RetiredNativeVmDeps, scope: NativeVmEvidenceScope,
   custody: VmCustody | null,
 ): Promise<RetiredNativeVmEvidence> {
   if (!await otherParkedOwnerVmsMatchRetirements(deps, scope)) return "unverified";
@@ -125,6 +142,20 @@ async function missingVmEvidence(deps: RetiredNativeVmDeps, scope: RetiredNative
 }
 
 export async function readRetiredNativeVmEvidence(deps: RetiredNativeVmDeps, scope: RetiredNativeVmScope): Promise<RetiredNativeVmEvidence> {
+  return readNativeVmEvidence(deps, scope);
+}
+
+export async function isInactiveRetiredNativeVmForSuspension(
+  deps: RetiredNativeVmDeps, uid: string, deletionId: string, gatewayId: string,
+): Promise<boolean> {
+  const job = await deps.store.jobs.deletions.get(deletionId);
+  const proof = job?.retiredGatewayProofs?.[gatewayId];
+  if (!isUserGatewayRetirementProof(proof) || proof.gatewayId !== gatewayId || proof.runtime !== "gce-vm") return false;
+  const evidence = await readNativeVmEvidence(deps, { uid, deletionId, retirement: proof, suspensionGatewayId: gatewayId });
+  return evidence === "parked" || evidence === "absent";
+}
+
+async function readNativeVmEvidence(deps: RetiredNativeVmDeps, scope: NativeVmEvidenceScope): Promise<RetiredNativeVmEvidence> {
   const snapshot = await readCustody(deps, scope);
   if (!snapshot) return "unverified";
   const { custody } = snapshot;
