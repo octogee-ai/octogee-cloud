@@ -38,13 +38,28 @@ describe("brokered Shared diskless config preflight", () => {
 
   it("limits acknowledged config to the exact tenant's portable fields", async () => {
     mocks.read.mockResolvedValue({ configRevision: COMMIT, targetPodUid: "current" });
-    mocks.projects.mockResolvedValue([]);
+    mocks.projects.mockResolvedValue([
+      { projectId: "active", enabled: true, mmUserId: "bot-1", token: "pat-1", status: "ready", activationId: null },
+      { projectId: "archived", enabled: false, mmUserId: "bot-2", token: "pat-2", status: "ready", activationId: null },
+      { projectId: "broken", enabled: true, mmUserId: "bot-3", token: "pat-3", status: "error", activationId: null },
+      { projectId: "pending", enabled: true, mmUserId: null, token: null, status: "provisioning", activationId: null },
+    ]);
     mocks.git.mockImplementation(async (_org, endpoint: string) => endpoint.endsWith("/branches/main")
       ? { commit: { id: COMMIT } }
-      : { type: "file", encoding: "base64", content: Buffer.from(JSON.stringify(desired)).toString("base64") });
+      : { type: "file", encoding: "base64", content: Buffer.from(JSON.stringify({
+        ...desired,
+        agents: { entries: {
+          ...desired.agents.entries,
+          "octogee-alice-proj-active-coach": { name: "Active" },
+          "octogee-alice-proj-archived-coach": { name: "Archived" },
+          "octogee-alice-proj-broken-coach": { name: "Broken" },
+          "octogee-alice-proj-pending-coach": { name: "Pending" },
+        } },
+      })).toString("base64") });
     expect(await call("current")).toEqual({ status: 200, body: {
-      configRevision: COMMIT, agentIds: ["octogee-alice-coach"], desired: { agents: { entries: {
+      configRevision: COMMIT, agentIds: ["octogee-alice-coach", "octogee-alice-proj-active-coach"], desired: { agents: { entries: {
         "octogee-alice-coach": { name: "Alice", identity: { name: "Alice", emoji: "🐙" } },
+        "octogee-alice-proj-active-coach": { name: "Active" },
       } } },
     } });
   });
@@ -103,6 +118,9 @@ describe("brokered isolated candidate preflight", () => {
 
   it("supplies only the pinned owner's portable agent and default preferences", async () => {
     const { run, result, transaction } = isolatedCandidate();
+    mocks.projects.mockResolvedValue([
+      { projectId: "archived", enabled: false, mmUserId: "bot-2", token: "pat-2", status: "ready", activationId: null },
+    ]);
     await run();
     expect(result).toEqual({ status: 200, body: { configRevision: COMMIT, agentIds: ["octogee-alice-coach"], desired: {
       agents: { entries: { "octogee-alice-coach": { name: "Alice", identity: { name: "Alice", emoji: "🐙" } } },
@@ -197,6 +215,9 @@ describe("brokered planned Shared config preflight", () => {
 
   it("reads only the held owner revision for the exact automatic placement claim", async () => {
     const { run, result } = fixture();
+    mocks.projects.mockResolvedValue([
+      { projectId: "archived", enabled: false, mmUserId: "bot-2", token: "pat-2", status: "ready", activationId: null },
+    ]);
     await run();
     expect(result).toEqual({ status: 200, body: { configRevision: COMMIT, agentIds: ["octogee-alice-coach"], desired: {
       agents: { entries: { "octogee-alice-coach": { name: "Alice", identity: { name: "Alice", emoji: "🐙" } } } },
