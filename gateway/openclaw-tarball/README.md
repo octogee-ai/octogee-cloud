@@ -384,6 +384,63 @@ Record what the path held, then replace the pod. Remove each diagnostic once
 the selected base names the path, or logs the stack and cause of a reload
 failure, natively.
 
+### December 8 main refresh
+
+OpenClaw main was frozen at `ec4827bfd18c05268f1a6e411f1f54a3d529f711`
+(version `2026.12.4`). The exact-tip push ran `security-fast` successfully
+and skipped 41 jobs. The last successful scheduled full CI run passed 151
+jobs at `442b2db488921f0a9fc4130ab9c07ddf9633fede`.
+[Exact-tip CI](https://github.com/openclaw/openclaw/actions/runs/48092862502) ·
+[Last green full CI](https://github.com/openclaw/openclaw/actions/runs/47672942747)
+
+The range-diff accounts for all 25 December 7 commits. It pairs 23 unchanged
+commits, adapts `src/cron/store/scheduler-actor.worker.ts` to combine the
+overlay's migration-hold guard with native `startupCatchupWakeAtMs`, adds the
+startup import reduction patch `69aacf48e35` (skipping offline Doctor and
+migration-writer imports on converged Gateway boot and starting the schema
+reader earlier in preflight, tracked upstream in
+[#216005](https://github.com/openclaw/openclaw/pull/216005)), and regenerates
+Gateway validators, config baselines and the worker access inventory. All five
+retained `createNonRegularDatabasePathError` call sites remain verified.
+
+The preceding cloud head (`dca441b638a4049e848eb377475a3bcc905dfe54`) passed
+Checks, CodeQL, OpenSSF Scorecard, Build main, and both Shared and Isolated
+Kind smoke.
+[Preceding Kind smoke](https://github.com/octogee-ai/octogee-cloud/actions/runs/48094100926)
+
+The final overlay is `f88d029ee6e88c6e9b7929a35841a524005a1017`. The overlay
+full package build passed with the frozen lockfile and pnpm 12.15.0; its
+`dist/build-info.json` matches the clean checkout HEAD. Production typechecks
+(`tsgo:prod`), channel configuration checks (`config:channels:check`), and
+nine focused overlay and startup test files (117 passed, 1 Linux-only skipped)
+passed.
+[Overlay branch](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261208)
+
+All four plugin contract checks, both source stamps, the root tarball
+integrity check and all 25 staged patched npm controls passed. The Browser
+resources were regenerated from the same overlay commit. The bucket created
+both objects write-once and verified their hashes at the generations below.
+The mirror assets match those hashes and the prerelease tag points to the
+overlay commit.
+[Prerelease mirror](https://github.com/ceckert/openclaw/releases/tag/gateway-f88d029ee6e8-20261208)
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-f52afe8b.tgz` | `1796745523878137` | `f52afe8b689d771203eb11666a51743b1f957524f6c9f3fac597b5460e0a85a8` |
+| `openclaw-mattermost-06350c4a.tgz` | `1796745537166769` | `06350c4a5f004f8d9d8afb56768ba956a1bed9a38c79db1bf1a3404f70783858` |
+
+PostgreSQL 16 qualification passed the installed state upgrade from
+`e9c9cd30` under the restricted Gateway role. It verified 15 routines,
+19 triggers and 326 expressions. The definitions matched December 7, and
+both the source and compiled catalog now name the candidate from generation
+`1796746156325588`.
+[PostgreSQL qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/4ba7b700-af52-4a2e-b154-5d9e3566d6ce)
+
+Installer qualification passed. It verified source-matched OpenClaw, Codex,
+Parallel and Mattermost, the installed npm controls, and the Linux AMD64
+full plugin installer target.
+[Installer qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/243ab8fe-6093-4798-af34-ecd95154d633)
+
 ### December 7 main refresh
 
 OpenClaw main was frozen at `ab3f6967397c13a9dff802d5a5963f0cac5e0c5a`
