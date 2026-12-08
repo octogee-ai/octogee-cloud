@@ -200,8 +200,8 @@ function submit(bundle, { async, dryRun }) {
   }
 }
 
-function publishedPinFor(sourceSha) {
-  const pin = JSON.parse(readFileSync(join(ROOT, "gateway/openclaw-tarball/current.json"), "utf8"));
+export function publishedPinFor(sourceSha, pinPath = join(ROOT, "gateway/openclaw-tarball/current.json")) {
+  const pin = JSON.parse(readFileSync(pinPath, "utf8"));
   if (pin.sourceSha !== sourceSha) throw new Error(`current.json pins ${pin.sourceSha}, not --source-sha ${sourceSha}`);
   for (const key of ["openclawObject", "openclawSha256", "mattermostObject", "mattermostSha256"]) {
     if (typeof pin[key] !== "string" || !pin[key]) throw new Error(`current.json is missing ${key}`);
@@ -209,19 +209,23 @@ function publishedPinFor(sourceSha) {
   return pin;
 }
 
+export function resolvePinnedVersion(opts) {
+  if (typeof opts.version === "string" && opts.version) return opts.version;
+  if (typeof opts.checkout === "string" && opts.checkout) {
+    return JSON.parse(readFileSync(join(resolve(opts.checkout), "package.json"), "utf8")).version ?? "";
+  }
+  return "";
+}
+
 const COMMANDS = {
   installer: opts => {
+    if (opts["from-pin"] === true && (opts.root || opts.mattermost)) {
+      throw new Error("--from-pin cannot be combined with --root or --mattermost");
+    }
     const usePin = opts["from-pin"] === true || (!opts.root && !opts.mattermost);
     if (usePin) {
       const published = publishedPinFor(opts["source-sha"]);
-      const version = typeof opts.version === "string" && opts.version
-        ? opts.version
-        : opts.root
-          ? archiveBuildInfo(requireFile(opts.root, "--root"), run).version
-          : opts.checkout
-            ? JSON.parse(readFileSync(join(resolve(opts.checkout), "package.json"), "utf8")).version
-            : "";
-      return submit(installerBundle({ published, sourceSha: opts["source-sha"], version }), opts);
+      return submit(installerBundle({ published, sourceSha: opts["source-sha"], version: resolvePinnedVersion(opts) }), opts);
     }
     const root = requireFile(opts.root, "--root");
     const { commit, version } = archiveBuildInfo(root, run);
@@ -229,6 +233,9 @@ const COMMANDS = {
     return submit(installerBundle({ root, mattermost: requireFile(opts.mattermost, "--mattermost"), sourceSha: opts["source-sha"], version }), opts);
   },
   postgres: opts => {
+    if (opts["from-pin"] === true && opts.root) {
+      throw new Error("--from-pin cannot be combined with --root");
+    }
     const usePin = opts["from-pin"] === true || !opts.root;
     const published = usePin ? publishedPinFor(opts["source-sha"]) : undefined;
     let root;

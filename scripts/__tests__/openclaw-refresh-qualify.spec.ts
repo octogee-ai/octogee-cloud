@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
-  BUILD_SERVICE_ACCOUNT, CONSOLE, PROJECT, REGION, REGISTRY, SOURCE_STAGING, archiveBuildInfo, imagesBundle, installerBundle, postgresBundle, stageBundle,
+  BUILD_SERVICE_ACCOUNT, CONSOLE, PROJECT, REGION, REGISTRY, SOURCE_STAGING, archiveBuildInfo, imagesBundle, installerBundle, postgresBundle, publishedPinFor, resolvePinnedVersion, stageBundle,
   submitArgs, waitForBuilds, writeNativeDdl,
 } from "../../gateway/openclaw-tarball/qualify.mjs";
 import {
@@ -74,6 +74,26 @@ describe("qualification bundles", () => {
     });
     expect(bundle.substitutions).toMatchObject({ _NEW_OBJECT: published.openclawObject, _NEW_SHA256: published.openclawSha256 });
     expect(bundle.copies.some(copy => copy.to === "new-openclaw.tgz")).toBe(false);
+  });
+
+  it("validates the published pin file against --source-sha and resolves the pinned package version", () => {
+    const dir = temp();
+    const pinFile = join(dir, "current.json");
+    const valid = {
+      sourceSha: sha("a"),
+      openclawObject: "openclaw-fork-11111111.tgz", openclawSha256: "1".repeat(64),
+      mattermostObject: "openclaw-mattermost-22222222.tgz", mattermostSha256: "2".repeat(64),
+    };
+    writeFileSync(pinFile, JSON.stringify(valid));
+    expect(publishedPinFor(sha("a"), pinFile)).toEqual(valid);
+    expect(() => publishedPinFor(sha("b"), pinFile)).toThrow(`current.json pins ${sha("a")}, not --source-sha ${sha("b")}`);
+    writeFileSync(pinFile, JSON.stringify({ ...valid, openclawSha256: "" }));
+    expect(() => publishedPinFor(sha("a"), pinFile)).toThrow("current.json is missing openclawSha256");
+
+    writeFileSync(join(dir, "package.json"), JSON.stringify({ version: "2026.12.4" }));
+    expect(resolvePinnedVersion({ version: "2026.12.5", checkout: dir })).toBe("2026.12.5");
+    expect(resolvePinnedVersion({ checkout: dir })).toBe("2026.12.4");
+    expect(resolvePinnedVersion({})).toBe("");
   });
 
   it("refuses a previous pin that is not a generation-pinned object", () => {
