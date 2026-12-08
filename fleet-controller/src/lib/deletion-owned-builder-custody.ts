@@ -1,7 +1,7 @@
 import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
-import { unsettledUserFences } from "@octogee/core/fleet-state";
 import type { FleetRegistryRecord, PlatformStateStore, PlatformUserRecord, Revision, UserDeletionJob } from "@octogee/core/platform-state";
 import { PARKED_STATUSES } from "../vm-lifecycle.js";
+import { deletionWriterFencesSettled } from "./native-scheduler-retirement.js";
 import { expiredRebuildPreparationRetirementId, retiredSourceScope } from "./rebuild-source-retirement.js";
 import { isUserGatewayRetirementProof, userDeletionRetirementOperationId } from "./user-ops/user-gateway-retirement.js";
 
@@ -35,7 +35,7 @@ function stoppedBuilderCustody(runtime: FleetRegistryRecord): StoppedBuilderCust
 }
 
 function unassignedOwnerDeletion(user: PlatformUserRecord | null): string | undefined {
-  if (!user || user.gateway || unsettledUserFences(user.fences).length) return;
+  if (!user || user.gateway) return;
   const lifecycle = user.accountLifecycle;
   if (lifecycle && ["deletion_scheduled", "erasing"].includes(lifecycle.status)) return lifecycle.deletionId;
 }
@@ -65,7 +65,8 @@ export async function isDeletionOwnedBuilderCustody(store: PlatformStateStore, r
       tx.users.records.listByGateway(gatewayId, { limit: 1 }),
     ]);
     const deletionId = unassignedOwnerDeletion(user);
-    if (current?.revision !== revision || root || !empty || assignments.length || mirrors.length || !deletionId) return false;
+    if (current?.revision !== revision || root || !empty || assignments.length || mirrors.length || !user || !deletionId ||
+        !await deletionWriterFencesSettled(tx, user)) return false;
     return deletionRetiredGateway(await tx.jobs.deletions.get(deletionId), custody, gatewayId, retiredAt);
   });
 }

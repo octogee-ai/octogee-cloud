@@ -51,6 +51,32 @@ describe("parked native VM authority before account erasure", () => {
     expect(h.compute.describe.mock.calls).toEqual([[vm.name, vm.zone], [vm.name, vm.zone]]);
   });
 
+  it.each(["succeeded", "failed", "missing", "changed-cutover"] as const)(
+    "requires the exact completed scheduler return to prove a retired VM: %s", async scenario => {
+      const h = fixture();
+      const sourceGatewayId = "builder-returned";
+      const sharedGatewayId = "shared-current";
+      const migrationId = "scheduler-return";
+      const returnOperationId = "owner-return";
+      const receipt = {
+        uid: scope.uid, slug: "owner", sourceGatewayId, sharedGatewayId, migrationId, returnOperationId,
+        instanceName: "owner-previous-vm", instanceId: "135", zone: home.zone,
+        homeDiskId: home.id, homeDiskSource: home.source, cutoverCommittedAt: 1, completedAt: 2,
+      };
+      await h.store.users.records.setFence(scope.uid, "pendingNativeSchedulerRetirement", receipt, "absent");
+      if (scenario !== "missing") {
+        h.docs[`glmOperations/${returnOperationId}`] = {
+          kind: "migrate-user", status: scenario === "failed" ? "failed" : "succeeded",
+          createdAt: 0, startedAt: 1, cutoverCommittedAt: scenario === "changed-cutover" ? 2 : 1, completedAt: 2,
+          input: { uid: scope.uid, fromGatewayId: sourceGatewayId, toGatewayId: sharedGatewayId },
+          schedulerHandoff: { migrationId, uid: scope.uid, slug: "owner", fromGatewayId: sourceGatewayId, toGatewayId: sharedGatewayId },
+        };
+      }
+      await expect(h.run()).resolves.toBe(scenario === "succeeded" ? "parked" : "unverified");
+      expect((await h.store.users.records.get(scope.uid))?.fences.pendingNativeSchedulerRetirement).toEqual(receipt);
+    },
+  );
+
   it.each(["parked", "running", "wrong-job", "missing-proof"])(
     "checks the suspending owner's retired native runtime without advancing erasure: %s", async scenario => {
       const h = fixture();

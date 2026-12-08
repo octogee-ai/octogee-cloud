@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { builderReturnOperationId } from "@octogee/shared/types/isolated-operation-ids";
 import type { PlatformUserRecord, FleetRegistryRecord, GatewayRoot, OperationRecord, PlatformStateRepositories, PlatformStateStore, UntypedRecord, UserHomeArchive } from "@octogee/core/platform-state";
 import { archiveSchedulerCustodyMatches, retainedBootPreservesScheduler } from "@octogee/core/admin-fleet-router";
-import { migrationCancellationDeferred } from "@octogee/core/fleet-state";
+import { migrationCancellationDeferred, unsettledUserFences } from "@octogee/core/fleet-state";
 import type { MigrationClient } from "@octogee/core/fleet-migration-client";
 import type { BootReplacementWindow, GatewayVmClient } from "./compute-vm.js";
 
@@ -82,6 +82,26 @@ export function isCompletedNativeReturn(op: OperationRecord | undefined, pending
       uid: pending.uid, slug: pending.slug, fromGatewayId: pending.sourceGatewayId,
       toGatewayId: pending.sharedGatewayId, operationId: pending.returnOperationId,
     });
+}
+
+export async function deletionWriterFencesSettled(
+  store: Pick<PlatformStateRepositories, "journal">,
+  owner: PlatformUserRecord,
+): Promise<boolean> {
+  const { pendingNativeSchedulerRetirement: receipt, ...otherFences } = owner.fences;
+  if (unsettledUserFences(otherFences).length > 0) return false;
+  if (receipt === undefined) return true;
+  let retirement: Retirement | null;
+  try {
+    retirement = readNativeSchedulerRetirement(receipt);
+  } catch {
+    return false;
+  }
+  if (!retirement || retirement.uid !== owner.uid || retirement.slug !== owner.slug ||
+      retirement.completedAt === undefined) return false;
+  const returned = await store.journal.operations.get(retirement.returnOperationId);
+  return returned !== null && returned.completedAt !== null && returned.completedAt >= retirement.completedAt &&
+    isCompletedNativeReturn(returned, retirement);
 }
 
 type ArchiveAuthority = Extract<UserHomeArchive, { phase: "restored" }>;
