@@ -530,12 +530,24 @@ export async function readNativeSchedulerRetirementCustody(tx, user) {
 }
 function completedRetainedReturnMatchesUser(retired, user) {
     const { uid, slug, returnOperationId, migrationId, sourceGatewayId, sharedGatewayId, instanceName, instanceId, zone, homeDiskId, homeDiskSource, completedAt, cutoverCommittedAt } = retired;
-    const home = user.home.homeDisk;
     return [returnOperationId, migrationId, sourceGatewayId, sharedGatewayId, instanceName, instanceId, zone, homeDiskId, homeDiskSource]
         .every(value => typeof value === "string" && value.length > 0) &&
-        uid === user.uid && slug === user.slug && home?.id === homeDiskId && home?.source === homeDiskSource &&
+        uid === user.uid && slug === user.slug && retirementMatchesRetainedHome(retired, user) &&
         typeof cutoverCommittedAt === "number" && Number.isFinite(cutoverCommittedAt) && cutoverCommittedAt > 0 &&
         typeof completedAt === "number" && Number.isFinite(completedAt) && completedAt >= cutoverCommittedAt;
+}
+function retirementMatchesRetainedHome(retired, user) {
+    const { homeDisk: home, homeArchive: archive } = user.home;
+    if (home?.id === retired.homeDiskId && home?.source === retired.homeDiskSource)
+        return true;
+    const lease = user.activationLease;
+    return archive?.phase === "restored" && lease?.status === "parked" &&
+        archive.leaseId === lease.leaseId && archive.generation === lease.generation &&
+        archive.targetGatewayId === lease.targetGatewayId && archive.gatewayId === retired.sourceGatewayId &&
+        isDeepStrictEqual(archive.nativeSchedulerRetirement, retired) &&
+        archive.snapshot?.sourceDiskId === retired.homeDiskId && archive.snapshot?.sourceDisk === retired.homeDiskSource &&
+        typeof home?.id === "string" && home.id.length > 0 && home.id === archive.restoredDisk?.id &&
+        typeof home.source === "string" && home.source.length > 0 && home.source === archive.restoredDisk?.source;
 }
 function completedRetainedReturnMatchesJournal(retired, operation) {
     const { uid, slug, migrationId, sourceGatewayId, sharedGatewayId, completedAt, cutoverCommittedAt } = retired;

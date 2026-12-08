@@ -611,6 +611,34 @@ describe("automatic Shared durable source checkpoint", () => {
     expect((await h.store.users.records.get(uid))?.fences.pendingNativeSchedulerRetirement).toEqual(retired);
   });
 
+  it.each(["matching", "changed receipt", "unrelated snapshot", "different restored disk", "different lease"] as const)(
+    "revalidates restored native scheduler custody before the Shared move (%s)", async lineage => {
+      const h = await sharedCheckpoint(false);
+      const retired = await retainNativeReturn(h);
+      await h.store.users.records.patch(uid, { home: {
+        homeDisk: lineage === "different restored disk" ? { ...candidateHome, id: "4" } : candidateHome,
+        homeArchive: {
+          phase: "restored", operationId: "archive-native-home", gatewayId: retired.sourceGatewayId, instanceId: retired.instanceId,
+          bootDisk: { id: "2", source: "boot-disk" },
+          snapshot: { projectId: "project", name: "snapshot", id: "10", sizeGb: 20, sourceDisk: sourceHome.source,
+            sourceDiskId: lineage === "unrelated snapshot" ? "99" : sourceHome.id },
+          nativeSchedulerRetirement: lineage === "changed receipt" ? { ...retired, migrationId: "other" } : retired,
+          targetGatewayId: fromGatewayId, leaseId: lineage === "different lease" ? "other" : "one", generation: 5,
+          restoredDisk: candidateHome, restoredInstanceId: "456",
+        },
+      } });
+      if (lineage === "matching") {
+        await armFromServing(h);
+        expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing", epoch: sourceEpoch });
+        expect(await h.store.users.records.get(uid)).toMatchObject({ fences: { pendingNativeSchedulerRetirement: retired },
+          home: { homeDisk: candidateHome, homeArchive: { phase: "restored" } } });
+      } else {
+        await expect(armFromServing(h)).rejects.toThrow("cannot take source custody");
+        expect(await h.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch });
+      }
+    },
+  );
+
   it("keeps the platform routing fallback out of the tenant's saved and excluded roster", async () => {
     const h = await sharedCheckpoint();
     await h.store.users.agentStores.put(uid, {
