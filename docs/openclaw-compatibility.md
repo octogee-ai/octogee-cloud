@@ -65,6 +65,7 @@ means the fix exists only in the overlay.
 | Dashboard participant labels | Shows who said what in the embedded dashboard | No pull request |
 | `doctor --skip-recovery-backups` | Store import and upgrade paths that already keep their own backups | No pull request |
 | SQLite worker path and config reload failure diagnostics | Name the path behind a non-regular database file, and log a failed reload's stack and cause | No pull request |
+| Lazy offline Doctor and migration-writer imports during startup | Cuts converged Gateway boot latency and pre-server RSS by deferring migration/Doctor imports until needed | [#216005](https://github.com/openclaw/openclaw/pull/216005), open |
 | npm 12.2.1 distribution patch | Packaging: dependency fixes that upstream npm does not ship yet | Not an OpenClaw change |
 | Generated schemas and test support | Describe the retained APIs above | Go with their features |
 
