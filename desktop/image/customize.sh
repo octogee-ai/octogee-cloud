@@ -3,6 +3,10 @@ set -euo pipefail
 
 OMARCHY_VERSION="${OMARCHY_VERSION:?}"
 IMAGE_NAME="${IMAGE_NAME:?}"
+case "$OMARCHY_VERSION" in
+  4.5.0) OMARCHY_PACKAGE_VERSION="4.5.0-3" ;;
+  *) echo "no package pin for Omarchy ISO $OMARCHY_VERSION" >&2; exit 1 ;;
+esac
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NOVNC_VERSION="${NOVNC_VERSION:-1.7.0}"
 NOVNC_SHA256="${NOVNC_SHA256:-b1003a11b6e6e8d8f7f5e5586daae7f8ca651d8aee0aa155ff9ac841c48f52c6}"
@@ -22,7 +26,7 @@ select_hyprbars_commit() {
 record_image_identity() {
   local installed
   installed="$(omarchy version)" || return 1
-  [[ "${installed%-*}" == "$OMARCHY_VERSION" && "$installed" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || { echo "installed Omarchy $installed does not match ISO $OMARCHY_VERSION" >&2; return 1; }
+  [[ "$installed" == "$OMARCHY_PACKAGE_VERSION" ]] || { echo "installed Omarchy $installed does not match pinned package $OMARCHY_PACKAGE_VERSION" >&2; return 1; }
   printf 'OMARCHY_ISO_VERSION=%s\nOMARCHY_VERSION=%s\nIMAGE_NAME=%s\n' "$OMARCHY_VERSION" "$installed" "$IMAGE_NAME" > /etc/octogee-computer.env
 }
 
@@ -62,12 +66,41 @@ with tempfile.NamedTemporaryFile(dir=script.parent, prefix=".omarchy-sleep-lock-
 PYTHON
 }
 
-log "packages"
-OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman -Syu --noconfirm --needed \
+log "packages from the Omarchy ${OMARCHY_VERSION} ISO indexes"
+package_config="$HERE/pacman-build.conf"
+cat > "$package_config" <<'PACMAN'
+[options]
+Architecture = auto
+ParallelDownloads = 5
+SigLevel = Required DatabaseOptional
+RemoteFileSigLevel = Required
+
+[omarchy]
+Server = https://pkgs.omarchy.org/stable/$arch
+
+[core]
+Server = https://archive.archlinux.org/packages/.all/
+
+[extra]
+Server = https://archive.archlinux.org/packages/.all/
+
+[multilib]
+Server = https://archive.archlinux.org/packages/.all/
+PACMAN
+OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman --config "$package_config" -S --noconfirm --needed \
   at-spi2-core wayvnc x11vnc grim wtype wl-clipboard slurp jq python python-pip python-websocket-client bc \
   meson ninja wayland wayland-protocols libxkbcommon git \
   chromium xorg-xwayland noto-fonts noto-fonts-cjk noto-fonts-emoji ttf-jetbrains-mono zram-generator >/tmp/pacman.log 2>&1 \
-  || { tail -20 /tmp/pacman.log; exit 1; }
+  || { tail -30 /tmp/pacman.log; exit 1; }
+installed_omarchy="$(omarchy version)"
+if [[ "$installed_omarchy" != "$OMARCHY_PACKAGE_VERSION" ]]; then
+  log "Omarchy package ${installed_omarchy} -> ${OMARCHY_PACKAGE_VERSION}"
+  OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman --config "$package_config" -U --noconfirm \
+    "https://pkgs.omarchy.org/stable/x86_64/omarchy-${OMARCHY_PACKAGE_VERSION}-x86_64.pkg.tar.zst" >/tmp/pacman.log 2>&1 \
+    || { tail -30 /tmp/pacman.log; exit 1; }
+else
+  log "Omarchy package ${installed_omarchy}"
+fi
 
 log "Omarchy migrations"
 octo_uid="$(id -u octo)"
