@@ -63,7 +63,7 @@ class SuspendLockTests(unittest.TestCase):
                               'configure_omarchy_suspend_lock "$1"\n')
             result = subprocess.run(
                 ['bash', str(script), str(vendor)],
-                env={**os.environ, 'OMARCHY_VERSION': 'fixture', 'IMAGE_NAME': 'fixture'},
+                env={**os.environ, 'OMARCHY_VERSION': 'fixture', 'OMARCHY_RELEASE_VERSION': 'fixture', 'IMAGE_NAME': 'fixture'},
                 capture_output=True, text=True, timeout=5,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
