@@ -78,10 +78,22 @@ describe("gateway base image", () => {
 
     expect(base).toMatch(/^FROM node:\d+\.\d+\.\d+-trixie-slim@sha256:[0-9a-f]{64} AS gateway-debian$/mu);
     expect(base).not.toContain("gateway-core-runtime");
+    expect(base).toContain("FROM gateway-core-system AS gateway-workstation-system");
+    expect(base).toContain("FROM gateway-workstation-system AS gateway-runtime-system");
+    expect(base).toContain("FROM gateway-workstation-system AS gateway-system");
     expect(isolatedBase).toContain("ARG GATEWAY_BASE_IMAGE");
     expect(isolatedBase).toContain("FROM ${GATEWAY_BASE_IMAGE} AS openclaw-runtime");
     expect(isolatedBase).toContain("FROM ${GATEWAY_SYSTEM_IMAGE} AS isolated-toolchain-validation");
+    expect(isolatedBase).toContain("FROM ${GATEWAY_SYSTEM_IMAGE} AS isolated-standalone-tools");
     expect(isolatedBase).toContain("FROM ${GATEWAY_SYSTEM_IMAGE} AS isolated-base-system");
+    expect(isolatedBase).toContain("ENV CLOUDSDK_PYTHON=/usr/bin/python3");
+    expect(isolatedBase).toContain("rm -rf /out/usr/lib/google-cloud-sdk/.install/.backup /out/usr/lib/google-cloud-sdk/platform/bundledpythonunix");
+    expect(isolatedBase).toContain("COPY --link --from=isolated-standalone-tools /out/usr/lib/google-cloud-sdk /usr/lib/google-cloud-sdk");
+    expect(isolatedBase).toContain("COPY --link --from=isolated-toolchain-validation /tmp/isolated-toolchain-validation/ /opt/octogee/toolchains/image/");
+    expect(isolatedBase).toContain("ln -sfn /opt/octogee/toolchains/image/node_modules/@anthropic-ai/claude-code /usr/local/lib/node_modules/@anthropic-ai/claude-code");
+    expect(isolatedBase).toContain("ln -sfn /opt/octogee/toolchains/image/node_modules/@openai/codex /usr/local/lib/node_modules/@openai/codex");
+    expect(isolatedBase).toContain("ln -sfn /opt/octogee/toolchains/image/node_modules/.bin/claude /usr/local/bin/claude");
+    expect(isolatedBase).toContain("ln -sfn /opt/octogee/toolchains/image/node_modules/.bin/codex /usr/local/bin/codex");
     expect(isolatedBase.indexOf("COPY --link --from=openclaw-runtime")).toBeGreaterThan(
       isolatedBase.indexOf("/tmp/isolated-toolchain-validation/ /opt/octogee/toolchains/image/"),
     );
