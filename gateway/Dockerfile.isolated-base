@@ -170,6 +170,14 @@ RUN test -n "$BUILDER_TOOLCHAIN_LOCK_SHA256" \
     && test -n "$BUILDER_TOOL_GROUPS_SHA256" \
     && echo "$BUILDER_TOOLCHAIN_LOCK_SHA256  /octogee/toolchain/package-lock.json" | sha256sum -c -
 RUN echo "$BUILDER_TOOL_GROUPS_SHA256  /octogee/toolchain/groups.json" | sha256sum -c -
+RUN rm -rf /usr/local/lib/node_modules/@anthropic-ai/claude-code /usr/local/lib/node_modules/@openai/codex \
+    && mkdir -p /usr/local/lib/node_modules/@anthropic-ai /usr/local/lib/node_modules/@openai \
+    && ln -sfn /opt/octogee/toolchains/image/node_modules/@anthropic-ai/claude-code /usr/local/lib/node_modules/@anthropic-ai/claude-code \
+    && ln -sfn /opt/octogee/toolchains/image/node_modules/@openai/codex /usr/local/lib/node_modules/@openai/codex \
+    && ln -sfn /opt/octogee/toolchains/image/node_modules/.bin/claude /usr/local/bin/claude \
+    && ln -sfn /opt/octogee/toolchains/image/node_modules/.bin/codex /usr/local/bin/codex \
+    && claude --version \
+    && codex --version
 
 ENV OCTOGEE_BUILDER_PREINSTALLED_TOOLCHAIN=/opt/octogee/toolchains/image
 ENV OCTOGEE_BUILDER_TOOLCHAIN_ROOT=/work/cache/toolchains
