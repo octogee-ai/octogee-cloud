@@ -47,6 +47,35 @@ it("keeps an expired held preparation that the live deletion job already owns ou
   expect((await store.fleetRegistry.get(gatewayId))?.vmHome?.durableRebuildCandidate).toMatchObject(expiryCustody);
 });
 
+it.each(["succeeded", "failed"] as const)(
+  "uses the journaled scheduler return for a stopped deletion-owned candidate: %s", async status => {
+    const store = fixture({ proofRuntime: "gce-vm", operationId: expiryOperationId, candidate: expiryCustody,
+      status: "TERMINATED" });
+    const sourceGatewayId = "builder-old";
+    const sharedGatewayId = "shared-new";
+    const returnOperationId = "builder-return";
+    const migrationId = "scheduler-handoff";
+    const receipt = {
+      uid, slug: uid, returnOperationId, migrationId, sourceGatewayId, sharedGatewayId,
+      instanceName: "retired-vm", instanceId: "321", zone: heldHome.zone,
+      homeDiskId: "432", homeDiskSource: "projects/project/zones/test-zone/disks/retired-home",
+      cutoverCommittedAt: 1, completedAt: 2,
+    };
+    await store.users.records.setFence(uid, "pendingNativeSchedulerRetirement", receipt, "absent");
+    await store.journal.operations.create({
+      id: returnOperationId, kind: "migrate-user", status, createdAt: 0, createdBy: "test",
+      startedAt: 1, completedAt: 2, cutoverCommittedAt: 1, steps: [],
+      input: { uid, fromGatewayId: sourceGatewayId, toGatewayId: sharedGatewayId },
+      schedulerHandoff: { migrationId, uid, slug: uid, fromGatewayId: sourceGatewayId, toGatewayId: sharedGatewayId },
+    });
+
+    const result = await readTargetedDurableRuntimeGateways(store, [gatewayId]);
+    expect(result.strayGlmDocs.map(doc => doc.id)).toEqual(status === "succeeded" ? [] : [gatewayId]);
+    expect((await store.fleetRegistry.get(gatewayId))?.vmHome?.durableRebuildCandidate).toMatchObject(expiryCustody);
+    expect((await store.users.records.get(uid))?.fences.pendingNativeSchedulerRetirement).toEqual(receipt);
+  },
+);
+
 it.each([
   { proofRuntime: "cluster" }, { candidate: {} }, { candidate: { ...expiryCustody, phase: "promoted" } },
   { candidate: { ...expiryCustody, instanceId: "987" } },
