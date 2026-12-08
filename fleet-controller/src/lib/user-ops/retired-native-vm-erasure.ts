@@ -1,10 +1,10 @@
 import { isDeepStrictEqual } from "node:util";
 import { readDurableRebuildCandidateHome, readDurableRebuildHomeDisk, readDurableRebuildRetiredHome } from "@octogee/core/durable-user-rebuild";
-import { unsettledUserFences } from "@octogee/core/fleet-state";
 import type { FleetRegistryRecord, PlatformStateStore, PlatformStateTransaction, PlatformUserRecord, UserDeletionJob } from "@octogee/core/platform-state";
 import { isUserParkedVm } from "@octogee/shared/types/glm";
 import { ownerVmLabels, PARKED_STATUSES, REBUILD_VM_PURPOSE, rebuildVmName } from "../../vm-lifecycle.js";
 import type { GatewayVmClient, GatewayVmDescription } from "../compute-vm.js";
+import { deletionWriterFencesSettled } from "../native-scheduler-retirement.js";
 import { isRetainedRebuildRetirement } from "../rebuild-source-retirement.js";
 import { isUserGatewayRetirementProof, type UserGatewayRetirementProof } from "./user-gateway-retirement.js";
 
@@ -72,10 +72,10 @@ function retainedRebuildCustody(runtime: FleetRegistryRecord, scope: RetiredNati
   return asCustody(expected, sourceHome, "octogee-computer");
 }
 
-function ownerCanEraseRetiredVm(owner: PlatformUserRecord, deletionId: string): boolean {
+async function ownerCanEraseRetiredVm(tx: PlatformStateTransaction, owner: PlatformUserRecord, deletionId: string): Promise<boolean> {
   return owner.accountLifecycle?.deletionId === deletionId &&
     ["deletion_scheduled", "erasing"].includes(owner.accountLifecycle.status) &&
-    owner.gateway === null && unsettledUserFences(owner.fences).length === 0;
+    owner.gateway === null && await deletionWriterFencesSettled(tx, owner);
 }
 
 async function suspensionGatewayUnassigned(
@@ -102,7 +102,7 @@ async function readCustody(deps: RetiredNativeVmDeps, scope: NativeVmEvidenceSco
         !isDeepStrictEqual(job.retiredGatewayProofs?.[gatewayId], retirement)) return null;
     if (scope.suspensionGatewayId && !await suspensionGatewayUnassigned(tx, gatewayId, job, scope.suspensionGatewayId)) return null;
     if (!owner) return runtime === null ? { custody: null } : null;
-    if (!ownerCanEraseRetiredVm(owner, deletionId)) return null;
+    if (!await ownerCanEraseRetiredVm(tx, owner, deletionId)) return null;
     return { custody: runtime ? retainedRebuildCustody(runtime, scope, deps.environment) : parkedOwnerCustody(owner, gatewayId) };
   });
 }
