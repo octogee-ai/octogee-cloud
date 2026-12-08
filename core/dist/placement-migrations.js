@@ -541,13 +541,16 @@ function retirementMatchesRetainedHome(retired, user) {
     if (home?.id === retired.homeDiskId && home?.source === retired.homeDiskSource)
         return true;
     const lease = user.activationLease;
-    return archive?.phase === "restored" && lease?.status === "parked" &&
-        archive.leaseId === lease.leaseId && archive.generation === lease.generation &&
-        archive.targetGatewayId === lease.targetGatewayId && archive.gatewayId === retired.sourceGatewayId &&
-        isDeepStrictEqual(archive.nativeSchedulerRetirement, retired) &&
-        archive.snapshot?.sourceDiskId === retired.homeDiskId && archive.snapshot?.sourceDisk === retired.homeDiskSource &&
-        typeof home?.id === "string" && home.id.length > 0 && home.id === archive.restoredDisk?.id &&
-        typeof home.source === "string" && home.source.length > 0 && home.source === archive.restoredDisk?.source;
+    if (archive?.phase !== "restored" || lease?.status !== "parked" || !home || !archive.snapshot || !archive.restoredDisk)
+        return false;
+    return [
+        archive.leaseId === lease.leaseId, archive.generation === lease.generation,
+        archive.targetGatewayId === lease.targetGatewayId, archive.gatewayId === retired.sourceGatewayId,
+        isDeepStrictEqual(archive.nativeSchedulerRetirement, retired),
+        archive.snapshot.sourceDiskId === retired.homeDiskId, archive.snapshot.sourceDisk === retired.homeDiskSource,
+        typeof home.id === "string" && home.id.length > 0, home.id === archive.restoredDisk.id,
+        typeof home.source === "string" && home.source.length > 0, home.source === archive.restoredDisk.source,
+    ].every(Boolean);
 }
 function completedRetainedReturnMatchesJournal(retired, operation) {
     const { uid, slug, migrationId, sourceGatewayId, sharedGatewayId, completedAt, cutoverCommittedAt } = retired;
