@@ -11,49 +11,6 @@ user secrets, service-account token, public ingress, or platform integration.
 The local model fixture exercises OpenClaw's real exec tool orchestration without
 an external model; its timings do not measure model inference or answer quality.
 
-## Measured on 2026-10-07
-
-Both runs used actual GKE Spot nodes with gVisor, a 4-GiB memory limit, and
-Chromium's namespace/seccomp sandbox enabled. The workload used ten browser
-tabs (eight with 1,000 table rows), a terminal, a file manager, and an actual
-OpenClaw exec turn. No OOM or runtime failure occurred during either workload.
-
-| Measurement | 1 vCPU / 4 GiB | 2 vCPU / 4 GiB |
-| --- | ---: | ---: |
-| Median idle guest memory | 1.89 GiB | 1.92 GiB |
-| Peak sampled guest memory | 2.90 GiB | 3.05 GiB |
-| Median initial screenshot (10 calls) | 335 ms | 229 ms |
-| Median loaded screenshot (10 calls) | 392 ms | 276 ms |
-| Small accessibility query (79 elements) | 1.64 s | 0.89 s |
-| Large accessibility query (1,149 elements) | 11.51 s | 6.17 s |
-
-The 1-vCPU run establishes a working core-computer floor; 2 vCPUs is the
-stronger responsiveness candidate. Four GiB fits this workload with roughly
-one GiB remaining. Budget the full platform processes before assigning this
-memory limit to paying users. Real websites can have different memory and
-accessibility costs; this is a fixture benchmark, not a capacity guarantee.
-
-The second pod recovered the original workspace file, HttpOnly cookie, and
-localStorage from the same zonal PVC on a different node. Its successful
-container start-to-desktop-readiness time was 82 seconds, excluding scheduling,
-disk attachment, and image pull. The first replacement attempt failed because
-Chromium retained the previous hostname's Singleton lock; the harness now clears
-those files after exclusive termination. Chromium still showed its crash-restore
-prompt, so graceful browser shutdown remains part of production qualification.
-This was deliberate pod replacement, not a simulated provider Spot eviction.
-
-The two agent turns both executed the tool successfully. Their single-run
-durations are not a CPU comparison: the first run had additional warmup from
-interactive setup. The 2-vCPU loaded query was repeated on the populated page
-after discovering navigation had replaced its table with the smaller fixture.
-
-The measured base was isolated image digest
-`0b237a9556a116cba55d1b932ba14b41c047b521a2bd405068fbf21e495d120f`,
-OpenClaw 2026.9.8, CUA 0.28.2, and Chromium 154.0.8037.92. The diagnostic image
-digest was `6ce3c9a11b3b7b051ed36fbd7de6af1ab7c27ebc6a9b704df2d720646f7fd82e`
-(1.73 GiB compressed), with the corrected source scripts mounted during the
-experiment. A new build of this directory incorporates those corrections.
-
 ## Build and run
 
 Run from the repository root. Build on amd64 Linux (local Apple Silicon emulation
