@@ -1130,6 +1130,22 @@ function replacementPinMatches(gatewayId: string, vm: GatewayVmState | null, pin
   return !vm || (vm.instanceId === source.instanceId && vm.instanceName === source.name && vm.zone === source.zone);
 }
 
+async function ensureReplacementOrPending(
+  deps: VmLifecycleDeps,
+  ensureVm: VmLifecycle["ensureVm"],
+  gatewayId: string,
+  image: string,
+  owner: string,
+): Promise<void> {
+  try {
+    await ensureVm(gatewayId, image, owner, await deps.resolveBridge());
+  } catch (error) {
+    if (error instanceof VmCreationPendingError) return;
+    throw error;
+  }
+  await deps.reconcileRoutes();
+}
+
 async function recoverMissingReplacement(deps: VmLifecycleDeps, input: {
   gatewayId: string; data: VmRuntimeFields | undefined; vm: GatewayVmState | null;
   ensureVm: VmLifecycle["ensureVm"];
@@ -1142,13 +1158,7 @@ async function recoverMissingReplacement(deps: VmLifecycleDeps, input: {
   const home = owner ? await readRetainedUserHome(deps.store, owner) : null;
   const pin = (home as (RetainedUserHome & { bootImage?: RetainedBootImage }) | null)?.bootImage;
   if (owner && repository && tag && replacementPinMatches(gatewayId, vm, pin)) {
-    try {
-      await input.ensureVm(gatewayId, `${repository}:${tag}`, owner, await deps.resolveBridge());
-    } catch (error) {
-      if (error instanceof VmCreationPendingError) return;
-      throw error;
-    }
-    await deps.reconcileRoutes();
+    await ensureReplacementOrPending(deps, input.ensureVm, gatewayId, `${repository}:${tag}`, owner);
     return;
   }
   deps.log(`[vm-gateway-runtime] ⚠ ${gatewayId}: ${vm?.instanceName ?? "computer"} is absent from Compute while the gateway expects it`);
