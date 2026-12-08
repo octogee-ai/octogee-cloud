@@ -1,7 +1,7 @@
 import { reconcileSupersededSharedPlacement } from "./lib/superseded-shared-placement.js";
 import { isDeletionOwnedBuilderCustody } from "./lib/deletion-owned-builder-custody.js";
 import { finishRebuildAwareRetirement, hasRebuildRetirementCustody, scheduleExpiredRebuildCandidateRetirement, scheduleRebuildSourceRetirement } from "./lib/rebuild-source-retirement.js";
-import { readRetiredNativeVmEvidence } from "./lib/user-ops/retired-native-vm-erasure.js";
+import { isInactiveRetiredNativeVmForSuspension, readRetiredNativeVmEvidence } from "./lib/user-ops/retired-native-vm-erasure.js";
 import { deletionVerificationOwnerDigest } from "./lib/user-ops/deletion-verification.js";
 import { nativeReturnSharedStoreHandoffDenied } from "@octogee/core/fleet-state";
 import type { CompensatingNativeReturnClaimGate } from "./lib/compensating-native-return.js";
@@ -265,7 +265,7 @@ import { createGiteaGitHost } from "@octogee/core/git-host";
 import type { UserAccountReader } from "@octogee/core/user-account";
 import { platformStateUserAccountReader, platformStateUserAccounts } from "@octogee/core/platform-state-user-accounts";
 import { createUnmountFromGateway } from "./lib/user-ops/unmount-gateway.js";
-import { isRetiredSharedGateway, retiredSharedGatewayRuntimeAbsent } from "./lib/user-ops/retired-shared-gateway.js";
+import { isRetiredSharedGatewayForDeletion, retiredSharedGatewayRuntimeAbsent } from "./lib/user-ops/retired-shared-gateway.js";
 import { nukeUserCloudSide, type NukeCloudDeps } from "./lib/user-ops/nuke-cloud.js";
 import { markCloudTeardown } from "@octogee/core/provisioning-sync";
 import { markSuspendedAndReleaseErasure } from "./lib/user-ops/erasure-release.js";
@@ -4107,7 +4107,7 @@ function buildEraseUserHandler({ documents, store, logFn, kubeOps, privateKey, d
   const eraseAgentStores = createUserAgentStoreErasure({
     store, now: Date.now,
     eraseStores: (cleanup, custody) => eraseUserAgentStores(requireEnv("OPENCLAW_AGENT_STORE_ADMIN_DSN", "account erasure requires the PostgreSQL agent-store administration URL"), cleanup, custody),
-    sharedGatewayRetired: gatewayId => isRetiredSharedGateway(store, gatewayId, clusterAbsent),
+    sharedGatewayRetired: gatewayId => isRetiredSharedGatewayForDeletion(store, gatewayId, clusterAbsent),
     runtimeAbsent: async (gatewayId, runtime) => runtime === "cluster" ? clusterAbsent(gatewayId) :
       !await createGatewayComputeClient(store, logFn).findByLabels({ "octogee-gateway-id": gatewayId.toLowerCase(), "octogee-environment": VM_ENVIRONMENT }),
     ...(GATEWAY_VM_SPEC
@@ -4295,7 +4295,7 @@ function createUserDeletionUnmount(
   kubeOps: Pick<KubeOps, "readAvailableReplicas" | "readGatewayPodDiagnostics">,
 ) {
   return createUnmountFromGateway({
-    isRetiredSharedGateway: (gatewayId) => isRetiredSharedGateway(store, gatewayId,
+    isRetiredSharedGateway: (gatewayId) => isRetiredSharedGatewayForDeletion(store, gatewayId,
       (id) => retiredSharedGatewayRuntimeAbsent(kubeOps, NAMESPACE, id, deploymentNameForInstance(id))),
     isGatewayAbsent: async (gatewayId) => {
       const [root, runtime, unassigned, userRecords] = await Promise.all([
@@ -4307,6 +4307,12 @@ function createUserDeletionUnmount(
       return root === null && runtime === null && unassigned && userRecords.length === 0 &&
         await retiredSharedGatewayRuntimeAbsent(kubeOps, NAMESPACE, gatewayId, deploymentNameForInstance(gatewayId));
     },
+    ...(GATEWAY_VM_SPEC ? {
+      isInactiveRetiredNativeVmForSuspension: (gatewayId: string, { uid, deletionId }: { uid: string; deletionId: string }) =>
+        isInactiveRetiredNativeVmForSuspension({
+          store, vm: createGatewayComputeClient(store, logFn), environment: VM_ENVIRONMENT,
+        }, uid, deletionId, gatewayId),
+    } : {}),
     resolveGatewayUnmountTarget: async (gatewayId) => {
       const authorization = await readGatewayAuthorizationInStore(store, gatewayId);
       if (!authorization) return null;
