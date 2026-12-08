@@ -29,7 +29,7 @@ trap 'rm -rf "$payload"' EXIT
 cp "$repo_root/desktop/image/pipeline.sh" "$repo_root/desktop/image/customize.sh" "$repo_root/desktop/image/registry.sh" "$payload/"
 cp -R "$repo_root/desktop/image/cidata" "$repo_root/desktop/image/rootfs" "$payload/"
 cp -R "$repo_root/desktop/rootfs" "$payload/desktop-rootfs"
-python3 "$fingerprint_script" "$payload" "4.5.0" "4.6.0" "5d6288bc57f96f6231719830457582c846a2291985201c36a9a7d1216978b00f" "40"`,
+python3 "$fingerprint_script" "$payload" "4.5.0" "5d6288bc57f96f6231719830457582c846a2291985201c36a9a7d1216978b00f" "40"`,
       'expected-base-fingerprint',
       repoRoot,
       fingerprintScript,
@@ -117,8 +117,8 @@ fi
 if [[ "$*" == *"compute ssh "* ]]; then
   if [[ "$*" == *"/root/.docker/config.json"* ]]; then cat > "${dir}/docker-config"; exit 0; fi
   if [[ "$*" == *"/etc/octogee-registry-credentials"* ]]; then cat > "${dir}/providers"; exit 0; fi
-  if [[ "$*" == *"cat ~/image-build/omarchy-version"* ]]; then echo "4.6.0-1"; exit 0; fi
-  if [[ "$*" == *"omarchy version"* ]]; then echo "4.6.0-1"; exit 0; fi
+  if [[ "$*" == *"cat ~/image-build/omarchy-version"* ]]; then echo "4.5.0-1"; exit 0; fi
+  if [[ "$*" == *"omarchy version"* ]]; then echo "4.5.0-1"; exit 0; fi
   if [[ "$*" == *"tail -n +"* ]]; then echo "PIPELINE_DONE"; exit 0; fi
   if [[ "$*" == *"kill -0"* ]]; then echo "done"; exit 0; fi
   exit 0

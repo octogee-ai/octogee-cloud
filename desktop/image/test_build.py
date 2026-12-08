@@ -22,7 +22,7 @@ if 'ssh' in args and os.environ.get('BUILD_CASE') == 'pipeline-died':
     if 'tail -n +2 ' in args[-1]: print("  [guest] fatal: unable to access 'https://source.example/tool/': The requested URL returned error: 503")
     if 'kill -0' in args[-1]: print('dead')
 elif 'ssh' in args and 'tail -n' in args[-1]: print('PIPELINE_DONE')
-if 'ssh' in args and 'cat ~/image-build/omarchy-version' in args[-1]: print('4.6.0-1')
+if 'ssh' in args and 'cat ~/image-build/omarchy-version' in args[-1]: print('4.5.0-2')
 '''
 DEFAULT_REGISTRY = 'ghcr.io/octogee-ai/octogee-cloud'
 REGISTRY = 'registry.example/operator'
@@ -207,7 +207,6 @@ class CandidateBuildTests(unittest.TestCase):
             pipeline = next(args for args in calls if 'ssh' in args and 'pipeline.sh' in args[-1])[-1]
             self.assertIn("IMAGE_DEVICE='/dev/disk/by-id/google-octogee-image'", pipeline)
             self.assertIn("DISK_GB='40'", pipeline)
-            self.assertIn("OMARCHY_RELEASE_VERSION='4.6.0'", pipeline)
             self.assertIn(f"OCTOGEE_DESKTOP_GATEWAY_IMAGE='{REGISTRY}/octogee-gateway-builder@sha256:" + "a" * 64 + "'", pipeline)
             stop = calls.index(['compute', 'instances', 'stop', 'builder-x', '--zone', 'us-central1-b', '--project', 'fixture', '--quiet'])
             registration = next(i for i, args in enumerate(calls) if args[:3] == ['compute', 'images', 'create'])
@@ -215,11 +214,10 @@ class CandidateBuildTests(unittest.TestCase):
             image = calls[registration]
             self.assertEqual(image[image.index('--source-disk') + 1], 'builder-x-image')
             self.assertEqual(image[image.index('--source-disk-zone') + 1], 'us-central1-b')
-            labels = image[image.index('--labels') + 1].split(',')
-            self.assertIn('omarchy-iso=4-5-0', labels)
-            self.assertIn('omarchy=4-6-0-1', labels)
-            self.assertIn('home-admission=retained-v1', labels)
-            self.assertIn('home-restore=gated-v1', labels)
+            self.assertIn('omarchy=4-5-0-2', image[image.index('--labels') + 1])
+            self.assertIn('omarchy-iso=4-5-0', image[image.index('--labels') + 1])
+            self.assertIn('home-admission=retained-v1', image[image.index('--labels') + 1].split(','))
+            self.assertIn('home-restore=gated-v1', image[image.index('--labels') + 1].split(','))
             self.assertNotIn('--source-uri', image)
             delete = calls.index(['compute', 'instances', 'delete', 'builder-x', '--zone', 'us-central1-b', '--project', 'fixture', '--quiet'])
             self.assertGreater(delete, registration)

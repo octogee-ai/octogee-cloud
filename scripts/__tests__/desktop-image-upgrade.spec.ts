@@ -14,7 +14,7 @@ it('opts the disposable image provisioner into a full Omarchy package upgrade', 
     const script = path.join(dir, 'customize.sh');
     writeFileSync(script, source.replaceAll('/tmp/pacman.log', path.join(dir, 'pacman.log')));
     const result = spawnSync('bash', [script], {
-      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, OMARCHY_VERSION: 'test', OMARCHY_RELEASE_VERSION: 'test', IMAGE_NAME: 'test', UPGRADE_PROBE: probe, OMARCHY_ALLOW_DIRECT_PACMAN: '' },
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, OMARCHY_VERSION: 'test', IMAGE_NAME: 'test', UPGRADE_PROBE: probe, OMARCHY_ALLOW_DIRECT_PACMAN: '' },
       encoding: 'utf8',
     });
     expect(result.status).toBe(1);
@@ -63,7 +63,7 @@ function stageMigrationRun(dir: string) {
   };
   const run = (migrationStatus: number) => spawnSync('bash', [script], {
     env: {
-      ...process.env, PATH: `${dir}:${process.env.PATH}`, OMARCHY_VERSION: 'test', OMARCHY_RELEASE_VERSION: 'test', IMAGE_NAME: 'test',
+      ...process.env, PATH: `${dir}:${process.env.PATH}`, OMARCHY_VERSION: 'test', IMAGE_NAME: 'test',
       OMARCHY_ALLOW_DIRECT_PACMAN: '', MIGRATION_PROBE: probes.migration, MIGRATION_STATUS: String(migrationStatus),
       CONTINUATION_PROBE: probes.continued, SESSION_PROBE: probes.session, SUDOERS_PROBE: probes.sudoers, RUNTIME_DIR: runtimeDir,
     },
@@ -112,7 +112,7 @@ it('refuses to migrate when the desktop user\'s session bus never appears', () =
   }
 });
 
-it.each(["4.6.0-1", "4.5.0-2", ""])("records the installed Omarchy version and refuses a stale or missing result (%s)", version => {
+it.each(["4.5.0-2", "4.0.6-1", ""])("records the installed Omarchy version and refuses a stale or missing result (%s)", version => {
   const dir = mkdtempSync(path.join(tmpdir(), "vm-version-"));
   try {
     const source = readFileSync(path.resolve("../desktop/image/customize.sh"), "utf8");
@@ -121,11 +121,11 @@ it.each(["4.6.0-1", "4.5.0-2", ""])("records the installed Omarchy version and r
     const result = spawnSync("bash", ["-c", `${fn.replaceAll("/etc/octogee-computer.env", envFile)}
 omarchy() { printf '%s\\n' "$TEST_VERSION"; }
 record_image_identity`], {
-      env: { ...process.env, OMARCHY_VERSION: "4.5.0", OMARCHY_RELEASE_VERSION: "4.6.0", IMAGE_NAME: "candidate", TEST_VERSION: version }, encoding: "utf8",
+      env: { ...process.env, OMARCHY_VERSION: "4.5.0", IMAGE_NAME: "candidate", TEST_VERSION: version }, encoding: "utf8",
     });
-    if (version === "4.6.0-1") {
+    if (version === "4.5.0-2") {
       expect(result.status).toBe(0);
-      expect(readFileSync(envFile, "utf8")).toBe("OMARCHY_ISO_VERSION=4.5.0\nOMARCHY_VERSION=4.6.0-1\nIMAGE_NAME=candidate\n");
+      expect(readFileSync(envFile, "utf8")).toBe("OMARCHY_ISO_VERSION=4.5.0\nOMARCHY_VERSION=4.5.0-2\nIMAGE_NAME=candidate\n");
     } else {
       expect(result.status).not.toBe(0);
       expect(existsSync(envFile)).toBe(false);

@@ -10,7 +10,6 @@ PROJECT=""
 ZONE="us-west1-b"
 FALLBACK_ZONES=""
 OMARCHY_VERSION="4.5.0"
-OMARCHY_RELEASE_VERSION="4.6.0"
 BUCKET=""
 BUILDER="octogee-computer-image-builder"
 KEEP_BUILDER=0
@@ -117,7 +116,7 @@ cleanup() {
 }
 
 compute_base_fingerprint() {
-  python3 "$HERE/base-fingerprint.py" "$1" "$OMARCHY_VERSION" "$OMARCHY_RELEASE_VERSION" "$ISO_SHA256" "$IMAGE_DISK_GB"
+  python3 "$HERE/base-fingerprint.py" "$1" "$OMARCHY_VERSION" "$ISO_SHA256" "$IMAGE_DISK_GB"
 }
 
 base_image_ready() {
@@ -157,7 +156,7 @@ run_nested_build() {
 
   gcloud compute scp --zone "$ZONE" --project "$PROJECT" --quiet --ssh-key-file "$SSH_KEY" "$payload.tgz" "imagebuilder@$BUILDER:~/image-payload.tgz" 2>/dev/null
   gssh "rm -rf ~/image-payload && mkdir -p ~/image-payload && tar -C ~/image-payload -xzf ~/image-payload.tgz && chmod +x ~/image-payload/*.sh"
-  gssh "rm -f ~/pipeline.log; nohup env BASE_ONLY='$base_only' OCTOGEE_DESKTOP_REGISTRY='$REGISTRY' OCTOGEE_DESKTOP_REGISTRY_SECRET='$REGISTRY_SECRET' OCTOGEE_DESKTOP_GATEWAY_IMAGE='$GATEWAY_IMAGE' OCTOGEE_DESKTOP_EDGE_IMAGE='$EDGE_IMAGE' OMARCHY_VERSION='$OMARCHY_VERSION' OMARCHY_RELEASE_VERSION='$OMARCHY_RELEASE_VERSION' OMARCHY_ISO_SHA256='$ISO_SHA256' IMAGE_NAME='$target_image' IMAGE_BUCKET='$BUCKET' IMAGE_DEVICE='/dev/disk/by-id/google-${IMAGE_DEVICE_NAME}' DISK_GB='$IMAGE_DISK_GB' ~/image-payload/pipeline.sh >~/pipeline.log 2>&1 </dev/null & echo \$! > ~/pipeline.pid; echo started"
+  gssh "rm -f ~/pipeline.log; nohup env BASE_ONLY='$base_only' OCTOGEE_DESKTOP_REGISTRY='$REGISTRY' OCTOGEE_DESKTOP_REGISTRY_SECRET='$REGISTRY_SECRET' OCTOGEE_DESKTOP_GATEWAY_IMAGE='$GATEWAY_IMAGE' OCTOGEE_DESKTOP_EDGE_IMAGE='$EDGE_IMAGE' OMARCHY_VERSION='$OMARCHY_VERSION' OMARCHY_ISO_SHA256='$ISO_SHA256' IMAGE_NAME='$target_image' IMAGE_BUCKET='$BUCKET' IMAGE_DEVICE='/dev/disk/by-id/google-${IMAGE_DEVICE_NAME}' DISK_GB='$IMAGE_DISK_GB' ~/image-payload/pipeline.sh >~/pipeline.log 2>&1 </dev/null & echo \$! > ~/pipeline.pid; echo started"
 
   log "pipeline running on ${BUILDER}; log follows"
   local seen=0 out="" liveness=""
@@ -185,7 +184,7 @@ run_nested_build() {
   done
 
   installed_omarchy="$(gssh 'cat ~/image-build/omarchy-version')"
-  [[ "${installed_omarchy%-*}" == "$OMARCHY_RELEASE_VERSION" && "$installed_omarchy" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || { echo "installed Omarchy $installed_omarchy does not match expected release $OMARCHY_RELEASE_VERSION" >&2; exit 1; }
+  [[ "${installed_omarchy%-*}" == "$OMARCHY_VERSION" && "$installed_omarchy" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || { echo "unexpected installed Omarchy version: $installed_omarchy" >&2; exit 1; }
   log "installed Omarchy ${installed_omarchy} from ISO ${OMARCHY_VERSION}"
   local labels="${extra_labels},omarchy=${installed_omarchy//./-}"
   local family_args=()
@@ -253,7 +252,7 @@ run_preload_from_base() {
   fi
 
   installed_omarchy="$(pssh 'omarchy version')"
-  [[ "${installed_omarchy%-*}" == "$OMARCHY_RELEASE_VERSION" && "$installed_omarchy" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || { echo "installed Omarchy $installed_omarchy does not match expected release $OMARCHY_RELEASE_VERSION" >&2; exit 1; }
+  [[ "${installed_omarchy%-*}" == "$OMARCHY_VERSION" && "$installed_omarchy" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || { echo "unexpected installed Omarchy version: $installed_omarchy" >&2; exit 1; }
   image_labels+=",omarchy=${installed_omarchy//./-}"
 
   log "enabling runtime units, recording identity, and sealing preload VM"

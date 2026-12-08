@@ -286,8 +286,7 @@ boots as before.
 
 | Input | Where |
 | --- | --- |
-| Omarchy 4.5.0 x86 bootstrap ISO + sha256 | `build.sh` (`ISO_SHA256`); [official download](https://omarchy.org/) |
-| Omarchy 4.6.0 installed release | `build.sh` (`OMARCHY_RELEASE_VERSION`); verified after the package upgrade and recorded separately from the ISO |
+| Omarchy 4.5.0 x86 ISO + sha256 | `build.sh` (`ISO_SHA256`); [official download](https://omarchy.org/) |
 | Package set | Omarchy's stable mirror at build time; the image name carries the build stamp |
 | wlrctl 0.2.2 release archive + sha256 | `../rootfs/usr/share/omarchy/octo-desktop/fetch-wlrctl.sh`; Debian's copy of the upstream release |
 | noVNC, websockify | `customize.sh` |

@@ -5,9 +5,9 @@ import stat
 import sys
 
 
-def compute_base_fingerprint(root: str, iso_version: str, release_version: str, iso_sha: str, disk_gb: str) -> str:
+def compute_base_fingerprint(root: str, omarchy: str, iso_sha: str, disk_gb: str) -> str:
     h = hashlib.sha256()
-    for part in (iso_version, release_version, iso_sha, disk_gb):
+    for part in (omarchy, iso_sha, disk_gb):
         h.update(part.encode())
         h.update(b"\0")
     files = []
@@ -33,6 +33,6 @@ def compute_base_fingerprint(root: str, iso_version: str, release_version: str, 
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 6:
-        sys.exit("usage: base-fingerprint.py <payload-dir> <iso-version> <release-version> <iso-sha256> <disk-gb>")
-    print(compute_base_fingerprint(*sys.argv[1:]))
+    if len(sys.argv) != 5:
+        sys.exit("usage: base-fingerprint.py <payload-dir> <omarchy-version> <iso-sha256> <disk-gb>")
+    print(compute_base_fingerprint(*sys.argv[1:5]))
