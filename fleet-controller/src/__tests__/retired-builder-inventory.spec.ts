@@ -47,8 +47,8 @@ it("keeps an expired held preparation that the live deletion job already owns ou
   expect((await store.fleetRegistry.get(gatewayId))?.vmHome?.durableRebuildCandidate).toMatchObject(expiryCustody);
 });
 
-it.each(["succeeded", "failed"] as const)(
-  "uses the journaled scheduler return for a stopped deletion-owned candidate: %s", async status => {
+it.each(["succeeded", "failed", "missing", "changed-cutover"] as const)(
+  "uses the journaled scheduler return for a stopped deletion-owned candidate: %s", async scenario => {
     const store = fixture({ proofRuntime: "gce-vm", operationId: expiryOperationId, candidate: expiryCustody,
       status: "TERMINATED" });
     const sourceGatewayId = "builder-old";
@@ -62,15 +62,18 @@ it.each(["succeeded", "failed"] as const)(
       cutoverCommittedAt: 1, completedAt: 2,
     };
     await store.users.records.setFence(uid, "pendingNativeSchedulerRetirement", receipt, "absent");
-    await store.journal.operations.create({
-      id: returnOperationId, kind: "migrate-user", status, createdAt: 0, createdBy: "test",
-      startedAt: 1, completedAt: 2, cutoverCommittedAt: 1, steps: [],
-      input: { uid, fromGatewayId: sourceGatewayId, toGatewayId: sharedGatewayId },
-      schedulerHandoff: { migrationId, uid, slug: uid, fromGatewayId: sourceGatewayId, toGatewayId: sharedGatewayId },
-    });
+    if (scenario !== "missing") {
+      await store.journal.operations.create({
+        id: returnOperationId, kind: "migrate-user", status: scenario === "failed" ? "failed" : "succeeded",
+        createdAt: 0, createdBy: "test", startedAt: 1, completedAt: 2,
+        cutoverCommittedAt: scenario === "changed-cutover" ? 2 : 1, steps: [],
+        input: { uid, fromGatewayId: sourceGatewayId, toGatewayId: sharedGatewayId },
+        schedulerHandoff: { migrationId, uid, slug: uid, fromGatewayId: sourceGatewayId, toGatewayId: sharedGatewayId },
+      });
+    }
 
     const result = await readTargetedDurableRuntimeGateways(store, [gatewayId]);
-    expect(result.strayGlmDocs.map(doc => doc.id)).toEqual(status === "succeeded" ? [] : [gatewayId]);
+    expect(result.strayGlmDocs.map(doc => doc.id)).toEqual(scenario === "succeeded" ? [] : [gatewayId]);
     expect((await store.fleetRegistry.get(gatewayId))?.vmHome?.durableRebuildCandidate).toMatchObject(expiryCustody);
     expect((await store.users.records.get(uid))?.fences.pendingNativeSchedulerRetirement).toEqual(receipt);
   },
