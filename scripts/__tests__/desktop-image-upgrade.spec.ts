@@ -23,6 +23,7 @@ it('installs desktop packages from a dated Arch snapshot without upgrading the i
     expect(args.slice(0, 5)).toEqual(['--config', path.join(dir, 'pacman-build.conf'), '-Sy', '--noconfirm', '--needed']);
     const config = readFileSync(path.join(dir, 'pacman-build.conf'), 'utf8');
     expect(config).toContain('https://archive.archlinux.org/repos/2026/10/22/$repo/os/$arch');
+    expect(config).toContain('CacheServer = https://geo.mirror.pkgbuild.com/$repo/os/$arch');
     expect(config).not.toContain('pkgs.omarchy.org');
     expect(config).toContain('SigLevel = Required DatabaseOptional');
     expect(args).toEqual(expect.arrayContaining(['at-spi2-core', 'python', 'python-pip']));
@@ -44,7 +45,6 @@ function stageMigrationRun(dir: string) {
   mkdirSync(runtimeDir);
   const stubs = {
     pacman: 'exit 0',
-    omarchy: 'echo 4.5.0-3',
     id: 'echo 1000',
     loginctl: 'printf "%s\\n" "$@" >> "$SESSION_PROBE"\n[ "$1" = show-user ] && printf "%s\\n" "$RUNTIME_DIR"\nexit 0',
     systemctl: 'printf "%s\\n" "$@" >> "$SESSION_PROBE"\nexit 0',

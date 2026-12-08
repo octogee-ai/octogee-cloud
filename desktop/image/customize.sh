@@ -76,15 +76,17 @@ cat > "$package_config" <<PACMAN
 Architecture = auto
 ParallelDownloads = 5
 SigLevel = Required DatabaseOptional
-RemoteFileSigLevel = Required
 
 [core]
+CacheServer = https://geo.mirror.pkgbuild.com/\$repo/os/\$arch
 Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/os/\$arch
 
 [extra]
+CacheServer = https://geo.mirror.pkgbuild.com/\$repo/os/\$arch
 Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/os/\$arch
 
 [multilib]
+CacheServer = https://geo.mirror.pkgbuild.com/\$repo/os/\$arch
 Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/os/\$arch
 PACMAN
 OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman --config "$package_config" -Sy --noconfirm --needed \
@@ -92,15 +94,6 @@ OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman --config "$package_config" -Sy --noconfirm 
   meson ninja wayland wayland-protocols libxkbcommon git \
   chromium xorg-xwayland noto-fonts noto-fonts-cjk noto-fonts-emoji ttf-jetbrains-mono zram-generator >/tmp/pacman.log 2>&1 \
   || { tail -30 /tmp/pacman.log; exit 1; }
-installed_omarchy="$(omarchy version)"
-if [[ "$installed_omarchy" != "$OMARCHY_PACKAGE_VERSION" ]]; then
-  log "Omarchy package ${installed_omarchy} -> ${OMARCHY_PACKAGE_VERSION}"
-  OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman --config "$package_config" -U --noconfirm \
-    "https://pkgs.omarchy.org/stable/x86_64/omarchy-${OMARCHY_PACKAGE_VERSION}-x86_64.pkg.tar.zst" >/tmp/pacman.log 2>&1 \
-    || { tail -30 /tmp/pacman.log; exit 1; }
-else
-  log "Omarchy package ${installed_omarchy}"
-fi
 
 log "Omarchy migrations"
 octo_uid="$(id -u octo)"
