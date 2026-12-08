@@ -28,7 +28,7 @@ git switch -c docs/clarify-getting-started
 ```
 
 Read [AGENTS.md](AGENTS.md) for the package map and engineering conventions.
-The [handbook](docs/handbook/00-index.md) explains individual topics in depth.
+[AGENTS.md](AGENTS.md) summarizes repository boundaries and engineering principles.
 
 ## Run the relevant checks
 

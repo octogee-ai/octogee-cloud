@@ -8,27 +8,6 @@ registry, the Helm chart in `charts/octogee`, and the
 script, `scripts/ops/eks-install.sh`, creates the cloud resources and installs
 the chart. It follows [The full platform on GKE](gke.md) step for step.
 
-This install has run end to end on a new AWS account, as
-[a small install](#a-small-install) grown to five gateway nodes. That run
-showed that:
-
-- the gateway nodes install gVisor at boot and containerd runs pods under it.
-  `up` checks this before it creates the database: it starts a pod of runtime
-  class `gvisor` and stops if the pod does not report the gVisor kernel;
-- eksctl accepts the gateway node group with the script's own launch template;
-- the VPC CNI enforces the chart's network policies, and gateways reach the
-  Kubernetes API and the model providers through them;
-- a shared gateway serves about two minutes after `gateway add`, and a new
-  user is provisioned within a minute;
-- a move to a new isolated gateway takes about six minutes, most of it the new
-  gateway starting, and a move back to a shared gateway about two;
-- the agent answers in the Coach channel within about 15 seconds. With an
-  OpenRouter key it answered from the model on a shared gateway. On the
-  isolated gateway the run had only a key that was not valid, so the answer
-  was the provider's sign-in error, which shows the request reached the
-  provider;
-- `gateway retire` removes an empty isolated gateway in under 10 seconds.
-
 One problem the run found is not fixed yet. When `gateway restart` fails, the
 platform cannot tell whether the gateway restarted, and it keeps the gateway
 locked. The gateway stops converging, and it cannot be retired. Moves to or

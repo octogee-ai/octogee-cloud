@@ -240,22 +240,3 @@ historical chat, Git and agent activity, then measure the elapsed downtime
 and recovered data window. Exercise this whole cutover in staging to
 qualify it for your deployment.
 
-## Exercised configurations
-
-These results describe the paths exercised in the maintained environments.
-Use them to choose what to repeat against your own data, topology and
-release.
-
-| Configuration | Evidence and scope |
-| --- | --- |
-| Operator staging and production on GKE | Both deployment audits passed. Production served HTTPS and passed API health checks after rollout. Staging passed fleet convergence and live end-to-end tests. |
-| Cloud SQL PITR in operator staging | A restore into an isolated clone recovered the earlier committed row and excluded the later row. The Gitea repository table and Mattermost database were present. This exercise covered the application database instance and kept the live environment on the source. |
-| Cloud SQL PITR in operator production | Seven retained backups and seven days of transaction logs were configured. The instance returned to runnable after enabling PITR, the first automated backup succeeded, and Cloud SQL reported a recovery window. Production service checks passed. |
-| Provisioning and retained homes | Staging exercised the retained-home activation and the source-serving recovery command. Production enabled the provisioning service for both callers after staging proved adoption of an existing Mattermost bot. |
-| Placement client and monitoring | The client took ownership in both environments. Production completed four clean shadow ticks after convergence and three successful active ticks after handoff. The authenticated handback dry run passed. Both monitoring evaluators saw live client executions and successful ticks. |
-| Public cloud walkthroughs | The single-gateway foundation exercised single-zone GKE and EKS with Multi-AZ RDS over HTTPS. The full EKS walkthrough exercised shared and isolated placement separately. [Foundation examples](running-in-the-cloud.md#example-installations) · [Full EKS walkthrough](eks.md) |
-| Qualification for your deployment | Schedule a regional failover, certificate rotation, full multi-store restore and traffic cutover, and upgrade recovery in staging. Record results for the topology, backing stores and release you intend to run. |
-
-The operator production SQL instance used zonal availability for the checks
-above. Regional SQL failover and recovery across all backing stores require
-their own qualification runs.
