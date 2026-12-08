@@ -677,4 +677,3 @@ The Hobby X11 skill carries the same driver version.
 When the driver version changes, diff its official skills against the recorded
 digests, carry forward the applicable guidance, and update the release/source
 mapping and `provenance.json` together.
-

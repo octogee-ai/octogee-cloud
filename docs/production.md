@@ -239,4 +239,3 @@ after validation. Bring writers back under a single owner, verify new and
 historical chat, Git and agent activity, then measure the elapsed downtime
 and recovered data window. Exercise this whole cutover in staging to
 qualify it for your deployment.
-

@@ -254,4 +254,3 @@ CORS preflight the server never answers.
 - Home is seeded from `/opt/octo-home-seed` on first start into the `octo-home`
   named volume, so browser sessions survive `docker compose down`;
   `docker compose down -v` resets it (`measure.sh` always starts from a reset).
-
