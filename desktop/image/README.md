@@ -287,7 +287,7 @@ boots as before.
 | Input | Where |
 | --- | --- |
 | Omarchy 4.5.0 x86 ISO + sha256 | `build.sh` (`ISO_SHA256`); [official download](https://omarchy.org/) |
-| Omarchy `4.5.0-3` and session packages | `customize.sh` checks `OMARCHY_PACKAGE_VERSION` and installs session packages using the ISO's package indexes and exact package files from the [Arch Linux Archive](https://archive.archlinux.org/) and Omarchy's package repository. |
+| Omarchy `4.5.0-3` and session packages | `customize.sh` checks `OMARCHY_PACKAGE_VERSION` and installs session packages from the dated [Arch Linux Archive snapshot](https://archive.archlinux.org/repos/2026/10/22/). |
 | wlrctl 0.2.2 release archive + sha256 | `../rootfs/usr/share/omarchy/octo-desktop/fetch-wlrctl.sh`; Debian's copy of the upstream release |
 | noVNC, websockify | `customize.sh` |
 | hyprbars (hyprwm/hyprland-plugins commit) | `customize.sh` (`HYPRBARS_COMMIT`) |

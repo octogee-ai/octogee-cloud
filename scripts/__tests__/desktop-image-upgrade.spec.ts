@@ -5,7 +5,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { expect, it } from 'vitest';
 
-it('installs desktop packages from the ISO indexes without refreshing the rolling repositories', () => {
+it('installs desktop packages from a dated Arch snapshot without upgrading the installed OS', () => {
   const dir = mkdtempSync(path.join(tmpdir(), 'vm-upgrade-'));
   try {
     const probe = path.join(dir, 'invocation');
@@ -20,9 +20,10 @@ it('installs desktop packages from the ISO indexes without refreshing the rollin
     expect(result.status).toBe(1);
     const [optIn, ...args] = readFileSync(probe, 'utf8').trimEnd().split('\n');
     expect(optIn).toBe('1');
-    expect(args.slice(0, 5)).toEqual(['--config', path.join(dir, 'pacman-build.conf'), '-S', '--noconfirm', '--needed']);
+    expect(args.slice(0, 5)).toEqual(['--config', path.join(dir, 'pacman-build.conf'), '-Sy', '--noconfirm', '--needed']);
     const config = readFileSync(path.join(dir, 'pacman-build.conf'), 'utf8');
-    expect(config).toContain('https://archive.archlinux.org/packages/.all/');
+    expect(config).toContain('https://archive.archlinux.org/repos/2026/10/22/$repo/os/$arch');
+    expect(config).not.toContain('pkgs.omarchy.org');
     expect(config).toContain('SigLevel = Required DatabaseOptional');
     expect(args).toEqual(expect.arrayContaining(['at-spi2-core', 'python', 'python-pip']));
   } finally {

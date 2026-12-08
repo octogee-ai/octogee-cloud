@@ -4,7 +4,10 @@ set -euo pipefail
 OMARCHY_VERSION="${OMARCHY_VERSION:?}"
 IMAGE_NAME="${IMAGE_NAME:?}"
 case "$OMARCHY_VERSION" in
-  4.5.0) OMARCHY_PACKAGE_VERSION="4.5.0-3" ;;
+  4.5.0)
+    OMARCHY_PACKAGE_VERSION="4.5.0-3"
+    ARCH_SNAPSHOT="2026/10/22"
+    ;;
   *) echo "no package pin for Omarchy ISO $OMARCHY_VERSION" >&2; exit 1 ;;
 esac
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -66,28 +69,25 @@ with tempfile.NamedTemporaryFile(dir=script.parent, prefix=".omarchy-sleep-lock-
 PYTHON
 }
 
-log "packages from the Omarchy ${OMARCHY_VERSION} ISO indexes"
+log "packages from the Arch Linux Archive snapshot ${ARCH_SNAPSHOT}"
 package_config="$HERE/pacman-build.conf"
-cat > "$package_config" <<'PACMAN'
+cat > "$package_config" <<PACMAN
 [options]
 Architecture = auto
 ParallelDownloads = 5
 SigLevel = Required DatabaseOptional
 RemoteFileSigLevel = Required
 
-[omarchy]
-Server = https://pkgs.omarchy.org/stable/$arch
-
 [core]
-Server = https://archive.archlinux.org/packages/.all/
+Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/os/\$arch
 
 [extra]
-Server = https://archive.archlinux.org/packages/.all/
+Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/os/\$arch
 
 [multilib]
-Server = https://archive.archlinux.org/packages/.all/
+Server = https://archive.archlinux.org/repos/${ARCH_SNAPSHOT}/\$repo/os/\$arch
 PACMAN
-OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman --config "$package_config" -S --noconfirm --needed \
+OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman --config "$package_config" -Sy --noconfirm --needed \
   at-spi2-core wayvnc x11vnc grim wtype wl-clipboard slurp jq python python-pip python-websocket-client bc \
   meson ninja wayland wayland-protocols libxkbcommon git \
   chromium xorg-xwayland noto-fonts noto-fonts-cjk noto-fonts-emoji ttf-jetbrains-mono zram-generator >/tmp/pacman.log 2>&1 \

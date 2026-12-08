@@ -57,7 +57,7 @@ class SuspendLockTests(unittest.TestCase):
             marker.touch()
 
             customize = Path(__file__).with_name('customize.sh').read_text()
-            functions = customize.split('\nlog "packages from', 1)[0]
+            functions = customize.split('\nlog "packages from the Arch', 1)[0]
             script = root / 'customize.sh'
             script.write_text(functions + '\nconfigure_omarchy_suspend_lock "$1"\n'
                               'configure_omarchy_suspend_lock "$1"\n')
