@@ -7,6 +7,7 @@ import { readDisklessSharedFreshPreflight, unsettledUserFences, type DisklessSha
 import { collectStoredProjectAgentStates } from "@octogee/core/user-snapshot-mapping";
 import type { FleetRegistryRecord, PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
 import { portableAgentPreferenceConfig } from "@octogee/shared/types/agent-import";
+import { activeAgentProjectIds } from "@octogee/shared/types/fleet-broker";
 import { isValidUsername, projectAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import { readGatewayArtifactInStore } from "@octogee/core/gateway-live-release";
@@ -71,7 +72,7 @@ export async function readBrokeredDisklessConfigPreflight(
       return;
     }
     const projects = await collectStoredProjectAgentStates(store, input.uid, input.slug);
-    const agentIds = [workspaceDefaultAgentId(input.slug), ...projects.map(project => projectAgentId(input.slug, project.projectId))];
+    const agentIds = [workspaceDefaultAgentId(input.slug), ...[...activeAgentProjectIds(projects)].map(projectId => projectAgentId(input.slug, projectId))];
     const desired = await readAcknowledgedPreferences(input.slug, scope.configRevision, agentIds);
     const observed = await readDisklessSharedFreshPreflight({ store }, input);
     if (observed?.targetPodUid !== scope.targetPodUid || observed.configRevision !== scope.configRevision) {
@@ -168,7 +169,7 @@ export async function readBrokeredIsolatedConfigPreflight(
       return;
     }
     const projects = await collectStoredProjectAgentStates(store, uid, slug);
-    const agentIds = [workspaceDefaultAgentId(slug), ...projects.map(project => projectAgentId(slug, project.projectId))];
+    const agentIds = [workspaceDefaultAgentId(slug), ...[...activeAgentProjectIds(projects)].map(projectId => projectAgentId(slug, projectId))];
     const desired = await readAcknowledgedPreferences(slug, expectedSystemConfigCommit, agentIds, true);
     if (!await authorized()) {
       res.status(403).json(FORBIDDEN);
@@ -293,7 +294,7 @@ export async function readBrokeredPlannedSharedConfigPreflight(
       return;
     }
     const projects = await collectStoredProjectAgentStates(store, input.uid, input.slug);
-    const agentIds = [workspaceDefaultAgentId(input.slug), ...projects.map(project => projectAgentId(input.slug, project.projectId))];
+    const agentIds = [workspaceDefaultAgentId(input.slug), ...[...activeAgentProjectIds(projects)].map(projectId => projectAgentId(input.slug, projectId))];
     const desired = await readAcknowledgedPreferences(input.slug, expectedSystemConfigCommit, agentIds);
     if (!await authorized()) {
       res.status(403).json(FORBIDDEN);
