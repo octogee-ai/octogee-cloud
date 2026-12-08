@@ -1130,6 +1130,22 @@ function replacementPinMatches(gatewayId: string, vm: GatewayVmState | null, pin
   return !vm || (vm.instanceId === source.instanceId && vm.instanceName === source.name && vm.zone === source.zone);
 }
 
+async function ensureReplacementOrPending(
+  deps: VmLifecycleDeps,
+  ensureVm: VmLifecycle["ensureVm"],
+  gatewayId: string,
+  image: string,
+  owner: string,
+): Promise<void> {
+  try {
+    await ensureVm(gatewayId, image, owner, await deps.resolveBridge());
+  } catch (error) {
+    if (error instanceof VmCreationPendingError) return;
+    throw error;
+  }
+  await deps.reconcileRoutes();
+}
+
 async function recoverMissingReplacement(deps: VmLifecycleDeps, input: {
   gatewayId: string; data: VmRuntimeFields | undefined; vm: GatewayVmState | null;
   ensureVm: VmLifecycle["ensureVm"];
@@ -1142,8 +1158,7 @@ async function recoverMissingReplacement(deps: VmLifecycleDeps, input: {
   const home = owner ? await readRetainedUserHome(deps.store, owner) : null;
   const pin = (home as (RetainedUserHome & { bootImage?: RetainedBootImage }) | null)?.bootImage;
   if (owner && repository && tag && replacementPinMatches(gatewayId, vm, pin)) {
-    await input.ensureVm(gatewayId, `${repository}:${tag}`, owner, await deps.resolveBridge());
-    await deps.reconcileRoutes();
+    await ensureReplacementOrPending(deps, input.ensureVm, gatewayId, `${repository}:${tag}`, owner);
     return;
   }
   deps.log(`[vm-gateway-runtime] ⚠ ${gatewayId}: ${vm?.instanceName ?? "computer"} is absent from Compute while the gateway expects it`);
@@ -1155,7 +1170,7 @@ function vmCreations(deps: VmLifecycleDeps) {
   const ofOwner = (ownerUid: string) => [...creations.values()].filter((creation) => creation.ownerUid === ownerUid);
 
   async function insert(gatewayId: string, input: CreateGatewayVmInput): Promise<void> {
-    const zones = spreadZones(input.zones, await occupiedVmZones(deps.vm, deps.environment));
+    const zones = input.zones.length <= 1 ? input.zones : spreadZones(input.zones, await occupiedVmZones(deps.vm, deps.environment));
     const created = await deps.vm.create({ ...input, zones });
     deps.log(`[vm-gateway-runtime] ${gatewayId}: ${created.alreadyExisted ? "adopted" : "created"} ${input.instanceName} in ${created.description.zone} (${created.provisioningModel})`);
     if (!(await recordVmObservation(deps, gatewayId, { vm: stateFrom(created.description, deps.now(), null) }, "creation"))) {
@@ -1704,9 +1719,8 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
   }
 
   async function acquireVm(gatewayId: string, ownerUid: string, input: CreateGatewayVmInput): Promise<GatewayVmDescription> {
-    if (!input.retainedHome) throw creations.begin(gatewayId, ownerUid, input);
-    await deps.vm.verifyDetachedHome(input.retainedHome, ownerUid);
-    return (await deps.vm.create(input)).description;
+    if (input.retainedHome) await deps.vm.verifyDetachedHome(input.retainedHome, ownerUid);
+    throw creations.begin(gatewayId, ownerUid, input);
   }
 
 

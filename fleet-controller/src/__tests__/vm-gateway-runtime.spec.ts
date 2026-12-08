@@ -2672,7 +2672,7 @@ describe("GCS-backed disposable isolated parking", () => {
     const retained = harness({ ...gateway, "users/UidA": { provisioning: { homeCheckpoint: saved, homeDisk: home } } }, {
       describe: vi.fn(async () => null), readFamilyImage: vi.fn(async () => accepted), readImage: vi.fn(async () => accepted),
     });
-    await retained.runtime.upsertInstance(upsertOpts);
+    await createVm(retained);
     expect(retained.vm.create).toHaveBeenCalledWith(expect.objectContaining({ retainedHome: expect.objectContaining(home) }));
     expect(retained.vm.create.mock.calls[0][0].metadata).not.toHaveProperty("octogee-home-restore");
   });
@@ -2821,7 +2821,7 @@ describe("stopped retained-home boot replacement", () => {
       readFamilyImage: vi.fn(async () => accepted),
       readImage: vi.fn(async () => accepted),
     });
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
     expect(h.vm.deleteRetainingHome).toHaveBeenCalledWith(VM, ownedStopped.zone, "UidA", expect.objectContaining(home), "4242");
     expect(h.vm.create).toHaveBeenCalledWith(expect.objectContaining({ retainedHome: expect.objectContaining(home), image: expect.objectContaining(accepted) }));
     expect(h.vm.start).not.toHaveBeenCalled();
@@ -2968,7 +2968,7 @@ describe("stopped retained-home boot replacement", () => {
       readFamilyImage: vi.fn(async () => accepted),
       readImage: vi.fn(async () => accepted),
     });
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
     expect(h.vm.stop).toHaveBeenCalledWith(VM, ownedStopped.zone);
     expect(h.vm.resume).not.toHaveBeenCalled();
     expect(h.vm.deleteRetainingHome).toHaveBeenCalledWith(VM, ownedStopped.zone, "UidA", expect.objectContaining(home), "4242");
@@ -3025,7 +3025,7 @@ describe("stopped retained-home boot replacement", () => {
       readBootImage: vi.fn(async () => CURRENT_IMAGE),
       readFamilyImage: vi.fn(async () => accepted), readImage: vi.fn(async () => accepted),
     });
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
     expect(h.journalBootUpgrade).toHaveBeenCalledTimes(1);
     expect(h.journalBootUpgrade).toHaveBeenCalledWith({ gatewayId: "b-x", ownerUid: "UidA", instanceId: "4242", imageId: accepted.id }, expect.any(Function));
   });
@@ -3039,7 +3039,7 @@ describe("stopped retained-home boot replacement", () => {
       readBootImage: vi.fn(async () => CURRENT_IMAGE),
       readFamilyImage: vi.fn(async () => accepted), readImage: vi.fn(async () => accepted),
     }, undefined, {}, { clock: { now: receipt.observedAt + 300_000 } });
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
     expect(h.vm.deleteRetainingHome).toHaveBeenCalledWith(VM, ownedStopped.zone, "UidA", expect.objectContaining(home), "4242");
     expect(h.vm.create).toHaveBeenCalledWith(expect.objectContaining({ retainedHome: expect.objectContaining(home), image: expect.objectContaining(accepted) }));
     expect(h.vm.start).not.toHaveBeenCalled();
@@ -3097,7 +3097,7 @@ describe("stopped retained-home boot replacement", () => {
       readBootImage: vi.fn(async () => CURRENT_IMAGE),
       readFamilyImage: vi.fn(async () => accepted), readImage: vi.fn(async () => accepted),
     });
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
     expect(h.vm.deleteRetainingHome).toHaveBeenCalled();
     expect(h.vm.create).toHaveBeenCalledWith(expect.objectContaining({ retainedHome: expect.objectContaining(home) }));
     expect(h.log).toHaveBeenCalledWith(expect.stringContaining("unsaved project work"));
@@ -3120,7 +3120,7 @@ describe("stopped retained-home boot replacement", () => {
     });
     await expect(h.runtime.upsertInstance(upsertOpts)).rejects.toThrow("acknowledgement lost");
     expect(h.vm.start).not.toHaveBeenCalled();
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
     expect(h.vm.create).toHaveBeenCalledWith(expect.objectContaining({ retainedHome: expect.objectContaining(home), image: expect.objectContaining(accepted) }));
   });
   it("keeps the source when the admitted image family changes during replacement", async () => {
@@ -3237,18 +3237,39 @@ describe("stopped retained-home boot replacement", () => {
     const h = harness({ "glmGateways/b-x": { runtime: "gce-vm" }, "users/UidA": { provisioning: { homeDisk: home } } }, {
       describe: vi.fn(async () => null), readFamilyImage: vi.fn(async () => accepted), readImage: vi.fn(async () => accepted),
     });
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
     expect(h.vm.create).toHaveBeenCalledWith(expect.objectContaining({ retainedHome: expect.objectContaining(home), image: expect.objectContaining(accepted), zones: [home.zone], imageProject: home.projectId }));
     expect(h.vm.list).not.toHaveBeenCalled();
     expect(h.vm.deleteRetainedHome).not.toHaveBeenCalled();
     expect(readPath(h.docs["users/UidA"], "provisioning.homeDisk.bootImage")).toMatchObject({ homeId: home.id, id: accepted.id });
   });
+  it("runs retained-home VM creation asynchronously without blocking another gateway", async () => {
+    let finishFirst!: () => void;
+    const firstPending = new Promise<void>((resolve) => { finishFirst = resolve; });
+    const create = vi.fn(async (input: { instanceName: string; machineType: string }) => {
+      if (input.instanceName.includes("uida")) await firstPending;
+      return { description: { ...running, name: input.instanceName, machineType: input.machineType }, provisioningModel: "SPOT" as const, fellBackToStandard: false, alreadyExisted: false };
+    });
+    const h = harness({
+      "glmGateways/b-x": { runtime: "gce-vm" },
+      "glmGateways/b-y": { runtime: "gce-vm" },
+      "users/UidA": { provisioning: { homeDisk: home } },
+      "users/UidB": { provisioning: { openclaw: { gatewayId: "b-y" } } },
+    }, { describe: vi.fn(async () => null), create, readFamilyImage: vi.fn(async () => accepted), readImage: vi.fn(async () => accepted) });
+    await expect(h.runtime.upsertInstance(upsertOpts)).rejects.toBeInstanceOf(VmCreationPendingError);
+    await expect(h.runtime.upsertInstance({ ...upsertOpts, gatewayId: "b-y", builderIdentity: { ownerUid: "UidB", builderSlug: "bob" } })).rejects.toBeInstanceOf(VmCreationPendingError);
+    await vi.waitFor(() => expect(h.creationSettled).toHaveBeenCalledWith("b-y"));
+    expect(h.creationSettled).not.toHaveBeenCalledWith("b-x");
+    finishFirst();
+    await vi.waitFor(() => expect(h.creationSettled).toHaveBeenCalledWith("b-x"));
+  });
   it("keeps the selected image across a failed creation and changed family head", async () => {
     const create = vi.fn().mockRejectedValueOnce(new Error("capacity exhausted")).mockResolvedValue({ description: running, provisioningModel: "SPOT", alreadyExisted: false });
     const family = vi.fn().mockResolvedValueOnce(accepted).mockResolvedValue({ ...accepted, id: "333" });
     const h = harness({ "glmGateways/b-x": { runtime: "gce-vm" }, "users/UidA": { provisioning: { homeDisk: home } } }, { describe: vi.fn(async () => null), create, readFamilyImage: family, readImage: vi.fn(async () => accepted) });
-    await expect(h.runtime.upsertInstance(upsertOpts)).rejects.toThrow("capacity exhausted");
-    await h.runtime.upsertInstance(upsertOpts);
+    await createVm(h);
+    expect(h.log).toHaveBeenCalledWith(expect.stringContaining("capacity exhausted"));
+    await createVm(h);
     expect(family).toHaveBeenCalledTimes(1);
     expect(create.mock.calls[1][0].image.id).toBe(accepted.id);
   });
