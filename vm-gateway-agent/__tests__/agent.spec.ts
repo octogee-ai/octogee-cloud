@@ -8,6 +8,8 @@ import {
   TOKEN_REFRESH_MS,
   PREEMPTION_WATCH_RETRY_MS,
   HOME_RESTORE_RETRY_MS,
+  IMAGE_PRUNE_DEFER_MS,
+  IMAGE_PRUNE_IMMEDIATE_FREE_BYTES,
   convergeOnce,
   createTokenRefresher,
   fetchRuntimeBundle,
@@ -716,7 +718,13 @@ describe("convergeOnce", () => {
     rendered = true;
     state = await convergeOnce(h.d, state);
 
-    expect(state).toEqual({ tokensWrittenAt: 1_000, appliedVersion: "v1", homeCheckpointCheckedAt: null, hostDesktopAuth: true });
+    expect(state).toEqual({
+      tokensWrittenAt: 1_000,
+      appliedVersion: "v1",
+      homeCheckpointCheckedAt: null,
+      hostDesktopAuth: true,
+      pendingImagePrune: { bundleVersion: "v1", dueAt: 1_000 + IMAGE_PRUNE_DEFER_MS },
+    });
     expect(h.files.get("/srv/octogee/tokens/gateway-broker-sa-token/token")).toEqual({ content: "id-octogee-api", mode: 0o644 });
     expect(h.files.get("/srv/octogee/tokens/k8s-api-token/token")?.content).toBe("access-1");
     expect(h.files.get("/srv/octogee/tokens/k8s-api-token/ca.crt")?.content).toBe("CA-PEM");
@@ -805,7 +813,7 @@ describe("convergeOnce", () => {
     expect(docker.containers.has("octogee-gateway")).toBe(false);
   });
 
-  it("reclaims images no container uses after applying a new bundle, and never while steady", async () => {
+  it("defers image reclaim after applying a bundle when boot disk has headroom, and reclaims once after the delay", async () => {
     const docker = fakeDocker();
     const clock = { now: 1_000 };
     let bundle = bundleFixture();
@@ -813,7 +821,19 @@ describe("convergeOnce", () => {
     const prunes = () => docker.log.filter((l) => l === "POST /images/prune");
 
     let state = await convergeOnce(h.d, initialAgentState());
+    expect(prunes()).toHaveLength(0);
+    expect(state.pendingImagePrune).toEqual({ bundleVersion: "v1", dueAt: 1_000 + IMAGE_PRUNE_DEFER_MS });
+
+    clock.now = 1_000 + IMAGE_PRUNE_DEFER_MS - 1;
+    state = await convergeOnce(h.d, state);
+    expect(prunes()).toHaveLength(0);
+
+    clock.now = 1_000 + IMAGE_PRUNE_DEFER_MS;
+    state = await convergeOnce(h.d, state);
     expect(prunes()).toHaveLength(1);
+    expect(state.pendingImagePrune).toBeNull();
+
+    clock.now += IMAGE_PRUNE_DEFER_MS;
     state = await convergeOnce(h.d, state);
     expect(prunes()).toHaveLength(1);
 
@@ -821,18 +841,124 @@ describe("convergeOnce", () => {
     const rolled = bundleFixture();
     bundle = { ...rolled, version: "v2", containers: rolled.containers.map((c) => ({ ...c, image: c.image.replace("main.abc", "main.def") })) };
     state = await convergeOnce(h.d, state);
-    expect(prunes()).toHaveLength(2);
+    expect(prunes()).toHaveLength(1);
     expect(state.appliedVersion).toBe("v2");
+
+    clock.now += IMAGE_PRUNE_DEFER_MS;
+    state = await convergeOnce(h.d, state);
+    expect(state.pendingImagePrune).toBeNull();
+    expect(prunes()).toHaveLength(2);
     expect(h.d.log).toHaveBeenCalledWith("[vm-agent] reclaimed 4600000000 bytes from 1 unused image(s) after applying bundle v2");
   });
 
-  it("logs a failed image reclaim without failing the applied bundle", async () => {
+  it("reclaims unused images immediately when root free space is below the deferral threshold and logs failures without failing", async () => {
     const docker = fakeDocker();
     docker.prune = { status: 409, body: { message: "a prune operation is already running" } };
-    const h = deps(docker, () => runtimeReply(bundleFixture()), { now: 1_000 });
+    const h = deps(docker, () => runtimeReply(bundleFixture()), { now: 1_000 }, {
+      diskUsage: async () => ({ sizeBytes: 80 * 1024 ** 3, freeBytes: IMAGE_PRUNE_IMMEDIATE_FREE_BYTES - 1 }),
+    });
     const state = await convergeOnce(h.d, initialAgentState());
     expect(state.appliedVersion).toBe("v1");
+    expect(state.pendingImagePrune).toBeNull();
     expect(h.d.log).toHaveBeenCalledWith("[vm-agent] image reclaim after applying bundle v1 failed: prune images: HTTP 409 a prune operation is already running");
+  });
+
+  it("pulls multiple missing bundle images concurrently", async () => {
+    const docker = fakeDocker();
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let releaseFirstPull!: () => void;
+    const firstPullEntered = new Promise<void>((resolve) => {
+      const baseRequest = docker.engine.request.bind(docker.engine);
+      docker.engine.request = async (method, path, body, headers) => {
+        if (method === "POST" && path.startsWith("/images/create?")) {
+          inFlight += 1;
+          maxInFlight = Math.max(maxInFlight, inFlight);
+          if (inFlight === 1) {
+            resolve();
+            await new Promise<void>((done) => { releaseFirstPull = done; });
+          } else {
+            releaseFirstPull();
+          }
+          try {
+            return await baseRequest(method, path, body, headers);
+          } finally {
+            inFlight -= 1;
+          }
+        }
+        return baseRequest(method, path, body, headers);
+      };
+    });
+    const h = deps(docker, () => runtimeReply(bundleFixture()), { now: 1_000 });
+    const converge = convergeOnce(h.d, initialAgentState());
+    await firstPullEntered;
+    const state = await converge;
+    expect(state.appliedVersion).toBe("v1");
+    expect(maxInFlight).toBe(2);
+  });
+
+  it("falls back to sequential pulls with per-image headroom checks when boot disk free space is tight", async () => {
+    const docker = fakeDocker();
+    let freeBytes = 17 * 1024 ** 3;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const baseRequest = docker.engine.request.bind(docker.engine);
+    docker.engine.request = async (method, path, body, headers) => {
+      if (method === "POST" && path.startsWith("/images/create?")) {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          freeBytes -= 2 * 1024 ** 3;
+          return await baseRequest(method, path, body, headers);
+        } finally {
+          inFlight -= 1;
+        }
+      }
+      return baseRequest(method, path, body, headers);
+    };
+    const h = deps(docker, () => runtimeReply(bundleFixture()), { now: 1_000 }, {
+      diskUsage: async () => ({ sizeBytes: 80 * 1024 ** 3, freeBytes }),
+    });
+    await expect(convergeOnce(h.d, initialAgentState())).rejects.toThrow("boot disk needs at least 16 GiB free before pulling an image");
+    expect(maxInFlight).toBe(1);
+    expect(docker.log.filter((line) => line.startsWith("POST /images/create"))).toHaveLength(1);
+  });
+
+  it("waits for sibling parallel pulls to settle before rejecting a failed pull", async () => {
+    const docker = fakeDocker();
+    let pullCount = 0;
+    let siblingSettled = false;
+    let releaseSibling!: () => void;
+    const siblingStarted = new Promise<void>((resolve) => {
+      const baseRequest = docker.engine.request.bind(docker.engine);
+      docker.engine.request = async <T = unknown>(method: string, path: string, body?: unknown, headers?: Record<string, string>) => {
+        if (method === "POST" && path.startsWith("/images/create?")) {
+          pullCount += 1;
+          if (pullCount === 1) {
+            resolve();
+            await new Promise<void>((done) => { releaseSibling = done; });
+            const reply = await baseRequest<T>(method, path, body, headers);
+            siblingSettled = true;
+            return reply;
+          }
+          return { status: 500, body: { message: "registry timeout" } as T };
+        }
+        return baseRequest<T>(method, path, body, headers);
+      };
+    });
+    const h = deps(docker, () => runtimeReply(bundleFixture()), { now: 1_000 });
+    let rejected = false;
+    const pending = convergeOnce(h.d, initialAgentState()).catch((error) => {
+      rejected = true;
+      throw error;
+    });
+    await siblingStarted;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(rejected).toBe(false);
+    releaseSibling();
+    await expect(pending).rejects.toThrow("registry timeout");
+    expect(siblingSettled).toBe(true);
+    expect(docker.containers.size).toBe(0);
   });
 
   it("replaces only the container whose spec changed, leaving the other services and the init step untouched", async () => {

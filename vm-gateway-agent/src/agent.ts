@@ -71,6 +71,8 @@ export const TOKEN_WATCH_INTERVAL_MS = 5_000;
 export const TOKEN_CLOCK_JUMP_MS = 30_000;
 export const PREEMPTION_WATCH_RETRY_MS = 5_000;
 export const HOME_RESTORE_RETRY_MS = 60_000;
+export const IMAGE_PRUNE_DEFER_MS = 5 * 60_000;
+export const IMAGE_PRUNE_IMMEDIATE_FREE_BYTES = 20 * 1024 ** 3;
 const HOME_RESTORE_RETRY_MAX_MS = 30 * 60_000;
 export const RUNTIME_UID = 1000;
 export const RUNTIME_GID = 1000;
@@ -110,9 +112,16 @@ export interface VmAgentState {
   appliedVersion: string | null;
   homeCheckpointCheckedAt: number | null;
   hostDesktopAuth: boolean | null;
+  pendingImagePrune: { bundleVersion: string; dueAt: number } | null;
 }
 
-export const initialAgentState = (): VmAgentState => ({ tokensWrittenAt: null, appliedVersion: null, homeCheckpointCheckedAt: null, hostDesktopAuth: null });
+export const initialAgentState = (): VmAgentState => ({
+  tokensWrittenAt: null,
+  appliedVersion: null,
+  homeCheckpointCheckedAt: null,
+  hostDesktopAuth: null,
+  pendingImagePrune: null,
+});
 
 export type HomeCheckpointSignal = GatewayVmRuntimeResponse["homeCheckpoint"];
 
@@ -369,17 +378,40 @@ export async function writeBundleUserClaim(deps: VmAgentDeps, bundle: GatewayVmR
   await deps.fs.chown(file, RUNTIME_UID, RUNTIME_GID);
 }
 
+const MIN_BOOT_DISK_FREE_BYTES = 16 * 1024 ** 3;
+const PARALLEL_PULL_EXTRA_IMAGE_BYTES = 8 * 1024 ** 3;
+
+async function assertBootDiskHeadroom(deps: VmAgentDeps): Promise<number> {
+  const boot = await deps.fs.diskUsage("/");
+  if (!Number.isFinite(boot.freeBytes) || boot.freeBytes < MIN_BOOT_DISK_FREE_BYTES) {
+    throw new Error("boot disk needs at least 16 GiB free before pulling an image");
+  }
+  return boot.freeBytes;
+}
+
 async function ensureImages(deps: VmAgentDeps, images: string[]): Promise<void> {
-  const registryAuth = createRegistryAuth(deps);
+  const missing: string[] = [];
   for (const image of images) {
-    if (await hasImmutableImage(deps.engine, image)) continue;
-    const boot = await deps.fs.diskUsage("/");
-    if (!Number.isFinite(boot.freeBytes) || boot.freeBytes < 16 * 1024 ** 3) {
-      throw new Error("boot disk needs at least 16 GiB free before pulling an image");
-    }
+    if (!(await hasImmutableImage(deps.engine, image))) missing.push(image);
+  }
+  if (missing.length === 0) return;
+  const freeBytes = await assertBootDiskHeadroom(deps);
+  const registryAuth = createRegistryAuth(deps);
+  const pullOne = async (image: string): Promise<void> => {
     const auth = await registryAuth(image);
     deps.log(`[vm-agent] pulling ${image}`);
     await pullImage(deps.engine, image, auth);
+  };
+  const parallelThreshold = MIN_BOOT_DISK_FREE_BYTES + (missing.length - 1) * PARALLEL_PULL_EXTRA_IMAGE_BYTES;
+  if (missing.length === 1 || freeBytes >= parallelThreshold) {
+    const results = await Promise.allSettled(missing.map(pullOne));
+    const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (failed) throw failed.reason;
+    return;
+  }
+  for (let i = 0; i < missing.length; i += 1) {
+    if (i > 0) await assertBootDiskHeadroom(deps);
+    await pullOne(missing[i]);
   }
 }
 
@@ -635,13 +667,19 @@ export async function convergeOnce(
     if (next.appliedVersion !== bundle.version) next = { ...next, appliedVersion: bundle.version };
     await syncUserDesk(deps, bundle);
     await inspectUnusedScratch(deps, identity.instanceId);
+    if (next.pendingImagePrune !== null && deps.now() >= next.pendingImagePrune.dueAt) {
+      await reclaimUnusedImages(deps, next.pendingImagePrune.bundleVersion);
+      next = { ...next, pendingImagePrune: null };
+    }
     return checkpointHomeIfDue(deps, bundle, signal, next, scheduledDue);
   }
   await applyDecision(deps, bundle, plan, decision, { running, vmId: identity.instanceId });
+  const pendingImagePrune = await scheduleOrReclaimUnusedImages(deps, bundle.version);
   await syncUserDesk(deps, bundle);
   return {
     ...next,
     appliedVersion: bundle.version,
+    pendingImagePrune,
     ...(signal.deferScheduled ? { homeCheckpointCheckedAt: deps.now() } : {}),
   };
 }
@@ -667,7 +705,18 @@ async function applyDecision(
   if (decision.kind === "full") await applyBundle(deps, bundle, plan);
   else await applyServices(deps, bundle, decision.services);
   await inspectUnusedScratch(deps, vmId);
-  await reclaimUnusedImages(deps, bundle);
+}
+
+async function scheduleOrReclaimUnusedImages(
+  deps: VmAgentDeps,
+  bundleVersion: string,
+): Promise<{ bundleVersion: string; dueAt: number } | null> {
+  const freeBytes = await deps.fs.diskUsage("/").then((usage) => usage.freeBytes, () => Number.NaN);
+  if (!Number.isFinite(freeBytes) || freeBytes < IMAGE_PRUNE_IMMEDIATE_FREE_BYTES) {
+    await reclaimUnusedImages(deps, bundleVersion);
+    return null;
+  }
+  return { bundleVersion, dueAt: deps.now() + IMAGE_PRUNE_DEFER_MS };
 }
 
 async function inspectUnusedScratch(deps: VmAgentDeps, vmId: string): Promise<void> {
@@ -678,12 +727,12 @@ async function inspectUnusedScratch(deps: VmAgentDeps, vmId: string): Promise<vo
   }
 }
 
-async function reclaimUnusedImages(deps: VmAgentDeps, bundle: GatewayVmRuntimeBundle): Promise<void> {
+async function reclaimUnusedImages(deps: VmAgentDeps, bundleVersion: string): Promise<void> {
   try {
     const { imagesDeleted, spaceReclaimed } = await pruneUnusedImages(deps.engine);
-    deps.log(`[vm-agent] reclaimed ${spaceReclaimed} bytes from ${imagesDeleted} unused image(s) after applying bundle ${bundle.version}`);
+    deps.log(`[vm-agent] reclaimed ${spaceReclaimed} bytes from ${imagesDeleted} unused image(s) after applying bundle ${bundleVersion}`);
   } catch (err) {
-    deps.log(`[vm-agent] image reclaim after applying bundle ${bundle.version} failed: ${err instanceof Error ? err.message : String(err)}`);
+    deps.log(`[vm-agent] image reclaim after applying bundle ${bundleVersion} failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
 

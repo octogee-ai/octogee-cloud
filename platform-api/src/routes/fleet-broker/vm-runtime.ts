@@ -148,6 +148,7 @@ async function shouldDeferScheduledVmCheckpoint(
   runtime: FleetRegistryRecord | undefined,
 ): Promise<boolean> {
   if (!bound.podUid || runtime?.runtime !== "gce-vm" || runtime.vm?.instanceId !== bound.podUid) return false;
+  if (runtime.lifecycle === "provisioning") return true;
   const gateway = await store.gateways.roots.get(bound.gatewayId);
   const allocation = gateway?.allocation;
   if (gateway?.gatewayClass !== "isolated" || gateway.desiredStatus !== "running" ||
