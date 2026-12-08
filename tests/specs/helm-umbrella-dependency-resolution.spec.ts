@@ -103,7 +103,7 @@ describe("umbrella dependency resolution", () => {
   it("does not direct operators to deploy the ambiguous source directory", () => {
     const paths = [
       path.join(REPO_ROOT, "scripts"),
-      path.join(REPO_ROOT, "docs/handbook"),
+      path.join(REPO_ROOT, "docs"),
     ];
     const offenders: string[] = [];
     const inspect = (candidate: string): void => {
