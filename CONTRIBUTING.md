@@ -28,7 +28,7 @@ git switch -c docs/clarify-getting-started
 ```
 
 Read [AGENTS.md](AGENTS.md) for the package map and engineering conventions.
-The [handbook](docs/handbook/00-index.md) explains individual topics in depth.
+[AGENTS.md](AGENTS.md) summarizes repository boundaries and engineering principles.
 
 ## Run the relevant checks
 
@@ -43,9 +43,8 @@ npm run typecheck --prefix shared
 ```
 
 For your change, use the owning package's `package.json` and the installation
-order in [Checks](.github/workflows/checks.yml). The
-[testing guide](docs/handbook/11-testing.md) covers focused tests, sibling
-package dependencies, and troubleshooting.
+order in [Checks](.github/workflows/checks.yml) and
+[`.github/check-packages.json`](.github/check-packages.json).
 
 For documentation changes, check links, command accuracy, and the diff. Add
 behavioral tests when changing code behavior. When changing source in `core`

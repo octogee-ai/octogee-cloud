@@ -117,7 +117,7 @@ environment. The provisioner reads `GATEWAY_ID`, `GATEWAY_CLASS`,
 `OPENCLAW_GATEWAY_TOKEN` and `OPENCLAW_STATE_DIR`; `lib/config.ts` holds the
 rest.
 
-A product replaces `src/main.ts`, the composition root, through the overlay in
+A product overrides files under `entrypoints/` or `lib/` through the overlay in
 `scripts/ops/overlay.mjs`.
 
 ## Build and test
