@@ -57,13 +57,13 @@ class SuspendLockTests(unittest.TestCase):
             marker.touch()
 
             customize = Path(__file__).with_name('customize.sh').read_text()
-            functions = customize.split('\nlog "packages"', 1)[0]
+            functions = customize.split('\nlog "packages from the Arch', 1)[0]
             script = root / 'customize.sh'
             script.write_text(functions + '\nconfigure_omarchy_suspend_lock "$1"\n'
                               'configure_omarchy_suspend_lock "$1"\n')
             result = subprocess.run(
                 ['bash', str(script), str(vendor)],
-                env={**os.environ, 'OMARCHY_VERSION': 'fixture', 'IMAGE_NAME': 'fixture'},
+                env={**os.environ, 'OMARCHY_VERSION': '4.5.0', 'IMAGE_NAME': 'fixture'},
                 capture_output=True, text=True, timeout=5,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
