@@ -846,6 +846,7 @@ describe("convergeOnce", () => {
 
     clock.now += IMAGE_PRUNE_DEFER_MS;
     state = await convergeOnce(h.d, state);
+    expect(state.pendingImagePrune).toBeNull();
     expect(prunes()).toHaveLength(2);
     expect(h.d.log).toHaveBeenCalledWith("[vm-agent] reclaimed 4600000000 bytes from 1 unused image(s) after applying bundle v2");
   });
