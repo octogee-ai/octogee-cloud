@@ -335,7 +335,16 @@ describe("gateway base image", () => {
       .filter((line) => !line.trimStart().startsWith("#"))
       .join("\n");
 
-    expect(dockerfile).toContain("FROM ${OPENCLAW_BASE_IMAGE} AS gateway-build");
+    const buildStage = dockerfile.slice(
+      dockerfile.indexOf("FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-build"),
+      dockerfile.indexOf("FROM gateway-build AS gateway-payload"),
+    );
+    expect(dockerfile).toContain("FROM ${OPENCLAW_BASE_IMAGE} AS openclaw-base");
+    expect(dockerfile).toContain("FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-build");
+    expect(buildStage).not.toContain("apt-get");
+    expect(buildStage).toContain(
+      "RUN --mount=type=bind,from=openclaw-base,source=/usr/local/lib/node_modules/openclaw,target=/usr/local/lib/node_modules/openclaw,readonly",
+    );
     expect(runtimeStage).toContain("COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/scripts/node_modules");
     expect(runtimeStage).toContain("COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/shared/node_modules");
     expect(runtimeStage).toContain("COPY --from=gateway-payload --chown=node:node /octogee/scripts");

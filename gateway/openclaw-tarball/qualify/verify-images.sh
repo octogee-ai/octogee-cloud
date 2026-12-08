@@ -47,5 +47,23 @@ qualify_image() {
   echo "Gateway /healthz answered for $image"
 }
 
-qualify_image "$REGISTRY/octogee-gateway:$SHORT_SHA" gateway shared openclaw.template.json
-qualify_image "$REGISTRY/octogee-gateway-builder:$SHORT_SHA" isolated isolated openclaw.isolated.template.json
+SHARED_LOG=$(mktemp)
+BUILDER_LOG=$(mktemp)
+trap 'rm -f "$SHARED_LOG" "$BUILDER_LOG"' EXIT
+
+qualify_image "$REGISTRY/octogee-gateway:$SHORT_SHA" gateway shared openclaw.template.json >"$SHARED_LOG" 2>&1 &
+SHARED_PID=$!
+qualify_image "$REGISTRY/octogee-gateway-builder:$SHORT_SHA" isolated isolated openclaw.isolated.template.json >"$BUILDER_LOG" 2>&1 &
+BUILDER_PID=$!
+
+SHARED_STATUS=0
+BUILDER_STATUS=0
+wait "$SHARED_PID" || SHARED_STATUS=$?
+wait "$BUILDER_PID" || BUILDER_STATUS=$?
+
+cat "$SHARED_LOG"
+cat "$BUILDER_LOG"
+if [[ "$SHARED_STATUS" != 0 || "$BUILDER_STATUS" != 0 ]]; then
+  echo "Image qualification failed (shared=$SHARED_STATUS builder=$BUILDER_STATUS)" >&2
+  exit 1
+fi

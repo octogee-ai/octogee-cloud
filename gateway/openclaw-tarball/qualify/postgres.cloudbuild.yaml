@@ -9,6 +9,8 @@ substitutions:
   _SOURCE_SHA: ''
   _PREVIOUS_OBJECT: ''
   _PREVIOUS_SHA: ''
+  _NEW_OBJECT: ''
+  _NEW_SHA256: ''
   _ARTIFACTS: ''
 steps:
 - id: postgres-16-pgvector
@@ -19,7 +21,16 @@ steps:
 - id: fetch-oldest-pin
   name: gcr.io/google.com/cloudsdktool/cloud-sdk:slim
   entrypoint: bash
-  args: ['-ec', 'gcloud storage cp "gs://octogee-openclaw-fork/${_PREVIOUS_OBJECT}" previous-openclaw.tgz']
+  env:
+  - 'PREVIOUS_OBJECT=${_PREVIOUS_OBJECT}'
+  - 'NEW_OBJECT=${_NEW_OBJECT}'
+  - 'NEW_SHA256=${_NEW_SHA256}'
+  args:
+  - -ec
+  - |
+    bash gateway/openclaw-tarball/qualify/fetch-published-tarballs.sh \
+      "$${PREVIOUS_OBJECT}" previous-openclaw.tgz "" \
+      "$${NEW_OBJECT}" new-openclaw.tgz "$${NEW_SHA256}"
   waitFor: ['-']
 - id: qualify-routines-and-pin-roll
   name: node:24.22.2-bookworm
