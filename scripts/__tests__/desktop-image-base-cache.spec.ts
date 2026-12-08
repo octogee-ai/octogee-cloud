@@ -29,7 +29,7 @@ trap 'rm -rf "$payload"' EXIT
 cp "$repo_root/desktop/image/pipeline.sh" "$repo_root/desktop/image/customize.sh" "$repo_root/desktop/image/registry.sh" "$payload/"
 cp -R "$repo_root/desktop/image/cidata" "$repo_root/desktop/image/rootfs" "$payload/"
 cp -R "$repo_root/desktop/rootfs" "$payload/desktop-rootfs"
-python3 "$fingerprint_script" "$payload" "4.6.0" "84fcde71310d0e121099653788a5e36f7d46658fcbfbb94fa7fbf4462f1b1c55" "40"`,
+python3 "$fingerprint_script" "$payload" "4.5.0" "4.6.0" "5d6288bc57f96f6231719830457582c846a2291985201c36a9a7d1216978b00f" "40"`,
       'expected-base-fingerprint',
       repoRoot,
       fingerprintScript,

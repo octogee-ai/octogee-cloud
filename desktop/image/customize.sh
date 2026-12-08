@@ -2,6 +2,7 @@
 set -euo pipefail
 
 OMARCHY_VERSION="${OMARCHY_VERSION:?}"
+OMARCHY_RELEASE_VERSION="${OMARCHY_RELEASE_VERSION:?}"
 IMAGE_NAME="${IMAGE_NAME:?}"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NOVNC_VERSION="${NOVNC_VERSION:-1.7.0}"
@@ -22,7 +23,7 @@ select_hyprbars_commit() {
 record_image_identity() {
   local installed
   installed="$(omarchy version)" || return 1
-  [[ "${installed%-*}" == "$OMARCHY_VERSION" && "$installed" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || { echo "installed Omarchy $installed does not match ISO $OMARCHY_VERSION" >&2; return 1; }
+  [[ "${installed%-*}" == "$OMARCHY_RELEASE_VERSION" && "$installed" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]] || { echo "installed Omarchy $installed does not match expected release $OMARCHY_RELEASE_VERSION" >&2; return 1; }
   printf 'OMARCHY_ISO_VERSION=%s\nOMARCHY_VERSION=%s\nIMAGE_NAME=%s\n' "$OMARCHY_VERSION" "$installed" "$IMAGE_NAME" > /etc/octogee-computer.env
 }
 
@@ -134,7 +135,7 @@ rm -rf /tmp/hyprland-plugins /tmp/hyprbars.log
 
 log "Familiar theme background"
 quattro="$(find /usr/share/omarchy/themes/tokyo-night/backgrounds -maxdepth 1 -name '*-quattro.*' | head -n1)"
-[[ -n "$quattro" ]] || { echo "Omarchy ${OMARCHY_VERSION} ships no *-quattro.* wallpaper in /usr/share/omarchy/themes/tokyo-night/backgrounds" >&2; exit 1; }
+[[ -n "$quattro" ]] || { echo "Omarchy ${OMARCHY_RELEASE_VERSION} ships no *-quattro.* wallpaper in /usr/share/omarchy/themes/tokyo-night/backgrounds" >&2; exit 1; }
 install -D -m 0644 "$quattro" "/usr/share/omarchy/octo-desktop/theme/backgrounds/${quattro##*/}"
 
 log "boot: limine timeout, machine identity, services"

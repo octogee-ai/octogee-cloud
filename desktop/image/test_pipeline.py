@@ -28,7 +28,7 @@ gcloud() {
   [[ "$TEST_UPLOAD_FAILS" == 0 ]]
 }
 die 'installation timed out'
-'''], env={**os.environ, 'OMARCHY_VERSION': 'fixture', 'OMARCHY_ISO_SHA256': 'fixture',
+'''], env={**os.environ, 'OMARCHY_VERSION': 'fixture', 'OMARCHY_RELEASE_VERSION': 'fixture', 'OMARCHY_ISO_SHA256': 'fixture',
                        'IMAGE_NAME': 'candidate', 'IMAGE_BUCKET': 'gs://fixture', 'DISK_GB': '40',
                        'IMAGE_DEVICE': '/dev/disk/by-id/google-octogee-image',
                        'EVIDENCE_WORK': directory, 'TEST_STARTED': str(int(started)),
@@ -76,7 +76,7 @@ readlink() { echo /dev/sdb; }
 is_block_device() { [[ "$TEST_BLOCK" == 1 ]]; }
 prepare_image_disk
 echo "DISK=$DISK"
-'''], env={**os.environ, 'OMARCHY_VERSION': 'fixture', 'OMARCHY_ISO_SHA256': 'fixture',
+'''], env={**os.environ, 'OMARCHY_VERSION': 'fixture', 'OMARCHY_RELEASE_VERSION': 'fixture', 'OMARCHY_ISO_SHA256': 'fixture',
                        'IMAGE_NAME': 'candidate', 'IMAGE_BUCKET': 'gs://fixture', 'DISK_GB': '40',
                        'IMAGE_DEVICE': '/dev/disk/by-id/google-octogee-image', 'EVIDENCE_WORK': directory,
                        'TEST_DEVICE_BYTES': str(device_bytes), 'TEST_BLOCK': str(int(block_device))},
@@ -137,7 +137,7 @@ tar() { :; }
 guest_scp() { :; }
 if [[ "$TEST_CUSTOMIZE" == 1 ]]; then customize_guest; else preload_gateway_image; fi
 echo PRELOAD_DONE
-'''], env={**environment, 'OMARCHY_VERSION': 'fixture', 'OMARCHY_ISO_SHA256': 'fixture',
+'''], env={**environment, 'OMARCHY_VERSION': 'fixture', 'OMARCHY_RELEASE_VERSION': 'fixture', 'OMARCHY_ISO_SHA256': 'fixture',
                     'IMAGE_NAME': 'candidate', 'IMAGE_BUCKET': 'gs://fixture', 'DISK_GB': '40',
                     'IMAGE_DEVICE': '/dev/fixture', 'EVIDENCE_WORK': directory, 'TEST_PAYLOAD': str(Path(__file__).resolve().parent),
                     'OCTOGEE_DESKTOP_REGISTRY': registry,
