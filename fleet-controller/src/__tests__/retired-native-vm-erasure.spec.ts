@@ -178,21 +178,32 @@ describe("parked native VM authority before account erasure", () => {
     await expect(h.run()).resolves.toBe("unverified");
   });
 
-  it("allows absence during a retry when another exact retired owner VM still awaits cleanup", async () => {
+  it.each([
+    { phase: "hibernating", otherVmStatus: "SUSPENDED", expected: true },
+    { phase: "suspending", otherVmStatus: "SUSPENDED", expected: true },
+    { phase: "suspending", otherVmStatus: "RUNNING", expected: false },
+  ])("checks an absent primary gateway with another retired owner VM during $phase ($otherVmStatus)", async ({ phase, otherVmStatus, expected }) => {
     const h = fixture();
     const otherGateway = "builder-other";
     const otherProof = { ...retirement, gatewayId: otherGateway, operationId: "retire-other" };
-    h.docs[`customerDeletionJobs/${scope.deletionId}`]!.retiredGatewayProofs = {
-      [retirement.gatewayId]: retirement, [otherGateway]: otherProof,
-    };
+    const job = h.docs[`customerDeletionJobs/${scope.deletionId}`]!;
+    Object.assign(job, {
+      version: 1, status: phase, requestedBy: "operator", currentGatewayId: retirement.gatewayId,
+      retiredGatewayProofs: { [retirement.gatewayId]: retirement, [otherGateway]: otherProof },
+    });
     await h.store.users.records.patch(scope.uid, { home: { computer: {
       instanceName: vm.name, zone: vm.zone, instanceId: vm.instanceId, gatewayId: otherGateway, parkedAt: 2,
       checkpoint: { outcome: "stale", requestedAt: null, completedAt: null },
     } } });
     h.compute.list.mockResolvedValueOnce([]).mockResolvedValueOnce([{
-      ...vm, gatewayId: otherGateway, labels: { ...vm.labels, "octogee-gateway-id": otherGateway },
+      ...vm, status: otherVmStatus, gatewayId: otherGateway, labels: { ...vm.labels, "octogee-gateway-id": otherGateway },
     }]);
-    await expect(h.run()).resolves.toBe("absent");
+    if (phase === "suspending") {
+      const deps = { store: h.store, vm: h.compute, environment };
+      await expect(isInactiveRetiredNativeVmForSuspension(deps, scope.uid, scope.deletionId, retirement.gatewayId)).resolves.toBe(expected);
+    } else {
+      await expect(h.run()).resolves.toBe("absent");
+    }
   });
 
   it("rejects when the deletion lock is replaced", async () => {
