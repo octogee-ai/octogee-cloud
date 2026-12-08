@@ -378,22 +378,41 @@ export async function writeBundleUserClaim(deps: VmAgentDeps, bundle: GatewayVmR
   await deps.fs.chown(file, RUNTIME_UID, RUNTIME_GID);
 }
 
+const MIN_BOOT_DISK_FREE_BYTES = 16 * 1024 ** 3;
+const PARALLEL_PULL_EXTRA_IMAGE_BYTES = 8 * 1024 ** 3;
+
+async function assertBootDiskHeadroom(deps: VmAgentDeps): Promise<number> {
+  const boot = await deps.fs.diskUsage("/");
+  if (!Number.isFinite(boot.freeBytes) || boot.freeBytes < MIN_BOOT_DISK_FREE_BYTES) {
+    throw new Error("boot disk needs at least 16 GiB free before pulling an image");
+  }
+  return boot.freeBytes;
+}
+
 async function ensureImages(deps: VmAgentDeps, images: string[]): Promise<void> {
   const missing: string[] = [];
   for (const image of images) {
     if (!(await hasImmutableImage(deps.engine, image))) missing.push(image);
   }
   if (missing.length === 0) return;
-  const boot = await deps.fs.diskUsage("/");
-  if (!Number.isFinite(boot.freeBytes) || boot.freeBytes < 16 * 1024 ** 3) {
-    throw new Error("boot disk needs at least 16 GiB free before pulling an image");
-  }
+  const freeBytes = await assertBootDiskHeadroom(deps);
   const registryAuth = createRegistryAuth(deps);
-  await Promise.all(missing.map(async (image) => {
+  const pullOne = async (image: string): Promise<void> => {
     const auth = await registryAuth(image);
     deps.log(`[vm-agent] pulling ${image}`);
     await pullImage(deps.engine, image, auth);
-  }));
+  };
+  const parallelThreshold = MIN_BOOT_DISK_FREE_BYTES + (missing.length - 1) * PARALLEL_PULL_EXTRA_IMAGE_BYTES;
+  if (missing.length === 1 || freeBytes >= parallelThreshold) {
+    const results = await Promise.allSettled(missing.map(pullOne));
+    const failed = results.find((result): result is PromiseRejectedResult => result.status === "rejected");
+    if (failed) throw failed.reason;
+    return;
+  }
+  for (let i = 0; i < missing.length; i += 1) {
+    if (i > 0) await assertBootDiskHeadroom(deps);
+    await pullOne(missing[i]);
+  }
 }
 
 export async function applyBundle(deps: VmAgentDeps, bundle: GatewayVmRuntimeBundle, plan: BundlePlan): Promise<void> {

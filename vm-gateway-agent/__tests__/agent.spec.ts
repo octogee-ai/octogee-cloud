@@ -897,6 +897,70 @@ describe("convergeOnce", () => {
     expect(maxInFlight).toBe(2);
   });
 
+  it("falls back to sequential pulls with per-image headroom checks when boot disk free space is tight", async () => {
+    const docker = fakeDocker();
+    let freeBytes = 17 * 1024 ** 3;
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const baseRequest = docker.engine.request.bind(docker.engine);
+    docker.engine.request = async (method, path, body, headers) => {
+      if (method === "POST" && path.startsWith("/images/create?")) {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          freeBytes -= 2 * 1024 ** 3;
+          return await baseRequest(method, path, body, headers);
+        } finally {
+          inFlight -= 1;
+        }
+      }
+      return baseRequest(method, path, body, headers);
+    };
+    const h = deps(docker, () => runtimeReply(bundleFixture()), { now: 1_000 }, {
+      diskUsage: async () => ({ sizeBytes: 80 * 1024 ** 3, freeBytes }),
+    });
+    await expect(convergeOnce(h.d, initialAgentState())).rejects.toThrow("boot disk needs at least 16 GiB free before pulling an image");
+    expect(maxInFlight).toBe(1);
+    expect(docker.log.filter((line) => line.startsWith("POST /images/create"))).toHaveLength(1);
+  });
+
+  it("waits for sibling parallel pulls to settle before rejecting a failed pull", async () => {
+    const docker = fakeDocker();
+    let pullCount = 0;
+    let siblingSettled = false;
+    let releaseSibling!: () => void;
+    const siblingStarted = new Promise<void>((resolve) => {
+      const baseRequest = docker.engine.request.bind(docker.engine);
+      docker.engine.request = async <T = unknown>(method: string, path: string, body?: unknown, headers?: Record<string, string>) => {
+        if (method === "POST" && path.startsWith("/images/create?")) {
+          pullCount += 1;
+          if (pullCount === 1) {
+            resolve();
+            await new Promise<void>((done) => { releaseSibling = done; });
+            const reply = await baseRequest<T>(method, path, body, headers);
+            siblingSettled = true;
+            return reply;
+          }
+          return { status: 500, body: { message: "registry timeout" } as T };
+        }
+        return baseRequest<T>(method, path, body, headers);
+      };
+    });
+    const h = deps(docker, () => runtimeReply(bundleFixture()), { now: 1_000 });
+    let rejected = false;
+    const pending = convergeOnce(h.d, initialAgentState()).catch((error) => {
+      rejected = true;
+      throw error;
+    });
+    await siblingStarted;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(rejected).toBe(false);
+    releaseSibling();
+    await expect(pending).rejects.toThrow("registry timeout");
+    expect(siblingSettled).toBe(true);
+    expect(docker.containers.size).toBe(0);
+  });
+
   it("replaces only the container whose spec changed, leaving the other services and the init step untouched", async () => {
     const docker = fakeDocker();
     const clock = { now: 1_000 };
