@@ -1,5 +1,5 @@
 import { heldReturnDatabaseBarrier, heldSharedDatabaseBarrier } from "./held-return-database-barrier.js";
-import { assertTrustedAgentStoreRoutines } from "./agent-store-routines.js";
+import { assertTrustedAgentStoreRoutines, assertTrustedAgentStoreViews } from "./agent-store-routines.js";
 import { createHash } from "node:crypto";
 import pg from "pg";
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
@@ -11,7 +11,7 @@ const AGENT_STORE_CREDENTIAL_LOCK_WAIT = "SET LOCAL lock_timeout = '60s'";
 const AGENT_STORE_RELATION_LOCK_WAIT = "SET LOCAL lock_timeout = '2s'";
 const AGENT_STORE_HANDOFF_STATEMENT_TIMEOUT = "SET LOCAL statement_timeout = '30s'";
 const roleFor = (kind, id) => `octogee_${kind}_${createHash("sha256").update(id).digest("hex").slice(0, 24)}`;
-function lockSchemaRelation(schema, source, object, columns) {
+function lockSchemaRelation(schema, source, object, columns, admittedViewOids) {
     const statements = [];
     if (object.relkind === "S") {
         const cache = String(object.seqcache);
@@ -19,7 +19,7 @@ function lockSchemaRelation(schema, source, object, columns) {
             throw new Error(`unsafe agent-store schema ${schema}: invalid sequence cache`);
         statements.push(`ALTER SEQUENCE ${identifier(schema)}.${identifier(object.relname)} CACHE ${cache}`);
     }
-    else if (object.relkind === "r" || object.relkind === "p") {
+    else if (object.relkind === "r" || object.relkind === "p" || (object.relkind === "v" && admittedViewOids.includes(object.oid))) {
         statements.push(`LOCK TABLE ${identifier(schema)}.${identifier(object.relname)} IN ACCESS EXCLUSIVE MODE`);
     }
     else {
@@ -33,13 +33,16 @@ function lockSchemaRelation(schema, source, object, columns) {
     return statements;
 }
 async function transferSchemaOwnership(client, schema, owner, family) {
-    const objects = await client.query("SELECT c.relname, c.relkind, s.seqcache FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_sequence s ON s.seqrelid = c.oid WHERE n.nspname = $1 AND c.relkind IN ('r','p','S','v','m','f') ORDER BY c.relkind = 'S'", [schema]);
+    const objects = await client.query("SELECT c.oid::text AS oid, c.relname, c.relkind, s.seqcache FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_sequence s ON s.seqrelid = c.oid WHERE n.nspname = $1 AND c.relkind IN ('r','p','S','v','m','f') ORDER BY c.relkind = 'S'", [schema]);
     const functions = await client.query("SELECT p.oid::regprocedure::text AS signature, p.procost FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1 AND p.prokind = 'f' ORDER BY p.oid", [schema]);
     if (family === "agent") {
         const { rows: [{ rolname: source }] } = await client.query("SELECT r.rolname FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE n.nspname = $1", [schema]);
         await client.query(`GRANT ALL ON SCHEMA ${identifier(schema)} TO ${identifier(source)}`);
         const columns = await client.query("SELECT c.relname, a.attname FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND a.attnum > 0 AND NOT a.attisdropped ORDER BY c.relname, a.attnum", [schema]);
-        const locks = objects.rows.flatMap(object => lockSchemaRelation(schema, source, object, columns.rows.filter(column => column.relname === object.relname).map(column => column.attname)));
+        const viewOids = objects.rows.filter(object => object.relkind === "v").map(object => object.oid);
+        if (viewOids.length)
+            await assertTrustedAgentStoreViews(client, schema, viewOids);
+        const locks = objects.rows.flatMap(object => lockSchemaRelation(schema, source, object, columns.rows.filter(column => column.relname === object.relname).map(column => column.attname), viewOids));
         if (locks.length)
             await client.query(locks.join(";\n"));
         const functionLocks = functions.rows.map(({ signature, procost }) => {
@@ -49,12 +52,14 @@ async function transferSchemaOwnership(client, schema, owner, family) {
         });
         if (functionLocks.length)
             await client.query(functionLocks.join(";\n"));
-        await assertSafeSchemaOwnershipTransfer(client, schema);
+        if (viewOids.length)
+            await assertTrustedAgentStoreViews(client, schema, viewOids);
+        await assertSafeSchemaOwnershipTransfer(client, schema, viewOids);
         await assertTrustedAgentStoreRoutines(client, schema);
     }
     const changes = [`ALTER SCHEMA ${identifier(schema)} OWNER TO ${identifier(owner)}`];
     for (const object of objects.rows) {
-        const kind = object.relkind === "S" ? "SEQUENCE" : "TABLE";
+        const kind = object.relkind === "S" ? "SEQUENCE" : object.relkind === "v" ? "VIEW" : "TABLE";
         changes.push(`ALTER ${kind} ${identifier(schema)}.${identifier(object.relname)} OWNER TO ${identifier(owner)}`);
     }
     for (const { signature } of functions.rows) {
@@ -65,7 +70,7 @@ async function transferSchemaOwnership(client, schema, owner, family) {
         changes.push(`ALTER TEXT SEARCH CONFIGURATION ${identifier(schema)}.${identifier(cfgname)} OWNER TO ${identifier(owner)}`);
     await client.query(changes.join(";\n"));
 }
-async function assertSafeSchemaOwnershipTransfer(client, schema) {
+async function assertSafeSchemaOwnershipTransfer(client, schema, admittedViewOids = []) {
     const unsafe = await client.query(`
     WITH namespace AS (SELECT oid, nspowner, nspacl FROM pg_catalog.pg_namespace WHERE nspname = $1),
     relations AS (SELECT c.* FROM pg_catalog.pg_class c JOIN namespace n ON n.oid = c.relnamespace)
@@ -76,13 +81,16 @@ async function assertSafeSchemaOwnershipTransfer(client, schema) {
       WHERE p.prosecdef OR p.prokind <> 'f' OR p.proowner <> n.nspowner
         OR EXISTS (SELECT 1 FROM pg_catalog.aclexplode(p.proacl) a WHERE a.grantee <> p.proowner AND (a.grantee <> 0 OR a.privilege_type <> 'EXECUTE' OR a.is_grantable))
     UNION ALL SELECT 'relation ownership or execution' FROM relations r JOIN namespace n ON n.oid = r.relnamespace
-      WHERE r.relowner <> n.nspowner OR r.relkind NOT IN ('r', 'S', 'i') OR r.relrowsecurity OR r.relforcerowsecurity
+      WHERE r.relowner <> n.nspowner OR r.relrowsecurity OR r.relforcerowsecurity
+        OR (r.relkind NOT IN ('r', 'S', 'i') AND NOT (
+          r.relkind = 'v' AND r.oid = ANY($2::oid[])))
         OR EXISTS (SELECT 1 FROM pg_catalog.pg_inherits i WHERE i.inhrelid = r.oid OR i.inhparent = r.oid)
     UNION ALL SELECT 'rewrite rules' FROM pg_catalog.pg_rewrite w JOIN relations r ON r.oid = w.ev_class
+      WHERE w.ev_class <> ALL($2::oid[])
     UNION ALL SELECT 'external trigger function' FROM pg_catalog.pg_trigger t JOIN relations r ON r.oid = t.tgrelid JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid
       WHERE NOT t.tgisinternal AND p.pronamespace <> r.relnamespace
     UNION ALL SELECT 'default grants' FROM pg_catalog.pg_default_acl d JOIN namespace n ON n.oid = d.defaclnamespace
-    LIMIT 1`, [schema]);
+    LIMIT 1`, [schema, admittedViewOids]);
     if (unsafe.rowCount)
         throw new Error(`unsafe agent-store schema ${schema}: ${unsafe.rows[0].reason}`);
 }
@@ -659,15 +667,28 @@ async function dropBoundAgentStore(client, target, discovered, assertCurrent) {
     const identity = await agentStoreErasureIdentity(client, target.namespace);
     if (!sameErasureTarget(target, { ...target, ...identity }))
         throw new Error("Agent-store erasure target identity changed");
-    await assertSafeSchemaOwnershipTransfer(client, target.namespace);
+    const views = target.family === "agent" ? (await client.query(`
+    SELECT oid::text AS oid, relname FROM pg_catalog.pg_class
+    WHERE relnamespace = $1::oid AND relkind = 'v' ORDER BY oid`, [target.namespaceOid])).rows : [];
+    const viewOids = views.map(view => view.oid);
+    if (viewOids.length) {
+        await assertTrustedAgentStoreViews(client, target.namespace, viewOids);
+        for (const view of views) {
+            await client.query(`LOCK TABLE ${identifier(target.namespace)}.${identifier(view.relname)} IN ACCESS EXCLUSIVE MODE`);
+        }
+        await assertTrustedAgentStoreViews(client, target.namespace, viewOids);
+    }
+    await assertSafeSchemaOwnershipTransfer(client, target.namespace, viewOids);
     await assertAgentStoreErasureDependencies(client, target);
     await assertCurrent();
     if (!await erasureNamespaceExists(client, target))
         throw new Error("Agent-store erasure target changed while locking");
-    await dropAgentStoreObjectsRestricted(client, target, relations.rows.map(row => row.relname));
+    await dropAgentStoreObjectsRestricted(client, target, relations.rows.map(row => row.relname), views.map(view => view.relname));
 }
-async function dropAgentStoreObjectsRestricted(client, target, tables) {
+async function dropAgentStoreObjectsRestricted(client, target, tables, views) {
     const qualified = (name) => `${identifier(target.namespace)}.${identifier(name)}`;
+    if (views.length)
+        await client.query(`DROP VIEW ${views.map(qualified).join(", ")} RESTRICT`);
     if (tables.length)
         await client.query(`DROP TABLE ${tables.map(qualified).join(", ")} RESTRICT`);
     const functions = await client.query("SELECT p.oid::regprocedure::text AS signature FROM pg_catalog.pg_proc p WHERE p.pronamespace = $1::oid AND p.prokind = 'f' ORDER BY p.oid", [target.namespaceOid]);

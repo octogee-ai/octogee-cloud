@@ -20,7 +20,7 @@ export declare function agentStoreTriggerFingerprint(trigger: {
     relname: string;
     definition: string;
 }, schema: string): string;
-export declare const agentStoreExpressionsQuery = "WITH relations AS (\n  SELECT c.* FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1)\n  SELECT 'default' AS kind, r.relname, a.attname AS name, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS definition\n    FROM relations r JOIN pg_catalog.pg_attrdef d ON d.adrelid = r.oid JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid AND a.attnum = d.adnum\n  UNION ALL SELECT 'constraint', r.relname, c.conname, pg_catalog.pg_get_constraintdef(c.oid)\n    FROM relations r JOIN pg_catalog.pg_constraint c ON c.conrelid = r.oid WHERE c.contype <> 'n'\n  UNION ALL SELECT 'index', r.relname, i.relname, pg_catalog.pg_get_indexdef(x.indexrelid)\n    FROM relations r JOIN pg_catalog.pg_index x ON x.indrelid = r.oid JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid\n  ORDER BY kind, relname, name";
+export declare const agentStoreExpressionsQuery = "WITH relations AS (\n  SELECT c.* FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1)\n  SELECT 'default' AS kind, r.relname, a.attname AS name, pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS definition\n    FROM relations r JOIN pg_catalog.pg_attrdef d ON d.adrelid = r.oid JOIN pg_catalog.pg_attribute a ON a.attrelid = r.oid AND a.attnum = d.adnum\n  UNION ALL SELECT 'constraint', r.relname, c.conname, pg_catalog.pg_get_constraintdef(c.oid)\n    FROM relations r JOIN pg_catalog.pg_constraint c ON c.conrelid = r.oid WHERE c.contype <> 'n'\n  UNION ALL SELECT 'index', r.relname, i.relname, pg_catalog.pg_get_indexdef(x.indexrelid)\n    FROM relations r JOIN pg_catalog.pg_index x ON x.indrelid = r.oid JOIN pg_catalog.pg_class i ON i.oid = x.indexrelid\n  UNION ALL SELECT 'view', r.relname, r.relname, pg_catalog.pg_get_viewdef(r.oid)\n    FROM relations r WHERE r.relkind = 'v'\n  ORDER BY kind, relname, name";
 type Expression = {
     kind: string;
     relname: string;
@@ -28,5 +28,6 @@ type Expression = {
     definition: string;
 };
 export declare function agentStoreExpressionFingerprint(expression: Expression, schema: string): string;
+export declare function assertTrustedAgentStoreViews(client: Pick<PoolClient, "query">, schema: string, oids: readonly string[]): Promise<void>;
 export declare function assertTrustedAgentStoreRoutines(client: PoolClient, schema: string): Promise<void>;
 export {};

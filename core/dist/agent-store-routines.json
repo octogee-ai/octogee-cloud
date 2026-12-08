@@ -1142,6 +1142,9 @@
         ],
         "index:transcript_rewrite_watermarks:transcript_rewrite_watermarks_pkey": [
             "8bd37207312178b6d82f11806e685c2c505f9d9b012680328e1611e981899112"
+        ],
+        "view:openclaw_search_case_map:openclaw_search_case_map": [
+            "d3487e07266308faf64da075f2196594ab9c7a38d792706633fb901c386addac"
         ]
     }
 }

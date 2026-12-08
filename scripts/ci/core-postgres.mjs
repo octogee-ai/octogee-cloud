@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, realpathSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, realpathSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -87,7 +87,13 @@ export function runCorePostgresChecks() {
     const { sourceSha } = JSON.parse(readFileSync(join(root, "gateway/openclaw-tarball/current.json"), "utf8"));
     if (!/^[a-f0-9]{40}$/.test(sourceSha)) throw new Error("Invalid pinned Native source SHA");
     const checkout = prepareNativeCheckout(directory, sourceSha, run, env);
-    run(process.execPath, [join(root, "core/qualify-agent-store-routines.mjs"), checkout], { env });
+    const qualifier = join(root, "core/qualify-agent-store-routines.mjs");
+    const nativeDdlPath = join(directory, "native-ddl.json");
+    writeFileSync(nativeDdlPath, run(process.execPath, [qualifier, "--emit-ddl", checkout], {
+      env, stdio: ["ignore", "pipe", "inherit"], maxBuffer: 8 * 1024 * 1024,
+    }));
+    env.OCTOGEE_TEST_NATIVE_AGENT_DDL = nativeDdlPath;
+    run(process.execPath, [qualifier, `--ddl=${nativeDdlPath}`, `--source-sha=${sourceSha}`, "--write"], { env });
     const failures = [];
     try { run("git", ["diff", "--exit-code", "--", "core/src/agent-store-routines.json"]); }
     catch (error) { failures.push(`Qualified Native catalog drift: ${error.message}`); }
