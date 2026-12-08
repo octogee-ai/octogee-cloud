@@ -103,7 +103,7 @@ describe("verify-committed-dist", () => {
     ]);
   });
 
-  it.each(["core", "shared"])(
+  it.each(["core", "core-testing", "shared"])(
     "tracks %s dist and permits future build output",
     (packageName) => {
       const tracked = git(REPO_ROOT, ["ls-files", `${packageName}/dist`])
@@ -118,6 +118,17 @@ describe("verify-committed-dist", () => {
 
       expect(tracked.length).toBeGreaterThan(0);
       expect(ignoreRule).toMatch(/:![^\t]+\t/);
+    },
+  );
+
+  it.each(["gateway-edge", "llm-broker"])(
+    "keeps %s dist untracked",
+    (packageName) => {
+      const tracked = git(REPO_ROOT, ["ls-files", `${packageName}/dist`])
+        .split("\n")
+        .filter(Boolean);
+
+      expect(tracked).toEqual([]);
     },
   );
 });
