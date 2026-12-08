@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
+import type { ServiceGitKeyRelease } from "../lib/user-git-key.js";
 
 const TEST_ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-user-git-key-"));
 const KEYS_DIR = path.join(TEST_ROOT, "keys");
@@ -11,7 +12,6 @@ vi.mock("../lib/config.js", () => ({ CUSTOMER_KEYS_DIR: KEYS_DIR }));
 
 const { giveUpUserGitKey } = await import("../lib/user-git-key.js");
 type Releaser = Parameters<typeof giveUpUserGitKey>[1];
-type ServiceRelease = Awaited<ReturnType<Releaser["releaseServiceKey"]>>;
 
 const PUBLIC_KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJd1dWZmZXJkYXRhZm9ydGVzdGluZ29ubHkwMDAwMDAw octogee-lin@gateway";
 const HOLDER = "shared-blue/octogee-gateway-shared-blue-5bc59-p946t";
@@ -25,7 +25,7 @@ function keyOnDisk(slug: string, files: { privateKey?: boolean; publicKey?: stri
   return dir;
 }
 
-function releaser(service: ServiceRelease | Error = "released", host: Error | null = null) {
+function releaser(service: ServiceGitKeyRelease | Error = "released", host: Error | null = null) {
   const calls: string[] = [];
   const logs: Array<{ line: string; failed: boolean }> = [];
   const releaser: Releaser = {

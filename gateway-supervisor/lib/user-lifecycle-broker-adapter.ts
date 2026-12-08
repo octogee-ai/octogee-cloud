@@ -708,15 +708,17 @@ export function brokeredServiceProvisioning(
   };
 }
 
-function giveUpGitKey(ctx: Pick<BrokerCtx, "client" | "log">, slug: string): Promise<GivenUpUserGitKey> {
+type GitKeyReleaseContext = Pick<BrokerCtx, "client" | "log" | "isIsolatedGateway">;
+
+function giveUpGitKey(ctx: GitKeyReleaseContext, slug: string): Promise<GivenUpUserGitKey> {
   return giveUpUserGitKey(slug, {
-    releaseServiceKey: (user, publicKey) => ctx.client.releaseGitKey(user, publicKey),
+    releaseServiceKey: ctx.isIsolatedGateway() ? undefined : (user, publicKey) => ctx.client.releaseGitKey(user, publicKey),
     releaseHostKey: (user, publicKey) => brokeredGitHost.releaseKey(user, publicKey),
     log: ctx.log,
   });
 }
 
-async function giveUpDepartedUserGitKey(ctx: Pick<BrokerCtx, "client" | "log">, slug: string, erased: boolean): Promise<void> {
+async function giveUpDepartedUserGitKey(ctx: GitKeyReleaseContext, slug: string, erased: boolean): Promise<void> {
   try {
     await giveUpGitKey(ctx, slug);
   } catch (error) {
@@ -2376,7 +2378,7 @@ async function listExportPaths(slug: string): Promise<Array<{ cwd: string; path:
 }
 
 async function prepareImportDir(
-  ctx: Pick<BrokerCtx, "client" | "log">,
+  ctx: GitKeyReleaseContext,
   slug: string,
   mode: UserStateImportMode,
   release: AgentStateRelease,
@@ -2415,7 +2417,7 @@ async function prepareImportDir(
   return OPENCLAW_DIR;
 }
 
-async function prepareKeyImportDir(ctx: Pick<BrokerCtx, "client" | "log">, slug: string): Promise<string> {
+async function prepareKeyImportDir(ctx: GitKeyReleaseContext, slug: string): Promise<string> {
   await giveUpGitKey(ctx, slug);
   await fsp.mkdir(CUSTOMER_KEYS_DIR, { recursive: true });
   return OPENCLAW_DIR;
