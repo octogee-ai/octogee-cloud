@@ -146,6 +146,11 @@ describe("repository conventions", () => {
     expect(broken).toEqual([]);
   });
 
+  it("keeps AGENTS.md concise within the ablated context budget", () => {
+    const size = statSync(join(cloudRoot, "AGENTS.md")).size;
+    expect(size).toBeLessThanOrEqual(1024);
+  });
+
   it("pins immutable legacy runtime paths and chart names", () => {
     const gatewayDockerfile = readFileSync(join(cloudRoot, "gateway/Dockerfile"), "utf8");
     expect(gatewayDockerfile).toContain("/octogee/scripts");
