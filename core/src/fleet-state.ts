@@ -1113,12 +1113,31 @@ async function commitCutoverInStore(
     await seedDisklessActivationCheckpoints(tx, params, user, prior, targetRoot);
     await updateUserMirror(tx, params, user, targetRoot, activationSourceMove);
     await updateAssignment(tx, params, prior, now);
+    await carrySharedAgentStoreCustody(tx, params, prior, targetRoot);
   });
 }
 
 interface PriorAssignment {
   assignment: Assignment | null;
   epoch: number;
+}
+
+async function carrySharedAgentStoreCustody(
+  tx: PlatformStateTransaction,
+  params: CutoverCommitParams,
+  prior: PriorAssignment,
+  targetRoot: Stored<GatewayRoot> | null,
+): Promise<void> {
+  const { uid, fromGatewayId, toGatewayId } = params;
+  if (!params.assignment || prior.assignment === null || fromGatewayId === toGatewayId ||
+      targetRoot?.gatewayClass !== "shared") return;
+  const source = await tx.gateways.roots.get(fromGatewayId);
+  if (source?.gatewayClass !== "shared") return;
+  for (const { revision: _revision, ...store } of await tx.users.agentStores.list(uid)) {
+    if (store.gatewayId === fromGatewayId && store.assignmentEpoch === prior.epoch) {
+      await tx.users.agentStores.put(uid, { ...store, gatewayId: toGatewayId, assignmentEpoch: prior.epoch + 1 });
+    }
+  }
 }
 
 function disklessActivationMatches(
