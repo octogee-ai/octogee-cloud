@@ -202,6 +202,51 @@ describe("PostgresListenMultiplexer", () => {
     await mux.close();
   });
 
+  it("wakes dynamic channel subscribers after LISTEN completes and UNLISTENs if unsubscribed in flight", async () => {
+    let releaseListen!: () => void;
+    const listenGate = new Promise<void>((resolve) => {
+      releaseListen = resolve;
+    });
+    const pool = new FakePool();
+    const originalConnect = pool.connect.bind(pool);
+    pool.connect = async () => {
+      const client = (await originalConnect()) as unknown as FakeClient;
+      const origQuery = client.query.bind(client);
+      client.query = async (input) => {
+        const sql = typeof input === "string" ? input : input.text;
+        if (sql === "LISTEN race_channel") {
+          await listenGate;
+        }
+        return origQuery(input);
+      };
+      return client as unknown as pg.PoolClient;
+    };
+
+    const { context } = makeContext(pool);
+    const mux = new PostgresListenMultiplexer(context, {
+      initialReconnectDelayMs: 10,
+      maxReconnectDelayMs: 100,
+    });
+
+    const unsubDefault = mux.subscribe("gateways", vi.fn());
+    await vi.waitFor(() => expect(pool.activeListenClients()).toHaveLength(1));
+
+    const dynamicWake = vi.fn();
+    const unsubDynamic = mux.subscribe("agg1", dynamicWake, "dyn_channel");
+    await vi.waitFor(() => expect(dynamicWake).toHaveBeenCalledTimes(1));
+
+    const unsubRace = mux.subscribe("agg2", vi.fn(), "race_channel");
+    unsubRace();
+    releaseListen();
+    await vi.waitFor(() =>
+      expect(pool.listenClients[0]!.queries).toContain("UNLISTEN race_channel"),
+    );
+
+    unsubDynamic();
+    unsubDefault();
+    await mux.close();
+  });
+
   it("triggers catch-up polls on disconnect and reconnects automatically with backoff", async () => {
     vi.useFakeTimers();
     const pool = new FakePool();

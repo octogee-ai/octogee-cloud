@@ -374,4 +374,207 @@ describe("createLeaseLeaderElector", () => {
     stop();
     informer.stop();
   });
+
+  it("aborts mid-reconcile between phases so convergence and ingress never run after leader step-down", async () => {
+    vi.useFakeTimers();
+    const { startReconciler } = await import("../index.js");
+    const { createDocumentFixtureStore } = await import("@octogee/core-testing/journal-store");
+    const { createFleetInformer } = await import("../fleet-informer.js");
+    const { createScriptedWatches, storeWithScriptedWatches } = await import("./fixtures/scripted-watches.js");
+
+    const leaderAbort = new AbortController();
+    const watches = createScriptedWatches();
+    const baseStore = createDocumentFixtureStore({});
+    let releasePhase1!: () => void;
+    const phase1Started = new Promise<void>((resolve) => {
+      releasePhase1 = resolve;
+    });
+    let resumePhase1!: () => void;
+    const phase1Gate = new Promise<void>((resolve) => {
+      resumePhase1 = resolve;
+    });
+
+    const store = storeWithScriptedWatches(
+      new Proxy(baseStore, {
+        get(target, prop) {
+          if (prop === "gateways") {
+            return {
+              ...target.gateways,
+              roots: {
+                ...target.gateways.roots,
+                list: async () => {
+                  releasePhase1();
+                  await phase1Gate;
+                  return [];
+                },
+              },
+            };
+          }
+          return Reflect.get(target, prop);
+        },
+      }),
+      watches,
+    );
+
+    const informer = createFleetInformer({ store, log: vi.fn() });
+    const convergeGateways = vi.fn(async () => {});
+    const syncFleetIngress = vi.fn(async () => {});
+
+    const stop = startReconciler({
+      store,
+      helm: {
+        readDeployedInstances: vi.fn(async () => ({})),
+        readDeployedInstance: vi.fn(async () => null),
+        upsertInstance: vi.fn(async () => {}),
+        removeInstance: vi.fn(async () => {}),
+        listPendingReleases: vi.fn(async () => []),
+        recoverRelease: vi.fn(async () => "ok"),
+      },
+      handlers: {} as never,
+      log: vi.fn(),
+      convergeGateways,
+      syncFleetIngress,
+      ensureGatewayAuthSecret: vi.fn(async () => {}),
+      reconcileSafetyRefreshMs: 5_000,
+      informer,
+      signal: leaderAbort.signal,
+    });
+
+    await vi.advanceTimersByTimeAsync(6_000);
+    await phase1Started;
+    leaderAbort.abort(new Error("lease renewal lost mid-reconcile"));
+    resumePhase1();
+    await vi.advanceTimersByTimeAsync(100);
+
+    expect(convergeGateways).not.toHaveBeenCalled();
+    expect(syncFleetIngress).not.toHaveBeenCalled();
+    stop();
+    informer.stop();
+  });
+
+  it("does not re-enter leadership when a stalled renew replace() resolves after renewDeadlineSeconds", async () => {
+    vi.useFakeTimers();
+    let clockMs = Date.parse("2026-12-09T18:00:00.000Z");
+    const now = () => clockMs;
+    const server = new InMemoryLeaseServer();
+    const baseTransport = server.transport();
+
+    let stallNextPut = false;
+    let releaseStalledPut!: () => void;
+    const stalledPutGate = new Promise<void>((resolve) => {
+      releaseStalledPut = resolve;
+    });
+    const stalledSignals: Array<AbortSignal | undefined> = [];
+
+    const transport: K8sTransport = {
+      watch: baseTransport.watch,
+      request: async (req) => {
+        if (req.method === "PUT" && stallNextPut) {
+          stallNextPut = false;
+          stalledSignals.push(req.signal);
+          await stalledPutGate;
+          return baseTransport.request(req);
+        }
+        return baseTransport.request(req);
+      },
+    };
+
+    const started = vi.fn();
+    const stopped = vi.fn();
+    const elector = createLeaseLeaderElector({
+      client: createK8sApiClient(transport),
+      namespace: "octogee",
+      leaseName: "glm-controller-leader",
+      identity: "pod-a",
+      leaseDurationSeconds: 15,
+      renewDeadlineSeconds: 10,
+      retryPeriodMs: 2_000,
+      now,
+      log: vi.fn(),
+      onStartedLeading: started,
+      onStoppedLeading: stopped,
+    });
+
+    elector.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(elector.getStatus().isLeader).toBe(true);
+    expect(started).toHaveBeenCalledTimes(1);
+
+    stallNextPut = true;
+    clockMs += 2_000;
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    clockMs += 9_000;
+    await vi.advanceTimersByTimeAsync(9_000);
+    expect(elector.getStatus().isLeader).toBe(false);
+    expect(stopped).toHaveBeenCalledTimes(1);
+    expect(stalledSignals[0]?.aborted).toBe(true);
+
+    releaseStalledPut();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(elector.getStatus().isLeader).toBe(false);
+    expect(started).toHaveBeenCalledTimes(1);
+
+    await elector.stop();
+  });
+
+  it("releases the Lease with the fresh resourceVersion when stop() runs during an in-flight renewal", async () => {
+    vi.useFakeTimers();
+    let clockMs = Date.parse("2026-12-09T18:00:00.000Z");
+    const now = () => clockMs;
+    const server = new InMemoryLeaseServer();
+    const baseTransport = server.transport();
+
+    let holdNextPut = false;
+    let releasePut!: () => void;
+    const putStarted = new Promise<void>((resolve) => {
+      releasePut = resolve;
+    });
+    let resumePut!: () => void;
+    const putGate = new Promise<void>((resolve) => {
+      resumePut = resolve;
+    });
+
+    const transport: K8sTransport = {
+      watch: baseTransport.watch,
+      request: async (req) => {
+        if (req.method === "PUT" && holdNextPut) {
+          holdNextPut = false;
+          releasePut();
+          await putGate;
+        }
+        return baseTransport.request(req);
+      },
+    };
+
+    const elector = createLeaseLeaderElector({
+      client: createK8sApiClient(transport),
+      namespace: "octogee",
+      leaseName: "glm-controller-leader",
+      identity: "pod-a",
+      leaseDurationSeconds: 15,
+      renewDeadlineSeconds: 10,
+      retryPeriodMs: 2_000,
+      now,
+      log: vi.fn(),
+      onStartedLeading: () => {},
+      onStoppedLeading: () => {},
+    });
+
+    elector.start();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(elector.getStatus().isLeader).toBe(true);
+
+    holdNextPut = true;
+    clockMs += 2_000;
+    await vi.advanceTimersByTimeAsync(2_000);
+    await putStarted;
+
+    const stopPromise = elector.stop();
+    resumePut();
+    await stopPromise;
+
+    expect(server.getLease("octogee", "glm-controller-leader")?.spec.holderIdentity).toBe("");
+  });
 });

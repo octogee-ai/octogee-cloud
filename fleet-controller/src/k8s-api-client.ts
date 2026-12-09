@@ -394,30 +394,157 @@ function stripYamlComment(line: string): string {
   return line.trimEnd();
 }
 
-function parseYamlScalar(raw: string): unknown {
-  const trimmed = raw.trim();
+const BLOCK_SCALAR_HEADER = /^([|>])(?:([+-])(\d+)?|(\d+)([+-])?)?$/;
+
+function isBlockScalarHeader(value: string): boolean {
+  return BLOCK_SCALAR_HEADER.test(value);
+}
+
+function isSequenceLine(text: string): boolean {
+  return text === "-" || text.startsWith("- ");
+}
+
+function parseYamlFlow(text: string): unknown {
+  let pos = 0;
+  const skipWs = () => {
+    while (pos < text.length && /\s/.test(text[pos]!)) pos += 1;
+  };
+  const parseString = (quote: '"' | "'"): string => {
+    const start = pos;
+    pos += 1;
+    let escaped = false;
+    while (pos < text.length) {
+      const ch = text[pos]!;
+      if (quote === '"') {
+        if (escaped) {
+          escaped = false;
+          pos += 1;
+          continue;
+        }
+        if (ch === "\\") {
+          escaped = true;
+          pos += 1;
+          continue;
+        }
+        if (ch === '"') {
+          pos += 1;
+          return JSON.parse(text.slice(start, pos)) as string;
+        }
+      } else if (ch === "'") {
+        if (text[pos + 1] === "'") {
+          pos += 2;
+          continue;
+        }
+        pos += 1;
+        return text.slice(start + 1, pos - 1).replace(/''/g, "'");
+      }
+      pos += 1;
+    }
+    return text.slice(start);
+  };
+  const parsePlain = (stopChars: string): unknown => {
+    const start = pos;
+    while (pos < text.length && !stopChars.includes(text[pos]!)) {
+      if (text[pos] === ":" && stopChars.includes(":") && (pos + 1 === text.length || /[\s,}\]]/.test(text[pos + 1]!))) {
+        break;
+      }
+      pos += 1;
+    }
+    return parseYamlScalarPrimitive(text.slice(start, pos).trim());
+  };
+  const parseValue = (stopChars: string): unknown => {
+    skipWs();
+    if (pos >= text.length) return null;
+    const ch = text[pos]!;
+    if (ch === "[") return parseSeq();
+    if (ch === "{") return parseMap();
+    if (ch === '"' || ch === "'") return parseString(ch);
+    return parsePlain(stopChars);
+  };
+  const parseSeq = (): unknown[] => {
+    pos += 1;
+    const result: unknown[] = [];
+    for (;;) {
+      skipWs();
+      if (pos >= text.length) break;
+      if (text[pos] === "]") {
+        pos += 1;
+        break;
+      }
+      result.push(parseValue(",]"));
+      skipWs();
+      if (text[pos] === ",") pos += 1;
+      else if (text[pos] === "]") {
+        pos += 1;
+        break;
+      } else {
+        break;
+      }
+    }
+    return result;
+  };
+  const parseMap = (): Record<string, unknown> => {
+    pos += 1;
+    const result: Record<string, unknown> = {};
+    for (;;) {
+      skipWs();
+      if (pos >= text.length) break;
+      if (text[pos] === "}") {
+        pos += 1;
+        break;
+      }
+      const rawKey = text[pos] === '"' || text[pos] === "'"
+        ? parseString(text[pos] as '"' | "'")
+        : String(parsePlain(":,}"));
+      skipWs();
+      if (text[pos] === ":") {
+        pos += 1;
+        result[rawKey] = parseValue(",}");
+      } else {
+        result[rawKey] = null;
+      }
+      skipWs();
+      if (text[pos] === ",") pos += 1;
+      else if (text[pos] === "}") {
+        pos += 1;
+        break;
+      } else {
+        break;
+      }
+    }
+    return result;
+  };
+  return parseValue("");
+}
+
+function parseYamlScalarPrimitive(trimmed: string): unknown {
   if (trimmed === "" || trimmed === "null" || trimmed === "~") return null;
   if (trimmed === "true") return true;
   if (trimmed === "false") return false;
-  if (trimmed === "{}") return {};
-  if (trimmed === "[]") return [];
   if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
     return JSON.parse(trimmed);
   }
   if (trimmed.startsWith("'") && trimmed.endsWith("'")) {
     return trimmed.slice(1, -1).replace(/''/g, "'");
   }
-  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
-    try {
-      return JSON.parse(trimmed);
-    } catch {
-      return trimmed;
-    }
-  }
   if (/^-?(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) {
     return Number(trimmed);
   }
   return trimmed;
+}
+
+function parseYamlScalar(raw: string): unknown {
+  const trimmed = raw.trim();
+  if (trimmed === "{}") return {};
+  if (trimmed === "[]") return [];
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) || (trimmed.startsWith("[") && trimmed.endsWith("]"))) {
+    try {
+      return JSON.parse(trimmed);
+    } catch {
+      return parseYamlFlow(trimmed);
+    }
+  }
+  return parseYamlScalarPrimitive(trimmed);
 }
 
 function splitKeyValue(content: string): [string, string] | null {
@@ -443,26 +570,97 @@ interface YamlLine {
   readonly indent: number;
   readonly text: string;
   readonly raw: string;
+  readonly isBlank: boolean;
+}
+
+function nextContentIndex(lines: readonly YamlLine[], start: number): number {
+  let index = start;
+  while (index < lines.length && lines[index]!.isBlank) index += 1;
+  return index;
+}
+
+function readBlockScalar(
+  lines: readonly YamlLine[],
+  start: number,
+  parentIndent: number,
+  indicator: string,
+): [string, number] {
+  const match = BLOCK_SCALAR_HEADER.exec(indicator);
+  const folded = match?.[1] === ">";
+  const chomp = match?.[2] ?? match?.[5] ?? "";
+  const explicitIndent = match?.[3] ?? match?.[4];
+  const collected: Array<string | null> = [];
+  let index = start;
+  let blockIndent: number | null = explicitIndent ? parentIndent + Number.parseInt(explicitIndent, 10) : null;
+
+  while (index < lines.length) {
+    const line = lines[index]!;
+    if (line.raw.trim().length === 0) {
+      collected.push(null);
+      index += 1;
+      continue;
+    }
+    const rawIndent = line.raw.length - line.raw.trimStart().length;
+    if (rawIndent <= parentIndent) break;
+    if (blockIndent === null) blockIndent = rawIndent;
+    collected.push(line.raw.slice(Math.min(blockIndent, line.raw.length)));
+    index += 1;
+  }
+
+  let trailingBlankCount = 0;
+  while (collected.length > 0 && collected[collected.length - 1] === null) {
+    collected.pop();
+    trailingBlankCount += 1;
+  }
+
+  let body: string;
+  if (folded) {
+    const parts: string[] = [];
+    for (let i = 0; i < collected.length; i += 1) {
+      const entry = collected[i];
+      if (entry === null) {
+        parts.push("\n");
+      } else {
+        if (parts.length > 0 && parts[parts.length - 1] !== "\n") parts.push(" ");
+        parts.push(entry);
+      }
+    }
+    body = parts.join("");
+  } else {
+    body = collected.map((entry) => entry ?? "").join("\n");
+  }
+
+  if (chomp === "-") return [body, index];
+  if (chomp === "+") return [`${body}\n${"\n".repeat(trailingBlankCount)}`, index];
+  return [collected.length > 0 ? `${body}\n` : "", index];
 }
 
 function parseYamlBlock(lines: readonly YamlLine[], start: number, minIndent: number): [unknown, number] {
-  if (start >= lines.length) return [null, start];
-  const first = lines[start]!;
-  if (first.indent < minIndent) return [null, start];
+  const firstIndex = nextContentIndex(lines, start);
+  if (firstIndex >= lines.length) return [null, firstIndex];
+  const first = lines[firstIndex]!;
+  if (first.indent < minIndent) return [null, firstIndex];
 
-  if (first.text === "-" || first.text.startsWith("- ")) {
+  if (isSequenceLine(first.text)) {
     const arr: unknown[] = [];
-    let index = start;
+    let index = firstIndex;
     const seqIndent = first.indent;
     while (index < lines.length) {
+      index = nextContentIndex(lines, index);
+      if (index >= lines.length) break;
       const line = lines[index]!;
       if (line.indent < seqIndent) break;
-      if (line.indent !== seqIndent || !(line.text === "-" || line.text.startsWith("- "))) break;
+      if (line.indent !== seqIndent || !isSequenceLine(line.text)) break;
       const remainder = line.text === "-" ? "" : line.text.slice(2).trim();
       if (remainder === "") {
         index += 1;
         const [item, nextIndex] = parseYamlBlock(lines, index, seqIndent + 1);
         arr.push(item);
+        index = nextIndex;
+      } else if (isBlockScalarHeader(remainder)) {
+        index += 1;
+        const [scalar, nextIndex] = readBlockScalar(lines, index, seqIndent, remainder);
+        arr.push(scalar);
         index = nextIndex;
       } else {
         const kv = splitKeyValue(remainder);
@@ -471,21 +669,29 @@ function parseYamlBlock(lines: readonly YamlLine[], start: number, minIndent: nu
           const [key, val] = kv;
           const itemIndent = seqIndent + 2;
           index += 1;
-          if (val === "" || val === "|" || val === "|-" || val === ">" || val === ">-") {
-            if (val.startsWith("|") || val.startsWith(">")) {
-              const [scalar, nextIdx] = readBlockScalar(lines, index, itemIndent, val);
-              obj[key] = scalar;
-              index = nextIdx;
-            } else {
-              const [nested, nextIdx] = parseYamlBlock(lines, index, itemIndent + 1);
+          if (isBlockScalarHeader(val)) {
+            const [scalar, nextIdx] = readBlockScalar(lines, index, itemIndent, val);
+            obj[key] = scalar;
+            index = nextIdx;
+          } else if (val === "") {
+            const lookahead = nextContentIndex(lines, index);
+            if (
+              lookahead < lines.length &&
+              (lines[lookahead]!.indent > itemIndent ||
+                (lines[lookahead]!.indent === itemIndent && isSequenceLine(lines[lookahead]!.text)))
+            ) {
+              const [nested, nextIdx] = parseYamlBlock(lines, lookahead, lines[lookahead]!.indent);
               obj[key] = nested;
               index = nextIdx;
+            } else {
+              obj[key] = null;
             }
           } else {
             obj[key] = parseYamlScalar(val);
           }
-          if (index < lines.length && lines[index]!.indent >= itemIndent) {
-            const [rest, nextIdx] = parseYamlMapping(lines, index, itemIndent);
+          const restIndex = nextContentIndex(lines, index);
+          if (restIndex < lines.length && lines[restIndex]!.indent >= itemIndent) {
+            const [rest, nextIdx] = parseYamlMapping(lines, restIndex, itemIndent);
             Object.assign(obj, rest);
             index = nextIdx;
           }
@@ -499,29 +705,7 @@ function parseYamlBlock(lines: readonly YamlLine[], start: number, minIndent: nu
     return [arr, index];
   }
 
-  return parseYamlMapping(lines, start, first.indent);
-}
-
-function readBlockScalar(
-  lines: readonly YamlLine[],
-  start: number,
-  parentIndent: number,
-  indicator: string,
-): [string, number] {
-  const folded = indicator.startsWith(">");
-  const stripTrailing = indicator.endsWith("-");
-  const collected: string[] = [];
-  let index = start;
-  let blockIndent: number | null = null;
-  while (index < lines.length) {
-    const line = lines[index]!;
-    if (line.indent <= parentIndent) break;
-    if (blockIndent === null) blockIndent = line.indent;
-    collected.push(line.raw.slice(Math.min(blockIndent, line.raw.length)));
-    index += 1;
-  }
-  const joined = folded ? collected.join(" ") : collected.join("\n");
-  return [stripTrailing ? joined : `${joined}\n`, index];
+  return parseYamlMapping(lines, firstIndex, first.indent);
 }
 
 function parseYamlMapping(
@@ -532,10 +716,11 @@ function parseYamlMapping(
   const obj: Record<string, unknown> = {};
   let index = start;
   while (index < lines.length) {
+    index = nextContentIndex(lines, index);
+    if (index >= lines.length) break;
     const line = lines[index]!;
-    if (line.indent < mapIndent) break;
-    if (line.indent > mapIndent) break;
-    if (line.text === "-" || line.text.startsWith("- ")) break;
+    if (line.indent !== mapIndent) break;
+    if (isSequenceLine(line.text)) break;
     const kv = splitKeyValue(line.text);
     if (!kv) {
       index += 1;
@@ -543,13 +728,18 @@ function parseYamlMapping(
     }
     const [key, val] = kv;
     index += 1;
-    if (val === "|" || val === "|-" || val === ">" || val === ">-") {
+    if (isBlockScalarHeader(val)) {
       const [scalar, nextIdx] = readBlockScalar(lines, index, mapIndent, val);
       obj[key] = scalar;
       index = nextIdx;
     } else if (val === "") {
-      if (index < lines.length && lines[index]!.indent > mapIndent) {
-        const [nested, nextIdx] = parseYamlBlock(lines, index, lines[index]!.indent);
+      const lookahead = nextContentIndex(lines, index);
+      if (
+        lookahead < lines.length &&
+        (lines[lookahead]!.indent > mapIndent ||
+          (lines[lookahead]!.indent === mapIndent && isSequenceLine(lines[lookahead]!.text)))
+      ) {
+        const [nested, nextIdx] = parseYamlBlock(lines, lookahead, lines[lookahead]!.indent);
         obj[key] = nested;
         index = nextIdx;
       } else {
@@ -564,19 +754,22 @@ function parseYamlMapping(
 
 function parseSingleYamlDocument(docText: string): unknown {
   const trimmed = docText.trim();
-  if (trimmed.length === 0) return null;
+  if (trimmed.length === 0 || trimmed === "...") return null;
   if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
-    return JSON.parse(trimmed);
+    return parseYamlScalar(trimmed);
   }
   const lines: YamlLine[] = [];
   for (const rawLine of docText.split(/\r?\n/)) {
+    if (rawLine.trim() === "...") break;
     const stripped = stripYamlComment(rawLine);
-    if (stripped.trim().length === 0) continue;
-    const indent = stripped.length - stripped.trimStart().length;
-    lines.push({ indent, text: stripped.trim(), raw: rawLine });
+    const trimmedLine = stripped.trim();
+    const isBlank = trimmedLine.length === 0;
+    const indent = isBlank ? -1 : stripped.length - stripped.trimStart().length;
+    lines.push({ indent, text: trimmedLine, raw: rawLine, isBlank });
   }
-  if (lines.length === 0) return null;
-  const [value] = parseYamlBlock(lines, 0, lines[0]!.indent);
+  const firstIndex = nextContentIndex(lines, 0);
+  if (firstIndex >= lines.length) return null;
+  const [value] = parseYamlBlock(lines, firstIndex, lines[firstIndex]!.indent);
   return value;
 }
 
@@ -884,20 +1077,38 @@ export function createFleetK8sInformerCache(opts: {
   });
 
   const decodedCache = new Map<string, { rv: string; release: DecodedHelmRelease }>();
+  const unsubscribeSecrets = secrets.subscribe((event) => {
+    if (event.type === "DELETED" && event.object?.metadata?.name) {
+      decodedCache.delete(event.object.metadata.name);
+    }
+  });
 
   const decodeSecretCached = (secret: K8sObject): DecodedHelmRelease | null => {
     const key = secret.metadata.name;
     const rv = secret.metadata.resourceVersion ?? "";
-    const cached = decodedCache.get(key);
-    if (cached && cached.rv === rv) return cached.release;
+    if (rv !== "") {
+      const cached = decodedCache.get(key);
+      if (cached && cached.rv === rv) return cached.release;
+    }
     const decoded = decodeHelmReleaseSecret(secret);
-    if (decoded) decodedCache.set(key, { rv, release: decoded });
+    if (decoded && rv !== "") decodedCache.set(key, { rv, release: decoded });
+    else if (!decoded) decodedCache.delete(key);
     return decoded;
   };
 
+  const pruneDecodedCache = (liveSecrets: readonly K8sObject[]) => {
+    if (decodedCache.size <= liveSecrets.length) return;
+    const liveNames = new Set(liveSecrets.map((secret) => secret.metadata.name));
+    for (const key of decodedCache.keys()) {
+      if (!liveNames.has(key)) decodedCache.delete(key);
+    }
+  };
+
   const latestReleasesByName = (prefix?: string): Map<string, DecodedHelmRelease> => {
+    const liveSecrets = secrets.list();
+    pruneDecodedCache(liveSecrets);
     const latest = new Map<string, DecodedHelmRelease>();
-    for (const secret of secrets.list()) {
+    for (const secret of liveSecrets) {
       const labelName = secret.metadata.labels?.name;
       if (prefix && labelName && !labelName.startsWith(prefix)) continue;
       const decoded = decodeSecretCached(secret);
@@ -955,6 +1166,7 @@ export function createFleetK8sInformerCache(opts: {
       return all.filter((dep) => dep.metadata.labels?.["app.kubernetes.io/instance"] === releaseName);
     },
     stop: () => {
+      unsubscribeSecrets();
       secrets.stop();
       configMaps.stop();
       ingresses.stop();

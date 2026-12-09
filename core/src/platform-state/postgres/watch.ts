@@ -107,7 +107,13 @@ export class PostgresListenMultiplexer implements WatchNotificationSource {
   private async listenChannel(client: pg.PoolClient, channel: string): Promise<void> {
     try {
       await client.query(`LISTEN ${channel}`);
-      if (this.client === client) this.listenedChannels.add(channel);
+      if (this.client !== client) return;
+      if (this.closed || !this.channels.has(channel)) {
+        await client.query(`UNLISTEN ${channel}`).catch(() => undefined);
+        return;
+      }
+      this.listenedChannels.add(channel);
+      this.wakeChannel(channel);
     } catch (error) {
       this.drop(client, error instanceof Error ? error : new Error(String(error)));
     }
@@ -152,6 +158,14 @@ export class PostgresListenMultiplexer implements WatchNotificationSource {
     if (channelMap === undefined) return;
     const wakes = message.payload === undefined ? undefined : channelMap.get(message.payload);
     for (const wake of wakes ?? []) wake();
+  }
+
+  private wakeChannel(channel: string): void {
+    const channelMap = this.channels.get(channel);
+    if (channelMap === undefined) return;
+    for (const wakes of channelMap.values()) {
+      for (const wake of wakes) wake();
+    }
   }
 
   private wakeAll(): void {

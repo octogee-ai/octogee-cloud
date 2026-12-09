@@ -128,6 +128,7 @@ export function createLeaseLeaderElector(deps: LeaseLeaderElectorDeps): LeaseLea
   let stopped = false;
   let started = false;
   let isLeader = false;
+  let leadershipTerm = 0;
   let holderIdentity: string | null = null;
   let transitions = 0;
   let currentLease: K8sLease | null = null;
@@ -153,6 +154,7 @@ export function createLeaseLeaderElector(deps: LeaseLeaderElectorDeps): LeaseLea
   const stepDown = (reason: string) => {
     if (!isLeader) return;
     isLeader = false;
+    leadershipTerm += 1;
     if (deadlineTimer !== null) {
       clearTimeout(deadlineTimer);
       deadlineTimer = null;
@@ -193,6 +195,7 @@ export function createLeaseLeaderElector(deps: LeaseLeaderElectorDeps): LeaseLea
     lastRenewedAt = acquiredAtMs;
     if (!isLeader) {
       isLeader = true;
+      leadershipTerm += 1;
       leadershipAbort = new AbortController();
       deps.log(`[leader-election] acquired lease=${deps.leaseName} identity=${deps.identity} transitions=${transitions}`);
       void Promise.resolve(deps.onStartedLeading(leadershipAbort.signal)).catch((error: unknown) => {
@@ -244,6 +247,7 @@ export function createLeaseLeaderElector(deps: LeaseLeaderElectorDeps): LeaseLea
       };
       try {
         const created = await deps.client.create<K8sLease>(collectionPath, candidate);
+        currentLease = created;
         if (!stopped) enterLeadership(created, currentMs);
       } catch (error) {
         if (error instanceof K8sApiError && error.statusCode === 409) return;
@@ -277,6 +281,7 @@ export function createLeaseLeaderElector(deps: LeaseLeaderElectorDeps): LeaseLea
     };
     try {
       const saved = await deps.client.replace<K8sLease>(objectPath, updated);
+      currentLease = saved;
       if (!stopped) enterLeadership(saved, currentMs);
     } catch (error) {
       if (error instanceof K8sApiError && error.statusCode === 409) return;
@@ -286,42 +291,59 @@ export function createLeaseLeaderElector(deps: LeaseLeaderElectorDeps): LeaseLea
 
   const tryRenew = async (): Promise<void> => {
     const currentMs = now();
-    if (currentMs >= lastRenewedAt + renewDeadlineSeconds * 1_000) {
+    const deadlineAt = lastRenewedAt + renewDeadlineSeconds * 1_000;
+    const remainingMs = deadlineAt - currentMs;
+    if (remainingMs <= 0) {
       stepDown(`lease renewal deadline (${renewDeadlineSeconds}s) exceeded`);
       return;
     }
 
-    const active = currentLease ?? (await deps.client.get<K8sLease>(objectPath));
-    if (stopped) return;
-    if (active === null || active.spec.holderIdentity !== deps.identity) {
-      holderIdentity = active?.spec.holderIdentity || null;
-      stepDown(`lease holder changed to ${holderIdentity ?? "none"}`);
-      return;
-    }
-
-    const microNow = formatMicroTime(currentMs);
-    const renewedPayload: K8sLease = {
-      apiVersion: "coordination.k8s.io/v1",
-      kind: "Lease",
-      metadata: {
-        name: deps.leaseName,
-        namespace: deps.namespace,
-        resourceVersion: active.metadata.resourceVersion,
-      },
-      spec: {
-        holderIdentity: deps.identity,
-        leaseDurationSeconds,
-        acquireTime: active.spec.acquireTime ?? microNow,
-        renewTime: microNow,
-        leaseTransitions: active.spec.leaseTransitions ?? transitions,
-      },
-    };
+    const term = leadershipTerm;
+    const termSignal = leadershipAbort?.signal;
+    const renewAbort = new AbortController();
+    const onTermAbort = () => renewAbort.abort(termSignal?.reason ?? new Error("leadership lost"));
+    termSignal?.addEventListener("abort", onTermAbort, { once: true });
+    const renewTimer = setTimeout(() => {
+      renewAbort.abort(new Error(`lease renewal timed out after ${remainingMs}ms`));
+    }, remainingMs);
 
     try {
-      const saved = await deps.client.replace<K8sLease>(objectPath, renewedPayload);
-      if (stopped) return;
+      const active = currentLease ?? (await deps.client.get<K8sLease>(objectPath, renewAbort.signal));
+      if (stopped || !isLeader || leadershipTerm !== term) return;
+      if (active === null || active.spec.holderIdentity !== deps.identity) {
+        holderIdentity = active?.spec.holderIdentity || null;
+        stepDown(`lease holder changed to ${holderIdentity ?? "none"}`);
+        return;
+      }
+
+      const microNow = formatMicroTime(currentMs);
+      const renewedPayload: K8sLease = {
+        apiVersion: "coordination.k8s.io/v1",
+        kind: "Lease",
+        metadata: {
+          name: deps.leaseName,
+          namespace: deps.namespace,
+          resourceVersion: active.metadata.resourceVersion,
+        },
+        spec: {
+          holderIdentity: deps.identity,
+          leaseDurationSeconds,
+          acquireTime: active.spec.acquireTime ?? microNow,
+          renewTime: microNow,
+          leaseTransitions: active.spec.leaseTransitions ?? transitions,
+        },
+      };
+
+      const saved = await deps.client.replace<K8sLease>(objectPath, renewedPayload, renewAbort.signal);
+      currentLease = saved;
+      if (stopped || !isLeader || leadershipTerm !== term) return;
+      if (now() >= deadlineAt) {
+        stepDown(`lease renewal deadline (${renewDeadlineSeconds}s) exceeded`);
+        return;
+      }
       enterLeadership(saved, currentMs);
     } catch (error) {
+      if (stopped || !isLeader || leadershipTerm !== term) return;
       if (error instanceof K8sApiError && (error.statusCode === 409 || error.statusCode === 404)) {
         const fresh = await deps.client.get<K8sLease>(objectPath).catch(() => null);
         if (fresh === null || fresh.spec.holderIdentity !== deps.identity) {
@@ -332,11 +354,14 @@ export function createLeaseLeaderElector(deps: LeaseLeaderElectorDeps): LeaseLea
         }
         currentLease = fresh;
       }
-      if (now() >= lastRenewedAt + renewDeadlineSeconds * 1_000) {
+      if (now() >= deadlineAt) {
         stepDown(`lease renewal failed past deadline: ${error instanceof Error ? error.message : String(error)}`);
         return;
       }
       throw error;
+    } finally {
+      clearTimeout(renewTimer);
+      termSignal?.removeEventListener("abort", onTermAbort);
     }
   };
 
@@ -380,7 +405,6 @@ export function createLeaseLeaderElector(deps: LeaseLeaderElectorDeps): LeaseLea
       if (stopped) return;
       stopped = true;
       const wasLeader = isLeader;
-      const leaseToRelease = currentLease;
       clearTimers();
       if (wasLeader) {
         stepDown("controller shutting down");
@@ -388,7 +412,8 @@ export function createLeaseLeaderElector(deps: LeaseLeaderElectorDeps): LeaseLea
       if (inFlight) {
         await inFlight.catch(() => undefined);
       }
-      if (wasLeader && leaseToRelease && leaseToRelease.spec.holderIdentity === deps.identity) {
+      const leaseToRelease = currentLease;
+      if (leaseToRelease && leaseToRelease.spec.holderIdentity === deps.identity) {
         const microNow = formatMicroTime(now());
         const released: K8sLease = {
           apiVersion: "coordination.k8s.io/v1",

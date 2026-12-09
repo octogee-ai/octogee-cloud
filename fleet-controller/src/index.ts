@@ -578,11 +578,10 @@ interface ControllerDeps {
   log: (msg: string) => void;
   syncFleetIngress?: (
     gateways: ReadonlyArray<{ gatewayId: string }>,
+    signal?: AbortSignal,
   ) => Promise<void>;
 
-  // The simple-roll convergence arm (converge-gateway.ts): one stable-name
-  // Helm release per gateway, applied whenever desired state drifts.
-  convergeGateways?: (gatewayIds?: readonly string[]) => Promise<void>;
+  convergeGateways?: (gatewayIds?: readonly string[], signal?: AbortSignal) => Promise<void>;
 
   reconcileRetryMs?: number;
 
@@ -726,13 +725,16 @@ async function readGatewaySystemConfigCommit(
 async function syncGatewayModelKeySecrets(
   deps: ControllerDeps,
   gateways: readonly DurableGateway[],
+  signal?: AbortSignal,
 ): Promise<Set<string>> {
   const ensurer = deps.modelKeySecretEnsurer;
   const changedBrokerGateways = new Set<string>();
   if (!ensurer) return changedBrokerGateways;
 
   for (const gateway of gateways) {
+    if (signal?.aborted) return changedBrokerGateways;
     if (!(await gatewayDesiredRootPresent(deps.store, gateway.gatewayId))) continue;
+    if (signal?.aborted) return changedBrokerGateways;
     const gatewayClass =
       gateway.desiredStatus === "retired" ? "shared" : gateway.gatewayClass;
     try {
@@ -760,12 +762,15 @@ async function syncGatewayModelKeySecrets(
 async function syncGatewayModelKeySources(
   deps: ControllerDeps,
   gateways: readonly DurableGateway[],
+  signal?: AbortSignal,
 ): Promise<void> {
   const issuer = deps.modelKeySourceIssuer;
   if (!issuer) return;
 
   for (const gateway of gateways) {
+    if (signal?.aborted) return;
     if (!(await gatewayDesiredRootPresent(deps.store, gateway.gatewayId))) continue;
+    if (signal?.aborted) return;
     const gatewayClass = gateway.gatewayClass;
     try {
       await issuer.syncGatewayModelKeySource({
@@ -785,10 +790,12 @@ async function restartGatewayDeploymentsForModelKeyChanges(
   deps: ControllerDeps,
   gateways: readonly DurableGateway[],
   changedGatewayIds: Set<string>,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!deps.restartGatewayDeployment || changedGatewayIds.size === 0) return;
   const roots = new Map(gateways.map((gateway) => [gateway.gatewayId, gateway]));
   for (const gatewayId of changedGatewayIds) {
+    if (signal?.aborted) return;
     const root = roots.get(gatewayId);
     if (!root || root.liveRelease == null) {
       deps.log(
@@ -797,6 +804,7 @@ async function restartGatewayDeploymentsForModelKeyChanges(
       continue;
     }
     if (!(await gatewayDesiredRootPresent(deps.store, gatewayId))) continue;
+    if (signal?.aborted) return;
     try {
       await deps.restartGatewayDeployment(gatewayId);
     } catch (err) {
@@ -826,12 +834,16 @@ async function gatewayRuntimeMutationAllowed(store: PlatformStateStore, gatewayI
 
 async function syncFleetIngressIfConfigured(
   deps: ControllerDeps,
+  signal?: AbortSignal,
 ): Promise<void> {
   const syncFleetIngress = deps.syncFleetIngress;
-  if (!syncFleetIngress) return;
+  if (!syncFleetIngress || signal?.aborted) return;
   try {
-    await syncFleetIngress(await readDurableServingFleetGateways(deps.store));
+    const gateways = await readDurableServingFleetGateways(deps.store);
+    if (signal?.aborted) return;
+    await (signal ? syncFleetIngress(gateways, signal) : syncFleetIngress(gateways));
   } catch (err) {
+    if (signal?.aborted) return;
     const message = err instanceof Error ? err.message : String(err);
     throw new Error(`(source=fleet-ingress) ${message}`);
   }
@@ -941,10 +953,14 @@ async function readDurableServingFleetGateways(store: PlatformStateStore): Promi
 async function syncDurableRuntimeDependencies(
   deps: ControllerDeps,
   gateways: readonly DurableGateway[],
+  signal?: AbortSignal,
 ): Promise<void> {
-  await syncGatewayModelKeySources(deps, gateways);
-  const changedModelKeyGateways = await syncGatewayModelKeySecrets(deps, gateways);
-  await restartGatewayDeploymentsForModelKeyChanges(deps, gateways, changedModelKeyGateways);
+  if (signal?.aborted) return;
+  await syncGatewayModelKeySources(deps, gateways, signal);
+  if (signal?.aborted) return;
+  const changedModelKeyGateways = await syncGatewayModelKeySecrets(deps, gateways, signal);
+  if (signal?.aborted) return;
+  await restartGatewayDeploymentsForModelKeyChanges(deps, gateways, changedModelKeyGateways, signal);
 }
 
 type VmRuntimeIdentity = Pick<FleetRegistryRecord, "runtime" | "vm" | "vmImages">;
@@ -1790,11 +1806,13 @@ async function prepareDesiredGatewayIntent(input: {
 async function convergeGatewaysIfConfigured(
   deps: ControllerDeps,
   gatewayIds?: readonly string[],
+  signal?: AbortSignal,
 ): Promise<void> {
-  if (!deps.convergeGateways) return;
+  if (!deps.convergeGateways || signal?.aborted) return;
   try {
-    await deps.convergeGateways(gatewayIds);
+    await (signal ? deps.convergeGateways(gatewayIds, signal) : deps.convergeGateways(gatewayIds));
   } catch (err) {
+    if (signal?.aborted) return;
     deps.log(`[converge-gateway] ⚠ pass failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 }
@@ -1840,36 +1858,46 @@ async function runReconcilePhase<T>(
 async function reconcileOnce(
   deps: ControllerDeps,
   dependenciesSyncedGatewayIds: ReadonlySet<string>,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) return;
   const runtime = await runReconcilePhase(deps, "durable-state", async () => {
     const state = await readDurableRuntimeGateways(deps.store);
     assertDurableRuntimeState(state);
     return state;
   });
+  if (signal?.aborted) return;
   await runReconcilePhase(deps, "runtime-dependencies", () =>
     syncDurableRuntimeDependencies(
       deps,
       runtime.gateways.filter((gateway) => !dependenciesSyncedGatewayIds.has(gateway.gatewayId)),
+      signal,
     )
   );
-  await runReconcilePhase(deps, "convergence", () => convergeGatewaysIfConfigured(deps));
-  await runReconcilePhase(deps, "fleet-ingress", () => syncFleetIngressIfConfigured(deps));
+  if (signal?.aborted) return;
+  await runReconcilePhase(deps, "convergence", () => convergeGatewaysIfConfigured(deps, undefined, signal));
+  if (signal?.aborted) return;
+  await runReconcilePhase(deps, "fleet-ingress", () => syncFleetIngressIfConfigured(deps, signal));
 }
 
 async function reconcileGatewayChanges(
   deps: ControllerDeps,
   gatewayIds: readonly string[],
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) return;
   const scope = `gateways=${gatewayIds.length}`;
   const runtime = await runReconcilePhase(deps, "durable-state", async () => {
     const state = await readTargetedDurableRuntimeGateways(deps.store, gatewayIds);
     assertDurableRuntimeState(state);
     return state;
   }, scope);
+  if (signal?.aborted) return;
   await runReconcilePhase(deps, "runtime-dependencies", () =>
-    syncDurableRuntimeDependencies(deps, runtime.gateways), scope);
+    syncDurableRuntimeDependencies(deps, runtime.gateways, signal), scope);
+  if (signal?.aborted) return;
   await runReconcilePhase(deps, "convergence", () =>
-    convergeGatewaysIfConfigured(deps, gatewayIds), scope);
+    convergeGatewaysIfConfigured(deps, gatewayIds, signal), scope);
 }
 
 export function startReconciler(
@@ -1882,8 +1910,8 @@ export function startReconciler(
     safetyRefreshMs: deps.reconcileSafetyRefreshMs,
     signal: deps.signal,
     tickRequests: requestReconcileTickRef,
-    reconcileGateways: (gatewayIds) => reconcileGatewayChanges(deps, gatewayIds),
-    reconcileAll: (dependenciesSyncedGatewayIds) => reconcileOnce(deps, dependenciesSyncedGatewayIds),
+    reconcileGateways: (gatewayIds, signal) => reconcileGatewayChanges(deps, gatewayIds, signal),
+    reconcileAll: (dependenciesSyncedGatewayIds, signal) => reconcileOnce(deps, dependenciesSyncedGatewayIds, signal),
   });
 }
 
@@ -2807,7 +2835,7 @@ async function createControllerRuntime(
     process.env.KUBE_OPS_MODE === "stub"
       ? createLoggingKubeOps(log)
       : createKubeSubprocessRunner({ runKubectl, log });
-  const syncEdgeIngressForGateways = (gateways: ReadonlyArray<FleetGateway>) =>
+  const syncEdgeIngressForGateways = (gateways: ReadonlyArray<FleetGateway>, signal?: AbortSignal) =>
     syncEdgeIngress({
       runKubectl,
       ...(k8sClient ? { k8sClient } : {}),
@@ -2822,6 +2850,7 @@ async function createControllerRuntime(
       desiredGateways: gateways,
       fieldManager: EDGE_INGRESS_FIELD_MANAGER,
       log,
+      ...(signal ? { signal } : {}),
     }).then(() => undefined);
 
   const chartFingerprint = computeChartFingerprint(GATEWAY_CHART);
@@ -3041,6 +3070,7 @@ export async function main(product: ControllerProduct): Promise<void> {
   const beginLeading = async (signal: AbortSignal): Promise<void> => {
     stopLeaderTasks();
     if (signal.aborted) return;
+    const leadershipStartedAt = Date.now();
     await bootstrapGlmGateways(deps);
     if (signal.aborted) return;
     await writePlatformReleaseRecord({
@@ -3064,7 +3094,12 @@ export async function main(product: ControllerProduct): Promise<void> {
     );
 
     try {
-      await recoverControllerOrphanedOperations({ store: deps.store, log, now: () => Date.now(), controllerStartedAt });
+      await recoverControllerOrphanedOperations({
+        store: deps.store,
+        log,
+        now: () => Date.now(),
+        controllerStartedAt: leadershipStartedAt,
+      });
     } catch (err) {
       log(
         `[glm-controller] ⚠ boot orphan recovery failed; the stuck-op reaper recovers them after its budget: ${err instanceof Error ? err.message : String(err)}`,
@@ -3072,7 +3107,11 @@ export async function main(product: ControllerProduct): Promise<void> {
     }
     if (signal.aborted) return;
 
-    const leaderStoppers = startLeaderBackgroundTasks({ ...baseTaskDeps, signal });
+    const leaderStoppers = startLeaderBackgroundTasks({
+      ...baseTaskDeps,
+      controllerStartedAt: leadershipStartedAt,
+      signal,
+    });
     if (provisioning) leaderStoppers.push(provisioning.start());
     leaderStoppers.push(startSharedGatewayRetirementLoop({ store: deps.store, gatewayGitKeys: provisioning?.client ?? null, log }));
     if (product.startProjection) leaderStoppers.push(product.startProjection({ store: deps.store, log }));

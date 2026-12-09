@@ -174,6 +174,72 @@ spec:
       `PATCH:/apis/apps/v1/namespaces/octogee/deployments/octogee-gateway-gw1:${APPLY_PATCH_JSON}:octogee-fleet-controller:true`,
     ]);
   });
+
+  it("parses real octogee-gateway-shaped YAML including sequence block scalars, blank lines, flow arrays/maps, and zero-indented sequences", () => {
+    const gatewayYaml = `
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: octogee-gateway-gw-test
+  namespace: octogee
+  labels: { app: octogee-gateway, gateway-id: gw-test }
+spec:
+  replicas: 1
+  template:
+    spec:
+      initContainers:
+      - name: boot
+        command:
+        - /bin/sh
+        - -c
+        - |
+          set -eu
+          echo "line one"
+
+          echo "line after blank"
+      containers:
+      - name: gateway
+        image: ghcr.io/octogee-ai/octogee-gateway:abc1234
+        securityContext:
+          capabilities:
+            drop: [ALL]
+      - name: gateway-edge
+        image: ghcr.io/octogee-ai/gateway-edge:abc1234
+      volumes:
+      - name: home
+        emptyDir: {}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: octogee-gateway-gw-test
+  namespace: octogee
+spec:
+  podSelector:
+    matchLabels: { app: octogee-gateway }
+  policyTypes: [Ingress, Egress]
+`;
+
+    const manifests = parseRenderedManifests(gatewayYaml);
+    expect(manifests).toHaveLength(2);
+
+    const deployment = manifests[0] as Record<string, any>;
+    expect(deployment.kind).toBe("Deployment");
+    expect(deployment.metadata.labels).toEqual({ app: "octogee-gateway", "gateway-id": "gw-test" });
+    const podSpec = deployment.spec.template.spec;
+    expect(podSpec.initContainers).toHaveLength(1);
+    expect(podSpec.initContainers[0].command[2]).toContain('echo "line one"\n\necho "line after blank"\n');
+    expect(podSpec.containers).toHaveLength(2);
+    expect(podSpec.containers[0].name).toBe("gateway");
+    expect(podSpec.containers[0].securityContext.capabilities.drop).toEqual(["ALL"]);
+    expect(podSpec.containers[1].name).toBe("gateway-edge");
+    expect(podSpec.volumes).toEqual([{ name: "home", emptyDir: {} }]);
+
+    const netpol = manifests[1] as Record<string, any>;
+    expect(netpol.kind).toBe("NetworkPolicy");
+    expect(netpol.spec.policyTypes).toEqual(["Ingress", "Egress"]);
+  });
 });
 
 describe("K8sResourceInformer", () => {
@@ -360,5 +426,120 @@ describe("decodeHelmReleaseSecret", () => {
       expect(patch.headers?.["content-type"]).toBe(APPLY_PATCH_JSON);
       expect(patch.query).toEqual({ fieldManager: DEFAULT_SSA_FIELD_MANAGER, force: "true" });
     }
+  });
+
+  it("evicts deleted Helm release secrets from decoded cache and skips caching when resourceVersion is empty", async () => {
+    const { createFleetK8sInformerCache } = await import("../k8s-api-client.js");
+    const secretV1 = {
+      apiVersion: "v1",
+      kind: "Secret",
+      metadata: {
+        name: "sh.helm.release.v1.octogee-gw-evict.v1",
+        namespace: "octogee",
+        resourceVersion: "1",
+        labels: { owner: "helm", name: "octogee-gw-evict", version: "1", status: "deployed" },
+      },
+      data: {
+        release: encodeHelmRelease({
+          name: "octogee-gw-evict",
+          version: 1,
+          info: { status: "deployed" },
+          config: { gatewayId: "evict", imageTag: "v1", image: { repository: "repo" } },
+          manifest: "kind: Deployment\n",
+        }),
+      },
+    };
+    const secretNoRvV1 = {
+      ...secretV1,
+      metadata: { ...secretV1.metadata, name: "sh.helm.release.v1.octogee-gw-norv.v1", resourceVersion: "", labels: { owner: "helm", name: "octogee-gw-norv", version: "1", status: "deployed" } },
+      data: {
+        release: encodeHelmRelease({
+          name: "octogee-gw-norv",
+          version: 1,
+          info: { status: "deployed" },
+          config: { gatewayId: "norv", imageTag: "v1", image: { repository: "repo" } },
+          manifest: "kind: Deployment\n",
+        }),
+      },
+    };
+    const secretNoRvUpdated = {
+      ...secretNoRvV1,
+      data: {
+        release: encodeHelmRelease({
+          name: "octogee-gw-norv",
+          version: 1,
+          info: { status: "deployed" },
+          config: { gatewayId: "norv", imageTag: "v2", image: { repository: "repo" } },
+          manifest: "kind: Deployment\n",
+        }),
+      },
+    };
+
+    let pushSecretEvent!: (line: string) => void;
+    const transport = makeFakeTransport({
+      request: async (req) => {
+        if (req.path.endsWith("/secrets")) {
+          return {
+            status: 200,
+            headers: {},
+            body: JSON.stringify({ metadata: { resourceVersion: "10" }, items: [secretV1, secretNoRvV1] }),
+          };
+        }
+        return { status: 200, headers: {}, body: JSON.stringify({ metadata: { resourceVersion: "10" }, items: [] }) };
+      },
+      watch: async (req) => {
+        if (!req.path.endsWith("/secrets")) {
+          return {
+            lines: (async function* () {
+              await new Promise<void>((resolve) => req.signal?.addEventListener("abort", () => resolve(), { once: true }));
+            })(),
+            close: () => {},
+          };
+        }
+        const queue: string[] = [];
+        let notify: (() => void) | null = null;
+        pushSecretEvent = (line: string) => {
+          queue.push(line);
+          const fn = notify;
+          notify = null;
+          fn?.();
+        };
+        return {
+          lines: (async function* () {
+            while (!req.signal?.aborted) {
+              if (queue.length > 0) {
+                yield queue.shift()!;
+                continue;
+              }
+              await new Promise<void>((resolve) => {
+                notify = resolve;
+                req.signal?.addEventListener("abort", () => resolve(), { once: true });
+              });
+            }
+          })(),
+          close: () => {},
+        };
+      },
+    });
+
+    const cache = createFleetK8sInformerCache({
+      client: createK8sApiClient(transport),
+      namespace: "octogee",
+      log: vi.fn(),
+    });
+    await cache.waitForSync();
+
+    expect(cache.getHelmRelease("octogee-gw-evict")?.config.imageTag).toBe("v1");
+    expect(cache.getHelmRelease("octogee-gw-norv")?.config.imageTag).toBe("v1");
+
+    pushSecretEvent(JSON.stringify({ type: "DELETED", object: secretV1 }));
+    pushSecretEvent(JSON.stringify({ type: "MODIFIED", object: secretNoRvUpdated }));
+
+    await vi.waitFor(() => {
+      expect(cache.getHelmRelease("octogee-gw-evict")).toBeNull();
+      expect(cache.getHelmRelease("octogee-gw-norv")?.config.imageTag).toBe("v2");
+    });
+
+    cache.stop();
   });
 });
