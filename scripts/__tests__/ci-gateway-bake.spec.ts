@@ -117,7 +117,11 @@ describe("gateway bake plan", () => {
     mkdirSync(join(root, "product"), { recursive: true });
     const { target } = plan({ base: false, isolatedBase: false, images }, root);
     expect(target["gateway-edge"]).toMatchObject({ context: "platform", dockerfile: "gateway-edge/Dockerfile" });
-    expect(target["gateway-edge"]).not.toHaveProperty("contexts");
+    expect(target["gateway-edge"].contexts).toEqual({ "octogee-node-base": "target:octogee-node-base" });
+    expect(target["octogee-node-base"]).toMatchObject({
+      dockerfile: "docker/octogee-node-base/Dockerfile",
+      output: ["type=cacheonly"],
+    });
     expect(target["octogee-gateway"].contexts).toMatchObject({ product: "product" });
     expect(target["octogee-gateway-builder"].contexts).toMatchObject({ product: "product" });
   });

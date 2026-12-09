@@ -4,7 +4,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { IMAGE_BUILDS, PLATFORM_CONTEXT, imagePlan } from "./image-build.mjs";
+import { IMAGE_BUILDS, NODE_BASE_DOCKERFILE, NODE_BASE_IMAGE, PLATFORM_CONTEXT, dockerfileUsesNodeBase, imagePlan } from "./image-build.mjs";
 import { gatewayBakePlan } from "./gateway-bake.mjs";
 
 export const PLATFORM_IMAGES = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "octogee-gateway", "octogee-gateway-builder", "vm-bridge", "provisioning-service", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"];
@@ -17,7 +17,7 @@ const GATEWAY_BASE = "octogee-gateway-base";
 const GATEWAY_SYSTEM = "octogee-gateway-system";
 const ISOLATED_BASE = "octogee-gateway-builder-base";
 const ISOLATED_GATEWAY = "octogee-gateway-builder";
-const unpublished = [GATEWAY_BASE, GATEWAY_SYSTEM, ISOLATED_BASE];
+const unpublished = [GATEWAY_BASE, GATEWAY_SYSTEM, ISOLATED_BASE, NODE_BASE_IMAGE];
 const uncached = [ISOLATED_BASE, ISOLATED_GATEWAY];
 const stageContexts = new Set(unpublished);
 const stagesOf = { "octogee-gateway": [GATEWAY_BASE, GATEWAY_SYSTEM], [ISOLATED_GATEWAY]: [GATEWAY_BASE, GATEWAY_SYSTEM, ISOLATED_BASE] };
@@ -66,7 +66,8 @@ function singleTarget(name, registry, sha, root) {
   const stages = new Set([...readFileSync(join(root, dockerfile), "utf8").matchAll(/^FROM\s+\S+\s+AS\s+(\S+)\s*$/gim)].map(match => match[1].toLowerCase()));
   const missing = Object.keys(plan.contexts ?? {}).filter(context => !stages.has(context));
   if (missing.length) throw new Error(`${name} needs build contexts outside the platform tree: ${missing.join(", ")}`);
-  return { dockerfile, args: plan.buildArgs, labels: plan.labels };
+  const contexts = dockerfileUsesNodeBase(join(root, dockerfile)) ? { [NODE_BASE_IMAGE]: `target:${NODE_BASE_IMAGE}` } : undefined;
+  return { dockerfile, ...(contexts ? { contexts } : {}), args: plan.buildArgs, labels: plan.labels };
 }
 
 function checkContexts(name, contexts = {}) {
@@ -155,6 +156,9 @@ export function cloudBakePlan(input) {
   const baseTags = resolvedBaseTags(options, wanted);
   const gateway = [...wanted].some(name => name.startsWith("octogee-gateway") || name === "gateway-edge") ? gatewayTargets(registry, sha, root, wanted) : {};
   const target = Object.fromEntries([...wanted].map(name => [name, bakeTarget(name, sourceFor(name, gateway, options), { ...options, baseTags })]));
+  if (Object.values(target).some(definition => definition.contexts?.[NODE_BASE_IMAGE] === `target:${NODE_BASE_IMAGE}`)) {
+    target[NODE_BASE_IMAGE] = bakeTarget(NODE_BASE_IMAGE, { dockerfile: NODE_BASE_DOCKERFILE }, { ...options, baseTags });
+  }
   return { group: { default: { targets: [...Object.keys(baseTags), ...images] } }, target };
 }
 

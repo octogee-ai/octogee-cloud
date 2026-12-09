@@ -1,4 +1,4 @@
-import { PLATFORM_CONTEXT, findReusable, productContext, publishImage } from "./image-build.mjs";
+import { NODE_BASE_DOCKERFILE, NODE_BASE_IMAGE, PLATFORM_CONTEXT, findReusable, nodeBaseRef, productContext, publishImage } from "./image-build.mjs";
 
 const BASE = "octogee-gateway-base";
 const ISOLATED_BASE = "octogee-gateway-builder-base";
@@ -18,13 +18,28 @@ const requireImmutable = (tag, label) => {
   if (!/^inputs-[a-f0-9]{64}$/.test(tag ?? "")) throw new Error(`An immutable ${label} is required`);
 };
 
-export function gatewayBakePlan({ repository, sha, base, isolatedBase, toolchain, build, edge = PLATFORM_EDGE }, cwd = process.cwd()) {
+function validateBakeInputs({ repository, sha, base, isolatedBase, nodeBase, build }) {
   if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error("A full source SHA is required");
   if (!/^[a-z0-9.-]+\/[a-z0-9-]+\/[a-z0-9-]+$/.test(repository)) throw new Error("Invalid registry repository");
   requireImmutable(base, "gateway base");
-  if (!/^inputs-[a-f0-9]{64}-builder-[a-f0-9]{12}$/.test(isolatedBase ?? "") || !isolatedBase.startsWith(`${base}-`)) throw new Error("An immutable isolated base over the gateway base is required");
+  if (!/^inputs-[a-f0-9]{64}-builder-[a-f0-9]{12}$/.test(isolatedBase ?? "") || !isolatedBase.startsWith(`${base}-`)) {
+    throw new Error("An immutable isolated base over the gateway base is required");
+  }
+  if (nodeBase) requireImmutable(nodeBase, "node base");
   const unknown = build.images.filter(image => !IMAGES.includes(image));
   if (unknown.length) throw new Error(`Unknown gateway image: ${unknown.join(", ")}`);
+}
+
+function edgeDefinition(edge, { repository, nodeBase, build }) {
+  if (edge.dockerfile !== PLATFORM_EDGE.dockerfile || (edge.context ?? PLATFORM_CONTEXT) !== PLATFORM_CONTEXT) {
+    return edge;
+  }
+  const source = nodeBase && !build.nodeBase ? `docker-image://${nodeBaseRef(repository, nodeBase)}` : `target:${NODE_BASE_IMAGE}`;
+  return { ...edge, contexts: { ...edge.contexts, [NODE_BASE_IMAGE]: source } };
+}
+
+export function gatewayBakePlan({ repository, sha, base, isolatedBase, nodeBase = "", toolchain, build, edge = PLATFORM_EDGE }, cwd = process.cwd()) {
+  validateBakeInputs({ repository, sha, base, isolatedBase, nodeBase, build });
   const short = sha.slice(0, 7);
   const baseRef = { [BASE]: `${repository}/${BASE}:${base}`, [ISOLATED_BASE]: `${repository}/${ISOLATED_BASE}:${isolatedBase}` };
   const inRun = { [BASE]: build.base, [ISOLATED_BASE]: build.isolatedBase };
@@ -51,7 +66,7 @@ export function gatewayBakePlan({ repository, sha, base, isolatedBase, toolchain
       contexts: { [BASE]: from(BASE), ...systemContext },
       args: { ...systemArg, BUILDER_TOOLCHAIN_LOCK_SHA256: toolchain.lockSha256, BUILDER_TOOL_GROUPS_SHA256: toolchain.groupsSha256 },
     },
-    "gateway-edge": build.images.includes("gateway-edge") && image("gateway-edge", edge),
+    "gateway-edge": build.images.includes("gateway-edge") && image("gateway-edge", edgeDefinition(edge, { repository, nodeBase, build })),
     "octogee-gateway": build.images.includes("octogee-gateway") && image("octogee-gateway", {
       dockerfile: "gateway/Dockerfile", contexts: { [BASE]: from(BASE), ...systemContext, ...product }, args: runtimeArgs,
     }),
@@ -65,6 +80,11 @@ export function gatewayBakePlan({ repository, sha, base, isolatedBase, toolchain
   if (Object.values(target).some(definition => definition.contexts?.[SYSTEM])) {
     target[SYSTEM] = {
       ...common, ...cached(SYSTEM), dockerfile: "gateway/Dockerfile.base", target: "gateway-system", output: ["type=cacheonly"],
+    };
+  }
+  if (Object.values(target).some(definition => definition.contexts?.[NODE_BASE_IMAGE] === `target:${NODE_BASE_IMAGE}`)) {
+    target[NODE_BASE_IMAGE] = {
+      ...common, ...cached(NODE_BASE_IMAGE), dockerfile: NODE_BASE_DOCKERFILE, output: ["type=cacheonly"],
     };
   }
   return { group: { default: { targets } }, target };
