@@ -891,25 +891,26 @@ async function commitCutoverInStore(deps, params, now, current) {
                 return;
         }
         const activationSourceMove = await userActivationSourceCutoverMove({ tx, params, user, prior, targetRoot });
+        const custodyUpdates = await readSharedAgentStoreCustodyUpdates(tx, params, prior, targetRoot);
         await seedDisklessActivationCheckpoints(tx, params, user, prior, targetRoot);
         await updateUserMirror(tx, params, user, targetRoot, activationSourceMove);
         await updateAssignment(tx, params, prior, now);
-        await carrySharedAgentStoreCustody(tx, params, prior, targetRoot);
+        for (const store of custodyUpdates) {
+            await tx.users.agentStores.put(params.uid, store);
+        }
     });
 }
-async function carrySharedAgentStoreCustody(tx, params, prior, targetRoot) {
+async function readSharedAgentStoreCustodyUpdates(tx, params, prior, targetRoot) {
     const { uid, fromGatewayId, toGatewayId } = params;
-    if (!params.assignment || prior.assignment === null || fromGatewayId === toGatewayId ||
-        targetRoot?.gatewayClass !== "shared")
-        return;
+    if (prior.assignment === null || fromGatewayId === toGatewayId || targetRoot?.gatewayClass !== "shared")
+        return [];
     const source = await tx.gateways.roots.get(fromGatewayId);
     if (source?.gatewayClass !== "shared")
-        return;
-    for (const { revision: _revision, ...store } of await tx.users.agentStores.list(uid)) {
-        if (store.gatewayId === fromGatewayId && store.assignmentEpoch === prior.epoch) {
-            await tx.users.agentStores.put(uid, { ...store, gatewayId: toGatewayId, assignmentEpoch: prior.epoch + 1 });
-        }
-    }
+        return [];
+    const stores = await tx.users.agentStores.list(uid);
+    return stores
+        .filter((store) => store.gatewayId === fromGatewayId && store.assignmentEpoch === prior.epoch)
+        .map(({ revision: _revision, ...store }) => ({ ...store, gatewayId: toGatewayId, assignmentEpoch: prior.epoch + 1 }));
 }
 function disklessActivationMatches(params, user, prior, target) {
     const lease = user?.activationLease;
