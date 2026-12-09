@@ -78,9 +78,20 @@ async function getJson(path: string): Promise<unknown> {
   return resp.json();
 }
 
-const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/u;
-const SAFE_AUTH_HEADER_RE = /^(?:Basic|Bearer) [^\s\x00-\x1f\x7f]+$/u;
+const SAFE_AUTH_HEADER_RE = /^(?:Basic|Bearer) \S+$/u;
 const SYNC_HTTP_TOKEN_TIMEOUT_MS = 5_000;
+
+function hasAsciiControlChar(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) return true;
+  }
+  return false;
+}
+
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0;
+}
 
 const SYNC_HTTP_TOKEN_FETCH_SCRIPT = `
 import { readFileSync } from "node:fs";
@@ -116,7 +127,7 @@ process.stdout.write(await resp.text());
 `;
 
 function parseOriginOnlyUrl(raw: string): string {
-  if (CONTROL_CHAR_RE.test(raw)) {
+  if (hasAsciiControlChar(raw)) {
     throw new Error("gitea-broker POST /internal/gitea/http-token → remoteBaseUrl contains control characters");
   }
   let parsed: URL;
@@ -142,30 +153,31 @@ export function parseGiteaHttpToken(value: unknown): GiteaHttpToken {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("gitea-broker POST /internal/gitea/http-token → malformed response");
   }
-  const record = value as Record<string, unknown>;
+  const { username, token, authorizationHeader, remoteBaseUrl, expiresAt } = value as Record<string, unknown>;
   if (
-    typeof record.username !== "string" || record.username.length === 0 ||
-    typeof record.token !== "string" || record.token.length === 0 ||
-    typeof record.authorizationHeader !== "string" || record.authorizationHeader.length === 0 ||
-    typeof record.remoteBaseUrl !== "string" || record.remoteBaseUrl.length === 0 ||
-    typeof record.expiresAt !== "number" || !Number.isFinite(record.expiresAt)
+    !isNonEmptyString(username) ||
+    !isNonEmptyString(token) ||
+    !isNonEmptyString(authorizationHeader) ||
+    !isNonEmptyString(remoteBaseUrl) ||
+    typeof expiresAt !== "number" ||
+    !Number.isFinite(expiresAt)
   ) {
     throw new Error("gitea-broker POST /internal/gitea/http-token → missing required token fields");
   }
   if (
-    CONTROL_CHAR_RE.test(record.username) ||
-    CONTROL_CHAR_RE.test(record.token) ||
-    !SAFE_AUTH_HEADER_RE.test(record.authorizationHeader)
+    hasAsciiControlChar(username) ||
+    hasAsciiControlChar(token) ||
+    hasAsciiControlChar(authorizationHeader) ||
+    !SAFE_AUTH_HEADER_RE.test(authorizationHeader)
   ) {
     throw new Error("gitea-broker POST /internal/gitea/http-token → token field contains forbidden characters");
   }
-  const remoteBaseUrl = parseOriginOnlyUrl(record.remoteBaseUrl);
   return {
-    username: record.username,
-    token: record.token,
-    authorizationHeader: record.authorizationHeader,
-    remoteBaseUrl,
-    expiresAt: record.expiresAt,
+    username,
+    token,
+    authorizationHeader,
+    remoteBaseUrl: parseOriginOnlyUrl(remoteBaseUrl),
+    expiresAt,
   };
 }
 

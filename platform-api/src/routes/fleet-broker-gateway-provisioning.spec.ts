@@ -179,7 +179,9 @@ describe("POST /internal/fleet/provisioning-readiness event-driven mirror wakeup
 
   it("answers 204 no-op on retired /git-key and /git-key/release without touching SSH keys", async () => {
     const { app } = fixture();
-    await request(app).post("/internal/fleet/git-key").send({ uid: "uid-alice", publicKey: "ssh-ed25519 AAAA test" }).expect(204);
-    await request(app).post("/internal/fleet/git-key/release").send({ slug: "alice", publicKey: "ssh-ed25519 AAAA test" }).expect(204);
+    const registerRes = await request(app).post("/internal/fleet/git-key").send({ uid: "uid-alice", publicKey: "ssh-ed25519 AAAA test" });
+    const releaseRes = await request(app).post("/internal/fleet/git-key/release").send({ slug: "alice", publicKey: "ssh-ed25519 AAAA test" });
+    expect(registerRes.status).toBe(204);
+    expect(releaseRes.status).toBe(204);
   });
 });

@@ -291,10 +291,15 @@ export function createApp(deps: AppDependencies): express.Express {
 
   app.use("/v1", v1);
   app.use((_request, response) => sendError(response, 404, "not-found", "no such route"));
+  app.use(createErrorHandler(deps.log));
 
-  app.use((error: unknown, request: Request, response: Response, _next: NextFunction) => {
+  return app;
+}
+
+function createErrorHandler(log: Logger) {
+  return (error: unknown, request: Request, response: Response, _next: NextFunction) => {
     if (response.headersSent) {
-      deps.log.error("request failed after the response started", { path: request.path, error: error instanceof Error ? error.message : String(error) });
+      log.error("request failed after the response started", { path: request.path, error: error instanceof Error ? error.message : String(error) });
       response.end();
       return;
     }
@@ -303,12 +308,10 @@ export function createApp(deps: AppDependencies): express.Express {
     if (status === 400 || status === 413 || (error as { type?: unknown }).type === "entity.parse.failed") {
       return sendError(response, 400, "invalid-request", "the request body is not valid JSON or is too large");
     }
-    deps.log.error("request failed", { method: request.method, path: request.path, error: error instanceof Error ? error.message : String(error) });
+    log.error("request failed", { method: request.method, path: request.path, error: error instanceof Error ? error.message : String(error) });
     response.setHeader("Retry-After", "5");
     sendError(response, 503, "unavailable", "the service could not complete the request; retry later");
-  });
-
-  return app;
+  };
 }
 
 export type { UserProvisioning };

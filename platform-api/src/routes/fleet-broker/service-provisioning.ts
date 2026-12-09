@@ -133,35 +133,53 @@ export function createProvisioningServiceReader(deps: ProvisioningServiceReaderD
     return Math.min(longPollSeconds, Math.floor((budget.remainingMs() - RESERVED_AFTER_LONG_POLL_MS) / 1000));
   }
 
+  async function relistCursorAndRecheck(
+    uid: string,
+    budget: RouteBudget,
+  ): Promise<{ resource: UserProvisioning } | { cursor: string }> {
+    const listed = await deps.client.listProvisionings!({ limit: 1 }, { signal: budget.signal });
+    const found = await deps.client.getProvisioning(uid, { signal: budget.signal });
+    return found !== null ? { resource: found } : { cursor: listed.resourceVersion };
+  }
+
+  async function watchProvisioningPage(
+    cursor: string,
+    timeoutSeconds: number,
+  ): Promise<
+    | { kind: "page"; page: Awaited<ReturnType<NonNullable<ProvisioningServiceBridgeClient["watchProvisionings"]>>> }
+    | { kind: "expired" }
+  > {
+    try {
+      const page = await deps.client.watchProvisionings!({ resourceVersion: cursor, timeoutSeconds });
+      return { kind: "page", page };
+    } catch (error) {
+      if (error instanceof ProvisioningServiceError && error.status === 410) return { kind: "expired" };
+      throw error;
+    }
+  }
+
   async function waitForMissingResource(uid: string, budget: RouteBudget): Promise<UserProvisioning | null> {
     if (!deps.client.listProvisionings || !deps.client.watchProvisionings) return null;
-    const listed = await deps.client.listProvisionings({ limit: 1 }, { signal: budget.signal });
-    const rechecked = await deps.client.getProvisioning(uid, { signal: budget.signal });
-    if (rechecked !== null) return rechecked;
-    let cursor = listed.resourceVersion;
+    const initial = await relistCursorAndRecheck(uid, budget);
+    if ("resource" in initial) return initial.resource;
+    let cursor = initial.cursor;
     let relistedOnExpired = false;
     while (!budget.signal.aborted) {
       const timeoutSeconds = longPollFor(budget);
       if (timeoutSeconds < 1) return null;
-      let page: Awaited<ReturnType<NonNullable<ProvisioningServiceBridgeClient["watchProvisionings"]>>>;
-      try {
-        page = await deps.client.watchProvisionings({ resourceVersion: cursor, timeoutSeconds });
-      } catch (error) {
-        if (error instanceof ProvisioningServiceError && error.status === 410) {
-          if (relistedOnExpired) return null;
-          relistedOnExpired = true;
-          const refreshed = await deps.client.listProvisionings({ limit: 1 }, { signal: budget.signal });
-          const found = await deps.client.getProvisioning(uid, { signal: budget.signal });
-          if (found !== null) return found;
-          cursor = refreshed.resourceVersion;
-          continue;
-        }
-        throw error;
+      const result = await watchProvisioningPage(cursor, timeoutSeconds);
+      if (result.kind === "expired") {
+        if (relistedOnExpired) return null;
+        relistedOnExpired = true;
+        const refreshed = await relistCursorAndRecheck(uid, budget);
+        if ("resource" in refreshed) return refreshed.resource;
+        cursor = refreshed.cursor;
+        continue;
       }
-      cursor = page.resourceVersion;
-      const match = page.items.find((item) => item.uid === uid);
+      cursor = result.page.resourceVersion;
+      const match = result.page.items.find((item) => item.uid === uid);
       if (match) return match;
-      if (page.items.length === 0 && (page.deleted?.length ?? 0) === 0) return null;
+      if (result.page.items.length === 0 && (result.page.deleted?.length ?? 0) === 0) return null;
     }
     return null;
   }

@@ -119,8 +119,6 @@ import {
   cloneProjectRepo,
   cloneWorkspaceRepo,
   userRepositoryHasCanonicalRemote,
-  userSshKeyPath,
-  prepareServiceGitKey,
   generateUserSshKey,
   initWorkspaceRepo,
   projectCheckoutMatchesSource,
@@ -129,7 +127,6 @@ import {
   setRepoSshCommand,
 } from "./git.js";
 import { brokeredGitHost } from "./gitea-admin-broker-client.js";
-import { giveUpUserGitKey } from "./user-git-key.js";
 import {
   hasMountedMarker,
   clearMountedMarker,

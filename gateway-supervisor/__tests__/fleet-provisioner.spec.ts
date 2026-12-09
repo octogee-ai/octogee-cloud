@@ -72,7 +72,6 @@ import {
   isMigratingInPinned,
   listLocalUserDirs,
   writeMigratingInPin,
-  writeMountedMarker,
 } from "../lib/local-default-agent-wired.js";
 import { GIT_KEY_RESYNC_INTERVAL_MS } from "../lib/git-key-resync.js";
 import { MIGRATING_IN_PIN_TTL_MS } from "@octogee/shared/types/fleet-controller";

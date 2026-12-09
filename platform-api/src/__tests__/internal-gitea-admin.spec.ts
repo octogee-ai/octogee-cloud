@@ -194,10 +194,11 @@ describe("internal gitea-admin routes (HTTP short-lived bearer auth + single pro
   it("removes legacy per-pod SSH key churn endpoints (ensure-user, release-user-key, user-pubkey, user-pubkeys)", async () => {
     const app = buildApp({ gatewayId: "shared-blue", podName: "pod-a" });
 
-    await request(app).post("/internal/gitea/ensure-user").send({ slug: "acme", pubKey: "ssh-ed25519 AAAA test" }).expect(404);
-    await request(app).post("/internal/gitea/release-user-key").send({ slug: "acme", pubKey: "ssh-ed25519 AAAA test" }).expect(404);
-    await request(app).get("/internal/gitea/user-pubkey").query({ slug: "acme" }).expect(404);
-    await request(app).get("/internal/gitea/user-pubkeys").query({ slug: "acme" }).expect(404);
+    const ensureRes = await request(app).post("/internal/gitea/ensure-user").send({ slug: "acme", pubKey: "ssh-ed25519 AAAA test" });
+    const releaseRes = await request(app).post("/internal/gitea/release-user-key").send({ slug: "acme", pubKey: "ssh-ed25519 AAAA test" });
+    const pubkeyRes = await request(app).get("/internal/gitea/user-pubkey").query({ slug: "acme" });
+    const pubkeysRes = await request(app).get("/internal/gitea/user-pubkeys").query({ slug: "acme" });
+    expect([ensureRes.status, releaseRes.status, pubkeyRes.status, pubkeysRes.status]).toEqual([404, 404, 404, 404]);
   });
 
   it("gates ensure-org and ensure-workspace-repo on provisioning-service with no legacy in-band Gitea fallback", async () => {

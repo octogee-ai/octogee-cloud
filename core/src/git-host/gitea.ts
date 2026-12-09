@@ -516,7 +516,8 @@ interface GiteaUserRecord {
 }
 
 function basicAuthHeader(username: string, password: string): string {
-  return `Basic ${Buffer.from(`${username}:${password}`, "utf8").toString("base64")}`;
+  const encoded = Buffer.from(`${username}:${password}`, "utf8").toString("base64");
+  return `Basic ${encoded}`;
 }
 
 function clampHttpTokenTtl(ttlMs: number | undefined): number {
@@ -599,6 +600,49 @@ async function pruneExpiredManagedHttpTokens(
   return true;
 }
 
+interface HttpTokenAttemptParams {
+  api: GiteaAdmin;
+  username: string;
+  tokenName: string;
+  scopes: string[];
+  now: number;
+  expiresAt: number;
+  allowRetryOn401: boolean;
+  signal?: AbortSignal;
+}
+
+async function issueWorkspaceHttpTokenAttempt(
+  params: HttpTokenAttemptParams,
+): Promise<GiteaHttpToken | "retry"> {
+  const { api, username, tokenName, scopes, now, expiresAt, allowRetryOn401, signal } = params;
+  const { headers: authHeaders, ephemeral } = await resolveTokenEndpointBasicAuth(api, username, signal);
+  const pruned = await pruneExpiredManagedHttpTokens(api, username, now, authHeaders, signal);
+  if (!pruned) {
+    if (ephemeral && allowRetryOn401) return "retry";
+    fail("issue-http-token", { status: 401, json: { message: "token endpoint unauthorized" } });
+  }
+  const created = await api.request(
+    "POST",
+    `/users/${username}/tokens`,
+    { name: tokenName, scopes },
+    signal,
+    authHeaders,
+  );
+  if (created.status === 401 && ephemeral && allowRetryOn401) return "retry";
+  if (!ok(created.status)) fail("issue-http-token", created);
+  const sha1 = (created.json as GiteaAccessTokenRecord | null)?.sha1;
+  if (typeof sha1 !== "string" || sha1.length === 0) {
+    throw new Error("gitea-admin issue-http-token failed: response missing sha1");
+  }
+  return {
+    username,
+    token: sha1,
+    authorizationHeader: basicAuthHeader(username, sha1),
+    remoteBaseUrl: new URL(api.config.apiBaseUrl).origin,
+    expiresAt,
+  };
+}
+
 async function issueWorkspaceHttpToken(
   api: GiteaAdmin,
   workspaceSlug: string,
@@ -609,8 +653,7 @@ async function issueWorkspaceHttpToken(
   }
   const username = giteaUsername(workspaceSlug);
   const now = opts.now ?? Date.now();
-  const ttlMs = clampHttpTokenTtl(opts.ttlMs);
-  const expiresAt = now + ttlMs;
+  const expiresAt = now + clampHttpTokenTtl(opts.ttlMs);
   const gwHash = createHash("sha256").update(opts.gatewayId).digest("hex").slice(0, 12);
   const nonce = randomBytes(4).toString("hex");
   const tokenName = `octogee-http-${gwHash}-exp-${expiresAt}-${nonce}`;
@@ -619,32 +662,17 @@ async function issueWorkspaceHttpToken(
   await assertUserEligibleForHttpToken(api, username, opts.signal);
 
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    const { headers: authHeaders, ephemeral } = await resolveTokenEndpointBasicAuth(api, username, opts.signal);
-    const pruned = await pruneExpiredManagedHttpTokens(api, username, now, authHeaders, opts.signal);
-    if (!pruned) {
-      if (ephemeral && attempt === 0) continue;
-      fail("issue-http-token", { status: 401, json: { message: "token endpoint unauthorized" } });
-    }
-    const created = await api.request(
-      "POST",
-      `/users/${username}/tokens`,
-      { name: tokenName, scopes },
-      opts.signal,
-      authHeaders,
-    );
-    if (created.status === 401 && ephemeral && attempt === 0) continue;
-    if (!ok(created.status)) fail("issue-http-token", created);
-    const sha1 = (created.json as GiteaAccessTokenRecord | null)?.sha1;
-    if (typeof sha1 !== "string" || sha1.length === 0) {
-      throw new Error("gitea-admin issue-http-token failed: response missing sha1");
-    }
-    return {
+    const issued = await issueWorkspaceHttpTokenAttempt({
+      api,
       username,
-      token: sha1,
-      authorizationHeader: basicAuthHeader(username, sha1),
-      remoteBaseUrl: new URL(api.config.apiBaseUrl).origin,
+      tokenName,
+      scopes,
+      now,
       expiresAt,
-    };
+      allowRetryOn401: attempt === 0,
+      signal: opts.signal,
+    });
+    if (issued !== "retry") return issued;
   }
   throw new Error("gitea-admin issue-http-token failed: exhausted retries");
 }
