@@ -1016,8 +1016,11 @@ export async function materializeBrokerProfilesBeforeBoot(
   }
 }
 
-function prepareHeldCandidateConfig(template: string, stateRoot: string): OpenClawConfig {
+export function prepareHeldCandidateConfig(template: string, stateRoot: string): OpenClawConfig {
   const config = JSON.parse(fs.readFileSync(template, "utf8")) as OpenClawConfig;
+  // A fresh rebuild inherits the Shared template's scope, not a saved owner preference.
+  const sessions = objectProperty(objectProperty(config, "tools") ?? {}, "sessions");
+  if (sessions?.visibility === "self") delete sessions.visibility;
   applyPreBootPatches(config, process.env, log, { stateStore: "absent" });
   const { id: _id, ...anchor } = buildSafeDefaultAgent({ ...process.env, OPENCLAW_DIR: stateRoot });
   const agents = ensureNullishObjectProperty(config, "agents");
