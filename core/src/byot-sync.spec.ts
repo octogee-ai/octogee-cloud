@@ -977,7 +977,6 @@ describe("tier-derived agent tools — house_only trims the model-visible tool s
         "read",
         "write",
         "edit",
-        "apply_patch",
         "web_search",
         "web_fetch",
         "brave_search",
@@ -1104,6 +1103,15 @@ describe("tier-derived agent tools — house_only trims the model-visible tool s
         tools: { fs: { workspaceOnly: true }, ...HOUSE_MODEL_DEFAULT_AGENT_TOOLS },
       },
       { id: "octogee-zed-coach", model: "z/y", tools: { fs: { workspaceOnly: true } } },
+    ]);
+  });
+
+  it("strips the previous exact house tool list on upgrade to inherited Builder tools", () => {
+    const alsoAllow = [...HOUSE_MODEL_DEFAULT_AGENT_TOOLS.alsoAllow];
+    alsoAllow.splice(3, 0, "apply_patch");
+    const current = { agents: { list: [{ id, tools: { profile: "minimal", alsoAllow, fs: { workspaceOnly: true } } }] } };
+    expect(defaultAgentFullAgentList(current, id, withFallback("m"), null)).toEqual([
+      { id, model: withFallback("m"), tools: { fs: { workspaceOnly: true } } },
     ]);
   });
 
