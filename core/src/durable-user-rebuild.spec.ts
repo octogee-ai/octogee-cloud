@@ -3,7 +3,7 @@ import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { describe, expect, it } from "vitest";
 import {
   requestDurableRebuildRollback, DurableRebuildRollbackRefused, advanceDurableRebuildRollback, assertDurableRebuildRollbackClaimable, reserveDurableRebuild, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
-  readDurableRebuildRequest, recordDurableRebuildTargetProgress, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, retryRolledBackSharedRebuild, isCompensatedSharedRebuildRetryParent, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
+  readDurableRebuildRequest, readSharedRebuildAgentIds, recordDurableRebuildTargetProgress, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, retryRolledBackSharedRebuild, isCompensatedSharedRebuildRetryParent, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
 } from "./durable-user-rebuild.js";
 import { runNormalFleetMutation } from "./normal-fleet-mutation.js";
 import { continuousPlacementMigrationOperationId } from "./placement-migrations.js";
@@ -708,6 +708,83 @@ describe("automatic Shared durable source checkpoint", () => {
     expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch + 1 });
     expect((await h.store.users.records.get(uid))?.fences.pendingNativeSchedulerRetirement).toEqual(retired);
     expect((await h.store.users.records.get(uid))?.home.homeDisk).toEqual(sourceHome);
+  });
+
+  it("prunes dropped archived project agent IDs from the user roster on fresh restore cutover", async () => {
+    const h = await sharedCheckpoint();
+    const archivedAgentId = `octogee-${slug}-proj-shelved-coach`;
+    const activeProjectAgentId = `octogee-${slug}-proj-orbit-coach`;
+    const coachAgentId = `octogee-${slug}-coach`;
+    await h.store.users.records.addAgents(uid, [coachAgentId, activeProjectAgentId, archivedAgentId]);
+    await h.store.users.agentStores.put(uid, {
+      kind: "agent", agentId: archivedAgentId, storeId: "1b7e0f4c-5c0d-4f43-9a55-0b8f1f6f2a10",
+      schema: "octogee_agent_1b7e0f4c5c0d4f43", gatewayId: fromGatewayId, generation: null, assignmentEpoch: sourceEpoch, recordedAt: now - 10,
+    });
+    const sourceRoster = [coachAgentId, activeProjectAgentId, archivedAgentId].sort();
+    await h.save(9_900, { ...schedule, agentIds: sourceRoster });
+    await h.authorizeTarget();
+    const exclusion = await h.beginExclusion();
+    expect(exclusion.excludedAgentIds).toEqual(sourceRoster);
+    const opBefore = (await h.store.journal.operations.get(operationId))!;
+    await recordAutomaticSharedSourceExclusion(h.store, { operationId, claimStartedAt: opBefore.startedAt! }, exclusion, now);
+    await h.reserve(sourceRoster);
+    const op = (await h.store.journal.operations.get(operationId))!;
+    const attempt = op.restoreAttempt!;
+    const activeRoster = [coachAgentId, activeProjectAgentId].sort();
+    await h.store.users.agentStores.delete(uid, archivedAgentId);
+    await h.store.journal.operations.patch(operationId, {
+      restoreAttempt: {
+        ...attempt,
+        freshRuntimeStoreReceipt: {
+          podUid: h.selection.target.podUid,
+          roster: activeRoster,
+          boundAt: now + 2,
+          anchors: activeRoster.map((agentId, index) => ({
+            agentId, storeId: `6b7e0f4c-5c0d-4f43-9a55-0b8f1f6f2a1${index}`, schema: `octogee_agent_6b7e0f4c5c0d4f4${index}`,
+          })),
+        },
+      },
+    });
+    await acknowledgeUserRestore({ store: h.store, now: () => new Date(now + 3) }, {
+      uid, slug, gatewayId: toGatewayId, fromGatewayId, assignmentEpoch: sourceEpoch + 1,
+      operationId, claimStartedAt: op.startedAt!, attemptId: String(attempt.attemptId),
+    });
+    expect((await h.store.users.records.get(uid))?.agents.agentIds).toEqual(activeRoster);
+    expect(await readSharedRebuildAgentIds(h.store, uid, slug)).toEqual(activeRoster);
+  });
+
+  it("does not prune the user roster when fresh receipt roster disagrees with bound anchors", async () => {
+    const h = await sharedCheckpoint();
+    const coachAgentId = `octogee-${slug}-coach`;
+    const activeProjectAgentId = `octogee-${slug}-proj-orbit-coach`;
+    const fullRoster = [coachAgentId, activeProjectAgentId].sort();
+    await h.store.users.records.addAgents(uid, fullRoster);
+    await h.save(9_900, { ...schedule, agentIds: fullRoster });
+    await h.authorizeTarget();
+    const exclusion = await h.beginExclusion();
+    const opBefore = (await h.store.journal.operations.get(operationId))!;
+    await recordAutomaticSharedSourceExclusion(h.store, { operationId, claimStartedAt: opBefore.startedAt! }, exclusion, now);
+    await h.reserve(fullRoster);
+    const op = (await h.store.journal.operations.get(operationId))!;
+    const attempt = op.restoreAttempt!;
+    await h.store.journal.operations.patch(operationId, {
+      restoreAttempt: {
+        ...attempt,
+        freshRuntimeStoreReceipt: {
+          podUid: h.selection.target.podUid,
+          roster: [coachAgentId],
+          boundAt: now + 2,
+          anchors: fullRoster.map((agentId, index) => ({
+            agentId, storeId: `7b7e0f4c-5c0d-4f43-9a55-0b8f1f6f2a1${index}`, schema: `octogee_agent_7b7e0f4c5c0d4f4${index}`,
+          })),
+        },
+      },
+    });
+    await acknowledgeUserRestore({ store: h.store, now: () => new Date(now + 3) }, {
+      uid, slug, gatewayId: toGatewayId, fromGatewayId, assignmentEpoch: sourceEpoch + 1,
+      operationId, claimStartedAt: op.startedAt!, attemptId: String(attempt.attemptId),
+    });
+    expect((await h.store.users.records.get(uid))?.agents.agentIds).toEqual(fullRoster);
   });
 
   it.each([
