@@ -739,4 +739,57 @@ describe("createGiteaGitHost — managed Gitea admin operations", () => {
       await expect(host.eraseOwner("alice", ["x"])).rejects.toThrow(/deleteRepo alice\/x failed: 500 boom/);
     });
   });
+
+  describe("issueHttpToken", () => {
+    it("mints a short-lived repository-scoped token for ws-<slug> via Sudo and prunes expired managed tokens", async () => {
+      const now = 1_700_000_000_000;
+      fetchMock
+        .mockResolvedValueOnce(res(200, [
+          { id: 10, name: `octogee-http-gw1-exp-${now - 10_000}-aaaa` },
+          { id: 11, name: `octogee-http-gw1-exp-${now + 60_000}-bbbb` },
+          { id: 12, name: "user-personal-token" },
+        ]))
+        .mockResolvedValueOnce(res(204))
+        .mockResolvedValueOnce(res(201, { id: 13, name: "octogee-http-gw1-exp-x", sha1: "tok-secret-123" }));
+
+      const issued = await host.issueHttpToken("alice", { gatewayId: "shared-blue", ttlMs: 120_000, now });
+
+      expect(issued).toEqual({
+        username: "ws-alice",
+        token: "tok-secret-123",
+        authorizationHeader: `Basic ${Buffer.from("ws-alice:tok-secret-123", "utf8").toString("base64")}`,
+        remoteBaseUrl: "http://gitea.test:3000",
+        expiresAt: now + 120_000,
+      });
+      expect(callsTo(fetchMock)).toEqual([
+        { method: "GET", url: `${BASE}/users/ws-alice/tokens`, body: undefined },
+        { method: "DELETE", url: `${BASE}/users/ws-alice/tokens/10`, body: undefined },
+        {
+          method: "POST",
+          url: `${BASE}/users/ws-alice/tokens`,
+          body: {
+            name: expect.stringMatching(/^octogee-http-[a-f0-9]{12}-exp-1700000120000-[a-f0-9]{8}$/),
+            scopes: ["write:repository"],
+          },
+        },
+      ]);
+      for (const call of fetchMock.mock.calls) {
+        expect(call[1].headers.Sudo).toBe("ws-alice");
+        expect(call[1].headers.Authorization).toBe("token admin-tok");
+      }
+    });
+
+    it("rejects an invalid gatewayId before touching Gitea", async () => {
+      await expect(host.issueHttpToken("alice", { gatewayId: "../evil" })).rejects.toThrow(/gatewayId/i);
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+    it("fails loud when Gitea omits sha1 in the token creation response", async () => {
+      fetchMock
+        .mockResolvedValueOnce(res(200, []))
+        .mockResolvedValueOnce(res(201, { id: 14, name: "tok" }));
+
+      await expect(host.issueHttpToken("alice", { gatewayId: "shared-blue" })).rejects.toThrow(/issue-http-token/);
+    });
+  });
 });

@@ -163,7 +163,7 @@ describe("gitExec argv semantics (no shell)", () => {
       expect(execFileSync("git", ["config", "--file", path.join(trustedGitDir, "config"), "remote.origin.url"], {
         encoding: "utf8",
         env: process.env,
-      }).trim()).toBe("git@gitea.test:alice/workspace.git");
+      }).trim()).toBe("https://gitea.test/alice/workspace.git");
       expect(() => execFileSync(
         "git",
         ["config", "--file", path.join(trustedGitDir, "config"), "remote.origin.pushurl"],

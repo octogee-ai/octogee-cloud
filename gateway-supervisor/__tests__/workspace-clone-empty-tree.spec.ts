@@ -27,7 +27,7 @@ vi.mock("child_process", async (importOriginal) => {
     ...actual,
     execFileSync: ((file: string, args: string[], options: object) => {
       if (file !== "/usr/bin/git" || !origin.path) return actual.execFileSync(file, args, options);
-      const remote = `git@gitea.test:${workspaceGiteaOrg("walter")}/${workspaceRepoName()}.git`;
+      const remote = `https://gitea.test/${workspaceGiteaOrg("walter")}/${workspaceRepoName()}.git`;
       const local = [
         "-c", `url.${origin.path}.insteadOf=${remote}`,
         ...args.map(arg => arg === "protocol.file.allow=never" ? "protocol.file.allow=always" : arg),

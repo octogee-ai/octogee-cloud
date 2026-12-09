@@ -3087,32 +3087,24 @@ describe("withGitKeyResync — the key resync that starts with the reconcile", (
     return { usersDir, adapter, registered, marker: { file: path.join(usersDir, "prestop-started"), podId: "pod-a" } };
   }
 
-  it("resyncs a user whose move here was activated a minute ago on the next pass, and leaves a user who is mid-import or not mount-observed alone", async () => {
+  it("returns startReconcile directly without scheduling SSH key resync passes", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "clearTimeout", "clearInterval", "Date"] });
     try {
-      const slugs = ["activated", "importing", "settled", "unmarked"];
-      const { usersDir, adapter, registered, marker } = podWithUsers(slugs);
-      writeMountedMarker(usersDir, "settled");
-      writeMountedMarker(usersDir, "importing");
-      writeMigratingInPin(usersDir, "importing");
-      writeMigratingInPin(usersDir, "activated");
-      writeMountedMarker(usersDir, "activated");
-      vi.setSystemTime(Date.now() + 60_000);
+      const slugs = ["activated", "settled"];
+      const { adapter, registered, marker } = podWithUsers(slugs);
       const stopReconcile = vi.fn();
       const startReconcile = vi.fn(() => stopReconcile);
 
-      const stop = withGitKeyResync(startReconcile, adapter, settledRoster(slugs), marker)();
+      const wrapped = withGitKeyResync(startReconcile, adapter, settledRoster(slugs), marker);
+      expect(wrapped).toBe(startReconcile);
 
+      const stop = wrapped();
       expect(startReconcile).toHaveBeenCalledOnce();
-      expect(isMigratingInPinned(usersDir, "activated", MIGRATING_IN_PIN_TTL_MS)).toBe(true);
-      await vi.advanceTimersByTimeAsync(GIT_KEY_RESYNC_INTERVAL_MS);
-      expect(registered).toEqual(["activated", "settled"]);
+      await vi.advanceTimersByTimeAsync(GIT_KEY_RESYNC_INTERVAL_MS * 2);
+      expect(registered).toEqual([]);
 
       stop();
       expect(stopReconcile).toHaveBeenCalledOnce();
-      registered.length = 0;
-      await vi.advanceTimersByTimeAsync(GIT_KEY_RESYNC_INTERVAL_MS * 2);
-      expect(registered).toEqual([]);
     } finally {
       vi.useRealTimers();
     }

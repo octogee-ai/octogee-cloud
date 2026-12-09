@@ -3,24 +3,51 @@ import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
+import type { ChatOutputs, UserProvisioning } from "@octogee/shared/types/provisioning-service";
 import { NO_BROKER_RECORDS, type BrokerRecords } from "../lib/broker-records.js";
 import { RecordingDocuments } from "../test-helpers/recording-documents.js";
-import { createFleetBrokerRoutes } from "./fleet-broker/index.js";
-
-const provisionSteps = vi.hoisted(() => ({
-  noProvisioningProjection: { name: "none" },
-  buildProvisioningContext: vi.fn((uid: string) => ({ uid, slug: "alice" })),
-  markProvisioningComplete: vi.fn(async () => undefined),
-  provisionMattermost: vi.fn(async () => ({ "mattermost.userId": "mm-alice" })),
-}));
-vi.mock("@octogee/core/provisionSteps", () => provisionSteps);
-const channelHost = vi.hoisted(() => ({ host: { name: "mattermost" } }));
-vi.mock("@octogee/core/channel-host", () => ({ mattermostChannelHostFromEnv: () => channelHost.host }));
+import { createFleetBrokerRoutes, type ProvisioningServiceReader } from "./fleet-broker/index.js";
 
 const GATEWAY_ID = "shared-blue";
-const MM_UPDATE = { "mattermost.userId": "mm-alice" };
+const CHAT: ChatOutputs = {
+  userId: "mm-alice",
+  teamId: "team-alice",
+  channels: { general: "ch-general", agent: "ch-agent" },
+  agentBotUserId: "bot-alice",
+};
+const RESOURCE: UserProvisioning = {
+  uid: "uid-alice",
+  generation: 1,
+  resourceVersion: "4",
+  spec: {
+    slug: "alice",
+    displayName: { first: "Alice", last: "" },
+    email: "alice@example.test",
+    avatarUrl: null,
+    chat: { teamDisplayName: "Alice", defaultAgent: { enabled: true } },
+    git: { repositories: ["workspace", "project-coaches"], systemConfigRepository: true },
+    agentIds: ["octogee-alice-coach"],
+  },
+  status: {
+    observedGeneration: 1,
+    conditions: [
+      { type: "ChatReady", status: "True", reason: "Converged", message: "", lastTransitionTime: "2026-11-15T18:00:00Z", observedGeneration: 1 },
+      { type: "GitReady", status: "True", reason: "Converged", message: "", lastTransitionTime: "2026-11-15T18:00:00Z", observedGeneration: 1 },
+    ],
+    outputs: { chat: CHAT, credentials: ["agent-chat-token", "user-chat-token"] },
+    work: { state: "idle", attempts: 1, nextAttemptAt: null, lastAttemptAt: null },
+  },
+};
 
-function server(provisioningProjection?: object) {
+function stubProvisioningService(): ProvisioningServiceReader {
+  return {
+    chat: vi.fn(async () => ({ ready: true as const, value: { slug: "alice", chat: CHAT, resource: RESOURCE } })),
+    git: vi.fn(async () => ({ ready: true as const, value: undefined })),
+    agentChatToken: vi.fn(async () => ({ ready: true as const, value: "service-agent-token" })),
+  };
+}
+
+function server(opts: { provisioningProjection?: object; provisioningService?: ProvisioningServiceReader | null } = {}) {
   const documents = new RecordingDocuments({
     "users/uid-alice": { username: "alice", provisioning: { openclaw: { gatewayId: GATEWAY_ID, slug: "alice" } } },
   });
@@ -38,78 +65,49 @@ function server(provisioningProjection?: object) {
     store: createDocumentFixtureStore(documents),
     records,
     renderAvatar: async () => Buffer.alloc(0),
-    ...(provisioningProjection ? { provisioningProjection: provisioningProjection as never } : {}),
+    provisioningService: opts.provisioningService === undefined ? stubProvisioningService() : opts.provisioningService,
+    ...(opts.provisioningProjection ? { provisioningProjection: opts.provisioningProjection as never } : {}),
   }));
   return app;
 }
 
-async function completeProvisioning(app: express.Express) {
-  await request(app)
-    .post("/internal/fleet/set-mattermost-fields")
-    .send({ gatewayId: GATEWAY_ID, uid: "uid-alice", mmUpdate: MM_UPDATE })
-    .expect(204);
-}
+describe("POST /internal/fleet/provision-mattermost and set-mattermost-fields single-owner provisioning", () => {
+  it("refuses with 409 when provisioning-service is not configured (no legacy in-band fallback)", async () => {
+    const app = server({ provisioningService: null });
 
-describe("POST /internal/fleet/set-mattermost-fields provisioning projection", () => {
-  it("records provisioning in platform state alone when no product projection is installed", async () => {
-    provisionSteps.markProvisioningComplete.mockClear();
+    const mm = await request(app)
+      .post("/internal/fleet/provision-mattermost")
+      .send({ gatewayId: GATEWAY_ID, uid: "uid-alice" })
+      .expect(409);
+    expect(mm.body).toEqual({ error: "provisioning_service_not_configured" });
 
-    await completeProvisioning(server());
-
-    expect(provisionSteps.markProvisioningComplete).toHaveBeenCalledWith(
-      { uid: "uid-alice", slug: "alice" },
-      MM_UPDATE,
-      ["octogee-alice-coach"],
-      provisionSteps.noProvisioningProjection,
-    );
+    const setFields = await request(app)
+      .post("/internal/fleet/set-mattermost-fields")
+      .send({ gatewayId: GATEWAY_ID, uid: "uid-alice", mmUpdate: { "mattermost.userId": "mm-alice" } })
+      .expect(409);
+    expect(setFields.body).toEqual({ error: "provisioning_service_not_configured" });
   });
 
-  it("hands the installed product projection to the provisioning steps", async () => {
-    provisionSteps.markProvisioningComplete.mockClear();
-    const projection = { name: "product" };
+  it("reads stored Mattermost channel names from the installed product projection", async () => {
+    const storedMattermostNames = vi.fn(async () => ({ username: "alice", coachChannelName: "custom-octo-channel" }));
+    const app = server({
+      provisioningProjection: {
+        storedMattermostNames,
+        systemConfig: async () => undefined,
+        user: async () => undefined,
+        workspace: async () => undefined,
+        channel: async () => undefined,
+        agent: async () => undefined,
+        workspaceEntry: async () => undefined,
+      },
+    });
 
-    await completeProvisioning(server(projection));
-
-    expect(provisionSteps.markProvisioningComplete).toHaveBeenCalledWith(
-      { uid: "uid-alice", slug: "alice" },
-      MM_UPDATE,
-      ["octogee-alice-coach"],
-      projection,
-    );
-  });
-});
-
-describe("POST /internal/fleet/provision-mattermost provisioning projection", () => {
-  async function provision(app: express.Express) {
     const response = await request(app)
       .post("/internal/fleet/provision-mattermost")
       .send({ gatewayId: GATEWAY_ID, uid: "uid-alice" })
       .expect(200);
-    expect(response.body).toEqual({ mmUpdate: MM_UPDATE });
-  }
 
-  it("reads no product names when no product projection is installed", async () => {
-    provisionSteps.provisionMattermost.mockClear();
-
-    await provision(server());
-
-    expect(provisionSteps.provisionMattermost).toHaveBeenCalledWith(
-      { uid: "uid-alice", slug: "alice" },
-      channelHost.host,
-      provisionSteps.noProvisioningProjection,
-    );
-  });
-
-  it("hands the installed product projection to Mattermost provisioning", async () => {
-    provisionSteps.provisionMattermost.mockClear();
-    const projection = { name: "product" };
-
-    await provision(server(projection));
-
-    expect(provisionSteps.provisionMattermost).toHaveBeenCalledWith(
-      { uid: "uid-alice", slug: "alice" },
-      channelHost.host,
-      projection,
-    );
+    expect(storedMattermostNames).toHaveBeenCalledWith("uid-alice", "alice");
+    expect(response.body.mmUpdate["mattermost.channelName"]).toBe("custom-octo-channel");
   });
 });

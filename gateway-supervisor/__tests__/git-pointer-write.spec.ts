@@ -55,24 +55,9 @@ it("rejects a noncanonical key owner before creating a key directory", () => {
   expect(fs.existsSync(path.join(paths.root, "outside"))).toBe(false);
 });
 
-it("creates and reuses a keypair for a canonical owner", () => {
-  const publicKey = generateUserSshKey("alice");
-  expect(publicKey).toMatch(/^ssh-ed25519 .* octogee-alice@gateway$/u);
-  expect(generateUserSshKey("alice")).toBe(publicKey);
-});
-
-it("restores private modes on a reused keypair that a volume group walk loosened", () => {
-  const publicKey = generateUserSshKey("alice");
-  const keyDir = path.join(paths.root, "keys", "alice");
-  const keyPath = path.join(keyDir, "id_ed25519");
-  fs.chmodSync(keyDir, 0o2770);
-  fs.chmodSync(keyPath, 0o660);
-  fs.chmodSync(`${keyPath}.pub`, 0o664);
-
-  expect(generateUserSshKey("alice")).toBe(publicKey);
-  expect(fs.statSync(keyDir).mode & 0o7777).toBe(0o700);
-  expect(fs.statSync(keyPath).mode & 0o7777).toBe(0o600);
-  expect(fs.statSync(`${keyPath}.pub`).mode & 0o7777).toBe(0o644);
+it("does not generate SSH keypairs on disk for a canonical owner (HTTP auth replaced per-pod SSH keys)", () => {
+  expect(generateUserSshKey("alice")).toBe("");
+  expect(fs.existsSync(path.join(paths.root, "keys", "alice"))).toBe(false);
 });
 
 describe("user Git pointer replacement", () => {
@@ -99,7 +84,7 @@ describe("user Git pointer replacement", () => {
     expect(git(["status", "--porcelain"])).toBe("");
     expect(fs.lstatSync(pointer).isSymbolicLink()).toBe(false);
     expect(fs.readFileSync(pointer, "utf8")).toBe(`gitdir: ${metadata}\n`);
-    expect(git(["remote", "get-url", "origin"])).toBe("git@gitea.test:alice/workspace.git");
+    expect(git(["remote", "get-url", "origin"])).toBe("https://gitea.test/alice/workspace.git");
   });
 
   it("preserves a regular file at the former temporary pathname", () => {

@@ -3,14 +3,16 @@ import { randomUUID } from "node:crypto";
 import * as fs from "fs";
 import * as path from "path";
 import {
-  log, GIT_API_URL, GIT_SSH_HOST,
+  log, GIT_API_URL,
   OPENCLAW_DIR, CUSTOMERS_DIR, CUSTOMER_KEYS_DIR,
 } from "./config.js";
 import {
   workspaceGiteaOrg, workspaceRepoName, projectRepoName, systemConfigRepoName,
 } from "./gitea-naming.js";
-import { brokeredGitHost } from "./gitea-admin-broker-client.js";
-import { recordServiceGitKeyHolder } from "./service-git-key-holder.js";
+import {
+  brokeredGitHost,
+  type GiteaHttpToken,
+} from "./gitea-admin-broker-client.js";
 import { cloneGithubProjectViaBroker } from "./github-project-clone-broker.js";
 import { replaceFileAtomically, seedFileAtomically } from "./atomic-file.js";
 import { MANIFEST_OBJECT_SUFFIX } from "@octogee/core/workspace-manifest";
@@ -63,6 +65,7 @@ export interface UserGitRefreshDeps {
   giteaRepoName?: string;
   giteaRepoId?: number | null;
   githubToken?: string | null;
+  giteaToken?: GiteaHttpToken | null;
 }
 
 export function setRepoSshCommand(
@@ -86,7 +89,7 @@ export function setRepoSshCommand(
       kind: "gitea",
       repoName: systemConfigRepoName(),
       repositoryId: null,
-      remoteUrl: sshRemoteUrl(workspaceGiteaOrg(slug), systemConfigRepoName()),
+      remoteUrl: giteaHttpRemoteUrl(workspaceGiteaOrg(slug), systemConfigRepoName()),
     });
     return;
   }
@@ -227,7 +230,7 @@ function giteaSource(slug: string, repoName: string, repositoryId: number | null
     kind: "gitea",
     repoName,
     repositoryId,
-    remoteUrl: sshRemoteUrl(workspaceGiteaOrg(slug), repoName),
+    remoteUrl: giteaHttpRemoteUrl(workspaceGiteaOrg(slug), repoName),
   };
 }
 
@@ -372,13 +375,19 @@ function quarantineUserGitEntry(source: string, identity: UserGitIdentity): void
   }
 }
 
+function cachedGiteaHttpToken(slug: string): GiteaHttpToken | null {
+  return brokeredGitHost.cachedHttpToken ? brokeredGitHost.cachedHttpToken(slug) : null;
+}
+
 function userGitEnvironmentForRefresh(
   slug: string,
   githubToken?: string | null,
+  giteaToken?: GiteaHttpToken | null,
 ): NodeJS.ProcessEnv {
+  const effectiveGiteaToken = giteaToken ?? cachedGiteaHttpToken(slug);
   return {
     ...sanitizedGitProcessEnvironment(),
-    ...githubCloneCredentialEnv(githubToken),
+    ...combinedGitCredentialEnv(effectiveGiteaToken, githubToken),
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_SYSTEM: "/dev/null",
     GIT_CONFIG_GLOBAL: "/dev/null",
@@ -390,7 +399,6 @@ function userGitEnvironmentForRefresh(
     GIT_PAGER: "cat",
     GIT_PROTOCOL_FROM_USER: "0",
     GIT_OPTIONAL_LOCKS: "0",
-    GIT_SSH_COMMAND: `/usr/bin/ssh -i "${userSshKeyPath(slug)}" -F /home/node/.ssh/config -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR`,
   };
 }
 
@@ -400,6 +408,7 @@ function runFreshUserGit(
   slug: string,
   argv: string[],
   githubToken?: string | null,
+  giteaToken?: GiteaHttpToken | null,
 ): string {
   return execFileSync(
     GIT_BINARY,
@@ -416,7 +425,7 @@ function runFreshUserGit(
       cwd: repoDir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
-      env: userGitEnvironmentForRefresh(slug, githubToken),
+      env: userGitEnvironmentForRefresh(slug, githubToken, giteaToken),
     },
   ).trim();
 }
@@ -437,7 +446,7 @@ function initializeFreshUserGit(
       {
         cwd: repoDir,
         stdio: ["ignore", "pipe", "pipe"],
-        env: userGitEnvironmentForRefresh(identity.slug, deps.githubToken),
+        env: userGitEnvironmentForRefresh(identity.slug, deps.githubToken, deps.giteaToken),
       },
     );
     writeCanonicalGitConfig(staging, identity.slug, source);
@@ -447,7 +456,7 @@ function initializeFreshUserGit(
       "--prune",
       "origin",
       "+refs/heads/*:refs/remotes/origin/*",
-    ], deps.githubToken);
+    ], deps.githubToken, deps.giteaToken);
     if (!enforceWorkspaceRepoSizeLimit(staging, `${identity.slug}/${identity.repoName}`)) {
       throw new Error(`[git] repository pack size exceeds limit (${workspaceRepoMaxBytes()} bytes)`);
     }
@@ -724,38 +733,7 @@ export function removePersistedRepoSshCommand(repoDir: string): void {
 
 export function generateUserSshKey(slug: string): string {
   if (!isValidUsername(slug)) throw new Error("Invalid SSH key owner");
-  const keyDir = path.join(CUSTOMER_KEYS_DIR, slug);
-  const keyPath = path.join(keyDir, "id_ed25519");
-  const pubPath = keyPath + ".pub";
-
-  if (fs.existsSync(keyPath)) {
-    restrictUserSshKeyModes(keyDir, keyPath, pubPath);
-    log(`[git] SSH key already exists for ${slug}`);
-    return fs.readFileSync(pubPath, "utf-8").trim();
-  }
-
-  const pubKey = generateKeyPair(keyDir, slug);
-  log(`[git] SSH keypair generated for ${slug}`);
-  return pubKey;
-}
-
-function generateKeyPair(keyDir: string, slug: string): string {
-  const keyPath = path.join(keyDir, "id_ed25519");
-  const pubPath = keyPath + ".pub";
-  fs.mkdirSync(keyDir, { recursive: true });
-  execFileSync("/usr/bin/ssh-keygen", ["-t", "ed25519", "-N", "", "-f", keyPath, "-C", `octogee-${slug}@gateway`, "-q"], {
-    stdio: "pipe",
-  });
-  restrictUserSshKeyModes(keyDir, keyPath, pubPath);
-  return fs.readFileSync(pubPath, "utf-8").trim();
-}
-
-function restrictUserSshKeyModes(keyDir: string, keyPath: string, pubPath: string): void {
-  /* eslint-disable sonarjs/file-permissions -- restrictive (private key dir), correct */
-  fs.chmodSync(keyDir, 0o700);
-  fs.chmodSync(keyPath, 0o600);
-  fs.chmodSync(pubPath, 0o644);
-  /* eslint-enable sonarjs/file-permissions */
+  return "";
 }
 
 export interface PreparedServiceGitKey {
@@ -766,22 +744,7 @@ export interface PreparedServiceGitKey {
 export function prepareServiceGitKey(slug: string, holder: string): PreparedServiceGitKey {
   if (!isValidUsername(slug)) throw new Error("Invalid SSH key owner");
   if (!holder) throw new Error("A service git key needs the holder");
-  const keyDir = path.join(CUSTOMER_KEYS_DIR, slug);
-  const keyPath = path.join(keyDir, "id_ed25519");
-  const registered = () => recordServiceGitKeyHolder(slug, holder);
-  if (fs.existsSync(keyPath)) {
-    const onDisk = readLocalUserPubKey(slug);
-    if (onDisk === null) throw new Error(`[git] ${slug}: a private key is on disk but its public key cannot be read; leaving it in place`);
-    restrictUserSshKeyModes(keyDir, keyPath, `${keyPath}.pub`);
-    return { publicKey: onDisk, registered };
-  }
-  if (fs.existsSync(keyDir)) {
-    fs.rmSync(keyDir, { recursive: true, force: true });
-    log(`[git] ${slug}: the key directory held no private key; replaced it. The registration that follows under this pod's holder replaces whatever it had registered`);
-  }
-  const publicKey = generateKeyPair(keyDir, slug);
-  log(`[git] ${slug}: generated a key for registration through the provisioning service`);
-  return { publicKey, registered };
+  return { publicKey: "", registered: () => undefined };
 }
 
 export function readLocalUserPubKey(slug: string): string | null {
@@ -812,19 +775,46 @@ export function listLocalUserPubKeys(): LocalUserPubKey[] {
     .sort((a, b) => a.slug.localeCompare(b.slug));
 }
 
-function sshRemoteUrl(org: string, repoName: string): string {
-  return `git@${GIT_SSH_HOST}:${org}/${repoName}.git`;
+export function giteaHttpOrigin(): string {
+  const raw = process.env.GITEA_URL?.trim() || GIT_API_URL;
+  const parsed = new URL(raw);
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error("[git] invalid Gitea HTTP URL configuration");
+  }
+  return parsed.origin;
+}
+
+export function giteaHttpRemoteUrl(org: string, repoName: string): string {
+  return `${giteaHttpOrigin()}/${org}/${repoName}.git`;
 }
 
 function githubHttpsRemoteUrl(owner: string, repo: string): string {
   return `https://github.com/${owner}/${repo}.git`;
 }
 
+async function ensureGiteaHttpTokenForOp(slug: string): Promise<GiteaHttpToken | null> {
+  if (typeof brokeredGitHost.ensureHttpToken === "function") {
+    return brokeredGitHost.ensureHttpToken(slug);
+  }
+  if (typeof brokeredGitHost.issueHttpToken === "function") {
+    return brokeredGitHost.issueHttpToken(slug);
+  }
+  return null;
+}
+
+function redactGitLogSecrets(text: string): string {
+  return text
+    .replace(/x-access-token:[^\s@]+/g, "x-access-token:***")
+    .replace(/\bBasic [A-Za-z0-9+/=]+/g, "Basic ***")
+    .replace(/\bBearer [^\s"'|]+/g, "Bearer ***");
+}
+
 export function gitExec(
   cwd: string,
   argv: string[],
-  sshKeyPath?: string,
+  _sshKeyPath?: string,
   githubToken?: string | null,
+  giteaToken?: GiteaHttpToken | null,
 ): string | null {
   try {
     const command = argv[0];
@@ -835,9 +825,12 @@ export function gitExec(
         return null;
       }
     }
+    const userIdentity = userGitIdentity(cwd);
+    const effectiveGiteaToken = giteaToken
+      ?? (userIdentity ? cachedGiteaHttpToken(userIdentity.slug) : null);
     const env: Record<string, string | undefined> = {
       ...sanitizedGitProcessEnvironment(),
-      ...githubCloneCredentialEnv(githubToken),
+      ...combinedGitCredentialEnv(effectiveGiteaToken, githubToken),
       GIT_CONFIG_NOSYSTEM: "1",
       GIT_CONFIG_SYSTEM: "/dev/null",
       GIT_CONFIG_GLOBAL: "/dev/null",
@@ -850,13 +843,6 @@ export function gitExec(
       GIT_PROTOCOL_FROM_USER: "0",
       GIT_OPTIONAL_LOCKS: "0",
     };
-    const userIdentity = userGitIdentity(cwd);
-    const effectiveSshKeyPath = sshKeyPath ?? (
-      userIdentity ? userSshKeyPath(userIdentity.slug) : undefined
-    );
-    if (effectiveSshKeyPath) {
-      env.GIT_SSH_COMMAND = `ssh -i "${effectiveSshKeyPath}" -F /home/node/.ssh/config -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR`;
-    }
     const gitDir = trustedGitDir(cwd);
     const repositoryArgs = gitDir && !["config", "init", "clone"].includes(command ?? "")
       ? ["--git-dir", gitDir, "--work-tree", cwd]
@@ -876,8 +862,8 @@ export function gitExec(
     const detail =
       [execErrStderr(err), execErrStdout(err)].filter(Boolean).join(" | ") || errMessage(err);
     const code = execErrCode(err);
-    const safeArgs = argv.join(" ").replace(/x-access-token:[^\s@]+/g, "x-access-token:***");
-    const safeDetail = detail.replace(/x-access-token:[^\s@]+/g, "x-access-token:***");
+    const safeArgs = redactGitLogSecrets(argv.join(" "));
+    const safeDetail = redactGitLogSecrets(detail);
     log(`⚠ [git] exec failed: git ${safeArgs} → code=${code ?? "?"} ${safeDetail}`);
     return null;
   }
@@ -892,8 +878,9 @@ const GIT_HARDENING_ARGS = [
   "-c", "commit.gpgSign=false",
   "-c", "tag.gpgSign=false",
   "-c", `gpg.program=${DISABLED_EXECUTABLE}`,
+  "-c", "http.followRedirects=false",
   "-c", "protocol.allow=never",
-  "-c", "protocol.ssh.allow=always",
+  "-c", "protocol.http.allow=always",
   "-c", "protocol.https.allow=always",
   "-c", "protocol.file.allow=never",
   "-c", "protocol.ext.allow=never",
@@ -1011,9 +998,9 @@ export async function removePartialWorkspace(slug: string): Promise<void> {
   }
 }
 
-function cloneWorkspaceIntoNewDir(dest: string, slug: string, remote: string, sshKey: string): boolean {
+function cloneWorkspaceIntoNewDir(dest: string, slug: string, remote: string, giteaToken: GiteaHttpToken | null): boolean {
   assertNonSymlinkUserWorkspacePaths(dest);
-  if (gitExec(path.dirname(dest), ["clone", remote, slug], sshKey) === null) {
+  if (gitExec(path.dirname(dest), ["clone", remote, slug], undefined, null, giteaToken) === null) {
     log(`⚠ [git] Clone failed for ${slug}`);
     fs.rmSync(dest, { recursive: true, force: true });
     return false;
@@ -1025,11 +1012,11 @@ function cloneWorkspaceIntoNewDir(dest: string, slug: string, remote: string, ss
   return true;
 }
 
-function cloneWorkspaceIntoExistingDir(dest: string, slug: string, remote: string, sshKey: string): boolean {
+function cloneWorkspaceIntoExistingDir(dest: string, slug: string, remote: string, giteaToken: GiteaHttpToken | null): boolean {
   assertNonSymlinkUserWorkspacePaths(dest);
   const staging = path.join(dest, `.workspace-clone-${randomUUID()}`);
   try {
-    if (gitExec(dest, ["clone", remote, path.basename(staging)], sshKey) === null) {
+    if (gitExec(dest, ["clone", remote, path.basename(staging)], undefined, null, giteaToken) === null) {
       log(`⚠ [git] Clone failed for ${slug}`);
       return false;
     }
@@ -1055,17 +1042,18 @@ export async function cloneWorkspaceRepo(slug: string, _repoUrl?: string): Promi
 
   if (repositoryMetadataExists(dest)) {
     if (restoreEmptiedWorkspaceTree(dest, slug) === null) return false;
-    setRepoSshCommand(dest, slug);
+    let giteaToken: GiteaHttpToken | null = null;
+    try {
+      giteaToken = await ensureGiteaHttpTokenForOp(slug);
+    } catch (err: unknown) {
+      log(`⚠ [git] Gitea HTTP token fetch failed for ${slug}: ${errMessage(err)}`);
+    }
+    setRepoSshCommand(dest, slug, { giteaToken });
     return true;
   }
 
   const org = workspaceGiteaOrg(slug);
   const repoName = workspaceRepoName();
-  const sshKey = userSshKeyPath(slug);
-  if (!fs.existsSync(sshKey)) {
-    log(`⚠ [git] Cannot clone ${slug} — per-user SSH key missing (registered before clone in the mount flow)`);
-    return false;
-  }
 
   let exists: boolean;
   try {
@@ -1079,16 +1067,24 @@ export async function cloneWorkspaceRepo(slug: string, _repoUrl?: string): Promi
     return false;
   }
 
-  const remote = sshRemoteUrl(org, repoName);
+  let giteaToken: GiteaHttpToken | null;
+  try {
+    giteaToken = await ensureGiteaHttpTokenForOp(slug);
+  } catch (err: unknown) {
+    log(`⚠ [git] Gitea HTTP token fetch failed for ${slug}: ${errMessage(err)}`);
+    return false;
+  }
+
+  const remote = giteaHttpRemoteUrl(org, repoName);
   const cloned = fs.existsSync(dest)
-    ? cloneWorkspaceIntoExistingDir(dest, slug, remote, sshKey)
-    : cloneWorkspaceIntoNewDir(dest, slug, remote, sshKey);
+    ? cloneWorkspaceIntoExistingDir(dest, slug, remote, giteaToken)
+    : cloneWorkspaceIntoNewDir(dest, slug, remote, giteaToken);
   if (!cloned) return false;
 
   gitExec(dest, ["config", "user.email", `${slug}@octogee.com`]);
   gitExec(dest, ["config", "user.name", `Octo (${slug})`]);
 
-  setRepoSshCommand(dest, slug);
+  setRepoSshCommand(dest, slug, { giteaToken });
 
   log(`[git] ✅ Cloned ${org}/${repoName} → customers/${slug}/`);
   return true;
@@ -1505,11 +1501,6 @@ async function cloneGiteaProjectRepo(
 ): Promise<boolean> {
   const { giteaRepoName, giteaRepoId } = repository;
   const org = workspaceGiteaOrg(slug);
-  const sshKey = userSshKeyPath(slug);
-  if (!fs.existsSync(sshKey)) {
-    log(`⚠ [git] Cannot clone ${slug}/${projectSlug} — per-user SSH key missing`);
-    return false;
-  }
 
   let exists: boolean;
   try {
@@ -1523,18 +1514,26 @@ async function cloneGiteaProjectRepo(
     return false;
   }
 
+  let giteaToken: GiteaHttpToken | null;
+  try {
+    giteaToken = await ensureGiteaHttpTokenForOp(slug);
+  } catch (err: unknown) {
+    log(`⚠ [git] Gitea HTTP token fetch failed for ${slug}/${projectSlug}: ${errMessage(err)}`);
+    return false;
+  }
+
   const cloned = checkoutProjectRepo({
     dest,
     projectSlug,
     label: `${slug}/${projectSlug}`,
-    remoteUrl: sshRemoteUrl(org, giteaRepoName),
-    sshKey,
+    remoteUrl: giteaHttpRemoteUrl(org, giteaRepoName),
+    giteaToken,
     runGit,
   });
   if (!cloned) return false;
 
   setProjectCommitIdentity(dest, slug, runGit);
-  prepareRepository(dest, slug, { giteaRepoName, giteaRepoId });
+  prepareRepository(dest, slug, { giteaRepoName, giteaRepoId, giteaToken });
 
   log(`[git] ✅ Cloned ${org}/${giteaRepoName} → customers/${slug}/projects/${projectSlug}/`);
   return true;
@@ -1741,6 +1740,8 @@ function sanitizedGitProcessEnvironment(
       || key === "GH_ENTERPRISE_TOKEN"
       || key === "GITHUB_ENTERPRISE_TOKEN"
       || key === GITHUB_CLONE_TOKEN_ENV
+      || key === "OCTOGEE_GITEA_HTTP_TOKEN"
+      || key === "OCTOGEE_GITEA_HTTP_AUTH_HEADER"
       || key === "GIT_CONFIG"
       || key === "GIT_CONFIG_COUNT"
       || key === "GIT_CONFIG_PARAMETERS"
@@ -1749,6 +1750,47 @@ function sanitizedGitProcessEnvironment(
       delete env[key];
     }
   }
+  return env;
+}
+
+export function giteaHttpCredentialEnv(
+  token: GiteaHttpToken | null | undefined,
+): Record<string, string> | undefined {
+  if (!token) return undefined;
+  return {
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: `http.${token.remoteBaseUrl}.extraHeader`,
+    GIT_CONFIG_VALUE_0: `Authorization: ${token.authorizationHeader}`,
+    GIT_CONFIG_KEY_1: "http.followRedirects",
+    GIT_CONFIG_VALUE_1: "false",
+  };
+}
+
+function combinedGitCredentialEnv(
+  giteaToken: GiteaHttpToken | null | undefined,
+  githubToken: string | null | undefined,
+): Record<string, string> | undefined {
+  const entries: Array<[string, string]> = [];
+  const env: Record<string, string> = {};
+  if (giteaToken) {
+    entries.push([`http.${giteaToken.remoteBaseUrl}.extraHeader`, `Authorization: ${giteaToken.authorizationHeader}`]);
+    entries.push(["http.followRedirects", "false"]);
+  }
+  if (githubToken) {
+    entries.push(["credential.helper", ""]);
+    entries.push([
+      "credential.https://github.com.helper",
+      `!f() { test "$1" = get && printf 'username=x-access-token\\npassword=%s\\n' ` +
+      `"$${GITHUB_CLONE_TOKEN_ENV}"; }; f`,
+    ]);
+    env[GITHUB_CLONE_TOKEN_ENV] = githubToken;
+  }
+  if (entries.length === 0) return undefined;
+  env.GIT_CONFIG_COUNT = String(entries.length);
+  entries.forEach(([key, value], index) => {
+    env[`GIT_CONFIG_KEY_${index}`] = key;
+    env[`GIT_CONFIG_VALUE_${index}`] = value;
+  });
   return env;
 }
 
@@ -1788,6 +1830,7 @@ interface ProjectCheckout {
   remoteUrl: string;
   sshKey?: string;
   githubToken?: string | null;
+  giteaToken?: GiteaHttpToken | null;
   runGit: GitRunner;
   replaceExisting?: boolean;
   quarantineRoot?: string;
@@ -1801,6 +1844,7 @@ function checkoutProjectRepo(checkout: ProjectCheckout): boolean {
     remoteUrl,
     sshKey,
     githubToken,
+    giteaToken,
     runGit,
     replaceExisting,
     quarantineRoot,
@@ -1812,7 +1856,7 @@ function checkoutProjectRepo(checkout: ProjectCheckout): boolean {
     ? projectCloneStaging(parent, projectSlug)
     : dest;
 
-  const result = runGit(parent, ["clone", remoteUrl, cloneDir], sshKey, githubToken);
+  const result = runGit(parent, ["clone", remoteUrl, cloneDir], sshKey, githubToken, giteaToken);
   if (result === null) {
     log(`⚠ [git] Clone failed for ${label}`);
     fs.rmSync(cloneDir, { recursive: true, force: true });
@@ -1892,6 +1936,7 @@ function runWorkspaceBootstrapGit(
   gitDir: string,
   slug: string,
   argv: string[],
+  giteaToken?: GiteaHttpToken | null,
 ): string | null {
   try {
     return execFileSync(GIT_BINARY, [
@@ -1907,12 +1952,12 @@ function runWorkspaceBootstrapGit(
       cwd: defaultAgentDir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
-      env: userGitEnvironmentForRefresh(slug),
+      env: userGitEnvironmentForRefresh(slug, null, giteaToken),
     }).trim();
   } catch (err: unknown) {
     const detail =
       [execErrStderr(err), execErrStdout(err)].filter(Boolean).join(" | ") || errMessage(err);
-    log(`⚠ [git] workspace bootstrap failed: git ${argv.join(" ")} → ${detail}`);
+    log(`⚠ [git] workspace bootstrap failed: git ${redactGitLogSecrets(argv.join(" "))} → ${redactGitLogSecrets(detail)}`);
     return null;
   }
 }
@@ -1921,6 +1966,7 @@ function pushWorkspaceBootstrap(
   defaultAgentDir: string,
   slug: string,
   originUrl: string,
+  giteaToken: GiteaHttpToken | null,
 ): boolean {
   if (!SAFE_GIT_IDENTITY_RE.test(slug)) return false;
   const bootstrapRoot = path.join(OPENCLAW_DIR, "git-bootstrap");
@@ -1932,9 +1978,9 @@ function pushWorkspaceBootstrap(
       cwd: defaultAgentDir,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
-      env: userGitEnvironmentForRefresh(slug),
+      env: userGitEnvironmentForRefresh(slug, null, giteaToken),
     });
-    const run = (argv: string[]) => runWorkspaceBootstrapGit(defaultAgentDir, gitDir, slug, argv);
+    const run = (argv: string[]) => runWorkspaceBootstrapGit(defaultAgentDir, gitDir, slug, argv, giteaToken);
     if (run(["config", "user.email", `${slug}@octogee.com`]) === null) return false;
     if (run(["config", "user.name", `Octo (${slug})`]) === null) return false;
     if (run(["remote", "add", "origin", originUrl]) === null) return false;
@@ -1994,9 +2040,19 @@ export async function initWorkspaceRepo(
     return null;
   }
 
-  const originUrl = deps.workspaceRemoteUrl?.(slug) ?? sshRemoteUrl(org, repoName);
+  let giteaToken: GiteaHttpToken | null = null;
+  if (!deps.workspaceRemoteUrl) {
+    try {
+      giteaToken = await ensureGiteaHttpTokenForOp(slug);
+    } catch (err) {
+      log(`⚠ [git] Failed to fetch Gitea HTTP token for ${slug}: ${errMessage(err)}`);
+      return null;
+    }
+  }
+
+  const originUrl = deps.workspaceRemoteUrl?.(slug) ?? giteaHttpRemoteUrl(org, repoName);
   log(`[git] Initializing repo in ${defaultAgentDir}`);
-  if (!pushWorkspaceBootstrap(defaultAgentDir, slug, originUrl)) {
+  if (!pushWorkspaceBootstrap(defaultAgentDir, slug, originUrl, giteaToken)) {
     log(`⚠ [git] initial workspace push failed for ${slug} — aborting repo setup`);
     return null;
   }
@@ -2061,7 +2117,8 @@ export function pushInitialSkeleton(
       log(`⚠ [git] ${slug} initial commit failed — sync will retry`);
     }
   }
-  if (gitExec(defaultAgentDir, ["push", "-u", "origin", "main"], sshKeyPath) === null) {
+  const giteaToken = cachedGiteaHttpToken(slug);
+  if (gitExec(defaultAgentDir, ["push", "-u", "origin", "main"], sshKeyPath, null, giteaToken) === null) {
     log(`⚠ [git] ${slug} initial push failed — sync will retry`);
   } else {
     log(`[git] ${slug} initial push: OK`);

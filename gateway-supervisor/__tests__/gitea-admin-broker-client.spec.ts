@@ -1,7 +1,12 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 import { internalFetch } from "../lib/internal-fetch.js";
-import { brokeredGitHost as broker } from "../lib/gitea-admin-broker-client.js";
+import {
+  brokeredGitHost as broker,
+  clearAllCachedGiteaHttpTokens,
+  ensureGiteaHttpToken,
+  getCachedGiteaHttpToken,
+} from "../lib/gitea-admin-broker-client.js";
 
 vi.mock("../lib/internal-fetch.js", () => ({ internalFetch: vi.fn() }));
 
@@ -22,57 +27,64 @@ function lastCall(): { url: string; method: string; body: unknown } {
   };
 }
 
-describe("brokeredGitHost → Gitea admin broker", () => {
+describe("brokeredGitHost → Gitea admin broker (HTTP short-lived bearer auth)", () => {
   beforeEach(() => {
     delete process.env.GATEWAY_EDGE_INTERNAL_URL;
     delete process.env.GITEA_ADMIN_BROKER_URL;
     mockFetch.mockReset();
+    clearAllCachedGiteaHttpTokens();
   });
   afterEach(() => {
     delete process.env.GATEWAY_EDGE_INTERNAL_URL;
     delete process.env.GITEA_ADMIN_BROKER_URL;
+    clearAllCachedGiteaHttpTokens();
   });
 
-  it("registerKey POSTs slug + pubKey to the local sidecar", async () => {
-    mockFetch.mockResolvedValueOnce(reply(204));
+  it("issueHttpToken POSTs slug to /internal/gitea/http-token and caches in memory until near expiry", async () => {
+    const now = 1_700_000_000_000;
+    mockFetch.mockResolvedValueOnce(reply(200, {
+      username: "ws-acme",
+      token: "short-tok-1",
+      authorizationHeader: "Basic d3MtYWNtZTpzaG9ydC10b2stMQ==",
+      remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+      expiresAt: now + 300_000,
+    }));
+
+    const first = await ensureGiteaHttpToken("acme", { now });
+    expect(first.token).toBe("short-tok-1");
+    expect(lastCall()).toMatchObject({
+      url: `${DEFAULT_BASE}/internal/gitea/http-token`,
+      method: "POST",
+      body: { slug: "acme" },
+    });
+    expect(getCachedGiteaHttpToken("acme", now + 10_000)?.token).toBe("short-tok-1");
+
+    const cached = await ensureGiteaHttpToken("acme", { now: now + 60_000 });
+    expect(cached.token).toBe("short-tok-1");
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    mockFetch.mockResolvedValueOnce(reply(200, {
+      username: "ws-acme",
+      token: "short-tok-2",
+      authorizationHeader: "Basic d3MtYWNtZTpzaG9ydC10b2stMg==",
+      remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+      expiresAt: now + 600_000,
+    }));
+    const refreshed = await ensureGiteaHttpToken("acme", { now: now + 280_000 });
+    expect(refreshed.token).toBe("short-tok-2");
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("fails loud when /internal/gitea/http-token returns non-2xx", async () => {
+    mockFetch.mockResolvedValueOnce(reply(403, { error: "slug is not assigned to this gateway" }));
+    await expect(broker.issueHttpToken("acme")).rejects.toThrow(/403/);
+  });
+
+  it("makes zero HTTP calls on retired SSH key methods (registerKey, listKeys, releaseKey)", async () => {
     await broker.registerKey("acme", "ssh-ed25519 AAA");
-    expect(lastCall()).toMatchObject({
-      url: `${DEFAULT_BASE}/internal/gitea/ensure-user`,
-      method: "POST",
-      body: { slug: "acme", pubKey: "ssh-ed25519 AAA" },
-    });
-  });
-
-  it("releaseKey POSTs the retiring pod's exact public key", async () => {
-    mockFetch.mockResolvedValueOnce(reply(204));
-    await broker.releaseKey("acme", "ssh-ed25519 OLD predecessor");
-    expect(lastCall()).toMatchObject({
-      url: `${DEFAULT_BASE}/internal/gitea/release-user-key`,
-      method: "POST",
-      body: { slug: "acme", pubKey: "ssh-ed25519 OLD predecessor" },
-    });
-  });
-
-  it("fails loud when the sidecar returns a non-2xx (no silent success)", async () => {
-    mockFetch.mockResolvedValueOnce(reply(502, { error: "gitea down" }));
-    await expect(broker.registerKey("acme", "k")).rejects.toThrow(/502/);
-  });
-
-  it("listKeys GETs and returns every active pod key", async () => {
-    mockFetch.mockResolvedValueOnce(reply(200, { pubKeys: ["ssh-ed25519 OLD", "ssh-ed25519 WANT"] }));
-    expect(await broker.listKeys("acme")).toEqual([
-      "ssh-ed25519 OLD",
-      "ssh-ed25519 WANT",
-    ]);
-    expect(lastCall()).toMatchObject({
-      url: `${DEFAULT_BASE}/internal/gitea/user-pubkeys?slug=acme`,
-      method: "GET",
-    });
-  });
-
-  it("listKeys passes through an empty list", async () => {
-    mockFetch.mockResolvedValueOnce(reply(200, { pubKeys: [] }));
     expect(await broker.listKeys("acme")).toEqual([]);
+    await broker.releaseKey("acme", "ssh-ed25519 AAA");
+    expect(mockFetch).not.toHaveBeenCalled();
   });
 
   it("ensureOwner POSTs slug", async () => {
@@ -85,79 +97,27 @@ describe("brokeredGitHost → Gitea admin broker", () => {
     });
   });
 
-  it("ensureRepo workspace POSTs slug to the workspace route", async () => {
-    mockFetch.mockResolvedValueOnce(reply(204));
+  it("ensureRepo workspace, system-config, project, and project-coaches POST to expected routes", async () => {
+    mockFetch.mockResolvedValue(reply(204));
     await broker.ensureRepo("acme", { kind: "workspace" });
-    expect(lastCall()).toMatchObject({
-      url: `${DEFAULT_BASE}/internal/gitea/ensure-workspace-repo`,
-      method: "POST",
-      body: { slug: "acme" },
-    });
-  });
-
-  it("ensureRepo system-config POSTs slug to the system config route", async () => {
-    mockFetch.mockResolvedValueOnce(reply(204));
+    expect(lastCall()).toMatchObject({ url: `${DEFAULT_BASE}/internal/gitea/ensure-workspace-repo`, body: { slug: "acme" } });
     await broker.ensureRepo("acme", { kind: "system-config" });
-    expect(lastCall()).toMatchObject({
-      url: `${DEFAULT_BASE}/internal/gitea/ensure-system-config-repo`,
-      method: "POST",
-      body: { slug: "acme" },
-    });
-  });
-
-  it("ensureRepo project POSTs slug + projectName to the project route", async () => {
-    mockFetch.mockResolvedValueOnce(reply(204));
+    expect(lastCall()).toMatchObject({ url: `${DEFAULT_BASE}/internal/gitea/ensure-system-config-repo`, body: { slug: "acme" } });
     await broker.ensureRepo("acme", { kind: "project", projectSlug: "mygame" });
-    expect(lastCall()).toMatchObject({
-      url: `${DEFAULT_BASE}/internal/gitea/ensure-project-repo`,
-      method: "POST",
-      body: { slug: "acme", projectName: "mygame" },
-    });
-  });
-
-  it("ensureRepo project-agents POSTs slug to the agent repo route", async () => {
-    mockFetch.mockResolvedValueOnce(reply(204));
+    expect(lastCall()).toMatchObject({ url: `${DEFAULT_BASE}/internal/gitea/ensure-project-repo`, body: { slug: "acme", projectName: "mygame" } });
     await broker.ensureRepo("acme", { kind: "project-coaches" });
-    expect(lastCall()).toMatchObject({
-      url: `${DEFAULT_BASE}/internal/gitea/ensure-project-coach-repo`,
-      method: "POST",
-      body: { slug: "acme" },
-    });
+    expect(lastCall()).toMatchObject({ url: `${DEFAULT_BASE}/internal/gitea/ensure-project-coach-repo`, body: { slug: "acme" } });
   });
 
-  it("repoExists GETs and returns the boolean", async () => {
-    mockFetch.mockResolvedValueOnce(reply(200, { exists: false }));
-    expect(await broker.repoExists({ owner: "acme", repo: "workspace" })).toBe(false);
-    expect(lastCall()).toMatchObject({
-      url: `${DEFAULT_BASE}/internal/gitea/repo-exists?org=acme&repo=workspace`,
-      method: "GET",
-    });
-  });
-
-  it("archiveRepo POSTs org + repo", async () => {
-    mockFetch.mockResolvedValueOnce(reply(204));
-    await broker.archiveRepo({ owner: "acme", repo: "workspace" });
-    expect(lastCall()).toMatchObject({
-      url: `${DEFAULT_BASE}/internal/gitea/archive-repo`,
-      method: "POST",
-      body: { org: "acme", repo: "workspace" },
-    });
-  });
-
-  it("honors GATEWAY_EDGE_INTERNAL_URL override", async () => {
-    process.env.GATEWAY_EDGE_INTERNAL_URL = "http://localhost:9999";
-    mockFetch.mockResolvedValueOnce(reply(204));
-    await broker.ensureRepo("acme", { kind: "workspace" });
-    expect(lastCall().url).toBe("http://localhost:9999/internal/gitea/ensure-workspace-repo");
-  });
-
-  it("prefers GITEA_ADMIN_BROKER_URL over the legacy local sidecar URL", async () => {
+  it("repoExists GETs and archiveRepo POSTs, honoring GITEA_ADMIN_BROKER_URL over GATEWAY_EDGE_INTERNAL_URL", async () => {
     process.env.GATEWAY_EDGE_INTERNAL_URL = "http://localhost:9999";
     process.env.GITEA_ADMIN_BROKER_URL = "http://octogee-api.shared-test.svc.cluster.local:3001";
+    mockFetch.mockResolvedValueOnce(reply(200, { exists: true }));
+    expect(await broker.repoExists({ owner: "acme", repo: "workspace" })).toBe(true);
+    expect(lastCall().url).toBe("http://octogee-api.shared-test.svc.cluster.local:3001/internal/gitea/repo-exists?org=acme&repo=workspace");
+
     mockFetch.mockResolvedValueOnce(reply(204));
-    await broker.ensureRepo("acme", { kind: "workspace" });
-    expect(lastCall().url).toBe(
-      "http://octogee-api.shared-test.svc.cluster.local:3001/internal/gitea/ensure-workspace-repo",
-    );
+    await broker.archiveRepo({ owner: "acme", repo: "workspace" });
+    expect(lastCall().url).toBe("http://octogee-api.shared-test.svc.cluster.local:3001/internal/gitea/archive-repo");
   });
 });

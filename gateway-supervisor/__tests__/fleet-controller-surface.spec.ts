@@ -138,18 +138,19 @@ describe("fleet controller port surface", () => {
     }
   });
 
-  it("stands the key resync down on the prestop marker in the controller's own state directory", async () => {
+  it("never runs periodic SSH key resync passes against Gitea during fleet reconciliation", async () => {
     const podUid = "pod-uid-2908";
     vi.stubEnv("POD_UID", podUid);
     const openclawDir = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-fleet-surface-"));
     fs.writeFileSync(path.join(openclawDir, "applied-fingerprints.json"), JSON.stringify({ ada: "fp-1" }));
     fs.writeFileSync(path.join(openclawDir, ".surge-handoff-ready.json"), JSON.stringify({ targetPodUid: podUid }));
     const listed: string[] = [];
-    const logged: string[] = [];
+    const registered: string[] = [];
     const opts: StartFleetOptions = {
       ...controllerOpts(),
       openclawDir,
       localReconcile: true,
+      subscribeDesiredChanges: () => () => {},
       readDesiredUsers: async () => new Map([["ada", { uid: "uid-ada", fingerprint: "fp-1", lane: "move" as const, ensureAllowed: true }]]),
       readEnsureAdmission: async () => true,
       stampMounted: async () => undefined,
@@ -161,30 +162,27 @@ describe("fleet controller port surface", () => {
         hasWorkspaceGitDir: () => true,
         hasGitRemote: () => true,
         userMountMarked: () => true,
-        readLocalUserPubKey: () => "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAda octogee-ada@gateway",
-        giveUpUserGitKey: async () => "released" as const,
+        readLocalUserPubKey: () => null,
+        giveUpUserGitKey: async () => "absent" as const,
         gitHost: {
           listKeys: async (slug: string) => {
             listed.push(slug);
             return [];
           },
-          registerKey: async () => undefined,
+          registerKey: async (slug: string) => {
+            registered.push(slug);
+          },
         },
-        log: (line: string) => { logged.push(line); },
+        log: () => {},
       } as unknown as UserLifecycleAdapter,
     };
     vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "clearTimeout", "clearInterval"] });
     try {
       controller = await startFleetController(opts);
-      fs.writeFileSync(path.join(openclawDir, "prestop-started"), `${podUid}\n`);
-      const stoodDown = "the pod's prestop flush has started and releases every key, so this tick is skipped";
-      await vi.waitFor(async () => {
-        await vi.advanceTimersByTimeAsync(gitKeyResyncJitterMs(podUid, GIT_KEY_RESYNC_INTERVAL_MS) + 1_000);
-        expect(listed.length > 0 || logged.some((line) => line.includes(stoodDown))).toBe(true);
-      }, { timeout: 30_000 });
+      await vi.advanceTimersByTimeAsync(gitKeyResyncJitterMs(podUid, GIT_KEY_RESYNC_INTERVAL_MS) + GIT_KEY_RESYNC_INTERVAL_MS);
 
-      expect(logged).toContainEqual(expect.stringContaining(stoodDown));
       expect(listed).toEqual([]);
+      expect(registered).toEqual([]);
     } finally {
       await controller?.stop();
       controller = undefined;

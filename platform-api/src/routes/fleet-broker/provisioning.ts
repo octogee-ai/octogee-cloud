@@ -1,7 +1,14 @@
 import { defaultAgentMattermostSecret, storedRuntimeReset } from "@octogee/core/broker-user-snapshot";
 import { noProvisioningProjection, type ProvisioningProjection } from "@octogee/core/provisionSteps";
 import { mmUpdateFromChatOutputs } from "@octogee/core/provisioning-mirror";
-import { respondProvisioningPending, routeBudget, type LegacyProvisioning, type ProvisioningWait } from "../../lib/legacy-provisioning.js";
+import {
+  mirroredChat,
+  respondProvisioningPending,
+  routeBudget,
+  serviceRouteConfigured,
+  type ProvisioningServiceReader,
+  type ProvisioningWait,
+} from "./service-provisioning.js";
 import { FenceMismatchError, MissingRecordError, type PlatformStateRepositories, type PlatformStateStore } from "@octogee/core/platform-state";
 import { completeProjectAgentReadiness } from "../../lib/project-agent-readiness-delivery.js";
 import { parseProjectAgentReadinessReports } from "../../lib/project-agent-readiness.js";
@@ -15,7 +22,7 @@ import { isDeveloperToolchainStatus } from "@octogee/shared/types/developer-tool
 import type { BrokerRecords } from "../../lib/broker-records.js";
 import { requireAssignedSlug, requireAssignedUser } from "./auth.js";
 import type { RenderAvatar, ResolvedFleetBrokerRouteDeps } from "./deps.js";
-import { builderSlug, mirroredChat, objectBody, readUserAccountDocument, recordBodyValue, runBrokered } from "./shared.js";
+import { builderSlug, objectBody, recordBodyValue, runBrokered } from "./shared.js";
 
 const RECONCILE_ERROR_REPORT_WINDOW_MS = 60_000;
 
@@ -56,16 +63,16 @@ async function settleDefaultAgentPicture(
 
 async function serviceMattermostUpdate(
   uid: string,
-  legacyProvisioning: LegacyProvisioning,
+  provisioningService: ProvisioningServiceReader,
   deps: { store: PlatformStateRepositories; provisioningProjection: ProvisioningProjection | undefined },
 ): Promise<ProvisioningWait<Record<string, unknown>>> {
   const budget = routeBudget();
-  const wait = await legacyProvisioning.chat(uid, budget);
+  const wait = await provisioningService.chat(uid, budget);
   if (!wait.ready) return wait;
   const { slug, chat } = wait.value;
   const stored = await (deps.provisioningProjection ?? noProvisioningProjection).storedMattermostNames(uid, slug);
   const platformToken = (await defaultAgentMattermostSecret(deps.store, uid))?.personalToken;
-  const agentChatToken = platformToken ? { ready: true as const, value: platformToken } : await legacyProvisioning.agentChatToken(uid, budget);
+  const agentChatToken = platformToken ? { ready: true as const, value: platformToken } : await provisioningService.agentChatToken(uid, budget);
   if (!agentChatToken.ready) return agentChatToken;
   const mmUpdate = mmUpdateFromChatOutputs({
     slug,
@@ -189,7 +196,7 @@ export function installProvisioningRoutes(
   router: Router,
   deps: ResolvedFleetBrokerRouteDeps,
 ): void {
-  const { records, store, provisionMattermost, markProvisioningComplete, onUserProvisioned, now } = deps;
+  const { store, onUserProvisioned, now } = deps;
   // A pod re-reports the same mount failure every reconcile cycle, and each write
   // to gateways/{id} costs the fleet a Firestore snapshot event. Repeats inside
   // the window are acknowledged without a write; anything new lands immediately.
@@ -233,24 +240,15 @@ export function installProvisioningRoutes(
   router.post("/provision-mattermost", async (req, res) => {
     const assigned = await requireAssignedUser(store, req, res);
     if (!assigned) return;
-    const { legacyProvisioning } = deps;
-    if (legacyProvisioning) {
-      await runBrokered(res, async () => {
-        const answer = await serviceMattermostUpdate(assigned.uid, legacyProvisioning, deps);
-        if (!answer.ready) {
-          respondProvisioningPending(res, { route: "provision-mattermost", uid: assigned.uid }, answer);
-          return;
-        }
-        res.json({ mmUpdate: answer.value });
-      });
-      return;
-    }
+    const { provisioningService } = deps;
+    if (!serviceRouteConfigured(res, "provision-mattermost", provisioningService)) return;
     await runBrokered(res, async () => {
-      const mmUpdate = await provisionMattermost({
-        uid: assigned.uid,
-        userData: await readUserAccountDocument(records, assigned.uid),
-      });
-      res.json({ mmUpdate });
+      const answer = await serviceMattermostUpdate(assigned.uid, provisioningService, deps);
+      if (!answer.ready) {
+        respondProvisioningPending(res, { route: "provision-mattermost", uid: assigned.uid }, answer);
+        return;
+      }
+      res.json({ mmUpdate: answer.value });
     });
   });
 
@@ -262,27 +260,14 @@ export function installProvisioningRoutes(
       res.status(400).json({ error: "invalid_mm_update" });
       return;
     }
-    const { legacyProvisioning } = deps;
-    if (legacyProvisioning) {
-      await runBrokered(res, async () => {
-        const answer = await mirroredChat(assigned.uid, legacyProvisioning, store);
-        if (!answer.ready) {
-          respondProvisioningPending(res, { route: "set-mattermost-fields", uid: assigned.uid }, answer);
-          return;
-        }
-        res.status(204).end();
-      });
-      return;
-    }
+    const { provisioningService } = deps;
+    if (!serviceRouteConfigured(res, "set-mattermost-fields", provisioningService)) return;
     await runBrokered(res, async () => {
-      const userData = await readUserAccountDocument(records, assigned.uid);
-      await markProvisioningComplete({
-        uid: assigned.uid,
-        userData,
-        mmUpdate,
-      });
-      const { slug } = assigned.userRecord;
-      if (slug) await applyDefaultAgentLook({ uid: assigned.uid, slug }, deps);
+      const answer = await mirroredChat(assigned.uid, provisioningService, store, routeBudget(), deps.mirrorWaitMs);
+      if (!answer.ready) {
+        respondProvisioningPending(res, { route: "set-mattermost-fields", uid: assigned.uid }, answer);
+        return;
+      }
       res.status(204).end();
     });
   });
@@ -373,7 +358,7 @@ export function installProvisioningRoutes(
     }
     await runBrokered(res, async () => {
       const { slug } = assigned.userRecord;
-      if (deps.legacyProvisioning && slug) await settleDefaultAgentPicture({ uid: assigned.uid, slug }, deps);
+      if (deps.provisioningService && slug) await settleDefaultAgentPicture({ uid: assigned.uid, slug }, deps);
       await onUserProvisioned({
         uid: assigned.uid,
         slug: assigned.userRecord.slug,

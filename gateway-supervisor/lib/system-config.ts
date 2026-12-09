@@ -23,14 +23,12 @@ import {
   log as defaultLog,
   AGENTS_DIR,
   CUSTOMERS_DIR,
+  GIT_API_URL,
   OPENCLAW_DIR,
   TEMPLATES_DIR,
-  GIT_SSH_HOST,
 } from "./config.js";
 import {
-  generateUserSshKey,
   gitExec,
-  userSshKeyPath,
   setRepoSshCommand,
 } from "./git.js";
 import {
@@ -138,7 +136,7 @@ export interface SystemConfigSyncOptions {
   log?: (msg: string) => void;
   gitExec?: typeof gitExec;
   setRepoSshCommand?: typeof setRepoSshCommand;
-  userSshKeyPath?: typeof userSshKeyPath;
+  userSshKeyPath?: (slug: string) => string;
   validateConfig?: (configPath: string) => void;
   durablePolicy?: boolean;
   env?: NodeJS.ProcessEnv;
@@ -154,7 +152,7 @@ export interface SystemConfigSyncOptions {
 interface SystemConfigAuditOptions {
   openclawDir?: string;
   gitExec?: typeof gitExec;
-  userSshKeyPath?: typeof userSshKeyPath;
+  userSshKeyPath?: (slug: string) => string;
 }
 
 export interface SystemConfigAuditResult {
@@ -178,7 +176,29 @@ export function systemConfigPath(openclawDir = OPENCLAW_DIR): string {
 }
 
 function remoteUrl(slug: string): string {
-  return `git@${GIT_SSH_HOST}:${workspaceGiteaOrg(slug)}/${systemConfigRepoName()}.git`;
+  const raw = (process.env.GITEA_URL?.trim() || GIT_API_URL || "http://gitea-http.octogee.svc.cluster.local:3000")
+    .replace(/\/api\/v1\/?$/u, "")
+    .replace(/\/+$/u, "");
+  return `${raw}/${encodeURIComponent(workspaceGiteaOrg(slug))}/${encodeURIComponent(systemConfigRepoName())}.git`;
+}
+
+function noSshKeyPath(_slug: string): string {
+  return "";
+}
+
+function cachedHttpToken(slug: string) {
+  return typeof brokeredGitHost.cachedHttpToken === "function" ? brokeredGitHost.cachedHttpToken(slug) : null;
+}
+
+function systemConfigGitRunner(slug: string, customGitExec?: typeof gitExec): typeof gitExec {
+  if (customGitExec) return customGitExec;
+  return (cwd, argv, keyPath, githubToken, giteaToken) => {
+    const token = giteaToken ?? cachedHttpToken(slug);
+    if (token) return gitExec(cwd, argv, keyPath, githubToken, token);
+    if (githubToken !== undefined) return gitExec(cwd, argv, keyPath, githubToken);
+    if (keyPath !== undefined) return gitExec(cwd, argv, keyPath);
+    return gitExec(cwd, argv);
+  };
 }
 
 function atomicWrite(filePath: string, contents: string | Buffer, mode = 0o600): void {
@@ -627,26 +647,29 @@ function enableIsolatedBrowser(config: UnknownRecord): boolean {
 }
 
 async function ensureIdentityAndRepo(slug: string, log: (msg: string) => void): Promise<void> {
-  const pubKey = generateUserSshKey(slug);
-  await brokeredGitHost.registerKey(slug, pubKey);
   await brokeredGitHost.ensureOwner(slug);
   await brokeredGitHost.ensureRepo(slug, { kind: "system-config" });
-  log(`[system_config] broker ensured Gitea user/org/${systemConfigRepoName()} for ${slug}`);
+  if (typeof brokeredGitHost.ensureHttpToken === "function") {
+    await brokeredGitHost.ensureHttpToken(slug);
+  } else if (typeof brokeredGitHost.issueHttpToken === "function") {
+    await brokeredGitHost.issueHttpToken(slug);
+  }
+  log(`[system_config] broker ensured Gitea org/${systemConfigRepoName()} and HTTP auth for ${slug}`);
 }
 
-function retainedSeedGitStateMatches(repoDir: string, keyPath: string): boolean {
-  if (gitExec(repoDir, ["ls-remote", "origin", MAIN_REF], keyPath) !== "") return false;
-  const head = gitExec(repoDir, GIT_REV_PARSE_HEAD, keyPath);
+function retainedSeedGitStateMatches(repoDir: string, keyPath: string, execGit: typeof gitExec = gitExec): boolean {
+  if (execGit(repoDir, ["ls-remote", "origin", MAIN_REF], keyPath) !== "") return false;
+  const head = execGit(repoDir, GIT_REV_PARSE_HEAD, keyPath);
   if (!head || !GIT_SHA_RE.test(head)) return false;
-  if (gitExec(repoDir, ["symbolic-ref", "--short", "HEAD"], keyPath) !== "main") return false;
-  if (gitExec(repoDir, ["rev-list", "--count", "HEAD"], keyPath) !== "1") return false;
-  if (gitExec(repoDir, ["log", "-1", "--pretty=%s"], keyPath) !== "initial system_config openclaw template") {
+  if (execGit(repoDir, ["symbolic-ref", "--short", "HEAD"], keyPath) !== "main") return false;
+  if (execGit(repoDir, ["rev-list", "--count", "HEAD"], keyPath) !== "1") return false;
+  if (execGit(repoDir, ["log", "-1", "--pretty=%s"], keyPath) !== "initial system_config openclaw template") {
     return false;
   }
-  if (gitExec(repoDir, ["status", "--porcelain", "--", ...SYSTEM_CONFIG_PATHSPEC_ARGS], keyPath) !== "") {
+  if (execGit(repoDir, ["status", "--porcelain", "--", ...SYSTEM_CONFIG_PATHSPEC_ARGS], keyPath) !== "") {
     return false;
   }
-  const tracked = gitExec(
+  const tracked = execGit(
     repoDir,
     ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", "HEAD"],
     keyPath,
@@ -696,10 +719,10 @@ function retryRetainedInitialSeedPush(
   env: NodeJS.ProcessEnv,
   log: (msg: string) => void,
 ): boolean {
-  const keyPath = userSshKeyPath(slug);
-  if (!retainedSeedGitStateMatches(repoDir, keyPath)) return false;
+  const execGit = systemConfigGitRunner(slug);
+  if (!retainedSeedGitStateMatches(repoDir, "", execGit)) return false;
   if (!retainedSeedFilesMatch(repoDir, templatePath, env)) return false;
-  if (gitExec(repoDir, ["push", "-u", "origin", "main"], keyPath) === null) {
+  if (execGit(repoDir, ["push", "-u", "origin", "main"]) === null) {
     log(`[system_config] retained initial push retry failed for ${slug}/${systemConfigRepoName()}`);
     return false;
   }
@@ -708,12 +731,13 @@ function retryRetainedInitialSeedPush(
 }
 
 function restoreIsolatedRuntimeProjection(
-  slug: string, dir: string, env: NodeJS.ProcessEnv, sshKey: string, log: (msg: string) => void,
+  slug: string, dir: string, env: NodeJS.ProcessEnv, log: (msg: string) => void,
 ): boolean {
+  const execGit = systemConfigGitRunner(slug);
   if (!isIsolatedGatewayClassValue(env.GATEWAY_CLASS) || userClaimSlug(env) !== slug ||
       !isSystemConfigRuntimeProjection(path.dirname(dir), slug)) return true;
-  if (gitExec(dir, ["merge-base", "--is-ancestor", "HEAD", "origin/main"], sshKey) === null ||
-      gitExec(dir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", OPENCLAW_CONFIG_FILENAME, SYSTEM_CONFIG_METADATA_FILENAME], sshKey) === null) {
+  if (execGit(dir, ["merge-base", "--is-ancestor", "HEAD", "origin/main"]) === null ||
+      execGit(dir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", OPENCLAW_CONFIG_FILENAME, SYSTEM_CONFIG_METADATA_FILENAME]) === null) {
     log(`[system_config] could not restore accepted config over runtime projection for ${slug}`);
     return false;
   }
@@ -724,12 +748,12 @@ function refreshSystemConfigRepo(
   slug: string, dir: string, templatePath: string, env: NodeJS.ProcessEnv, log: (msg: string) => void,
 ): boolean {
   setRepoSshCommand(dir, slug);
-  const sshKey = userSshKeyPath(slug);
-  if (gitExec(dir, ["fetch", "origin", "main"], sshKey) === null) {
+  const execGit = systemConfigGitRunner(slug);
+  if (execGit(dir, ["fetch", "origin", "main"]) === null) {
     if (retryRetainedInitialSeedPush(slug, dir, templatePath, env, log)) return true;
     if (
-      gitExec(dir, ["ls-remote", "origin", MAIN_REF], sshKey) === "" &&
-      gitExec(dir, ["rev-parse", "--verify", "HEAD"], sshKey) === null
+      execGit(dir, ["ls-remote", "origin", MAIN_REF]) === "" &&
+      execGit(dir, ["rev-parse", "--verify", "HEAD"]) === null
     ) {
       return true;
     }
@@ -738,15 +762,15 @@ function refreshSystemConfigRepo(
   }
   const projected = readProjectedConfigState(path.dirname(dir), slug);
   if (projected) {
-    const head = gitExec(dir, GIT_REV_PARSE_HEAD, sshKey);
-    const remote = gitExec(dir, ["rev-parse", "origin/main"], sshKey);
+    const head = execGit(dir, GIT_REV_PARSE_HEAD);
+    const remote = execGit(dir, ["rev-parse", "origin/main"]);
     if (head !== projected.revision || remote !== head || projected.pending) {
       throw new Error("Projected system config requires a reconciled durable revision before boot");
     }
     return true;
   }
-  if (!restoreIsolatedRuntimeProjection(slug, dir, env, sshKey, log)) return false;
-  if (gitExec(dir, ["merge", "--ff-only", "origin/main"], sshKey) === null) {
+  if (!restoreIsolatedRuntimeProjection(slug, dir, env, log)) return false;
+  if (execGit(dir, ["merge", "--ff-only", "origin/main"]) === null) {
     log(`[system_config] reused checkout is not a fast-forward for ${slug}/${systemConfigRepoName()}`);
     return false;
   }
@@ -768,8 +792,8 @@ function cloneOrReuseSystemConfigRepo(
     return false;
   }
   fs.mkdirSync(path.dirname(dir), { recursive: true });
-  const sshKey = userSshKeyPath(slug);
-  const result = gitExec(path.dirname(dir), ["clone", remoteUrl(slug), path.basename(dir)], sshKey);
+  const execGit = systemConfigGitRunner(slug);
+  const result = execGit(path.dirname(dir), ["clone", remoteUrl(slug), path.basename(dir)]);
   if (result === null) {
     log(`[system_config] clone failed for ${slug}/${systemConfigRepoName()}`);
     try {
@@ -967,7 +991,7 @@ function seedSystemConfigIfMissing(
   if (committed === null) {
     throw new Error(`[system_config] initial commit failed for ${slug}`);
   }
-  const pushed = gitExec(repoDir, ["push", "-u", "origin", "main"], userSshKeyPath(slug));
+  const pushed = systemConfigGitRunner(slug)(repoDir, ["push", "-u", "origin", "main"]);
   if (pushed === null) {
     throw new Error(`[system_config] initial push failed for ${slug}`);
   }
@@ -976,10 +1000,9 @@ function seedSystemConfigIfMissing(
 }
 
 function repositoryHasHead(slug: string, repoDir: string): boolean {
-  return gitExec(
+  return systemConfigGitRunner(slug)(
     repoDir,
     ["rev-parse", "--verify", "HEAD"],
-    userSshKeyPath(slug),
   ) !== null;
 }
 
@@ -1187,15 +1210,15 @@ export function readDurableSystemConfigHeadForSlug(
   opts: {
     openclawDir?: string;
     gitExec?: typeof gitExec;
-    userSshKeyPath?: typeof userSshKeyPath;
+    userSshKeyPath?: (slug: string) => string;
   } = {},
 ): string {
   if (!isValidUsername(slug)) {
     throw new Error(`invalid user slug: ${slug}`);
   }
   const openclawDir = opts.openclawDir ?? OPENCLAW_DIR;
-  const execGit = opts.gitExec ?? gitExec;
-  const keyPath = (opts.userSshKeyPath ?? userSshKeyPath)(slug);
+  const execGit = systemConfigGitRunner(slug, opts.gitExec);
+  const keyPath = (opts.userSshKeyPath ?? noSshKeyPath)(slug);
   const head = remoteHeadFromLsRemote(
     execGit(
       openclawDir,
@@ -2182,8 +2205,8 @@ function syncSystemConfigUnlocked(
   const repoConfigPath = systemConfigPath(openclawDir);
   const configureSsh = opts.setRepoSshCommand ?? setRepoSshCommand;
   configureSsh(repoDir, slug);
-  const execGit = opts.gitExec ?? gitExec;
-  const keyPath = (opts.userSshKeyPath ?? userSshKeyPath)(slug);
+  const execGit = systemConfigGitRunner(slug, opts.gitExec);
+  const keyPath = (opts.userSshKeyPath ?? noSshKeyPath)(slug);
   const now = opts.now ?? (() => new Date());
   const env = opts.env ?? process.env;
   const projected = readProjectedConfigState(openclawDir, slug);
@@ -2355,8 +2378,8 @@ export function auditSystemConfigForSlug(
   if (!fs.existsSync(configPath)) {
     return { state: "error", needsSync: true, errorCode: "openclaw-json-missing" };
   }
-  const execGit = opts.gitExec ?? gitExec;
-  const keyPath = (opts.userSshKeyPath ?? userSshKeyPath)(slug);
+  const execGit = systemConfigGitRunner(slug, opts.gitExec);
+  const keyPath = (opts.userSshKeyPath ?? noSshKeyPath)(slug);
   const gitState = readSystemConfigAuditGitState(repoDir, configPath, keyPath, execGit);
   const projection = readProjectedConfigState(openclawDir, slug);
   if (projection && completeAuditGitState(gitState)) {

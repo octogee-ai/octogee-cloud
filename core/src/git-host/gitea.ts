@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 
 import { PROJECT_AGENT_REPO } from "@octogee/shared/types/project";
 
@@ -24,9 +24,26 @@ export interface GiteaGitHostConfig {
   log?: (message: string) => void;
 }
 
+export interface GiteaHttpToken {
+  readonly username: string;
+  readonly token: string;
+  readonly authorizationHeader: string;
+  readonly remoteBaseUrl: string;
+  readonly expiresAt: number;
+}
+
+export interface IssueGiteaHttpTokenOptions {
+  readonly gatewayId: string;
+  readonly ttlMs?: number;
+  readonly scopes?: readonly string[];
+  readonly now?: number;
+  readonly signal?: AbortSignal;
+}
+
 export interface GiteaGitHost extends ManagedGitHost {
   readonly provider: "gitea";
   primaryKey(workspaceSlug: string): Promise<string | null>;
+  issueHttpToken(workspaceSlug: string, opts: IssueGiteaHttpTokenOptions): Promise<GiteaHttpToken>;
 }
 
 const BUILDERS_TEAM = "builders";
@@ -142,8 +159,8 @@ function fail(op: string, { status, json }: AdminResponse): never {
 interface GiteaAdmin {
   readonly config: GiteaGitHostConfig;
   log(message: string): void;
-  send(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response>;
-  request(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<AdminResponse>;
+  send(method: string, path: string, body?: unknown, signal?: AbortSignal, extraHeaders?: Record<string, string>): Promise<Response>;
+  request(method: string, path: string, body?: unknown, signal?: AbortSignal, extraHeaders?: Record<string, string>): Promise<AdminResponse>;
 }
 
 function pinnedHostOf(apiBaseUrl: string): string {
@@ -170,7 +187,13 @@ function createGiteaAdmin(config: GiteaGitHostConfig): GiteaAdmin {
   const fetchImpl: typeof fetch = (input, init) => (config.fetch ?? fetch)(input, init);
   const pinnedHost = pinnedHostOf(config.apiBaseUrl);
 
-  async function send(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<Response> {
+  async function send(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+    extraHeaders?: Record<string, string>,
+  ): Promise<Response> {
     const url = `${config.apiBaseUrl}${path}`;
     assertPinnedHost(url, pinnedHost);
     return fetchImpl(url, {
@@ -179,6 +202,7 @@ function createGiteaAdmin(config: GiteaGitHostConfig): GiteaAdmin {
         Authorization: `token ${config.token()}`,
         Accept: "application/json",
         ...(body ? { "Content-Type": "application/json" } : {}),
+        ...(extraHeaders ?? {}),
       },
       ...(body ? { body: JSON.stringify(body) } : {}),
       ...(signal ? { signal } : {}),
@@ -189,8 +213,8 @@ function createGiteaAdmin(config: GiteaGitHostConfig): GiteaAdmin {
     config,
     log: config.log ?? (() => undefined),
     send,
-    async request(method, path, body, signal) {
-      const resp = await send(method, path, body, signal);
+    async request(method, path, body, signal, extraHeaders) {
+      const resp = await send(method, path, body, signal, extraHeaders);
       const json =
         resp.status === 204 || resp.status === 304 ? null : await resp.json().catch(() => null);
       return { status: resp.status, json };
@@ -472,6 +496,85 @@ async function blockGiteaSignIn(api: GiteaAdmin, workspaceSlug: string): Promise
   api.log(`[gitea] user ${username} prohibited from signing in`);
 }
 
+const DEFAULT_HTTP_TOKEN_TTL_MS = 5 * 60_000;
+const MIN_HTTP_TOKEN_TTL_MS = 30_000;
+const MAX_HTTP_TOKEN_TTL_MS = 15 * 60_000;
+const SAFE_GATEWAY_ID_RE = /^[A-Za-z0-9._-]{1,128}$/u;
+const MANAGED_HTTP_TOKEN_EXPIRY_RE = /^octogee-http-[a-z0-9]+-exp-(\d+)-[a-f0-9]+$/u;
+
+interface GiteaAccessTokenRecord {
+  id?: number;
+  name?: string;
+  sha1?: string;
+}
+
+function clampHttpTokenTtl(ttlMs: number | undefined): number {
+  if (ttlMs === undefined || !Number.isFinite(ttlMs)) return DEFAULT_HTTP_TOKEN_TTL_MS;
+  return Math.min(Math.max(Math.round(ttlMs), MIN_HTTP_TOKEN_TTL_MS), MAX_HTTP_TOKEN_TTL_MS);
+}
+
+async function pruneExpiredManagedHttpTokens(
+  api: GiteaAdmin,
+  username: string,
+  now: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  const sudoHeaders = { Sudo: username };
+  const listed = await api.request("GET", `/users/${username}/tokens`, undefined, signal, sudoHeaders);
+  if (!ok(listed.status) || !Array.isArray(listed.json)) return;
+  for (const record of listed.json as GiteaAccessTokenRecord[]) {
+    if (typeof record.id !== "number" || typeof record.name !== "string") continue;
+    const match = MANAGED_HTTP_TOKEN_EXPIRY_RE.exec(record.name);
+    if (!match) continue;
+    const expiry = Number(match[1]);
+    if (Number.isFinite(expiry) && expiry <= now) {
+      await api.request("DELETE", `/users/${username}/tokens/${record.id}`, undefined, signal, sudoHeaders).catch(() => undefined);
+    }
+  }
+}
+
+async function issueWorkspaceHttpToken(
+  api: GiteaAdmin,
+  workspaceSlug: string,
+  opts: IssueGiteaHttpTokenOptions,
+): Promise<GiteaHttpToken> {
+  if (!SAFE_GATEWAY_ID_RE.test(opts.gatewayId) || opts.gatewayId === "." || opts.gatewayId === "..") {
+    throw new Error(`Invalid gatewayId for Gitea HTTP token issuance: ${opts.gatewayId}`);
+  }
+  const username = giteaUsername(workspaceSlug);
+  const now = opts.now ?? Date.now();
+  const ttlMs = clampHttpTokenTtl(opts.ttlMs);
+  const expiresAt = now + ttlMs;
+  const gwHash = createHash("sha256").update(opts.gatewayId).digest("hex").slice(0, 12);
+  const nonce = randomBytes(4).toString("hex");
+  const tokenName = `octogee-http-${gwHash}-exp-${expiresAt}-${nonce}`;
+  const scopes = opts.scopes && opts.scopes.length > 0 ? [...opts.scopes] : ["write:repository"];
+  const sudoHeaders = { Sudo: username };
+
+  await pruneExpiredManagedHttpTokens(api, username, now, opts.signal);
+
+  const created = await api.request(
+    "POST",
+    `/users/${username}/tokens`,
+    { name: tokenName, scopes },
+    opts.signal,
+    sudoHeaders,
+  );
+  if (!ok(created.status)) fail("issue-http-token", created);
+  const sha1 = (created.json as GiteaAccessTokenRecord | null)?.sha1;
+  if (typeof sha1 !== "string" || sha1.length === 0) {
+    throw new Error("gitea-admin issue-http-token failed: response missing sha1");
+  }
+  const authorizationHeader = `Basic ${Buffer.from(`${username}:${sha1}`, "utf8").toString("base64")}`;
+  return {
+    username,
+    token: sha1,
+    authorizationHeader,
+    remoteBaseUrl: new URL(api.config.apiBaseUrl).origin,
+    expiresAt,
+  };
+}
+
 export function createGiteaGitHost(config: GiteaGitHostConfig): GiteaGitHost {
   const api = createGiteaAdmin(config);
 
@@ -546,5 +649,7 @@ export function createGiteaGitHost(config: GiteaGitHostConfig): GiteaGitHost {
     },
 
     blockSignIn: (workspaceSlug) => blockGiteaSignIn(api, workspaceSlug),
+
+    issueHttpToken: (workspaceSlug, opts) => issueWorkspaceHttpToken(api, workspaceSlug, opts),
   };
 }

@@ -703,19 +703,17 @@ export function brokeredServiceProvisioning(
 ): ServiceProvisioningAdapter {
   return {
     readiness: (uid) => client.provisioningReadiness(uid),
-    serviceGitKey: (slug, holder) => prepareServiceGitKey(slug, holder),
-    registerGitKey: (uid, publicKey) => client.registerGitKey(uid, publicKey),
+    serviceGitKey: (_slug, _holder) => ({ publicKey: "", registered: () => undefined }),
+    registerGitKey: async () => ({ ready: true as const }),
   };
 }
 
 type GitKeyReleaseContext = Pick<BrokerCtx, "client" | "log" | "isIsolatedGateway">;
 
-function giveUpGitKey(ctx: GitKeyReleaseContext, slug: string): Promise<GivenUpUserGitKey> {
-  return giveUpUserGitKey(slug, {
-    releaseServiceKey: ctx.isIsolatedGateway() ? undefined : (user, publicKey) => ctx.client.releaseGitKey(user, publicKey),
-    releaseHostKey: (user, publicKey) => brokeredGitHost.releaseKey(user, publicKey),
-    log: ctx.log,
-  });
+async function giveUpGitKey(_ctx: GitKeyReleaseContext, slug: string): Promise<GivenUpUserGitKey> {
+  brokeredGitHost.clearCachedHttpToken?.(slug);
+  await fsp.rm(path.join(CUSTOMER_KEYS_DIR, slug), { recursive: true, force: true }).catch(() => undefined);
+  return "absent";
 }
 
 async function giveUpDepartedUserGitKey(ctx: GitKeyReleaseContext, slug: string, erased: boolean): Promise<void> {
@@ -3433,7 +3431,7 @@ export function buildBrokeredLifecycleAdapter(
       ? initWorkspaceRepo(userCtx.customerDir, userCtx.slug, { ensureWorkspaceRepo: null, prepareRepository: setRepoSshCommand })
       : initWorkspaceRepo(userCtx.customerDir, userCtx.slug),
     provisioningService: brokeredServiceProvisioning(opts.client),
-    hasUserSshKey: (slug) => fs.existsSync(userSshKeyPath(slug)),
+    hasUserSshKey: () => true,
     generateUserSshKey,
     gitHost: brokeredGitHost,
     readLocalUserPubKey,
