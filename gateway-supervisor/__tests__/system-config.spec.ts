@@ -311,8 +311,13 @@ describe("system_config restore", () => {
     expect(() => assertPlatformInvariants(seeded, env)).not.toThrow();
     expect(seeded.tools).toEqual({
       profile: "coding",
-      alsoAllow: expect.arrayContaining(["octogee_project_create", "workspace_commit", "browser"]),
+      sessions: { visibility: "agent" },
+      alsoAllow: expect.arrayContaining(["octogee_project_create", "workspace_commit", "browser", "memory_search", "memory_get"]),
       web: expect.any(Object),
+    });
+    expect(seeded.memory.search).toMatchObject({
+      sources: ["memory", "sessions"],
+      experimental: { sessionMemory: true },
     });
     expect(seeded.tools).not.toHaveProperty("deny");
     expect(seeded.tools).not.toHaveProperty("exec");
