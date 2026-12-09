@@ -3971,6 +3971,23 @@ describe("buildBrokeredLifecycleAdapter git key give-up", () => {
     expect(fsSync.existsSync(keyDir)).toBe(false);
   });
 
+  it("prepares an isolated Builder key import when the provisioning service cannot be reached", async () => {
+    await keyOnDisk();
+    const releaseGitKey = vi.fn(async () => { throw new TypeError("fetch failed"); });
+    const adapter = buildBrokeredLifecycleAdapter({
+      client: mkClient({ releaseGitKey }),
+      rpc: mkGatewayRpc(),
+      log: vi.fn(),
+      isIsolatedGateway: () => true,
+    });
+
+    await expect(adapter.prepareKeyImportDir("alice")).resolves.toBe(testRuntime.dir);
+
+    expect(releaseGitKey).not.toHaveBeenCalled();
+    expect(gitHostMocks.releaseKey).toHaveBeenCalledExactlyOnceWith("alice", PUBLIC_KEY);
+    expect(fsSync.existsSync(keyDir)).toBe(false);
+  });
+
   it("refuses a key import, keeping the key on disk, when its release fails", async () => {
     await keyOnDisk(HOLDER);
     gitHostMocks.releaseKey.mockRejectedValue(new Error("gitea-broker POST /internal/gitea/release-user-key → 502"));

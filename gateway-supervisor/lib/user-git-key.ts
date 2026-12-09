@@ -7,7 +7,7 @@ import { CUSTOMER_KEYS_DIR } from "./config.js";
 export type ServiceGitKeyRelease = "released" | "not-configured" | "unknown-user";
 
 export interface UserGitKeyReleaser {
-  releaseServiceKey: (slug: string, publicKey: string) => Promise<ServiceGitKeyRelease>;
+  releaseServiceKey?: (slug: string, publicKey: string) => Promise<ServiceGitKeyRelease>;
   releaseHostKey: (slug: string, publicKey: string) => Promise<void>;
   log: (message: string, fields?: { status: "failed" }) => void;
 }
@@ -28,7 +28,7 @@ function publicKeyOnDisk(keyDir: string): string | null {
 async function releaseRegistrations(slug: string, publicKey: string, releaser: UserGitKeyReleaser): Promise<void> {
   const failures: unknown[] = [];
   try {
-    const service = await releaser.releaseServiceKey(slug, publicKey);
+    const service = await releaser.releaseServiceKey?.(slug, publicKey);
     if (service === "unknown-user") {
       releaser.log(`[git] ${slug}: the platform has no user for ${slug}, so the provisioning service holds no row for this pod's key`);
     }
