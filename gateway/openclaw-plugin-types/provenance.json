@@ -19,15 +19,15 @@
   "files": {
     "package.json": "f08c58d9cd0ff145d8afbdee27e7ed2bbc86edc54738c1c635748bb39dd5bd3a",
     "plugin-sdk/agent-runtime.d.ts": "28b1d23ddc6f891ad09fbef94fe56b07cdc7fa13a9350632ee0823f51ac5e90a",
-    "plugin-sdk/core.d.ts": "077efb50be27529928e1c46657d46168f1427224541ad569a9e9ef62ab9e5217",
+    "plugin-sdk/core.d.ts": "e94352a9a7b32d09cf4287e8b81233cb1bc644e56c7bb0e0bac62c78717882d1",
     "plugin-sdk/health.d.ts": "8a2718038893b3d678b57e37f9ba9bf5e887715c99e76a60414330c4b281a835",
     "plugin-sdk/index.d.ts": "90a588a672e1f759ad5205d2ca62c3545686a66cbbcc35efaddaf2f665701856",
     "plugin-sdk/native-hook-relay-runtime.d.ts": "4efa8ffeb552a07335b1de31a21a6aa82efbab5317e58737124e0126c64edec7",
     "plugin-sdk/provider-auth-runtime.d.ts": "1d870fe62093881fb49355cb660a20b80a6afe27c9ad2400faf0810ea24905a7",
-    "plugin-sdk/provider-auth.d.ts": "b394f921108aa61e09d81626de7378fc1b620fe7e8b53a9a40c00a21ac9da823",
+    "plugin-sdk/provider-auth.d.ts": "f6d3464c0563a1b46676469c8c0369d7655b98a1df2e757bdb32d34c52ecf480",
     "plugin-sdk/provider-catalog-runtime.d.ts": "c5a61ccb4ef376f944161a9bad9fd49139c988bc1b918756ca240c04639a812f",
     "plugin-sdk/realtime-voice-provider.d.ts": "633bcb0d29eeb0dd100ded3d851f5212adc4c758a165fb1b4d9d5cf053260e89",
-    "plugin-sdk/realtime-voice.d.ts": "d0ef3cd29f61528c6d06b2932297c92a73a826b1baba31ba1a121686be5805a4",
+    "plugin-sdk/realtime-voice.d.ts": "f2ad30ff713e9cb2d30ff61a438761fea8e984bd591e23ab1a01a2c2504707b4",
     "plugin-sdk/security-runtime.d.ts": "38a3a566df4a3137cb5c2c8ffffba550cc68aa549acf89afb680eb8686d19b84",
     "plugin-sdk/tool-results.d.ts": "c19343f534b70a165d9847431396adc55e46c350269188cb77d87287b52d5238"
   }

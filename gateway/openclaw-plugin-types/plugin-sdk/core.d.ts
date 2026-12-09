@@ -8,24 +8,18 @@ export type PluginRegistrationMode =
   | "setup-runtime"
   | "cli-metadata";
 
+export type SecretRefSource = "env" | "file" | "exec" | "store";
+
+export type SecretInput = string | { source: SecretRefSource; provider: string; id: string };
+
 export type OpenClawConfig = {
   agents?: {
-    list?: Array<{ id?: string; [key: string]: unknown }>;
-    entries?: Record<string, Record<string, unknown> | null | undefined>;
+    list?: Array<{ id: string; [key: string]: unknown }>;
+    entries?: Record<string, Record<string, unknown>>;
     [key: string]: unknown;
   };
-  bindings?: unknown;
   models?: {
-    providers?: Record<
-      string,
-      {
-        baseUrl: string;
-        api?: string;
-        apiKey?: string;
-        models?: unknown[];
-        [key: string]: unknown;
-      }
-    >;
+    providers?: Record<string, ModelProviderConfig>;
     [key: string]: unknown;
   };
   [key: string]: unknown;
@@ -43,8 +37,16 @@ export type AgentToolTextBlock = {
   text: string;
 };
 
+export type AgentToolImageBlock = {
+  type: "image";
+  data: string;
+  mimeType: string;
+};
+
+export type AgentToolContentBlock = AgentToolTextBlock | AgentToolImageBlock;
+
 export type AgentToolResult<TDetails = unknown> = {
-  content: AgentToolTextBlock[];
+  content: AgentToolContentBlock[];
   details?: TDetails;
 };
 
@@ -282,27 +284,41 @@ export type OpenClawPluginService = {
   stop?: (ctx?: unknown) => void | Promise<void>;
 };
 
+export type ModelApi =
+  | "openai-completions"
+  | "openai-responses"
+  | "openai-chatgpt-responses"
+  | "anthropic-messages"
+  | "google-generative-ai"
+  | "google-interactions"
+  | "google-vertex"
+  | "github-copilot"
+  | "bedrock-converse-stream"
+  | "ollama"
+  | "pi-messages"
+  | "azure-openai-responses";
+
 export type ModelDefinitionConfig = {
   id: string;
   name: string;
-  api?: string;
+  api?: ModelApi;
   reasoning: boolean;
-  input: Array<"text" | "image">;
+  input: Array<"text" | "image" | "audio" | "video">;
   cost: {
     input: number;
     output: number;
     cacheRead: number;
     cacheWrite: number;
   };
-  contextWindow: number;
+  contextWindow?: number;
   maxTokens: number;
   [key: string]: unknown;
 };
 
 export type ModelProviderConfig = {
   baseUrl: string;
-  api?: string;
-  apiKey?: string;
+  api?: ModelApi;
+  apiKey?: SecretInput;
   models: ModelDefinitionConfig[];
   [key: string]: unknown;
 };
@@ -321,15 +337,37 @@ export type ProviderCatalogResult =
   | { providers: Record<string, ModelProviderConfig> }
   | null;
 
-export type UnifiedModelCatalogEntry = {
-  kind: "text" | "image" | "audio" | "video" | "embedding";
+export type UnifiedModelCatalogKind =
+  | "text"
+  | "voice"
+  | "image_generation"
+  | "video_generation"
+  | "music_generation";
+
+export type UnifiedModelCatalogSource =
+  | "manifest"
+  | "provider-index"
+  | "static"
+  | "live"
+  | "cache"
+  | "configured"
+  | "runtime-refresh";
+
+export type UnifiedModelCatalogEntry<TCapabilities = unknown> = {
+  kind: UnifiedModelCatalogKind;
   provider: string;
   model: string;
-  label: string;
-  source?: string;
+  label?: string;
+  source: UnifiedModelCatalogSource;
+  default?: boolean;
   configured?: boolean;
-  warnings?: string[];
-  [key: string]: unknown;
+  capabilities?: TCapabilities;
+  modes?: readonly string[];
+  authEnvVars?: readonly string[];
+  docsPath?: string;
+  fetchedAt?: number;
+  expiresAt?: number;
+  warnings?: readonly string[];
 };
 
 export type ProviderPlugin = {

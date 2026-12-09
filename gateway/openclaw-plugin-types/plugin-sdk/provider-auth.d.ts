@@ -1,7 +1,7 @@
 import type { OpenClawConfig } from "./core.js";
 
 export type SecretInputRef = {
-  source: "env" | "file" | "exec";
+  source: "env" | "file" | "exec" | "store";
   provider: string;
   id: string;
 };

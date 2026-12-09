@@ -92,7 +92,7 @@ export type RealtimeVoiceAgentConsultRunner = (params: {
 
 export type RealtimeVoiceGatewayRelayConnection = {
   url: string;
-  headers?: Record<string, string>;
+  headers: Record<string, string>;
   maxPayloadBytes?: number;
 };
 
@@ -240,7 +240,7 @@ export declare function getRealtimeVoiceProvider(
 
 export declare function readPcm16AudioStats(audio: Buffer): AudioEnergyStats;
 
-export declare function createSpeechThresholdGate(options?: {
+export declare function createSpeechThresholdGate(options: {
   cooldownMs?: number;
   peakThreshold?: number;
   rmsThreshold?: number;

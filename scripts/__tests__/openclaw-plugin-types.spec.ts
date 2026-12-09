@@ -153,11 +153,11 @@ describe("@octogee/openclaw-plugin-types artifact", () => {
           '    api.on("message_sent", (event, ctx) => { void event.isFinalReply; void ctx.sessionKey; });',
           '    api.on("before_tool_call", (_event, ctx) => { void ctx.abortSignal; void ctx.requester?.deviceId; });',
           '    api.registerGatewayMethod("octogee.ping", ({ respond, context }) => { respond(true, context.getRuntimeConfig()); }, { scope: "operator.read" });',
-          "    const req: RealtimeVoiceBridgeCreateRequest = { providerConfig: {}, onAudio: () => {}, onClearAudio: () => {}, gatewayRelayTransport: ({ url }) => ({ url }) };",
+          "    const req: RealtimeVoiceBridgeCreateRequest = { providerConfig: {}, onAudio: () => {}, onClearAudio: () => {}, gatewayRelayTransport: ({ url }) => ({ url, headers: {} }) };",
           '    createLazyRealtimeVoiceBridgeLifecycle({ label: "smoke", request: req, clearPending: () => {}, load: async () => { throw new Error("unused"); } });',
           "  },",
           "});",
-          'export const sampleCatalogEntry: UnifiedModelCatalogEntry = { kind: "text", provider: "openai", model: "gpt-5", label: "GPT-5" };',
+          'export const sampleCatalogEntry: UnifiedModelCatalogEntry = { kind: "text", provider: "openai", model: "gpt-5", label: "GPT-5", source: "live" };',
           "export type CheckedCatalog = [ProviderCatalogContext, ProviderCatalogResult, UnifiedModelCatalogEntry];",
           "",
         ].join("\n"),
@@ -236,6 +236,47 @@ describe("@octogee/openclaw-plugin-types artifact", () => {
           verifySource: false,
         }),
       ).toThrow(/Expected package\.json name "openclaw"/u);
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
+
+  it("matches re-emitted plugin-sdk declarations byte-for-byte with zero drift", () => {
+    const provenance = JSON.parse(readFileSync(path.join(TYPES_DIR, "provenance.json"), "utf8")) as {
+      openclawVersion: string;
+      sourceSha: string;
+    };
+    const temp = mkdtempSync(path.join(tmpdir(), "octogee-plugin-types-reemit-"));
+    try {
+      const checkout = path.join(temp, "openclaw");
+      const reemitted = path.join(temp, "out");
+      createSyntheticCheckout(checkout, PLUGIN_SDK_SUBPATHS);
+      const manifestPath = path.join(checkout, "package.json");
+      const manifest = JSON.parse(readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+      manifest.version = provenance.openclawVersion;
+      writeFileSync(manifestPath, JSON.stringify(manifest, null, 2));
+
+      emitPluginTypes({
+        openclawDir: checkout,
+        outDir: reemitted,
+        sourceSha: provenance.sourceSha,
+        verifySource: false,
+      });
+
+      const committedFiles = readdirSync(path.join(TYPES_DIR, "plugin-sdk")).sort();
+      const reemittedFiles = readdirSync(path.join(reemitted, "plugin-sdk")).sort();
+      expect(committedFiles).toEqual(reemittedFiles);
+      for (const file of committedFiles) {
+        expect(readFileSync(path.join(TYPES_DIR, "plugin-sdk", file), "utf8")).toBe(
+          readFileSync(path.join(reemitted, "plugin-sdk", file), "utf8"),
+        );
+      }
+      expect(readFileSync(path.join(TYPES_DIR, "package.json"), "utf8")).toBe(
+        readFileSync(path.join(reemitted, "package.json"), "utf8"),
+      );
+      expect(readFileSync(path.join(TYPES_DIR, "provenance.json"), "utf8")).toBe(
+        readFileSync(path.join(reemitted, "provenance.json"), "utf8"),
+      );
     } finally {
       rmSync(temp, { recursive: true, force: true });
     }

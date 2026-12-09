@@ -2,6 +2,7 @@
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -38,24 +39,18 @@ export type PluginRegistrationMode =
   | "setup-runtime"
   | "cli-metadata";
 
+export type SecretRefSource = "env" | "file" | "exec" | "store";
+
+export type SecretInput = string | { source: SecretRefSource; provider: string; id: string };
+
 export type OpenClawConfig = {
   agents?: {
-    list?: Array<{ id?: string; [key: string]: unknown }>;
-    entries?: Record<string, Record<string, unknown> | null | undefined>;
+    list?: Array<{ id: string; [key: string]: unknown }>;
+    entries?: Record<string, Record<string, unknown>>;
     [key: string]: unknown;
   };
-  bindings?: unknown;
   models?: {
-    providers?: Record<
-      string,
-      {
-        baseUrl: string;
-        api?: string;
-        apiKey?: string;
-        models?: unknown[];
-        [key: string]: unknown;
-      }
-    >;
+    providers?: Record<string, ModelProviderConfig>;
     [key: string]: unknown;
   };
   [key: string]: unknown;
@@ -73,8 +68,16 @@ export type AgentToolTextBlock = {
   text: string;
 };
 
+export type AgentToolImageBlock = {
+  type: "image";
+  data: string;
+  mimeType: string;
+};
+
+export type AgentToolContentBlock = AgentToolTextBlock | AgentToolImageBlock;
+
 export type AgentToolResult<TDetails = unknown> = {
-  content: AgentToolTextBlock[];
+  content: AgentToolContentBlock[];
   details?: TDetails;
 };
 
@@ -312,27 +315,41 @@ export type OpenClawPluginService = {
   stop?: (ctx?: unknown) => void | Promise<void>;
 };
 
+export type ModelApi =
+  | "openai-completions"
+  | "openai-responses"
+  | "openai-chatgpt-responses"
+  | "anthropic-messages"
+  | "google-generative-ai"
+  | "google-interactions"
+  | "google-vertex"
+  | "github-copilot"
+  | "bedrock-converse-stream"
+  | "ollama"
+  | "pi-messages"
+  | "azure-openai-responses";
+
 export type ModelDefinitionConfig = {
   id: string;
   name: string;
-  api?: string;
+  api?: ModelApi;
   reasoning: boolean;
-  input: Array<"text" | "image">;
+  input: Array<"text" | "image" | "audio" | "video">;
   cost: {
     input: number;
     output: number;
     cacheRead: number;
     cacheWrite: number;
   };
-  contextWindow: number;
+  contextWindow?: number;
   maxTokens: number;
   [key: string]: unknown;
 };
 
 export type ModelProviderConfig = {
   baseUrl: string;
-  api?: string;
-  apiKey?: string;
+  api?: ModelApi;
+  apiKey?: SecretInput;
   models: ModelDefinitionConfig[];
   [key: string]: unknown;
 };
@@ -351,15 +368,37 @@ export type ProviderCatalogResult =
   | { providers: Record<string, ModelProviderConfig> }
   | null;
 
-export type UnifiedModelCatalogEntry = {
-  kind: "text" | "image" | "audio" | "video" | "embedding";
+export type UnifiedModelCatalogKind =
+  | "text"
+  | "voice"
+  | "image_generation"
+  | "video_generation"
+  | "music_generation";
+
+export type UnifiedModelCatalogSource =
+  | "manifest"
+  | "provider-index"
+  | "static"
+  | "live"
+  | "cache"
+  | "configured"
+  | "runtime-refresh";
+
+export type UnifiedModelCatalogEntry<TCapabilities = unknown> = {
+  kind: UnifiedModelCatalogKind;
   provider: string;
   model: string;
-  label: string;
-  source?: string;
+  label?: string;
+  source: UnifiedModelCatalogSource;
+  default?: boolean;
   configured?: boolean;
-  warnings?: string[];
-  [key: string]: unknown;
+  capabilities?: TCapabilities;
+  modes?: readonly string[];
+  authEnvVars?: readonly string[];
+  docsPath?: string;
+  fetchedAt?: number;
+  expiresAt?: number;
+  warnings?: readonly string[];
 };
 
 export type ProviderPlugin = {
@@ -521,7 +560,7 @@ export declare function registerNativeHookRelayForBundledRuntime(
   "provider-auth.d.ts": `import type { OpenClawConfig } from "./core.js";
 
 export type SecretInputRef = {
-  source: "env" | "file" | "exec";
+  source: "env" | "file" | "exec" | "store";
   provider: string;
   id: string;
 };
@@ -726,7 +765,7 @@ export type RealtimeVoiceAgentConsultRunner = (params: {
 
 export type RealtimeVoiceGatewayRelayConnection = {
   url: string;
-  headers?: Record<string, string>;
+  headers: Record<string, string>;
   maxPayloadBytes?: number;
 };
 
@@ -874,7 +913,7 @@ export declare function getRealtimeVoiceProvider(
 
 export declare function readPcm16AudioStats(audio: Buffer): AudioEnergyStats;
 
-export declare function createSpeechThresholdGate(options?: {
+export declare function createSpeechThresholdGate(options: {
   cooldownMs?: number;
   peakThreshold?: number;
   rmsThreshold?: number;
@@ -982,7 +1021,7 @@ import type * as EmitRealtimeVoiceProvider from "__EMIT__/plugin-sdk/realtime-vo
 import type * as EmitSecurityRuntime from "__EMIT__/plugin-sdk/security-runtime.js";
 import type * as EmitToolResults from "__EMIT__/plugin-sdk/tool-results.js";
 
-type AssertAssignable<From, To> = From extends To ? true : never;
+type AssertAssignable<From, To> = [From] extends [To] ? true : false;
 type AssertTrue<T extends true> = T;
 
 type _ListAgentIds = AssertTrue<AssertAssignable<typeof SrcAgentRuntime.listAgentIds, typeof EmitAgentRuntime.listAgentIds>>;
@@ -1001,14 +1040,11 @@ type _VoiceClose = AssertTrue<AssertAssignable<EmitRealtimeVoice.RealtimeVoiceCl
 type _VoiceBridgeReq = AssertTrue<AssertAssignable<SrcRealtimeVoice.RealtimeVoiceBridgeCreateRequest, EmitRealtimeVoice.RealtimeVoiceBridgeCreateRequest>>;
 type _HealthSnapshot = AssertTrue<AssertAssignable<Awaited<ReturnType<typeof SrcHealth.readConfigFileSnapshot>>, EmitHealth.ConfigFileSnapshot>>;
 type _HealthCall = AssertTrue<AssertAssignable<Parameters<typeof EmitHealth.readConfigFileSnapshot>, Parameters<typeof SrcHealth.readConfigFileSnapshot>>>;
-type _MessageSentFinalReply = Parameters<
-  Extract<
-    Parameters<SrcCore.OpenClawPluginApi["on"]>,
-    ["message_sent", ...unknown[]]
-  >[1]
->[0]["isFinalReply"] extends EmitCore.PluginHookMessageSentEvent["isFinalReply"]
-  ? true
-  : never;
+declare const srcPluginApi: SrcCore.OpenClawPluginApi;
+srcPluginApi.on("message_sent", (event) => {
+  const flag: EmitCore.PluginHookMessageSentEvent["isFinalReply"] = event.isFinalReply;
+  void flag;
+});
 type _UnifiedCatalog = AssertTrue<AssertAssignable<EmitCore.UnifiedModelCatalogEntry, SrcCore.UnifiedModelCatalogEntry>>;
 type _CatalogCtx = AssertTrue<AssertAssignable<SrcCore.ProviderCatalogContext, EmitCore.ProviderCatalogContext>>;
 type _ProviderAuthLock = AssertTrue<AssertAssignable<Parameters<typeof EmitProviderAuth.updateAuthProfileStoreWithLock>[0]["agentDir"], Parameters<typeof SrcProviderAuth.updateAuthProfileStoreWithLock>[0]["agentDir"]>>;
@@ -1033,7 +1069,6 @@ export type VerificationTokens = [
   _VoiceBridgeReq,
   _HealthSnapshot,
   _HealthCall,
-  _MessageSentFinalReply,
   _UnifiedCatalog,
   _CatalogCtx,
   _ProviderAuthLock,
@@ -1208,46 +1243,53 @@ export function emitPluginTypes({
   }
   const openclawVersion = String(openclawManifest.version ?? "0.0.0");
   const resolvedOutDir = path.resolve(outDir);
-  const sdkOutDir = path.join(resolvedOutDir, "plugin-sdk");
-  rmSync(resolvedOutDir, { recursive: true, force: true });
-  mkdirSync(sdkOutDir, { recursive: true });
-
-  const fileDigests = {};
+  const stageDir = mkdtempSync(path.join(os.tmpdir(), "octogee-plugin-types-stage-"));
   const writtenFiles = ["index.d.ts", ...subpaths.map((subpath) => `${subpath}.d.ts`)];
-  for (const filename of writtenFiles) {
-    const content = DECLARATION_FILES[filename];
-    if (!content) {
-      throw new Error(`Missing declaration template for plugin-sdk/${filename}`);
+  try {
+    const sdkStageDir = path.join(stageDir, "plugin-sdk");
+    mkdirSync(sdkStageDir, { recursive: true });
+
+    const fileDigests = {};
+    for (const filename of writtenFiles) {
+      const content = DECLARATION_FILES[filename];
+      if (!content) {
+        throw new Error(`Missing declaration template for plugin-sdk/${filename}`);
+      }
+      writeFileSync(path.join(sdkStageDir, filename), content);
+      fileDigests[`plugin-sdk/${filename}`] = sha256Hex(content);
     }
-    const target = path.join(sdkOutDir, filename);
-    writeFileSync(target, content);
-    fileDigests[`plugin-sdk/${filename}`] = sha256Hex(content);
-  }
 
-  const pkgManifest = buildPluginTypesManifest({
-    openclawVersion,
-    sourceSha: resolvedSha,
-    subpaths,
-  });
-  const pkgJson = `${JSON.stringify(pkgManifest, null, 2)}\n`;
-  writeFileSync(path.join(resolvedOutDir, "package.json"), pkgJson);
-  fileDigests["package.json"] = sha256Hex(pkgJson);
+    const pkgManifest = buildPluginTypesManifest({
+      openclawVersion,
+      sourceSha: resolvedSha,
+      subpaths,
+    });
+    const pkgJson = `${JSON.stringify(pkgManifest, null, 2)}\n`;
+    writeFileSync(path.join(stageDir, "package.json"), pkgJson);
+    fileDigests["package.json"] = sha256Hex(pkgJson);
 
-  const provenance = {
-    schemaVersion: 1,
-    packageName: pkgManifest.name,
-    openclawVersion,
-    sourceSha: resolvedSha,
-    subpaths: [...subpaths],
-    files: Object.fromEntries(Object.entries(fileDigests).sort(([a], [b]) => a.localeCompare(b))),
-  };
-  writeFileSync(
-    path.join(resolvedOutDir, "provenance.json"),
-    `${JSON.stringify(provenance, null, 2)}\n`,
-  );
+    const provenance = {
+      schemaVersion: 1,
+      packageName: pkgManifest.name,
+      openclawVersion,
+      sourceSha: resolvedSha,
+      subpaths: [...subpaths],
+      files: Object.fromEntries(Object.entries(fileDigests).sort(([a], [b]) => a.localeCompare(b))),
+    };
+    writeFileSync(
+      path.join(stageDir, "provenance.json"),
+      `${JSON.stringify(provenance, null, 2)}\n`,
+    );
 
-  if (verifySource) {
-    verifyPluginTypesAgainstCheckout(resolvedCheckout, resolvedOutDir);
+    if (verifySource) {
+      verifyPluginTypesAgainstCheckout(resolvedCheckout, stageDir);
+    }
+
+    rmSync(resolvedOutDir, { recursive: true, force: true });
+    mkdirSync(path.dirname(resolvedOutDir), { recursive: true });
+    cpSync(stageDir, resolvedOutDir, { recursive: true });
+  } finally {
+    rmSync(stageDir, { recursive: true, force: true });
   }
 
   return {
