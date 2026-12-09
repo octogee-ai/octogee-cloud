@@ -80,7 +80,7 @@ export function postgresBundle({ root, published, sourceSha, previousObject, pre
   const copies = [
     ...["package.json", "package-lock.json", "qualify-agent-store-routines.mjs", "src/agent-store-routines.json"].map(name => ({ from: join(ROOT, "core", name), to: `core/${name}` })),
     { from: join(ROOT, "core/dist"), to: "core/dist" },
-    ...["package.json", "package-lock.json", "vitest.config.ts", "test-setup", "specs/openclaw-state-pin-roll.spec.ts"].map(name => ({ from: join(ROOT, "tests", name), to: `tests/${name}` })),
+    ...["package.json", "package-lock.json", "vitest.config.ts", "test-setup", "specs/openclaw-state-pin-roll.spec.ts", "specs/builder-memory-native.spec.ts"].map(name => ({ from: join(ROOT, "tests", name), to: `tests/${name}` })),
     { from: join(ROOT, "shared/types"), to: "shared/types" },
     { from: join(ROOT, "core/src/fixtures/deployment-targets.json"), to: "core/src/fixtures/deployment-targets.json" },
     { from: join(ROOT, "gateway/openclaw-tarball/current.json"), to: "gateway/openclaw-tarball/current.json" },

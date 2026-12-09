@@ -9,3 +9,6 @@
   changes unless the human already authorized that action.
 - Keep credentials out of files, Git history and exported artifacts.
 - End a work session with accurate completion, verification and remaining work.
+- When asked about earlier work on a Builder gateway, use `memory_search` with
+  `corpus: "sessions"` for this agent's conversations and `corpus: "memory"`
+  for its notes. Verify completion against the commit, test run or artifact.

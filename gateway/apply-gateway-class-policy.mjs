@@ -441,7 +441,7 @@ function convergePlatformCapabilities(config, isolated) {
   config.meta.migrations.skillWorkshopPlugin = true;
   config.tools ??= {};
   if (isolated) {
-    addIsolatedToolCapabilities(config, OCTOGEE_WORKFLOW_TOOLS);
+    addIsolatedToolCapabilities(config, [...OCTOGEE_WORKFLOW_TOOLS, "memory_search", "memory_get"]);
   } else {
     config.tools.profile = "coding";
     delete config.tools.allow;
