@@ -17,6 +17,9 @@ export declare function createGoogleIdentityProvider(options: {
 }): IdentityProvider;
 export declare function createOperatorKeyIdentityProvider(options: {
     readonly publicKey: string;
+    readonly audience?: string;
+    readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly allowUnboundAudience?: boolean;
     readonly now?: () => number;
 }): IdentityProvider;
 export declare function operatorKeyIdentityFromEnvironment(env: Record<string, string | undefined>): IdentityProvider | null;

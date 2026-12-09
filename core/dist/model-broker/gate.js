@@ -9,13 +9,15 @@ export function estimateRequestReservationUsd(input) {
     const inputTokens = input.bodyBytes > 0
         ? Math.max(1, Math.ceil(input.bodyBytes / CHARS_PER_TOKEN_ESTIMATE))
         : 1;
-    const outputTokens = input.purpose === "embeddings"
-        ? 0
-        : typeof input.maxOutputTokens === "number" &&
+    let outputTokens = 0;
+    if (input.purpose !== "embeddings") {
+        const hasMaxOutput = typeof input.maxOutputTokens === "number" &&
             Number.isFinite(input.maxOutputTokens) &&
-            input.maxOutputTokens > 0
+            input.maxOutputTokens > 0;
+        outputTokens = hasMaxOutput
             ? Math.min(Math.ceil(input.maxOutputTokens), MAX_RESERVED_OUTPUT_TOKENS)
             : DEFAULT_RESERVED_OUTPUT_TOKENS;
+    }
     const model = input.model?.trim() || "unknown";
     try {
         const cost = estimateModelBrokerCost(input.provider, model, {

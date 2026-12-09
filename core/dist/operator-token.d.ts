@@ -3,6 +3,7 @@ export declare const OPERATOR_KEY_ISSUER = "octogee-operator-key";
 export interface VerifyOperatorTokenOptions {
     readonly audience?: string;
     readonly env?: Readonly<Record<string, string | undefined>>;
+    readonly allowUnboundAudience?: boolean;
 }
 export declare function operatorTokenAudienceFromEnvironment(env?: Readonly<Record<string, string | undefined>>): string | undefined;
 export declare function signOperatorToken(options: {

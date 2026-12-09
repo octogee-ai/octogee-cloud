@@ -1,9 +1,11 @@
 import { lookup } from "node:dns/promises";
+import * as https from "node:https";
 import { BlockList, isIP } from "node:net";
 import { log } from "../config.js";
 import { getMmAdminToken } from "./client.js";
 export const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
 export const AVATAR_FETCH_TIMEOUT_MS = 10_000;
+/* eslint-disable sonarjs/no-hardcoded-ip */
 const GKE_SERVICE_CIDR = "34.118.224.0/20";
 const RESERVED_CIDRS = [
     "0.0.0.0/8",
@@ -33,6 +35,7 @@ const RESERVED_CIDRS = [
     "fe80::/10",
     "ff00::/8",
 ];
+/* eslint-enable sonarjs/no-hardcoded-ip */
 const BLOCKED_HOST_SUFFIXES = [".localhost", ".local", ".internal", ".svc"];
 function addCidr(list, cidr) {
     const [address, prefixText, extra] = cidr.trim().split("/");
@@ -61,57 +64,135 @@ export function isPrivateOrReservedIp(ip) {
         return true;
     return reservedRanges().check(address, family === 4 ? "ipv4" : "ipv6");
 }
-async function refusalReason(source) {
+function normalizeHost(hostname) {
+    let host = hostname.toLowerCase();
+    if (host.startsWith("[") && host.endsWith("]")) {
+        host = host.slice(1, -1);
+    }
+    while (host.endsWith(".")) {
+        host = host.slice(0, -1);
+    }
+    return host;
+}
+async function resolvePublicTarget(source) {
     let url;
     try {
         url = new URL(source);
     }
     catch {
-        return "the image source is not a url";
+        return { ok: false, reason: "the image source is not a url" };
     }
     if (url.protocol !== "https:")
-        return "the image source is not an https url";
-    const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+        return { ok: false, reason: "the image source is not an https url" };
+    const host = normalizeHost(url.hostname);
     if (host === "localhost" || BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
-        return "the image host is internal";
+        return { ok: false, reason: "the image host is internal" };
     }
-    if (isIP(host))
-        return isPrivateOrReservedIp(host) ? "the image host is a private or reserved address" : null;
+    const literalFamily = isIP(host);
+    if (literalFamily === 4 || literalFamily === 6) {
+        if (isPrivateOrReservedIp(host)) {
+            return { ok: false, reason: "the image host is a private or reserved address" };
+        }
+        return { ok: true, target: { url, address: host, family: literalFamily } };
+    }
     const resolved = await lookup(host, { all: true });
     if (resolved.length === 0 || resolved.some(({ address }) => isPrivateOrReservedIp(address))) {
-        return "the image host resolves to a private or reserved address";
+        return { ok: false, reason: "the image host resolves to a private or reserved address" };
     }
-    return null;
+    const primary = resolved[0];
+    return {
+        ok: true,
+        target: { url, address: primary.address, family: primary.family === 6 ? 6 : 4 },
+    };
 }
-async function readCapped(response, limit) {
-    const declared = Number(response.headers.get("content-length") ?? "0");
+function createPinnedLookup(address, family) {
+    return (_hostname, options, callback) => {
+        const cb = typeof options === "function" ? options : callback;
+        const all = typeof options === "object" && options !== null && options.all === true;
+        if (!cb)
+            return;
+        if (all) {
+            cb(null, [{ address, family }]);
+            return;
+        }
+        cb(null, address, family);
+    };
+}
+function readIncomingCapped(res, limit, onDone) {
+    const declared = Number(res.headers["content-length"] ?? "0");
     if (declared > limit) {
-        await response.body?.cancel();
-        return null;
+        res.destroy();
+        onDone({ kind: "oversize" });
+        return;
     }
-    const reader = response.body?.getReader();
-    if (!reader)
-        return new Uint8Array();
     const chunks = [];
     let total = 0;
-    for (;;) {
-        const { done, value } = await reader.read();
-        if (done)
-            break;
-        total += value.byteLength;
+    let settled = false;
+    const finish = (result) => {
+        if (settled)
+            return;
+        settled = true;
+        onDone(result);
+    };
+    res.on("data", (chunk) => {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += buf.byteLength;
         if (total > limit) {
-            await reader.cancel();
-            return null;
+            res.destroy();
+            finish({ kind: "oversize" });
+            return;
         }
-        chunks.push(value);
-    }
-    const bytes = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-        bytes.set(chunk, offset);
-        offset += chunk.byteLength;
-    }
-    return bytes;
+        chunks.push(buf);
+    });
+    res.on("end", () => finish({ kind: "ok", bytes: Buffer.concat(chunks, total) }));
+    res.on("error", (err) => finish({ kind: "error", err }));
+}
+function downloadPinnedAvatar(target) {
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (value) => {
+            if (settled)
+                return;
+            settled = true;
+            resolve(value);
+        };
+        const fail = (err) => {
+            if (settled)
+                return;
+            settled = true;
+            reject(err);
+        };
+        const req = https.request(target.url, {
+            method: "GET",
+            lookup: createPinnedLookup(target.address, target.family),
+            signal: AbortSignal.timeout(AVATAR_FETCH_TIMEOUT_MS),
+        }, (res) => {
+            const status = res.statusCode ?? 0;
+            if (status < 200 || status >= 300) {
+                res.resume();
+                finish(null);
+                return;
+            }
+            const rawContentType = res.headers["content-type"];
+            const contentType = Array.isArray(rawContentType)
+                ? rawContentType[0] || "image/png"
+                : rawContentType || "image/png";
+            readIncomingCapped(res, AVATAR_MAX_BYTES, (outcome) => {
+                if (outcome.kind === "oversize") {
+                    req.destroy();
+                    finish("oversize");
+                }
+                else if (outcome.kind === "error") {
+                    fail(outcome.err);
+                }
+                else {
+                    finish({ bytes: outcome.bytes, contentType });
+                }
+            });
+        });
+        req.on("error", fail);
+        req.end();
+    });
 }
 export async function mmUploadAvatar(userId, imageUrl) {
     const MM_URL = process.env.MM_URL;
@@ -119,27 +200,20 @@ export async function mmUploadAvatar(userId, imageUrl) {
     if (!MM_URL || !token)
         return false;
     try {
-        const refused = await refusalReason(imageUrl);
-        if (refused) {
-            log(`⚠ [mattermost] avatar source refused: ${refused}`);
+        const resolved = await resolvePublicTarget(imageUrl);
+        if (!resolved.ok) {
+            log(`⚠ [mattermost] avatar source refused: ${resolved.reason}`);
             return false;
         }
-        const imgResp = await fetch(imageUrl, {
-            redirect: "error",
-            signal: AbortSignal.timeout(AVATAR_FETCH_TIMEOUT_MS),
-        });
-        if (!imgResp.ok) {
-            await imgResp.body?.cancel();
-            return false;
-        }
-        const bytes = await readCapped(imgResp, AVATAR_MAX_BYTES);
-        if (!bytes) {
+        const downloaded = await downloadPinnedAvatar(resolved.target);
+        if (downloaded === "oversize") {
             log(`⚠ [mattermost] avatar source refused: the image is larger than ${AVATAR_MAX_BYTES} bytes`);
             return false;
         }
-        const contentType = imgResp.headers.get("content-type") || "image/png";
-        const ext = contentType.includes("jpeg") || contentType.includes("jpg") ? ".jpg" : ".png";
-        const blob = new Blob([bytes], { type: contentType });
+        if (!downloaded)
+            return false;
+        const ext = downloaded.contentType.includes("jpeg") || downloaded.contentType.includes("jpg") ? ".jpg" : ".png";
+        const blob = new Blob([new Uint8Array(downloaded.bytes)], { type: downloaded.contentType });
         const form = new FormData();
         form.append("image", blob, `avatar${ext}`);
         const resp = await fetch(`${MM_URL}/api/v4/users/${userId}/image`, {

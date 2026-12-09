@@ -1080,6 +1080,9 @@ function unsafeBranchConfigEntry(entries, branch) {
     const hasCanonicalMainUpstream = mainRemoteCount === 1 && mainMergeCount === 1;
     return hasNoMainUpstream || hasCanonicalMainUpstream ? null : `branch.${branch}`;
 }
+function isUnsafeCoreSymlinksEntry(key, value) {
+    return key.toLowerCase() === "core.symlinks" && value.toLowerCase() !== "false";
+}
 function unsafeConfigEntry(entries, expectedRemote, branch) {
     let originUrlCount = 0;
     let originFetchCount = 0;
@@ -1089,16 +1092,14 @@ function unsafeConfigEntry(entries, expectedRemote, branch) {
         if (!parsed)
             return MALFORMED_REPOSITORY;
         const { key, value } = parsed;
-        if (isUnsafeLocalConfigKey(key))
+        if (isUnsafeLocalConfigKey(key) || isUnsafeCoreSymlinksEntry(key, value))
             return key;
-        if (key.toLowerCase() === "core.symlinks" && value.toLowerCase() !== "false")
-            return key;
-        if (expectedRemote && key.startsWith("branch.")) {
+        if (!expectedRemote)
+            continue;
+        if (key.startsWith("branch.")) {
             mainBranchEntries.push(parsed);
             continue;
         }
-        if (!expectedRemote)
-            continue;
         if (!key.startsWith("remote."))
             continue;
         if (!validRemoteConfigEntry(key, value, expectedRemote))
