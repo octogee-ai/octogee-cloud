@@ -585,6 +585,10 @@ spec:
               mountPath: /run/user/1000
             - name: desktop-shm
               mountPath: /dev/shm
+            {{- if not $vmRuntime }}
+            - name: desktop-control-secret
+              mountPath: /run/octogee-desktop-control
+            {{- end }}
             {{- end }}
             # OpenClaw's exec secret provider requires the resolver to be owned
             # by the runtime uid, so the image cannot make it root-owned. The
@@ -889,6 +893,11 @@ spec:
             - name: desktop-node-identity
               mountPath: /run/octogee/desktop-node-identity
               readOnly: true
+            {{- if not $vmRuntime }}
+            - name: desktop-control-secret
+              mountPath: /var/run/secrets/octogee-desktop-control
+              readOnly: true
+            {{- end }}
             {{- end }}
             - name: tmp
               mountPath: /tmp
@@ -986,6 +995,12 @@ spec:
           emptyDir:
             medium: Memory
             sizeLimit: 256Mi
+        {{- if not $vmRuntime }}
+        - name: desktop-control-secret
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        {{- end }}
         {{- end }}
         - name: secret-resolver
           emptyDir:

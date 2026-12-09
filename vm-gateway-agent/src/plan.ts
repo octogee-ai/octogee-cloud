@@ -195,6 +195,7 @@ export function planContainer(
       Binds: [
         ...bindsFor(bundle, bound, ctx),
         ...(gatewayService ? [gatewayHomeBind(x11Gateway, ctx.stateRoot)] : []),
+        ...(x11Gateway ? [`${HOST_DESKTOP_CONTROL_SECRET_DIR}:${HOST_DESKTOP_CONTROL_SECRET_DIR}:ro`] : []),
         ...(edgeService ? [`${HOST_DESKTOP_CONTROL_SECRET_DIR}:${GATEWAY_EDGE_DESKTOP_CONTROL_SECRET_DIR}:ro`] : []),
         ...(desktopService
           // eslint-disable-next-line sonarjs/publicly-writable-directories -- XWayland requires its standard socket directory; the mount is read-only.

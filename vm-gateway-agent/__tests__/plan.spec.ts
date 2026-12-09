@@ -198,6 +198,7 @@ describe("planBundle", () => {
     const x11 = withShm("x11");
     const gateway = x11.services[0].config.HostConfig as Host;
     expect(gateway.Binds).toContain("/srv/octogee/desktop-home:/home/octo");
+    expect(gateway.Binds).toContain("/run/octogee-desktop-control:/run/octogee-desktop-control:ro");
     expect(gateway.Binds).not.toContain("/home/octo:/home/octo");
     expect(gateway.Binds).not.toContain("/home/octo/Documents:/home/octo/Documents");
     expect(gateway.Binds.filter((bind) => bind.endsWith(":/dev/shm"))).toEqual([]);
@@ -207,6 +208,7 @@ describe("planBundle", () => {
     expect(gateway).not.toHaveProperty("Mounts");
     const edge = x11.services[1].config.HostConfig as Host;
     expect(edge.Binds.filter((bind) => bind.includes("/home/octo"))).toEqual([]);
+    expect(edge.Binds).toContain("/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro");
     expect(edge.CapDrop).toEqual(["ALL"]);
     expect(edge).not.toHaveProperty("ShmSize");
     expect(edge.SecurityOpt).toEqual(["no-new-privileges:true"]);
@@ -214,6 +216,7 @@ describe("planBundle", () => {
     expect((planBundle(omarchyEra, ctx).services[0].config.HostConfig as Host).Binds).toContain("/home/octo/Documents:/home/octo/Documents");
     const omarchy = withShm("omarchy").services[0].config.HostConfig as Host;
     expect(omarchy.Binds).toContain("/home/octo/Documents:/home/octo/Documents");
+    expect(omarchy.Binds).not.toContain("/run/octogee-desktop-control:/run/octogee-desktop-control:ro");
     expect(omarchy.Binds).toContain("/srv/octogee/volumes/desktop-shm:/dev/shm");
     expect(omarchy.CapDrop).toEqual(["ALL"]);
     expect(omarchy).not.toHaveProperty("ShmSize");

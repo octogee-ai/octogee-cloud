@@ -152,6 +152,21 @@ describe("charts/octogee-gateway/ — isolated gateway as a Kubernetes pod", () 
     const { deployment, rendered } = renderDeployment(cold);
     expect(deployment.spec.strategy).toEqual({ type: "RollingUpdate", rollingUpdate: { maxSurge: 1, maxUnavailable: 0 } });
     expect(deployment.spec.template.spec.volumes).toContainEqual({ name: "data", emptyDir: { sizeLimit: "4Gi" } });
+    expect(deployment.spec.template.spec.volumes).toContainEqual({
+      name: "desktop-control-secret",
+      emptyDir: { medium: "Memory", sizeLimit: "1Mi" },
+    });
+    expect(container(deployment, "gateway").volumeMounts).toContainEqual({
+      name: "desktop-control-secret",
+      mountPath: "/run/octogee-desktop-control",
+    });
+    expect(container(deployment, "gateway-edge").volumeMounts).toContainEqual({
+      name: "desktop-control-secret",
+      mountPath: "/var/run/secrets/octogee-desktop-control",
+      readOnly: true,
+    });
+    const vmX11 = renderDeployment({ runtimeKind: "gce-vm", computerDesktop: "x11", rollStrategy: "surge" }).deployment;
+    expect(vmX11.spec.template.spec.volumes.map(volume => volume.name)).not.toContain("desktop-control-secret");
     expect(rendered).not.toContain("podsnapshot.gke.io/ps-name");
     expect(deployment.spec.template.metadata?.labels).not.toHaveProperty("octogee-hobby-checkpoint-slot");
     expect(deployment.spec.template.metadata?.labels?.["octogee.ai/checkpoint-release"]).toBe("2");
