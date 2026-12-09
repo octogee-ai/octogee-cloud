@@ -67,6 +67,9 @@ export function createGoogleIdentityProvider(options: {
 
 export function createOperatorKeyIdentityProvider(options: {
   readonly publicKey: string;
+  readonly audience?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly allowUnboundAudience?: boolean;
   readonly now?: () => number;
 }): IdentityProvider {
   const key = operatorPublicKey(options.publicKey);
@@ -74,7 +77,13 @@ export function createOperatorKeyIdentityProvider(options: {
   return {
     issuers: [OPERATOR_KEY_ISSUER],
     verifyBearer: async (token) => {
-      const subject = verifyOperatorToken(token, key, now());
+      const subject = verifyOperatorToken(token, key, now(), {
+        ...("audience" in options ? { audience: options.audience } : {}),
+        ...(options.env !== undefined ? { env: options.env } : {}),
+        ...(options.allowUnboundAudience !== undefined
+          ? { allowUnboundAudience: options.allowUnboundAudience }
+          : {}),
+      });
       return { ownerId: `operator:${subject}`, email: null, operator: true, operatorOnly: true };
     },
   };
@@ -82,7 +91,7 @@ export function createOperatorKeyIdentityProvider(options: {
 
 export function operatorKeyIdentityFromEnvironment(env: Record<string, string | undefined>): IdentityProvider | null {
   const publicKey = env.FLEET_OPERATOR_PUBLIC_KEY?.trim() ?? "";
-  return publicKey === "" ? null : createOperatorKeyIdentityProvider({ publicKey });
+  return publicKey === "" ? null : createOperatorKeyIdentityProvider({ publicKey, env });
 }
 
 export function googleIdentityFromEnvironment(env: Record<string, string | undefined>): IdentityProvider | null {

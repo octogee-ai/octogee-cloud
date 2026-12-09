@@ -86,12 +86,15 @@ describe("operator token audience binding", () => {
     });
   });
 
-  it("allows tokens with or without a valid string aud when audience verification is unconfigured", () => {
+  it("fails closed when audience verification is unconfigured, including tokens carrying a foreign aud", () => {
     delete process.env.FLEET_OPERATOR_TOKEN_AUDIENCE;
     const unbound = signOperatorToken({ privateKey: keys.privateKeyPem, subject: "ada", now: () => now });
-    const bound = signOperatorToken({ privateKey: keys.privateKeyPem, subject: "ada", audience: "test", now: () => now });
-    expect(verifyOperatorToken(unbound, keys.publicKeyObject, now, { env: {} })).toBe("ada");
-    expect(verifyOperatorToken(bound, keys.publicKeyObject, now, { env: {} })).toBe("ada");
+    const foreign = signOperatorToken({ privateKey: keys.privateKeyPem, subject: "ada", audience: "test", now: () => now });
+    expect(() => verifyOperatorToken(unbound, keys.publicKeyObject, now, { env: {} })).toThrow("not configured");
+    expect(() => verifyOperatorToken(unbound, keys.publicKeyObject, now, { env: { FLEET_OPERATOR_TOKEN_AUDIENCE: "   " } })).toThrow("not configured");
+    expect(() => verifyOperatorToken(foreign, keys.publicKeyObject, now, { env: {} })).toThrow("audience");
+    expect(() => verifyOperatorToken(foreign, keys.publicKeyObject, now, { env: {}, allowUnboundAudience: true })).toThrow("audience");
+    expect(verifyOperatorToken(unbound, keys.publicKeyObject, now, { env: {}, allowUnboundAudience: true })).toBe("ada");
   });
 
   it("reads FLEET_OPERATOR_TOKEN_AUDIENCE from the environment", () => {

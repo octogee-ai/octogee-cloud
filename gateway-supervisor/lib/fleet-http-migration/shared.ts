@@ -224,6 +224,10 @@ function rejectInvalidSlug(slug: string, res: Response): boolean {
   return false;
 }
 
+function requestPathForSignature(req: Request): string {
+  return req.originalUrl ?? req.path ?? "";
+}
+
 export function parseAndVerifyJsonBody<T extends MigrationRequestBody>(
   req: Request,
   res: Response,
@@ -245,17 +249,15 @@ export function parseAndVerifyJsonBody<T extends MigrationRequestBody>(
   }
   if (rejectInvalidSlug(body.slug, res)) return null;
 
-  const sigHeader = req.header(SIGNATURE_HEADER);
-
   const sigValid = verifyFleetHttpRequest(
     deps.publicKey,
     {
       method: req.method ?? "",
-      path: req.originalUrl ?? req.path ?? "",
+      path: requestPathForSignature(req),
       jobId: scopeJobId(body.migrationId, deps.gatewayId),
       rawBody,
     },
-    sigHeader ?? undefined,
+    req.header(SIGNATURE_HEADER) ?? undefined,
   );
   if (!sigValid) {
     log(`[migration-http] 🔴 bad signature migrationId=${body.migrationId} slug=${body.slug}`, { status: "failed" });

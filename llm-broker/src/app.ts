@@ -416,6 +416,14 @@ function positiveFiniteNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
 }
 
+function parseMaxOutputTokens(record: Record<string, unknown> | null): number | null {
+  return (
+    positiveFiniteNumber(record?.max_tokens) ??
+    positiveFiniteNumber(record?.max_output_tokens) ??
+    positiveFiniteNumber(record?.max_completion_tokens)
+  );
+}
+
 function readRequestMetadata(body: unknown): {
   model: string | null;
   cacheWriteTtl: AnthropicCacheWriteTtl;
@@ -427,19 +435,12 @@ function readRequestMetadata(body: unknown): {
   }
   try {
     const parsed = JSON.parse(body.toString("utf8")) as unknown;
-    const record =
-      parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : null;
-    const model = record?.model ?? null;
-    const maxOutputTokens =
-      positiveFiniteNumber(record?.max_tokens) ??
-      positiveFiniteNumber(record?.max_output_tokens) ??
-      positiveFiniteNumber(record?.max_completion_tokens);
+    const record = objectRecord(parsed);
+    const model = record?.model;
     return {
       model: typeof model === "string" && model ? model : null,
       cacheWriteTtl: containsOneHourCacheControl(parsed) ? "1h" : "5m",
-      maxOutputTokens,
+      maxOutputTokens: parseMaxOutputTokens(record),
       bodyBytes: body.byteLength,
     };
   } catch {
@@ -682,6 +683,37 @@ function isUnknownPricingModel(provider: ModelBrokerProvider, pricingModel: stri
   return isUnknownOpenRouterPricingModel(pricingModel);
 }
 
+function stringLengthSum(record: Record<string, unknown>, keys: readonly string[]): number {
+  let chars = 0;
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "string") chars += value.length;
+  }
+  return chars;
+}
+
+function toolCallArgumentChars(toolCalls: unknown): number {
+  if (!Array.isArray(toolCalls)) return 0;
+  let chars = 0;
+  for (const call of toolCalls) {
+    const fn = objectRecord(objectRecord(call)?.function);
+    if (typeof fn?.arguments === "string") chars += fn.arguments.length;
+  }
+  return chars;
+}
+
+function choiceDeltaChars(choices: unknown): number {
+  if (!Array.isArray(choices)) return 0;
+  let chars = 0;
+  for (const choice of choices) {
+    const choiceDelta = objectRecord(objectRecord(choice)?.delta);
+    if (!choiceDelta) continue;
+    chars += stringLengthSum(choiceDelta, ["content", "reasoning", "reasoning_content"]);
+    chars += toolCallArgumentChars(choiceDelta.tool_calls);
+  }
+  return chars;
+}
+
 function emittedDeltaCharsFromPayload(payload: unknown): number {
   const data = objectRecord(payload);
   if (!data) return 0;
@@ -690,28 +722,9 @@ function emittedDeltaCharsFromPayload(payload: unknown): number {
     chars += data.delta.length;
   } else {
     const delta = objectRecord(data.delta);
-    if (delta) {
-      if (typeof delta.text === "string") chars += delta.text.length;
-      if (typeof delta.thinking === "string") chars += delta.thinking.length;
-      if (typeof delta.partial_json === "string") chars += delta.partial_json.length;
-    }
+    if (delta) chars += stringLengthSum(delta, ["text", "thinking", "partial_json"]);
   }
-  if (Array.isArray(data.choices)) {
-    for (const choice of data.choices) {
-      const choiceDelta = objectRecord(objectRecord(choice)?.delta);
-      if (!choiceDelta) continue;
-      if (typeof choiceDelta.content === "string") chars += choiceDelta.content.length;
-      if (typeof choiceDelta.reasoning === "string") chars += choiceDelta.reasoning.length;
-      if (typeof choiceDelta.reasoning_content === "string") chars += choiceDelta.reasoning_content.length;
-      if (Array.isArray(choiceDelta.tool_calls)) {
-        for (const call of choiceDelta.tool_calls) {
-          const fn = objectRecord(objectRecord(call)?.function);
-          if (typeof fn?.arguments === "string") chars += fn.arguments.length;
-        }
-      }
-    }
-  }
-  return chars;
+  return chars + choiceDeltaChars(data.choices);
 }
 
 class SseUsageCollector {
@@ -757,11 +770,12 @@ class SseUsageCollector {
         reportedCostUsd: this.reportedCostUsd,
       };
     }
-    const estimatedOutputTokens = this.emittedOutputChars > 0
-      ? Math.max(1, Math.ceil(this.emittedOutputChars / CHARS_PER_FALLBACK_TOKEN))
-      : this.receivedBytes > 0
-        ? Math.max(1, Math.ceil(this.receivedBytes / CHARS_PER_FALLBACK_TOKEN))
-        : 0;
+    let estimatedOutputTokens = 0;
+    if (this.emittedOutputChars > 0) {
+      estimatedOutputTokens = Math.max(1, Math.ceil(this.emittedOutputChars / CHARS_PER_FALLBACK_TOKEN));
+    } else if (this.receivedBytes > 0) {
+      estimatedOutputTokens = Math.max(1, Math.ceil(this.receivedBytes / CHARS_PER_FALLBACK_TOKEN));
+    }
     const estimatedInputTokens = options.requestBodyBytes > 0
       ? Math.max(1, Math.ceil(options.requestBodyBytes / CHARS_PER_FALLBACK_TOKEN))
       : 0;
@@ -1251,6 +1265,62 @@ async function writeBufferedUpstreamResponse(
   }
 }
 
+async function finalizeStreamMetering(
+  metering: MeteringContext | undefined,
+  upstream: globalThis.Response,
+  collector: SseUsageCollector | null,
+  completedNormally: boolean,
+): Promise<void> {
+  const finished = finishSseUsageCollection(
+    collector,
+    metering?.onMeteringError ?? (() => undefined),
+  );
+  if (!metering || !finished) return;
+  if (finished.invalidUsageFields.length) {
+    metering.onMeteringError(
+      new Error(`${providerLabel(metering.record.provider)} usage contained invalid fields: ${finished.invalidUsageFields.join(",")}`),
+    );
+  }
+  await recordUsage(
+    metering,
+    upstream,
+    finished.toMeteredUsage({
+      aborted: !completedNormally,
+      requestBodyBytes: metering.requestBodyBytes,
+    }),
+  );
+}
+
+async function pumpUpstreamStream(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  res: ExpressResponse,
+  initialCollector: SseUsageCollector | null,
+  onMeteringError: (err: unknown) => void,
+  clientSignal?: AbortSignal,
+): Promise<{ collector: SseUsageCollector | null; completedNormally: boolean }> {
+  let collector = initialCollector;
+  while (true) {
+    const { done, value } = await readNextChunkWithAbort(reader, clientSignal);
+    if (done) return { collector, completedNormally: true };
+    if (value) {
+      collector = collectSseUsageChunk(collector, value, onMeteringError);
+      await writeChunk(res, value, clientSignal);
+    }
+  }
+}
+
+function endResponseIfOpen(res: ExpressResponse): void {
+  if (!res.destroyed && !res.writableEnded) res.end();
+}
+
+async function cancelOnAbort(
+  target: { cancel(reason?: unknown): Promise<void> } | null | undefined,
+  clientSignal?: AbortSignal,
+): Promise<void> {
+  if (!target) return;
+  await target.cancel(clientSignal?.reason ?? new ClientDisconnectedError()).catch(() => undefined);
+}
+
 async function writeStreamingUpstreamResponse(
   upstream: globalThis.Response,
   res: ExpressResponse,
@@ -1258,65 +1328,30 @@ async function writeStreamingUpstreamResponse(
   clientSignal?: AbortSignal,
 ): Promise<void> {
   if (clientSignal?.aborted || res.destroyed) {
-    await upstream.body?.cancel(clientSignal?.reason ?? new ClientDisconnectedError()).catch(() => undefined);
+    await cancelOnAbort(upstream.body, clientSignal);
     return;
   }
   res.status(upstream.status);
   copyResponseHeaders(upstream, res);
   if (!upstream.body) {
-    if (!res.destroyed && !res.writableEnded) res.end();
+    endResponseIfOpen(res);
     return;
   }
+  const onMeteringError = metering?.onMeteringError ?? (() => undefined);
   let collector = metering ? new SseUsageCollector(usageExtractor(metering.record.provider, metering.url.pathname)) : null;
   const reader = upstream.body.getReader();
   let completedNormally = false;
   try {
-    while (true) {
-      const { done, value } = await readNextChunkWithAbort(reader, clientSignal);
-      if (done) {
-        completedNormally = true;
-        break;
-      }
-      if (value) {
-        collector = collectSseUsageChunk(
-          collector,
-          value,
-          metering?.onMeteringError ?? (() => undefined),
-        );
-        await writeChunk(res, value, clientSignal);
-      }
-    }
-    if (!res.destroyed && !res.writableEnded) {
-      res.end();
-    }
+    const result = await pumpUpstreamStream(reader, res, collector, onMeteringError, clientSignal);
+    collector = result.collector;
+    completedNormally = result.completedNormally;
+    endResponseIfOpen(res);
   } catch (err) {
-    if (!isClientDisconnectError(err, clientSignal)) {
-      throw err;
-    }
+    if (!isClientDisconnectError(err, clientSignal)) throw err;
   } finally {
-    if (!completedNormally) {
-      await reader.cancel(clientSignal?.reason ?? new ClientDisconnectedError()).catch(() => undefined);
-    }
+    if (!completedNormally) await cancelOnAbort(reader, clientSignal);
     reader.releaseLock();
-    collector = finishSseUsageCollection(
-      collector,
-      metering?.onMeteringError ?? (() => undefined),
-    );
-    if (metering && collector) {
-      if (collector.invalidUsageFields.length) {
-        metering.onMeteringError(
-          new Error(`${providerLabel(metering.record.provider)} usage contained invalid fields: ${collector.invalidUsageFields.join(",")}`),
-        );
-      }
-      await recordUsage(
-        metering,
-        upstream,
-        collector.toMeteredUsage({
-          aborted: !completedNormally,
-          requestBodyBytes: metering.requestBodyBytes,
-        }),
-      );
-    }
+    await finalizeStreamMetering(metering, upstream, collector, completedNormally);
   }
 }
 
@@ -2395,6 +2430,12 @@ export function createLlmBrokerApp(deps: LlmBrokerAppDeps): express.Express {
 
   app.use(
     "/v1",
+    rateLimit({
+      windowMs: 60_000,
+      limit: 60_000,
+      standardHeaders: false,
+      legacyHeaders: false,
+    }),
     preAuth.middleware,
     express.raw({ type: "*/*", limit: deps.bodyLimit ?? DEFAULT_BODY_LIMIT }),
     createBrokerRequestHandler({

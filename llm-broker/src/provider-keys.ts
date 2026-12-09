@@ -128,6 +128,54 @@ export function createAnthropicProviderKeyResolver(
     now,
   });
 
+  const cacheResolved = (
+    cacheKey: string,
+    record: ModelBrokerTokenRecord,
+    key: ModelBrokerProviderKey | null,
+    bypassCache: boolean | undefined,
+  ): ModelBrokerProviderKey | null => {
+    if (key && !bypassCache && cacheTtlMs > 0) {
+      cache.set(cacheKey, { gatewayId: record.gatewayId, ownerUid: record.ownerUid, key }, now());
+    } else if (!key) {
+      cache.delete(cacheKey);
+    }
+    return key;
+  };
+
+  const resolveOwnerSecretKey = async (
+    record: ModelBrokerTokenRecord,
+    secretName: string,
+  ): Promise<ModelBrokerProviderKey | null> => {
+    const apiKey = (await readSecret(secretName)).trim();
+    if (!apiKey) return null;
+    const [current, currentOwner] = await Promise.all([
+      readGatewayAuthorizationInStore(deps.store, record.gatewayId),
+      readOwnerKeyAuthority(deps, record.ownerUid!),
+    ]);
+    if (!assignedUserOwnsKey(record, currentOwner.user, current)) return null;
+    const currentResolution = configuredAnthropicModelCredentialResolution(
+      currentOwner.user.slug,
+      currentOwner.credential,
+    );
+    if (currentResolution.kind !== "owner_model_credential" || currentResolution.secretName !== secretName) {
+      return null;
+    }
+    return { apiKey, source: "owner_model_credential", secretName };
+  };
+
+  const resolveUncached = async (record: ModelBrokerTokenRecord): Promise<ModelBrokerProviderKey | null> => {
+    const authorization = await readGatewayAuthorizationInStore(deps.store, record.gatewayId);
+    if (!authorization) return null;
+    if (authorization.config.gatewayClass === "shared") return platformKeyResolution(deps.platformKey);
+
+    const owner = await readOwnerKeyAuthority(deps, record.ownerUid!);
+    if (!assignedUserOwnsKey(record, owner.user, authorization)) return null;
+    const resolution = configuredAnthropicModelCredentialResolution(owner.user.slug, owner.credential);
+    if (resolution.kind === "deny") return null;
+    if (resolution.kind === "platform") return platformKeyResolution(deps.platformKey);
+    return resolveOwnerSecretKey(record, resolution.secretName);
+  };
+
   const resolve = (async ({ provider, record, bypassCache }: ResolveModelBrokerProviderKeyInput) => {
     if (provider !== "anthropic") return null;
     if (!record.ownerUid) return platformKeyResolution(deps.platformKey);
@@ -137,71 +185,8 @@ export function createAnthropicProviderKeyResolver(
       const cached = cache.get(cacheKey, now());
       if (cached) return cached.key;
     }
-
-    const authorization = await readGatewayAuthorizationInStore(deps.store, record.gatewayId);
-    if (!authorization) {
-      cache.delete(cacheKey);
-      return null;
-    }
-    if (authorization.config.gatewayClass === "shared") {
-      const platformKey = platformKeyResolution(deps.platformKey);
-      if (platformKey && !bypassCache && cacheTtlMs > 0) {
-        cache.set(cacheKey, { gatewayId: record.gatewayId, ownerUid: record.ownerUid, key: platformKey }, now());
-      }
-      return platformKey;
-    }
-
-    const owner = await readOwnerKeyAuthority(deps, record.ownerUid);
-    if (!assignedUserOwnsKey(record, owner.user, authorization)) {
-      cache.delete(cacheKey);
-      return null;
-    }
-    const resolution = configuredAnthropicModelCredentialResolution(owner.user.slug, owner.credential);
-    if (resolution.kind === "deny") {
-      cache.delete(cacheKey);
-      return null;
-    }
-    if (resolution.kind === "platform") {
-      const platformKey = platformKeyResolution(deps.platformKey);
-      if (platformKey && !bypassCache && cacheTtlMs > 0) {
-        cache.set(cacheKey, { gatewayId: record.gatewayId, ownerUid: record.ownerUid, key: platformKey }, now());
-      }
-      return platformKey;
-    }
-
-    const apiKey = (await readSecret(resolution.secretName)).trim();
-    const [current, currentOwner] = await Promise.all([
-      readGatewayAuthorizationInStore(deps.store, record.gatewayId),
-      readOwnerKeyAuthority(deps, record.ownerUid),
-    ]);
-    if (!assignedUserOwnsKey(record, currentOwner.user, current)) {
-      cache.delete(cacheKey);
-      return null;
-    }
-    const currentResolution = configuredAnthropicModelCredentialResolution(
-      currentOwner.user.slug,
-      currentOwner.credential,
-    );
-    if (
-      currentResolution.kind !== "owner_model_credential" ||
-      currentResolution.secretName !== resolution.secretName
-    ) {
-      cache.delete(cacheKey);
-      return null;
-    }
-    if (!apiKey) {
-      cache.delete(cacheKey);
-      return null;
-    }
-    const resolved: ModelBrokerProviderKey = {
-      apiKey,
-      source: "owner_model_credential",
-      secretName: resolution.secretName,
-    };
-    if (!bypassCache && cacheTtlMs > 0) {
-      cache.set(cacheKey, { gatewayId: record.gatewayId, ownerUid: record.ownerUid, key: resolved }, now());
-    }
-    return resolved;
+    const resolved = await resolveUncached(record);
+    return cacheResolved(cacheKey, record, resolved, bypassCache);
   }) as ModelBrokerProviderKeyResolver;
 
   resolve.invalidate = (gatewayId: string, ownerUid?: string | null) => {

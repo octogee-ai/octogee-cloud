@@ -229,7 +229,8 @@ describe("gatewayVmInstanceInput", () => {
   it("sets every metadata attribute the octo-gateway-agent unit reads at boot, on a create and a rebind", async () => {
     const unit = readFileSync(new URL("../../../desktop/image/rootfs/usr/local/bin/octo-gateway-agent", import.meta.url), "utf8");
     const readByAgent = [...new Set([...unit.matchAll(/\$\(attr ([a-z-]+)\)/g)].map((m) => m[1]))];
-    expect(readByAgent).toEqual(["gateway-id", "gateway-image", "octogee-api-url"]);
+    expect(readByAgent).toEqual(["cluster-pod-cidr", "gateway-id", "gateway-image", "octogee-api-url"]);
+    const requiredByAgent = readByAgent.filter((key) => key !== "cluster-pod-cidr");
     const gatewayDoc = { "glmGateways/b-x": { docKind: "runtime", gatewayId: "b-x", runtime: "gce-vm" } };
 
     const created = harness({ ...gatewayDoc });
@@ -247,7 +248,7 @@ describe("gatewayVmInstanceInput", () => {
     };
     expect(rebound.vm.create).not.toHaveBeenCalled();
     for (const [path, metadata] of Object.entries(paths)) {
-      for (const key of readByAgent) expect(metadata[key], `${path} ${key}`).toMatch(/\S/);
+      for (const key of requiredByAgent) expect(metadata[key], `${path} ${key}`).toMatch(/\S/);
       expect(metadata).toEqual(paths.create);
     }
   });

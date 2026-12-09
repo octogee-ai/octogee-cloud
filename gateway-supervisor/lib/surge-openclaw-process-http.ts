@@ -54,6 +54,15 @@ function parseProcessRequestBody(rawBody: string): (SurgeOpenClawProcessRequest 
   return { migrationId, slug, targetPodUid, receivingPodUid, ...(inspectTarget ? { inspectTarget: true } : {}), ...(reserveTarget ? { reserveTarget: true } : {}) };
 }
 
+function signedHttpContext(req: Request, jobId: string, rawBody: string) {
+  return {
+    method: req.method ?? "",
+    path: req.originalUrl ?? req.path ?? "",
+    jobId,
+    rawBody,
+  };
+}
+
 function parseAndVerify(
   req: Request,
   res: Response,
@@ -68,12 +77,7 @@ function parseAndVerify(
   const signature = req.header(SIGNATURE_HEADER);
   if (!verifyFleetHttpRequest(
     deps.publicKey,
-    {
-      method: req.method ?? "",
-      path: req.originalUrl ?? req.path ?? "",
-      jobId: gatewayScopedJobId(request.migrationId, deps.gatewayId),
-      rawBody,
-    },
+    signedHttpContext(req, gatewayScopedJobId(request.migrationId, deps.gatewayId), rawBody),
     signature ?? undefined,
   )) {
     deps.log?.(`[surge-handoff] bad OpenClaw process control signature migrationId=${request.migrationId}`);

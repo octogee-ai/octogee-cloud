@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+import contextlib
 import glob
 import hmac
 import json
@@ -524,13 +525,10 @@ def control_secret():
         return env_secret
     file_path = default_control_secret_path()
     if file_path:
-        try:
-            with open(file_path, encoding="utf-8") as handle:
-                file_secret = _valid_secret_value(handle.read())
-                if file_secret:
-                    return file_secret
-        except OSError:
-            pass
+        with contextlib.suppress(OSError), open(file_path, encoding="utf-8") as handle:
+            file_secret = _valid_secret_value(handle.read())
+            if file_secret:
+                return file_secret
     return _valid_secret_value(_RUNTIME_CONTROL_SECRET)
 
 
@@ -554,10 +552,8 @@ def ensure_control_secret():
         os.fsync(fd)
     except Exception:
         os.close(fd)
-        try:
+        with contextlib.suppress(OSError):
             os.unlink(tmp)
-        except OSError:
-            pass
         raise
     os.close(fd)
     os.replace(tmp, path)

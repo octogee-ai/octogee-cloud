@@ -246,7 +246,7 @@ function resolveOperatorIdentity(
 ): IdentityProvider | null {
   if (override !== undefined) return override;
   const publicKey = (env.LLM_BROKER_OPERATOR_PUBLIC_KEY ?? env.FLEET_OPERATOR_PUBLIC_KEY ?? "").trim();
-  return publicKey ? createOperatorKeyIdentityProvider({ publicKey, now }) : null;
+  return publicKey ? createOperatorKeyIdentityProvider({ publicKey, env, now }) : null;
 }
 
 function allowedServiceAccountsFromEnv(env: Readonly<Record<string, string | undefined>>): ReadonlySet<string> {

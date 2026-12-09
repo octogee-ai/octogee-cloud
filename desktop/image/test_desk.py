@@ -623,8 +623,8 @@ class RoutingTest(unittest.TestCase):
             first = control.subprocess.run(['python3', str(helper)], env=env, capture_output=True, text=True)
             self.assertEqual(first.returncode, 0, first.stderr)
             secret_path = secret_dir / 'secret'
-            self.assertEqual(secret_dir.stat().st_mode & 0o777, 0o750)
-            self.assertEqual(secret_path.stat().st_mode & 0o777, 0o440)
+            self.assertEqual(secret_dir.stat().st_mode & 0o777, 0o700)
+            self.assertEqual(secret_path.stat().st_mode & 0o777, 0o400)
             value = secret_path.read_text().strip()
             self.assertGreaterEqual(len(value), 64)
             second = control.subprocess.run(['python3', str(helper)], env=env, capture_output=True, text=True)

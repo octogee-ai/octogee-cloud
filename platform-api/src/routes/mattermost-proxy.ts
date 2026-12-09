@@ -158,7 +158,7 @@ export function isAllowedMmRestRequest(method: string | undefined, url: string |
   if (!rawPath.startsWith("/api/v4/") || UNSAFE_PATH_CHARS.test(rawPath)) return false;
   let normalizedPath: string;
   try {
-    normalizedPath = new URL(rawPath, "http://mattermost.local").pathname;
+    normalizedPath = new URL(rawPath, "https://mattermost.local").pathname;
   } catch {
     return false;
   }

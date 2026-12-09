@@ -103,9 +103,9 @@ describe("operator key sign-in", () => {
   }
   const now = 1_800_000_000_000;
   const operator = keys();
-  const identity = createOperatorKeyIdentityProvider({ publicKey: operator.publicKey, now: () => now });
+  const identity = createOperatorKeyIdentityProvider({ publicKey: operator.publicKey, audience: "test", now: () => now });
   const sign = (overrides: Partial<Parameters<typeof signOperatorToken>[0]> = {}) =>
-    signOperatorToken({ privateKey: operator.privateKey, subject: "ada", now: () => now, ...overrides });
+    signOperatorToken({ privateKey: operator.privateKey, subject: "ada", audience: "test", now: () => now, ...overrides });
 
   function tamper(token: string, claims: Record<string, unknown>): string {
     const [header, payload, signature] = token.split(".");

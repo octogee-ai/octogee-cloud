@@ -100,8 +100,11 @@ describe("browser egress mode sync", () => {
     expect(fetchImpl).toHaveBeenCalledWith("http://127.0.0.1:7777/egress", expect.objectContaining({
       method: "POST",
       body: JSON.stringify({ mode: "desktop" }),
-      headers: { "content-type": "application/json", "x-octogee-control-secret": secret },
     }));
+    const [, firstInit] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
+    const sentHeaders = new Headers(firstInit.headers);
+    expect(sentHeaders.get("content-type")).toBe("application/json");
+    expect(sentHeaders.get("x-octogee-control-secret")).toBe(secret);
     const refusing = vi.fn(async () => new Response(JSON.stringify({ error: "the desktop supervisor is unknown" }), { status: 500 }));
     await expect(controlApiModePoster("http://127.0.0.1:7777", refusing as unknown as typeof fetch, secret)("cloud")).rejects.toThrow("desktop control answered 500: {\"error\":\"the desktop supervisor is unknown\"}");
     await expect(controlApiModePoster("http://127.0.0.1:7777", fetchImpl as unknown as typeof fetch, "")("cloud")).rejects.toThrow("desktop control secret is unavailable");

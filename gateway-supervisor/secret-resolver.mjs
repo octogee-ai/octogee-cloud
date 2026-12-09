@@ -288,7 +288,7 @@ function retryable(error) {
   return err;
 }
 
-async function brokerAttempt(fetchImpl, url, headers, payload, timeoutMs, parentSignal) {
+async function brokerAttempt({ fetchImpl, url, headers, payload, timeoutMs, parentSignal }) {
   let res;
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const signal = parentSignal ? AbortSignal.any([timeoutSignal, parentSignal]) : timeoutSignal;
@@ -345,14 +345,14 @@ export async function resolveOne(id, deps = {}) {
   for (let attempt = 1; ; attempt++) {
     if (signal?.aborted) throw signal.reason ?? new Error("batch deadline exceeded");
     try {
-      const resolved = await brokerAttempt(
+      const resolved = await brokerAttempt({
         fetchImpl,
         url,
         headers,
         payload,
-        Math.min(attemptTimeoutMs, Math.max(1, remainingMs())),
-        signal,
-      );
+        timeoutMs: Math.min(attemptTimeoutMs, Math.max(1, remainingMs())),
+        parentSignal: signal,
+      });
       recordResolvedBrokerTokenExpiry(id, resolved.expiresAt, expiryDir);
       return resolved.value;
     } catch (err) {
@@ -451,13 +451,7 @@ export async function resolveBatch(ids, resolve = resolveOne, options = {}) {
 
 const MAX_AUDIT_REJECTS_PER_CALL = 10;
 
-export async function resolveRequest(req, deps = {}) {
-  const roster = deps.roster ?? KNOWN_AGENT_ROSTER;
-  const resolve = deps.resolve ?? resolveOne;
-  const ids = Array.isArray(req?.ids) ? req.ids : [];
-  const values = Object.create(null);
-  const errors = Object.create(null);
-
+function partitionRequestedIds(ids, roster, errors) {
   const accepted = [];
   const seenAccepted = new Set();
   let rejectAuditCount = 0;
@@ -484,6 +478,16 @@ export async function resolveRequest(req, deps = {}) {
   if (rejectTotal > MAX_AUDIT_REJECTS_PER_CALL) {
     audit(`reject-summary suppressed=${rejectTotal - MAX_AUDIT_REJECTS_PER_CALL} (cap=${MAX_AUDIT_REJECTS_PER_CALL})`);
   }
+  return accepted;
+}
+
+export async function resolveRequest(req, deps = {}) {
+  const roster = deps.roster ?? KNOWN_AGENT_ROSTER;
+  const resolve = deps.resolve ?? resolveOne;
+  const ids = Array.isArray(req?.ids) ? req.ids : [];
+  const values = Object.create(null);
+  const errors = Object.create(null);
+  const accepted = partitionRequestedIds(ids, roster, errors);
 
   const resolved = await resolveBatch(accepted, resolve, {
     batchDeadlineMs: deps.batchDeadlineMs,

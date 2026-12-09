@@ -171,7 +171,7 @@ describe("llm-broker HTTP control API", () => {
     });
 
     const { app, now } = await setup({
-      env: { FLEET_OPERATOR_PUBLIC_KEY: keys.publicPem },
+      env: { FLEET_OPERATOR_PUBLIC_KEY: keys.publicPem, FLEET_OPERATOR_TOKEN_AUDIENCE: "test" },
       reviewServiceAccountToken: reviewer,
     });
 
@@ -187,6 +187,7 @@ describe("llm-broker HTTP control API", () => {
     const operatorJwt = signOperatorToken({
       privateKey: keys.privatePem,
       subject: "ops-cli",
+      audience: "test",
       now,
     });
     await request(app)

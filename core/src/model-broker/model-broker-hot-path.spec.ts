@@ -296,7 +296,7 @@ describe("model broker token pointers, revocation, and SHA-256 LRU cache", () =>
   });
 
   it("caches valid lookups by SHA-256 and invalidates immediately on local revocation", async () => {
-    let now = 10_000;
+    const now = 10_000;
     const raw = new InMemoryModelBrokerTokenStore();
     const lookupSpy = vi.spyOn(raw, "lookupToken");
     const cached = createCachedModelBrokerTokenStore(raw, { ttlMs: 30_000, now: () => now });

@@ -1,28 +1,14 @@
-import { readFile } from "node:fs/promises";
 import { clientRequestLimit } from "@octogee/core/http/authenticated-request-limit";
 import { Router, type Response } from "express";
 import { requireGatewayInternalAuth } from "../../middleware/gateway-internal-auth.js";
 import { logger } from "@octogee/core/http/logging";
+import { buildDesktopControlHeaders } from "../../lib/desktop-control-secret.js";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const STYLES = new Set(["familiar", "omarchy"]);
 const ACCENT = /^#[0-9a-f]{6}$/u;
 const NOTE_MAX = 500;
 const CONTROL_TIMEOUT_MS = 150_000;
-const DEFAULT_DESKTOP_CONTROL_SECRET_FILE = "/var/run/secrets/octogee-desktop-control/secret";
-
-async function resolveControlSecret(explicit?: string | (() => Promise<string | null>)): Promise<string | null> {
-  if (typeof explicit === "function") return (await explicit())?.trim() || null;
-  if (typeof explicit === "string") return explicit.trim() || null;
-  const fromEnv = process.env.GATEWAY_COMPUTER_CONTROL_SECRET?.trim();
-  if (fromEnv) return fromEnv;
-  const path = process.env.GATEWAY_COMPUTER_CONTROL_SECRET_FILE?.trim() || DEFAULT_DESKTOP_CONTROL_SECRET_FILE;
-  try {
-    return (await readFile(path, "utf8")).trim() || null;
-  } catch {
-    return null;
-  }
-}
 
 export function resolveVmControlUrl(env: Record<string, string | undefined>): string | null {
   const raw = env.GATEWAY_COMPUTER_CONTROL_URL?.trim();
@@ -69,8 +55,8 @@ export function createInternalVmRouter(deps: InternalVmRouterDeps): Router {
       res.status(404).json({ error: "computer_unavailable" });
       return;
     }
-    const secret = await resolveControlSecret(deps.controlSecret);
-    if (!secret) {
+    const headers = await buildDesktopControlHeaders(deps.controlSecret);
+    if (!headers) {
       logger.warn("desktop control API secret unavailable", { path });
       res.status(503).json({ error: "computer_unreachable" });
       return;
@@ -80,7 +66,7 @@ export function createInternalVmRouter(deps: InternalVmRouterDeps): Router {
     try {
       upstream = await fetchImpl(`${deps.controlUrl}${path}`, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-octogee-control-secret": secret },
+        headers,
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
       });

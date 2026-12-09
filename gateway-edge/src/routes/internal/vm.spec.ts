@@ -90,10 +90,9 @@ describe("internal VM routes", () => {
     const [url, init] = (fetchImpl as unknown as { mock: { calls: Array<[string, RequestInit]> } }).mock.calls[0];
     expect(url).toBe("http://127.0.0.1:7777/style");
     expect(init.method).toBe("POST");
-    expect(init.headers).toEqual({
-      "content-type": "application/json",
-      "x-octogee-control-secret": TEST_CONTROL_SECRET,
-    });
+    const styleHeaders = new Headers(init.headers);
+    expect(styleHeaders.get("content-type")).toBe("application/json");
+    expect(styleHeaders.get("x-octogee-control-secret")).toBe(TEST_CONTROL_SECRET);
     expect(JSON.parse(String(init.body))).toEqual({ style: "familiar", accent: "#0ea5e9" });
   });
 
@@ -103,10 +102,9 @@ describe("internal VM routes", () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ note: "Deploying." });
     const [, noteInit] = (ok as unknown as { mock: { calls: Array<[string, RequestInit]> } }).mock.calls[0];
-    expect(noteInit.headers).toEqual({
-      "content-type": "application/json",
-      "x-octogee-control-secret": TEST_CONTROL_SECRET,
-    });
+    const noteHeaders = new Headers(noteInit.headers);
+    expect(noteHeaders.get("content-type")).toBe("application/json");
+    expect(noteHeaders.get("x-octogee-control-secret")).toBe(TEST_CONTROL_SECRET);
     expect(JSON.parse(String(noteInit.body))).toEqual({ note: "Deploying." });
 
     const rejected = upstream(500, { error: "octo-desktop-style failed" });

@@ -94,9 +94,13 @@ describe("git symlink hardening and workspace repo size guard", () => {
 
       expect(gitExec(userRepo, ["checkout", "--", "."])).not.toBeNull();
       const checkedOut = path.join(userRepo, "escape-link");
-      expect(fs.lstatSync(checkedOut).isSymbolicLink()).toBe(false);
-      expect(fs.lstatSync(checkedOut).isFile()).toBe(true);
-      expect(fs.readFileSync(checkedOut, "utf8")).toBe("/etc/passwd");
+      const fd = fs.openSync(checkedOut, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+      try {
+        expect(fs.fstatSync(fd).isFile()).toBe(true);
+        expect(fs.readFileSync(fd, "utf8")).toBe("/etc/passwd");
+      } finally {
+        fs.closeSync(fd);
+      }
     } finally {
       fs.rmSync(origin, { recursive: true, force: true });
       fs.rmSync(bareOrigin, { recursive: true, force: true });

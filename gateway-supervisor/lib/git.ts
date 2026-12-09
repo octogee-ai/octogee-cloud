@@ -126,12 +126,7 @@ export function measureDirectoryBytesWithinLimit(
       const child = path.join(current, entry.name);
       const stat = fs.lstatSync(child, { throwIfNoEntry: false });
       if (!stat) continue;
-      if (stat.isSymbolicLink()) {
-        bytes += stat.size;
-        if (bytes > maxBytes) return { bytes, exceeded: true };
-        continue;
-      }
-      if (stat.isDirectory()) {
+      if (!stat.isSymbolicLink() && stat.isDirectory()) {
         stack.push(child);
         continue;
       }

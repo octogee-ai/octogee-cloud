@@ -7,6 +7,7 @@ const OPERATOR_TOKEN_CLOCK_SKEW_MILLISECONDS = 60_000;
 export interface VerifyOperatorTokenOptions {
   readonly audience?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly allowUnboundAudience?: boolean;
 }
 
 function decodeSegment(segment: string): Record<string, unknown> {
@@ -60,12 +61,7 @@ export function operatorPublicKey(pem: string): KeyObject {
   return key;
 }
 
-export function verifyOperatorToken(
-  token: string,
-  key: KeyObject,
-  now: number,
-  options?: VerifyOperatorTokenOptions,
-): string {
+function parseVerifiedOperatorClaims(token: string, key: KeyObject): Record<string, unknown> {
   const [header, payload, signature, ...rest] = token.split(".");
   if (!header || !payload || !signature || rest.length > 0) throw new Error("the bearer is not a JWT");
   if (decodeSegment(header).alg !== "EdDSA") throw new Error("the operator token is not signed with EdDSA");
@@ -75,20 +71,55 @@ export function verifyOperatorToken(
   const claims = decodeSegment(payload);
   if (claims.iss !== OPERATOR_KEY_ISSUER) throw new Error("the operator token has the wrong issuer");
   if (typeof claims.sub !== "string" || claims.sub.trim() === "") throw new Error("the operator token names no operator");
+  return claims;
+}
+
+function resolveExpectedAudience(options?: VerifyOperatorTokenOptions): string | undefined {
+  if (options !== undefined && "audience" in options) {
+    return options.audience?.trim() || undefined;
+  }
+  return operatorTokenAudienceFromEnvironment(options?.env);
+}
+
+function assertOperatorAudience(claims: Record<string, unknown>, options?: VerifyOperatorTokenOptions): void {
   if (claims.aud !== undefined && (typeof claims.aud !== "string" || claims.aud.trim() === "")) {
     throw new Error("the operator token has an invalid audience");
   }
-  const expectedAudience =
-    options !== undefined && "audience" in options
-      ? options.audience?.trim() || undefined
-      : operatorTokenAudienceFromEnvironment(options?.env);
+  const expectedAudience = resolveExpectedAudience(options);
   if (expectedAudience !== undefined) {
     if (claims.aud === undefined) throw new Error("the operator token has no audience");
     if (claims.aud !== expectedAudience) throw new Error("the operator token audience does not match");
+    return;
   }
-  if (typeof claims.iat !== "number" || typeof claims.exp !== "number") throw new Error("the operator token has no lifetime");
-  if (claims.exp - claims.iat > OPERATOR_TOKEN_MAX_SECONDS) throw new Error("the operator token lives longer than an hour");
-  if (claims.iat * 1000 > now + OPERATOR_TOKEN_CLOCK_SKEW_MILLISECONDS) throw new Error("the operator token was issued in the future");
+  if (claims.aud !== undefined) {
+    throw new Error("the operator token audience does not match");
+  }
+  if (options?.allowUnboundAudience !== true) {
+    throw new Error("operator token audience is not configured");
+  }
+}
+
+function assertOperatorLifetime(claims: Record<string, unknown>, now: number): void {
+  if (typeof claims.iat !== "number" || typeof claims.exp !== "number") {
+    throw new Error("the operator token has no lifetime");
+  }
+  if (claims.exp - claims.iat > OPERATOR_TOKEN_MAX_SECONDS) {
+    throw new Error("the operator token lives longer than an hour");
+  }
+  if (claims.iat * 1000 > now + OPERATOR_TOKEN_CLOCK_SKEW_MILLISECONDS) {
+    throw new Error("the operator token was issued in the future");
+  }
   if (claims.exp * 1000 <= now) throw new Error("the operator token has expired");
-  return claims.sub;
+}
+
+export function verifyOperatorToken(
+  token: string,
+  key: KeyObject,
+  now: number,
+  options?: VerifyOperatorTokenOptions,
+): string {
+  const claims = parseVerifiedOperatorClaims(token, key);
+  assertOperatorAudience(claims, options);
+  assertOperatorLifetime(claims, now);
+  return claims.sub as string;
 }

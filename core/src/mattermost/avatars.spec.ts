@@ -1,12 +1,17 @@
+import { EventEmitter } from "node:events";
+import type { ClientRequest, IncomingMessage } from "node:http";
+import type { RequestOptions } from "node:https";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const h = vi.hoisted(() => ({
   log: vi.fn(),
   getMmAdminToken: vi.fn(),
   lookup: vi.fn(),
+  httpsRequest: vi.fn(),
 }));
 
 vi.mock("node:dns/promises", () => ({ lookup: h.lookup }));
+vi.mock("node:https", () => ({ request: h.httpsRequest }));
 vi.mock("../config.js", () => ({ log: h.log }));
 vi.mock("./client.js", () => ({
   getMmAdminToken: h.getMmAdminToken,
@@ -16,9 +21,50 @@ import { AVATAR_MAX_BYTES, isPrivateOrReservedIp, mmUploadAvatar } from "./avata
 
 const fetchMock = vi.fn();
 
+function mockHttpsResponse(opts: {
+  statusCode?: number;
+  headers?: Record<string, string>;
+  chunks?: Buffer[];
+  error?: Error;
+}) {
+  return (
+    _url: URL,
+    _options: RequestOptions,
+    callback: (res: IncomingMessage) => void,
+  ): ClientRequest => {
+    const req = Object.assign(new EventEmitter(), {
+      end: vi.fn(() => {
+        queueMicrotask(() => {
+          if (opts.error) {
+            req.emit("error", opts.error);
+            return;
+          }
+          const res = Object.assign(new EventEmitter(), {
+            statusCode: opts.statusCode ?? 200,
+            headers: opts.headers ?? {},
+            resume: vi.fn(),
+            destroy: vi.fn(),
+          }) as unknown as IncomingMessage;
+          callback(res);
+          for (const chunk of opts.chunks ?? []) {
+            if ((res.destroy as ReturnType<typeof vi.fn>).mock.calls.length > 0) break;
+            res.emit("data", chunk);
+          }
+          if ((res.destroy as ReturnType<typeof vi.fn>).mock.calls.length === 0) {
+            res.emit("end");
+          }
+        });
+      }),
+      destroy: vi.fn(),
+    }) as unknown as ClientRequest;
+    return req;
+  };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   fetchMock.mockReset();
+  h.httpsRequest.mockReset();
   vi.stubGlobal("fetch", fetchMock);
   process.env.MM_URL = "https://mm.test";
   delete process.env.CLUSTER_SERVICE_CIDR;
@@ -81,33 +127,81 @@ describe("isPrivateOrReservedIp", () => {
 });
 
 describe("mmUploadAvatar", () => {
-  it("downloads the image with redirect error and uploads it to the Mattermost user image endpoint", async () => {
-    fetchMock
-      .mockResolvedValueOnce(new Response(new Uint8Array([1, 2, 3]), {
-        status: 200,
+  it("pins the validated IP at connect time and uploads the image to Mattermost", async () => {
+    h.httpsRequest.mockImplementationOnce(
+      mockHttpsResponse({
+        statusCode: 200,
         headers: { "content-type": "image/jpeg" },
-      }))
-      .mockResolvedValueOnce(new Response(null, { status: 200 }));
+        chunks: [Buffer.from([1, 2, 3])],
+      }),
+    );
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 200 }));
 
     await expect(mmUploadAvatar("user-1", "https://images.test/avatar.jpg")).resolves.toBe(true);
 
+    expect(h.lookup).toHaveBeenCalledTimes(1);
     expect(h.lookup).toHaveBeenCalledWith("images.test", { all: true });
-    expect(fetchMock).toHaveBeenNthCalledWith(1, "https://images.test/avatar.jpg", {
-      redirect: "error",
-      signal: expect.any(AbortSignal),
-    });
-    expect(fetchMock).toHaveBeenNthCalledWith(2, "https://mm.test/api/v4/users/user-1/image", {
+    const [url, options] = h.httpsRequest.mock.calls[0] as [URL, RequestOptions];
+    expect(url.toString()).toBe("https://images.test/avatar.jpg");
+    expect(options.signal).toBeInstanceOf(AbortSignal);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledWith("https://mm.test/api/v4/users/user-1/image", {
       method: "POST",
       headers: { Authorization: "Bearer admin-token" },
       body: expect.any(FormData),
     });
   });
 
-  it("refuses non-https URLs without DNS lookup or fetch", async () => {
+  it("prevents DNS rebinding by pinning the connect-time lookup without re-querying DNS", async () => {
+    h.lookup
+      .mockResolvedValueOnce([{ address: "93.184.216.34", family: 4 }])
+      .mockResolvedValueOnce([{ address: "169.254.169.254", family: 4 }]);
+    let pinnedSingle: [string | null, number | undefined] = [null, undefined];
+    let pinnedAll: Array<{ address: string; family: number }> = [];
+    h.httpsRequest.mockImplementationOnce((url, options, callback) => {
+      const lookupFn = options.lookup as (
+        hostname: string,
+        opts: { all?: boolean } | ((err: Error | null, addr: string, fam: number) => void),
+        cb?: (err: Error | null, addrs: Array<{ address: string; family: number }>) => void,
+      ) => void;
+      lookupFn("rebind.test", (_err, addr, fam) => {
+        pinnedSingle = [addr, fam];
+      });
+      lookupFn("rebind.test", { all: true }, (_err, addrs) => {
+        pinnedAll = addrs;
+      });
+      return mockHttpsResponse({
+        statusCode: 200,
+        headers: { "content-type": "image/png" },
+        chunks: [Buffer.from([1, 2])],
+      })(url, options, callback);
+    });
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 200 }));
+
+    await expect(mmUploadAvatar("user-1", "https://rebind.test/avatar.png")).resolves.toBe(true);
+    expect(h.lookup).toHaveBeenCalledTimes(1);
+    expect(pinnedSingle).toEqual(["93.184.216.34", 4]);
+    expect(pinnedAll).toEqual([{ address: "93.184.216.34", family: 4 }]);
+  });
+
+  it("refuses HTTP redirects without following them", async () => {
+    h.httpsRequest.mockImplementationOnce(
+      mockHttpsResponse({
+        statusCode: 302,
+        headers: { location: "https://169.254.169.254/latest/meta-data/" },
+      }),
+    );
+
+    await expect(mmUploadAvatar("user-1", "https://images.test/redirect.png")).resolves.toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("refuses non-https URLs without DNS lookup or request", async () => {
     await expect(mmUploadAvatar("user-1", "http://images.test/avatar.png")).resolves.toBe(false);
     await expect(mmUploadAvatar("user-1", "file:///etc/passwd")).resolves.toBe(false);
     await expect(mmUploadAvatar("user-1", "not a url")).resolves.toBe(false);
     expect(h.lookup).not.toHaveBeenCalled();
+    expect(h.httpsRequest).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -121,6 +215,7 @@ describe("mmUploadAvatar", () => {
     await expect(mmUploadAvatar("user-1", "https://169.254.169.254/latest")).resolves.toBe(false);
     await expect(mmUploadAvatar("user-1", "https://34.118.224.1/api")).resolves.toBe(false);
     await expect(mmUploadAvatar("user-1", "https://metadata.google.internal/computeMetadata/v1/")).resolves.toBe(false);
+    expect(h.httpsRequest).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -130,35 +225,32 @@ describe("mmUploadAvatar", () => {
       { address: "10.0.0.1", family: 4 },
     ]);
     await expect(mmUploadAvatar("user-1", "https://rebind.test/avatar.png")).resolves.toBe(false);
+    expect(h.httpsRequest).not.toHaveBeenCalled();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("enforces the 5 MB streamed response limit on both content-length and chunked streams", async () => {
-    fetchMock.mockResolvedValueOnce(new Response(new Uint8Array([1]), {
-      status: 200,
-      headers: { "content-length": String(AVATAR_MAX_BYTES + 1), "content-type": "image/png" },
-    }));
+    h.httpsRequest.mockImplementationOnce(
+      mockHttpsResponse({
+        statusCode: 200,
+        headers: { "content-length": String(AVATAR_MAX_BYTES + 1), "content-type": "image/png" },
+        chunks: [Buffer.from([1])],
+      }),
+    );
     await expect(mmUploadAvatar("user-1", "https://images.test/huge-header.png")).resolves.toBe(false);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
 
     const chunkSize = 1024 * 1024;
-    let emitted = 0;
-    const oversizedStream = new ReadableStream<Uint8Array>({
-      pull(controller) {
-        if (emitted > AVATAR_MAX_BYTES) {
-          controller.close();
-          return;
-        }
-        emitted += chunkSize;
-        controller.enqueue(new Uint8Array(chunkSize));
-      },
-    });
-    fetchMock.mockReset().mockResolvedValueOnce(new Response(oversizedStream, {
-      status: 200,
-      headers: { "content-type": "image/png" },
-    }));
+    const oversizedChunks = Array.from({ length: 6 }, () => Buffer.alloc(chunkSize));
+    h.httpsRequest.mockImplementationOnce(
+      mockHttpsResponse({
+        statusCode: 200,
+        headers: { "content-type": "image/png" },
+        chunks: oversizedChunks,
+      }),
+    );
     await expect(mmUploadAvatar("user-1", "https://images.test/huge-stream.png")).resolves.toBe(false);
-    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it("returns false without Mattermost configuration, admin token, or a readable source image", async () => {
@@ -170,11 +262,11 @@ describe("mmUploadAvatar", () => {
     await expect(mmUploadAvatar("user-1", "https://images.test/avatar.png")).resolves.toBe(false);
 
     h.getMmAdminToken.mockResolvedValueOnce("admin-token");
-    fetchMock.mockResolvedValueOnce(new Response("missing", { status: 404 }));
+    h.httpsRequest.mockImplementationOnce(mockHttpsResponse({ statusCode: 404 }));
     await expect(mmUploadAvatar("user-1", "https://images.test/avatar.png")).resolves.toBe(false);
   });
 
-  it("refuses trailing-dot internal hostnames and .svc cluster hostnames before DNS lookup or fetch", async () => {
+  it("refuses trailing-dot internal hostnames and .svc cluster hostnames before DNS lookup or request", async () => {
     for (const url of [
       "https://localhost./avatar.png",
       "https://metadata.google.internal./avatar.png",
@@ -182,33 +274,25 @@ describe("mmUploadAvatar", () => {
       "https://octogee-api.octogee.svc./avatar.png",
     ]) {
       h.lookup.mockClear();
-      fetchMock.mockClear();
+      h.httpsRequest.mockClear();
       await expect(mmUploadAvatar("user-1", url)).resolves.toBe(false);
       expect(h.lookup, url).not.toHaveBeenCalled();
-      expect(fetchMock, url).not.toHaveBeenCalled();
+      expect(h.httpsRequest, url).not.toHaveBeenCalled();
     }
   });
 
-  it("passes an abort timeout signal when fetching the source image", async () => {
-    fetchMock
-      .mockResolvedValueOnce(new Response(new Uint8Array([1, 2]), { status: 200, headers: { "content-type": "image/png" } }))
-      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
-
-    await expect(mmUploadAvatar("user-1", "https://images.test/avatar.png")).resolves.toBe(true);
-    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
-    expect(init.redirect).toBe("error");
-    expect(init.signal).toBeInstanceOf(AbortSignal);
-  });
-
-  it("logs Mattermost upload failures and thrown fetch errors", async () => {
-    fetchMock
-      .mockResolvedValueOnce(new Response(new Uint8Array([1]), { status: 200 }))
-      .mockResolvedValueOnce(new Response("too large", { status: 413 }));
+  it("logs Mattermost upload failures and thrown download errors", async () => {
+    h.httpsRequest.mockImplementationOnce(
+      mockHttpsResponse({ statusCode: 200, chunks: [Buffer.from([1])] }),
+    );
+    fetchMock.mockResolvedValueOnce(new Response("too large", { status: 413 }));
 
     await expect(mmUploadAvatar("user-1", "https://images.test/avatar.png")).resolves.toBe(false);
     expect(h.log).toHaveBeenCalledWith(expect.stringContaining("avatar upload 413: too large"));
 
-    fetchMock.mockReset().mockRejectedValueOnce(new Error("network down"));
+    h.httpsRequest.mockImplementationOnce(
+      mockHttpsResponse({ error: new Error("network down") }),
+    );
     await expect(mmUploadAvatar("user-1", "https://images.test/avatar.png")).resolves.toBe(false);
     expect(h.log).toHaveBeenCalledWith(expect.stringContaining("avatar upload failed: Error: network down"));
   });

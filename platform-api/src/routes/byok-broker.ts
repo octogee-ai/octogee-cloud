@@ -689,6 +689,29 @@ function agentModelTokenPointerKey(input: {
   return `agent-model-token:${input.gatewayId}:${input.ownerUid}:${input.provider}:${input.purpose}`;
 }
 
+function parseAgentModelTokenBody(req: Request, res: Response): {
+  agentId: string;
+  provider: ModelBrokerProvider;
+  purpose: ModelBrokerTokenPurpose;
+} | null {
+  const body = req.body as { agentId?: unknown; provider?: unknown; purpose?: unknown } | undefined;
+  if (typeof body?.agentId !== "string" || !isSafeAgentId(body.agentId)) {
+    res.status(400).json(VALID_AGENT_ID_REQUIRED);
+    return null;
+  }
+  const provider = requestedModelProvider(body.provider);
+  if (!provider) {
+    res.status(400).json(UNSUPPORTED_PROVIDER);
+    return null;
+  }
+  const purpose = requestedTokenPurpose(body.purpose);
+  if (!purpose || (purpose === "embeddings" && provider !== "openai")) {
+    res.status(400).json(UNSUPPORTED_PURPOSE);
+    return null;
+  }
+  return { agentId: body.agentId, provider, purpose };
+}
+
 function registerAgentModelTokenRoute(
   router: Router,
   store: PlatformStateStore,
@@ -710,26 +733,9 @@ function registerAgentModelTokenRoute(
   router.post("/agent-model-token", async (req, res) => {
     const bound = boundGateway(req, res);
     if (!bound) return;
-
-    const agentId = (req.body as { agentId?: unknown } | undefined)?.agentId;
-    if (typeof agentId !== "string" || !isSafeAgentId(agentId)) {
-      res.status(400).json(VALID_AGENT_ID_REQUIRED);
-      return;
-    }
-    const provider = requestedModelProvider(
-      (req.body as { provider?: unknown } | undefined)?.provider,
-    );
-    if (!provider) {
-      res.status(400).json(UNSUPPORTED_PROVIDER);
-      return;
-    }
-    const purpose = requestedTokenPurpose(
-      (req.body as { purpose?: unknown } | undefined)?.purpose,
-    );
-    if (!purpose || (purpose === "embeddings" && provider !== "openai")) {
-      res.status(400).json(UNSUPPORTED_PURPOSE);
-      return;
-    }
+    const parsed = parseAgentModelTokenBody(req, res);
+    if (!parsed) return;
+    const { agentId, provider, purpose } = parsed;
 
     const assignedPrimary = await findAssignedOrInboundMigratingOrConfiguredUserByAgentId(
       store,
@@ -737,10 +743,8 @@ function registerAgentModelTokenRoute(
       bound.podName,
       agentId,
     );
-    const assignedOutbound = assignedPrimary
-      ? null
-      : await findRunningOutboundMigrationUserByAgentId(store, bound.gatewayId, agentId);
-    const assigned = assignedPrimary ?? assignedOutbound;
+    const assigned = assignedPrimary
+      ?? await findRunningOutboundMigrationUserByAgentId(store, bound.gatewayId, agentId);
     if (!assigned || !userAllowsInteractiveAccess(assigned)) {
       logger.warn("[byok-broker] refused agent model token", {
         gatewayId: bound.gatewayId,
