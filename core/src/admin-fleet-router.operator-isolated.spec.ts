@@ -202,11 +202,11 @@ describe("giving a user an isolated gateway", () => {
     }));
   });
 
-  it.each(["complete", "other-owner", "different-vm", "pending", "missing-disk", "invalid-disk"] as const)("checks retained rebuild custody before giving another gateway: %s", async scenario => {
+  it.each(["complete", "active", "other-owner", "different-vm", "pending", "missing-disk", "invalid-disk"] as const)("checks retained rebuild custody before giving another gateway: %s", async scenario => {
     const home = { id: "456", name: "old-home", zone: "us-west1-b", projectId: "test", sizeGb: 10,
       diskType: "pd-balanced", source: "projects/test/zones/us-west1-b/disks/old-home" };
     const h = harness(fleet({
-      ...ownedGateway({ desiredStatus: "retired", retirementClaim: { operationId: "retire-old", version: 1 } }),
+      ...ownedGateway({ desiredStatus: scenario === "active" ? "running" : "retired", retirementClaim: { operationId: "retire-old", version: 1 } }),
       ...runtime(OWNED, "ready", { runtime: "gce-vm", lifecycle: "failed", retiredAt: 4,
         vm: { instanceId: "123", status: "TERMINATED" },
         vmHome: { durableRebuildRetiredHome: { uid: scenario === "other-owner" ? "other" : UID,

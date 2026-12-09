@@ -963,10 +963,12 @@ describe("createVmGatewayRuntime.upsertInstance", () => {
     expect(h.docs["glmGateways/b-x"].vm).toEqual(recorded);
   });
 
-  it.each(["match", "other-owner", "other-generation"] as const)("resolves a parked VM despite retained rebuild sources: %s", async scenario => {
+  it.each(["match", "promoted", "wrong-purpose", "other-owner", "other-generation"] as const)("resolves a parked VM despite retained rebuild sources: %s", async scenario => {
     const parked = { instanceName: VM, zone: stopped.zone, instanceId: stopped.instanceId, gatewayId: "b-old", parkedAt: 800,
       checkpoint: { outcome: "fresh", requestedAt: 500, completedAt: 700 } };
     const previous = { ...stopped, gatewayId: "b-old", instanceId: scenario === "other-generation" ? "1234" : stopped.instanceId,
+      labels: { ...stopped.labels, purpose: scenario === "promoted" ? "octogee-rebuild-candidate" :
+        scenario === "wrong-purpose" ? "unrelated" : "octogee-computer" },
       metadata: { ...stopped.metadata, "gateway-id": "b-old", "octogee-owner-uid": scenario === "other-owner" ? "uida" : "UidA" } };
     const h = harness({
       "glmGateways/b-x": { docKind: "runtime", gatewayId: "b-x", runtime: "gce-vm" },
@@ -975,7 +977,7 @@ describe("createVmGatewayRuntime.upsertInstance", () => {
       findByLabels: vi.fn(async () => { throw new Error("multiple matches"); }),
       describe: vi.fn(async () => running).mockResolvedValueOnce(previous),
     });
-    if (scenario === "match") {
+    if (scenario === "match" || scenario === "promoted") {
       await h.runtime.upsertInstance(upsertOpts);
       expect(h.vm.bind).toHaveBeenCalledWith(VM, stopped.zone, expect.anything());
     } else {

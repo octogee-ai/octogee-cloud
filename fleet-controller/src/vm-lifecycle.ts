@@ -1469,7 +1469,9 @@ async function locateOwnerVm(deps: VmLifecycleDeps, ownerUid: string, existing: 
   if (parked) {
     const vm = await deps.vm.describe(parked.instanceName, parked.zone);
     if (vm) {
-      const labels = ownerVmLabels(deps.environment, ownerUid);
+      const labels = vm.labels.purpose === REBUILD_VM_PURPOSE
+        ? rebuildVmLabels(deps.environment, ownerUid)
+        : ownerVmLabels(deps.environment, ownerUid);
       if (vm.instanceId !== parked.instanceId || vm.name !== parked.instanceName || vm.zone !== parked.zone ||
           vm.metadata["octogee-owner-uid"] !== ownerUid || Object.entries(labels).some(([key, value]) => vm.labels[key] !== value)) {
         throw new Error("parked VM identity or owner differs");
