@@ -1,0 +1,34 @@
+{
+  "schemaVersion": 1,
+  "packageName": "@octogee/openclaw-plugin-types",
+  "openclawVersion": "2026.12.6",
+  "sourceSha": "1cafbc5bfaa0135650fb5d6cba3be88593004ee4",
+  "subpaths": [
+    "agent-runtime",
+    "core",
+    "health",
+    "native-hook-relay-runtime",
+    "provider-auth",
+    "provider-auth-runtime",
+    "provider-catalog-runtime",
+    "realtime-voice",
+    "realtime-voice-provider",
+    "security-runtime",
+    "tool-results"
+  ],
+  "files": {
+    "package.json": "f08c58d9cd0ff145d8afbdee27e7ed2bbc86edc54738c1c635748bb39dd5bd3a",
+    "plugin-sdk/agent-runtime.d.ts": "5e20dd8d3978e822bec9a1c122d4cd843605a839f7227a22125a1712545dea29",
+    "plugin-sdk/core.d.ts": "09f62b394a078a9410329d30a26a15bb180f4c9b23ee3e74127ac95e5ed29062",
+    "plugin-sdk/health.d.ts": "d4505b9c396586e1239d4e0e07f87f26596ec8af32bad2553b7bb1afb0af6043",
+    "plugin-sdk/index.d.ts": "90a588a672e1f759ad5205d2ca62c3545686a66cbbcc35efaddaf2f665701856",
+    "plugin-sdk/native-hook-relay-runtime.d.ts": "be80bea8926f40a009496b801e6234c596537a3e084ab38800b72c8ba0602974",
+    "plugin-sdk/provider-auth-runtime.d.ts": "c851e59cad0db775492109d18da4f8f1962f7cfc0772362912fb9a1edb172834",
+    "plugin-sdk/provider-auth.d.ts": "8d9cbc6d9b803185caff32f848566482f3e34ab1bc7496be94a74360631e782f",
+    "plugin-sdk/provider-catalog-runtime.d.ts": "3414cf848d57684054ebbc085b237627d01c0bae327d49a889aacbd6297b9887",
+    "plugin-sdk/realtime-voice-provider.d.ts": "87ebf6dad45e69eae73bc6307035c4b5b35a9ecaea5f2d6c138c22ae05346a20",
+    "plugin-sdk/realtime-voice.d.ts": "1aabc5de8e4f6e3b0d2237d5b74da158c780b20b584bbab1af7ec86228a58249",
+    "plugin-sdk/security-runtime.d.ts": "35f80a296b80d689985a64e1842ad3fb34a603315ee5c1678b754fee3b44929d",
+    "plugin-sdk/tool-results.d.ts": "0b5e7eb6275b997457cabb4b4839322a69dd7780c0899e320cf42fcdbb50191d"
+  }
+}
