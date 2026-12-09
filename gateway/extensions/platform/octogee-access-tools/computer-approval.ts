@@ -124,9 +124,9 @@ function readApprovalId(params: Record<string, unknown> | undefined): string | n
 }
 
 function stripApprovalIdParam(params: Record<string, unknown> | undefined): Record<string, unknown> {
-  if (!params) return {};
+  if (!params) return { approvalId: undefined };
   const { approvalId: _consumed, ...rest } = params;
-  return rest;
+  return { ...rest, approvalId: undefined };
 }
 
 export async function verifyVmApprovalReviewer(

@@ -54,11 +54,18 @@ describe("registered computer owner approval", () => {
     }));
   });
 
-  it("allows a non-owner computer action only when the platform approval ledger verifies an owner grant and strips approvalId from tool params", async () => {
+  it("allows a non-owner computer action only when the platform approval ledger verifies an owner grant and clears approvalId on merged tool params", async () => {
     broker.verifyApproval.mockResolvedValueOnce({ authorized: true, ...facts });
     const hook = await registeredHook();
-    expect(await hook({ toolName: "computer", params: { action: "screenshot", approvalId: "vm-grant-0002" } }, context()))
-      .toEqual({ params: { action: "screenshot" } });
+    const originalParams = { action: "screenshot", approvalId: "vm-grant-0002" };
+    const result = await hook({ toolName: "computer", params: originalParams }, context());
+    expect(result).toEqual({ params: { action: "screenshot", approvalId: undefined } });
+    const merged = Object.defineProperties(
+      {},
+      { ...Object.getOwnPropertyDescriptors(originalParams), ...Object.getOwnPropertyDescriptors(result.params) },
+    ) as Record<string, unknown>;
+    expect(merged.approvalId).toBeUndefined();
+    expect(JSON.parse(JSON.stringify(merged))).toEqual({ action: "screenshot" });
     expect(broker.context).toHaveBeenCalledTimes(2);
   });
 
@@ -97,7 +104,7 @@ describe("registered computer owner approval", () => {
 
     broker.verifyApproval.mockResolvedValueOnce({ authorized: true, ...facts });
     expect(await hook({ toolName: "nodes", params: { action: "invoke", invokeCommand, approvalId: "vm-grant-nodes-1" } }, context()))
-      .toEqual({ params: { action: "invoke", invokeCommand } });
+      .toEqual({ params: { action: "invoke", invokeCommand, approvalId: undefined } });
   });
 
   it("blocks unverified or conflicting requesters and uses browser identity over channel labels", async () => {
