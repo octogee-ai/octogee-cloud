@@ -1968,6 +1968,7 @@ export async function markAssignmentStateInTransaction(tx, params, now) {
     assertAssignmentStateUpdateMatches(assignment, params);
     assertSharedSurgeForwardStateUpdate(assignment, params);
     assertEpochAdvanceFenced(params);
+    const agentStores = params.advanceEpoch ? await tx.users.agentStores.list(params.uid) : [];
     const updatesClock = params.updatedByOperationId || params.expected?.updatedAt !== undefined;
     const updatedAt = nextAssignmentStateClock(now, updatesClock ? assignment.updatedAt : undefined);
     await tx.gateways.assignments.patch(params.gatewayId, params.uid, {
@@ -1979,14 +1980,14 @@ export async function markAssignmentStateInTransaction(tx, params, now) {
     }, { epoch: assignment.epoch, updatedAt: assignment.updatedAt });
     await writeWorkspaceMigrationMarkerForState(tx, user, params, updatedAt);
     if (params.advanceEpoch)
-        await carryEpochCustody(tx, user, params, assignment.epoch);
+        await carryEpochCustody(tx, user, params, assignment.epoch, agentStores);
 }
 function assertEpochAdvanceFenced(params) {
     if (params.advanceEpoch && (params.state !== "serving" || params.epoch === undefined || params.expected?.updatedAt === undefined)) {
         throw new Error("advancing the assignment epoch needs a serving state and an exact source fence");
     }
 }
-async function carryEpochCustody(tx, user, params, epoch) {
+async function carryEpochCustody(tx, user, params, epoch, agentStores) {
     const { gatewayId, uid } = params;
     const next = epoch + 1;
     const bound = (checkpoint) => checkpoint?.gatewayId === gatewayId && checkpoint.assignmentEpoch === epoch;
@@ -2001,7 +2002,7 @@ async function carryEpochCustody(tx, user, params, epoch) {
     if (lease?.sourceGatewayId === gatewayId && lease.sourceAssignmentEpoch === epoch) {
         await tx.users.records.patchActivationLease(uid, { sourceAssignmentEpoch: next }, { leaseId: lease.leaseId, generation: lease.generation, status: [lease.status] });
     }
-    for (const { revision: _revision, ...store } of await tx.users.agentStores.list(uid)) {
+    for (const { revision: _revision, ...store } of agentStores) {
         if (store.gatewayId === gatewayId && store.assignmentEpoch === epoch) {
             await tx.users.agentStores.put(uid, { ...store, assignmentEpoch: next });
         }

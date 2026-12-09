@@ -243,17 +243,16 @@ export async function releaseSharedInertEmptyPeer(store, claim, peer, restoreAnd
         if (await readReleased(tx))
             return;
         const { guard, saved, fence } = await readHeldEmptyPeer(tx, claim, peer, clock, true);
+        const audit = await tx.journal.audits.get(claim.auditId);
+        requireMaintenance(audit, "Shared maintenance empty peer lost its audit");
         await tx.gateways.roots.compareAndSetRuntimeRestartFence(peer.gatewayId, fence, null);
         const restored = { ...saved, restoredAt: clock };
         await tx.gateways.roots.compareAndSetRuntimeRestartFence(claim.gatewayId, guard, { ...guard, emptyPeer: restored });
-        const audit = await tx.journal.audits.get(claim.auditId);
-        requireMaintenance(audit, "Shared maintenance empty peer lost its audit");
         await tx.journal.audits.patch(claim.auditId, { target: { ...audit.target, emptyPeer: restored } }, { status: [AUDIT_IN_PROGRESS], actionClaimId: claim.attemptId });
     });
 }
-async function changeTargetImportHold(tx, claim, action) {
+async function changeTargetImportHold(tx, claim, action, op) {
     const { selection } = claim.plan;
-    const op = await tx.journal.operations.get(selection.operationId);
     const handoff = op?.schedulerHandoff;
     const forward = handoff?.forwardRecovery;
     const hold = { gatewayId: selection.targetGatewayId, maintenanceAttemptId: claim.attemptId };
@@ -292,9 +291,10 @@ export async function acquireSharedHeldReturnMaintenance(store, deps) {
         await assertMountedCrew(tx, plan);
         const guard = { attemptId: claim.attemptId, auditId: claim.auditId, gatewayId, kind: SHARED_HELD_RETURN_MAINTENANCE,
             startedAt: now, phase: "reserved", phaseStartedAt: now, maintenance: plan };
+        const op = await tx.journal.operations.get(plan.selection.operationId);
         await tx.journal.audits.create({ ...audit.document, id: audit.id, status: AUDIT_IN_PROGRESS, lifecycleStage: "action-started",
             actionClaimId: claim.attemptId, actionStartedAt: now, actionRecoveryCount: 0 });
-        await changeTargetImportHold(tx, claim, "hold");
+        await changeTargetImportHold(tx, claim, "hold", op);
         await tx.gateways.roots.compareAndSetRuntimeRestartFence(gatewayId, null, guard);
         return claim;
     });
@@ -592,15 +592,16 @@ export async function completeSharedHeldReturnMaintenance(store, claim, deps) {
         requireMaintenance(!guard.emptyPeer || guard.emptyPeer.restoredAt !== undefined, "Shared maintenance empty peer still holds writer custody");
         assertResult(guard, result, clock);
         const { staged, runtime } = await readVerifiedRetainedRelease(tx, guard, installed, result.verifiedAt, clock);
+        const rolledBack = result.outcome === "rolled-back";
+        const op = rolledBack ? await tx.journal.operations.get(claim.plan.selection.operationId) : null;
         await tx.fleetRegistry.patch(claim.gatewayId, {
             release: staged.release, lifecycle: "serving", helm: installed.installed,
         }, { revision: runtime.revision });
         await tx.gateways.roots.patch(claim.gatewayId, {
             liveRelease: staged.release, updatedAt: clock, updatedBy: claim.attemptId,
         });
-        const rolledBack = result.outcome === "rolled-back";
         if (rolledBack)
-            await changeTargetImportHold(tx, claim, "restore");
+            await changeTargetImportHold(tx, claim, "restore", op);
         await tx.journal.audits.patch(claim.auditId, {
             status: "completed", lifecycleStage: rolledBack ? "action-partial" : "action-completed", completedAt: result.verifiedAt,
             outcome: rolledBack ? "partial" : "completed",
@@ -645,7 +646,7 @@ export async function withdrawSharedHeldReturnMaintenance(store, claim, deps) {
         assertRetainedHelm(guard, original.installed, payload, runtime.helm, now);
         const audit = await tx.journal.audits.get(claim.auditId);
         requireMaintenance(audit, "Shared maintenance withdrawal lost its audit");
-        await changeTargetImportHold(tx, claim, "restore");
+        await changeTargetImportHold(tx, claim, "restore", await tx.journal.operations.get(claim.plan.selection.operationId));
         await tx.journal.audits.patch(claim.auditId, {
             status: "completed", lifecycleStage: "action-partial", completedAt: now, outcome: "partial",
             partialOutcome: { summary: "Shared maintenance withdrawn before image dispatch; original custody and migration policy verified" },

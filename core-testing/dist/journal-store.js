@@ -1083,7 +1083,9 @@ function projectMembershipGrantRepository(documents, write, mergeDocument) {
     const path = (workspaceSlug, projectSlug, uid) => `projectMembershipGrants/${workspaceSlug}/${projectSlug}/${uid}`;
     const decode = (row) => ({ ...row, revision: FIXTURE_REVISION });
     return partialRepository("workspaces.projectMembershipGrants", {
-        get: async (workspaceSlug, projectSlug, uid) => {
+        get: async (workspaceSlug, projectSlug, uid, lock) => {
+            if (lock === "update")
+                write(() => undefined);
             const row = documents.get(path(workspaceSlug, projectSlug, uid));
             return row ? decode(row) : null;
         },
@@ -1103,7 +1105,9 @@ function projectMembershipGrantRepository(documents, write, mergeDocument) {
 function projectMembershipTeamRepository(documents, write, mergeDocument) {
     const path = (teamId, chatUserId) => `projectMembershipTeams/${teamId}/${chatUserId}`;
     return partialRepository("workspaces.projectMembershipTeams", {
-        get: async (teamId, chatUserId) => {
+        get: async (teamId, chatUserId, lock) => {
+            if (lock === "update")
+                write(() => undefined);
             const row = documents.get(path(teamId, chatUserId));
             return row ? { ...row, revision: FIXTURE_REVISION } : null;
         },
@@ -2212,6 +2216,42 @@ function onlyImplemented(repositories, extra) {
         },
     });
 }
+const READS_BEFORE_WRITING = new Set([
+    "chatArtifacts.createIfAbsent",
+    "chatArtifacts.transact",
+    "projectAgentDeliveryIntents.openIntent",
+    "storageAccounting.reserve",
+    "storageAccounting.rollback",
+    "storageAccounting.release",
+]);
+function refusingReadAfterWrite(target, path, writes, wrapped = new WeakMap()) {
+    const existing = wrapped.get(target);
+    if (existing !== undefined)
+        return existing;
+    const proxy = new Proxy(target, {
+        get(inner, property, receiver) {
+            const value = Reflect.get(inner, property, receiver);
+            if (typeof property === "symbol")
+                return value;
+            const operation = path === "" ? property : `${path}.${property}`;
+            if (typeof value === "function") {
+                return async (...args) => {
+                    const writesBefore = writes.length;
+                    const refused = () => new UnsupportedOperationError("postgresql", operation, "read-after-write");
+                    if (writesBefore > 0 && READS_BEFORE_WRITING.has(operation))
+                        throw refused();
+                    const result = await Reflect.apply(value, inner, args);
+                    if (writesBefore > 0 && writes.length === writesBefore)
+                        throw refused();
+                    return result;
+                };
+            }
+            return value !== null && typeof value === "object" ? refusingReadAfterWrite(value, operation, writes, wrapped) : value;
+        },
+    });
+    wrapped.set(target, proxy);
+    return proxy;
+}
 export function createDocumentFixtureStore(records, options = {}) {
     return createJournalFixtureStore(journalRowsAtPaths(records), { ...options, documents: fixtureDocumentsAt(records) });
 }
@@ -2223,11 +2263,12 @@ export function createJournalFixtureStore(rows, options = {}) {
             throw options.transactionFailure;
         options.beforeTransaction?.(transactionOptions.label);
         const writes = [];
-        const transaction = onlyImplemented(fixtureRepositories(rows, (apply) => writes.push(apply), true, options.documents, intentVersions), {
+        const repositories = onlyImplemented(fixtureRepositories(rows, (apply) => writes.push(apply), true, options.documents, intentVersions), {
             label: transactionOptions.label,
             readOnly: transactionOptions.readOnly === true,
             attempt: 1,
         });
+        const transaction = refusingReadAfterWrite(repositories, "", writes);
         const result = await body(transaction);
         for (const apply of writes)
             apply();
