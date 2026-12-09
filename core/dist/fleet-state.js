@@ -891,25 +891,25 @@ async function commitCutoverInStore(deps, params, now, current) {
                 return;
         }
         const activationSourceMove = await userActivationSourceCutoverMove({ tx, params, user, prior, targetRoot });
+        const carriedAgentStores = await sharedAgentStoresCarriedByCutover(tx, params, prior, targetRoot);
         await seedDisklessActivationCheckpoints(tx, params, user, prior, targetRoot);
         await updateUserMirror(tx, params, user, targetRoot, activationSourceMove);
         await updateAssignment(tx, params, prior, now);
-        await carrySharedAgentStoreCustody(tx, params, prior, targetRoot);
+        for (const store of carriedAgentStores)
+            await tx.users.agentStores.put(params.uid, store);
     });
 }
-async function carrySharedAgentStoreCustody(tx, params, prior, targetRoot) {
+async function sharedAgentStoresCarriedByCutover(tx, params, prior, targetRoot) {
     const { uid, fromGatewayId, toGatewayId } = params;
     if (!params.assignment || prior.assignment === null || fromGatewayId === toGatewayId ||
         targetRoot?.gatewayClass !== "shared")
-        return;
+        return [];
     const source = await tx.gateways.roots.get(fromGatewayId);
     if (source?.gatewayClass !== "shared")
-        return;
-    for (const { revision: _revision, ...store } of await tx.users.agentStores.list(uid)) {
-        if (store.gatewayId === fromGatewayId && store.assignmentEpoch === prior.epoch) {
-            await tx.users.agentStores.put(uid, { ...store, gatewayId: toGatewayId, assignmentEpoch: prior.epoch + 1 });
-        }
-    }
+        return [];
+    return (await tx.users.agentStores.list(uid))
+        .filter(store => store.gatewayId === fromGatewayId && store.assignmentEpoch === prior.epoch)
+        .map(({ revision: _revision, ...store }) => ({ ...store, gatewayId: toGatewayId, assignmentEpoch: prior.epoch + 1 }));
 }
 function disklessActivationMatches(params, user, prior, target) {
     const lease = user?.activationLease;

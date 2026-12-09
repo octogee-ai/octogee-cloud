@@ -1110,10 +1110,11 @@ async function commitCutoverInStore(
       if (alreadyCommitted) return;
     }
     const activationSourceMove = await userActivationSourceCutoverMove({ tx, params, user, prior, targetRoot });
+    const carriedAgentStores = await sharedAgentStoresCarriedByCutover(tx, params, prior, targetRoot);
     await seedDisklessActivationCheckpoints(tx, params, user, prior, targetRoot);
     await updateUserMirror(tx, params, user, targetRoot, activationSourceMove);
     await updateAssignment(tx, params, prior, now);
-    await carrySharedAgentStoreCustody(tx, params, prior, targetRoot);
+    for (const store of carriedAgentStores) await tx.users.agentStores.put(params.uid, store);
   });
 }
 
@@ -1122,22 +1123,20 @@ interface PriorAssignment {
   epoch: number;
 }
 
-async function carrySharedAgentStoreCustody(
+async function sharedAgentStoresCarriedByCutover(
   tx: PlatformStateTransaction,
   params: CutoverCommitParams,
   prior: PriorAssignment,
   targetRoot: Stored<GatewayRoot> | null,
-): Promise<void> {
+): Promise<AgentStoreRecord[]> {
   const { uid, fromGatewayId, toGatewayId } = params;
   if (!params.assignment || prior.assignment === null || fromGatewayId === toGatewayId ||
-      targetRoot?.gatewayClass !== "shared") return;
+      targetRoot?.gatewayClass !== "shared") return [];
   const source = await tx.gateways.roots.get(fromGatewayId);
-  if (source?.gatewayClass !== "shared") return;
-  for (const { revision: _revision, ...store } of await tx.users.agentStores.list(uid)) {
-    if (store.gatewayId === fromGatewayId && store.assignmentEpoch === prior.epoch) {
-      await tx.users.agentStores.put(uid, { ...store, gatewayId: toGatewayId, assignmentEpoch: prior.epoch + 1 });
-    }
-  }
+  if (source?.gatewayClass !== "shared") return [];
+  return (await tx.users.agentStores.list(uid))
+    .filter(store => store.gatewayId === fromGatewayId && store.assignmentEpoch === prior.epoch)
+    .map(({ revision: _revision, ...store }) => ({ ...store, gatewayId: toGatewayId, assignmentEpoch: prior.epoch + 1 }));
 }
 
 function disklessActivationMatches(
