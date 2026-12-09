@@ -20,6 +20,7 @@ import {
   hydrateGitIdentity,
   materializeBrokerProfilesBeforeBoot,
   pickSoleTenantSlug,
+  prepareHeldCandidateConfig,
   slugFromManagedAgentId,
   writeConfigAtomically,
 } from "../entrypoints/pre-boot-config.js";
@@ -1160,6 +1161,22 @@ describe("applyPreBootPatches — memory search embeddings", () => {
     );
     expect(defaultAgent.memorySearch).toBeUndefined();
     expect(defaultAgent.memory).toBeUndefined();
+  });
+
+  it("uses Builder recall scope when a held rebuild starts from the Shared template", () => {
+    vi.stubEnv("GATEWAY_CLASS", "isolated");
+    try {
+      const template = path.resolve(__dirname, "../../gateway/openclaw.template.json");
+      const config = prepareHeldCandidateConfig(template, "/tmp/held-builder");
+      expect(config).toMatchObject({
+        tools: { sessions: { visibility: "agent" } },
+        memory: { search: { sources: ["memory", "sessions"], experimental: { sessionMemory: true } } },
+        cron: { enabled: false },
+        bindings: [],
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it("enables same-agent transcript recall on a retained Builder and preserves its embedding provider", () => {
