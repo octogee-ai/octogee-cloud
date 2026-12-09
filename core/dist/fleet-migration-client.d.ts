@@ -23,6 +23,25 @@ interface GatewayAddress {
     gatewayId: string;
     transportId?: string;
 }
+export interface CleanWorkspaceAnchor {
+    commit: string;
+    remoteCommit: string;
+    clean: true;
+    projectCommits?: Record<string, string>;
+}
+export type QuiesceMigrationResponse = QuiesceResponse & {
+    cleanWorkspaceAnchor?: CleanWorkspaceAnchor;
+};
+export type FlushMigrationResponse = FlushGatewayResponse & {
+    anchorOnly?: boolean;
+    workspaceAnchorCommit?: string;
+    workspaceAnchorProjectCommits?: Record<string, string>;
+};
+export type TransferImportResponse = ImportResponse & {
+    anchorOnly?: boolean;
+    workspaceAnchorCommit?: string;
+    workspaceAnchorProjectCommits?: Record<string, string>;
+};
 export interface MigrationClient {
     abortImport(opts: {
         migrationId: string;
@@ -72,7 +91,7 @@ export interface MigrationClient {
         transportId?: string;
         slug: string;
         timeoutMs?: number;
-    }): Promise<QuiesceResponse>;
+    }): Promise<QuiesceMigrationResponse>;
     flushGateway(opts: {
         migrationId: string;
         gatewayId: string;
@@ -80,7 +99,10 @@ export interface MigrationClient {
         slug: string;
         reason: string;
         expectedSystemConfigCommit?: string;
-    }): Promise<FlushGatewayResponse>;
+        anchorOnly?: boolean;
+        expectedWorkspaceCommit?: string;
+        expectedProjectCommits?: Record<string, string>;
+    }): Promise<FlushMigrationResponse>;
     restoreTarget(opts: {
         resume?: boolean;
         migrationId: string;
@@ -104,8 +126,11 @@ export interface MigrationClient {
         includeActivationManifest?: boolean;
         preserveSource?: true;
         projectCheckoutScope?: FleetBrokerProjectCheckoutScope;
+        anchorOnly?: boolean;
+        workspaceAnchorCommit?: string;
+        workspaceAnchorProjectCommits?: Record<string, string>;
         reportImport?: (status: "running" | "done" | "failed", at: number) => Promise<void>;
-    }): Promise<ImportResponse>;
+    }): Promise<TransferImportResponse>;
     verifyTarget(opts: {
         migrationId: string;
         gatewayId: string;

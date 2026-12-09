@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { PROJECT_AGENT_REPO } from "@octogee/shared/types/project";
 import { GATEWAY_KEY_TITLE, gatewayKeyTitle as ownerGatewayKeyTitle, giteaUsername, isManagedGatewayKeyTitle, publicKeyIdentity, projectRepoName, systemConfigRepoName, workspaceGiteaOrg, workspaceRepoName, } from "../gitea-naming.js";
 import { placeholderEmail } from "../placeholder-email.js";
@@ -107,7 +107,7 @@ function assertPinnedHost(url, pinnedHost) {
 function createGiteaAdmin(config) {
     const fetchImpl = (input, init) => (config.fetch ?? fetch)(input, init);
     const pinnedHost = pinnedHostOf(config.apiBaseUrl);
-    async function send(method, path, body, signal) {
+    async function send(method, path, body, signal, extraHeaders) {
         const url = `${config.apiBaseUrl}${path}`;
         assertPinnedHost(url, pinnedHost);
         return fetchImpl(url, {
@@ -116,6 +116,7 @@ function createGiteaAdmin(config) {
                 Authorization: `token ${config.token()}`,
                 Accept: "application/json",
                 ...(body ? { "Content-Type": "application/json" } : {}),
+                ...(extraHeaders ?? {}),
             },
             ...(body ? { body: JSON.stringify(body) } : {}),
             ...(signal ? { signal } : {}),
@@ -125,8 +126,8 @@ function createGiteaAdmin(config) {
         config,
         log: config.log ?? (() => undefined),
         send,
-        async request(method, path, body, signal) {
-            const resp = await send(method, path, body, signal);
+        async request(method, path, body, signal, extraHeaders) {
+            const resp = await send(method, path, body, signal, extraHeaders);
             const json = resp.status === 204 || resp.status === 304 ? null : await resp.json().catch(() => null);
             return { status: resp.status, json };
         },
@@ -330,6 +331,129 @@ async function blockGiteaSignIn(api, workspaceSlug) {
         fail("block-sign-in", updated);
     api.log(`[gitea] user ${username} prohibited from signing in`);
 }
+const DEFAULT_HTTP_TOKEN_TTL_MS = 5 * 60_000;
+const MIN_HTTP_TOKEN_TTL_MS = 30_000;
+const MAX_HTTP_TOKEN_TTL_MS = 15 * 60_000;
+const SAFE_GATEWAY_ID_RE = /^[A-Za-z0-9._-]{1,128}$/u;
+const MANAGED_HTTP_TOKEN_EXPIRY_RE = /^octogee-http-[a-z0-9]+-exp-(\d+)-[a-f0-9]+$/u;
+const MAX_HTTP_TOKEN_PAGES = 100;
+function basicAuthHeader(username, password) {
+    const encoded = Buffer.from(`${username}:${password}`, "utf8").toString("base64");
+    return `Basic ${encoded}`;
+}
+function clampHttpTokenTtl(ttlMs) {
+    if (ttlMs === undefined || !Number.isFinite(ttlMs))
+        return DEFAULT_HTTP_TOKEN_TTL_MS;
+    return Math.min(Math.max(Math.round(ttlMs), MIN_HTTP_TOKEN_TTL_MS), MAX_HTTP_TOKEN_TTL_MS);
+}
+async function assertUserEligibleForHttpToken(api, username, signal) {
+    const userResp = await api.request("GET", `/users/${username}`, undefined, signal);
+    if (!ok(userResp.status))
+        fail("check-http-token-user", userResp);
+    if (userResp.json?.prohibit_login === true) {
+        throw new Error(`gitea-admin issue-http-token refused: user ${username} is prohibited from signing in`);
+    }
+}
+async function resolveTokenEndpointBasicAuth(api, username, signal) {
+    const adminCreds = api.config.adminBasicAuth?.();
+    if (adminCreds && adminCreds.username.length > 0 && adminCreds.password.length > 0) {
+        return {
+            headers: { Authorization: basicAuthHeader(adminCreds.username, adminCreds.password) },
+            ephemeral: false,
+        };
+    }
+    const password = randomBytes(32).toString("base64url");
+    const patched = await api.request("PATCH", `/admin/users/${username}`, {
+        login_name: username,
+        source_id: 0,
+        password,
+        must_change_password: false,
+    }, signal);
+    if (!ok(patched.status))
+        fail("rotate-ephemeral-password", patched);
+    return {
+        headers: { Authorization: basicAuthHeader(username, password) },
+        ephemeral: true,
+    };
+}
+async function pruneExpiredManagedHttpTokens(api, username, now, authHeaders, signal) {
+    for (let page = 1; page <= MAX_HTTP_TOKEN_PAGES; page += 1) {
+        const listed = await api.request("GET", `/users/${username}/tokens?limit=${GITEA_PAGE_SIZE}&page=${page}`, undefined, signal, authHeaders);
+        if (listed.status === 401)
+            return false;
+        if (!ok(listed.status) || !Array.isArray(listed.json))
+            return true;
+        const records = listed.json;
+        for (const record of records) {
+            if (typeof record.id !== "number" || typeof record.name !== "string")
+                continue;
+            const match = MANAGED_HTTP_TOKEN_EXPIRY_RE.exec(record.name);
+            if (!match)
+                continue;
+            const expiry = Number(match[1]);
+            if (Number.isFinite(expiry) && expiry <= now) {
+                await api.request("DELETE", `/users/${username}/tokens/${record.id}`, undefined, signal, authHeaders).catch(() => undefined);
+            }
+        }
+        if (records.length < GITEA_PAGE_SIZE)
+            break;
+    }
+    return true;
+}
+async function issueWorkspaceHttpTokenAttempt(params) {
+    const { api, username, tokenName, scopes, now, expiresAt, allowRetryOn401, signal } = params;
+    const { headers: authHeaders, ephemeral } = await resolveTokenEndpointBasicAuth(api, username, signal);
+    const pruned = await pruneExpiredManagedHttpTokens(api, username, now, authHeaders, signal);
+    if (!pruned) {
+        if (ephemeral && allowRetryOn401)
+            return "retry";
+        fail("issue-http-token", { status: 401, json: { message: "token endpoint unauthorized" } });
+    }
+    const created = await api.request("POST", `/users/${username}/tokens`, { name: tokenName, scopes }, signal, authHeaders);
+    if (created.status === 401 && ephemeral && allowRetryOn401)
+        return "retry";
+    if (!ok(created.status))
+        fail("issue-http-token", created);
+    const sha1 = created.json?.sha1;
+    if (typeof sha1 !== "string" || sha1.length === 0) {
+        throw new Error("gitea-admin issue-http-token failed: response missing sha1");
+    }
+    return {
+        username,
+        token: sha1,
+        authorizationHeader: basicAuthHeader(username, sha1),
+        remoteBaseUrl: new URL(api.config.apiBaseUrl).origin,
+        expiresAt,
+    };
+}
+async function issueWorkspaceHttpToken(api, workspaceSlug, opts) {
+    if (!SAFE_GATEWAY_ID_RE.test(opts.gatewayId) || opts.gatewayId === "." || opts.gatewayId === "..") {
+        throw new Error(`Invalid gatewayId for Gitea HTTP token issuance: ${opts.gatewayId}`);
+    }
+    const username = giteaUsername(workspaceSlug);
+    const now = opts.now ?? Date.now();
+    const expiresAt = now + clampHttpTokenTtl(opts.ttlMs);
+    const gwHash = createHash("sha256").update(opts.gatewayId).digest("hex").slice(0, 12);
+    const nonce = randomBytes(4).toString("hex");
+    const tokenName = `octogee-http-${gwHash}-exp-${expiresAt}-${nonce}`;
+    const scopes = opts.scopes && opts.scopes.length > 0 ? [...opts.scopes] : ["write:repository"];
+    await assertUserEligibleForHttpToken(api, username, opts.signal);
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+        const issued = await issueWorkspaceHttpTokenAttempt({
+            api,
+            username,
+            tokenName,
+            scopes,
+            now,
+            expiresAt,
+            allowRetryOn401: attempt === 0,
+            signal: opts.signal,
+        });
+        if (issued !== "retry")
+            return issued;
+    }
+    throw new Error("gitea-admin issue-http-token failed: exhausted retries");
+}
 export function createGiteaGitHost(config) {
     const api = createGiteaAdmin(config);
     return {
@@ -390,5 +514,6 @@ export function createGiteaGitHost(config) {
             return username;
         },
         blockSignIn: (workspaceSlug) => blockGiteaSignIn(api, workspaceSlug),
+        issueHttpToken: (workspaceSlug, opts) => issueWorkspaceHttpToken(api, workspaceSlug, opts),
     };
 }

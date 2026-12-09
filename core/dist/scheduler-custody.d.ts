@@ -1,5 +1,6 @@
 import { type Operation } from "@octogee/shared/types/glm";
-import type { MigrationClient } from "./fleet-migration-client.js";
+import { type MigrationClient } from "./fleet-migration-client.js";
+export declare function isPermanentSchedulerRefusal(error: unknown): boolean;
 export type SchedulerCustodyOwner = Pick<Operation, "kind" | "status" | "input" | "cutoverCommittedAt" | "completedAt">;
 export interface SchedulerCustodyScope {
     uid: string;

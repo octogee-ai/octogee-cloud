@@ -17,7 +17,6 @@ import { platformStateStore } from "./provisioner-platform-state.js";
 import { MissingRecordError } from "./platform-state/errors.js";
 import { CREW_IDENTITY } from "./crew.js";
 import { workspaceRepoName } from "./gitea-naming.js";
-import { provisionMattermostUser } from "./mattermost.js";
 import { writeTierTemplateFiles as writeTierTemplateFilesImpl } from "./tier-template-files.js";
 export { listTierTemplateFiles, writeTierTemplateFiles, } from "./tier-template-files.js";
 export function buildProvisioningContext(uid, userData) {
@@ -153,9 +152,6 @@ export function provisionMattermostUserInput(ctx) {
             "",
         photoURL: data.photoURL || "",
     };
-}
-export async function provisionMattermost(ctx, channelHost, projection) {
-    return provisionMattermostUser(provisionMattermostUserInput(ctx), channelHost, projection.storedMattermostNames);
 }
 export function upsertMattermostBindingByAgentAndPeer(bindings, binding) {
     const idx = bindings.findIndex((b) => b.agentId === binding.agentId &&

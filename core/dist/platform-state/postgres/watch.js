@@ -1,4 +1,5 @@
 import { BackendFailureError, isPlatformStateError } from "../errors.js";
+import { CHANGE_CHANNEL, ChangeNotifications } from "./notifications.js";
 import { SqlParameters } from "./sql.js";
 import { withReadSnapshot } from "./transaction.js";
 export const DEFAULT_WATCH_TIMING = {
@@ -6,6 +7,231 @@ export const DEFAULT_WATCH_TIMING = {
     initialRetryDelayMs: 250,
     maxRetryDelayMs: 30_000,
 };
+const CHANNEL_NAME = /^[a-z_][a-z0-9_]*$/i;
+export class PostgresListenMultiplexer {
+    context;
+    timing;
+    client = null;
+    connecting = null;
+    reconnectTimer = null;
+    reconnectDelayMs;
+    closed = false;
+    released = new WeakSet();
+    channels = new Map();
+    listenedChannels = new Set();
+    constructor(context, timing) {
+        this.context = context;
+        this.timing = timing;
+        this.reconnectDelayMs = timing.initialReconnectDelayMs;
+    }
+    subscribe(aggregate, wake, channel = CHANGE_CHANNEL) {
+        if (!CHANNEL_NAME.test(channel)) {
+            throw new Error(`Invalid PostgreSQL LISTEN channel: ${channel}`);
+        }
+        let channelMap = this.channels.get(channel);
+        const isNewChannel = channelMap === undefined;
+        if (channelMap === undefined) {
+            channelMap = new Map();
+            this.channels.set(channel, channelMap);
+        }
+        const wakes = channelMap.get(aggregate) ?? new Set();
+        wakes.add(wake);
+        channelMap.set(aggregate, wakes);
+        if (isNewChannel && this.client !== null && !this.listenedChannels.has(channel)) {
+            void this.listenChannel(this.client, channel);
+        }
+        else {
+            this.ensureConnected();
+        }
+        return () => {
+            wakes.delete(wake);
+            if (wakes.size === 0)
+                channelMap.delete(aggregate);
+            if (channelMap.size === 0) {
+                this.channels.delete(channel);
+                if (this.client !== null && this.listenedChannels.delete(channel) && this.channels.size > 0) {
+                    void this.client.query(`UNLISTEN ${channel}`).catch(() => undefined);
+                }
+            }
+            if (this.channels.size === 0)
+                this.disconnect();
+        };
+    }
+    async close() {
+        this.closed = true;
+        this.channels.clear();
+        this.listenedChannels.clear();
+        await this.connecting;
+        this.disconnect();
+    }
+    ensureConnected() {
+        if (this.closed || this.client !== null || this.connecting !== null || this.reconnectTimer !== null)
+            return;
+        this.connecting = this.connect().finally(() => {
+            this.connecting = null;
+        });
+    }
+    release(client, reason) {
+        if (this.released.has(client))
+            return;
+        this.released.add(client);
+        client.release(reason);
+    }
+    async listenChannel(client, channel) {
+        try {
+            await client.query(`LISTEN ${channel}`);
+            if (this.client !== client)
+                return;
+            if (this.closed || !this.channels.has(channel)) {
+                await client.query(`UNLISTEN ${channel}`).catch(() => undefined);
+                return;
+            }
+            this.listenedChannels.add(channel);
+            this.wakeChannel(channel);
+        }
+        catch (error) {
+            this.drop(client, error instanceof Error ? error : new Error(String(error)));
+        }
+    }
+    async connect() {
+        let client;
+        try {
+            client = await this.context.pool.connect();
+            const connected = client;
+            connected.on("notification", (message) => this.onNotification(message));
+            connected.on("error", (error) => this.drop(connected, error));
+            connected.on("end", () => this.drop(connected, new Error("change notification connection ended")));
+            const initialChannels = [...this.channels.keys()];
+            for (const channel of initialChannels) {
+                await connected.query(`LISTEN ${channel}`);
+            }
+            if (this.closed || this.channels.size === 0) {
+                this.release(connected, true);
+                return;
+            }
+            this.client = connected;
+            this.listenedChannels.clear();
+            for (const channel of initialChannels)
+                this.listenedChannels.add(channel);
+            for (const channel of this.channels.keys()) {
+                if (!this.listenedChannels.has(channel)) {
+                    await connected.query(`LISTEN ${channel}`);
+                    this.listenedChannels.add(channel);
+                }
+            }
+            this.reconnectDelayMs = this.timing.initialReconnectDelayMs;
+            this.wakeAll();
+        }
+        catch (error) {
+            if (client !== undefined)
+                this.release(client, error instanceof Error ? error : true);
+            this.context.logger.warn("platform state change notifications unavailable; watchers poll until they return", { error });
+            this.scheduleReconnect();
+        }
+    }
+    onNotification(message) {
+        const channelMap = this.channels.get(message.channel);
+        if (channelMap === undefined)
+            return;
+        const wakes = message.payload === undefined ? undefined : channelMap.get(message.payload);
+        for (const wake of wakes ?? [])
+            wake();
+    }
+    wakeChannel(channel) {
+        const channelMap = this.channels.get(channel);
+        if (channelMap === undefined)
+            return;
+        for (const wakes of channelMap.values()) {
+            for (const wake of wakes)
+                wake();
+        }
+    }
+    wakeAll() {
+        for (const channelMap of this.channels.values()) {
+            for (const wakes of channelMap.values()) {
+                for (const wake of wakes)
+                    wake();
+            }
+        }
+    }
+    drop(client, error) {
+        if (this.client !== client)
+            return;
+        this.client = null;
+        this.listenedChannels.clear();
+        this.release(client, error);
+        this.context.logger.warn("platform state change notification connection lost; watchers poll until it returns", { error });
+        this.wakeAll();
+        this.scheduleReconnect();
+    }
+    scheduleReconnect() {
+        if (this.closed || this.channels.size === 0 || this.reconnectTimer !== null)
+            return;
+        const delay = this.reconnectDelayMs;
+        this.reconnectDelayMs = Math.min(delay * 2, this.timing.maxReconnectDelayMs);
+        this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
+            this.ensureConnected();
+        }, delay);
+    }
+    disconnect() {
+        if (this.reconnectTimer !== null)
+            clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+        this.listenedChannels.clear();
+        const client = this.client;
+        this.client = null;
+        if (client !== null)
+            this.release(client, true);
+    }
+}
+const poolMultiplexers = new WeakMap();
+function notificationTimingFrom(notifications, watchTiming) {
+    const candidate = notifications?.timing;
+    if (candidate !== undefined &&
+        typeof candidate.initialReconnectDelayMs === "number" &&
+        typeof candidate.maxReconnectDelayMs === "number") {
+        return {
+            initialReconnectDelayMs: candidate.initialReconnectDelayMs,
+            maxReconnectDelayMs: candidate.maxReconnectDelayMs,
+        };
+    }
+    return {
+        initialReconnectDelayMs: watchTiming.initialRetryDelayMs,
+        maxReconnectDelayMs: watchTiming.maxRetryDelayMs,
+    };
+}
+function subscribeToPoolMultiplexer(options, aggregate, wake) {
+    if (options.multiplexer !== undefined) {
+        return options.multiplexer.subscribe(aggregate, wake, options.channel);
+    }
+    if (options.notifications !== undefined && !(options.notifications instanceof ChangeNotifications)) {
+        return options.notifications.subscribe(aggregate, wake, options.channel);
+    }
+    const pool = options.context.pool;
+    let entry = poolMultiplexers.get(pool);
+    if (entry === undefined) {
+        entry = {
+            multiplexer: new PostgresListenMultiplexer(options.context, notificationTimingFrom(options.notifications, options.timing)),
+            refs: 0,
+        };
+        poolMultiplexers.set(pool, entry);
+    }
+    entry.refs += 1;
+    const activeEntry = entry;
+    const unsubscribe = activeEntry.multiplexer.subscribe(aggregate, wake, options.channel);
+    let released = false;
+    return () => {
+        if (released)
+            return;
+        released = true;
+        unsubscribe();
+        activeEntry.refs -= 1;
+        if (activeEntry.refs === 0 && poolMultiplexers.get(pool) === activeEntry) {
+            poolMultiplexers.delete(pool);
+        }
+    };
+}
 const XID8_TEXT = /^\d{1,20}$/;
 const XID8_MAX = 2n ** 64n - 1n;
 const HORIZON = "SELECT pg_snapshot_xmin(pg_current_snapshot()) AS horizon";
@@ -42,7 +268,7 @@ class PostgresWatch {
             this.resolveClosed = resolve;
             this.rejectClosed = reject;
         });
-        this.unsubscribe = options.notifications.subscribe(source.aggregate, () => this.notify());
+        this.unsubscribe = subscribeToPoolMultiplexer(options, source.aggregate, () => this.notify());
         void this.run();
     }
     close() {

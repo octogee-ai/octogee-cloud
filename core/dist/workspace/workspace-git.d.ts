@@ -233,6 +233,22 @@ export declare function gitPreparePush(customerDir: string, options: {
     repository: CheckoutRepository;
 }): Promise<WorkspacePushPreparation>;
 export declare const WORKSPACE_GIT_HARDENING_PINS: ReadonlyArray<string>;
+export interface WorkspaceGiteaHttpToken {
+    readonly username: string;
+    readonly token: string;
+    readonly authorizationHeader: string;
+    readonly remoteBaseUrl: string;
+    readonly expiresAt: number;
+}
+export declare function workspaceGiteaHttpOrigin(env?: NodeJS.ProcessEnv): string;
+export declare function workspaceGiteaHttpCredentialEnv(token: Pick<WorkspaceGiteaHttpToken, "authorizationHeader" | "remoteBaseUrl"> | null | undefined): Record<string, string> | undefined;
+export declare function seedWorkspaceGiteaHttpToken(slug: string, token: WorkspaceGiteaHttpToken): void;
+export declare function clearWorkspaceGiteaHttpTokenCache(slug?: string): void;
+export declare function resolveWorkspaceGiteaHttpToken(cwd: string, opts?: {
+    now?: number;
+    forceRefresh?: boolean;
+    fetchImpl?: typeof fetch;
+}): Promise<WorkspaceGiteaHttpToken | null>;
 export declare const WORKSPACE_GIT_HARDENING_ENV: Readonly<Record<string, string>>;
 export declare function userGitMetadataDir(cwd: string): string | null;
 export declare function trustedWorkspaceGitDir(cwd: string): string;
@@ -245,7 +261,7 @@ export declare function runWorkspaceGitMutation<T>(cwd: string, work: () => Prom
     error: WorkspaceGitError;
 }>;
 export declare function workspaceGitCommandArgs(cwd: string, args: ReadonlyArray<string>, callerGithubCredential?: boolean): string[];
-export declare function workspaceGitEnvironment(source?: NodeJS.ProcessEnv, cwd?: string, githubToken?: string): NodeJS.ProcessEnv;
+export declare function workspaceGitEnvironment(source?: NodeJS.ProcessEnv, cwd?: string, githubToken?: string, giteaToken?: Pick<WorkspaceGiteaHttpToken, "authorizationHeader" | "remoteBaseUrl"> | null): NodeJS.ProcessEnv;
 export declare function isTrustedGithubUserCheckout(cwd: string): boolean;
 export declare function isTrustedGiteaUserCheckout(cwd: string, repoName: string): boolean;
 export declare function isGithubProjectCheckpoint(cwd: string): boolean;
