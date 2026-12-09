@@ -1,4 +1,5 @@
 import express from "express";
+import rateLimit from "express-rate-limit";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
 
@@ -63,6 +64,7 @@ function app(
   } = {},
 ) {
   const target = express();
+  target.use(rateLimit({ windowMs: 60_000, limit: 1000 }));
   target.use(express.json());
   target.use((req, _res, next) => {
     req.boundTenant = {
@@ -165,6 +167,7 @@ describe("agent VM context", () => {
     });
 
     const target = express();
+    target.use(rateLimit({ windowMs: 60_000, limit: 1000 }));
     target.use(express.json());
     target.use((req, _res, next) => {
       req.boundTenant = { kind: "gateway", gatewayId: "walter", ownerUid: "owner" };

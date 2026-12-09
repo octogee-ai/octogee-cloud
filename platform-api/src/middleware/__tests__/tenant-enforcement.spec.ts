@@ -69,6 +69,7 @@ function app(opts: {
   handlerStatus?: number;
 }) {
   const a = express();
+  a.use(rateLimit({ windowMs: 60_000, limit: 1000 }));
   a.use(express.json());
   a.use((req, _res, next) => {
     if (opts.boundTenant) req.boundTenant = opts.boundTenant;
