@@ -9,37 +9,51 @@ FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-dependencies
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 USER root
+WORKDIR /octogee
 
-COPY --chown=node:node core/package.json /octogee/core/package.json
-COPY --chown=node:node core-testing/package.json /octogee/core-testing/package.json
-COPY --chown=node:node shared/package.json shared/package-lock.json /octogee/shared/
-COPY --chown=node:node shared/vendor/picomatch/ /octogee/shared/vendor/picomatch/
-COPY --chown=node:node gateway-supervisor/.npmrc gateway-supervisor/package.json gateway-supervisor/package-lock.json /octogee/scripts/
-COPY --chown=node:node gateway-supervisor/vendor/picomatch/ /octogee/scripts/vendor/picomatch/
+COPY --chown=node:node package.json pnpm-workspace.yaml pnpm-lock.yaml /octogee/
+COPY --chown=node:node vendor/picomatch/ /octogee/vendor/picomatch/
+COPY --chown=node:node shared/package.json /octogee/shared/
+COPY --chown=node:node core/package.json /octogee/core/
+COPY --chown=node:node gateway-supervisor/package.json /octogee/gateway-supervisor/
+COPY --chown=node:node vm-gateway-agent/package.json /octogee/vm-gateway-agent/
+COPY --chown=node:node gateway/extensions/platform/octogee-access-tools/package.json /octogee/gateway/extensions/platform/octogee-access-tools/
+COPY --chown=node:node gateway/extensions/platform/octogee-activity-tools/package.json /octogee/gateway/extensions/platform/octogee-activity-tools/
+COPY --chown=node:node gateway/extensions/platform/octogee-broker-tools/package.json /octogee/gateway/extensions/platform/octogee-broker-tools/
+COPY --chown=node:node gateway/extensions/platform/octogee-chat-tools/package.json /octogee/gateway/extensions/platform/octogee-chat-tools/
+COPY --chown=node:node gateway/extensions/platform/octogee-status-tools/package.json /octogee/gateway/extensions/platform/octogee-status-tools/
+COPY --chown=node:node gateway/extensions/platform/octogee-voice-tools/package.json /octogee/gateway/extensions/platform/octogee-voice-tools/
+COPY --chown=node:node gateway/extensions/platform/octogee-web-tools/package.json /octogee/gateway/extensions/platform/octogee-web-tools/
+COPY --chown=node:node gateway/extensions/platform/octogee-workspace-tools/package.json /octogee/gateway/extensions/platform/octogee-workspace-tools/
 
-WORKDIR /octogee/scripts
-RUN npm install --no-audit --no-fund \
-    && cd /octogee/shared && npm ci --no-audit --no-fund
+RUN pnpm install --frozen-lockfile \
+    --filter @octogee/shared... \
+    --filter @octogee/core... \
+    --filter @octogee/gateway-supervisor... \
+    --filter @octogee/vm-gateway-agent... \
+    --filter "./gateway/extensions/platform/*"
 
-FROM gateway-dependencies AS gateway-production-dependencies
+FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-production-dependencies
 
-RUN npm prune --omit=dev --no-audit --no-fund \
-    && cd /octogee/shared && npm prune --omit=dev --no-audit --no-fund
-
-FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-local-packages
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 USER root
+WORKDIR /octogee
 
-COPY core/package.json /octogee/core/package.json
-COPY core/dist /octogee/core/dist
-COPY shared/package.json /octogee/shared/package.json
-COPY shared/dist /octogee/shared/dist
-COPY gateway/pack-local-deps.sh /tmp/pack-local-deps.sh
-RUN bash /tmp/pack-local-deps.sh /octogee/core /packages/@octogee/core \
-    && bash /tmp/pack-local-deps.sh /octogee/shared /packages/@octogee/shared
+COPY --chown=node:node package.json pnpm-workspace.yaml pnpm-lock.yaml /octogee/
+COPY --chown=node:node vendor/picomatch/ /octogee/vendor/picomatch/
+COPY --chown=node:node shared/package.json /octogee/shared/
+COPY --chown=node:node core/package.json /octogee/core/
+COPY --chown=node:node gateway-supervisor/package.json /octogee/gateway-supervisor/
 
-# A product build replaces this stage with `--build-context product=<product dir>`: its
-# extensions and tier templates add to the platform's. Without one, the platform stands in as its own product.
+RUN pnpm install --frozen-lockfile --prod \
+    --filter @octogee/shared... \
+    --filter @octogee/core... \
+    --filter @octogee/gateway-supervisor... \
+    && pnpm store prune \
+    && mkdir -p /octogee/scripts \
+    && mv /octogee/gateway-supervisor/node_modules /octogee/scripts/node_modules
+
 FROM scratch AS product
 COPY gateway/extensions/platform/ /gateway/extensions/
 COPY templates/tiers/ /templates/tiers/
@@ -49,12 +63,19 @@ FROM ${GATEWAY_SYSTEM_IMAGE} AS gateway-build
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 USER root
-WORKDIR /octogee/scripts
-
+WORKDIR /octogee
 COPY --from=gateway-dependencies /octogee /octogee
-COPY --from=gateway-local-packages --chown=node:node /packages /octogee/scripts/node_modules
-COPY --from=gateway-local-packages --chown=node:node /octogee/core/dist /octogee/core/dist
-COPY --chown=node:node shared/ /octogee/shared/
+
+COPY --chown=node:node shared/tsconfig.json /octogee/shared/
+COPY --chown=node:node shared/types/ /octogee/shared/types/
+COPY --chown=node:node shared/server/ /octogee/shared/server/
+COPY --chown=node:node core/tsconfig.json /octogee/core/
+COPY --chown=node:node core/src/ /octogee/core/src/
+RUN pnpm --filter @octogee/shared build \
+    && pnpm --filter @octogee/core build
+
+RUN cp -a /octogee/gateway-supervisor /octogee/scripts
+WORKDIR /octogee/scripts
 
 COPY --chown=node:node gateway-supervisor/entrypoints/ /octogee/scripts/entrypoints/
 COPY --chown=node:node gateway-supervisor/libexec/ /octogee/scripts/libexec/
@@ -112,19 +133,14 @@ RUN /octogee/scripts/node_modules/.bin/esbuild \
 RUN /octogee/scripts/node_modules/.bin/tsc -p tsconfig.json --noEmit \
     || { echo "Type-check failed — fix errors before deploying" >&2; exit 1; }
 
-# ── Workspace templates ─────────────────────────────────────────────────────
-# ── Plugin extensions ────────────────────────────────────────────────────────
-# Staged at /octogee/extensions/ and projected into ~/.openclaw/extensions/.
-# Each extension ships as one self-contained index.js: runtime dependencies are
-# bundled in, only node builtins and openclaw/plugin-sdk/* stay external, and no
-# node_modules tree is left for OpenClaw's plugin-generation capture to copy.
 COPY --chown=node:node gateway/extensions/platform/ /octogee/extensions/
 COPY --chown=node:node --from=product gateway/extensions/ /octogee/extensions/
 COPY --chown=node:node gateway/build-extensions.mjs \
       gateway/extension-manifest.mjs \
       gateway/verify-extension-bundles.mjs \
       /octogee/gateway/
-RUN node /octogee/gateway/build-extensions.mjs \
+RUN OCTOGEE_EXTENSION_NODE_PATH=/octogee/gateway/extensions/platform/octogee-access-tools/node_modules \
+    node /octogee/gateway/build-extensions.mjs \
       /octogee/extensions \
       /octogee/scripts/node_modules/.bin/esbuild
 
@@ -135,17 +151,12 @@ RUN /octogee/scripts/node_modules/.bin/esbuild /octogee/bundled-extensions/octog
       --outfile=/octogee/bundled-extensions/octogee-identity-tools/index.js \
     && rm /octogee/bundled-extensions/octogee-identity-tools/index.ts
 
-# ── Extension bundle gate ───────────────────────────────────────────────────
-# A plugin whose imports do not resolve is skipped at boot — the gateway comes
-# up Ready with fewer plugins than configured and only `openclaw` CLI output
-# names the missing module. Load each bundle here, where a failure can still
-# stop the image from being pushed, and refuse any leftover node_modules.
 RUN --mount=type=bind,from=openclaw-base,source=/usr/local/lib/node_modules/openclaw,target=/usr/local/lib/node_modules/openclaw,readonly \
     node /octogee/gateway/verify-extension-bundles.mjs /octogee/extensions /usr/local/lib/node_modules/openclaw
 
 FROM gateway-build AS gateway-payload
 
-RUN rm -rf /octogee/scripts/node_modules /octogee/shared/node_modules
+RUN rm -rf /octogee/node_modules /octogee/scripts/node_modules /octogee/core/node_modules /octogee/shared/node_modules /octogee/gateway-supervisor /octogee/vm-gateway-agent /octogee/gateway/extensions
 
 FROM ${RUNTIME_BASE_IMAGE} AS gateway-runtime
 
@@ -153,9 +164,10 @@ SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
 USER root
 
+COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/node_modules /octogee/node_modules
 COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/scripts/node_modules /octogee/scripts/node_modules
+COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/core/node_modules /octogee/core/node_modules
 COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/shared/node_modules /octogee/shared/node_modules
-COPY --from=gateway-local-packages --chown=node:node /packages /octogee/scripts/node_modules
 COPY --from=gateway-payload --chown=node:node /octogee/core /octogee/core
 COPY --from=gateway-payload --chown=node:node /octogee/scripts /octogee/scripts
 COPY --from=gateway-payload --chown=node:node /octogee/shared /octogee/shared

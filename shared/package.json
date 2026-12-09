@@ -489,7 +489,7 @@
     }
   },
   "scripts": {
-    "build": "rm -rf dist && tsc -p tsconfig.json",
+    "build": "rm -rf dist .tsbuildinfo && tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.json",
     "test": "vitest run"
   },
@@ -502,11 +502,6 @@
     "@types/node": "^26.6.6",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
-  },
-  "overrides": {
-    "uuid": "^11.1.1",
-    "protobufjs": "^7.6.3",
-    "postcss": "8.5.25"
   },
   "peerDependenciesMeta": {
     "firebase": {

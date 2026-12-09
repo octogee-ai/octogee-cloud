@@ -60,8 +60,8 @@ describe("qualification bundles", () => {
     });
     const targets = bundle.copies.map(copy => copy.to);
     expect(targets).toEqual(expect.arrayContaining([
-      "core/src/agent-store-routines.json", "core/dist", "core/qualify-agent-store-routines.mjs", "tests/vitest.config.ts", "tests/test-setup", "tests/specs/openclaw-state-pin-roll.spec.ts",
-      "shared/types", "core/src/fixtures/deployment-targets.json",
+      "pnpm-workspace.yaml", "pnpm-lock.yaml", "core/src", "core/qualify-agent-store-routines.mjs", "tests/vitest.config.ts", "tests/test-setup", "tests/specs/openclaw-state-pin-roll.spec.ts",
+      "shared/types", "shared/server",
       "gateway/openclaw-tarball/current.json", "gateway/openclaw.isolated.template.json", "native-ddl.json", "new-openclaw.tgz",
     ]));
     expect(bundle.copies.find(copy => copy.to === "new-openclaw.tgz")?.from).toBe("/packed/root.tgz");

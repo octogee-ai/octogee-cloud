@@ -107,9 +107,13 @@ describe("umbrella dependency resolution", () => {
     ];
     const offenders: string[] = [];
     const inspect = (candidate: string): void => {
-      const stat = fs.statSync(candidate);
+      const stat = fs.lstatSync(candidate);
+      if (stat.isSymbolicLink()) return;
       if (stat.isDirectory()) {
-        for (const entry of fs.readdirSync(candidate)) inspect(path.join(candidate, entry));
+        for (const entry of fs.readdirSync(candidate)) {
+          if (entry === "node_modules" || entry === "dist") continue;
+          inspect(path.join(candidate, entry));
+        }
         return;
       }
       if (!/\.(?:md|sh|ya?ml)$/.test(candidate)) return;

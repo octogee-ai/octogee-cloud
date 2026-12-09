@@ -1691,11 +1691,8 @@
     }
   },
   "scripts": {
-    "prebuild": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
-    "build": "rm -rf dist && tsc -p tsconfig.json",
-    "pretypecheck": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
+    "build": "rm -rf dist .tsbuildinfo && tsc -p tsconfig.json",
     "typecheck": "tsc --noEmit -p tsconfig.spec.json",
-    "pretest": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "test": "vitest run"
   },
   "dependencies": {
@@ -1713,20 +1710,12 @@
     "unique-names-generator": "^4.7.1",
     "ws": "^8.23.1"
   },
-  "overrides": {
-    "brace-expansion@>=2.0.0 <3.0.0": "2.1.7",
-    "fast-xml-parser": "^5.10.1",
-    "qs": "^6.17.0",
-    "uuid": "^11.1.1",
-    "postcss": "8.5.25",
-    "rimraf@>=4.2.0 <6.1.4": "^6.1.4"
-  },
   "devDependencies": {
     "@aws-sdk/client-sts": "^3.1179.0",
     "@google-cloud/kms": "^6.3.0",
     "@google-cloud/storage": "^8.4.0",
-    "@octogee/core-testing": "file:../core-testing",
-    "@octogee/shared": "file:../shared",
+    "@octogee/core-testing": "workspace:*",
+    "@octogee/shared": "workspace:*",
     "@types/cors": "^2.8.19",
     "@types/supertest": "^7.2.1",
     "firebase-admin": "^14.5.1",

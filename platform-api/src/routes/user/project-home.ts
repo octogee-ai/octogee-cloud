@@ -111,7 +111,7 @@ function publicGateway(gateway: GatewayControlListEntry) {
   };
 }
 
-const router = Router();
+const router: Router = Router();
 router.get("/", (_req, res, next) => {
   if (process.env.PROJECT_HOME_ENABLED !== "true") {
     res.status(404).json({ error: "not-found" });

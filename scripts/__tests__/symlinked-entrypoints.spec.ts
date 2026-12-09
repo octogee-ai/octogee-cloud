@@ -21,9 +21,7 @@ function linkedScripts(): { root: string; scripts: string } {
 
 describe("package scripts reached through a symlinked scripts directory", () => {
   it.each([
-    { script: "ops/sync-local-file-deps.mjs", args: ["--not-an-option"], error: "[file-deps] Unknown argument" },
-    { script: "ops/verify-committed-dist.mjs", args: [], error: "[committed-dist]" },
-    { script: "ops/overlay.mjs", args: [], error: "usage: overlay.mjs" },
+    { script: "ops/operator-token.mjs", args: [], error: "Usage: operator-token.mjs" },
   ])("$script runs instead of exiting cleanly without doing anything", ({ script, args, error }) => {
     const { root, scripts } = linkedScripts();
     const result = spawnSync(process.execPath, [join(scripts, script), ...args], { cwd: root, encoding: "utf8" });

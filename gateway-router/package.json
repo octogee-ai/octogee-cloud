@@ -9,20 +9,17 @@
     "dist"
   ],
   "scripts": {
-    "prebuild": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "build": "rm -rf dist && tsc -p tsconfig.json",
     "start": "node dist/main.js",
-    "pretest": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "test": "vitest run",
-    "pretypecheck": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "typecheck": "tsc --noEmit -p tsconfig.spec.json"
   },
   "engines": {
     "node": ">=24"
   },
   "dependencies": {
-    "@octogee/core": "file:../core",
-    "@octogee/shared": "file:../shared"
+    "@octogee/core": "workspace:*",
+    "@octogee/shared": "workspace:*"
   },
   "devDependencies": {
     "@types/node": "^26.3.0",
@@ -31,30 +28,5 @@
     "typescript": "^7.0.2",
     "vitest": "^5.1.2",
     "ws": "^8.23.1"
-  },
-  "overrides": {
-    "@modelcontextprotocol/sdk": {
-      "@hono/node-server": "2.1.6",
-      "hono": "^4.13.11"
-    },
-    "@protobufjs/utf8": "^1.1.1",
-    "@tootallnate/once": "^3.0.1",
-    "brace-expansion@<2.0.0": "1.1.21",
-    "brace-expansion@>=2.0.0 <3.0.0": "2.1.7",
-    "brace-expansion@>=5.0.0 <6.0.0": "5.0.12",
-    "fast-xml-builder": "^1.1.7",
-    "fast-uri": "^3.1.6",
-    "glob": "14.0.3",
-    "ip-address": "^10.2.1",
-    "qs": "^6.17.0",
-    "protobufjs": "^7.6.3",
-    "re2": "1.26.1",
-    "uuid": "^14.0.0",
-    "js-yaml": "^4.3.1",
-    "@opentelemetry/core": "^2.8.0",
-    "esbuild": "^0.28.1",
-    "postcss": "8.5.25",
-    "undici@<7.0.0": "^6.28.0",
-    "basic-ftp": "^6.2.1"
   }
 }

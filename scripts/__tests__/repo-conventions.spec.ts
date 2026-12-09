@@ -41,14 +41,18 @@ function readJson(filePath: string): Record<string, unknown> {
 }
 
 describe("repository conventions", () => {
-  it("uses standalone per-package lockfiles with no npm workspaces and @octogee/* naming", () => {
+  it("uses pnpm workspaces with a single root pnpm-lock.yaml and @octogee/* naming", () => {
     const rootPkg = readJson(join(cloudRoot, "package.json"));
     expect(rootPkg.workspaces).toBeUndefined();
+    expect(rootPkg.packageManager).toMatch(/^pnpm@/);
+    expect(existsSync(join(cloudRoot, "pnpm-workspace.yaml"))).toBe(true);
+    expect(existsSync(join(cloudRoot, "pnpm-lock.yaml"))).toBe(true);
+    expect(existsSync(join(cloudRoot, "package-lock.json"))).toBe(false);
 
     for (const pkgDir of TOP_LEVEL_PACKAGES) {
       const manifest = readJson(join(cloudRoot, pkgDir, "package.json"));
       expect(manifest.name, `${pkgDir}/package.json`).toMatch(/^@octogee\//);
-      expect(existsSync(join(cloudRoot, pkgDir, "package-lock.json")), `${pkgDir}/package-lock.json`).toBe(true);
+      expect(existsSync(join(cloudRoot, pkgDir, "package-lock.json")), `${pkgDir}/package-lock.json`).toBe(false);
     }
   });
 

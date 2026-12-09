@@ -10,6 +10,7 @@
     "desktop/image/test_home_fs_ownership.mjs -> vm-gateway-agent",
     "gateway/apply-gateway-class-policy.mjs -> shared",
     "scripts/__tests__/eks-install.spec.ts -> gateway-edge",
+    "scripts/__tests__/openclaw-plugin-types.spec.ts -> gateway",
     "scripts/__tests__/openclaw-refresh-publish.spec.ts -> gateway",
     "scripts/__tests__/openclaw-refresh-qualify.spec.ts -> core",
     "scripts/__tests__/openclaw-refresh-qualify.spec.ts -> gateway",

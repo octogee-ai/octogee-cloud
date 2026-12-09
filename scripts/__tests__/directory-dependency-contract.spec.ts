@@ -1,30 +1,23 @@
-import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
-const repoRoot = path.resolve(root, "..");
 
-const directoryDependencies = [
-  ["core", "@octogee/shared", "devDependencies", "file:../shared"],
-  ["../functions", "@octogee/test-helpers", "devDependencies", "file:../product/test-helpers"],
-  ["gateway-edge", "@octogee/core", "dependencies", "file:../core"],
-  ["gateway-edge", "@octogee/shared", "dependencies", "file:../shared"],
-  ["fleet-controller", "@octogee/core", "dependencies", "file:../core"],
-  ["fleet-controller", "@octogee/shared", "dependencies", "file:../shared"],
-  ["platform-api", "@octogee/core", "dependencies", "file:../core"],
-  ["platform-api", "@octogee/shared", "dependencies", "file:../shared"],
-  ["scripts", "@octogee/core", "dependencies", "file:../core"],
-  ["scripts", "@octogee/shared", "dependencies", "file:../shared"],
-  ["gateway-supervisor", "@octogee/core", "dependencies", "file:../core"],
-  ["gateway-supervisor", "@octogee/shared", "dependencies", "file:../shared"],
+const workspaceDependencies = [
+  ["core", "@octogee/shared", "devDependencies"],
+  ["gateway-edge", "@octogee/core", "dependencies"],
+  ["gateway-edge", "@octogee/shared", "dependencies"],
+  ["fleet-controller", "@octogee/core", "dependencies"],
+  ["fleet-controller", "@octogee/shared", "dependencies"],
+  ["platform-api", "@octogee/core", "dependencies"],
+  ["platform-api", "@octogee/shared", "dependencies"],
+  ["scripts", "@octogee/core", "dependencies"],
+  ["scripts", "@octogee/shared", "dependencies"],
+  ["gateway-supervisor", "@octogee/core", "dependencies"],
+  ["gateway-supervisor", "@octogee/shared", "dependencies"],
 ] as const;
-
-const trackedNpmrcFiles = execFileSync("git", ["ls-files", "--recurse-submodules", "*.npmrc"], { cwd: repoRoot, encoding: "utf8" })
-  .split("\n")
-  .filter(Boolean);
 
 function readJson(filePath: string): Record<string, any> {
   return JSON.parse(fs.readFileSync(path.join(root, filePath), "utf8"));
@@ -46,165 +39,61 @@ function expectBefore(contents: string, earlier: string, later: string): void {
   expect(contents.indexOf(earlier)).toBeLessThan(contents.indexOf(later));
 }
 
-function expectLastBefore(contents: string, earlier: string, later: string): void {
-  expect(contents.lastIndexOf(earlier)).toBeGreaterThanOrEqual(0);
-  expect(contents.indexOf(later)).toBeGreaterThanOrEqual(0);
-  expect(contents.lastIndexOf(earlier)).toBeLessThan(contents.indexOf(later));
-}
-
-describe("directory dependency repository contract", () => {
-  it("declares every internal package as a packed directory dependency", () => {
-    for (const [consumer, packageName, section, spec] of directoryDependencies) {
+describe("workspace dependency repository contract", () => {
+  it("declares every internal package as a workspace:* dependency", () => {
+    for (const [consumer, packageName, section] of workspaceDependencies) {
       const packageJson = readJson(`${consumer}/package.json`);
-      const lockfile = readJson(`${consumer}/package-lock.json`);
-      const entry = lockfile.packages[`node_modules/${packageName}`];
-
-      expect(packageJson[section][packageName]).toBe(spec);
-      expect(entry.resolved).toBe(spec);
-      expect(entry.integrity).toBeUndefined();
+      expect(packageJson[section][packageName]).toBe("workspace:*");
     }
     expect(readJson("core/package.json").peerDependencies["@octogee/shared"]).toBe("^1.0.0");
   });
 
-  it("discovers every tracked consumer npm config", () => {
-    expect(trackedNpmrcFiles).toEqual(expect.arrayContaining([
-      "platform/core/.npmrc",
-      "functions/.npmrc",
-      "platform/gateway-edge/.npmrc",
-      "platform/fleet-controller/.npmrc",
-      "platform/platform-api/.npmrc",
-      "platform/scripts/.npmrc",
-      "platform/gateway-supervisor/.npmrc",
-    ]));
+  it("enforces the 7-day release-age cooldown and explicit build-script policy in pnpm-workspace.yaml", () => {
+    const workspace = fs.readFileSync(path.join(root, "pnpm-workspace.yaml"), "utf8");
+    expect(workspace).toContain("minimumReleaseAge: 10080");
+    expect(workspace).toContain("allowBuilds:");
+    expect(workspace).toContain("re2: false");
   });
 
-  it.each(trackedNpmrcFiles)("%s enforces the 7-day npm release-age cooldown", (npmrc) => {
-    const lines = fs.readFileSync(path.join(repoRoot, npmrc), "utf8").split("\n").map((line) => line.trim());
-    expect(lines).toContain("min-release-age=7");
-  });
-
-  it.each(["core", "../functions", "gateway-edge", "fleet-controller", "platform-api"])(
-    "%s enables locally linked packages with the release-age cooldown",
-    (consumer) => {
-      expect(fs.readFileSync(path.join(root, consumer, ".npmrc"), "utf8")).toBe(
-        "install-links=true\nmin-release-age=7\n",
-      );
-    },
-  );
-
-  it("scripts and the gateway supervisor preserve strict install-script review with the release-age cooldown", () => {
-    for (const consumer of ["scripts", "gateway-supervisor"]) {
-      expect(fs.readFileSync(path.join(root, consumer, ".npmrc"), "utf8")).toBe(
-        "install-links=true\nmin-release-age=7\nstrict-allow-scripts=true\n",
-      );
-    }
-  });
-
-  it.each([
-    ["core", "../scripts"],
-    ["../functions", "../platform/scripts"],
-    ["gateway-edge", "../scripts"],
-    ["fleet-controller", "../scripts"],
-    ["platform-api", "../scripts"],
-    ["scripts", "../scripts"],
-    ["gateway-supervisor", "../scripts"],
-  ])(
-    "%s refreshes packed dependencies before tests",
-    (consumer, scripts) => {
-      expect(readJson(`${consumer}/package.json`).scripts.pretest).toBe(
-        `node ${scripts}/ops/sync-local-file-deps.mjs --consumer .`,
-      );
-    },
-  );
-
-  it("copies each packed dependency and consumer npm config before Docker installs", () => {
-    const api = dockerfile("platform-api/Dockerfile");
-    for (const source of ["core", "shared"]) {
-      expectBefore(dockerStage(api, "builder"), `COPY ${source}/package.json`, "RUN npm ci --ignore-scripts");
-      expectBefore(dockerStage(api, "builder"), `COPY ${source}/dist`, "RUN npm ci --ignore-scripts");
-    }
-    expectBefore(dockerStage(api, "builder"), "COPY platform-api/.npmrc", "RUN npm ci --ignore-scripts");
-    const apiRuntimeInstall = "RUN npm ci --omit=dev --ignore-scripts";
-    for (const source of ["core", "shared"]) {
-      expectLastBefore(api, `COPY ${source}/package.json`, apiRuntimeInstall);
-      expectLastBefore(api, `COPY ${source}/dist`, apiRuntimeInstall);
-    }
-    expectLastBefore(api, "COPY platform-api/.npmrc", apiRuntimeInstall);
-
-    for (const service of ["llm-broker", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"]) {
+  it("copies workspace manifests before pnpm install and builds libraries from source in service Dockerfiles", () => {
+    for (const service of [
+      "platform-api",
+      "llm-broker",
+      "npm-cache-proxy",
+      "gateway-router",
+      "mattermost-callback-router",
+      "gateway-edge",
+      "fleet-controller",
+      "provisioning-service",
+    ]) {
       const image = dockerfile(`${service}/Dockerfile`);
-      for (const source of ["core", "shared"]) {
-        expectBefore(dockerStage(image, "builder"), `COPY ${source}/package.json`, "RUN npm ci --ignore-scripts");
-        expectBefore(dockerStage(image, "builder"), `COPY ${source}/dist`, "RUN npm ci --ignore-scripts");
-        expectLastBefore(image, `COPY ${source}/package.json`, "RUN npm ci --omit=dev");
-        expectLastBefore(image, `COPY ${source}/dist`, "RUN npm ci --omit=dev");
-      }
-      expectBefore(dockerStage(image, "builder"), `COPY ${service}/.npmrc`, "RUN npm ci --ignore-scripts");
-      expectLastBefore(image, `COPY ${service}/.npmrc`, "RUN npm ci --omit=dev");
+      const builder = dockerStage(image, "builder");
+      const install = `RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/${service}...`;
+      expectBefore(builder, "COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./", install);
+      expectBefore(builder, "COPY shared/package.json ./shared/", install);
+      expectBefore(builder, "COPY core/package.json ./core/", install);
+      expectBefore(builder, `COPY ${service}/package.json ./${service}/`, install);
+      expectBefore(builder, install, "pnpm --filter @octogee/shared build");
     }
-
-    const edge = dockerfile("gateway-edge/Dockerfile");
-    for (const source of ["core", "shared"]) {
-      expectBefore(edge, `COPY ${source}/package.json`, "RUN npm ci --ignore-scripts");
-      expectBefore(edge, `COPY ${source}/dist`, "RUN npm ci --ignore-scripts");
-    }
-    expectBefore(edge, "COPY gateway-edge/.npmrc", "RUN npm ci --ignore-scripts");
-    for (const source of ["core", "shared"]) {
-      expectLastBefore(edge, `COPY ${source}/package.json`, "RUN npm ci --omit=dev");
-      expectLastBefore(edge, `COPY ${source}/dist`, "RUN npm ci --omit=dev");
-    }
-    expectLastBefore(edge, "COPY gateway-edge/.npmrc", "RUN npm ci --omit=dev");
-
-    const glm = dockerfile("fleet-controller/Dockerfile");
-    for (const source of ["core", "shared"]) {
-      expectBefore(glm, `COPY ${source}/package.json`, "RUN npm ci");
-      expectBefore(glm, `COPY ${source}/dist`, "RUN npm ci");
-    }
-    expectBefore(glm, "COPY fleet-controller/.npmrc", "RUN npm ci");
   });
 
-  it.each(["platform-api", "llm-broker", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"])("builds the %s image without the product tree or an overlay", (service) => {
-    expect(dockerfile(`${service}/Dockerfile`)).not.toMatch(/--from=(?:product|overlay)\b/);
-  });
+  it.each(["platform-api", "llm-broker", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"])(
+    "builds the %s image without the product tree or an overlay",
+    (service) => {
+      expect(dockerfile(`${service}/Dockerfile`)).not.toMatch(/--from=(?:product|overlay)\b/);
+    },
+  );
 
-  it("installs gateway dependencies from manifests and overlays freshly packed internal packages", () => {
-    const gateway = dockerfile("gateway/Dockerfile");
-    const dependencies = dockerStage(gateway, "gateway-dependencies");
-    const localPackages = dockerStage(gateway, "gateway-local-packages");
-    const build = dockerStage(gateway, "gateway-build");
-    const runtime = dockerStage(gateway, "gateway-runtime");
-    const install = "RUN npm install --no-audit --no-fund";
-    const overlay = "COPY --from=gateway-local-packages --chown=node:node /packages /octogee/scripts/node_modules";
-
-    for (const source of ["core", "shared"]) {
-      expectBefore(dependencies, `COPY --chown=node:node ${source}/package.json`, install);
-      expect(dependencies).not.toContain(`${source}/dist`);
-      const pack = `bash /tmp/pack-local-deps.sh /octogee/${source} /packages/@octogee/${source}`;
-      expectBefore(localPackages, `COPY ${source}/package.json`, pack);
-      expectBefore(localPackages, `COPY ${source}/dist`, pack);
-    }
-    expectBefore(dependencies, "COPY --chown=node:node gateway-supervisor/.npmrc", install);
-    expectBefore(dependencies, "shared/package-lock.json", "cd /octogee/shared && npm ci");
-    expectBefore(build, "COPY --from=gateway-dependencies /octogee /octogee", overlay);
-    expectBefore(build, overlay, "RUN /octogee/scripts/node_modules/.bin/esbuild");
-    expectBefore(runtime, "COPY --link --from=gateway-production-dependencies --chown=1000:1000 /octogee/scripts/node_modules", overlay);
-    expectBefore(runtime, overlay, "RUN node /octogee/scripts/ops/verify-native-modules.mjs");
-  });
-
-  it("retires tarball transport and its maintenance commands", () => {
+  it("retires tarball transport, sync-local-file-deps, and verify-committed-dist", () => {
     for (const filePath of [
       "core/octogee-core.tgz",
       "shared/octogee-shared.tgz",
-      "test-helpers/octogee-test-helpers.tgz",
-      "core/verify-tarball.sh",
-      "shared/verify-tarball.sh",
-      "test-helpers/verify-tarball.sh",
       "scripts/ops/rebase-resolve-tarballs.mjs",
+      "scripts/ops/sync-local-file-deps.mjs",
+      "scripts/ops/verify-committed-dist.mjs",
+      "scripts/ops/overlay.mjs",
     ]) {
       expect(fs.existsSync(path.join(root, filePath))).toBe(false);
     }
-    const rootPackage = readJson("../package.json");
-    expect(rootPackage.scripts["regen:file-deps"]).toBeUndefined();
-    expect(rootPackage.scripts["rebase:resolve"]).toBeUndefined();
   });
 });

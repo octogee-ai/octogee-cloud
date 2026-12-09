@@ -63,8 +63,11 @@ jobs:
             echo "dry-run=$DRY_RUN"
           } >> "$GITHUB_OUTPUT"
       - name: Install the build and ClawHub tools
+        env:
+          PLUGIN: ${{ steps.release.outputs.plugin }}
         run: |
-          npm ci --prefix scripts --no-audit --no-fund
+          npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund
+          pnpm install --frozen-lockfile --filter @octogee/scripts... --filter "./gateway/extensions/platform/$PLUGIN"
           npm ci --prefix .github/clawhub-cli --no-audit --no-fund
       - name: Sign in to ClawHub
         if: steps.release.outputs.dry-run != 'true'

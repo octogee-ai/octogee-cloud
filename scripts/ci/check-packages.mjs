@@ -18,7 +18,7 @@ export function checkPackages(paths, full = false) {
   for (const path of paths) {
     if (documentation.test(path)) continue;
     const component = path.split("/")[0];
-    if (/(?:^|\/)package(?:-lock)?\.json$/.test(path)) return matrix;
+    if (/(?:^|\/)(?:package(?:-lock)?\.json|pnpm-(?:lock|workspace)\.yaml)$/.test(path)) return matrix;
     if (services.has(component)) {
       changed.add(component);
       continue;

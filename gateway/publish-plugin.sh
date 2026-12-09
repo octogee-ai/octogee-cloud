@@ -72,7 +72,7 @@ git -C "$repo_root" cat-file -e "$commit:$source_path/openclaw.plugin.json" 2>/d
 clawhub="${CLAWHUB:-$(command -v clawhub || true)}"
 [[ -n "$clawhub" && -x "$clawhub" ]] || die "ClawHub CLI not found; set CLAWHUB or put clawhub on PATH"
 esbuild="${ESBUILD:-$repo_root/scripts/node_modules/.bin/esbuild}"
-[[ -x "$esbuild" ]] || die "esbuild not found at $esbuild; run npm ci --prefix scripts"
+[[ -x "$esbuild" ]] || die "esbuild not found at $esbuild; run pnpm install --frozen-lockfile"
 
 stage="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/publish-plugin.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
@@ -83,7 +83,8 @@ package_dir="$stage/$source_path"
 identity="$(node --input-type=module -e "$check_identity" "$package_dir" "$plugin" "${EXPECTED_VERSION:-}")"
 read -r name version <<<"$identity"
 
-node "$repo_root/gateway/build-extensions.mjs" "$(dirname "$package_dir")" "$esbuild"
+extension_node_path="${OCTOGEE_EXTENSION_NODE_PATH:-$repo_root/$source_path/node_modules}"
+OCTOGEE_EXTENSION_NODE_PATH="$extension_node_path" node "$repo_root/gateway/build-extensions.mjs" "$(dirname "$package_dir")" "$esbuild"
 cp "$repo_root/LICENSE" "$package_dir/LICENSE"
 
 mkdir "$stage/pack"

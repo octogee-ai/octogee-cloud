@@ -267,7 +267,7 @@ export function makeDb(
 export function mkApp(
   seed?: Record<string, Record<string, unknown>>,
   opts?: TestRouterOptions,
-) {
+): { app: express.Express; store: Map<string, Record<string, unknown>> } {
   let firstTransactionStarted = false;
   const beforeFirstTransaction = (state: Map<string, Record<string, unknown>>) => {
     if (firstTransactionStarted) return;

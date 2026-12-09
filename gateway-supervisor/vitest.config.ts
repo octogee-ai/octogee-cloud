@@ -11,6 +11,7 @@ const LINUX_HOST_SPECS = [
 
 export default defineConfig({
   resolve: {
+    preserveSymlinks: true,
     alias: {
       "@shared": path.resolve(__dirname, "../shared"),
     },

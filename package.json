@@ -4,7 +4,12 @@
   "private": true,
   "license": "MIT",
   "type": "module",
+  "packageManager": "pnpm@12.23.0",
   "scripts": {
+    "build:libs": "pnpm --filter @octogee/shared build && pnpm --filter @octogee/core build && pnpm --filter @octogee/core-testing build",
+    "build": "pnpm run build:libs && pnpm -r --filter '!@octogee/shared' --filter '!@octogee/core' --filter '!@octogee/core-testing' --if-present build",
+    "typecheck": "pnpm run build:libs && pnpm -r --if-present typecheck",
+    "test": "pnpm run build:libs && pnpm -r --if-present test",
     "lint": "eslint . --max-warnings=0"
   },
   "devDependencies": {
@@ -14,8 +19,5 @@
     "eslint-plugin-sonarjs": "^4.2.3",
     "globals": "^17.14.0",
     "typescript-eslint": "^8.74.0"
-  },
-  "overrides": {
-    "minimatch": "^11.0.1"
   }
 }

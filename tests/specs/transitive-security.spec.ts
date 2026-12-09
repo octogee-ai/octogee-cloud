@@ -3,9 +3,6 @@ import path from "node:path";
 import { describe, expect, it } from "vitest";
 
 const repoRoot = path.resolve(import.meta.dirname, "../..");
-const xmlParserLockfiles = [
-  "core/package-lock.json",
-];
 
 function packageVersions(packages: Record<string, { version?: string }>, packageName: string): string[] {
   const suffix = `node_modules/${packageName}`;
@@ -17,11 +14,12 @@ function packageVersions(packages: Record<string, { version?: string }>, package
   });
 }
 
-function lockVersions(lockfile: string, packageName: string): string[] {
-  const lock = JSON.parse(readFileSync(path.join(repoRoot, lockfile), "utf8")) as {
-    packages: Record<string, { version?: string }>;
-  };
-  return packageVersions(lock.packages, packageName);
+function pnpmLockVersions(lockfile: string, packageName: string): string[] {
+  const source = readFileSync(path.join(repoRoot, lockfile), "utf8");
+  const pattern = new RegExp(`^\\s{2}['"]?${packageName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}@([0-9]+\\.[0-9]+\\.[0-9]+)`, "gm");
+  const versions = [...new Set([...source.matchAll(pattern)].map((match) => match[1]!))];
+  if (versions.length === 0) throw new Error(`Lockfile ${lockfile} does not resolve ${packageName}`);
+  return versions;
 }
 
 function isAtLeast(version: string, minimum: [number, number, number]): boolean {
@@ -42,7 +40,7 @@ describe("transitive dependency security floors", () => {
     expect(() => packageVersions({ "node_modules/@hono/node-server": {} }, "@hono/node-server")).toThrow();
   });
 
-  it.each(xmlParserLockfiles)("keeps XML parsing in %s above advisory ranges", (lockfile) => {
-    expect(lockVersions(lockfile, "fast-xml-parser").every((version) => isAtLeast(version, [5, 10, 1]))).toBe(true);
+  it("keeps XML parsing in pnpm-lock.yaml above advisory ranges", () => {
+    expect(pnpmLockVersions("pnpm-lock.yaml", "fast-xml-parser").every((version) => isAtLeast(version, [5, 10, 1]))).toBe(true);
   });
 });

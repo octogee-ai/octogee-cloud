@@ -1,30 +1,31 @@
 ARG NODE_BASE_IMAGE=octogee-node-base
 FROM ${NODE_BASE_IMAGE} AS platform-npm
 
-# Build context: platform/. gateway-edge consumes packed internal directory
-# dependencies; no sibling source is compiled.
 FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072 AS builder
-RUN rm -rf /usr/local/lib/node_modules/npm
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pnpx
 COPY --from=platform-npm /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
-WORKDIR /gateway-edge
-# Packed directories must be present before npm ci resolves their type interfaces.
-COPY core/package.json /core/package.json
-COPY core/dist /core/dist
-COPY shared/package.json /shared/package.json
-COPY shared/dist /shared/dist
-COPY core-testing/package.json /core-testing/package.json
-COPY core-testing/dist /core-testing/dist
-COPY gateway-edge/.npmrc gateway-edge/package.json gateway-edge/package-lock.json* ./
-COPY gateway-edge/vendor/picomatch/ ./vendor/picomatch/
-RUN npm ci --ignore-scripts
+COPY --from=platform-npm /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm
+RUN ln -sfn ../lib/node_modules/pnpm/pnpm /usr/local/bin/pnpm \
+    && ln -sfn ../lib/node_modules/pnpm/pnpx /usr/local/bin/pnpx
+WORKDIR /workspace
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY vendor/picomatch/ ./vendor/picomatch/
+COPY shared/package.json ./shared/
+COPY core/package.json ./core/
+COPY core-testing/package.json ./core-testing/
+COPY gateway-edge/package.json ./gateway-edge/
+RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/gateway-edge...
 
-COPY scripts/ops/sync-local-file-deps.mjs /scripts/ops/sync-local-file-deps.mjs
-COPY gateway-edge/tsconfig.json ./
-COPY gateway-edge/src/ ./src/
-# `npm run build` = tsc → tsc-alias → verify:no-alias-leakage. The
-# alias rewriter and post-build grep guard together prevent the
-# MODULE_NOT_FOUND @shared/* runtime failure. See README "Shared code".
-RUN npm run build
+COPY shared/tsconfig.json ./shared/
+COPY shared/types/ ./shared/types/
+COPY shared/server/ ./shared/server/
+COPY core/tsconfig.json ./core/
+COPY core/src/ ./core/src/
+COPY gateway-edge/tsconfig.json ./gateway-edge/
+COPY gateway-edge/src/ ./gateway-edge/src/
+RUN pnpm --filter @octogee/shared build \
+    && pnpm --filter @octogee/core build \
+    && pnpm --filter @octogee/gateway-edge build
 
 FROM golang:1.27.4-alpine@sha256:0a5f7fe796599ff487605987432e7619ae45beeb2fba4c2ce0b907879932aebf AS gitleaks-builder
 ARG GITLEAKS_VERSION=8.30.1
@@ -36,13 +37,13 @@ RUN GODEBUG=http2client=0 CGO_ENABLED=0 go install \
 FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072
 ARG OS_PACKAGE_REFRESH=2026-12-07
 RUN test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y \
-    && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules/npm
+    && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pnpx
 COPY --from=platform-npm /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
+COPY --from=platform-npm /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm
+RUN ln -sfn ../lib/node_modules/pnpm/pnpm /usr/local/bin/pnpm \
+    && ln -sfn ../lib/node_modules/pnpm/pnpx /usr/local/bin/pnpx
 COPY deploy/cloud-sql/octogee-pg-server-ca.pem /etc/ssl/certs/octogee-postgres-ca.pem
-WORKDIR /gateway-edge
-# git + openssh-client are required for the Phase 6 working-tree
-# routes (`core/src/workspace/workspace-git.ts`). Without them
-# `spawn('git', …)` ENOENTs and `git push` over SSH has no transport.
+WORKDIR /workspace
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     openssh-client \
@@ -51,15 +52,16 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tini \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=gitleaks-builder /go/bin/gitleaks /usr/local/bin/gitleaks
-# The runtime install packs the direct internal directory dependencies.
-COPY core/package.json /core/package.json
-COPY core/dist /core/dist
-COPY shared/package.json /shared/package.json
-COPY shared/dist /shared/dist
-COPY gateway-edge/.npmrc gateway-edge/package.json gateway-edge/package-lock.json* ./
-COPY gateway-edge/vendor/picomatch/ ./vendor/picomatch/
-RUN npm ci --omit=dev --ignore-scripts && npm cache clean --force
-COPY --from=builder /gateway-edge/dist ./dist
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY vendor/picomatch/ ./vendor/picomatch/
+COPY shared/package.json ./shared/
+COPY core/package.json ./core/
+COPY gateway-edge/package.json ./gateway-edge/
+RUN pnpm install --frozen-lockfile --prod --ignore-scripts --filter @octogee/gateway-edge... && pnpm store prune
+COPY --from=builder /workspace/shared/dist ./shared/dist
+COPY --from=builder /workspace/core/dist ./core/dist
+COPY --from=builder /workspace/gateway-edge/dist ./gateway-edge/dist
+WORKDIR /workspace/gateway-edge
 COPY gateway-edge/agent-import-gitleaks.toml ./agent-import-gitleaks.toml
 USER node
 EXPOSE 3001

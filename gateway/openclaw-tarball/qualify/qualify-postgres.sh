@@ -16,8 +16,10 @@ PID_PREV=$!
 npm install -g --prefix /tmp/new-prefix --no-audit --no-fund ./new-openclaw.tgz >"$NEW_LOG" 2>&1 &
 PID_NEW=$!
 
-npm ci --prefix tests --no-audit --no-fund
-ln -s ../tests/node_modules core/node_modules
+npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund
+pnpm install --frozen-lockfile --filter @octogee/shared... --filter @octogee/core... --filter @octogee/platform-tests...
+pnpm --filter @octogee/shared build
+pnpm --filter @octogee/core build
 OCTOGEE_TEST_POSTGRES_DSN="$DSN" node core/qualify-agent-store-routines.mjs --ddl=native-ddl.json --source-sha="$SOURCE_SHA" --write
 
 PREV_STATUS=0
@@ -42,4 +44,4 @@ OCTOGEE_TEST_OPENCLAW_PREVIOUS_BIN=/tmp/previous-prefix/bin/openclaw \
 OCTOGEE_TEST_OPENCLAW_PREVIOUS_SHA="$PREVIOUS_SHA" \
 OCTOGEE_TEST_OPENCLAW_BIN=/tmp/new-prefix/bin/openclaw \
 OCTOGEE_TEST_POSTGRES_DSN="$DSN" \
-npm --prefix tests exec -- vitest run --root tests specs/openclaw-state-pin-roll.spec.ts specs/builder-memory-native.spec.ts
+pnpm --filter @octogee/platform-tests exec vitest run --root . specs/openclaw-state-pin-roll.spec.ts specs/builder-memory-native.spec.ts

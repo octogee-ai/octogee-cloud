@@ -13,6 +13,7 @@ RUN test -n "$OS_PACKAGE_REFRESH" && bash /tmp/build-debian-backports.sh
 FROM gateway-debian AS gateway-core-system
 
 ARG NPM_VERSION=12.2.1
+ARG PNPM_VERSION=12.23.0
 ARG OS_PACKAGE_REFRESH
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
@@ -29,6 +30,8 @@ RUN --mount=type=bind,source=gateway/openclaw-tarball/npm-fork.tgz,target=/tmp/n
     && test "$(npx --version)" = "$NPM_VERSION" \
     && node /tmp/npm-distribution.test.mjs "$(npm root --global)"/npm \
     && rm /tmp/npm-distribution.test.mjs \
+    && npm install --global pnpm@${PNPM_VERSION} --ignore-scripts --no-audit --no-fund \
+    && test "$(pnpm --version)" = "$PNPM_VERSION" \
     && npm cache clean --force \
     && install -d -o node -g node /home/node/.npm
 

@@ -105,6 +105,7 @@ export function verifyExtensionBundle(dir, openclawRoot) {
   if (!existsSync(path.join(dir, "index.js"))) problems.push("index.js is missing");
   if (existsSync(path.join(dir, "node_modules"))) problems.push("node_modules is still present");
   if (existsSync(path.join(dir, "package-lock.json"))) problems.push("package-lock.json is still present");
+  if (existsSync(path.join(dir, "pnpm-lock.yaml"))) problems.push("pnpm-lock.yaml is still present");
   const dependencies = runtimeDependencies(dir);
   if (dependencies.length > 0) {
     problems.push(`package.json still declares dependencies (${dependencies.join(", ")})`);

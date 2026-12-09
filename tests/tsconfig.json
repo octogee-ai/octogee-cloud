@@ -6,7 +6,7 @@
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "types": ["node", "vite/client", "vitest/globals"],
+    "types": ["node", "vitest/globals"],
     "paths": {
       "@shared/*": ["../shared/*"],
       "@octogee/core/agent-transcripts": ["../core/dist/agent-transcripts.d.ts"],
