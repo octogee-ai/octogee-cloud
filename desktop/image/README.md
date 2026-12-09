@@ -167,7 +167,8 @@ The dock and the window switcher are vendored Omarchy shell plugins under
 `provenance.json`; Familiar links them into `~/.config/omarchy/plugins/`.
 Acceptance (`acceptance/familiar-desktop.sh`) checks the loaded hyprbars,
 theme, wallpaper, plugin links, pinned desktop entries, a floating Chromium,
-and a clean `omarchy` → `familiar` round trip with no Hyprland config errors.
+and a clean `omarchy` → `familiar` round trip with no Hyprland config errors
+left five seconds after each switch.
 
 ### The Desk
 

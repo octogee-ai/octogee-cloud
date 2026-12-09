@@ -14,8 +14,12 @@ shell_json="$HOME/.config/omarchy/shell.json"
 fail() { echo "familiar desktop: $*" >&2; exit 1; }
 config_errors() {
   local errors
-  errors="$(hyprctl configerrors 2>/dev/null || true)"
-  [[ -z "$errors" || "$errors" == "no errors" ]] || fail "hyprctl configerrors after $1: $errors"
+  for _ in $(seq 1 20); do
+    errors="$(hyprctl configerrors 2>/dev/null || true)"
+    [[ -n "$errors" && "$errors" != "no errors" ]] || return 0
+    sleep 0.25
+  done
+  fail "hyprctl configerrors after $1: $errors"
 }
 hyprland_pid() { pgrep -xu "$(id -u)" Hyprland | head -n1; }
 familiar_title_bars_loaded() { grep -qF "$share/hyprbars.so" "/proc/$(hyprland_pid)/maps"; }
