@@ -323,9 +323,8 @@ class BootReconciliation(ToolStorage):
         unit = (Path(__file__).parent / "rootfs/etc/systemd/system/octo-home-disk.service").read_text()
         self.assertIn("ExecStartPost=/usr/local/bin/octo-desktop-tool-storage --reconcile", unit)
         limine = (Path(__file__).parent / "rootfs/etc/systemd/system/octo-limine-enroll.service").read_text()
-        self.assertIn("octo-gateway-agent.service", limine)
-        self.assertIn("Nice=19", limine)
-        self.assertIn("IOSchedulingClass=idle", limine)
+        self.assertIn("Before=octo-home-migrate.service", limine)
+        self.assertNotIn("octo-gateway-agent.service", limine)
         migration = (Path(__file__).parent / "rootfs/etc/systemd/system/octo-home-migrate.service").read_text()
         self.assertIn("After=octo-home-disk.service user@1000.service", migration)
         for file in ("sshd.service.d/10-octogee-home-authorization.conf", "user@1000.service.d/10-octogee-home.conf", "octo-desktop.service"):

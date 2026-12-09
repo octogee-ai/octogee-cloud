@@ -1,14 +1,12 @@
 [Unit]
 Description=Enroll the Limine boot entry under this computer's machine id (first boot)
 ConditionPathExists=!/var/lib/octogee/limine-enrolled
-After=local-fs.target systemd-machine-id-commit.service octo-gateway-agent.service
+After=local-fs.target systemd-machine-id-commit.service
+Before=octo-home-migrate.service
 
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/octo-limine-enroll
-Nice=19
-IOSchedulingClass=idle
-CPUWeight=10
 RemainAfterExit=yes
 
 [Install]
