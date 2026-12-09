@@ -72,7 +72,6 @@ import {
   runUserMigrationV2,
   userMigrationV2GatewayRootFenceEqual,
   type CutoverCommit,
-  type UserMigrationV2CutoverFence,
   type ReportedStep,
   type ScheduleRestoreFailure,
   type ScheduleRestoreRecord,

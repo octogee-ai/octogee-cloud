@@ -351,37 +351,60 @@ function importCompletionBlocker(deps: MigrationHandlerDeps): string | null {
   return null;
 }
 
+async function verifyFinishedImportAnchor(
+  deps: MigrationHandlerDeps,
+  slug: string,
+  importDir: string,
+  expectedCommit: unknown,
+  rawProjectCommits: unknown,
+): Promise<boolean> {
+  const expectedProjectCommits = validProjectCommits(rawProjectCommits);
+  if (typeof expectedCommit !== "string" || !SYSTEM_CONFIG_COMMIT.test(expectedCommit) || expectedProjectCommits === undefined) {
+    return false;
+  }
+  const verifier = deps.verifyTargetWorkspaceAnchor ?? verifyTargetWorkspaceAtAnchor;
+  return verifier(slug, importDir, expectedCommit, expectedProjectCommits);
+}
+
+type FinishAnchorRequestBody = FinishRsyncImportRequestBody & {
+  anchorOnly?: boolean;
+  workspaceAnchorCommit?: string;
+  workspaceAnchorProjectCommits?: Record<string, string>;
+};
+
+function acquireFinishImportContext(
+  req: Request,
+  res: Response,
+  deps: MigrationHandlerDeps,
+  log: typeof provisionerLog,
+) {
+  const parsed = parseRsyncPhaseRequest<FinishAnchorRequestBody>(req, res, deps, "finish-rsync-import", log);
+  if (!parsed) return null;
+  const { body, mode, configTransferMode } = parsed;
+  const loadStrategy = validateMigrationLoadStrategy(body.loadStrategy, res);
+  if (!loadStrategy) return null;
+  const key = rsyncSessionKey(body.migrationId, body.slug, mode);
+  const session = rsyncImportSessions.get(key);
+  if (!ownsRsyncSession(session, body.transferAttemptId, res)) return null;
+  if (!session) {
+    res.status(404).json({ error: "rsync import session not found" });
+    return null;
+  }
+  if (!validateRsyncImportSessionPolicy(session, body, configTransferMode, res)) return null;
+  const blocker = importCompletionBlocker(deps);
+  if (blocker) {
+    res.status(409).json({ error: blocker });
+    return null;
+  }
+  return { body, mode, configTransferMode, loadStrategy, key, session };
+}
+
 export function createFinishRsyncImportHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
   return (req, res) => withLogContext({}, async () => {
-    const parsed = parseRsyncPhaseRequest<FinishRsyncImportRequestBody & {
-      anchorOnly?: boolean;
-      workspaceAnchorCommit?: string;
-      workspaceAnchorProjectCommits?: Record<string, string>;
-    }>(
-      req,
-      res,
-      deps,
-      "finish-rsync-import",
-      log,
-    );
-    if (!parsed) return;
-    const { body, mode, configTransferMode } = parsed;
-    const loadStrategy = validateMigrationLoadStrategy(body.loadStrategy, res);
-    if (!loadStrategy) return;
-    const key = rsyncSessionKey(body.migrationId, body.slug, mode);
-    const session = rsyncImportSessions.get(key);
-    if (!ownsRsyncSession(session, body.transferAttemptId, res)) return;
-    if (!session) {
-      res.status(404).json({ error: "rsync import session not found" });
-      return;
-    }
-    if (!validateRsyncImportSessionPolicy(session, body, configTransferMode, res)) return;
-    const blocker = importCompletionBlocker(deps);
-    if (blocker) {
-      res.status(409).json({ error: blocker });
-      return;
-    }
+    const acquired = acquireFinishImportContext(req, res, deps, log);
+    if (!acquired) return;
+    const { body, mode, configTransferMode, loadStrategy, key, session } = acquired;
     finishingRsyncImports.add(key);
     const { controller, detach } = attachImportDisconnectHandlers(
       res,
@@ -404,21 +427,10 @@ export function createFinishRsyncImportHandler(deps: MigrationHandlerDeps): Requ
         return;
       }
       const anchorOnly = mode === "final" && body.anchorOnly === true;
-      if (anchorOnly) {
-        const expectedCommit = body.workspaceAnchorCommit;
-        const expectedProjectCommits = validProjectCommits(body.workspaceAnchorProjectCommits);
-        const matched = typeof expectedCommit === "string" &&
-          SYSTEM_CONFIG_COMMIT.test(expectedCommit) &&
-          expectedProjectCommits !== undefined
-          ? await (deps.verifyTargetWorkspaceAnchor
-            ? deps.verifyTargetWorkspaceAnchor(body.slug, session.importDir, expectedCommit, expectedProjectCommits)
-            : verifyTargetWorkspaceAtAnchor(body.slug, session.importDir, expectedCommit, expectedProjectCommits))
-          : false;
-        if (!matched) {
-          log(`[migration-rsync] 🔴 finish-import migrationId=${body.migrationId} slug=${body.slug}: workspace anchor mismatch`, { status: "failed" });
-          res.status(409).json({ error: "workspace anchor mismatch", message: "target workspace does not match attested clean anchor commit" });
-          return;
-        }
+      if (anchorOnly && !await verifyFinishedImportAnchor(deps, body.slug, session.importDir, body.workspaceAnchorCommit, body.workspaceAnchorProjectCommits)) {
+        log(`[migration-rsync] 🔴 finish-import migrationId=${body.migrationId} slug=${body.slug}: workspace anchor mismatch`, { status: "failed" });
+        res.status(409).json({ error: "workspace anchor mismatch", message: "target workspace does not match attested clean anchor commit" });
+        return;
       }
       const activation = await configuredUserActivationRequest(deps, body, mode, configTransferMode);
       const beforeRuntimePublish = mode === "final" ? await sharedTargetWorkspaceRestore(deps, body, session.importDir, controller.signal, session.stageDir) : undefined;

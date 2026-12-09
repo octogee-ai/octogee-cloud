@@ -1112,6 +1112,111 @@ function sharedInspectionCommands(deps: HelmSubprocessRunnerDeps, upgradeTimeout
   };
 }
 
+async function applyReleaseViaServerSideApply(
+  deps: HelmSubprocessRunnerDeps & { k8sClient: K8sApiClient },
+  opts: Parameters<HelmRunner["upsertInstance"]>[0],
+  installationValues: Record<string, unknown>,
+  release: string,
+  upgradeTimeout: string,
+): Promise<HelmSubprocessResult> {
+  const templateArgs = buildChartArgs(
+    { ...opts, ...installationValues, release, upgradeTimeout },
+    "template",
+  );
+  const rendered = await deps.runHelm(templateArgs);
+  if (rendered.code !== 0) {
+    throw new Error(
+      `helm template ${release} failed (code=${rendered.code}): ${rendered.stderr.trim() || rendered.stdout.trim()}`,
+    );
+  }
+  const manifests = parseRenderedManifests(rendered.stdout);
+  await applyManifestsServerSide(deps.k8sClient, manifests, {
+    defaultNamespace: opts.namespace,
+    fieldManager: deps.fieldManager ?? DEFAULT_SSA_FIELD_MANAGER,
+    force: true,
+  });
+  return { stdout: "", stderr: "", code: 0 };
+}
+
+async function runHelmUpgradeWithRecovery(
+  deps: HelmSubprocessRunnerDeps,
+  opts: Parameters<HelmRunner["upsertInstance"]>[0],
+  installationValues: Record<string, unknown>,
+  release: string,
+  timeouts: { upgradeTimeout: string; uninstallTimeout: string },
+): Promise<HelmSubprocessResult> {
+  const args = buildUpgradeArgs({
+    ...opts,
+    ...installationValues,
+    release,
+    upgradeTimeout: timeouts.upgradeTimeout,
+  });
+  const result = await deps.runHelm(args);
+  if (result.code === 0 || !IN_PROGRESS_PATTERN.test(`${result.stderr}\n${result.stdout}`)) {
+    return result;
+  }
+  deps.log(`[helm-runner] ⚠ ${release} stuck (another helm operation in progress) — attempting recovery`);
+  const recovered = await recoverStuckRelease(
+    deps,
+    opts.namespace,
+    release,
+    timeouts.upgradeTimeout,
+    timeouts.uninstallTimeout,
+  );
+  deps.log(`[helm-runner] recovery: ${recovered} — retrying upgrade`);
+  return deps.runHelm(args);
+}
+
+async function readDeployedInstancesFromDeps(
+  deps: HelmSubprocessRunnerDeps,
+  namespace: string,
+): Promise<HelmInstancesMap> {
+  const cache = syncedK8sCache(deps, namespace);
+  if (cache) {
+    const entries: [string, HelmInstancesMap[string]][] = [];
+    for (const release of cache.listHelmReleases(RELEASE_PREFIX)) {
+      if (release.status === "uninstalled") continue;
+      const gatewayId = gatewayIdFromRelease(release.name);
+      if (!gatewayId) continue;
+      const deployedRevision = deployedHelmRevision(release.status, release.version);
+      const value = instanceFromValues(release.config as PerReleaseValues, release.name, deployedRevision, deps.log);
+      if (value) entries.push([gatewayId, value]);
+    }
+    return Object.fromEntries(entries);
+  }
+  const items = await listGatewayReleases(deps, namespace);
+  const entries: [string, HelmInstancesMap[string]][] = [];
+  for (const item of items) {
+    const gatewayId = gatewayIdFromRelease(item.name);
+    if (!gatewayId) continue;
+    const value = await readInstanceValue(deps, namespace, item.name, null);
+    if (value) entries.push([gatewayId, value]);
+  }
+  return Object.fromEntries(entries);
+}
+
+async function readDeployedInstanceFromDeps(
+  deps: HelmSubprocessRunnerDeps,
+  namespace: string,
+  gatewayId: string,
+): Promise<HelmInstancesMap[string] | null> {
+  const release = releaseNameForGateway(gatewayId);
+  const cache = syncedK8sCache(deps, namespace);
+  if (cache) {
+    const cached = cache.getHelmRelease(release);
+    if (!cached || cached.status === "uninstalled") return null;
+    return instanceFromValues(
+      cached.config as PerReleaseValues,
+      release,
+      deployedHelmRevision(cached.status, cached.version),
+      deps.log,
+    );
+  }
+  const observation = await getReleaseObservation(deps, namespace, release);
+  if (!observation || observation.status === "uninstalled") return null;
+  return readInstanceValue(deps, namespace, release, observation.deployedRevision);
+}
+
 export function createHelmSubprocessRunner(deps: HelmSubprocessRunnerDeps): HelmRunner {
   const upgradeTimeout = deps.upgradeTimeout ?? "10m";
   const uninstallTimeout = deps.uninstallTimeout ?? "5m";
@@ -1119,67 +1224,22 @@ export function createHelmSubprocessRunner(deps: HelmSubprocessRunnerDeps): Helm
   return {
     ...sharedInspectionCommands(deps, upgradeTimeout),
 
-    async readDeployedInstances({ namespace }) {
-      const cache = syncedK8sCache(deps, namespace);
-      if (cache) {
-        const entries: [string, HelmInstancesMap[string]][] = [];
-        for (const release of cache.listHelmReleases(RELEASE_PREFIX)) {
-          if (release.status === "uninstalled") continue;
-          const gatewayId = gatewayIdFromRelease(release.name);
-          if (!gatewayId) continue;
-          const deployedRevision = deployedHelmRevision(release.status, release.version);
-          const value = instanceFromValues(
-            release.config as PerReleaseValues,
-            release.name,
-            deployedRevision,
-            deps.log,
-          );
-          if (value) entries.push([gatewayId, value]);
-        }
-        return Object.fromEntries(entries);
-      }
-      const items = await listGatewayReleases(deps, namespace);
-      const entries: [string, HelmInstancesMap[string]][] = [];
-      for (const item of items) {
-        const gatewayId = gatewayIdFromRelease(item.name);
-        if (!gatewayId) continue;
-        const value = await readInstanceValue(deps, namespace, item.name, null);
-        if (value) entries.push([gatewayId, value]);
-      }
-      return Object.fromEntries(entries);
+    readDeployedInstances({ namespace }) {
+      return readDeployedInstancesFromDeps(deps, namespace);
     },
 
-    async readDeployedInstance({ namespace, gatewayId }) {
-      const release = releaseNameForGateway(gatewayId);
-      const cache = syncedK8sCache(deps, namespace);
-      if (cache) {
-        const cached = cache.getHelmRelease(release);
-        if (!cached || cached.status === "uninstalled") return null;
-        return instanceFromValues(
-          cached.config as PerReleaseValues,
-          release,
-          deployedHelmRevision(cached.status, cached.version),
-          deps.log,
-        );
-      }
-      const observation = await getReleaseObservation(deps, namespace, release);
-      if (!observation || observation.status === "uninstalled") return null;
-      return readInstanceValue(deps, namespace, release, observation.deployedRevision);
+    readDeployedInstance({ namespace, gatewayId }) {
+      return readDeployedInstanceFromDeps(deps, namespace, gatewayId);
     },
 
     async upsertInstance(opts) {
       const { namespace, gatewayId, imageTag, chartFingerprint } = opts;
-      // The Helm release + per-instance resources key off the revision id
-      // (octogee-gw-{revisionId}); legacy callers omit revisionId → gatewayId.
       const revisionId = opts.revisionId ?? gatewayId;
       const release = releaseNameForGateway(revisionId);
 
       const ensureServiceAccount = async () => {
         if (!deps.ensureServiceAccount) return;
-        const serviceAccountName = effectiveGatewayServiceAccountName(
-          gatewayId,
-          opts.serviceAccountName,
-        );
+        const serviceAccountName = effectiveGatewayServiceAccountName(gatewayId, opts.serviceAccountName);
         if (serviceAccountName !== releaseNameForGateway(gatewayId)) return;
         await deps.ensureServiceAccount({
           namespace,
@@ -1202,23 +1262,14 @@ export function createHelmSubprocessRunner(deps: HelmSubprocessRunnerDeps): Helm
       }
 
       await ensureServiceAccount();
-
-      if (deps.ensureAuthSecret) {
-        await deps.ensureAuthSecret({ namespace, gatewayId });
-      }
+      if (deps.ensureAuthSecret) await deps.ensureAuthSecret({ namespace, gatewayId });
 
       const preFlightStatus = await getReleaseStatus(deps, namespace, release);
       if (preFlightStatus !== null && PENDING_STATUSES.has(preFlightStatus)) {
         deps.log(
           `[helm-runner] ⚠ ${release} pre-flight detected stuck state '${preFlightStatus}' — running recovery before upgrade`,
         );
-        const recovered = await recoverStuckRelease(
-          deps,
-          namespace,
-          release,
-          upgradeTimeout,
-          uninstallTimeout,
-        );
+        const recovered = await recoverStuckRelease(deps, namespace, release, upgradeTimeout, uninstallTimeout);
         deps.log(`[helm-runner] pre-flight recovery: ${recovered}`);
       }
 
@@ -1228,55 +1279,9 @@ export function createHelmSubprocessRunner(deps: HelmSubprocessRunnerDeps): Helm
         return noSharedReceipt;
       });
       try {
-        if (deps.applyViaServerSideApply && deps.k8sClient) {
-          const templateArgs = buildChartArgs(
-            {
-              ...opts,
-              ...installation.values,
-              release,
-              upgradeTimeout,
-            },
-            "template",
-          );
-          const rendered = await deps.runHelm(templateArgs);
-          if (rendered.code !== 0) {
-            throw new Error(
-              `helm template ${release} failed (code=${rendered.code}): ${rendered.stderr.trim() || rendered.stdout.trim()}`,
-            );
-          }
-          const manifests = parseRenderedManifests(rendered.stdout);
-          await applyManifestsServerSide(deps.k8sClient, manifests, {
-            defaultNamespace: namespace,
-            fieldManager: deps.fieldManager ?? DEFAULT_SSA_FIELD_MANAGER,
-            force: true,
-          });
-          result = { stdout: "", stderr: "", code: 0 };
-        } else {
-          const args = buildUpgradeArgs({
-            ...opts,
-            ...installation.values,
-            release,
-            upgradeTimeout,
-          });
-          result = await deps.runHelm(args);
-          if (
-            result.code !== 0 &&
-            IN_PROGRESS_PATTERN.test(`${result.stderr}\n${result.stdout}`)
-          ) {
-            deps.log(
-              `[helm-runner] ⚠ ${release} stuck (another helm operation in progress) — attempting recovery`,
-            );
-            const recovered = await recoverStuckRelease(
-              deps,
-              namespace,
-              release,
-              upgradeTimeout,
-              uninstallTimeout,
-            );
-            deps.log(`[helm-runner] recovery: ${recovered} — retrying upgrade`);
-            result = await deps.runHelm(args);
-          }
-        }
+        result = deps.applyViaServerSideApply && deps.k8sClient
+          ? await applyReleaseViaServerSideApply({ ...deps, k8sClient: deps.k8sClient }, opts, installation.values, release, upgradeTimeout)
+          : await runHelmUpgradeWithRecovery(deps, opts, installation.values, release, { upgradeTimeout, uninstallTimeout });
       } finally {
         try {
           await installation.cleanup();

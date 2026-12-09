@@ -200,41 +200,55 @@ function ingressOwnedByFieldManager(ingress: K8sObject, fieldManager: string): b
   );
 }
 
-async function syncEdgeIngressViaK8sApi(
+async function readEdgeIngressResourcesViaK8sApi(
   opts: SyncEdgeIngressOpts & { k8sClient: K8sApiClient },
-): Promise<SyncEdgeIngressResult> {
-  const cache = opts.k8sCache ?? opts.getK8sCache?.();
-  const useCache = cache !== undefined && cache.namespace === opts.namespace && cache.hasSynced();
-  const ns = encodeURIComponent(opts.namespace);
-
-  const cm = useCache
+  cache: ReturnType<NonNullable<SyncEdgeIngressOpts["getK8sCache"]>>,
+  useCache: boolean,
+  ns: string,
+): Promise<{ cm: K8sObject | null; ingress: K8sObject | null }> {
+  const cm = useCache && cache
     ? cache.getConfigMap(opts.baseRoutesConfigMap) ?? null
     : await opts.k8sClient.get<K8sObject>(
         `/api/v1/namespaces/${ns}/configmaps/${encodeURIComponent(opts.baseRoutesConfigMap)}`,
         opts.signal,
       );
-  if (!cm) {
-    opts.log(
-      `[fleet-ingress] base-routes ConfigMap ${opts.baseRoutesConfigMap} not present in ${opts.namespace} — deferring`,
-    );
-    return { changed: false };
-  }
-  const cmRoutes = (cm as RawConfigMap).data?.["routes.json"];
-  if (typeof cmRoutes !== "string") {
-    throw new Error(`ConfigMap ${opts.baseRoutesConfigMap} is missing data."routes.json"`);
-  }
-  const baseRules = parseBaseRoutes(cmRoutes);
-
-  const ingress = useCache
+  if (!cm) return { cm: null, ingress: null };
+  const ingress = useCache && cache
     ? cache.getIngress(opts.ingressName) ?? null
     : await opts.k8sClient.get<K8sObject>(
         `/apis/networking.k8s.io/v1/namespaces/${ns}/ingresses/${encodeURIComponent(opts.ingressName)}`,
         opts.signal,
       );
+  return { cm, ingress };
+}
+
+function parseRoutesFromConfigMap(cm: K8sObject, name: string): IngressRule[] {
+  const cmRoutes = (cm as RawConfigMap).data?.["routes.json"];
+  if (typeof cmRoutes !== "string") {
+    throw new Error(`ConfigMap ${name} is missing data."routes.json"`);
+  }
+  return parseBaseRoutes(cmRoutes);
+}
+
+function resolveSyncedK8sCache(opts: SyncEdgeIngressOpts): SyncEdgeIngressOpts["k8sCache"] {
+  const cache = opts.k8sCache ?? opts.getK8sCache?.();
+  return cache !== undefined && cache.namespace === opts.namespace && cache.hasSynced() ? cache : undefined;
+}
+
+async function syncEdgeIngressViaK8sApi(
+  opts: SyncEdgeIngressOpts & { k8sClient: K8sApiClient },
+): Promise<SyncEdgeIngressResult> {
+  const cache = resolveSyncedK8sCache(opts);
+  const ns = encodeURIComponent(opts.namespace);
+
+  const { cm, ingress } = await readEdgeIngressResourcesViaK8sApi(opts, cache, cache !== undefined, ns);
+  if (!cm) {
+    opts.log(`[fleet-ingress] base-routes ConfigMap ${opts.baseRoutesConfigMap} not present in ${opts.namespace} — deferring`);
+    return { changed: false };
+  }
+  const baseRules = parseRoutesFromConfigMap(cm, opts.baseRoutesConfigMap);
   if (!ingress) {
-    opts.log(
-      `[fleet-ingress] ingress ${opts.ingressName} not yet present in ${opts.namespace} — deferring`,
-    );
+    opts.log(`[fleet-ingress] ingress ${opts.ingressName} not yet present in ${opts.namespace} — deferring`);
     return { changed: false };
   }
   const liveRules = (ingress as RawIngress).spec?.rules ?? [];
@@ -247,29 +261,17 @@ async function syncEdgeIngressViaK8sApi(
     previewPort: opts.previewPort,
   });
   const inSync = rulesEqual(liveRules, desired);
-  if (inSync && ingressOwnedByFieldManager(ingress, opts.fieldManager)) {
-    return { changed: false };
-  }
+  if (inSync && ingressOwnedByFieldManager(ingress, opts.fieldManager)) return { changed: false };
 
-  const manifest = {
-    apiVersion: "networking.k8s.io/v1",
-    kind: "Ingress",
-    metadata: { name: opts.ingressName, namespace: opts.namespace },
-    spec: { rules: desired },
-  };
   const applied = await opts.k8sClient.serverSideApply<K8sObject>(
     `/apis/networking.k8s.io/v1/namespaces/${ns}/ingresses/${encodeURIComponent(opts.ingressName)}`,
-    manifest,
+    { apiVersion: "networking.k8s.io/v1", kind: "Ingress", metadata: { name: opts.ingressName, namespace: opts.namespace }, spec: { rules: desired } },
     { fieldManager: opts.fieldManager, force: true, signal: opts.signal },
   );
-  if (useCache && applied?.metadata?.name) {
-    cache.upsertCachedIngress(applied);
-  }
+  if (cache && applied?.metadata?.name) cache.upsertCachedIngress(applied);
   if (!inSync) {
     const pathCount = desired.reduce((n, r) => n + r.http.paths.length, 0);
-    opts.log(
-      `[fleet-ingress] applied ${pathCount} edge route(s) across ${desired.length} host(s) onto ${opts.ingressName} (${opts.namespace})`,
-    );
+    opts.log(`[fleet-ingress] applied ${pathCount} edge route(s) across ${desired.length} host(s) onto ${opts.ingressName} (${opts.namespace})`);
   }
   return { changed: !inSync };
 }

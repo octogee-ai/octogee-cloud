@@ -27,6 +27,7 @@ function provisioningResource(chat: ChatOutputs = CHAT): UserProvisioning {
     uid: "uid-alice",
     generation: 1,
     resourceVersion: "4",
+    sourceRevision: "rev-1",
     spec: {
       slug: "alice",
       displayName: { first: "Alice", last: "" },

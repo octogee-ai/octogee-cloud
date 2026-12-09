@@ -117,7 +117,7 @@ it.each(["main", "draft"])("refuses to prepare the project branch %s against an 
   git(seed, ["commit", "-m", "new project"]);
   git(seed, ["push", replacement, "main"]);
   const newHead = git(replacement, ["rev-parse", "main"]);
-  await fs.writeFile(transport.ssh, `#!/bin/sh\nexec /usr/bin/git-upload-pack '${replacement}'\n`);
+  transport.remote = replacement;
 
   if (branch === "draft") git(repo, ["switch", "-c", branch]);
   const decision = await gitPreparePush(repo, { repository: { kind: "unrecorded-project" }, author: { name: "Test", email: "test@example.com" } });
@@ -143,7 +143,7 @@ it("allows a new project branch when the remote repository has no history yet", 
   const { repo, localHead } = await fixture(localManifest);
   const empty = path.join(root, "empty.git");
   git(root, ["init", "--bare", "--initial-branch=main", empty]);
-  await fs.writeFile(transport.ssh, `#!/bin/sh\nexec /usr/bin/git-upload-pack '${empty}'\n`);
+  transport.remote = empty;
   git(repo, ["switch", "-c", "draft"]);
 
   expect(await gitPreparePush(repo, { repository: { kind: "unrecorded-project" }, author: { name: "Test", email: "test@example.com" } })).toEqual({

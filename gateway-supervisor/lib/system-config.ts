@@ -1300,9 +1300,9 @@ function ensureHeldSystemConfigCheckout(slug: string, expectedCommit: string, op
   verify: (repo: string) => UnknownRecord): UnknownRecord {
   const checkout = systemConfigDir(openclawDir);
   const baseline = readHeldSystemConfigBaseline(checkout, slug);
-  const keyPath = userSshKeyPath(slug);
+  const execGit = systemConfigGitRunner(slug);
   if (fs.existsSync(path.join(checkout, ".git"))) {
-    if (gitExec(checkout, GIT_REV_PARSE_HEAD, keyPath) !== expectedCommit) {
+    if (execGit(checkout, GIT_REV_PARSE_HEAD) !== expectedCommit) {
       throw new Error("Local durable system config revision changed");
     }
     retainHeldSystemConfigMetadata(checkout, checkout, expectedCommit, false);
@@ -1316,7 +1316,7 @@ function ensureHeldSystemConfigCheckout(slug: string, expectedCommit: string, op
     const stagedCheckout = path.join(staging, "checkout");
     const cloned = cloneOrReuseSystemConfigRepo(slug, stagedCheckout,
       defaultSystemConfigTemplatePath(process.env), process.env, defaultLog);
-    if (!cloned || gitExec(stagedCheckout, GIT_REV_PARSE_HEAD, keyPath) !== expectedCommit) {
+    if (!cloned || execGit(stagedCheckout, GIT_REV_PARSE_HEAD) !== expectedCommit) {
       throw new Error("Could not retain the acknowledged durable system config checkout");
     }
     const accepted = verify(stagedCheckout);
@@ -1335,10 +1335,11 @@ function ensureHeldSystemConfigCheckout(slug: string, expectedCommit: string, op
   }
 }
 
-function retainOrdinarySystemConfigCheckout(slug: string, expectedCommit: string, openclawDir: string, checkout: string, keyPath: string) {
+function retainOrdinarySystemConfigCheckout(slug: string, expectedCommit: string, openclawDir: string, checkout: string) {
+  const execGit = systemConfigGitRunner(slug);
   if (readDurableSystemConfigHeadForSlug(slug, { openclawDir }) !== expectedCommit ||
       !cloneOrReuseSystemConfigRepo(slug, checkout, defaultSystemConfigTemplatePath(process.env), process.env, defaultLog) ||
-      gitExec(checkout, GIT_REV_PARSE_HEAD, keyPath) !== expectedCommit) {
+      execGit(checkout, GIT_REV_PARSE_HEAD) !== expectedCommit) {
     throw new Error("Could not retain the acknowledged durable system config checkout");
   }
 }
@@ -1347,7 +1348,7 @@ export function readDurableConfigForProjection(
   slug: string, expectedCommit: string, openclawDir: string, { retainCheckout = false, heldRebuild = false } = {},
 ): UnknownRecord {
   if (!isValidUsername(slug) || !GIT_SHA_RE.test(expectedCommit)) throw new Error("Invalid durable system config source");
-  const keyPath = userSshKeyPath(slug);
+  const execGit = systemConfigGitRunner(slug);
   const config = (repo: string) => {
     const bytes = readSystemConfigCommitBlob(repo, expectedCommit, OPENCLAW_CONFIG_FILENAME);
     if (readDurableSystemConfigHeadForSlug(slug, { openclawDir }) !== expectedCommit) {
@@ -1360,21 +1361,21 @@ export function readDurableConfigForProjection(
   if (heldRebuild) return ensureHeldSystemConfigCheckout(slug, expectedCommit, openclawDir, config);
   const checkout = systemConfigDir(openclawDir);
   if (fs.existsSync(path.join(checkout, ".git"))) {
-    if (gitExec(checkout, GIT_REV_PARSE_HEAD, keyPath) !== expectedCommit) {
+    if (execGit(checkout, GIT_REV_PARSE_HEAD) !== expectedCommit) {
       throw new Error("Local durable system config revision changed");
     }
     return config(checkout);
   }
 
   if (retainCheckout) {
-    retainOrdinarySystemConfigCheckout(slug, expectedCommit, openclawDir, checkout, keyPath);
+    retainOrdinarySystemConfigCheckout(slug, expectedCommit, openclawDir, checkout);
     return config(checkout);
   }
   const temporary = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-system-config-"));
   try {
-    if (gitExec(temporary, ["init", "-q"]) === null ||
-        gitExec(temporary, ["fetch", "--depth=1", remoteUrl(slug), MAIN_REF], keyPath) === null ||
-        gitExec(temporary, ["rev-parse", "FETCH_HEAD"], keyPath) !== expectedCommit) {
+    if (execGit(temporary, ["init", "-q"]) === null ||
+        execGit(temporary, ["fetch", "--depth=1", remoteUrl(slug), MAIN_REF]) === null ||
+        execGit(temporary, ["rev-parse", "FETCH_HEAD"]) !== expectedCommit) {
       throw new Error("Could not fetch the acknowledged durable system config revision");
     }
     return config(temporary);

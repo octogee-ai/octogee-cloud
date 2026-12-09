@@ -163,11 +163,16 @@ describe("500-gateway native K8s informer & ingress steady-state benchmark", () 
         return { status: 404, headers: {}, body: JSON.stringify({ reason: "NotFound" }) };
       },
       watch: async (req) => ({
-        lines: (async function* () {
-          await new Promise<void>((resolve) => {
-            req.signal?.addEventListener("abort", () => resolve(), { once: true });
-          });
-        })(),
+        lines: {
+          [Symbol.asyncIterator]: () => ({
+            next: async () => {
+              await new Promise<void>((resolve) => {
+                req.signal?.addEventListener("abort", () => resolve(), { once: true });
+              });
+              return { done: true as const, value: undefined };
+            },
+          }),
+        },
         close: () => {},
       }),
     };

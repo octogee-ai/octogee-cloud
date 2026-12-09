@@ -259,14 +259,38 @@ function raceWithAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   });
 }
 
-async function pollSingleGateway(
-  deps: GatewayHeartbeatPollerDeps,
+interface PollSingleGatewayContext {
+  deps: GatewayHeartbeatPollerDeps;
+  streaks: EvictionStreaks;
+  inFlight: EvictionInFlight;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+async function applyPolledGatewayState(
+  ctx: PollSingleGatewayContext,
   gatewayId: string,
-  streaks: EvictionStreaks,
-  inFlight: EvictionInFlight,
-  timeoutMs: number,
-  signal?: AbortSignal,
+  state: NonNullable<Awaited<ReturnType<GatewayHeartbeatPollerDeps["fetchFleetState"]>>>,
 ): Promise<void> {
+  const { deps, streaks, inFlight, signal } = ctx;
+  const assigned = await deps.readAssignedSlugs(gatewayId);
+  if (signal?.aborted) return;
+  await deps.writeHeartbeat(gatewayId, heartbeatRecordFrom(state, assigned));
+  if (signal?.aborted) return;
+  if (deps.ownsEviction && !(await deps.ownsEviction(gatewayId))) {
+    streaks.delete(gatewayId);
+    return;
+  }
+  await evictDepartedForGateway(
+    deps,
+    gatewayId,
+    { footprint: state.users, assigned, migratingIn: state.migratingIn ?? [] },
+    { streaks, inFlight },
+  );
+}
+
+async function pollSingleGateway(ctx: PollSingleGatewayContext, gatewayId: string): Promise<void> {
+  const { deps, timeoutMs, signal } = ctx;
   if (signal?.aborted) return;
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   const effectiveSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
@@ -277,20 +301,7 @@ async function pollSingleGateway(
       await deps.onUnreachable?.(gatewayId);
       return;
     }
-    const assigned = await deps.readAssignedSlugs(gatewayId);
-    if (signal?.aborted) return;
-    await deps.writeHeartbeat(gatewayId, heartbeatRecordFrom(state, assigned));
-    if (signal?.aborted) return;
-    if (deps.ownsEviction && !(await deps.ownsEviction(gatewayId))) {
-      streaks.delete(gatewayId);
-      return;
-    }
-    await evictDepartedForGateway(
-      deps,
-      gatewayId,
-      { footprint: state.users, assigned, migratingIn: state.migratingIn ?? [] },
-      { streaks, inFlight },
-    );
+    await applyPolledGatewayState(ctx, gatewayId, state);
   } catch (err) {
     if (signal?.aborted) return;
     deps.log(`[gateway-poll] ⚠ ${gatewayId}: ${errMsg(err)} — will retry next tick`);
@@ -316,6 +327,7 @@ export async function pollGatewayHeartbeatsOnce(
   const requestedConcurrency = deps.concurrency ?? DEFAULT_HEARTBEAT_POLL_CONCURRENCY;
   const concurrency = Math.max(1, Math.min(Math.floor(requestedConcurrency), gatewayIds.length));
   const timeoutMs = Math.max(1, deps.pollTimeoutMs ?? DEFAULT_HEARTBEAT_POLL_TIMEOUT_MS);
+  const pollCtx: PollSingleGatewayContext = { deps, streaks, inFlight, timeoutMs, signal };
 
   let nextIndex = 0;
   const workers = Array.from({ length: concurrency }, async () => {
@@ -323,7 +335,7 @@ export async function pollGatewayHeartbeatsOnce(
       const index = nextIndex;
       if (index >= gatewayIds.length) return;
       nextIndex = index + 1;
-      await pollSingleGateway(deps, gatewayIds[index]!, streaks, inFlight, timeoutMs, signal);
+      await pollSingleGateway(pollCtx, gatewayIds[index]!);
     }
   });
   await Promise.all(workers);

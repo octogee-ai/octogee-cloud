@@ -211,9 +211,36 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
 
   const hasPendingReconcile = () =>
     pendingFullReconcile || pendingGatewayIds.size > 0;
+  const isActive = () => !stopped && !signal?.aborted;
+
+  const scheduleAfterTick = () => {
+    const runImmediate = immediateRequested;
+    immediateRequested = false;
+    if (!isActive() || !hasPendingReconcile() || retryTimer) return;
+    if (runImmediate) {
+      queueMicrotask(() => {
+        if (isActive()) void tick();
+      });
+      return;
+    }
+    armDebouncedTick();
+  };
+
+  const handleTickFailure = (err: unknown, fullReconcile: boolean, gatewayIds: readonly string[]) => {
+    if (!isActive()) return;
+    requeueReconcile(fullReconcile, gatewayIds);
+    recordReconcile("fail");
+    const message = err instanceof Error ? err.message : String(err);
+    const source = message.startsWith("(source=") ? "" : "(source=helm) ";
+    deps.log(
+      `[glm-controller] ⚠ reconcile tick failed: ${source}${message} — retry in ${retryMs}ms`,
+    );
+    immediateRequested = false;
+    scheduleRetryTick();
+  };
 
   const tick = async () => {
-    if (inFlight || stopped || signal?.aborted) return;
+    if (inFlight || !isActive()) return;
     debounceTimer = clearTimer(debounceTimer);
     retryTimer = clearTimer(retryTimer);
     immediateRequested = false;
@@ -224,38 +251,14 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
     pendingGatewayIds.clear();
     inFlight = true;
     try {
-      if (gatewayIds.length > 0 && !stopped && !signal?.aborted) {
-        await deps.reconcileGateways(gatewayIds, signal);
-      }
-      if (fullReconcile && !stopped && !signal?.aborted) {
-        await deps.reconcileAll(new Set(gatewayIds), signal);
-      }
-      if (!stopped && !signal?.aborted) recordReconcile("ok");
+      if (gatewayIds.length > 0 && isActive()) await deps.reconcileGateways(gatewayIds, signal);
+      if (fullReconcile && isActive()) await deps.reconcileAll(new Set(gatewayIds), signal);
+      if (isActive()) recordReconcile("ok");
     } catch (err) {
-      if (stopped || signal?.aborted) return;
-      requeueReconcile(fullReconcile, gatewayIds);
-      recordReconcile("fail");
-      const message = err instanceof Error ? err.message : String(err);
-      const source = message.startsWith("(source=") ? "" : "(source=helm) ";
-      deps.log(
-        `[glm-controller] ⚠ reconcile tick failed: ${source}${message} — retry in ${retryMs}ms`,
-      );
-      immediateRequested = false;
-      scheduleRetryTick();
+      handleTickFailure(err, fullReconcile, gatewayIds);
     } finally {
       inFlight = false;
-      if (!stopped && !signal?.aborted && hasPendingReconcile() && !retryTimer) {
-        if (immediateRequested) {
-          immediateRequested = false;
-          queueMicrotask(() => {
-            if (!stopped && !signal?.aborted) void tick();
-          });
-        } else {
-          armDebouncedTick();
-        }
-      } else {
-        immediateRequested = false;
-      }
+      scheduleAfterTick();
     }
   };
 

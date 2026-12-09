@@ -50,8 +50,7 @@ async function hasUnsyncedBlobs(dir: string): Promise<boolean> {
     if (stat.isSymbolicLink() || !stat.isDirectory()) return true;
     entries = await fs.readdir(dir, { withFileTypes: true });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
-    return true;
+    return (error as NodeJS.ErrnoException).code !== "ENOENT";
   }
   for (const entry of entries) {
     if (entry.isSymbolicLink()) return true;
@@ -62,6 +61,49 @@ async function hasUnsyncedBlobs(dir: string): Promise<boolean> {
     if (!entry.name.startsWith(".")) return true;
   }
   return false;
+}
+
+async function isRealDirectory(dir: string): Promise<boolean> {
+  try {
+    const stat = await fs.lstat(dir);
+    return stat.isDirectory() && !stat.isSymbolicLink();
+  } catch {
+    return false;
+  }
+}
+
+async function readRealProjectEntries(projectsDir: string): Promise<string[] | "missing" | null> {
+  try {
+    const stat = await fs.lstat(projectsDir);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return null;
+    const entries = await fs.readdir(projectsDir, { withFileTypes: true });
+    const names: string[] = [];
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isDirectory()) return null;
+      names.push(entry.name);
+    }
+    return names;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : null;
+  }
+}
+
+async function verifyTargetProjectsAtAnchor(
+  projectsDir: string,
+  expectedProjectCommits: Record<string, string>,
+): Promise<boolean> {
+  const actualNames = await readRealProjectEntries(projectsDir);
+  const expectedNames = Object.keys(expectedProjectCommits);
+  if (actualNames === "missing") return expectedNames.length === 0;
+  if (actualNames === null || actualNames.length !== expectedNames.length) return false;
+  for (const projectName of expectedNames) {
+    if (!actualNames.includes(projectName)) return false;
+    const projectDir = path.join(projectsDir, projectName);
+    const projectHead = await runGitCommand(projectDir, ["rev-parse", "--verify", "HEAD"]);
+    if (projectHead !== expectedProjectCommits[projectName]) return false;
+    if (!await gitWorktreeCleanForAnchor(projectDir, PROJECT_ALLOWED_IGNORED, false)) return false;
+  }
+  return true;
 }
 
 async function gitWorktreeCleanForAnchor(
@@ -153,40 +195,9 @@ export async function verifyTargetWorkspaceAtAnchor(
 ): Promise<boolean> {
   if (!SYSTEM_CONFIG_COMMIT.test(commit)) return false;
   const workspaceDir = path.join(importDir, "customers", slug);
-  try {
-    const stat = await fs.lstat(workspaceDir);
-    if (!stat.isDirectory() || stat.isSymbolicLink()) return false;
-  } catch {
-    return false;
-  }
+  if (!await isRealDirectory(workspaceDir)) return false;
   const head = await runGitCommand(workspaceDir, ["rev-parse", "--verify", "HEAD"]);
   if (head !== commit) return false;
   if (!await gitWorktreeCleanForAnchor(workspaceDir, WORKSPACE_ALLOWED_IGNORED, true)) return false;
-  const projectsDir = path.join(workspaceDir, "projects");
-  let entries: Dirent[];
-  try {
-    const stat = await fs.lstat(projectsDir);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) return false;
-    entries = await fs.readdir(projectsDir, { withFileTypes: true });
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return Object.keys(expectedProjectCommits).length === 0;
-    }
-    return false;
-  }
-  const actualProjectNames: string[] = [];
-  for (const entry of entries) {
-    if (entry.isSymbolicLink() || !entry.isDirectory()) return false;
-    actualProjectNames.push(entry.name);
-  }
-  const expectedNames = Object.keys(expectedProjectCommits);
-  if (actualProjectNames.length !== expectedNames.length) return false;
-  for (const projectName of expectedNames) {
-    if (!actualProjectNames.includes(projectName)) return false;
-    const projectDir = path.join(projectsDir, projectName);
-    const projectHead = await runGitCommand(projectDir, ["rev-parse", "--verify", "HEAD"]);
-    if (projectHead !== expectedProjectCommits[projectName]) return false;
-    if (!await gitWorktreeCleanForAnchor(projectDir, PROJECT_ALLOWED_IGNORED, false)) return false;
-  }
-  return true;
+  return verifyTargetProjectsAtAnchor(path.join(workspaceDir, "projects"), expectedProjectCommits);
 }

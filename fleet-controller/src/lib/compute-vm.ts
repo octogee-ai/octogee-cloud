@@ -668,6 +668,329 @@ function isWarmStandbyCandidate(
   return true;
 }
 
+interface WarmStandbyClientCtx {
+  deps: GatewayVmClientDeps;
+  base: string;
+  aggregatedList: (filter: string) => Promise<ComputeInstance[]>;
+  readInstance: (instanceName: string, zone: string) => Promise<ComputeInstance | null>;
+  describe: (instanceName: string, zone: string) => Promise<GatewayVmDescription | null>;
+  waitForOperation: (zone: string | null, operation: ComputeOperation, what: string) => Promise<void>;
+}
+
+async function verifyExistingWarmHomeDiskOwner(
+  ctx: Pick<WarmStandbyClientCtx, "deps" | "base">,
+  zone: string,
+  diskName: string,
+  ownerLabel: string,
+): Promise<void> {
+  const res = await ctx.deps.request({ url: `${ctx.base}/zones/${zone}/disks/${diskName}`, method: "GET" });
+  const disk = (res.data ?? {}) as { labels?: Record<string, string> };
+  if (disk.labels?.["octogee-owner-uid"] !== ownerLabel) {
+    throw new Error(`warm home disk ${diskName} belongs to another owner; refusing to attach`);
+  }
+}
+
+async function deleteCreatedWarmHomeDisk(
+  ctx: Pick<WarmStandbyClientCtx, "deps" | "base" | "waitForOperation">,
+  zone: string,
+  diskName: string,
+): Promise<void> {
+  try {
+    const res = await ctx.deps.request({ url: `${ctx.base}/zones/${zone}/disks/${diskName}`, method: "DELETE" });
+    if (res.status !== 404 && res.data) {
+      await ctx.waitForOperation(zone, res.data as ComputeOperation, `delete home disk ${diskName}`);
+    }
+  } catch (err) {
+    if (statusOf(err) === 404) return;
+    ctx.deps.log(`[gateway-vm] ⚠ failed to delete unattached home disk ${diskName}: ${err instanceof Error ? err.message : String(err)}`);
+  }
+}
+
+async function ensureWarmHomeDiskSource(
+  ctx: Pick<WarmStandbyClientCtx, "deps" | "base" | "waitForOperation">,
+  zone: string,
+  gatewayId: string,
+  ownerLabel: string,
+  input: ClaimWarmStandbyInput,
+): Promise<{ source: string; createdDiskName: string | null }> {
+  if (input.retainedHome) return { source: input.retainedHome.source, createdDiskName: null };
+  const diskName = `${gatewayId.toLowerCase()}-home`;
+  let existed = false;
+  let createdDiskName: string | null = null;
+  try {
+    const created = await ctx.deps.request({
+      url: `${ctx.base}/zones/${zone}/disks`,
+      method: "POST",
+      body: {
+        name: diskName,
+        sizeGb: String(input.homeDiskSizeGb),
+        type: `zones/${zone}/diskTypes/pd-balanced`,
+        labels: { "octogee-owner-uid": ownerLabel, "octogee-storage": "customer-home" },
+      },
+    });
+    if (created.status === 409) {
+      existed = true;
+    } else {
+      await ctx.waitForOperation(zone, (created.data ?? {}) as ComputeOperation, `create home disk ${diskName}`);
+      createdDiskName = diskName;
+    }
+  } catch (err) {
+    if (statusOf(err) === 409) existed = true;
+    else throw err;
+  }
+  if (existed) await verifyExistingWarmHomeDiskOwner(ctx, zone, diskName, ownerLabel);
+  return { source: `projects/${ctx.deps.projectId}/zones/${zone}/disks/${diskName}`, createdDiskName };
+}
+
+function createWarmStandbyVmClient(ctx: WarmStandbyClientCtx) {
+  const { deps, base, aggregatedList, readInstance, describe, waitForOperation } = ctx;
+
+  async function listWarmStandby(input: ListWarmStandbyVmsInput): Promise<GatewayVmDescription[]> {
+    const labels = warmStandbyVmLabels(input.environment);
+    const instances = (await aggregatedList(labelFilter(labels))).filter(carriesLabels(labels));
+    return instances
+      .map((instance) => describeInstance(instance, instance.name ?? "unknown", zoneOf(instance, "")))
+      .filter((description) => isWarmStandbyCandidate(description, input));
+  }
+
+  async function createWarmStandby(input: CreateWarmStandbyVmInput): Promise<CreateGatewayVmResult> {
+    if (input.zones.length === 0) throw new Error(`${input.instanceName}: no zones to place warm standby VM in`);
+    const image = await readFamilyImage(deps.request, input.imageFamily, input.imageProject ?? deps.projectId);
+    const placement = await placeAcrossZones(
+      { ...input, homeDiskSizeGb: 0, labels: warmStandbyVmLabels(input.environment), metadata: {} },
+      async (zone, model) => {
+        let res: { status: number; data?: unknown };
+        try {
+          res = await deps.request({
+            url: `${base}/zones/${zone}/instances`,
+            method: "POST",
+            body: warmStandbyInsertBody(deps.projectId, input, zone, model, image),
+          });
+        } catch (err) {
+          if (statusOf(err) === 409) return "exists";
+          throw err;
+        }
+        if (res.status === 409) return "exists";
+        await waitForOperation(zone, (res.data ?? {}) as ComputeOperation, `insert warm standby ${input.instanceName}`);
+        return "created";
+      },
+      deps.log,
+    );
+    const description = await describe(input.instanceName, placement.zone);
+    if (!description) throw new Error(`insert warm standby ${input.instanceName}: instance vanished after ${placement.outcome}`);
+    return {
+      description,
+      provisioningModel: description.provisioningModel ?? placement.provisioningModel,
+      fellBackToStandard: placement.fellBackToStandard,
+      alreadyExisted: placement.outcome === "exists",
+    };
+  }
+
+  async function attachWarmHomeDisk(
+    instanceName: string,
+    zone: string,
+    gatewayId: string,
+    ownerLabel: string,
+    input: ClaimWarmStandbyInput,
+  ): Promise<void> {
+    const { source, createdDiskName } = await ensureWarmHomeDiskSource(ctx, zone, gatewayId, ownerLabel, input);
+    try {
+      const attachRes = await deps.request({
+        url: `${base}/zones/${zone}/instances/${instanceName}/attachDisk`,
+        method: "POST",
+        body: { source, deviceName: VM_HOME_DISK_DEVICE_NAME, mode: "READ_WRITE", autoDelete: false },
+      });
+      await waitForOperation(zone, (attachRes.data ?? {}) as ComputeOperation, `attachDisk ${instanceName}`);
+    } catch (err) {
+      if (createdDiskName) await deleteCreatedWarmHomeDisk(ctx, zone, createdDiskName);
+      throw err;
+    }
+  }
+
+  async function releaseFailedWarmClaim(instanceName: string, zone: string, ownerUid: string): Promise<void> {
+    try {
+      const current = await readInstance(instanceName, zone);
+      const fp = current?.metadata?.fingerprint;
+      if (!current || !fp) return;
+      const meta = metadataRecord(current.metadata?.items);
+      if (meta["octogee-owner-uid"] !== ownerUid || nonEmpty(meta[GATEWAY_ID_METADATA_KEY]) !== null) return;
+      delete meta["octogee-owner-uid"];
+      meta[WARM_CLAIMED_KEY] = "false";
+      const res = await deps.request({
+        url: `${base}/zones/${zone}/instances/${instanceName}/setMetadata`,
+        method: "POST",
+        body: { fingerprint: fp, items: metadataItems(meta) },
+      });
+      await waitForOperation(zone, (res.data ?? {}) as ComputeOperation, `release warm claim ${instanceName}`);
+    } catch (err) {
+      deps.log(`[gateway-vm] ⚠ failed to release warm claim on ${instanceName}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function candidateBootImageMatches(candidate: GatewayVmDescription, input: ClaimWarmStandbyInput): Promise<boolean> {
+    if (!input.image && !input.retainedHome && !input.requireRestoreGate) return true;
+    const bootImage = await readBootImage(deps.request, base, candidate.name, candidate.zone);
+    if (input.image && bootImage.id !== input.image.id) return false;
+    if (!input.retainedHome && !input.requireRestoreGate) return true;
+    const fullImage = await readImageRef(deps.request, bootImage.name, input.imageProject ?? deps.projectId);
+    if (input.retainedHome && !fullImage.homeAdmission) return false;
+    return !input.requireRestoreGate || Boolean(fullImage.restoreGate);
+  }
+
+  async function reserveWarmCandidate(
+    candidate: GatewayVmDescription,
+    ownerUid: string,
+    input: ClaimWarmStandbyInput,
+  ): Promise<boolean> {
+    const fresh = await readInstance(candidate.name, candidate.zone);
+    if (!fresh?.metadata?.fingerprint || !fresh.labelFingerprint) return false;
+    const freshDesc = describeInstance(fresh, candidate.name, candidate.zone);
+    if (!isWarmStandbyCandidate(freshDesc, input) || !hasVmIdentity(freshDesc, input.serviceAccountEmail)) return false;
+    if ((fresh.disks ?? []).some((disk) => disk.deviceName === VM_HOME_DISK_DEVICE_NAME)) return false;
+    if (!await candidateBootImageMatches(freshDesc, input)) return false;
+    const claimMeta = { ...metadataRecord(fresh.metadata.items), "octogee-owner-uid": ownerUid, [WARM_CLAIMED_KEY]: "true" };
+    try {
+      const claimRes = await deps.request({
+        url: `${base}/zones/${candidate.zone}/instances/${candidate.name}/setMetadata`,
+        method: "POST",
+        body: { fingerprint: fresh.metadata.fingerprint, items: metadataItems(claimMeta) },
+      });
+      await waitForOperation(candidate.zone, (claimRes.data ?? {}) as ComputeOperation, `claim warm standby ${candidate.name}`);
+      return true;
+    } catch (err) {
+      if (isMetadataCasConflict(err)) {
+        deps.log(`[gateway-vm] warm standby ${candidate.name} in ${candidate.zone} lost metadata CAS; trying next candidate`);
+        return false;
+      }
+      throw err;
+    }
+  }
+
+  async function finalizeWarmCandidateBind(
+    candidate: GatewayVmDescription,
+    gatewayId: string,
+    ownerUid: string,
+    ownerLabel: string,
+    input: ClaimWarmStandbyInput,
+  ): Promise<GatewayVmDescription> {
+    try {
+      await attachWarmHomeDisk(candidate.name, candidate.zone, gatewayId, ownerLabel, input);
+    } catch (err) {
+      await releaseFailedWarmClaim(candidate.name, candidate.zone, ownerUid);
+      throw err;
+    }
+    const afterDisk = await readInstance(candidate.name, candidate.zone);
+    if (!afterDisk?.labelFingerprint || !afterDisk.metadata?.fingerprint) {
+      throw new Error(`claim warm standby ${candidate.name}: instance vanished after claim`);
+    }
+    const labelsRes = await deps.request({
+      url: `${base}/zones/${candidate.zone}/instances/${candidate.name}/setLabels`,
+      method: "POST",
+      body: {
+        labelFingerprint: afterDisk.labelFingerprint,
+        labels: { ...input.labels, [WARM_POOL_LABEL_KEY]: WARM_POOL_CLAIMED_VALUE, [WARM_CLAIMED_KEY]: "true" },
+      },
+    });
+    await waitForOperation(candidate.zone, (labelsRes.data ?? {}) as ComputeOperation, `setLabels warm standby ${candidate.name}`);
+    const finalMeta = { ...metadataRecord(afterDisk.metadata.items), ...input.metadata, [WARM_CLAIMED_KEY]: "true" };
+    const bindRes = await deps.request({
+      url: `${base}/zones/${candidate.zone}/instances/${candidate.name}/setMetadata`,
+      method: "POST",
+      body: { fingerprint: afterDisk.metadata.fingerprint, items: metadataItems(finalMeta) },
+    });
+    await waitForOperation(candidate.zone, (bindRes.data ?? {}) as ComputeOperation, `bind warm standby ${candidate.name}`);
+    const claimed = await describe(candidate.name, candidate.zone);
+    if (!claimed) throw new Error(`claim warm standby ${candidate.name}: instance vanished after bind`);
+    deps.log(`[gateway-vm] claimed warm standby ${claimed.name} in ${claimed.zone} for ${gatewayId}`);
+    return claimed;
+  }
+
+  async function claimWarmStandby(input: ClaimWarmStandbyInput): Promise<GatewayVmDescription | null> {
+    const ownerLabel = input.labels["octogee-owner-uid"];
+    const ownerUid = input.metadata["octogee-owner-uid"] ?? ownerLabel;
+    const gatewayId = nonEmpty(input.metadata[GATEWAY_ID_METADATA_KEY]);
+    if (!ownerLabel || !ownerUid || !gatewayId || !nonEmpty(input.metadata["octogee-api-url"])) return null;
+    const candidates = (await listWarmStandby({
+      environment: input.environment,
+      zones: input.zones,
+      machineType: input.machineType,
+      desktop: input.desktop,
+    })).filter((candidate) => hasVmIdentity(candidate, input.serviceAccountEmail));
+    const ordered = [...candidates].sort((left, right) => input.zones.indexOf(left.zone) - input.zones.indexOf(right.zone));
+    for (const candidate of ordered) {
+      if (!await reserveWarmCandidate(candidate, ownerUid, input)) continue;
+      return finalizeWarmCandidateBind(candidate, gatewayId, ownerUid, ownerLabel, input);
+    }
+    return null;
+  }
+
+  return { listWarmStandby, createWarmStandby, claimWarmStandby };
+}
+
+function createVmHomeExtensions(
+  deps: GatewayVmClientDeps,
+  readInstance: (instanceName: string, zone: string) => Promise<ComputeInstance | null>,
+  waitForOperation: (zone: string | null, operation: ComputeOperation, what: string) => Promise<void>,
+) {
+  return {
+    ...createVmHomeSnapshotClient({
+      request: deps.request,
+      projectId: deps.projectId,
+      readInstance,
+      waitForGlobalOperation: (operation, what) => waitForOperation(null, operation as ComputeOperation, what),
+      waitForOperation: (zone, operation, what) => {
+        const receipt = operation as ComputeOperation;
+        const globalPath = `projects/${deps.projectId}/global/operations/${receipt.name}`;
+        const path = receipt.selfLink?.replace(/^https:\/\/(?:www|compute)\.googleapis\.com\/compute\/v1\//u, "");
+        return waitForOperation(path === globalPath ? null : zone, receipt, what);
+      },
+    }),
+    ...createVmHomeClient({
+      request: deps.request,
+      projectId: deps.projectId,
+      readInstance,
+      journalHomeResize: deps.journalHomeResize,
+      waitForOperation: (zone, operation, what) => waitForOperation(zone, operation as ComputeOperation, what),
+    }),
+  };
+}
+
+async function bindGatewayVmInstance(
+  ctx: {
+    deps: GatewayVmClientDeps;
+    base: string;
+    readInstance: (instanceName: string, zone: string) => Promise<ComputeInstance | null>;
+    waitForOperation: (zone: string, op: ComputeOperation, action: string) => Promise<void>;
+  },
+  instanceName: string,
+  zone: string,
+  input: BindGatewayVmInput,
+): Promise<void> {
+  const { deps, base, readInstance, waitForOperation } = ctx;
+  const instance = await readInstance(instanceName, zone);
+  if (!instance) throw new Error(`bind ${instanceName}: instance is absent`);
+  if (!instance.labelFingerprint || !instance.metadata?.fingerprint) {
+    throw new Error(`bind ${instanceName}: compute returned no label/metadata fingerprint`);
+  }
+  const labelsRes = await deps.request({
+    url: `${base}/zones/${zone}/instances/${instanceName}/setLabels`,
+    method: "POST",
+    body: { labelFingerprint: instance.labelFingerprint, labels: input.labels },
+  });
+  await waitForOperation(zone, (labelsRes.data ?? {}) as ComputeOperation, `setLabels ${instanceName}`);
+  const merged = new Map<string, string>();
+  for (const item of instance.metadata.items ?? []) {
+    if (typeof item.key === "string" && typeof item.value === "string") merged.set(item.key, item.value);
+  }
+  for (const [key, value] of Object.entries(input.metadata)) merged.set(key, value);
+  const metadataRes = await deps.request({
+    url: `${base}/zones/${zone}/instances/${instanceName}/setMetadata`,
+    method: "POST",
+    body: { fingerprint: instance.metadata.fingerprint, items: [...merged].map(([key, value]) => ({ key, value })) },
+  });
+  await waitForOperation(zone, (metadataRes.data ?? {}) as ComputeOperation, `setMetadata ${instanceName}`);
+}
+
 export function createGatewayVmClient(deps: GatewayVmClientDeps): GatewayVmClient {
   const base = `https://compute.googleapis.com/compute/v1/projects/${deps.projectId}`;
 
@@ -725,30 +1048,8 @@ export function createGatewayVmClient(deps: GatewayVmClientDeps): GatewayVmClien
     return instances.map((instance) => describeInstance(instance, instance.name ?? "unknown", zoneOf(instance, "")));
   }
 
-  async function bind(instanceName: string, zone: string, input: BindGatewayVmInput): Promise<void> {
-    const instance = await readInstance(instanceName, zone);
-    if (!instance) throw new Error(`bind ${instanceName}: instance is absent`);
-    if (!instance.labelFingerprint || !instance.metadata?.fingerprint) {
-      throw new Error(`bind ${instanceName}: compute returned no label/metadata fingerprint`);
-    }
-    const labelsRes = await deps.request({
-      url: `${base}/zones/${zone}/instances/${instanceName}/setLabels`,
-      method: "POST",
-      body: { labelFingerprint: instance.labelFingerprint, labels: input.labels },
-    });
-    await waitForOperation(zone, (labelsRes.data ?? {}) as ComputeOperation, `setLabels ${instanceName}`);
-    const merged = new Map<string, string>();
-    for (const item of instance.metadata.items ?? []) {
-      if (typeof item.key === "string" && typeof item.value === "string") merged.set(item.key, item.value);
-    }
-    for (const [key, value] of Object.entries(input.metadata)) merged.set(key, value);
-    const metadataRes = await deps.request({
-      url: `${base}/zones/${zone}/instances/${instanceName}/setMetadata`,
-      method: "POST",
-      body: { fingerprint: instance.metadata.fingerprint, items: [...merged].map(([key, value]) => ({ key, value })) },
-    });
-    await waitForOperation(zone, (metadataRes.data ?? {}) as ComputeOperation, `setMetadata ${instanceName}`);
-  }
+  const bind = (instanceName: string, zone: string, input: BindGatewayVmInput): Promise<void> =>
+    bindGatewayVmInstance({ deps, base, readInstance, waitForOperation }, instanceName, zone, input);
 
   async function insert(input: CreateGatewayVmInput, zone: string, provisioningModel: GatewayVmProvisioningModel, image: ComputeImageRef): Promise<"created" | "exists"> {
     let res: { status: number; data?: unknown };
@@ -856,248 +1157,17 @@ export function createGatewayVmClient(deps: GatewayVmClientDeps): GatewayVmClien
   }
 
 
-  async function listWarmStandby(input: ListWarmStandbyVmsInput): Promise<GatewayVmDescription[]> {
-    const labels = warmStandbyVmLabels(input.environment);
-    const instances = (await aggregatedList(labelFilter(labels))).filter(carriesLabels(labels));
-    return instances
-      .map((instance) => describeInstance(instance, instance.name ?? "unknown", zoneOf(instance, "")))
-      .filter((description) => isWarmStandbyCandidate(description, input));
-  }
-
-  async function createWarmStandby(input: CreateWarmStandbyVmInput): Promise<CreateGatewayVmResult> {
-    if (input.zones.length === 0) throw new Error(`${input.instanceName}: no zones to place warm standby VM in`);
-    const image = await readFamilyImage(deps.request, input.imageFamily, input.imageProject ?? deps.projectId);
-    const placement = await placeAcrossZones(
-      { ...input, homeDiskSizeGb: 0, labels: warmStandbyVmLabels(input.environment), metadata: {} },
-      async (zone, model) => {
-        let res: { status: number; data?: unknown };
-        try {
-          res = await deps.request({
-            url: `${base}/zones/${zone}/instances`,
-            method: "POST",
-            body: warmStandbyInsertBody(deps.projectId, input, zone, model, image),
-          });
-        } catch (err) {
-          if (statusOf(err) === 409) return "exists";
-          throw err;
-        }
-        if (res.status === 409) return "exists";
-        await waitForOperation(zone, (res.data ?? {}) as ComputeOperation, `insert warm standby ${input.instanceName}`);
-        return "created";
-      },
-      deps.log,
-    );
-    const description = await describe(input.instanceName, placement.zone);
-    if (!description) throw new Error(`insert warm standby ${input.instanceName}: instance vanished after ${placement.outcome}`);
-    return {
-      description,
-      provisioningModel: description.provisioningModel ?? placement.provisioningModel,
-      fellBackToStandard: placement.fellBackToStandard,
-      alreadyExisted: placement.outcome === "exists",
-    };
-  }
-
-  async function verifyExistingWarmHomeDiskOwner(zone: string, diskName: string, ownerLabel: string): Promise<void> {
-    const res = await deps.request({
-      url: `${base}/zones/${zone}/disks/${diskName}`,
-      method: "GET",
-    });
-    const disk = (res.data ?? {}) as { labels?: Record<string, string> };
-    if (disk.labels?.["octogee-owner-uid"] !== ownerLabel) {
-      throw new Error(`warm home disk ${diskName} belongs to another owner; refusing to attach`);
-    }
-  }
-
-  async function deleteCreatedWarmHomeDisk(zone: string, diskName: string): Promise<void> {
-    try {
-      const res = await deps.request({
-        url: `${base}/zones/${zone}/disks/${diskName}`,
-        method: "DELETE",
-      });
-      if (res.status !== 404 && res.data) {
-        await waitForOperation(zone, res.data as ComputeOperation, `delete home disk ${diskName}`);
-      }
-    } catch (err) {
-      if (statusOf(err) === 404) return;
-      deps.log(`[gateway-vm] ⚠ failed to delete unattached home disk ${diskName}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  async function attachWarmHomeDisk(
-    instanceName: string,
-    zone: string,
-    gatewayId: string,
-    ownerLabel: string,
-    input: ClaimWarmStandbyInput,
-  ): Promise<void> {
-    let source: string;
-    let createdDiskName: string | null = null;
-    if (input.retainedHome) {
-      source = input.retainedHome.source;
-    } else {
-      const diskName = `${gatewayId.toLowerCase()}-home`;
-      let existed = false;
-      try {
-        const created = await deps.request({
-          url: `${base}/zones/${zone}/disks`,
-          method: "POST",
-          body: {
-            name: diskName,
-            sizeGb: String(input.homeDiskSizeGb),
-            type: `zones/${zone}/diskTypes/pd-balanced`,
-            labels: { "octogee-owner-uid": ownerLabel, "octogee-storage": "customer-home" },
-          },
-        });
-        if (created.status === 409) {
-          existed = true;
-        } else {
-          await waitForOperation(zone, (created.data ?? {}) as ComputeOperation, `create home disk ${diskName}`);
-          createdDiskName = diskName;
-        }
-      } catch (err) {
-        if (statusOf(err) === 409) {
-          existed = true;
-        } else {
-          throw err;
-        }
-      }
-      if (existed) {
-        await verifyExistingWarmHomeDiskOwner(zone, diskName, ownerLabel);
-      }
-      source = `projects/${deps.projectId}/zones/${zone}/disks/${diskName}`;
-    }
-    try {
-      const attachRes = await deps.request({
-        url: `${base}/zones/${zone}/instances/${instanceName}/attachDisk`,
-        method: "POST",
-        body: { source, deviceName: VM_HOME_DISK_DEVICE_NAME, mode: "READ_WRITE", autoDelete: false },
-      });
-      await waitForOperation(zone, (attachRes.data ?? {}) as ComputeOperation, `attachDisk ${instanceName}`);
-    } catch (err) {
-      if (createdDiskName) {
-        await deleteCreatedWarmHomeDisk(zone, createdDiskName);
-      }
-      throw err;
-    }
-  }
-
-  async function releaseFailedWarmClaim(instanceName: string, zone: string, ownerUid: string): Promise<void> {
-    try {
-      const current = await readInstance(instanceName, zone);
-      const fp = current?.metadata?.fingerprint;
-      if (!current || !fp) return;
-      const meta = metadataRecord(current.metadata?.items);
-      if (meta["octogee-owner-uid"] !== ownerUid || nonEmpty(meta[GATEWAY_ID_METADATA_KEY]) !== null) return;
-      delete meta["octogee-owner-uid"];
-      meta[WARM_CLAIMED_KEY] = "false";
-      const res = await deps.request({
-        url: `${base}/zones/${zone}/instances/${instanceName}/setMetadata`,
-        method: "POST",
-        body: { fingerprint: fp, items: metadataItems(meta) },
-      });
-      await waitForOperation(zone, (res.data ?? {}) as ComputeOperation, `release warm claim ${instanceName}`);
-    } catch (err) {
-      deps.log(`[gateway-vm] ⚠ failed to release warm claim on ${instanceName}: ${err instanceof Error ? err.message : String(err)}`);
-    }
-  }
-
-  async function candidateBootImageMatches(candidate: GatewayVmDescription, input: ClaimWarmStandbyInput): Promise<boolean> {
-    if (!input.image && !input.retainedHome && !input.requireRestoreGate) return true;
-    const bootImage = await readBootImage(deps.request, base, candidate.name, candidate.zone);
-    if (input.image && bootImage.id !== input.image.id) return false;
-    if (!input.retainedHome && !input.requireRestoreGate) return true;
-    const fullImage = await readImageRef(deps.request, bootImage.name, input.imageProject ?? deps.projectId);
-    if (input.retainedHome && !fullImage.homeAdmission) return false;
-    if (input.requireRestoreGate && !fullImage.restoreGate) return false;
-    return true;
-  }
-
-  async function claimWarmStandby(input: ClaimWarmStandbyInput): Promise<GatewayVmDescription | null> {
-    const ownerLabel = input.labels["octogee-owner-uid"];
-    const ownerUid = input.metadata["octogee-owner-uid"] ?? ownerLabel;
-    const gatewayId = nonEmpty(input.metadata[GATEWAY_ID_METADATA_KEY]);
-    if (!ownerLabel || !ownerUid || !gatewayId || !nonEmpty(input.metadata["octogee-api-url"])) {
-      return null;
-    }
-    const candidates = (await listWarmStandby({
-      environment: input.environment,
-      zones: input.zones,
-      machineType: input.machineType,
-      desktop: input.desktop,
-    })).filter((candidate) => hasVmIdentity(candidate, input.serviceAccountEmail));
-    const ordered = [...candidates].sort((left, right) => input.zones.indexOf(left.zone) - input.zones.indexOf(right.zone));
-    for (const candidate of ordered) {
-      const fresh = await readInstance(candidate.name, candidate.zone);
-      if (!fresh || !fresh.metadata?.fingerprint || !fresh.labelFingerprint) continue;
-      const freshDesc = describeInstance(fresh, candidate.name, candidate.zone);
-      if (!isWarmStandbyCandidate(freshDesc, input) || !hasVmIdentity(freshDesc, input.serviceAccountEmail)) continue;
-      if ((fresh.disks ?? []).some((disk) => disk.deviceName === VM_HOME_DISK_DEVICE_NAME)) continue;
-      if (!await candidateBootImageMatches(freshDesc, input)) continue;
-      const baseMeta = metadataRecord(fresh.metadata.items);
-      const claimMeta = { ...baseMeta, "octogee-owner-uid": ownerUid, [WARM_CLAIMED_KEY]: "true" };
-      try {
-        const claimRes = await deps.request({
-          url: `${base}/zones/${candidate.zone}/instances/${candidate.name}/setMetadata`,
-          method: "POST",
-          body: { fingerprint: fresh.metadata.fingerprint, items: metadataItems(claimMeta) },
-        });
-        await waitForOperation(candidate.zone, (claimRes.data ?? {}) as ComputeOperation, `claim warm standby ${candidate.name}`);
-      } catch (err) {
-        if (isMetadataCasConflict(err)) {
-          deps.log(`[gateway-vm] warm standby ${candidate.name} in ${candidate.zone} lost metadata CAS; trying next candidate`);
-          continue;
-        }
-        throw err;
-      }
-      try {
-        await attachWarmHomeDisk(candidate.name, candidate.zone, gatewayId, ownerLabel, input);
-      } catch (err) {
-        await releaseFailedWarmClaim(candidate.name, candidate.zone, ownerUid);
-        throw err;
-      }
-      const afterDisk = await readInstance(candidate.name, candidate.zone);
-      if (!afterDisk || !afterDisk.labelFingerprint || !afterDisk.metadata?.fingerprint) {
-        throw new Error(`claim warm standby ${candidate.name}: instance vanished after claim`);
-      }
-      const labelsRes = await deps.request({
-        url: `${base}/zones/${candidate.zone}/instances/${candidate.name}/setLabels`,
-        method: "POST",
-        body: {
-          labelFingerprint: afterDisk.labelFingerprint,
-          labels: {
-            ...input.labels,
-            [WARM_POOL_LABEL_KEY]: WARM_POOL_CLAIMED_VALUE,
-            [WARM_CLAIMED_KEY]: "true",
-          },
-        },
-      });
-      await waitForOperation(candidate.zone, (labelsRes.data ?? {}) as ComputeOperation, `setLabels warm standby ${candidate.name}`);
-      const finalMeta = { ...metadataRecord(afterDisk.metadata.items), ...input.metadata, [WARM_CLAIMED_KEY]: "true" };
-      const bindRes = await deps.request({
-        url: `${base}/zones/${candidate.zone}/instances/${candidate.name}/setMetadata`,
-        method: "POST",
-        body: { fingerprint: afterDisk.metadata.fingerprint, items: metadataItems(finalMeta) },
-      });
-      await waitForOperation(candidate.zone, (bindRes.data ?? {}) as ComputeOperation, `bind warm standby ${candidate.name}`);
-      const claimed = await describe(candidate.name, candidate.zone);
-      if (!claimed) throw new Error(`claim warm standby ${candidate.name}: instance vanished after bind`);
-      deps.log(`[gateway-vm] claimed warm standby ${claimed.name} in ${claimed.zone} for ${input.metadata[GATEWAY_ID_METADATA_KEY]}`);
-      return claimed;
-    }
-    return null;
-  }
+  const { listWarmStandby, createWarmStandby, claimWarmStandby } = createWarmStandbyVmClient({
+    deps,
+    base,
+    aggregatedList,
+    readInstance,
+    describe,
+    waitForOperation,
+  });
 
   return {
-    ...createVmHomeSnapshotClient({ request: deps.request, projectId: deps.projectId, readInstance,
-      waitForGlobalOperation: (operation, what) => waitForOperation(null, operation as ComputeOperation, what),
-      waitForOperation: (zone, operation, what) => {
-        const receipt = operation as ComputeOperation;
-        const globalPath = `projects/${deps.projectId}/global/operations/${receipt.name}`;
-        const path = receipt.selfLink?.replace(/^https:\/\/(?:www|compute)\.googleapis\.com\/compute\/v1\//u, "");
-        return waitForOperation(path === globalPath ? null : zone, receipt, what);
-      } }),
-    ...createVmHomeClient({ request: deps.request, projectId: deps.projectId, readInstance, journalHomeResize: deps.journalHomeResize,
-      waitForOperation: (zone, operation, what) => waitForOperation(zone, operation as ComputeOperation, what) }),
+    ...createVmHomeExtensions(deps, readInstance, waitForOperation),
     create,
     describe,
     find,

@@ -76,41 +76,45 @@ export class K8sApiError extends Error {
     readonly body: string,
     readonly reason?: string,
   ) {
-    super(`Kubernetes API ${path} failed (HTTP ${statusCode}${reason ? ` ${reason}` : ""}): ${body.slice(0, 300)}`);
+    const reasonSuffix = reason ? ` ${reason}` : "";
+    super(`Kubernetes API ${path} failed (HTTP ${statusCode}${reasonSuffix}): ${body.slice(0, 300)}`);
     this.name = "K8sApiError";
   }
 }
 
-export function loadInClusterK8sConfig(opts?: {
+function createCachedTokenReader(tokenPath: string, refreshMs: number): () => string {
+  let cachedToken = readFileSync(tokenPath, "utf8").trim();
+  let cachedAt = Date.now();
+  return () => {
+    const now = Date.now();
+    if (now - cachedAt >= refreshMs) {
+      cachedToken = readFileSync(tokenPath, "utf8").trim();
+      cachedAt = now;
+    }
+    return cachedToken;
+  };
+}
+
+function formatK8sHost(host: string): string {
+  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+}
+
+export function loadInClusterK8sConfig(opts: {
   env?: NodeJS.ProcessEnv;
   tokenPath?: string;
   caPath?: string;
   tokenRefreshMs?: number;
-}): K8sInClusterConfig | null {
-  const env = opts?.env ?? process.env;
-  const host = env.KUBERNETES_SERVICE_HOST?.trim();
-  if (!host) return null;
-  const port = env.KUBERNETES_SERVICE_PORT?.trim() || "443";
-  const tokenPath = opts?.tokenPath ?? DEFAULT_SA_TOKEN_PATH;
-  const caPath = opts?.caPath ?? DEFAULT_SA_CA_PATH;
-  if (!existsSync(tokenPath)) return null;
-
-  const refreshMs = opts?.tokenRefreshMs ?? 60_000;
-  let cachedToken = readFileSync(tokenPath, "utf8").trim();
-  let cachedAt = Date.now();
+} = {}): K8sInClusterConfig | null {
+  const env = opts.env ?? process.env;
+  const host = (env.KUBERNETES_SERVICE_HOST ?? "").trim();
+  const tokenPath = opts.tokenPath ?? DEFAULT_SA_TOKEN_PATH;
+  if (!host || !existsSync(tokenPath)) return null;
+  const port = (env.KUBERNETES_SERVICE_PORT ?? "").trim() || "443";
+  const caPath = opts.caPath ?? DEFAULT_SA_CA_PATH;
   const caCert = existsSync(caPath) ? readFileSync(caPath, "utf8") : undefined;
-  const formattedHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-
   return {
-    baseUrl: `https://${formattedHost}:${port}`,
-    readToken: () => {
-      const now = Date.now();
-      if (now - cachedAt >= refreshMs) {
-        cachedToken = readFileSync(tokenPath, "utf8").trim();
-        cachedAt = now;
-      }
-      return cachedToken;
-    },
+    baseUrl: `https://${formatK8sHost(host)}:${port}`,
+    readToken: createCachedTokenReader(tokenPath, opts.tokenRefreshMs ?? 60_000),
     ...(caCert ? { caCert } : {}),
   };
 }
@@ -547,6 +551,12 @@ function parseYamlScalar(raw: string): unknown {
   return parseYamlScalarPrimitive(trimmed);
 }
 
+function unquoteYamlKey(key: string): string {
+  if (key.startsWith('"') && key.endsWith('"')) return JSON.parse(key) as string;
+  if (key.startsWith("'") && key.endsWith("'")) return key.slice(1, -1).replace(/''/g, "'");
+  return key;
+}
+
 function splitKeyValue(content: string): [string, string] | null {
   let inSingle = false;
   let inDouble = false;
@@ -556,11 +566,7 @@ function splitKeyValue(content: string): [string, string] | null {
     else if (ch === '"' && !inSingle) inDouble = !inDouble;
     else if (!inSingle && !inDouble && ch === ":" && (i + 1 === content.length || content[i + 1] === " ")) {
       const key = content.slice(0, i).trim();
-      const unquotedKey =
-        (key.startsWith('"') && key.endsWith('"')) ? (JSON.parse(key) as string) :
-        (key.startsWith("'") && key.endsWith("'")) ? key.slice(1, -1).replace(/''/g, "'") :
-        key;
-      return [unquotedKey, content.slice(i + 1).trim()];
+      return [unquoteYamlKey(key), content.slice(i + 1).trim()];
     }
   }
   return null;
@@ -579,20 +585,28 @@ function nextContentIndex(lines: readonly YamlLine[], start: number): number {
   return index;
 }
 
-function readBlockScalar(
+function joinFoldedScalarLines(collected: ReadonlyArray<string | null>): string {
+  const parts: string[] = [];
+  for (const entry of collected) {
+    if (entry === null) {
+      parts.push("\n");
+      continue;
+    }
+    if (parts.length > 0 && parts[parts.length - 1] !== "\n") parts.push(" ");
+    parts.push(entry);
+  }
+  return parts.join("");
+}
+
+function collectBlockScalarLines(
   lines: readonly YamlLine[],
   start: number,
   parentIndent: number,
-  indicator: string,
-): [string, number] {
-  const match = BLOCK_SCALAR_HEADER.exec(indicator);
-  const folded = match?.[1] === ">";
-  const chomp = match?.[2] ?? match?.[5] ?? "";
-  const explicitIndent = match?.[3] ?? match?.[4];
+  explicitIndent: string | undefined,
+): { collected: Array<string | null>; nextIndex: number; trailingBlankCount: number } {
   const collected: Array<string | null> = [];
   let index = start;
   let blockIndent: number | null = explicitIndent ? parentIndent + Number.parseInt(explicitIndent, 10) : null;
-
   while (index < lines.length) {
     const line = lines[index]!;
     if (line.raw.trim().length === 0) {
@@ -602,37 +616,92 @@ function readBlockScalar(
     }
     const rawIndent = line.raw.length - line.raw.trimStart().length;
     if (rawIndent <= parentIndent) break;
-    if (blockIndent === null) blockIndent = rawIndent;
+    blockIndent ??= rawIndent;
     collected.push(line.raw.slice(Math.min(blockIndent, line.raw.length)));
     index += 1;
   }
-
   let trailingBlankCount = 0;
   while (collected.length > 0 && collected[collected.length - 1] === null) {
     collected.pop();
     trailingBlankCount += 1;
   }
+  return { collected, nextIndex: index, trailingBlankCount };
+}
 
-  let body: string;
-  if (folded) {
-    const parts: string[] = [];
-    for (let i = 0; i < collected.length; i += 1) {
-      const entry = collected[i];
-      if (entry === null) {
-        parts.push("\n");
-      } else {
-        if (parts.length > 0 && parts[parts.length - 1] !== "\n") parts.push(" ");
-        parts.push(entry);
-      }
-    }
-    body = parts.join("");
-  } else {
-    body = collected.map((entry) => entry ?? "").join("\n");
+function readBlockScalar(
+  lines: readonly YamlLine[],
+  start: number,
+  parentIndent: number,
+  indicator: string,
+): [string, number] {
+  const match = BLOCK_SCALAR_HEADER.exec(indicator);
+  const folded = match?.[1] === ">";
+  const chomp = match?.[2] ?? match?.[5] ?? "";
+  const { collected, nextIndex, trailingBlankCount } = collectBlockScalarLines(
+    lines,
+    start,
+    parentIndent,
+    match?.[3] ?? match?.[4],
+  );
+  const body = folded ? joinFoldedScalarLines(collected) : collected.map((entry) => entry ?? "").join("\n");
+  if (chomp === "-") return [body, nextIndex];
+  if (chomp === "+") return [`${body}\n${"\n".repeat(trailingBlankCount)}`, nextIndex];
+  return [collected.length > 0 ? `${body}\n` : "", nextIndex];
+}
+
+function parseSequenceMappingValue(
+  lines: readonly YamlLine[],
+  start: number,
+  itemIndent: number,
+  val: string,
+): [unknown, number] {
+  if (isBlockScalarHeader(val)) return readBlockScalar(lines, start, itemIndent, val);
+  if (val !== "") return [parseYamlScalar(val), start];
+  const lookahead = nextContentIndex(lines, start);
+  const nextLine = lookahead < lines.length ? lines[lookahead]! : null;
+  const hasNested = nextLine !== null && (
+    nextLine.indent > itemIndent || (nextLine.indent === itemIndent && isSequenceLine(nextLine.text))
+  );
+  return hasNested ? parseYamlBlock(lines, lookahead, nextLine.indent) : [null, start];
+}
+
+function parseSequenceItem(
+  lines: readonly YamlLine[],
+  index: number,
+  seqIndent: number,
+  remainder: string,
+): [unknown, number] {
+  if (remainder === "") return parseYamlBlock(lines, index + 1, seqIndent + 1);
+  if (isBlockScalarHeader(remainder)) return readBlockScalar(lines, index + 1, seqIndent, remainder);
+  const kv = splitKeyValue(remainder);
+  if (!kv) return [parseYamlScalar(remainder), index + 1];
+  const [key, val] = kv;
+  const itemIndent = seqIndent + 2;
+  const [parsedVal, afterVal] = parseSequenceMappingValue(lines, index + 1, itemIndent, val);
+  const obj: Record<string, unknown> = { [key]: parsedVal };
+  const restIndex = nextContentIndex(lines, afterVal);
+  if (restIndex < lines.length && lines[restIndex]!.indent >= itemIndent) {
+    const [rest, nextIdx] = parseYamlMapping(lines, restIndex, itemIndent);
+    Object.assign(obj, rest);
+    return [obj, nextIdx];
   }
+  return [obj, afterVal];
+}
 
-  if (chomp === "-") return [body, index];
-  if (chomp === "+") return [`${body}\n${"\n".repeat(trailingBlankCount)}`, index];
-  return [collected.length > 0 ? `${body}\n` : "", index];
+function parseYamlSequence(lines: readonly YamlLine[], firstIndex: number, seqIndent: number): [unknown[], number] {
+  const arr: unknown[] = [];
+  let index = firstIndex;
+  while (index < lines.length) {
+    index = nextContentIndex(lines, index);
+    if (index >= lines.length) break;
+    const line = lines[index]!;
+    if (line.indent !== seqIndent || !isSequenceLine(line.text)) break;
+    const remainder = line.text === "-" ? "" : line.text.slice(2).trim();
+    const [item, nextIndex] = parseSequenceItem(lines, index, seqIndent, remainder);
+    arr.push(item);
+    index = nextIndex;
+  }
+  return [arr, index];
 }
 
 function parseYamlBlock(lines: readonly YamlLine[], start: number, minIndent: number): [unknown, number] {
@@ -640,72 +709,9 @@ function parseYamlBlock(lines: readonly YamlLine[], start: number, minIndent: nu
   if (firstIndex >= lines.length) return [null, firstIndex];
   const first = lines[firstIndex]!;
   if (first.indent < minIndent) return [null, firstIndex];
-
-  if (isSequenceLine(first.text)) {
-    const arr: unknown[] = [];
-    let index = firstIndex;
-    const seqIndent = first.indent;
-    while (index < lines.length) {
-      index = nextContentIndex(lines, index);
-      if (index >= lines.length) break;
-      const line = lines[index]!;
-      if (line.indent < seqIndent) break;
-      if (line.indent !== seqIndent || !isSequenceLine(line.text)) break;
-      const remainder = line.text === "-" ? "" : line.text.slice(2).trim();
-      if (remainder === "") {
-        index += 1;
-        const [item, nextIndex] = parseYamlBlock(lines, index, seqIndent + 1);
-        arr.push(item);
-        index = nextIndex;
-      } else if (isBlockScalarHeader(remainder)) {
-        index += 1;
-        const [scalar, nextIndex] = readBlockScalar(lines, index, seqIndent, remainder);
-        arr.push(scalar);
-        index = nextIndex;
-      } else {
-        const kv = splitKeyValue(remainder);
-        if (kv) {
-          const obj: Record<string, unknown> = {};
-          const [key, val] = kv;
-          const itemIndent = seqIndent + 2;
-          index += 1;
-          if (isBlockScalarHeader(val)) {
-            const [scalar, nextIdx] = readBlockScalar(lines, index, itemIndent, val);
-            obj[key] = scalar;
-            index = nextIdx;
-          } else if (val === "") {
-            const lookahead = nextContentIndex(lines, index);
-            if (
-              lookahead < lines.length &&
-              (lines[lookahead]!.indent > itemIndent ||
-                (lines[lookahead]!.indent === itemIndent && isSequenceLine(lines[lookahead]!.text)))
-            ) {
-              const [nested, nextIdx] = parseYamlBlock(lines, lookahead, lines[lookahead]!.indent);
-              obj[key] = nested;
-              index = nextIdx;
-            } else {
-              obj[key] = null;
-            }
-          } else {
-            obj[key] = parseYamlScalar(val);
-          }
-          const restIndex = nextContentIndex(lines, index);
-          if (restIndex < lines.length && lines[restIndex]!.indent >= itemIndent) {
-            const [rest, nextIdx] = parseYamlMapping(lines, restIndex, itemIndent);
-            Object.assign(obj, rest);
-            index = nextIdx;
-          }
-          arr.push(obj);
-        } else {
-          arr.push(parseYamlScalar(remainder));
-          index += 1;
-        }
-      }
-    }
-    return [arr, index];
-  }
-
-  return parseYamlMapping(lines, firstIndex, first.indent);
+  return isSequenceLine(first.text)
+    ? parseYamlSequence(lines, firstIndex, first.indent)
+    : parseYamlMapping(lines, firstIndex, first.indent);
 }
 
 function parseYamlMapping(
@@ -881,56 +887,57 @@ export function createK8sResourceInformer<T extends K8sObject>(
     }
   };
 
+  const applyWatchEvent = (event: K8sWatchEvent<T>, markRelist: () => void) => {
+    if (event.type === "ERROR") {
+      const statusObj = event.object as unknown as { code?: number };
+      if (statusObj?.code === 410) markRelist();
+      return;
+    }
+    const obj = event.object;
+    if (obj?.metadata?.resourceVersion) resourceVersion = obj.metadata.resourceVersion;
+    if (event.type === "BOOKMARK") return;
+    const name = obj?.metadata?.name;
+    if (!name) return;
+    if (event.type === "DELETED") items.delete(name);
+    else items.set(name, obj);
+    emit(event);
+  };
+
+  const syncFromList = async (): Promise<boolean> => {
+    const listed = await opts.client.list<T>(opts.path, opts.query, abortController.signal);
+    if (abortController.signal.aborted) return false;
+    items.clear();
+    for (const item of listed.items) {
+      if (item?.metadata?.name) items.set(item.metadata.name, item);
+    }
+    resourceVersion = listed.metadata?.resourceVersion ?? "";
+    if (!synced) {
+      synced = true;
+      resolveSync();
+    }
+    return true;
+  };
+
+  const watchUntilRelist = async (): Promise<void> => {
+    while (!abortController.signal.aborted) {
+      let needsRelist = false;
+      await opts.client.watch<T>(
+        opts.path,
+        { ...(opts.query ?? {}), ...(resourceVersion ? { resourceVersion } : {}), allowWatchBookmarks: "true" },
+        (event) => applyWatchEvent(event, () => { needsRelist = true; }),
+        abortController.signal,
+      );
+      if (needsRelist) return;
+    }
+  };
+
   const run = async () => {
     let retryMs = initialRetryMs;
     while (!abortController.signal.aborted) {
       try {
-        const listed = await opts.client.list<T>(opts.path, opts.query, abortController.signal);
-        if (abortController.signal.aborted) return;
-        items.clear();
-        for (const item of listed.items) {
-          if (item?.metadata?.name) items.set(item.metadata.name, item);
-        }
-        resourceVersion = listed.metadata?.resourceVersion ?? "";
-        if (!synced) {
-          synced = true;
-          resolveSync();
-        }
+        if (!await syncFromList()) return;
         retryMs = initialRetryMs;
-
-        while (!abortController.signal.aborted) {
-          let needsRelist = false;
-          await opts.client.watch<T>(
-            opts.path,
-            {
-              ...(opts.query ?? {}),
-              ...(resourceVersion ? { resourceVersion } : {}),
-              allowWatchBookmarks: "true",
-            },
-            (event) => {
-              if (event.type === "ERROR") {
-                const statusObj = event.object as unknown as { code?: number };
-                if (statusObj?.code === 410) needsRelist = true;
-                return;
-              }
-              const obj = event.object;
-              if (obj?.metadata?.resourceVersion) {
-                resourceVersion = obj.metadata.resourceVersion;
-              }
-              if (event.type === "BOOKMARK") return;
-              const name = obj?.metadata?.name;
-              if (!name) return;
-              if (event.type === "DELETED") {
-                items.delete(name);
-              } else {
-                items.set(name, obj);
-              }
-              emit(event);
-            },
-            abortController.signal,
-          );
-          if (needsRelist) break;
-        }
+        await watchUntilRelist();
       } catch (error) {
         if (abortController.signal.aborted) return;
         if (error instanceof K8sApiError && error.statusCode === 410) {
@@ -990,15 +997,24 @@ export interface DecodedHelmRelease {
   readonly manifest: string;
 }
 
+function isGzipBuffer(buf: Buffer): boolean {
+  return buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
+}
+
+function asPlainObject(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+
 export function decodeHelmReleaseSecret(secret: K8sObject): DecodedHelmRelease | null {
   const data = secret.data as Record<string, unknown> | undefined;
   const raw = data?.release;
   if (typeof raw !== "string" || raw.length === 0) return null;
   try {
     const outer = Buffer.from(raw, "base64");
-    const isGzip = (buf: Buffer) => buf.length >= 2 && buf[0] === 0x1f && buf[1] === 0x8b;
-    const gzipped = isGzip(outer) ? outer : Buffer.from(outer.toString("utf8"), "base64");
-    const jsonBuffer = isGzip(gzipped) ? gunzipSync(gzipped) : gzipped;
+    const gzipped = isGzipBuffer(outer) ? outer : Buffer.from(outer.toString("utf8"), "base64");
+    const jsonBuffer = isGzipBuffer(gzipped) ? gunzipSync(gzipped) : gzipped;
     const parsed = JSON.parse(jsonBuffer.toString("utf8")) as {
       name?: unknown;
       version?: unknown;
@@ -1010,15 +1026,11 @@ export function decodeHelmReleaseSecret(secret: K8sObject): DecodedHelmRelease |
     const status = typeof parsed.info?.status === "string"
       ? parsed.info.status
       : (secret.metadata.labels?.status ?? "unknown");
-    const config =
-      parsed.config !== null && typeof parsed.config === "object" && !Array.isArray(parsed.config)
-        ? (parsed.config as Record<string, unknown>)
-        : {};
     return {
       name: parsed.name,
       version: parsed.version,
       status,
-      config,
+      config: asPlainObject(parsed.config),
       manifest: typeof parsed.manifest === "string" ? parsed.manifest : "",
     };
   } catch {

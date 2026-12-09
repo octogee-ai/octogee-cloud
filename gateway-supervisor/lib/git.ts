@@ -1252,7 +1252,7 @@ export async function cloneProjectRepo(
     slug,
     projectSlug,
     dest,
-    { giteaRepoName, giteaRepoId },
+    { giteaRepoName, giteaRepoId: opts.giteaRepoId },
     opts.gitExec ?? gitExec,
     opts.prepareRepository ?? setRepoSshCommand,
   );

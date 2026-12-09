@@ -490,9 +490,14 @@ describe("decodeHelmReleaseSecret", () => {
       watch: async (req) => {
         if (!req.path.endsWith("/secrets")) {
           return {
-            lines: (async function* () {
-              await new Promise<void>((resolve) => req.signal?.addEventListener("abort", () => resolve(), { once: true }));
-            })(),
+            lines: {
+              [Symbol.asyncIterator]: () => ({
+                next: async () => {
+                  await new Promise<void>((resolve) => req.signal?.addEventListener("abort", () => resolve(), { once: true }));
+                  return { done: true as const, value: undefined };
+                },
+              }),
+            },
             close: () => {},
           };
         }

@@ -71,6 +71,18 @@ async function retainCheckoutStaging(stageDir: string): Promise<void> {
   }
 }
 
+function shouldPruneBaselineEntry(
+  relative: string,
+  mountMarker: string,
+  stagedEntries: ReadonlySet<string>,
+  preservedPrefixes: readonly string[],
+): boolean {
+  if (preservedPrefixes.some((prefix) => relative.startsWith(prefix))) return false;
+  if (relative === mountMarker) return false;
+  if (relative.endsWith("/") && mountMarker.startsWith(relative)) return false;
+  return !stagedEntries.has(relative);
+}
+
 export async function copyStageToOpenClaw(
   stageDir: string,
   importDir: string,
@@ -79,12 +91,10 @@ export async function copyStageToOpenClaw(
 ): Promise<void> {
   const { baselineEntries, deferAgentState, stagedEntries, preserveWorkspaceEntries } = options;
   const mountMarker = path.join("customers", slug, ".system", ".mounted");
-  const workspacePrefix = `customers/${slug}/`;
-  const gitMetadataPrefix = `${GIT_METADATA_DIR}/${slug}/`;
+  const preservedPrefixes = preserveWorkspaceEntries ? [`customers/${slug}/`, `${GIT_METADATA_DIR}/${slug}/`] : [];
   if (baselineEntries) {
     for (const relative of baselineEntries) {
-      if (preserveWorkspaceEntries && (relative.startsWith(workspacePrefix) || relative.startsWith(gitMetadataPrefix))) continue;
-      if (relative !== mountMarker && !(relative.endsWith("/") && mountMarker.startsWith(relative)) && !stagedEntries.has(relative)) {
+      if (shouldPruneBaselineEntry(relative, mountMarker, stagedEntries, preservedPrefixes)) {
         await fs.rm(path.join(importDir, relative), { recursive: true, force: true });
       }
     }

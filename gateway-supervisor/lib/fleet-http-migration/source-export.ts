@@ -64,6 +64,18 @@ import {
 const migrationWarningLogger = createServiceLogger("provisioner");
 const GIT_METADATA_DIR = "git-metadata";
 
+function quiesceOptionsForRequest(
+  body: QuiesceRequestBody,
+): { stopMattermost: boolean; schedulerMigrationId?: string; retainNonportable?: boolean } | undefined {
+  if (body.stopMattermost === false) return { stopMattermost: false };
+  if (body.schedulerHandoff !== true) return undefined;
+  return {
+    stopMattermost: true,
+    schedulerMigrationId: body.schedulerMigrationId ?? body.migrationId,
+    ...(body.retainNonportable === true ? { retainNonportable: true } : {}),
+  };
+}
+
 export function createQuiesceHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
   return (req, res, _next) => withLogContext({}, async () => {
@@ -77,15 +89,7 @@ export function createQuiesceHandler(deps: MigrationHandlerDeps): RequestHandler
         res.status(200).json({ migrationId: body.migrationId, slug: body.slug, drained: false, runningCount: voice.activeCalls });
         return;
       }
-      let options: { stopMattermost: boolean; schedulerMigrationId?: string; retainNonportable?: boolean } | undefined;
-      if (body.stopMattermost === false) options = { stopMattermost: false };
-      else if (body.schedulerHandoff === true) {
-        options = {
-          stopMattermost: true,
-          schedulerMigrationId: body.schedulerMigrationId ?? body.migrationId,
-          ...(body.retainNonportable === true ? { retainNonportable: true } : {}),
-        };
-      }
+      const options = quiesceOptionsForRequest(body);
       const result = options
         ? await deps.adapter.quiesceUser(body.slug, body.timeoutMs ?? 60_000, options)
         : await deps.adapter.quiesceUser(body.slug, body.timeoutMs ?? 60_000);
@@ -115,75 +119,86 @@ function logFlushResult(ok: boolean, log: (message: string, fields?: LogContext)
   (ok ? dlog : log)(`${ok ? "🟢" : "🔴"} [migration-http] flush ${message}`);
 }
 
+type AnchorFlushRequestBody = FlushGatewayRequestBody & {
+  anchorOnly?: boolean;
+  expectedWorkspaceCommit?: string;
+  expectedProjectCommits?: Record<string, string>;
+};
+
+function matchAnchorForFlush(
+  anchor: CleanWorkspaceAnchor | null,
+  body: AnchorFlushRequestBody,
+): { commit: string; projectCommits: Record<string, string> } | null {
+  if (!anchor) return null;
+  const expectedProjects = validProjectCommits(body.expectedProjectCommits);
+  const actualProjects = validProjectCommits(anchor.projectCommits);
+  if (expectedProjects === undefined || actualProjects === undefined) return null;
+  if (body.expectedWorkspaceCommit !== undefined && anchor.commit !== body.expectedWorkspaceCommit) return null;
+  if (body.expectedProjectCommits !== undefined && !sameProjectCommits(actualProjects, expectedProjects)) return null;
+  return { commit: anchor.commit, projectCommits: actualProjects };
+}
+
+async function tryAnchorOnlyFlush(
+  deps: MigrationHandlerDeps,
+  body: AnchorFlushRequestBody,
+): Promise<(FlushGatewayResponse & { anchorOnly: true; workspaceAnchorCommit: string; workspaceAnchorProjectCommits?: Record<string, string> }) | null> {
+  const startedAt = Date.now();
+  const matched = matchAnchorForFlush(await resolveCleanWorkspaceAnchor(deps, body.slug), body);
+  if (!matched) return null;
+  const isShared = deps.adapter.isIsolatedGateway?.() === false;
+  const cleanSystemCommit = !isShared && deps.readCleanSystemConfigCommit
+    ? await deps.readCleanSystemConfigCommit(body.slug)
+    : null;
+  if (!isShared && (typeof cleanSystemCommit !== "string" || !SYSTEM_CONFIG_COMMIT.test(cleanSystemCommit))) {
+    return null;
+  }
+  const durationMs = Math.max(0, Date.now() - startedAt);
+  return {
+    migrationId: body.migrationId,
+    slug: body.slug,
+    ok: true,
+    durationMs,
+    steps: [{ name: "anchor-only-workspace", status: "done", durationMs }],
+    ...(cleanSystemCommit ? { systemConfigCommit: cleanSystemCommit } : {}),
+    anchorOnly: true,
+    workspaceAnchorCommit: matched.commit,
+    ...(Object.keys(matched.projectCommits).length > 0 ? { workspaceAnchorProjectCommits: matched.projectCommits } : {}),
+  };
+}
+
+function validateFlushSystemConfigCommit(reason: string, expectedSystemConfigCommit: unknown): string | null {
+  if (reason === "migration-converge") {
+    return typeof expectedSystemConfigCommit === "string" && SYSTEM_CONFIG_COMMIT.test(expectedSystemConfigCommit)
+      ? null
+      : "invalid expectedSystemConfigCommit";
+  }
+  return expectedSystemConfigCommit !== undefined ? "unexpected expectedSystemConfigCommit" : null;
+}
+
 export function createFlushHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
   return (req, res, _next) => withLogContext({}, async () => {
-    const body = parseAndVerifyJsonBody<FlushGatewayRequestBody & {
-      anchorOnly?: boolean;
-      expectedWorkspaceCommit?: string;
-      expectedProjectCommits?: Record<string, string>;
-    }>(req, res, deps, log);
+    const body = parseAndVerifyJsonBody<AnchorFlushRequestBody>(req, res, deps, log);
     if (!body) return;
-
     if (!deps.flushLocalState) {
       res.status(501).json({ error: "flush not configured" });
       return;
     }
 
-    const reason = typeof body.reason === "string" && body.reason
-      ? body.reason
-      : "controller";
-    const expectedSystemConfigCommit = body.expectedSystemConfigCommit;
-    if (
-      reason === "migration-converge" &&
-      (typeof expectedSystemConfigCommit !== "string" ||
-        !SYSTEM_CONFIG_COMMIT.test(expectedSystemConfigCommit))
-    ) {
-      res.status(400).json({ error: "invalid expectedSystemConfigCommit" });
-      return;
-    }
-    if (reason !== "migration-converge" && expectedSystemConfigCommit !== undefined) {
-      res.status(400).json({ error: "unexpected expectedSystemConfigCommit" });
+    const reason = typeof body.reason === "string" && body.reason ? body.reason : "controller";
+    const commitError = validateFlushSystemConfigCommit(reason, body.expectedSystemConfigCommit);
+    if (commitError) {
+      res.status(400).json({ error: commitError });
       return;
     }
 
     try {
       if (reason === "migration-final" && body.anchorOnly === true) {
-        const startedAt = Date.now();
-        const anchor = await resolveCleanWorkspaceAnchor(deps, body.slug);
-        const expectedProjects = validProjectCommits(body.expectedProjectCommits);
-        const actualProjects = anchor ? validProjectCommits(anchor.projectCommits) : undefined;
-        const anchorValid = anchor !== null &&
-          expectedProjects !== undefined &&
-          actualProjects !== undefined &&
-          (body.expectedWorkspaceCommit === undefined || anchor.commit === body.expectedWorkspaceCommit) &&
-          (body.expectedProjectCommits === undefined || sameProjectCommits(actualProjects, expectedProjects));
-        if (anchorValid) {
-          const isShared = deps.adapter.isIsolatedGateway?.() === false;
-          const cleanSystemCommit = !isShared && deps.readCleanSystemConfigCommit
-            ? await deps.readCleanSystemConfigCommit(body.slug)
-            : null;
-          if (isShared || (typeof cleanSystemCommit === "string" && SYSTEM_CONFIG_COMMIT.test(cleanSystemCommit))) {
-            const durationMs = Math.max(0, Date.now() - startedAt);
-            const response: FlushGatewayResponse & {
-              anchorOnly: true;
-              workspaceAnchorCommit: string;
-              workspaceAnchorProjectCommits?: Record<string, string>;
-            } = {
-              migrationId: body.migrationId,
-              slug: body.slug,
-              ok: true,
-              durationMs,
-              steps: [{ name: "anchor-only-workspace", status: "done", durationMs }],
-              ...(cleanSystemCommit ? { systemConfigCommit: cleanSystemCommit } : {}),
-              anchorOnly: true,
-              workspaceAnchorCommit: anchor.commit,
-              ...(Object.keys(actualProjects).length > 0 ? { workspaceAnchorProjectCommits: actualProjects } : {}),
-            };
-            logFlushResult(true, log, `migrationId=${body.migrationId} slug=${body.slug} ok=true anchorOnly=true durationMs=${durationMs}`);
-            res.status(200).json(response);
-            return;
-          }
+        const anchorResponse = await tryAnchorOnlyFlush(deps, body);
+        if (anchorResponse) {
+          logFlushResult(true, log, `migrationId=${body.migrationId} slug=${body.slug} ok=true anchorOnly=true durationMs=${anchorResponse.durationMs}`);
+          res.status(200).json(anchorResponse);
+          return;
         }
       }
       const fenceGeneration = reason === "migration-converge"
@@ -194,15 +209,9 @@ export function createFlushHandler(deps: MigrationHandlerDeps): RequestHandler {
       const result = await deps.flushLocalState({
         slug: body.slug,
         reason,
-        ...(expectedSystemConfigCommit ? { expectedSystemConfigCommit } : {}),
+        ...(body.expectedSystemConfigCommit ? { expectedSystemConfigCommit: body.expectedSystemConfigCommit } : {}),
       });
-      await resumeSystemConfigWatchAfterConvergence(
-        deps,
-        body.slug,
-        reason,
-        result.ok,
-        fenceGeneration,
-      );
+      await resumeSystemConfigWatchAfterConvergence(deps, body.slug, reason, result.ok, fenceGeneration);
       const response: FlushGatewayResponse & { anchorOnly?: boolean } = {
         migrationId: body.migrationId,
         slug: body.slug,
@@ -462,15 +471,85 @@ function sourcePushConvergence(
   return { convergeSource: false, refused };
 }
 
+type AnchorPushRequestBody = PushRsyncStateRequestBody & {
+  anchorOnly?: boolean;
+  workspaceAnchorCommit?: string;
+  workspaceAnchorProjectCommits?: Record<string, string>;
+};
+
+async function applyAnchorPushFilter<S extends { path: string }>(
+  deps: MigrationHandlerDeps,
+  body: AnchorPushRequestBody,
+  sources: S[],
+  retainedPresent: boolean,
+  mode: MigrationTransferMode,
+): Promise<{
+  pushSources: S[];
+  anchorRequested: boolean;
+  anchorCommitUsed?: string;
+  anchorProjectCommitsUsed?: Record<string, string>;
+}> {
+  const anchorRequested = mode === "final" && body.anchorOnly === true;
+  const expectedProjectCommits = validProjectCommits(body.workspaceAnchorProjectCommits);
+  if (
+    !anchorRequested ||
+    retainedPresent ||
+    typeof body.workspaceAnchorCommit !== "string" ||
+    !SYSTEM_CONFIG_COMMIT.test(body.workspaceAnchorCommit) ||
+    expectedProjectCommits === undefined
+  ) {
+    return { pushSources: sources, anchorRequested };
+  }
+  const verifiedAnchor = await resolveCleanWorkspaceAnchor(deps, body.slug);
+  const verifiedProjects = verifiedAnchor ? validProjectCommits(verifiedAnchor.projectCommits) : undefined;
+  if (
+    !verifiedAnchor ||
+    verifiedAnchor.commit !== body.workspaceAnchorCommit ||
+    verifiedProjects === undefined ||
+    !sameProjectCommits(verifiedProjects, expectedProjectCommits)
+  ) {
+    return { pushSources: sources, anchorRequested };
+  }
+  const customerPath = path.join("customers", body.slug);
+  const gitMetaPath = path.join(GIT_METADATA_DIR, body.slug);
+  return {
+    pushSources: sources.filter((source) => source.path !== customerPath && source.path !== gitMetaPath),
+    anchorRequested,
+    anchorCommitUsed: verifiedAnchor.commit,
+    anchorProjectCommitsUsed: verifiedProjects,
+  };
+}
+
+function buildPushStateResponse(
+  body: AnchorPushRequestBody,
+  filtered: { anchorRequested: boolean; anchorCommitUsed?: string; anchorProjectCommitsUsed?: Record<string, string> },
+): ImportResponse & { anchorOnly?: boolean; workspaceAnchorCommit?: string; workspaceAnchorProjectCommits?: Record<string, string> } {
+  const base: ImportResponse & {
+    anchorOnly?: boolean;
+    workspaceAnchorCommit?: string;
+    workspaceAnchorProjectCommits?: Record<string, string>;
+  } = {
+    migrationId: body.migrationId,
+    slug: body.slug,
+    imported: true,
+  };
+  if (filtered.anchorCommitUsed) {
+    base.anchorOnly = true;
+    base.workspaceAnchorCommit = filtered.anchorCommitUsed;
+    if (filtered.anchorProjectCommitsUsed && Object.keys(filtered.anchorProjectCommitsUsed).length > 0) {
+      base.workspaceAnchorProjectCommits = filtered.anchorProjectCommitsUsed;
+    }
+  } else if (filtered.anchorRequested) {
+    base.anchorOnly = false;
+  }
+  return base;
+}
+
 export function createPushRsyncStateHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
   const timeoutMs = deps.pushStateTimeoutMs ?? MIGRATION_TRANSFER_TIMEOUT_MS;
   return (req, res, _next) => withLogContext({}, async () => {
-    const parsed = parseRsyncPhaseRequest<PushRsyncStateRequestBody & {
-      anchorOnly?: boolean;
-      workspaceAnchorCommit?: string;
-      workspaceAnchorProjectCommits?: Record<string, string>;
-    }>(
+    const parsed = parseRsyncPhaseRequest<AnchorPushRequestBody>(
       req,
       res,
       deps,
@@ -548,46 +627,19 @@ export function createPushRsyncStateHandler(deps: MigrationHandlerDeps): Request
       if (activationManifest.source) sources.push(activationManifest.source);
       await retained?.assertCurrent();
 
-      const anchorRequested = mode === "final" && body.anchorOnly === true;
-      let anchorCommitUsed: string | undefined;
-      let anchorProjectCommitsUsed: Record<string, string> | undefined;
-      let pushSources = sources;
-      const expectedProjectCommits = validProjectCommits(body.workspaceAnchorProjectCommits);
-      if (
-        anchorRequested &&
-        retained === null &&
-        typeof body.workspaceAnchorCommit === "string" &&
-        SYSTEM_CONFIG_COMMIT.test(body.workspaceAnchorCommit) &&
-        expectedProjectCommits !== undefined
-      ) {
-        const verifiedAnchor = await resolveCleanWorkspaceAnchor(deps, body.slug);
-        const verifiedProjects = verifiedAnchor ? validProjectCommits(verifiedAnchor.projectCommits) : undefined;
-        if (
-          verifiedAnchor &&
-          verifiedAnchor.commit === body.workspaceAnchorCommit &&
-          verifiedProjects !== undefined &&
-          sameProjectCommits(verifiedProjects, expectedProjectCommits)
-        ) {
-          const customerPath = path.join("customers", body.slug);
-          const gitMetaPath = path.join(GIT_METADATA_DIR, body.slug);
-          pushSources = sources.filter((source) => source.path !== customerPath && source.path !== gitMetaPath);
-          anchorCommitUsed = verifiedAnchor.commit;
-          anchorProjectCommitsUsed = verifiedProjects;
-        }
-      }
-
-      if (pushSources.length > 0) {
+      const filtered = await applyAnchorPushFilter(deps, body, sources, retained !== null, mode);
+      if (filtered.pushSources.length > 0) {
         const passwordFile = path.join(tmpDir, "rsync.pass");
         await fs.writeFile(passwordFile, `${transferKey}\n`, { encoding: "utf-8", mode: 0o600 });
         const certificatePath = path.join(tmpDir, "target.crt");
         await fs.writeFile(certificatePath, targetCertificatePem, { encoding: "utf-8", mode: 0o600 });
         const destination = `rsync://${transferUser}@${targetHost}/${RSYNC_IMPORT_MODULE}/`;
         dlog(
-          `[migration-rsync] push-state mode=${mode} migrationId=${body.migrationId} slug=${body.slug} paths=${pushSources.length} anchorOnly=${Boolean(anchorCommitUsed)} target=${targetHost}:${targetPort}`,
+          `[migration-rsync] push-state mode=${mode} migrationId=${body.migrationId} slug=${body.slug} paths=${filtered.pushSources.length} anchorOnly=${Boolean(filtered.anchorCommitUsed)} target=${targetHost}:${targetPort}`,
         );
         await runSpawnChecked(
           RSYNC_BIN,
-          sourceTransferRsyncArgs(pushSources, passwordFile, destination, mode),
+          sourceTransferRsyncArgs(filtered.pushSources, passwordFile, destination, mode),
           {
             timeoutMs: remainingTransferTimeout(deadline, controller.signal),
             signal: controller.signal,
@@ -599,26 +651,7 @@ export function createPushRsyncStateHandler(deps: MigrationHandlerDeps): Request
           },
         );
       }
-      const response: ImportResponse & {
-        anchorOnly?: boolean;
-        workspaceAnchorCommit?: string;
-        workspaceAnchorProjectCommits?: Record<string, string>;
-      } = {
-        migrationId: body.migrationId,
-        slug: body.slug,
-        imported: true,
-        ...(anchorCommitUsed
-          ? {
-            anchorOnly: true,
-            workspaceAnchorCommit: anchorCommitUsed,
-            ...(anchorProjectCommitsUsed && Object.keys(anchorProjectCommitsUsed).length > 0
-              ? { workspaceAnchorProjectCommits: anchorProjectCommitsUsed }
-              : {}),
-          }
-          : anchorRequested
-            ? { anchorOnly: false }
-            : {}),
-      };
+      const response = buildPushStateResponse(body, filtered);
       dlog(
         `[migration-rsync] 🟢 push-state migrationId=${body.migrationId} slug=${body.slug} target=${targetHost}:${targetPort} done`,
       );

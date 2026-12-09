@@ -6,14 +6,12 @@ import { gatewayVmPodName } from "@octogee/shared/types/glm";
 import { migrationTransferTaskId, type PlatformStateStore } from "@octogee/core/platform-state";
 import { assertTransferClaim, claimTransferTask, controllerPodIdentity, finishTransferTask, type ControllerPodIdentity, type TransferClaim } from "./migration-transfer-lease.js";
 import {
-  type FinishRsyncImportRequestBody,
   type ImportResponse,
   MIGRATION_TRANSFER_TIMEOUT_MS,
   MIGRATION_IMPORT_FINISH_TIMEOUT_MS,
   MIGRATION_TRANSFER_LEASE_MS,
   type PrepareRsyncImportRequestBody,
   type PrepareRsyncImportResponse,
-  type PushRsyncStateRequestBody,
   SIGNATURE_HEADER,
 } from "@octogee/shared/types/fleet-controller";
 import { isUserActivateOperationIdFor } from "@octogee/shared/types/isolated-operation-ids";
@@ -456,6 +454,193 @@ function createMigrationEndpointResolver(deps: {
   };
 }
 
+function buildAnchorPayload(
+  anchorRequested: boolean,
+  commit: string | undefined,
+  projectCommits: Record<string, string> | undefined,
+): Record<string, unknown> {
+  if (!anchorRequested || !commit) return {};
+  return {
+    anchorOnly: true as const,
+    workspaceAnchorCommit: commit,
+    ...(projectCommits !== undefined ? { workspaceAnchorProjectCommits: projectCommits } : {}),
+  };
+}
+
+function pushedAnchorMatchesRequest(
+  anchorRequested: boolean,
+  input: TransferInput,
+  pushed: TransferImportResponse,
+): boolean {
+  if (!anchorRequested || pushed.anchorOnly !== true || pushed.workspaceAnchorCommit !== input.workspaceAnchorCommit) {
+    return false;
+  }
+  const pushedProjects = pushed.workspaceAnchorProjectCommits ?? {};
+  const requestedProjects = input.workspaceAnchorProjectCommits ?? {};
+  const requestedKeys = Object.keys(requestedProjects);
+  return Object.keys(pushedProjects).length === requestedKeys.length &&
+    requestedKeys.every((key) => pushedProjects[key] === requestedProjects[key]);
+}
+
+async function transferRetainedState(
+  deps: RSyncMigrationTransferDeps,
+  control: <Resp>(request: {
+    transportId: string;
+    gatewayId: string;
+    pathSuffix: string;
+    migrationId: string;
+    body: Record<string, unknown>;
+    baseUrl?: string;
+  }) => Promise<Resp>,
+  runtime: {
+    runCommand: CommandRunner;
+    fetchImpl: typeof globalThis.fetch;
+    now: () => number;
+    wait: (ms: number) => Promise<void>;
+    log: (msg: string) => void;
+  },
+  input: TransferInput,
+): Promise<ImportResponse> {
+  const retainedSource = deps.retainedSource;
+  if (!retainedSource) throw new Error("retained source transport unavailable");
+  const mode = "final";
+  const measure = measureTransfer(input, runtime.now, runtime.log);
+  const toTransportId = input.toTransportId ?? input.toGatewayId;
+  const target = await resolveGatewayEndpoint({
+    namespace: deps.namespace,
+    transportId: toTransportId,
+    runCommand: runtime.runCommand,
+    requireReady: false,
+    resolveGatewayVm: deps.resolveGatewayVm,
+  });
+  const record = await measure("retained-source-export-and-transfer", input.fromGatewayId, () => retainedSource.execute({
+    target,
+    prepare: async (sourcePodIp) => {
+      const transferKey = randomBytes(32).toString("hex");
+      const prepared = await control<PrepareRsyncImportResponse>({
+        transportId: toTransportId,
+        gatewayId: input.toGatewayId,
+        pathSuffix: "/prepare-rsync-import",
+        migrationId: input.migrationId,
+        body: { migrationId: input.migrationId, slug: input.slug, rpcPhase: "prepare-rsync-import", mode, transferUser: MIGRATION_TRANSFER_USER, transferKey, sourcePodIp },
+        baseUrl: podBaseUrl(target.podIP, deps.fleetControllerPort),
+      });
+      return {
+        migrationId: input.migrationId,
+        slug: input.slug,
+        rpcPhase: "push-rsync-state",
+        mode: "final",
+        targetHost: target.podIP,
+        targetPort: prepared.port,
+        targetCertificatePem: requireTargetCertificate(prepared, target.name),
+        transferUser: MIGRATION_TRANSFER_USER,
+        transferKey,
+        includeActivationManifest: input.includeActivationManifest,
+      };
+    },
+  }));
+  if (record.targetGatewayId !== input.toGatewayId || record.targetName !== target.name || record.targetIp !== target.podIP || record.targetVm !== target.vm) {
+    throw new Error("retained transfer target changed");
+  }
+  const baseUrl = podBaseUrl(record.targetIp, deps.fleetControllerPort);
+  await retainedSource.settledTarget(target);
+  await retainedSource.assertActiveClaim();
+  if (deps.prepareAgentStores) await measure("target-agent-store-handoff", input.toGatewayId, () => deps.prepareAgentStores!(input.toGatewayId, input.slug));
+  const finished = await measure("target-import-and-activation", input.toGatewayId, () => control<ImportResponse>({
+    transportId: toTransportId,
+    gatewayId: input.toGatewayId,
+    pathSuffix: "/finish-rsync-import",
+    migrationId: input.migrationId,
+    body: { migrationId: input.migrationId, slug: input.slug, rpcPhase: "finish-rsync-import", mode },
+    baseUrl,
+  }));
+  await measure("target-readiness", input.toGatewayId, () => target.vm
+    ? waitForTargetVmReady(runtime.fetchImpl, runtime.wait, runtime.now, { name: target.name, baseUrl })
+    : waitForTargetPodReady(runtime.runCommand, deps.namespace, target.name));
+  return finished;
+}
+
+function logCompletedRsyncTransfer(
+  log: (msg: string) => void,
+  claimed: TransferClaim,
+  mode: MigrationSyncMode,
+  input: Parameters<MigrationClient["transferState"]>[0],
+  finished: TransferImportResponse,
+): void {
+  if (finished.verificationPending) {
+    log(
+      `[migration-rsync] ⚠ task=${claimed.taskId} migrationId=${input.migrationId} ` +
+      `slug=${input.slug} imported with verification pending: ${finished.verificationPending}`,
+    );
+  }
+  log(
+    `[migration-rsync] ✅ task=${claimed.taskId} mode=${mode} migrationId=${input.migrationId} slug=${input.slug}`,
+  );
+}
+
+function waitForTargetReady(params: {
+  fetchImpl: typeof globalThis.fetch;
+  wait: (ms: number) => Promise<void>;
+  now: () => number;
+  runCommand: CommandRunner;
+  namespace: string;
+  target: GatewayEndpoint;
+  baseUrl: string;
+}): Promise<void> {
+  return params.target.vm
+    ? waitForTargetVmReady(params.fetchImpl, params.wait, params.now, { name: params.target.name, baseUrl: params.baseUrl })
+    : waitForTargetPodReady(params.runCommand, params.namespace, params.target.name);
+}
+
+async function cleanupFailedRsyncTransfer(params: {
+  control: <Resp>(options: {
+    transportId: string;
+    gatewayId: string;
+    pathSuffix: string;
+    migrationId: string;
+    body: Record<string, unknown>;
+    baseUrl?: string;
+  }) => Promise<Resp>;
+  store: PlatformStateStore;
+  now: () => number;
+  log: (msg: string) => void;
+  fleetControllerPort: string;
+  toTransportId: string;
+  input: Parameters<MigrationClient["transferState"]>[0];
+  mode: MigrationSyncMode;
+  claimed: TransferClaim;
+  targetPrepareAttempted: boolean;
+  targetPod: GatewayEndpoint | undefined;
+  err: unknown;
+}): Promise<void> {
+  const { control, store, now, log, fleetControllerPort, toTransportId, input, mode, claimed, targetPrepareAttempted, targetPod, err } = params;
+  if (targetPrepareAttempted && targetPod) {
+    await control<ImportResponse>({
+      transportId: toTransportId,
+      gatewayId: input.toGatewayId,
+      pathSuffix: "/abort-rsync-import",
+      migrationId: input.migrationId,
+      body: {
+        migrationId: input.migrationId,
+        slug: input.slug,
+        rpcPhase: "abort-rsync-import",
+        transferAttemptId: claimed.attemptId,
+        mode,
+      },
+      baseUrl: podBaseUrl(targetPod.podIP, fleetControllerPort),
+    }).catch((abortErr) => {
+      log(
+        `[migration-rsync] ⚠ abort failed mode=${mode} migrationId=${input.migrationId} slug=${input.slug}: ${abortErr instanceof Error ? abortErr.message : String(abortErr)}`,
+      );
+    });
+  }
+  await finishTransferTask(store, claimed, now, err).catch((markErr) => {
+    log(
+      `[migration-rsync] ⚠ failed to mark task=${claimed.taskId} failed: ${markErr instanceof Error ? markErr.message : String(markErr)}`,
+    );
+  });
+}
+
 export function createRsyncMigrationTransfer(
   deps: RSyncMigrationTransferDeps,
 ): MigrationClient["transferState"] {
@@ -486,36 +671,14 @@ export function createRsyncMigrationTransfer(
       { ...options, path: `${pathSuffix}/${options.gatewayId}` },
     );
 
-  async function transferRetained(input: TransferInput): Promise<ImportResponse> {
-    const retainedSource = deps.retainedSource;
-    if (!retainedSource) throw new Error("retained source transport unavailable");
-    const mode = "final";
-    const measure = measureTransfer(input, now, log);
-    const toTransportId = input.toTransportId ?? input.toGatewayId;
-      const target = await resolveGatewayEndpoint({namespace:deps.namespace,transportId:toTransportId,runCommand,requireReady:false,resolveGatewayVm:deps.resolveGatewayVm});
-      const record = await measure("retained-source-export-and-transfer", input.fromGatewayId, () => retainedSource.execute({target,prepare: async sourcePodIp => {
-        const transferKey = randomBytes(32).toString("hex");
-        const prepared = await control<PrepareRsyncImportResponse>({transportId:toTransportId,gatewayId:input.toGatewayId,pathSuffix:"/prepare-rsync-import",migrationId:input.migrationId,body:{migrationId:input.migrationId,slug:input.slug,rpcPhase:"prepare-rsync-import",mode,transferUser:MIGRATION_TRANSFER_USER,transferKey,sourcePodIp},baseUrl:podBaseUrl(target.podIP,deps.fleetControllerPort)});
-        return {migrationId:input.migrationId,slug:input.slug,rpcPhase:"push-rsync-state",mode:"final",targetHost:target.podIP,targetPort:prepared.port,targetCertificatePem:requireTargetCertificate(prepared,target.name),transferUser:MIGRATION_TRANSFER_USER,transferKey,includeActivationManifest:input.includeActivationManifest};
-      }}));
-      if (record.targetGatewayId !== input.toGatewayId || record.targetName !== target.name || record.targetIp !== target.podIP || record.targetVm !== target.vm) throw new Error("retained transfer target changed");
-      const baseUrl = podBaseUrl(record.targetIp,deps.fleetControllerPort);
-      await retainedSource.settledTarget(target);
-      await retainedSource.assertActiveClaim();
-      if (deps.prepareAgentStores) await measure("target-agent-store-handoff", input.toGatewayId, () => deps.prepareAgentStores!(input.toGatewayId, input.slug));
-      const finished = await measure("target-import-and-activation", input.toGatewayId, () => control<ImportResponse>({transportId:toTransportId,gatewayId:input.toGatewayId,pathSuffix:"/finish-rsync-import",migrationId:input.migrationId,body:{migrationId:input.migrationId,slug:input.slug,rpcPhase:"finish-rsync-import",mode},baseUrl}));
-      await measure("target-readiness", input.toGatewayId, () => target.vm
-        ? waitForTargetVmReady(fetchImpl,wait,now,{name:target.name,baseUrl})
-        : waitForTargetPodReady(runCommand,deps.namespace,target.name));
-      return finished;
-  }
-
   return async (input) => {
     const mode = input.mode ?? "pre";
     const measure = measureTransfer(input, now, log);
     const fromTransportId = input.fromTransportId ?? input.fromGatewayId;
     const toTransportId = input.toTransportId ?? input.toGatewayId;
-    if (deps.retainedSource && mode === "final") return transferRetained(input);
+    if (deps.retainedSource && mode === "final") {
+      return transferRetainedState(deps, control, { runCommand, fetchImpl, now, wait, log }, input);
+    }
     const transferKey = randomBytes(32).toString("hex");
     let recoveryTarget: GatewayEndpoint | undefined;
     const resolveTarget = async () => recoveryTarget ?? resolveGatewayEndpoint({
@@ -567,13 +730,8 @@ export function createRsyncMigrationTransfer(
         `[migration-rsync] task=${claimed.taskId} attempt=${claimed.attempt} mode=${mode} ${input.fromGatewayId}/${sourcePod.name} → ${input.toGatewayId}/${targetPod.name} target=${targetPod.podIP}:${prepared.port}`,
       );
       await assertTransferClaim(deps.store, claimed);
-      const anchorRequested = mode === "final" && input.anchorOnly === true && typeof input.workspaceAnchorCommit === "string" && input.workspaceAnchorCommit.length > 0;
-      const expectedProjectCommits = input.workspaceAnchorProjectCommits;
-      const pushBody: PushRsyncStateRequestBody & {
-        anchorOnly?: true;
-        workspaceAnchorCommit?: string;
-        workspaceAnchorProjectCommits?: Record<string, string>;
-      } = {
+      const anchorRequested = mode === "final" && input.anchorOnly === true && Boolean(input.workspaceAnchorCommit);
+      const pushBody: Record<string, unknown> = {
         migrationId: input.migrationId,
         slug: input.slug,
         rpcPhase: "push-rsync-state",
@@ -584,106 +742,69 @@ export function createRsyncMigrationTransfer(
         transferUser: MIGRATION_TRANSFER_USER,
         transferKey,
         includeActivationManifest: input.includeActivationManifest,
-        ...(anchorRequested
-          ? {
-            anchorOnly: true as const,
-            workspaceAnchorCommit: input.workspaceAnchorCommit,
-            ...(expectedProjectCommits !== undefined ? { workspaceAnchorProjectCommits: expectedProjectCommits } : {}),
-          }
-          : {}),
+        ...buildAnchorPayload(anchorRequested, input.workspaceAnchorCommit, input.workspaceAnchorProjectCommits),
       };
       const pushed = await measure("source-export-and-transfer", input.fromGatewayId, () => control<TransferImportResponse>({
         transportId: fromTransportId,
         gatewayId: input.fromGatewayId,
         pathSuffix: "/push-rsync-state",
         migrationId: input.migrationId,
-        body: pushBody as unknown as Record<string, unknown>,
+        body: pushBody,
       }));
-      const pushedProjects = pushed.workspaceAnchorProjectCommits ?? {};
-      const requestedProjects = expectedProjectCommits ?? {};
-      const projectCommitsMatch = Object.keys(pushedProjects).length === Object.keys(requestedProjects).length &&
-        Object.keys(requestedProjects).every((key) => pushedProjects[key] === requestedProjects[key]);
-      const finishAnchorOnly = anchorRequested &&
-        pushed.anchorOnly === true &&
-        pushed.workspaceAnchorCommit === input.workspaceAnchorCommit &&
-        projectCommitsMatch;
+      const finishAnchorOnly = pushedAnchorMatchesRequest(anchorRequested, input, pushed);
       await assertTransferClaim(deps.store, claimed);
       if (mode === "final" && deps.prepareAgentStores) {
         await measure("target-agent-store-handoff", input.toGatewayId, () => deps.prepareAgentStores!(input.toGatewayId, input.slug));
       }
-      const finished = await measure(mode === "final" ? "target-import-and-activation" : "target-import", input.toGatewayId, () => control<TransferImportResponse>({
+      const finishLabel = mode === "final" ? "target-import-and-activation" : "target-import";
+      const finishBody: Record<string, unknown> = {
+        transferAttemptId: claimed.attemptId,
+        migrationId: input.migrationId,
+        slug: input.slug,
+        rpcPhase: "finish-rsync-import",
+        mode,
+        ...(input.preserveSource ? { preserveSource: true as const, loadStrategy: "expedited" as const } : {}),
+        ...buildAnchorPayload(finishAnchorOnly, input.workspaceAnchorCommit, input.workspaceAnchorProjectCommits),
+      };
+      const finished = await measure(finishLabel, input.toGatewayId, () => control<TransferImportResponse>({
         transportId: toTransportId,
         gatewayId: input.toGatewayId,
         pathSuffix: "/finish-rsync-import",
         migrationId: input.migrationId,
-        body: {
-          transferAttemptId: claimed.attemptId,
-          migrationId: input.migrationId,
-          slug: input.slug,
-          rpcPhase: "finish-rsync-import",
-          mode,
-          ...(input.preserveSource ? { preserveSource: true as const, loadStrategy: "expedited" as const } : {}),
-          ...(finishAnchorOnly
-            ? {
-              anchorOnly: true as const,
-              workspaceAnchorCommit: input.workspaceAnchorCommit,
-              ...(expectedProjectCommits !== undefined ? { workspaceAnchorProjectCommits: expectedProjectCommits } : {}),
-            }
-            : {}),
-        } satisfies FinishRsyncImportRequestBody & {
-          anchorOnly?: true;
-          workspaceAnchorCommit?: string;
-          workspaceAnchorProjectCommits?: Record<string, string>;
-        },
+        body: finishBody,
         baseUrl: targetBaseUrl,
       }));
       if (mode === "final") {
-        await measure("target-readiness", input.toGatewayId, () => resolvedTargetPod.vm
-          ? waitForTargetVmReady(fetchImpl, wait, now, { name: resolvedTargetPod.name, baseUrl: targetBaseUrl })
-          : waitForTargetPodReady(runCommand, deps.namespace, resolvedTargetPod.name));
+        await measure("target-readiness", input.toGatewayId, () => waitForTargetReady({
+          fetchImpl,
+          wait,
+          now,
+          runCommand,
+          namespace: deps.namespace,
+          target: resolvedTargetPod,
+          baseUrl: targetBaseUrl,
+        }));
       }
       await finishTransferTask(deps.store, claimed, now);
       if (mode === "final") endpoints.clear(input.migrationId);
-      // The target committed the import and told us which post-commit step it could
-      // not confirm. Aborting here would unmount work that landed and send the retry
-      // back into the same reload, so the state stands and the reconcile converges it.
-      if (finished.verificationPending) {
-        log(
-          `[migration-rsync] ⚠ task=${claimed.taskId} migrationId=${input.migrationId} ` +
-          `slug=${input.slug} imported with verification pending: ${finished.verificationPending}`,
-        );
-      }
-      log(
-        `[migration-rsync] ✅ task=${claimed.taskId} mode=${mode} migrationId=${input.migrationId} slug=${input.slug}`,
-      );
+      logCompletedRsyncTransfer(log, claimed, mode, input, finished);
       return finished;
     } catch (err) {
       endpoints.clear(input.migrationId);
       await assertTransferClaim(deps.store, claimed);
-      if (targetPrepareAttempted && targetPod) {
-        await control<ImportResponse>({
-          transportId: toTransportId,
-          gatewayId: input.toGatewayId,
-          pathSuffix: "/abort-rsync-import",
-          migrationId: input.migrationId,
-          body: {
-            migrationId: input.migrationId,
-            slug: input.slug,
-            rpcPhase: "abort-rsync-import",
-            transferAttemptId: claimed.attemptId,
-            mode,
-          },
-          baseUrl: podBaseUrl(targetPod.podIP, deps.fleetControllerPort),
-        }).catch((abortErr) => {
-          log(
-            `[migration-rsync] ⚠ abort failed mode=${mode} migrationId=${input.migrationId} slug=${input.slug}: ${abortErr instanceof Error ? abortErr.message : String(abortErr)}`,
-          );
-        });
-      }
-      await finishTransferTask(deps.store, claimed, now, err).catch((markErr) => {
-        log(
-          `[migration-rsync] ⚠ failed to mark task=${claimed.taskId} failed: ${markErr instanceof Error ? markErr.message : String(markErr)}`,
-        );
+      await cleanupFailedRsyncTransfer({
+        control,
+        store: deps.store,
+        now,
+        log,
+        fleetControllerPort: deps.fleetControllerPort,
+        toTransportId,
+        input,
+        mode,
+        claimed,
+        targetPrepareAttempted,
+        targetPod,
+        err,
       });
       throw err;
     }

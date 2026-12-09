@@ -307,11 +307,11 @@ describe("watchPostgres pool-level LISTEN multiplexing", () => {
     const eventsB: unknown[] = [];
 
     const subs = [
-      storeA.watch({ aggregate: "gateways", filter: {} }, { onEvent: (e) => eventsA.push(e), onError: () => {} }),
-      storeA.watch({ aggregate: "fleetRegistry", filter: {} }, { onEvent: (e) => eventsA.push(e), onError: () => {} }),
-      storeA.watch({ aggregate: "assignments", filter: {} }, { onEvent: (e) => eventsA.push(e), onError: () => {} }),
-      storeB.watch({ aggregate: "builders", filter: {} }, { onEvent: (e) => eventsB.push(e), onError: () => {} }),
-      storeB.watch({ aggregate: "operations", filter: { statuses: ["pending"] } }, { onEvent: (e) => eventsB.push(e), onError: () => {} }),
+      storeA.watch({ aggregate: "gateways", filter: {} }, { onEvent: (e) => { eventsA.push(e); }, onError: () => {} }),
+      storeA.watch({ aggregate: "fleetRegistry", filter: {} }, { onEvent: (e) => { eventsA.push(e); }, onError: () => {} }),
+      storeA.watch({ aggregate: "assignments", filter: {} }, { onEvent: (e) => { eventsA.push(e); }, onError: () => {} }),
+      storeB.watch({ aggregate: "builders", filter: {} }, { onEvent: (e) => { eventsB.push(e); }, onError: () => {} }),
+      storeB.watch({ aggregate: "operations", filter: { statuses: ["pending"] } }, { onEvent: (e) => { eventsB.push(e); }, onError: () => {} }),
     ];
 
     await vi.waitFor(() => expect(eventsA.length).toBeGreaterThanOrEqual(3));
@@ -330,12 +330,12 @@ describe("watchPostgres pool-level LISTEN multiplexing", () => {
     const { context } = makeContext(pool);
 
     const events: unknown[] = [];
-    const sub1 = watchPostgres(makeSource("gateways"), { onEvent: (e) => events.push(e), onError: () => {} }, {
+    const sub1 = watchPostgres(makeSource("gateways"), { onEvent: (e) => { events.push(e); }, onError: () => {} }, {
       context,
       timing: { ...DEFAULT_WATCH_TIMING, pollIntervalMs: 60_000 },
       onSettled: () => {},
     });
-    const sub2 = watchPostgres(makeSource("builders"), { onEvent: (e) => events.push(e), onError: () => {} }, {
+    const sub2 = watchPostgres(makeSource("builders"), { onEvent: (e) => { events.push(e); }, onError: () => {} }, {
       context,
       timing: { ...DEFAULT_WATCH_TIMING, pollIntervalMs: 60_000 },
       onSettled: () => {},

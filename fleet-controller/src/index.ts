@@ -2719,6 +2719,15 @@ async function assertNativeSharedHandoffAllowed(store: PlatformStateStore, uid: 
   if (await nativeReturnSharedStoreHandoffDenied(store, uid)) throw new Error("Held Native source remains excluded from Shared store handoff");
 }
 
+async function readOptionalSourceSecret(secretName: string) {
+  try {
+    return await readSecretWithLabels(secretName);
+  } catch (err) {
+    if (isSecretNotFound(err)) return null;
+    throw err;
+  }
+}
+
 async function createControllerRuntime(
   store: PlatformStateStore,
   createHostingCleanup: ControllerProduct["createHostingCleanup"],
@@ -2756,25 +2765,11 @@ async function createControllerRuntime(
   });
   const modelKeySecretEnsurer = createGatewayModelKeySecretEnsurer({
     runKubectl,
-    readSourceSecret: async (secretName) => {
-      try {
-        return await readSecretWithLabels(secretName);
-      } catch (err) {
-        if (isSecretNotFound(err)) return null;
-        throw err;
-      }
-    },
+    readSourceSecret: readOptionalSourceSecret,
     log,
   });
   const modelKeySourceIssuer = createGatewayModelKeySourceIssuer({
-    readSourceSecret: async (secretName) => {
-      try {
-        return await readSecretWithLabels(secretName);
-      } catch (err) {
-        if (isSecretNotFound(err)) return null;
-        throw err;
-      }
-    },
+    readSourceSecret: readOptionalSourceSecret,
     writeSourceSecret: async ({ name, value, labels }) => {
       await writeSecret({ name, value, labels });
     },

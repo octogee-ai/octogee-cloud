@@ -147,7 +147,7 @@ linuxTest.each(["available", "unavailable", "replacement", "conflict", "deletion
   const remoteUrl="http://octogee-gitea-http.octogee.svc.cluster.local:3000/alice/demo.git";
   testGit.remote=remote;testGit.remoteUrl=remoteUrl;
   git(dir,"remote","set-url","origin",remoteUrl);
-  const target:FileTarget={slug:"alice",projectSlug:"demo",provider:"gitea",org:"alice",repoName:"demo",gcsPrefix:"customers/alice/projects/demo",sudoUser:"ws-alice"};
+  const target:FileTarget={slug:"alice",projectSlug:"demo",provider:"gitea",org:"alice",repoName:"demo",repository:{kind:"unrecorded-project"},gcsPrefix:"customers/alice/projects/demo",sudoUser:"ws-alice"};
   const sha256="bc8bd51d2be39b728495aed2f94ca02435c6de88f82be92c5f4452e4be6cf3bc";
   const asset={type:"blob" as const,gcsPath:`${target.gcsPrefix}/.objects/${sha256}`,sha256,size:117,mimeType:"image/png",uploadedAt:"2026-10-16T21:14:41.904Z"};
   await editRemoteProjectAsset(target,"qa-515b-982-asset.png",asset,{

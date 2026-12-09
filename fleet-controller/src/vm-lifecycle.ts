@@ -1699,27 +1699,7 @@ async function parkExpiredCandidate(deps: VmLifecycleDeps, gatewayId: string, ca
   return stateFrom(stopped, deps.now(), "idle");
 }
 
-export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
-  const creations = vmCreations(deps);
-  const pauses = vmPauses(deps, creations);
-
-  async function recordVm(gatewayId: string, vm: GatewayVmState | null, what: string): Promise<boolean> {
-    return recordVmObservation(deps, gatewayId, { vm }, what);
-  }
-
-  async function startVm(gatewayId: string, description: GatewayVmDescription, verb: "started" | "restarted"): Promise<GatewayVmDescription> {
-    await assertNoExclusiveNativeRecoveryVmFence(gatewayId);
-    const started = await deps.vm.start(description.name, description.zone);
-    const after = (await deps.vm.describe(description.name, description.zone)) ?? description;
-    deps.log(`[vm-gateway-runtime] ${gatewayId}: ${verb} ${description.name} -> ${after.status}${started.fellBackToStandard ? " (on-demand fallback)" : ""}`);
-    return after;
-  }
-
-  async function wakeVm(gatewayId: string, description: GatewayVmDescription): Promise<GatewayVmDescription> {
-    await assertNoExclusiveNativeRecoveryVmFence(gatewayId);
-    return description.status === "SUSPENDED" ? resumeVm(deps, gatewayId, description) : startVm(gatewayId, description, "started");
-  }
-
+function createWarmStandbyManager(deps: VmLifecycleDeps) {
   let warmPoolReplenishing: Promise<{ existing: number; created: number }> | null = null;
   let warmVmSeq = 0;
 
@@ -1781,39 +1761,70 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     return warmPoolReplenishing;
   }
 
+  async function resolveClaimZones(input: CreateGatewayVmInput): Promise<string[]> {
+    if (input.retainedHome) return [input.retainedHome.zone];
+    if (input.zones.length > 1) return spreadZones(input.zones, await occupiedVmZones(deps.vm, deps.environment));
+    return [...input.zones];
+  }
+
+  async function tryClaimWarmStandby(gatewayId: string, input: CreateGatewayVmInput): Promise<GatewayVmDescription | null> {
+    if (!deps.vm.claimWarmStandby) return null;
+    const claimZones = await resolveClaimZones(input);
+    const claimed = await deps.vm.claimWarmStandby({
+      environment: deps.environment,
+      zones: claimZones,
+      machineType: input.machineType,
+      desktop: input.desktop,
+      serviceAccountEmail: input.serviceAccountEmail,
+      homeDiskSizeGb: input.homeDiskSizeGb,
+      ...(input.retainedHome ? { retainedHome: input.retainedHome } : {}),
+      ...(input.image ? { image: input.image } : {}),
+      ...(input.imageProject ? { imageProject: input.imageProject } : {}),
+      ...(input.metadata[COMPUTER_HOME_RESTORE_METADATA_KEY] === "checkpoint" ? { requireRestoreGate: true } : {}),
+      labels: input.labels,
+      metadata: input.metadata,
+    });
+    if (!claimed) return null;
+    deps.log(`[vm-gateway-runtime] ${gatewayId}: claimed warm standby ${claimed.name} in ${claimed.zone}`);
+    const image = input.metadata["gateway-image"];
+    if (image) {
+      void ensureWarmStandbyPool(image).catch((err: unknown) => {
+        deps.log(`[vm-gateway-runtime] ⚠ warm standby pool replenishment failed: ${errorMessage(err)}`);
+      });
+    }
+    return claimed;
+  }
+
+  return { ensureWarmStandbyPool, tryClaimWarmStandby };
+}
+
+export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
+  const creations = vmCreations(deps);
+  const pauses = vmPauses(deps, creations);
+
+  async function recordVm(gatewayId: string, vm: GatewayVmState | null, what: string): Promise<boolean> {
+    return recordVmObservation(deps, gatewayId, { vm }, what);
+  }
+
+  async function startVm(gatewayId: string, description: GatewayVmDescription, verb: "started" | "restarted"): Promise<GatewayVmDescription> {
+    await assertNoExclusiveNativeRecoveryVmFence(gatewayId);
+    const started = await deps.vm.start(description.name, description.zone);
+    const after = (await deps.vm.describe(description.name, description.zone)) ?? description;
+    deps.log(`[vm-gateway-runtime] ${gatewayId}: ${verb} ${description.name} -> ${after.status}${started.fellBackToStandard ? " (on-demand fallback)" : ""}`);
+    return after;
+  }
+
+  async function wakeVm(gatewayId: string, description: GatewayVmDescription): Promise<GatewayVmDescription> {
+    await assertNoExclusiveNativeRecoveryVmFence(gatewayId);
+    return description.status === "SUSPENDED" ? resumeVm(deps, gatewayId, description) : startVm(gatewayId, description, "started");
+  }
+
+  const { ensureWarmStandbyPool, tryClaimWarmStandby } = createWarmStandbyManager(deps);
+
   async function acquireVm(gatewayId: string, ownerUid: string, input: CreateGatewayVmInput): Promise<GatewayVmDescription> {
     if (input.retainedHome) await deps.vm.verifyDetachedHome(input.retainedHome, ownerUid);
-    if (deps.vm.claimWarmStandby) {
-      const claimZones = input.retainedHome
-        ? [input.retainedHome.zone]
-        : input.zones.length > 1
-          ? spreadZones(input.zones, await occupiedVmZones(deps.vm, deps.environment))
-          : [...input.zones];
-      const claimed = await deps.vm.claimWarmStandby({
-        environment: deps.environment,
-        zones: claimZones,
-        machineType: input.machineType,
-        desktop: input.desktop,
-        serviceAccountEmail: input.serviceAccountEmail,
-        homeDiskSizeGb: input.homeDiskSizeGb,
-        ...(input.retainedHome ? { retainedHome: input.retainedHome } : {}),
-        ...(input.image ? { image: input.image } : {}),
-        ...(input.imageProject ? { imageProject: input.imageProject } : {}),
-        ...(input.metadata[COMPUTER_HOME_RESTORE_METADATA_KEY] === "checkpoint" ? { requireRestoreGate: true } : {}),
-        labels: input.labels,
-        metadata: input.metadata,
-      });
-      if (claimed) {
-        deps.log(`[vm-gateway-runtime] ${gatewayId}: claimed warm standby ${claimed.name} in ${claimed.zone}`);
-        const image = input.metadata["gateway-image"];
-        if (image) {
-          void ensureWarmStandbyPool(image).catch((err: unknown) => {
-            deps.log(`[vm-gateway-runtime] ⚠ warm standby pool replenishment failed: ${errorMessage(err)}`);
-          });
-        }
-        return claimed;
-      }
-    }
+    const claimed = await tryClaimWarmStandby(gatewayId, input);
+    if (claimed) return claimed;
     throw creations.begin(gatewayId, ownerUid, input);
   }
 
