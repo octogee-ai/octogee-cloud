@@ -42,6 +42,7 @@ export class ChangeNotifier {
     await client.connect();
     await client.query("LISTEN provisioning_service_changes");
     this.client = client;
+    this.wakeAll();
   }
 
   private scheduleReconnect(): void {
@@ -58,7 +59,10 @@ export class ChangeNotifier {
   wakeAll(uid?: string): void {
     this.sequence += 1;
     if (uid) {
-      if (this.uidEpochs.size >= MAX_TRACKED_UID_EPOCHS) this.uidEpochs.clear();
+      if (this.uidEpochs.size >= MAX_TRACKED_UID_EPOCHS) {
+        this.globalWakeSequence = this.sequence;
+        this.uidEpochs.clear();
+      }
       this.uidEpochs.set(uid, this.sequence);
       for (const waiter of [...this.waiters]) {
         if (waiter.uid === undefined || waiter.uid === uid) waiter.wake();

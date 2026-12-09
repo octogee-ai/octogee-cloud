@@ -269,10 +269,12 @@ router.post("/http-token", async (req: Request, res: Response) => {
   const authorized = await requireUserAccess(req, res, slug);
   if (!authorized) return;
   res.setHeader("Cache-Control", "no-store");
+  const scopes = authorized.access === "standby" ? ["read:repository"] : ["write:repository"];
   try {
     const issued = await issueScopedGiteaHttpToken({
       slug,
       gatewayId: authorized.caller.gatewayId,
+      scopes,
       host: gitHost(),
     });
     res.json(issued);

@@ -11,8 +11,11 @@ import { mmUpdateFromChatOutputs } from "@octogee/core/provisioning-mirror";
 import { buildProvisioningContext, markProvisioningComplete, noProvisioningProjection } from "@octogee/core/provisionSteps";
 import { NO_BROKER_RECORDS, type BrokerRecords } from "../lib/broker-records.js";
 import { RecordingDocuments } from "../test-helpers/recording-documents.js";
+import { ProvisioningServiceError } from "@octogee/core/provisioning-service-client";
 import {
   createFleetBrokerRoutes,
+  createProvisioningServiceReader,
+  routeBudget,
   type ProvisionedUserReport,
   type ProvisioningServiceReader,
   type ProvisioningWait,
@@ -197,5 +200,34 @@ describe("POST /internal/fleet/set-mattermost-fields and /provisioned", () => {
 
     expect(renderAvatar).toHaveBeenCalledTimes(1);
     expect(sync).toHaveBeenCalledWith("uid-alice", expect.objectContaining({ look: DEFAULT_AGENT_LOOK }), { slug: "alice" });
+  });
+
+  it("re-lists cleanly when watchProvisionings answers 410 resource-version-expired", async () => {
+    const getProvisioning = vi.fn()
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce(RESOURCE);
+    const listProvisionings = vi.fn()
+      .mockResolvedValueOnce({ items: [], resourceVersion: "1" })
+      .mockResolvedValueOnce({ items: [], resourceVersion: "5" });
+    const watchProvisionings = vi.fn()
+      .mockRejectedValueOnce(new ProvisioningServiceError(410, "resource-version-expired", "resource version expired"));
+
+    const reader = createProvisioningServiceReader({
+      client: {
+        getProvisioning,
+        getCredential: vi.fn(async () => null),
+        listProvisionings,
+        watchProvisionings,
+      },
+    });
+
+    const result = await reader.chat("uid-alice", routeBudget(10_000));
+    expect(result).toEqual({
+      ready: true,
+      value: { slug: "alice", chat: CHAT, resource: RESOURCE },
+    });
+    expect(listProvisionings).toHaveBeenCalledTimes(2);
+    expect(watchProvisionings).toHaveBeenCalledTimes(1);
   });
 });

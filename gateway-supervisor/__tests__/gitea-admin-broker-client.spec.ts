@@ -1,11 +1,15 @@
+import { spawn } from "node:child_process";
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
 import { internalFetch } from "../lib/internal-fetch.js";
 import {
   brokeredGitHost as broker,
   clearAllCachedGiteaHttpTokens,
+  clearCachedGiteaHttpToken,
   ensureGiteaHttpToken,
+  ensureGiteaHttpTokenSync,
   getCachedGiteaHttpToken,
+  parseGiteaHttpToken,
 } from "../lib/gitea-admin-broker-client.js";
 
 vi.mock("../lib/internal-fetch.js", () => ({ internalFetch: vi.fn() }));
@@ -119,5 +123,110 @@ describe("brokeredGitHost → Gitea admin broker (HTTP short-lived bearer auth)"
     mockFetch.mockResolvedValueOnce(reply(204));
     await broker.archiveRepo({ owner: "acme", repo: "workspace" });
     expect(lastCall().url).toBe("http://octogee-api.shared-test.svc.cluster.local:3001/internal/gitea/archive-repo");
+  });
+
+  it("rejects CRLF/control chars in authorizationHeader and non-origin remoteBaseUrl in parseGiteaHttpToken", () => {
+    const valid = {
+      username: "ws-acme",
+      token: "tok-1",
+      authorizationHeader: "Basic d3MtYWNtZTp0b2stMQ==",
+      remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+      expiresAt: Date.now() + 60_000,
+    };
+    expect(parseGiteaHttpToken(valid).remoteBaseUrl).toBe("http://gitea-http.octogee.svc.cluster.local:3000");
+
+    expect(() => parseGiteaHttpToken({
+      ...valid,
+      authorizationHeader: "Basic d3MtYWNtZTp0b2stMQ==\r\nX-Injected: evil",
+    })).toThrow(/forbidden characters/);
+    expect(() => parseGiteaHttpToken({
+      ...valid,
+      authorizationHeader: "Basic d3MtYWNtZTp0b2stMQ==\n[core]",
+    })).toThrow(/forbidden characters/);
+    expect(() => parseGiteaHttpToken({
+      ...valid,
+      remoteBaseUrl: "http://gitea.test/path/not-origin",
+    })).toThrow(/origin-only/);
+    expect(() => parseGiteaHttpToken({
+      ...valid,
+      remoteBaseUrl: "http://user:pass@gitea.test",
+    })).toThrow(/origin-only/);
+    expect(() => parseGiteaHttpToken({
+      ...valid,
+      remoteBaseUrl: "file:///etc/passwd",
+    })).toThrow(/origin-only/);
+  });
+
+  it("does not re-cache an in-flight token after clearCachedGiteaHttpToken runs on unmount", async () => {
+    let resolveFetch!: (resp: Response) => void;
+    mockFetch.mockImplementationOnce(() => new Promise<Response>((resolve) => {
+      resolveFetch = resolve;
+    }));
+
+    const pending = ensureGiteaHttpToken("acme", { now: 1_700_000_000_000 });
+    clearCachedGiteaHttpToken("acme");
+    resolveFetch(reply(200, {
+      username: "ws-acme",
+      token: "stale-after-unmount",
+      authorizationHeader: "Basic d3MtYWNtZTpzdGFsZQ==",
+      remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+      expiresAt: 1_700_000_300_000,
+    }));
+
+    await pending;
+    expect(getCachedGiteaHttpToken("acme", 1_700_000_001_000)).toBeNull();
+  });
+
+  it("synchronously refreshes and caches a token from the broker when the cache is cold or expired", async () => {
+    const brokerScript = `
+      import * as http from "node:http";
+      let count = 0;
+      const server = http.createServer((req, res) => {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          count += 1;
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          const tok = "sync-tok-" + count;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            username: "ws-" + body.slug,
+            token: tok,
+            authorizationHeader: "Basic " + Buffer.from("ws-" + body.slug + ":" + tok, "utf8").toString("base64"),
+            remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+            expiresAt: Date.now() + 300000,
+          }));
+        });
+      });
+      server.listen(0, "127.0.0.1", () => {
+        process.stdout.write(String(server.address().port) + "\\n");
+      });
+    `;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", brokerScript], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const port = await new Promise<number>((resolve, reject) => {
+      let out = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        out += chunk.toString("utf8");
+        if (out.includes("\n")) resolve(Number(out.trim()));
+      });
+      child.once("error", reject);
+      child.once("exit", (code) => reject(new Error(`broker exited early: ${String(code)}`)));
+    });
+    try {
+      process.env.GITEA_ADMIN_BROKER_URL = `http://127.0.0.1:${port}`;
+      const first = ensureGiteaHttpTokenSync("acme");
+      expect(first?.token).toBe("sync-tok-1");
+      expect(getCachedGiteaHttpToken("acme")?.token).toBe("sync-tok-1");
+
+      const cached = ensureGiteaHttpTokenSync("acme");
+      expect(cached?.token).toBe("sync-tok-1");
+
+      const refreshed = ensureGiteaHttpTokenSync("acme", { forceRefresh: true });
+      expect(refreshed?.token).toBe("sync-tok-2");
+    } finally {
+      child.kill("SIGTERM");
+    }
   });
 });

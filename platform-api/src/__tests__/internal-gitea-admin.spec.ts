@@ -23,13 +23,16 @@ const mockHost = vi.hoisted(() => ({
   ensureRepo: vi.fn(async () => undefined),
   repoExists: vi.fn(async () => true),
   archiveRepo: vi.fn(async () => undefined),
-  issueHttpToken: vi.fn(async (slug: string, opts: { gatewayId: string }) => ({
-    username: `ws-${slug}`,
-    token: `tok-${opts.gatewayId}-${slug}`,
-    authorizationHeader: `Basic ${Buffer.from(`ws-${slug}:tok-${opts.gatewayId}-${slug}`, "utf8").toString("base64")}`,
-    remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
-    expiresAt: Date.now() + 300_000,
-  })),
+  issueHttpToken: vi.fn(async (slug: string, opts: { gatewayId: string; scopes?: readonly string[] }) => {
+    const scopeTag = (opts.scopes ?? ["write:repository"]).join(",");
+    return {
+      username: `ws-${slug}`,
+      token: `tok-${opts.gatewayId}-${slug}-${scopeTag}`,
+      authorizationHeader: `Basic ${Buffer.from(`ws-${slug}:tok-${opts.gatewayId}-${slug}-${scopeTag}`, "utf8").toString("base64")}`,
+      remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+      expiresAt: Date.now() + 300_000,
+    };
+  }),
 }));
 
 vi.mock("../lib/git-host.js", async (importOriginal) => {
@@ -54,6 +57,35 @@ function buildApp(options: {
     "users/uid-acme": {
       username: "acme",
       provisioning: { openclaw: { gatewayId: "shared-blue", slug: "acme" } },
+    },
+    "gateways/isolated-acme": {
+      gatewayId: "isolated-acme",
+      createdAt: 1,
+      createdBy: "test",
+      updatedAt: 1,
+      updatedBy: "test",
+      latestRelease: 1,
+      desiredRelease: 1,
+      liveRelease: 1,
+      liveRevisionId: "isolated-acme-r1",
+      trafficRevisionId: "isolated-acme-r1",
+      desiredStatus: "running",
+      roll: null,
+      configSchemaVersion: 1,
+      profile: "isolated",
+      gatewayClass: "isolated",
+      imageProfile: "isolated",
+      sizingTier: null,
+      gcpProject: null,
+      gatewayContainerSecurityContext: null,
+      serviceAccountName: null,
+      serviceAccount: null,
+      builderAccess: null,
+      ownerUid: "uid-acme",
+      builderSlug: "acme",
+      modelBrokerLimits: null,
+      preemption: null,
+      allocation: null,
     },
     "users/uid-other": {
       username: "other",
@@ -105,7 +137,7 @@ describe("internal gitea-admin routes (HTTP short-lived bearer auth + single pro
     expect(first.headers["cache-control"]).toBe("no-store");
     expect(first.body).toMatchObject({
       username: "ws-acme",
-      token: "tok-shared-blue-acme",
+      token: "tok-shared-blue-acme-write:repository",
       authorizationHeader: expect.stringMatching(/^Basic /),
       remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
       expiresAt: expect.any(Number),
@@ -118,7 +150,23 @@ describe("internal gitea-admin routes (HTTP short-lived bearer auth + single pro
 
     expect(second.body.token).toBe(first.body.token);
     expect(mockHost.issueHttpToken).toHaveBeenCalledTimes(1);
-    expect(mockHost.issueHttpToken).toHaveBeenCalledWith("acme", expect.objectContaining({ gatewayId: "shared-blue" }));
+    expect(mockHost.issueHttpToken).toHaveBeenCalledWith("acme", expect.objectContaining({
+      gatewayId: "shared-blue",
+      scopes: ["write:repository"],
+    }));
+
+    const standbyApp = buildApp({ gatewayId: "isolated-acme", podName: "octogee-gateway-isolated-acme-0" });
+    const standby = await request(standbyApp)
+      .post("/internal/gitea/http-token")
+      .send({ slug: "acme" })
+      .expect(200);
+
+    expect(standby.body.token).toBe("tok-isolated-acme-acme-read:repository");
+    expect(mockHost.issueHttpToken).toHaveBeenCalledTimes(2);
+    expect(mockHost.issueHttpToken).toHaveBeenLastCalledWith("acme", expect.objectContaining({
+      gatewayId: "isolated-acme",
+      scopes: ["read:repository"],
+    }));
   });
 
   it("refuses HTTP token issuance for a tenant not assigned to the calling gateway", async () => {

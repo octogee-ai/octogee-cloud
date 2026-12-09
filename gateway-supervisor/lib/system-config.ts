@@ -23,11 +23,11 @@ import {
   log as defaultLog,
   AGENTS_DIR,
   CUSTOMERS_DIR,
-  GIT_API_URL,
   OPENCLAW_DIR,
   TEMPLATES_DIR,
 } from "./config.js";
 import {
+  giteaHttpRemoteUrl,
   gitExec,
   setRepoSshCommand,
 } from "./git.js";
@@ -176,24 +176,27 @@ export function systemConfigPath(openclawDir = OPENCLAW_DIR): string {
 }
 
 function remoteUrl(slug: string): string {
-  const raw = (process.env.GITEA_URL?.trim() || GIT_API_URL || "http://gitea-http.octogee.svc.cluster.local:3000")
-    .replace(/\/api\/v1\/?$/u, "")
-    .replace(/\/+$/u, "");
-  return `${raw}/${encodeURIComponent(workspaceGiteaOrg(slug))}/${encodeURIComponent(systemConfigRepoName())}.git`;
+  return giteaHttpRemoteUrl(workspaceGiteaOrg(slug), systemConfigRepoName());
 }
 
 function noSshKeyPath(_slug: string): string {
   return "";
 }
 
-function cachedHttpToken(slug: string) {
+const SYSTEM_CONFIG_NETWORK_COMMANDS = new Set(["clone", "fetch", "push", "ls-remote", "pull"]);
+
+function resolveSystemConfigHttpToken(slug: string, argv: readonly string[]) {
+  const isNetwork = argv.length > 0 && SYSTEM_CONFIG_NETWORK_COMMANDS.has(argv[0]!);
+  if (isNetwork && typeof brokeredGitHost.ensureHttpTokenSync === "function") {
+    return brokeredGitHost.ensureHttpTokenSync(slug);
+  }
   return typeof brokeredGitHost.cachedHttpToken === "function" ? brokeredGitHost.cachedHttpToken(slug) : null;
 }
 
 function systemConfigGitRunner(slug: string, customGitExec?: typeof gitExec): typeof gitExec {
   if (customGitExec) return customGitExec;
   return (cwd, argv, keyPath, githubToken, giteaToken) => {
-    const token = giteaToken ?? cachedHttpToken(slug);
+    const token = giteaToken ?? resolveSystemConfigHttpToken(slug, argv);
     if (token) return gitExec(cwd, argv, keyPath, githubToken, token);
     if (githubToken !== undefined) return gitExec(cwd, argv, keyPath, githubToken);
     if (keyPath !== undefined) return gitExec(cwd, argv, keyPath);
@@ -652,7 +655,8 @@ async function ensureIdentityAndRepo(slug: string, log: (msg: string) => void): 
   if (typeof brokeredGitHost.ensureHttpToken === "function") {
     await brokeredGitHost.ensureHttpToken(slug);
   } else if (typeof brokeredGitHost.issueHttpToken === "function") {
-    await brokeredGitHost.issueHttpToken(slug);
+    const issued = await brokeredGitHost.issueHttpToken(slug);
+    brokeredGitHost.seedHttpToken?.(slug, issued);
   }
   log(`[system_config] broker ensured Gitea org/${systemConfigRepoName()} and HTTP auth for ${slug}`);
 }

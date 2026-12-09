@@ -1,8 +1,14 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { execFileSync } from "node:child_process";
 
 import type { GitRepoRole, ManagedGitHost } from "@octogee/core/git-host";
+import { isValidUsername } from "@octogee/shared/types/identity";
 import { MIGRATION_QUIESCE_TIMEOUT_MS } from "@octogee/shared/types/fleet-controller";
 
+import {
+  DEFAULT_PROJECTED_API_TOKEN_PATH,
+  K8S_SA_TOKEN_HEADER,
+} from "@octogee/core/internal-fetch";
 import { internalFetch } from "./internal-fetch.js";
 
 export interface GiteaHttpToken {
@@ -19,7 +25,9 @@ export type BrokeredGitHost = Pick<
 > & {
   issueHttpToken(slug: string): Promise<GiteaHttpToken>;
   ensureHttpToken?: (slug: string, opts?: { forceRefresh?: boolean; now?: number }) => Promise<GiteaHttpToken>;
+  ensureHttpTokenSync?: (slug: string, opts?: { forceRefresh?: boolean; now?: number; timeoutMs?: number }) => GiteaHttpToken | null;
   cachedHttpToken?: (slug: string, now?: number) => GiteaHttpToken | null;
+  seedHttpToken?: (slug: string, token: GiteaHttpToken) => void;
   clearCachedHttpToken?: (slug: string) => void;
 };
 
@@ -70,7 +78,66 @@ async function getJson(path: string): Promise<unknown> {
   return resp.json();
 }
 
-function parseGiteaHttpToken(value: unknown): GiteaHttpToken {
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/u;
+const SAFE_AUTH_HEADER_RE = /^(?:Basic|Bearer) [^\s\x00-\x1f\x7f]+$/u;
+const SYNC_HTTP_TOKEN_TIMEOUT_MS = 5_000;
+
+const SYNC_HTTP_TOKEN_FETCH_SCRIPT = `
+import { readFileSync } from "node:fs";
+const url = process.env.OCTOGEE_SYNC_GITEA_TOKEN_URL;
+const slug = process.env.OCTOGEE_SYNC_GITEA_TOKEN_SLUG;
+const timeoutMs = Number(process.env.OCTOGEE_SYNC_GITEA_TOKEN_TIMEOUT_MS || "5000");
+const tokenPath = process.env.OCTOGEE_API_SA_TOKEN_PATH || "${DEFAULT_PROJECTED_API_TOKEN_PATH}";
+const headers = { "Content-Type": "application/json" };
+try {
+  const sa = readFileSync(tokenPath, "utf8").trim();
+  if (sa) headers["${K8S_SA_TOKEN_HEADER}"] = sa;
+} catch {}
+const internalKey = process.env.INTERNAL_SERVICE_KEY || "";
+try {
+  const parsed = new URL(url);
+  if (internalKey && (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]")) {
+    headers["X-Internal-Service-Key"] = internalKey;
+  }
+} catch {}
+const resp = await fetch(url, {
+  method: "POST",
+  headers,
+  body: JSON.stringify({ slug }),
+  signal: AbortSignal.timeout(timeoutMs),
+});
+if (!resp.ok) {
+  process.stderr.write(\`status \${resp.status}\`);
+  process.exit(1);
+}
+process.stdout.write(await resp.text());
+`;
+
+function parseOriginOnlyUrl(raw: string): string {
+  if (CONTROL_CHAR_RE.test(raw)) {
+    throw new Error("gitea-broker POST /internal/gitea/http-token → remoteBaseUrl contains control characters");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("gitea-broker POST /internal/gitea/http-token → invalid remoteBaseUrl");
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.username.length > 0 ||
+    parsed.password.length > 0 ||
+    parsed.pathname !== "/" ||
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0
+  ) {
+    throw new Error("gitea-broker POST /internal/gitea/http-token → remoteBaseUrl must be an origin-only http(s) URL");
+  }
+  return parsed.origin;
+}
+
+export function parseGiteaHttpToken(value: unknown): GiteaHttpToken {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("gitea-broker POST /internal/gitea/http-token → malformed response");
   }
@@ -84,11 +151,19 @@ function parseGiteaHttpToken(value: unknown): GiteaHttpToken {
   ) {
     throw new Error("gitea-broker POST /internal/gitea/http-token → missing required token fields");
   }
+  if (
+    CONTROL_CHAR_RE.test(record.username) ||
+    CONTROL_CHAR_RE.test(record.token) ||
+    !SAFE_AUTH_HEADER_RE.test(record.authorizationHeader)
+  ) {
+    throw new Error("gitea-broker POST /internal/gitea/http-token → token field contains forbidden characters");
+  }
+  const remoteBaseUrl = parseOriginOnlyUrl(record.remoteBaseUrl);
   return {
     username: record.username,
     token: record.token,
     authorizationHeader: record.authorizationHeader,
-    remoteBaseUrl: record.remoteBaseUrl,
+    remoteBaseUrl,
     expiresAt: record.expiresAt,
   };
 }
@@ -109,6 +184,11 @@ async function requestHttpToken(slug: string): Promise<GiteaHttpToken> {
 
 const httpTokenCache = new Map<string, GiteaHttpToken>();
 const inFlightHttpTokens = new Map<string, Promise<GiteaHttpToken>>();
+const cacheGenerations = new Map<string, number>();
+
+function bumpCacheGeneration(slug: string): void {
+  cacheGenerations.set(slug, (cacheGenerations.get(slug) ?? 0) + 1);
+}
 
 export function getCachedGiteaHttpToken(slug: string, now = Date.now()): GiteaHttpToken | null {
   const cached = httpTokenCache.get(slug);
@@ -121,15 +201,20 @@ export function getCachedGiteaHttpToken(slug: string, now = Date.now()): GiteaHt
 }
 
 export function seedGiteaHttpToken(slug: string, token: GiteaHttpToken): void {
-  httpTokenCache.set(slug, token);
+  const validated = parseGiteaHttpToken(token);
+  httpTokenCache.set(slug, validated);
 }
 
 export function clearCachedGiteaHttpToken(slug: string): void {
+  bumpCacheGeneration(slug);
   httpTokenCache.delete(slug);
   inFlightHttpTokens.delete(slug);
 }
 
 export function clearAllCachedGiteaHttpTokens(): void {
+  for (const slug of new Set([...httpTokenCache.keys(), ...inFlightHttpTokens.keys()])) {
+    bumpCacheGeneration(slug);
+  }
   httpTokenCache.clear();
   inFlightHttpTokens.clear();
 }
@@ -148,13 +233,19 @@ async function resolveGiteaHttpToken(
   }
   const existing = inFlightHttpTokens.get(slug);
   if (existing) return existing;
+  const generation = cacheGenerations.get(slug) ?? 0;
   const pending = issuer(slug)
     .then((issued) => {
-      httpTokenCache.set(slug, issued);
-      return issued;
+      const validated = parseGiteaHttpToken(issued);
+      if (inFlightHttpTokens.get(slug) === pending && (cacheGenerations.get(slug) ?? 0) === generation) {
+        httpTokenCache.set(slug, validated);
+      }
+      return validated;
     })
     .finally(() => {
-      inFlightHttpTokens.delete(slug);
+      if (inFlightHttpTokens.get(slug) === pending) {
+        inFlightHttpTokens.delete(slug);
+      }
     });
   inFlightHttpTokens.set(slug, pending);
   return pending;
@@ -165,6 +256,46 @@ export async function ensureGiteaHttpToken(
   opts: { forceRefresh?: boolean; now?: number } = {},
 ): Promise<GiteaHttpToken> {
   return resolveGiteaHttpToken(slug, (s) => brokeredGitHost.issueHttpToken(s), opts);
+}
+
+function syncBrokerConfigured(): boolean {
+  return Boolean(
+    process.env.GITEA_ADMIN_BROKER_URL ||
+    process.env.GATEWAY_EDGE_INTERNAL_URL ||
+    process.env.KUBERNETES_SERVICE_HOST,
+  );
+}
+
+export function ensureGiteaHttpTokenSync(
+  slug: string,
+  opts: { forceRefresh?: boolean; now?: number; timeoutMs?: number } = {},
+): GiteaHttpToken | null {
+  if (!isValidUsername(slug)) return null;
+  const now = opts.now ?? Date.now();
+  const cached = getCachedGiteaHttpToken(slug, now);
+  if (!opts.forceRefresh && cached && now < cached.expiresAt - HTTP_TOKEN_REFRESH_MARGIN_MS) {
+    return cached;
+  }
+  if (!syncBrokerConfigured()) return cached;
+  const timeoutMs = opts.timeoutMs ?? SYNC_HTTP_TOKEN_TIMEOUT_MS;
+  try {
+    const raw = execFileSync(process.execPath, ["--input-type=module", "-e", SYNC_HTTP_TOKEN_FETCH_SCRIPT], {
+      encoding: "utf8",
+      timeout: timeoutMs + 1_000,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        OCTOGEE_SYNC_GITEA_TOKEN_URL: `${baseUrl()}/internal/gitea/http-token`,
+        OCTOGEE_SYNC_GITEA_TOKEN_SLUG: slug,
+        OCTOGEE_SYNC_GITEA_TOKEN_TIMEOUT_MS: String(timeoutMs),
+      },
+    });
+    const issued = parseGiteaHttpToken(JSON.parse(raw));
+    httpTokenCache.set(slug, issued);
+    return issued;
+  } catch {
+    return cached;
+  }
 }
 
 function ensureRepoRequest(slug: string, role: GitRepoRole): { path: string; body: Record<string, string> } {
@@ -187,7 +318,11 @@ export const brokeredGitHost: BrokeredGitHost = {
     return resolveGiteaHttpToken(slug, (s) => this.issueHttpToken(s), opts);
   },
 
+  ensureHttpTokenSync: ensureGiteaHttpTokenSync,
+
   cachedHttpToken: getCachedGiteaHttpToken,
+
+  seedHttpToken: seedGiteaHttpToken,
 
   clearCachedHttpToken: clearCachedGiteaHttpToken,
 

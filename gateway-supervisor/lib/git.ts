@@ -379,12 +379,53 @@ function cachedGiteaHttpToken(slug: string): GiteaHttpToken | null {
   return brokeredGitHost.cachedHttpToken ? brokeredGitHost.cachedHttpToken(slug) : null;
 }
 
+const GIT_NETWORK_COMMANDS = new Set(["clone", "fetch", "push", "ls-remote", "pull"]);
+
+function gitSubcommand(argv: readonly string[]): string | undefined {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "-c" || arg === "-C" || arg === "--git-dir" || arg === "--work-tree") {
+      i += 1;
+      continue;
+    }
+    if (arg.startsWith("-")) continue;
+    return arg;
+  }
+  return undefined;
+}
+
+function slugFromGiteaUrlArg(argv: readonly string[]): string | null {
+  let origin: string;
+  try {
+    origin = giteaHttpOrigin();
+  } catch {
+    return null;
+  }
+  const prefix = `${origin}/`;
+  for (const arg of argv) {
+    if (!arg.startsWith(prefix)) continue;
+    const rest = arg.slice(prefix.length);
+    const slash = rest.indexOf("/");
+    if (slash <= 0) continue;
+    const candidate = rest.slice(0, slash);
+    if (isValidUsername(candidate)) return candidate;
+  }
+  return null;
+}
+
+function ensureGiteaHttpTokenSyncForOp(slug: string): GiteaHttpToken | null {
+  if (typeof brokeredGitHost.ensureHttpTokenSync === "function") {
+    return brokeredGitHost.ensureHttpTokenSync(slug);
+  }
+  return cachedGiteaHttpToken(slug);
+}
+
 function userGitEnvironmentForRefresh(
   slug: string,
   githubToken?: string | null,
   giteaToken?: GiteaHttpToken | null,
 ): NodeJS.ProcessEnv {
-  const effectiveGiteaToken = giteaToken ?? cachedGiteaHttpToken(slug);
+  const effectiveGiteaToken = giteaToken ?? (githubToken ? null : ensureGiteaHttpTokenSyncForOp(slug));
   return {
     ...sanitizedGitProcessEnvironment(),
     ...combinedGitCredentialEnv(effectiveGiteaToken, githubToken),
@@ -826,8 +867,15 @@ export function gitExec(
       }
     }
     const userIdentity = userGitIdentity(cwd);
-    const effectiveGiteaToken = giteaToken
-      ?? (userIdentity ? cachedGiteaHttpToken(userIdentity.slug) : null);
+    const subcommand = gitSubcommand(argv);
+    const isNetwork = subcommand !== undefined && GIT_NETWORK_COMMANDS.has(subcommand);
+    const slugForAuth = userIdentity?.slug ?? (isNetwork ? slugFromGiteaUrlArg(argv) : null);
+    let effectiveGiteaToken: GiteaHttpToken | null = giteaToken ?? null;
+    if (!effectiveGiteaToken && !githubToken && slugForAuth) {
+      effectiveGiteaToken = isNetwork
+        ? ensureGiteaHttpTokenSyncForOp(slugForAuth)
+        : cachedGiteaHttpToken(slugForAuth);
+    }
     const env: Record<string, string | undefined> = {
       ...sanitizedGitProcessEnvironment(),
       ...combinedGitCredentialEnv(effectiveGiteaToken, githubToken),
@@ -1113,7 +1161,19 @@ export async function cloneProjectRepo(
   assertNonSymlinkUserWorkspacePaths(dest);
 
   if (repositoryMetadataExists(dest)) {
-    if (!existingProjectGitDir(dest)) return recoverMissingProjectGitMetadata(slug, projectSlug, dest, giteaRepoName, opts);
+    const isGiteaBacked = opts.repoSource?.provider !== "github";
+    if (!existingProjectGitDir(dest)) {
+      let giteaToken: GiteaHttpToken | null = null;
+      if (isGiteaBacked && (opts.giteaRepoId === undefined || opts.giteaRepoId === null)) {
+        try {
+          giteaToken = await ensureGiteaHttpTokenForOp(slug);
+        } catch (err) {
+          log(`⚠ [git] Cannot restore ${slug}/${projectSlug} metadata — Gitea HTTP token fetch failed: ${errMessage(err)}`);
+          return false;
+        }
+      }
+      return recoverMissingProjectGitMetadata(slug, projectSlug, dest, giteaRepoName, opts, giteaToken);
+    }
     if (!projectCheckoutMatchesSource(slug, projectSlug, giteaRepoName, opts.repoSource, giteaRepoId)) {
       if (githubCloneIsBrokered(opts.repoSource, opts.githubToken)) {
         return switchProjectCheckoutViaBroker(slug, projectSlug, dest, opts.repoSource!, opts);
@@ -1121,15 +1181,25 @@ export async function cloneProjectRepo(
       logReplacedProjectRepository(slug, projectSlug, giteaRepoName, opts);
       return replaceProjectRepoCheckout(slug, projectSlug, dest, giteaRepoName, opts);
     }
+    let giteaToken: GiteaHttpToken | null = null;
+    if (isGiteaBacked) {
+      try {
+        giteaToken = await ensureGiteaHttpTokenForOp(slug);
+      } catch (err) {
+        log(`⚠ [git] Cannot refresh ${slug}/${projectSlug} — Gitea HTTP token fetch failed: ${errMessage(err)}`);
+        return false;
+      }
+    }
     if (!restoreProjectCheckoutTree(dest, slug, {
       repoSource: opts.repoSource,
       giteaRepoName,
       giteaRepoId,
       githubToken: opts.githubToken,
+      giteaToken,
     })) return false;
     if (!projectCheckoutMatchesSource(slug, projectSlug, giteaRepoName, opts.repoSource, giteaRepoId)
       || !userRepositoryHasCanonicalRemote(dest)) return false;
-    return refreshProjectCheckout(slug, projectSlug, dest, opts);
+    return refreshProjectCheckout(slug, projectSlug, dest, opts, giteaToken);
   }
 
   if (opts.repoSource?.provider === "github") {
@@ -1218,6 +1288,7 @@ async function refreshProjectCheckout(
   projectSlug: string,
   dest: string,
   opts: CloneProjectRepoOptions,
+  giteaToken?: GiteaHttpToken | null,
 ): Promise<boolean> {
   if (!opts.refreshRemote) return true;
   const lease = await acquireProjectRefreshLease(slug, projectSlug, dest, opts);
@@ -1227,8 +1298,17 @@ async function refreshProjectCheckout(
   }
   try {
     opts.signal?.throwIfAborted();
+    let effectiveGiteaToken = giteaToken ?? null;
+    if (!effectiveGiteaToken && opts.repoSource?.provider !== "github") {
+      try {
+        effectiveGiteaToken = await ensureGiteaHttpTokenForOp(slug);
+      } catch (err) {
+        log(`⚠ [git] Cannot refresh ${slug}/${projectSlug} — Gitea HTTP token fetch failed: ${errMessage(err)}`);
+        return false;
+      }
+    }
     const run = (args: string[]) => (opts.gitExec ?? gitExec)(
-      dest, args, userSshKeyPath(slug), opts.githubToken,
+      dest, args, undefined, opts.githubToken, effectiveGiteaToken,
     );
     if (run(["fetch", "--no-tags", "origin"]) === null) return false;
     const identity = userGitIdentity(dest);
@@ -1262,9 +1342,10 @@ function recoverMissingProjectGitMetadata(
   dest: string,
   giteaRepoName: string,
   opts: CloneProjectRepoOptions,
+  giteaToken?: GiteaHttpToken | null,
 ): Promise<boolean> | boolean {
   if (opts.giteaRepoId === undefined || opts.giteaRepoId === null) {
-    return restoreMissingProjectGitMetadata(slug, projectSlug, dest, giteaRepoName, opts);
+    return restoreMissingProjectGitMetadata(slug, projectSlug, dest, giteaRepoName, opts, giteaToken);
   }
   log(`⚠ [git] PROJECT_REPOSITORY_REPLACED ${slug}/${projectSlug}: checkout metadata is missing, project repository is ${opts.giteaRepoId}; setting the checkout aside`);
   return replaceProjectRepoCheckout(slug, projectSlug, dest, giteaRepoName, { ...opts, previousMetadata: "missing" });
@@ -1276,6 +1357,7 @@ function restoreMissingProjectGitMetadata(
   dest: string,
   giteaRepoName: string,
   opts: CloneProjectRepoOptions,
+  giteaToken?: GiteaHttpToken | null,
 ): boolean {
   try {
     (opts.prepareRepository ?? setRepoSshCommand)(dest, slug, {
@@ -1283,6 +1365,7 @@ function restoreMissingProjectGitMetadata(
       giteaRepoName,
       giteaRepoId: opts.giteaRepoId ?? null,
       githubToken: opts.githubToken,
+      giteaToken,
     });
   } catch (error) {
     log(`⚠ [git] Cannot restore ${slug}/${projectSlug} metadata: ${errMessage(error)}`);
@@ -1322,13 +1405,15 @@ async function replaceProjectRepoCheckout(
   const source = opts.repoSource?.provider === "github"
     ? githubSource(opts.repoSource)
     : giteaSource(slug, giteaRepoName, opts.giteaRepoId ?? null);
-  const sshKey = source.kind === "gitea" ? userSshKeyPath(slug) : undefined;
+  let giteaToken: GiteaHttpToken | null = null;
   if (source.kind === "gitea") {
-    if (!fs.existsSync(sshKey!)) {
-      log(`⚠ [git] Cannot switch ${slug}/${projectSlug} — per-user SSH key missing`);
+    if (!(await brokeredGitHost.repoExists({ owner: workspaceGiteaOrg(slug), repo: giteaRepoName }))) return false;
+    try {
+      giteaToken = await ensureGiteaHttpTokenForOp(slug);
+    } catch (err) {
+      log(`⚠ [git] Cannot switch ${slug}/${projectSlug} — Gitea HTTP token fetch failed: ${errMessage(err)}`);
       return false;
     }
-    if (!(await brokeredGitHost.repoExists({ owner: workspaceGiteaOrg(slug), repo: giteaRepoName }))) return false;
   }
 
   const parent = path.dirname(dest);
@@ -1337,8 +1422,9 @@ async function replaceProjectRepoCheckout(
   const clone = runGit(
     parent,
     ["clone", source.remoteUrl, staging],
-    sshKey,
+    undefined,
     opts.githubToken,
+    giteaToken,
   );
   if (clone === null || !enforceWorkspaceRepoSizeLimit(staging, `${slug}/${projectSlug}`)) {
     fs.rmSync(staging, { recursive: true, force: true });
@@ -1403,6 +1489,7 @@ async function replaceProjectRepoCheckout(
       giteaRepoName,
       giteaRepoId: opts.giteaRepoId ?? null,
       githubToken: opts.githubToken,
+      giteaToken,
     });
     if (
       !projectCheckoutMatchesSource(slug, projectSlug, giteaRepoName, opts.repoSource, opts.giteaRepoId ?? null)

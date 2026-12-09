@@ -4,15 +4,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const transport = vi.hoisted(() => ({ ssh: "" }));
+const transport = vi.hoisted(() => ({ remote: "", remoteUrl: "" }));
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return {
     ...actual,
-    spawn: ((command: string, args: string[], options: Parameters<typeof actual.spawn>[2]) =>
-      actual.spawn(command, args, {
-        ...options, env: { ...options?.env, GIT_SSH_COMMAND: transport.ssh },
-      })) as typeof actual.spawn,
+    spawn: ((command: string, args: string[], options: Parameters<typeof actual.spawn>[2]) => {
+      if (command !== "/usr/bin/git" || !transport.remote || !transport.remoteUrl) {
+        return actual.spawn(command, args, options);
+      }
+      const mapped = [
+        "-c", `url.${transport.remote}.insteadOf=${transport.remoteUrl}`,
+        ...args.map((arg) => arg === "protocol.file.allow=never" ? "protocol.file.allow=always" : arg),
+      ];
+      return actual.spawn(command, mapped, options);
+    }) as typeof actual.spawn,
   };
 });
 import { commitAndPushWorkspace, gitPreparePush } from "./workspace-git.js";
@@ -77,14 +83,16 @@ async function fixture(local: unknown, extraConflict = false, localContext = tru
   git(repo, ["commit", "-m", "local duplicate upload"]);
   const localHead = git(repo, ["rev-parse", "HEAD"]);
   const remoteHead = git(remote, ["rev-parse", "main"]);
-  git(repo, ["remote", "set-url", "origin", "git@gitea:alice/orbit.git"]);
+  const giteaOrigin = "http://gitea-http.octogee.svc.cluster.local:3000";
+  const giteaUrl = `${giteaOrigin}/alice/orbit.git`;
+  git(repo, ["remote", "set-url", "origin", giteaUrl]);
   await fs.mkdir(path.dirname(metadata), { recursive: true });
   await fs.rename(path.join(repo, ".git"), metadata);
   await fs.writeFile(`${metadata}.octogee-trusted-v3`, "octogee-customer-git-v3\ngitea:orbit\n");
   await fs.writeFile(path.join(repo, ".git"), `gitdir: ${metadata}\n`);
-  transport.ssh = path.join(root, "ssh");
-  await fs.writeFile(transport.ssh, `#!/bin/sh\ncase "$2" in *receive-pack*) exec /usr/bin/git-receive-pack '${remote}';; *) exec /usr/bin/git-upload-pack '${remote}';; esac\n`);
-  await fs.chmod(transport.ssh, 0o755);
+  transport.remote = remote;
+  transport.remoteUrl = giteaUrl;
+  vi.stubEnv("GITEA_URL", giteaOrigin);
   vi.stubEnv("CUSTOMERS_DIR", path.join(root, "customers"));
   return { repo, remote, localHead, remoteHead };
 }
@@ -207,16 +215,17 @@ describe("private GitHub working branch checkpoints", () => {
     git(repo, ["remote", "add", "origin", remote]);
     git(repo, ["push", "-u", "origin", branch]);
     const base = git(repo, ["rev-parse", "HEAD"]);
-    git(repo, ["remote", "set-url", "origin", `git@gitea:alice/${remoteName}.git`]);
+    const giteaOrigin = "http://gitea-http.octogee.svc.cluster.local:3000";
+    const giteaUrl = `${giteaOrigin}/alice/${remoteName}.git`;
+    git(repo, ["remote", "set-url", "origin", giteaUrl]);
     await fs.mkdir(path.dirname(metadata), { recursive: true });
     await fs.rename(path.join(repo, ".git"), metadata);
     await fs.writeFile(`${metadata}.octogee-trusted-v3`, `octogee-customer-git-v3\ngitea:${remoteName}\n`);
     await fs.writeFile(path.join(repo, ".git"), `gitdir: ${metadata}\n`);
-    transport.ssh = path.join(root, "ssh");
-    await fs.writeFile(transport.ssh, `#!/bin/sh\ncase "$2" in *receive-pack*) exec /usr/bin/git-receive-pack '${remote}';; *) exec /usr/bin/git-upload-pack '${remote}';; esac\n`);
-    await fs.chmod(transport.ssh, 0o755);
+    transport.remote = remote;
+    transport.remoteUrl = giteaUrl;
     vi.stubEnv("CUSTOMERS_DIR", users);
-    vi.stubEnv("GIT_SSH_HOST", "gitea");
+    vi.stubEnv("GITEA_URL", giteaOrigin);
     await fs.mkdir(path.join(repo, ".files"));
     await fs.writeFile(path.join(repo, ".files/manifest.json"), "{}\n");
     await fs.mkdir(path.join(repo, ".octogee"));

@@ -139,10 +139,25 @@ export function createProvisioningServiceReader(deps: ProvisioningServiceReaderD
     const rechecked = await deps.client.getProvisioning(uid, { signal: budget.signal });
     if (rechecked !== null) return rechecked;
     let cursor = listed.resourceVersion;
+    let relistedOnExpired = false;
     while (!budget.signal.aborted) {
       const timeoutSeconds = longPollFor(budget);
       if (timeoutSeconds < 1) return null;
-      const page = await deps.client.watchProvisionings({ resourceVersion: cursor, timeoutSeconds });
+      let page: Awaited<ReturnType<NonNullable<ProvisioningServiceBridgeClient["watchProvisionings"]>>>;
+      try {
+        page = await deps.client.watchProvisionings({ resourceVersion: cursor, timeoutSeconds });
+      } catch (error) {
+        if (error instanceof ProvisioningServiceError && error.status === 410) {
+          if (relistedOnExpired) return null;
+          relistedOnExpired = true;
+          const refreshed = await deps.client.listProvisionings({ limit: 1 }, { signal: budget.signal });
+          const found = await deps.client.getProvisioning(uid, { signal: budget.signal });
+          if (found !== null) return found;
+          cursor = refreshed.resourceVersion;
+          continue;
+        }
+        throw error;
+      }
       cursor = page.resourceVersion;
       const match = page.items.find((item) => item.uid === uid);
       if (match) return match;
@@ -318,6 +333,7 @@ async function waitForMirroredState(
     const watchRequests = [
       { aggregate: "builders" as const, filter: { uid: resource.uid } },
       { aggregate: "workspaces" as const, filter: { ownerUid: resource.uid } },
+      { aggregate: "workspaceMembers" as const, filter: { workspaceSlug: resource.spec.slug, uid: resource.uid } },
       { aggregate: "workspaceChannels" as const, filter: { workspaceSlug: resource.spec.slug } },
       { aggregate: "agentIdentities" as const, filter: { uid: resource.uid } },
     ];

@@ -972,7 +972,7 @@ export async function waitForBrokerProfilesSettled(input: {
     ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   for (let attempt = 0; ; attempt += 1) {
     if ((await input.sweep()).settled) return;
-    await sleep(input.sleep ? 1_000 : nextReadinessPollDelayMs(attempt, 1_000));
+    await sleep(nextReadinessPollDelayMs(attempt, 1_000));
   }
 }
 
@@ -1069,7 +1069,7 @@ export async function waitForOpenClawHealthz(input: {
     if (deadline !== null && now() >= deadline) {
       throw new Error(`OpenClaw healthz did not answer within ${input.timeoutMs}ms`);
     }
-    await sleep(input.sleep ? 1_000 : nextReadinessPollDelayMs(attempt, 1_000));
+    await sleep(nextReadinessPollDelayMs(attempt, 1_000));
   }
 }
 

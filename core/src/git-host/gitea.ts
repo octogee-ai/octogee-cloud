@@ -20,6 +20,7 @@ import type { GitHostNaming, GitRepoRef, GitRepoRole, ManagedGitHost } from "./t
 export interface GiteaGitHostConfig {
   apiBaseUrl: string;
   token: () => string;
+  adminBasicAuth?: () => { username: string; password: string } | null;
   fetch?: typeof fetch;
   log?: (message: string) => void;
 }
@@ -502,10 +503,20 @@ const MAX_HTTP_TOKEN_TTL_MS = 15 * 60_000;
 const SAFE_GATEWAY_ID_RE = /^[A-Za-z0-9._-]{1,128}$/u;
 const MANAGED_HTTP_TOKEN_EXPIRY_RE = /^octogee-http-[a-z0-9]+-exp-(\d+)-[a-f0-9]+$/u;
 
+const MAX_HTTP_TOKEN_PAGES = 100;
+
 interface GiteaAccessTokenRecord {
   id?: number;
   name?: string;
   sha1?: string;
+}
+
+interface GiteaUserRecord {
+  prohibit_login?: boolean;
+}
+
+function basicAuthHeader(username: string, password: string): string {
+  return `Basic ${Buffer.from(`${username}:${password}`, "utf8").toString("base64")}`;
 }
 
 function clampHttpTokenTtl(ttlMs: number | undefined): number {
@@ -513,24 +524,79 @@ function clampHttpTokenTtl(ttlMs: number | undefined): number {
   return Math.min(Math.max(Math.round(ttlMs), MIN_HTTP_TOKEN_TTL_MS), MAX_HTTP_TOKEN_TTL_MS);
 }
 
+async function assertUserEligibleForHttpToken(
+  api: GiteaAdmin,
+  username: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const userResp = await api.request("GET", `/users/${username}`, undefined, signal);
+  if (!ok(userResp.status)) fail("check-http-token-user", userResp);
+  if ((userResp.json as GiteaUserRecord | null)?.prohibit_login === true) {
+    throw new Error(`gitea-admin issue-http-token refused: user ${username} is prohibited from signing in`);
+  }
+}
+
+async function resolveTokenEndpointBasicAuth(
+  api: GiteaAdmin,
+  username: string,
+  signal?: AbortSignal,
+): Promise<{ headers: Record<string, string>; ephemeral: boolean }> {
+  const adminCreds = api.config.adminBasicAuth?.();
+  if (adminCreds && adminCreds.username.length > 0 && adminCreds.password.length > 0) {
+    return {
+      headers: { Authorization: basicAuthHeader(adminCreds.username, adminCreds.password) },
+      ephemeral: false,
+    };
+  }
+  const password = randomBytes(32).toString("base64url");
+  const patched = await api.request(
+    "PATCH",
+    `/admin/users/${username}`,
+    {
+      login_name: username,
+      source_id: 0,
+      password,
+      must_change_password: false,
+    },
+    signal,
+  );
+  if (!ok(patched.status)) fail("rotate-ephemeral-password", patched);
+  return {
+    headers: { Authorization: basicAuthHeader(username, password) },
+    ephemeral: true,
+  };
+}
+
 async function pruneExpiredManagedHttpTokens(
   api: GiteaAdmin,
   username: string,
   now: number,
+  authHeaders: Record<string, string>,
   signal?: AbortSignal,
-): Promise<void> {
-  const sudoHeaders = { Sudo: username };
-  const listed = await api.request("GET", `/users/${username}/tokens`, undefined, signal, sudoHeaders);
-  if (!ok(listed.status) || !Array.isArray(listed.json)) return;
-  for (const record of listed.json as GiteaAccessTokenRecord[]) {
-    if (typeof record.id !== "number" || typeof record.name !== "string") continue;
-    const match = MANAGED_HTTP_TOKEN_EXPIRY_RE.exec(record.name);
-    if (!match) continue;
-    const expiry = Number(match[1]);
-    if (Number.isFinite(expiry) && expiry <= now) {
-      await api.request("DELETE", `/users/${username}/tokens/${record.id}`, undefined, signal, sudoHeaders).catch(() => undefined);
+): Promise<boolean> {
+  for (let page = 1; page <= MAX_HTTP_TOKEN_PAGES; page += 1) {
+    const listed = await api.request(
+      "GET",
+      `/users/${username}/tokens?limit=${GITEA_PAGE_SIZE}&page=${page}`,
+      undefined,
+      signal,
+      authHeaders,
+    );
+    if (listed.status === 401) return false;
+    if (!ok(listed.status) || !Array.isArray(listed.json)) return true;
+    const records = listed.json as GiteaAccessTokenRecord[];
+    for (const record of records) {
+      if (typeof record.id !== "number" || typeof record.name !== "string") continue;
+      const match = MANAGED_HTTP_TOKEN_EXPIRY_RE.exec(record.name);
+      if (!match) continue;
+      const expiry = Number(match[1]);
+      if (Number.isFinite(expiry) && expiry <= now) {
+        await api.request("DELETE", `/users/${username}/tokens/${record.id}`, undefined, signal, authHeaders).catch(() => undefined);
+      }
     }
+    if (records.length < GITEA_PAGE_SIZE) break;
   }
+  return true;
 }
 
 async function issueWorkspaceHttpToken(
@@ -549,30 +615,38 @@ async function issueWorkspaceHttpToken(
   const nonce = randomBytes(4).toString("hex");
   const tokenName = `octogee-http-${gwHash}-exp-${expiresAt}-${nonce}`;
   const scopes = opts.scopes && opts.scopes.length > 0 ? [...opts.scopes] : ["write:repository"];
-  const sudoHeaders = { Sudo: username };
 
-  await pruneExpiredManagedHttpTokens(api, username, now, opts.signal);
+  await assertUserEligibleForHttpToken(api, username, opts.signal);
 
-  const created = await api.request(
-    "POST",
-    `/users/${username}/tokens`,
-    { name: tokenName, scopes },
-    opts.signal,
-    sudoHeaders,
-  );
-  if (!ok(created.status)) fail("issue-http-token", created);
-  const sha1 = (created.json as GiteaAccessTokenRecord | null)?.sha1;
-  if (typeof sha1 !== "string" || sha1.length === 0) {
-    throw new Error("gitea-admin issue-http-token failed: response missing sha1");
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const { headers: authHeaders, ephemeral } = await resolveTokenEndpointBasicAuth(api, username, opts.signal);
+    const pruned = await pruneExpiredManagedHttpTokens(api, username, now, authHeaders, opts.signal);
+    if (!pruned) {
+      if (ephemeral && attempt === 0) continue;
+      fail("issue-http-token", { status: 401, json: { message: "token endpoint unauthorized" } });
+    }
+    const created = await api.request(
+      "POST",
+      `/users/${username}/tokens`,
+      { name: tokenName, scopes },
+      opts.signal,
+      authHeaders,
+    );
+    if (created.status === 401 && ephemeral && attempt === 0) continue;
+    if (!ok(created.status)) fail("issue-http-token", created);
+    const sha1 = (created.json as GiteaAccessTokenRecord | null)?.sha1;
+    if (typeof sha1 !== "string" || sha1.length === 0) {
+      throw new Error("gitea-admin issue-http-token failed: response missing sha1");
+    }
+    return {
+      username,
+      token: sha1,
+      authorizationHeader: basicAuthHeader(username, sha1),
+      remoteBaseUrl: new URL(api.config.apiBaseUrl).origin,
+      expiresAt,
+    };
   }
-  const authorizationHeader = `Basic ${Buffer.from(`${username}:${sha1}`, "utf8").toString("base64")}`;
-  return {
-    username,
-    token: sha1,
-    authorizationHeader,
-    remoteBaseUrl: new URL(api.config.apiBaseUrl).origin,
-    expiresAt,
-  };
+  throw new Error("gitea-admin issue-http-token failed: exhausted retries");
 }
 
 export function createGiteaGitHost(config: GiteaGitHostConfig): GiteaGitHost {

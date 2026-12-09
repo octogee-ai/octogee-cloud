@@ -101,4 +101,15 @@ describe("ChangeNotifier event-driven wakeups", () => {
     expect(claims).toBeGreaterThanOrEqual(2);
     expect(elapsed).toBeLessThan(200);
   });
+
+  it("preserves monotonic wakeups when uidEpochs evicts at capacity", async () => {
+    const notifier = new ChangeNotifier(stubDb(), noopLog);
+    const trackedEpoch = notifier.epochFor("u-early");
+    for (let i = 0; i < 4_100; i += 1) {
+      notifier.wakeAll(`u-fill-${i}`);
+    }
+    const started = performance.now();
+    await notifier.waitSince(trackedEpoch, 5_000, undefined, "u-early");
+    expect(performance.now() - started).toBeLessThan(100);
+  });
 });

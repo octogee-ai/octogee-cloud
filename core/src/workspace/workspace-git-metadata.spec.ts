@@ -22,12 +22,12 @@ describe("self-contained user Git metadata", () => {
     repo = path.join(root, "customers", "alice");
     metadata = path.join(root, "git-metadata", "alice", "workspace.git");
     vi.stubEnv("CUSTOMERS_DIR", path.join(root, "customers"));
-    vi.stubEnv("GIT_SSH_HOST", "gitea");
+    vi.stubEnv("GITEA_URL", "http://gitea-http.octogee.svc.cluster.local:3000");
     fs.mkdirSync(repo, { recursive: true });
     git(repo, ["init", "-b", "main"]);
     git(repo, ["config", "user.name", "Test"]);
     git(repo, ["config", "user.email", "test@octogee.test"]);
-    git(repo, ["remote", "add", "origin", "git@gitea:alice/workspace.git"]);
+    git(repo, ["remote", "add", "origin", "http://gitea-http.octogee.svc.cluster.local:3000/alice/workspace.git"]);
     fs.writeFileSync(path.join(repo, "README.md"), "local work\n");
     git(repo, ["add", "."]);
     git(repo, ["commit", "-m", "unpublished work"]);

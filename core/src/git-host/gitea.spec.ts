@@ -741,16 +741,24 @@ describe("createGiteaGitHost — managed Gitea admin operations", () => {
   });
 
   describe("issueHttpToken", () => {
-    it("mints a short-lived repository-scoped token for ws-<slug> via Sudo and prunes expired managed tokens", async () => {
+    it("checks prohibit_login, rotates an ephemeral password via admin token, authenticates /users/{u}/tokens with Basic Auth, and paginates expired pruning", async () => {
       const now = 1_700_000_000_000;
+      const page1 = Array.from({ length: 50 }, (_, idx) => ({
+        id: idx + 1,
+        name: idx === 0 ? `octogee-http-gw1-exp-${now - 10_000}-aaaa` : `user-personal-token-${idx}`,
+      }));
+      const page2 = [
+        { id: 51, name: `octogee-http-gw1-exp-${now - 5_000}-cccc` },
+        { id: 52, name: `octogee-http-gw1-exp-${now + 60_000}-bbbb` },
+      ];
       fetchMock
-        .mockResolvedValueOnce(res(200, [
-          { id: 10, name: `octogee-http-gw1-exp-${now - 10_000}-aaaa` },
-          { id: 11, name: `octogee-http-gw1-exp-${now + 60_000}-bbbb` },
-          { id: 12, name: "user-personal-token" },
-        ]))
+        .mockResolvedValueOnce(res(200, { login: "ws-alice", prohibit_login: false }))
+        .mockResolvedValueOnce(res(200, { login: "ws-alice" }))
+        .mockResolvedValueOnce(res(200, page1))
         .mockResolvedValueOnce(res(204))
-        .mockResolvedValueOnce(res(201, { id: 13, name: "octogee-http-gw1-exp-x", sha1: "tok-secret-123" }));
+        .mockResolvedValueOnce(res(200, page2))
+        .mockResolvedValueOnce(res(204))
+        .mockResolvedValueOnce(res(201, { id: 53, name: "octogee-http-gw1-exp-x", sha1: "tok-secret-123" }));
 
       const issued = await host.issueHttpToken("alice", { gatewayId: "shared-blue", ttlMs: 120_000, now });
 
@@ -761,9 +769,24 @@ describe("createGiteaGitHost — managed Gitea admin operations", () => {
         remoteBaseUrl: "http://gitea.test:3000",
         expiresAt: now + 120_000,
       });
-      expect(callsTo(fetchMock)).toEqual([
-        { method: "GET", url: `${BASE}/users/ws-alice/tokens`, body: undefined },
-        { method: "DELETE", url: `${BASE}/users/ws-alice/tokens/10`, body: undefined },
+
+      const calls = callsTo(fetchMock);
+      expect(calls).toEqual([
+        { method: "GET", url: `${BASE}/users/ws-alice`, body: undefined },
+        {
+          method: "PATCH",
+          url: `${BASE}/admin/users/ws-alice`,
+          body: {
+            login_name: "ws-alice",
+            source_id: 0,
+            password: expect.any(String),
+            must_change_password: false,
+          },
+        },
+        { method: "GET", url: `${BASE}/users/ws-alice/tokens?limit=50&page=1`, body: undefined },
+        { method: "DELETE", url: `${BASE}/users/ws-alice/tokens/1`, body: undefined },
+        { method: "GET", url: `${BASE}/users/ws-alice/tokens?limit=50&page=2`, body: undefined },
+        { method: "DELETE", url: `${BASE}/users/ws-alice/tokens/51`, body: undefined },
         {
           method: "POST",
           url: `${BASE}/users/ws-alice/tokens`,
@@ -773,10 +796,70 @@ describe("createGiteaGitHost — managed Gitea admin operations", () => {
           },
         },
       ]);
-      for (const call of fetchMock.mock.calls) {
-        expect(call[1].headers.Sudo).toBe("ws-alice");
-        expect(call[1].headers.Authorization).toBe("token admin-tok");
+
+      const rotatedPassword = (calls[1]!.body as { password: string }).password;
+      expect(rotatedPassword.length).toBeGreaterThanOrEqual(32);
+      const expectedBasic = `Basic ${Buffer.from(`ws-alice:${rotatedPassword}`, "utf8").toString("base64")}`;
+      expect(fetchMock.mock.calls[0]![1].headers.Authorization).toBe("token admin-tok");
+      expect(fetchMock.mock.calls[1]![1].headers.Authorization).toBe("token admin-tok");
+      for (const call of fetchMock.mock.calls.slice(2)) {
+        expect(call[1].headers.Authorization).toBe(expectedBasic);
+        expect(call[1].headers.Sudo).toBeUndefined();
       }
+    });
+
+    it("uses adminBasicAuth directly without rotating user passwords when configured", async () => {
+      const adminHost = createGiteaGitHost({
+        apiBaseUrl: BASE,
+        token: () => "admin-tok",
+        adminBasicAuth: () => ({ username: "octogee-admin", password: "admin-secret-password" }),
+        fetch: fetchMock as unknown as typeof fetch,
+      });
+      const now = 1_700_000_000_000;
+      fetchMock
+        .mockResolvedValueOnce(res(200, { login: "ws-alice", prohibit_login: false }))
+        .mockResolvedValueOnce(res(200, []))
+        .mockResolvedValueOnce(res(201, { id: 99, name: "octogee-http-x", sha1: "tok-admin-basic" }));
+
+      const issued = await adminHost.issueHttpToken("alice", {
+        gatewayId: "shared-blue",
+        scopes: ["read:repository"],
+        now,
+      });
+
+      expect(issued.token).toBe("tok-admin-basic");
+      const calls = callsTo(fetchMock);
+      expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
+        `GET ${BASE}/users/ws-alice`,
+        `GET ${BASE}/users/ws-alice/tokens?limit=50&page=1`,
+        `POST ${BASE}/users/ws-alice/tokens`,
+      ]);
+      const expectedAdminBasic = `Basic ${Buffer.from("octogee-admin:admin-secret-password", "utf8").toString("base64")}`;
+      expect(fetchMock.mock.calls[1]![1].headers.Authorization).toBe(expectedAdminBasic);
+      expect(fetchMock.mock.calls[2]![1].headers.Authorization).toBe(expectedAdminBasic);
+      expect((calls[2]!.body as { scopes: string[] }).scopes).toEqual(["read:repository"]);
+    });
+
+    it("refuses token issuance when the user has prohibit_login=true", async () => {
+      fetchMock.mockResolvedValueOnce(res(200, { login: "ws-alice", prohibit_login: true }));
+
+      await expect(host.issueHttpToken("alice", { gatewayId: "shared-blue" })).rejects.toThrow(/prohibited/i);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+
+    it("retries once on 401 when a concurrent replica rotates the ephemeral password", async () => {
+      const now = 1_700_000_000_000;
+      fetchMock
+        .mockResolvedValueOnce(res(200, { login: "ws-alice", prohibit_login: false }))
+        .mockResolvedValueOnce(res(200, { login: "ws-alice" }))
+        .mockResolvedValueOnce(res(200, []))
+        .mockResolvedValueOnce(res(401, { message: "user/password invalid" }))
+        .mockResolvedValueOnce(res(200, { login: "ws-alice" }))
+        .mockResolvedValueOnce(res(200, []))
+        .mockResolvedValueOnce(res(201, { id: 15, name: "tok", sha1: "tok-after-retry" }));
+
+      const issued = await host.issueHttpToken("alice", { gatewayId: "shared-blue", now });
+      expect(issued.token).toBe("tok-after-retry");
     });
 
     it("rejects an invalid gatewayId before touching Gitea", async () => {
@@ -786,6 +869,8 @@ describe("createGiteaGitHost — managed Gitea admin operations", () => {
 
     it("fails loud when Gitea omits sha1 in the token creation response", async () => {
       fetchMock
+        .mockResolvedValueOnce(res(200, { login: "ws-alice", prohibit_login: false }))
+        .mockResolvedValueOnce(res(200, { login: "ws-alice" }))
         .mockResolvedValueOnce(res(200, []))
         .mockResolvedValueOnce(res(201, { id: 14, name: "tok" }));
 

@@ -1,11 +1,13 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import * as http from "node:http";
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 
 import {
   checkCleanAndSyncedWithOrigin,
+  clearWorkspaceGiteaHttpTokenCache,
   readWorkspaceManifestAtCommit,
   gitBranches,
   gitCheckout,
@@ -16,6 +18,8 @@ import {
   gitLog,
   gitPush,
   gitStatus,
+  resolveWorkspaceGiteaHttpToken,
+  seedWorkspaceGiteaHttpToken,
   syncCleanWorkspaceToRemote,
   parseLog,
   parsePorcelain,
@@ -25,6 +29,82 @@ import {
   workspaceGitEnvironment,
   type CommitAndPushDeps,
 } from "./workspace-git.js";
+
+const GIT_HTTP_BACKEND = path.join(
+  spawnSync("/usr/bin/git", ["--exec-path"], { encoding: "utf8" }).stdout.trim(),
+  "git-http-backend",
+);
+
+async function startLocalGitHttpServer(bareRepoDir: string, requiredAuth?: string): Promise<{
+  origin: string;
+  remoteUrl: string;
+  authHeaders: Array<string | undefined>;
+  close(): Promise<void>;
+}> {
+  git(bareRepoDir, ["config", "http.receivepack", "true"]);
+  const projectRoot = path.dirname(bareRepoDir);
+  const repoPath = `/${path.basename(bareRepoDir)}`;
+  const authHeaders: Array<string | undefined> = [];
+  const server = http.createServer((req, res) => {
+    authHeaders.push(req.headers.authorization);
+    if (requiredAuth && req.headers.authorization !== requiredAuth) {
+      res.writeHead(401, { "WWW-Authenticate": 'Basic realm="git"' });
+      res.end("unauthorized");
+      return;
+    }
+    const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+    const backend = spawn(GIT_HTTP_BACKEND, [], {
+      env: {
+        ...process.env,
+        GIT_PROJECT_ROOT: projectRoot,
+        GIT_HTTP_EXPORT_ALL: "1",
+        PATH_INFO: parsed.pathname,
+        QUERY_STRING: parsed.search.slice(1),
+        REQUEST_METHOD: req.method ?? "GET",
+        CONTENT_TYPE: req.headers["content-type"] ?? "",
+        CONTENT_LENGTH: req.headers["content-length"] ?? "",
+        REMOTE_USER: "ws-alice",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    req.pipe(backend.stdin);
+    const outChunks: Buffer[] = [];
+    backend.stdout.on("data", (chunk: Buffer) => outChunks.push(chunk));
+    backend.on("close", () => {
+      const raw = Buffer.concat(outChunks);
+      const crlfSep = raw.indexOf("\r\n\r\n");
+      const lfSep = raw.indexOf("\n\n");
+      const sep = crlfSep >= 0 && (lfSep < 0 || crlfSep < lfSep) ? crlfSep : lfSep;
+      const sepLen = sep === crlfSep ? 4 : 2;
+      const headerText = sep >= 0 ? raw.subarray(0, sep).toString("utf8") : "";
+      const body = sep >= 0 ? raw.subarray(sep + sepLen) : raw;
+      let status = 200;
+      const headers: Record<string, string> = {};
+      for (const line of headerText.split(/\r?\n/)) {
+        const idx = line.indexOf(":");
+        if (idx <= 0) continue;
+        const name = line.slice(0, idx).trim();
+        const value = line.slice(idx + 1).trim();
+        if (name.toLowerCase() === "status") {
+          status = Number.parseInt(value, 10) || 200;
+        } else {
+          headers[name] = value;
+        }
+      }
+      res.writeHead(status, headers);
+      res.end(body);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as { port: number };
+  const origin = `http://127.0.0.1:${addr.port}`;
+  return {
+    origin,
+    remoteUrl: `${origin}${repoPath}`,
+    authHeaders,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
 
 const NUL = String.fromCharCode(0x00);
 const RS = String.fromCharCode(0x1e);
@@ -449,26 +529,51 @@ describe("platform-owned user Git metadata", () => {
     }
   });
 
-  it("pins workspace and project SSH to the owning user's platform key", () => {
+  it("injects host-scoped HTTP bearer auth via GIT_CONFIG env without emitting GIT_SSH_COMMAND", async () => {
     const previousUsersDir = process.env.CUSTOMERS_DIR;
+    const previousBroker = process.env.GITEA_ADMIN_BROKER_URL;
     process.env.CUSTOMERS_DIR = "/srv/openclaw/customers";
+    clearWorkspaceGiteaHttpTokenCache();
     try {
+      const bareEnv = workspaceGitEnvironment({ GIT_SSH_COMMAND: "ssh -i leaked" }, "/srv/openclaw/customers/mike");
+      expect(bareEnv.GIT_SSH_COMMAND).toBeUndefined();
+      expect(bareEnv.GIT_CONFIG_COUNT).toBeUndefined();
+
+      seedWorkspaceGiteaHttpToken("mike", {
+        username: "ws-mike",
+        token: "ephemeral-mike-tok",
+        authorizationHeader: "Basic d3MtbWlrZTplcGhlbWVyYWwtbWlrZS10b2s=",
+        remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+        expiresAt: Date.now() + 300_000,
+      });
       const workspaceEnv = workspaceGitEnvironment({}, "/srv/openclaw/customers/mike");
-      const projectEnv = workspaceGitEnvironment(
-        {},
-        "/srv/openclaw/customers/mike/projects/garden",
-      );
-      expect(workspaceEnv.GIT_SSH_COMMAND).toContain(
-        '"/srv/openclaw/customer-keys/mike/id_ed25519"',
-      );
-      expect(projectEnv.GIT_SSH_COMMAND).toContain(
-        '"/srv/openclaw/customer-keys/mike/id_ed25519"',
-      );
-      expect(projectEnv.GIT_SSH_COMMAND).not.toContain("garden/id_ed25519");
-      expect(projectEnv.GIT_SSH_COMMAND).toContain("IdentitiesOnly=yes");
+      const projectEnv = workspaceGitEnvironment({}, "/srv/openclaw/customers/mike/projects/garden");
+      expect(workspaceEnv.GIT_SSH_COMMAND).toBeUndefined();
+      expect(workspaceEnv.GIT_CONFIG_COUNT).toBe("2");
+      expect(workspaceEnv.GIT_CONFIG_KEY_0).toBe("http.http://gitea-http.octogee.svc.cluster.local:3000.extraHeader");
+      expect(workspaceEnv.GIT_CONFIG_VALUE_0).toBe("Authorization: Basic d3MtbWlrZTplcGhlbWVyYWwtbWlrZS10b2s=");
+      expect(workspaceEnv.GIT_CONFIG_KEY_1).toBe("http.followRedirects");
+      expect(workspaceEnv.GIT_CONFIG_VALUE_1).toBe("false");
+      expect(projectEnv.GIT_CONFIG_VALUE_0).toBe(workspaceEnv.GIT_CONFIG_VALUE_0);
+
+      clearWorkspaceGiteaHttpTokenCache("mike");
+      process.env.GITEA_ADMIN_BROKER_URL = "http://broker.local:3001";
+      const fetchImpl = vi.fn(async () => Response.json({
+        username: "ws-mike",
+        token: "brokered-tok-1",
+        authorizationHeader: "Basic d3MtbWlrZTpicm9rZXJlZC10b2stMQ==",
+        remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+        expiresAt: Date.now() + 300_000,
+      }));
+      const resolved = await resolveWorkspaceGiteaHttpToken("/srv/openclaw/customers/mike", { fetchImpl: fetchImpl as unknown as typeof fetch });
+      expect(resolved?.token).toBe("brokered-tok-1");
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
     } finally {
+      clearWorkspaceGiteaHttpTokenCache();
       if (previousUsersDir === undefined) delete process.env.CUSTOMERS_DIR;
       else process.env.CUSTOMERS_DIR = previousUsersDir;
+      if (previousBroker === undefined) delete process.env.GITEA_ADMIN_BROKER_URL;
+      else process.env.GITEA_ADMIN_BROKER_URL = previousBroker;
     }
   });
 
@@ -524,7 +629,7 @@ describe("platform-owned user Git metadata", () => {
       await fs.writeFile(path.join(repo, "README.md"), "hello\n");
       git(repo, ["add", "."]);
       git(repo, ["commit", "-m", "initial"]);
-      git(repo, ["remote", "add", "origin", "git@gitea:alice/orbit.git"]);
+      git(repo, ["remote", "add", "origin", "http://gitea-http.octogee.svc.cluster.local:3000/alice/orbit.git"]);
       git(repo, ["config", "branch.main.remote", "origin"]);
       git(repo, ["config", "branch.main.merge", "refs/heads/main"]);
       await fs.mkdir(path.dirname(trustedGitDir), { recursive: true });
@@ -616,7 +721,7 @@ describe("platform-owned user Git metadata", () => {
       await fs.writeFile(path.join(repo, "README.md"), "hello\n");
       git(repo, ["add", "."]);
       git(repo, ["commit", "-m", "initial"]);
-      git(repo, ["remote", "add", "origin", "git@gitea:alice/workspace.git"]);
+      git(repo, ["remote", "add", "origin", "http://gitea-http.octogee.svc.cluster.local:3000/alice/workspace.git"]);
       await fs.mkdir(path.dirname(trustedGitDir), { recursive: true });
       await fs.rename(path.join(repo, ".git"), trustedGitDir);
       await fs.writeFile(
@@ -661,7 +766,7 @@ describe("platform-owned user Git metadata", () => {
       await fs.writeFile(path.join(repo, "README.md"), "hello\n");
       git(repo, ["add", "."]);
       git(repo, ["commit", "-m", "initial"]);
-      git(repo, ["remote", "add", "origin", "git@gitea:alice/orbit.git"]);
+      git(repo, ["remote", "add", "origin", "http://gitea-http.octogee.svc.cluster.local:3000/alice/orbit.git"]);
       git(repo, ["config", "filter.octogee-test.clean", `touch ${marker}; cat`]);
       await fs.mkdir(path.dirname(trustedGitDir), { recursive: true });
       await fs.rename(path.join(repo, ".git"), trustedGitDir);
@@ -873,25 +978,77 @@ try { git(repo, ["remote", "remove", "origin"]); } catch { /* ok */ }
 });
 
 describe("commitAndPushWorkspace remote convergence", () => {
-  it("publishes the captured commit even if the local branch advances before push", async () => {
-    const checkout = await makeRepo();
-    const remote = await fs.mkdtemp(path.join(os.tmpdir(), "wspush-remote-"));
-    const ssh = path.join(remote, "test-ssh");
-    const previousSsh = process.env.GIT_SSH;
+  it("publishes the captured commit over HTTP with ephemeral bearer auth even if the local branch advances before push", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "wspush-http-"));
+    const usersRoot = path.join(root, "customers");
+    const checkout = path.join(usersRoot, "alice");
+    const trustedGitDir = path.join(root, "git-metadata", "alice", "workspace.git");
+    const remote = path.join(root, "alice", "workspace.git");
+    const previousUsersDir = process.env.CUSTOMERS_DIR;
+    const previousGiteaUrl = process.env.GITEA_URL;
+    const requiredAuth = `Basic ${Buffer.from("ws-alice:ephemeral-push-tok", "utf8").toString("base64")}`;
+    await fs.mkdir(checkout, { recursive: true });
+    await fs.mkdir(path.dirname(remote), { recursive: true });
+    git(root, ["init", "--bare", "--initial-branch=main", remote]);
+    const httpRemote = await startLocalGitHttpServer(remote, requiredAuth);
+    const remoteUrl = `${httpRemote.origin}/alice/workspace.git`;
+    const server = http.createServer((req, res) => {
+      const target = new URL(req.url ?? "/", "http://127.0.0.1");
+      const rewritten = target.pathname.replace(/^\/alice\//, "/");
+      const proxyReq = http.request(
+        `${httpRemote.origin}${rewritten}${target.search}`,
+        { method: req.method, headers: req.headers },
+        (proxyRes) => {
+          res.writeHead(proxyRes.statusCode ?? 500, proxyRes.headers);
+          proxyRes.pipe(res);
+        },
+      );
+      req.pipe(proxyReq);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const proxyOrigin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const canonicalRemoteUrl = `${proxyOrigin}/alice/workspace.git`;
+    process.env.CUSTOMERS_DIR = usersRoot;
+    process.env.GITEA_URL = proxyOrigin;
+    seedWorkspaceGiteaHttpToken("alice", {
+      username: "ws-alice",
+      token: "ephemeral-push-tok",
+      authorizationHeader: requiredAuth,
+      remoteBaseUrl: proxyOrigin,
+      expiresAt: Date.now() + 300_000,
+    });
     try {
-      git(remote, ["init", "--bare", "--initial-branch=main"]);
-      await fs.writeFile(ssh, '#!/bin/sh\nshift\nexec /bin/sh -c "$1"\n', { mode: 0o755 });
-      process.env.GIT_SSH = ssh;
-      git(checkout, ["remote", "add", "origin", `ssh://git@localhost${remote}`]);
+      git(checkout, ["init", "--initial-branch=main"]);
+      git(checkout, ["config", "user.email", "test@example.com"]);
+      git(checkout, ["config", "user.name", "test"]);
+      await fs.writeFile(path.join(checkout, "README.md"), "hello\n");
+      git(checkout, ["add", "."]);
+      git(checkout, ["commit", "-m", "initial"]);
+      git(checkout, ["remote", "add", "origin", canonicalRemoteUrl]);
+      await fs.mkdir(path.dirname(trustedGitDir), { recursive: true });
+      await fs.rename(path.join(checkout, ".git"), trustedGitDir);
+      await fs.writeFile(`${trustedGitDir}.octogee-trusted-v3`, "octogee-customer-git-v3\ngitea:workspace\n");
+      await fs.writeFile(path.join(checkout, ".git"), `gitdir: ${trustedGitDir}\n`);
+
       const accepted = gitOutput(checkout, ["rev-parse", "HEAD"]);
       git(checkout, ["commit", "--allow-empty", "-m", "concurrent local update"]);
       expect(await gitPush(checkout, { repository: { kind: "workspace" }, branch: "main", commit: accepted })).toEqual({ ok: true });
       expect(gitOutput(remote, ["rev-parse", "main"])).toBe(accepted);
       expect(gitOutput(checkout, ["rev-parse", "HEAD"])).not.toBe(accepted);
+      expect(httpRemote.authHeaders).toContain(requiredAuth);
+      const onDiskConfig = await fs.readFile(path.join(trustedGitDir, "config"), "utf8");
+      expect(onDiskConfig).not.toContain("ephemeral-push-tok");
+      expect(onDiskConfig).not.toContain("extraHeader");
+      expect(remoteUrl).toContain("/alice/workspace.git");
     } finally {
-      if (previousSsh === undefined) delete process.env.GIT_SSH;
-      else process.env.GIT_SSH = previousSsh;
-      await Promise.all([checkout, remote].map(directory => fs.rm(directory, { recursive: true, force: true })));
+      clearWorkspaceGiteaHttpTokenCache();
+      if (previousUsersDir === undefined) delete process.env.CUSTOMERS_DIR;
+      else process.env.CUSTOMERS_DIR = previousUsersDir;
+      if (previousGiteaUrl === undefined) delete process.env.GITEA_URL;
+      else process.env.GITEA_URL = previousGiteaUrl;
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await httpRemote.close();
+      await fs.rm(root, { recursive: true, force: true });
     }
   });
 
@@ -901,8 +1058,6 @@ describe("commitAndPushWorkspace remote convergence", () => {
     const seed = path.join(root, "seed");
     const agent = path.join(root, "agent");
     const canvas = path.join(root, "canvas");
-    const testSsh = path.join(root, "test-ssh");
-    const originalGitSsh = process.env.GIT_SSH;
     await fs.mkdir(seed);
     git(root, ["init", "--bare", "--initial-branch=main", remote]);
     git(remote, ["config", "maintenance.autoDetach", "false"]);
@@ -917,10 +1072,8 @@ describe("commitAndPushWorkspace remote convergence", () => {
     git(seed, ["push", "-u", "origin", "main"]);
     git(root, ["clone", "--config", "maintenance.autoDetach=false", remote, agent]);
     git(root, ["clone", "--config", "maintenance.autoDetach=false", remote, canvas]);
-    await fs.writeFile(testSsh, "#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n");
-    await fs.chmod(testSsh, 0o755);
-    git(agent, ["remote", "set-url", "origin", `ssh://git@localhost${remote}`]);
-    process.env.GIT_SSH = testSsh;
+    const httpRemote = await startLocalGitHttpServer(remote);
+    git(agent, ["remote", "set-url", "origin", httpRemote.remoteUrl]);
 
     try {
       git(canvas, ["config", "user.email", "canvas@example.com"]);
@@ -1031,8 +1184,7 @@ describe("commitAndPushWorkspace remote convergence", () => {
       expect(remoteMainReadme.status, remoteMainReadme.stderr).toBe(0);
       expect(remoteMainReadme.stdout).toBe("canvas conflict winner\n");
     } finally {
-      if (originalGitSsh === undefined) delete process.env.GIT_SSH;
-      else process.env.GIT_SSH = originalGitSsh;
+      await httpRemote.close();
       await fs.rm(root, { recursive: true, force: true });
     }
   });
@@ -1165,8 +1317,6 @@ describe("syncCleanWorkspaceToRemote", () => {
     const seed = path.join(root, "seed");
     const agent = path.join(root, "agent");
     const canvas = path.join(root, "canvas");
-    const testSsh = path.join(root, "test-ssh");
-    const originalGitSsh = process.env.GIT_SSH;
     await fs.mkdir(seed);
     git(root, ["init", "--bare", "--initial-branch=main", remote]);
     git(remote, ["config", "maintenance.autoDetach", "false"]);
@@ -1181,10 +1331,8 @@ describe("syncCleanWorkspaceToRemote", () => {
     git(seed, ["push", "-u", "origin", "main"]);
     git(root, ["clone", "--config", "maintenance.autoDetach=false", remote, agent]);
     git(root, ["clone", "--config", "maintenance.autoDetach=false", remote, canvas]);
-    await fs.writeFile(testSsh, "#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n");
-    await fs.chmod(testSsh, 0o755);
-    git(agent, ["remote", "set-url", "origin", `ssh://git@localhost${remote}`]);
-    process.env.GIT_SSH = testSsh;
+    const httpRemote = await startLocalGitHttpServer(remote);
+    git(agent, ["remote", "set-url", "origin", httpRemote.remoteUrl]);
 
     try {
       git(canvas, ["config", "user.email", "canvas@example.com"]);
@@ -1201,8 +1349,7 @@ describe("syncCleanWorkspaceToRemote", () => {
       });
       expect(await fs.readFile(path.join(agent, "README.md"), "utf8")).toBe("after Canvas\n");
     } finally {
-      if (originalGitSsh === undefined) delete process.env.GIT_SSH;
-      else process.env.GIT_SSH = originalGitSsh;
+      await httpRemote.close();
       await fs.rm(root, { recursive: true, force: true });
     }
   });

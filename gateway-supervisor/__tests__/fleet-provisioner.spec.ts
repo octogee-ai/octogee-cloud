@@ -2837,8 +2837,11 @@ describe("in-pod gateway heartbeat", () => {
     await expect(probeOpenClawRuntimeReady(async () => false, () => true)).resolves.toBe(false);
   });
 
-  it("waits on the lightweight health endpoint instead of retrying authenticated RPC", async () => {
+  it("waits on the lightweight health endpoint instead of retrying authenticated RPC with fast readiness ramp-up", async () => {
     const probeHealthz = vi.fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(false)
       .mockResolvedValueOnce(false)
       .mockResolvedValueOnce(false)
       .mockResolvedValueOnce(true);
@@ -2846,10 +2849,8 @@ describe("in-pod gateway heartbeat", () => {
 
     await expect(waitForOpenClawHealthz({ probeHealthz, sleep })).resolves.toBeUndefined();
 
-    expect(probeHealthz).toHaveBeenCalledTimes(3);
-    expect(sleep).toHaveBeenCalledTimes(2);
-    expect(sleep).toHaveBeenNthCalledWith(1, 1_000);
-    expect(sleep).toHaveBeenNthCalledWith(2, 1_000);
+    expect(probeHealthz).toHaveBeenCalledTimes(6);
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([50, 100, 250, 500, 500]);
   });
 
   it("bounds private Native RPC admission despite a healthy HTTP endpoint", async () => {
@@ -2949,16 +2950,19 @@ describe("in-pod gateway heartbeat", () => {
     })).resolves.toMatchObject({ ready: false, openclawUp: true });
   });
 
-  it("retries the initial broker-profile sweep until every profile is settled", async () => {
+  it("retries the initial broker-profile sweep with fast [50, 100, 250, 500] ramp-up until settled", async () => {
     const sweep = vi.fn()
+      .mockResolvedValueOnce({ settled: false, deferred: ["octogee-alice-coach"] })
+      .mockResolvedValueOnce({ settled: false, deferred: ["octogee-alice-coach"] })
+      .mockResolvedValueOnce({ settled: false, deferred: ["octogee-alice-coach"] })
       .mockResolvedValueOnce({ settled: false, deferred: ["octogee-alice-coach"] })
       .mockResolvedValueOnce({ settled: true, deferred: [] });
     const sleep = vi.fn(async () => undefined);
 
     await expect(waitForBrokerProfilesSettled({ sweep, sleep })).resolves.toBeUndefined();
 
-    expect(sweep).toHaveBeenCalledTimes(2);
-    expect(sleep).toHaveBeenCalledWith(1_000);
+    expect(sweep).toHaveBeenCalledTimes(5);
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([50, 100, 250, 500]);
   });
 
   it("waits for the Dashboard bridge capability handshake with bounded state logs", async () => {

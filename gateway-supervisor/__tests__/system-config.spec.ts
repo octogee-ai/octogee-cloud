@@ -43,6 +43,7 @@ import { withUserClaim } from "./helpers/user-claim.js";
 import { applyAgentStoreDatabasePatch } from "../entrypoints/pre-boot-config.js";
 
 vi.mock("../lib/git.js", () => ({
+  giteaHttpRemoteUrl: vi.fn((org: string, repo: string) => `http://gitea-http.octogee.svc.cluster.local:3000/${org}/${repo}.git`),
   userSshKeyPath: vi.fn((slug: string) => `/tmp/customer-keys/${slug}/id_ed25519`),
   generateUserSshKey: vi.fn(() => "ssh-ed25519 AAA octogee-acme@gateway"),
   gitExec: vi.fn(() => "ok"),

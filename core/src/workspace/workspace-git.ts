@@ -5,6 +5,7 @@ import * as path from "node:path";
 import { acquireWorkspaceMutationLeaseSync, projectMutationLeaseGitDir } from "../workspace-mutation-lease.js";
 import { GITHUB_PROJECT_METADATA_PATHS, PROJECT_AGENT_WORKSPACE_PARTS, githubCheckpointBranch, type CheckoutRepository } from "@octogee/shared/types/project";
 import { findUnsafeGitMetadataEntry, readGitMetadataText } from "../git-metadata.js";
+import { internalFetch } from "../internal-fetch.js";
 import { isDuplicateAssetUpload } from "./workspace-manifest-conflict.js";
 import { MANIFEST_OBJECT_SUFFIX } from "../workspace-manifest.js";
 
@@ -947,12 +948,206 @@ export const WORKSPACE_GIT_HARDENING_PINS: ReadonlyArray<string> = [
   "-c", "commit.gpgSign=false",
   "-c", "tag.gpgSign=false",
   "-c", "gpg.program=/bin/false",
+  "-c", "http.followRedirects=false",
   "-c", "protocol.allow=never",
-  "-c", "protocol.ssh.allow=always",
+  "-c", "protocol.http.allow=always",
   "-c", "protocol.https.allow=always",
   "-c", "protocol.file.allow=never",
   "-c", "protocol.ext.allow=never",
 ];
+
+export interface WorkspaceGiteaHttpToken {
+  readonly username: string;
+  readonly token: string;
+  readonly authorizationHeader: string;
+  readonly remoteBaseUrl: string;
+  readonly expiresAt: number;
+}
+
+const DEFAULT_WORKSPACE_GITEA_URL = "http://gitea-http.octogee.svc.cluster.local:3000";
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/u;
+const SAFE_AUTH_HEADER_RE = /^(?:Basic|Bearer) [^\s\x00-\x1f\x7f]+$/u;
+const WORKSPACE_HTTP_TOKEN_REFRESH_MARGIN_MS = 30_000;
+const WORKSPACE_HTTP_TOKEN_MIN_REMAINING_MS = 5_000;
+const WORKSPACE_NETWORK_GIT_COMMANDS = new Set(["push", "fetch", "pull", "clone", "ls-remote"]);
+
+export function workspaceGiteaHttpOrigin(env: NodeJS.ProcessEnv = process.env): string {
+  const raw = (env.GITEA_URL?.trim() || env.GIT_API_URL?.trim() || DEFAULT_WORKSPACE_GITEA_URL)
+    .replace(/\/api\/v1\/?$/u, "")
+    .replace(/\/+$/u, "");
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("invalid workspace Gitea HTTP URL configuration");
+  }
+  if ((parsed.protocol !== "http:" && parsed.protocol !== "https:") || parsed.username || parsed.password) {
+    throw new Error("invalid workspace Gitea HTTP URL configuration");
+  }
+  return parsed.origin;
+}
+
+function parseWorkspaceGiteaOriginOnly(raw: string): string {
+  if (CONTROL_CHAR_RE.test(raw)) {
+    throw new Error("workspace gitea http-token remoteBaseUrl contains control characters");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error("workspace gitea http-token remoteBaseUrl is invalid");
+  }
+  if (
+    (parsed.protocol !== "http:" && parsed.protocol !== "https:") ||
+    parsed.username.length > 0 ||
+    parsed.password.length > 0 ||
+    parsed.pathname !== "/" ||
+    parsed.search.length > 0 ||
+    parsed.hash.length > 0
+  ) {
+    throw new Error("workspace gitea http-token remoteBaseUrl must be an origin-only http(s) URL");
+  }
+  return parsed.origin;
+}
+
+function parseWorkspaceGiteaHttpToken(value: unknown): WorkspaceGiteaHttpToken {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("workspace gitea http-token response is malformed");
+  }
+  const record = value as Record<string, unknown>;
+  if (
+    typeof record.username !== "string" || record.username.length === 0 ||
+    typeof record.token !== "string" || record.token.length === 0 ||
+    typeof record.authorizationHeader !== "string" || record.authorizationHeader.length === 0 ||
+    typeof record.remoteBaseUrl !== "string" || record.remoteBaseUrl.length === 0 ||
+    typeof record.expiresAt !== "number" || !Number.isFinite(record.expiresAt)
+  ) {
+    throw new Error("workspace gitea http-token response missing required fields");
+  }
+  if (
+    CONTROL_CHAR_RE.test(record.username) ||
+    CONTROL_CHAR_RE.test(record.token) ||
+    !SAFE_AUTH_HEADER_RE.test(record.authorizationHeader)
+  ) {
+    throw new Error("workspace gitea http-token response contains forbidden characters");
+  }
+  return {
+    username: record.username,
+    token: record.token,
+    authorizationHeader: record.authorizationHeader,
+    remoteBaseUrl: parseWorkspaceGiteaOriginOnly(record.remoteBaseUrl),
+    expiresAt: record.expiresAt,
+  };
+}
+
+export function workspaceGiteaHttpCredentialEnv(
+  token: Pick<WorkspaceGiteaHttpToken, "authorizationHeader" | "remoteBaseUrl"> | null | undefined,
+): Record<string, string> | undefined {
+  if (!token) return undefined;
+  if (!SAFE_AUTH_HEADER_RE.test(token.authorizationHeader)) {
+    throw new Error("workspace gitea http-token authorizationHeader contains forbidden characters");
+  }
+  const origin = parseWorkspaceGiteaOriginOnly(token.remoteBaseUrl);
+  return {
+    GIT_CONFIG_COUNT: "2",
+    GIT_CONFIG_KEY_0: `http.${origin}.extraHeader`,
+    GIT_CONFIG_VALUE_0: `Authorization: ${token.authorizationHeader}`,
+    GIT_CONFIG_KEY_1: "http.followRedirects",
+    GIT_CONFIG_VALUE_1: "false",
+  };
+}
+
+const workspaceHttpTokenCache = new Map<string, WorkspaceGiteaHttpToken>();
+const workspaceInFlightHttpTokens = new Map<string, Promise<WorkspaceGiteaHttpToken>>();
+const workspaceHttpTokenGenerations = new Map<string, number>();
+
+export function seedWorkspaceGiteaHttpToken(slug: string, token: WorkspaceGiteaHttpToken): void {
+  workspaceHttpTokenCache.set(slug, parseWorkspaceGiteaHttpToken(token));
+}
+
+export function clearWorkspaceGiteaHttpTokenCache(slug?: string): void {
+  if (slug !== undefined) {
+    workspaceHttpTokenGenerations.set(slug, (workspaceHttpTokenGenerations.get(slug) ?? 0) + 1);
+    workspaceHttpTokenCache.delete(slug);
+    workspaceInFlightHttpTokens.delete(slug);
+    return;
+  }
+  for (const key of new Set([...workspaceHttpTokenCache.keys(), ...workspaceInFlightHttpTokens.keys()])) {
+    workspaceHttpTokenGenerations.set(key, (workspaceHttpTokenGenerations.get(key) ?? 0) + 1);
+  }
+  workspaceHttpTokenCache.clear();
+  workspaceInFlightHttpTokens.clear();
+}
+
+function workspaceGiteaTokenBrokerBaseUrl(env: NodeJS.ProcessEnv = process.env): string | null {
+  const raw = (env.GITEA_ADMIN_BROKER_URL || env.OCTOGEE_API_URL || env.FLEET_BROKER_URL || "").trim();
+  return raw ? raw.replace(/\/+$/u, "") : null;
+}
+
+export async function resolveWorkspaceGiteaHttpToken(
+  cwd: string,
+  opts: { now?: number; forceRefresh?: boolean; fetchImpl?: typeof fetch } = {},
+): Promise<WorkspaceGiteaHttpToken | null> {
+  const identity = userGitIdentity(cwd);
+  if (!identity || isTrustedGithubUserCheckout(cwd)) return null;
+  const slug = identity.slug;
+  const now = opts.now ?? Date.now();
+  if (!opts.forceRefresh) {
+    const cached = workspaceHttpTokenCache.get(slug);
+    if (cached && now < cached.expiresAt - WORKSPACE_HTTP_TOKEN_REFRESH_MARGIN_MS) {
+      return cached;
+    }
+    if (cached && now >= cached.expiresAt - WORKSPACE_HTTP_TOKEN_MIN_REMAINING_MS) {
+      workspaceHttpTokenCache.delete(slug);
+    }
+  }
+  const base = workspaceGiteaTokenBrokerBaseUrl();
+  if (!base) {
+    const fallbackCached = workspaceHttpTokenCache.get(slug);
+    if (fallbackCached && now < fallbackCached.expiresAt - WORKSPACE_HTTP_TOKEN_MIN_REMAINING_MS) {
+      return fallbackCached;
+    }
+    return null;
+  }
+  const existing = workspaceInFlightHttpTokens.get(slug);
+  if (existing) return existing;
+  const generation = workspaceHttpTokenGenerations.get(slug) ?? 0;
+  const pending = internalFetch(
+    `${base}/internal/gitea/http-token`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ slug }),
+    },
+    opts.fetchImpl ? { fetchImpl: opts.fetchImpl } : undefined,
+  ).then(async (resp) => {
+    if (!resp.ok) {
+      const text = (await resp.text().catch(() => "")).slice(0, 200);
+      throw new Error(`workspace gitea http-token failed: HTTP ${resp.status} ${text}`);
+    }
+    const issued = parseWorkspaceGiteaHttpToken(await resp.json());
+    if (
+      workspaceInFlightHttpTokens.get(slug) === pending &&
+      (workspaceHttpTokenGenerations.get(slug) ?? 0) === generation
+    ) {
+      workspaceHttpTokenCache.set(slug, issued);
+    }
+    return issued;
+  }).finally(() => {
+    if (workspaceInFlightHttpTokens.get(slug) === pending) {
+      workspaceInFlightHttpTokens.delete(slug);
+    }
+  });
+  workspaceInFlightHttpTokens.set(slug, pending);
+  return pending;
+}
+
+function redactGitStderrSecrets(text: string): string {
+  return text
+    .replace(/x-access-token:[^\s@]+/g, "x-access-token:***")
+    .replace(/\bBasic [A-Za-z0-9+/=]+/g, "Basic ***")
+    .replace(/\bBearer [^\s"'|]+/g, "Bearer ***");
+}
 
 export const WORKSPACE_GIT_HARDENING_ENV: Readonly<Record<string, string>> = {
   GIT_CONFIG_NOSYSTEM: "1",
@@ -1084,6 +1279,7 @@ export function workspaceGitEnvironment(
   source: NodeJS.ProcessEnv = process.env,
   cwd?: string,
   githubToken?: string,
+  giteaToken?: Pick<WorkspaceGiteaHttpToken, "authorizationHeader" | "remoteBaseUrl"> | null,
 ): NodeJS.ProcessEnv {
   const environment = { ...source, ...WORKSPACE_GIT_HARDENING_ENV };
   for (const key of Object.keys(environment)) {
@@ -1093,6 +1289,8 @@ export function workspaceGitEnvironment(
       || key === "GH_ENTERPRISE_TOKEN"
       || key === "GITHUB_ENTERPRISE_TOKEN"
       || key === "OCTOGEE_GITHUB_TOKEN"
+      || key === "GIT_SSH"
+      || key === "GIT_SSH_COMMAND"
       || key === "GIT_CONFIG"
       || key === "GIT_CONFIG_COUNT"
       || key === "GIT_CONFIG_PARAMETERS"
@@ -1105,22 +1303,14 @@ export function workspaceGitEnvironment(
     environment.OCTOGEE_GITHUB_TOKEN = githubToken;
   }
   const identity = cwd ? userGitIdentity(cwd) : null;
-  if (identity) {
-    const keyPath = path.join(
-      path.dirname(identity.usersRoot),
-      "customer-keys",
-      identity.slug,
-      "id_ed25519",
-    );
-    environment.GIT_SSH_COMMAND = [
-      "/usr/bin/ssh",
-      "-i", JSON.stringify(keyPath),
-      "-F", "/home/node/.ssh/config",
-      "-o", "IdentitiesOnly=yes",
-      "-o", "StrictHostKeyChecking=no",
-      "-o", "UserKnownHostsFile=/dev/null",
-      "-o", "LogLevel=ERROR",
-    ].join(" ");
+  const cachedToken = !giteaToken && !githubToken && identity
+    ? workspaceHttpTokenCache.get(identity.slug) ?? null
+    : null;
+  const effectiveGiteaToken = giteaToken
+    ?? (cachedToken && Date.now() < cachedToken.expiresAt - WORKSPACE_HTTP_TOKEN_MIN_REMAINING_MS ? cachedToken : null);
+  const giteaEnv = workspaceGiteaHttpCredentialEnv(effectiveGiteaToken);
+  if (giteaEnv) {
+    Object.assign(environment, giteaEnv);
   }
   return environment;
 }
@@ -1196,8 +1386,7 @@ function expectedUserRemoteUrl(
   if (source.startsWith("gitea:")) {
     const repoName = giteaReceiptSource(receiptContents)?.repoName;
     if (!repoName || !isSafeSlug(repoName)) return null;
-    const host = process.env.GIT_SSH_HOST?.trim() || "gitea";
-    return `git@${host}:${identity.slug}/${repoName}.git`;
+    return `${workspaceGiteaHttpOrigin()}/${identity.slug}/${repoName}.git`;
   }
   if (source.startsWith("github:")) {
     const [owner, repo, extra] = source.slice("github:".length).split("/");
@@ -1356,7 +1545,13 @@ async function unsafeLocalRepositoryConfigKey(cwd: string): Promise<string | nul
 async function runGit(
   cwd: string,
   args: ReadonlyArray<string>,
-  options: { timeoutMs?: number; githubToken?: string; noEdit?: boolean; input?: string } = {},
+  options: {
+    timeoutMs?: number;
+    githubToken?: string;
+    giteaToken?: WorkspaceGiteaHttpToken | null;
+    noEdit?: boolean;
+    input?: string;
+  } = {},
 ): Promise<GitRunOk | { ok: false; error: WorkspaceGitError }> {
   const timeoutMs = options.timeoutMs ?? GIT_TIMEOUT_MS;
   const unsafeConfigKey = await unsafeLocalRepositoryConfigKey(cwd);
@@ -1368,6 +1563,21 @@ async function runGit(
         message: `repository local config contains an unsafe key: ${unsafeConfigKey}`,
       },
     };
+  }
+
+  let giteaToken: WorkspaceGiteaHttpToken | null | undefined = options.giteaToken;
+  if (!giteaToken && !options.githubToken && WORKSPACE_NETWORK_GIT_COMMANDS.has(args[0] ?? "")) {
+    try {
+      giteaToken = await resolveWorkspaceGiteaHttpToken(cwd);
+    } catch (err) {
+      return {
+        ok: false,
+        error: {
+          code: "INTERNAL",
+          message: err instanceof Error ? err.message : String(err),
+        },
+      };
+    }
   }
 
   const fullArgs = workspaceGitCommandArgs(cwd, args, Boolean(options.githubToken));
@@ -1387,7 +1597,7 @@ async function runGit(
       proc = spawn("/usr/bin/git", fullArgs, {
         cwd,
         stdio: [options.input === undefined ? "ignore" : "pipe", "pipe", "pipe"],
-        env: { ...workspaceGitEnvironment(process.env, cwd, options.githubToken),
+        env: { ...workspaceGitEnvironment(process.env, cwd, options.githubToken, giteaToken),
           ...(options.noEdit ? { GIT_EDITOR: "/usr/bin/true" } : {}),
         },
       });
@@ -1448,7 +1658,7 @@ async function runGit(
         }
         resolve({
           ok: false,
-          error: { code: "GIT_FAILED", cwd, status: code ?? -1, stderr: stderr.slice(0, 500) },
+          error: { code: "GIT_FAILED", cwd, status: code ?? -1, stderr: redactGitStderrSecrets(stderr).slice(0, 500) },
         });
         return;
       }
