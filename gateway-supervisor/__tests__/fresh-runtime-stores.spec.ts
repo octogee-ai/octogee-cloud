@@ -19,7 +19,7 @@ const source = { storeId: "6b7e0f4c-5c0d-4f43-9a55-0b8f1f6f2a10", schema: "octog
 async function fixture() {
   const stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "octogee-fresh-store-test-"));
   const readAgentAnchors = vi.fn(async (): Promise<FleetBrokerAgentAnchors> => ({
-    anchors: [], freshRuntimeStoreState: "staging",
+    anchors: [], freshRuntimeStoreState: "staging", transcriptSources: [],
     sourceAnchorFingerprints: ["id:" + source.storeId, "schema:" + source.schema].map(value => createHash("sha256").update(value).digest("hex")),
   }));
   const input = {
@@ -30,6 +30,15 @@ async function fixture() {
 }
 
 describe("fresh runtime Native store preparation", () => {
+  it.each([true, false])("rejects a legacy broker before publishing stores (isolated=%s)", async isolated => {
+    const f = await fixture();
+    try {
+      f.readAgentAnchors.mockResolvedValueOnce({ ...await f.readAgentAnchors(), transcriptSources: undefined });
+      await expect(prepareFreshRuntimeUserAgentAnchors({ ...f.input, isolated })).rejects.toThrow("transcript-aware");
+      expect(f.input.broker.reportAgentAnchors).not.toHaveBeenCalled();
+    } finally { await f.cleanup(); }
+  });
+
   it("refuses transcript sources outside the active agent roster or frozen inventory", async () => {
     const f = await fixture();
     try {

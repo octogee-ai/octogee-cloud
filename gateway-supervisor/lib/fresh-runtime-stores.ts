@@ -126,8 +126,8 @@ export async function prepareFreshRuntimeUserAgentAnchors(input: {
   assertBrokerStoreCustody(observed, local, missing);
   const previous = new Set(observed.sourceAnchorFingerprints);
   const sources = observed.transcriptSources;
-  if (sources === undefined && isolated && observed.freshRuntimeStoreState !== "bound") {
-    throw new Error("Builder rebuild requires a transcript-aware fleet broker");
+  if (!Array.isArray(sources) && observed.freshRuntimeStoreState !== "bound") {
+    throw new Error("Fresh restore requires a transcript-aware fleet broker");
   }
   if (sources?.length && (!isDeepStrictEqual(sources.map(source => source.agentId).sort(), agentIds) ||
       sources.some(source => !isAgentAnchor(source) || !fingerprintsFor(source).every(hash => previous.has(hash))))) {
