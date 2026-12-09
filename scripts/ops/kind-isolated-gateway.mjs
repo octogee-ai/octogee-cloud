@@ -25,9 +25,9 @@ export const POD_PROFILE = {
 };
 export const IDENTITY_FAILURE = "Workspace identity initialization failed";
 
-const IDENTITY_BOOT = "/home/node/.openclaw/workspace-identity-boot";
+export const IDENTITY_BOOT = "/home/node/.openclaw/workspace-identity-boot";
 const IDENTITY_READY = "/home/node/.openclaw/workspace-identity-ready";
-const HOME_MARKER = "/home/node/kind-isolated-gateway-marker";
+export const HOME_MARKER = "/home/node/kind-isolated-gateway-marker";
 const BOOT_TIMEOUT_MS = 900_000;
 const MIGRATION_TIMEOUT_MS = 600_000;
 const MIGRATION_IN_FLIGHT = new Set(["pending", "running"]);
@@ -77,7 +77,7 @@ export function configuresAgent(config, agentId) {
   throw new Error("openclaw.json has neither agents.entries nor agents.list");
 }
 
-const GATEWAY_LEDGER_SQL = `SELECT event::text FROM platform.model_broker_usage_events
+export const GATEWAY_LEDGER_SQL = `SELECT event::text FROM platform.model_broker_usage_events
 WHERE event->>'gatewayId' = :'gateway' AND created_at >= :'since'::bigint ORDER BY created_at;
 `;
 
@@ -155,7 +155,7 @@ function migrationState(operation) {
   return `${operation.status}${step ? ` at step ${step.name}` : ""}${error ? `: ${fieldText(error)}` : ""}`;
 }
 
-function migrationOperationId(response, what) {
+export function migrationOperationId(response, what) {
   const operationId = response?.operationId;
   if (typeof operationId !== "string" || operationId === "") throw new Error(`${what} answered without an operation id`);
   return operationId;
@@ -312,7 +312,7 @@ export function gatewayDiagnostics(deps, gatewayId) {
   return redactSecrets(lines.join("\n"));
 }
 
-function requireBoundHome(deps, gatewayId) {
+export function requireBoundHome(deps, gatewayId) {
   const phase = deps.homeClaimPhase(gatewayId);
   if (phase !== "Bound") throw new Error(`${gatewayId}'s home claim is ${phase ?? "missing"}, not Bound`);
 }
