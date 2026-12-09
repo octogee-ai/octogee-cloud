@@ -21,7 +21,7 @@
         "label": "Web"
       },
       {
-        "desktop": "org.gnome.Nautilus",
+        "desktop": "folio",
         "label": "Files"
       },
       {

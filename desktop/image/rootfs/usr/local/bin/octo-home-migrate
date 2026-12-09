@@ -49,8 +49,17 @@ pending_migrations() {
   return 0
 }
 
+drop_default_browser_offer() {
+  setpriv --reuid=octo --regid=octo --init-groups rm -f /home/octo/.local/state/omarchy/next-boot/omarchy-default-browser-offer-chrome
+}
+restore_image_kernel_settings() {
+  sysctl -q -p /etc/sysctl.d/zzz-octogee-computer.conf
+}
+
 if pending_migrations; then
   native_migrate
+  drop_default_browser_offer
+  restore_image_kernel_settings
   if pending_migrations; then
     echo "octo-home-migrate: native migrations remain pending; user admission stays closed: $pending" >&2
     exit 1

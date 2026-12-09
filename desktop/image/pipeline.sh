@@ -66,14 +66,32 @@ qemu_stop() {
   fi
   rm -f "$PIDFILE"
 }
+installed_disk_boot_started() {
+  grep -a 'BdsDxe: starting' "$WORK/serial.log" 2>/dev/null | grep -a -q -v 'DVD-ROM'
+}
+type_luks_passphrase() {
+  local passphrase index key
+  passphrase="$(cat "$WORK/luks_passphrase")"
+  for (( index = 0; index <= ${#passphrase}; index++ )); do
+    key="${passphrase:index:1}"
+    printf 'sendkey %s\n' "${key:-ret}" | socat -t 0.3 - "UNIX-CONNECT:$MONITOR" >/dev/null 2>&1 || return 1
+  done
+}
 wait_installed_guest() {
-  local deadline=$(( $(date +%s) + $1 )) phase="" seen_live=0
+  local deadline=$(( $(date +%s) + $1 )) phase="" seen_live=0 polls_since_disk_boot=0
   while (( $(date +%s) < deadline )); do
     phase="$(guest_ssh 'grep -q archisobasedir /proc/cmdline && echo live || echo installed' 2>/dev/null || true)"
     if [[ "$phase" == installed ]]; then return 0; fi
     if [[ "$phase" == live && "$seen_live" == 0 ]]; then seen_live=1; log "live installer answering ssh; waiting for the installed system"; fi
     if ! qemu_running; then
       die "qemu exited before the installed guest answered ssh; serial tail: $(tail -c 600 "$WORK/serial.log" | tr -d '\033' | tail -5)"
+    fi
+    if installed_disk_boot_started; then
+      polls_since_disk_boot=$((polls_since_disk_boot + 1))
+      if (( polls_since_disk_boot == 1 )); then log "firmware started the installed disk; typing its root's LUKS passphrase at the console until ssh answers"; fi
+      if (( polls_since_disk_boot % 3 == 2 )); then
+        type_luks_passphrase || log "could not type the LUKS passphrase at the guest console"
+      fi
     fi
     sleep 10
   done
@@ -118,7 +136,7 @@ customize_guest() {
   preload_gateway_image
   tar -C "$PAYLOAD" -czf "$WORK/customize-payload.tgz" customize.sh rootfs desktop-rootfs
   guest_scp "$WORK/customize-payload.tgz" "octo@127.0.0.1:/tmp/customize-payload.tgz"
-  guest_ssh 'rm -rf /tmp/customize && mkdir -p /tmp/customize && tar -C /tmp/customize -xzf /tmp/customize-payload.tgz && sudo -n env BASE_ONLY='"${BASE_ONLY:-0}"' OMARCHY_VERSION='"$OMARCHY_VERSION"' IMAGE_NAME='"$IMAGE_NAME"' bash /tmp/customize/customize.sh' 2>&1 | sed -u 's/^/  [guest] /'
+  guest_ssh 'rm -rf /tmp/customize && mkdir -p /tmp/customize && tar -C /tmp/customize -xzf /tmp/customize-payload.tgz && sudo -n env BASE_ONLY='"${BASE_ONLY:-0}"' OMARCHY_VERSION='"$OMARCHY_VERSION"' IMAGE_NAME='"$IMAGE_NAME"' bash /tmp/customize/customize.sh' < "$WORK/luks_passphrase" 2>&1 | sed -u 's/^/  [guest] /'
 }
 
 guest_started=0
@@ -145,12 +163,13 @@ ssh-keygen -q -t ed25519 -N "" -C "octogee-computer-image-build" -f "$BUILD_KEY"
 build_password="$(openssl rand -hex 16)"
 password_hash="$(openssl passwd -6 "$build_password")"
 (umask 077; printf '%s\n' "$build_password" > "$WORK/build_password")
+(umask 077; od -An -N12 -tu4 /dev/urandom | tr -d ' \n' > "$WORK/luks_passphrase")
 cidata="$WORK/cidata"
 rm -rf "$cidata" && mkdir -p "$cidata"
-DISK_GB="$DISK_GB" python3 "$PAYLOAD/cidata/render.py" "$PAYLOAD/cidata/user_configuration.template.json" > "$cidata/user_configuration.json"
-jq -n --arg h "$password_hash" '{root_enc_password: $h, users: [{enc_password: $h, groups: [], sudo: true, username: "octo"}]}' > "$cidata/user_credentials.json"
+DISK_GB="$DISK_GB" python3 "$PAYLOAD/cidata/render.py" "$PAYLOAD/cidata/user_configuration.template.json" | jq --rawfile p "$WORK/luks_passphrase" '.disk_config.disk_encryption.encryption_password = $p' > "$cidata/user_configuration.json"
+jq -n --arg h "$password_hash" --rawfile p "$WORK/luks_passphrase" '{encryption_password: $p, root_enc_password: $h, users: [{enc_password: $h, groups: [], sudo: true, username: "octo"}]}' > "$cidata/user_credentials.json"
 cp "$BUILD_KEY.pub" "$cidata/authorized_keys"
-printf 'false\n' > "$cidata/user_encrypt_installation.txt"
+printf 'true\n' > "$cidata/user_encrypt_installation.txt"
 printf 'Octogee Computer\n' > "$cidata/user_full_name.txt"
 printf 'computer@octogee.com\n' > "$cidata/user_email_address.txt"
 genisoimage -quiet -output "$WORK/cidata.iso" -volid cidata -joliet -rock "$cidata/"

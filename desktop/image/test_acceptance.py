@@ -71,7 +71,7 @@ elif name == 'ssh':
         if case == 'desk-broken':
             print('desk: default note is: hello', file=sys.stderr)
             sys.exit(1)
-        print('desk: app window chrome-127.0.0.1__desk-Default floating with no browser window, page served, default note, 9 apps with chromium + Nautilus, note round trip, launch validated, time zone round trip (America/Chicago), idle 95.6% with the Desk in front, Chromium policy homepage on "Desk"')
+        print('desk: app window chrome-127.0.0.1__desk-Default floating with no browser window, page served, default note, 9 apps with chromium + Files, note round trip, launch validated, time zone round trip (America/Chicago), idle 95.6% with the Desk in front, Chromium policy homepage on "Desk"')
     elif command == 'python3 -':
         if case == 'missing-resize': sys.exit(22)
         if case == 'resize-lost-after-reboot' and pathlib.Path(os.environ['ACCEPTANCE_MARKER']).exists(): sys.exit(22)
@@ -81,7 +81,7 @@ elif name == 'ssh':
         print('registry.example/operator/gateway-edge@sha256:' + ('c' if case == 'edge-cache-wrong' else 'b') * 64)
     elif '/etc/octogee-computer.env' in command:
         if case == 'installed-version-mismatch': sys.exit(1)
-        print('ISO=4.5.0 installed=4.5.0-2')
+        print('ISO=4.6.0 installed=4.6.0-1')
     elif '/etc/octogee-gateway-image' in command:
         if case == 'gateway-cache-missing' or (case == 'gateway-cache-lost-after-reboot' and pathlib.Path(os.environ['ACCEPTANCE_MARKER']).exists()): sys.exit(1)
         print('registry.example/operator/octogee-gateway-builder@sha256:' + ('b' if case == 'gateway-cache-wrong' else 'a') * 64)
@@ -105,6 +105,7 @@ elif name == 'ssh':
         if case == 'home-disk-unmounted': print('exit-code')
         else: print('success\n/dev/sdb\n/dev/sdb[/desktop-home]')
     elif 'systemctl show octo-grow-root.service' in command: print('exit-code' if case == 'grow-root-failed' else 'success')
+    elif 'crypto_LUKS' in command: print(0 if case == 'root-unencrypted' else 1, (40 if case == 'root-not-grown' else 48) * 1024 ** 3 - 4096, sep='\n')
     elif 'systemctl show' in command: print(1 if case == 'desktop-restarted' else 0)
     elif '/health' in command: print(json.dumps({'clients': ['chrome-127.0.0.1__desk-Default']}))
     elif '/windows' in command: print(json.dumps([{'class': 'chrome-127.0.0.1__desk-Default', 'title': 'Desk'}]))
@@ -191,7 +192,7 @@ class ImageAcceptanceTests(unittest.TestCase):
 
     def test_desk_is_reported_and_its_failure_fails_acceptance(self):
         result = self.run_acceptance('success')
-        self.assertIn('| Desk | desk: app window chrome-127.0.0.1__desk-Default floating with no browser window, page served, default note, 9 apps with chromium + Nautilus, note round trip, launch validated, time zone round trip (America/Chicago), idle 95.6% with the Desk in front, Chromium policy homepage on "Desk" |', result.stdout)
+        self.assertIn('| Desk | desk: app window chrome-127.0.0.1__desk-Default floating with no browser window, page served, default note, 9 apps with chromium + Files, note round trip, launch validated, time zone round trip (America/Chicago), idle 95.6% with the Desk in front, Chromium policy homepage on "Desk" |', result.stdout)
         result = self.run_acceptance('desk-broken')
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('desk acceptance failed', result.stderr)
@@ -257,6 +258,15 @@ class ImageAcceptanceTests(unittest.TestCase):
         result = self.run_acceptance('grow-root-failed')
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn('octo-grow-root did not succeed: exit-code', result.stderr)
+
+    def test_boot_disk_larger_than_the_image_must_reach_the_encrypted_root(self):
+        result = self.run_acceptance('success')
+        self.assertIn('| Root volume | LUKS, 47 GiB of a 50 GB boot disk |', result.stdout)
+        for case in ['root-unencrypted', 'root-not-grown']:
+            with self.subTest(case=case):
+                result = self.run_acceptance(case, smoke=True)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn('root is not a LUKS volume grown to the 50 GB boot disk', result.stderr)
 
     def test_unmounted_home_disk_fails_acceptance(self):
         result = self.run_acceptance('home-disk-unmounted')

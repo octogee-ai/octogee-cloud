@@ -27,6 +27,10 @@ case "$*" in
 esac
 `, { mode: 0o755 });
   await writeFile(join(root, "sync"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+  await writeFile(join(root, "sysctl"), `#!/bin/bash
+printf '%s\\n' "$*" >> "$TEST_ROOT/sysctl-calls"
+[[ "$TEST_SCENARIO" != kernel-settings-refused ]] || exit 255
+`, { mode: 0o755 });
   if (["older-point", "unverified-older", "failed-with-older"].includes(scenario)) {
     const marker = join(root, ".home-checkpoint/pre-migration/older-point/.home-checkpoint");
     await mkdir(marker, { recursive: true });
@@ -50,6 +54,7 @@ if [[ "$*" == *--pending* ]]; then
   echo 123-native-home.sh
   exit 0
 fi
+if [[ "$*" == *" rm -f "* ]]; then exit 0; fi
 if [[ "$TEST_SCENARIO" == user-session && ( "$*" != *"XDG_RUNTIME_DIR=/run/user/1000"* || "$*" != *"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus"* ) ]]; then echo "native migration cannot contact the user service manager" >&2; exit 23; fi
 if [[ "$TEST_SCENARIO" == failed || "$TEST_SCENARIO" == failed-with-older ]]; then exit 3; fi
 if [[ "$TEST_SCENARIO" != still-pending ]]; then touch "$TEST_ROOT/migrated"; fi
@@ -60,7 +65,7 @@ if [[ "$TEST_SCENARIO" != still-pending ]]; then touch "$TEST_ROOT/migrated"; fi
     catch (error) { return error as { stdout: string; stderr: string; code: number }; }
   };
   const result = await invoke();
-  return { ...result, root, invoke, btrfs: await readFile(join(root, "btrfs-calls"), "utf8").catch(() => ""), calls: await readFile(join(root, "calls"), "utf8").catch(() => "") };
+  return { ...result, root, invoke, btrfs: await readFile(join(root, "btrfs-calls"), "utf8").catch(() => ""), calls: await readFile(join(root, "calls"), "utf8").catch(() => ""), sysctl: await readFile(join(root, "sysctl-calls"), "utf8").catch(() => "") };
 }
 
 describe("native home migration admission", () => {
@@ -71,11 +76,29 @@ describe("native home migration admission", () => {
     expect(result.calls).toContain("HOME=/home/octo");
     expect(result.calls).toContain("--reuid=octo --regid=octo --init-groups");
     expect(result.calls).toContain("USER=octo LOGNAME=octo");
+    expect(result.sysctl).toBe("");
   });
   it("runs pending migrations and confirms native completion before admission", async () => {
     const result = await run("pending");
     expect(result.code).toBe(0);
-    expect(result.calls.trim().split("\n")).toHaveLength(3);
+    expect(result.calls.trim().split("\n")).toHaveLength(4);
+  });
+  it("drops the default browser offer the migrations queued for the next login, as the home's user", async () => {
+    const result = await run("pending");
+    const calls = result.calls.trim().split("\n");
+    expect(calls[1]).toContain("/usr/share/omarchy/bin/omarchy migrate");
+    expect(calls[2]).toBe("--reuid=octo --regid=octo --init-groups rm -f /home/octo/.local/state/omarchy/next-boot/omarchy-default-browser-offer-chrome");
+    expect(calls[3]).toContain("--pending");
+  });
+  it("restores the image's kernel settings after migrations wrote to the running kernel", async () => {
+    const result = await run("pending");
+    expect(result.code).toBe(0);
+    expect(result.sysctl).toBe("-q -p /etc/sysctl.d/zzz-octogee-computer.conf\n");
+  });
+  it("keeps admission closed when the image's kernel settings cannot be restored", async () => {
+    const result = await run("kernel-settings-refused");
+    expect(result.code).toBe(255);
+    expect(result.sysctl).toBe("-q -p /etc/sysctl.d/zzz-octogee-computer.conf\n");
   });
   it("runs migrations that contact the native user service manager", async () => {
     const result = await run("user-session");

@@ -8,13 +8,19 @@
     "mode": "full_disk",
     "defer_provisioning": false,
     "target_mount": "/mnt",
-    "boot": { "esp_mount": "/boot", "esp_path": "/EFI/limine", "efi_binary": "limine_x64.efi", "enable_fallback": true },
+    "boot": { "esp_mount": "/boot", "esp_path": "/EFI/limine", "efi_binary": "limine_x64.efi", "enable_fallback": true, "loader": "limine" },
     "storage": { "kernel": "linux-omarchy" }
   },
   "custom_commands": [],
   "disk_config": {
     "btrfs_options": { "snapshot_config": { "type": "Snapper" } },
     "config_type": "default_layout",
+    "disk_encryption": {
+      "encryption_type": "luks",
+      "lvm_volumes": [],
+      "iter_time": 2000,
+      "partitions": ["8c2c2b92-1070-455d-b76a-56263bab24aa"]
+    },
     "device_modifications": [
       {
         "device": "/dev/vda",

@@ -19,7 +19,7 @@ cmdlines="$(sudo grep -E '^[[:space:]]*cmdline:' /boot/limine.conf)"
 grep -q 'console=ttyS0' <<< "$cmdlines" || fail "regenerated boot entries lost the serial console: $cmdlines"
 ! grep -q 'resume=' <<< "$cmdlines" || fail "regenerated boot entries carry a resume device: $cmdlines"
 
-tips="$(grep -l -E '"summary":"(Update System|Setup Wi-Fi|Learn Keybindings)"' "$HOME"/.local/state/omarchy/notifications/*.json 2>/dev/null || true)"
+tips="$(grep -l -E '"summary":"(Try a different theme|Learn Keybindings|Setup Wi-Fi|Set up your agent|Setup Fingerprint Reader)"' "$HOME"/.local/state/omarchy/notifications/*.json 2>/dev/null || true)"
 [[ -z "$tips" ]] || fail "Omarchy first-run tips reached the user: $tips"
 
 updates="$(omarchy-update-available 2>&1 || true)"

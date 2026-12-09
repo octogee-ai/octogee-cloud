@@ -4,12 +4,13 @@ set -euo pipefail
 OMARCHY_VERSION="${OMARCHY_VERSION:?}"
 IMAGE_NAME="${IMAGE_NAME:?}"
 case "$OMARCHY_VERSION" in
-  4.5.0)
-    OMARCHY_PACKAGE_VERSION="4.5.0-3"
-    ARCH_SNAPSHOT="2026/10/22"
+  4.6.0)
+    OMARCHY_PACKAGE_VERSION="4.6.0-1"
+    ARCH_SNAPSHOT="2026/12/02"
     ;;
   *) echo "no package pin for Omarchy ISO $OMARCHY_VERSION" >&2; exit 1 ;;
 esac
+exec 3<&0 </dev/null
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 NOVNC_VERSION="${NOVNC_VERSION:-1.7.0}"
 NOVNC_SHA256="${NOVNC_SHA256:-b1003a11b6e6e8d8f7f5e5586daae7f8ca651d8aee0aa155ff9ac841c48f52c6}"
@@ -31,6 +32,18 @@ record_image_identity() {
   installed="$(omarchy version)" || return 1
   [[ "$installed" == "$OMARCHY_PACKAGE_VERSION" ]] || { echo "installed Omarchy $installed does not match pinned package $OMARCHY_PACKAGE_VERSION" >&2; return 1; }
   printf 'OMARCHY_ISO_VERSION=%s\nOMARCHY_VERSION=%s\nIMAGE_NAME=%s\n' "$OMARCHY_VERSION" "$installed" "$IMAGE_NAME" > /etc/octogee-computer.env
+}
+
+enroll_boot_unlock_key() {
+  local passphrase source device
+  IFS= read -r passphrase <&3 || true
+  [[ -n "$passphrase" ]] || { echo "customize.sh reads the installed root's LUKS passphrase on stdin" >&2; return 1; }
+  source="$(findmnt -no SOURCE /)"
+  device="$(lsblk -nsrpo NAME,FSTYPE "${source%%\[*}" | awk '$2 == "crypto_LUKS" { print $1; exit }')"
+  [[ -n "$device" ]] || { echo "the Omarchy installer left / on ${source}, which is not a LUKS volume" >&2; return 1; }
+  printf '%s' "$passphrase" | omarchy-setup-security-passwordless-login __enable always || return 1
+  cryptsetup open --test-passphrase --key-file /crypto_keyfile.bin "$device" || { echo "the enrolled boot key does not open ${device}; keeping the install passphrase" >&2; return 1; }
+  printf '%s' "$passphrase" | cryptsetup luksRemoveKey "$device" --key-file -
 }
 
 configure_omarchy_suspend_lock() {
@@ -92,7 +105,7 @@ PACMAN
 OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman --config "$package_config" -Sy --noconfirm --needed \
   at-spi2-core wayvnc x11vnc grim wtype wl-clipboard slurp jq python python-pip python-websocket-client bc \
   meson ninja wayland wayland-protocols libxkbcommon git \
-  chromium xorg-xwayland noto-fonts noto-fonts-cjk noto-fonts-emoji ttf-jetbrains-mono zram-generator >/tmp/pacman.log 2>&1 \
+  chromium xorg-xwayland noto-fonts noto-fonts-emoji ttf-jetbrains-mono zram-generator >/tmp/pacman.log 2>&1 \
   || { tail -30 /tmp/pacman.log; exit 1; }
 
 log "Omarchy migrations"
@@ -163,7 +176,8 @@ quattro="$(find /usr/share/omarchy/themes/tokyo-night/backgrounds -maxdepth 1 -n
 [[ -n "$quattro" ]] || { echo "Omarchy ${OMARCHY_VERSION} ships no *-quattro.* wallpaper in /usr/share/omarchy/themes/tokyo-night/backgrounds" >&2; exit 1; }
 install -D -m 0644 "$quattro" "/usr/share/omarchy/octo-desktop/theme/backgrounds/${quattro##*/}"
 
-log "boot: limine timeout, machine identity, services"
+log "boot: unlock key, limine timeout, machine identity, services"
+enroll_boot_unlock_key
 rm -f /etc/limine-entry-tool.d/resume.conf
 limine-update >/tmp/limine-update.log 2>&1 || { tail -20 /tmp/limine-update.log; exit 1; }
 rm -f /tmp/limine-update.log
@@ -189,8 +203,8 @@ DROPIN
 else
   systemctl enable octo-grow-root.service octo-limine-enroll.service octo-home-disk.service octo-home-migrate.service octo-seatd.service octo-desktop.service octo-desktop-lifecycle.service octo-metadata-ssh-keys.timer octo-gateway-agent.service sshd.service NetworkManager.service NetworkManager-wait-online.service docker.service
 fi
-systemctl disable sddm.service
-systemctl mask sddm.service
+systemctl disable --now greetd.service
+systemctl mask greetd.service
 systemctl disable --now cups.service cups.path avahi-daemon.service bluetooth.service >/dev/null 2>&1 || true
 
 log "desktop tool storage outside the Builder home"
@@ -203,5 +217,5 @@ record_image_identity
 rm -f /var/lib/dbus/machine-id
 rm -f /etc/ssh/ssh_host_*
 pacman -Scc --noconfirm >/dev/null 2>&1 || true
-rm -rf /var/log/journal/* /home/octo/.cache/hyprland /home/octo/.local/state/octo-desktop /tmp/pacman.log
+rm -rf /var/log/journal/* /home/octo/.cache/hyprland /home/octo/.local/state/octo-desktop /home/octo/.local/state/omarchy/notifications /tmp/pacman.log
 log "done: $(cat /etc/octogee-computer-image)"

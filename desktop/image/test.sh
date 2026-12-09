@@ -13,6 +13,7 @@ IMAGE=""
 FAMILY="octogee-computer"
 MACHINE="n2-standard-4"
 RESOLUTION="1440x900"
+BOOT_DISK_GB=50
 NAME="octogee-computer-test-$(date -u +%H%M%S)"
 KEEP=0
 STOP_START=0
@@ -110,7 +111,7 @@ image_args=(--image-family "$FAMILY" --image-project "$PROJECT")
 [[ -n "$IMAGE" ]] && image_args=(--image "$IMAGE" --image-project "$PROJECT")
 t_create=$(date +%s)
 create_instance_in_first_available_zone "$NAME" --project "$PROJECT" --machine-type "$MACHINE" \
-  ${image_args[@]+"${image_args[@]}"} --boot-disk-type pd-ssd \
+  ${image_args[@]+"${image_args[@]}"} --boot-disk-type pd-ssd --boot-disk-size "${BOOT_DISK_GB}GB" \
   --create-disk=device-name=octogee-home,size=30GB,type=pd-ssd,auto-delete=yes \
   --metadata-from-file ssh-keys="$work/ssh-keys" \
   --labels "purpose=octogee-computer-test,octogee-image-run=${run_label}" ${service_account_args[@]+"${service_account_args[@]}"} ${ci_lifetime_args[@]+"${ci_lifetime_args[@]}"}
@@ -154,6 +155,9 @@ swappiness="${zram##*$'\n'}"
 [[ "$zram" == *"/dev/zram0"* && "$zram" == *"[zstd]"* && "$swappiness" =~ ^[0-9]+$ ]] && (( swappiness > 100 )) || { echo "zram swap is not configured as zstd with swappiness above 100: ${zram//$'\n'/ }" >&2; exit 1; }
 grow_root="$(vssh 'systemctl show octo-grow-root.service --property=Result --value')"
 [[ "$grow_root" == success ]] || { echo "octo-grow-root did not succeed: $grow_root" >&2; vssh 'journalctl -u octo-grow-root --no-pager | tail -20' >&2 || true; exit 1; }
+encrypted_root="$(vssh 'source="$(findmnt -no SOURCE /)"; lsblk -nsrpo FSTYPE "${source%%\[*}" | grep -cx crypto_LUKS; findmnt -bno SIZE /')"
+read -r luks_volumes root_bytes <<< "${encrypted_root//$'\n'/ }"
+[[ "$luks_volumes" == 1 && "$root_bytes" =~ ^[0-9]+$ ]] && (( root_bytes > (BOOT_DISK_GB - 3) * 1024 ** 3 )) || { echo "root is not a LUKS volume grown to the ${BOOT_DISK_GB} GB boot disk: ${encrypted_root//$'\n'/ }" >&2; exit 1; }
 wait_desktop
 t_desktop=$(date +%s)
 if [[ "$SMOKE" == 1 ]]; then
@@ -208,6 +212,7 @@ cat <<RESULT
 | vkms + vgem loaded | ${modules}/2 |
 | Units (seatd, desktop, docker, lifecycle, gateway agent) | ${units} |
 | Root filesystem growth (octo-grow-root) | ${grow_root} |
+| Root volume | LUKS, $((root_bytes / 1024 ** 3)) GiB of a ${BOOT_DISK_GB} GB boot disk |
 | zram swap | /dev/zram0, zstd, swappiness ${swappiness} |
 | Desktop service restarts needed | 0 |
 | Chromium window (the Desk app window) | "${chromium_title}" |
