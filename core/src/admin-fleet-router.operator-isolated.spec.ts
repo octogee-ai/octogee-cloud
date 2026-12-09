@@ -202,6 +202,22 @@ describe("giving a user an isolated gateway", () => {
     }));
   });
 
+  it.each(["complete", "other-owner", "different-vm", "pending"] as const)("checks retained rebuild custody before giving another gateway: %s", async scenario => {
+    const home = { id: "456", name: "old-home", zone: "us-west1-b", projectId: "test", sizeGb: 10,
+      diskType: "pd-balanced", source: "projects/test/zones/us-west1-b/disks/old-home" };
+    const h = harness(fleet({
+      ...ownedGateway({ desiredStatus: "retired", retirementClaim: { operationId: "retire-old", version: 1 } }),
+      ...runtime(OWNED, "ready", { runtime: "gce-vm", lifecycle: "failed", retiredAt: 4,
+        vm: { instanceId: "123", status: "TERMINATED" },
+        vmHome: { durableRebuildRetiredHome: { uid: scenario === "other-owner" ? "other" : UID,
+          instanceId: scenario === "different-vm" ? "789" : "123", operationId: "rebuild", home } } }),
+      [`${GLM_OPERATIONS_COLLECTION}/retire-old`]: { kind: "retire-gateway", status: scenario === "pending" ? "running" : "succeeded",
+        gatewayId: OWNED, input: { gatewayId: OWNED }, steps: [], attempts: 1 },
+    }));
+    await give(h, { sizingProfile: "hobby" }).expect(scenario === "complete" ? 202 : 409);
+    expect(h.records.get(`${GLM_GATEWAYS_COLLECTION}/${OWNED}`)).toMatchObject({ retiredAt: 4 });
+  });
+
   it("gives a second gateway a new id once the first is retired and gone", async () => {
     const h = harness(fleet());
     const first = (await give(h, { sizingProfile: "hobby" }).expect(202)).body as { gatewayId: string; operationId: string };

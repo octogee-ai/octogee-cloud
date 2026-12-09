@@ -963,6 +963,28 @@ describe("createVmGatewayRuntime.upsertInstance", () => {
     expect(h.docs["glmGateways/b-x"].vm).toEqual(recorded);
   });
 
+  it.each(["match", "other-owner", "other-generation"] as const)("resolves a parked VM despite retained rebuild sources: %s", async scenario => {
+    const parked = { instanceName: VM, zone: stopped.zone, instanceId: stopped.instanceId, gatewayId: "b-old", parkedAt: 800,
+      checkpoint: { outcome: "fresh", requestedAt: 500, completedAt: 700 } };
+    const previous = { ...stopped, gatewayId: "b-old", instanceId: scenario === "other-generation" ? "1234" : stopped.instanceId,
+      metadata: { ...stopped.metadata, "gateway-id": "b-old", "octogee-owner-uid": scenario === "other-owner" ? "uida" : "UidA" } };
+    const h = harness({
+      "glmGateways/b-x": { docKind: "runtime", gatewayId: "b-x", runtime: "gce-vm" },
+      "users/UidA": { provisioning: { computer: parked } },
+    }, {
+      findByLabels: vi.fn(async () => { throw new Error("multiple matches"); }),
+      describe: vi.fn(async () => running).mockResolvedValueOnce(previous),
+    });
+    if (scenario === "match") {
+      await h.runtime.upsertInstance(upsertOpts);
+      expect(h.vm.bind).toHaveBeenCalledWith(VM, stopped.zone, expect.anything());
+    } else {
+      await expect(h.runtime.upsertInstance(upsertOpts)).rejects.toThrow("parked VM identity or owner differs");
+      expect(h.vm.bind).not.toHaveBeenCalled();
+    }
+    expect(h.vm.findByLabels).not.toHaveBeenCalled();
+  });
+
   it("binds the user's parked VM to the new lease's gateway and starts it", async () => {
     const parkedElsewhere = { ...stopped, gatewayId: "b-old" };
     const h = harness({ "glmGateways/b-x": { docKind: "runtime", gatewayId: "b-x", runtime: "gce-vm" } }, {
@@ -1893,7 +1915,9 @@ describe("createVmGatewayRuntime.upsertInstance after a park", () => {
     const h = harness({
       "glmGateways/b-x": { docKind: "runtime", gatewayId: "b-x", runtime: "gce-vm" },
       "users/UidA": { tier: "builder", provisioning: { openclaw: { gatewayId: "b-x" }, computer: parkedRecord } },
-    }, { describe: vi.fn(async () => running), findByLabels: vi.fn(async () => parkedVm) });
+    }, { describe: vi.fn(async () => running).mockResolvedValueOnce({
+      ...parkedVm, metadata: { ...parkedVm.metadata, "octogee-owner-uid": "UidA" },
+    }) });
 
     await h.runtime.upsertInstance(upsertOpts);
 

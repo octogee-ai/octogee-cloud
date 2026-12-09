@@ -253,9 +253,20 @@ it("skips releaseAgent for occupied stores not in the live roster while preservi
     procRoot: proc,
   })).rejects.toThrow(/still held open/);
   expect(rosteredAgentIds).toHaveBeenCalledTimes(1);
-  expect(releaseAgent).toHaveBeenCalledExactlyOnceWith(rostered.agentId);
+  expect(releaseAgent.mock.calls).toEqual([[rostered.agentId], [absent.agentId]]);
+  expect(await fs.stat(absentIncoming)).toBeDefined();
 
-  await fs.rm(path.join(fds, "7"));
+  const delayedRelease = vi.fn(async () => {
+    setTimeout(() => { void fs.rm(path.join(fds, "7")); }, 15);
+  });
+  await installPreparedAgentStores({
+    prepared: { landingRoot: null, stores: [
+      { agentId: absent.agentId, restoredPath: absentIncoming, destinationPath: absent.file },
+    ] },
+    releaseAgent: delayedRelease, rosteredAgentIds, procRoot: proc,
+  });
+  expect(delayedRelease).toHaveBeenCalledExactlyOnceWith(absent.agentId);
+  await fs.copyFile(absent.file, absentIncoming);
   await fs.copyFile(rostered.file, rosteredIncoming);
   rosteredAgentIds.mockClear();
   releaseAgent.mockClear();
