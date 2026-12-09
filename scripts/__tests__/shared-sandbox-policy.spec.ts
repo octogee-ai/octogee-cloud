@@ -174,7 +174,7 @@ describe("shared gateway sandbox policy hardening", () => {
 
       const result = spawnSync(process.execPath, [cronScript], {
         encoding: "utf8",
-        env: { ...process.env, OPENCLAW_DIR: dir },
+        env: { ...process.env, OPENCLAW_DIR: dir, OPENCLAW_STATE_DIR: dir, OPENCLAW_CONFIG_PATH: path.join(dir, "openclaw.json") },
       });
       expect(result.status, result.stderr).toBe(0);
       expect(result.stdout).toContain("quarantined 2 unsafe user cron job(s)");
