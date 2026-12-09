@@ -103,10 +103,8 @@ function parseByokApiKeyId(
   };
 }
 
-// Per-user broker tokens are re-minted whenever the resolver re-resolves the
-// keyRef; a generous TTL spans a normal agent session (so it is not re-minted
-// mid-session) while still bounding how long stale tokens linger before TTL cleanup.
 const AGENT_MODEL_TOKEN_TTL_SECONDS = 24 * 60 * 60;
+const OUTBOUND_MIGRATION_AGENT_MODEL_TOKEN_TTL_SECONDS = 5 * 60;
 const AGENT_EMBEDDING_REQUESTS_PER_MINUTE = 60;
 
 // Mirrors platform-api/src/routes/byosub.ts: a byosub OAuth flow is short-lived.
@@ -682,7 +680,14 @@ function registerByosubUserRoute(router: Router, store: PlatformStateRepositorie
   });
 }
 
-class AgentModelTokenForbiddenError extends Error {}
+function agentModelTokenPointerKey(input: {
+  gatewayId: string;
+  ownerUid: string;
+  provider: ModelBrokerProvider;
+  purpose: ModelBrokerTokenPurpose;
+}): string {
+  return `agent-model-token:${input.gatewayId}:${input.ownerUid}:${input.provider}:${input.purpose}`;
+}
 
 function registerAgentModelTokenRoute(
   router: Router,
@@ -726,91 +731,100 @@ function registerAgentModelTokenRoute(
       return;
     }
 
-    const issueKey = agentModelTokenIssueKey({
+    const assignedPrimary = await findAssignedOrInboundMigratingOrConfiguredUserByAgentId(
+      store,
+      bound.gatewayId,
+      bound.podName,
+      agentId,
+    );
+    const assignedOutbound = assignedPrimary
+      ? null
+      : await findRunningOutboundMigrationUserByAgentId(store, bound.gatewayId, agentId);
+    const assigned = assignedPrimary ?? assignedOutbound;
+    if (!assigned || !userAllowsInteractiveAccess(assigned)) {
+      logger.warn("[byok-broker] refused agent model token", {
+        gatewayId: bound.gatewayId,
+        agentId,
+        provider,
+        purpose,
+        reason: assigned ? "account-not-interactive" : "agent-not-assigned",
+        ...(assigned
+          ? { uid: assigned.uid, accountLifecycleStatus: assigned.accountLifecycle?.status ?? null }
+          : {}),
+      });
+      res.status(403).json(FORBIDDEN);
+      return;
+    }
+
+    const issueKey = `${agentModelTokenIssueKey({
       gatewayId: bound.gatewayId,
       podName: bound.podName,
       agentId,
       provider,
       purpose,
-    });
-    try {
-      const response = await coordinator.issue(issueKey, async () => {
-        const assigned =
-          (await findAssignedOrInboundMigratingOrConfiguredUserByAgentId(
-            store,
-            bound.gatewayId,
-            bound.podName,
-            agentId,
-          )) ??
-          (await findRunningOutboundMigrationUserByAgentId(
-            store,
-            bound.gatewayId,
-            agentId,
-          ));
-        if (!assigned || !userAllowsInteractiveAccess(assigned)) {
-          logger.warn("[byok-broker] refused agent model token", {
-            gatewayId: bound.gatewayId,
-            agentId,
-            provider,
-            purpose,
-            reason: assigned ? "account-not-interactive" : "agent-not-assigned",
-            ...(assigned
-              ? { uid: assigned.uid, accountLifecycleStatus: assigned.accountLifecycle?.status ?? null }
-              : {}),
-          });
-          throw new AgentModelTokenForbiddenError();
-        }
-        const grant =
-          purpose === "embeddings"
-            ? {
-                limits: {
-                  spendWindowUsd: null,
-                  spendWeekUsd: null,
-                  requestsPerMinute: AGENT_EMBEDDING_REQUESTS_PER_MINUTE,
-                },
-                policy: { freeTier: false, houseFallback: true },
-              }
-            : await mintGrant({ gatewayId: bound.gatewayId, ownerUid: assigned.uid, now: now() });
-        const issued = await tokenStore.issueToken({
+    })}:${assignedPrimary ? "assigned" : "outbound"}:${assigned.gateway?.gatewayAssignedAt ?? ""}`;
+    const ttlSeconds = assignedPrimary
+      ? AGENT_MODEL_TOKEN_TTL_SECONDS
+      : OUTBOUND_MIGRATION_AGENT_MODEL_TOKEN_TTL_SECONDS;
+    const response = await coordinator.issue(issueKey, async () => {
+      const currentNow = now();
+      const grant =
+        purpose === "embeddings"
+          ? {
+              limits: {
+                spendWindowUsd: null,
+                spendWeekUsd: null,
+                requestsPerMinute: AGENT_EMBEDDING_REQUESTS_PER_MINUTE,
+              },
+              policy: { freeTier: false, houseFallback: true },
+            }
+          : await mintGrant({ gatewayId: bound.gatewayId, ownerUid: assigned.uid, now: currentNow });
+      const issued = await tokenStore.issueToken({
+        gatewayId: bound.gatewayId,
+        ownerUid: assigned.uid,
+        provider,
+        purpose,
+        secretName: agentModelTokenSecretName({
           gatewayId: bound.gatewayId,
           ownerUid: assigned.uid,
           provider,
           purpose,
-          secretName: agentModelTokenSecretName({
-            gatewayId: bound.gatewayId,
-            ownerUid: assigned.uid,
-            provider,
-            purpose,
-          }),
-          skipPointer: true,
-          ttlSeconds: AGENT_MODEL_TOKEN_TTL_SECONDS,
-          now: now(),
-          limits: grant.limits,
-          policy: grant.policy,
-          trace: {
-            source: "shared_agent_model_token",
-            ownerSlug: ownerSlug(assigned),
-            agentId,
-          },
-        });
-        if (typeof issued.record.expiresAt !== "number") {
-          throw new Error("agent model token was issued without an expiry");
-        }
-        return {
-          value: issued.token,
-          expiresAt: issued.record.expiresAt,
+        }),
+        pointerKey: agentModelTokenPointerKey({
+          gatewayId: bound.gatewayId,
+          ownerUid: assigned.uid,
           provider,
           purpose,
-        };
+        }),
+        preservePreviousOnReissue: true,
+        ttlSeconds,
+        now: currentNow,
+        limits: grant.limits,
+        policy: grant.policy,
+        trace: {
+          source: "shared_agent_model_token",
+          ownerSlug: ownerSlug(assigned),
+          agentId,
+        },
       });
-      res.json(response);
-    } catch (error) {
-      if (error instanceof AgentModelTokenForbiddenError) {
-        res.status(403).json(FORBIDDEN);
-        return;
+      if (assigned.gateway?.gatewayId === bound.gatewayId) {
+        await tokenStore.revokeOwnerGatewayTokens?.({
+          ownerUid: assigned.uid,
+          excludeGatewayId: bound.gatewayId,
+          now: currentNow,
+        });
       }
-      throw error;
-    }
+      if (typeof issued.record.expiresAt !== "number") {
+        throw new Error("agent model token was issued without an expiry");
+      }
+      return {
+        value: issued.token,
+        expiresAt: issued.record.expiresAt,
+        provider,
+        purpose,
+      };
+    });
+    res.json(response);
   });
 }
 
