@@ -26,7 +26,7 @@ jq -e '.characterSvg | startswith("<svg")' <<<"$state" >/dev/null || fail "/desk
 jq -e '.look.style and .look.color' <<<"$state" >/dev/null || fail "/desk/state carries no look"
 
 apps="$(curl -fsS "$control/apps")" || fail "/apps did not answer"
-for id in chromium org.gnome.Nautilus; do
+for id in chromium folio; do
   jq -e --arg id "$id" 'any(.[]; .id == $id)' <<<"$apps" >/dev/null || fail "/apps does not list $id: $(jq -c '[.[].id]' <<<"$apps")"
 done
 icon="$(jq -r '.[] | select(.id == "chromium") | .icon' <<<"$apps")"
@@ -73,4 +73,4 @@ jq -e --arg url "$control/desk" 'any(.[]; .type == "page" and .url == $url)' <<<
   || fail "Chromium is not showing the Desk: $(jq -c '[.[] | select(.type == "page") | .url]' <<<"$tabs")"
 title="$(jq -r --arg url "$control/desk" '[.[] | select(.type == "page" and .url == $url) | .title][0]' <<<"$tabs")"
 
-printf 'desk: app window %s floating with no browser window, page served, default note, %s apps with chromium + Nautilus, note round trip, launch validated, time zone round trip (%s), idle %s%% with the Desk in front, Chromium policy homepage on "%s"\n' "$desk_class" "$(jq length <<<"$apps")" "${desk_zone:-not set yet}" "$idle" "$title"
+printf 'desk: app window %s floating with no browser window, page served, default note, %s apps with chromium + Files, note round trip, launch validated, time zone round trip (%s), idle %s%% with the Desk in front, Chromium policy homepage on "%s"\n' "$desk_class" "$(jq length <<<"$apps")" "${desk_zone:-not set yet}" "$idle" "$title"

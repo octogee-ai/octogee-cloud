@@ -62,6 +62,61 @@ die 'installation timed out'
         self.assertIn('candidate.failed.serial.log', uploads)
 
 
+class FirstBootUnlockTests(unittest.TestCase):
+    INSTALLER_BOOT = 'BdsDxe: starting Boot0001 "UEFI QEMU DVD-ROM QM00001 " from PciRoot(0x0)/Pci(0x1F,0x2)/Sata(0x0,0xFFFF,0x0)\n'
+    DISK_BOOT = 'BdsDxe: starting Boot0004 "Limine" from HD(1,GPT,D9E8A8FC-6940-45D5-B439-899217C0E0DD,0x800,0x400000)/\\EFI\\limine\\limine_x64.efi\n'
+
+    def wait(self, phases, disk_boot_poll=0, typing_fails=False):
+        functions = Path(__file__).with_name('pipeline.sh').read_text().split('mkdir -p "$WORK"', 1)[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'luks_passphrase').write_text('4071')
+            (root / 'phases').write_text('\n'.join(phases) + '\n')
+            (root / 'serial.log').write_text(self.INSTALLER_BOOT)
+            (root / 'disk-boot').write_text(self.DISK_BOOT)
+            result = subprocess.run(['bash', '-c', functions + r"""
+WORK="$EVIDENCE_WORK"
+MONITOR="$WORK/monitor.sock"
+guest_started=0
+echo 0 > "$WORK/poll"
+guest_ssh() {
+  local poll phase
+  poll=$(( $(cat "$WORK/poll") + 1 ))
+  echo "$poll" > "$WORK/poll"
+  if [[ "$poll" == "$TEST_DISK_BOOT_POLL" ]]; then cat "$WORK/disk-boot" >> "$WORK/serial.log"; fi
+  phase="$(sed -n "${poll}p" "$WORK/phases")"
+  [[ "$phase" != - ]] && echo "$phase"
+}
+qemu_running() { true; }
+sleep() { :; }
+socat() { [[ "$TEST_TYPING_FAILS" == 0 ]] || return 1; printf '%s %s\n' "$(cat "$WORK/poll")" "$(cat)" >> "$WORK/keys"; }
+wait_installed_guest 3600
+"""], env={**os.environ, 'OMARCHY_VERSION': 'fixture', 'OMARCHY_ISO_SHA256': 'fixture',
+                       'IMAGE_NAME': 'candidate', 'IMAGE_BUCKET': 'gs://fixture', 'DISK_GB': '40',
+                       'IMAGE_DEVICE': '/dev/disk/by-id/google-octogee-image', 'EVIDENCE_WORK': directory,
+                       'TEST_DISK_BOOT_POLL': str(disk_boot_poll), 'TEST_TYPING_FAILS': str(int(typing_fails))},
+                capture_output=True, text=True, timeout=10)
+            keys = (root / 'keys').read_text().splitlines() if (root / 'keys').exists() else []
+            return result, keys
+
+    def test_passphrase_is_typed_at_the_console_once_firmware_starts_the_installed_disk_until_ssh_answers(self):
+        result, keys = self.wait(['-', '-', '-', '-', '-', '-', '-', 'installed'], disk_boot_poll=3)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        typed = ['sendkey 4', 'sendkey 0', 'sendkey 7', 'sendkey 1', 'sendkey ret']
+        self.assertEqual(keys, [f'4 {key}' for key in typed] + [f'7 {key}' for key in typed])
+        self.assertIn("typing its root's LUKS passphrase", result.stdout)
+
+    def test_nothing_is_typed_while_only_the_installer_has_booted(self):
+        result, keys = self.wait(['-', 'live', '-', '-', 'live', '-', 'installed'])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(keys, [])
+
+    def test_unreachable_console_is_logged_and_the_wait_continues(self):
+        result, keys = self.wait(['-', '-', '-', 'installed'], disk_boot_poll=1, typing_fails=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('could not type the LUKS passphrase at the guest console', result.stdout)
+
+
 class ImageDiskTests(unittest.TestCase):
     def prepare(self, device_bytes, block_device=True):
         functions = Path(__file__).with_name('pipeline.sh').read_text().split('mkdir -p "$WORK"', 1)[0]
@@ -111,6 +166,7 @@ class GatewayPreloadTests(unittest.TestCase):
             environment['OCTOGEE_DESKTOP_REGISTRY_SECRET'] = version_ref
         functions = Path(__file__).with_name('pipeline.sh').read_text().split('mkdir -p "$WORK"', 1)[0]
         with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / 'luks_passphrase').write_text('4071')
             result = subprocess.run(['bash', '-c', functions + r'''
 WORK="$EVIDENCE_WORK"
 PAYLOAD="$TEST_PAYLOAD"
@@ -124,6 +180,7 @@ guest_ssh() {
     return 1
   fi
   if [[ "$*" == *bash\ /tmp/customize/customize.sh* ]]; then
+    cat > "$WORK/customize-input"
     touch "$WORK/home-required"
   fi
   if [[ "$*" == */root/.docker/config.json* ]]; then cat > "$WORK/docker-config"; fi
@@ -148,6 +205,7 @@ echo PRELOAD_DONE
             token = (Path(directory) / 'pull-input').read_text() if (Path(directory) / 'pull-input').exists() else ''
             config = (Path(directory) / 'docker-config').read_text() if (Path(directory) / 'docker-config').exists() else ''
             self.providers = (Path(directory) / 'providers').read_text() if (Path(directory) / 'providers').exists() else ''
+            self.customize_input = (Path(directory) / 'customize-input').read_text() if (Path(directory) / 'customize-input').exists() else None
             return result, commands, token, config
 
     def test_preloads_the_digest_through_the_credential_helper_without_a_stored_login(self):
@@ -178,6 +236,11 @@ echo PRELOAD_DONE
         self.assertIn('/etc/octogee-gateway-edge-image', commands)
         self.assertIn('docker image inspect', commands)
         self.assertEqual(token, 'fixture-access-token')
+
+    def test_customization_receives_the_installed_roots_luks_passphrase_on_stdin(self):
+        result, _, _, _ = self.preload(customize=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(self.customize_input, '4071')
 
     def test_google_registry_routes_its_host_to_the_credential_helper(self):
         result, commands, token, config = self.preload(registry='us-central1-docker.pkg.dev/example/images')

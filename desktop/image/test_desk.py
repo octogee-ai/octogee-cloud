@@ -70,7 +70,7 @@ class DesktopEntryTest(unittest.TestCase):
             fx = Fixture(stack)
             live = [
                 ('chromium', 'Chromium', 'Network;WebBrowser;'),
-                ('org.gnome.Nautilus', 'Files', 'GNOME;GTK;System;FileTools;FileManager;Utility;Core;'),
+                ('folio', 'Files', 'System;FileTools;FileManager;'),
                 ('omawrite', 'Omawrite', 'Utility;'),
                 ('libreoffice-writer', 'LibreOffice Writer', 'Office;WordProcessor;'),
                 ('obsidian', 'Obsidian', 'Office;'),

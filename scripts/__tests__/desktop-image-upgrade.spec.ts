@@ -14,7 +14,7 @@ it('installs desktop packages from a dated Arch snapshot without upgrading the i
     const script = path.join(dir, 'customize.sh');
     writeFileSync(script, source.replaceAll('/tmp/pacman.log', path.join(dir, 'pacman.log')));
     const result = spawnSync('bash', [script], {
-      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, OMARCHY_VERSION: '4.5.0', IMAGE_NAME: 'test', UPGRADE_PROBE: probe, OMARCHY_ALLOW_DIRECT_PACMAN: '' },
+      env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, OMARCHY_VERSION: '4.6.0', IMAGE_NAME: 'test', UPGRADE_PROBE: probe, OMARCHY_ALLOW_DIRECT_PACMAN: '' },
       encoding: 'utf8',
     });
     expect(result.status).toBe(1);
@@ -22,7 +22,7 @@ it('installs desktop packages from a dated Arch snapshot without upgrading the i
     expect(optIn).toBe('1');
     expect(args.slice(0, 5)).toEqual(['--config', path.join(dir, 'pacman-build.conf'), '-Sy', '--noconfirm', '--needed']);
     const config = readFileSync(path.join(dir, 'pacman-build.conf'), 'utf8');
-    expect(config).toContain('https://archive.archlinux.org/repos/2026/10/22/$repo/os/$arch');
+    expect(config).toContain('https://archive.archlinux.org/repos/2026/12/02/$repo/os/$arch');
     expect(config).toContain('CacheServer = https://geo.mirror.pkgbuild.com/$repo/os/$arch');
     expect(config).not.toContain('pkgs.omarchy.org');
     expect(config).toContain('SigLevel = Required DatabaseOptional');
@@ -68,7 +68,7 @@ function stageMigrationRun(dir: string) {
   };
   const run = (migrationStatus: number) => spawnSync('bash', [script], {
     env: {
-      ...process.env, PATH: `${dir}:${process.env.PATH}`, OMARCHY_VERSION: '4.5.0', IMAGE_NAME: 'test',
+      ...process.env, PATH: `${dir}:${process.env.PATH}`, OMARCHY_VERSION: '4.6.0', IMAGE_NAME: 'test',
       OMARCHY_ALLOW_DIRECT_PACMAN: '', MIGRATION_PROBE: probes.migration, MIGRATION_STATUS: String(migrationStatus),
       CONTINUATION_PROBE: probes.continued, SESSION_PROBE: probes.session, SUDOERS_PROBE: probes.sudoers, RUNTIME_DIR: runtimeDir,
     },
@@ -117,7 +117,7 @@ it('refuses to migrate when the desktop user\'s session bus never appears', () =
   }
 });
 
-it.each(["4.5.0-3", "4.5.0-2", "4.6.0-1", ""])("records the installed Omarchy version and refuses a stale or missing result (%s)", version => {
+it.each(["4.6.0-1", "4.5.0-3", "4.7.0-1", ""])("records the installed Omarchy version and refuses a stale or missing result (%s)", version => {
   const dir = mkdtempSync(path.join(tmpdir(), "vm-version-"));
   try {
     const source = readFileSync(path.resolve("../desktop/image/customize.sh"), "utf8");
@@ -126,11 +126,11 @@ it.each(["4.5.0-3", "4.5.0-2", "4.6.0-1", ""])("records the installed Omarchy ve
     const result = spawnSync("bash", ["-c", `${fn.replaceAll("/etc/octogee-computer.env", envFile)}
 omarchy() { printf '%s\\n' "$TEST_VERSION"; }
 record_image_identity`], {
-      env: { ...process.env, OMARCHY_VERSION: "4.5.0", OMARCHY_PACKAGE_VERSION: "4.5.0-3", IMAGE_NAME: "candidate", TEST_VERSION: version }, encoding: "utf8",
+      env: { ...process.env, OMARCHY_VERSION: "4.6.0", OMARCHY_PACKAGE_VERSION: "4.6.0-1", IMAGE_NAME: "candidate", TEST_VERSION: version }, encoding: "utf8",
     });
-    if (version === "4.5.0-3") {
+    if (version === "4.6.0-1") {
       expect(result.status).toBe(0);
-      expect(readFileSync(envFile, "utf8")).toBe("OMARCHY_ISO_VERSION=4.5.0\nOMARCHY_VERSION=4.5.0-3\nIMAGE_NAME=candidate\n");
+      expect(readFileSync(envFile, "utf8")).toBe("OMARCHY_ISO_VERSION=4.6.0\nOMARCHY_VERSION=4.6.0-1\nIMAGE_NAME=candidate\n");
     } else {
       expect(result.status).not.toBe(0);
       expect(existsSync(envFile)).toBe(false);

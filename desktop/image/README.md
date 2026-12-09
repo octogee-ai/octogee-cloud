@@ -82,14 +82,18 @@ host, and a secret that does not hold `username:password` fails the same way.
    `../rootfs`.
 2. `pipeline.sh` (on the builder) downloads the ISO, verifies it against the
    checksum pinned in `build.sh`, renders the `cidata` drive (native installer
-   layout for `/dev/vda`, a throwaway build password, a one-build SSH key),
-   and runs Omarchy's unattended install in QEMU/KVM directly onto the
-   attached image disk.
+   layout for `/dev/vda` with the LUKS root the installer requires, a throwaway
+   build password and LUKS passphrase, a one-build SSH key), and runs Omarchy's
+   unattended install in QEMU/KVM directly onto the attached image disk. The
+   installed system's first boot asks for the passphrase on the console, so the
+   pipeline types it through the QEMU monitor until the guest answers SSH.
 3. The build preloads the digest-addressed isolated gateway and gateway-edge
    images into Docker on the boot disk, then verifies both are present.
    `customize.sh` (inside the guest, as root) installs the session packages,
    builds `wlrctl` from its pinned release archive, installs pinned noVNC and websockify, copies the overlay
-   and session scripts, enables the units, sets Limine's timeout to zero,
+   and session scripts, enables the units, enrolls the boot unlock key and
+   removes the build passphrase (see [Encrypted root](#encrypted-root)), sets
+   Limine's timeout to zero,
    cleans the kernel command line, resets the machine identity and SSH host
    keys, and records the image name in `/etc/octogee-computer-image`.
    `/etc/octogee-computer.env` records both the ISO version and installed Omarchy
@@ -123,7 +127,8 @@ python3 -m unittest desktop/image/test_acceptance.py
 Boots the newest image in the family (or `--image <name>`), waits for SSH,
 verifies every installed service executable with `systemd-analyze`,
 checks the modules, all five services (including the registration agent), and
-the root-growth oneshot's result,
+the root-growth oneshot's result, a LUKS root that fills a boot disk created
+larger than the image,
 waits for the desktop to report a Chromium
 client on the loopback control API, requires Chromium on the AT-SPI registry
 (`acceptance/accessibility-bus.sh`), takes a screenshot, drives a navigation
@@ -222,7 +227,7 @@ on change.
 Acceptance (`acceptance/desk.sh`, run before the style round trip so the
 boot-time window state is what it sees) checks the Desk app window is present
 and floating with no normal browser window open, the served page, the default note and
-SVG in `/desk/state`, `chromium` and `org.gnome.Nautilus` in `/apps` with a
+SVG in `/desk/state`, `chromium` and `folio` in `/apps` with a
 resolvable icon, a `POST /desk/note` round trip into `desk.json`, launch input
 validation, a `POST /timezone` round trip against `timedatectl` (and that the
 system zone matches `desk.json` once the agent has written one), at least 85%
@@ -234,8 +239,8 @@ and Chromium actually showing the Desk.
 | Unit | Role |
 | --- | --- |
 | `octo-home-disk.service` | oneshot before Docker, the agent, and the desktop: mounts the attached `octogee-home` pd-ssd (formatting it btrfs only when blank) at `/srv/octogee` and binds `/home/octo` from its `desktop-home`, so the user home (gateway data, desktop profile, Documents, checkpoint staging) lives on its own quota-sized disk and image churn on the boot disk cannot fill it; refuses to start the agent or desktop when the disk is missing or holds another filesystem; before seeding a fresh home whose `octogee-home-restore` instance attribute is `checkpoint` it writes the restore gate `/srv/octogee/home-restore.gate`; it retries a metadata server that is unreachable or answers 5xx or 429, and fails closed when it still cannot tell or answers an unexpected value; on an `x11` VM (`octo-desktop-wanted` exits 1) it skips the `/home/octo` bind, so the login home stays on the boot disk and only the X11 gateway container mounts `desktop-home` |
-| `octo-grow-root.service` | oneshot before Docker and the agent: grows the root partition (`sfdisk` + `partx`) and the btrfs filesystem to fill the boot disk, so `gcloud compute disks resize` plus a reboot recovers a full VM; a no-op when the partition already fills the disk |
-| `systemd-zram-setup@zram0.service` | zstd-compressed swap in RAM sized to the machine's memory (`/etc/systemd/zram-generator.conf`), with Omarchy's zram reclaim tuning (`/etc/sysctl.d/99-omarchy-sysctl.conf`: `vm.swappiness=150`, `vm.page-cluster=0`), so a memory spike slows the desktop instead of OOM-killing it; acceptance requires it active with swappiness above 100 |
+| `octo-grow-root.service` | oneshot before Docker and the agent: grows the root partition to whole mebibytes (`sfdisk` + `partx`), the LUKS mapping on it (`cryptsetup resize` with the boot unlock key) and the btrfs filesystem to fill the boot disk, so `gcloud compute disks resize` plus a reboot recovers a full VM; a no-op when the partition already fills the disk |
+| `systemd-zram-setup@zram0.service` | zstd-compressed swap in RAM sized to the machine's memory (`/etc/systemd/zram-generator.conf`), with the image's own reclaim setting (`/etc/sysctl.d/zzz-octogee-computer.conf`: `vm.swappiness=150`, which sorts after Omarchy's memory profiles; Omarchy 4.6 picks its own value from the memory of the machine it was installed on, here the build guest) and Omarchy's `vm.page-cluster=0`, so a memory spike slows the desktop instead of OOM-killing it; acceptance requires it active with swappiness above 100 |
 | `octo-seatd.service` | seatd unbound from a VT, so the compositor gets a seat with no console |
 | `octo-desktop-wanted` | `ExecCondition` (run as root) of `octo-seatd` and `octo-desktop`: reads the `octogee-computer-desktop` instance attribute and skips both units when it is `x11`, because that VM runs the Hobby X11 desktop inside its gateway container; a missing attribute or `omarchy` starts them, and an unreachable metadata server or any other value fails the units |
 | `user-runtime-dir@1000.service` | creates the desktop user's runtime mount before compositor sockets; user linger keeps it alive without an SSH session |
@@ -251,7 +256,7 @@ instead of waiting for the timeout. `octo` has passwordless sudo and a polkit ru
 request for `octo` without a password, so Omarchy's own update, power and
 disk actions never raise a password prompt: this is the user's own
 VM and the isolated class is full power.
-SDDM is masked because this image's desktop service owns the display. The
+greetd is masked because this image's desktop service owns the display. The
 runtime-directory dependency prevents logind from mounting over live Wayland
 sockets when the first SSH session opens.
 
@@ -282,12 +287,26 @@ doubling to thirty. The fleet controller creates a checkpoint-restoring computer
 image labeled `home-restore=gated-v1`. A retained home never has the gate and
 boots as before.
 
+## Encrypted root
+
+Omarchy's installer encrypts every install, so the image's root is a LUKS
+volume. Nobody can type a passphrase at a VM's boot, so `customize.sh` runs
+Omarchy's own `omarchy-setup-security-passwordless-login` to enroll a key file
+(`/crypto_keyfile.bin`) that the initramfs carries, and then removes the
+build's passphrase, which leaves the key file as the volume's only key.
+
+Every VM booted from one image carries the same key file, in a boot image on
+the unencrypted boot partition. The LUKS layer therefore keeps the installer
+and Omarchy's tooling on their supported path; it does not protect the root
+from someone who holds the disk. Google Cloud's disk encryption protects the
+boot and home disks at rest.
+
 ## Pins
 
 | Input | Where |
 | --- | --- |
-| Omarchy 4.5.0 x86 ISO + sha256 | `build.sh` (`ISO_SHA256`); [official download](https://omarchy.org/) |
-| Omarchy `4.5.0-3` and session packages | `customize.sh` checks `OMARCHY_PACKAGE_VERSION` and uses the dated [Arch Linux Archive index](https://archive.archlinux.org/repos/2026/10/22/) for session packages. Pacman can fetch those exact signed files from the official Arch mirror. |
+| Omarchy 4.6.0 x86 ISO + sha256 | `build.sh` (`ISO_SHA256`); [official download](https://omarchy.org/) |
+| Omarchy `4.6.0-1` and session packages | `customize.sh` checks `OMARCHY_PACKAGE_VERSION` and uses the dated [Arch Linux Archive index](https://archive.archlinux.org/repos/2026/12/02/) for session packages. Pacman can fetch those exact signed files from the official Arch mirror. |
 | wlrctl 0.2.2 release archive + sha256 | `../rootfs/usr/share/omarchy/octo-desktop/fetch-wlrctl.sh`; Debian's copy of the upstream release |
 | noVNC, websockify | `customize.sh` |
 | hyprbars (hyprwm/hyprland-plugins commit) | `customize.sh` (`HYPRBARS_COMMIT`) |
