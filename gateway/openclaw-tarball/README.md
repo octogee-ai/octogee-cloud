@@ -343,11 +343,12 @@ once the workflow qualifies it.
 
 Based on frozen OpenClaw `2026.12.6` (`3276e4c9262960703e50580b3e2546457b52667a`),
 `octogee/wave3-slim-mobility-overlay` slims the 30-commit `1cafbc5bfaa0` series
-by dropping 91 files across platform-migrated fork layers (`ctx.scheduledRequester`,
-VM `reviewerGuard` / single approval reviewer / fork requester propagation,
-`event.isFinalReply`, and optional dashboard participant labels) plus all 29
-intermediate fixup commits, and reorganizes the retained platform overlay into
-10 clean, single-purpose DCO-signed topic commits:
+by dropping 78 files across platform-migrated fork layers (`ctx.scheduledRequester`,
+VM `reviewerGuard` / single approval reviewer / fork requester propagation, and
+optional dashboard participant labels) plus all 29 intermediate fixup commits,
+while retaining the minimal 1-field `event.isFinalReply` public observer flag on
+`message_sent` and organizing the retained platform overlay into 10 clean,
+single-purpose DCO-signed topic commits:
 
 1. Retained SQLite non-regular worker path failure diagnostics
 2. Retained-home prelaunch config authoring (`config patch --allow-size-drop`, first-write health baseline, `doctor --skip-recovery-backups`, lazy offline Doctor/migration imports)

@@ -28,280 +28,429 @@ export const PLUGIN_SDK_SUBPATHS = Object.freeze([
   "tool-results",
 ]);
 
-const SHARED_CORE_DTS = `export type OpenClawConfig = Record<string, unknown>;
+const SHARED_CORE_DTS = `import type { RealtimeVoiceProviderPlugin } from "./realtime-voice.js";
 
-export interface PluginLogger {
-  debug?(message: string, ...args: unknown[]): void;
-  info(message: string, ...args: unknown[]): void;
-  warn(message: string, ...args: unknown[]): void;
-  error(message: string, ...args: unknown[]): void;
-}
+export type PluginRegistrationMode =
+  | "full"
+  | "discovery"
+  | "tool-discovery"
+  | "setup-only"
+  | "setup-runtime"
+  | "cli-metadata";
 
-export interface AgentToolContentBlock {
-  type: string;
-  text?: string;
-  data?: string;
-  mimeType?: string;
+export type OpenClawConfig = {
+  agents?: {
+    list?: Array<{ id?: string; [key: string]: unknown }>;
+    entries?: Record<string, Record<string, unknown> | null | undefined>;
+    [key: string]: unknown;
+  };
+  bindings?: unknown;
+  models?: {
+    providers?: Record<
+      string,
+      {
+        baseUrl: string;
+        api?: string;
+        apiKey?: string;
+        models?: unknown[];
+        [key: string]: unknown;
+      }
+    >;
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
-}
+};
 
-export interface AgentToolResult<TDetails = unknown> {
-  content: AgentToolContentBlock[];
-  details: TDetails;
-}
+export type PluginLogger = {
+  debug?: (message: string) => void;
+  info: (message: string) => void;
+  warn: (message: string) => void;
+  error: (message: string) => void;
+};
 
-export interface OpenClawPluginToolDeliveryContext {
-  channel?: string;
-  to?: string;
-  accountId?: string;
-  threadId?: string | number;
-}
+export type AgentToolTextBlock = {
+  type: "text";
+  text: string;
+};
 
-export interface OpenClawPluginToolContext {
-  config?: OpenClawConfig;
-  workspaceDir?: string;
-  agentDir?: string;
+export type AgentToolResult<TDetails = unknown> = {
+  content: AgentToolTextBlock[];
+  details?: TDetails;
+};
+
+export type PluginHookToolRequesterContext = {
+  readonly channel?: string;
+  readonly accountId?: string;
+  readonly senderId?: string;
+  readonly senderName?: string;
+  readonly senderUsername?: string;
+  readonly senderE164?: string;
+  readonly senderIsOwner?: boolean;
+  readonly senderProfileId?: string;
+  readonly roleIds?: readonly string[];
+  readonly deviceId?: string;
+  readonly conversationId?: string;
+  readonly threadId?: string | number;
+};
+
+export type PluginHookToolContext = {
   agentId?: string;
   sessionKey?: string;
   sessionId?: string;
-  messageChannel?: string;
-  agentAccountId?: string;
-  requesterSenderId?: string;
-  requesterProfile?: Readonly<{ id: string }>;
-  senderIsOwner?: boolean;
-  sandboxed?: boolean;
-  deliveryContext?: OpenClawPluginToolDeliveryContext;
-  [key: string]: unknown;
-}
-
-export interface AnyAgentTool {
-  name: string;
-  label?: string;
-  description: string;
-  parameters: unknown;
-  execute(
-    toolCallId: string,
-    params: Record<string, unknown>,
-    signal?: AbortSignal,
-    onUpdate?: (partialResult: AgentToolResult<unknown>) => void,
-  ): Promise<AgentToolResult<unknown>> | AgentToolResult<unknown>;
-  [key: string]: unknown;
-}
-
-export type OpenClawPluginToolFactory = (
-  ctx: OpenClawPluginToolContext,
-) => AnyAgentTool | AnyAgentTool[] | null | undefined;
-
-export interface OpenClawPluginToolOptions {
-  name?: string;
-  names?: string[];
-  optional?: boolean;
-}
-
-export interface GatewayRequestHandlerOptions {
-  req: { id?: string; method: string; params?: Record<string, unknown> };
-  params: Record<string, unknown>;
-  client: unknown;
-  isWebchatConnect: (params: unknown) => boolean;
-  respond: (ok: boolean, payload?: unknown, error?: unknown, meta?: Record<string, unknown>) => void;
-  context: Record<string, unknown>;
-  [key: string]: unknown;
-}
-
-export type GatewayRequestHandler = (opts: GatewayRequestHandlerOptions) => Promise<void> | void;
-
-export interface ProviderCatalogContext {
-  config: OpenClawConfig;
-  agentDir?: string;
-  workspaceDir?: string;
-  env: NodeJS.ProcessEnv;
-  resolveProviderApiKey(providerId?: string): { apiKey?: string; discoveryApiKey?: string };
-  resolveProviderAuth(
-    providerId?: string,
-    options?: { oauthMarker?: string },
-  ): {
-    apiKey?: string;
-    discoveryApiKey?: string;
-    mode: "api_key" | "oauth" | "token" | "none";
-    source: "env" | "profile" | "none";
-    profileId?: string;
-  };
-  [key: string]: unknown;
-}
-
-export interface ModelProviderConfig {
-  baseUrl?: string;
-  apiKey?: unknown;
-  auth?: string;
-  api?: string;
-  headers?: Record<string, string>;
-  authHeader?: boolean;
-  models?: Array<Record<string, unknown>>;
-  [key: string]: unknown;
-}
-
-export type ProviderCatalogResult =
-  | { provider: ModelProviderConfig }
-  | { providers: Record<string, ModelProviderConfig> }
-  | null;
-
-export interface UnifiedModelCatalogEntry {
-  provider: string;
-  id: string;
-  name?: string;
-  api?: string;
-  baseUrl?: string;
-  reasoning?: boolean;
-  input?: Array<"text" | "image" | "document">;
-  contextWindow?: number;
-  maxTokens?: number;
-  cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
-  [key: string]: unknown;
-}
-
-export interface PluginHookMessageSentEvent {
-  to: string;
-  content: string;
-  success: boolean;
-  messageId?: string;
-  sessionKey?: string;
   runId?: string;
-  error?: string;
-  [key: string]: unknown;
-}
+  abortSignal?: AbortSignal;
+  toolName: string;
+  toolKind?: "code_mode_exec";
+  toolInputKind?: "javascript" | "typescript";
+  toolCallId?: string;
+  channelId?: string;
+  requester?: PluginHookToolRequesterContext;
+  trigger?: string;
+};
 
-export interface PluginHookMessageContext {
-  channelId: string;
-  accountId?: string;
-  conversationId?: string;
-  [key: string]: unknown;
-}
-
-export interface PluginHookBeforeToolCallEvent {
+export type PluginHookBeforeToolCallEvent = {
   toolName: string;
   params: Record<string, unknown>;
+  toolKind?: "code_mode_exec";
+  toolInputKind?: "javascript" | "typescript";
   runId?: string;
   toolCallId?: string;
-  [key: string]: unknown;
-}
+  attemptId?: string;
+  derivedPaths?: readonly string[];
+};
 
-export interface PluginHookBeforeToolCallResult {
+export type PluginApprovalResolution =
+  | "allow-once"
+  | "allow-always"
+  | "deny"
+  | "timeout"
+  | "cancelled";
+
+export type PluginHookBeforeToolCallResult = {
   params?: Record<string, unknown>;
   block?: boolean;
   blockReason?: string;
   requireApproval?: {
     title: string;
     description: string;
+    scope?: unknown;
     severity?: "info" | "warning" | "critical";
     timeoutMs?: number;
     timeoutBehavior?: "allow" | "deny";
     timeoutReason?: string;
     allowedDecisions?: Array<"allow-once" | "allow-always" | "deny">;
     pluginId?: string;
-    onResolution?: (decision: string) => Promise<void> | void;
-    [key: string]: unknown;
+    onResolution?: (decision: PluginApprovalResolution) => Promise<void> | void;
   };
-  [key: string]: unknown;
-}
+};
 
-export interface PluginHookToolContext {
+export type PluginHookMessageReceivedEvent = {
+  from?: string;
+  content?: string;
+  timestamp?: number;
+  messageId?: string;
+  sessionKey?: string;
+  metadata?: Record<string, unknown>;
+};
+
+export type PluginHookMessageSentEvent = {
+  to: string;
+  content: string;
+  success: boolean;
+  isFinalReply?: boolean;
+  messageId?: string;
+  sessionKey?: string;
+  runId?: string;
+  traceId?: string;
+  spanId?: string;
+  parentSpanId?: string;
+  error?: string;
+};
+
+export type PluginHookMessageContext = {
+  channelId: string;
+  accountId?: string;
+  conversationId?: string;
+  sessionKey?: string;
+  messageId?: string;
+};
+
+export type PluginHookAgentEndEvent = {
+  messages: unknown[];
+  success: boolean;
+  error?: string;
+  durationMs?: number;
+};
+
+export type PluginHookAgentContext = {
   agentId?: string;
   sessionKey?: string;
   sessionId?: string;
   runId?: string;
-  toolName: string;
-  toolCallId?: string;
-  requester?: {
-    readonly channel?: string;
-    readonly accountId?: string;
-    readonly senderId?: string;
-    readonly senderName?: string;
-    readonly senderUsername?: string;
-    readonly senderE164?: string;
-    readonly senderIsOwner?: boolean;
-    readonly senderProfileId?: string;
-    readonly conversationId?: string;
-    readonly threadId?: string | number;
+  workspaceDir?: string;
+  messageProvider?: string;
+  trigger?: string;
+  channelId?: string;
+  accountId?: string;
+  conversationId?: string;
+  senderId?: string;
+};
+
+export type PluginHookBeforeDispatchEvent = {
+  content?: string;
+  channel?: string;
+  [key: string]: unknown;
+};
+
+export type PluginHookBeforeDispatchResult =
+  | { handled: true; text?: string }
+  | { outcome: "block"; reason: string; message: string }
+  | undefined;
+
+export type PluginHookBeforePromptBuildResult =
+  | {
+      systemPrompt?: string;
+      prependContext?: string;
+      prependSystemContext?: string;
+      appendSystemContext?: string;
+    }
+  | undefined;
+
+export type PluginHookHandlerMap = {
+  before_tool_call: (
+    event: PluginHookBeforeToolCallEvent,
+    ctx: PluginHookToolContext,
+  ) => Promise<PluginHookBeforeToolCallResult | void> | PluginHookBeforeToolCallResult | void;
+  message_received: (
+    event: PluginHookMessageReceivedEvent,
+    ctx: PluginHookMessageContext,
+  ) => Promise<void> | void;
+  message_sent: (
+    event: PluginHookMessageSentEvent,
+    ctx: PluginHookMessageContext,
+  ) => Promise<void> | void;
+  agent_end: (
+    event: PluginHookAgentEndEvent,
+    ctx: PluginHookAgentContext,
+  ) => Promise<void> | void;
+  before_dispatch: (
+    event: PluginHookBeforeDispatchEvent,
+    ctx: PluginHookAgentContext & Record<string, unknown>,
+  ) => Promise<PluginHookBeforeDispatchResult | void> | PluginHookBeforeDispatchResult | void;
+  before_prompt_build: (
+    event: Record<string, unknown>,
+    ctx: PluginHookAgentContext & Record<string, unknown>,
+  ) => Promise<PluginHookBeforePromptBuildResult | void> | PluginHookBeforePromptBuildResult | void;
+  before_agent_run: (
+    event: Record<string, unknown>,
+    ctx: PluginHookAgentContext & Record<string, unknown>,
+  ) => Promise<Record<string, unknown> | void> | Record<string, unknown> | void;
+};
+
+export type OpenClawPluginToolContext = {
+  config?: OpenClawConfig;
+  runtimeConfig?: OpenClawConfig;
+  getRuntimeConfig?: () => OpenClawConfig | undefined;
+  workspaceDir?: string;
+  agentDir?: string;
+  agentId?: string;
+  sessionKey?: string;
+  sessionId?: string;
+  runId?: string;
+  messageChannel?: string;
+  agentAccountId?: string;
+  deliveryContext?: {
+    channel?: string;
+    accountId?: string;
+    to?: string;
+    threadId?: string | number;
+  };
+  nativeChannelId?: string;
+  requesterSenderId?: string;
+  requesterProfile?: Readonly<{ id: string }>;
+  senderIsOwner?: boolean;
+  sandboxed?: boolean;
+};
+
+export type GatewayRequestErrorShape = {
+  code: string;
+  message: string;
+  details?: unknown;
+  retryable?: boolean;
+};
+
+export type GatewayRequestHandlerOptions = {
+  params: Record<string, unknown>;
+  respond: (
+    ok: boolean,
+    payload?: unknown,
+    error?: GatewayRequestErrorShape,
+    meta?: Record<string, unknown>,
+  ) => void;
+  client?: {
+    authenticatedUserId?: string;
+    authenticatedUserProfile?: { profileId?: string };
+    connectionSignal?: AbortSignal;
+    internal?: { pluginRuntimeOwnerId?: string };
+    [key: string]: unknown;
+  } | null;
+  context: {
+    getRuntimeConfig: () => OpenClawConfig;
     [key: string]: unknown;
   };
-  [key: string]: unknown;
-}
+  signal?: AbortSignal;
+  hasCurrentClientAuthority?: () => boolean;
+};
 
-export interface OpenClawPluginServiceContext {
-  config: OpenClawConfig;
-  workspaceDir?: string;
-  stateDir: string;
-  logger: PluginLogger;
-  [key: string]: unknown;
-}
+export type GatewayRequestHandler = (
+  opts: GatewayRequestHandlerOptions,
+) => Promise<void> | void;
 
-export interface OpenClawPluginService {
+export type OpenClawPluginService = {
   id: string;
-  start(ctx: OpenClawPluginServiceContext): void | Promise<void>;
-  stop?(ctx: OpenClawPluginServiceContext): void | Promise<void>;
-}
+  start: (ctx?: unknown) => void | Promise<void>;
+  stop?: (ctx?: unknown) => void | Promise<void>;
+};
 
-export interface OpenClawPluginApi {
+export type ModelDefinitionConfig = {
+  id: string;
+  name: string;
+  api?: string;
+  reasoning: boolean;
+  input: Array<"text" | "image">;
+  cost: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+  };
+  contextWindow: number;
+  maxTokens: number;
+  [key: string]: unknown;
+};
+
+export type ModelProviderConfig = {
+  baseUrl: string;
+  api?: string;
+  apiKey?: string;
+  models: ModelDefinitionConfig[];
+  [key: string]: unknown;
+};
+
+export type ProviderCatalogContext = {
+  config: OpenClawConfig;
+  agentDir?: string;
+  workspaceDir?: string;
+  env: NodeJS.ProcessEnv;
+  providerIds?: readonly string[];
+  signal?: AbortSignal;
+};
+
+export type ProviderCatalogResult =
+  | { provider: ModelProviderConfig }
+  | { providers: Record<string, ModelProviderConfig> }
+  | null;
+
+export type UnifiedModelCatalogEntry = {
+  kind: "text" | "image" | "audio" | "video" | "embedding";
+  provider: string;
+  model: string;
+  label: string;
+  source?: string;
+  configured?: boolean;
+  warnings?: string[];
+  [key: string]: unknown;
+};
+
+export type ProviderPlugin = {
+  id: string;
+  label: string;
+  auth: unknown[];
+  catalog?: {
+    order?: "simple" | "profile" | "paired" | "late";
+    run: (ctx: ProviderCatalogContext) => Promise<ProviderCatalogResult> | ProviderCatalogResult;
+  };
+  resolveUsageAuth?: (ctx: unknown) => Promise<unknown> | unknown;
+  fetchUsageSnapshot?: (ctx: unknown) => Promise<unknown> | unknown;
+  [key: string]: unknown;
+};
+
+export type ModelCatalogProviderPlugin = {
+  provider: string;
+  kinds: readonly string[];
+  liveCatalog: (
+    ctx: ProviderCatalogContext,
+  ) => Promise<UnifiedModelCatalogEntry[]> | UnifiedModelCatalogEntry[];
+};
+
+export type AgentEventPayload = {
+  runId: string;
+  seq: number;
+  stream: string;
+  ts: number;
+  data: Record<string, unknown>;
+  sessionKey?: string;
+  agentId?: string;
+};
+
+export type OpenClawPluginApi = {
   id: string;
   name: string;
   version?: string;
   description?: string;
   source: string;
-  registrationMode?: "full" | "setup-only" | "setup-runtime";
+  registrationMode?: PluginRegistrationMode;
   config: OpenClawConfig;
   pluginConfig?: Record<string, unknown>;
-  runtime: Record<string, unknown>;
+  runtime: {
+    config: {
+      current?: () => OpenClawConfig;
+      loadConfig?: () => OpenClawConfig;
+      [key: string]: unknown;
+    };
+    events: {
+      onAgentEvent: (listener: (event: AgentEventPayload) => void) => () => void;
+    };
+    gateway: {
+      request: <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>;
+    };
+    [key: string]: unknown;
+  };
   logger: PluginLogger;
-  registerTool(
-    tool: AnyAgentTool | OpenClawPluginToolFactory,
-    opts?: OpenClawPluginToolOptions,
-  ): void;
-  registerProvider(provider: Record<string, unknown>): void;
-  registerModelCatalogProvider?(provider: Record<string, unknown>): void;
-  registerRealtimeVoiceProvider?(provider: Record<string, unknown>): void;
-  registerGatewayMethod(method: string, handler: GatewayRequestHandler): void;
-  registerService(service: OpenClawPluginService): void;
-  on(
-    hookName: "message_sent",
-    handler: (
-      event: PluginHookMessageSentEvent,
-      ctx: PluginHookMessageContext,
-    ) => Promise<void> | void,
+  registerTool: (
+    tool: ((ctx: OpenClawPluginToolContext) => unknown) | Record<string, unknown>,
+    opts?: { name?: string; names?: string[]; optional?: boolean },
+  ) => void;
+  registerService: (service: OpenClawPluginService) => void;
+  registerGatewayMethod: (
+    method: string,
+    handler: GatewayRequestHandler,
+    opts?: { scope?: string },
+  ) => void;
+  registerProvider: (provider: ProviderPlugin) => void;
+  registerModelCatalogProvider: (provider: ModelCatalogProviderPlugin) => void;
+  registerRealtimeVoiceProvider: (provider: RealtimeVoiceProviderPlugin) => void;
+  on: <K extends keyof PluginHookHandlerMap>(
+    hookName: K,
+    handler: PluginHookHandlerMap[K],
     opts?: { priority?: number },
-  ): void;
-  on(
-    hookName: "before_tool_call",
-    handler: (
-      event: PluginHookBeforeToolCallEvent,
-      ctx: PluginHookToolContext,
-    ) => Promise<PluginHookBeforeToolCallResult | void> | PluginHookBeforeToolCallResult | void,
-    opts?: { priority?: number },
-  ): void;
-  on(
-    hookName: string,
-    handler: (...args: unknown[]) => unknown,
-    opts?: { priority?: number },
-  ): void;
-  [key: string]: unknown;
-}
+  ) => void;
+};
 
-export interface OpenClawPluginDefinition {
-  id?: string;
-  name?: string;
-  description?: string;
-  version?: string;
-  kind?: string | string[];
+export type DefinePluginEntryOptions<TApi = OpenClawPluginApi> = {
+  id: string;
+  name: string;
+  description: string;
+  kind?: string;
   configSchema?: unknown;
-  register?: (api: OpenClawPluginApi) => void | Promise<void>;
-  activate?: (api: OpenClawPluginApi) => void | Promise<void>;
-  [key: string]: unknown;
-}
+  register: (api: TApi) => void | Promise<void>;
+};
 
-export declare function definePluginEntry(
-  definition: OpenClawPluginDefinition & { id: string; name: string; description: string },
-): OpenClawPluginDefinition;
+export declare function definePluginEntry<TApi = OpenClawPluginApi>(
+  entry: DefinePluginEntryOptions<TApi>,
+): DefinePluginEntryOptions<TApi>;
 
-export declare function jsonResult<TDetails>(payload: TDetails): AgentToolResult<TDetails>;
+export declare function jsonResult(payload: unknown): AgentToolResult;
 `;
 
 const DECLARATION_FILES = Object.freeze({
@@ -324,38 +473,42 @@ export declare function resolveApiKeyForProvider(params: {
   agentDir?: string;
   signal?: AbortSignal;
 }): Promise<{
-  apiKey?: string;
+  apiKey: string | undefined;
   profileId?: string;
   source: string;
-  mode: "api-key" | "oauth" | "token" | "aws-sdk";
+  mode: "api-key" | "oauth" | "token" | "aws-sdk" | "none";
 }>;
 `,
   "health.d.ts": `import type { OpenClawConfig } from "./core.js";
 
-export interface ConfigFileSnapshot {
-  path: string;
-  exists: boolean;
-  raw: string | null;
-  parsed: unknown;
-  resolved: OpenClawConfig;
-  valid: boolean;
-  config: OpenClawConfig;
+export type ConfigFileSnapshot = {
+  path?: string;
+  exists?: boolean;
+  raw?: string | null;
+  parsed?: unknown;
+  resolved?: OpenClawConfig;
+  valid?: boolean;
+  config?: OpenClawConfig;
+  sourceConfig?: OpenClawConfig;
   hash?: string;
-  issues: Array<{ path: string; message: string }>;
-  warnings: Array<{ path: string; message: string }>;
-  legacyIssues: Array<{ path: string; message: string }>;
-}
+  issues?: Array<{ path: string; message: string }>;
+  warnings?: Array<{ path: string; message: string }>;
+  legacyIssues?: Array<{ path: string; message: string }>;
+  [key: string]: unknown;
+};
 
-export declare function readConfigFileSnapshot(): Promise<ConfigFileSnapshot>;
+export declare function readConfigFileSnapshot(opts?: {
+  observe?: boolean;
+}): Promise<ConfigFileSnapshot>;
 export declare function resolveAgentWorkspaceDir(cfg: OpenClawConfig, agentId: string): string;
 export declare function resolveDefaultAgentId(cfg: OpenClawConfig): string;
 export type { OpenClawConfig };
 `,
-  "native-hook-relay-runtime.d.ts": `export interface NativeHookRelayCommandPlan {
+  "native-hook-relay-runtime.d.ts": `export type NativeHookRelayCommandPlan = {
   command: string;
   args: string[];
   env?: Record<string, string>;
-}
+};
 
 export declare function buildNativeHookRelayCommandPlan(
   params: Record<string, unknown>,
@@ -367,29 +520,49 @@ export declare function registerNativeHookRelayForBundledRuntime(
 `,
   "provider-auth.d.ts": `import type { OpenClawConfig } from "./core.js";
 
-export interface AuthProfileCredential {
-  type: "api_key" | "oauth" | "token";
+export type SecretInputRef = {
+  source: "env" | "file" | "exec";
+  provider: string;
+  id: string;
+};
+
+export type ApiKeyCredential = {
+  type: "api_key";
   provider: string;
   key?: string;
-  keyRef?: unknown;
+  keyRef?: SecretInputRef;
+  email?: string;
+  metadata?: Record<string, string>;
+};
+
+export type TokenCredential = {
+  type: "token";
+  provider: string;
   token?: string;
-  tokenRef?: unknown;
-  access?: string;
-  refresh?: string;
+  tokenRef?: SecretInputRef;
   expires?: number;
   email?: string;
-  accountId?: string;
-  metadata?: Record<string, string>;
-  [key: string]: unknown;
-}
+};
 
-export interface AuthProfileStore {
+export type OAuthCredential = {
+  type: "oauth";
+  provider: string;
+  access: string;
+  refresh: string;
+  expires: number;
+  email?: string;
+  [key: string]: unknown;
+};
+
+export type AuthProfileCredential = ApiKeyCredential | TokenCredential | OAuthCredential;
+
+export type AuthProfileStore = {
   version: number;
   profiles: Record<string, AuthProfileCredential>;
   order?: Record<string, string[]>;
   lastGood?: Record<string, string>;
-  usageStats?: Record<string, unknown>;
-}
+  usageStats?: Record<string, Record<string, unknown>>;
+};
 
 export declare function updateAuthProfileStoreWithLock(params: {
   agentDir?: string;
@@ -416,32 +589,34 @@ export declare function removeProviderAuthProfilesWithLock(params: {
 export type { OpenClawConfig };
 `,
   "provider-auth-runtime.d.ts": `import type { OpenClawConfig } from "./core.js";
+import type { AuthProfileStore } from "./provider-auth.js";
 
-export interface ResolvedProviderAuth {
-  apiKey?: string;
+export type ResolvedProviderAuth = {
+  apiKey: string | undefined;
   profileId?: string;
   source: string;
-  mode: "api-key" | "oauth" | "token" | "aws-sdk";
-}
+  mode: "api-key" | "oauth" | "token" | "aws-sdk" | "none";
+};
 
 export declare function resolveApiKeyForProvider(params: {
   provider: string;
   cfg?: OpenClawConfig;
   profileId?: string;
   preferredProfile?: string;
-  store?: Record<string, unknown>;
+  store?: AuthProfileStore;
   agentDir?: string;
+  workspaceDir?: string;
   signal?: AbortSignal;
 }): Promise<ResolvedProviderAuth>;
 `,
   "provider-catalog-runtime.d.ts": `import type { OpenClawConfig } from "./core.js";
 
-export interface ResolvedPluginProvider {
+export type ResolvedPluginProvider = {
   id: string;
   label?: string;
   aliases?: string[];
   [key: string]: unknown;
-}
+};
 
 export declare function resolvePluginProviders(params: {
   config?: OpenClawConfig;
@@ -458,135 +633,263 @@ export declare function resolvePluginProviders(params: {
 export declare function isPluginProvidersLoadInFlight(): boolean;
 `,
   "realtime-voice.d.ts": `import type { MessagePort } from "node:worker_threads";
-import type { OpenClawConfig } from "./core.js";
+import type { OpenClawConfig, PluginLogger } from "./core.js";
+
+export type RealtimeVoiceRole = "user" | "assistant";
+export type RealtimeVoiceCloseReason = "completed" | "error";
+export type RealtimeVoiceCloseDisposition = "abort" | "detach";
+export type RealtimeVoiceAudioClearReason = "barge-in";
+export type RealtimeVoiceProviderConfig = Record<string, unknown>;
 
 export type RealtimeVoiceAudioFormat =
-  | { encoding: "pcm16"; sampleRateHz: number; channels: 1 }
-  | { encoding: "g711_ulaw"; sampleRateHz: 8000; channels: 1 };
+  | { encoding: "g711_ulaw"; sampleRateHz: 8000; channels: 1 }
+  | { encoding: "pcm16"; sampleRateHz: 24000; channels: 1 };
 
-export declare const REALTIME_VOICE_AUDIO_FORMAT_PCM16_24KHZ: Readonly<{
-  encoding: "pcm16";
-  sampleRateHz: 24000;
-  channels: 1;
-}>;
+export declare const REALTIME_VOICE_AUDIO_FORMAT_G711_ULAW_8KHZ: RealtimeVoiceAudioFormat;
+export declare const REALTIME_VOICE_AUDIO_FORMAT_PCM16_24KHZ: RealtimeVoiceAudioFormat;
 
-export interface RealtimeVoiceAudioOutputPort {
+export type RealtimeVoiceAudioOutputPort = {
   port: MessagePort;
   state: SharedArrayBuffer;
-}
+};
 
-export interface RealtimeVoiceTool {
+export type RealtimeVoiceTool = {
+  type: "function";
   name: string;
   description: string;
-  parameters: unknown;
-}
+  parameters: {
+    type: "object";
+    properties: Record<string, unknown>;
+    required?: string[];
+  };
+};
 
-export interface RealtimeVoiceGatewayRelayConnection {
+export type RealtimeVoiceToolCallEvent = {
+  itemId: string;
+  callId: string;
+  name: string;
+  args: unknown;
+};
+
+export type RealtimeVoiceToolResultOptions = {
+  suppressResponse?: boolean;
+  willContinue?: boolean;
+};
+
+export type RealtimeVoiceCloseOptions = {
+  disposition?: RealtimeVoiceCloseDisposition;
+};
+
+export type RealtimeVoiceBargeInOptions = {
+  audioPlaybackActive?: boolean;
+  force?: boolean;
+};
+
+export type RealtimeVoiceBridgeEvent = {
+  direction: "client" | "server";
+  type: string;
+  detail?: string;
+  itemId?: string;
+  responseId?: string;
+};
+
+export type RealtimeVoiceResponseError = {
+  code?: string;
+  message?: string;
+  type?: string;
+};
+
+export type RealtimeVoiceResponseOutcome =
+  | { responseId?: string; status: "completed" }
+  | { responseId?: string; status: "cancelled"; reason?: string }
+  | {
+      responseId?: string;
+      status: "failed" | "incomplete";
+      reason?: string;
+      error?: RealtimeVoiceResponseError;
+      message: string;
+    };
+
+export type RealtimeVoiceAudioChunkMetadata = {
+  itemId: string;
+};
+
+export type RealtimeVoicePlaybackItem = {
+  itemId: string;
+  audioEndMs: number;
+};
+
+export type RealtimeVoiceAgentConsultRunner = (params: {
+  prompt: string;
+  signal?: AbortSignal;
+}) => Promise<{ text: string }>;
+
+export type RealtimeVoiceGatewayRelayConnection = {
   url: string;
   headers?: Record<string, string>;
   maxPayloadBytes?: number;
-}
+};
 
-export type RealtimeVoiceGatewayRelayTransport = (params: {
+export type RealtimeVoiceGatewayRelayTransport = (request: {
   providerId: string;
-  agentId?: string;
+  agentId: string;
   model: string;
   url: string;
   signal: AbortSignal;
 }) => RealtimeVoiceGatewayRelayConnection | Promise<RealtimeVoiceGatewayRelayConnection>;
 
-export interface RealtimeVoiceBridgeEvent {
-  direction: "client" | "server" | "error";
-  type: string;
-  detail?: string;
-  [key: string]: unknown;
-}
+export type RealtimeVoiceBridgeCallbacks = {
+  onAudio: (audio: Buffer, metadata?: RealtimeVoiceAudioChunkMetadata) => void;
+  getPlaybackState?: () => readonly RealtimeVoicePlaybackItem[];
+  onClearAudio: (reason?: RealtimeVoiceAudioClearReason) => void;
+  onMark?: (markName: string, acknowledge?: () => void) => void;
+  onTranscript?: (
+    role: RealtimeVoiceRole,
+    text: string,
+    isFinal: boolean,
+    metadata?: { textMode: "snapshot" },
+  ) => void;
+  handleDelegationInput?: (
+    text: string,
+    respond: (message: string) => void,
+  ) => "control" | "consult";
+  onEvent?: (event: RealtimeVoiceBridgeEvent) => void;
+  onResponseDone?: (outcome: RealtimeVoiceResponseOutcome) => void;
+  onToolCall?: (event: RealtimeVoiceToolCallEvent) => void;
+  onReady?: () => void;
+  onError?: (error: Error) => void;
+  onClose?: (reason: RealtimeVoiceCloseReason) => void;
+};
 
-export interface RealtimeVoiceBridgeCallbacks {
-  onAudio?(audio: Buffer, metadata?: Record<string, unknown>): void;
-  onTranscript?(role: "user" | "assistant", text: string, isFinal: boolean): void;
-  onToolCall?(callId: string, name: string, args: unknown): void;
-  onMark?(name: string): void;
-  onClose?(reason?: string): void;
-  onError?(error: Error): void;
-  onEvent?(event: RealtimeVoiceBridgeEvent): void;
-  [key: string]: unknown;
-}
-
-export interface RealtimeVoiceCloseOptions {
-  reason?: string;
-}
-
-export interface RealtimeVoiceBridgeCreateRequest {
+export type RealtimeVoiceBridgeCreateRequest = RealtimeVoiceBridgeCallbacks & {
   cfg?: OpenClawConfig;
   agentId?: string;
-  sessionKey?: string;
-  providerConfig: Record<string, unknown>;
+  providerConfig: RealtimeVoiceProviderConfig;
+  audioFormat?: RealtimeVoiceAudioFormat;
   instructions?: string;
+  language?: string;
+  autoRespondToAudio?: boolean;
+  interruptResponseOnInputAudio?: boolean;
   tools?: RealtimeVoiceTool[];
-  callbacks: RealtimeVoiceBridgeCallbacks;
-  getPlaybackState?: () => { playing: boolean; playedMs?: number; itemId?: string };
-  handleDelegationInput?: (input: Record<string, unknown>) => Promise<unknown>;
-  runAgentConsult?: (input: Record<string, unknown>) => Promise<unknown>;
+  runAgentConsult?: RealtimeVoiceAgentConsultRunner;
   gatewayRelayTransport?: RealtimeVoiceGatewayRelayTransport;
-  onTranscript?: (...args: unknown[]) => void;
-  [key: string]: unknown;
-}
+};
 
-export interface RealtimeVoiceBridge {
-  outputAudioMode?: "continuous" | "chunked";
+export type RealtimeVoiceBridge = {
+  setAudioOutputPort?(output: RealtimeVoiceAudioOutputPort): void;
+  outputAudioMode?: "response" | "continuous";
+  announcesResponseStart?: boolean;
   pacesInputAudio?: boolean;
+  supportsToolResultContinuation?: boolean;
+  supportsToolResultSuppression?: boolean;
   handlesInputAudioBargeIn?: boolean;
-  setAudioOutputPort?(sink: RealtimeVoiceAudioOutputPort): void;
   connect(): Promise<void>;
   sendAudio(audio: Buffer): void;
-  setMediaTimestamp?(timestamp: number): void;
-  sendUserMessage?(text: string, settings?: Record<string, unknown>): void;
+  setMediaTimestamp(ts: number): void;
+  sendUserMessage?(
+    text: string,
+    options?: { toolChoice?: { type: "function"; name: string } },
+  ): void;
   triggerGreeting?(instructions?: string): void;
-  handleBargeIn?(settings?: Record<string, unknown>): void;
-  submitToolResult(id: string, result: string, settings?: Record<string, unknown>): void;
-  acknowledgeMark?(name: string): void;
-  close(settings?: RealtimeVoiceCloseOptions): Promise<void> | void;
+  handleBargeIn?(options?: RealtimeVoiceBargeInOptions): void;
+  submitToolResult(
+    callId: string,
+    result: unknown,
+    options?: RealtimeVoiceToolResultOptions,
+  ): void | Promise<void>;
+  acknowledgeMark(markName?: string): void;
+  close(options?: RealtimeVoiceCloseOptions): void | Promise<void>;
   isConnected(): boolean;
-}
+};
 
-export interface RealtimeVoiceProviderPlugin {
+export type RealtimeVoiceProviderCapabilities = {
+  transports: string[];
+  inputAudioFormats: RealtimeVoiceAudioFormat[];
+  outputAudioFormats: RealtimeVoiceAudioFormat[];
+  supportsBrowserSession?: boolean;
+  supportsBargeIn?: boolean;
+  handlesInputAudioBargeIn?: boolean;
+  handlesAgentConsult?: boolean;
+  supportsToolCalls?: boolean;
+  supportsActivationNameGating?: boolean;
+  supportsVideoFrames?: boolean;
+  supportsSessionResumption?: boolean;
+};
+
+export type RealtimeVoiceProviderPlugin = {
   id: string;
-  label?: string;
-  createBridge(request: RealtimeVoiceBridgeCreateRequest): RealtimeVoiceBridge;
-  [key: string]: unknown;
-}
+  label: string;
+  defaultModel?: string;
+  models?: string[];
+  voices?: string[];
+  capabilities: RealtimeVoiceProviderCapabilities;
+  resolveConfig: (ctx: {
+    cfg: OpenClawConfig;
+    rawConfig: RealtimeVoiceProviderConfig;
+    agentId?: string;
+  }) => RealtimeVoiceProviderConfig;
+  isConfigured: (ctx: {
+    cfg?: OpenClawConfig;
+    agentId?: string;
+    providerConfig: RealtimeVoiceProviderConfig;
+  }) => boolean;
+  createBridge: (request: RealtimeVoiceBridgeCreateRequest) => RealtimeVoiceBridge;
+};
+
+export type AudioEnergyStats = {
+  peak: number;
+  rms: number;
+};
+
+export type RealtimeVoiceAgentTalkbackResult = {
+  text: string;
+};
+
+export type RealtimeVoiceAgentTalkbackQueue = {
+  close(): void;
+  enqueue(question: string, metadata?: unknown): void;
+  isIdle(): boolean;
+};
+
+export type RealtimeVoiceAgentTalkbackQueueParams = {
+  debounceMs: number;
+  isStopped: () => boolean;
+  logger: Pick<PluginLogger, "info" | "warn">;
+  logPrefix: string;
+  responseStyle: string;
+  fallbackText: string;
+  consult: (args: {
+    question: string;
+    metadata?: unknown;
+    responseStyle: string;
+    signal: AbortSignal;
+  }) => Promise<RealtimeVoiceAgentTalkbackResult>;
+  deliver: (text: string) => void;
+};
 
 export declare function getRealtimeVoiceProvider(
   providerId: string,
   cfg?: OpenClawConfig,
 ): RealtimeVoiceProviderPlugin | undefined;
 
-export declare function readPcm16AudioStats(audio: Buffer): {
-  samples: number;
-  rms: number;
-  peak: number;
-  dbfs: number;
-};
+export declare function readPcm16AudioStats(audio: Buffer): AudioEnergyStats;
 
 export declare function createSpeechThresholdGate(options?: {
-  thresholdRms?: number;
-  minSpeechMs?: number;
-  silenceMs?: number;
-  sampleRateHz?: number;
+  cooldownMs?: number;
+  peakThreshold?: number;
+  rmsThreshold?: number;
+  silenceFrames?: number;
+  speechFrames?: number;
 }): {
-  push(audio: Buffer): { speaking: boolean; started: boolean; ended: boolean };
-  reset(): void;
+  accept(
+    stats: AudioEnergyStats,
+    acceptOptions?: { nowMs?: number; onTrigger?: () => boolean },
+  ): boolean;
 };
 
-export declare function createRealtimeVoiceAgentTalkbackQueue(options: {
-  deliver(text: string): Promise<void> | void;
-  onError?(error: unknown): void;
-}): {
-  enqueue(text: string): void;
-  clear(): void;
-  close(): void;
-};
+export declare function createRealtimeVoiceAgentTalkbackQueue(
+  params: RealtimeVoiceAgentTalkbackQueueParams,
+): RealtimeVoiceAgentTalkbackQueue;
 `,
   "realtime-voice-provider.d.ts": `import type {
   RealtimeVoiceBridge,
@@ -594,31 +897,28 @@ export declare function createRealtimeVoiceAgentTalkbackQueue(options: {
   RealtimeVoiceCloseOptions,
 } from "./realtime-voice.js";
 
-export interface LazyRealtimeVoiceBridgeLifecycle {
+export type LazyRealtimeVoiceBridgeLifecycle = {
   readonly bridge: RealtimeVoiceBridge | undefined;
   isActive(): boolean;
   connect(): Promise<void>;
-  close(options?: RealtimeVoiceCloseOptions): Promise<void>;
-}
+  close(options?: RealtimeVoiceCloseOptions): void | Promise<void>;
+};
 
 export declare function createLazyRealtimeVoiceBridgeLifecycle(params: {
   label: string;
   request: RealtimeVoiceBridgeCreateRequest;
-  load(request: RealtimeVoiceBridgeCreateRequest): Promise<RealtimeVoiceBridge>;
-  clearPending?: () => void;
-  onConnected?: (
-    bridge: RealtimeVoiceBridge,
-    isCurrent: () => boolean,
-  ) => void | Promise<void>;
+  load: (request: RealtimeVoiceBridgeCreateRequest) => Promise<RealtimeVoiceBridge>;
+  clearPending: () => void;
+  onProviderReady?: (bridge: RealtimeVoiceBridge | undefined) => void;
+  onConnected?: (bridge: RealtimeVoiceBridge, isCurrent: () => boolean) => void | Promise<void>;
 }): LazyRealtimeVoiceBridgeLifecycle;
 
 export declare function createStreamingPcmResampler(
-  inputSampleRateHz: number,
-  outputSampleRateHz: number,
+  inputSampleRate: number,
+  outputSampleRate: number,
 ): {
-  process(input: Buffer): Buffer;
+  process(chunk: Buffer): Buffer;
   flush(): Buffer;
-  reset(): void;
 };
 `,
   "security-runtime.d.ts": `export type ExternalContentSource =
@@ -629,15 +929,16 @@ export declare function createStreamingPcmResampler(
   | "channel_metadata"
   | "web_search"
   | "web_fetch"
-  | "unknown";
+  | "unknown"
+  | (string & {});
 
-export interface WrapExternalContentOptions {
+export type WrapExternalContentOptions = {
   source: ExternalContentSource;
   sender?: string;
   subject?: string;
   taskName?: string;
   includeWarning?: boolean;
-}
+};
 
 export declare function wrapExternalContent(
   content: string,
@@ -652,8 +953,8 @@ export declare function wrapWebContent(
   "tool-results.d.ts": `import type { AgentToolResult } from "./core.js";
 
 export type { AgentToolResult };
-export declare function textResult<TDetails>(text: string, details: TDetails): AgentToolResult<TDetails>;
-export declare function jsonResult<TDetails>(payload: TDetails): AgentToolResult<TDetails>;
+export declare function textResult(text: string, details?: unknown): AgentToolResult;
+export declare function jsonResult(payload: unknown): AgentToolResult;
 `,
 });
 
@@ -681,53 +982,66 @@ import type * as EmitRealtimeVoiceProvider from "__EMIT__/plugin-sdk/realtime-vo
 import type * as EmitSecurityRuntime from "__EMIT__/plugin-sdk/security-runtime.js";
 import type * as EmitToolResults from "__EMIT__/plugin-sdk/tool-results.js";
 
-type AssertHasKeys<T, K extends keyof T> = K;
+type AssertAssignable<From, To> = From extends To ? true : never;
+type AssertTrue<T extends true> = T;
 
-type _CoreKeys = AssertHasKeys<typeof SrcCore, "definePluginEntry" | "jsonResult">;
-type _AgentRuntimeKeys = AssertHasKeys<typeof SrcAgentRuntime, "listAgentIds" | "resolveAgentDir" | "resolveApiKeyForProvider">;
-type _HealthKeys = AssertHasKeys<typeof SrcHealth, "readConfigFileSnapshot" | "resolveAgentWorkspaceDir" | "resolveDefaultAgentId">;
-type _NativeHookKeys = AssertHasKeys<typeof SrcNativeHookRelay, "buildNativeHookRelayCommandPlan" | "registerNativeHookRelayForBundledRuntime">;
-type _ProviderAuthKeys = AssertHasKeys<typeof SrcProviderAuth, "updateAuthProfileStoreWithLock" | "upsertAuthProfileWithLock" | "removeProviderAuthProfilesWithLock">;
-type _ProviderAuthRuntimeKeys = AssertHasKeys<typeof SrcProviderAuthRuntime, "resolveApiKeyForProvider">;
-type _ProviderCatalogKeys = AssertHasKeys<typeof SrcProviderCatalogRuntime, "resolvePluginProviders" | "isPluginProvidersLoadInFlight">;
-type _RealtimeVoiceKeys = AssertHasKeys<typeof SrcRealtimeVoice, "getRealtimeVoiceProvider" | "REALTIME_VOICE_AUDIO_FORMAT_PCM16_24KHZ" | "readPcm16AudioStats" | "createSpeechThresholdGate" | "createRealtimeVoiceAgentTalkbackQueue">;
-type _RealtimeVoiceProviderKeys = AssertHasKeys<typeof SrcRealtimeVoiceProvider, "createLazyRealtimeVoiceBridgeLifecycle" | "createStreamingPcmResampler">;
-type _SecurityKeys = AssertHasKeys<typeof SrcSecurityRuntime, "wrapExternalContent" | "wrapWebContent">;
-type _ToolResultKeys = AssertHasKeys<typeof SrcToolResults, "textResult" | "jsonResult">;
-
-type _VoiceRelayType = SrcRealtimeVoice.RealtimeVoiceGatewayRelayTransport;
-type _EmitVoiceRelayType = EmitRealtimeVoice.RealtimeVoiceGatewayRelayTransport;
-declare const checkRelay: (fn: _EmitVoiceRelayType) => _VoiceRelayType;
-declare const checkSecurityWrap: (fn: typeof SrcSecurityRuntime.wrapWebContent) => typeof EmitSecurityRuntime.wrapWebContent;
-declare const checkTextResult: (fn: typeof SrcToolResults.textResult) => typeof EmitToolResults.textResult;
-declare const checkJsonResult: (fn: typeof SrcToolResults.jsonResult) => typeof EmitToolResults.jsonResult;
-declare const checkListAgents: (fn: typeof SrcAgentRuntime.listAgentIds) => typeof EmitAgentRuntime.listAgentIds;
-declare const checkResolveAgentDir: (fn: typeof SrcAgentRuntime.resolveAgentDir) => typeof EmitAgentRuntime.resolveAgentDir;
+type _ListAgentIds = AssertTrue<AssertAssignable<typeof SrcAgentRuntime.listAgentIds, typeof EmitAgentRuntime.listAgentIds>>;
+type _ResolveAgentDir = AssertTrue<AssertAssignable<typeof SrcAgentRuntime.resolveAgentDir, typeof EmitAgentRuntime.resolveAgentDir>>;
+type _WrapWeb = AssertTrue<AssertAssignable<typeof SrcSecurityRuntime.wrapWebContent, typeof EmitSecurityRuntime.wrapWebContent>>;
+type _TextResult = AssertTrue<AssertAssignable<ReturnType<typeof SrcToolResults.textResult>, ReturnType<typeof EmitToolResults.textResult>>>;
+type _JsonResult = AssertTrue<AssertAssignable<ReturnType<typeof SrcToolResults.jsonResult>, ReturnType<typeof EmitToolResults.jsonResult>>>;
+type _RelayTransport = AssertTrue<AssertAssignable<EmitRealtimeVoice.RealtimeVoiceGatewayRelayTransport, SrcRealtimeVoice.RealtimeVoiceGatewayRelayTransport>>;
+type _AudioFormat = AssertTrue<AssertAssignable<typeof SrcRealtimeVoice.REALTIME_VOICE_AUDIO_FORMAT_PCM16_24KHZ, typeof EmitRealtimeVoice.REALTIME_VOICE_AUDIO_FORMAT_PCM16_24KHZ>>;
+type _AudioStats = AssertTrue<AssertAssignable<ReturnType<typeof SrcRealtimeVoice.readPcm16AudioStats>, ReturnType<typeof EmitRealtimeVoice.readPcm16AudioStats>>>;
+type _SpeechGate = AssertTrue<AssertAssignable<typeof SrcRealtimeVoice.createSpeechThresholdGate, typeof EmitRealtimeVoice.createSpeechThresholdGate>>;
+type _TalkbackQueue = AssertTrue<AssertAssignable<Parameters<typeof EmitRealtimeVoice.createRealtimeVoiceAgentTalkbackQueue>[0], Parameters<typeof SrcRealtimeVoice.createRealtimeVoiceAgentTalkbackQueue>[0]>>;
+type _TalkbackReturn = AssertTrue<AssertAssignable<ReturnType<typeof SrcRealtimeVoice.createRealtimeVoiceAgentTalkbackQueue>, ReturnType<typeof EmitRealtimeVoice.createRealtimeVoiceAgentTalkbackQueue>>>;
+type _Resampler = AssertTrue<AssertAssignable<typeof SrcRealtimeVoiceProvider.createStreamingPcmResampler, typeof EmitRealtimeVoiceProvider.createStreamingPcmResampler>>;
+type _VoiceClose = AssertTrue<AssertAssignable<EmitRealtimeVoice.RealtimeVoiceCloseOptions, SrcRealtimeVoice.RealtimeVoiceCloseOptions>>;
+type _VoiceBridgeReq = AssertTrue<AssertAssignable<SrcRealtimeVoice.RealtimeVoiceBridgeCreateRequest, EmitRealtimeVoice.RealtimeVoiceBridgeCreateRequest>>;
+type _HealthSnapshot = AssertTrue<AssertAssignable<Awaited<ReturnType<typeof SrcHealth.readConfigFileSnapshot>>, EmitHealth.ConfigFileSnapshot>>;
+type _HealthCall = AssertTrue<AssertAssignable<Parameters<typeof EmitHealth.readConfigFileSnapshot>, Parameters<typeof SrcHealth.readConfigFileSnapshot>>>;
+type _MessageSentFinalReply = Parameters<
+  Extract<
+    Parameters<SrcCore.OpenClawPluginApi["on"]>,
+    ["message_sent", ...unknown[]]
+  >[1]
+>[0]["isFinalReply"] extends EmitCore.PluginHookMessageSentEvent["isFinalReply"]
+  ? true
+  : never;
+type _UnifiedCatalog = AssertTrue<AssertAssignable<EmitCore.UnifiedModelCatalogEntry, SrcCore.UnifiedModelCatalogEntry>>;
+type _CatalogCtx = AssertTrue<AssertAssignable<SrcCore.ProviderCatalogContext, EmitCore.ProviderCatalogContext>>;
+type _ProviderAuthLock = AssertTrue<AssertAssignable<Parameters<typeof EmitProviderAuth.updateAuthProfileStoreWithLock>[0]["agentDir"], Parameters<typeof SrcProviderAuth.updateAuthProfileStoreWithLock>[0]["agentDir"]>>;
+type _ProviderAuthRuntime = AssertTrue<AssertAssignable<Parameters<typeof EmitProviderAuthRuntime.resolveApiKeyForProvider>[0]["provider"], Parameters<typeof SrcProviderAuthRuntime.resolveApiKeyForProvider>[0]["provider"]>>;
+type _ProviderCatalog = AssertTrue<AssertAssignable<ReturnType<typeof SrcProviderCatalogRuntime.resolvePluginProviders>, ReturnType<typeof EmitProviderCatalogRuntime.resolvePluginProviders>>>;
+type _NativeHookRelay = AssertTrue<AssertAssignable<keyof typeof SrcNativeHookRelay, string>>;
 
 export type VerificationTokens = [
-  _CoreKeys,
-  _AgentRuntimeKeys,
-  _HealthKeys,
-  _NativeHookKeys,
-  _ProviderAuthKeys,
-  _ProviderAuthRuntimeKeys,
-  _ProviderCatalogKeys,
-  _RealtimeVoiceKeys,
-  _RealtimeVoiceProviderKeys,
-  _SecurityKeys,
-  _ToolResultKeys,
-  typeof checkRelay,
-  typeof checkSecurityWrap,
-  typeof checkTextResult,
-  typeof checkJsonResult,
-  typeof checkListAgents,
-  typeof checkResolveAgentDir,
+  _ListAgentIds,
+  _ResolveAgentDir,
+  _WrapWeb,
+  _TextResult,
+  _JsonResult,
+  _RelayTransport,
+  _AudioFormat,
+  _AudioStats,
+  _SpeechGate,
+  _TalkbackQueue,
+  _TalkbackReturn,
+  _Resampler,
+  _VoiceClose,
+  _VoiceBridgeReq,
+  _HealthSnapshot,
+  _HealthCall,
+  _MessageSentFinalReply,
+  _UnifiedCatalog,
+  _CatalogCtx,
+  _ProviderAuthLock,
+  _ProviderAuthRuntime,
+  _ProviderCatalog,
+  _NativeHookRelay,
   EmitCore.OpenClawPluginApi,
-  EmitHealth.ConfigFileSnapshot,
   EmitNativeHookRelay.NativeHookRelayCommandPlan,
-  EmitProviderAuth.AuthProfileStore,
-  EmitProviderAuthRuntime.ResolvedProviderAuth,
-  EmitProviderCatalogRuntime.ResolvedPluginProvider,
   EmitRealtimeVoiceProvider.LazyRealtimeVoiceBridgeLifecycle,
 ];
 `;

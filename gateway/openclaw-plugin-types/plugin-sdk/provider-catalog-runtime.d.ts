@@ -1,11 +1,11 @@
 import type { OpenClawConfig } from "./core.js";
 
-export interface ResolvedPluginProvider {
+export type ResolvedPluginProvider = {
   id: string;
   label?: string;
   aliases?: string[];
   [key: string]: unknown;
-}
+};
 
 export declare function resolvePluginProviders(params: {
   config?: OpenClawConfig;

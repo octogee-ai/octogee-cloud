@@ -88,6 +88,39 @@ async function inspectStateStore(
   return { column: column.rows, seal: seal.rows[0], setup: setup.rows };
 }
 
+export interface StateMigrationFromSchema {
+  postgres: string;
+  postgresFragments?: unknown[];
+  postgresWithoutOptionalColumn?: { table: string; column: string; sql: string };
+  sqlite?: string;
+}
+
+export interface StateSchemaLike {
+  sqlite?: string;
+  postgres: string;
+  postgresFragments?: unknown[];
+  version: number;
+  postgresMigrations?: Array<{ version: number; fromSchema: StateMigrationFromSchema }>;
+  [key: string]: unknown;
+}
+
+export function buildPredecessorStateSchema(
+  stateSchema: StateSchemaLike,
+  stripLegacyBootstrapDeferred: (sql: string) => string,
+): Record<string, unknown> {
+  const migration = stateSchema.postgresMigrations?.find((item) => item.version === 40);
+  if (!migration) throw new Error("Missing state schema v40 migration");
+  const { postgresWithoutOptionalColumn, ...restFromSchema } = migration.fromSchema;
+  return {
+    ...stateSchema,
+    ...restFromSchema,
+    sqlite: typeof restFromSchema.sqlite === "string" ? stripLegacyBootstrapDeferred(restFromSchema.sqlite) : "",
+    postgres: postgresWithoutOptionalColumn?.sql ?? stripLegacyBootstrapDeferred(migration.fromSchema.postgres),
+    version: 39,
+    postgresMigrations: [],
+  };
+}
+
 function buildCheckoutQualificationScript(step: "seed" | "admit"): string {
   return `
     import path from "node:path";
@@ -120,11 +153,12 @@ function buildCheckoutQualificationScript(step: "seed" | "admit"): string {
         if (${JSON.stringify(step)} === "seed") {
           const migration = stateEngineSchema.postgresMigrations?.find((item) => item.version === 40);
           if (!migration) throw new Error("Missing state schema v40 migration");
+          const { postgresWithoutOptionalColumn, ...restFromSchema } = migration.fromSchema;
           const predecessor = {
             ...stateEngineSchema,
-            ...migration.fromSchema,
-            sqlite: withLegacyWorkspaceBootstrapDeferred(migration.fromSchema.sqlite),
-            postgres: withLegacyWorkspaceBootstrapDeferred(migration.fromSchema.postgres),
+            ...restFromSchema,
+            sqlite: "",
+            postgres: postgresWithoutOptionalColumn?.sql ?? withLegacyWorkspaceBootstrapDeferred(migration.fromSchema.postgres),
             version: 39,
             postgresMigrations: [],
           };
@@ -185,6 +219,37 @@ describe("OpenClaw state pin-roll mode selection and seal transition contract", 
       setup: [...retained.setup],
     };
     assertPinRollStateTransitions(retained, completed, { ...completed });
+  });
+
+  it("builds a v39 predecessor schema when migration.fromSchema omits sqlite and exposes postgresWithoutOptionalColumn", () => {
+    const predecessor = buildPredecessorStateSchema(
+      {
+        sqlite: "CREATE TABLE workspace_setup_state (\n  bootstrap_deferred INTEGER,\n  workspace_key TEXT\n);",
+        postgres: 'CREATE TABLE workspace_setup_state (\n  "bootstrap_deferred" bigint,\n  workspace_key text\n);',
+        postgresFragments: [{ name: "frag" }],
+        version: 42,
+        postgresMigrations: [
+          {
+            version: 40,
+            fromSchema: {
+              postgres: 'CREATE TABLE workspace_setup_state (\n  "bootstrap_deferred" bigint,\n  workspace_key text\n);',
+              postgresFragments: [{ name: "frag" }],
+              postgresWithoutOptionalColumn: {
+                table: "workspace_setup_state",
+                column: "bootstrap_deferred",
+                sql: "CREATE TABLE workspace_setup_state (\n  workspace_key text\n);",
+              },
+            },
+          },
+        ],
+      },
+      (sql) => sql.replace('  "bootstrap_deferred" bigint,\n', ""),
+    );
+    expect(predecessor.sqlite).toBe("");
+    expect(predecessor.version).toBe(39);
+    expect(predecessor.postgres).toBe("CREATE TABLE workspace_setup_state (\n  workspace_key text\n);");
+    expect(predecessor).not.toHaveProperty("postgresWithoutOptionalColumn");
+    expect(predecessor.postgresMigrations).toEqual([]);
   });
 });
 

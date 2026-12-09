@@ -13,8 +13,8 @@ export declare function resolveApiKeyForProvider(params: {
   agentDir?: string;
   signal?: AbortSignal;
 }): Promise<{
-  apiKey?: string;
+  apiKey: string | undefined;
   profileId?: string;
   source: string;
-  mode: "api-key" | "oauth" | "token" | "aws-sdk";
+  mode: "api-key" | "oauth" | "token" | "aws-sdk" | "none";
 }>;

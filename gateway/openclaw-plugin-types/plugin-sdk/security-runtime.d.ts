@@ -6,15 +6,16 @@ export type ExternalContentSource =
   | "channel_metadata"
   | "web_search"
   | "web_fetch"
-  | "unknown";
+  | "unknown"
+  | (string & {});
 
-export interface WrapExternalContentOptions {
+export type WrapExternalContentOptions = {
   source: ExternalContentSource;
   sender?: string;
   subject?: string;
   taskName?: string;
   includeWarning?: boolean;
-}
+};
 
 export declare function wrapExternalContent(
   content: string,

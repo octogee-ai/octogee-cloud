@@ -1,274 +1,423 @@
-export type OpenClawConfig = Record<string, unknown>;
+import type { RealtimeVoiceProviderPlugin } from "./realtime-voice.js";
 
-export interface PluginLogger {
-  debug?(message: string, ...args: unknown[]): void;
-  info(message: string, ...args: unknown[]): void;
-  warn(message: string, ...args: unknown[]): void;
-  error(message: string, ...args: unknown[]): void;
-}
+export type PluginRegistrationMode =
+  | "full"
+  | "discovery"
+  | "tool-discovery"
+  | "setup-only"
+  | "setup-runtime"
+  | "cli-metadata";
 
-export interface AgentToolContentBlock {
-  type: string;
-  text?: string;
-  data?: string;
-  mimeType?: string;
+export type OpenClawConfig = {
+  agents?: {
+    list?: Array<{ id?: string; [key: string]: unknown }>;
+    entries?: Record<string, Record<string, unknown> | null | undefined>;
+    [key: string]: unknown;
+  };
+  bindings?: unknown;
+  models?: {
+    providers?: Record<
+      string,
+      {
+        baseUrl: string;
+        api?: string;
+        apiKey?: string;
+        models?: unknown[];
+        [key: string]: unknown;
+      }
+    >;
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
-}
+};
 
-export interface AgentToolResult<TDetails = unknown> {
-  content: AgentToolContentBlock[];
-  details: TDetails;
-}
+export type PluginLogger = {
+  debug?: (message: string) => void;
+  info: (message: string) => void;
+  warn: (message: string) => void;
+  error: (message: string) => void;
+};
 
-export interface OpenClawPluginToolDeliveryContext {
-  channel?: string;
-  to?: string;
-  accountId?: string;
-  threadId?: string | number;
-}
+export type AgentToolTextBlock = {
+  type: "text";
+  text: string;
+};
 
-export interface OpenClawPluginToolContext {
-  config?: OpenClawConfig;
-  workspaceDir?: string;
-  agentDir?: string;
+export type AgentToolResult<TDetails = unknown> = {
+  content: AgentToolTextBlock[];
+  details?: TDetails;
+};
+
+export type PluginHookToolRequesterContext = {
+  readonly channel?: string;
+  readonly accountId?: string;
+  readonly senderId?: string;
+  readonly senderName?: string;
+  readonly senderUsername?: string;
+  readonly senderE164?: string;
+  readonly senderIsOwner?: boolean;
+  readonly senderProfileId?: string;
+  readonly roleIds?: readonly string[];
+  readonly deviceId?: string;
+  readonly conversationId?: string;
+  readonly threadId?: string | number;
+};
+
+export type PluginHookToolContext = {
   agentId?: string;
   sessionKey?: string;
   sessionId?: string;
-  messageChannel?: string;
-  agentAccountId?: string;
-  requesterSenderId?: string;
-  requesterProfile?: Readonly<{ id: string }>;
-  senderIsOwner?: boolean;
-  sandboxed?: boolean;
-  deliveryContext?: OpenClawPluginToolDeliveryContext;
-  [key: string]: unknown;
-}
-
-export interface AnyAgentTool {
-  name: string;
-  label?: string;
-  description: string;
-  parameters: unknown;
-  execute(
-    toolCallId: string,
-    params: Record<string, unknown>,
-    signal?: AbortSignal,
-    onUpdate?: (partialResult: AgentToolResult<unknown>) => void,
-  ): Promise<AgentToolResult<unknown>> | AgentToolResult<unknown>;
-  [key: string]: unknown;
-}
-
-export type OpenClawPluginToolFactory = (
-  ctx: OpenClawPluginToolContext,
-) => AnyAgentTool | AnyAgentTool[] | null | undefined;
-
-export interface OpenClawPluginToolOptions {
-  name?: string;
-  names?: string[];
-  optional?: boolean;
-}
-
-export interface GatewayRequestHandlerOptions {
-  req: { id?: string; method: string; params?: Record<string, unknown> };
-  params: Record<string, unknown>;
-  client: unknown;
-  isWebchatConnect: (params: unknown) => boolean;
-  respond: (ok: boolean, payload?: unknown, error?: unknown, meta?: Record<string, unknown>) => void;
-  context: Record<string, unknown>;
-  [key: string]: unknown;
-}
-
-export type GatewayRequestHandler = (opts: GatewayRequestHandlerOptions) => Promise<void> | void;
-
-export interface ProviderCatalogContext {
-  config: OpenClawConfig;
-  agentDir?: string;
-  workspaceDir?: string;
-  env: NodeJS.ProcessEnv;
-  resolveProviderApiKey(providerId?: string): { apiKey?: string; discoveryApiKey?: string };
-  resolveProviderAuth(
-    providerId?: string,
-    options?: { oauthMarker?: string },
-  ): {
-    apiKey?: string;
-    discoveryApiKey?: string;
-    mode: "api_key" | "oauth" | "token" | "none";
-    source: "env" | "profile" | "none";
-    profileId?: string;
-  };
-  [key: string]: unknown;
-}
-
-export interface ModelProviderConfig {
-  baseUrl?: string;
-  apiKey?: unknown;
-  auth?: string;
-  api?: string;
-  headers?: Record<string, string>;
-  authHeader?: boolean;
-  models?: Array<Record<string, unknown>>;
-  [key: string]: unknown;
-}
-
-export type ProviderCatalogResult =
-  | { provider: ModelProviderConfig }
-  | { providers: Record<string, ModelProviderConfig> }
-  | null;
-
-export interface UnifiedModelCatalogEntry {
-  provider: string;
-  id: string;
-  name?: string;
-  api?: string;
-  baseUrl?: string;
-  reasoning?: boolean;
-  input?: Array<"text" | "image" | "document">;
-  contextWindow?: number;
-  maxTokens?: number;
-  cost?: { input: number; output: number; cacheRead: number; cacheWrite: number };
-  [key: string]: unknown;
-}
-
-export interface PluginHookMessageSentEvent {
-  to: string;
-  content: string;
-  success: boolean;
-  messageId?: string;
-  sessionKey?: string;
   runId?: string;
-  error?: string;
-  [key: string]: unknown;
-}
+  abortSignal?: AbortSignal;
+  toolName: string;
+  toolKind?: "code_mode_exec";
+  toolInputKind?: "javascript" | "typescript";
+  toolCallId?: string;
+  channelId?: string;
+  requester?: PluginHookToolRequesterContext;
+  trigger?: string;
+};
 
-export interface PluginHookMessageContext {
-  channelId: string;
-  accountId?: string;
-  conversationId?: string;
-  [key: string]: unknown;
-}
-
-export interface PluginHookBeforeToolCallEvent {
+export type PluginHookBeforeToolCallEvent = {
   toolName: string;
   params: Record<string, unknown>;
+  toolKind?: "code_mode_exec";
+  toolInputKind?: "javascript" | "typescript";
   runId?: string;
   toolCallId?: string;
-  [key: string]: unknown;
-}
+  attemptId?: string;
+  derivedPaths?: readonly string[];
+};
 
-export interface PluginHookBeforeToolCallResult {
+export type PluginApprovalResolution =
+  | "allow-once"
+  | "allow-always"
+  | "deny"
+  | "timeout"
+  | "cancelled";
+
+export type PluginHookBeforeToolCallResult = {
   params?: Record<string, unknown>;
   block?: boolean;
   blockReason?: string;
   requireApproval?: {
     title: string;
     description: string;
+    scope?: unknown;
     severity?: "info" | "warning" | "critical";
     timeoutMs?: number;
     timeoutBehavior?: "allow" | "deny";
     timeoutReason?: string;
     allowedDecisions?: Array<"allow-once" | "allow-always" | "deny">;
     pluginId?: string;
-    onResolution?: (decision: string) => Promise<void> | void;
-    [key: string]: unknown;
+    onResolution?: (decision: PluginApprovalResolution) => Promise<void> | void;
   };
-  [key: string]: unknown;
-}
+};
 
-export interface PluginHookToolContext {
+export type PluginHookMessageReceivedEvent = {
+  from?: string;
+  content?: string;
+  timestamp?: number;
+  messageId?: string;
+  sessionKey?: string;
+  metadata?: Record<string, unknown>;
+};
+
+export type PluginHookMessageSentEvent = {
+  to: string;
+  content: string;
+  success: boolean;
+  isFinalReply?: boolean;
+  messageId?: string;
+  sessionKey?: string;
+  runId?: string;
+  traceId?: string;
+  spanId?: string;
+  parentSpanId?: string;
+  error?: string;
+};
+
+export type PluginHookMessageContext = {
+  channelId: string;
+  accountId?: string;
+  conversationId?: string;
+  sessionKey?: string;
+  messageId?: string;
+};
+
+export type PluginHookAgentEndEvent = {
+  messages: unknown[];
+  success: boolean;
+  error?: string;
+  durationMs?: number;
+};
+
+export type PluginHookAgentContext = {
   agentId?: string;
   sessionKey?: string;
   sessionId?: string;
   runId?: string;
-  toolName: string;
-  toolCallId?: string;
-  requester?: {
-    readonly channel?: string;
-    readonly accountId?: string;
-    readonly senderId?: string;
-    readonly senderName?: string;
-    readonly senderUsername?: string;
-    readonly senderE164?: string;
-    readonly senderIsOwner?: boolean;
-    readonly senderProfileId?: string;
-    readonly conversationId?: string;
-    readonly threadId?: string | number;
+  workspaceDir?: string;
+  messageProvider?: string;
+  trigger?: string;
+  channelId?: string;
+  accountId?: string;
+  conversationId?: string;
+  senderId?: string;
+};
+
+export type PluginHookBeforeDispatchEvent = {
+  content?: string;
+  channel?: string;
+  [key: string]: unknown;
+};
+
+export type PluginHookBeforeDispatchResult =
+  | { handled: true; text?: string }
+  | { outcome: "block"; reason: string; message: string }
+  | undefined;
+
+export type PluginHookBeforePromptBuildResult =
+  | {
+      systemPrompt?: string;
+      prependContext?: string;
+      prependSystemContext?: string;
+      appendSystemContext?: string;
+    }
+  | undefined;
+
+export type PluginHookHandlerMap = {
+  before_tool_call: (
+    event: PluginHookBeforeToolCallEvent,
+    ctx: PluginHookToolContext,
+  ) => Promise<PluginHookBeforeToolCallResult | void> | PluginHookBeforeToolCallResult | void;
+  message_received: (
+    event: PluginHookMessageReceivedEvent,
+    ctx: PluginHookMessageContext,
+  ) => Promise<void> | void;
+  message_sent: (
+    event: PluginHookMessageSentEvent,
+    ctx: PluginHookMessageContext,
+  ) => Promise<void> | void;
+  agent_end: (
+    event: PluginHookAgentEndEvent,
+    ctx: PluginHookAgentContext,
+  ) => Promise<void> | void;
+  before_dispatch: (
+    event: PluginHookBeforeDispatchEvent,
+    ctx: PluginHookAgentContext & Record<string, unknown>,
+  ) => Promise<PluginHookBeforeDispatchResult | void> | PluginHookBeforeDispatchResult | void;
+  before_prompt_build: (
+    event: Record<string, unknown>,
+    ctx: PluginHookAgentContext & Record<string, unknown>,
+  ) => Promise<PluginHookBeforePromptBuildResult | void> | PluginHookBeforePromptBuildResult | void;
+  before_agent_run: (
+    event: Record<string, unknown>,
+    ctx: PluginHookAgentContext & Record<string, unknown>,
+  ) => Promise<Record<string, unknown> | void> | Record<string, unknown> | void;
+};
+
+export type OpenClawPluginToolContext = {
+  config?: OpenClawConfig;
+  runtimeConfig?: OpenClawConfig;
+  getRuntimeConfig?: () => OpenClawConfig | undefined;
+  workspaceDir?: string;
+  agentDir?: string;
+  agentId?: string;
+  sessionKey?: string;
+  sessionId?: string;
+  runId?: string;
+  messageChannel?: string;
+  agentAccountId?: string;
+  deliveryContext?: {
+    channel?: string;
+    accountId?: string;
+    to?: string;
+    threadId?: string | number;
+  };
+  nativeChannelId?: string;
+  requesterSenderId?: string;
+  requesterProfile?: Readonly<{ id: string }>;
+  senderIsOwner?: boolean;
+  sandboxed?: boolean;
+};
+
+export type GatewayRequestErrorShape = {
+  code: string;
+  message: string;
+  details?: unknown;
+  retryable?: boolean;
+};
+
+export type GatewayRequestHandlerOptions = {
+  params: Record<string, unknown>;
+  respond: (
+    ok: boolean,
+    payload?: unknown,
+    error?: GatewayRequestErrorShape,
+    meta?: Record<string, unknown>,
+  ) => void;
+  client?: {
+    authenticatedUserId?: string;
+    authenticatedUserProfile?: { profileId?: string };
+    connectionSignal?: AbortSignal;
+    internal?: { pluginRuntimeOwnerId?: string };
+    [key: string]: unknown;
+  } | null;
+  context: {
+    getRuntimeConfig: () => OpenClawConfig;
     [key: string]: unknown;
   };
-  [key: string]: unknown;
-}
+  signal?: AbortSignal;
+  hasCurrentClientAuthority?: () => boolean;
+};
 
-export interface OpenClawPluginServiceContext {
-  config: OpenClawConfig;
-  workspaceDir?: string;
-  stateDir: string;
-  logger: PluginLogger;
-  [key: string]: unknown;
-}
+export type GatewayRequestHandler = (
+  opts: GatewayRequestHandlerOptions,
+) => Promise<void> | void;
 
-export interface OpenClawPluginService {
+export type OpenClawPluginService = {
   id: string;
-  start(ctx: OpenClawPluginServiceContext): void | Promise<void>;
-  stop?(ctx: OpenClawPluginServiceContext): void | Promise<void>;
-}
+  start: (ctx?: unknown) => void | Promise<void>;
+  stop?: (ctx?: unknown) => void | Promise<void>;
+};
 
-export interface OpenClawPluginApi {
+export type ModelDefinitionConfig = {
+  id: string;
+  name: string;
+  api?: string;
+  reasoning: boolean;
+  input: Array<"text" | "image">;
+  cost: {
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+  };
+  contextWindow: number;
+  maxTokens: number;
+  [key: string]: unknown;
+};
+
+export type ModelProviderConfig = {
+  baseUrl: string;
+  api?: string;
+  apiKey?: string;
+  models: ModelDefinitionConfig[];
+  [key: string]: unknown;
+};
+
+export type ProviderCatalogContext = {
+  config: OpenClawConfig;
+  agentDir?: string;
+  workspaceDir?: string;
+  env: NodeJS.ProcessEnv;
+  providerIds?: readonly string[];
+  signal?: AbortSignal;
+};
+
+export type ProviderCatalogResult =
+  | { provider: ModelProviderConfig }
+  | { providers: Record<string, ModelProviderConfig> }
+  | null;
+
+export type UnifiedModelCatalogEntry = {
+  kind: "text" | "image" | "audio" | "video" | "embedding";
+  provider: string;
+  model: string;
+  label: string;
+  source?: string;
+  configured?: boolean;
+  warnings?: string[];
+  [key: string]: unknown;
+};
+
+export type ProviderPlugin = {
+  id: string;
+  label: string;
+  auth: unknown[];
+  catalog?: {
+    order?: "simple" | "profile" | "paired" | "late";
+    run: (ctx: ProviderCatalogContext) => Promise<ProviderCatalogResult> | ProviderCatalogResult;
+  };
+  resolveUsageAuth?: (ctx: unknown) => Promise<unknown> | unknown;
+  fetchUsageSnapshot?: (ctx: unknown) => Promise<unknown> | unknown;
+  [key: string]: unknown;
+};
+
+export type ModelCatalogProviderPlugin = {
+  provider: string;
+  kinds: readonly string[];
+  liveCatalog: (
+    ctx: ProviderCatalogContext,
+  ) => Promise<UnifiedModelCatalogEntry[]> | UnifiedModelCatalogEntry[];
+};
+
+export type AgentEventPayload = {
+  runId: string;
+  seq: number;
+  stream: string;
+  ts: number;
+  data: Record<string, unknown>;
+  sessionKey?: string;
+  agentId?: string;
+};
+
+export type OpenClawPluginApi = {
   id: string;
   name: string;
   version?: string;
   description?: string;
   source: string;
-  registrationMode?: "full" | "setup-only" | "setup-runtime";
+  registrationMode?: PluginRegistrationMode;
   config: OpenClawConfig;
   pluginConfig?: Record<string, unknown>;
-  runtime: Record<string, unknown>;
+  runtime: {
+    config: {
+      current?: () => OpenClawConfig;
+      loadConfig?: () => OpenClawConfig;
+      [key: string]: unknown;
+    };
+    events: {
+      onAgentEvent: (listener: (event: AgentEventPayload) => void) => () => void;
+    };
+    gateway: {
+      request: <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>;
+    };
+    [key: string]: unknown;
+  };
   logger: PluginLogger;
-  registerTool(
-    tool: AnyAgentTool | OpenClawPluginToolFactory,
-    opts?: OpenClawPluginToolOptions,
-  ): void;
-  registerProvider(provider: Record<string, unknown>): void;
-  registerModelCatalogProvider?(provider: Record<string, unknown>): void;
-  registerRealtimeVoiceProvider?(provider: Record<string, unknown>): void;
-  registerGatewayMethod(method: string, handler: GatewayRequestHandler): void;
-  registerService(service: OpenClawPluginService): void;
-  on(
-    hookName: "message_sent",
-    handler: (
-      event: PluginHookMessageSentEvent,
-      ctx: PluginHookMessageContext,
-    ) => Promise<void> | void,
+  registerTool: (
+    tool: ((ctx: OpenClawPluginToolContext) => unknown) | Record<string, unknown>,
+    opts?: { name?: string; names?: string[]; optional?: boolean },
+  ) => void;
+  registerService: (service: OpenClawPluginService) => void;
+  registerGatewayMethod: (
+    method: string,
+    handler: GatewayRequestHandler,
+    opts?: { scope?: string },
+  ) => void;
+  registerProvider: (provider: ProviderPlugin) => void;
+  registerModelCatalogProvider: (provider: ModelCatalogProviderPlugin) => void;
+  registerRealtimeVoiceProvider: (provider: RealtimeVoiceProviderPlugin) => void;
+  on: <K extends keyof PluginHookHandlerMap>(
+    hookName: K,
+    handler: PluginHookHandlerMap[K],
     opts?: { priority?: number },
-  ): void;
-  on(
-    hookName: "before_tool_call",
-    handler: (
-      event: PluginHookBeforeToolCallEvent,
-      ctx: PluginHookToolContext,
-    ) => Promise<PluginHookBeforeToolCallResult | void> | PluginHookBeforeToolCallResult | void,
-    opts?: { priority?: number },
-  ): void;
-  on(
-    hookName: string,
-    handler: (...args: unknown[]) => unknown,
-    opts?: { priority?: number },
-  ): void;
-  [key: string]: unknown;
-}
+  ) => void;
+};
 
-export interface OpenClawPluginDefinition {
-  id?: string;
-  name?: string;
-  description?: string;
-  version?: string;
-  kind?: string | string[];
+export type DefinePluginEntryOptions<TApi = OpenClawPluginApi> = {
+  id: string;
+  name: string;
+  description: string;
+  kind?: string;
   configSchema?: unknown;
-  register?: (api: OpenClawPluginApi) => void | Promise<void>;
-  activate?: (api: OpenClawPluginApi) => void | Promise<void>;
-  [key: string]: unknown;
-}
+  register: (api: TApi) => void | Promise<void>;
+};
 
-export declare function definePluginEntry(
-  definition: OpenClawPluginDefinition & { id: string; name: string; description: string },
-): OpenClawPluginDefinition;
+export declare function definePluginEntry<TApi = OpenClawPluginApi>(
+  entry: DefinePluginEntryOptions<TApi>,
+): DefinePluginEntryOptions<TApi>;
 
-export declare function jsonResult<TDetails>(payload: TDetails): AgentToolResult<TDetails>;
+export declare function jsonResult(payload: unknown): AgentToolResult;

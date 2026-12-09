@@ -1,8 +1,8 @@
-export interface NativeHookRelayCommandPlan {
+export type NativeHookRelayCommandPlan = {
   command: string;
   args: string[];
   env?: Record<string, string>;
-}
+};
 
 export declare function buildNativeHookRelayCommandPlan(
   params: Record<string, unknown>,
