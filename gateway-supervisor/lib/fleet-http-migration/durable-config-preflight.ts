@@ -156,27 +156,33 @@ async function preflightShared(deps: MigrationHandlerDeps, body: DurableConfigPr
   const stateDir = resolveOpenClawStateDir();
   const checkStores = () => checkSharedPreflight("target_store_check_failed", () => assertNoLocalAgentStores(stateDir, authority.agentIds));
   const readConfig = () => checkSharedPreflight("target_config_unavailable", () => fs.readFile(OPENCLAW_CONFIG, "utf8"));
-  await checkStores();
-  const contents = await readConfig();
-  const baseline = await checkSharedPreflight("target_config_invalid", () => {
-    const config: unknown = JSON.parse(contents);
-    if (!isRecord(config) || !isRecord(config.agents) ||
-        authority.agentIds.some(id => agentIdsFromConfig(config).includes(id))) {
-      throw new Error("Shared target has an incomplete baseline or retained runtime roster");
-    }
-    addTargetRoster(config, slug, authority.agentIds);
-    return config;
-  });
-  const result = await checkSharedPreflight("native_config_validation_failed", () =>
-    projectDurableConfig(authority.desired, baseline, authority.agentIds,
-      config => validatePrivateConfigCandidate(OPENCLAW_DIR, config), false));
-  const observed = await prepare();
-  if (deps.getMountedUsers?.().includes(slug) !== false) throw new SharedPreflightRefusal("target_mount_changed");
-  if (JSON.stringify(observed) !== JSON.stringify(authority)) throw new SharedPreflightRefusal("broker_authority_changed");
-  if (await readConfig() !== contents) throw new SharedPreflightRefusal("target_config_changed");
-  await checkStores();
-  if (plannedShared) await verifyTarget(plannedShared.targetPodUid);
-  return { configRevision: expectedSystemConfigCommit, skippedSettings: result.skipped };
+
+  // Another tenant can update the Shared config while native validation runs.
+  // Revalidate a fresh snapshot once, keeping the original broker authority.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await checkStores();
+    const contents = await readConfig();
+    const baseline = await checkSharedPreflight("target_config_invalid", () => {
+      const config: unknown = JSON.parse(contents);
+      if (!isRecord(config) || !isRecord(config.agents) ||
+          authority.agentIds.some(id => agentIdsFromConfig(config).includes(id))) {
+        throw new Error("Shared target has an incomplete baseline or retained runtime roster");
+      }
+      addTargetRoster(config, slug, authority.agentIds);
+      return config;
+    });
+    const result = await checkSharedPreflight("native_config_validation_failed", () =>
+      projectDurableConfig(authority.desired, baseline, authority.agentIds,
+        config => validatePrivateConfigCandidate(OPENCLAW_DIR, config), false));
+    const observed = await prepare();
+    if (JSON.stringify(observed) !== JSON.stringify(authority)) throw new SharedPreflightRefusal("broker_authority_changed");
+    await checkStores();
+    if (plannedShared) await verifyTarget(plannedShared.targetPodUid);
+    const current = await readConfig();
+    if (deps.getMountedUsers?.().includes(slug) !== false) throw new SharedPreflightRefusal("target_mount_changed");
+    if (current === contents) return { configRevision: expectedSystemConfigCommit, skippedSettings: result.skipped };
+  }
+  throw new SharedPreflightRefusal("target_config_changed");
 }
 
 type ProcessStatus = Partial<Pick<SurgeOpenClawProcessSupervisorClient, "status">>;
