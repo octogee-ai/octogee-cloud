@@ -32,6 +32,34 @@ interface DurableConfigPreflightRequest extends MigrationRequestBody {
   } };
 }
 
+type SharedPreflightReason =
+  | "target_not_unmounted"
+  | "target_eligibility_refused"
+  | "target_openclaw_changed"
+  | "broker_authority_unavailable"
+  | "broker_authority_invalid"
+  | "target_store_check_failed"
+  | "target_config_unavailable"
+  | "target_config_invalid"
+  | "native_config_validation_failed"
+  | "target_mount_changed"
+  | "broker_authority_changed"
+  | "target_config_changed";
+
+class SharedPreflightRefusal extends Error {
+  constructor(readonly reason: SharedPreflightReason, options?: ErrorOptions) {
+    super(reason, options);
+  }
+}
+
+async function checkSharedPreflight<T>(reason: SharedPreflightReason, check: () => T | Promise<T>): Promise<T> {
+  try {
+    return await check();
+  } catch (cause) {
+    throw new SharedPreflightRefusal(reason, { cause });
+  }
+}
+
 function addTargetRoster(baseline: Record<string, unknown>, slug: string, agentIds: readonly string[]) {
   if (!isRecord(baseline.agents) || new Set(agentIds).size !== agentIds.length) {
     throw new Error("Durable preflight target has no valid agent roster");
@@ -98,7 +126,7 @@ function requireUnassignedSharedScope(deps: MigrationHandlerDeps, body: DurableC
   const scope = plannedShared ?? disklessShared;
   if (!scope || ![deps.adapter.isIsolatedGateway?.() === false, scope.targetRelease?.openclawSourceSha === targetOpenClawSourceSha,
     deps.getMountedUsers?.().includes(slug) === false].every(Boolean)) {
-    throw new Error("Shared preflight has no unmounted target");
+    throw new SharedPreflightRefusal("target_not_unmounted");
   }
   return scope;
 }
@@ -106,40 +134,48 @@ function requireUnassignedSharedScope(deps: MigrationHandlerDeps, body: DurableC
 async function preflightShared(deps: MigrationHandlerDeps, body: DurableConfigPreflightRequest) {
   const { migrationId, uid, slug, expectedSystemConfigCommit, targetOpenClawSourceSha, plannedShared } = body;
   const scope = requireUnassignedSharedScope(deps, body);
-  if (plannedShared) await verifyFreshSharedTarget(deps, body, plannedShared.targetPodUid);
+  const verifyTarget = (targetPodUid: string) => checkSharedPreflight("target_eligibility_refused",
+    () => verifyFreshSharedTarget(deps, body, targetPodUid));
+  if (plannedShared) await verifyTarget(plannedShared.targetPodUid);
   const broker = createFleetBrokerClient(deps.gatewayId);
   const input = { fromGatewayId: scope.fromGatewayId, claimStartedAt: scope.claimStartedAt, targetRelease: scope.targetRelease,
     migrationId, uid, slug, expectedSystemConfigCommit };
   const prepare = async () => {
     if (await readInstalledOpenClawBuild(PLATFORM_OPENCLAW_BINARY) !== targetOpenClawSourceSha) {
-      throw new Error("Shared target OpenClaw source changed");
+      throw new SharedPreflightRefusal("target_openclaw_changed");
     }
-    const authority = await (plannedShared ? broker.plannedSharedConfigPreflight(input) : broker.disklessConfigPreflight(input));
+    const authority = await checkSharedPreflight("broker_authority_unavailable",
+      () => plannedShared ? broker.plannedSharedConfigPreflight(input) : broker.disklessConfigPreflight(input));
     if (authority.configRevision !== expectedSystemConfigCommit || !isRecord(authority.desired) ||
         !Array.isArray(authority.agentIds) || !authority.agentIds.includes(workspaceDefaultAgentId(slug))) {
-      throw new Error("Shared preflight has no exact owner config revision");
+      throw new SharedPreflightRefusal("broker_authority_invalid");
     }
     return authority;
   };
   const authority = await prepare();
   const stateDir = resolveOpenClawStateDir();
-  await assertNoLocalAgentStores(stateDir, authority.agentIds);
-  const contents = await fs.readFile(OPENCLAW_CONFIG, "utf8");
-  const baseline: unknown = JSON.parse(contents);
-  if (!isRecord(baseline) || !isRecord(baseline.agents) ||
-      authority.agentIds.some(id => agentIdsFromConfig(baseline).includes(id))) {
-    throw new Error("Shared target has an incomplete baseline or retained runtime roster");
-  }
-  addTargetRoster(baseline, slug, authority.agentIds);
-  const result = await projectDurableConfig(authority.desired, baseline, authority.agentIds,
-    config => validatePrivateConfigCandidate(OPENCLAW_DIR, config), false);
+  const checkStores = () => checkSharedPreflight("target_store_check_failed", () => assertNoLocalAgentStores(stateDir, authority.agentIds));
+  const readConfig = () => checkSharedPreflight("target_config_unavailable", () => fs.readFile(OPENCLAW_CONFIG, "utf8"));
+  await checkStores();
+  const contents = await readConfig();
+  const baseline = await checkSharedPreflight("target_config_invalid", () => {
+    const config: unknown = JSON.parse(contents);
+    if (!isRecord(config) || !isRecord(config.agents) ||
+        authority.agentIds.some(id => agentIdsFromConfig(config).includes(id))) {
+      throw new Error("Shared target has an incomplete baseline or retained runtime roster");
+    }
+    addTargetRoster(config, slug, authority.agentIds);
+    return config;
+  });
+  const result = await checkSharedPreflight("native_config_validation_failed", () =>
+    projectDurableConfig(authority.desired, baseline, authority.agentIds,
+      config => validatePrivateConfigCandidate(OPENCLAW_DIR, config), false));
   const observed = await prepare();
-  if (deps.getMountedUsers?.().includes(slug) !== false ||
-      JSON.stringify(observed) !== JSON.stringify(authority) || await fs.readFile(OPENCLAW_CONFIG, "utf8") !== contents) {
-    throw new Error("Shared target preflight inputs changed");
-  }
-  await assertNoLocalAgentStores(stateDir, authority.agentIds);
-  if (plannedShared) await verifyFreshSharedTarget(deps, body, plannedShared.targetPodUid);
+  if (deps.getMountedUsers?.().includes(slug) !== false) throw new SharedPreflightRefusal("target_mount_changed");
+  if (JSON.stringify(observed) !== JSON.stringify(authority)) throw new SharedPreflightRefusal("broker_authority_changed");
+  if (await readConfig() !== contents) throw new SharedPreflightRefusal("target_config_changed");
+  await checkStores();
+  if (plannedShared) await verifyTarget(plannedShared.targetPodUid);
   return { configRevision: expectedSystemConfigCommit, skippedSettings: result.skipped };
 }
 
@@ -226,6 +262,7 @@ export function createDurableConfigPreflightHandler(deps: MigrationHandlerDeps, 
       res.status(400).json({ error: "invalid_durable_config_preflight" });
       return;
     }
+    const startedAt = Date.now();
     try {
       const shared = [body.disklessShared, body.plannedShared].filter(scope => scope !== undefined);
       if ([body.disklessShared, body.plannedShared, body.isolatedCandidate, body.sharedEligibility, body.sharedSource].filter(scope => scope !== undefined).length > 1) {
@@ -244,7 +281,11 @@ export function createDurableConfigPreflightHandler(deps: MigrationHandlerDeps, 
         : await preflightShared(deps, body);
       res.json(report);
     } catch (error) {
-      log(`[durable-config-preflight] ${slug}: preflight failed (${error instanceof Error ? error.name : "unknown"})`, { status: "failed" });
+      log(`[durable-config-preflight] ${slug}: preflight failed (${error instanceof Error ? error.name : "unknown"})`, {
+        status: "failed",
+        durationMs: Date.now() - startedAt,
+        ...(error instanceof SharedPreflightRefusal ? { preflightReason: error.reason } : {}),
+      });
       const code = body.sharedEligibility && error instanceof SharedRuntimeAlreadyReleasedError
         ? "shared_runtime_reentry_unavailable" : "durable_config_preflight_unavailable";
       res.status(409).json({ error: code });
