@@ -21,7 +21,9 @@ type RunOptions = {
   activeMappings?: "expected" | "missing-prod" | "candidate-test";
   alertPolicy?:
     | "expected"
+    | "regrouped"
     | "west-only"
+    | "cluster-dropped"
     | "missing-channels"
     | "wrong-evaluation"
     | "wrong-severity";
@@ -107,6 +109,8 @@ case "$1 $2 $3" in
     critical_severity=CRITICAL
     warning_severity=WARNING
     evaluation=30s
+    if [[ "$FAKE_ALERT_POLICY" == "regrouped" ]]; then query="\${query/gateway_id)/gateway_id, pod, container, operation_id, kind, runner, persistentvolumeclaim, reason)}"; warning="\${query/critical/warning}"; fi
+    if [[ "$FAKE_ALERT_POLICY" == "cluster-dropped" ]]; then query="\${query/, cluster=~?octogee-gateway?/}"; warning="\${query/critical/warning}"; fi
     if [[ "$FAKE_ALERT_POLICY" == "west-only" ]]; then query='ALERTS{location="us-west1", severity="critical"}'; warning='ALERTS{location="us-west1", severity="warning"}'; fi
     if [[ "$FAKE_ALERT_POLICY" == "missing-channels" ]]; then channels='[]'; fi
     if [[ "$FAKE_ALERT_POLICY" == "wrong-evaluation" ]]; then evaluation=60s; fi
@@ -147,6 +151,13 @@ describe("active target durability verification", () => {
     ).toHaveLength(4);
   });
 
+  it("accepts workload policies that group firing alerts by any labels over the active target selector", () => {
+    const result = runVerifier({ alertPolicy: "regrouped" });
+
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.stdout).toContain("Active target durability verified");
+  });
+
   it("reads the registry named by OCTOGEE_DEPLOYMENT_TARGETS when no targets file is given", () => {
     const result = runVerifier({ targetsFrom: "environment" });
 
@@ -185,6 +196,7 @@ describe("active target durability verification", () => {
 
   it.each([
     ["workload paging omits an active target region", "west-only"],
+    ["the alert selector drops the active cluster", "cluster-dropped"],
     ["notification channels are empty", "missing-channels"],
     ["the evaluation interval drifts", "wrong-evaluation"],
     ["the policy severity drifts", "wrong-severity"],
