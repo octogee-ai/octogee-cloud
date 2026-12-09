@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { spawn } from "node:child_process";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
@@ -64,7 +64,12 @@ describe("native VM bootstrap supervision", () => {
       expect(await done, output).toBe(0);
       expect(output).toContain("bootstrap metadata changed; restarting the agent");
       const events = (await readFile(`${root}/events`, "utf8")).trim().split("\n").map((line) => JSON.parse(line) as string[]);
-      expect(events.slice(0, 3)).toEqual([3001, 3003, 30873].map((port) => ["ufw", "allow", "proto", "tcp", "from", "10.117.0.0/17", "to", "any", "port", String(port)]));
+      expect(events.slice(0, 5)).toEqual([
+        ["ufw", "default", "deny", "incoming"],
+        ...[3001, 3003, 30873].map((port) => ["ufw", "allow", "proto", "tcp", "from", "10.117.0.0/17", "to", "any", "port", String(port)]),
+        ["ufw", "--force", "enable"],
+      ]);
+      expect((await stat(`${root}/state/tokens`)).mode & 0o777).toBe(0o700);
       expect(events.filter((args) => args[0] === "stop")).toEqual([["stop", "--time", "20", "octo-gateway-agent"]]);
       expect(events.filter((args) => args[0] === "rm")).toEqual([["rm", "-f", "octo-gateway-agent"]]);
       expect(events.find((args) => args[0] === "run")).toContain(`OCTOGEE_REGISTRY_CREDENTIALS=${providers}`);

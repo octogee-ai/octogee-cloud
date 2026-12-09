@@ -1,6 +1,22 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+META_BASE="${OCTO_METADATA_URL:-http://169.254.169.254/computeMetadata/v1}"
+DEFAULT_CLUSTER_POD_CIDR="10.117.0.0/17"
+CLUSTER_POD_CIDR="${OCTO_CLUSTER_POD_CIDR:-}"
+
+if [[ -z "$CLUSTER_POD_CIDR" ]]; then
+  CLUSTER_POD_CIDR="$(curl -fsS --connect-timeout 1 --max-time 2 -H 'Metadata-Flavor: Google' "$META_BASE/instance/attributes/cluster-pod-cidr" 2>/dev/null || true)"
+fi
+CLUSTER_POD_CIDR="${CLUSTER_POD_CIDR:-$DEFAULT_CLUSTER_POD_CIDR}"
+
+if [[ ! "$CLUSTER_POD_CIDR" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}/([0-9]|[12][0-9]|3[0-2])$ ]]; then
+  echo "octo-gateway-firewall: invalid cluster pod CIDR: $CLUSTER_POD_CIDR" >&2
+  exit 1
+fi
+
+ufw default deny incoming
 for port in 3001 3003 30873; do
-  ufw allow proto tcp from 10.117.0.0/17 to any port "$port"
+  ufw allow proto tcp from "$CLUSTER_POD_CIDR" to any port "$port"
 done
+ufw --force enable

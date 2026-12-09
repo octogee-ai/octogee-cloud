@@ -17,7 +17,8 @@ loader.exec_module(control)
 
 DESK_DIR = Path(__file__).parents[1] / 'rootfs/usr/share/omarchy/octo-desktop/desk'
 DEFAULT_NOTE = 'This is my computer. Watch me work here, or take the controls whenever you like.'
-CONTROL_CALLER = {'Content-Type': 'application/json'}
+TEST_CONTROL_SECRET = 'sidecar-secret-0123456789abcdef0123456789abcdef'
+CONTROL_CALLER = {'Content-Type': 'application/json', 'X-Octogee-Control-Secret': TEST_CONTROL_SECRET}
 
 
 def entry(directory, name, **fields):
@@ -42,6 +43,7 @@ class Fixture:
             'OCTO_APPLICATION_DIRS': str(self.system_apps),
             'OCTO_ICON_DIRS': f'{self.icons}:{self.pixmaps}',
             'OCTO_DESK_DIR': str(DESK_DIR),
+            'OCTO_CONTROL_SECRET': TEST_CONTROL_SECRET,
         }))
 
 
@@ -260,7 +262,7 @@ class StyleTest(unittest.TestCase):
 
     def test_hobby_style_http_response_does_not_reenter_the_action_lock(self):
         h = handler('/style', {'style': 'familiar'}, CONTROL_CALLER)
-        with patch.object(control, 'COMPOSITOR', 'openbox'), patch.object(control, 'run') as run, patch.object(h, '_send') as send:
+        with patch.dict(os.environ, {'OCTO_CONTROL_SECRET': TEST_CONTROL_SECRET}), patch.object(control, 'COMPOSITOR', 'openbox'), patch.object(control, 'run') as run, patch.object(h, '_send') as send:
             h.do_POST()
         self.assertEqual(send.call_args.args[0], 501)
         run.assert_not_called()
@@ -378,13 +380,21 @@ class EgressModeTest(unittest.TestCase):
                 self.assertEqual(control.set_egress_mode('desktop'), {'mode': 'desktop', 'restarted': True})
                 kill.assert_called_once_with(4242, control.signal.SIGUSR1)
 
-    def test_takes_mode_changes_only_from_callers_a_browser_page_cannot_impersonate(self):
+    def test_takes_mode_changes_only_from_callers_with_sidecar_secret(self):
         with _stack() as stack:
             fx = Fixture(stack)
             stack.enter_context(patch.dict(os.environ, {'OCTO_SUPERVISOR_PID': '4242'}))
             recorded = fx.root / 'home/.config/octogee/egress-mode'
-            gateway = {'Content-Type': 'application/json', 'X-Octogee-Egress-Control': '1'}
-            for headers in ({}, {'Content-Type': 'text/plain'}, {'Content-Type': 'application/json'}, {'X-Octogee-Egress-Control': '1', 'Content-Type': 'text/plain;charset=UTF-8'}):
+            gateway = {'Content-Type': 'application/json', 'X-Octogee-Control-Secret': TEST_CONTROL_SECRET}
+            for headers in (
+                {},
+                {'Content-Type': 'text/plain'},
+                {'Content-Type': 'application/json'},
+                {'X-Octogee-Egress-Control': '1', 'Content-Type': 'application/json'},
+                {'X-Octogee-Control-Secret': 'wrong-secret', 'Content-Type': 'application/json'},
+                {'X-Octogee-Control-Secret': TEST_CONTROL_SECRET, 'Content-Type': 'text/plain;charset=UTF-8'},
+                {'Content-Type': 'application/json', 'Origin': 'http://127.0.0.1:7777'},
+            ):
                 with self.subTest(headers=headers):
                     h = handler('/egress', {'mode': 'cloud'}, headers)
                     with patch.object(control.os, 'kill') as kill, patch.object(h, '_send') as send:
@@ -396,6 +406,10 @@ class EgressModeTest(unittest.TestCase):
             with patch.object(control.os, 'kill'), patch.object(h, '_send') as send:
                 h.do_POST()
             self.assertEqual(send.call_args.args, (200, {'mode': 'desktop', 'restarted': True}))
+            h = handler('/egress', {'mode': 'cloud'}, {'Content-Type': 'application/json', 'Authorization': f'Bearer {TEST_CONTROL_SECRET}'})
+            with patch.object(control.os, 'kill'), patch.object(h, '_send') as send:
+                h.do_POST()
+            self.assertEqual(send.call_args.args, (200, {'mode': 'cloud', 'restarted': True}))
             h = handler('/egress', {'mode': 'tor'}, gateway)
             with patch.object(h, '_send') as send:
                 h.do_POST()
@@ -405,7 +419,7 @@ class EgressModeTest(unittest.TestCase):
         with _stack() as stack:
             fx = Fixture(stack)
             stack.enter_context(patch.dict(os.environ, {'OCTO_SUPERVISOR_PID': '4242'}))
-            h = handler('/egress', {'mode': 'desktop'}, {'Content-Type': 'application/json', 'X-Octogee-Egress-Control': '1'})
+            h = handler('/egress', {'mode': 'desktop'}, {'Content-Type': 'application/json', 'X-Octogee-Control-Secret': TEST_CONTROL_SECRET})
             with control.ACTION_LOCK, patch.object(control.os, 'kill'), patch.object(h, '_send') as send:
                 worker = threading.Thread(target=h.do_POST, daemon=True)
                 worker.start()
@@ -525,24 +539,28 @@ class RoutingTest(unittest.TestCase):
                 h.do_POST()
             self.assertEqual(send.call_args.args[0], 400)
 
-    def test_takes_state_changes_only_as_json_from_local_callers_or_its_own_pages(self):
+    def test_takes_state_changes_only_with_sidecar_secret_or_desk_origin_launch(self):
         json_type = {'Content-Type': 'application/json'}
         refused = [
             {},
             {'Content-Type': 'text/plain;charset=UTF-8'},
             {'Content-Type': 'application/x-www-form-urlencoded'},
             {'Content-Type': 'text/plain', 'Origin': 'http://127.0.0.1:7777'},
+            json_type,
+            {**json_type, 'X-Octogee-Control-Secret': 'wrong-secret'},
+            {**json_type, 'X-Octogee-Egress-Control': '1'},
             {**json_type, 'Origin': 'https://attacker.example'},
             {**json_type, 'Origin': 'null'},
             {**json_type, 'Origin': 'http://attacker.example:7777'},
             {**json_type, 'Origin': 'http://127.0.0.1:8080'},
             {**json_type, 'Origin': 'https://127.0.0.1:7777'},
             {**json_type, 'Origin': 'http://127.0.0.1'},
+            {**json_type, 'Origin': 'https://attacker.example', 'X-Octogee-Control-Secret': TEST_CONTROL_SECRET},
         ]
         accepted = [
-            {'Content-Type': 'application/json; charset=utf-8'},
-            {**json_type, 'Origin': 'http://127.0.0.1:7777'},
-            {**json_type, 'Origin': 'http://localhost:7777'},
+            {'Content-Type': 'application/json; charset=utf-8', 'X-Octogee-Control-Secret': TEST_CONTROL_SECRET},
+            {**json_type, 'Authorization': f'Bearer {TEST_CONTROL_SECRET}'},
+            {**json_type, 'Origin': 'http://127.0.0.1:7777', 'X-Octogee-Control-Secret': TEST_CONTROL_SECRET},
         ]
         actions = {'/resize': 'resize', '/launch': 'launch', '/desk/note': 'set_note', '/style': 'set_style', '/timezone': 'set_time_zone'}
         bodies = {'/resize': {'width': 800, 'height': 600}, '/launch': {'id': 'chromium'}, '/desk/note': {'note': 'pwned'}, '/style': {'style': 'omarchy'}, '/timezone': {'timeZone': 'Asia/Tokyo'}}
@@ -563,6 +581,36 @@ class RoutingTest(unittest.TestCase):
                             h.do_POST()
                         self.assertEqual(send.call_args.args, (200, {'ok': True}))
                         action.assert_called_once()
+            for origin in ('http://127.0.0.1:7777', 'http://localhost:7777'):
+                h = handler('/launch', bodies['/launch'], {**json_type, 'Origin': origin})
+                with patch.object(control, 'launch', return_value={'launched': 'chromium'}) as action, patch.object(h, '_send') as send:
+                    h.do_POST()
+                self.assertEqual(send.call_args.args, (200, {'launched': 'chromium'}))
+                action.assert_called_once()
+                h = handler('/timezone', bodies['/timezone'], {**json_type, 'Origin': origin})
+                with patch.object(control, 'set_time_zone') as action, patch.object(h, '_send') as send:
+                    h.do_POST()
+                self.assertEqual(send.call_args.args[0], 403)
+                action.assert_not_called()
+
+    def test_defaults_bind_to_loopback_and_generates_private_control_secret_file(self):
+        with _stack() as stack:
+            fx = Fixture(stack)
+            secret_file = fx.root / 'control-secret'
+            env = {k: v for k, v in os.environ.items() if k not in ('OCTO_BIND', 'OCTO_CONTROL_SECRET')}
+            env['OCTO_CONTROL_SECRET_FILE'] = str(secret_file)
+            bound = []
+            class FakeServer:
+                def __init__(self, addr, _handler):
+                    bound.append(addr)
+                def serve_forever(self):
+                    return None
+            with patch.dict(os.environ, env, clear=True), patch.object(control, 'ThreadingHTTPServer', FakeServer), patch.object(control.sys, 'argv', ['octo-desktop-control']):
+                control.main()
+            self.assertEqual(bound, [('127.0.0.1', 7777)])
+            self.assertTrue(secret_file.exists())
+            self.assertEqual(secret_file.stat().st_mode & 0o777, 0o600)
+            self.assertGreaterEqual(len(secret_file.read_text().strip()), 32)
 
 def _stack():
     from contextlib import ExitStack

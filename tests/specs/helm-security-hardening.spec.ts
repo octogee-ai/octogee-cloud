@@ -1,0 +1,189 @@
+import { parseAllDocuments, parseDocument } from "yaml";
+import { describe, expect, it } from "vitest";
+
+import { findDoc, useUmbrellaChart } from "./helpers/umbrella-chart";
+
+type Doc = Record<string, any>;
+
+const chart = useUmbrellaChart("octogee-security-hardening-");
+const DIGEST = `sha256:${"e".repeat(64)}`;
+
+const VMS_ENABLED = {
+  "global.computer.enabled": "true",
+  "global.computer.cidr": "10.8.0.0/16",
+  "global.computer.projectId": "example",
+  "global.computer.serviceAccountEmail": "vm@example.iam.gserviceaccount.com",
+  "global.computer.kubernetesApiHost": "10.0.0.1",
+  "global.computer.vmSpec.machineType": "n2-standard-2",
+  "global.computer.bridge.image.tag": "aaaaaaa",
+  "global.computer.bridge.image.digest": DIGEST,
+};
+
+const EDGE_INGRESS_ENABLED = {
+  "edgeIngress.enabled": "true",
+  "edgeIngress.hosts.api": "api.example.com",
+  "edgeIngress.hosts.git": "git.example.com",
+  "edgeIngress.hosts.mattermost": "chat.example.com",
+  "edgeIngress.hosts.preview": "preview.example.com",
+};
+
+function parseAll(rendered: string): Doc[] {
+  return parseAllDocuments(rendered)
+    .map((doc) => doc.toJSON() as Doc | null)
+    .filter((doc): doc is Doc => doc !== null);
+}
+
+function findParsed(docs: Doc[], kind: string, name: string): Doc | undefined {
+  return docs.find((doc) => doc.kind === kind && doc.metadata?.name === name);
+}
+
+function envMap(container: Doc): Record<string, string | undefined> {
+  return Object.fromEntries(
+    (container.env ?? []).map((entry: { name: string; value?: string }) => [entry.name, entry.value]),
+  );
+}
+
+describe("umbrella chart security hardening", () => {
+  it("does not grant system:auth-delegator or any ClusterRoleBinding to the GCE VM service account", () => {
+    const docs = parseAll(chart.helmTemplate({ sets: VMS_ENABLED }));
+    const vmBindings = docs.filter(
+      (doc) =>
+        doc.kind === "ClusterRoleBinding" &&
+        (doc.subjects ?? []).some((subject: Doc) => subject.name === "vm@example.iam.gserviceaccount.com"),
+    );
+    expect(vmBindings).toEqual([]);
+    expect(findParsed(docs, "ClusterRoleBinding", "octogee-computer-tokenreview-default")).toBeUndefined();
+  });
+
+  it("routes unmatched edge Ingress traffic to a zero-privilege 404 backend rather than octogee-api", () => {
+    const docs = parseAll(chart.helmTemplate({ sets: EDGE_INGRESS_ENABLED }));
+    const ingress = findParsed(docs, "Ingress", "octogee-edge-ingress");
+    expect(ingress).toBeDefined();
+    expect(ingress!.spec.defaultBackend.service.name).toBe("octogee-edge-default-backend");
+    expect(ingress!.spec.defaultBackend.service.name).not.toBe("octogee-api");
+
+    const svc = findParsed(docs, "Service", "octogee-edge-default-backend");
+    expect(svc).toBeDefined();
+
+    const dep = findParsed(docs, "Deployment", "octogee-edge-default-backend");
+    expect(dep).toBeDefined();
+    const podSpec = dep!.spec.template.spec;
+    expect(podSpec.automountServiceAccountToken).toBe(false);
+    expect(podSpec.securityContext).toMatchObject({
+      runAsNonRoot: true,
+      seccompProfile: { type: "RuntimeDefault" },
+    });
+    const container = podSpec.containers[0];
+    expect(container.securityContext).toMatchObject({
+      allowPrivilegeEscalation: false,
+      readOnlyRootFilesystem: true,
+      capabilities: { drop: ["ALL"] },
+    });
+  });
+
+  it("restricts gateway-egress DNS to kube-system kube-dns, removes peer :3003, and excludes link-local, CGNAT, and serviceCidr on :443", () => {
+    const rendered = chart.helmTemplate({
+      sets: {
+        ...VMS_ENABLED,
+        "gatewayFleet.networkPolicy.enabled": "true",
+        "projectRunner.apiServerEgressCidrs[0]": "172.16.0.1/32",
+        "networkPolicy.serviceCidr": "10.96.0.0/12",
+      },
+    });
+    const npRaw = findDoc(rendered, "NetworkPolicy", "gateway-egress");
+    expect(npRaw).toBeTruthy();
+    const np = parseDocument(npRaw!).toJSON() as Doc;
+    const egress: Doc[] = np.spec.egress;
+
+    const dnsRules = egress.filter((rule) => (rule.ports ?? []).some((p: Doc) => p.port === 53));
+    expect(dnsRules.length).toBeGreaterThanOrEqual(2);
+    for (const rule of dnsRules) {
+      for (const peer of rule.to ?? []) {
+        if (peer.namespaceSelector) {
+          expect(peer.namespaceSelector).toEqual({
+            matchLabels: { "kubernetes.io/metadata.name": "kube-system" },
+          });
+          expect(peer.podSelector).toEqual({
+            matchLabels: { "k8s-app": "kube-dns" },
+          });
+        }
+      }
+    }
+
+    const peerGateway3003 = egress.filter(
+      (rule) =>
+        (rule.ports ?? []).some((p: Doc) => String(p.port) === "3003") &&
+        (rule.to ?? []).some(
+          (peer: Doc) => peer.podSelector?.matchLabels?.app === "octogee-gateway" || peer.ipBlock?.cidr === "10.8.0.0/16",
+        ),
+    );
+    expect(peerGateway3003).toEqual([]);
+
+    const peerGateway30873 = egress.filter(
+      (rule) =>
+        (rule.ports ?? []).some((p: Doc) => String(p.port) === "30873") &&
+        (rule.to ?? []).some((peer: Doc) => peer.podSelector?.matchLabels?.app === "octogee-gateway"),
+    );
+    expect(peerGateway30873).toHaveLength(1);
+
+    const httpsRule = egress.find(
+      (rule) =>
+        (rule.ports ?? []).some((p: Doc) => p.port === 443) &&
+        (rule.to ?? []).some((peer: Doc) => peer.ipBlock?.cidr === "0.0.0.0/0"),
+    );
+    expect(httpsRule).toBeDefined();
+    expect(httpsRule!.to[0].ipBlock.except).toEqual(
+      expect.arrayContaining([
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+        "100.64.0.0/10",
+        "10.96.0.0/12",
+      ]),
+    );
+  });
+
+  it.each(["octogee-api", "llm-broker", "glm-controller", "gateway-router"])(
+    "hardens %s with readOnlyRootFilesystem and a /tmp emptyDir mount",
+    (deploymentName) => {
+      const docs = parseAll(chart.helmTemplate());
+      const dep = findParsed(docs, "Deployment", deploymentName);
+      expect(dep).toBeDefined();
+      const podSpec = dep!.spec.template.spec;
+      const container = podSpec.containers[0];
+      expect(container.securityContext?.readOnlyRootFilesystem).toBe(true);
+      expect(container.volumeMounts).toContainEqual({ name: "tmp", mountPath: "/tmp" });
+      expect(podSpec.volumes).toContainEqual({ name: "tmp", emptyDir: {} });
+    },
+  );
+
+  it("disables Gitea Actions and unauthenticated Gitea metrics by default", () => {
+    const docs = parseAll(chart.helmTemplate());
+    const giteaConfig = findParsed(docs, "Secret", "octogee-gitea-inline-config");
+    expect(giteaConfig).toBeDefined();
+    expect(giteaConfig!.stringData.actions).toContain("ENABLED=false");
+    expect(giteaConfig!.stringData.metrics).toContain("ENABLED=false");
+  });
+
+  it("hardens Mattermost privacy, webhook, link-preview settings and uses a dedicated ServiceAccount", () => {
+    const docs = parseAll(chart.helmTemplate());
+    const dep = findParsed(docs, "Deployment", "mattermost");
+    expect(dep).toBeDefined();
+    const podSpec = dep!.spec.template.spec;
+    expect(podSpec.serviceAccountName).toBe("mattermost");
+    expect(podSpec.serviceAccountName).not.toBe("octogee-gateway");
+
+    const sa = findParsed(docs, "ServiceAccount", "mattermost");
+    expect(sa).toBeDefined();
+    expect(sa!.automountServiceAccountToken).toBe(false);
+
+    const env = envMap(podSpec.containers[0]);
+    expect(env.MM_PRIVACYSETTINGS_SHOWEMAILADDRESS).toBe("false");
+    expect(env.MM_PRIVACYSETTINGS_SHOWFULLNAME).toBe("false");
+    expect(env.MM_SERVICESETTINGS_RESTRICTDIRECTMESSAGE).toBe("team");
+    expect(env.MM_SERVICESETTINGS_ENABLEINCOMINGWEBHOOKS).toBe("false");
+    expect(env.MM_SERVICESETTINGS_ENABLEOUTGOINGWEBHOOKS).toBe("false");
+    expect(env.MM_SERVICESETTINGS_ENABLELINKPREVIEWS).toBe("false");
+  });
+});

@@ -153,7 +153,11 @@ function gatewayHomeBind(x11Gateway: boolean, stateRoot: string): string {
 }
 
 function x11GatewayHostConfig(x11Gateway: boolean): Record<string, unknown> {
-  return x11Gateway ? { ShmSize: X11_SHM_BYTES, SecurityOpt: ["seccomp=unconfined"] } : {};
+  return x11Gateway ? { ShmSize: X11_SHM_BYTES } : {};
+}
+
+function containerSecurityOpts(x11Gateway: boolean): string[] {
+  return x11Gateway ? ["no-new-privileges:true", "seccomp=unconfined"] : ["no-new-privileges:true"];
 }
 
 function withoutShmMount(container: GatewayVmRuntimeContainer): GatewayVmRuntimeContainer {
@@ -183,6 +187,8 @@ export function planContainer(
     HostConfig: {
       NetworkMode: "host",
       ...(desktopService ? { PidMode: "host" } : {}),
+      CapDrop: ["ALL"],
+      SecurityOpt: containerSecurityOpts(x11Gateway),
       Binds: [
         ...bindsFor(bundle, bound, ctx),
         ...(gatewayService ? [gatewayHomeBind(x11Gateway, ctx.stateRoot)] : []),

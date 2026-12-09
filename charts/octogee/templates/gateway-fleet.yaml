@@ -75,7 +75,12 @@ spec:
         - protocol: TCP
           port: 53
     - to:
-        - namespaceSelector: {}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
       ports:
         - protocol: UDP
           port: 53
@@ -124,19 +129,6 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.llmBroker.port | default 3010 }}
-    # Gateway-to-gateway migration control. The controller signs the
-    # direct-transfer instructions; workspace bytes never transit the
-    # controller process.
-    - to:
-        - podSelector:
-            matchLabels:
-              app: octogee-gateway
-      ports:
-        - protocol: TCP
-          port: {{ .Values.global.fleetControllerPort | default "3003" }}
-    # Gateway-to-gateway migration data plane. The target opens a
-    # short-lived rsync daemon with one-time credentials and the source
-    # streams directly to the target pod IP.
     - to:
         - podSelector:
             matchLabels:
@@ -151,8 +143,6 @@ spec:
             cidr: {{ required "global.computer.cidr is required" $computer.cidr }}
       ports:
         - protocol: TCP
-          port: {{ .Values.global.fleetControllerPort | default "3003" }}
-        - protocol: TCP
           port: {{ .Values.global.migrationRsyncPort | default "30873" }}
     {{- end }}
     - to:
@@ -162,7 +152,11 @@ spec:
               - 10.0.0.0/8
               - 172.16.0.0/12
               - 192.168.0.0/16
-              - 169.254.169.254/32
+              - 169.254.0.0/16
+              - 100.64.0.0/10
+              {{- with .Values.networkPolicy.serviceCidr }}
+              - {{ . | quote }}
+              {{- end }}
       ports:
         - protocol: TCP
           port: 443

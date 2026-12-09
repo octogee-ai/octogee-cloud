@@ -194,18 +194,4 @@ spec:
               app: llm-broker
       ports:
         - { protocol: TCP, port: {{ $llmPort }} }
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRoleBinding
-metadata:
-  name: octogee-computer-tokenreview-{{ $ns }}
-  labels:
-    {{- include "octogee.labels" . | nindent 4 }}
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: ClusterRole
-  name: system:auth-delegator
-subjects:
-  - kind: User
-    name: {{ required "global.computer.serviceAccountEmail is required" $computer.serviceAccountEmail }}
 {{- end }}

@@ -1,5 +1,6 @@
 import importlib.machinery
 import importlib.util
+import os
 from pathlib import Path
 import unittest
 import io
@@ -60,11 +61,12 @@ class ResizeTest(unittest.TestCase):
             run.assert_called_with(['import', '-window', 'root', 'png:-'], timeout=30)
 
     def test_http_request_validation_and_dispatch(self):
+        secret = 'resize-sidecar-secret-0123456789abcdef'
         for raw, expected in [(b'{"width":800,"height":600}', 200), (b'[]', 400), (b'bad', 400), (b'', 400)]:
-            with self.subTest(raw=raw), patch.object(control, 'resize', return_value={'width': 800, 'height': 600}) as resize:
+            with self.subTest(raw=raw), patch.dict(os.environ, {'OCTO_CONTROL_SECRET': secret}), patch.object(control, 'resize', return_value={'width': 800, 'height': 600}) as resize:
                 handler = object.__new__(control.Handler)
                 handler.path = '/resize'
-                handler.headers = {'Content-Length': str(len(raw)), 'Content-Type': 'application/json'}
+                handler.headers = {'Content-Length': str(len(raw)), 'Content-Type': 'application/json', 'X-Octogee-Control-Secret': secret}
                 handler.rfile = io.BytesIO(raw)
                 with patch.object(handler, '_send') as send:
                     handler.do_POST()

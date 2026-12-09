@@ -10,7 +10,7 @@ refresh="${OCTO_REFRESH:-30}"
 vnc_port="${OCTO_VNC_PORT:-5900}"
 novnc_port="${OCTO_NOVNC_PORT:-6080}"
 control_port="${OCTO_CONTROL_PORT:-7777}"
-bind="${OCTO_BIND:-0.0.0.0}"
+bind="${OCTO_BIND:-127.0.0.1}"
 
 exec 9>"$XDG_RUNTIME_DIR/octo-desktop.lock"
 flock -n 9 || { echo 'ERROR: desktop session already running' >&2; exit 1; }
