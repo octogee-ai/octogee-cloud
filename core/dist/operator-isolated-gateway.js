@@ -63,9 +63,16 @@ function userRefusal(uid, user) {
 // Completed rebuilds keep an inert registry row for disk custody.
 function retainedRebuildSource(runtime, uid) {
     const marker = runtime.vmHome?.durableRebuildRetiredHome;
-    return runtime.runtime === "gce-vm" && runtime.lifecycle === "failed" && !!runtime.retiredAt &&
-        runtime.vm?.status === "TERMINATED" && marker?.uid === uid && marker.instanceId === runtime.vm.instanceId &&
-        readDurableRebuildRetiredHome(runtime) !== null;
+    if (runtime.runtime !== "gce-vm" || runtime.lifecycle !== "failed" || !runtime.retiredAt ||
+        runtime.vm?.status !== "TERMINATED" || marker?.uid !== uid || marker.instanceId !== runtime.vm.instanceId)
+        return false;
+    try {
+        return readDurableRebuildRetiredHome(runtime) !== null;
+    }
+    catch {
+        // Invalid custody is still a placement conflict, never permission to reuse a VM.
+        return false;
+    }
 }
 async function ownedGatewayRefusal(reader, uid) {
     const owned = await reader.gateways.roots.list({ gatewayClass: "isolated", ownerUid: uid });
