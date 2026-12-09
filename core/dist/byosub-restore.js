@@ -147,8 +147,9 @@ function removeDirIfPresent(targetPath) {
     fs.rmSync(targetPath, { recursive: true, force: true });
     return true;
 }
-async function scrubOauthProfiles(agentDir, agentId) {
-    const store = await readAuthProfileStore(agentDir);
+async function scrubOauthProfiles(agentDir, agentId, authProfileRuntime) {
+    const storeOptions = authProfileRuntime ? { runtime: authProfileRuntime } : undefined;
+    const store = await readAuthProfileStore(agentDir, storeOptions);
     const current = store && typeof store === "object" && !Array.isArray(store)
         ? store
         : {};
@@ -164,14 +165,16 @@ async function scrubOauthProfiles(agentDir, agentId) {
             : {}),
     };
     if (JSON.stringify(current.profiles) === JSON.stringify(profiles)) {
-        fs.chmodSync(agentDir, 0o700);
-        fs.chmodSync(path.join(agentDir, "openclaw-agent.sqlite"), 0o600);
+        if (!authProfileRuntime) {
+            fs.chmodSync(agentDir, 0o700);
+            fs.chmodSync(path.join(agentDir, "openclaw-agent.sqlite"), 0o600);
+        }
         return false;
     }
     await writeAuthProfileStore(agentDir, {
         ...current,
         profiles,
-    });
+    }, storeOptions);
     return true;
 }
 function projectAgentModelsJson(agentDir, providers) {
@@ -356,7 +359,69 @@ function resetPersistedSessions(persisted) {
     return resetCount;
 }
 const SESSION_SCRUB_BUSY_TIMEOUT_MS = 30_000;
-async function scrubUnsafeAgentSessions(openclawDir, agentId, directRuntimeModelRefs, allowedModelRefs, allowedProviderIds) {
+const MAX_RPC_SESSION_PAGES = 100;
+async function clearSessionOverridesViaRpc(rpc, key) {
+    const patch = {
+        key,
+        model: null,
+        execHost: null,
+        execSecurity: null,
+        execAsk: null,
+        execNode: null,
+        elevatedLevel: null,
+    };
+    if (rpc.sessionsPatch) {
+        await rpc.sessionsPatch(patch);
+        return;
+    }
+    if (rpc.request) {
+        await rpc.request("sessions.patch", { ...patch });
+        return;
+    }
+    throw new Error("user oauth purge: gateway RPC must provide sessionsPatch or request for sessions.patch");
+}
+function sessionSummaryNeedsReset(summary, directRuntimeModelRefs, allowedModelRefs, allowedProviderIds) {
+    const hasRuntimeFields = SESSION_RUNTIME_STATE_FIELDS.some((field) => Object.prototype.hasOwnProperty.call(summary, field));
+    if (!hasRuntimeFields)
+        return true;
+    return sessionUsesUserOauthRuntime(summary, directRuntimeModelRefs, allowedModelRefs, allowedProviderIds);
+}
+async function scrubUnsafeAgentSessionsViaRpc(rpc, agentId, directRuntimeModelRefs, allowedModelRefs, allowedProviderIds) {
+    const resetKeys = new Set();
+    let offset;
+    let completed = false;
+    for (let page = 0; page < MAX_RPC_SESSION_PAGES; page += 1) {
+        const listed = await rpc.sessionsList({
+            agentId,
+            includeGlobal: true,
+            includeUnknown: true,
+            archived: "all",
+            ...(offset !== undefined ? { offset } : {}),
+        });
+        for (const session of listed.sessions) {
+            if (resetKeys.has(session.key))
+                continue;
+            if (!sessionSummaryNeedsReset(session, directRuntimeModelRefs, allowedModelRefs, allowedProviderIds))
+                continue;
+            await clearSessionOverridesViaRpc(rpc, session.key);
+            await rpc.sessionsReset({ key: session.key, agentId, reason: "reset" });
+            resetKeys.add(session.key);
+        }
+        if (!listed.hasMore) {
+            completed = true;
+            break;
+        }
+        if (typeof listed.nextOffset !== "number" || listed.nextOffset <= (offset ?? 0)) {
+            throw new Error(`user oauth purge: sessions.list pagination stalled for ${agentId}`);
+        }
+        offset = listed.nextOffset;
+    }
+    if (!completed) {
+        throw new Error(`user oauth purge: sessions.list exceeded ${MAX_RPC_SESSION_PAGES} pages for ${agentId}`);
+    }
+    return resetKeys.size;
+}
+async function scrubUnsafeAgentSessionsOffline(openclawDir, agentId, directRuntimeModelRefs, allowedModelRefs, allowedProviderIds) {
     const dbPath = path.join(openclawDir, "agents", agentId, "agent", "openclaw-agent.sqlite");
     if (!fs.existsSync(dbPath))
         return 0;
@@ -439,7 +504,9 @@ async function purgeAgentOauthRuntime(opts, agentId, runtime) {
     const unsafePersistedSession = Object.values(persistedSessions?.sessions ?? {}).some((session) => sessionUsesUserOauthRuntime(session, runtime.directRuntimeModelRefs, runtime.allowedModelRefs, runtime.allowedProviderIds));
     if (unsafePersistedSession)
         runtime.affectedAgentIds.add(agentId);
-    let resetSessions = await scrubUnsafeAgentSessions(opts.openclawDir, agentId, runtime.directRuntimeModelRefs, runtime.allowedModelRefs, runtime.allowedProviderIds);
+    let resetSessions = opts.gatewayRpc
+        ? await scrubUnsafeAgentSessionsViaRpc(opts.gatewayRpc, agentId, runtime.directRuntimeModelRefs, runtime.allowedModelRefs, runtime.allowedProviderIds)
+        : await scrubUnsafeAgentSessionsOffline(opts.openclawDir, agentId, runtime.directRuntimeModelRefs, runtime.allowedModelRefs, runtime.allowedProviderIds);
     let removedFiles = 0;
     const authJson = codexAuthJsonPath(opts.openclawDir, agentId);
     for (const candidate of [authJson, `${authJson}.tmp`, `${authJson}.promote.tmp`]) {
@@ -454,7 +521,7 @@ async function purgeAgentOauthRuntime(opts, agentId, runtime) {
     if (removedDirectories > 0)
         runtime.affectedAgentIds.add(agentId);
     const agentDir = codexAgentDir(opts.openclawDir, agentId);
-    const scrubbedProfileStores = await scrubOauthProfiles(agentDir, agentId) ? 1 : 0;
+    const scrubbedProfileStores = await scrubOauthProfiles(agentDir, agentId, opts.authProfileRuntime) ? 1 : 0;
     if (scrubbedProfileStores > 0)
         runtime.affectedAgentIds.add(agentId);
     if (projectAgentModelsJson(agentDir, opts.modelProviders ?? {})) {
