@@ -51,8 +51,8 @@ function handoffGuard(gateway: Gateway, user: User, authority: AgentStoreHandoff
 }
 
 async function transferAgentStoreOwnership(
-  transfer: (user: User, target: "shared" | "isolated", assertCurrent?: () => Promise<void>) => Promise<void>,
-  user: User, target: "shared" | "isolated", assertTransfer?: () => Promise<void>,
+  transfer: (user: User, target: { gatewayClass: Gateway["gatewayClass"]; gatewayId: string }, assertCurrent?: () => Promise<void>) => Promise<void>,
+  user: User, target: { gatewayClass: Gateway["gatewayClass"]; gatewayId: string }, assertTransfer?: () => Promise<void>,
 ): Promise<void> {
   try {
     if (assertTransfer) await transfer(user, target, assertTransfer);
@@ -85,7 +85,7 @@ export function createMigrationAgentStorePreparer(deps: {
   readUserBySlug(slug: string): Promise<User>;
   ensureCredentials(gatewayId: string): Promise<void>;
   assertSharedHandoffAllowed?(uid: string): Promise<void>;
-  transferOwnership(user: User, target: "shared" | "isolated", assertCurrent?: () => Promise<void>): Promise<void>;
+  transferOwnership(user: User, target: { gatewayClass: Gateway["gatewayClass"]; gatewayId: string }, assertCurrent?: () => Promise<void>): Promise<void>;
 }): PrepareMigrationAgentStores {
   return async (gatewayId, slug, authority) => {
     if (authority && !authority.expectedUserUid) throw new Error("Agent-store handoff requires the claimed user identity");
@@ -102,7 +102,13 @@ export function createMigrationAgentStorePreparer(deps: {
     await deps.ensureCredentials(gatewayId);
     await verifyCredentialAuthority(deps, gateway, user, { gatewayId, slug, authority });
     if (authority?.freshRuntimeStores) return;
-    await transferAgentStoreOwnership(deps.transferOwnership, user, gateway.gatewayClass, assertTransfer);
+    await transferAgentStoreOwnership(
+      deps.transferOwnership,
+      user,
+      { gatewayClass: gateway.gatewayClass, gatewayId },
+      assertTransfer,
+    );
+    await authority?.assertCurrent();
   };
 }
 

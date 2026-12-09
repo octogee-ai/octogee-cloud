@@ -34,8 +34,8 @@ describe.skipIf(!dsn)("bound agent-store handoff", () => {
         await query(shared, `SELECT * FROM ${pg.escapeIdentifier(schema)}.schema_meta`);
       }
       const transfer = createAgentStoreOwnershipTransferer(dsn!, async () => inventory);
-      if (scenario === "locked-store") await expect(transfer(user, "isolated")).rejects.toMatchObject({ code: "55P03" });
-      else await expect(transfer(user, "isolated")).rejects.toThrow(/identity|owner|inventory/);
+      if (scenario === "locked-store") await expect(transfer(user, { gatewayClass: "isolated", gatewayId: `isolated-${suffix}` })).rejects.toMatchObject({ code: "55P03" });
+      else await expect(transfer(user, { gatewayClass: "isolated", gatewayId: `isolated-${suffix}` })).rejects.toThrow(/identity|owner|inventory/);
       expect((await admin.query("SELECT nspowner FROM pg_namespace WHERE nspname = $1", [schema])).rows).toEqual(before.rows);
     } finally {
       await shared.query("ROLLBACK");
@@ -65,10 +65,10 @@ describe.skipIf(!dsn)("bound agent-store handoff", () => {
       await shared.query("BEGIN");
       await query(shared, `SELECT * FROM ${pg.escapeIdentifier(other)}.schema_meta`);
       const transfer = createAgentStoreOwnershipTransferer(dsn!, async () => [{ schema, storeId, agentId }]);
-      pending = transfer(user, "isolated");
+      pending = transfer(user, { gatewayClass: "isolated", gatewayId: `isolated-${suffix}` });
       const result = await Promise.race([pending.then(() => "moved"), new Promise<string>(resolve => setTimeout(() => resolve("blocked"), 1000))]);
       expect(result).toBe("moved");
-      await transfer(user, "isolated");
+      await transfer(user, { gatewayClass: "isolated", gatewayId: `isolated-${suffix}` });
       await shared.query("ROLLBACK");
       await expect(query(shared, `SELECT * FROM ${pg.escapeIdentifier(schema)}.schema_meta`)).rejects.toMatchObject({ code: "42501" });
       expect((await query(shared, `SELECT * FROM ${pg.escapeIdentifier(other)}.schema_meta`)).rowCount).toBe(1);
@@ -115,17 +115,19 @@ describe.skipIf(!dsn || !nativeDdlPath)("handoff of the pinned OpenClaw search v
 
       const before = (await query(shared, `SELECT * FROM ${view}`)).rows;
       const transfer = createAgentStoreOwnershipTransferer(dsn!, async () => [{ schema, storeId, agentId }]);
+      const isolatedTarget = { gatewayClass: "isolated" as const, gatewayId: `isolated-${suffix}` };
+      const sharedTarget = { gatewayClass: "shared" as const, gatewayId: `shared-${suffix}` };
       if (scenario === "native") {
         const catalogQuery = "SELECT $1::regclass::oid AS oid, pg_get_viewdef($1::regclass) AS definition";
         const catalog = (await query(shared, catalogQuery, [view])).rows;
-        await transfer(user, "isolated");
+        await transfer(user, isolatedTarget);
         expect((await query(isolated, catalogQuery, [view])).rows).toEqual(catalog);
         expect((await query(isolated, `SELECT * FROM ${view}`)).rows).toEqual(before);
         await expect(query(shared, `SELECT * FROM ${view}`)).rejects.toMatchObject({ code: "42501" });
-        await transfer(user, "shared");
+        await transfer(user, sharedTarget);
         await expect(query(isolated, `SELECT * FROM ${view}`)).rejects.toMatchObject({ code: "42501" });
       } else {
-        await expect(transfer(user, "isolated")).rejects.toThrow(/unsafe agent-store schema/);
+        await expect(transfer(user, isolatedTarget)).rejects.toThrow(/unsafe agent-store schema/);
         await expect(query(isolated, `SELECT * FROM ${view}`)).rejects.toMatchObject({ code: "42501" });
       }
       expect((await query(shared, `SELECT * FROM ${view}`)).rows).toEqual(before);
@@ -150,10 +152,10 @@ describe.skipIf(!dsn || !nativeDdlPath)("handoff of the pinned OpenClaw search v
   });
 });
 
-const FLEET_CREDENTIAL_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended('octogee-agent-store-credentials', 0))";
+const USER_CREDENTIAL_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended('octogee-agent-store-credentials:user:' || $1, 0))";
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-describe.skipIf(!dsn)("agent-store handoff queued behind the fleet credential lock", () => {
+describe.skipIf(!dsn)("agent-store handoff queued behind the user credential lock", () => {
   it.each([
     { outcome: "moves the store once the lock is released", storeLocked: false },
     { outcome: "still refuses a locked store within the relation lock budget", storeLocked: true },
@@ -176,9 +178,9 @@ describe.skipIf(!dsn)("agent-store handoff queued behind the fleet credential lo
         await query(shared, `SELECT * FROM ${pg.escapeIdentifier(schema)}.schema_meta`);
       }
       await holder.query("BEGIN");
-      await holder.query(FLEET_CREDENTIAL_LOCK);
+      await holder.query(USER_CREDENTIAL_LOCK, [user.uid]);
       const transfer = createAgentStoreOwnershipTransferer(dsn!, async () => [{ schema, storeId, agentId }]);
-      pending = transfer(user, "isolated");
+      pending = transfer(user, { gatewayClass: "isolated", gatewayId: `isolated-${suffix}` });
       const settled = pending.then(() => "moved", error => `failed:${error.code}`);
       expect(await Promise.race([settled, delay(3_000).then(() => "waiting")])).toBe("waiting");
       await holder.query("ROLLBACK");

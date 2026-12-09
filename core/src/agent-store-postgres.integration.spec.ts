@@ -46,7 +46,7 @@ const roots: string[] = [];
 afterEach(async () => { for (const root of roots.splice(0)) await fs.rm(root, { recursive: true, force: true }); });
 
 describe.skipIf(!dsn)("PostgreSQL agent store", () => {
-  it("holds the exact six Shared stores and refuses an alternate writable login or credential lock overlap", async () => {
+  it("holds a Shared slot's stores, keeps an empty peer's slot out of them, and refuses an alternate writable login or credential lock overlap", async () => {
     const suffix = randomUUID().replaceAll("-", "");
     const db = decodeURIComponent(new URL(dsn!).pathname.slice(1));
     const gatewayId = `shared-${suffix}`;
@@ -54,7 +54,8 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
     const gateway = pg.escapeIdentifier(fixtureRoleFor("gateway", `${db}:${gatewayId}`));
     const emptyPeerGatewayId = gatewayId + "a";
     const peer = pg.escapeIdentifier(fixtureRoleFor("gateway", `${db}:${emptyPeerGatewayId}`));
-    const shared = pg.escapeIdentifier(fixtureRoleFor("shared", db));
+    const shared = pg.escapeIdentifier(fixtureRoleFor("shared", `${db}:${gatewayId}`));
+    const peerShared = pg.escapeIdentifier(fixtureRoleFor("shared", `${db}:${emptyPeerGatewayId}`));
     const alternate = pg.escapeIdentifier("alternate_" + suffix);
     const owners = Array.from({ length: 6 }, (_, i) => ({ uid: "uid-" + i, schemas: [`inert_${suffix}_${i}`] }));
     const execute = async (sql: string) => {
@@ -67,7 +68,12 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
     const gatewayStateSchema = `root_${suffix}`;
     const allSchemas = [...owners.flatMap(owner => owner.schemas), gatewayStateSchema];
     const scope = { gatewayId, owners, gatewayStateSchema, trustedOperators: operators.rows };
-    const barrier = heldSharedDatabaseBarrier(dsn!, fixtureRoleFor, "SELECT pg_advisory_xact_lock(hashtextextended('octogee-agent-store-credentials', 0))");
+    const lockSubjects = async (client: pg.Client, subjects: { gatewayIds: string[]; uids: string[] }) => {
+      for (const key of [...subjects.gatewayIds.map(id => `${suffix}:gateway:${id}`), ...subjects.uids.map(uid => `${suffix}:user:${uid}`)].sort()) {
+        await client.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
+      }
+    };
+    const barrier = heldSharedDatabaseBarrier(dsn!, fixtureRoleFor, lockSubjects);
     await execute(`CREATE ROLE ${shared} NOLOGIN;
       GRANT ${shared} TO CURRENT_USER WITH SET TRUE;
       CREATE ROLE ${gateway} LOGIN;
@@ -79,7 +85,7 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
     try {
       const binding = await barrier.inspect(scope, current);
       expect(binding.writers[0]?.schemas.map(schema => schema.name)).toEqual(allSchemas.sort());
-      await expect(barrier.inspect({ ...scope, gatewayStateSchema: owners[0]!.schemas[0]! }, current)).rejects.toThrow(/exact six/);
+      await expect(barrier.inspect({ ...scope, gatewayStateSchema: owners[0]!.schemas[0]! }, current)).rejects.toThrow(/distinct non-empty retained owner inventories/);
       await execute(`CREATE ROLE ${alternate} LOGIN; GRANT ${shared} TO ${alternate} WITH INHERIT TRUE, SET TRUE`);
       await expect(barrier.hold(scope, binding, current)).rejects.toThrow(/Unexpected effective owner store writer/);
       await execute(`DROP ROLE ${alternate}`);
@@ -87,7 +93,7 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
       await barrier.drainIdle(scope, binding, current);
       await expect(barrier.runWhileHeld(scope, binding, current, async assertHeld => {
         await assertHeld();
-        const { rows } = await execute("SELECT pg_try_advisory_xact_lock(hashtextextended('octogee-agent-store-credentials', 0)) AS acquired");
+        const { rows } = await execute(`SELECT pg_try_advisory_xact_lock(hashtextextended(${pg.escapeLiteral(`${suffix}:gateway:${gatewayId}`)}, 0)) AS acquired`);
         expect(rows[0]?.acquired).toBe(false);
         await assertHeld();
         return "verified";
@@ -95,7 +101,7 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
       await barrier.restore(scope, binding, current);
       await expect(barrier.runWhileHeld(scope, binding, current, async () => "stale")).rejects.toThrow(/admits new connections/);
 
-      await execute(`CREATE ROLE ${peer} LOGIN CONNECTION LIMIT 3; GRANT ${shared} TO ${peer} WITH INHERIT TRUE, SET TRUE`);
+      await execute(`CREATE ROLE ${peerShared} NOLOGIN; CREATE ROLE ${peer} LOGIN CONNECTION LIMIT 3; GRANT ${peerShared} TO ${peer} WITH INHERIT TRUE, SET TRUE`);
       let placementExcluded = true;
       const joint = { ...scope, emptyPeer: { gatewayId: emptyPeerGatewayId, assertPlacementExcluded: async () => {
         if (!placementExcluded) throw new Error("peer placement exclusion changed");
@@ -117,9 +123,11 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
       await execute(`DROP ROLE ${alternate}`);
       await barrier.restore(joint, jointBinding, current);
       expect((await barrier.inspect(joint, current)).writers).toEqual(jointBinding.writers);
+      await execute(`GRANT ${shared} TO ${peer} WITH INHERIT TRUE, SET TRUE`);
+      await expect(barrier.inspect(joint, current)).rejects.toThrow(/Unexpected effective owner store writer/);
     } finally {
       await execute(`${allSchemas.map(schema => `DROP SCHEMA IF EXISTS ${pg.escapeIdentifier(schema)} CASCADE`).join(";")};
-        DROP ROLE IF EXISTS ${gateway}; DROP ROLE IF EXISTS ${peer}; DROP ROLE IF EXISTS ${alternate}; DROP ROLE IF EXISTS ${shared}`);
+        DROP ROLE IF EXISTS ${gateway}; DROP ROLE IF EXISTS ${peer}; DROP ROLE IF EXISTS ${alternate}; DROP ROLE IF EXISTS ${shared}; DROP ROLE IF EXISTS ${peerShared}`);
     }
   });
 
@@ -130,7 +138,7 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
     const user = { uid: `owner-${suffix}`, slug: `owner-${suffix}` };
     const schemas = [`held_agent_${suffix}`, `held_state_${suffix}`];
     const [agent, state] = schemas.map(pg.escapeIdentifier);
-    const shared = pg.escapeIdentifier(roleFor("shared", scope));
+    const shared = pg.escapeIdentifier(roleFor("shared", `${scope}:${targetGatewayId}`));
     const targetLogin = pg.escapeIdentifier(roleFor("gateway", `${scope}:${targetGatewayId}`));
     const id = pg.escapeIdentifier;
     const provision = createAgentStoreCredentialProvisioner(dsn!, dsn!);
@@ -150,7 +158,7 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
       await source.query(`CREATE SCHEMA ${agent}; CREATE SCHEMA ${state};
         CREATE TABLE ${agent}.data (value int); CREATE SEQUENCE ${state}.ids`);
       await expect(verify(authority)).resolves.toBeUndefined();
-      await admin.query("BEGIN; SELECT pg_advisory_xact_lock(hashtextextended('octogee-agent-store-credentials', 0))");
+      await admin.query(`BEGIN; SELECT pg_advisory_xact_lock(hashtextextended(${pg.escapeLiteral(`octogee-agent-store-credentials:user:${user.uid}`)}, 0))`);
       try {
         await expect(verify(authority)).rejects.toThrow(/ownership is changing/);
       } finally { await admin.query("ROLLBACK"); }
@@ -175,7 +183,7 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
       await expect(verifyRetired(authority)).resolves.toBeUndefined();
       await expect(verifyRetired({ ...authority, targetGatewayId: `absent-${suffix}` })).resolves.toBeUndefined();
       await expect(verify(authority)).rejects.toThrow(/destination exclusion/);
-      await admin.query("BEGIN; SELECT pg_advisory_xact_lock(hashtextextended('octogee-agent-store-credentials', 0))");
+      await admin.query(`BEGIN; SELECT pg_advisory_xact_lock(hashtextextended(${pg.escapeLiteral(`octogee-agent-store-credentials:user:${user.uid}`)}, 0))`);
       try {
         await expect(verifyRetired(authority)).rejects.toThrow(/ownership is changing/);
       } finally { await admin.query("ROLLBACK"); }
@@ -450,7 +458,7 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
     await createAgentStoreCredentialProvisioner(dsn!, dsn!)({ gatewayClass: "shared", gatewayId: `shared-retired-${suffix}`, token: "synthetic-shared" }, async () => {});
     await setup.query(`CREATE ROLE ${id(controller)} LOGIN CREATEROLE`);
     await setup.query(`GRANT ${id(controller)} TO CURRENT_USER WITH INHERIT TRUE, SET TRUE`);
-    await setup.query(`GRANT ${id(roleFor("shared", scope))} TO ${id(controller)} WITH ADMIN OPTION`);
+    await setup.query(`GRANT ${id(roleFor("shared", `${scope}:shared-retired-${suffix}`))} TO ${id(controller)} WITH ADMIN OPTION`);
     await setup.query(`GRANT CONNECT, CREATE ON DATABASE ${id(scope)} TO ${id(controller)} WITH GRANT OPTION`);
     const administrator = new pg.Client({ connectionString: controllerDsn });
     const stopped = [`shared-source-${suffix}`];
@@ -486,7 +494,7 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
       await administrator.end();
       await setup.query(`DROP SCHEMA IF EXISTS ${id(schema)} CASCADE`);
       await setup.query(`REVOKE CONNECT, CREATE ON DATABASE ${id(scope)} FROM ${id(controller)} CASCADE`);
-      await setup.query(`REVOKE ${id(roleFor("shared", scope))} FROM ${id(controller)} CASCADE`);
+      await setup.query(`REVOKE ${id(roleFor("shared", `${scope}:shared-retired-${suffix}`))} FROM ${id(controller)} CASCADE`);
       await setup.query(`REVOKE ${id(controller)} FROM CURRENT_USER`);
       await setup.end();
     }
@@ -538,7 +546,7 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
         await unowned.query(`INSERT INTO ${object(unownedSchema, "state_leases")} VALUES ('gateway', 'primary', 'preserved-owner', NULL, NULL, NULL, 0, 0)`);
         const claimedDsn = await provision({ gatewayClass: "isolated", gatewayId: unownedId, token: "synthetic-unowned-password", user: { uid: "alice-uid", slug: "alice" } }, async () => {});
         expect(claimedDsn).toBe(unownedDsn);
-        await transfer(aliceUser, "isolated");
+        await transfer(aliceUser, { gatewayClass: "isolated", gatewayId: "native-alice" });
         expect((await unowned.query(`SELECT * FROM ${object(aliceSchema, "session_nodes")}`)).rowCount).toBe(1);
         expect((await unowned.query(`SELECT key FROM ${object(aliceSchema, "cache_entries")}`)).rows).toEqual([{ key: "history" }]);
         await expect(shared.query(`SELECT * FROM ${object(aliceSchema, "cache_entries")}`)).rejects.toMatchObject({ code: "42501" });
@@ -594,7 +602,7 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
         await expect(shared.query(`SELECT * FROM ${object(aliceSchema, "session_nodes")}`)).rejects.toMatchObject({ code: "42501" });
         expect((await shared.query(`SELECT * FROM ${object(bobSchema, "session_nodes")}`)).rowCount).toBe(1);
         await provision({ gatewayClass: "isolated", gatewayId: "builder-bob", token: "synthetic-bob-password", user: { uid: "bob-uid", slug: "bob" } }, async () => {});
-        await transfer({ uid: "bob-uid", slug: "bob" }, "isolated");
+        await transfer({ uid: "bob-uid", slug: "bob" }, { gatewayClass: "isolated", gatewayId: "builder-bob" });
         for (const schema of [aliceSchema, bobSchema, unownedSchema]) {
           const table = schema === unownedSchema ? "control_state" : "session_nodes";
           await expect(shared.query(`SELECT * FROM ${object(schema, table)}`)).rejects.toMatchObject({ code: "42501" });
@@ -606,16 +614,16 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
         await provision({ gatewayClass: "shared", gatewayId: "shared-test", token: "synthetic-shared-password" }, async () => {});
         await expect(shared.query(`SELECT * FROM ${object(unownedSchema, "control_state")}`)).rejects.toMatchObject({ code: "42501" });
         await expect(shared.query(`SET ROLE ${pg.escapeIdentifier(owner)}`)).rejects.toMatchObject({ code: "42501" });
-        await transfer(aliceUser, "shared");
-        await transfer(aliceUser, "isolated");
+        await transfer(aliceUser, { gatewayClass: "shared", gatewayId: "shared-test" });
+        await transfer(aliceUser, { gatewayClass: "isolated", gatewayId: "native-alice" });
         await expect(shared.query(`SELECT * FROM ${object(aliceSchema, "session_nodes")}`)).rejects.toMatchObject({ code: "42501" });
         await alice.query(`DROP SCHEMA ${pg.escapeIdentifier(rogueSchema)} CASCADE`);
         await alice.query(`ALTER TABLE ${object(aliceSchema, "session_nodes")} ADD COLUMN snapshot_revision BIGINT NOT NULL DEFAULT 0`);
         await alice.query(`CREATE TABLE ${object(aliceSchema, "session_entry_snapshots")} (session_key TEXT)`);
         await createNativeTriggers(alice, aliceSchema);
         await alice.query(`CREATE TRIGGER session_entry_snapshots_after_insert AFTER INSERT ON ${object(aliceSchema, "session_entry_snapshots")} FOR EACH ROW EXECUTE FUNCTION ${object(aliceSchema, "openclaw_session_entry_snapshots_trigger")}()`);
-        await transfer(aliceUser, "shared");
-        await transfer(aliceUser, "shared");
+        await transfer(aliceUser, { gatewayClass: "shared", gatewayId: "shared-test" });
+        await transfer(aliceUser, { gatewayClass: "shared", gatewayId: "shared-test" });
         await shared.query(`INSERT INTO ${object(aliceSchema, "session_entry_snapshots")} VALUES ('history')`);
         expect((await shared.query(`SELECT snapshot_revision FROM ${object(aliceSchema, "session_nodes")}`)).rows).toEqual([{ snapshot_revision: '1' }]);
         const functionAcl = await admin.query("SELECT a.grantee FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace, LATERAL aclexplode(p.proacl) a WHERE n.nspname = $1 AND p.proname = 'openclaw_session_entry_snapshots_trigger' AND a.grantee <> p.proowner", [aliceSchema]);
@@ -629,8 +637,8 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
         }
         await expect(alice.query(`SELECT * FROM ${object(aliceSchema, "session_nodes")}`)).rejects.toMatchObject({ code: "42501" });
         await expect(shared.query(`SET ROLE ${pg.escapeIdentifier(owner)}`)).rejects.toMatchObject({ code: "42501" });
-        await transfer(aliceUser, "isolated");
-        await transfer(aliceUser, "isolated");
+        await transfer(aliceUser, { gatewayClass: "isolated", gatewayId: "native-alice" });
+        await transfer(aliceUser, { gatewayClass: "isolated", gatewayId: "native-alice" });
         expect((await alice.query(`SELECT shared_adoption FROM ${object(aliceSchema, "session_nodes")}`)).rows).toEqual([{ shared_adoption: "returned" }]);
         await expect(shared.query(`SELECT * FROM ${object(aliceSchema, "session_nodes")}`)).rejects.toMatchObject({ code: "42501" });
         await expect(shared.query(`DELETE FROM ${object(aliceSchema, "session_nodes")}`)).rejects.toMatchObject({ code: "42501" });
@@ -724,7 +732,7 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
         await source.query(`GRANT USAGE ON SCHEMA ${pg.escapeIdentifier(schema)} TO PUBLIC, ${sourceLogin}`);
         await source.query(`GRANT EXECUTE ON FUNCTION ${object(schema, "steal")}() TO ${sourceLogin}`);
       } else if (attacks[attack]) await source.query(attacks[attack]);
-      await expect(transfer(user, "shared")).rejects.toThrow("unsafe agent-store schema");
+      await expect(transfer(user, { gatewayClass: "shared", gatewayId: `shared-${suffix}` })).rejects.toThrow("unsafe agent-store schema");
       if (!["modified-native-trigger", "changed-search-path", "unknown-native-trigger", "domain-type", "builtin-default"].includes(attack) && !attack.startsWith("external-")) await expect(source.query(`SELECT ${object(schema, "steal")}()`)).rejects.toMatchObject({ code: "42501" });
       await expect(shared.query(`SELECT * FROM ${object(schema, "schema_meta")}`)).rejects.toMatchObject({ code: "42501" });
     } finally {
@@ -759,7 +767,7 @@ describe.skipIf(!dsn)("PostgreSQL agent store", () => {
       await createNativeTriggers(source, schema);
       await source.query("BEGIN");
       await source.query(`ALTER FUNCTION ${object("openclaw_session_entry_snapshots_trigger")}() COST 100`);
-      moving = transfer(user, "shared");
+      moving = transfer(user, { gatewayClass: "shared", gatewayId: `shared-race-${suffix}` });
       void moving.catch(() => {});
       let waiting = false;
       for (let attempt = 0; attempt < 100; attempt++) {
