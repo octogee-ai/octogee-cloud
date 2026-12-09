@@ -3,6 +3,7 @@ import type { GatewayMutableConfig } from "@octogee/shared/types/gateway-mutable
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import type { GatewayVmRuntimeBundle } from "@octogee/shared/types/glm";
 import { parseAssignmentDoc } from "../../../assignment-doc.js";
+import { commitCutoverAtomic } from "../../../fleet-state.js";
 import { initialGatewayReleaseDocuments } from "../../../gateway-live-release.js";
 import { releaseGitKeysBeforeRootDelete, type GitKeysReleasedProof } from "../../../gateway-root-deletion.js";
 import {
@@ -165,6 +166,41 @@ describe.skipIf(!dsn)("PostgreSQL gateway repositories", { timeout: 30_000 }, ()
     const [row] = await harness.query(`SELECT count(*)::int AS count FROM $schema.${table} WHERE gateway_id = $1::text`, [gatewayId]);
     return row.count as number;
   }
+
+  it.each([
+    { scenario: "Shared-to-Shared cutover", sourceClass: "shared", writeAssignment: true, moveCustody: true },
+    { scenario: "Builder-to-Shared return", sourceClass: "isolated", writeAssignment: true, moveCustody: false },
+    { scenario: "Shared cutover without an assignment update", sourceClass: "shared", writeAssignment: false, moveCustody: false },
+  ] as const)("$scenario keeps the correct agent-store custody", async ({ sourceClass, writeAssignment, moveCustody }) => {
+    const uid = "uid-fixture";
+    const slug = "fixture";
+    const fromGatewayId = sourceClass === "shared" ? "shared-blue" : "builder-fixture";
+    const toGatewayId = "shared-green";
+    const { store } = harness;
+    await store.users.records.admit(uid, { slug, persona: null, createdAt: NOW, provisioningStartedAt: NOW });
+    await mint(fromGatewayId, sourceClass === "shared" ? SHARED_CONFIG : { ownerUid: uid, builderSlug: slug });
+    await mint(toGatewayId, SHARED_CONFIG);
+    await assignments().put(assignment(fromGatewayId, uid, { slug, state: "quiescing", epoch: 23 }));
+    await store.users.records.setGatewayMirror(uid, { gatewayId: fromGatewayId });
+    const agentStore = {
+      kind: "agent", agentId: "octogee-fixture-coach", schema: "fixture_coach", storeId: "fixture-store",
+      gatewayId: fromGatewayId, generation: null, assignmentEpoch: 23, recordedAt: NOW,
+    } as const;
+    await store.users.agentStores.put(uid, agentStore);
+
+    await commitCutoverAtomic({ store, readSizingKey: async () => null, now: () => new Date(NOW + 1) }, {
+      uid, slug, fromGatewayId, toGatewayId, flipMirror: writeAssignment,
+      assignment: writeAssignment ? { source: "migrate-user", updatedByOperationId: null } : null,
+    });
+
+    expect(await assignments().listForUid(uid)).toMatchObject([
+      writeAssignment ? { gatewayId: toGatewayId, epoch: 24, state: "serving" } : { gatewayId: fromGatewayId, epoch: 23, state: "quiescing" },
+    ]);
+    expect(await store.users.records.get(uid)).toMatchObject({ gateway: { gatewayId: writeAssignment ? toGatewayId : fromGatewayId } });
+    expect(await store.users.agentStores.list(uid)).toMatchObject([
+      moveCustody ? { ...agentStore, gatewayId: toGatewayId, assignmentEpoch: 24 } : agentStore,
+    ]);
+  });
 
   describe("roots", () => {
     it("mints a root with its first release and reads both back exactly as built", async () => {
