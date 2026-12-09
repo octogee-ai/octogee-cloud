@@ -10,6 +10,8 @@ import { findAssignedUserByAgentId } from "./fleet-broker/index.js";
 import {
   isValidComputerInstanceId,
   isValidVmApprovalId,
+  isValidVmApprovalParamsHash,
+  isValidVmApprovalRequesterId,
   isVmApprovalToolName,
   verifyAndConsumeVmApprovalGrant,
 } from "./internal/platform-api/schedule-approval-ledger.js";
@@ -107,6 +109,32 @@ function runningRuntimeInstanceId(live: Record<string, unknown> | undefined, pod
   return `gce-vm:${vm.instanceId}`;
 }
 
+function parseVerifyApprovalRequest(req: Request): {
+  approvalId: string;
+  toolName: "computer" | "browser" | "nodes";
+  expectedComputerInstanceId: string;
+  requesterSenderId?: string;
+  paramsHash?: string;
+} | null {
+  const approvalId = value(req, "approvalId");
+  const toolName = value(req, "toolName");
+  const expectedComputerInstanceId = value(req, "expectedComputerInstanceId");
+  const requesterSenderId = value(req, "requesterSenderId");
+  const paramsHash = value(req, "paramsHash");
+  if (!isValidVmApprovalId(approvalId) || !isVmApprovalToolName(toolName) || !isValidComputerInstanceId(expectedComputerInstanceId)) {
+    return null;
+  }
+  if (requesterSenderId !== undefined && !isValidVmApprovalRequesterId(requesterSenderId)) return null;
+  if (paramsHash !== undefined && !isValidVmApprovalParamsHash(paramsHash)) return null;
+  return {
+    approvalId,
+    toolName,
+    expectedComputerInstanceId,
+    ...(typeof requesterSenderId === "string" ? { requesterSenderId } : {}),
+    ...(typeof paramsHash === "string" ? { paramsHash } : {}),
+  };
+}
+
 export function createGatewayVmContextRoutes(args: {
   store: PlatformStateRepositories;
   now?: () => number;
@@ -143,14 +171,8 @@ export function createGatewayVmContextRoutes(args: {
   router.post("/verify-approval", brokerRequestLimit(1200), async (req, res) => {
     const request = agentRequestContext(req, res);
     if (!request) return;
-    const approvalId = value(req, "approvalId");
-    const toolName = value(req, "toolName");
-    const expectedComputerInstanceId = value(req, "expectedComputerInstanceId");
-    if (
-      !isValidVmApprovalId(approvalId) ||
-      !isVmApprovalToolName(toolName) ||
-      !isValidComputerInstanceId(expectedComputerInstanceId)
-    ) {
+    const parsed = parseVerifyApprovalRequest(req);
+    if (!parsed) {
       res.status(400).json({ error: "invalid_vm_approval_verification_input" });
       return;
     }
@@ -162,12 +184,10 @@ export function createGatewayVmContextRoutes(args: {
     const expectedOwnerMattermostUserId = ownerMm !== null && /^[a-z0-9]{26}$/u.test(ownerMm) ? ownerMm : null;
     const bound = req.boundTenant;
     const decision = await verifyAndConsumeVmApprovalGrant(args.store, {
-      approvalId,
-      toolName,
+      ...parsed,
       gatewayId: context.gatewayId,
       agentId: context.agentId,
       expectedOwnerUid: context.ownerUid,
-      expectedComputerInstanceId,
       expectedAgentAccountId: agentAccountId,
       expectedOwnerMattermostUserId,
       ...(bound?.kind === "gateway" && bound.podUid ? { podUid: bound.podUid } : {}),

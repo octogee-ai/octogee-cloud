@@ -22,7 +22,7 @@ export interface ClearDepartedWorkspaceStateInput {
   runtime?: DepartedWorkspaceCleanupRuntime;
 }
 
-const UNSUPPORTED_RUNTIME_RE = /\b(?:METHOD_NOT_FOUND|unknown method|not implemented|unsupported)\b/iu;
+const UNSUPPORTED_RUNTIME_RE = /(?:\b(?:METHOD_NOT_FOUND|method not found|unknown method|ENOENT)\b|(?<!\d)-32601(?!\d))/iu;
 
 function withinWorkspace(root: string, candidate: unknown): candidate is string {
   if (typeof candidate !== "string") return false;
@@ -64,7 +64,12 @@ async function tryClearViaRuntime(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const code = (error as { code?: unknown } | null)?.code;
-    if (UNSUPPORTED_RUNTIME_RE.test(message) || code === "METHOD_NOT_FOUND") {
+    if (
+      UNSUPPORTED_RUNTIME_RE.test(message) ||
+      code === "METHOD_NOT_FOUND" ||
+      code === -32601 ||
+      code === "ENOENT"
+    ) {
       return null;
     }
     throw error;

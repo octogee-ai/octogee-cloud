@@ -5,7 +5,7 @@ import type { PlatformStateRepositories } from "@octogee/core/platform-state";
 import { dispatch } from "../../../__tests__/in-process-http.js";
 import type { BoundTenant } from "../../../lib/sa-to-tenant.js";
 import { createPlatformStateApiRoutes } from "../platform-state-api.js";
-import { verifyAndConsumeVmApprovalGrant } from "./schedule-approval-ledger.js";
+import { computeVmApprovalParamsHash, verifyAndConsumeVmApprovalGrant } from "./schedule-approval-ledger.js";
 
 const OWNER_MM_ID = "o".repeat(26);
 const OTHER_MM_ID = "m".repeat(26);
@@ -287,21 +287,21 @@ describe("platform schedule and VM approval ledger routes", () => {
         path: "/internal/platform/approvals/vm",
         body: {
           ...basePayload,
-          approvalId: "vm-grant-0001",
+          approvalId: "vm-grant-00000001",
           toolName: "computer",
           ttlMs: 60_000,
           reviewer: { userId: "owner-uid" },
         },
       });
       expect(recorded.status).toBe(201);
-      expect(recorded.body).toMatchObject({ recorded: true, approvalId: "vm-grant-0001" });
+      expect(recorded.body).toMatchObject({ recorded: true, approvalId: "vm-grant-00000001" });
 
       const duplicate = await dispatch(app, {
         method: "POST",
         path: "/internal/platform/approvals/vm",
         body: {
           ...basePayload,
-          approvalId: "vm-grant-0001",
+          approvalId: "vm-grant-00000001",
           toolName: "computer",
           ttlMs: 60_000,
           reviewer: { userId: "owner-uid" },
@@ -312,24 +312,84 @@ describe("platform schedule and VM approval ledger routes", () => {
 
       const wrongTool = await verifyAndConsumeVmApprovalGrant(store, {
         ...basePayload,
-        approvalId: "vm-grant-0001",
+        approvalId: "vm-grant-00000001",
         toolName: "browser",
       }, currentTime);
       expect(wrongTool).toEqual({ authorized: false, reason: "approval_scope_mismatch" });
 
       const firstUse = await verifyAndConsumeVmApprovalGrant(store, {
         ...basePayload,
-        approvalId: "vm-grant-0001",
+        approvalId: "vm-grant-00000001",
         toolName: "computer",
       }, currentTime);
       expect(firstUse).toMatchObject({ authorized: true, computerInstanceId: "gce-vm:12345" });
 
       const replay = await verifyAndConsumeVmApprovalGrant(store, {
         ...basePayload,
-        approvalId: "vm-grant-0001",
+        approvalId: "vm-grant-00000001",
         toolName: "computer",
       }, currentTime);
       expect(replay).toEqual({ authorized: false, reason: "approval_already_used" });
+
+      const tooShort = await dispatch(app, {
+        method: "POST",
+        path: "/internal/platform/approvals/vm",
+        body: {
+          ...basePayload,
+          approvalId: "short-id",
+          toolName: "computer",
+          reviewer: { userId: "owner-uid" },
+        },
+      });
+      expect(tooShort.status).toBe(400);
+
+      const expectedParamsHash = computeVmApprovalParamsHash({ action: "click", x: 10, approvalId: "ignored" });
+      const boundGrant = await dispatch(app, {
+        method: "POST",
+        path: "/internal/platform/approvals/vm",
+        body: {
+          ...basePayload,
+          toolName: "computer",
+          requesterSenderId: OTHER_MM_ID,
+          paramsHash: expectedParamsHash,
+          reviewer: { userId: "owner-uid" },
+        },
+      });
+      expect(boundGrant.status).toBe(201);
+      const generatedId = (boundGrant.body as { approvalId: string }).approvalId;
+      expect(generatedId.length).toBeGreaterThanOrEqual(32);
+
+      expect(await verifyAndConsumeVmApprovalGrant(store, {
+        ...basePayload,
+        approvalId: generatedId,
+        toolName: "computer",
+        requesterSenderId: "z".repeat(26),
+        paramsHash: expectedParamsHash,
+      }, currentTime)).toEqual({ authorized: false, reason: "approval_scope_mismatch" });
+
+      expect(await verifyAndConsumeVmApprovalGrant(store, {
+        ...basePayload,
+        approvalId: generatedId,
+        toolName: "computer",
+        requesterSenderId: OTHER_MM_ID,
+        paramsHash: computeVmApprovalParamsHash({ action: "click", x: 99 }),
+      }, currentTime)).toEqual({ authorized: false, reason: "approval_scope_mismatch" });
+
+      expect(await verifyAndConsumeVmApprovalGrant(store, {
+        ...basePayload,
+        approvalId: generatedId,
+        toolName: "computer",
+        requesterSenderId: OTHER_MM_ID,
+        paramsHash: computeVmApprovalParamsHash({ x: 10, action: "click" }),
+      }, currentTime)).toMatchObject({ authorized: true, computerInstanceId: "gce-vm:12345" });
+
+      expect(await verifyAndConsumeVmApprovalGrant(store, {
+        ...basePayload,
+        approvalId: generatedId,
+        toolName: "computer",
+        requesterSenderId: OTHER_MM_ID,
+        paramsHash: expectedParamsHash,
+      }, currentTime)).toEqual({ authorized: false, reason: "approval_already_used" });
 
       await dispatch(app, {
         method: "POST",

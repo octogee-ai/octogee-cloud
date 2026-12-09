@@ -38,26 +38,33 @@ describe("registered computer owner approval", () => {
   });
 
   it("blocks non-owner computer actions synchronously without a verified platform approval grant (no self-approvable requireApproval)", async () => {
+    const { computeVmApprovalParamsHash } = await import("../computer-approval.js");
     const hook = await registeredHook();
     const withoutGrant = await hook({ toolName: "computer", params: { ownerUid: "attacker" } }, context());
     expect(withoutGrant).toMatchObject({ block: true });
     expect(withoutGrant?.requireApproval).toBeUndefined();
     expect(broker.verifyApproval).not.toHaveBeenCalled();
 
-    const denied = await hook({ toolName: "computer", params: { approvalId: "vm-grant-0001" } }, context());
+    const shortId = await hook({ toolName: "computer", params: { approvalId: "short-id" } }, context());
+    expect(shortId).toMatchObject({ block: true });
+    expect(broker.verifyApproval).not.toHaveBeenCalled();
+
+    const denied = await hook({ toolName: "computer", params: { action: "click", x: 10, approvalId: "vm-grant-00000001" } }, context());
     expect(denied).toEqual({ block: true, blockReason: "VM approval rejected (approval_not_found)" });
     expect(broker.verifyApproval).toHaveBeenCalledWith(expect.objectContaining({
       agentId: "octogee-alex-coach",
-      approvalId: "vm-grant-0001",
+      approvalId: "vm-grant-00000001",
       toolName: "computer",
       expectedComputerInstanceId: "gce-vm:123",
+      requesterSenderId: channelRequester.senderId,
+      paramsHash: computeVmApprovalParamsHash({ x: 10, action: "click" }),
     }));
   });
 
   it("allows a non-owner computer action only when the platform approval ledger verifies an owner grant and clears approvalId on merged tool params", async () => {
     broker.verifyApproval.mockResolvedValueOnce({ authorized: true, ...facts });
     const hook = await registeredHook();
-    const originalParams = { action: "screenshot", approvalId: "vm-grant-0002" };
+    const originalParams = { action: "screenshot", approvalId: "vm-grant-00000002" };
     const result = await hook({ toolName: "computer", params: originalParams }, context());
     expect(result).toEqual({ params: { action: "screenshot", approvalId: undefined } });
     const merged = Object.defineProperties(
@@ -69,14 +76,27 @@ describe("registered computer owner approval", () => {
     expect(broker.context).toHaveBeenCalledTimes(2);
   });
 
-  it("blocks when the VM instance or owner changes between approval verification and execution", async () => {
+  it("blocks before redeeming the approval grant when the VM instance changes or vmContext fails transiently", async () => {
     broker.verifyApproval.mockResolvedValueOnce({ authorized: true, ...facts });
     broker.context
       .mockResolvedValueOnce({ ...facts })
       .mockResolvedValueOnce({ ...facts, computerInstanceId: "gce-vm:999" });
     const hook = await registeredHook();
-    expect(await hook({ toolName: "browser", params: { approvalId: "vm-grant-0003" } }, context()))
+    expect(await hook({ toolName: "browser", params: { approvalId: "vm-grant-00000003" } }, context()))
       .toMatchObject({ block: true, blockReason: expect.stringContaining("changed") });
+    expect(broker.verifyApproval).not.toHaveBeenCalled();
+
+    broker.context
+      .mockResolvedValueOnce({ ...facts })
+      .mockRejectedValueOnce(new Error("transient broker timeout"));
+    expect(await hook({ toolName: "browser", params: { url: "https://example.com", approvalId: "vm-grant-00000003" } }, context()))
+      .toMatchObject({ block: true, blockReason: "transient broker timeout" });
+    expect(broker.verifyApproval).not.toHaveBeenCalled();
+
+    broker.context.mockResolvedValue({ ...facts });
+    expect(await hook({ toolName: "browser", params: { url: "https://example.com", approvalId: "vm-grant-00000003" } }, context()))
+      .toEqual({ params: { url: "https://example.com", approvalId: undefined } });
+    expect(broker.verifyApproval).toHaveBeenCalledTimes(1);
   });
 
   it("blocks paired devices claiming senderIsOwner without verified ownerUid or owner Mattermost identity", async () => {
@@ -128,7 +148,7 @@ describe("registered computer owner approval", () => {
     });
     const hook = await registeredHook();
     const result = await hook(
-      { toolName: "computer", params: { approvalId: "vm-grant-drop-1" } },
+      { toolName: "computer", params: { approvalId: "vm-grant-drop-001" } },
       context({ getAuthenticatedIdentity: () => (connected ? { profileId: "member-profile", userId: "member" } : undefined) }),
     );
     expect(result).toMatchObject({ block: true, blockReason: expect.stringContaining("requester") });
@@ -139,7 +159,7 @@ describe("registered computer owner approval", () => {
       return { authorized: true, ...facts };
     });
     const aborted = await hook(
-      { toolName: "computer", params: { approvalId: "vm-grant-abort-1" } },
+      { toolName: "computer", params: { approvalId: "vm-grant-abort-01" } },
       { ...context(), abortSignal: controller.signal },
     );
     expect(aborted).toMatchObject({ block: true });

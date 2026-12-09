@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import type { Router } from "express";
 import { userAllowsInteractiveAccess, userAssignedToGateway } from "@octogee/core/assigned-user";
 import { readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
@@ -24,7 +24,9 @@ const SCHEDULE_JOB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const POD_UID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const COMPUTER_INSTANCE_ID_RE =
   /^(?:gce-vm:\d+|cluster:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/u;
-const VM_APPROVAL_ID_RE = /^[A-Za-z0-9._-]{8,128}$/u;
+const VM_APPROVAL_ID_RE = /^[A-Za-z0-9._-]{16,128}$/u;
+const VM_APPROVAL_REQUESTER_ID_RE = /^[A-Za-z0-9:._-]{1,128}$/u;
+const VM_APPROVAL_PARAMS_HASH_RE = /^[a-f0-9]{64}$/u;
 const SCHEDULE_LEDGER_PURPOSE = "owner-automation-schedule";
 const VM_APPROVAL_PURPOSE = "vm-computer-approval";
 const SCHEDULE_LEDGER_TTL_MS = 3650 * 86_400_000;
@@ -79,11 +81,15 @@ interface VmApprovalRecordInput extends VmReviewerVerifyInput {
   approvalId: string;
   toolName: VmApprovalToolName;
   ttlMs: number;
+  requesterSenderId?: string;
+  paramsHash?: string;
 }
 
 export interface VmApprovalGrantConsumeInput extends VmExpectedFacts {
   approvalId: string;
   toolName: VmApprovalToolName;
+  requesterSenderId?: string;
+  paramsHash?: string;
 }
 
 export type VmApprovalVerificationResult =
@@ -106,6 +112,39 @@ export function isVmApprovalToolName(value: unknown): value is VmApprovalToolNam
 
 export function isValidVmApprovalId(value: unknown): value is string {
   return typeof value === "string" && VM_APPROVAL_ID_RE.test(value);
+}
+
+export function isValidVmApprovalRequesterId(value: unknown): value is string {
+  return typeof value === "string" && VM_APPROVAL_REQUESTER_ID_RE.test(value);
+}
+
+export function isValidVmApprovalParamsHash(value: unknown): value is string {
+  return typeof value === "string" && VM_APPROVAL_PARAMS_HASH_RE.test(value);
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : canonicalizeValue(item)));
+  }
+  if (value !== null && typeof value === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) sorted[key] = canonicalizeValue(entry);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function computeVmApprovalParamsHash(params: Record<string, unknown> | undefined): string {
+  const sanitized: Record<string, unknown> = {};
+  if (params) {
+    for (const [key, entry] of Object.entries(params)) {
+      if (key !== "approvalId" && entry !== undefined) sanitized[key] = entry;
+    }
+  }
+  return createHash("sha256").update(JSON.stringify(canonicalizeValue(sanitized))).digest("hex");
 }
 
 export function isValidComputerInstanceId(value: unknown): value is string {
@@ -224,13 +263,29 @@ function parseVmApprovalTtlMs(raw: unknown): number | null {
   return raw >= 1_000 && raw <= MAX_VM_APPROVAL_TTL_MS ? Math.floor(raw) : null;
 }
 
+function resolveVmApprovalId(raw: unknown): string | null {
+  if (raw === undefined) return randomBytes(32).toString("base64url");
+  return isValidVmApprovalId(raw) ? raw : null;
+}
+
 function parseVmApprovalRecordInput(body: unknown): VmApprovalRecordInput | null {
   if (!isPlainObject(body)) return null;
   const base = parseVmReviewerInput(body);
   const ttlMs = parseVmApprovalTtlMs(body.ttlMs);
   if (!base || ttlMs === null) return null;
-  if (!isValidVmApprovalId(body.approvalId) || !isVmApprovalToolName(body.toolName)) return null;
-  return { ...base, approvalId: body.approvalId, toolName: body.toolName, ttlMs };
+  const approvalId = resolveVmApprovalId(body.approvalId);
+  if (!approvalId || !isVmApprovalToolName(body.toolName)) return null;
+  const requesterSenderId = matchOptionalPattern(body.requesterSenderId, VM_APPROVAL_REQUESTER_ID_RE);
+  const paramsHash = matchOptionalPattern(body.paramsHash, VM_APPROVAL_PARAMS_HASH_RE);
+  if (requesterSenderId === null || paramsHash === null) return null;
+  return {
+    ...base,
+    approvalId,
+    toolName: body.toolName,
+    ttlMs,
+    ...(requesterSenderId !== undefined ? { requesterSenderId } : {}),
+    ...(paramsHash !== undefined ? { paramsHash } : {}),
+  };
 }
 
 function runningClusterInstanceId(live: Record<string, unknown>, podUid?: string): string | null {
@@ -468,12 +523,20 @@ function approvalGrantMatches(
   liveInstanceId: string,
   expectedAccount: string,
 ): boolean {
-  return grant.purpose === VM_APPROVAL_PURPOSE &&
+  const coreMatches = grant.purpose === VM_APPROVAL_PURPOSE &&
     grant.agentId === input.agentId &&
     grant.toolName === input.toolName &&
     grant.computerInstanceId === liveInstanceId &&
     grant.agentAccountId === expectedAccount &&
     grant.approvedByOwnerUid === input.expectedOwnerUid;
+  if (!coreMatches) return false;
+  if (typeof grant.requesterSenderId === "string" && grant.requesterSenderId !== input.requesterSenderId) {
+    return false;
+  }
+  if (typeof grant.paramsHash === "string" && grant.paramsHash !== input.paramsHash) {
+    return false;
+  }
+  return true;
 }
 
 export async function verifyAndConsumeVmApprovalGrant(
@@ -533,6 +596,8 @@ async function recordVmApprovalGrant(
         computerInstanceId: verified.computerInstanceId,
         agentAccountId: verified.agentAccountId,
         approvedByOwnerUid: input.expectedOwnerUid,
+        ...(input.requesterSenderId !== undefined ? { requesterSenderId: input.requesterSenderId } : {}),
+        ...(input.paramsHash !== undefined ? { paramsHash: input.paramsHash } : {}),
       },
     });
   } catch (error) {

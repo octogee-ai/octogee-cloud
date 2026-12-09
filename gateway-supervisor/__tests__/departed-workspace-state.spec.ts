@@ -212,3 +212,46 @@ it("rejects out-of-workspace paths returned by the runtime adapter and blocks wh
     .rejects.toThrow("departed workspace is still present");
   expect(runtime.clearDepartedWorkspace).not.toHaveBeenCalled();
 });
+
+it("propagates runtime errors containing bare 'unsupported' instead of silently falling back to offline SQL", async () => {
+  const root = await sharedGateway();
+  const database = new DatabaseSync(path.join(root, "state", "openclaw.sqlite"));
+  database.exec(STATE_SCHEMA);
+  const workspace = path.join(root, "customers", "alice");
+  attest(database, "alice-root", workspace, ["AGENTS.md"]);
+  database.close();
+
+  for (const message of ["unsupported schema version", "unsupported storage backend", "not implemented"]) {
+    await expect(
+      clearDepartedWorkspaceState({
+        root,
+        slug: "alice",
+        log: vi.fn(),
+        runtime: {
+          clearDepartedWorkspace: vi.fn(async () => {
+            throw new Error(message);
+          }),
+        },
+      }),
+    ).rejects.toThrow(message);
+  }
+
+  const state = new DatabaseSync(path.join(root, "state", "openclaw.sqlite"), { readOnly: true });
+  try {
+    expect(remainingKeys(state).setup).toEqual(["alice-root"]);
+  } finally {
+    state.close();
+  }
+
+  const rpcMissing = await clearDepartedWorkspaceState({
+    root,
+    slug: "alice",
+    log: vi.fn(),
+    runtime: {
+      clearDepartedWorkspace: vi.fn(async () => {
+        throw Object.assign(new Error("RPC error -32601: method not found"), { code: -32601 });
+      }),
+    },
+  });
+  expect(rpcMissing).toEqual([workspace]);
+});

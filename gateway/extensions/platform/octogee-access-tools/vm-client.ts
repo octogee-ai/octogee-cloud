@@ -21,6 +21,8 @@ export interface VmApprovalVerifyOptions extends VmBrokerOptions {
   approvalId: string;
   toolName: "computer" | "browser" | "nodes";
   expectedComputerInstanceId: string;
+  requesterSenderId?: string;
+  paramsHash?: string;
 }
 
 export type VmApprovalVerifyResult =
@@ -111,6 +113,8 @@ export async function verifyVmApproval(options: VmApprovalVerifyOptions): Promis
     approvalId: options.approvalId,
     toolName: options.toolName,
     expectedComputerInstanceId: options.expectedComputerInstanceId,
+    ...(options.requesterSenderId !== undefined ? { requesterSenderId: options.requesterSenderId } : {}),
+    ...(options.paramsHash !== undefined ? { paramsHash: options.paramsHash } : {}),
   });
   if (!response.ok) throw new Error(`VM approval verification failed (${response.status})`);
   return parseVmApprovalResult(await response.json());

@@ -1,10 +1,11 @@
+import { createHash } from "node:crypto";
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { verifyVmApproval, vmContext, type VmBrokerOptions, type VmContext } from "./vm-client.js";
 
 export type VmConfig = Pick<VmBrokerOptions, "brokerUrl" | "tokenPath">;
 
 type VmToolName = "computer" | "browser" | "nodes";
-const APPROVAL_ID_RE = /^[A-Za-z0-9._-]{8,128}$/u;
+const APPROVAL_ID_RE = /^[A-Za-z0-9._-]{16,128}$/u;
 
 // eslint-disable-next-line @typescript-eslint/no-unused-vars -- Ambient generic instantiation emits no unused runtime binding.
 declare const registerHook: OpenClawPluginApi["on"];
@@ -89,6 +90,44 @@ function resolveRequesterIsOwner(
   return false;
 }
 
+function resolveRequesterSenderId(
+  requester: PluginHookToolContext["requester"],
+  browserIdentity: LegacyAuthenticatedIdentity | undefined,
+  channelIdentity: boolean,
+): string | undefined {
+  if (browserIdentity?.userId) return browserIdentity.userId;
+  if (channelIdentity && typeof requester?.senderId === "string") return requester.senderId;
+  if (typeof requester?.deviceId === "string" && requester.deviceId.length > 0) {
+    return `device:${requester.deviceId}`;
+  }
+  return undefined;
+}
+
+function canonicalizeParamValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => (item === undefined ? null : canonicalizeParamValue(item)));
+  }
+  if (value !== null && typeof value === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
+      const entry = (value as Record<string, unknown>)[key];
+      if (entry !== undefined) sorted[key] = canonicalizeParamValue(entry);
+    }
+    return sorted;
+  }
+  return value;
+}
+
+export function computeVmApprovalParamsHash(params: Record<string, unknown> | undefined): string {
+  const sanitized: Record<string, unknown> = {};
+  if (params) {
+    for (const [key, entry] of Object.entries(params)) {
+      if (key !== "approvalId" && entry !== undefined) sanitized[key] = entry;
+    }
+  }
+  return createHash("sha256").update(JSON.stringify(canonicalizeParamValue(sanitized))).digest("hex");
+}
+
 function requesterAuthority(context: PluginHookToolContext, facts: VmContext, signal: AbortSignal) {
   const requester = context.requester;
   const legacyReader = readLegacyIdentityReader(requester);
@@ -114,6 +153,7 @@ function requesterAuthority(context: PluginHookToolContext, facts: VmContext, si
   assertActive();
   return {
     isOwner: resolveRequesterIsOwner(requester, browserIdentity, channelIdentity, facts),
+    requesterSenderId: resolveRequesterSenderId(requester, browserIdentity, channelIdentity),
     assertActive,
   };
 }
@@ -147,13 +187,15 @@ export async function verifyVmApprovalReviewer(
   return assertActive;
 }
 
-async function authorizeViaPlatformApprovalLedger(
-  options: VmBrokerOptions,
-  facts: VmContext,
-  toolName: VmToolName,
-  params: Record<string, unknown> | undefined,
-  assertActive: () => void,
-): Promise<PluginHookBeforeToolCallResult> {
+async function authorizeViaPlatformApprovalLedger(input: {
+  options: VmBrokerOptions;
+  facts: VmContext;
+  toolName: VmToolName;
+  params: Record<string, unknown> | undefined;
+  requesterSenderId: string | undefined;
+  assertActive: () => void;
+}): Promise<PluginHookBeforeToolCallResult> {
+  const { options, facts, toolName, params, requesterSenderId, assertActive } = input;
   const approvalId = readApprovalId(params);
   if (!approvalId) {
     return {
@@ -161,11 +203,19 @@ async function authorizeViaPlatformApprovalLedger(
       blockReason: `Another user's ${toolName} action requires an owner-approved platform VM grant (approvalId)`,
     };
   }
+  assertActive();
+  const current = await vmContext(options);
+  assertActive();
+  if (!sameVm(facts, current)) {
+    throw new Error("VM owner or instance changed; request approval again");
+  }
   const decision = await verifyVmApproval({
     ...options,
     approvalId,
     toolName,
     expectedComputerInstanceId: facts.computerInstanceId,
+    ...(requesterSenderId !== undefined ? { requesterSenderId } : {}),
+    paramsHash: computeVmApprovalParamsHash(params),
   });
   assertActive();
   if (!decision.authorized) {
@@ -175,11 +225,6 @@ async function authorizeViaPlatformApprovalLedger(
     };
   }
   if (!sameVm(facts, decision)) {
-    throw new Error("VM owner or instance changed; request approval again");
-  }
-  const current = await vmContext(options);
-  assertActive();
-  if (!sameVm(facts, current)) {
     throw new Error("VM owner or instance changed; request approval again");
   }
   return { params: stripApprovalIdParam(params) };
@@ -202,9 +247,16 @@ export function computerApprovalHook(config: VmConfig) {
         signal: context.abortSignal,
       };
       const facts = await vmContext(options);
-      const { isOwner, assertActive } = requesterAuthority(context, facts, options.signal);
+      const { isOwner, requesterSenderId, assertActive } = requesterAuthority(context, facts, options.signal);
       if (isOwner) return;
-      return await authorizeViaPlatformApprovalLedger(options, facts, event.toolName, event.params, assertActive);
+      return await authorizeViaPlatformApprovalLedger({
+        options,
+        facts,
+        toolName: event.toolName,
+        params: event.params,
+        requesterSenderId,
+        assertActive,
+      });
     } catch (error) {
       return { block: true, blockReason: error instanceof Error ? error.message : "VM authorization failed" };
     }

@@ -3,16 +3,40 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
-import {
-  buildPluginTypesManifest,
-  emitPluginTypes,
-  PLUGIN_SDK_SUBPATHS,
-} from "../../gateway/openclaw-tarball/emit-plugin-types.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const TYPES_DIR = path.join(REPO_ROOT, "gateway", "openclaw-plugin-types");
+
+interface EmitPluginTypesModule {
+  PLUGIN_SDK_SUBPATHS: readonly string[];
+  buildPluginTypesManifest: (params: {
+    openclawVersion: string;
+    sourceSha: string;
+    subpaths?: readonly string[];
+  }) => {
+    name: string;
+    exports: Record<string, { types: string }>;
+  };
+  emitPluginTypes: (params: {
+    openclawDir: string;
+    outDir: string;
+    sourceSha?: string;
+    verifySource?: boolean;
+  }) => {
+    outDir: string;
+    openclawVersion: string;
+    sourceSha: string;
+    subpaths: string[];
+    fileCount: number;
+  };
+}
+
+const loadEmitter = async (): Promise<EmitPluginTypesModule> =>
+  (await import(
+    pathToFileURL(path.join(REPO_ROOT, "gateway", "openclaw-tarball", "emit-plugin-types.mjs")).href
+  )) as EmitPluginTypesModule;
 
 function sha256(filePath: string): string {
   return createHash("sha256").update(readFileSync(filePath)).digest("hex");
@@ -50,7 +74,8 @@ function createSyntheticCheckout(root: string, subpaths: readonly string[]) {
 }
 
 describe("@octogee/openclaw-plugin-types artifact", () => {
-  it("matches the pinned OpenClaw source SHA, exports every subpath, and has verified provenance digests", () => {
+  it("matches the pinned OpenClaw source SHA, exports every subpath, and has verified provenance digests", async () => {
+    const { PLUGIN_SDK_SUBPATHS } = await loadEmitter();
     const pin = JSON.parse(readFileSync(path.join(REPO_ROOT, "gateway/openclaw-tarball/current.json"), "utf8")) as {
       sourceSha: string;
     };
@@ -194,7 +219,8 @@ describe("@octogee/openclaw-plugin-types artifact", () => {
     }
   });
 
-  it("emits a self-contained declaration package and rejects incomplete checkouts", () => {
+  it("emits a self-contained declaration package and rejects incomplete checkouts", async () => {
+    const { buildPluginTypesManifest, emitPluginTypes, PLUGIN_SDK_SUBPATHS } = await loadEmitter();
     const temp = mkdtempSync(path.join(tmpdir(), "octogee-plugin-types-emit-"));
     try {
       const checkout = path.join(temp, "openclaw");
@@ -241,7 +267,8 @@ describe("@octogee/openclaw-plugin-types artifact", () => {
     }
   });
 
-  it("matches re-emitted plugin-sdk declarations byte-for-byte with zero drift", () => {
+  it("matches re-emitted plugin-sdk declarations byte-for-byte with zero drift", async () => {
+    const { emitPluginTypes, PLUGIN_SDK_SUBPATHS } = await loadEmitter();
     const provenance = JSON.parse(readFileSync(path.join(TYPES_DIR, "provenance.json"), "utf8")) as {
       openclawVersion: string;
       sourceSha: string;

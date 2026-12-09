@@ -5,7 +5,7 @@ import { describe, expect, it } from "vitest";
 import { createTenantEnforcementMiddleware } from "../middleware/tenant-enforcement.js";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { createGatewayVmContextRoutes } from "./gateway-vm-context.js";
-import { vmApprovalTicketHash } from "./internal/platform-api/schedule-approval-ledger.js";
+import { computeVmApprovalParamsHash, vmApprovalTicketHash } from "./internal/platform-api/schedule-approval-ledger.js";
 
 function gatewayRoot() {
   return {
@@ -142,6 +142,8 @@ describe("agent VM context", () => {
 
     const store = createDocumentFixtureStore(h.docs);
     const now = 1_700_000_000_000;
+    const requesterSenderId = "m".repeat(26);
+    const paramsHash = computeVmApprovalParamsHash({ action: "screenshot" });
     await store.access.controlTickets.create({
       ticketHash: vmApprovalTicketHash("vm-grant-live-01"),
       gatewayId: "walter",
@@ -157,6 +159,8 @@ describe("agent VM context", () => {
         computerInstanceId: "gce-vm:123",
         agentAccountId: "alex-coach",
         approvedByOwnerUid: "owner",
+        requesterSenderId,
+        paramsHash,
       },
     });
 
@@ -169,20 +173,55 @@ describe("agent VM context", () => {
     target.use(createTenantEnforcementMiddleware({ readFlowGateway: async () => null, store, onDenied: async () => {} }));
     target.use("/internal/computer", createGatewayVmContextRoutes({ store, now: () => now }));
 
+    const invalidHash = await request(target).post("/internal/computer/verify-approval").send({
+      agentId,
+      approvalId: "vm-grant-live-01",
+      toolName: "computer",
+      expectedComputerInstanceId: "gce-vm:123",
+      paramsHash: "not-a-sha256",
+    });
+    expect(invalidHash.status).toBe(400);
+
     const unknown = await request(target).post("/internal/computer/verify-approval").send({
       agentId,
       approvalId: "vm-grant-missing",
       toolName: "computer",
       expectedComputerInstanceId: "gce-vm:123",
+      requesterSenderId,
+      paramsHash,
     });
     expect(unknown.status).toBe(200);
     expect(unknown.body).toEqual({ authorized: false, reason: "approval_not_found" });
+
+    const wrongRequester = await request(target).post("/internal/computer/verify-approval").send({
+      agentId,
+      approvalId: "vm-grant-live-01",
+      toolName: "computer",
+      expectedComputerInstanceId: "gce-vm:123",
+      requesterSenderId: "x".repeat(26),
+      paramsHash,
+    });
+    expect(wrongRequester.status).toBe(200);
+    expect(wrongRequester.body).toEqual({ authorized: false, reason: "approval_scope_mismatch" });
+
+    const wrongParams = await request(target).post("/internal/computer/verify-approval").send({
+      agentId,
+      approvalId: "vm-grant-live-01",
+      toolName: "computer",
+      expectedComputerInstanceId: "gce-vm:123",
+      requesterSenderId,
+      paramsHash: computeVmApprovalParamsHash({ action: "type", text: "rm -rf /" }),
+    });
+    expect(wrongParams.status).toBe(200);
+    expect(wrongParams.body).toEqual({ authorized: false, reason: "approval_scope_mismatch" });
 
     const allowed = await request(target).post("/internal/computer/verify-approval").send({
       agentId,
       approvalId: "vm-grant-live-01",
       toolName: "computer",
       expectedComputerInstanceId: "gce-vm:123",
+      requesterSenderId,
+      paramsHash,
     });
     expect(allowed.status).toBe(200);
     expect(allowed.body).toEqual({
@@ -199,6 +238,8 @@ describe("agent VM context", () => {
       approvalId: "vm-grant-live-01",
       toolName: "computer",
       expectedComputerInstanceId: "gce-vm:123",
+      requesterSenderId,
+      paramsHash,
     });
     expect(replayed.status).toBe(200);
     expect(replayed.body).toEqual({ authorized: false, reason: "approval_already_used" });
