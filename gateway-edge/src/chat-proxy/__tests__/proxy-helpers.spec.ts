@@ -33,6 +33,46 @@ describe('chat-proxy CORS', () => {
     expect(headers.get('Access-Control-Allow-Origin')).toBeUndefined();
     expect(headers.get('Access-Control-Allow-Methods')).toBeDefined();
   });
+
+  describe('localhost origins', () => {
+    const allowOriginFor = (origin: string) => {
+      const headers = new Map<string, string>();
+      setCors({ headers: { origin } } as never, { setHeader: (key: string, value: string) => headers.set(key, value) } as never);
+      return headers.get('Access-Control-Allow-Origin');
+    };
+
+    beforeEach(() => {
+      delete process.env.OCTOGEE_ALLOW_LOCAL_ORIGINS;
+      delete process.env.OCTOGEE_ALLOWED_WS_ORIGINS;
+    });
+
+    afterEach(() => {
+      delete process.env.OCTOGEE_ALLOW_LOCAL_ORIGINS;
+      delete process.env.OCTOGEE_ALLOWED_WS_ORIGINS;
+    });
+
+    it('allows a localhost origin in dev: local origins enabled and no origin allowlist configured', () => {
+      process.env.OCTOGEE_ALLOW_LOCAL_ORIGINS = 'true';
+      expect(allowOriginFor('http://localhost:4321')).toBe('http://localhost:4321');
+    });
+
+    it('refuses a localhost origin when local origins are not enabled', () => {
+      expect(allowOriginFor('http://localhost:4321')).toBeUndefined();
+    });
+
+    it('refuses a localhost origin the configured origin allowlist does not list, even with local origins enabled', () => {
+      process.env.OCTOGEE_ALLOW_LOCAL_ORIGINS = 'true';
+      process.env.OCTOGEE_ALLOWED_WS_ORIGINS = 'https://app.octogee.com';
+      expect(allowOriginFor('http://localhost:4321')).toBeUndefined();
+    });
+
+    it('allows a localhost origin the configured origin allowlist lists explicitly', () => {
+      process.env.OCTOGEE_ALLOW_LOCAL_ORIGINS = 'true';
+      process.env.OCTOGEE_ALLOWED_WS_ORIGINS = 'http://localhost:4322';
+      expect(allowOriginFor('http://localhost:4322')).toBe('http://localhost:4322');
+      expect(allowOriginFor('http://localhost:4321')).toBeUndefined();
+    });
+  });
 });
 
 describe('gatewayHealthUrl — OC 2026.5.12 endpoint surface', () => {

@@ -1,0 +1,148 @@
+{{- if .Values.edgeIngress.enabled }}
+{{- $ingressClass := (.Values.global).ingressClassName | default "traefik" -}}
+{{- $glmController := index .Values "glm-controller" -}}
+{{- $defaultBackend := .Values.edgeIngress.defaultBackend | default dict -}}
+{{- $image := $defaultBackend.image | default $glmController.image -}}
+{{- if eq $ingressClass "gce" }}
+apiVersion: cloud.google.com/v1
+kind: BackendConfig
+metadata:
+  name: octogee-edge-default-backend
+  labels:
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  healthCheck:
+    type: HTTP
+    requestPath: /healthz
+    port: 8080
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: octogee-edge-default-backend
+  labels:
+    app: octogee-edge-default-backend
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  replicas: {{ $defaultBackend.replicas | default 1 }}
+  selector:
+    matchLabels:
+      app: octogee-edge-default-backend
+  template:
+    metadata:
+      labels:
+        app: octogee-edge-default-backend
+    spec:
+      {{- with (.Values.global).nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: default-backend
+          image: "{{ required "glm-controller.image.repository is required" $image.repository }}:{{ required "glm-controller.image.tag is required" $image.tag }}@{{ required "glm-controller.image.digest is required" $image.digest }}"
+          imagePullPolicy: IfNotPresent
+          command:
+            - /usr/bin/tini
+            - --
+            - node
+            - -e
+            - |
+              const http = require("node:http");
+              const server = http.createServer((req, res) => {
+                if (req.url === "/healthz") {
+                  res.writeHead(200, { "content-type": "text/plain; charset=utf-8" });
+                  res.end("ok\n");
+                  return;
+                }
+                res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
+                res.end("404 not found\n");
+              });
+              const shutdown = () => server.close(() => process.exit(0));
+              process.on("SIGTERM", shutdown);
+              process.on("SIGINT", shutdown);
+              server.listen(8080, "0.0.0.0");
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          ports:
+            - name: http
+              containerPort: 8080
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              cpu: 100m
+              memory: 64Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: octogee-edge-default-backend
+  labels:
+    app: octogee-edge-default-backend
+    {{- include "octogee.labels" . | nindent 4 }}
+  {{- if eq $ingressClass "gce" }}
+  annotations:
+    cloud.google.com/neg: '{"ingress": true}'
+    cloud.google.com/backend-config: '{"default": "octogee-edge-default-backend"}'
+  {{- end }}
+spec:
+  selector:
+    app: octogee-edge-default-backend
+  ports:
+    - name: http
+      port: 8080
+      targetPort: http
+  type: ClusterIP
+{{- if .Values.networkPolicy.enforceDefaultDeny }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: octogee-edge-default-backend
+  labels:
+    {{- include "octogee.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      app: octogee-edge-default-backend
+  policyTypes:
+    {{- if eq $ingressClass "gce" }}
+    - Ingress
+    {{- end }}
+    - Egress
+  {{- if eq $ingressClass "gce" }}
+  ingress:
+    - from:
+        - ipBlock:
+            cidr: 35.191.0.0/16
+        - ipBlock:
+            cidr: 130.211.0.0/22
+      ports:
+        - protocol: TCP
+          port: 8080
+  {{- end }}
+  egress: []
+{{- end }}
+{{- end }}

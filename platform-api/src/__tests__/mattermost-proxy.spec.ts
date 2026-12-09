@@ -17,6 +17,7 @@ vi.mock("@octogee/core/http/auth", () => ({
 import {
   createMattermostMintRoutes,
   createMmRestProxyHandler,
+  isAllowedMmRestRequest,
   isCreatePostRequest,
   setMmCredsCache,
   mmCredsCache,
@@ -41,11 +42,96 @@ function mockRes() {
 
 describe("mmRestProxyHandler — fail-closed on misconfiguration", () => {
   it("returns 502 when MM_INTERNAL_URL is unset (no env in the test runner)", () => {
-
-const res = mockRes();
+    const res = mockRes();
     createMmRestProxyHandler(createDocumentFixtureStore({}))({ method: "GET", url: "/api/v4/users/me", headers: {} } as Request, res);
     expect(res.statusCode).toBe(502);
     expect(res.body).toMatchObject({ error: expect.stringContaining("misconfigured") });
+  });
+
+  it("returns 403 for disallowed Mattermost REST routes before forwarding", () => {
+    const res = mockRes();
+    createMmRestProxyHandler(createDocumentFixtureStore({}))({ method: "POST", url: "/api/v4/commands", headers: {} } as Request, res);
+    expect(res.statusCode).toBe(403);
+    expect(res.body).toEqual({ error: "Forbidden Mattermost API route" });
+  });
+});
+
+describe("isAllowedMmRestRequest — strict /api/v4/* allowlist", () => {
+  const ID = "a1b2c3d4e5f6g7h8i9j0k1l2m3";
+
+  it.each([
+    ["GET", "/api/v4/users/me"],
+    ["GET", "/api/v4/users/me?include=teams"],
+    ["GET", "/api/v4/users/me/teams"],
+    ["GET", `/api/v4/users/me/teams/${ID}/channels`],
+    ["GET", `/api/v4/users/me/teams/${ID}/channels/members`],
+    ["GET", "/api/v4/users/me/preferences"],
+    ["PUT", `/api/v4/users/${ID}/preferences`],
+    ["POST", `/api/v4/users/${ID}/preferences/delete`],
+    ["GET", `/api/v4/users/${ID}`],
+    ["GET", "/api/v4/users/username/lin-coach"],
+    ["POST", "/api/v4/users/ids"],
+    ["POST", "/api/v4/users/status/ids"],
+    ["PUT", "/api/v4/users/me/status"],
+    ["PUT", `/api/v4/users/${ID}/status`],
+    ["GET", `/api/v4/users/${ID}/image?_=123`],
+    ["DELETE", `/api/v4/users/${ID}/posts/${ID}/reactions/+1`],
+    ["POST", "/api/v4/channels/direct"],
+    ["GET", `/api/v4/channels/${ID}/posts?page=0&per_page=60`],
+    ["GET", `/api/v4/channels/${ID}/members/${ID}`],
+    ["DELETE", `/api/v4/channels/${ID}/members/${ID}`],
+    ["PUT", `/api/v4/channels/${ID}/members/${ID}/notify_props`],
+    ["POST", "/api/v4/channels/members/me/view"],
+    ["POST", "/api/v4/posts"],
+    ["GET", `/api/v4/posts/${ID}`],
+    ["PUT", `/api/v4/posts/${ID}/patch`],
+    ["DELETE", `/api/v4/posts/${ID}`],
+    ["GET", `/api/v4/posts/${ID}/thread`],
+    ["GET", `/api/v4/posts/${ID}/files/info`],
+    ["POST", `/api/v4/posts/${ID}/actions/confirm_1`],
+    ["POST", "/api/v4/files"],
+    ["GET", `/api/v4/files/${ID}`],
+    ["GET", `/api/v4/files/${ID}/thumbnail`],
+    ["GET", `/api/v4/files/${ID}/preview`],
+    ["GET", `/api/v4/files/${ID}/info`],
+    ["POST", "/api/v4/reactions"],
+    ["GET", "/api/v4/emoji?page=0&per_page=200"],
+    ["GET", `/api/v4/emoji/${ID}/image`],
+  ])("allows %s %s", (method, url) => {
+    expect(isAllowedMmRestRequest(method, url)).toBe(true);
+  });
+
+  it.each([
+    ["GET", "/api/v4/users"],
+    ["GET", "/api/v4/users?page=0&per_page=20&active=true"],
+    ["POST", "/api/v4/users/search"],
+    ["GET", "/api/v4/users/autocomplete"],
+    ["GET", "/api/v4/users/stats"],
+    ["GET", "/api/v4/users/known"],
+    ["POST", "/api/v4/users"],
+    ["POST", `/api/v4/users/${ID}/tokens`],
+    ["PUT", `/api/v4/users/${ID}/roles`],
+    ["GET", "/api/v4/commands"],
+    ["POST", "/api/v4/commands"],
+    ["PUT", `/api/v4/commands/${ID}`],
+    ["DELETE", `/api/v4/commands/${ID}`],
+    ["GET", "/api/v4/hooks/incoming"],
+    ["POST", "/api/v4/hooks/incoming"],
+    ["POST", "/api/v4/hooks/outgoing"],
+    ["GET", "/api/v4/config"],
+    ["GET", "/api/v4/system/ping"],
+    ["POST", "/api/v4/bots"],
+    ["GET", "/api/v4/teams"],
+    ["POST", "/api/v4/teams"],
+    ["DELETE", "/api/v4/users/me"],
+    ["GET", "/api/v4/users/me/../../commands"],
+    ["GET", "/api/v4/users/me%2f..%2fcommands"],
+    ["GET", "/api/v4/users//me"],
+    ["GET", "/other/path"],
+    [undefined, "/api/v4/users/me"],
+    ["GET", undefined],
+  ])("blocks %s %s", (method, url) => {
+    expect(isAllowedMmRestRequest(method, url)).toBe(false);
   });
 });
 

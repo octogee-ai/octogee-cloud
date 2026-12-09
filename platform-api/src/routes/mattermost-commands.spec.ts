@@ -20,6 +20,7 @@ const SHARED_MM = "sharedmmuserid000000000000";
 const STRANGER_MM = "strangermmuserid0000000000";
 const UNKNOWN_MM = "unknownmmuserid00000000000";
 const TEAM = "teamid00000000000000000000";
+const OTHER_TEAM = "otherteamid000000000000000";
 const COMMAND_TOKEN = "slash-command-token";
 const SESSION_ID = "7f9b8a1e-429d-4c43-9e1a-9f3bd49d9a70";
 const TICKETS = "openclawControlTickets/";
@@ -67,6 +68,7 @@ function fixture(now: number) {
     },
     "glmGateways/walter": servingRuntime("walter", now),
     "users/uid-owner": user("fixture", "walter", OWNER_MM),
+    "workspaces/fixture": { id: "ws-fixture", ownerUid: "uid-owner", mattermost: { teamId: TEAM } },
     "gateways/shared-0": {
       ...isolatedRoot("shared-0", "", ""),
       profile: "standard", gatewayClass: "shared", imageProfile: "standard",
@@ -74,6 +76,7 @@ function fixture(now: number) {
     },
     "glmGateways/shared-0": servingRuntime("shared-0", now),
     "users/uid-shared": user("lin", "shared-0", SHARED_MM),
+    "workspaces/lin": { id: "ws-lin", ownerUid: "uid-shared", mattermost: { teamId: TEAM } },
     "users/uid-stranger": user("fixture", "walter", STRANGER_MM),
   });
   return { docs, store: createDocumentFixtureStore(docs) };
@@ -99,14 +102,14 @@ function commandApp(store: PlatformStateStore, commandTokenMatches = vi.fn(async
   return { app, commandTokenMatches };
 }
 
-function slashCommand(mattermostUserId: string, token = COMMAND_TOKEN): string {
+function slashCommand(mattermostUserId: string, token = COMMAND_TOKEN, teamId = TEAM): string {
   return new URLSearchParams({
     channel_id: "channelid00000000000000000",
     channel_name: "fixture-coach",
     command: "/ui",
     response_url: "http://mattermost:8065/hooks/commands/x",
     team_domain: "fixture",
-    team_id: TEAM,
+    team_id: teamId,
     text: "",
     token,
     trigger_id: "trigger",
@@ -115,11 +118,11 @@ function slashCommand(mattermostUserId: string, token = COMMAND_TOKEN): string {
   }).toString();
 }
 
-function invoke(app: express.Express, body: string, signed = true) {
+function invoke(app: express.Express, body: string, signed = true, contentType = "application/x-www-form-urlencoded") {
   const timestamp = String(Date.now());
   const req = request(app)
     .post("/internal/mattermost/commands/control-ui")
-    .set("content-type", "application/x-www-form-urlencoded");
+    .set("content-type", contentType);
   if (signed) {
     req
       .set("x-octogee-mattermost-command", "control-ui")
@@ -287,6 +290,42 @@ describe("Mattermost /ui command", () => {
     const { docs, store } = fixture(Date.now());
 
     const response = await invoke(commandApp(store).app, slashCommand(OWNER_MM, "outgoing-webhook-token"));
+
+    expect([response.status, response.body]).toEqual([403, { error: "forbidden" }]);
+    expect(ticketPaths(docs)).toEqual([]);
+  });
+
+  it("rejects requests whose Content-Type is not application/x-www-form-urlencoded with 415", async () => {
+    const { docs, store } = fixture(Date.now());
+    const { app, commandTokenMatches } = commandApp(store);
+
+    const jsonResp = await invoke(app, slashCommand(OWNER_MM), true, "application/json");
+    const plainResp = await invoke(app, slashCommand(OWNER_MM), true, "text/plain");
+    const charsetResp = await invoke(app, slashCommand(OWNER_MM), true, "application/x-www-form-urlencoded; charset=utf-8");
+
+    expect([jsonResp.status, jsonResp.body]).toEqual([415, { error: "unsupported-media-type" }]);
+    expect([plainResp.status, plainResp.body]).toEqual([415, { error: "unsupported-media-type" }]);
+    expect(charsetResp.status).toBe(200);
+    expect(commandTokenMatches).toHaveBeenCalledTimes(1);
+    expect(ticketPaths(docs)).toHaveLength(1);
+  });
+
+  it("rejects a signed command whose team_id does not match the user's Mattermost team with 403", async () => {
+    const { docs, store } = fixture(Date.now());
+    const { app } = commandApp(store);
+
+    const mismatch = await invoke(app, slashCommand(OWNER_MM, COMMAND_TOKEN, OTHER_TEAM));
+
+    expect([mismatch.status, mismatch.body]).toEqual([403, { error: "forbidden" }]);
+    expect(ticketPaths(docs)).toEqual([]);
+  });
+
+  it("rejects a signed command when the user's workspace has no Mattermost team recorded", async () => {
+    const { docs, store } = fixture(Date.now());
+    docs.set("workspaces/fixture", { id: "ws-fixture", ownerUid: "uid-owner" });
+    const { app } = commandApp(store);
+
+    const response = await invoke(app, slashCommand(OWNER_MM));
 
     expect([response.status, response.body]).toEqual([403, { error: "forbidden" }]);
     expect(ticketPaths(docs)).toEqual([]);

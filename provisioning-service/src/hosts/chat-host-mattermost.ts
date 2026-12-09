@@ -351,13 +351,10 @@ export function createMattermostChatHost(config: MattermostChatHostConfig): Chat
     await addMember("add user to chat team", `/teams/${teamId}/members`, {
       team_id: teamId,
       user_id: input.userId,
-      roles: "team_admin team_user",
+      roles: "team_user",
     }, signal);
     for (const name of DEFAULT_TEAM_CHANNELS_TO_ARCHIVE) {
       await archiveDefaultChannel(api, log, teamId, name, signal);
-    }
-    if (config.adminUserId) {
-      await addMember("add admin to chat team", `/teams/${teamId}/members`, { team_id: teamId, user_id: config.adminUserId }, signal);
     }
     await ensureControlCommand(api, config.controlCommandUrl, teamId, signal);
     return { teamId };
@@ -400,7 +397,7 @@ export function createMattermostChatHost(config: MattermostChatHostConfig): Chat
     const members = userChannelMembers(kind, {
       customerMmUserId: input.userId,
       defaultAgentMmUserId: null,
-      adminMmUserId: config.adminUserId,
+      adminMmUserId: null,
     });
     for (const memberId of members) {
       await addMember("add member to chat channel", `/channels/${channel.id}/members`, { user_id: memberId }, signal);

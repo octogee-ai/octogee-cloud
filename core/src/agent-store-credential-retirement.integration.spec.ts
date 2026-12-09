@@ -17,7 +17,7 @@ describe.skipIf(!dsn)("retired Gateway PostgreSQL login", () => {
     let pending: Promise<boolean> | undefined;
     try {
       await blocker.query("BEGIN");
-      await blocker.query("SELECT pg_advisory_xact_lock(hashtextextended('octogee-agent-store-credentials', 0))");
+      await blocker.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`octogee-agent-store-credentials:gateway:${gatewayId}`]);
       const assertCurrent = vi.fn(async () => {});
       pending = createAgentStoreCredentialRetirementVerifier(dsn!)(gatewayId, assertCurrent);
       const unavailable = new Promise<never>((_resolve, reject) => { const timer = setTimeout(() => reject(new Error("retirement proof waited on the held credential lock")), 1000); timer.unref(); });
@@ -89,7 +89,7 @@ describe.skipIf(!dsn)("retired Gateway PostgreSQL login", () => {
       let pending: Promise<unknown> | undefined;
       try {
         await blocker.query("BEGIN");
-        await blocker.query("SELECT pg_advisory_xact_lock(hashtextextended('octogee-agent-store-credentials', 0))");
+        await blocker.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`octogee-agent-store-credentials:gateway:${gatewayId}`]);
         const queuedUrl = new URL(dsn!);
         queuedUrl.searchParams.set("application_name", gatewayId);
         const delayedProvision = createAgentStoreCredentialProvisioner(queuedUrl.toString(), dsn!);

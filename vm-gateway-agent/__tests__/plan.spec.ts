@@ -34,7 +34,12 @@ describe("planBundle", () => {
     expect(plan.init?.config).toMatchObject({
       Entrypoint: ["sh", "-c", "cp -rn /etc/skel/. /home/node/"],
       User: "1000:1000",
-      HostConfig: { RestartPolicy: { Name: "no" }, NetworkMode: "host" },
+      HostConfig: {
+        RestartPolicy: { Name: "no" },
+        NetworkMode: "host",
+        CapDrop: ["ALL"],
+        SecurityOpt: ["no-new-privileges:true"],
+      },
     });
 
     const gateway = plan.services[0];
@@ -65,6 +70,9 @@ describe("planBundle", () => {
       "KUBERNETES_SERVICE_PORT_HTTPS=443",
     ]));
     expect((edge.config.HostConfig as { Binds: string[] }).Binds).toContain("/srv/octogee/tokens/k8s-api-token:/var/run/secrets/kubernetes.io/serviceaccount:ro");
+    expect((edge.config.HostConfig as { Binds: string[] }).Binds).toContain("/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro");
+    expect((gateway.config.HostConfig as { Binds: string[] }).Binds).not.toContain("/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro");
+    expect((plan.init!.config.HostConfig as { Binds: string[] }).Binds).not.toContain("/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro");
     expect((edge.config.HostConfig as { RestartPolicy: { Name: string } }).RestartPolicy).toEqual({ Name: "on-failure" });
   });
 
@@ -186,27 +194,33 @@ describe("planBundle", () => {
       bundle.containers[0].mounts.push({ volume: "desktop-shm", mountPath: "/dev/shm", readOnly: false, subPath: null });
       return planBundle(bundle, ctx);
     };
-    type Host = { Binds: string[]; ShmSize?: number; SecurityOpt?: string[]; Mounts?: unknown[] };
+    type Host = { Binds: string[]; CapDrop?: string[]; ShmSize?: number; SecurityOpt?: string[]; Mounts?: unknown[] };
     const x11 = withShm("x11");
     const gateway = x11.services[0].config.HostConfig as Host;
     expect(gateway.Binds).toContain("/srv/octogee/desktop-home:/home/octo");
+    expect(gateway.Binds).toContain("/run/octogee-desktop-control:/run/octogee-desktop-control:ro");
     expect(gateway.Binds).not.toContain("/home/octo:/home/octo");
     expect(gateway.Binds).not.toContain("/home/octo/Documents:/home/octo/Documents");
     expect(gateway.Binds.filter((bind) => bind.endsWith(":/dev/shm"))).toEqual([]);
+    expect(gateway.CapDrop).toEqual(["ALL"]);
     expect(gateway.ShmSize).toBe(256 * 1024 * 1024);
-    expect(gateway.SecurityOpt).toEqual(["seccomp=unconfined"]);
+    expect(gateway.SecurityOpt).toEqual(["no-new-privileges:true", "seccomp=unconfined"]);
     expect(gateway).not.toHaveProperty("Mounts");
     const edge = x11.services[1].config.HostConfig as Host;
     expect(edge.Binds.filter((bind) => bind.includes("/home/octo"))).toEqual([]);
+    expect(edge.Binds).toContain("/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro");
+    expect(edge.CapDrop).toEqual(["ALL"]);
     expect(edge).not.toHaveProperty("ShmSize");
-    expect(edge).not.toHaveProperty("SecurityOpt");
+    expect(edge.SecurityOpt).toEqual(["no-new-privileges:true"]);
     const { desktop: _desktop, ...omarchyEra } = bundleFixture();
     expect((planBundle(omarchyEra, ctx).services[0].config.HostConfig as Host).Binds).toContain("/home/octo/Documents:/home/octo/Documents");
     const omarchy = withShm("omarchy").services[0].config.HostConfig as Host;
     expect(omarchy.Binds).toContain("/home/octo/Documents:/home/octo/Documents");
+    expect(omarchy.Binds).not.toContain("/run/octogee-desktop-control:/run/octogee-desktop-control:ro");
     expect(omarchy.Binds).toContain("/srv/octogee/volumes/desktop-shm:/dev/shm");
+    expect(omarchy.CapDrop).toEqual(["ALL"]);
     expect(omarchy).not.toHaveProperty("ShmSize");
-    expect(omarchy).not.toHaveProperty("SecurityOpt");
+    expect(omarchy.SecurityOpt).toEqual(["no-new-privileges:true"]);
   });
 
   it("gives only the desktop node the desktop's Wayland and XWayland sockets and the host PID namespace", () => {

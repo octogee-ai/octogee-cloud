@@ -9,14 +9,28 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import {
   resolveBatch as resolveBatchRaw,
   resolveOne as resolveOneRaw,
+  resolveRequest as resolveRequestRaw,
   BROKER_ATTEMPTS,
   BROKER_ATTEMPT_TIMEOUT_MS,
   BROKER_BASE_URL,
+  BROKER_BATCH_DEADLINE_MS,
   BROKER_CONCURRENCY,
   BROKER_RETRY_BACKOFF_MS,
   BROKER_TOTAL_BUDGET_MS,
   KSA_TOKEN_PATH,
 } from "../secret-resolver.mjs";
+const resolveRequest = resolveRequestRaw as (
+  req: { ids?: unknown },
+  deps?: {
+    roster?: { slugs: Set<string>; agentIds: Set<string> };
+    resolve?: (id: string, deps?: { signal?: AbortSignal }) => Promise<string>;
+    batchDeadlineMs?: number;
+  },
+) => Promise<{
+  protocolVersion: number;
+  values: Record<string, string>;
+  errors?: Record<string, { message: string }>;
+}>;
 const resolveBatch = resolveBatchRaw as (
   ids: string[],
   resolve?: (id: string) => Promise<string>,
@@ -43,6 +57,7 @@ const resolveOne = resolveOneRaw as (
     sleep?: (ms: number) => Promise<void>;
     now?: () => number;
     expiryDir?: string;
+    signal?: AbortSignal;
   },
 ) => Promise<string>;
 
@@ -721,5 +736,88 @@ describe("resolveOne — brokered byok materialization (unit, injected deps)", (
     if (!process.env.OCTOGEE_API_SA_TOKEN_PATH) {
       expect(KSA_TOKEN_PATH).toBe("/var/run/secrets/octogee-gateway-broker/token");
     }
+  });
+
+  describe("non-batch-fatal mixed-tenant resilience", () => {
+    it("returns valid sibling secrets when individual IDs fail validation, broker lookup, or prototype-hostile keys", async () => {
+      const roster = {
+        slugs: new Set(["alice", "bob"]),
+        agentIds: new Set(["octogee-alice-coach", "octogee-bob-coach"]),
+      };
+      const calls: string[] = [];
+      const res = await resolveRequest(
+        {
+          ids: [
+            "byok-alice-openai/latest",
+            "byok-alice-openai/latest",
+            "byok-bob-anthropic/latest",
+            "byok-eve-openai/latest",
+            "__proto__",
+            123,
+          ],
+        },
+        {
+          roster,
+          resolve: async (id) => {
+            calls.push(id);
+            if (id === "byok-bob-anthropic/latest") throw new Error("byok broker returned 404");
+            return `secret-for-${id}`;
+          },
+        },
+      );
+
+      expect(res.protocolVersion).toBe(1);
+      expect(res.values["byok-alice-openai/latest"]).toBe("secret-for-byok-alice-openai/latest");
+      expect(calls.filter((id) => id === "byok-alice-openai/latest")).toHaveLength(1);
+      expect(res.errors?.["byok-bob-anthropic/latest"]?.message).toMatch(/404/);
+      expect(res.errors?.["byok-eve-openai/latest"]?.message).toMatch(/^Refused by resolver:/);
+      expect(Object.prototype.hasOwnProperty.call(res.errors ?? {}, "__proto__")).toBe(true);
+      expect(({} as Record<string, unknown>).message).toBeUndefined();
+    });
+
+    it("keeps batch deadline inside OpenClaw's provider timeout and returns fast sibling values when one ID stalls", async () => {
+      const template = JSON.parse(
+        fs.readFileSync(
+          path.join(__dirname, "../../gateway/openclaw.template.json"),
+          "utf8",
+        ),
+      ) as { secrets: { providers: Record<string, { timeoutMs?: number }> } };
+      expect(BROKER_BATCH_DEADLINE_MS).toBeLessThan(
+        template.secrets.providers["gcp-secret-manager"]!.timeoutMs!,
+      );
+
+      const roster = {
+        slugs: new Set(["alice", "bob"]),
+        agentIds: new Set(["octogee-alice-coach", "octogee-bob-coach"]),
+      };
+      let aborted = false;
+      const res = await resolveRequest(
+        { ids: ["byok-alice-openai/latest", "byok-bob-openai/latest"] },
+        {
+          roster,
+          batchDeadlineMs: 40,
+          resolve: (id, deps) =>
+            resolveOne(id, {
+              token: "ksa-tok",
+              signal: deps?.signal,
+              fetchImpl: async (_url, init) => {
+                if (id === "byok-bob-openai/latest") {
+                  return await new Promise<never>((_resolve, reject) => {
+                    init.signal.addEventListener("abort", () => {
+                      aborted = true;
+                      reject(init.signal.reason);
+                    }, { once: true });
+                  });
+                }
+                return { ok: true, status: 200, json: async () => ({ value: "alice-key" }) };
+              },
+            }),
+        },
+      );
+
+      expect(aborted).toBe(true);
+      expect(res.values).toEqual({ "byok-alice-openai/latest": "alice-key" });
+      expect(res.errors?.["byok-bob-openai/latest"]?.message).toMatch(/deadline/i);
+    });
   });
 });

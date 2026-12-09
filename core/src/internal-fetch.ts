@@ -49,15 +49,30 @@ export async function sidecarBrokerHeaders(
   return { [SIDECAR_BROKER_TOKEN_HEADER]: token };
 }
 
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
+const INTERNAL_SERVICE_KEY_HEADER = "X-Internal-Service-Key";
+
+function isLoopbackOrigin(url: string | URL): boolean {
+  try {
+    const parsed = new URL(url);
+    return (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+      LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 async function buildHeaders(
+  url: string | URL,
   init: RequestInit,
   opts: InternalFetchOptions,
 ): Promise<Headers> {
   const headers = new Headers(init.headers);
+  headers.delete(INTERNAL_SERVICE_KEY_HEADER);
   const internalServiceKey =
     opts.internalServiceKey ?? process.env.INTERNAL_SERVICE_KEY ?? "";
-  if (internalServiceKey) {
-    headers.set("X-Internal-Service-Key", internalServiceKey);
+  if (internalServiceKey && isLoopbackOrigin(url)) {
+    headers.set(INTERNAL_SERVICE_KEY_HEADER, internalServiceKey);
   }
   const token = await readProjectedToken(
     opts.tokenPath ?? process.env.OCTOGEE_API_SA_TOKEN_PATH ?? DEFAULT_PROJECTED_API_TOKEN_PATH,
@@ -95,7 +110,7 @@ export async function internalFetch(
   init: RequestInit = {},
   opts: InternalFetchOptions = {},
 ): Promise<Response> {
-  const headers = await buildHeaders(init, opts);
+  const headers = await buildHeaders(url, init, opts);
   const callerSignal = init.signal;
   const timeoutMs = resolveTimeoutMs(callerSignal, opts.timeoutMs);
   const { signal, timeout } = boundSignal(

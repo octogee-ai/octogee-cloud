@@ -188,12 +188,7 @@ const TENANT_BOUND_API_ROUTES: readonly string[] = [
 export const GATEWAY_CREDENTIAL_ROUTES = new Set([
   "/internal/fleet/blob/materialization/read-url",
   "/internal/fleet/blob/materialization/manifest/read-url",
-  "/internal/connectors/access-token",
   "/internal/fleet/vm-runtime",
-  "/internal/fleet/computer-home/checkpoint-url",
-  "/internal/fleet/computer-home/commit",
-  "/internal/fleet/computer-home/download-url",
-  "/internal/fleet/computer-home/prune",
   "/internal/fleet/assigned-users",
   "/internal/fleet/assignment-watch",
   "/internal/fleet/configured-builder-bootstrap",
@@ -206,6 +201,11 @@ export const GATEWAY_CREDENTIAL_ROUTES = new Set([
 ]);
 
 export const SIDECAR_BROKER_ROUTES = new Set([
+  "/internal/connectors/access-token",
+  "/internal/fleet/computer-home/checkpoint-url",
+  "/internal/fleet/computer-home/commit",
+  "/internal/fleet/computer-home/download-url",
+  "/internal/fleet/computer-home/prune",
   "/internal/fleet/blob/project/upload-url",
   "/internal/fleet/blob/workspace/upload",
   "/internal/connectors/github-project-clone-access",
@@ -213,6 +213,12 @@ export const SIDECAR_BROKER_ROUTES = new Set([
   "/internal/workspace-commit/verify-proof",
   "/internal/owner-automations/authorize",
   USER_IDENTITY_BROKER_PATH,
+]);
+
+export const INTERNAL_SELF_AUTHENTICATED_ROUTES = new Set([
+  "/internal/mattermost/commands/control-ui",
+  "/internal/model-keys/issue",
+  "/internal/model-keys/revoke",
 ]);
 
 export interface ProductRouteDeps {
@@ -357,20 +363,27 @@ export function createTenantBindingScope(
   internalUpstreamRoutes: readonly InternalUpstreamRoute[] = [],
 ): TenantBindingScope {
   const tenantBoundApiRoutes = new Set([...TENANT_BOUND_API_ROUTES, ...productRoutes.tenantBoundApiRoutes]);
+  const isInternal = (normalized: string): boolean =>
+    normalized === "/internal" || normalized.startsWith("/internal/");
   const shouldAttempt = (path: string): boolean => {
     const normalized = normalizeTenantPolicyPath(path);
-    if (normalized === "/internal" || normalized.startsWith("/internal/")) return true;
+    if (isInternal(normalized)) return true;
     return tenantBoundApiRoutes.has(normalized);
+  };
+  const shouldEnforce = (req: Request): boolean => {
+    const normalized = normalizeTenantPolicyPath(req.path);
+    if (isInternal(normalized)) {
+      if (INTERNAL_SELF_AUTHENTICATED_ROUTES.has(normalized)) {
+        return Boolean(req.boundTenant || req.get("x-k8s-sa-token"));
+      }
+      return true;
+    }
+    if (matchInternalUpstreamRoute(req.path, internalUpstreamRoutes) !== null) return true;
+    return tenantBoundApiRoutes.has(normalized) && Boolean(req.boundTenant || req.get("x-k8s-sa-token"));
   };
   return {
     shouldAttempt,
-    shouldEnforce: (req) => {
-      if (!shouldAttempt(req.path)) return false;
-      if (req.boundTenant || req.get("x-k8s-sa-token")) return true;
-      const normalized = normalizeTenantPolicyPath(req.path);
-      if (normalized === "/internal/platform" || normalized.startsWith("/internal/platform/")) return true;
-      return matchInternalUpstreamRoute(req.path, internalUpstreamRoutes) !== null;
-    },
+    shouldEnforce,
   };
 }
 

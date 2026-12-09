@@ -11,16 +11,30 @@ function decodeSegment(segment) {
 function encodeSegment(value) {
     return Buffer.from(JSON.stringify(value)).toString("base64url");
 }
+export function operatorTokenAudienceFromEnvironment(env = process.env) {
+    const audience = env.FLEET_OPERATOR_TOKEN_AUDIENCE?.trim() ?? "";
+    return audience === "" ? undefined : audience;
+}
 export function signOperatorToken(options) {
     if (options.subject.trim() === "")
         throw new Error("the operator token names no operator");
+    let audience;
+    if (options.audience !== undefined) {
+        audience = options.audience.trim();
+        if (audience === "")
+            throw new Error("the operator token names an empty audience");
+    }
     const issuedAt = Math.floor((options.now ?? Date.now)() / 1000);
-    const signingInput = `${encodeSegment({ alg: "EdDSA", typ: "JWT" })}.${encodeSegment({
+    const claims = {
         iss: OPERATOR_KEY_ISSUER,
         sub: options.subject,
         iat: issuedAt,
         exp: issuedAt + (options.lifetimeSeconds ?? 600),
-    })}`;
+    };
+    if (audience !== undefined) {
+        claims.aud = audience;
+    }
+    const signingInput = `${encodeSegment({ alg: "EdDSA", typ: "JWT" })}.${encodeSegment(claims)}`;
     const signature = sign(null, Buffer.from(signingInput), createPrivateKey(options.privateKey));
     return `${signingInput}.${signature.toString("base64url")}`;
 }
@@ -30,7 +44,7 @@ export function operatorPublicKey(pem) {
         throw new Error("the operator key must be an Ed25519 public key");
     return key;
 }
-export function verifyOperatorToken(token, key, now) {
+function parseVerifiedOperatorClaims(token, key) {
     const [header, payload, signature, ...rest] = token.split(".");
     if (!header || !payload || !signature || rest.length > 0)
         throw new Error("the bearer is not a JWT");
@@ -44,13 +58,49 @@ export function verifyOperatorToken(token, key, now) {
         throw new Error("the operator token has the wrong issuer");
     if (typeof claims.sub !== "string" || claims.sub.trim() === "")
         throw new Error("the operator token names no operator");
-    if (typeof claims.iat !== "number" || typeof claims.exp !== "number")
+    return claims;
+}
+function resolveExpectedAudience(options) {
+    if (options !== undefined && "audience" in options) {
+        return options.audience?.trim() || undefined;
+    }
+    return operatorTokenAudienceFromEnvironment(options?.env);
+}
+function assertOperatorAudience(claims, options) {
+    if (claims.aud !== undefined && (typeof claims.aud !== "string" || claims.aud.trim() === "")) {
+        throw new Error("the operator token has an invalid audience");
+    }
+    const expectedAudience = resolveExpectedAudience(options);
+    if (expectedAudience !== undefined) {
+        if (claims.aud === undefined)
+            throw new Error("the operator token has no audience");
+        if (claims.aud !== expectedAudience)
+            throw new Error("the operator token audience does not match");
+        return;
+    }
+    if (claims.aud !== undefined) {
+        throw new Error("the operator token audience does not match");
+    }
+    if (options?.allowUnboundAudience !== true) {
+        throw new Error("operator token audience is not configured");
+    }
+}
+function assertOperatorLifetime(claims, now) {
+    if (typeof claims.iat !== "number" || typeof claims.exp !== "number") {
         throw new Error("the operator token has no lifetime");
-    if (claims.exp - claims.iat > OPERATOR_TOKEN_MAX_SECONDS)
+    }
+    if (claims.exp - claims.iat > OPERATOR_TOKEN_MAX_SECONDS) {
         throw new Error("the operator token lives longer than an hour");
-    if (claims.iat * 1000 > now + OPERATOR_TOKEN_CLOCK_SKEW_MILLISECONDS)
+    }
+    if (claims.iat * 1000 > now + OPERATOR_TOKEN_CLOCK_SKEW_MILLISECONDS) {
         throw new Error("the operator token was issued in the future");
+    }
     if (claims.exp * 1000 <= now)
         throw new Error("the operator token has expired");
+}
+export function verifyOperatorToken(token, key, now, options) {
+    const claims = parseVerifiedOperatorClaims(token, key);
+    assertOperatorAudience(claims, options);
+    assertOperatorLifetime(claims, now);
     return claims.sub;
 }

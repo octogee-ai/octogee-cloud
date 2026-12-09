@@ -56,6 +56,7 @@ spec:
             - {{ required "llmBroker.entrypoint is required" .Values.llmBroker.entrypoint | quote }}
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
           lifecycle:
@@ -170,6 +171,8 @@ spec:
           resources:
             {{- toYaml .Values.llmBroker.resources | nindent 12 }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
             - name: octogee-api-sa-token
               mountPath: /var/run/secrets/octogee-api
               readOnly: true
@@ -179,6 +182,8 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        - name: tmp
+          emptyDir: {}
         - name: octogee-api-sa-token
           projected:
             sources:

@@ -1,11 +1,13 @@
 import { createHash } from "node:crypto";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { createRootKeyEncryptor } from "../../../encryptor.js";
 import { createPostgresModelBrokerUsageLedger } from "../../../model-broker-usage-ledger.js";
 import { AlreadyExistsError, FenceMismatchError, MissingRecordError } from "../../errors.js";
 import type { UserSecretInput, ModelBrokerGatewayToken, ModelBrokerToken } from "../../secrets.js";
 import { createHarness, dsn, type PlatformStateHarness } from "./fixtures/harness.js";
 
 const NOW = 1_762_500_000_000;
+const ROOT_KEY = Buffer.alloc(32, 3).toString("base64");
 const hashOf = (value: string) => createHash("sha256").update(value).digest("hex");
 
 const defaultAgentSecret: UserSecretInput = {
@@ -20,6 +22,14 @@ const defaultAgentSecret: UserSecretInput = {
 
 describe.skipIf(!dsn)("PostgreSQL secrets and access repositories", { timeout: 30_000 }, () => {
   let harness: PlatformStateHarness;
+
+  beforeAll(() => {
+    process.env.ENCRYPTION_ROOT_KEY = ROOT_KEY;
+  });
+
+  afterAll(() => {
+    delete process.env.ENCRYPTION_ROOT_KEY;
+  });
 
   beforeEach(async () => {
     harness = await createHarness();
@@ -76,6 +86,36 @@ describe.skipIf(!dsn)("PostgreSQL secrets and access repositories", { timeout: 3
         mattermostUserId: "mm-agent",
       });
       expect(await harness.store.secrets.get("u1", "missing")).toBeNull();
+    });
+
+    it("stores the personal token encrypted under its row context", async () => {
+      await harness.store.secrets.put("u1", defaultAgentSecret);
+
+      const [row] = await harness.query(
+        "SELECT personal_token, encrypted_personal_token FROM $schema.user_secrets WHERE uid = 'u1' AND secret_id = 'coachMattermost'",
+      );
+      expect(row.personal_token).toBeNull();
+      expect(String(row.encrypted_personal_token)).not.toContain(defaultAgentSecret.personalToken);
+      await expect(
+        createRootKeyEncryptor(ROOT_KEY).decrypt(String(row.encrypted_personal_token), "user_secrets:u1:coachMattermost"),
+      ).resolves.toBe(defaultAgentSecret.personalToken);
+    });
+
+    it("reads a plaintext row written before encryption and encrypts it in place", async () => {
+      await harness.query(
+        "INSERT INTO $schema.user_secrets (uid, secret_id, personal_token, created_at) VALUES ('u1', 'mattermost', 'legacy-pat', 1)",
+      );
+
+      expect(await harness.store.secrets.get("u1", "mattermost")).toMatchObject({ personalToken: "legacy-pat" });
+
+      const [row] = await harness.query(
+        "SELECT personal_token, encrypted_personal_token FROM $schema.user_secrets WHERE uid = 'u1' AND secret_id = 'mattermost'",
+      );
+      expect(row.personal_token).toBeNull();
+      await expect(
+        createRootKeyEncryptor(ROOT_KEY).decrypt(String(row.encrypted_personal_token), "user_secrets:u1:mattermost"),
+      ).resolves.toBe("legacy-pat");
+      expect(await harness.store.secrets.get("u1", "mattermost")).toMatchObject({ personalToken: "legacy-pat" });
     });
 
     it("replaces a secret whole and moves its revision", async () => {

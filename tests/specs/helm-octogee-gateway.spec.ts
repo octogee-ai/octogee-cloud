@@ -1586,7 +1586,7 @@ describe("charts/octogee-gateway/ — gateway ingress policy", () => {
       "mattermost-callback-router",
       "octogee-api",
     ]);
-    expect(sourcesForPort(3003)).toEqual(["glm-controller", "octogee-gateway"]);
+    expect(sourcesForPort(3003)).toEqual(["glm-controller"]);
     expect(rules.some((rule) =>
       rule.ports.some((candidate: any) => candidate.port === 18789))).toBe(false);
   });

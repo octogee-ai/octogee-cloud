@@ -132,4 +132,17 @@ describe("Mattermost proxy created-post observer", () => {
     ).not.toThrow();
     expect(emitChatPostCreated).toHaveBeenCalledOnce();
   });
+
+  it("blocks disallowed routes with 403 and never invokes forwardMmRest", () => {
+    const status = vi.fn().mockReturnThis();
+    const json = vi.fn().mockReturnThis();
+    const mockRes = { status, json } as unknown as Response;
+    const blockedReq = { method: "POST", url: "/api/v4/users/search", headers: {} } as unknown as Request;
+
+    createMmRestProxyHandler(createDocumentFixtureStore({}))(blockedReq, mockRes);
+
+    expect(status).toHaveBeenCalledWith(403);
+    expect(json).toHaveBeenCalledWith({ error: "Forbidden Mattermost API route" });
+    expect(forward).not.toHaveBeenCalled();
+  });
 });

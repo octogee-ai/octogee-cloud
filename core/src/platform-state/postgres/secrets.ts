@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import { encryptSecret, openSecret } from "../../connectors/kms.js";
+import { secretEncryptionContext } from "../../encryptor.js";
 import type { RecordKey } from "../errors.js";
 import type {
   AccessRepositories,
@@ -18,11 +20,11 @@ import type {
   ModelBrokerTokensRepository,
   SecretsRepository,
 } from "../secrets.js";
-import type { OpaqueMap, Stored } from "../store.js";
+import type { OpaqueMap, Revision, Stored } from "../store.js";
 import { deleteRecord, equalsFence, insertRecord, mergeJsonColumn, revisionFence, selectByKey, selectRecords, updateRecord } from "./records.js";
 import type { PostgresSession } from "./session.js";
 import type { Row } from "./sql.js";
-import { column, columnFor, decodeStored, type TableSpec } from "./values.js";
+import { column, columnFor, decodeStored, revisionOf, type TableSpec } from "./values.js";
 
 const USER_MATTERMOST_SECRET_ID = "mattermost";
 const DEFAULT_AGENT_MATTERMOST_SECRET_ID = "coachMattermost";
@@ -44,6 +46,7 @@ const SECRETS_TABLE: TableSpec = {
     column("uid", "text"),
     column("secretId", "text"),
     column("personalToken", "text"),
+    column("encryptedPersonalToken", "text"),
     column("mattermostUserId", "text", { ...nullable, column: "channel_host_user_id" }),
     column("encryptedAccessToken", "text", nullable),
     column("encryptedRefreshToken", "text", nullable),
@@ -193,7 +196,11 @@ function connectorRow(uid: string, secret: Extract<UserSecretInput, { kind: "con
   };
 }
 
-function secretRow(uid: string, secret: UserSecretInput): PlainObject {
+function personalTokenContext(uid: string, secretId: string): string {
+  return secretEncryptionContext(SECRETS_TABLE.table, uid, secretId);
+}
+
+async function secretRow(uid: string, secret: UserSecretInput): Promise<PlainObject> {
   const derivedKind = secretKindOf(secret.secretId);
   if (derivedKind !== secret.kind) {
     throw new TypeError(`secrets.put: secret id ${secret.secretId} holds a ${derivedKind} secret, not ${secret.kind}`);
@@ -206,17 +213,52 @@ function secretRow(uid: string, secret: UserSecretInput): PlainObject {
   return {
     uid,
     secretId: secret.secretId,
-    personalToken: secret.personalToken,
+    encryptedPersonalToken: await encryptSecret(secret.personalToken, personalTokenContext(uid, secret.secretId)),
     mattermostUserId: secret.mattermostUserId,
     createdAt: secret.createdAt,
     rotatedAt: secret.rotatedAt,
   };
 }
 
-function decodeSecret(row: Row): Stored<UserSecret> {
+interface StoredPersonalToken {
+  readonly value: string;
+  readonly column: "personal_token" | "encrypted_personal_token";
+}
+
+async function upgradePersonalToken(
+  session: PostgresSession,
+  uid: string,
+  secretId: string,
+  plaintext: string,
+  stored: StoredPersonalToken,
+): Promise<Revision | null> {
+  try {
+    const encrypted = await encryptSecret(plaintext, personalTokenContext(uid, secretId));
+    const matchesStored =
+      stored.column === "personal_token"
+        ? "encrypted_personal_token IS NULL AND personal_token = $4::text"
+        : "encrypted_personal_token = $4::text";
+    const rows = await session.execute(
+      `UPDATE $schema.user_secrets SET personal_token = NULL, encrypted_personal_token = $1::text
+        WHERE uid = $2::text AND secret_id = $3::text AND ${matchesStored} RETURNING revision`,
+      [encrypted, uid, secretId, stored.value],
+    );
+    return rows.length === 0 ? null : revisionOf(rows[0]);
+  } catch (error) {
+    session.context.logger.warn("secrets: personal token re-encryption failed", {
+      uid,
+      secretId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
+async function decodeSecret(session: PostgresSession, uid: string, row: Row): Promise<Stored<UserSecret>> {
   const stored = decodeStored<{
     secretId: string;
-    personalToken: string;
+    personalToken: string | undefined;
+    encryptedPersonalToken: string | undefined;
     mattermostUserId: string | null;
     encryptedAccessToken: string | null;
     encryptedRefreshToken: string | null;
@@ -235,15 +277,32 @@ function decodeSecret(row: Row): Stored<UserSecret> {
       revision: stored.revision,
     };
   }
+  let personalToken: string;
+  let storedToken: StoredPersonalToken;
+  let stale: boolean;
+  if (stored.encryptedPersonalToken !== undefined) {
+    const opened = await openSecret(stored.encryptedPersonalToken, personalTokenContext(uid, stored.secretId));
+    personalToken = opened.plaintext;
+    storedToken = { value: stored.encryptedPersonalToken, column: "encrypted_personal_token" };
+    stale = opened.stale;
+  } else if (stored.personalToken !== undefined) {
+    personalToken = stored.personalToken;
+    storedToken = { value: stored.personalToken, column: "personal_token" };
+    stale = true;
+  } else {
+    throw new TypeError(`secrets.get: ${uid}/${stored.secretId} has no personal token`);
+  }
+  const upgradedRevision =
+    stale && !session.transactional ? await upgradePersonalToken(session, uid, stored.secretId, personalToken, storedToken) : null;
   return {
     kind,
     secretId: stored.secretId,
     projectId: (row.project_id as string | null) ?? null,
-    personalToken: stored.personalToken,
+    personalToken,
     mattermostUserId: stored.mattermostUserId,
     createdAt: stored.createdAt,
     rotatedAt: stored.rotatedAt,
-    revision: stored.revision,
+    revision: upgradedRevision ?? stored.revision,
   };
 }
 
@@ -251,7 +310,7 @@ export function createPostgresSecretsRepository(session: PostgresSession): Secre
   return {
     async get(uid, secretId) {
       const row = await selectByKey(session, "secrets.get", { table: SECRETS_TABLE, key: [uid, secretId] });
-      return row === null ? null : decodeSecret(row);
+      return row === null ? null : decodeSecret(session, uid, row);
     },
 
     async list(uid, kind) {
@@ -264,11 +323,13 @@ export function createPostgresSecretsRepository(session: PostgresSession): Secre
               "SELECT * FROM $schema.user_secrets WHERE uid = $1::text AND secret_kind = $2::text ORDER BY secret_id",
               [uid, kind],
             );
-      return rows.map(decodeSecret);
+      const secrets: Stored<UserSecret>[] = [];
+      for (const row of rows) secrets.push(await decodeSecret(session, uid, row));
+      return secrets;
     },
 
     async put(uid, secret) {
-      await insertRecord(session, "secrets.put", SECRETS_TABLE, secretRow(uid, secret), "put");
+      await insertRecord(session, "secrets.put", SECRETS_TABLE, await secretRow(uid, secret), "put");
     },
 
     async delete(uid, secretId) {

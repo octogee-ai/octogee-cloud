@@ -88,6 +88,48 @@ describe("createGceIdentityReviewer", () => {
     });
   });
 
+  it("reuses a positive verification for 30 seconds and verifies again once it expires", async () => {
+    let clock = 1_000;
+    const verify = vi.fn(async () => payload());
+    const reviewer = createGceIdentityReviewer({ ...options, verify, now: () => clock });
+    const token = jwt(payload());
+
+    const first = await reviewer(token);
+    clock += 29_999;
+    const second = await reviewer(token);
+    expect(verify).toHaveBeenCalledTimes(1);
+    expect(second).toEqual(first);
+
+    clock += 1;
+    await reviewer(token);
+    expect(verify).toHaveBeenCalledTimes(2);
+  });
+
+  it("verifies again on a fresh review and never caches a rejection", async () => {
+    const verify = vi.fn(async () => payload());
+    const reviewer = createGceIdentityReviewer({ ...options, verify, now: () => 0 });
+    const token = jwt(payload());
+    await reviewer(token);
+    await reviewer(token, { fresh: true });
+    expect(verify).toHaveBeenCalledTimes(2);
+
+    const rejecting = vi.fn(async () => null);
+    const rejectingReviewer = createGceIdentityReviewer({ ...options, verify: rejecting, now: () => 0 });
+    await rejectingReviewer(token);
+    await rejectingReviewer(token);
+    expect(rejecting).toHaveBeenCalledTimes(2);
+  });
+
+  it("evicts the oldest cached verification at the entry limit", async () => {
+    const verify = vi.fn(async () => payload());
+    const reviewer = createGceIdentityReviewer({ ...options, verify, now: () => 0, cacheMaxEntries: 2 });
+    const tokens = ["a", "b", "c"].map((sig) => `${jwt(payload())}${sig}`);
+    for (const token of tokens) await reviewer(token);
+    await reviewer(tokens[2]);
+    await reviewer(tokens[0]);
+    expect(verify).toHaveBeenCalledTimes(4);
+  });
+
   it("fails closed when verification throws, returns nothing, or the issuer is not Google", async () => {
     expect(await createGceIdentityReviewer({ ...options, verify: async () => { throw new Error("bad sig"); } })("x.y.z")).toEqual({ authenticated: false });
     expect(await createGceIdentityReviewer({ ...options, verify: async () => null })("x.y.z")).toEqual({ authenticated: false });

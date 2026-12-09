@@ -383,12 +383,24 @@ describe("glm-controller chart", () => {
     expect(dep).toMatch(/name:\s*FLEET_OPERATOR_EMAILS\s*\n\s*value:\s*"ada@example\.com,grace@example\.com"/);
   });
 
-  it("passes the operator public key from its Secret only when one is named", () => {
-    expect(findDoc(helmTemplate(), "Deployment", "glm-controller")).not.toContain("FLEET_OPERATOR_PUBLIC_KEY");
+  it("passes the operator public key and token audience only when an operator key Secret is named", () => {
+    const defaultDep = findDoc(helmTemplate(), "Deployment", "glm-controller") ?? "";
+    expect(defaultDep).not.toContain("FLEET_OPERATOR_PUBLIC_KEY");
+    expect(defaultDep).not.toContain("FLEET_OPERATOR_TOKEN_AUDIENCE");
     const dep = findDoc(helmTemplate({ "fleetIdentity.operatorKeySecretName": "fleet-operator-key" }), "Deployment", "glm-controller") ?? "";
     expect(dep).toMatch(
       /name:\s*FLEET_OPERATOR_PUBLIC_KEY\s*\n\s*valueFrom:\s*\n\s*secretKeyRef:\s*\n\s*name:\s*"fleet-operator-key"\s*\n\s*key:\s*public-key/,
     );
+    expect(dep).toMatch(/name:\s*FLEET_OPERATOR_TOKEN_AUDIENCE\s*\n\s*value:\s*"test-central"/);
+    const customAudDep = findDoc(
+      helmTemplate({
+        "fleetIdentity.operatorKeySecretName": "fleet-operator-key",
+        "fleetIdentity.operatorTokenAudience": "prod-fleet",
+      }),
+      "Deployment",
+      "glm-controller",
+    ) ?? "";
+    expect(customAudDep).toMatch(/name:\s*FLEET_OPERATOR_TOKEN_AUDIENCE\s*\n\s*value:\s*"prod-fleet"/);
   });
 
   it("reads the bundled deployment targets and gateway values unless the installation supplies its own", () => {

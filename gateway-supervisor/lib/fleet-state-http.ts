@@ -1,6 +1,6 @@
 import type { Request, RequestHandler, Response } from "express";
 
-import { verifyFleetRequest } from "./fleet-signature.js";
+import { verifyFleetHttpRequest } from "./fleet-signature.js";
 import {
   SIGNATURE_HEADER,
   type FleetStateRequestBody,
@@ -37,7 +37,16 @@ function verifiedBody(
     res.status(400).json({ error: "missing requestId/gatewayId" });
     return null;
   }
-  if (!verifyFleetRequest(deps.publicKey, body.requestId, rawBody, req.header(SIGNATURE_HEADER))) {
+  if (!verifyFleetHttpRequest(
+    deps.publicKey,
+    {
+      method: req.method ?? "",
+      path: req.originalUrl ?? req.path ?? "",
+      jobId: body.requestId,
+      rawBody,
+    },
+    req.header(SIGNATURE_HEADER),
+  )) {
     deps.log(`[fleet-state] ⚠ bad signature requestId=${body.requestId}`);
     res.status(401).json({ error: "invalid signature" });
     return null;

@@ -83,6 +83,9 @@ fleetIdentity:
   # Secret whose public-key entry holds the Ed25519 operator public key. The
   # fleet command line signs short-lived tokens with the matching private key.
   operatorKeySecretName: ""
+  # Expected JWT aud claim for operator-key tokens. When operatorKeySecretName
+  # is set and this is empty, glm-controller defaults to global.deploymentTargetId.
+  operatorTokenAudience: ""
 
 oidc:
   issuer: ""

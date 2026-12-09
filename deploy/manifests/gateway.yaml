@@ -26,8 +26,7 @@ data:
           "enabled": true,
           "baseUrl": "http://mattermost:8065",
           "botToken": { "source": "env", "provider": "default", "id": "MATTERMOST_BOT_TOKEN" },
-          "dmPolicy": "open",
-          "allowFrom": ["*"],
+          "dmPolicy": "pairing",
           "network": { "dangerouslyAllowPrivateNetwork": true }
         }
       }
@@ -70,13 +69,21 @@ spec:
       labels:
         app: gateway
     spec:
+      automountServiceAccountToken: false
       securityContext:
+        runAsNonRoot: true
         runAsUser: 1000
         runAsGroup: 1000
         fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
       initContainers:
         - name: install-mattermost-plugin
           image: ghcr.io/openclaw/openclaw:2026.11.1
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
           command:
             - sh
             - -c
@@ -108,6 +115,10 @@ spec:
       containers:
         - name: gateway
           image: ghcr.io/openclaw/openclaw:2026.11.1
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
           command: ["node", "/app/dist/index.js", "gateway", "run"]
           ports:
             - containerPort: 18789

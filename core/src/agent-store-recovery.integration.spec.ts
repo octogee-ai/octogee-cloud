@@ -51,7 +51,7 @@ describe.skipIf(!dsn)("claimed PostgreSQL source recovery", () => {
       await shared.query(`INSERT INTO ${table("openclaw_schema_meta")} VALUES ('agent', $1)`, [storeId]);
       await shared.query(`CREATE TABLE ${table("session_nodes")} (session_key TEXT PRIMARY KEY, entry_json TEXT)`);
       await shared.query(`INSERT INTO ${table("session_nodes")} VALUES ('history', $1)`, [history]);
-      await transfer(user, "isolated");
+      await transfer(user, { gatewayClass: "isolated", gatewayId: isolatedId });
       const before = await admin.query("SELECT n.oid, r.rolname FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE n.nspname = $1", [schema]);
       let current = true, checks = 0;
       const assertCurrent = vi.fn(async () => {
@@ -60,9 +60,9 @@ describe.skipIf(!dsn)("claimed PostgreSQL source recovery", () => {
       });
       if (scenario === "queued-claim-loss") {
         await blocker.query("BEGIN");
-        await blocker.query("SELECT pg_advisory_xact_lock(hashtextextended('octogee-agent-store-credentials', 0))");
+        await blocker.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`octogee-agent-store-credentials:user:${user.uid}`]);
       }
-      moving = transfer(user, "shared", assertCurrent);
+      moving = transfer(user, { gatewayClass: "shared", gatewayId: sharedId }, assertCurrent);
       void moving.catch(() => {});
       if (scenario === "queued-claim-loss") {
         await waitForQueuedTransfer(admin, applicationName);
@@ -85,7 +85,7 @@ describe.skipIf(!dsn)("claimed PostgreSQL source recovery", () => {
         await expect(shared.query(`SELECT * FROM ${table("session_nodes")}`)).rejects.toMatchObject({ code: "42501" });
         expect(assertCurrent).toHaveBeenCalledTimes(scenario === "queued-claim-loss" ? 1 : 2);
       }
-      const remainingMemberships = await admin.query("SELECT 1 FROM pg_auth_members m JOIN pg_roles parent ON parent.oid = m.roleid JOIN pg_roles member ON member.oid = m.member WHERE member.rolname = $1 AND parent.rolname = $2", [roleFor("shared", scope), fixtureRoles[2]]);
+      const remainingMemberships = await admin.query("SELECT 1 FROM pg_auth_members m JOIN pg_roles parent ON parent.oid = m.roleid JOIN pg_roles member ON member.oid = m.member WHERE member.rolname = $1 AND parent.rolname = $2", [roleFor("shared", `${scope}:${sharedId}`), fixtureRoles[2]]);
       expect(remainingMemberships.rows).toEqual([]);
     } finally {
       await blocker.query("ROLLBACK");
@@ -137,7 +137,7 @@ describe.skipIf(!dsn)("native return PostgreSQL source resume", () => {
       expect((await shared.query(`SELECT store_id FROM ${table("schema_meta")}`)).rows).toEqual([{ store_id: storeId }]);
       const prepareAgentStores = vi.fn(async (gatewayId: string, slug: string) => {
         expect(gatewayId).toBe(sourceId); expect(slug).toBe(user.slug);
-        await transfer(user, "isolated");
+        await transfer(user, { gatewayClass: "isolated", gatewayId });
       });
       const fetch: typeof globalThis.fetch = vi.fn(async () => {
         expect(prepareAgentStores).toHaveBeenCalledOnce();

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { signFleetRequest } from "@octogee/core/fleet-signature";
+import { signFleetHttpRequest } from "@octogee/core/fleet-signature";
 import {
   FLEET_STATE_PATH,
   SIGNATURE_HEADER,
@@ -72,11 +72,17 @@ export async function requestFleetState(input: FleetStateRequest): Promise<Respo
     ...(input.privateProjectCoachSlug ? { privateProjectCoachSlug: input.privateProjectCoachSlug } : {}),
   };
   const rawBody = JSON.stringify(body);
-  return input.fetchImpl(`${input.baseUrl}${FLEET_STATE_PATH}/${input.gatewayId}`, {
+  const path = `${FLEET_STATE_PATH}/${input.gatewayId}`;
+  return input.fetchImpl(`${input.baseUrl}${path}`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      [SIGNATURE_HEADER]: signFleetRequest(input.privateKey, body.requestId, rawBody),
+      [SIGNATURE_HEADER]: signFleetHttpRequest(input.privateKey, {
+        method: "POST",
+        path,
+        jobId: body.requestId,
+        rawBody,
+      }),
     },
     body: rawBody,
     signal: AbortSignal.timeout(input.timeoutMs),

@@ -120,6 +120,15 @@ describe("gateway/openclaw.template.json — standard gateway exec-off posture",
       "conversations_turn",
       "browser",
       "computer",
+      "gateway",
+      "plugins",
+      "secrets",
+      "apply_patch",
+      "code_execution",
+      "sessions",
+      "sessions_create",
+      "sessions_search",
+      "session_project",
     ]);
     expect(template.cron).toEqual({ triggers: { enabled: false } });
     expect(template.plugins.entries["skill-workshop"]).toEqual({

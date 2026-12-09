@@ -29,7 +29,7 @@ spec:
   ingressClassName: {{ $ingressClass }}
   defaultBackend:
     service:
-      name: octogee-api
+      name: octogee-edge-default-backend
       port:
         name: http
 {{- end }}

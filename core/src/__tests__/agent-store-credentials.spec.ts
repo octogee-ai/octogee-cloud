@@ -1,0 +1,236 @@
+import { createHash } from "node:crypto";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+
+type Result = { rows: Record<string, unknown>[]; rowCount: number };
+type Call = { sql: string; params: unknown[] };
+type Responder = (sql: string, params: unknown[]) => Result | undefined;
+
+const state = vi.hoisted(() => ({ calls: [] as Call[], responders: [] as Responder[] }));
+vi.mock("pg", async importOriginal => {
+  const actual = await importOriginal<typeof import("pg")>();
+  const query = async (sql: string, params: unknown[] = []) => {
+    state.calls.push({ sql, params });
+    for (const respond of state.responders) {
+      const result = respond(sql, params);
+      if (result) return result;
+    }
+    return { rows: [], rowCount: 0 };
+  };
+  class Pool {
+    on() {}
+    async connect() { return { query, release() {} }; }
+    query(sql: string, params?: unknown[]) { return query(sql, params); }
+  }
+  class Client {
+    on() {}
+    async connect() {}
+    async end() {}
+    query(sql: string, params?: unknown[]) { return query(sql, params); }
+  }
+  return { ...actual, default: { ...actual.default, Pool, Client } };
+});
+
+import {
+  assertNoUserAgentStores, createAgentStoreCredentialProvisioner, createAgentStoreCredentialRevoker,
+  createAgentStoreOwnershipTransferer, createHeldReturnStoreCustodyVerifier, eraseUserAgentStores,
+} from "../agent-store-credentials.js";
+
+const DB = "agents";
+const ADMIN_DSN = `postgresql://fixture:synthetic@localhost/${DB}`;
+const roleFor = (kind: string, id: string) => `octogee_${kind}_${createHash("sha256").update(id).digest("hex").slice(0, 24)}`;
+const slotRole = (gatewayId: string) => roleFor("shared", `${DB}:${gatewayId}`);
+const builderRole = (uid: string) => roleFor("builder", `${DB}:${uid}`);
+const loginRole = (gatewayId: string) => roleFor("gateway", `${DB}:${gatewayId}`);
+const rows = (...values: Record<string, unknown>[]): Result => ({ rows: values, rowCount: values.length });
+const on = (match: string | ((sql: string, params: unknown[]) => boolean), result: Result | ((params: unknown[]) => Result)) => {
+  state.responders.unshift((sql, params) => {
+    const matched = typeof match === "string" ? sql.includes(match) : match(sql, params);
+    if (!matched) return undefined;
+    return typeof result === "function" ? result(params) : result;
+  });
+};
+const statements = () => state.calls.map(call => call.sql);
+const lockKeys = () => state.calls.filter(call => call.sql.includes("pg_advisory_xact_lock")).map(call => call.params[0]);
+const tryLockKeys = () => state.calls.filter(call => call.sql.includes("pg_try_advisory_xact_lock")).map(call => call.params[0]);
+const current = async () => {};
+
+beforeEach(() => {
+  state.calls = [];
+  state.responders = [];
+  on("SELECT current_user, current_database()", rows({ current_user: "fixture_admin", current_database: DB }));
+  on(sql => sql === "SELECT current_user", rows({ current_user: "fixture_admin" }));
+  on("SELECT 1 FROM pg_roles WHERE rolname = $1", rows({}));
+  on("SELECT rolconnlimit FROM pg_roles", rows({ rolconnlimit: -1 }));
+});
+
+describe("agent-store credential provisioning", () => {
+  it("gives each Shared gateway its own slot owner role instead of one fleet-wide role", async () => {
+    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
+    await provision({ gatewayId: "shared-a", gatewayClass: "shared", token: "token-a" }, current);
+    await provision({ gatewayId: "shared-b", gatewayClass: "shared", token: "token-b" }, current);
+
+    expect(statements()).toContain(`ALTER ROLE "${loginRole("shared-a")}" SET role = '${slotRole("shared-a")}'`);
+    expect(statements()).toContain(`ALTER ROLE "${loginRole("shared-b")}" SET role = '${slotRole("shared-b")}'`);
+    expect(slotRole("shared-a")).not.toBe(slotRole("shared-b"));
+    expect(statements().join("\n")).not.toContain(roleFor("shared", DB));
+  });
+
+  it("locks only the gateway and user it changes", async () => {
+    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
+    await provision({ gatewayId: "isolated-1", gatewayClass: "isolated", token: "token", user: { uid: "uid-1", slug: "alice" } }, current);
+
+    expect(lockKeys().slice(0, 2)).toEqual([
+      "octogee-agent-store-credentials:gateway:isolated-1",
+      "octogee-agent-store-credentials:user:uid-1",
+    ]);
+    expect(statements().join("\n")).not.toContain("hashtextextended('octogee-agent-store-credentials', 0)");
+  });
+
+  it("caps an unlimited gateway login at 16 connections and leaves a held login closed", async () => {
+    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
+    await provision({ gatewayId: "shared-a", gatewayClass: "shared", token: "token" }, current);
+    expect(statements()).toContain(`ALTER ROLE "${loginRole("shared-a")}" CONNECTION LIMIT 16`);
+
+    state.calls = [];
+    on("SELECT rolconnlimit FROM pg_roles", rows({ rolconnlimit: 0 }));
+    await provision({ gatewayId: "shared-a", gatewayClass: "shared", token: "token" }, current);
+    expect(statements().some(sql => sql.includes("CONNECTION LIMIT"))).toBe(false);
+  });
+
+  it("grants database access only when missing, under the shared catalog lock", async () => {
+    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
+    await provision({ gatewayId: "shared-a", gatewayClass: "shared", token: "token" }, current);
+    const grant = statements().indexOf(`GRANT CONNECT, CREATE ON DATABASE "${DB}" TO "${slotRole("shared-a")}"`);
+    expect(grant).toBeGreaterThan(-1);
+    expect(state.calls.slice(0, grant).at(-1)?.params).toEqual(["octogee-agent-store-credentials:shared-catalog"]);
+
+    state.calls = [];
+    on("FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl)", rows({ privilege_type: "CONNECT" }, { privilege_type: "CREATE" }));
+    on(sql => sql.includes("m.inherit_option AND m.set_option"), rows({}));
+    await provision({ gatewayId: "shared-a", gatewayClass: "shared", token: "token" }, current);
+    expect(statements().some(sql => sql.includes("ON DATABASE"))).toBe(false);
+    expect(statements().some(sql => sql.startsWith(`GRANT "${slotRole("shared-a")}" TO "fixture_admin"`))).toBe(false);
+    expect(lockKeys()).not.toContain("octogee-agent-store-credentials:shared-catalog");
+  });
+});
+
+describe("agent-store ownership transfer between slots", () => {
+  const storeId = "6f9619ff-8b86-4d11-b42d-00c04fc964ff";
+  const store = { schema: "agent_alice", agentId: "octogee-alice-coach", storeId };
+  const ownedBy = (owner: string) => {
+    on("SELECT r.rolname, r.rolcanlogin FROM pg_namespace n", rows({ rolname: owner, rolcanlogin: false }));
+    on("SELECT r.rolname FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE n.nspname = $1", rows({ rolname: owner }));
+    on("c.relname IN ('schema_meta', 'openclaw_schema_meta') AND c.relkind = 'r'", rows({ relname: "schema_meta" }, { relname: "openclaw_schema_meta" }));
+    on(`SELECT agent_id FROM "${store.schema}".schema_meta`, rows({ agent_id: store.agentId }));
+    on(`SELECT store, store_id FROM "${store.schema}".openclaw_schema_meta`, rows({ store: "agent", store_id: storeId }));
+  };
+
+  it("moves a user's stores from one Shared slot role to another", async () => {
+    ownedBy(slotRole("shared-a"));
+    const transfer = createAgentStoreOwnershipTransferer(ADMIN_DSN, async () => [store]);
+    await transfer({ uid: "uid-alice", slug: "alice" }, { gatewayClass: "shared", gatewayId: "shared-b" }, current);
+
+    expect(statements()).toContain(`GRANT "${slotRole("shared-a")}" TO "fixture_admin" WITH INHERIT TRUE, SET TRUE`);
+    expect(statements().some(sql => sql.startsWith(`ALTER SCHEMA "${store.schema}" OWNER TO "${slotRole("shared-b")}"`))).toBe(true);
+    expect(lockKeys().slice(0, 2)).toEqual([
+      "octogee-agent-store-credentials:gateway:shared-b",
+      "octogee-agent-store-credentials:user:uid-alice",
+    ]);
+    expect(statements().at(-1)).toBe("COMMIT");
+  });
+
+  it("skips adopting a source slot role the administrator already holds", async () => {
+    ownedBy(slotRole("shared-a"));
+    on((sql, params) => sql.includes("m.inherit_option AND m.set_option") && params[0] === slotRole("shared-a"), rows({}));
+    const transfer = createAgentStoreOwnershipTransferer(ADMIN_DSN, async () => [store]);
+    await transfer({ uid: "uid-alice", slug: "alice" }, { gatewayClass: "shared", gatewayId: "shared-b" }, current);
+
+    expect(statements().some(sql => sql.startsWith(`GRANT "${slotRole("shared-a")}" TO`))).toBe(false);
+    expect(statements().some(sql => sql.startsWith(`ALTER SCHEMA "${store.schema}" OWNER TO "${slotRole("shared-b")}"`))).toBe(true);
+  });
+
+  it("waits on the credential budget for the shared catalog lock and tightens to the relation budget only for store handoff", async () => {
+    ownedBy(builderRole("uid-alice"));
+    const transfer = createAgentStoreOwnershipTransferer(ADMIN_DSN, async () => [store]);
+    await transfer({ uid: "uid-alice", slug: "alice" }, { gatewayClass: "shared", gatewayId: "shared-b" }, current);
+
+    const catalogLock = state.calls.findIndex(call => call.params[0] === "octogee-agent-store-credentials:shared-catalog");
+    const relationBudget = statements().indexOf("SET LOCAL lock_timeout = '2s'");
+    const firstStoreRead = statements().findIndex(sql => sql.startsWith("SELECT r.rolname, r.rolcanlogin FROM pg_namespace n"));
+    expect(statements().indexOf("SET LOCAL lock_timeout = '60s'")).toBeLessThan(catalogLock);
+    expect(catalogLock).toBeGreaterThan(-1);
+    expect(relationBudget).toBeGreaterThan(catalogLock);
+    expect(relationBudget).toBeLessThan(firstStoreRead);
+  });
+
+  it("moves a user's stores from a Shared slot role to the user's isolated owner", async () => {
+    ownedBy(slotRole("shared-a"));
+    const transfer = createAgentStoreOwnershipTransferer(ADMIN_DSN, async () => [store]);
+    await transfer({ uid: "uid-alice", slug: "alice" }, { gatewayClass: "isolated", gatewayId: "isolated-alice" }, current);
+
+    expect(statements().some(sql => sql.startsWith(`ALTER SCHEMA "${store.schema}" OWNER TO "${builderRole("uid-alice")}"`))).toBe(true);
+  });
+
+  it("refuses a store owned by another user's isolated owner", async () => {
+    ownedBy(builderRole("uid-mallory"));
+    const transfer = createAgentStoreOwnershipTransferer(ADMIN_DSN, async () => [store]);
+    await expect(transfer({ uid: "uid-alice", slug: "alice" }, { gatewayClass: "shared", gatewayId: "shared-b" }, current))
+      .rejects.toThrow("Agent-store owner changed");
+    expect(statements().at(-1)).toBe("ROLLBACK");
+  });
+});
+
+describe("held return store custody", () => {
+  it("excludes the destination slot role and try-locks only the move's subjects", async () => {
+    on("pg_try_advisory_xact_lock", rows({ acquired: true }));
+    on("WITH roles AS", rows({ found: 1, source_owns: true, target_grants: false, target_locks: false, target_sessions: false }));
+    const verify = createHeldReturnStoreCustodyVerifier(ADMIN_DSN, { serializeCredentialChanges: true });
+    await verify({ uid: "uid-alice", sourceGatewayId: "isolated-alice", targetGatewayId: "shared-t", schemas: ["agent_alice"] });
+
+    const custody = state.calls.find(call => call.sql.includes("WITH roles AS"))!;
+    expect(custody.params.slice(0, 4)).toEqual([loginRole("isolated-alice"), loginRole("shared-t"), builderRole("uid-alice"), slotRole("shared-t")]);
+    expect(custody.sql).toContain("LEFT JOIN pg_roles shared ON shared.rolname = $4");
+    expect(tryLockKeys()).toEqual([
+      "octogee-agent-store-credentials:gateway:isolated-alice",
+      "octogee-agent-store-credentials:gateway:shared-t",
+      "octogee-agent-store-credentials:user:uid-alice",
+    ]);
+  });
+});
+
+describe("agent-store credential retirement", () => {
+  it("revokes database CREATE from the retired gateway's own slot role", async () => {
+    on("SELECT oid FROM pg_roles WHERE rolname = $1", rows({ oid: 42 }));
+    on((sql, params) => sql.includes("aclexplode(d.datacl)") && params[0] === slotRole("shared-a"), rows({ privilege_type: "CONNECT" }, { privilege_type: "CREATE" }));
+    const revoke = createAgentStoreCredentialRevoker(ADMIN_DSN);
+    await revoke("shared-a", current);
+
+    expect(statements()).toContain(`REVOKE CREATE ON DATABASE "${DB}" FROM "${slotRole("shared-a")}"`);
+    expect(lockKeys()).toEqual(["octogee-agent-store-credentials:gateway:shared-a", "octogee-agent-store-credentials:shared-catalog"]);
+  });
+});
+
+describe("agent-store erasure across Shared slots", () => {
+  it("ignores another user's agent store held by a Shared slot role", async () => {
+    on("SELECT n.nspname, r.rolname FROM pg_namespace n", rows({ nspname: "agent_bob", rolname: slotRole("shared-a") }));
+    on("c.relname = 'schema_meta' AND c.relkind = 'r'", rows({}));
+    on(`SELECT agent_id FROM "agent_bob".schema_meta`, rows({ agent_id: "octogee-bob-coach" }));
+    await expect(assertNoUserAgentStores(ADMIN_DSN, { uid: "uid-alice", slug: "alice" })).resolves.toBeUndefined();
+
+    on(`SELECT agent_id FROM "agent_bob".schema_meta`, rows({ agent_id: "octogee-alice-coach" }));
+    await expect(assertNoUserAgentStores(ADMIN_DSN, { uid: "uid-alice", slug: "alice" })).rejects.toThrow("PostgreSQL agent stores remain");
+  });
+
+  it("revokes database CREATE from the erased user's owner once no live login uses it", async () => {
+    on((sql, params) => sql.includes("aclexplode(d.datacl)") && params[0] === builderRole("uid-alice"), rows({ privilege_type: "CREATE" }));
+    const custody = { assertCurrent: current, assertWritersStopped: async () => [], bindTargets: async () => [] };
+    await eraseUserAgentStores(ADMIN_DSN, { uid: "uid-alice", slug: "alice" }, custody);
+    expect(statements()).toContain(`REVOKE CREATE ON DATABASE "${DB}" FROM "${builderRole("uid-alice")}"`);
+    expect(lockKeys()).toEqual(["octogee-agent-store-credentials:user:uid-alice", "octogee-agent-store-credentials:shared-catalog"]);
+
+    state.calls = [];
+    on("WITH RECURSIVE members(oid)", rows({ rolname: loginRole("isolated-alice") }));
+    await eraseUserAgentStores(ADMIN_DSN, { uid: "uid-alice", slug: "alice" }, custody);
+    expect(statements().some(sql => sql.includes("ON DATABASE"))).toBe(false);
+  });
+});

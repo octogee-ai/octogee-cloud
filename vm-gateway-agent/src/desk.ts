@@ -6,6 +6,7 @@ import { brokerFailure, brokerPost, type BrokerClientDeps } from "./broker.js";
 import type { HomeScope } from "./home-checkpoint.js";
 
 export const DESKTOP_CONTROL_URL = "http://127.0.0.1:7777";
+export const DESKTOP_CONTROL_SECRET_FILE = "/run/octogee-desktop-control/secret";
 const DESKTOP_STYLE_FILE = ".config/omarchy/octogee-desktop-style";
 const CURRENT_THEME_FILE = ".local/state/omarchy/current/theme.name";
 const OCTOGEE_THEME_COLORS = ".config/omarchy/themes/octogee/colors.toml";
@@ -25,6 +26,7 @@ export interface DeskDeps extends BrokerClientDeps {
   fs: DeskFs;
   log: (msg: string) => void;
   controlUrl?: string;
+  controlSecretFile?: string;
 }
 
 interface DeskFile extends FleetBrokerConfiguredUserDesk {
@@ -62,9 +64,16 @@ async function writeOwned(deps: DeskDeps, path: string, content: string): Promis
 }
 
 async function control(deps: DeskDeps, method: "GET" | "POST", path: string, body?: Record<string, unknown>): Promise<Response> {
+  const headers: Record<string, string> = {};
+  if (body) {
+    const secret = (await deps.fs.readFile(deps.controlSecretFile ?? DESKTOP_CONTROL_SECRET_FILE))?.trim();
+    if (!secret) throw new Error("desktop control secret is unavailable");
+    headers["content-type"] = "application/json";
+    headers["x-octogee-control-secret"] = secret;
+  }
   return deps.fetchImpl(`${deps.controlUrl ?? DESKTOP_CONTROL_URL}${path}`, {
     method,
-    ...(body ? { headers: { "content-type": "application/json" }, body: JSON.stringify(body) } : {}),
+    ...(body ? { headers, body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
   });
 }

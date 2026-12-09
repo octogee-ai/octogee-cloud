@@ -52,14 +52,20 @@ export function createOperatorKeyIdentityProvider(options) {
     return {
         issuers: [OPERATOR_KEY_ISSUER],
         verifyBearer: async (token) => {
-            const subject = verifyOperatorToken(token, key, now());
+            const subject = verifyOperatorToken(token, key, now(), {
+                ...("audience" in options ? { audience: options.audience } : {}),
+                ...(options.env !== undefined ? { env: options.env } : {}),
+                ...(options.allowUnboundAudience !== undefined
+                    ? { allowUnboundAudience: options.allowUnboundAudience }
+                    : {}),
+            });
             return { ownerId: `operator:${subject}`, email: null, operator: true, operatorOnly: true };
         },
     };
 }
 export function operatorKeyIdentityFromEnvironment(env) {
     const publicKey = env.FLEET_OPERATOR_PUBLIC_KEY?.trim() ?? "";
-    return publicKey === "" ? null : createOperatorKeyIdentityProvider({ publicKey });
+    return publicKey === "" ? null : createOperatorKeyIdentityProvider({ publicKey, env });
 }
 export function googleIdentityFromEnvironment(env) {
     const audience = env.FLEET_GOOGLE_CLIENT_ID?.trim() ?? "";

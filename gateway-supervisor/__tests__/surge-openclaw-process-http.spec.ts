@@ -1,6 +1,6 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 
-import { gatewayScopedJobId, signFleetRequest } from "../lib/fleet-signature.js";
+import { gatewayScopedJobId, signFleetHttpRequest } from "../lib/fleet-signature.js";
 import {
   createHoldSurgeOpenClawHandler,
   createResumeSurgeOpenClawHandler,
@@ -14,8 +14,8 @@ const PUBLIC_KEY = FLEET_KEY_PAIR.publicKey;
 const GATEWAY_ID = "user-fixture-test";
 
 // The fleet controller scopes each pod-addressed signature to the gateway it addresses.
-function signForPod(jobId: string, rawBody: string, gatewayId: string = GATEWAY_ID): string {
-  return signFleetRequest(PRIVATE_KEY, gatewayScopedJobId(jobId, gatewayId), rawBody);
+function signForPod(jobId: string, rawBody: string, gatewayId: string = GATEWAY_ID, path = `/surge-openclaw/${gatewayId}`): string {
+  return signFleetHttpRequest(PRIVATE_KEY, { method: "POST", path, jobId: gatewayScopedJobId(jobId, gatewayId), rawBody });
 }
 
 function response() {
@@ -31,9 +31,11 @@ function response() {
   };
 }
 
-function request(body: Record<string, unknown>, signature?: string, pathGatewayId = GATEWAY_ID) {
+function request(body: Record<string, unknown>, signature?: string, pathGatewayId = GATEWAY_ID, path = `/surge-openclaw/${pathGatewayId}`) {
   const rawBody = JSON.stringify(body);
   return {
+    method: "POST",
+    originalUrl: path,
     rawBody,
     params: { gatewayId: pathGatewayId },
     header: (name: string) => name.toLowerCase() === SIGNATURE_HEADER.toLowerCase() ? signature : undefined,

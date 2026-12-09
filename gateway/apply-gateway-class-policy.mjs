@@ -47,6 +47,61 @@ export const USER_CODE_DENIED_TOOLS = [
   "conversations_turn",
   "browser",
   "computer",
+  "gateway",
+  "plugins",
+  "secrets",
+  "apply_patch",
+  "code_execution",
+  "sessions",
+  "sessions_create",
+  "sessions_search",
+  "session_project",
+];
+const SHARED_COACH_CORE_TOOLS = [
+  "decision_evaluate",
+  "ls",
+  "read",
+  "write",
+  "edit",
+  "web_search",
+  "web_fetch",
+  "x_search",
+  "memory_search",
+  "memory_get",
+  "personal_instructions",
+  "presence",
+  "sessions_list",
+  "sessions_history",
+  "sessions_send",
+  "agents_wait",
+  "sessions_yield",
+  "session_status",
+  "suggest_task",
+  "dismiss_task",
+  "screen",
+  "theme",
+  "dashboard",
+  "portal",
+  "github_identity_status",
+  "github_publish",
+  "get_goal",
+  "create_goal",
+  "update_goal",
+  "progress_card",
+  "ask_user",
+  "skills_search",
+  "skills_read",
+  "view_image",
+  "image_generate",
+  "music_generate",
+  "video_generate",
+];
+export const SHARED_COACH_ALLOWED_TOOLS = [
+  ...SHARED_COACH_CORE_TOOLS,
+  ...OCTOGEE_WORKFLOW_TOOLS,
+];
+export const SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS = [
+  "session_status",
 ];
 export const USER_STRUCTURED_AVAILABLE_TOOLS = [
   "automations",
@@ -86,7 +141,6 @@ const PROJECT_AGENT_ALLOWED_TOOLS = [
   "ls",
   "write",
   "edit",
-  "apply_patch",
   "web_search",
   "web_fetch",
   "brave_search",
@@ -142,6 +196,15 @@ const PROJECT_AGENT_DENIED_TOOLS = [
   "conversations_turn",
   "browser",
   "computer",
+  "gateway",
+  "plugins",
+  "secrets",
+  "apply_patch",
+  "code_execution",
+  "sessions",
+  "sessions_create",
+  "sessions_search",
+  "session_project",
 ];
 export const USER_APPROVED_PLUGINS = [
   "mattermost",
@@ -443,9 +506,9 @@ function convergePlatformCapabilities(config, isolated) {
   if (isolated) {
     addIsolatedToolCapabilities(config, [...OCTOGEE_WORKFLOW_TOOLS, "memory_search", "memory_get"]);
   } else {
-    config.tools.profile = "coding";
-    delete config.tools.allow;
-    config.tools.alsoAllow = [...OCTOGEE_WORKFLOW_TOOLS];
+    delete config.tools.profile;
+    config.tools.allow = [...SHARED_COACH_ALLOWED_TOOLS];
+    delete config.tools.alsoAllow;
   }
   for (const id of PLATFORM_CAPABILITY_PLUGINS) enablePlatformPlugin(config, id, isolated);
 }
@@ -473,7 +536,7 @@ function restrictSessionVisibility(config) {
 
 function disableUserConfigMutation(config) {
   config.commands ??= {};
-  for (const command of ["bash", "config", "mcp", "plugins", "debug"]) {
+  for (const command of ["bash", "config", "mcp", "plugins", "debug", "restart"]) {
     config.commands[command] = false;
   }
   delete config.commands.ownerAllowFrom;
@@ -490,8 +553,8 @@ function userAgentLane(agentId) {
 function userAgentToolProjection(lane, currentDeny) {
   if (lane === "coach") {
     return {
-      profile: "coding",
-      alsoAllow: [...OCTOGEE_WORKFLOW_TOOLS],
+      profile: undefined,
+      allow: [...SHARED_COACH_ALLOWED_TOOLS],
       deny: addTools(
         removeTools(currentDeny, USER_STRUCTURED_AVAILABLE_TOOLS),
         USER_CODE_DENIED_TOOLS,
@@ -500,14 +563,14 @@ function userAgentToolProjection(lane, currentDeny) {
   }
   if (lane === "project") {
     return {
-      profile: "minimal",
-      alsoAllow: [...PROJECT_AGENT_ALLOWED_TOOLS],
+      profile: undefined,
+      allow: [...PROJECT_AGENT_ALLOWED_TOOLS],
       deny: [...PROJECT_AGENT_DENIED_TOOLS],
     };
   }
   return {
     profile: "minimal",
-    alsoAllow: [],
+    allow: [...SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS],
     deny: addTools(currentDeny, USER_CODE_DENIED_TOOLS),
   };
 }
@@ -517,11 +580,12 @@ function projectUserAgentTools(config, entry, agentId) {
   entry.tools.fs ??= {};
   entry.tools.fs.workspaceOnly = true;
   const projected = userAgentToolProjection(userAgentLane(agentId), entry.tools.deny);
-  entry.tools.profile = projected.profile;
-  entry.tools.alsoAllow = projected.alsoAllow;
+  if (projected.profile === undefined) delete entry.tools.profile;
+  else entry.tools.profile = projected.profile;
+  entry.tools.allow = projected.allow;
+  delete entry.tools.alsoAllow;
   entry.tools.deny = projected.deny;
   entry.tools.toolsBySender = userToolsBySender(config, agentId);
-  delete entry.tools.allow;
 }
 
 function forceUserWorkspaceOnly(config) {

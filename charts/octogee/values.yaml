@@ -123,7 +123,7 @@ mattermost:
   # Space-separated origins allowed to call MM cross-origin (REST + WS).
   # Required for browser-direct access from an app origin to the Mattermost host.
   allowedCorsOrigins: ""
-  serviceAccountName: octogee-gateway
+  serviceAccountName: mattermost
   pvc:
     size: 20Gi
     storageClass: standard-rwo
@@ -217,8 +217,10 @@ gitea:
       service:
         DISABLE_REGISTRATION: "true"
         REQUIRE_SIGNIN_VIEW: "true"
+      actions:
+        ENABLED: "false"
       metrics:
-        ENABLED: "true"
+        ENABLED: "false"
   service:
     http:
       annotations: {}
@@ -319,6 +321,7 @@ networkPolicy:
   nodeLocalDnsCidr: 169.254.20.10/32
   controlPlaneCidr: ""
   privateServicesCidr: ""
+  serviceCidr: ""
 
 projectRunner:
   apiServerEgressCidrs: []

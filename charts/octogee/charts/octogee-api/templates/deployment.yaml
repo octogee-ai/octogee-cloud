@@ -44,6 +44,7 @@ spec:
           imagePullPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
           lifecycle:
@@ -249,6 +250,8 @@ spec:
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
             - name: octogee-api-sa-token
               mountPath: /var/run/secrets/octogee-api
               readOnly: true
@@ -269,6 +272,8 @@ spec:
             {{- toYaml . | nindent 12 }}
             {{- end }}
       volumes:
+        - name: tmp
+          emptyDir: {}
         - name: octogee-api-sa-token
           projected:
             sources:

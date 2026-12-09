@@ -1,4 +1,5 @@
 import express from "express";
+import rateLimit from "express-rate-limit";
 import { EventEmitter } from "node:events";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
@@ -1426,3 +1427,54 @@ it.each(["/internal/fleet/npm-registry-credentials", "/internal/connectors/githu
     expect(responses.map(response => response.status)).toEqual([200, 403]);
   },
 );
+
+it("admits glm-controller KSA actor only on /internal/model-keys/issue and /internal/model-keys/revoke", async () => {
+  const a = express();
+  a.use(express.json());
+  a.use(rateLimit({ windowMs: 60_000, limit: 1000 }));
+  a.use((req, _res, next) => {
+    req.boundTenant = { kind: "platform", actor: "glm-controller" };
+    next();
+  });
+  const enforcement = createTenantEnforcementMiddleware({
+    readFlowGateway: flowGateways(),
+    store: fixtureStore({ users: {} }),
+    productRoutes: NO_PRODUCT_TENANT_ROUTES,
+    onDenied: async () => undefined,
+  });
+  a.post("/internal/model-keys/issue", enforcement, (_req, res) => res.status(200).json({ ok: true }));
+  a.post("/internal/model-keys/revoke", enforcement, (_req, res) => res.status(200).json({ ok: true }));
+  a.post("/internal/fleet/assigned-users", enforcement, (_req, res) => res.status(200).json({ ok: true }));
+
+  expect((await request(a).post("/internal/model-keys/issue").send({})).status).toBe(200);
+  expect((await request(a).post("/internal/model-keys/revoke").send({})).status).toBe(200);
+  expect((await request(a).post("/internal/fleet/assigned-users").send({})).status).toBe(403);
+});
+
+it("denies a registered gateway KSA on core platform-only routes even when the body names its own gatewayId", async () => {
+  const a = express();
+  a.use(express.json());
+  a.use(rateLimit({ windowMs: 60_000, limit: 1000 }));
+  a.use((req, _res, next) => {
+    req.boundTenant = { kind: "gateway", gatewayId: "b-alice", ownerUid: "alice", saName: "octogee-gw-b-alice", podName: "octogee-gw-b-alice-0", podUid: "pod-1" };
+    next();
+  });
+  const enforcement = createTenantEnforcementMiddleware({
+    readFlowGateway: flowGateways(),
+    store: fixtureStore({ users: {} }),
+    productRoutes: NO_PRODUCT_TENANT_ROUTES,
+    onDenied: async () => undefined,
+  });
+  for (const path of [
+    "/internal/model-keys/issue",
+    "/internal/model-keys/revoke",
+    "/internal/chat-artifacts",
+    "/internal/chat-artifacts/job-1",
+    "/internal/fleet/npm-cache-authorize",
+  ]) {
+    a.post(path, enforcement, (_req, res) => res.status(200).json({ ok: true }));
+    const res = await request(a).post(path).send({ gatewayId: "b-alice" });
+    expect(res.status, path).toBe(403);
+    expect(res.body.error, path).toContain("route is platform-only");
+  }
+});

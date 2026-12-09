@@ -40,6 +40,7 @@ export interface IssueModelBrokerTokenInput {
     secretName: string;
     pointerKey?: string;
     skipPointer?: boolean;
+    preservePreviousOnReissue?: boolean;
     ttlSeconds?: number | null;
     limits?: Partial<ModelBrokerTokenLimits> | null;
     policy?: Partial<ModelBrokerTokenPolicy> | null;
@@ -53,6 +54,12 @@ export interface RevokeModelBrokerTokenInput {
     provider: ModelBrokerProvider;
     secretName: string;
     pointerKey?: string;
+    now?: number;
+}
+export interface RevokeOwnerGatewayTokensInput {
+    ownerUid: string;
+    gatewayId?: string;
+    excludeGatewayId?: string;
     now?: number;
 }
 export type ModelBrokerTokenLookup = {
@@ -75,7 +82,38 @@ export interface ModelBrokerTokenStore {
     revokeGatewayToken(input: RevokeModelBrokerTokenInput): Promise<{
         revoked: boolean;
     }>;
+    revokeOwnerGatewayTokens?(input: RevokeOwnerGatewayTokensInput): Promise<{
+        revokedCount: number;
+    }>;
     lookupToken(token: string, now?: number): Promise<ModelBrokerTokenLookup>;
+    lookupTokenUncached?(token: string, now?: number): Promise<ModelBrokerTokenLookup>;
+    hasValidCachedToken?(token: string, now?: number): boolean;
+    invalidateToken?(token: string): void;
+    invalidateTokenHash?(tokenHash: string): void;
+}
+export interface Sha256TtlLruCacheOptions {
+    ttlMs?: number;
+    maxEntries?: number;
+    now?: () => number;
+}
+export declare class Sha256TtlLruCache<V> {
+    private readonly ttlMs;
+    private readonly maxEntries;
+    private readonly now;
+    private readonly entries;
+    constructor(options?: Sha256TtlLruCacheOptions);
+    static hashKey(rawKey: string): string;
+    get size(): number;
+    hasRawKeyStored(rawKey: string): boolean;
+    get(rawKey: string, nowMs?: number): V | undefined;
+    getByHash(hash: string, nowMs?: number): V | undefined;
+    set(rawKey: string, value: V, nowMs?: number): string;
+    setByHash(hash: string, value: V, nowMs?: number): void;
+    delete(rawKey: string): boolean;
+    deleteByHash(hash: string): boolean;
+    deleteWhere(predicate: (value: V, hash: string) => boolean): number;
+    clear(): void;
+    private evict;
 }
 export declare function hashModelBrokerToken(token: string): string;
 export declare function normalizeModelBrokerTokenLimits(limits: Partial<ModelBrokerTokenLimits> | null | undefined): ModelBrokerTokenLimits;
@@ -93,6 +131,18 @@ export declare class InMemoryModelBrokerTokenStore implements ModelBrokerTokenSt
     revokeGatewayToken(input: RevokeModelBrokerTokenInput): Promise<{
         revoked: boolean;
     }>;
+    revokeOwnerGatewayTokens(input: RevokeOwnerGatewayTokensInput): Promise<{
+        revokedCount: number;
+    }>;
     lookupToken(token: string, now?: number): Promise<ModelBrokerTokenLookup>;
 }
 export declare function createModelBrokerTokenStore(state: PlatformStateStore): ModelBrokerTokenStore;
+export interface CachedModelBrokerTokenStore extends ModelBrokerTokenStore {
+    lookupTokenUncached(token: string, now?: number): Promise<ModelBrokerTokenLookup>;
+    hasValidCachedToken(token: string, now?: number): boolean;
+    invalidateToken(token: string): void;
+    invalidateTokenHash(tokenHash: string): void;
+    invalidateOwner(ownerUid: string): void;
+    clearCache(): void;
+}
+export declare function createCachedModelBrokerTokenStore(store: ModelBrokerTokenStore, options?: Sha256TtlLruCacheOptions): CachedModelBrokerTokenStore;

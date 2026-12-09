@@ -31,9 +31,9 @@ allowedCorsOrigins: ""
 # surfaces the 404 even though the app renders no preview either way.
 # Default true so the env var is authoritative and pods regenerate
 # config.json from env on every restart (config/ is emptyDir).
-enableLinkPreviews: true
+enableLinkPreviews: false
 
-serviceAccountName: octogee-gateway
+serviceAccountName: mattermost
 
 pvc:
   size: 20Gi

@@ -7,7 +7,7 @@ import {
   type PrepareRsyncImportResponse,
   type SchedulerMigrationResult,
 } from "@octogee/shared/types/fleet-controller";
-import { gatewayScopedJobId, signFleetRequest } from "@octogee/core/fleet-signature";
+import { gatewayScopedJobId, signFleetHttpRequest } from "@octogee/core/fleet-signature";
 import { isValidUsername } from "@octogee/shared/types/identity";
 import { describeFleetStateRejection, requestFleetState } from "./fleet-state-client.js";
 import { parseFleetStateResponse, type GatewayFleetState } from "./gateway-heartbeat-poller.js";
@@ -307,20 +307,22 @@ function postSignedViaHttp(opts: SignedPodRequestOptions): Promise<Record<string
       if (error) reject(error);
       else resolve(value!);
     };
+    const requestPath = `/${opts.path}/${encodeURIComponent(opts.gatewayId)}`;
     const req = opts.request({
       hostname: opts.pod.podIP,
       port: 3003,
-      path: `/${opts.path}/${encodeURIComponent(opts.gatewayId)}`,
+      path: requestPath,
       method: "POST",
       agent: false,
       headers: {
         "content-type": "application/json",
         "content-length": Buffer.byteLength(rawBody),
-        [SIGNATURE_HEADER]: signFleetRequest(
-          opts.privateKey,
-          gatewayScopedJobId(opts.operationId, opts.gatewayId),
+        [SIGNATURE_HEADER]: signFleetHttpRequest(opts.privateKey, {
+          method: "POST",
+          path: requestPath,
+          jobId: gatewayScopedJobId(opts.operationId, opts.gatewayId),
           rawBody,
-        ),
+        }),
       },
     }, (res) => {
       let text = "";
@@ -380,17 +382,19 @@ async function postSigned(
     });
   }
   const rawBody = JSON.stringify(opts.body);
+  const requestPath = `/${opts.path}/${encodeURIComponent(opts.gatewayId)}`;
   const response = await opts.fetch(
-    `${podBaseUrl(opts.pod)}/${opts.path}/${encodeURIComponent(opts.gatewayId)}`,
+    `${podBaseUrl(opts.pod)}${requestPath}`,
     {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        [SIGNATURE_HEADER]: signFleetRequest(
-          opts.privateKey,
-          gatewayScopedJobId(opts.operationId, opts.gatewayId),
+        [SIGNATURE_HEADER]: signFleetHttpRequest(opts.privateKey, {
+          method: "POST",
+          path: requestPath,
+          jobId: gatewayScopedJobId(opts.operationId, opts.gatewayId),
           rawBody,
-        ),
+        }),
       },
       body: rawBody,
       signal: AbortSignal.timeout(opts.timeoutMs ?? SURGE_POD_CONTROL_TIMEOUT_MS),

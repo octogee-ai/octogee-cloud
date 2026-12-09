@@ -95,6 +95,9 @@ function platformBindingAuthorized(bound: PlatformBinding, path: string, product
   if (bound.actor === "product-api") {
     return matchesPolicyRoute(path, "/internal/platform");
   }
+  if (bound.actor === "glm-controller") {
+    return path === "/internal/model-keys/issue" || path === "/internal/model-keys/revoke";
+  }
   return false;
 }
 
@@ -291,9 +294,18 @@ function routeRequiresTargetUser(req: Request, productRoutes: ProductTenantRoute
   return productRoutes.userTargetedRoutes.includes(normalizeTenantPolicyPath(req.path));
 }
 
+const CORE_PLATFORM_ONLY_ROUTES = new Set([
+  "/internal/model-keys/issue",
+  "/internal/model-keys/revoke",
+  "/internal/fleet/npm-cache-authorize",
+]);
+
 function routeIsPlatformOnly(req: Request, productRoutes: ProductTenantRoutes): boolean {
-  return matchesPolicyRoute(req.path, "/internal/platform") ||
-    productRoutes.platformOnlyRoutes.some((entry) => matchesPolicyRoute(req.path, entry));
+  const normalized = normalizeTenantPolicyPath(req.path);
+  return CORE_PLATFORM_ONLY_ROUTES.has(normalized)
+    || matchesPolicyRoute(req.path, "/internal/chat-artifacts")
+    || matchesPolicyRoute(req.path, "/internal/platform")
+    || productRoutes.platformOnlyRoutes.some((entry) => matchesPolicyRoute(req.path, entry));
 }
 
 async function slugAllowedForRequest(

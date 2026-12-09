@@ -17,9 +17,15 @@ for _ in $(seq 1 60); do meta instance/id >/dev/null 2>&1 && break; sleep 2; don
 iptables -C OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT 2>/dev/null \
   || iptables -I OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT
 
-/usr/local/bin/octo-gateway-firewall
+CLUSTER_POD_CIDR="$(attr cluster-pod-cidr)"
+OCTO_CLUSTER_POD_CIDR="$CLUSTER_POD_CIDR" /usr/local/bin/octo-gateway-firewall
 
-install -d -m 0755 "$STATE_ROOT" "$STATE_ROOT/volumes" "$STATE_ROOT/tokens"
+/usr/local/bin/octo-desktop-control-secret
+
+install -d -m 0755 "$STATE_ROOT" "$STATE_ROOT/volumes"
+install -d -m 0700 "$STATE_ROOT/tokens"
+chmod 0700 "$STATE_ROOT/tokens"
+find "$STATE_ROOT/tokens" -type f -exec chmod 0600 {} + 2>/dev/null || true
 
 # Metadata is re-read on every poll: the assignment arrives through
 # instances.setMetadata on a running pool member, never through a reboot.
@@ -85,6 +91,7 @@ docker run --rm --name octo-gateway-agent \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$STATE_ROOT:$STATE_ROOT" \
   -v /run/octogee-desktop:/run/octogee-desktop \
+  -v /run/octogee-desktop-control:/run/octogee-desktop-control:ro \
   -e GATEWAY_ID="$GATEWAY_ID" \
   -e OCTOGEE_API_URL="$OCTOGEE_API_URL" \
   -e VM_STATE_ROOT="$STATE_ROOT" \

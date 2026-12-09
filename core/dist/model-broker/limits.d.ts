@@ -42,14 +42,16 @@ export interface LiveOwnerGrantInput {
     now: number;
 }
 export type LiveOwnerGrantResolver = (input: LiveOwnerGrantInput) => Promise<OwnerModelBrokerGrant>;
-export type CachedOwnerGrantResolver = LiveOwnerGrantResolver & {
+export interface CachedOwnerModelBrokerGrantResolver extends LiveOwnerGrantResolver {
+    invalidate(gatewayId: string, ownerUid?: string | null): void;
     invalidateOwner(ownerUid: string): void;
     clear(): void;
-};
+}
+export type CachedOwnerGrantResolver = CachedOwnerModelBrokerGrantResolver;
 export declare function createCachedOwnerModelBrokerGrantResolver(opts: ModelBrokerGrantReaders & {
     rails: ModelBrokerRailRegistry;
     defaults?: Partial<ModelBrokerTokenLimits> | null;
     ttlMs?: number;
     maxEntries?: number;
     log?: (msg: string, fields?: Record<string, unknown>) => void;
-}): CachedOwnerGrantResolver;
+}): CachedOwnerModelBrokerGrantResolver;

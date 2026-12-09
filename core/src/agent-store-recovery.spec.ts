@@ -35,7 +35,7 @@ describe("agent-store ownership transaction recovery authority", () => {
     let current = true;
     const assertCurrent = vi.fn(async () => { if (!current) throw new Error("recovery claim replaced"); });
     const transfer = createAgentStoreOwnershipTransferer("postgresql://fixture:synthetic@localhost/fixture", async () => []);
-    const moving = transfer({ uid: "uid-alice", slug: "alice" }, "shared", assertCurrent);
+    const moving = transfer({ uid: "uid-alice", slug: "alice" }, { gatewayClass: "shared", gatewayId: "shared-a" }, assertCurrent);
     void moving.catch(() => {});
     await waiting;
     expect(assertCurrent).not.toHaveBeenCalled();
@@ -59,7 +59,7 @@ describe("agent-store ownership transaction recovery authority", () => {
       }
     });
     const transfer = createAgentStoreOwnershipTransferer("postgresql://fixture:synthetic@localhost/fixture", async () => []);
-    const moving = transfer({ uid: "uid-alice", slug: "alice" }, "shared", assertCurrent);
+    const moving = transfer({ uid: "uid-alice", slug: "alice" }, { gatewayClass: "shared", gatewayId: "shared-a" }, assertCurrent);
     if (scenario === "commit") { await moving; expect(state.commands.at(-1)).toBe("COMMIT"); }
     else { await expect(moving).rejects.toThrow("recovery claim replaced before commit"); expect(state.commands.at(-1)).toBe("ROLLBACK"); }
     expect(assertCurrent).toHaveBeenCalledTimes(2);

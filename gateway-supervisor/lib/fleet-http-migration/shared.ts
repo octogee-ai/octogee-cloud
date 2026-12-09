@@ -22,7 +22,7 @@ import { isValidUsername } from "@octogee/shared/types/identity";
 import type { OpenMigrationTlsEndpoint } from "../migration-rsync-tls.js";
 import type { OpenClawCommand } from "../openclaw-cli.js";
 import { upgradeImportedAgentStores } from "../openclaw-import-upgrade.js";
-import { gatewayScopedJobId, verifyFleetRequest } from "../fleet-signature.js";
+import { gatewayScopedJobId, verifyFleetHttpRequest } from "../fleet-signature.js";
 import { rejectMisaddressedGateway } from "../fleet-gateway-path.js";
 import type { UserLifecycleAdapter } from "../user-lifecycle.js";
 import { withUserRemoval } from "../user-removal-exclusion.js";
@@ -224,6 +224,10 @@ function rejectInvalidSlug(slug: string, res: Response): boolean {
   return false;
 }
 
+function requestPathForSignature(req: Request): string {
+  return req.originalUrl ?? req.path ?? "";
+}
+
 export function parseAndVerifyJsonBody<T extends MigrationRequestBody>(
   req: Request,
   res: Response,
@@ -245,13 +249,15 @@ export function parseAndVerifyJsonBody<T extends MigrationRequestBody>(
   }
   if (rejectInvalidSlug(body.slug, res)) return null;
 
-  const sigHeader = req.header(SIGNATURE_HEADER);
-
-const sigValid = verifyFleetRequest(
+  const sigValid = verifyFleetHttpRequest(
     deps.publicKey,
-    scopeJobId(body.migrationId, deps.gatewayId),
-    rawBody,
-    sigHeader ?? undefined,
+    {
+      method: req.method ?? "",
+      path: requestPathForSignature(req),
+      jobId: scopeJobId(body.migrationId, deps.gatewayId),
+      rawBody,
+    },
+    req.header(SIGNATURE_HEADER) ?? undefined,
   );
   if (!sigValid) {
     log(`[migration-http] 🔴 bad signature migrationId=${body.migrationId} slug=${body.slug}`, { status: "failed" });

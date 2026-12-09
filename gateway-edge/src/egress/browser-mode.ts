@@ -1,4 +1,7 @@
 import type { GatewayEgressMode } from "@octogee/shared/types/glm";
+import { buildDesktopControlHeaders, DEFAULT_DESKTOP_CONTROL_SECRET_FILE } from "../lib/desktop-control-secret.js";
+
+export { DEFAULT_DESKTOP_CONTROL_SECRET_FILE };
 
 export interface BrowserModeSync {
   apply(mode: GatewayEgressMode): void;
@@ -80,11 +83,17 @@ export function createBrowserModeSync(options: BrowserModeSyncOptions): BrowserM
 
 const CONTROL_TIMEOUT_MS = 10_000;
 
-export function controlApiModePoster(controlUrl: string, fetchImpl: typeof fetch = fetch): (mode: GatewayEgressMode) => Promise<void> {
+export function controlApiModePoster(
+  controlUrl: string,
+  fetchImpl: typeof fetch = fetch,
+  controlSecret?: string | (() => Promise<string | null>),
+): (mode: GatewayEgressMode) => Promise<void> {
   return async (mode) => {
+    const headers = await buildDesktopControlHeaders(controlSecret);
+    if (!headers) throw new Error("desktop control secret is unavailable");
     const response = await fetchImpl(`${controlUrl}/egress`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-octogee-egress-control": "1" },
+      headers,
       body: JSON.stringify({ mode }),
       signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
     });

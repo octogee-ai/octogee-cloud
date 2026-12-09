@@ -49,6 +49,7 @@ spec:
           image: "{{ required "glm-controller.image.repository is required" .Values.image.repository }}:{{ required "glm-controller.image.tag is required" .Values.image.tag }}@{{ required "glm-controller.image.digest is required" .Values.image.digest }}"
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
           env:
@@ -94,6 +95,8 @@ spec:
                 secretKeyRef:
                   name: {{ . | quote }}
                   key: public-key
+            - name: FLEET_OPERATOR_TOKEN_AUDIENCE
+              value: {{ $.Values.fleetIdentity.operatorTokenAudience | default (required "global.deploymentTargetId is required" ($.Values.global).deploymentTargetId) | quote }}
             {{- end }}
             {{- with .Values.oidc }}
             {{- with .issuer }}
@@ -326,8 +329,9 @@ spec:
             {{- toYaml .Values.resources | nindent 12 }}
           {{- $configuration := or .Values.deploymentTargets .Values.gatewayValues }}
           {{- $provisioningService := (.Values.provisioningService).url }}
-          {{- if or $productPod.volumeMounts $configuration $provisioningService $sizingKeysUrl }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
             {{- with $productPod.volumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -346,9 +350,9 @@ spec:
               mountPath: /var/run/secrets/provisioning-service
               readOnly: true
             {{- end }}
-          {{- end }}
-      {{- if or $productPod.volumes $configuration $provisioningService $sizingKeysUrl }}
       volumes:
+        - name: tmp
+          emptyDir: {}
         {{- with $productPod.volumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -375,4 +379,3 @@ spec:
                   audience: provisioning-service
                   expirationSeconds: 3600
         {{- end }}
-      {{- end }}

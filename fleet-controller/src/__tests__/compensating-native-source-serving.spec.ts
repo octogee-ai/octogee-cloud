@@ -1,7 +1,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
-import { verifyFleetRequest } from "@octogee/core/fleet-signature";
+import { verifyFleetHttpRequest } from "@octogee/core/fleet-signature";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { COMPENSATED_NATIVE_RETURN_RESULT } from "../lib/compensated-native-return-history.js";
@@ -61,7 +61,7 @@ function fixture(terminal = false) {
     if (String(url).endsWith("/surge-ready")) return Response.json(responses.ready);
     const raw = String(options?.body);
     const { requestId } = JSON.parse(raw);
-    expect(verifyFleetRequest(keys.publicKey, requestId, raw, new Headers(options?.headers).get(SIGNATURE_HEADER)!)).toBe(true);
+    expect(verifyFleetHttpRequest(keys.publicKey, { method: options?.method ?? "POST", path: new URL(String(url)).pathname, jobId: requestId, rawBody: raw }, new Headers(options?.headers).get(SIGNATURE_HEADER) ?? undefined)).toBe(true);
     return Response.json(responses.state);
   });
   const verify = createCompensatingSourceServingVerifier({ store, privateKey: keys.privateKey, port: 3003, edgePort: 3001, fetchImpl, terminal });

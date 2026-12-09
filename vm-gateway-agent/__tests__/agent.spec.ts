@@ -118,6 +118,8 @@ function deps(
   const files = new Map<string, { content: string; mode: number }>();
   const dirs = new Set<string>();
   const chowns: string[] = [];
+  const chownCalls: Array<{ path: string; uid: number; gid: number }> = [];
+  const chmods = new Map<string, number>();
   const home = { entries: opts.home?.entries ?? ["README.md"], dirty: opts.home?.dirty ?? false, gate: opts.home?.gate ?? false, marks: new Set<string>() };
   const routes: Record<string, () => Reply> = {
     "/internal/fleet/computer-home/download-url": () => ({ status: 404, body: { error: "no_checkpoint" } }),
@@ -156,7 +158,8 @@ function deps(
       mkdir: async (p) => { dirs.add(p); },
       writeFile: async (p, content, mode) => { files.set(p, { content, mode }); },
       readFile: async (p) => files.get(p)?.content ?? null,
-      chown: async (p) => { chowns.push(p); },
+      chown: async (p, uid, gid) => { chowns.push(p); chownCalls.push({ path: p, uid, gid }); },
+      chmod: async (p, mode) => { chmods.set(p, mode); },
       diskUsage: opts.diskUsage ?? (async () => DISK),
     },
     home: {
@@ -197,7 +200,7 @@ function deps(
     log: vi.fn(),
     logError: vi.fn(),
   };
-  return { d, files, dirs, chowns, fetchImpl, home };
+  return { d, files, dirs, chowns, chownCalls, chmods, fetchImpl, home };
 }
 
 const logLines = (d: VmAgentDeps, text: string) => vi.mocked(d.log).mock.calls.map(([line]) => line).filter(line => line.includes(text));
@@ -725,10 +728,16 @@ describe("convergeOnce", () => {
       hostDesktopAuth: true,
       pendingImagePrune: { bundleVersion: "v1", dueAt: 1_000 + IMAGE_PRUNE_DEFER_MS },
     });
-    expect(h.files.get("/srv/octogee/tokens/gateway-broker-sa-token/token")).toEqual({ content: "id-octogee-api", mode: 0o644 });
-    expect(h.files.get("/srv/octogee/tokens/k8s-api-token/token")?.content).toBe("access-1");
-    expect(h.files.get("/srv/octogee/tokens/k8s-api-token/ca.crt")?.content).toBe("CA-PEM");
-    expect(h.chowns).toEqual(["/srv/octogee/volumes/data", "/srv/octogee/volumes/secret-resolver", "/srv/octogee/desktop-home/Documents"]);
+    expect(h.files.get("/srv/octogee/tokens/gateway-broker-sa-token/token")).toEqual({ content: "id-octogee-api", mode: 0o600 });
+    expect(h.files.get("/srv/octogee/tokens/k8s-api-token/token")).toEqual({ content: "access-1", mode: 0o600 });
+    expect(h.files.get("/srv/octogee/tokens/k8s-api-token/ca.crt")).toEqual({ content: "CA-PEM", mode: 0o600 });
+    expect(h.chmods.get("/srv/octogee/tokens")).toBe(0o700);
+    expect(h.chmods.get("/srv/octogee/tokens/gateway-broker-sa-token")).toBe(0o700);
+    expect(h.chmods.get("/srv/octogee/tokens/k8s-api-token")).toBe(0o700);
+    expect(h.chownCalls).toContainEqual({ path: "/srv/octogee/tokens", uid: 0, gid: 0 });
+    expect(h.chownCalls).toContainEqual({ path: "/srv/octogee/tokens/k8s-api-token/token", uid: 1000, gid: 1000 });
+    expect(h.chownCalls).toContainEqual({ path: "/srv/octogee/tokens/gateway-broker-sa-token/token", uid: 1000, gid: 1000 });
+    expect(h.chowns).toEqual(expect.arrayContaining(["/srv/octogee/volumes/data", "/srv/octogee/volumes/secret-resolver", "/srv/octogee/desktop-home/Documents"]));
     expect(h.dirs.has("/srv/octogee/desktop-home/Documents")).toBe(true);
     expect([...docker.containers.keys()]).toEqual(["octogee-gateway", "octogee-gateway-edge"]);
     expect(docker.containers.get("octogee-gateway")?.running).toBe(true);

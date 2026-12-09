@@ -1,7 +1,13 @@
+import { createHash } from "node:crypto";
 import { OAuth2Client } from "google-auth-library";
 import type { ComputeInstanceIdentity, ReviewResult, Reviewer } from "./token-review.js";
 
 export const GOOGLE_TOKEN_ISSUERS = new Set(["https://accounts.google.com", "accounts.google.com"]);
+
+const DEFAULT_CACHE_TTL_MS = 30_000;
+const DEFAULT_CACHE_MAX_ENTRIES = 1_000;
+
+type AuthenticatedReview = Extract<ReviewResult, { authenticated: true }>;
 
 export type VerifyGoogleIdToken = (idToken: string, audience: string) => Promise<Record<string, unknown> | null>;
 
@@ -11,6 +17,9 @@ export interface GceIdentityReviewerOptions {
   serviceAccountEmail: string;
   namespace: string;
   verify?: VerifyGoogleIdToken;
+  now?: () => number;
+  cacheTtlMs?: number;
+  cacheMaxEntries?: number;
 }
 
 export interface GatewayVmIdentityConfig {
@@ -85,7 +94,11 @@ export function computeInstanceFromPayload(
 export function createGceIdentityReviewer(opts: GceIdentityReviewerOptions): Reviewer {
   const verify = opts.verify ?? defaultVerify();
   const saName = serviceAccountLocalPart(opts.serviceAccountEmail);
-  return async (jwt: string): Promise<ReviewResult> => {
+  const now = opts.now ?? Date.now;
+  const cacheTtlMs = opts.cacheTtlMs ?? DEFAULT_CACHE_TTL_MS;
+  const cacheMaxEntries = opts.cacheMaxEntries ?? DEFAULT_CACHE_MAX_ENTRIES;
+  const cache = new Map<string, { result: AuthenticatedReview; at: number }>();
+  const review = async (jwt: string): Promise<ReviewResult> => {
     let payload: Record<string, unknown> | null;
     try {
       payload = await verify(jwt, opts.audience);
@@ -104,6 +117,21 @@ export function createGceIdentityReviewer(opts: GceIdentityReviewerOptions): Rev
       podUid: computeInstance.instanceId,
       computeInstance,
     };
+  };
+  return async (jwt, reviewOpts) => {
+    const tokenHash = createHash("sha256").update(jwt).digest("hex");
+    const cached = cache.get(tokenHash);
+    if (!reviewOpts?.fresh && cached && now() - cached.at < cacheTtlMs) return cached.result;
+    cache.delete(tokenHash);
+    const result = await review(jwt);
+    if (result.authenticated) {
+      if (cache.size >= cacheMaxEntries) {
+        const oldest = cache.keys().next().value;
+        if (oldest !== undefined) cache.delete(oldest);
+      }
+      cache.set(tokenHash, { result, at: now() });
+    }
+    return result;
   };
 }
 

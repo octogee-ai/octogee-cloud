@@ -1,6 +1,6 @@
 import { createServiceLogger } from "@octogee/shared/server/service-logger";
 const runtimeLogger = createServiceLogger("vm-gateway-agent");
-import { chown, mkdir, readFile, statfs, writeFile } from "node:fs/promises";
+import { chmod, chown, mkdir, readFile, statfs, writeFile } from "node:fs/promises";
 import { runVmGatewayAgent } from "./agent.js";
 import { createDockerEngine } from "./docker-engine.js";
 import { createDesktopControl } from "./desktop-control.js";
@@ -35,6 +35,7 @@ await runVmGatewayAgent(
         throw error;
       }),
       chown,
+      chmod,
       diskUsage: async (path) => {
         const stats = await statfs(path);
         return { sizeBytes: stats.blocks * stats.bsize, freeBytes: stats.bavail * stats.bsize };

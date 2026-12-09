@@ -939,6 +939,7 @@ interface GitRunOk {
 }
 
 export const WORKSPACE_GIT_HARDENING_PINS: ReadonlyArray<string> = [
+  "-c", "core.symlinks=false",
   "-c", "core.fsmonitor=",
   "-c", "core.pager=cat",
   "-c", "core.hooksPath=/dev/null",
@@ -1272,6 +1273,10 @@ function unsafeBranchConfigEntry(
   return hasNoMainUpstream || hasCanonicalMainUpstream ? null : `branch.${branch}`;
 }
 
+function isUnsafeCoreSymlinksEntry(key: string, value: string): boolean {
+  return key.toLowerCase() === "core.symlinks" && value.toLowerCase() !== "false";
+}
+
 function unsafeConfigEntry(entries: readonly string[], expectedRemote: string | null, branch: string): string | null {
   let originUrlCount = 0;
   let originFetchCount = 0;
@@ -1280,12 +1285,12 @@ function unsafeConfigEntry(entries: readonly string[], expectedRemote: string | 
     const parsed = configEntryParts(entry);
     if (!parsed) return MALFORMED_REPOSITORY;
     const { key, value } = parsed;
-    if (isUnsafeLocalConfigKey(key)) return key;
-    if (expectedRemote && key.startsWith("branch.")) {
+    if (isUnsafeLocalConfigKey(key) || isUnsafeCoreSymlinksEntry(key, value)) return key;
+    if (!expectedRemote) continue;
+    if (key.startsWith("branch.")) {
       mainBranchEntries.push(parsed);
       continue;
     }
-    if (!expectedRemote) continue;
     if (!key.startsWith("remote.")) continue;
     if (!validRemoteConfigEntry(key, value, expectedRemote)) return key;
     if (key === ORIGIN_URL) originUrlCount++;

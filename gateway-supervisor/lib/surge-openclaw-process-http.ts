@@ -2,7 +2,7 @@ import type { Request, RequestHandler, Response } from "express";
 
 import { isValidUsername } from "@octogee/shared/types/identity";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
-import { gatewayScopedJobId, verifyFleetRequest } from "./fleet-signature.js";
+import { gatewayScopedJobId, verifyFleetHttpRequest } from "./fleet-signature.js";
 import { rejectMisaddressedGateway } from "./fleet-gateway-path.js";
 import type {
   SurgeOpenClawProcessGateState,
@@ -54,6 +54,15 @@ function parseProcessRequestBody(rawBody: string): (SurgeOpenClawProcessRequest 
   return { migrationId, slug, targetPodUid, receivingPodUid, ...(inspectTarget ? { inspectTarget: true } : {}), ...(reserveTarget ? { reserveTarget: true } : {}) };
 }
 
+function signedHttpContext(req: Request, jobId: string, rawBody: string) {
+  return {
+    method: req.method ?? "",
+    path: req.originalUrl ?? req.path ?? "",
+    jobId,
+    rawBody,
+  };
+}
+
 function parseAndVerify(
   req: Request,
   res: Response,
@@ -66,10 +75,9 @@ function parseAndVerify(
     return null;
   }
   const signature = req.header(SIGNATURE_HEADER);
-  if (!verifyFleetRequest(
+  if (!verifyFleetHttpRequest(
     deps.publicKey,
-    gatewayScopedJobId(request.migrationId, deps.gatewayId),
-    rawBody,
+    signedHttpContext(req, gatewayScopedJobId(request.migrationId, deps.gatewayId), rawBody),
     signature ?? undefined,
   )) {
     deps.log?.(`[surge-handoff] bad OpenClaw process control signature migrationId=${request.migrationId}`);

@@ -4,8 +4,14 @@ import {
   _setKmsClientForTesting,
   decryptSecret,
   encryptSecret,
+  openSecret,
   type KmsClient,
 } from "./kms.js";
+import { createRootKeyEncryptor } from "../encryptor.js";
+
+vi.mock("@google-cloud/kms", () => {
+  throw new Error("Cannot find package '@google-cloud/kms'");
+});
 
 const KEY =
   "projects/octogee/locations/us-central1/keyRings/octogee-creds/cryptoKeys/integrations-at-rest";
@@ -26,6 +32,7 @@ afterEach(() => {
   _setKmsClientForTesting(null);
   delete process.env.OCTOGEE_KMS_KEY_NAME;
   delete process.env.ENCRYPTION_ROOT_KEY;
+  delete process.env.ENCRYPTION_ROOT_KEY_PREVIOUS;
 });
 
 describe("encryptSecret", () => {
@@ -217,4 +224,76 @@ it("encrypts and decrypts with the root key when Cloud KMS is not configured", a
   await expect(decryptSecret(ciphertext)).resolves.toBe("default backend credential");
   expect(encrypt).not.toHaveBeenCalled();
   expect(decrypt).not.toHaveBeenCalled();
+});
+
+describe("contextual secrets", () => {
+  const CONTEXT = "user_secrets:u1:mattermost";
+
+  function reversibleKms() {
+    const encrypt = vi.fn(async (request: { plaintext: Buffer; additionalAuthenticatedData?: Buffer }) => [
+      { ciphertext: Buffer.concat([Buffer.from(`${request.additionalAuthenticatedData?.toString() ?? ""}|`), request.plaintext]) },
+    ]);
+    const decrypt = vi.fn(async (request: { ciphertext: Buffer; additionalAuthenticatedData?: Buffer }) => {
+      const raw = Buffer.from(request.ciphertext).toString();
+      const separator = raw.indexOf("|");
+      if (raw.slice(0, separator) !== (request.additionalAuthenticatedData?.toString() ?? "")) throw new Error("KMS: INVALID_ARGUMENT");
+      return [{ plaintext: Buffer.from(raw.slice(separator + 1)) }];
+    });
+    _setKmsClientForTesting(mockKms({
+      encrypt: encrypt as unknown as KmsClient["encrypt"],
+      decrypt: decrypt as unknown as KmsClient["decrypt"],
+    }));
+    return { encrypt, decrypt };
+  }
+
+  it("sends the context to Cloud KMS as additional authenticated data and marks the ciphertext", async () => {
+    const { encrypt, decrypt } = reversibleKms();
+
+    const ciphertext = await encryptSecret("pat", CONTEXT);
+
+    expect(ciphertext.startsWith("kmsaad:v1:")).toBe(true);
+    expect(encrypt.mock.calls[0][0].additionalAuthenticatedData?.toString()).toBe(CONTEXT);
+    await expect(openSecret(ciphertext, CONTEXT)).resolves.toEqual({ plaintext: "pat", stale: false });
+    expect(decrypt.mock.calls[0][0].additionalAuthenticatedData?.toString()).toBe(CONTEXT);
+    await expect(decryptSecret(ciphertext, "user_secrets:u2:mattermost")).rejects.toThrow(/INVALID_ARGUMENT/);
+    await expect(decryptSecret(ciphertext)).rejects.toThrow(/context/);
+  });
+
+  it("reads legacy Cloud KMS ciphertext without additional authenticated data and reports it stale", async () => {
+    const { decrypt } = reversibleKms();
+    const legacy = await encryptSecret("pat");
+
+    await expect(openSecret(legacy, CONTEXT)).resolves.toEqual({ plaintext: "pat", stale: true });
+    expect(decrypt.mock.calls[0][0]).not.toHaveProperty("additionalAuthenticatedData");
+  });
+
+  it("decrypts root-key ciphertext from ENCRYPTION_ROOT_KEY_PREVIOUS and encrypts with ENCRYPTION_ROOT_KEY", async () => {
+    delete process.env.OCTOGEE_KMS_KEY_NAME;
+    const previous = Buffer.alloc(32, 7).toString("base64");
+    const current = Buffer.alloc(32, 8).toString("base64");
+    const legacy = await createRootKeyEncryptor(previous).encrypt("pat", CONTEXT);
+    process.env.ENCRYPTION_ROOT_KEY = current;
+    process.env.ENCRYPTION_ROOT_KEY_PREVIOUS = previous;
+
+    await expect(openSecret(legacy, CONTEXT)).resolves.toEqual({ plaintext: "pat", stale: true });
+    const fresh = await encryptSecret("pat", CONTEXT);
+    await expect(createRootKeyEncryptor(current).decrypt(fresh, CONTEXT)).resolves.toBe("pat");
+  });
+});
+
+describe("Cloud KMS client loading", () => {
+  it("encrypts with the root key without loading @google-cloud/kms", async () => {
+    delete process.env.OCTOGEE_KMS_KEY_NAME;
+    process.env.ENCRYPTION_ROOT_KEY = Buffer.alloc(32, 9).toString("base64");
+
+    const ciphertext = await encryptSecret("pat", "user_secrets:u1:mattermost");
+
+    await expect(decryptSecret(ciphertext, "user_secrets:u1:mattermost")).resolves.toBe("pat");
+  });
+
+  it("loads @google-cloud/kms only when Cloud KMS is configured", async () => {
+    await expect(encryptSecret("pat")).rejects.toSatisfy((error: unknown) =>
+      error instanceof Error && String(error.cause).includes("Cannot find package '@google-cloud/kms'"),
+    );
+  });
 });

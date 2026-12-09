@@ -196,6 +196,17 @@ spec:
         - { protocol: TCP, port: {{ $llmPort }} }
 ---
 apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: octogee-computer-tokenreviewer-{{ $ns }}
+  labels:
+    {{- include "octogee.labels" . | nindent 4 }}
+rules:
+  - apiGroups: ["authentication.k8s.io"]
+    resources: ["tokenreviews"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
   name: octogee-computer-tokenreview-{{ $ns }}
@@ -204,7 +215,7 @@ metadata:
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: system:auth-delegator
+  name: octogee-computer-tokenreviewer-{{ $ns }}
 subjects:
   - kind: User
     name: {{ required "global.computer.serviceAccountEmail is required" $computer.serviceAccountEmail }}

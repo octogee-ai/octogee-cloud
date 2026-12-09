@@ -1,9 +1,23 @@
 #!/usr/bin/env python3
 import ctypes
 import json
+import os
 import struct
 import time
 from urllib.request import Request, urlopen
+
+CONTROL_SECRET_FILE = os.environ.get('OCTO_CONTROL_SECRET_FILE', '/run/octogee-desktop-control/secret')
+
+
+def control_secret():
+    direct = os.environ.get('OCTO_CONTROL_SECRET', '').strip()
+    if direct:
+        return direct
+    with open(CONTROL_SECRET_FILE, encoding='utf-8') as handle:
+        secret = handle.read().strip()
+    if not secret:
+        raise RuntimeError(f'desktop control secret file is empty: {CONTROL_SECRET_FILE}')
+    return secret
 
 
 def xwayland_size():
@@ -34,7 +48,11 @@ def screenshot_size():
 
 def resize(width, height):
     dimensions = {'width': width, 'height': height}
-    request = Request('http://127.0.0.1:7777/resize', data=json.dumps(dimensions).encode(), headers={'Content-Type': 'application/json'})
+    request = Request(
+        'http://127.0.0.1:7777/resize',
+        data=json.dumps(dimensions).encode(),
+        headers={'Content-Type': 'application/json', 'X-Octogee-Control-Secret': control_secret()},
+    )
     with urlopen(request, timeout=20) as response:
         actual = json.load(response)
     if actual != dimensions:

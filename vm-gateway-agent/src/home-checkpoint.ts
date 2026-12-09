@@ -177,7 +177,7 @@ export async function homeIsDirty(deps: HomeCheckpointDeps, scope: HomeScope): P
 }
 
 async function post<T>(deps: HomeCheckpointDeps, path: string, body: Record<string, unknown>, label: string): Promise<T> {
-  const res = await brokerPost(deps, `computer-home/${path}`, body);
+  const res = await brokerPost(deps, `computer-home/${path}`, body, { capability: "sidecar" });
   if (!res.ok) throw await brokerFailure(label, res);
   return (await res.json()) as T;
 }
@@ -307,7 +307,7 @@ function validateHomeDownload(current: FleetBrokerVmHomeDownload): void {
 
 async function fetchHomeRestoreDownload(deps: HomeCheckpointDeps, scope: HomeScope, pending: boolean): Promise<FleetBrokerVmHomeDownload | null> {
   const expected = scope.restoreCheckpoint;
-  const res = await brokerPost(deps, "computer-home/download-url", { slug: scope.slug });
+  const res = await brokerPost(deps, "computer-home/download-url", { slug: scope.slug }, { capability: "sidecar" });
   if (res.status === 404) {
     if (pending || expected) throw new Error("required home checkpoint is unavailable");
     return null;

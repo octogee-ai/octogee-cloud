@@ -301,6 +301,25 @@ describe.skipIf(!dsn)("migratePlatformState", () => {
     expect(config.rows).toEqual([{ tier: "xs" }]);
   });
 
+  it("keeps plaintext personal tokens readable across the encrypted-personal-token migration", async () => {
+    const { pool, schema } = isolated();
+    const table = pg.escapeIdentifier(schema);
+    await migratePlatformState(pool, { schema, through: 34 });
+    await pool.query(`INSERT INTO ${table}.users (uid) VALUES ('u1')`);
+    await pool.query(`INSERT INTO ${table}.user_secrets (uid, secret_id, personal_token) VALUES ('u1', 'mattermost', 'legacy-pat')`);
+
+    await migratePlatformState(pool, { schema });
+
+    const { rows } = await pool.query(`SELECT personal_token, encrypted_personal_token FROM ${table}.user_secrets`);
+    expect(rows).toEqual([{ personal_token: "legacy-pat", encrypted_personal_token: null }]);
+    await expect(
+      pool.query(`UPDATE ${table}.user_secrets SET encrypted_personal_token = 'aes256gcm:v2:x'`),
+    ).rejects.toThrow(/user_secrets_personal_token_check/);
+    await expect(
+      pool.query(`INSERT INTO ${table}.user_secrets (uid, secret_id, detail, encrypted_personal_token) VALUES ('u1', 'google', '{}', 'x')`),
+    ).rejects.toThrow(/user_secrets_personal_token_check/);
+  });
+
   it("stops at the requested version and resumes from it", async () => {
     const { pool, schema } = isolated();
 

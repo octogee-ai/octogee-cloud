@@ -378,8 +378,14 @@ locate_checkout() {
   elif [ -e "${INSTALL_DIR}" ]; then
     fail "${INSTALL_DIR} exists and is not a git checkout; set OCTOGEE_CLOUD_DIR to another folder"
   else
+    case "${REF}" in
+      -* | '') fail "invalid OCTOGEE_CLOUD_REF '${REF}'" ;;
+    esac
+    case "${REPOSITORY}" in
+      -* | '') fail "invalid OCTOGEE_CLOUD_REPOSITORY '${REPOSITORY}'" ;;
+    esac
     say "Cloning into ${INSTALL_DIR}"
-    git clone --quiet --depth 1 --branch "${REF}" "${REPOSITORY}" "${INSTALL_DIR}" </dev/null
+    git clone --quiet --depth 1 --branch "${REF}" -- "${REPOSITORY}" "${INSTALL_DIR}" </dev/null
   fi
   CHECKOUT="${INSTALL_DIR}"
 }

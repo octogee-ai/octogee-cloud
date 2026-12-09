@@ -31,11 +31,24 @@ export async function sidecarBrokerHeaders(tokenPath = process.env.OCTOGEE_SIDEC
         throw new Error("projected sidecar broker token unavailable");
     return { [SIDECAR_BROKER_TOKEN_HEADER]: token };
 }
-async function buildHeaders(init, opts) {
+const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "localhost", "[::1]"]);
+const INTERNAL_SERVICE_KEY_HEADER = "X-Internal-Service-Key";
+function isLoopbackOrigin(url) {
+    try {
+        const parsed = new URL(url);
+        return (parsed.protocol === "http:" || parsed.protocol === "https:") &&
+            LOOPBACK_HOSTNAMES.has(parsed.hostname.toLowerCase());
+    }
+    catch {
+        return false;
+    }
+}
+async function buildHeaders(url, init, opts) {
     const headers = new Headers(init.headers);
+    headers.delete(INTERNAL_SERVICE_KEY_HEADER);
     const internalServiceKey = opts.internalServiceKey ?? process.env.INTERNAL_SERVICE_KEY ?? "";
-    if (internalServiceKey) {
-        headers.set("X-Internal-Service-Key", internalServiceKey);
+    if (internalServiceKey && isLoopbackOrigin(url)) {
+        headers.set(INTERNAL_SERVICE_KEY_HEADER, internalServiceKey);
     }
     const token = await readProjectedToken(opts.tokenPath ?? process.env.OCTOGEE_API_SA_TOKEN_PATH ?? DEFAULT_PROJECTED_API_TOKEN_PATH);
     if (opts.requireProjectedToken && !token) {
@@ -60,7 +73,7 @@ function boundSignal(callerSignal, timeoutMs, timeoutSignal) {
     };
 }
 export async function internalFetch(url, init = {}, opts = {}) {
-    const headers = await buildHeaders(init, opts);
+    const headers = await buildHeaders(url, init, opts);
     const callerSignal = init.signal;
     const timeoutMs = resolveTimeoutMs(callerSignal, opts.timeoutMs);
     const { signal, timeout } = boundSignal(callerSignal, timeoutMs, opts.timeoutSignal ?? AbortSignal.timeout);

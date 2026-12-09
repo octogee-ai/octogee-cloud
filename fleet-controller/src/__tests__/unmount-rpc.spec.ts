@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as migrationTransport from "../lib/migration-rsync-transfer.js";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
-import { gatewayScopedJobId, verifyFleetRequest } from "@octogee/core/fleet-signature";
+import { gatewayScopedJobId, verifyFleetHttpRequest } from "@octogee/core/fleet-signature";
 import {
   buildGatewayHeartbeatPollerDeps,
   callUnmountRpc,
@@ -65,8 +65,8 @@ describe("callUnmountRpc", () => {
     const body = JSON.parse(rawBody);
     const signature = (init?.headers as Record<string, string>)[SIGNATURE_HEADER];
     expect(body.slug).toBe("alice");
-    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, gatewayScopedJobId(body.migrationId, "walter"), rawBody, signature)).toBe(true);
-    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, gatewayScopedJobId(body.migrationId, "other"), rawBody, signature)).toBe(false);
+    expect(verifyFleetHttpRequest(FLEET_KEY_PAIR.publicKey, { method: "POST", path: "/unmount/walter", jobId: gatewayScopedJobId(body.migrationId, "walter"), rawBody }, signature)).toBe(true);
+    expect(verifyFleetHttpRequest(FLEET_KEY_PAIR.publicKey, { method: "POST", path: "/unmount/walter", jobId: gatewayScopedJobId(body.migrationId, "other"), rawBody }, signature)).toBe(false);
   });
 
   it("aborts a stuck unmount RPC instead of hanging the isolated gateway poller", async () => {
@@ -166,24 +166,21 @@ describe("buildGatewayHeartbeatPollerDeps", () => {
     const headers = capturedInit?.headers as Record<string, string>;
     const signature = headers[SIGNATURE_HEADER];
     expect(
-      verifyFleetRequest(
+      verifyFleetHttpRequest(
         FLEET_KEY_PAIR.publicKey,
-        gatewayScopedJobId(body.migrationId, "walter"),
-        rawBody,
+        { method: "POST", path: "/unmount/walter", jobId: gatewayScopedJobId(body.migrationId, "walter"), rawBody },
         signature,
       ),
     ).toBe(true);
-    // Scoped to the gateway it evicts on, so the evicted pod cannot relay it onward.
     expect(
-      verifyFleetRequest(
+      verifyFleetHttpRequest(
         FLEET_KEY_PAIR.publicKey,
-        gatewayScopedJobId(body.migrationId, "shared-a"),
-        rawBody,
+        { method: "POST", path: "/unmount/walter", jobId: gatewayScopedJobId(body.migrationId, "shared-a"), rawBody },
         signature,
       ),
     ).toBe(false);
     expect(
-      verifyFleetRequest("gateway-token", body.migrationId, rawBody, signature),
+      verifyFleetHttpRequest("gateway-token", { method: "POST", path: "/unmount/walter", jobId: body.migrationId, rawBody }, signature),
     ).toBe(false);
   });
 

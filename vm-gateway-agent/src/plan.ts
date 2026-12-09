@@ -58,6 +58,8 @@ export const RUNTIME_UID = "1000:1000";
 export const SERVICE_RESTART_POLICY = "on-failure";
 export const TOKEN_FILE = "token";
 export const CA_FILE = "ca.crt";
+export const HOST_DESKTOP_CONTROL_SECRET_DIR = "/run/octogee-desktop-control";
+export const GATEWAY_EDGE_DESKTOP_CONTROL_SECRET_DIR = "/var/run/secrets/octogee-desktop-control";
 
 export interface PlanContext {
   stateRoot: string;
@@ -153,11 +155,32 @@ function gatewayHomeBind(x11Gateway: boolean, stateRoot: string): string {
 }
 
 function x11GatewayHostConfig(x11Gateway: boolean): Record<string, unknown> {
-  return x11Gateway ? { ShmSize: X11_SHM_BYTES, SecurityOpt: ["seccomp=unconfined"] } : {};
+  return x11Gateway ? { ShmSize: X11_SHM_BYTES } : {};
+}
+
+function containerSecurityOpts(x11Gateway: boolean): string[] {
+  return x11Gateway ? ["no-new-privileges:true", "seccomp=unconfined"] : ["no-new-privileges:true"];
 }
 
 function withoutShmMount(container: GatewayVmRuntimeContainer): GatewayVmRuntimeContainer {
   return { ...container, mounts: container.mounts.filter((mount) => mount.mountPath !== SHM_MOUNT_PATH) };
+}
+
+function containerBinds(
+  bundle: GatewayVmRuntimeBundle,
+  bound: GatewayVmRuntimeContainer,
+  ctx: PlanContext,
+  roles: { desktopService: boolean; gatewayService: boolean; edgeService: boolean; x11Gateway: boolean },
+): string[] {
+  const binds = [...bindsFor(bundle, bound, ctx)];
+  if (roles.gatewayService) binds.push(gatewayHomeBind(roles.x11Gateway, ctx.stateRoot));
+  if (roles.x11Gateway) binds.push(`${HOST_DESKTOP_CONTROL_SECRET_DIR}:${HOST_DESKTOP_CONTROL_SECRET_DIR}:ro`);
+  if (roles.edgeService) binds.push(`${HOST_DESKTOP_CONTROL_SECRET_DIR}:${GATEWAY_EDGE_DESKTOP_CONTROL_SECRET_DIR}:ro`);
+  if (roles.desktopService) {
+    // eslint-disable-next-line sonarjs/publicly-writable-directories -- XWayland requires its standard socket directory; the mount is read-only.
+    binds.push(`${GATEWAY_DESKTOP_RUNTIME_DIR}:${GATEWAY_DESKTOP_RUNTIME_DIR}`, "/tmp/.X11-unix:/tmp/.X11-unix:ro");
+  }
+  return binds;
 }
 
 export function planContainer(
@@ -168,6 +191,7 @@ export function planContainer(
 ): DockerContainerSpec {
   const desktopService = role === "service" && container.name === GATEWAY_DESKTOP_NODE_CONTAINER;
   const gatewayService = role === "service" && container.name === "gateway";
+  const edgeService = role === "service" && container.name === "gateway-edge";
   const x11Gateway = gatewayService && bundle.desktop === "x11";
   const bound = x11Gateway ? withoutShmMount(container) : container;
   const mounts = volumeSubpathMounts(bundle, bound, ctx);
@@ -183,14 +207,9 @@ export function planContainer(
     HostConfig: {
       NetworkMode: "host",
       ...(desktopService ? { PidMode: "host" } : {}),
-      Binds: [
-        ...bindsFor(bundle, bound, ctx),
-        ...(gatewayService ? [gatewayHomeBind(x11Gateway, ctx.stateRoot)] : []),
-        ...(desktopService
-          // eslint-disable-next-line sonarjs/publicly-writable-directories -- XWayland requires its standard socket directory; the mount is read-only.
-          ? [`${GATEWAY_DESKTOP_RUNTIME_DIR}:${GATEWAY_DESKTOP_RUNTIME_DIR}`, "/tmp/.X11-unix:/tmp/.X11-unix:ro"]
-          : []),
-      ],
+      CapDrop: ["ALL"],
+      SecurityOpt: containerSecurityOpts(x11Gateway),
+      Binds: containerBinds(bundle, bound, ctx, { desktopService, gatewayService, edgeService, x11Gateway }),
       ...(mounts.length ? { Mounts: mounts } : {}),
       ...x11GatewayHostConfig(x11Gateway),
       ExtraHosts: Object.entries(bundle.hostAliases).map(([host, ip]) => `${host}:${ip}`),

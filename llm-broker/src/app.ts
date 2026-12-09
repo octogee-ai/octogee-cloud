@@ -30,6 +30,7 @@ import {
   resolvedChargeUsd,
   resolveRecordedCost,
   totalTokens,
+  windowOwnerKey,
   type AnthropicCacheWriteTtl,
   type AnthropicTokenUsage,
   type ModelBrokerUsageRecordInput,
@@ -37,11 +38,14 @@ import {
 } from "@octogee/core/model-broker/usage";
 import type { ResolvedHouseModel } from "@octogee/shared/types/platform-config";
 import {
+  InFlightSpendReservationTracker,
+  estimateRequestReservationUsd,
   spendWindowGate,
   type DegradeOutcome,
   type GateDecision,
   type GateDecisionAllowed,
   type GateDecisionDenied,
+  type InFlightSpendReservation,
   type RailGateContext,
 } from "@octogee/core/model-broker/gate";
 import {
@@ -66,8 +70,23 @@ export interface VertexBrokerConfig extends VertexProviderConfig {
   accessToken: () => Promise<string>;
 }
 
+export interface PreAuthRateLimitConfig {
+  capacity?: number;
+  refillPerSecond?: number;
+  invalidCapacity?: number;
+  invalidRefillPerSecond?: number;
+  maxBuckets?: number;
+}
+
 export interface LlmBrokerAppDeps {
-  store: Pick<ModelBrokerTokenStore, "lookupToken">;
+  store: Pick<
+    ModelBrokerTokenStore,
+    | "lookupToken"
+    | "lookupTokenUncached"
+    | "hasValidCachedToken"
+    | "invalidateToken"
+    | "invalidateTokenHash"
+  >;
   usageStore?: ModelBrokerUsageStore;
   providerKeys: Partial<Record<ModelBrokerProvider, string | undefined>>;
   providerKeyResolver?: ModelBrokerProviderKeyResolver;
@@ -83,18 +102,17 @@ export interface LlmBrokerAppDeps {
   now?: () => number;
   bodyLimit?: string;
   onMeteringError?: (err: unknown) => void;
-  // Live per-owner grant resolution (tier limits + policy). When present it is
-  // authoritative on every call — mint-time token limits stop being load-bearing,
-  // so plan changes and funded budget transitions reach the gate within one cache TTL.
   resolveGrant?: LiveOwnerGrantResolver;
   requireOwnerGrants?: boolean;
   resolveOwnerAccess?: ModelBrokerOwnerAccessResolver | ModelBrokerOwnerResolver;
-  // Structured gate-decision log: one line per proxied model call with the
-  // owner, budget, and model routing needed to verify billing in TEST.
   log?: (msg: string, fields?: Record<string, unknown>) => void;
   onBudgetInterruption?: FundedBudgetInterruptionHandler;
   rails: ModelBrokerRailRegistry;
   controlRouter?: express.Router;
+  inFlightReservations?: InFlightSpendReservationTracker;
+  hotPathCacheTtlMs?: number;
+  hotPathCacheMaxEntries?: number;
+  preAuthRateLimit?: PreAuthRateLimitConfig;
 }
 
 const DEFAULT_ANTHROPIC_UPSTREAM_BASE_URL = "https://api.anthropic.com";
@@ -108,11 +126,84 @@ const PLATFORM_OPENAI_EMBEDDING_MODEL = "text-embedding-3-small";
 const DEFAULT_BODY_LIMIT = "32mb";
 const DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS = 120_000;
 const MAX_SSE_METERING_BUFFER_CHARS = 1_000_000;
+const DEFAULT_PRE_AUTH_CAPACITY = 300;
+const DEFAULT_PRE_AUTH_REFILL_PER_SECOND = 100;
+const DEFAULT_PRE_AUTH_INVALID_CAPACITY = 30;
+const DEFAULT_PRE_AUTH_INVALID_REFILL_PER_SECOND = 1;
+const DEFAULT_PRE_AUTH_MAX_BUCKETS = 10_000;
+const CHARS_PER_FALLBACK_TOKEN = 4;
+const TOKEN_GATEWAY_PREFIX_RE = /^ogk_([a-zA-Z0-9-]+)_/;
 
 class UpstreamHeaderTimeoutError extends Error {
   constructor() {
     super("llm broker upstream timed out");
     this.name = "UpstreamHeaderTimeoutError";
+  }
+}
+
+class ClientDisconnectedError extends Error {
+  constructor() {
+    super("llm broker client disconnected");
+    this.name = "ClientDisconnectedError";
+  }
+}
+
+interface TokenBucketState {
+  tokens: number;
+  updatedAt: number;
+}
+
+class BoundedTokenBucket {
+  private readonly capacity: number;
+  private readonly refillPerSecond: number;
+  private readonly maxBuckets: number;
+  private readonly buckets = new Map<string, TokenBucketState>();
+
+  constructor(input: { capacity: number; refillPerSecond: number; maxBuckets: number }) {
+    this.capacity = Math.max(1, input.capacity);
+    this.refillPerSecond = Math.max(0.001, input.refillPerSecond);
+    this.maxBuckets = Math.max(1, Math.floor(input.maxBuckets));
+  }
+
+  private refill(key: string, nowMs: number): TokenBucketState {
+    const existing = this.buckets.get(key);
+    if (!existing) {
+      return { tokens: this.capacity, updatedAt: nowMs };
+    }
+    const elapsedSeconds = Math.max(0, (nowMs - existing.updatedAt) / 1_000);
+    return {
+      tokens: Math.min(this.capacity, existing.tokens + elapsedSeconds * this.refillPerSecond),
+      updatedAt: nowMs,
+    };
+  }
+
+  private store(key: string, state: TokenBucketState): void {
+    if (this.buckets.has(key)) {
+      this.buckets.delete(key);
+    } else if (this.buckets.size >= this.maxBuckets) {
+      const oldest = this.buckets.keys().next().value;
+      if (oldest !== undefined) this.buckets.delete(oldest);
+    }
+    this.buckets.set(key, state);
+  }
+
+  retryAfterSeconds(key: string, nowMs: number): number | null {
+    const state = this.refill(key, nowMs);
+    if (state.tokens >= 1) return null;
+    return Math.max(1, Math.ceil((1 - state.tokens) / this.refillPerSecond));
+  }
+
+  take(key: string, nowMs: number): { allowed: boolean; retryAfterSeconds: number } {
+    const state = this.refill(key, nowMs);
+    if (state.tokens < 1) {
+      this.store(key, state);
+      return {
+        allowed: false,
+        retryAfterSeconds: Math.max(1, Math.ceil((1 - state.tokens) / this.refillPerSecond)),
+      };
+    }
+    this.store(key, { tokens: state.tokens - 1, updatedAt: nowMs });
+    return { allowed: true, retryAfterSeconds: 0 };
   }
 }
 
@@ -255,6 +346,7 @@ async function resolveProviderKey(input: {
   providerKeys: Partial<Record<ModelBrokerProvider, string | undefined>>;
   providerKeyResolver?: ModelBrokerProviderKeyResolver;
   vertex?: VertexBrokerConfig;
+  bypassCache?: boolean;
 }): Promise<ModelBrokerProviderKey | null> {
   if (input.record.provider === "vertex") {
     if (!input.vertex) return null;
@@ -264,6 +356,7 @@ async function resolveProviderKey(input: {
     return input.providerKeyResolver({
       provider: input.record.provider,
       record: input.record,
+      bypassCache: input.bypassCache,
     });
   }
   const apiKey = input.providerKeys[input.record.provider]?.trim();
@@ -279,6 +372,7 @@ async function resolveProviderKeyForRequest(input: {
   providerKeys: Partial<Record<ModelBrokerProvider, string | undefined>>;
   providerKeyResolver?: ModelBrokerProviderKeyResolver;
   vertex?: VertexBrokerConfig;
+  bypassCache?: boolean;
   onError: (err: unknown) => void;
 }): Promise<ProviderKeyResolution> {
   try {
@@ -287,6 +381,7 @@ async function resolveProviderKeyForRequest(input: {
       providerKeys: input.providerKeys,
       providerKeyResolver: input.providerKeyResolver,
       vertex: input.vertex,
+      bypassCache: input.bypassCache,
     });
     return key ? { key } : { refusal: "no_key_configured" };
   } catch (err) {
@@ -317,23 +412,39 @@ function shouldMeter(
         (provider === "meta" && url.pathname === "/v1/responses");
 }
 
+function positiveFiniteNumber(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+}
+
+function parseMaxOutputTokens(record: Record<string, unknown> | null): number | null {
+  return (
+    positiveFiniteNumber(record?.max_tokens) ??
+    positiveFiniteNumber(record?.max_output_tokens) ??
+    positiveFiniteNumber(record?.max_completion_tokens)
+  );
+}
+
 function readRequestMetadata(body: unknown): {
   model: string | null;
   cacheWriteTtl: AnthropicCacheWriteTtl;
+  maxOutputTokens: number | null;
+  bodyBytes: number;
 } {
-  if (!Buffer.isBuffer(body)) return { model: null, cacheWriteTtl: "5m" };
+  if (!Buffer.isBuffer(body)) {
+    return { model: null, cacheWriteTtl: "5m", maxOutputTokens: null, bodyBytes: 0 };
+  }
   try {
     const parsed = JSON.parse(body.toString("utf8")) as unknown;
-    const model =
-      parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>).model
-        : null;
+    const record = objectRecord(parsed);
+    const model = record?.model;
     return {
       model: typeof model === "string" && model ? model : null,
       cacheWriteTtl: containsOneHourCacheControl(parsed) ? "1h" : "5m",
+      maxOutputTokens: parseMaxOutputTokens(record),
+      bodyBytes: body.byteLength,
     };
   } catch {
-    return { model: null, cacheWriteTtl: "5m" };
+    return { model: null, cacheWriteTtl: "5m", maxOutputTokens: null, bodyBytes: body.byteLength };
   }
 }
 
@@ -397,9 +508,16 @@ function copyResponseHeaders(upstream: globalThis.Response, res: ExpressResponse
   });
 }
 
-async function writeChunk(res: ExpressResponse, chunk: Uint8Array): Promise<void> {
+async function writeChunk(
+  res: ExpressResponse,
+  chunk: Uint8Array,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (signal?.aborted || res.destroyed || res.writableEnded) {
+    throw signal?.reason ?? new ClientDisconnectedError();
+  }
   if (!res.write(Buffer.from(chunk))) {
-    await once(res, "drain");
+    await once(res, "drain", signal ? { signal } : undefined);
   }
 }
 
@@ -565,30 +683,128 @@ function isUnknownPricingModel(provider: ModelBrokerProvider, pricingModel: stri
   return isUnknownOpenRouterPricingModel(pricingModel);
 }
 
+function stringLengthSum(record: Record<string, unknown>, keys: readonly string[]): number {
+  let chars = 0;
+  for (const key of keys) {
+    const value = record[key];
+    if (typeof value === "string") chars += value.length;
+  }
+  return chars;
+}
+
+function toolCallArgumentChars(toolCalls: unknown): number {
+  if (!Array.isArray(toolCalls)) return 0;
+  let chars = 0;
+  for (const call of toolCalls) {
+    const fn = objectRecord(objectRecord(call)?.function);
+    if (typeof fn?.arguments === "string") chars += fn.arguments.length;
+  }
+  return chars;
+}
+
+function choiceDeltaChars(choices: unknown): number {
+  if (!Array.isArray(choices)) return 0;
+  let chars = 0;
+  for (const choice of choices) {
+    const choiceDelta = objectRecord(objectRecord(choice)?.delta);
+    if (!choiceDelta) continue;
+    chars += stringLengthSum(choiceDelta, ["content", "reasoning", "reasoning_content"]);
+    chars += toolCallArgumentChars(choiceDelta.tool_calls);
+  }
+  return chars;
+}
+
+function emittedDeltaCharsFromPayload(payload: unknown): number {
+  const data = objectRecord(payload);
+  if (!data) return 0;
+  let chars = 0;
+  if (typeof data.delta === "string") {
+    chars += data.delta.length;
+  } else {
+    const delta = objectRecord(data.delta);
+    if (delta) chars += stringLengthSum(delta, ["text", "thinking", "partial_json"]);
+  }
+  return chars + choiceDeltaChars(data.choices);
+}
+
 class SseUsageCollector {
   private readonly decoder = new TextDecoder();
   private buffered = "";
+  private bufferOverflowed = false;
   usage: AnthropicTokenUsage | null = null;
   model: string | null = null;
   messageId: string | null = null;
   invalidUsageFields: string[] = [];
   reportedCostUsd: number | null = null;
+  emittedOutputChars = 0;
+  receivedBytes = 0;
 
   constructor(private readonly extractPayloadUsage: PayloadUsageExtractor) {}
 
   push(chunk: Uint8Array): void {
+    this.receivedBytes += chunk.byteLength;
+    if (this.bufferOverflowed) return;
     this.buffered += this.decoder.decode(chunk, { stream: true });
     if (this.buffered.length > MAX_SSE_METERING_BUFFER_CHARS) {
+      this.bufferOverflowed = true;
+      this.buffered = "";
       throw new Error("LLM broker SSE metering buffer exceeded cap");
     }
     this.processCompleteEvents();
   }
 
   finish(): void {
+    if (this.bufferOverflowed) return;
     this.buffered += this.decoder.decode();
     const trailing = this.buffered.trim();
     if (trailing) this.processEvent(trailing);
     this.buffered = "";
+  }
+
+  toMeteredUsage(options: { aborted: boolean; requestBodyBytes: number }): MeteredUsage {
+    if (!options.aborted) {
+      return {
+        usage: this.usage,
+        model: this.model,
+        messageId: this.messageId,
+        reportedCostUsd: this.reportedCostUsd,
+      };
+    }
+    let estimatedOutputTokens = 0;
+    if (this.emittedOutputChars > 0) {
+      estimatedOutputTokens = Math.max(1, Math.ceil(this.emittedOutputChars / CHARS_PER_FALLBACK_TOKEN));
+    } else if (this.receivedBytes > 0) {
+      estimatedOutputTokens = Math.max(1, Math.ceil(this.receivedBytes / CHARS_PER_FALLBACK_TOKEN));
+    }
+    const estimatedInputTokens = options.requestBodyBytes > 0
+      ? Math.max(1, Math.ceil(options.requestBodyBytes / CHARS_PER_FALLBACK_TOKEN))
+      : 0;
+
+    let usage = this.usage;
+    if (usage) {
+      const promptTokens =
+        usage.inputTokens + usage.cacheCreationInputTokens + usage.cacheReadInputTokens;
+      usage = {
+        inputTokens: promptTokens === 0 && estimatedInputTokens > 0 ? estimatedInputTokens : usage.inputTokens,
+        outputTokens: Math.max(usage.outputTokens, estimatedOutputTokens),
+        cacheCreationInputTokens: usage.cacheCreationInputTokens,
+        cacheReadInputTokens: usage.cacheReadInputTokens,
+      };
+    } else if (estimatedOutputTokens > 0) {
+      usage = {
+        inputTokens: estimatedInputTokens,
+        outputTokens: estimatedOutputTokens,
+        cacheCreationInputTokens: 0,
+        cacheReadInputTokens: 0,
+      };
+    }
+
+    return {
+      usage,
+      model: this.model,
+      messageId: this.messageId,
+      reportedCostUsd: this.reportedCostUsd,
+    };
   }
 
   private processCompleteEvents(): void {
@@ -606,14 +822,16 @@ class SseUsageCollector {
       .trim();
     if (!data || data === "[DONE]") return;
     try {
-      const extracted = this.extractPayloadUsage(JSON.parse(data) as unknown);
+      const parsed = JSON.parse(data) as unknown;
+      this.emittedOutputChars += emittedDeltaCharsFromPayload(parsed);
+      const extracted = this.extractPayloadUsage(parsed);
       this.usage = mergeAnthropicUsage(this.usage, extracted.usage);
       if (extracted.model) this.model = extracted.model;
       if (extracted.messageId) this.messageId = extracted.messageId;
       if (extracted.reportedCostUsd !== null) this.reportedCostUsd = extracted.reportedCostUsd;
       this.invalidUsageFields.push(...extracted.invalidUsageFields);
     } catch {
-      // Ignore malformed upstream event fragments; the response is still proxied verbatim.
+      return;
     }
   }
 }
@@ -626,11 +844,10 @@ function collectSseUsageChunk(
   if (!collector) return null;
   try {
     collector.push(chunk);
-    return collector;
   } catch (err) {
     onError(err);
-    return null;
   }
+  return collector;
 }
 
 function finishSseUsageCollection(
@@ -640,11 +857,10 @@ function finishSseUsageCollection(
   if (!collector) return null;
   try {
     collector.finish();
-    return collector;
   } catch (err) {
     onError(err);
-    return null;
   }
+  return collector;
 }
 
 interface MeteringContext {
@@ -653,6 +869,7 @@ interface MeteringContext {
   record: ModelBrokerTokenRecord;
   requestId: string;
   requestModel: string | null;
+  requestBodyBytes: number;
   cacheWriteTtl: AnthropicCacheWriteTtl;
   usageStore?: ModelBrokerUsageStore;
   providerKey: ModelBrokerProviderKey;
@@ -968,15 +1185,71 @@ async function preflightGate(input: PreflightGateInput): Promise<GateDecision> {
   }
 }
 
+function attachClientDisconnectAbort(res: ExpressResponse): {
+  signal: AbortSignal;
+  cleanup: () => void;
+} {
+  const controller = new AbortController();
+  const onClose = (): void => {
+    if (!res.writableEnded) {
+      controller.abort(new ClientDisconnectedError());
+    }
+  };
+  res.on("close", onClose);
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      res.off("close", onClose);
+    },
+  };
+}
+
+function isClientDisconnectError(err: unknown, signal?: AbortSignal): boolean {
+  return err instanceof ClientDisconnectedError || Boolean(signal?.aborted);
+}
+
+async function readNextChunkWithAbort(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal?: AbortSignal,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (!signal) return reader.read();
+  if (signal.aborted) {
+    throw signal.reason ?? new ClientDisconnectedError();
+  }
+  let onAbort: (() => void) | undefined;
+  const abortPromise = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason ?? new ClientDisconnectedError());
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    return await Promise.race([reader.read(), abortPromise]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
 async function writeBufferedUpstreamResponse(
   upstream: globalThis.Response,
   res: ExpressResponse,
   metering?: MeteringContext,
+  clientSignal?: AbortSignal,
 ): Promise<void> {
+  if (clientSignal?.aborted || res.destroyed) {
+    await upstream.body?.cancel(clientSignal?.reason ?? new ClientDisconnectedError()).catch(() => undefined);
+    return;
+  }
   res.status(upstream.status);
   copyResponseHeaders(upstream, res);
-  const text = await upstream.text();
-  res.end(text);
+  let text: string;
+  try {
+    text = await upstream.text();
+  } catch (err) {
+    if (isClientDisconnectError(err, clientSignal)) return;
+    throw err;
+  }
+  if (!res.destroyed && !res.writableEnded) {
+    res.end(text);
+  }
   if (metering && isJson(upstream)) {
     try {
       const extracted = usageExtractor(metering.record.provider, metering.url.pathname)(JSON.parse(text) as unknown);
@@ -987,52 +1260,98 @@ async function writeBufferedUpstreamResponse(
       }
       await recordUsage(metering, upstream, extracted);
     } catch {
-      // Non-JSON success bodies are simply not meterable.
+      return;
     }
   }
+}
+
+async function finalizeStreamMetering(
+  metering: MeteringContext | undefined,
+  upstream: globalThis.Response,
+  collector: SseUsageCollector | null,
+  completedNormally: boolean,
+): Promise<void> {
+  const finished = finishSseUsageCollection(
+    collector,
+    metering?.onMeteringError ?? (() => undefined),
+  );
+  if (!metering || !finished) return;
+  if (finished.invalidUsageFields.length) {
+    metering.onMeteringError(
+      new Error(`${providerLabel(metering.record.provider)} usage contained invalid fields: ${finished.invalidUsageFields.join(",")}`),
+    );
+  }
+  await recordUsage(
+    metering,
+    upstream,
+    finished.toMeteredUsage({
+      aborted: !completedNormally,
+      requestBodyBytes: metering.requestBodyBytes,
+    }),
+  );
+}
+
+async function pumpUpstreamStream(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  res: ExpressResponse,
+  initialCollector: SseUsageCollector | null,
+  onMeteringError: (err: unknown) => void,
+  clientSignal?: AbortSignal,
+): Promise<{ collector: SseUsageCollector | null; completedNormally: boolean }> {
+  let collector = initialCollector;
+  while (true) {
+    const { done, value } = await readNextChunkWithAbort(reader, clientSignal);
+    if (done) return { collector, completedNormally: true };
+    if (value) {
+      collector = collectSseUsageChunk(collector, value, onMeteringError);
+      await writeChunk(res, value, clientSignal);
+    }
+  }
+}
+
+function endResponseIfOpen(res: ExpressResponse): void {
+  if (!res.destroyed && !res.writableEnded) res.end();
+}
+
+async function cancelOnAbort(
+  target: { cancel(reason?: unknown): Promise<void> } | null | undefined,
+  clientSignal?: AbortSignal,
+): Promise<void> {
+  if (!target) return;
+  await target.cancel(clientSignal?.reason ?? new ClientDisconnectedError()).catch(() => undefined);
 }
 
 async function writeStreamingUpstreamResponse(
   upstream: globalThis.Response,
   res: ExpressResponse,
   metering?: MeteringContext,
+  clientSignal?: AbortSignal,
 ): Promise<void> {
+  if (clientSignal?.aborted || res.destroyed) {
+    await cancelOnAbort(upstream.body, clientSignal);
+    return;
+  }
   res.status(upstream.status);
   copyResponseHeaders(upstream, res);
   if (!upstream.body) {
-    res.end();
+    endResponseIfOpen(res);
     return;
   }
+  const onMeteringError = metering?.onMeteringError ?? (() => undefined);
   let collector = metering ? new SseUsageCollector(usageExtractor(metering.record.provider, metering.url.pathname)) : null;
   const reader = upstream.body.getReader();
+  let completedNormally = false;
   try {
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value) {
-        collector = collectSseUsageChunk(
-          collector,
-          value,
-          metering?.onMeteringError ?? (() => undefined),
-        );
-        await writeChunk(res, value);
-      }
-    }
-    collector = finishSseUsageCollection(
-      collector,
-      metering?.onMeteringError ?? (() => undefined),
-    );
-    res.end();
-    if (metering && collector) {
-      if (collector.invalidUsageFields.length) {
-        metering.onMeteringError(
-          new Error(`${providerLabel(metering.record.provider)} usage contained invalid fields: ${collector.invalidUsageFields.join(",")}`),
-        );
-      }
-      await recordUsage(metering, upstream, collector);
-    }
+    const result = await pumpUpstreamStream(reader, res, collector, onMeteringError, clientSignal);
+    collector = result.collector;
+    completedNormally = result.completedNormally;
+    endResponseIfOpen(res);
+  } catch (err) {
+    if (!isClientDisconnectError(err, clientSignal)) throw err;
   } finally {
+    if (!completedNormally) await cancelOnAbort(reader, clientSignal);
     reader.releaseLock();
+    await finalizeStreamMetering(metering, upstream, collector, completedNormally);
   }
 }
 
@@ -1040,11 +1359,12 @@ async function writeUpstreamResponse(
   upstream: globalThis.Response,
   res: ExpressResponse,
   metering?: MeteringContext,
+  clientSignal?: AbortSignal,
 ): Promise<void> {
   if (isEventStream(upstream)) {
-    await writeStreamingUpstreamResponse(upstream, res, metering);
+    await writeStreamingUpstreamResponse(upstream, res, metering, clientSignal);
   } else {
-    await writeBufferedUpstreamResponse(upstream, res, metering);
+    await writeBufferedUpstreamResponse(upstream, res, metering, clientSignal);
   }
 }
 
@@ -1145,6 +1465,7 @@ function meteringContextFor(args: {
   record: ModelBrokerTokenRecord;
   requestId: string;
   requestModel: string | null;
+  requestBodyBytes: number;
   cacheWriteTtl: AnthropicCacheWriteTtl;
   usageStore?: ModelBrokerUsageStore;
   providerKey: ModelBrokerProviderKey;
@@ -1167,6 +1488,7 @@ function meteringContextFor(args: {
     record: args.record,
     requestId: args.requestId,
     requestModel: args.requestModel,
+    requestBodyBytes: args.requestBodyBytes,
     cacheWriteTtl: args.cacheWriteTtl,
     usageStore: args.usageStore,
     providerKey,
@@ -1320,52 +1642,65 @@ async function forwardAllowed(args: {
     req.method === "GET" || req.method === "HEAD"
       ? undefined
       : (call.body as unknown as BodyInit);
-  const cacheWriteTtl = readRequestMetadata(effectiveBody).cacheWriteTtl;
+  const metadata = readRequestMetadata(effectiveBody);
   const requestId = crypto.randomUUID();
-  const upstream = await fetchAndLogUpstream({
-    fetchImpl: args.fetchImpl,
-    url: call.url,
-    init: {
-      method: req.method,
-      headers: Object.fromEntries(call.headers.entries()),
-      body,
-      redirect: "manual",
-    },
-    timeoutMs: args.upstreamHeaderTimeoutMs,
-    now: args.now,
-    log: args.log,
-    fields: {
-      gatewayId: record.gatewayId,
-      ownerUid: record.ownerUid,
-      provider: record.provider,
-      path: url.pathname,
-      requestId,
-      requestModel: call.requestModel,
-    },
-  });
-  const metering: MeteringContext | undefined = shouldMeter(record.provider, req, url, upstream)
-    ? meteringContextFor({
-        req,
-        url,
-        record,
-        requestId,
-        requestModel: call.requestModel,
-        cacheWriteTtl,
-        usageStore: args.usageStore,
-        providerKey,
-        gate,
+  const disconnect = attachClientDisconnectAbort(res);
+  try {
+    let upstream: globalThis.Response;
+    try {
+      upstream = await fetchAndLogUpstream({
+        fetchImpl: args.fetchImpl,
+        url: call.url,
+        init: {
+          method: req.method,
+          headers: Object.fromEntries(call.headers.entries()),
+          body,
+          redirect: "manual",
+        },
+        timeoutMs: args.upstreamHeaderTimeoutMs,
+        clientSignal: disconnect.signal,
         now: args.now,
-        onMeteringError: args.onMeteringError,
-        meter,
-        budgetFunded: gate.budgetFunded,
-        fundedBudget: args.fundedBudget,
-        vertexPricing: call.vertexPricing,
-        rail: args.rail,
-        grant: args.grant,
         log: args.log,
-      })
-    : undefined;
-  await writeUpstreamResponse(upstream, res, metering);
+        fields: {
+          gatewayId: record.gatewayId,
+          ownerUid: record.ownerUid,
+          provider: record.provider,
+          path: url.pathname,
+          requestId,
+          requestModel: call.requestModel,
+        },
+      });
+    } catch (err) {
+      if (isClientDisconnectError(err, disconnect.signal)) return;
+      throw err;
+    }
+    const metering: MeteringContext | undefined = shouldMeter(record.provider, req, url, upstream)
+      ? meteringContextFor({
+          req,
+          url,
+          record,
+          requestId,
+          requestModel: call.requestModel,
+          requestBodyBytes: metadata.bodyBytes,
+          cacheWriteTtl: metadata.cacheWriteTtl,
+          usageStore: args.usageStore,
+          providerKey,
+          gate,
+          now: args.now,
+          onMeteringError: args.onMeteringError,
+          meter,
+          budgetFunded: gate.budgetFunded,
+          fundedBudget: args.fundedBudget,
+          vertexPricing: call.vertexPricing,
+          rail: args.rail,
+          grant: args.grant,
+          log: args.log,
+        })
+      : undefined;
+    await writeUpstreamResponse(upstream, res, metering, disconnect.signal);
+  } finally {
+    disconnect.cleanup();
+  }
 }
 
 async function fetchAndLogUpstream(args: {
@@ -1373,6 +1708,7 @@ async function fetchAndLogUpstream(args: {
   url: string;
   init: RequestInit;
   timeoutMs: number;
+  clientSignal?: AbortSignal;
   now: () => number;
   log?: (msg: string, fields?: Record<string, unknown>) => void;
   fields: Record<string, unknown>;
@@ -1417,23 +1753,42 @@ async function fetchUpstreamHeaders(args: {
   url: string;
   init: RequestInit;
   timeoutMs: number;
+  clientSignal?: AbortSignal;
 }): Promise<globalThis.Response> {
-  const controller = new AbortController();
+  if (args.clientSignal?.aborted) {
+    throw args.clientSignal.reason ?? new ClientDisconnectedError();
+  }
+  const timeoutController = new AbortController();
+  const signal = args.clientSignal
+    ? AbortSignal.any([timeoutController.signal, args.clientSignal])
+    : timeoutController.signal;
   const timeoutError = new UpstreamHeaderTimeoutError();
   let timeout: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_resolve, reject) => {
     timeout = setTimeout(() => {
-      controller.abort(timeoutError);
+      timeoutController.abort(timeoutError);
       reject(timeoutError);
     }, args.timeoutMs);
   });
+  let onClientAbort: (() => void) | undefined;
+  const clientAborted = args.clientSignal
+    ? new Promise<never>((_resolve, reject) => {
+        onClientAbort = () => reject(args.clientSignal?.reason ?? new ClientDisconnectedError());
+        args.clientSignal?.addEventListener("abort", onClientAbort, { once: true });
+      })
+    : null;
   try {
-    return await Promise.race([
-      args.fetchImpl(args.url, { ...args.init, signal: controller.signal }),
+    const racers: Array<Promise<globalThis.Response>> = [
+      args.fetchImpl(args.url, { ...args.init, signal }),
       deadline,
-    ]);
+    ];
+    if (clientAborted) racers.push(clientAborted);
+    return await Promise.race(racers);
   } finally {
     if (timeout) clearTimeout(timeout);
+    if (onClientAbort && args.clientSignal) {
+      args.clientSignal.removeEventListener("abort", onClientAbort);
+    }
   }
 }
 
@@ -1474,18 +1829,24 @@ async function authorizeBrokerOwner(
   deps: LlmBrokerAppDeps,
   record: ModelBrokerTokenRecord,
   res: ExpressResponse,
+  bypassCache: boolean,
 ): Promise<ModelBrokerTokenRecord | null> {
   if (!deps.resolveOwnerAccess) return record;
   try {
     const access = await deps.resolveOwnerAccess({
       gatewayId: record.gatewayId,
       ownerUid: record.ownerUid,
+      traceSource: record.trace?.source ?? null,
+      secretName: record.secretName,
+      bypassCache,
     });
     if (access) {
       if (!deps.requireOwnerGrants || record.purpose !== "model") return record;
       const ownerUid = typeof access === "string" ? access : record.ownerUid;
       if (ownerUid) return { ...record, ownerUid };
     }
+    deps.resolveOwnerAccess.invalidate?.(record.gatewayId, record.ownerUid);
+    deps.providerKeyResolver?.invalidate?.(record.gatewayId, record.ownerUid);
     res.status(403).json({ error: "model broker owner is not active" });
     return null;
   } catch (error) {
@@ -1553,15 +1914,30 @@ interface BrokerRequestHandlerOptions {
   houseModels: Record<ModelBrokerProvider, string>;
   now: () => number;
   upstreamHeaderTimeoutMs: number;
+  reservations: InFlightSpendReservationTracker;
+  onInvalidToken: (req: Request) => void;
 }
 
 interface ResolvedBrokerRequest {
   url: URL;
   record: ModelBrokerTokenRecord;
   requestModel: string | null;
+  requestMetadata: ReturnType<typeof readRequestMetadata>;
   providerKey: ModelBrokerProviderKey;
   grant: OwnerModelBrokerGrant;
   rail: ModelBrokerRail;
+}
+
+async function lookupBrokerToken(
+  deps: LlmBrokerAppDeps,
+  rawToken: string,
+  nowMs: number,
+  bypassCache: boolean,
+): Promise<ModelBrokerTokenLookup> {
+  if (bypassCache && deps.store.lookupTokenUncached) {
+    return deps.store.lookupTokenUncached(rawToken, nowMs);
+  }
+  return deps.store.lookupToken(rawToken, nowMs);
 }
 
 async function authorizeBrokerCredential(
@@ -1569,20 +1945,40 @@ async function authorizeBrokerCredential(
   req: Request,
   res: ExpressResponse,
   now: () => number,
+  options: {
+    bypassCache: boolean;
+    onInvalidToken?: (req: Request) => void;
+  },
 ): Promise<ModelBrokerTokenRecord | null> {
-  const lookup = await deps.store.lookupToken(authToken(req), now());
+  const rawToken = authToken(req);
+  const nowMs = now();
+  const lookup = await lookupBrokerToken(deps, rawToken, nowMs, options.bypassCache);
   if (lookup.outcome !== "valid" || lookup.record.capped !== true) {
+    if (rawToken) deps.store.invalidateToken?.(rawToken);
+    if (lookup.outcome !== "unknown") {
+      deps.store.invalidateTokenHash?.(lookup.record.tokenHash);
+      deps.resolveOwnerAccess?.invalidate?.(lookup.record.gatewayId, lookup.record.ownerUid);
+      deps.providerKeyResolver?.invalidate?.(lookup.record.gatewayId, lookup.record.ownerUid);
+    }
+    options.onInvalidToken?.(req);
     rejectBrokerToken(deps, res, requestUrl(req), lookup);
     return null;
   }
-  return authorizeBrokerOwner(deps, lookup.record, res);
+  const authorized = await authorizeBrokerOwner(deps, lookup.record, res, options.bypassCache);
+  if (!authorized) {
+    deps.store.invalidateTokenHash?.(lookup.record.tokenHash);
+    return null;
+  }
+  return authorized;
 }
 
 function authorizeBrokerCatalog(deps: LlmBrokerAppDeps, now: () => number) {
   return async (req: Request, res: ExpressResponse, next: NextFunction): Promise<void> => {
     res.setHeader("cache-control", "no-store");
     try {
-      const record = await authorizeBrokerCredential(deps, req, res, now);
+      const record = await authorizeBrokerCredential(deps, req, res, now, {
+        bypassCache: true,
+      });
       if (!record) return;
       if (record.purpose !== "model") {
         res.status(403).json({ error: "model catalog requires a model credential" });
@@ -1607,9 +2003,10 @@ function createBrokerCatalogHandler(deps: LlmBrokerAppDeps, now: () => number) {
             record,
             providerKeys: deps.providerKeys,
             providerKeyResolver: deps.providerKeyResolver,
+            bypassCache: true,
             onError: (error) => reportBrokerResolutionError(deps, error),
           });
-      if (!await authorizeBrokerCredential(deps, req, res, now)) return;
+      if (!await authorizeBrokerCredential(deps, req, res, now, { bypassCache: true })) return;
       if (!configured) {
         res.status(503).json({ error: `${record.provider} upstream is not configured` });
         return;
@@ -1645,13 +2042,17 @@ async function resolveBrokerRequest(
     res.status(404).json({ error: "unsupported LLM broker endpoint" });
     return null;
   }
-  const record = await authorizeBrokerCredential(deps, req, res, now);
+  const record = await authorizeBrokerCredential(deps, req, res, now, {
+    bypassCache: false,
+    onInvalidToken: options.onInvalidToken,
+  });
   if (!record) return null;
   if (!providerAllowedEndpoint(record, req, url)) {
     res.status(404).json({ error: "unsupported LLM broker endpoint" });
     return null;
   }
-  const requestModel = readRequestMetadata(req.body).model;
+  const requestMetadata = readRequestMetadata(req.body);
+  const requestModel = requestMetadata.model;
   if (record.provider === "meta") {
     if (requestModel !== "muse-ember-1.0") {
       res.status(400).json({ error: "unsupported Meta model" });
@@ -1679,7 +2080,7 @@ async function resolveBrokerRequest(
     res.status(503).json({ error: "model broker rail unavailable" });
     return null;
   }
-  return { url, record, requestModel, providerKey, grant, rail };
+  return { url, record, requestModel, requestMetadata, providerKey, grant, rail };
 }
 
 function brokerGateLogger(
@@ -1723,32 +2124,108 @@ async function reportBudgetGateDenial(
   }
 }
 
+function reservationForAllowedRequest(args: {
+  reservations: InFlightSpendReservationTracker;
+  ownerKey: string;
+  record: ModelBrokerTokenRecord;
+  providerKey: ModelBrokerProviderKey;
+  grant: OwnerModelBrokerGrant;
+  rail: ModelBrokerRail;
+  gate: GateDecisionAllowed;
+  projectedChargeUsd: number;
+}): InFlightSpendReservation | null {
+  if (args.projectedChargeUsd <= 0) return null;
+  if (args.record.purpose === "embeddings" || args.providerKey.source === "owner_model_credential") {
+    return null;
+  }
+  const meter = args.rail.meter({
+    grant: args.grant,
+    gate: args.gate,
+    ownerUid: args.record.ownerUid ?? null,
+  });
+  if (meter.charge.balanceDebit) {
+    return args.reservations.reserve({
+      ownerKey: args.ownerKey,
+      amountUsd: args.projectedChargeUsd * meter.charge.priceMultiplier,
+      balanceDebit: meter.charge.balanceDebit,
+    });
+  }
+  if (args.gate.budgetFunded && args.grant.fundedBudget) {
+    return args.reservations.reserve({
+      ownerKey: args.ownerKey,
+      amountUsd: args.projectedChargeUsd,
+      fundedBudgetLedgerKey: args.grant.fundedBudget.ledgerKey,
+    });
+  }
+  if (
+    !args.gate.budgetFunded &&
+    meter.countsTowardSpendWindow &&
+    (args.grant.limits.spendWindowUsd !== null || args.grant.limits.spendWeekUsd !== null)
+  ) {
+    return args.reservations.reserve({
+      ownerKey: args.ownerKey,
+      amountUsd: args.projectedChargeUsd,
+    });
+  }
+  return null;
+}
+
 function createBrokerRequestHandler(options: BrokerRequestHandlerOptions) {
   const { requireOwnerGrants, resolveGrant, resolveOwnerAccess } = options.deps;
   if (requireOwnerGrants && (!resolveGrant || !resolveOwnerAccess)) {
     throw new Error("model broker owner grant enforcement requires grant and owner resolution");
   }
   return async (req: Request, res: ExpressResponse, next: NextFunction): Promise<void> => {
+    let reservation: InFlightSpendReservation | null = null;
     try {
       const context = await resolveBrokerRequest(options, req, res);
       if (!context) return;
       const { deps, fetchImpl, upstreamBaseUrls, houseModels, now, upstreamHeaderTimeoutMs } = options;
-      const { url, record, requestModel, providerKey, grant } = context;
+      const { url, record, requestModel, requestMetadata, providerKey, grant } = context;
       const logGate = brokerGateLogger(deps, context);
-      const gate = await preflightGate({
-        req,
-        url,
-        record,
-        grant,
-        rail: context.rail,
-        source: providerKey.source,
-        usageStore: deps.usageStore,
-        now,
-        onMeteringError: deps.onMeteringError ?? (() => undefined),
+      const ownerKey = windowOwnerKey({ gatewayId: record.gatewayId, ownerUid: record.ownerUid });
+      const projectedChargeUsd =
+        req.method.toUpperCase() === "POST"
+          ? estimateRequestReservationUsd({
+              provider: record.provider,
+              model: requestModel,
+              bodyBytes: requestMetadata.bodyBytes,
+              maxOutputTokens: requestMetadata.maxOutputTokens,
+              cacheWriteTtl: requestMetadata.cacheWriteTtl,
+              purpose: record.purpose,
+            })
+          : 0;
+      const admission = await options.reservations.runSerialized(ownerKey, async () => {
+        const gate = await preflightGate({
+          req,
+          url,
+          record,
+          grant,
+          rail: context.rail,
+          source: providerKey.source,
+          usageStore: options.reservations.wrapUsageStore(deps.usageStore, projectedChargeUsd),
+          now,
+          onMeteringError: deps.onMeteringError ?? (() => undefined),
+        });
+        if (!gate.allowed) {
+          return { gate, reservation: null as InFlightSpendReservation | null };
+        }
+        const held = reservationForAllowedRequest({
+          reservations: options.reservations,
+          ownerKey,
+          record,
+          providerKey,
+          grant,
+          rail: context.rail,
+          gate,
+          projectedChargeUsd,
+        });
+        return { gate, reservation: held };
       });
-      if (!gate.allowed) {
-        await reportBudgetGateDenial(deps, record, gate);
-        sendGateDenied(res, gate, logGate);
+      reservation = admission.reservation;
+      if (!admission.gate.allowed) {
+        await reportBudgetGateDenial(deps, record, admission.gate);
+        sendGateDenied(res, admission.gate, logGate);
         return;
       }
       await logAndForwardAllowed({
@@ -1757,7 +2234,7 @@ function createBrokerRequestHandler(options: BrokerRequestHandlerOptions) {
         url,
         record,
         providerKey,
-        gate,
+        gate: admission.gate,
         fetchImpl,
         upstreamBaseUrl: upstreamBaseUrls[record.provider],
         vertex: deps.vertex,
@@ -1777,8 +2254,93 @@ function createBrokerRequestHandler(options: BrokerRequestHandlerOptions) {
       });
     } catch (err) {
       next(err);
+    } finally {
+      reservation?.release();
     }
   };
+}
+
+function clientIpKey(req: Request): string {
+  return req.ip || req.socket?.remoteAddress || "unknown";
+}
+
+function claimedGatewayPrefix(token: string): string | null {
+  const match = TOKEN_GATEWAY_PREFIX_RE.exec(token);
+  return match ? match[1] : null;
+}
+
+function createPreAuthPostRateLimiter(
+  deps: Pick<LlmBrokerAppDeps, "store" | "preAuthRateLimit">,
+  now: () => number,
+) {
+  const config = deps.preAuthRateLimit;
+  const maxBuckets = config?.maxBuckets ?? DEFAULT_PRE_AUTH_MAX_BUCKETS;
+  const ipRequestBucket = new BoundedTokenBucket({
+    capacity: config?.capacity ?? DEFAULT_PRE_AUTH_CAPACITY,
+    refillPerSecond: config?.refillPerSecond ?? DEFAULT_PRE_AUTH_REFILL_PER_SECOND,
+    maxBuckets,
+  });
+  const gatewayRequestBucket = new BoundedTokenBucket({
+    capacity: config?.capacity ?? DEFAULT_PRE_AUTH_CAPACITY,
+    refillPerSecond: config?.refillPerSecond ?? DEFAULT_PRE_AUTH_REFILL_PER_SECOND,
+    maxBuckets,
+  });
+  const invalidAuthBucket = new BoundedTokenBucket({
+    capacity: config?.invalidCapacity ?? DEFAULT_PRE_AUTH_INVALID_CAPACITY,
+    refillPerSecond: config?.invalidRefillPerSecond ?? DEFAULT_PRE_AUTH_INVALID_REFILL_PER_SECOND,
+    maxBuckets,
+  });
+
+  const middleware = (req: Request, res: ExpressResponse, next: NextFunction): void => {
+    const url = requestUrl(req);
+    if (!allowedEndpoint(req, url)) {
+      res.status(404).json({ error: "unsupported LLM broker endpoint" });
+      return;
+    }
+    if (req.method.toUpperCase() !== "POST") {
+      next();
+      return;
+    }
+    const nowMs = now();
+    const ipKey = clientIpKey(req);
+    const token = authToken(req);
+    const knownValidToken = token.length > 0 && deps.store.hasValidCachedToken?.(token, nowMs) === true;
+    if (!knownValidToken) {
+      const invalidRetryAfter = invalidAuthBucket.retryAfterSeconds(ipKey, nowMs);
+      if (invalidRetryAfter !== null) {
+        res.setHeader("retry-after", String(invalidRetryAfter));
+        res.status(429).json({ error: "too many invalid broker authentication attempts" });
+        return;
+      }
+    }
+    const ipDecision = ipRequestBucket.take(ipKey, nowMs);
+    if (!ipDecision.allowed) {
+      res.setHeader("retry-after", String(ipDecision.retryAfterSeconds));
+      res.status(429).json({ error: "model broker pre-auth rate limit exceeded" });
+      return;
+    }
+    if (!token) {
+      invalidAuthBucket.take(ipKey, nowMs);
+      res.status(401).json({ error: "invalid broker token" });
+      return;
+    }
+    const gatewayPrefix = claimedGatewayPrefix(token);
+    if (gatewayPrefix) {
+      const gwDecision = gatewayRequestBucket.take(`${ipKey}\0${gatewayPrefix}`, nowMs);
+      if (!gwDecision.allowed) {
+        res.setHeader("retry-after", String(gwDecision.retryAfterSeconds));
+        res.status(429).json({ error: "model broker pre-auth rate limit exceeded" });
+        return;
+      }
+    }
+    next();
+  };
+
+  const recordInvalidToken = (req: Request): void => {
+    invalidAuthBucket.take(clientIpKey(req), now());
+  };
+
+  return { middleware, recordInvalidToken };
 }
 
 export function createLlmBrokerApp(deps: LlmBrokerAppDeps): express.Express {
@@ -1830,6 +2392,8 @@ export function createLlmBrokerApp(deps: LlmBrokerAppDeps): express.Express {
   const now = deps.now ?? Date.now;
   const upstreamHeaderTimeoutMs =
     deps.upstreamHeaderTimeoutMs ?? DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS;
+  const reservations = deps.inFlightReservations ?? new InFlightSpendReservationTracker();
+  const preAuth = createPreAuthPostRateLimiter(deps, now);
 
   app.disable("x-powered-by");
 
@@ -1866,6 +2430,13 @@ export function createLlmBrokerApp(deps: LlmBrokerAppDeps): express.Express {
 
   app.use(
     "/v1",
+    rateLimit({
+      windowMs: 60_000,
+      limit: 60_000,
+      standardHeaders: false,
+      legacyHeaders: false,
+    }),
+    preAuth.middleware,
     express.raw({ type: "*/*", limit: deps.bodyLimit ?? DEFAULT_BODY_LIMIT }),
     createBrokerRequestHandler({
       deps,
@@ -1875,6 +2446,8 @@ export function createLlmBrokerApp(deps: LlmBrokerAppDeps): express.Express {
       houseModels,
       now,
       upstreamHeaderTimeoutMs,
+      reservations,
+      onInvalidToken: preAuth.recordInvalidToken,
     }),
   );
 

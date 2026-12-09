@@ -225,4 +225,27 @@ describe("installing", () => {
     expect(run.stderr).toContain("is not a git checkout");
     expect(ranRecipes()).toEqual([]);
   });
+
+  it("rejects option-injection values in OCTOGEE_CLOUD_REF and OCTOGEE_CLOUD_REPOSITORY", () => {
+    stubTools(LOCAL_TOOLS);
+    const script = readFileSync(join(REPO_ROOT, "install.sh"), "utf8");
+    for (const env of [{ OCTOGEE_CLOUD_REF: "--upload-pack=id" }, { OCTOGEE_CLOUD_REPOSITORY: "-u evil" }]) {
+      const run = host.run("-", ["--target=local", "--yes", "--no-prompt"], { input: script, env });
+      expect(run.status).toBe(1);
+      expect(ranRecipes()).toEqual([]);
+    }
+  });
+});
+
+describe("foundation gateway manifest security", () => {
+  it("defaults Mattermost DMs to pairing without wildcard allowFrom and locks down pod/container securityContext", () => {
+    const raw = readFileSync(join(REPO_ROOT, "deploy/manifests/gateway.yaml"), "utf8");
+    expect(raw).toContain('"dmPolicy": "pairing"');
+    expect(raw).not.toContain('"dmPolicy": "open"');
+    expect(raw).not.toContain('"allowFrom": ["*"]');
+    expect(raw).toContain("automountServiceAccountToken: false");
+    expect(raw).toContain("runAsNonRoot: true");
+    expect(raw).toContain("allowPrivilegeEscalation: false");
+    expect(raw).toMatch(/drop:\s*\[ALL\]/);
+  });
 });

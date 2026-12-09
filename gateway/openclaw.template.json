@@ -126,7 +126,16 @@
       "conversations_send",
       "conversations_turn",
       "browser",
-      "computer"
+      "computer",
+      "gateway",
+      "plugins",
+      "secrets",
+      "apply_patch",
+      "code_execution",
+      "sessions",
+      "sessions_create",
+      "sessions_search",
+      "session_project"
     ],
     "alsoAllow": [
       "automations",
@@ -237,7 +246,7 @@
   "commands": {
     "native": "auto",
     "nativeSkills": "auto",
-    "restart": true,
+    "restart": false,
     "bash": false,
     "config": false,
     "mcp": false,

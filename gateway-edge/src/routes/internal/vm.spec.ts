@@ -27,10 +27,12 @@ function configureIsolatedGatewayAuth() {
   ));
 }
 
-function app(controlUrl: string | null, fetchImpl: typeof fetch) {
+const TEST_CONTROL_SECRET = "vm-sidecar-secret-0123456789abcdef";
+
+function app(controlUrl: string | null, fetchImpl: typeof fetch, controlSecret: string | undefined = TEST_CONTROL_SECRET) {
   const a = express();
   a.use(express.json());
-  a.use("/internal/computer", createInternalVmRouter({ controlUrl, fetchImpl }));
+  a.use("/internal/computer", createInternalVmRouter({ controlUrl, fetchImpl, controlSecret }));
   return a;
 }
 
@@ -88,7 +90,9 @@ describe("internal VM routes", () => {
     const [url, init] = (fetchImpl as unknown as { mock: { calls: Array<[string, RequestInit]> } }).mock.calls[0];
     expect(url).toBe("http://127.0.0.1:7777/style");
     expect(init.method).toBe("POST");
-    expect(init.headers).toEqual({ "content-type": "application/json" });
+    const styleHeaders = new Headers(init.headers);
+    expect(styleHeaders.get("content-type")).toBe("application/json");
+    expect(styleHeaders.get("x-octogee-control-secret")).toBe(TEST_CONTROL_SECRET);
     expect(JSON.parse(String(init.body))).toEqual({ style: "familiar", accent: "#0ea5e9" });
   });
 
@@ -98,7 +102,9 @@ describe("internal VM routes", () => {
     expect(res.status).toBe(200);
     expect(res.body).toEqual({ note: "Deploying." });
     const [, noteInit] = (ok as unknown as { mock: { calls: Array<[string, RequestInit]> } }).mock.calls[0];
-    expect(noteInit.headers).toEqual({ "content-type": "application/json" });
+    const noteHeaders = new Headers(noteInit.headers);
+    expect(noteHeaders.get("content-type")).toBe("application/json");
+    expect(noteHeaders.get("x-octogee-control-secret")).toBe(TEST_CONTROL_SECRET);
     expect(JSON.parse(String(noteInit.body))).toEqual({ note: "Deploying." });
 
     const rejected = upstream(500, { error: "octo-desktop-style failed" });
@@ -129,10 +135,16 @@ describe("internal VM routes", () => {
     expect(fetchImpl).not.toHaveBeenCalled();
   });
 
-  it("answers computer_unreachable when the desktop control API is down", async () => {
+  it("answers computer_unreachable when the desktop control API is down or its secret is unavailable", async () => {
     const fetchImpl = vi.fn(async () => { throw new Error("ECONNREFUSED"); }) as unknown as typeof fetch;
     const res = await request(app("http://127.0.0.1:7777", fetchImpl)).post("/internal/computer/desk/note").set("x-k8s-sa-token", "valid-ksa-token").send({ note: "hi" });
     expect(res.status).toBe(503);
     expect(res.body).toEqual({ error: "computer_unreachable" });
+
+    const unused = upstream(200, { note: "hi" });
+    const missing = await request(app("http://127.0.0.1:7777", unused, "")).post("/internal/computer/desk/note").set("x-k8s-sa-token", "valid-ksa-token").send({ note: "hi" });
+    expect(missing.status).toBe(503);
+    expect(missing.body).toEqual({ error: "computer_unreachable" });
+    expect(unused).not.toHaveBeenCalled();
   });
 });

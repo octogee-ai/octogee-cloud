@@ -9,7 +9,7 @@ function harness(gateway: { gatewayClass: "shared" | "isolated"; ownerUid: strin
   const readGateway = vi.fn(async () => gateway);
   const readUserBySlug = vi.fn(async () => ({ uid: "uid-alice", slug: "alice" }));
   const ensureCredentials = vi.fn(async () => { order.push("credentials"); });
-  const transferOwnership = vi.fn<(user: { uid: string; slug: string }, target: "shared" | "isolated", assertCurrent?: () => Promise<void>) => Promise<void>>(async () => { order.push("ownership"); });
+  const transferOwnership = vi.fn<(user: { uid: string; slug: string }, target: { gatewayClass: "shared" | "isolated"; gatewayId: string }, assertCurrent?: () => Promise<void>) => Promise<void>>(async () => { order.push("ownership"); });
   return { order, readGateway, readUserBySlug, ensureCredentials, transferOwnership,
     prepare: createMigrationAgentStorePreparer({ readGateway, readUserBySlug, ensureCredentials, transferOwnership }) };
 }
@@ -45,13 +45,13 @@ describe("migration agent-store ownership", () => {
     expect(assertSharedHandoffAllowed.mock.calls).toEqual([["uid-alice"], ["uid-alice"]]);
   });
 
-  it.each(["shared", "isolated"] as const)("prepares %s ownership from the authoritative user identity", async gatewayClass => {
+  it.each(["shared", "isolated"] as const)("prepares %s ownership for the target Gateway from the authoritative user identity", async gatewayClass => {
     const h = harness({ gatewayClass, ownerUid: gatewayClass === "isolated" ? "uid-alice" : null, builderSlug: gatewayClass === "isolated" ? "alice" : null });
     await h.prepare("target", "alice");
     expect(h.readGateway).toHaveBeenCalledWith("target");
     expect(h.readUserBySlug).toHaveBeenCalledWith("alice");
     expect(h.ensureCredentials).toHaveBeenCalledWith("target");
-    expect(h.transferOwnership).toHaveBeenCalledWith({ uid: "uid-alice", slug: "alice" }, gatewayClass);
+    expect(h.transferOwnership).toHaveBeenCalledWith({ uid: "uid-alice", slug: "alice" }, { gatewayClass, gatewayId: "target" });
     expect(h.order).toEqual(["credentials", "ownership"]);
   });
 
@@ -96,7 +96,7 @@ describe("claimed agent-store recovery authority", () => {
     const h = harness({ gatewayClass: "shared", ownerUid: null, builderSlug: null });
     const assertCurrent = vi.fn(async () => undefined);
     await h.prepare("source", "alice", { expectedUserUid: "uid-alice", assertCurrent });
-    expect(h.transferOwnership).toHaveBeenCalledExactlyOnceWith({ uid: "uid-alice", slug: "alice" }, "shared", assertCurrent);
+    expect(h.transferOwnership).toHaveBeenCalledExactlyOnceWith({ uid: "uid-alice", slug: "alice" }, { gatewayClass: "shared", gatewayId: "source" }, assertCurrent);
   });
 
   it.each(["changed-uid", "claim-lost", "gateway-rebound", "slug-reassigned"] as const)("refuses stale ownership before transfer after credential await: %s", async scenario => {

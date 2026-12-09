@@ -116,12 +116,18 @@ spec:
             # would ride along are MM session cookies that we don't use.
             - name: MM_SERVICESETTINGS_CORSALLOWCREDENTIALS
               value: "true"
-            # When true, `POST /api/v4/opengraph` responds 200 with link
-            # metadata. When unset MM 11.x returns 404, which Safari/Chrome
-            # log at the network layer even though the app handles the miss
-            # gracefully. Default lives in values.yaml (.enableLinkPreviews).
+            - name: MM_PRIVACYSETTINGS_SHOWEMAILADDRESS
+              value: "false"
+            - name: MM_PRIVACYSETTINGS_SHOWFULLNAME
+              value: "false"
+            - name: MM_SERVICESETTINGS_RESTRICTDIRECTMESSAGE
+              value: "team"
+            - name: MM_SERVICESETTINGS_ENABLEINCOMINGWEBHOOKS
+              value: "false"
+            - name: MM_SERVICESETTINGS_ENABLEOUTGOINGWEBHOOKS
+              value: "false"
             - name: MM_SERVICESETTINGS_ENABLELINKPREVIEWS
-              value: {{ .Values.enableLinkPreviews | default true | quote }}
+              value: {{ if .Values.enableLinkPreviews }}"true"{{ else }}"false"{{ end }}
             - name: MM_PLUGINSETTINGS_ENABLEUPLOADS
               value: "true"
             - name: MM_METRICSSETTINGS_ENABLE

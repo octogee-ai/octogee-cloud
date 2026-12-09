@@ -2,6 +2,7 @@ import { clientRequestLimit } from "@octogee/core/http/authenticated-request-lim
 import { Router, type Response } from "express";
 import { requireGatewayInternalAuth } from "../../middleware/gateway-internal-auth.js";
 import { logger } from "@octogee/core/http/logging";
+import { buildDesktopControlHeaders } from "../../lib/desktop-control-secret.js";
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]"]);
 const STYLES = new Set(["familiar", "omarchy"]);
@@ -41,6 +42,7 @@ export function noteRequest(body: unknown): { note: string } | null {
 export interface InternalVmRouterDeps {
   controlUrl: string | null;
   fetchImpl?: typeof fetch;
+  controlSecret?: string | (() => Promise<string | null>);
 }
 
 export function createInternalVmRouter(deps: InternalVmRouterDeps): Router {
@@ -53,12 +55,18 @@ export function createInternalVmRouter(deps: InternalVmRouterDeps): Router {
       res.status(404).json({ error: "computer_unavailable" });
       return;
     }
+    const headers = await buildDesktopControlHeaders(deps.controlSecret);
+    if (!headers) {
+      logger.warn("desktop control API secret unavailable", { path });
+      res.status(503).json({ error: "computer_unreachable" });
+      return;
+    }
     let upstream: globalThis.Response;
     let text: string;
     try {
       upstream = await fetchImpl(`${deps.controlUrl}${path}`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers,
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
       });

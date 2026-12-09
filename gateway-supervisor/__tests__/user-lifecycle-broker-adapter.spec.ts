@@ -44,7 +44,7 @@ import { readProjectRestoreReady } from "@octogee/core/project-asset-state";
 import { recordIsolatedNativeInitialState } from "../lib/isolated-native-initial-state.js";
 import { activationManifestTarPath, captureTargetWorkspaceIdentities, restoreTargetWorkspaceIdentities, captureSourceWorkspaceIdentities, writeActivationManifest, readActivationManifest as realReadActivationManifest } from "@octogee/core/migration-activation-manifest";
 import { createRestoreHandler } from "../lib/fleet-http-migration/index.js";
-import { gatewayScopedJobId, signFleetRequest } from "../lib/fleet-signature.js";
+import { gatewayScopedJobId, signFleetHttpRequest } from "../lib/fleet-signature.js";
 import { FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
 import type { Request, Response as ExpressResponse } from "express";
 import { recordConfigRestoreOmissions, recordDurableConfigProjection } from "../lib/system-config.js";
@@ -468,7 +468,6 @@ function mkClient(overrides: Partial<FleetBrokerClient> = {}): FleetBrokerClient
     assignedUsers: vi.fn(async () => []),
     assignmentRoster: vi.fn(async () => [{ uid: "uid-alice", state: "serving", epoch: 0 }]),
     uidForSlug: vi.fn(async () => "uid-tester10"),
-    githubTokenForSync: vi.fn(async () => null),
     userSnapshot: vi.fn(async () => aliceSnapshot()),
     reconcileProjectAgentMembership: vi.fn(async () => undefined),
     setProvisioningStatus: vi.fn(async () => undefined),
@@ -1776,8 +1775,9 @@ describe("buildBrokeredLifecycleAdapter migration import activation", () => {
         ensureUserDirectories: () => undefined, writeUserTemplateFiles: async () => undefined, blobSyncForSlug: async () => undefined,
         restoreByosubForAgent: async () => ({ restored: false, present: false }), isIsolatedGateway: () => false };
       const body = { migrationId: snapshot.restoreAuthority.migrationId, uid: snapshot.uid, slug: snapshot.slug, snapshot };
-      const rawBody = JSON.stringify(body), signature = signFleetRequest(FLEET_KEY_PAIR.privateKey, gatewayScopedJobId(body.migrationId, "shared-source"), rawBody);
-      const req = { header: () => signature, params: { gatewayId: "shared-source" }, rawBody } as unknown as Request;
+      const restorePath = "/restore/shared-source";
+      const rawBody = JSON.stringify(body), signature = signFleetHttpRequest(FLEET_KEY_PAIR.privateKey, { method: "POST", path: restorePath, jobId: gatewayScopedJobId(body.migrationId, "shared-source"), rawBody });
+      const req = { method: "POST", originalUrl: restorePath, header: () => signature, params: { gatewayId: "shared-source" }, rawBody } as unknown as Request;
       let status: number | undefined, payload: unknown;
       const res = { status(code: number) { status = code; return this; }, json(value: unknown) { payload = value; return this; } } as unknown as ExpressResponse;
       await createRestoreHandler({ gatewayId: "shared-source", publicKey: FLEET_KEY_PAIR.publicKey, adapter, log: vi.fn() })(req, res, vi.fn());
@@ -5110,7 +5110,6 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
     expect(rpc.agentsCreate).toHaveBeenCalledWith({ name: agentId, workspace });
     if (source === "deferred GitHub") {
       expect(gitMocks.cloneProjectRepo).not.toHaveBeenCalled();
-      expect(client.githubTokenForSync).not.toHaveBeenCalled();
     }
     expect(client.reportProjectAgentReadiness).toHaveBeenCalledWith("uid-alice", [expect.objectContaining({ projectId })]);
   });

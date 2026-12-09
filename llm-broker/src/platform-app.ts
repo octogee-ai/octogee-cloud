@@ -10,7 +10,10 @@ import {
 } from "@octogee/core/model-broker/limits";
 import { createCachedHouseModelResolver } from "@octogee/core/model-broker/model-config";
 import { platformRailRegistry } from "@octogee/core/model-broker/rails";
-import { createModelBrokerTokenStore } from "@octogee/core/model-broker/tokens";
+import {
+  createCachedModelBrokerTokenStore,
+  createModelBrokerTokenStore,
+} from "@octogee/core/model-broker/tokens";
 import type { ModelBrokerUsageStore } from "@octogee/core/model-broker/usage";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import type { UserAccountReader } from "@octogee/core/user-account";
@@ -84,13 +87,17 @@ export function createPlatformLlmBrokerApp(sources: PlatformLlmBrokerSources): e
   const vertexConfig = vertexProviderConfigFromEnv({ ...env });
   const log = (message: string, fields?: Record<string, unknown>) => logger.info(message, fields);
 
+  const now = sources.now ?? Date.now;
+  const hotPathCacheTtlMs =
+    parseOptionalLimitNumber(env.LLM_BROKER_HOT_PATH_CACHE_TTL_MS) ?? undefined;
+
   const resolveGrant = createCachedOwnerModelBrokerGrantResolver({
     rails,
     state,
     accounts: sources.accounts,
     ...(sources.ledger ? { ownerGrants: sources.ledger } : {}),
     defaults: envDefaultModelBrokerLimits({ ...env }),
-    ttlMs: parseOptionalLimitNumber(env.LLM_BROKER_GRANT_CACHE_TTL_MS) ?? undefined,
+    ttlMs: parseOptionalLimitNumber(env.LLM_BROKER_GRANT_CACHE_TTL_MS) ?? hotPathCacheTtlMs,
     log,
   });
 
@@ -99,7 +106,7 @@ export function createPlatformLlmBrokerApp(sources: PlatformLlmBrokerSources): e
         ledger: sources.ledger,
         rails,
         env,
-        now: sources.now,
+        now,
         onGrantChanged: (uid) => resolveGrant.invalidateOwner(uid),
         logger,
         reviewServiceAccountToken: sources.reviewServiceAccountToken,
@@ -109,14 +116,20 @@ export function createPlatformLlmBrokerApp(sources: PlatformLlmBrokerSources): e
 
   const onBudgetInterruption = budgetInterruptionHandler(sources);
 
+  const tokenStore = createCachedModelBrokerTokenStore(createModelBrokerTokenStore(state), {
+    ttlMs: hotPathCacheTtlMs,
+    now,
+  });
   return createLlmBrokerApp({
-    store: createModelBrokerTokenStore(state),
+    store: tokenStore,
     usageStore: sources.usageStore,
     providerKeys,
     providerKeyResolver: createModelBrokerProviderKeyResolver({
       store: state,
       platformKeys: providerKeys,
       readSecret: sources.readSecret,
+      cacheTtlMs: hotPathCacheTtlMs,
+      now,
     }),
     ...(vertexConfig ? { vertex: { ...vertexConfig, accessToken: createVertexAccessTokenResolver() } } : {}),
     providerUpstreamBaseUrls: {
@@ -139,12 +152,16 @@ export function createPlatformLlmBrokerApp(sources: PlatformLlmBrokerSources): e
     rails,
     resolveGrant,
     requireOwnerGrants: env.LLM_BROKER_REQUIRE_OWNER_GRANTS === "true",
-    resolveOwnerAccess: createModelBrokerOwnerResolver(state),
+    resolveOwnerAccess: createModelBrokerOwnerResolver(state, {
+      cacheTtlMs: hotPathCacheTtlMs,
+      now,
+    }),
+    hotPathCacheTtlMs,
     log,
     onMeteringError: (err) => logger.error("llm-broker usage metering failed", { err }),
     ...(onBudgetInterruption ? { onBudgetInterruption } : {}),
     ...(controlRouter ? { controlRouter } : {}),
     ...(sources.fetchImpl ? { fetchImpl: sources.fetchImpl } : {}),
-    ...(sources.now ? { now: sources.now } : {}),
+    now,
   });
 }

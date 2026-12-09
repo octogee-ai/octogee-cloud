@@ -3,7 +3,7 @@ import type { Request, Response } from "express";
 import { createUnmountHandler } from "../lib/fleet-http-migration/index.js";
 import { evictLocalUser } from "../lib/fleet-provisioner.js";
 import type { UserLifecycleAdapter, RemoveUserResult } from "../lib/user-lifecycle.js";
-import { gatewayScopedJobId, signFleetRequest } from "../lib/fleet-signature.js";
+import { gatewayScopedJobId, signFleetHttpRequest } from "../lib/fleet-signature.js";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
 import { FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
 
@@ -12,12 +12,16 @@ const GATEWAY_ID = "gw-a";
 function signedUnmountRequest(slug: string): Request {
   const body = { migrationId: "mig-1", slug };
   const rawBody = JSON.stringify(body);
-  const signature = signFleetRequest(
-    FLEET_KEY_PAIR.privateKey,
-    gatewayScopedJobId(body.migrationId, GATEWAY_ID),
+  const path = `/unmount/${GATEWAY_ID}`;
+  const signature = signFleetHttpRequest(FLEET_KEY_PAIR.privateKey, {
+    method: "POST",
+    path,
+    jobId: gatewayScopedJobId(body.migrationId, GATEWAY_ID),
     rawBody,
-  );
+  });
   return {
+    method: "POST",
+    originalUrl: path,
     header: (name: string) => (name.toLowerCase() === SIGNATURE_HEADER.toLowerCase() ? signature : undefined),
     params: { gatewayId: GATEWAY_ID },
     rawBody,

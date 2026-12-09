@@ -48,6 +48,7 @@ spec:
           imagePullPolicy: IfNotPresent
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
           lifecycle:
@@ -75,12 +76,14 @@ spec:
             - name: GATEWAY_VM_ROUTES_FILE
               value: /etc/octogee/vm-routes/routes.json
             {{- end }}
-          {{- if $computer.enabled }}
           volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+            {{- if $computer.enabled }}
             - name: vm-routes
               mountPath: /etc/octogee/vm-routes
               readOnly: true
-          {{- end }}
+            {{- end }}
           startupProbe:
             httpGet:
               path: /health
@@ -107,13 +110,15 @@ spec:
           resources:
             {{- $routerResources := $router.resources | default .Values.resources -}}
             {{- toYaml $routerResources | nindent 12 }}
-      {{- if ((.Values.global).computer | default dict).enabled }}
       volumes:
+        - name: tmp
+          emptyDir: {}
+        {{- if ((.Values.global).computer | default dict).enabled }}
         - name: vm-routes
           configMap:
             name: octogee-vm-routes
             optional: true
-      {{- end }}
+        {{- end }}
 ---
 apiVersion: policy/v1
 kind: PodDisruptionBudget

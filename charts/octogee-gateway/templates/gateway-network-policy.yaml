@@ -42,8 +42,6 @@ spec:
               app: octogee-gateway
       ports:
         - protocol: TCP
-          port: {{ .Values.env.fleetControllerPort | default "3003" }}
-        - protocol: TCP
           port: {{ .Values.env.migrationRsyncPort | default "30873" }}
     - from:
         - namespaceSelector:

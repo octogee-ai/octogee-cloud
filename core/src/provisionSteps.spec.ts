@@ -1,4 +1,7 @@
 import { describe, expect, it } from "vitest";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import {
   installUserEntitlements,
   staticUserEntitlements,
@@ -9,6 +12,7 @@ import {
   buildRemoveUserConfig,
   buildProvisionedUserPatch,
   buildUserProductFields,
+  createUserDirectories,
 } from "./provisionSteps.js";
 
 describe("provisioned user state", () => {
@@ -125,5 +129,30 @@ describe("buildRemoveUserConfig", () => {
     expect(config.channels?.mattermost?.accounts).toEqual({
       "alice-b-proj-x": { botToken: "s" },
     });
+  });
+});
+
+describe("createUserDirectories symlink verification", () => {
+  it("refuses symlinked customerDir and symlinked subdirectories", () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-provision-dirs-"));
+    try {
+      const outside = path.join(root, "outside");
+      fs.mkdirSync(outside, { recursive: true });
+      const linkedCustomer = path.join(root, "linked-customer");
+      fs.symlinkSync(outside, linkedCustomer);
+      const baseCtx = buildProvisioningContext("uid-1", { username: "alice", tier: "trial" });
+
+      expect(() => createUserDirectories({ ...baseCtx, customerDir: linkedCustomer }))
+        .toThrow(/symlink|directory/i);
+      expect(fs.existsSync(path.join(outside, "projects"))).toBe(false);
+
+      const realCustomer = path.join(root, "real-customer");
+      fs.mkdirSync(realCustomer, { recursive: true });
+      fs.symlinkSync(outside, path.join(realCustomer, "projects"));
+      expect(() => createUserDirectories({ ...baseCtx, customerDir: realCustomer }))
+        .toThrow(/symlink|directory/i);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 });

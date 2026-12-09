@@ -37,6 +37,11 @@ function header(req: Request, name: string): string {
   return typeof value === "string" ? value : "";
 }
 
+function isFormUrlEncoded(req: Request): boolean {
+  const mediaType = header(req, "content-type").split(";")[0]?.trim().toLowerCase() ?? "";
+  return mediaType === "application/x-www-form-urlencoded";
+}
+
 function commandBody(req: Request): Buffer {
   return Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
 }
@@ -108,6 +113,11 @@ export function createMattermostCommandRoutes(deps: MattermostCommandRoutesDeps)
       res.status(401).json({ error: "unauthorized" });
       return;
     }
+    if (!isFormUrlEncoded(req)) {
+      deps.log("[mattermost-commands] rejected a /ui command with unsupported content-type");
+      res.status(415).json({ error: "unsupported-media-type" });
+      return;
+    }
     const command = parseSlashCommand(commandBody(req));
     if (!command) {
       res.status(400).json({ error: "invalid-command" });
@@ -151,6 +161,18 @@ export function createMattermostCommandRoutes(deps: MattermostCommandRoutesDeps)
           return;
         }
         const user = await deps.store.users.records.findByMattermostUserId(command.userId);
+        if (user) {
+          const slug = user.slug ?? user.workspaceId;
+          const workspace = slug ? await deps.store.workspaces.records.get(slug) : null;
+          if (workspace?.mattermostTeamId !== command.teamId) {
+            deps.log("[mattermost-commands] rejected a /ui command whose team does not match the user's workspace", {
+              uid: user.uid,
+              teamId: command.teamId,
+            });
+            res.status(403).json({ error: "forbidden" });
+            return;
+          }
+        }
         const launch: OwnerControlUiLaunch = user
           ? await mintOwnerControlUiLaunch(deps.store, user.uid)
           : { kind: "not-owner" };

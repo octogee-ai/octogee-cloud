@@ -83,6 +83,7 @@ export const BROKER_ATTEMPTS = 2;
 export const BROKER_ATTEMPT_TIMEOUT_MS = 2200;
 export const BROKER_RETRY_BACKOFF_MS = 250;
 export const BROKER_TOTAL_BUDGET_MS = 4800;
+export const BROKER_BATCH_DEADLINE_MS = 35000;
 export const BROKER_CONCURRENCY = 12;
 
 const AGENTS_DIR =
@@ -191,17 +192,16 @@ function scopedSlugForId(id) {
   return null;
 }
 
-/** Validate a single id against grammar and the gateway's on-disk agent roster. */
-function validateId(id) {
+function validateId(id, roster = KNOWN_AGENT_ROSTER) {
   if (typeof id !== "string" || id.length === 0 || id.length > 256) {
     return `id is not a non-empty string ≤256 chars`;
   }
   const scope = scopedSlugForId(id);
   if (!scope) return VALID_ID_GRAMMAR_MESSAGE;
-  if (!KNOWN_AGENT_ROSTER.slugs.has(scope.slug)) {
+  if (!roster.slugs.has(scope.slug)) {
     return `slug "${scope.slug}" has no provisioned agent dir`;
   }
-  if (scope.agentId && !KNOWN_AGENT_ROSTER.agentIds.has(scope.agentId)) {
+  if (scope.agentId && !roster.agentIds.has(scope.agentId)) {
     return `agent "${scope.agentId}" is not provisioned on this gateway`;
   }
   return null;
@@ -288,18 +288,19 @@ function retryable(error) {
   return err;
 }
 
-/** A 5xx or a transport failure may be a blip; a 4xx is the broker's decision
- *  and a malformed 200 is a broken contract — neither heals on retry. */
-async function brokerAttempt(fetchImpl, url, headers, payload, timeoutMs) {
+async function brokerAttempt({ fetchImpl, url, headers, payload, timeoutMs, parentSignal }) {
   let res;
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const signal = parentSignal ? AbortSignal.any([timeoutSignal, parentSignal]) : timeoutSignal;
   try {
     res = await fetchImpl(url, {
       method: "POST",
       headers,
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal,
     });
   } catch (err) {
+    if (parentSignal?.aborted) throw err;
     throw retryable(err);
   }
   if (!res.ok) {
@@ -314,14 +315,6 @@ async function brokerAttempt(fetchImpl, url, headers, payload, timeoutMs) {
   return { value: body.value, expiresAt: body.expiresAt };
 }
 
-/**
- * Materialize one byok-* ref via the octogee-api broker. The broker re-validates
- * the id grammar, roster-scopes the slug to THIS gateway, and reads Secret
- * Manager on our behalf — the resolver holds no GCP creds. The full id
- * (byok-{slug}-{provider}[/version]) goes to the broker, which parses it. `deps`
- * (token, fetchImpl) are injectable for tests; production reads the projected KSA
- * token from disk and uses the global fetch.
- */
 function resolverDeps(deps) {
   const token = deps.token ?? fs.readFileSync(KSA_TOKEN_PATH, "utf8").trim();
   const headers = { "content-type": "application/json", "x-k8s-sa-token": token };
@@ -336,12 +329,13 @@ function resolverDeps(deps) {
     sleep: deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
     now: deps.now ?? Date.now,
     expiryDir: deps.expiryDir,
+    signal: deps.signal,
     headers,
   };
 }
 
 export async function resolveOne(id, deps = {}) {
-  const { fetchImpl, attemptTimeoutMs, backoffMs, budgetMs, sleep, now, expiryDir, headers } =
+  const { fetchImpl, attemptTimeoutMs, backoffMs, budgetMs, sleep, now, expiryDir, signal, headers } =
     resolverDeps(deps);
   const { route, payload } = brokerRouteFor(id);
   const url = `${BROKER_BASE_URL}${route}`;
@@ -349,96 +343,170 @@ export async function resolveOne(id, deps = {}) {
   const remainingMs = () => budgetMs - (now() - startedAt);
 
   for (let attempt = 1; ; attempt++) {
+    if (signal?.aborted) throw signal.reason ?? new Error("batch deadline exceeded");
     try {
-      const resolved = await brokerAttempt(
+      const resolved = await brokerAttempt({
         fetchImpl,
         url,
         headers,
         payload,
-        Math.min(attemptTimeoutMs, Math.max(1, remainingMs())),
-      );
+        timeoutMs: Math.min(attemptTimeoutMs, Math.max(1, remainingMs())),
+        parentSignal: signal,
+      });
       recordResolvedBrokerTokenExpiry(id, resolved.expiresAt, expiryDir);
       return resolved.value;
     } catch (err) {
       const budgetLeft = remainingMs() - backoffMs;
-      if (attempt >= BROKER_ATTEMPTS || err?.retryable !== true || budgetLeft <= 0) throw err;
+      if (signal?.aborted || attempt >= BROKER_ATTEMPTS || err?.retryable !== true || budgetLeft <= 0) throw err;
       audit(`retry id=${JSON.stringify(id)} attempt=${attempt} reason=${JSON.stringify(err.message)}`);
       await sleep(backoffMs);
     }
   }
 }
 
-export async function resolveBatch(ids, resolve = resolveOne) {
-  const values = {};
-  const errors = {};
+function defineEntry(target, key, value) {
+  Object.defineProperty(target, key, {
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  });
+}
+
+function configuredBatchDeadlineMs(explicitDeadlineMs) {
+  if (typeof explicitDeadlineMs === "number" && Number.isFinite(explicitDeadlineMs) && explicitDeadlineMs > 0) {
+    return explicitDeadlineMs;
+  }
+  const envValue = Number(process.env.OCTOGEE_SECRET_RESOLVER_BATCH_DEADLINE_MS);
+  if (Number.isFinite(envValue) && envValue > 0) return envValue;
+  return BROKER_BATCH_DEADLINE_MS;
+}
+
+export async function resolveBatch(ids, resolve = resolveOne, options = {}) {
+  const values = Object.create(null);
+  const errors = Object.create(null);
+  const uniqueIds = [...new Set(ids)];
+  if (uniqueIds.length === 0) return { values, errors };
+
+  const deadlineMs = configuredBatchDeadlineMs(options.batchDeadlineMs);
+  const controller = new AbortController();
+  let deadlineReached = false;
+  let resolveDeadline;
+  const deadlinePromise = new Promise((done) => {
+    resolveDeadline = done;
+  });
+  const timer = setTimeout(() => {
+    deadlineReached = true;
+    controller.abort(new Error("batch deadline exceeded"));
+    resolveDeadline();
+  }, deadlineMs);
+  timer.unref?.();
+
   let next = 0;
 
   async function worker() {
     for (;;) {
+      if (deadlineReached) return;
       const index = next++;
-      if (index >= ids.length) return;
-      const id = ids[index];
+      if (index >= uniqueIds.length) return;
+      const id = uniqueIds[index];
       try {
-        values[id] = await resolve(id);
+        const outcome = await Promise.race([
+          Promise.resolve().then(() => resolve(id, { signal: controller.signal })).then(
+            (value) => ({ ok: true, value }),
+            (err) => ({ ok: false, err }),
+          ),
+          deadlinePromise.then(() => ({ ok: false, err: new Error("batch deadline exceeded") })),
+        ]);
+        if (outcome.ok) {
+          defineEntry(values, id, outcome.value);
+        } else {
+          defineEntry(errors, id, { message: outcome.err?.message || String(outcome.err) });
+        }
       } catch (err) {
-        errors[id] = { message: err?.message || String(err) };
+        defineEntry(errors, id, { message: err?.message || String(err) });
       }
     }
   }
 
-  await Promise.all(
-    Array.from(
-      { length: Math.min(BROKER_CONCURRENCY, ids.length) },
-      () => worker(),
-    ),
-  );
+  try {
+    await Promise.all(
+      Array.from(
+        { length: Math.min(BROKER_CONCURRENCY, uniqueIds.length) },
+        () => worker(),
+      ),
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+
+  for (const id of uniqueIds) {
+    if (!Object.prototype.hasOwnProperty.call(values, id) && !Object.prototype.hasOwnProperty.call(errors, id)) {
+      defineEntry(errors, id, { message: "batch deadline exceeded" });
+    }
+  }
+
   return { values, errors };
 }
 
-/** Cap on per-call audit-log lines for rejects. A flood of rejects
- *  (probing for slugs, malformed ids) shouldn't be able to run up the
- *  Cloud Logging bill or hide a single legitimate access in a haystack
- *  of decoys. The errors[] response still surfaces every rejected id to
- *  the caller — this only caps the stderr forensic trail. */
 const MAX_AUDIT_REJECTS_PER_CALL = 10;
 
-async function main() {
-  const req = await readRequest();
-  const ids = Array.isArray(req.ids) ? req.ids : [];
-  const values = {};
-  const errors = {};
-
-  // Validate up front — reject malformed ids and unknown slugs BEFORE any
-  // GCP SM round-trip. Each rejected id surfaces as `errors[id]` and never
-  // touches the network. Audit every decision (accept + reject) to stderr,
-  // with a per-call cap on rejects to prevent log floods.
+function partitionRequestedIds(ids, roster, errors) {
   const accepted = [];
+  const seenAccepted = new Set();
   let rejectAuditCount = 0;
   let rejectTotal = 0;
   for (const id of ids) {
-    const reason = validateId(id);
+    const reason = validateId(id, roster);
     if (reason) {
       rejectTotal++;
       if (rejectAuditCount < MAX_AUDIT_REJECTS_PER_CALL) {
         audit(`reject id=${JSON.stringify(id)} reason=${JSON.stringify(reason)}`);
         rejectAuditCount++;
       }
-      errors[id] = { message: `Refused by resolver: ${reason}` };
+      const key = typeof id === "string" ? id : String(id);
+      if (!Object.prototype.hasOwnProperty.call(errors, key)) {
+        defineEntry(errors, key, { message: `Refused by resolver: ${reason}` });
+      }
       continue;
     }
+    if (seenAccepted.has(id)) continue;
+    seenAccepted.add(id);
     audit(`accept id=${JSON.stringify(id)}`);
     accepted.push(id);
   }
   if (rejectTotal > MAX_AUDIT_REJECTS_PER_CALL) {
     audit(`reject-summary suppressed=${rejectTotal - MAX_AUDIT_REJECTS_PER_CALL} (cap=${MAX_AUDIT_REJECTS_PER_CALL})`);
   }
+  return accepted;
+}
 
-  const resolved = await resolveBatch(accepted);
-  Object.assign(values, resolved.values);
-  Object.assign(errors, resolved.errors);
+export async function resolveRequest(req, deps = {}) {
+  const roster = deps.roster ?? KNOWN_AGENT_ROSTER;
+  const resolve = deps.resolve ?? resolveOne;
+  const ids = Array.isArray(req?.ids) ? req.ids : [];
+  const values = Object.create(null);
+  const errors = Object.create(null);
+  const accepted = partitionRequestedIds(ids, roster, errors);
+
+  const resolved = await resolveBatch(accepted, resolve, {
+    batchDeadlineMs: deps.batchDeadlineMs,
+  });
+  for (const key of Object.keys(resolved.values)) {
+    defineEntry(values, key, resolved.values[key]);
+  }
+  for (const key of Object.keys(resolved.errors)) {
+    defineEntry(errors, key, resolved.errors[key]);
+  }
 
   const response = { protocolVersion: 1, values };
   if (Object.keys(errors).length > 0) response.errors = errors;
+  return response;
+}
+
+async function main() {
+  const req = await readRequest();
+  const response = await resolveRequest(req);
   process.stdout.write(JSON.stringify(response) + "\n");
 }
 

@@ -1,8 +1,11 @@
 import { describe, it, expect } from "vitest";
 import {
   canonicalPayload,
+  FLEET_HTTP_SIGNATURE_WINDOW_MS,
   gatewayScopedJobId,
+  signFleetHttpRequest,
   signFleetRequest,
+  verifyFleetHttpRequest,
   verifyFleetRequest,
 } from "./fleet-signature.js";
 import { FLEET_KEY_PAIR, OTHER_FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
@@ -109,5 +112,77 @@ describe("gatewayScopedJobId", () => {
       signature,
     )).toBe(false);
     expect(verifyFleetRequest(PUBLIC_KEY, "m1", rawBody, signature)).toBe(false);
+  });
+});
+
+describe("signFleetHttpRequest / verifyFleetHttpRequest", () => {
+  const NOW = 1_800_000_000_000;
+  const rawBody = JSON.stringify({ migrationId: "m1", slug: "alice" });
+  const quiesce = {
+    method: "POST",
+    path: "/quiesce/builder-jack",
+    jobId: gatewayScopedJobId("m1", "builder-jack"),
+    rawBody,
+  };
+
+  it("accepts a fresh signature for the exact method, path, job and body", () => {
+    const header = signFleetHttpRequest(PRIVATE_KEY, quiesce, NOW);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, header, NOW)).toBe(true);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, { ...quiesce, method: "post" }, header, NOW + 1_000)).toBe(true);
+  });
+
+  it("refuses a quiesce signature replayed on another migration route", () => {
+    const header = signFleetHttpRequest(PRIVATE_KEY, quiesce, NOW);
+    for (const route of ["resume", "verify", "unmount", "restore", "abort-rsync-import"]) {
+      expect(verifyFleetHttpRequest(PUBLIC_KEY, { ...quiesce, path: `/${route}/builder-jack` }, header, NOW)).toBe(false);
+    }
+  });
+
+  it("refuses a method mismatch", () => {
+    const header = signFleetHttpRequest(PRIVATE_KEY, quiesce, NOW);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, { ...quiesce, method: "PUT" }, header, NOW)).toBe(false);
+  });
+
+  it("refuses a tampered body or job", () => {
+    const header = signFleetHttpRequest(PRIVATE_KEY, quiesce, NOW);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, { ...quiesce, rawBody: "{}" }, header, NOW)).toBe(false);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, { ...quiesce, jobId: gatewayScopedJobId("m1", "shared-a") }, header, NOW)).toBe(false);
+  });
+
+  it("refuses signatures outside the freshness window in either direction", () => {
+    const header = signFleetHttpRequest(PRIVATE_KEY, quiesce, NOW);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, header, NOW + FLEET_HTTP_SIGNATURE_WINDOW_MS)).toBe(true);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, header, NOW + FLEET_HTTP_SIGNATURE_WINDOW_MS + 1)).toBe(false);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, header, NOW - FLEET_HTTP_SIGNATURE_WINDOW_MS - 1)).toBe(false);
+    expect(FLEET_HTTP_SIGNATURE_WINDOW_MS).toBe(60_000);
+  });
+
+  it("refuses a re-stamped timestamp on an old signature", () => {
+    const header = signFleetHttpRequest(PRIVATE_KEY, quiesce, NOW);
+    const signature = header.split(".")[1];
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, `${NOW + 5_000}.${signature}`, NOW + 5_000)).toBe(false);
+  });
+
+  it("refuses a document signature presented as an HTTP signature", () => {
+    const documentSignature = signFleetRequest(PRIVATE_KEY, quiesce.jobId, rawBody);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, documentSignature, NOW)).toBe(false);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, `${NOW}.${documentSignature}`, NOW)).toBe(false);
+  });
+
+  it("refuses empty or CR/LF jobIds even when signed with the trusted key", () => {
+    for (const badJobId of ["", "   ", "m1\ninjected", "m1\rinjected"]) {
+      const bad = { ...quiesce, jobId: badJobId };
+      const header = signFleetHttpRequest(PRIVATE_KEY, bad, NOW);
+      expect(verifyFleetHttpRequest(PUBLIC_KEY, bad, header, NOW)).toBe(false);
+    }
+  });
+
+  it("refuses missing, malformed and foreign-key headers without throwing", () => {
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, undefined, NOW)).toBe(false);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, "", NOW)).toBe(false);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, "not-a-number.abc", NOW)).toBe(false);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, `${NOW}.zzzz`, NOW)).toBe(false);
+    const foreign = signFleetHttpRequest(OTHER_FLEET_KEY_PAIR.privateKey, quiesce, NOW);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, foreign, NOW)).toBe(false);
   });
 });

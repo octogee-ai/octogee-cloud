@@ -1,3 +1,4 @@
+import pg from "pg";
 type OperatorRole = {
     name: string;
     oid: string;
@@ -43,7 +44,12 @@ export interface HeldReturnDatabaseBarrier {
     drainIdle: CheckBinding;
     restore: CheckBinding;
 }
-export declare function heldReturnDatabaseBarrier(adminDsn: string, roleFor: (kind: string, id: string) => string, credentialLock: string): HeldReturnDatabaseBarrier;
+export interface CredentialLockSubjects {
+    gatewayIds: string[];
+    uids: string[];
+}
+export type LockCredentialSubjects = (client: pg.Client, subjects: CredentialLockSubjects) => Promise<void>;
+export declare function heldReturnDatabaseBarrier(adminDsn: string, roleFor: (kind: string, id: string) => string, lockCredentials: LockCredentialSubjects): HeldReturnDatabaseBarrier;
 export type HeldSharedDatabaseBinding = {
     writers: HeldDatabaseWriterBinding[];
 };
@@ -55,5 +61,5 @@ export interface HeldSharedDatabaseBarrier {
     restore(scope: HeldSharedDatabaseWriterScope, binding: HeldSharedDatabaseBinding, current: Current): Promise<void>;
     runWhileHeld: RunWhileHeld;
 }
-export declare function heldSharedDatabaseBarrier(adminDsn: string, roleFor: (kind: string, id: string) => string, credentialLock: string): HeldSharedDatabaseBarrier;
+export declare function heldSharedDatabaseBarrier(adminDsn: string, roleFor: (kind: string, id: string) => string, lockCredentials: LockCredentialSubjects): HeldSharedDatabaseBarrier;
 export {};

@@ -7,6 +7,8 @@ import { DatabaseSync } from "node:sqlite";
 import {
   USER_WORKFLOW_TOOLS,
   PROJECT_AGENT_ALLOWED_TOOLS,
+  SHARED_COACH_ALLOWED_TOOLS,
+  SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS,
   platformInvariantViolations,
   reconcilePlatformInvariants,
 } from "../../core/dist/system-config-invariants.js";
@@ -364,11 +366,16 @@ it.each(["shared", "isolated"])("canonicalizes an imported database SecretRef un
 
 describe("gateway/apply-gateway-class-policy.mjs", () => {
   it("keeps the boot workflow and project policies identical to the runtime invariants", () => {
-    const result = spawnSync("node", ["--input-type=module", "-e", `import { OCTOGEE_WORKFLOW_TOOLS } from ${JSON.stringify(script)}; console.log(JSON.stringify(OCTOGEE_WORKFLOW_TOOLS));`], { encoding: "utf8" });
+    const result = spawnSync("node", ["--input-type=module", "-e", `import { OCTOGEE_WORKFLOW_TOOLS, SHARED_COACH_ALLOWED_TOOLS, SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS } from ${JSON.stringify(script)}; console.log(JSON.stringify({ OCTOGEE_WORKFLOW_TOOLS, SHARED_COACH_ALLOWED_TOOLS, SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS }));`], { encoding: "utf8" });
     expect(result.status).toBe(0);
-    expect(JSON.parse(result.stdout)).toEqual(USER_WORKFLOW_TOOLS);
+    const bootExports = JSON.parse(result.stdout);
+    expect(bootExports.OCTOGEE_WORKFLOW_TOOLS).toEqual(USER_WORKFLOW_TOOLS);
+    expect(bootExports.SHARED_COACH_ALLOWED_TOOLS).toEqual(SHARED_COACH_ALLOWED_TOOLS);
+    expect(bootExports.SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS).toEqual(SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS);
     const out = runPolicy("shared", { agents: { list: [{ id: "octogee-acme-proj-site-coach" }] } });
-    expect(out.agents.list[0].tools.alsoAllow).toEqual(PROJECT_AGENT_ALLOWED_TOOLS);
+    expect(out.agents.list[0].tools.allow).toEqual(PROJECT_AGENT_ALLOWED_TOOLS);
+    expect(out.agents.list[0].tools.alsoAllow).toBeUndefined();
+    expect(out.agents.list[0].tools.profile).toBeUndefined();
   });
 
   it("keeps the broad catalog and popular choices after the boot policy runs", () => {
@@ -526,22 +533,33 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
       "conversations_turn",
       "browser",
       "computer",
+      "gateway",
+      "plugins",
+      "secrets",
+      "apply_patch",
+      "code_execution",
+      "sessions",
+      "sessions_create",
+      "sessions_search",
+      "session_project",
     ]);
-    expect(out.tools.alsoAllow).toEqual(workflowTools);
+    expect(out.tools.allow).toEqual(SHARED_COACH_ALLOWED_TOOLS);
+    expect(out.tools.alsoAllow).toBeUndefined();
     expect(out.tools.deny).not.toEqual(expect.arrayContaining(userStructuredTools));
-    expect(out.tools.profile).toBe("coding");
-    expect(out.tools.allow).toBeUndefined();
+    expect(out.tools.profile).toBeUndefined();
     expect(out.tools.exec).toEqual({ mode: "deny" });
     expect(out.tools.fs).toEqual({ workspaceOnly: true });
     expect(out.tools.subagents.tools.deny).toEqual(["write", "exec", "process"]);
     expect(out.tools.sessions.visibility).toBe("self");
     expect(out.agents.defaults.subagents).toBeUndefined();
-    expect(out.agents.list[0].tools).toMatchObject({ profile: "coding", fs: { workspaceOnly: true }, keep: true });
-    expect(out.agents.list[0].tools.alsoAllow).toEqual(workflowTools);
+    expect(out.agents.list[0].tools).toMatchObject({ fs: { workspaceOnly: true }, keep: true });
+    expect(out.agents.list[0].tools.profile).toBeUndefined();
+    expect(out.agents.list[0].tools.alsoAllow).toBeUndefined();
+    expect(out.agents.list[0].tools.allow).toEqual(SHARED_COACH_ALLOWED_TOOLS);
     expect(out.agents.list[0].tools.deny).not.toEqual(expect.arrayContaining(userStructuredTools));
     expect(out.agents.list[0].tools.toolsBySender).toEqual({});
-    expect(out.agents.list[0].tools.alsoAllow).toContain("octogee_google_gmail_search");
-    expect(out.agents.list[0].tools.alsoAllow).toEqual(expect.arrayContaining([
+    expect(out.agents.list[0].tools.allow).toContain("octogee_google_gmail_search");
+    expect(out.agents.list[0].tools.allow).toEqual(expect.arrayContaining([
       "octogee_project_build",
       "octogee_project_test",
       "octogee_project_preview",
@@ -549,21 +567,22 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
       "octogee_project_capability",
       "octogee_project_publish",
     ]));
-    expect(out.agents.list[0].tools.allow).toBeUndefined();
-    expect(out.agents.list[0].tools.deny).toEqual(expect.arrayContaining(["browser", "computer", "conversations_send"]));
-    expect(out.agents.list[1].tools).toMatchObject({ profile: "minimal", alsoAllow: [], fs: { workspaceOnly: true } });
+    expect(out.agents.list[0].tools.deny).toEqual(expect.arrayContaining(["browser", "computer", "conversations_send", "gateway", "plugins", "secrets", "apply_patch"]));
+    expect(out.agents.list[1].tools).toMatchObject({ profile: "minimal", allow: SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS, fs: { workspaceOnly: true } });
+    expect(out.agents.list[1].tools.alsoAllow).toBeUndefined();
     expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools).toMatchObject({
-      profile: "minimal",
       fs: { workspaceOnly: true },
       keep: true,
     });
-    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.alsoAllow).toContain("message");
+    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.profile).toBeUndefined();
+    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.alsoAllow).toBeUndefined();
+    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.allow).toContain("message");
     expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.deny).not.toContain("message");
-    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.alsoAllow).toContain("read");
-    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.alsoAllow).toContain("ls");
-    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.alsoAllow).not.toContain("grep");
-    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.alsoAllow).not.toContain("find");
-    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.alsoAllow).toEqual(
+    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.allow).toContain("read");
+    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.allow).toContain("ls");
+    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.allow).not.toContain("grep");
+    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.allow).not.toContain("find");
+    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.allow).toEqual(
       expect.arrayContaining([
         "octogee_project_build",
         "octogee_project_test",
@@ -580,13 +599,13 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
         "octogee_board_card_comment",
       ]),
     );
-    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.alsoAllow).not.toEqual(
+    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.allow).not.toEqual(
       expect.arrayContaining(["octogee_chat_search", "octogee_chat_history", "octogee_chat_set_identity"]),
     );
     expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.deny).toContain("workspace_commit");
     expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.deny).toContain("octogee_project_publish");
-    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.alsoAllow).not.toContain("octogee_project_publish");
-    expect(out.agents.list[0].tools.alsoAllow).toEqual(expect.arrayContaining([
+    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.allow).not.toContain("octogee_project_publish");
+    expect(out.agents.list[0].tools.allow).toEqual(expect.arrayContaining([
       "octogee_project_services",
       "octogee_project_server_logs",
       "octogee_project_attach_services",
@@ -595,8 +614,8 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
       "octogee_project_deploy_database",
       "octogee_project_restore_database",
     ]));
-    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.alsoAllow).toContain("octogee_project_services");
-    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.alsoAllow).toContain("octogee_project_server_logs");
+    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.allow).toContain("octogee_project_services");
+    expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.allow).toContain("octogee_project_server_logs");
     expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.deny).not.toContain("octogee_project_server_logs");
     for (const tool of [
       "octogee_project_attach_services",
@@ -606,12 +625,13 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
       "octogee_project_restore_database",
     ]) {
       expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.deny, tool).toContain(tool);
-      expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.alsoAllow, tool).not.toContain(tool);
+      expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.allow, tool).not.toContain(tool);
     }
     expect(out.agents.entries["octogee-alice-proj-garden-coach"].tools.deny).not.toContain(
       "octogee_project_commit",
     );
-    expect(out.agents.entries["system-agent"].tools).toMatchObject({ profile: "minimal", alsoAllow: [], fs: { workspaceOnly: true } });
+    expect(out.agents.entries["system-agent"].tools).toMatchObject({ profile: "minimal", allow: SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS, fs: { workspaceOnly: true } });
+    expect(out.agents.entries["system-agent"].tools.alsoAllow).toBeUndefined();
     expect(out.plugins.allow).toEqual(approvedPlugins);
     expect(out.plugins.entries.codex).toEqual(disabledCodexPlugin);
     expect(out.gateway.terminal).toEqual({ enabled: false });
@@ -621,6 +641,7 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
       mcp: false,
       plugins: false,
       debug: false,
+      restart: false,
     });
     expect(out.mcp.servers).toBeUndefined();
     expect(out.cron).toEqual({ triggers: { enabled: false }, keep: true });
@@ -661,8 +682,8 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
         tokenPath: "${OCTOGEE_API_SA_TOKEN_PATH}",
       },
     });
-    expect(out.tools.alsoAllow).toContain("octogee_google_calendar_events");
-    expect(out.tools.alsoAllow).toContain("octogee_board_card_create");
+    expect(out.tools.allow).toContain("octogee_google_calendar_events");
+    expect(out.tools.allow).toContain("octogee_board_card_create");
     expect(out.plugins.entries["octogee-project-tools"].enabled).toBe(true);
     expect(out.plugins.entries["octogee-ops-tools"]).toEqual({
       enabled: true,

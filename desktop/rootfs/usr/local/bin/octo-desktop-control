@@ -1,8 +1,11 @@
 #!/usr/bin/python3
+import contextlib
 import glob
+import hmac
 import json
 import os
 import re
+import secrets
 import signal
 import subprocess
 import sys
@@ -493,6 +496,69 @@ def desk_asset(name):
 
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
+CONTROL_SECRET_ENV = "OCTO_CONTROL_SECRET"
+CONTROL_SECRET_FILE_ENV = "OCTO_CONTROL_SECRET_FILE"
+DEFAULT_CONTROL_SECRET_FILE = "/run/octogee-desktop-control/secret"
+MIN_CONTROL_SECRET_LEN = 16
+_RUNTIME_CONTROL_SECRET = None
+
+
+def default_control_secret_path():
+    configured = os.environ.get(CONTROL_SECRET_FILE_ENV, "").strip()
+    if configured:
+        return configured
+    return DEFAULT_CONTROL_SECRET_FILE
+
+
+def _valid_secret_value(value):
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    if len(cleaned) < MIN_CONTROL_SECRET_LEN or cleaned == "1":
+        return None
+    return cleaned
+
+
+def control_secret():
+    env_secret = _valid_secret_value(os.environ.get(CONTROL_SECRET_ENV, ""))
+    if env_secret:
+        return env_secret
+    file_path = default_control_secret_path()
+    if file_path:
+        with contextlib.suppress(OSError), open(file_path, encoding="utf-8") as handle:
+            file_secret = _valid_secret_value(handle.read())
+            if file_secret:
+                return file_secret
+    return _valid_secret_value(_RUNTIME_CONTROL_SECRET)
+
+
+def ensure_control_secret():
+    global _RUNTIME_CONTROL_SECRET
+    existing = control_secret()
+    if existing:
+        _RUNTIME_CONTROL_SECRET = existing
+        return existing
+    generated = secrets.token_hex(32)
+    path = default_control_secret_path()
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = os.path.join(parent or ".", f".control-secret.{secrets.token_hex(16)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (generated + "\n").encode("utf-8"))
+        os.fsync(fd)
+    except Exception:
+        os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+    os.close(fd)
+    os.replace(tmp, path)
+    _RUNTIME_CONTROL_SECRET = generated
+    return generated
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -517,9 +583,28 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("expected a JSON object")
         return body
 
+    def _presented_secret(self):
+        for header in ("X-Octogee-Control-Secret", "X-Octogee-Egress-Control"):
+            value = self.headers.get(header)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        auth = self.headers.get("Authorization")
+        if isinstance(auth, str):
+            scheme, _, token = auth.partition(" ")
+            if scheme.lower() == "bearer" and token.strip():
+                return token.strip()
+        return None
+
+    def _has_control_secret(self):
+        expected = control_secret()
+        provided = self._presented_secret()
+        if not expected or not provided:
+            return False
+        return hmac.compare_digest(provided, expected)
+
     def _from_gateway(self):
         content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
-        return content_type == "application/json" and self.headers.get("X-Octogee-Egress-Control") == "1"
+        return content_type == "application/json" and self._has_control_secret()
 
     def _own_origin(self, origin):
         try:
@@ -528,18 +613,22 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             return False
 
-    def _refusal(self):
+    def _refusal(self, path):
         content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
         if content_type != "application/json":
             return "control requests must be application/json"
         origin = self.headers.get("Origin")
         if origin is not None and not self._own_origin(origin):
             return "control requests from web pages must come from the desktop's own pages"
+        if path == "/launch" and origin is not None and self._own_origin(origin):
+            return None
+        if not self._has_control_secret():
+            return "control requests require a valid sidecar secret"
         return None
 
     def do_POST(self):
         path = unquote(urlsplit(self.path).path)
-        refusal = self._refusal()
+        refusal = self._refusal(path)
         if refusal:
             self._send(403, {"error": refusal})
             return
@@ -621,7 +710,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     port = int(sys.argv[1]) if len(sys.argv) > 1 else 7777
-    bind = os.environ.get("OCTO_BIND", "0.0.0.0")
+    bind = os.environ.get("OCTO_BIND", "127.0.0.1")
+    ensure_control_secret()
     server = ThreadingHTTPServer((bind, port), Handler)
     sys.stderr.write("control api on %s:%d for output %s\n" % (bind, port, OUTPUT))
     server.serve_forever()

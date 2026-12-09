@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { gitLog, gitStatus } from "./workspace-git.js";
+import { gitLog, gitStatus, WORKSPACE_GIT_HARDENING_PINS } from "./workspace-git.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("/usr/bin/git", args, {
@@ -79,5 +79,18 @@ describe("self-contained user Git metadata", () => {
     expect(git(repo, ["branch", "--show-current"])).toBe(before.branch);
     expect(fs.readFileSync(path.join(metadata, "index"))).toEqual(before.index);
     expect(git(repo, ["status", "--porcelain=v1"])).toBe(before.status);
+  });
+
+  it("pins core.symlinks=false and rejects repository config that re-enables symlinks", async () => {
+    expect(WORKSPACE_GIT_HARDENING_PINS).toContain("core.symlinks=false");
+
+    git(repo, ["config", "--file", path.join(metadata, "config"), "core.symlinks", "false"]);
+    expect(await gitStatus(repo)).toMatchObject({ ok: true });
+
+    git(repo, ["config", "--file", path.join(metadata, "config"), "core.symlinks", "true"]);
+    expect(await gitStatus(repo)).toMatchObject({
+      ok: false,
+      error: { code: "INTERNAL", message: expect.stringContaining("core.symlinks") },
+    });
   });
 });

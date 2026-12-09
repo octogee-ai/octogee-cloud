@@ -59,7 +59,7 @@ const SYSTEM_CONFIG_COMMIT = /^[0-9a-f]{40,64}$/;
 
 export function createQuiesceHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
-  return (req, res) => withLogContext({}, async () => {
+  return (req, res, _next) => withLogContext({}, async () => {
     const body = parseAndVerifyJsonBody<QuiesceRequestBody>(req, res, deps, log);
     if (!body) return;
 
@@ -106,7 +106,7 @@ function logFlushResult(ok: boolean, log: (message: string, fields?: LogContext)
 
 export function createFlushHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
-  return (req, res) => withLogContext({}, async () => {
+  return (req, res, _next) => withLogContext({}, async () => {
     const body = parseAndVerifyJsonBody<FlushGatewayRequestBody>(req, res, deps, log);
     if (!body) return;
 
@@ -169,7 +169,7 @@ export function createFlushHandler(deps: MigrationHandlerDeps): RequestHandler {
 
 export function createExportPathsHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
-  return (req, res) => withLogContext({}, async () => {
+  return (req, res, _next) => withLogContext({}, async () => {
     const body = parseAndVerifyJsonBody<ExportPathsRequestBody>(
       req,
       res,
@@ -211,7 +211,7 @@ export function createExportPathsHandler(deps: MigrationHandlerDeps): RequestHan
 
 export function createSourceActivationReadinessHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
-  return (req, res) => withLogContext({}, async () => {
+  return (req, res, _next) => withLogContext({}, async () => {
     const body = parseAndVerifyJsonBody<MigrationRequestBody>(req, res, deps, log, sourceActivationReadinessJobId);
     if (!body) return;
 
@@ -227,7 +227,7 @@ export function createActivationManifestExportHandler(
   deps: MigrationHandlerDeps,
 ): RequestHandler {
   const log = deps.log ?? provisionerLog;
-  return (req, res) => withLogContext({}, async () => {
+  return (req, res, _next) => withLogContext({}, async () => {
     const body = parseAndVerifyJsonBody<ActivationManifestExportRequestBody>(
       req,
       res,
@@ -411,7 +411,7 @@ function sourcePushConvergence(
 export function createPushRsyncStateHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
   const timeoutMs = deps.pushStateTimeoutMs ?? MIGRATION_TRANSFER_TIMEOUT_MS;
-  return (req, res) => withLogContext({}, async () => {
+  return (req, res, _next) => withLogContext({}, async () => {
     const parsed = parseRsyncPhaseRequest<PushRsyncStateRequestBody>(
       req,
       res,

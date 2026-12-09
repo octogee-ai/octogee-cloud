@@ -137,7 +137,6 @@ export interface FleetBrokerClient {
   configuredUserBootstrap(slug: string): Promise<FleetBrokerConfiguredUserBootstrap>;
   npmRegistryCredentials(slug: string): Promise<FleetBrokerNpmRegistryCredentials>;
   uidForSlug(slug: string): Promise<string | null>;
-  githubTokenForSync(uid: string): Promise<string | null>;
   userSnapshot(uid: string): Promise<FleetBrokerUserSnapshot | null>;
   isolatedConfigPreflight(input: IsolatedConfigPreflightScope & {
     uid: string; slug: string; expectedSystemConfigCommit: string;
@@ -210,14 +209,6 @@ export interface FleetBrokerClient {
   provisioningReadiness(uid: string): Promise<ServiceProvisioningAnswer>;
   registerGitKey(uid: string, publicKey: string): Promise<ServiceProvisioningAnswer>;
   releaseGitKey(slug: string, publicKey: string): Promise<ServiceGitKeyRelease>;
-}
-
-export async function resolveGithubTokenForSlug(
-  client: Pick<FleetBrokerClient, "uidForSlug" | "githubTokenForSync">,
-  slug: string,
-): Promise<string | null> {
-  const uid = await client.uidForSlug(slug);
-  return uid ? client.githubTokenForSync(uid) : null;
 }
 
 const DEFAULT_PENDING_RETRY_MS = 5_000;
@@ -546,25 +537,6 @@ export function createFleetBrokerClient(
         return data.uid;
       } catch (err) {
         if (err instanceof Error && err.message.includes("→ 404")) return null;
-        throw err;
-      }
-    },
-    async githubTokenForSync(uid) {
-      const credentialHeaders = await gatewayCredentialHeaders();
-      try {
-        const data = await postJson<{ accessToken?: unknown }>(
-          "/internal/connectors/access-token",
-          { gatewayId, uid, connectorId: "github" },
-          credentialHeaders,
-        );
-        return typeof data.accessToken === "string" && data.accessToken ? data.accessToken : null;
-      } catch (err) {
-        if (
-          err instanceof Error
-          && ["→ 404", "→ 409", "→ 403"].some((code) => err.message.includes(code))
-        ) {
-          return null;
-        }
         throw err;
       }
     },
