@@ -18,9 +18,10 @@ export interface ReconcilerDeps {
   log: (msg: string) => void;
   retryMs: number;
   safetyRefreshMs?: number;
+  signal?: AbortSignal;
   tickRequests: ReconcileTickRequests;
-  reconcileGateways: (gatewayIds: readonly string[]) => Promise<void>;
-  reconcileAll: (dependenciesSyncedGatewayIds: ReadonlySet<string>) => Promise<void>;
+  reconcileGateways: (gatewayIds: readonly string[], signal?: AbortSignal) => Promise<void>;
+  reconcileAll: (dependenciesSyncedGatewayIds: ReadonlySet<string>, signal?: AbortSignal) => Promise<void>;
 }
 
 function clearTimer(timer: NodeJS.Timeout | null): null {
@@ -141,6 +142,7 @@ export function reconcileRelevantRootDeliveryGatewayIds(
 }
 
 export function startReconcileLoop(deps: ReconcilerDeps): () => void {
+  const signal = deps.signal;
   let debounceTimer: NodeJS.Timeout | null = null;
   let retryTimer: NodeJS.Timeout | null = null;
   let refreshTimer: NodeJS.Timeout | null = null;
@@ -148,25 +150,27 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
   let immediateRequested = false;
   let pendingFullReconcile = false;
   const pendingGatewayIds = new Set<string>();
-  let stopped = false;
+  let stopped = signal?.aborted ?? false;
   const retryMs = deps.retryMs;
 
   const scheduleRetryTick = () => {
-    if (stopped || retryTimer) return;
+    if (stopped || signal?.aborted || retryTimer) return;
     retryTimer = setTimeout(() => void tick(), retryMs);
   };
 
   const armDebouncedTick = () => {
+    if (stopped || signal?.aborted) return;
     if (debounceTimer) clearTimeout(debounceTimer);
     debounceTimer = setTimeout(() => void tick(), RECONCILE_DEBOUNCE_MS);
   };
   const scheduleDebouncedTick = (gatewayId?: string) => {
+    if (stopped || signal?.aborted) return;
     if (gatewayId) pendingGatewayIds.add(gatewayId);
     else pendingFullReconcile = true;
     armDebouncedTick();
   };
   const scheduleImmediateTick = (gatewayId: string) => {
-    if (stopped) return;
+    if (stopped || signal?.aborted) return;
     pendingGatewayIds.add(gatewayId);
     if (inFlight) {
       immediateRequested = true;
@@ -175,7 +179,7 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
     if (retryTimer) return;
     debounceTimer = clearTimer(debounceTimer);
     queueMicrotask(() => {
-      if (!stopped) void tick();
+      if (!stopped && !signal?.aborted) void tick();
     });
   };
   deps.tickRequests.fire = scheduleDebouncedTick;
@@ -183,7 +187,7 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
 
   const recheckTimers = new Map<string, NodeJS.Timeout>();
   const scheduleGatewayRecheck = (gatewayId: string) => {
-    if (stopped || recheckTimers.has(gatewayId)) return;
+    if (stopped || signal?.aborted || recheckTimers.has(gatewayId)) return;
     recheckTimers.set(gatewayId, setTimeout(() => {
       recheckTimers.delete(gatewayId);
       scheduleDebouncedTick(gatewayId);
@@ -209,7 +213,7 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
     pendingFullReconcile || pendingGatewayIds.size > 0;
 
   const tick = async () => {
-    if (inFlight) return;
+    if (inFlight || stopped || signal?.aborted) return;
     debounceTimer = clearTimer(debounceTimer);
     retryTimer = clearTimer(retryTimer);
     immediateRequested = false;
@@ -220,10 +224,15 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
     pendingGatewayIds.clear();
     inFlight = true;
     try {
-      if (gatewayIds.length > 0) await deps.reconcileGateways(gatewayIds);
-      if (fullReconcile) await deps.reconcileAll(new Set(gatewayIds));
-      recordReconcile("ok");
+      if (gatewayIds.length > 0 && !stopped && !signal?.aborted) {
+        await deps.reconcileGateways(gatewayIds, signal);
+      }
+      if (fullReconcile && !stopped && !signal?.aborted) {
+        await deps.reconcileAll(new Set(gatewayIds), signal);
+      }
+      if (!stopped && !signal?.aborted) recordReconcile("ok");
     } catch (err) {
+      if (stopped || signal?.aborted) return;
       requeueReconcile(fullReconcile, gatewayIds);
       recordReconcile("fail");
       const message = err instanceof Error ? err.message : String(err);
@@ -235,11 +244,11 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
       scheduleRetryTick();
     } finally {
       inFlight = false;
-      if (!stopped && hasPendingReconcile() && !retryTimer) {
+      if (!stopped && !signal?.aborted && hasPendingReconcile() && !retryTimer) {
         if (immediateRequested) {
           immediateRequested = false;
           queueMicrotask(() => {
-            if (!stopped) void tick();
+            if (!stopped && !signal?.aborted) void tick();
           });
         } else {
           armDebouncedTick();
@@ -255,7 +264,7 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
   const vmDiskSamples = new Map<string, VmDiskSample>();
 
   const unsubscribeRuntimes = deps.informer.subscribe("fleetRegistry", (delivery) => {
-    if (stopped) return;
+    if (stopped || signal?.aborted) return;
     recordVmDiskUsage(applyVmDiskDelivery(vmDiskSamples, delivery));
     scheduleChangedGateways(
       reconcileRelevantDeliveryGatewayIds(delivery, reconcileFingerprints),
@@ -264,21 +273,23 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
   });
 
   const unsubscribeRoots = deps.informer.subscribe("gateways", (delivery) => {
-    if (stopped) return;
+    if (stopped || signal?.aborted) return;
     const changedGatewayIds = reconcileRelevantRootDeliveryGatewayIds(delivery, rootFingerprints);
     scheduleChangedGateways(changedGatewayIds, delivery.kind === "reset");
     if (changedGatewayIds.length > 0) scheduleDebouncedTick();
   });
 
-  if (deps.safetyRefreshMs && deps.safetyRefreshMs > 0) {
+  if (deps.safetyRefreshMs && deps.safetyRefreshMs > 0 && !stopped) {
     refreshTimer = setInterval(
       () => scheduleDebouncedTick(),
       deps.safetyRefreshMs,
     );
   }
 
-  return () => {
+  const stop = () => {
+    if (stopped) return;
     stopped = true;
+    signal?.removeEventListener("abort", stop);
     unsubscribeRuntimes();
     unsubscribeRoots();
     if (deps.tickRequests.fire === scheduleDebouncedTick) {
@@ -299,4 +310,11 @@ export function startReconcileLoop(deps: ReconcilerDeps): () => void {
     pendingFullReconcile = false;
     pendingGatewayIds.clear();
   };
+  if (stopped) {
+    unsubscribeRuntimes();
+    unsubscribeRoots();
+  } else {
+    signal?.addEventListener("abort", stop, { once: true });
+  }
+  return stop;
 }

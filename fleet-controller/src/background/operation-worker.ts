@@ -8,6 +8,7 @@ import { WAITING_FOR_ISOLATED_GATEWAY, homeArchiveProviderDueAt } from "../opera
 export interface OperationWorkerDeps {
   store: PlatformStateStore;
   informer?: Pick<FleetInformer, "subscribe" | "fleetRegistry">;
+  signal?: AbortSignal;
   log: (msg: string) => void;
   claim: (operation: Operation) => Promise<Operation | undefined>;
   run: (operation: Operation) => Promise<void>;
@@ -80,27 +81,27 @@ function operationWatchWakeups(
 }
 
 export function startOperationWorkerLoop(deps: OperationWorkerDeps): () => void {
-  const { informer } = deps;
+  const { informer, signal } = deps;
   const active = new Map<string, Stored<OperationRecord>>();
   const queued = new Map<string, Stored<OperationRecord>>();
   const providerTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let claiming = false;
-  let stopped = false;
+  let stopped = signal?.aborted ?? false;
   const reportFailure = (err: unknown) =>
     deps.log(`[glm-controller] ⚠ pending operation run failed: ${err instanceof Error ? err.message : String(err)}`);
   const claimInOrder = async () => {
-    while (queued.size > 0 && !stopped) {
+    while (queued.size > 0 && !stopped && !signal?.aborted) {
       const records = [...queued.values()].sort(compareOperationQueueOrder);
       queued.clear();
       for (const record of records) {
-        if (stopped) return;
+        if (stopped || signal?.aborted) return;
         const claimed = await deps.claim(operationFromRecord(record));
         if (claimed) void deps.run(claimed).catch(reportFailure);
       }
     }
   };
   const wake = () => {
-    if (claiming || stopped || queued.size === 0) return;
+    if (claiming || stopped || signal?.aborted || queued.size === 0) return;
     claiming = true;
     void claimInOrder().catch(reportFailure).finally(() => {
       claiming = false;
@@ -157,8 +158,10 @@ export function startOperationWorkerLoop(deps: OperationWorkerDeps): () => void 
     },
     onError: (err) => deps.log(`[glm-controller] ⚠ operations snapshot error: ${String(err)}`),
   });
-  return () => {
+  const stop = () => {
+    if (stopped) return;
     stopped = true;
+    signal?.removeEventListener("abort", stop);
     stopMounts?.();
     active.clear();
     queued.clear();
@@ -166,4 +169,11 @@ export function startOperationWorkerLoop(deps: OperationWorkerDeps): () => void 
     providerTimers.clear();
     void subscription.close();
   };
+  if (stopped) {
+    stopMounts?.();
+    void subscription.close();
+  } else {
+    signal?.addEventListener("abort", stop, { once: true });
+  }
+  return stop;
 }

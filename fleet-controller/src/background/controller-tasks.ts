@@ -27,7 +27,8 @@ import { startGatewayHeartbeatPoller, type GatewayHeartbeatPollerDeps } from "..
 import { parseGiteaGatewayKeyGcMode, readFleetLiveKeyHolders, readLiveKeyHoldersReleasingDead, startGiteaGatewayKeyGc } from "../gitea-gateway-key-gc.js";
 import { startHelmRecoverySweeper } from "../helm-recovery-sweeper.js";
 import type { HelmRunner } from "../helm-runner.js";
-import { startHttpServer, type HttpServerDeps, type ProductAdminRoutes } from "../http-server.js";
+import { startHttpServer, type HttpLeaderStatus, type HttpServerDeps, type ProductAdminRoutes } from "../http-server.js";
+import type { FleetK8sInformerCache, K8sApiClient } from "../k8s-api-client.js";
 import { ISOLATED_POD_BLOCKER_OBSERVE_MS, readIsolatedPodBlocker, startIsolatedPodBlockerObserver } from "../isolated-pod-home.js";
 import type { createGatewayVmClient } from "../lib/compute-vm.js";
 import { runGatewayRuntimeExclusive } from "../lib/gateway-runtime-mutation.js";
@@ -75,10 +76,10 @@ export interface ControllerTaskComposition<D extends ControllerTaskDeps> {
   environmentSettings: Pick<ReturnType<typeof deploymentSettingsForRuntime>, "clusterProjectId">;
   centralReleaseRouteDeps: Pick<HttpServerDeps, "releaseEnvironment" | "releaseAuthority">;
   requireEnv: (name: string, why: string) => string;
-  startReconciler: (deps: D & { informer: FleetInformer }) => ControllerStopper;
+  startReconciler: (deps: D & { informer: FleetInformer; signal?: AbortSignal }) => ControllerStopper;
   requestImmediateReconcileTick?: (gatewayId: string) => void;
-  startOperationWorker: (deps: D, informer?: FleetInformer) => ControllerStopper;
-  startOperationQueueDrain: (deps: D) => ControllerStopper;
+  startOperationWorker: (deps: D, informer?: FleetInformer, signal?: AbortSignal) => ControllerStopper;
+  startOperationQueueDrain: (deps: D, intervalMs?: number, signal?: AbortSignal) => ControllerStopper;
   buildGatewayHeartbeatPollerDeps: (store: PlatformStateStore, log: (message: string) => void, privateKey: string, informer: FleetInformer) => GatewayHeartbeatPollerDeps;
   createMigrationClientUser: (store: PlatformStateStore, privateKey: string, log: (message: string) => void) => MigrationClientUser;
   buildStrandedSourceGateway: (store: PlatformStateStore, client: MigrationClientUser) => ReturnType<typeof strandedSourceGatewayCalls>;
@@ -112,6 +113,10 @@ export interface ControllerBackgroundTasksInput<D extends ControllerTaskDeps> {
   controllerStartedAt: number;
   readInstalledSharedRelease: ReturnType<typeof installedSharedReleaseReader>;
   provisioning: ProvisioningServiceRuntime | null;
+  k8sClient?: K8sApiClient;
+  k8sCacheRef?: { current?: FleetK8sInformerCache };
+  leaderStatus?: () => HttpLeaderStatus;
+  signal?: AbortSignal;
 }
 
 function adminUserHome<D extends ControllerTaskDeps>(controller: ControllerTaskComposition<D>, store: PlatformStateStore, spec: NonNullable<ControllerTaskComposition<D>["gatewayVmSpec"]>): AdminUserHome {
@@ -167,37 +172,125 @@ function connectorGrantRevoker(store: PlatformStateStore, log: (message: string)
   });
 }
 
-export function startControllerTasks<D extends ControllerTaskDeps>(controller: ControllerTaskComposition<D>, {
-  addProductAdminRoutes,
-  userAccounts,
-  discoverDeletionProductContext,
-  productAdminUserDetail,
-  accounts,
-  userDirectory,
-  userSpend,
-  adminIdentity,
-  policyInputs,
-  placement,
-  sizing,
-  suspendSignIn,
-  deps,
-  helm,
-  fleetControllerPrivateKey,
-  platformArtifact,
-  controllerStartedAt,
-  readInstalledSharedRelease,
-  provisioning,
-}: ControllerBackgroundTasksInput<D>): ControllerStopper[] {
+function parseAdminRateLimitMax(raw: string | undefined): number {
+  if (!raw) return 0;
+  const parsed = Number.parseInt(raw, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+}
+
+export function startControllerHttpServer<D extends ControllerTaskDeps>(
+  controller: ControllerTaskComposition<D>,
+  {
+    addProductAdminRoutes,
+    userAccounts,
+    discoverDeletionProductContext,
+    productAdminUserDetail,
+    accounts,
+    userDirectory,
+    userSpend,
+    adminIdentity,
+    sizing,
+    suspendSignIn,
+    deps,
+    fleetControllerPrivateKey,
+    platformArtifact,
+    controllerStartedAt,
+    readInstalledSharedRelease,
+    provisioning,
+    leaderStatus,
+  }: ControllerBackgroundTasksInput<D>,
+): ControllerStopper {
+  if (!deps.kubeOps) {
+    throw new Error("controller HTTP server requires Kubernetes operations");
+  }
+  const kubeOps = deps.kubeOps;
+  const migrationClient = controller.createMigrationClientUser(deps.store, fleetControllerPrivateKey, controller.log);
+  const strandedSourceGateway = controller.buildStrandedSourceGateway(deps.store, migrationClient);
+  const verifyDurableRebuildPreflight = createDurableRebuildPreflightVerifier({
+    store: deps.store, privateKey: fleetControllerPrivateKey,
+    resolveGatewayUrl: gatewayId => controller.resolveGatewayFleetUrl(deps.store, gatewayId, { allowUnready: true }),
+    log: controller.log,
+  });
+  const revokeConnectorGrantsForUser = connectorGrantRevoker(deps.store, controller.log);
+  const adminRateLimitMax = parseAdminRateLimitMax(process.env.ADMIN_RATE_LIMIT_MAX);
+  return startHttpServer({
+    addProductAdminRoutes,
+    ...(adminRateLimitMax > 0 ? { adminRateLimitMax } : {}),
+    ...(leaderStatus ? { leaderStatus } : {}),
+    userAccounts,
+    discoverDeletionProductContext,
+    productAdminUserDetail,
+    userSignIn: controller.buildUserSignInHosts(controller.log),
+    store: deps.store,
+    accounts,
+    userDirectory,
+    userSpend,
+    log: controller.log,
+    port: controller.httpPort,
+    identity: adminIdentity,
+    provisionGatewayAuthSecret,
+    listGatewayBuilds,
+    ...controller.centralReleaseRouteDeps,
+    verifyDurableRebuildPreflight,
+    reviewBuilderOwnerProduct: createBuilderOwnerProductReview(controller.namespace, spawnKubectl),
+    platformArtifact, readInstalledSharedRelease,
+    controllerStartedAt,
+    provisioning: provisioning?.client ?? null,
+    gatewayGitKeys: provisioning?.client ?? null,
+    provisioningReadiness: provisioning?.sync.readiness,
+    provisioningSync: provisioning?.sync,
+    readGatewayPodDiagnostics: (gatewayId) => kubeOps.readGatewayPodDiagnostics({ namespace: controller.namespace, gatewayId }),
+    readGatewayPodDiagnosticsBatch: (gatewayIds) => kubeOps.readGatewayPodDiagnosticsBatch({ namespace: controller.namespace, gatewayIds }),
+    ...(controller.requestImmediateReconcileTick ? { requestGatewayReconcile: controller.requestImmediateReconcileTick } : {}),
+    ...adminNativeReturnOptions(deps),
+    strandedSource: strandedSourceGateway,
+    ...(controller.gatewayVmSpec ? { userHome: adminUserHome(controller, deps.store, controller.gatewayVmSpec) } : {}),
+    readHostedSizingKey: sizing.readHostedSizingKey,
+    logs: {
+      source: controller.environmentSettings.clusterProjectId
+        ? createCloudLoggingSource(`projects/${controller.environmentSettings.clusterProjectId}`)
+        : null,
+      namespace: controller.namespace,
+    },
+    suspendAuthUser: suspendSignIn,
+    revokeConnectorGrantsForUser,
+  });
+}
+
+export function startLeaderBackgroundTasks<D extends ControllerTaskDeps>(
+  controller: ControllerTaskComposition<D>,
+  {
+    policyInputs,
+    placement,
+    sizing,
+    deps,
+    helm,
+    fleetControllerPrivateKey,
+    platformArtifact,
+    controllerStartedAt,
+    readInstalledSharedRelease,
+    provisioning,
+    k8sClient,
+    k8sCacheRef,
+    signal,
+  }: ControllerBackgroundTasksInput<D>,
+): ControllerStopper[] {
   if (!deps.kubeOps) {
     throw new Error("controller background tasks require Kubernetes operations");
   }
-  const informer = createFleetInformer({ store: deps.store, log: controller.log });
-  const stopReconciler = controller.startReconciler({ ...deps, informer });
-  const stopWorker = controller.startOperationWorker(deps, informer);
-  const stopOperationQueueDrain = controller.startOperationQueueDrain(deps);
+  const informer = createFleetInformer({
+    store: deps.store,
+    log: controller.log,
+    ...(k8sClient ? { k8sClient, k8sNamespace: controller.namespace } : {}),
+  });
+  if (k8sCacheRef) k8sCacheRef.current = informer.k8sCache;
+  const stopReconciler = controller.startReconciler({ ...deps, informer, signal });
+  const stopWorker = controller.startOperationWorker(deps, informer, signal);
+  const stopOperationQueueDrain = controller.startOperationQueueDrain(deps, undefined, signal);
   const stopPoller = startGatewayHeartbeatPoller(
     controller.buildGatewayHeartbeatPollerDeps(deps.store, controller.log, fleetControllerPrivateKey, informer),
     controller.heartbeatPollMs,
+    signal,
   );
   const migrationClient = controller.createMigrationClientUser(deps.store, fleetControllerPrivateKey, controller.log);
   const strandedSourceGateway = controller.buildStrandedSourceGateway(deps.store, migrationClient);
@@ -302,53 +395,7 @@ export function startControllerTasks<D extends ControllerTaskDeps>(controller: C
     observeEphemeralNodeExclusion: controller.observeEphemeralNodeWithCompute(deps.store, controller.log),
     ...(userHome ? { userHome } : {}),
   });
-  const verifyDurableRebuildPreflight = createDurableRebuildPreflightVerifier({
-    store: deps.store, privateKey: fleetControllerPrivateKey,
-    resolveGatewayUrl: gatewayId => controller.resolveGatewayFleetUrl(deps.store, gatewayId, { allowUnready: true }),
-    log: controller.log,
-  });
   const stopDisruptionObserver = deps.startDisruptionObserver?.() ?? (() => undefined);
-  const revokeConnectorGrantsForUser = connectorGrantRevoker(deps.store, controller.log);
-  const stopHttp = startHttpServer({
-    addProductAdminRoutes,
-    userAccounts,
-    discoverDeletionProductContext,
-    productAdminUserDetail,
-    userSignIn: controller.buildUserSignInHosts(controller.log),
-    store: deps.store,
-    accounts,
-    userDirectory,
-    userSpend,
-    log: controller.log,
-    port: controller.httpPort,
-    identity: adminIdentity,
-    provisionGatewayAuthSecret,
-    listGatewayBuilds,
-    ...controller.centralReleaseRouteDeps,
-    verifyDurableRebuildPreflight,
-    reviewBuilderOwnerProduct: createBuilderOwnerProductReview(controller.namespace, spawnKubectl),
-    platformArtifact, readInstalledSharedRelease,
-    controllerStartedAt,
-    provisioning: provisioning?.client ?? null,
-    gatewayGitKeys: provisioning?.client ?? null,
-    provisioningReadiness: provisioning?.sync.readiness,
-    provisioningSync: provisioning?.sync,
-    readGatewayPodDiagnostics: (gatewayId) => kubeOps.readGatewayPodDiagnostics({ namespace: controller.namespace, gatewayId }),
-    readGatewayPodDiagnosticsBatch: (gatewayIds) => kubeOps.readGatewayPodDiagnosticsBatch({ namespace: controller.namespace, gatewayIds }),
-    ...(controller.requestImmediateReconcileTick ? { requestGatewayReconcile: controller.requestImmediateReconcileTick } : {}),
-    ...adminNativeReturnOptions(deps),
-    strandedSource: strandedSourceGateway,
-    ...(controller.gatewayVmSpec ? { userHome: adminUserHome(controller, deps.store, controller.gatewayVmSpec) } : {}),
-    readHostedSizingKey: sizing.readHostedSizingKey,
-    logs: {
-      source: controller.environmentSettings.clusterProjectId
-        ? createCloudLoggingSource(`projects/${controller.environmentSettings.clusterProjectId}`)
-        : null,
-      namespace: controller.namespace,
-    },
-    suspendAuthUser: suspendSignIn,
-    revokeConnectorGrantsForUser,
-  });
   return [
     stopReconciler,
     stopWorker,
@@ -362,9 +409,24 @@ export function startControllerTasks<D extends ControllerTaskDeps>(controller: C
     stopHelmRecoverySweeper,
     stopIsolatedPodBlockerObserver,
     stopPlacement,
-    stopDisruptionObserver, stopHttp,
-    informer.stop,
-    policyInputs.stop,
+    stopDisruptionObserver,
+    () => {
+      if (k8sCacheRef && k8sCacheRef.current === informer.k8sCache) {
+        k8sCacheRef.current = undefined;
+      }
+      informer.stop();
+    },
+  ];
+}
+
+export function startControllerTasks<D extends ControllerTaskDeps>(
+  controller: ControllerTaskComposition<D>,
+  input: ControllerBackgroundTasksInput<D>,
+): ControllerStopper[] {
+  return [
+    ...startLeaderBackgroundTasks(controller, input),
+    startControllerHttpServer(controller, input),
+    input.policyInputs.stop,
   ];
 }
 

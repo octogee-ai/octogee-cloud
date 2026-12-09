@@ -266,19 +266,43 @@ describe("glm-controller chart", () => {
     expect(binding).toMatch(/name:\s*glm-controller/);
   });
 
-  it("renders a single-replica Deployment using the configured image", () => {
+  it("renders a 2-replica RollingUpdate Deployment using the configured image and leader election env", () => {
     const out = helmTemplate({
       "image.repository": "ghcr.io/octogee-ai/octogee-cloud/glm-controller",
       "image.tag": "abc1234",
     });
     const dep = findDoc(out, "Deployment", "glm-controller");
     expect(dep).not.toBeNull();
-    expect(dep).toMatch(/replicas:\s*1/);
+    expect(dep).toMatch(/replicas:\s*2/);
     expect(dep).toMatch(
       /image:\s*"ghcr\.io\/octogee-ai\/octogee-cloud\/glm-controller:abc1234@sha256:d{64}"/,
     );
-    
-    expect(dep).toMatch(/strategy:[\s\S]*?type:\s*Recreate/);
+    expect(dep).toMatch(/strategy:[\s\S]*?type:\s*RollingUpdate/);
+    expect(dep).toMatch(/maxUnavailable:\s*0/);
+    expect(dep).toMatch(/maxSurge:\s*1/);
+    expect(dep).toMatch(/name:\s*LEADER_ELECTION_ENABLED\s*\n\s*value:\s*"true"/);
+    expect(dep).toMatch(/name:\s*LEADER_ELECTION_LEASE_NAME\s*\n\s*value:\s*"glm-controller-leader"/);
+    expect(dep).toMatch(/name:\s*LEADER_ELECTION_LEASE_DURATION_SECONDS\s*\n\s*value:\s*"15"/);
+    expect(dep).toMatch(/name:\s*LEADER_ELECTION_RENEW_DEADLINE_SECONDS\s*\n\s*value:\s*"10"/);
+    expect(dep).toMatch(/name:\s*LEADER_ELECTION_RETRY_PERIOD_MS\s*\n\s*value:\s*"2000"/);
+
+    const customReplicas = findDoc(helmTemplate({ replicaCount: "3", "leaderElection.enabled": "false" }), "Deployment", "glm-controller");
+    expect(customReplicas).toMatch(/replicas:\s*3/);
+    expect(customReplicas).toMatch(/name:\s*LEADER_ELECTION_ENABLED\s*\n\s*value:\s*"false"/);
+  });
+
+  it("Role grants coordination.k8s.io leases permissions for HA leader election", () => {
+    const out = helmTemplate();
+    const role = findDoc(out, "Role", "glm-controller");
+    expect(role).not.toBeNull();
+    const leaseRule = role!.match(
+      /- apiGroups:[^\n]*"coordination\.k8s\.io"[\s\S]*?resources:[^\n]*"leases"[\s\S]*?verbs:\s*\[(.*?)\]/,
+    );
+    expect(leaseRule, "expected a coordination.k8s.io leases rule").not.toBeNull();
+    expect(leaseRule![1]).toMatch(/get/);
+    expect(leaseRule![1]).toMatch(/create/);
+    expect(leaseRule![1]).toMatch(/update/);
+    expect(leaseRule![1]).toMatch(/patch/);
   });
 
   it("Deployment uses the glm-controller ServiceAccount", () => {

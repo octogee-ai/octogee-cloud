@@ -1,3 +1,4 @@
+import type pg from "pg";
 import { BackendFailureError, isPlatformStateError, type PlatformStateError } from "../errors.js";
 import type {
   Stored,
@@ -10,7 +11,7 @@ import type {
   WatchResyncReason,
   WatchSubscription,
 } from "../store.js";
-import type { ChangeNotifications } from "./notifications.js";
+import { CHANGE_CHANNEL, ChangeNotifications, type NotificationTiming } from "./notifications.js";
 import type { PostgresContext } from "./session.js";
 import { SqlParameters, type Row } from "./sql.js";
 import { withReadSnapshot, type SnapshotQuery } from "./transaction.js";
@@ -27,6 +28,235 @@ export const DEFAULT_WATCH_TIMING: PostgresWatchTiming = {
   initialRetryDelayMs: 250,
   maxRetryDelayMs: 30_000,
 };
+
+const CHANNEL_NAME = /^[a-z_][a-z0-9_]*$/i;
+
+export interface WatchNotificationSource {
+  subscribe(aggregate: string, wake: () => void, channel?: string): () => void;
+}
+
+export class PostgresListenMultiplexer implements WatchNotificationSource {
+  private client: pg.PoolClient | null = null;
+  private connecting: Promise<void> | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private reconnectDelayMs: number;
+  private closed = false;
+  private readonly released = new WeakSet<pg.PoolClient>();
+  private readonly channels = new Map<string, Map<string, Set<() => void>>>();
+  private readonly listenedChannels = new Set<string>();
+
+  constructor(
+    private readonly context: PostgresContext,
+    private readonly timing: NotificationTiming,
+  ) {
+    this.reconnectDelayMs = timing.initialReconnectDelayMs;
+  }
+
+  subscribe(aggregate: string, wake: () => void, channel: string = CHANGE_CHANNEL): () => void {
+    if (!CHANNEL_NAME.test(channel)) {
+      throw new Error(`Invalid PostgreSQL LISTEN channel: ${channel}`);
+    }
+    let channelMap = this.channels.get(channel);
+    const isNewChannel = channelMap === undefined;
+    if (channelMap === undefined) {
+      channelMap = new Map();
+      this.channels.set(channel, channelMap);
+    }
+    const wakes = channelMap.get(aggregate) ?? new Set<() => void>();
+    wakes.add(wake);
+    channelMap.set(aggregate, wakes);
+    if (isNewChannel && this.client !== null && !this.listenedChannels.has(channel)) {
+      void this.listenChannel(this.client, channel);
+    } else {
+      this.ensureConnected();
+    }
+    return () => {
+      wakes.delete(wake);
+      if (wakes.size === 0) channelMap.delete(aggregate);
+      if (channelMap.size === 0) {
+        this.channels.delete(channel);
+        if (this.client !== null && this.listenedChannels.delete(channel) && this.channels.size > 0) {
+          void this.client.query(`UNLISTEN ${channel}`).catch(() => undefined);
+        }
+      }
+      if (this.channels.size === 0) this.disconnect();
+    };
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    this.channels.clear();
+    this.listenedChannels.clear();
+    await this.connecting;
+    this.disconnect();
+  }
+
+  private ensureConnected(): void {
+    if (this.closed || this.client !== null || this.connecting !== null || this.reconnectTimer !== null) return;
+    this.connecting = this.connect().finally(() => {
+      this.connecting = null;
+    });
+  }
+
+  private release(client: pg.PoolClient, reason: Error | true): void {
+    if (this.released.has(client)) return;
+    this.released.add(client);
+    client.release(reason);
+  }
+
+  private async listenChannel(client: pg.PoolClient, channel: string): Promise<void> {
+    try {
+      await client.query(`LISTEN ${channel}`);
+      if (this.client === client) this.listenedChannels.add(channel);
+    } catch (error) {
+      this.drop(client, error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  private async connect(): Promise<void> {
+    let client: pg.PoolClient | undefined;
+    try {
+      client = await this.context.pool.connect();
+      const connected = client;
+      connected.on("notification", (message) => this.onNotification(message));
+      connected.on("error", (error) => this.drop(connected, error));
+      connected.on("end", () => this.drop(connected, new Error("change notification connection ended")));
+      const initialChannels = [...this.channels.keys()];
+      for (const channel of initialChannels) {
+        await connected.query(`LISTEN ${channel}`);
+      }
+      if (this.closed || this.channels.size === 0) {
+        this.release(connected, true);
+        return;
+      }
+      this.client = connected;
+      this.listenedChannels.clear();
+      for (const channel of initialChannels) this.listenedChannels.add(channel);
+      for (const channel of this.channels.keys()) {
+        if (!this.listenedChannels.has(channel)) {
+          await connected.query(`LISTEN ${channel}`);
+          this.listenedChannels.add(channel);
+        }
+      }
+      this.reconnectDelayMs = this.timing.initialReconnectDelayMs;
+      this.wakeAll();
+    } catch (error) {
+      if (client !== undefined) this.release(client, error instanceof Error ? error : true);
+      this.context.logger.warn("platform state change notifications unavailable; watchers poll until they return", { error });
+      this.scheduleReconnect();
+    }
+  }
+
+  private onNotification(message: pg.Notification): void {
+    const channelMap = this.channels.get(message.channel);
+    if (channelMap === undefined) return;
+    const wakes = message.payload === undefined ? undefined : channelMap.get(message.payload);
+    for (const wake of wakes ?? []) wake();
+  }
+
+  private wakeAll(): void {
+    for (const channelMap of this.channels.values()) {
+      for (const wakes of channelMap.values()) {
+        for (const wake of wakes) wake();
+      }
+    }
+  }
+
+  private drop(client: pg.PoolClient, error: Error): void {
+    if (this.client !== client) return;
+    this.client = null;
+    this.listenedChannels.clear();
+    this.release(client, error);
+    this.context.logger.warn("platform state change notification connection lost; watchers poll until it returns", { error });
+    this.wakeAll();
+    this.scheduleReconnect();
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed || this.channels.size === 0 || this.reconnectTimer !== null) return;
+    const delay = this.reconnectDelayMs;
+    this.reconnectDelayMs = Math.min(delay * 2, this.timing.maxReconnectDelayMs);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.ensureConnected();
+    }, delay);
+  }
+
+  private disconnect(): void {
+    if (this.reconnectTimer !== null) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.listenedChannels.clear();
+    const client = this.client;
+    this.client = null;
+    if (client !== null) this.release(client, true);
+  }
+}
+
+interface SharedPoolMultiplexerEntry {
+  readonly multiplexer: PostgresListenMultiplexer;
+  refs: number;
+}
+
+const poolMultiplexers = new WeakMap<pg.Pool, SharedPoolMultiplexerEntry>();
+
+function notificationTimingFrom(
+  notifications: WatchNotificationSource | undefined,
+  watchTiming: PostgresWatchTiming,
+): NotificationTiming {
+  const candidate = (notifications as { timing?: Partial<NotificationTiming> } | undefined)?.timing;
+  if (
+    candidate !== undefined &&
+    typeof candidate.initialReconnectDelayMs === "number" &&
+    typeof candidate.maxReconnectDelayMs === "number"
+  ) {
+    return {
+      initialReconnectDelayMs: candidate.initialReconnectDelayMs,
+      maxReconnectDelayMs: candidate.maxReconnectDelayMs,
+    };
+  }
+  return {
+    initialReconnectDelayMs: watchTiming.initialRetryDelayMs,
+    maxReconnectDelayMs: watchTiming.maxRetryDelayMs,
+  };
+}
+
+function subscribeToPoolMultiplexer(
+  options: PostgresWatchOptions,
+  aggregate: string,
+  wake: () => void,
+): () => void {
+  if (options.multiplexer !== undefined) {
+    return options.multiplexer.subscribe(aggregate, wake, options.channel);
+  }
+  if (options.notifications !== undefined && !(options.notifications instanceof ChangeNotifications)) {
+    return options.notifications.subscribe(aggregate, wake, options.channel);
+  }
+  const pool = options.context.pool;
+  let entry = poolMultiplexers.get(pool);
+  if (entry === undefined) {
+    entry = {
+      multiplexer: new PostgresListenMultiplexer(
+        options.context,
+        notificationTimingFrom(options.notifications, options.timing),
+      ),
+      refs: 0,
+    };
+    poolMultiplexers.set(pool, entry);
+  }
+  entry.refs += 1;
+  const activeEntry = entry;
+  const unsubscribe = activeEntry.multiplexer.subscribe(aggregate, wake, options.channel);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    unsubscribe();
+    activeEntry.refs -= 1;
+    if (activeEntry.refs === 0 && poolMultiplexers.get(pool) === activeEntry) {
+      poolMultiplexers.delete(pool);
+    }
+  };
+}
 
 const XID8_TEXT = /^\d{1,20}$/;
 const XID8_MAX = 2n ** 64n - 1n;
@@ -46,7 +276,9 @@ interface PollResult {
 
 export interface PostgresWatchOptions {
   readonly context: PostgresContext;
-  readonly notifications: ChangeNotifications;
+  readonly notifications?: WatchNotificationSource;
+  readonly multiplexer?: PostgresListenMultiplexer;
+  readonly channel?: string;
   readonly timing: PostgresWatchTiming;
   readonly resumeFrom?: WatchCursor;
   readonly onSettled: () => void;
@@ -78,7 +310,7 @@ class PostgresWatch<A extends WatchAggregate> implements WatchSubscription {
       this.resolveClosed = resolve;
       this.rejectClosed = reject;
     });
-    this.unsubscribe = options.notifications.subscribe(source.aggregate, () => this.notify());
+    this.unsubscribe = subscribeToPoolMultiplexer(options, source.aggregate, () => this.notify());
     void this.run();
   }
 

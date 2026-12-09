@@ -365,6 +365,17 @@ import { CONNECTOR_OAUTH_REVOCATION_TARGETS } from "@octogee/shared/types/connec
 import { projectRepoSourceFromDoc } from "@octogee/shared/types/project";
 import { GoogleAuth } from "google-auth-library";
 import { type ProductAdminRoutes } from "./http-server.js";
+import {
+  createK8sApiClient,
+  createNodeK8sTransport,
+  loadInClusterK8sConfig,
+  type FleetK8sInformerCache,
+  type K8sApiClient,
+} from "./k8s-api-client.js";
+import {
+  createLeaderElectionConfigFromEnv,
+  createLeaseLeaderElector,
+} from "./leader-election.js";
 import type { HomeServiceJournal } from "./admin-isolated-capabilities.js";
 import { createConnectorSecretDecryptor } from "./connector-secret-decryption.js";
 import {
@@ -400,7 +411,9 @@ export { GATEWAY_RECHECK_MS } from "./background/reconciler.js";
 export { reconcileRelevantDeliveryGatewayIds, reconcileRelevantRootDeliveryGatewayIds } from "./background/reconciler.js";
 export { OPERATION_QUEUE_DRAIN_MS_DEFAULT } from "./background/operation-queue-drain.js";
 import {
+  startControllerHttpServer as startControllerHttpServerTask,
   startControllerTasks,
+  startLeaderBackgroundTasks as startLeaderBackgroundTasksTask,
   type ControllerBackgroundTasksInput,
   type ControllerStopper,
   type ControllerTaskComposition,
@@ -1859,22 +1872,30 @@ async function reconcileGatewayChanges(
     convergeGatewaysIfConfigured(deps, gatewayIds), scope);
 }
 
-export function startReconciler(deps: ControllerDeps & { informer: FleetInformer }): () => void {
+export function startReconciler(
+  deps: ControllerDeps & { informer: FleetInformer; signal?: AbortSignal },
+): () => void {
   return startReconcileLoop({
     informer: deps.informer,
     log: deps.log,
     retryMs: deps.reconcileRetryMs ?? RECONCILE_RETRY_MS_DEFAULT,
     safetyRefreshMs: deps.reconcileSafetyRefreshMs,
+    signal: deps.signal,
     tickRequests: requestReconcileTickRef,
     reconcileGateways: (gatewayIds) => reconcileGatewayChanges(deps, gatewayIds),
     reconcileAll: (dependenciesSyncedGatewayIds) => reconcileOnce(deps, dependenciesSyncedGatewayIds),
   });
 }
 
-export function startOperationWorker(deps: ControllerDeps, informer?: FleetInformer): () => void {
+export function startOperationWorker(
+  deps: ControllerDeps,
+  informer?: FleetInformer,
+  signal?: AbortSignal,
+): () => void {
   return startOperationWorkerLoop({
     store: deps.store,
     informer,
+    signal,
     log: deps.log,
     claim: (operation) => claimOperation(operation, deps),
     run: (operation) => runClaimedOperation(operation, deps),
@@ -2115,10 +2136,12 @@ export async function claimOperationsUnblockedByCutover(
 export function startOperationQueueDrain(
   deps: ControllerDeps,
   intervalMs: number = OPERATION_QUEUE_DRAIN_MS_DEFAULT,
+  signal?: AbortSignal,
 ): () => void {
   return startOperationQueueDrainLoop({
     log: deps.log,
     intervalMs,
+    signal,
     drainOnce: () => drainPendingOperationsOnce(deps),
   });
 }
@@ -2457,6 +2480,14 @@ function controllerTaskComposition(): ControllerTaskComposition<ControllerDeps> 
   };
 }
 
+function startControllerHttpServer(input: ControllerBackgroundTasksInput<ControllerDeps>): ControllerStopper {
+  return startControllerHttpServerTask(controllerTaskComposition(), input);
+}
+
+function startLeaderBackgroundTasks(input: ControllerBackgroundTasksInput<ControllerDeps>): ControllerStopper[] {
+  return startLeaderBackgroundTasksTask(controllerTaskComposition(), input);
+}
+
 export function startControllerBackgroundTasks(input: ControllerBackgroundTasksInput<ControllerDeps>): ControllerStopper[] {
   return startControllerTasks(controllerTaskComposition(), input);
 }
@@ -2476,6 +2507,8 @@ interface ControllerRuntime {
   deps: ControllerDeps;
   fleetControllerPrivateKey: string;
   chartFingerprint: string;
+  k8sClient?: K8sApiClient;
+  k8sCacheRef: { current?: FleetK8sInformerCache };
 }
 
 function fleetPodUrl(ip: string): string {
@@ -2665,6 +2698,9 @@ async function createControllerRuntime(
   { accounts, documents, provisioning, gatewayGitKeys, readSizingKey }: ControllerRuntimeSeams,
 ): Promise<ControllerRuntime> {
   const runKubectl: KubectlSubprocess = (args, opts) => spawnKubectl(args, opts);
+  const inClusterK8sConfig = loadInClusterK8sConfig();
+  const k8sClient = inClusterK8sConfig ? createK8sApiClient(createNodeK8sTransport(inClusterK8sConfig)) : undefined;
+  const k8sCacheRef: { current?: FleetK8sInformerCache } = {};
   const authSecretEnsurer = createAuthSecretEnsurer({ runKubectl, randomTokenHex: defaultRandomTokenHex, log });
   const agentStore = agentStoreDsns();
   const provisionAgentStoreCredentials = createAgentStoreCredentialProvisioner(agentStore.adminDsn, agentStore.clientDsn);
@@ -2727,6 +2763,8 @@ async function createControllerRuntime(
           ensureAuthSecret: ensureGatewayCredentials,
           ensureServiceAccount: serviceAccountEnsurer.ensureServiceAccount,
           runKubectl,
+          ...(k8sClient ? { k8sClient } : {}),
+          getK8sCache: () => k8sCacheRef.current,
         });
   const vmRuntime = GATEWAY_VM_SPEC
     ? createVmGatewayRuntime({
@@ -2772,6 +2810,8 @@ async function createControllerRuntime(
   const syncEdgeIngressForGateways = (gateways: ReadonlyArray<FleetGateway>) =>
     syncEdgeIngress({
       runKubectl,
+      ...(k8sClient ? { k8sClient } : {}),
+      getK8sCache: () => k8sCacheRef.current,
       ingressName: GATEWAY_EDGE_INGRESS_NAME,
       namespace: NAMESPACE,
       baseRoutesConfigMap: EDGE_ROUTES_CONFIGMAP,
@@ -2861,7 +2901,7 @@ async function createControllerRuntime(
     }),
   };
 
-  return { deps, fleetControllerPrivateKey, chartFingerprint };
+  return { deps, fleetControllerPrivateKey, chartFingerprint, ...(k8sClient ? { k8sClient } : {}), k8sCacheRef };
 }
 
 type HostingCleanup = NonNullable<NukeCloudDeps["deleteHostingSites"]>;
@@ -2953,7 +2993,7 @@ export async function main(product: ControllerProduct): Promise<void> {
     projection: product.provisioningProjection,
     log,
   });
-  const { deps, fleetControllerPrivateKey, chartFingerprint } =
+  const { deps, fleetControllerPrivateKey, chartFingerprint, k8sClient, k8sCacheRef } =
     await createControllerRuntime(store, product.createHostingCleanup, userLifecycle, {
       accounts, documents, readSizingKey: sizing.readSizingKey, ...provisioningSeams(provisioning),
     });
@@ -2962,43 +3002,19 @@ export async function main(product: ControllerProduct): Promise<void> {
     `[glm-controller] boot sha=${process.env.BUILD_SHA ?? "unknown"} oc=${process.env.OPENCLAW_VERSION ?? "n/a"} fork=${process.env.OPENCLAW_FORK_SHA ?? "n/a"} node=${process.version} — namespace=${NAMESPACE} gatewayChart=${GATEWAY_CHART} chartFingerprint=${chartFingerprint.slice(0, 12)} chartDriftPolicy=release-gated valuesFile=${GATEWAY_VALUES_FILE}`,
   );
 
-  await bootstrapGlmGateways(deps);
   const platformArtifact = platformGatewayArtifactFromEnvironment();
-  await writePlatformReleaseRecord({
-    store: deps.store,
-    artifact: platformArtifact,
-    now: () => Date.now(),
-    log,
-  });
-
-  // Resume any op the previous instance left `running` when it exited mid-op (a
-  // deploy/restart redeploys this single-replica controller routinely). Re-driving
-  // the rollout idempotently is what keeps a redeploy from stranding a half-migrated
-  // pool; it runs before the stuck-op reaper's first tick so the re-adopt heartbeat
-  // protects the resumed run from being reaped.
-  resumeOrphanedRunningOps({
-    store: deps.store,
-    log,
-    resumableKinds: RESUMABLE_OP_KINDS,
-    resumableOperation: operationIsRestartResumable,
-    redrive: (op) => reAdoptAndRunOperation(op, deps),
-  }).catch((err) =>
-    log(
-      `[glm-controller] ⚠ resume-orphaned-ops sweep failed: ${err instanceof Error ? err.message : String(err)}`,
-    ),
-  );
-
-  try {
-    await recoverControllerOrphanedOperations({ store: deps.store, log, now: () => Date.now(), controllerStartedAt });
-  } catch (err) {
-    log(
-      `[glm-controller] ⚠ boot orphan recovery failed; the stuck-op reaper recovers them after its budget: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
-
   const adminIdentity = resolveAdminIdentity(product.adminIdentity, process.env);
   setProvisioningMetricsSource(provisioning?.renderMetrics ?? null);
-  const stoppers = startControllerBackgroundTasks({
+
+  const leaderConfig = createLeaderElectionConfigFromEnv(process.env, NAMESPACE);
+  let activeLeaderStoppers: ControllerStopper[] = [];
+  const stopLeaderTasks = () => {
+    const toStop = activeLeaderStoppers;
+    activeLeaderStoppers = [];
+    for (const stop of toStop) stop();
+  };
+
+  const baseTaskDeps: ControllerBackgroundTasksInput<ControllerDeps> = {
     addProductAdminRoutes: product.addAdminRoutes,
     adminIdentity,
     policyInputs,
@@ -3018,11 +3034,105 @@ export async function main(product: ControllerProduct): Promise<void> {
     userDirectory,
     userSpend,
     provisioning,
+    ...(k8sClient ? { k8sClient } : {}),
+    k8sCacheRef,
+  };
+
+  const beginLeading = async (signal: AbortSignal): Promise<void> => {
+    stopLeaderTasks();
+    if (signal.aborted) return;
+    await bootstrapGlmGateways(deps);
+    if (signal.aborted) return;
+    await writePlatformReleaseRecord({
+      store: deps.store,
+      artifact: platformArtifact,
+      now: () => Date.now(),
+      log,
+    });
+    if (signal.aborted) return;
+
+    resumeOrphanedRunningOps({
+      store: deps.store,
+      log,
+      resumableKinds: RESUMABLE_OP_KINDS,
+      resumableOperation: operationIsRestartResumable,
+      redrive: (op) => reAdoptAndRunOperation(op, deps),
+    }).catch((err) =>
+      log(
+        `[glm-controller] ⚠ resume-orphaned-ops sweep failed: ${err instanceof Error ? err.message : String(err)}`,
+      ),
+    );
+
+    try {
+      await recoverControllerOrphanedOperations({ store: deps.store, log, now: () => Date.now(), controllerStartedAt });
+    } catch (err) {
+      log(
+        `[glm-controller] ⚠ boot orphan recovery failed; the stuck-op reaper recovers them after its budget: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (signal.aborted) return;
+
+    const leaderStoppers = startLeaderBackgroundTasks({ ...baseTaskDeps, signal });
+    if (provisioning) leaderStoppers.push(provisioning.start());
+    leaderStoppers.push(startSharedGatewayRetirementLoop({ store: deps.store, gatewayGitKeys: provisioning?.client ?? null, log }));
+    if (product.startProjection) leaderStoppers.push(product.startProjection({ store: deps.store, log }));
+    if (signal.aborted) {
+      for (const stop of leaderStoppers) stop();
+      return;
+    }
+    activeLeaderStoppers = leaderStoppers;
+  };
+
+  const elector = leaderConfig.enabled && k8sClient
+    ? createLeaseLeaderElector({
+        client: k8sClient,
+        namespace: leaderConfig.namespace,
+        leaseName: leaderConfig.leaseName,
+        identity: leaderConfig.identity,
+        leaseDurationSeconds: leaderConfig.leaseDurationSeconds,
+        renewDeadlineSeconds: leaderConfig.renewDeadlineSeconds,
+        retryPeriodMs: leaderConfig.retryPeriodMs,
+        log,
+        onStartedLeading: beginLeading,
+        onStoppedLeading: stopLeaderTasks,
+      })
+    : null;
+
+  const stopHttp = startControllerHttpServer({
+    ...baseTaskDeps,
+    ...(elector ? { leaderStatus: () => elector.getStatus() } : {}),
   });
-  if (provisioning) stoppers.push(provisioning.start());
-  stoppers.push(startSharedGatewayRetirementLoop({ store: deps.store, gatewayGitKeys: provisioning?.client ?? null, log }));
-  if (product.startProjection) stoppers.push(product.startProjection({ store: deps.store, log }));
-  const shutdown = createControllerShutdown(stoppers, log);
+
+  if (elector) {
+    log(
+      `[glm-controller] leader election enabled lease=${leaderConfig.leaseName} identity=${leaderConfig.identity} duration=${leaderConfig.leaseDurationSeconds}s renewDeadline=${leaderConfig.renewDeadlineSeconds}s retryPeriod=${leaderConfig.retryPeriodMs}ms`,
+    );
+    elector.start();
+    const shutdown = () => {
+      log("[glm-controller] shutdown signal — releasing leader lease and stopping subscribers");
+      void elector.stop().finally(() => {
+        stopLeaderTasks();
+        stopHttp();
+        policyInputs.stop();
+        process.exit(0);
+      });
+    };
+    process.on("SIGTERM", shutdown);
+    process.on("SIGINT", shutdown);
+    return;
+  }
+
+  const singleInstanceAbort = new AbortController();
+  await beginLeading(singleInstanceAbort.signal);
+  const shutdown = createControllerShutdown(
+    [
+      () => singleInstanceAbort.abort(new Error("controller shutting down")),
+      stopLeaderTasks,
+      stopHttp,
+      policyInputs.stop,
+    ],
+    log,
+  );
   process.on("SIGTERM", shutdown);
   process.on("SIGINT", shutdown);
 }
