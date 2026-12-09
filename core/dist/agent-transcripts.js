@@ -59,6 +59,7 @@ export async function transferAgentTranscripts(client, source, target) {
     const columns = await historyColumns(client, source.schema, target.schema);
     const invalid = await client.query(`
     SELECT 1 FROM ${from}.session_nodes WHERE session_key LIKE 'agent:%' AND split_part(session_key, ':', 2) <> $1
+    UNION ALL SELECT 1 FROM ${from}.session_windows WHERE session_key LIKE 'agent:%' AND split_part(session_key, ':', 2) <> $1
     UNION ALL SELECT 1 FROM ${from}.session_transcript_archives WHERE session_key LIKE 'agent:%' AND split_part(session_key, ':', 2) <> $1
     UNION ALL SELECT 1 FROM ${from}.memory_session_tombstones WHERE agent_id <> $1
     UNION ALL SELECT 1 FROM ${from}.session_transcript_cold_archives WHERE storage = 'file'
