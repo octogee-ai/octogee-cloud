@@ -40,14 +40,17 @@ async function startLocalGitHttpServer(bareRepoDir: string, requiredAuth?: strin
   origin: string;
   remoteUrl: string;
   authHeaders: Array<string | undefined>;
+  requests: string[];
   close(): Promise<void>;
 }> {
   git(bareRepoDir, ["config", "http.receivepack", "true"]);
   const projectRoot = path.dirname(bareRepoDir);
   const repoPath = `/${path.basename(bareRepoDir)}`;
   const authHeaders: Array<string | undefined> = [];
+  const requests: string[] = [];
   const server = http.createServer((req, res) => {
     authHeaders.push(req.headers.authorization);
+    requests.push(`${req.method ?? "GET"} ${req.url ?? "/"}`);
     if (requiredAuth && req.headers.authorization !== requiredAuth) {
       res.writeHead(401, { "WWW-Authenticate": 'Basic realm="git"' });
       res.end("unauthorized");
@@ -103,6 +106,7 @@ async function startLocalGitHttpServer(bareRepoDir: string, requiredAuth?: strin
     origin,
     remoteUrl: `${origin}${repoPath}`,
     authHeaders,
+    requests,
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   };
 }
@@ -1207,9 +1211,6 @@ describe("commitAndPushWorkspace remote convergence", () => {
     const remote = path.join(root, "remote.git");
     const agent = path.join(root, "agent");
     const canvas = path.join(root, "canvas");
-    const sshLog = path.join(root, "ssh.log");
-    const testSsh = path.join(root, "test-ssh");
-    const originalGitSsh = process.env.GIT_SSH;
     git(root, ["init", "--bare", "--initial-branch=main", remote]);
     git(root, ["clone", "--config", "maintenance.autoDetach=false", remote, agent]);
     git(agent, ["config", "user.email", "agent@example.com"]);
@@ -1221,13 +1222,8 @@ describe("commitAndPushWorkspace remote convergence", () => {
     git(root, ["clone", "--config", "maintenance.autoDetach=false", remote, canvas]);
     git(canvas, ["config", "user.email", "canvas@example.com"]);
     git(canvas, ["config", "user.name", "Canvas"]);
-    await fs.writeFile(
-      testSsh,
-      `#!/bin/sh\nfor last; do :; done\ncase "$last" in\n  git-*) printf '%s\\n' "$last" >> "${sshLog}"; exec /bin/sh -c "$last";;\n  *) exit 1;;\nesac\n`,
-      { mode: 0o755 },
-    );
-    git(agent, ["remote", "set-url", "origin", `ssh://git@localhost${remote}`]);
-    process.env.GIT_SSH = testSsh;
+    const httpRemote = await startLocalGitHttpServer(remote);
+    git(agent, ["remote", "set-url", "origin", httpRemote.remoteUrl]);
 
     try {
       const seedHead = gitOutput(agent, ["rev-parse", "HEAD"]);
@@ -1236,7 +1232,7 @@ describe("commitAndPushWorkspace remote convergence", () => {
       await fs.writeFile(path.join(agent, "unpushed-note.md"), "retain local note");
       expect(await check()).toEqual({ ok: true, synced: false });
       await fs.unlink(path.join(agent, "unpushed-note.md"));
-      await fs.truncate(sshLog);
+      httpRemote.requests.length = 0;
       expect(await readWorkspaceManifestAtCommit(agent, seedHead)).toBeNull();
       const beforeCommit = vi.fn(async () => ({ ok: true as const }));
 
@@ -1253,9 +1249,8 @@ describe("commitAndPushWorkspace remote convergence", () => {
         result: { committed: false, pushed: true, nothingToCommit: true, commit: seedHead },
       });
       expect(beforeCommit).not.toHaveBeenCalled();
-      const fastPathOps = (await fs.readFile(sshLog, "utf8")).trim().split("\n");
-      expect(fastPathOps).toHaveLength(1);
-      expect(fastPathOps[0]).toContain("git-upload-pack");
+      expect(httpRemote.requests).toHaveLength(1);
+      expect(httpRemote.requests[0]).toContain("service=git-upload-pack");
 
       await fs.writeFile(path.join(canvas, "canvas.md"), "remote edit\n");
       git(canvas, ["add", "."]);
@@ -1316,8 +1311,7 @@ describe("commitAndPushWorkspace remote convergence", () => {
       expect(dirtyHead).not.toBe(unpushedHead);
       expect(beforeCommit).toHaveBeenCalledTimes(3);
     } finally {
-      if (originalGitSsh === undefined) delete process.env.GIT_SSH;
-      else process.env.GIT_SSH = originalGitSsh;
+      await httpRemote.close();
       await fs.rm(root, { recursive: true, force: true });
     }
   });

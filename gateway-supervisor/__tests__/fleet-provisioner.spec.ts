@@ -2863,7 +2863,7 @@ describe("in-pod gateway heartbeat", () => {
       probeHealthz: async () => true, probeAdmission, timeoutMs: 2_000, now: () => tick,
       sleep: async ms => { tick += ms; },
     })).rejects.toThrow("OpenClaw healthz did not answer within 2000ms");
-    expect(probeAdmission).toHaveBeenCalledTimes(3);
+    expect(probeAdmission).toHaveBeenCalledTimes(8);
   });
 
   it("uses lightweight local health without opening an authenticated RPC on every probe", async () => {
