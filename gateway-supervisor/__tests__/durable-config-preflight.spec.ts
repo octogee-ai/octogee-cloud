@@ -14,6 +14,27 @@ vi.mock("../lib/openclaw-installed-build.js", () => ({
   PLATFORM_OPENCLAW_BINARY: "/usr/local/bin/openclaw",
 }));
 
+const sharedPreflight = vi.hoisted(() => ({
+  configPath: "",
+  readBrokerAuthority: vi.fn(),
+  validateConfig: vi.fn(),
+}));
+
+vi.mock("@octogee/core/config", async importOriginal => ({
+  ...await importOriginal<typeof import("@octogee/core/config")>(),
+  get OPENCLAW_CONFIG() { return sharedPreflight.configPath; },
+}));
+
+vi.mock("../lib/fleet-broker-client.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../lib/fleet-broker-client.js")>(),
+  createFleetBrokerClient: () => ({ disklessConfigPreflight: sharedPreflight.readBrokerAuthority }),
+}));
+
+vi.mock("../lib/durable-config-projection.js", async importOriginal => ({
+  ...await importOriginal<typeof import("../lib/durable-config-projection.js")>(),
+  validatePrivateConfigCandidate: sharedPreflight.validateConfig,
+}));
+
 const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
   publicKeyEncoding: { type: "spki", format: "pem" },
   privateKeyEncoding: { type: "pkcs8", format: "pem" },
@@ -22,10 +43,13 @@ const { publicKey, privateKey } = generateKeyPairSync("ed25519", {
 function invoke(target: "builder-b" | "builder-c" | "shared-a", scoped: boolean, options?: {
   candidate?: { targetInstanceId: string; targetRelease: { openclawSourceSha: string } };
   targetHeld?: boolean;
+  sharedTarget?: boolean;
   sharedSource?: { sourcePodUid: string; sourceOpenClawSourceSha: string; mounted: boolean };
 }) {
   const readHeldSourceSnapshot = vi.fn();
-  const gatewayId = options?.sharedSource ? "shared-a" : "builder-b";
+  const shared = options?.sharedSource || options?.sharedTarget;
+  const gatewayId = shared ? "shared-a" : "builder-b";
+  const log = vi.fn();
   const removeImportedUserBySlug = vi.fn();
   const migrationId = "mig-preview-1";
   const rawBody = JSON.stringify({
@@ -34,6 +58,10 @@ function invoke(target: "builder-b" | "builder-c" | "shared-a", scoped: boolean,
       ? { sharedSource: { sourcePodUid: options.sharedSource.sourcePodUid, sourceOpenClawSourceSha: options.sharedSource.sourceOpenClawSourceSha } }
       : { expectedSystemConfigCommit: "a".repeat(40), targetOpenClawSourceSha: "b".repeat(40) }),
     ...(options?.candidate ? { isolatedCandidate: options.candidate } : {}),
+    ...(options?.sharedTarget ? { disklessShared: {
+      fromGatewayId: "shared-source", claimStartedAt: 1,
+      targetRelease: { release: 2, openclawSourceSha: "b".repeat(40), payloadHash: "c".repeat(64) },
+    } } : {}),
   });
   const signature = signFleetRequest(privateKey,
     gatewayScopedJobId(scoped ? `durable-rebuild-preflight/${migrationId}` : migrationId, gatewayId), rawBody);
@@ -47,14 +75,14 @@ function invoke(target: "builder-b" | "builder-c" | "shared-a", scoped: boolean,
     json: (body: unknown) => { result.body = body; return res; },
   } as Response;
   const handler = createDurableConfigPreflightHandler({
-    publicKey, gatewayId, readHeldSourceSnapshot, log: () => {},
+    publicKey, gatewayId, readHeldSourceSnapshot, log,
     getMountedUsers: () => options?.sharedSource?.mounted ? ["alice"] : [],
-    adapter: { isIsolatedGateway: () => !options?.sharedSource, isConfiguredUser: () => true, removeImportedUserBySlug },
+    adapter: { isIsolatedGateway: () => !shared, isConfiguredUser: () => true, removeImportedUserBySlug },
   } as unknown as MigrationHandlerDeps,
   options?.targetHeld ? {
     status: async () => ({ role: "normal", phase: "held", mode: "held", podUid: process.env.POD_UID } as never),
   } : undefined);
-  return { result, readHeldSourceSnapshot, removeImportedUserBySlug, done: handler(req, res) };
+  return { result, log, readHeldSourceSnapshot, removeImportedUserBySlug, done: handler(req, res) };
 }
 
 describe("durable config native preflight", () => {
@@ -109,6 +137,49 @@ describe("durable config native preflight", () => {
     await done;
     expect(result.status).toBe(409);
     expect(removeImportedUserBySlug).not.toHaveBeenCalled();
+  });
+
+  async function prepareSharedTarget() {
+    stateDir = await fs.mkdtemp(path.join(os.tmpdir(), "shared-target-preflight-"));
+    vi.stubEnv("OPENCLAW_STATE_DIR", stateDir);
+    sharedPreflight.configPath = path.join(stateDir, "openclaw.json");
+    await fs.writeFile(sharedPreflight.configPath, JSON.stringify({ agents: { entries: {} } }));
+    sharedPreflight.readBrokerAuthority.mockReset().mockResolvedValue({
+      configRevision: "a".repeat(40), desired: {}, agentIds: ["octogee-alice-coach"],
+    });
+    sharedPreflight.validateConfig.mockReset().mockResolvedValue([]);
+  }
+
+  it("logs when config changes during Shared preflight without exposing config contents", async () => {
+    await prepareSharedTarget();
+    const privateValue = "private-config-sentinel";
+    sharedPreflight.validateConfig.mockImplementationOnce(async () => {
+      await fs.writeFile(sharedPreflight.configPath, JSON.stringify({ agents: { entries: {} }, internal: privateValue }));
+      return [];
+    });
+    const { result, done, log } = invoke("shared-a", true, { sharedTarget: true });
+    await done;
+    expect(result).toEqual({ status: 409, body: { error: "durable_config_preflight_unavailable" } });
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("preflight failed"), expect.objectContaining({
+      preflightReason: "target_config_changed", status: "failed",
+    }));
+    expect(JSON.stringify(log.mock.calls)).not.toContain(privateValue);
+  });
+
+  it.each([
+    ["readBrokerAuthority", "broker_authority_unavailable"],
+    ["validateConfig", "native_config_validation_failed"],
+  ] as const)("logs a distinct reason when %s fails without exposing its error text", async (check, preflightReason) => {
+    await prepareSharedTarget();
+    const privateValue = "private-preflight-sentinel";
+    sharedPreflight[check].mockRejectedValueOnce(new Error(privateValue));
+    const { result, done, log } = invoke("shared-a", true, { sharedTarget: true });
+    await done;
+    expect(result).toEqual({ status: 409, body: { error: "durable_config_preflight_unavailable" } });
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("preflight failed"), expect.objectContaining({
+      preflightReason, status: "failed",
+    }));
+    expect(JSON.stringify(log.mock.calls)).not.toContain(privateValue);
   });
 
   it("rejects a held candidate request addressed to a different VM instance", async () => {
