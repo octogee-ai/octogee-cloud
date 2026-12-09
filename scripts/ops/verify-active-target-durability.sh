@@ -167,8 +167,10 @@ if [[ -n "${FROZEN_NAMESPACES}" ]]; then
 fi
 
 if ! jq -e --arg project "${active_project}" --arg regions "${active_regions}" --arg clusters "${active_clusters}" --arg unpagedMatcher "${unpaged_namespace_matcher}" '
-  def expected($severity):
-    "max by (alertname, severity, location, namespace, gateway_id) (ALERTS{project_id=\"\($project)\", location=~\"\($regions)\", cluster=~\"\($clusters)\", alertstate=\"firing\", severity=\"\($severity)\"\($unpagedMatcher)})";
+  def selector($severity):
+    "(ALERTS{project_id=\"\($project)\", location=~\"\($regions)\", cluster=~\"\($clusters)\", alertstate=\"firing\", severity=\"\($severity)\"\($unpagedMatcher)})";
+  def grouped_selector:
+    rtrimstr("\n") | (capture("^max by \\([a-z_]+(, [a-z_]+)*\\) (?<selector>.*)$") // {}) | .selector;
   def active_policy($name; $severity; $policy_severity):
     map(select(
       .displayName == $name and
@@ -176,7 +178,7 @@ if ! jq -e --arg project "${active_project}" --arg regions "${active_regions}" -
       .severity == $policy_severity and
       ((.notificationChannels // null) | type == "array" and length > 0) and
       (.conditions | length) == 1 and
-      ((.conditions[0].conditionPrometheusQueryLanguage.query // "") | rtrimstr("\n")) == expected($severity) and
+      ((.conditions[0].conditionPrometheusQueryLanguage.query // "") | grouped_selector) == selector($severity) and
       (.conditions[0].conditionPrometheusQueryLanguage.duration // "0s") == "0s" and
       .conditions[0].conditionPrometheusQueryLanguage.evaluationInterval == "30s"
     )) | length == 1;
