@@ -1331,6 +1331,7 @@ var Gn = {
     lastActive: "Last active {time}",
     activeRun: "Active run",
     waitingForBackgroundProcess: "Waiting for a background command",
+    waitingForSubagents: "Waiting for subagents",
     subagentsWorking: "Subagents working",
     showChildSessions: "Show {count} child sessions for {session}",
     hideChildSessions: "Hide {count} child sessions for {session}",
@@ -2520,7 +2521,7 @@ var Ke = {
       agentsTimedOut: "{names} timed out",
       agentsFailed: "{names} failed",
       agentsStopped: "{names} stopped",
-      agentsTrackingInterrupted: "Tracking interrupted for {names}",
+      agentsTrackingInterrupted: "Tracking stopped; result unconfirmed for {names}",
       completionAgent: "An agent",
       completionAgents: "{count} agents",
       summary: "Summary",
@@ -2537,7 +2538,7 @@ var Ke = {
           limitReached: "Couldn't start a subagent. This session has {active} of {limit} active subagents. Wait for one to finish, then retry.",
           namedLimitReached: "{name} couldn't start. This session has {active} of {limit} active subagents. Wait for one to finish, then retry.",
           interrupted: "Subagent launch interrupted",
-          unknown: "Subagent launch outcome unknown"
+          unknown: "Subagent start not confirmed"
         },
         chat: {
           running: "Opening child chat",
