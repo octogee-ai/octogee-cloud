@@ -9,6 +9,7 @@
     "types": ["node", "vite/client", "vitest/globals"],
     "paths": {
       "@shared/*": ["../shared/*"],
+      "@octogee/core/*": ["../core/dist/*"],
       "@octogee/shared/*": ["../shared/*"]
     }
   },

@@ -9,7 +9,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import pg from "pg";
 import { expect, it, vi } from "vitest";
-import { transferAgentTranscripts } from "../../gateway-supervisor/lib/transcript-transfer.js";
+import { transferAgentTranscripts } from "@octogee/core/agent-transcripts";
 
 const binary = process.env.OCTOGEE_TEST_OPENCLAW_BIN;
 const dsn = process.env.OCTOGEE_TEST_POSTGRES_DSN;

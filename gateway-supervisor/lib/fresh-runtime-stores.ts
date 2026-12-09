@@ -9,7 +9,7 @@ import { agentIdsFromConfig } from "@octogee/core/byosub-restore";
 import { OPENCLAW_CONFIG } from "@octogee/core/config";
 import { SAFE_DEFAULT_AGENT_ID } from "./openclaw-config-users.js";
 import { queryAgentStore, writeAgentStore } from "@octogee/core/agent-postgres";
-import { transferAgentTranscripts } from "./transcript-transfer.js";
+import { transferAgentTranscripts } from "@octogee/core/agent-transcripts";
 import { publishTranscriptArchives } from "./transcript-checkpoint.js";
 import {
   agentStorePath, isAgentAnchor, readLocalAgentAnchors, readLocalGatewayStateAnchor, verifyAgentAnchorInPostgres,
