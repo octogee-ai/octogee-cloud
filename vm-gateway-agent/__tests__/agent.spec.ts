@@ -14,6 +14,7 @@ import {
   createTokenRefresher,
   fetchRuntimeBundle,
   initialAgentState,
+  isAgentUnbound,
   runVmGatewayAgent,
   watchPreemption,
   applyBundle,
@@ -1575,5 +1576,85 @@ describe("watchPreemption", () => {
     await watchPreemption(h.d, { sleep: h.sleep, stop: () => true });
 
     expect(h.asked).toEqual([]);
+  });
+});
+
+describe("warm standby unassigned mode", () => {
+  function warmDocker() {
+    const docker = fakeDocker();
+    const pulled = new Set<string>();
+    const baseRequest = docker.engine.request.bind(docker.engine);
+    docker.engine.request = async (method, path, body) => {
+      if (method === "GET" && path.startsWith("/images/")) {
+        const image = decodeURIComponent(path.slice("/images/".length, -"/json".length));
+        docker.log.push(`${method} ${path.split("?")[0]}`);
+        return pulled.has(image)
+          ? { status: 200, body: { RepoDigests: [image] } as never }
+          : { status: 404, body: { message: "No such image" } as never };
+      }
+      if (method === "POST" && path.startsWith("/images/create")) {
+        const params = new URL(`http://x${path}`).searchParams;
+        const fromImage = params.get("fromImage") ?? "";
+        const tag = params.get("tag") ?? "";
+        pulled.add(tag.startsWith("sha256:") ? `${fromImage}@${tag}` : `${fromImage}:${tag}`);
+      }
+      return baseRequest(method, path, body);
+    };
+    return { docker, pulled };
+  }
+
+  it("prefetches gateway images without contacting broker or starting tenant containers while unbound", async () => {
+    const { docker, pulled } = warmDocker();
+    const h = deps(docker, () => ({ status: 200, body: {} }), { now: 0 });
+    const prefetchImage = "ghcr.io/octogee/gateway@sha256:" + "a".repeat(64);
+    const unboundDeps = { ...h.d, gatewayId: "", apiUrl: "", prefetchImages: [prefetchImage] };
+
+    expect(isAgentUnbound(unboundDeps)).toBe(true);
+    const next = await convergeOnce(unboundDeps, initialAgentState());
+
+    expect(next).toEqual(initialAgentState());
+    expect(h.fetchImpl).not.toHaveBeenCalled();
+    expect(pulled.has(prefetchImage)).toBe(true);
+    expect(docker.log.some((entry) => entry === "POST /images/create")).toBe(true);
+    expect(docker.log.some((entry) => entry === "POST /containers/create")).toBe(false);
+  });
+
+  it("transitions immediately from warm standby into bound convergence once gateway-id and apiUrl arrive", async () => {
+    const { docker, pulled } = warmDocker();
+    const h = deps(docker, () => ({ status: 404, body: {} }), { now: 0 });
+    const prefetchImage = "ghcr.io/octogee/gateway@sha256:" + "b".repeat(64);
+    let stopped = false;
+    let bindingPoll = 0;
+    const sleeps: number[] = [];
+    const waitForBinding = vi.fn(async () => {
+      bindingPoll += 1;
+      if (bindingPoll === 1) {
+        expect(docker.log.some((entry) => entry === "POST /containers/create")).toBe(false);
+        return { gatewayId: "", apiUrl: "", gatewayImage: prefetchImage };
+      }
+      return { gatewayId: "b-claimed", apiUrl: "http://172.20.7.7:3001", gatewayImage: prefetchImage };
+    });
+    h.d.metadata.preempted = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return false;
+    });
+    const unboundDeps = { ...h.d, gatewayId: "", apiUrl: "", prefetchImages: [prefetchImage], waitForBinding };
+
+    await runVmGatewayAgent(unboundDeps, {
+      intervalMs: 30_000,
+      sleep: async (ms: number) => {
+        sleeps.push(ms);
+        if (ms >= 30_000) stopped = true;
+      },
+      stop: () => stopped,
+    });
+
+    expect(waitForBinding).toHaveBeenCalledTimes(2);
+    expect(pulled.has(prefetchImage)).toBe(true);
+    expect(sleeps[0]).toBeLessThanOrEqual(250);
+    const runtimeCalls = calls(h.fetchImpl, "/internal/fleet/vm-runtime");
+    expect(runtimeCalls.length).toBeGreaterThanOrEqual(1);
+    expect(JSON.parse(String(runtimeCalls[0]![1].body))).toMatchObject({ gatewayId: "b-claimed" });
+    expect([...docker.containers.keys()].filter((name) => name !== "octo-journal-forward")).toEqual([]);
   });
 });

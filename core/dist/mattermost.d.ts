@@ -7,6 +7,7 @@ export { DEFAULT_AGENT_PAT_DESCRIPTION, mintAndPersistDefaultAgentToken, } from 
 export type { UserPatRotateDeps, UserPatRotateResult } from "./mattermost/user-pat.js";
 export { USER_PAT_DESCRIPTION, revokeAndMintUserPat, } from "./mattermost/user-pat.js";
 export { mmUploadAvatar } from "./mattermost/avatars.js";
-export { provisionMattermostUser } from "./mattermost/provision.js";
+export declare const DEFAULT_TEAM_CHANNELS_TO_ARCHIVE: readonly ["town-square", "off-topic", "general"];
+export declare const DEFAULT_AGENT_BOT_DISPLAY_NAME = "Octo";
 export { ensureAdminCredentials } from "./mattermost/admin-creds.js";
 export { destroyMmUser, destroyMmChannel, getMmUserChannels, } from "./mattermost/nuke.js";

@@ -18,9 +18,12 @@ metadata:
   labels:
     app: glm-controller
 spec:
-  replicas: 1
+  replicas: {{ .Values.replicaCount | default 2 }}
   strategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app: glm-controller
@@ -81,6 +84,16 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: LEADER_ELECTION_ENABLED
+              value: {{ if hasKey (.Values.leaderElection | default dict) "enabled" }}{{ .Values.leaderElection.enabled | quote }}{{ else }}"true"{{ end }}
+            - name: LEADER_ELECTION_LEASE_NAME
+              value: {{ (.Values.leaderElection).leaseName | default "glm-controller-leader" | quote }}
+            - name: LEADER_ELECTION_LEASE_DURATION_SECONDS
+              value: {{ (.Values.leaderElection).leaseDurationSeconds | default 15 | quote }}
+            - name: LEADER_ELECTION_RENEW_DEADLINE_SECONDS
+              value: {{ (.Values.leaderElection).renewDeadlineSeconds | default 10 | quote }}
+            - name: LEADER_ELECTION_RETRY_PERIOD_MS
+              value: {{ (.Values.leaderElection).retryPeriodMs | default 2000 | quote }}
             {{- with .Values.fleetIdentity.googleClientId }}
             - name: FLEET_GOOGLE_CLIENT_ID
               value: {{ . | quote }}

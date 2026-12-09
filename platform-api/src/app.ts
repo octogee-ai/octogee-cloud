@@ -38,7 +38,6 @@ import {
   type OutboundRequestFn,
 } from "./middleware/internal-upstream-proxy.js";
 import { productEventEmitterFromEnv, type ProductEventEmitter } from "./lib/product-event-emitter.js";
-import { legacyProvisioningFromEnvironment } from "./lib/legacy-provisioning.js";
 import { installBodyParsers } from "@octogee/core/http/body-parsers";
 import { createMattermostMintRoutes, createMmRestProxyHandler } from "./routes/mattermost-proxy.js";
 import {
@@ -55,7 +54,11 @@ import { createWorkspaceCommitProofBrokerRoutes } from "./routes/workspace-commi
 import { createOwnerAutomationAuthorizationBrokerRoutes } from "./routes/owner-automation-authorization-broker.js";
 import { subscriptionFlowGatewayReader, createByokBrokerRoutes } from "./routes/byok-broker.js";
 import { createGatewayVmContextRoutes } from "./routes/gateway-vm-context.js";
-import { createFleetBrokerRoutes, type ProvisionedUserReport } from "./routes/fleet-broker/index.js";
+import {
+  createFleetBrokerRoutes,
+  provisioningServiceFromEnvironment,
+  type ProvisionedUserReport,
+} from "./routes/fleet-broker/index.js";
 import type { AssignedPodInitialBootAuthority } from "./lib/assigned-isolated-initial-boot.js";
 import { createOpenClawControlBrokerRoutes } from "./routes/openclaw-control-broker.js";
 import { createAutomationAuthorizationBrokerRoutes } from "./routes/automation-authorization-broker.js";
@@ -718,10 +721,8 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
   app.use("/internal/platform", createPlatformStateApiRoutes({ store: platformStateStore }));
   const chatArtifacts = chatArtifactRoutes(product?.chatArtifactJobs ?? platformStateStore.chatArtifacts);
   app.use("/api/chat/artifacts", chatArtifacts.public);
-  // octogee-api-only: Gitea admin broker. Gateway provisioners call this with
-  // their projected gateway KSA token; octogee-api holds the Gitea admin token.
-  const legacyProvisioning = legacyProvisioningFromEnvironment(process.env);
-  app.use("/internal/gitea", createInternalGiteaAdminRoutes({ legacyProvisioning }));
+  const provisioningService = provisioningServiceFromEnvironment(process.env);
+  app.use("/internal/gitea", createInternalGiteaAdminRoutes({ provisioningService }));
   app.use("/internal/chat-artifacts", chatArtifacts.worker);
   // octogee-api-only: broker the gateway-edge OpenClaw runtime Firestore
   // dependencies so cattle pods do not need ADC/datastore reach.
@@ -767,7 +768,7 @@ export function createPlatformApp(opts: PlatformAppOptions = {}) {
     onUserProvisioned: product?.onUserProvisioned ?? productEventEmitter?.onUserProvisioned,
     provisioningProjection: product?.provisioningProjection,
     assignedPodInitialBoot: product?.assignedPodInitialBoot,
-    legacyProvisioning,
+    provisioningService,
   }));
   // octogee-api-only: broker sidecar GitHub file-browser token reads
   // so cattle pods do not need Firestore or KMS access to user secrets.

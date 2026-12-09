@@ -226,7 +226,7 @@ function metadataCases(): RepoCase[] {
       slug: "legacyws",
       repoDir: path.join(CUSTOMERS_DIR, "legacyws"),
       metadataDir: path.join(METADATA_ROOT, "legacyws", "workspace.git"),
-      remoteUrl: "git@gitea.test:legacyws/workspace.git",
+      remoteUrl: "https://gitea.test/legacyws/workspace.git",
       legacyObjectMode: "symlink",
     },
     {
@@ -235,7 +235,7 @@ function metadataCases(): RepoCase[] {
       projectSlug: "garden",
       repoDir: path.join(CUSTOMERS_DIR, "legacyproj", "projects", "garden"),
       metadataDir: path.join(METADATA_ROOT, "legacyproj", "projects", "garden.git"),
-      remoteUrl: "git@gitea.test:legacyproj/garden.git",
+      remoteUrl: "https://gitea.test/legacyproj/garden.git",
       legacyObjectMode: "alternates",
     },
   ];
@@ -413,7 +413,7 @@ describe("user Git metadata refresh", () => {
       slug: "retryrepo",
       repoDir,
       metadataDir: path.join(METADATA_ROOT, "retryrepo", "workspace.git"),
-      remoteUrl: "git@gitea.test:retryrepo/workspace.git",
+      remoteUrl: "https://gitea.test/retryrepo/workspace.git",
       legacyObjectMode: "symlink",
     };
     writeWorktree(repoDir, {

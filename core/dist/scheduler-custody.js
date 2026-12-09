@@ -1,5 +1,14 @@
 import { readSchedulerMigrationIdentity } from "@octogee/shared/types/glm";
-import { isPermanentSchedulerRefusal } from "./fleet-migration-runner.js";
+import { MigrationRpcError } from "./fleet-migration-client.js";
+const RETRYABLE_SCHEDULER_CLIENT_STATUSES = new Set([408, 409, 425, 429]);
+export function isPermanentSchedulerRefusal(error) {
+    if (!(error instanceof MigrationRpcError))
+        return false;
+    if (error.retryable !== undefined)
+        return !error.retryable;
+    const status = error.status ?? 0;
+    return status >= 400 && status < 500 && !RETRYABLE_SCHEDULER_CLIENT_STATUSES.has(status);
+}
 const HELD = /Cron agent (\S+) is held for migration ([A-Za-z0-9][A-Za-z0-9_.:-]*)/;
 const NOT_RETAINED = /on the target was not retained by a retired migration/;
 const RELEASE = /^mig-(.+):release:[a-z0-9][a-z0-9_-]*$/;

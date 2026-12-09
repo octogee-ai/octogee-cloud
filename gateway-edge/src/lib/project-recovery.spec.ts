@@ -1,9 +1,26 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
+const testGit = vi.hoisted(() => ({ remote: "", remoteUrl: "" }));
+vi.mock("node:child_process", async importOriginal => {
+  const actual = await importOriginal<typeof import("node:child_process")>();
+  return {
+    ...actual,
+    spawn: (command: string, args: readonly string[], options: import("node:child_process").SpawnOptions) => {
+      if (command !== "/usr/bin/git" || !testGit.remote || !testGit.remoteUrl) {
+        return actual.spawn(command, args, options);
+      }
+      const mapped = [
+        "-c", `url.${testGit.remote}.insteadOf=${testGit.remoteUrl}`,
+        ...args.map((arg) => arg === "protocol.file.allow=never" ? "protocol.file.allow=always" : arg),
+      ];
+      return actual.spawn(command, mapped, options);
+    },
+  };
+});
 import { commitLocalProjectAsset, editRemoteProjectAsset } from "@octogee/core/workspace/project-blob-edit";
 import type { FileTarget } from "@octogee/core/workspace/fileTarget";
 import { persistUserProjects } from "./project-persistence.js";
@@ -13,7 +30,7 @@ import { createBrokeredProjectBlobHydrator, prepareUserProjectAssets } from "@oc
 import { readProjectRestoreReady, writeProjectRestoreReady, withMaterializedProjectAssets } from "@octogee/core/project-asset-state";
 const linuxTest = it.skipIf(process.platform !== "linux");
 let root: string;
-afterEach(async()=>{vi.unstubAllGlobals();vi.unstubAllEnvs();if(root)await rm(root,{recursive:true,force:true});});
+afterEach(async()=>{testGit.remote="";testGit.remoteUrl="";vi.unstubAllGlobals();vi.unstubAllEnvs();if(root)await rm(root,{recursive:true,force:true});});
 function git(cwd: string,...args: string[]){return execFileSync("git",args,{cwd,encoding:"utf8",stdio:["ignore","pipe","pipe"]}).trim();}
 async function readUser(slug: string) {
   return { uid: `uid-${slug}`, slug, gatewayId: "builder-one", status: "complete" as const, checkpointEpoch: 1,
@@ -27,9 +44,9 @@ linuxTest("restores text and the matching immutable asset after losing the worki
   git(root,"init","--bare","--initial-branch=main",remote);
   git(dir,"init","--initial-branch=main");git(dir,"config","user.name","Fixture");git(dir,"config","user.email","fixture@example.test");
   await writeFile(path.join(dir,"README.md"),"initial\n");git(dir,"add",".");git(dir,"commit","-m","initial");git(dir,"remote","add","origin",remote);git(dir,"push","-u","origin","main");
-  const transport=path.join(root,"test-ssh");
-  await writeFile(transport,"#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n");await chmod(transport,0o755);
-  git(dir,"remote","set-url","origin",`ssh://git@localhost${remote}`);vi.stubEnv("GIT_SSH",transport);
+  const remoteUrl="http://octogee-gitea-http.octogee.svc.cluster.local:3000/alice/demo.git";
+  testGit.remote=remote;testGit.remoteUrl=remoteUrl;
+  git(dir,"remote","set-url","origin",remoteUrl);
   const objects=new Map<string,Buffer>();
   const store=vi.fn(async(target:any,_name:string,body:Buffer)=>{
     const sha256=createHash("sha256").update(body).digest("hex");objects.set(sha256,Buffer.from(body));
@@ -99,9 +116,9 @@ linuxTest("retains restoration and materialized receipts after a local asset upl
   git(root,"init","--bare","--initial-branch=main",remote);
   git(dir,"init","--initial-branch=main");git(dir,"config","user.name","Fixture");git(dir,"config","user.email","fixture@example.test");
   await writeFile(path.join(dir,"README.md"),"initial\n");git(dir,"add",".");git(dir,"commit","-m","initial");git(dir,"remote","add","origin",remote);git(dir,"push","-u","origin","main");
-  const transport=path.join(root,"test-ssh");
-  await writeFile(transport,"#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n");await chmod(transport,0o755);
-  git(dir,"remote","set-url","origin",`ssh://git@localhost${remote}`);vi.stubEnv("GIT_SSH",transport);
+  const remoteUrl="http://octogee-gitea-http.octogee.svc.cluster.local:3000/alice/demo.git";
+  testGit.remote=remote;testGit.remoteUrl=remoteUrl;
+  git(dir,"remote","set-url","origin",remoteUrl);
   await writeProjectRestoreReady(dir,"alice","demo");
   const target:FileTarget={slug:"alice",projectSlug:"demo",provider:"gitea",org:"alice",repoName:"demo",repository:{kind:"unrecorded-project"},gcsPrefix:"customers/alice/projects/demo",sudoUser:"ws-alice"};
   const contents=Buffer.from([0,7,8,9]),sha256=createHash("sha256").update(contents).digest("hex");
@@ -127,9 +144,9 @@ linuxTest.each(["available", "unavailable", "replacement", "conflict", "deletion
   await writeFile(path.join(seed,"README.md"),"initial\n");git(seed,"add",".");git(seed,"commit","-m","initial");git(seed,"remote","add","origin",remote);git(seed,"push","-u","origin","main");
   await mkdir(path.dirname(dir),{recursive:true});git(root,"clone",remote,dir);
   await writeProjectRestoreReady(dir,"alice","demo");
-  const transport=path.join(root,"test-ssh");
-  await writeFile(transport,"#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n");await chmod(transport,0o755);
-  git(dir,"remote","set-url","origin",`ssh://git@localhost${remote}`);vi.stubEnv("GIT_SSH",transport);
+  const remoteUrl="http://octogee-gitea-http.octogee.svc.cluster.local:3000/alice/demo.git";
+  testGit.remote=remote;testGit.remoteUrl=remoteUrl;
+  git(dir,"remote","set-url","origin",remoteUrl);
   const target:FileTarget={slug:"alice",projectSlug:"demo",provider:"gitea",org:"alice",repoName:"demo",repository:{kind:"unrecorded-project"},gcsPrefix:"customers/alice/projects/demo",sudoUser:"ws-alice"};
   const sha256="bc8bd51d2be39b728495aed2f94ca02435c6de88f82be92c5f4452e4be6cf3bc";
   const asset={type:"blob" as const,gcsPath:`${target.gcsPrefix}/.objects/${sha256}`,sha256,size:117,mimeType:"image/png",uploadedAt:"2026-10-16T21:14:41.904Z"};

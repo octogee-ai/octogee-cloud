@@ -41,7 +41,7 @@ export class Worker {
         .finally(() => {
           this.running.delete(attempt);
           this.deps.metrics.setLeasesHeld(this.running.size);
-          this.deps.notifier.wakeAll();
+          this.deps.notifier.wakeAll(claim.uid);
         });
       this.running.add(attempt);
     }
@@ -56,12 +56,15 @@ export class Worker {
 
   private async run(): Promise<void> {
     while (!this.stopped) {
+      const epoch = this.deps.notifier.epoch;
+      let claimed = 0;
       try {
-        if (this.running.size < this.concurrency) await this.tick();
+        if (this.running.size < this.concurrency) claimed = await this.tick();
       } catch (error) {
         this.deps.log.error("claiming provisioning work failed", { error: error instanceof Error ? error.message : String(error) });
       }
-      await this.deps.notifier.wait(Number.POSITIVE_INFINITY, this.stopSignal.signal);
+      if (claimed > 0 && this.running.size < this.concurrency) continue;
+      await this.deps.notifier.waitSince(epoch, Number.POSITIVE_INFINITY, this.stopSignal.signal);
     }
   }
 

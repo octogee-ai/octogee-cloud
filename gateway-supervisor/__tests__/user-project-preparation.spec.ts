@@ -36,7 +36,7 @@ beforeEach(() => {
   fs.mkdirSync(path.dirname(metadata), { recursive: true }); fs.mkdirSync(path.dirname(dir), { recursive: true });
   git(paths.root, ["clone", "--separate-git-dir", metadata, origin, dir]);
   git(dir, ["config", "user.name", "Test"]); git(dir, ["config", "user.email", "test@octogee.test"]);
-  git(dir, ["remote", "set-url", "origin", `git@gitea:${slug}/${project}.git`]);
+  git(dir, ["remote", "set-url", "origin", `http://gitea.test/${slug}/${project}.git`]);
   fs.writeFileSync(`${metadata}.octogee-trusted-v3`, `octogee-customer-git-v3\ngitea:${project}\n`);
   fs.writeFileSync(path.join(dir, ".git"), `gitdir: ${metadata}\n`);
   fs.mkdirSync(`${paths.root}/keys/${slug}`, { recursive: true });
@@ -177,7 +177,7 @@ describe.each(["gitea", "github"] as const)("held user preparation preserves tra
 
   it("keeps preparation held when the imported source differs and the canonical replacement cannot clone", async () => {
     const fixture = wiring(provider, "clone");
-    git(dir, ["remote", "set-url", "origin", "git@gitea:alice/foreign.git"]);
+    git(dir, ["remote", "set-url", "origin", "http://gitea.test/alice/foreign.git"]);
     fs.writeFileSync(`${metadata}.octogee-trusted-v3`, "octogee-customer-git-v3\ngitea:foreign\n");
     const before = retainedState();
 
