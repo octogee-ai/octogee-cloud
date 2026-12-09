@@ -327,6 +327,53 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 8 afternoon refresh
+
+OpenClaw `2026.12.5` was frozen at `19563fbf1a91d52a551698055a602a125b6ff91e`.
+Its push CI passed `security-fast` and skipped 41 jobs. The last green
+scheduled full CI passed at `442b2db488921f0a9fc4130ab9c07ddf9633fede`.
+[Exact-tip CI](https://github.com/openclaw/openclaw/actions/runs/48186983552) ·
+[Last green full CI](https://github.com/openclaw/openclaw/actions/runs/47672942747)
+
+The overlay `5d36f31eb60a7267b6a773dc8c437f25c53e9d79` retains all 27 morning commits.
+The range-diff pairs 24 unchanged and three adapted commits. The adaptations
+preserve native membership and bounded outbound queue reads, recheck SQLite
+retirement at publication, retain chat participant labels, and regenerate
+validators, config baselines, and the worker inventory. The extra type-only
+commit reuses the typed publication results in SDK declarations. The first
+package build failed at 5,388,584 bytes. The fixed build passed at 5,369,565
+bytes under the same 5,385,536-byte limit.
+[Overlay branch](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261208-pm)
+
+The full package build used pnpm 12.15.0 and a frozen lockfile. Production
+typechecks, config and validator checks, 101 focused tests, both archive
+source stamps, the root tarball integrity check, and all 25 patched npm
+controls passed. The aggregate native lint run was interrupted to release
+the package build lock. Browser resources were generated from the same SHA.
+
+Both archives were created write-once and verified against their bucket
+generations and the prerelease mirror.
+[Prerelease](https://github.com/ceckert/openclaw/releases/tag/gateway-5d36f31eb60a-20261208)
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-e7c45a53.tgz` | `1796774865471334` | `e7c45a53035d0d2d4c7b25b7ce002e48ec380d781cbdc91a2a9ebe8a3b41fbc8` |
+| `openclaw-mattermost-b7aede33.tgz` | `1796774790767298` | `b7aede331283be2838aae34396601ee0255c3681339420b1a923c2c71dc1b7fc` |
+
+Installer qualification passed with source-matched OpenClaw, Codex, Parallel,
+and Mattermost, the staged and installed npm controls, and the Linux AMD64 full
+plugin installer target.
+[Installer qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/a345f415-ced9-4fb0-a73e-b6686745c1bb)
+
+PostgreSQL 16 qualification passed for 15 routines, 19 triggers, and 326
+expressions. Definitions matched the previous catalog. The retained-state roll
+from `e9c9cd30` passed under the restricted Gateway role. The source and built
+catalog came from generation `1796775208680185`.
+[PostgreSQL qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/ab9dfcd8-be2d-46e7-8b58-6e6340becbdd)
+
+The separately tested workspace UI uses Solid 2.0.5.
+[Workspace UI PR](https://github.com/octogee-ai/octogee/pull/6216)
+
 ### Retained failure diagnostics
 
 Two overlay commits make two failures name their own cause. They follow the
