@@ -902,7 +902,8 @@ async function commitCutoverInStore(deps, params, now, current) {
 }
 async function readSharedAgentStoreCustodyUpdates(tx, params, prior, targetRoot) {
     const { uid, fromGatewayId, toGatewayId } = params;
-    if (prior.assignment === null || fromGatewayId === toGatewayId || targetRoot?.gatewayClass !== "shared")
+    if (!params.assignment || prior.assignment === null || fromGatewayId === toGatewayId ||
+        targetRoot?.gatewayClass !== "shared")
         return [];
     const source = await tx.gateways.roots.get(fromGatewayId);
     if (source?.gatewayClass !== "shared")

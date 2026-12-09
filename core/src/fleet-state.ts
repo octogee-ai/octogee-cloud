@@ -1132,7 +1132,8 @@ async function readSharedAgentStoreCustodyUpdates(
   targetRoot: Stored<GatewayRoot> | null,
 ): Promise<AgentStoreRecord[]> {
   const { uid, fromGatewayId, toGatewayId } = params;
-  if (prior.assignment === null || fromGatewayId === toGatewayId || targetRoot?.gatewayClass !== "shared") return [];
+  if (!params.assignment || prior.assignment === null || fromGatewayId === toGatewayId ||
+      targetRoot?.gatewayClass !== "shared") return [];
   const source = await tx.gateways.roots.get(fromGatewayId);
   if (source?.gatewayClass !== "shared") return [];
   const stores = await tx.users.agentStores.list(uid);

@@ -167,7 +167,11 @@ describe.skipIf(!dsn)("PostgreSQL gateway repositories", { timeout: 30_000 }, ()
     return row.count as number;
   }
 
-  it.each(["shared", "isolated"] as const)("keeps the correct agent-store custody at cutover to Shared from a source of class %s", async (sourceClass) => {
+  it.each([
+    { scenario: "Shared-to-Shared cutover", sourceClass: "shared", writeAssignment: true, moveCustody: true },
+    { scenario: "Builder-to-Shared return", sourceClass: "isolated", writeAssignment: true, moveCustody: false },
+    { scenario: "Shared cutover without an assignment update", sourceClass: "shared", writeAssignment: false, moveCustody: false },
+  ] as const)("$scenario keeps the correct agent-store custody", async ({ sourceClass, writeAssignment, moveCustody }) => {
     const uid = "uid-fixture";
     const slug = "fixture";
     const fromGatewayId = sourceClass === "shared" ? "shared-blue" : "builder-fixture";
@@ -185,14 +189,16 @@ describe.skipIf(!dsn)("PostgreSQL gateway repositories", { timeout: 30_000 }, ()
     await store.users.agentStores.put(uid, agentStore);
 
     await commitCutoverAtomic({ store, readSizingKey: async () => null, now: () => new Date(NOW + 1) }, {
-      uid, slug, fromGatewayId, toGatewayId, flipMirror: true,
-      assignment: { source: "migrate-user", updatedByOperationId: null },
+      uid, slug, fromGatewayId, toGatewayId, flipMirror: writeAssignment,
+      assignment: writeAssignment ? { source: "migrate-user", updatedByOperationId: null } : null,
     });
 
-    expect(await assignments().listForUid(uid)).toMatchObject([{ gatewayId: toGatewayId, epoch: 24, state: "serving" }]);
-    expect(await store.users.records.get(uid)).toMatchObject({ gateway: { gatewayId: toGatewayId } });
+    expect(await assignments().listForUid(uid)).toMatchObject([
+      writeAssignment ? { gatewayId: toGatewayId, epoch: 24, state: "serving" } : { gatewayId: fromGatewayId, epoch: 23, state: "quiescing" },
+    ]);
+    expect(await store.users.records.get(uid)).toMatchObject({ gateway: { gatewayId: writeAssignment ? toGatewayId : fromGatewayId } });
     expect(await store.users.agentStores.list(uid)).toMatchObject([
-      sourceClass === "shared" ? { ...agentStore, gatewayId: toGatewayId, assignmentEpoch: 24 } : agentStore,
+      moveCustody ? { ...agentStore, gatewayId: toGatewayId, assignmentEpoch: 24 } : agentStore,
     ]);
   });
 
