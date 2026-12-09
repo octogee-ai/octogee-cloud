@@ -1,3 +1,6 @@
+import { EventEmitter } from "node:events";
+import type { IncomingMessage } from "node:http";
+import { PassThrough } from "node:stream";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createMattermostChannelHost } from "@octogee/core/channel-host";
@@ -15,9 +18,49 @@ const legacyStore = vi.hoisted(() => ({
   },
 }));
 
+const httpsBridge = vi.hoisted(() => ({
+  fetch: null as (typeof globalThis.fetch) | null,
+}));
+
 vi.mock("@octogee/core/provisioner-platform-state", () => legacyStore);
 vi.mock("node:dns/promises", () => ({
   lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+}));
+vi.mock("node:https", () => ({
+  request: (
+    url: URL | string,
+    _options: unknown,
+    callback: (res: IncomingMessage) => void,
+  ) => {
+    const req = new EventEmitter() as EventEmitter & {
+      end: () => void;
+      destroy: (err?: Error) => void;
+    };
+    req.destroy = () => {};
+    req.end = () => {
+      const target = typeof url === "string" ? url : url.toString();
+      const handler = httpsBridge.fetch;
+      if (!handler) {
+        req.emit("error", new Error("unexpected https request without stubbed fetch"));
+        return;
+      }
+      void handler(target)
+        .then(async (response) => {
+          const stream = new PassThrough();
+          const incoming = Object.assign(stream, {
+            statusCode: response.status,
+            headers: Object.fromEntries(response.headers.entries()),
+          }) as unknown as IncomingMessage;
+          callback(incoming);
+          const bytes = Buffer.from(await response.arrayBuffer());
+          stream.end(bytes);
+        })
+        .catch((err: unknown) => {
+          req.emit("error", err instanceof Error ? err : new Error(String(err)));
+        });
+    };
+    return req;
+  },
 }));
 
 const NAMESPACE = "octogee-test";
@@ -63,12 +106,14 @@ function chatState(api: FakeMattermostApi) {
 
 describe("Mattermost chat host adapter against the legacy provisioning path", () => {
   afterEach(() => {
+    httpsBridge.fetch = null;
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
   });
 
   it("leaves the chat host in the same state as provisionMattermostUser for a new user", async () => {
     const legacy = freshApi();
+    httpsBridge.fetch = legacy.api.fetch;
     vi.stubEnv("MM_URL", legacy.api.baseUrl);
     vi.stubEnv("MM_ADMIN_TOKEN", "admin-token");
     vi.stubEnv("MM_ADMIN_USER_ID", "");
