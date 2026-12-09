@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Request, Response } from "express";
 import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
@@ -156,7 +157,7 @@ async function initSyncedRepo(): Promise<{ root: string; remoteDir: string; work
   const workspaceDir = path.join(root, "workspace");
   await fs.mkdir(remoteDir, { recursive: true });
   await fs.mkdir(workspaceDir, { recursive: true });
-  await execGit(remoteDir, ["init", "--bare"]);
+  await execGit(remoteDir, ["init", "--bare", "-b", "main"]);
   await execGit(workspaceDir, ["init", "-b", "main"]);
   await execGit(workspaceDir, ["remote", "add", "origin", remoteDir]);
   await fs.writeFile(path.join(workspaceDir, "README.md"), "hello\n");
@@ -206,7 +207,7 @@ describe("anchor-only fast quiesce", () => {
     const projectDir = path.join(workspaceDir, "projects", "demo");
     await fs.mkdir(projectRemote, { recursive: true });
     await fs.mkdir(projectDir, { recursive: true });
-    await execGit(projectRemote, ["init", "--bare"]);
+    await execGit(projectRemote, ["init", "--bare", "-b", "main"]);
     await execGit(projectDir, ["init", "-b", "main"]);
     await execGit(projectDir, ["remote", "add", "origin", projectRemote]);
     await fs.writeFile(path.join(projectDir, "app.ts"), "export const x = 1;\n");
@@ -476,5 +477,82 @@ describe("anchor-only fast quiesce", () => {
     );
     expect(extraRes.getStatus()).toBe(409);
     expect(extraRes.getBody()).toMatchObject({ error: "workspace anchor mismatch" });
+  });
+
+  it("authenticates HTTP ls-remote with Gitea HTTP token and fails closed on 401", async () => {
+    const { workspaceDir, remoteDir, head } = await initSyncedRepo();
+    const { spawn: realSpawn, execFileSync } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+    const backendPath = path.join(execFileSync("git", ["--exec-path"], { encoding: "utf8" }).trim(), "git-http-backend");
+    const expectedAuth = `Basic ${Buffer.from("ws-chris:tok-anchor-1", "utf8").toString("base64")}`;
+    const authHeaders: Array<string | undefined> = [];
+    const server = http.createServer((req, res) => {
+      authHeaders.push(req.headers.authorization);
+      if (req.headers.authorization !== expectedAuth) {
+        res.writeHead(401, { "WWW-Authenticate": 'Basic realm="git"' });
+        res.end("unauthorized");
+        return;
+      }
+      const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+      const backend = realSpawn(backendPath, [], {
+        env: {
+          ...process.env,
+          GIT_PROJECT_ROOT: path.dirname(remoteDir),
+          GIT_HTTP_EXPORT_ALL: "1",
+          PATH_INFO: parsed.pathname,
+          QUERY_STRING: parsed.search.slice(1),
+          REQUEST_METHOD: req.method ?? "GET",
+          CONTENT_TYPE: req.headers["content-type"] ?? "",
+          CONTENT_LENGTH: req.headers["content-length"] ?? "",
+          REMOTE_USER: "ws-chris",
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      req.pipe(backend.stdin);
+      const chunks: Buffer[] = [];
+      backend.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
+      backend.on("close", () => {
+        const raw = Buffer.concat(chunks);
+        const sep = raw.indexOf("\r\n\r\n");
+        const headerText = sep >= 0 ? raw.subarray(0, sep).toString("utf8") : "";
+        const body = sep >= 0 ? raw.subarray(sep + 4) : raw;
+        const headers: Record<string, string> = {};
+        let status = 200;
+        for (const line of headerText.split(/\r?\n/)) {
+          const idx = line.indexOf(":");
+          if (idx <= 0) continue;
+          const name = line.slice(0, idx).trim();
+          const value = line.slice(idx + 1).trim();
+          if (name.toLowerCase() === "status") status = Number.parseInt(value, 10) || 200;
+          else headers[name] = value;
+        }
+        res.writeHead(status, headers);
+        res.end(body);
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const origin = `http://127.0.0.1:${port}`;
+    try {
+      await execGit(workspaceDir, ["remote", "set-url", "origin", `${origin}/${path.basename(remoteDir)}`]);
+      await expect(inspectCleanWorkspaceAnchor(workspaceDir)).resolves.toBeNull();
+      await expect(inspectCleanWorkspaceAnchor(workspaceDir, {
+        giteaToken: {
+          username: "ws-chris",
+          token: "tok-anchor-1",
+          authorizationHeader: expectedAuth,
+          remoteBaseUrl: origin,
+          expiresAt: Date.now() + 300_000,
+        },
+      })).resolves.toEqual({
+        commit: head,
+        remoteCommit: head,
+        clean: true,
+        projectCommits: {},
+      });
+      expect(authHeaders).toContain(undefined);
+      expect(authHeaders).toContain(expectedAuth);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
   });
 });

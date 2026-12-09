@@ -423,9 +423,13 @@ export function startControllerTasks<D extends ControllerTaskDeps>(
   controller: ControllerTaskComposition<D>,
   input: ControllerBackgroundTasksInput<D>,
 ): ControllerStopper[] {
+  const leaderStoppers = startLeaderBackgroundTasks(controller, input);
+  const stopInformer = leaderStoppers.pop();
+  const stopHttp = startControllerHttpServer(controller, input);
   return [
-    ...startLeaderBackgroundTasks(controller, input),
-    startControllerHttpServer(controller, input),
+    ...leaderStoppers,
+    stopHttp,
+    ...(stopInformer ? [stopInformer] : []),
     input.policyInputs.stop,
   ];
 }

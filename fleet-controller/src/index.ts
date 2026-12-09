@@ -3144,9 +3144,9 @@ export async function main(product: ControllerProduct): Promise<void> {
     elector.start();
     const shutdown = () => {
       log("[glm-controller] shutdown signal — releasing leader lease and stopping subscribers");
+      stopHttp();
       void elector.stop().finally(() => {
         stopLeaderTasks();
-        stopHttp();
         policyInputs.stop();
         process.exit(0);
       });
@@ -3161,8 +3161,8 @@ export async function main(product: ControllerProduct): Promise<void> {
   const shutdown = createControllerShutdown(
     [
       () => singleInstanceAbort.abort(new Error("controller shutting down")),
-      stopLeaderTasks,
       stopHttp,
+      stopLeaderTasks,
       policyInputs.stop,
     ],
     log,

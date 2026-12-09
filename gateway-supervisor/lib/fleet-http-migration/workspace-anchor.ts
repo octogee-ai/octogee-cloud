@@ -5,6 +5,8 @@ import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { promisify } from "node:util";
+import { brokeredGitHost, type GiteaHttpToken } from "../gitea-admin-broker-client.js";
+import { giteaHttpCredentialEnv } from "../git.js";
 import type { MigrationHandlerDeps } from "./shared.js";
 
 const execFileAsync = promisify(execFile);
@@ -12,11 +14,22 @@ export const SYSTEM_CONFIG_COMMIT = /^[0-9a-f]{40,64}$/;
 const WORKSPACE_ALLOWED_IGNORED = new Set([".system/", "projects/"]);
 const PROJECT_ALLOWED_IGNORED = new Set<string>();
 
-async function runGitCommand(cwd: string, args: string[], trim = true): Promise<string | null> {
+export interface InspectCleanWorkspaceAnchorOptions {
+  slug?: string;
+  giteaToken?: GiteaHttpToken | null;
+}
+
+async function runGitCommand(
+  cwd: string,
+  args: string[],
+  trim = true,
+  extraEnv?: Record<string, string>,
+): Promise<string | null> {
   try {
     const { stdout } = await execFileAsync("git", ["-C", cwd, ...args], {
       timeout: 5_000,
       maxBuffer: 1024 * 1024,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", ...extraEnv },
     });
     return trim ? stdout.trim() : stdout;
   } catch {
@@ -131,10 +144,40 @@ async function gitWorktreeCleanForAnchor(
   return true;
 }
 
+function isHttpRemoteUrl(remoteUrl: string | null): boolean {
+  return remoteUrl !== null && (remoteUrl.startsWith("http://") || remoteUrl.startsWith("https://"));
+}
+
+async function resolveAnchorGiteaToken(
+  options: InspectCleanWorkspaceAnchorOptions,
+): Promise<GiteaHttpToken | null> {
+  if (options.giteaToken !== undefined) return options.giteaToken;
+  if (options.slug && typeof brokeredGitHost.ensureHttpToken === "function") {
+    return brokeredGitHost.ensureHttpToken(options.slug).catch(() => null);
+  }
+  return null;
+}
+
+function createAnchorHttpAuthResolver(
+  options: InspectCleanWorkspaceAnchorOptions,
+): (repoDir: string) => Promise<Record<string, string> | undefined> {
+  let resolved = false;
+  let cachedEnv: Record<string, string> | undefined;
+  return async (repoDir: string) => {
+    const remoteUrl = await runGitCommand(repoDir, ["remote", "get-url", "origin"]);
+    if (!isHttpRemoteUrl(remoteUrl)) return undefined;
+    if (resolved) return cachedEnv;
+    resolved = true;
+    cachedEnv = giteaHttpCredentialEnv(await resolveAnchorGiteaToken(options));
+    return cachedEnv;
+  };
+}
+
 async function inspectCleanGitRepo(
   repoDir: string,
   allowedIgnored: ReadonlySet<string>,
   allowEmptyBlobsDir: boolean,
+  resolveHttpAuthEnv: (repoDir: string) => Promise<Record<string, string> | undefined>,
 ): Promise<{ commit: string; remoteCommit: string } | null> {
   let stat: Awaited<ReturnType<typeof fs.lstat>>;
   try {
@@ -150,14 +193,19 @@ async function inspectCleanGitRepo(
   if (!await gitWorktreeCleanForAnchor(repoDir, allowedIgnored, allowEmptyBlobsDir)) return null;
   const ahead = await runGitCommand(repoDir, ["rev-list", "--count", "@{u}..HEAD"]);
   if (ahead !== "0") return null;
-  const remoteOutput = await runGitCommand(repoDir, ["ls-remote", "--heads", "origin", `refs/heads/${branch}`]);
+  const httpAuthEnv = await resolveHttpAuthEnv(repoDir);
+  const remoteOutput = await runGitCommand(repoDir, ["ls-remote", "--heads", "origin", `refs/heads/${branch}`], true, httpAuthEnv);
   const remoteCommit = remoteOutput?.split(/\s+/)[0] ?? "";
   if (!SYSTEM_CONFIG_COMMIT.test(remoteCommit) || remoteCommit !== commit) return null;
   return { commit, remoteCommit };
 }
 
-export async function inspectCleanWorkspaceAnchor(workspaceDir: string): Promise<CleanWorkspaceAnchor | null> {
-  const workspace = await inspectCleanGitRepo(workspaceDir, WORKSPACE_ALLOWED_IGNORED, true);
+export async function inspectCleanWorkspaceAnchor(
+  workspaceDir: string,
+  options: InspectCleanWorkspaceAnchorOptions = {},
+): Promise<CleanWorkspaceAnchor | null> {
+  const resolveHttpAuthEnv = createAnchorHttpAuthResolver(options);
+  const workspace = await inspectCleanGitRepo(workspaceDir, WORKSPACE_ALLOWED_IGNORED, true, resolveHttpAuthEnv);
   if (!workspace) return null;
   const projectsDir = path.join(workspaceDir, "projects");
   const projectCommits: Record<string, string> = {};
@@ -174,7 +222,7 @@ export async function inspectCleanWorkspaceAnchor(workspaceDir: string): Promise
   }
   for (const entry of entries) {
     if (entry.isSymbolicLink() || !entry.isDirectory()) return null;
-    const projectRepo = await inspectCleanGitRepo(path.join(projectsDir, entry.name), PROJECT_ALLOWED_IGNORED, false);
+    const projectRepo = await inspectCleanGitRepo(path.join(projectsDir, entry.name), PROJECT_ALLOWED_IGNORED, false, resolveHttpAuthEnv);
     if (!projectRepo) return null;
     projectCommits[entry.name] = projectRepo.commit;
   }
@@ -184,7 +232,7 @@ export async function inspectCleanWorkspaceAnchor(workspaceDir: string): Promise
 export async function resolveCleanWorkspaceAnchor(deps: MigrationHandlerDeps, slug: string): Promise<CleanWorkspaceAnchor | null> {
   return deps.inspectCleanWorkspaceAnchor
     ? deps.inspectCleanWorkspaceAnchor(slug)
-    : inspectCleanWorkspaceAnchor(path.join(CUSTOMERS_DIR, slug));
+    : inspectCleanWorkspaceAnchor(path.join(CUSTOMERS_DIR, slug), { slug });
 }
 
 export async function verifyTargetWorkspaceAtAnchor(
