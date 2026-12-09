@@ -205,13 +205,26 @@ describe("base image recipes", () => {
     });
 
     const run = vi.fn(async () => {});
-    const found = await ensureNodeBase({ repository, tag, context: repoRoot }, { exists: async () => true, run });
+    const lock = vi.fn(async (_key: string, task: () => Promise<unknown>) => task());
+    const found = await ensureNodeBase({ repository, tag, context: repoRoot }, { exists: async () => true, lock, run });
     expect(found).toEqual({ image: "octogee-node-base", tag, result: "found", seconds: 0 });
+    expect(lock).not.toHaveBeenCalled();
     expect(run).not.toHaveBeenCalled();
 
+    let lookups = 0;
+    const raced = await ensureNodeBase(
+      { repository, tag, context: repoRoot },
+      { exists: async () => (++lookups > 1), lock, run },
+    );
+    expect(raced).toEqual({ image: "octogee-node-base", tag, result: "found", seconds: 0 });
+    expect(lock).toHaveBeenCalledWith(`node-base-${tag}`, expect.any(Function));
+    expect(run).not.toHaveBeenCalled();
+
+    lock.mockClear();
     let clock = 0;
-    const built = await ensureNodeBase({ repository, tag, context: repoRoot }, { exists: async () => false, run, now: () => (clock += 15_000) });
+    const built = await ensureNodeBase({ repository, tag, context: repoRoot }, { exists: async () => false, lock, run, now: () => (clock += 15_000) });
     expect(built).toEqual({ image: "octogee-node-base", tag, result: "built", seconds: 15 });
+    expect(lock).toHaveBeenCalledWith(`node-base-${tag}`, expect.any(Function));
     expect(run).toHaveBeenCalledOnce();
   });
 });

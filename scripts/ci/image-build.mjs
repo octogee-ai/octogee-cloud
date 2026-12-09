@@ -127,12 +127,18 @@ export function nodeBaseBuildArgs(ref, context = PLATFORM_CONTEXT) {
   ];
 }
 
-export async function ensureNodeBase({ repository, tag = nodeBaseTag(), context = PLATFORM_CONTEXT }, { exists, run, now = Date.now }) {
+export async function ensureNodeBase(
+  { repository, tag = nodeBaseTag(), context = PLATFORM_CONTEXT },
+  { exists, lock = (_key, task) => task(), run, now = Date.now },
+) {
   const ref = nodeBaseRef(repository, tag);
   if (await exists(ref)) return { image: NODE_BASE_IMAGE, tag, result: "found", seconds: 0 };
-  const started = now();
-  await run("docker", nodeBaseBuildArgs(ref, context));
-  return { image: NODE_BASE_IMAGE, tag, result: "built", seconds: Math.round((now() - started) / 1000) };
+  return lock(`node-base-${tag}`, async () => {
+    const started = now();
+    if (await exists(ref)) return { image: NODE_BASE_IMAGE, tag, result: "found", seconds: 0 };
+    await run("docker", nodeBaseBuildArgs(ref, context));
+    return { image: NODE_BASE_IMAGE, tag, result: "built", seconds: Math.round((now() - started) / 1000) };
+  });
 }
 
 export const dockerfileUsesNodeBase = dockerfilePath =>

@@ -70,7 +70,7 @@ describe("centralized octogee-node-base Dockerfile", () => {
     expect(source).toContain('test "$(npx --version)" = "$NPM_VERSION"');
     expect(source).toContain("COPY --from=platform-npm /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm");
     const finalStage = source.slice(source.lastIndexOf("\nFROM "));
-    expect(finalStage).not.toContain("apt-get install");
+    expect(finalStage).not.toContain("apt-get");
     expect(finalStage).not.toContain("npm-12.2.1.patch");
   });
 

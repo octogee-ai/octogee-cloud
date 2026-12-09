@@ -66,6 +66,9 @@ export function gatewayBakePlan({ repository, sha, base, isolatedBase, nodeBase 
       contexts: { [BASE]: from(BASE), ...systemContext },
       args: { ...systemArg, BUILDER_TOOLCHAIN_LOCK_SHA256: toolchain.lockSha256, BUILDER_TOOL_GROUPS_SHA256: toolchain.groupsSha256 },
     },
+    [NODE_BASE_IMAGE]: Boolean(nodeBase && build.nodeBase) && {
+      ...common, ...cached(NODE_BASE_IMAGE), dockerfile: NODE_BASE_DOCKERFILE, tags: [nodeBaseRef(repository, nodeBase)],
+    },
     "gateway-edge": build.images.includes("gateway-edge") && image("gateway-edge", edgeDefinition(edge, { repository, nodeBase, build })),
     "octogee-gateway": build.images.includes("octogee-gateway") && image("octogee-gateway", {
       dockerfile: "gateway/Dockerfile", contexts: { [BASE]: from(BASE), ...systemContext, ...product }, args: runtimeArgs,
@@ -82,7 +85,7 @@ export function gatewayBakePlan({ repository, sha, base, isolatedBase, nodeBase 
       ...common, ...cached(SYSTEM), dockerfile: "gateway/Dockerfile.base", target: "gateway-system", output: ["type=cacheonly"],
     };
   }
-  if (Object.values(target).some(definition => definition.contexts?.[NODE_BASE_IMAGE] === `target:${NODE_BASE_IMAGE}`)) {
+  if (!target[NODE_BASE_IMAGE] && Object.values(target).some(definition => definition.contexts?.[NODE_BASE_IMAGE] === `target:${NODE_BASE_IMAGE}`)) {
     target[NODE_BASE_IMAGE] = {
       ...common, ...cached(NODE_BASE_IMAGE), dockerfile: NODE_BASE_DOCKERFILE, output: ["type=cacheonly"],
     };
@@ -90,11 +93,23 @@ export function gatewayBakePlan({ repository, sha, base, isolatedBase, nodeBase 
   return { group: { default: { targets } }, target };
 }
 
-export async function buildGatewayImages({ repository, sha, base, isolatedBase, toolchain, edge, force = false, root = process.cwd() }, { exists, script, bake, prepareBase, now = Date.now }) {
+function gatewaySummaryRows({ base, isolatedBase, short, build, found, seconds }) {
+  return [
+    { image: BASE, tag: base, result: build.base ? "built" : "found", seconds: build.base ? seconds : 0 },
+    { image: ISOLATED_BASE, tag: isolatedBase, result: build.isolatedBase ? "built" : "found", seconds: build.isolatedBase ? seconds : 0 },
+    ...IMAGES.map(image => ({ image, tag: short, result: found[image].result || "built", seconds: found[image].result ? 0 : seconds })),
+  ];
+}
+
+export async function buildGatewayImages(
+  { repository, sha, base, isolatedBase, nodeBase = "", toolchain, edge, force = false, root = process.cwd() },
+  { exists, script, bake, prepareBase, now = Date.now },
+) {
   const short = sha.slice(0, 7);
   const build = {
     base: !(await exists(`${repository}/${BASE}:${base}`)),
     isolatedBase: !(await exists(`${repository}/${ISOLATED_BASE}:${isolatedBase}`)),
+    nodeBase: false,
     images: [],
   };
   const salts = { "gateway-edge": "", "octogee-gateway": base, "octogee-gateway-builder": isolatedBase };
@@ -103,7 +118,10 @@ export async function buildGatewayImages({ repository, sha, base, isolatedBase, 
     found[image] = await findReusable(image, { repository, sha, base: salt, force }, { exists, script });
     if (!found[image].result) build.images.push(image);
   }
-  const plan = gatewayBakePlan({ repository, sha, base, isolatedBase, toolchain, build, edge }, root);
+  if (nodeBase && build.images.includes("gateway-edge")) {
+    build.nodeBase = !(await exists(nodeBaseRef(repository, nodeBase)));
+  }
+  const plan = gatewayBakePlan({ repository, sha, base, isolatedBase, nodeBase, toolchain, build, edge }, root);
   const started = now();
   if (plan.group.default.targets.length) {
     if (build.base || plan.target[SYSTEM]) await prepareBase();
@@ -114,9 +132,5 @@ export async function buildGatewayImages({ repository, sha, base, isolatedBase, 
     `${repository}/octogee-gateway-builder:${short}`, String(ISOLATED_MAX_COMPRESSED_BYTES), repository.split("/")[1],
   ]);
   for (const image of IMAGES) await publishImage(image, { repository, sha }, found[image], { script });
-  return [
-    { image: BASE, tag: base, result: build.base ? "built" : "found", seconds: build.base ? seconds : 0 },
-    { image: ISOLATED_BASE, tag: isolatedBase, result: build.isolatedBase ? "built" : "found", seconds: build.isolatedBase ? seconds : 0 },
-    ...IMAGES.map(image => ({ image, tag: short, result: found[image].result || "built", seconds: found[image].result ? 0 : seconds })),
-  ];
+  return gatewaySummaryRows({ base, isolatedBase, short, build, found, seconds });
 }
