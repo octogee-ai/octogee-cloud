@@ -3,6 +3,8 @@ import type { Router } from "express";
 import { userAllowsInteractiveAccess, userAssignedToGateway } from "@octogee/core/assigned-user";
 import { readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
 import {
+  AlreadyExistsError,
+  DuplicateRecordError,
   FenceMismatchError,
   MissingRecordError,
   type PlatformStateRepositories,
@@ -513,32 +515,42 @@ async function recordVmApprovalGrant(
   now: number,
 ) {
   const verified = await verifyVmReviewer(store, input);
-  if (!verified.authorized) return { recorded: false as const, reason: verified.reason };
+  if (!verified.authorized) return { status: 200 as const, body: { recorded: false as const, reason: verified.reason } };
   const expiresAt = now + input.ttlMs;
-  await store.access.controlTickets.create({
-    ticketHash: vmApprovalTicketHash(input.approvalId),
-    gatewayId: input.gatewayId,
-    uid: input.expectedOwnerUid,
-    createdAt: now,
-    expiresAt,
-    redeemedAt: null,
-    grant: {
-      purpose: VM_APPROVAL_PURPOSE,
-      version: 1,
-      agentId: input.agentId,
-      toolName: input.toolName,
-      computerInstanceId: verified.computerInstanceId,
-      agentAccountId: verified.agentAccountId,
-      approvedByOwnerUid: input.expectedOwnerUid,
-    },
-  });
+  try {
+    await store.access.controlTickets.create({
+      ticketHash: vmApprovalTicketHash(input.approvalId),
+      gatewayId: input.gatewayId,
+      uid: input.expectedOwnerUid,
+      createdAt: now,
+      expiresAt,
+      redeemedAt: null,
+      grant: {
+        purpose: VM_APPROVAL_PURPOSE,
+        version: 1,
+        agentId: input.agentId,
+        toolName: input.toolName,
+        computerInstanceId: verified.computerInstanceId,
+        agentAccountId: verified.agentAccountId,
+        approvedByOwnerUid: input.expectedOwnerUid,
+      },
+    });
+  } catch (error) {
+    if (error instanceof AlreadyExistsError || error instanceof DuplicateRecordError) {
+      return { status: 409 as const, body: { recorded: false as const, reason: "approval_already_exists" } };
+    }
+    throw error;
+  }
   return {
-    recorded: true as const,
-    approvalId: input.approvalId,
-    gatewayId: input.gatewayId,
-    ownerUid: input.expectedOwnerUid,
-    computerInstanceId: verified.computerInstanceId,
-    expiresAt,
+    status: 201 as const,
+    body: {
+      recorded: true as const,
+      approvalId: input.approvalId,
+      gatewayId: input.gatewayId,
+      ownerUid: input.expectedOwnerUid,
+      computerInstanceId: verified.computerInstanceId,
+      expiresAt,
+    },
   };
 }
 
@@ -588,7 +600,7 @@ export function mountPlatformScheduleAndApprovalLedgerRoutes(
       return;
     }
     const result = await recordVmApprovalGrant(store, input, now());
-    res.status(result.recorded ? 201 : 200).json(result);
+    res.status(result.status).json(result.body);
   }));
 
   router.post("/approvals/verify-vm-reviewer", asyncRoute(async (req, res) => {

@@ -84,10 +84,12 @@ function applyPayloadToStore(store: Record<string, unknown>, payload: unknown): 
 function clearStoreProfiles(store: Record<string, unknown>): boolean {
   const profiles = asObjectRecord(store.profiles);
   const hadProfiles = profiles !== null && Object.keys(profiles).length > 0;
+  const hadOrder = Object.hasOwn(store, "order");
+  const hadLastGood = Object.hasOwn(store, "lastGood");
   store.profiles = {};
-  if (Object.hasOwn(store, "order")) delete store.order;
-  if (Object.hasOwn(store, "lastGood")) delete store.lastGood;
-  return hadProfiles;
+  if (hadOrder) delete store.order;
+  if (hadLastGood) delete store.lastGood;
+  return hadProfiles || hadOrder || hadLastGood;
 }
 
 function authJsonPayload(value: unknown): unknown {

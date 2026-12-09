@@ -1,9 +1,7 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { verifyVmApproval, vmContext, type VmBrokerOptions, type VmContext } from "./vm-client.js";
 
-export type VmConfig = Pick<VmBrokerOptions, "brokerUrl" | "tokenPath"> & {
-  legacyReviewerGuard?: boolean;
-};
+export type VmConfig = Pick<VmBrokerOptions, "brokerUrl" | "tokenPath">;
 
 type VmToolName = "computer" | "browser" | "nodes";
 const APPROVAL_ID_RE = /^[A-Za-z0-9._-]{8,128}$/u;
@@ -13,7 +11,6 @@ declare const registerHook: OpenClawPluginApi["on"];
 type BeforeToolCallHook = Parameters<typeof registerHook<"before_tool_call">>[1];
 type PluginHookToolContext = Parameters<BeforeToolCallHook>[1];
 type PluginHookBeforeToolCallResult = Exclude<Awaited<ReturnType<BeforeToolCallHook>>, void>;
-type NativeRequireApproval = NonNullable<PluginHookBeforeToolCallResult["requireApproval"]>;
 
 export interface VmApprovalReviewer {
   decision: "allow-once" | "allow-always" | "deny";
@@ -25,16 +22,6 @@ export interface VmApprovalReviewer {
     senderId?: string;
   };
 }
-
-export interface VmReviewerGuard {
-  signal: AbortSignal;
-  assertActive: () => void;
-  prepare: (reviewer: VmApprovalReviewer) => Promise<(() => void) | null>;
-}
-
-type VmRequireApproval = NativeRequireApproval & {
-  reviewerGuard?: VmReviewerGuard;
-};
 
 interface LegacyAuthenticatedIdentity {
   profileId?: string;
@@ -136,6 +123,12 @@ function readApprovalId(params: Record<string, unknown> | undefined): string | n
   return typeof raw === "string" && APPROVAL_ID_RE.test(raw) ? raw : null;
 }
 
+function stripApprovalIdParam(params: Record<string, unknown> | undefined): Record<string, unknown> {
+  if (!params) return {};
+  const { approvalId: _consumed, ...rest } = params;
+  return rest;
+}
+
 export async function verifyVmApprovalReviewer(
   options: VmBrokerOptions,
   facts: VmContext,
@@ -160,7 +153,7 @@ async function authorizeViaPlatformApprovalLedger(
   toolName: VmToolName,
   params: Record<string, unknown> | undefined,
   assertActive: () => void,
-): Promise<PluginHookBeforeToolCallResult | undefined> {
+): Promise<PluginHookBeforeToolCallResult> {
   const approvalId = readApprovalId(params);
   if (!approvalId) {
     return {
@@ -189,28 +182,7 @@ async function authorizeViaPlatformApprovalLedger(
   if (!sameVm(facts, current)) {
     throw new Error("VM owner or instance changed; request approval again");
   }
-  return undefined;
-}
-
-function buildLegacyRequireApproval(
-  options: VmBrokerOptions,
-  facts: VmContext,
-  toolName: VmToolName,
-  assertActive: () => void,
-): PluginHookBeforeToolCallResult {
-  const requireApproval: VmRequireApproval = {
-    title: "Allow computer control?",
-    description: `Another user's agent is requesting a ${toolName} action on your gateway computer. This can use a terminal and install software. Approve this action only if you trust the task.`,
-    severity: "warning",
-    allowedDecisions: ["allow-once", "deny"],
-    timeoutMs: 5 * 60_000,
-    reviewerGuard: {
-      signal: options.signal,
-      assertActive,
-      prepare: (reviewer) => verifyVmApprovalReviewer(options, facts, reviewer, assertActive),
-    },
-  };
-  return { requireApproval };
+  return { params: stripApprovalIdParam(params) };
 }
 
 export function computerApprovalHook(config: VmConfig) {
@@ -232,9 +204,6 @@ export function computerApprovalHook(config: VmConfig) {
       const facts = await vmContext(options);
       const { isOwner, assertActive } = requesterAuthority(context, facts, options.signal);
       if (isOwner) return;
-      if (config.legacyReviewerGuard === true) {
-        return buildLegacyRequireApproval(options, facts, event.toolName, assertActive);
-      }
       return await authorizeViaPlatformApprovalLedger(options, facts, event.toolName, event.params, assertActive);
     } catch (error) {
       return { block: true, blockReason: error instanceof Error ? error.message : "VM authorization failed" };

@@ -75,3 +75,23 @@ it("throws when provider-auth SDK update returns null", async () => {
   await expect(writeAuthProfileStore("/nonexistent/agent-dir", { version: 1, profiles: {} }, { runtime }))
     .rejects.toThrow("provider-auth store update was unavailable");
 });
+
+it("signals a change when clearing order or lastGood even if profiles is already empty", async () => {
+  const backingStore: Record<string, unknown> = {
+    version: 1,
+    profiles: {},
+    order: { openai: ["openai:default"] },
+    lastGood: { openai: "openai:default" },
+  };
+  let updaterReturned: boolean | undefined;
+  const runtime = createProviderAuthSdkAdapter({
+    updateAuthProfileStoreWithLock: async ({ updater }) => {
+      updaterReturned = updater(backingStore);
+      return backingStore;
+    },
+  });
+
+  await deleteAuthProfileStore("/nonexistent/agent-dir", { runtime });
+  expect(updaterReturned).toBe(true);
+  expect(backingStore).toEqual({ version: 1, profiles: {} });
+});

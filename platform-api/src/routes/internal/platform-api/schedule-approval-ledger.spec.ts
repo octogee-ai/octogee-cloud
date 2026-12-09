@@ -296,6 +296,20 @@ describe("platform schedule and VM approval ledger routes", () => {
       expect(recorded.status).toBe(201);
       expect(recorded.body).toMatchObject({ recorded: true, approvalId: "vm-grant-0001" });
 
+      const duplicate = await dispatch(app, {
+        method: "POST",
+        path: "/internal/platform/approvals/vm",
+        body: {
+          ...basePayload,
+          approvalId: "vm-grant-0001",
+          toolName: "computer",
+          ttlMs: 60_000,
+          reviewer: { userId: "owner-uid" },
+        },
+      });
+      expect(duplicate.status).toBe(409);
+      expect(duplicate.body).toEqual({ recorded: false, reason: "approval_already_exists" });
+
       const wrongTool = await verifyAndConsumeVmApprovalGrant(store, {
         ...basePayload,
         approvalId: "vm-grant-0001",

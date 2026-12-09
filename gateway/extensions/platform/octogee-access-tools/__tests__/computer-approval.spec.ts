@@ -54,10 +54,11 @@ describe("registered computer owner approval", () => {
     }));
   });
 
-  it("allows a non-owner computer action only when the platform approval ledger verifies an owner grant for the live VM", async () => {
+  it("allows a non-owner computer action only when the platform approval ledger verifies an owner grant and strips approvalId from tool params", async () => {
     broker.verifyApproval.mockResolvedValueOnce({ authorized: true, ...facts });
     const hook = await registeredHook();
-    expect(await hook({ toolName: "computer", params: { approvalId: "vm-grant-0002" } }, context())).toBeUndefined();
+    expect(await hook({ toolName: "computer", params: { action: "screenshot", approvalId: "vm-grant-0002" } }, context()))
+      .toEqual({ params: { action: "screenshot" } });
     expect(broker.context).toHaveBeenCalledTimes(2);
   });
 
@@ -95,7 +96,8 @@ describe("registered computer owner approval", () => {
     expect(await hook(event, context({}))).toMatchObject({ block: true });
 
     broker.verifyApproval.mockResolvedValueOnce({ authorized: true, ...facts });
-    expect(await hook({ toolName: "nodes", params: { action: "invoke", invokeCommand, approvalId: "vm-grant-nodes-1" } }, context())).toBeUndefined();
+    expect(await hook({ toolName: "nodes", params: { action: "invoke", invokeCommand, approvalId: "vm-grant-nodes-1" } }, context()))
+      .toEqual({ params: { action: "invoke", invokeCommand } });
   });
 
   it("blocks unverified or conflicting requesters and uses browser identity over channel labels", async () => {
@@ -143,18 +145,23 @@ describe("registered computer owner approval", () => {
     expect(await hook({ toolName: "web_search" }, context())).toBeUndefined();
   });
 
-  it("preserves legacy reviewerGuard behavior only when legacyReviewerGuard is explicitly enabled", async () => {
-    const hook = await registeredHook({ legacyReviewerGuard: true });
-    const result = await hook({ toolName: "computer" }, context());
-    expect(result?.requireApproval?.allowedDecisions).toEqual(["allow-once", "deny"]);
-    const guard = result.requireApproval.reviewerGuard;
-    expect(await guard.prepare({ decision: "allow-once", userId: "member" })).toBeNull();
-    expect(await guard.prepare({ decision: "allow-once", channel: { channel: "mattermost", accountId: "other", senderId: facts.ownerMattermostUserId } })).toBeNull();
-    const approve = await guard.prepare({ decision: "allow-once", channel: { channel: "mattermost", accountId: facts.agentAccountId, senderId: facts.ownerMattermostUserId } });
+  it("verifies owner reviewer identity and VM stability via verifyVmApprovalReviewer", async () => {
+    const { verifyVmApprovalReviewer } = await import("../computer-approval.js");
+    const options = { agentId: "octogee-alex-coach", signal: new AbortController().signal };
+    const assertActive = vi.fn();
+    expect(await verifyVmApprovalReviewer(options, facts, { decision: "allow-once", userId: "member" }, assertActive)).toBeNull();
+    expect(await verifyVmApprovalReviewer(options, facts, {
+      decision: "allow-once",
+      channel: { channel: "mattermost", accountId: "other", senderId: facts.ownerMattermostUserId },
+    }, assertActive)).toBeNull();
+    const approve = await verifyVmApprovalReviewer(options, facts, {
+      decision: "allow-once",
+      channel: { channel: "mattermost", accountId: facts.agentAccountId, senderId: facts.ownerMattermostUserId },
+    }, assertActive);
     expect(approve).toBeTypeOf("function");
-    expect(() => approve()).not.toThrow();
 
-    broker.context.mockResolvedValue({ ...facts, computerInstanceId: "cluster:87654321-1234-1234-1234-123456789abc" });
-    await expect(guard.prepare({ decision: "allow-once", userId: "owner" })).rejects.toThrow("instance changed");
+    broker.context.mockResolvedValueOnce({ ...facts, computerInstanceId: "cluster:87654321-1234-1234-1234-123456789abc" });
+    await expect(verifyVmApprovalReviewer(options, facts, { decision: "allow-once", userId: "owner" }, assertActive))
+      .rejects.toThrow("instance changed");
   });
 });

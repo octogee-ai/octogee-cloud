@@ -230,4 +230,12 @@ describe("native final reply diagnostics", () => {
       messageId: "c".repeat(26),
     });
   });
+
+  it("ignores agent_end without runId so silent turns never misclassify a later turn's intermediate delivery", async () => {
+    const h = setup();
+    const { isFinalReply: _omitted, ...nativeBase } = event;
+    await h.endTurn({ messages: [], success: true }, { sessionKey });
+    await h.emit({ ...nativeBase, messageId: "a".repeat(26), runId: "next-run" } as typeof event);
+    expect(h.relay.publishFinalReply).not.toHaveBeenCalled();
+  });
 });

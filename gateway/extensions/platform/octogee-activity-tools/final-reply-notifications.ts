@@ -17,8 +17,8 @@ function runKey(sessionKey: string, runId: string): string {
   return `${sessionKey}\0${runId}`;
 }
 
-function recordCompletedRun(completed: Map<string, true>, sessionKey: string, runId: string | undefined): void {
-  const key = runKey(sessionKey, runId ?? "*");
+function recordCompletedRun(completed: Map<string, true>, sessionKey: string, runId: string): void {
+  const key = runKey(sessionKey, runId);
   completed.delete(key);
   if (completed.size >= MAX_COMPLETED_RUNS) {
     const oldest = completed.keys().next().value;
@@ -27,9 +27,8 @@ function recordCompletedRun(completed: Map<string, true>, sessionKey: string, ru
   completed.set(key, true);
 }
 
-function clearCompletedRun(completed: Map<string, true>, sessionKey: string, runId: string | undefined): void {
-  if (runId) completed.delete(runKey(sessionKey, runId));
-  completed.delete(runKey(sessionKey, "*"));
+function clearCompletedRun(completed: Map<string, true>, sessionKey: string, runId: string): void {
+  completed.delete(runKey(sessionKey, runId));
 }
 
 function matchedCompletedRunKey(
@@ -39,9 +38,7 @@ function matchedCompletedRunKey(
 ): string | null {
   if (!sessionKey || !runId) return null;
   const exact = runKey(sessionKey, runId);
-  if (completed.has(exact)) return exact;
-  const wildcard = runKey(sessionKey, "*");
-  return completed.has(wildcard) ? wildcard : null;
+  return completed.has(exact) ? exact : null;
 }
 
 function replyClassification(explicitFlag: unknown, runId: string | undefined, hasCompletedRun: boolean) {
@@ -122,8 +119,8 @@ export function registerFinalReplyNotifications(
 
   api.on("agent_end", (event, context) => {
     const sessionKey = nonEmptyString(context.sessionKey);
-    if (!sessionKey) return;
     const runId = nonEmptyString(context.runId);
+    if (!sessionKey || !runId) return;
     if (event.success === true) {
       recordCompletedRun(completedRuns, sessionKey, runId);
     } else {
