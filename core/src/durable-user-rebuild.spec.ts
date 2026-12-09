@@ -753,6 +753,40 @@ describe("automatic Shared durable source checkpoint", () => {
     expect(await readSharedRebuildAgentIds(h.store, uid, slug)).toEqual(activeRoster);
   });
 
+  it("does not prune the user roster when fresh receipt roster disagrees with bound anchors", async () => {
+    const h = await sharedCheckpoint();
+    const coachAgentId = `octogee-${slug}-coach`;
+    const activeProjectAgentId = `octogee-${slug}-proj-orbit-coach`;
+    const fullRoster = [coachAgentId, activeProjectAgentId].sort();
+    await h.store.users.records.addAgents(uid, fullRoster);
+    await h.save(9_900, { ...schedule, agentIds: fullRoster });
+    await h.authorizeTarget();
+    const exclusion = await h.beginExclusion();
+    const opBefore = (await h.store.journal.operations.get(operationId))!;
+    await recordAutomaticSharedSourceExclusion(h.store, { operationId, claimStartedAt: opBefore.startedAt! }, exclusion, now);
+    await h.reserve(fullRoster);
+    const op = (await h.store.journal.operations.get(operationId))!;
+    const attempt = op.restoreAttempt!;
+    await h.store.journal.operations.patch(operationId, {
+      restoreAttempt: {
+        ...attempt,
+        freshRuntimeStoreReceipt: {
+          podUid: h.selection.target.podUid,
+          roster: [coachAgentId],
+          boundAt: now + 2,
+          anchors: fullRoster.map((agentId, index) => ({
+            agentId, storeId: `7b7e0f4c-5c0d-4f43-9a55-0b8f1f6f2a1${index}`, schema: `octogee_agent_7b7e0f4c5c0d4f4${index}`,
+          })),
+        },
+      },
+    });
+    await acknowledgeUserRestore({ store: h.store, now: () => new Date(now + 3) }, {
+      uid, slug, gatewayId: toGatewayId, fromGatewayId, assignmentEpoch: sourceEpoch + 1,
+      operationId, claimStartedAt: op.startedAt!, attemptId: String(attempt.attemptId),
+    });
+    expect((await h.store.users.records.get(uid))?.agents.agentIds).toEqual(fullRoster);
+  });
+
   it.each([
     { completedAt: 1_999 },
     { completedAt: 2_011 },

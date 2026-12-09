@@ -900,11 +900,9 @@ export async function beginUserRestore(deps: FleetStateDeps, input: UserRestoreI
   });
 }
 
-function droppedFreshRestoreAgents(existing: readonly string[], roster: unknown): string[] {
-  if (!Array.isArray(roster) || !roster.length || !roster.every((id): id is string => typeof id === "string" && id.length > 0)) {
-    return [];
-  }
-  const active = new Set(roster);
+function droppedFreshRestoreAgents(existing: readonly string[], receipt: Data | undefined): string[] {
+  if (!receipt || !hasBoundStoreRoster(receipt)) return [];
+  const active = new Set(receipt.roster as string[]);
   return existing.filter(id => !active.has(id));
 }
 
@@ -925,7 +923,7 @@ export async function acknowledgeUserRestore(deps: FleetStateDeps, input: UserRe
     }
     const reservedRebuild = operationInputIsReservedRebuild(current.operation);
     if (reservedRebuild) await acknowledgeReservedRebuildPlacement(tx, current, input, attempt, now);
-    const prunedAgents = droppedFreshRestoreAgents(current.user.agents.agentIds, receipt?.roster);
+    const prunedAgents = droppedFreshRestoreAgents(current.user.agents.agentIds, receipt);
     if (prunedAgents.length > 0) await tx.users.records.removeAgents(input.uid, prunedAgents);
     await tx.users.records.setFence(input.uid, "restoreFence", CLEAR, current.user.fences.restoreFence ?? "absent");
     await tx.journal.operations.patch(input.operationId, {

@@ -736,11 +736,10 @@ export async function beginUserRestore(deps, input, options = {}) {
         return input;
     });
 }
-function droppedFreshRestoreAgents(existing, roster) {
-    if (!Array.isArray(roster) || !roster.length || !roster.every((id) => typeof id === "string" && id.length > 0)) {
+function droppedFreshRestoreAgents(existing, receipt) {
+    if (!receipt || !hasBoundStoreRoster(receipt))
         return [];
-    }
-    const active = new Set(roster);
+    const active = new Set(receipt.roster);
     return existing.filter(id => !active.has(id));
 }
 export async function acknowledgeUserRestore(deps, input) {
@@ -761,7 +760,7 @@ export async function acknowledgeUserRestore(deps, input) {
         const reservedRebuild = operationInputIsReservedRebuild(current.operation);
         if (reservedRebuild)
             await acknowledgeReservedRebuildPlacement(tx, current, input, attempt, now);
-        const prunedAgents = droppedFreshRestoreAgents(current.user.agents.agentIds, receipt?.roster);
+        const prunedAgents = droppedFreshRestoreAgents(current.user.agents.agentIds, receipt);
         if (prunedAgents.length > 0)
             await tx.users.records.removeAgents(input.uid, prunedAgents);
         await tx.users.records.setFence(input.uid, "restoreFence", CLEAR, current.user.fences.restoreFence ?? "absent");
