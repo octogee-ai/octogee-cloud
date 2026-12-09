@@ -4,7 +4,7 @@ import { GATEWAY_UNREACHABLE_AFTER_MS, type ScheduleRestoreFailureRecord, type S
 import type { OperationAttemptRecord, OperationStep } from "@octogee/shared/types/glm";
 import { readWorkspaceMigrationMarker } from "@octogee/shared/types/workspace-migration";
 import { MigrationRpcError, type MigrationClient } from "./fleet-migration-client.js";
-import { restoreScheduleTransfer, scheduleRestoreRecord } from "./fleet-migration-runner.js";
+import { restoreScheduleTransfer, scheduleRestoreRecord } from "./user-migration-v2.js";
 import { markAssignmentStateInTransaction } from "./fleet-state.js";
 import type { NormalFleetMutationResult } from "./normal-fleet-mutation.js";
 import { OPERATION_AUDIT_RETENTION_MS } from "./operation-audit.js";

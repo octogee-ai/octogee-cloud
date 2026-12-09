@@ -66,10 +66,26 @@ interface GatewayAddress {
   transportId?: string;
 }
 
-// `gatewayId` is the TENANT path id — bare, put in the in-pod URL path and
-// matched by the pod's GATEWAY_ID guard. `transportId` defaults to the bare
-// gatewayId; simple-roll has one stable Service per gateway, so tenant and
-// transport are the same name (GATEWAY-SIMPLE-ROLL-SPEC).
+export interface CleanWorkspaceAnchor {
+  commit: string;
+  remoteCommit: string;
+  clean: true;
+}
+
+export type QuiesceMigrationResponse = QuiesceResponse & {
+  cleanWorkspaceAnchor?: CleanWorkspaceAnchor;
+};
+
+export type FlushMigrationResponse = FlushGatewayResponse & {
+  anchorOnly?: boolean;
+  workspaceAnchorCommit?: string;
+};
+
+export type TransferImportResponse = ImportResponse & {
+  anchorOnly?: boolean;
+  workspaceAnchorCommit?: string;
+};
+
 export interface MigrationClient {
   abortImport(opts: { migrationId: string; gatewayId: string; slug: string; mode: MigrationSyncMode }): Promise<void>;
   scheduler(opts: SchedulerMigrationRequestBody & { gatewayId: string; transportId?: string }): Promise<SchedulerMigrationResult>;
@@ -92,7 +108,7 @@ export interface MigrationClient {
     transportId?: string;
     slug: string;
     timeoutMs?: number;
-  }): Promise<QuiesceResponse>;
+  }): Promise<QuiesceMigrationResponse>;
 
   flushGateway(opts: {
     migrationId: string;
@@ -101,7 +117,9 @@ export interface MigrationClient {
     slug: string;
     reason: string;
     expectedSystemConfigCommit?: string;
-  }): Promise<FlushGatewayResponse>;
+    anchorOnly?: boolean;
+    expectedWorkspaceCommit?: string;
+  }): Promise<FlushMigrationResponse>;
 
   restoreTarget(opts: {
     resume?: boolean;
@@ -127,8 +145,10 @@ export interface MigrationClient {
     includeActivationManifest?: boolean;
     preserveSource?: true;
     projectCheckoutScope?: FleetBrokerProjectCheckoutScope;
+    anchorOnly?: boolean;
+    workspaceAnchorCommit?: string;
     reportImport?: (status: "running" | "done" | "failed", at: number) => Promise<void>;
-  }): Promise<ImportResponse>;
+  }): Promise<TransferImportResponse>;
 
   verifyTarget(opts: {
     migrationId: string;
@@ -610,7 +630,7 @@ export function createMigrationClient(deps: MigrationClientDeps): MigrationClien
       const handoff = schedulerHandoff
         ? { schedulerHandoff: true, schedulerMigrationId: schedulerMigrationId ?? migrationId, ...(retainNonportable ? { retainNonportable: true } : {}) }
         : {};
-      const res = await postSignedJson<QuiesceResponse>({
+      const res = await postSignedJson<QuiesceMigrationResponse>({
         transportId: transportId ?? gatewayId,
         path: `/quiesce/${gatewayId}`,
         gatewayId,
@@ -634,8 +654,10 @@ export function createMigrationClient(deps: MigrationClientDeps): MigrationClien
       slug,
       reason,
       expectedSystemConfigCommit,
+      anchorOnly,
+      expectedWorkspaceCommit,
     }) {
-      const res = await postSignedJson<FlushGatewayResponse>({
+      const res = await postSignedJson<FlushMigrationResponse>({
         transportId: transportId ?? gatewayId,
         path: `/flush/${gatewayId}`,
         gatewayId,
@@ -645,6 +667,8 @@ export function createMigrationClient(deps: MigrationClientDeps): MigrationClien
           slug,
           reason,
           ...(expectedSystemConfigCommit ? { expectedSystemConfigCommit } : {}),
+          ...(anchorOnly ? { anchorOnly: true } : {}),
+          ...(expectedWorkspaceCommit ? { expectedWorkspaceCommit } : {}),
         },
         timeoutMs: transferMs,
       });

@@ -67,6 +67,7 @@ import {
   assertLiveUserUnassigned,
 } from "./target-activation.js";
 import { deliverStagedImport } from "./staged-import.js";
+import { SYSTEM_CONFIG_COMMIT, verifyTargetWorkspaceAtAnchor } from "./workspace-anchor.js";
 
 export function createTargetImportHoldWitnessHandler(deps: MigrationHandlerDeps) {
   const log = deps.log ?? provisionerLog;
@@ -349,7 +350,7 @@ function importCompletionBlocker(deps: MigrationHandlerDeps): string | null {
 export function createFinishRsyncImportHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
   return (req, res) => withLogContext({}, async () => {
-    const parsed = parseRsyncPhaseRequest<FinishRsyncImportRequestBody>(
+    const parsed = parseRsyncPhaseRequest<FinishRsyncImportRequestBody & { anchorOnly?: boolean; workspaceAnchorCommit?: string }>(
       req,
       res,
       deps,
@@ -394,10 +395,25 @@ export function createFinishRsyncImportHandler(deps: MigrationHandlerDeps): Requ
         res.status(400).json({ error: "rsync import failed validation", message: stagedEntries });
         return;
       }
+      const anchorOnly = mode === "final" && body.anchorOnly === true;
+      if (anchorOnly) {
+        const expectedCommit = body.workspaceAnchorCommit;
+        const matched = typeof expectedCommit === "string" && SYSTEM_CONFIG_COMMIT.test(expectedCommit)
+          ? await (deps.verifyTargetWorkspaceAnchor
+            ? deps.verifyTargetWorkspaceAnchor(body.slug, session.importDir, expectedCommit)
+            : verifyTargetWorkspaceAtAnchor(body.slug, session.importDir, expectedCommit))
+          : false;
+        if (!matched) {
+          log(`[migration-rsync] 🔴 finish-import migrationId=${body.migrationId} slug=${body.slug}: workspace anchor mismatch`, { status: "failed" });
+          res.status(409).json({ error: "workspace anchor mismatch", message: "target workspace does not match attested clean anchor commit" });
+          return;
+        }
+      }
       const activation = await configuredUserActivationRequest(deps, body, mode, configTransferMode);
       const beforeRuntimePublish = mode === "final" ? await sharedTargetWorkspaceRestore(deps, body, session.importDir, controller.signal, session.stageDir) : undefined;
       await deliverStagedImport({
         preserveSource: body.preserveSource,
+        ...(anchorOnly ? { preserveWorkspaceEntries: true } : {}),
         deps,
         session,
         stagedEntries,

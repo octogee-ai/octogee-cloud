@@ -36,7 +36,7 @@ import {
   type GatewayVmStopReason,
 } from "@octogee/shared/types/glm";
 import type { BindGatewayVmInput, CreateGatewayVmInput, GatewayVmClient, GatewayVmDescription } from "./lib/compute-vm.js";
-import { COMPUTER_HOME_RESTORE_METADATA_KEY, hasVmIdentity } from "./lib/compute-vm.js";
+import { COMPUTER_HOME_RESTORE_METADATA_KEY, hasVmIdentity, warmVmPoolSize } from "./lib/compute-vm.js";
 import {
   HOME_CHECKPOINT_POLL_MS,
   HOME_CHECKPOINT_TIMEOUT_MS,
@@ -66,6 +66,7 @@ export interface VmLifecycleDeps {
   reconcileRoutes: () => Promise<void>;
   wait: (ms: number) => Promise<void>;
   disposableParking?: boolean;
+  warmPoolSize?: number;
   homeCheckpointTimeoutMs?: number;
   homeCheckpointPollMs?: number;
   onVmRuntimeSettled: (gatewayId: string) => void;
@@ -87,6 +88,7 @@ export interface VmLifecycle {
   deleteVm(ownerUid: string): Promise<boolean>;
   replaceStoppedVm(gatewayId: string, operationId: string, assertAuthority: () => Promise<void>, options?: { forceOwnerUid: string; expectedInstanceId: string }): Promise<Record<string, unknown>>;
   detectPreemption(gatewayId: string, sinceMs: number): Promise<string | null>;
+  ensureWarmStandbyPool(image: string, opts?: { targetSize?: number }): Promise<{ existing: number; created: number }>;
 }
 
 type ParkedVmState = GatewayVmState & { parkedCheckpoint: GatewayVmParkedCheckpoint };
@@ -1718,8 +1720,100 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
     return description.status === "SUSPENDED" ? resumeVm(deps, gatewayId, description) : startVm(gatewayId, description, "started");
   }
 
+  let warmPoolReplenishing: Promise<{ existing: number; created: number }> | null = null;
+  let warmVmSeq = 0;
+
+  function warmStandbyName(environment: string): string {
+    warmVmSeq += 1;
+    const envPart = environment.toLowerCase().replace(/[^a-z0-9-]/g, "").slice(0, 12) || "env";
+    return `octogee-warm-${envPart}-${deps.now().toString(36)}-${warmVmSeq}`.slice(0, 63);
+  }
+
+  async function runWarmStandbyReplenishment(image: string, targetSize: number): Promise<{ existing: number; created: number }> {
+    if (targetSize <= 0 || !deps.vm.listWarmStandby || !deps.vm.createWarmStandby) {
+      return { existing: 0, created: 0 };
+    }
+    const existingVms = await deps.vm.listWarmStandby({
+      environment: deps.environment,
+      zones: deps.vmSpec.zones,
+      machineType: deps.vmSpec.machineType,
+      desktop: deps.vmSpec.desktop,
+      includeBooting: true,
+    });
+    const deficit = Math.max(0, targetSize - existingVms.length);
+    if (deficit === 0) return { existing: existingVms.length, created: 0 };
+    const occupied = await occupiedVmZones(deps.vm, deps.environment);
+    let created = 0;
+    for (let index = 0; index < deficit; index += 1) {
+      const zones = spreadZones(deps.vmSpec.zones, occupied);
+      const instanceName = warmStandbyName(deps.environment);
+      const result = await deps.vm.createWarmStandby({
+        instanceName,
+        zones,
+        machineType: deps.vmSpec.machineType,
+        imageFamily: deps.vmSpec.imageFamily,
+        ...(deps.vmSpec.imageProject ? { imageProject: deps.vmSpec.imageProject } : {}),
+        diskSizeGb: deps.vmSpec.diskSizeGb,
+        bootDiskType: deps.vmSpec.bootDiskType,
+        provisioningModel: deps.vmSpec.provisioningModel,
+        desktop: deps.vmSpec.desktop,
+        serviceAccountEmail: deps.vmSpec.serviceAccountEmail,
+        subnetwork: deps.vmSpec.subnetwork,
+        environment: deps.environment,
+        gatewayImage: image,
+      });
+      occupied.push(result.description.zone);
+      created += 1;
+      deps.log(`[vm-gateway-runtime] warm pool replenished ${result.description.name} in ${result.description.zone}`);
+    }
+    return { existing: existingVms.length, created };
+  }
+
+  async function ensureWarmStandbyPool(image: string, opts?: { targetSize?: number }): Promise<{ existing: number; created: number }> {
+    const targetSize = opts?.targetSize ?? deps.warmPoolSize ?? warmVmPoolSize(process.env);
+    if (targetSize <= 0 || !deps.vm.listWarmStandby || !deps.vm.createWarmStandby) {
+      return { existing: 0, created: 0 };
+    }
+    if (warmPoolReplenishing) return warmPoolReplenishing;
+    warmPoolReplenishing = runWarmStandbyReplenishment(image, targetSize).finally(() => {
+      warmPoolReplenishing = null;
+    });
+    return warmPoolReplenishing;
+  }
+
   async function acquireVm(gatewayId: string, ownerUid: string, input: CreateGatewayVmInput): Promise<GatewayVmDescription> {
     if (input.retainedHome) await deps.vm.verifyDetachedHome(input.retainedHome, ownerUid);
+    if (deps.vm.claimWarmStandby) {
+      const claimZones = input.retainedHome
+        ? [input.retainedHome.zone]
+        : input.zones.length > 1
+          ? spreadZones(input.zones, await occupiedVmZones(deps.vm, deps.environment))
+          : [...input.zones];
+      const claimed = await deps.vm.claimWarmStandby({
+        environment: deps.environment,
+        zones: claimZones,
+        machineType: input.machineType,
+        desktop: input.desktop,
+        serviceAccountEmail: input.serviceAccountEmail,
+        homeDiskSizeGb: input.homeDiskSizeGb,
+        ...(input.retainedHome ? { retainedHome: input.retainedHome } : {}),
+        ...(input.image ? { image: input.image } : {}),
+        ...(input.imageProject ? { imageProject: input.imageProject } : {}),
+        ...(input.metadata[COMPUTER_HOME_RESTORE_METADATA_KEY] === "checkpoint" ? { requireRestoreGate: true } : {}),
+        labels: input.labels,
+        metadata: input.metadata,
+      });
+      if (claimed) {
+        deps.log(`[vm-gateway-runtime] ${gatewayId}: claimed warm standby ${claimed.name} in ${claimed.zone}`);
+        const image = input.metadata["gateway-image"];
+        if (image) {
+          void ensureWarmStandbyPool(image).catch((err: unknown) => {
+            deps.log(`[vm-gateway-runtime] ⚠ warm standby pool replenishment failed: ${errorMessage(err)}`);
+          });
+        }
+        return claimed;
+      }
+    }
     throw creations.begin(gatewayId, ownerUid, input);
   }
 
@@ -1880,6 +1974,7 @@ export function createVmLifecycle(deps: VmLifecycleDeps): VmLifecycle {
   return {
     readDeploymentPrerequisiteError: (gatewayId) => readVmDeploymentPrerequisiteError(deps, gatewayId),
     detectPreemption: (gatewayId, sinceMs) => detectVmPreemption(deps, gatewayId, sinceMs),
+    ensureWarmStandbyPool,
     ensureVm, parkVm, pauseVm: pauses.pause, assertVmPauseNotPending: pauses.assertNoneInFlight,
     recoverUnreachable: async (gatewayId) => {
       if (!creations.has(gatewayId) && !pauses.has(gatewayId)) await recoverUnreachable(gatewayId);

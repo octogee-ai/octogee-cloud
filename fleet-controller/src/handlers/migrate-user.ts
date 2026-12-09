@@ -63,25 +63,24 @@ import { heldNativeReturnBlocksDestination, retiredTargetSourceRecovery, sharedR
 import {
   advanceUserMigrationV2,
   beginUserMigrationV2Abort,
+  callReleasedTargetScheduler,
   classifyUserMigrationV2Error,
+  isTargetSchedulerNotReady,
   isUserMigrationV2ForwardOnly,
   isUserMigrationV2PostIntent,
-  userMigrationV2GatewayRootFenceEqual,
-  type UserMigrationV2CutoverFence,
-} from "@octogee/core/user-migration-v2";
-import {
-  isTargetSchedulerNotReady,
   restoreScheduleTransfer,
-  callReleasedTargetScheduler,
-  runMigration,
+  runUserMigrationV2,
+  userMigrationV2GatewayRootFenceEqual,
   type CutoverCommit,
-  type MigrationRunnerDeps,
-  type MigrationRunnerResult,
+  type UserMigrationV2CutoverFence,
   type ReportedStep,
   type ScheduleRestoreFailure,
   type ScheduleRestoreRecord,
   type TargetSystemConfigConvergence,
-} from "@octogee/core/fleet-migration-runner";
+  type UserMigrationV2CutoverFence,
+  type UserMigrationV2RunDeps,
+  type UserMigrationV2RunResult,
+} from "@octogee/core/user-migration-v2";
 
 const RETAINED_POD = "retained-pod";
 const SOURCE_QUIESCE_STEP = "quiesce-source";
@@ -233,8 +232,6 @@ export interface MigrateUserDeps {
     claimStartedAt?: number;
   }) => Promise<void>;
 
-  // Durable (V2) migration for isolated gateways; the legacy runner
-  // covers shared-class users with no durable target footprint to fence.
   useDurableMigration: (
     fromGatewayId: string,
     toGatewayId: string,
@@ -740,7 +737,7 @@ function targetConvergence(sourceClass: GatewayClass | undefined): TargetSystemC
 function scheduleTransferDeps(
   deps: MigrateUserDeps,
   uid: string,
-): Pick<MigrationRunnerDeps, "readScheduleTransfer" | "saveScheduleTransfer" | "recordScheduleRestore"> {
+): Pick<UserMigrationV2RunDeps, "readScheduleTransfer" | "saveScheduleTransfer" | "recordScheduleRestore"> {
   return {
     readScheduleTransfer: (migrationId) => deps.readScheduleTransfer(uid, migrationId),
     saveScheduleTransfer: (doc) => deps.saveScheduleTransfer(uid, doc),
@@ -775,7 +772,7 @@ async function awaitTargetSystemConfigCommit(
   return null;
 }
 
-function buildRunnerDeps(
+function buildV2RunDeps(
   input: {
     deps: MigrateUserDeps;
     client: MigrationClient;
@@ -785,7 +782,7 @@ function buildRunnerDeps(
     uid: string;
     sourceGatewayId: string;
   },
-): MigrationRunnerDeps {
+): UserMigrationV2RunDeps {
   const { deps, client, ctx } = input;
   return {
     client,
@@ -1716,10 +1713,10 @@ function fenceReason(fence: UnreleasedSchedulerFence): string {
   return fence.outcome === "kept" ? fence.reason : fence.error;
 }
 
-function legacySchedulerHandoffDeps(
+function schedulerHandoffDeps(
   deps: MigrateUserDeps, op: Operation, ctx: OperationContext, handoff: SchedulerHandoffState, restored: ScheduleRestoreOutcome[],
-): Pick<MigrationRunnerDeps, "finishLegacySchedulerHandoff"> {
-  return { finishLegacySchedulerHandoff: async () => {
+): Pick<UserMigrationV2RunDeps, "finishSchedulerHandoff"> {
+  return { finishSchedulerHandoff: async () => {
     if (handoff.scheduleTransfer) restored.push(await restoreSchedulesAfterCutover(deps, op, ctx, handoff, deps.genMigrationId(op.id)));
     else await finishLegacySchedulerHandoff(deps, op, handoff);
   } };
@@ -2378,13 +2375,13 @@ async function prepareMigration(
       });
       return { result };
     }
-    return await prepareLegacyMigration({ deps, op, ctx, user, request, migrationId, targets: resolved.targets });
+    return await prepareSharedMigration({ deps, op, ctx, user, request, migrationId, targets: resolved.targets });
   } catch (error) {
     return migrationPreparationFailure(error, op);
   }
 }
 
-async function prepareLegacyMigration(input: {
+async function prepareSharedMigration(input: {
   deps: MigrateUserDeps;
   op: Operation;
   ctx: OperationContext;
@@ -2459,7 +2456,7 @@ function shouldClearMigrationPreparation(input: {
   preparationFailed: boolean; postQuiesceFailed: boolean; targetUnmountConfirmed: boolean;
   result: { finalPhase: string; rolledBack: boolean };
 }): boolean {
-  return input.preparationFailed && input.result.finalPhase === "initial" ||
+  return input.preparationFailed && input.result.finalPhase === "initialized" ||
     (input.preparationFailed || input.postQuiesceFailed) && input.result.rolledBack && input.targetUnmountConfirmed;
 }
 
@@ -2614,7 +2611,7 @@ async function executeMigrationAttempt(
       return result;
     },
   };
-  const result = await runMigration(
+  const result = await runUserMigrationV2(
     {
       migrationId: prepared.migrationId,
       operationId,
@@ -2632,8 +2629,8 @@ async function executeMigrationAttempt(
       ...(prepared.targets.toEphemeralHome ? { verifyPreparedTarget: true as const } : {}),
     },
     {
-      ...buildRunnerDeps({ deps, client: guardedClient, ctx: destinationContext, automatic, operationId, uid: prepared.uid, sourceGatewayId: prepared.user.currentGatewayId }),
-      ...legacySchedulerHandoffDeps(deps, op, ctx, handoff, restored),
+      ...buildV2RunDeps({ deps, client: guardedClient, ctx: destinationContext, automatic, operationId, uid: prepared.uid, sourceGatewayId: prepared.user.currentGatewayId }),
+      ...schedulerHandoffDeps(deps, op, ctx, handoff, restored),
       ...(!sourceOwnedUserActivation(prepared.targets) || handoff.forwardRecovery ? { persistForwardRecovery: async (state: { sourceSystemConfigCommit?: string }) => {
         if (!ctx.assertActiveClaim) throw new Error("forward recovery requires an active operation claim");
         await ctx.assertActiveClaim(handoff.forwardRecovery !== undefined);
@@ -2659,7 +2656,7 @@ async function executeMigrationAttempt(
 
 async function finishMigrationAttempt(input: {
   deps: MigrateUserDeps; ctx: OperationContext; op: Operation; handoff: SchedulerHandoffState;
-  prepared: PreparedMigration; result: MigrationRunnerResult; targetReleased: boolean;
+  prepared: PreparedMigration; result: UserMigrationV2RunResult; targetReleased: boolean;
   preparationFailed: boolean; postQuiesceFailed: boolean; targetUnmountConfirmed: boolean;
   restored: readonly ScheduleRestoreOutcome[];
 }): Promise<OperationResult> {

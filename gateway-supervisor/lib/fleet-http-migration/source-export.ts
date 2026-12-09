@@ -53,9 +53,11 @@ import {
   retainedSourceExport,
   maybeMaterializeActivationManifest,
 } from "./retained-source.js";
+import type { CleanWorkspaceAnchor } from "@octogee/core/fleet-migration-client";
+import { resolveCleanWorkspaceAnchor, SYSTEM_CONFIG_COMMIT } from "./workspace-anchor.js";
 
 const migrationWarningLogger = createServiceLogger("provisioner");
-const SYSTEM_CONFIG_COMMIT = /^[0-9a-f]{40,64}$/;
+const GIT_METADATA_DIR = "git-metadata";
 
 export function createQuiesceHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
@@ -82,11 +84,15 @@ export function createQuiesceHandler(deps: MigrationHandlerDeps): RequestHandler
       const result = options
         ? await deps.adapter.quiesceUser(body.slug, body.timeoutMs ?? 60_000, options)
         : await deps.adapter.quiesceUser(body.slug, body.timeoutMs ?? 60_000);
-      const response: QuiesceResponse = {
+      const cleanWorkspaceAnchor = result.drained && body.stopMattermost !== false
+        ? await resolveCleanWorkspaceAnchor(deps, body.slug)
+        : null;
+      const response: QuiesceResponse & { cleanWorkspaceAnchor?: CleanWorkspaceAnchor } = {
         migrationId: body.migrationId,
         slug: body.slug,
         drained: result.drained,
         runningCount: result.runningCount,
+        ...(cleanWorkspaceAnchor ? { cleanWorkspaceAnchor } : {}),
       };
       (result.drained ? dlog : log)(
         `${result.drained ? "🟢" : "🟡"} [migration-http] quiesce migrationId=${body.migrationId} slug=${body.slug} → drained=${result.drained} runningCount=${result.runningCount}`,
@@ -107,7 +113,7 @@ function logFlushResult(ok: boolean, log: (message: string, fields?: LogContext)
 export function createFlushHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
   return (req, res, _next) => withLogContext({}, async () => {
-    const body = parseAndVerifyJsonBody<FlushGatewayRequestBody>(req, res, deps, log);
+    const body = parseAndVerifyJsonBody<FlushGatewayRequestBody & { anchorOnly?: boolean; expectedWorkspaceCommit?: string }>(req, res, deps, log);
     if (!body) return;
 
     if (!deps.flushLocalState) {
@@ -133,6 +139,34 @@ export function createFlushHandler(deps: MigrationHandlerDeps): RequestHandler {
     }
 
     try {
+      if (reason === "migration-final" && body.anchorOnly === true) {
+        const startedAt = Date.now();
+        const anchor = await resolveCleanWorkspaceAnchor(deps, body.slug);
+        const anchorValid = anchor !== null &&
+          (body.expectedWorkspaceCommit === undefined || anchor.commit === body.expectedWorkspaceCommit);
+        if (anchorValid) {
+          const isShared = deps.adapter.isIsolatedGateway?.() === false;
+          const cleanSystemCommit = !isShared && deps.readCleanSystemConfigCommit
+            ? await deps.readCleanSystemConfigCommit(body.slug)
+            : null;
+          if (isShared || (typeof cleanSystemCommit === "string" && SYSTEM_CONFIG_COMMIT.test(cleanSystemCommit))) {
+            const durationMs = Math.max(0, Date.now() - startedAt);
+            const response: FlushGatewayResponse & { anchorOnly: true; workspaceAnchorCommit: string } = {
+              migrationId: body.migrationId,
+              slug: body.slug,
+              ok: true,
+              durationMs,
+              steps: [{ name: "anchor-only-workspace", status: "done", durationMs }],
+              ...(cleanSystemCommit ? { systemConfigCommit: cleanSystemCommit } : {}),
+              anchorOnly: true,
+              workspaceAnchorCommit: anchor.commit,
+            };
+            logFlushResult(true, log, `migrationId=${body.migrationId} slug=${body.slug} ok=true anchorOnly=true durationMs=${durationMs}`);
+            res.status(200).json(response);
+            return;
+          }
+        }
+      }
       const fenceGeneration = reason === "migration-converge"
         ? await readSystemConfigWatchFenceForUser(deps, body.slug)
         : undefined;
@@ -150,10 +184,11 @@ export function createFlushHandler(deps: MigrationHandlerDeps): RequestHandler {
         result.ok,
         fenceGeneration,
       );
-      const response: FlushGatewayResponse = {
+      const response: FlushGatewayResponse & { anchorOnly?: boolean } = {
         migrationId: body.migrationId,
         slug: body.slug,
         ...result,
+        ...(body.anchorOnly === true ? { anchorOnly: false } : {}),
       };
       logFlushResult(result.ok, log,
         `migrationId=${body.migrationId} slug=${body.slug} ok=${result.ok} durationMs=${result.durationMs}`,
@@ -412,7 +447,7 @@ export function createPushRsyncStateHandler(deps: MigrationHandlerDeps): Request
   const log = deps.log ?? provisionerLog;
   const timeoutMs = deps.pushStateTimeoutMs ?? MIGRATION_TRANSFER_TIMEOUT_MS;
   return (req, res, _next) => withLogContext({}, async () => {
-    const parsed = parseRsyncPhaseRequest<PushRsyncStateRequestBody>(
+    const parsed = parseRsyncPhaseRequest<PushRsyncStateRequestBody & { anchorOnly?: boolean; workspaceAnchorCommit?: string }>(
       req,
       res,
       deps,
@@ -490,31 +525,51 @@ export function createPushRsyncStateHandler(deps: MigrationHandlerDeps): Request
       if (activationManifest.source) sources.push(activationManifest.source);
       await retained?.assertCurrent();
 
-      const passwordFile = path.join(tmpDir, "rsync.pass");
-      await fs.writeFile(passwordFile, `${transferKey}\n`, { encoding: "utf-8", mode: 0o600 });
-      const certificatePath = path.join(tmpDir, "target.crt");
-      await fs.writeFile(certificatePath, targetCertificatePem, { encoding: "utf-8", mode: 0o600 });
-      const destination = `rsync://${transferUser}@${targetHost}/${RSYNC_IMPORT_MODULE}/`;
-      dlog(
-        `[migration-rsync] push-state mode=${mode} migrationId=${body.migrationId} slug=${body.slug} paths=${sources.length} target=${targetHost}:${targetPort}`,
-      );
-      await runSpawnChecked(
-        RSYNC_BIN,
-        sourceTransferRsyncArgs(sources, passwordFile, destination, mode),
-        {
-          timeoutMs: remainingTransferTimeout(deadline, controller.signal),
-          signal: controller.signal,
-          label: "rsync push-state",
-          env: {
-            ...process.env,
-            RSYNC_CONNECT_PROG: rsyncTlsConnectProgram({ certificatePath, host: targetHost, port: targetPort }),
+      const anchorRequested = mode === "final" && body.anchorOnly === true;
+      let anchorCommitUsed: string | undefined;
+      let pushSources = sources;
+      if (anchorRequested && retained === null && typeof body.workspaceAnchorCommit === "string" && SYSTEM_CONFIG_COMMIT.test(body.workspaceAnchorCommit)) {
+        const verifiedAnchor = await resolveCleanWorkspaceAnchor(deps, body.slug);
+        if (verifiedAnchor && verifiedAnchor.commit === body.workspaceAnchorCommit) {
+          const customerPath = path.join("customers", body.slug);
+          const gitMetaPath = path.join(GIT_METADATA_DIR, body.slug);
+          pushSources = sources.filter((source) => source.path !== customerPath && source.path !== gitMetaPath);
+          anchorCommitUsed = verifiedAnchor.commit;
+        }
+      }
+
+      if (pushSources.length > 0) {
+        const passwordFile = path.join(tmpDir, "rsync.pass");
+        await fs.writeFile(passwordFile, `${transferKey}\n`, { encoding: "utf-8", mode: 0o600 });
+        const certificatePath = path.join(tmpDir, "target.crt");
+        await fs.writeFile(certificatePath, targetCertificatePem, { encoding: "utf-8", mode: 0o600 });
+        const destination = `rsync://${transferUser}@${targetHost}/${RSYNC_IMPORT_MODULE}/`;
+        dlog(
+          `[migration-rsync] push-state mode=${mode} migrationId=${body.migrationId} slug=${body.slug} paths=${pushSources.length} anchorOnly=${Boolean(anchorCommitUsed)} target=${targetHost}:${targetPort}`,
+        );
+        await runSpawnChecked(
+          RSYNC_BIN,
+          sourceTransferRsyncArgs(pushSources, passwordFile, destination, mode),
+          {
+            timeoutMs: remainingTransferTimeout(deadline, controller.signal),
+            signal: controller.signal,
+            label: "rsync push-state",
+            env: {
+              ...process.env,
+              RSYNC_CONNECT_PROG: rsyncTlsConnectProgram({ certificatePath, host: targetHost, port: targetPort }),
+            },
           },
-        },
-      );
-      const response: ImportResponse = {
+        );
+      }
+      const response: ImportResponse & { anchorOnly?: boolean; workspaceAnchorCommit?: string } = {
         migrationId: body.migrationId,
         slug: body.slug,
         imported: true,
+        ...(anchorCommitUsed
+          ? { anchorOnly: true, workspaceAnchorCommit: anchorCommitUsed }
+          : anchorRequested
+            ? { anchorOnly: false }
+            : {}),
       };
       dlog(
         `[migration-rsync] 🟢 push-state migrationId=${body.migrationId} slug=${body.slug} target=${targetHost}:${targetPort} done`,

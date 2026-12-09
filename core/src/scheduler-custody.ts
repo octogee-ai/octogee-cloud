@@ -1,6 +1,14 @@
 import { readSchedulerMigrationIdentity, type Operation } from "@octogee/shared/types/glm";
-import type { MigrationClient } from "./fleet-migration-client.js";
-import { isPermanentSchedulerRefusal } from "./fleet-migration-runner.js";
+import { MigrationRpcError, type MigrationClient } from "./fleet-migration-client.js";
+
+const RETRYABLE_SCHEDULER_CLIENT_STATUSES: ReadonlySet<number> = new Set([408, 409, 425, 429]);
+
+export function isPermanentSchedulerRefusal(error: unknown): boolean {
+  if (!(error instanceof MigrationRpcError)) return false;
+  if (error.retryable !== undefined) return !error.retryable;
+  const status = error.status ?? 0;
+  return status >= 400 && status < 500 && !RETRYABLE_SCHEDULER_CLIENT_STATUSES.has(status);
+}
 
 export type SchedulerCustodyOwner = Pick<Operation, "kind" | "status" | "input" | "cutoverCommittedAt" | "completedAt">;
 

@@ -18,7 +18,7 @@ import {
 } from "@octogee/shared/types/fleet-controller";
 import { isUserActivateOperationIdFor } from "@octogee/shared/types/isolated-operation-ids";
 import type { MigrationSyncMode } from "@octogee/core/fleet-migration";
-import type { MigrationClient } from "@octogee/core/fleet-migration-client";
+import type { MigrationClient, TransferImportResponse } from "@octogee/core/fleet-migration-client";
 import { gatewayScopedJobId, signFleetHttpRequest } from "@octogee/core/fleet-signature";
 import { withLogContext } from "@octogee/shared/server/service-logger";
 
@@ -567,7 +567,8 @@ export function createRsyncMigrationTransfer(
         `[migration-rsync] task=${claimed.taskId} attempt=${claimed.attempt} mode=${mode} ${input.fromGatewayId}/${sourcePod.name} → ${input.toGatewayId}/${targetPod.name} target=${targetPod.podIP}:${prepared.port}`,
       );
       await assertTransferClaim(deps.store, claimed);
-      const pushBody: PushRsyncStateRequestBody = {
+      const anchorRequested = mode === "final" && input.anchorOnly === true && typeof input.workspaceAnchorCommit === "string" && input.workspaceAnchorCommit.length > 0;
+      const pushBody: PushRsyncStateRequestBody & { anchorOnly?: true; workspaceAnchorCommit?: string } = {
         migrationId: input.migrationId,
         slug: input.slug,
         rpcPhase: "push-rsync-state",
@@ -578,19 +579,21 @@ export function createRsyncMigrationTransfer(
         transferUser: MIGRATION_TRANSFER_USER,
         transferKey,
         includeActivationManifest: input.includeActivationManifest,
+        ...(anchorRequested ? { anchorOnly: true as const, workspaceAnchorCommit: input.workspaceAnchorCommit } : {}),
       };
-      await measure("source-export-and-transfer", input.fromGatewayId, () => control<ImportResponse>({
+      const pushed = await measure("source-export-and-transfer", input.fromGatewayId, () => control<TransferImportResponse>({
         transportId: fromTransportId,
         gatewayId: input.fromGatewayId,
         pathSuffix: "/push-rsync-state",
         migrationId: input.migrationId,
         body: pushBody as unknown as Record<string, unknown>,
       }));
+      const finishAnchorOnly = anchorRequested && pushed.anchorOnly === true && pushed.workspaceAnchorCommit === input.workspaceAnchorCommit;
       await assertTransferClaim(deps.store, claimed);
       if (mode === "final" && deps.prepareAgentStores) {
         await measure("target-agent-store-handoff", input.toGatewayId, () => deps.prepareAgentStores!(input.toGatewayId, input.slug));
       }
-      const finished = await measure(mode === "final" ? "target-import-and-activation" : "target-import", input.toGatewayId, () => control<ImportResponse>({
+      const finished = await measure(mode === "final" ? "target-import-and-activation" : "target-import", input.toGatewayId, () => control<TransferImportResponse>({
         transportId: toTransportId,
         gatewayId: input.toGatewayId,
         pathSuffix: "/finish-rsync-import",
@@ -602,7 +605,8 @@ export function createRsyncMigrationTransfer(
           rpcPhase: "finish-rsync-import",
           mode,
           ...(input.preserveSource ? { preserveSource: true as const, loadStrategy: "expedited" as const } : {}),
-        } satisfies FinishRsyncImportRequestBody,
+          ...(finishAnchorOnly ? { anchorOnly: true as const, workspaceAnchorCommit: input.workspaceAnchorCommit } : {}),
+        } satisfies FinishRsyncImportRequestBody & { anchorOnly?: true; workspaceAnchorCommit?: string },
         baseUrl: targetBaseUrl,
       }));
       if (mode === "final") {
