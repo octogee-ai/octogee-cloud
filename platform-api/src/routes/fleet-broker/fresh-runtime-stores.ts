@@ -89,6 +89,7 @@ function exactReport(
 
 type FreshRuntimeStoreResult = { status: 403 | 409 } | {
   status: 200; anchors: FleetBrokerAgentAnchor[]; sourceAnchorFingerprints: string[]; freshRuntimeStoreState: "new" | "staging" | "bound";
+  transcriptSources: FleetBrokerAgentAnchor[];
 } | { status: 204 };
 
 export function freshRuntimeStoreRequest(req: Request): boolean {
@@ -365,10 +366,26 @@ async function transactFreshRuntimeStores(params: FreshStoreTransaction): Promis
   const patchReceipt = (updated: Data) => tx.journal.operations.patch(operationId,
     { restoreAttempt: { ...intent, freshRuntimeStoreReceipt: updated } },
     { revision: operation.revision, status: ["running"], startedAt: operation.startedAt as number });
-  return updateFreshStoreReceipt(params, { root, roster, stores, patchReceipt, intent });
+  return updateFreshStoreReceipt(params, { root, roster, stores, patchReceipt, intent, input: operation.input });
+}
+
+function transcriptInventory(
+  { root, roster, input }: FreshStoreReceiptInput, source: readonly AgentStoreRecord[],
+): FleetBrokerAgentAnchor[] | null {
+  // Only planned moves within the same database principal can read the frozen source.
+  if (input.durableRebuild !== true || (root.gatewayClass === "isolated" && input.sourcePodUid)) return [];
+  const sources: FleetBrokerAgentAnchor[] = [];
+  for (const row of source) {
+    if (row.kind !== "agent" || !roster.includes(row.agentId)) continue;
+    if (row.gatewayId !== input.fromGatewayId ||
+        (row.assignmentEpoch !== null && row.assignmentEpoch !== input.expectedSourceEpoch)) return null;
+    sources.push({ agentId: row.agentId, schema: row.schema, storeId: row.storeId });
+  }
+  return isDeepStrictEqual(sources.map(row => row.agentId).sort(), roster) ? sources : null;
 }
 
 type FreshStoreReceiptInput = {
+  input: Data;
   root: GatewayRoot;
   roster: string[];
   stores: readonly Stored<AgentStoreRecord>[];
@@ -376,8 +393,9 @@ type FreshStoreReceiptInput = {
   intent: Data;
 };
 
-async function updateFreshStoreReceipt(params: FreshStoreTransaction, { root, roster, stores, patchReceipt, intent }: FreshStoreReceiptInput): Promise<FreshRuntimeStoreResult> {
-  const { bound, now, report, scope: { configuredAgentIds } } = params;
+async function updateFreshStoreReceipt(params: FreshStoreTransaction, context: FreshStoreReceiptInput): Promise<FreshRuntimeStoreResult> {
+  const { root, roster, stores, patchReceipt, intent } = context;
+  const { bound, report, scope: { configuredAgentIds } } = params;
   if (!Array.isArray(configuredAgentIds) || !isDeepStrictEqual([...configuredAgentIds].sort(), roster)) return { status: 409 };
   const receipt = record(intent.freshRuntimeStoreReceipt);
   const reserved = intent.freshRuntimeStoreReceipt !== undefined;
@@ -387,14 +405,23 @@ async function updateFreshStoreReceipt(params: FreshStoreTransaction, { root, ro
   if (report) return reserved
     ? bindFreshRuntimeStores(params, { root, report, roster, receipt, stores, source, patchReceipt })
     : { status: 409 };
+  return readTranscriptReservation(params, context, source, receipt, reserved);
+}
+
+async function readTranscriptReservation(
+  { bound, now }: FreshStoreTransaction, context: FreshStoreReceiptInput, source: AgentStoreRecord[], receipt: Data, reserved: boolean,
+): Promise<FreshRuntimeStoreResult> {
+  const { roster, stores, patchReceipt } = context;
   const sourceAnchorFingerprints = source.flatMap(anchor =>
     ["id:" + anchor.storeId, "schema:" + anchor.schema].map(value => createHash("sha256").update(value).digest("hex")));
+  const anchors = Array.isArray(receipt.anchors) ? receipt.anchors as FleetBrokerAgentAnchor[] : undefined;
+  const transcriptSources = anchors ? [] : transcriptInventory(context, source);
+  if (!transcriptSources || (!anchors && reserved && !isDeepStrictEqual(sourceInventory(stores), source))) return { status: 409 };
   if (!reserved) {
     await patchReceipt({ podUid: bound.podUid, roster, sourceAnchors: source, reservedAt: now });
-    return { status: 200, anchors: [], sourceAnchorFingerprints, freshRuntimeStoreState: "new" };
+    return { status: 200, anchors: [], sourceAnchorFingerprints, transcriptSources, freshRuntimeStoreState: "new" };
   }
-  const anchors = Array.isArray(receipt.anchors) ? receipt.anchors as FleetBrokerAgentAnchor[] : undefined;
-  return { status: 200, anchors: anchors ?? [], sourceAnchorFingerprints, freshRuntimeStoreState: anchors ? "bound" : "staging" };
+  return { status: 200, anchors: anchors ?? [], sourceAnchorFingerprints, transcriptSources, freshRuntimeStoreState: anchors ? "bound" : "staging" };
 }
 
 async function bindFreshRuntimeStores(
@@ -440,7 +467,7 @@ export async function handleFreshRuntimeStoreRequest(
       { label: "fleet-broker.fresh-runtime-stores" }, tx => transactFreshRuntimeStores({ tx, scope, bound, now, report }));
     if (result.status === 200) {
       res.json({ anchors: result.anchors, freshRuntimeStoreState: result.freshRuntimeStoreState,
-        sourceAnchorFingerprints: result.sourceAnchorFingerprints });
+        sourceAnchorFingerprints: result.sourceAnchorFingerprints, transcriptSources: result.transcriptSources });
     } else if (result.status === 204) {
       res.status(204).end();
     } else {

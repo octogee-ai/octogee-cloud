@@ -359,9 +359,18 @@ describe("fresh runtime store restore", () => {
     });
   });
 
+  it("refuses changed source custody before reserving or reissuing transcript access", async () => {
+    const f = await freshFixture({}, "builder");
+    expect((await f.call(restore)).status).toBe(200);
+    await f.store.users.agentStores.put(UID, {
+      kind: "agent", ...next, gatewayId: TARGET, generation: null, assignmentEpoch: 0, recordedAt: NOW,
+    });
+    expect((await f.call(restore)).status).toBe(409);
+  });
+
   it("admits only the exact planned restore while the assigned destination is non-serving", async () => {
     const f = await freshFixture({}, "builder");
-    expect((await f.call(restore)).body).toMatchObject({ anchors: [], freshRuntimeStoreState: "new" });
+    expect((await f.call(restore)).body).toMatchObject({ anchors: [], freshRuntimeStoreState: "new", transcriptSources: [ANCHOR] });
     await f.store.gateways.assignments.patch(GATEWAY, UID, { state: "serving" });
     expect((await f.call(restore)).status).toBe(403);
     await f.store.gateways.assignments.patch(GATEWAY, UID, { state: "migrating" });
@@ -381,10 +390,10 @@ describe("fresh runtime store restore", () => {
     const fallback = { agentId: "octogee-unmatched-route", storeId: "4b7e0f4c-5c0d-4f43-9a55-0b8f1f6f2a10", schema: "octogee_agent_4b7e0f4c5c0d4f43" };
     await f.store.users.agentStores.put(UID, { kind: "agent", ...fallback, gatewayId: TARGET,
       generation: null, assignmentEpoch: 0, recordedAt: NOW - 100 });
-    expect((await f.call(restore)).body).toMatchObject({ anchors: [], freshRuntimeStoreState: "new" });
+    expect((await f.call(restore)).body).toMatchObject({ anchors: [], freshRuntimeStoreState: "new", transcriptSources: [ANCHOR] });
     expect((await f.call(restore, [ANCHOR])).status).toBe(409);
     expect((await f.call(restore, [next])).status).toBe(204);
-    expect((await f.call(restore)).body).toMatchObject({ anchors: [next], freshRuntimeStoreState: "bound" });
+    expect((await f.call(restore)).body).toMatchObject({ anchors: [next], freshRuntimeStoreState: "bound", transcriptSources: [] });
     expect((await f.store.journal.operations.get(OPERATION))?.restoreAttempt).toMatchObject({
       freshRuntimeStoreReceipt: { sourceAnchors: expect.arrayContaining([expect.objectContaining({ ...ARCHIVED, gatewayId: TARGET }),
         expect.objectContaining({ ...fallback, gatewayId: TARGET })]) },

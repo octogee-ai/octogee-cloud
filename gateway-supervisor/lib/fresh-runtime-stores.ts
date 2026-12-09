@@ -8,9 +8,11 @@ import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
 import { agentIdsFromConfig } from "@octogee/core/byosub-restore";
 import { OPENCLAW_CONFIG } from "@octogee/core/config";
 import { SAFE_DEFAULT_AGENT_ID } from "./openclaw-config-users.js";
-import { queryAgentStore } from "@octogee/core/agent-postgres";
+import { queryAgentStore, writeAgentStore } from "@octogee/core/agent-postgres";
+import { transferAgentTranscripts } from "./transcript-transfer.js";
+import { publishTranscriptArchives } from "./transcript-checkpoint.js";
 import {
-  agentStorePath, readLocalAgentAnchors, readLocalGatewayStateAnchor, verifyAgentAnchorInPostgres,
+  agentStorePath, isAgentAnchor, readLocalAgentAnchors, readLocalGatewayStateAnchor, verifyAgentAnchorInPostgres,
   verifyGatewayStateAnchorInPostgres,
 } from "./agent-anchor-record.js";
 import { assertUserStorePath } from "./postgres-anchor-file.js";
@@ -44,9 +46,13 @@ async function assertTargetOwnsSchema(anchor: FleetBrokerGatewayStateAnchor): Pr
   if (row?.own !== true) throw new Error("Fresh runtime store does not use the target's database role");
 }
 
+function fingerprintsFor(anchor: FleetBrokerGatewayStateAnchor): string[] {
+  return ["id:" + anchor.storeId, "schema:" + anchor.schema].map(identity =>
+    createHash("sha256").update(identity).digest("hex"));
+}
+
 function sourceIdentityMatches(anchor: FleetBrokerGatewayStateAnchor, fingerprints: ReadonlySet<string>): boolean {
-  return ["id:" + anchor.storeId, "schema:" + anchor.schema].some(identity =>
-    fingerprints.has(createHash("sha256").update(identity).digest("hex")));
+  return fingerprintsFor(anchor).some(hash => fingerprints.has(hash));
 }
 
 function freshRestoreMarkerPath(stateDir: string, migrationId: string): string {
@@ -119,6 +125,14 @@ export async function prepareFreshRuntimeUserAgentAnchors(input: {
   const observed = await broker.readAgentAnchors(request);
   assertBrokerStoreCustody(observed, local, missing);
   const previous = new Set(observed.sourceAnchorFingerprints);
+  const sources = observed.transcriptSources;
+  if (sources === undefined && isolated && observed.freshRuntimeStoreState !== "bound") {
+    throw new Error("Builder rebuild requires a transcript-aware fleet broker");
+  }
+  if (sources?.length && (!isDeepStrictEqual(sources.map(source => source.agentId).sort(), agentIds) ||
+      sources.some(source => !isAgentAnchor(source) || !fingerprintsFor(source).every(hash => previous.has(hash))))) {
+    throw new Error("Transcript source inventory differs from the reserved agent stores");
+  }
   for (const anchor of local) {
     if (sourceIdentityMatches(anchor, previous)) throw new Error("Fresh restore would attach a source agent store");
     await verifyAgentAnchorInPostgres(anchor);
@@ -151,6 +165,13 @@ export async function prepareFreshRuntimeUserAgentAnchors(input: {
         if (sourceIdentityMatches(anchor, previous)) throw new Error("Fresh restore initialized a source agent store");
         await verifyAgentAnchorInPostgres(anchor);
         await assertTargetOwnsSchema(anchor);
+      }
+      // A failed history transfer must leave the old inventory authoritative.
+      for (const source of sources ?? []) {
+        const destination = anchors.find(anchor => anchor.agentId === source.agentId);
+        if (!destination) throw new Error("Missing transcript destination");
+        await writeAgentStore(destination, client => transferAgentTranscripts(client, source, destination));
+        await publishTranscriptArchives(stateDir, destination);
       }
       await broker.reportAgentAnchors({ ...request, anchors, ...await currentGlobalStores() });
     },

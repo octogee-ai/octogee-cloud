@@ -238,6 +238,8 @@ export interface FleetBrokerFreshRuntimeStoreRestore {
 export interface FleetBrokerAgentAnchors {
   freshRuntimeStoreState?: "new" | "staging" | "bound";
   sourceAnchorFingerprints?: string[];
+  /** Read-only history sources during a fenced rebuild. Never mount these as target anchors. */
+  transcriptSources?: FleetBrokerAgentAnchor[];
   sharedToShared?: true;
   builderToShared?: true;
   migration?: FleetBrokerAgentAnchorMigration;

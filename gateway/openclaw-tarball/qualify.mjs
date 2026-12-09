@@ -85,6 +85,7 @@ export function postgresBundle({ root, published, sourceSha, previousObject, pre
     { from: join(ROOT, "core/src/fixtures/deployment-targets.json"), to: "core/src/fixtures/deployment-targets.json" },
     { from: join(ROOT, "gateway/openclaw-tarball/current.json"), to: "gateway/openclaw-tarball/current.json" },
     { from: join(ROOT, "gateway/openclaw.isolated.template.json"), to: "gateway/openclaw.isolated.template.json" },
+    { from: join(ROOT, "gateway-supervisor/lib/transcript-transfer.ts"), to: "gateway-supervisor/lib/transcript-transfer.ts" },
     ...qualifyFiles(["postgres.cloudbuild.yaml", "start-postgres.sh", "qualify-postgres.sh", "fetch-published-tarballs.sh"]),
     { from: nativeDdl, to: "native-ddl.json" },
   ];

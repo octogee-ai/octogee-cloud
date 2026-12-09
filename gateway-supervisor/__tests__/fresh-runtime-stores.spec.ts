@@ -30,6 +30,18 @@ async function fixture() {
 }
 
 describe("fresh runtime Native store preparation", () => {
+  it("refuses transcript sources outside the active agent roster or frozen inventory", async () => {
+    const f = await fixture();
+    try {
+      const observed = await f.readAgentAnchors();
+      for (const invalid of [{ ...source, agentId: "octogee-bob-coach" }, { ...source, agentId, schema: "other" }]) {
+        f.readAgentAnchors.mockResolvedValueOnce({ ...observed, transcriptSources: [invalid] });
+        await expect(prepareFreshRuntimeUserAgentAnchors(f.input)).rejects.toThrow("Transcript source inventory");
+      }
+      expect(f.input.broker.reportAgentAnchors).not.toHaveBeenCalled();
+    } finally { await f.cleanup(); }
+  });
+
   it("refuses an existing local store before requesting any target anchor authority", async () => {
     const f = await fixture();
     try {
