@@ -529,6 +529,12 @@ export async function activateMattermostRoutingAfterConfigPatch(
   });
 }
 
+function onlyDeferredRemain(openclawDir: string, deferredSet: ReadonlySet<string>): boolean {
+  if (deferredSet.size === 0) return false;
+  const remaining = readPendingActivation(openclawDir);
+  return !remaining || remaining.accountIds.every((accountId) => deferredSet.has(accountId));
+}
+
 export async function activatePendingMattermostRouting(
   rpc: GatewayRpcClient,
   openclawDir: string,
@@ -567,16 +573,10 @@ export async function activatePendingMattermostRouting(
       log,
     );
     const deferredSet = new Set(deferred);
-    if (active.length === 0) {
-      if (clearPendingActivation(openclawDir, pending, deferredSet)) return;
-      if (deferred.length > 0) return;
-      continue;
+    if (active.length > 0) {
+      await settlePendingMattermostAccounts(rpc, pending, active, runtime, options);
     }
-    await settlePendingMattermostAccounts(rpc, pending, active, runtime, options);
     if (clearPendingActivation(openclawDir, pending, deferredSet)) return;
-    if (deferred.length > 0) {
-      const remaining = readPendingActivation(openclawDir);
-      if (!remaining || remaining.accountIds.every((accountId) => deferredSet.has(accountId))) return;
-    }
+    if (onlyDeferredRemain(openclawDir, deferredSet)) return;
   }
 }
