@@ -212,6 +212,27 @@ describe("InFlightSpendReservationTracker & concurrent cap gating", () => {
     expect(afterRelease?.chargeUsd).toBeCloseTo(0.5, 8);
     expect(fundedBudgetProjectedDenial(budget, afterRelease!, 0.6, 50_000)).toBeNull();
   });
+
+  it("applies balance holds and projected charge only during concurrent flights, leaving single sequential turns unlocked", async () => {
+    const usageStore = new InMemoryModelBrokerUsageStore();
+    const balanceRef = { collection: "creditBalances", ownerUid: "uid-1" };
+    usageStore.setBalance(balanceRef, 0.4);
+    const tracker = new InFlightSpendReservationTracker();
+
+    const sequentialWrapped = tracker.wrapUsageStore(usageStore, 3.2)!;
+    expect(await sequentialWrapped.readBalance!(balanceRef)).toBeCloseTo(0.4, 8);
+
+    const hold = tracker.reserve({
+      ownerKey: windowOwnerKey({ gatewayId: "shared-1", ownerUid: "uid-1" }),
+      amountUsd: 0.3,
+      balanceDebit: balanceRef,
+    });
+    const concurrentWrapped = tracker.wrapUsageStore(usageStore, 0.2)!;
+    expect(await concurrentWrapped.readBalance!(balanceRef)).toBe(0);
+
+    hold.release();
+    expect(await concurrentWrapped.readBalance!(balanceRef)).toBeCloseTo(0.4, 8);
+  });
 });
 
 describe("model broker token pointers, revocation, and SHA-256 LRU cache", () => {
@@ -291,7 +312,11 @@ describe("model broker token pointers, revocation, and SHA-256 LRU cache", () =>
 
     await expect(cached.lookupToken(issued.token, now)).resolves.toMatchObject({ outcome: "valid" });
     await expect(cached.lookupToken(issued.token, now + 5_000)).resolves.toMatchObject({ outcome: "valid" });
+    expect(cached.hasValidCachedToken(issued.token, now + 5_000)).toBe(true);
     expect(lookupSpy).toHaveBeenCalledTimes(1);
+
+    await expect(cached.lookupTokenUncached(issued.token, now + 5_500)).resolves.toMatchObject({ outcome: "valid" });
+    expect(lookupSpy).toHaveBeenCalledTimes(2);
 
     await cached.revokeGatewayToken({
       gatewayId: "shared-1",
@@ -300,6 +325,7 @@ describe("model broker token pointers, revocation, and SHA-256 LRU cache", () =>
       secretName: "gateway-model-key-shared-1",
       now: now + 6_000,
     });
+    expect(cached.hasValidCachedToken(issued.token, now + 6_000)).toBe(false);
     await expect(cached.lookupToken(issued.token, now + 6_000)).resolves.toMatchObject({ outcome: "revoked" });
   });
 });

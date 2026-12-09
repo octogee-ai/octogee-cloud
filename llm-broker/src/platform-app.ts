@@ -10,7 +10,10 @@ import {
 } from "@octogee/core/model-broker/limits";
 import { createCachedHouseModelResolver } from "@octogee/core/model-broker/model-config";
 import { platformRailRegistry } from "@octogee/core/model-broker/rails";
-import { createModelBrokerTokenStore } from "@octogee/core/model-broker/tokens";
+import {
+  createCachedModelBrokerTokenStore,
+  createModelBrokerTokenStore,
+} from "@octogee/core/model-broker/tokens";
 import type { ModelBrokerUsageStore } from "@octogee/core/model-broker/usage";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import type { UserAccountReader } from "@octogee/core/user-account";
@@ -113,8 +116,12 @@ export function createPlatformLlmBrokerApp(sources: PlatformLlmBrokerSources): e
 
   const onBudgetInterruption = budgetInterruptionHandler(sources);
 
+  const tokenStore = createCachedModelBrokerTokenStore(createModelBrokerTokenStore(state), {
+    ttlMs: hotPathCacheTtlMs,
+    now,
+  });
   return createLlmBrokerApp({
-    store: createModelBrokerTokenStore(state),
+    store: tokenStore,
     usageStore: sources.usageStore,
     providerKeys,
     providerKeyResolver: createModelBrokerProviderKeyResolver({

@@ -12,6 +12,7 @@ import {
 } from "@octogee/core/model-broker/rails";
 import {
   InMemoryModelBrokerTokenStore,
+  createCachedModelBrokerTokenStore,
   createModelBrokerTokenStore,
 } from "@octogee/core/model-broker/tokens";
 import { InMemoryModelBrokerUsageStore } from "@octogee/core/model-broker/usage";
@@ -490,6 +491,177 @@ describe("P1-4b: concurrent check-then-debit cap bypass prevention", () => {
     expect(responses.filter((r) => r.status === 200)).toHaveLength(1);
     expect(responses.filter((r) => r.status === 402)).toHaveLength(3);
   });
+
+  it("allows a single sequential max_tokens=64000 turn on $0.40 remaining while blocking concurrent turn #2", async () => {
+    const store = new InMemoryModelBrokerTokenStore();
+    const usageStore = new InMemoryModelBrokerUsageStore();
+    const issued = await store.issueToken({
+      gatewayId: "shared-1",
+      ownerUid: "uid-alice",
+      provider: "anthropic",
+      secretName: "agent-model-token-shared-1-uid-alice",
+      limits: { spendWindowUsd: 0.4, spendWeekUsd: null, requestsPerMinute: null },
+      policy: { freeTier: false, houseFallback: false },
+      now: 1_000,
+    });
+
+    const releaseGate: Array<() => void> = [];
+    const fetchImpl = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          releaseGate.push(() =>
+            resolve(
+              new Response(
+                JSON.stringify({
+                  id: `msg_seq_${releaseGate.length}`,
+                  model: "claude-opus-4-6",
+                  usage: { input_tokens: 1_000, output_tokens: 100 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+            ),
+          );
+        }),
+    );
+
+    const app = createLlmBrokerApp({
+      rails: operatorRailRegistry(),
+      store,
+      usageStore,
+      providerKeys: { anthropic: "sk-ant-test" },
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      now: () => 10_000,
+    });
+
+    const body = {
+      model: "claude-opus-4-6",
+      max_tokens: 64_000,
+      messages: [{ role: "user", content: "hello" }],
+    };
+
+    const first = request(app)
+      .post("/v1/messages")
+      .buffer(true)
+      .set("x-api-key", issued.token)
+      .send(body)
+      .then((res) => res);
+    await vi.waitFor(() => {
+      expect(releaseGate).toHaveLength(1);
+    });
+
+    const second = await request(app)
+      .post("/v1/messages")
+      .buffer(true)
+      .set("x-api-key", issued.token)
+      .send(body);
+    expect(second.status).toBe(402);
+
+    releaseGate.shift()!();
+    expect((await first).status).toBe(200);
+  });
+
+  it("bounds concurrent streams against prepaid readBalance holds without overdraft", async () => {
+    const balanceRef = { collection: "creditBalances", ownerUid: "uid-alice" };
+    const usageStore = new InMemoryModelBrokerUsageStore();
+    usageStore.setBalance(balanceRef, 0.7);
+    const prepaidRail: ModelBrokerRail = {
+      ...operatorRail,
+      id: "prepaid",
+      requiresGate: () => true,
+      gate: async (ctx) => {
+        const balance = await ctx.usageStore?.readBalance?.(balanceRef);
+        if (balance === undefined || balance <= 0) {
+          return {
+            kind: "denied",
+            decision: { allowed: false, status: 402, error: "insufficient credits" },
+          };
+        }
+        return {
+          kind: "state",
+          degrade: false,
+          degradeReason: null,
+          windowCostUsd: null,
+          weekCostUsd: null,
+          balanceUsd: balance,
+        };
+      },
+      meter: () => ({
+        countsTowardSpendWindow: false,
+        charge: { priceMultiplier: 1.25, balanceDebit: balanceRef },
+      }),
+    };
+    const rails = createModelBrokerRailRegistry({
+      rails: [operatorRail, prepaidRail],
+      defaultRailId: "operator",
+    });
+
+    const store = new InMemoryModelBrokerTokenStore();
+    const issued = await store.issueToken({
+      gatewayId: "shared-1",
+      ownerUid: "uid-alice",
+      provider: "anthropic",
+      secretName: "agent-model-token-shared-1-uid-alice",
+      now: 1_000,
+    });
+    const releaseGate: Array<() => void> = [];
+    const fetchImpl = vi.fn(
+      () =>
+        new Promise<Response>((resolve) => {
+          releaseGate.push(() =>
+            resolve(
+              new Response(
+                JSON.stringify({
+                  id: `msg_bal_${releaseGate.length}`,
+                  model: "claude-opus-4-6",
+                  usage: { input_tokens: 10_000, output_tokens: 10 },
+                }),
+                { status: 200, headers: { "content-type": "application/json" } },
+              ),
+            ),
+          );
+        }),
+    );
+
+    const app = createLlmBrokerApp({
+      rails,
+      store,
+      usageStore,
+      providerKeys: { anthropic: "sk-ant-test" },
+      resolveGrant: async () => ({
+        limits: { spendWindowUsd: null, spendWeekUsd: null, requestsPerMinute: null },
+        policy: { freeTier: false, houseFallback: false },
+        rail: "prepaid",
+        fundedBudget: null,
+      }),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      now: () => 10_000,
+    });
+
+    const body = {
+      model: "claude-opus-4-6",
+      max_tokens: 4_000,
+      messages: [{ role: "user", content: "M".repeat(400_000) }],
+    };
+
+    const pending = Array.from({ length: 4 }, () =>
+      request(app)
+        .post("/v1/messages")
+        .buffer(true)
+        .set("x-api-key", issued.token)
+        .send(body)
+        .then((res) => res),
+    );
+    await vi.waitFor(() => {
+      expect(releaseGate.length).toBeGreaterThanOrEqual(1);
+    });
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    for (const finish of releaseGate.splice(0)) finish();
+
+    const responses = await Promise.all(pending);
+    expect(responses.filter((r) => r.status === 200)).toHaveLength(1);
+    expect(responses.filter((r) => r.status === 402)).toHaveLength(3);
+  });
 });
 
 describe("P1-4c: shared agent token assignment verification", () => {
@@ -752,5 +924,147 @@ describe("Performance & DoS: 30s SHA-256 LRU hot-path cache and pre-auth rate li
       .send({ model: "claude-sonnet-4-6", messages: [] })
       .expect(401);
     expect(lookupToken).toHaveBeenCalledTimes(2);
+  });
+
+  it("evicts cached token immediately on local revokeGatewayToken within the 30s TTL", async () => {
+    let clock = 20_000;
+    const rawStore = new InMemoryModelBrokerTokenStore();
+    const lookupSpy = vi.spyOn(rawStore, "lookupToken");
+    const store = createCachedModelBrokerTokenStore(rawStore, { ttlMs: 30_000, now: () => clock });
+    const issued = await store.issueToken({
+      gatewayId: "shared-1",
+      ownerUid: "uid-alice",
+      provider: "anthropic",
+      secretName: "gateway-model-key-shared-1",
+      now: clock,
+    });
+
+    const app = createLlmBrokerApp({
+      rails: operatorRailRegistry(),
+      store,
+      usageStore: new InMemoryModelBrokerUsageStore(),
+      providerKeys: { anthropic: "sk-ant-test" },
+      fetchImpl: vi.fn(async () =>
+        new Response(
+          JSON.stringify({ id: "msg_rev_1", model: "claude-sonnet-4-6", usage: { input_tokens: 10, output_tokens: 2 } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      ) as unknown as typeof fetch,
+      now: () => clock,
+    });
+
+    await request(app)
+      .post("/v1/messages")
+      .buffer(true)
+      .set("x-api-key", issued.token)
+      .send({ model: "claude-sonnet-4-6", messages: [] })
+      .expect(200);
+    clock += 1_000;
+    await request(app)
+      .post("/v1/messages")
+      .buffer(true)
+      .set("x-api-key", issued.token)
+      .send({ model: "claude-sonnet-4-6", messages: [] })
+      .expect(200);
+    expect(lookupSpy).toHaveBeenCalledTimes(1);
+
+    clock += 1_000;
+    await store.revokeGatewayToken({
+      gatewayId: "shared-1",
+      ownerUid: "uid-alice",
+      provider: "anthropic",
+      secretName: "gateway-model-key-shared-1",
+      now: clock,
+    });
+
+    await request(app)
+      .post("/v1/messages")
+      .buffer(true)
+      .set("x-api-key", issued.token)
+      .send({ model: "claude-sonnet-4-6", messages: [] })
+      .expect(401);
+  });
+
+  it("keeps healthy sibling users on a shared pod IP unblocked during an invalid-token flood and isolates spoofed gateway prefixes per IP", async () => {
+    const clock = 30_000;
+    const rawStore = new InMemoryModelBrokerTokenStore();
+    const store = createCachedModelBrokerTokenStore(rawStore, { ttlMs: 30_000, now: () => clock });
+    const sibling = await store.issueToken({
+      gatewayId: "shared-1",
+      ownerUid: "uid-sibling",
+      provider: "anthropic",
+      secretName: "agent-model-token-shared-1-uid-sibling",
+      now: clock,
+    });
+
+    const app = createLlmBrokerApp({
+      rails: operatorRailRegistry(),
+      store,
+      usageStore: new InMemoryModelBrokerUsageStore(),
+      providerKeys: { anthropic: "sk-ant-test" },
+      fetchImpl: vi.fn(async () =>
+        new Response(
+          JSON.stringify({ id: `msg_sib_${Math.random()}`, model: "claude-sonnet-4-6", usage: { input_tokens: 10, output_tokens: 2 } }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        ),
+      ) as unknown as typeof fetch,
+      now: () => clock,
+      preAuthRateLimit: {
+        capacity: 10,
+        refillPerSecond: 1,
+        invalidCapacity: 2,
+        invalidRefillPerSecond: 0.1,
+      },
+    });
+    app.set("trust proxy", true);
+
+    await request(app)
+      .post("/v1/messages")
+      .set("x-forwarded-for", "10.0.0.5")
+      .set("x-api-key", sibling.token)
+      .send({ model: "claude-sonnet-4-6", messages: [] })
+      .expect(200);
+
+    await request(app)
+      .post("/v1/messages")
+      .set("x-forwarded-for", "10.0.0.5")
+      .set("x-api-key", "ogk_shared-1_revoked_1")
+      .send({ model: "claude-sonnet-4-6", messages: [] })
+      .expect(401);
+    await request(app)
+      .post("/v1/messages")
+      .set("x-forwarded-for", "10.0.0.5")
+      .set("x-api-key", "ogk_shared-1_revoked_2")
+      .send({ model: "claude-sonnet-4-6", messages: [] })
+      .expect(401);
+
+    await request(app)
+      .post("/v1/messages")
+      .set("x-forwarded-for", "10.0.0.5")
+      .set("x-api-key", "ogk_shared-1_revoked_3")
+      .send({ model: "claude-sonnet-4-6", messages: [] })
+      .expect(429);
+
+    await request(app)
+      .post("/v1/messages")
+      .set("x-forwarded-for", "10.0.0.5")
+      .set("x-api-key", sibling.token)
+      .send({ model: "claude-sonnet-4-6", messages: [] })
+      .expect(200);
+
+    for (let i = 0; i < 10; i++) {
+      await request(app)
+        .post("/v1/messages")
+        .set("x-forwarded-for", "203.0.113.9")
+        .set("x-api-key", `ogk_shared-1_spoof_${i}`)
+        .send({ model: "claude-sonnet-4-6", messages: [] });
+    }
+
+    await request(app)
+      .post("/v1/messages")
+      .set("x-forwarded-for", "10.0.0.5")
+      .set("x-api-key", sibling.token)
+      .send({ model: "claude-sonnet-4-6", messages: [] })
+      .expect(200);
   });
 });

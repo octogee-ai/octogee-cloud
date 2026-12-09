@@ -10,6 +10,7 @@ import {
   estimateModelBrokerCost,
   windowOwnerKey,
   type AnthropicCacheWriteTtl,
+  type BalanceLedgerRef,
   type ModelBrokerUsageStore,
 } from "./usage.js";
 import { readPlatformSpendState } from "./usage-allowance.js";
@@ -112,10 +113,15 @@ export function estimateRequestReservationUsd(
   }
 }
 
+function balanceHoldKey(ref: BalanceLedgerRef): string {
+  return `${ref.collection}/${ref.ownerUid}`;
+}
+
 export interface InFlightSpendReservation {
   readonly ownerKey: string;
   readonly amountUsd: number;
   readonly fundedBudgetLedgerKey: string | null;
+  readonly balanceKey: string | null;
   release(): void;
 }
 
@@ -123,11 +129,13 @@ export interface ReserveInFlightSpendInput {
   ownerKey: string;
   amountUsd: number;
   fundedBudgetLedgerKey?: string | null;
+  balanceDebit?: BalanceLedgerRef | null;
 }
 
 export class InFlightSpendReservationTracker {
   private readonly ownerHolds = new Map<string, number>();
   private readonly fundedHolds = new Map<string, number>();
+  private readonly balanceHolds = new Map<string, number>();
   private readonly ownerChains = new Map<string, Promise<void>>();
 
   async runSerialized<T>(ownerKey: string, task: () => Promise<T>): Promise<T> {
@@ -157,11 +165,18 @@ export class InFlightSpendReservationTracker {
     return this.fundedHolds.get(ledgerKey) ?? 0;
   }
 
+  reservedBalanceUsd(ref: BalanceLedgerRef): number {
+    return this.balanceHolds.get(balanceHoldKey(ref)) ?? 0;
+  }
+
   reserve(input: ReserveInFlightSpendInput): InFlightSpendReservation {
     const amountUsd = Number.isFinite(input.amountUsd) && input.amountUsd > 0 ? input.amountUsd : 0;
     const fundedBudgetLedgerKey = input.fundedBudgetLedgerKey ?? null;
+    const balanceKey = input.balanceDebit ? balanceHoldKey(input.balanceDebit) : null;
     if (amountUsd > 0) {
-      if (fundedBudgetLedgerKey) {
+      if (balanceKey) {
+        this.balanceHolds.set(balanceKey, (this.balanceHolds.get(balanceKey) ?? 0) + amountUsd);
+      } else if (fundedBudgetLedgerKey) {
         this.fundedHolds.set(
           fundedBudgetLedgerKey,
           (this.fundedHolds.get(fundedBudgetLedgerKey) ?? 0) + amountUsd,
@@ -178,10 +193,13 @@ export class InFlightSpendReservationTracker {
       ownerKey: input.ownerKey,
       amountUsd,
       fundedBudgetLedgerKey,
+      balanceKey,
       release: () => {
         if (released || amountUsd <= 0) return;
         released = true;
-        if (fundedBudgetLedgerKey) {
+        if (balanceKey) {
+          this.decrement(this.balanceHolds, balanceKey, amountUsd);
+        } else if (fundedBudgetLedgerKey) {
           this.decrement(this.fundedHolds, fundedBudgetLedgerKey, amountUsd);
         } else {
           this.decrement(this.ownerHolds, input.ownerKey, amountUsd);
@@ -190,15 +208,27 @@ export class InFlightSpendReservationTracker {
     };
   }
 
-  wrapUsageStore(usageStore: ModelBrokerUsageStore | undefined): ModelBrokerUsageStore | undefined {
+  wrapUsageStore(
+    usageStore: ModelBrokerUsageStore | undefined,
+    projectedChargeUsd = 0,
+  ): ModelBrokerUsageStore | undefined {
     if (!usageStore) return undefined;
+    const projected =
+      Number.isFinite(projectedChargeUsd) && projectedChargeUsd > 0 ? projectedChargeUsd : 0;
     return {
       recordUsage: (input) => usageStore.recordUsage(input),
       ...(usageStore.reserveRateWindow
         ? { reserveRateWindow: (input) => usageStore.reserveRateWindow!(input) }
         : {}),
       ...(usageStore.readBalance
-        ? { readBalance: (ref) => usageStore.readBalance!(ref) }
+        ? {
+            readBalance: async (ref) => {
+              const balance = await usageStore.readBalance!(ref);
+              const held = this.reservedBalanceUsd(ref);
+              if (held <= 0) return balance;
+              return Math.max(0, balance - (held + projected));
+            },
+          }
         : {}),
       ...(usageStore.readWindowUsage
         ? {
@@ -206,10 +236,11 @@ export class InFlightSpendReservationTracker {
               const snapshot = await usageStore.readWindowUsage!(input);
               const held = this.reservedSpendUsd(windowOwnerKey(input));
               if (held <= 0) return snapshot;
+              const delta = held + projected;
               return {
                 ...snapshot,
-                costUsd: snapshot.costUsd + held,
-                chargeUsd: snapshot.chargeUsd + held,
+                costUsd: snapshot.costUsd + delta,
+                chargeUsd: snapshot.chargeUsd + delta,
               };
             },
           }
@@ -220,10 +251,11 @@ export class InFlightSpendReservationTracker {
               const snapshot = await usageStore.readWeekUsage!(input);
               const held = this.reservedSpendUsd(windowOwnerKey(input));
               if (held <= 0) return snapshot;
+              const delta = held + projected;
               return {
                 ...snapshot,
-                costUsd: snapshot.costUsd + held,
-                chargeUsd: snapshot.chargeUsd + held,
+                costUsd: snapshot.costUsd + delta,
+                chargeUsd: snapshot.chargeUsd + delta,
               };
             },
           }
@@ -237,7 +269,7 @@ export class InFlightSpendReservationTracker {
               if (held <= 0) return ledger;
               return {
                 ...ledger,
-                chargeUsd: ledger.chargeUsd + held,
+                chargeUsd: ledger.chargeUsd + held + projected,
               };
             },
           }

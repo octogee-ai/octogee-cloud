@@ -8,13 +8,11 @@ import type {
   ModelBrokerProviderKey,
   ModelBrokerProviderKeySource,
 } from "./provider-keys.js";
-import {
-  Sha256TtlLruCache,
-  hashModelBrokerToken,
-  type ModelBrokerProvider,
-  type ModelBrokerTokenLookup,
-  type ModelBrokerTokenRecord,
-  type ModelBrokerTokenStore,
+import type {
+  ModelBrokerProvider,
+  ModelBrokerTokenLookup,
+  ModelBrokerTokenRecord,
+  ModelBrokerTokenStore,
 } from "@octogee/core/model-broker/tokens";
 import type { FundedBudgetInterruptionHandler } from "@octogee/core/model-broker/budget";
 import {
@@ -42,7 +40,6 @@ import type { ResolvedHouseModel } from "@octogee/shared/types/platform-config";
 import {
   InFlightSpendReservationTracker,
   estimateRequestReservationUsd,
-  fundedBudgetProjectedDenial,
   spendWindowGate,
   type DegradeOutcome,
   type GateDecision,
@@ -82,7 +79,14 @@ export interface PreAuthRateLimitConfig {
 }
 
 export interface LlmBrokerAppDeps {
-  store: Pick<ModelBrokerTokenStore, "lookupToken">;
+  store: Pick<
+    ModelBrokerTokenStore,
+    | "lookupToken"
+    | "lookupTokenUncached"
+    | "hasValidCachedToken"
+    | "invalidateToken"
+    | "invalidateTokenHash"
+  >;
   usageStore?: ModelBrokerUsageStore;
   providerKeys: Partial<Record<ModelBrokerProvider, string | undefined>>;
   providerKeyResolver?: ModelBrokerProviderKeyResolver;
@@ -122,8 +126,6 @@ const PLATFORM_OPENAI_EMBEDDING_MODEL = "text-embedding-3-small";
 const DEFAULT_BODY_LIMIT = "32mb";
 const DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS = 120_000;
 const MAX_SSE_METERING_BUFFER_CHARS = 1_000_000;
-const DEFAULT_HOT_PATH_CACHE_TTL_MS = 30_000;
-const DEFAULT_HOT_PATH_CACHE_MAX_ENTRIES = 10_000;
 const DEFAULT_PRE_AUTH_CAPACITY = 300;
 const DEFAULT_PRE_AUTH_REFILL_PER_SECOND = 100;
 const DEFAULT_PRE_AUTH_INVALID_CAPACITY = 30;
@@ -991,7 +993,6 @@ interface PreflightGateInput {
   rail: ModelBrokerRail;
   source: ModelBrokerProviderKeySource;
   usageStore?: ModelBrokerUsageStore;
-  projectedChargeUsd: number;
   now: () => number;
   onMeteringError: (err: unknown) => void;
 }
@@ -1101,38 +1102,9 @@ async function degradeStateForGrant(
 ): Promise<DegradeOutcome> {
   const ctx = railGateContext(input);
   const railOutcome = await input.rail.gate(ctx, { spendWindowUsd, spendWeekUsd });
-  if (railOutcome) {
-    if (
-      railOutcome.kind === "state" &&
-      railOutcome.budgetFunded &&
-      input.grant.fundedBudget &&
-      input.projectedChargeUsd > 0
-    ) {
-      const ledger =
-        typeof railOutcome.budgetChargeUsd === "number" && Number.isFinite(railOutcome.budgetChargeUsd)
-          ? {
-              chargeUsd: railOutcome.budgetChargeUsd,
-              requestCount: 0,
-              totalTokens: 0,
-              updatedAt: input.now(),
-            }
-          : await input.usageStore?.readFundedBudgetLedger?.(input.grant.fundedBudget) ?? null;
-      if (ledger) {
-        const projectedDenial = fundedBudgetProjectedDenial(
-          input.grant.fundedBudget,
-          ledger,
-          input.projectedChargeUsd,
-          input.now(),
-        );
-        if (projectedDenial) {
-          return { kind: "denied", decision: projectedDenial };
-        }
-      }
-    }
-    return railOutcome;
-  }
+  if (railOutcome) return railOutcome;
   if (spendWindowUsd !== null || spendWeekUsd !== null) {
-    const spend = await spendWindowGate(ctx, spendWindowUsd, spendWeekUsd, input.projectedChargeUsd);
+    const spend = await spendWindowGate(ctx, spendWindowUsd, spendWeekUsd);
     if ("allowed" in spend) return { kind: "denied", decision: spend };
     if (spend.degrade && input.grant.policy.houseFallback === false) {
       return input.rail.budgetExhausted(ctx);
@@ -1248,7 +1220,10 @@ async function writeBufferedUpstreamResponse(
   metering?: MeteringContext,
   clientSignal?: AbortSignal,
 ): Promise<void> {
-  if (clientSignal?.aborted || res.destroyed) return;
+  if (clientSignal?.aborted || res.destroyed) {
+    await upstream.body?.cancel(clientSignal?.reason ?? new ClientDisconnectedError()).catch(() => undefined);
+    return;
+  }
   res.status(upstream.status);
   copyResponseHeaders(upstream, res);
   let text: string;
@@ -1282,7 +1257,10 @@ async function writeStreamingUpstreamResponse(
   metering?: MeteringContext,
   clientSignal?: AbortSignal,
 ): Promise<void> {
-  if (clientSignal?.aborted || res.destroyed) return;
+  if (clientSignal?.aborted || res.destroyed) {
+    await upstream.body?.cancel(clientSignal?.reason ?? new ClientDisconnectedError()).catch(() => undefined);
+    return;
+  }
   res.status(upstream.status);
   copyResponseHeaders(upstream, res);
   if (!upstream.body) {
@@ -1901,7 +1879,6 @@ interface BrokerRequestHandlerOptions {
   houseModels: Record<ModelBrokerProvider, string>;
   now: () => number;
   upstreamHeaderTimeoutMs: number;
-  tokenCache: Sha256TtlLruCache<ModelBrokerTokenRecord>;
   reservations: InFlightSpendReservationTracker;
   onInvalidToken: (req: Request) => void;
 }
@@ -1916,36 +1893,16 @@ interface ResolvedBrokerRequest {
   rail: ModelBrokerRail;
 }
 
-async function lookupBrokerTokenWithCache(
+async function lookupBrokerToken(
   deps: LlmBrokerAppDeps,
-  tokenCache: Sha256TtlLruCache<ModelBrokerTokenRecord>,
   rawToken: string,
   nowMs: number,
   bypassCache: boolean,
 ): Promise<ModelBrokerTokenLookup> {
-  if (!rawToken) return { outcome: "unknown" };
-  const tokenHash = hashModelBrokerToken(rawToken);
-  if (!bypassCache) {
-    const cached = tokenCache.getByHash(tokenHash, nowMs);
-    if (cached) {
-      if (cached.revoked) {
-        tokenCache.deleteByHash(tokenHash);
-        return { outcome: "revoked", record: cached };
-      }
-      if (cached.expiresAt !== null && cached.expiresAt <= nowMs) {
-        tokenCache.deleteByHash(tokenHash);
-        return { outcome: "expired", record: cached };
-      }
-      return { outcome: "valid", record: cached };
-    }
+  if (bypassCache && deps.store.lookupTokenUncached) {
+    return deps.store.lookupTokenUncached(rawToken, nowMs);
   }
-  const lookup = await deps.store.lookupToken(rawToken, nowMs);
-  if (lookup.outcome === "valid") {
-    if (!bypassCache) tokenCache.setByHash(tokenHash, lookup.record, nowMs);
-  } else {
-    tokenCache.deleteByHash(tokenHash);
-  }
-  return lookup;
+  return deps.store.lookupToken(rawToken, nowMs);
 }
 
 async function authorizeBrokerCredential(
@@ -1954,23 +1911,17 @@ async function authorizeBrokerCredential(
   res: ExpressResponse,
   now: () => number,
   options: {
-    tokenCache: Sha256TtlLruCache<ModelBrokerTokenRecord>;
     bypassCache: boolean;
     onInvalidToken?: (req: Request) => void;
   },
 ): Promise<ModelBrokerTokenRecord | null> {
   const rawToken = authToken(req);
   const nowMs = now();
-  const lookup = await lookupBrokerTokenWithCache(
-    deps,
-    options.tokenCache,
-    rawToken,
-    nowMs,
-    options.bypassCache,
-  );
+  const lookup = await lookupBrokerToken(deps, rawToken, nowMs, options.bypassCache);
   if (lookup.outcome !== "valid" || lookup.record.capped !== true) {
-    if (rawToken) options.tokenCache.deleteByHash(hashModelBrokerToken(rawToken));
+    if (rawToken) deps.store.invalidateToken?.(rawToken);
     if (lookup.outcome !== "unknown") {
+      deps.store.invalidateTokenHash?.(lookup.record.tokenHash);
       deps.resolveOwnerAccess?.invalidate?.(lookup.record.gatewayId, lookup.record.ownerUid);
       deps.providerKeyResolver?.invalidate?.(lookup.record.gatewayId, lookup.record.ownerUid);
     }
@@ -1980,22 +1931,17 @@ async function authorizeBrokerCredential(
   }
   const authorized = await authorizeBrokerOwner(deps, lookup.record, res, options.bypassCache);
   if (!authorized) {
-    options.tokenCache.deleteByHash(lookup.record.tokenHash);
+    deps.store.invalidateTokenHash?.(lookup.record.tokenHash);
     return null;
   }
   return authorized;
 }
 
-function authorizeBrokerCatalog(
-  deps: LlmBrokerAppDeps,
-  now: () => number,
-  tokenCache: Sha256TtlLruCache<ModelBrokerTokenRecord>,
-) {
+function authorizeBrokerCatalog(deps: LlmBrokerAppDeps, now: () => number) {
   return async (req: Request, res: ExpressResponse, next: NextFunction): Promise<void> => {
     res.setHeader("cache-control", "no-store");
     try {
       const record = await authorizeBrokerCredential(deps, req, res, now, {
-        tokenCache,
         bypassCache: true,
       });
       if (!record) return;
@@ -2012,11 +1958,7 @@ function authorizeBrokerCatalog(
   };
 }
 
-function createBrokerCatalogHandler(
-  deps: LlmBrokerAppDeps,
-  now: () => number,
-  tokenCache: Sha256TtlLruCache<ModelBrokerTokenRecord>,
-) {
+function createBrokerCatalogHandler(deps: LlmBrokerAppDeps, now: () => number) {
   return async (req: Request, res: ExpressResponse): Promise<void> => {
     const record: ModelBrokerTokenRecord = res.locals.catalogCredential;
     try {
@@ -2029,7 +1971,7 @@ function createBrokerCatalogHandler(
             bypassCache: true,
             onError: (error) => reportBrokerResolutionError(deps, error),
           });
-      if (!await authorizeBrokerCredential(deps, req, res, now, { tokenCache, bypassCache: true })) return;
+      if (!await authorizeBrokerCredential(deps, req, res, now, { bypassCache: true })) return;
       if (!configured) {
         res.status(503).json({ error: `${record.provider} upstream is not configured` });
         return;
@@ -2066,7 +2008,6 @@ async function resolveBrokerRequest(
     return null;
   }
   const record = await authorizeBrokerCredential(deps, req, res, now, {
-    tokenCache: options.tokenCache,
     bypassCache: false,
     onInvalidToken: options.onInvalidToken,
   });
@@ -2167,6 +2108,13 @@ function reservationForAllowedRequest(args: {
     gate: args.gate,
     ownerUid: args.record.ownerUid ?? null,
   });
+  if (meter.charge.balanceDebit) {
+    return args.reservations.reserve({
+      ownerKey: args.ownerKey,
+      amountUsd: args.projectedChargeUsd * meter.charge.priceMultiplier,
+      balanceDebit: meter.charge.balanceDebit,
+    });
+  }
   if (args.gate.budgetFunded && args.grant.fundedBudget) {
     return args.reservations.reserve({
       ownerKey: args.ownerKey,
@@ -2220,8 +2168,7 @@ function createBrokerRequestHandler(options: BrokerRequestHandlerOptions) {
           grant,
           rail: context.rail,
           source: providerKey.source,
-          usageStore: options.reservations.wrapUsageStore(deps.usageStore),
-          projectedChargeUsd,
+          usageStore: options.reservations.wrapUsageStore(deps.usageStore, projectedChargeUsd),
           now,
           onMeteringError: deps.onMeteringError ?? (() => undefined),
         });
@@ -2288,9 +2235,10 @@ function claimedGatewayPrefix(token: string): string | null {
 }
 
 function createPreAuthPostRateLimiter(
-  config: PreAuthRateLimitConfig | undefined,
+  deps: Pick<LlmBrokerAppDeps, "store" | "preAuthRateLimit">,
   now: () => number,
 ) {
+  const config = deps.preAuthRateLimit;
   const maxBuckets = config?.maxBuckets ?? DEFAULT_PRE_AUTH_MAX_BUCKETS;
   const ipRequestBucket = new BoundedTokenBucket({
     capacity: config?.capacity ?? DEFAULT_PRE_AUTH_CAPACITY,
@@ -2320,11 +2268,15 @@ function createPreAuthPostRateLimiter(
     }
     const nowMs = now();
     const ipKey = clientIpKey(req);
-    const invalidRetryAfter = invalidAuthBucket.retryAfterSeconds(ipKey, nowMs);
-    if (invalidRetryAfter !== null) {
-      res.setHeader("retry-after", String(invalidRetryAfter));
-      res.status(429).json({ error: "too many invalid broker authentication attempts" });
-      return;
+    const token = authToken(req);
+    const knownValidToken = token.length > 0 && deps.store.hasValidCachedToken?.(token, nowMs) === true;
+    if (!knownValidToken) {
+      const invalidRetryAfter = invalidAuthBucket.retryAfterSeconds(ipKey, nowMs);
+      if (invalidRetryAfter !== null) {
+        res.setHeader("retry-after", String(invalidRetryAfter));
+        res.status(429).json({ error: "too many invalid broker authentication attempts" });
+        return;
+      }
     }
     const ipDecision = ipRequestBucket.take(ipKey, nowMs);
     if (!ipDecision.allowed) {
@@ -2332,7 +2284,6 @@ function createPreAuthPostRateLimiter(
       res.status(429).json({ error: "model broker pre-auth rate limit exceeded" });
       return;
     }
-    const token = authToken(req);
     if (!token) {
       invalidAuthBucket.take(ipKey, nowMs);
       res.status(401).json({ error: "invalid broker token" });
@@ -2340,7 +2291,7 @@ function createPreAuthPostRateLimiter(
     }
     const gatewayPrefix = claimedGatewayPrefix(token);
     if (gatewayPrefix) {
-      const gwDecision = gatewayRequestBucket.take(`gw:${gatewayPrefix}`, nowMs);
+      const gwDecision = gatewayRequestBucket.take(`${ipKey}\0${gatewayPrefix}`, nowMs);
       if (!gwDecision.allowed) {
         res.setHeader("retry-after", String(gwDecision.retryAfterSeconds));
         res.status(429).json({ error: "model broker pre-auth rate limit exceeded" });
@@ -2406,13 +2357,8 @@ export function createLlmBrokerApp(deps: LlmBrokerAppDeps): express.Express {
   const now = deps.now ?? Date.now;
   const upstreamHeaderTimeoutMs =
     deps.upstreamHeaderTimeoutMs ?? DEFAULT_UPSTREAM_HEADER_TIMEOUT_MS;
-  const tokenCache = new Sha256TtlLruCache<ModelBrokerTokenRecord>({
-    ttlMs: deps.hotPathCacheTtlMs ?? DEFAULT_HOT_PATH_CACHE_TTL_MS,
-    maxEntries: deps.hotPathCacheMaxEntries ?? DEFAULT_HOT_PATH_CACHE_MAX_ENTRIES,
-    now,
-  });
   const reservations = deps.inFlightReservations ?? new InFlightSpendReservationTracker();
-  const preAuth = createPreAuthPostRateLimiter(deps.preAuthRateLimit, now);
+  const preAuth = createPreAuthPostRateLimiter(deps, now);
 
   app.disable("x-powered-by");
 
@@ -2434,14 +2380,14 @@ export function createLlmBrokerApp(deps: LlmBrokerAppDeps): express.Express {
     windowMs: 60_000, limit: 2400, standardHeaders: false, legacyHeaders: false,
     skipSuccessfulRequests: true,
     requestWasSuccessful: (_req, res) => Boolean(res.locals.catalogCredential),
-  }), authorizeBrokerCatalog(deps, now, tokenCache), rateLimit({
+  }), authorizeBrokerCatalog(deps, now), rateLimit({
     windowMs: 60_000, limit: 120, standardHeaders: "draft-7", legacyHeaders: false,
     keyGenerator: (_req, res) => {
       const record: ModelBrokerTokenRecord = res.locals.catalogCredential;
       return JSON.stringify([record.gatewayId, record.ownerUid]);
     },
     message: { error: "model catalog rate limit exceeded" },
-  }), createBrokerCatalogHandler(deps, now, tokenCache));
+  }), createBrokerCatalogHandler(deps, now));
 
   if (deps.controlRouter) {
     app.use("/v1", deps.controlRouter);
@@ -2459,7 +2405,6 @@ export function createLlmBrokerApp(deps: LlmBrokerAppDeps): express.Express {
       houseModels,
       now,
       upstreamHeaderTimeoutMs,
-      tokenCache,
       reservations,
       onInvalidToken: preAuth.recordInvalidToken,
     }),

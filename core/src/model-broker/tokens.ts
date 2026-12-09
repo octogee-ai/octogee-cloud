@@ -94,6 +94,10 @@ export interface ModelBrokerTokenStore {
   revokeGatewayToken(input: RevokeModelBrokerTokenInput): Promise<{ revoked: boolean }>;
   revokeOwnerGatewayTokens?(input: RevokeOwnerGatewayTokensInput): Promise<{ revokedCount: number }>;
   lookupToken(token: string, now?: number): Promise<ModelBrokerTokenLookup>;
+  lookupTokenUncached?(token: string, now?: number): Promise<ModelBrokerTokenLookup>;
+  hasValidCachedToken?(token: string, now?: number): boolean;
+  invalidateToken?(token: string): void;
+  invalidateTokenHash?(tokenHash: string): void;
 }
 
 export interface Sha256TtlLruCacheOptions {
@@ -503,6 +507,8 @@ export function createModelBrokerTokenStore(state: PlatformStateStore): ModelBro
 }
 
 export interface CachedModelBrokerTokenStore extends ModelBrokerTokenStore {
+  lookupTokenUncached(token: string, now?: number): Promise<ModelBrokerTokenLookup>;
+  hasValidCachedToken(token: string, now?: number): boolean;
   invalidateToken(token: string): void;
   invalidateTokenHash(tokenHash: string): void;
   invalidateOwner(ownerUid: string): void;
@@ -570,6 +576,31 @@ export function createCachedModelBrokerTokenStore(
         cache.deleteByHash(tokenHash);
       }
       return lookup;
+    },
+
+    async lookupTokenUncached(token, now = options.now?.() ?? Date.now()) {
+      if (!token) return { outcome: "unknown" };
+      const tokenHash = hashModelBrokerToken(token);
+      const lookup = await store.lookupToken(token, now);
+      if (lookup.outcome === "valid") {
+        cache.setByHash(tokenHash, lookup.record, now);
+      } else {
+        cache.deleteByHash(tokenHash);
+      }
+      return lookup;
+    },
+
+    hasValidCachedToken(token, now = options.now?.() ?? Date.now()) {
+      if (!token) return false;
+      const tokenHash = hashModelBrokerToken(token);
+      const cached = cache.getByHash(tokenHash, now);
+      if (!cached) return false;
+      const outcome = lookupOutcome(cached, now);
+      if (outcome.outcome !== "valid" || cached.capped !== true) {
+        cache.deleteByHash(tokenHash);
+        return false;
+      }
+      return true;
     },
 
     invalidateToken(token) {
