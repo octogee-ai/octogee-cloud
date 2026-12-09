@@ -49,6 +49,13 @@ it("embeds a verified cold file and leaves the source readable", async () => {
   expect(await fs.readFile(file)).toEqual(bytes);
 });
 
+it("rejects a changed cold file size before embedding any bytes", async () => {
+  await fs.writeFile(path.join(dir, "cold", cold.archive_name), "short");
+  query.mockResolvedValueOnce({ rows: [cold] }).mockResolvedValueOnce({ rows: [] });
+  await expect(checkpointColdTranscripts(root, "alice", "shared-durable-rebuild")).rejects.toThrow("size");
+  expect(query).toHaveBeenCalledTimes(2);
+});
+
 it("refuses a corrupt cold chunk before replacing any file reference", async () => {
   await fs.writeFile(path.join(dir, "cold", cold.archive_name), Buffer.alloc(bytes.length));
   query.mockResolvedValueOnce({ rows: [cold] }).mockResolvedValueOnce({ rows: [{ ...cold, chunk_index: 0 }] });

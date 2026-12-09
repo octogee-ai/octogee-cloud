@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { queryAgentStore, writeAgentStore } from "@octogee/core/agent-postgres";
@@ -23,13 +24,24 @@ async function readColdFile(root: string, agentId: string, row: ArchiveFile) {
   if (!/^[a-f0-9]{64}\.jsonl\.zst$/.test(row.archive_name)) throw new Error("Invalid cold transcript name");
   const file = path.join(root, "agents", agentId, "sessions", "cold", row.archive_name);
   await assertUserStorePath(root, file);
-  const stat = await fs.stat(file);
-  if (!stat.isFile() || stat.size !== Number(row.archive_bytes) || stat.size > 64 * 1024 * 1024) {
-    throw new Error("Invalid cold transcript size");
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== Number(row.archive_bytes) || stat.size > 64 * 1024 * 1024) {
+      throw new Error("Invalid cold transcript size or file type");
+    }
+    const bytes = Buffer.alloc(stat.size);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset, offset);
+      if (!bytesRead) throw new Error("Truncated cold transcript");
+      offset += bytesRead;
+    }
+    if (digest(bytes) !== row.archive_sha256) throw new Error("Cold transcript checksum mismatch");
+    return bytes;
+  } finally {
+    await handle.close();
   }
-  const bytes = await fs.readFile(file);
-  if (digest(bytes) !== row.archive_sha256) throw new Error("Cold transcript checksum mismatch");
-  return bytes;
 }
 
 // Use OpenClaw's portable embedded representation. Keep the original immutable
