@@ -70,6 +70,7 @@ export interface CleanWorkspaceAnchor {
   commit: string;
   remoteCommit: string;
   clean: true;
+  projectCommits?: Record<string, string>;
 }
 
 export type QuiesceMigrationResponse = QuiesceResponse & {
@@ -79,11 +80,13 @@ export type QuiesceMigrationResponse = QuiesceResponse & {
 export type FlushMigrationResponse = FlushGatewayResponse & {
   anchorOnly?: boolean;
   workspaceAnchorCommit?: string;
+  workspaceAnchorProjectCommits?: Record<string, string>;
 };
 
 export type TransferImportResponse = ImportResponse & {
   anchorOnly?: boolean;
   workspaceAnchorCommit?: string;
+  workspaceAnchorProjectCommits?: Record<string, string>;
 };
 
 export interface MigrationClient {
@@ -119,6 +122,7 @@ export interface MigrationClient {
     expectedSystemConfigCommit?: string;
     anchorOnly?: boolean;
     expectedWorkspaceCommit?: string;
+    expectedProjectCommits?: Record<string, string>;
   }): Promise<FlushMigrationResponse>;
 
   restoreTarget(opts: {
@@ -147,6 +151,7 @@ export interface MigrationClient {
     projectCheckoutScope?: FleetBrokerProjectCheckoutScope;
     anchorOnly?: boolean;
     workspaceAnchorCommit?: string;
+    workspaceAnchorProjectCommits?: Record<string, string>;
     reportImport?: (status: "running" | "done" | "failed", at: number) => Promise<void>;
   }): Promise<TransferImportResponse>;
 
@@ -656,6 +661,7 @@ export function createMigrationClient(deps: MigrationClientDeps): MigrationClien
       expectedSystemConfigCommit,
       anchorOnly,
       expectedWorkspaceCommit,
+      expectedProjectCommits,
     }) {
       const res = await postSignedJson<FlushMigrationResponse>({
         transportId: transportId ?? gatewayId,
@@ -669,6 +675,7 @@ export function createMigrationClient(deps: MigrationClientDeps): MigrationClien
           ...(expectedSystemConfigCommit ? { expectedSystemConfigCommit } : {}),
           ...(anchorOnly ? { anchorOnly: true } : {}),
           ...(expectedWorkspaceCommit ? { expectedWorkspaceCommit } : {}),
+          ...(expectedProjectCommits !== undefined ? { expectedProjectCommits } : {}),
         },
         timeoutMs: transferMs,
       });

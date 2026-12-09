@@ -118,7 +118,12 @@ liveRosterAgentIds?: () => Promise<ReadonlySet<string>>;
 procRoot?: string;
 inspectCleanWorkspaceAnchor?: (slug: string) => Promise<CleanWorkspaceAnchor | null>;
 readCleanSystemConfigCommit?: (slug: string) => Promise<string | null>;
-verifyTargetWorkspaceAnchor?: (slug: string, importDir: string, commit: string) => Promise<boolean>;
+verifyTargetWorkspaceAnchor?: (
+  slug: string,
+  importDir: string,
+  commit: string,
+  projectCommits: Record<string, string>,
+) => Promise<boolean>;
 }
 
 export async function pauseSystemConfigWatchForUser(

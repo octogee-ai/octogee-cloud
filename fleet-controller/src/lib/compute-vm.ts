@@ -897,12 +897,46 @@ export function createGatewayVmClient(deps: GatewayVmClientDeps): GatewayVmClien
     };
   }
 
-  async function attachWarmHomeDisk(instanceName: string, zone: string, ownerLabel: string, input: ClaimWarmStandbyInput): Promise<void> {
+  async function verifyExistingWarmHomeDiskOwner(zone: string, diskName: string, ownerLabel: string): Promise<void> {
+    const res = await deps.request({
+      url: `${base}/zones/${zone}/disks/${diskName}`,
+      method: "GET",
+    });
+    const disk = (res.data ?? {}) as { labels?: Record<string, string> };
+    if (disk.labels?.["octogee-owner-uid"] !== ownerLabel) {
+      throw new Error(`warm home disk ${diskName} belongs to another owner; refusing to attach`);
+    }
+  }
+
+  async function deleteCreatedWarmHomeDisk(zone: string, diskName: string): Promise<void> {
+    try {
+      const res = await deps.request({
+        url: `${base}/zones/${zone}/disks/${diskName}`,
+        method: "DELETE",
+      });
+      if (res.status !== 404 && res.data) {
+        await waitForOperation(zone, res.data as ComputeOperation, `delete home disk ${diskName}`);
+      }
+    } catch (err) {
+      if (statusOf(err) === 404) return;
+      deps.log(`[gateway-vm] ⚠ failed to delete unattached home disk ${diskName}: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function attachWarmHomeDisk(
+    instanceName: string,
+    zone: string,
+    gatewayId: string,
+    ownerLabel: string,
+    input: ClaimWarmStandbyInput,
+  ): Promise<void> {
     let source: string;
+    let createdDiskName: string | null = null;
     if (input.retainedHome) {
       source = input.retainedHome.source;
     } else {
-      const diskName = `${instanceName}-home`;
+      const diskName = `${gatewayId.toLowerCase()}-home`;
+      let existed = false;
       try {
         const created = await deps.request({
           url: `${base}/zones/${zone}/disks`,
@@ -914,20 +948,37 @@ export function createGatewayVmClient(deps: GatewayVmClientDeps): GatewayVmClien
             labels: { "octogee-owner-uid": ownerLabel, "octogee-storage": "customer-home" },
           },
         });
-        if (created.status !== 409) {
+        if (created.status === 409) {
+          existed = true;
+        } else {
           await waitForOperation(zone, (created.data ?? {}) as ComputeOperation, `create home disk ${diskName}`);
+          createdDiskName = diskName;
         }
       } catch (err) {
-        if (statusOf(err) !== 409) throw err;
+        if (statusOf(err) === 409) {
+          existed = true;
+        } else {
+          throw err;
+        }
+      }
+      if (existed) {
+        await verifyExistingWarmHomeDiskOwner(zone, diskName, ownerLabel);
       }
       source = `projects/${deps.projectId}/zones/${zone}/disks/${diskName}`;
     }
-    const attachRes = await deps.request({
-      url: `${base}/zones/${zone}/instances/${instanceName}/attachDisk`,
-      method: "POST",
-      body: { source, deviceName: VM_HOME_DISK_DEVICE_NAME, mode: "READ_WRITE", autoDelete: false },
-    });
-    await waitForOperation(zone, (attachRes.data ?? {}) as ComputeOperation, `attachDisk ${instanceName}`);
+    try {
+      const attachRes = await deps.request({
+        url: `${base}/zones/${zone}/instances/${instanceName}/attachDisk`,
+        method: "POST",
+        body: { source, deviceName: VM_HOME_DISK_DEVICE_NAME, mode: "READ_WRITE", autoDelete: false },
+      });
+      await waitForOperation(zone, (attachRes.data ?? {}) as ComputeOperation, `attachDisk ${instanceName}`);
+    } catch (err) {
+      if (createdDiskName) {
+        await deleteCreatedWarmHomeDisk(zone, createdDiskName);
+      }
+      throw err;
+    }
   }
 
   async function releaseFailedWarmClaim(instanceName: string, zone: string, ownerUid: string): Promise<void> {
@@ -964,7 +1015,8 @@ export function createGatewayVmClient(deps: GatewayVmClientDeps): GatewayVmClien
   async function claimWarmStandby(input: ClaimWarmStandbyInput): Promise<GatewayVmDescription | null> {
     const ownerLabel = input.labels["octogee-owner-uid"];
     const ownerUid = input.metadata["octogee-owner-uid"] ?? ownerLabel;
-    if (!ownerLabel || !ownerUid || !nonEmpty(input.metadata[GATEWAY_ID_METADATA_KEY]) || !nonEmpty(input.metadata["octogee-api-url"])) {
+    const gatewayId = nonEmpty(input.metadata[GATEWAY_ID_METADATA_KEY]);
+    if (!ownerLabel || !ownerUid || !gatewayId || !nonEmpty(input.metadata["octogee-api-url"])) {
       return null;
     }
     const candidates = (await listWarmStandby({
@@ -998,7 +1050,7 @@ export function createGatewayVmClient(deps: GatewayVmClientDeps): GatewayVmClien
         throw err;
       }
       try {
-        await attachWarmHomeDisk(candidate.name, candidate.zone, ownerLabel, input);
+        await attachWarmHomeDisk(candidate.name, candidate.zone, gatewayId, ownerLabel, input);
       } catch (err) {
         await releaseFailedWarmClaim(candidate.name, candidate.zone, ownerUid);
         throw err;

@@ -568,7 +568,12 @@ export function createRsyncMigrationTransfer(
       );
       await assertTransferClaim(deps.store, claimed);
       const anchorRequested = mode === "final" && input.anchorOnly === true && typeof input.workspaceAnchorCommit === "string" && input.workspaceAnchorCommit.length > 0;
-      const pushBody: PushRsyncStateRequestBody & { anchorOnly?: true; workspaceAnchorCommit?: string } = {
+      const expectedProjectCommits = input.workspaceAnchorProjectCommits;
+      const pushBody: PushRsyncStateRequestBody & {
+        anchorOnly?: true;
+        workspaceAnchorCommit?: string;
+        workspaceAnchorProjectCommits?: Record<string, string>;
+      } = {
         migrationId: input.migrationId,
         slug: input.slug,
         rpcPhase: "push-rsync-state",
@@ -579,7 +584,13 @@ export function createRsyncMigrationTransfer(
         transferUser: MIGRATION_TRANSFER_USER,
         transferKey,
         includeActivationManifest: input.includeActivationManifest,
-        ...(anchorRequested ? { anchorOnly: true as const, workspaceAnchorCommit: input.workspaceAnchorCommit } : {}),
+        ...(anchorRequested
+          ? {
+            anchorOnly: true as const,
+            workspaceAnchorCommit: input.workspaceAnchorCommit,
+            ...(expectedProjectCommits !== undefined ? { workspaceAnchorProjectCommits: expectedProjectCommits } : {}),
+          }
+          : {}),
       };
       const pushed = await measure("source-export-and-transfer", input.fromGatewayId, () => control<TransferImportResponse>({
         transportId: fromTransportId,
@@ -588,7 +599,14 @@ export function createRsyncMigrationTransfer(
         migrationId: input.migrationId,
         body: pushBody as unknown as Record<string, unknown>,
       }));
-      const finishAnchorOnly = anchorRequested && pushed.anchorOnly === true && pushed.workspaceAnchorCommit === input.workspaceAnchorCommit;
+      const pushedProjects = pushed.workspaceAnchorProjectCommits ?? {};
+      const requestedProjects = expectedProjectCommits ?? {};
+      const projectCommitsMatch = Object.keys(pushedProjects).length === Object.keys(requestedProjects).length &&
+        Object.keys(requestedProjects).every((key) => pushedProjects[key] === requestedProjects[key]);
+      const finishAnchorOnly = anchorRequested &&
+        pushed.anchorOnly === true &&
+        pushed.workspaceAnchorCommit === input.workspaceAnchorCommit &&
+        projectCommitsMatch;
       await assertTransferClaim(deps.store, claimed);
       if (mode === "final" && deps.prepareAgentStores) {
         await measure("target-agent-store-handoff", input.toGatewayId, () => deps.prepareAgentStores!(input.toGatewayId, input.slug));
@@ -605,8 +623,18 @@ export function createRsyncMigrationTransfer(
           rpcPhase: "finish-rsync-import",
           mode,
           ...(input.preserveSource ? { preserveSource: true as const, loadStrategy: "expedited" as const } : {}),
-          ...(finishAnchorOnly ? { anchorOnly: true as const, workspaceAnchorCommit: input.workspaceAnchorCommit } : {}),
-        } satisfies FinishRsyncImportRequestBody & { anchorOnly?: true; workspaceAnchorCommit?: string },
+          ...(finishAnchorOnly
+            ? {
+              anchorOnly: true as const,
+              workspaceAnchorCommit: input.workspaceAnchorCommit,
+              ...(expectedProjectCommits !== undefined ? { workspaceAnchorProjectCommits: expectedProjectCommits } : {}),
+            }
+            : {}),
+        } satisfies FinishRsyncImportRequestBody & {
+          anchorOnly?: true;
+          workspaceAnchorCommit?: string;
+          workspaceAnchorProjectCommits?: Record<string, string>;
+        },
         baseUrl: targetBaseUrl,
       }));
       if (mode === "final") {

@@ -67,7 +67,11 @@ import {
   assertLiveUserUnassigned,
 } from "./target-activation.js";
 import { deliverStagedImport } from "./staged-import.js";
-import { SYSTEM_CONFIG_COMMIT, verifyTargetWorkspaceAtAnchor } from "./workspace-anchor.js";
+import {
+  SYSTEM_CONFIG_COMMIT,
+  validProjectCommits,
+  verifyTargetWorkspaceAtAnchor,
+} from "./workspace-anchor.js";
 
 export function createTargetImportHoldWitnessHandler(deps: MigrationHandlerDeps) {
   const log = deps.log ?? provisionerLog;
@@ -350,7 +354,11 @@ function importCompletionBlocker(deps: MigrationHandlerDeps): string | null {
 export function createFinishRsyncImportHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
   return (req, res) => withLogContext({}, async () => {
-    const parsed = parseRsyncPhaseRequest<FinishRsyncImportRequestBody & { anchorOnly?: boolean; workspaceAnchorCommit?: string }>(
+    const parsed = parseRsyncPhaseRequest<FinishRsyncImportRequestBody & {
+      anchorOnly?: boolean;
+      workspaceAnchorCommit?: string;
+      workspaceAnchorProjectCommits?: Record<string, string>;
+    }>(
       req,
       res,
       deps,
@@ -398,10 +406,13 @@ export function createFinishRsyncImportHandler(deps: MigrationHandlerDeps): Requ
       const anchorOnly = mode === "final" && body.anchorOnly === true;
       if (anchorOnly) {
         const expectedCommit = body.workspaceAnchorCommit;
-        const matched = typeof expectedCommit === "string" && SYSTEM_CONFIG_COMMIT.test(expectedCommit)
+        const expectedProjectCommits = validProjectCommits(body.workspaceAnchorProjectCommits);
+        const matched = typeof expectedCommit === "string" &&
+          SYSTEM_CONFIG_COMMIT.test(expectedCommit) &&
+          expectedProjectCommits !== undefined
           ? await (deps.verifyTargetWorkspaceAnchor
-            ? deps.verifyTargetWorkspaceAnchor(body.slug, session.importDir, expectedCommit)
-            : verifyTargetWorkspaceAtAnchor(body.slug, session.importDir, expectedCommit))
+            ? deps.verifyTargetWorkspaceAnchor(body.slug, session.importDir, expectedCommit, expectedProjectCommits)
+            : verifyTargetWorkspaceAtAnchor(body.slug, session.importDir, expectedCommit, expectedProjectCommits))
           : false;
         if (!matched) {
           log(`[migration-rsync] 🔴 finish-import migrationId=${body.migrationId} slug=${body.slug}: workspace anchor mismatch`, { status: "failed" });

@@ -45,10 +45,40 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function validProjectCommits(value: unknown): Record<string, string> | undefined {
+  if (value === undefined) return {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [name, commit] of Object.entries(value as Record<string, unknown>)) {
+    if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\\")) return undefined;
+    if (typeof commit !== "string" || !SYSTEM_CONFIG_COMMIT.test(commit)) return undefined;
+    out[name] = commit;
+  }
+  return out;
+}
+
+function sameProjectCommits(left: Record<string, string>, right: Record<string, string>): boolean {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every((key) => left[key] === right[key]);
+}
+
 export function verifiedCleanWorkspaceAnchor(anchor: CleanWorkspaceAnchor | undefined): string | undefined {
   if (!anchor || anchor.clean !== true) return undefined;
   if (!SYSTEM_CONFIG_COMMIT.test(anchor.commit) || anchor.commit !== anchor.remoteCommit) return undefined;
+  if (!validProjectCommits(anchor.projectCommits)) return undefined;
   return anchor.commit;
+}
+
+function verifiedCleanWorkspaceAnchorDetails(
+  anchor: CleanWorkspaceAnchor | undefined,
+): { commit: string; projectCommits: Record<string, string> } | undefined {
+  const commit = verifiedCleanWorkspaceAnchor(anchor);
+  if (!commit) return undefined;
+  const projectCommits = validProjectCommits(anchor?.projectCommits);
+  if (!projectCommits) return undefined;
+  return { commit, projectCommits };
 }
 
 function isAnchorMismatchFallbackError(error: unknown): boolean {
@@ -235,6 +265,7 @@ export interface UserMigrationV2CutoverFence {
 
 export type UserMigrationV2ExecutionState = UserMigrationV2State & {
   cleanWorkspaceAnchorCommit?: string;
+  cleanWorkspaceAnchorProjectCommits?: Record<string, string>;
 };
 
 function canonicalJsonValue(value: unknown): unknown {
@@ -366,7 +397,12 @@ async function transferFinalWithAnchorFallback(
   } catch (error) {
     if (!isAnchorMismatchFallbackError(error)) throw error;
     log(`[user-migration-v2] anchor-only final transfer fell back to full delta migrationId=${request.migrationId} slug=${request.slug}: ${errorText(error)}`);
-    const { anchorOnly: _anchorOnly, workspaceAnchorCommit: _commit, ...fullDelta } = request;
+    const {
+      anchorOnly: _anchorOnly,
+      workspaceAnchorCommit: _commit,
+      workspaceAnchorProjectCommits: _projectCommits,
+      ...fullDelta
+    } = request;
     await client.transferState(fullDelta);
   }
 }
@@ -428,23 +464,41 @@ async function advanceSourceQuiescence(
     }
     throw error;
   }
-  const anchorCommit = verifiedCleanWorkspaceAnchor(quiesced.cleanWorkspaceAnchor);
+  const anchor = verifiedCleanWorkspaceAnchorDetails(quiesced.cleanWorkspaceAnchor);
   const flush = await deps.client.flushGateway({
     migrationId: state.migrationId,
     gatewayId: state.sourceGatewayId,
     transportId: state.sourceGatewayId,
     slug: state.slug,
     reason: "migration-final",
-    ...(anchorCommit ? { anchorOnly: true, expectedWorkspaceCommit: anchorCommit } : {}),
+    ...(anchor
+      ? {
+        anchorOnly: true,
+        expectedWorkspaceCommit: anchor.commit,
+        ...(Object.keys(anchor.projectCommits).length > 0 ? { expectedProjectCommits: anchor.projectCommits } : {}),
+      }
+      : {}),
   });
-  const confirmedAnchor = anchorCommit && flush.anchorOnly === true && flush.workspaceAnchorCommit === anchorCommit
-    ? anchorCommit
+  const flushedProjects = validProjectCommits(flush.workspaceAnchorProjectCommits);
+  const confirmedAnchor = anchor &&
+    flush.anchorOnly === true &&
+    flush.workspaceAnchorCommit === anchor.commit &&
+    flushedProjects !== undefined &&
+    sameProjectCommits(flushedProjects, anchor.projectCommits)
+    ? anchor
     : undefined;
   return {
     ...state,
     phase: "sourceQuiesced",
     sourceSystemConfigCommit: acceptedSystemConfigCommit(flush.systemConfigCommit),
-    ...(confirmedAnchor ? { cleanWorkspaceAnchorCommit: confirmedAnchor } : {}),
+    ...(confirmedAnchor
+      ? {
+        cleanWorkspaceAnchorCommit: confirmedAnchor.commit,
+        ...(Object.keys(confirmedAnchor.projectCommits).length > 0
+          ? { cleanWorkspaceAnchorProjectCommits: confirmedAnchor.projectCommits }
+          : {}),
+      }
+      : {}),
   };
 }
 
@@ -470,7 +524,13 @@ async function advanceForward(
         mode: "final",
         includeActivationManifest: true,
         ...(state.cleanWorkspaceAnchorCommit
-          ? { anchorOnly: true, workspaceAnchorCommit: state.cleanWorkspaceAnchorCommit }
+          ? {
+            anchorOnly: true,
+            workspaceAnchorCommit: state.cleanWorkspaceAnchorCommit,
+            ...(state.cleanWorkspaceAnchorProjectCommits
+              ? { workspaceAnchorProjectCommits: state.cleanWorkspaceAnchorProjectCommits }
+              : {}),
+          }
           : {}),
       }, deps.log);
       await deps.setMigrationPhase?.("activating");
@@ -809,6 +869,7 @@ interface UnifiedExecution {
   schedules: ScheduleTransferState;
   systemConfig: SystemConfigConvergence;
   cleanWorkspaceAnchorCommit?: string;
+  cleanWorkspaceAnchorProjectCommits?: Record<string, string>;
   phase: UserMigrationV2Phase;
   sourceFlushed: boolean;
   forwardOnly: boolean;
@@ -1045,7 +1106,11 @@ async function runNextUnifiedPhase(execution: UnifiedExecution): Promise<UserMig
             gatewayId: input.fromGatewayId,
             slug: input.slug,
           });
-          execution.cleanWorkspaceAnchorCommit = verifiedCleanWorkspaceAnchor(quiesced.cleanWorkspaceAnchor);
+          const anchor = verifiedCleanWorkspaceAnchorDetails(quiesced.cleanWorkspaceAnchor);
+          execution.cleanWorkspaceAnchorCommit = anchor?.commit;
+          execution.cleanWorkspaceAnchorProjectCommits = anchor && Object.keys(anchor.projectCommits).length > 0
+            ? anchor.projectCommits
+            : undefined;
           if (execution.crossGateway) {
             await snapshotSchedules(deps, {
               migrationId: input.migrationId,
@@ -1059,16 +1124,32 @@ async function runNextUnifiedPhase(execution: UnifiedExecution): Promise<UserMig
       }
       return runUnifiedStep(execution, FLUSH_SOURCE, "sourceQuiesced", async () => {
         const anchorCommit = execution.cleanWorkspaceAnchorCommit;
+        const anchorProjects = execution.cleanWorkspaceAnchorProjectCommits ?? {};
         const flush = await deps.client.flushGateway({
           migrationId: input.migrationId,
           gatewayId: input.fromGatewayId,
           slug: input.slug,
           reason: "migration-final",
-          ...(anchorCommit ? { anchorOnly: true, expectedWorkspaceCommit: anchorCommit } : {}),
+          ...(anchorCommit
+            ? {
+              anchorOnly: true,
+              expectedWorkspaceCommit: anchorCommit,
+              ...(Object.keys(anchorProjects).length > 0 ? { expectedProjectCommits: anchorProjects } : {}),
+            }
+            : {}),
         });
         execution.systemConfig.sourceCommit = flush.systemConfigCommit;
-        execution.cleanWorkspaceAnchorCommit = anchorCommit && flush.anchorOnly === true && flush.workspaceAnchorCommit === anchorCommit
-          ? anchorCommit
+        const flushedProjects = validProjectCommits(flush.workspaceAnchorProjectCommits);
+        const anchorConfirmed = Boolean(
+          anchorCommit &&
+          flush.anchorOnly === true &&
+          flush.workspaceAnchorCommit === anchorCommit &&
+          flushedProjects !== undefined &&
+          sameProjectCommits(flushedProjects, anchorProjects),
+        );
+        execution.cleanWorkspaceAnchorCommit = anchorConfirmed ? anchorCommit : undefined;
+        execution.cleanWorkspaceAnchorProjectCommits = anchorConfirmed && Object.keys(anchorProjects).length > 0
+          ? anchorProjects
           : undefined;
         execution.sourceFlushed = true;
       });
@@ -1092,7 +1173,13 @@ async function runNextUnifiedPhase(execution: UnifiedExecution): Promise<UserMig
           projectCheckoutScope: input.projectCheckoutScope,
           ...(input.preserveSource ? { preserveSource: true as const } : {}),
           ...(execution.cleanWorkspaceAnchorCommit
-            ? { anchorOnly: true, workspaceAnchorCommit: execution.cleanWorkspaceAnchorCommit }
+            ? {
+              anchorOnly: true,
+              workspaceAnchorCommit: execution.cleanWorkspaceAnchorCommit,
+              ...(execution.cleanWorkspaceAnchorProjectCommits
+                ? { workspaceAnchorProjectCommits: execution.cleanWorkspaceAnchorProjectCommits }
+                : {}),
+            }
             : {}),
         }, deps.log);
         const transferAndImportMs = clock() - startedAt;

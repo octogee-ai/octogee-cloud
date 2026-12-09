@@ -174,6 +174,7 @@ describe("anchor-only fast quiesce", () => {
       commit: head,
       remoteCommit: head,
       clean: true,
+      projectCommits: {},
     });
   });
 
@@ -327,7 +328,7 @@ describe("anchor-only fast quiesce", () => {
     const okRes = mkResponse();
     await createFinishRsyncImportHandler(deps)(mkRequest(finishBody, migrationId), okRes.res, vi.fn());
     expect(okRes.getStatus()).toBe(200);
-    expect(verifyTargetWorkspaceAnchor).toHaveBeenCalledWith("chris", importDir, anchorCommit);
+    expect(verifyTargetWorkspaceAnchor).toHaveBeenCalledWith("chris", importDir, anchorCommit, {});
     expect(await fs.readFile(path.join(importDir, "customers/chris/README.md"), "utf8")).toBe("pre-synced\n");
 
     const mismatchId = "anchor-finish-2";
@@ -340,5 +341,140 @@ describe("anchor-only fast quiesce", () => {
     await createFinishRsyncImportHandler(deps)(mkRequest(fin2, mismatchId), failRes.res, vi.fn());
     expect(failRes.getStatus()).toBe(409);
     expect(failRes.getBody()).toMatchObject({ error: "workspace anchor mismatch" });
+  });
+
+  it("returns null on unsynced .blobs/ or gitignored workspace artifacts while allowing .system/", async () => {
+    const { workspaceDir: workspace } = await initSyncedRepo();
+    await fs.writeFile(path.join(workspace, ".gitignore"), ".system/\n.blobs/\nprojects/\n*.local\n");
+    await execGit(workspace, ["add", ".gitignore"]);
+    await execGit(workspace, ["commit", "-m", "gitignore"]);
+    await execGit(workspace, ["push", "origin", "main"]);
+
+    await fs.mkdir(path.join(workspace, ".system"), { recursive: true });
+    await fs.writeFile(path.join(workspace, ".system/state.json"), "{}\n");
+    const withSystemOnly = await inspectCleanWorkspaceAnchor(workspace);
+    expect(withSystemOnly).not.toBeNull();
+
+    await fs.mkdir(path.join(workspace, ".blobs"), { recursive: true });
+    await fs.writeFile(path.join(workspace, ".blobs/photo.png"), "binary-blob");
+    expect(await inspectCleanWorkspaceAnchor(workspace)).toBeNull();
+    await fs.rm(path.join(workspace, ".blobs/photo.png"));
+
+    await fs.writeFile(path.join(workspace, "scratch.local"), "ignored-user-artifact\n");
+    expect(await inspectCleanWorkspaceAnchor(workspace)).toBeNull();
+    await fs.rm(path.join(workspace, "scratch.local"));
+
+    expect(await inspectCleanWorkspaceAnchor(workspace)).not.toBeNull();
+  });
+
+  it("verifies target projects/* commits and directory set on anchor-only finish, rejecting stale or missing projects with 409", async () => {
+    const { workspaceDir: workspace, head: wsCommit } = await initSyncedRepo();
+    const { workspaceDir: projRepo, remoteDir: projRemote, head: projCommitV1 } = await initSyncedRepo();
+    await fs.writeFile(path.join(workspace, ".gitignore"), "projects/\n");
+    await execGit(workspace, ["add", ".gitignore"]);
+    await execGit(workspace, ["commit", "-m", "ignore projects"]);
+    await execGit(workspace, ["push", "origin", "main"]);
+    const syncedWsCommit = await execGit(workspace, ["rev-parse", "HEAD"]);
+    expect(syncedWsCommit).not.toBe(wsCommit);
+
+    await fs.mkdir(path.join(workspace, "projects"), { recursive: true });
+    await execGit(path.join(workspace, "projects"), ["clone", projRemote, "app"]);
+    const importDir = await fs.mkdtemp(path.join(os.tmpdir(), "anchor-target-proj-"));
+    tempRoots.push(importDir);
+    await fs.mkdir(path.join(importDir, "customers"), { recursive: true });
+    await fs.cp(workspace, path.join(importDir, "customers/chris"), { recursive: true });
+
+    await fs.writeFile(path.join(projRepo, "README.md"), "project v2\n");
+    await execGit(projRepo, ["add", "README.md"]);
+    await execGit(projRepo, ["commit", "-m", "v2"]);
+    await execGit(projRepo, ["push", "origin", "main"]);
+    await execGit(path.join(workspace, "projects/app"), ["pull", "--ff-only", "origin", "main"]);
+    const projCommitV2 = await execGit(path.join(workspace, "projects/app"), ["rev-parse", "HEAD"]);
+    expect(projCommitV2).not.toBe(projCommitV1);
+
+    const sourceAnchor = await inspectCleanWorkspaceAnchor(workspace);
+    expect(sourceAnchor).toEqual({
+      commit: syncedWsCommit,
+      remoteCommit: syncedWsCommit,
+      clean: true,
+      projectCommits: { app: projCommitV2 },
+    });
+
+    const deps = mkDeps({
+      adapter: mkAdapter({ isIsolatedGateway: undefined, prepareImportDir: vi.fn(async () => importDir) }),
+    });
+
+    const staleId = "anchor-proj-stale";
+    spawnMock.mockReturnValueOnce(mkFakeChild());
+    await createPrepareRsyncImportHandler(deps)(
+      mkRequest({ migrationId: staleId, slug: "chris", mode: "final", rpcPhase: "prepare-rsync-import", transferUser: "migration", transferKey: "b".repeat(64) }, staleId),
+      mkResponse().res,
+      vi.fn(),
+    );
+    const staleRes = mkResponse();
+    await createFinishRsyncImportHandler(deps)(
+      mkRequest({
+        migrationId: staleId,
+        slug: "chris",
+        mode: "final",
+        rpcPhase: "finish-rsync-import",
+        anchorOnly: true,
+        workspaceAnchorCommit: syncedWsCommit,
+        workspaceAnchorProjectCommits: { app: projCommitV2 },
+      }, staleId),
+      staleRes.res,
+      vi.fn(),
+    );
+    expect(staleRes.getStatus()).toBe(409);
+    expect(staleRes.getBody()).toMatchObject({ error: "workspace anchor mismatch" });
+
+    await execGit(path.join(importDir, "customers/chris/projects/app"), ["pull", "--ff-only", "origin", "main"]);
+    const okId = "anchor-proj-ok";
+    spawnMock.mockReturnValueOnce(mkFakeChild());
+    await createPrepareRsyncImportHandler(deps)(
+      mkRequest({ migrationId: okId, slug: "chris", mode: "final", rpcPhase: "prepare-rsync-import", transferUser: "migration", transferKey: "b".repeat(64) }, okId),
+      mkResponse().res,
+      vi.fn(),
+    );
+    spawnMock.mockImplementation(() => mkFakeChild({ exitCode: 0 }));
+    const okRes = mkResponse();
+    await createFinishRsyncImportHandler(deps)(
+      mkRequest({
+        migrationId: okId,
+        slug: "chris",
+        mode: "final",
+        rpcPhase: "finish-rsync-import",
+        anchorOnly: true,
+        workspaceAnchorCommit: syncedWsCommit,
+        workspaceAnchorProjectCommits: { app: projCommitV2 },
+      }, okId),
+      okRes.res,
+      vi.fn(),
+    );
+    expect(okRes.getStatus()).toBe(200);
+
+    const extraId = "anchor-proj-extra";
+    spawnMock.mockReturnValueOnce(mkFakeChild());
+    await createPrepareRsyncImportHandler(deps)(
+      mkRequest({ migrationId: extraId, slug: "chris", mode: "final", rpcPhase: "prepare-rsync-import", transferUser: "migration", transferKey: "b".repeat(64) }, extraId),
+      mkResponse().res,
+      vi.fn(),
+    );
+    const extraRes = mkResponse();
+    await createFinishRsyncImportHandler(deps)(
+      mkRequest({
+        migrationId: extraId,
+        slug: "chris",
+        mode: "final",
+        rpcPhase: "finish-rsync-import",
+        anchorOnly: true,
+        workspaceAnchorCommit: syncedWsCommit,
+        workspaceAnchorProjectCommits: {},
+      }, extraId),
+      extraRes.res,
+      vi.fn(),
+    );
+    expect(extraRes.getStatus()).toBe(409);
+    expect(extraRes.getBody()).toMatchObject({ error: "workspace anchor mismatch" });
   });
 });
