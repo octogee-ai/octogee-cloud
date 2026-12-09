@@ -327,6 +327,54 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 9 refresh
+
+OpenClaw `2026.12.6` was frozen at `3276e4c9262960703e50580b3e2546457b52667a`.
+Its push CI passed `security-fast` and skipped 41 jobs. The last successful
+scheduled full CI at selection used `442b2db488921f0a9fc4130ab9c07ddf9633fede`.
+[Exact-tip CI](https://github.com/openclaw/openclaw/actions/runs/48318852107) ·
+[Full CI](https://github.com/openclaw/openclaw/actions/runs/47672942747)
+
+The overlay at `1cafbc5bfaa0135650fb5d6cba3be88593004ee4` carries all 28 prior
+commits. The range-diff pairs 25 unchanged and three rebased commits, including
+the regenerated Gateway validators, config baselines, and worker inventory.
+Two follow-up commits narrow filesystem errors with the native helper and
+adapt the reload tests to the current ownership and plugin result contracts.
+The native reload diagnostic now provides the error stack and cause.
+[Overlay branch](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261209)
+
+The full package build used Node 24.22.2 and pnpm 12.15.0 with a frozen lockfile.
+Both archives identify the clean overlay HEAD. The native config and validator
+checks, 217 focused overlay tests, root tarball integrity check, all 25 patched
+npm controls, and 57 cloud packaging and Browser provenance tests passed.
+Gateway-edge Browser resources were generated from the same source. Production,
+script, and root test typechecks, lint, and the separate policy lane passed.
+The full format check flagged `src/gateway/server-methods/gateway-client-identity.ts`,
+which is byte-identical to the December 8 overlay.
+
+The package bucket and GitHub mirror were checked against both full hashes.
+[Prerelease](https://github.com/ceckert/openclaw/releases/tag/gateway-1cafbc5bfaa0-20261209)
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-28bc3fdf.tgz` | `1796827268133414` | `28bc3fdfa908ea2af457ac5626e5205493ec6b12ebdb27fa735ff9fa97003d0d` |
+| `openclaw-mattermost-eac0408a.tgz` | `1796827205058687` | `eac0408a91ddc14d811f4fee1f513dbb4b7d17cd351f326bfc6e203d6c1f5731` |
+
+Installer qualification passed. The installed OpenClaw, Codex, Parallel, and
+Mattermost packages match the overlay source. The staged and installed npm
+controls and the Linux AMD64 full plugin installer passed.
+[Installer qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/fcf0db6c-a327-402d-b766-ea0912396ed3)
+
+PostgreSQL 16 qualification passed for 15 routines, 19 triggers, and 326
+expressions. The catalog definitions match the previous pin. The retained-state
+roll from `e9c9cd30` passed under the restricted Gateway role. Cloud `core/`
+was rebuilt with the source-stamped catalog from generation `1796827680059711`.
+[PostgreSQL qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/d838902a-e794-4be1-b10d-b98d116ee44b)
+
+The separate workspace UI snapshot updates Browser and Computer resize handle
+highlighting and passes 163 focused product and island tests.
+[Workspace UI PR](https://github.com/octogee-ai/octogee/pull/6223)
+
 ### December 8 afternoon refresh
 
 OpenClaw `2026.12.5` was frozen at `19563fbf1a91d52a551698055a602a125b6ff91e`.
@@ -376,9 +424,10 @@ The separately tested workspace UI uses Solid 2.0.5.
 
 ### Retained failure diagnostics
 
-Two overlay commits make two failures name their own cause. They follow the
-Mattermost session title commit. The [November 27 refresh](#november-27-main-refresh)
-carries and packs them as the last two commits of `8a131c06e71e7832006c90e885a396aecd5c5774`.
+The [November 27 refresh](#november-27-main-refresh) carried two diagnostics in
+`8a131c06e71e7832006c90e885a396aecd5c5774`. The SQLite worker path diagnostic
+remains in the overlay. The December 9 source includes the reload error and
+cause diagnostic in native OpenClaw `8da9c4adf3e`.
 
 - **SQLite worker path.** A shared gateway's config reload failed with
   `SQLite worker database path must identify a regular file` and nothing else.
@@ -398,10 +447,9 @@ carries and packs them as the last two commits of `8a131c06e71e7832006c90e885a39
   its first line through `configReloadFailureLine` in
   `src/gateway/test-helpers.assertions.ts`.
 
-There is no native path: upstream raises both errors without the path or the
-stack, and no configuration or plugin API changes what core logs. A path can
-include the state directory and an agent id, which can carry a user's slug, so
-the line belongs in operator logs only.
+Native OpenClaw still omits the entry path from the SQLite error. The path
+can include the state directory and an agent id with a user slug, so the line
+belongs in operator logs only.
 
 After a recut, check the source and run the tests:
 
@@ -779,10 +827,9 @@ verify preserved agent identity, history, and source write refusal.
 ### Upstream contributions
 
 #189036, #191463, #193596, #193875 and #197425 are merged into the frozen
-upstream tip. Remaining contributions include #189418 for native direct-attempt
-steering, #186891 and #186893 for Mattermost parity, #193636 for the first
-accepted config baseline, #167431 for reload custody and #178755 for retained
-agent reattachment. #197010 was closed without merge.
+upstream tip. Open contributions include #186891 and #186893 for Mattermost parity, #193636
+for the first accepted config baseline, #167431 for reload custody, and #178755
+for retained agent reattachment. #189418 and #197010 closed without merge.
 
 ## Native CUA desktop discovery
 
