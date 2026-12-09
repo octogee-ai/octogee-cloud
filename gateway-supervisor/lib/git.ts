@@ -100,6 +100,76 @@ const SAFE_GITHUB_OWNER_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/u;
 const SAFE_GITHUB_REPO_RE = /^[A-Za-z0-9._-]{1,100}$/u;
 const GIT_BINARY = "/usr/bin/git";
 const DISABLED_EXECUTABLE = "/bin/false";
+export const DEFAULT_WORKSPACE_REPO_MAX_BYTES = 256 * 1024 * 1024;
+
+export function workspaceRepoMaxBytes(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.OCTOGEE_WORKSPACE_REPO_MAX_BYTES?.trim();
+  if (!raw) return DEFAULT_WORKSPACE_REPO_MAX_BYTES;
+  const parsed = Number(raw);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : DEFAULT_WORKSPACE_REPO_MAX_BYTES;
+}
+
+export function measureDirectoryBytesWithinLimit(
+  rootDir: string,
+  maxBytes: number,
+): { bytes: number; exceeded: boolean } {
+  const rootStat = fs.lstatSync(rootDir, { throwIfNoEntry: false });
+  if (!rootStat) return { bytes: 0, exceeded: false };
+  if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
+    return { bytes: rootStat.size, exceeded: rootStat.size > maxBytes };
+  }
+  let bytes = 0;
+  const stack = [rootDir];
+  while (stack.length > 0) {
+    const current = stack.pop()!;
+    for (const entry of fs.readdirSync(current, { withFileTypes: true })) {
+      const child = path.join(current, entry.name);
+      const stat = fs.lstatSync(child, { throwIfNoEntry: false });
+      if (!stat) continue;
+      if (stat.isSymbolicLink()) {
+        bytes += stat.size;
+        if (bytes > maxBytes) return { bytes, exceeded: true };
+        continue;
+      }
+      if (stat.isDirectory()) {
+        stack.push(child);
+        continue;
+      }
+      bytes += stat.size;
+      if (bytes > maxBytes) return { bytes, exceeded: true };
+    }
+  }
+  return { bytes, exceeded: false };
+}
+
+function enforceWorkspaceRepoSizeLimit(targetDir: string, label: string): boolean {
+  const limit = workspaceRepoMaxBytes();
+  const measured = measureDirectoryBytesWithinLimit(targetDir, limit);
+  if (!measured.exceeded) return true;
+  log(`⚠ [git] Refusing ${label} — repository size (${measured.bytes} bytes) exceeds limit (${limit} bytes)`);
+  return false;
+}
+
+function assertNonSymlinkDirectoryIfExists(dirPath: string): void {
+  const stat = fs.lstatSync(dirPath, { throwIfNoEntry: false });
+  if (stat && (stat.isSymbolicLink() || !stat.isDirectory())) {
+    throw new Error(`[git] refusing symlink or non-directory workspace path: ${dirPath}`);
+  }
+}
+
+function assertNonSymlinkUserWorkspacePaths(repoDir: string): void {
+  const identity = userGitIdentity(repoDir);
+  if (!identity) {
+    assertNonSymlinkDirectoryIfExists(repoDir);
+    return;
+  }
+  const customerDir = path.join(CUSTOMERS_DIR, identity.slug);
+  assertNonSymlinkDirectoryIfExists(customerDir);
+  if (path.resolve(repoDir) !== path.resolve(customerDir)) {
+    assertNonSymlinkDirectoryIfExists(path.join(customerDir, "projects"));
+    assertNonSymlinkDirectoryIfExists(repoDir);
+  }
+}
 
 interface UserGitIdentity {
   slug: string;
@@ -227,6 +297,7 @@ function writeCanonicalGitConfig(
     "\tfilemode = true",
     "\tbare = false",
     "\tlogallrefupdates = true",
+    "\tsymlinks = false",
     "[user]",
     `\temail = ${slug}@octogee.com`,
     `\tname = Octo (${slug})`,
@@ -382,6 +453,9 @@ function initializeFreshUserGit(
       "origin",
       "+refs/heads/*:refs/remotes/origin/*",
     ], deps.githubToken);
+    if (!enforceWorkspaceRepoSizeLimit(staging, `${identity.slug}/${identity.repoName}`)) {
+      throw new Error(`[git] repository pack size exceeds limit (${workspaceRepoMaxBytes()} bytes)`);
+    }
     const remoteHead = runFreshUserGit(
       repoDir,
       staging,
@@ -488,6 +562,7 @@ export function externalizeUserGitDir(
 ): string | null {
   const identity = userGitIdentity(repoDir);
   if (!identity) return null;
+  assertNonSymlinkUserWorkspacePaths(repoDir);
   fs.mkdirSync(repoDir, { recursive: true, mode: 0o700 });
   const target = identity.metadataDir;
   const localGit = path.join(repoDir, ".git");
@@ -814,6 +889,7 @@ export function gitExec(
 }
 
 const GIT_HARDENING_ARGS = [
+  "-c", "core.symlinks=false",
   "-c", "core.fsmonitor=false",
   "-c", "core.pager=cat",
   "-c", "core.hooksPath=/dev/null",
@@ -906,6 +982,7 @@ export function workspaceTreeState(repoDir: string): WorkspaceTreeState | null {
 }
 
 function restoreEmptiedWorkspaceTree(dest: string, slug: string): boolean | null {
+  assertNonSymlinkUserWorkspacePaths(dest);
   fs.mkdirSync(dest, { recursive: true, mode: 0o700 });
   const state = workspaceTreeState(dest);
   if (state === null) {
@@ -925,6 +1002,7 @@ const WORKSPACE_PROJECTS_ENTRY = "projects";
 
 export async function removePartialWorkspace(slug: string): Promise<void> {
   const dir = path.join(CUSTOMERS_DIR, slug);
+  assertNonSymlinkDirectoryIfExists(dir);
   let entries: fs.Dirent[];
   try {
     entries = await fs.promises.readdir(dir, { withFileTypes: true });
@@ -939,17 +1017,28 @@ export async function removePartialWorkspace(slug: string): Promise<void> {
 }
 
 function cloneWorkspaceIntoNewDir(dest: string, slug: string, remote: string, sshKey: string): boolean {
-  if (gitExec(path.dirname(dest), ["clone", remote, slug], sshKey) !== null) return true;
-  log(`⚠ [git] Clone failed for ${slug}`);
-  fs.rmSync(dest, { recursive: true, force: true });
-  return false;
+  assertNonSymlinkUserWorkspacePaths(dest);
+  if (gitExec(path.dirname(dest), ["clone", remote, slug], sshKey) === null) {
+    log(`⚠ [git] Clone failed for ${slug}`);
+    fs.rmSync(dest, { recursive: true, force: true });
+    return false;
+  }
+  if (!enforceWorkspaceRepoSizeLimit(dest, slug)) {
+    fs.rmSync(dest, { recursive: true, force: true });
+    return false;
+  }
+  return true;
 }
 
 function cloneWorkspaceIntoExistingDir(dest: string, slug: string, remote: string, sshKey: string): boolean {
+  assertNonSymlinkUserWorkspacePaths(dest);
   const staging = path.join(dest, `.workspace-clone-${randomUUID()}`);
   try {
     if (gitExec(dest, ["clone", remote, path.basename(staging)], sshKey) === null) {
       log(`⚠ [git] Clone failed for ${slug}`);
+      return false;
+    }
+    if (!enforceWorkspaceRepoSizeLimit(staging, slug)) {
       return false;
     }
     const entries = fs.readdirSync(staging).filter((entry) => entry !== ".git");
@@ -967,6 +1056,7 @@ function cloneWorkspaceIntoExistingDir(dest: string, slug: string, remote: strin
 
 export async function cloneWorkspaceRepo(slug: string, _repoUrl?: string): Promise<boolean> {
   const dest = path.join(CUSTOMERS_DIR, slug);
+  assertNonSymlinkUserWorkspacePaths(dest);
 
   if (repositoryMetadataExists(dest)) {
     if (restoreEmptiedWorkspaceTree(dest, slug) === null) return false;
@@ -1029,6 +1119,7 @@ export async function cloneProjectRepo(
 ): Promise<boolean> {
   const dest = path.join(CUSTOMERS_DIR, slug, "projects", projectSlug);
   const { giteaRepoId } = opts;
+  assertNonSymlinkUserWorkspacePaths(dest);
 
   if (repositoryMetadataExists(dest)) {
     if (!existingProjectGitDir(dest)) return recoverMissingProjectGitMetadata(slug, projectSlug, dest, giteaRepoName, opts);
@@ -1150,6 +1241,9 @@ async function refreshProjectCheckout(
     );
     if (run(["fetch", "--no-tags", "origin"]) === null) return false;
     const identity = userGitIdentity(dest);
+    if (identity && !enforceWorkspaceRepoSizeLimit(identity.metadataDir, `${slug}/${projectSlug}`)) {
+      return false;
+    }
     const source = identity && trustedUserGitSource(identity);
     const branch = source ? sourceBranch(source) : "main";
     const remoteMain = run(["for-each-ref", "--format=%(objectname)", `refs/remotes/origin/${branch}`]);
@@ -1247,6 +1341,7 @@ async function replaceProjectRepoCheckout(
   }
 
   const parent = path.dirname(dest);
+  assertNonSymlinkUserWorkspacePaths(dest);
   const staging = projectCloneStaging(parent, projectSlug);
   const clone = runGit(
     parent,
@@ -1254,7 +1349,7 @@ async function replaceProjectRepoCheckout(
     sshKey,
     opts.githubToken,
   );
-  if (clone === null) {
+  if (clone === null || !enforceWorkspaceRepoSizeLimit(staging, `${slug}/${projectSlug}`)) {
     fs.rmSync(staging, { recursive: true, force: true });
     return false;
   }
@@ -1488,6 +1583,10 @@ async function cloneGithubProjectViaBrokerCanonically(
     log(`⚠ [git] GitHub project clone broker failed for ${label}: ${errMessage(error)}`);
     return false;
   }
+  if (!enforceWorkspaceRepoSizeLimit(dest, label)) {
+    fs.rmSync(dest, { recursive: true, force: true });
+    return false;
+  }
   const localGit = path.join(dest, ".git");
   let localGitStat: fs.Stats;
   try {
@@ -1712,6 +1811,7 @@ function checkoutProjectRepo(checkout: ProjectCheckout): boolean {
     quarantineRoot,
   } = checkout;
   const parent = path.dirname(dest);
+  assertNonSymlinkUserWorkspacePaths(dest);
   fs.mkdirSync(parent, { recursive: true });
   const cloneDir = fs.existsSync(dest)
     ? projectCloneStaging(parent, projectSlug)
@@ -1720,6 +1820,10 @@ function checkoutProjectRepo(checkout: ProjectCheckout): boolean {
   const result = runGit(parent, ["clone", remoteUrl, cloneDir], sshKey, githubToken);
   if (result === null) {
     log(`⚠ [git] Clone failed for ${label}`);
+    fs.rmSync(cloneDir, { recursive: true, force: true });
+    return false;
+  }
+  if (!enforceWorkspaceRepoSizeLimit(cloneDir, label)) {
     fs.rmSync(cloneDir, { recursive: true, force: true });
     return false;
   }
@@ -1877,6 +1981,7 @@ export async function initWorkspaceRepo(
     prepareRepository: setRepoSshCommand,
   },
 ): Promise<string | null> {
+  assertNonSymlinkUserWorkspacePaths(defaultAgentDir);
   const org = workspaceGiteaOrg(slug);
   const repoName = workspaceRepoName();
 
@@ -1972,7 +2077,8 @@ export function listOnDiskUserSlugs(): string[] {
   if (!fs.existsSync(CUSTOMERS_DIR)) return [];
   return fs.readdirSync(CUSTOMERS_DIR).filter((d) => {
     try {
-      return fs.statSync(path.join(CUSTOMERS_DIR, d)).isDirectory();
+      const stat = fs.lstatSync(path.join(CUSTOMERS_DIR, d));
+      return !stat.isSymbolicLink() && stat.isDirectory();
     } catch {
       return false;
     }

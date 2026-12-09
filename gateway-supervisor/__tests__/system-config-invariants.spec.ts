@@ -111,6 +111,15 @@ describe("system config platform invariants", () => {
           "conversations_turn",
           "browser",
           "computer",
+          "gateway",
+          "plugins",
+          "secrets",
+          "apply_patch",
+          "code_execution",
+          "sessions",
+          "sessions_create",
+          "sessions_search",
+          "session_project",
         ],
         exec: { mode: "deny" },
         sessions: { visibility: "self" },
@@ -121,6 +130,7 @@ describe("system config platform invariants", () => {
         mcp: false,
         plugins: false,
         debug: false,
+        restart: false,
       },
     });
     expect((candidate.mcp as Record<string, unknown>)).not.toHaveProperty("servers");

@@ -329,3 +329,78 @@ describe("reassertUserTimeZoneLine", () => {
     )).not.toContain("USER.md");
   });
 });
+
+describe("context file symlink and temp-file containment", () => {
+  it("rejects a symlinked customerDir without reading or modifying its target", () => {
+    const victimDir = path.join(tmpRoot, "victim");
+    fs.mkdirSync(victimDir, { recursive: true });
+    fs.writeFileSync(path.join(victimDir, "AGENTS.md"), "victim agents\n", "utf-8");
+    fs.writeFileSync(path.join(victimDir, "USER.md"), "- **Timezone:** UTC\n", "utf-8");
+    const customersRoot = path.join(tmpRoot, "customers");
+    fs.mkdirSync(customersRoot, { recursive: true });
+    const symlinkDir = path.join(customersRoot, "mallory");
+    fs.symlinkSync(victimDir, symlinkDir);
+
+    expect(() => reassertConvergedContextFiles("mallory", symlinkDir, { planInputs: { tier: "pro" } }))
+      .toThrow(/symlink|directory/i);
+    expect(() => reassertUserTimeZoneLine(symlinkDir, "America/Chicago"))
+      .toThrow(/symlink|directory/i);
+    expect(fs.readFileSync(path.join(victimDir, "AGENTS.md"), "utf-8")).toBe("victim agents\n");
+    expect(fs.readFileSync(path.join(victimDir, "USER.md"), "utf-8")).toBe("- **Timezone:** UTC\n");
+  });
+
+  it("rejects a symlinked USER.md without reading or overwriting its target", () => {
+    const dir = customerDir("mallory");
+    const victim = path.join(tmpRoot, "openclaw.json");
+    fs.writeFileSync(victim, "- **Timezone:** UTC\nsecret-token\n", "utf-8");
+    fs.symlinkSync(victim, path.join(dir, "USER.md"));
+
+    expect(() => reassertUserTimeZoneLine(dir, "America/Chicago")).toThrow(/symbolic link|symlink|ELOOP/i);
+    expect(fs.readFileSync(victim, "utf-8")).toBe("- **Timezone:** UTC\nsecret-token\n");
+  });
+
+  it("rejects a symlinked converged context file without modifying its target", () => {
+    const dir = customerDir("mallory");
+    const victim = path.join(tmpRoot, "victim-agents.md");
+    fs.writeFileSync(victim, "victim content\n", "utf-8");
+    fs.symlinkSync(victim, path.join(dir, "AGENTS.md"));
+
+    expect(() => reassertConvergedContextFiles("mallory", dir, { planInputs: { tier: "pro" } }, { slug: "mallory" }))
+      .toThrow(/symbolic link|symlink|ELOOP/i);
+    expect(fs.readFileSync(victim, "utf-8")).toBe("victim content\n");
+  });
+
+  it("ignores a pre-planted AGENTS.md.tmp symlink by writing to an exclusive random temp file", () => {
+    const dir = customerDir("mallory");
+    const victim = path.join(tmpRoot, "openclaw.json");
+    fs.writeFileSync(victim, "{\"gateway\":{\"secret\":\"keep\"}}\n", "utf-8");
+    fs.symlinkSync(victim, path.join(dir, "AGENTS.md.tmp"));
+
+    const changed = reassertConvergedContextFiles("mallory", dir, { planInputs: { tier: "pro" } }, { slug: "mallory" });
+
+    expect(changed).toContain("AGENTS.md");
+    expect(fs.readFileSync(victim, "utf-8")).toBe("{\"gateway\":{\"secret\":\"keep\"}}\n");
+    expect(fs.readFileSync(path.join(dir, "AGENTS.md"), "utf-8")).toBe("# Default AGENTS for mallory\n");
+  });
+
+  it("rejects a symlinked removedFiles entry and leaves the target intact", () => {
+    const productResolver = userEntitlements();
+    installUserEntitlements({
+      ...productResolver,
+      contextFilePolicy: () => ({ templateKey: "default", removedFiles: ["HEARTBEAT.md"] }),
+    });
+    try {
+      const dir = customerDir("mallory");
+      const victim = path.join(tmpRoot, "victim-heartbeat.md");
+      fs.writeFileSync(victim, "do not delete\n", "utf-8");
+      fs.symlinkSync(victim, path.join(dir, "HEARTBEAT.md"));
+
+      expect(() => reassertConvergedContextFiles("mallory", dir, { planInputs: {} }, { slug: "mallory" }))
+        .toThrow(/symlink/i);
+      expect(fs.existsSync(victim)).toBe(true);
+      expect(fs.lstatSync(path.join(dir, "HEARTBEAT.md")).isSymbolicLink()).toBe(true);
+    } finally {
+      installUserEntitlements(productResolver);
+    }
+  });
+});

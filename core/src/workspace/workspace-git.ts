@@ -939,6 +939,7 @@ interface GitRunOk {
 }
 
 export const WORKSPACE_GIT_HARDENING_PINS: ReadonlyArray<string> = [
+  "-c", "core.symlinks=false",
   "-c", "core.fsmonitor=",
   "-c", "core.pager=cat",
   "-c", "core.hooksPath=/dev/null",
@@ -1281,6 +1282,7 @@ function unsafeConfigEntry(entries: readonly string[], expectedRemote: string | 
     if (!parsed) return MALFORMED_REPOSITORY;
     const { key, value } = parsed;
     if (isUnsafeLocalConfigKey(key)) return key;
+    if (key.toLowerCase() === "core.symlinks" && value.toLowerCase() !== "false") return key;
     if (expectedRemote && key.startsWith("branch.")) {
       mainBranchEntries.push(parsed);
       continue;

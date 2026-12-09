@@ -4,6 +4,9 @@ import {
   USER_WORKFLOW_TOOLS,
   reconcilePlatformProjections,
   PROJECT_AGENT_ALLOWED_TOOLS,
+  PROJECT_AGENT_DENIED_TOOLS,
+  SHARED_COACH_ALLOWED_TOOLS,
+  SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS,
   PlatformInvariantPolicyError,
   assertPlatformInvariants,
   platformInvariantTable,
@@ -61,12 +64,14 @@ describe("system config platform invariants", () => {
     const project = config.agents.entries["octogee-sep091-proj-garden-coach"].tools as Record<string, unknown>;
     expect(config.tools.deny).not.toContain("automations");
     expect(defaultAgent.deny).not.toContain("automations");
-    expect(defaultAgent.alsoAllow).toContain("automations");
+    expect(defaultAgent.allow).toContain("automations");
+    expect(defaultAgent.alsoAllow).toBeUndefined();
     expect(project.deny).toContain("automations");
-    expect(project.alsoAllow).toContain("octogee_chat_set_identity");
+    expect(project.allow).toContain("octogee_chat_set_identity");
+    expect(project.alsoAllow).toBeUndefined();
     expect(project.deny).not.toContain("octogee_chat_set_identity");
-    expect(defaultAgent.alsoAllow).toContain("octogee_project_delegate");
-    expect(project.alsoAllow).not.toContain("automations");
+    expect(defaultAgent.allow).toContain("octogee_project_delegate");
+    expect(project.allow).not.toContain("automations");
     expect(defaultAgent.deny).toEqual(expect.arrayContaining(["exec", "process", "terminal"]));
     expect(config).toHaveProperty("cron.triggers.enabled", false);
     expect(platformInvariantViolations(config, sharedGateway)).toEqual([]);
@@ -412,7 +417,7 @@ describe("system config platform invariants", () => {
         },
       },
       tools: {
-        profile: "coding",
+        allow: SHARED_COACH_ALLOWED_TOOLS,
         deny: expect.arrayContaining([
           "user-tool",
           "exec",
@@ -431,6 +436,16 @@ describe("system config platform invariants", () => {
           "conversations_send",
           "conversations_turn",
           "browser",
+          "computer",
+          "gateway",
+          "plugins",
+          "secrets",
+          "apply_patch",
+          "code_execution",
+          "sessions",
+          "sessions_create",
+          "sessions_search",
+          "session_project",
         ]),
         exec: { mode: "deny" },
         fs: { workspaceOnly: true },
@@ -456,8 +471,11 @@ describe("system config platform invariants", () => {
         mcp: false,
         plugins: false,
         debug: false,
+        restart: false,
       },
     });
+    expect(config).not.toHaveProperty("tools.profile");
+    expect(config).not.toHaveProperty("tools.alsoAllow");
     expect(config).not.toHaveProperty("skills.workshop");
     expect((config.plugins as { entries: Record<string, unknown> }).entries["skill-workshop"]).toEqual({ enabled: true, config: { autonomous: { mode: "off" } } });
     expect((config.tools as { deny: string[] }).deny).not.toEqual(
@@ -467,11 +485,12 @@ describe("system config platform invariants", () => {
     expect((config.mcp as Record<string, unknown>)).not.toHaveProperty("servers");
     const agents = config.agents as any;
     expect(agents.list[0].tools).toMatchObject({
-      profile: "coding",
       fs: { workspaceOnly: true },
       keep: "list",
     });
-    expect(agents.list[0].tools.alsoAllow).toEqual(expect.arrayContaining([
+    expect(agents.list[0].tools.profile).toBeUndefined();
+    expect(agents.list[0].tools.alsoAllow).toBeUndefined();
+    expect(agents.list[0].tools.allow).toEqual(expect.arrayContaining([
       "workspace_commit",
       "octogee_project_commit",
       "octogee_project_create",
@@ -520,22 +539,23 @@ describe("system config platform invariants", () => {
       "preview_list",
       "octogee_publish",
     ]));
-    expect(agents.list[0].tools.alsoAllow).not.toEqual(expect.arrayContaining([
+    expect(agents.list[0].tools.allow).not.toEqual(expect.arrayContaining([
       "preview_start",
       "preview_stop",
       "preview_list",
       "octogee_publish",
     ]));
     expect(agents.list[1].tools).toMatchObject({
-      profile: "minimal",
       fs: { workspaceOnly: true },
     });
-    expect(agents.list[1].tools.alsoAllow).toContain("read");
-    expect(agents.list[1].tools.alsoAllow).toContain("ls");
-    expect(agents.list[1].tools.alsoAllow).not.toContain("grep");
-    expect(agents.list[1].tools.alsoAllow).not.toContain("find");
-    expect(agents.list[1].tools.alsoAllow).toContain("octogee_project_commit");
-    expect(agents.list[1].tools.alsoAllow).toEqual(expect.arrayContaining([
+    expect(agents.list[1].tools.profile).toBeUndefined();
+    expect(agents.list[1].tools.alsoAllow).toBeUndefined();
+    expect(agents.list[1].tools.allow).toContain("read");
+    expect(agents.list[1].tools.allow).toContain("ls");
+    expect(agents.list[1].tools.allow).not.toContain("grep");
+    expect(agents.list[1].tools.allow).not.toContain("find");
+    expect(agents.list[1].tools.allow).toContain("octogee_project_commit");
+    expect(agents.list[1].tools.allow).toEqual(expect.arrayContaining([
       "octogee_project_build",
       "octogee_project_test",
       "octogee_project_preview",
@@ -548,7 +568,7 @@ describe("system config platform invariants", () => {
       "octogee_board_card_move",
       "octogee_board_card_comment",
     ]));
-    expect(agents.list[1].tools.alsoAllow).not.toContain("workspace_commit");
+    expect(agents.list[1].tools.allow).not.toContain("workspace_commit");
     expect(agents.list[1].tools.deny).toEqual(expect.arrayContaining([
       "exec",
       "process",
@@ -568,25 +588,28 @@ describe("system config platform invariants", () => {
     expect(agents.list[1].tools.deny).not.toContain("octogee_project_commit");
     expect((config.plugins as any).allow).toContain("parallel");
     expect((config.plugins as any).entries.parallel).toEqual({ enabled: true });
-    expect(agents.list[1].tools.alsoAllow).not.toEqual(expect.arrayContaining([
+    expect(agents.list[1].tools.allow).not.toEqual(expect.arrayContaining([
       "octogee_chat_search",
       "octogee_chat_history",
       "octogee_chat_set_identity",
     ]));
     expect(agents.list[2].tools).toMatchObject({
       profile: "minimal",
-      alsoAllow: [],
+      allow: SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS,
       fs: { workspaceOnly: true },
     });
+    expect(agents.list[2].tools.alsoAllow).toBeUndefined();
     expect(agents.list[2].tools.deny).not.toEqual(expect.arrayContaining([
       "exec",
       "octogee_project_build",
     ]));
     expect(agents.entries["octogee-alice-coach"].tools).toMatchObject({
-      profile: "coding",
       fs: { workspaceOnly: true },
       keep: "entry",
     });
+    expect(agents.entries["octogee-alice-coach"].tools.profile).toBeUndefined();
+    expect(agents.entries["octogee-alice-coach"].tools.alsoAllow).toBeUndefined();
+    expect(agents.entries["octogee-alice-coach"].tools.allow).toEqual(SHARED_COACH_ALLOWED_TOOLS);
     expect(agents.entries["octogee-alice-coach"].tools.deny).not.toEqual(
       expect.arrayContaining([
         "workspace_commit",
@@ -600,9 +623,10 @@ describe("system config platform invariants", () => {
     );
     expect(agents.entries["system-agent"].tools).toMatchObject({
       profile: "minimal",
-      alsoAllow: [],
+      allow: SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS,
       fs: { workspaceOnly: true },
     });
+    expect(agents.entries["system-agent"].tools.alsoAllow).toBeUndefined();
     expect(config).toMatchObject({
       channels: {
         mattermost: {
@@ -1198,5 +1222,70 @@ describe("user code tool fences", () => {
   it("denies the skill library beside the skill workshop, so OpenClaw's skill-library tool split never widens a booted deny list past the patch", () => {
     expect(USER_CODE_DENIED_TOOLS).toContain("skill_workshop");
     expect(USER_CODE_DENIED_TOOLS).toContain("skill_library");
+  });
+
+  it("enforces explicit allow ceilings and denies built-in management/session/code tools on shared gateways", () => {
+    const newlyDenied = [
+      "gateway",
+      "plugins",
+      "secrets",
+      "apply_patch",
+      "code_execution",
+      "sessions",
+      "sessions_create",
+      "sessions_search",
+      "session_project",
+    ];
+    expect(USER_CODE_DENIED_TOOLS).toEqual(expect.arrayContaining(newlyDenied));
+    expect(PROJECT_AGENT_DENIED_TOOLS).toEqual(expect.arrayContaining([...newlyDenied, "computer"]));
+    expect(PROJECT_AGENT_ALLOWED_TOOLS).not.toContain("apply_patch");
+    expect(SHARED_COACH_ALLOWED_TOOLS).toEqual(expect.arrayContaining([
+      "skills_search",
+      "skills_read",
+      "personal_instructions",
+      "decision_evaluate",
+      "presence",
+      "theme",
+    ]));
+    for (const denied of USER_CODE_DENIED_TOOLS) {
+      expect(SHARED_COACH_ALLOWED_TOOLS).not.toContain(denied);
+    }
+    for (const tool of PROJECT_AGENT_ALLOWED_TOOLS) {
+      expect(SHARED_COACH_ALLOWED_TOOLS).toContain(tool);
+      expect(PROJECT_AGENT_DENIED_TOOLS).not.toContain(tool);
+    }
+    expect(SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS.length).toBeGreaterThan(0);
+
+    const config: Record<string, unknown> = {
+      commands: { restart: true },
+      tools: { profile: "coding", alsoAllow: ["gateway"] },
+      agents: {
+        list: [
+          { id: "octogee-alice-coach", tools: { profile: "coding", alsoAllow: ["gateway"] } },
+          { id: "octogee-alice-proj-app-coach", tools: { profile: "minimal", alsoAllow: ["apply_patch"] } },
+          { id: "octogee-unmatched-route", tools: { profile: "full", allow: ["*"] } },
+        ],
+      },
+    };
+
+    reconcilePlatformInvariants(config, sharedGateway);
+
+    expect(config).toHaveProperty("commands.restart", false);
+    const tools = config.tools as Record<string, unknown>;
+    expect(tools.profile).toBeUndefined();
+    expect(tools.alsoAllow).toBeUndefined();
+    expect(tools.allow).toEqual(SHARED_COACH_ALLOWED_TOOLS);
+
+    const list = (config.agents as { list: Array<{ tools: Record<string, unknown> }> }).list;
+    expect(list[0].tools.profile).toBeUndefined();
+    expect(list[0].tools.alsoAllow).toBeUndefined();
+    expect(list[0].tools.allow).toEqual(SHARED_COACH_ALLOWED_TOOLS);
+    expect(list[1].tools.profile).toBeUndefined();
+    expect(list[1].tools.alsoAllow).toBeUndefined();
+    expect(list[1].tools.allow).toEqual(PROJECT_AGENT_ALLOWED_TOOLS);
+    expect(list[2].tools.profile).toBe("minimal");
+    expect(list[2].tools.alsoAllow).toBeUndefined();
+    expect(list[2].tools.allow).toEqual(SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS);
+    expect(platformInvariantViolations(config, sharedGateway)).toEqual([]);
   });
 });
