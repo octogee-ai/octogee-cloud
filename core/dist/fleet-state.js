@@ -736,16 +736,21 @@ export async function beginUserRestore(deps, input, options = {}) {
         return input;
     });
 }
+function droppedFreshRestoreAgents(existing, roster) {
+    if (!Array.isArray(roster) || !roster.length || !roster.every((id) => typeof id === "string" && id.length > 0)) {
+        return [];
+    }
+    const active = new Set(roster);
+    return existing.filter(id => !active.has(id));
+}
 export async function acknowledgeUserRestore(deps, input) {
     const now = nowMs(deps);
     await deps.store.transaction({ label: "fleet-state.acknowledgeCustomerRestore" }, async (tx) => {
         const current = await readUserRestoreAuthority(tx, input, now);
         const attempt = recordOrEmpty(current.operation.restoreAttempt);
-        if (attempt.freshRuntimeStores === true) {
-            const receipt = recordOrEmpty(attempt.freshRuntimeStoreReceipt);
-            if (!Number.isSafeInteger(receipt.boundAt) || !Array.isArray(receipt.anchors) || !receipt.anchors.length) {
-                throw new Error("fresh runtime store receipt is missing before restore acknowledgement");
-            }
+        const receipt = attempt.freshRuntimeStores === true ? recordOrEmpty(attempt.freshRuntimeStoreReceipt) : undefined;
+        if (receipt && (!Number.isSafeInteger(receipt.boundAt) || !Array.isArray(receipt.anchors) || !receipt.anchors.length)) {
+            throw new Error("fresh runtime store receipt is missing before restore acknowledgement");
         }
         for (const value of [current.user.fences.restoreFence, current.operation.restoreAttempt]) {
             const intent = recordOrEmpty(value);
@@ -756,6 +761,9 @@ export async function acknowledgeUserRestore(deps, input) {
         const reservedRebuild = operationInputIsReservedRebuild(current.operation);
         if (reservedRebuild)
             await acknowledgeReservedRebuildPlacement(tx, current, input, attempt, now);
+        const prunedAgents = droppedFreshRestoreAgents(current.user.agents.agentIds, receipt?.roster);
+        if (prunedAgents.length > 0)
+            await tx.users.records.removeAgents(input.uid, prunedAgents);
         await tx.users.records.setFence(input.uid, "restoreFence", CLEAR, current.user.fences.restoreFence ?? "absent");
         await tx.journal.operations.patch(input.operationId, {
             restoreAttempt: { ...attempt, phase: "acknowledged", acknowledgedAt: now },
