@@ -1,4 +1,3 @@
-// @ts-expect-error resolved by the OpenClaw runtime
 import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { computerApprovalHook } from "./computer-approval.js";
 

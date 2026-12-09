@@ -112,4 +112,17 @@ describe("registered computer owner approval", () => {
     expect(await hook({ toolName: "computer" }, context())).toMatchObject({ block: true, blockReason: expect.stringContaining("offline") });
     expect(await hook({ toolName: "web_search" }, context())).toBeUndefined();
   });
+
+  it("works natively without fork getAuthenticatedIdentity or reviewerGuard", async () => {
+    const hook = await registeredHook();
+    expect(await hook({ toolName: "computer" }, context({ deviceId: "paired-owner-device", senderIsOwner: true }))).toBeUndefined();
+    const memberResult = await hook({ toolName: "computer" }, context({ deviceId: "paired-member-device", senderIsOwner: false }));
+    expect(memberResult?.requireApproval?.allowedDecisions).toEqual(["allow-once", "deny"]);
+    expect(memberResult?.requireApproval?.onResolution).toBeTypeOf("function");
+
+    await expect(memberResult.requireApproval.onResolution("allow-once")).resolves.toBeUndefined();
+    broker.context.mockResolvedValueOnce({ ...facts, computerInstanceId: "gce-vm:999" });
+    await expect(memberResult.requireApproval.onResolution("allow-once")).rejects.toThrow("instance changed");
+    await expect(memberResult.requireApproval.onResolution("deny")).resolves.toBeUndefined();
+  });
 });

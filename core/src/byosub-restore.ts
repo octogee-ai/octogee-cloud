@@ -16,7 +16,9 @@ import {
   readAuthProfileStore,
   SHARED_MAIN_AGENT_ID,
   writeAuthProfileStore,
+  type AuthProfileRuntimeAdapter,
 } from "./auth-profile-store.js";
+import type { GatewayRpcClient } from "./gateway-rpc.js";
 import { deriveCodexAuthHealth } from "./codex-auth-health.js";
 import {
   agentModelTokenProfileEntry,
@@ -206,8 +208,13 @@ function removeDirIfPresent(targetPath: string): boolean {
   return true;
 }
 
-async function scrubOauthProfiles(agentDir: string, agentId: string): Promise<boolean> {
-  const store = await readAuthProfileStore(agentDir);
+async function scrubOauthProfiles(
+  agentDir: string,
+  agentId: string,
+  authProfileRuntime?: AuthProfileRuntimeAdapter,
+): Promise<boolean> {
+  const storeOptions = authProfileRuntime ? { runtime: authProfileRuntime } : undefined;
+  const store = await readAuthProfileStore(agentDir, storeOptions);
   const current = store && typeof store === "object" && !Array.isArray(store)
     ? store as Record<string, unknown>
     : {};
@@ -223,14 +230,16 @@ async function scrubOauthProfiles(agentDir: string, agentId: string): Promise<bo
       : {}),
   };
   if (JSON.stringify((current as { profiles?: unknown }).profiles) === JSON.stringify(profiles)) {
-    fs.chmodSync(agentDir, 0o700);
-    fs.chmodSync(path.join(agentDir, "openclaw-agent.sqlite"), 0o600);
+    if (!authProfileRuntime) {
+      fs.chmodSync(agentDir, 0o700);
+      fs.chmodSync(path.join(agentDir, "openclaw-agent.sqlite"), 0o600);
+    }
     return false;
   }
   await writeAuthProfileStore(agentDir, {
     ...current,
     profiles,
-  });
+  }, storeOptions);
   return true;
 }
 
@@ -435,8 +444,67 @@ function resetPersistedSessions(
 }
 
 const SESSION_SCRUB_BUSY_TIMEOUT_MS = 30_000;
+const MAX_RPC_SESSION_PAGES = 100;
 
-async function scrubUnsafeAgentSessions(
+export type SessionScrubGatewayRpc = Pick<GatewayRpcClient, "sessionsList" | "sessionsReset">;
+
+function sessionSummaryNeedsReset(
+  summary: Record<string, unknown>,
+  directRuntimeModelRefs: ReadonlySet<string>,
+  allowedModelRefs: ReadonlySet<string>,
+  allowedProviderIds: ReadonlySet<string>,
+): boolean {
+  const hasRuntimeFields = SESSION_RUNTIME_STATE_FIELDS.some((field) =>
+    Object.prototype.hasOwnProperty.call(summary, field),
+  );
+  if (!hasRuntimeFields) return true;
+  return sessionUsesUserOauthRuntime(
+    summary,
+    directRuntimeModelRefs,
+    allowedModelRefs,
+    allowedProviderIds,
+  );
+}
+
+async function scrubUnsafeAgentSessionsViaRpc(
+  rpc: SessionScrubGatewayRpc,
+  agentId: string,
+  directRuntimeModelRefs: ReadonlySet<string>,
+  allowedModelRefs: ReadonlySet<string>,
+  allowedProviderIds: ReadonlySet<string>,
+): Promise<number> {
+  const resetKeys = new Set<string>();
+  let offset: number | undefined;
+  for (let page = 0; page < MAX_RPC_SESSION_PAGES; page += 1) {
+    const listed = await rpc.sessionsList({
+      agentId,
+      includeGlobal: true,
+      includeUnknown: true,
+      archived: "all",
+      ...(offset !== undefined ? { offset } : {}),
+    });
+    for (const session of listed.sessions) {
+      if (resetKeys.has(session.key)) continue;
+      if (
+        !sessionSummaryNeedsReset(
+          session as unknown as Record<string, unknown>,
+          directRuntimeModelRefs,
+          allowedModelRefs,
+          allowedProviderIds,
+        )
+      ) continue;
+      await rpc.sessionsReset({ key: session.key, agentId, reason: "reset" });
+      resetKeys.add(session.key);
+    }
+    if (!listed.hasMore || typeof listed.nextOffset !== "number" || listed.nextOffset <= (offset ?? 0)) {
+      break;
+    }
+    offset = listed.nextOffset;
+  }
+  return resetKeys.size;
+}
+
+async function scrubUnsafeAgentSessionsOffline(
   openclawDir: string,
   agentId: string,
   directRuntimeModelRefs: ReadonlySet<string>,
@@ -533,6 +601,8 @@ interface UserOauthRuntimePurgeOptions {
   allowedModelRefs?: readonly string[];
   allowedProviderIds?: readonly string[];
   modelProviders?: Record<string, unknown>;
+  gatewayRpc?: SessionScrubGatewayRpc;
+  authProfileRuntime?: AuthProfileRuntimeAdapter;
 }
 
 function purgeNativeCredentialArtifacts(
@@ -569,13 +639,21 @@ async function purgeAgentOauthRuntime(
     )
   );
   if (unsafePersistedSession) runtime.affectedAgentIds.add(agentId);
-  let resetSessions = await scrubUnsafeAgentSessions(
-    opts.openclawDir,
-    agentId,
-    runtime.directRuntimeModelRefs,
-    runtime.allowedModelRefs,
-    runtime.allowedProviderIds,
-  );
+  let resetSessions = opts.gatewayRpc
+    ? await scrubUnsafeAgentSessionsViaRpc(
+      opts.gatewayRpc,
+      agentId,
+      runtime.directRuntimeModelRefs,
+      runtime.allowedModelRefs,
+      runtime.allowedProviderIds,
+    )
+    : await scrubUnsafeAgentSessionsOffline(
+      opts.openclawDir,
+      agentId,
+      runtime.directRuntimeModelRefs,
+      runtime.allowedModelRefs,
+      runtime.allowedProviderIds,
+    );
   let removedFiles = 0;
   const authJson = codexAuthJsonPath(opts.openclawDir, agentId);
   for (const candidate of [authJson, `${authJson}.tmp`, `${authJson}.promote.tmp`]) {
@@ -588,7 +666,7 @@ async function purgeAgentOauthRuntime(
     : 0;
   if (removedDirectories > 0) runtime.affectedAgentIds.add(agentId);
   const agentDir = codexAgentDir(opts.openclawDir, agentId);
-  const scrubbedProfileStores = await scrubOauthProfiles(agentDir, agentId) ? 1 : 0;
+  const scrubbedProfileStores = await scrubOauthProfiles(agentDir, agentId, opts.authProfileRuntime) ? 1 : 0;
   if (scrubbedProfileStores > 0) runtime.affectedAgentIds.add(agentId);
   if (projectAgentModelsJson(agentDir, opts.modelProviders ?? {})) {
     runtime.affectedAgentIds.add(agentId);

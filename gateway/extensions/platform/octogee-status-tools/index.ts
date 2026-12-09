@@ -10,7 +10,6 @@
  * gateway base image; tests target the pure status-client module.
  */
 
-// @ts-expect-error — resolved at runtime via the gateway base image's openclaw install (no local types)
 import { definePluginEntry, jsonResult } from "openclaw/plugin-sdk/core";
 import { Type } from "typebox";
 

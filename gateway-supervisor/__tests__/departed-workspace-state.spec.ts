@@ -137,3 +137,83 @@ it("has nothing to clear on a gateway without a state store", async () => {
   const root = await sharedGateway();
   await expect(clearDepartedWorkspaceState({ root, slug: "alice", log: vi.fn() })).resolves.toEqual([]);
 });
+
+it("prefers live Gateway RPC before offline SQL when available", async () => {
+  const root = await sharedGateway();
+  const database = new DatabaseSync(path.join(root, "state", "openclaw.sqlite"));
+  database.exec(STATE_SCHEMA);
+  const workspace = path.join(root, "customers", "alice");
+  attest(database, "alice-root", workspace, ["AGENTS.md"]);
+  database.close();
+
+  const request = vi.fn(async () => ({ cleared: [workspace] }));
+  const log = vi.fn();
+  const cleared = await clearDepartedWorkspaceState({ root, slug: "alice", log, rpc: { request } });
+
+  expect(request).toHaveBeenCalledWith("workspace.clearDepartedState", { workspacePath: workspace, slug: "alice" });
+  expect(cleared).toEqual([workspace]);
+  expect(log).toHaveBeenCalledWith(expect.stringContaining("cleared 1 departed workspace attestation(s)"));
+  const state = new DatabaseSync(path.join(root, "state", "openclaw.sqlite"), { readOnly: true });
+  try {
+    expect(remainingKeys(state).setup).toEqual(["alice-root"]);
+  } finally {
+    state.close();
+  }
+});
+
+it("routes through OpenClaw CLI when RPC is unsupported and falls back to offline SQL when CLI is unsupported", async () => {
+  const root = await sharedGateway();
+  const database = new DatabaseSync(path.join(root, "state", "openclaw.sqlite"));
+  database.exec(STATE_SCHEMA);
+  const workspace = path.join(root, "customers", "alice");
+  attest(database, "alice-root", workspace, ["AGENTS.md"]);
+  database.close();
+
+  const rpc = {
+    request: vi.fn(async () => {
+      throw Object.assign(new Error("METHOD_NOT_FOUND"), { code: "METHOD_NOT_FOUND" });
+    }),
+  };
+  const runOpenClaw = vi.fn(async () => ({
+    code: 0,
+    stdout: JSON.stringify({ cleared: [workspace] }),
+    stderr: "",
+  }));
+
+  const viaCli = await clearDepartedWorkspaceState({ root, slug: "alice", log: vi.fn(), rpc, runOpenClaw });
+  expect(viaCli).toEqual([workspace]);
+  expect(runOpenClaw).toHaveBeenCalledWith(
+    ["workspace", "clear-departed", "--path", workspace, "--json"],
+    expect.objectContaining({ env: expect.objectContaining({ OPENCLAW_STATE_DIR: root }) }),
+  );
+
+  const unsupportedCli = vi.fn(async () => ({ code: 2, stdout: "", stderr: "unknown command workspace" }));
+  const viaFallback = await clearDepartedWorkspaceState({
+    root,
+    slug: "alice",
+    log: vi.fn(),
+    runOpenClaw: unsupportedCli,
+  });
+  expect(viaFallback).toEqual([workspace]);
+  const state = new DatabaseSync(path.join(root, "state", "openclaw.sqlite"), { readOnly: true });
+  try {
+    expect(remainingKeys(state).setup).toEqual([]);
+  } finally {
+    state.close();
+  }
+});
+
+it("rejects out-of-workspace paths returned by RPC or CLI and blocks when workspace directory still exists", async () => {
+  const root = await sharedGateway();
+  const rpc = {
+    clearDepartedWorkspace: vi.fn(async () => ({ cleared: [path.join(root, "customers", "bob")] })),
+  };
+  await expect(clearDepartedWorkspaceState({ root, slug: "alice", log: vi.fn(), rpc }))
+    .rejects.toThrow("invalid paths");
+
+  await fs.mkdir(path.join(root, "customers", "alice"), { recursive: true });
+  rpc.clearDepartedWorkspace.mockClear();
+  await expect(clearDepartedWorkspaceState({ root, slug: "alice", log: vi.fn(), rpc }))
+    .rejects.toThrow("departed workspace is still present");
+  expect(rpc.clearDepartedWorkspace).not.toHaveBeenCalled();
+});

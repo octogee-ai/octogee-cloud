@@ -1,6 +1,4 @@
-// @ts-expect-error resolved from the OpenClaw runtime in the gateway image
 import { definePluginEntry, jsonResult } from "openclaw/plugin-sdk/core";
-// @ts-expect-error resolved from the OpenClaw runtime in the gateway image
 import { wrapExternalContent, wrapWebContent } from "openclaw/plugin-sdk/security-runtime";
 import { Type } from "typebox";
 
