@@ -5615,6 +5615,38 @@ describe("buildBrokeredLifecycleAdapter add config patch", () => {
     },
   );
 
+  it("does not record pending Mattermost routing activation during a fresh runtime store mount", async () => {
+    vi.stubEnv("GATEWAY_CLASS", "shared");
+    const gatewayId = "shared-target";
+    const snapshot = aliceSnapshot({
+      gatewayId, status: "complete", runtimeMutationFenced: true,
+      projectAgents: [{
+        projectId: "orbit", enabled: true, mmUserId: "bot-orbit", token: "pat-orbit",
+        status: "provisioning", activationId: "act-1",
+      }],
+      restoreAuthority: {
+        uid: "uid-alice", slug: "alice", gatewayId, fromGatewayId: "shared-source",
+        migrationId: "mig-1", assignmentEpoch: 1, operationId: "op-1", attemptId: "att-1",
+        phase: "dispatched", claimStartedAt: 1, dispatchedAt: 2, dispatchClaimStartedAt: 1,
+        freshRuntimeStores: true,
+      },
+    });
+    const initial = { agents: { entries: {} }, bindings: [], channels: { mattermost: { accounts: {} } } };
+    freshRuntimeStoreMocks.prepare.mockResolvedValueOnce({ report: vi.fn() });
+    const rpc = mkGatewayRpc({ ...rosterRpc(initial) });
+    const adapter = buildBrokeredLifecycleAdapter({
+      client: mkClient({ userSnapshot: vi.fn(async () => snapshot) }),
+      rpc, log: vi.fn(), isIsolatedGateway: () => false,
+    });
+
+    await adapter.applyAddUserConfigPatch(snapshot, null, {
+      freshRuntimeStores: true,
+      beforeRuntimePublish: async () => undefined,
+    });
+
+    expect(routingActivationMocks.mark).not.toHaveBeenCalled();
+  });
+
   it("registers Mattermost before activating the first configured owner's routing after prelaunch", async () => {
     vi.stubEnv("GATEWAY_CLASS", "isolated");
     stubUserClaim("alice");
