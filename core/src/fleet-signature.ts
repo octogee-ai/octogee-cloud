@@ -9,10 +9,6 @@ export function canonicalPayload(jobId: string, rawBody: string): string {
   return `${jobId}\n${rawBody}`;
 }
 
-// Binds a pod-addressed RPC signature to the gateway it is meant for. The request
-// path is not signed, so without this scoping a pod that legitimately receives one
-// signed call can relay the same body and signature to a sibling gateway, which
-// would verify it and act.
 export function gatewayScopedJobId(jobId: string, gatewayId: string): string {
   return `${jobId}@${gatewayId}`;
 }
@@ -29,6 +25,70 @@ export function signFleetRequest(
   const payload = Buffer.from(canonicalPayload(jobId, rawBody), "utf8");
   return cryptoSign(null, payload, createPrivateKey(normalizeKeyMaterial(privateKeyPem)))
     .toString("base64url");
+}
+
+export const FLEET_HTTP_SIGNATURE_WINDOW_MS = 60_000;
+
+export interface FleetHttpRequest {
+  method: string;
+  path: string;
+  jobId: string;
+  rawBody: string;
+}
+
+export function canonicalHttpPayload(request: FleetHttpRequest, timestampMs: number): string {
+  return [
+    "octogee-fleet-http-v1",
+    request.method.toUpperCase(),
+    request.path,
+    String(timestampMs),
+    request.jobId,
+    request.rawBody,
+  ].join("\n");
+}
+
+export function signFleetHttpRequest(
+  privateKeyPem: string,
+  request: FleetHttpRequest,
+  nowMs: number = Date.now(),
+): string {
+  const timestampMs = Math.trunc(nowMs);
+  const payload = Buffer.from(canonicalHttpPayload(request, timestampMs), "utf8");
+  const signature = cryptoSign(null, payload, createPrivateKey(normalizeKeyMaterial(privateKeyPem)))
+    .toString("base64url");
+  return `${timestampMs}.${signature}`;
+}
+
+export function verifyFleetHttpRequest(
+  publicKeyPem: string,
+  request: FleetHttpRequest,
+  headerValue: string | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (
+    !request.method.trim() ||
+    !request.path.startsWith("/") ||
+    /[\r\n]/.test(request.method) ||
+    /[\r\n]/.test(request.path)
+  ) {
+    return false;
+  }
+  const match = /^(\d{1,16})\.([A-Za-z0-9_-]+)$/.exec(headerValue ?? "");
+  if (!match) return false;
+  const timestampMs = Number(match[1]);
+  if (Math.abs(nowMs - timestampMs) > FLEET_HTTP_SIGNATURE_WINDOW_MS) return false;
+  try {
+    const signature = Buffer.from(match[2]!, "base64url");
+    if (signature.length !== 64) return false;
+    return cryptoVerify(
+      null,
+      Buffer.from(canonicalHttpPayload(request, timestampMs), "utf8"),
+      createPublicKey(normalizeKeyMaterial(publicKeyPem)),
+      signature,
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function verifyFleetRequest(

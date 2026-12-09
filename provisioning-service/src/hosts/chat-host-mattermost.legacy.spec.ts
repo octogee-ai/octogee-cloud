@@ -16,6 +16,9 @@ const legacyStore = vi.hoisted(() => ({
 }));
 
 vi.mock("@octogee/core/provisioner-platform-state", () => legacyStore);
+vi.mock("node:dns/promises", () => ({
+  lookup: async () => [{ address: "93.184.216.34", family: 4 }],
+}));
 
 const NAMESPACE = "octogee-test";
 const USER = { uid: "u_123", slug: "lin", firstName: "Lin", lastName: "Wu", email: "lin@example.com", photoURL: "https://images.invalid/lin.png" };
@@ -68,7 +71,7 @@ describe("Mattermost chat host adapter against the legacy provisioning path", ()
     const legacy = freshApi();
     vi.stubEnv("MM_URL", legacy.api.baseUrl);
     vi.stubEnv("MM_ADMIN_TOKEN", "admin-token");
-    vi.stubEnv("MM_ADMIN_USER_ID", legacy.admin.id);
+    vi.stubEnv("MM_ADMIN_USER_ID", "");
     vi.stubEnv("K8S_NAMESPACE", NAMESPACE);
     vi.stubGlobal("fetch", legacy.api.fetch);
     const legacyResult = await provisionMattermostUser(

@@ -40,7 +40,7 @@ const { createGatewayRpc } = await import("../lib/gateway-rpc.js");
 const { buildSafeDefaultAgent, SAFE_DEFAULT_AGENT_ID } = await import("../lib/openclaw-config-users.js");
 const { buildBrokeredLifecycleAdapter } = await import("../lib/user-lifecycle-broker-adapter.js");
 const { createAbortRsyncImportHandler } = await import("../lib/fleet-http-migration/index.js");
-const { signFleetRequest, gatewayScopedJobId } = await import("../lib/fleet-signature.js");
+const { signFleetHttpRequest, gatewayScopedJobId } = await import("../lib/fleet-signature.js");
 const express = (await import("express")).default;
 const config = relocate(JSON.parse(await fs.readFile(configPath, "utf8")));
 const unmatched = buildSafeDefaultAgent(); delete unmatched.id;
@@ -104,7 +104,8 @@ const api = app.listen(0, "127.0.0.1"); await once(api, "listening");
 const address = api.address(); assert(address && typeof address === "object");
 const abort = async () => {
   const body = JSON.stringify({ migrationId, slug, mode: "pre", rpcPhase: "abort-rsync-import" });
-  const response = await fetch(`http://127.0.0.1:${address.port}/abort-rsync-import/${gatewayId}`, { method: "POST", headers: { "content-type": "application/json", "X-Fleet-Controller-Signature": signFleetRequest(keys.privateKey, gatewayScopedJobId(migrationId, gatewayId), body) }, body });
+  const abortPath = `/abort-rsync-import/${gatewayId}`;
+  const response = await fetch(`http://127.0.0.1:${address.port}${abortPath}`, { method: "POST", headers: { "content-type": "application/json", "X-Fleet-Controller-Signature": signFleetHttpRequest(keys.privateKey, { method: "POST", path: abortPath, jobId: gatewayScopedJobId(migrationId, gatewayId), rawBody: body }) }, body });
   return { status: response.status, body: await response.json() as { message?: string } };
 };
 let heldReply: ServerResponse | undefined, completeProvider!: () => void;

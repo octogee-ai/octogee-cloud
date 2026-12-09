@@ -95,6 +95,9 @@ function platformBindingAuthorized(bound: PlatformBinding, path: string, product
   if (bound.actor === "product-api") {
     return matchesPolicyRoute(path, "/internal/platform");
   }
+  if (bound.actor === "glm-controller") {
+    return path === "/internal/model-keys/issue" || path === "/internal/model-keys/revoke";
+  }
   return false;
 }
 

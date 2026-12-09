@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { IsolatedConfigPreflightScope } from "@octogee/shared/types/fleet-broker";
-import { heldNativeSourceReconcileJobId, gatewayScopedJobId, signFleetRequest, sourceActivationReadinessJobId } from "./fleet-signature.js";
+import { heldNativeSourceReconcileJobId, gatewayScopedJobId, signFleetHttpRequest, sourceActivationReadinessJobId } from "./fleet-signature.js";
 import {
   SIGNATURE_HEADER,
   MIGRATION_QUIESCE_TIMEOUT_MS,
@@ -266,11 +266,12 @@ function createSignedGatewayPoster(deps: {
   return async request => {
     const { path, timeoutMs } = request;
     const rawBody = JSON.stringify(request.body);
-    const signature = signFleetRequest(
-      deps.privateKey,
-      request.jobId ?? gatewayScopedJobId(request.migrationId, request.gatewayId),
+    const signature = signFleetHttpRequest(deps.privateKey, {
+      method: "POST",
+      path,
+      jobId: request.jobId ?? gatewayScopedJobId(request.migrationId, request.gatewayId),
       rawBody,
-    );
+    });
     return deps.fetchWithTimeout(
       path,
       `${deps.resolveGatewayUrl(request.transportId)}${path}`,

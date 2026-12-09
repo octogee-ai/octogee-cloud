@@ -2,7 +2,7 @@ import type { Request, RequestHandler, Response } from "express";
 
 import { isValidUsername } from "@octogee/shared/types/identity";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
-import { gatewayScopedJobId, verifyFleetRequest } from "./fleet-signature.js";
+import { gatewayScopedJobId, verifyFleetHttpRequest } from "./fleet-signature.js";
 import { rejectMisaddressedGateway } from "./fleet-gateway-path.js";
 import type {
   SurgeOpenClawProcessGateState,
@@ -66,10 +66,14 @@ function parseAndVerify(
     return null;
   }
   const signature = req.header(SIGNATURE_HEADER);
-  if (!verifyFleetRequest(
+  if (!verifyFleetHttpRequest(
     deps.publicKey,
-    gatewayScopedJobId(request.migrationId, deps.gatewayId),
-    rawBody,
+    {
+      method: req.method ?? "",
+      path: req.originalUrl ?? req.path ?? "",
+      jobId: gatewayScopedJobId(request.migrationId, deps.gatewayId),
+      rawBody,
+    },
     signature ?? undefined,
   )) {
     deps.log?.(`[surge-handoff] bad OpenClaw process control signature migrationId=${request.migrationId}`);

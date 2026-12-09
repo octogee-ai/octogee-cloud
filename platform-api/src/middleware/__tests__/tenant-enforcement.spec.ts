@@ -1426,3 +1426,25 @@ it.each(["/internal/fleet/npm-registry-credentials", "/internal/connectors/githu
     expect(responses.map(response => response.status)).toEqual([200, 403]);
   },
 );
+
+it("admits glm-controller KSA actor only on /internal/model-keys/issue and /internal/model-keys/revoke", async () => {
+  const a = express();
+  a.use(express.json());
+  a.use((req, _res, next) => {
+    req.boundTenant = { kind: "platform", actor: "glm-controller" };
+    next();
+  });
+  const enforcement = createTenantEnforcementMiddleware({
+    readFlowGateway: flowGateways(),
+    store: fixtureStore({ users: {} }),
+    productRoutes: NO_PRODUCT_TENANT_ROUTES,
+    onDenied: async () => undefined,
+  });
+  a.post("/internal/model-keys/issue", enforcement, (_req, res) => res.status(200).json({ ok: true }));
+  a.post("/internal/model-keys/revoke", enforcement, (_req, res) => res.status(200).json({ ok: true }));
+  a.post("/internal/fleet/assigned-users", enforcement, (_req, res) => res.status(200).json({ ok: true }));
+
+  expect((await request(a).post("/internal/model-keys/issue").send({})).status).toBe(200);
+  expect((await request(a).post("/internal/model-keys/revoke").send({})).status).toBe(200);
+  expect((await request(a).post("/internal/fleet/assigned-users").send({})).status).toBe(403);
+});

@@ -106,6 +106,69 @@ export function createMattermostMintRoutes(store: MattermostCredentialStore): Ro
   return router;
 }
 
+const MM_ID = "[a-z0-9]{26}";
+const MM_USER_REF = `(?:me|${MM_ID})`;
+const MM_USERNAME = "[a-z0-9._-]+";
+const MM_ACTION_ID = "[A-Za-z0-9._-]+";
+const MM_EMOJI_NAME = "[A-Za-z0-9_+-]+";
+
+interface AllowedMmRoute {
+  methods: ReadonlySet<string>;
+  pattern: RegExp;
+}
+
+const ALLOWED_MM_REST_ROUTES: readonly AllowedMmRoute[] = [
+  { methods: new Set(["GET"]), pattern: /^\/api\/v4\/users\/me$/ },
+  { methods: new Set(["GET"]), pattern: /^\/api\/v4\/users\/me\/teams$/ },
+  { methods: new Set(["GET"]), pattern: new RegExp(`^/api/v4/users/me/teams/${MM_ID}/channels$`) },
+  { methods: new Set(["GET"]), pattern: new RegExp(`^/api/v4/users/me/teams/${MM_ID}/channels/members$`) },
+  { methods: new Set(["GET"]), pattern: /^\/api\/v4\/users\/me\/preferences$/ },
+  { methods: new Set(["PUT"]), pattern: new RegExp(`^/api/v4/users/${MM_USER_REF}/preferences$`) },
+  { methods: new Set(["POST"]), pattern: new RegExp(`^/api/v4/users/${MM_USER_REF}/preferences/delete$`) },
+  { methods: new Set(["GET"]), pattern: new RegExp(`^/api/v4/users/${MM_ID}$`) },
+  { methods: new Set(["GET"]), pattern: new RegExp(`^/api/v4/users/username/${MM_USERNAME}$`) },
+  { methods: new Set(["POST"]), pattern: /^\/api\/v4\/users\/ids$/ },
+  { methods: new Set(["POST"]), pattern: /^\/api\/v4\/users\/status\/ids$/ },
+  { methods: new Set(["GET", "PUT"]), pattern: new RegExp(`^/api/v4/users/${MM_USER_REF}/status$`) },
+  { methods: new Set(["GET"]), pattern: new RegExp(`^/api/v4/users/${MM_USER_REF}/image$`) },
+  { methods: new Set(["DELETE"]), pattern: new RegExp(`^/api/v4/users/${MM_USER_REF}/posts/${MM_ID}/reactions/${MM_EMOJI_NAME}$`) },
+  { methods: new Set(["POST"]), pattern: /^\/api\/v4\/channels\/direct$/ },
+  { methods: new Set(["GET"]), pattern: new RegExp(`^/api/v4/channels/${MM_ID}/posts$`) },
+  { methods: new Set(["GET", "DELETE"]), pattern: new RegExp(`^/api/v4/channels/${MM_ID}/members/${MM_USER_REF}$`) },
+  { methods: new Set(["PUT"]), pattern: new RegExp(`^/api/v4/channels/${MM_ID}/members/${MM_USER_REF}/notify_props$`) },
+  { methods: new Set(["POST"]), pattern: /^\/api\/v4\/channels\/members\/me\/view$/ },
+  { methods: new Set(["POST"]), pattern: /^\/api\/v4\/posts$/ },
+  { methods: new Set(["GET", "DELETE"]), pattern: new RegExp(`^/api/v4/posts/${MM_ID}$`) },
+  { methods: new Set(["PUT"]), pattern: new RegExp(`^/api/v4/posts/${MM_ID}/patch$`) },
+  { methods: new Set(["GET"]), pattern: new RegExp(`^/api/v4/posts/${MM_ID}/thread$`) },
+  { methods: new Set(["GET"]), pattern: new RegExp(`^/api/v4/posts/${MM_ID}/files/info$`) },
+  { methods: new Set(["POST"]), pattern: new RegExp(`^/api/v4/posts/${MM_ID}/actions/${MM_ACTION_ID}$`) },
+  { methods: new Set(["POST"]), pattern: /^\/api\/v4\/files$/ },
+  { methods: new Set(["GET"]), pattern: new RegExp(`^/api/v4/files/${MM_ID}(?:/(?:thumbnail|preview|info))?$`) },
+  { methods: new Set(["POST"]), pattern: /^\/api\/v4\/reactions$/ },
+  { methods: new Set(["GET"]), pattern: /^\/api\/v4\/emoji$/ },
+  { methods: new Set(["GET"]), pattern: new RegExp(`^/api/v4/emoji/${MM_ID}/image$`) },
+];
+
+const UNSAFE_PATH_CHARS = /(?:\/\/|\\|\.\.|%2f|%2e|%5c|%00|#)/i;
+
+export function isAllowedMmRestRequest(method: string | undefined, url: string | undefined): boolean {
+  if (!method || !url) return false;
+  const rawPath = url.split("?")[0] ?? "";
+  if (!rawPath.startsWith("/api/v4/") || UNSAFE_PATH_CHARS.test(rawPath)) return false;
+  let normalizedPath: string;
+  try {
+    normalizedPath = new URL(rawPath, "http://mattermost.local").pathname;
+  } catch {
+    return false;
+  }
+  if (normalizedPath !== rawPath) return false;
+  const upperMethod = method.toUpperCase();
+  return ALLOWED_MM_REST_ROUTES.some(
+    (route) => route.methods.has(upperMethod) && route.pattern.test(normalizedPath),
+  );
+}
+
 export function isCreatePostRequest(method: string | undefined, url: string | undefined): boolean {
   return method === "POST" && (url ?? "").split("?")[0] === "/api/v4/posts";
 }
@@ -149,6 +212,14 @@ export function createMmRestProxyHandler(
     return postObserver;
   };
   return (req, res) => {
+    if (!isAllowedMmRestRequest(req.method, req.url)) {
+      logger.warn("[mm-proxy] blocked disallowed Mattermost REST route", {
+        method: req.method,
+        path: (req.url ?? "").split("?")[0],
+      });
+      res.status(403).json({ error: "Forbidden Mattermost API route" });
+      return;
+    }
     if (!MM_INTERNAL_URL) {
       logger.error("[mm-proxy] MM_INTERNAL_URL unset — cannot proxy MM REST");
       res.status(502).json({ error: "Chat service misconfigured" });

@@ -58,6 +58,9 @@ function timingSafeEqual(a: string, b: string): boolean {
 }
 
 function authorize(req: Request, token: string | undefined, res: Response): boolean {
+  if (req.boundTenant?.kind === "platform" && req.boundTenant.actor === "glm-controller") {
+    return true;
+  }
   if (!token) {
     res.status(503).json({ error: "model key issuer disabled" });
     return false;

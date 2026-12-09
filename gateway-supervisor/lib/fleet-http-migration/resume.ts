@@ -8,7 +8,7 @@ import {
   type MigrationProgressRequestBody,
   SIGNATURE_HEADER,
 } from "@octogee/shared/types/fleet-controller";
-import { gatewayScopedJobId, verifyFleetRequest } from "../fleet-signature.js";
+import { gatewayScopedJobId, verifyFleetHttpRequest } from "../fleet-signature.js";
 import { rejectMisaddressedGateway } from "../fleet-gateway-path.js";
 import type { UserLifecycleAdapter } from "../user-lifecycle.js";
 import { type MigrationHandlerDeps, ensureMigrationGiteaKey, parseAndVerifyJsonBody } from "./shared.js";
@@ -38,10 +38,14 @@ function parseAndVerifySurgeBody(
     return null;
   }
   const signature = req.header(SIGNATURE_HEADER);
-  if (!verifyFleetRequest(
+  if (!verifyFleetHttpRequest(
     deps.publicKey,
-    gatewayScopedJobId(body.migrationId, deps.gatewayId),
-    rawBody,
+    {
+      method: req.method ?? "",
+      path: req.originalUrl ?? req.path ?? "",
+      jobId: gatewayScopedJobId(body.migrationId, deps.gatewayId),
+      rawBody,
+    },
     signature ?? undefined,
   )) {
     log(`[surge-handoff] bad signature migrationId=${body.migrationId}`);

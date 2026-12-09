@@ -150,11 +150,24 @@ export function installRollRosterGate(gate: RequestHandler): void {
   activeRollRosterGate = gate;
 }
 
+const TRUST_PROXY_HOPS_ENV = "OCTOGEE_TRUST_PROXY_HOPS";
+const DEFAULT_TRUST_PROXY_HOPS = 2;
+
+export function trustProxyHopsFromEnv(raw: string | undefined = process.env[TRUST_PROXY_HOPS_ENV]): number {
+  const value = raw?.trim() ?? "";
+  if (value === "") return DEFAULT_TRUST_PROXY_HOPS;
+  const hops = Number(value);
+  if (!/^\d+$/.test(value) || !Number.isSafeInteger(hops)) {
+    throw new Error(`${TRUST_PROXY_HOPS_ENV} must be a non-negative integer, got ${JSON.stringify(raw)}`);
+  }
+  return hops;
+}
+
 export function createApp() {
 installDefaultUserEntitlements();
 const app: Express = express();
 // client → GCLB (appends client-ip, lb-ip) → gateway-router → this app
-app.set("trust proxy", 2);
+app.set("trust proxy", trustProxyHopsFromEnv());
 
 const metricsRegistry = new Registry();
 collectDefaultMetrics({ register: metricsRegistry });

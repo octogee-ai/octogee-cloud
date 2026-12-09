@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { installDefaultUserEntitlements } from "@octogee/shared/types/user-entitlements";
 import type { UserProvisioningStatus } from "@octogee/shared/types/provisioning-service";
 import { startFakeProvisioningService, type FakeProvisioningService } from "./fixtures/provisioning-service-fake.js";
@@ -96,6 +96,11 @@ describe.skipIf(!dsn)("provisioning spec writer, backfill and mirror on PostgreS
 
   beforeAll(() => {
     installDefaultUserEntitlements();
+    process.env.ENCRYPTION_ROOT_KEY = Buffer.alloc(32, 5).toString("base64");
+  });
+
+  afterAll(() => {
+    delete process.env.ENCRYPTION_ROOT_KEY;
   });
 
   beforeEach(async () => {

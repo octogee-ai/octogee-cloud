@@ -22,7 +22,7 @@ import { isValidUsername } from "@octogee/shared/types/identity";
 import type { OpenMigrationTlsEndpoint } from "../migration-rsync-tls.js";
 import type { OpenClawCommand } from "../openclaw-cli.js";
 import { upgradeImportedAgentStores } from "../openclaw-import-upgrade.js";
-import { gatewayScopedJobId, verifyFleetRequest } from "../fleet-signature.js";
+import { gatewayScopedJobId, verifyFleetHttpRequest } from "../fleet-signature.js";
 import { rejectMisaddressedGateway } from "../fleet-gateway-path.js";
 import type { UserLifecycleAdapter } from "../user-lifecycle.js";
 import { withUserRemoval } from "../user-removal-exclusion.js";
@@ -247,10 +247,14 @@ export function parseAndVerifyJsonBody<T extends MigrationRequestBody>(
 
   const sigHeader = req.header(SIGNATURE_HEADER);
 
-const sigValid = verifyFleetRequest(
+  const sigValid = verifyFleetHttpRequest(
     deps.publicKey,
-    scopeJobId(body.migrationId, deps.gatewayId),
-    rawBody,
+    {
+      method: req.method ?? "",
+      path: req.originalUrl ?? req.path ?? "",
+      jobId: scopeJobId(body.migrationId, deps.gatewayId),
+      rawBody,
+    },
     sigHeader ?? undefined,
   );
   if (!sigValid) {

@@ -3,7 +3,7 @@ import { generateKeyPairSync } from "node:crypto";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
 
-import { signFleetRequest } from "../lib/fleet-signature.js";
+import { signFleetHttpRequest } from "../lib/fleet-signature.js";
 import { fleetStatePrivateProjectAgentWorkspace } from "../lib/fleet-provisioner.js";
 import { createFleetStateHandler } from "../lib/fleet-state-http.js";
 import {
@@ -66,10 +66,11 @@ function signedPost(
   privateKey = FLEET_CONTROLLER.privateKey,
 ) {
   const rawBody = JSON.stringify(body);
+  const path = `${FLEET_STATE_PATH}/${pathGatewayId}`;
   return request(app)
-    .post(`${FLEET_STATE_PATH}/${pathGatewayId}`)
+    .post(path)
     .set("content-type", "application/json")
-    .set(SIGNATURE_HEADER, signFleetRequest(privateKey, String(body.requestId), rawBody))
+    .set(SIGNATURE_HEADER, signFleetHttpRequest(privateKey, { method: "POST", path, jobId: String(body.requestId), rawBody }))
     .send(rawBody);
 }
 
@@ -147,10 +148,11 @@ describe("signed fleet state endpoint", () => {
   });
 
   it("rejects an unparseable body before it reaches the state read", async () => {
+    const path = `${FLEET_STATE_PATH}/shared-a`;
     const res = await request(appWith())
-      .post(`${FLEET_STATE_PATH}/shared-a`)
+      .post(path)
       .set("content-type", "application/json")
-      .set(SIGNATURE_HEADER, signFleetRequest(FLEET_CONTROLLER.privateKey, "req-1", "not json"))
+      .set(SIGNATURE_HEADER, signFleetHttpRequest(FLEET_CONTROLLER.privateKey, { method: "POST", path, jobId: "req-1", rawBody: "not json" }))
       .send("not json");
 
     expect(res.status).toBe(400);

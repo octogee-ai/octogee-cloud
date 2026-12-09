@@ -33,7 +33,6 @@ import projectsRepoSourceRoutes from "./projects/repo-source.js";
 import githubPullRequestRoutes from "./projects/github-pull-request.js";
 import projectsSettingsRoutes from "./projects/settings.js";
 
-
 import type { ProductModelAccessReader } from "../lib/product-model-access.js";
 import { requireAuth } from "@octogee/core/http/auth";
 

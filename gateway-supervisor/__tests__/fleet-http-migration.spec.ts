@@ -42,7 +42,7 @@ import {
   findPathTraversalViolation,
   type MigrationHandlerDeps,
 } from "../lib/fleet-http-migration/index.js";
-import { heldNativeSourceReconcileJobId, gatewayScopedJobId, signFleetRequest, sourceActivationReadinessJobId } from "../lib/fleet-signature.js";
+import { heldNativeSourceReconcileJobId, gatewayScopedJobId, signFleetHttpRequest, sourceActivationReadinessJobId } from "../lib/fleet-signature.js";
 import { reserveLoopbackPort } from "../lib/migration-rsync-tls.js";
 import { liveImportAdmissionPath } from "../lib/migration-staging.js";
 import {
@@ -154,8 +154,16 @@ const RESTORE_SNAPSHOT = {
 
 // The fleet controller scopes every pod-addressed signature to the gateway it addresses; the
 // handlers reject anything minted for a sibling.
-function signForPod(jobId: string, rawBody: string, gatewayId: string = GATEWAY_ID): string {
-  return signFleetRequest(PRIVATE_KEY, gatewayScopedJobId(jobId, gatewayId), rawBody);
+function rpcPath(gatewayId: string = GATEWAY_ID): string {
+  return `/rpc/${gatewayId}`;
+}
+
+function signRpc(jobId: string, rawBody: string, path: string = rpcPath(), nowMs?: number): string {
+  return signFleetHttpRequest(PRIVATE_KEY, { method: "POST", path, jobId, rawBody }, nowMs);
+}
+
+function signForPod(jobId: string, rawBody: string, gatewayId: string = GATEWAY_ID, path: string = rpcPath(gatewayId)): string {
+  return signRpc(gatewayScopedJobId(jobId, gatewayId), rawBody, path);
 }
 
 function mkRequest<T>(
@@ -165,12 +173,15 @@ function mkRequest<T>(
     rawBody?: string;
     localAddress?: string;
     pathGatewayId?: string;
+    path?: string;
   } = {},
 ): Request {
   const rawBody = opts.rawBody ?? JSON.stringify(body);
   const headers: Record<string, string> = {};
   if (opts.signature !== undefined) headers[SIGNATURE_HEADER.toLowerCase()] = opts.signature;
   return {
+    method: "POST",
+    originalUrl: opts.path ?? rpcPath(opts.pathGatewayId ?? GATEWAY_ID),
     header: (name: string) => headers[name.toLowerCase()],
     params: { gatewayId: opts.pathGatewayId ?? GATEWAY_ID },
     rawBody,
@@ -565,7 +576,7 @@ describe("createQuiesceHandler", () => {
     const handler = createQuiesceHandler(mkDeps());
     const rawBody = JSON.stringify(SAMPLE_QUIESCE);
     const req = mkRequest(SAMPLE_QUIESCE, {
-      signature: signForPod(SAMPLE_QUIESCE.migrationId, rawBody),
+      signature: signForPod(SAMPLE_QUIESCE.migrationId, rawBody, GATEWAY_ID, rpcPath("someone-else")),
       pathGatewayId: "someone-else",
     });
     const { res, getStatus, getBody } = mkResponse();
@@ -574,6 +585,30 @@ describe("createQuiesceHandler", () => {
 
     expect(getStatus()).toBe(400);
     expect(JSON.stringify(getBody())).not.toContain(GATEWAY_ID);
+  });
+
+  it("refuses a quiesce signature replayed on another migration route", async () => {
+    const rawBody = JSON.stringify(SAMPLE_QUIESCE);
+    const signature = signForPod(SAMPLE_QUIESCE.migrationId, rawBody, GATEWAY_ID, `/quiesce/${GATEWAY_ID}`);
+    const adapter = mkAdapter();
+    for (const [route, create] of [
+      ["resume", createResumeHandler],
+      ["verify", createVerifyHandler],
+      ["unmount", createUnmountHandler],
+    ] as const) {
+      const { res, getStatus, getBody } = mkResponse();
+      await create(mkDeps({ adapter }))(mkRequest(SAMPLE_QUIESCE, { signature, path: `/${route}/${GATEWAY_ID}` }), res, vi.fn());
+      expect(getStatus()).toBe(401);
+      expect(getBody()).toEqual({ error: "invalid signature" });
+    }
+  });
+
+  it("refuses a quiesce signature older than the freshness window", async () => {
+    const rawBody = JSON.stringify(SAMPLE_QUIESCE);
+    const stale = signRpc(gatewayScopedJobId(SAMPLE_QUIESCE.migrationId, GATEWAY_ID), rawBody, rpcPath(), Date.now() - 61_000);
+    const { res, getStatus } = mkResponse();
+    await createQuiesceHandler(mkDeps())(mkRequest(SAMPLE_QUIESCE, { signature: stale }), res, vi.fn());
+    expect(getStatus()).toBe(401);
   });
 
   it("rejects missing migrationId/slug with 400", async () => {
@@ -1111,7 +1146,7 @@ describe("held Native source maintenance admission", () => {
   it("requires the in-guest keeper even on a correctly signed request", async () => {
     const readHeldSourceSnapshot = vi.fn(), req = request(), res = mkResponse();
     await createHeldNativeSourceReconcileHandler(mkDeps({ readHeldSourceSnapshot }))(mkRequest(req, {
-      signature: signFleetRequest(PRIVATE_KEY, heldNativeSourceReconcileJobId(req.migrationId, GATEWAY_ID), JSON.stringify(req)),
+      signature: signRpc(heldNativeSourceReconcileJobId(req.migrationId, GATEWAY_ID), JSON.stringify(req)),
     }), res.res);
     expect(res.getStatus()).toBe(409);
     expect(readHeldSourceSnapshot).not.toHaveBeenCalled();
@@ -2092,7 +2127,7 @@ describe("queued-rsync migration control handlers", () => {
     const adapter = mkAdapter({ exportOpenClawActivationManifest });
     const log = vi.fn();
     const body = { migrationId: "mig-1", slug: "chris" };
-    const signature = signFleetRequest(PRIVATE_KEY, sourceActivationReadinessJobId("mig-1", GATEWAY_ID), JSON.stringify(body));
+    const signature = signRpc(sourceActivationReadinessJobId("mig-1", GATEWAY_ID), JSON.stringify(body));
     const { res, getStatus, getBody } = mkResponse();
 
     await createSourceActivationReadinessHandler(mkDeps({ adapter, log }))(mkRequest(body, { signature }), res, vi.fn());
@@ -2108,7 +2143,7 @@ describe("queued-rsync migration control handlers", () => {
     const adapter = mkAdapter({ exportOpenClawActivationManifest });
     const body = { migrationId: "mig-1", slug: "chris" };
     const raw = JSON.stringify(body);
-    const readiness = mkRequest(body, { signature: signFleetRequest(PRIVATE_KEY, sourceActivationReadinessJobId("mig-1", GATEWAY_ID), raw) });
+    const readiness = mkRequest(body, { signature: signRpc(sourceActivationReadinessJobId("mig-1", GATEWAY_ID), raw) });
     const legacy = mkRequest(body, { signature: signForPod("mig-1", raw) });
     const probes = [
       [createActivationManifestExportHandler, readiness],

@@ -28,9 +28,9 @@ function denied(
   res: Response,
   key: string,
 ): boolean {
-
-if (!key) {
-    return false;
+  if (!key?.trim()) {
+    res.status(503).json({ error: "BYOSub device-auth internal auth is not configured" });
+    return true;
   }
   const presented = req.header("X-Internal-Service-Key") ?? "";
   if (!internalKeyEquals(presented, key)) {

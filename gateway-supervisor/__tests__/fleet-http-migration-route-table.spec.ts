@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerMigrationRoutes, type MigrationHandlerDeps } from "../lib/fleet-http-migration/index.js";
 import type { SurgeOpenClawProcessHandlerDeps } from "../lib/surge-openclaw-process-http.js";
 import type { UserLifecycleAdapter } from "../lib/user-lifecycle.js";
-import { gatewayScopedJobId, heldNativeSourceReconcileJobId, signFleetRequest, sourceActivationReadinessJobId } from "../lib/fleet-signature.js";
+import { gatewayScopedJobId, heldNativeSourceReconcileJobId, signFleetHttpRequest, sourceActivationReadinessJobId } from "../lib/fleet-signature.js";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
 import { FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
 
@@ -142,9 +142,15 @@ describe("migration route table", () => {
     };
     for (const entry of ROUTE_TABLE) {
       const scope = scopes[entry.split(" ")[1]!] ?? gatewayScopedJobId;
-      const response = await request(app).post(routePath(entry, "gw-other"))
+      const reqPath = routePath(entry, "gw-other");
+      const response = await request(app).post(reqPath)
         .set("content-type", "application/json")
-        .set(SIGNATURE_HEADER, signFleetRequest(FLEET_KEY_PAIR.privateKey, scope(PROBE_BODY.migrationId, GATEWAY_ID), rawBody))
+        .set(SIGNATURE_HEADER, signFleetHttpRequest(FLEET_KEY_PAIR.privateKey, {
+          method: "POST",
+          path: reqPath,
+          jobId: scope(PROBE_BODY.migrationId, GATEWAY_ID),
+          rawBody,
+        }))
         .send(rawBody);
       expect([entry, response.status, response.body]).toEqual([entry, 400, { error: "path gatewayId does not match this gateway" }]);
     }
@@ -153,9 +159,15 @@ describe("migration route table", () => {
   it("refuses a request signed for the ordinary migration scope on the separately scoped routes", async () => {
     const app = migrationApp();
     const rawBody = JSON.stringify(PROBE_BODY);
-    const signature = signFleetRequest(FLEET_KEY_PAIR.privateKey, gatewayScopedJobId(PROBE_BODY.migrationId, GATEWAY_ID), rawBody);
     for (const path of ["/held-native-source-reconcile", "/source-activation-ready", "/durable-rebuild-preflight", "/resume-fresh-target"]) {
-      const response = await request(app).post(`${path}/${GATEWAY_ID}`)
+      const reqPath = `${path}/${GATEWAY_ID}`;
+      const signature = signFleetHttpRequest(FLEET_KEY_PAIR.privateKey, {
+        method: "POST",
+        path: reqPath,
+        jobId: gatewayScopedJobId(PROBE_BODY.migrationId, GATEWAY_ID),
+        rawBody,
+      });
+      const response = await request(app).post(reqPath)
         .set("content-type", "application/json").set(SIGNATURE_HEADER, signature).send(rawBody);
       expect([path, response.status, response.body]).toEqual([path, 401, { error: "invalid signature" }]);
     }

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
 import { createDurableConfigPreflightHandler } from "../lib/fleet-http-migration/durable-config-preflight.js";
 import type { MigrationHandlerDeps } from "../lib/fleet-http-migration/shared.js";
-import { gatewayScopedJobId, signFleetRequest } from "../lib/fleet-signature.js";
+import { gatewayScopedJobId, signFleetHttpRequest } from "../lib/fleet-signature.js";
 
 vi.mock("../lib/openclaw-installed-build.js", () => ({
   readInstalledOpenClawBuild: async () => "b".repeat(40),
@@ -63,9 +63,17 @@ function invoke(target: "builder-b" | "builder-c" | "shared-a", scoped: boolean,
       targetRelease: { release: 2, openclawSourceSha: "b".repeat(40), payloadHash: "c".repeat(64) },
     } } : {}),
   });
-  const signature = signFleetRequest(privateKey,
-    gatewayScopedJobId(scoped ? `durable-rebuild-preflight/${migrationId}` : migrationId, gatewayId), rawBody);
+  const requestPath = `/durable-rebuild-preflight/${target}`;
+  const signature = signFleetHttpRequest(privateKey, {
+    method: "POST",
+    path: requestPath,
+    jobId: gatewayScopedJobId(scoped ? `durable-rebuild-preflight/${migrationId}` : migrationId, gatewayId),
+    rawBody,
+  });
   const req = {
+    method: "POST",
+    originalUrl: requestPath,
+    path: requestPath,
     rawBody, params: { gatewayId: target },
     header: (name: string) => name === SIGNATURE_HEADER ? signature : undefined,
   } as unknown as Request;

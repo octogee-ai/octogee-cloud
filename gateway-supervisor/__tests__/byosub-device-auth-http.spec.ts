@@ -51,15 +51,16 @@ function fakeManager(over: Partial<DeviceAuthManager> = {}): DeviceAuthManager {
 }
 
 describe("device-auth start handler — internal-key guarded", () => {
-  it("allows start when no internal key is configured", async () => {
+  it("fails closed with 503 when no internal key is configured", async () => {
     const mgr = fakeManager();
-    const { res, getBody } = mkRes();
+    const { res, getStatus, getBody } = mkRes();
     await createDeviceAuthStartHandler({
       manager: mgr,
       internalServiceKey: "",
     })(mkReq({ body: { agentId: "octogee-a-coach" } }), res, vi.fn());
-    expect(mgr.start).toHaveBeenCalledWith("octogee-a-coach");
-    expect(getBody()).toMatchObject({ flowId: "f1", state: "awaiting_user" });
+    expect(getStatus()).toBe(503);
+    expect(getBody()).toEqual({ error: "BYOSub device-auth internal auth is not configured" });
+    expect(mgr.start).not.toHaveBeenCalled();
   });
 
   it("401 when the key is missing or wrong", async () => {
@@ -134,16 +135,17 @@ describe("device-auth start handler — internal-key guarded", () => {
 });
 
 describe("device-auth status handler", () => {
-  it("allows status when no internal key is configured", () => {
+  it("fails closed with 503 when no internal key is configured", () => {
     const mgr = fakeManager();
-    const { res, getBody } = mkRes();
+    const { res, getStatus, getBody } = mkRes();
     createDeviceAuthStatusHandler({ manager: mgr, internalServiceKey: "" })(
       mkReq({ params: { flowId: "f1" } }),
       res,
       vi.fn(),
     );
-    expect(mgr.status).toHaveBeenCalledWith("f1");
-    expect(getBody()).toEqual({ state: "awaiting_user", expiresInMinutes: 12 });
+    expect(getStatus()).toBe(503);
+    expect(getBody()).toEqual({ error: "BYOSub device-auth internal auth is not configured" });
+    expect(mgr.status).not.toHaveBeenCalled();
   });
 
   it("401 on a bad internal key (no flow info leaked)", () => {

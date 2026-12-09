@@ -52,10 +52,10 @@ describe("internalFetch", () => {
     expect(headers).toEqual({ [SIDECAR_BROKER_TOKEN_HEADER]: "sidecar-jwt" });
   });
 
-  it("adds both internal key and projected service-account token headers", async () => {
+  it("adds both internal key and projected service-account token headers on loopback", async () => {
     const seen: RequestInit[] = [];
     await internalFetch(
-      "http://gateway-edge.local/api/model-credentials/subscription/auth-state",
+      "http://127.0.0.1:3003/internal/byosub/device-auth/start",
       { method: "POST" },
       {
         internalServiceKey: "service-key",
@@ -72,10 +72,44 @@ describe("internalFetch", () => {
     expect(headers.get("x-k8s-sa-token")).toBe("projected-jwt");
   });
 
+  it.each([
+    "https://api.example.com/internal/fleet/assigned-users",
+    "http://octogee-api/internal/fleet/assigned-users",
+    "http://gateway-edge.local/api/model-credentials/subscription/auth-state",
+    "http://127.0.0.1.evil.example/internal/byosub/device-auth/start",
+  ])("keeps the internal service key off a non-loopback origin: %s", async (url) => {
+    const seen: RequestInit[] = [];
+    await internalFetch(url, {}, {
+      internalServiceKey: "service-key",
+      tokenPath: await tokenFile("projected-jwt\n"),
+      fetchImpl: async (_url, init) => {
+        seen.push(init ?? {});
+        return new Response("ok");
+      },
+    });
+
+    const headers = new Headers(seen[0].headers);
+    expect(headers.get("x-internal-service-key")).toBeNull();
+    expect(headers.get("x-k8s-sa-token")).toBe("projected-jwt");
+  });
+
+  it("drops a caller-supplied internal service key header bound for a non-loopback origin", async () => {
+    const seen: RequestInit[] = [];
+    await internalFetch("https://api.example.com/x", { headers: { "X-Internal-Service-Key": "leak" } }, {
+      tokenPath: path.join(os.tmpdir(), "missing-token-" + Math.random()),
+      fetchImpl: async (_url, init) => {
+        seen.push(init ?? {});
+        return new Response("ok");
+      },
+    });
+
+    expect(new Headers(seen[0].headers).get("x-internal-service-key")).toBeNull();
+  });
+
   it("omits the service-account token header when the projected token is missing", async () => {
     const seen: RequestInit[] = [];
     await internalFetch(
-      "http://gateway-edge.local/api/model-credentials/subscription/auth-state",
+      "http://localhost:3003/internal/byosub/device-auth/start",
       {},
       {
         internalServiceKey: "service-key",

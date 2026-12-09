@@ -82,7 +82,7 @@ describe('readConnectorAccessToken', () => {
     expect(decryptSecret).not.toHaveBeenCalled();
   });
 
-  it('uses the connector token broker, avoiding local Firestore and KMS', async () => {
+  it('uses the connector token broker with the sidecar-only capability, avoiding local Firestore and KMS', async () => {
     process.env.CONNECTOR_TOKEN_BROKER_URL = 'http://octogee-api.octogee-test.svc.cluster.local:3001';
     process.env.GATEWAY_ID = 'default';
     vi.mocked(internalFetch).mockResolvedValue(
@@ -100,13 +100,25 @@ describe('readConnectorAccessToken', () => {
         method: 'POST',
         headers: {
           'content-type': 'application/json',
-          'x-octogee-gateway-credential-token': 'credential-token',
+          'x-octogee-sidecar-broker-token': 'sidecar-token',
         },
         body: JSON.stringify({ gatewayId: 'default', uid: 'u-alice', connectorId: 'github' }),
       }),
       expect.any(Object),
     );
     expect(decryptSecret).not.toHaveBeenCalled();
+  });
+
+  it('fails closed with 503 when the sidecar broker capability is unavailable', async () => {
+    process.env.CONNECTOR_TOKEN_BROKER_URL = 'http://octogee-api.octogee-test.svc.cluster.local:3001';
+    process.env.GATEWAY_ID = 'default';
+    vi.mocked(sidecarBrokerHeaders).mockRejectedValueOnce(new Error('projected sidecar broker token unavailable'));
+
+    await expect(readConnectorAccessToken('u-alice', 'github')).rejects.toMatchObject({
+      status: 503,
+      errorCode: 'sidecar_broker_credential_unavailable',
+    });
+    expect(internalFetch).not.toHaveBeenCalled();
   });
 
   it('returns null when the broker returns 404', async () => {

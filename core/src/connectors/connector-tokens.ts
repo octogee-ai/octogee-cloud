@@ -1,6 +1,5 @@
 import type { ConnectorTokenSecret, PlatformStateRepositories, PlatformStateStore } from "../platform-state/index.js";
 import {
-  gatewayCredentialHeaders,
   sidecarBrokerHeaders,
 } from "../internal-fetch.js";
 import { platformStateStore } from "../identity/platform-state-store.js";
@@ -98,6 +97,14 @@ export class ConnectorTokenBrokerError extends ConnectorTokenReadError {
   }
 }
 
+async function connectorBrokerHeaders(): Promise<Record<string, string>> {
+  try {
+    return await sidecarBrokerHeaders();
+  } catch {
+    throw new ConnectorTokenReadError(503, "sidecar_broker_credential_unavailable");
+  }
+}
+
 async function readConnectorAccessTokenViaBroker(
   baseUrl: string,
   uid: string | null,
@@ -115,7 +122,7 @@ async function readConnectorAccessTokenViaBroker(
       method: "POST",
       headers: {
         "content-type": "application/json",
-        ...await gatewayCredentialHeaders(),
+        ...await connectorBrokerHeaders(),
       },
       body: JSON.stringify({
         gatewayId,
@@ -236,12 +243,7 @@ export async function readOwnerGithubProjectCloneAccess(
 ): Promise<GithubProjectCloneAccess | null> {
   const { baseUrl, gatewayId, builderSlug } = githubProjectCloneBrokerIdentity();
 
-  let headers: Record<string, string>;
-  try {
-    headers = await sidecarBrokerHeaders();
-  } catch {
-    throw new ConnectorTokenReadError(503, "sidecar_broker_credential_unavailable");
-  }
+  const headers = await connectorBrokerHeaders();
 
   const res = await internalFetch(
     `${trimBaseUrl(baseUrl)}/internal/connectors/github-project-clone-access`,

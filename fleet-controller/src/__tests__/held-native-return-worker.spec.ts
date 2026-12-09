@@ -4,7 +4,7 @@ import { createNativeReturnTargetExclusion, retiredTargetRoutesAbsent } from "..
 import { createCompensatingNativeReturn } from "../lib/compensating-native-return.js";
 import { gatewayRoot } from "@octogee/core-testing/admin-dry-run-app";
 import { claimGatewayRetirementInStore } from "@octogee/core/gateway-retirement-claim";
-import { gatewayScopedJobId, verifyFleetRequest } from "@octogee/core/fleet-signature";
+import { gatewayScopedJobId, verifyFleetHttpRequest } from "@octogee/core/fleet-signature";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { createHeldNativeReturnDestinationVerifier } from "../lib/held-native-return-destination.js";
@@ -352,7 +352,7 @@ it("requires a live scoped import denial from the same ready destination pod", a
     expect(url).toBe(`http://10.1.2.3:3003/target-import-hold/${targetGatewayId}`);
     const body = String(init?.body);
     const sig = new Headers(init?.headers).get(SIGNATURE_HEADER);
-    expect(verifyFleetRequest(publicKey, gatewayScopedJobId(schedulerMigrationId, targetGatewayId), body, sig ?? undefined)).toBe(true);
+    expect(verifyFleetHttpRequest(publicKey, { method: "POST", path: `/target-import-hold/${targetGatewayId}`, jobId: gatewayScopedJobId(schedulerMigrationId, targetGatewayId), rawBody: body }, sig ?? undefined)).toBe(true);
     if (responseMode === "old") return new Response(null, { status: 404 });
     if (responseMode === "replaced") podUid = "different";
     const observed = JSON.parse(body);
@@ -386,7 +386,7 @@ it("witnesses the exact held owner over retained Pod loopback while migration in
       execute(args);
       const request = JSON.parse(options!.stdin!);
       expect(request.path).toBe(`/target-import-hold/${targetGatewayId}`);
-      expect(verifyFleetRequest(publicKey, gatewayScopedJobId(schedulerMigrationId, targetGatewayId), request.body, request.signature)).toBe(true);
+      expect(verifyFleetHttpRequest(publicKey, { method: "POST", path: request.path, jobId: gatewayScopedJobId(schedulerMigrationId, targetGatewayId), rawBody: request.body }, request.signature)).toBe(true);
       return { code: 0, stderr: "", stdout: JSON.stringify({ status: 200, proof: { ...JSON.parse(request.body), held: true } }) };
     },
   });

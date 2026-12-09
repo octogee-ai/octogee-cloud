@@ -228,7 +228,12 @@ describe("checkpointHome", () => {
     const [url, upload, commit, prune] = h.fetches;
     expect(url.url).toBe("http://10.128.9.9:3001/internal/fleet/computer-home/checkpoint-url");
     expect(JSON.parse(String(url.init.body))).toEqual({ gatewayId: "b-x", slug: "bob", size: 2048 });
-    expect(url.init.headers).toMatchObject({ "x-k8s-sa-token": "id-octogee-api", "x-octogee-gateway-credential-token": "id-octogee-api-gateway-credentials" });
+    expect(url.init.headers).toMatchObject({ "x-k8s-sa-token": "id-octogee-api", "x-octogee-sidecar-broker-token": "id-octogee-api-sidecar-broker" });
+    expect(url.init.headers).not.toHaveProperty("x-octogee-gateway-credential-token");
+    for (const call of [commit, prune]) {
+      expect(call.init.headers).toMatchObject({ "x-octogee-sidecar-broker-token": "id-octogee-api-sidecar-broker" });
+      expect(call.init.headers).not.toHaveProperty("x-octogee-gateway-credential-token");
+    }
     expect(upload).toMatchObject({ url: signedUpload.url, init: { method: "PUT", body: "body:/tmp/octogee-home-checkpoint-xyz/home.tar.gz" } });
     expect(upload.init.headers).toEqual({ "content-type": "application/gzip", "x-goog-if-generation-match": "0" });
     expect(JSON.parse(String(commit.init.body))).toEqual({ gatewayId: "b-x", slug: "bob", name: NAME, size: 2048, sha256: SHA, requestedAt: null, coverage: "builder-home-v2", writerProtocol: 2 });

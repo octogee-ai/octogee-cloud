@@ -8,7 +8,7 @@ import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { createJournalFixtureStore, journalRowsIn } from "@octogee/core-testing/journal-store";
 import { GLM_MIGRATION_TRANSFER_TASKS_COLLECTION } from "@octogee/shared/types/glm";
 import { createMigrationClient } from "@octogee/core/fleet-migration-client";
-import { gatewayScopedJobId, verifyFleetRequest } from "@octogee/core/fleet-signature";
+import { gatewayScopedJobId, verifyFleetHttpRequest } from "@octogee/core/fleet-signature";
 import { FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
 import { readTransferAttemptForCleanup } from "../lib/migration-transfer-lease.js";
 import {
@@ -443,8 +443,10 @@ describe("createRsyncMigrationTransfer", () => {
       req.on("data", chunk => { raw += chunk; });
       req.on("end", () => {
         const signature = req.headers[SIGNATURE_HEADER.toLowerCase()];
-        const authorized = typeof signature === "string" && verifyFleetRequest(
-          FLEET_KEY_PAIR.publicKey, gatewayScopedJobId("m1", "gw"), raw, signature,
+        const authorized = typeof signature === "string" && verifyFleetHttpRequest(
+          FLEET_KEY_PAIR.publicKey,
+          { method: req.method ?? "", path: req.url ?? "", jobId: gatewayScopedJobId("m1", "gw"), rawBody: raw },
+          signature,
         );
         calls.push({ path: req.url, authorized });
         setTimeout(() => {

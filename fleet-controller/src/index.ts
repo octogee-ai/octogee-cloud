@@ -291,7 +291,7 @@ import {
 } from "./provisioning-service-runtime.js";
 import type { ProvisioningServiceClient } from "@octogee/core/provisioning-service-client";
 import type { GatewayGitKeyRelease } from "@octogee/core/gateway-root-deletion";
-import { gatewayScopedJobId, signFleetRequest } from "@octogee/core/fleet-signature";
+import { gatewayScopedJobId, signFleetHttpRequest } from "@octogee/core/fleet-signature";
 import {
   readByotSnapshotProjection,
   collectStoredProjectAgentStates,
@@ -4505,11 +4505,13 @@ export async function callUnmountRpc(
   const url = opts.gatewayUrl ?? await resolveGatewayFleetUrl(state, gatewayId, { allowUnready: opts.allowUnready === true });
   const migrationId = opts.migrationId ?? `${tag}-${Date.now()}-${randomUUID().slice(0, 8)}`;
   const body = JSON.stringify({ migrationId, slug, ...(opts.agentStoreErasure ? { agentStoreErasure: opts.agentStoreErasure } : {}) });
-  const signature = signFleetRequest(
-    privateKey,
-    gatewayScopedJobId(migrationId, gatewayId),
-    body,
-  );
+  const path = `/unmount/${gatewayId}`;
+  const signature = signFleetHttpRequest(privateKey, {
+    method: "POST",
+    path,
+    jobId: gatewayScopedJobId(migrationId, gatewayId),
+    rawBody: body,
+  });
   const controller = new AbortController();
   let didTimeout = false;
   const timer = setTimeout(() => {
@@ -4518,7 +4520,7 @@ export async function callUnmountRpc(
   }, timeoutMs);
   let resp: Response;
   try {
-    resp = await fetch(`${url}/unmount/${gatewayId}`, {
+    resp = await fetch(`${url}${path}`, {
       method: "POST",
       headers: {
         "content-type": "application/json",

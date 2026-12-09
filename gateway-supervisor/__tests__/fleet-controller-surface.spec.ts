@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-import { gatewayScopedJobId, signFleetRequest } from "../lib/fleet-signature.js";
+import { gatewayScopedJobId, signFleetHttpRequest } from "../lib/fleet-signature.js";
 import { startFleetController } from "../lib/fleet-provisioner.js";
 import { GIT_KEY_RESYNC_INTERVAL_MS, gitKeyResyncJitterMs } from "../lib/git-key-resync.js";
 import type {
@@ -47,11 +47,12 @@ function controllerOpts(): StartFleetOptions {
 
 function signedFleetStateRequest(port: number, body: Record<string, unknown>): Promise<Response> {
   const rawBody = JSON.stringify(body);
-  return fetch(`http://127.0.0.1:${port}${FLEET_STATE_PATH}/${GATEWAY_ID}`, {
+  const path = `${FLEET_STATE_PATH}/${GATEWAY_ID}`;
+  return fetch(`http://127.0.0.1:${port}${path}`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      [SIGNATURE_HEADER]: signFleetRequest(FLEET_CONTROLLER.privateKey, String(body.requestId), rawBody),
+      [SIGNATURE_HEADER]: signFleetHttpRequest(FLEET_CONTROLLER.privateKey, { method: "POST", path, jobId: String(body.requestId), rawBody }),
     },
     body: rawBody,
   });
@@ -301,15 +302,17 @@ describe("fleet controller port surface", () => {
     controller = await startFleetController(controllerOpts());
 
     const rawBody = JSON.stringify({ migrationId: "m1", slug: "alice" });
-    const res = await fetch(`http://127.0.0.1:${controller.port}/quiesce/${GATEWAY_ID}`, {
+    const path = `/quiesce/${GATEWAY_ID}`;
+    const res = await fetch(`http://127.0.0.1:${controller.port}${path}`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        [SIGNATURE_HEADER]: signFleetRequest(
-          FLEET_CONTROLLER.privateKey,
-          gatewayScopedJobId("m1", "shared-a"),
+        [SIGNATURE_HEADER]: signFleetHttpRequest(FLEET_CONTROLLER.privateKey, {
+          method: "POST",
+          path,
+          jobId: gatewayScopedJobId("m1", "shared-a"),
           rawBody,
-        ),
+        }),
       },
       body: rawBody,
     });
@@ -322,15 +325,17 @@ describe("fleet controller port surface", () => {
     controller = await startFleetController(controllerOpts());
 
     const rawBody = JSON.stringify({ migrationId: "m1", slug: "alice" });
-    const res = await fetch(`http://127.0.0.1:${controller.port}/quiesce/shared-a`, {
+    const path = `/quiesce/shared-a`;
+    const res = await fetch(`http://127.0.0.1:${controller.port}${path}`, {
       method: "POST",
       headers: {
         "content-type": "application/json",
-        [SIGNATURE_HEADER]: signFleetRequest(
-          FLEET_CONTROLLER.privateKey,
-          gatewayScopedJobId("m1", GATEWAY_ID),
+        [SIGNATURE_HEADER]: signFleetHttpRequest(FLEET_CONTROLLER.privateKey, {
+          method: "POST",
+          path,
+          jobId: gatewayScopedJobId("m1", GATEWAY_ID),
           rawBody,
-        ),
+        }),
       },
       body: rawBody,
     });

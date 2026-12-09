@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, type Mock } from "vitest";
 import { MigrationDrainPendingError } from "@octogee/core/fleet-migration-client";
-import { gatewayScopedJobId, verifyFleetRequest } from "@octogee/core/fleet-signature";
+import { gatewayScopedJobId, verifyFleetHttpRequest } from "@octogee/core/fleet-signature";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
 import { EventEmitter } from "node:events";
 import {
@@ -229,9 +229,10 @@ describe("surge handoff direct pod transport", () => {
     const init = fetch.mock.calls[0]![1]!;
     expect(JSON.parse(String(init.body))).toEqual(body);
     const signature = new Headers(init.headers).get(SIGNATURE_HEADER)!;
-    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, gatewayScopedJobId(operationId, GATEWAY_ID), String(init.body), signature)).toBe(true);
-    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, gatewayScopedJobId("stale-clock", GATEWAY_ID), String(init.body), signature)).toBe(false);
-    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, gatewayScopedJobId(operationId, "foreign-gateway"), String(init.body), signature)).toBe(false);
+    const path = "/scheduler/gw-a";
+    expect(verifyFleetHttpRequest(FLEET_KEY_PAIR.publicKey, { method: "POST", path, jobId: gatewayScopedJobId(operationId, GATEWAY_ID), rawBody: String(init.body) }, signature)).toBe(true);
+    expect(verifyFleetHttpRequest(FLEET_KEY_PAIR.publicKey, { method: "POST", path, jobId: gatewayScopedJobId("stale-clock", GATEWAY_ID), rawBody: String(init.body) }, signature)).toBe(false);
+    expect(verifyFleetHttpRequest(FLEET_KEY_PAIR.publicKey, { method: "POST", path, jobId: gatewayScopedJobId(operationId, "foreign-gateway"), rawBody: String(init.body) }, signature)).toBe(false);
   });
 
   it.each([

@@ -117,7 +117,7 @@ describe("real target reservation inspection during forward retry", () => {
     vi.stubEnv("POD_UID", targetPod.uid);
     try {
       const { createHoldSurgeOpenClawHandler } = await import("../../gateway-supervisor/lib/surge-openclaw-process-http.js");
-      const { signFleetRequest, gatewayScopedJobId } = await import("../../gateway-supervisor/lib/fleet-signature.js");
+      const { signFleetHttpRequest, gatewayScopedJobId } = await import("../../gateway-supervisor/lib/fleet-signature.js");
       const { SIGNATURE_HEADER } = await import("../../shared/types/fleet-controller.js");
       const { FLEET_KEY_PAIR } = await import("../../gateway-supervisor/__tests__/fixtures/fleet-keys.js");
       let gate = createSurgeOpenClawProcessGate(root);
@@ -140,10 +140,11 @@ describe("real target reservation inspection during forward retry", () => {
         const handler = createHoldSurgeOpenClawHandler({ publicKey: FLEET_KEY_PAIR.publicKey, gatewayId: "default", configuredBuilder: () => true, processGate });
         const body = { migrationId: input.operationId, slug: input.slug, targetPodUid: input.targetPod.uid, receivingPodUid: input.targetPod.uid, inspectTarget: input.inspectTarget, reserveTarget: input.reserveTarget };
         const rawBody = JSON.stringify(body);
-        const signature = signFleetRequest(FLEET_KEY_PAIR.privateKey, gatewayScopedJobId(input.operationId, "default"), rawBody);
+        const holdPath = "/hold-surge-openclaw/default";
+        const signature = signFleetHttpRequest(FLEET_KEY_PAIR.privateKey, { method: "POST", path: holdPath, jobId: gatewayScopedJobId(input.operationId, "default"), rawBody });
         let status = 200; let result: Record<string, unknown> = {};
         const res = { status(code: number) { status = code; return this; }, json(value: Record<string, unknown>) { result = value; } };
-        await handler({ rawBody, params: { gatewayId: "default" }, header: (name: string) => name.toLowerCase() === SIGNATURE_HEADER.toLowerCase() ? signature : undefined } as never, res as never, vi.fn());
+        await handler({ method: "POST", originalUrl: holdPath, rawBody, params: { gatewayId: "default" }, header: (name: string) => name.toLowerCase() === SIGNATURE_HEADER.toLowerCase() ? signature : undefined } as never, res as never, vi.fn());
         if (status !== 200) throw new Error(JSON.stringify(result));
         return { completionStarted: result.completionStarted as boolean | undefined };
       });

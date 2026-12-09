@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import { heldNativeSourceReconcileJobId, gatewayScopedJobId, signFleetRequest, sourceActivationReadinessJobId, verifyFleetRequest } from "./fleet-signature.js";
+import { heldNativeSourceReconcileJobId, gatewayScopedJobId, sourceActivationReadinessJobId, verifyFleetHttpRequest } from "./fleet-signature.js";
 import { FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
 import {
   CONFIG_PATCH_DEADLINE_MS,
@@ -52,6 +52,14 @@ function captureFetch(handler: (call: CapturedCall) => Response | Promise<Respon
 
 const PRIVATE_KEY = FLEET_KEY_PAIR.privateKey;
 
+function signedFor(call: CapturedCall, jobId: string): boolean {
+  return verifyFleetHttpRequest(
+    FLEET_KEY_PAIR.publicKey,
+    { method: call.method, path: new URL(call.url).pathname, jobId, rawBody: call.body ?? "" },
+    call.headers[SIGNATURE_HEADER.toLowerCase()],
+  );
+}
+
 describe("durable rebuild native preflight", () => {
   const scope = {
     migrationId: "mig-preflight-one", gatewayUrl: "http://target", gatewayId: "target", uid: "owner",
@@ -67,9 +75,8 @@ describe("durable rebuild native preflight", () => {
     const [call] = calls;
     expect(call.url).toBe("http://target/durable-rebuild-preflight/target");
     const job = gatewayScopedJobId("durable-rebuild-preflight/mig-preflight-one", "target");
-    const signature = call.headers[SIGNATURE_HEADER.toLowerCase()];
-    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, job, call.body!, signature)).toBe(true);
-    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, gatewayScopedJobId("mig-preflight-one", "target"), call.body!, signature)).toBe(false);
+    expect(signedFor(call, job)).toBe(true);
+    expect(signedFor(call, gatewayScopedJobId("mig-preflight-one", "target"))).toBe(false);
   });
 
   it("attests the exact pod and categorizes confirmed local runtime re-entry refusal", async () => {
@@ -100,7 +107,7 @@ describe("durable rebuild native preflight", () => {
     expect(call.url).toBe("http://source/durable-rebuild-preflight/shared-a");
     expect(JSON.parse(call.body!)).toMatchObject({ sharedSource: { sourcePodUid: request.sourcePodUid, sourceOpenClawSourceSha: request.sourceOpenClawSourceSha } });
     const job = gatewayScopedJobId(`durable-rebuild-preflight/${request.migrationId}`, request.gatewayId);
-    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, job, call.body!, call.headers[SIGNATURE_HEADER.toLowerCase()])).toBe(true);
+    expect(signedFor(call, job)).toBe(true);
   });
 
   it("fails closed on a missing endpoint or a different accepted revision", async () => {
@@ -123,10 +130,9 @@ describe("MigrationClient Native source activation readiness", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]).toMatchObject({ method: "POST", url });
     const body = calls[0].body!;
-    const signature = calls[0].headers[SIGNATURE_HEADER.toLowerCase()];
     expect(JSON.parse(body)).toEqual({ migrationId: "mig-1", slug: "alice" });
-    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, sourceActivationReadinessJobId("mig-1", "source"), body, signature)).toBe(true);
-    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, gatewayScopedJobId("mig-1", "source"), body, signature)).toBe(false);
+    expect(signedFor(calls[0], sourceActivationReadinessJobId("mig-1", "source"))).toBe(true);
+    expect(signedFor(calls[0], gatewayScopedJobId("mig-1", "source"))).toBe(false);
   });
 
   it("distinguishes the old Express route absence and makes no manifest or transfer fallback request", async () => {
@@ -332,12 +338,7 @@ describe("MigrationClient.quiesce", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0].url).toBe("https://fleet-test.example.com/quiesce/gw-source");
     expect(calls[0].method).toBe("POST");
-    const expectedSig = signFleetRequest(
-      PRIVATE_KEY,
-      gatewayScopedJobId("m1", "gw-source"),
-      calls[0].body!,
-    );
-    expect(calls[0].headers[SIGNATURE_HEADER.toLowerCase()]).toBe(expectedSig);
+    expect(signedFor(calls[0], gatewayScopedJobId("m1", "gw-source"))).toBe(true);
     const parsed = JSON.parse(calls[0].body!);
     expect(parsed).toMatchObject({ migrationId: "m1", slug: "alice", timeoutMs: 30_000 });
   });
@@ -484,8 +485,7 @@ describe("MigrationClient.flushGateway", () => {
       reason: "migration-converge",
       expectedSystemConfigCommit: acceptedCommit,
     });
-    expect(calls[0].headers[SIGNATURE_HEADER.toLowerCase()])
-      .toBe(signFleetRequest(PRIVATE_KEY, gatewayScopedJobId("m1", "target"), calls[0].body!));
+    expect(signedFor(calls[0], gatewayScopedJobId("m1", "target"))).toBe(true);
   });
 });
 
@@ -508,8 +508,7 @@ describe("MigrationClient.unmount", () => {
     expect(calls[0].url).toBe("https://fleet.example.com/unmount/gw-source");
     const parsed = JSON.parse(calls[0].body!);
     expect(parsed).toMatchObject({ migrationId: "m1", slug: "alice" });
-    const expectedSig = signFleetRequest(PRIVATE_KEY, gatewayScopedJobId("m1", "gw-source"), calls[0].body!);
-    expect(calls[0].headers[SIGNATURE_HEADER.toLowerCase()]).toBe(expectedSig);
+    expect(signedFor(calls[0], gatewayScopedJobId("m1", "gw-source"))).toBe(true);
   });
 
   it("treats unmounted=false as success (idempotent — already gone)", async () => {
@@ -545,7 +544,7 @@ describe("MigrationClient.listExportPaths", () => {
 
     expect(calls[0].url).toBe("https://fleet.example.com/export-paths/gw-source");
     expect(JSON.parse(calls[0].body!)).toEqual({ migrationId: "m1", slug: "alice", mode: "keys" });
-    expect(calls[0].headers[SIGNATURE_HEADER.toLowerCase()]).toBe(signFleetRequest(PRIVATE_KEY, gatewayScopedJobId("m1", "gw-source"), calls[0].body!));
+    expect(signedFor(calls[0], gatewayScopedJobId("m1", "gw-source"))).toBe(true);
   });
 
   it("answers no sources when the gateway has nothing to export", async () => {
@@ -661,9 +660,7 @@ describe("MigrationClient.restoreTarget", () => {
       slug: "alice",
       snapshot: { uid: "uid-alice", slug: "alice", coachToken: "coach-token" },
     });
-    expect(calls[0].headers[SIGNATURE_HEADER.toLowerCase()]).toBe(
-      signFleetRequest(PRIVATE_KEY, gatewayScopedJobId("m1", "gw-green"), calls[0].body!),
-    );
+    expect(signedFor(calls[0], gatewayScopedJobId("m1", "gw-green"))).toBe(true);
   });
 });
 
@@ -714,9 +711,7 @@ describe("MigrationClient.verifyTarget", () => {
     expect(res.ready).toBe(true);
     expect(calls[0].url).toBe("https://fleet.example.com/verify/gw-green");
     expect(JSON.parse(calls[0].body!)).toEqual({ migrationId: "m1", slug: "alice" });
-    expect(calls[0].headers[SIGNATURE_HEADER.toLowerCase()]).toBe(
-      signFleetRequest(PRIVATE_KEY, gatewayScopedJobId("m1", "gw-green"), calls[0].body!),
-    );
+    expect(signedFor(calls[0], gatewayScopedJobId("m1", "gw-green"))).toBe(true);
   });
 
   it("throws when the target reports ready=false", async () => {
@@ -871,7 +866,7 @@ it("signs destination progress for its target gateway and preserves HTTP failure
   const { calls, fakeFetch } = captureFetch(() => new Response(JSON.stringify({ ok: true })));
   await reportMigrationProgress({ privateKey: PRIVATE_KEY, resolveGatewayUrl: () => "http://gw-new", fetch: fakeFetch }, "gw-new", event);
   expect(calls[0].url).toBe("http://gw-new/migration-progress/gw-new");
-  expect(calls[0].headers[SIGNATURE_HEADER.toLowerCase()]).toBe(signFleetRequest(PRIVATE_KEY, gatewayScopedJobId("m1", "gw-new"), JSON.stringify(event)));
+  expect(signedFor(calls[0], gatewayScopedJobId("m1", "gw-new"))).toBe(true);
   const failed = captureFetch(() => new Response("offline", { status: 503 }));
   await expect(reportMigrationProgress({ privateKey: PRIVATE_KEY, resolveGatewayUrl: () => "http://gw-new", fetch: failed.fakeFetch }, "gw-new", event)).rejects.toThrow();
 });
@@ -928,8 +923,7 @@ it.each([404, 200])("never falls back to legacy resume from a fresh ensure reque
   await expect(client.resumeFreshTarget(input)).rejects.toThrow(status === 404 ? "target: 404" : "acknowledgement did not match");
   expect(calls).toHaveLength(1);
   expect(calls[0].url).toBe("https://target.example.com/resume-fresh-target/target");
-  expect(calls[0].headers[SIGNATURE_HEADER.toLowerCase()]).toBe(signFleetRequest(PRIVATE_KEY,
-    gatewayScopedJobId("resume-fresh-target/m1", "target"), calls[0].body!));
+  expect(signedFor(calls[0], gatewayScopedJobId("resume-fresh-target/m1", "target"))).toBe(true);
 });
 
 describe("MigrationClient.schedules", () => {
@@ -949,7 +943,7 @@ describe("MigrationClient.schedules", () => {
 
     expect(calls[0].url).toBe("https://fleet-test.example.com/schedules/gw-source");
     expect(JSON.parse(calls[0].body!)).toEqual({ migrationId: "m1", slug: "alice", op: "snapshot" });
-    expect(calls[0].headers[SIGNATURE_HEADER.toLowerCase()]).toBe(signFleetRequest(PRIVATE_KEY, gatewayScopedJobId("m1", "gw-source"), calls[0].body!));
+    expect(signedFor(calls[0], gatewayScopedJobId("m1", "gw-source"))).toBe(true);
   });
 
   it("sends the records to restore and returns the target's tally", async () => {
@@ -1040,7 +1034,7 @@ describe("MigrationClient.scheduler", () => {
     const client = createMigrationClient({ privateKey: PRIVATE_KEY, resolveGatewayUrl: () => "https://fleet-test.example.com", fetch: fakeFetch, transferState: transferNotUnderTest });
     await expect(client.scheduler({ migrationId: "handoff-1", slug: "alice", gatewayId: "gw-source", phase: "hold" })).resolves.toEqual(result);
     expect(calls[0].url).toBe("https://fleet-test.example.com/scheduler/gw-source");
-    expect(calls[0].headers[SIGNATURE_HEADER.toLowerCase()]).toBe(signFleetRequest(PRIVATE_KEY, gatewayScopedJobId("handoff-1", "gw-source"), calls[0].body!));
+    expect(signedFor(calls[0], gatewayScopedJobId("handoff-1", "gw-source"))).toBe(true);
   });
 
   it.each([
@@ -1084,9 +1078,8 @@ describe("held Native source transport", () => {
     const proof = { verifiedAt: 3, appliedFingerprint: "0".repeat(16), activationManifestSha256: "1".repeat(64) };
     const { calls, fakeFetch } = captureFetch(call => {
       const body = JSON.parse(call.body!);
-      const sig = call.headers[SIGNATURE_HEADER.toLowerCase()];
-      expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, heldNativeSourceReconcileJobId("mig-op", "src"), call.body!, sig)).toBe(true);
-      expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, gatewayScopedJobId("mig-op", "src"), call.body!, sig)).toBe(false);
+      expect(signedFor(call, heldNativeSourceReconcileJobId("mig-op", "src"))).toBe(true);
+      expect(signedFor(call, gatewayScopedJobId("mig-op", "src"))).toBe(false);
       expect(body.binding).toEqual(binding);
       expect(body.snapshot).toBeUndefined();
       return Response.json({ proof, nonce: body.nonce, requestId: "r", holdGeneration: "g" });

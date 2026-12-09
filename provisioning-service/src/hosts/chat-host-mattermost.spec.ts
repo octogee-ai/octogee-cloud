@@ -72,7 +72,7 @@ describe("Mattermost chat host adapter", () => {
     const team = api.teams.get(teamId)!;
     expect(team).toMatchObject({ name: "lin", display_name: "Lin's Workshop", type: "I" });
     expect(team.members.get(userId)).toBe("team_user");
-    expect(team.members.has(admin.id)).toBe(true);
+    expect(team.members.has(admin.id)).toBe(false);
     expect(team.members.has(botUserId)).toBe(true);
     expect(api.channelByName(teamId, "off-topic")?.delete_at).toBeGreaterThan(0);
     expect(api.channelByName(teamId, "town-square")?.delete_at).toBe(0);
@@ -84,14 +84,34 @@ describe("Mattermost chat host adapter", () => {
     const agent = api.channels.get(channels.agent!)!;
     expect(agent).toMatchObject({ name: workspaceDefaultAgentChannelName("lin"), type: "P", display_name: "Coach" });
     expect(agent.purpose).toBe(defaultAgentChannelPurpose("Lin"));
-    expect([...agent.members].sort()).toEqual([userId, admin.id, botUserId].sort());
+    expect([...agent.members].sort()).toEqual([userId, botUserId].sort());
     const general = api.channels.get(channels.general)!;
     expect(general).toMatchObject({ name: workspaceGeneralChannelName("lin"), type: "P", display_name: "General" });
-    expect([...general.members].sort()).toEqual([userId, admin.id, botUserId].sort());
+    expect([...general.members].sort()).toEqual([userId, botUserId].sort());
 
     const bot = api.users.get(botUserId)!;
     expect(bot).toMatchObject({ username: workspaceDefaultAgentMmUsername("lin"), is_bot: true, first_name: "Octo", bot_description: "Coach for Lin" });
     expect(general.purpose).toBe("Lin's workspace — general discussion");
+  });
+
+  it("adds the owner to their team as a team user, never a team admin", async () => {
+    const { api } = setup();
+    const owner = api.addUser({ username: "lin" });
+    const memberBodies: unknown[] = [];
+    const fetchImpl = api.fetch;
+    const host = createMattermostChatHost({
+      baseUrl: api.baseUrl,
+      adminToken: "admin-token",
+      adminUserId: null,
+      controlCommandUrl: COMMAND_URL,
+      fetch: async (input, init) => {
+        if (String(input).endsWith("/members") && typeof init?.body === "string") memberBodies.push(JSON.parse(init.body));
+        return fetchImpl(input, init);
+      },
+      log: { info: () => undefined, error: () => undefined },
+    });
+    const { teamId } = await host.ensureTeam({ slug: "lin", displayName: "Lin", userId: owner.id }, signal());
+    expect(memberBodies).toEqual([{ team_id: teamId, user_id: owner.id, roles: "team_user" }]);
   });
 
   it("adopts the recorded bot by ID even when its username differs from the default", async () => {

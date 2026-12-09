@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { verifyFleetRequest } from "@octogee/core/fleet-signature";
+import { verifyFleetHttpRequest } from "@octogee/core/fleet-signature";
 import {
   FLEET_STATE_PATH,
   SIGNATURE_HEADER,
@@ -50,7 +50,7 @@ it("reads workspace support from the addressed running pod, including a held tar
   const fetchImpl = vi.fn<typeof fetch>(async (url, init) => {
     const rawBody = init?.body as string;
     expect(JSON.parse(rawBody)).toMatchObject({ gatewayId, privateProjectCoachSlug: "jack" });
-    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, "compat", rawBody, new Headers(init?.headers).get(SIGNATURE_HEADER)!)).toBe(true);
+    expect(verifyFleetHttpRequest(FLEET_KEY_PAIR.publicKey, { method: init?.method ?? "POST", path: new URL(String(url)).pathname, jobId: "compat", rawBody }, new Headers(init?.headers).get(SIGNATURE_HEADER) ?? undefined)).toBe(true);
     const body = String(url).includes("10.10.0.2")
       ? { ...STATE_BODY, podUid: "held-uid", status: "booting", privateProjectCoachWorkspace: false }
       : STATE_BODY;
@@ -82,8 +82,9 @@ describe("createFleetStateFetcher", () => {
     const rawBody = init.body as string;
     expect(JSON.parse(rawBody)).toEqual({ requestId: "req-1", gatewayId: "builder-jack" });
     const signature = (init.headers as Record<string, string>)[SIGNATURE_HEADER];
-    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, "req-1", rawBody, signature)).toBe(true);
-    expect(verifyFleetRequest(OTHER_FLEET_KEY_PAIR.publicKey, "req-1", rawBody, signature))
+    const req = { method: "POST", path: `${FLEET_STATE_PATH}/builder-jack`, jobId: "req-1", rawBody };
+    expect(verifyFleetHttpRequest(FLEET_KEY_PAIR.publicKey, req, signature)).toBe(true);
+    expect(verifyFleetHttpRequest(OTHER_FLEET_KEY_PAIR.publicKey, req, signature))
       .toBe(false);
   });
 
