@@ -4,16 +4,19 @@ export interface KmsClient {
     encrypt(req: {
         name: string;
         plaintext: Buffer;
+        additionalAuthenticatedData?: Buffer;
     }): Promise<[{
         ciphertext?: KmsBytes | null;
     }, ...unknown[]]>;
     decrypt(req: {
         name: string;
         ciphertext: Buffer;
+        additionalAuthenticatedData?: Buffer;
     }): Promise<[{
         plaintext?: KmsBytes | null;
     }, ...unknown[]]>;
 }
-export declare function createCloudKmsDecryptor(name: string, getClient: () => Pick<KmsClient, "decrypt">): Encryptor["decrypt"];
-export declare function createCloudKmsEncryptor(name: string, getClient: () => KmsClient): Encryptor;
+type KmsClientSource<T> = T | Promise<T>;
+export declare function createCloudKmsDecryptor(name: string, getClient: () => KmsClientSource<Pick<KmsClient, "decrypt">>): Encryptor["decrypt"];
+export declare function createCloudKmsEncryptor(name: string, getClient: () => KmsClientSource<KmsClient>): Encryptor;
 export {};

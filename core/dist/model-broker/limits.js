@@ -1,5 +1,5 @@
 import { readGatewayAuthorizationInStore, } from "../gateway-live-release.js";
-import { normalizeModelBrokerTokenLimits, normalizeModelBrokerTokenPolicy, } from "./tokens.js";
+import { Sha256TtlLruCache, normalizeModelBrokerTokenLimits, normalizeModelBrokerTokenPolicy, } from "./tokens.js";
 export class MissingOwnerModelBrokerGrantError extends Error {
     constructor() {
         super("model broker owner grant required");
@@ -95,12 +95,10 @@ export async function resolveOwnerModelBrokerGrant(input) {
     });
     return { limits, policy, rail, fundedBudget: tier?.fundedBudget ?? null };
 }
-const DEFAULT_GRANT_CACHE_TTL_MS = 60_000;
+const DEFAULT_GRANT_CACHE_TTL_MS = 30_000;
 const DEFAULT_GRANT_CACHE_MAX_ENTRIES = 10_000;
-function cachedGrantIsFresh(entry, now, ttlMs) {
-    if (now - entry.resolvedAt >= ttlMs)
-        return false;
-    const budget = entry.grant.fundedBudget;
+function cachedGrantBudgetIsFresh(grant, now) {
+    const budget = grant.fundedBudget;
     if (!budget)
         return true;
     if (now >= budget.expiresAtMs)
@@ -109,78 +107,34 @@ function cachedGrantIsFresh(entry, now, ttlMs) {
         return true;
     return budget.nextCapIncreaseAtMs === null || now < budget.nextCapIncreaseAtMs;
 }
-function mutableLimitFingerprint(authorization) {
-    const limits = authorization.config.modelBrokerLimits;
-    return [
-        authorization.gateway.updatedAt,
-        authorization.config.configSchemaVersion,
-        limits?.spendWindowUsd ?? null,
-        limits?.spendWeekUsd ?? null,
-        limits?.requestsPerMinute ?? null,
-    ].join(":");
+function grantCacheKey(gatewayId, ownerUid) {
+    return `${gatewayId}\0${ownerUid ?? ""}`;
 }
 export function createCachedOwnerModelBrokerGrantResolver(opts) {
     const ttlMs = opts.ttlMs ?? DEFAULT_GRANT_CACHE_TTL_MS;
     const maxEntries = opts.maxEntries ?? DEFAULT_GRANT_CACHE_MAX_ENTRIES;
-    const cache = new Map();
-    const keysByOwner = new Map();
-    const deleteKey = (key) => {
-        const entry = cache.get(key);
-        if (!entry)
-            return;
-        cache.delete(key);
-        if (entry.ownerUid) {
-            const ownerKeys = keysByOwner.get(entry.ownerUid);
-            ownerKeys?.delete(key);
-            if (ownerKeys && ownerKeys.size === 0)
-                keysByOwner.delete(entry.ownerUid);
-        }
-    };
-    const setKey = (key, grant, resolvedAt, ownerUid) => {
-        cache.set(key, { grant, resolvedAt, ownerUid });
-        if (ownerUid) {
-            let ownerKeys = keysByOwner.get(ownerUid);
-            if (!ownerKeys) {
-                ownerKeys = new Set();
-                keysByOwner.set(ownerUid, ownerKeys);
-            }
-            ownerKeys.add(key);
-        }
-    };
-    const sweepExpired = (now) => {
-        if (cache.size < maxEntries)
-            return;
-        let evicted = 0;
-        for (const [key, entry] of cache) {
-            if (now - entry.resolvedAt >= ttlMs) {
-                deleteKey(key);
-                evicted += 1;
-            }
-        }
-        while (cache.size >= maxEntries) {
-            const oldest = cache.keys().next().value;
-            if (oldest === undefined)
-                break;
-            deleteKey(oldest);
-            evicted += 1;
-        }
-        opts.log?.("llm-broker grant cache swept", { evicted, remaining: cache.size });
-    };
-    const resolve = async ({ gatewayId, ownerUid, now, requireStoredGrant }) => {
+    const cache = new Sha256TtlLruCache({ ttlMs, maxEntries });
+    const resolve = (async ({ gatewayId, ownerUid, now, requireStoredGrant }) => {
         if (requireStoredGrant) {
-            return resolveOwnerModelBrokerGrant({ ...opts, gatewayId, ownerUid: ownerUid ?? undefined, now, requireStoredGrant });
+            return resolveOwnerModelBrokerGrant({
+                ...opts,
+                gatewayId,
+                ownerUid: ownerUid ?? undefined,
+                now,
+                requireStoredGrant,
+            });
         }
+        const key = grantCacheKey(gatewayId, ownerUid);
+        const cached = cache.get(key, now);
+        if (cached && cachedGrantBudgetIsFresh(cached.grant, now)) {
+            return cached.grant;
+        }
+        if (cached)
+            cache.delete(key);
         const authorization = await readGatewayAuthorizationInStore(opts.state, gatewayId);
         if (!authorization) {
             throw new Error(`durable root config unavailable for gateways/${gatewayId}`);
         }
-        const key = `${gatewayId}:${mutableLimitFingerprint(authorization)}:${ownerUid ?? ""}`;
-        const cached = cache.get(key);
-        if (cached && cachedGrantIsFresh(cached, now, ttlMs))
-            return cached.grant;
-        if (cached)
-            deleteKey(key);
-        sweepExpired(now);
         const grant = await resolveOwnerModelBrokerGrant({
             state: opts.state,
             accounts: opts.accounts,
@@ -192,7 +146,7 @@ export function createCachedOwnerModelBrokerGrantResolver(opts) {
             gatewayAuthorization: authorization,
             rails: opts.rails,
         });
-        setKey(key, grant, now, ownerUid);
+        cache.set(key, { gatewayId, ownerUid, grant }, now);
         opts.log?.("llm-broker grant resolved", {
             gatewayId,
             ownerUid,
@@ -204,18 +158,19 @@ export function createCachedOwnerModelBrokerGrantResolver(opts) {
             ...grant.fundedBudget?.logFields,
         });
         return grant;
-    };
-    return Object.assign(resolve, {
-        invalidateOwner(ownerUid) {
-            const ownerKeys = keysByOwner.get(ownerUid);
-            if (!ownerKeys)
-                return;
-            for (const key of [...ownerKeys])
-                deleteKey(key);
-        },
-        clear() {
-            cache.clear();
-            keysByOwner.clear();
-        },
     });
+    resolve.invalidate = (gatewayId, ownerUid) => {
+        if (ownerUid !== undefined) {
+            cache.delete(grantCacheKey(gatewayId, ownerUid));
+            return;
+        }
+        cache.deleteWhere((entry) => entry.gatewayId === gatewayId);
+    };
+    resolve.invalidateOwner = (ownerUid) => {
+        cache.deleteWhere((entry) => entry.ownerUid === ownerUid);
+    };
+    resolve.clear = () => {
+        cache.clear();
+    };
+    return resolve;
 }

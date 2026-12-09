@@ -1598,6 +1598,27 @@ $$;
 CREATE TRIGGER chat_artifacts_respect_deletion_reservation BEFORE INSERT OR UPDATE OF owner_uid ON chat_artifact_jobs
   FOR EACH ROW EXECUTE FUNCTION assert_deletion_artifact_unreserved();
 `;
+const ENCRYPTED_PERSONAL_TOKEN = String.raw `
+ALTER TABLE user_secrets ADD COLUMN encrypted_personal_token text;
+DO $$
+DECLARE
+  constraint_name text;
+BEGIN
+  FOR constraint_name IN
+    SELECT conname
+    FROM pg_catalog.pg_constraint
+    WHERE conrelid = 'user_secrets'::regclass
+      AND contype = 'c'
+      AND pg_catalog.pg_get_constraintdef(oid) LIKE '%personal_token%'
+  LOOP
+    EXECUTE format('ALTER TABLE user_secrets DROP CONSTRAINT %I', constraint_name);
+  END LOOP;
+END $$;
+ALTER TABLE user_secrets ADD CONSTRAINT user_secrets_personal_token_check CHECK (
+  (secret_kind = 'connector') = (personal_token IS NULL AND encrypted_personal_token IS NULL)
+  AND NOT (personal_token IS NOT NULL AND encrypted_personal_token IS NOT NULL)
+);
+`;
 export const PLATFORM_STATE_MIGRATIONS = [
     { version: 1, name: "core-schema", sql: CORE_SCHEMA },
     { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1633,4 +1654,5 @@ export const PLATFORM_STATE_MIGRATIONS = [
     { version: 32, name: "project-membership-teams", sql: PROJECT_MEMBERSHIP_TEAMS },
     { version: 33, name: "deletion-verification-owner", sql: DELETION_VERIFICATION_OWNER },
     { version: 34, name: "project-git-repository-id", sql: PROJECT_GIT_REPOSITORY_ID },
+    { version: 35, name: "encrypted-personal-token", sql: ENCRYPTED_PERSONAL_TOKEN },
 ];

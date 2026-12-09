@@ -128,6 +128,54 @@ export const USER_CODE_DENIED_TOOLS = [
     "conversations_turn",
     "browser",
     "computer",
+    "gateway",
+    "plugins",
+    "secrets",
+    "apply_patch",
+    "code_execution",
+    "sessions",
+    "sessions_create",
+    "sessions_search",
+    "session_project",
+];
+const SHARED_COACH_CORE_TOOLS = [
+    "decision_evaluate",
+    "ls",
+    "read",
+    "write",
+    "edit",
+    "web_search",
+    "web_fetch",
+    "x_search",
+    "memory_search",
+    "memory_get",
+    "personal_instructions",
+    "presence",
+    "sessions_list",
+    "sessions_history",
+    "sessions_send",
+    "agents_wait",
+    "sessions_yield",
+    "session_status",
+    "suggest_task",
+    "dismiss_task",
+    "screen",
+    "theme",
+    "dashboard",
+    "portal",
+    "github_identity_status",
+    "github_publish",
+    "get_goal",
+    "create_goal",
+    "update_goal",
+    "progress_card",
+    "ask_user",
+    "skills_search",
+    "skills_read",
+    "view_image",
+    "image_generate",
+    "music_generate",
+    "video_generate",
 ];
 const USER_STRUCTURED_AVAILABLE_TOOLS = [
     "automations",
@@ -224,6 +272,13 @@ export const USER_WORKFLOW_TOOLS = [
     "octogee_obsidian_write",
     "octogee_owner_automations",
 ];
+export const SHARED_COACH_ALLOWED_TOOLS = [
+    ...SHARED_COACH_CORE_TOOLS,
+    ...USER_WORKFLOW_TOOLS,
+];
+export const SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS = [
+    "session_status",
+];
 export const PRODUCTIVITY_TOOL_NAMES = USER_WORKFLOW_TOOLS.filter((tool) => tool.startsWith("octogee_google_") || tool.startsWith("octogee_obsidian_"));
 export const PROJECT_AGENT_ALLOWED_TOOLS = [
     "octogee_chat_set_identity",
@@ -234,7 +289,6 @@ export const PROJECT_AGENT_ALLOWED_TOOLS = [
     "ls",
     "write",
     "edit",
-    "apply_patch",
     "web_search",
     "web_fetch",
     "brave_search",
@@ -289,6 +343,16 @@ export const PROJECT_AGENT_DENIED_TOOLS = [
     "conversations_send",
     "conversations_turn",
     "browser",
+    "computer",
+    "gateway",
+    "plugins",
+    "secrets",
+    "apply_patch",
+    "code_execution",
+    "sessions",
+    "sessions_create",
+    "sessions_search",
+    "session_project",
 ];
 function userToolInvariants() {
     return [
@@ -303,9 +367,9 @@ function userToolInvariants() {
             path: "tools.deny",
             values: USER_STRUCTURED_AVAILABLE_TOOLS,
         },
-        { kind: "exact", path: "tools.profile", value: "coding" },
-        { kind: "exact", path: "tools.allow", value: ABSENT },
-        { kind: "exact", path: "tools.alsoAllow", value: USER_WORKFLOW_TOOLS },
+        { kind: "exact", path: "tools.profile", value: ABSENT },
+        { kind: "exact", path: "tools.allow", value: SHARED_COACH_ALLOWED_TOOLS },
+        { kind: "exact", path: "tools.alsoAllow", value: ABSENT },
         { kind: "exact", path: "tools.exec", value: { mode: "deny" } },
         { kind: "exact", path: "tools.fs.workspaceOnly", value: true },
         { kind: "exact", path: "tools.sessions.visibility", value: "self" },
@@ -333,6 +397,7 @@ function userToolInvariants() {
         { kind: "exact", path: "commands.mcp", value: false },
         { kind: "exact", path: "commands.plugins", value: false },
         { kind: "exact", path: "commands.debug", value: false },
+        { kind: "exact", path: "commands.restart", value: false },
         { kind: "exact", path: "mcp.servers", value: ABSENT },
         { kind: "exact", path: "cron.triggers.enabled", value: false },
         { kind: "exact", path: "skills.load.allowSymlinkTargets", value: ABSENT },
@@ -595,12 +660,14 @@ function agentToolPolicySatisfied(config, agent, agentId) {
     const parsed = parseAgentId(agentId);
     const tools = asObject(agent.tools);
     const deny = Array.isArray(tools?.deny) ? tools.deny : [];
-    const expectedAlsoAllow = allowedToolsForAgent(parsed.kind);
+    const expectedAllow = allowedToolsForAgent(parsed.kind);
     const expectedSenderPolicy = userToolsBySenderPolicy(config, agentId);
+    const expectedProfile = parsed.kind === "unknown" ? "minimal" : ABSENT;
+    const actualProfile = tools && Object.prototype.hasOwnProperty.call(tools, "profile") ? tools.profile : ABSENT;
     return tools !== null
-        && tools.profile === (parsed.kind === "coach" ? "coding" : "minimal")
-        && equal(tools.alsoAllow, expectedAlsoAllow)
-        && !Object.prototype.hasOwnProperty.call(tools, "allow")
+        && equal(actualProfile, expectedProfile)
+        && equal(tools.allow, expectedAllow)
+        && !Object.prototype.hasOwnProperty.call(tools, "alsoAllow")
         && (parsed.kind === "project"
             ? equal(deny, PROJECT_AGENT_DENIED_TOOLS)
             : USER_CODE_DENIED_TOOLS.every((tool) => deny.includes(tool))
@@ -611,8 +678,12 @@ function forceAgentToolPolicy(config, agent, agentId) {
     const parsed = parseAgentId(agentId);
     const tools = asObject(agent.tools) ?? {};
     agent.tools = tools;
-    tools.profile = parsed.kind === "coach" ? "coding" : "minimal";
-    tools.alsoAllow = structuredClone(allowedToolsForAgent(parsed.kind));
+    if (parsed.kind === "unknown")
+        tools.profile = "minimal";
+    else
+        delete tools.profile;
+    tools.allow = structuredClone(allowedToolsForAgent(parsed.kind));
+    delete tools.alsoAllow;
     const deny = Array.isArray(tools.deny)
         ? tools.deny.filter((value) => typeof value === "string")
         : [];
@@ -623,7 +694,6 @@ function forceAgentToolPolicy(config, agent, agentId) {
             ...USER_CODE_DENIED_TOOLS.filter((tool) => !deny.includes(tool)),
         ];
     tools.toolsBySender = userToolsBySenderPolicy(config, agentId);
-    delete tools.allow;
 }
 export function reconcileSharedGatewayAgentEntry(agentId, entry) {
     const agent = structuredClone(entry);
@@ -649,10 +719,10 @@ function carriesSharedHostCodeFence(tools) {
 }
 function allowedToolsForAgent(kind) {
     if (kind === "coach")
-        return USER_WORKFLOW_TOOLS;
+        return SHARED_COACH_ALLOWED_TOOLS;
     if (kind === "project")
         return PROJECT_AGENT_ALLOWED_TOOLS;
-    return [];
+    return SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS;
 }
 function userToolsBySenderPolicy(_config, agentId) {
     return parseAgentId(agentId).kind === "project"

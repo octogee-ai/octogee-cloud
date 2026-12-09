@@ -782,6 +782,7 @@ function clampLimit(n) {
     return Math.floor(n);
 }
 export const WORKSPACE_GIT_HARDENING_PINS = [
+    "-c", "core.symlinks=false",
     "-c", "core.fsmonitor=",
     "-c", "core.pager=cat",
     "-c", "core.hooksPath=/dev/null",
@@ -1089,6 +1090,8 @@ function unsafeConfigEntry(entries, expectedRemote, branch) {
             return MALFORMED_REPOSITORY;
         const { key, value } = parsed;
         if (isUnsafeLocalConfigKey(key))
+            return key;
+        if (key.toLowerCase() === "core.symlinks" && value.toLowerCase() !== "false")
             return key;
         if (expectedRemote && key.startsWith("branch.")) {
             mainBranchEntries.push(parsed);

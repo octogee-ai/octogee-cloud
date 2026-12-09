@@ -36,7 +36,7 @@ async function assertWriters(client, scope, binding, exactSchemas, writerOids = 
         throw new Error("Unexpected effective owner store writer or database operator");
     }
 }
-async function observe(client, source, owner, scope, exactSchemas) {
+async function observe(client, source, owner, scope, { exactSchemas, allowEmpty = false } = {}) {
     const { rows: [role], } = await client.query(`
     SELECT s.oid::text AS "roleOid",o.oid::text AS "ownerOid",d.oid::text AS "databaseOid",s.rolconnlimit AS "limit"
     FROM pg_roles s,pg_roles o,pg_database d WHERE s.rolname=$1 AND o.rolname=$2 AND d.datname=current_database()
@@ -45,7 +45,7 @@ async function observe(client, source, owner, scope, exactSchemas) {
     if (!role)
         throw new Error("Original isolated login or owner identity changed");
     const schemas = (await client.query('SELECT nspname AS name,oid::text FROM pg_namespace WHERE nspowner=$1 AND ($2::text[] IS NULL OR nspname=ANY($2)) ORDER BY nspname COLLATE "C"', [role.ownerOid, exactSchemas ?? null])).rows;
-    if (!schemas.length ||
+    if ((!allowEmpty && !schemas.length) ||
         !isDeepStrictEqual(schemas.map((s) => s.name), [...scope.schemas].sort()))
         throw new Error("Original database schema roster changed");
     return {
@@ -76,7 +76,7 @@ async function assertSessions(client, binding, drain) {
     if (state.busy)
         throw new Error("Held database still has sessions or prepared transactions");
 }
-export function heldReturnDatabaseBarrier(adminDsn, roleFor, credentialLock) {
+export function heldReturnDatabaseBarrier(adminDsn, roleFor, lockCredentials) {
     const db = decodeURIComponent(new URL(adminDsn).pathname.slice(1));
     if (!db)
         throw new Error("Held database requires the exact agent store");
@@ -96,7 +96,7 @@ export function heldReturnDatabaseBarrier(adminDsn, roleFor, credentialLock) {
             await client.query("BEGIN");
             await client.query("SET LOCAL search_path=pg_catalog");
             await client.query("SET LOCAL lock_timeout='2s'");
-            await client.query(credentialLock);
+            await lockCredentials(client, { gatewayIds: [scope.sourceGatewayId], uids: [scope.uid] });
             await current();
             const binding = await observe(client, source, owner, scope);
             if (expected)
@@ -143,11 +143,12 @@ async function apply(client, source, action, binding, expected) {
 }
 function retainedSharedScope(input) {
     const schemas = [...input.owners.flatMap(owner => owner.schemas), input.gatewayStateSchema];
-    if (!/^shared-[a-z0-9]+$/.test(input.gatewayId) || input.owners.length !== 6 ||
-        new Set(input.owners.map(owner => owner.uid)).size !== 6 || new Set(schemas).size !== schemas.length ||
+    if (!/^shared-[a-z0-9]+$/.test(input.gatewayId) || !input.owners.length ||
+        new Set(input.owners.map(owner => owner.uid)).size !== input.owners.length ||
+        new Set(schemas).size !== schemas.length ||
         input.owners.some(owner => !owner.uid || !owner.schemas.length) ||
         schemas.some(schema => !/^[a-z_][a-z0-9_]{0,62}$/.test(schema))) {
-        throw new Error("Shared store barrier requires the exact six retained owner inventories");
+        throw new Error("Shared store barrier requires distinct non-empty retained owner inventories");
     }
     return { sourceGatewayId: input.gatewayId, schemas, trustedOperators: input.trustedOperators };
 }
@@ -160,7 +161,7 @@ async function assertNoConcurrentOperators(client, scope, binding) {
     if (result?.busy !== false)
         throw new Error("Another privileged session is connected to the held Shared stores");
 }
-export function heldSharedDatabaseBarrier(adminDsn, roleFor, credentialLock) {
+export function heldSharedDatabaseBarrier(adminDsn, roleFor, lockCredentials) {
     const db = decodeURIComponent(new URL(adminDsn).pathname.slice(1));
     if (!db)
         throw new Error("Held Shared database requires the exact agent store");
@@ -170,7 +171,6 @@ export function heldSharedDatabaseBarrier(adminDsn, roleFor, credentialLock) {
         if (new Set(gateways).size !== gateways.length || gateways.some(gateway => !/^shared-[a-z0-9]+$/.test(gateway)))
             throw new Error("Shared store barrier requires distinct retained and empty gateway identities");
         const sources = gateways.map(gateway => roleFor("gateway", db + ":" + gateway));
-        const owner = roleFor("shared", db);
         const client = new pg.Client({ connectionString: adminDsn, connectionTimeoutMillis: 5000, statement_timeout: 5000 });
         const assertScope = async () => {
             await current();
@@ -182,23 +182,25 @@ export function heldSharedDatabaseBarrier(adminDsn, roleFor, credentialLock) {
             await client.query("BEGIN");
             await client.query("SET LOCAL search_path=pg_catalog");
             await client.query("SET LOCAL lock_timeout='2s'");
-            await client.query(credentialLock);
+            await lockCredentials(client, { gatewayIds: gateways, uids: input.owners.map(owner => owner.uid) });
             const observeCurrent = async () => {
                 await assertScope();
                 const writers = [];
-                for (const source of sources)
-                    writers.push(await observe(client, source, owner, scope, scope.schemas));
+                for (const [index, gateway] of gateways.entries()) {
+                    const retained = index === 0;
+                    const slotScope = { ...scope, schemas: retained ? scope.schemas : [] };
+                    writers.push(await observe(client, sources[index], roleFor("shared", `${db}:${gateway}`), slotScope, { exactSchemas: scope.schemas, allowEmpty: !retained }));
+                }
                 if (options.expected && options.expected.writers.length !== writers.length)
                     throw new Error("Held Shared database writer count changed");
                 const first = writers[0];
                 for (const [index, writer] of writers.entries()) {
                     if (options.expected)
                         compareBinding(writer, options.expected.writers[index]);
-                    if (writer.ownerOid !== first.ownerOid || writer.databaseOid !== first.databaseOid ||
-                        !isDeepStrictEqual(writer.schemas, first.schemas))
+                    if (writer.databaseOid !== first.databaseOid)
                         throw new Error("Held Shared database writer scopes changed");
                 }
-                await assertWriters(client, scope, first, scope.schemas, writers.map(writer => writer.roleOid));
+                await assertWriters(client, scope, first, scope.schemas);
                 await assertNoConcurrentOperators(client, scope, first);
                 return writers;
             };

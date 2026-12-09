@@ -6,11 +6,72 @@ import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
 const identifier = pg.escapeIdentifier;
 const literal = pg.escapeLiteral;
 const AGENT_STORE_SEARCH_PATH = "SET LOCAL search_path = pg_catalog";
-const AGENT_STORE_CREDENTIAL_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended('octogee-agent-store-credentials', 0))";
+const AGENT_STORE_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
+const AGENT_STORE_TRY_LOCK = "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired";
+const SHARED_CATALOG_LOCK_KEY = "octogee-agent-store-credentials:shared-catalog";
+const GATEWAY_LOGIN_CONNECTION_LIMIT = 16;
 const AGENT_STORE_CREDENTIAL_LOCK_WAIT = "SET LOCAL lock_timeout = '60s'";
 const AGENT_STORE_RELATION_LOCK_WAIT = "SET LOCAL lock_timeout = '2s'";
 const AGENT_STORE_HANDOFF_STATEMENT_TIMEOUT = "SET LOCAL statement_timeout = '30s'";
 const roleFor = (kind, id) => `octogee_${kind}_${createHash("sha256").update(id).digest("hex").slice(0, 24)}`;
+const sharedSlotRoleFor = (scope, gatewayId) => roleFor("shared", `${scope}:${gatewayId}`);
+const isSharedSlotRole = (rolname) => /^octogee_shared_[0-9a-f]{24}$/.test(rolname);
+function credentialLockKeys({ gatewayIds, uids }) {
+    const keys = [
+        ...gatewayIds.map(gatewayId => `octogee-agent-store-credentials:gateway:${gatewayId}`),
+        ...uids.map(uid => `octogee-agent-store-credentials:user:${uid}`),
+    ];
+    return [...new Set(keys)].sort();
+}
+async function lockCredentialSubjects(client, subjects) {
+    for (const key of credentialLockKeys(subjects))
+        await client.query(AGENT_STORE_LOCK, [key]);
+}
+async function tryLockCredentialSubjects(client, subjects) {
+    for (const key of credentialLockKeys(subjects)) {
+        const lock = await client.query(AGENT_STORE_TRY_LOCK, [key]);
+        if (lock.rows[0]?.acquired !== true)
+            return false;
+    }
+    return true;
+}
+async function explicitDatabasePrivileges(client, role) {
+    const result = await client.query(`
+    SELECT a.privilege_type
+    FROM pg_database d CROSS JOIN LATERAL aclexplode(d.datacl) a
+    JOIN pg_roles r ON r.oid = a.grantee
+    WHERE d.datname = current_database() AND r.rolname = $1`, [role]);
+    return new Set(result.rows.map(row => row.privilege_type));
+}
+async function grantDatabaseAccess(client, database, owner) {
+    const granted = await explicitDatabasePrivileges(client, owner);
+    if (granted.has("CONNECT") && granted.has("CREATE"))
+        return;
+    await client.query(AGENT_STORE_LOCK, [SHARED_CATALOG_LOCK_KEY]);
+    await client.query(`GRANT CONNECT, CREATE ON DATABASE ${identifier(database)} TO ${identifier(owner)}`);
+}
+async function revokeDatabaseCreate(client, database, role) {
+    if (!(await explicitDatabasePrivileges(client, role)).has("CREATE"))
+        return;
+    await client.query(AGENT_STORE_LOCK, [SHARED_CATALOG_LOCK_KEY]);
+    await client.query(`REVOKE CREATE ON DATABASE ${identifier(database)} FROM ${identifier(role)}`);
+}
+async function adoptRole(client, admin, role) {
+    const held = await client.query(`
+    SELECT 1 FROM pg_auth_members m
+    JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles a ON a.oid = m.member
+    WHERE r.rolname = $1 AND a.rolname = $2 AND m.inherit_option AND m.set_option`, [role, admin]);
+    if (held.rowCount)
+        return;
+    await client.query(AGENT_STORE_LOCK, [SHARED_CATALOG_LOCK_KEY]);
+    await client.query(`GRANT ${identifier(role)} TO ${identifier(admin)} WITH INHERIT TRUE, SET TRUE`);
+}
+async function capGatewayLoginConnections(client, login) {
+    const { rows: [role] } = await client.query("SELECT rolconnlimit FROM pg_roles WHERE rolname = $1", [login]);
+    if (role && role.rolconnlimit >= 0 && role.rolconnlimit <= GATEWAY_LOGIN_CONNECTION_LIMIT)
+        return;
+    await client.query(`ALTER ROLE ${identifier(login)} CONNECTION LIMIT ${GATEWAY_LOGIN_CONNECTION_LIMIT}`);
+}
 function lockSchemaRelation(schema, source, object, columns, admittedViewOids) {
     const statements = [];
     if (object.relkind === "S") {
@@ -112,14 +173,18 @@ async function assertAgentStoreIdentity(client, store) {
         throw new Error(`Agent-store identity changed in ${schema}`);
     }
 }
-async function transferStores(client, source, owner, stores) {
+async function transferStores(client, admin, userOwner, owner, stores) {
     for (const store of [...stores].sort((left, right) => left.schema.localeCompare(right.schema))) {
-        const current = await client.query("SELECT r.rolname FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE n.nspname = $1", [store.schema]);
-        if (current.rows[0]?.rolname !== source && current.rows[0]?.rolname !== owner)
+        const { rows: [current] } = await client.query("SELECT r.rolname, r.rolcanlogin FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE n.nspname = $1", [store.schema]);
+        const source = current?.rolname;
+        if (!source || (source !== owner && source !== userOwner && (current.rolcanlogin || !isSharedSlotRole(source)))) {
             throw new Error(`Agent-store owner changed in ${store.schema}`);
+        }
         await assertAgentStoreIdentity(client, store);
-        if (current.rows[0].rolname === owner)
+        if (source === owner)
             continue;
+        if (source !== userOwner)
+            await adoptRole(client, admin, source);
         await transferSchemaOwnership(client, store.schema, owner, "agent");
     }
 }
@@ -157,7 +222,6 @@ export function createAgentStoreCredentialProvisioner(adminDsn, clientDsn) {
         throw new Error("Agent-store administration and Gateway URLs must select the same database");
     }
     const scope = decodeURIComponent(clientUrl.pathname.slice(1));
-    const sharedRole = roleFor("shared", scope);
     const pool = new pg.Pool({ connectionString: adminDsn, max: 2, connectionTimeoutMillis: 10_000, allowExitOnIdle: true });
     pool.on("error", error => console.error("Agent-store credential connection failed", error.message));
     return async (identity, assertCurrent) => {
@@ -166,25 +230,27 @@ export function createAgentStoreCredentialProvisioner(adminDsn, clientDsn) {
         }
         const login = roleFor("gateway", `${scope}:${identity.gatewayId}`);
         const unclaimedRole = roleFor("unclaimed", `${scope}:${identity.gatewayId}`);
-        let owner = identity.gatewayClass === "shared" ? sharedRole : unclaimedRole;
+        const sharedOwner = !identity.user && identity.gatewayClass === "shared";
+        let owner = sharedOwner ? sharedSlotRoleFor(scope, identity.gatewayId) : unclaimedRole;
         if (identity.user)
             owner = roleFor("builder", `${scope}:${identity.user.uid}`);
+        const subjects = { gatewayIds: [identity.gatewayId], uids: identity.user ? [identity.user.uid] : [] };
         const client = await pool.connect();
         try {
             await client.query("BEGIN");
             await client.query(AGENT_STORE_SEARCH_PATH);
-            await client.query(AGENT_STORE_CREDENTIAL_LOCK);
+            await lockCredentialSubjects(client, subjects);
             await assertCurrent();
             const { rows: [{ current_user: admin, current_database: database }] } = await client.query("SELECT current_user, current_database()");
-            await ensureRole(client, sharedRole);
             await ensureRole(client, owner);
             await ensureRole(client, login);
-            await client.query(`GRANT ${identifier(sharedRole)} TO ${identifier(admin)} WITH INHERIT TRUE, SET TRUE`);
-            await client.query(`GRANT ${identifier(owner)} TO ${identifier(admin)} WITH INHERIT TRUE, SET TRUE`);
-            await isolateSharedRole(client, sharedRole);
-            await client.query(`GRANT CONNECT, CREATE ON DATABASE ${identifier(database)} TO ${identifier(owner)}`);
+            await adoptRole(client, admin, owner);
+            if (sharedOwner)
+                await isolateSharedRole(client, owner);
+            await grantDatabaseAccess(client, database, owner);
             await grantGatewayOwner(client, login, owner, unclaimedRole, Boolean(identity.user));
             await client.query(`ALTER ROLE ${identifier(login)} LOGIN PASSWORD ${literal(identity.token)}`);
+            await capGatewayLoginConnections(client, login);
             await client.query(`ALTER ROLE ${identifier(login)} SET role = ${literal(owner)}`);
             if (identity.user) {
                 await claimNeutralStores(client, unclaimedRole, owner);
@@ -211,14 +277,14 @@ WITH roles AS (
     shared.oid AS shared, source.rolcanlogin AND NOT source.rolsuper
       AND CASE WHEN $6::boolean THEN target.oid IS NULL OR NOT target.rolcanlogin ELSE target.rolcanlogin END AS valid
   FROM pg_roles source LEFT JOIN pg_roles target ON target.rolname = $2
-  CROSS JOIN pg_roles owner CROSS JOIN pg_roles shared
-  WHERE source.rolname = $1 AND owner.rolname = $3 AND shared.rolname = $4
+  CROSS JOIN pg_roles owner LEFT JOIN pg_roles shared ON shared.rolname = $4
+  WHERE source.rolname = $1 AND owner.rolname = $3
 ), target_roles AS (
   SELECT r.oid, r.rolsuper, r.rolcreaterole
   FROM pg_roles r, roles
-  WHERE r.oid IN (roles.target, roles.shared)
-    OR pg_has_role(roles.target, r.oid, 'USAGE')
-    OR pg_has_role(roles.target, r.oid, 'SET')
+  WHERE r.oid = roles.target OR r.oid = roles.shared
+    OR (roles.target IS NOT NULL AND (pg_has_role(roles.target, r.oid, 'USAGE')
+      OR pg_has_role(roles.target, r.oid, 'SET')))
 ), stores AS (
   SELECT n.oid, n.nspowner
   FROM pg_namespace n WHERE n.nspname = ANY($5::text[])
@@ -279,25 +345,26 @@ export function createHeldReturnStoreCustodyVerifier(adminDsn, options) {
         }
         const inputs = [
             roleFor("gateway", `${scope}:${sourceGatewayId}`), roleFor("gateway", `${scope}:${targetGatewayId}`),
-            roleFor("builder", `${scope}:${uid}`), roleFor("shared", scope), schemas, retired,
+            roleFor("builder", `${scope}:${uid}`), sharedSlotRoleFor(scope, targetGatewayId), schemas, retired,
         ];
-        const { rows: [result] } = await readHeldReturnStoreCustody(pool, inputs, serialize);
+        const subjects = { gatewayIds: [sourceGatewayId, targetGatewayId], uids: [uid] };
+        const { rows: [result] } = await readHeldReturnStoreCustody(pool, inputs, serialize, subjects);
         if (!result || result.found !== schemas.length || !result.source_owns || result.target_grants || result.target_locks ||
             retired && result.target_sessions) {
             throw new Error("Held Native return agent-store source custody or destination exclusion is unavailable");
         }
     };
 }
-async function readHeldReturnStoreCustody(pool, input, serialize) {
+async function readHeldReturnStoreCustody(pool, input, serialize, subjects) {
     if (!serialize)
         return pool.query(HELD_RETURN_STORE_CUSTODY, input);
     const client = await pool.connect();
     try {
         await client.query("BEGIN READ ONLY");
         await client.query(AGENT_STORE_SEARCH_PATH);
-        const lock = await client.query("SELECT pg_try_advisory_xact_lock(hashtextextended('octogee-agent-store-credentials', 0)) AS acquired");
-        if (lock.rows[0]?.acquired !== true)
+        if (!await tryLockCredentialSubjects(client, subjects)) {
             throw new Error("Agent-store ownership is changing during old target exclusion");
+        }
         const result = await client.query(HELD_RETURN_STORE_CUSTODY, input);
         await client.query("COMMIT");
         return result;
@@ -320,17 +387,21 @@ export function createAgentStoreCredentialRevoker(adminDsn) {
         if (!gatewayId)
             throw new Error("Agent-store credential retirement requires a Gateway identity");
         const login = roleFor("gateway", `${scope}:${gatewayId}`);
+        const slotRole = sharedSlotRoleFor(scope, gatewayId);
+        const unclaimedRole = roleFor("unclaimed", `${scope}:${gatewayId}`);
         const client = await pool.connect();
         try {
             await client.query("BEGIN");
             await client.query(AGENT_STORE_SEARCH_PATH);
-            await client.query(AGENT_STORE_CREDENTIAL_LOCK);
+            await lockCredentialSubjects(client, { gatewayIds: [gatewayId], uids: [] });
             await assertCurrent();
             const role = await client.query("SELECT oid FROM pg_roles WHERE rolname = $1", [login]);
             if (role.rowCount) {
                 await terminateGatewaySessions(client, gatewayId, login, role.rows[0].oid);
                 await client.query(`ALTER ROLE ${identifier(login)} NOLOGIN`);
             }
+            await revokeDatabaseCreate(client, scope, slotRole);
+            await revokeDatabaseCreate(client, scope, unclaimedRole);
             await assertCurrent();
             await client.query("COMMIT");
         }
@@ -378,8 +449,7 @@ export function createAgentStoreCredentialRetirementVerifier(adminDsn) {
             await client.query("BEGIN READ ONLY");
             await client.query(AGENT_STORE_SEARCH_PATH);
             await client.query("SET LOCAL statement_timeout = '5000ms'");
-            const lock = await client.query("SELECT pg_try_advisory_xact_lock(hashtextextended('octogee-agent-store-credentials', 0)) AS acquired");
-            if (lock.rows[0]?.acquired !== true) {
+            if (!await tryLockCredentialSubjects(client, { gatewayIds: [gatewayId], uids: [] })) {
                 await client.query("ROLLBACK");
                 return false;
             }
@@ -403,21 +473,22 @@ export function createAgentStoreOwnershipTransferer(adminDsn, readStores) {
     const scope = decodeURIComponent(new URL(adminDsn).pathname.slice(1));
     if (!scope)
         throw new Error("Agent-store ownership transfer requires a database");
-    const sharedRole = roleFor("shared", scope);
     const pool = new pg.Pool({ connectionString: adminDsn, max: 2, connectionTimeoutMillis: 10_000, allowExitOnIdle: true });
     pool.on("error", error => console.error("Agent-store ownership connection failed", error.message));
     return async (user, target, assertCurrent) => {
         if (!user.uid || !user.slug)
             throw new Error("Agent-store ownership transfer requires a complete user identity");
-        const owner = roleFor("builder", `${scope}:${user.uid}`);
+        if (!target.gatewayId)
+            throw new Error("Agent-store ownership transfer requires the target Gateway identity");
+        const userOwner = roleFor("builder", `${scope}:${user.uid}`);
+        const sharedOwner = target.gatewayClass === "shared";
+        const owner = sharedOwner ? sharedSlotRoleFor(scope, target.gatewayId) : userOwner;
         const client = await pool.connect();
         try {
             await client.query("BEGIN");
             await client.query(AGENT_STORE_SEARCH_PATH);
             await client.query(AGENT_STORE_CREDENTIAL_LOCK_WAIT);
-            await client.query(AGENT_STORE_CREDENTIAL_LOCK);
-            await client.query(AGENT_STORE_RELATION_LOCK_WAIT);
-            await client.query(AGENT_STORE_HANDOFF_STATEMENT_TIMEOUT);
+            await lockCredentialSubjects(client, { gatewayIds: [target.gatewayId], uids: [user.uid] });
             await assertCurrent?.();
             const stores = await readStores(user);
             if (new Set(stores.map(store => store.schema)).size !== stores.length ||
@@ -429,12 +500,18 @@ export function createAgentStoreOwnershipTransferer(adminDsn, readStores) {
                 throw new Error("Agent-store handoff inventory is invalid or ambiguous");
             }
             const { rows: [{ current_user: admin }] } = await client.query("SELECT current_user");
-            await ensureRole(client, sharedRole);
-            await ensureRole(client, owner);
-            await client.query(`GRANT ${identifier(sharedRole)} TO ${identifier(admin)} WITH INHERIT TRUE, SET TRUE`);
-            await client.query(`GRANT ${identifier(owner)} TO ${identifier(admin)} WITH INHERIT TRUE, SET TRUE`);
-            await isolateSharedRole(client, sharedRole);
-            await transferStores(client, target === "shared" ? owner : sharedRole, target === "shared" ? sharedRole : owner, stores);
+            await ensureRole(client, userOwner);
+            await adoptRole(client, admin, userOwner);
+            if (sharedOwner) {
+                await ensureRole(client, owner);
+                await adoptRole(client, admin, owner);
+                await isolateSharedRole(client, owner);
+            }
+            if (stores.length)
+                await grantDatabaseAccess(client, scope, owner);
+            await client.query(AGENT_STORE_RELATION_LOCK_WAIT);
+            await client.query(AGENT_STORE_HANDOFF_STATEMENT_TIMEOUT);
+            await transferStores(client, admin, userOwner, owner, stores);
             await assertCurrent?.();
             await client.query("COMMIT");
         }
@@ -452,14 +529,13 @@ export async function assertNoUserAgentStores(adminDsn, user) {
         throw new Error("Agent-store verification requires a complete user identity");
     const scope = decodeURIComponent(new URL(adminDsn).pathname.slice(1));
     const owner = roleFor("builder", `${scope}:${user.uid}`);
-    const shared = roleFor("shared", scope);
     const client = new pg.Client({ connectionString: adminDsn, connectionTimeoutMillis: 10_000 });
     await client.connect();
     try {
         await client.query("SET search_path = pg_catalog");
-        const namespaces = await client.query("SELECT n.nspname, r.rolname FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE r.rolname = ANY($1::text[]) OR ((r.rolname LIKE 'octogee_gateway_%' OR r.rolname LIKE 'octogee_unclaimed_%') AND r.oid IN (SELECT m.member FROM pg_auth_members m JOIN pg_roles parent ON parent.oid = m.roleid WHERE parent.rolname = $2))", [[owner, shared], owner]);
+        const namespaces = await client.query("SELECT n.nspname, r.rolname FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE r.rolname = $1 OR (r.rolname ~ '^octogee_shared_[0-9a-f]{24}$' AND NOT r.rolcanlogin) OR ((r.rolname LIKE 'octogee_gateway_%' OR r.rolname LIKE 'octogee_unclaimed_%') AND r.oid IN (SELECT m.member FROM pg_auth_members m JOIN pg_roles parent ON parent.oid = m.roleid WHERE parent.rolname = $1))", [owner]);
         for (const { nspname, rolname } of namespaces.rows) {
-            if (rolname === shared) {
+            if (isSharedSlotRole(rolname)) {
                 const isAgent = await client.query("SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relname = 'schema_meta' AND c.relkind = 'r'", [nspname]);
                 if (!isAgent.rowCount)
                     continue;
@@ -520,27 +596,30 @@ function erasureIdentityBelongsToUser(identity, slug, sharedOwner) {
     }
     return !sharedOwner && identity.family === "state" && identity.role === "global" && identity.agentId === null;
 }
-async function discoverAgentStoreErasureTargets(client, user, owner, shared) {
+async function discoverAgentStoreErasureTargets(client, user, owner) {
     const candidates = await client.query(`
     SELECT n.nspname, n.oid::text AS oid, r.rolname FROM pg_catalog.pg_namespace n
     JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
-    WHERE r.rolname = ANY($1::text[]) OR ((r.rolname LIKE 'octogee_gateway_%' OR r.rolname LIKE 'octogee_unclaimed_%')
-      AND r.oid IN (SELECT m.member FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles parent ON parent.oid = m.roleid WHERE parent.rolname = $2))
-    ORDER BY n.nspname`, [[owner, shared], owner]);
+    WHERE r.rolname = $1
+      OR (r.rolname ~ '^octogee_shared_[0-9a-f]{24}$' AND NOT r.rolcanlogin)
+      OR ((r.rolname LIKE 'octogee_gateway_%' OR r.rolname LIKE 'octogee_unclaimed_%')
+        AND r.oid IN (SELECT m.member FROM pg_catalog.pg_auth_members m JOIN pg_catalog.pg_roles parent ON parent.oid = m.roleid WHERE parent.rolname = $1))
+    ORDER BY n.nspname`, [owner]);
     const targets = [];
     for (const row of candidates.rows) {
-        if (row.rolname === shared) {
+        const sharedOwner = isSharedSlotRole(row.rolname);
+        if (sharedOwner) {
             const agentTable = await client.query(`SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         WHERE n.nspname = $1 AND c.relname = 'schema_meta' AND c.relkind = 'r'`, [row.nspname]);
             if (!agentTable.rowCount)
                 continue;
             await assertAgentErasureMetadataTypes(client, row.nspname);
             const metadata = await client.query(`SELECT agent_id FROM ${identifier(row.nspname)}.schema_meta WHERE meta_key = 'primary' AND role = 'agent'`);
-            if (!metadata.rows.some(row => agentIdBelongsToSlug(row.agent_id, user.slug)))
+            if (!metadata.rows.some(entry => agentIdBelongsToSlug(entry.agent_id, user.slug)))
                 continue;
         }
         const identity = await agentStoreErasureIdentity(client, row.nspname);
-        if (!erasureIdentityBelongsToUser(identity, user.slug, row.rolname === shared)) {
+        if (!erasureIdentityBelongsToUser(identity, user.slug, sharedOwner)) {
             throw new Error(`Agent-store erasure found foreign user data: ${row.nspname}`);
         }
         targets.push({ namespace: row.nspname, namespaceOid: row.oid, owner: row.rolname, ...identity });
@@ -590,24 +669,25 @@ export async function eraseUserAgentStores(adminDsn, user, custody) {
     const scope = decodeURIComponent(new URL(adminDsn).pathname.slice(1));
     if (!scope)
         throw new Error("Agent-store erasure requires a database");
-    const owner = roleFor("builder", `${scope}:${user.uid}`), shared = roleFor("shared", scope);
+    const owner = roleFor("builder", `${scope}:${user.uid}`);
     const client = new pg.Client({ connectionString: adminDsn, connectionTimeoutMillis: 10_000 });
     await client.connect();
     try {
         await client.query("BEGIN");
         await client.query(AGENT_STORE_SEARCH_PATH);
         await client.query("SET LOCAL row_security = off");
-        await client.query(AGENT_STORE_CREDENTIAL_LOCK);
+        await lockCredentialSubjects(client, { gatewayIds: [], uids: [user.uid] });
         await custody.assertCurrent();
-        const discovered = await discoverAgentStoreErasureTargets(client, user, owner, shared);
+        const discovered = await discoverAgentStoreErasureTargets(client, user, owner);
+        const activeOwnerLogins = () => client.query(`WITH RECURSIVE members(oid) AS (
+      SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1
+      UNION SELECT m.member FROM pg_catalog.pg_auth_members m JOIN members parent ON parent.oid = m.roleid
+      WHERE m.member <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user))
+      SELECT r.rolname FROM members m JOIN pg_catalog.pg_roles r ON r.oid = m.oid WHERE r.rolcanlogin ORDER BY r.rolname`, [owner]);
         const assertStopped = async (targets, gateways) => {
-            if (!targets.some(target => target.owner !== shared))
+            if (!targets.some(target => !isSharedSlotRole(target.owner)))
                 return;
-            const logins = await client.query(`WITH RECURSIVE members(oid) AS (
-        SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1
-        UNION SELECT m.member FROM pg_catalog.pg_auth_members m JOIN members parent ON parent.oid = m.roleid
-        WHERE m.member <> (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = current_user))
-        SELECT r.rolname FROM members m JOIN pg_catalog.pg_roles r ON r.oid = m.oid WHERE r.rolcanlogin ORDER BY r.rolname`, [owner]);
+            const logins = await activeOwnerLogins();
             const stoppedLogins = new Set(gateways.map(id => roleFor("gateway", `${scope}:${id}`)));
             const retained = logins.rows.map(row => row.rolname).filter(name => !stoppedLogins.has(name));
             if (retained.length)
@@ -625,7 +705,7 @@ export async function eraseUserAgentStores(adminDsn, user, custody) {
         if (bound.length)
             await assertStopped(bound, stoppedGateways);
         for (const target of bound) {
-            if (!erasureIdentityBelongsToUser(target, user.slug, target.owner === shared))
+            if (!erasureIdentityBelongsToUser(target, user.slug, isSharedSlotRole(target.owner)))
                 throw new Error("Agent-store erasure target changed");
             await dropBoundAgentStore(client, target, discovered, async () => {
                 await assertStopped(bound, stoppedGateways);
@@ -634,6 +714,10 @@ export async function eraseUserAgentStores(adminDsn, user, custody) {
         }
         if (bound.length)
             await assertStopped(bound, await custody.assertWritersStopped(bound));
+        const remainingLogins = await activeOwnerLogins();
+        if (!remainingLogins.rowCount) {
+            await revokeDatabaseCreate(client, scope, owner);
+        }
         await custody.assertCurrent();
         await client.query("COMMIT");
     }
@@ -704,8 +788,8 @@ async function dropAgentStoreObjectsRestricted(client, target, tables, views) {
     await client.query(`DROP SCHEMA ${identifier(target.namespace)} RESTRICT`);
 }
 export function createHeldReturnDatabaseBarrier(adminDsn) {
-    return heldReturnDatabaseBarrier(adminDsn, roleFor, AGENT_STORE_CREDENTIAL_LOCK);
+    return heldReturnDatabaseBarrier(adminDsn, roleFor, lockCredentialSubjects);
 }
 export function createHeldSharedDatabaseBarrier(adminDsn) {
-    return heldSharedDatabaseBarrier(adminDsn, roleFor, AGENT_STORE_CREDENTIAL_LOCK);
+    return heldSharedDatabaseBarrier(adminDsn, roleFor, lockCredentialSubjects);
 }

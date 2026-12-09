@@ -26,13 +26,17 @@ export declare function createHeldReturnStoreCustodyVerifier(adminDsn: string, o
 }) => Promise<void>;
 export declare function createAgentStoreCredentialRevoker(adminDsn: string): (gatewayId: string, assertCurrent: () => Promise<void>) => Promise<void>;
 export declare function createAgentStoreCredentialRetirementVerifier(adminDsn: string): (gatewayId: string, assertCurrent: () => Promise<void>) => Promise<boolean>;
+export interface AgentStoreOwnershipTarget {
+    gatewayClass: "shared" | "isolated";
+    gatewayId: string;
+}
 export declare function createAgentStoreOwnershipTransferer(adminDsn: string, readStores: (user: {
     uid: string;
     slug: string;
 }) => Promise<readonly AgentStoreHandoffIdentity[]>): (user: {
     uid: string;
     slug: string;
-}, target: "shared" | "isolated", assertCurrent?: () => Promise<void>) => Promise<void>;
+}, target: AgentStoreOwnershipTarget, assertCurrent?: () => Promise<void>) => Promise<void>;
 export declare function assertNoUserAgentStores(adminDsn: string, user: {
     uid: string;
     slug: string;

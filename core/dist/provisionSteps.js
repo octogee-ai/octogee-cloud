@@ -57,10 +57,20 @@ export function buildProvisioningContext(uid, userData) {
         userData,
     };
 }
+function assertNonSymlinkDirectoryIfExists(dirPath) {
+    const stat = fs.lstatSync(dirPath, { throwIfNoEntry: false });
+    if (stat && (stat.isSymbolicLink() || !stat.isDirectory())) {
+        throw new Error(`[provision] refusing symlink or non-directory workspace path: ${dirPath}`);
+    }
+}
 export function createUserDirectories(ctx) {
-    fs.mkdirSync(path.join(ctx.customerDir, "projects"), { recursive: true });
-    fs.mkdirSync(path.join(ctx.customerDir, "ideas"), { recursive: true });
-    fs.mkdirSync(path.join(ctx.customerDir, ".system"), { recursive: true });
+    assertNonSymlinkDirectoryIfExists(ctx.customerDir);
+    fs.mkdirSync(ctx.customerDir, { recursive: true });
+    for (const subdir of ["projects", "ideas", ".system"]) {
+        const target = path.join(ctx.customerDir, subdir);
+        assertNonSymlinkDirectoryIfExists(target);
+        fs.mkdirSync(target, { recursive: true });
+    }
 }
 export async function writeUserTemplateFiles(ctx) {
     const written = writeTierTemplateFilesImpl(ctx.customerDir, ctx.contextTemplateKey, ctx.templateVars);

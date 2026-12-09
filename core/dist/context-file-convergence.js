@@ -1,42 +1,95 @@
+import { randomBytes } from "node:crypto";
 import * as fs from "fs";
 import { parseTimeZone } from "@octogee/shared/types/time-zone";
 import * as path from "path";
 import { userEntitlements } from "@octogee/shared/types/user-entitlements";
 import { USER_OWNED_CONTEXT_FILES, PLATFORM_CONVERGED_CONTEXT_FILES, readTierTemplateFile, } from "./tier-template-files.js";
 import { CUSTOMERS_DIR, log } from "./config.js";
-function writeAtomic(target, content) {
-    const tmp = `${target}.tmp`;
-    fs.writeFileSync(tmp, content, "utf-8");
-    fs.renameSync(tmp, target);
+function assertVerifiedDirectory(dir) {
+    const stat = fs.lstatSync(dir);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+        throw new Error(`[context-files] refusing symlink or non-directory: ${dir}`);
+    }
 }
-// Re-asserts AGENTS.md/TOOLS.md to the platform's content for the user's
-// current plan — the same convergence semantics as the model pin (idempotent,
-// only-on-drift so a reconcile tick that finds no change makes no write and no
-// git history churn). Every plan converges, including paid users: these two
-// files are the platform's own capability documentation, nobody chose their
-// contents, and a plan that never re-asserts them keeps whatever shipped the
-// day the workspace was seeded — which is how a user ends up reading a
-// months-old tool manual while the gateway image ships current tools.
-// User edits to these two files lose; SOUL.md, USER.md, MEMORY.md and
-// memory/*.md stay user-owned and are where personalization belongs.
-// PLATFORM_CONVERGED_CONTEXT_FILES is the single list this function and the
-// seed-once writer both honor, so the two can never drift apart on which files
-// are platform-owned.
+function assertRegularFileIfExists(file) {
+    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
+    if (stat && (stat.isSymbolicLink() || !stat.isFile() || stat.nlink !== 1)) {
+        throw new Error(`[context-files] refusing symlink or non-regular file: ${file}`);
+    }
+}
+function readRegularFileNoFollow(file) {
+    let fd;
+    try {
+        fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    }
+    catch (error) {
+        const code = error.code;
+        if (code === "ENOENT")
+            return null;
+        if (code === "ELOOP") {
+            throw new Error(`[context-files] refusing symbolic link: ${file}`);
+        }
+        throw error;
+    }
+    try {
+        const stat = fs.fstatSync(fd);
+        if (!stat.isFile() || stat.nlink !== 1) {
+            throw new Error(`[context-files] refusing non-regular file: ${file}`);
+        }
+        return fs.readFileSync(fd, "utf-8");
+    }
+    finally {
+        fs.closeSync(fd);
+    }
+}
+function resolveSafeChildFile(customerDir, file) {
+    if (!file || path.basename(file) !== file || file === "." || file === "..") {
+        throw new Error(`[context-files] invalid context filename: ${file}`);
+    }
+    const resolved = path.join(customerDir, file);
+    if (path.dirname(resolved) !== customerDir) {
+        throw new Error(`[context-files] context path escapes customer directory: ${file}`);
+    }
+    return resolved;
+}
+function writeAtomic(target, content) {
+    const dir = path.dirname(target);
+    assertVerifiedDirectory(dir);
+    assertRegularFileIfExists(target);
+    const tmp = path.join(dir, `.${path.basename(target)}.${process.pid}.${randomBytes(12).toString("hex")}.tmp`);
+    const flags = fs.constants.O_WRONLY |
+        fs.constants.O_CREAT |
+        fs.constants.O_EXCL |
+        fs.constants.O_NOFOLLOW;
+    let fd = null;
+    let created = false;
+    try {
+        fd = fs.openSync(tmp, flags, 0o600);
+        created = true;
+        fs.writeFileSync(fd, content, "utf-8");
+        fs.closeSync(fd);
+        fd = null;
+        fs.renameSync(tmp, target);
+        created = false;
+    }
+    finally {
+        if (fd !== null)
+            fs.closeSync(fd);
+        if (created)
+            fs.rmSync(tmp, { force: true });
+    }
+}
 export const UNKNOWN_TIME_ZONE = "unknown";
 const TIME_ZONE_LINE = /^(- \*\*Time ?zone:\*\*)[^\n]*$/imu;
 const NAME_LINE = /^(- \*\*Name:\*\*[^\n]*\n)/mu;
-// USER.md is user-owned: the agent fills it in. The one platform-written
-// fact in it is the user's time zone, which the app captures from their
-// browser, so this rewrites exactly that line (or adds it under the Name line
-// the template seeds) and touches nothing else. A file without either anchor is
-// left to the user.
 export function reassertUserTimeZoneLine(customerDir, timeZone) {
     if (!timeZone)
         return false;
+    assertVerifiedDirectory(customerDir);
     const file = path.join(customerDir, "USER.md");
-    if (!fs.existsSync(file))
+    const existing = readRegularFileNoFollow(file);
+    if (existing === null)
         return false;
-    const existing = fs.readFileSync(file, "utf-8");
     const desired = TIME_ZONE_LINE.test(existing)
         ? existing.replace(TIME_ZONE_LINE, `$1 ${timeZone}`)
         : existing.replace(NAME_LINE, `$1- **Timezone:** ${timeZone}\n`);
@@ -46,6 +99,7 @@ export function reassertUserTimeZoneLine(customerDir, timeZone) {
     return true;
 }
 export function reassertConvergedContextFiles(slug, customerDir, userData, vars = {}) {
+    assertVerifiedDirectory(customerDir);
     const policy = userData.contextFilePolicy ?? userEntitlements().contextFilePolicy(userData.planInputs);
     const userOwned = policy.removedFiles.filter((file) => USER_OWNED_CONTEXT_FILES.has(file));
     if (userOwned.length > 0) {
@@ -58,8 +112,8 @@ export function reassertConvergedContextFiles(slug, customerDir, userData, vars 
     }
     for (const file of PLATFORM_CONVERGED_CONTEXT_FILES) {
         const desired = readTierTemplateFile(policy.templateKey, file, vars);
-        const dest = path.join(customerDir, file);
-        const existing = fs.existsSync(dest) ? fs.readFileSync(dest, "utf-8") : null;
+        const dest = resolveSafeChildFile(customerDir, file);
+        const existing = readRegularFileNoFollow(dest);
         if (existing === desired)
             continue;
         writeAtomic(dest, desired);
@@ -70,10 +124,14 @@ export function reassertConvergedContextFiles(slug, customerDir, userData, vars 
     }
     const removed = [];
     for (const file of policy.removedFiles) {
-        const dest = path.join(customerDir, file);
-        if (!fs.existsSync(dest))
+        const dest = resolveSafeChildFile(customerDir, file);
+        const stat = fs.lstatSync(dest, { throwIfNoEntry: false });
+        if (!stat)
             continue;
-        fs.rmSync(dest);
+        if (stat.isSymbolicLink() || !stat.isFile()) {
+            throw new Error(`[context-files] ${slug}: refusing to remove symlink or non-regular file ${dest}`);
+        }
+        fs.unlinkSync(dest);
         removed.push(file);
     }
     if (removed.length > 0) {
@@ -81,12 +139,6 @@ export function reassertConvergedContextFiles(slug, customerDir, userData, vars 
     }
     return [...changed, ...removed];
 }
-// Convenience wrapper for adapters that only have the reassert userData bag
-// (which carries the slug as `username`, matching byot-sync's convention) —
-// avoids every call site re-deriving the user directory from CUSTOMERS_DIR.
-// A missing/non-string username is an upstream payload bug, never a valid
-// skip: throw so the lifecycle's per-domain catch logs it loudly (the mount
-// still completes) instead of the convergence silently not happening.
 export function reassertConvergedContextFilesForSlug(userData, usersDir = CUSTOMERS_DIR) {
     const slug = userData.username;
     if (typeof slug !== "string" || !slug) {
