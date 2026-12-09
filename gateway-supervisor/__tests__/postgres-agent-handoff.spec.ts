@@ -192,7 +192,7 @@ it("refuses an unexpected agent SQLite store while allowing Codex's separate SQL
 });
 
 
-it.each(["same-readonly", "same-writable", "writable-sidecar", "different-store", "different-schema", "sqlite"])('protects an occupied destination during anchor replacement (%s)', async scenario => {
+it.each(["same-readonly", "same-writable", "writable-sidecar", "different-store", "different-schema", "sqlite", "absent-sqlite"])('protects an occupied destination during anchor replacement (%s)', async scenario => {
   const { root, agentId, file } = await fixture();
   const incoming = path.join(root, "incoming.sqlite");
   await fs.copyFile(file, incoming);
@@ -202,7 +202,7 @@ it.each(["same-readonly", "same-writable", "writable-sidecar", "different-store"
     else db.exec("UPDATE openclaw_engine_anchor SET schema='octogee_other'");
     db.close();
   }
-  if (scenario === "sqlite") { const db = new DatabaseSync(file); db.exec("DROP TABLE openclaw_engine_anchor"); db.close(); }
+  if (scenario === "sqlite" || scenario === "absent-sqlite") { const db = new DatabaseSync(file); db.exec("DROP TABLE openclaw_engine_anchor"); db.close(); }
   const proc = path.join(root, "proc"), fds = path.join(proc, "123", "fd"), info = path.join(proc, "123", "fdinfo");
   await fs.mkdir(fds, { recursive: true }); await fs.mkdir(info, { recursive: true });
   await fs.symlink(file, path.join(fds, "4"));
@@ -212,13 +212,15 @@ it.each(["same-readonly", "same-writable", "writable-sidecar", "different-store"
     await fs.writeFile(path.join(info, "5"), "flags:\t02100002\n");
   }
   const release = vi.fn(async () => undefined);
-  const install = installPreparedAgentStores({ prepared: { landingRoot: null, stores: [{ agentId, restoredPath: incoming, destinationPath: file }] }, releaseAgent: release, procRoot: proc });
+  const install = installPreparedAgentStores({ prepared: { landingRoot: null, stores: [{ agentId, restoredPath: incoming, destinationPath: file }] }, releaseAgent: release, procRoot: proc,
+    ...(scenario === "absent-sqlite" ? { rosteredAgentIds: async () => new Set<string>() } : {}) });
   if (scenario === "same-readonly") {
     await expect(install).resolves.toBeUndefined();
     expect(release).toHaveBeenCalledExactlyOnceWith(agentId);
     expect(await fs.stat(file)).toBeDefined();
   } else {
     await expect(install).rejects.toThrow(/still held open/);
+    if (scenario === "absent-sqlite") expect(release).not.toHaveBeenCalled();
     expect(await fs.stat(incoming)).toBeDefined();
   }
 });
@@ -253,9 +255,20 @@ it("skips releaseAgent for occupied stores not in the live roster while preservi
     procRoot: proc,
   })).rejects.toThrow(/still held open/);
   expect(rosteredAgentIds).toHaveBeenCalledTimes(1);
-  expect(releaseAgent).toHaveBeenCalledExactlyOnceWith(rostered.agentId);
+  expect(releaseAgent.mock.calls).toEqual([[rostered.agentId], [absent.agentId]]);
+  expect(await fs.stat(absentIncoming)).toBeDefined();
 
-  await fs.rm(path.join(fds, "7"));
+  const delayedRelease = vi.fn(async () => {
+    setTimeout(() => { void fs.rm(path.join(fds, "7")); }, 15);
+  });
+  await installPreparedAgentStores({
+    prepared: { landingRoot: null, stores: [
+      { agentId: absent.agentId, restoredPath: absentIncoming, destinationPath: absent.file },
+    ] },
+    releaseAgent: delayedRelease, rosteredAgentIds, procRoot: proc,
+  });
+  expect(delayedRelease).toHaveBeenCalledExactlyOnceWith(absent.agentId);
+  await fs.copyFile(absent.file, absentIncoming);
   await fs.copyFile(rostered.file, rosteredIncoming);
   rosteredAgentIds.mockClear();
   releaseAgent.mockClear();

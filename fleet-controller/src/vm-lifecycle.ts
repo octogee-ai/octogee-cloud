@@ -1462,7 +1462,24 @@ async function readBoundPrewarm(
 
 async function locateOwnerVm(deps: VmLifecycleDeps, ownerUid: string, existing: GatewayVmState | null): Promise<GatewayVmDescription | null> {
   const recorded = existing ? await deps.vm.describe(existing.instanceName, existing.zone) : null;
-  return recorded ?? deps.vm.findByLabels(ownerVmLabels(deps.environment, ownerUid));
+  if (recorded) return recorded;
+  // Completed rebuilds retain older VMs with the same owner labels. Only the
+  // parked generation can identify the user's current computer in that set.
+  const parked = await readParkedVm(deps.store, ownerUid);
+  if (parked) {
+    const vm = await deps.vm.describe(parked.instanceName, parked.zone);
+    if (vm) {
+      const labels = vm.labels.purpose === REBUILD_VM_PURPOSE
+        ? rebuildVmLabels(deps.environment, ownerUid)
+        : ownerVmLabels(deps.environment, ownerUid);
+      if (vm.instanceId !== parked.instanceId || vm.name !== parked.instanceName || vm.zone !== parked.zone ||
+          vm.metadata["octogee-owner-uid"] !== ownerUid || Object.entries(labels).some(([key, value]) => vm.labels[key] !== value)) {
+        throw new Error("parked VM identity or owner differs");
+      }
+      return vm;
+    }
+  }
+  return deps.vm.findByLabels(ownerVmLabels(deps.environment, ownerUid));
 }
 
 type RebuildVmRequest = {

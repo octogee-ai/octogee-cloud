@@ -3,7 +3,8 @@ import { createReadStream } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { agentStateSourceRoot, listSqliteStores } from "./agent-store-carry.js";
-import { assertNotHeld, matchFiles, sqliteFamily } from "./held-files.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { assertNotHeld, HeldAgentStoreError, matchFiles, sqliteFamily } from "./held-files.js";
 import { exportCodexStoreSnapshots, isCodexDatabase } from "./codex-store-snapshot.js";
 import { readPostgresAgentAnchor, type PostgresAgentAnchor } from "@octogee/core/agent-postgres";
 
@@ -303,13 +304,40 @@ async function existingFamilyFiles(databasePath: string): Promise<string[]> {
   return existing;
 }
 
-export async function installPreparedAgentStores(input: {
+// An absent roster entry does not prove that Native finished closing the store.
+// Keep the no-RPC fast path, but resume detach on contention and never unlink a held writer.
+async function drainAgentStore(
+  store: PreparedAgentStore, family: string[], input: AgentInstallInput, skipped: boolean,
+): Promise<void> {
+  const incoming = readPostgresAgentAnchor(store.restoredPath);
+  for (let attempt = 0; ; attempt++) {
+    const destination = readPostgresAgentAnchor(store.destinationPath);
+    const sameAnchor = destination !== null && incoming !== null &&
+      destination.storeId === incoming.storeId && destination.schema === incoming.schema;
+    try {
+      await assertNotHeld(matchFiles(family), input.procRoot, { ignoreReadOnlyConnections: sameAnchor });
+      if (sameAnchor) await assertNotHeld(matchFiles(family.slice(1)), input.procRoot);
+      return;
+    } catch (error) {
+      if (!(error instanceof HeldAgentStoreError) || !destination || !incoming || attempt >= 5) throw error;
+      if (skipped && attempt === 0) {
+        input.log?.(`[agent-store-snapshot] resuming detach for unrostered ${store.agentId} with open database handles`);
+        await input.releaseAgent(store.agentId);
+      }
+      await delay(50 * 2 ** attempt);
+    }
+  }
+}
+
+interface AgentInstallInput {
   prepared: PreparedAgentStores;
   releaseAgent: (agentId: string) => Promise<void>;
   rosteredAgentIds?: () => Promise<ReadonlySet<string>>;
   procRoot: string;
   log?: (message: string) => void;
-}): Promise<void> {
+}
+
+export async function installPreparedAgentStores(input: AgentInstallInput): Promise<void> {
   let rostered: ReadonlySet<string> | undefined;
   for (const store of input.prepared.stores) {
     const occupied = await existingFamilyFiles(store.destinationPath);
@@ -317,19 +345,13 @@ export async function installPreparedAgentStores(input: {
       if (rostered === undefined && input.rosteredAgentIds) {
         rostered = await input.rosteredAgentIds();
       }
-      if (!rostered || rostered.has(store.agentId)) {
+      const skipped = rostered !== undefined && !rostered.has(store.agentId);
+      if (!skipped) {
         input.log?.(`[agent-store-snapshot] releasing ${store.agentId} before replacing its database`);
         await input.releaseAgent(store.agentId);
-      } else {
-        input.log?.(`[agent-store-snapshot] ${store.agentId} is not in the live roster; skipping detach before replacing its database`);
       }
       const family = sqliteFamily(store.destinationPath);
-      const destination = readPostgresAgentAnchor(store.destinationPath);
-      const incoming = readPostgresAgentAnchor(store.restoredPath);
-      const sameAnchor = destination !== null && incoming !== null &&
-        destination.storeId === incoming.storeId && destination.schema === incoming.schema;
-      await assertNotHeld(matchFiles(family), input.procRoot, { ignoreReadOnlyConnections: sameAnchor });
-      if (sameAnchor) await assertNotHeld(matchFiles(family.slice(1)), input.procRoot);
+      await drainAgentStore(store, family, input, skipped);
       for (const file of family) await fs.rm(file, { force: true });
     }
     await fs.mkdir(path.dirname(store.destinationPath), { recursive: true, mode: 0o700 });

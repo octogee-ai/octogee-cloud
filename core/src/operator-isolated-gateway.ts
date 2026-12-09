@@ -14,10 +14,12 @@ import {
   writeInitialGatewayReleaseInTransaction,
   type GatewayArtifact,
 } from "./gateway-live-release.js";
+import { readDurableRebuildRetiredHome } from "./durable-rebuild-home.js";
 import { fleetOperationLockResources } from "./fleet-operation-lock.js";
 import { isolatedRuntimeMutationFenced, moveHasNotBegun } from "./gateway-retirement-claim.js";
 import type { GatewaySizingProfile } from "@octogee/shared/types/sizing-profile";
 import type { GatewayRoot } from "./platform-state/gateways.js";
+import type { FleetRegistryRecord } from "./platform-state/fleet-registry.js";
 import type { PlatformStateRepositories, PlatformStateStore, Stored } from "./platform-state/store.js";
 import type { PlatformUserRecord } from "./platform-state/users.js";
 
@@ -105,6 +107,19 @@ function userRefusal(uid: string, user: Stored<PlatformUserRecord> | null): { re
   return null;
 }
 
+// Completed rebuilds keep an inert registry row for disk custody.
+function retainedRebuildSource(runtime: FleetRegistryRecord, uid: string): boolean {
+  const marker = runtime.vmHome?.durableRebuildRetiredHome as { uid?: string; instanceId?: string } | undefined;
+  if (runtime.runtime !== "gce-vm" || runtime.lifecycle !== "failed" || !runtime.retiredAt ||
+      runtime.vm?.status !== "TERMINATED" || marker?.uid !== uid || marker.instanceId !== runtime.vm.instanceId) return false;
+  try {
+    return readDurableRebuildRetiredHome(runtime) !== null;
+  } catch {
+    // Invalid custody is still a placement conflict, never permission to reuse a VM.
+    return false;
+  }
+}
+
 async function ownedGatewayRefusal(reader: Reader, uid: string): Promise<{ refusal: OperatorIsolatedGatewayAnswer } | null> {
   const owned = await reader.gateways.roots.list({ gatewayClass: "isolated", ownerUid: uid });
   const current = owned.find((root) => root.desiredStatus !== "retired");
@@ -112,10 +127,17 @@ async function ownedGatewayRefusal(reader: Reader, uid: string): Promise<{ refus
     return refusal(409, "user-has-isolated-gateway", `user already has isolated gateway ${current.gatewayId}`, { uid, gatewayId: current.gatewayId });
   }
   const runtimes = await reader.fleetRegistry.getMany(owned.map((root) => root.gatewayId));
-  const retiring = owned.find((root) => runtimes.has(root.gatewayId));
-  return retiring
-    ? refusal(409, "isolated-gateway-retiring", `isolated gateway ${retiring.gatewayId} is still retiring`, { uid, gatewayId: retiring.gatewayId })
-    : null;
+  for (const root of owned) {
+    const runtime = runtimes.get(root.gatewayId);
+    if (!runtime) continue;
+    if (retainedRebuildSource(runtime, uid) && root.retirementClaim) {
+      const retirement = await reader.journal.operations.get(root.retirementClaim.operationId);
+      if (retirement?.kind === "retire-gateway" && retirement.status === "succeeded" &&
+          retirement.input.gatewayId === root.gatewayId && await reader.gateways.assignments.isEmpty(root.gatewayId)) continue;
+    }
+    return refusal(409, "isolated-gateway-retiring", `isolated gateway ${root.gatewayId} is still retiring`, { uid, gatewayId: root.gatewayId });
+  }
+  return null;
 }
 
 function settledSharedRelease(source: Stored<GatewayRoot>): number | null {
