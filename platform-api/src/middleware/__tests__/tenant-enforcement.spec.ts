@@ -1448,3 +1448,30 @@ it("admits glm-controller KSA actor only on /internal/model-keys/issue and /inte
   expect((await request(a).post("/internal/model-keys/revoke").send({})).status).toBe(200);
   expect((await request(a).post("/internal/fleet/assigned-users").send({})).status).toBe(403);
 });
+
+it("denies a registered gateway KSA on core platform-only routes even when the body names its own gatewayId", async () => {
+  const a = express();
+  a.use(express.json());
+  a.use((req, _res, next) => {
+    req.boundTenant = { kind: "gateway", gatewayId: "b-alice", ownerUid: "alice", saName: "octogee-gw-b-alice", podName: "octogee-gw-b-alice-0", podUid: "pod-1" };
+    next();
+  });
+  const enforcement = createTenantEnforcementMiddleware({
+    readFlowGateway: flowGateways(),
+    store: fixtureStore({ users: {} }),
+    productRoutes: NO_PRODUCT_TENANT_ROUTES,
+    onDenied: async () => undefined,
+  });
+  for (const path of [
+    "/internal/model-keys/issue",
+    "/internal/model-keys/revoke",
+    "/internal/chat-artifacts",
+    "/internal/chat-artifacts/job-1",
+    "/internal/fleet/npm-cache-authorize",
+  ]) {
+    a.post(path, enforcement, (_req, res) => res.status(200).json({ ok: true }));
+    const res = await request(a).post(path).send({ gatewayId: "b-alice" });
+    expect(res.status, path).toBe(403);
+    expect(res.body.error, path).toContain("route is platform-only");
+  }
+});

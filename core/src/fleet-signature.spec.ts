@@ -169,6 +169,14 @@ describe("signFleetHttpRequest / verifyFleetHttpRequest", () => {
     expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, `${NOW}.${documentSignature}`, NOW)).toBe(false);
   });
 
+  it("refuses empty or CR/LF jobIds even when signed with the trusted key", () => {
+    for (const badJobId of ["", "   ", "m1\ninjected", "m1\rinjected"]) {
+      const bad = { ...quiesce, jobId: badJobId };
+      const header = signFleetHttpRequest(PRIVATE_KEY, bad, NOW);
+      expect(verifyFleetHttpRequest(PUBLIC_KEY, bad, header, NOW)).toBe(false);
+    }
+  });
+
   it("refuses missing, malformed and foreign-key headers without throwing", () => {
     expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, undefined, NOW)).toBe(false);
     expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, "", NOW)).toBe(false);

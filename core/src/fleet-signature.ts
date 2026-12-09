@@ -68,8 +68,10 @@ export function verifyFleetHttpRequest(
   if (
     !request.method.trim() ||
     !request.path.startsWith("/") ||
+    !request.jobId.trim() ||
     /[\r\n]/.test(request.method) ||
-    /[\r\n]/.test(request.path)
+    /[\r\n]/.test(request.path) ||
+    /[\r\n]/.test(request.jobId)
   ) {
     return false;
   }

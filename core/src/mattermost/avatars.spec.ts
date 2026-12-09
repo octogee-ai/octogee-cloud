@@ -92,7 +92,10 @@ describe("mmUploadAvatar", () => {
     await expect(mmUploadAvatar("user-1", "https://images.test/avatar.jpg")).resolves.toBe(true);
 
     expect(h.lookup).toHaveBeenCalledWith("images.test", { all: true });
-    expect(fetchMock).toHaveBeenNthCalledWith(1, "https://images.test/avatar.jpg", { redirect: "error" });
+    expect(fetchMock).toHaveBeenNthCalledWith(1, "https://images.test/avatar.jpg", {
+      redirect: "error",
+      signal: expect.any(AbortSignal),
+    });
     expect(fetchMock).toHaveBeenNthCalledWith(2, "https://mm.test/api/v4/users/user-1/image", {
       method: "POST",
       headers: { Authorization: "Bearer admin-token" },
@@ -169,6 +172,32 @@ describe("mmUploadAvatar", () => {
     h.getMmAdminToken.mockResolvedValueOnce("admin-token");
     fetchMock.mockResolvedValueOnce(new Response("missing", { status: 404 }));
     await expect(mmUploadAvatar("user-1", "https://images.test/avatar.png")).resolves.toBe(false);
+  });
+
+  it("refuses trailing-dot internal hostnames and .svc cluster hostnames before DNS lookup or fetch", async () => {
+    for (const url of [
+      "https://localhost./avatar.png",
+      "https://metadata.google.internal./avatar.png",
+      "https://octogee-api.octogee.svc/avatar.png",
+      "https://octogee-api.octogee.svc./avatar.png",
+    ]) {
+      h.lookup.mockClear();
+      fetchMock.mockClear();
+      await expect(mmUploadAvatar("user-1", url)).resolves.toBe(false);
+      expect(h.lookup, url).not.toHaveBeenCalled();
+      expect(fetchMock, url).not.toHaveBeenCalled();
+    }
+  });
+
+  it("passes an abort timeout signal when fetching the source image", async () => {
+    fetchMock
+      .mockResolvedValueOnce(new Response(new Uint8Array([1, 2]), { status: 200, headers: { "content-type": "image/png" } }))
+      .mockResolvedValueOnce(new Response("ok", { status: 200 }));
+
+    await expect(mmUploadAvatar("user-1", "https://images.test/avatar.png")).resolves.toBe(true);
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit];
+    expect(init.redirect).toBe("error");
+    expect(init.signal).toBeInstanceOf(AbortSignal);
   });
 
   it("logs Mattermost upload failures and thrown fetch errors", async () => {

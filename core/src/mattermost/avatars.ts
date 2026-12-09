@@ -5,6 +5,7 @@ import { log } from "../config.js";
 import { getMmAdminToken } from "./client.js";
 
 export const AVATAR_MAX_BYTES = 5 * 1024 * 1024;
+export const AVATAR_FETCH_TIMEOUT_MS = 10_000;
 
 const GKE_SERVICE_CIDR = "34.118.224.0/20";
 
@@ -37,7 +38,7 @@ const RESERVED_CIDRS = [
   "ff00::/8",
 ];
 
-const BLOCKED_HOST_SUFFIXES = [".localhost", ".local", ".internal"];
+const BLOCKED_HOST_SUFFIXES = [".localhost", ".local", ".internal", ".svc"];
 
 function addCidr(list: BlockList, cidr: string): void {
   const [address, prefixText, extra] = cidr.trim().split("/");
@@ -74,7 +75,7 @@ async function refusalReason(source: string): Promise<string | null> {
     return "the image source is not a url";
   }
   if (url.protocol !== "https:") return "the image source is not an https url";
-  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
   if (host === "localhost" || BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) {
     return "the image host is internal";
   }
@@ -126,7 +127,10 @@ export async function mmUploadAvatar(userId: string, imageUrl: string): Promise<
       log(`⚠ [mattermost] avatar source refused: ${refused}`);
       return false;
     }
-    const imgResp = await fetch(imageUrl, { redirect: "error" });
+    const imgResp = await fetch(imageUrl, {
+      redirect: "error",
+      signal: AbortSignal.timeout(AVATAR_FETCH_TIMEOUT_MS),
+    });
     if (!imgResp.ok) {
       await imgResp.body?.cancel();
       return false;

@@ -7,7 +7,36 @@ vi.mock("@octogee/core/identity/platform-state-store", async (importOriginal) =>
   const { createDocumentFixtureStore } = await import("@octogee/core-testing/journal-store");
   return {
     ...(await importOriginal<typeof import("@octogee/core/identity/platform-state-store")>()),
-    platformStateStore: createDocumentFixtureStore({}),
+    platformStateStore: createDocumentFixtureStore({
+      "gateways/b-alice": {
+        gatewayId: "b-alice",
+        createdAt: 1,
+        createdBy: "test",
+        updatedAt: 1,
+        updatedBy: "test",
+        latestRelease: 1,
+        desiredRelease: 1,
+        liveRelease: 1,
+        liveRevisionId: "b-alice-r1",
+        trafficRevisionId: "b-alice-r1",
+        desiredStatus: "running",
+        roll: null,
+        configSchemaVersion: 1,
+        profile: "isolated",
+        gatewayClass: "isolated",
+        imageProfile: "isolated",
+        sizingTier: null,
+        gcpProject: null,
+        gatewayContainerSecurityContext: null,
+        serviceAccountName: null,
+        serviceAccount: null,
+        builderAccess: null,
+        ownerUid: "alice",
+        builderSlug: "alice",
+        modelBrokerLimits: null,
+        preemption: null,
+      },
+    }),
   };
 });
 
@@ -162,6 +191,7 @@ describe("createPlatformApp /internal/* fail-closed wiring", () => {
     expect(byKsa.status).toBe(400);
     expect(byKsa.body).toEqual({ error: "unsupported provider" });
     expect(byGateway.status).toBe(403);
+    expect(byGateway.body.error).toContain("route is platform-only");
     expect(unauthenticated.status).toBe(401);
     expect(issueToken).not.toHaveBeenCalled();
   });
