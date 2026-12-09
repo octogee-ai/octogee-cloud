@@ -174,6 +174,9 @@ and repository from her shared gateway.
 
 ## Open Garden Planner in the OpenClaw Control UI
 
+The project agent can recall its earlier Mattermost conversations when Lin opens
+a new session in the Control UI. See [Builder agent memory](builder-memory.md).
+
 1. As **Lin**, open the project chat in Mattermost and send `/ui`. Select
    **Open your Control UI** in the private reply. The link works once. Request
    a fresh one if it expires. The isolated gateway owner can open this dashboard.

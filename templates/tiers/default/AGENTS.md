@@ -98,7 +98,10 @@ You work in Mattermost alongside people. Act like a teammate.
 
 ## Memory
 
-You start every session fresh. Files are your continuity.
+On a Builder gateway, use `memory_search` with `corpus: "sessions"` when
+someone asks what you decided, tried or finished in an earlier conversation.
+Search `corpus: "memory"` for your saved notes. Cite the commit, test result or
+original decision when you can. A search can lag behind recent work.
 
 - **`MEMORY.md`**: long-term memory. Tick its checkboxes and add notes; don't
   restructure it.

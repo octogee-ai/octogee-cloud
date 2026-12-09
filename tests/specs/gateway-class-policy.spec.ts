@@ -1064,7 +1064,7 @@ describe("gateway/apply-gateway-class-policy.mjs", () => {
 
     expect(out.tools).toEqual({
       profile: "research",
-      allow: ["read", "discord_send", "exec", "browser", "discord_admin", ...workflowTools],
+      allow: ["read", "discord_send", "exec", "browser", "discord_admin", ...workflowTools, "memory_search", "memory_get"],
       deny: ["isolated-tool"],
       exec: { mode: "unrestricted", keep: true },
       fs: { workspaceOnly: false },

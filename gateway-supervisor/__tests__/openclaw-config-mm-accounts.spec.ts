@@ -703,6 +703,27 @@ describe("buildProjectAgents", () => {
     expect(agent).not.toHaveProperty("tools");
   });
 
+  it("gives newly activated Builder projects their own embedding credentials before the next boot", () => {
+    vi.stubEnv("OPENAI_EMBEDDINGS_ENABLED", "true");
+    try {
+      const agents = buildProjectAgents({
+        slug: "chris", customerDir: "/customers/chris", agentsDir: "/agents",
+        defaultAgent: { name: "Coach", emoji: "🐙", model: "house" },
+        projectAgents: ["cart", "billing"].map(projectId => ({
+          projectId, enabled: true, token: "fixture", mmUserId: null,
+        })),
+        hostCode: "builder-full",
+      });
+      expect(agents).toHaveLength(2);
+      for (const agent of agents) {
+        expect(agent).toHaveProperty("memory.search.remote.apiKey.id", `agent-embedding-token-openai-${agent.id}`);
+        expect(agent).not.toHaveProperty("tools");
+      }
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
 });
 
 describe("buildProjectAgentAccounts", () => {

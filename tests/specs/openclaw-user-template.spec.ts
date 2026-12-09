@@ -63,14 +63,15 @@ describe("gateway/openclaw.isolated.template.json — the user seed boots on the
     const { terminal: _userTerminal, ...isolatedGateway } = user.gateway;
     expect(isolatedGateway).toEqual(sharedGateway);
     expect(Object.keys(user).sort()).toEqual(
-      [...Object.keys(shared).filter((key) => key !== "cron" && key !== "skills"), "browser"].sort(),
+      [...Object.keys(shared).filter((key) => key !== "cron" && key !== "skills"), "browser", "memory"].sort(),
     );
   });
 
   it("drops host-code fences while keeping the unavailable managed browser disabled", () => {
     expect(user.tools).toEqual({
       profile: shared.tools.profile,
-      alsoAllow: [...shared.tools.alsoAllow as string[], "browser"],
+      sessions: { visibility: "agent" },
+      alsoAllow: ["memory_search", "memory_get", ...shared.tools.alsoAllow as string[], "browser"],
       web: shared.tools.web,
     });
     for (const tool of USER_CODE_DENIED_TOOLS.filter((tool) => tool !== "browser")) {

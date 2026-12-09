@@ -430,6 +430,9 @@ export function buildProjectAgents(input: ProjectAgentsBuildInput): Array<Record
         name: `${identity.name} (${input.slug}/${p.projectId})`,
         ...projectAgentLocation(input, p.projectId),
         agentDir: `${input.agentsDir}/${agentId}/agent`,
+        ...(input.hostCode === "builder-full" && platformOpenAiEmbeddingsEnabled()
+          ? { memory: { search: platformOpenAiEmbeddingMemorySearch(agentId) } }
+          : {}),
         model: input.defaultAgent.model,
         identity,
         ...(input.hostCode === "builder-full" ? {} : {

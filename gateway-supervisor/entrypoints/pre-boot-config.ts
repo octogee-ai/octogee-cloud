@@ -546,6 +546,30 @@ function applyPlatformBrokerProviderPatch(config: OpenClawConfig, env: NodeJS.Pr
   return changed;
 }
 
+function applyBuilderMemoryDefaults(config: OpenClawConfig): boolean {
+  const tools = ensureNullishObjectProperty(config, "tools");
+  const memory = ensureNullishObjectProperty(config, "memory");
+  const sessions = tools && ensureNullishObjectProperty(tools, "sessions");
+  const search = memory && ensureNullishObjectProperty(memory, "search");
+  const experimental = search && ensureNullishObjectProperty(search, "experimental");
+  if (!sessions || !search || !experimental) throw new Error("Invalid Builder session or memory search configuration");
+
+  let changed = false;
+  if (sessions.visibility !== "self" && sessions.visibility !== "agent") {
+    sessions.visibility = "agent";
+    changed = true;
+  }
+  if (experimental.sessionMemory === undefined) {
+    experimental.sessionMemory = true;
+    changed = true;
+  }
+  if (search.sources === undefined && experimental.sessionMemory === true) {
+    search.sources = ["memory", "sessions"];
+    changed = true;
+  }
+  return changed;
+}
+
 export function applyMemorySearchPlatformEmbeddingsPatch(
   config: OpenClawConfig,
   env: NodeJS.ProcessEnv,
@@ -800,6 +824,7 @@ export function applyPreBootPatches(
     applyPlatformModelAllowlist(config, env),
     applyMemorySearchPlatformEmbeddingsPatch(config, env, logFn),
     applyMemorySearchSchemaPatch(config, logFn),
+    isolatedGateway && applyBuilderMemoryDefaults(config),
     applyTypingModeDefault(config, logFn),
     applyVerboseDefault(config, logFn),
   ].some(Boolean);

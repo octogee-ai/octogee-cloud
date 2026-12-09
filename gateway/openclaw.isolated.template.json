@@ -101,6 +101,12 @@
     },
     "entries": {}
   },
+  "memory": {
+    "search": {
+      "sources": ["memory", "sessions"],
+      "experimental": { "sessionMemory": true }
+    }
+  },
   "browser": {
     "enabled": false,
     "defaultProfile": "openclaw",
@@ -111,7 +117,10 @@
   },
   "tools": {
     "profile": "coding",
+    "sessions": { "visibility": "agent" },
     "alsoAllow": [
+      "memory_search",
+      "memory_get",
       "automations",
       "message",
       "octogee_project_create",

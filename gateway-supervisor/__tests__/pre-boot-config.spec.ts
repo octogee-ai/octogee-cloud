@@ -942,7 +942,7 @@ describe("applyPreBootPatches — user overlay", () => {
       ANTHROPIC_BASE_URL: "http://llm-broker",
     })).toBe(true);
 
-    expect(config.tools).toEqual(before.tools);
+    expect(config.tools).toEqual({ ...before.tools, sessions: { visibility: "agent" } });
     expect(config.agents.list).toEqual(before.agents.list);
     expect(config.bindings).toEqual(before.bindings);
     expect(config.channels).toEqual(before.channels);
@@ -1162,6 +1162,35 @@ describe("applyPreBootPatches — memory search embeddings", () => {
     expect(defaultAgent.memory).toBeUndefined();
   });
 
+  it("enables same-agent transcript recall on a retained Builder and preserves its embedding provider", () => {
+    const config = {
+      tools: { sessions: { visibility: "all" }, agentToAgent: { enabled: true } },
+      memory: { search: { provider: "ollama" } },
+    };
+    const env = { GATEWAY_CLASS: "isolated" };
+    applyPreBootPatches(config, env);
+    expect(config).toMatchObject({
+      tools: { sessions: { visibility: "agent" }, agentToAgent: { enabled: true } },
+      memory: { search: {
+        provider: "ollama", sources: ["memory", "sessions"], experimental: { sessionMemory: true },
+      } },
+    });
+    const after = structuredClone(config);
+    applyPreBootPatches(config, env);
+    expect(config).toEqual(after);
+  });
+
+  it("respects current-session-only visibility, explicit memory sources and a transcript opt-out", () => {
+    const config = {
+      tools: { sessions: { visibility: "self" } },
+      memory: { search: { sources: ["memory"], experimental: { sessionMemory: false } } },
+    };
+    const before = structuredClone(config);
+    applyPreBootPatches(config, { GATEWAY_CLASS: "isolated" });
+    expect(config.tools).toEqual(before.tools);
+    expect(config.memory).toEqual(before.memory);
+  });
+
   it("configures a keyed agent entry without reviving legacy memorySearch", () => {
     const config: any = {
       tools: { profile: "coding" },
@@ -1357,7 +1386,8 @@ describe("applyPreBootPatches — no-change reporting", () => {
           skipOptionalBootstrapFiles: ["IDENTITY.md"],
         },
       },
-      tools: { profile: "coding" },
+      tools: { profile: "coding", sessions: { visibility: "agent" } },
+      memory: { search: { sources: ["memory", "sessions"], experimental: { sessionMemory: true } } },
       channels: {
         mattermost: {
           chatmode: "onmessage",
