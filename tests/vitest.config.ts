@@ -9,7 +9,7 @@ export default defineConfig({
     alias: {
       'typebox': require.resolve('typebox'),
       '@shared': path.resolve(__dirname, '../shared'),
-      '@octogee/core': path.resolve(__dirname, '../core/dist'),
+      '@octogee/core/agent-transcripts': path.resolve(__dirname, '../core/dist/agent-transcripts.js'),
       '@octogee/shared': path.resolve(__dirname, '../shared'),
     },
   },
