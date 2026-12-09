@@ -586,6 +586,10 @@
       "types": "./dist/agent-store-credentials.d.ts",
       "default": "./dist/agent-store-credentials.js"
     },
+    "./agent-transcripts": {
+      "types": "./dist/agent-transcripts.d.ts",
+      "default": "./dist/agent-transcripts.js"
+    },
     "./agent-postgres": {
       "types": "./dist/agent-postgres.d.ts",
       "default": "./dist/agent-postgres.js"
@@ -1358,6 +1362,9 @@
       ],
       "agent-store-credentials": [
         "dist/agent-store-credentials.d.ts"
+      ],
+      "agent-transcripts": [
+        "dist/agent-transcripts.d.ts"
       ],
       "agent-postgres": [
         "dist/agent-postgres.d.ts"

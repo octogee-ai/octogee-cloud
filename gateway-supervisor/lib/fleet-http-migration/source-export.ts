@@ -27,6 +27,7 @@ import { isMigrationCertificatePem, rsyncTlsConnectProgram } from "../migration-
 import { sourceActivationReadinessJobId } from "../fleet-signature.js";
 import { readActivationManifest } from "../migration-activation-manifest.js";
 import { dlog, OPENCLAW_DIR } from "../config.js";
+import { checkpointColdTranscripts } from "../transcript-checkpoint.js";
 import {
   USER_SYSTEM_CONFIG_TRANSFER,
   type MigrationHandlerDeps,
@@ -136,6 +137,7 @@ export function createFlushHandler(deps: MigrationHandlerDeps): RequestHandler {
         ? await readSystemConfigWatchFenceForUser(deps, body.slug)
         : undefined;
       await ensureMigrationSourceGiteaKey(deps, body.slug, reason);
+      await checkpointColdTranscripts(resolveOpenClawStateDir(), body.slug, reason);
       const result = await deps.flushLocalState({
         slug: body.slug,
         reason,

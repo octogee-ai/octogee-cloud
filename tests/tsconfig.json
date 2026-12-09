@@ -9,6 +9,7 @@
     "types": ["node", "vite/client", "vitest/globals"],
     "paths": {
       "@shared/*": ["../shared/*"],
+      "@octogee/core/agent-transcripts": ["../core/dist/agent-transcripts.d.ts"],
       "@octogee/shared/*": ["../shared/*"]
     }
   },
