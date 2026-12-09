@@ -95,6 +95,8 @@ spec:
                 secretKeyRef:
                   name: {{ . | quote }}
                   key: public-key
+            - name: FLEET_OPERATOR_TOKEN_AUDIENCE
+              value: {{ $.Values.fleetIdentity.operatorTokenAudience | default (required "global.deploymentTargetId is required" ($.Values.global).deploymentTargetId) | quote }}
             {{- end }}
             {{- with .Values.oidc }}
             {{- with .issuer }}

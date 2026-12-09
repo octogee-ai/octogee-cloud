@@ -481,7 +481,7 @@ fleet_config() {
   node -e '
     const [config, origin, script, key] = process.argv.slice(1);
     require("node:fs").writeFileSync(config, JSON.stringify({
-      environments: { kind: { adminApiOrigin: origin, tokenCommand: ["node", script, key] } },
+      environments: { kind: { adminApiOrigin: origin, tokenCommand: ["node", script, key, "--audience", "kind"] } },
     }, null, 2) + "\n");
   ' "$STATE/fleet-config.json" "http://127.0.0.1:$ADMIN_PORT" "$ROOT/scripts/ops/operator-token.mjs" "$STATE/secrets/operator.pem"
 }

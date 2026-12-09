@@ -116,7 +116,7 @@ maps them to environment variables. The ones an install sets:
 | `image.repository`, `image.tag`, `image.digest` | | The controller image; all three are required |
 | `platformRelease.*` | `PLATFORM_GATEWAY_*`, `BUILD_SHA` | The gateway and edge images every shared gateway converges to. `sourceSha` must be a full commit SHA. |
 | `fleetIdentity.googleClientId`, `fleetIdentity.operatorEmails` | `FLEET_GOOGLE_CLIENT_ID`, `FLEET_OPERATOR_EMAILS` | Google sign-in for operators |
-| `fleetIdentity.operatorKeySecretName` | `FLEET_OPERATOR_PUBLIC_KEY` | The operator key's public half |
+| `fleetIdentity.operatorKeySecretName`, `fleetIdentity.operatorTokenAudience` | `FLEET_OPERATOR_PUBLIC_KEY`, `FLEET_OPERATOR_TOKEN_AUDIENCE` | The operator key's public half and expected JWT `aud` claim (defaults to `global.deploymentTargetId`) |
 | `deploymentTargets`, `gatewayValues` | `OCTOGEE_DEPLOYMENT_TARGETS`, `GATEWAY_VALUES_FILE` | The deployment target registry and the values every gateway release gets; empty uses the ones baked into the image |
 | `modelKeyIssuer.*` | `GATEWAY_MODEL_KEY_ISSUER_*` | Where the platform API issues and revokes gateway model credentials |
 | `env.gitApiUrl`, `env.mmUrl` | `GIT_API_URL`, `MM_URL` | Gitea and Mattermost; empty uses the in-cluster Services |
