@@ -837,4 +837,103 @@ describe("Mattermost routing activation", () => {
     expect(rpc.channelsStart).not.toHaveBeenCalled();
     expect(mattermostRoutingActivationPending(openclawDir)).toBe(false);
   });
+
+  it("defers disabled Mattermost accounts without blocking enabled accounts and clears once re-enabled", async () => {
+    const openclawDir = await temporaryOpenClawDir();
+    markMattermostRoutingActivationPending(
+      openclawDir,
+      "fresh mount and live update",
+      ["alice-coach", "bob-coach"],
+      { "alice-coach": 0, "bob-coach": 100 },
+    );
+    let aliceEnabled = false;
+    const starts: Record<string, number> = { "alice-coach": 0, "bob-coach": 100 };
+    const rpc = {
+      configGet: vi.fn(async () => ({
+        hash: "h1",
+        config: {
+          channels: {
+            mattermost: {
+              accounts: {
+                "alice-coach": { enabled: aliceEnabled },
+                "bob-coach": { enabled: true },
+              },
+            },
+          },
+        },
+      })),
+      channelsStatus: vi.fn(async () => ({
+        channelAccounts: {
+          mattermost: [
+            { accountId: "alice-coach", running: aliceEnabled, connected: aliceEnabled, lastStartAt: starts["alice-coach"] },
+            { accountId: "bob-coach", running: true, connected: true, lastStartAt: starts["bob-coach"] },
+          ],
+        },
+      })),
+      channelsStop: vi.fn(async ({ channel, accountId }) => ({ channel, accountId, stopped: true as const })),
+      channelsStart: vi.fn(async ({ channel, accountId }) => {
+        starts[accountId] = (starts[accountId] ?? 0) + 1;
+        return { channel, accountId, started: true as const };
+      }),
+    } as unknown as GatewayRpcClient;
+
+    await activatePendingMattermostRouting(rpc, openclawDir, vi.fn(), {
+      restartConfiguredPending: true,
+      sleep: async () => undefined,
+      timeoutMs: 500,
+    });
+
+    expect(rpc.channelsStop).toHaveBeenCalledExactlyOnceWith({ channel: "mattermost", accountId: "bob-coach" });
+    expect(rpc.channelsStart).toHaveBeenCalledExactlyOnceWith({ channel: "mattermost", accountId: "bob-coach" });
+    expect(mattermostRoutingActivationPending(openclawDir)).toBe(true);
+
+    aliceEnabled = true;
+    starts["alice-coach"] = 1;
+    await activatePendingMattermostRouting(rpc, openclawDir, vi.fn(), {
+      restartConfiguredPending: true,
+      sleep: async () => undefined,
+      timeoutMs: 500,
+    });
+
+    expect(rpc.channelsStop).toHaveBeenCalledTimes(1);
+    expect(rpc.channelsStart).toHaveBeenCalledTimes(1);
+    expect(mattermostRoutingActivationPending(openclawDir)).toBe(false);
+  });
+
+  it.each(["account", "channel"] as const)("returns immediately without polling when %s-level Mattermost is disabled", async (scope) => {
+    const openclawDir = await temporaryOpenClawDir();
+    markMattermostRoutingActivationPending(
+      openclawDir,
+      "fresh mount disabled account",
+      ["alice-coach"],
+      { "alice-coach": 0 },
+    );
+    const rpc = {
+      configGet: vi.fn(async () => ({
+        hash: "h1",
+        config: {
+          channels: {
+            mattermost: {
+              ...(scope === "channel" ? { enabled: false } : {}),
+              accounts: { "alice-coach": scope === "account" ? { enabled: false } : {} },
+            },
+          },
+        },
+      })),
+      channelsStatus: vi.fn(async () => ({ channelAccounts: { mattermost: [] } })),
+      channelsStop: vi.fn(),
+      channelsStart: vi.fn(),
+    } as unknown as GatewayRpcClient;
+
+    await activatePendingMattermostRouting(rpc, openclawDir, vi.fn(), {
+      restartConfiguredPending: true,
+      sleep: async () => { throw new Error("should not poll disabled accounts"); },
+      timeoutMs: 500,
+    });
+
+    expect(rpc.channelsStop).not.toHaveBeenCalled();
+    expect(rpc.channelsStart).not.toHaveBeenCalled();
+    expect(rpc.channelsStatus).not.toHaveBeenCalled();
+    expect(mattermostRoutingActivationPending(openclawDir)).toBe(true);
+  });
 });

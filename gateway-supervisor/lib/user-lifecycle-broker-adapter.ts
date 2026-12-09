@@ -1918,8 +1918,10 @@ async function applyAddUserConfigPatch(
   await materializeUserBrokerProfiles(brokerAgentIds, snapshot.slug, ctx.log, secretMaterial);
   const { accountIds: affectedAccountIds, baseline: routingActivationBaseline } = await captureRoutingActivationBaseline(ctx, accountId, projectAccounts);
   const pendingProjectAccountIds = pendingProjectActivationAccountIds(snapshot.slug, projectAgents);
-  routingActivationRequired = markPendingProjectActivations(routingActivationReason, pendingProjectAccountIds, routingActivationBaseline)
-    || routingActivationRequired;
+  if (!freshStores) {
+    routingActivationRequired = markPendingProjectActivations(routingActivationReason, pendingProjectAccountIds, routingActivationBaseline)
+      || routingActivationRequired;
+  }
   await prepareAssignedUserRuntimePublication(callOpts, assignedIdentity);
   const mountConfig = configureMountEffects({
     snapshot, isolatedGateway, evictionSlugs, brokerSnapshot, projectAgents, identity, defaultAgentModelDefaults,
@@ -1939,7 +1941,7 @@ async function applyAddUserConfigPatch(
           currentBindings,
           bindings,
         );
-        if (missingAccountIds.length > 0) {
+        if (!freshStores && missingAccountIds.length > 0) {
           markMattermostRoutingActivationPending(
             OPENCLAW_DIR,
             routingActivationReason,

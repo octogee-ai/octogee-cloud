@@ -195,15 +195,32 @@ export function discardMattermostRoutingActivationForUsers(
   }
 }
 
-function clearPendingActivation(openclawDir: string, batch: PendingActivationBatch): boolean {
+function clearPendingActivation(
+  openclawDir: string,
+  batch: PendingActivationBatch,
+  retainAccountIds: ReadonlySet<string> = new Set(),
+): boolean {
   for (const claim of batch.claims) {
     const current = readPendingActivationFile(claim.filePath);
     if (current?.token !== claim.activation.token) continue;
-    try {
-      fs.rmSync(claim.filePath);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const retained = current.accountIds.filter((accountId) => retainAccountIds.has(accountId));
+    if (retained.length === 0) {
+      try {
+        fs.rmSync(claim.filePath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      }
+      continue;
     }
+    if (retained.length === current.accountIds.length) continue;
+    writePendingActivationFile(claim.filePath, {
+      ...current,
+      token: randomUUID(),
+      accountIds: retained,
+      baselineLastStartAt: Object.fromEntries(
+        retained.map((accountId) => [accountId, current.baselineLastStartAt[accountId]!]),
+      ),
+    });
   }
   return readPendingActivation(openclawDir) === null;
 }
@@ -252,34 +269,41 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
-async function configuredMattermostAccountIds(
+async function configuredMattermostAccounts(
   rpc: GatewayRpcClient,
-): Promise<Set<string>> {
+): Promise<{ enabled: Set<string>; disabled: Set<string> }> {
   const snapshot = await rpc.configGet();
   const config = snapshot.config;
   if (!isRecord(config)) {
     throw new Error("Mattermost routing activation requires an object config snapshot");
   }
   const channels = config.channels;
-  if (channels === undefined) return new Set();
+  if (channels === undefined) return { enabled: new Set(), disabled: new Set() };
   if (!isRecord(channels)) {
     throw new Error("Mattermost routing activation requires channels to be an object");
   }
   const mattermost = channels.mattermost;
-  if (mattermost === undefined) return new Set();
+  if (mattermost === undefined) return { enabled: new Set(), disabled: new Set() };
   if (!isRecord(mattermost)) {
     throw new Error("Mattermost routing activation requires channels.mattermost to be an object");
   }
   const accounts = mattermost.accounts;
-  if (accounts === undefined) return new Set();
+  if (accounts === undefined) return { enabled: new Set(), disabled: new Set() };
   if (!isRecord(accounts)) {
     throw new Error("Mattermost routing activation requires Mattermost accounts to be an object");
   }
-  return new Set(
-    Object.entries(accounts)
-      .filter(([, account]) => account !== null)
-      .map(([accountId]) => accountId),
-  );
+  const channelDisabled = mattermost.enabled === false;
+  const enabled = new Set<string>();
+  const disabled = new Set<string>();
+  for (const [accountId, account] of Object.entries(accounts)) {
+    if (account === null) continue;
+    if (channelDisabled || (isRecord(account) && account.enabled === false)) {
+      disabled.add(accountId);
+    } else {
+      enabled.add(accountId);
+    }
+  }
+  return { enabled, disabled };
 }
 
 function latestClaimCreatedAt(batch: PendingActivationBatch, accountId: string): number {
@@ -296,17 +320,22 @@ async function activePendingAccountIds(
   now: () => number,
   accountAbsenceGraceMs: number,
   log: (message: string) => void,
-): Promise<string[]> {
-  const configured = await configuredMattermostAccountIds(rpc);
+): Promise<{ active: string[]; deferred: string[] }> {
+  const { enabled, disabled } = await configuredMattermostAccounts(rpc);
   const retired = batch.accountIds.filter((accountId) =>
-    !configured.has(accountId) &&
+    !enabled.has(accountId) &&
+    !disabled.has(accountId) &&
     now() - latestClaimCreatedAt(batch, accountId) >= accountAbsenceGraceMs
   );
   if (retired.length > 0) {
     log(`${batch.reason}; discarded retired Mattermost accounts: ${retired.join(", ")}`);
   }
   const retiredSet = new Set(retired);
-  return batch.accountIds.filter((accountId) => !retiredSet.has(accountId));
+  const deferred = batch.accountIds.filter((accountId) => disabled.has(accountId));
+  const active = batch.accountIds.filter((accountId) =>
+    !retiredSet.has(accountId) && !disabled.has(accountId)
+  );
+  return { active, deferred };
 }
 
 interface RoutingActivationBaseline {
@@ -402,7 +431,7 @@ async function inspectPendingAccountActivation(
   if (!restartConfiguredPending) {
     return { confirmed: false, restart: accountIds.filter((accountId) => requested.has(accountId)) };
   }
-  const configured = await configuredMattermostAccountIds(rpc);
+  const { enabled: configured } = await configuredMattermostAccounts(rpc);
   const statuses = await mattermostAccountStatuses(rpc);
   const unconfirmed = accountIds.filter((accountId) => !accountsActivated(statuses, [accountId], baseline));
   for (const accountId of unconfirmed) {
@@ -500,6 +529,12 @@ export async function activateMattermostRoutingAfterConfigPatch(
   });
 }
 
+function onlyDeferredRemain(openclawDir: string, deferredSet: ReadonlySet<string>): boolean {
+  if (deferredSet.size === 0) return false;
+  const remaining = readPendingActivation(openclawDir);
+  return !remaining || remaining.accountIds.every((accountId) => deferredSet.has(accountId));
+}
+
 export async function activatePendingMattermostRouting(
   rpc: GatewayRpcClient,
   openclawDir: string,
@@ -530,18 +565,18 @@ export async function activatePendingMattermostRouting(
   while (true) {
     const pending = readPendingActivation(openclawDir);
     if (!pending) return;
-    const accountIds = await activePendingAccountIds(
+    const { active, deferred } = await activePendingAccountIds(
       rpc,
       pending,
       now,
       accountAbsenceGraceMs,
       log,
     );
-    if (accountIds.length === 0) {
-      if (clearPendingActivation(openclawDir, pending)) return;
-      continue;
+    const deferredSet = new Set(deferred);
+    if (active.length > 0) {
+      await settlePendingMattermostAccounts(rpc, pending, active, runtime, options);
     }
-    await settlePendingMattermostAccounts(rpc, pending, accountIds, runtime, options);
-    if (clearPendingActivation(openclawDir, pending)) return;
+    if (clearPendingActivation(openclawDir, pending, deferredSet)) return;
+    if (onlyDeferredRemain(openclawDir, deferredSet)) return;
   }
 }
