@@ -5,7 +5,7 @@ import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-li
 import { GATEWAY_UNREACHABLE_AFTER_MS, type NativeScheduleCheckpoint, type RuntimeConfigRestoreOmission, type ScheduleTransferDoc } from "@octogee/shared/types/fleet-controller";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import type { RetainedUserHome } from "@octogee/shared/types/glm";
-import { parseAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
+import { parseAgentId, projectAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
 import { assertResumableParkedOperation, resumeParkedOperationInTransaction } from "./operation-stall-park.js";
 import { requireClientPlacementOwner } from "./placement-automation-owner.js";
 import { CONTINUOUS_PLACEMENT_SOURCE, PLACEMENT_MIGRATION_ACTOR, continuousPlacementMigrationOperationId, readNativeSchedulerRetirementCustody } from "./placement-migrations.js";
@@ -789,8 +789,11 @@ export async function saveAutomaticSharedRebuild(
     }
     const prior = priorAutomaticSharedCheckpoint(scope, transfer);
     if (prior) return prior;
-    const roster = await readSharedRebuildAgentIds(tx, uid, slug);
-    const { commits, schedule } = parseAutomaticSharedSourceCheckpoint(scope, user, source, { checkpoint, roster }, now);
+    const [roster, projects] = await Promise.all([readSharedRebuildAgentIds(tx, uid, slug), tx.workspaces.projects.list(slug)]);
+    const archivedAgentIds = new Set(projects
+      .filter(project => project.ownerUid === uid && (project.status === "archived" || project.commercialLifecycleStatus === "archived"))
+      .map(project => projectAgentId(slug, project.projectSlug)));
+    const { commits, schedule } = parseAutomaticSharedSourceCheckpoint(scope, user, source, { checkpoint, roster, archivedAgentIds }, now);
     const saved = { kind: DURABLE_REBUILD, sourceEpoch: expectedSourceEpoch, expectedSystemConfigCommit: checkpoint.systemConfigCommit,
       workspaceCommits: commits, flushStartedAt: checkpoint.flushStartedAt, savedAt: now };
     await tx.users.scheduleTransfers.put(uid, { migrationId: schedule.operationId, slug, sourceGatewayId: fromGatewayId, targetGatewayId: toGatewayId,
@@ -812,8 +815,14 @@ function priorAutomaticSharedCheckpoint(scope: AutomaticSharedScope, transfer: S
   return null;
 }
 
+function sharedSchedulerMatchesRoster(schedule: NativeScheduleCheckpoint, roster: readonly string[], archivedAgentIds: ReadonlySet<string>): boolean {
+  const scheduled = new Set(schedule.agentIds);
+  const expected = roster.filter(agentId => scheduled.has(agentId) || !archivedAgentIds.has(agentId));
+  return isDeepStrictEqual([...schedule.agentIds].sort(), expected) && schedule.jobs.every(job => scheduled.has(job.agentId));
+}
+
 function parseAutomaticSharedSourceCheckpoint(scope: AutomaticSharedScope, user: RebuildUser, source: GatewayAssignment,
-  { checkpoint, roster }: { checkpoint: AutomaticSharedCheckpoint; roster: string[] }, now: number,
+  { checkpoint, roster, archivedAgentIds }: { checkpoint: AutomaticSharedCheckpoint; roster: string[]; archivedAgentIds: ReadonlySet<string> }, now: number,
 ) {
   const { fromGatewayId, expectedSourceEpoch } = scope;
   const { id: operationId } = scope.op;
@@ -825,7 +834,7 @@ function parseAutomaticSharedSourceCheckpoint(scope: AutomaticSharedScope, user:
     validClaimStart(checkpoint.flushStartedAt), checkpoint.flushStartedAt >= source.updatedAt,
     workspace.observedAt >= checkpoint.flushStartedAt, workspace.observedAt <= now,
     matchesHash(checkpoint.systemConfigCommit, CONFIG_COMMIT), schedule.operationId === `mig-${operationId}`,
-    isDeepStrictEqual([...schedule.agentIds].sort(), roster), schedule.jobs.every(job => roster.includes(job.agentId)),
+    sharedSchedulerMatchesRoster(schedule, roster, archivedAgentIds),
   ].every(Boolean)) {
     throw new Error("automatic Shared rebuild requires same-epoch Git, config and tenant scheduler receipts");
   }

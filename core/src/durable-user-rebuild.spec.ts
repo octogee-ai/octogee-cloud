@@ -879,6 +879,56 @@ describe("automatic Shared durable source checkpoint", () => {
     expect(await forward.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
   });
 
+  async function addRosteredProject(h: Awaited<ReturnType<typeof sharedCheckpoint>>, archived: boolean, ownerUid = uid) {
+    const projectSlug = "shelved";
+    const agentId = `octogee-${slug}-proj-${projectSlug}-coach`;
+    await h.store.workspaces.projects.put({
+      workspaceSlug: slug, projectSlug, ownerUid, ownerActive: true, giteaRepoName: projectSlug,
+      provisioningState: "active", provisioningError: null, pendingVisibility: null, visibility: null,
+      checkoutEnabled: true, status: "building", archived, archivedAt: archived ? now - 100 : null,
+      commercialLifecycleStatus: archived ? "archived" : "active", repoSource: null, agent: {}, updatedAt: now - 100,
+    });
+    await h.store.users.records.addAgents(uid, [agentId]);
+    return agentId;
+  }
+
+  it.each([false, true])("accepts an archived project missing from the scheduler while retaining source exclusion coverage (store: %s)", async hasStore => {
+    const h = await sharedCheckpoint();
+    const agentId = await addRosteredProject(h, true);
+    if (hasStore) {
+      await h.store.users.agentStores.put(uid, {
+        kind: "agent", agentId, storeId: "archived-store", schema: "archived_schema",
+        gatewayId: fromGatewayId, generation: null, assignmentEpoch: sourceEpoch, recordedAt: now - 100,
+      });
+    }
+    await h.save();
+    expect(await h.store.users.scheduleTransfers.get(uid, schedule.operationId)).toMatchObject({ nativeExport: { snapshot: schedule } });
+    await h.authorizeTarget();
+    const exclusion = await h.beginExclusion();
+    expect(exclusion.excludedAgentIds).toEqual([...schedule.agentIds, agentId].sort());
+    const op = (await h.store.journal.operations.get(operationId))!;
+    await recordAutomaticSharedSourceExclusion(h.store, { operationId, claimStartedAt: op.startedAt! }, exclusion, now);
+    await expect(h.reserve(exclusion.excludedAgentIds)).resolves.toMatchObject({ restorePending: true });
+    expect(await h.store.workspaces.projects.get(slug, "shelved")).toMatchObject({ archived: true, commercialLifecycleStatus: "archived" });
+    expect((await h.store.users.records.get(uid))?.agents.agentIds).toContain(agentId);
+    if (hasStore) expect(await h.store.users.agentStores.list(uid)).toEqual([expect.objectContaining({ agentId, storeId: "archived-store" })]);
+  });
+
+  it.each([
+    { archived: false, ownerUid: uid },
+    { archived: true, ownerUid: "different-owner" },
+  ])("still requires a scheduler receipt when the project's archive does not apply to this user (%j)", async ({ archived, ownerUid }) => {
+    const h = await sharedCheckpoint();
+    await addRosteredProject(h, archived, ownerUid);
+    await expect(h.save()).rejects.toThrow("same-epoch");
+  });
+
+  it("rejects a job whose archived agent was omitted from the scheduler receipt", async () => {
+    const h = await sharedCheckpoint();
+    const agentId = await addRosteredProject(h, true);
+    await expect(h.save(9_900, { ...schedule, jobs: [{ id: "job", agentId }] })).rejects.toThrow("same-epoch");
+  });
+
   it("refuses stale Git and a cross-tenant schedule before recording a checkpoint", async () => {
     const h = await sharedCheckpoint();
     await expect(h.save(9_975)).rejects.toThrow("same-epoch");
