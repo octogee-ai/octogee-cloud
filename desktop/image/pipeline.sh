@@ -166,7 +166,7 @@ password_hash="$(openssl passwd -6 "$build_password")"
 (umask 077; od -An -N12 -tu4 /dev/urandom | tr -d ' \n' > "$WORK/luks_passphrase")
 cidata="$WORK/cidata"
 rm -rf "$cidata" && mkdir -p "$cidata"
-DISK_GB="$DISK_GB" LUKS_PASSPHRASE="$(cat "$WORK/luks_passphrase")" python3 "$PAYLOAD/cidata/render.py" "$PAYLOAD/cidata/user_configuration.template.json" > "$cidata/user_configuration.json"
+DISK_GB="$DISK_GB" python3 "$PAYLOAD/cidata/render.py" "$PAYLOAD/cidata/user_configuration.template.json" | jq --rawfile p "$WORK/luks_passphrase" '.disk_config.disk_encryption.encryption_password = $p' > "$cidata/user_configuration.json"
 jq -n --arg h "$password_hash" --rawfile p "$WORK/luks_passphrase" '{encryption_password: $p, root_enc_password: $h, users: [{enc_password: $h, groups: [], sudo: true, username: "octo"}]}' > "$cidata/user_credentials.json"
 cp "$BUILD_KEY.pub" "$cidata/authorized_keys"
 printf 'true\n' > "$cidata/user_encrypt_installation.txt"
