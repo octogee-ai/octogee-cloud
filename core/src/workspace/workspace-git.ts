@@ -964,15 +964,19 @@ export interface WorkspaceGiteaHttpToken {
   readonly expiresAt: number;
 }
 
-const DEFAULT_WORKSPACE_GITEA_URL = "http://gitea-http.octogee.svc.cluster.local:3000";
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/u;
 const SAFE_AUTH_HEADER_RE = /^(?:Basic|Bearer) [^\s\x00-\x1f\x7f]+$/u;
 const WORKSPACE_HTTP_TOKEN_REFRESH_MARGIN_MS = 30_000;
 const WORKSPACE_HTTP_TOKEN_MIN_REMAINING_MS = 5_000;
 const WORKSPACE_NETWORK_GIT_COMMANDS = new Set(["push", "fetch", "pull", "clone", "ls-remote"]);
 
+function defaultWorkspaceGiteaUrl(env: NodeJS.ProcessEnv): string {
+  const namespace = env.K8S_NAMESPACE?.trim() || "octogee";
+  return `http://octogee-gitea-http.${namespace}.svc.cluster.local:3000`;
+}
+
 export function workspaceGiteaHttpOrigin(env: NodeJS.ProcessEnv = process.env): string {
-  const raw = (env.GITEA_URL?.trim() || env.GIT_API_URL?.trim() || DEFAULT_WORKSPACE_GITEA_URL)
+  const raw = (env.GITEA_URL?.trim() || env.GIT_API_URL?.trim() || defaultWorkspaceGiteaUrl(env))
     .replace(/\/api\/v1\/?$/u, "")
     .replace(/\/+$/u, "");
   let parsed: URL;

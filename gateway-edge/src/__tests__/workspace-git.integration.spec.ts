@@ -142,7 +142,7 @@ beforeAll(async () => {
   await externalizeUserGitMetadata(
     slugDir,
     path.join(testRoot, "git-metadata", SLUG, "workspace.git"),
-    `http://gitea-http.octogee.svc.cluster.local:3000/${SLUG}/workspace.git`,
+    `http://octogee-gitea-http.octogee.svc.cluster.local:3000/${SLUG}/workspace.git`,
   );
 });
 
@@ -299,7 +299,7 @@ const PROJECT = "myproj";
     await externalizeUserGitMetadata(
       projectDir,
       path.join(testRoot, "git-metadata", SLUG, "projects", `${PROJECT}.git`),
-      `http://gitea-http.octogee.svc.cluster.local:3000/${SLUG}/${PROJECT}.git`,
+      `http://octogee-gitea-http.octogee.svc.cluster.local:3000/${SLUG}/${PROJECT}.git`,
     );
   });
   beforeEach(() => {

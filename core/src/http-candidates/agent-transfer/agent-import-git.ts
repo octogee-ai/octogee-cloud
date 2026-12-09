@@ -271,7 +271,8 @@ async function agentImportGitEnvironmentForCommand(
   args: readonly string[],
   env?: NodeJS.ProcessEnv,
 ): Promise<NodeJS.ProcessEnv> {
-  const giteaToken = args[0] === "push" ? await resolveWorkspaceGiteaHttpToken(cwd) : null;
+  const needsRemoteGiteaAuth = (args[0] === "push" || args[0] === "ls-remote") && args.includes("origin");
+  const giteaToken = needsRemoteGiteaAuth ? await resolveWorkspaceGiteaHttpToken(cwd) : null;
   return workspaceGitEnvironment(env ?? buildAgentImportGitEnvironment(), cwd, undefined, giteaToken);
 }
 

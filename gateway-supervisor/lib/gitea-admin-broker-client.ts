@@ -103,6 +103,7 @@ try {
 } catch {}
 const resp = await fetch(url, {
   method: "POST",
+  redirect: "error",
   headers,
   body: JSON.stringify({ slug }),
   signal: AbortSignal.timeout(timeoutMs),

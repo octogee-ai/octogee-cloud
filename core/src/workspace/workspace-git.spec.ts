@@ -25,6 +25,7 @@ import {
   parsePorcelain,
   resolveProjectDir,
   resolveUserDir,
+  workspaceGiteaHttpOrigin,
   workspaceGitCommandArgs,
   workspaceGitEnvironment,
   type CommitAndPushDeps,
@@ -568,6 +569,18 @@ describe("platform-owned user Git metadata", () => {
       const resolved = await resolveWorkspaceGiteaHttpToken("/srv/openclaw/customers/mike", { fetchImpl: fetchImpl as unknown as typeof fetch });
       expect(resolved?.token).toBe("brokered-tok-1");
       expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+      expect(workspaceGiteaHttpOrigin({})).toBe("http://octogee-gitea-http.octogee.svc.cluster.local:3000");
+      expect(workspaceGiteaHttpOrigin({ K8S_NAMESPACE: "octogee-test" })).toBe(
+        "http://octogee-gitea-http.octogee-test.svc.cluster.local:3000",
+      );
+      expect(workspaceGiteaHttpOrigin({ K8S_NAMESPACE: "octogee-test", GITEA_URL: "" })).toBe(
+        "http://octogee-gitea-http.octogee-test.svc.cluster.local:3000",
+      );
+      expect(workspaceGiteaHttpOrigin({
+        K8S_NAMESPACE: "octogee-test",
+        GIT_API_URL: "http://octogee-gitea-http.custom.svc.cluster.local:3000/api/v1",
+      })).toBe("http://octogee-gitea-http.custom.svc.cluster.local:3000");
     } finally {
       clearWorkspaceGiteaHttpTokenCache();
       if (previousUsersDir === undefined) delete process.env.CUSTOMERS_DIR;
@@ -629,7 +642,7 @@ describe("platform-owned user Git metadata", () => {
       await fs.writeFile(path.join(repo, "README.md"), "hello\n");
       git(repo, ["add", "."]);
       git(repo, ["commit", "-m", "initial"]);
-      git(repo, ["remote", "add", "origin", "http://gitea-http.octogee.svc.cluster.local:3000/alice/orbit.git"]);
+      git(repo, ["remote", "add", "origin", "http://octogee-gitea-http.octogee.svc.cluster.local:3000/alice/orbit.git"]);
       git(repo, ["config", "branch.main.remote", "origin"]);
       git(repo, ["config", "branch.main.merge", "refs/heads/main"]);
       await fs.mkdir(path.dirname(trustedGitDir), { recursive: true });
@@ -721,7 +734,7 @@ describe("platform-owned user Git metadata", () => {
       await fs.writeFile(path.join(repo, "README.md"), "hello\n");
       git(repo, ["add", "."]);
       git(repo, ["commit", "-m", "initial"]);
-      git(repo, ["remote", "add", "origin", "http://gitea-http.octogee.svc.cluster.local:3000/alice/workspace.git"]);
+      git(repo, ["remote", "add", "origin", "http://octogee-gitea-http.octogee.svc.cluster.local:3000/alice/workspace.git"]);
       await fs.mkdir(path.dirname(trustedGitDir), { recursive: true });
       await fs.rename(path.join(repo, ".git"), trustedGitDir);
       await fs.writeFile(
@@ -766,7 +779,7 @@ describe("platform-owned user Git metadata", () => {
       await fs.writeFile(path.join(repo, "README.md"), "hello\n");
       git(repo, ["add", "."]);
       git(repo, ["commit", "-m", "initial"]);
-      git(repo, ["remote", "add", "origin", "http://gitea-http.octogee.svc.cluster.local:3000/alice/orbit.git"]);
+      git(repo, ["remote", "add", "origin", "http://octogee-gitea-http.octogee.svc.cluster.local:3000/alice/orbit.git"]);
       git(repo, ["config", "filter.octogee-test.clean", `touch ${marker}; cat`]);
       await fs.mkdir(path.dirname(trustedGitDir), { recursive: true });
       await fs.rename(path.join(repo, ".git"), trustedGitDir);

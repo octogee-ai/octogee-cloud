@@ -44,7 +44,7 @@ linuxTest("restores text and the matching immutable asset after losing the worki
   git(root,"init","--bare","--initial-branch=main",remote);
   git(dir,"init","--initial-branch=main");git(dir,"config","user.name","Fixture");git(dir,"config","user.email","fixture@example.test");
   await writeFile(path.join(dir,"README.md"),"initial\n");git(dir,"add",".");git(dir,"commit","-m","initial");git(dir,"remote","add","origin",remote);git(dir,"push","-u","origin","main");
-  const remoteUrl="http://gitea-http.octogee.svc.cluster.local:3000/alice/demo.git";
+  const remoteUrl="http://octogee-gitea-http.octogee.svc.cluster.local:3000/alice/demo.git";
   testGit.remote=remote;testGit.remoteUrl=remoteUrl;
   git(dir,"remote","set-url","origin",remoteUrl);
   const objects=new Map<string,Buffer>();
@@ -116,7 +116,7 @@ linuxTest("retains restoration and materialized receipts after a local asset upl
   git(root,"init","--bare","--initial-branch=main",remote);
   git(dir,"init","--initial-branch=main");git(dir,"config","user.name","Fixture");git(dir,"config","user.email","fixture@example.test");
   await writeFile(path.join(dir,"README.md"),"initial\n");git(dir,"add",".");git(dir,"commit","-m","initial");git(dir,"remote","add","origin",remote);git(dir,"push","-u","origin","main");
-  const remoteUrl="http://gitea-http.octogee.svc.cluster.local:3000/alice/demo.git";
+  const remoteUrl="http://octogee-gitea-http.octogee.svc.cluster.local:3000/alice/demo.git";
   testGit.remote=remote;testGit.remoteUrl=remoteUrl;
   git(dir,"remote","set-url","origin",remoteUrl);
   await writeProjectRestoreReady(dir,"alice","demo");
@@ -144,7 +144,7 @@ linuxTest.each(["available", "unavailable", "replacement", "conflict", "deletion
   await writeFile(path.join(seed,"README.md"),"initial\n");git(seed,"add",".");git(seed,"commit","-m","initial");git(seed,"remote","add","origin",remote);git(seed,"push","-u","origin","main");
   await mkdir(path.dirname(dir),{recursive:true});git(root,"clone",remote,dir);
   await writeProjectRestoreReady(dir,"alice","demo");
-  const remoteUrl="http://gitea-http.octogee.svc.cluster.local:3000/alice/demo.git";
+  const remoteUrl="http://octogee-gitea-http.octogee.svc.cluster.local:3000/alice/demo.git";
   testGit.remote=remote;testGit.remoteUrl=remoteUrl;
   git(dir,"remote","set-url","origin",remoteUrl);
   const target:FileTarget={slug:"alice",projectSlug:"demo",provider:"gitea",org:"alice",repoName:"demo",gcsPrefix:"customers/alice/projects/demo",sudoUser:"ws-alice"};
