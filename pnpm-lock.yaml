@@ -182,6 +182,7 @@ settings:
   excludeLinksFromLockfile: false
 
 overrides:
+  '@grpc/grpc-js': ^1.14.7
   '@modelcontextprotocol/sdk>@hono/node-server': 2.1.6
   '@modelcontextprotocol/sdk>hono': ^4.13.11
   '@opentelemetry/core': ^2.8.0
@@ -241,6 +242,9 @@ importers:
       '@google-cloud/secret-manager':
         specifier: ^8.0.0
         version: 8.0.0
+      '@octogee/shared':
+        specifier: workspace:*
+        version: link:../shared
       '@types/express':
         specifier: ^5.0.6
         version: 5.0.6
@@ -290,9 +294,6 @@ importers:
       '@octogee/core-testing':
         specifier: workspace:*
         version: link:../core-testing
-      '@octogee/shared':
-        specifier: workspace:*
-        version: link:../shared
       '@types/cors':
         specifier: ^2.8.19
         version: 2.8.19
@@ -1644,10 +1645,6 @@ packages:
   '@grpc/grpc-js@1.14.7':
     resolution: {integrity: sha512-W4W/fcBMGRVtG6dW2c7cw2mnpS3hvbBd+oQXjh2iYFTZDk1JJmcNqkM5KSaPubQpamlUUurrlb7G1s9NJeERmQ==}
     engines: {node: '>=12.10.0'}
-
-  '@grpc/grpc-js@1.9.16':
-    resolution: {integrity: sha512-wE4Ut/olIzfKqp631XrG+wbF0v1vWFN4YL9FyXC2LJiG33DsV7PLzURjrCvY/6je2ntdRkeLpPDluzSRGaVltQ==}
-    engines: {node: ^8.13.0 || >=10.10.0}
 
   '@grpc/proto-loader@0.7.15':
     resolution: {integrity: sha512-tMXdRCfYVixjuFK+Hk0Q1s38gV9zDiDJfWL3h1rv4Qc39oILCu1TRTDt7+fGUI8K4G1Fj125Hx/ru3azECWTyQ==}
@@ -4916,7 +4913,7 @@ snapshots:
       '@firebase/logger': 0.5.2
       '@firebase/util': 1.15.3
       '@firebase/webchannel-wrapper': 1.0.7
-      '@grpc/grpc-js': 1.9.16
+      '@grpc/grpc-js': 1.14.7
       '@grpc/proto-loader': 0.7.15
       re2js: 2.10.0
       tslib: 2.9.1
@@ -5144,11 +5141,6 @@ snapshots:
     dependencies:
       '@grpc/proto-loader': 0.8.1
       '@js-sdsl/ordered-map': 4.4.2
-
-  '@grpc/grpc-js@1.9.16':
-    dependencies:
-      '@grpc/proto-loader': 0.7.15
-      '@types/node': 26.6.11
 
   '@grpc/proto-loader@0.7.15':
     dependencies:

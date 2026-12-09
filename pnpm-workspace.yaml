@@ -26,6 +26,14 @@ supportedArchitectures:
 
 minimumReleaseAge: 10080
 
+ignoreWorkspaceCycles: true
+
+publicHoistPattern:
+  - "@aws-sdk/client-sts"
+  - "@google-cloud/kms"
+  - "@google-cloud/storage"
+  - sharp
+
 allowBuilds:
   "@firebase/util": true
   better-sqlite3: true
@@ -35,6 +43,7 @@ allowBuilds:
   re2: false
 
 overrides:
+  "@grpc/grpc-js": "^1.14.7"
   "@modelcontextprotocol/sdk>@hono/node-server": "2.1.6"
   "@modelcontextprotocol/sdk>hono": "^4.13.11"
   "@opentelemetry/core": "^2.8.0"

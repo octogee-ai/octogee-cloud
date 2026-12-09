@@ -150,16 +150,27 @@ export async function loadScriptsExtension(
   return cli;
 }
 
+const defaultScriptsCli = createScriptsCli();
+let autoLoadedExtensionTarget: string | null = null;
+
 export async function runMain(
   options: RunMainOptions = {},
 ): Promise<{ cli: ScriptsCli; exitCode?: number }> {
   const env = options.env ?? process.env;
-  const cli = createScriptsCli({ config: options.config });
-  if (!options.config) {
+  const extension = options.extensionModule ?? env[SCRIPTS_EXTENSION_MODULE_ENV]?.trim();
+  const resolvedExtension = extension ? resolveExtensionSpecifier(extension, process.cwd()) : null;
+  const reuseAutoLoaded =
+    !options.config
+    && !options.extensionModule
+    && resolvedExtension !== null
+    && resolvedExtension === autoLoadedExtensionTarget;
+  const cli = reuseAutoLoaded
+    ? defaultScriptsCli
+    : createScriptsCli({ config: options.config });
+  if (!options.config && !reuseAutoLoaded) {
     registerScriptsComposition();
   }
-  const extension = options.extensionModule ?? env[SCRIPTS_EXTENSION_MODULE_ENV]?.trim();
-  if (extension) {
+  if (extension && !reuseAutoLoaded) {
     await loadScriptsExtension(extension, cli);
   }
   if (options.argv !== undefined) {
@@ -170,5 +181,7 @@ export async function runMain(
 
 installDefaultUserEntitlements();
 if (process.env[SCRIPTS_EXTENSION_MODULE_ENV]?.trim()) {
-  await loadScriptsExtension(process.env[SCRIPTS_EXTENSION_MODULE_ENV].trim());
+  const specifier = process.env[SCRIPTS_EXTENSION_MODULE_ENV].trim();
+  autoLoadedExtensionTarget = resolveExtensionSpecifier(specifier, process.cwd());
+  await loadScriptsExtension(specifier, defaultScriptsCli);
 }

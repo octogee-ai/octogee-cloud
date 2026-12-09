@@ -63,13 +63,26 @@ describe("platform image Dockerfiles (pnpm workspaces)", () => {
     },
   );
 
-  it("builds gateway/Dockerfile from pnpm workspace sources without committed dist or package-lock.json", () => {
+  it("builds core-testing before platform-api in platform-api/Dockerfile", () => {
+    const source = fs.readFileSync(path.join(root, "platform-api/Dockerfile"), "utf8");
+    const builder = source.split(/^FROM /mu).find((part) => part.split("\n", 1)[0].endsWith(" AS builder")) ?? "";
+    expect(builder).toContain("COPY core-testing/package.json ./core-testing/");
+    expect(builder).toContain("COPY core-testing/tsconfig.json ./core-testing/");
+    expect(builder).toContain("COPY core-testing/src/ ./core-testing/src/");
+    expect(builder).toContain("pnpm --filter @octogee/core-testing build");
+    expect(builder.indexOf("pnpm --filter @octogee/core-testing build"))
+      .toBeLessThan(builder.indexOf("pnpm --filter @octogee/platform-api build"));
+  });
+
+  it("builds gateway/Dockerfile from pnpm workspace sources without committed dist, package-lock.json, or runtime sources", () => {
     const gateway = fs.readFileSync(path.join(root, "gateway/Dockerfile"), "utf8");
     expect(gateway).toContain("COPY --chown=node:node package.json pnpm-workspace.yaml pnpm-lock.yaml /octogee/");
     expect(gateway).toContain("RUN pnpm install --frozen-lockfile");
     expect(gateway).toContain("RUN pnpm install --frozen-lockfile --prod");
     expect(gateway).toContain("pnpm --filter @octogee/shared build");
     expect(gateway).toContain("pnpm --filter @octogee/core build");
+    expect(gateway).toContain("/octogee/core/src");
+    expect(gateway).toContain("/octogee/shared/types");
     expect(gateway).not.toContain("COPY core/dist");
     expect(gateway).not.toContain("COPY shared/dist");
     expect(gateway).not.toContain("package-lock.json");

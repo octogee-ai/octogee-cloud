@@ -156,7 +156,20 @@ RUN --mount=type=bind,from=openclaw-base,source=/usr/local/lib/node_modules/open
 
 FROM gateway-build AS gateway-payload
 
-RUN rm -rf /octogee/node_modules /octogee/scripts/node_modules /octogee/core/node_modules /octogee/shared/node_modules /octogee/gateway-supervisor /octogee/vm-gateway-agent /octogee/gateway/extensions
+RUN rm -rf /octogee/node_modules \
+    /octogee/scripts/node_modules \
+    /octogee/core/node_modules \
+    /octogee/core/src \
+    /octogee/core/tsconfig.json \
+    /octogee/core/.tsbuildinfo \
+    /octogee/shared/node_modules \
+    /octogee/shared/types \
+    /octogee/shared/server \
+    /octogee/shared/tsconfig.json \
+    /octogee/shared/.tsbuildinfo \
+    /octogee/gateway-supervisor \
+    /octogee/vm-gateway-agent \
+    /octogee/gateway/extensions
 
 FROM ${RUNTIME_BASE_IMAGE} AS gateway-runtime
 

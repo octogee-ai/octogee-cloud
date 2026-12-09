@@ -17,7 +17,9 @@ COPY core/package.json ./core/
 COPY core-testing/package.json ./core-testing/
 COPY platform-api/package.json ./platform-api/
 RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/platform-api...
-RUN --network=none cd platform-api/node_modules/better-sqlite3 \
+RUN --network=none set -eu; \
+    SQLITE_DIR="$(node -e 'const { createRequire } = require("node:module"); const path = require("node:path"); const apiReq = createRequire("/workspace/platform-api/package.json"); const obsReq = createRequire(apiReq.resolve("obsidian-headless/package.json")); process.stdout.write(path.dirname(obsReq.resolve("better-sqlite3/package.json")));')"; \
+    cd "$SQLITE_DIR" \
     && node /usr/local/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js rebuild --release --nodedir=/usr/local --jobs=2 \
     && cp build/Release/better_sqlite3.node /tmp/better_sqlite3.node
 
@@ -26,11 +28,14 @@ COPY shared/types/ ./shared/types/
 COPY shared/server/ ./shared/server/
 COPY core/tsconfig.json ./core/
 COPY core/src/ ./core/src/
+COPY core-testing/tsconfig.json ./core-testing/
+COPY core-testing/src/ ./core-testing/src/
 COPY platform-api/tsconfig.json ./platform-api/
 COPY platform-api/src/ ./platform-api/src/
 
 RUN pnpm --filter @octogee/shared build \
     && pnpm --filter @octogee/core build \
+    && pnpm --filter @octogee/core-testing build \
     && pnpm --filter @octogee/platform-api build
 
 FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072
@@ -57,10 +62,12 @@ COPY --from=builder /workspace/platform-api/dist ./platform-api/dist
 COPY --from=builder /tmp/better_sqlite3.node /tmp/better_sqlite3.node
 
 WORKDIR /workspace/platform-api
-RUN --network=none mkdir -p node_modules/better-sqlite3/build/Release \
-    && cp /tmp/better_sqlite3.node node_modules/better-sqlite3/build/Release/better_sqlite3.node \
+RUN --network=none set -eu; \
+    SQLITE_DIR="$(node -e 'const { createRequire } = require("node:module"); const path = require("node:path"); const apiReq = createRequire("/workspace/platform-api/package.json"); const obsReq = createRequire(apiReq.resolve("obsidian-headless/package.json")); process.stdout.write(path.dirname(obsReq.resolve("better-sqlite3/package.json")));')"; \
+    mkdir -p "$SQLITE_DIR/build/Release" \
+    && cp /tmp/better_sqlite3.node "$SQLITE_DIR/build/Release/better_sqlite3.node" \
     && rm /tmp/better_sqlite3.node \
-    && node -e "const Database = require('better-sqlite3'); const db = new Database(':memory:'); db.close()"
+    && node -e "const { createRequire } = require('node:module'); const apiReq = createRequire('/workspace/platform-api/package.json'); const obsReq = createRequire(apiReq.resolve('obsidian-headless/package.json')); const Database = obsReq('better-sqlite3'); const db = new Database(':memory:'); db.close()"
 
 ARG BUILD_SHA=unknown
 ENV BUILD_SHA=${BUILD_SHA}

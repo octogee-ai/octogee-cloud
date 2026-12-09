@@ -70,6 +70,7 @@ describe("centralized octogee-node-base Dockerfile", () => {
     expect(source).toContain("node /tmp/npm-distribution.test.mjs /usr/local/lib/node_modules/npm");
     expect(source).toContain('test "$(npm --version)" = "$NPM_VERSION"');
     expect(source).toContain('test "$(npx --version)" = "$NPM_VERSION"');
+    expect(source).toContain("node /usr/local/lib/node_modules/pnpm/install.js");
     expect(source).toContain('test "$(pnpm --version)" = "$PNPM_VERSION"');
     expect(source).toContain("COPY --from=platform-npm /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm");
     expect(source).toContain("COPY --from=platform-npm /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm");

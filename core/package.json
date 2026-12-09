@@ -1697,6 +1697,7 @@
   },
   "dependencies": {
     "@google-cloud/secret-manager": "^8.0.0",
+    "@octogee/shared": "workspace:*",
     "@types/express": "^5.0.6",
     "@types/pg": "^8.23.1",
     "@types/ws": "^8.18.2",
@@ -1715,7 +1716,6 @@
     "@google-cloud/kms": "^6.3.0",
     "@google-cloud/storage": "^8.4.0",
     "@octogee/core-testing": "workspace:*",
-    "@octogee/shared": "workspace:*",
     "@types/cors": "^2.8.19",
     "@types/supertest": "^7.2.1",
     "firebase-admin": "^14.5.1",

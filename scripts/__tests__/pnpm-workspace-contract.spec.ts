@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -114,4 +115,63 @@ describe("pnpm workspace contract", () => {
       expect(fs.existsSync(path.join(REPO_ROOT, retired)), retired).toBe(false);
     }
   });
+
+  it("resolves @octogee/shared and hoisted optional peers from @octogee/core in filtered --prod installs", () => {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-pnpm-prod-"));
+    try {
+      for (const file of ["package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml"]) {
+        fs.copyFileSync(path.join(REPO_ROOT, file), path.join(scratch, file));
+      }
+      fs.cpSync(path.join(REPO_ROOT, "vendor/picomatch"), path.join(scratch, "vendor/picomatch"), { recursive: true });
+      for (const pkg of ["shared", "core"]) {
+        fs.mkdirSync(path.join(scratch, pkg), { recursive: true });
+        fs.copyFileSync(path.join(REPO_ROOT, pkg, "package.json"), path.join(scratch, pkg, "package.json"));
+        fs.cpSync(path.join(REPO_ROOT, pkg, "dist"), path.join(scratch, pkg, "dist"), { recursive: true });
+      }
+      for (const consumer of ["gateway-supervisor", "platform-api"]) {
+        fs.mkdirSync(path.join(scratch, consumer), { recursive: true });
+        fs.copyFileSync(path.join(REPO_ROOT, consumer, "package.json"), path.join(scratch, consumer, "package.json"));
+      }
+
+      execFileSync(
+        "pnpm",
+        [
+          "install",
+          "--offline",
+          "--frozen-lockfile",
+          "--prod",
+          "--ignore-scripts",
+          "--filter",
+          "@octogee/gateway-supervisor...",
+          "--filter",
+          "@octogee/platform-api...",
+        ],
+        { cwd: scratch, stdio: "pipe" },
+      );
+
+      const resolved = JSON.parse(
+        execFileSync(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            `import { createRequire } from "node:module";
+             await import("./core/dist/openclaw-workspace-bootstrap.js");
+             await import("./core/dist/connectors/aws.js");
+             await import("./core/dist/workspace/gcs-bucket.js");
+             const coreReq = createRequire(new URL("./core/package.json", import.meta.url));
+             console.log(JSON.stringify({
+               kms: coreReq.resolve("@google-cloud/kms/package.json"),
+               sharp: coreReq.resolve("sharp"),
+             }));`,
+          ],
+          { cwd: scratch, encoding: "utf8" },
+        ).trim(),
+      ) as { kms: string; sharp: string };
+      expect(resolved.kms).toContain("@google-cloud/kms");
+      expect(resolved.sharp).toContain("sharp");
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

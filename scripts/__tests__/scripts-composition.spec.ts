@@ -1,6 +1,8 @@
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   installDefaultUserEntitlements,
@@ -101,6 +103,41 @@ describe("scripts explicit composition entrypoint", () => {
 
   it("applies custom user entitlements via registerScriptsComposition", () => {
     expect(() => registerScriptsComposition({ userEntitlements: staticUserEntitlements })).not.toThrow();
+  });
+
+  it("auto-loads OCTOGEE_SCRIPTS_EXTENSION_MODULE once on module import and reuses it in runMain", () => {
+    const counterFile = path.join(os.tmpdir(), `octogee-scripts-ext-count-${Date.now()}-${Math.random().toString(16).slice(2)}`);
+    roots.push(counterFile);
+    const extensionFile = writeModule(
+      "once.mjs",
+      `import * as fs from "node:fs";
+      let calls = 0;
+      export function registerScriptsExtension(ctx) {
+        calls += 1;
+        fs.writeFileSync(${JSON.stringify(counterFile)}, String(calls));
+        ctx.registerCommand("hello", () => 7);
+      }\n`,
+    );
+    const mainUrl = pathToFileURL(path.resolve(import.meta.dirname, "../src/main.ts")).href;
+    const tsxBin = path.resolve(import.meta.dirname, "../node_modules/.bin/tsx");
+    const output = execFileSync(
+      tsxBin,
+      [
+        "-e",
+        `(async () => {
+           const { runMain } = await import(${JSON.stringify(mainUrl)});
+           const result = await runMain({ argv: ["hello"] });
+           console.log(JSON.stringify({ exitCode: result.exitCode, commands: result.cli.listCommands() }));
+         })().catch((err) => { console.error(err); process.exit(1); });`,
+      ],
+      {
+        encoding: "utf8",
+        env: { ...process.env, [SCRIPTS_EXTENSION_MODULE_ENV]: extensionFile },
+      },
+    ).trim();
+
+    expect(JSON.parse(output)).toEqual({ exitCode: 7, commands: ["hello"] });
+    expect(fs.readFileSync(counterFile, "utf8")).toBe("1");
   });
 
   it("rejects empty or missing extension module specifiers", async () => {

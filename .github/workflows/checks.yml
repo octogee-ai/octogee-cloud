@@ -60,7 +60,7 @@ jobs:
         with:
           node-version: 24.22.1
       - name: Install pnpm
-        run: npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund
+        run: npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund && node "$(npm root -g)/pnpm/install.js"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/pnpm-store
@@ -71,6 +71,8 @@ jobs:
         env:
           pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
         run: pnpm install --frozen-lockfile
+      - name: Audit workspace dependencies
+        run: pnpm audit --audit-level=moderate
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
         with:
@@ -79,7 +81,7 @@ jobs:
           restore-keys: |
             eslint-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml', '**/eslint.config.*') }}-
       - name: Lint
-        run: pnpm run lint -- --cache --cache-strategy content --cache-location "$RUNNER_TEMP/eslint-cache"
+        run: pnpm run lint --cache --cache-strategy content --cache-location "$RUNNER_TEMP/eslint-cache"
 
   packages:
     name: ${{ matrix.name }}
@@ -100,7 +102,7 @@ jobs:
         if: matrix.gateway-npm
         run: npm install --global "npm@$(sed -n 's/^ARG NPM_VERSION=//p' gateway/Dockerfile.base)" --no-audit --no-fund
       - name: Install pnpm
-        run: npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund
+        run: npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund && node "$(npm root -g)/pnpm/install.js"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         with:
           path: ${{ runner.temp }}/pnpm-store

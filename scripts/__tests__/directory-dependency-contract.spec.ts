@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 
 const workspaceDependencies = [
-  ["core", "@octogee/shared", "devDependencies"],
+  ["core", "@octogee/shared", "dependencies"],
   ["gateway-edge", "@octogee/core", "dependencies"],
   ["gateway-edge", "@octogee/shared", "dependencies"],
   ["fleet-controller", "@octogee/core", "dependencies"],

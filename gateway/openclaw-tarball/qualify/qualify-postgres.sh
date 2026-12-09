@@ -17,6 +17,7 @@ npm install -g --prefix /tmp/new-prefix --no-audit --no-fund ./new-openclaw.tgz 
 PID_NEW=$!
 
 npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund
+node "$(npm root -g)/pnpm/install.js"
 pnpm install --frozen-lockfile --filter @octogee/shared... --filter @octogee/core... --filter @octogee/platform-tests...
 pnpm --filter @octogee/shared build
 pnpm --filter @octogee/core build
