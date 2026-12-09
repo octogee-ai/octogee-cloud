@@ -93,23 +93,26 @@ describe("browser egress mode sync", () => {
     expect(h.posts.map((post) => post.mode)).toEqual(["desktop", "cloud"]);
   });
 
-  it("posts the mode to the desktop control API and surfaces a refusal", async () => {
+  it("posts the mode to the desktop control API with the sidecar secret and surfaces a refusal", async () => {
+    const secret = "egress-sidecar-secret-0123456789abcdef";
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ mode: "desktop", restarted: true }), { status: 200 }));
-    await controlApiModePoster("http://127.0.0.1:7777", fetchImpl as unknown as typeof fetch)("desktop");
+    await controlApiModePoster("http://127.0.0.1:7777", fetchImpl as unknown as typeof fetch, secret)("desktop");
     expect(fetchImpl).toHaveBeenCalledWith("http://127.0.0.1:7777/egress", expect.objectContaining({
       method: "POST",
       body: JSON.stringify({ mode: "desktop" }),
-      headers: { "content-type": "application/json", "x-octogee-egress-control": "1" },
+      headers: { "content-type": "application/json", "x-octogee-control-secret": secret },
     }));
     const refusing = vi.fn(async () => new Response(JSON.stringify({ error: "the desktop supervisor is unknown" }), { status: 500 }));
-    await expect(controlApiModePoster("http://127.0.0.1:7777", refusing as unknown as typeof fetch)("cloud")).rejects.toThrow("desktop control answered 500: {\"error\":\"the desktop supervisor is unknown\"}");
+    await expect(controlApiModePoster("http://127.0.0.1:7777", refusing as unknown as typeof fetch, secret)("cloud")).rejects.toThrow("desktop control answered 500: {\"error\":\"the desktop supervisor is unknown\"}");
+    await expect(controlApiModePoster("http://127.0.0.1:7777", fetchImpl as unknown as typeof fetch, "")("cloud")).rejects.toThrow("desktop control secret is unavailable");
   });
 
   it("stops retrying, with one error, when the VM's desktop image predates mode switching", async () => {
+    const secret = "egress-sidecar-secret-0123456789abcdef";
     const log = vi.fn();
     const timers: Array<() => void> = [];
     const fetchImpl = vi.fn(async () => new Response(JSON.stringify({ error: "not found" }), { status: 404 }));
-    const sync = createBrowserModeSync({ post: controlApiModePoster("http://127.0.0.1:7777", fetchImpl as unknown as typeof fetch), logger: { warn: log, error: log }, setTimer: (callback) => { timers.push(callback); return callback; }, clearTimer: () => {} });
+    const sync = createBrowserModeSync({ post: controlApiModePoster("http://127.0.0.1:7777", fetchImpl as unknown as typeof fetch, secret), logger: { warn: log, error: log }, setTimer: (callback) => { timers.push(callback); return callback; }, clearTimer: () => {} });
     sync.apply("desktop");
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(timers).toHaveLength(0);

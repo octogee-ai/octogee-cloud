@@ -58,6 +58,8 @@ export const RUNTIME_UID = "1000:1000";
 export const SERVICE_RESTART_POLICY = "on-failure";
 export const TOKEN_FILE = "token";
 export const CA_FILE = "ca.crt";
+export const HOST_DESKTOP_CONTROL_SECRET_DIR = "/run/octogee-desktop-control";
+export const GATEWAY_EDGE_DESKTOP_CONTROL_SECRET_DIR = "/var/run/secrets/octogee-desktop-control";
 
 export interface PlanContext {
   stateRoot: string;
@@ -172,6 +174,7 @@ export function planContainer(
 ): DockerContainerSpec {
   const desktopService = role === "service" && container.name === GATEWAY_DESKTOP_NODE_CONTAINER;
   const gatewayService = role === "service" && container.name === "gateway";
+  const edgeService = role === "service" && container.name === "gateway-edge";
   const x11Gateway = gatewayService && bundle.desktop === "x11";
   const bound = x11Gateway ? withoutShmMount(container) : container;
   const mounts = volumeSubpathMounts(bundle, bound, ctx);
@@ -192,6 +195,7 @@ export function planContainer(
       Binds: [
         ...bindsFor(bundle, bound, ctx),
         ...(gatewayService ? [gatewayHomeBind(x11Gateway, ctx.stateRoot)] : []),
+        ...(edgeService ? [`${HOST_DESKTOP_CONTROL_SECRET_DIR}:${GATEWAY_EDGE_DESKTOP_CONTROL_SECRET_DIR}:ro`] : []),
         ...(desktopService
           // eslint-disable-next-line sonarjs/publicly-writable-directories -- XWayland requires its standard socket directory; the mount is read-only.
           ? [`${GATEWAY_DESKTOP_RUNTIME_DIR}:${GATEWAY_DESKTOP_RUNTIME_DIR}`, "/tmp/.X11-unix:/tmp/.X11-unix:ro"]

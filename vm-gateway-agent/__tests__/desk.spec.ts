@@ -18,13 +18,15 @@ const DESK_SVG = "/srv/octogee/desktop-home/.config/octogee/desk.svg";
 const STYLE_FILE = "/srv/octogee/desktop-home/.config/omarchy/octogee-desktop-style";
 const THEME_FILE = "/srv/octogee/desktop-home/.local/state/omarchy/current/theme.name";
 const COLORS_FILE = "/srv/octogee/desktop-home/.config/omarchy/themes/octogee/colors.toml";
+const CONTROL_SECRET_FILE = "/run/octogee-desktop-control/secret";
+const CONTROL_SECRET = "desk-sidecar-secret-0123456789abcdef";
 const OCEAN = { style: "kit", color: "#0ea5e9" } as const;
 const CORAL = { style: "octo", color: "#e74e3c" } as const;
 
 type Route = (init: RequestInit) => { status: number; body: unknown };
 
 function fake(files: Record<string, string> = {}, routes: Record<string, Route> = {}) {
-  const store = new Map(Object.entries(files));
+  const store = new Map(Object.entries({ [CONTROL_SECRET_FILE]: `${CONTROL_SECRET}\n`, ...files }));
   const written: Array<{ path: string; mode: number }> = [];
   const chowns: string[] = [];
   const dirs: string[] = [];
@@ -110,7 +112,10 @@ describe("syncDesk", () => {
     await syncDesk(h.deps, SCOPE, desk());
     expect(h.fetches).toHaveLength(1);
     expect(h.fetches[0].url).toBe("http://127.0.0.1:7777/style");
-    expect(h.fetches[0].init.headers).toEqual({ "content-type": "application/json" });
+    expect(h.fetches[0].init.headers).toEqual({
+      "content-type": "application/json",
+      "x-octogee-control-secret": CONTROL_SECRET,
+    });
     expect(JSON.parse(String(h.fetches[0].init.body))).toEqual({ style: "familiar", accent: "#0ea5e9" });
     expect(h.log).toHaveBeenCalledWith(expect.stringContaining("accent refreshed to #0ea5e9"));
 
@@ -159,7 +164,10 @@ describe("syncDesk", () => {
     await syncDesk(h.deps, SCOPE, desk(OCEAN, "America/Chicago"));
     expect(JSON.parse(h.store.get(DESK_JSON)!).timeZone).toBe("America/Chicago");
     expect(h.fetches.map((f) => `${f.init.method} ${f.url}`)).toEqual(["GET http://127.0.0.1:7777/timezone", "POST http://127.0.0.1:7777/timezone"]);
-    expect(h.fetches[1].init.headers).toEqual({ "content-type": "application/json" });
+    expect(h.fetches[1].init.headers).toEqual({
+      "content-type": "application/json",
+      "x-octogee-control-secret": CONTROL_SECRET,
+    });
     expect(JSON.parse(String(h.fetches[1].init.body))).toEqual({ timeZone: "America/Chicago" });
     expect(h.log).toHaveBeenCalledWith(expect.stringContaining("VM time zone set to America/Chicago (was Etc/UTC)"));
 
@@ -179,5 +187,11 @@ describe("syncDesk", () => {
     const h = fake({ [DESK_JSON]: JSON.stringify({ ...desk(OCEAN, "Etc/UTC"), note: "Hi" }), [DESK_SVG]: "<svg/>" }, { "/timezone": () => ({ status: 200, body: { timeZone: "Europe/Berlin" } }) });
     await expect(syncDesk(h.deps, SCOPE, desk(OCEAN, "Europe/Berlin"))).resolves.toEqual({ written: true });
     expect(JSON.parse(h.store.get(DESK_JSON)!)).toEqual({ ...desk(OCEAN, "Europe/Berlin"), note: "Hi" });
+  });
+
+  it("refuses control mutations when the desktop control secret is missing", async () => {
+    const h = fake({ [CONTROL_SECRET_FILE]: "" }, { "/timezone": () => ({ status: 200, body: { timeZone: "Etc/UTC" } }) });
+    await expect(syncDesk(h.deps, SCOPE, desk(OCEAN, "America/Chicago"))).rejects.toThrow(/desktop control secret is unavailable/);
+    expect(h.fetches.map((f) => f.init.method)).toEqual(["GET"]);
   });
 });

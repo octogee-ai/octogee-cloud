@@ -88,7 +88,7 @@ export interface AgentFs {
   writeFile(path: string, content: string, mode: number): Promise<void>;
   readFile(path: string): Promise<string | null>;
   chown(path: string, uid: number, gid: number): Promise<void>;
-  chmod?(path: string, mode: number): Promise<void>;
+  chmod(path: string, mode: number): Promise<void>;
   diskUsage(path: string): Promise<GatewayVmDiskSample>;
 }
 
@@ -188,18 +188,18 @@ export async function fetchRuntimeBundle(deps: VmAgentDeps, checkScheduledHomeCh
 async function writePrivateToken(deps: VmAgentDeps, dir: string, file: string, content: string): Promise<void> {
   await deps.fs.mkdir(dir);
   await deps.fs.chown(dir, RUNTIME_UID, RUNTIME_GID);
-  await deps.fs.chmod?.(dir, 0o700);
+  await deps.fs.chmod(dir, 0o700);
   const path = `${dir}/${file}`;
   await deps.fs.writeFile(path, content, 0o600);
   await deps.fs.chown(path, RUNTIME_UID, RUNTIME_GID);
-  await deps.fs.chmod?.(path, 0o600);
+  await deps.fs.chmod(path, 0o600);
 }
 
 export async function writeTokens(deps: VmAgentDeps, bundle: GatewayVmRuntimeBundle): Promise<void> {
   const tokensRoot = `${deps.stateRoot}/tokens`;
   await deps.fs.mkdir(tokensRoot);
   await deps.fs.chown(tokensRoot, 0, 0);
-  await deps.fs.chmod?.(tokensRoot, 0o700);
+  await deps.fs.chmod(tokensRoot, 0o700);
   let accessToken: string | null = null;
   for (const volume of bundle.volumes) {
     if (volume.kind !== "identityToken" && volume.kind !== "kubernetesApi") continue;

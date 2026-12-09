@@ -9,11 +9,13 @@ done
 [[ -n "${HYPRLAND_INSTANCE_SIGNATURE:-}" ]] || { echo "desk: no Hyprland instance signature under $XDG_RUNTIME_DIR/hypr" >&2; exit 1; }
 
 control="http://127.0.0.1:7777"
+control_secret_file="${OCTO_CONTROL_SECRET_FILE:-/run/octogee-desktop-control/secret}"
+control_secret="${OCTO_CONTROL_SECRET:-$(tr -d '\r\n' < "$control_secret_file")}"
 default_note="This is my computer. Watch me work here, or take the controls whenever you like."
 policy=/etc/chromium/policies/managed/octogee-desk.json
 
 fail() { echo "desk: $*" >&2; exit 1; }
-post() { curl -fsS -X POST -H 'content-type: application/json' -d "$2" "$control$1"; }
+post() { curl -fsS -X POST -H 'content-type: application/json' -H "x-octogee-control-secret: $control_secret" -d "$2" "$control$1"; }
 
 html="$(curl -fsS "$control/desk")" || fail "/desk did not answer"
 grep -qi '<!doctype html>' <<<"$html" || fail "/desk is not an HTML page"
@@ -38,11 +40,13 @@ post /desk/note "$(jq -cn --arg note "$marker" '{note: $note}')" >/dev/null || f
 [[ "$(curl -fsS "$control/desk/state" | jq -r .note)" == "$marker" ]] || fail "note did not round-trip through /desk/state"
 [[ "$(jq -r .note "$HOME/.config/octogee/desk.json")" == "$marker" ]] || fail "desk.json does not hold the note"
 post /desk/note "$(jq -cn --arg note "$default_note" '{note: $note}')" >/dev/null || fail "restoring the default note failed"
-rejected="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"id":"../etc/passwd"}' "$control/launch")"
+rejected="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -H "x-octogee-control-secret: $control_secret" -d '{"id":"../etc/passwd"}' "$control/launch")"
 [[ "$rejected" == 400 ]] || fail "POST /launch accepted a bad id (HTTP $rejected)"
-plain="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/plain' -d '{"note":"forged"}' "$control/desk/note")"
+unauth="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"note":"forged"}' "$control/desk/note")"
+[[ "$unauth" == 403 ]] || fail "POST /desk/note accepted an unauthenticated request (HTTP $unauth)"
+plain="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: text/plain' -H "x-octogee-control-secret: $control_secret" -d '{"note":"forged"}' "$control/desk/note")"
 [[ "$plain" == 403 ]] || fail "POST /desk/note took a text/plain body (HTTP $plain)"
-cross_origin="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -H 'origin: https://attacker.example' -d '{"note":"forged"}' "$control/desk/note")"
+cross_origin="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -H "x-octogee-control-secret: $control_secret" -H 'origin: https://attacker.example' -d '{"note":"forged"}' "$control/desk/note")"
 [[ "$cross_origin" == 403 ]] || fail "POST /desk/note took a request from another origin (HTTP $cross_origin)"
 
 zone_before="$(timedatectl show -p Timezone --value)"
@@ -50,7 +54,7 @@ post /timezone '{"timeZone":"Pacific/Auckland"}' >/dev/null || fail "POST /timez
 [[ "$(timedatectl show -p Timezone --value)" == Pacific/Auckland ]] || fail "system time zone did not change: $(timedatectl show -p Timezone --value)"
 [[ "$(curl -fsS "$control/timezone" | jq -r .timeZone)" == Pacific/Auckland ]] || fail "GET /timezone disagrees with timedatectl"
 post /timezone "$(jq -cn --arg zone "$zone_before" '{timeZone: $zone}')" >/dev/null || fail "restoring the time zone $zone_before failed"
-rejected_zone="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"timeZone":"../../etc/passwd"}' "$control/timezone")"
+rejected_zone="$(curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -H "x-octogee-control-secret: $control_secret" -d '{"timeZone":"../../etc/passwd"}' "$control/timezone")"
 [[ "$rejected_zone" == 400 ]] || fail "POST /timezone accepted a bad zone (HTTP $rejected_zone)"
 desk_zone="$(jq -r '.timeZone // empty' "$HOME/.config/octogee/desk.json")"
 [[ -z "$desk_zone" || "$desk_zone" == "$(timedatectl show -p Timezone --value)" ]] || fail "system zone $(timedatectl show -p Timezone --value) differs from desk.json $desk_zone"

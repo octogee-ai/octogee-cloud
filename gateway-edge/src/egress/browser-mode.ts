@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import type { GatewayEgressMode } from "@octogee/shared/types/glm";
 
 export interface BrowserModeSync {
@@ -79,12 +80,32 @@ export function createBrowserModeSync(options: BrowserModeSyncOptions): BrowserM
 }
 
 const CONTROL_TIMEOUT_MS = 10_000;
+export const DEFAULT_DESKTOP_CONTROL_SECRET_FILE = "/var/run/secrets/octogee-desktop-control/secret";
 
-export function controlApiModePoster(controlUrl: string, fetchImpl: typeof fetch = fetch): (mode: GatewayEgressMode) => Promise<void> {
+async function resolveControlSecret(explicit?: string | (() => Promise<string | null>)): Promise<string | null> {
+  if (typeof explicit === "function") return (await explicit())?.trim() || null;
+  if (typeof explicit === "string") return explicit.trim() || null;
+  const fromEnv = process.env.GATEWAY_COMPUTER_CONTROL_SECRET?.trim();
+  if (fromEnv) return fromEnv;
+  const path = process.env.GATEWAY_COMPUTER_CONTROL_SECRET_FILE?.trim() || DEFAULT_DESKTOP_CONTROL_SECRET_FILE;
+  try {
+    return (await readFile(path, "utf8")).trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function controlApiModePoster(
+  controlUrl: string,
+  fetchImpl: typeof fetch = fetch,
+  controlSecret?: string | (() => Promise<string | null>),
+): (mode: GatewayEgressMode) => Promise<void> {
   return async (mode) => {
+    const secret = await resolveControlSecret(controlSecret);
+    if (!secret) throw new Error("desktop control secret is unavailable");
     const response = await fetchImpl(`${controlUrl}/egress`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-octogee-egress-control": "1" },
+      headers: { "content-type": "application/json", "x-octogee-control-secret": secret },
       body: JSON.stringify({ mode }),
       signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
     });

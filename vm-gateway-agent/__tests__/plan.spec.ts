@@ -70,6 +70,9 @@ describe("planBundle", () => {
       "KUBERNETES_SERVICE_PORT_HTTPS=443",
     ]));
     expect((edge.config.HostConfig as { Binds: string[] }).Binds).toContain("/srv/octogee/tokens/k8s-api-token:/var/run/secrets/kubernetes.io/serviceaccount:ro");
+    expect((edge.config.HostConfig as { Binds: string[] }).Binds).toContain("/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro");
+    expect((gateway.config.HostConfig as { Binds: string[] }).Binds).not.toContain("/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro");
+    expect((plan.init!.config.HostConfig as { Binds: string[] }).Binds).not.toContain("/run/octogee-desktop-control:/var/run/secrets/octogee-desktop-control:ro");
     expect((edge.config.HostConfig as { RestartPolicy: { Name: string } }).RestartPolicy).toEqual({ Name: "on-failure" });
   });
 

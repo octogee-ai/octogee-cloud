@@ -20,6 +20,8 @@ iptables -C OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT 2>/dev
 CLUSTER_POD_CIDR="$(attr cluster-pod-cidr)"
 OCTO_CLUSTER_POD_CIDR="$CLUSTER_POD_CIDR" /usr/local/bin/octo-gateway-firewall
 
+/usr/local/bin/octo-desktop-control-secret
+
 install -d -m 0755 "$STATE_ROOT" "$STATE_ROOT/volumes"
 install -d -m 0700 "$STATE_ROOT/tokens"
 chmod 0700 "$STATE_ROOT/tokens"
@@ -89,6 +91,7 @@ docker run --rm --name octo-gateway-agent \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$STATE_ROOT:$STATE_ROOT" \
   -v /run/octogee-desktop:/run/octogee-desktop \
+  -v /run/octogee-desktop-control:/run/octogee-desktop-control:ro \
   -e GATEWAY_ID="$GATEWAY_ID" \
   -e OCTOGEE_API_URL="$OCTOGEE_API_URL" \
   -e VM_STATE_ROOT="$STATE_ROOT" \

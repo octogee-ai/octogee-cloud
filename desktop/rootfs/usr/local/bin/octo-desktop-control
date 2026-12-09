@@ -497,6 +497,7 @@ def desk_asset(name):
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
 CONTROL_SECRET_ENV = "OCTO_CONTROL_SECRET"
 CONTROL_SECRET_FILE_ENV = "OCTO_CONTROL_SECRET_FILE"
+DEFAULT_CONTROL_SECRET_FILE = "/run/octogee-desktop-control/secret"
 MIN_CONTROL_SECRET_LEN = 16
 _RUNTIME_CONTROL_SECRET = None
 
@@ -505,10 +506,7 @@ def default_control_secret_path():
     configured = os.environ.get(CONTROL_SECRET_FILE_ENV, "").strip()
     if configured:
         return configured
-    runtime_dir = os.environ.get("XDG_RUNTIME_DIR", "").strip()
-    if runtime_dir:
-        return os.path.join(runtime_dir, "octo-desktop-control.secret")
-    return os.path.join(config_dir(), "control.secret")
+    return DEFAULT_CONTROL_SECRET_FILE
 
 
 def _valid_secret_value(value):
@@ -524,7 +522,7 @@ def control_secret():
     env_secret = _valid_secret_value(os.environ.get(CONTROL_SECRET_ENV, ""))
     if env_secret:
         return env_secret
-    file_path = os.environ.get(CONTROL_SECRET_FILE_ENV, "").strip()
+    file_path = default_control_secret_path()
     if file_path:
         try:
             with open(file_path, encoding="utf-8") as handle:
@@ -547,13 +545,21 @@ def ensure_control_secret():
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    tmp = f"{path}.{os.getpid()}.tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    tmp = os.path.join(parent or ".", f".control-secret.{secrets.token_hex(16)}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp, flags, 0o600)
     try:
+        os.fchmod(fd, 0o600)
         os.write(fd, (generated + "\n").encode("utf-8"))
-    finally:
+        os.fsync(fd)
+    except Exception:
         os.close(fd)
-    os.chmod(tmp, 0o600)
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    os.close(fd)
     os.replace(tmp, path)
     _RUNTIME_CONTROL_SECRET = generated
     return generated

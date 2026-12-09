@@ -44,28 +44,45 @@ function envMap(container: Doc): Record<string, string | undefined> {
 }
 
 describe("umbrella chart security hardening", () => {
-  it("does not grant system:auth-delegator or any ClusterRoleBinding to the GCE VM service account", () => {
+  it("binds the GCE VM service account to a least-privilege tokenreviews-only ClusterRole instead of system:auth-delegator", () => {
     const docs = parseAll(chart.helmTemplate({ sets: VMS_ENABLED }));
     const vmBindings = docs.filter(
       (doc) =>
         doc.kind === "ClusterRoleBinding" &&
         (doc.subjects ?? []).some((subject: Doc) => subject.name === "vm@example.iam.gserviceaccount.com"),
     );
-    expect(vmBindings).toEqual([]);
-    expect(findParsed(docs, "ClusterRoleBinding", "octogee-computer-tokenreview-default")).toBeUndefined();
+    expect(vmBindings).toHaveLength(1);
+    const binding = vmBindings[0]!;
+    expect(binding.metadata.name).toBe("octogee-computer-tokenreview-octogee-local");
+    expect(binding.roleRef).toEqual({
+      apiGroup: "rbac.authorization.k8s.io",
+      kind: "ClusterRole",
+      name: "octogee-computer-tokenreviewer-octogee-local",
+    });
+    expect(binding.roleRef.name).not.toBe("system:auth-delegator");
+
+    const role = findParsed(docs, "ClusterRole", "octogee-computer-tokenreviewer-octogee-local");
+    expect(role).toBeDefined();
+    expect(role!.rules).toEqual([
+      {
+        apiGroups: ["authentication.k8s.io"],
+        resources: ["tokenreviews"],
+        verbs: ["create"],
+      },
+    ]);
   });
 
-  it("routes unmatched edge Ingress traffic to a zero-privilege 404 backend rather than octogee-api", () => {
-    const docs = parseAll(chart.helmTemplate({ sets: EDGE_INGRESS_ENABLED }));
-    const ingress = findParsed(docs, "Ingress", "octogee-edge-ingress");
+  it("routes unmatched edge Ingress traffic to a zero-privilege 404 backend with tini/SIGTERM handling and gated NetworkPolicy", () => {
+    const traefikDocs = parseAll(chart.helmTemplate({ sets: EDGE_INGRESS_ENABLED }));
+    const ingress = findParsed(traefikDocs, "Ingress", "octogee-edge-ingress");
     expect(ingress).toBeDefined();
     expect(ingress!.spec.defaultBackend.service.name).toBe("octogee-edge-default-backend");
     expect(ingress!.spec.defaultBackend.service.name).not.toBe("octogee-api");
 
-    const svc = findParsed(docs, "Service", "octogee-edge-default-backend");
+    const svc = findParsed(traefikDocs, "Service", "octogee-edge-default-backend");
     expect(svc).toBeDefined();
 
-    const dep = findParsed(docs, "Deployment", "octogee-edge-default-backend");
+    const dep = findParsed(traefikDocs, "Deployment", "octogee-edge-default-backend");
     expect(dep).toBeDefined();
     const podSpec = dep!.spec.template.spec;
     expect(podSpec.automountServiceAccountToken).toBe(false);
@@ -79,6 +96,46 @@ describe("umbrella chart security hardening", () => {
       readOnlyRootFilesystem: true,
       capabilities: { drop: ["ALL"] },
     });
+    expect(container.command.slice(0, 3)).toEqual(["/usr/bin/tini", "--", "node"]);
+    expect(container.command.join(" ")).toContain("SIGTERM");
+
+    expect(findParsed(traefikDocs, "NetworkPolicy", "octogee-edge-default-backend")).toBeUndefined();
+
+    const gceDenyDocs = parseAll(
+      chart.helmTemplate({
+        sets: {
+          ...EDGE_INGRESS_ENABLED,
+          "global.ingressClassName": "gce",
+          "networkPolicy.enforceDefaultDeny": "true",
+          "networkPolicy.controlPlaneCidr": "172.16.0.0/28",
+          "networkPolicy.privateServicesCidr": "10.10.0.0/16",
+        },
+      }),
+    );
+    const gcePolicy = findParsed(gceDenyDocs, "NetworkPolicy", "octogee-edge-default-backend");
+    expect(gcePolicy).toBeDefined();
+    expect(gcePolicy!.spec.policyTypes).toEqual(["Ingress", "Egress"]);
+    expect(gcePolicy!.spec.egress).toEqual([]);
+    expect(gcePolicy!.spec.ingress[0].from).toEqual([
+      { ipBlock: { cidr: "35.191.0.0/16" } },
+      { ipBlock: { cidr: "130.211.0.0/22" } },
+    ]);
+
+    const traefikDenyDocs = parseAll(
+      chart.helmTemplate({
+        sets: {
+          ...EDGE_INGRESS_ENABLED,
+          "global.ingressClassName": "traefik",
+          "networkPolicy.enforceDefaultDeny": "true",
+          "networkPolicy.controlPlaneCidr": "172.16.0.0/28",
+          "networkPolicy.privateServicesCidr": "10.10.0.0/16",
+        },
+      }),
+    );
+    const traefikPolicy = findParsed(traefikDenyDocs, "NetworkPolicy", "octogee-edge-default-backend");
+    expect(traefikPolicy).toBeDefined();
+    expect(traefikPolicy!.spec.policyTypes).toEqual(["Egress"]);
+    expect(traefikPolicy!.spec.egress).toEqual([]);
   });
 
   it("restricts gateway-egress DNS to kube-system kube-dns, removes peer :3003, and excludes link-local, CGNAT, and serviceCidr on :443", () => {

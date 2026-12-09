@@ -66,13 +66,15 @@ class FirewallTests(unittest.TestCase):
             ufw = root / 'ufw'
             ufw.write_text('#!/bin/bash\nexit 0\n')
             ufw.chmod(0o755)
-            result = subprocess.run(
-                ['bash', str(RUN)],
-                env={**os.environ, 'PATH': f'{root}:{os.environ["PATH"]}', 'OCTO_CLUSTER_POD_CIDR': 'any; rm -rf /'},
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(result.returncode, 0)
+            for bad in ('any; rm -rf /', '999.0.0.1/24', '999.999.999.999/32', '256.0.0.1/16', '0.0.0.0/0', '10.0.0.0/7', '10.0.0.1/33'):
+                with self.subTest(cidr=bad):
+                    result = subprocess.run(
+                        ['bash', str(RUN)],
+                        env={**os.environ, 'PATH': f'{root}:{os.environ["PATH"]}', 'OCTO_CLUSTER_POD_CIDR': bad},
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(result.returncode, 0, f'expected failure for {bad}')
 
     def test_stops_when_firewall_rule_fails(self):
         with tempfile.TemporaryDirectory() as directory:

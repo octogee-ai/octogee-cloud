@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { clientRequestLimit } from "@octogee/core/http/authenticated-request-limit";
 import { Router, type Response } from "express";
 import { requireGatewayInternalAuth } from "../../middleware/gateway-internal-auth.js";
@@ -8,6 +9,20 @@ const STYLES = new Set(["familiar", "omarchy"]);
 const ACCENT = /^#[0-9a-f]{6}$/u;
 const NOTE_MAX = 500;
 const CONTROL_TIMEOUT_MS = 150_000;
+const DEFAULT_DESKTOP_CONTROL_SECRET_FILE = "/var/run/secrets/octogee-desktop-control/secret";
+
+async function resolveControlSecret(explicit?: string | (() => Promise<string | null>)): Promise<string | null> {
+  if (typeof explicit === "function") return (await explicit())?.trim() || null;
+  if (typeof explicit === "string") return explicit.trim() || null;
+  const fromEnv = process.env.GATEWAY_COMPUTER_CONTROL_SECRET?.trim();
+  if (fromEnv) return fromEnv;
+  const path = process.env.GATEWAY_COMPUTER_CONTROL_SECRET_FILE?.trim() || DEFAULT_DESKTOP_CONTROL_SECRET_FILE;
+  try {
+    return (await readFile(path, "utf8")).trim() || null;
+  } catch {
+    return null;
+  }
+}
 
 export function resolveVmControlUrl(env: Record<string, string | undefined>): string | null {
   const raw = env.GATEWAY_COMPUTER_CONTROL_URL?.trim();
@@ -41,6 +56,7 @@ export function noteRequest(body: unknown): { note: string } | null {
 export interface InternalVmRouterDeps {
   controlUrl: string | null;
   fetchImpl?: typeof fetch;
+  controlSecret?: string | (() => Promise<string | null>);
 }
 
 export function createInternalVmRouter(deps: InternalVmRouterDeps): Router {
@@ -53,12 +69,18 @@ export function createInternalVmRouter(deps: InternalVmRouterDeps): Router {
       res.status(404).json({ error: "computer_unavailable" });
       return;
     }
+    const secret = await resolveControlSecret(deps.controlSecret);
+    if (!secret) {
+      logger.warn("desktop control API secret unavailable", { path });
+      res.status(503).json({ error: "computer_unreachable" });
+      return;
+    }
     let upstream: globalThis.Response;
     let text: string;
     try {
       upstream = await fetchImpl(`${deps.controlUrl}${path}`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", "x-octogee-control-secret": secret },
         body: JSON.stringify(body),
         signal: AbortSignal.timeout(CONTROL_TIMEOUT_MS),
       });

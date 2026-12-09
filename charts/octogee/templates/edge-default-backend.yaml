@@ -50,6 +50,8 @@ spec:
           image: "{{ required "gateway-edge.image.repository is required" $image.repository }}:{{ required "gateway-edge.image.tag is required" $image.tag }}@{{ required "gateway-edge.image.digest is required" $image.digest }}"
           imagePullPolicy: IfNotPresent
           command:
+            - /usr/bin/tini
+            - --
             - node
             - -e
             - |
@@ -63,6 +65,9 @@ spec:
                 res.writeHead(404, { "content-type": "text/plain; charset=utf-8" });
                 res.end("404 not found\n");
               });
+              const shutdown = () => server.close(() => process.exit(0));
+              process.on("SIGTERM", shutdown);
+              process.on("SIGINT", shutdown);
               server.listen(8080, "0.0.0.0");
           securityContext:
             allowPrivilegeEscalation: false
@@ -110,6 +115,7 @@ spec:
       port: 8080
       targetPort: http
   type: ClusterIP
+{{- if .Values.networkPolicy.enforceDefaultDeny }}
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -121,7 +127,12 @@ spec:
   podSelector:
     matchLabels:
       app: octogee-edge-default-backend
-  policyTypes: [Ingress, Egress]
+  policyTypes:
+    {{- if eq $ingressClass "gce" }}
+    - Ingress
+    {{- end }}
+    - Egress
+  {{- if eq $ingressClass "gce" }}
   ingress:
     - from:
         - ipBlock:
@@ -131,5 +142,7 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+  {{- end }}
   egress: []
+{{- end }}
 {{- end }}

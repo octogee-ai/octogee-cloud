@@ -605,12 +605,40 @@ class RoutingTest(unittest.TestCase):
                     bound.append(addr)
                 def serve_forever(self):
                     return None
-            with patch.dict(os.environ, env, clear=True), patch.object(control, 'ThreadingHTTPServer', FakeServer), patch.object(control.sys, 'argv', ['octo-desktop-control']):
+            with patch.dict(os.environ, env, clear=True), patch.object(control, '_RUNTIME_CONTROL_SECRET', None), patch.object(control, 'ThreadingHTTPServer', FakeServer), patch.object(control.sys, 'argv', ['octo-desktop-control']):
                 control.main()
             self.assertEqual(bound, [('127.0.0.1', 7777)])
             self.assertTrue(secret_file.exists())
             self.assertEqual(secret_file.stat().st_mode & 0o777, 0o600)
             self.assertGreaterEqual(len(secret_file.read_text().strip()), 32)
+            with patch.dict(os.environ, {}, clear=True):
+                self.assertEqual(control.default_control_secret_path(), '/run/octogee-desktop-control/secret')
+
+    def test_control_secret_provisioner_writes_restricted_file_idempotently_and_rejects_symlinks(self):
+        helper = Path(__file__).parent / 'rootfs/usr/local/bin/octo-desktop-control-secret'
+        with _stack() as stack:
+            fx = Fixture(stack)
+            secret_dir = fx.root / 'octogee-desktop-control'
+            env = {**os.environ, 'OCTO_CONTROL_SECRET_DIR': str(secret_dir)}
+            first = control.subprocess.run(['python3', str(helper)], env=env, capture_output=True, text=True)
+            self.assertEqual(first.returncode, 0, first.stderr)
+            secret_path = secret_dir / 'secret'
+            self.assertEqual(secret_dir.stat().st_mode & 0o777, 0o750)
+            self.assertEqual(secret_path.stat().st_mode & 0o777, 0o440)
+            value = secret_path.read_text().strip()
+            self.assertGreaterEqual(len(value), 64)
+            second = control.subprocess.run(['python3', str(helper)], env=env, capture_output=True, text=True)
+            self.assertEqual(second.returncode, 0, second.stderr)
+            self.assertEqual(secret_path.read_text().strip(), value)
+            symlink_dir = fx.root / 'symlink-secret-dir'
+            symlink_dir.symlink_to(fx.root)
+            bad = control.subprocess.run(
+                ['python3', str(helper)],
+                env={**os.environ, 'OCTO_CONTROL_SECRET_DIR': str(symlink_dir)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(bad.returncode, 0)
 
 def _stack():
     from contextlib import ExitStack
