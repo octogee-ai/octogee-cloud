@@ -14,8 +14,8 @@
       "../../node_modules/@types"
     ],
     "paths": {
-      "openclaw/plugin-sdk": ["./index.d.ts"],
-      "openclaw/plugin-sdk/*": ["./*.d.ts"],
+      "openclaw/plugin-sdk": ["../openclaw-plugin-types/plugin-sdk/index.d.ts"],
+      "openclaw/plugin-sdk/*": ["../openclaw-plugin-types/plugin-sdk/*.d.ts"],
       "typebox": ["../../tests/node_modules/typebox/build/index.d.mts", "./typebox.d.ts"],
       "@octogee/core/*": [
         "../../core/dist/*.d.ts",
