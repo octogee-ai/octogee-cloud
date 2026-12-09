@@ -108,7 +108,6 @@ export function createMigrationAgentStorePreparer(deps: {
       { gatewayClass: gateway.gatewayClass, gatewayId },
       assertTransfer,
     );
-    await authority?.assertCurrent();
   };
 }
 

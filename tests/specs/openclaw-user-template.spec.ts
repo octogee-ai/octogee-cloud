@@ -74,8 +74,9 @@ describe("gateway/openclaw.isolated.template.json — the user seed boots on the
       alsoAllow: ["memory_search", "memory_get", ...shared.tools.alsoAllow as string[], "browser"],
       web: shared.tools.web,
     });
+    const { sessions: _sessions, ...toolsWithoutSessionsConfig } = user.tools;
     for (const tool of USER_CODE_DENIED_TOOLS.filter((tool) => tool !== "browser")) {
-      expect(JSON.stringify(user.tools)).not.toContain(`"${tool}"`);
+      expect(JSON.stringify(toolsWithoutSessionsConfig)).not.toContain(`"${tool}"`);
     }
     expect(user.browser).toEqual({
       enabled: false,

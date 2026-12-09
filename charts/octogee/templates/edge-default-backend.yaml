@@ -1,8 +1,8 @@
 {{- if .Values.edgeIngress.enabled }}
 {{- $ingressClass := (.Values.global).ingressClassName | default "traefik" -}}
-{{- $gatewayEdge := index .Values "gateway-edge" -}}
+{{- $glmController := index .Values "glm-controller" -}}
 {{- $defaultBackend := .Values.edgeIngress.defaultBackend | default dict -}}
-{{- $image := $defaultBackend.image | default $gatewayEdge.image -}}
+{{- $image := $defaultBackend.image | default $glmController.image -}}
 {{- if eq $ingressClass "gce" }}
 apiVersion: cloud.google.com/v1
 kind: BackendConfig
@@ -47,7 +47,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: default-backend
-          image: "{{ required "gateway-edge.image.repository is required" $image.repository }}:{{ required "gateway-edge.image.tag is required" $image.tag }}@{{ required "gateway-edge.image.digest is required" $image.digest }}"
+          image: "{{ required "glm-controller.image.repository is required" $image.repository }}:{{ required "glm-controller.image.tag is required" $image.tag }}@{{ required "glm-controller.image.digest is required" $image.digest }}"
           imagePullPolicy: IfNotPresent
           command:
             - /usr/bin/tini
