@@ -1,0 +1,5 @@
+{
+  "extends": "../tsconfig.extensions.base.json",
+  "include": ["../../extensions/platform/octogee-workspace-tools/*.ts"],
+  "exclude": ["../../extensions/platform/octogee-workspace-tools/vitest.config.ts", "../../extensions/platform/octogee-workspace-tools/__tests__/**", "**/node_modules/**"]
+}

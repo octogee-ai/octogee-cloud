@@ -3,30 +3,52 @@ import type { createEdgeRelayClient } from "./edge-relay-client.js";
 
 const REGISTRATION_MODES = ["full", "discovery", "tool-discovery", "setup-only", "setup-runtime", "cli-metadata"] as const;
 const SKIPPED_MODES = new Set<string>(["discovery", "tool-discovery", "setup-only", "cli-metadata"]);
-const MAX_PENDING_REPLIES = 256;
-
-interface PendingTurnReply {
-  accountId: string;
-  sessionKey: string;
-  to: string;
-  messageId: string;
-  runId: string;
-}
+const MAX_COMPLETED_RUNS = 256;
 
 function registrationMode(value: unknown): string {
   return REGISTRATION_MODES.find(mode => mode === value) ?? (value === undefined ? "unspecified" : "unknown");
 }
 
-function legacyFinalReplyFlag(event: unknown): unknown {
-  return event !== null && typeof event === "object"
-    ? (event as { isFinalReply?: unknown }).isFinalReply
-    : undefined;
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
 }
 
-function replyClassification(value: unknown, hasRunId: boolean) {
-  if (value === true) return "final";
-  if (value === false) return "nonfinal";
-  return hasRunId ? "turn_delivery" : "unclassified";
+function runKey(sessionKey: string, runId: string): string {
+  return `${sessionKey}\0${runId}`;
+}
+
+function recordCompletedRun(completed: Map<string, true>, sessionKey: string, runId: string | undefined): void {
+  const key = runKey(sessionKey, runId ?? "*");
+  completed.delete(key);
+  if (completed.size >= MAX_COMPLETED_RUNS) {
+    const oldest = completed.keys().next().value;
+    if (oldest !== undefined) completed.delete(oldest);
+  }
+  completed.set(key, true);
+}
+
+function clearCompletedRun(completed: Map<string, true>, sessionKey: string, runId: string | undefined): void {
+  if (runId) completed.delete(runKey(sessionKey, runId));
+  completed.delete(runKey(sessionKey, "*"));
+}
+
+function matchedCompletedRunKey(
+  completed: Map<string, true>,
+  sessionKey: string | undefined,
+  runId: string | undefined,
+): string | null {
+  if (!sessionKey || !runId) return null;
+  const exact = runKey(sessionKey, runId);
+  if (completed.has(exact)) return exact;
+  const wildcard = runKey(sessionKey, "*");
+  return completed.has(wildcard) ? wildcard : null;
+}
+
+function replyClassification(explicitFlag: unknown, runId: string | undefined, hasCompletedRun: boolean) {
+  if (explicitFlag === true) return "final";
+  if (explicitFlag === false) return "nonfinal";
+  if (!runId) return "unclassified";
+  return hasCompletedRun ? "final" : "nonfinal";
 }
 
 function replyDecision(input: {
@@ -40,7 +62,6 @@ function replyDecision(input: {
   if (input.classification === "nonfinal") return "ignored_nonfinal";
   if (!input.hasBinding) return "missing_binding";
   if (!input.matchingBinding) return "binding_mismatch";
-  if (input.classification === "turn_delivery") return "pending_turn_end";
   return "relay_started";
 }
 
@@ -51,26 +72,15 @@ function relayFailure(error: unknown) {
     : { phase: "relay", result: "failed", code: "relay_failed" };
 }
 
-function recordPendingReply(pending: Map<string, PendingTurnReply>, reply: PendingTurnReply): void {
-  pending.delete(reply.sessionKey);
-  if (pending.size >= MAX_PENDING_REPLIES) {
-    const oldest = pending.keys().next().value;
-    if (oldest !== undefined) pending.delete(oldest);
-  }
-  pending.set(reply.sessionKey, reply);
-}
-
-function nonEmptyString(value: unknown): string | undefined {
-  return typeof value === "string" && value.length > 0 ? value : undefined;
-}
-
 function evaluateSentDelivery(
-  event: { to: string; success: boolean; messageId?: string; sessionKey?: string; runId?: string },
+  event: { to: string; success: boolean; isFinalReply?: boolean; messageId?: string; sessionKey?: string; runId?: string },
   context: { accountId?: string; conversationId?: string; sessionKey?: string },
+  completedRuns: Map<string, true>,
 ) {
   const runId = nonEmptyString(event.runId);
-  const classification = replyClassification(legacyFinalReplyFlag(event), runId !== undefined);
   const sessionKey = event.sessionKey ?? context.sessionKey;
+  const completedKey = matchedCompletedRunKey(completedRuns, sessionKey, runId);
+  const classification = replyClassification(event.isFinalReply, runId, completedKey !== null);
   const sessionMatches = !(event.sessionKey && context.sessionKey && event.sessionKey !== context.sessionKey);
   const conversationMatches = !(context.conversationId && context.conversationId !== event.to);
   const decision = replyDecision({
@@ -80,8 +90,8 @@ function evaluateSentDelivery(
     matchingBinding: sessionMatches && conversationMatches,
   });
   return {
-    runId,
     sessionKey,
+    completedKey,
     decision,
     record: {
       phase: "decision",
@@ -108,64 +118,38 @@ export function registerFinalReplyNotifications(
     return;
   }
   const relay = createRelay();
-  const pendingReplies = new Map<string, PendingTurnReply>();
+  const completedRuns = new Map<string, true>();
 
-  async function publishReply(reply: { accountId: string; sessionKey: string; to: string; messageId: string }) {
+  api.on("agent_end", (event, context) => {
+    const sessionKey = nonEmptyString(context.sessionKey);
+    if (!sessionKey) return;
+    const runId = nonEmptyString(context.runId);
+    if (event.success === true) {
+      recordCompletedRun(completedRuns, sessionKey, runId);
+    } else {
+      clearCompletedRun(completedRuns, sessionKey, runId);
+    }
+  });
+
+  api.on("message_sent", async (event, context) => {
+    if (context.channelId !== "mattermost") return;
+    const evaluated = evaluateSentDelivery(event, context, completedRuns);
+    log(evaluated.record);
+    const { sessionKey, completedKey, decision } = evaluated;
+    if (decision !== "relay_started" || !sessionKey || !context.accountId || !event.messageId) return;
+    if (completedKey !== null) completedRuns.delete(completedKey);
     try {
       await relay.publishFinalReply({
         schemaVersion: 1,
-        accountId: reply.accountId,
-        sessionKey: reply.sessionKey,
-        to: reply.to,
-        messageId: reply.messageId,
+        accountId: context.accountId,
+        sessionKey,
+        to: event.to,
+        messageId: event.messageId,
       });
       log({ phase: "relay", result: "accepted" });
     } catch (error) {
       api.logger.error(`[final-reply] ${JSON.stringify(relayFailure(error))}`);
     }
-  }
-
-  api.on("message_sent", async (event, context) => {
-    if (context.channelId !== "mattermost") return;
-    const evaluated = evaluateSentDelivery(event, context);
-    log(evaluated.record);
-    const { sessionKey, decision, runId } = evaluated;
-    if (!sessionKey || !context.accountId || !event.messageId) return;
-    if (decision === "pending_turn_end" && runId) {
-      recordPendingReply(pendingReplies, {
-        accountId: context.accountId,
-        sessionKey,
-        to: event.to,
-        messageId: event.messageId,
-        runId,
-      });
-      return;
-    }
-    if (decision !== "relay_started") return;
-    pendingReplies.delete(sessionKey);
-    await publishReply({ accountId: context.accountId, sessionKey, to: event.to, messageId: event.messageId });
-  });
-
-  api.on("agent_end", async (event, context) => {
-    const sessionKey = context.sessionKey;
-    if (!sessionKey) return;
-    const pending = pendingReplies.get(sessionKey);
-    if (!pending) return;
-    pendingReplies.delete(sessionKey);
-    if (event.success !== true) return;
-    if (context.runId && context.runId !== pending.runId) return;
-    log({
-      phase: "decision",
-      deliverySucceeded: true,
-      classification: "final",
-      hasAccountId: true,
-      hasSessionKey: true,
-      hasMessageId: true,
-      sessionMatches: true,
-      conversationMatches: true,
-      decision: "relay_started",
-    });
-    await publishReply(pending);
   });
 
   log({ phase: "registration", result: "registered", mode });

@@ -3,31 +3,26 @@ import * as path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { readPostgresAgentAnchor, writeAgentStore } from "@octogee/core/agent-postgres";
 import { isValidUsername } from "@octogee/shared/types/identity";
-import type { OpenClawCommand } from "./openclaw-cli.js";
 import { localStateStorePath } from "./openclaw-state-store.js";
 
 type Rows = Array<Record<string, unknown>>;
 type StateQuery = (sql: string, values: readonly string[]) => Promise<Rows>;
 
-export interface DepartedWorkspaceCleanupRpc {
-  clearDepartedWorkspace?: (params: {
+export interface DepartedWorkspaceCleanupRuntime {
+  clearDepartedWorkspace: (params: {
     workspacePath: string;
     slug: string;
   }) => Promise<{ cleared: string[] } | string[]>;
-  request?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
 }
 
 export interface ClearDepartedWorkspaceStateInput {
   root: string;
   slug: string;
   log: (message: string) => void;
-  rpc?: DepartedWorkspaceCleanupRpc;
-  runOpenClaw?: OpenClawCommand;
-  env?: NodeJS.ProcessEnv;
+  runtime?: DepartedWorkspaceCleanupRuntime;
 }
 
-const UNSUPPORTED_RPC_RE = /\b(?:METHOD_NOT_FOUND|unknown method|not implemented|unsupported)\b/iu;
-const UNSUPPORTED_CLI_RE = /\b(?:unknown command|unrecognized command|not a valid command)\b/iu;
+const UNSUPPORTED_RUNTIME_RE = /\b(?:METHOD_NOT_FOUND|unknown method|not implemented|unsupported)\b/iu;
 
 function withinWorkspace(root: string, candidate: unknown): candidate is string {
   if (typeof candidate !== "string") return false;
@@ -58,55 +53,22 @@ function normalizeClearedPaths(workspace: string, payload: unknown): string[] {
   return [...new Set((raw as string[]).map((item) => path.resolve(item)))].sort();
 }
 
-async function tryClearViaRpc(
-  rpc: DepartedWorkspaceCleanupRpc,
+async function tryClearViaRuntime(
+  runtime: DepartedWorkspaceCleanupRuntime,
   workspace: string,
   slug: string,
 ): Promise<string[] | null> {
   try {
-    let payload: unknown;
-    if (rpc.clearDepartedWorkspace) {
-      payload = await rpc.clearDepartedWorkspace({ workspacePath: workspace, slug });
-    } else if (rpc.request) {
-      payload = await rpc.request("workspace.clearDepartedState", { workspacePath: workspace, slug });
-    } else {
-      return null;
-    }
+    const payload = await runtime.clearDepartedWorkspace({ workspacePath: workspace, slug });
     return normalizeClearedPaths(workspace, payload);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const code = (error as { code?: unknown } | null)?.code;
-    if (UNSUPPORTED_RPC_RE.test(message) || code === "METHOD_NOT_FOUND") {
+    if (UNSUPPORTED_RUNTIME_RE.test(message) || code === "METHOD_NOT_FOUND") {
       return null;
     }
     throw error;
   }
-}
-
-async function tryClearViaCli(
-  runOpenClaw: OpenClawCommand,
-  root: string,
-  workspace: string,
-  env?: NodeJS.ProcessEnv,
-): Promise<string[] | null> {
-  const result = await runOpenClaw(
-    ["workspace", "clear-departed", "--path", workspace, "--json"],
-    { env: { ...process.env, ...env, OPENCLAW_STATE_DIR: root } },
-  );
-  if (result.code !== 0) {
-    const diagnostic = `${result.stderr ?? ""}\n${result.stdout}`;
-    if (UNSUPPORTED_CLI_RE.test(diagnostic)) return null;
-    throw new Error(`openclaw workspace clear-departed failed (code=${result.code})`);
-  }
-  const trimmed = result.stdout.trim();
-  if (!trimmed) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    throw new Error("openclaw workspace clear-departed returned invalid JSON");
-  }
-  return normalizeClearedPaths(workspace, parsed);
 }
 
 async function deleteWorkspaceStateUnder(workspace: string, query: StateQuery): Promise<string[]> {
@@ -171,11 +133,8 @@ export async function clearDepartedWorkspaceState(input: ClearDepartedWorkspaceS
   await assertWorkspaceRemoved(workspace);
 
   let cleared: string[] | null = null;
-  if (input.rpc) {
-    cleared = await tryClearViaRpc(input.rpc, workspace, input.slug);
-  }
-  if (cleared === null && input.runOpenClaw) {
-    cleared = await tryClearViaCli(input.runOpenClaw, input.root, workspace, input.env);
+  if (input.runtime) {
+    cleared = await tryClearViaRuntime(input.runtime, workspace, input.slug);
   }
   if (cleared === null) {
     cleared = await clearDepartedWorkspaceStateOffline(input.root, workspace);

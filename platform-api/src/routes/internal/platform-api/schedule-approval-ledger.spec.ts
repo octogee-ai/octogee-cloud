@@ -5,6 +5,7 @@ import type { PlatformStateRepositories } from "@octogee/core/platform-state";
 import { dispatch } from "../../../__tests__/in-process-http.js";
 import type { BoundTenant } from "../../../lib/sa-to-tenant.js";
 import { createPlatformStateApiRoutes } from "../platform-state-api.js";
+import { verifyAndConsumeVmApprovalGrant } from "./schedule-approval-ledger.js";
 
 const OWNER_MM_ID = "o".repeat(26);
 const OTHER_MM_ID = "m".repeat(26);
@@ -78,35 +79,61 @@ async function buildStore(overrides: Record<string, Record<string, unknown>> = {
   return store;
 }
 
-function appWith(store: PlatformStateRepositories) {
+function appWith(store: PlatformStateRepositories, now: () => number = () => 1_700_000_000_000) {
   const app = express();
   app.use(express.json());
   app.use((req, _res, next) => {
     req.boundTenant = PRODUCT_ACTOR;
     next();
   });
-  app.use("/internal/platform", createPlatformStateApiRoutes({ store }));
+  app.use("/internal/platform", createPlatformStateApiRoutes({ store, now }));
   return app;
 }
 
 describe("platform schedule and VM approval ledger routes", () => {
-  describe("POST /internal/platform/schedules/verify", () => {
-    it("authorizes a native scheduled run via jobId without fork requesterSenderId", async () => {
-      const res = await dispatch(appWith(await buildStore()), {
+  describe("schedule ledger register / verify / revoke", () => {
+    const channelJob = {
+      gatewayId: "gw-alpha",
+      agentId: "octogee-alex-coach",
+      ownerUid: "owner-uid",
+      accountId: "alex-coach",
+      routeKind: "channel" as const,
+      routeId: COACH_CHANNEL_ID,
+      jobId: "weekday-brief",
+    };
+
+    it("fails closed for unregistered jobIds and authorizes after owner registration", async () => {
+      const app = appWith(await buildStore());
+
+      const unregistered = await dispatch(app, {
         method: "POST",
         path: "/internal/platform/schedules/verify",
-        body: {
-          gatewayId: "gw-alpha",
-          agentId: "octogee-alex-coach",
-          ownerUid: "owner-uid",
-          accountId: "alex-coach",
-          routeKind: "channel",
-          routeId: COACH_CHANNEL_ID,
-          jobId: "weekday-brief",
-        },
+        body: channelJob,
       });
-      expect(res.status).toBe(200);
-      expect(res.body).toEqual({
+      expect(unregistered.status).toBe(200);
+      expect(unregistered.body).toEqual({ authorized: false, reason: "schedule_not_registered" });
+
+      const registered = await dispatch(app, {
+        method: "POST",
+        path: "/internal/platform/schedules/register",
+        body: channelJob,
+      });
+      expect(registered.status).toBe(200);
+      expect(registered.body).toEqual({
+        registered: true,
+        gatewayId: "gw-alpha",
+        agentId: "octogee-alex-coach",
+        jobId: "weekday-brief",
+        ownerUid: "owner-uid",
+      });
+
+      const verified = await dispatch(app, {
+        method: "POST",
+        path: "/internal/platform/schedules/verify",
+        body: channelJob,
+      });
+      expect(verified.status).toBe(200);
+      expect(verified.body).toEqual({
         authorized: true,
         gatewayId: "gw-alpha",
         agentId: "octogee-alex-coach",
@@ -117,56 +144,57 @@ describe("platform schedule and VM approval ledger routes", () => {
       });
     });
 
-    it("authorizes a direct owner DM route for a native scheduled run", async () => {
-      const res = await dispatch(appWith(await buildStore()), {
+    it("rejects mismatched route/ledger claims and denies after revocation", async () => {
+      const app = appWith(await buildStore());
+      await dispatch(app, {
+        method: "POST",
+        path: "/internal/platform/schedules/register",
+        body: channelJob,
+      });
+
+      const routeDrift = await dispatch(app, {
         method: "POST",
         path: "/internal/platform/schedules/verify",
-        body: {
-          gatewayId: "gw-alpha",
-          agentId: "octogee-alex-coach",
-          ownerUid: "owner-uid",
-          accountId: "alex-coach",
-          routeKind: "user",
-          routeId: OWNER_MM_ID,
-          jobId: "morning-brief",
-        },
+        body: { ...channelJob, routeKind: "user", routeId: OWNER_MM_ID },
       });
-      expect(res.status).toBe(200);
-      expect(res.body).toMatchObject({ authorized: true, ownerUid: "owner-uid" });
+      expect(routeDrift.status).toBe(200);
+      expect(routeDrift.body).toEqual({ authorized: false, reason: "schedule_ledger_mismatch" });
+
+      const revoked = await dispatch(app, {
+        method: "DELETE",
+        path: "/internal/platform/schedules/gw-alpha/octogee-alex-coach/weekday-brief",
+      });
+      expect(revoked.status).toBe(204);
+
+      const afterRevoke = await dispatch(app, {
+        method: "POST",
+        path: "/internal/platform/schedules/verify",
+        body: channelJob,
+      });
+      expect(afterRevoke.status).toBe(200);
+      expect(afterRevoke.body).toEqual({ authorized: false, reason: "schedule_not_registered" });
     });
 
-    it("rejects scheduled runs targeting non-owner routes or foreign gateways", async () => {
+    it("authorizes registered direct owner DM routes and rejects off-route or foreign claims", async () => {
       const app = appWith(await buildStore());
+      const dmJob = { ...channelJob, routeKind: "user" as const, routeId: OWNER_MM_ID, jobId: "morning-brief" };
+      expect((await dispatch(app, { method: "POST", path: "/internal/platform/schedules/register", body: dmJob })).body)
+        .toMatchObject({ registered: true });
+      expect((await dispatch(app, { method: "POST", path: "/internal/platform/schedules/verify", body: dmJob })).body)
+        .toMatchObject({ authorized: true, ownerUid: "owner-uid" });
+
       const offRoute = await dispatch(app, {
         method: "POST",
         path: "/internal/platform/schedules/verify",
-        body: {
-          gatewayId: "gw-alpha",
-          agentId: "octogee-alex-coach",
-          ownerUid: "owner-uid",
-          accountId: "alex-coach",
-          routeKind: "channel",
-          routeId: OTHER_CHANNEL_ID,
-          jobId: "weekday-brief",
-        },
+        body: { ...channelJob, routeId: OTHER_CHANNEL_ID },
       });
-      expect(offRoute.status).toBe(200);
       expect(offRoute.body).toEqual({ authorized: false, reason: "route_not_owner_scoped" });
 
       const wrongGateway = await dispatch(app, {
         method: "POST",
         path: "/internal/platform/schedules/verify",
-        body: {
-          gatewayId: "gw-other",
-          agentId: "octogee-alex-coach",
-          ownerUid: "owner-uid",
-          accountId: "alex-coach",
-          routeKind: "user",
-          routeId: OWNER_MM_ID,
-          jobId: "weekday-brief",
-        },
+        body: { ...dmJob, gatewayId: "gw-other" },
       });
-      expect(wrongGateway.status).toBe(200);
       expect(wrongGateway.body).toEqual({ authorized: false, reason: "owner_not_assigned" });
 
       const nonOwnerLegacy = await dispatch(app, {
@@ -182,7 +210,6 @@ describe("platform schedule and VM approval ledger routes", () => {
           requesterSenderId: OTHER_MM_ID,
         },
       });
-      expect(nonOwnerLegacy.status).toBe(200);
       expect(nonOwnerLegacy.body).toEqual({ authorized: false, reason: "requester_not_owner" });
     });
 
@@ -203,7 +230,7 @@ describe("platform schedule and VM approval ledger routes", () => {
     });
   });
 
-  describe("POST /internal/platform/approvals/verify-vm-reviewer", () => {
+  describe("VM approval reviewer verification and single-use approval grants", () => {
     const basePayload = {
       gatewayId: "gw-alpha",
       agentId: "octogee-alex-coach",
@@ -237,16 +264,81 @@ describe("platform schedule and VM approval ledger routes", () => {
       expect(byChannel.body).toMatchObject({ authorized: true });
     });
 
+    it("records owner-approved single-use VM grants and rejects replay, expiry, wrong tool, and non-owner reviewers", async () => {
+      let currentTime = 1_700_000_000_000;
+      const store = await buildStore();
+      const app = appWith(store, () => currentTime);
+
+      const nonOwnerRecord = await dispatch(app, {
+        method: "POST",
+        path: "/internal/platform/approvals/vm",
+        body: {
+          ...basePayload,
+          approvalId: "vm-grant-nonowner",
+          toolName: "computer",
+          reviewer: { userId: "member-uid" },
+        },
+      });
+      expect(nonOwnerRecord.status).toBe(200);
+      expect(nonOwnerRecord.body).toEqual({ recorded: false, reason: "reviewer_not_owner" });
+
+      const recorded = await dispatch(app, {
+        method: "POST",
+        path: "/internal/platform/approvals/vm",
+        body: {
+          ...basePayload,
+          approvalId: "vm-grant-0001",
+          toolName: "computer",
+          ttlMs: 60_000,
+          reviewer: { userId: "owner-uid" },
+        },
+      });
+      expect(recorded.status).toBe(201);
+      expect(recorded.body).toMatchObject({ recorded: true, approvalId: "vm-grant-0001" });
+
+      const wrongTool = await verifyAndConsumeVmApprovalGrant(store, {
+        ...basePayload,
+        approvalId: "vm-grant-0001",
+        toolName: "browser",
+      }, currentTime);
+      expect(wrongTool).toEqual({ authorized: false, reason: "approval_scope_mismatch" });
+
+      const firstUse = await verifyAndConsumeVmApprovalGrant(store, {
+        ...basePayload,
+        approvalId: "vm-grant-0001",
+        toolName: "computer",
+      }, currentTime);
+      expect(firstUse).toMatchObject({ authorized: true, computerInstanceId: "gce-vm:12345" });
+
+      const replay = await verifyAndConsumeVmApprovalGrant(store, {
+        ...basePayload,
+        approvalId: "vm-grant-0001",
+        toolName: "computer",
+      }, currentTime);
+      expect(replay).toEqual({ authorized: false, reason: "approval_already_used" });
+
+      await dispatch(app, {
+        method: "POST",
+        path: "/internal/platform/approvals/vm",
+        body: {
+          ...basePayload,
+          approvalId: "vm-grant-expiring",
+          toolName: "nodes",
+          ttlMs: 5_000,
+          reviewer: { userId: "owner-uid" },
+        },
+      });
+      currentTime += 10_000;
+      const expired = await verifyAndConsumeVmApprovalGrant(store, {
+        ...basePayload,
+        approvalId: "vm-grant-expiring",
+        toolName: "nodes",
+      }, currentTime);
+      expect(expired).toEqual({ authorized: false, reason: "approval_expired" });
+    });
+
     it("rejects non-owner reviewers and detects VM/pod instance replacement", async () => {
       const app = appWith(await buildStore());
-      const nonOwner = await dispatch(app, {
-        method: "POST",
-        path: "/internal/platform/approvals/verify-vm-reviewer",
-        body: { ...basePayload, reviewer: { userId: "member-uid" } },
-      });
-      expect(nonOwner.status).toBe(200);
-      expect(nonOwner.body).toEqual({ authorized: false, reason: "reviewer_not_owner" });
-
       const nonOwnerChannel = await dispatch(app, {
         method: "POST",
         path: "/internal/platform/approvals/verify-vm-reviewer",

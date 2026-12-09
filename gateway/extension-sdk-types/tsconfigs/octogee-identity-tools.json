@@ -1,0 +1,5 @@
+{
+  "extends": "../tsconfig.extensions.base.json",
+  "include": ["../../bundled-extensions/octogee-identity-tools/*.ts"],
+  "exclude": ["../../bundled-extensions/octogee-identity-tools/__tests__/**", "**/node_modules/**"]
+}

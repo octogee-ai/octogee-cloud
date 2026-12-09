@@ -1,27 +1,51 @@
+import { createHash } from "node:crypto";
 import type { Router } from "express";
 import { userAllowsInteractiveAccess, userAssignedToGateway } from "@octogee/core/assigned-user";
 import { readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
-import type { PlatformStateRepositories, PlatformUserRecord, WorkspaceChannel, WorkspaceRecord } from "@octogee/core/platform-state";
+import {
+  FenceMismatchError,
+  MissingRecordError,
+  type PlatformStateRepositories,
+  type PlatformUserRecord,
+  type WorkspaceChannel,
+  type WorkspaceRecord,
+} from "@octogee/core/platform-state";
 import { isValidGatewayId } from "@octogee/shared/types/glm";
 import {
   mattermostAccountIdForAgentId,
   parseAgentId,
   workspaceDefaultAgentMmUsername,
 } from "@octogee/shared/types/identity";
-import { asyncRoute, isNonEmptyString, isPlainObject, MM_ID_RE } from "./shared.js";
+import { asyncRoute, isNonEmptyString, isPlainObject, MM_ID_RE, param } from "./shared.js";
 
 const SCHEDULE_JOB_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/u;
 const POD_UID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/u;
 const COMPUTER_INSTANCE_ID_RE =
   /^(?:gce-vm:\d+|cluster:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/u;
+const VM_APPROVAL_ID_RE = /^[A-Za-z0-9._-]{8,128}$/u;
+const SCHEDULE_LEDGER_PURPOSE = "owner-automation-schedule";
+const VM_APPROVAL_PURPOSE = "vm-computer-approval";
+const SCHEDULE_LEDGER_TTL_MS = 3650 * 86_400_000;
+const DEFAULT_VM_APPROVAL_TTL_MS = 5 * 60_000;
+const MAX_VM_APPROVAL_TTL_MS = 15 * 60_000;
 
-interface ScheduleVerifyInput {
+export const VM_APPROVAL_TOOL_NAMES = ["computer", "browser", "nodes"] as const;
+export type VmApprovalToolName = (typeof VM_APPROVAL_TOOL_NAMES)[number];
+
+interface ScheduleCoreInput {
   gatewayId: string;
   agentId: string;
   ownerUid: string;
   accountId: string;
   routeKind: "user" | "channel";
   routeId: string;
+}
+
+interface ScheduleRegisterInput extends ScheduleCoreInput {
+  jobId: string;
+}
+
+interface ScheduleVerifyInput extends ScheduleCoreInput {
   jobId?: string;
   requesterSenderId?: string;
 }
@@ -32,7 +56,7 @@ interface ReviewerChannel {
   senderId?: string;
 }
 
-interface VmReviewerVerifyInput {
+interface VmExpectedFacts {
   gatewayId: string;
   agentId: string;
   expectedOwnerUid: string;
@@ -40,10 +64,60 @@ interface VmReviewerVerifyInput {
   expectedAgentAccountId: string;
   expectedOwnerMattermostUserId: string | null;
   podUid?: string;
+}
+
+interface VmReviewerVerifyInput extends VmExpectedFacts {
   reviewer: {
     userId?: string;
     channel?: ReviewerChannel;
   };
+}
+
+interface VmApprovalRecordInput extends VmReviewerVerifyInput {
+  approvalId: string;
+  toolName: VmApprovalToolName;
+  ttlMs: number;
+}
+
+export interface VmApprovalGrantConsumeInput extends VmExpectedFacts {
+  approvalId: string;
+  toolName: VmApprovalToolName;
+}
+
+export type VmApprovalVerificationResult =
+  | {
+      authorized: true;
+      gatewayId: string;
+      ownerUid: string;
+      computerInstanceId: string;
+      agentAccountId: string;
+      ownerMattermostUserId: string | null;
+    }
+  | {
+      authorized: false;
+      reason: string;
+    };
+
+export function isVmApprovalToolName(value: unknown): value is VmApprovalToolName {
+  return typeof value === "string" && (VM_APPROVAL_TOOL_NAMES as readonly string[]).includes(value);
+}
+
+export function isValidVmApprovalId(value: unknown): value is string {
+  return typeof value === "string" && VM_APPROVAL_ID_RE.test(value);
+}
+
+export function isValidComputerInstanceId(value: unknown): value is string {
+  return typeof value === "string" && COMPUTER_INSTANCE_ID_RE.test(value);
+}
+
+export function scheduleLedgerTicketId(gatewayId: string, agentId: string, jobId: string): string {
+  const digest = createHash("sha256").update(`${gatewayId}\0${agentId}\0${jobId}`).digest("hex");
+  return `owner-schedule:${digest}`;
+}
+
+export function vmApprovalTicketHash(approvalId: string): string {
+  const digest = createHash("sha256").update(approvalId).digest("hex");
+  return `vm-approval:${digest}`;
 }
 
 function matchOptionalPattern(value: unknown, pattern: RegExp): string | undefined | null {
@@ -51,13 +125,21 @@ function matchOptionalPattern(value: unknown, pattern: RegExp): string | undefin
   return typeof value === "string" && pattern.test(value) ? value : null;
 }
 
-function parseScheduleCore(body: Record<string, unknown>): Omit<ScheduleVerifyInput, "jobId" | "requesterSenderId"> | null {
+function parseScheduleCore(body: Record<string, unknown>): ScheduleCoreInput | null {
   const { gatewayId, agentId, ownerUid, accountId, routeKind, routeId } = body;
   if (typeof gatewayId !== "string" || !isValidGatewayId(gatewayId)) return null;
   if (!isNonEmptyString(agentId) || !isNonEmptyString(ownerUid) || !isNonEmptyString(accountId)) return null;
   if (routeKind !== "user" && routeKind !== "channel") return null;
   if (typeof routeId !== "string" || !MM_ID_RE.test(routeId)) return null;
   return { gatewayId, agentId, ownerUid, accountId, routeKind, routeId };
+}
+
+function parseScheduleRegisterInput(body: unknown): ScheduleRegisterInput | null {
+  if (!isPlainObject(body)) return null;
+  const core = parseScheduleCore(body);
+  if (!core) return null;
+  const jobId = matchOptionalPattern(body.jobId, SCHEDULE_JOB_ID_RE);
+  return typeof jobId === "string" ? { ...core, jobId } : null;
 }
 
 function parseScheduleVerifyInput(body: unknown): ScheduleVerifyInput | null {
@@ -103,21 +185,18 @@ function parseOptionalMmIdOrNull(value: unknown): string | null | undefined {
   return typeof value === "string" && MM_ID_RE.test(value) ? value : undefined;
 }
 
-function parseVmReviewerInput(body: unknown): VmReviewerVerifyInput | null {
-  if (!isPlainObject(body)) return null;
+function parseVmExpectedFacts(body: Record<string, unknown>): VmExpectedFacts | null {
   const { gatewayId, agentId, expectedOwnerUid, expectedComputerInstanceId, expectedAgentAccountId } = body;
   const validCore =
     typeof gatewayId === "string" && isValidGatewayId(gatewayId) &&
     isNonEmptyString(agentId) && isNonEmptyString(expectedOwnerUid) &&
-    typeof expectedComputerInstanceId === "string" && COMPUTER_INSTANCE_ID_RE.test(expectedComputerInstanceId) &&
+    isValidComputerInstanceId(expectedComputerInstanceId) &&
     isNonEmptyString(expectedAgentAccountId);
   if (!validCore) return null;
   const expectedOwnerMattermostUserId = parseOptionalMmIdOrNull(body.expectedOwnerMattermostUserId);
   if (expectedOwnerMattermostUserId === undefined) return null;
   const podUid = matchOptionalPattern(body.podUid, POD_UID_RE);
   if (podUid === null) return null;
-  const reviewer = parseReviewerObject(body.reviewer);
-  if (!reviewer) return null;
   return {
     gatewayId,
     agentId,
@@ -126,8 +205,30 @@ function parseVmReviewerInput(body: unknown): VmReviewerVerifyInput | null {
     expectedAgentAccountId,
     expectedOwnerMattermostUserId,
     ...(podUid !== undefined ? { podUid } : {}),
-    reviewer,
   };
+}
+
+function parseVmReviewerInput(body: unknown): VmReviewerVerifyInput | null {
+  if (!isPlainObject(body)) return null;
+  const facts = parseVmExpectedFacts(body);
+  if (!facts) return null;
+  const reviewer = parseReviewerObject(body.reviewer);
+  return reviewer ? { ...facts, reviewer } : null;
+}
+
+function parseVmApprovalTtlMs(raw: unknown): number | null {
+  if (raw === undefined) return DEFAULT_VM_APPROVAL_TTL_MS;
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return null;
+  return raw >= 1_000 && raw <= MAX_VM_APPROVAL_TTL_MS ? Math.floor(raw) : null;
+}
+
+function parseVmApprovalRecordInput(body: unknown): VmApprovalRecordInput | null {
+  if (!isPlainObject(body)) return null;
+  const base = parseVmReviewerInput(body);
+  const ttlMs = parseVmApprovalTtlMs(body.ttlMs);
+  if (!base || ttlMs === null) return null;
+  if (!isValidVmApprovalId(body.approvalId) || !isVmApprovalToolName(body.toolName)) return null;
+  return { ...base, approvalId: body.approvalId, toolName: body.toolName, ttlMs };
 }
 
 function runningClusterInstanceId(live: Record<string, unknown>, podUid?: string): string | null {
@@ -166,12 +267,12 @@ function ownerAssignedAndActive(owner: PlatformUserRecord | null, gatewayId: str
   return owner !== null && userAllowsInteractiveAccess(owner) && userAssignedToGateway(owner, gatewayId, slug);
 }
 
-async function verifyScheduledRun(store: PlatformStateRepositories, input: ScheduleVerifyInput) {
+async function resolveOwnerScheduleContext(store: PlatformStateRepositories, input: ScheduleCoreInput) {
   const parsed = parseAgentId(input.agentId);
-  if (parsed.kind !== "coach") return { authorized: false as const, reason: "non_coach_agent" };
+  if (parsed.kind !== "coach") return { ok: false as const, reason: "non_coach_agent" };
   const slug = parsed.username;
   if (input.accountId !== workspaceDefaultAgentMmUsername(slug)) {
-    return { authorized: false as const, reason: "account_mismatch" };
+    return { ok: false as const, reason: "account_mismatch" };
   }
   const [workspace, owner, coachDm] = await Promise.all([
     store.workspaces.records.get(slug),
@@ -179,29 +280,114 @@ async function verifyScheduledRun(store: PlatformStateRepositories, input: Sched
     store.workspaces.channels.get({ workspaceSlug: slug, projectSlug: null }, "coach-dm"),
   ]);
   if (!workspaceOwnedAndActive(workspace, input.ownerUid)) {
-    return { authorized: false as const, reason: "workspace_not_owned" };
+    return { ok: false as const, reason: "workspace_not_owned" };
   }
   if (!ownerAssignedAndActive(owner, input.gatewayId, slug)) {
-    return { authorized: false as const, reason: "owner_not_assigned" };
+    return { ok: false as const, reason: "owner_not_assigned" };
   }
   const ownerMmId = validMmId(owner!.mattermostUserId);
-  if (!ownerMmId) return { authorized: false as const, reason: "owner_mattermost_missing" };
-  if (input.requesterSenderId !== undefined && input.requesterSenderId !== ownerMmId) {
-    return { authorized: false as const, reason: "requester_not_owner" };
-  }
+  if (!ownerMmId) return { ok: false as const, reason: "owner_mattermost_missing" };
   const coachChannelId = activeCoachChannelId(coachDm);
   const routeAllowed = input.routeKind === "user"
     ? input.routeId === ownerMmId
     : coachChannelId !== null && input.routeId === coachChannelId;
-  if (!routeAllowed) return { authorized: false as const, reason: "route_not_owner_scoped" };
+  if (!routeAllowed) return { ok: false as const, reason: "route_not_owner_scoped" };
+  return { ok: true as const, slug, ownerMmId, coachChannelId };
+}
+
+function ledgerMatchesSchedule(
+  grant: Readonly<Record<string, unknown>>,
+  input: ScheduleVerifyInput,
+  ownerMmId: string,
+): boolean {
+  return grant.purpose === SCHEDULE_LEDGER_PURPOSE &&
+    grant.agentId === input.agentId &&
+    grant.jobId === input.jobId &&
+    grant.accountId === input.accountId &&
+    grant.routeKind === input.routeKind &&
+    grant.routeId === input.routeId &&
+    grant.creatorMattermostUserId === ownerMmId;
+}
+
+async function registerScheduledJob(
+  store: PlatformStateRepositories,
+  input: ScheduleRegisterInput,
+  now: number,
+) {
+  const resolved = await resolveOwnerScheduleContext(store, input);
+  if (!resolved.ok) return { registered: false as const, reason: resolved.reason };
+  const ticketId = scheduleLedgerTicketId(input.gatewayId, input.agentId, input.jobId);
+  try {
+    await store.access.gatewayTickets.delete(ticketId);
+  } catch (error) {
+    if (!(error instanceof MissingRecordError)) throw error;
+  }
+  await store.access.gatewayTickets.create({
+    ticketId,
+    uid: input.ownerUid,
+    gatewayId: input.gatewayId,
+    expiresAt: now + SCHEDULE_LEDGER_TTL_MS,
+    grant: {
+      purpose: SCHEDULE_LEDGER_PURPOSE,
+      version: 1,
+      agentId: input.agentId,
+      jobId: input.jobId,
+      accountId: input.accountId,
+      routeKind: input.routeKind,
+      routeId: input.routeId,
+      creatorMattermostUserId: resolved.ownerMmId,
+      registeredAt: now,
+    },
+  });
+  return {
+    registered: true as const,
+    gatewayId: input.gatewayId,
+    agentId: input.agentId,
+    jobId: input.jobId,
+    ownerUid: input.ownerUid,
+  };
+}
+
+async function verifyPersistedScheduleEntry(
+  store: PlatformStateRepositories,
+  input: ScheduleVerifyInput,
+  ownerMmId: string,
+  now: number,
+): Promise<{ ok: true } | { ok: false; reason: string }> {
+  const ticketId = scheduleLedgerTicketId(input.gatewayId, input.agentId, input.jobId!);
+  const record = await store.access.gatewayTickets.get(ticketId);
+  if (!record || record.expiresAt <= now) {
+    return { ok: false, reason: "schedule_not_registered" };
+  }
+  const matches =
+    record.uid === input.ownerUid &&
+    record.gatewayId === input.gatewayId &&
+    ledgerMatchesSchedule(record.grant, input, ownerMmId);
+  return matches ? { ok: true } : { ok: false, reason: "schedule_ledger_mismatch" };
+}
+
+async function verifyScheduledRun(
+  store: PlatformStateRepositories,
+  input: ScheduleVerifyInput,
+  now: number,
+) {
+  const resolved = await resolveOwnerScheduleContext(store, input);
+  if (!resolved.ok) return { authorized: false as const, reason: resolved.reason };
+  if (input.requesterSenderId !== undefined && input.requesterSenderId !== resolved.ownerMmId) {
+    return { authorized: false as const, reason: "requester_not_owner" };
+  }
+  if (input.jobId !== undefined) {
+    const ledger = await verifyPersistedScheduleEntry(store, input, resolved.ownerMmId, now);
+    if (!ledger.ok) return { authorized: false as const, reason: ledger.reason };
+  }
   return {
     authorized: true as const,
     gatewayId: input.gatewayId,
     agentId: input.agentId,
-    slug,
+    slug: resolved.slug,
     ownerUid: input.ownerUid,
-    ownerMattermostUserId: ownerMmId,
-    coachChannelId,
+    ownerMattermostUserId: resolved.ownerMmId,
+    coachChannelId: resolved.coachChannelId,
   };
 }
 
@@ -226,12 +412,12 @@ function reviewerMatchesOwner(
   return { ok: false, reason: "reviewer_missing" };
 }
 
-async function verifyVmReviewer(store: PlatformStateRepositories, input: VmReviewerVerifyInput) {
+async function resolveLiveVmFacts(store: PlatformStateRepositories, input: VmExpectedFacts) {
   const parsed = parseAgentId(input.agentId);
-  if (parsed.kind !== "coach") return { authorized: false as const, reason: "non_coach_agent" };
+  if (parsed.kind !== "coach") return { ok: false as const, reason: "non_coach_agent" };
   const expectedAccount = mattermostAccountIdForAgentId(input.agentId);
   if (!expectedAccount || input.expectedAgentAccountId !== expectedAccount) {
-    return { authorized: false as const, reason: "account_mismatch" };
+    return { ok: false as const, reason: "account_mismatch" };
   }
   const [authorization, fleet, owner, workspace] = await Promise.all([
     readGatewayAuthorizationInStore(store, input.gatewayId),
@@ -244,38 +430,165 @@ async function verifyVmReviewer(store: PlatformStateRepositories, input: VmRevie
     authorization.config.ownerUid === input.expectedOwnerUid &&
     workspaceOwnedAndActive(workspace, input.expectedOwnerUid) &&
     ownerAssignedAndActive(owner, input.gatewayId, parsed.username);
-  if (!gatewayOwnerActive) return { authorized: false as const, reason: "vm_owner_mismatch" };
+  if (!gatewayOwnerActive) return { ok: false as const, reason: "vm_owner_mismatch" };
   const liveInstanceId = runningRuntimeInstanceId(isPlainObject(fleet) ? fleet : null, input.podUid);
   if (!liveInstanceId || liveInstanceId !== input.expectedComputerInstanceId) {
-    return { authorized: false as const, reason: "vm_instance_changed" };
+    return { ok: false as const, reason: "vm_instance_changed" };
   }
   const liveOwnerMmId = validMmId(owner!.mattermostUserId);
   if (liveOwnerMmId !== input.expectedOwnerMattermostUserId) {
-    return { authorized: false as const, reason: "vm_owner_mismatch" };
+    return { ok: false as const, reason: "vm_owner_mismatch" };
   }
-  const decision = reviewerMatchesOwner(input.reviewer, input.expectedOwnerUid, expectedAccount, liveOwnerMmId);
-  if (!decision.ok) return { authorized: false as const, reason: decision.reason };
+  return { ok: true as const, liveInstanceId, expectedAccount, liveOwnerMmId };
+}
+
+async function verifyVmReviewer(
+  store: PlatformStateRepositories,
+  input: VmReviewerVerifyInput,
+): Promise<VmApprovalVerificationResult> {
+  const live = await resolveLiveVmFacts(store, input);
+  if (!live.ok) return { authorized: false, reason: live.reason };
+  const decision = reviewerMatchesOwner(input.reviewer, input.expectedOwnerUid, live.expectedAccount, live.liveOwnerMmId);
+  if (!decision.ok) return { authorized: false, reason: decision.reason };
   return {
-    authorized: true as const,
+    authorized: true,
     gatewayId: input.gatewayId,
     ownerUid: input.expectedOwnerUid,
-    computerInstanceId: liveInstanceId,
-    agentAccountId: expectedAccount,
-    ownerMattermostUserId: liveOwnerMmId,
+    computerInstanceId: live.liveInstanceId,
+    agentAccountId: live.expectedAccount,
+    ownerMattermostUserId: live.liveOwnerMmId,
+  };
+}
+
+function approvalGrantMatches(
+  grant: Readonly<Record<string, unknown>>,
+  input: VmApprovalGrantConsumeInput,
+  liveInstanceId: string,
+  expectedAccount: string,
+): boolean {
+  return grant.purpose === VM_APPROVAL_PURPOSE &&
+    grant.agentId === input.agentId &&
+    grant.toolName === input.toolName &&
+    grant.computerInstanceId === liveInstanceId &&
+    grant.agentAccountId === expectedAccount &&
+    grant.approvedByOwnerUid === input.expectedOwnerUid;
+}
+
+export async function verifyAndConsumeVmApprovalGrant(
+  store: PlatformStateRepositories,
+  input: VmApprovalGrantConsumeInput,
+  now = Date.now(),
+): Promise<VmApprovalVerificationResult> {
+  const live = await resolveLiveVmFacts(store, input);
+  if (!live.ok) return { authorized: false, reason: live.reason };
+  const ticketHash = vmApprovalTicketHash(input.approvalId);
+  const ticket = await store.access.controlTickets.get(ticketHash);
+  if (!ticket) return { authorized: false, reason: "approval_not_found" };
+  if (ticket.redeemedAt !== null) return { authorized: false, reason: "approval_already_used" };
+  if (ticket.expiresAt <= now) return { authorized: false, reason: "approval_expired" };
+  const scopeMatches =
+    ticket.gatewayId === input.gatewayId &&
+    ticket.uid === input.expectedOwnerUid &&
+    approvalGrantMatches(ticket.grant, input, live.liveInstanceId, live.expectedAccount);
+  if (!scopeMatches) return { authorized: false, reason: "approval_scope_mismatch" };
+  try {
+    await store.access.controlTickets.markRedeemed(ticketHash, now, { redeemedAt: null });
+  } catch (error) {
+    if (error instanceof FenceMismatchError) return { authorized: false, reason: "approval_already_used" };
+    throw error;
+  }
+  return {
+    authorized: true,
+    gatewayId: input.gatewayId,
+    ownerUid: input.expectedOwnerUid,
+    computerInstanceId: live.liveInstanceId,
+    agentAccountId: live.expectedAccount,
+    ownerMattermostUserId: live.liveOwnerMmId,
+  };
+}
+
+async function recordVmApprovalGrant(
+  store: PlatformStateRepositories,
+  input: VmApprovalRecordInput,
+  now: number,
+) {
+  const verified = await verifyVmReviewer(store, input);
+  if (!verified.authorized) return { recorded: false as const, reason: verified.reason };
+  const expiresAt = now + input.ttlMs;
+  await store.access.controlTickets.create({
+    ticketHash: vmApprovalTicketHash(input.approvalId),
+    gatewayId: input.gatewayId,
+    uid: input.expectedOwnerUid,
+    createdAt: now,
+    expiresAt,
+    redeemedAt: null,
+    grant: {
+      purpose: VM_APPROVAL_PURPOSE,
+      version: 1,
+      agentId: input.agentId,
+      toolName: input.toolName,
+      computerInstanceId: verified.computerInstanceId,
+      agentAccountId: verified.agentAccountId,
+      approvedByOwnerUid: input.expectedOwnerUid,
+    },
+  });
+  return {
+    recorded: true as const,
+    approvalId: input.approvalId,
+    gatewayId: input.gatewayId,
+    ownerUid: input.expectedOwnerUid,
+    computerInstanceId: verified.computerInstanceId,
+    expiresAt,
   };
 }
 
 export function mountPlatformScheduleAndApprovalLedgerRoutes(
   router: Router,
   store: PlatformStateRepositories,
+  now: () => number = Date.now,
 ): void {
+  router.post("/schedules/register", asyncRoute(async (req, res) => {
+    const input = parseScheduleRegisterInput(req.body);
+    if (!input) {
+      res.status(400).json({ error: "invalid_schedule_registration_input" });
+      return;
+    }
+    res.json(await registerScheduledJob(store, input, now()));
+  }));
+
+  router.delete("/schedules/:gatewayId/:agentId/:jobId", asyncRoute(async (req, res) => {
+    const gatewayId = param(req, "gatewayId");
+    const agentId = param(req, "agentId");
+    const jobId = param(req, "jobId");
+    if (!isValidGatewayId(gatewayId) || !isNonEmptyString(agentId) || !SCHEDULE_JOB_ID_RE.test(jobId)) {
+      res.status(400).json({ error: "invalid_schedule_revocation_input" });
+      return;
+    }
+    try {
+      await store.access.gatewayTickets.delete(scheduleLedgerTicketId(gatewayId, agentId, jobId));
+    } catch (error) {
+      if (!(error instanceof MissingRecordError)) throw error;
+    }
+    res.status(204).end();
+  }));
+
   router.post("/schedules/verify", asyncRoute(async (req, res) => {
     const input = parseScheduleVerifyInput(req.body);
     if (!input) {
       res.status(400).json({ error: "invalid_schedule_verification_input" });
       return;
     }
-    res.json(await verifyScheduledRun(store, input));
+    res.json(await verifyScheduledRun(store, input, now()));
+  }));
+
+  router.post("/approvals/vm", asyncRoute(async (req, res) => {
+    const input = parseVmApprovalRecordInput(req.body);
+    if (!input) {
+      res.status(400).json({ error: "invalid_vm_approval_record_input" });
+      return;
+    }
+    const result = await recordVmApprovalGrant(store, input, now());
+    res.status(result.recorded ? 201 : 200).json(result);
   }));
 
   router.post("/approvals/verify-vm-reviewer", asyncRoute(async (req, res) => {

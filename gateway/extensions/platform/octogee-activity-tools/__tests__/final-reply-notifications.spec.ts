@@ -189,14 +189,14 @@ describe("native final reply diagnostics", () => {
     );
   });
 
-  it("relays the terminal delivered message on agent_end when fork event.isFinalReply is absent", async () => {
+  it("relays only the post-agent_end terminal delivery when event.isFinalReply is absent (stock OpenClaw hook order)", async () => {
     const h = setup();
     const { isFinalReply: _omitted, ...nativeBase } = event;
     await h.emit({ ...nativeBase, messageId: "a".repeat(26), runId: "run-1" } as typeof event);
-    await h.emit({ ...nativeBase, messageId: "b".repeat(26), runId: "run-1" } as typeof event);
     expect(h.relay.publishFinalReply).not.toHaveBeenCalled();
 
     await h.endTurn({ messages: [], success: true }, { sessionKey, runId: "run-1" });
+    await h.emit({ ...nativeBase, messageId: "b".repeat(26), runId: "run-1" } as typeof event);
     expect(h.relay.publishFinalReply).toHaveBeenCalledExactlyOnceWith({
       schemaVersion: 1,
       accountId: "alice-coach",
@@ -204,17 +204,30 @@ describe("native final reply diagnostics", () => {
       to: event.to,
       messageId: "b".repeat(26),
     });
+
+    await h.emit({ ...nativeBase, messageId: "c".repeat(26), runId: "run-1" } as typeof event);
+    expect(h.relay.publishFinalReply).toHaveBeenCalledTimes(1);
   });
 
-  it("drops buffered native deliveries when agent_end fails or runId mismatches", async () => {
+  it("relays single-reply stock OpenClaw turns and ignores failed or mismatched-runId deliveries", async () => {
     const h = setup();
     const { isFinalReply: _omitted, ...nativeBase } = event;
-    await h.emit({ ...nativeBase, messageId: "a".repeat(26), runId: "run-1" } as typeof event);
-    await h.endTurn({ messages: [], success: false }, { sessionKey, runId: "run-1" });
+
+    await h.endTurn({ messages: [], success: false }, { sessionKey, runId: "run-fail" });
+    await h.emit({ ...nativeBase, messageId: "a".repeat(26), runId: "run-fail" } as typeof event);
     expect(h.relay.publishFinalReply).not.toHaveBeenCalled();
 
-    await h.emit({ ...nativeBase, messageId: "b".repeat(26), runId: "run-2" } as typeof event);
-    await h.endTurn({ messages: [], success: true }, { sessionKey, runId: "other-run" });
+    await h.endTurn({ messages: [], success: true }, { sessionKey, runId: "run-ok" });
+    await h.emit({ ...nativeBase, messageId: "b".repeat(26), runId: "other-run" } as typeof event);
     expect(h.relay.publishFinalReply).not.toHaveBeenCalled();
+
+    await h.emit({ ...nativeBase, messageId: "c".repeat(26), runId: "run-ok" } as typeof event);
+    expect(h.relay.publishFinalReply).toHaveBeenCalledExactlyOnceWith({
+      schemaVersion: 1,
+      accountId: "alice-coach",
+      sessionKey,
+      to: event.to,
+      messageId: "c".repeat(26),
+    });
   });
 });

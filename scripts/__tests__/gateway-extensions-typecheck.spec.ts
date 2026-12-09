@@ -78,11 +78,28 @@ describe("gateway extensions strict TypeScript contract", () => {
     expect(violations).toEqual([]);
   });
 
+  it("keeps extension directories free of dangling tsconfig extends for Docker esbuild", () => {
+    const violations: string[] = [];
+    for (const dir of extensions) {
+      const localTsconfig = path.join(dir, "tsconfig.json");
+      if (!existsSync(localTsconfig)) continue;
+      if (path.basename(dir) === "octogee-identity-tools") {
+        violations.push(`${path.relative(REPO_ROOT, localTsconfig)} (unstripped bundled extension tsconfig)`);
+        continue;
+      }
+      const parsed = JSON.parse(readFileSync(localTsconfig, "utf8")) as { extends?: unknown };
+      if (parsed.extends !== undefined) {
+        violations.push(`${path.relative(REPO_ROOT, localTsconfig)} (dangling extends: ${String(parsed.extends)})`);
+      }
+    }
+    expect(violations).toEqual([]);
+  });
+
   it("passes strict tsc --noEmit for every gateway extension", () => {
     const tsc = resolveTscBin();
     const failures: string[] = [];
     for (const dir of extensions) {
-      const tsconfig = path.join(dir, "tsconfig.json");
+      const tsconfig = path.join(REPO_ROOT, "gateway/extension-sdk-types/tsconfigs", `${path.basename(dir)}.json`);
       expect(existsSync(tsconfig), `missing ${path.relative(REPO_ROOT, tsconfig)}`).toBe(true);
       const result = spawnSync(tsc, ["--noEmit", "--pretty", "false", "-p", tsconfig], {
         cwd: REPO_ROOT,

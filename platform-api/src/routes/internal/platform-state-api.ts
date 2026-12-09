@@ -25,6 +25,6 @@ export function createPlatformStateApiRoutes(deps: PlatformStateApiDeps): Router
   mountPlatformMattermostAdminRoutes(router, deps);
   mountPlatformGiteaAdminRoutes(router, deps);
   mountPlatformGatewayAndConfigRoutes(router, deps.store);
-  mountPlatformScheduleAndApprovalLedgerRoutes(router, deps.store);
+  mountPlatformScheduleAndApprovalLedgerRoutes(router, deps.store, deps.now);
   return router;
 }

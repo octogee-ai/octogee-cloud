@@ -1,5 +1,0 @@
-{
-  "extends": "../../../extension-sdk-types/tsconfig.extensions.base.json",
-  "include": ["*.ts"],
-  "exclude": ["vitest.config.ts", "__tests__/**", "node_modules/**"]
-}

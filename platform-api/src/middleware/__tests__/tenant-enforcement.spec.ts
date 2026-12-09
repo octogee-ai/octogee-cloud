@@ -125,6 +125,7 @@ function app(opts: {
   a.post("/internal/channel-agent-readiness/authorize", enforcement, handler);
   a.post("/internal/product-broker/list", enforcement, handler);
   a.post("/internal/computer/agent-context", enforcement, handler);
+  a.post("/internal/computer/verify-approval", enforcement, handler);
   a.get("/internal/agent-imports/github/sources", enforcement, handler);
   a.get("/internal/agent-imports/records/:importId", enforcement, handler);
   a.patch("/internal/agent-imports/identity", enforcement, handler);
@@ -1301,6 +1302,7 @@ const STILL_ON_SHARED = {
       "/internal/byok/broker-inspect",
       "/internal/product-broker/list",
       "/internal/computer/agent-context",
+      "/internal/computer/verify-approval",
     ]) {
       expect((await send(path)).status, path).toBe(403);
     }

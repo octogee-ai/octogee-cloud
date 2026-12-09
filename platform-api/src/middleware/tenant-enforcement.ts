@@ -106,6 +106,7 @@ export const SELF_SCOPED_INTERNAL_BROKER_ROUTES = new Set([
   "/internal/fleet/blob/materialization/read-url",
   "/internal/fleet/blob/materialization/manifest/read-url",
   "/internal/computer/agent-context",
+  "/internal/computer/verify-approval",
   "/internal/connectors/access-token",
   "/internal/connectors/github-project-clone-access",
   "/internal/byok/agent-usage-status",

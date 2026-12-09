@@ -1,7 +1,13 @@
 import type { OpenClawPluginApi } from "openclaw/plugin-sdk/core";
-import { vmContext, type VmBrokerOptions, type VmContext } from "./vm-client.js";
+import { verifyVmApproval, vmContext, type VmBrokerOptions, type VmContext } from "./vm-client.js";
 
-type VmConfig = Pick<VmBrokerOptions, "brokerUrl" | "tokenPath">;
+export type VmConfig = Pick<VmBrokerOptions, "brokerUrl" | "tokenPath"> & {
+  legacyReviewerGuard?: boolean;
+};
+
+type VmToolName = "computer" | "browser" | "nodes";
+const APPROVAL_ID_RE = /^[A-Za-z0-9._-]{8,128}$/u;
+
 // eslint-disable-next-line @typescript-eslint/no-unused-vars -- Ambient generic instantiation emits no unused runtime binding.
 declare const registerHook: OpenClawPluginApi["on"];
 type BeforeToolCallHook = Parameters<typeof registerHook<"before_tool_call">>[1];
@@ -37,6 +43,10 @@ interface LegacyAuthenticatedIdentity {
 
 interface LegacyBrowserRequester {
   getAuthenticatedIdentity?: () => LegacyAuthenticatedIdentity | undefined;
+}
+
+function isVmToolName(name: string): name is VmToolName {
+  return name === "computer" || name === "browser" || name === "nodes";
 }
 
 function channelOwner(
@@ -85,12 +95,11 @@ function resolveRequesterIsOwner(
   requester: PluginHookToolContext["requester"],
   browserIdentity: LegacyAuthenticatedIdentity | undefined,
   channelIdentity: boolean,
-  nativeDeviceIdentity: boolean,
   facts: VmContext,
 ): boolean {
   if (browserIdentity) return browserIdentity.userId === facts.ownerUid;
   if (channelIdentity) return channelOwner(requester, facts);
-  return nativeDeviceIdentity && requester?.senderIsOwner === true;
+  return false;
 }
 
 function requesterAuthority(context: PluginHookToolContext, facts: VmContext, signal: AbortSignal) {
@@ -117,9 +126,14 @@ function requesterAuthority(context: PluginHookToolContext, facts: VmContext, si
   };
   assertActive();
   return {
-    isOwner: resolveRequesterIsOwner(requester, browserIdentity, channelIdentity, nativeDeviceIdentity, facts),
+    isOwner: resolveRequesterIsOwner(requester, browserIdentity, channelIdentity, facts),
     assertActive,
   };
+}
+
+function readApprovalId(params: Record<string, unknown> | undefined): string | null {
+  const raw = params?.approvalId;
+  return typeof raw === "string" && APPROVAL_ID_RE.test(raw) ? raw : null;
 }
 
 export async function verifyVmApprovalReviewer(
@@ -140,42 +154,88 @@ export async function verifyVmApprovalReviewer(
   return assertActive;
 }
 
+async function authorizeViaPlatformApprovalLedger(
+  options: VmBrokerOptions,
+  facts: VmContext,
+  toolName: VmToolName,
+  params: Record<string, unknown> | undefined,
+  assertActive: () => void,
+): Promise<PluginHookBeforeToolCallResult | undefined> {
+  const approvalId = readApprovalId(params);
+  if (!approvalId) {
+    return {
+      block: true,
+      blockReason: `Another user's ${toolName} action requires an owner-approved platform VM grant (approvalId)`,
+    };
+  }
+  const decision = await verifyVmApproval({
+    ...options,
+    approvalId,
+    toolName,
+    expectedComputerInstanceId: facts.computerInstanceId,
+  });
+  assertActive();
+  if (!decision.authorized) {
+    return {
+      block: true,
+      blockReason: `VM approval rejected (${decision.reason})`,
+    };
+  }
+  if (!sameVm(facts, decision)) {
+    throw new Error("VM owner or instance changed; request approval again");
+  }
+  const current = await vmContext(options);
+  assertActive();
+  if (!sameVm(facts, current)) {
+    throw new Error("VM owner or instance changed; request approval again");
+  }
+  return undefined;
+}
+
+function buildLegacyRequireApproval(
+  options: VmBrokerOptions,
+  facts: VmContext,
+  toolName: VmToolName,
+  assertActive: () => void,
+): PluginHookBeforeToolCallResult {
+  const requireApproval: VmRequireApproval = {
+    title: "Allow computer control?",
+    description: `Another user's agent is requesting a ${toolName} action on your gateway computer. This can use a terminal and install software. Approve this action only if you trust the task.`,
+    severity: "warning",
+    allowedDecisions: ["allow-once", "deny"],
+    timeoutMs: 5 * 60_000,
+    reviewerGuard: {
+      signal: options.signal,
+      assertActive,
+      prepare: (reviewer) => verifyVmApprovalReviewer(options, facts, reviewer, assertActive),
+    },
+  };
+  return { requireApproval };
+}
+
 export function computerApprovalHook(config: VmConfig) {
   return async (
-    event: { toolName: string },
+    event: { toolName: string; params?: Record<string, unknown> },
     context: PluginHookToolContext,
   ): Promise<PluginHookBeforeToolCallResult | undefined> => {
-    if (event.toolName !== "computer" && event.toolName !== "browser" && event.toolName !== "nodes") return;
+    if (!isVmToolName(event.toolName)) return;
     try {
       if (!context.agentId || !context.runId || !context.abortSignal) {
         throw new Error("Computer control requires an active agent task");
       }
-      const options: VmBrokerOptions = { ...config, agentId: context.agentId, signal: context.abortSignal };
+      const options: VmBrokerOptions = {
+        brokerUrl: config.brokerUrl,
+        tokenPath: config.tokenPath,
+        agentId: context.agentId,
+        signal: context.abortSignal,
+      };
       const facts = await vmContext(options);
       const { isOwner, assertActive } = requesterAuthority(context, facts, options.signal);
       if (isOwner) return;
-      const requireApproval: VmRequireApproval = {
-        title: "Allow computer control?",
-        description: `Another user's agent is requesting a ${event.toolName} action on your gateway computer. This can use a terminal and install software. Approve this action only if you trust the task.`,
-        severity: "warning",
-        allowedDecisions: ["allow-once", "deny"],
-        timeoutMs: 5 * 60_000,
-        async onResolution(decision) {
-          if (decision !== "allow-once") return;
-          assertActive();
-          const current = await vmContext(options);
-          assertActive();
-          if (!sameVm(facts, current)) {
-            throw new Error("VM owner or instance changed; request approval again");
-          }
-        },
-        reviewerGuard: {
-          signal: options.signal,
-          assertActive,
-          prepare: (reviewer) => verifyVmApprovalReviewer(options, facts, reviewer, assertActive),
-        },
-      };
-      return { requireApproval };
+      if (config.legacyReviewerGuard === true) {
+        return buildLegacyRequireApproval(options, facts, event.toolName, assertActive);
+      }
+      return await authorizeViaPlatformApprovalLedger(options, facts, event.toolName, event.params, assertActive);
     } catch (error) {
       return { block: true, blockReason: error instanceof Error ? error.message : "VM authorization failed" };
     }

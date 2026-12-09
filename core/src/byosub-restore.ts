@@ -446,7 +446,44 @@ function resetPersistedSessions(
 const SESSION_SCRUB_BUSY_TIMEOUT_MS = 30_000;
 const MAX_RPC_SESSION_PAGES = 100;
 
-export type SessionScrubGatewayRpc = Pick<GatewayRpcClient, "sessionsList" | "sessionsReset">;
+export interface SessionScrubPatchParams {
+  key: string;
+  model: null;
+  execHost: null;
+  execSecurity: null;
+  execAsk: null;
+  execNode: null;
+  elevatedLevel: null;
+}
+
+export type SessionScrubGatewayRpc = Pick<GatewayRpcClient, "sessionsList" | "sessionsReset"> & {
+  sessionsPatch?: (params: SessionScrubPatchParams) => Promise<unknown>;
+  request?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+};
+
+async function clearSessionOverridesViaRpc(
+  rpc: SessionScrubGatewayRpc,
+  key: string,
+): Promise<void> {
+  const patch: SessionScrubPatchParams = {
+    key,
+    model: null,
+    execHost: null,
+    execSecurity: null,
+    execAsk: null,
+    execNode: null,
+    elevatedLevel: null,
+  };
+  if (rpc.sessionsPatch) {
+    await rpc.sessionsPatch(patch);
+    return;
+  }
+  if (rpc.request) {
+    await rpc.request("sessions.patch", { ...patch });
+    return;
+  }
+  throw new Error("user oauth purge: gateway RPC must provide sessionsPatch or request for sessions.patch");
+}
 
 function sessionSummaryNeedsReset(
   summary: Record<string, unknown>,
@@ -475,6 +512,7 @@ async function scrubUnsafeAgentSessionsViaRpc(
 ): Promise<number> {
   const resetKeys = new Set<string>();
   let offset: number | undefined;
+  let completed = false;
   for (let page = 0; page < MAX_RPC_SESSION_PAGES; page += 1) {
     const listed = await rpc.sessionsList({
       agentId,
@@ -493,13 +531,21 @@ async function scrubUnsafeAgentSessionsViaRpc(
           allowedProviderIds,
         )
       ) continue;
+      await clearSessionOverridesViaRpc(rpc, session.key);
       await rpc.sessionsReset({ key: session.key, agentId, reason: "reset" });
       resetKeys.add(session.key);
     }
-    if (!listed.hasMore || typeof listed.nextOffset !== "number" || listed.nextOffset <= (offset ?? 0)) {
+    if (!listed.hasMore) {
+      completed = true;
       break;
     }
+    if (typeof listed.nextOffset !== "number" || listed.nextOffset <= (offset ?? 0)) {
+      throw new Error(`user oauth purge: sessions.list pagination stalled for ${agentId}`);
+    }
     offset = listed.nextOffset;
+  }
+  if (!completed) {
+    throw new Error(`user oauth purge: sessions.list exceeded ${MAX_RPC_SESSION_PAGES} pages for ${agentId}`);
   }
   return resetKeys.size;
 }
