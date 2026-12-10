@@ -8,6 +8,8 @@ import {
   workspaceRepoName,
   systemConfigRepoName,
   projectRepoName,
+  giteaUsername,
+  giteaGatewayUsername,
   gatewayKeyOwnerId,
   gatewayKeyTitle,
   isManagedGatewayKeyTitle,
@@ -34,6 +36,12 @@ describe("gitea-naming", () => {
     expect(projectRepoName("landing")).toBe("landing");
     expect(projectRepoName("landing")).not.toMatch(/^acme-/);
     expect(projectRepoName("landing")).not.toContain("-proj-");
+  });
+
+  it("separates the human ws-<slug> account from the gateway gw-<slug> machine account", () => {
+    expect(giteaUsername("acme")).toBe("ws-acme");
+    expect(giteaGatewayUsername("acme")).toBe("gw-acme");
+    expect(giteaGatewayUsername("acme")).not.toBe(giteaUsername("acme"));
   });
 });
 

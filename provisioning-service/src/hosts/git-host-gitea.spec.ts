@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { giteaNaming } from "@octogee/core/git-host";
-import { gatewayKeyOwnerId, gatewayKeyTitle, giteaUsername, publicKeyIdentity, systemConfigRepoName, workspaceRepoName } from "@octogee/core/gitea-naming";
+import { gatewayKeyOwnerId, gatewayKeyTitle, giteaGatewayUsername, giteaUsername, publicKeyIdentity, systemConfigRepoName, workspaceRepoName } from "@octogee/core/gitea-naming";
 import { placeholderEmail } from "@octogee/core/placeholder-email";
 import { PROJECT_AGENT_REPO } from "@octogee/shared/types/project";
 
@@ -31,8 +31,9 @@ describe("Gitea git host adapter", () => {
     const { owner } = await host.ensureOwner({ slug: "lin" }, signal());
     expect(owner).toBe(giteaNaming.owner("lin"));
     expect(api.accounts.get(giteaUsername("lin"))).toEqual({ email: placeholderEmail("lin"), visibility: "private" });
+    expect(api.accounts.get(giteaGatewayUsername("lin"))).toEqual({ email: placeholderEmail(giteaGatewayUsername("lin")), visibility: "private" });
     expect(api.organizations.has("lin")).toBe(true);
-    expect([...api.teams.values()]).toEqual([{ org: "lin", name: "builders", members: new Set([giteaUsername("lin")]) }]);
+    expect([...api.teams.values()]).toEqual([{ org: "lin", name: "builders", members: new Set([giteaUsername("lin"), giteaGatewayUsername("lin")]) }]);
 
     const workspace = await host.ensureRepository({ owner, kind: "workspace" }, signal());
     const agents = await host.ensureRepository({ owner, kind: "project-coaches" }, signal());
@@ -69,9 +70,9 @@ describe("Gitea git host adapter", () => {
 
     const owners = await Promise.all([1, 2].map(() => host.ensureOwner({ slug: "lin" }, signal())));
     expect(owners).toEqual([{ owner: "lin" }, { owner: "lin" }]);
-    expect(api.accounts.size).toBe(1);
+    expect(api.accounts.size).toBe(2);
     expect(api.organizations.size).toBe(1);
-    expect(api.count("POST", /^\/admin\/users$/)).toBe(2);
+    expect(api.count("POST", /^\/admin\/users$/)).toBeGreaterThanOrEqual(2);
     expect(api.count("POST", /^\/orgs$/)).toBeGreaterThanOrEqual(2);
 
     api.racingDuplicateCreates = 1;

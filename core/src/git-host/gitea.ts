@@ -5,6 +5,7 @@ import { PROJECT_AGENT_REPO } from "@octogee/shared/types/project";
 import {
   GATEWAY_KEY_TITLE,
   gatewayKeyTitle as ownerGatewayKeyTitle,
+  giteaGatewayUsername,
   giteaUsername,
   isManagedGatewayKeyTitle,
   publicKeyIdentity,
@@ -323,20 +324,20 @@ async function restoreUserKeys(
   }
 }
 
-async function ensureBuildersTeam(api: GiteaAdmin, slug: string): Promise<number> {
+async function ensureBuildersTeam(api: GiteaAdmin, slug: string, signal?: AbortSignal): Promise<number> {
   const created = await api.request("POST", `/orgs/${slug}/teams`, {
     name: BUILDERS_TEAM,
     permission: "write",
     includes_all_repositories: true,
     can_create_org_repo: false,
     units: ["repo.code", "repo.issues", "repo.pulls", "repo.releases", "repo.wiki"],
-  });
+  }, signal);
   if (ok(created.status)) {
     return (created.json as { id: number }).id;
   }
   if (created.status !== 422) fail("create-team", created);
 
-  const list = await api.request("GET", `/orgs/${slug}/teams`);
+  const list = await api.request("GET", `/orgs/${slug}/teams`, undefined, signal);
   if (!ok(list.status)) fail("list-teams", list);
   const existing = (list.json as Array<{ id: number; name: string }>).find(
     (t) => t.name === BUILDERS_TEAM,
@@ -345,6 +346,47 @@ async function ensureBuildersTeam(api: GiteaAdmin, slug: string): Promise<number
     throw new Error(`gitea-admin: '${BUILDERS_TEAM}' team missing after 422 for ${slug}`);
   }
   return existing.id;
+}
+
+async function findOrEnsureBuildersTeam(api: GiteaAdmin, slug: string, signal?: AbortSignal): Promise<number> {
+  const list = await api.request("GET", `/orgs/${slug}/teams`, undefined, signal);
+  if (!ok(list.status)) fail("list-teams", list);
+  const existing = Array.isArray(list.json)
+    ? (list.json as Array<{ id: number; name: string }>).find((t) => t.name === BUILDERS_TEAM)
+    : undefined;
+  if (existing) return existing.id;
+  return ensureBuildersTeam(api, slug, signal);
+}
+
+interface EnsureGatewayUserResult {
+  existingUser: GiteaUserRecord | null;
+  conflict: boolean;
+}
+
+async function createGatewayUserIfMissing(
+  api: GiteaAdmin,
+  workspaceSlug: string,
+  signal?: AbortSignal,
+): Promise<EnsureGatewayUserResult> {
+  const gatewayUser = giteaGatewayUsername(workspaceSlug);
+  const existing = await api.request("GET", `/users/${gatewayUser}`, undefined, signal);
+  if (ok(existing.status)) {
+    return { existingUser: (existing.json as GiteaUserRecord | null) ?? {}, conflict: false };
+  }
+  if (existing.status !== 404) fail("check-gateway-user", existing);
+
+  const created = await api.request("POST", "/admin/users", {
+    username: gatewayUser,
+    email: placeholderEmail(gatewayUser),
+    password: randomBytes(32).toString("hex"),
+    must_change_password: false,
+    visibility: "private",
+  }, signal);
+  if (!ok(created.status, [409, 422])) fail("create-gateway-user", created);
+  return {
+    existingUser: null,
+    conflict: created.status === 409 || created.status === 422,
+  };
 }
 
 function keysReplacedByOwner(
@@ -453,6 +495,10 @@ async function ensureWorkspaceOwner(api: GiteaAdmin, workspaceSlug: string): Pro
 
   const member = await api.request("PUT", `/teams/${teamId}/members/${giteaUsername(workspaceSlug)}`);
   if (!ok(member.status, [204])) fail("add-member", member);
+
+  await createGatewayUserIfMissing(api, workspaceSlug);
+  const gatewayMember = await api.request("PUT", `/teams/${teamId}/members/${giteaGatewayUsername(workspaceSlug)}`);
+  if (!ok(gatewayMember.status, [204])) fail("add-gateway-member", gatewayMember);
 }
 
 async function setRepoArchived(api: GiteaAdmin, ref: GitRepoRef, archived: boolean): Promise<void> {
@@ -481,10 +527,11 @@ async function eraseWorkspaceOwner(
   await tolerantDelete(api, `/orgs/${owner}`, `org ${owner}`, `deleteOrg ${owner}`);
   const username = giteaUsername(workspaceSlug);
   await tolerantDelete(api, `/admin/users/${username}`, `user ${username}`, `deleteGiteaUser ${username}`);
+  const gatewayUser = giteaGatewayUsername(workspaceSlug);
+  await tolerantDelete(api, `/admin/users/${gatewayUser}`, `user ${gatewayUser}`, `deleteGiteaUser ${gatewayUser}`);
 }
 
-async function blockGiteaSignIn(api: GiteaAdmin, workspaceSlug: string): Promise<void> {
-  const username = giteaUsername(workspaceSlug);
+async function blockGiteaUserSignIn(api: GiteaAdmin, username: string): Promise<void> {
   const updated = await api.request("PATCH", `/admin/users/${username}`, {
     login_name: username,
     source_id: 0,
@@ -496,6 +543,11 @@ async function blockGiteaSignIn(api: GiteaAdmin, workspaceSlug: string): Promise
   }
   if (!ok(updated.status)) fail("block-sign-in", updated);
   api.log(`[gitea] user ${username} prohibited from signing in`);
+}
+
+async function blockGiteaSignIn(api: GiteaAdmin, workspaceSlug: string): Promise<void> {
+  await blockGiteaUserSignIn(api, giteaUsername(workspaceSlug));
+  await blockGiteaUserSignIn(api, giteaGatewayUsername(workspaceSlug));
 }
 
 const DEFAULT_HTTP_TOKEN_TTL_MS = 5 * 60_000;
@@ -580,6 +632,46 @@ async function pruneExpiredManagedHttpTokens(
   return true;
 }
 
+async function ensureGatewayUserInBuildersTeam(
+  api: GiteaAdmin,
+  workspaceSlug: string,
+  gatewayUser: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const teamId = await findOrEnsureBuildersTeam(api, workspaceSlug, signal);
+  const member = await api.request("PUT", `/teams/${teamId}/members/${gatewayUser}`, undefined, signal);
+  if (!ok(member.status, [204])) fail("add-gateway-member", member);
+}
+
+async function ensureGatewayUserEligibleForHttpToken(
+  api: GiteaAdmin,
+  workspaceSlug: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  await assertUserEligibleForHttpToken(api, giteaUsername(workspaceSlug), signal);
+
+  const gatewayUser = giteaGatewayUsername(workspaceSlug);
+  const ensured = await createGatewayUserIfMissing(api, workspaceSlug, signal);
+  if (ensured.existingUser !== null) {
+    if (ensured.existingUser.prohibit_login === true) {
+      throw new Error(`gitea-admin issue-http-token refused: user ${gatewayUser} is prohibited from signing in`);
+    }
+    const memberCheck = await api.request("GET", `/orgs/${workspaceSlug}/members/${gatewayUser}`, undefined, signal);
+    if (memberCheck.status === 404) {
+      await ensureGatewayUserInBuildersTeam(api, workspaceSlug, gatewayUser, signal);
+    } else if (!ok(memberCheck.status, [204])) {
+      fail("check-gateway-member", memberCheck);
+    }
+    return gatewayUser;
+  }
+
+  if (ensured.conflict) {
+    await assertUserEligibleForHttpToken(api, gatewayUser, signal);
+  }
+  await ensureGatewayUserInBuildersTeam(api, workspaceSlug, gatewayUser, signal);
+  return gatewayUser;
+}
+
 async function issueWorkspaceHttpToken(
   api: GiteaAdmin,
   workspaceSlug: string,
@@ -589,7 +681,6 @@ async function issueWorkspaceHttpToken(
     throw new Error(`Invalid gatewayId for Gitea HTTP token issuance: ${opts.gatewayId}`);
   }
   const authHeaders = resolveTokenEndpointBasicAuth(api);
-  const username = giteaUsername(workspaceSlug);
   const now = opts.now ?? Date.now();
   const expiresAt = now + clampHttpTokenTtl(opts.ttlMs);
   const gwHash = createHash("sha256").update(opts.gatewayId).digest("hex").slice(0, 12);
@@ -597,7 +688,7 @@ async function issueWorkspaceHttpToken(
   const tokenName = `octogee-http-${gwHash}-exp-${expiresAt}-${nonce}`;
   const scopes = opts.scopes && opts.scopes.length > 0 ? [...opts.scopes] : ["write:repository"];
 
-  await assertUserEligibleForHttpToken(api, username, opts.signal);
+  const username = await ensureGatewayUserEligibleForHttpToken(api, workspaceSlug, opts.signal);
 
   const pruned = await pruneExpiredManagedHttpTokens(api, username, now, authHeaders, opts.signal);
   if (!pruned) {
