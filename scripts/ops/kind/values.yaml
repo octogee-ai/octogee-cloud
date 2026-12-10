@@ -1,5 +1,6 @@
 # Values for the platform on a local kind cluster, in namespace octogee-local.
-# kind-install.sh layers the image references over this file.
+# kind-install.sh layers the image references and the provisioning service
+# over this file.
 global:
   ingressClassName: ""
   nodeSelector: {}

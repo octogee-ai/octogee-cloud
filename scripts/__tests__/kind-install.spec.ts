@@ -8,7 +8,7 @@ import { createStubHost, REPO_ROOT, type StubHost } from "./deploy/stub-host";
 
 const SCRIPT = join(REPO_ROOT, "scripts/ops/kind-install.sh");
 const REGISTRY = "ghcr.io/octogee-ai/octogee-cloud";
-const IMAGES = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "gateway-router", "mattermost-callback-router", "octogee-gateway"];
+const IMAGES = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "gateway-router", "mattermost-callback-router", "octogee-gateway", "provisioning-service"];
 const AMD64_IMAGES = [...IMAGES, "octogee-gateway-builder"];
 const PUBLISHED = "b".repeat(40);
 const CHECKOUT = "c".repeat(40);
@@ -127,7 +127,7 @@ describe("kind-install.sh", () => {
     expect(json("digests.json").images["glm-controller"]).toBe(`sha256:${"3".repeat(64)}`);
     const values = json("images.yaml");
     expect(values["glm-controller"].image.digest).toBe(`sha256:${"3".repeat(64)}`);
-    expect(values["glm-controller"].platformRelease.builderImageTag).toBe(`ccccccc@sha256:${"a".repeat(64)}`);
+    expect(values["glm-controller"].platformRelease.builderImageTag).toBe(`ccccccc@sha256:${"b".repeat(64)}`);
     expect(values["gateway-edge"].router.image).toEqual({ repository: "localhost:5001/octogee/gateway-router", tag: "ccccccc", digest: `sha256:${"7".repeat(64)}` });
     expect(values.mattermostCallbackRouter.image).toEqual({ repository: "localhost:5001/octogee/mattermost-callback-router", tag: "ccccccc", digest: `sha256:${"8".repeat(64)}` });
     expect(values.global).toBeUndefined();
@@ -139,7 +139,7 @@ describe("kind-install.sh", () => {
     expect(result.status, result.stderr).toBe(0);
     expect(copies().sort()).toEqual(extra.map((name, index) =>
       `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:ccccccc ${REGISTRY}/${name}@sha256:${(index + 3).toString(16).repeat(64)}`).sort());
-    expect(json("images.yaml").global.computer.bridge.image).toEqual({ repository: "localhost:5001/octogee/vm-bridge", tag: "ccccccc", digest: `sha256:${"a".repeat(64)}` });
+    expect(json("images.yaml").global.computer.bridge.image).toEqual({ repository: "localhost:5001/octogee/vm-bridge", tag: "ccccccc", digest: `sha256:${"b".repeat(64)}` });
   });
 
   it("copies the npm cache proxy image only when asked, and points the proxy at it", () => {
@@ -147,8 +147,8 @@ describe("kind-install.sh", () => {
     const result = run(["up", "--pull", `--manifest=${manifest(CHECKOUT, extra)}`, `--images=${extra.join(",")}`], "x86_64");
     expect(result.status, result.stderr).toBe(0);
     expect(copies()).toContain(
-      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/npm-cache-proxy:ccccccc ${REGISTRY}/npm-cache-proxy@sha256:${"a".repeat(64)}`);
-    expect(json("images.yaml").npmCacheProxy).toEqual({ image: { repository: "localhost:5001/octogee/npm-cache-proxy", tag: "ccccccc", digest: `sha256:${"a".repeat(64)}` } });
+      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/npm-cache-proxy:ccccccc ${REGISTRY}/npm-cache-proxy@sha256:${"b".repeat(64)}`);
+    expect(json("images.yaml").npmCacheProxy).toEqual({ image: { repository: "localhost:5001/octogee/npm-cache-proxy", tag: "ccccccc", digest: `sha256:${"b".repeat(64)}` } });
   });
 
   it("refuses the isolated gateway image on an arm64 host before copying any image", () => {
@@ -169,7 +169,7 @@ describe("kind-install.sh", () => {
   it("refuses a manifest missing a selected digest before copying any image", () => {
     const result = run(["up", "--pull", `--manifest=${manifest(CHECKOUT, IMAGES.slice(0, -1))}`]);
     expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("octogee-gateway has no valid linux/arm64 digest");
+    expect(result.stderr).toContain("provisioning-service has no valid linux/arm64 digest");
     expect(inspected()).toEqual([]);
     expect(copies()).toEqual([]);
   });
@@ -197,6 +197,38 @@ describe("kind-install.sh", () => {
     expect(json("images.yaml").llmBroker).toEqual({
       image: { repository: "localhost:5001/octogee/llm-broker", tag: "bbbbbbb", digest: ARM64 },
     });
+  });
+
+  it("runs the provisioning service from its own image, with its own database and Secrets", () => {
+    expect(run(["up", "--pull", `--sha=${PUBLISHED}`]).status).toBe(0);
+    const values = json("images.yaml");
+    expect(values.provisioningService).toEqual({
+      enabled: true,
+      replicas: 1,
+      image: { repository: "localhost:5001/octogee/provisioning-service", tag: "bbbbbbb", digest: ARM64 },
+    });
+    const callers = { url: "http://provisioning-service.octogee-local.svc.cluster.local:8080" };
+    expect(values["glm-controller"].provisioningService).toEqual(callers);
+    expect(values["octogee-api"].provisioningService).toEqual(callers);
+    const calls = host.calls();
+    const database = calls.find(call => call.includes(" create secret generic provisioning-service-postgres "));
+    for (const literal of ["host=postgres", "database=octogee_provisioning", "user=provisioning_service", "sslmode=disable"]) {
+      expect(database).toContain(`--from-literal=${literal} `);
+    }
+    expect(calls.some(call => call.includes(" create secret generic provisioning-service-credential-key --from-literal=key="))).toBe(true);
+    const created = calls.findIndex(call => call.includes("exec -i statefulset/postgres -- psql -U postgres -d postgres "));
+    const installed = calls.findIndex(call => call.startsWith("helm ") && call.includes(" upgrade --install octogee "));
+    expect(created).toBeGreaterThan(-1);
+    expect(created).toBeLessThan(installed);
+    expect(calls.some(call => call.endsWith("rollout status deployment/provisioning-service --timeout=10m"))).toBe(true);
+  });
+
+  it("refuses to install without the provisioning service image", () => {
+    const without = IMAGES.filter(name => name !== "provisioning-service");
+    const result = run(["up", "--pull", `--sha=${PUBLISHED}`, `--images=${without.join(",")}`]);
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain("No image was built or copied for provisioning-service");
+    expect(host.calls().filter(call => call.startsWith("helm "))).toEqual([]);
   });
 
   it("stores the operator's provider keys in Secrets without putting them on a command line", () => {
