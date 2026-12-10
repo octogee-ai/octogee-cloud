@@ -3231,7 +3231,7 @@ async function resumeAssignedIsolatedRuntime(ctx: BrokerCtx, slug: string): Prom
     cron: { enabled: asRecord(desired.cron)?.enabled ?? true },
     ...(talk ? { talk: { agentId: talk.agentId ?? null } } : {}),
     channels,
-  }) }, { rpc: ctx.rpc, cache: ctx.configCache, log: ctx.log });
+  }) }, { rpc: convergedConfigRpc(ctx), cache: ctx.configCache, log: ctx.log });
   await setUserChannelsRunning(ctx.rpc, slug, true);
   await enableSystemConfigWatch(OPENCLAW_DIR, slug);
   await removeActivationManifest(OPENCLAW_DIR, slug);

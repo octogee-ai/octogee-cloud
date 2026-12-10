@@ -112,6 +112,167 @@ it("reconciles a returning declaration and restores its scratch without duplicat
   expect(destination.call.mock.calls.map(([method]) => method)).not.toContain("cron.scratch.set");
 });
 
+it("transitions pre-cutover dormant declarations to active with full delivery, explicit enabled, and failureAlert reconciliation", async () => {
+  let accountEnabled = false;
+  const store: Job[] = [];
+  const scratch = new Map<string, string>();
+  let nextId = 1;
+  const call = vi.fn(async (method: string, params: Record<string, unknown>): Promise<unknown> => {
+    if (method === "cron.list") return { jobs: store.map(j => structuredClone(j)), total: store.length, offset: 0, limit: 200, hasMore: false, nextOffset: null };
+    if (method === "cron.scratch.get") {
+      const content = scratch.get(String(params.id));
+      return { scratch: content === undefined ? null : { content, revision: 1 } };
+    }
+    if (method === "cron.scratch.set") {
+      scratch.set(String(params.id), String(params.content));
+      return { ok: true };
+    }
+    if (method === "cron.update") {
+      const job = store.find(j => j.id === params.id)!;
+      const patch = params.patch as Record<string, unknown>;
+      for (const [k, v] of Object.entries(patch)) {
+        if (k === "failureAlert" && v === null) delete job.failureAlert;
+        else job[k] = structuredClone(v);
+      }
+      return structuredClone(job);
+    }
+    if (method === "cron.add") {
+      const delivery = params.delivery as { mode?: string; channel?: string; accountId?: string } | undefined;
+      const failureAlert = params.failureAlert as { mode?: string; channel?: string } | false | undefined;
+      if (!accountEnabled && delivery?.mode === "announce" && delivery.accountId === "alice-coach") {
+        throw new OpenclawWireError("rpc-error", 'invalid cron.add params: delivery.accountId: account "alice-coach" is disabled for channel mattermost');
+      }
+      if (!accountEnabled && failureAlert && failureAlert.mode !== "webhook" && failureAlert.channel === "mattermost") {
+        throw new OpenclawWireError("rpc-error", "invalid cron.add params: failureAlert.channel is not configured: mattermost");
+      }
+      const existing = store.find(j => j.agentId === params.agentId && j.declarationKey === params.declarationKey);
+      if (existing) {
+        // Mirror OpenClaw 2026.12.7 applyDeclarativeJobSpec:
+        // updates delivery; updates enabled ONLY when explicitly boolean; does NOT update failureAlert.
+        existing.delivery = structuredClone(params.delivery);
+        if (Object.hasOwn(params, "enabled") && typeof params.enabled === "boolean") {
+          existing.enabled = params.enabled;
+        }
+        return { created: false, job: structuredClone(existing) };
+      }
+      const created = { ...structuredClone(params), id: `job-${nextId++}`, effectiveAgentId: params.agentId, state: {} };
+      store.push(created);
+      return { created: true, job: structuredClone(created) };
+    }
+    throw new Error(`unexpected ${method}`);
+  });
+
+  const announceDelivery = { mode: "announce", channel: "mattermost", accountId: "alice-coach", to: "channel:abc" };
+  const announceAlert = { mode: "announce", channel: "mattermost", to: "channel:abc", after: 2 };
+  const originals: ScheduleRecord[] = [
+    {
+      sourceJobId: "with-scratch", agentId: ALICE, scratch: "checkpoint-1",
+      job: { ...listedJob("with-scratch", { declarationKey: `octogee:coach-monitor:${ALICE}`, enabled: true, delivery: announceDelivery, failureAlert: announceAlert }) },
+    },
+    {
+      sourceJobId: "no-scratch-enabled", agentId: ALICE, scratch: null,
+      job: { ...listedJob("no-scratch-enabled", { declarationKey: `octogee:owner-automation:${ALICE}:morning`, enabled: true, delivery: announceDelivery, failureAlert: announceAlert }) },
+    },
+    {
+      sourceJobId: "no-scratch-omitted-enabled", agentId: ALICE, scratch: null,
+      job: (() => {
+        const j = listedJob("no-scratch-omitted-enabled", { declarationKey: `octogee:owner-automation:${ALICE}:omitted`, delivery: announceDelivery });
+        delete j.enabled;
+        return j;
+      })(),
+    },
+    {
+      sourceJobId: "intentionally-disabled-scratch", agentId: ALICE, scratch: "paused-state",
+      job: { ...listedJob("intentionally-disabled-scratch", { declarationKey: `octogee:owner-automation:${ALICE}:paused-scratch`, enabled: false, delivery: announceDelivery, failureAlert: announceAlert }) },
+    },
+    {
+      sourceJobId: "intentionally-disabled-no-scratch", agentId: ALICE, scratch: null,
+      job: { ...listedJob("intentionally-disabled-no-scratch", { declarationKey: `octogee:owner-automation:${ALICE}:paused-noscratch`, enabled: false, delivery: announceDelivery }) },
+    },
+  ];
+
+  // Step 1: Pre-cutover dormant staging while Mattermost account is disabled.
+  const dormantStaged = originals.map(rec => {
+    const job = { ...rec.job, enabled: false, delivery: { mode: "none" } };
+    delete job.failureAlert;
+    return { ...rec, job };
+  });
+  await expect(restoreSchedules(call, ALICE_AGENTS, dormantStaged, vi.fn(), { reconcileDeclarations: true })).resolves.toEqual({
+    created: 5, existing: 0, failed: [],
+  });
+  expect(store.every(j => j.enabled === false && (j.delivery as { mode: string }).mode === "none")).toBe(true);
+  expect(scratch.get("job-1")).toBe("checkpoint-1");
+  expect(scratch.get("job-4")).toBe("paused-state");
+
+  // Step 2: Release target ingress flips Mattermost account to enabled: true, then post-cutover restore runs with full originals.
+  accountEnabled = true;
+  await expect(restoreSchedules(call, ALICE_AGENTS, originals, vi.fn(), { reconcileDeclarations: true })).resolves.toEqual({
+    created: 0, existing: 5, failed: [],
+  });
+
+  expect(store.map(j => ({
+    key: j.declarationKey,
+    enabled: j.enabled,
+    delivery: j.delivery,
+    failureAlert: j.failureAlert,
+  }))).toEqual([
+    { key: `octogee:coach-monitor:${ALICE}`, enabled: true, delivery: announceDelivery, failureAlert: announceAlert },
+    { key: `octogee:owner-automation:${ALICE}:morning`, enabled: true, delivery: announceDelivery, failureAlert: announceAlert },
+    { key: `octogee:owner-automation:${ALICE}:omitted`, enabled: true, delivery: announceDelivery, failureAlert: undefined },
+    { key: `octogee:owner-automation:${ALICE}:paused-scratch`, enabled: false, delivery: announceDelivery, failureAlert: announceAlert },
+    { key: `octogee:owner-automation:${ALICE}:paused-noscratch`, enabled: false, delivery: announceDelivery, failureAlert: undefined },
+  ]);
+});
+
+it("retries cron.add briefly when reconcileDeclarations hits a transient disabled-channel config-reload window", async () => {
+  const declarationKey = `octogee:coach-monitor:${ALICE}`;
+  const destination = fakeGateway([], { reconcileDeclaration: true });
+  let attempts = 0;
+  const call = vi.fn(async (method: string, params: Record<string, unknown>) => {
+    if (method === "cron.add" && ++attempts <= 2) {
+      throw new OpenclawWireError(
+        "rpc-error",
+        attempts === 1
+          ? 'invalid cron.add params: delivery.accountId: account "alice-coach" is disabled for channel mattermost'
+          : "invalid cron.add params: delivery.channel is not configured: mattermost",
+      );
+    }
+    return destination.call(method, params);
+  });
+  const record: ScheduleRecord = {
+    sourceJobId: "monitor-1", agentId: ALICE, scratch: null,
+    job: listedJob("monitor-1", { declarationKey }),
+  };
+  const log = vi.fn();
+
+  await expect(restoreSchedules(call, ALICE_AGENTS, [record], log, {
+    reconcileDeclarations: true,
+    disabledAccountRetryAttempts: 4,
+    disabledAccountRetryDelayMs: 0,
+  })).resolves.toEqual({ created: 1, existing: 0, failed: [] });
+  expect(attempts).toBe(3);
+  expect(log).toHaveBeenCalledWith(expect.stringContaining("disabled channel reload window"));
+
+  // Exhausting bounded retries reports failure cleanly without infinite looping.
+  const alwaysDisabled = vi.fn(async (method: string, params: Record<string, unknown>) => {
+    if (method === "cron.add") {
+      throw new OpenclawWireError("rpc-error", 'invalid cron.add params: delivery.accountId: account "alice-coach" is disabled for channel mattermost');
+    }
+    return destination.call(method, params);
+  });
+  const failed = await restoreSchedules(alwaysDisabled, ALICE_AGENTS, [record], vi.fn(), {
+    reconcileDeclarations: true,
+    disabledAccountRetryAttempts: 2,
+    disabledAccountRetryDelayMs: 0,
+  });
+  expect(failed.failed).toEqual([expect.objectContaining({
+    sourceJobId: "monitor-1",
+    error: expect.stringContaining('account "alice-coach" is disabled for channel mattermost'),
+    retryable: false,
+  })]);
+  expect(alwaysDisabled.mock.calls.filter(([m]) => m === "cron.add")).toHaveLength(2);
+});
+
 describe("schedule snapshot", () => {
   it("records only the user's agents' jobs and leaves every other job running", async () => {
     const gateway = fakeGateway([

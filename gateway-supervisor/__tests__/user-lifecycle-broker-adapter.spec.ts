@@ -750,8 +750,9 @@ describe("Isolated target runtime enablement", () => {
     patchMocks.applyConfigPatch.mockClear();
     patchMocks.applyConfigPatch.mockImplementationOnce(realApplyConfigPatch);
     mocks.removeActivationManifest.mockReset().mockResolvedValue(undefined);
+    const configPatch = vi.fn(async (patch: object) => { current = mergePatch(current, patch) as typeof current; return { ok: true }; });
     const rpc = mkGatewayRpc({ configGet: vi.fn(async () => configSnapshot(current)),
-      configPatch: vi.fn(async patch => { current = mergePatch(current, patch) as typeof current; return { ok: true }; }),
+      configPatch, configPatchAndWaitForChange: configPatch,
     });
     const adapter = buildBrokeredLifecycleAdapter({ client: mkClient({
       uidForSlug: vi.fn(async () => "uid-alice"),
@@ -771,6 +772,7 @@ describe("Isolated target runtime enablement", () => {
           mattermost: { enabled: true, accounts: { "alice-coach": { enabled: true, botToken: "live-token" } } },
           slack: { enabled: true, accounts: { primary: { enabled: true, appToken: "live-token" }, paused: { enabled: false } } },
         });
+        expect(rpc.configPatchAndWaitForChange).toHaveBeenCalled();
         expect(rpc.channelsStart).toHaveBeenCalledWith({ channel: "mattermost", accountId: "alice-coach" });
         expect(isSystemConfigWatchDisabled(testRuntime.dir, "alice")).toBe(false);
         expect(mocks.removeActivationManifest).toHaveBeenCalledWith(testRuntime.dir, "alice");
@@ -877,13 +879,14 @@ describe("Isolated target runtime enablement", () => {
     });
     mocks.removeActivationManifest.mockReset().mockResolvedValue(undefined);
     const channelEnabledTransitions: boolean[] = [];
+    const configPatch = vi.fn(async (patch: object) => {
+      current = mergePatch(current, patch) as typeof current;
+      channelEnabledTransitions.push(current.channels.mattermost.enabled);
+      return { ok: true };
+    });
     const rpc = mkGatewayRpc({
       configGet: vi.fn(async () => configSnapshot(structuredClone(current))),
-      configPatch: vi.fn(async (patch) => {
-        current = mergePatch(current, patch) as typeof current;
-        channelEnabledTransitions.push(current.channels.mattermost.enabled);
-        return { ok: true };
-      }),
+      configPatch, configPatchAndWaitForChange: configPatch,
       degradedSecretsStatus: vi.fn(async () => []),
       secretsReload: vi.fn(async () => ({ ok: true, warningCount: 0 })),
     });
@@ -968,12 +971,13 @@ describe("Isolated target runtime enablement", () => {
       secretContractChanged: true,
     });
     mocks.removeActivationManifest.mockReset().mockResolvedValue(undefined);
+    const configPatch = vi.fn(async (patch: object) => {
+      current = mergePatch(current, patch) as typeof current;
+      return { ok: true };
+    });
     const rpc = mkGatewayRpc({
       configGet: vi.fn(async () => configSnapshot(structuredClone(current))),
-      configPatch: vi.fn(async (patch) => {
-        current = mergePatch(current, patch) as typeof current;
-        return { ok: true };
-      }),
+      configPatch, configPatchAndWaitForChange: configPatch,
       degradedSecretsStatus: vi.fn(async () => []),
       secretsReload: vi.fn(async () => ({ ok: true, warningCount: 0 })),
     });
