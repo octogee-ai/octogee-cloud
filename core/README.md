@@ -18,13 +18,13 @@ It holds:
 
 | Area | Modules | What it is |
 | --- | --- | --- |
-| Platform state | `platform-state/`, `platform-state/postgres/` | `PlatformStateStore`: users, gateways, assignments, operations, the operations journal and platform configuration in PostgreSQL, with the schema migrations |
-| Secrets | `secret-store`, `postgres-secret-store`, `secret-manager`, `encryptor`, `cloud-kms-encryptor` | The `SecretStore` the platform writes the secrets it creates to: encrypted rows in PostgreSQL under a root key, or Google Secret Manager |
-| Chat and git hosts | `channel-host/`, `mattermost/`, `git-host/` | The `ChannelHost` and `GitHost` interfaces, with their Mattermost and Gitea adapters |
-| Identity | `identity-provider`, `operator-token`, `user-identity-provider` | Operator sign-in with Google ID tokens or operator-key tokens, and the interface a product implements for user sign-in |
-| Admin API | `admin-fleet-router`, `admin-user-router`, `admin-user-directory-router`, `admin-sizing-profile-router`, `admin-shared-pool-router`, `admin-vm-router`, `admin-logs-router` | The Express routers behind the fleet controller's `/api/admin` |
-| Agent stores | `agent-store-*`, `agent-postgres` | Each agent's own PostgreSQL store: credentials, inventory, recovery and reset |
-| Fleet operations | `fleet-migration*`, `fleet-state`, `fleet-signature`, `gateway-rpc`, `gateway-*`, `scheduler-custody` | Moving users between gateways, signed calls between the fleet controller and gateways, gateway releases and restarts |
+| Platform state | `platform-state/`, `platform-state/postgres/` | `PlatformStateStore`: users, gateways, assignments, operations, the operations journal, schedule and VM approval ledgers, platform configuration, and the single `PostgresWatch` `LISTEN/NOTIFY` multiplexer in PostgreSQL (with schema migrations, including sticky `agentStoreShardId` migration 36) |
+| Secrets | `secret-store`, `postgres-secret-store`, `secret-manager`, `encryptor`, `cloud-kms-encryptor` | The `SecretStore` the platform writes secrets to: AAD-encrypted rows in PostgreSQL (including encrypted `user_secrets` and Mattermost `personal_token` bound to `${table}:${uid}:${secretId}`) under a root key / Cloud KMS, or Google Secret Manager |
+| Chat and git hosts | `channel-host/`, `mattermost/`, `git-host/` | The `ChannelHost` and `GitHost` interfaces, with their Mattermost and Gitea adapters (provisioning itself is owned by `provisioning-service/`) |
+| Identity | `identity-provider`, `operator-token`, `user-identity-provider` | Operator sign-in with Google ID tokens or audience-bound (`FLEET_OPERATOR_TOKEN_AUDIENCE`) operator-key tokens, and the interface a product implements for user sign-in |
+| Admin API | `admin-fleet-router`, `admin-user-router`, `admin-user-directory-router`, `admin-sizing-profile-router`, `admin-shared-pool-router`, `admin-vm-router`, `admin-logs-router` | The Express routers behind the fleet controller's rate-limited `/api/admin` |
+| Agent stores | `agent-store-cells`, `agent-store-credentials`, `agent-store-*`, `agent-postgres` | Horizontal PostgreSQL agent-store cells (`agent_store_01..N`, ~1,750-user least-loaded allocator), per-slot `octogee_shared_<hash>` roles (preserving `legacyPoolRole` only for draining pre-Wave-1 logins), `CONNECTION LIMIT 16`, sharded credential locks, `CREATE ON DATABASE` revocation on retirement/erasure, inventory, recovery and reset |
+| Fleet operations | `user-migration-v2`, `fleet-migration*`, `fleet-state`, `fleet-signature`, `gateway-rpc`, `gateway-*`, `scheduler-custody` | Single migration engine (`user-migration-v2`, including `<2s` anchor-only Shared-to-Shared fast quiesce), v1 method/path/timestamp-bound HMAC calls (`signFleetHttpRequest` / `verifyFleetHttpRequest` with controller-side 401 legacy retry), gateway releases and restarts |
 | Deployment targets | `deployment-targets.json`, `resolve-deployment-target`, `render-deployment-target-helm-values` | The registry of installs the platform can target, and the Helm values each renders |
 
 It decides nothing about the fleet; it holds the records and the mechanisms
@@ -64,21 +64,14 @@ them. The platform chart sets them for each service from the
 
 ## Consumer contract
 
+Inside the `octogee-cloud` `pnpm@12.23.0` workspace, consumers depend on
+`@octogee/core` with `"workspace:*"` and reference `../core` through TypeScript
+Project References:
+
 ```jsonc
 // <consumer>/package.json
-"dependencies": { "@octogee/core": "file:../core" }
+"dependencies": { "@octogee/core": "workspace:*" }
 ```
-
-```ini
-# <consumer>/.npmrc
-install-links=true
-```
-
-`install-links=true` makes npm pack the committed directory interface into a real
-installed package rather than a symlink. `npm ci` installs the current committed
-`dist/` without an install-time build, while the lock records only the directory
-path. Core's own dependencies install normally, so runtime modules work from a
-standalone consumer.
 
 ```ts
 import { primaryWorkspaceSlug } from "@octogee/core/workspace-slugs";
@@ -86,43 +79,37 @@ import { primaryWorkspaceSlug } from "@octogee/core/workspace-slugs";
 
 Resolution uses the `exports` map for NodeNext consumers and `typesVersions` for
 node10 consumers. `@octogee/shared` is a peer dependency, so each consumer
-installs it beside core.
+installs it beside core. Published releases rewrite `workspace:*` to the exact
+release version.
 
 ## Build and test
 
+From the repository root:
+
 ```bash
-cd core
-npm ci
-npm run typecheck
-npm test
-npm run build
+pnpm install --frozen-lockfile
+pnpm run build:libs
+pnpm --filter @octogee/core run typecheck
+pnpm --filter @octogee/core test
 ```
 
-`npm test` runs the specs against `src/`: `vitest.config.ts` resolves
-`@octogee/core/<module>` to source, so the helpers from `@octogee/core-testing`
-and the specs share one copy of core. Specs named `*.integration.spec.ts` need
-PostgreSQL. `node ../scripts/ci/core-postgres.mjs` starts a throwaway
-PostgreSQL 16 server and runs them; it expects PostgreSQL 16 and pgvector
-under `/usr/lib/postgresql/16`, as on the CI runner.
+`vitest.config.ts` resolves `@octogee/core/<module>` to `src/`, so the helpers
+from `@octogee/core-testing` and the specs share one copy of core. Specs named
+`*.integration.spec.ts` need PostgreSQL. `node scripts/ci/core-postgres.mjs`
+starts a throwaway PostgreSQL 16 server and runs them; it expects PostgreSQL 16
+and pgvector under `/usr/lib/postgresql/16`, as on the CI runner.
 
 `qualify-agent-store-routines.mjs` checks the agent store routines against an
 OpenClaw checkout and a disposable database.
 
 ## Changing core
 
-Build and commit `dist/` with the source change. CI rebuilds it, and
-`scripts/ops/verify-committed-dist.mjs` fails when the committed output
-differs. Consumer locks remain byte-stable for a `dist/`-only change.
-`scripts/ops/sync-local-file-deps.mjs`, which every consumer runs before it
-builds or tests, refreshes a stale installed copy from this directory without
-modifying the consumer's lock.
-
-Modules with runtime dependencies declare them in `package.json`.
-Dependencies whose consumers pin different majors use an OR range so npm can
-dedupe to each consumer's existing major.
+`dist/` is built locally and in CI via `pnpm run build:libs` (`pnpm --filter @octogee/core build`)
+and is never committed to git. Modules with runtime dependencies declare them
+in `package.json`, pinned in the root `pnpm-lock.yaml`.
 
 ## Layout
 
 - `src/<module>.ts`: one file per public package subpath.
 - `src/<module>.spec.ts`: Vitest specs against source.
-- `dist/`: the committed, deterministic `.js` and `.d.ts` interface.
+- `dist/`: generated `.js` and `.d.ts` output (gitignored, built by `pnpm run build:libs`).

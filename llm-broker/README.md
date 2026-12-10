@@ -3,26 +3,29 @@
 The LLM broker is the cluster service that holds the platform's model provider
 keys. Agents on isolated and shared gateways never see those keys. Each gateway
 gets per-gateway broker tokens from the API, and the broker exchanges a valid
-token for an upstream model call. The broker checks the token, the owner's
-access, the owner's model grant and spend limits, meters the call, and records
-its usage.
+token for an upstream model call. The broker verifies the token (including live
+gateway assignment for shared agent tokens), checks the owner's access and
+30-second LRU-cached model grant, reserves per-owner in-flight capacity and spend
+headroom before forwarding, and meters usage in a `finally` block (aborting the
+upstream fetch immediately if the client disconnects mid-stream).
 
 ## How it runs
 
 `src/main.ts` is the operator composition root. It reads the platform state
 store and the usage ledger from PostgreSQL, registers the operator rail, and
 listens on `PORT` (default `3010`). The release runs it from the `llm-broker`
-image, built by `llm-broker/Dockerfile` from this directory, `core` and
-`shared`:
+image, built by `llm-broker/Dockerfile` on `docker/octogee-node-base/Dockerfile`
+from the `pnpm@12.23.0` workspace (`llm-broker`, `core` and `shared`):
 
 ```sh
 node dist/main.js
 ```
 
 ```sh
-npm ci
-npm run build
-npm test
+pnpm install --frozen-lockfile
+pnpm run build:libs
+pnpm --filter @octogee/llm-broker build
+pnpm --filter @octogee/llm-broker test
 ```
 
 ## HTTP surface

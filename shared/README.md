@@ -33,28 +33,27 @@ list.
 
 ```jsonc
 // core/package.json
-"peerDependencies": { "@octogee/shared": "^1.0.0" }
+"peerDependencies": { "@octogee/shared": "workspace:*" }
 
 // <consumer>/package.json
-"dependencies": { "@octogee/shared": "file:../shared" }
+"dependencies": { "@octogee/shared": "workspace:*" }
 ```
 
-Every consumer of the directory dependency has `install-links=true` in its local
-`.npmrc`. npm packs committed `dist/` into a real installed package, so consumers
-remain standalone without source links or install-time builds.
-
-Code imports it by package name. The `scripts/` and `tests/` packages also map
-an `@shared/*` alias to this directory's source in their TypeScript and Vitest
+Workspace consumers link `@octogee/shared` via `pnpm@12.23.0` workspaces and
+TypeScript Project References (`pnpm run build:libs` compiles `dist/`). Code
+imports it by package name. The `scripts/` and `tests/` packages also map an
+`@shared/*` alias to this directory's source in their TypeScript and Vitest
 configuration.
 
 ## Build and test
 
+From the repository root:
+
 ```bash
-cd shared
-npm ci
-npm run typecheck
-npm test
-npm run build
+pnpm install --frozen-lockfile
+pnpm --filter @octogee/shared build
+pnpm --filter @octogee/shared run typecheck
+pnpm --filter @octogee/shared test
 ```
 
 `build` compiles `types/` and `server/` into `dist/`. Specs sit beside their
@@ -62,12 +61,12 @@ modules as `*.spec.ts`.
 
 ## Changing shared
 
-Build and commit `dist/` with the source change. CI rebuilds it, and
-`scripts/ops/verify-committed-dist.mjs` fails when the committed output
-differs.
+Run `pnpm run build:libs` after changing exported types or helpers so downstream
+TypeScript Project References see the updated declarations. `dist/` is gitignored
+and never committed.
 
 ## Layout
 
 - `types/<module>.ts`, `server/<module>.ts`: the source of each package subpath.
-- `dist/`: the committed, deterministic package interface.
+- `dist/`: generated `.js` and `.d.ts` output (gitignored, built by `pnpm run build:libs`).
 - `tsconfig.json`: builds the exported interface.

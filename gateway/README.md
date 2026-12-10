@@ -64,23 +64,28 @@ virtual machine, the same containers run in Docker on the VM; see
 | Peer | For |
 | --- | --- |
 | Mattermost | Each agent's bot account, over the Mattermost API and WebSocket |
-| The platform API | The provisioner's fleet broker calls, and the brokers behind the platform's OpenClaw extensions |
+| The platform API | The provisioner's fleet broker calls (including short-lived Gitea HTTP tokens), and the brokers/ledgers behind the platform's OpenClaw extensions |
 | The LLM broker | Model calls, with the agent's own credential |
-| PostgreSQL | Each agent's store, with a login per gateway |
-| The fleet controller | It polls the provisioner on the fleet port, 3003 by default, and drives migrations through it |
+| PostgreSQL | Each agent's store in the user's assigned agent-store cell (`agent_store_01..N`), using per-slot `octogee_shared_<hash>` owner roles on shared gateways and per-gateway logins (`CONNECTION LIMIT 16`) |
+| The fleet controller | It polls the provisioner on the fleet port, 3003 by default, and drives `user-migration-v2` moves through v1 method/path/timestamp-bound HMAC RPCs |
 
 ## Test
 
-Each extension under `extensions/platform/` is its own package:
+All 9 platform extensions under `extensions/platform/` are part of the root
+`pnpm@12.23.0` workspace and compile strictly (`tsc --noEmit`, zero
+`@ts-expect-error`) against the self-contained `@octogee/openclaw-plugin-types`
+declarations in `gateway/openclaw-plugin-types/`:
 
 ```bash
-cd gateway/extensions/platform/octogee-chat-tools
-npm ci
-npm test
+pnpm install --frozen-lockfile
+pnpm run build:libs
+pnpm --filter ./gateway/extensions/platform/octogee-chat-tools test
+node gateway/verify-all-plugin-contracts.mjs 2>/dev/null || pnpm --filter @octogee/scripts test -- openclaw-plugin-types
 ```
 
-The specs for `entrypoint.sh` and the other scripts here are in
-[`scripts/__tests__/`](../scripts/__tests__/). The image build runs
+The specs for `entrypoint.sh`, `apply-gateway-class-policy.mjs` (including the
+26-tool shared-gateway deny policy and `commands.restart: false`), and the other
+scripts here are in [`scripts/__tests__/`](../scripts/__tests__/). The image build runs
 `verify-extension-bundles.mjs` and `verify-config-templates.mjs` against what
 it built.
 
@@ -92,7 +97,8 @@ it built.
 | `Dockerfile.base` | The OpenClaw base image |
 | `Dockerfile.isolated-base` | The base of the isolated gateway image, with its toolchain |
 | `openclaw-tarball/current.json` | The pinned OpenClaw build |
+| `openclaw-plugin-types/` | Self-contained `@octogee/openclaw-plugin-types` `.d.ts` declarations emitted from the pinned OpenClaw SDK |
 | `entrypoint.sh` | Container entrypoint: boot steps, the provisioner, then the gateway |
 | `openclaw.template.json`, `openclaw.isolated.template.json` | Gateway configuration seeds for the two kinds of gateway |
-| `apply-gateway-class-policy.mjs` | Re-applies the policy of the gateway's kind at boot |
-| `extensions/platform/` | The platform's OpenClaw extensions |
+| `apply-gateway-class-policy.mjs` | Re-applies the policy of the gateway's kind at boot (including the 26-tool shared-gateway deny policy and `commands.restart: false`) |
+| `extensions/platform/` | The 9 platform OpenClaw extensions |

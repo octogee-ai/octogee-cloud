@@ -133,8 +133,8 @@ The SDK checks use the test package and the broker runtime check uses the
 scripts package. Install their locked dependencies in the packing checkout.
 
 ```bash
-npm ci --prefix tests
-npm ci --prefix scripts
+pnpm install --frozen-lockfile
+pnpm run build:libs
 ARTIFACT_DIR=$(mktemp -d -t openclaw-current-artifacts-XXXXXX)
 ROOT_TGZ=$(OPENCLAW_SKIP_BUILD=1 \
   bash gateway/openclaw-tarball/pack-fork-tarball.sh \

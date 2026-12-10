@@ -70,8 +70,10 @@ and run the first task](docs/getting-started.md#open-garden-planner-in-the-openc
   collaborate in channels.
 - **Gitea stores work.** Each user gets an organization with a workspace
   repository for files and version history.
-- **Octogee Cloud manages the fleet.** The fleet controller assigns users to
-  gateways, moves them between gateways, and coordinates updates. A model
+- **Octogee Cloud manages the fleet.** A two-replica Lease-elected fleet
+  controller assigns users to gateways, moves them between shared and isolated
+  gateways, and coordinates updates across horizontal PostgreSQL agent-store
+  cells. The provisioning service reconciles chat and Git accounts, and a model
   broker connects agents to AI providers and records usage.
 
 Shared gateways serve multiple users through platform-controlled tools.
@@ -131,7 +133,7 @@ use the guide and Fleet version in that release’s checkout.
 ## Contribute
 
 Documentation improvements, bug reports, and code changes are welcome. You can
-run package tests with Node.js 24 and npm, without a cloud account or model key.
+run package tests with Node.js 24 and `pnpm`, without a cloud account or model key.
 [Contributing](CONTRIBUTING.md) walks through setup, checks, and commit sign-off.
 Our [code of conduct](CODE_OF_CONDUCT.md) applies in project spaces.
 

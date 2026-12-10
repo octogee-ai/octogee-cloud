@@ -24,6 +24,7 @@ The installer checks all of this and prints the install command for your system.
 | gcloud and `gke-gcloud-auth-plugin` | 592 | Google Cloud |
 | AWS CLI and eksctl | Not yet run | AWS |
 | Node.js | 24.22 | The kind install, and working on the code |
+| pnpm | 12.23.0 | Working on the code (`pnpm install --frozen-lockfile`) |
 
 The local install was tested with 10 CPUs and 16 GB of memory available to
 Docker. The installer warns below 8 GB. On Docker Desktop, set these under
@@ -47,7 +48,8 @@ the command if yours are low.
 | Model access | Your own API key | Your own API key | Any provider OpenClaw supports |
 
 Both installers run Kubernetes, even in Docker. The full platform needs it
-because the fleet controller installs gateways with Helm.
+because the fleet controller renders gateway charts with Helm and applies their
+resources to Kubernetes.
 [Running the foundation in the cloud](running-in-the-cloud.md) covers the
 managed path, which installs the foundation only.
 

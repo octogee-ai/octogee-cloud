@@ -107,10 +107,12 @@ openclaw plugins install clawhub:@octogee-ai/octogee-broker-tools
 
 ## Development
 
+From the repository root (`pnpm@12.23.0` workspace; compiles strictly against
+`@octogee/openclaw-plugin-types`):
+
 ```sh
-cd gateway/extensions/platform/octogee-broker-tools
-npm ci
-npm test
+pnpm install --frozen-lockfile
+pnpm --filter @octogee-ai/octogee-broker-tools test
 ```
 
 To check the plugin against an exact, clean OpenClaw source checkout:

@@ -43,11 +43,11 @@ ID supplied by a model or a gateway token alone does not establish authority.
 
 | Boundary | Enforcement |
 | --- | --- |
-| Host execution | Shared agents cannot run host code. Process and terminal tools, native command-line runtimes, sub-agent execution, and user-defined plugins, hooks, MCP servers, and model providers are denied. The policy is applied at boot and configuration reconciliation. |
-| Credentials | Model keys, connector tokens, and Git admin credentials stay behind brokers. Gateways use their own registered Git keys. Brokers check the calling gateway and the user it serves before granting access. |
-| Tool access | The platform checks its ownership and membership records for the gateway, agent, account, provider, requester, and conversation. |
-| Agent state | User files have separate directories, and each agent has a PostgreSQL schema. Database logins are per gateway. Within a shared gateway, separation depends on the host execution restrictions. |
-| Host isolation | Cloud shared gateway pods use gVisor, a container sandbox, on nodes without platform credentials. Isolated VM gateways have no platform credentials. |
+| Host execution | Shared agents cannot run host code. A 26-tool deny policy blocks process, terminal, sub-agent, `gateway`, `plugins`, `secrets`, `apply_patch`, and `sessions_*` tools alongside user-defined plugins, hooks, MCP servers, and model providers; `commands.restart` is `false`; Git checkouts set `core.symlinks=false`; and context-file convergence uses `O_NOFOLLOW` atomic writes. |
+| Credentials | Model keys, connector tokens, and Git admin credentials stay behind brokers (`tenantEnforcementMiddleware` fails closed on `/internal/*`). Gateways obtain short-lived Gitea HTTP tokens per request, stored `user_secrets` (including Mattermost `personal_token`) are encrypted with row-bound AAD, and the LLM broker checks live gateway assignment on shared tokens. |
+| Tool access | The platform checks ownership and membership records for the gateway, agent, account, provider, requester, and conversation. Non-owner isolated VM control (`computer`, `browser`, `nodes`) requires a single-use platform approval ledger grant bound to `paramsHash`, `requesterSenderId`, and VM instance identity; scheduled work is backed by the platform schedule ledger. |
+| Agent state | Users are assigned to sticky horizontal PostgreSQL agent-store cells (`agent_store_01..N`, ~1,750 users per cell) and placed on Shared gateways in the same cell. Each Shared gateway slot uses a dedicated `octogee_shared_<hash>` owner role (not a fleet-wide shared role), per-gateway logins enforce `CONNECTION LIMIT 16`, and `CREATE ON DATABASE` is revoked on retirement and erasure. |
+| Host isolation | Cloud shared gateway pods use gVisor on nodes without platform credentials. Isolated GCE VMs write host tokens mode `0o400`, bind `octo-desktop-control` to `127.0.0.1:7777`, and use a narrow `octogee-computer-tokenreviewer-<namespace>` `ClusterRole` for `TokenReview` only. |
 
 A shared gateway depends on these controls working together; its directories
 and schemas are not independent process boundaries. An isolated gateway uses

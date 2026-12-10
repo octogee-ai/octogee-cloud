@@ -42,10 +42,10 @@ and maintainer review before merge. Dismiss alerts only with a recorded reason.
 Monitor failed scheduled scans as well as alert notifications.
 
 CodeQL scans supported code and GitHub Actions; secret scanning and push
-protection detect credential exposure. Dependabot checks maintained npm packages and pinned
-Actions weekly. Pull request dependency review rejects newly introduced
-moderate, high, or critical known vulnerabilities. OSV audits the maintained
-npm lockfiles weekly and reports dependency findings on relevant pull requests.
+protection detect credential exposure. Dependabot checks workspace packages and pinned
+Actions weekly. Pull request dependency review and `pnpm audit` reject newly introduced
+moderate, high, or critical known vulnerabilities. OSV audits the workspace
+lockfile (`pnpm-lock.yaml`) weekly and reports dependency findings on relevant pull requests.
 Trivy reports vulnerabilities by published GHCR digest on both architectures
 and rescans the latest published main build weekly. The Gateway scan publishes
 raw Trivy JSON and CycloneDX alongside a separate Trivy JSON report that applies

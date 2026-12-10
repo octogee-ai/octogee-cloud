@@ -23,7 +23,7 @@ the fleet controller installs) and `octogee-monitoring`. The packages are
 
 The version comes from the tag when the workflow runs; nothing in the
 repository records it. The workflow builds each package's `dist/` fresh from
-source, ignoring the committed copy, and rewrites its `package.json` for npm:
+TypeScript source (`dist/` is not committed in git) and rewrites its `package.json` for npm:
 the release version, every `@octogee/*` dependency pinned to that same
 version, and no `private`, scripts, development dependencies or `file:`
 dependencies. The `octogee` chart is stamped with the release's images: each

@@ -85,7 +85,9 @@ gatewayFleet:
 ```
 
 The fleet controller reconciles the shared ingress rules from the chart's
-base routes. Check the live host and path rules after it starts. From a
+base routes, while `octogee-edge-ingress` routes unmatched paths to the
+zero-privilege 404 `octogee-edge-default-backend` so `/metrics` and `/internal/*`
+are never exposed on public hosts. Check the live host and path rules after it starts. From a
 client network, verify the certificate and redirect for each served hostname,
 authenticated API and gateway routing, chat WebSocket connection and
 reconnection, and Git clone and push. Verify operator and user access
@@ -99,14 +101,17 @@ by digest. Provision the namespace, storage, database roles, and secret
 references before installing it.
 [Releases](https://github.com/octogee-ai/octogee-cloud/releases)
 
-1. Prepare separate databases and roles for platform state, the agent stores,
-   Mattermost and Gitea. The bootstrap SQL separates platform migration
-   credentials from runtime credentials. Apply it from a private database
-   client with authority to create the databases and roles.
+1. Prepare separate databases and roles for platform state, the agent-store
+   PostgreSQL cell(s) (`agent_store_01..N`, ~1,750 users per cell, configured
+   via `AGENT_STORE_CELL_DSNS` / `AGENT_STORE_ADMIN_CELL_DSNS`), the
+   provisioning service, Mattermost and Gitea. The bootstrap SQL separates
+   platform migration credentials from runtime credentials. Apply it from a
+   private database client with authority to create the databases and roles.
    [Database bootstrap](../scripts/ops/postgres-databases.sql) · [Agent store bootstrap](../scripts/ops/postgres-agent-store.sql)
 2. Point the environment's Helm values and referenced Secrets at the private
-   database and the two buckets. The GKE bootstrap shows the contracts for
-   `platform-state-postgres`, `agent-store-postgres`, `platform-root-key` and
+   databases and the two buckets. The GKE bootstrap shows the contracts for
+   `platform-state-postgres`, `agent-store-postgres`, `provisioning-service-postgres`,
+   `provisioning-service-credential-key`, `platform-root-key` and
    the blob store credentials. Keep the root key and any credentials
    generated during bootstrap in your secret manager.
    [GKE secret and values bootstrap](../scripts/ops/gke-install.sh)
@@ -114,8 +119,8 @@ references before installing it.
    Gitea admin accounts and service credentials as in the GKE walkthrough.
    Restart the consumers after the credentials are in place, load the model
    broker's provider configuration and verify the platform can authenticate
-   to both hosts. When using the provisioning service, configure both the
-   fleet controller and gateway callers before qualifying an account.
+   to both hosts. Enable the provisioning service and configure both the
+   fleet controller and platform API callers before qualifying an account.
    [GKE bootstrap](gke.md#install) · [Provisioning service](../provisioning-service/README.md)
 
 Deploy to staging first. Set `KUBE_CONTEXT` and `NAMESPACE` to the
