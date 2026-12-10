@@ -1257,7 +1257,8 @@ function projectMembershipGrantRepository(
   const decode = (row: Record<string, unknown>) =>
     ({ ...row, revision: FIXTURE_REVISION }) as NonNullable<Awaited<ReturnType<WorkspaceRepositories["projectMembershipGrants"]["get"]>>>;
   return partialRepository<WorkspaceRepositories["projectMembershipGrants"]>("workspaces.projectMembershipGrants", {
-    get: async (workspaceSlug, projectSlug, uid) => {
+    get: async (workspaceSlug, projectSlug, uid, lock) => {
+      if (lock === "update") write(() => undefined);
       const row = documents.get(path(workspaceSlug, projectSlug, uid));
       return row ? decode(row) : null;
     },
@@ -1282,7 +1283,8 @@ function projectMembershipTeamRepository(
 ): WorkspaceRepositories["projectMembershipTeams"] {
   const path = (teamId: string, chatUserId: string) => `projectMembershipTeams/${teamId}/${chatUserId}`;
   return partialRepository<WorkspaceRepositories["projectMembershipTeams"]>("workspaces.projectMembershipTeams", {
-    get: async (teamId, chatUserId) => {
+    get: async (teamId, chatUserId, lock) => {
+      if (lock === "update") write(() => undefined);
       const row = documents.get(path(teamId, chatUserId));
       return row ? { ...row, revision: FIXTURE_REVISION } as Awaited<ReturnType<WorkspaceRepositories["projectMembershipTeams"]["get"]>> : null;
     },
@@ -2415,6 +2417,40 @@ function onlyImplemented<T extends object>(repositories: object, extra: T): T {
   });
 }
 
+const READS_BEFORE_WRITING = new Set([
+  "chatArtifacts.createIfAbsent",
+  "chatArtifacts.transact",
+  "projectAgentDeliveryIntents.openIntent",
+  "storageAccounting.reserve",
+  "storageAccounting.rollback",
+  "storageAccounting.release",
+]);
+
+function refusingReadAfterWrite<T extends object>(target: T, path: string, writes: readonly unknown[], wrapped = new WeakMap<object, object>()): T {
+  const existing = wrapped.get(target);
+  if (existing !== undefined) return existing as T;
+  const proxy = new Proxy(target, {
+    get(inner, property, receiver) {
+      const value: unknown = Reflect.get(inner, property, receiver);
+      if (typeof property === "symbol") return value;
+      const operation = path === "" ? property : `${path}.${property}`;
+      if (typeof value === "function") {
+        return async (...args: unknown[]) => {
+          const writesBefore = writes.length;
+          const refused = () => new UnsupportedOperationError("postgresql", operation, "read-after-write");
+          if (writesBefore > 0 && READS_BEFORE_WRITING.has(operation)) throw refused();
+          const result: unknown = await Reflect.apply(value, inner, args);
+          if (writesBefore > 0 && writes.length === writesBefore) throw refused();
+          return result;
+        };
+      }
+      return value !== null && typeof value === "object" ? refusingReadAfterWrite(value, operation, writes, wrapped) : value;
+    },
+  });
+  wrapped.set(target, proxy);
+  return proxy;
+}
+
 export interface JournalFixtureOptions {
   readonly transactionFailure?: Error;
   readonly documents?: FixtureDocuments;
@@ -2439,11 +2475,12 @@ export function createJournalFixtureStore(rows: JournalRows, options: JournalFix
     if (options.transactionFailure !== undefined) throw options.transactionFailure;
     options.beforeTransaction?.(transactionOptions.label);
     const writes: Array<() => void> = [];
-    const transaction = onlyImplemented(fixtureRepositories(rows, (apply) => writes.push(apply), true, options.documents, intentVersions), {
+    const repositories = onlyImplemented(fixtureRepositories(rows, (apply) => writes.push(apply), true, options.documents, intentVersions), {
       label: transactionOptions.label,
       readOnly: transactionOptions.readOnly === true,
       attempt: 1,
-    }) as unknown as PlatformStateTransaction;
+    });
+    const transaction = refusingReadAfterWrite(repositories, "", writes) as unknown as PlatformStateTransaction;
     const result = await body(transaction);
     for (const apply of writes) apply();
     return result;

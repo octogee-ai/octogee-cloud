@@ -267,10 +267,10 @@ export async function bindHeldNativeStoppedOriginal(store, selection, witness, a
             hold.op.status === "pending" && hold.op.startedAt === null && offline.originalInstanceId === witness.originalInstanceId &&
             Number.isSafeInteger(witness.stoppedAt) && witness.stoppedAt >= offline.requestedAt && witness.stoppedAt <= now, "Held Native stopped original does not match the reserved source");
         await verifyOfflineReleaseCustody(tx, hold, offline);
-        const next = { ...offline, phase: "stopped-original", stoppedAt: witness.stoppedAt };
-        await tx.gateways.roots.compareAndSetRuntimeRestartFence(authority.sourceGatewayId, offlineFence(authority.sourceGatewayId, offline), offlineFence(authority.sourceGatewayId, next));
         const sourceRuntime = await tx.fleetRegistry.get(authority.sourceGatewayId);
         requireConflict(sourceRuntime?.runtime === "gce-vm" && sourceRuntime.vm?.instanceId === witness.originalInstanceId, "Held Native stopped original registry identity changed");
+        const next = { ...offline, phase: "stopped-original", stoppedAt: witness.stoppedAt };
+        await tx.gateways.roots.compareAndSetRuntimeRestartFence(authority.sourceGatewayId, offlineFence(authority.sourceGatewayId, offline), offlineFence(authority.sourceGatewayId, next));
         await tx.fleetRegistry.patch(authority.sourceGatewayId, {
             vm: { ...sourceRuntime.vm, status: "TERMINATED", stopReason: "operator", internalIp: null },
         }, { vmInstanceId: witness.originalInstanceId });

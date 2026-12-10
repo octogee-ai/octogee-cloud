@@ -2620,6 +2620,7 @@ export async function markAssignmentStateInTransaction(
   assertAssignmentStateUpdateMatches(assignment, params);
   assertSharedSurgeForwardStateUpdate(assignment, params);
   assertEpochAdvanceFenced(params);
+  const agentStores = params.advanceEpoch ? await tx.users.agentStores.list(params.uid) : [];
   const updatesClock = params.updatedByOperationId || params.expected?.updatedAt !== undefined;
   const updatedAt = nextAssignmentStateClock(now, updatesClock ? assignment.updatedAt : undefined);
   await tx.gateways.assignments.patch(params.gatewayId, params.uid, {
@@ -2630,7 +2631,7 @@ export async function markAssignmentStateInTransaction(
     ...(params.clearSharedSurgeForwardRecovery ? { sharedSurgeForwardRecovery: CLEAR } : {}),
   }, { epoch: assignment.epoch, updatedAt: assignment.updatedAt });
   await writeWorkspaceMigrationMarkerForState(tx, user, params, updatedAt);
-  if (params.advanceEpoch) await carryEpochCustody(tx, user, params, assignment.epoch);
+  if (params.advanceEpoch) await carryEpochCustody(tx, user, params, assignment.epoch, agentStores);
 }
 
 function assertEpochAdvanceFenced(params: MarkAssignmentStateParams): void {
@@ -2644,6 +2645,7 @@ async function carryEpochCustody(
   user: User | null,
   params: MarkAssignmentStateParams,
   epoch: number,
+  agentStores: readonly Stored<AgentStoreRecord>[],
 ): Promise<void> {
   const { gatewayId, uid } = params;
   const next = epoch + 1;
@@ -2660,7 +2662,7 @@ async function carryEpochCustody(
     await tx.users.records.patchActivationLease(uid, { sourceAssignmentEpoch: next },
       { leaseId: lease.leaseId, generation: lease.generation, status: [lease.status] });
   }
-  for (const { revision: _revision, ...store } of await tx.users.agentStores.list(uid)) {
+  for (const { revision: _revision, ...store } of agentStores) {
     if (store.gatewayId === gatewayId && store.assignmentEpoch === epoch) {
       await tx.users.agentStores.put(uid, { ...store, assignmentEpoch: next });
     }

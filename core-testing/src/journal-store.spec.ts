@@ -4,6 +4,7 @@ import {
   FenceMismatchError,
   MalformedRecordError,
   MissingRecordError,
+  UnsupportedOperationError,
   WorkspaceStorageQuotaError,
   type ChatArtifactJob,
   type SharedPoolScalerState,
@@ -148,6 +149,52 @@ describe("journal fixture store operations", () => {
     const ids = [await enqueue(), await enqueue()];
     expect(new Set(ids).size).toBe(2);
     expect(await store.journal.operations.getMany(ids)).toHaveProperty("size", 2);
+  });
+});
+
+describe("journal fixture store transactions", () => {
+  const operation = (id: string) =>
+    ({ id, kind: "add-gateway", status: "pending", input: {}, createdAt: 1, createdBy: "test", updatedAt: 1 }) as never;
+
+  it("refuses a read after a write in one transaction, as PostgreSQL does, and commits nothing", async () => {
+    const store = createDocumentFixtureStore(new Map());
+
+    const attempt = store.transaction({ label: "write-then-read" }, async (tx) => {
+      await tx.journal.operations.put(operation("op-1"));
+      return tx.journal.operations.get("op-1");
+    });
+
+    await expect(attempt).rejects.toThrow(UnsupportedOperationError);
+    await expect(attempt).rejects.toMatchObject({
+      reason: "read-after-write",
+      operation: "journal.operations.get",
+      message: "postgresql platform state store cannot run journal.operations.get: read-after-write",
+    });
+    expect(await store.journal.operations.get("op-1")).toBeNull();
+  });
+
+  it("allows reads before writes, writes after writes, and a locking read after a write", async () => {
+    const store = createDocumentFixtureStore(new Map());
+
+    await store.transaction({ label: "reads-then-writes" }, async (tx) => {
+      expect(await tx.journal.operations.get("op-1")).toBeNull();
+      await tx.journal.operations.put(operation("op-1"));
+      await tx.journal.operations.put(operation("op-2"));
+      await tx.workspaces.projectMembershipTeams.get("team", "chat-user", "update");
+    });
+
+    expect(await store.journal.operations.getMany(["op-1", "op-2"])).toHaveProperty("size", 2);
+  });
+
+  it("refuses an operation that reads before it writes once the transaction has written", async () => {
+    const store = createDocumentFixtureStore(new Map());
+
+    const attempt = store.transaction({ label: "write-then-open-intent" }, async (tx) => {
+      await tx.journal.operations.put(operation("op-1"));
+      await tx.projectAgentDeliveryIntents.openIntent({ workspaceId: "acme", projectSlug: "site" }, "kickoff", { startedAt: 1 });
+    });
+
+    await expect(attempt).rejects.toMatchObject({ reason: "read-after-write", operation: "projectAgentDeliveryIntents.openIntent" });
   });
 });
 
