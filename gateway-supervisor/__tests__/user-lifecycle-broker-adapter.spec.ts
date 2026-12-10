@@ -316,10 +316,28 @@ vi.mock("@octogee/core/project-agent-workspaces", async (importOriginal) => {
   initializeProjectAgentWorkspace.mockImplementation(process.platform === "linux" ? actual.initializeRelocatedProjectAgent : async () => {});
   return { ...actual, restoreProjectAgentWorkspaces: restoreDefaultAgentWorkspaces, initializeRelocatedProjectAgent: initializeProjectAgentWorkspace };
 });
-const gitHostMocks = vi.hoisted(() => ({ releaseKey: vi.fn(async (_slug: string, _publicKey: string) => undefined) }));
+const gitHostMocks = vi.hoisted(() => ({
+  releaseKey: vi.fn(async (_slug: string, _publicKey: string) => undefined),
+  ensureHttpToken: vi.fn(async (slug: string, _opts?: { forceRefresh?: boolean; requireWrite?: boolean }) => ({
+    username: `ws-${slug}`,
+    token: `tok-${slug}`,
+    authorizationHeader: `Basic ${Buffer.from(`ws-${slug}:tok-${slug}`, "utf8").toString("base64")}`,
+    remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+    expiresAt: Date.now() + 300_000,
+    scopes: ["write:repository"],
+  })),
+}));
 vi.mock("../lib/gitea-admin-broker-client.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../lib/gitea-admin-broker-client.js")>();
-  return { ...actual, brokeredGitHost: { ...actual.brokeredGitHost, ensureRepo: vi.fn(async () => undefined), releaseKey: gitHostMocks.releaseKey } };
+  return {
+    ...actual,
+    brokeredGitHost: {
+      ...actual.brokeredGitHost,
+      ensureRepo: vi.fn(async () => undefined),
+      releaseKey: gitHostMocks.releaseKey,
+      ensureHttpToken: gitHostMocks.ensureHttpToken,
+    },
+  };
 });
 
 const gitMocks = vi.hoisted(() => ({
@@ -8144,4 +8162,17 @@ it("threads wire-resolved resolvedPolicy and contextFilePolicy from the cached b
   expect(contextFileConvergenceMocks.reassertConvergedContextFilesForSlug).toHaveBeenCalledWith(
     expect.objectContaining({ ...userData, contextFilePolicy }),
   );
+});
+
+it("wires ensureGitHttpAuth to force-refresh the brokered Gitea HTTP token", async () => {
+  gitHostMocks.ensureHttpToken.mockClear();
+  const adapter = buildBrokeredLifecycleAdapter({
+    client: mkClient(),
+    rpc: {} as unknown as GatewayRpcClient,
+    log: vi.fn(),
+  });
+
+  await adapter.ensureGitHttpAuth!("alice");
+
+  expect(gitHostMocks.ensureHttpToken).toHaveBeenCalledExactlyOnceWith("alice", { forceRefresh: true });
 });

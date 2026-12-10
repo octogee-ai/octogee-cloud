@@ -6081,6 +6081,25 @@ describe("createResumeHandler", () => {
     if (failure === "missing-key") expect(adapter.gitHost.registerKey).not.toHaveBeenCalled();
   });
 
+  it("refreshes HTTP Git auth instead of reading an on-disk SSH pubkey when ensureGitHttpAuth is configured", async () => {
+    const ensureGitHttpAuth = vi.fn(async () => {});
+    const adapter = mkAdapter({
+      readLocalUserPubKey: vi.fn(() => null),
+      ensureGitHttpAuth,
+    });
+    const deps = mkDeps({ adapter, freshTargetResume: async () => false });
+    const body = { migrationId: SAMPLE_QUIESCE.migrationId, slug: "chris" };
+    const response = mkResponse();
+    await createResumeHandler(deps)(
+      mkRequest(body, { signature: signForPod(body.migrationId, JSON.stringify(body)) }), response.res, vi.fn(),
+    );
+    expect(response.getStatus()).toBe(200);
+    expect(ensureGitHttpAuth).toHaveBeenCalledExactlyOnceWith("chris");
+    expect(adapter.readLocalUserPubKey).not.toHaveBeenCalled();
+    expect(adapter.gitHost.registerKey).not.toHaveBeenCalled();
+    expect(adapter.resumeUser).toHaveBeenCalledExactlyOnceWith("chris", { migrationId: body.migrationId });
+  });
+
   it("reclaims the source key so a stale failed target release cannot remove it", async () => {
     const sourceOwner = "builder/source-pod";
     const targetOwner = "shared/failed-target-pod";

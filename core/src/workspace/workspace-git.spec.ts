@@ -585,6 +585,58 @@ describe("platform-owned user Git metadata", () => {
         K8S_NAMESPACE: "octogee-test",
         GIT_API_URL: "http://octogee-gitea-http.custom.svc.cluster.local:3000/api/v1",
       })).toBe("http://octogee-gitea-http.custom.svc.cluster.local:3000");
+
+      clearWorkspaceGiteaHttpTokenCache("mike");
+      let resolveReadOnly!: (resp: Response) => void;
+      const readOnlyDeferred = new Promise<Response>((resolve) => { resolveReadOnly = resolve; });
+      const raceFetch = vi.fn()
+        .mockImplementationOnce(() => readOnlyDeferred)
+        .mockResolvedValueOnce(Response.json({
+          username: "ws-mike",
+          token: "brokered-rw-tok",
+          authorizationHeader: "Basic d3MtbWlrZTpicm9rZXJlZC1ydy10b2s=",
+          remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+          expiresAt: Date.now() + 300_000,
+          scopes: ["write:repository"],
+        }));
+      const inFlightRead = resolveWorkspaceGiteaHttpToken("/srv/openclaw/customers/mike", {
+        fetchImpl: raceFetch as unknown as typeof fetch,
+      });
+      const concurrentWrite = resolveWorkspaceGiteaHttpToken("/srv/openclaw/customers/mike", {
+        requireWrite: true,
+        fetchImpl: raceFetch as unknown as typeof fetch,
+      });
+      await vi.waitFor(() => expect(raceFetch).toHaveBeenCalledTimes(1));
+      resolveReadOnly(Response.json({
+        username: "ws-mike",
+        token: "brokered-ro-tok",
+        authorizationHeader: "Basic d3MtbWlrZTpicm9rZXJlZC1yby10b2s=",
+        remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+        expiresAt: Date.now() + 300_000,
+        scopes: ["read:repository"],
+      }));
+      expect((await inFlightRead)?.token).toBe("brokered-ro-tok");
+      expect((await concurrentWrite)?.token).toBe("brokered-rw-tok");
+      expect((await concurrentWrite)?.scopes).toEqual(["write:repository"]);
+      expect(raceFetch).toHaveBeenCalledTimes(2);
+
+      // Cached write token is reused on subsequent requireWrite calls without re-fetching.
+      const cachedWrite = await resolveWorkspaceGiteaHttpToken("/srv/openclaw/customers/mike", {
+        requireWrite: true,
+        fetchImpl: raceFetch as unknown as typeof fetch,
+      });
+      expect(cachedWrite?.token).toBe("brokered-rw-tok");
+      expect(raceFetch).toHaveBeenCalledTimes(2);
+
+      // Invalid scopes are rejected by parseWorkspaceGiteaTokenScopes.
+      expect(() => seedWorkspaceGiteaHttpToken("mike", {
+        username: "ws-mike",
+        token: "bad-scopes-tok",
+        authorizationHeader: "Basic d3MtbWlrZTpiYWQtc2NvcGVzLXRvaw==",
+        remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+        expiresAt: Date.now() + 300_000,
+        scopes: ["read:repository\r\n"],
+      })).toThrow(/invalid scopes/);
     } finally {
       clearWorkspaceGiteaHttpTokenCache();
       if (previousUsersDir === undefined) delete process.env.CUSTOMERS_DIR;

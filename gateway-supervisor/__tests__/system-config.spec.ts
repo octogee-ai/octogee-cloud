@@ -664,6 +664,118 @@ describe("system_config restore", () => {
     );
   });
 
+  it("defers initial seed push during read-only standby bootstrap and pushes once serving write scope is granted", async () => {
+    const remote = path.join(dir, "standby-remote.git");
+    execFileSync("git", ["init", "--bare", "--initial-branch=main", remote], { stdio: "pipe" });
+    fs.rmSync(repoDir, { recursive: true });
+    execFileSync("git", ["clone", remote, repoDir], { stdio: "pipe" });
+    execFileSync("git", ["-C", repoDir, "config", "user.name", "Test"]);
+    execFileSync("git", ["-C", repoDir, "config", "user.email", "test@example.test"]);
+    fs.writeFileSync(templatePath, '{"agents":{"list":[]}}\n');
+
+    let currentToken = {
+      username: "ws-acme",
+      token: "standby-ro-tok",
+      authorizationHeader: "Basic d3MtYWNtZTpzdGFuZGJ5LXJvLXRvaw==",
+      remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+      expiresAt: Date.now() + 300_000,
+      scopes: ["read:repository"] as readonly string[],
+    };
+    const brokerMutable = brokeredGitHost as unknown as Record<string, unknown>;
+    const prevCached = brokerMutable.cachedHttpToken;
+    const prevEnsure = brokerMutable.ensureHttpToken;
+    const prevEnsureSync = brokerMutable.ensureHttpTokenSync;
+    brokerMutable.cachedHttpToken = vi.fn(() => currentToken);
+    brokerMutable.ensureHttpToken = vi.fn(async () => currentToken);
+    brokerMutable.ensureHttpTokenSync = vi.fn(() => currentToken);
+
+    vi.mocked(gitExec).mockImplementation((cwd, args) => {
+      try { return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim(); }
+      catch { return null; }
+    });
+
+    try {
+      const logs: string[] = [];
+      const first = await restoreSystemConfigForSlug("acme", {
+        openclawDir,
+        templatePath,
+        env: {},
+        log: (msg) => logs.push(msg),
+      });
+      expect(first).toEqual({
+        seeded: true,
+        restored: true,
+        configPath: path.join(repoDir, "openclaw.json"),
+      });
+      expect(logs.join("\n")).toContain("deferring initial push until serving write access");
+      expect(execFileSync("git", ["--git-dir", remote, "ls-remote", remote, "refs/heads/main"], { encoding: "utf8" }).trim()).toBe("");
+
+      // Retrying pre-boot restore while still in standby reuses the clean retained initial seed cleanly.
+      logs.length = 0;
+      const second = await restoreSystemConfigForSlug("acme", {
+        openclawDir,
+        templatePath,
+        env: {},
+        log: (msg) => logs.push(msg),
+      });
+      expect(second).toEqual({
+        seeded: false,
+        restored: true,
+        configPath: path.join(repoDir, "openclaw.json"),
+      });
+      expect(logs.join("\n")).toContain("deferring push until serving write access");
+      expect(execFileSync("git", ["--git-dir", remote, "ls-remote", remote, "refs/heads/main"], { encoding: "utf8" }).trim()).toBe("");
+
+      // Transition to serving write scope: syncSystemConfigForSlug refreshes the token and pushes main to the empty remote.
+      currentToken = {
+        ...currentToken,
+        token: "serving-rw-tok",
+        authorizationHeader: "Basic d3MtYWNtZTpzZXJ2aW5nLXJ3LXRvaw==",
+        scopes: ["write:repository"],
+      };
+      const synced = syncSystemConfigForSlug("acme", { openclawDir, env: {}, log: () => {} });
+      expect(synced.pushed).toBe(true);
+      expect(brokerMutable.ensureHttpTokenSync).toHaveBeenCalledWith("acme", { requireWrite: true });
+      expect(execFileSync("git", ["--git-dir", remote, "show", "refs/heads/main:openclaw.json"], { encoding: "utf8" })).toContain('"agents"');
+    } finally {
+      brokerMutable.cachedHttpToken = prevCached;
+      brokerMutable.ensureHttpToken = prevEnsure;
+      brokerMutable.ensureHttpTokenSync = prevEnsureSync;
+    }
+  });
+
+  it("still fails initial seed push when the gateway holds write scope and push fails", async () => {
+    fs.writeFileSync(templatePath, '{"agents":{"list":[]}}\n');
+    const writeToken = {
+      username: "ws-acme",
+      token: "serving-rw-tok",
+      authorizationHeader: "Basic d3MtYWNtZTpzZXJ2aW5nLXJ3LXRvaw==",
+      remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+      expiresAt: Date.now() + 300_000,
+      scopes: ["write:repository"] as readonly string[],
+    };
+    const brokerMutable = brokeredGitHost as unknown as Record<string, unknown>;
+    const prevCached = brokerMutable.cachedHttpToken;
+    const prevEnsure = brokerMutable.ensureHttpToken;
+    brokerMutable.cachedHttpToken = vi.fn(() => writeToken);
+    brokerMutable.ensureHttpToken = vi.fn(async () => writeToken);
+    vi.mocked(gitExec).mockImplementation((_cwd: string, argsArgv: string[]) => {
+      const args = argsArgv.join(" ");
+      if (args === "rev-parse --verify HEAD") return null;
+      return args === "push -u origin main" ? null : "ok";
+    });
+    try {
+      await expect(restoreSystemConfigForSlug("acme", {
+        openclawDir,
+        templatePath,
+        log: () => {},
+      })).rejects.toThrow(/initial push failed/);
+    } finally {
+      brokerMutable.cachedHttpToken = prevCached;
+      brokerMutable.ensureHttpToken = prevEnsure;
+    }
+  });
+
   it("recovers a committed config deletion instead of seeding the stock template over history", async () => {
     fs.writeFileSync(templatePath, '{"stock":true}\n');
     writeJson(path.join(repoDir, ".octogee.json"), { schemaVersion: 1 });

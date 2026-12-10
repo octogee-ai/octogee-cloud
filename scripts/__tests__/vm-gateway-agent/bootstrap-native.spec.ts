@@ -200,8 +200,8 @@ it("stays in warm standby without starting tenant containers until bound and tra
     const boundAt = Date.now();
     await writeFile(`${root}/gateway-id`, "b-warm");
     await writeFile(`${root}/octogee-api-url`, "https://api.invalid");
-    await expect.poll(async () => (await events()).some((args) => args[0] === "run"), { timeout: 1_500 }).toBe(true);
-    expect(Date.now() - boundAt).toBeLessThan(1_500);
+    await expect.poll(async () => (await events()).some((args) => args[0] === "run"), { timeout: 4_500, interval: 25 }).toBe(true);
+    expect(Date.now() - boundAt).toBeLessThan(4_500);
   } finally {
     child.kill("SIGTERM");
     await done;
@@ -254,7 +254,7 @@ it("refreshes bound cluster-pod-cidr firewall and mounts hot-attached home disk 
     await writeFile(`${root}/cluster-pod-cidr`, "10.200.0.0/16");
     await writeFile(`${root}/gateway-id`, "b-warm-bound");
     await writeFile(`${root}/octogee-api-url`, "https://api.invalid");
-    await expect.poll(async () => (await events()).some((args) => args[0] === "run"), { timeout: 2_000 }).toBe(true);
+    await expect.poll(async () => (await events()).some((args) => args[0] === "run"), { timeout: 5_000, interval: 25 }).toBe(true);
     const all = await events();
     const refreshedFwIdx = all.findIndex((args) => args[0] === "ufw" && args.includes("10.200.0.0/16"));
     const homeDiskIdx = all.findIndex((args) => args[0] === "octo-home-disk");

@@ -31,6 +31,7 @@ export interface GiteaHttpToken {
   readonly authorizationHeader: string;
   readonly remoteBaseUrl: string;
   readonly expiresAt: number;
+  readonly scopes?: readonly string[];
 }
 
 export interface IssueGiteaHttpTokenOptions {
@@ -640,6 +641,7 @@ async function issueWorkspaceHttpTokenAttempt(
     authorizationHeader: basicAuthHeader(username, sha1),
     remoteBaseUrl: new URL(api.config.apiBaseUrl).origin,
     expiresAt,
+    scopes: [...scopes],
   };
 }
 
