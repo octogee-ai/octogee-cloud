@@ -130,10 +130,7 @@ export function createPreStopGiteaKeyRelease(
     let keys: LocalUserPubKey[];
     if (builderSlug) {
       const pubKey = deps.readLocalUserPubKey(builderSlug);
-      if (pubKey === null) {
-        throw new Error(`[prestop-flush] local SSH public key is missing for ${builderSlug}`);
-      }
-      keys = [{ slug: builderSlug, pubKey }];
+      keys = pubKey === null ? [] : [{ slug: builderSlug, pubKey }];
     } else {
       keys = (deps.listLocalUserPubKeys ?? listLocalUserPubKeys)();
     }

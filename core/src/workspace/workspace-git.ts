@@ -1119,7 +1119,13 @@ export function clearWorkspaceGiteaHttpTokenCache(slug?: string): void {
 }
 
 function workspaceGiteaTokenBrokerBaseUrl(env: NodeJS.ProcessEnv = process.env): string | null {
-  const raw = (env.GITEA_ADMIN_BROKER_URL || env.OCTOGEE_API_URL || env.FLEET_BROKER_URL || "").trim();
+  const raw = (
+    env.GITEA_ADMIN_BROKER_URL ||
+    env.GATEWAY_EDGE_INTERNAL_URL ||
+    env.OCTOGEE_API_URL ||
+    env.FLEET_BROKER_URL ||
+    ""
+  ).trim();
   return raw ? stripTrailingSlashes(raw) : null;
 }
 
@@ -1190,13 +1196,11 @@ async function joinInFlightWorkspaceHttpToken(
   return null;
 }
 
-export async function resolveWorkspaceGiteaHttpToken(
-  cwd: string,
+export async function resolveWorkspaceGiteaHttpTokenForSlug(
+  slug: string,
   opts: { now?: number; forceRefresh?: boolean; requireWrite?: boolean; fetchImpl?: typeof fetch } = {},
 ): Promise<WorkspaceGiteaHttpToken | null> {
-  const identity = userGitIdentity(cwd);
-  if (!identity || isTrustedGithubUserCheckout(cwd)) return null;
-  const slug = identity.slug;
+  if (!isSafeSlug(slug)) return null;
   const now = opts.now ?? Date.now();
   if (!opts.forceRefresh) {
     const fresh = readCachedWorkspaceHttpToken(slug, now, WORKSPACE_HTTP_TOKEN_REFRESH_MARGIN_MS, true);
@@ -1215,6 +1219,15 @@ export async function resolveWorkspaceGiteaHttpToken(
   const pending = fetchWorkspaceGiteaHttpToken(base, slug, generation, opts.fetchImpl);
   workspaceInFlightHttpTokens.set(slug, pending);
   return pending;
+}
+
+export async function resolveWorkspaceGiteaHttpToken(
+  cwd: string,
+  opts: { now?: number; forceRefresh?: boolean; requireWrite?: boolean; fetchImpl?: typeof fetch } = {},
+): Promise<WorkspaceGiteaHttpToken | null> {
+  const identity = userGitIdentity(cwd);
+  if (!identity || isTrustedGithubUserCheckout(cwd)) return null;
+  return resolveWorkspaceGiteaHttpTokenForSlug(identity.slug, opts);
 }
 
 function redactGitStderrSecrets(text: string): string {

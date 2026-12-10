@@ -7,9 +7,14 @@ import path from "node:path";
 import { promisify } from "node:util";
 import { isValidProjectId, isValidUsername } from "@octogee/shared/types/identity";
 import { PROJECT_AGENT_REPO, PROJECT_AGENT_WORKSPACE_PARTS } from "@octogee/shared/types/project";
-import { GIT_SSH_HOST } from "./config.js";
 import { workspaceGiteaOrg } from "./gitea-naming.js";
 import { withPinnedDirectory } from "./pinned-directory.js";
+import {
+  resolveWorkspaceGiteaHttpTokenForSlug,
+  workspaceGiteaHttpCredentialEnv,
+  workspaceGiteaHttpOrigin,
+  type WorkspaceGiteaHttpToken,
+} from "./workspace/workspace-git.js";
 
 const run = promisify(execFile);
 const INSTRUCTIONS_FILE = "AGENTS.md";
@@ -34,7 +39,11 @@ interface ProjectAgentWorkspaceSync {
   assertCurrent?: () => Promise<void>;
 }
 
-interface GitTransport { remote: string; ssh: string }
+export interface GitTransport {
+  remote: string;
+  ssh?: string;
+  env?: Record<string, string>;
+}
 type FileSnapshot = Map<string, Buffer>;
 
 function missing(error: unknown): boolean {
@@ -125,12 +134,15 @@ async function writeSnapshot(root: string, parts: readonly string[], snapshot: F
   }
 }
 
-export function projectAgentRepoTransport({ slug, customerDir }: Pick<ProjectAgentWorkspaceSync, "slug" | "customerDir">): GitTransport {
-  const key = path.resolve(customerDir, "..", "..", "customer-keys", slug, "id_ed25519");
-  if (/["`$\\]/u.test(key)) throw new Error("Invalid project agent Git transport");
+export function projectAgentRepoTransport(
+  { slug }: Pick<ProjectAgentWorkspaceSync, "slug" | "customerDir">,
+  token?: Pick<WorkspaceGiteaHttpToken, "authorizationHeader" | "remoteBaseUrl"> | null,
+): GitTransport {
+  const origin = token?.remoteBaseUrl ?? workspaceGiteaHttpOrigin();
+  const env = workspaceGiteaHttpCredentialEnv(token);
   return {
-    remote: `git@${GIT_SSH_HOST}:${workspaceGiteaOrg(slug)}/${PROJECT_AGENT_REPO}.git`,
-    ssh: `/usr/bin/ssh -i "${key}" -F /home/node/.ssh/config -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR`,
+    remote: `${origin}/${workspaceGiteaOrg(slug)}/${PROJECT_AGENT_REPO}.git`,
+    ...(env ? { env } : {}),
   };
 }
 
@@ -141,18 +153,52 @@ function validateInput(input: ProjectAgentWorkspaceSync): void {
   }
 }
 
-async function withProjectAgentRepo<T>(input: ProjectAgentWorkspaceSync, use: (checkout: string, git: (args: string[]) => Promise<string>) => Promise<T>, transport = projectAgentRepoTransport(input)): Promise<T> {
+const NETWORK_SUBCOMMANDS = new Set(["ls-remote", "fetch", "push"]);
+
+function buildProjectAgentGitEnv(transport: GitTransport): NodeJS.ProcessEnv {
+  return {
+    PATH: process.env.PATH,
+    HOME: process.env.HOME,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_SYSTEM: "/dev/null",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_TERMINAL_PROMPT: "0",
+    ...(transport.ssh ? { GIT_SSH_COMMAND: transport.ssh } : {}),
+    ...(transport.env ?? {}),
+  };
+}
+
+async function withProjectAgentRepo<T>(
+  input: ProjectAgentWorkspaceSync,
+  requireWrite: boolean,
+  use: (checkout: string, git: (args: string[]) => Promise<string>) => Promise<T>,
+  explicitTransport?: GitTransport,
+): Promise<T> {
   const staging = await fs.mkdtemp(path.join(await fs.realpath(tmpdir()), "octogee-project-coaches-"));
   const checkout = path.join(staging, "checkout");
-  const env = {
-    PATH: process.env.PATH, HOME: process.env.HOME,
-    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0",
-    GIT_SSH_COMMAND: transport.ssh,
-  };
-  const git = async (args: string[], cwd = checkout) => (await run("/usr/bin/git", [
+  let currentToken = explicitTransport
+    ? null
+    : await resolveWorkspaceGiteaHttpTokenForSlug(input.slug, { requireWrite });
+  let transport = explicitTransport ?? projectAgentRepoTransport(input, currentToken);
+  const runGitOnce = async (args: string[], cwd: string) => (await run("/usr/bin/git", [
     "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
-    "-c", "protocol.ext.allow=never", ...args,
-  ], { cwd, env, timeout: 30_000 })).stdout;
+    "-c", "http.followRedirects=false", "-c", "protocol.ext.allow=never", ...args,
+  ], { cwd, env: buildProjectAgentGitEnv(transport), timeout: 30_000 })).stdout;
+  const git = async (args: string[], cwd = checkout) => {
+    try {
+      return await runGitOnce(args, cwd);
+    } catch (error) {
+      if (explicitTransport || !NETWORK_SUBCOMMANDS.has(args[0] ?? "")) throw error;
+      const refreshed = await resolveWorkspaceGiteaHttpTokenForSlug(input.slug, {
+        forceRefresh: true,
+        requireWrite,
+      }).catch(() => null);
+      if (!refreshed || refreshed.token === currentToken?.token) throw error;
+      currentToken = refreshed;
+      transport = projectAgentRepoTransport(input, currentToken);
+      return await runGitOnce(args, cwd);
+    }
+  };
   try {
     await git(["init", "--initial-branch=main", checkout], staging);
     await git(["remote", "add", "origin", transport.remote]);
@@ -189,7 +235,7 @@ export async function restoreProjectAgentWorkspaces(input: ProjectAgentWorkspace
     if (!local.has(INSTRUCTIONS_FILE) || !local.has(IDENTITY_FILE)) missing.set(project, local);
   }
   if (missing.size === 0) return;
-  await withProjectAgentRepo(input, async checkout => {
+  await withProjectAgentRepo(input, false, async checkout => {
     for (const [project, local] of missing) {
       await input.assertCurrent?.();
       const remote = await readSnapshot(checkout, [project]);
@@ -212,7 +258,7 @@ export async function saveProjectAgentWorkspaces(input: ProjectAgentWorkspaceSyn
   }
   const fingerprint = hash.digest("hex");
   if (snapshotsSaved.get(input.customerDir) === fingerprint) return;
-  await withProjectAgentRepo(input, async (checkout, git) => {
+  await withProjectAgentRepo(input, true, async (checkout, git) => {
     for (const [project, files] of locals) {
       await input.assertCurrent?.();
       await writeSnapshot(checkout, [project], files, await readSnapshot(checkout, [project]), false);
