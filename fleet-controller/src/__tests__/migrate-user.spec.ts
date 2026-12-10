@@ -5364,4 +5364,96 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     await expect(run((await store.journal.operations.get(operation.id))!, h.ctx)).resolves.toMatchObject({ success: true });
     expect(order).toEqual(["export", "preflight", "exclude", "restore", "stage", "ack", "ingress", "activate"]);
   });
+
+  it("restores source agent-store ownership during pre-exclusion recovery when the source pod is not-ready", async () => {
+    const { h, owner, operation, store, uid, fromGatewayId, toGatewayId, order } = await fixture();
+    const originalK8s = (await store.fleetRegistry.get(fromGatewayId))!.kubernetes!;
+    await store.fleetRegistry.patch(fromGatewayId, {
+      kubernetes: { ...originalK8s, status: "not-ready", readyPods: 0 },
+    });
+    vi.mocked(h.client.flushGateway).mockRejectedValueOnce(new Error("permission denied for schema octogee_agent_test"));
+    h.deps.prepareMigrationAgentStores = vi.fn(async (gatewayId, slug, authority) => {
+      await authority?.assertCurrent();
+      order.push(`restore-stores:${gatewayId}:${slug}`);
+      await store.fleetRegistry.patch(fromGatewayId, {
+        kubernetes: { ...originalK8s, status: "ready", readyPods: 1 },
+      });
+    });
+
+    await expect(createMigrateUserHandler(h.deps)(operation, h.ctx)).resolves.toMatchObject({
+      success: false,
+      rolledBack: true,
+      output: { sourceRecoveryReason: expect.stringContaining("permission denied") },
+    });
+    expect(h.deps.prepareMigrationAgentStores).toHaveBeenCalledWith(
+      fromGatewayId,
+      "alice",
+      expect.objectContaining({ expectedUserUid: uid, assertCurrent: expect.any(Function) }),
+    );
+    expect(order).toEqual(["export", `restore-stores:${fromGatewayId}:alice`, "resume"]);
+    expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "serving", epoch: 4 });
+    expect(await store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
+    expect(owner.exclude).not.toHaveBeenCalled();
+  });
+
+  it("keeps strict readiness on rollback start while still healing source agent-store ownership when readyPods stays 0", async () => {
+    const { h, operation, store, uid, fromGatewayId } = await fixture();
+    const originalK8s = (await store.fleetRegistry.get(fromGatewayId))!.kubernetes!;
+    await store.fleetRegistry.patch(fromGatewayId, {
+      kubernetes: { ...originalK8s, status: "not-ready", readyPods: 0 },
+    });
+    vi.mocked(h.client.flushGateway).mockRejectedValueOnce(new Error("permission denied for schema octogee_agent_test"));
+    h.deps.prepareMigrationAgentStores = vi.fn(async (_gatewayId, _slug, authority) => {
+      await authority?.assertCurrent();
+    });
+
+    await expect(createMigrateUserHandler(h.deps)(operation, h.ctx)).resolves.toMatchObject({
+      success: false,
+      rolledBack: false,
+      output: { durableRebuildFencePending: true },
+    });
+    expect(h.deps.prepareMigrationAgentStores).toHaveBeenCalledWith(
+      fromGatewayId,
+      "alice",
+      expect.objectContaining({ expectedUserUid: uid }),
+    );
+    expect(h.client.resume).not.toHaveBeenCalled();
+    expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing", epoch: 4 });
+  });
+
+  it.each(["sharedSourceExclusionStarted", "restoreAttempt", "cutoverCommittedAt"] as const)(
+    "does not call prepareMigrationAgentStores during recovery after %s is set",
+    async boundary => {
+      const { h, owner, operation, store, uid, fromGatewayId } = await fixture();
+      const prepare = vi.fn(async () => undefined);
+      h.deps.prepareMigrationAgentStores = prepare;
+
+      if (boundary === "sharedSourceExclusionStarted") {
+        owner.exclude = vi.fn(async () => {
+          throw new Error("source exclude rpc failed after start");
+        });
+      } else if (boundary === "restoreAttempt") {
+        vi.mocked(h.client.restoreTarget).mockRejectedValueOnce(new Error("restore failed"));
+      } else {
+        vi.mocked(h.client.resume).mockImplementationOnce(async ({ role }) => {
+          if (role === "target") throw new Error("target ingress release failed after cutover");
+        });
+      }
+
+      await expect(createMigrateUserHandler(h.deps)(operation, h.ctx)).resolves.toMatchObject({
+        success: false,
+        rolledBack: false,
+        output: { durableRebuildFencePending: true },
+      });
+      expect(prepare).not.toHaveBeenCalled();
+      if (boundary === "cutoverCommittedAt") {
+        expect((await store.journal.operations.get(operation.id))?.cutoverCommittedAt).toBeDefined();
+      } else if (boundary === "restoreAttempt") {
+        expect((await store.journal.operations.get(operation.id))?.restoreAttempt).toBeDefined();
+      } else {
+        expect((await store.journal.operations.get(operation.id))?.sourceRuntimeRecovery?.sharedSourceExclusionStarted).toBeDefined();
+        expect(await store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
+      }
+    },
+  );
 });

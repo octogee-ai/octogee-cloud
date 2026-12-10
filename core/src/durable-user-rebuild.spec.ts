@@ -1,9 +1,10 @@
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
+import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { describe, expect, it } from "vitest";
 import {
   requestDurableRebuildRollback, DurableRebuildRollbackRefused, advanceDurableRebuildRollback, assertDurableRebuildRollbackClaimable, reserveDurableRebuild, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
-  readDurableRebuildRequest, readSharedRebuildAgentIds, recordDurableRebuildTargetProgress, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, retryRolledBackSharedRebuild, isCompensatedSharedRebuildRetryParent, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
+  readDurableRebuildRequest, readSharedRebuildAgentIds, recordDurableRebuildTargetProgress, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, retryRolledBackSharedRebuild, isCompensatedSharedRebuildRetryParent, canRestoreAutomaticSharedSourceAgentStores, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
 } from "./durable-user-rebuild.js";
 import { runNormalFleetMutation } from "./normal-fleet-mutation.js";
 import { continuousPlacementMigrationOperationId } from "./placement-migrations.js";
@@ -877,6 +878,68 @@ describe("automatic Shared durable source checkpoint", () => {
     await forward.beginExclusion();
     await expect(forward.rollback("start")).resolves.toBe(false);
     expect(await forward.store.gateways.assignments.get(fromGatewayId, uid)).toMatchObject({ state: "quiescing" });
+  });
+
+  it("allows restoring source agent-store ownership before exclusion even when source pod is not-ready, and refuses after exclusion or cutover", async () => {
+    const h = await sharedCheckpoint();
+    const op = (await h.store.journal.operations.get(operationId))!;
+    const claim = { operationId, claimStartedAt: op.startedAt! };
+
+    const canRestore = () => canRestoreAutomaticSharedSourceAgentStores(h.store, claim, now + 1);
+    await expect(canRestore()).resolves.toBe(true);
+
+    const k8s = (await h.store.fleetRegistry.get(fromGatewayId))!.kubernetes!;
+    await h.store.fleetRegistry.patch(fromGatewayId, {
+      kubernetes: { ...k8s, status: "not-ready", readyPods: 0 },
+    });
+    await expect(canRestore()).resolves.toBe(true);
+    await expect(h.rollback("start")).resolves.toBe(false);
+
+    await h.store.fleetRegistry.patch(fromGatewayId, {
+      kubernetes: { ...k8s, status: "not-ready", readyPods: 0, totalPods: 2 },
+    });
+    await expect(canRestore()).resolves.toBe(false);
+
+    await h.store.fleetRegistry.patch(fromGatewayId, {
+      kubernetes: { ...k8s, status: "not-ready", readyPods: 0, pods: [{ ...k8s.pods![0], uid: "other-pod" }] },
+    });
+    await expect(canRestore()).resolves.toBe(false);
+
+    await h.store.fleetRegistry.patch(fromGatewayId, {
+      kubernetes: { ...k8s, status: "not-ready", readyPods: 0 },
+    });
+    await expect(canRestoreAutomaticSharedSourceAgentStores(
+      h.store,
+      claim,
+      k8s.observedAt + GATEWAY_UNREACHABLE_AFTER_MS + 1,
+    )).resolves.toBe(false);
+
+    await h.store.fleetRegistry.patch(fromGatewayId, { kubernetes: k8s });
+    await h.save();
+    await h.authorizeTarget();
+    await expect(canRestore()).resolves.toBe(true);
+
+    await h.store.journal.operations.patch(operationId, {
+      sourceRuntimeRecovery: { ...(await h.store.journal.operations.get(operationId))!.sourceRuntimeRecovery, sharedSourceRollback: "started" },
+    });
+    await expect(canRestore()).resolves.toBe(true);
+
+    await h.store.journal.operations.patch(operationId, {
+      sourceRuntimeRecovery: { ...(await h.store.journal.operations.get(operationId))!.sourceRuntimeRecovery, sharedSourceRollback: "complete" },
+    });
+    await expect(canRestore()).resolves.toBe(false);
+
+    const excluded = await sharedCheckpoint();
+    const excludedOp = (await excluded.store.journal.operations.get(operationId))!;
+    const excludedClaim = { operationId, claimStartedAt: excludedOp.startedAt! };
+    await excluded.save();
+    await excluded.authorizeTarget();
+    await excluded.beginExclusion();
+    await expect(canRestoreAutomaticSharedSourceAgentStores(excluded.store, excludedClaim, now + 1)).resolves.toBe(false);
+
+    await excluded.confirmExclusion();
+    await excluded.reserve();
+    await expect(canRestoreAutomaticSharedSourceAgentStores(excluded.store, excludedClaim, now + 1)).resolves.toBe(false);
   });
 
   async function addRosteredProject(h: Awaited<ReturnType<typeof sharedCheckpoint>>, archived: boolean, ownerUid = uid) {

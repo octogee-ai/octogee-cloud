@@ -44,9 +44,23 @@ const AGENT_STORE_RELATION_LOCK_WAIT = "SET LOCAL lock_timeout = '2s'";
 const AGENT_STORE_HANDOFF_STATEMENT_TIMEOUT = "SET LOCAL statement_timeout = '30s'";
 const roleFor = (kind: string, id: string) => `octogee_${kind}_${createHash("sha256").update(id).digest("hex").slice(0, 24)}`;
 const sharedSlotRoleFor = (scope: string, gatewayId: string) => roleFor("shared", `${scope}:${gatewayId}`);
+const legacySharedPoolRoleFor = (scope: string) => roleFor("shared", scope);
 const isSharedSlotRole = (rolname: string) => /^octogee_shared_[0-9a-f]{24}$/.test(rolname);
 
 type Queryable = Pick<PoolClient, "query">;
+
+async function resolveSharedOwnerRole(client: Queryable, scope: string, gatewayId: string): Promise<string> {
+  const slotRole = sharedSlotRoleFor(scope, gatewayId);
+  const legacyPoolRole = legacySharedPoolRoleFor(scope);
+  const login = roleFor("gateway", `${scope}:${gatewayId}`);
+  const memberships = await client.query<{ rolname: string }>(
+    "SELECT parent.rolname FROM pg_auth_members m JOIN pg_roles parent ON parent.oid = m.roleid JOIN pg_roles member ON member.oid = m.member WHERE member.rolname = $1 AND parent.rolname IN ($2, $3)",
+    [login, slotRole, legacyPoolRole],
+  );
+  const parents = new Set(memberships.rows.map(row => row.rolname));
+  if (parents.has(legacyPoolRole) && !parents.has(slotRole)) return legacyPoolRole;
+  return slotRole;
+}
 
 function credentialLockKeys({ gatewayIds, uids }: CredentialLockSubjects): string[] {
   const keys = [
@@ -316,7 +330,7 @@ function createSingleCellCredentialProvisioner(adminDsn: string, clientDsn: stri
     const login = roleFor("gateway", `${scope}:${identity.gatewayId}`);
     const unclaimedRole = roleFor("unclaimed", `${scope}:${identity.gatewayId}`);
     const sharedOwner = !identity.user && identity.gatewayClass === "shared";
-    let owner = sharedOwner ? sharedSlotRoleFor(scope, identity.gatewayId) : unclaimedRole;
+    let owner = unclaimedRole;
     if (identity.user) owner = roleFor("builder", `${scope}:${identity.user.uid}`);
     const subjects = { gatewayIds: [identity.gatewayId], uids: identity.user ? [identity.user.uid] : [] };
     const client = await pool.connect();
@@ -325,6 +339,7 @@ function createSingleCellCredentialProvisioner(adminDsn: string, clientDsn: stri
       await client.query(AGENT_STORE_SEARCH_PATH);
       await lockCredentialSubjects(client, subjects);
       await assertCurrent();
+      if (sharedOwner) owner = await resolveSharedOwnerRole(client, scope, identity.gatewayId);
       const { rows: [{ current_user: admin, current_database: database }] } = await client.query("SELECT current_user, current_database()");
       await ensureRole(client, owner);
       await ensureRole(client, login);
@@ -635,7 +650,6 @@ function createSingleCellOwnershipTransferer(
     assertTransferIdentityCell(user, target);
     const userOwner = roleFor("builder", `${scope}:${user.uid}`);
     const sharedOwner = target.gatewayClass === "shared";
-    const owner = sharedOwner ? sharedSlotRoleFor(scope, target.gatewayId) : userOwner;
     const client = await pool.connect();
     try {
       await client.query("BEGIN");
@@ -652,6 +666,7 @@ function createSingleCellOwnershipTransferer(
             !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(store.storeId))) {
         throw new Error("Agent-store handoff inventory is invalid or ambiguous");
       }
+      const owner = sharedOwner ? await resolveSharedOwnerRole(client, scope, target.gatewayId) : userOwner;
       const { rows: [{ current_user: admin }] } = await client.query("SELECT current_user");
       await ensureRole(client, userOwner);
       await adoptRole(client, admin, userOwner);

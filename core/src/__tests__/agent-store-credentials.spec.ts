@@ -39,6 +39,7 @@ const DB = "agents";
 const ADMIN_DSN = `postgresql://fixture:synthetic@localhost/${DB}`;
 const roleFor = (kind: string, id: string) => `octogee_${kind}_${createHash("sha256").update(id).digest("hex").slice(0, 24)}`;
 const slotRole = (gatewayId: string) => roleFor("shared", `${DB}:${gatewayId}`);
+const legacyPoolRole = () => roleFor("shared", DB);
 const builderRole = (uid: string) => roleFor("builder", `${DB}:${uid}`);
 const loginRole = (gatewayId: string) => roleFor("gateway", `${DB}:${gatewayId}`);
 const rows = (...values: Record<string, unknown>[]): Result => ({ rows: values, rowCount: values.length });
@@ -115,6 +116,43 @@ describe("agent-store credential provisioning", () => {
     expect(statements().some(sql => sql.startsWith(`GRANT "${slotRole("shared-a")}" TO "fixture_admin"`))).toBe(false);
     expect(lockKeys()).not.toContain("octogee-agent-store-credentials:shared-catalog");
   });
+
+  it("preserves the legacy pool role on credential refresh for a pre-Wave-1 Shared gateway", async () => {
+    const legacyLogin = loginRole("shared-legacy");
+    on(
+      (sql, params) => sql.includes("pg_auth_members") && params[0] === legacyLogin,
+      rows({ rolname: legacyPoolRole() }),
+    );
+    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
+    await provision({ gatewayId: "shared-legacy", gatewayClass: "shared", token: "token-legacy" }, current);
+
+    expect(statements()).toContain(`GRANT "${legacyPoolRole()}" TO "${legacyLogin}"`);
+    expect(statements()).toContain(`ALTER ROLE "${legacyLogin}" SET role = '${legacyPoolRole()}'`);
+    expect(statements().join("\n")).not.toContain(slotRole("shared-legacy"));
+    expect(statements().at(-1)).toBe("COMMIT");
+  });
+
+  it("strictly uses the per-slot role for Wave-1+ Shared gateways and rejects mixed legacy+slot memberships", async () => {
+    const wave1Login = loginRole("shared-wave1");
+    on(
+      (sql, params) => sql.includes("pg_auth_members") && params[0] === wave1Login,
+      rows({ rolname: slotRole("shared-wave1") }),
+    );
+    const provision = createAgentStoreCredentialProvisioner(ADMIN_DSN, `postgresql://gateway@localhost/${DB}`);
+    await provision({ gatewayId: "shared-wave1", gatewayClass: "shared", token: "token-w1" }, current);
+    expect(statements()).toContain(`ALTER ROLE "${wave1Login}" SET role = '${slotRole("shared-wave1")}'`);
+    expect(statements().join("\n")).not.toContain(legacyPoolRole());
+
+    state.calls = [];
+    const mixedLogin = loginRole("shared-mixed");
+    on(
+      (sql, params) => sql.includes("pg_auth_members") && params[0] === mixedLogin,
+      rows({ rolname: legacyPoolRole() }, { rolname: slotRole("shared-mixed") }),
+    );
+    await expect(provision({ gatewayId: "shared-mixed", gatewayClass: "shared", token: "token-mixed" }, current))
+      .rejects.toThrow("Agent-store Gateway identity changed");
+    expect(statements().at(-1)).toBe("ROLLBACK");
+  });
 });
 
 describe("agent-store ownership transfer between slots", () => {
@@ -181,6 +219,34 @@ describe("agent-store ownership transfer between slots", () => {
       .rejects.toThrow("Agent-store owner changed");
     expect(statements().at(-1)).toBe("ROLLBACK");
   });
+
+  it("transfers to the legacy pool role for a pre-Wave-1 Shared gateway, recovering a schema owned by its slot role", async () => {
+    ownedBy(slotRole("shared-legacy"));
+    on(
+      (sql, params) => sql.includes("pg_auth_members") && params[0] === loginRole("shared-legacy"),
+      rows({ rolname: legacyPoolRole() }),
+    );
+    const transfer = createAgentStoreOwnershipTransferer(ADMIN_DSN, async () => [store]);
+    await transfer({ uid: "uid-alice", slug: "alice" }, { gatewayClass: "shared", gatewayId: "shared-legacy" }, current);
+
+    expect(statements()).toContain(`GRANT "${slotRole("shared-legacy")}" TO "fixture_admin" WITH INHERIT TRUE, SET TRUE`);
+    expect(statements().some(sql => sql.startsWith(`ALTER SCHEMA "${store.schema}" OWNER TO "${legacyPoolRole()}"`))).toBe(true);
+    expect(statements().at(-1)).toBe("COMMIT");
+  });
+
+  it("strictly transfers to the per-slot role for Wave-1+ and new Shared gateways", async () => {
+    ownedBy(legacyPoolRole());
+    on(
+      (sql, params) => sql.includes("pg_auth_members") && params[0] === loginRole("shared-wave1"),
+      rows({ rolname: slotRole("shared-wave1") }),
+    );
+    const transfer = createAgentStoreOwnershipTransferer(ADMIN_DSN, async () => [store]);
+    await transfer({ uid: "uid-alice", slug: "alice" }, { gatewayClass: "shared", gatewayId: "shared-wave1" }, current);
+
+    expect(statements()).toContain(`GRANT "${legacyPoolRole()}" TO "fixture_admin" WITH INHERIT TRUE, SET TRUE`);
+    expect(statements().some(sql => sql.startsWith(`ALTER SCHEMA "${store.schema}" OWNER TO "${slotRole("shared-wave1")}"`))).toBe(true);
+    expect(statements().at(-1)).toBe("COMMIT");
+  });
 });
 
 describe("held return store custody", () => {
@@ -210,6 +276,18 @@ describe("agent-store credential retirement", () => {
 
     expect(statements()).toContain(`REVOKE CREATE ON DATABASE "${DB}" FROM "${slotRole("shared-a")}"`);
     expect(lockKeys()).toEqual(["octogee-agent-store-credentials:gateway:shared-a", "octogee-agent-store-credentials:shared-catalog"]);
+  });
+
+  it("never revokes database CREATE from the legacy shared pool role when retiring a legacy Shared gateway", async () => {
+    on("SELECT oid FROM pg_roles WHERE rolname = $1", rows({ oid: 42 }));
+    on((sql, params) => sql.includes("aclexplode(d.datacl)") && params[0] === legacyPoolRole(), rows({ privilege_type: "CONNECT" }, { privilege_type: "CREATE" }));
+    const revoke = createAgentStoreCredentialRevoker(ADMIN_DSN);
+    await revoke("shared-legacy", current);
+
+    expect(statements()).toContain(`ALTER ROLE "${loginRole("shared-legacy")}" NOLOGIN`);
+    expect(statements().join("\n")).not.toContain(legacyPoolRole());
+    expect(statements().some(sql => sql.includes("REVOKE CREATE ON DATABASE"))).toBe(false);
+    expect(statements().at(-1)).toBe("COMMIT");
   });
 });
 
