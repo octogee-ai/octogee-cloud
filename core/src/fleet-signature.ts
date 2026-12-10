@@ -133,3 +133,21 @@ function normalizeKeyMaterial(raw: string): string {
 export function heldNativeSourceReconcileJobId(migrationId: string, gatewayId: string): string {
   return gatewayScopedJobId(`held-native-source-reconcile/${migrationId}`, gatewayId);
 }
+
+export async function sendSignedFleetHttpWithLegacyFallback<T>(
+  privateKeyPem: string,
+  request: FleetHttpRequest,
+  send: (signature: string) => Promise<{
+    readonly status: number;
+    readonly result: T;
+    readonly drain?: () => Promise<void>;
+  }>,
+): Promise<T> {
+  const first = await send(signFleetHttpRequest(privateKeyPem, request));
+  if (first.status !== 401) {
+    return first.result;
+  }
+  await first.drain?.();
+  const second = await send(signFleetRequest(privateKeyPem, request.jobId, request.rawBody));
+  return second.result;
+}

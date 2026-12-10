@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { verifyFleetHttpRequest } from "@octogee/core/fleet-signature";
+import { verifyFleetHttpRequest, verifyFleetRequest } from "@octogee/core/fleet-signature";
 import {
   FLEET_STATE_PATH,
   SIGNATURE_HEADER,
@@ -179,5 +179,52 @@ describe("createFleetStateFetcher", () => {
       .resolves.toBeNull();
 
     expect((log.mock.calls[0] as [string])[0]).toContain("malformed");
+  });
+
+  it("retries once with a legacy signature on 401 for pre-v1 gateways", async () => {
+    const fetchImpl = vi.fn<typeof fetch>(async (_url, init) => {
+      const rawBody = init?.body as string;
+      const sig = (init?.headers as Record<string, string>)[SIGNATURE_HEADER];
+      if (verifyFleetRequest(FLEET_KEY_PAIR.publicKey, "req-legacy", rawBody, sig)) {
+        return okResponse();
+      }
+      return { ok: false, status: 401 } as Response;
+    });
+    const log = vi.fn();
+
+    const state = await fetcherWith(fetchImpl, log, "req-legacy")("builder-jack");
+
+    expect(state).toMatchObject({ status: "ready", users: ["jack"] });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(log).toHaveBeenCalledTimes(1);
+    expect((log.mock.calls[0] as [string])[0]).toContain("healthy");
+    const firstInit = fetchImpl.mock.calls[0]![1] as RequestInit;
+    const secondInit = fetchImpl.mock.calls[1]![1] as RequestInit;
+    expect(secondInit.body).toBe(firstInit.body);
+    expect(verifyFleetHttpRequest(
+      FLEET_KEY_PAIR.publicKey,
+      { method: "POST", path: `${FLEET_STATE_PATH}/builder-jack`, jobId: "req-legacy", rawBody: firstInit.body as string },
+      (firstInit.headers as Record<string, string>)[SIGNATURE_HEADER],
+    )).toBe(true);
+    expect(verifyFleetRequest(
+      FLEET_KEY_PAIR.publicKey,
+      "req-legacy",
+      secondInit.body as string,
+      (secondInit.headers as Record<string, string>)[SIGNATURE_HEADER],
+    )).toBe(true);
+  });
+
+  it("does not retry non-401 failures and surfaces double-401 after a single retry", async () => {
+    for (const status of [400, 403, 404, 500]) {
+      const fetchImpl = vi.fn(async () => ({ ok: false, status }) as Response);
+      await expect(fetcherWith(fetchImpl as unknown as typeof fetch)("builder-jack")).resolves.toBeNull();
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    }
+
+    const double401 = vi.fn(async () => ({ ok: false, status: 401 }) as Response);
+    const log = vi.fn();
+    await expect(fetcherWith(double401 as unknown as typeof fetch, log)("builder-jack")).resolves.toBeNull();
+    expect(double401).toHaveBeenCalledTimes(2);
+    expect((log.mock.calls[0] as [string])[0]).toContain("401");
   });
 });

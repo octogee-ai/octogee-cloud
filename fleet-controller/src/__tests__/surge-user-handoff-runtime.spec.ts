@@ -1210,6 +1210,6 @@ describe("surge handoff direct pod transport", () => {
     expect(log).toHaveBeenCalledWith(
       expect.stringContaining("does not match the fleet controller's signing key"),
     );
-    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fetch).toHaveBeenCalledTimes(4);
   });
 });

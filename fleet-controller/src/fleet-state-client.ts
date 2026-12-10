@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 
-import { signFleetHttpRequest } from "@octogee/core/fleet-signature";
+import { sendSignedFleetHttpWithLegacyFallback } from "@octogee/core/fleet-signature";
 import {
   FLEET_STATE_PATH,
   SIGNATURE_HEADER,
@@ -73,20 +73,27 @@ export async function requestFleetState(input: FleetStateRequest): Promise<Respo
   };
   const rawBody = JSON.stringify(body);
   const path = `${FLEET_STATE_PATH}/${input.gatewayId}`;
-  return input.fetchImpl(`${input.baseUrl}${path}`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      [SIGNATURE_HEADER]: signFleetHttpRequest(input.privateKey, {
+  const deadline = Date.now() + input.timeoutMs;
+  return sendSignedFleetHttpWithLegacyFallback(
+    input.privateKey,
+    { method: "POST", path, jobId: body.requestId, rawBody },
+    async (signature) => {
+      const response = await input.fetchImpl(`${input.baseUrl}${path}`, {
         method: "POST",
-        path,
-        jobId: body.requestId,
-        rawBody,
-      }),
+        headers: {
+          "content-type": "application/json",
+          [SIGNATURE_HEADER]: signature,
+        },
+        body: rawBody,
+        signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
+      });
+      return {
+        status: response.status,
+        result: response,
+        drain: async () => { await response.body?.cancel().catch(() => {}); },
+      };
     },
-    body: rawBody,
-    signal: AbortSignal.timeout(input.timeoutMs),
-  });
+  );
 }
 
 export async function readPrivateProjectAgentWorkspace(input: FleetStateRequest & { privateProjectCoachSlug: string }): Promise<boolean | undefined> {

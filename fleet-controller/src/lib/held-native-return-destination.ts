@@ -1,6 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { isIP } from "node:net";
-import { gatewayScopedJobId, signFleetHttpRequest } from "@octogee/core/fleet-signature";
+import {
+  gatewayScopedJobId,
+  sendSignedFleetHttpWithLegacyFallback,
+} from "@octogee/core/fleet-signature";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
 import { listSurgePods, type SurgeKubectl } from "../surge-user-handoff-runtime.js";
 import type { VerifyHeldNativeReturnCustody } from "./held-native-return-worker.js";
@@ -45,7 +48,11 @@ export function createHeldNativeReturnDestinationVerifier(deps: {
       method: "POST", body, redirect: "error", signal: AbortSignal.timeout(5_000),
       headers: { "content-type": "application/json", [SIGNATURE_HEADER]: signature },
     });
-    return { status: response.status, proof: response.status === 200 ? await response.json() as unknown : null };
+    if (response.status !== 200) {
+      await response.body?.cancel().catch(() => {});
+      return { status: response.status, proof: null };
+    }
+    return { status: response.status, proof: await response.json() as unknown };
   }
 
   return async (authority, assertCurrent) => {
@@ -55,13 +62,19 @@ export function createHeldNativeReturnDestinationVerifier(deps: {
     const expected = { migrationId: authority.schedulerMigrationId, slug: authority.slug, nonce: randomBytes(16).toString("hex") };
     const body = JSON.stringify(expected);
     const path = `/target-import-hold/${encodeURIComponent(gatewayId)}`;
-    const signature = signFleetHttpRequest(deps.privateKey, {
-      method: "POST",
-      path,
-      jobId: gatewayScopedJobId(expected.migrationId, gatewayId),
-      rawBody: body,
-    });
-    const { status, proof: witness } = await requestWitness(pod, path, body, signature);
+    const { status, proof: witness } = await sendSignedFleetHttpWithLegacyFallback(
+      deps.privateKey,
+      {
+        method: "POST",
+        path,
+        jobId: gatewayScopedJobId(expected.migrationId, gatewayId),
+        rawBody: body,
+      },
+      async (signature) => {
+        const result = await requestWitness(pod, path, body, signature);
+        return { status: result.status, result };
+      },
+    );
     if (status !== 200) throw new Error(`Held Native return destination cannot attest import exclusion (${status})`);
     const proof = witness as (typeof expected & { held?: boolean }) | null;
     if (proof?.held !== true || proof.migrationId !== expected.migrationId || proof.slug !== expected.slug || proof.nonce !== expected.nonce) {

@@ -17,7 +17,7 @@ import {
 import { isUserActivateOperationIdFor } from "@octogee/shared/types/isolated-operation-ids";
 import type { MigrationSyncMode } from "@octogee/core/fleet-migration";
 import type { MigrationClient, TransferImportResponse } from "@octogee/core/fleet-migration-client";
-import { gatewayScopedJobId, signFleetHttpRequest } from "@octogee/core/fleet-signature";
+import { gatewayScopedJobId, sendSignedFleetHttpWithLegacyFallback } from "@octogee/core/fleet-signature";
 import { withLogContext } from "@octogee/shared/server/service-logger";
 
 const DEFAULT_LEASE_MS = MIGRATION_TRANSFER_LEASE_MS;
@@ -188,25 +188,31 @@ async function postSignedJson<Resp>(
   },
 ): Promise<Resp> {
   const rawBody = JSON.stringify(opts.body);
-  const signature = signFleetHttpRequest(deps.privateKey, {
-    method: "POST",
-    path: opts.path,
-    jobId: gatewayScopedJobId(opts.migrationId, opts.gatewayId),
-    rawBody,
-  });
+  const jobId = gatewayScopedJobId(opts.migrationId, opts.gatewayId);
   const url = `${opts.baseUrl ?? deps.resolveGatewayUrl(opts.transportId)}${opts.path}`;
   const timeoutMs = opts.path.startsWith("/finish-rsync-import/")
     ? MIGRATION_IMPORT_FINISH_TIMEOUT_MS : MIGRATION_TRANSFER_TIMEOUT_MS;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(new Error(`${opts.path} timed out after ${timeoutMs}ms`)), timeoutMs);
-  const init = {
-    method: "POST", headers: { "content-type": "application/json", [SIGNATURE_HEADER]: signature },
-    body: rawBody, signal: controller.signal,
-  };
   try {
-    const res = deps.fetchImpl === globalThis.fetch
-      ? await undiciFetch(url, { ...init, dispatcher: controlDispatcher })
-      : await deps.fetchImpl(url, init);
+    const res = await sendSignedFleetHttpWithLegacyFallback(
+      deps.privateKey,
+      { method: "POST", path: opts.path, jobId, rawBody },
+      async (signature) => {
+        const init = {
+          method: "POST", headers: { "content-type": "application/json", [SIGNATURE_HEADER]: signature },
+          body: rawBody, signal: controller.signal,
+        };
+        const response = deps.fetchImpl === globalThis.fetch
+          ? await undiciFetch(url, { ...init, dispatcher: controlDispatcher })
+          : await deps.fetchImpl(url, init);
+        return {
+          status: response.status,
+          result: response,
+          drain: async () => { await response.body?.cancel().catch(() => {}); },
+        };
+      },
+    );
     if (!res.ok) {
       const text = await res.text();
       throw new Error(`${opts.path}: ${res.status} ${text}`);
