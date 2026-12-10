@@ -1,7 +1,7 @@
 import { probeRestoreStartupReadiness } from "../lib/restore-startup-readiness.js";
 import { readInitialSharedConfigSource } from "../lib/initial-shared-config.js";
 import { isDeepStrictEqual } from "node:util";
-import { armAutomaticSharedRebuild, beginAutomaticSharedExclusion, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion,
+import { armAutomaticSharedRebuild, beginAutomaticSharedExclusion, canRestoreAutomaticSharedSourceAgentStores, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion,
   reserveAutomaticSharedRebuild, saveAutomaticSharedRebuild, setAutomaticSharedSourceRollback, DurableRebuildApprovalChangedError, SharedRetirementJournalMissingError, SharedRebuildRetryRefused, normalizeDurableConfigOmissions, readDurableRebuildRequest, type DurableRebuildDisks, type DurableRebuildRequest, type DurableRebuildRestore, type DurableRebuildWriters } from "@octogee/core/durable-user-rebuild";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { compareVerifiedOpenClawBuilds, type CompareInstalledOpenClaw, type RebuildProof, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
@@ -3361,6 +3361,17 @@ async function recoverAutomaticSharedSource(deps: MigrateUserDeps, owner: Automa
 ): Promise<boolean> {
   const { claim, slug, fromGatewayId: gatewayId, source } = input;
   await ctx.assertActiveClaim!(true);
+  if (deps.prepareMigrationAgentStores && await canRestoreAutomaticSharedSourceAgentStores(owner.store, claim, deps.now())) {
+    await deps.prepareMigrationAgentStores(gatewayId, slug, {
+      expectedUserUid: input.uid,
+      assertCurrent: async () => {
+        await ctx.assertActiveClaim!(true);
+        if (!await canRestoreAutomaticSharedSourceAgentStores(owner.store, claim, deps.now())) {
+          throw new Error("automatic Shared rebuild source agent-store restore custody changed");
+        }
+      },
+    });
+  }
   if (!await setAutomaticSharedSourceRollback(owner.store, claim, "start", deps.now())) return false;
   const url = await owner.sourceRecoveryUrl(gatewayId, source, slug);
   const client = deps.buildClient(() => url);

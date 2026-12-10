@@ -667,7 +667,7 @@ async function recordActiveTargetAvailability(tx: PlatformStateTransaction, user
 
 type SharedRebuildRelease = DurableRebuildRequest["targetRelease"];
 
-type SharedWriterSelection = { uid: unknown; name: unknown; release: SharedRebuildRelease };
+type SharedWriterSelection = { uid: unknown; name: unknown; release: SharedRebuildRelease; requireReady?: boolean };
 
 function automaticSharedRootMatches(root: GatewayRoot, release: SharedRebuildRelease, role: "source" | "target") {
   const active = root.desiredStatus === "running" || (role === "source" && root.desiredStatus === "draining");
@@ -681,7 +681,8 @@ function automaticSharedRegistryMatches(runtime: FleetRegistryRecord, selection:
   return observed && [
     runtime.runtime === "cluster", runtime.release === selection.release.release,
     runtime.openclawHealthyBuild === selection.release.openclawSourceSha,
-    observed.status === "ready", observed.totalPods === 1, observed.readyPods === 1,
+    selection.requireReady === false || (observed.status === "ready" && observed.readyPods === 1),
+    observed.totalPods === 1,
     observed.observedAt <= now, observed.observedAt >= now - GATEWAY_UNREACHABLE_AFTER_MS,
     observed.pods?.length === 1, typeof selection.uid === "string", typeof selection.name === "string",
     pod?.uid === selection.uid, pod?.name === selection.name,
@@ -1300,6 +1301,29 @@ export async function armAutomaticSharedRebuild(
       plannedSharedRestore: { targetPodUid: target.podUid, targetPodName: target.podName } },
       lastProgressAt: now,
     }, { revision: op.revision, status: ["running"], startedAt: claim.claimStartedAt });
+  });
+}
+
+export async function canRestoreAutomaticSharedSourceAgentStores(
+  store: PlatformStateStore,
+  claim: AutomaticSharedClaim,
+  now = Date.now(),
+): Promise<boolean> {
+  return store.transaction({ label: "automatic-shared-rebuild.can-restore-source-stores", readOnly: true }, async tx => {
+    const scope = await readAutomaticSharedClaim(tx, claim);
+    const { op, uid, fromGatewayId, sourceRelease, sourcePod } = scope;
+    const saved = op.sourceRuntimeRecovery;
+    if (op.restoreAttempt || op.cutoverCommittedAt !== undefined || saved?.sharedSourceExclusionStarted !== undefined ||
+        saved?.sharedSourceRollback === "complete") {
+      return false;
+    }
+    const [user, assignments, originalWriter] = await Promise.all([
+      tx.users.records.get(uid), tx.gateways.assignments.listForUid(uid),
+      automaticSharedWriterMatches(tx, fromGatewayId, { ...sourcePod, release: sourceRelease, requireReady: false }, "source", now),
+    ]);
+    const [source] = assignments;
+    return Boolean(originalWriter && assignments.length === 1 &&
+      await ownsAutomaticSharedSource(tx, user, scope) && holdsAutomaticSharedSource(source, scope));
   });
 }
 
