@@ -501,6 +501,11 @@ describe("cell-aware credentials, handoffs, erasure, and cross-cell refusal", ()
     expect(await accounts.create({ userId: "u2", name: "bob", email: "bob@example.com" })).toEqual({ kind: "created", userId: "u2" });
     expect(await accounts.create({ userId: "u3", name: "carol", email: "carol@example.com" })).toEqual({ kind: "created", userId: "u3" });
     expect(await accounts.create({ userId: "u4", name: "dave", email: "dave@example.com" })).toEqual({ kind: "created", userId: "u4" });
+    await expect(
+      platformStateUserAccounts(store, {
+        agentStoreCells: { activeCellIds: [], maxUsersPerCell: 2 },
+      }).create({ userId: "u5", name: "erin", email: "erin@example.com" }),
+    ).rejects.toThrow(AgentStoreCellCapacityError);
 
     expect((await store.users.records.get("u1"))?.agentStoreShardId).toBe("agent_store_01");
     expect((await store.users.records.get("u2"))?.agentStoreShardId).toBe("agent_store_02");

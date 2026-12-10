@@ -103,9 +103,6 @@ export function allocateAgentStoreShardId(input: {
   if (!Number.isSafeInteger(maxUsersPerCell) || maxUsersPerCell < 1) {
     throw new Error(`maxUsersPerCell must be a positive integer, got ${String(maxUsersPerCell)}`);
   }
-  if (input.cellLoads.length === 0) {
-    return DEFAULT_AGENT_STORE_SHARD_ID;
-  }
   const active = input.cellLoads.filter((entry) => entry.active !== false);
   for (const entry of active) {
     if (!isValidAgentStoreShardId(entry.shardId)) {

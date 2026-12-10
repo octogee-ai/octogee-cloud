@@ -351,7 +351,7 @@ export async function selectAgentStoreShardForAdmission(
   if (options.existingShardId != null) {
     return effectiveAgentStoreShardId(options.existingShardId);
   }
-  const activeCellIds = options.activeCellIds?.length ? options.activeCellIds : [DEFAULT_AGENT_STORE_SHARD_ID];
+  const activeCellIds = options.activeCellIds ?? [DEFAULT_AGENT_STORE_SHARD_ID];
   const cellLoads = await readAgentStoreCellLoads(reader, activeCellIds);
   return allocateAgentStoreShardId({
     existingShardId: options.existingShardId,

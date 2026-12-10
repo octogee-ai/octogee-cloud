@@ -105,13 +105,20 @@ describe("agent-store-cells", () => {
     ).toBe("agent_store_01");
   });
 
-  it("throws AgentStoreCellCapacityError when every active cell is at capacity", () => {
+  it("throws AgentStoreCellCapacityError when every active cell is at capacity or active set is empty", () => {
     expect(() =>
       allocateAgentStoreShardId({
         cellLoads: [
           { shardId: "agent_store_01", userCount: 1750 },
           { shardId: "agent_store_02", userCount: 1750 },
         ],
+        maxUsersPerCell: 1750,
+      }),
+    ).toThrow(AgentStoreCellCapacityError);
+
+    expect(() =>
+      allocateAgentStoreShardId({
+        cellLoads: [],
         maxUsersPerCell: 1750,
       }),
     ).toThrow(AgentStoreCellCapacityError);
