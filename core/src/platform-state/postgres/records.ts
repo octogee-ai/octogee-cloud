@@ -20,7 +20,7 @@ export type FenceCheck =
   | {
       readonly fence: FenceName;
       readonly column: ColumnSpec;
-      readonly match: "equals" | "oneOf";
+      readonly match: "equals" | "oneOf" | "nullOrEquals";
       readonly expected: unknown;
     };
 
@@ -35,6 +35,10 @@ export function revisionFence(expected: Revision | undefined): FenceCheck[] {
 
 export function equalsFence(fence: FenceName, spec: ColumnSpec, expected: unknown): FenceCheck[] {
   return expected === undefined ? [] : [{ fence, column: spec, match: "equals", expected }];
+}
+
+export function nullOrEqualsFence(fence: FenceName, spec: ColumnSpec, expected: unknown): FenceCheck[] {
+  return expected === undefined ? [] : [{ fence, column: spec, match: "nullOrEquals", expected }];
 }
 
 export function oneOfFence(fence: FenceName, spec: ColumnSpec, expected: readonly unknown[] | undefined): FenceCheck[] {
@@ -80,6 +84,10 @@ function fencePredicate(check: FenceCheck, parameters: SqlParameters): string {
     const arrayCast = cast + "[]";
     return `${name} = ANY(${parameters.add(encoded, arrayCast)})`;
   }
+  if (check.match === "nullOrEquals") {
+    const encoded = check.column.type === "jsonb" ? JSON.stringify(check.expected) : check.expected;
+    return `(${name} IS NULL OR ${name} = ${parameters.add(encoded, cast)})`;
+  }
   if (check.expected === null) {
     return check.column.type === "jsonb" ? `(${name} IS NULL OR ${name} = 'null'::jsonb)` : `${name} IS NULL`;
   }
@@ -95,6 +103,7 @@ function actualFenceValue(check: FenceCheck, row: Row): unknown {
 function fenceHolds(check: FenceCheck, actual: unknown): boolean {
   if (!("column" in check)) return actual === check.expected;
   if (check.match === "oneOf") return (check.expected as readonly unknown[]).some((value) => isDeepStrictEqual(value, actual));
+  if (check.match === "nullOrEquals") return actual === null || actual === undefined || isDeepStrictEqual(check.expected, actual);
   return isDeepStrictEqual(check.expected, actual);
 }
 

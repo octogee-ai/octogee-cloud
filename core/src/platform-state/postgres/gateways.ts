@@ -22,6 +22,7 @@ import {
   deleteRecord,
   equalsFence,
   insertRecord,
+  nullOrEqualsFence,
   oneOfFence,
   revisionFence,
   selectByKey,
@@ -137,6 +138,7 @@ const RETIREMENT_VERSION = columnFor(GATEWAYS_TABLE, rootKey(""), "retirementVer
 const DESIRED_STATUS = columnFor(GATEWAYS_TABLE, rootKey(""), "desiredStatus");
 const ALLOCATION_GENERATION = columnFor(GATEWAYS_TABLE, rootKey(""), "allocationGeneration");
 const RUNTIME_RESTART_FENCE = columnFor(GATEWAYS_TABLE, rootKey(""), "runtimeRestartFence");
+const AGENT_STORE_SHARD_ID = columnFor(GATEWAYS_TABLE, rootKey(""), "agentStoreShardId");
 const LAST_ERROR_SLUG = column("lastErrorSlug", "text", { column: "last_error_slug" });
 const ASSIGNMENT_EPOCH = columnFor(GATEWAY_ASSIGNMENTS_TABLE, assignmentKey("", ""), "epoch");
 const ASSIGNMENT_UPDATED_AT = columnFor(GATEWAY_ASSIGNMENTS_TABLE, assignmentKey("", ""), "updatedAt");
@@ -218,6 +220,14 @@ function decodeVmRuntime(row: Row): Stored<GatewayVmRuntimeBundle> {
   return { ...bundle, revision: revisionOf(row) };
 }
 
+function stickyAgentStoreShardFences(agentStoreShardId: unknown): FenceCheck[] {
+  if (agentStoreShardId === undefined) return [];
+  if (agentStoreShardId === null || isClearField(agentStoreShardId)) {
+    return equalsFence("present", AGENT_STORE_SHARD_ID, null);
+  }
+  return nullOrEqualsFence("present", AGENT_STORE_SHARD_ID, agentStoreShardId);
+}
+
 function rootFences(fence: GatewayRootFence | undefined): FenceCheck[] {
   return [
     ...revisionFence(fence?.revision),
@@ -291,7 +301,8 @@ function createRootsRepository(session: PostgresSession): GatewayRootsRepository
 
     async patch(gatewayId, patch, fence) {
       const fields = rootColumns(gatewayId, patch);
-      await updateRecord(session, "gateways.roots.patch", target(gatewayId), fields, rootFences(fence));
+      const fences = [...rootFences(fence), ...stickyAgentStoreShardFences(patch.agentStoreShardId)];
+      await updateRecord(session, "gateways.roots.patch", target(gatewayId), fields, fences);
     },
 
     async compareAndSetRuntimeRestartFence(gatewayId, expected, next) {

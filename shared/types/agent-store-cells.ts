@@ -1,34 +1,18 @@
 export const DEFAULT_AGENT_STORE_SHARD_ID = "agent_store_01";
 export const DEFAULT_MAX_USERS_PER_AGENT_STORE_CELL = 1750;
 export const AGENT_STORE_SHARD_ID_PATTERN = /^agent_store_\d{2,4}$/;
-const SAFE_CONFIGURED_CELL_ID_PATTERN = /^[a-z][a-z0-9_]{0,62}$/;
 
-export function isValidAgentStoreShardId(
-  value: unknown,
-  configuredCellIds?: readonly string[],
-): value is string {
-  if (typeof value !== "string" || value.length === 0) return false;
-  if (AGENT_STORE_SHARD_ID_PATTERN.test(value)) return true;
-  return (
-    configuredCellIds !== undefined &&
-    SAFE_CONFIGURED_CELL_ID_PATTERN.test(value) &&
-    configuredCellIds.includes(value)
-  );
+export function isValidAgentStoreShardId(value: unknown): value is string {
+  return typeof value === "string" && AGENT_STORE_SHARD_ID_PATTERN.test(value);
 }
 
-export function normalizeAgentStoreShardId(
-  value: unknown,
-  configuredCellIds?: readonly string[],
-): string | null {
-  return isValidAgentStoreShardId(value, configuredCellIds) ? value : null;
+export function normalizeAgentStoreShardId(value: unknown): string | null {
+  return isValidAgentStoreShardId(value) ? value : null;
 }
 
-export function effectiveAgentStoreShardId(
-  value: string | null | undefined,
-  configuredCellIds?: readonly string[],
-): string {
+export function effectiveAgentStoreShardId(value: string | null | undefined): string {
   if (value === undefined || value === null) return DEFAULT_AGENT_STORE_SHARD_ID;
-  if (!isValidAgentStoreShardId(value, configuredCellIds)) {
+  if (!isValidAgentStoreShardId(value)) {
     throw new Error(`Invalid agentStoreShardId: ${JSON.stringify(value)}`);
   }
   return value;
@@ -89,13 +73,13 @@ export function computeAgentStoreCellLoads(
 ): AgentStoreCellLoad[] {
   const uniqueIds = [...new Set(activeCellIds)].sort((a, b) => a.localeCompare(b));
   for (const shardId of uniqueIds) {
-    if (!isValidAgentStoreShardId(shardId, uniqueIds)) {
+    if (!isValidAgentStoreShardId(shardId)) {
       throw new Error(`Invalid agent-store cell id: ${JSON.stringify(shardId)}`);
     }
   }
   const counts = new Map<string, number>(uniqueIds.map((id) => [id, 0]));
   for (const user of users) {
-    const shardId = effectiveAgentStoreShardId(user.agentStoreShardId, uniqueIds);
+    const shardId = effectiveAgentStoreShardId(user.agentStoreShardId);
     if (counts.has(shardId)) {
       counts.set(shardId, (counts.get(shardId) ?? 0) + 1);
     }
@@ -112,9 +96,8 @@ export function allocateAgentStoreShardId(input: {
   readonly cellLoads: readonly AgentStoreCellLoad[];
   readonly maxUsersPerCell?: number;
 }): string {
-  const configuredIds = input.cellLoads.map((entry) => entry.shardId);
   if (input.existingShardId !== undefined && input.existingShardId !== null) {
-    return effectiveAgentStoreShardId(input.existingShardId, configuredIds);
+    return effectiveAgentStoreShardId(input.existingShardId);
   }
   const maxUsersPerCell = input.maxUsersPerCell ?? DEFAULT_MAX_USERS_PER_AGENT_STORE_CELL;
   if (!Number.isSafeInteger(maxUsersPerCell) || maxUsersPerCell < 1) {
@@ -125,7 +108,7 @@ export function allocateAgentStoreShardId(input: {
   }
   const active = input.cellLoads.filter((entry) => entry.active !== false);
   for (const entry of active) {
-    if (!isValidAgentStoreShardId(entry.shardId, configuredIds)) {
+    if (!isValidAgentStoreShardId(entry.shardId)) {
       throw new Error(`Invalid agent-store cell id: ${JSON.stringify(entry.shardId)}`);
     }
     if (!Number.isSafeInteger(entry.userCount) || entry.userCount < 0) {
@@ -167,9 +150,8 @@ function crossCellDetails(input: {
 function resolveOptionalShard(
   present: boolean,
   shardId: string | null | undefined,
-  configuredCellIds?: readonly string[],
 ): string | undefined {
-  return present ? effectiveAgentStoreShardId(shardId, configuredCellIds) : undefined;
+  return present ? effectiveAgentStoreShardId(shardId) : undefined;
 }
 
 export function assertSameAgentStoreCell(input: {
@@ -179,18 +161,15 @@ export function assertSameAgentStoreCell(input: {
   readonly sourceShardId?: string | null;
   readonly targetGatewayId?: string;
   readonly targetShardId?: string | null;
-  readonly configuredCellIds?: readonly string[];
 }): string {
-  const targetShard = effectiveAgentStoreShardId(input.targetShardId, input.configuredCellIds);
+  const targetShard = effectiveAgentStoreShardId(input.targetShardId);
   const sourceShard = resolveOptionalShard(
     input.sourceGatewayId !== undefined || input.sourceShardId !== undefined,
     input.sourceShardId,
-    input.configuredCellIds,
   );
   const userShard = resolveOptionalShard(
     input.uid !== undefined || input.userShardId !== undefined,
     input.userShardId,
-    input.configuredCellIds,
   );
   const details = crossCellDetails({
     uid: input.uid,

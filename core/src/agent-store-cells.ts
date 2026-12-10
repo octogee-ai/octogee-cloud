@@ -50,6 +50,23 @@ export interface AgentStoreRuntimeDsnOptions {
   readonly cellDsns?: Readonly<Record<string, string>>;
 }
 
+export interface AgentStoreCellAllocationConfig {
+  readonly activeCellIds: readonly string[];
+  readonly maxUsersPerCell?: number;
+}
+
+let cachedEnvCellDsns: { readonly raw: string; readonly parsed: Readonly<Record<string, string>> } | null = null;
+
+function parseCachedEnvCellDsns(raw: string | undefined): Readonly<Record<string, string>> {
+  if (raw === undefined || raw.trim() === "") return {};
+  if (cachedEnvCellDsns !== null && cachedEnvCellDsns.raw === raw) {
+    return cachedEnvCellDsns.parsed;
+  }
+  const parsed = parseAgentStoreCellDsnMap(raw, "AGENT_STORE_CELL_DSNS");
+  cachedEnvCellDsns = { raw, parsed };
+  return parsed;
+}
+
 function assertValidDsn(dsn: string, label: string): string {
   const trimmed = dsn.trim();
   if (!trimmed) throw new Error(`${label} must be a non-empty PostgreSQL URL`);
@@ -80,10 +97,9 @@ export function parseAgentStoreCellDsnMap(
     throw new Error(`${envVarName} must be a JSON object mapping cell ids to PostgreSQL DSNs`);
   }
   const entries = Object.entries(parsed as Record<string, unknown>);
-  const keys = entries.map(([key]) => key);
   const result: Record<string, string> = {};
   for (const [shardId, value] of entries) {
-    if (!isValidAgentStoreShardId(shardId, keys)) {
+    if (!isValidAgentStoreShardId(shardId)) {
       throw new Error(`${envVarName} contains invalid cell id ${JSON.stringify(shardId)}`);
     }
     if (typeof value !== "string") {
@@ -139,14 +155,14 @@ export function createAgentStoreCellRegistry(config: AgentStoreCellDsnMap): Agen
   }
   const adminMap = new Map<string, string>();
   for (const [shardId, dsn] of adminEntries) {
-    if (!isValidAgentStoreShardId(shardId, allKeys)) {
+    if (!isValidAgentStoreShardId(shardId)) {
       throw new Error(`Invalid agent-store cell id: ${JSON.stringify(shardId)}`);
     }
     adminMap.set(shardId, assertValidDsn(dsn, `agent-store admin DSN for ${shardId}`));
   }
   const clientMap = new Map<string, string>();
   for (const [shardId, dsn] of clientEntries) {
-    if (!isValidAgentStoreShardId(shardId, allKeys)) {
+    if (!isValidAgentStoreShardId(shardId)) {
       throw new Error(`Invalid agent-store cell id: ${JSON.stringify(shardId)}`);
     }
     clientMap.set(shardId, assertValidDsn(dsn, `agent-store client DSN for ${shardId}`));
@@ -171,7 +187,7 @@ export function createAgentStoreCellRegistry(config: AgentStoreCellDsnMap): Agen
       return adminMap.has(shardId) || clientMap.has(shardId);
     },
     resolveAdminDsn(shardId?: string | null): string {
-      const target = effectiveAgentStoreShardId(shardId, allKeys);
+      const target = effectiveAgentStoreShardId(shardId);
       const dsn = adminMap.get(target);
       if (!dsn) {
         throw new Error(`No PostgreSQL agent-store admin DSN configured for cell ${target}`);
@@ -179,7 +195,7 @@ export function createAgentStoreCellRegistry(config: AgentStoreCellDsnMap): Agen
       return dsn;
     },
     resolveClientDsn(shardId?: string | null): string {
-      const target = effectiveAgentStoreShardId(shardId, allKeys);
+      const target = effectiveAgentStoreShardId(shardId);
       const dsn = clientMap.get(target);
       if (!dsn) {
         throw new Error(`No PostgreSQL agent-store client DSN configured for cell ${target}`);
@@ -244,15 +260,47 @@ export function createAgentStoreCellRegistryFromEnv(
   return createAgentStoreCellRegistry({ adminDsns, clientDsns, activeCellIds, maxUsersPerCell });
 }
 
+export function resolveAgentStoreCellAllocationFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): AgentStoreCellAllocationConfig | null {
+  const hasCellEnv = Boolean(
+    env.AGENT_STORE_CELL_ADMIN_DSNS?.trim() ||
+    env.AGENT_STORE_CELL_DSNS?.trim() ||
+    env.AGENT_STORE_CELL_CLIENT_DSNS?.trim() ||
+    env.AGENT_STORE_ACTIVE_CELLS?.trim() ||
+    env.AGENT_STORE_MAX_USERS_PER_CELL?.trim(),
+  );
+  if (!hasCellEnv) return null;
+  const adminDsns = parseAgentStoreCellDsnMap(env.AGENT_STORE_CELL_ADMIN_DSNS, "AGENT_STORE_CELL_ADMIN_DSNS");
+  const rawClientCells = env.AGENT_STORE_CELL_DSNS ?? env.AGENT_STORE_CELL_CLIENT_DSNS;
+  const clientDsns = parseAgentStoreCellDsnMap(rawClientCells, "AGENT_STORE_CELL_DSNS");
+  applyDefaultCellFallback(adminDsns, env.OPENCLAW_AGENT_STORE_ADMIN_DSN, "OPENCLAW_AGENT_STORE_ADMIN_DSN");
+  applyDefaultCellFallback(
+    clientDsns,
+    env.OPENCLAW_AGENT_STORE_CLIENT_DSN ?? env.OPENCLAW_AGENT_STORE_DSN,
+    "OPENCLAW_AGENT_STORE_CLIENT_DSN",
+  );
+  const knownCellIds = [...new Set([...Object.keys(adminDsns), ...Object.keys(clientDsns)])].sort((a, b) =>
+    a.localeCompare(b),
+  );
+  const fallbackCells = knownCellIds.length > 0 ? knownCellIds : [DEFAULT_AGENT_STORE_SHARD_ID];
+  return {
+    activeCellIds: parseActiveCellIds(env.AGENT_STORE_ACTIVE_CELLS, fallbackCells),
+    maxUsersPerCell: parseMaxUsersPerCell(env.AGENT_STORE_MAX_USERS_PER_CELL),
+  };
+}
+
 function resolveExplicitShardRuntimeDsn(
   shardId: string,
-  mergedCells: Readonly<Record<string, string>>,
-  defaultEnvDsn: string | undefined,
+  options: AgentStoreRuntimeDsnOptions | undefined,
+  env: NodeJS.ProcessEnv,
 ): string {
-  const knownCellIds = Object.keys(mergedCells);
-  const target = effectiveAgentStoreShardId(shardId, knownCellIds.length ? knownCellIds : undefined);
-  const cellDsn = mergedCells[target];
-  if (cellDsn) return cellDsn;
+  const target = effectiveAgentStoreShardId(shardId);
+  const overrideDsn = options?.cellDsns?.[target]?.trim();
+  if (overrideDsn) return overrideDsn;
+  const envCellDsn = parseCachedEnvCellDsns(env.AGENT_STORE_CELL_DSNS)[target];
+  if (envCellDsn) return envCellDsn;
+  const defaultEnvDsn = env.OPENCLAW_AGENT_STORE_DSN?.trim();
   if (target === DEFAULT_AGENT_STORE_SHARD_ID && defaultEnvDsn) return defaultEnvDsn;
   throw new Error(`No PostgreSQL agent-store DSN configured for cell ${target}`);
 }
@@ -263,15 +311,15 @@ export function resolveAgentStoreRuntimeDsn(
 ): string {
   const explicitDsn = options?.dsn?.trim();
   if (explicitDsn) return explicitDsn;
-  const mergedCells: Record<string, string> = {
-    ...parseAgentStoreCellDsnMap(env.AGENT_STORE_CELL_DSNS, "AGENT_STORE_CELL_DSNS"),
-    ...(options?.cellDsns ?? {}),
-  };
   if (options?.shardId != null) {
-    return resolveExplicitShardRuntimeDsn(options.shardId, mergedCells, env.OPENCLAW_AGENT_STORE_DSN);
+    return resolveExplicitShardRuntimeDsn(options.shardId, options, env);
   }
-  const fallback = env.OPENCLAW_AGENT_STORE_DSN ?? mergedCells[DEFAULT_AGENT_STORE_SHARD_ID];
-  if (fallback) return fallback;
+  const defaultEnvDsn = env.OPENCLAW_AGENT_STORE_DSN?.trim();
+  if (defaultEnvDsn) return defaultEnvDsn;
+  const overrideDefault = options?.cellDsns?.[DEFAULT_AGENT_STORE_SHARD_ID]?.trim();
+  if (overrideDefault) return overrideDefault;
+  const envCellDefault = parseCachedEnvCellDsns(env.AGENT_STORE_CELL_DSNS)[DEFAULT_AGENT_STORE_SHARD_ID];
+  if (envCellDefault) return envCellDefault;
   throw new Error("OPENCLAW_AGENT_STORE_DSN is required for the PostgreSQL agent store");
 }
 
@@ -280,7 +328,30 @@ export async function readAgentStoreCellLoads(
   activeCellIds: readonly string[] = [DEFAULT_AGENT_STORE_SHARD_ID],
 ): Promise<AgentStoreCellLoad[]> {
   const users = await reader.users.records.listAll();
-  return computeAgentStoreCellLoads(activeCellIds, users);
+  const occupiedUsers = users.filter(
+    (user) => user.accountLifecycle?.status !== "erasing" && (user.admitted || user.agentStoreShardId != null),
+  );
+  return computeAgentStoreCellLoads(activeCellIds, occupiedUsers);
+}
+
+export async function selectAgentStoreShardForAdmission(
+  reader: Pick<PlatformStateRepositories, "users">,
+  options: {
+    readonly existingShardId?: string | null;
+    readonly activeCellIds?: readonly string[];
+    readonly maxUsersPerCell?: number;
+  },
+): Promise<string> {
+  if (options.existingShardId != null) {
+    return effectiveAgentStoreShardId(options.existingShardId);
+  }
+  const activeCellIds = options.activeCellIds?.length ? options.activeCellIds : [DEFAULT_AGENT_STORE_SHARD_ID];
+  const cellLoads = await readAgentStoreCellLoads(reader, activeCellIds);
+  return allocateAgentStoreShardId({
+    existingShardId: options.existingShardId,
+    cellLoads,
+    maxUsersPerCell: options.maxUsersPerCell,
+  });
 }
 
 export async function assignUserAgentStoreShardInTransaction(
@@ -296,13 +367,11 @@ export async function assignUserAgentStoreShardInTransaction(
     throw new Error(`Cannot assign agent-store cell: user ${uid} does not exist`);
   }
   if (user.agentStoreShardId != null) {
-    return effectiveAgentStoreShardId(user.agentStoreShardId, options?.activeCellIds);
+    return effectiveAgentStoreShardId(user.agentStoreShardId);
   }
-  const activeCellIds = options?.activeCellIds?.length ? options.activeCellIds : [DEFAULT_AGENT_STORE_SHARD_ID];
-  const cellLoads = await readAgentStoreCellLoads(tx, activeCellIds);
-  const allocated = allocateAgentStoreShardId({
+  const allocated = await selectAgentStoreShardForAdmission(tx, {
     existingShardId: user.agentStoreShardId,
-    cellLoads,
+    activeCellIds: options?.activeCellIds,
     maxUsersPerCell: options?.maxUsersPerCell,
   });
   await tx.users.records.patch(uid, { agentStoreShardId: allocated });

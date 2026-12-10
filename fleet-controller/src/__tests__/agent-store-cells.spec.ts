@@ -1,10 +1,17 @@
 import { describe, expect, it, vi } from "vitest";
+import express from "express";
+import rateLimit from "express-rate-limit";
+import request from "supertest";
 import { readFile } from "node:fs/promises";
 import type { AgentStoreGatewayIdentity } from "@octogee/core/agent-store-credentials";
 import { CrossCellMigrationError } from "@octogee/shared/types/agent-store-cells";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import type { KubectlSubprocess } from "../auth-secret-ensurer.js";
-import { createGatewayCredentialEnsurers } from "../gateway-credential-ensurers.js";
+import {
+  createGatewayCredentialEnsurers,
+  resolveStoredGatewayAgentStoreShardId,
+} from "../gateway-credential-ensurers.js";
+import { addAdminAccountRoutes } from "../admin-account-router.js";
 import { createMigrationAgentStorePreparer } from "../migration-agent-stores.js";
 import { createMigrateUserHandler } from "../handlers/migrate-user.js";
 import { revertUserToShared, selectHealthiestSharedGateway } from "../desired-placement.js";
@@ -288,5 +295,138 @@ describe("fleet-controller agent-store cell routing and isolation", () => {
       "uid-bob",
     );
     expect(cleanup?.agentStoreShardId).toBe("agent_store_02");
+  });
+
+  it("uses the same isolated-owner cell resolution for issuance, revocation, retirement verification, and migration handoff", async () => {
+    const store = createDocumentFixtureStore({
+      "users/uid-bob": {
+        onboardingStep: "complete",
+        agentStoreShardId: "agent_store_02",
+        provisioning: { status: "complete", openclaw: { slug: "bob" } },
+      },
+      "gateways/iso-bob-unset": {
+        gatewayId: "iso-bob-unset",
+        createdAt: 1,
+        createdBy: "test",
+        updatedAt: 1,
+        updatedBy: "test",
+        latestRelease: 1,
+        desiredRelease: 1,
+        liveRelease: 1,
+        desiredStatus: "running",
+        configSchemaVersion: 1,
+        profile: null,
+        gatewayClass: "isolated",
+        imageProfile: "standard",
+        sizingTier: null,
+        gcpProject: null,
+        gatewayContainerSecurityContext: null,
+        serviceAccountName: null,
+        serviceAccount: null,
+        builderAccess: null,
+        ownerUid: "uid-bob",
+        builderSlug: "bob",
+        modelBrokerLimits: null,
+      },
+      "gateways/iso-bob-mismatch": {
+        gatewayId: "iso-bob-mismatch",
+        createdAt: 1,
+        createdBy: "test",
+        updatedAt: 1,
+        updatedBy: "test",
+        latestRelease: 1,
+        desiredRelease: 1,
+        liveRelease: 1,
+        desiredStatus: "running",
+        configSchemaVersion: 1,
+        profile: null,
+        gatewayClass: "isolated",
+        imageProfile: "standard",
+        sizingTier: null,
+        gcpProject: null,
+        gatewayContainerSecurityContext: null,
+        serviceAccountName: null,
+        serviceAccount: null,
+        builderAccess: null,
+        ownerUid: "uid-bob",
+        builderSlug: "bob",
+        modelBrokerLimits: null,
+        agentStoreShardId: "agent_store_01",
+      },
+    });
+
+    expect(await resolveStoredGatewayAgentStoreShardId(store, "iso-bob-unset")).toBe("agent_store_02");
+    await expect(resolveStoredGatewayAgentStoreShardId(store, "iso-bob-mismatch")).rejects.toThrow(CrossCellMigrationError);
+
+    const ensureCredentials = vi.fn(async () => undefined);
+    const transferOwnership = vi.fn(async () => undefined);
+    const prepare = createMigrationAgentStorePreparer({
+      readGateway: async (gatewayId) => store.gateways.roots.get(gatewayId),
+      readUserBySlug: async () => ({ uid: "uid-bob", slug: "bob", agentStoreShardId: "agent_store_02" }),
+      ensureCredentials,
+      transferOwnership,
+    });
+
+    await prepare("iso-bob-unset", "bob");
+    expect(transferOwnership).toHaveBeenCalledWith(
+      { uid: "uid-bob", slug: "bob", agentStoreShardId: "agent_store_02" },
+      { gatewayClass: "isolated", gatewayId: "iso-bob-unset", agentStoreShardId: "agent_store_02" },
+    );
+  });
+
+  it("allocates cells and rolls over to agent_store_02 during PUT /api/admin/users/:uid/account admission", async () => {
+    const base = createDocumentFixtureStore({});
+    const accountsByUid = new Map<string, { uid: string; name: string; email: string }>();
+    const wrapUsers = (users: typeof base.users) => ({
+      ...users,
+      accounts: {
+        get: async (uid: string) => accountsByUid.get(uid) ?? null,
+        create: async (record: { uid: string; name: string; email: string }) => {
+          accountsByUid.set(record.uid, record);
+        },
+      },
+    });
+    const store = {
+      ...base,
+      users: wrapUsers(base.users),
+      transaction: <T>(
+        options: Parameters<typeof base.transaction>[0],
+        body: (tx: Parameters<Parameters<typeof base.transaction>[1]>[0]) => Promise<T>,
+      ) => base.transaction(options, (tx) => body({ ...tx, users: wrapUsers(tx.users) } as never)),
+    } as unknown as typeof base;
+    const app = express();
+    app.use(express.json());
+    const router = express.Router();
+    router.use(rateLimit({ windowMs: 60_000, max: 100 }));
+    router.use((req, _res, next) => {
+      req.uid = "operator:cli";
+      req.isAdmin = true;
+      next();
+    });
+    addAdminAccountRoutes(router, {
+      store,
+      agentStoreCells: { activeCellIds: ["agent_store_01", "agent_store_02"], maxUsersPerCell: 1 },
+      now: () => 1_700_000_001_000,
+      log: vi.fn(),
+    });
+    app.use("/api/admin", router);
+
+    const first = await request(app)
+      .put("/api/admin/users/uid-1/account")
+      .send({ slug: "alice", email: "alice@example.com" });
+    expect(first.status).toBe(200);
+    expect((await store.users.records.get("uid-1"))?.agentStoreShardId).toBe("agent_store_01");
+
+    const second = await request(app)
+      .put("/api/admin/users/uid-2/account")
+      .send({ slug: "bob", email: "bob@example.com" });
+    expect(second.status).toBe(200);
+    expect((await store.users.records.get("uid-2"))?.agentStoreShardId).toBe("agent_store_02");
+
+    const third = await request(app)
+      .put("/api/admin/users/uid-3/account")
+      .send({ slug: "carol", email: "carol@example.com" });
+    expect(third.status).toBe(503);
+    expect(third.body.error).toBe("agent_store_capacity_exhausted");
   });
 });

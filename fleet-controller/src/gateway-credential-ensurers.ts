@@ -45,9 +45,9 @@ function credentialsPublished(secret: GatewayAuthSecret, clientDsn: string, owne
   return published !== null && published.password === secret.token && published.endpoint === readDsn(clientDsn)?.endpoint;
 }
 
-async function resolveGatewayAgentStoreShardId(
+export async function resolveGatewayAgentStoreShardId(
   gatewayId: string,
-  gateway: GatewayIdentity,
+  gateway: Pick<GatewayIdentity, "gatewayClass" | "ownerUid" | "agentStoreShardId">,
   readUser?: (uid: string) => Promise<UserCellIdentity | null>,
 ): Promise<{ shardId: string; explicit: boolean }> {
   if (gateway.gatewayClass === "isolated" && gateway.ownerUid) {
@@ -66,6 +66,23 @@ async function resolveGatewayAgentStoreShardId(
     shardId: effectiveAgentStoreShardId(gateway.agentStoreShardId),
     explicit: gateway.agentStoreShardId != null,
   };
+}
+
+export async function resolveStoredGatewayAgentStoreShardId(
+  store: {
+    readonly gateways: { readonly roots: { get(gatewayId: string): Promise<Pick<GatewayIdentity, "gatewayClass" | "ownerUid" | "agentStoreShardId"> | null> } };
+    readonly users: { readonly records: { get(uid: string): Promise<UserCellIdentity | null> } };
+  },
+  gatewayId: string,
+): Promise<string | undefined> {
+  const root = await store.gateways.roots.get(gatewayId);
+  if (!root) return undefined;
+  const resolved = await resolveGatewayAgentStoreShardId(
+    gatewayId,
+    root,
+    (uid) => store.users.records.get(uid),
+  );
+  return resolved.shardId;
 }
 
 export function createGatewayCredentialEnsurers(deps: {

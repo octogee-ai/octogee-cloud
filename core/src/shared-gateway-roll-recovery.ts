@@ -1,3 +1,4 @@
+import { effectiveAgentStoreShardId } from "@octogee/shared/types/agent-store-cells";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import {
   hasFreshReadyKubernetesObservation,
@@ -185,6 +186,10 @@ function recoveryRollBlocker(
     [`target ${input.targetGatewayId} is not in the shared gateway pool`, pool.sharedGatewayIds.includes(input.targetGatewayId)],
     [`source ${input.sourceGatewayId} is not a shared gateway`, source.gatewayClass === "shared"],
     [`target ${input.targetGatewayId} is not a shared gateway`, target.gatewayClass === "shared"],
+    [
+      `source ${input.sourceGatewayId} (${effectiveAgentStoreShardId(source.agentStoreShardId)}) and target ${input.targetGatewayId} (${effectiveAgentStoreShardId(target.agentStoreShardId)}) are in different agent-store cells`,
+      effectiveAgentStoreShardId(source.agentStoreShardId) === effectiveAgentStoreShardId(target.agentStoreShardId),
+    ],
     [`source ${input.sourceGatewayId} is not running`, source.desiredStatus === "running"],
     [`target ${input.targetGatewayId} is not running`, target.desiredStatus === "running"],
     [`target live release is ${target.liveRelease}, expected ${input.expectedLiveRelease}`, target.liveRelease === input.expectedLiveRelease],

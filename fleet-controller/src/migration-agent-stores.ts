@@ -1,5 +1,6 @@
 import type { AgentStoresRepository } from "@octogee/core/platform-state";
 import { assertSameAgentStoreCell, effectiveAgentStoreShardId } from "@octogee/shared/types/agent-store-cells";
+import { resolveGatewayAgentStoreShardId } from "./gateway-credential-ensurers.js";
 
 type User = { uid: string; slug: string; agentStoreShardId?: string | null };
 type Gateway = {
@@ -119,11 +120,12 @@ export function createMigrationAgentStorePreparer(deps: {
     if (!gateway) throw new Error(`Agent-store handoff requires the desired Gateway ${gatewayId}`);
     assertUserIdentity(user, slug, authority?.expectedUserUid);
     assertGatewayOwner(gateway, gatewayId, user);
+    const resolvedGatewayCell = await resolveGatewayAgentStoreShardId(gatewayId, gateway, async () => user);
     const shardId = assertSameAgentStoreCell({
       uid: user.uid,
       userShardId: user.agentStoreShardId,
       targetGatewayId: gatewayId,
-      targetShardId: gateway.agentStoreShardId,
+      targetShardId: resolvedGatewayCell.shardId,
     });
     await authority?.assertCurrent();
     const { assertAllowed, assertTransfer } = handoffGuard(gateway, user, authority, deps.assertSharedHandoffAllowed);
@@ -131,7 +133,7 @@ export function createMigrationAgentStorePreparer(deps: {
     await deps.ensureCredentials(gatewayId);
     await verifyCredentialAuthority(deps, gateway, user, { gatewayId, slug, authority });
     if (authority?.freshRuntimeStores) return;
-    const explicitShard = gateway.agentStoreShardId != null || user.agentStoreShardId != null;
+    const explicitShard = resolvedGatewayCell.explicit || user.agentStoreShardId != null;
     await transferAgentStoreOwnership(
       deps.transferOwnership,
       user,

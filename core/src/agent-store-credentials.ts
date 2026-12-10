@@ -16,7 +16,10 @@ function resolveCellAdminDsn(source: AgentStoreAdminSource, shardId?: string | n
 function cacheByCell<T>(registry: AgentStoreCellRegistry, build: (shardId: string) => T): (shardId?: string | null) => T {
   const entries = new Map<string, T>();
   return (shardId?: string | null) => {
-    const key = effectiveAgentStoreShardId(shardId, registry.cellIds);
+    const key = effectiveAgentStoreShardId(shardId);
+    if (!registry.hasCell(key)) {
+      throw new Error(`No PostgreSQL agent-store admin DSN configured for cell ${key}`);
+    }
     let existing = entries.get(key);
     if (!existing) {
       existing = build(key);
@@ -257,13 +260,34 @@ async function grantGatewayOwner(client: PoolClient, login: string, owner: strin
   await client.query(`GRANT ${identifier(owner)} TO ${identifier(login)}`);
 }
 
-function assertGatewayIdentityCell(identity: AgentStoreGatewayIdentity): void {
-  if (!identity.user || (identity.user.agentStoreShardId === undefined && identity.agentStoreShardId === undefined)) return;
-  assertSameAgentStoreCell({
+function resolveProvisioningShardId(identity: AgentStoreGatewayIdentity): string {
+  if (!identity.user) {
+    return effectiveAgentStoreShardId(identity.agentStoreShardId);
+  }
+  const fallbackShardId = identity.gatewayClass === "isolated" ? identity.user.agentStoreShardId : undefined;
+  return assertSameAgentStoreCell({
     uid: identity.user.uid,
     userShardId: identity.user.agentStoreShardId,
     targetGatewayId: identity.gatewayId,
-    targetShardId: identity.agentStoreShardId,
+    targetShardId: identity.agentStoreShardId ?? fallbackShardId,
+  });
+}
+
+function assertGatewayIdentityCell(identity: AgentStoreGatewayIdentity): void {
+  if (!identity.user || (identity.user.agentStoreShardId === undefined && identity.agentStoreShardId === undefined)) return;
+  resolveProvisioningShardId(identity);
+}
+
+function resolveTransferShardId(
+  user: { uid: string; agentStoreShardId?: string | null },
+  target: AgentStoreOwnershipTarget,
+): string {
+  const fallbackShardId = target.gatewayClass === "isolated" ? user.agentStoreShardId : undefined;
+  return assertSameAgentStoreCell({
+    uid: user.uid,
+    userShardId: user.agentStoreShardId,
+    targetGatewayId: target.gatewayId,
+    targetShardId: target.agentStoreShardId ?? fallbackShardId,
   });
 }
 
@@ -272,12 +296,7 @@ function assertTransferIdentityCell(
   target: AgentStoreOwnershipTarget,
 ): void {
   if (user.agentStoreShardId === undefined && target.agentStoreShardId === undefined) return;
-  assertSameAgentStoreCell({
-    uid: user.uid,
-    userShardId: user.agentStoreShardId,
-    targetGatewayId: target.gatewayId,
-    targetShardId: target.agentStoreShardId,
-  });
+  resolveTransferShardId(user, target);
 }
 
 function createSingleCellCredentialProvisioner(adminDsn: string, clientDsn: string) {
@@ -351,16 +370,15 @@ export function createAgentStoreCredentialProvisioner(
     createSingleCellCredentialProvisioner(adminOrCells.resolveAdminDsn(shardId), adminOrCells.resolveClientDsn(shardId)),
   );
   return async (identity: AgentStoreGatewayIdentity, assertCurrent: () => Promise<void>): Promise<string> => {
-    const shardId = identity.user
-      ? assertSameAgentStoreCell({
-          uid: identity.user.uid,
-          userShardId: identity.user.agentStoreShardId,
-          targetGatewayId: identity.gatewayId,
-          targetShardId: identity.agentStoreShardId ?? identity.user.agentStoreShardId,
-          configuredCellIds: adminOrCells.cellIds,
-        })
-      : effectiveAgentStoreShardId(identity.agentStoreShardId, adminOrCells.cellIds);
-    return byCell(shardId)(identity, assertCurrent);
+    const shardId = resolveProvisioningShardId(identity);
+    return byCell(shardId)(
+      {
+        ...identity,
+        agentStoreShardId: shardId,
+        ...(identity.user ? { user: { ...identity.user, agentStoreShardId: shardId } } : {}),
+      },
+      assertCurrent,
+    );
   };
 }
 
@@ -670,23 +688,19 @@ export function createAgentStoreOwnershipTransferer(
     target: AgentStoreOwnershipTarget,
     assertCurrent?: () => Promise<void>,
   ): Promise<void> => {
-    const shardId = assertSameAgentStoreCell({
-      uid: user.uid,
-      userShardId: user.agentStoreShardId,
-      targetGatewayId: target.gatewayId,
-      targetShardId: target.agentStoreShardId ?? user.agentStoreShardId,
-      configuredCellIds: adminOrCells.cellIds,
-    });
-    return byCell(shardId)(user, target, assertCurrent);
+    const shardId = resolveTransferShardId(user, target);
+    return byCell(shardId)(
+      { ...user, agentStoreShardId: shardId },
+      { ...target, agentStoreShardId: shardId },
+      assertCurrent,
+    );
   };
 }
 
-export async function assertNoUserAgentStores(
-  adminOrCells: AgentStoreAdminSource,
-  user: { uid: string; slug: string; agentStoreShardId?: string | null },
+async function assertNoUserAgentStoresInDatabase(
+  adminDsn: string,
+  user: { uid: string; slug: string },
 ): Promise<void> {
-  if (!user.uid || !user.slug) throw new Error("Agent-store verification requires a complete user identity");
-  const adminDsn = resolveCellAdminDsn(adminOrCells, user.agentStoreShardId);
   const scope = decodeURIComponent(new URL(adminDsn).pathname.slice(1));
   const owner = roleFor("builder", `${scope}:${user.uid}`);
   const client = new pg.Client({ connectionString: adminDsn, connectionTimeoutMillis: 10_000 });
@@ -705,6 +719,28 @@ export async function assertNoUserAgentStores(
       throw new Error(`PostgreSQL agent stores remain for user ${user.slug}; explicit database erasure is required before account deletion can complete`);
     }
   } finally { await client.end(); }
+}
+
+export async function assertNoUserAgentStores(
+  adminOrCells: AgentStoreAdminSource,
+  user: { uid: string; slug: string; agentStoreShardId?: string | null },
+): Promise<void> {
+  if (!user.uid || !user.slug) throw new Error("Agent-store verification requires a complete user identity");
+  if (typeof adminOrCells === "string") {
+    await assertNoUserAgentStoresInDatabase(adminOrCells, user);
+    return;
+  }
+  const primaryShardId = effectiveAgentStoreShardId(user.agentStoreShardId);
+  const orderedDsns = [
+    adminOrCells.resolveAdminDsn(primaryShardId),
+    ...adminOrCells
+      .allAdminDsns()
+      .filter((entry) => entry.shardId !== primaryShardId)
+      .map((entry) => entry.adminDsn),
+  ];
+  for (const adminDsn of orderedDsns) {
+    await assertNoUserAgentStoresInDatabase(adminDsn, user);
+  }
 }
 
 type AgentStoreErasureIdentity =

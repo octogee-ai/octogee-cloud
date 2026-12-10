@@ -71,6 +71,9 @@ import {
   resolveLiveActivationTargetGatewayId,
 } from "@octogee/shared/types/orchestrator-placement";
 import {
+  isValidAgentStoreShardId,
+} from "@octogee/shared/types/agent-store-cells";
+import {
   SHARED_POOL_SLOT_ID_REQUIREMENT,
   isSharedPoolSlotId,
   sharedGatewayAddedBy,
@@ -2488,6 +2491,7 @@ interface AddGatewayBody {
   gatewayClass: string;
   imageProfile: string;
   sizingTier: string;
+  agentStoreShardId: string;
   ownerUid: string;
   userSlug: string;
 }
@@ -2499,6 +2503,7 @@ interface AddGatewayCreate {
   gatewayClass?: GatewayClass;
   imageProfile?: GatewayImageProfile;
   sizingTier?: SizingTier;
+  agentStoreShardId?: string;
 }
 
 export function toMillis(v: unknown): number | null {
@@ -2745,6 +2750,24 @@ function validateSharedGatewayCreate(
   return null;
 }
 
+function validateAddGatewayShard(
+  body: Partial<AddGatewayBody>,
+): { error: RolloutBodyError } | { ok: { agentStoreShardId?: string } } {
+  if (body.agentStoreShardId === undefined) return { ok: {} };
+  if (!isValidAgentStoreShardId(body.agentStoreShardId)) {
+    return {
+      error: {
+        status: 400,
+        body: {
+          error: "agentStoreShardId must match agent_store_NN",
+          got: body.agentStoreShardId,
+        },
+      },
+    };
+  }
+  return { ok: { agentStoreShardId: body.agentStoreShardId } };
+}
+
 function validateAddGatewayBody(
   body: Partial<AddGatewayBody>,
 ): { error: RolloutBodyError } | { ok: AddGatewayCreate } {
@@ -2755,6 +2778,8 @@ function validateAddGatewayBody(
   const gatewayClass = resolveGatewayClass(profile.ok);
   const sizing = validateAddGatewaySizing(body);
   if ("error" in sizing) return sizing;
+  const shard = validateAddGatewayShard(body);
+  if ("error" in shard) return shard;
   const ownershipError = validateSharedGatewayCreate(
     body,
     gatewayClass,
@@ -2767,6 +2792,7 @@ function validateAddGatewayBody(
       gatewayClass,
       imageProfile: resolveGatewayImageProfile(profile.ok),
       ...sizing.ok,
+      ...shard.ok,
     },
   };
 }
@@ -3193,6 +3219,7 @@ function buildCreateGatewayConfig(args: {
     ownerUid: null,
     builderSlug: null,
     modelBrokerLimits: null,
+    ...(args.body.agentStoreShardId ? { agentStoreShardId: args.body.agentStoreShardId } : {}),
   };
 }
 
@@ -4100,6 +4127,7 @@ async function performAddGatewayMutation(opts: {
         gatewayClass: opts.gatewayClass,
         ...(opts.imageProfile !== "standard" ? { imageProfile: opts.imageProfile } : {}),
         ...(opts.body.sizingTier ? { sizingTier: opts.body.sizingTier } : {}),
+        ...(opts.body.agentStoreShardId ? { agentStoreShardId: opts.body.agentStoreShardId } : {}),
       },
     });
     return { kind: "completed", operationId };

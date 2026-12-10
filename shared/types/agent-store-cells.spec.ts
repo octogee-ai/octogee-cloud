@@ -41,7 +41,7 @@ describe("agent-store-cells", () => {
     expect(isValidAgentStoreShardId("agent_store_1")).toBe(false);
     expect(isValidAgentStoreShardId("agent_store_00001")).toBe(false);
     expect(isValidAgentStoreShardId("invalid-shard")).toBe(false);
-    expect(isValidAgentStoreShardId("custom_cell_a", ["custom_cell_a"])).toBe(true);
+    expect(isValidAgentStoreShardId("custom_cell_a")).toBe(false);
     expect(effectiveAgentStoreShardId(undefined)).toBe(DEFAULT_AGENT_STORE_SHARD_ID);
     expect(effectiveAgentStoreShardId(null)).toBe("agent_store_01");
     expect(effectiveAgentStoreShardId("agent_store_03")).toBe("agent_store_03");

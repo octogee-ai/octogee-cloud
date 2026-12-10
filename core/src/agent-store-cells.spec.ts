@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import express from "express";
+import rateLimit from "express-rate-limit";
+import request from "supertest";
 import pg from "pg";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
+import { addAdminFleetRoutes } from "./admin-fleet-router.js";
+import { createPostgresGatewayRepositories } from "./platform-state/postgres/gateways.js";
+import type { PostgresSession } from "./platform-state/postgres/session.js";
 import {
   AgentStoreCellCapacityError,
   CrossCellMigrationError,
@@ -25,7 +31,10 @@ import {
 import { closeAgentStorePools, queryAgentStore, writeAgentStore } from "./agent-postgres.js";
 import { PLATFORM_STATE_MIGRATIONS } from "./platform-state/postgres/migrations.js";
 import { FenceMismatchError } from "./platform-state/errors.js";
-import { commitInitialPlacement, planOperatorPlacement } from "./operator-placement.js";
+import { commitInitialPlacement, commitOperatorPlacement, planOperatorPlacement } from "./operator-placement.js";
+import { platformStateUserAccounts } from "./platform-state-user-accounts.js";
+import { supersedeRollingSharedGatewayRoll } from "./shared-gateway-roll-recovery.js";
+import type { PlatformStateStore, PlatformStateTransaction } from "./platform-state/store.js";
 import {
   CONTINUOUS_PLACEMENT_SOURCE,
   continuousPlacementMigrationOperationId,
@@ -356,7 +365,211 @@ describe("cell-aware credentials, handoffs, erasure, and cross-cell refusal", ()
       },
     );
     await assertNoUserAgentStores(registry, { uid: "u2", slug: "bob", agentStoreShardId: "agent_store_02" });
-    expect(clientDsns).toEqual([CELL_2_ADMIN, CELL_2_ADMIN]);
+    expect(clientDsns).toEqual([CELL_2_ADMIN, CELL_2_ADMIN, CELL_1_ADMIN]);
+  });
+
+  it("supports omitted isolated gateway shard in multi-cell provisioner and transferer while refusing legacy shared cross-cell transfer", async () => {
+    const poolDsns: string[] = [];
+    vi.spyOn(pg, "Pool").mockImplementation(function (this: unknown, config?: pg.PoolConfig) {
+      poolDsns.push(String(config?.connectionString ?? ""));
+      return {
+        on: vi.fn(),
+        connect: vi.fn(async () => ({
+          query: vi.fn(async (sql: string) => {
+            if (sql.includes("SELECT current_user, current_database()")) {
+              return { rows: [{ current_user: "octogee_admin", current_database: "agent_store_02" }], rowCount: 1 };
+            }
+            if (sql.includes("SELECT current_user")) {
+              return { rows: [{ current_user: "octogee_admin" }], rowCount: 1 };
+            }
+            return { rows: [], rowCount: 0 };
+          }),
+          release: vi.fn(),
+        })),
+      } as never;
+    });
+
+    const registry = createAgentStoreCellRegistry({
+      adminDsns: { agent_store_01: CELL_1_ADMIN, agent_store_02: CELL_2_ADMIN },
+      clientDsns: { agent_store_01: CELL_1_CLIENT, agent_store_02: CELL_2_CLIENT },
+    });
+
+    const provision = createAgentStoreCredentialProvisioner(registry);
+    const issued = await provision(
+      {
+        gatewayId: "iso-bob-legacy",
+        gatewayClass: "isolated",
+        token: "tok-iso",
+        user: { uid: "u2", slug: "bob", agentStoreShardId: "agent_store_02" },
+      },
+      async () => undefined,
+    );
+    expect(issued).toContain("cell2.internal:5432/agent_store_02");
+    expect(poolDsns).toEqual([CELL_2_ADMIN]);
+
+    const transfer = createAgentStoreOwnershipTransferer(registry, async () => []);
+    await transfer(
+      { uid: "u2", slug: "bob", agentStoreShardId: "agent_store_02" },
+      { gatewayClass: "isolated", gatewayId: "iso-bob-legacy" },
+    );
+    expect(poolDsns).toEqual([CELL_2_ADMIN, CELL_2_ADMIN]);
+
+    await expect(
+      transfer(
+        { uid: "u2", slug: "bob", agentStoreShardId: "agent_store_02" },
+        { gatewayClass: "shared", gatewayId: "shared-legacy-c1" },
+      ),
+    ).rejects.toThrow(CrossCellMigrationError);
+  });
+
+  it("rejects non-schema cell ids, caches runtime AGENT_STORE_CELL_DSNS parsing, and verifies all cells in assertNoUserAgentStores", async () => {
+    expect(() =>
+      parseAgentStoreCellDsnMap(JSON.stringify({ custom_cell: CELL_1_CLIENT }), "AGENT_STORE_CELL_DSNS"),
+    ).toThrow("invalid cell id");
+    expect(() =>
+      createAgentStoreCellRegistry({
+        adminDsns: { custom_cell: CELL_1_ADMIN },
+        clientDsns: { custom_cell: CELL_1_CLIENT },
+      }),
+    ).toThrow("Invalid agent-store cell id");
+
+    expect(
+      resolveAgentStoreRuntimeDsn(undefined, {
+        OPENCLAW_AGENT_STORE_DSN: CELL_1_CLIENT,
+        AGENT_STORE_CELL_DSNS: "{not-valid-json",
+      }),
+    ).toBe(CELL_1_CLIENT);
+
+    const parseSpy = vi.spyOn(JSON, "parse");
+    const cell3Client = "postgresql://client:pass@cell3.internal:5432/agent_store_03";
+    const cellJson = JSON.stringify({ agent_store_01: CELL_1_CLIENT, agent_store_03: cell3Client });
+    expect(resolveAgentStoreRuntimeDsn({ shardId: "agent_store_03" }, { AGENT_STORE_CELL_DSNS: cellJson })).toBe(cell3Client);
+    expect(resolveAgentStoreRuntimeDsn({ shardId: "agent_store_01" }, { AGENT_STORE_CELL_DSNS: cellJson })).toBe(CELL_1_CLIENT);
+    expect(parseSpy).toHaveBeenCalledTimes(1);
+
+    vi.spyOn(pg, "Client").mockImplementation(function (this: unknown, config?: string | pg.ClientConfig) {
+      const dsn = typeof config === "string" ? config : String(config?.connectionString ?? "");
+      return {
+        connect: vi.fn(async () => undefined),
+        query: vi.fn(async (sql: string) => {
+          if (sql.includes("FROM pg_namespace") && dsn === CELL_1_ADMIN) {
+            return { rows: [{ nspname: "agent_leaked_bob", rolname: "octogee_builder_leaked" }], rowCount: 1 };
+          }
+          return { rows: [], rowCount: 0 };
+        }),
+        end: vi.fn(async () => undefined),
+      } as never;
+    });
+
+    const registry = createAgentStoreCellRegistry({
+      adminDsns: { agent_store_01: CELL_1_ADMIN, agent_store_02: CELL_2_ADMIN },
+      clientDsns: { agent_store_01: CELL_1_CLIENT, agent_store_02: CELL_2_CLIENT },
+    });
+    await expect(
+      assertNoUserAgentStores(registry, { uid: "u2", slug: "bob", agentStoreShardId: "agent_store_02" }),
+    ).rejects.toThrow("PostgreSQL agent stores remain");
+  });
+
+  it("allocates users across cells during platformStateUserAccounts admission with rollover and capacity enforcement", async () => {
+    const base = createDocumentFixtureStore({});
+    const accountsByUid = new Map<string, { uid: string; name: string; email: string }>();
+    const withAccounts = (users: PlatformStateStore["users"]) => ({
+      ...users,
+      accounts: {
+        get: async (uid: string) => accountsByUid.get(uid) ?? null,
+        create: async (record: { uid: string; name: string; email: string }) => {
+          accountsByUid.set(record.uid, record);
+        },
+      },
+    });
+    const store = {
+      ...base,
+      users: withAccounts(base.users),
+      transaction: <T>(
+        options: Parameters<PlatformStateStore["transaction"]>[0],
+        body: (tx: PlatformStateTransaction) => Promise<T>,
+      ) => base.transaction(options, (tx) => body({ ...tx, users: withAccounts(tx.users) } as unknown as PlatformStateTransaction)),
+    } as unknown as PlatformStateStore;
+    const accounts = platformStateUserAccounts(store, {
+      agentStoreCells: { activeCellIds: ["agent_store_01", "agent_store_02"], maxUsersPerCell: 2 },
+    });
+
+    expect(await accounts.create({ userId: "u1", name: "alice", email: "alice@example.com" })).toEqual({ kind: "created", userId: "u1" });
+    expect(await accounts.create({ userId: "u2", name: "bob", email: "bob@example.com" })).toEqual({ kind: "created", userId: "u2" });
+    expect(await accounts.create({ userId: "u3", name: "carol", email: "carol@example.com" })).toEqual({ kind: "created", userId: "u3" });
+    expect(await accounts.create({ userId: "u4", name: "dave", email: "dave@example.com" })).toEqual({ kind: "created", userId: "u4" });
+
+    expect((await store.users.records.get("u1"))?.agentStoreShardId).toBe("agent_store_01");
+    expect((await store.users.records.get("u2"))?.agentStoreShardId).toBe("agent_store_02");
+    expect((await store.users.records.get("u3"))?.agentStoreShardId).toBe("agent_store_01");
+    expect((await store.users.records.get("u4"))?.agentStoreShardId).toBe("agent_store_02");
+
+    await expect(
+      accounts.create({ userId: "u5", name: "erin", email: "erin@example.com" }),
+    ).rejects.toThrow(AgentStoreCellCapacityError);
+  });
+
+  it("refuses cross-cell operator placement for legacy NULL-shard users and cross-cell rolling shared-gateway supersession", async () => {
+    const now = 20_000;
+    const sharedRoot = (gatewayId: string, agentStoreShardId: string, desiredRelease = 1) => ({
+      gatewayId,
+      createdAt: 1,
+      createdBy: "test",
+      updatedAt: 1,
+      updatedBy: "test",
+      latestRelease: desiredRelease,
+      desiredRelease,
+      liveRelease: 1,
+      desiredStatus: "running",
+      configSchemaVersion: 1,
+      profile: null,
+      gatewayClass: "shared",
+      imageProfile: "standard",
+      sizingTier: null,
+      gcpProject: null,
+      gatewayContainerSecurityContext: null,
+      serviceAccountName: null,
+      serviceAccount: null,
+      builderAccess: null,
+      ownerUid: null,
+      builderSlug: null,
+      modelBrokerLimits: null,
+      agentStoreShardId,
+    });
+    const store = createDocumentFixtureStore({
+      "platformConfig/sharedGatewayPool": { sharedGatewayIds: ["shared-c1", "shared-c2"], updatedAt: 1, updatedBy: "test" },
+      "gateways/shared-c1": sharedRoot("shared-c1", "agent_store_01", 1),
+      "gateways/shared-c2": sharedRoot("shared-c2", "agent_store_02", 2),
+      "users/u-legacy": {
+        onboardingStep: "complete",
+        provisioning: { status: "complete", openclaw: { slug: "legacy-user" } },
+      },
+    });
+
+    const planned = await planOperatorPlacement(store, { uid: "u-legacy", gatewayId: "shared-c2" });
+    expect(planned).toMatchObject({ kind: "refused", reason: "agent-store-cell-mismatch" });
+
+    const committed = await commitOperatorPlacement(store, {
+      uid: "u-legacy",
+      gatewayId: "shared-c2",
+      source: "repair",
+      now,
+    });
+    expect(committed).toMatchObject({ kind: "refused", reason: "agent-store-cell-mismatch" });
+
+    const rollResult = await supersedeRollingSharedGatewayRoll(
+      { store, now: () => now },
+      {
+        sourceGatewayId: "shared-c1",
+        targetGatewayId: "shared-c2",
+        expectedLiveRelease: 1,
+        expectedDesiredRelease: 2,
+      },
+    );
+    expect(rollResult).toEqual({
+      kind: "not-eligible",
+      reason: "source shared-c1 (agent_store_01) and target shared-c2 (agent_store_02) are in different agent-store cells",
+    });
   });
 
   it("refuses cross-cell initial placement, operator placement, placement migration enqueue, and v2 migration before quiesce", async () => {
@@ -512,5 +725,59 @@ describe("cell-aware credentials, handoffs, erasure, and cross-cell refusal", ()
     expect(v2Result.rolledBack).toBe(false);
     expect(v2Result.errorAt?.error).toContain("Cross-cell live migration refused");
     expect(quiesce).not.toHaveBeenCalled();
+  });
+
+  it("accepts validated agentStoreShardId in POST /gateways and enforces sticky FenceMismatchError in Postgres gateways.roots.patch", async () => {
+    vi.stubEnv("GATEWAY_SERVICE_ACCOUNT", "octogee-gateway@test.iam.gserviceaccount.com");
+    const store = createDocumentFixtureStore({});
+    const app = express();
+    app.use(express.json());
+    const router = express.Router();
+    router.use(rateLimit({ windowMs: 60_000, max: 100 }));
+    router.use((req, _res, next) => {
+      (req as { uid?: string; isAdmin?: boolean }).uid = "operator:test";
+      (req as { uid?: string; isAdmin?: boolean }).isAdmin = true;
+      next();
+    });
+    addAdminFleetRoutes(router, {
+      accounts: { get: async () => null, getMany: async () => new Map(), list: async () => new Map() },
+      store,
+      platformArtifact: { imageRepository: "registry.example/gw", imageTag: "v1" },
+      logger: { info: vi.fn(), warn: vi.fn() },
+      provisionGatewayAuthSecret: vi.fn(async () => undefined),
+      listGatewayBuilds: vi.fn(async () => []),
+      suspendAuthUser: vi.fn(async () => undefined),
+      revokeConnectorGrantsForUser: vi.fn(async () => undefined),
+    });
+    app.use("/api/admin/fleet", router);
+
+    const bad = await request(app)
+      .post("/api/admin/fleet/gateways")
+      .send({ gatewayId: "shared-02", gatewayClass: "shared", agentStoreShardId: "custom_cell" });
+    expect(bad.status).toBe(400);
+
+    const ok = await request(app)
+      .post("/api/admin/fleet/gateways")
+      .send({ gatewayId: "shared-02", gatewayClass: "shared", agentStoreShardId: "agent_store_02" });
+    expect(ok.status).toBe(202);
+    expect((await store.gateways.roots.get("shared-02"))?.agentStoreShardId).toBe("agent_store_02");
+
+    const queries: string[] = [];
+    const session = {
+      context: { pool: {} as pg.Pool, schema: "public", retry: { baseDelayMs: 1, maxDelayMs: 1, budgetMs: 1 }, logger: { warn: vi.fn(), error: vi.fn() } },
+      transactional: false,
+      read: vi.fn(async () => []),
+      write: vi.fn(async (_op: string, _record: unknown, sql: string) => {
+        queries.push(sql);
+        return [];
+      }),
+      execute: vi.fn(async () => [{ revision: "1", agent_store_shard_id: "agent_store_01" }]),
+      atomically: vi.fn(async (_op: string, body: (s: PostgresSession) => Promise<unknown>) => body(session as unknown as PostgresSession)),
+    } as unknown as PostgresSession;
+    const repos = createPostgresGatewayRepositories(session);
+    await expect(
+      repos.roots.patch("shared-01", { agentStoreShardId: "agent_store_02" }),
+    ).rejects.toThrow(FenceMismatchError);
+    expect(queries[0]).toContain("(agent_store_shard_id IS NULL OR agent_store_shard_id =");
   });
 });

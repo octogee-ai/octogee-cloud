@@ -87,6 +87,7 @@ describe("Helm agentStoreCells multi-cell configuration", () => {
       namespace: "octogee-test",
       sets: {
         "networkPolicy.agentStorePostgresCidr": "10.10.0.1/32",
+        "global.agentStoreCells.cells.agent_store_01.cidr": "10.10.0.1/32",
         "global.agentStoreCells.cells.agent_store_02.cidr": "10.10.0.2/32",
         "global.agentStoreCells.cells.agent_store_03.cidr": "10.10.0.3/32",
       },
@@ -101,5 +102,21 @@ describe("Helm agentStoreCells multi-cell configuration", () => {
       { ipBlock: { cidr: "10.10.0.2/32" } },
       { ipBlock: { cidr: "10.10.0.3/32" } },
     ]);
+  });
+
+  it("does not emit agent-store-postgres-egress NetworkPolicy when enforceDefaultDeny is false and agentStorePostgresCidr is empty", () => {
+    const umbrellaOut = umbrella.helmTemplate({
+      namespace: "octogee-test",
+      sets: {
+        "networkPolicy.enforceDefaultDeny": "false",
+        "networkPolicy.agentStorePostgresCidr": "",
+        "global.agentStoreCells.cells.agent_store_02.cidr": "10.10.0.2/32",
+      },
+    });
+    const docs = parseAllDocuments(umbrellaOut)
+      .map((doc) => doc.toJSON() as Record<string, any> | null)
+      .filter((doc): doc is Record<string, any> => doc !== null);
+    const policy = docs.find((doc) => doc.kind === "NetworkPolicy" && doc.metadata?.name === "agent-store-postgres-egress");
+    expect(policy).toBeUndefined();
   });
 });

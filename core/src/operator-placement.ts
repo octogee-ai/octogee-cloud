@@ -106,10 +106,10 @@ async function sharedTargetRefusal(
   if (root.desiredStatus !== "running") {
     return refused("gateway-not-running", `gateway ${gatewayId} is ${root.desiredStatus}, not running`);
   }
-  if (user !== undefined && (user.agentStoreShardId != null || root.agentStoreShardId != null)) {
+  if (user !== undefined) {
     const userShard = effectiveAgentStoreShardId(user.agentStoreShardId);
     const targetShard = effectiveAgentStoreShardId(root.agentStoreShardId);
-    if (user.agentStoreShardId != null && userShard !== targetShard) {
+    if (userShard !== targetShard) {
       return refused("agent-store-cell-mismatch", `user ${user.uid} is pinned to ${userShard} but gateway ${gatewayId} is in ${targetShard}`);
     }
   }

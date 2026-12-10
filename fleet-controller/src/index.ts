@@ -14,9 +14,9 @@ import { createUserActivationRollRecoveryOwner } from './user-activation-roll-re
 import { hasUserActivationTargetRollback, readUserActivationRollRecoveryCustody } from './user-activation-roll-recovery.js';
 import { createMigrationAgentStorePreparer, readUserAgentStoreInventory, type PrepareMigrationAgentStores } from "./migration-agent-stores.js";
 import { prepareIsolatedRecoveryTarget } from "./isolated-recovery-target.js";
-import { createGatewayCredentialEnsurers } from "./gateway-credential-ensurers.js";
+import { createGatewayCredentialEnsurers, resolveStoredGatewayAgentStoreShardId } from "./gateway-credential-ensurers.js";
 import { createAgentStoreCredentialProvisioner, createAgentStoreCredentialRevoker, createAgentStoreCredentialRetirementVerifier, createAgentStoreOwnershipTransferer, assertNoUserAgentStores, eraseUserAgentStores } from "@octogee/core/agent-store-credentials";
-import { createAgentStoreCellRegistryFromEnv, type AgentStoreCellRegistry } from "@octogee/core/agent-store-cells";
+import { createAgentStoreCellRegistryFromEnv, resolveAgentStoreCellAllocationFromEnv, type AgentStoreCellRegistry } from "@octogee/core/agent-store-cells";
 import { createUserAgentStoreErasure, preserveUserGatewayRetirement, type SharedAgentErasureSource } from "./lib/user-ops/agent-store-erasure.js";
 import { eraseUserComputerStorage } from "./lib/user-home-erasure.js";
 import { rearmArchiveBeforeAccountOperation, settleInterruptedHomeArchiveForErasure } from "./lib/recover-home-archive.js";
@@ -2636,8 +2636,8 @@ function buildNativeReturnTargetRetirementVerifier(store: PlatformStateStore, ku
   return createNativeReturnTargetRetirementVerifier({
     store,
     credentialsRetired: async (gatewayId, assertCurrent) => {
-      const root = await store.gateways.roots.get(gatewayId);
-      return verifyRetired(gatewayId, assertCurrent, { agentStoreShardId: root?.agentStoreShardId });
+      const agentStoreShardId = await resolveStoredGatewayAgentStoreShardId(store, gatewayId);
+      return verifyRetired(gatewayId, assertCurrent, { agentStoreShardId });
     },
     runtimeAbsent: async gatewayId => {
       if (!await retiredSharedGatewayRuntimeAbsent(kubeOps, NAMESPACE, gatewayId, deploymentNameForInstance(gatewayId))) return false;
@@ -2985,8 +2985,9 @@ export function controllerUserSeams(
   store: PlatformStateStore,
   log: (message: string) => void,
 ) {
+  const agentStoreCells = resolveAgentStoreCellAllocationFromEnv(process.env);
   return {
-    userAccounts: product.userAccounts?.(store) ?? platformStateUserAccounts(store),
+    userAccounts: product.userAccounts?.(store) ?? platformStateUserAccounts(store, { agentStoreCells }),
     accounts: product.accountReader?.(store) ?? platformStateUserAccountReader(store),
     documents: product.userDocuments?.(store) ?? platformStateUserDocuments(store),
     userDirectory: product.userDirectory?.(store) ?? noAdminUserDirectorySource,
@@ -3016,6 +3017,7 @@ export async function main(product: ControllerProduct): Promise<void> {
     logger,
   });
   const userLifecycle = createUserLifecycle(product, store);
+  const agentStoreCells = resolveAgentStoreCellAllocationFromEnv(process.env);
   const { userAccounts, accounts, documents, userDirectory, userSpend, adminUserDetail, policyInputs } = controllerUserSeams(product, store, log);
   const sizing = controllerSizingReaders(documents, process.env);
   const provisioning = createProvisioningServiceRuntime({
@@ -3060,6 +3062,7 @@ export async function main(product: ControllerProduct): Promise<void> {
     controllerStartedAt,
     readInstalledSharedRelease: installedSharedReleaseReader(currentGatewaySettings(chartFingerprint), deps.helm, log),
     userAccounts,
+    agentStoreCells,
     discoverDeletionProductContext: userLifecycle?.discover,
     productAdminUserDetail: adminUserDetail,
     accounts,
@@ -3876,8 +3879,8 @@ async function buildHandlers(
   const revokeAgentStore = createAgentStoreCredentialRevoker(agentStoreAdminCells());
   const retireGateway = createRetireGatewayHandler({
     revokeAgentStoreCredentials: async (gatewayId, assertCurrent) => {
-      const root = await store.gateways.roots.get(gatewayId);
-      return revokeAgentStore(gatewayId, assertCurrent, { agentStoreShardId: root?.agentStoreShardId });
+      const agentStoreShardId = await resolveStoredGatewayAgentStoreShardId(store, gatewayId);
+      return revokeAgentStore(gatewayId, assertCurrent, { agentStoreShardId });
     },
     isPausedIsolatedSourceFencedOff: (input) => pausedIsolatedRetirementSourceFencedOff({
       store,
