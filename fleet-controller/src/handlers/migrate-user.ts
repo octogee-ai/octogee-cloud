@@ -3164,7 +3164,6 @@ async function finishPlannedDestination(deps: MigrateUserDeps, rebuild: PlannedR
       assertPlannedSchedulerActivation(activation, recovery.schedulerMigrationId, plan.native.agentIds);
       await rebuild.recordTargetProgress(input, "scheduler-activated");
     }
-    if (recovery.schedulerMigrationId === undefined) await reauthorizeSchedules();
   }
   await ctx.assertActiveClaim!(true);
   await reportNativeReturnStep(deps, ctx, "release-target-ingress", () =>
@@ -3173,7 +3172,10 @@ async function finishPlannedDestination(deps: MigrateUserDeps, rebuild: PlannedR
   if (recovery.schedulerMigrationId !== undefined) {
     await ctx.assertActiveClaim!(true);
     await rebuild.recordTargetProgress(input, "serving");
-    if (schedulesPending) await reauthorizeSchedules();
+  }
+  if (schedulesPending) {
+    await ctx.assertActiveClaim!(true);
+    await reauthorizeSchedules();
   }
 }
 
@@ -3184,14 +3186,27 @@ function assertPlannedSchedulerActivation(result: Awaited<ReturnType<MigrationCl
   }
 }
 
+function dormantStagedScheduleJob(job: Record<string, unknown>): Record<string, unknown> {
+  const staged: Record<string, unknown> = { ...job, enabled: false, delivery: { mode: "none" } };
+  if (staged.failureAlert !== undefined && staged.failureAlert !== false) {
+    const mode = staged.failureAlert && typeof staged.failureAlert === "object" && !Array.isArray(staged.failureAlert)
+      ? (staged.failureAlert as Record<string, unknown>).mode
+      : undefined;
+    if (mode !== "webhook") delete staged.failureAlert;
+  }
+  return staged;
+}
+
 async function stageDisabledScheduleDeclarations(
   client: MigrationClient, request: { migrationId: string; slug: string; gatewayId: string },
   plan: ReturnType<typeof planDisklessScheduleRecovery>,
 ): Promise<void> {
   if (!plan.declarations.length) return;
   const result = await client.schedules({ ...request, op: "restore", reconcileDeclarations: true,
-    records: plan.declarations.map(record => ({ ...record, job: { ...record.job, enabled: false } })) });
-  if (result.failed.length) throw new Error("durable rebuild could not stage the recovered schedule declarations disabled");
+    records: plan.declarations.map(record => ({ ...record, job: dormantStagedScheduleJob(record.job) })) });
+  if (result.failed.length) {
+    throw new Error(`durable rebuild could not stage the recovered schedule declarations disabled: ${result.failed[0].error}`);
+  }
 }
 
 async function runPlannedRebuild(deps: MigrateUserDeps, op: Operation, ctx: OperationContext): Promise<OperationResult> {

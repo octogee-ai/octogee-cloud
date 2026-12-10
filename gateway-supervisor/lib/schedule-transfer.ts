@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type {
   ScheduleCheckResult,
   ScheduleRecord,
@@ -28,9 +29,19 @@ export interface FenceTiming {
   pollMs?: number;
 }
 
+export interface RestoreScheduleOptions {
+  reconcileDeclarations?: true;
+  disabledAccountRetryAttempts?: number;
+  disabledAccountRetryDelayMs?: number;
+}
+
 const LIST_PAGE_SIZE = 200;
 const FENCE_WAIT_MS = 30_000;
 const FENCE_POLL_MS = 1_000;
+const DISABLED_ACCOUNT_RETRY_ATTEMPTS = 5;
+const DISABLED_ACCOUNT_RETRY_DELAY_MS = 250;
+const DISABLED_ANNOUNCE_CHANNEL_ERROR = /account "[^"]+" is disabled for channel\b|delivery\.channel is not configured:/;
+const CRON_UPDATE_METHOD: ScheduleTransferCronMethod = "cron.update";
 const TRANSFER_KEY_PREFIX = "octogee:transfer:";
 const CARRIED_DECLARATION_PREFIXES = [TRANSFER_KEY_PREFIX, "octogee:coach-monitor:", "octogee:owner-automation:"] as const;
 const CRON_ADD_FIELDS = [
@@ -80,7 +91,7 @@ export async function snapshotSchedules(
       const reason = unmovableReason(job);
       if (reason) throw new Error(reason);
       const captured = cronAddJob(job, agentId);
-      if (captured.enabled !== false) await call("cron.update", { id: job.id, patch: { enabled: false } });
+      if (captured.enabled !== false) await call(CRON_UPDATE_METHOD, { id: job.id, patch: { enabled: false } });
       fenced.push({ job, agentId, captured });
     } catch (error) {
       skipped.push(skipOf(job, error));
@@ -93,7 +104,7 @@ export async function snapshotSchedules(
       records.push({ sourceJobId: String(job.id), agentId, job: captured, scratch: await readScratch(call, job) });
     } catch (error) {
       skipped.push(skipOf(job, error));
-      if (captured.enabled !== false) await call("cron.update", { id: job.id, patch: { enabled: true } }).catch((liftError: unknown) => {
+      if (captured.enabled !== false) await call(CRON_UPDATE_METHOD, { id: job.id, patch: { enabled: true } }).catch((liftError: unknown) => {
         log(`🔴 [schedule-transfer] ${String(job.id)} stays disabled; lifting its fence failed: ${errorMessage(liftError)}`);
       });
     }
@@ -155,19 +166,27 @@ export async function checkSchedules(
   return { conflicts };
 }
 
+interface RestoreContext {
+  call: GatewayCall;
+  agentIds: ReadonlySet<string>;
+  present: Map<string, CronJob>;
+  log: (msg: string) => void;
+  options: RestoreScheduleOptions;
+}
+
 export async function restoreSchedules(
   call: GatewayCall,
   agentIds: ReadonlySet<string>,
   records: readonly ScheduleRecord[],
   log: (msg: string) => void,
-  options: { reconcileDeclarations?: true } = {},
+  options: RestoreScheduleOptions = {},
 ): Promise<Pick<ScheduleRestoreResult, "created" | "existing" | "failed">> {
-  const present = presentJobs(await listJobs(call));
+  const ctx: RestoreContext = { call, agentIds, present: presentJobs(await listJobs(call)), log, options };
   const result: Pick<ScheduleRestoreResult, "created" | "existing" | "failed"> = { created: 0, existing: 0, failed: [] };
   for (const record of records) {
     const name = scheduleName(record);
     try {
-      if (await restoreRecord(call, agentIds, present, record, options.reconcileDeclarations === true)) result.created++;
+      if (await restoreRecord(ctx, record)) result.created++;
       else result.existing++;
     } catch (error) {
       log(`🔴 [schedule-transfer] cron.add "${name}" failed: ${errorMessage(error)}`);
@@ -179,47 +198,74 @@ export async function restoreSchedules(
   return result;
 }
 
-async function restoreRecord(
-  call: GatewayCall,
-  agentIds: ReadonlySet<string>,
-  present: Map<string, CronJob>,
-  record: ScheduleRecord,
-  reconcileDeclaration: boolean,
-): Promise<boolean> {
-  if (!agentIds.has(record.agentId)) {
+async function addCronJob(ctx: RestoreContext, params: Record<string, unknown>): Promise<unknown> {
+  const reconcileDeclaration = ctx.options.reconcileDeclarations === true;
+  const maxAttempts = reconcileDeclaration
+    ? Math.max(1, ctx.options.disabledAccountRetryAttempts ?? DISABLED_ACCOUNT_RETRY_ATTEMPTS)
+    : 1;
+  const delayMs = ctx.options.disabledAccountRetryDelayMs ?? DISABLED_ACCOUNT_RETRY_DELAY_MS;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await ctx.call("cron.add", params);
+    } catch (error) {
+      if (attempt >= maxAttempts || !DISABLED_ANNOUNCE_CHANNEL_ERROR.test(errorMessage(error))) throw error;
+      ctx.log(`⚠ [schedule-transfer] cron.add hit disabled channel reload window (attempt ${attempt}/${maxAttempts}), retrying in ${delayMs}ms: ${errorMessage(error)}`);
+      if (delayMs > 0) await new Promise(resolve => setTimeout(resolve, delayMs));
+    }
+  }
+}
+
+async function restoreRecord(ctx: RestoreContext, record: ScheduleRecord): Promise<boolean> {
+  const reconcileDeclaration = ctx.options.reconcileDeclarations === true;
+  if (!ctx.agentIds.has(record.agentId)) {
     throw new SchedulerRefusal(`agent ${record.agentId} is not this user's agent on this gateway`);
   }
   const declarationKey = transferKey(record);
   const key = identityKey(record.agentId, declarationKey);
-  const existing = presentJob(present, record);
+  const existing = presentJob(ctx.present, record);
   if (reconcileDeclaration && !recoveredDeclaration(record, existing)) {
     throw new SchedulerRefusal("durable recovery requires an owned declaration with a matching key");
   }
   if (existing && !reconcileDeclaration) {
-    await reconcileExisting(call, existing, record);
+    await reconcileExisting(ctx.call, existing, record);
     return false;
   }
   const reason = unmovableReason({ ...record.job, declarationKey });
   if (reason) throw new SchedulerRefusal(reason);
-  const job: CronJob = { ...cronAddJob(record.job, record.agentId), declarationKey };
+  const enabled = record.job.enabled !== false;
+  const job: CronJob = { ...cronAddJob(record.job, record.agentId), declarationKey, enabled };
   const scratch = record.scratch;
-  const response = await call("cron.add", typeof scratch === "string" ? { ...job, enabled: false } : job);
+  const response = await addCronJob(ctx, typeof scratch === "string" ? { ...job, enabled: false } : job);
   const restored = isRecord(response) && isRecord(response.job) ? response.job : response;
   if (!isRecord(restored) || typeof restored.id !== "string") throw new Error("cron.add returned no job id");
-  if (typeof scratch === "string") {
-    await restoreScheduleScratch(call, restored.id, scratch, reconcileDeclaration, job.enabled !== false);
-    restored.enabled = job.enabled !== false;
-  }
-  present.set(key, restored);
+  await finalizeRestoredJob(ctx, restored, job, scratch);
+  ctx.present.set(key, restored);
   return !existing && (!isRecord(response) || response.created !== false);
 }
 
-async function restoreScheduleScratch(
-  call: GatewayCall, id: string, scratch: string, reconcileDeclaration: boolean, enabled: boolean,
+async function finalizeRestoredJob(
+  ctx: RestoreContext,
+  restored: CronJob,
+  job: CronJob,
+  scratch: string | null | undefined,
 ): Promise<void> {
-  if (reconcileDeclaration) await reconcileRecoveredScratch(call, id, scratch);
-  else await writeRecoveredScratch(call, id, scratch, 0);
-  if (enabled) await call("cron.update", { id, patch: { enabled: true } });
+  const reconcileDeclaration = ctx.options.reconcileDeclarations === true;
+  const id = String(restored.id);
+  const enabled = job.enabled !== false;
+  const needsFailureAlertPatch = reconcileDeclaration && !isDeepStrictEqual(restored.failureAlert, job.failureAlert);
+  const patch: Record<string, unknown> = {};
+  if (typeof scratch === "string") {
+    if (reconcileDeclaration) await reconcileRecoveredScratch(ctx.call, id, scratch);
+    else await writeRecoveredScratch(ctx.call, id, scratch, 0);
+    if (enabled) patch.enabled = true;
+  }
+  if (needsFailureAlertPatch) patch.failureAlert = job.failureAlert ?? null;
+  if (Object.keys(patch).length > 0) await ctx.call(CRON_UPDATE_METHOD, { id, patch });
+  if (typeof scratch === "string") restored.enabled = enabled;
+  if (needsFailureAlertPatch) {
+    if (job.failureAlert === undefined) delete restored.failureAlert;
+    else restored.failureAlert = job.failureAlert;
+  }
 }
 
 function recoveredDeclaration(record: ScheduleRecord, existing?: CronJob): boolean {
@@ -261,7 +307,7 @@ function presentJob(present: ReadonlyMap<string, CronJob>, record: ScheduleRecor
 
 async function reconcileExisting(call: GatewayCall, existing: CronJob, record: ScheduleRecord): Promise<void> {
   if (existing.id !== record.sourceJobId) return assertExistingScratchComplete(call, existing, record);
-  if (existing.enabled === false && record.job.enabled !== false) await call("cron.update", { id: existing.id, patch: { enabled: true } });
+  if (existing.enabled === false && record.job.enabled !== false) await call(CRON_UPDATE_METHOD, { id: existing.id, patch: { enabled: true } });
 }
 
 async function assertExistingScratchComplete(call: GatewayCall, existing: CronJob, record: ScheduleRecord): Promise<void> {

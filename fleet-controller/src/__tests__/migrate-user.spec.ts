@@ -3432,6 +3432,46 @@ describe("planned durable rebuild", () => {
     expect(h.client.schedules).toHaveBeenCalledTimes(1);
   });
 
+  it("reauthorizes schedule declarations only after release-target-ingress even when schedulerMigrationId is undefined", async () => {
+    const h = fixture();
+    const agentId = "octogee-alice-coach";
+    const coachChannelId = "a".repeat(26);
+    const native = { ...h.schedule, jobs: [{
+      id: "saved-coach-monitor", agentId, name: "Coach monitor", enabled: true,
+      declarationKey: `octogee:coach-monitor:${agentId}`, schedule: { kind: "every", everyMs: 1800000 },
+    }] };
+    vi.mocked(h.rebuild.readProgress).mockResolvedValue({ saved: true, reserved: true, restorePending: false, writers: h.writers });
+    vi.mocked(h.deps.readUserSnapshot).mockResolvedValue({
+      ...SNAPSHOT, gatewayId: "gw-green",
+      channels: [{ scope: "workspace", kind: "coach-dm", channelId: coachChannelId }],
+    });
+    const reserve = vi.mocked(h.rebuild.excludeAndReserve).getMockImplementation()!;
+    vi.mocked(h.rebuild.excludeAndReserve).mockImplementation(async (...args) => {
+      const reserved = await reserve(...args);
+      return { ...reserved, restorePending: false, schedule: native, schedulerMigrationId: undefined };
+    });
+    vi.mocked(h.client.schedules).mockImplementation(async request => {
+      h.order.push("reauthorize-declaration");
+      expect(request).toMatchObject({
+        op: "restore",
+        migrationId: "mig-op-1",
+        reconcileDeclarations: true,
+        records: [{
+          sourceJobId: "saved-coach-monitor",
+          job: {
+            enabled: true,
+            delivery: { mode: "announce", channel: "mattermost", accountId: "alice-coach", to: `channel:${coachChannelId}` },
+          },
+        }],
+      });
+      return { migrationId: request.migrationId, slug: request.slug, op: "restore", created: 0, existing: 1, failed: [] };
+    });
+    await expect(createMigrateUserHandler(h.deps)(h.op, h.ctx)).resolves.toMatchObject({ success: true });
+    expect(h.order.indexOf("resume-activate")).toBeGreaterThan(-1);
+    expect(h.order.indexOf("reauthorize-declaration")).toBeGreaterThan(h.order.indexOf("resume-activate"));
+    expect(h.client.schedules).toHaveBeenCalledTimes(1);
+  });
+
   it.each(["transport", "http", "lost-authority"] as const)(
     "adds sanitized isolated startup evidence only for active-authority %s failure", async scenario => {
       const h = fixture();
@@ -3683,13 +3723,106 @@ describe("direct diskless Hobby return", () => {
     expect(client.calls).toEqual(["restore:shared-green", "schedules:shared-green:restore", "verify:shared-green", "schedules:shared-green:restore"]);
     expect(order).toEqual(["stage-requester", "held", "stage", "restore-declarations", "activate", "restore-declarations", "released"]);
     expect(client.schedules).toHaveBeenNthCalledWith(1, expect.objectContaining({ records: [expect.objectContaining({
-      job: expect.objectContaining({ enabled: false }),
+      job: expect.objectContaining({ enabled: false, delivery: { mode: "none" } }),
     })] }));
     expect(client.scheduler).toHaveBeenCalledWith(expect.objectContaining({ phase: "stage", snapshot: expect.objectContaining({ jobs: [] }) }));
-    expect(client.schedules).toHaveBeenCalledWith(expect.objectContaining({ records: [expect.objectContaining({
-      sourceJobId: "monitor", agentId, job: expect.objectContaining({ declarationKey: `octogee:coach-monitor:${agentId}` }),
+    expect(client.schedules).toHaveBeenNthCalledWith(2, expect.objectContaining({ records: [expect.objectContaining({
+      sourceJobId: "monitor", agentId,
+      job: expect.objectContaining({
+        declarationKey: `octogee:coach-monitor:${agentId}`,
+        enabled: true,
+        delivery: { mode: "announce", channel: "mattermost", accountId: "alice-coach", to: `channel:${coachChannelId}` },
+      }),
     })] }));
     expect(client.transferState).not.toHaveBeenCalled();
+  });
+
+  it("stages disabled declarations with dormant-safe delivery pre-cutover and restores full delivery after release-target-ingress", async () => {
+    const { deps, client, ctx } = mkDeps();
+    const order: string[] = [];
+    const workspaceCommits = { workspace: "a".repeat(40) };
+    const agentId = "octogee-alice-coach";
+    const coachChannelId = "b".repeat(26);
+    const job = {
+      id: "monitor", agentId, enabled: true, declarationKey: `octogee:coach-monitor:${agentId}`,
+      operatorSource: { source: { kind: "gateway", snapshot: { profileId: "old-provisioner" } } },
+    };
+    const scheduler = {
+      agentIds: [agentId],
+      snapshot: {
+        version: 1, operationId: "mig-op-1", agentIds: [agentId], jobs: [job],
+        scratch: [{ jobId: "monitor", content: "checklist", revision: 1, updatedAtMs: 1_000, sourceSha256: null }],
+      },
+    };
+    deps.preflightDisklessSharedRecovery = vi.fn(async () => ({
+      configRevision: SOURCE_SYSTEM_CONFIG_COMMIT, configOmissions: [], targetPodUid: "pod-target-1",
+    }));
+    deps.commitDisklessSharedRecovery = vi.fn(async ({ targetRelease, freshPreflight }) => ({
+      targetRelease, targetEpoch: 5, restorePending: true, workspaceCommits, scheduler, freshPreflight,
+    }));
+    deps.readDisklessRestoreAuthority = vi.fn(async () => ({
+      uid: "uid-alice", slug: "alice", fromGatewayId: "gw-blue", gatewayId: "shared-green",
+      operationId: "op-1", assignmentEpoch: 5, migrationId: "mig-op-1", attemptId: "attempt", claimStartedAt: 4_000,
+      dispatchClaimStartedAt: 4_000, dispatchedAt: 4_000, phase: "dispatched" as const,
+    }));
+    vi.mocked(deps.readUserSnapshot).mockResolvedValue({ ...SNAPSHOT, gatewayId: "shared-green",
+      channels: [{ scope: "workspace", kind: "coach-dm", channelId: coachChannelId }],
+    });
+    let accountEnabled = false;
+    vi.mocked(client.resume).mockImplementation(async () => {
+      accountEnabled = true;
+      order.push("release-target-ingress");
+    });
+    const scheduleCalls: Array<{ accountEnabled: boolean; records: unknown }> = [];
+    vi.mocked(client.schedules).mockImplementation(async request => {
+      order.push(`schedules:${accountEnabled ? "active" : "dormant"}`);
+      if (request.op === "restore") {
+        scheduleCalls.push({ accountEnabled, records: structuredClone(request.records) });
+        for (const rec of request.records) {
+          const delivery = rec.job.delivery as { mode?: string; channel?: string; accountId?: string } | undefined;
+          if (!accountEnabled && delivery?.mode === "announce") {
+            return {
+              migrationId: request.migrationId, slug: request.slug, op: "restore", created: 0, existing: 0,
+              failed: [{ name: String(rec.job.name), agentId: rec.agentId, sourceJobId: rec.sourceJobId,
+                error: `delivery.accountId: account "${String(delivery.accountId)}" is disabled for channel ${String(delivery.channel)}`, retryable: false }],
+            };
+          }
+        }
+      }
+      return { migrationId: request.migrationId, slug: request.slug, op: "restore", created: 1, existing: 0, failed: [] };
+    });
+    ctx.withUserRestoreFence = vi.fn(async (_, work) => {
+      order.push("held");
+      await work();
+      order.push("released");
+    });
+
+    const result = await createMigrateUserHandler(deps)(mkOp({ input: {
+      uid: "uid-alice", userSlug: "alice", fromGatewayId: "gw-blue", toGatewayId: "shared-green", durableRecovery: true,
+    } }), ctx);
+
+    expect(result).toMatchObject({ success: true, rolledBack: false });
+    expect(order).toEqual(["held", "schedules:dormant", "released", "release-target-ingress", "schedules:active"]);
+    expect(scheduleCalls).toHaveLength(2);
+    expect(scheduleCalls[0]).toMatchObject({
+      accountEnabled: false,
+      records: [{
+        sourceJobId: "monitor",
+        scratch: "checklist",
+        job: { enabled: false, delivery: { mode: "none" } },
+      }],
+    });
+    expect(scheduleCalls[1]).toMatchObject({
+      accountEnabled: true,
+      records: [{
+        sourceJobId: "monitor",
+        scratch: "checklist",
+        job: {
+          enabled: true,
+          delivery: { mode: "announce", channel: "mattermost", accountId: "alice-coach", to: `channel:${coachChannelId}` },
+        },
+      }],
+    });
   });
 });
 
@@ -5203,6 +5336,82 @@ describe("automatic unequal-runtime Shared rebuild", () => {
     };
     return { h, owner, operation, store, uid, fromGatewayId, toGatewayId, order };
   }
+
+  it("stages disabled declarations with delivery.mode=none before release-target-ingress and restores full delivery after in automatic Shared rebuild", async () => {
+    const { h, operation, store, uid, order } = await fixture();
+    const agentId = "octogee-alice-coach";
+    const coachChannelId = "c".repeat(26);
+    const monitorKey = `octogee:coach-monitor:${agentId}`;
+    const savedJobs = [
+      { id: "monitor-enabled", agentId, enabled: true, declarationKey: monitorKey },
+    ];
+    vi.mocked(h.deps.readUserSnapshot).mockImplementation(async () => ({
+      ...SNAPSHOT,
+      gatewayId: (await store.users.records.get(uid))!.gateway!.gatewayId,
+      channels: [{ scope: "workspace", kind: "coach-dm", channelId: coachChannelId }],
+    }));
+    vi.mocked(h.client.scheduler).mockImplementation(async ({ migrationId, phase }) => {
+      order.push(phase);
+      return {
+        operationId: migrationId, phase, agentIds: [agentId], drained: true,
+        snapshot: {
+          version: 1, operationId: migrationId, agentIds: [agentId], jobs: savedJobs,
+          scratch: [{ jobId: "monitor-enabled", content: "state-1", revision: 1, updatedAtMs: 1_000, sourceSha256: null }],
+        },
+      };
+    });
+    let accountEnabled = false;
+    vi.mocked(h.client.resume).mockImplementation(async ({ role }) => {
+      if (role === "target") {
+        accountEnabled = true;
+        order.push("ingress");
+      }
+    });
+    const scheduleRequests: Array<{ accountEnabled: boolean; records: unknown }> = [];
+    vi.mocked(h.client.schedules).mockImplementation(async request => {
+      order.push(`schedules:${accountEnabled ? "active" : "dormant"}`);
+      if (request.op === "restore") {
+        scheduleRequests.push({ accountEnabled, records: structuredClone(request.records) });
+        for (const rec of request.records) {
+          const delivery = rec.job.delivery as { mode?: string } | undefined;
+          if (!accountEnabled && delivery?.mode === "announce") {
+            return {
+              migrationId: request.migrationId, slug: request.slug, op: "restore", created: 0, existing: 0,
+              failed: [{ name: String(rec.job.name), agentId: rec.agentId, sourceJobId: rec.sourceJobId,
+                error: 'delivery.accountId: account "alice-coach" is disabled for channel mattermost', retryable: false }],
+            };
+          }
+        }
+      }
+      return { migrationId: request.migrationId, slug: request.slug, op: "restore", created: 1, existing: 0, failed: [] };
+    });
+
+    await expect(createMigrateUserHandler(h.deps)(operation, h.ctx)).resolves.toMatchObject({ success: true, rolledBack: false });
+
+    expect(order.indexOf("schedules:dormant")).toBeGreaterThan(-1);
+    expect(order.indexOf("schedules:dormant")).toBeLessThan(order.indexOf("ingress"));
+    expect(order.indexOf("schedules:active")).toBeGreaterThan(order.indexOf("ingress"));
+    expect(scheduleRequests).toHaveLength(2);
+    expect(scheduleRequests[0]).toMatchObject({
+      accountEnabled: false,
+      records: [{
+        sourceJobId: "monitor-enabled",
+        scratch: "state-1",
+        job: { enabled: false, delivery: { mode: "none" } },
+      }],
+    });
+    expect(scheduleRequests[1]).toMatchObject({
+      accountEnabled: true,
+      records: [{
+        sourceJobId: "monitor-enabled",
+        scratch: "state-1",
+        job: {
+          enabled: true,
+          delivery: { mode: "announce", channel: "mattermost", accountId: "alice-coach", to: `channel:${coachChannelId}` },
+        },
+      }],
+    });
+  });
 
   it.each(["old source", "ineligible target"] as const)("refuses an %s before writing or quiescing the source", async (refusal) => {
     const { h, owner, operation, store, uid, fromGatewayId, toGatewayId } = await fixture();
