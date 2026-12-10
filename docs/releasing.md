@@ -104,12 +104,25 @@ there, merge, and release a commit whose kind smokes ran with it.
    succeeded, which means its images are published and scanned, and the
    shared and isolated kind smokes must have passed on those images with the
    pinned octogee-fleet in one Kind smoke run. The upgrade smoke in that run
-   does not decide a release. This prints the newest commit where all three
-   passed:
+   does not decide a release.
+
+   A commit whose whole Kind smoke run succeeded always qualifies. This
+   prints the newest one:
 
    ```bash
    gh run list -R octogee-ai/octogee-cloud --workflow=kind-smoke.yml --event=workflow_run \
      --status=success --limit=1 --json displayTitle --jq '.[0].displayTitle | ltrimstr("Kind smoke at ")'
+   ```
+
+   A newer commit qualifies too when only its upgrade smoke failed. This runs
+   the Release workflow's own check on a commit: it prints the run in which
+   the shared and isolated smokes passed, or says what each one ended with:
+
+   ```bash
+   gh run list -R octogee-ai/octogee-cloud --workflow=kind-smoke.yml --limit=200 \
+     --json databaseId,displayTitle,status,conclusion > /tmp/kind-smoke-runs.json
+   node scripts/ci/release-runs.mjs --sha=<commit> --runs=/tmp/kind-smoke-runs.json \
+     --repository=octogee-ai/octogee-cloud
    ```
 
 2. Create and push an annotated tag at that commit:
