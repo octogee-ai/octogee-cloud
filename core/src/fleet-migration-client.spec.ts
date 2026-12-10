@@ -1,5 +1,11 @@
 import { describe, it, expect, vi } from "vitest";
-import { heldNativeSourceReconcileJobId, gatewayScopedJobId, sourceActivationReadinessJobId, verifyFleetHttpRequest } from "./fleet-signature.js";
+import {
+  heldNativeSourceReconcileJobId,
+  gatewayScopedJobId,
+  sourceActivationReadinessJobId,
+  verifyFleetHttpRequest,
+  verifyFleetRequest,
+} from "./fleet-signature.js";
 import { FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
 import {
   CONFIG_PATCH_DEADLINE_MS,
@@ -1129,5 +1135,52 @@ describe("anchor-only quiesce and flush transport", () => {
       anchorOnly: true,
       expectedWorkspaceCommit: anchor.commit,
     });
+  });
+});
+
+describe("MigrationClient legacy signature 401 retry", () => {
+  it("retries once with legacy signature when a pre-v1 gateway rejects v1 with 401", async () => {
+    const expectedJobId = gatewayScopedJobId("mig-legacy", "gw-old");
+    const { calls, fakeFetch } = captureFetch((call) => {
+      const sig = call.headers[SIGNATURE_HEADER.toLowerCase()];
+      if (verifyFleetRequest(FLEET_KEY_PAIR.publicKey, expectedJobId, call.body ?? "", sig)) {
+        return Response.json({ migrationId: "mig-legacy", slug: "alice", drained: true, runningCount: 0 });
+      }
+      return Response.json({ error: "invalid signature" }, { status: 401 });
+    });
+    const client = createMigrationClient({
+      privateKey: PRIVATE_KEY,
+      resolveGatewayUrl: () => "https://fleet-test.example.com",
+      fetch: fakeFetch,
+      transferState: transferNotUnderTest,
+    });
+
+    const quiesced = await client.quiesce({ migrationId: "mig-legacy", gatewayId: "gw-old", slug: "alice" });
+    expect(quiesced).toMatchObject({ migrationId: "mig-legacy", slug: "alice", drained: true });
+    expect(calls).toHaveLength(2);
+    expect(signedFor(calls[0]!, expectedJobId)).toBe(true);
+    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, expectedJobId, calls[1]!.body ?? "", calls[1]!.headers[SIGNATURE_HEADER.toLowerCase()])).toBe(true);
+  });
+
+  it("does not retry on non-401 errors and surfaces double-401 after a single retry", async () => {
+    const forbidden = captureFetch(() => Response.json({ error: "forbidden" }, { status: 403 }));
+    const forbiddenClient = createMigrationClient({
+      privateKey: PRIVATE_KEY,
+      resolveGatewayUrl: () => "https://fleet-test.example.com",
+      fetch: forbidden.fakeFetch,
+      transferState: transferNotUnderTest,
+    });
+    await expect(forbiddenClient.quiesce({ migrationId: "mig-1", gatewayId: "gw-a", slug: "alice" })).rejects.toThrow("403");
+    expect(forbidden.calls).toHaveLength(1);
+
+    const unauthorized = captureFetch(() => Response.json({ error: "invalid signature" }, { status: 401 }));
+    const unauthorizedClient = createMigrationClient({
+      privateKey: PRIVATE_KEY,
+      resolveGatewayUrl: () => "https://fleet-test.example.com",
+      fetch: unauthorized.fakeFetch,
+      transferState: transferNotUnderTest,
+    });
+    await expect(unauthorizedClient.quiesce({ migrationId: "mig-1", gatewayId: "gw-a", slug: "alice" })).rejects.toThrow("401");
+    expect(unauthorized.calls).toHaveLength(2);
   });
 });

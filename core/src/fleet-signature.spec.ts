@@ -1,8 +1,9 @@
-import { describe, it, expect } from "vitest";
+import { describe, it, expect, vi } from "vitest";
 import {
   canonicalPayload,
   FLEET_HTTP_SIGNATURE_WINDOW_MS,
   gatewayScopedJobId,
+  sendSignedFleetHttpWithLegacyFallback,
   signFleetHttpRequest,
   signFleetRequest,
   verifyFleetHttpRequest,
@@ -184,5 +185,103 @@ describe("signFleetHttpRequest / verifyFleetHttpRequest", () => {
     expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, `${NOW}.zzzz`, NOW)).toBe(false);
     const foreign = signFleetHttpRequest(OTHER_FLEET_KEY_PAIR.privateKey, quiesce, NOW);
     expect(verifyFleetHttpRequest(PUBLIC_KEY, quiesce, foreign, NOW)).toBe(false);
+  });
+});
+
+describe("sendSignedFleetHttpWithLegacyFallback", () => {
+  const request = {
+    method: "POST",
+    path: "/fleet-state/builder-jack",
+    jobId: "req-1",
+    rawBody: JSON.stringify({ requestId: "req-1", gatewayId: "builder-jack" }),
+  };
+
+  it("sends v1 first and does not retry or drain on 200", async () => {
+    const signatures: string[] = [];
+    const drain = vi.fn(async () => undefined);
+    const result = await sendSignedFleetHttpWithLegacyFallback(PRIVATE_KEY, request, async (signature) => {
+      signatures.push(signature);
+      return { status: 200, result: "ok", drain };
+    });
+
+    expect(result).toBe("ok");
+    expect(signatures).toHaveLength(1);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, request, signatures[0])).toBe(true);
+    expect(drain).not.toHaveBeenCalled();
+  });
+
+  it("drains a 401 response and retries once with a legacy signature for the same jobId and body", async () => {
+    const signatures: string[] = [];
+    const drain = vi.fn(async () => undefined);
+    const result = await sendSignedFleetHttpWithLegacyFallback(PRIVATE_KEY, request, async (signature) => {
+      signatures.push(signature);
+      if (verifyFleetRequest(PUBLIC_KEY, request.jobId, request.rawBody, signature)) {
+        return { status: 200, result: "legacy-ok" };
+      }
+      return { status: 401, result: "unauthorized", drain };
+    });
+
+    expect(result).toBe("legacy-ok");
+    expect(signatures).toHaveLength(2);
+    expect(verifyFleetHttpRequest(PUBLIC_KEY, request, signatures[0])).toBe(true);
+    expect(verifyFleetRequest(PUBLIC_KEY, request.jobId, request.rawBody, signatures[0])).toBe(false);
+    expect(verifyFleetRequest(PUBLIC_KEY, request.jobId, request.rawBody, signatures[1])).toBe(true);
+    expect(drain).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([400, 403, 404, 500])("does not retry or drain on non-401 status %i", async (status) => {
+    const drain = vi.fn(async () => undefined);
+    const send = vi.fn(async () => ({ status, result: `err-${status}`, drain }));
+
+    const result = await sendSignedFleetHttpWithLegacyFallback(PRIVATE_KEY, request, send);
+
+    expect(result).toBe(`err-${status}`);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(drain).not.toHaveBeenCalled();
+  });
+
+  it("retries at most once on double 401 and returns the second 401 result", async () => {
+    const drainFirst = vi.fn(async () => undefined);
+    const drainSecond = vi.fn(async () => undefined);
+    let calls = 0;
+    const result = await sendSignedFleetHttpWithLegacyFallback(PRIVATE_KEY, request, async () => {
+      calls += 1;
+      return calls === 1
+        ? { status: 401, result: "first-401", drain: drainFirst }
+        : { status: 401, result: "second-401", drain: drainSecond };
+    });
+
+    expect(calls).toBe(2);
+    expect(result).toBe("second-401");
+    expect(drainFirst).toHaveBeenCalledTimes(1);
+    expect(drainSecond).not.toHaveBeenCalled();
+  });
+
+  it("disables the legacy retry when FLEET_HTTP_LEGACY_SIGNATURE_FALLBACK is false or option disables it", async () => {
+    const drain = vi.fn(async () => undefined);
+    const send = vi.fn(async () => ({ status: 401, result: "unauthorized", drain }));
+
+    const optionDisabled = await sendSignedFleetHttpWithLegacyFallback(
+      PRIVATE_KEY,
+      request,
+      send,
+      { allowLegacyFallback: false },
+    );
+    expect(optionDisabled).toBe("unauthorized");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(drain).not.toHaveBeenCalled();
+
+    const prev = process.env.FLEET_HTTP_LEGACY_SIGNATURE_FALLBACK;
+    process.env.FLEET_HTTP_LEGACY_SIGNATURE_FALLBACK = "false";
+    try {
+      send.mockClear();
+      const envDisabled = await sendSignedFleetHttpWithLegacyFallback(PRIVATE_KEY, request, send);
+      expect(envDisabled).toBe("unauthorized");
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(drain).not.toHaveBeenCalled();
+    } finally {
+      if (prev === undefined) delete process.env.FLEET_HTTP_LEGACY_SIGNATURE_FALLBACK;
+      else process.env.FLEET_HTTP_LEGACY_SIGNATURE_FALLBACK = prev;
+    }
   });
 });

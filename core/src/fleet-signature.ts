@@ -133,3 +133,33 @@ function normalizeKeyMaterial(raw: string): string {
 export function heldNativeSourceReconcileJobId(migrationId: string, gatewayId: string): string {
   return gatewayScopedJobId(`held-native-source-reconcile/${migrationId}`, gatewayId);
 }
+
+export interface FleetHttpLegacyFallbackOptions {
+  readonly allowLegacyFallback?: boolean;
+}
+
+function isLegacyHttpFallbackEnabled(options?: FleetHttpLegacyFallbackOptions): boolean {
+  if (options?.allowLegacyFallback !== undefined) {
+    return options.allowLegacyFallback;
+  }
+  return process.env.FLEET_HTTP_LEGACY_SIGNATURE_FALLBACK?.trim().toLowerCase() !== "false";
+}
+
+export async function sendSignedFleetHttpWithLegacyFallback<T>(
+  privateKeyPem: string,
+  request: FleetHttpRequest,
+  send: (signature: string) => Promise<{
+    readonly status: number;
+    readonly result: T;
+    readonly drain?: () => Promise<void>;
+  }>,
+  options?: FleetHttpLegacyFallbackOptions,
+): Promise<T> {
+  const first = await send(signFleetHttpRequest(privateKeyPem, request));
+  if (first.status !== 401 || !isLegacyHttpFallbackEnabled(options)) {
+    return first.result;
+  }
+  await first.drain?.();
+  const second = await send(signFleetRequest(privateKeyPem, request.jobId, request.rawBody));
+  return second.result;
+}

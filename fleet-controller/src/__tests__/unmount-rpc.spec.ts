@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as migrationTransport from "../lib/migration-rsync-transfer.js";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
-import { gatewayScopedJobId, verifyFleetHttpRequest } from "@octogee/core/fleet-signature";
+import { gatewayScopedJobId, verifyFleetHttpRequest, verifyFleetRequest } from "@octogee/core/fleet-signature";
 import {
   buildGatewayHeartbeatPollerDeps,
   callUnmountRpc,
@@ -67,6 +67,36 @@ describe("callUnmountRpc", () => {
     expect(body.slug).toBe("alice");
     expect(verifyFleetHttpRequest(FLEET_KEY_PAIR.publicKey, { method: "POST", path: "/unmount/walter", jobId: gatewayScopedJobId(body.migrationId, "walter"), rawBody }, signature)).toBe(true);
     expect(verifyFleetHttpRequest(FLEET_KEY_PAIR.publicKey, { method: "POST", path: "/unmount/walter", jobId: gatewayScopedJobId(body.migrationId, "other"), rawBody }, signature)).toBe(false);
+  });
+
+  it("retries once with a legacy signature when a pre-v1 gateway rejects unmount with 401", async () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const rawBody = String(init?.body);
+      const body = JSON.parse(rawBody) as { migrationId: string };
+      const sig = (init?.headers as Record<string, string>)[SIGNATURE_HEADER];
+      if (verifyFleetRequest(FLEET_KEY_PAIR.publicKey, gatewayScopedJobId(body.migrationId, "walter"), rawBody, sig)) {
+        return new Response("{}");
+      }
+      return new Response(JSON.stringify({ error: "invalid signature" }), { status: 401 });
+    });
+
+    await callUnmountRpc(runtimeRegistry(), {
+      privateKey: FLEET_KEY_PAIR.privateKey,
+      gatewayId: "walter",
+      slug: "alice",
+      migrationId: "mig-unmount-legacy",
+      log: vi.fn(),
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    const firstRaw = String(fetchMock.mock.calls[0]![1]?.body);
+    const secondRaw = String(fetchMock.mock.calls[1]![1]?.body);
+    expect(secondRaw).toBe(firstRaw);
+    const firstSig = (fetchMock.mock.calls[0]![1]?.headers as Record<string, string>)[SIGNATURE_HEADER];
+    const secondSig = (fetchMock.mock.calls[1]![1]?.headers as Record<string, string>)[SIGNATURE_HEADER];
+    const expectedJobId = gatewayScopedJobId("mig-unmount-legacy", "walter");
+    expect(verifyFleetHttpRequest(FLEET_KEY_PAIR.publicKey, { method: "POST", path: "/unmount/walter", jobId: expectedJobId, rawBody: firstRaw }, firstSig)).toBe(true);
+    expect(verifyFleetRequest(FLEET_KEY_PAIR.publicKey, expectedJobId, secondRaw, secondSig)).toBe(true);
   });
 
   it("aborts a stuck unmount RPC instead of hanging the isolated gateway poller", async () => {

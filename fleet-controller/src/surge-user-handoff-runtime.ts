@@ -7,7 +7,10 @@ import {
   type PrepareRsyncImportResponse,
   type SchedulerMigrationResult,
 } from "@octogee/shared/types/fleet-controller";
-import { gatewayScopedJobId, signFleetHttpRequest } from "@octogee/core/fleet-signature";
+import {
+  gatewayScopedJobId,
+  sendSignedFleetHttpWithLegacyFallback,
+} from "@octogee/core/fleet-signature";
 import { isValidUsername } from "@octogee/shared/types/identity";
 import { describeFleetStateRejection, requestFleetState } from "./fleet-state-client.js";
 import { parseFleetStateResponse, type GatewayFleetState } from "./gateway-heartbeat-poller.js";
@@ -294,20 +297,25 @@ interface SignedPodRequestOptions {
   request: SurgeControlRequest;
 }
 
-function postSignedViaHttp(opts: SignedPodRequestOptions): Promise<Record<string, unknown>> {
-  const rawBody = JSON.stringify(opts.body);
-  const context = `${opts.path} pod=${opts.pod.name}`;
+function sendSignedHttpAttempt(attempt: {
+  opts: SignedPodRequestOptions;
+  requestPath: string;
+  rawBody: string;
+  signature: string;
+  timeoutMs: number;
+  context: string;
+}): Promise<{ status: number; text: string }> {
+  const { opts, requestPath, rawBody, signature, timeoutMs, context } = attempt;
   return new Promise((resolve, reject) => {
     let settled = false;
     const deadline = { timer: undefined as ReturnType<typeof setTimeout> | undefined };
-    const finish = (error: unknown | null, value?: Record<string, unknown>): void => {
+    const finish = (error: unknown | null, value?: { status: number; text: string }): void => {
       if (settled) return;
       settled = true;
       if (deadline.timer !== undefined) clearTimeout(deadline.timer);
       if (error) reject(error);
       else resolve(value!);
     };
-    const requestPath = `/${opts.path}/${encodeURIComponent(opts.gatewayId)}`;
     const req = opts.request({
       hostname: opts.pod.podIP,
       port: 3003,
@@ -317,12 +325,7 @@ function postSignedViaHttp(opts: SignedPodRequestOptions): Promise<Record<string
       headers: {
         "content-type": "application/json",
         "content-length": Buffer.byteLength(rawBody),
-        [SIGNATURE_HEADER]: signFleetHttpRequest(opts.privateKey, {
-          method: "POST",
-          path: requestPath,
-          jobId: gatewayScopedJobId(opts.operationId, opts.gatewayId),
-          rawBody,
-        }),
+        [SIGNATURE_HEADER]: signature,
       },
     }, (res) => {
       let text = "";
@@ -330,24 +333,49 @@ function postSignedViaHttp(opts: SignedPodRequestOptions): Promise<Record<string
       res.on("data", (chunk) => { text += chunk; });
       res.once("error", (error) => finish(error));
       res.once("aborted", () => finish(new Error(`${context}: response aborted`)));
-      res.once("end", () => {
-        try {
-          finish(null, responseTextJson(res.statusCode ?? 0, text, context));
-        } catch (error) {
-          finish(error);
-        }
-      });
+      res.once("end", () => finish(null, { status: res.statusCode ?? 0, text }));
     });
     const timedOut = (): void => {
       const error = new Error(`${context} timed out after ${opts.timeoutMs}ms`);
       req.destroy(error);
       finish(error);
     };
-    deadline.timer = setTimeout(timedOut, opts.timeoutMs);
-    req.setTimeout(opts.timeoutMs, timedOut);
+    deadline.timer = setTimeout(timedOut, timeoutMs);
+    req.setTimeout(timeoutMs, timedOut);
     req.once("error", (error) => finish(error));
     req.end(rawBody);
   });
+}
+
+async function postSignedViaHttp(opts: SignedPodRequestOptions): Promise<Record<string, unknown>> {
+  const rawBody = JSON.stringify(opts.body);
+  const context = `${opts.path} pod=${opts.pod.name}`;
+  const requestPath = `/${opts.path}/${encodeURIComponent(opts.gatewayId)}`;
+  const deadline = Date.now() + opts.timeoutMs;
+  let attempt = 0;
+  const result = await sendSignedFleetHttpWithLegacyFallback(
+    opts.privateKey,
+    {
+      method: "POST",
+      path: requestPath,
+      jobId: gatewayScopedJobId(opts.operationId, opts.gatewayId),
+      rawBody,
+    },
+    async (signature) => {
+      const timeoutMs = attempt === 0 ? opts.timeoutMs : Math.max(1, deadline - Date.now());
+      attempt += 1;
+      const response = await sendSignedHttpAttempt({
+        opts,
+        requestPath,
+        rawBody,
+        signature,
+        timeoutMs,
+        context,
+      });
+      return { status: response.status, result: response };
+    },
+  );
+  return responseTextJson(result.status, result.text, context);
 }
 
 function nativeSurgeControlTimeout(path: string, timeoutMs: number | undefined): number | undefined {
@@ -383,21 +411,33 @@ async function postSigned(
   }
   const rawBody = JSON.stringify(opts.body);
   const requestPath = `/${opts.path}/${encodeURIComponent(opts.gatewayId)}`;
-  const response = await opts.fetch(
-    `${podBaseUrl(opts.pod)}${requestPath}`,
+  const deadline = Date.now() + (opts.timeoutMs ?? SURGE_POD_CONTROL_TIMEOUT_MS);
+  const response = await sendSignedFleetHttpWithLegacyFallback(
+    opts.privateKey,
     {
       method: "POST",
-      headers: {
-        "content-type": "application/json",
-        [SIGNATURE_HEADER]: signFleetHttpRequest(opts.privateKey, {
+      path: requestPath,
+      jobId: gatewayScopedJobId(opts.operationId, opts.gatewayId),
+      rawBody,
+    },
+    async (signature) => {
+      const res = await opts.fetch(
+        `${podBaseUrl(opts.pod)}${requestPath}`,
+        {
           method: "POST",
-          path: requestPath,
-          jobId: gatewayScopedJobId(opts.operationId, opts.gatewayId),
-          rawBody,
-        }),
-      },
-      body: rawBody,
-      signal: AbortSignal.timeout(opts.timeoutMs ?? SURGE_POD_CONTROL_TIMEOUT_MS),
+          headers: {
+            "content-type": "application/json",
+            [SIGNATURE_HEADER]: signature,
+          },
+          body: rawBody,
+          signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())),
+        },
+      );
+      return {
+        status: res.status,
+        result: res,
+        drain: async () => { await res.body?.cancel().catch(() => {}); },
+      };
     },
   );
   return responseJson(response, `${opts.path} pod=${opts.pod.name}`);

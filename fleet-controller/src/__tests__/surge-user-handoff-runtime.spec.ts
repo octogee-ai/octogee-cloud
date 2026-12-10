@@ -1,6 +1,6 @@
 import { describe, expect, it, vi, type Mock } from "vitest";
 import { MigrationDrainPendingError } from "@octogee/core/fleet-migration-client";
-import { gatewayScopedJobId, verifyFleetHttpRequest } from "@octogee/core/fleet-signature";
+import { gatewayScopedJobId, verifyFleetHttpRequest, verifyFleetRequest } from "@octogee/core/fleet-signature";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
 import { EventEmitter } from "node:events";
 import {
@@ -1210,6 +1210,71 @@ describe("surge handoff direct pod transport", () => {
     expect(log).toHaveBeenCalledWith(
       expect.stringContaining("does not match the fleet controller's signing key"),
     );
-    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(fetch).toHaveBeenCalledTimes(4);
+  });
+
+  it("retries once with a legacy signature on 401 across both fetch and native http surge transports", async () => {
+    const fetchSigs: string[] = [];
+    const fetch = vi.fn(async (input: FetchInput, init?: RequestInit) => {
+      const url = new URL(String(input));
+      const rawBody = String(init?.body ?? "");
+      const sig = (init?.headers as Record<string, string>)[SIGNATURE_HEADER] ?? "";
+      fetchSigs.push(sig);
+      const jobId = gatewayScopedJobId("surge-legacy-op", GATEWAY_ID);
+      if (verifyFleetRequest(FLEET_KEY_PAIR.publicKey, jobId, rawBody, sig)) {
+        return new Response(JSON.stringify({ migrationId: "surge-legacy-op", slug: "alice", drained: true }));
+      }
+      expect(verifyFleetHttpRequest(FLEET_KEY_PAIR.publicKey, { method: "POST", path: url.pathname, jobId, rawBody }, sig)).toBe(true);
+      return new Response(JSON.stringify({ error: "invalid signature" }), { status: 401 });
+    }) as unknown as typeof globalThis.fetch;
+
+    const httpSigs: string[] = [];
+    const request = vi.fn<SurgeControlRequest>((options, onResponse) => {
+      const req = new EventEmitter() as NativeRequest;
+      req.setTimeout = vi.fn();
+      req.destroy = vi.fn();
+      req.end = (rawBody: string) => {
+        const sig = String((options.headers as Record<string, unknown>)[SIGNATURE_HEADER] ?? "");
+        httpSigs.push(sig);
+        const jobId = gatewayScopedJobId("surge-legacy-op", GATEWAY_ID);
+        const isLegacyOk = verifyFleetRequest(FLEET_KEY_PAIR.publicKey, jobId, rawBody, sig);
+        if (!isLegacyOk) {
+          expect(verifyFleetHttpRequest(FLEET_KEY_PAIR.publicKey, { method: "POST", path: String(options.path), jobId, rawBody }, sig)).toBe(true);
+        }
+        const response = new EventEmitter() as NativeResponse;
+        response.statusCode = isLegacyOk ? 200 : 401;
+        response.setEncoding = vi.fn();
+        queueMicrotask(() => {
+          onResponse(response);
+          response.emit("data", JSON.stringify(isLegacyOk ? { ok: true } : { error: "invalid signature" }));
+          response.emit("end");
+        });
+      };
+      return req;
+    });
+
+    const transport = createSurgePodTransport({
+      privateKey: FLEET_KEY_PAIR.privateKey,
+      fetch,
+      request,
+      log: vi.fn(),
+    });
+
+    await expect(transport.quiesce({
+      gatewayId: GATEWAY_ID,
+      slug: "alice",
+      operationId: "surge-legacy-op",
+      sourcePod: source,
+    })).resolves.toBeUndefined();
+    await expect(transport.flush({
+      gatewayId: GATEWAY_ID,
+      slug: "alice",
+      operationId: "surge-legacy-op",
+      pod: source,
+      reason: "migration-final",
+    })).resolves.toEqual({});
+
+    expect(fetchSigs).toHaveLength(2);
+    expect(httpSigs).toHaveLength(2);
   });
 });

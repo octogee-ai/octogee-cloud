@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { IsolatedConfigPreflightScope } from "@octogee/shared/types/fleet-broker";
-import { heldNativeSourceReconcileJobId, gatewayScopedJobId, signFleetHttpRequest, sourceActivationReadinessJobId } from "./fleet-signature.js";
+import { heldNativeSourceReconcileJobId, gatewayScopedJobId, sendSignedFleetHttpWithLegacyFallback, sourceActivationReadinessJobId } from "./fleet-signature.js";
 import {
   SIGNATURE_HEADER,
   MIGRATION_QUIESCE_TIMEOUT_MS,
@@ -291,25 +291,36 @@ function createSignedGatewayPoster(deps: {
   return async request => {
     const { path, timeoutMs } = request;
     const rawBody = JSON.stringify(request.body);
-    const signature = signFleetHttpRequest(deps.privateKey, {
-      method: "POST",
-      path,
-      jobId: request.jobId ?? gatewayScopedJobId(request.migrationId, request.gatewayId),
-      rawBody,
-    });
-    return deps.fetchWithTimeout(
-      path,
-      `${deps.resolveGatewayUrl(request.transportId)}${path}`,
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          [SIGNATURE_HEADER]: signature,
-        },
-        body: rawBody,
-        ...(request.signal ? { signal: request.signal, redirect: "error" } : {}),
+    const jobId = request.jobId ?? gatewayScopedJobId(request.migrationId, request.gatewayId);
+    const url = `${deps.resolveGatewayUrl(request.transportId)}${path}`;
+    const deadline = Date.now() + timeoutMs;
+    let attempt = 0;
+    return sendSignedFleetHttpWithLegacyFallback(
+      deps.privateKey,
+      { method: "POST", path, jobId, rawBody },
+      async (signature) => {
+        const attemptTimeoutMs = attempt === 0 ? timeoutMs : Math.max(1, deadline - Date.now());
+        attempt += 1;
+        const response = await deps.fetchWithTimeout(
+          path,
+          url,
+          {
+            method: "POST",
+            headers: {
+              "content-type": "application/json",
+              [SIGNATURE_HEADER]: signature,
+            },
+            body: rawBody,
+            ...(request.signal ? { signal: request.signal, redirect: "error" } : {}),
+          },
+          attemptTimeoutMs,
+        );
+        return {
+          status: response.status,
+          result: response,
+          drain: async () => { await response.body?.cancel().catch(() => {}); },
+        };
       },
-      timeoutMs,
     );
   };
 }

@@ -292,7 +292,10 @@ import {
 } from "./provisioning-service-runtime.js";
 import type { ProvisioningServiceClient } from "@octogee/core/provisioning-service-client";
 import type { GatewayGitKeyRelease } from "@octogee/core/gateway-root-deletion";
-import { gatewayScopedJobId, signFleetHttpRequest } from "@octogee/core/fleet-signature";
+import {
+  gatewayScopedJobId,
+  sendSignedFleetHttpWithLegacyFallback,
+} from "@octogee/core/fleet-signature";
 import {
   readByotSnapshotProjection,
   collectStoredProjectAgentStates,
@@ -4684,12 +4687,6 @@ export async function callUnmountRpc(
   const migrationId = opts.migrationId ?? `${tag}-${Date.now()}-${randomUUID().slice(0, 8)}`;
   const body = JSON.stringify({ migrationId, slug, ...(opts.agentStoreErasure ? { agentStoreErasure: opts.agentStoreErasure } : {}) });
   const path = `/unmount/${gatewayId}`;
-  const signature = signFleetHttpRequest(privateKey, {
-    method: "POST",
-    path,
-    jobId: gatewayScopedJobId(migrationId, gatewayId),
-    rawBody: body,
-  });
   const controller = new AbortController();
   let didTimeout = false;
   const timer = setTimeout(() => {
@@ -4698,15 +4695,31 @@ export async function callUnmountRpc(
   }, timeoutMs);
   let resp: Response;
   try {
-    resp = await fetch(`${url}${path}`, {
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-        [SIGNATURE_HEADER]: signature,
+    resp = await sendSignedFleetHttpWithLegacyFallback(
+      privateKey,
+      {
+        method: "POST",
+        path,
+        jobId: gatewayScopedJobId(migrationId, gatewayId),
+        rawBody: body,
       },
-      body,
-      signal: controller.signal,
-    });
+      async (signature) => {
+        const res = await fetch(`${url}${path}`, {
+          method: "POST",
+          headers: {
+            "content-type": "application/json",
+            [SIGNATURE_HEADER]: signature,
+          },
+          body,
+          signal: controller.signal,
+        });
+        return {
+          status: res.status,
+          result: res,
+          drain: async () => { await res.body?.cancel().catch(() => {}); },
+        };
+      },
+    );
   } catch (err) {
     if (didTimeout) {
       throw new Error(
