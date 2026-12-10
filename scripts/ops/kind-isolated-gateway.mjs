@@ -111,12 +111,19 @@ function blockerNote(deps, gatewayId) {
 
 function gatewayErrorTrace(deps, gatewayId) {
   let reported = null;
+  const report = line => {
+    if (line === reported) return;
+    reported = line;
+    deps.log(redactSecrets(line));
+  };
   return () => {
-    const gateway = (deps.fleet(["gateway", "ls"]).gateways ?? []).find(entry => entry.gatewayId === gatewayId);
-    const message = gateway?.lastError?.message;
-    if (!message || message === reported) return;
-    reported = message;
-    deps.log(`${gatewayId} reports: ${redactSecrets(message)}`);
+    try {
+      const gateway = (deps.fleet(["gateway", "ls"]).gateways ?? []).find(entry => entry.gatewayId === gatewayId);
+      const message = gateway?.lastError?.message;
+      if (message) report(`${gatewayId} reports: ${message}`);
+    } catch (error) {
+      report(`${gatewayId}'s last error could not be read: ${error.message}`);
+    }
   };
 }
 
