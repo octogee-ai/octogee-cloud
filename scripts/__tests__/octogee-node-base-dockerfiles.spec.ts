@@ -1,5 +1,5 @@
-import { readdirSync, readFileSync } from "node:fs";
-import { join, relative, resolve } from "node:path";
+import { readdirSync, readFileSync, realpathSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 import { cloudBakePlan } from "../ci/cloud-build.mjs";
 import {
@@ -10,7 +10,8 @@ import {
   nodeBaseTag,
 } from "../ci/image-build.mjs";
 
-const repoRoot = resolve(import.meta.dirname, "../..");
+// The product overlay symlinks platform directories. Scan the actual Cloud tree once.
+const repoRoot = dirname(realpathSync(resolve(import.meta.dirname, "../../docker")));
 
 const SERVICE_DOCKERFILES = [
   "fleet-controller/Dockerfile",
