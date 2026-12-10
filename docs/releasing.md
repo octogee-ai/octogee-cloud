@@ -1,7 +1,7 @@
 # Releasing
 
 A release is an annotated `vX.Y.Z` tag on a `main` commit whose Build main run
-and Kind smoke run succeeded, and on which the [GKE install guide](gke.md) was followed end to end.
+succeeded and whose shared and isolated kind smokes passed, and on which the [GKE install guide](gke.md) was followed end to end.
 The [Release workflow](../.github/workflows/release.yml) turns the tag into a
 GitHub Release, tags the images with the release version, and publishes the
 npm packages and Helm charts at that version. Only a maintainer pushes release
@@ -101,13 +101,28 @@ there, merge, and release a commit whose kind smokes ran with it.
 ## Cut a release
 
 1. Pick the commit. It must be on `main`, its Build main run must have
-   succeeded, which means its images are published and scanned, and its Kind
-   smoke run must have succeeded, which means both kind smokes passed on those
-   images with the pinned octogee-fleet. This prints the newest one:
+   succeeded, which means its images are published and scanned, and the
+   shared and isolated kind smokes must have passed on those images with the
+   pinned octogee-fleet in one Kind smoke run. The upgrade smoke in that run
+   does not decide a release.
+
+   A commit whose whole Kind smoke run succeeded always qualifies. This
+   prints the newest one:
 
    ```bash
    gh run list -R octogee-ai/octogee-cloud --workflow=kind-smoke.yml --event=workflow_run \
      --status=success --limit=1 --json displayTitle --jq '.[0].displayTitle | ltrimstr("Kind smoke at ")'
+   ```
+
+   A newer commit qualifies too when only its upgrade smoke failed. This runs
+   the Release workflow's own check on a commit: it prints the run in which
+   the shared and isolated smokes passed, or says what each one ended with:
+
+   ```bash
+   gh run list -R octogee-ai/octogee-cloud --workflow=kind-smoke.yml --limit=200 \
+     --json databaseId,displayTitle,status,conclusion > /tmp/kind-smoke-runs.json
+   node scripts/ci/release-runs.mjs --sha=<commit> --runs=/tmp/kind-smoke-runs.json \
+     --repository=octogee-ai/octogee-cloud
    ```
 
 2. Create and push an annotated tag at that commit:
@@ -124,8 +139,9 @@ there, merge, and release a commit whose kind smokes ran with it.
 
 3. The Release workflow then:
    - stops unless the commit is on `main` and has a successful Build main run;
-   - stops unless the commit has a successful Kind smoke run, naming the
-     workflow and the commit when it has none;
+   - stops unless the commit has a Kind smoke run where the shared and
+     isolated smokes passed, naming the workflow, the commit and each smoke's
+     result when it has none;
    - stops unless `OCTOGEE_FLEET_COMMIT` is the commit of `OCTOGEE_FLEET_VERSION`;
    - checks that the tag is annotated and that the published image manifest
      and any recorded GKE run refer to the tagged commit;

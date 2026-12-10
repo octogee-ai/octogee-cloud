@@ -627,6 +627,9 @@ gateways on different builds need. So the upgrade smoke tests users already
 on gateways of the previous build under the new platform, not a move onto
 gateways of the new build.
 
+The upgrade smoke fails the Kind smoke run like the other two, but
+[a release](releasing.md) requires only the shared and isolated smokes.
+
 All three jobs run in the `agent-round-trip` environment, which only `main` can use;
 the installer stores the environment's `OPENROUTER_API_KEY` secret in the
 cluster. Pull requests never run this workflow.
