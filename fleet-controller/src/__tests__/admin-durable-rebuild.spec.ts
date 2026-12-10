@@ -1,7 +1,15 @@
 import express from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
-import { centralGatewayReleasePayload, type CentralReleaseAuthority, type ReleaseDigestManifest } from "@octogee/core/artifact-registry";
+import { centralGatewayReleasePayload, resolveImmutableGatewayRelease, type CentralReleaseAuthority, type ReleaseDigestManifest } from "@octogee/core/artifact-registry";
+
+vi.mock("@octogee/core/artifact-registry", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@octogee/core/artifact-registry")>();
+  return {
+    ...actual,
+    resolveImmutableGatewayRelease: vi.fn(actual.resolveImmutableGatewayRelease),
+  };
+});
 import { appendGatewayRelease, asDurableGatewayRoot } from "@octogee/core/gateway-release-append";
 import { gatewayArtifactFromReleasePayload } from "@octogee/core/gateway-live-release";
 import { createDocumentFixtureStore, FIXTURE_SIZING_PROFILES } from "@octogee/core-testing/journal-store";
@@ -47,10 +55,16 @@ function root(gatewayId: string, lease = { leaseId: "one", generation: 1 }) {
   };
 }
 
-function fixture(compatibility: DurableRebuildCompatibility | null, seededTarget = true, shared = false, owner = false, environment = false) {
+function fixture(
+  compatibility: DurableRebuildCompatibility | null,
+  seededTarget = true,
+  shared = false,
+  owner = false,
+  environment: boolean | ReleaseDigestManifest = false,
+) {
   const now = Date.now();
   let observedNow: number | undefined;
-  const sourceManifest: ReleaseDigestManifest = environment ? {
+  const sourceManifest: ReleaseDigestManifest = typeof environment === "object" ? environment : environment ? {
     ...manifest, sourceSha: "1".repeat(40), openclawSourceSha: "2".repeat(40), openclawVersion: "2026.11.13",
     surfaces: { ...manifest.surfaces, gateway: { "octogee-gateway": digest("4"), "octogee-gateway-builder": digest("5"), "gateway-edge": digest("6") } },
   } : manifest;
@@ -426,7 +440,11 @@ describe("active Builder owner authorization", () => {
 describe("automatic environment Builder release", () => {
   const compatible = { ...evidence, skippedSettings: [] };
 
-  async function environmentFixture(compatibility: DurableRebuildCompatibility, manualPreview = false, different = true) {
+  async function environmentFixture(
+    compatibility: DurableRebuildCompatibility,
+    manualPreview = false,
+    different: boolean | ReleaseDigestManifest = true,
+  ) {
     const { app, store, runtime, sourcePayloadHash, advanceClock } = fixture(compatibility, manualPreview, false, true, different);
     const call = () => request(app).post(`/users/${uid}/durable-rebuild/environment`).send({
       sourceSha: selection.sourceSha, manifestDigest: selection.manifestDigest, sourceGatewayId: from,
@@ -560,6 +578,91 @@ describe("automatic environment Builder release", () => {
   it("retains ordinary deploy for an exact equal verified build", async () => {
     const { call } = await environmentFixture(compatible, false, false);
     expect((await call().expect(200)).body).toEqual({ status: "use-live-deploy" });
+  });
+
+  it("retains ordinary deploy when only the gateway-edge digest changes under the same OpenClaw and gateway digests", async () => {
+    const edgeOnlyChange: ReleaseDigestManifest = {
+      ...manifest,
+      sourceSha: "1".repeat(40),
+      surfaces: {
+        ...manifest.surfaces,
+        gateway: {
+          ...manifest.surfaces.gateway,
+          "gateway-edge": digest("6"),
+        },
+      },
+    };
+    const { call } = await environmentFixture(compatible, false, edgeOnlyChange);
+    expect((await call().expect(200)).body).toEqual({ status: "use-live-deploy" });
+  });
+
+  it("prepares and queues a durable rebuild when octogee-gateway-builder digest changes with the same openclawSourceSha", async () => {
+    const sameOpenclawDifferentBuilderDigest: ReleaseDigestManifest = {
+      ...manifest,
+      sourceSha: "1".repeat(40),
+      surfaces: {
+        ...manifest.surfaces,
+        gateway: {
+          "octogee-gateway": digest("4"),
+          "octogee-gateway-builder": digest("5"),
+          "gateway-edge": digest("6"),
+        },
+      },
+    };
+    const { call, installed, store } = await environmentFixture(compatible, false, sameOpenclawDifferentBuilderDigest);
+    const preparing = await call().expect(202);
+    expect(preparing.body).toMatchObject({ status: "preparing", toGatewayId: expect.any(String) });
+    expect(preparing.body.toGatewayId).not.toBe(from);
+
+    await installed();
+    const queued = await call().expect(202);
+    expect(queued.body).toMatchObject({ status: "queued", operationId: expect.any(String) });
+    expect(await store.journal.operations.get(queued.body.operationId)).toMatchObject({
+      origin: "automatic",
+      input: {
+        durableRebuild: true,
+        environmentBuilderRollout: true,
+        fromGatewayId: from,
+        toGatewayId: preparing.body.toGatewayId,
+      },
+    });
+  });
+
+  it("preserves a manual prepared destination when builder digest changes under the same openclawSourceSha", async () => {
+    const sameOpenclawDifferentBuilderDigest: ReleaseDigestManifest = {
+      ...manifest,
+      sourceSha: "1".repeat(40),
+      surfaces: {
+        ...manifest.surfaces,
+        gateway: {
+          ...manifest.surfaces.gateway,
+          "octogee-gateway-builder": digest("5"),
+        },
+      },
+    };
+    const { call, store } = await environmentFixture(compatible, true, sameOpenclawDifferentBuilderDigest);
+    await call().expect(409);
+    expect(await store.journal.operations.listForUid(uid, { kind: "migrate-user" })).toHaveLength(0);
+  });
+
+  it("returns blocked without preparing a rebuild candidate when a same-OpenClaw target digest is unverifiable", async () => {
+    const { call, store } = await environmentFixture(compatible, false, false);
+    const unverifiableArtifact = { ...gatewayArtifactFromReleasePayload(payload), profileImages: undefined };
+    vi.mocked(resolveImmutableGatewayRelease).mockResolvedValueOnce({
+      ok: {
+        sourceSha: manifest.sourceSha,
+        manifestDigest: manifest.manifestDigest,
+        openclawVersion: manifest.openclawVersion,
+        openclawSourceSha: manifest.openclawSourceSha ?? null,
+        openclawUpstreamRef: manifest.openclawUpstreamRef,
+        payloadHash,
+        payload: { ...payload, profileImages: undefined },
+        artifact: unverifiableArtifact,
+      },
+    });
+    const res = await call().expect(200);
+    expect(res.body).toEqual({ status: "blocked" });
+    expect(await store.gateways.roots.list({ gatewayClass: "isolated", ownerUid: uid })).toHaveLength(1);
   });
 });
 

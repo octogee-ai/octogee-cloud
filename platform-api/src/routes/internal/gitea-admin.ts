@@ -12,6 +12,7 @@ import {
   configuredUserBootstrapAllowed,
 } from "@octogee/core/gateway-live-release";
 import {
+  gatewayKeyOwnerId,
   systemConfigRepoName,
   workspaceRepoName,
 } from "@octogee/core/gitea-naming";
@@ -28,11 +29,30 @@ import {
   ProjectRepoProvisioningError,
 } from "../projects/provisioning.js";
 import {
+  respondProvisioningNotReady,
   respondProvisioningPending,
   routeBudget,
   type ProvisioningGitRepository,
   type ProvisioningServiceReader,
+  type RouteBudget,
 } from "../fleet-broker/index.js";
+
+export const HELD_KEY_READ_TIMEOUT_MS = 5_000;
+export const SERVICE_HELD_KEY_BUDGET_MS = 20_000;
+
+function isSshPublicKey(value: unknown): value is string {
+  return (
+    typeof value === "string" &&
+    value.length > 0 &&
+    value.length <= 8192 &&
+    /^(ssh-(ed25519|rsa)|ecdsa-sha2-nistp\d+) /.test(value.trim())
+  );
+}
+
+function isLegacySshKeyCompatEnabled(allowLegacySshKeyCompat?: boolean): boolean {
+  if (allowLegacySshKeyCompat !== undefined) return allowLegacySshKeyCompat;
+  return process.env.GITEA_LEGACY_SSH_KEY_COMPAT?.trim().toLowerCase() !== "false";
+}
 
 function validSlug(res: Response, slug: unknown): slug is string {
   if (isValidUsername(slug)) return true;
@@ -360,12 +380,148 @@ router.post("/archive-repo", async (req: Request, res: Response) => {
 
 export interface InternalGiteaAdminRouteDeps {
   provisioningService: ProvisioningServiceReader | null;
+  allowLegacySshKeyCompat?: boolean;
 }
 
-export function createInternalGiteaAdminRoutes({ provisioningService }: InternalGiteaAdminRouteDeps): Router {
+function gatewayKeyOwnerForRequest(req: Request, res: Response): string | null {
+  const caller = gatewayCallerForRequest(req);
+  if (!caller?.podName) {
+    res.status(403).json({ error: "gateway pod identity is required for SSH key ownership" });
+    return null;
+  }
+  return gatewayKeyOwnerId(caller.gatewayId, caller.podName);
+}
+
+async function heldUnderOwnTitle(slug: string, publicKey: string, keyOwner: string): Promise<boolean> {
+  try {
+    return await gitHost().holdsKey(slug, publicKey, keyOwner, AbortSignal.timeout(HELD_KEY_READ_TIMEOUT_MS));
+  } catch (err) {
+    logger.warn("internal/gitea ensure-user could not read existing keys on git host", { err, slug, holder: keyOwner });
+    return false;
+  }
+}
+
+async function awaitServiceGitReady(
+  res: Response,
+  provisioningService: ProvisioningServiceReader,
+  slug: string,
+  budget: RouteBudget,
+): Promise<boolean> {
+  try {
+    const user = await platformStateStore.users.records.findBySlug(slug);
+    if (!user) {
+      logger.error("internal/gitea: no user carries the slug", { slug });
+      respondProvisioningPending(res, { route: "ensure-user", slug }, { reason: "NotProvisioned", retryAfterSeconds: 2 });
+      return false;
+    }
+    const wait = await provisioningService.git(user.uid, null, budget);
+    if (!wait.ready) {
+      respondProvisioningNotReady(res, { route: "ensure-user", uid: user.uid }, wait);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    logger.error("internal/gitea ensure-user provisioning service read failed", { err, slug });
+    res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    return false;
+  }
+}
+
+function installLegacySshKeyCompatRoutes(routes: Router, provisioningService: ProvisioningServiceReader | null): void {
+  routes.post("/ensure-user", async (req: Request, res: Response) => {
+    const { slug, pubKey, serviceHolder } = (req.body ?? {}) as { slug?: unknown; pubKey?: unknown; serviceHolder?: unknown };
+    if (!validSlug(res, slug)) return;
+    if (!isSshPublicKey(pubKey)) {
+      res.status(400).json({ error: "pubKey must be a valid SSH public key" });
+      return;
+    }
+    const authorized = await requireUserAccess(req, res, slug);
+    if (!authorized) return;
+    const keyOwner = gatewayKeyOwnerForRequest(req, res);
+    if (!keyOwner) return;
+    const hasServiceHolder = typeof serviceHolder === "string" && serviceHolder !== "";
+    const publicKey = pubKey.trim();
+    const respondRegistered = () => {
+      if (hasServiceHolder) {
+        res.status(200).json({ registeredOn: "git-host" });
+        return;
+      }
+      res.status(204).end();
+    };
+    if (provisioningService) {
+      if (await heldUnderOwnTitle(slug, publicKey, keyOwner)) {
+        respondRegistered();
+        return;
+      }
+      const budget = routeBudget(hasServiceHolder ? SERVICE_HELD_KEY_BUDGET_MS : undefined);
+      if (!(await awaitServiceGitReady(res, provisioningService, slug, budget))) return;
+    }
+    try {
+      await (authorized.access === "serving"
+        ? gitHost().registerKey(slug, publicKey, keyOwner)
+        : gitHost().registerKeyUnlessHeld(slug, publicKey, keyOwner));
+      respondRegistered();
+    } catch (err) {
+      logger.error("internal/gitea ensure-user failed", { err });
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  routes.post("/release-user-key", async (req: Request, res: Response) => {
+    const { slug, pubKey } = (req.body ?? {}) as { slug?: unknown; pubKey?: unknown };
+    if (!validSlug(res, slug)) return;
+    if (!isSshPublicKey(pubKey)) {
+      res.status(400).json({ error: "pubKey must be a valid SSH public key" });
+      return;
+    }
+    const keyOwner = gatewayKeyOwnerForRequest(req, res);
+    if (!keyOwner) return;
+    try {
+      await gitHost().releaseKey(slug, pubKey.trim(), keyOwner);
+      res.status(204).end();
+    } catch (err) {
+      logger.error("internal/gitea release-user-key failed", { err, slug, holder: keyOwner });
+      res.status(502).json({ error: "git_key_release_failed" });
+    }
+  });
+
+  routes.get("/user-pubkey", async (req: Request, res: Response) => {
+    const { slug } = req.query;
+    if (!validSlug(res, slug)) return;
+    if (!(await requireUserAccess(req, res, slug))) return;
+    try {
+      const pubKey = await gitHost().primaryKey(slug);
+      res.json({ pubKey });
+    } catch (err) {
+      logger.error("internal/gitea user-pubkey failed", { err });
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  routes.get("/user-pubkeys", async (req: Request, res: Response) => {
+    const { slug } = req.query;
+    if (!validSlug(res, slug)) return;
+    if (!(await requireUserAccess(req, res, slug))) return;
+    try {
+      const pubKeys = await gitHost().listKeys(slug);
+      res.json({ pubKeys });
+    } catch (err) {
+      logger.error("internal/gitea user-pubkeys failed", { err });
+      res.status(502).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+}
+
+export function createInternalGiteaAdminRoutes({
+  provisioningService,
+  allowLegacySshKeyCompat,
+}: InternalGiteaAdminRouteDeps): Router {
   const routes: Router = Router();
   routes.use(requireInternalServiceAuth);
   for (const route of USER_GIT_ROUTES) routes.post(`/${route.op}`, userGitHandler(route, provisioningService));
+  if (isLegacySshKeyCompatEnabled(allowLegacySshKeyCompat)) {
+    installLegacySshKeyCompatRoutes(routes, provisioningService);
+  }
   routes.use(router);
   return routes;
 }

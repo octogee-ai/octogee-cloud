@@ -708,19 +708,27 @@ async function readEnvironmentBuilderDisposition(deps: AdminDurableRebuildDeps, 
     requireActiveBuilderOwner(user, assignment, source);
     const build = await verifyActiveOwnerBuild(tx, source, (deps.now ?? Date.now)());
     if (build.payloadHash !== request.sourcePayloadHash) throw new RebuildRequestError(409, failure);
-    if (build.openclawSourceSha !== openclawSourceSha) {
+    const differentCandidate = async () => {
       const { sizingKey, sizingTier } = candidateSizing(source?.sizingProfile, await tx.config.orchestrator.get());
       const { gatewayId } = await chooseCandidateGateway(tx, {
         identity: [request.uid, assignment.gatewayId, assignment.epoch, manifestDigest, sizingKey, build.payloadHash],
         lease: user.activationLease, slug: user.slug!, sizingTier, environment: true, now: (deps.now ?? Date.now)(),
       });
       return { status: "different" as const, toGatewayId: gatewayId };
+    };
+    if (build.openclawSourceSha !== openclawSourceSha) return differentCandidate();
+    const targetImageDigest = immutableImageDigest(artifact.imageTag);
+    const targetBuilderDigest = artifact.profileImages
+      ? immutableImageDigest(dualReadIsolatedProfileImage(artifact.profileImages).imageTag)
+      : undefined;
+    if (!targetImageDigest || !targetBuilderDigest || !build.imageDigest || !build.isolatedImageDigest) {
+      return { status: "blocked" as const };
+    }
+    if (targetImageDigest !== build.imageDigest || targetBuilderDigest !== build.isolatedImageDigest) {
+      return differentCandidate();
     }
     await requireNoOtherPreparedDestination(tx, request.uid, assignment.gatewayId);
-    const builderTag = artifact.profileImages ? dualReadIsolatedProfileImage(artifact.profileImages).imageTag : "";
-    const same = immutableImageDigest(artifact.imageTag) === build.imageDigest &&
-      immutableImageDigest(builderTag) === build.isolatedImageDigest;
-    return { status: same ? "use-live-deploy" as const : "blocked" as const };
+    return { status: "use-live-deploy" as const };
   });
 }
 
