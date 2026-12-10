@@ -1,20 +1,10 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { promises as fs } from "node:fs";
+import * as http from "node:http";
 import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const transport = vi.hoisted(() => ({ ssh: "" }));
-vi.mock("node:child_process", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:child_process")>();
-  return {
-    ...actual,
-    spawn: ((command: string, args: string[], options: Parameters<typeof actual.spawn>[2]) =>
-      actual.spawn(command, args, {
-        ...options, env: { ...options?.env, GIT_SSH_COMMAND: transport.ssh },
-      })) as typeof actual.spawn,
-  };
-});
 const proof = vi.hoisted(() => ({ verify: vi.fn() }));
 vi.mock("../internal-brokers/workspace-commit-proof-broker.js", () => ({
   verifyWorkspaceCommitProofViaBroker: proof.verify,
@@ -25,6 +15,7 @@ vi.mock("./binary-diversion.js", () => ({
 import express from "express";
 import request from "supertest";
 import {
+  clearWorkspaceGiteaHttpTokenCache,
   commitAndPushWorkspace,
   isTrustedGiteaUserCheckout,
   syncCleanWorkspaceToRemote,
@@ -33,15 +24,93 @@ import workspaceCommitRouter from "../http-candidates/workspace-commit-router.js
 import { commitLocalProjectAsset } from "./project-blob-edit.js";
 import { logger } from "../http/logging.js";
 
+const GIT_HTTP_BACKEND = path.join(
+  spawnSync("/usr/bin/git", ["--exec-path"], { encoding: "utf8" }).stdout.trim(),
+  "git-http-backend",
+);
+
 function git(cwd: string, args: string[]): string {
   return execFileSync("/usr/bin/git", args, {
     cwd, encoding: "utf8", env: { ...process.env, GIT_CONFIG_GLOBAL: "/dev/null" },
   }).trim();
 }
 
+function parseCgiResponse(raw: Buffer): { status: number; headers: Record<string, string>; body: Buffer } {
+  const crlfSep = raw.indexOf("\r\n\r\n");
+  const lfSep = raw.indexOf("\n\n");
+  const sep = crlfSep >= 0 && (lfSep < 0 || crlfSep < lfSep) ? crlfSep : lfSep;
+  const sepLen = sep === crlfSep ? 4 : 2;
+  const headerText = sep >= 0 ? raw.subarray(0, sep).toString("utf8") : "";
+  const body = sep >= 0 ? raw.subarray(sep + sepLen) : raw;
+  let status = 200;
+  const headers: Record<string, string> = {};
+  for (const line of headerText.split(/\r?\n/)) {
+    const idx = line.indexOf(":");
+    if (idx <= 0) continue;
+    const name = line.slice(0, idx).trim();
+    const value = line.slice(idx + 1).trim();
+    if (name.toLowerCase() === "status") status = Number.parseInt(value, 10) || 200;
+    else headers[name] = value;
+  }
+  return { status, headers, body };
+}
+
+interface SwitchableGitHttpServer {
+  origin: string;
+  serve(bareRepoDir: string): void;
+  close(): Promise<void>;
+}
+
+async function startSwitchableGitHttpServer(initialBareRepo: string): Promise<SwitchableGitHttpServer> {
+  let activeRepo = initialBareRepo;
+  git(activeRepo, ["config", "http.receivepack", "true"]);
+  const server = http.createServer((req, res) => {
+    const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+    const suffix = parsed.pathname.replace(/^\/alice\/orbit\.git/u, "");
+    const backend = spawn(GIT_HTTP_BACKEND, [], {
+      env: {
+        ...process.env,
+        GIT_PROJECT_ROOT: path.dirname(activeRepo),
+        GIT_HTTP_EXPORT_ALL: "1",
+        PATH_INFO: `/${path.basename(activeRepo)}${suffix}`,
+        QUERY_STRING: parsed.search.slice(1),
+        REQUEST_METHOD: req.method ?? "GET",
+        CONTENT_TYPE: req.headers["content-type"] ?? "",
+        CONTENT_LENGTH: req.headers["content-length"] ?? "",
+        REMOTE_USER: "ws-alice",
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    req.pipe(backend.stdin);
+    const outChunks: Buffer[] = [];
+    backend.stdout.on("data", (chunk: Buffer) => outChunks.push(chunk));
+    backend.on("close", () => {
+      const { status, headers, body } = parseCgiResponse(Buffer.concat(outChunks));
+      res.writeHead(status, headers);
+      res.end(body);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address() as { port: number };
+  return {
+    origin: `http://127.0.0.1:${addr.port}`,
+    serve(bareRepoDir: string) {
+      git(bareRepoDir, ["config", "http.receivepack", "true"]);
+      activeRepo = bareRepoDir;
+    },
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
 let root: string;
+let remoteServer: SwitchableGitHttpServer | undefined;
 afterEach(async () => {
+  clearWorkspaceGiteaHttpTokenCache();
   vi.unstubAllEnvs();
+  if (remoteServer) {
+    await remoteServer.close();
+    remoteServer = undefined;
+  }
   if (root) await fs.rm(root, { recursive: true, force: true });
 });
 
@@ -69,10 +138,7 @@ async function seedRepository(name: string): Promise<string> {
 }
 
 function serve(remote: string) {
-  return fs.writeFile(
-    transport.ssh,
-    `#!/bin/sh\ncase "$2" in *receive-pack*) exec /usr/bin/git-receive-pack '${remote}';; *) exec /usr/bin/git-upload-pack '${remote}';; esac\n`,
-  );
+  remoteServer?.serve(remote);
 }
 
 async function boundCheckout(receiptSource: string) {
@@ -81,6 +147,7 @@ async function boundCheckout(receiptSource: string) {
   const seed = await seedRepository("previous-seed");
   await commitFile(seed, "README.md", "shared seed\n", "seed");
   git(seed, ["push", previous, "main"]);
+  remoteServer = await startSwitchableGitHttpServer(previous);
   const repo = path.join(root, "customers", "alice", "projects", "orbit");
   const metadata = path.join(root, "git-metadata", "alice", "projects", "orbit.git");
   await fs.mkdir(path.dirname(repo), { recursive: true });
@@ -89,15 +156,13 @@ async function boundCheckout(receiptSource: string) {
   git(repo, ["config", "user.email", "test@example.com"]);
   await commitFile(repo, "previous-project.md", "previous project content\n", "previous project work");
   const previousCommit = git(repo, ["rev-parse", "HEAD"]);
-  git(repo, ["remote", "set-url", "origin", "git@gitea:alice/orbit.git"]);
+  git(repo, ["remote", "set-url", "origin", `${remoteServer.origin}/alice/orbit.git`]);
   await fs.mkdir(path.dirname(metadata), { recursive: true });
   await fs.rename(path.join(repo, ".git"), metadata);
   await fs.writeFile(`${metadata}.octogee-trusted-v3`, `octogee-customer-git-v3\n${receiptSource}\n`);
   await fs.writeFile(path.join(repo, ".git"), `gitdir: ${metadata}\n`);
-  transport.ssh = path.join(root, "ssh");
-  await serve(previous);
-  await fs.chmod(transport.ssh, 0o755);
   vi.stubEnv("CUSTOMERS_DIR", path.join(root, "customers"));
+  vi.stubEnv("GITEA_URL", remoteServer.origin);
   return { repo, seed, previous, previousCommit };
 }
 
@@ -121,7 +186,7 @@ async function replaceRepository(shape: Replacement, fixture: Awaited<ReturnType
     await commitFile(seed, "new-project.md", "new project\n", "new project");
     git(seed, ["push", "origin", "main"]);
   }
-  await serve(replacement);
+  serve(replacement);
   return { replacement, refs: git(replacement, ["for-each-ref"]) };
 }
 

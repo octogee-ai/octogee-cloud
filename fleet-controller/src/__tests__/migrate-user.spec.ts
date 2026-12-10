@@ -28,7 +28,7 @@ import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store"
 import type { NativeReturnPark, NativeSourcePark } from "../lib/native-vm-return";
 import { retireNativeSchedulerBeforeStage } from "../lib/native-scheduler-retirement";
 import { createCronCustodyGateways, type CronCustodyGateways, type CustodyJob } from "@octogee/core-testing/cron-custody";
-import { restoreScheduleTransfer, type ScheduleRestoreRecord } from "@octogee/core/fleet-migration-runner";
+import { restoreScheduleTransfer, type ScheduleRestoreRecord } from "@octogee/core/user-migration-v2";
 
 const SOURCE_SYSTEM_CONFIG_COMMIT = "a".repeat(40);
 const STANDUP: ScheduleRecord = { sourceJobId: "job-standup", agentId: "octogee-alice-coach", job: { name: "standup", schedule: { kind: "cron", expr: "0 9 * * *" } } };
@@ -2767,7 +2767,7 @@ describe("a returned VM's scheduler custody at the next activation", () => {
     expect(logs).toContainEqual(
       `[migrate-customer] ❌ alice: schedules were not restored after the cutover onto ${VM}: 1 schedule not restored, 1 scheduler fence kept op=${ACTIVATION_ID}`);
     expect(logs).toContainEqual(expect.stringMatching(
-      new RegExp(`^\\[migration-runner\\] ⚠ schedule "${CHECK}" of ${COACH} was not restored on ${VM} migrationId=mig-${ACTIVATION_ID} slug=alice: CronAgentMigrationHeldError`),
+      new RegExp(`^\\[user-migration-v2\\] ⚠ schedule "${CHECK}" of ${COACH} was not restored on ${VM} migrationId=mig-${ACTIVATION_ID} slug=alice: CronAgentMigrationHeldError`),
     ));
     expect(h.transfers.get(`uid-alice/mig-${ACTIVATION_ID}`)).toMatchObject({
       restoreAttemptedTo: VM, restoreFailures: [{ name: CHECK, error: expect.stringContaining(liveScheduler) }],

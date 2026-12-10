@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import type { FleetK8sInformerCache, K8sApiClient, K8sObject } from "./k8s-api-client.js";
 
 export interface FleetGateway {
   gatewayId: string;
@@ -174,7 +175,10 @@ function isNotFound(stderr: string): boolean {
 }
 
 export interface SyncEdgeIngressOpts {
-  runKubectl: KubectlSubprocess;
+  runKubectl?: KubectlSubprocess;
+  k8sClient?: K8sApiClient;
+  k8sCache?: FleetK8sInformerCache;
+  getK8sCache?: () => FleetK8sInformerCache | undefined;
   ingressName: string;
   namespace: string;
   baseRoutesConfigMap: string;
@@ -185,17 +189,102 @@ export interface SyncEdgeIngressOpts {
   desiredGateways: ReadonlyArray<FleetGateway>;
   fieldManager: string;
   log: (msg: string) => void;
+  signal?: AbortSignal;
 }
 
-// Reconcile the edge ingress's static gateway-router rule set and claim sole
-// ownership of .spec.rules via server-side apply. Idempotent: SSA is
-// a server-side no-op when nothing changed, so this is safe to run every tick.
-// Defers (does not apply) when the base-routes ConfigMap or the Ingress object
-// isn't present yet — Helm owns both, and applying a rules-only object before
-// the Ingress exists would create a metadata-less one.
+function ingressOwnedByFieldManager(ingress: K8sObject, fieldManager: string): boolean {
+  const managedFields = ingress.metadata.managedFields;
+  if (!Array.isArray(managedFields)) return false;
+  return managedFields.some(
+    (entry) => entry.manager === fieldManager && entry.operation === "Apply",
+  );
+}
+
+async function readEdgeIngressResourcesViaK8sApi(
+  opts: SyncEdgeIngressOpts & { k8sClient: K8sApiClient },
+  cache: ReturnType<NonNullable<SyncEdgeIngressOpts["getK8sCache"]>>,
+  useCache: boolean,
+  ns: string,
+): Promise<{ cm: K8sObject | null; ingress: K8sObject | null }> {
+  const cm = useCache && cache
+    ? cache.getConfigMap(opts.baseRoutesConfigMap) ?? null
+    : await opts.k8sClient.get<K8sObject>(
+        `/api/v1/namespaces/${ns}/configmaps/${encodeURIComponent(opts.baseRoutesConfigMap)}`,
+        opts.signal,
+      );
+  if (!cm) return { cm: null, ingress: null };
+  const ingress = useCache && cache
+    ? cache.getIngress(opts.ingressName) ?? null
+    : await opts.k8sClient.get<K8sObject>(
+        `/apis/networking.k8s.io/v1/namespaces/${ns}/ingresses/${encodeURIComponent(opts.ingressName)}`,
+        opts.signal,
+      );
+  return { cm, ingress };
+}
+
+function parseRoutesFromConfigMap(cm: K8sObject, name: string): IngressRule[] {
+  const cmRoutes = (cm as RawConfigMap).data?.["routes.json"];
+  if (typeof cmRoutes !== "string") {
+    throw new Error(`ConfigMap ${name} is missing data."routes.json"`);
+  }
+  return parseBaseRoutes(cmRoutes);
+}
+
+function resolveSyncedK8sCache(opts: SyncEdgeIngressOpts): SyncEdgeIngressOpts["k8sCache"] {
+  const cache = opts.k8sCache ?? opts.getK8sCache?.();
+  return cache !== undefined && cache.namespace === opts.namespace && cache.hasSynced() ? cache : undefined;
+}
+
+async function syncEdgeIngressViaK8sApi(
+  opts: SyncEdgeIngressOpts & { k8sClient: K8sApiClient },
+): Promise<SyncEdgeIngressResult> {
+  const cache = resolveSyncedK8sCache(opts);
+  const ns = encodeURIComponent(opts.namespace);
+
+  const { cm, ingress } = await readEdgeIngressResourcesViaK8sApi(opts, cache, cache !== undefined, ns);
+  if (!cm) {
+    opts.log(`[fleet-ingress] base-routes ConfigMap ${opts.baseRoutesConfigMap} not present in ${opts.namespace} — deferring`);
+    return { changed: false };
+  }
+  const baseRules = parseRoutesFromConfigMap(cm, opts.baseRoutesConfigMap);
+  if (!ingress) {
+    opts.log(`[fleet-ingress] ingress ${opts.ingressName} not yet present in ${opts.namespace} — deferring`);
+    return { changed: false };
+  }
+  const liveRules = (ingress as RawIngress).spec?.rules ?? [];
+
+  const desired = mergeFleetRules(baseRules, {
+    apiHost: opts.apiHost,
+    previewHost: opts.previewHost,
+    gateways: opts.desiredGateways,
+    gatewayEdgePort: opts.gatewayEdgePort,
+    previewPort: opts.previewPort,
+  });
+  const inSync = rulesEqual(liveRules, desired);
+  if (inSync && ingressOwnedByFieldManager(ingress, opts.fieldManager)) return { changed: false };
+
+  const applied = await opts.k8sClient.serverSideApply<K8sObject>(
+    `/apis/networking.k8s.io/v1/namespaces/${ns}/ingresses/${encodeURIComponent(opts.ingressName)}`,
+    { apiVersion: "networking.k8s.io/v1", kind: "Ingress", metadata: { name: opts.ingressName, namespace: opts.namespace }, spec: { rules: desired } },
+    { fieldManager: opts.fieldManager, force: true, signal: opts.signal },
+  );
+  if (cache && applied?.metadata?.name) cache.upsertCachedIngress(applied);
+  if (!inSync) {
+    const pathCount = desired.reduce((n, r) => n + r.http.paths.length, 0);
+    opts.log(`[fleet-ingress] applied ${pathCount} edge route(s) across ${desired.length} host(s) onto ${opts.ingressName} (${opts.namespace})`);
+  }
+  return { changed: !inSync };
+}
+
 export async function syncEdgeIngress(
   opts: SyncEdgeIngressOpts,
 ): Promise<SyncEdgeIngressResult> {
+  if (opts.k8sClient) {
+    return syncEdgeIngressViaK8sApi({ ...opts, k8sClient: opts.k8sClient });
+  }
+  if (!opts.runKubectl) {
+    throw new Error("syncEdgeIngress requires k8sClient or runKubectl");
+  }
   const cmResult = await opts.runKubectl([
     "get", "configmap", opts.baseRoutesConfigMap, "-n", opts.namespace, "-o", "json",
   ]);

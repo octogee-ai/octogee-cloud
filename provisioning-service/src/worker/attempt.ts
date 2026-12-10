@@ -440,11 +440,24 @@ class Attempt {
   private gitRepositories(owner: string): Promise<void> {
     return this.step("git-repositories", "GitRepositoryFailed", async () => {
       const kinds: GitRepositoryKind[] = [...this.spec.git.repositories, ...(this.spec.git.systemConfigRepository ? ["system-config" as const] : [])];
-      for (const kind of kinds) {
-        const repository = await this.hostCall("git", "ensureRepository", () => this.deps.git.ensureRepository({ owner, kind }, this.signal));
-        this.outputs.git!.repositories[kind] = repository;
-        await this.saveOutputs();
+      const settled = await Promise.allSettled(
+        kinds.map(async (kind) => ({
+          kind,
+          repository: await this.hostCall("git", "ensureRepository", () => this.deps.git.ensureRepository({ owner, kind }, this.signal)),
+        })),
+      );
+      let firstError: unknown = null;
+      let updated = false;
+      for (const result of settled) {
+        if (result.status === "fulfilled") {
+          this.outputs.git!.repositories[result.value.kind] = result.value.repository;
+          updated = true;
+        } else if (firstError === null) {
+          firstError = result.reason;
+        }
       }
+      if (updated) await this.saveOutputs();
+      if (firstError !== null) throw firstError;
     });
   }
 

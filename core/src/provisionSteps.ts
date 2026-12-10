@@ -27,10 +27,24 @@ import type { UserPatch } from "./platform-state/users.js";
 import type { PlatformStateStore, PlatformStateTransaction } from "./platform-state/store.js";
 import { CREW_IDENTITY } from "./crew.js";
 import { workspaceRepoName } from "./gitea-naming.js";
-import { provisionMattermostUser } from "./mattermost.js";
-import type { ProvisionMattermostUserInput, ReadStoredMattermostNames } from "./mattermost/provision.js";
-import type { ManagedChannelHost } from "./channel-host/types.js";
 import { writeTierTemplateFiles as writeTierTemplateFilesImpl } from "./tier-template-files.js";
+
+export interface StoredMattermostNames {
+  readonly username: string | null;
+  readonly coachChannelName: string | null;
+}
+
+export type ReadStoredMattermostNames = (uid: string, slug: string) => Promise<StoredMattermostNames>;
+
+export interface ProvisionMattermostUserInput {
+  uid: string;
+  slug: string;
+  firstName: string;
+  email: string;
+  vibe?: string | null;
+  lastName?: string;
+  photoURL?: string;
+}
 
 export {
   listTierTemplateFiles,
@@ -278,14 +292,6 @@ export function provisionMattermostUserInput(ctx: ProvisioningContext): Provisio
       "",
     photoURL: data.photoURL || "",
   };
-}
-
-export async function provisionMattermost(
-  ctx: ProvisioningContext,
-  channelHost: ManagedChannelHost,
-  projection: ProvisioningProjection,
-): Promise<MmUpdate> {
-  return provisionMattermostUser(provisionMattermostUserInput(ctx), channelHost, projection.storedMattermostNames);
 }
 
 export function upsertMattermostBindingByAgentAndPeer(

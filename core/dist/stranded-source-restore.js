@@ -3,7 +3,7 @@ import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-li
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { readWorkspaceMigrationMarker } from "@octogee/shared/types/workspace-migration";
 import { MigrationRpcError } from "./fleet-migration-client.js";
-import { restoreScheduleTransfer, scheduleRestoreRecord } from "./fleet-migration-runner.js";
+import { restoreScheduleTransfer, scheduleRestoreRecord } from "./user-migration-v2.js";
 import { markAssignmentStateInTransaction } from "./fleet-state.js";
 import { OPERATION_AUDIT_RETENTION_MS } from "./operation-audit.js";
 import { PlacementPreconditionFailed } from "./placement-refusal.js";

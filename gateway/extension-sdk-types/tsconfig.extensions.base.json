@@ -1,0 +1,30 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "skipLibCheck": true,
+    "noEmit": true,
+    "types": ["node"],
+    "typeRoots": [
+      "../../scripts/node_modules/@types",
+      "../../tests/node_modules/@types",
+      "../../core/node_modules/@types",
+      "../../node_modules/@types"
+    ],
+    "paths": {
+      "openclaw/plugin-sdk": ["../openclaw-plugin-types/plugin-sdk/index.d.ts"],
+      "openclaw/plugin-sdk/*": ["../openclaw-plugin-types/plugin-sdk/*.d.ts"],
+      "typebox": ["../../tests/node_modules/typebox/build/index.d.mts", "./typebox.d.ts"],
+      "@octogee/core/*": [
+        "../../core/dist/*.d.ts",
+        "../../scripts/node_modules/@octogee/core/dist/*.d.ts"
+      ],
+      "@octogee/shared/*": [
+        "../../shared/dist/*.d.ts",
+        "../../scripts/node_modules/@octogee/shared/dist/*.d.ts"
+      ]
+    }
+  }
+}

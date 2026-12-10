@@ -47,7 +47,7 @@ function createFixture(usePlatformStateRecords: boolean, readRuntimePolicies?: R
     req.boundTenant = { kind: "gateway", gatewayId: GATEWAY_ID, tokenSource: "ksa" } as never;
     next();
   }) as RequestHandler);
-  app.use("/internal/fleet", createFleetBrokerRoutes({ store, records, legacyProvisioning: null, readRuntimePolicies }));
+  app.use("/internal/fleet", createFleetBrokerRoutes({ store, records, provisioningService: null, readRuntimePolicies }));
   return app;
 }
 

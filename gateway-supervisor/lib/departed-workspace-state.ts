@@ -8,6 +8,22 @@ import { localStateStorePath } from "./openclaw-state-store.js";
 type Rows = Array<Record<string, unknown>>;
 type StateQuery = (sql: string, values: readonly string[]) => Promise<Rows>;
 
+export interface DepartedWorkspaceCleanupRuntime {
+  clearDepartedWorkspace: (params: {
+    workspacePath: string;
+    slug: string;
+  }) => Promise<{ cleared: string[] } | string[]>;
+}
+
+export interface ClearDepartedWorkspaceStateInput {
+  root: string;
+  slug: string;
+  log: (message: string) => void;
+  runtime?: DepartedWorkspaceCleanupRuntime;
+}
+
+const UNSUPPORTED_RUNTIME_RE = /(?:\b(?:METHOD_NOT_FOUND|method not found|unknown method|ENOENT)\b|(?<!\d)-32601(?!\d))/iu;
+
 function withinWorkspace(root: string, candidate: unknown): candidate is string {
   if (typeof candidate !== "string") return false;
   const resolved = path.resolve(candidate);
@@ -22,6 +38,42 @@ async function assertWorkspaceRemoved(workspace: string): Promise<void> {
     throw error;
   }
   throw new Error(`departed workspace is still present: ${workspace}`);
+}
+
+function normalizeClearedPaths(workspace: string, payload: unknown): string[] {
+  let raw: unknown;
+  if (Array.isArray(payload)) {
+    raw = payload;
+  } else if (payload !== null && typeof payload === "object" && "cleared" in payload) {
+    raw = (payload as { cleared: unknown }).cleared;
+  }
+  if (!Array.isArray(raw) || raw.some((item) => !withinWorkspace(workspace, item))) {
+    throw new Error("departed workspace cleanup returned invalid paths");
+  }
+  return [...new Set((raw as string[]).map((item) => path.resolve(item)))].sort();
+}
+
+async function tryClearViaRuntime(
+  runtime: DepartedWorkspaceCleanupRuntime,
+  workspace: string,
+  slug: string,
+): Promise<string[] | null> {
+  try {
+    const payload = await runtime.clearDepartedWorkspace({ workspacePath: workspace, slug });
+    return normalizeClearedPaths(workspace, payload);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const code = (error as { code?: unknown } | null)?.code;
+    if (
+      UNSUPPORTED_RUNTIME_RE.test(message) ||
+      code === "METHOD_NOT_FOUND" ||
+      code === -32601 ||
+      code === "ENOENT"
+    ) {
+      return null;
+    }
+    throw error;
+  }
 }
 
 async function deleteWorkspaceStateUnder(workspace: string, query: StateQuery): Promise<string[]> {
@@ -70,17 +122,31 @@ async function stateStoreExists(file: string): Promise<boolean> {
   }
 }
 
-export async function clearDepartedWorkspaceState(input: { root: string; slug: string; log: (message: string) => void }): Promise<string[]> {
+async function clearDepartedWorkspaceStateOffline(root: string, workspace: string): Promise<string[]> {
+  const stateFile = localStateStorePath(root);
+  if (!(await stateStoreExists(stateFile))) return [];
+  const anchor = readPostgresAgentAnchor(stateFile);
+  return anchor
+    ? writeAgentStore(anchor, (client, schema) => deleteWorkspaceStateUnder(workspace, async (sql, values) =>
+      (await client.query(sql.replaceAll("$schema", schema), [...values])).rows))
+    : withSqliteState(stateFile, query => deleteWorkspaceStateUnder(workspace, query));
+}
+
+export async function clearDepartedWorkspaceState(input: ClearDepartedWorkspaceStateInput): Promise<string[]> {
   if (!isValidUsername(input.slug)) throw new Error("Invalid user slug");
   const workspace = path.resolve(input.root, "customers", input.slug);
   await assertWorkspaceRemoved(workspace);
-  const stateFile = localStateStorePath(input.root);
-  if (!(await stateStoreExists(stateFile))) return [];
-  const anchor = readPostgresAgentAnchor(stateFile);
-  const cleared = anchor
-    ? await writeAgentStore(anchor, (client, schema) => deleteWorkspaceStateUnder(workspace, async (sql, values) =>
-      (await client.query(sql.replaceAll("$schema", schema), [...values])).rows))
-    : await withSqliteState(stateFile, query => deleteWorkspaceStateUnder(workspace, query));
-  if (cleared.length > 0) input.log(`[remove:${input.slug}] cleared ${cleared.length} departed workspace attestation(s): ${cleared.join(", ")}`);
+
+  let cleared: string[] | null = null;
+  if (input.runtime) {
+    cleared = await tryClearViaRuntime(input.runtime, workspace, input.slug);
+  }
+  if (cleared === null) {
+    cleared = await clearDepartedWorkspaceStateOffline(input.root, workspace);
+  }
+
+  if (cleared.length > 0) {
+    input.log(`[remove:${input.slug}] cleared ${cleared.length} departed workspace attestation(s): ${cleared.join(", ")}`);
+  }
   return cleared;
 }

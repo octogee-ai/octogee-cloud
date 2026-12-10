@@ -78,11 +78,15 @@ describe("public platform image plan", () => {
   it("never takes a product overlay or product context, so every image builds from its Dockerfile's platform stages", () => {
     const { target } = plan();
     for (const definition of Object.values(target) as Array<{ contexts?: Record<string, string> }>) {
-      expect(Object.entries(definition.contexts ?? {}).filter(([name, value]) => !(name.startsWith("octogee-gateway-") && value.startsWith("target:")))).toEqual([]);
+      expect(Object.entries(definition.contexts ?? {}).filter(([name, value]) => !((name.startsWith("octogee-gateway-") || name === "octogee-node-base") && value.startsWith("target:")))).toEqual([]);
     }
-    expect(target["octogee-api"].contexts).toBeUndefined();
+    expect(target["octogee-api"].contexts).toEqual({ "octogee-node-base": "target:octogee-node-base" });
     expect(target["octogee-api"].target).toBeUndefined();
-    expect(target["glm-controller"].contexts).toBeUndefined();
+    expect(target["glm-controller"].contexts).toEqual({ "octogee-node-base": "target:octogee-node-base" });
+    expect(target["octogee-node-base"]).toMatchObject({
+      dockerfile: "docker/octogee-node-base/Dockerfile",
+      output: ["type=cacheonly"],
+    });
   });
 
   it.each([

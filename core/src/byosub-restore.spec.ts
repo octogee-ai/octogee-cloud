@@ -1346,3 +1346,119 @@ describe("agentIdsFromConfig", () => {
     ).toEqual(["octogee-new-coach"]);
   });
 });
+
+describe("purgeUserOauthRuntimeArtifacts live Gateway RPC and SDK path", () => {
+  it("routes session resets through Gateway RPC and auth profile scrubs through provider-auth SDK without opening SQLite", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "byosub-rpc-purge-"));
+    const homeDir = path.join(root, "home");
+    const openclawDir = path.join(root, "openclaw");
+    const agentId = "octogee-alice-coach";
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(path.join(openclawDir, "agents", agentId, "agent"), { recursive: true });
+
+    const sessionsList = vi.fn()
+      .mockResolvedValueOnce({
+        sessions: [
+          { key: "agent:octogee-alice-coach:mattermost:dm:1", providerOverride: "openai-codex" },
+          { key: "agent:octogee-alice-coach:mattermost:dm:2", modelProvider: "anthropic", model: "claude-sonnet-4-6" },
+        ],
+        hasMore: true,
+        nextOffset: 2,
+      })
+      .mockResolvedValueOnce({
+        sessions: [
+          { key: "agent:octogee-alice-coach:cron:brief" },
+        ],
+        hasMore: false,
+        nextOffset: null,
+      });
+    const callOrder: string[] = [];
+    const sessionsPatch = vi.fn(async (params: { key: string }) => {
+      callOrder.push(`patch:${params.key}`);
+      return { ok: true };
+    });
+    const sessionsReset = vi.fn(async (params: { key: string }) => {
+      callOrder.push(`reset:${params.key}`);
+      return { ok: true as const };
+    });
+    const writtenStores: Array<{ agentDir: string; payload: unknown }> = [];
+    const authProfileRuntime = {
+      readStore: vi.fn(async () => ({ version: 1, profiles: { "openai:octogee-chatgpt": { type: "oauth" } } })),
+      writeStore: vi.fn(async (dir: string, payload: unknown) => {
+        writtenStores.push({ agentDir: dir, payload });
+      }),
+    };
+
+    try {
+      const result = await purgeUserOauthRuntimeArtifacts({
+        openclawDir,
+        homeDir,
+        agentIds: [agentId],
+        allowedProviderIds: ["anthropic"],
+        allowedModelRefs: ["anthropic/claude-sonnet-4-6"],
+        gatewayRpc: { sessionsList, sessionsPatch, sessionsReset },
+        authProfileRuntime,
+      });
+
+      expect(sessionsList).toHaveBeenCalledTimes(2);
+      expect(sessionsPatch).toHaveBeenCalledTimes(2);
+      expect(sessionsReset).toHaveBeenCalledTimes(2);
+      expect(sessionsPatch).toHaveBeenCalledWith({
+        key: "agent:octogee-alice-coach:mattermost:dm:1",
+        model: null,
+        execHost: null,
+        execSecurity: null,
+        execAsk: null,
+        execNode: null,
+        elevatedLevel: null,
+      });
+      expect(callOrder).toEqual([
+        "patch:agent:octogee-alice-coach:mattermost:dm:1",
+        "reset:agent:octogee-alice-coach:mattermost:dm:1",
+        "patch:agent:octogee-alice-coach:cron:brief",
+        "reset:agent:octogee-alice-coach:cron:brief",
+      ]);
+      expect(writtenStores).toHaveLength(1);
+      expect(result.resetSessions).toBe(2);
+      expect(result.scrubbedProfileStores).toBe(1);
+      expect(result.affectedAgentIds).toEqual([agentId]);
+      expect(fs.existsSync(path.join(openclawDir, "agents", agentId, "agent", "openclaw-agent.sqlite"))).toBe(false);
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("fails closed when Gateway RPC lacks sessions.patch or sessions.list pagination does not finish", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "byosub-rpc-incomplete-"));
+    const homeDir = path.join(root, "home");
+    const openclawDir = path.join(root, "openclaw");
+    const agentId = "octogee-alice-coach";
+    fs.mkdirSync(homeDir, { recursive: true });
+    fs.mkdirSync(path.join(openclawDir, "agents", agentId, "agent"), { recursive: true });
+
+    try {
+      await expect(purgeUserOauthRuntimeArtifacts({
+        openclawDir,
+        homeDir,
+        agentIds: [agentId],
+        gatewayRpc: {
+          sessionsList: vi.fn(async () => ({ sessions: [{ key: "agent:octogee-alice-coach:main" }], hasMore: false })),
+          sessionsReset: vi.fn(async () => ({ ok: true as const })),
+        },
+      })).rejects.toThrow("sessions.patch");
+
+      await expect(purgeUserOauthRuntimeArtifacts({
+        openclawDir,
+        homeDir,
+        agentIds: [agentId],
+        gatewayRpc: {
+          sessionsList: vi.fn(async () => ({ sessions: [], hasMore: true, nextOffset: 0 })),
+          sessionsPatch: vi.fn(async () => ({ ok: true })),
+          sessionsReset: vi.fn(async () => ({ ok: true as const })),
+        },
+      })).rejects.toThrow("pagination stalled");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+});

@@ -14,11 +14,25 @@ const linuxTest = it.skipIf(process.platform !== "linux");
 vi.mock("@octogee/core/connectors/connector-tokens", () => ({ readOwnerRuntimeConnectorAccessToken: vi.fn() }));
 vi.mock("@octogee/core/workspace/workspace-blob", () => ({ storeWorkspaceBlob: vi.fn(async () => { throw new Error("unexpected binary upload in text checkpoint fixture"); }) }));
 
+const testGit = vi.hoisted(() => ({ remoteRoot: "", blockPush: false }));
 vi.mock("node:child_process", async importOriginal => {
   const actual = await importOriginal<typeof import("node:child_process")>();
-  return { ...actual, spawn: (command: string, args: readonly string[], options: import("node:child_process").SpawnOptions) => actual.spawn(command, args, {
-    ...options, env: { ...options.env, GIT_SSH_COMMAND: process.env.TEST_GIT_SSH },
-  }) };
+  return {
+    ...actual,
+    spawn: (command: string, args: readonly string[], options: import("node:child_process").SpawnOptions) => {
+      if (command !== "/usr/bin/git" || !testGit.remoteRoot) {
+        return actual.spawn(command, args, options);
+      }
+      if (testGit.blockPush && args.includes("push")) {
+        return actual.spawn("/bin/sh", ["-c", "exit 128"], options);
+      }
+      const mapped = [
+        "-c", `url.${testGit.remoteRoot}/.insteadOf=http://gitea-http.octogee.svc.cluster.local:3000/alice/`,
+        ...args.map((arg) => arg === "protocol.file.allow=never" ? "protocol.file.allow=always" : arg),
+      ];
+      return actual.spawn(command, mapped, options);
+    },
+  };
 });
 
 let root: string;
@@ -44,7 +58,7 @@ function checkout(name: string): string {
   writeFileSync(path.join(dir, "IDENTITY.md"), "initial\n");
   git(dir, "add", "."); git(dir, "commit", "-m", "initial");
   git(dir, "push", remote, "main");
-  git(dir, "remote", "add", "origin", `git@gitea:alice/${name}.git`);
+  git(dir, "remote", "add", "origin", `http://gitea-http.octogee.svc.cluster.local:3000/alice/${name}.git`);
   git(dir, "config", "branch.main.remote", "origin"); git(dir, "config", "branch.main.merge", "refs/heads/main");
   const metadata = name === "workspace" ? path.join(root, "git-metadata/alice/workspace.git") : path.join(root, `git-metadata/alice/projects/${name}.git`);
   mkdirSync(path.dirname(metadata), { recursive: true }); renameSync(path.join(dir, ".git"), metadata);
@@ -73,15 +87,23 @@ beforeEach(() => {
   vi.stubEnv("OCTOGEE_API_SA_TOKEN_PATH", token);
   reviewed = { authenticated: true, namespace: "octogee-test", saName: "octogee-gw-shared-one", audiences: ["octogee-api"] };
   _setGatewayTokenReviewerForTests(async provided => provided === "workload-token" ? reviewed : { authenticated: false });
-  const ssh = path.join(root, "ssh");
-  writeFileSync(ssh, `#!/bin/sh\nfor last; do :; done\ncase "$last" in\n` + ["workspace", "demo", "other"].flatMap(name => ["upload", "receive"].map(op =>
-    `  "git-${op}-pack 'alice/${name}.git'") exec /usr/bin/git-${op}-pack '${remoteRoot}/${name}.git';;\n`)).join("") + "  *) exit 91;;\nesac\n", { mode: 0o700 });
-  vi.stubEnv("TEST_GIT_SSH", ssh);
+  testGit.remoteRoot = remoteRoot;
+  testGit.blockPush = false;
+  vi.stubEnv("GITEA_URL", "http://gitea-http.octogee.svc.cluster.local:3000");
   snapshot = { uid: "uid-alice", slug: "alice", gatewayId: "shared-one", status: "complete", projects: [{ projectSlug: "demo", giteaRepoName: "demo", provisioningState: "active" }] };
   assignment = { uid: "uid-alice", state: "serving", epoch: 3 };
   checkpointStatus = 200;
   broker = vi.fn(async (url: string, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
+    if (url.endsWith("/internal/gitea/http-token")) {
+      return Response.json({
+        username: `ws-${body.slug}`,
+        token: "test-http-tok",
+        authorizationHeader: `Basic ${Buffer.from(`ws-${body.slug}:test-http-tok`, "utf8").toString("base64")}`,
+        remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+        expiresAt: Date.now() + 300_000,
+      });
+    }
     if (url.endsWith("/uid-for-slug")) return Response.json({ uid: body.slug === "alice" ? "uid-alice" : "uid-bob" });
     if (url.endsWith("/user-snapshot")) return Response.json({ user: snapshot });
     if (url.endsWith("/assignment-roster")) return Response.json({ assignments: [assignment] });
@@ -124,9 +146,7 @@ linuxTest("accepts a checkpoint already published in an archived remote and reta
   }
   const remote = path.join(remoteRoot, "demo.git");
   const published = git(remote, "rev-parse", "refs/heads/main");
-  const ssh = process.env.TEST_GIT_SSH!;
-  const script = readFileSync(ssh, "utf8");
-  writeFileSync(ssh, script.replaceAll("exec /usr/bin/git-receive-pack", "exit 128; exec /usr/bin/git-receive-pack"), { mode: 0o700 });
+  testGit.blockPush = true;
   expect((await flush()).status).toBe(200);
   writeFileSync(path.join(user, "projects/demo/unpublished.md"), "retain local-only work\n");
   const project = path.join(user, "projects/demo");

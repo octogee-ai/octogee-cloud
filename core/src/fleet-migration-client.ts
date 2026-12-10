@@ -66,10 +66,29 @@ interface GatewayAddress {
   transportId?: string;
 }
 
-// `gatewayId` is the TENANT path id — bare, put in the in-pod URL path and
-// matched by the pod's GATEWAY_ID guard. `transportId` defaults to the bare
-// gatewayId; simple-roll has one stable Service per gateway, so tenant and
-// transport are the same name (GATEWAY-SIMPLE-ROLL-SPEC).
+export interface CleanWorkspaceAnchor {
+  commit: string;
+  remoteCommit: string;
+  clean: true;
+  projectCommits?: Record<string, string>;
+}
+
+export type QuiesceMigrationResponse = QuiesceResponse & {
+  cleanWorkspaceAnchor?: CleanWorkspaceAnchor;
+};
+
+export type FlushMigrationResponse = FlushGatewayResponse & {
+  anchorOnly?: boolean;
+  workspaceAnchorCommit?: string;
+  workspaceAnchorProjectCommits?: Record<string, string>;
+};
+
+export type TransferImportResponse = ImportResponse & {
+  anchorOnly?: boolean;
+  workspaceAnchorCommit?: string;
+  workspaceAnchorProjectCommits?: Record<string, string>;
+};
+
 export interface MigrationClient {
   abortImport(opts: { migrationId: string; gatewayId: string; slug: string; mode: MigrationSyncMode }): Promise<void>;
   scheduler(opts: SchedulerMigrationRequestBody & { gatewayId: string; transportId?: string }): Promise<SchedulerMigrationResult>;
@@ -92,7 +111,7 @@ export interface MigrationClient {
     transportId?: string;
     slug: string;
     timeoutMs?: number;
-  }): Promise<QuiesceResponse>;
+  }): Promise<QuiesceMigrationResponse>;
 
   flushGateway(opts: {
     migrationId: string;
@@ -101,7 +120,10 @@ export interface MigrationClient {
     slug: string;
     reason: string;
     expectedSystemConfigCommit?: string;
-  }): Promise<FlushGatewayResponse>;
+    anchorOnly?: boolean;
+    expectedWorkspaceCommit?: string;
+    expectedProjectCommits?: Record<string, string>;
+  }): Promise<FlushMigrationResponse>;
 
   restoreTarget(opts: {
     resume?: boolean;
@@ -127,8 +149,11 @@ export interface MigrationClient {
     includeActivationManifest?: boolean;
     preserveSource?: true;
     projectCheckoutScope?: FleetBrokerProjectCheckoutScope;
+    anchorOnly?: boolean;
+    workspaceAnchorCommit?: string;
+    workspaceAnchorProjectCommits?: Record<string, string>;
     reportImport?: (status: "running" | "done" | "failed", at: number) => Promise<void>;
-  }): Promise<ImportResponse>;
+  }): Promise<TransferImportResponse>;
 
   verifyTarget(opts: {
     migrationId: string;
@@ -485,6 +510,35 @@ function createFreshTargetResumer(
   };
 }
 
+function createRestoreTargetMethod(
+  deps: MigrationClientDeps,
+  postSignedJson: <Resp>(request: SignedGatewayPost) => Promise<Resp>,
+  transferMs: number,
+  log: (msg: string) => void,
+): MigrationClient["restoreTarget"] {
+  return async (request) => {
+    await prepareRestoreStores(deps, request);
+    const { migrationId, gatewayId, transportId, uid, slug, snapshot, resume, workspaceCommits, expectedSystemConfigCommit, freshRuntimeStores } = request;
+    const res = await postSignedJson<RestoreMigrationResponse>({
+      transportId: transportId ?? gatewayId,
+      path: `/${resume === true ? "resume-restore" : "restore"}/${gatewayId}`,
+      gatewayId,
+      migrationId,
+      body: {
+        migrationId, uid, slug, snapshot,
+        ...(workspaceCommits === undefined ? {} : { workspaceCommits }),
+        ...(expectedSystemConfigCommit === undefined ? {} : { expectedSystemConfigCommit }),
+        ...(freshRuntimeStores === true ? { freshRuntimeStores } : {}),
+      },
+      timeoutMs: transferMs,
+    });
+    log(
+      `[migration-client] ✅ restoreTarget migrationId=${migrationId} slug=${slug} gateway=${gatewayId} steps=${res.steps.join(",")}`,
+    );
+    return res;
+  };
+}
+
 export function createMigrationClient(deps: MigrationClientDeps): MigrationClient {
   const log = deps.log ?? (() => undefined);
   const quiesceMs = deps.timeouts?.quiesceMs ?? MIGRATION_QUIESCE_TIMEOUT_MS;
@@ -538,24 +592,7 @@ export function createMigrationClient(deps: MigrationClientDeps): MigrationClien
       }
       return result;
     }) as MigrationClient["schedules"],
-    async restoreTarget(request) {
-      await prepareRestoreStores(deps, request);
-      const { migrationId, gatewayId, transportId, uid, slug, snapshot, resume, workspaceCommits, expectedSystemConfigCommit, freshRuntimeStores } = request;
-      const res = await postSignedJson<RestoreMigrationResponse>({
-        transportId: transportId ?? gatewayId,
-        path: `/${resume === true ? "resume-restore" : "restore"}/${gatewayId}`,
-        gatewayId,
-        migrationId,
-        body: { migrationId, uid, slug, snapshot, ...(workspaceCommits === undefined ? {} : { workspaceCommits }),
-          ...(expectedSystemConfigCommit === undefined ? {} : { expectedSystemConfigCommit }),
-          ...(freshRuntimeStores === true ? { freshRuntimeStores } : {}) },
-        timeoutMs: transferMs,
-      });
-      log(
-        `[migration-client] ✅ restoreTarget migrationId=${migrationId} slug=${slug} gateway=${gatewayId} steps=${res.steps.join(",")}`,
-      );
-      return res;
-    },
+    restoreTarget: createRestoreTargetMethod(deps, postSignedJson, transferMs, log),
 
     async sourceActivationReadiness({ gatewayId, transportId, migrationId, slug }) {
       const path = `/source-activation-ready/${gatewayId}`;
@@ -610,7 +647,7 @@ export function createMigrationClient(deps: MigrationClientDeps): MigrationClien
       const handoff = schedulerHandoff
         ? { schedulerHandoff: true, schedulerMigrationId: schedulerMigrationId ?? migrationId, ...(retainNonportable ? { retainNonportable: true } : {}) }
         : {};
-      const res = await postSignedJson<QuiesceResponse>({
+      const res = await postSignedJson<QuiesceMigrationResponse>({
         transportId: transportId ?? gatewayId,
         path: `/quiesce/${gatewayId}`,
         gatewayId,
@@ -634,8 +671,11 @@ export function createMigrationClient(deps: MigrationClientDeps): MigrationClien
       slug,
       reason,
       expectedSystemConfigCommit,
+      anchorOnly,
+      expectedWorkspaceCommit,
+      expectedProjectCommits,
     }) {
-      const res = await postSignedJson<FlushGatewayResponse>({
+      const res = await postSignedJson<FlushMigrationResponse>({
         transportId: transportId ?? gatewayId,
         path: `/flush/${gatewayId}`,
         gatewayId,
@@ -645,6 +685,9 @@ export function createMigrationClient(deps: MigrationClientDeps): MigrationClien
           slug,
           reason,
           ...(expectedSystemConfigCommit ? { expectedSystemConfigCommit } : {}),
+          ...(anchorOnly ? { anchorOnly: true } : {}),
+          ...(expectedWorkspaceCommit ? { expectedWorkspaceCommit } : {}),
+          ...(expectedProjectCommits !== undefined ? { expectedProjectCommits } : {}),
         },
         timeoutMs: transferMs,
       });

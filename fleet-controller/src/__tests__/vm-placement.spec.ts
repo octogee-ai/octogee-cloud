@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { GatewayVmDescription } from "../lib/compute-vm";
-import { occupiedVmZones, spreadZones } from "../vm-placement";
+import { occupiedVmZones, orderWarmStandbyCandidates, spreadZones } from "../vm-placement";
 
 const ZONES = ["us-central1-b", "us-central1-c", "us-central1-f"];
 
@@ -41,5 +41,18 @@ describe("occupiedVmZones", () => {
 
     expect(await occupiedVmZones({ list }, "prod")).toEqual(["us-central1-b", "us-central1-c"]);
     expect(list).toHaveBeenCalledWith({ labels: { "octogee-environment": "prod", purpose: "octogee-computer" } });
+  });
+});
+
+describe("orderWarmStandbyCandidates", () => {
+  it("orders warm standby candidates by preferred zone rank and filters out unconfigured zones", () => {
+    const candidates = [
+      vm("warm-f", "us-central1-f"),
+      vm("warm-x", "us-east1-b"),
+      vm("warm-b", "us-central1-b"),
+      vm("warm-c", "us-central1-c"),
+    ];
+    expect(orderWarmStandbyCandidates(candidates, ["us-central1-c", "us-central1-b", "us-central1-f"]).map((v) => v.name))
+      .toEqual(["warm-c", "warm-b", "warm-f"]);
   });
 });

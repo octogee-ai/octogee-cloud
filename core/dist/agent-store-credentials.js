@@ -9,7 +9,10 @@ const AGENT_STORE_SEARCH_PATH = "SET LOCAL search_path = pg_catalog";
 const AGENT_STORE_LOCK = "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))";
 const AGENT_STORE_TRY_LOCK = "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0)) AS acquired";
 const SHARED_CATALOG_LOCK_KEY = "octogee-agent-store-credentials:shared-catalog";
-const GATEWAY_LOGIN_CONNECTION_LIMIT = 16;
+// One login serves the whole gateway, including Native workers and the supervisor.
+// A single KIND agent turn exhausted the old cap before reaching the model broker.
+const PREVIOUS_GATEWAY_LOGIN_CONNECTION_LIMIT = 16;
+const GATEWAY_LOGIN_CONNECTION_LIMIT = 40;
 const AGENT_STORE_CREDENTIAL_LOCK_WAIT = "SET LOCAL lock_timeout = '60s'";
 const AGENT_STORE_RELATION_LOCK_WAIT = "SET LOCAL lock_timeout = '2s'";
 const AGENT_STORE_HANDOFF_STATEMENT_TIMEOUT = "SET LOCAL statement_timeout = '30s'";
@@ -68,7 +71,10 @@ async function adoptRole(client, admin, role) {
 }
 async function capGatewayLoginConnections(client, login) {
     const { rows: [role] } = await client.query("SELECT rolconnlimit FROM pg_roles WHERE rolname = $1", [login]);
-    if (role && role.rolconnlimit >= 0 && role.rolconnlimit <= GATEWAY_LOGIN_CONNECTION_LIMIT)
+    // Reconcile the old platform default on credential refresh. Preserve other
+    // tighter limits, especially the zero-connection hold during a handoff.
+    if (role && role.rolconnlimit !== PREVIOUS_GATEWAY_LOGIN_CONNECTION_LIMIT &&
+        role.rolconnlimit >= 0 && role.rolconnlimit <= GATEWAY_LOGIN_CONNECTION_LIMIT)
         return;
     await client.query(`ALTER ROLE ${identifier(login)} CONNECTION LIMIT ${GATEWAY_LOGIN_CONNECTION_LIMIT}`);
 }

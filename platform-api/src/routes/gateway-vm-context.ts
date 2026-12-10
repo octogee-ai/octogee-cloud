@@ -7,6 +7,14 @@ import { parseAgentId, mattermostAccountIdForAgentId } from "@octogee/shared/typ
 import { isSafeAgentId } from "@octogee/core/byosub-restore";
 import { userAssignedToGateway } from "@octogee/core/assigned-user";
 import { findAssignedUserByAgentId } from "./fleet-broker/index.js";
+import {
+  isValidComputerInstanceId,
+  isValidVmApprovalId,
+  isValidVmApprovalParamsHash,
+  isValidVmApprovalRequesterId,
+  isVmApprovalToolName,
+  verifyAndConsumeVmApprovalGrant,
+} from "./internal/platform-api/schedule-approval-ledger.js";
 
 const FORBIDDEN = { error: "forbidden" } as const;
 interface AgentOwnerContext {
@@ -101,8 +109,38 @@ function runningRuntimeInstanceId(live: Record<string, unknown> | undefined, pod
   return `gce-vm:${vm.instanceId}`;
 }
 
-export function createGatewayVmContextRoutes(args: { store: PlatformStateRepositories }): Router {
+function parseVerifyApprovalRequest(req: Request): {
+  approvalId: string;
+  toolName: "computer" | "browser" | "nodes";
+  expectedComputerInstanceId: string;
+  requesterSenderId?: string;
+  paramsHash?: string;
+} | null {
+  const approvalId = value(req, "approvalId");
+  const toolName = value(req, "toolName");
+  const expectedComputerInstanceId = value(req, "expectedComputerInstanceId");
+  const requesterSenderId = value(req, "requesterSenderId");
+  const paramsHash = value(req, "paramsHash");
+  if (!isValidVmApprovalId(approvalId) || !isVmApprovalToolName(toolName) || !isValidComputerInstanceId(expectedComputerInstanceId)) {
+    return null;
+  }
+  if (requesterSenderId !== undefined && !isValidVmApprovalRequesterId(requesterSenderId)) return null;
+  if (paramsHash !== undefined && !isValidVmApprovalParamsHash(paramsHash)) return null;
+  return {
+    approvalId,
+    toolName,
+    expectedComputerInstanceId,
+    ...(typeof requesterSenderId === "string" ? { requesterSenderId } : {}),
+    ...(typeof paramsHash === "string" ? { paramsHash } : {}),
+  };
+}
+
+export function createGatewayVmContextRoutes(args: {
+  store: PlatformStateRepositories;
+  now?: () => number;
+}): Router {
   const router = Router();
+  const now = args.now ?? Date.now;
   router.post("/agent-context", brokerRequestLimit(1200), async (req, res) => {
     const request = agentRequestContext(req, res);
     if (!request) return;
@@ -128,6 +166,33 @@ export function createGatewayVmContextRoutes(args: { store: PlatformStateReposit
       ownerMattermostUserId: ownerMattermostUserId !== null && /^[a-z0-9]{26}$/u.test(ownerMattermostUserId)
         ? ownerMattermostUserId : null,
     });
+  });
+
+  router.post("/verify-approval", brokerRequestLimit(1200), async (req, res) => {
+    const request = agentRequestContext(req, res);
+    if (!request) return;
+    const parsed = parseVerifyApprovalRequest(req);
+    if (!parsed) {
+      res.status(400).json({ error: "invalid_vm_approval_verification_input" });
+      return;
+    }
+    const context = await assignedAgentOwnerContext(args.store, request.gatewayId, request.agentId);
+    if (!context) { res.status(403).json(FORBIDDEN); return; }
+    const agentAccountId = mattermostAccountIdForAgentId(context.agentId);
+    if (!agentAccountId) { res.status(403).json(FORBIDDEN); return; }
+    const ownerMm = context.owner.mattermostUserId;
+    const expectedOwnerMattermostUserId = ownerMm !== null && /^[a-z0-9]{26}$/u.test(ownerMm) ? ownerMm : null;
+    const bound = req.boundTenant;
+    const decision = await verifyAndConsumeVmApprovalGrant(args.store, {
+      ...parsed,
+      gatewayId: context.gatewayId,
+      agentId: context.agentId,
+      expectedOwnerUid: context.ownerUid,
+      expectedAgentAccountId: agentAccountId,
+      expectedOwnerMattermostUserId,
+      ...(bound?.kind === "gateway" && bound.podUid ? { podUid: bound.podUid } : {}),
+    }, now());
+    res.json(decision);
   });
 
   return router;

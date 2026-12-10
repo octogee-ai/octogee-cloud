@@ -22,7 +22,8 @@ export {
 
 export { mmUploadAvatar } from "./mattermost/avatars.js";
 
-export { provisionMattermostUser } from "./mattermost/provision.js";
+export const DEFAULT_TEAM_CHANNELS_TO_ARCHIVE = ["town-square", "off-topic", "general"] as const;
+export const DEFAULT_AGENT_BOT_DISPLAY_NAME = "Octo";
 
 export { ensureAdminCredentials } from "./mattermost/admin-creds.js";
 

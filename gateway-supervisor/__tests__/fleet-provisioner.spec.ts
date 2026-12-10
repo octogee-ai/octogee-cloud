@@ -72,7 +72,6 @@ import {
   isMigratingInPinned,
   listLocalUserDirs,
   writeMigratingInPin,
-  writeMountedMarker,
 } from "../lib/local-default-agent-wired.js";
 import { GIT_KEY_RESYNC_INTERVAL_MS } from "../lib/git-key-resync.js";
 import { MIGRATING_IN_PIN_TTL_MS } from "@octogee/shared/types/fleet-controller";
@@ -2837,8 +2836,11 @@ describe("in-pod gateway heartbeat", () => {
     await expect(probeOpenClawRuntimeReady(async () => false, () => true)).resolves.toBe(false);
   });
 
-  it("waits on the lightweight health endpoint instead of retrying authenticated RPC", async () => {
+  it("waits on the lightweight health endpoint instead of retrying authenticated RPC with fast readiness ramp-up", async () => {
     const probeHealthz = vi.fn()
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(false)
       .mockResolvedValueOnce(false)
       .mockResolvedValueOnce(false)
       .mockResolvedValueOnce(true);
@@ -2846,10 +2848,8 @@ describe("in-pod gateway heartbeat", () => {
 
     await expect(waitForOpenClawHealthz({ probeHealthz, sleep })).resolves.toBeUndefined();
 
-    expect(probeHealthz).toHaveBeenCalledTimes(3);
-    expect(sleep).toHaveBeenCalledTimes(2);
-    expect(sleep).toHaveBeenNthCalledWith(1, 1_000);
-    expect(sleep).toHaveBeenNthCalledWith(2, 1_000);
+    expect(probeHealthz).toHaveBeenCalledTimes(6);
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([50, 100, 250, 500, 500]);
   });
 
   it("bounds private Native RPC admission despite a healthy HTTP endpoint", async () => {
@@ -2863,7 +2863,7 @@ describe("in-pod gateway heartbeat", () => {
       probeHealthz: async () => true, probeAdmission, timeoutMs: 2_000, now: () => tick,
       sleep: async ms => { tick += ms; },
     })).rejects.toThrow("OpenClaw healthz did not answer within 2000ms");
-    expect(probeAdmission).toHaveBeenCalledTimes(3);
+    expect(probeAdmission).toHaveBeenCalledTimes(8);
   });
 
   it("uses lightweight local health without opening an authenticated RPC on every probe", async () => {
@@ -2949,16 +2949,19 @@ describe("in-pod gateway heartbeat", () => {
     })).resolves.toMatchObject({ ready: false, openclawUp: true });
   });
 
-  it("retries the initial broker-profile sweep until every profile is settled", async () => {
+  it("retries the initial broker-profile sweep with fast [50, 100, 250, 500] ramp-up until settled", async () => {
     const sweep = vi.fn()
+      .mockResolvedValueOnce({ settled: false, deferred: ["octogee-alice-coach"] })
+      .mockResolvedValueOnce({ settled: false, deferred: ["octogee-alice-coach"] })
+      .mockResolvedValueOnce({ settled: false, deferred: ["octogee-alice-coach"] })
       .mockResolvedValueOnce({ settled: false, deferred: ["octogee-alice-coach"] })
       .mockResolvedValueOnce({ settled: true, deferred: [] });
     const sleep = vi.fn(async () => undefined);
 
     await expect(waitForBrokerProfilesSettled({ sweep, sleep })).resolves.toBeUndefined();
 
-    expect(sweep).toHaveBeenCalledTimes(2);
-    expect(sleep).toHaveBeenCalledWith(1_000);
+    expect(sweep).toHaveBeenCalledTimes(5);
+    expect(sleep.mock.calls.map(([ms]) => ms)).toEqual([50, 100, 250, 500]);
   });
 
   it("waits for the Dashboard bridge capability handshake with bounded state logs", async () => {
@@ -3087,32 +3090,24 @@ describe("withGitKeyResync — the key resync that starts with the reconcile", (
     return { usersDir, adapter, registered, marker: { file: path.join(usersDir, "prestop-started"), podId: "pod-a" } };
   }
 
-  it("resyncs a user whose move here was activated a minute ago on the next pass, and leaves a user who is mid-import or not mount-observed alone", async () => {
+  it("returns startReconcile directly without scheduling SSH key resync passes", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "setInterval", "clearTimeout", "clearInterval", "Date"] });
     try {
-      const slugs = ["activated", "importing", "settled", "unmarked"];
-      const { usersDir, adapter, registered, marker } = podWithUsers(slugs);
-      writeMountedMarker(usersDir, "settled");
-      writeMountedMarker(usersDir, "importing");
-      writeMigratingInPin(usersDir, "importing");
-      writeMigratingInPin(usersDir, "activated");
-      writeMountedMarker(usersDir, "activated");
-      vi.setSystemTime(Date.now() + 60_000);
+      const slugs = ["activated", "settled"];
+      const { adapter, registered, marker } = podWithUsers(slugs);
       const stopReconcile = vi.fn();
       const startReconcile = vi.fn(() => stopReconcile);
 
-      const stop = withGitKeyResync(startReconcile, adapter, settledRoster(slugs), marker)();
+      const wrapped = withGitKeyResync(startReconcile, adapter, settledRoster(slugs), marker);
+      expect(wrapped).toBe(startReconcile);
 
+      const stop = wrapped();
       expect(startReconcile).toHaveBeenCalledOnce();
-      expect(isMigratingInPinned(usersDir, "activated", MIGRATING_IN_PIN_TTL_MS)).toBe(true);
-      await vi.advanceTimersByTimeAsync(GIT_KEY_RESYNC_INTERVAL_MS);
-      expect(registered).toEqual(["activated", "settled"]);
+      await vi.advanceTimersByTimeAsync(GIT_KEY_RESYNC_INTERVAL_MS * 2);
+      expect(registered).toEqual([]);
 
       stop();
       expect(stopReconcile).toHaveBeenCalledOnce();
-      registered.length = 0;
-      await vi.advanceTimersByTimeAsync(GIT_KEY_RESYNC_INTERVAL_MS * 2);
-      expect(registered).toEqual([]);
     } finally {
       vi.useRealTimers();
     }

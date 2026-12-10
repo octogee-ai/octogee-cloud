@@ -1,8 +1,9 @@
 import { createGiteaGitHost, type GiteaGitHost } from "@octogee/core/git-host";
 import { gatewayKeyTitle, isManagedGatewayKeyTitle, publicKeyIdentity } from "@octogee/core/gitea-naming";
-import { ProvisioningServiceError } from "@octogee/core/provisioning-service-client";
+import { ProvisioningServiceError, type ProvisioningServiceClient } from "@octogee/core/provisioning-service-client";
 import type { GitKey, ProvisioningConditionReason, UserProvisioning } from "@octogee/shared/types/provisioning-service";
-import type { LegacyProvisioningClient } from "../lib/legacy-provisioning.js";
+
+type LegacyProvisioningClient = Pick<ProvisioningServiceClient, "getProvisioning" | "getCredential" | "putGitKey" | "getGitKey" | "deleteGitKey">;
 
 export interface HostKey {
   id: number;

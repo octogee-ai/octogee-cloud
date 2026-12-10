@@ -386,6 +386,6 @@ export function quarantineUserCronJobs(env = process.env, log = console.log) {
   }
 }
 
-if (import.meta.url === new URL(`file://${process.argv[1]}`).href) {
+if (import.meta.main) {
   quarantineUserCronJobs();
 }

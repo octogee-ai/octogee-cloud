@@ -254,8 +254,20 @@ the new build twice. It checks that the setup rows survive, that
 `workspace_setup_state.bootstrap_deferred` is a nullable `bigint` with no
 default, and that the seal changes when the column was missing or the schema
 version advanced and stays stable on the second write. Its `pin_roll_*` schemas
-are dropped afterwards. PR CI cannot run any of this, because it needs the
-fork objects and PR jobs have no cloud credentials.
+are dropped afterwards. Full two-tarball pin rolls still run on Cloud Build
+(`qualify.mjs postgres`). PR CI (`scripts/ci/core-postgres.mjs`) automatically
+provisions a restricted `CONNECT, CREATE` role (`octogee_ci_gateway`) and runs
+`tests/specs/openclaw-state-pin-roll.spec.ts` in checkout mode against the
+already-prepared pinned OpenClaw checkout to verify pre-`bootstrap_deferred`
+state-store admission and second-write seal stability on PostgreSQL 16.
+
+`pack-fork-tarball.sh` also runs `gateway/openclaw-tarball/emit-plugin-types.mjs`
+to emit and compiler-verify the self-contained `@octogee/openclaw-plugin-types`
+declaration package (`gateway/openclaw-plugin-types/`), publishing `exports` and
+`typesVersions` for `openclaw/plugin-sdk` and every `openclaw/plugin-sdk/*`
+subpath consumed by Octogee gateway extensions. `scripts/__tests__/openclaw-plugin-types.spec.ts`
+verifies manifest digests, subpath coverage, and strict `tsc --noEmit` consumer
+compilation against the emitted declarations.
 
 gateway-edge's Browser resource projection ships from the same source.
 Regenerate it from the same clean checkout before publishing, so `sourceSha`
@@ -326,6 +338,32 @@ through a separate product PR. Operators can select the published release SHA
 once the workflow qualifies it.
 
 ## Current Gateway overlay
+
+### Wave 3 slim mobility overlay (`octogee/wave3-slim-mobility-overlay`)
+
+Based on frozen OpenClaw `2026.12.6` (`3276e4c9262960703e50580b3e2546457b52667a`),
+`octogee/wave3-slim-mobility-overlay` slims the 30-commit `1cafbc5bfaa0` series
+by dropping 78 files across platform-migrated fork layers (`ctx.scheduledRequester`,
+VM `reviewerGuard` / single approval reviewer / fork requester propagation, and
+optional dashboard participant labels) plus all 29 intermediate fixup commits,
+while retaining the minimal 1-field `event.isFinalReply` public observer flag on
+`message_sent` and organizing the retained platform overlay into 10 clean,
+single-purpose DCO-signed topic commits:
+
+1. Retained SQLite non-regular worker path failure diagnostics
+2. Retained-home prelaunch config authoring (`config patch --allow-size-drop`, first-write health baseline, `doctor --skip-recovery-backups`, lazy offline Doctor/migration imports)
+3. Agent detach/restore batch RPCs (`agents.detach`, `agents.detachMany`, `agents.restoreMany`) and reused-home creation claim custody
+4. Detached agent SQLite FD probe guard, deferred model republication, and PG transcript pre-tx admission refresh
+5. Outbound delivery detach fence (`delivery-queue` retirement and racing enqueue fence)
+6. Cron migration custody (`cron.migration` hold/export/stage/activate/rebind and retained legacy schedule validation)
+7. Scoped channel account hot-reload, supersession settlement, strict stop, and async PG web-secret reload
+8. Shared lifecycle worker monotonic reclamation deadline
+9. Mattermost channel parity (`threadSessionScope: channel`, `none`-policy channel membership sync, inbound parity `#186891`, message actions/multi-file `#186893`, plus regenerated Gateway validators, config baselines, and worker inventory)
+10. Gateway voice relay transport (`gatewayRelayTransport`), desktop control bounds, and pinned CUA 0.38.0 / security dependency overrides
+
+`current.json` stays pinned at `1cafbc5bfaa0135650fb5d6cba3be88593004ee4` until
+the slimmed overlay archives are published to GCS and GitHub releases. `@octogee/openclaw-plugin-types`
+is verified identical across both `1cafbc5bfaa0` and `octogee/wave3-slim-mobility-overlay`.
 
 ### December 9 refresh
 

@@ -1,7 +1,5 @@
 import type { GatewayEgressMode } from "@octogee/shared/types/glm";
-import { buildDesktopControlHeaders, DEFAULT_DESKTOP_CONTROL_SECRET_FILE } from "../lib/desktop-control-secret.js";
-
-export { DEFAULT_DESKTOP_CONTROL_SECRET_FILE };
+import { buildDesktopControlHeaders } from "../lib/desktop-control-secret.js";
 
 export interface BrowserModeSync {
   apply(mode: GatewayEgressMode): void;

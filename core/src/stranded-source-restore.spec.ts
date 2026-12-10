@@ -4,7 +4,7 @@ import { GLM_OPERATIONS_COLLECTION } from "@octogee/shared/types/glm";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 
 import { MigrationRpcError, MigrationTransportError, type MigrationClient } from "./fleet-migration-client.js";
-import { runMigration } from "./fleet-migration-runner.js";
+import { runUserMigrationV2 } from "./user-migration-v2.js";
 import { markAssignmentState, setWorkspaceMigrationPhase } from "./fleet-state.js";
 import { PlacementPreconditionFailed } from "./placement-refusal.js";
 import {
@@ -56,7 +56,7 @@ async function runnerRecordedSteps(broken: readonly Broken[]): Promise<Step[]> {
     resume: broken.includes("resume") ? fail("resume") : async () => undefined,
   } as unknown as MigrationClient;
   const recorded = new Map<string, string>();
-  await runMigration({ migrationId: "m", uid: UID, slug: SLUG, fromGatewayId: SOURCE, toGatewayId: TARGET, gateAssignment: true }, {
+  await runUserMigrationV2({ migrationId: "m", uid: UID, slug: SLUG, fromGatewayId: SOURCE, toGatewayId: TARGET, gateAssignment: true }, {
     client,
     commitCutover: async () => undefined,
     setAssignmentState: async () => undefined,

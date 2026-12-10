@@ -1,13 +1,22 @@
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { DatabaseSync } from "node:sqlite";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { readAuthProfileStore, writeAuthProfileStore, deleteAuthProfileStore } from "./auth-profile-store.js";
+import {
+  configureAuthProfileRuntime,
+  createProviderAuthSdkAdapter,
+  deleteAuthProfileStore,
+  readAuthProfileStore,
+  writeAuthProfileStore,
+} from "./auth-profile-store.js";
 import { seedOpenClawAgentDb } from "./fixtures/openclaw-agent-db.js";
 
 const roots: string[] = [];
-afterEach(() => { for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true }); });
+afterEach(() => {
+  configureAuthProfileRuntime(null);
+  for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
+});
 
 it("retains local SQLite auth storage for a SQLite agent", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-local-auth-")); roots.push(root);
@@ -32,4 +41,57 @@ it("keeps shared auth in the SQLite state store when main has a PostgreSQL ancho
   expect(await readAuthProfileStore(agentDir)).toEqual({ profiles: { fixture: { key: "shared-synthetic" } } });
   await deleteAuthProfileStore(agentDir);
   expect(await readAuthProfileStore(agentDir)).toBeNull();
+});
+
+it("prefers the OpenClaw provider-auth SDK adapter before offline SQL when configured", async () => {
+  const backingStore: Record<string, unknown> = { version: 1, profiles: {} };
+  const updateAuthProfileStoreWithLock = vi.fn(async ({ updater }: { agentDir?: string; updater: (store: Record<string, unknown>) => boolean }) => {
+    updater(backingStore);
+    return backingStore;
+  });
+  const loadAuthProfileStore = vi.fn(async () => ({ ...backingStore }));
+  const runtime = createProviderAuthSdkAdapter({
+    updateAuthProfileStoreWithLock,
+    loadAuthProfileStore,
+  });
+
+  await writeAuthProfileStore("/nonexistent/agent-dir", { version: 1, profiles: { "anthropic:default": { type: "api_key" } } }, { runtime });
+  expect(updateAuthProfileStoreWithLock).toHaveBeenCalledTimes(1);
+  expect(await readAuthProfileStore("/nonexistent/agent-dir", { runtime })).toEqual({
+    version: 1,
+    profiles: { "anthropic:default": { type: "api_key" } },
+  });
+
+  configureAuthProfileRuntime(runtime);
+  await deleteAuthProfileStore("/nonexistent/agent-dir");
+  expect(updateAuthProfileStoreWithLock).toHaveBeenCalledTimes(2);
+  expect(backingStore.profiles).toEqual({});
+});
+
+it("throws when provider-auth SDK update returns null", async () => {
+  const runtime = createProviderAuthSdkAdapter({
+    updateAuthProfileStoreWithLock: async () => null,
+  });
+  await expect(writeAuthProfileStore("/nonexistent/agent-dir", { version: 1, profiles: {} }, { runtime }))
+    .rejects.toThrow("provider-auth store update was unavailable");
+});
+
+it("signals a change when clearing order or lastGood even if profiles is already empty", async () => {
+  const backingStore: Record<string, unknown> = {
+    version: 1,
+    profiles: {},
+    order: { openai: ["openai:default"] },
+    lastGood: { openai: "openai:default" },
+  };
+  let updaterReturned: boolean | undefined;
+  const runtime = createProviderAuthSdkAdapter({
+    updateAuthProfileStoreWithLock: async ({ updater }) => {
+      updaterReturned = updater(backingStore);
+      return backingStore;
+    },
+  });
+
+  await deleteAuthProfileStore("/nonexistent/agent-dir", { runtime });
+  expect(updaterReturned).toBe(true);
+  expect(backingStore).toEqual({ version: 1, profiles: {} });
 });

@@ -8,7 +8,7 @@ const read = (file: string) => parse(readFileSync(new URL(`../../.github/workflo
 const buildMain = read("build-main.yml");
 const kindSmoke = read("kind-smoke.yml");
 const smokeJobs = kindSmoke.jobs as Record<string, Job>;
-const smokes = ["kind-smoke", "kind-isolated-smoke"].map(name => smokeJobs[name]);
+const smokes = ["kind-smoke", "kind-isolated-smoke", "kind-upgrade-smoke"].map(name => smokeJobs[name]);
 const fleetInstalls = Object.values(smokeJobs)
   .flatMap(job => job.steps ?? [])
   .map(step => step.run ?? "")
@@ -33,8 +33,10 @@ describe("Kind smoke", () => {
     expect(kindSmoke["run-name"]).toBe("Kind smoke at ${{ github.event.workflow_run.head_sha || inputs.sha }}");
   });
 
-  it("keeps both smoke jobs, each testing the built commit with that Build main run's image manifest", () => {
-    expect(smokes.map(job => job.name)).toEqual(["Kind smoke (amd64)", "Kind isolated gateway smoke (amd64)"]);
+  it("keeps the smoke jobs, each testing the built commit with that Build main run's image manifest", () => {
+    expect(smokes.map(job => job.name)).toEqual([
+      "Kind smoke (amd64)", "Kind isolated gateway smoke (amd64)", "Kind upgrade smoke (amd64)",
+    ]);
     for (const job of smokes) {
       expect(job.needs).toBe("build");
       const checkout = job.steps?.find(step => step.uses?.startsWith("actions/checkout@"));

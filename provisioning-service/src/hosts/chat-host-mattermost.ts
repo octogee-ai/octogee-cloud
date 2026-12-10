@@ -4,7 +4,7 @@ import { agentChannelPurpose } from "@octogee/core/mattermost/agent-channel-purp
 import { userChannelMembers, type UserChannelKind } from "@octogee/core/mattermost/channel-members";
 import { controlUiCommandSpec } from "@octogee/core/mattermost/control-ui-command";
 import { DEFAULT_AGENT_PAT_DESCRIPTION } from "@octogee/core/mattermost/default-agent-pat";
-import { DEFAULT_AGENT_BOT_DISPLAY_NAME, DEFAULT_TEAM_CHANNELS_TO_ARCHIVE } from "@octogee/core/mattermost/provision";
+import { DEFAULT_AGENT_BOT_DISPLAY_NAME, DEFAULT_TEAM_CHANNELS_TO_ARCHIVE } from "@octogee/core/mattermost";
 import { USER_PAT_DESCRIPTION } from "@octogee/core/mattermost/user-pat";
 import { isPlaceholderEmail, placeholderEmail } from "@octogee/core/placeholder-email";
 import { WORKSPACE_CHANNEL_DISPLAY_NAMES } from "@octogee/shared/types/display-names";

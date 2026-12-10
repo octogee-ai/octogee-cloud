@@ -33,6 +33,7 @@ import {
 
 interface StagedImportInput {
   preserveSource?: true;
+  preserveWorkspaceEntries?: boolean;
   deps: MigrationHandlerDeps;
   session: RSyncImportSession;
   stagedEntries: ReadonlySet<string>;
@@ -189,7 +190,12 @@ export async function deliverStagedImport(input: StagedImportInput): Promise<voi
     throw new Error("Isolated target did not finish normal startup before import; source retained");
   }
   const deferAgentState = input.mode === "pre" && (!input.activation || input.activation.live);
-  const copyOptions = { baselineEntries: session.baselineEntries, deferAgentState, stagedEntries: input.stagedEntries };
+  const copyOptions = {
+    baselineEntries: session.baselineEntries,
+    deferAgentState,
+    stagedEntries: input.stagedEntries,
+    ...(input.preserveWorkspaceEntries ? { preserveWorkspaceEntries: true } : {}),
+  };
   if (input.mode !== "final") {
     if (input.activation) await removeObsoletePreparedProjects(deps, session, input.slug);
     await copyStageToOpenClaw(session.stageDir, session.importDir, input.slug, copyOptions);
@@ -204,7 +210,7 @@ export async function deliverStagedImport(input: StagedImportInput): Promise<voi
     log,
   });
   log(`[migration-rsync] final-import agent-snapshots migrationId=${session.migrationId} slug=${input.slug}`, { durationMs: Date.now() - snapshotStartedAt });
-  if (input.activation) await removeObsoletePreparedProjects(deps, session, input.slug);
+  if (input.activation && !input.preserveWorkspaceEntries) await removeObsoletePreparedProjects(deps, session, input.slug);
   const codex = await prepareCodexStoreSnapshots(session.stageDir, log);
   const copyFinalFiles = async () => {
     const copyStartedAt = Date.now();

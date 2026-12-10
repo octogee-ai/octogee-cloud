@@ -257,6 +257,27 @@ function createFreshTargetResumer(postSignedJson, timeoutMs) {
         }
     };
 }
+function createRestoreTargetMethod(deps, postSignedJson, transferMs, log) {
+    return async (request) => {
+        await prepareRestoreStores(deps, request);
+        const { migrationId, gatewayId, transportId, uid, slug, snapshot, resume, workspaceCommits, expectedSystemConfigCommit, freshRuntimeStores } = request;
+        const res = await postSignedJson({
+            transportId: transportId ?? gatewayId,
+            path: `/${resume === true ? "resume-restore" : "restore"}/${gatewayId}`,
+            gatewayId,
+            migrationId,
+            body: {
+                migrationId, uid, slug, snapshot,
+                ...(workspaceCommits === undefined ? {} : { workspaceCommits }),
+                ...(expectedSystemConfigCommit === undefined ? {} : { expectedSystemConfigCommit }),
+                ...(freshRuntimeStores === true ? { freshRuntimeStores } : {}),
+            },
+            timeoutMs: transferMs,
+        });
+        log(`[migration-client] ✅ restoreTarget migrationId=${migrationId} slug=${slug} gateway=${gatewayId} steps=${res.steps.join(",")}`);
+        return res;
+    };
+}
 export function createMigrationClient(deps) {
     const log = deps.log ?? (() => undefined);
     const quiesceMs = deps.timeouts?.quiesceMs ?? MIGRATION_QUIESCE_TIMEOUT_MS;
@@ -308,22 +329,7 @@ export function createMigrationClient(deps) {
             }
             return result;
         }),
-        async restoreTarget(request) {
-            await prepareRestoreStores(deps, request);
-            const { migrationId, gatewayId, transportId, uid, slug, snapshot, resume, workspaceCommits, expectedSystemConfigCommit, freshRuntimeStores } = request;
-            const res = await postSignedJson({
-                transportId: transportId ?? gatewayId,
-                path: `/${resume === true ? "resume-restore" : "restore"}/${gatewayId}`,
-                gatewayId,
-                migrationId,
-                body: { migrationId, uid, slug, snapshot, ...(workspaceCommits === undefined ? {} : { workspaceCommits }),
-                    ...(expectedSystemConfigCommit === undefined ? {} : { expectedSystemConfigCommit }),
-                    ...(freshRuntimeStores === true ? { freshRuntimeStores } : {}) },
-                timeoutMs: transferMs,
-            });
-            log(`[migration-client] ✅ restoreTarget migrationId=${migrationId} slug=${slug} gateway=${gatewayId} steps=${res.steps.join(",")}`);
-            return res;
-        },
+        restoreTarget: createRestoreTargetMethod(deps, postSignedJson, transferMs, log),
         async sourceActivationReadiness({ gatewayId, transportId, migrationId, slug }) {
             const path = `/source-activation-ready/${gatewayId}`;
             try {
@@ -390,7 +396,7 @@ export function createMigrationClient(deps) {
             log(`[migration-client] ✅ quiesce ok migrationId=${migrationId} slug=${slug}`);
             return res;
         },
-        async flushGateway({ migrationId, gatewayId, transportId, slug, reason, expectedSystemConfigCommit, }) {
+        async flushGateway({ migrationId, gatewayId, transportId, slug, reason, expectedSystemConfigCommit, anchorOnly, expectedWorkspaceCommit, expectedProjectCommits, }) {
             const res = await postSignedJson({
                 transportId: transportId ?? gatewayId,
                 path: `/flush/${gatewayId}`,
@@ -401,6 +407,9 @@ export function createMigrationClient(deps) {
                     slug,
                     reason,
                     ...(expectedSystemConfigCommit ? { expectedSystemConfigCommit } : {}),
+                    ...(anchorOnly ? { anchorOnly: true } : {}),
+                    ...(expectedWorkspaceCommit ? { expectedWorkspaceCommit } : {}),
+                    ...(expectedProjectCommits !== undefined ? { expectedProjectCommits } : {}),
                 },
                 timeoutMs: transferMs,
             });

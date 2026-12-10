@@ -3,11 +3,25 @@ set -euo pipefail
 
 STATE_ROOT="${OCTO_VM_STATE_ROOT:-/srv/octogee}"
 META="http://169.254.169.254/computeMetadata/v1"
-ASSIGNMENT_POLL_SECONDS="${OCTO_ASSIGNMENT_POLL_SECONDS:-5}"
+ASSIGNMENT_POLL_SECONDS="${OCTO_ASSIGNMENT_POLL_SECONDS:-0.5}"
 REGISTRY_CREDENTIALS_FILE="${OCTOGEE_REGISTRY_CREDENTIALS_FILE:-/etc/octogee-registry-credentials}"
+GATEWAY_FIREWALL_BIN="${OCTO_GATEWAY_FIREWALL_BIN:-/usr/local/bin/octo-gateway-firewall}"
+HOME_DISK_BIN="${OCTO_HOME_DISK_BIN:-/usr/local/bin/octo-home-disk}"
+HOME_DEVICE="${OCTO_HOME_DEVICE:-/dev/disk/by-id/scsi-0Google_PersistentDisk_octogee-home}"
 
 meta() { curl -fsS --connect-timeout 2 --max-time 5 -H 'Metadata-Flavor: Google' "$META/$1"; }
 attr() { curl -fsS --connect-timeout 2 --max-time 5 -H 'Metadata-Flavor: Google' "$META/instance/attributes/$1" 2>/dev/null || true; }
+meta_etag() {
+  curl -fsS -D - -o /dev/null --connect-timeout 2 --max-time 5 -H 'Metadata-Flavor: Google' "$META/instance/attributes/?recursive=true" 2>/dev/null \
+    | awk 'tolower($1)=="etag:" { gsub(/\r/, "", $2); print $2; exit }' || true
+}
+wait_for_metadata_change() {
+  local etag="${1:-}"
+  if [ -n "$etag" ]; then
+    curl -fsS --connect-timeout 2 --max-time 35 -H 'Metadata-Flavor: Google' "$META/instance/attributes/?recursive=true&wait_for_change=true&last_etag=${etag}&timeout_sec=30" >/dev/null 2>&1 && return 0
+  fi
+  sleep "$ASSIGNMENT_POLL_SECONDS"
+}
 
 for _ in $(seq 1 60); do meta instance/id >/dev/null 2>&1 && break; sleep 2; done
 
@@ -18,14 +32,17 @@ iptables -C OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT 2>/dev
   || iptables -I OUTPUT -d 169.254.169.254 -m owner --uid-owner 1000 -j REJECT
 
 CLUSTER_POD_CIDR="$(attr cluster-pod-cidr)"
-OCTO_CLUSTER_POD_CIDR="$CLUSTER_POD_CIDR" /usr/local/bin/octo-gateway-firewall
+OCTO_CLUSTER_POD_CIDR="$CLUSTER_POD_CIDR" "$GATEWAY_FIREWALL_BIN"
 
 /usr/local/bin/octo-desktop-control-secret
 
-install -d -m 0755 "$STATE_ROOT" "$STATE_ROOT/volumes"
-install -d -m 0700 "$STATE_ROOT/tokens"
-chmod 0700 "$STATE_ROOT/tokens"
-find "$STATE_ROOT/tokens" -type f -exec chmod 0600 {} + 2>/dev/null || true
+ensure_state_dirs() {
+  install -d -m 0755 "$STATE_ROOT" "$STATE_ROOT/volumes"
+  install -d -m 0700 "$STATE_ROOT/tokens"
+  chmod 0700 "$STATE_ROOT/tokens"
+  find "$STATE_ROOT/tokens" -type f -exec chmod 0600 {} + 2>/dev/null || true
+}
+ensure_state_dirs
 
 # Metadata is re-read on every poll: the assignment arrives through
 # instances.setMetadata on a running pool member, never through a reboot.
@@ -57,6 +74,7 @@ ensure_image() {
 
 waiting=0
 while :; do
+  ATTR_ETAG="$(meta_etag)"
   GATEWAY_ID="$(attr gateway-id)"
   GATEWAY_IMAGE="$(attr gateway-image)"
   OCTOGEE_API_URL="$(attr octogee-api-url)"
@@ -74,15 +92,25 @@ while :; do
     continue
   fi
   if [ "$waiting" -eq 0 ]; then
-    echo "octo-gateway-agent: no gateway assigned yet (gateway-id, gateway-image, octogee-api-url); polling metadata every ${ASSIGNMENT_POLL_SECONDS}s"
+    echo "octo-gateway-agent: waiting in warm standby for gateway binding (gateway-id, gateway-image, octogee-api-url)"
     waiting=1
   fi
-  sleep "$ASSIGNMENT_POLL_SECONDS"
+  wait_for_metadata_change "$ATTR_ETAG"
 done
 echo "octo-gateway-agent: assigned to gateway $GATEWAY_ID"
 
 registry_credentials=""
 [ ! -f "$REGISTRY_CREDENTIALS_FILE" ] || registry_credentials="$(cat "$REGISTRY_CREDENTIALS_FILE")"
+
+BOUND_CLUSTER_POD_CIDR="$(attr cluster-pod-cidr)"
+if [ "$BOUND_CLUSTER_POD_CIDR" != "$CLUSTER_POD_CIDR" ]; then
+  CLUSTER_POD_CIDR="$BOUND_CLUSTER_POD_CIDR"
+  OCTO_CLUSTER_POD_CIDR="$CLUSTER_POD_CIDR" "$GATEWAY_FIREWALL_BIN"
+fi
+if [ -x "$HOME_DISK_BIN" ] && { [ -e "$HOME_DEVICE" ] || [ "$waiting" -eq 1 ]; } && ! mountpoint -q "$STATE_ROOT" 2>/dev/null; then
+  "$HOME_DISK_BIN"
+fi
+ensure_state_dirs
 
 docker rm -f octo-gateway-agent >/dev/null 2>&1 || true
 docker run --rm --name octo-gateway-agent \

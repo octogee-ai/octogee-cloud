@@ -14,7 +14,6 @@
  * vi.mocks the SDK import.
  */
 
-// @ts-expect-error — resolved at runtime via the gateway base image's openclaw install (no local types)
 import { definePluginEntry, jsonResult } from "openclaw/plugin-sdk/core";
 import { Type } from "typebox";
 

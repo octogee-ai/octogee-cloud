@@ -1,3 +1,5 @@
+import { type AuthProfileRuntimeAdapter } from "./auth-profile-store.js";
+import type { GatewayRpcClient } from "./gateway-rpc.js";
 export type ByosubProvider = "openai" | "anthropic";
 export interface ByosubRestorePlanItem {
     agentId: string;
@@ -26,6 +28,19 @@ export declare function codexAgentDir(openclawDir: string, agentId: string): str
 export declare function sharedAuthAgentDir(openclawDir: string): string;
 export declare function removeSubscriptionProfiles(agentDir: string, providers: readonly ByosubProvider[]): Promise<boolean>;
 export declare function codexAuthStatePath(openclawDir: string, agentId: string): string;
+export interface SessionScrubPatchParams {
+    key: string;
+    model: null;
+    execHost: null;
+    execSecurity: null;
+    execAsk: null;
+    execNode: null;
+    elevatedLevel: null;
+}
+export type SessionScrubGatewayRpc = Pick<GatewayRpcClient, "sessionsList" | "sessionsReset"> & {
+    sessionsPatch?: (params: SessionScrubPatchParams) => Promise<unknown>;
+    request?: (method: string, params: Record<string, unknown>) => Promise<unknown>;
+};
 export interface UserOauthRuntimePurgeResult {
     removedFiles: number;
     removedDirectories: number;
@@ -42,6 +57,8 @@ interface UserOauthRuntimePurgeOptions {
     allowedModelRefs?: readonly string[];
     allowedProviderIds?: readonly string[];
     modelProviders?: Record<string, unknown>;
+    gatewayRpc?: SessionScrubGatewayRpc;
+    authProfileRuntime?: AuthProfileRuntimeAdapter;
 }
 export declare function purgeUserOauthRuntimeArtifacts(opts: UserOauthRuntimePurgeOptions): Promise<UserOauthRuntimePurgeResult>;
 /**

@@ -110,12 +110,12 @@ async function externalizeUserGitMetadata(
   await fs.mkdir(path.dirname(metadataDir), { recursive: true });
   await fs.rename(path.join(dir, ".git"), metadataDir);
   await fs.writeFile(path.join(dir, ".git"), `gitdir: ${metadataDir}\n`);
-  const giteaMatch = /^git@gitea:[^/]+\/(.+)\.git$/u.exec(remoteUrl);
+  const giteaMatch = /^https?:\/\/[^/]+\/[^/]+\/(.+)\.git$/u.exec(remoteUrl);
   const githubMatch = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\.git$/u.exec(remoteUrl);
-  const source = giteaMatch
-    ? `gitea:${giteaMatch[1]}`
-    : githubMatch
-      ? `github:${githubMatch[1]}/${githubMatch[2]}`
+  const source = githubMatch
+    ? `github:${githubMatch[1]}/${githubMatch[2]}`
+    : giteaMatch
+      ? `gitea:${giteaMatch[1]}`
       : null;
   if (!source) throw new Error(`unexpected test remote: ${remoteUrl}`);
   await fs.writeFile(
@@ -142,7 +142,7 @@ beforeAll(async () => {
   await externalizeUserGitMetadata(
     slugDir,
     path.join(testRoot, "git-metadata", SLUG, "workspace.git"),
-    `git@gitea:${SLUG}/workspace.git`,
+    `http://octogee-gitea-http.octogee.svc.cluster.local:3000/${SLUG}/workspace.git`,
   );
 });
 
@@ -299,7 +299,7 @@ const PROJECT = "myproj";
     await externalizeUserGitMetadata(
       projectDir,
       path.join(testRoot, "git-metadata", SLUG, "projects", `${PROJECT}.git`),
-      `git@gitea:${SLUG}/${PROJECT}.git`,
+      `http://octogee-gitea-http.octogee.svc.cluster.local:3000/${SLUG}/${PROJECT}.git`,
     );
   });
   beforeEach(() => {

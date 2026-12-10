@@ -3,13 +3,13 @@ import type { RuntimeModelPoliciesReader } from "../../lib/product-model-access.
 import { gcsBlobStore, runtimeBlobStore } from "../../lib/runtime-blob-store.js";
 import type { AssignedPodInitialBootAuthority } from "../../lib/assigned-isolated-initial-boot.js";
 import type { ProvisioningProjection } from "@octogee/core/provisionSteps";
-import type { LegacyProvisioning } from "../../lib/legacy-provisioning.js";
+import { MIRROR_WAIT_BUDGET_MS, type ProvisioningServiceReader } from "./service-provisioning.js";
 import type { WorkspaceBlobStore } from "../fleet-broker-workspace-blob.js";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { createGcsVmHomeStore, type VmHomeStore } from "../../lib/vm-home-checkpoint.js";
 import { logger } from "@octogee/core/http/logging";
 import { createCachedUserAgentDefaultResolver, createCachedHouseModelResolver, type UserAgentDefaultResolver, type HouseModelResolver } from "@octogee/core/model-broker/model-config";
-import type { FleetBrokerBlobSignedUrl, FleetBrokerMattermostUpdate } from "@octogee/shared/types/fleet-broker";
+import type { FleetBrokerBlobSignedUrl } from "@octogee/shared/types/fleet-broker";
 import { createCachedOwnerModelBrokerGrantResolver } from "@octogee/core/model-broker/limits";
 import { operatorRailRegistry, type ModelBrokerRailRegistry } from "@octogee/core/model-broker/rails";
 import type { FundedBudgetInterruptionHandler } from "@octogee/core/model-broker/budget";
@@ -103,17 +103,9 @@ interface FleetBrokerRouteDeps {
   assignedPodInitialBoot?: AssignedPodInitialBootAuthority | undefined;
   workspaceBlobStore?: WorkspaceBlobStore;
   reconcileDefaultAgentProjectMembership?: (input: ProjectAgentMembershipInput) => Promise<ProjectAgentMembershipResult>;
-  provisionMattermost?: (input: {
-    uid: string;
-    userData: Record<string, unknown>;
-  }) => Promise<FleetBrokerMattermostUpdate>;
-  markProvisioningComplete?: (input: {
-    uid: string;
-    userData: Record<string, unknown>;
-    mmUpdate: FleetBrokerMattermostUpdate;
-  }) => Promise<void>;
   provisioningProjection?: ProvisioningProjection;
-  legacyProvisioning?: LegacyProvisioning | null;
+  provisioningService?: ProvisioningServiceReader | null;
+  mirrorWaitMs?: number;
   onUserProvisioned?: (report: ProvisionedUserReport) => Promise<void>;
   renderAvatar?: RenderAvatar;
   createBlobSignedUrl?: CreateBlobSignedUrl;
@@ -141,34 +133,6 @@ interface FleetBrokerRouteDeps {
 }
 
 const BLOB_SIGNED_URL_TTL_MS = 10 * 60 * 1000;
-
-function defaultProvisionMattermost(
-  projection: ProvisioningProjection | undefined,
-): NonNullable<FleetBrokerRouteDeps["provisionMattermost"]> {
-  return async (input) => {
-    const { buildProvisioningContext, provisionMattermost, noProvisioningProjection } = await import(
-      "@octogee/core/provisionSteps"
-    );
-    const { mattermostChannelHostFromEnv } = await import("@octogee/core/channel-host");
-    return provisionMattermost(
-      buildProvisioningContext(input.uid, input.userData),
-      mattermostChannelHostFromEnv(),
-      projection ?? noProvisioningProjection,
-    );
-  };
-}
-
-function defaultMarkProvisioningComplete(
-  projection: ProvisioningProjection | undefined,
-): NonNullable<FleetBrokerRouteDeps["markProvisioningComplete"]> {
-  return async (input) => {
-    const { buildProvisioningContext, markProvisioningComplete, noProvisioningProjection } = await import(
-      "@octogee/core/provisionSteps"
-    );
-    const ctx = buildProvisioningContext(input.uid, input.userData);
-    await markProvisioningComplete(ctx, input.mmUpdate, [`octogee-${ctx.slug}-coach`], projection ?? noProvisioningProjection);
-  };
-}
 
 const defaultRenderAvatar: RenderAvatar = async (bytes) => {
   const { renderAvatarPng } = await import("../../lib/avatar-render.js");
@@ -258,11 +222,10 @@ export type ResolvedFleetBrokerRouteDeps = {
   resolveHouseModel: HouseModelResolver;
   readRuntimePolicies?: RuntimeModelPoliciesReader;
   resolveUserAgentDefault: UserAgentDefaultResolver;
-  provisionMattermost: NonNullable<FleetBrokerRouteDeps["provisionMattermost"]>;
-  markProvisioningComplete: NonNullable<FleetBrokerRouteDeps["markProvisioningComplete"]>;
   onUserProvisioned: NonNullable<FleetBrokerRouteDeps["onUserProvisioned"]>;
   provisioningProjection: ProvisioningProjection | undefined;
-  legacyProvisioning: LegacyProvisioning | null;
+  provisioningService: ProvisioningServiceReader | null;
+  mirrorWaitMs: number;
   renderAvatar: RenderAvatar;
   createBlobSignedUrl: CreateBlobSignedUrl;
   createVmHomeSignedUrl: CreateBlobSignedUrl;
@@ -300,12 +263,10 @@ function resolveFleetBrokerRouteImplementations(
   opts: FleetBrokerRouteDeps,
 ) {
   return {
-    provisionMattermost: opts.provisionMattermost ?? defaultProvisionMattermost(opts.provisioningProjection),
-    markProvisioningComplete:
-      opts.markProvisioningComplete ?? defaultMarkProvisioningComplete(opts.provisioningProjection),
     onUserProvisioned: opts.onUserProvisioned ?? (async () => {}),
     provisioningProjection: opts.provisioningProjection,
-    legacyProvisioning: opts.legacyProvisioning ?? null,
+    provisioningService: opts.provisioningService ?? null,
+    mirrorWaitMs: opts.mirrorWaitMs ?? MIRROR_WAIT_BUDGET_MS,
     renderAvatar: opts.renderAvatar ?? defaultRenderAvatar,
     createBlobSignedUrl: opts.createBlobSignedUrl ?? defaultCreateBlobSignedUrl,
     readBlobMetadata: opts.readBlobMetadata ?? defaultReadBlobMetadata,

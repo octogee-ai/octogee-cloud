@@ -6,6 +6,7 @@ import { mountPlatformGiteaAdminRoutes } from "./platform-api/gitea-admin.js";
 import { mountPlatformMattermostAdminRoutes } from "./platform-api/mattermost-admin.js";
 import { mountPlatformProjectRepoRoutes } from "./platform-api/project-repo.js";
 import { mountPlatformProjectRoutes } from "./platform-api/projects.js";
+import { mountPlatformScheduleAndApprovalLedgerRoutes } from "./platform-api/schedule-approval-ledger.js";
 import { requireProductApiActor, type PlatformStateApiDeps } from "./platform-api/shared.js";
 import { mountPlatformUserRoutes } from "./platform-api/users.js";
 import { mountPlatformWorkspaceRoutes } from "./platform-api/workspaces.js";
@@ -24,5 +25,6 @@ export function createPlatformStateApiRoutes(deps: PlatformStateApiDeps): Router
   mountPlatformMattermostAdminRoutes(router, deps);
   mountPlatformGiteaAdminRoutes(router, deps);
   mountPlatformGatewayAndConfigRoutes(router, deps.store);
+  mountPlatformScheduleAndApprovalLedgerRoutes(router, deps.store, deps.now);
   return router;
 }

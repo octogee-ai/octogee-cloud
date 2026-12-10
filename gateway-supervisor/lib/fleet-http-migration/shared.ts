@@ -1,4 +1,5 @@
 import type { HeldNativeSourceKeeper } from "../held-native-source-reconcile.js";
+import type { CleanWorkspaceAnchor } from "@octogee/core/fleet-migration-client";
 import type { FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
 import { updateVoiceMigration, type VoiceMigrationInput } from '../voice-migration.js';
 import type { MigrationStagingIdentity } from "../migration-staging.js";
@@ -115,6 +116,14 @@ openMigrationTlsEndpoint?: OpenMigrationTlsEndpoint;
 reserveLoopbackPort?: () => Promise<number>;
 liveRosterAgentIds?: () => Promise<ReadonlySet<string>>;
 procRoot?: string;
+inspectCleanWorkspaceAnchor?: (slug: string) => Promise<CleanWorkspaceAnchor | null>;
+readCleanSystemConfigCommit?: (slug: string) => Promise<string | null>;
+verifyTargetWorkspaceAnchor?: (
+  slug: string,
+  importDir: string,
+  commit: string,
+  projectCommits: Record<string, string>,
+) => Promise<boolean>;
 }
 
 export async function pauseSystemConfigWatchForUser(

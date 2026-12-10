@@ -58,7 +58,7 @@ function seedCheckout(): string {
   fs.writeFileSync(`${metadataDir()}.octogee-trusted-v3`, `octogee-customer-git-v3\ngitea:${PROJECT}\n`);
   git(dest, ["config", "user.email", "test@octogee.test"]);
   git(dest, ["config", "user.name", "Octogee Test"]);
-  git(dest, ["remote", "add", "origin", `git@gitea.test:${SLUG}/${PROJECT}.git`]);
+  git(dest, ["remote", "add", "origin", `https://gitea.test/${SLUG}/${PROJECT}.git`]);
   for (const [rel, body] of Object.entries(TRACKED)) {
     fs.mkdirSync(path.dirname(path.join(dest, rel)), { recursive: true });
     fs.writeFileSync(path.join(dest, rel), body);

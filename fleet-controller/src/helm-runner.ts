@@ -19,6 +19,13 @@ import {
 } from "@octogee/core/deployment-environment";
 import type { GatewayServiceAccountIdentity } from "./gateway-service-account-ensurer.js";
 import type { KubectlSubprocess } from "./fleet-ingress.js";
+import {
+  DEFAULT_SSA_FIELD_MANAGER,
+  applyManifestsServerSide,
+  parseRenderedManifests,
+  type FleetK8sInformerCache,
+  type K8sApiClient,
+} from "./k8s-api-client.js";
 
 export interface HobbyCheckpointPod {
   slotId: string;
@@ -147,6 +154,11 @@ export interface HelmSubprocessRunnerDeps {
   }) => Promise<void>;
 
   runKubectl?: KubectlSubprocess;
+  k8sClient?: K8sApiClient;
+  k8sCache?: FleetK8sInformerCache;
+  getK8sCache?: () => FleetK8sInformerCache | undefined;
+  applyViaServerSideApply?: boolean;
+  fieldManager?: string;
   now?: () => number;
   wait?: (ms: number) => Promise<void>;
   workloadDrainTimeoutMs?: number;
@@ -251,8 +263,34 @@ async function listWorkloadNames(
   return result.stdout.split("\n").map((line) => line.trim()).filter((line) => line.length > 0);
 }
 
+function syncedK8sCache(deps: HelmSubprocessRunnerDeps, namespace: string): FleetK8sInformerCache | null {
+  const cache = deps.k8sCache ?? deps.getK8sCache?.();
+  if (!cache || cache.namespace !== namespace || !cache.hasSynced()) return null;
+  return cache;
+}
+
+async function listRemainingWorkloads(
+  deps: HelmSubprocessRunnerDeps,
+  namespace: string,
+  gatewayId: string,
+  release: string,
+): Promise<string[]> {
+  const cache = syncedK8sCache(deps, namespace);
+  if (cache) {
+    return [
+      ...cache.listGatewayPods(gatewayId).map((pod) => `pod/${pod.metadata.name}`),
+      ...cache.listGatewayDeployments(release).map((dep) => `deployment.apps/${dep.metadata.name}`),
+    ];
+  }
+  if (!deps.runKubectl) return [];
+  return [
+    ...(await listWorkloadNames(deps.runKubectl, namespace, "pods", `app=octogee-gateway,gateway-id=${gatewayId}`)),
+    ...(await listWorkloadNames(deps.runKubectl, namespace, "deployments", `app.kubernetes.io/instance=${release}`)),
+  ];
+}
+
 async function awaitGatewayWorkloadGone(
-  deps: HelmSubprocessRunnerDeps & { runKubectl: KubectlSubprocess },
+  deps: HelmSubprocessRunnerDeps,
   namespace: string,
   gatewayId: string,
 ): Promise<void> {
@@ -263,10 +301,7 @@ async function awaitGatewayWorkloadGone(
   const pollMs = deps.workloadDrainPollMs ?? 5_000;
   const deadline = now() + timeoutMs;
   for (;;) {
-    const remaining = [
-      ...(await listWorkloadNames(deps.runKubectl, namespace, "pods", `app=octogee-gateway,gateway-id=${gatewayId}`)),
-      ...(await listWorkloadNames(deps.runKubectl, namespace, "deployments", `app.kubernetes.io/instance=${release}`)),
-    ];
+    const remaining = await listRemainingWorkloads(deps, namespace, gatewayId, release);
     if (remaining.length === 0) {
       deps.log(`[helm-runner] release=${release} ns=${namespace} workload gone`);
       return;
@@ -1034,6 +1069,15 @@ function sharedInspectionCommands(deps: HelmSubprocessRunnerDeps, upgradeTimeout
   return {
     async readSharedInstallation({ namespace, gatewayId, verifySoftware }) {
       const release = releaseNameForGateway(gatewayId);
+      const cache = syncedK8sCache(deps, namespace);
+      if (cache) {
+        const cached = cache.getHelmRelease(release);
+        const deployedRevision = cached ? deployedHelmRevision(cached.status, cached.version) : null;
+        if (!cached || !deployedRevision || !cached.manifest) return null;
+        const instance = instanceFromValues(cached.config as PerReleaseValues, release, deployedRevision, deps.log);
+        if (!instance?.sharedRuntimeIntent) return null;
+        return { instance, manifestDigest: createHash("sha256").update(cached.manifest).digest("hex") };
+      }
       const observed = await getReleaseObservation(deps, namespace, release, 10_000);
       if (!observed?.deployedRevision || !observed.config || !observed.manifest) return null;
       const instance = instanceFromValues(observed.config, release, observed.deployedRevision, deps.log);
@@ -1049,6 +1093,15 @@ function sharedInspectionCommands(deps: HelmSubprocessRunnerDeps, upgradeTimeout
       const release = releaseNameForGateway(opts.gatewayId);
       const rendered = await deps.runHelm(buildChartArgs({ ...opts, release, upgradeTimeout }, "template"), 10_000);
       if (rendered.code !== 0) throw new Error(`Helm template for ${release} failed (code=${rendered.code})`);
+      const cache = syncedK8sCache(deps, opts.namespace);
+      if (cache) {
+        const cached = cache.getHelmRelease(release);
+        const deployedRevision = cached ? deployedHelmRevision(cached.status, cached.version) : null;
+        if (deployedRevision !== revision) return false;
+        const matches = !!cached?.manifest.trim() && rendered.stdout.trim() === cached.manifest.trim();
+        if (!matches) deps.log(`[helm-runner] rendered manifest differs from ${release} revision ${revision}`);
+        return matches;
+      }
       const current = await getReleaseObservation(deps, opts.namespace, release, 10_000);
       if (current?.deployedRevision !== revision) return false;
       const matches = !!current.manifest?.trim() && rendered.stdout.trim() === current.manifest.trim();
@@ -1059,6 +1112,111 @@ function sharedInspectionCommands(deps: HelmSubprocessRunnerDeps, upgradeTimeout
   };
 }
 
+async function applyReleaseViaServerSideApply(
+  deps: HelmSubprocessRunnerDeps & { k8sClient: K8sApiClient },
+  opts: Parameters<HelmRunner["upsertInstance"]>[0],
+  installationValues: Record<string, unknown>,
+  release: string,
+  upgradeTimeout: string,
+): Promise<HelmSubprocessResult> {
+  const templateArgs = buildChartArgs(
+    { ...opts, ...installationValues, release, upgradeTimeout },
+    "template",
+  );
+  const rendered = await deps.runHelm(templateArgs);
+  if (rendered.code !== 0) {
+    throw new Error(
+      `helm template ${release} failed (code=${rendered.code}): ${rendered.stderr.trim() || rendered.stdout.trim()}`,
+    );
+  }
+  const manifests = parseRenderedManifests(rendered.stdout);
+  await applyManifestsServerSide(deps.k8sClient, manifests, {
+    defaultNamespace: opts.namespace,
+    fieldManager: deps.fieldManager ?? DEFAULT_SSA_FIELD_MANAGER,
+    force: true,
+  });
+  return { stdout: "", stderr: "", code: 0 };
+}
+
+async function runHelmUpgradeWithRecovery(
+  deps: HelmSubprocessRunnerDeps,
+  opts: Parameters<HelmRunner["upsertInstance"]>[0],
+  installationValues: Record<string, unknown>,
+  release: string,
+  timeouts: { upgradeTimeout: string; uninstallTimeout: string },
+): Promise<HelmSubprocessResult> {
+  const args = buildUpgradeArgs({
+    ...opts,
+    ...installationValues,
+    release,
+    upgradeTimeout: timeouts.upgradeTimeout,
+  });
+  const result = await deps.runHelm(args);
+  if (result.code === 0 || !IN_PROGRESS_PATTERN.test(`${result.stderr}\n${result.stdout}`)) {
+    return result;
+  }
+  deps.log(`[helm-runner] ⚠ ${release} stuck (another helm operation in progress) — attempting recovery`);
+  const recovered = await recoverStuckRelease(
+    deps,
+    opts.namespace,
+    release,
+    timeouts.upgradeTimeout,
+    timeouts.uninstallTimeout,
+  );
+  deps.log(`[helm-runner] recovery: ${recovered} — retrying upgrade`);
+  return deps.runHelm(args);
+}
+
+async function readDeployedInstancesFromDeps(
+  deps: HelmSubprocessRunnerDeps,
+  namespace: string,
+): Promise<HelmInstancesMap> {
+  const cache = syncedK8sCache(deps, namespace);
+  if (cache) {
+    const entries: [string, HelmInstancesMap[string]][] = [];
+    for (const release of cache.listHelmReleases(RELEASE_PREFIX)) {
+      if (release.status === "uninstalled") continue;
+      const gatewayId = gatewayIdFromRelease(release.name);
+      if (!gatewayId) continue;
+      const deployedRevision = deployedHelmRevision(release.status, release.version);
+      const value = instanceFromValues(release.config as PerReleaseValues, release.name, deployedRevision, deps.log);
+      if (value) entries.push([gatewayId, value]);
+    }
+    return Object.fromEntries(entries);
+  }
+  const items = await listGatewayReleases(deps, namespace);
+  const entries: [string, HelmInstancesMap[string]][] = [];
+  for (const item of items) {
+    const gatewayId = gatewayIdFromRelease(item.name);
+    if (!gatewayId) continue;
+    const value = await readInstanceValue(deps, namespace, item.name, null);
+    if (value) entries.push([gatewayId, value]);
+  }
+  return Object.fromEntries(entries);
+}
+
+async function readDeployedInstanceFromDeps(
+  deps: HelmSubprocessRunnerDeps,
+  namespace: string,
+  gatewayId: string,
+): Promise<HelmInstancesMap[string] | null> {
+  const release = releaseNameForGateway(gatewayId);
+  const cache = syncedK8sCache(deps, namespace);
+  if (cache) {
+    const cached = cache.getHelmRelease(release);
+    if (!cached || cached.status === "uninstalled") return null;
+    return instanceFromValues(
+      cached.config as PerReleaseValues,
+      release,
+      deployedHelmRevision(cached.status, cached.version),
+      deps.log,
+    );
+  }
+  const observation = await getReleaseObservation(deps, namespace, release);
+  if (!observation || observation.status === "uninstalled") return null;
+  return readInstanceValue(deps, namespace, release, observation.deployedRevision);
+}
+
 export function createHelmSubprocessRunner(deps: HelmSubprocessRunnerDeps): HelmRunner {
   const upgradeTimeout = deps.upgradeTimeout ?? "10m";
   const uninstallTimeout = deps.uninstallTimeout ?? "5m";
@@ -1066,38 +1224,22 @@ export function createHelmSubprocessRunner(deps: HelmSubprocessRunnerDeps): Helm
   return {
     ...sharedInspectionCommands(deps, upgradeTimeout),
 
-    async readDeployedInstances({ namespace }) {
-      const items = await listGatewayReleases(deps, namespace);
-      const entries: [string, HelmInstancesMap[string]][] = [];
-      for (const item of items) {
-        const gatewayId = gatewayIdFromRelease(item.name);
-        if (!gatewayId) continue;
-        const value = await readInstanceValue(deps, namespace, item.name, null);
-        if (value) entries.push([gatewayId, value]);
-      }
-      return Object.fromEntries(entries);
+    readDeployedInstances({ namespace }) {
+      return readDeployedInstancesFromDeps(deps, namespace);
     },
 
-    async readDeployedInstance({ namespace, gatewayId }) {
-      const release = releaseNameForGateway(gatewayId);
-      const observation = await getReleaseObservation(deps, namespace, release);
-      if (!observation || observation.status === "uninstalled") return null;
-      return readInstanceValue(deps, namespace, release, observation.deployedRevision);
+    readDeployedInstance({ namespace, gatewayId }) {
+      return readDeployedInstanceFromDeps(deps, namespace, gatewayId);
     },
 
     async upsertInstance(opts) {
       const { namespace, gatewayId, imageTag, chartFingerprint } = opts;
-      // The Helm release + per-instance resources key off the revision id
-      // (octogee-gw-{revisionId}); legacy callers omit revisionId → gatewayId.
       const revisionId = opts.revisionId ?? gatewayId;
       const release = releaseNameForGateway(revisionId);
 
       const ensureServiceAccount = async () => {
         if (!deps.ensureServiceAccount) return;
-        const serviceAccountName = effectiveGatewayServiceAccountName(
-          gatewayId,
-          opts.serviceAccountName,
-        );
+        const serviceAccountName = effectiveGatewayServiceAccountName(gatewayId, opts.serviceAccountName);
         if (serviceAccountName !== releaseNameForGateway(gatewayId)) return;
         await deps.ensureServiceAccount({
           namespace,
@@ -1120,23 +1262,14 @@ export function createHelmSubprocessRunner(deps: HelmSubprocessRunnerDeps): Helm
       }
 
       await ensureServiceAccount();
-
-      if (deps.ensureAuthSecret) {
-        await deps.ensureAuthSecret({ namespace, gatewayId });
-      }
+      if (deps.ensureAuthSecret) await deps.ensureAuthSecret({ namespace, gatewayId });
 
       const preFlightStatus = await getReleaseStatus(deps, namespace, release);
       if (preFlightStatus !== null && PENDING_STATUSES.has(preFlightStatus)) {
         deps.log(
           `[helm-runner] ⚠ ${release} pre-flight detected stuck state '${preFlightStatus}' — running recovery before upgrade`,
         );
-        const recovered = await recoverStuckRelease(
-          deps,
-          namespace,
-          release,
-          upgradeTimeout,
-          uninstallTimeout,
-        );
+        const recovered = await recoverStuckRelease(deps, namespace, release, upgradeTimeout, uninstallTimeout);
         deps.log(`[helm-runner] pre-flight recovery: ${recovered}`);
       }
 
@@ -1146,30 +1279,9 @@ export function createHelmSubprocessRunner(deps: HelmSubprocessRunnerDeps): Helm
         return noSharedReceipt;
       });
       try {
-        const args = buildUpgradeArgs({
-          ...opts,
-          ...installation.values,
-          release,
-          upgradeTimeout,
-        });
-        result = await deps.runHelm(args);
-        if (
-          result.code !== 0 &&
-          IN_PROGRESS_PATTERN.test(`${result.stderr}\n${result.stdout}`)
-        ) {
-          deps.log(
-            `[helm-runner] ⚠ ${release} stuck (another helm operation in progress) — attempting recovery`,
-          );
-          const recovered = await recoverStuckRelease(
-            deps,
-            namespace,
-            release,
-            upgradeTimeout,
-            uninstallTimeout,
-          );
-          deps.log(`[helm-runner] recovery: ${recovered} — retrying upgrade`);
-          result = await deps.runHelm(args);
-        }
+        result = deps.applyViaServerSideApply && deps.k8sClient
+          ? await applyReleaseViaServerSideApply({ ...deps, k8sClient: deps.k8sClient }, opts, installation.values, release, upgradeTimeout)
+          : await runHelmUpgradeWithRecovery(deps, opts, installation.values, release, { upgradeTimeout, uninstallTimeout });
       } finally {
         try {
           await installation.cleanup();
@@ -1245,6 +1357,14 @@ if (
     },
 
     async listPendingReleases({ namespace }) {
+      const cache = syncedK8sCache(deps, namespace);
+      if (cache) {
+        return cache
+          .listHelmReleases(RELEASE_PREFIX)
+          .filter((item) => PENDING_STATUSES.has(item.status))
+          .map((item) => gatewayIdFromRelease(item.name))
+          .filter((id): id is string => id !== null);
+      }
       const items = await listGatewayReleases(deps, namespace);
       return items
         .filter((item) => PENDING_STATUSES.has(item.status))

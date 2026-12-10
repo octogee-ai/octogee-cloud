@@ -1725,9 +1725,7 @@ export function applyGatewayClassPolicy({ openclawJsonPath, env = process.env } 
   return { applied: true, path: configPath, gatewayClass };
 }
 
-const invokedDirectly =
-  Boolean(process.argv[1]) && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (invokedDirectly) {
+if (import.meta.main) {
   const result = applyGatewayClassPolicy();
   if (result.applied) {
     console.log(`[apply-gateway-class-policy] applied class=${result.gatewayClass} in ${result.path}`);

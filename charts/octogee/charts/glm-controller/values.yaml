@@ -1,3 +1,12 @@
+replicaCount: 2
+
+leaderElection:
+  enabled: true
+  leaseName: glm-controller-leader
+  leaseDurationSeconds: 15
+  renewDeadlineSeconds: 10
+  retryPeriodMs: 2000
+
 image:
   repository: ghcr.io/octogee-ai/octogee-cloud/glm-controller
   tag: ""

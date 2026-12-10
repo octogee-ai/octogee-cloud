@@ -47,6 +47,45 @@ function prepareNativeCheckout(directory, sourceSha, run, env) {
   }
 }
 
+function runStatePinRollCheck({ bin, connection, data, directory, socket, checkout, env, run, server }) {
+  const testsVitest = join(root, "tests/node_modules/vitest/vitest.mjs");
+  const coreVitest = join(root, "core/node_modules/vitest/vitest.mjs");
+  appendFileSync(join(data, "postgresql.conf"), "\nmax_locks_per_transaction = 64\n");
+  server("pg_ctl", ["-D", data, "-l", join(directory, "server.log"), "-m", "fast", "-w", "-t", "30", "restart"]);
+  let createdRole = false;
+  let createdDb = false;
+  try {
+    run(join(bin, "createdb"), ["-h", socket, "-U", "postgres", "-O", "octogee_ci_admin", "octogee_ci_pin_roll"]);
+    createdDb = true;
+    run(join(bin, "psql"), [...connection, "-d", "octogee_ci_pin_roll", "-c", "CREATE EXTENSION vector; CREATE EXTENSION unaccent; CREATE EXTENSION pg_trgm"]);
+    run(join(bin, "psql"), [...connection, "-d", "octogee_ci_pin_roll", "-c", "CREATE ROLE octogee_ci_gateway LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS; GRANT CONNECT, CREATE ON DATABASE octogee_ci_pin_roll TO octogee_ci_gateway"]);
+    createdRole = true;
+    const gatewayDsn = new URL("postgresql://octogee_ci_gateway@localhost/octogee_ci_pin_roll");
+    gatewayDsn.searchParams.set("host", socket);
+    const pinRollEnv = {
+      ...env,
+      OCTOGEE_TEST_POSTGRES_DSN: gatewayDsn.href,
+      OCTOGEE_TEST_OPENCLAW_CHECKOUT: checkout,
+    };
+    const pinRollConfig = join(directory, "pin-roll.vitest.mjs");
+    writeFileSync(pinRollConfig, 'export default { test: { environment: "node", include: ["tests/specs/openclaw-state-pin-roll.spec.ts"] } };\n');
+    const pinRollCommand = existsSync(testsVitest)
+      ? { cwd: join(root, "tests"), args: [testsVitest, "run", "--root", join(root, "tests"), "specs/openclaw-state-pin-roll.spec.ts"] }
+      : { cwd: join(root, "core"), args: [coreVitest, "run", "--config", pinRollConfig, "--root", root, "tests/specs/openclaw-state-pin-roll.spec.ts"] };
+    run(process.execPath, pinRollCommand.args, { cwd: pinRollCommand.cwd, env: pinRollEnv });
+  } finally {
+    try {
+      if (createdDb) {
+        run(join(bin, "psql"), [...connection, "-d", "postgres", "-c", "DROP DATABASE IF EXISTS octogee_ci_pin_roll WITH (FORCE)"]);
+      }
+    } finally {
+      if (createdRole) {
+        run(join(bin, "psql"), [...connection, "-d", "postgres", "-c", "DROP ROLE IF EXISTS octogee_ci_gateway"]);
+      }
+    }
+  }
+}
+
 export function runCorePostgresChecks() {
   const bin = "/usr/lib/postgresql/16/bin";
   const run = (command, args, options = {}) => execFileSync(command, args, { cwd: root, stdio: "inherit", ...options });
@@ -99,6 +138,8 @@ export function runCorePostgresChecks() {
     catch (error) { failures.push(`Qualified Native catalog drift: ${error.message}`); }
     try { run("npm", ["test", "--", ...specifications, "--maxWorkers=1", "--no-file-parallelism"], { cwd: join(root, "core"), env }); }
     catch (error) { failures.push(`PostgreSQL integration failed: ${error.message}`); }
+    try { runStatePinRollCheck({ bin, connection, data, directory, socket, checkout, env, run, server }); }
+    catch (error) { failures.push(`PostgreSQL state pin-roll failed: ${error.message}`); }
     if (failures.length) throw new Error(failures.join("\n"));
   } finally {
     try {

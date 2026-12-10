@@ -22,6 +22,9 @@ rules:
   # in #1197). `rollout restart` patches the Deployment's pod-template
   # annotations — covered by the bare `deployments` patch grant — so only
   # the scale subresource needs calling out.
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
   - apiGroups: ["apps"]
     resources: ["deployments", "deployments/scale", "statefulsets", "replicasets", "controllerrevisions"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

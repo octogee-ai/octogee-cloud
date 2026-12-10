@@ -3,6 +3,52 @@ import * as path from "node:path";
 import { readAuthProfileStore as readSqliteStore, readAuthProfileState as readSqliteState, writeAuthProfileStore as writeSqliteStore, deleteAuthProfileStore as deleteSqliteStore, readAgentAuthProfileStore, readAgentAuthProfileState, writeAgentAuthProfileStore, deleteAgentAuthProfileStore, resolveAuthDbPath, sharedStateDbCandidatePath, sharedStateDbPath, sharedAuthStoreUsable as sharedSqliteAuthStoreUsable, } from "./auth-profile-sqlite.js";
 import { readPostgresAgentAnchor, queryAgentStore, writeAgentStore } from "./agent-postgres.js";
 export { AgentDatabaseNotInitializedError, resolveAuthDbPath, SHARED_MAIN_AGENT_ID } from "./auth-profile-sqlite.js";
+let configuredRuntime = null;
+export function configureAuthProfileRuntime(adapter) {
+    configuredRuntime = adapter;
+}
+export function createProviderAuthSdkAdapter(sdk) {
+    return {
+        ...(sdk.loadAuthProfileStore
+            ? { readStore: async (agentDir) => (await sdk.loadAuthProfileStore(agentDir)) ?? null }
+            : {}),
+        updateAuthProfileStoreWithLock: sdk.updateAuthProfileStoreWithLock,
+    };
+}
+function activeRuntime(options) {
+    return options?.runtime ?? configuredRuntime;
+}
+function asObjectRecord(value) {
+    return value !== null && typeof value === "object" && !Array.isArray(value)
+        ? value
+        : null;
+}
+function applyPayloadToStore(store, payload) {
+    const next = asObjectRecord(payload);
+    if (!next)
+        throw new Error("Auth profile store payload must be an object");
+    const prevSnapshot = JSON.stringify(store);
+    for (const key of Object.keys(store)) {
+        if (!Object.hasOwn(next, key))
+            delete store[key];
+    }
+    for (const [key, value] of Object.entries(next)) {
+        store[key] = value;
+    }
+    return JSON.stringify(store) !== prevSnapshot;
+}
+function clearStoreProfiles(store) {
+    const profiles = asObjectRecord(store.profiles);
+    const hadProfiles = profiles !== null && Object.keys(profiles).length > 0;
+    const hadOrder = Object.hasOwn(store, "order");
+    const hadLastGood = Object.hasOwn(store, "lastGood");
+    store.profiles = {};
+    if (hadOrder)
+        delete store.order;
+    if (hadLastGood)
+        delete store.lastGood;
+    return hadProfiles || hadOrder || hadLastGood;
+}
 function authJsonPayload(value) {
     if (typeof value !== "string")
         return value;
@@ -48,7 +94,7 @@ export async function sharedAuthStoreUsable(openclawDir) {
         return shared.location === "state-db" || existsSync(resolveAuthDbPath(main));
     return sharedSqliteAuthStoreUsable(openclawDir);
 }
-async function readProfile(agentDir, state) {
+async function readProfileOffline(agentDir, state) {
     const owner = await authProfileOwner(agentDir);
     if (owner.kind === "sqlite" && owner.agentOnly)
         return state ? readAgentAuthProfileState(agentDir) : readAgentAuthProfileStore(agentDir);
@@ -73,13 +119,19 @@ async function assertSharedPostgresWriteOwner(client, schema, anchor) {
     if (sharedAuthOwnership(row) !== "state-db")
         throw new Error("PostgreSQL shared auth ownership changed before write");
 }
-export async function readAuthProfileStore(agentDir) {
-    return readProfile(agentDir, false);
+export async function readAuthProfileStore(agentDir, options) {
+    const runtime = activeRuntime(options);
+    if (runtime?.readStore)
+        return runtime.readStore(agentDir);
+    return readProfileOffline(agentDir, false);
 }
-export async function readAuthProfileState(agentDir) {
-    return readProfile(agentDir, true);
+export async function readAuthProfileState(agentDir, options) {
+    const runtime = activeRuntime(options);
+    if (runtime?.readState)
+        return runtime.readState(agentDir);
+    return readProfileOffline(agentDir, true);
 }
-export async function writeAuthProfileStore(agentDir, payload) {
+async function writeAuthProfileStoreOffline(agentDir, payload) {
     const owner = await authProfileOwner(agentDir);
     if (owner.kind === "sqlite")
         return owner.agentOnly ? writeAgentAuthProfileStore(agentDir, payload) : writeSqliteStore(agentDir, payload);
@@ -94,7 +146,24 @@ export async function writeAuthProfileStore(agentDir, payload) {
       VALUES ($1, $2, $3) ON CONFLICT (store_key) DO UPDATE SET store_json = excluded.store_json, updated_at = excluded.updated_at`, ["primary", JSON.stringify(payload), Date.now()]);
     });
 }
-export async function deleteAuthProfileStore(agentDir) {
+export async function writeAuthProfileStore(agentDir, payload, options) {
+    const runtime = activeRuntime(options);
+    if (runtime?.writeStore) {
+        await runtime.writeStore(agentDir, payload);
+        return;
+    }
+    if (runtime?.updateAuthProfileStoreWithLock) {
+        const updated = await runtime.updateAuthProfileStoreWithLock({
+            agentDir,
+            updater: (store) => applyPayloadToStore(store, payload),
+        });
+        if (updated === null)
+            throw new Error("OpenClaw provider-auth store update was unavailable");
+        return;
+    }
+    await writeAuthProfileStoreOffline(agentDir, payload);
+}
+async function deleteAuthProfileStoreOffline(agentDir) {
     const owner = await authProfileOwner(agentDir);
     if (owner.kind === "sqlite")
         return owner.agentOnly ? deleteAgentAuthProfileStore(agentDir) : deleteSqliteStore(agentDir);
@@ -106,4 +175,21 @@ export async function deleteAuthProfileStore(agentDir) {
         }
         await client.query(`DELETE FROM ${schema}.auth_profile_store WHERE store_key = $1`, ["primary"]);
     });
+}
+export async function deleteAuthProfileStore(agentDir, options) {
+    const runtime = activeRuntime(options);
+    if (runtime?.deleteStore) {
+        await runtime.deleteStore(agentDir);
+        return;
+    }
+    if (runtime?.updateAuthProfileStoreWithLock) {
+        const updated = await runtime.updateAuthProfileStoreWithLock({
+            agentDir,
+            updater: clearStoreProfiles,
+        });
+        if (updated === null)
+            throw new Error("OpenClaw provider-auth store delete was unavailable");
+        return;
+    }
+    await deleteAuthProfileStoreOffline(agentDir);
 }
