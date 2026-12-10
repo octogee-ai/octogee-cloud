@@ -137,7 +137,7 @@ describe("pnpm workspace contract", () => {
         "pnpm",
         [
           "install",
-          "--offline",
+          "--prefer-offline",
           "--frozen-lockfile",
           "--prod",
           "--ignore-scripts",
