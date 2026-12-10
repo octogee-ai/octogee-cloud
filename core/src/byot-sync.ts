@@ -288,6 +288,7 @@ export function convergedDefaultAgentToolsValue(
     : {};
   if (tools) {
     delete base.profile;
+    delete base.allow;
     delete base.alsoAllow;
     return { ...base, profile: tools.profile, alsoAllow: [...tools.alsoAllow] };
   }
@@ -361,6 +362,21 @@ export function defaultAgentPatch(
   );
   if (!isAgentRecord(next)) throw new Error(`coach patch: invalid agent entry for ${agentId}`);
   const { id: _id, ...entry } = next as Record<string, unknown>;
+  const currentTools = isAgentRecord((currentEntry as Record<string, unknown>).tools)
+    ? (currentEntry as Record<string, unknown>).tools as Record<string, unknown>
+    : null;
+  const nextTools = isAgentRecord(entry.tools) ? entry.tools as Record<string, unknown> : null;
+  if (
+    currentTools &&
+    nextTools &&
+    Object.prototype.hasOwnProperty.call(currentTools, "allow") &&
+    currentTools.allow !== undefined &&
+    nextTools.alsoAllow !== undefined &&
+    nextTools.alsoAllow !== null &&
+    (nextTools.allow === undefined || nextTools.allow === null)
+  ) {
+    entry.tools = { ...nextTools, allow: null };
+  }
   return { entries: { [agentId]: entry } };
 }
 
@@ -371,16 +387,34 @@ export function defaultAgentExists(current: unknown, agentId: string): boolean {
   return Array.isArray(list) && list.some((agent) => isAgentRecord(agent) && agent.id === agentId);
 }
 
+function currentAgentHasToolsAllow(current: unknown, agentId: string): boolean {
+  const entries = keyedAgentEntries(current);
+  let agent: unknown;
+  if (entries) {
+    agent = entries[agentId];
+  } else {
+    const list = (current as { agents?: { list?: unknown } } | undefined)?.agents?.list;
+    agent = Array.isArray(list)
+      ? list.find((candidate) => isAgentRecord(candidate) && candidate.id === agentId)
+      : undefined;
+  }
+  const tools = isAgentRecord(agent) ? (agent as Record<string, unknown>).tools : undefined;
+  return isAgentRecord(tools) && Array.isArray((tools as Record<string, unknown>).allow);
+}
+
 export function defaultAgentPatchReplacePaths(current: unknown, agentId: string): string[] {
+  const includeAllow = currentAgentHasToolsAllow(current, agentId);
   return keyedAgentEntries(current)
     ? [
         `agents.entries.${agentId}.model.fallbacks`,
         `agents.entries.${agentId}.tools.alsoAllow`,
+        ...(includeAllow ? [`agents.entries.${agentId}.tools.allow`] : []),
       ]
     : [
         "agents.list",
         "agents.list[].model.fallbacks",
         "agents.list[].tools.alsoAllow",
+        ...(includeAllow ? ["agents.list[].tools.allow"] : []),
       ];
 }
 

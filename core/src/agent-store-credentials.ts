@@ -1076,6 +1076,7 @@ export interface UncommittedSharedRebuildStoreCleanupScope {
   oldTargetGatewayId: string;
   agentStoreShardId?: string | null;
   sourceSchemas: readonly string[];
+  requireSourceSchemasPresent?: boolean;
   assertCurrent: () => Promise<void>;
 }
 
@@ -1177,6 +1178,20 @@ export async function cleanupUncommittedSharedRebuildStores(
     await lockCredentialSubjects(client, { gatewayIds: [scope.oldTargetGatewayId], uids: [scope.uid] });
     await scope.assertCurrent();
     const { rows: [{ current_user: admin }] } = await client.query<{ current_user: string }>("SELECT current_user");
+    if (scope.requireSourceSchemasPresent) {
+      for (const schema of sourceSchemas) {
+        const ownerRow = await client.query<{ rolname: string }>(
+          `SELECT r.rolname FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner WHERE n.nspname = $1`,
+          [schema],
+        );
+        if (!ownerRow.rowCount) {
+          throw new Error(`Refusing uncommitted rebuild cleanup: source schema ${schema} is missing`);
+        }
+        if (ownerRow.rows[0]!.rolname === oldTargetRole) {
+          throw new Error(`Refusing uncommitted rebuild cleanup: source schema ${schema} is owned by old target role`);
+        }
+      }
+    }
     const discovered = await discoverUncommittedOldTargetSchemas(client, scope.slug, oldTargetRole, sourceSchemaSet);
     const droppedSchemas: string[] = [];
     if (discovered.length > 0) {

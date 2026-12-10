@@ -669,6 +669,41 @@ export function preserveMountedAgentModels(
   });
 }
 
+function hasDefinedProperty(record: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(record, key) && record[key] !== undefined;
+}
+
+function hasActiveProperty(record: Record<string, unknown>, key: string): boolean {
+  return record[key] !== undefined && record[key] !== null;
+}
+
+function reconcileKeyedAgentEntryTools(
+  currentEntry: unknown,
+  nextEntry: Record<string, unknown>,
+): Record<string, unknown> {
+  const currentTools = isPlainObject(currentEntry) && isPlainObject(currentEntry.tools)
+    ? currentEntry.tools
+    : null;
+  const nextTools = isPlainObject(nextEntry.tools) ? nextEntry.tools : null;
+  if (!currentTools || !nextTools) return nextEntry;
+
+  const nextHasAllow = hasActiveProperty(nextTools, "allow");
+  const nextHasAlsoAllow = hasActiveProperty(nextTools, "alsoAllow");
+  const tombstones: Record<string, null> = {};
+  if (nextHasAlsoAllow && !nextHasAllow && hasDefinedProperty(currentTools, "allow")) {
+    tombstones.allow = null;
+  }
+  if (nextHasAllow && !nextHasAlsoAllow) {
+    if (hasDefinedProperty(currentTools, "alsoAllow")) tombstones.alsoAllow = null;
+    if (!Object.prototype.hasOwnProperty.call(nextTools, "profile") && hasDefinedProperty(currentTools, "profile")) {
+      tombstones.profile = null;
+    }
+  }
+  return Object.keys(tombstones).length === 0
+    ? nextEntry
+    : { ...nextEntry, tools: { ...nextTools, ...tombstones } };
+}
+
 /**
  * The user's slice of the agent roster, as a merge patch that only ever
  * ADDS or UPDATES. openclaw 2026.7.2 refuses any config write whose canonical
@@ -687,11 +722,12 @@ export function userAgentRosterPatch(
   const entries: Record<string, Record<string, unknown>> = {};
   for (const agent of agentEntries) {
     const [id, entry] = keyedEntryFromAgent(agent);
+    const patched = reconcileKeyedAgentEntryTools(currentEntries[id], entry);
     if (
       isUserAgentId(id, slug) ||
-      JSON.stringify(currentEntries[id]) !== JSON.stringify(entry)
+      JSON.stringify(currentEntries[id]) !== JSON.stringify(patched)
     ) {
-      entries[id] = entry;
+      entries[id] = patched;
     }
   }
   return { entries };

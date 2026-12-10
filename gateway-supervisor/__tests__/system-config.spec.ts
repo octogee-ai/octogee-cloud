@@ -38,6 +38,7 @@ import {
   assertPlatformInvariants,
   reconcilePlatformInvariants,
 } from "../lib/system-config-invariants.js";
+import { SHARED_COACH_ALLOWED_TOOLS, USER_CODE_DENIED_TOOLS } from "@octogee/core/system-config-invariants";
 import { CURRENT_SYSTEM_CONFIG_SCHEMA_VERSION, readSystemConfigCommitBlob } from "../lib/system-config-durable-files.js";
 import { withUserClaim } from "./helpers/user-claim.js";
 import { applyAgentStoreDatabasePatch } from "../entrypoints/pre-boot-config.js";
@@ -1454,6 +1455,50 @@ describe("system_config restore", () => {
     await expect(reconcileSystemConfigSchema(openclawDir, withUserClaim({
       GATEWAY_CLASS: "isolated",
     }, "acme"))).resolves.toBe(false);
+  });
+
+  it("lifts Shared platform tools.allow without allow/alsoAllow coexistence and merges browser into custom tools.allow", async () => {
+    writeJson(path.join(repoDir, ".octogee.json"), {
+      schemaVersion: 1,
+      lastMigration: "initial",
+    });
+    writeJson(path.join(repoDir, "openclaw.json"), {
+      tools: {
+        allow: [...SHARED_COACH_ALLOWED_TOOLS],
+        deny: [...USER_CODE_DENIED_TOOLS],
+        exec: { mode: "deny" },
+        fs: { workspaceOnly: true },
+      },
+      plugins: { allow: ["mattermost"], entries: {} },
+      agents: { entries: { "octogee-acme-coach": { tools: { allow: [...SHARED_COACH_ALLOWED_TOOLS], deny: [...USER_CODE_DENIED_TOOLS], fs: { workspaceOnly: true } } } } },
+    });
+
+    await expect(reconcileSystemConfigSchema(openclawDir, withUserClaim({
+      GATEWAY_CLASS: "isolated",
+    }, "acme"))).resolves.toBe(true);
+
+    const lifted = JSON.parse(fs.readFileSync(path.join(repoDir, "openclaw.json"), "utf8"));
+    expect(lifted.tools).toEqual({ alsoAllow: ["browser"] });
+    expect(lifted.tools.allow).toBeUndefined();
+    expect(lifted.agents.entries["octogee-acme-coach"]).not.toHaveProperty("tools");
+
+    writeJson(path.join(repoDir, ".octogee.json"), {
+      schemaVersion: 2,
+      lastMigration: "lift-platform-host-code-lockdown",
+    });
+    writeJson(path.join(repoDir, "openclaw.json"), {
+      tools: { allow: ["read", "write"] },
+      plugins: { allow: ["mattermost"], entries: {} },
+      agents: { entries: { "octogee-acme-coach": {} } },
+    });
+
+    await expect(reconcileSystemConfigSchema(openclawDir, withUserClaim({
+      GATEWAY_CLASS: "isolated",
+    }, "acme"))).resolves.toBe(true);
+
+    const customAllowed = JSON.parse(fs.readFileSync(path.join(repoDir, "openclaw.json"), "utf8"));
+    expect(customAllowed.tools).toEqual({ allow: ["read", "write", "browser"] });
+    expect(customAllowed.tools.alsoAllow).toBeUndefined();
   });
 
   it("lifts the platform project-agent fence from a v3 user config", async () => {

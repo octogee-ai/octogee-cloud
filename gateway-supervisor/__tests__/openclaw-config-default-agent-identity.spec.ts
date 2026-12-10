@@ -1,11 +1,19 @@
 import { describe, it, expect } from "vitest";
 import {
+  buildProjectAgents,
+  buildSafeDefaultAgent,
   buildUserAgent,
   platformOpenAiEmbeddingMemorySearch,
   platformOpenAiEmbeddingsEnabled,
   resolveDefaultAgentIdentity,
+  SAFE_DEFAULT_AGENT_ID,
   type UserAgentInput,
 } from "../lib/openclaw-config-users.js";
+import { composeBrokerUserMountConfig } from "../lib/user-lifecycle-broker-adapter.js";
+import {
+  reconcileSharedGatewayAgentEntry,
+  SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS,
+} from "@octogee/core/system-config-invariants";
 
 const DEFAULT_AGENT = { name: "Octo", emoji: "🐙", model: "platform-openrouter/z-ai/glm-5.2" };
 
@@ -152,5 +160,106 @@ describe("platformOpenAiEmbeddingMemorySearch", () => {
     expect(platformOpenAiEmbeddingsEnabled({ OPENAI_EMBEDDINGS_ENABLED: "1" })).toBe(true);
     expect(platformOpenAiEmbeddingsEnabled({ OPENAI_EMBEDDINGS_ENABLED: "false" })).toBe(false);
     expect(platformOpenAiEmbeddingsEnabled({})).toBe(false);
+  });
+});
+
+describe("composeBrokerUserMountConfig Shared tools.allow transition", () => {
+  function applyMergePatch(target: unknown, patch: unknown): unknown {
+    if (patch === null || typeof patch !== "object" || Array.isArray(patch)) return structuredClone(patch);
+    const base = target !== null && typeof target === "object" && !Array.isArray(target)
+      ? structuredClone(target as Record<string, unknown>)
+      : {};
+    for (const [key, value] of Object.entries(patch as Record<string, unknown>)) {
+      if (value === null) delete base[key];
+      else base[key] = applyMergePatch(base[key], value);
+    }
+    return base;
+  }
+
+  it("clears existing Shared tools.allow via allow: null for coach and project agents on restore without colliding with unmatched route", () => {
+    const slug = "lin";
+    const coachId = `octogee-${slug}-coach`;
+    const tideId = `octogee-${slug}-proj-tidemxi4ech7-coach`;
+    const harborId = `octogee-${slug}-proj-harbormxi4dfkx-coach`;
+    const current = {
+      agents: {
+        ownership: "explicit",
+        entries: {
+          [SAFE_DEFAULT_AGENT_ID]: reconcileSharedGatewayAgentEntry(SAFE_DEFAULT_AGENT_ID, {
+            name: "Unmatched Mattermost route",
+            workspace: `/home/node/.openclaw/workspace-${SAFE_DEFAULT_AGENT_ID}`,
+          }),
+          [coachId]: reconcileSharedGatewayAgentEntry(coachId, {
+            workspace: `/home/node/.openclaw/customers/${slug}`,
+          }),
+          [tideId]: reconcileSharedGatewayAgentEntry(tideId, {
+            workspace: `/home/node/.openclaw/customers/${slug}/projects/tidemxi4ech7`,
+          }),
+        },
+      },
+      bindings: [],
+      channels: { mattermost: { accounts: {} } },
+    };
+
+    const coachEntry = buildUserAgent({
+      uid: "uid-lin",
+      slug,
+      customerDir: `/home/node/.openclaw/customers/${slug}`,
+      agentDir: `/home/node/.openclaw/agents/${coachId}/agent`,
+      defaultAgent: DEFAULT_AGENT,
+      hostCode: "customer-restricted",
+    });
+    const projectEntries = buildProjectAgents({
+      slug,
+      customerDir: `/home/node/.openclaw/customers/${slug}`,
+      agentsDir: "/home/node/.openclaw/agents",
+      defaultAgent: DEFAULT_AGENT,
+      hostCode: "customer-restricted",
+      projectAgents: [
+        { projectId: "tidemxi4ech7", enabled: true, mmUserId: "mm-tide", token: "tok-tide" },
+        { projectId: "harbormxi4dfkx", enabled: true, mmUserId: "mm-harbor", token: "tok-harbor" },
+      ],
+    });
+
+    const { patch, replacePaths } = composeBrokerUserMountConfig(current, {
+      snapshot: { uid: "uid-lin", slug, gatewayId: "shared-a", status: "complete", byotActive: false } as never,
+      brokerSnapshot: { uid: "uid-lin", slug, gatewayId: "shared-a", status: "complete", channels: [], projects: [] } as never,
+      isolatedGateway: false,
+      evictionSlugs: [],
+      projectAgents: [],
+      identity: { name: "Octo", emoji: "🐙" },
+      defaultAgentModelDefaults: null,
+      agentEntry: coachEntry,
+      userAgentEntries: [coachEntry, ...projectEntries],
+      accountId: `${slug}-coach`,
+      accountEntry: { baseUrl: "http://mm", botToken: { source: "file", provider: "octogee-mattermost", id: `/${slug}-coach` }, threadSessionScope: "channel" },
+      projectAccounts: {},
+      bindings: [],
+      normalizeAccountEndpoints: false,
+    });
+
+    const entries = (patch as { agents: { entries: Record<string, Record<string, unknown>> } }).agents.entries;
+    expect((entries[coachId].tools as Record<string, unknown>).allow).toBeNull();
+    expect((entries[tideId].tools as Record<string, unknown>).allow).toBeNull();
+    expect(entries[harborId].tools as Record<string, unknown>).not.toHaveProperty("allow");
+    expect(replacePaths).toEqual(expect.arrayContaining([
+      `agents.entries.${coachId}.tools.allow`,
+      `agents.entries.${tideId}.tools.allow`,
+    ]));
+
+    const safeDefault = buildSafeDefaultAgent();
+    expect((safeDefault.tools as Record<string, unknown>).allow).toEqual([...SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS]);
+    expect(safeDefault.tools as Record<string, unknown>).not.toHaveProperty("alsoAllow");
+
+    const merged = applyMergePatch(current, patch) as {
+      agents: { entries: Record<string, { tools?: Record<string, unknown> }> };
+    };
+    for (const [id, entry] of Object.entries(merged.agents.entries)) {
+      if (!entry.tools) continue;
+      expect(
+        entry.tools.allow !== undefined && entry.tools.alsoAllow !== undefined,
+        `${id} must not have both allow and alsoAllow`,
+      ).toBe(false);
+    }
   });
 });

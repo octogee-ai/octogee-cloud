@@ -48,6 +48,7 @@ import {
   reconcilePlatformProjections,
 } from "./system-config-invariants.js";
 import {
+  SHARED_COACH_ALLOWED_TOOLS,
   USER_CODE_DENIED_TOOLS,
   reconcileIsolatedGatewayAgentEntry,
 } from "@octogee/core/system-config-invariants";
@@ -492,11 +493,17 @@ function liftHostCodeToolFences(tools: UnknownRecord | null): boolean {
     if (deny.list.length === 0) delete tools.deny;
     else tools.deny = deny.list;
   }
-  changed = deleteWhenExactly(tools, "exec", { mode: "deny" }) || changed;
-  changed = deleteWhenExactly(tools, "elevated", { enabled: false }) || changed;
-  changed = deleteWhenExactly(asRecord(tools.fs), "workspaceOnly", true) || changed;
+  const exactRemovals: Array<[UnknownRecord | null, string, unknown]> = [
+    [tools, "allow", [...SHARED_COACH_ALLOWED_TOOLS]],
+    [tools, "exec", { mode: "deny" }],
+    [tools, "elevated", { enabled: false }],
+    [asRecord(tools.fs), "workspaceOnly", true],
+    [asRecord(tools.sessions), "visibility", "self"],
+  ];
+  for (const [target, key, expected] of exactRemovals) {
+    if (deleteWhenExactly(target, key, expected)) changed = true;
+  }
   deleteWhenEmpty(tools, "fs");
-  changed = deleteWhenExactly(asRecord(tools.sessions), "visibility", "self") || changed;
   deleteWhenEmpty(tools, "sessions");
   const subagentTools = asRecord(asRecord(tools.subagents)?.tools);
   const subagentDeny = withoutTools(subagentTools?.deny, ["exec", "process"]);
@@ -657,6 +664,18 @@ function isolatedBrowserExplicitlyDisabled(config: UnknownRecord): boolean {
     stringListIncludes(tools?.deny, "browser");
 }
 
+function ensureIsolatedBrowserToolAllow(config: UnknownRecord): boolean {
+  const tools = asRecord(config.tools) ?? {};
+  if (!asRecord(config.tools)) config.tools = tools;
+  if (!Array.isArray(tools.allow)) return addStringListItem(tools, "alsoAllow", "browser");
+  let changed = addStringListItem(tools, "allow", "browser");
+  if (Object.prototype.hasOwnProperty.call(tools, "alsoAllow")) {
+    delete tools.alsoAllow;
+    changed = true;
+  }
+  return changed;
+}
+
 function enableIsolatedBrowser(config: UnknownRecord): boolean {
   if (isolatedBrowserExplicitlyDisabled(config)) return false;
   let changed = false;
@@ -673,9 +692,7 @@ function enableIsolatedBrowser(config: UnknownRecord): boolean {
     }
   }
 
-  const tools = asRecord(config.tools) ?? {};
-  if (!asRecord(config.tools)) config.tools = tools;
-  changed = addStringListItem(tools, "alsoAllow", "browser") || changed;
+  changed = ensureIsolatedBrowserToolAllow(config) || changed;
 
   const plugins = asRecord(config.plugins) ?? {};
   if (!asRecord(config.plugins)) config.plugins = plugins;

@@ -1634,7 +1634,8 @@ type BrokerUserMountConfig = {
 
 function brokerUserMountReplacePaths(current: unknown, { snapshot, isolatedGateway, evictionSlugs }: BrokerUserMountConfig): string[] {
   return [...new Set([
-    ...[snapshot.slug, ...evictionSlugs].flatMap(slug => userConfigAgentRosterReplacePaths(current, slug)),
+    ...userConfigAgentRosterReplacePaths(current, snapshot.slug, [SAFE_DEFAULT_AGENT_ID]),
+    ...evictionSlugs.flatMap(slug => userConfigAgentRosterReplacePaths(current, slug)),
     ...(isolatedGateway ? [] : [PLATFORM_MODEL_POLICY_ALLOW_PATH]),
     ...(!isolatedGateway && !userModelCredentialsActive(snapshot) ? userSecurityProjectionReplacePaths(current) : []),
   ])];

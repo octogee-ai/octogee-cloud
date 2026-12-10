@@ -88,13 +88,20 @@ async function retainFreshRestoreMarker(marker: string, target: unknown, missing
   }
 }
 
+function sortAgentAnchorsById<T extends { agentId: string }>(anchors: readonly T[]): T[] {
+  return [...anchors].sort((left, right) => {
+    if (left.agentId === right.agentId) return 0;
+    return left.agentId < right.agentId ? -1 : 1;
+  });
+}
+
 function assertBrokerStoreCustody(
   observed: Awaited<ReturnType<FleetBrokerClient["readAgentAnchors"]>>,
   local: Awaited<ReturnType<typeof readLocalAgentAnchors>>, missing: readonly boolean[],
 ): asserts observed is typeof observed & { sourceAnchorFingerprints: string[] } {
   if (!observed.freshRuntimeStoreState || !Array.isArray(observed.sourceAnchorFingerprints) ||
       (observed.freshRuntimeStoreState === "new" && local.length !== 0) ||
-      (observed.freshRuntimeStoreState === "bound" && !isDeepStrictEqual(local, observed.anchors)) ||
+      (observed.freshRuntimeStoreState === "bound" && !isDeepStrictEqual(sortAgentAnchorsById(local), sortAgentAnchorsById(observed.anchors))) ||
       (observed.freshRuntimeStoreState !== "bound" && observed.anchors.length !== 0) ||
       missing.filter(value => !value).length !== local.length) {
     throw new Error("Fresh runtime store roster or custody changed");

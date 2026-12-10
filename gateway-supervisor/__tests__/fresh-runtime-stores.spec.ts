@@ -82,6 +82,52 @@ describe("fresh runtime Native store preparation", () => {
       expect(f.input.broker.reportAgentAnchors).not.toHaveBeenCalled();
     } finally { await f.cleanup(); }
   });
+
+  it("refuses bound retry when local anchor files were evicted (local empty while broker reports bound)", async () => {
+    const f = await fixture();
+    const boundAnchor = {
+      agentId,
+      storeId: "11111111-2222-4333-8444-555555555555",
+      schema: "octogee_agent_50d13ddce8e741fb",
+    };
+    try {
+      await prepareFreshRuntimeUserAgentAnchors(f.input);
+      f.readAgentAnchors.mockResolvedValueOnce({
+        ...await f.readAgentAnchors(),
+        freshRuntimeStoreState: "bound",
+        anchors: [boundAnchor],
+      });
+      await expect(prepareFreshRuntimeUserAgentAnchors(f.input)).rejects.toThrow("Fresh runtime store roster or custody changed");
+    } finally { await f.cleanup(); }
+  });
+
+  it("accepts bound retry regardless of broker anchor array ordering when local anchors match", async () => {
+    const f = await fixture();
+    const projectAgent = "octogee-alice-proj-app-coach";
+    const boundCoach = {
+      agentId,
+      storeId: "11111111-2222-4333-8444-555555555555",
+      schema: "octogee_agent_1111111122224333",
+    };
+    const boundProject = {
+      agentId: projectAgent,
+      storeId: "22222222-3333-4444-8555-666666666666",
+      schema: "octogee_agent_2222222233334444",
+    };
+    try {
+      await prepareFreshRuntimeUserAgentAnchors({ ...f.input, agentIds: [agentId, projectAgent] });
+      await publishAnchor(agentStorePath(f.stateDir, agentId), boundCoach);
+      await publishAnchor(agentStorePath(f.stateDir, projectAgent), boundProject);
+      f.readAgentAnchors.mockResolvedValueOnce({
+        ...await f.readAgentAnchors(),
+        freshRuntimeStoreState: "bound",
+        anchors: [boundProject, boundCoach],
+      });
+      // Passes assertBrokerStoreCustody (reaches PG verification, which fails without live PG instead of custody mismatch).
+      await expect(prepareFreshRuntimeUserAgentAnchors({ ...f.input, agentIds: [agentId, projectAgent] }))
+        .rejects.not.toThrow("Fresh runtime store roster or custody changed");
+    } finally { await f.cleanup(); }
+  });
 });
 
 

@@ -29,6 +29,14 @@ import {
   staleProjectAgentAccountNulls,
 } from "./apply-config-patch.js";
 import { OpenclawWireError, type ConfigGetResult, type GatewayRpcClient } from "./gateway-rpc.js";
+import {
+  PROJECT_AGENT_ALLOWED_TOOLS,
+  SHARED_COACH_ALLOWED_TOOLS,
+  SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS,
+  USER_WORKFLOW_TOOLS,
+  reconcileIsolatedGatewayAgentEntry,
+  reconcileSharedGatewayAgentEntry,
+} from "./system-config-invariants.js";
 
 type ConfigPatchFn = GatewayRpcClient["configPatch"];
 
@@ -1513,6 +1521,224 @@ describe("userAgentRosterPatch", () => {
       "channels.mattermost.accounts.alice-proj-orbit.groupAllowFrom",
       "channels.mattermost.accounts.alice-proj-old.allowBots",
     ]);
+  });
+
+  function applyRfc7396MergePatch(target: unknown, patch: unknown): unknown {
+    if (patch === null || typeof patch !== "object" || Array.isArray(patch)) return structuredClone(patch);
+    const base = target !== null && typeof target === "object" && !Array.isArray(target)
+      ? structuredClone(target as Record<string, unknown>)
+      : {};
+    for (const [key, value] of Object.entries(patch as Record<string, unknown>)) {
+      if (value === null) {
+        delete base[key];
+      } else {
+        base[key] = applyRfc7396MergePatch(base[key], value);
+      }
+    }
+    return base;
+  }
+
+  function assertNoToolsAllowAlsoAllowConflict(config: {
+    tools?: Record<string, unknown>;
+    agents?: { entries?: Record<string, Record<string, unknown>>; list?: Array<Record<string, unknown>> };
+  }): void {
+    const scopes: Array<[string, unknown]> = [["tools", config.tools]];
+    for (const [id, entry] of Object.entries(config.agents?.entries ?? {})) {
+      scopes.push([`agents.entries.${id}.tools`, entry.tools]);
+    }
+    for (const entry of config.agents?.list ?? []) {
+      scopes.push([`agents.list[${String(entry.id)}].tools`, entry.tools]);
+    }
+    for (const [scope, tools] of scopes) {
+      if (!tools || typeof tools !== "object" || Array.isArray(tools)) continue;
+      const record = tools as Record<string, unknown>;
+      expect(
+        record.allow !== undefined && record.alsoAllow !== undefined,
+        `${scope} must not set both allow and alsoAllow`,
+      ).toBe(false);
+    }
+  }
+
+  it("emits allow: null in agents.entries patches when alsoAllow replaces existing Shared tools.allow", () => {
+    const coachId = "octogee-lin-coach";
+    const existingProjectId = "octogee-lin-proj-tidemxi4ech7-coach";
+    const restoredProjectId = "octogee-lin-proj-harbormxi4dfkx-coach";
+    const current = {
+      agents: {
+        entries: {
+          [coachId]: reconcileSharedGatewayAgentEntry(coachId, { workspace: "/customers/lin" }),
+          [existingProjectId]: reconcileSharedGatewayAgentEntry(existingProjectId, { workspace: "/customers/lin/projects/tidemxi4ech7" }),
+        },
+      },
+    };
+
+    const patch = userAgentRosterPatch(current, "lin", [
+      {
+        id: coachId,
+        workspace: "/customers/lin",
+        tools: { profile: "coding", alsoAllow: [...USER_WORKFLOW_TOOLS], fs: { workspaceOnly: true } },
+      },
+      {
+        id: existingProjectId,
+        workspace: "/customers/lin/projects/tidemxi4ech7",
+        tools: { profile: "minimal", alsoAllow: [...PROJECT_AGENT_ALLOWED_TOOLS], fs: { workspaceOnly: true } },
+      },
+      {
+        id: restoredProjectId,
+        workspace: "/customers/lin/projects/harbormxi4dfkx",
+        tools: { profile: "minimal", alsoAllow: [...PROJECT_AGENT_ALLOWED_TOOLS], fs: { workspaceOnly: true } },
+      },
+    ]) as { entries: Record<string, Record<string, unknown>> };
+
+    expect((patch.entries[coachId].tools as Record<string, unknown>).allow).toBeNull();
+    expect((patch.entries[existingProjectId].tools as Record<string, unknown>).allow).toBeNull();
+    expect(patch.entries[restoredProjectId].tools as Record<string, unknown>).not.toHaveProperty("allow");
+
+    const replacePaths = userConfigAgentRosterReplacePaths(current, "lin");
+    expect(replacePaths).toEqual(expect.arrayContaining([
+      `agents.entries.${coachId}.tools.allow`,
+      `agents.entries.${existingProjectId}.tools.allow`,
+    ]));
+
+    const merged = applyRfc7396MergePatch(current, { agents: patch }) as {
+      agents: { entries: Record<string, Record<string, unknown>> };
+    };
+    assertNoToolsAllowAlsoAllowConflict(merged);
+    expect((merged.agents.entries[coachId].tools as Record<string, unknown>).allow).toBeUndefined();
+    expect((merged.agents.entries[coachId].tools as Record<string, unknown>).alsoAllow).toEqual([...USER_WORKFLOW_TOOLS]);
+    expect((merged.agents.entries[existingProjectId].tools as Record<string, unknown>).allow).toBeUndefined();
+    expect((merged.agents.entries[existingProjectId].tools as Record<string, unknown>).alsoAllow).toEqual([...PROJECT_AGENT_ALLOWED_TOOLS]);
+  });
+
+  it("emits alsoAllow: null and profile: null symmetrically when Shared tools.allow replaces alsoAllow in agents.entries", () => {
+    const coachId = "octogee-lin-coach";
+    const projectId = "octogee-lin-proj-tide-coach";
+    const unmatchedId = "octogee-unmatched-route";
+    const current = {
+      agents: {
+        entries: {
+          [coachId]: {
+            workspace: "/customers/lin",
+            tools: { profile: "coding", alsoAllow: [...USER_WORKFLOW_TOOLS], fs: { workspaceOnly: true } },
+          },
+          [projectId]: {
+            workspace: "/customers/lin/projects/tide",
+            tools: { profile: "minimal", alsoAllow: [...PROJECT_AGENT_ALLOWED_TOOLS], fs: { workspaceOnly: true } },
+          },
+          [unmatchedId]: {
+            workspace: "/home/node/.openclaw/workspace-octogee-unmatched-route",
+            tools: { profile: "minimal", alsoAllow: [], fs: { workspaceOnly: true } },
+          },
+        },
+      },
+    };
+
+    const patch = userAgentRosterPatch(current, "lin", [
+      reconcileSharedGatewayAgentEntry(coachId, { id: coachId, workspace: "/customers/lin" }),
+      reconcileSharedGatewayAgentEntry(projectId, { id: projectId, workspace: "/customers/lin/projects/tide" }),
+      reconcileSharedGatewayAgentEntry(unmatchedId, { id: unmatchedId, workspace: "/home/node/.openclaw/workspace-octogee-unmatched-route" }),
+    ]) as { entries: Record<string, Record<string, unknown>> };
+
+    expect(patch.entries[coachId].tools).toMatchObject({
+      allow: [...SHARED_COACH_ALLOWED_TOOLS],
+      alsoAllow: null,
+      profile: null,
+    });
+    expect(patch.entries[projectId].tools).toMatchObject({
+      allow: [...PROJECT_AGENT_ALLOWED_TOOLS],
+      alsoAllow: null,
+      profile: null,
+    });
+    expect(patch.entries[unmatchedId].tools).toMatchObject({
+      profile: "minimal",
+      allow: [...SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS],
+      alsoAllow: null,
+    });
+
+    const replacePaths = userConfigAgentRosterReplacePaths(current, "lin", [unmatchedId]);
+    expect(replacePaths).toEqual(expect.arrayContaining([
+      `agents.entries.${coachId}.tools.alsoAllow`,
+      `agents.entries.${projectId}.tools.alsoAllow`,
+      `agents.entries.${unmatchedId}.tools.alsoAllow`,
+    ]));
+
+    const merged = applyRfc7396MergePatch(current, { agents: patch }) as {
+      agents: { entries: Record<string, Record<string, unknown>> };
+    };
+    assertNoToolsAllowAlsoAllowConflict(merged);
+    expect(merged.agents.entries[coachId].tools).not.toHaveProperty("alsoAllow");
+    expect(merged.agents.entries[coachId].tools).not.toHaveProperty("profile");
+    expect((merged.agents.entries[coachId].tools as Record<string, unknown>).allow).toEqual([...SHARED_COACH_ALLOWED_TOOLS]);
+    expect(merged.agents.entries[projectId].tools).not.toHaveProperty("alsoAllow");
+    expect(merged.agents.entries[projectId].tools).not.toHaveProperty("profile");
+    expect((merged.agents.entries[projectId].tools as Record<string, unknown>).allow).toEqual([...PROJECT_AGENT_ALLOWED_TOOLS]);
+    expect((merged.agents.entries[unmatchedId].tools as Record<string, unknown>).profile).toBe("minimal");
+    expect(merged.agents.entries[unmatchedId].tools).not.toHaveProperty("alsoAllow");
+  });
+
+  it("never emits null tombstones inside agents.list array elements and survives Shared -> Isolated -> Shared -> project restore round-trip", () => {
+    const coachId = "octogee-lin-coach";
+    const projectId = "octogee-lin-proj-tide-coach";
+    const listCurrent = {
+      agents: {
+        list: [reconcileSharedGatewayAgentEntry(coachId, { id: coachId })],
+      },
+    };
+    const listPatch = userAgentRosterPatch(listCurrent, "lin", [
+      { id: coachId, tools: { profile: "coding", alsoAllow: [...USER_WORKFLOW_TOOLS] } },
+    ]) as { list: Array<Record<string, unknown>> };
+    expect(listPatch.list[0].tools).not.toHaveProperty("allow");
+
+    // Full Shared -> Isolated -> Shared return -> project restore -> 2nd Isolated round-trip on agents.entries
+    let sharedConfig: { agents: { entries: Record<string, Record<string, unknown>> } } = {
+      agents: {
+        entries: {
+          [coachId]: reconcileSharedGatewayAgentEntry(coachId, { workspace: "/customers/lin" }),
+          [projectId]: reconcileSharedGatewayAgentEntry(projectId, { workspace: "/customers/lin/projects/tide" }),
+        },
+      },
+    };
+    assertNoToolsAllowAlsoAllowConflict(sharedConfig);
+
+    // 1. Shared -> Isolated
+    const isolatedConfig: { agents: { entries: Record<string, Record<string, unknown>> } } = {
+      agents: {
+        entries: {
+          [coachId]: reconcileIsolatedGatewayAgentEntry(coachId, sharedConfig.agents.entries[coachId]),
+          [projectId]: reconcileIsolatedGatewayAgentEntry(projectId, sharedConfig.agents.entries[projectId]),
+        },
+      },
+    };
+    expect(isolatedConfig.agents.entries[coachId]).not.toHaveProperty("tools");
+    assertNoToolsAllowAlsoAllowConflict(isolatedConfig);
+
+    // 2. Isolated -> Shared return (activation manifest)
+    const returnPatch = userAgentRosterPatch(sharedConfig, "lin", [
+      reconcileSharedGatewayAgentEntry(coachId, { id: coachId, ...isolatedConfig.agents.entries[coachId] }),
+      reconcileSharedGatewayAgentEntry(projectId, { id: projectId, ...isolatedConfig.agents.entries[projectId] }),
+    ]);
+    sharedConfig = applyRfc7396MergePatch(sharedConfig, { agents: returnPatch }) as typeof sharedConfig;
+    assertNoToolsAllowAlsoAllowConflict(sharedConfig);
+
+    // 3. Restore archived project on Shared via supervisor reconcile (alsoAllow tools)
+    const restorePatch = userAgentRosterPatch(sharedConfig, "lin", [
+      { id: coachId, workspace: "/customers/lin", tools: { profile: "coding", alsoAllow: [...USER_WORKFLOW_TOOLS] } },
+      { id: projectId, workspace: "/customers/lin/projects/tide", tools: { profile: "minimal", alsoAllow: [...PROJECT_AGENT_ALLOWED_TOOLS] } },
+      { id: "octogee-lin-proj-harbor-coach", workspace: "/customers/lin/projects/harbor", tools: { profile: "minimal", alsoAllow: [...PROJECT_AGENT_ALLOWED_TOOLS] } },
+    ]);
+    sharedConfig = applyRfc7396MergePatch(sharedConfig, { agents: restorePatch }) as typeof sharedConfig;
+    assertNoToolsAllowAlsoAllowConflict(sharedConfig);
+
+    // 4. Shared invariant re-reconcile (back to allow)
+    const reHardenedPatch = userAgentRosterPatch(sharedConfig, "lin", [
+      reconcileSharedGatewayAgentEntry(coachId, { id: coachId, ...sharedConfig.agents.entries[coachId] }),
+      reconcileSharedGatewayAgentEntry(projectId, { id: projectId, ...sharedConfig.agents.entries[projectId] }),
+      reconcileSharedGatewayAgentEntry("octogee-lin-proj-harbor-coach", { id: "octogee-lin-proj-harbor-coach", ...sharedConfig.agents.entries["octogee-lin-proj-harbor-coach"] }),
+    ]);
+    sharedConfig = applyRfc7396MergePatch(sharedConfig, { agents: reHardenedPatch }) as typeof sharedConfig;
+    assertNoToolsAllowAlsoAllowConflict(sharedConfig);
+    expect((sharedConfig.agents.entries[coachId].tools as Record<string, unknown>).allow).toEqual([...SHARED_COACH_ALLOWED_TOOLS]);
+    expect((sharedConfig.agents.entries[coachId].tools as Record<string, unknown>).alsoAllow).toBeUndefined();
   });
 });
 

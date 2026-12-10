@@ -16,7 +16,7 @@ export { durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durable
 import { readGatewayArtifactInStore } from "./gateway-live-release.js";
 import { parseScheduleCheckpoint, parseWorkspaceCheckpoint, unsettledUserFences } from "./gateway-schedule-checkpoint.js";
 import type {
-  FleetRegistryRecord, GatewayAssignment, GatewayRoot, OperationRecord, PlatformStateStore, PlatformStateTransaction, Stored, UserFenceName,
+  AgentStoreRecord, FleetRegistryRecord, GatewayAssignment, GatewayRoot, OperationRecord, PlatformStateStore, PlatformStateTransaction, Stored, UserFenceName,
 } from "./platform-state/index.js";
 
 const CONFIG_COMMIT = /^[a-f0-9]{40}$/;
@@ -1768,8 +1768,10 @@ export interface UncommittedFreshStoreCleanupPlan {
   oldTargetGatewayId: string;
   oldTargetPodUid: string;
   reservedAt: number;
+  boundAt?: number;
   agentStoreShardId: string;
   sourceSchemas: string[];
+  boundTargetSchemas?: string[];
 }
 
 export interface UncommittedFreshStoreCleanupOutcome {
@@ -1890,11 +1892,138 @@ function readRetargetSelection(op: Stored<OperationRecord>, toGatewayId: string)
   return { scope, sourcePodUid: sourcePod.uid as string, oldTargetPodUid: targetPod.uid as string };
 }
 
+const SAFE_PG_SCHEMA_NAME = /^[a-z_][a-z0-9_]{0,62}$/;
+
+interface BoundReceiptAnchor {
+  agentId: string;
+  storeId: string;
+  schema: string;
+}
+
 interface UncommittedFreshStoreReceipt {
   podUid: string;
   reservedAt: number;
   roster?: string[];
   sourceAnchors?: unknown[];
+  bound?: {
+    boundAt: number;
+    anchors: BoundReceiptAnchor[];
+    sourceAnchors: AgentStoreRecord[];
+  };
+}
+
+function agentStoreRecordKey(record: AgentStoreRecord): string {
+  if (record.kind === "agent") return record.agentId;
+  return record.kind === "gateway-state" ? "_gateway-state" : `_gateway-${record.family}`;
+}
+
+function parseBoundReceiptAnchor(value: unknown): BoundReceiptAnchor | null {
+  const row = recordObject(value);
+  if (
+    !row ||
+    !nonEmptyText(row.agentId) ||
+    !nonEmptyText(row.storeId) ||
+    !nonEmptyText(row.schema) ||
+    !SAFE_PG_SCHEMA_NAME.test(row.schema)
+  ) {
+    return null;
+  }
+  return { agentId: row.agentId, storeId: row.storeId, schema: row.schema };
+}
+
+function parseSourceReceiptCommon(row: Record<string, unknown>) {
+  if (
+    !nonEmptyText(row.storeId) ||
+    !nonEmptyText(row.schema) ||
+    !SAFE_PG_SCHEMA_NAME.test(row.schema) ||
+    (row.gatewayId !== null && !nonEmptyText(row.gatewayId))
+  ) {
+    return null;
+  }
+  const validGeneration = row.generation === null || (typeof row.generation === "number" && Number.isSafeInteger(row.generation));
+  const validEpoch = row.assignmentEpoch === null || (typeof row.assignmentEpoch === "number" && Number.isSafeInteger(row.assignmentEpoch));
+  if (!validGeneration || !validEpoch || typeof row.recordedAt !== "number" || !Number.isSafeInteger(row.recordedAt)) {
+    return null;
+  }
+  return {
+    storeId: row.storeId,
+    schema: row.schema,
+    gatewayId: row.gatewayId as string | null,
+    generation: row.generation as number | null,
+    assignmentEpoch: row.assignmentEpoch as number | null,
+    recordedAt: row.recordedAt,
+  };
+}
+
+function parseSourceReceiptAnchor(value: unknown): AgentStoreRecord | null {
+  const row = recordObject(value);
+  if (!row) return null;
+  const common = parseSourceReceiptCommon(row);
+  if (!common) return null;
+  if (row.kind === "agent" && nonEmptyText(row.agentId)) {
+    return { kind: "agent", agentId: row.agentId, ...common };
+  }
+  if (row.kind === "gateway-state") {
+    return { kind: "gateway-state", ...common };
+  }
+  if (row.kind === "auxiliary" && nonEmptyText(row.family)) {
+    return { kind: "auxiliary", family: row.family as Extract<AgentStoreRecord, { kind: "auxiliary" }>["family"], ...common };
+  }
+  return null;
+}
+
+function sortBoundAnchors(anchors: readonly BoundReceiptAnchor[]): BoundReceiptAnchor[] {
+  return [...anchors].sort((left, right) => {
+    if (left.agentId === right.agentId) return 0;
+    return left.agentId < right.agentId ? -1 : 1;
+  });
+}
+
+function readBoundFreshStoreReceipt(receipt: Record<string, unknown>): NonNullable<UncommittedFreshStoreReceipt["bound"]> {
+  requireRetarget(
+    validClaimStart(receipt.boundAt) && (receipt.boundAt as number) >= (receipt.reservedAt as number),
+    "Shared rebuild already bound fresh runtime stores with an invalid receipt",
+  );
+  const noUnsupportedAuxiliary = receipt.auxiliary === undefined || (Array.isArray(receipt.auxiliary) && receipt.auxiliary.length === 0);
+  requireRetarget(
+    (receipt.state === null || receipt.state === undefined) && noUnsupportedAuxiliary,
+    "Shared rebuild bound fresh runtime store receipt contains unsupported non-agent stores",
+  );
+  const hasRoster = Array.isArray(receipt.roster) && receipt.roster.length > 0 && receipt.roster.every(nonEmptyText);
+  const hasAnchors = Array.isArray(receipt.anchors) && receipt.anchors.length > 0;
+  const hasSources = Array.isArray(receipt.sourceAnchors) && receipt.sourceAnchors.length > 0;
+  requireRetarget(
+    hasRoster && hasAnchors && hasSources,
+    "Shared rebuild bound fresh runtime store receipt is missing roster, target anchors, or source anchors",
+  );
+  const parsedAnchors = (receipt.anchors as unknown[]).map(parseBoundReceiptAnchor);
+  requireRetarget(
+    parsedAnchors.every((anchor): anchor is BoundReceiptAnchor => anchor !== null),
+    "Shared rebuild bound fresh runtime store receipt has invalid target anchors",
+  );
+  const anchors = sortBoundAnchors(parsedAnchors as BoundReceiptAnchor[]);
+  const rosterSorted = [...(receipt.roster as string[])].sort();
+  const distinctAnchors =
+    new Set(anchors.map(anchor => anchor.agentId)).size === anchors.length &&
+    new Set(anchors.map(anchor => anchor.storeId)).size === anchors.length &&
+    new Set(anchors.map(anchor => anchor.schema)).size === anchors.length;
+  requireRetarget(
+    distinctAnchors && isDeepStrictEqual(anchors.map(anchor => anchor.agentId), rosterSorted),
+    "Shared rebuild bound fresh runtime store anchors do not match receipt roster",
+  );
+  const parsedSources = (receipt.sourceAnchors as unknown[]).map(parseSourceReceiptAnchor);
+  requireRetarget(
+    parsedSources.every((anchor): anchor is AgentStoreRecord => anchor !== null),
+    "Shared rebuild bound fresh runtime store receipt has invalid source anchors",
+  );
+  const sourceAnchors = parsedSources as AgentStoreRecord[];
+  const sourceSchemas = new Set(sourceAnchors.map(anchor => anchor.schema));
+  const sourceStoreIds = new Set(sourceAnchors.map(anchor => anchor.storeId));
+  requireRetarget(
+    anchors.every(anchor => !sourceSchemas.has(anchor.schema) && !sourceStoreIds.has(anchor.storeId)),
+    "Shared rebuild bound fresh runtime store anchors overlap source anchors",
+  );
+  return { boundAt: receipt.boundAt as number, anchors, sourceAnchors };
 }
 
 function readUncommittedFreshStoreReceipt(
@@ -1904,10 +2033,6 @@ function readUncommittedFreshStoreReceipt(
   if (rawReceipt === undefined) return undefined;
   const receipt = recordObject(rawReceipt);
   requireRetarget(receipt !== undefined, "Shared rebuild has a malformed fresh runtime store receipt");
-  requireRetarget(
-    receipt.boundAt === undefined && receipt.anchors === undefined && receipt.auxiliary === undefined && receipt.state === undefined,
-    "Shared rebuild already bound fresh runtime stores on the current target",
-  );
   requireRetarget(
     receipt.podUid === oldTargetPodUid && validClaimStart(receipt.reservedAt),
     "Shared rebuild fresh runtime store receipt does not match its current target",
@@ -1924,12 +2049,18 @@ function readUncommittedFreshStoreReceipt(
       "Shared rebuild fresh runtime store receipt has invalid source anchors",
     );
   }
-  return {
+  const hasBoundFields =
+    receipt.boundAt !== undefined ||
+    receipt.anchors !== undefined ||
+    receipt.auxiliary !== undefined ||
+    receipt.state !== undefined;
+  const base: UncommittedFreshStoreReceipt = {
     podUid: receipt.podUid as string,
     reservedAt: receipt.reservedAt as number,
     ...(receipt.roster !== undefined ? { roster: receipt.roster as string[] } : {}),
     ...(receipt.sourceAnchors !== undefined ? { sourceAnchors: receipt.sourceAnchors as unknown[] } : {}),
   };
+  return hasBoundFields ? { ...base, bound: readBoundFreshStoreReceipt(receipt) } : base;
 }
 
 function readRetargetDispatchedState(
@@ -1990,6 +2121,70 @@ function assertRetargetAssignmentsAndTransfer(
   return oldTargetAssignment!;
 }
 
+function resolveRetargetAgentStoreCustody(
+  agentStores: readonly Stored<AgentStoreRecord>[],
+  scope: ReturnType<typeof readAutomaticSharedSelection>,
+  roster: readonly string[],
+  reservedReceipt: UncommittedFreshStoreReceipt | undefined,
+): {
+  sourceSchemas: string[];
+  boundTargetSchemas?: string[];
+  restoreSourceAnchorsOnCommit?: AgentStoreRecord[];
+} {
+  const { fromGatewayId, toGatewayId: oldTargetGatewayId, expectedSourceEpoch } = scope;
+  const isUncommittedSourceStoreRow = (row: AgentStoreRecord) =>
+    row.gatewayId === fromGatewayId &&
+    (row.assignmentEpoch === null || row.assignmentEpoch <= expectedSourceEpoch) &&
+    (!(row.kind === "agent" && roster.includes(row.agentId)) ||
+      row.assignmentEpoch === null || row.assignmentEpoch === expectedSourceEpoch);
+  const currentInventory = agentStores.map(({ revision: _revision, ...record }) => record);
+  if (!reservedReceipt?.bound) {
+    requireRetarget(
+      agentStores.every(isUncommittedSourceStoreRow),
+      "Shared rebuild already has agent stores bound outside the source gateway",
+    );
+    if (reservedReceipt?.sourceAnchors !== undefined) {
+      requireRetarget(
+        isDeepStrictEqual(currentInventory, reservedReceipt.sourceAnchors),
+        "Shared rebuild agent store inventory changed after fresh runtime store reservation",
+      );
+    }
+    return { sourceSchemas: [...new Set(agentStores.map(row => row.schema))].sort() };
+  }
+  const { boundAt, anchors, sourceAnchors } = reservedReceipt.bound;
+  requireRetarget(
+    sourceAnchors.every(isUncommittedSourceStoreRow),
+    "Shared rebuild bound receipt source anchors do not belong exclusively to the source gateway",
+  );
+  const storesStillOnSource =
+    agentStores.every(isUncommittedSourceStoreRow) &&
+    isDeepStrictEqual(currentInventory, sourceAnchors);
+  const storesBoundPreCutoverOnOldTarget =
+    agentStores.length === anchors.length &&
+    agentStores.every(row =>
+      row.kind === "agent" &&
+      row.gatewayId === oldTargetGatewayId &&
+      row.assignmentEpoch === expectedSourceEpoch + 1 &&
+      row.recordedAt === boundAt) &&
+    isDeepStrictEqual(
+      sortBoundAnchors(agentStores.map(row => ({
+        agentId: (row as Extract<AgentStoreRecord, { kind: "agent" }>).agentId,
+        storeId: row.storeId,
+        schema: row.schema,
+      }))),
+      anchors,
+    );
+  requireRetarget(
+    storesStillOnSource || storesBoundPreCutoverOnOldTarget,
+    "Shared rebuild already has agent stores bound outside the source gateway",
+  );
+  return {
+    sourceSchemas: [...new Set(sourceAnchors.map(row => row.schema))].sort(),
+    boundTargetSchemas: [...new Set(anchors.map(anchor => anchor.schema))].sort(),
+    ...(storesBoundPreCutoverOnOldTarget ? { restoreSourceAnchorsOnCommit: sourceAnchors } : {}),
+  };
+}
+
 async function readRetargetCurrentCustody(
   tx: PlatformStateTransaction,
   scope: ReturnType<typeof readAutomaticSharedSelection>,
@@ -2028,24 +2223,12 @@ async function readRetargetCurrentCustody(
     throw new SharedRebuildRetargetRefused("Shared rebuild agent roster changed");
   }
   requireRetarget(isDeepStrictEqual(exclusion.excludedAgentIds, roster), "Shared rebuild confirmed source exclusion does not match current agent roster");
-  const allStoresUncommittedOnSource = agentStores.every(row =>
-    row.gatewayId === fromGatewayId &&
-    (row.assignmentEpoch === null || row.assignmentEpoch <= scope.expectedSourceEpoch) &&
-    (!(row.kind === "agent" && roster.includes(row.agentId)) ||
-      row.assignmentEpoch === null || row.assignmentEpoch === scope.expectedSourceEpoch));
-  requireRetarget(allStoresUncommittedOnSource, "Shared rebuild already has agent stores bound outside the source gateway");
   if (reservedReceipt?.roster !== undefined) {
     requireRetarget(isDeepStrictEqual(reservedReceipt.roster, roster), "Shared rebuild fresh runtime store receipt roster changed");
   }
-  if (reservedReceipt?.sourceAnchors !== undefined) {
-    const currentInventory = agentStores.map(({ revision: _revision, ...record }) => record);
-    requireRetarget(
-      isDeepStrictEqual(currentInventory, reservedReceipt.sourceAnchors),
-      "Shared rebuild agent store inventory changed after fresh runtime store reservation",
-    );
-  }
+  const storeCustody = resolveRetargetAgentStoreCustody(agentStores, scope, roster, reservedReceipt);
   const oldTargetAssignment = assertRetargetAssignmentsAndTransfer(scope, assignments, transfer, saved.savedAt, oldTargetRuntime);
-  return { user, oldRestoreFence, oldTargetAssignment, agentStores };
+  return { user, oldRestoreFence, oldTargetAssignment, agentStores, ...storeCustody };
 }
 
 function retargetHeartbeatReady(runtime: FleetRegistryRecord, liveRelease: number | null, slug: string, now: number): boolean {
@@ -2132,9 +2315,10 @@ export async function retargetParkedSharedRebuild(
   const { scope, sourcePodUid, oldTargetPodUid } = readRetargetSelection(op, toGatewayId);
   const dispatched = readRetargetDispatchedState(op, scope, sourcePodUid, oldTargetPodUid);
   const { saved, reservedReceipt } = dispatched;
-  const { user, oldRestoreFence, oldTargetAssignment, agentStores } = await readRetargetCurrentCustody(
-    tx, scope, dispatched,
-  );
+  const {
+    user, oldRestoreFence, oldTargetAssignment, agentStores,
+    sourceSchemas, boundTargetSchemas, restoreSourceAnchorsOnCommit,
+  } = await readRetargetCurrentCustody(tx, scope, dispatched);
   const { agentStoreShardId, targetRelease, plannedSharedRestore } = await resolveRetargetDestination(tx, {
     fromGatewayId: scope.fromGatewayId, oldTargetGatewayId: scope.toGatewayId, toGatewayId,
     user, slug: scope.slug, sourcePodUid, oldTargetPodUid, sourceRelease: scope.sourceRelease, now,
@@ -2144,8 +2328,10 @@ export async function retargetParkedSharedRebuild(
         oldTargetGatewayId: scope.toGatewayId,
         oldTargetPodUid: reservedReceipt.podUid,
         reservedAt: reservedReceipt.reservedAt,
+        ...(reservedReceipt.bound ? { boundAt: reservedReceipt.bound.boundAt } : {}),
         agentStoreShardId,
-        sourceSchemas: [...new Set(agentStores.map(row => row.schema))].sort(),
+        sourceSchemas,
+        ...(boundTargetSchemas ? { boundTargetSchemas } : {}),
       }
     : undefined;
   const plan: SharedRebuildRetargetPlan = {
@@ -2191,6 +2377,14 @@ export async function retargetParkedSharedRebuild(
     epoch: scope.expectedSourceEpoch + 1,
     state: ["migrating"],
   });
+  if (restoreSourceAnchorsOnCommit) {
+    for (const row of agentStores) {
+      await tx.users.agentStores.delete(scope.uid, agentStoreRecordKey(row));
+    }
+    for (const sourceRow of restoreSourceAnchorsOnCommit) {
+      await tx.users.agentStores.put(scope.uid, sourceRow);
+    }
+  }
   await tx.users.records.setFence(scope.uid, "restoreFence", { clear: true }, oldRestoreFence);
   await tx.users.scheduleTransfers.patch(scope.uid, `mig-${op.id}`, { targetGatewayId: toGatewayId });
   await tx.journal.operations.patch(op.id, {
