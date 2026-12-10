@@ -29,6 +29,7 @@ projectSlugs: string[];
   adminChannelId: string | null;
   
   currentGatewayId: string | null;
+  agentStoreShardId?: string;
   credentialSecretNames: string[];
   projectAgentMmUserIds: string[];
   projectAgentCredentialDocPaths: string[];

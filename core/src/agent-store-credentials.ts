@@ -1,10 +1,30 @@
 export type { HeldSharedDatabaseBarrier, HeldSharedDatabaseBinding, HeldSharedDatabaseWriterScope } from "./held-return-database-barrier.js";
-import { heldReturnDatabaseBarrier, heldSharedDatabaseBarrier, type CredentialLockSubjects } from "./held-return-database-barrier.js";
+import { heldReturnDatabaseBarrier, heldSharedDatabaseBarrier, type CredentialLockSubjects, type HeldReturnDatabaseBarrier, type HeldSharedDatabaseBarrier } from "./held-return-database-barrier.js";
 export type { HeldDatabaseWriterBinding, HeldDatabaseWriterScope } from "./held-return-database-barrier.js";
 import { assertTrustedAgentStoreRoutines, assertTrustedAgentStoreViews } from "./agent-store-routines.js";
+import { assertSameAgentStoreCell, effectiveAgentStoreShardId, type AgentStoreCellRegistry } from "./agent-store-cells.js";
 import { createHash } from "node:crypto";
 import pg, { type PoolClient } from "pg";
 import { agentIdBelongsToSlug } from "@octogee/shared/types/agent-models";
+
+export type AgentStoreAdminSource = string | AgentStoreCellRegistry;
+
+function resolveCellAdminDsn(source: AgentStoreAdminSource, shardId?: string | null): string {
+  return typeof source === "string" ? source : source.resolveAdminDsn(shardId);
+}
+
+function cacheByCell<T>(registry: AgentStoreCellRegistry, build: (shardId: string) => T): (shardId?: string | null) => T {
+  const entries = new Map<string, T>();
+  return (shardId?: string | null) => {
+    const key = effectiveAgentStoreShardId(shardId, registry.cellIds);
+    let existing = entries.get(key);
+    if (!existing) {
+      existing = build(key);
+      entries.set(key, existing);
+    }
+    return existing;
+  };
+}
 
 const identifier = pg.escapeIdentifier;
 const literal = pg.escapeLiteral;
@@ -90,7 +110,8 @@ export interface AgentStoreGatewayIdentity {
   gatewayId: string;
   gatewayClass: "shared" | "isolated";
   token: string;
-  user?: { uid: string; slug: string };
+  agentStoreShardId?: string | null;
+  user?: { uid: string; slug: string; agentStoreShardId?: string | null };
 }
 
 type SchemaRelation = { oid: string; relname: string; relkind: string; seqcache: string | null };
@@ -236,7 +257,30 @@ async function grantGatewayOwner(client: PoolClient, login: string, owner: strin
   await client.query(`GRANT ${identifier(owner)} TO ${identifier(login)}`);
 }
 
-export function createAgentStoreCredentialProvisioner(adminDsn: string, clientDsn: string) {
+function assertGatewayIdentityCell(identity: AgentStoreGatewayIdentity): void {
+  if (!identity.user || (identity.user.agentStoreShardId === undefined && identity.agentStoreShardId === undefined)) return;
+  assertSameAgentStoreCell({
+    uid: identity.user.uid,
+    userShardId: identity.user.agentStoreShardId,
+    targetGatewayId: identity.gatewayId,
+    targetShardId: identity.agentStoreShardId,
+  });
+}
+
+function assertTransferIdentityCell(
+  user: { uid: string; agentStoreShardId?: string | null },
+  target: AgentStoreOwnershipTarget,
+): void {
+  if (user.agentStoreShardId === undefined && target.agentStoreShardId === undefined) return;
+  assertSameAgentStoreCell({
+    uid: user.uid,
+    userShardId: user.agentStoreShardId,
+    targetGatewayId: target.gatewayId,
+    targetShardId: target.agentStoreShardId,
+  });
+}
+
+function createSingleCellCredentialProvisioner(adminDsn: string, clientDsn: string) {
   const clientUrl = new URL(clientDsn);
   const adminUrl = new URL(adminDsn);
   if (clientUrl.pathname !== adminUrl.pathname || !clientUrl.pathname.slice(1)) {
@@ -249,6 +293,7 @@ export function createAgentStoreCredentialProvisioner(adminDsn: string, clientDs
     if (!identity.gatewayId || !identity.token || (identity.user && (!identity.user.uid || !identity.user.slug))) {
       throw new Error("Agent-store credentials require a complete Gateway identity");
     }
+    assertGatewayIdentityCell(identity);
     const login = roleFor("gateway", `${scope}:${identity.gatewayId}`);
     const unclaimedRole = roleFor("unclaimed", `${scope}:${identity.gatewayId}`);
     const sharedOwner = !identity.user && identity.gatewayClass === "shared";
@@ -284,6 +329,38 @@ export function createAgentStoreCredentialProvisioner(adminDsn: string, clientDs
       await client.query("ROLLBACK");
       throw error;
     } finally { client.release(); }
+  };
+}
+
+export function createAgentStoreCredentialProvisioner(
+  cells: AgentStoreCellRegistry,
+): (identity: AgentStoreGatewayIdentity, assertCurrent: () => Promise<void>) => Promise<string>;
+export function createAgentStoreCredentialProvisioner(
+  adminDsn: string,
+  clientDsn: string,
+): (identity: AgentStoreGatewayIdentity, assertCurrent: () => Promise<void>) => Promise<string>;
+export function createAgentStoreCredentialProvisioner(
+  adminOrCells: AgentStoreAdminSource,
+  clientDsn?: string,
+) {
+  if (typeof adminOrCells === "string") {
+    if (!clientDsn) throw new Error("Agent-store credential provisioning requires a Gateway client URL");
+    return createSingleCellCredentialProvisioner(adminOrCells, clientDsn);
+  }
+  const byCell = cacheByCell(adminOrCells, shardId =>
+    createSingleCellCredentialProvisioner(adminOrCells.resolveAdminDsn(shardId), adminOrCells.resolveClientDsn(shardId)),
+  );
+  return async (identity: AgentStoreGatewayIdentity, assertCurrent: () => Promise<void>): Promise<string> => {
+    const shardId = identity.user
+      ? assertSameAgentStoreCell({
+          uid: identity.user.uid,
+          userShardId: identity.user.agentStoreShardId,
+          targetGatewayId: identity.gatewayId,
+          targetShardId: identity.agentStoreShardId ?? identity.user.agentStoreShardId,
+          configuredCellIds: adminOrCells.cellIds,
+        })
+      : effectiveAgentStoreShardId(identity.agentStoreShardId, adminOrCells.cellIds);
+    return byCell(shardId)(identity, assertCurrent);
   };
 }
 
@@ -346,7 +423,7 @@ SELECT
   EXISTS (SELECT FROM pg_stat_activity JOIN roles ON pg_stat_activity.usesysid = roles.target) AS target_sessions
 `;
 
-export function createHeldReturnStoreCustodyVerifier(adminDsn: string, options?: {
+function createSingleCellHeldReturnStoreCustodyVerifier(adminDsn: string, options?: {
   serializeCredentialChanges?: boolean;
   targetState?: "retired";
 }) {
@@ -356,7 +433,7 @@ export function createHeldReturnStoreCustodyVerifier(adminDsn: string, options?:
   if (!scope) throw new Error("Held Native return store verification requires a database");
   const pool = new pg.Pool({ connectionString: adminDsn, max: 1, connectionTimeoutMillis: 10_000, statement_timeout: 5_000, allowExitOnIdle: true });
   pool.on("error", error => console.error("Held Native return store connection failed", error.message));
-  return async (input: { uid: string; sourceGatewayId: string; targetGatewayId: string; schemas: string[] }): Promise<void> => {
+  return async (input: { uid: string; sourceGatewayId: string; targetGatewayId: string; schemas: string[]; agentStoreShardId?: string | null }): Promise<void> => {
     const { uid, sourceGatewayId, targetGatewayId, schemas } = input;
     if (!uid || !sourceGatewayId || !targetGatewayId || sourceGatewayId === targetGatewayId ||
         !schemas.length || new Set(schemas).size !== schemas.length || schemas.some(schema => !schema)) {
@@ -373,6 +450,20 @@ export function createHeldReturnStoreCustodyVerifier(adminDsn: string, options?:
       throw new Error("Held Native return agent-store source custody or destination exclusion is unavailable");
     }
   };
+}
+
+export function createHeldReturnStoreCustodyVerifier(adminOrCells: AgentStoreAdminSource, options?: {
+  serializeCredentialChanges?: boolean;
+  targetState?: "retired";
+}) {
+  if (typeof adminOrCells === "string") {
+    return createSingleCellHeldReturnStoreCustodyVerifier(adminOrCells, options);
+  }
+  const byCell = cacheByCell(adminOrCells, shardId =>
+    createSingleCellHeldReturnStoreCustodyVerifier(adminOrCells.resolveAdminDsn(shardId), options),
+  );
+  return (input: { uid: string; sourceGatewayId: string; targetGatewayId: string; schemas: string[]; agentStoreShardId?: string | null }): Promise<void> =>
+    byCell(input.agentStoreShardId)(input);
 }
 
 type HeldStoreCustody = { found: number; source_owns: boolean; target_grants: boolean; target_locks: boolean; target_sessions: boolean };
@@ -398,12 +489,12 @@ async function readHeldReturnStoreCustody(
   finally { client.release(); }
 }
 
-export function createAgentStoreCredentialRevoker(adminDsn: string) {
+function createSingleCellCredentialRevoker(adminDsn: string) {
   const scope = decodeURIComponent(new URL(adminDsn).pathname.slice(1));
   if (!scope) throw new Error("Agent-store credential retirement requires a database");
   const pool = new pg.Pool({ connectionString: adminDsn, max: 2, connectionTimeoutMillis: 10_000, allowExitOnIdle: true });
   pool.on("error", error => console.error("Agent-store credential retirement connection failed", error.message));
-  return async (gatewayId: string, assertCurrent: () => Promise<void>): Promise<void> => {
+  return async (gatewayId: string, assertCurrent: () => Promise<void>, _options?: { agentStoreShardId?: string | null }): Promise<void> => {
     if (!gatewayId) throw new Error("Agent-store credential retirement requires a Gateway identity");
     const login = roleFor("gateway", `${scope}:${gatewayId}`);
     const slotRole = sharedSlotRoleFor(scope, gatewayId);
@@ -430,6 +521,17 @@ export function createAgentStoreCredentialRevoker(adminDsn: string) {
   };
 }
 
+export function createAgentStoreCredentialRevoker(adminOrCells: AgentStoreAdminSource) {
+  if (typeof adminOrCells === "string") {
+    return createSingleCellCredentialRevoker(adminOrCells);
+  }
+  const byCell = cacheByCell(adminOrCells, shardId =>
+    createSingleCellCredentialRevoker(adminOrCells.resolveAdminDsn(shardId)),
+  );
+  return (gatewayId: string, assertCurrent: () => Promise<void>, options?: { agentStoreShardId?: string | null }): Promise<void> =>
+    byCell(options?.agentStoreShardId)(gatewayId, assertCurrent, options);
+}
+
 const GATEWAY_SESSION_DRAIN_TIMEOUT_MS = 5_000;
 const OTHER_SESSIONS_OF_ROLE = "FROM pg_stat_activity WHERE usesysid = $1 AND pid <> pg_backend_pid()";
 
@@ -453,12 +555,12 @@ async function terminateGatewaySessions(client: PoolClient, gatewayId: string, l
   }
 }
 
-export function createAgentStoreCredentialRetirementVerifier(adminDsn: string) {
+function createSingleCellCredentialRetirementVerifier(adminDsn: string) {
   const scope = decodeURIComponent(new URL(adminDsn).pathname.slice(1));
   if (!scope) throw new Error("Agent-store retirement verification requires a database");
   const pool = new pg.Pool({ connectionString: adminDsn, max: 2, connectionTimeoutMillis: 10_000, query_timeout: 5_000, allowExitOnIdle: true });
   pool.on("error", error => console.error("Agent-store retirement verification connection failed", error.message));
-  return async (gatewayId: string, assertCurrent: () => Promise<void>): Promise<boolean> => {
+  return async (gatewayId: string, assertCurrent: () => Promise<void>, _options?: { agentStoreShardId?: string | null }): Promise<boolean> => {
     if (!gatewayId) throw new Error("Agent-store retirement verification requires a Gateway identity");
     const login = roleFor("gateway", `${scope}:${gatewayId}`), client = await pool.connect();
     try {
@@ -480,12 +582,24 @@ export function createAgentStoreCredentialRetirementVerifier(adminDsn: string) {
   };
 }
 
+export function createAgentStoreCredentialRetirementVerifier(adminOrCells: AgentStoreAdminSource) {
+  if (typeof adminOrCells === "string") {
+    return createSingleCellCredentialRetirementVerifier(adminOrCells);
+  }
+  const byCell = cacheByCell(adminOrCells, shardId =>
+    createSingleCellCredentialRetirementVerifier(adminOrCells.resolveAdminDsn(shardId)),
+  );
+  return (gatewayId: string, assertCurrent: () => Promise<void>, options?: { agentStoreShardId?: string | null }): Promise<boolean> =>
+    byCell(options?.agentStoreShardId)(gatewayId, assertCurrent, options);
+}
+
 export interface AgentStoreOwnershipTarget {
   gatewayClass: "shared" | "isolated";
   gatewayId: string;
+  agentStoreShardId?: string | null;
 }
 
-export function createAgentStoreOwnershipTransferer(
+function createSingleCellOwnershipTransferer(
   adminDsn: string,
   readStores: (user: { uid: string; slug: string }) => Promise<readonly AgentStoreHandoffIdentity[]>,
 ) {
@@ -493,9 +607,14 @@ export function createAgentStoreOwnershipTransferer(
   if (!scope) throw new Error("Agent-store ownership transfer requires a database");
   const pool = new pg.Pool({ connectionString: adminDsn, max: 2, connectionTimeoutMillis: 10_000, allowExitOnIdle: true });
   pool.on("error", error => console.error("Agent-store ownership connection failed", error.message));
-  return async (user: { uid: string; slug: string }, target: AgentStoreOwnershipTarget, assertCurrent?: () => Promise<void>): Promise<void> => {
+  return async (
+    user: { uid: string; slug: string; agentStoreShardId?: string | null },
+    target: AgentStoreOwnershipTarget,
+    assertCurrent?: () => Promise<void>,
+  ): Promise<void> => {
     if (!user.uid || !user.slug) throw new Error("Agent-store ownership transfer requires a complete user identity");
     if (!target.gatewayId) throw new Error("Agent-store ownership transfer requires the target Gateway identity");
+    assertTransferIdentityCell(user, target);
     const userOwner = roleFor("builder", `${scope}:${user.uid}`);
     const sharedOwner = target.gatewayClass === "shared";
     const owner = sharedOwner ? sharedSlotRoleFor(scope, target.gatewayId) : userOwner;
@@ -536,8 +655,38 @@ export function createAgentStoreOwnershipTransferer(
   };
 }
 
-export async function assertNoUserAgentStores(adminDsn: string, user: { uid: string; slug: string }): Promise<void> {
+export function createAgentStoreOwnershipTransferer(
+  adminOrCells: AgentStoreAdminSource,
+  readStores: (user: { uid: string; slug: string }) => Promise<readonly AgentStoreHandoffIdentity[]>,
+) {
+  if (typeof adminOrCells === "string") {
+    return createSingleCellOwnershipTransferer(adminOrCells, readStores);
+  }
+  const byCell = cacheByCell(adminOrCells, shardId =>
+    createSingleCellOwnershipTransferer(adminOrCells.resolveAdminDsn(shardId), readStores),
+  );
+  return async (
+    user: { uid: string; slug: string; agentStoreShardId?: string | null },
+    target: AgentStoreOwnershipTarget,
+    assertCurrent?: () => Promise<void>,
+  ): Promise<void> => {
+    const shardId = assertSameAgentStoreCell({
+      uid: user.uid,
+      userShardId: user.agentStoreShardId,
+      targetGatewayId: target.gatewayId,
+      targetShardId: target.agentStoreShardId ?? user.agentStoreShardId,
+      configuredCellIds: adminOrCells.cellIds,
+    });
+    return byCell(shardId)(user, target, assertCurrent);
+  };
+}
+
+export async function assertNoUserAgentStores(
+  adminOrCells: AgentStoreAdminSource,
+  user: { uid: string; slug: string; agentStoreShardId?: string | null },
+): Promise<void> {
   if (!user.uid || !user.slug) throw new Error("Agent-store verification requires a complete user identity");
+  const adminDsn = resolveCellAdminDsn(adminOrCells, user.agentStoreShardId);
   const scope = decodeURIComponent(new URL(adminDsn).pathname.slice(1));
   const owner = roleFor("builder", `${scope}:${user.uid}`);
   const client = new pg.Client({ connectionString: adminDsn, connectionTimeoutMillis: 10_000 });
@@ -688,8 +837,13 @@ async function assertAgentStoreErasureDependencies(client: pg.Client, target: Ag
   if (dependencies.rowCount) throw new Error(`Agent-store erasure has an external or foreign-owned dependency: ${target.namespace}`);
 }
 
-export async function eraseUserAgentStores(adminDsn: string, user: { uid: string; slug: string }, custody: AgentStoreErasureCustody): Promise<void> {
+export async function eraseUserAgentStores(
+  adminOrCells: AgentStoreAdminSource,
+  user: { uid: string; slug: string; agentStoreShardId?: string | null },
+  custody: AgentStoreErasureCustody,
+): Promise<void> {
   if (!user.uid || !user.slug) throw new Error("Agent-store erasure requires a complete user identity");
+  const adminDsn = resolveCellAdminDsn(adminOrCells, user.agentStoreShardId);
   const scope = decodeURIComponent(new URL(adminDsn).pathname.slice(1));
   if (!scope) throw new Error("Agent-store erasure requires a database");
   const owner = roleFor("builder", `${scope}:${user.uid}`);
@@ -793,10 +947,34 @@ async function dropAgentStoreObjectsRestricted(client: pg.Client, target: AgentS
   await client.query(`DROP SCHEMA ${identifier(target.namespace)} RESTRICT`);
 }
 
-export function createHeldReturnDatabaseBarrier(adminDsn: string) {
-  return heldReturnDatabaseBarrier(adminDsn, roleFor, lockCredentialSubjects);
+export function createHeldReturnDatabaseBarrier(adminOrCells: AgentStoreAdminSource): HeldReturnDatabaseBarrier {
+  if (typeof adminOrCells === "string") {
+    return heldReturnDatabaseBarrier(adminOrCells, roleFor, lockCredentialSubjects);
+  }
+  const byCell = cacheByCell(adminOrCells, shardId =>
+    heldReturnDatabaseBarrier(adminOrCells.resolveAdminDsn(shardId), roleFor, lockCredentialSubjects),
+  );
+  return {
+    inspect: (scope, current) => byCell(scope.agentStoreShardId).inspect(scope, current),
+    hold: (scope, binding, current) => byCell(scope.agentStoreShardId).hold(scope, binding, current),
+    verify: (scope, binding, current) => byCell(scope.agentStoreShardId).verify(scope, binding, current),
+    drainIdle: (scope, binding, current) => byCell(scope.agentStoreShardId).drainIdle(scope, binding, current),
+    restore: (scope, binding, current) => byCell(scope.agentStoreShardId).restore(scope, binding, current),
+  };
 }
 
-export function createHeldSharedDatabaseBarrier(adminDsn: string) {
-  return heldSharedDatabaseBarrier(adminDsn, roleFor, lockCredentialSubjects);
+export function createHeldSharedDatabaseBarrier(adminOrCells: AgentStoreAdminSource): HeldSharedDatabaseBarrier {
+  if (typeof adminOrCells === "string") {
+    return heldSharedDatabaseBarrier(adminOrCells, roleFor, lockCredentialSubjects);
+  }
+  const byCell = cacheByCell(adminOrCells, shardId =>
+    heldSharedDatabaseBarrier(adminOrCells.resolveAdminDsn(shardId), roleFor, lockCredentialSubjects),
+  );
+  return {
+    inspect: (scope, current) => byCell(scope.agentStoreShardId).inspect(scope, current),
+    hold: (scope, expected, current) => byCell(scope.agentStoreShardId).hold(scope, expected, current),
+    drainIdle: (scope, expected, current) => byCell(scope.agentStoreShardId).drainIdle(scope, expected, current),
+    restore: (scope, expected, current) => byCell(scope.agentStoreShardId).restore(scope, expected, current),
+    runWhileHeld: (scope, expected, current, work) => byCell(scope.agentStoreShardId).runWhileHeld(scope, expected, current, work),
+  };
 }

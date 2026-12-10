@@ -2,6 +2,7 @@ import { assertGitKeysReleasedFor } from "../../gateway-root-deletion.js";
 import { isReleasePayload, upgradeReleasePayloadSchema } from "@octogee/shared/types/gateway-releases";
 import type { IsolatedGatewayAllocation } from "@octogee/shared/types/gateway-mutable-config";
 import { isGatewayVmRuntimeBundle, type GatewayVmRuntimeBundle } from "@octogee/shared/types/glm";
+import { isValidAgentStoreShardId } from "@octogee/shared/types/agent-store-cells";
 import { parseAssignmentDoc } from "../../assignment-doc.js";
 import { DuplicateRecordError, MalformedRecordError, type RecordKey } from "../errors.js";
 import type {
@@ -68,6 +69,7 @@ export const GATEWAYS_TABLE: TableSpec = {
     column("ownerUid", "text", { nullAs: "null" }),
     column("builderSlug", "text", { column: "user_slug", nullAs: "null" }),
     column("modelBrokerLimits", "jsonb", { nullAs: "null" }),
+    column("agentStoreShardId", "text"),
     column("allocationLeaseId", "text"),
     column("allocationGeneration", "integer"),
     column("allocationClaimedByUid", "text"),
@@ -160,6 +162,9 @@ function rootColumns(gatewayId: string, input: object): Fields {
   const { allocation, preemption, ...fields } = input as Fields;
   if (preemption !== undefined && preemption !== null && !isClearField(preemption)) {
     throw new MalformedRecordError(rootKey(gatewayId), `preemption ${JSON.stringify(preemption)} is not null`);
+  }
+  if (fields.agentStoreShardId !== undefined && fields.agentStoreShardId !== null && !isClearField(fields.agentStoreShardId) && !isValidAgentStoreShardId(fields.agentStoreShardId)) {
+    throw new MalformedRecordError(rootKey(gatewayId), `agentStoreShardId ${JSON.stringify(fields.agentStoreShardId)} is invalid`);
   }
   return allocation === undefined ? fields : { ...fields, ...allocationColumns(gatewayId, allocation) };
 }
@@ -261,6 +266,9 @@ function createRootsRepository(session: PostgresSession): GatewayRootsRepository
         conditions.push(`gateway_class = ${parameters.add(filter.gatewayClass, "text")}`);
       }
       if (filter.ownerUid !== undefined) conditions.push(`owner_uid = ${parameters.add(filter.ownerUid, "text")}`);
+      if (filter.agentStoreShardId !== undefined) {
+        conditions.push(`COALESCE(agent_store_shard_id, 'agent_store_01') = ${parameters.add(filter.agentStoreShardId, "text")}`);
+      }
       return list("gateways.roots.list", conditions.length === 0 ? "" : `WHERE ${conditions.join(" AND ")}`, parameters.values);
     },
 
@@ -282,7 +290,8 @@ function createRootsRepository(session: PostgresSession): GatewayRootsRepository
     },
 
     async patch(gatewayId, patch, fence) {
-      await updateRecord(session, "gateways.roots.patch", target(gatewayId), rootColumns(gatewayId, patch), rootFences(fence));
+      const fields = rootColumns(gatewayId, patch);
+      await updateRecord(session, "gateways.roots.patch", target(gatewayId), fields, rootFences(fence));
     },
 
     async compareAndSetRuntimeRestartFence(gatewayId, expected, next) {

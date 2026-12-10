@@ -29,6 +29,7 @@ export const PLACEMENT_REFUSAL_REASONS = [
   "source-gateway-retired",
   "source-gateway-paused",
   "schedule-transfer-missing",
+  "agent-store-cell-mismatch",
 ] as const;
 
 export type PlacementRefusalReason = (typeof PLACEMENT_REFUSAL_REASONS)[number];

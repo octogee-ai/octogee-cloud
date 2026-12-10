@@ -2,6 +2,7 @@ import {
   isValidGatewayId,
   type GatewayDesiredStatus,
 } from "./glm.js";
+import { effectiveAgentStoreShardId } from "./agent-store-cells.js";
 
 export const SHARED_POOL_SLOT_ID_PATTERN = /^shared-[a-z0-9]+$/;
 export const SHARED_POOL_SLOT_ID_REQUIREMENT =
@@ -114,6 +115,7 @@ export interface SharedGatewayPoolCandidate {
   rosterComplete: boolean;
   incomingMigrationCount: number;
   assignmentCount: number;
+  agentStoreShardId?: string | null;
 }
 
 export type SharedGatewaySelection =
@@ -134,6 +136,7 @@ export interface SharedPoolMemberRoot {
   gatewayId: string;
   gatewayClass: unknown;
   desiredStatus: unknown;
+  agentStoreShardId?: string | null;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -339,15 +342,20 @@ export function selectSharedGateway(input: {
   purpose: SharedGatewayPlacementPurpose;
   currentGatewayId?: string | null;
   buildersPerGateway: number;
+  agentStoreShardId?: string | null;
 }): SharedGatewaySelection {
   const accepts = sharedGatewayAcceptsFor(input.purpose);
-  const destinations = input.candidates.filter((candidate) =>
+  const targetShardId = effectiveAgentStoreShardId(input.agentStoreShardId);
+  const sameCellCandidates = input.candidates.filter(
+    (candidate) => effectiveAgentStoreShardId(candidate.agentStoreShardId) === targetShardId,
+  );
+  const destinations = sameCellCandidates.filter((candidate) =>
     accepts(input.config, candidate) &&
     (input.purpose !== "initial-placement" ||
       authoritativeSharedGatewayLoad(candidate) < input.buildersPerGateway));
   const current = input.currentGatewayId === undefined || input.currentGatewayId === null
     ? undefined
-    : input.candidates.find((candidate) =>
+    : sameCellCandidates.find((candidate) =>
       candidate.gatewayId === input.currentGatewayId && isAcceptingSharedGateway(input.config, candidate));
   const retained = (candidate: SharedGatewayPoolCandidate): SharedGatewaySelection => ({
     kind: "selected",
@@ -379,16 +387,27 @@ export function planSharedGatewayRebalance(input: {
   candidates: readonly SharedGatewayPoolCandidate[];
 }): SharedGatewayRebalance | null {
   const accepting = input.candidates
-    .filter((candidate) => isSettledSharedGateway(input.config, candidate))
-    .slice();
-  if (accepting.length < 2) return null;
-  accepting.sort((left, right) => {
-    const loadDifference = authoritativeSharedGatewayLoad(left) - authoritativeSharedGatewayLoad(right);
-    return loadDifference !== 0 ? loadDifference : compareSharedGatewayIds(left.gatewayId, right.gatewayId);
-  });
-  const to = accepting[0]!;
-  const from = accepting[accepting.length - 1]!;
-  return authoritativeSharedGatewayLoad(from) - authoritativeSharedGatewayLoad(to) >= 2
-    ? { fromGatewayId: from.gatewayId, toGatewayId: to.gatewayId }
-    : null;
+    .filter((candidate) => isSettledSharedGateway(input.config, candidate));
+  const byCell = new Map<string, SharedGatewayPoolCandidate[]>();
+  for (const candidate of accepting) {
+    const shardId = effectiveAgentStoreShardId(candidate.agentStoreShardId);
+    const group = byCell.get(shardId);
+    if (group) group.push(candidate);
+    else byCell.set(shardId, [candidate]);
+  }
+  let best: { rebalance: SharedGatewayRebalance; diff: number; shardId: string } | null = null;
+  for (const [shardId, cellCandidates] of [...byCell.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+    if (cellCandidates.length < 2) continue;
+    const sorted = cellCandidates.slice().sort((left, right) => {
+      const loadDifference = authoritativeSharedGatewayLoad(left) - authoritativeSharedGatewayLoad(right);
+      return loadDifference !== 0 ? loadDifference : compareSharedGatewayIds(left.gatewayId, right.gatewayId);
+    });
+    const to = sorted[0]!;
+    const from = sorted[sorted.length - 1]!;
+    const diff = authoritativeSharedGatewayLoad(from) - authoritativeSharedGatewayLoad(to);
+    if (diff >= 2 && (best === null || diff > best.diff)) {
+      best = { rebalance: { fromGatewayId: from.gatewayId, toGatewayId: to.gatewayId }, diff, shardId };
+    }
+  }
+  return best ? best.rebalance : null;
 }

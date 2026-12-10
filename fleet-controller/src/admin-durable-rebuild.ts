@@ -402,7 +402,8 @@ async function prepareCandidate(deps: AdminDurableRebuildDeps,
     const now = (deps.now ?? Date.now)();
     const initial = {
       gatewayId, artifact, config: operatorIsolatedGatewayConfig({ gatewayId, uid, slug, sizingKey: key, sizingTier,
-        allocationId: allocation.leaseId, allocationGeneration: allocation.generation }),
+        allocationId: allocation.leaseId, allocationGeneration: allocation.generation,
+        ...rebuildAgentStoreShardId(user, source) }),
       createdBy: actor, now, desiredStatus: "running" as const,
     };
     const { gatewayDoc } = initialGatewayReleaseDocuments(initial);
@@ -412,6 +413,14 @@ async function prepareCandidate(deps: AdminDurableRebuildDeps,
     await tx.fleetRegistry.upsert(gatewayId, candidate, {});
     return { status: "preparing", toGatewayId: gatewayId, sourceAssignmentEpoch };
   });
+}
+
+function rebuildAgentStoreShardId(
+  user: PlatformUserRecord,
+  source: GatewayRoot | null,
+): { agentStoreShardId?: string } {
+  const shardId = user.agentStoreShardId ?? source?.agentStoreShardId ?? undefined;
+  return shardId !== undefined ? { agentStoreShardId: shardId } : {};
 }
 
 function emptyHeldProcess(runtime: FleetRegistryRecord) {

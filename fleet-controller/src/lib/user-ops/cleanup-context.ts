@@ -139,6 +139,7 @@ export async function loadUserCleanupContext(
     mmCoachUserId,
     adminChannelId,
     currentGatewayId: user.gateway?.gatewayId ?? null,
+    ...(user.agentStoreShardId != null ? { agentStoreShardId: user.agentStoreShardId } : {}),
     credentialSecretNames: Array.from(new Set([
       ...platformCredentialSecretNames(uid, slug),
       ...productCleanup.credentialSecretNames,

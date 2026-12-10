@@ -13,6 +13,7 @@ import {
   type IsolatedGatewayAccessSpec,
 } from "./glm.js";
 import { isSizingTier, type SizingTier } from "./sizing.js";
+import { isValidAgentStoreShardId } from "./agent-store-cells.js";
 
 export const GATEWAY_CONFIG_SCHEMA_VERSION = 1 as const;
 
@@ -45,6 +46,7 @@ export interface GatewayMutableConfig {
   ownerUid: string | null;
   builderSlug: string | null;
   modelBrokerLimits: GatewayModelBrokerLimits | null;
+  agentStoreShardId?: string | null;
   preemption?: null;
   allocation?: IsolatedGatewayAllocation | null;
 }
@@ -231,6 +233,7 @@ export function isGatewayMutableConfig(value: unknown): value is GatewayMutableC
     isNullableString(value.ownerUid) &&
     isNullableString(value.builderSlug) &&
     isNullableModelBrokerLimits(value.modelBrokerLimits) &&
+    (value.agentStoreShardId === undefined || value.agentStoreShardId === null || isValidAgentStoreShardId(value.agentStoreShardId)) &&
     (value.preemption === undefined || value.preemption === null) &&
     isOptionalIsolatedGatewayAllocation(value.allocation) &&
     hasLegalClassProfiles(value) &&

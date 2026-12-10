@@ -487,6 +487,7 @@ this table against them.
 | `source-gateway-retired` | The source gateway has no root or its desired status is `retired`; its ingress cannot be resumed. | `restore-serving`, `schedule-restore` |
 | `source-gateway-paused` | The source gateway's desired status is `paused`; its ingress cannot be resumed until the gateway runs again. | `restore-serving`, `schedule-restore` |
 | `schedule-transfer-missing` | The failed move stored no schedule transfer for its latest attempt, so there is nothing to restore. | `schedule-restore` |
+| `agent-store-cell-mismatch` | The user, source gateway, and target gateway do not belong to the same PostgreSQL agent-store cell (`agentStoreShardId`). | `placement-migrations` |
 
 A `409` that carries `auditId` and no `code` is an `Idempotency-Key` replay. It
 answers with the audit of the earlier call instead of acting twice. With

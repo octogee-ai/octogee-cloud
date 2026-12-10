@@ -24,6 +24,8 @@ import { excludedDisklessActivation, excludedDisklessWriter } from "./isolated-g
 import { builderHasPreparedRebuildDestination } from "./environment-builder-rollout.js";
 import { unsettledUserFences } from "./gateway-schedule-checkpoint.js";
 import { readSharedGatewayPoolConfigInStore } from "./shared-gateway-pool-read.js";
+import { assertSameAgentStoreCell, isCrossCellMigrationError } from "@octogee/shared/types/agent-store-cells";
+import { PlacementPreconditionFailed } from "./placement-refusal.js";
 
 export const PLACEMENT_MIGRATION_KIND = "migrate-user";
 export const PLACEMENT_MIGRATION_ACTOR = "glm-controller-placement-policy";
@@ -1110,6 +1112,33 @@ async function disklessPlacementReplay(
   return undefined;
 }
 
+async function assertPlacementMigrationSameCell(
+  transaction: PlatformStateTransaction,
+  userRecord: Stored<PlatformUserRecord>,
+  request: EnqueuePlacementMigrationRequest,
+): Promise<void> {
+  const [fromRoot, toRoot] = await Promise.all([
+    transaction.gateways.roots.get(request.fromGatewayId),
+    transaction.gateways.roots.get(request.toGatewayId),
+  ]);
+  if (fromRoot === null && toRoot === null && userRecord.agentStoreShardId == null) return;
+  try {
+    assertSameAgentStoreCell({
+      uid: request.uid,
+      userShardId: userRecord.agentStoreShardId,
+      sourceGatewayId: request.fromGatewayId,
+      sourceShardId: fromRoot?.agentStoreShardId,
+      targetGatewayId: request.toGatewayId,
+      targetShardId: toRoot?.agentStoreShardId,
+    });
+  } catch (error) {
+    if (isCrossCellMigrationError(error)) {
+      throw new PlacementPreconditionFailed("agent-store-cell-mismatch", error.message);
+    }
+    throw error;
+  }
+}
+
 export async function enqueuePlacementMigrationInTransaction(
   transaction: PlatformStateTransaction,
   context: PlacementMigrationEnqueueContext,
@@ -1122,6 +1151,7 @@ export async function enqueuePlacementMigrationInTransaction(
   if (userRecord?.slug !== request.builderSlug) {
     throw new PlacementMigrationAuthorityError(`slug ${request.builderSlug} does not match user ${request.uid}'s slug ${userRecord?.slug ?? "(none)"}`);
   }
+  await assertPlacementMigrationSameCell(transaction, userRecord, request);
   const sharedDrain = request.sharedDrain;
   if (sharedDrain) await assertSharedDrainAuthority(transaction, { ...request, sharedDrain });
   const existing = await transaction.journal.operations.get(request.operationId);

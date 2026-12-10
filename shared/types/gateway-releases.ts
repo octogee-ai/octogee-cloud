@@ -535,6 +535,7 @@ export const GATEWAY_MUTABLE_FIELDS = [
   "ownerUid",
   "builderSlug",
   "modelBrokerLimits",
+  "agentStoreShardId",
   "allocation",
   "desiredStatus",
   "liveRelease",

@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
+import { effectiveAgentStoreShardId } from "@octogee/shared/types/agent-store-cells";
 import type { GatewayMutableConfig } from "@octogee/shared/types/gateway-mutable-config";
 import {
   ISOLATED_GATEWAY_LOCKED_SERVICE_ACCOUNT,
@@ -58,6 +59,7 @@ interface GivePlan extends NamedIsolatedSizingProfile {
   slug: string;
   sourceGatewayId: string;
   artifact: GatewayArtifact;
+  agentStoreShardId?: string;
 }
 
 function refusal(status: number, code: string, error: string, extra: Record<string, unknown> = {}): { refusal: OperatorIsolatedGatewayAnswer } {
@@ -147,11 +149,26 @@ function settledSharedRelease(source: Stored<GatewayRoot>): number | null {
     : null;
 }
 
+function sourceCellRefusal(
+  uid: string,
+  sourceGatewayId: string,
+  userAgentStoreShardId: string | null | undefined,
+  rootAgentStoreShardId: string | null | undefined,
+): { refusal: OperatorIsolatedGatewayAnswer } | null {
+  if (userAgentStoreShardId == null) return null;
+  const userShard = effectiveAgentStoreShardId(userAgentStoreShardId);
+  const sourceShard = effectiveAgentStoreShardId(rootAgentStoreShardId);
+  return userShard === sourceShard
+    ? null
+    : refusal(409, "cross-cell-agent-store-mismatch", `user ${uid} is pinned to ${userShard} but source gateway ${sourceGatewayId} is in ${sourceShard}`, { uid, gatewayId: sourceGatewayId });
+}
+
 async function sourceRefusalOrArtifact(
   reader: Reader,
   uid: string,
   sourceGatewayId: string | null,
-): Promise<{ refusal: OperatorIsolatedGatewayAnswer } | { sourceGatewayId: string; artifact: GatewayArtifact }> {
+  userAgentStoreShardId?: string | null,
+): Promise<{ refusal: OperatorIsolatedGatewayAnswer } | { sourceGatewayId: string; artifact: GatewayArtifact; agentStoreShardId?: string }> {
   const notShared = refusal(409, "user-not-on-shared-gateway", "user is not on a shared gateway", { uid, gatewayId: sourceGatewayId });
   if (!sourceGatewayId) return notShared;
   const [root, assignment, operations] = await Promise.all([
@@ -160,6 +177,8 @@ async function sourceRefusalOrArtifact(
     reader.journal.operations.listForUid(uid, { statuses: ["pending", "running"] }),
   ]);
   if (root?.gatewayClass !== "shared") return notShared;
+  const cellMismatch = sourceCellRefusal(uid, sourceGatewayId, userAgentStoreShardId, root.agentStoreShardId);
+  if (cellMismatch !== null) return cellMismatch;
   const migration = operations.find((operation) => operation.kind === MIGRATE_USER_KIND);
   if (migration) {
     return refusal(409, "user-migration-in-flight", "a migration for this user is already pending or running", { uid, operationId: migration.id });
@@ -172,8 +191,9 @@ async function sourceRefusalOrArtifact(
     return refusal(409, "source-gateway-rolling", `shared gateway ${sourceGatewayId} is between releases; retry when its roll finishes`, { uid, gatewayId: sourceGatewayId });
   }
   const artifact = await readGatewayArtifactInStore(reader, sourceGatewayId, release);
+  const shardId = userAgentStoreShardId ?? root.agentStoreShardId ?? undefined;
   return artifact
-    ? { sourceGatewayId, artifact }
+    ? { sourceGatewayId, artifact, ...(shardId !== undefined ? { agentStoreShardId: shardId } : {}) }
     : refusal(409, "source-release-unreadable", `shared gateway ${sourceGatewayId} release ${release} is unreadable`, { uid, gatewayId: sourceGatewayId });
 }
 
@@ -186,7 +206,7 @@ export async function planOperatorIsolatedGateway(
   const user = await reader.users.records.get(input.uid);
   const refused = userRefusal(input.uid, user) ?? await ownedGatewayRefusal(reader, input.uid);
   if (refused) return refused;
-  const source = await sourceRefusalOrArtifact(reader, input.uid, user!.gateway?.gatewayId ?? null);
+  const source = await sourceRefusalOrArtifact(reader, input.uid, user!.gateway?.gatewayId ?? null, user!.agentStoreShardId);
   if ("refusal" in source) return source;
   return { ...named, ...source, artifact: input.artifactOverride ?? source.artifact, uid: input.uid, slug: user!.slug! };
 }
@@ -199,6 +219,7 @@ export function operatorIsolatedGatewayConfig(input: {
   sizingTier: SizingTier;
   allocationId: string;
   allocationGeneration?: number;
+  agentStoreShardId?: string | null;
 }): GatewayMutableConfig {
   return {
     configSchemaVersion: 1,
@@ -220,6 +241,7 @@ export function operatorIsolatedGatewayConfig(input: {
     ownerUid: input.uid,
     builderSlug: input.slug,
     modelBrokerLimits: null,
+    ...(input.agentStoreShardId != null ? { agentStoreShardId: input.agentStoreShardId } : {}),
     allocation: {
       kind: ISOLATED_ALLOCATION_KIND,
       schemaVersion: 1,

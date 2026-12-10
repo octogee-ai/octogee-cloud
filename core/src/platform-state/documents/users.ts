@@ -1,6 +1,7 @@
 import type { AccountLifecycle } from "@octogee/shared/types/account-lifecycle";
 import type { UserAuxiliaryFamily } from "@octogee/shared/types/fleet-broker";
 import { GATEWAY_PROFILES } from "@octogee/shared/types/glm";
+import { isValidAgentStoreShardId } from "@octogee/shared/types/agent-store-cells";
 import type { AgentStoreRecord, IsolatedGatewayMirror, PlatformUserRecord, UserActivationLease, UserActivationLeaseStatus, UserFenceName, UserFences, UserHomeState, UserOpenClawState, UserPersona, UserProvisioning, UserRole, UserScheduleCheckpoint, UserWorkspaceCheckpoint } from "../users.js";
 import { MalformedRecordError, type RecordKey } from "../errors.js";
 import type { OpaqueMap } from "../store.js";
@@ -83,6 +84,7 @@ export const TOP_LEVEL_PATHS = {
   workspaceId: "workspaceId",
   displayName: "displayName",
   avatarObjectPath: "avatarObjectPath",
+  agentStoreShardId: "agentStoreShardId",
   accountLifecycle: "accountLifecycle",
   scheduleCheckpoint: "scheduleCheckpoint",
   workspaceCheckpoint: "workspaceCheckpoint",
@@ -234,6 +236,10 @@ export function decodeGatewayMirror(fields: StoredFields): IsolatedGatewayMirror
 
 export function userRecordFromData(uid: string, data: PlainObject, updatedAt: number, role: UserRole | null): PlatformUserRecord {
   const fields = new StoredFields(userKey(uid), data);
+  const agentStoreShardId = fields.string(TOP_LEVEL_PATHS.agentStoreShardId);
+  if (agentStoreShardId !== undefined && !isValidAgentStoreShardId(agentStoreShardId)) {
+    throw new MalformedRecordError(userKey(uid), `${TOP_LEVEL_PATHS.agentStoreShardId} is not a valid agent-store cell id`);
+  }
   return {
     uid,
     slug: decodeSlug(fields, data),
@@ -270,6 +276,7 @@ export function userRecordFromData(uid: string, data: PlainObject, updatedAt: nu
     activationLease: decodeActivationLease(fields),
     ...(data.displayName === null ? { displayName: null } : present({ displayName: fields.string(TOP_LEVEL_PATHS.displayName) })),
     ...(data.avatarObjectPath === null ? { avatarObjectPath: null } : present({ avatarObjectPath: fields.string(TOP_LEVEL_PATHS.avatarObjectPath) })),
+    ...present({ agentStoreShardId }),
     ...present({ scheduleCheckpoint: fields.map<UserScheduleCheckpoint>(TOP_LEVEL_PATHS.scheduleCheckpoint) }),
     ...present({ workspaceCheckpoint: fields.map<UserWorkspaceCheckpoint>(TOP_LEVEL_PATHS.workspaceCheckpoint) }),
     fences: present<UserFences>({

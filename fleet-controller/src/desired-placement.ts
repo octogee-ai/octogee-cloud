@@ -13,6 +13,7 @@ import {
 } from "@octogee/core/platform-state";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { resolveGatewayClass } from "@octogee/shared/types/glm";
+import { effectiveAgentStoreShardId } from "@octogee/shared/types/agent-store-cells";
 
 export type DesiredPlacementMode = "shared" | "isolated";
 
@@ -221,8 +222,10 @@ export function selectHealthiestSharedGateway(input: {
   readonly assignments: readonly Stored<GatewayAssignment>[];
   readonly now: number;
   readonly unreachableAfterMs?: number;
+  readonly agentStoreShardId?: string | null;
 }): Stored<GatewayRoot> | null {
   const unreachableAfterMs = input.unreachableAfterMs ?? GATEWAY_UNREACHABLE_AFTER_MS;
+  const targetShardId = effectiveAgentStoreShardId(input.agentStoreShardId);
   const runtimesById = new Map(input.runtimes.map((runtime) => [runtime.gatewayId, runtime]));
   const loadByGateway = new Map<string, number>();
   for (const assignment of input.assignments) {
@@ -232,6 +235,7 @@ export function selectHealthiestSharedGateway(input: {
   const candidates = input.roots.filter((root) => {
     if (gatewayClassOf(root) !== "shared") return false;
     if (root.desiredStatus !== "running") return false;
+    if (effectiveAgentStoreShardId(root.agentStoreShardId) !== targetShardId) return false;
     return isRuntimeReady(runtimesById.get(root.gatewayId), input.now, unreachableAfterMs);
   });
 
@@ -608,7 +612,8 @@ export async function revertUserToShared(
   const actor = options.actor ?? DESIRED_PLACEMENT_ACTOR;
   const recordFailure = options.recordFailure ?? true;
 
-  const [roots, runtimes, allAssignments] = await Promise.all([
+  const [user, roots, runtimes, allAssignments] = await Promise.all([
+    deps.store.users.records.get(uid),
     deps.store.gateways.roots.list(),
     deps.store.fleetRegistry.list(),
     deps.store.gateways.assignments.listAll(),
@@ -620,6 +625,7 @@ export async function revertUserToShared(
     assignments: allAssignments,
     now: nowMs,
     unreachableAfterMs,
+    agentStoreShardId: user?.agentStoreShardId,
   });
   if (targetShared === null) {
     return {

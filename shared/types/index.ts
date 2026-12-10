@@ -495,3 +495,22 @@ export type {
 } from './mattermost-conversation-projection.js';
 
 export { IANA_TIME_ZONE_MAX_LENGTH, IANA_TIME_ZONE_PATTERN, parseTimeZone } from './time-zone.js';
+
+export type {
+  AgentStoreCellLoad,
+  CrossCellMigrationDetails,
+} from './agent-store-cells.js';
+export {
+  DEFAULT_AGENT_STORE_SHARD_ID,
+  DEFAULT_MAX_USERS_PER_AGENT_STORE_CELL,
+  AGENT_STORE_SHARD_ID_PATTERN,
+  isValidAgentStoreShardId,
+  normalizeAgentStoreShardId,
+  effectiveAgentStoreShardId,
+  AgentStoreCellCapacityError,
+  CrossCellMigrationError,
+  isCrossCellMigrationError,
+  computeAgentStoreCellLoads,
+  allocateAgentStoreShardId,
+  assertSameAgentStoreCell,
+} from './agent-store-cells.js';

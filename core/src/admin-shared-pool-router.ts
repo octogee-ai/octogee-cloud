@@ -12,6 +12,7 @@ import {
   parseSharedPoolReplacements,
   type SharedPoolReplacement,
 } from "@octogee/shared/types/shared-gateway-pool";
+import { effectiveAgentStoreShardId, isValidAgentStoreShardId } from "@octogee/shared/types/agent-store-cells";
 import type { AdminFleetMutationRunner } from "./admin-fleet-router.js";
 import { resolveImmutableGatewayRelease, type CentralReleaseAuthority } from "./artifact-registry.js";
 import {
@@ -94,7 +95,7 @@ function isNonNegativeInteger(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-export function sharedSlotMutableConfig(): GatewayMutableConfig {
+export function sharedSlotMutableConfig(agentStoreShardId?: string | null): GatewayMutableConfig {
   return {
     configSchemaVersion: GATEWAY_CONFIG_SCHEMA_VERSION,
     profile: null,
@@ -109,6 +110,7 @@ export function sharedSlotMutableConfig(): GatewayMutableConfig {
     ownerUid: null,
     builderSlug: null,
     modelBrokerLimits: null,
+    ...(agentStoreShardId != null ? { agentStoreShardId } : {}),
   };
 }
 
@@ -382,6 +384,7 @@ export interface FleetStateUser {
   readonly uid: string;
   readonly slug: string | null;
   readonly admitted: boolean;
+  readonly agentStoreShardId?: string;
   readonly accountLifecycle: PlatformUserRecord["accountLifecycle"];
   readonly provisioning: { readonly status?: string };
   readonly gateway: { readonly gatewayId: string } | null;
@@ -400,6 +403,7 @@ function fleetStateUser(
     uid: user.uid,
     slug: user.slug,
     admitted: user.admitted,
+    ...(user.agentStoreShardId != null ? { agentStoreShardId: user.agentStoreShardId } : {}),
     ...(parkedHomeUnderSnapshotCustody(user) ? { homeArchiveUnderSnapshotCustody: true } : {}),
     accountLifecycle: user.accountLifecycle,
     provisioning: user.provisioning.status === undefined ? {} : { status: user.provisioning.status },
@@ -576,6 +580,28 @@ function newSharedGatewayId(): string {
   return `shared-${randomUUID().replaceAll("-", "").slice(0, 12)}`;
 }
 
+function parseOptionalShardId(value: unknown): { ok: true; shardId: string | undefined } | { ok: false; error: string } {
+  if (value === undefined) return { ok: true, shardId: undefined };
+  return isValidAgentStoreShardId(value)
+    ? { ok: true, shardId: value }
+    : { ok: false, error: "agentStoreShardId must match agent_store_NN" };
+}
+
+async function resolveReplacementShardId(
+  transaction: PlatformStateTransaction,
+  replacementSource: string | null,
+  requestedShardId: string | undefined,
+): Promise<string | undefined> {
+  if (replacementSource === null) return requestedShardId;
+  const sourceRoot = sharedPoolMember(await transaction.gateways.roots.get(replacementSource), replacementSource);
+  if (requestedShardId !== undefined && effectiveAgentStoreShardId(sourceRoot.agentStoreShardId) !== requestedShardId) {
+    throw new PreconditionFailed(
+      `replacement shared gateway cell ${requestedShardId} does not match source ${replacementSource} cell ${effectiveAgentStoreShardId(sourceRoot.agentStoreShardId)}`,
+    );
+  }
+  return requestedShardId ?? sourceRoot.agentStoreShardId ?? undefined;
+}
+
 async function sharedReleaseForAdd(deps: AdminSharedPoolRouterDeps, sourceSha: unknown) {
   if (sourceSha === undefined) {
     if (deps.platformArtifact) return { artifact: deps.platformArtifact, releaseMeta: {} };
@@ -656,6 +682,12 @@ export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRo
         res.status(400).json({ error: "gatewayId must be shared- followed by 12 lowercase hex digits" });
         return;
       }
+      const parsedShard = parseOptionalShardId(body.agentStoreShardId);
+      if (!parsedShard.ok) {
+        res.status(400).json({ error: parsedShard.error });
+        return;
+      }
+      const requestedShardId = parsedShard.shardId;
       const oldPair = oldPairRequest(body, replacesGatewayId, gatewayId);
       if (typeof oldPair === "string") {
         res.status(400).json({ error: oldPair });
@@ -674,13 +706,11 @@ export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRo
         why: `shared gateway automation: ${reason}`,
         target: { gatewayId },
         preActionStatus: { exists: false, automationSequence: automationState.expectedSequence },
-        mutation: { kind: "add-gateway", gatewayId, gatewayClass: "shared", addedBy: "automation", reason, ...replacement, ...releaseMeta, imageTag: artifact.imageTag },
+        mutation: { kind: "add-gateway", gatewayId, gatewayClass: "shared", addedBy: "automation", reason, ...(requestedShardId ? { agentStoreShardId: requestedShardId } : {}), ...replacement, ...releaseMeta, imageTag: artifact.imageTag },
         action: async () => store.transaction({ label: "admin.shared-pool.add" }, async (transaction) => {
           const at = now();
           const replacementSource = typeof replacesGatewayId === "string" ? replacesGatewayId : null;
-          if (replacementSource !== null) {
-            sharedPoolMember(await transaction.gateways.roots.get(replacementSource), replacementSource);
-          }
+          const shardId = await resolveReplacementShardId(transaction, replacementSource, requestedShardId);
           const automationWrite = await automationStateForAdd(transaction, automationState, {
             oldPair, gatewayId, replacesGatewayId: replacementSource, at, artifact,
           }, deps.proveSharedDrainMove);
@@ -689,7 +719,7 @@ export function addAdminSharedPoolRoutes(router: Router, deps: AdminSharedPoolRo
             createdBy: SHARED_POOL_SCALER_CREATOR,
             now: at,
             desiredStatus: "running",
-            config: sharedSlotMutableConfig(),
+            config: sharedSlotMutableConfig(shardId),
             artifact,
           });
           await writeAutomationState(transaction, automationWrite, at, null);

@@ -1658,6 +1658,39 @@ ALTER TABLE user_secrets ADD CONSTRAINT user_secrets_personal_token_check CHECK 
 );
 `;
 
+const AGENT_STORE_SHARD_ID = String.raw`
+ALTER TABLE users
+  ADD COLUMN agent_store_shard_id text
+    CHECK (agent_store_shard_id IS NULL OR agent_store_shard_id ~ '^agent_store_[0-9]{2,4}$');
+CREATE INDEX users_agent_store_shard_idx
+  ON users (agent_store_shard_id)
+  WHERE agent_store_shard_id IS NOT NULL;
+
+ALTER TABLE gateways
+  ADD COLUMN agent_store_shard_id text
+    CHECK (agent_store_shard_id IS NULL OR agent_store_shard_id ~ '^agent_store_[0-9]{2,4}$');
+CREATE INDEX gateways_agent_store_shard_idx
+  ON gateways (agent_store_shard_id)
+  WHERE agent_store_shard_id IS NOT NULL;
+
+CREATE FUNCTION assert_agent_store_shard_sticky() RETURNS trigger
+LANGUAGE plpgsql SET search_path FROM CURRENT AS $$
+BEGIN
+  IF OLD.agent_store_shard_id IS NOT NULL
+     AND NEW.agent_store_shard_id IS DISTINCT FROM OLD.agent_store_shard_id THEN
+    RAISE EXCEPTION 'agent_store_shard_id is sticky once assigned' USING ERRCODE = '23514';
+  END IF;
+  RETURN NEW;
+END
+$$;
+CREATE TRIGGER users_agent_store_shard_sticky
+  BEFORE UPDATE OF agent_store_shard_id ON users
+  FOR EACH ROW EXECUTE FUNCTION assert_agent_store_shard_sticky();
+CREATE TRIGGER gateways_agent_store_shard_sticky
+  BEFORE UPDATE OF agent_store_shard_id ON gateways
+  FOR EACH ROW EXECUTE FUNCTION assert_agent_store_shard_sticky();
+`;
+
 export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 1, name: "core-schema", sql: CORE_SCHEMA },
   { version: 2, name: "change-feed", sql: CHANGE_FEED },
@@ -1694,4 +1727,5 @@ export const PLATFORM_STATE_MIGRATIONS: readonly PlatformStateMigration[] = [
   { version: 33, name: "deletion-verification-owner", sql: DELETION_VERIFICATION_OWNER },
   { version: 34, name: "project-git-repository-id", sql: PROJECT_GIT_REPOSITORY_ID },
   { version: 35, name: "encrypted-personal-token", sql: ENCRYPTED_PERSONAL_TOKEN },
+  { version: 36, name: "agent-store-shard-id", sql: AGENT_STORE_SHARD_ID },
 ];

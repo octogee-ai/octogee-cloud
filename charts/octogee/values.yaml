@@ -12,6 +12,7 @@ global:
   customerHostingProjectId: ""
   logLevel: "info"
   logKeepLongIdentifiers: false
+  agentStoreCells: {}
   computer:
     testHomeArchiveGrant: ""
     enabled: false

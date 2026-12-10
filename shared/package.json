@@ -305,6 +305,10 @@
     "./types/dashboard-asset-request": {
       "types": "./dist/types/dashboard-asset-request.d.ts",
       "default": "./dist/types/dashboard-asset-request.js"
+    },
+    "./types/agent-store-cells": {
+      "types": "./dist/types/agent-store-cells.d.ts",
+      "default": "./dist/types/agent-store-cells.js"
     }
   },
   "typesVersions": {
@@ -485,6 +489,9 @@
       ],
       "server/surge-openclaw-process": [
         "dist/server/surge-openclaw-process.d.ts"
+      ],
+      "types/agent-store-cells": [
+        "dist/types/agent-store-cells.d.ts"
       ]
     }
   },

@@ -81,6 +81,7 @@ export interface GatewayRootFence {
 export interface GatewayRootFilter {
   readonly gatewayClass?: GatewayClass;
   readonly ownerUid?: string;
+  readonly agentStoreShardId?: string;
 }
 
 export interface GatewayRootsRepository {

@@ -19,6 +19,7 @@ import {
 import {
   type GatewayMutableConfig,
 } from "@octogee/shared/types/gateway-mutable-config";
+import { assertSameAgentStoreCell, isCrossCellMigrationError } from "@octogee/shared/types/agent-store-cells";
 import {
   isDefinitiveConfigRpcRejection,
   MigrationDrainPendingError,
@@ -848,6 +849,9 @@ export interface UserMigrationV2RunInput {
   preserveSource?: true;
   verifyPreparedTarget?: true;
   convergeTargetSystemConfig?: TargetSystemConfigConvergence;
+  userAgentStoreShardId?: string | null;
+  sourceAgentStoreShardId?: string | null;
+  targetAgentStoreShardId?: string | null;
 }
 
 export interface UserMigrationV2RunResult {
@@ -1502,6 +1506,34 @@ export async function runUserMigrationV2(
     targetGateway: input.toGatewayId,
   }, async () => {
     const resuming = input.resumeForwardRecovery !== undefined;
+    if (
+      !resuming &&
+      (input.userAgentStoreShardId !== undefined ||
+        input.sourceAgentStoreShardId !== undefined ||
+        input.targetAgentStoreShardId !== undefined)
+    ) {
+      try {
+        assertSameAgentStoreCell({
+          uid: input.uid,
+          userShardId: input.userAgentStoreShardId,
+          sourceGatewayId: input.fromGatewayId,
+          sourceShardId: input.sourceAgentStoreShardId,
+          targetGatewayId: input.toGatewayId,
+          targetShardId: input.targetAgentStoreShardId,
+        });
+      } catch (error) {
+        if (isCrossCellMigrationError(error)) {
+          deps.log(`[user-migration-v2] ❌ ${error.message} migrationId=${input.migrationId} slug=${input.slug}`);
+          return {
+            success: false,
+            finalPhase: "initialized",
+            errorAt: { phase: "initialized", error: error.message },
+            rolledBack: false,
+          };
+        }
+        throw error;
+      }
+    }
     const execution: UnifiedExecution = {
       input,
       deps,

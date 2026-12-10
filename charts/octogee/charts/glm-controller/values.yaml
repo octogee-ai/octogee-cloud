@@ -159,3 +159,5 @@ disposableGateway:
 computerParking:
   disposable: false
   stateContract: unverified
+
+agentStoreCells: {}

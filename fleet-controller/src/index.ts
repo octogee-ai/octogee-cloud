@@ -16,6 +16,7 @@ import { createMigrationAgentStorePreparer, readUserAgentStoreInventory, type Pr
 import { prepareIsolatedRecoveryTarget } from "./isolated-recovery-target.js";
 import { createGatewayCredentialEnsurers } from "./gateway-credential-ensurers.js";
 import { createAgentStoreCredentialProvisioner, createAgentStoreCredentialRevoker, createAgentStoreCredentialRetirementVerifier, createAgentStoreOwnershipTransferer, assertNoUserAgentStores, eraseUserAgentStores } from "@octogee/core/agent-store-credentials";
+import { createAgentStoreCellRegistryFromEnv, type AgentStoreCellRegistry } from "@octogee/core/agent-store-cells";
 import { createUserAgentStoreErasure, preserveUserGatewayRetirement, type SharedAgentErasureSource } from "./lib/user-ops/agent-store-erasure.js";
 import { eraseUserComputerStorage } from "./lib/user-home-erasure.js";
 import { rearmArchiveBeforeAccountOperation, settleInterruptedHomeArchiveForErasure } from "./lib/recover-home-archive.js";
@@ -2631,8 +2632,13 @@ function buildSurgeHandoffDeps(input: {
 }
 
 function buildNativeReturnTargetRetirementVerifier(store: PlatformStateStore, kubeOps: KubeOps) {
+  const verifyRetired = createAgentStoreCredentialRetirementVerifier(agentStoreAdminCells());
   return createNativeReturnTargetRetirementVerifier({
-    store, credentialsRetired: createAgentStoreCredentialRetirementVerifier(requireEnv("OPENCLAW_AGENT_STORE_ADMIN_DSN", "native return recovery requires PostgreSQL retirement proof")),
+    store,
+    credentialsRetired: async (gatewayId, assertCurrent) => {
+      const root = await store.gateways.roots.get(gatewayId);
+      return verifyRetired(gatewayId, assertCurrent, { agentStoreShardId: root?.agentStoreShardId });
+    },
     runtimeAbsent: async gatewayId => {
       if (!await retiredSharedGatewayRuntimeAbsent(kubeOps, NAMESPACE, gatewayId, deploymentNameForInstance(gatewayId))) return false;
       const pvc = await spawnKubectl(["-n", NAMESPACE, "get", `pvc/octogee-gateway-${gatewayId}-data`, "--ignore-not-found=true", "-o", "name"]);
@@ -2694,11 +2700,12 @@ function createBootUpgradeJournal(store: PlatformStateStore): VmGatewayRuntimeDe
   };
 }
 
-function agentStoreDsns(): { adminDsn: string; clientDsn: string } {
-  return {
-    adminDsn: requireEnv("OPENCLAW_AGENT_STORE_ADMIN_DSN", "agent-store administration requires the controller-only administration URL"),
-    clientDsn: requireEnv("OPENCLAW_AGENT_STORE_CLIENT_DSN", "all Gateways require a reachable agent-store database endpoint"),
-  };
+function agentStoreCells(): AgentStoreCellRegistry {
+  return createAgentStoreCellRegistryFromEnv(process.env, { requireClientDsns: true });
+}
+
+function agentStoreAdminCells(): AgentStoreCellRegistry {
+  return createAgentStoreCellRegistryFromEnv(process.env, { requireClientDsns: false });
 }
 
 type ControllerProvisioningGit = GatewayGitKeyRelease & Partial<Pick<ProvisioningServiceClient, "initializeSharedSystemConfig">>;
@@ -2739,25 +2746,26 @@ async function createControllerRuntime(
   const k8sClient = inClusterK8sConfig ? createK8sApiClient(createNodeK8sTransport(inClusterK8sConfig)) : undefined;
   const k8sCacheRef: { current?: FleetK8sInformerCache } = {};
   const authSecretEnsurer = createAuthSecretEnsurer({ runKubectl, randomTokenHex: defaultRandomTokenHex, log });
-  const agentStore = agentStoreDsns();
-  const provisionAgentStoreCredentials = createAgentStoreCredentialProvisioner(agentStore.adminDsn, agentStore.clientDsn);
+  const agentStore = agentStoreCells();
+  const provisionAgentStoreCredentials = createAgentStoreCredentialProvisioner(agentStore);
   const { ensureGatewayAuthSecret, ensureGatewayCredentials } = createGatewayCredentialEnsurers({
     auth: authSecretEnsurer,
     readGateway: (gatewayId) => readDesiredRoot(store, gatewayId),
+    readUser: (uid) => store.users.records.get(uid),
     provisionAgentStore: provisionAgentStoreCredentials,
     runKubectl,
-    agentStoreClientDsn: agentStore.clientDsn,
+    resolveAgentStoreClientDsn: (shardId) => agentStore.resolveClientDsn(shardId),
   });
   const prepareMigrationAgentStores = createMigrationAgentStorePreparer({
     readGateway: gatewayId => readDesiredRoot(store, gatewayId),
     readUserBySlug: async slug => {
       const userRecord = await store.users.records.findBySlug(slug);
       if (userRecord === null) throw new Error(`Agent-store handoff requires one user for slug ${slug}`);
-      return { uid: userRecord.uid, slug };
+      return { uid: userRecord.uid, slug, ...(userRecord.agentStoreShardId != null ? { agentStoreShardId: userRecord.agentStoreShardId } : {}) };
     },
     ensureCredentials: gatewayId => ensureGatewayCredentials({ namespace: NAMESPACE, gatewayId }),
     assertSharedHandoffAllowed: uid => assertNativeSharedHandoffAllowed(store, uid),
-    transferOwnership: createAgentStoreOwnershipTransferer(agentStore.adminDsn, userRecord => readUserAgentStoreInventory(store.users.agentStores, userRecord.uid)),
+    transferOwnership: createAgentStoreOwnershipTransferer(agentStore, userRecord => readUserAgentStoreInventory(store.users.agentStores, userRecord.uid)),
   });
   const serviceAccountEnsurer = createGatewayServiceAccountEnsurer({
     runKubectl,
@@ -3666,7 +3674,11 @@ async function buildHandlers(
       const slug = userRecord?.slug;
       const currentGatewayId = userRecord?.gateway?.gatewayId;
       if (!slug || !currentGatewayId) return null;
-      return { slug, currentGatewayId };
+      return {
+        slug,
+        currentGatewayId,
+        ...(userRecord.agentStoreShardId != null ? { agentStoreShardId: userRecord.agentStoreShardId } : {}),
+      };
     },
     readUserSnapshot: (uid, toGatewayId) => readMigrationUserSnapshot(documents, store, uid, toGatewayId),
     readPrivateProjectAgentWorkspace: async (gatewayId, slug) => readPrivateProjectAgentWorkspace({
@@ -3758,13 +3770,19 @@ async function buildHandlers(
         ...(source.epoch !== undefined ? { epoch: source.epoch } : {}),
         assignmentMode: source.assignmentMode,
         ...(source.rootUpdatedAt !== undefined ? { rootUpdatedAt: source.rootUpdatedAt } : {}),
+        ...(source.agentStoreShardId != null ? { agentStoreShardId: source.agentStoreShardId } : {}),
       };
     },
     resolveTargetPlacement: async (toGatewayId) => {
       const placement = await resolveGatewayPlacement(store, toGatewayId);
       if (!placement) return null;
       return placement.ok
-        ? { ok: true, release: placement.release, gatewayClass: placement.gatewayClass }
+        ? {
+            ok: true,
+            release: placement.release,
+            gatewayClass: placement.gatewayClass,
+            ...(placement.agentStoreShardId != null ? { agentStoreShardId: placement.agentStoreShardId } : {}),
+          }
         : { ok: false, reason: placement.reason, ...(placement.blocker ? { blocker: placement.blocker } : {}) };
     },
     // The roster quiesce gate: written "quiescing" before the source quiesce
@@ -3855,8 +3873,12 @@ async function buildHandlers(
     log: logFn,
   });
 
+  const revokeAgentStore = createAgentStoreCredentialRevoker(agentStoreAdminCells());
   const retireGateway = createRetireGatewayHandler({
-    revokeAgentStoreCredentials: createAgentStoreCredentialRevoker(requireEnv("OPENCLAW_AGENT_STORE_ADMIN_DSN", "Gateway retirement requires the controller-only administration URL")),
+    revokeAgentStoreCredentials: async (gatewayId, assertCurrent) => {
+      const root = await store.gateways.roots.get(gatewayId);
+      return revokeAgentStore(gatewayId, assertCurrent, { agentStoreShardId: root?.agentStoreShardId });
+    },
     isPausedIsolatedSourceFencedOff: (input) => pausedIsolatedRetirementSourceFencedOff({
       store,
       describe: (name, zone) => createGatewayComputeClient(store, logFn).describe(name, zone),
@@ -4248,9 +4270,15 @@ function buildEraseUserHandler({ documents, store, logFn, kubeOps, privateKey, d
     if (pvc.code !== 0) throw new Error("User PostgreSQL erasure could not inspect retained gateway home storage");
     return !pvc.stdout.trim();
   };
+  const resolveCleanupShardId = async (cleanup: UserCleanupContext) =>
+    cleanup.agentStoreShardId ?? (await store.users.records.get(cleanup.uid))?.agentStoreShardId ?? undefined;
   const eraseAgentStores = createUserAgentStoreErasure({
     store, now: Date.now,
-    eraseStores: (cleanup, custody) => eraseUserAgentStores(requireEnv("OPENCLAW_AGENT_STORE_ADMIN_DSN", "account erasure requires the PostgreSQL agent-store administration URL"), cleanup, custody),
+    eraseStores: async (cleanup, custody) => eraseUserAgentStores(
+      agentStoreAdminCells(),
+      { ...cleanup, agentStoreShardId: await resolveCleanupShardId(cleanup) },
+      custody,
+    ),
     sharedGatewayRetired: gatewayId => isRetiredSharedGatewayForDeletion(store, gatewayId, clusterAbsent),
     runtimeAbsent: async (gatewayId, runtime) => runtime === "cluster" ? clusterAbsent(gatewayId) :
       !await createGatewayComputeClient(store, logFn).findByLabels({ "octogee-gateway-id": gatewayId.toLowerCase(), "octogee-environment": VM_ENVIRONMENT }),
@@ -4342,7 +4370,10 @@ function buildEraseUserHandler({ documents, store, logFn, kubeOps, privateKey, d
     eraseAgentStores,
     cloudErase: async (cleanup, currentOperationId, suspensionOperationId) => {
       await assertErasureSlugOwnership(store, cleanup);
-      await assertNoUserAgentStores(requireEnv("OPENCLAW_AGENT_STORE_ADMIN_DSN", "account-deletion verification requires the PostgreSQL agent-store administration URL"), cleanup);
+      await assertNoUserAgentStores(
+        agentStoreAdminCells(),
+        { ...cleanup, agentStoreShardId: await resolveCleanupShardId(cleanup) },
+      );
       return nukeUserCloudSide({ ...cleanup, ...userDataScope(cleanup, currentOperationId, suspensionOperationId) }, cloudCleanup);
     },
     verifyErasure: async (cleanup, currentOperationId, suspensionOperationId) => {
@@ -4735,7 +4766,7 @@ export async function resolveGatewayPlacement(
   state: GatewayStateReader,
   toGatewayId: string,
 ): Promise<
-  | { ok: true; revisionId: string; release: number | null; gatewayClass: GatewayClass; ephemeralHome?: true }
+  | { ok: true; revisionId: string; release: number | null; gatewayClass: GatewayClass; ephemeralHome?: true; agentStoreShardId?: string }
   | { ok: false; reason: "no-live-revision" | "revision-not-ready"; blocker?: string }
   | null
 > {
@@ -4756,6 +4787,7 @@ export async function resolveGatewayPlacement(
     revisionId: toGatewayId,
     release: gateway.liveRelease,
     ...(gateway.allocation?.ephemeralHomeGiB === undefined ? {} : { ephemeralHome: true as const }),
+    ...(gateway.agentStoreShardId != null ? { agentStoreShardId: gateway.agentStoreShardId } : {}),
     gatewayClass: resolveGatewayClass({
       gatewayClass: gateway.gatewayClass ?? undefined,
       profile: gateway.profile ?? undefined,
@@ -4774,6 +4806,7 @@ export async function resolveLiveRevisionAsSource(
   assignmentMode: "unassigned-live";
   rootUpdatedAt: number;
   gatewayClass?: GatewayClass;
+  agentStoreShardId?: string;
 } | null> {
   const authorization = await readGatewayAuthorizationInStore(state, gatewayId);
   if (!authorization) return null;
@@ -4794,6 +4827,7 @@ export async function resolveLiveRevisionAsSource(
         assignmentMode: "unassigned-live",
         rootUpdatedAt: gateway.updatedAt,
         ...(gateway.gatewayClass ? { gatewayClass: gateway.gatewayClass } : {}),
+        ...(gateway.agentStoreShardId != null ? { agentStoreShardId: gateway.agentStoreShardId } : {}),
       }
     : null;
 }
@@ -4809,6 +4843,7 @@ export async function resolveSourceRevision(
   assignmentMode: "assigned" | "unassigned-live";
   rootUpdatedAt?: number;
   gatewayClass?: GatewayClass;
+  agentStoreShardId?: string;
 } | null> {
   const assignment = await state.gateways.assignments.get(gatewayId, uid);
   if (!assignment) return resolveLiveRevisionAsSource(state, gatewayId);
@@ -4830,5 +4865,6 @@ export async function resolveSourceRevision(
     epoch: assignment.epoch,
     assignmentMode: "assigned",
     ...(gateway.gatewayClass ? { gatewayClass: gateway.gatewayClass } : {}),
+    ...(gateway.agentStoreShardId != null ? { agentStoreShardId: gateway.agentStoreShardId } : {}),
   };
 }

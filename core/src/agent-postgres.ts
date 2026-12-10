@@ -2,11 +2,14 @@ import { existsSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { createHash } from "node:crypto";
 import pg, { type PoolClient, type QueryResultRow } from "pg";
+import { resolveAgentStoreRuntimeDsn, type AgentStoreRuntimeDsnOptions } from "./agent-store-cells.js";
 
 export interface PostgresAgentAnchor {
   storeId: string;
   schema: string;
 }
+
+export type AgentStoreQueryOptions = AgentStoreRuntimeDsnOptions;
 
 export function readPostgresAgentAnchor(file: string): PostgresAgentAnchor | null {
   if (!existsSync(file)) return null;
@@ -25,32 +28,41 @@ export function readPostgresAgentAnchor(file: string): PostgresAgentAnchor | nul
   } finally { db.close(); }
 }
 
-let pool: pg.Pool | undefined;
-let poolDsn: string | undefined;
+const poolsByDsn = new Map<string, pg.Pool>();
 
-function agentStorePool(): pg.Pool {
-  const dsn = process.env.OPENCLAW_AGENT_STORE_DSN;
-  if (!dsn) throw new Error("OPENCLAW_AGENT_STORE_DSN is required for the PostgreSQL agent store");
-  if (!pool || poolDsn !== dsn) {
-    if (pool) void pool.end();
-    poolDsn = dsn;
+function agentStorePool(options?: AgentStoreQueryOptions): pg.Pool {
+  const dsn = resolveAgentStoreRuntimeDsn(options);
+  let pool = poolsByDsn.get(dsn);
+  if (!pool) {
     pool = new pg.Pool({ connectionString: dsn, max: 4, connectionTimeoutMillis: 10_000, allowExitOnIdle: true });
     pool.on("error", (error) => console.error("PostgreSQL agent-store connection failed", error.message));
+    poolsByDsn.set(dsn, pool);
   }
   return pool;
+}
+
+export async function closeAgentStorePools(): Promise<void> {
+  const active = [...poolsByDsn.values()];
+  poolsByDsn.clear();
+  await Promise.all(active.map((pool) => pool.end()));
 }
 
 export async function queryAgentStore<Row extends QueryResultRow = QueryResultRow>(
   anchor: PostgresAgentAnchor,
   query: string,
   values: unknown[] = [],
+  options?: AgentStoreQueryOptions,
 ): Promise<Row[]> {
-  const result = await agentStorePool().query<Row>(query.replaceAll("$schema", pg.escapeIdentifier(anchor.schema)), values);
+  const result = await agentStorePool(options).query<Row>(query.replaceAll("$schema", pg.escapeIdentifier(anchor.schema)), values);
   return result.rows;
 }
 
-export async function writeAgentStore<T>(anchor: PostgresAgentAnchor, write: (client: PoolClient, schema: string) => Promise<T>): Promise<T> {
-  const client = await agentStorePool().connect();
+export async function writeAgentStore<T>(
+  anchor: PostgresAgentAnchor,
+  write: (client: PoolClient, schema: string) => Promise<T>,
+  options?: AgentStoreQueryOptions,
+): Promise<T> {
+  const client = await agentStorePool(options).connect();
   try {
     await client.query("BEGIN");
     const key = createHash("sha256").update(anchor.storeId).digest().readBigInt64BE().toString();
