@@ -84,6 +84,23 @@ describe("workspace dependency repository contract", () => {
     },
   );
 
+  it("builds every service image without a vestigial overlay stage", () => {
+    for (const service of [
+      "platform-api",
+      "llm-broker",
+      "npm-cache-proxy",
+      "gateway-router",
+      "mattermost-callback-router",
+      "gateway-edge",
+      "fleet-controller",
+      "provisioning-service",
+    ]) {
+      const image = dockerfile(`${service}/Dockerfile`);
+      expect(image).not.toMatch(/^FROM\s+scratch\s+AS\s+overlay\b/mu);
+      expect(image).not.toMatch(/--from=overlay\b/u);
+    }
+  });
+
   it("retires tarball transport, sync-local-file-deps, and verify-committed-dist", () => {
     for (const filePath of [
       "core/octogee-core.tgz",

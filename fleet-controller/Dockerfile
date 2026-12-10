@@ -1,8 +1,5 @@
 ARG NODE_BASE_IMAGE=octogee-node-base
 
-FROM scratch AS overlay
-COPY fleet-controller/src/main.ts /src/main.ts
-
 FROM scratch AS product
 COPY charts/octogee/values*.yaml /charts/octogee/
 COPY charts/octogee-gateway/values*.yaml /charts/octogee-gateway/
@@ -32,7 +29,6 @@ COPY core/tsconfig.json ./core/
 COPY core/src/ ./core/src/
 COPY fleet-controller/tsconfig.json ./fleet-controller/
 COPY fleet-controller/src ./fleet-controller/src
-COPY --from=overlay / ./fleet-controller/
 
 RUN pnpm --filter @octogee/shared build \
     && pnpm --filter @octogee/core build \
@@ -89,7 +85,6 @@ COPY --from=builder /app/shared/dist ./shared/dist
 COPY --from=builder /app/core/dist ./core/dist
 COPY --from=builder /app/fleet-controller/dist ./fleet-controller/dist
 WORKDIR /app/fleet-controller
-COPY --from=overlay / ./
 
 COPY charts/octogee         /charts/octogee
 COPY charts/octogee-gateway /charts/octogee-gateway
