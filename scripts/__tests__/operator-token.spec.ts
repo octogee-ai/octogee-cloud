@@ -1,9 +1,10 @@
 import { spawnSync } from "node:child_process";
-import { generateKeyPairSync } from "node:crypto";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createPublicKey, generateKeyPairSync } from "node:crypto";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { verifyOperatorToken } from "@octogee/core/operator-token";
 import { mintOperatorToken, parseOperatorTokenArgs } from "../ops/operator-token.mjs";
 
 const scriptPath = resolve(import.meta.dirname, "../ops/operator-token.mjs");
@@ -105,5 +106,21 @@ describe("scripts/ops/operator-token.mjs CLI", () => {
     });
     expect(res.status).toBe(0);
     expect(res.stdout.trim().split(".")).toHaveLength(3);
+  });
+
+  it("signs a token the Admin API accepts from a checkout that has built nothing", () => {
+    const checkout = mkdtempSync(join(tmpdir(), "octogee-operator-token-checkout-"));
+    tempDirs.push(checkout);
+    const root = resolve(import.meta.dirname, "../..");
+    for (const file of ["scripts/ops/operator-token.mjs", "core/src/operator-token.ts"]) {
+      cpSync(join(root, file), join(checkout, file), { recursive: true });
+    }
+    const keyFile = writeKeyFile();
+    const res = spawnSync(process.execPath, [join(checkout, "scripts/ops/operator-token.mjs"), keyFile, "ada", "--audience", "kind"], {
+      env: { PATH: process.env.PATH ?? "" },
+      encoding: "utf8",
+    });
+    expect(res.status, res.stderr).toBe(0);
+    expect(verifyOperatorToken(res.stdout.trim(), createPublicKey(readFileSync(keyFile, "utf8")), Date.now(), { audience: "kind" })).toBe("ada");
   });
 });
