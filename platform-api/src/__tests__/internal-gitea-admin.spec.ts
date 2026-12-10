@@ -214,7 +214,7 @@ describe("internal gitea-admin routes (HTTP short-lived bearer auth + single pro
 
     await request(app)
       .post("/internal/gitea/ensure-user")
-      .send({ slug: "acme", pubKey })
+      .send({ slug: "acme", pubKey: `  ${pubKey}\n` })
       .expect(204);
     expect(gitWait).toHaveBeenCalledWith("uid-acme", null, expect.anything());
     expect(mockHost.registerKey).toHaveBeenCalledWith("acme", pubKey, "shared-blue/pod-a");

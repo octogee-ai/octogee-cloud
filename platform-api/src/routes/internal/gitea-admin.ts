@@ -440,7 +440,7 @@ function installLegacySshKeyCompatRoutes(routes: Router, provisioningService: Pr
     const keyOwner = gatewayKeyOwnerForRequest(req, res);
     if (!keyOwner) return;
     const hasServiceHolder = typeof serviceHolder === "string" && serviceHolder !== "";
-    const publicKey = hasServiceHolder ? pubKey.trim() : pubKey;
+    const publicKey = pubKey.trim();
     const respondRegistered = () => {
       if (hasServiceHolder) {
         res.status(200).json({ registeredOn: "git-host" });
@@ -477,7 +477,7 @@ function installLegacySshKeyCompatRoutes(routes: Router, provisioningService: Pr
     const keyOwner = gatewayKeyOwnerForRequest(req, res);
     if (!keyOwner) return;
     try {
-      await gitHost().releaseKey(slug, pubKey, keyOwner);
+      await gitHost().releaseKey(slug, pubKey.trim(), keyOwner);
       res.status(204).end();
     } catch (err) {
       logger.error("internal/gitea release-user-key failed", { err, slug, holder: keyOwner });

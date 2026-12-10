@@ -1,7 +1,15 @@
 import express from "express";
 import request from "supertest";
 import { describe, expect, it, vi } from "vitest";
-import { centralGatewayReleasePayload, type CentralReleaseAuthority, type ReleaseDigestManifest } from "@octogee/core/artifact-registry";
+import { centralGatewayReleasePayload, resolveImmutableGatewayRelease, type CentralReleaseAuthority, type ReleaseDigestManifest } from "@octogee/core/artifact-registry";
+
+vi.mock("@octogee/core/artifact-registry", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@octogee/core/artifact-registry")>();
+  return {
+    ...actual,
+    resolveImmutableGatewayRelease: vi.fn(actual.resolveImmutableGatewayRelease),
+  };
+});
 import { appendGatewayRelease, asDurableGatewayRoot } from "@octogee/core/gateway-release-append";
 import { gatewayArtifactFromReleasePayload } from "@octogee/core/gateway-live-release";
 import { createDocumentFixtureStore, FIXTURE_SIZING_PROFILES } from "@octogee/core-testing/journal-store";
@@ -635,6 +643,26 @@ describe("automatic environment Builder release", () => {
     const { call, store } = await environmentFixture(compatible, true, sameOpenclawDifferentBuilderDigest);
     await call().expect(409);
     expect(await store.journal.operations.listForUid(uid, { kind: "migrate-user" })).toHaveLength(0);
+  });
+
+  it("returns blocked without preparing a rebuild candidate when a same-OpenClaw target digest is unverifiable", async () => {
+    const { call, store } = await environmentFixture(compatible, false, false);
+    const unverifiableArtifact = { ...gatewayArtifactFromReleasePayload(payload), profileImages: undefined };
+    vi.mocked(resolveImmutableGatewayRelease).mockResolvedValueOnce({
+      ok: {
+        sourceSha: manifest.sourceSha,
+        manifestDigest: manifest.manifestDigest,
+        openclawVersion: manifest.openclawVersion,
+        openclawSourceSha: manifest.openclawSourceSha ?? null,
+        openclawUpstreamRef: manifest.openclawUpstreamRef,
+        payloadHash,
+        payload: { ...payload, profileImages: undefined },
+        artifact: unverifiableArtifact,
+      },
+    });
+    const res = await call().expect(200);
+    expect(res.body).toEqual({ status: "blocked" });
+    expect(await store.gateways.roots.list({ gatewayClass: "isolated", ownerUid: uid })).toHaveLength(1);
   });
 });
 
