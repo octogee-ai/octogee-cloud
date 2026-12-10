@@ -1289,6 +1289,81 @@ describe("applyDefaultAgentToolsConvergence — plan-gated tools reassert when n
     expect(JSON.stringify(calls)).not.toContain('"list"');
   });
 
+  it("clears existing Shared tools.allow with allow: null on agents.entries and deletes allow on agents.list when applying house-only alsoAllow", async () => {
+    const keyedCurrent = {
+      agents: {
+        entries: {
+          [id]: {
+            model: "picked/model",
+            tools: { allow: ["read", "write"], fs: { workspaceOnly: true } },
+          },
+        },
+      },
+    };
+    const keyedCalls: object[] = [];
+    const keyedPaths: Array<string[] | undefined> = [];
+    await expect(applyDefaultAgentToolsConvergence("tester-70", true, {
+      applyConfigPatch: async (args) => {
+        keyedCalls.push(args.buildPatch(keyedCurrent));
+        keyedPaths.push(args.buildReplacePaths?.(keyedCurrent));
+        return { mode: "rpc", attempts: 1 };
+      },
+    })).resolves.toBe(true);
+    expect(keyedPaths).toEqual([[
+      `agents.entries.${id}.model.fallbacks`,
+      `agents.entries.${id}.tools.alsoAllow`,
+      `agents.entries.${id}.tools.allow`,
+    ]]);
+    expect(keyedCalls).toEqual([
+      {
+        agents: {
+          entries: {
+            [id]: {
+              model: "picked/model",
+              tools: {
+                fs: { workspaceOnly: true },
+                ...HOUSE_MODEL_DEFAULT_AGENT_TOOLS,
+                allow: null,
+              },
+            },
+          },
+        },
+      },
+    ]);
+
+    const listCurrent = {
+      agents: {
+        list: [{ id, model: "picked/model", tools: { allow: ["read", "write"], fs: { workspaceOnly: true } } }],
+      },
+    };
+    const listCalls: object[] = [];
+    const listPaths: Array<string[] | undefined> = [];
+    await expect(applyDefaultAgentToolsConvergence("tester-70", true, {
+      applyConfigPatch: async (args) => {
+        listCalls.push(args.buildPatch(listCurrent));
+        listPaths.push(args.buildReplacePaths?.(listCurrent));
+        return { mode: "rpc", attempts: 1 };
+      },
+    })).resolves.toBe(true);
+    expect(listPaths).toEqual([[
+      "agents.list",
+      "agents.list[].model.fallbacks",
+      "agents.list[].tools.alsoAllow",
+      "agents.list[].tools.allow",
+    ]]);
+    expect(listCalls).toEqual([
+      {
+        agents: {
+          list: [{
+            id,
+            model: "picked/model",
+            tools: { fs: { workspaceOnly: true }, ...HOUSE_MODEL_DEFAULT_AGENT_TOOLS },
+          }],
+        },
+      },
+    ]);
+  });
+
   it("returns false and logs loudly when the agent entry is absent — never a silent success on the repair path", async () => {
     const logs: string[] = [];
     const r = await applyDefaultAgentToolsConvergence("tester-70", false, {

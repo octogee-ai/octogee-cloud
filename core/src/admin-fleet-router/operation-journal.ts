@@ -424,6 +424,7 @@ function addSharedRebuildRetargetRoute(router: Router, deps: FleetRouterDeps, mu
               oldTargetGatewayId: plan.oldTargetGatewayId,
               agentStoreShardId: expectedCleanup.agentStoreShardId,
               sourceSchemas: expectedCleanup.sourceSchemas,
+              ...(expectedCleanup.boundAt !== undefined ? { requireSourceSchemasPresent: true } : {}),
               assertCurrent: async () => {
                 const current = await store.transaction({ label: "verify-shared-rebuild-retarget-custody", readOnly: true }, tx =>
                   retargetParkedSharedRebuild(tx, { operationId, toGatewayId, now: Date.now() }));
@@ -431,7 +432,10 @@ function addSharedRebuildRetargetRoute(router: Router, deps: FleetRouterDeps, mu
                   current.parkedAt !== plan.parkedAt ||
                   current.oldTargetGatewayId !== plan.oldTargetGatewayId ||
                   current.uncommittedFreshStoreCleanup?.oldTargetPodUid !== expectedCleanup.oldTargetPodUid ||
-                  current.uncommittedFreshStoreCleanup?.reservedAt !== expectedCleanup.reservedAt
+                  current.uncommittedFreshStoreCleanup?.reservedAt !== expectedCleanup.reservedAt ||
+                  current.uncommittedFreshStoreCleanup?.boundAt !== expectedCleanup.boundAt ||
+                  JSON.stringify(current.uncommittedFreshStoreCleanup?.boundTargetSchemas ?? null) !==
+                    JSON.stringify(expectedCleanup.boundTargetSchemas ?? null)
                 ) {
                   throw new SharedRebuildRetargetRefused("Shared rebuild state changed during uncommitted fresh store cleanup");
                 }

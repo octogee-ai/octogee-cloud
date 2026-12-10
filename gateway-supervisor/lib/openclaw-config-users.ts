@@ -10,6 +10,7 @@ import {
   PRODUCTIVITY_TOOL_NAMES,
   PROJECT_AGENT_ALLOWED_TOOLS,
   PROJECT_AGENT_DENIED_TOOLS,
+  SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS,
 } from "@octogee/core/system-config-invariants";
 import {
   mattermostAccountSecretRef,
@@ -342,7 +343,7 @@ export function buildSafeDefaultAgent(env: NodeJS.ProcessEnv = process.env): Rec
     workspace: `${env.OPENCLAW_DIR || "/home/node/.openclaw"}/workspace-${SAFE_DEFAULT_AGENT_ID}`,
     tools: {
       profile: "minimal",
-      alsoAllow: [],
+      allow: [...SHARED_UNKNOWN_AGENT_ALLOWED_TOOLS],
       deny: [...USER_CODE_DENIED_TOOLS],
       fs: { workspaceOnly: true },
       toolsBySender: {},

@@ -422,4 +422,21 @@ describe("cleanupUncommittedSharedRebuildStores", () => {
     expect(statements().some(sql => sql.includes("DROP SCHEMA"))).toBe(false);
     expect(statements().at(-1)).toBe("ROLLBACK");
   });
+
+  it("refuses and rolls back before dropping target schemas when requireSourceSchemasPresent is true and a source schema is missing", async () => {
+    on("SELECT current_user", rows({ current_user: "fixture_admin" }));
+    on((sql, params) => sql.includes("WHERE n.nspname = $1") && sql.includes("SELECT r.rolname") && params[0] === sourceSchema,
+      rows());
+
+    await expect(cleanupUncommittedSharedRebuildStores(ADMIN_DSN, {
+      uid: "uid-alice",
+      slug: "alice",
+      oldTargetGatewayId: "shared-broken",
+      sourceSchemas: [sourceSchema],
+      requireSourceSchemasPresent: true,
+      assertCurrent: current,
+    })).rejects.toThrow(/source schema.*missing/i);
+    expect(statements().some(sql => sql.includes("DROP SCHEMA"))).toBe(false);
+    expect(statements().at(-1)).toBe("ROLLBACK");
+  });
 });
