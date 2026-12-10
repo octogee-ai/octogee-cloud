@@ -1759,9 +1759,22 @@ export const SHARED_REBUILD_RETARGET_MUTATION = "retarget-shared-rebuild";
 
 export class SharedRebuildRetargetRefused extends Error {
   override name = "SharedRebuildRetargetRefused";
-  constructor(message: string, readonly status: 404 | 409 = 409) {
+  constructor(message: string, readonly status: 404 | 409 | 503 = 409) {
     super(message);
   }
+}
+
+export interface UncommittedFreshStoreCleanupPlan {
+  oldTargetGatewayId: string;
+  oldTargetPodUid: string;
+  reservedAt: number;
+  agentStoreShardId: string;
+  sourceSchemas: string[];
+}
+
+export interface UncommittedFreshStoreCleanupOutcome {
+  droppedSchemas: string[];
+  revokedSourceSchemas: string[];
 }
 
 export interface SharedRebuildRetargetPlan {
@@ -1777,6 +1790,7 @@ export interface SharedRebuildRetargetPlan {
   oldTargetRelease: SharedRebuildRelease;
   targetRelease: SharedRebuildRelease;
   plannedSharedRestore: { targetPodUid: string; targetPodName: string };
+  uncommittedFreshStoreCleanup?: UncommittedFreshStoreCleanupPlan;
 }
 
 export interface SharedRebuildRetargetApproval {
@@ -1784,6 +1798,7 @@ export interface SharedRebuildRetargetApproval {
   reason: string;
   auditId: string;
   expectedParkedAt: number;
+  uncommittedFreshStoreCleanup?: UncommittedFreshStoreCleanupOutcome;
 }
 
 export interface RetargetSharedRebuildRequest {
@@ -1796,9 +1811,10 @@ export interface RetargetSharedRebuildRequest {
 export interface SharedRebuildRetargetResult extends SharedRebuildRetargetPlan {
   auditId?: string;
   park?: OperationStallPark;
+  uncommittedFreshStoreCleanupResult?: UncommittedFreshStoreCleanupOutcome;
 }
 
-function requireRetarget(condition: unknown, message: string, status: 404 | 409 = 409): asserts condition {
+function requireRetarget(condition: unknown, message: string, status: 404 | 409 | 503 = 409): asserts condition {
   if (!condition) throw new SharedRebuildRetargetRefused(message, status);
 }
 
@@ -1874,12 +1890,59 @@ function readRetargetSelection(op: Stored<OperationRecord>, toGatewayId: string)
   return { scope, sourcePodUid: sourcePod.uid as string, oldTargetPodUid: targetPod.uid as string };
 }
 
-function readRetargetDispatchedState(op: Stored<OperationRecord>, scope: ReturnType<typeof readAutomaticSharedSelection>, sourcePodUid: string) {
+interface UncommittedFreshStoreReceipt {
+  podUid: string;
+  reservedAt: number;
+  roster?: string[];
+  sourceAnchors?: unknown[];
+}
+
+function readUncommittedFreshStoreReceipt(
+  rawReceipt: unknown,
+  oldTargetPodUid: string,
+): UncommittedFreshStoreReceipt | undefined {
+  if (rawReceipt === undefined) return undefined;
+  const receipt = recordObject(rawReceipt);
+  requireRetarget(receipt !== undefined, "Shared rebuild has a malformed fresh runtime store receipt");
+  requireRetarget(
+    receipt.boundAt === undefined && receipt.anchors === undefined && receipt.auxiliary === undefined && receipt.state === undefined,
+    "Shared rebuild already bound fresh runtime stores on the current target",
+  );
+  requireRetarget(
+    receipt.podUid === oldTargetPodUid && validClaimStart(receipt.reservedAt),
+    "Shared rebuild fresh runtime store receipt does not match its current target",
+  );
+  if (receipt.roster !== undefined) {
+    requireRetarget(
+      Array.isArray(receipt.roster) && receipt.roster.every(nonEmptyText),
+      "Shared rebuild fresh runtime store receipt has an invalid roster",
+    );
+  }
+  if (receipt.sourceAnchors !== undefined) {
+    requireRetarget(
+      Array.isArray(receipt.sourceAnchors),
+      "Shared rebuild fresh runtime store receipt has invalid source anchors",
+    );
+  }
+  return {
+    podUid: receipt.podUid as string,
+    reservedAt: receipt.reservedAt as number,
+    ...(receipt.roster !== undefined ? { roster: receipt.roster as string[] } : {}),
+    ...(receipt.sourceAnchors !== undefined ? { sourceAnchors: receipt.sourceAnchors as unknown[] } : {}),
+  };
+}
+
+function readRetargetDispatchedState(
+  op: Stored<OperationRecord>,
+  scope: ReturnType<typeof readAutomaticSharedSelection>,
+  sourcePodUid: string,
+  oldTargetPodUid: string,
+) {
   const intent = op.restoreAttempt;
   const saved = op.sourceRuntimeRecovery;
   const exclusion = recordObject(saved?.sharedSourceExclusionConfirmed);
   requireRetarget(intent !== undefined && intent.phase === "dispatched", "Shared rebuild retarget requires a dispatched restore attempt");
-  requireRetarget(intent.freshRuntimeStoreReceipt === undefined, "Shared rebuild already reserved fresh runtime stores on the current target");
+  const reservedReceipt = readUncommittedFreshStoreReceipt(intent.freshRuntimeStoreReceipt, oldTargetPodUid);
   requireRetarget([
     intent.freshRuntimeStores === true, intent.gatewayId === scope.toGatewayId, intent.fromGatewayId === scope.fromGatewayId,
     intent.uid === scope.uid, intent.slug === scope.slug, intent.operationId === op.id,
@@ -1894,7 +1957,7 @@ function readRetargetDispatchedState(op: Stored<OperationRecord>, scope: ReturnT
     isDeepStrictEqual(exclusion, intent.sharedSourceExclusion), exclusion.podUid === sourcePodUid,
     Array.isArray(exclusion.excludedAgentIds) && exclusion.excludedAgentIds.length > 0,
   ].every(Boolean), "Shared rebuild requires a confirmed source exclusion matching its dispatched restore");
-  return { intent, saved, exclusion };
+  return { intent, saved, exclusion, reservedReceipt };
 }
 
 function assertRetargetAssignmentsAndTransfer(
@@ -1930,15 +1993,20 @@ function assertRetargetAssignmentsAndTransfer(
 async function readRetargetCurrentCustody(
   tx: PlatformStateTransaction,
   scope: ReturnType<typeof readAutomaticSharedSelection>,
-  intent: Readonly<Record<string, unknown>>,
-  saved: Readonly<Record<string, unknown>>,
-  exclusion: Readonly<Record<string, unknown>>,
+  dispatched: {
+    intent: Readonly<Record<string, unknown>>;
+    saved: Readonly<Record<string, unknown>>;
+    exclusion: Readonly<Record<string, unknown>>;
+    reservedReceipt: UncommittedFreshStoreReceipt | undefined;
+  },
 ) {
+  const { intent, saved, exclusion, reservedReceipt } = dispatched;
   const { op, uid, slug, fromGatewayId, toGatewayId: oldTargetGatewayId } = scope;
-  const [user, assignments, transfer, oldTargetRuntime, activeOps] = await Promise.all([
+  const [user, assignments, transfer, oldTargetRuntime, activeOps, agentStores] = await Promise.all([
     tx.users.records.get(uid), tx.gateways.assignments.listForUid(uid),
     tx.users.scheduleTransfers.get(uid, `mig-${op.id}`), tx.fleetRegistry.get(oldTargetGatewayId),
     tx.journal.operations.listForUid(uid, { statuses: ["pending", "running"] }),
+    tx.users.agentStores.list(uid),
   ]);
   requireRetarget(user !== null && [
     automaticSharedUserMatches(user, slug, fromGatewayId), user.fences.migration?.operationId === op.id,
@@ -1947,8 +2015,12 @@ async function readRetargetCurrentCustody(
     activeOps.every(candidate => candidate.id === op.id),
   ].every(Boolean), "Shared rebuild owner custody or fences changed");
   const oldRestoreFence = user.fences.restoreFence;
-  requireRetarget(oldRestoreFence !== undefined && isDeepStrictEqual(oldRestoreFence, intent),
-    "Shared rebuild restore fence does not match its dispatched restore attempt");
+  const { freshRuntimeStoreReceipt: _receipt, ...intentWithoutReceipt } = intent;
+  requireRetarget(
+    oldRestoreFence !== undefined &&
+      (isDeepStrictEqual(oldRestoreFence, intent) || isDeepStrictEqual(oldRestoreFence, intentWithoutReceipt)),
+    "Shared rebuild restore fence does not match its dispatched restore attempt",
+  );
   let roster: string[];
   try {
     roster = await readSharedRebuildAgentIds(tx, uid, slug);
@@ -1956,8 +2028,24 @@ async function readRetargetCurrentCustody(
     throw new SharedRebuildRetargetRefused("Shared rebuild agent roster changed");
   }
   requireRetarget(isDeepStrictEqual(exclusion.excludedAgentIds, roster), "Shared rebuild confirmed source exclusion does not match current agent roster");
+  const allStoresUncommittedOnSource = agentStores.every(row =>
+    row.gatewayId === fromGatewayId &&
+    (row.assignmentEpoch === null || row.assignmentEpoch <= scope.expectedSourceEpoch) &&
+    (!(row.kind === "agent" && roster.includes(row.agentId)) ||
+      row.assignmentEpoch === null || row.assignmentEpoch === scope.expectedSourceEpoch));
+  requireRetarget(allStoresUncommittedOnSource, "Shared rebuild already has agent stores bound outside the source gateway");
+  if (reservedReceipt?.roster !== undefined) {
+    requireRetarget(isDeepStrictEqual(reservedReceipt.roster, roster), "Shared rebuild fresh runtime store receipt roster changed");
+  }
+  if (reservedReceipt?.sourceAnchors !== undefined) {
+    const currentInventory = agentStores.map(({ revision: _revision, ...record }) => record);
+    requireRetarget(
+      isDeepStrictEqual(currentInventory, reservedReceipt.sourceAnchors),
+      "Shared rebuild agent store inventory changed after fresh runtime store reservation",
+    );
+  }
   const oldTargetAssignment = assertRetargetAssignmentsAndTransfer(scope, assignments, transfer, saved.savedAt, oldTargetRuntime);
-  return { user, oldRestoreFence, oldTargetAssignment };
+  return { user, oldRestoreFence, oldTargetAssignment, agentStores };
 }
 
 function retargetHeartbeatReady(runtime: FleetRegistryRecord, liveRelease: number | null, slug: string, now: number): boolean {
@@ -2027,6 +2115,7 @@ async function resolveRetargetDestination(tx: PlatformStateTransaction, input: {
   requireRetarget(matchesHash(payloadHash, PAYLOAD_HASH) && payloadHash !== sourceRelease.payloadHash,
     "new target gateway release payload must differ from source release for durable rebuild");
   return {
+    agentStoreShardId: expectedShard,
     targetRelease: { release: liveRelease, openclawSourceSha: artifact.openclawSourceSha, payloadHash },
     plannedSharedRestore: { targetPodUid, targetPodName },
   };
@@ -2041,22 +2130,41 @@ export async function retargetParkedSharedRebuild(
   requireRetarget(op !== null, "operation not found", 404);
   const park = assertRetargetOperationHeader(op, operationId);
   const { scope, sourcePodUid, oldTargetPodUid } = readRetargetSelection(op, toGatewayId);
-  const { intent, saved, exclusion } = readRetargetDispatchedState(op, scope, sourcePodUid);
-  const { user, oldRestoreFence, oldTargetAssignment } = await readRetargetCurrentCustody(tx, scope, intent, saved, exclusion);
-  const { targetRelease, plannedSharedRestore } = await resolveRetargetDestination(tx, {
+  const dispatched = readRetargetDispatchedState(op, scope, sourcePodUid, oldTargetPodUid);
+  const { saved, reservedReceipt } = dispatched;
+  const { user, oldRestoreFence, oldTargetAssignment, agentStores } = await readRetargetCurrentCustody(
+    tx, scope, dispatched,
+  );
+  const { agentStoreShardId, targetRelease, plannedSharedRestore } = await resolveRetargetDestination(tx, {
     fromGatewayId: scope.fromGatewayId, oldTargetGatewayId: scope.toGatewayId, toGatewayId,
     user, slug: scope.slug, sourcePodUid, oldTargetPodUid, sourceRelease: scope.sourceRelease, now,
   });
+  const uncommittedFreshStoreCleanup: UncommittedFreshStoreCleanupPlan | undefined = reservedReceipt
+    ? {
+        oldTargetGatewayId: scope.toGatewayId,
+        oldTargetPodUid: reservedReceipt.podUid,
+        reservedAt: reservedReceipt.reservedAt,
+        agentStoreShardId,
+        sourceSchemas: [...new Set(agentStores.map(row => row.schema))].sort(),
+      }
+    : undefined;
   const plan: SharedRebuildRetargetPlan = {
     operationId: op.id, uid: scope.uid, slug: scope.slug, fromGatewayId: scope.fromGatewayId,
     oldTargetGatewayId: scope.toGatewayId, toGatewayId, sourceAssignmentEpoch: scope.expectedSourceEpoch,
     targetAssignmentEpoch: scope.expectedSourceEpoch + 1, parkedAt: park.parkedAt,
     oldTargetRelease: scope.targetRelease, targetRelease, plannedSharedRestore,
+    ...(uncommittedFreshStoreCleanup ? { uncommittedFreshStoreCleanup } : {}),
   };
   if (!approval) return plan;
   requireRetarget(approval.expectedParkedAt === park.parkedAt && Boolean(approval.actor.trim()) &&
     Boolean(approval.reason.trim()) && Boolean(approval.auditId),
   "Shared rebuild retarget approval is stale or incomplete");
+  if (uncommittedFreshStoreCleanup) {
+    requireRetarget(
+      approval.uncommittedFreshStoreCleanup !== undefined,
+      "Shared rebuild uncommitted fresh runtime stores must be cleaned up before retargeting",
+    );
+  }
   const { targetPreflight: _clearedPreflight, ...nextRecovery } = saved;
   const nextInput = {
     ...op.input,
@@ -2069,6 +2177,9 @@ export async function retargetParkedSharedRebuild(
       plannedSharedRestore: op.input.plannedSharedRestore,
       auditId: approval.auditId,
       at: now,
+      ...(approval.uncommittedFreshStoreCleanup
+        ? { uncommittedFreshStoreCleanup: approval.uncommittedFreshStoreCleanup }
+        : {}),
     },
   };
   const resumed = await resumeParkedOperationInTransaction(tx, {
@@ -2090,5 +2201,12 @@ export async function retargetParkedSharedRebuild(
     sourceRuntimeRecovery: nextRecovery,
     lastProgressAt: now,
   }, { status: ["pending"], startedAt: null });
-  return { ...plan, auditId: approval.auditId, park: resumed };
+  return {
+    ...plan,
+    auditId: approval.auditId,
+    park: resumed,
+    ...(approval.uncommittedFreshStoreCleanup
+      ? { uncommittedFreshStoreCleanupResult: approval.uncommittedFreshStoreCleanup }
+      : {}),
+  };
 }

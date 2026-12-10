@@ -1243,7 +1243,73 @@ describe("parked automatic Shared rebuild retarget", () => {
     expect(await h.store.gateways.assignments.get(newTargetGw, uid)).toMatchObject({ state: "migrating", epoch: sourceEpoch + 1 });
   });
 
-  it("refuses non-existent, non-parked, post-cutover, and fresh-store-bound operations", async () => {
+  it("plans and applies retarget when an uncommitted freshRuntimeStoreReceipt is reserved on the old target", async () => {
+    const h = await parkedSharedRebuild();
+    const sourceAnchor = {
+      kind: "agent" as const,
+      agentId: `octogee-${slug}-coach`,
+      storeId: "11111111-2222-4333-8444-555555555555",
+      schema: "octogee_agent_source1111111111",
+      gatewayId: sourceGw,
+      generation: null,
+      assignmentEpoch: sourceEpoch,
+      recordedAt: now - 500,
+    };
+    await h.store.users.agentStores.put(uid, sourceAnchor);
+    const opBefore = (await h.store.journal.operations.get(retargetOpId))!;
+    // Mimics real fleet-broker: patches operation.restoreAttempt with freshRuntimeStoreReceipt
+    // while user.fences.restoreFence stays without freshRuntimeStoreReceipt.
+    await h.store.journal.operations.patch(retargetOpId, {
+      restoreAttempt: {
+        ...opBefore.restoreAttempt,
+        freshRuntimeStoreReceipt: {
+          podUid: "old-pod",
+          roster: [`octogee-${slug}-coach`],
+          sourceAnchors: [sourceAnchor],
+          reservedAt: now - 50,
+        },
+      },
+    });
+
+    const plan = await h.retarget();
+    expect(plan.uncommittedFreshStoreCleanup).toEqual({
+      oldTargetGatewayId: oldTargetGw,
+      oldTargetPodUid: "old-pod",
+      reservedAt: now - 50,
+      agentStoreShardId: "agent_store_01",
+      sourceSchemas: [sourceAnchor.schema],
+    });
+
+    // Apply without cleanup attestation refuses.
+    await expect(h.retarget(newTargetGw, {
+      actor: "operator-1", reason: "broken target build", auditId: "audit-retarget-no-cleanup", expectedParkedAt: h.parkedAt,
+    })).rejects.toThrow(/uncommitted fresh runtime stores must be cleaned up/i);
+
+    const cleanupOutcome = {
+      droppedSchemas: ["octogee_agent_staged2222222222"],
+      revokedSourceSchemas: [sourceAnchor.schema],
+    };
+    const committed = await h.retarget(newTargetGw, {
+      actor: "operator-1",
+      reason: "broken target build",
+      auditId: "audit-retarget-with-cleanup",
+      expectedParkedAt: h.parkedAt,
+      uncommittedFreshStoreCleanup: cleanupOutcome,
+    });
+    expect(committed.uncommittedFreshStoreCleanupResult).toEqual(cleanupOutcome);
+
+    const opAfter = (await h.store.journal.operations.get(retargetOpId))!;
+    expect(opAfter.gatewayId).toBe(newTargetGw);
+    expect(opAfter.restoreAttempt).toBeUndefined();
+    expect(opAfter.input.retargetedFrom).toMatchObject({
+      toGatewayId: oldTargetGw,
+      uncommittedFreshStoreCleanup: cleanupOutcome,
+    });
+    expect((await h.store.users.records.get(uid))?.fences.restoreFence).toBeUndefined();
+    expect(await h.store.gateways.assignments.get(oldTargetGw, uid)).toBeNull();
+  });
+
+  it("refuses non-existent, non-parked, post-cutover, and already-bound fresh-store operations", async () => {
     const h = await parkedSharedRebuild();
     await expect(h.store.transaction({ label: "missing", readOnly: true }, tx =>
       retargetParkedSharedRebuild(tx, { operationId: "placement-" + "0".repeat(32), toGatewayId: newTargetGw, now }),
@@ -1257,12 +1323,33 @@ describe("parked automatic Shared rebuild retarget", () => {
     await committed.store.journal.operations.patch(retargetOpId, { cutoverCommittedAt: now - 5 });
     await expect(committed.retarget()).rejects.toThrow(SharedRebuildRetargetRefused);
 
-    const bound = await parkedSharedRebuild();
-    const op = (await bound.store.journal.operations.get(retargetOpId))!;
-    await bound.store.journal.operations.patch(retargetOpId, {
-      restoreAttempt: { ...op.restoreAttempt, freshRuntimeStoreReceipt: { podUid: "old-pod", reservedAt: now - 50 } },
+    const boundReceipt = await parkedSharedRebuild();
+    const boundOp = (await boundReceipt.store.journal.operations.get(retargetOpId))!;
+    await boundReceipt.store.journal.operations.patch(retargetOpId, {
+      restoreAttempt: {
+        ...boundOp.restoreAttempt,
+        freshRuntimeStoreReceipt: {
+          podUid: "old-pod",
+          reservedAt: now - 50,
+          boundAt: now - 40,
+          anchors: [{ agentId: `octogee-${slug}-coach`, storeId: "11111111-2222-4333-8444-555555555555", schema: "octogee_agent_bound" }],
+        },
+      },
     });
-    await expect(bound.retarget()).rejects.toThrow(SharedRebuildRetargetRefused);
+    await expect(boundReceipt.retarget()).rejects.toThrow(SharedRebuildRetargetRefused);
+
+    const boundAgentStore = await parkedSharedRebuild();
+    await boundAgentStore.store.users.agentStores.put(uid, {
+      kind: "agent",
+      agentId: `octogee-${slug}-coach`,
+      storeId: "11111111-2222-4333-8444-555555555555",
+      schema: "octogee_agent_bound_on_target",
+      gatewayId: oldTargetGw,
+      generation: null,
+      assignmentEpoch: sourceEpoch + 1,
+      recordedAt: now - 40,
+    });
+    await expect(boundAgentStore.retarget()).rejects.toThrow(SharedRebuildRetargetRefused);
   });
 
   it.each([

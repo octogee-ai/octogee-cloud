@@ -15,7 +15,7 @@ import { hasUserActivationTargetRollback, readUserActivationRollRecoveryCustody 
 import { createMigrationAgentStorePreparer, readUserAgentStoreInventory, type PrepareMigrationAgentStores } from "./migration-agent-stores.js";
 import { prepareIsolatedRecoveryTarget } from "./isolated-recovery-target.js";
 import { createGatewayCredentialEnsurers, resolveStoredGatewayAgentStoreShardId } from "./gateway-credential-ensurers.js";
-import { createAgentStoreCredentialProvisioner, createAgentStoreCredentialRevoker, createAgentStoreCredentialRetirementVerifier, createAgentStoreOwnershipTransferer, assertNoUserAgentStores, eraseUserAgentStores } from "@octogee/core/agent-store-credentials";
+import { createAgentStoreCredentialProvisioner, createAgentStoreCredentialRevoker, createAgentStoreCredentialRetirementVerifier, createAgentStoreOwnershipTransferer, assertNoUserAgentStores, eraseUserAgentStores, cleanupUncommittedSharedRebuildStores } from "@octogee/core/agent-store-credentials";
 import { createAgentStoreCellRegistryFromEnv, resolveAgentStoreCellAllocationFromEnv, type AgentStoreCellRegistry } from "@octogee/core/agent-store-cells";
 import { createUserAgentStoreErasure, preserveUserGatewayRetirement, type SharedAgentErasureSource } from "./lib/user-ops/agent-store-erasure.js";
 import { eraseUserComputerStorage } from "./lib/user-home-erasure.js";
@@ -2509,6 +2509,7 @@ function controllerTaskComposition(): ControllerTaskComposition<ControllerDeps> 
     observeEphemeralNodeWithCompute,
     createUserHomeServices,
     buildUserSignInHosts,
+    cleanupUncommittedSharedRebuildStores: (scope) => cleanupUncommittedSharedRebuildStores(agentStoreAdminCells(), scope),
   };
 }
 

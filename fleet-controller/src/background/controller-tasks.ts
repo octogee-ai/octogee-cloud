@@ -92,6 +92,7 @@ export interface ControllerTaskComposition<D extends ControllerTaskDeps> {
   observeEphemeralNodeWithCompute: (store: PlatformStateStore, log: (message: string) => void) => ObserveEphemeralNodeExclusion;
   createUserHomeServices: (store: PlatformStateStore, log: (message: string) => void, journal?: HomeServiceJournal) => ReturnType<AdminUserHome["services"]>;
   buildUserSignInHosts: (log: (message: string) => void) => UserSignInHosts;
+  cleanupUncommittedSharedRebuildStores?: HttpServerDeps["cleanupUncommittedSharedRebuildStores"];
 }
 
 export interface ControllerBackgroundTasksInput<D extends ControllerTaskDeps> {
@@ -248,6 +249,9 @@ export function startControllerHttpServer<D extends ControllerTaskDeps>(
     ...(controller.requestImmediateReconcileTick ? { requestGatewayReconcile: controller.requestImmediateReconcileTick } : {}),
     ...adminNativeReturnOptions(deps),
     strandedSource: strandedSourceGateway,
+    ...(controller.cleanupUncommittedSharedRebuildStores
+      ? { cleanupUncommittedSharedRebuildStores: controller.cleanupUncommittedSharedRebuildStores }
+      : {}),
     ...(controller.gatewayVmSpec ? { userHome: adminUserHome(controller, deps.store, controller.gatewayVmSpec) } : {}),
     readHostedSizingKey: sizing.readHostedSizingKey,
     logs: {

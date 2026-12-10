@@ -1,3 +1,4 @@
+import express from "express";
 import request from "supertest";
 import type { Router } from "express";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -19,10 +20,12 @@ import {
   type ChangingRequest,
   type Seed,
 } from "@octogee/core-testing/admin-dry-run-app";
+import { createDocumentFixtureStore, FIXTURE_SIZING_PROFILES } from "@octogee/core-testing/journal-store";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
+import { addAdminFleetRoutes } from "./admin-fleet-router.js";
 import { continuousPlacementMigrationOperationId } from "./placement-migrations.js";
-import { FIXTURE_SIZING_PROFILES } from "@octogee/core-testing/journal-store";
 import { PARKED_OPERATION_WAITING_ON } from "./operation-stall-park.js";
+import { noUserAccounts } from "./user-account.js";
 
 const compensatedScope = { uid: "uid-retry", builderSlug: "retry", fromGatewayId: "shared-a",
   toGatewayId: "shared-b", sourceAssignmentEpoch: 1 };
@@ -664,6 +667,131 @@ describe("every changing route", () => {
     expect(h.snapshot()).not.toBe(before);
     // Second call fails cleanly with 409 because operation is no longer parked.
     await request(h.app).post(sharedRetargetPath).send({ toGatewayId: "shared-c", reason: "repeat" }).expect(409);
+  });
+
+  it("plans uncommitted fresh store cleanup on dry-run, runs cleanup on apply, and refuses bound stores", async () => {
+    const { uid, builderSlug, fromGatewayId, toGatewayId: oldTarget, sourceAssignmentEpoch } = compensatedScope;
+    const sourceAnchorDoc = {
+      agentId: `octogee-${builderSlug}-coach`,
+      storeId: "11111111-2222-4333-8444-555555555555",
+      schema: "octogee_agent_source1111111111",
+      gatewayId: fromGatewayId,
+      assignmentEpoch: sourceAssignmentEpoch,
+      recordedAt: Date.now() - 500,
+    };
+    const sourceAnchor = { kind: "agent" as const, ...sourceAnchorDoc, generation: null };
+    const buildSeed = (receipt: Record<string, unknown>): Seed => {
+      const seed = parkedSharedRetargetFleet();
+      const opKey = `glmOperations/${compensatedId}`;
+      const opDoc = seed[opKey] as Record<string, unknown>;
+      return {
+        ...seed,
+        [`users/${uid}/agentStores/${sourceAnchor.agentId}`]: sourceAnchorDoc,
+        [opKey]: {
+          ...opDoc,
+          restoreAttempt: {
+            ...(opDoc.restoreAttempt as Record<string, unknown>),
+            freshRuntimeStoreReceipt: receipt,
+          },
+        },
+      };
+    };
+
+    const reservedAt = Date.now() - 80;
+    const uncommittedSeed = buildSeed({
+      podUid: "old-target-pod",
+      roster: [sourceAnchor.agentId],
+      sourceAnchors: [sourceAnchor],
+      reservedAt,
+    });
+
+    // Without cleanup capability configured: dry-run plans cleanly, apply fails closed with 503.
+    const unconfigured = harness(uncommittedSeed);
+    const beforeUnconfigured = unconfigured.snapshot();
+    const dryUnconfigured = await request(unconfigured.app).post(`${sharedRetargetPath}?dryRun=true`)
+      .send({ toGatewayId: "shared-c", reason: "broken target build" }).expect(200);
+    expect(dryUnconfigured.body).toMatchObject({
+      dryRun: true,
+      plans: [{
+        kind: "retarget-shared-rebuild",
+        target: {
+          operationId: compensatedId,
+          oldTargetGatewayId: oldTarget,
+          toGatewayId: "shared-c",
+          uncommittedFreshStoreCleanup: {
+            oldTargetGatewayId: oldTarget,
+            oldTargetPodUid: "old-target-pod",
+            reservedAt,
+            agentStoreShardId: "agent_store_01",
+            sourceSchemas: [sourceAnchor.schema],
+          },
+        },
+      }],
+    });
+    expect(unconfigured.snapshot()).toBe(beforeUnconfigured);
+    await request(unconfigured.app).post(sharedRetargetPath)
+      .send({ toGatewayId: "shared-c", reason: "broken target build" }).expect(503);
+    expect(unconfigured.snapshot()).toBe(beforeUnconfigured);
+
+    // With cleanup capability configured: dry-run never invokes cleanup, apply runs cleanup + assertCurrent and commits.
+    const store = createDocumentFixtureStore(new Map(Object.entries(structuredClone(uncommittedSeed))));
+    const cleanup = vi.fn(async (scope: { assertCurrent: () => Promise<void> }) => {
+      await scope.assertCurrent();
+      return { droppedSchemas: ["octogee_agent_staged2222222222"], revokedSourceSchemas: [sourceAnchor.schema] };
+    });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { (req as { uid?: string }).uid = "operator"; next(); });
+    addAdminFleetRoutes(app, {
+      accounts: noUserAccounts,
+      store,
+      logger: { info: vi.fn(), warn: vi.fn() },
+      provisionGatewayAuthSecret: vi.fn(),
+      listGatewayBuilds: vi.fn(),
+      suspendAuthUser: vi.fn(),
+      revokeConnectorGrantsForUser: vi.fn(),
+      cleanupUncommittedSharedRebuildStores: cleanup,
+    });
+
+    await request(app).post(`${sharedRetargetPath}?dryRun=true`)
+      .send({ toGatewayId: "shared-c", reason: "broken target build" }).expect(200);
+    expect(cleanup).not.toHaveBeenCalled();
+
+    const applied = await request(app).post(sharedRetargetPath)
+      .send({ toGatewayId: "shared-c", reason: "broken target build" }).expect(202);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(cleanup).toHaveBeenCalledWith(expect.objectContaining({
+      uid,
+      slug: builderSlug,
+      oldTargetGatewayId: oldTarget,
+      agentStoreShardId: "agent_store_01",
+      sourceSchemas: [sourceAnchor.schema],
+    }));
+    expect(applied.body).toMatchObject({
+      operationId: compensatedId,
+      oldTargetGatewayId: oldTarget,
+      toGatewayId: "shared-c",
+      uncommittedFreshStoreCleanupResult: {
+        droppedSchemas: ["octogee_agent_staged2222222222"],
+        revokedSourceSchemas: [sourceAnchor.schema],
+      },
+    });
+    expect((await store.journal.operations.get(compensatedId))?.restoreAttempt).toBeUndefined();
+
+    // Bound receipt (anchors/boundAt present) is refused on both dry-run and apply.
+    const boundSeed = buildSeed({
+      podUid: "old-target-pod",
+      roster: [sourceAnchor.agentId],
+      sourceAnchors: [sourceAnchor],
+      reservedAt,
+      boundAt: reservedAt + 5,
+      anchors: [{ agentId: sourceAnchor.agentId, storeId: "22222222-3333-4444-8555-666666666666", schema: "octogee_agent_bound" }],
+    });
+    const boundHarness = harness(boundSeed);
+    await request(boundHarness.app).post(`${sharedRetargetPath}?dryRun=true`)
+      .send({ toGatewayId: "shared-c", reason: "broken target build" }).expect(409);
+    await request(boundHarness.app).post(sharedRetargetPath)
+      .send({ toGatewayId: "shared-c", reason: "broken target build" }).expect(409);
   });
 
   it("refuses unconfigured Shared maintenance and rejects caller-supplied observations", async () => {

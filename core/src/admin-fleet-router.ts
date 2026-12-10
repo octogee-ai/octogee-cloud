@@ -1,4 +1,8 @@
 import { EnvironmentBuilderRolloutConflictError } from "./environment-builder-rollout.js";
+import type {
+  UncommittedSharedRebuildStoreCleanupResult,
+  UncommittedSharedRebuildStoreCleanupScope,
+} from "./agent-store-credentials.js";
 import { SharedHeldReturnMaintenanceConflict, type SharedHeldReturnMaintenanceAdmin, type SharedHeldReturnMaintenanceCommand } from "./shared-held-return-maintenance.js";
 export { archivedSchedulerSourceImage, archiveSchedulerCustodyMatches, enqueueParkedHomeArchive, isAuthorizedHomeArchiveOrigin, planArchiveAfterBackupRelease, planReturnedHomeArchive, readParkedHomeArchiveGrant, resolveParkedHomeArchiveGrant, retainedBootPreservesScheduler, simpleHomePreparation } from "./parked-home-archive.js";
 import { bindHeldNativeStoppedOriginal, HeldNativeReturnConflict, recordHeldNativeOriginalRestart, requestHeldNativeReturnRepair, reserveHeldNativeOfflineSource, reserveNativeReturnTargetDrain,
@@ -297,6 +301,9 @@ export interface FleetRouterDeps {
   placementShared?: AdminPlacementSharedCapabilities;
   isolated?: AdminIsolatedCapabilities;
   strandedSource?: AdminStrandedSourceCapabilities;
+  cleanupUncommittedSharedRebuildStores?: (
+    scope: UncommittedSharedRebuildStoreCleanupScope,
+  ) => Promise<UncommittedSharedRebuildStoreCleanupResult>;
 }
 
 export type DeletionProductContextDiscovery = (uid: string) => Promise<OpaqueMap>;

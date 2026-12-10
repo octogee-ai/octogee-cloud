@@ -538,35 +538,14 @@ async function assertUserEligibleForHttpToken(
   }
 }
 
-async function resolveTokenEndpointBasicAuth(
-  api: GiteaAdmin,
-  username: string,
-  signal?: AbortSignal,
-): Promise<{ headers: Record<string, string>; ephemeral: boolean }> {
+function resolveTokenEndpointBasicAuth(api: GiteaAdmin): Record<string, string> {
   const adminCreds = api.config.adminBasicAuth?.();
-  if (adminCreds && adminCreds.username.length > 0 && adminCreds.password.length > 0) {
-    return {
-      headers: { Authorization: basicAuthHeader(adminCreds.username, adminCreds.password) },
-      ephemeral: false,
-    };
+  if (!adminCreds || adminCreds.username.length === 0 || adminCreds.password.length === 0) {
+    throw new Error(
+      "gitea-admin issue-http-token refused: adminBasicAuth (GITEA_ADMIN_USER / GITEA_ADMIN_PASSWORD) is not configured",
+    );
   }
-  const password = randomBytes(32).toString("base64url");
-  const patched = await api.request(
-    "PATCH",
-    `/admin/users/${username}`,
-    {
-      login_name: username,
-      source_id: 0,
-      password,
-      must_change_password: false,
-    },
-    signal,
-  );
-  if (!ok(patched.status)) fail("rotate-ephemeral-password", patched);
-  return {
-    headers: { Authorization: basicAuthHeader(username, password) },
-    ephemeral: true,
-  };
+  return { Authorization: basicAuthHeader(adminCreds.username, adminCreds.password) };
 }
 
 async function pruneExpiredManagedHttpTokens(
@@ -601,35 +580,36 @@ async function pruneExpiredManagedHttpTokens(
   return true;
 }
 
-interface HttpTokenAttemptParams {
-  api: GiteaAdmin;
-  username: string;
-  tokenName: string;
-  scopes: string[];
-  now: number;
-  expiresAt: number;
-  allowRetryOn401: boolean;
-  signal?: AbortSignal;
-}
+async function issueWorkspaceHttpToken(
+  api: GiteaAdmin,
+  workspaceSlug: string,
+  opts: IssueGiteaHttpTokenOptions,
+): Promise<GiteaHttpToken> {
+  if (!SAFE_GATEWAY_ID_RE.test(opts.gatewayId) || opts.gatewayId === "." || opts.gatewayId === "..") {
+    throw new Error(`Invalid gatewayId for Gitea HTTP token issuance: ${opts.gatewayId}`);
+  }
+  const authHeaders = resolveTokenEndpointBasicAuth(api);
+  const username = giteaUsername(workspaceSlug);
+  const now = opts.now ?? Date.now();
+  const expiresAt = now + clampHttpTokenTtl(opts.ttlMs);
+  const gwHash = createHash("sha256").update(opts.gatewayId).digest("hex").slice(0, 12);
+  const nonce = randomBytes(4).toString("hex");
+  const tokenName = `octogee-http-${gwHash}-exp-${expiresAt}-${nonce}`;
+  const scopes = opts.scopes && opts.scopes.length > 0 ? [...opts.scopes] : ["write:repository"];
 
-async function issueWorkspaceHttpTokenAttempt(
-  params: HttpTokenAttemptParams,
-): Promise<GiteaHttpToken | "retry"> {
-  const { api, username, tokenName, scopes, now, expiresAt, allowRetryOn401, signal } = params;
-  const { headers: authHeaders, ephemeral } = await resolveTokenEndpointBasicAuth(api, username, signal);
-  const pruned = await pruneExpiredManagedHttpTokens(api, username, now, authHeaders, signal);
+  await assertUserEligibleForHttpToken(api, username, opts.signal);
+
+  const pruned = await pruneExpiredManagedHttpTokens(api, username, now, authHeaders, opts.signal);
   if (!pruned) {
-    if (ephemeral && allowRetryOn401) return "retry";
     fail("issue-http-token", { status: 401, json: { message: "token endpoint unauthorized" } });
   }
   const created = await api.request(
     "POST",
     `/users/${username}/tokens`,
     { name: tokenName, scopes },
-    signal,
+    opts.signal,
     authHeaders,
   );
-  if (created.status === 401 && ephemeral && allowRetryOn401) return "retry";
   if (!ok(created.status)) fail("issue-http-token", created);
   const sha1 = (created.json as GiteaAccessTokenRecord | null)?.sha1;
   if (typeof sha1 !== "string" || sha1.length === 0) {
@@ -643,40 +623,6 @@ async function issueWorkspaceHttpTokenAttempt(
     expiresAt,
     scopes: [...scopes],
   };
-}
-
-async function issueWorkspaceHttpToken(
-  api: GiteaAdmin,
-  workspaceSlug: string,
-  opts: IssueGiteaHttpTokenOptions,
-): Promise<GiteaHttpToken> {
-  if (!SAFE_GATEWAY_ID_RE.test(opts.gatewayId) || opts.gatewayId === "." || opts.gatewayId === "..") {
-    throw new Error(`Invalid gatewayId for Gitea HTTP token issuance: ${opts.gatewayId}`);
-  }
-  const username = giteaUsername(workspaceSlug);
-  const now = opts.now ?? Date.now();
-  const expiresAt = now + clampHttpTokenTtl(opts.ttlMs);
-  const gwHash = createHash("sha256").update(opts.gatewayId).digest("hex").slice(0, 12);
-  const nonce = randomBytes(4).toString("hex");
-  const tokenName = `octogee-http-${gwHash}-exp-${expiresAt}-${nonce}`;
-  const scopes = opts.scopes && opts.scopes.length > 0 ? [...opts.scopes] : ["write:repository"];
-
-  await assertUserEligibleForHttpToken(api, username, opts.signal);
-
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    const issued = await issueWorkspaceHttpTokenAttempt({
-      api,
-      username,
-      tokenName,
-      scopes,
-      now,
-      expiresAt,
-      allowRetryOn401: attempt === 0,
-      signal: opts.signal,
-    });
-    if (issued !== "retry") return issued;
-  }
-  throw new Error("gitea-admin issue-http-token failed: exhausted retries");
 }
 
 export function createGiteaGitHost(config: GiteaGitHostConfig): GiteaGitHost {

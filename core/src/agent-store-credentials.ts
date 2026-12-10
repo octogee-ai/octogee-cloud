@@ -1070,6 +1070,134 @@ async function dropAgentStoreObjectsRestricted(client: pg.Client, target: AgentS
   await client.query(`DROP SCHEMA ${identifier(target.namespace)} RESTRICT`);
 }
 
+export interface UncommittedSharedRebuildStoreCleanupScope {
+  uid: string;
+  slug: string;
+  oldTargetGatewayId: string;
+  agentStoreShardId?: string | null;
+  sourceSchemas: readonly string[];
+  assertCurrent: () => Promise<void>;
+}
+
+export interface UncommittedSharedRebuildStoreCleanupResult {
+  droppedSchemas: string[];
+  revokedSourceSchemas: string[];
+}
+
+const SAFE_PG_SCHEMA_NAME_RE = /^[a-z_][a-z0-9_]{0,62}$/;
+
+async function discoverUncommittedOldTargetSchemas(
+  client: pg.Client,
+  slug: string,
+  oldTargetRole: string,
+  sourceSchemaSet: ReadonlySet<string>,
+): Promise<AgentStoreErasureTarget[]> {
+  const candidates = await client.query<{ nspname: string; oid: string }>(
+    `SELECT n.nspname, n.oid::text AS oid FROM pg_catalog.pg_namespace n
+      JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner
+      WHERE r.rolname = $1 ORDER BY n.nspname`,
+    [oldTargetRole],
+  );
+  const targets: AgentStoreErasureTarget[] = [];
+  for (const row of candidates.rows) {
+    if (sourceSchemaSet.has(row.nspname)) {
+      throw new Error(`Refusing uncommitted rebuild cleanup: source schema ${row.nspname} is owned by old target role`);
+    }
+    const agentTable = await client.query(
+      `SELECT 1 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1 AND c.relname = 'schema_meta' AND c.relkind = 'r'`,
+      [row.nspname],
+    );
+    if (!agentTable.rowCount) continue;
+    await assertAgentErasureMetadataTypes(client, row.nspname);
+    const metadata = await client.query<{ agent_id: string }>(
+      `SELECT agent_id FROM ${identifier(row.nspname)}.schema_meta WHERE meta_key = 'primary' AND role = 'agent'`,
+    );
+    if (!metadata.rows.some(entry => agentIdBelongsToSlug(entry.agent_id, slug))) continue;
+    const identity = await agentStoreErasureIdentity(client, row.nspname);
+    if (!erasureIdentityBelongsToUser(identity, slug, true)) {
+      throw new Error(`Uncommitted rebuild cleanup found foreign user data: ${row.nspname}`);
+    }
+    targets.push({ namespace: row.nspname, namespaceOid: row.oid, owner: oldTargetRole, ...identity });
+  }
+  return targets;
+}
+
+async function revokeOldTargetRebuildGrantsOnSourceSchemas(
+  client: pg.Client,
+  admin: string,
+  oldTargetRole: string,
+  sourceSchemas: readonly string[],
+): Promise<string[]> {
+  const revoked: string[] = [];
+  for (const schema of sourceSchemas) {
+    const ownerRow = await client.query<{ rolname: string }>(
+      `SELECT r.rolname FROM pg_catalog.pg_namespace n JOIN pg_catalog.pg_roles r ON r.oid = n.nspowner WHERE n.nspname = $1`,
+      [schema],
+    );
+    if (!ownerRow.rowCount) continue;
+    const sourceOwner = ownerRow.rows[0]!.rolname;
+    if (sourceOwner === oldTargetRole) {
+      throw new Error(`Refusing uncommitted rebuild cleanup: source schema ${schema} is owned by old target role`);
+    }
+    const grantees = await client.query<{ rolname: string }>(READ_ONLY_REBUILD_GRANTEES, [schema]);
+    if (!grantees.rows.some(row => row.rolname === oldTargetRole)) continue;
+    if (sourceOwner !== admin) await adoptRole(client, admin, sourceOwner);
+    await client.query([
+      `REVOKE SELECT ON ALL TABLES IN SCHEMA ${identifier(schema)} FROM ${identifier(oldTargetRole)}`,
+      `REVOKE USAGE ON SCHEMA ${identifier(schema)} FROM ${identifier(oldTargetRole)}`,
+    ].join(";\n"));
+    revoked.push(schema);
+  }
+  return revoked;
+}
+
+export async function cleanupUncommittedSharedRebuildStores(
+  adminOrCells: AgentStoreAdminSource,
+  scope: UncommittedSharedRebuildStoreCleanupScope,
+): Promise<UncommittedSharedRebuildStoreCleanupResult> {
+  if (!scope.uid || !scope.slug || !scope.oldTargetGatewayId) {
+    throw new Error("Uncommitted Shared rebuild store cleanup requires uid, slug, and oldTargetGatewayId");
+  }
+  const sourceSchemas = [...new Set(scope.sourceSchemas)].sort();
+  if (sourceSchemas.some(schema => !SAFE_PG_SCHEMA_NAME_RE.test(schema))) {
+    throw new Error("Uncommitted Shared rebuild store cleanup received an invalid source schema name");
+  }
+  const sourceSchemaSet = new Set(sourceSchemas);
+  const adminDsn = resolveCellAdminDsn(adminOrCells, scope.agentStoreShardId);
+  const dbScope = decodeURIComponent(new URL(adminDsn).pathname.slice(1));
+  if (!dbScope) throw new Error("Uncommitted Shared rebuild store cleanup requires a database");
+  const oldTargetRole = sharedSlotRoleFor(dbScope, scope.oldTargetGatewayId);
+  const client = new pg.Client({ connectionString: adminDsn, connectionTimeoutMillis: 10_000 });
+  await client.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(AGENT_STORE_SEARCH_PATH);
+    await client.query("SET LOCAL row_security = off");
+    await lockCredentialSubjects(client, { gatewayIds: [scope.oldTargetGatewayId], uids: [scope.uid] });
+    await scope.assertCurrent();
+    const { rows: [{ current_user: admin }] } = await client.query<{ current_user: string }>("SELECT current_user");
+    const discovered = await discoverUncommittedOldTargetSchemas(client, scope.slug, oldTargetRole, sourceSchemaSet);
+    const droppedSchemas: string[] = [];
+    if (discovered.length > 0) {
+      await adoptRole(client, admin, oldTargetRole);
+      for (const target of discovered) {
+        await dropBoundAgentStore(client, target, discovered, scope.assertCurrent);
+        droppedSchemas.push(target.namespace);
+      }
+    }
+    const revokedSourceSchemas = await revokeOldTargetRebuildGrantsOnSourceSchemas(client, admin, oldTargetRole, sourceSchemas);
+    await scope.assertCurrent();
+    await client.query("COMMIT");
+    return { droppedSchemas, revokedSourceSchemas };
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    await client.end();
+  }
+}
+
 export function createHeldReturnDatabaseBarrier(adminOrCells: AgentStoreAdminSource): HeldReturnDatabaseBarrier {
   if (typeof adminOrCells === "string") {
     return heldReturnDatabaseBarrier(adminOrCells, roleFor, lockCredentialSubjects);

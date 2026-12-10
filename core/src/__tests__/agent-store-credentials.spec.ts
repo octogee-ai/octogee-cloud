@@ -31,8 +31,9 @@ vi.mock("pg", async importOriginal => {
 });
 
 import {
-  assertNoUserAgentStores, createAgentStoreCredentialProvisioner, createAgentStoreCredentialRevoker,
-  createAgentStoreOwnershipTransferer, createHeldReturnStoreCustodyVerifier, eraseUserAgentStores,
+  assertNoUserAgentStores, cleanupUncommittedSharedRebuildStores, createAgentStoreCredentialProvisioner,
+  createAgentStoreCredentialRevoker, createAgentStoreOwnershipTransferer, createHeldReturnStoreCustodyVerifier,
+  eraseUserAgentStores,
 } from "../agent-store-credentials.js";
 
 const DB = "agents";
@@ -351,5 +352,74 @@ describe("agent-store erasure across Shared slots", () => {
     on("WITH RECURSIVE members(oid)", rows({ rolname: loginRole("isolated-alice") }));
     await eraseUserAgentStores(ADMIN_DSN, { uid: "uid-alice", slug: "alice" }, custody);
     expect(statements().some(sql => sql.includes("ON DATABASE"))).toBe(false);
+  });
+});
+
+describe("cleanupUncommittedSharedRebuildStores", () => {
+  const sourceSchema = "octogee_agent_source1111111111";
+  const stagedSchema = "octogee_agent_staged2222222222";
+  const otherTenantSchema = "octogee_agent_bob3333333333333";
+  const stagedStoreId = "11111111-2222-4333-8444-555555555555";
+
+  it("drops uncommitted old-target schemas for the user, skips other tenants, and revokes old-target read-only grants on source schemas", async () => {
+    const oldTargetRole = slotRole("shared-broken");
+    const sourceRole = slotRole("shared-source");
+    on("SELECT current_user", rows({ current_user: "fixture_admin" }));
+    on("SELECT n.nspname, n.oid::text AS oid FROM pg_catalog.pg_namespace n", rows(
+      { nspname: otherTenantSchema, oid: "1001" },
+      { nspname: stagedSchema, oid: "1002" },
+    ));
+    on("c.relname = 'schema_meta' AND c.relkind = 'r'", rows({}));
+    on(`SELECT agent_id FROM "${otherTenantSchema}".schema_meta`, rows({ agent_id: "octogee-bob-coach" }));
+    on(`SELECT agent_id FROM "${stagedSchema}".schema_meta`, rows({ agent_id: "octogee-alice-coach" }));
+    on(`SELECT c.relname FROM pg_catalog.pg_class c`, rows({ relname: "schema_meta" }, { relname: "openclaw_schema_meta" }));
+    on(`SELECT store, store_id FROM "${stagedSchema}".openclaw_schema_meta`, rows({ store: "agent", store_id: stagedStoreId }));
+    on(`SELECT role, agent_id FROM "${stagedSchema}".schema_meta`, rows({ role: "agent", agent_id: "octogee-alice-coach" }));
+    on((sql, params) => sql.includes("WHERE n.oid = $1::oid OR n.nspname = $2") && params[1] === stagedSchema,
+      rows({ nspname: stagedSchema, oid: "1002", rolname: oldTargetRole }));
+    on((sql, params) => sql.includes("WHERE n.nspname = $1") && sql.includes("SELECT r.rolname") && params[0] === sourceSchema,
+      rows({ rolname: sourceRole }));
+    on((sql, params) => sql.includes("a.privilege_type <> 'USAGE'") && params[0] === sourceSchema,
+      rows({ rolname: oldTargetRole }));
+
+    const assertCurrent = vi.fn(async () => undefined);
+    const result = await cleanupUncommittedSharedRebuildStores(ADMIN_DSN, {
+      uid: "uid-alice",
+      slug: "alice",
+      oldTargetGatewayId: "shared-broken",
+      sourceSchemas: [sourceSchema],
+      assertCurrent,
+    });
+
+    expect(result).toEqual({
+      droppedSchemas: [stagedSchema],
+      revokedSourceSchemas: [sourceSchema],
+    });
+    expect(assertCurrent).toHaveBeenCalledTimes(3);
+    expect(statements()).toContain(`DROP SCHEMA "${stagedSchema}" RESTRICT`);
+    expect(statements()).not.toContain(`DROP SCHEMA "${otherTenantSchema}" RESTRICT`);
+    expect(statements()).not.toContain(`DROP SCHEMA "${sourceSchema}" RESTRICT`);
+    expect(statements()).toContain(
+      `REVOKE SELECT ON ALL TABLES IN SCHEMA "${sourceSchema}" FROM "${oldTargetRole}";\n` +
+      `REVOKE USAGE ON SCHEMA "${sourceSchema}" FROM "${oldTargetRole}"`,
+    );
+    expect(statements().at(-1)).toBe("COMMIT");
+  });
+
+  it("refuses and rolls back if any source schema is owned by the old target role", async () => {
+    on("SELECT current_user", rows({ current_user: "fixture_admin" }));
+    on("SELECT n.nspname, n.oid::text AS oid FROM pg_catalog.pg_namespace n", rows(
+      { nspname: sourceSchema, oid: "2001" },
+    ));
+
+    await expect(cleanupUncommittedSharedRebuildStores(ADMIN_DSN, {
+      uid: "uid-alice",
+      slug: "alice",
+      oldTargetGatewayId: "shared-broken",
+      sourceSchemas: [sourceSchema],
+      assertCurrent: current,
+    })).rejects.toThrow(/source schema.*owned by old target role/i);
+    expect(statements().some(sql => sql.includes("DROP SCHEMA"))).toBe(false);
+    expect(statements().at(-1)).toBe("ROLLBACK");
   });
 });
