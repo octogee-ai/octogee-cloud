@@ -1,0 +1,66 @@
+{
+  "name": "@octogee/openclaw-plugin-types",
+  "version": "2026.12.6",
+  "private": true,
+  "type": "module",
+  "types": "./plugin-sdk/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./plugin-sdk/index.d.ts"
+    },
+    "./plugin-sdk": {
+      "types": "./plugin-sdk/index.d.ts"
+    },
+    "./plugin-sdk/agent-runtime": {
+      "types": "./plugin-sdk/agent-runtime.d.ts"
+    },
+    "./plugin-sdk/core": {
+      "types": "./plugin-sdk/core.d.ts"
+    },
+    "./plugin-sdk/health": {
+      "types": "./plugin-sdk/health.d.ts"
+    },
+    "./plugin-sdk/native-hook-relay-runtime": {
+      "types": "./plugin-sdk/native-hook-relay-runtime.d.ts"
+    },
+    "./plugin-sdk/provider-auth": {
+      "types": "./plugin-sdk/provider-auth.d.ts"
+    },
+    "./plugin-sdk/provider-auth-runtime": {
+      "types": "./plugin-sdk/provider-auth-runtime.d.ts"
+    },
+    "./plugin-sdk/provider-catalog-runtime": {
+      "types": "./plugin-sdk/provider-catalog-runtime.d.ts"
+    },
+    "./plugin-sdk/realtime-voice": {
+      "types": "./plugin-sdk/realtime-voice.d.ts"
+    },
+    "./plugin-sdk/realtime-voice-provider": {
+      "types": "./plugin-sdk/realtime-voice-provider.d.ts"
+    },
+    "./plugin-sdk/security-runtime": {
+      "types": "./plugin-sdk/security-runtime.d.ts"
+    },
+    "./plugin-sdk/tool-results": {
+      "types": "./plugin-sdk/tool-results.d.ts"
+    }
+  },
+  "typesVersions": {
+    "*": {
+      "plugin-sdk": [
+        "plugin-sdk/index.d.ts"
+      ],
+      "plugin-sdk/*": [
+        "plugin-sdk/*.d.ts"
+      ]
+    }
+  },
+  "files": [
+    "plugin-sdk/",
+    "provenance.json"
+  ],
+  "openclaw": {
+    "version": "2026.12.6",
+    "sourceSha": "1cafbc5bfaa0135650fb5d6cba3be88593004ee4"
+  }
+}

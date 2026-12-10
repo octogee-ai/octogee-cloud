@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { relative, resolve } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
-  IMAGE_BUILDS, PLATFORM_CONTEXT, buildImage, buildSummary, isolatedBaseRecipe, ensureImage, gatewayBaseRecipe, imagePlan,
+  IMAGE_BUILDS, PLATFORM_CONTEXT, buildImage, buildSummary, isolatedBaseRecipe, ensureImage, ensureNodeBase, gatewayBaseRecipe, imagePlan, nodeBaseRecipe, nodeBaseTag,
 } from "../ci/image-build.mjs";
 
 const repoRoot = resolve(import.meta.dirname, "../..");
@@ -189,6 +189,43 @@ describe("base image recipes", () => {
       "gateway/isolated-toolchain/vendor/picomatch/picomatch-4.0.7-e1f8b86c.tgz",
       "gateway/stamp-claude-first-run.mjs",
     ]);
+  });
+
+  it("keys octogee-node-base on its Dockerfile, build context ignore file, and npm patch/test files", async () => {
+    expect(nodeBaseRecipe(repoRoot).sort()).toEqual([
+      ".dockerignore",
+      "docker/octogee-node-base/Dockerfile",
+      "gateway/openclaw-tarball/npm-12.2.1.patch",
+      "gateway/openclaw-tarball/npm-distribution.test.mjs",
+    ]);
+    const tag = nodeBaseTag(repoRoot);
+    expect(tag).toMatch(/^inputs-[a-f0-9]{64}$/);
+    expect(imagePlan("octogee-api", { repository, sha, nodeBase: tag }).contexts).toEqual({
+      "octogee-node-base": `docker-image://${repository}/octogee-node-base:${tag}`,
+    });
+
+    const run = vi.fn(async () => {});
+    const lock = vi.fn(async (_key: string, task: () => Promise<unknown>) => task());
+    const found = await ensureNodeBase({ repository, tag, context: repoRoot }, { exists: async () => true, lock, run });
+    expect(found).toEqual({ image: "octogee-node-base", tag, result: "found", seconds: 0 });
+    expect(lock).not.toHaveBeenCalled();
+    expect(run).not.toHaveBeenCalled();
+
+    let lookups = 0;
+    const raced = await ensureNodeBase(
+      { repository, tag, context: repoRoot },
+      { exists: async () => (++lookups > 1), lock, run },
+    );
+    expect(raced).toEqual({ image: "octogee-node-base", tag, result: "found", seconds: 0 });
+    expect(lock).toHaveBeenCalledWith(`node-base-${tag}`, expect.any(Function));
+    expect(run).not.toHaveBeenCalled();
+
+    lock.mockClear();
+    let clock = 0;
+    const built = await ensureNodeBase({ repository, tag, context: repoRoot }, { exists: async () => false, lock, run, now: () => (clock += 15_000) });
+    expect(built).toEqual({ image: "octogee-node-base", tag, result: "built", seconds: 15 });
+    expect(lock).toHaveBeenCalledWith(`node-base-${tag}`, expect.any(Function));
+    expect(run).toHaveBeenCalledOnce();
   });
 });
 

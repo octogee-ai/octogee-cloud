@@ -11,11 +11,24 @@ const context = { channelId: "mattermost", accountId: "alice-coach", sessionKey,
 
 function setup() {
   let hook: (event: any, context: any) => Promise<void>;
+  let agentEnd: (event: any, context: any) => Promise<void> = async (_e, _c) => undefined;
   const relay = { publishFinalReply: vi.fn(async () => undefined) };
   const logger = { error: vi.fn(), info: vi.fn() };
-  const api = { on: vi.fn((name, handler) => { expect(name).toBe("message_sent"); hook = handler; }), logger };
+  const api = {
+    on: vi.fn((name, handler) => {
+      if (name === "message_sent") hook = handler;
+      else if (name === "agent_end") agentEnd = handler;
+      else throw new Error(`unexpected hook: ${String(name)}`);
+    }),
+    logger,
+  };
   registerFinalReplyNotifications(api as never, () => relay);
-  return { relay, logger, emit: async (e = event, c = context) => hook(e, c) };
+  return {
+    relay,
+    logger,
+    emit: async (e = event, c = context) => hook(e, c),
+    endTurn: async (e: any = { messages: [], success: true }, c: any = { sessionKey, runId: "run-1" }) => agentEnd(e, c),
+  };
 }
 
 describe("native final reply hook", () => {
@@ -174,5 +187,55 @@ describe("native final reply diagnostics", () => {
     expect(logger.info).toHaveBeenCalledExactlyOnceWith(
       '[final-reply] {"phase":"registration","result":"registered","mode":"unknown"}',
     );
+  });
+
+  it("relays only the post-agent_end terminal delivery when event.isFinalReply is absent (stock OpenClaw hook order)", async () => {
+    const h = setup();
+    const { isFinalReply: _omitted, ...nativeBase } = event;
+    await h.emit({ ...nativeBase, messageId: "a".repeat(26), runId: "run-1" } as typeof event);
+    expect(h.relay.publishFinalReply).not.toHaveBeenCalled();
+
+    await h.endTurn({ messages: [], success: true }, { sessionKey, runId: "run-1" });
+    await h.emit({ ...nativeBase, messageId: "b".repeat(26), runId: "run-1" } as typeof event);
+    expect(h.relay.publishFinalReply).toHaveBeenCalledExactlyOnceWith({
+      schemaVersion: 1,
+      accountId: "alice-coach",
+      sessionKey,
+      to: event.to,
+      messageId: "b".repeat(26),
+    });
+
+    await h.emit({ ...nativeBase, messageId: "c".repeat(26), runId: "run-1" } as typeof event);
+    expect(h.relay.publishFinalReply).toHaveBeenCalledTimes(1);
+  });
+
+  it("relays single-reply stock OpenClaw turns and ignores failed or mismatched-runId deliveries", async () => {
+    const h = setup();
+    const { isFinalReply: _omitted, ...nativeBase } = event;
+
+    await h.endTurn({ messages: [], success: false }, { sessionKey, runId: "run-fail" });
+    await h.emit({ ...nativeBase, messageId: "a".repeat(26), runId: "run-fail" } as typeof event);
+    expect(h.relay.publishFinalReply).not.toHaveBeenCalled();
+
+    await h.endTurn({ messages: [], success: true }, { sessionKey, runId: "run-ok" });
+    await h.emit({ ...nativeBase, messageId: "b".repeat(26), runId: "other-run" } as typeof event);
+    expect(h.relay.publishFinalReply).not.toHaveBeenCalled();
+
+    await h.emit({ ...nativeBase, messageId: "c".repeat(26), runId: "run-ok" } as typeof event);
+    expect(h.relay.publishFinalReply).toHaveBeenCalledExactlyOnceWith({
+      schemaVersion: 1,
+      accountId: "alice-coach",
+      sessionKey,
+      to: event.to,
+      messageId: "c".repeat(26),
+    });
+  });
+
+  it("ignores agent_end without runId so silent turns never misclassify a later turn's intermediate delivery", async () => {
+    const h = setup();
+    const { isFinalReply: _omitted, ...nativeBase } = event;
+    await h.endTurn({ messages: [], success: true }, { sessionKey });
+    await h.emit({ ...nativeBase, messageId: "a".repeat(26), runId: "next-run" } as typeof event);
+    expect(h.relay.publishFinalReply).not.toHaveBeenCalled();
   });
 });
