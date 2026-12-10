@@ -214,10 +214,11 @@ export function isNoExportPathsError(error: unknown): boolean {
     return typeof payload === "object" && payload !== null && (payload as { error?: unknown }).error === "no export paths";
   }
   if (!(error instanceof Error)) return false;
-  const match = /: 404 (\{.*\})$/s.exec(error.message);
-  if (!match) return false;
+  const marker = ": 404 {";
+  const markerIndex = error.message.indexOf(marker);
+  if (markerIndex === -1) return false;
   try {
-    const parsed = JSON.parse(match[1]!) as unknown;
+    const parsed = JSON.parse(error.message.slice(markerIndex + marker.length - 1)) as unknown;
     return typeof parsed === "object" && parsed !== null && (parsed as { error?: unknown }).error === "no export paths";
   } catch {
     return false;
