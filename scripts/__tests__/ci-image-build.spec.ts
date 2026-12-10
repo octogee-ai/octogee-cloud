@@ -200,7 +200,7 @@ describe("base image recipes", () => {
     ]);
     const tag = nodeBaseTag(repoRoot);
     expect(tag).toMatch(/^inputs-[a-f0-9]{64}$/);
-    expect(imagePlan("octogee-api", { repository, sha, nodeBase: tag }).contexts).toEqual({
+    expect(imagePlan("octogee-api", { repository, sha, nodeBase: tag }, repoRoot).contexts).toEqual({
       "octogee-node-base": `docker-image://${repository}/octogee-node-base:${tag}`,
     });
 
