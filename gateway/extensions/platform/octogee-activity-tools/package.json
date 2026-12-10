@@ -12,8 +12,5 @@
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "typecheck:native": "node ../../../verify-activity-plugin-contract.mjs"
-  },
-  "overrides": {
-    "postcss": "8.5.25"
   }
 }

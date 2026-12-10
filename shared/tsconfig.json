@@ -10,8 +10,20 @@
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "types": ["node"]
+    "types": [
+      "node"
+    ],
+    "composite": true,
+    "tsBuildInfoFile": "./.tsbuildinfo"
   },
-  "include": ["types/**/*.ts", "server/**/*.ts"],
-  "exclude": ["node_modules", "dist", "**/*.spec.ts", "**/fixtures/**"]
+  "include": [
+    "types/**/*.ts",
+    "server/**/*.ts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "**/*.spec.ts",
+    "**/fixtures/**"
+  ]
 }

@@ -59,19 +59,33 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24.22.1
-          cache: npm
-          cache-dependency-path: package-lock.json
-      - run: npm ci --no-audit --no-fund
-      - run: npm audit --audit-level=moderate
+      - name: Install pnpm
+        run: npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund && node "$(npm root -g)/pnpm/install.js"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/pnpm-store
+          key: pnpm-store-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-${{ runner.os }}-node24-
+      - name: Install workspace dependencies
+        env:
+          pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
+        run: pnpm install --frozen-lockfile
+      - name: Audit workspace dependencies
+        env:
+          pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
+        run: pnpm audit --audit-level=moderate
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
         with:
           path: ${{ runner.temp }}/eslint-cache
-          key: eslint-${{ runner.os }}-node24-${{ hashFiles('package-lock.json', '**/eslint.config.*') }}-${{ github.sha }}
+          key: eslint-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml', '**/eslint.config.*') }}-${{ github.sha }}
           restore-keys: |
-            eslint-${{ runner.os }}-node24-${{ hashFiles('package-lock.json', '**/eslint.config.*') }}-
+            eslint-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml', '**/eslint.config.*') }}-
       - name: Lint
-        run: npm run lint -- --cache --cache-strategy content --cache-location "$RUNNER_TEMP/eslint-cache"
+        env:
+          pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
+        run: pnpm run lint --cache --cache-strategy content --cache-location "$RUNNER_TEMP/eslint-cache"
 
   packages:
     name: ${{ matrix.name }}
@@ -88,11 +102,17 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1
         with:
           node-version: 24.22.1
-          cache: npm
-          cache-dependency-path: "**/package-lock.json"
       - name: Use the gateway image's npm
         if: matrix.gateway-npm
         run: npm install --global "npm@$(sed -n 's/^ARG NPM_VERSION=//p' gateway/Dockerfile.base)" --no-audit --no-fund
+      - name: Install pnpm
+        run: npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund && node "$(npm root -g)/pnpm/install.js"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ${{ runner.temp }}/pnpm-store
+          key: pnpm-store-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-${{ runner.os }}-node24-
       - name: Install Helm 4.3.1
         if: matrix.helm
         run: |
@@ -117,25 +137,22 @@ jobs:
         with:
           path: ${{ runner.temp }}/openclaw-native-cache
           key: openclaw-native-${{ runner.os }}-node24-${{ hashFiles('gateway/openclaw-tarball/current.json') }}
-      - name: Install dependencies
+      - name: Install dependencies and build workspace libraries
         env:
-          INSTALLS: ${{ matrix.installs }}
           BUILDS: ${{ matrix.builds }}
+          pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
         run: |
+          pnpm install --frozen-lockfile
+          pnpm run build:libs
           if [[ -n "$BUILDS" ]]; then
-            for directory in $INSTALLS; do
-              npm ci --prefix "$directory" --no-audit --no-fund
-              case " $BUILDS " in
-                *" $directory "*) npm run build --prefix "$directory" ;;
-              esac
+            for directory in $BUILDS; do
+              pnpm --filter "./$directory" run build
             done
-          else
-            # shellcheck disable=SC2086
-            printf '%s\0' $INSTALLS | xargs -0 -P 4 -I{} npm ci --prefix {} --no-audit --no-fund
           fi
       - name: Typecheck and test
         env:
           PACKAGE_CHECK: ${{ matrix.name }}
+          pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
           OCTOGEE_CI_NATIVE_CACHE_DIR: ${{ matrix.name == 'core' && format('{0}/openclaw-native-cache', runner.temp) || '' }}
         run: node scripts/ci/check-packages.mjs --run "$PACKAGE_CHECK"
 

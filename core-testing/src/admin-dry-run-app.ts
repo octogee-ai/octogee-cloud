@@ -201,7 +201,23 @@ export interface DryRunInstall {
   }) => void;
 }
 
-export function harness(seed: Seed = FLEET, install: DryRunInstall = {}) {
+export interface DryRunHarness {
+  app: express.Express;
+  router: Router;
+  records: Map<string, Record<string, unknown>>;
+  effects: {
+    provisionGatewayAuthSecret: ReturnType<typeof vi.fn<() => Promise<Record<string, never>>>>;
+    suspendAuthUser: ReturnType<typeof vi.fn<() => Promise<undefined>>>;
+    revokeConnectorGrantsForUser: ReturnType<typeof vi.fn<() => Promise<undefined>>>;
+    requestNativeReturnSourceRecovery: ReturnType<typeof vi.fn<() => Promise<boolean>>>;
+    createAccount: ReturnType<typeof vi.fn<(account: { userId: string }) => Promise<{ kind: "created"; userId: string }>>>;
+    setChatPassword: ReturnType<typeof vi.fn<() => Promise<undefined>>>;
+    setGitPassword: ReturnType<typeof vi.fn<() => Promise<string>>>;
+  };
+  snapshot: () => string;
+}
+
+export function harness(seed: Seed = FLEET, install: DryRunInstall = {}): DryRunHarness {
   const records = new Map<string, Record<string, unknown>>(Object.entries(structuredClone(seed)));
   const effects = {
     provisionGatewayAuthSecret: vi.fn(async () => ({})),

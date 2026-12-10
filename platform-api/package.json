@@ -347,18 +347,13 @@
     }
   },
   "scripts": {
-    "prebuild": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "build": "tsc && tsc-alias -p tsconfig.json && cp -R src/project-home dist/octogee-api/src/ && npm run verify:no-alias-leakage",
     "build:watch": "tsc --watch",
     "start": "node dist/octogee-api/src/main.js",
     "dev": "OCTOGEE_ALLOW_LOCAL_ORIGINS=true tsx watch src/main.ts",
-    "pretest": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "test": "vitest run --exclude 'src/__tests__/**/*.emulator.spec.ts'",
-    "pretest:watch": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "test:watch": "vitest --exclude 'src/__tests__/**/*.emulator.spec.ts'",
-    "pretest:coverage": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "test:coverage": "vitest run --coverage",
-    "pretypecheck": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "typecheck": "tsc --noEmit",
     "verify:no-alias-leakage": "! grep -rq --include='*.js' '@shared' dist/ || (echo '❌ Found un-rewritten @shared/* alias in compiled JS.' && exit 1)"
   },
@@ -372,8 +367,8 @@
     "@google-cloud/kms": "^6.3.0",
     "@google-cloud/secret-manager": "^8.0.0",
     "@google-cloud/storage": "^9.0.0",
-    "@octogee/core": "file:../core",
-    "@octogee/shared": "file:../shared",
+    "@octogee/core": "workspace:*",
+    "@octogee/shared": "workspace:*",
     "busboy": "^1.6.0",
     "cors": "^2.8.6",
     "express": "^5.3.0",
@@ -393,7 +388,7 @@
     "yjs": "^13.6.33"
   },
   "devDependencies": {
-    "@octogee/core-testing": "file:../core-testing",
+    "@octogee/core-testing": "workspace:*",
     "@types/busboy": "^1.5.5",
     "@types/cors": "^2.8.19",
     "@types/express": "^5.0.6",
@@ -406,37 +401,5 @@
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
-  },
-  "allowScripts": {
-    "@firebase/util": false,
-    "better-sqlite3": true,
-    "esbuild": false,
-    "protobufjs": false,
-    "re2": false
-  },
-  "overrides": {
-    "@modelcontextprotocol/sdk": {
-      "@hono/node-server": "2.1.6",
-      "hono": "^4.13.11"
-    },
-    "@protobufjs/utf8": "^1.1.1",
-    "@tootallnate/once": "^3.0.1",
-    "brace-expansion@<2.0.0": "1.1.21",
-    "brace-expansion@>=2.0.0 <3.0.0": "2.1.7",
-    "brace-expansion@>=5.0.0 <6.0.0": "5.0.12",
-    "fast-xml-builder": "^1.1.7",
-    "fast-uri": "^3.1.6",
-    "glob": "14.0.3",
-    "ip-address": "^10.2.1",
-    "qs": "^6.17.0",
-    "protobufjs": "^7.6.3",
-    "re2": "1.26.1",
-    "uuid": "^14.0.0",
-    "js-yaml": "^4.3.1",
-    "@opentelemetry/core": "^2.8.0",
-    "esbuild": "^0.28.1",
-    "postcss": "8.5.25",
-    "undici@<7.0.0": "^6.28.0",
-    "basic-ftp": "^6.2.1"
   }
 }

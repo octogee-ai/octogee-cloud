@@ -17,23 +17,40 @@ const esbuild = path.resolve(
 const npm = process.argv[4] ?? "npm";
 
 const BUILD_ONLY_MANIFEST_FIELDS = ["dependencies", "devDependencies", "overrides", "scripts"];
-const BUILD_ONLY_ENTRIES = new Set(["__tests__", "node_modules", "package-lock.json", "tsconfig.json"]);
+const BUILD_ONLY_ENTRIES = new Set(["__tests__", "node_modules", "package-lock.json", "pnpm-lock.yaml", "tsconfig.json"]);
 
-function run(name, command, args, cwd) {
-  const result = spawnSync(command, args, { cwd, stdio: "inherit" });
+function run(name, command, args, cwd, env = process.env) {
+  const result = spawnSync(command, args, { cwd, env, stdio: "inherit" });
   if (result.error) throw result.error;
   if (result.status !== 0) {
     throw new Error(`${name} ${path.basename(command)} failed with status ${result.status}`);
   }
 }
 
+function hasInstalledDependencies(searchPaths, dependencies) {
+  return dependencies.every((dep) =>
+    searchPaths.some((nodeModulesDir) => existsSync(path.join(nodeModulesDir, dep, "package.json"))),
+  );
+}
+
+function extensionNodePaths(dir) {
+  const configured = (process.env.OCTOGEE_EXTENSION_NODE_PATH ?? "")
+    .split(path.delimiter)
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  return [path.join(dir, "node_modules"), ...configured];
+}
+
 function installBundleInputs(dir) {
   const name = path.basename(dir);
   const dependencies = runtimeDependencies(dir);
   if (dependencies.length === 0) return;
+  if (hasInstalledDependencies(extensionNodePaths(dir), dependencies)) {
+    return;
+  }
   if (!existsSync(path.join(dir, "package-lock.json"))) {
     throw new Error(
-      `${name} declares dependencies (${dependencies.join(", ")}) but has no package-lock.json`,
+      `${name} declares dependencies (${dependencies.join(", ")}) without installed workspace dependencies or package-lock.json`,
     );
   }
   console.error(`[extension-build] bundle inputs: ${name} (${dependencies.join(", ")})`);
@@ -44,6 +61,15 @@ function bundle(dir) {
   const name = path.basename(dir);
   const entry = path.join(dir, "index.ts");
   if (!existsSync(entry)) throw new Error(`${name} is missing index.ts`);
+  const extraNodePath = process.env.OCTOGEE_EXTENSION_NODE_PATH?.trim();
+  const env = extraNodePath
+    ? {
+        ...process.env,
+        NODE_PATH: process.env.NODE_PATH
+          ? `${extraNodePath}${path.delimiter}${process.env.NODE_PATH}`
+          : extraNodePath,
+      }
+    : process.env;
   run(name, esbuild, [
     entry,
     "--bundle",
@@ -59,7 +85,7 @@ function bundle(dir) {
     "--external:openclaw",
     "--external:openclaw/*",
     `--outfile=${path.join(dir, "index.js")}`,
-  ]);
+  ], undefined, env);
 }
 
 function stripBuildInputs(dir) {

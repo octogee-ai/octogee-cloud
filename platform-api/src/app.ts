@@ -518,7 +518,7 @@ async function authorizeVoiceRelayUpgrade(
 }
 
 // eslint-disable-next-line max-lines-per-function, complexity -- application assembly keeps route ownership and dependency wiring explicit
-export function createPlatformApp(opts: PlatformAppOptions = {}) {
+export function createPlatformApp(opts: PlatformAppOptions = {}): express.Express {
   installUserEntitlements(opts.product?.entitlements ?? staticUserEntitlements);
   opts.product?.validateBoot();
 

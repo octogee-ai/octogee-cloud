@@ -64,12 +64,16 @@ describe("centralized octogee-node-base Dockerfile", () => {
       expect(line).toMatch(/^FROM node:26\.13\.0-slim@sha256:[a-f0-9]{64}(?:\s+AS\s+platform-npm)?$/);
     }
     expect(source).toContain("ARG NPM_VERSION=12.2.1");
+    expect(source).toContain("ARG PNPM_VERSION=12.23.0");
     expect(source).toContain("COPY gateway/openclaw-tarball/npm-12.2.1.patch gateway/openclaw-tarball/npm-distribution.test.mjs /tmp/");
     expect(source).toContain("patch --batch --forward --directory=/usr/local/lib/node_modules/npm -p1 < /tmp/npm-12.2.1.patch");
     expect(source).toContain("node /tmp/npm-distribution.test.mjs /usr/local/lib/node_modules/npm");
     expect(source).toContain('test "$(npm --version)" = "$NPM_VERSION"');
     expect(source).toContain('test "$(npx --version)" = "$NPM_VERSION"');
+    expect(source).toContain("node /usr/local/lib/node_modules/pnpm/install.js");
+    expect(source).toContain('test "$(pnpm --version)" = "$PNPM_VERSION"');
     expect(source).toContain("COPY --from=platform-npm /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm");
+    expect(source).toContain("COPY --from=platform-npm /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm");
     const finalStage = source.slice(source.lastIndexOf("\nFROM "));
     expect(finalStage).not.toContain("apt-get");
     expect(finalStage).not.toContain("npm-12.2.1.patch");

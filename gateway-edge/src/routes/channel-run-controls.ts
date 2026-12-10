@@ -15,7 +15,7 @@ type NativeRpc = ReturnType<typeof attachUpstreamRpcClient>;
 export function createChannelRunControlsRouter(deps: {
   broker: RunControlBroker;
   open?: typeof openAuthenticatedUpstream;
-}) {
+}): Router {
   const router = Router({ mergeParams: true });
   const middleware = [authenticationFailureLimit, requireAuthenticatedUid, authenticatedRequestLimit(45)];
   const open = deps.open ?? openAuthenticatedUpstream;
@@ -114,6 +114,6 @@ async function readRunOrigin(rpc: NativeRpc, sessionKey: string, runId: string |
   return origin.ok ? origin.result : undefined;
 }
 
-export function channelRunControlsFromEnv(gatewayId: string) {
+export function channelRunControlsFromEnv(gatewayId: string): Router {
   return createChannelRunControlsRouter({ broker: createOpenClawRuntimeBroker({ baseUrl: runtimeBrokerBaseUrlFromEnv(), gatewayId }) });
 }

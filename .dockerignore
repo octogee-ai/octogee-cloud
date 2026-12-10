@@ -7,15 +7,9 @@
 **/test-results
 **/logs
 
-# Packages build their own output inside the image. The committed interfaces
-# below are copied into consumer images, so they stay in the context.
+# Packages build their own output inside the image from workspace sources.
 **/dist
-!core/dist/
-!core/dist/**
-!shared/dist/
-!shared/dist/**
-!core-testing/dist/
-!core-testing/dist/**
+**/*.tsbuildinfo
 
 # Documentation and tests; no image copies them.
 docs/

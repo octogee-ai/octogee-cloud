@@ -142,12 +142,13 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
         with:
           node-version: 24.22.1
+      - name: Install pnpm
+        run: npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund && node "$(npm root -g)/pnpm/install.js"
       - name: Install what each package builds with
         run: |
           set -euo pipefail
-          for directory in $(node --input-type=module -e 'import { PUBLISHED_PACKAGES } from "./scripts/ci/release-packages.mjs"; console.log(PUBLISHED_PACKAGES.join(" "))'); do
-            npm ci --prefix "$directory" --no-audit --no-fund
-          done
+          pnpm install --frozen-lockfile
+          pnpm run build:libs
       - name: Build and pack each package at the release version
         run: node scripts/ci/release-packages.mjs pack --tag="$TAG" --out="$RUNNER_TEMP/packages"
       - name: Install the packed packages into a scratch project and import every export
@@ -182,7 +183,9 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v6
         with:
           node-version: 24.22.1
-      - run: npm ci --prefix scripts --no-audit --no-fund
+      - name: Install pnpm
+        run: npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund && node "$(npm root -g)/pnpm/install.js"
+      - run: pnpm install --frozen-lockfile --filter @octogee/scripts...
       - name: Install Helm 4.3.1
         run: |
           curl -fsSL --retry 5 --retry-all-errors -o "$RUNNER_TEMP/helm.tar.gz" https://get.helm.sh/helm-v4.3.1-linux-amd64.tar.gz

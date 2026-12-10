@@ -206,11 +206,11 @@ export function readDigestDirectory(directory) {
   return digests;
 }
 
-const SERVICE_SOURCE_DIRS = { "fleet-controller": "fleet-controller", "gateway-edge": "gateway-edge", "llm-broker": "llm-broker", "octogee-api": "platform-api" };
-const SERVICE_PACKAGES = "fleet-controller|gateway-edge|llm-broker|octogee-api";
+const SERVICE_SOURCE_DIRS = { "fleet-controller": "fleet-controller", "gateway-edge": "gateway-edge", "llm-broker": "llm-broker", "octogee-api": "platform-api", "platform-api": "platform-api" };
+const SERVICE_PACKAGES = "fleet-controller|gateway-edge|llm-broker|octogee-api|platform-api";
 const sourceOf = path => path.replace(/^[^/]+/, directory => SERVICE_SOURCE_DIRS[directory]);
 const sourceRules = [
-  [/(?:^|\/)octogee-api\/dist\/(octogee-api\/src\/project-home\/.+)$/, path => [sourceOf(path)]],
+  [/(?:^|\/)(?:octogee-api|platform-api)\/dist\/(octogee-api\/src\/project-home\/.+)$/, path => [sourceOf(path)]],
   [new RegExp(`(?:^|/)(?:${SERVICE_PACKAGES})/dist/((?:${SERVICE_PACKAGES})/src/.+?)(?:\\.d\\.ts|\\.js\\.map|\\.js)$`), path => [`${sourceOf(path)}.ts`, `${sourceOf(path)}.tsx`]],
   [new RegExp(`(?:^|/)((?:${SERVICE_PACKAGES})/src/.+)$`), path => [sourceOf(path)]],
   [/(?:^|\/)llm-broker\/dist\/(.+?)(?:\.d\.ts|\.js\.map|\.js)$/, path => [`llm-broker/src/${path}.ts`]],

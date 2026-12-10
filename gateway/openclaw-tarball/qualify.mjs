@@ -14,6 +14,7 @@ export const REGISTRY = "us-central1-docker.pkg.dev/octogee/octogee";
 export const BUILD_SERVICE_ACCOUNT = `projects/${PROJECT}/serviceAccounts/octogee-ci-build@${PROJECT}.iam.gserviceaccount.com`;
 export const CONSOLE = `https://console.cloud.google.com/cloud-build/builds;region=${REGION}`;
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
+const MANIFEST = "package.json";
 const QUALIFY = "gateway/openclaw-tarball/qualify";
 const STAGED = { root: "gateway/openclaw-tarball/openclaw-fork.tgz", mattermost: "gateway/openclaw-tarball/openclaw-mattermost-fork.tgz" };
 const TERMINAL = new Set(["SUCCESS", "FAILURE", "INTERNAL_ERROR", "TIMEOUT", "CANCELLED", "EXPIRED"]);
@@ -78,11 +79,11 @@ export function postgresBundle({ root, published, sourceSha, previousObject, pre
     _ARTIFACTS: `${SOURCE_STAGING}/${sourceSha.slice(0, 12)}/postgres-artifacts`,
   };
   const copies = [
-    ...["package.json", "package-lock.json", "qualify-agent-store-routines.mjs", "src/agent-store-routines.json"].map(name => ({ from: join(ROOT, "core", name), to: `core/${name}` })),
-    { from: join(ROOT, "core/dist"), to: "core/dist" },
-    ...["package.json", "package-lock.json", "vitest.config.ts", "test-setup", "specs/openclaw-state-pin-roll.spec.ts", "specs/builder-memory-native.spec.ts"].map(name => ({ from: join(ROOT, "tests", name), to: `tests/${name}` })),
-    { from: join(ROOT, "shared/types"), to: "shared/types" },
-    { from: join(ROOT, "core/src/fixtures/deployment-targets.json"), to: "core/src/fixtures/deployment-targets.json" },
+    ...[MANIFEST, "pnpm-workspace.yaml", "pnpm-lock.yaml"].map(name => ({ from: join(ROOT, name), to: name })),
+    { from: join(ROOT, "vendor/picomatch"), to: "vendor/picomatch" },
+    ...[MANIFEST, "tsconfig.json", "types", "server"].map(name => ({ from: join(ROOT, "shared", name), to: `shared/${name}` })),
+    ...[MANIFEST, "tsconfig.json", "qualify-agent-store-routines.mjs", "src"].map(name => ({ from: join(ROOT, "core", name), to: `core/${name}` })),
+    ...[MANIFEST, "vitest.config.ts", "test-setup", "specs/openclaw-state-pin-roll.spec.ts", "specs/builder-memory-native.spec.ts"].map(name => ({ from: join(ROOT, "tests", name), to: `tests/${name}` })),
     { from: join(ROOT, "gateway/openclaw-tarball/current.json"), to: "gateway/openclaw-tarball/current.json" },
     { from: join(ROOT, "gateway/openclaw.isolated.template.json"), to: "gateway/openclaw.isolated.template.json" },
     ...qualifyFiles(["postgres.cloudbuild.yaml", "start-postgres.sh", "qualify-postgres.sh", "fetch-published-tarballs.sh"]),

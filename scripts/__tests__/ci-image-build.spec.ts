@@ -34,29 +34,30 @@ describe("runner image builds", () => {
     ]));
   });
 
-  it("builds platform images from the platform context and passes their product overlay when it exists", async () => {
+  it("builds platform images from the platform context and passes the product context without legacy overlays", async () => {
     const platformOnly = mkdtempSync(resolve(tmpdir(), "image-plan-"));
     expect(imagePlan("glm-controller", { repository, sha }, platformOnly).contexts).toEqual({});
     expect(imagePlan("octogee-api", { repository, sha }, platformOnly).contexts).toEqual({});
     const withProduct = mkdtempSync(resolve(tmpdir(), "image-plan-product-"));
-    mkdirSync(resolve(withProduct, "product/fleet-controller"), { recursive: true });
+    mkdirSync(resolve(withProduct, "product/charts/octogee"), { recursive: true });
     const plan = imagePlan("glm-controller", { repository, sha }, withProduct);
-    expect(plan.contexts).toEqual({ product: "product", overlay: "product/fleet-controller" });
+    expect(plan.contexts).toEqual({ product: "product" });
     const run = vi.fn(async () => {});
     await buildImage(plan, { run, exists: async () => false });
     const args = run.mock.calls[0][1] as string[];
     expect(args).toContain("--file=platform/fleet-controller/Dockerfile");
-    expect(args).toContain("--build-context=overlay=product/fleet-controller");
+    expect(args).toContain("--build-context=product=product");
+    expect(args.some(arg => arg.startsWith("--build-context=overlay="))).toBe(false);
     expect(args.at(-1)).toBe("platform");
   });
 
-  it("gives each default overlay stage content so its build cache follows the overlay it copies", () => {
-    const stages = Object.values(IMAGE_BUILDS).filter(build => "overlays" in build).flatMap(({ dockerfile, overlays }) => {
-      const source = readFileSync(resolve(repoRoot, relative(PLATFORM_CONTEXT, dockerfile)), "utf8").split(/^FROM /m);
-      return Object.keys(overlays).flatMap(name => source.filter(stage => stage.startsWith(`scratch AS ${name}\n`)));
-    });
-    expect(stages).not.toHaveLength(0);
-    for (const stage of stages) expect(stage).toMatch(/^COPY /m);
+  it("gives the fleet-controller default product stage content so its build cache follows chart values without an overlay stage", () => {
+    const source = readFileSync(resolve(repoRoot, relative(PLATFORM_CONTEXT, IMAGE_BUILDS["glm-controller"].dockerfile)), "utf8");
+    const stages = source.split(/^FROM /m);
+    const productStages = stages.filter(stage => stage.startsWith("scratch AS product\n"));
+    expect(productStages).toHaveLength(1);
+    expect(productStages[0]).toMatch(/^COPY /m);
+    expect(stages.some(stage => stage.startsWith("scratch AS overlay\n"))).toBe(false);
   });
 
   it("passes the product libraries to every platform-context image while the product tree exists", () => {

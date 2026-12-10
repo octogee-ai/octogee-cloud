@@ -11,8 +11,5 @@
   },
   "scripts": {
     "test": "vitest run"
-  },
-  "overrides": {
-    "postcss": "8.5.25"
   }
 }

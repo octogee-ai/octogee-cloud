@@ -8,7 +8,7 @@ export const NODE_BASE_IMAGE = "octogee-node-base";
 export const NODE_BASE_DOCKERFILE = "docker/octogee-node-base/Dockerfile";
 
 export const IMAGE_BUILDS = {
-  "glm-controller": { dockerfile: "platform/fleet-controller/Dockerfile", context: PLATFORM_CONTEXT, overlays: { overlay: "fleet-controller" } },
+  "glm-controller": { dockerfile: "platform/fleet-controller/Dockerfile", context: PLATFORM_CONTEXT },
   "artifact-worker": { dockerfile: "artifact-worker/Dockerfile", context: "." },
   "octogee-api": { dockerfile: "platform/platform-api/Dockerfile", context: PLATFORM_CONTEXT },
   "llm-broker": { dockerfile: "platform/llm-broker/Dockerfile", context: PLATFORM_CONTEXT },
@@ -22,20 +22,14 @@ export const IMAGE_BUILDS = {
 
 export const productContext = (cwd = process.cwd()) => (existsSync(join(cwd, PRODUCT_ROOT)) ? { product: PRODUCT_ROOT } : {});
 
-export const overlayContexts = (overlays = {}, cwd = process.cwd()) => Object.fromEntries(
-  Object.entries(overlays)
-    .filter(([, pkg]) => existsSync(join(cwd, PRODUCT_ROOT, pkg)))
-    .map(([context, pkg]) => [context, `${PRODUCT_ROOT}/${pkg}`]),
-);
-
 export function imagePlan(name, { repository, sha, builds = IMAGE_BUILDS, nodeBase = "" }, cwd = process.cwd()) {
   if (!builds[name]) throw new Error(`Unknown image: ${name}`);
   if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error("A full source SHA is required");
   if (!/^[a-z0-9.-]+\/[a-z0-9-]+\/[a-z0-9-]+$/.test(repository)) throw new Error("Invalid registry repository");
-  const { overlays, contexts, ...build } = builds[name];
+  const { contexts, ...build } = builds[name];
   const nodeContext = nodeBase && build.context === PLATFORM_CONTEXT ? nodeBaseContext(repository, nodeBase) : {};
   return {
-    ...build, contexts: { ...contexts, ...nodeContext, ...(build.context === PLATFORM_CONTEXT ? productContext(cwd) : {}), ...overlayContexts(overlays, cwd) },
+    ...build, contexts: { ...contexts, ...nodeContext, ...(build.context === PLATFORM_CONTEXT ? productContext(cwd) : {}) },
     name, repository, buildArgs: { BUILD_SHA: sha.slice(0, 7) },
     tag: `${repository}/${name}:${sha.slice(0, 7)}`,
     labels: { "org.opencontainers.image.revision": sha },

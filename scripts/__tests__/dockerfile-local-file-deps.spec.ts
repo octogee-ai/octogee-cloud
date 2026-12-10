@@ -12,9 +12,18 @@ const dockerfiles = [...new Set(PLATFORMS.flatMap((platform: string) =>
   Object.values(cloudBakePlan({ registry: "registry.example/octogee/images", sha: "a".repeat(40), platform, root }).target)
     .map((target) => (target as { dockerfile: string }).dockerfile)))].sort();
 
-const dockerfileDeps = dockerfiles.map((file) => dockerfileLocalFileDeps(path.join(root, file), root));
+const SERVICE_DOCKERFILES = [
+  "fleet-controller/Dockerfile",
+  "gateway-edge/Dockerfile",
+  "gateway-router/Dockerfile",
+  "llm-broker/Dockerfile",
+  "mattermost-callback-router/Dockerfile",
+  "npm-cache-proxy/Dockerfile",
+  "platform-api/Dockerfile",
+  "provisioning-service/Dockerfile",
+] as const;
 
-describe("platform image Dockerfiles", () => {
+describe("platform image Dockerfiles (pnpm workspaces)", () => {
   it("covers every Dockerfile the platform image build uses", () => {
     expect(dockerfiles).toEqual(expect.arrayContaining([
       "fleet-controller/Dockerfile",
@@ -29,32 +38,62 @@ describe("platform image Dockerfiles", () => {
     ]));
   });
 
-  it.each(dockerfiles.map((file, index) => [file, dockerfileDeps[index]] as const))(
-    "%s provides every local file dependency before its npm installs",
-    (_file, deps) => {
-      expect(deps.missing).toEqual([]);
+  it.each(SERVICE_DOCKERFILES)(
+    "%s installs from pnpm-workspace.yaml + pnpm-lock.yaml and builds shared/core from source",
+    (file) => {
+      const source = fs.readFileSync(path.join(root, file), "utf8");
+      const serviceDir = path.dirname(file);
+
+      expect(source).toContain("COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./");
+      expect(source).toContain("COPY vendor/picomatch/ ./vendor/picomatch/");
+      expect(source).toContain("COPY shared/package.json ./shared/");
+      expect(source).toContain("COPY core/package.json ./core/");
+      expect(source).toContain(`COPY ${serviceDir}/package.json ./${serviceDir}/`);
+      expect(source).toContain(`RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/${serviceDir}...`);
+      expect(source).toContain(`RUN pnpm install --frozen-lockfile --prod --ignore-scripts --filter @octogee/${serviceDir}...`);
+      expect(source).toContain("pnpm --filter @octogee/shared build");
+      expect(source).toContain("pnpm --filter @octogee/core build");
+      expect(source).toContain(`pnpm --filter @octogee/${serviceDir} build`);
+
+      expect(source).not.toContain("COPY core/dist");
+      expect(source).not.toContain("COPY shared/dist");
+      expect(source).not.toContain("COPY core-testing/dist");
+      expect(source).not.toContain("sync-local-file-deps.mjs");
+      expect(source).not.toContain("package-lock.json");
     },
   );
 
-  it("checks the npm installs of every service image", () => {
-    const installs = dockerfileDeps.flatMap((deps) => deps.installs.map((install) => install.replace(/^.*\((.*)\)$/u, "$1")));
-    expect(installs.filter((dir) => dir === "platform-api")).toHaveLength(2);
-    expect(installs.filter((dir) => dir === "gateway-edge")).toHaveLength(2);
-    expect(installs.filter((dir) => dir === "llm-broker")).toHaveLength(2);
-    expect(installs.filter((dir) => dir === "npm-cache-proxy")).toHaveLength(2);
-    expect(installs.filter((dir) => dir === "gateway-router")).toHaveLength(2);
-    expect(installs.filter((dir) => dir === "mattermost-callback-router")).toHaveLength(2);
-    expect(installs).toEqual(expect.arrayContaining(["fleet-controller", "gateway-supervisor", "shared"]));
+  it("builds core-testing before platform-api in platform-api/Dockerfile", () => {
+    const source = fs.readFileSync(path.join(root, "platform-api/Dockerfile"), "utf8");
+    const builder = source.split(/^FROM /mu).find((part) => part.split("\n", 1)[0].endsWith(" AS builder")) ?? "";
+    expect(builder).toContain("COPY core-testing/package.json ./core-testing/");
+    expect(builder).toContain("COPY core-testing/tsconfig.json ./core-testing/");
+    expect(builder).toContain("COPY core-testing/src/ ./core-testing/src/");
+    expect(builder).toContain("pnpm --filter @octogee/core-testing build");
+    expect(builder.indexOf("pnpm --filter @octogee/core-testing build"))
+      .toBeLessThan(builder.indexOf("pnpm --filter @octogee/platform-api build"));
   });
 
-  it("re-includes every packed interface in the Docker build context", () => {
+  it("builds gateway/Dockerfile from pnpm workspace sources without committed dist, package-lock.json, or runtime sources", () => {
+    const gateway = fs.readFileSync(path.join(root, "gateway/Dockerfile"), "utf8");
+    expect(gateway).toContain("COPY --chown=node:node package.json pnpm-workspace.yaml pnpm-lock.yaml /octogee/");
+    expect(gateway).toContain("RUN pnpm install --frozen-lockfile");
+    expect(gateway).toContain("RUN pnpm install --frozen-lockfile --prod");
+    expect(gateway).toContain("pnpm --filter @octogee/shared build");
+    expect(gateway).toContain("pnpm --filter @octogee/core build");
+    expect(gateway).toContain("/octogee/core/src");
+    expect(gateway).toContain("/octogee/shared/types");
+    expect(gateway).not.toContain("COPY core/dist");
+    expect(gateway).not.toContain("COPY shared/dist");
+    expect(gateway).not.toContain("package-lock.json");
+  });
+
+  it("excludes all dist directories from the Docker build context", () => {
     const lines = fs.readFileSync(path.join(root, ".dockerignore"), "utf8").split("\n").map((line) => line.trim());
-    const distDirs = [...new Set(dockerfileDeps.flatMap((deps) => deps.distDirs))];
-    expect(distDirs).toEqual(expect.arrayContaining(["core/dist", "core-testing/dist", "shared/dist"]));
-    for (const distDir of distDirs) {
-      expect(lines).toContain(`!${distDir}/`);
-      expect(lines).toContain(`!${distDir}/**`);
-    }
+    expect(lines).toContain("**/dist");
+    expect(lines).not.toContain("!core/dist/");
+    expect(lines).not.toContain("!shared/dist/");
+    expect(lines).not.toContain("!core-testing/dist/");
   });
 });
 
@@ -108,79 +147,10 @@ describe("local packages built in a stage", () => {
     expect(deps.distDirs).toEqual([]);
   });
 
-  it("accepts a package copied from a stage derived from the one that built it", () => {
-    const deps = scan([...BUILDER, "FROM builder AS packaged", "RUN true", ...consumer(
-      "COPY --from=packaged /lib/widget/package.json /lib/widget/",
-      "COPY --from=packaged /lib/widget/dist /lib/widget/dist",
-    )]);
-
-    expect(deps.missing).toEqual([]);
-  });
-
   it("reports the dist missing when only the manifest is copied from the stage", () => {
     const deps = scan([...BUILDER, ...consumer("COPY --from=builder /lib/widget/package.json /lib/widget/")]);
 
     expect(deps.missing).toEqual([`${NEEDS}: lib/widget/dist at /lib/widget/dist`]);
-  });
-
-  it("reports the package missing when copied from a stage that never built or received it", () => {
-    const deps = scan(["FROM node:26 AS empty", "RUN true", ...consumer(
-      "COPY --from=empty /lib/widget/package.json /lib/widget/",
-      "COPY --from=empty /lib/widget/dist /lib/widget/dist",
-    )]);
-
-    expect(deps.missing).toEqual([
-      `${NEEDS}: lib/widget/package.json at /lib/widget/package.json`,
-      `${NEEDS}: lib/widget/dist at /lib/widget/dist`,
-    ]);
-  });
-
-  it.each([
-    ["no build step", [
-      FROM_BUILDER, "WORKDIR /lib/widget",
-      "COPY lib/widget/package.json ./", "COPY lib/widget/src/ ./src/",
-    ]],
-    ["a build that ran before the sources were copied", [
-      FROM_BUILDER, "WORKDIR /lib/widget",
-      "COPY lib/widget/package.json ./", "RUN npm run build", "COPY lib/widget/src/ ./src/",
-    ]],
-    ["a typecheck that emits nothing", [
-      FROM_BUILDER, "WORKDIR /lib/widget",
-      "COPY lib/widget/package.json ./", "COPY lib/widget/src/ ./src/", "RUN npx tsc -p tsconfig.json --noEmit",
-    ]],
-    ["a build of another directory", [
-      FROM_BUILDER, "WORKDIR /lib/widget",
-      "COPY lib/widget/package.json ./", "COPY lib/widget/src/ ./src/", "RUN cd /elsewhere && npm run build",
-    ]],
-  ])("reports a dist missing when the stage copied the package's manifest with %s", (_case, stage) => {
-    const deps = scan([...stage, ...consumer(
-      "COPY --from=builder /lib/widget/package.json /lib/widget/",
-      "COPY --from=builder /lib/widget/dist /lib/widget/dist",
-    )]);
-
-    expect(deps.missing).toEqual([`${NEEDS}: lib/widget/dist at /lib/widget/dist`]);
-    expect(deps.distDirs).toEqual(["lib/widget/dist"]);
-  });
-
-  it.each([
-    ["npm run build in the package directory", ["WORKDIR /lib/widget", "RUN npm run build"]],
-    ["npm run build with a prefix", ["WORKDIR /", "RUN npm run build --prefix lib/widget"]],
-    ["npm --prefix before run build", ["WORKDIR /", "RUN npm --prefix /lib/widget run build"]],
-    ["npx tsc after cd", ["WORKDIR /", "RUN cd /lib/widget && npx tsc -p tsconfig.json"]],
-    ["tsc --build with a project path", ["WORKDIR /", "RUN node_modules/.bin/tsc --build /lib/widget/tsconfig.json"]],
-    ["plain npx tsc", ["WORKDIR /lib/widget", "RUN npx tsc"]],
-  ])("accepts a dist built with %s", (_case, build) => {
-    const deps = scan([
-      FROM_BUILDER, "WORKDIR /lib/widget",
-      "COPY lib/widget/package.json ./", "COPY lib/widget/src/ ./src/",
-      ...build,
-      ...consumer(
-        "COPY --from=builder /lib/widget/package.json /lib/widget/",
-        "COPY --from=builder /lib/widget/dist /lib/widget/dist",
-      ),
-    ]);
-
-    expect(deps.missing).toEqual([]);
   });
 
   it("ignores a copy from an outside build context or image", () => {

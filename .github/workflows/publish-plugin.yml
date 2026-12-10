@@ -52,6 +52,9 @@ jobs:
             PLUGIN="${BASH_REMATCH[1]}"
             EXPECTED_VERSION="${BASH_REMATCH[2]}"
             DRY_RUN=false
+          else
+            [[ "$PLUGIN" =~ ^octogee-[a-z0-9]+(-[a-z0-9]+)*-tools$ ]] \
+              || { echo "::error::Plugin ids look like octogee-access-tools, not $PLUGIN"; exit 1; }
           fi
           if [[ "$DRY_RUN" != true ]] && ! git merge-base --is-ancestor HEAD origin/main; then
             echo "::error::$(git rev-parse HEAD) is not on main; publish only merged commits"
@@ -63,8 +66,14 @@ jobs:
             echo "dry-run=$DRY_RUN"
           } >> "$GITHUB_OUTPUT"
       - name: Install the build and ClawHub tools
+        env:
+          PLUGIN: ${{ steps.release.outputs.plugin }}
         run: |
-          npm ci --prefix scripts --no-audit --no-fund
+          npm install --global pnpm@12.23.0 --ignore-scripts --no-audit --no-fund
+          node "$(npm root -g)/pnpm/install.js"
+          pnpm install --frozen-lockfile --filter @octogee/scripts... --filter @octogee/core... --filter "./gateway/extensions/platform/$PLUGIN..."
+          pnpm --filter @octogee/shared build
+          pnpm --filter @octogee/core build
           npm ci --prefix .github/clawhub-cli --no-audit --no-fund
       - name: Sign in to ClawHub
         if: steps.release.outputs.dry-run != 'true'

@@ -223,7 +223,14 @@ export function mkAdminFleetRouteApp(opts: {
     requestNativeReturnSourceRecovery?: FleetRouterDeps["requestNativeReturnSourceRecovery"];
   }) => void;
   productRoutesOnly?: boolean;
-}) {
+}): {
+  app: express.Express;
+  state: {
+    config: Record<string, unknown>;
+    users: Record<string, Record<string, unknown>>;
+    operations: Record<string, Record<string, unknown>>;
+  };
+} {
   const sharedGatewayIds = sharedGatewayIdsOf(opts.config);
   const state = {
     config: {

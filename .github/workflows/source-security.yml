@@ -11,6 +11,8 @@ on:
       - 'charts/**'
       - 'scripts/ops/kind/**'
       - 'scripts/ci/install-security-tool.sh'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
       - '**/package-lock.json'
   schedule:
     - cron: '11 8 * * 1'
@@ -28,17 +30,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Scan maintained npm lockfiles
+      - name: Scan maintained lockfiles
         run: |
           set -euo pipefail
           bash scripts/ci/install-security-tool.sh osv-scanner "$RUNNER_TEMP/bin"
-          git ls-files -z -- '*package-lock.json' ':(exclude,glob)**/dist/**' ':(exclude,glob)**/fixtures/**' > "$RUNNER_TEMP/lockfiles"
+          git ls-files -z -- 'pnpm-lock.yaml' '*package-lock.json' ':(exclude,glob)**/dist/**' ':(exclude,glob)**/fixtures/**' > "$RUNNER_TEMP/lockfiles"
           lockfiles=()
           while IFS= read -r -d '' file; do
             lockfiles+=(--lockfile="$file")
           done < "$RUNNER_TEMP/lockfiles"
           if (( ${#lockfiles[@]} == 0 )); then
-            echo "::error::No npm lockfiles found"
+            echo "::error::No lockfiles found"
             exit 1
           fi
           status=0

@@ -5,73 +5,73 @@
       "installs": "scripts",
       "gateway-npm": true,
       "helm": true,
-      "run": "cd scripts\nnpm audit --audit-level=moderate\nnpx tsc --noEmit\nnpm test\nnpm run gate\n"
+      "run": "cd scripts\npnpm run typecheck\npnpm test\npnpm run gate\n"
     },
     {
       "name": "gateway-supervisor",
       "installs": "gateway-supervisor",
       "gateway-npm": true,
-      "run": "cd gateway-supervisor\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm test\n"
+      "run": "cd gateway-supervisor\npnpm run typecheck\npnpm test\n"
     },
     {
       "name": "vm-gateway-agent",
       "installs": "vm-gateway-agent",
-      "run": "cd vm-gateway-agent\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm run build\nnpm test\n"
+      "run": "cd vm-gateway-agent\npnpm run typecheck\npnpm run build\npnpm test\n"
     },
     {
       "name": "core",
       "installs": "core",
       "postgres": true,
-      "run": "cd core\nnpm run typecheck\nnpm run build\nnode ../scripts/ops/verify-committed-dist.mjs\nnpm test\nnode ../scripts/ci/core-postgres.mjs\n"
+      "run": "cd core\npnpm run typecheck\npnpm run build\npnpm test\nnode ../scripts/ci/core-postgres.mjs\n"
     },
     {
       "name": "core-testing",
       "installs": "core-testing",
-      "run": "cd core-testing\nnpm run typecheck\nnpm run build\nnode ../scripts/ops/verify-committed-dist.mjs\nnpm test\n"
+      "run": "cd core-testing\npnpm run typecheck\npnpm run build\npnpm test\n"
     },
     {
       "name": "provisioning-service",
       "installs": "provisioning-service",
       "postgres": true,
-      "run": "cd provisioning-service\nnpm audit --audit-level=moderate\nnpm run typecheck\nnode ../scripts/ci/provisioning-service-postgres.mjs\n"
+      "run": "cd provisioning-service\npnpm run typecheck\nnode ../scripts/ci/provisioning-service-postgres.mjs\n"
     },
     {
       "name": "gateway-edge",
       "installs": "shared gateway-edge",
-      "run": "cd gateway-edge\nnpm run typecheck\nnpm test\n"
+      "run": "cd gateway-edge\npnpm run typecheck\npnpm test\n"
     },
     {
       "name": "gateway-router",
       "installs": "gateway-router",
-      "run": "cd gateway-router\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm test\n"
+      "run": "cd gateway-router\npnpm run typecheck\npnpm test\n"
     },
     {
       "name": "mattermost-callback-router",
       "installs": "mattermost-callback-router",
-      "run": "cd mattermost-callback-router\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm test\n"
+      "run": "cd mattermost-callback-router\npnpm run typecheck\npnpm test\n"
     },
     {
       "name": "llm-broker",
       "installs": "llm-broker",
-      "run": "cd llm-broker\nnpm run typecheck\nnpm test\n"
+      "run": "cd llm-broker\npnpm run typecheck\npnpm test\n"
     },
     {
       "name": "npm-cache-proxy",
       "installs": "npm-cache-proxy",
-      "run": "cd npm-cache-proxy\nnpm audit --audit-level=moderate\nnpm run typecheck\nnpm test\n"
+      "run": "cd npm-cache-proxy\npnpm run typecheck\npnpm test\n"
     },
     {
       "name": "platform-api",
       "installs": "shared llm-broker platform-api",
       "builds": "llm-broker",
       "gateway-npm": true,
-      "run": "cd platform-api\nnpm run typecheck\nnpm test\n"
+      "run": "cd platform-api\npnpm run typecheck\npnpm test\n"
     },
     {
       "name": "tests",
       "installs": "scripts gateway-supervisor shared fleet-controller tests",
       "helm": true,
-      "run": "cd tests\nnpm run typecheck\nnpm test\n"
+      "run": "cd tests\npnpm run typecheck\npnpm test\n"
     },
     {
       "name": "release-artifacts",
@@ -82,7 +82,7 @@
     {
       "name": "libraries",
       "installs": "shared scripts fleet-controller gateway/extensions/platform/octogee-access-tools gateway/extensions/platform/octogee-activity-tools gateway/extensions/platform/octogee-broker-tools gateway/extensions/platform/octogee-chat-tools gateway/extensions/platform/octogee-status-tools gateway/extensions/platform/octogee-voice-tools gateway/extensions/platform/octogee-web-tools gateway/extensions/platform/octogee-workspace-tools",
-      "run": "(cd shared && npm run typecheck && npm run build && node ../scripts/ops/verify-committed-dist.mjs && npm test)\n(cd fleet-controller && npm run typecheck && npm test)\n(cd gateway/extensions/platform/octogee-access-tools && npm test)\n(cd gateway/extensions/platform/octogee-activity-tools && npm run typecheck && npm test)\n(cd gateway/extensions/platform/octogee-broker-tools && npm test)\n(cd gateway/extensions/platform/octogee-chat-tools && npm test)\n(cd gateway/extensions/platform/octogee-status-tools && npm test)\n(cd gateway/extensions/platform/octogee-voice-tools && npm test)\n(cd gateway/extensions/platform/octogee-web-tools && npm test)\n(cd gateway/extensions/platform/octogee-workspace-tools && npm test)\n"
+      "run": "(cd shared && pnpm run typecheck && pnpm run build && pnpm test)\n(cd fleet-controller && pnpm run typecheck && pnpm test)\n(cd gateway/extensions/platform/octogee-access-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-activity-tools && pnpm run typecheck && pnpm test)\n(cd gateway/extensions/platform/octogee-broker-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-chat-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-status-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-voice-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-web-tools && pnpm test)\n(cd gateway/extensions/platform/octogee-workspace-tools && pnpm test)\n"
     }
   ]
 }

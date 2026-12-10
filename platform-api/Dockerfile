@@ -1,60 +1,74 @@
 ARG NODE_BASE_IMAGE=octogee-node-base
 FROM ${NODE_BASE_IMAGE} AS platform-npm
 
-# Build context: platform/. tsc emits dist/octogee-api/src/, the path chart
-# commands name.
 FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072 AS builder
-RUN rm -rf /usr/local/lib/node_modules/npm
+RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pnpx
 COPY --from=platform-npm /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
-WORKDIR /octogee-api
+COPY --from=platform-npm /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm
+RUN ln -sfn ../lib/node_modules/pnpm/pnpm /usr/local/bin/pnpm \
+    && ln -sfn ../lib/node_modules/pnpm/pnpx /usr/local/bin/pnpx
+WORKDIR /workspace
 RUN apt-get update && apt-get install -y --no-install-recommends python3 make g++ && rm -rf /var/lib/apt/lists/*
 
-# Packed internal directory dependencies must be present at their declared sibling paths.
-COPY core/package.json /core/package.json
-COPY core/dist /core/dist
-COPY shared/package.json /shared/package.json
-COPY shared/dist /shared/dist
-COPY core-testing/package.json /core-testing/package.json
-COPY core-testing/dist /core-testing/dist
-COPY platform-api/.npmrc platform-api/package.json platform-api/package-lock.json* ./
-COPY platform-api/vendor/picomatch/ ./vendor/picomatch/
-RUN npm ci --ignore-scripts
-RUN --network=none cd node_modules/better-sqlite3 \
-    && node /usr/local/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js rebuild --release --nodedir=/usr/local --jobs=2
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY vendor/picomatch/ ./vendor/picomatch/
+COPY shared/package.json ./shared/
+COPY core/package.json ./core/
+COPY core-testing/package.json ./core-testing/
+COPY platform-api/package.json ./platform-api/
+RUN pnpm install --frozen-lockfile --ignore-scripts --filter @octogee/platform-api...
+RUN --network=none set -eu; \
+    SQLITE_DIR="$(node -e 'const { createRequire } = require("node:module"); const path = require("node:path"); const apiReq = createRequire("/workspace/platform-api/package.json"); const obsReq = createRequire(apiReq.resolve("obsidian-headless/package.json")); process.stdout.write(path.dirname(obsReq.resolve("better-sqlite3/package.json")));')"; \
+    cd "$SQLITE_DIR" \
+    && node /usr/local/lib/node_modules/npm/node_modules/node-gyp/bin/node-gyp.js rebuild --release --nodedir=/usr/local --jobs=2 \
+    && cp build/Release/better_sqlite3.node /tmp/better_sqlite3.node
 
-COPY scripts/ops/sync-local-file-deps.mjs /scripts/ops/sync-local-file-deps.mjs
-COPY platform-api/tsconfig.json ./
-COPY platform-api/src/ ./src/
+COPY shared/tsconfig.json ./shared/
+COPY shared/types/ ./shared/types/
+COPY shared/server/ ./shared/server/
+COPY core/tsconfig.json ./core/
+COPY core/src/ ./core/src/
+COPY core-testing/tsconfig.json ./core-testing/
+COPY core-testing/src/ ./core-testing/src/
+COPY platform-api/tsconfig.json ./platform-api/
+COPY platform-api/src/ ./platform-api/src/
 
-RUN npm run build
+RUN pnpm --filter @octogee/shared build \
+    && pnpm --filter @octogee/core build \
+    && pnpm --filter @octogee/core-testing build \
+    && pnpm --filter @octogee/platform-api build
 
-# ── Runtime stage ────────────────────────────────────────────────────
 FROM node:26.13.0-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072
 ARG OS_PACKAGE_REFRESH=2026-12-07
 RUN test -n "$OS_PACKAGE_REFRESH" && apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends git ca-certificates \
-    && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules/npm
+    && rm -rf /var/lib/apt/lists/* /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/pnpm /usr/local/bin/pnpm /usr/local/bin/pnpx
 COPY --from=platform-npm /usr/local/lib/node_modules/npm /usr/local/lib/node_modules/npm
-WORKDIR /octogee-api
+COPY --from=platform-npm /usr/local/lib/node_modules/pnpm /usr/local/lib/node_modules/pnpm
+RUN ln -sfn ../lib/node_modules/pnpm/pnpm /usr/local/bin/pnpm \
+    && ln -sfn ../lib/node_modules/pnpm/pnpx /usr/local/bin/pnpx
+WORKDIR /workspace
 
-# The runtime install also packs the direct internal directory dependencies.
-COPY core/package.json /core/package.json
-COPY core/dist /core/dist
-COPY shared/package.json /shared/package.json
-COPY shared/dist /shared/dist
-COPY platform-api/.npmrc platform-api/package.json platform-api/package-lock.json* ./
-COPY platform-api/vendor/picomatch/ ./vendor/picomatch/
-RUN npm ci --omit=dev --ignore-scripts
-COPY --from=builder /octogee-api/node_modules/better-sqlite3/build/Release/better_sqlite3.node ./node_modules/better-sqlite3/build/Release/better_sqlite3.node
-RUN --network=none node -e "const Database = require('better-sqlite3'); const db = new Database(':memory:'); db.close()"
+COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
+COPY vendor/picomatch/ ./vendor/picomatch/
+COPY shared/package.json ./shared/
+COPY core/package.json ./core/
+COPY platform-api/package.json ./platform-api/
+RUN pnpm install --frozen-lockfile --prod --ignore-scripts --filter @octogee/platform-api... && pnpm store prune
 
-COPY --from=builder /octogee-api/dist ./dist
+COPY --from=builder /workspace/shared/dist ./shared/dist
+COPY --from=builder /workspace/core/dist ./core/dist
+COPY --from=builder /workspace/platform-api/dist ./platform-api/dist
+COPY --from=builder /tmp/better_sqlite3.node /tmp/better_sqlite3.node
 
-# Bake the build SHA into the image so the boot banner can report it.
-# Passed by Cloud Build via --build-arg BUILD_SHA=$_IMAGE_TAG. Without
-# this, process.env.BUILD_SHA stays undefined and the banner logs
-# "unknown" — making it hard to diagnose stale-image deploy issues
-# in PROD.
+WORKDIR /workspace/platform-api
+RUN --network=none set -eu; \
+    SQLITE_DIR="$(node -e 'const { createRequire } = require("node:module"); const path = require("node:path"); const apiReq = createRequire("/workspace/platform-api/package.json"); const obsReq = createRequire(apiReq.resolve("obsidian-headless/package.json")); process.stdout.write(path.dirname(obsReq.resolve("better-sqlite3/package.json")));')"; \
+    mkdir -p "$SQLITE_DIR/build/Release" \
+    && cp /tmp/better_sqlite3.node "$SQLITE_DIR/build/Release/better_sqlite3.node" \
+    && rm /tmp/better_sqlite3.node \
+    && node -e "const { createRequire } = require('node:module'); const apiReq = createRequire('/workspace/platform-api/package.json'); const obsReq = createRequire(apiReq.resolve('obsidian-headless/package.json')); const Database = obsReq('better-sqlite3'); const db = new Database(':memory:'); db.close()"
+
 ARG BUILD_SHA=unknown
 ENV BUILD_SHA=${BUILD_SHA}
 

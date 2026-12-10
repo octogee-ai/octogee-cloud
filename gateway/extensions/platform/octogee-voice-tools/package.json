@@ -9,8 +9,5 @@
   },
   "devDependencies": {
     "vitest": "^5.1.2"
-  },
-  "overrides": {
-    "postcss": "8.5.25"
   }
 }

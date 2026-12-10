@@ -1,7 +1,7 @@
 {
   "name": "@octogee/gateway-edge",
   "version": "1.0.0",
-  "description": "Octogee gateway-edge sidecar \u2014 locality-bound HTTP routes (ESM)",
+  "description": "Octogee gateway-edge sidecar — locality-bound HTTP routes (ESM)",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -16,20 +16,15 @@
     }
   },
   "scripts": {
-    "prebuild": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "build": "tsc && tsc-alias -p tsconfig.json && npm run verify:no-alias-leakage",
     "build:watch": "tsc --watch",
     "start": "node dist/gateway-edge/src/main.js",
     "dev": "OCTOGEE_ALLOW_LOCAL_ORIGINS=true tsx watch src/main.ts",
-    "pretest": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "test": "vitest run --exclude 'src/**/__tests__/**/*.emulator.spec.ts'",
-    "pretest:watch": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "test:watch": "vitest --exclude 'src/**/__tests__/**/*.emulator.spec.ts'",
-    "pretest:coverage": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "test:coverage": "vitest run --coverage",
-    "pretypecheck": "node ../scripts/ops/sync-local-file-deps.mjs --consumer .",
     "typecheck": "tsc --noEmit",
-    "verify:no-alias-leakage": "! grep -rq --include='*.js' '@shared' dist/ || (echo '\u274c Found un-rewritten @shared/* alias in compiled JS. Fix: ensure tsc-alias is installed and the build script runs `tsc && tsc-alias -p tsconfig.json` (path alias rewriting must run after emit, or Node will fail at runtime with MODULE_NOT_FOUND).' && exit 1)"
+    "verify:no-alias-leakage": "! grep -rq --include='*.js' '@shared' dist/ || (echo '❌ Found un-rewritten @shared/* alias in compiled JS. Fix: ensure tsc-alias is installed and the build script runs `tsc && tsc-alias -p tsconfig.json` (path alias rewriting must run after emit, or Node will fail at runtime with MODULE_NOT_FOUND).' && exit 1)"
   },
   "engines": {
     "node": ">=24"
@@ -39,8 +34,8 @@
     "@google-cloud/kms": "^6.3.0",
     "@google-cloud/secret-manager": "^8.0.0",
     "@google-cloud/storage": "^9.0.0",
-    "@octogee/core": "file:../core",
-    "@octogee/shared": "file:../shared",
+    "@octogee/core": "workspace:*",
+    "@octogee/shared": "workspace:*",
     "@ricky0123/vad-web": "^0.0.31",
     "busboy": "^1.6.0",
     "express": "^5.3.0",
@@ -55,7 +50,7 @@
     "ws": "^8.23.1"
   },
   "devDependencies": {
-    "@octogee/core-testing": "file:../core-testing",
+    "@octogee/core-testing": "workspace:*",
     "@types/busboy": "^1.5.5",
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.6",
@@ -67,31 +62,5 @@
     "tsx": "^4.23.15",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"
-  },
-  "overrides": {
-    "@modelcontextprotocol/sdk": {
-      "@hono/node-server": "2.1.6",
-      "hono": "^4.13.11"
-    },
-    "@protobufjs/utf8": "^1.1.1",
-    "@tootallnate/once": "^3.0.1",
-    "body-parser@>=2.0.0 <3.0.0": "^2.4.0",
-    "brace-expansion@<2.0.0": "1.1.21",
-    "brace-expansion@>=2.0.0 <3.0.0": "2.1.7",
-    "brace-expansion@>=5.0.0 <6.0.0": "5.0.12",
-    "fast-xml-builder": "^1.1.7",
-    "fast-uri": "^3.1.6",
-    "glob": "14.0.3",
-    "ip-address": "^10.2.1",
-    "protobufjs": "^7.6.3",
-    "qs": "^6.17.0",
-    "re2": "1.26.1",
-    "tmp": "^0.2.7",
-    "uuid": "^14.0.0",
-    "js-yaml": "^4.3.1",
-    "@opentelemetry/core": "^2.8.0",
-    "postcss": "8.5.25",
-    "undici@<7.0.0": "^6.28.0",
-    "basic-ftp": "^6.2.1"
   }
 }
