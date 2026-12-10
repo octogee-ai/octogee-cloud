@@ -45,6 +45,24 @@ describe("migration agent-store ownership", () => {
     expect(assertSharedHandoffAllowed.mock.calls).toEqual([["uid-alice"], ["uid-alice"]]);
   });
 
+  it("grants read-only access for freshRuntimeStores without running assertSharedHandoffAllowed", async () => {
+    const h = harness({ gatewayClass: "shared", ownerUid: null, builderSlug: null });
+    const assertSharedHandoffAllowed = vi.fn(async () => { throw new Error("must not run for freshRuntimeStores"); });
+    const assertCurrent = vi.fn(async () => undefined);
+    const prepare = createMigrationAgentStorePreparer({ ...h, assertSharedHandoffAllowed });
+
+    await prepare("shared-target", "alice", { expectedUserUid: "uid-alice", freshRuntimeStores: true, assertCurrent });
+
+    expect(assertSharedHandoffAllowed).not.toHaveBeenCalled();
+    expect(h.ensureCredentials).toHaveBeenCalledExactlyOnceWith("shared-target");
+    expect(h.transferOwnership).toHaveBeenCalledExactlyOnceWith(
+      { uid: "uid-alice", slug: "alice" },
+      { gatewayClass: "shared", gatewayId: "shared-target", grantReadOnly: true },
+      assertCurrent,
+    );
+    expect(h.order).toEqual(["credentials", "ownership"]);
+  });
+
   it.each(["shared", "isolated"] as const)("prepares %s ownership for the target Gateway from the authoritative user identity", async gatewayClass => {
     const h = harness({ gatewayClass, ownerUid: gatewayClass === "isolated" ? "uid-alice" : null, builderSlug: gatewayClass === "isolated" ? "alice" : null });
     await h.prepare("target", "alice");

@@ -247,6 +247,44 @@ describe("agent-store ownership transfer between slots", () => {
     expect(statements().some(sql => sql.startsWith(`ALTER SCHEMA "${store.schema}" OWNER TO "${slotRole("shared-wave1")}"`))).toBe(true);
     expect(statements().at(-1)).toBe("COMMIT");
   });
+
+  it("grants strictly read-only USAGE and SELECT without changing schema owner when grantReadOnly is true", async () => {
+    ownedBy(slotRole("shared-old"));
+    const transfer = createAgentStoreOwnershipTransferer(ADMIN_DSN, async () => [store]);
+    await transfer({ uid: "uid-alice", slug: "alice" }, { gatewayClass: "shared", gatewayId: "shared-new", grantReadOnly: true }, current);
+
+    expect(statements()).toContain(`GRANT "${slotRole("shared-old")}" TO "fixture_admin" WITH INHERIT TRUE, SET TRUE`);
+    expect(statements()).toContain(
+      `GRANT USAGE ON SCHEMA "${store.schema}" TO "${slotRole("shared-new")}";\n` +
+      `GRANT SELECT ON ALL TABLES IN SCHEMA "${store.schema}" TO "${slotRole("shared-new")}"`,
+    );
+    expect(statements().some(sql => sql.includes("ALTER SCHEMA"))).toBe(false);
+    expect(statements().at(-1)).toBe("COMMIT");
+  });
+
+  it("refuses grantReadOnly on a store owned by another user's isolated owner", async () => {
+    ownedBy(builderRole("uid-mallory"));
+    const transfer = createAgentStoreOwnershipTransferer(ADMIN_DSN, async () => [store]);
+    await expect(transfer({ uid: "uid-alice", slug: "alice" }, { gatewayClass: "shared", gatewayId: "shared-new", grantReadOnly: true }, current))
+      .rejects.toThrow("Agent-store owner changed");
+    expect(statements().at(-1)).toBe("ROLLBACK");
+  });
+
+  it("revokes lingering read-only rebuild grants before verifying and transferring ownership", async () => {
+    ownedBy(slotRole("shared-old"));
+    on("a.privilege_type <> 'USAGE'", rows({ rolname: slotRole("shared-new") }));
+    const transfer = createAgentStoreOwnershipTransferer(ADMIN_DSN, async () => [store]);
+    await transfer({ uid: "uid-alice", slug: "alice" }, { gatewayClass: "isolated", gatewayId: "isolated-alice" }, current);
+
+    const revokeSql =
+      `REVOKE SELECT ON ALL TABLES IN SCHEMA "${store.schema}" FROM "${slotRole("shared-new")}";\n` +
+      `REVOKE USAGE ON SCHEMA "${store.schema}" FROM "${slotRole("shared-new")}"`;
+    const revokeIdx = statements().indexOf(revokeSql);
+    const safetyCheckIdx = statements().findIndex(sql => sql.includes("SELECT 'schema grants' AS reason"));
+    expect(revokeIdx).toBeGreaterThan(-1);
+    expect(revokeIdx).toBeLessThan(safetyCheckIdx);
+    expect(statements().at(-1)).toBe("COMMIT");
+  });
 });
 
 describe("held return store custody", () => {

@@ -158,7 +158,8 @@ it("fetches project agent repo over Wave 2 HTTP Git auth without SSH keys and re
   await fs.mkdir(customerDir, { recursive: true });
 
   vi.stubEnv("GITEA_URL", httpFixture.gitOrigin);
-  vi.stubEnv("GATEWAY_EDGE_INTERNAL_URL", httpFixture.brokerUrl);
+  vi.stubEnv("GATEWAY_EDGE_INTERNAL_URL", "http://127.0.0.1:1");
+  vi.stubEnv("OCTOGEE_API_URL", httpFixture.brokerUrl);
   seedWorkspaceGiteaHttpToken("alice", {
     username: "ws-alice",
     token: "stale-tok",

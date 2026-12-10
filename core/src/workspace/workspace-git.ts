@@ -1121,7 +1121,6 @@ export function clearWorkspaceGiteaHttpTokenCache(slug?: string): void {
 function workspaceGiteaTokenBrokerBaseUrl(env: NodeJS.ProcessEnv = process.env): string | null {
   const raw = (
     env.GITEA_ADMIN_BROKER_URL ||
-    env.GATEWAY_EDGE_INTERNAL_URL ||
     env.OCTOGEE_API_URL ||
     env.FLEET_BROKER_URL ||
     ""

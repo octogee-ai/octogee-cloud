@@ -12,11 +12,18 @@ const historyTables = [
 
 type HistoryTable = typeof historyTables[number];
 
-async function checkStore(client: ClientBase, anchor: FleetBrokerAgentAnchor): Promise<string> {
+async function checkStore(
+  client: ClientBase,
+  anchor: FleetBrokerAgentAnchor,
+  role: "source" | "target",
+): Promise<string> {
   const schema = client.escapeIdentifier(anchor.schema);
+  const accessCheck = role === "target"
+    ? "n.nspowner = current_user::regrole"
+    : "has_schema_privilege(current_user, n.nspname, 'USAGE')";
   const result = await client.query(`
     SELECT 1 FROM pg_namespace n, ${schema}.openclaw_schema_meta e, ${schema}.schema_meta a
-    WHERE n.nspname = $1 AND n.nspowner = current_user::regrole AND e.store = 'agent'
+    WHERE n.nspname = $1 AND ${accessCheck} AND e.store = 'agent'
       AND e.store_id = $2 AND a.meta_key = 'primary' AND a.role = 'agent' AND a.agent_id = $3`,
   [anchor.schema, anchor.storeId, anchor.agentId]);
   if (result.rowCount !== 1) throw new Error("Transcript store identity or database owner changed");
@@ -62,8 +69,8 @@ export async function transferAgentTranscripts(
   if (source.agentId !== target.agentId || source.schema === target.schema || source.storeId === target.storeId) {
     throw new Error("Transcript transfer requires distinct stores for the same agent");
   }
-  const from = await checkStore(client, source);
-  const to = await checkStore(client, target);
+  const from = await checkStore(client, source, "source");
+  const to = await checkStore(client, target, "target");
   const columns = await historyColumns(client, source.schema, target.schema);
   const invalid = await client.query(`
     SELECT 1 FROM ${from}.session_nodes WHERE session_key LIKE 'agent:%' AND split_part(session_key, ':', 2) <> $1

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import pg from "pg";
 import { describe, expect, it } from "vitest";
 import { createAgentStoreCredentialProvisioner, createAgentStoreOwnershipTransferer, eraseUserAgentStores, type AgentStoreErasureCustody } from "./agent-store-credentials.js";
+import { transferAgentTranscripts } from "./agent-transcripts.js";
 
 const dsn = process.env.OCTOGEE_TEST_POSTGRES_DSN;
 const nativeDdlPath = process.env.OCTOGEE_TEST_NATIVE_AGENT_DDL;
@@ -77,6 +78,84 @@ describe.skipIf(!dsn)("bound agent-store handoff", () => {
       await pending?.catch(() => {});
       for (const namespace of [schema, other]) await query(admin, `DROP SCHEMA IF EXISTS ${pg.escapeIdentifier(namespace)} CASCADE`);
       await shared.end(); await admin.end();
+    }
+  });
+
+  it("grants read-only transcript access across Shared per-slot roles without transferring source ownership", async () => {
+    const suffix = randomUUID().replaceAll("-", "");
+    const sourceStoreId = randomUUID(), targetStoreId = randomUUID();
+    const user = { uid: suffix, slug: suffix };
+    const sourceSchema = `ro_src_${suffix}`, targetSchema = `ro_dst_${suffix}`;
+    const agentId = `octogee-${suffix}-coach`;
+    const provision = createAgentStoreCredentialProvisioner(dsn!, dsn!);
+    const sourceShared = new pg.Client({ connectionString: await provision({ gatewayClass: "shared", gatewayId: `shared-old-${suffix}`, token: "synthetic" }, async () => {}) });
+    const targetShared = new pg.Client({ connectionString: await provision({ gatewayClass: "shared", gatewayId: `shared-new-${suffix}`, token: "synthetic" }, async () => {}) });
+    const admin = new pg.Client({ connectionString: dsn });
+    await sourceShared.connect(); await targetShared.connect(); await admin.connect();
+
+    const createAgentSchema = async (client: pg.Client, schema: string, storeId: string) => {
+      const id = pg.escapeIdentifier(schema);
+      await query(client, `CREATE SCHEMA ${id}`);
+      await query(client, `CREATE TABLE ${id}.schema_meta (meta_key TEXT, role TEXT, agent_id TEXT)`);
+      await query(client, `INSERT INTO ${id}.schema_meta VALUES ('primary', 'agent', $1)`, [agentId]);
+      await query(client, `CREATE TABLE ${id}.openclaw_schema_meta (store TEXT, store_id TEXT)`);
+      await query(client, `INSERT INTO ${id}.openclaw_schema_meta VALUES ('agent', $1)`, [storeId]);
+      for (const ddl of [
+        "conversations (id TEXT)",
+        "session_nodes (id TEXT, session_key TEXT)",
+        "session_entry_snapshots (id TEXT)",
+        "session_participants (id TEXT)",
+        "session_members (id TEXT)",
+        "session_windows (id TEXT, session_key TEXT)",
+        "session_conversations (id TEXT)",
+        "transcript_events (id TEXT, body TEXT)",
+        "transcript_event_identities (id TEXT)",
+        "transcript_rewrite_watermarks (id TEXT)",
+        "session_transcript_archives (id TEXT, session_key TEXT)",
+        "session_transcript_cold_archives (id TEXT, storage TEXT)",
+        "session_transcript_cold_archive_chunks (id TEXT)",
+        "memory_session_tombstones (id TEXT, agent_id TEXT)",
+      ]) {
+        await query(client, `CREATE TABLE ${id}.${ddl}`);
+      }
+    };
+
+    try {
+      await createAgentSchema(sourceShared, sourceSchema, sourceStoreId);
+      await createAgentSchema(targetShared, targetSchema, targetStoreId);
+      await query(sourceShared, `INSERT INTO ${pg.escapeIdentifier(sourceSchema)}.transcript_events VALUES ('evt-1', 'hello')`);
+      const ownerBefore = (await admin.query("SELECT nspowner FROM pg_namespace WHERE nspname = $1", [sourceSchema])).rows;
+
+      const transfer = createAgentStoreOwnershipTransferer(dsn!, async () => [{ schema: sourceSchema, storeId: sourceStoreId, agentId }]);
+      await transfer(user, { gatewayClass: "shared", gatewayId: `shared-new-${suffix}`, grantReadOnly: true });
+
+      expect((await admin.query("SELECT nspowner FROM pg_namespace WHERE nspname = $1", [sourceSchema])).rows).toEqual(ownerBefore);
+      await expect(query(targetShared, `INSERT INTO ${pg.escapeIdentifier(sourceSchema)}.transcript_events VALUES ('evt-2', 'blocked')`))
+        .rejects.toMatchObject({ code: "42501" });
+
+      const sourceAnchor = { kind: "agent" as const, agentId, storeId: sourceStoreId, schema: sourceSchema };
+      const targetAnchor = { kind: "agent" as const, agentId, storeId: targetStoreId, schema: targetSchema };
+      await transferAgentTranscripts(targetShared, sourceAnchor, targetAnchor);
+      expect((await query(targetShared, `SELECT id, body FROM ${pg.escapeIdentifier(targetSchema)}.transcript_events`)).rows)
+        .toEqual([{ id: "evt-1", body: "hello" }]);
+      await expect(transferAgentTranscripts(sourceShared, sourceAnchor, targetAnchor)).rejects.toThrow(/identity|permission denied/);
+
+      await transfer(user, { gatewayClass: "isolated", gatewayId: `isolated-${suffix}` });
+      await expect(query(targetShared, `SELECT * FROM ${pg.escapeIdentifier(sourceSchema)}.transcript_events`)).rejects.toMatchObject({ code: "42501" });
+
+      const grantTargetBack = createAgentStoreOwnershipTransferer(dsn!, async () => [{ schema: targetSchema, storeId: targetStoreId, agentId }]);
+      await grantTargetBack(user, { gatewayClass: "shared", gatewayId: `shared-old-${suffix}`, grantReadOnly: true });
+
+      const guards: AgentStoreErasureCustody = {
+        assertCurrent: async () => {},
+        assertWritersStopped: async () => [],
+        bindTargets: async targets => targets,
+      };
+      await eraseUserAgentStores(dsn!, user, guards);
+      expect((await admin.query("SELECT 1 FROM pg_namespace WHERE nspname = ANY($1::text[])", [[sourceSchema, targetSchema]])).rowCount).toBe(0);
+    } finally {
+      for (const namespace of [sourceSchema, targetSchema]) await query(admin, `DROP SCHEMA IF EXISTS ${pg.escapeIdentifier(namespace)} CASCADE`);
+      await sourceShared.end(); await targetShared.end(); await admin.end();
     }
   });
 });

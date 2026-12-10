@@ -152,6 +152,46 @@ function lockSchemaRelation(schema: string, source: string, object: SchemaRelati
   return statements;
 }
 
+const READ_ONLY_REBUILD_GRANTEES = `
+  SELECT r.rolname
+  FROM pg_catalog.pg_namespace n
+  JOIN pg_catalog.pg_roles r ON NOT r.rolcanlogin AND r.rolname ~ '^octogee_(shared|builder)_[0-9a-f]{24}$'
+  WHERE n.nspname = $1
+    AND r.oid <> n.nspowner
+    AND (
+      EXISTS (SELECT 1 FROM LATERAL pg_catalog.aclexplode(n.nspacl) a WHERE a.grantee = r.oid)
+      OR EXISTS (
+        SELECT 1 FROM pg_catalog.pg_class c, LATERAL pg_catalog.aclexplode(c.relacl) a
+        WHERE c.relnamespace = n.oid AND a.grantee = r.oid
+      )
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM LATERAL pg_catalog.aclexplode(n.nspacl) a
+      WHERE a.grantee = r.oid AND (a.privilege_type <> 'USAGE' OR a.is_grantable)
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_class c, LATERAL pg_catalog.aclexplode(c.relacl) a
+      WHERE c.relnamespace = n.oid AND a.grantee = r.oid
+        AND (c.relkind NOT IN ('r', 'p', 'v') OR a.privilege_type <> 'SELECT' OR a.is_grantable)
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM pg_catalog.pg_class c
+      JOIN pg_catalog.pg_attribute col ON col.attrelid = c.oid,
+      LATERAL pg_catalog.aclexplode(col.attacl) a
+      WHERE c.relnamespace = n.oid AND a.grantee = r.oid
+    )
+  ORDER BY r.rolname`;
+
+async function revokeReadOnlyRebuildGrants(client: Queryable, schema: string): Promise<void> {
+  const grantees = await client.query<{ rolname: string }>(READ_ONLY_REBUILD_GRANTEES, [schema]);
+  if (!grantees.rows.length) return;
+  const revokes = grantees.rows.flatMap(({ rolname }) => [
+    `REVOKE SELECT ON ALL TABLES IN SCHEMA ${identifier(schema)} FROM ${identifier(rolname)}`,
+    `REVOKE USAGE ON SCHEMA ${identifier(schema)} FROM ${identifier(rolname)}`,
+  ]);
+  await client.query(revokes.join(";\n"));
+}
+
 async function transferSchemaOwnership(client: PoolClient, schema: string, owner: string, family: "agent" | "neutral"): Promise<void> {
   const objects = await client.query<SchemaRelation>("SELECT c.oid::text AS oid, c.relname, c.relkind, s.seqcache FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_sequence s ON s.seqrelid = c.oid WHERE n.nspname = $1 AND c.relkind IN ('r','p','S','v','m','f') ORDER BY c.relkind = 'S'", [schema]);
   const functions = await client.query("SELECT p.oid::regprocedure::text AS signature, p.procost FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = $1 AND p.prokind = 'f' ORDER BY p.oid", [schema]);
@@ -170,6 +210,7 @@ async function transferSchemaOwnership(client: PoolClient, schema: string, owner
     });
     if (functionLocks.length) await client.query(functionLocks.join(";\n"));
     if (viewOids.length) await assertTrustedAgentStoreViews(client, schema, viewOids);
+    await revokeReadOnlyRebuildGrants(client, schema);
     await assertSafeSchemaOwnershipTransfer(client, schema, viewOids);
     await assertTrustedAgentStoreRoutines(client, schema);
   }
@@ -233,17 +274,42 @@ async function assertAgentStoreIdentity(client: PoolClient, store: AgentStoreHan
   }
 }
 
+async function validateStoreSourceOwner(
+  client: PoolClient,
+  userOwner: string,
+  owner: string,
+  store: AgentStoreHandoffIdentity,
+): Promise<string> {
+  const { rows: [current] } = await client.query<{ rolname: string; rolcanlogin: boolean }>(
+    "SELECT r.rolname, r.rolcanlogin FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE n.nspname = $1",
+    [store.schema],
+  );
+  const source = current?.rolname;
+  if (!source || (source !== owner && source !== userOwner && (current.rolcanlogin || !isSharedSlotRole(source)))) {
+    throw new Error(`Agent-store owner changed in ${store.schema}`);
+  }
+  await assertAgentStoreIdentity(client, store);
+  return source;
+}
+
 async function transferStores(client: PoolClient, admin: string, userOwner: string, owner: string, stores: readonly AgentStoreHandoffIdentity[]): Promise<void> {
   for (const store of [...stores].sort((left, right) => left.schema.localeCompare(right.schema))) {
-    const { rows: [current] } = await client.query<{ rolname: string; rolcanlogin: boolean }>("SELECT r.rolname, r.rolcanlogin FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner WHERE n.nspname = $1", [store.schema]);
-    const source = current?.rolname;
-    if (!source || (source !== owner && source !== userOwner && (current.rolcanlogin || !isSharedSlotRole(source)))) {
-      throw new Error(`Agent-store owner changed in ${store.schema}`);
-    }
-    await assertAgentStoreIdentity(client, store);
+    const source = await validateStoreSourceOwner(client, userOwner, owner, store);
     if (source === owner) continue;
     if (source !== userOwner) await adoptRole(client, admin, source);
     await transferSchemaOwnership(client, store.schema, owner, "agent");
+  }
+}
+
+async function grantReadOnlyStores(client: PoolClient, admin: string, userOwner: string, owner: string, stores: readonly AgentStoreHandoffIdentity[]): Promise<void> {
+  for (const store of [...stores].sort((left, right) => left.schema.localeCompare(right.schema))) {
+    const source = await validateStoreSourceOwner(client, userOwner, owner, store);
+    if (source === owner) continue;
+    if (source !== userOwner) await adoptRole(client, admin, source);
+    await client.query([
+      `GRANT USAGE ON SCHEMA ${identifier(store.schema)} TO ${identifier(owner)}`,
+      `GRANT SELECT ON ALL TABLES IN SCHEMA ${identifier(store.schema)} TO ${identifier(owner)}`,
+    ].join(";\n"));
   }
 }
 
@@ -630,6 +696,7 @@ export interface AgentStoreOwnershipTarget {
   gatewayClass: "shared" | "isolated";
   gatewayId: string;
   agentStoreShardId?: string | null;
+  grantReadOnly?: true;
 }
 
 function createSingleCellOwnershipTransferer(
@@ -678,7 +745,11 @@ function createSingleCellOwnershipTransferer(
       if (stores.length) await grantDatabaseAccess(client, scope, owner);
       await client.query(AGENT_STORE_RELATION_LOCK_WAIT);
       await client.query(AGENT_STORE_HANDOFF_STATEMENT_TIMEOUT);
-      await transferStores(client, admin, userOwner, owner, stores);
+      if (target.grantReadOnly) {
+        await grantReadOnlyStores(client, admin, userOwner, owner, stores);
+      } else {
+        await transferStores(client, admin, userOwner, owner, stores);
+      }
       await assertCurrent?.();
       await client.query("COMMIT");
     } catch (error) {
@@ -978,6 +1049,7 @@ async function dropBoundAgentStore(client: pg.Client, target: AgentStoreErasureT
     }
     await assertTrustedAgentStoreViews(client, target.namespace, viewOids);
   }
+  await revokeReadOnlyRebuildGrants(client, target.namespace);
   await assertSafeSchemaOwnershipTransfer(client, target.namespace, viewOids);
   await assertAgentStoreErasureDependencies(client, target);
   await assertCurrent();

@@ -646,6 +646,59 @@ describe("platform-owned user Git metadata", () => {
     }
   });
 
+  it("ignores GATEWAY_EDGE_INTERNAL_URL when resolving the /internal/gitea/http-token broker URL", async () => {
+    vi.stubEnv("CUSTOMERS_DIR", "/srv/openclaw/customers");
+    vi.stubEnv("GITEA_ADMIN_BROKER_URL", "");
+    vi.stubEnv("OCTOGEE_API_URL", "");
+    vi.stubEnv("FLEET_BROKER_URL", "");
+    vi.stubEnv("GATEWAY_EDGE_INTERNAL_URL", "http://127.0.0.1:8080");
+    clearWorkspaceGiteaHttpTokenCache();
+
+    const makeResponse = (token: string) => Response.json({
+      username: "ws-mike",
+      token,
+      authorizationHeader: `Basic ${Buffer.from(`ws-mike:${token}`, "utf8").toString("base64")}`,
+      remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+      expiresAt: Date.now() + 300_000,
+    });
+
+    try {
+      const onlyEdgeFetch = vi.fn(async () => makeResponse("never-used"));
+      const unconfigured = await resolveWorkspaceGiteaHttpToken("/srv/openclaw/customers/mike", {
+        fetchImpl: onlyEdgeFetch as unknown as typeof fetch,
+      });
+      expect(unconfigured).toBeNull();
+      expect(onlyEdgeFetch).not.toHaveBeenCalled();
+
+      vi.stubEnv("OCTOGEE_API_URL", "http://octogee-api.octogee.svc.cluster.local:3001/");
+      const apiFetch = vi.fn(async (_url: string | URL) => makeResponse("api-tok"));
+      const fromApi = await resolveWorkspaceGiteaHttpToken("/srv/openclaw/customers/mike", {
+        fetchImpl: apiFetch as unknown as typeof fetch,
+      });
+      expect(fromApi?.token).toBe("api-tok");
+      expect(apiFetch).toHaveBeenCalledTimes(1);
+      expect(apiFetch.mock.calls[0]?.[0]).toBe(
+        "http://octogee-api.octogee.svc.cluster.local:3001/internal/gitea/http-token",
+      );
+
+      clearWorkspaceGiteaHttpTokenCache("mike");
+      vi.stubEnv("OCTOGEE_API_URL", "");
+      vi.stubEnv("FLEET_BROKER_URL", "http://octogee-api.octogee-test.svc.cluster.local:3001/");
+      const fleetFetch = vi.fn(async (_url: string | URL) => makeResponse("fleet-tok"));
+      const fromFleet = await resolveWorkspaceGiteaHttpToken("/srv/openclaw/customers/mike", {
+        fetchImpl: fleetFetch as unknown as typeof fetch,
+      });
+      expect(fromFleet?.token).toBe("fleet-tok");
+      expect(fleetFetch).toHaveBeenCalledTimes(1);
+      expect(fleetFetch.mock.calls[0]?.[0]).toBe(
+        "http://octogee-api.octogee-test.svc.cluster.local:3001/internal/gitea/http-token",
+      );
+    } finally {
+      clearWorkspaceGiteaHttpTokenCache();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("passes the external metadata directory to the workspace mutation lease", async () => {
     const previousUsersDir = process.env.CUSTOMERS_DIR;
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "wsgit-lease-"));
