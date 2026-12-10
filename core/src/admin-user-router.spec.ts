@@ -145,6 +145,17 @@ describe("POST /users", () => {
     const { app } = harness({ accounts: false });
     expect((await request(app).post("/users").send(ADD)).status).toBe(501);
   });
+
+  it("maps AgentStoreCellCapacityError to 503 and releases the workspace reservation", async () => {
+    const { AgentStoreCellCapacityError } = await import("@octogee/shared/types/agent-store-cells");
+    const { app, create, reservations } = harness();
+    create.mockRejectedValueOnce(new AgentStoreCellCapacityError(1750, ["agent_store_01"]));
+    const response = await request(app).post("/users").send(ADD);
+    expect(response.status).toBe(503);
+    expect(response.body.error).toBe("agent_store_capacity_exhausted");
+    expect(response.body.message).toContain("agent_store_01");
+    expect(reservations.size).toBe(0);
+  });
 });
 
 describe("POST /users/:uid/one-time-passwords", () => {
