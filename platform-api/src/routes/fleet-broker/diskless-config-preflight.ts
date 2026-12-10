@@ -9,7 +9,7 @@ import type { FleetRegistryRecord, PlatformStateStore, PlatformStateTransaction 
 import { portableAgentPreferenceConfig } from "@octogee/shared/types/agent-import";
 import { activeAgentProjectIds } from "@octogee/shared/types/fleet-broker";
 import { isValidUsername, projectAgentId, workspaceDefaultAgentId } from "@octogee/shared/types/identity";
-import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
+import { isRetargetedSharedRebuildAfterExclusion, readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import { readGatewayArtifactInStore } from "@octogee/core/gateway-live-release";
 import { readNativeSchedulerRetirementCustody } from "@octogee/core/placement-migrations";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
@@ -211,19 +211,27 @@ function exactCurrentClusterPod(observation: FleetRegistryRecord["kubernetes"], 
 
 function plannedSharedOperationMatches(
   operation: Awaited<ReturnType<PlatformStateTransaction["journal"]["operations"]["get"]>>,
-  input: PlannedSharedPreflight, from: SharedPreflightPod, to: SharedPreflightPod,
+  input: PlannedSharedPreflight,
+  pods: { from: SharedPreflightPod | null; to: SharedPreflightPod; retargeted: boolean },
 ) {
+  const { from, to, retargeted } = pods;
   const saved = record(operation?.sourceRuntimeRecovery);
   const journal = record(operation?.input);
+  const sourcePodMatches = retargeted
+    ? typeof journal.sourcePodUid === "string" && journal.sourcePodUid.length > 0 &&
+      typeof journal.sourcePodName === "string" && journal.sourcePodName.length > 0
+    : from !== null && journal.sourcePodUid === from.podUid && journal.sourcePodName === from.podName;
+  const exclusionMatches = retargeted ||
+    (saved.sharedSourceExclusionStarted === undefined && saved.sharedSourceExclusionConfirmed === undefined);
   return operation !== null && [
     operation.kind === "migrate-user", operation.origin === "automatic", operation.status === "running",
     operation.startedAt === input.claimStartedAt, operation.cutoverCommittedAt === undefined,
     journal.source === "continuous-placement-policy", journal.durableRebuild === true,
     journal.uid === input.uid, journal.userSlug === input.slug, journal.fromGatewayId === input.fromGatewayId,
-    journal.toGatewayId === input.toGatewayId, journal.sourcePodUid === from.podUid, journal.sourcePodName === from.podName,
+    journal.toGatewayId === input.toGatewayId, sourcePodMatches,
     isDeepStrictEqual(journal.plannedSharedRestore, { targetPodUid: to.podUid, targetPodName: to.podName }),
     isDeepStrictEqual(journal.targetRelease, input.targetRelease), saved.kind === "durable-rebuild",
-    saved.sharedSourceRollback === undefined, saved.sharedSourceExclusionStarted === undefined, Number.isSafeInteger(saved.savedAt),
+    saved.sharedSourceRollback === undefined, exclusionMatches, Number.isSafeInteger(saved.savedAt),
     Number(saved.savedAt) >= operation.createdAt, saved.expectedSystemConfigCommit === input.expectedSystemConfigCommit,
     saved.sourceEpoch === journal.expectedSourceEpoch,
   ].every(Boolean);
@@ -238,11 +246,12 @@ async function plannedSharedAuthorizesPreflight(tx: PlatformStateTransaction, bo
     tx.gateways.assignments.get(toGatewayId, uid), tx.users.scheduleTransfers.get(uid, migrationId),
     readGatewayArtifactInStore(tx, toGatewayId, targetRelease.release),
   ]);
-  if (!source || !destination || ![
-    plannedSharedOperationMatches(operation, input, source, destination),
+  const retargeted = isRetargetedSharedRebuildAfterExclusion(operation);
+  if (!destination || ![
+    plannedSharedOperationMatches(operation, input, { from: source, to: destination, retargeted }),
     destination.podUid === bound.podUid, destination.podName === bound.podName,
   ].every(Boolean)) return false;
-  if (!await sourceArtifactMatchesPreflight(tx, input, source, operation?.input.sourceRelease)) return false;
+  if (!await sourceArtifactMatchesPreflight(tx, input, { source, recorded: operation?.input.sourceRelease, retargeted })) return false;
   const saved = record(operation?.sourceRuntimeRecovery);
   const workspace = user?.workspaceCheckpoint;
   if (!user || !assignment || !workspace || !transfer) return false;
@@ -262,11 +271,13 @@ async function plannedSharedAuthorizesPreflight(tx: PlatformStateTransaction, bo
 }
 
 async function sourceArtifactMatchesPreflight(
-  tx: PlatformStateTransaction, input: PlannedSharedPreflight, source: SharedPreflightPod, recorded: unknown,
+  tx: PlatformStateTransaction, input: PlannedSharedPreflight,
+  scope: { source: SharedPreflightPod | null; recorded: unknown; retargeted: boolean },
 ): Promise<boolean> {
+  const { source, recorded, retargeted } = scope;
   const release = targetReleaseScope(recorded);
-  if (!release || release.release !== source.release || release.openclawSourceSha !== source.build ||
-      release.payloadHash === input.targetRelease.payloadHash) return false;
+  if (!release || release.payloadHash === input.targetRelease.payloadHash) return false;
+  if (!retargeted && (!source || release.release !== source.release || release.openclawSourceSha !== source.build)) return false;
   return artifactMatchesPreflight(await readGatewayArtifactInStore(tx, input.fromGatewayId, release.release), release);
 }
 

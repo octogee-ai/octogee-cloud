@@ -144,7 +144,9 @@ describe("brokered isolated candidate preflight", () => {
 });
 
 describe("brokered planned Shared config preflight", () => {
-  function fixture({ keepRetirement = false }: { keepRetirement?: boolean } = {}) {
+  function fixture({ keepRetirement = false, retargeted = false, sourcePodRestarted = false, opPatch = {} }: {
+    keepRetirement?: boolean; retargeted?: boolean; sourcePodRestarted?: boolean; opPatch?: Record<string, unknown>;
+  } = {}) {
     const retired = { uid: INPUT.uid, slug: INPUT.slug, returnOperationId: "prior-native-return",
       migrationId: "mig-prior-native-return", sourceGatewayId: "prior-native", sharedGatewayId: "prior-shared",
       instanceName: "old-vm", instanceId: "123", zone: "local-a", homeDiskId: "disk-1", homeDiskSource: "disks/home",
@@ -170,12 +172,16 @@ describe("brokered planned Shared config preflight", () => {
     const input = { ...INPUT, migrationId: `mig-${operationId}`, fromGatewayId, targetRelease };
     const source = { state: "quiescing", epoch: 7, slug: INPUT.slug, updatedByOperationId: operationId };
     const root = (id: string) => ({ gatewayClass: "shared", desiredStatus: id === fromGatewayId ? "draining" : "running", liveRelease: 1, desiredRelease: 1 });
+    const exclusion = { podUid: "red-uid", excludedAgentIds: ["octogee-alice-coach"] };
     const tx = {
       journal: { operations: { get: vi.fn(async (id: string) => id === retired.returnOperationId ? evidence.record : ({ status: "running", kind: "migrate-user",
         createdAt: 9_999, startedAt: input.claimStartedAt, origin: "automatic", input: { source: "continuous-placement-policy",
           durableRebuild: true, uid: INPUT.uid, fromGatewayId, toGatewayId, userSlug: INPUT.slug, expectedSourceEpoch: 7,
-          sourcePodUid: "red-uid", sourcePodName: "red-pod", plannedSharedRestore, sourceRelease, targetRelease },
-        sourceRuntimeRecovery: { kind: "durable-rebuild", savedAt: 10_050, expectedSystemConfigCommit: COMMIT, sourceEpoch: 7, flushStartedAt: 10_010, workspaceCommits: { workspace: COMMIT } },
+          sourcePodUid: "red-uid", sourcePodName: "red-pod", plannedSharedRestore, sourceRelease, targetRelease,
+          ...(retargeted ? { retargetedFrom: { toGatewayId: "shared-broken", targetRelease, plannedSharedRestore: { targetPodUid: "broken-uid", targetPodName: "broken-pod" }, auditId: "audit-retarget", at: 10_080 } } : {}) },
+        sourceRuntimeRecovery: { kind: "durable-rebuild", savedAt: 10_050, expectedSystemConfigCommit: COMMIT, sourceEpoch: 7, flushStartedAt: 10_010, workspaceCommits: { workspace: COMMIT },
+          ...(retargeted ? { sharedSourceExclusionStarted: exclusion, sharedSourceExclusionConfirmed: exclusion } : {}) },
+        ...opPatch,
       })) } },
       users: { records: { get: vi.fn(async () => ({ uid: INPUT.uid, slug: INPUT.slug, gateway: { gatewayId: fromGatewayId }, fences, home: { homeDisk },
         workspaceCheckpoint: { gatewayId: fromGatewayId, assignmentEpoch: 7, observedAt: 10_020, commits: { workspace: COMMIT } } })) },
@@ -183,7 +189,8 @@ describe("brokered planned Shared config preflight", () => {
           slug: INPUT.slug, targetGatewayId: toGatewayId, nativeExport: { agentIds: [], snapshot: {} }, snapshotAt: 10_050 })) } },
       fleetRegistry: { get: vi.fn(async (id: string) => ({ runtime: "cluster", release: 1,
         openclawHealthyBuild: id === fromGatewayId ? observedSource.build : targetRelease.openclawSourceSha,
-        kubernetes: { status: "ready", totalPods: 1, readyPods: 1, observedAt: Date.now() - 100, pods: [id === fromGatewayId ? { uid: "red-uid", name: "red-pod" }
+        kubernetes: { status: "ready", totalPods: 1, readyPods: 1, observedAt: Date.now() - 100, pods: [id === fromGatewayId
+          ? { uid: sourcePodRestarted ? "red-uid-restarted" : "red-uid", name: sourcePodRestarted ? "red-pod-restarted" : "red-pod" }
           : { uid: plannedSharedRestore.targetPodUid, name: plannedSharedRestore.targetPodName }] } })) },
       gateways: { assignments: { get: vi.fn(async (id: string) => id === fromGatewayId ? source : null) },
         roots: { get: vi.fn(async (id: string) => root(id)) } },
@@ -293,5 +300,23 @@ describe("brokered planned Shared config preflight", () => {
     expect(mocks.git).toHaveBeenCalled();
     expect(result.status).toBe(403);
     expect(result.body).not.toHaveProperty("desired");
+  });
+
+  it("authorizes preflight for a retargeted Shared rebuild after confirmed source exclusion even if the source pod restarted", async () => {
+    const { run, result } = fixture({ retargeted: true, sourcePodRestarted: true });
+    await run();
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ configRevision: COMMIT, agentIds: ["octogee-alice-coach"] });
+  });
+
+  it.each([
+    { label: "non-retargeted post-exclusion", retargeted: false, opPatch: { sourceRuntimeRecovery: { kind: "durable-rebuild", savedAt: 10_050, expectedSystemConfigCommit: COMMIT, sourceEpoch: 7, flushStartedAt: 10_010, workspaceCommits: { workspace: COMMIT }, sharedSourceExclusionStarted: { podUid: "red-uid", excludedAgentIds: ["octogee-alice-coach"] } } } },
+    { label: "retargeted with active restoreAttempt", retargeted: true, opPatch: { restoreAttempt: { phase: "dispatched" } } },
+    { label: "retargeted without confirmed exclusion", retargeted: true, opPatch: { sourceRuntimeRecovery: { kind: "durable-rebuild", savedAt: 10_050, expectedSystemConfigCommit: COMMIT, sourceEpoch: 7, flushStartedAt: 10_010, workspaceCommits: { workspace: COMMIT }, sharedSourceExclusionStarted: { podUid: "red-uid", excludedAgentIds: ["octogee-alice-coach"] } } } },
+  ])("refuses $label before opening Gitea", async ({ retargeted, opPatch }) => {
+    const { run, result } = fixture({ retargeted, opPatch });
+    await run();
+    expect(result.status).toBe(403);
+    expect(mocks.git).not.toHaveBeenCalled();
   });
 });

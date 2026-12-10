@@ -1,3 +1,9 @@
+import express from "express";
+import request from "supertest";
+import { addAdminFleetRoutes } from "@octogee/core/admin-fleet-router";
+import { claimGatewayRetirementInStore } from "@octogee/core/gateway-retirement-claim";
+import { PARKED_OPERATION_WAITING_ON } from "@octogee/core/operation-stall-park";
+import { noUserAccounts } from "@octogee/core/user-account";
 import * as initialConfigAdmission from "../lib/initial-shared-config.js";
 import { acknowledgeUserRestore, beginUserRestore, readUserRestoreAuthoritySnapshot } from "@octogee/core/fleet-state";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
@@ -5456,4 +5462,229 @@ describe("automatic unequal-runtime Shared rebuild", () => {
       }
     },
   );
+
+  it("completes full arm -> save -> preflight(A) -> exclude -> reserve(A) -> restore-fail -> stall-park -> HTTP retarget(B) -> resume -> cutover(B) and frees A to retire", async () => {
+    const h = mkDeps();
+    const now = Date.now();
+    const uid = "uid-alice";
+    const slug = "alice";
+    const fromGatewayId = "shared-src";
+    const brokenTargetId = "shared-target-a";
+    const healthyTargetId = "shared-target-b";
+    const sourceEpoch = 4;
+    const operationId = continuousPlacementMigrationOperationId({
+      uid, builderSlug: slug, fromGatewayId, toGatewayId: brokenTargetId, sourceAssignmentEpoch: sourceEpoch,
+    });
+    const migrationId = `mig-${operationId}`;
+    const workspaceCommits = { workspace: "b".repeat(40) };
+    const sourceArtifact = { imageRepository: "registry.example/gateway", imageTag: `b1e0123@sha256:${"1".repeat(64)}`, openclawSourceSha: "b".repeat(40) };
+    const brokenArtifact = { imageRepository: "registry.example/gateway", imageTag: `c0e0123@sha256:${"2".repeat(64)}`, openclawSourceSha: "c".repeat(40) };
+    const healthyArtifact = { imageRepository: "registry.example/gateway", imageTag: `d0e0123@sha256:${"3".repeat(64)}`, openclawSourceSha: "d".repeat(40) };
+    const sourceRelease = { release: 1, openclawSourceSha: sourceArtifact.openclawSourceSha, payloadHash: releasePayloadHash(sourceArtifact) };
+    const brokenRelease = { release: 2, openclawSourceSha: brokenArtifact.openclawSourceSha, payloadHash: releasePayloadHash(brokenArtifact) };
+    const healthyRelease = { release: 3, openclawSourceSha: healthyArtifact.openclawSourceSha, payloadHash: releasePayloadHash(healthyArtifact) };
+    const sourcePod = { uid: "source-pod", name: "src-pod-0" };
+    const brokenPod = { uid: "broken-pod", name: "target-a-pod-0" };
+    const healthyPod = { uid: "healthy-pod", name: "target-b-pod-0" };
+    const rootDoc = (gatewayId: string, release: number, desiredStatus = "running") => ({
+      gatewayId, gatewayClass: "shared", imageProfile: "standard", desiredStatus,
+      latestRelease: release, liveRelease: release, desiredRelease: release,
+      createdAt: 1, createdBy: "test", updatedAt: 1, updatedBy: "test",
+      configSchemaVersion: 1, sizingTier: "s", sizingProfile: "hobby", profile: null, gcpProject: null,
+      gatewayContainerSecurityContext: null, serviceAccountName: null, serviceAccount: null, builderAccess: null,
+      ownerUid: null, builderSlug: null, modelBrokerLimits: null,
+    });
+    const runtimeDoc = (gatewayId: string, pod: typeof sourcePod, build: typeof sourceRelease) => ({
+      docKind: "runtime", gatewayId, runtime: "cluster", release: build.release, lifecycle: "serving",
+      heartbeat: { status: "ready", lastHeartbeatAt: now - 100, mountedCustomers: [] },
+      openclawHealthyBuild: build.openclawSourceSha,
+      kubernetes: {
+        observedAt: now - 100, status: "ready", totalPods: 1, readyPods: 1,
+        pods: [{ ...pod, nodeName: "node", replicaSetUid: "rs", instanceId: null, nodePool: null }],
+      },
+    });
+    const store = createDocumentFixtureStore({
+      [`gateways/${fromGatewayId}`]: rootDoc(fromGatewayId, 1, "draining"),
+      [`gateways/${brokenTargetId}`]: rootDoc(brokenTargetId, 2),
+      [`gateways/${healthyTargetId}`]: rootDoc(healthyTargetId, 3),
+      [`gateways/${fromGatewayId}/releases/1`]: { gatewayId: fromGatewayId, release: 1, payload: sourceArtifact, payloadHash: sourceRelease.payloadHash },
+      [`gateways/${brokenTargetId}/releases/2`]: { gatewayId: brokenTargetId, release: 2, payload: brokenArtifact, payloadHash: brokenRelease.payloadHash },
+      [`gateways/${healthyTargetId}/releases/3`]: { gatewayId: healthyTargetId, release: 3, payload: healthyArtifact, payloadHash: healthyRelease.payloadHash },
+      [`glmGateways/${fromGatewayId}`]: runtimeDoc(fromGatewayId, sourcePod, sourceRelease),
+      [`glmGateways/${brokenTargetId}`]: runtimeDoc(brokenTargetId, brokenPod, brokenRelease),
+      [`glmGateways/${healthyTargetId}`]: runtimeDoc(healthyTargetId, healthyPod, healthyRelease),
+      [`gateways/${fromGatewayId}/assignments/${uid}`]: {
+        uid, slug, gatewayId: fromGatewayId, source: "migrate-user", state: "serving",
+        epoch: sourceEpoch, createdAt: 1, updatedAt: now - 1_000, updatedByOperationId: null,
+      },
+      [`users/${uid}`]: {
+        username: slug,
+        provisioning: { status: "complete", openclaw: { slug, status: "complete", gatewayId: fromGatewayId } },
+        workspaceCheckpoint: { gatewayId: fromGatewayId, assignmentEpoch: sourceEpoch, observedAt: now, commits: workspaceCommits },
+      },
+    });
+    const attempt1StartedAt = now - 500;
+    const unarmedOp = mkOp({
+      id: operationId, gatewayId: brokenTargetId, inputUid: uid, origin: "automatic",
+      createdBy: "glm-controller-placement-policy", status: "running", createdAt: now - 600,
+      startedAt: attempt1StartedAt,
+      input: { uid, userSlug: slug, fromGatewayId, toGatewayId: brokenTargetId, source: "continuous-placement-policy" },
+    });
+    await store.journal.operations.create(unarmedOp);
+
+    let clock = now;
+    let activeClaimStartedAt = attempt1StartedAt;
+    const events: string[] = [];
+    const owner: NonNullable<MigrateUserDeps["automaticSharedRuntime"]> = {
+      store,
+      withRuntimeLock: work => work(),
+      assertSourceCapability: vi.fn(async () => undefined),
+      assertTargetEligibility: vi.fn(async () => undefined),
+      podUrl: vi.fn(async gatewayId => gatewayId),
+      sourceRecoveryUrl: vi.fn(async gatewayId => gatewayId),
+      preflight: vi.fn(async ({ gatewayId }) => {
+        events.push(`preflight:${gatewayId}`);
+        return { configRevision: SOURCE_SYSTEM_CONFIG_COMMIT, skippedSettings: [] };
+      }),
+      exclude: vi.fn(async ({ gatewayId }) => {
+        events.push(`exclude:${gatewayId}`);
+      }),
+    };
+    h.deps.automaticSharedRuntime = owner;
+    h.deps.now = () => clock;
+    h.deps.genMigrationId = id => `mig-${id}`;
+    h.deps.readUser = vi.fn(async () => ({ slug, currentGatewayId: fromGatewayId }));
+    h.deps.resolveSourcePlacement = vi.fn(async () => ({ epoch: sourceEpoch, release: 1, assignmentMode: "assigned" as const, gatewayClass: "shared" as const }));
+    h.deps.resolveTargetPlacement = vi.fn(async () => ({ ok: true as const, release: 2, gatewayClass: "shared" as const }));
+    h.deps.readDisklessRestoreAuthority = scope => readUserRestoreAuthoritySnapshot({ store, now: () => new Date(clock) }, scope);
+    h.deps.readUserSnapshot = vi.fn(async () => ({ ...SNAPSHOT, gatewayId: (await store.users.records.get(uid))!.gateway!.gatewayId }));
+    h.deps.readOpenClawBuild = vi.fn(async gatewayId => {
+      if (gatewayId === fromGatewayId) return { ...verifiedBuild(1), ...sourceRelease, observedSharedPod: sourcePod };
+      if (gatewayId === brokenTargetId) return { ...verifiedBuild(2), ...brokenRelease, observedSharedPod: brokenPod };
+      return { ...verifiedBuild(3), ...healthyRelease, observedSharedPod: healthyPod };
+    });
+    h.client.quiesce = vi.fn(async ({ gatewayId }) => {
+      events.push(`quiesce:${gatewayId}`);
+      return { migrationId, slug, drained: true, runningCount: 0 };
+    });
+    h.client.flushGateway = vi.fn(async ({ gatewayId }) => {
+      events.push(`flush:${gatewayId}`);
+      await store.users.records.patch(uid, { workspaceCheckpoint: { gatewayId: fromGatewayId, assignmentEpoch: sourceEpoch, observedAt: clock, commits: workspaceCommits } });
+      return { ok: true, migrationId, slug, durationMs: 1, systemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT, steps: [] };
+    });
+    h.client.scheduler = vi.fn(async ({ gatewayId, phase }) => {
+      events.push(`scheduler:${phase}:${gatewayId}`);
+      return { operationId: migrationId, phase, agentIds: ["octogee-alice-coach"], drained: true,
+        snapshot: { version: 1, operationId: migrationId, agentIds: ["octogee-alice-coach"], jobs: [], scratch: [] } };
+    });
+    h.client.verifyTarget = vi.fn(async ({ gatewayId }) => {
+      events.push(`verify:${gatewayId}`);
+      return { migrationId, slug, ready: true, checks: { customerDir: true, coachWired: true, mountMarked: true } };
+    });
+    h.client.resume = vi.fn(async ({ gatewayId, role }) => {
+      events.push(`resume:${role ?? "source"}:${gatewayId}`);
+    });
+    h.client.restoreTarget = vi.fn(async ({ gatewayId }) => {
+      events.push(`restore:${gatewayId}`);
+      if (gatewayId === brokenTargetId) {
+        throw new Error("broken build on target A: .released-shared-runtime");
+      }
+      const journal = (await store.journal.operations.get(operationId))!;
+      await store.journal.operations.patch(operationId, {
+        restoreAttempt: {
+          ...journal.restoreAttempt,
+          freshRuntimeStoreReceipt: { podUid: healthyPod.uid, boundAt: clock, anchors: [{ storeId: "fresh-b" }] },
+        },
+      });
+      return { migrationId, slug, restored: true, steps: [] };
+    });
+    h.ctx.withUserRestoreFence = async (scope, work) => {
+      const state = { store, now: () => new Date(clock) };
+      const dispatch = await beginUserRestore(state, { ...scope, operationId, claimStartedAt: activeClaimStartedAt, attemptId: "resume" }, { resume: true });
+      await work();
+      await acknowledgeUserRestore(state, dispatch);
+      events.push(`ack:${scope.gatewayId}`);
+    };
+
+    // 1. First attempt arms, saves source, preflights target A, excludes source, reserves target A, then fails restore-target on A.
+    const firstResult = await createMigrateUserHandler(h.deps)(unarmedOp, h.ctx);
+    expect(firstResult).toMatchObject({ success: false, rolledBack: false, output: { durableRebuildFencePending: true } });
+    expect(events).toEqual([
+      `quiesce:${fromGatewayId}`, `scheduler:export:${fromGatewayId}`, `flush:${fromGatewayId}`,
+      `preflight:${brokenTargetId}`, `exclude:${fromGatewayId}`, `restore:${brokenTargetId}`,
+    ]);
+    expect(await store.gateways.assignments.get(brokenTargetId, uid)).toMatchObject({ state: "migrating", epoch: sourceEpoch + 1 });
+
+    // 2. Operation hits stall-park after repeated failures on target A.
+    const parkedAt = now + 50;
+    await store.journal.operations.patch(operationId, {
+      status: "pending", startedAt: null, attempts: 3, waitingOn: PARKED_OPERATION_WAITING_ON,
+      stallPark: {
+        parkedAt, reason: "repeated-failure", repeatedError: "broken build on target A",
+        lastError: "broken build on target A", attempts: 3, consecutiveFailures: 3,
+        stuckSince: attempt1StartedAt, stalledSince: now, queuedBehind: [], auditId: "audit-stall-park",
+      },
+    });
+
+    // Target A cannot retire yet while migration is parked on it.
+    await expect(claimGatewayRetirementInStore({
+      store, gatewayId: brokenTargetId, operationId: "retire-a-blocked", now: now + 60, updatedBy: "operator",
+      operation: { kind: "retire-gateway", status: "pending", origin: "operator", createdBy: "operator", createdAt: now + 60,
+        startedAt: null, completedAt: null, steps: [], input: { gatewayId: brokenTargetId } },
+    })).rejects.toThrow("user migration is in flight");
+
+    // 3. Operator calls sanctioned POST /operations/:id/retarget-shared-rebuild via Admin Fleet Router.
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => { (req as { uid?: string }).uid = "operator-alice"; next(); });
+    addAdminFleetRoutes(app, {
+      accounts: noUserAccounts, store, logger: { info: vi.fn(), warn: vi.fn() },
+      provisionGatewayAuthSecret: vi.fn(), listGatewayBuilds: vi.fn(),
+      suspendAuthUser: vi.fn(), revokeConnectorGrantsForUser: vi.fn(),
+    });
+    const dryRes = await request(app).post(`/operations/${operationId}/retarget-shared-rebuild?dryRun=true`)
+      .send({ toGatewayId: healthyTargetId, reason: "broken build on target A" }).expect(200);
+    expect(dryRes.body).toMatchObject({ dryRun: true, plans: [{ kind: "retarget-shared-rebuild" }] });
+    expect(await store.gateways.assignments.get(brokenTargetId, uid)).toMatchObject({ state: "migrating" });
+
+    const retargetRes = await request(app).post(`/operations/${operationId}/retarget-shared-rebuild`)
+      .send({ toGatewayId: healthyTargetId, reason: "broken build on target A" }).expect(202);
+    expect(retargetRes.body).toMatchObject({
+      operationId, oldTargetGatewayId: brokenTargetId, toGatewayId: healthyTargetId,
+      park: { resumedBy: "operator-alice" },
+    });
+
+    // 4. Target A now has 0 assignments & 0 active operations and is free to retire!
+    expect(await store.gateways.assignments.list(brokenTargetId)).toEqual([]);
+    expect(await store.journal.operations.listByGateway(brokenTargetId)).toEqual([]);
+    await expect(claimGatewayRetirementInStore({
+      store, gatewayId: brokenTargetId, operationId: "retire-a-now", now: now + 80, updatedBy: "operator-alice",
+      operation: { kind: "retire-gateway", status: "pending", origin: "operator", createdBy: "operator-alice", createdAt: now + 80,
+        startedAt: null, completedAt: null, steps: [], input: { gatewayId: brokenTargetId } },
+    })).resolves.toMatchObject({ version: 1 });
+
+    // 5. Controller claims the resumed operation and runs resumeAutomaticSharedRebuild against target B.
+    clock = now + 200;
+    activeClaimStartedAt = clock;
+    await store.journal.operations.patch(operationId, { status: "running", startedAt: activeClaimStartedAt });
+    const resumedRecord = (await store.journal.operations.get(operationId))!;
+    events.length = 0;
+    const resumedResult = await createMigrateUserHandler(h.deps)(resumedRecord, h.ctx);
+    expect(resumedResult.error).toBeUndefined();
+    expect(resumedResult).toMatchObject({ success: true, rolledBack: false });
+    expect(events).toEqual([
+      `preflight:${healthyTargetId}`,
+      `restore:${healthyTargetId}`,
+      `scheduler:stage:${healthyTargetId}`,
+      `verify:${healthyTargetId}`,
+      `ack:${healthyTargetId}`,
+      `resume:target:${healthyTargetId}`,
+      `scheduler:activate:${healthyTargetId}`,
+    ]);
+    expect(await store.gateways.assignments.get(fromGatewayId, uid)).toBeNull();
+    expect(await store.gateways.assignments.get(brokenTargetId, uid)).toBeNull();
+    expect(await store.gateways.assignments.get(healthyTargetId, uid)).toMatchObject({ state: "serving", epoch: sourceEpoch + 1 });
+    expect((await store.users.records.get(uid))?.gateway?.gatewayId).toBe(healthyTargetId);
+    expect((await store.journal.operations.get(operationId))?.cutoverCommittedAt).toBe(clock);
+  });
 });

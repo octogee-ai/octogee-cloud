@@ -28,6 +28,92 @@ const compensatedScope = { uid: "uid-retry", builderSlug: "retry", fromGatewayId
   toGatewayId: "shared-b", sourceAssignmentEpoch: 1 };
 const compensatedId = continuousPlacementMigrationOperationId(compensatedScope);
 const sharedRetryPath = `/operations/${compensatedId}/retry-shared-rebuild`;
+const sharedRetargetPath = `/operations/${compensatedId}/retarget-shared-rebuild`;
+
+function parkedSharedRetargetFleet(): Seed {
+  const { uid, builderSlug, fromGatewayId, toGatewayId: oldTarget, sourceAssignmentEpoch } = compensatedScope;
+  const newTarget = "shared-c";
+  const now = Date.now();
+  const source = servingSharedGateway(fromGatewayId);
+  const broken = servingSharedGateway(oldTarget);
+  const fresh = servingSharedGateway(newTarget);
+  const artifact = (digest: string, sha: string) => ({ imageRepository: "registry.example/gateway",
+    imageTag: `abcdef0@sha256:${digest.repeat(64)}`, openclawSourceSha: sha.repeat(40) });
+  const sourcePayload = artifact("a", "c"), oldPayload = artifact("b", "d"), newPayload = artifact("e", "f");
+  const witness = (payload: ReturnType<typeof artifact>) => ({ release: 1, payloadHash: releasePayloadHash(payload),
+    openclawSourceSha: payload.openclawSourceSha });
+  const observed = (pod: string, sha: string, mountedCustomers: string[]) => ({
+    runtime: "cluster", openclawHealthyBuild: sha, kubernetes: { status: "ready", totalPods: 1,
+      readyPods: 1, observedAt: now - 50, pods: [{ uid: pod, name: pod }] },
+    heartbeat: { status: "ready", lastHeartbeatAt: now - 50, mountedCustomers },
+  });
+  const exclusion = { podUid: "source-pod", excludedAgentIds: [`octogee-${builderSlug}-coach`] };
+  const commit = "1".repeat(40);
+  const savedAt = now - 200;
+  const plannedSharedRestore = { targetPodUid: "old-target-pod", targetPodName: "old-target-pod" };
+  const dispatch = {
+    uid, slug: builderSlug, gatewayId: oldTarget, fromGatewayId, assignmentEpoch: sourceAssignmentEpoch + 1,
+    operationId: compensatedId, claimStartedAt: now - 300, attemptId: `${compensatedId}-${now - 300}`,
+    dispatchClaimStartedAt: now - 300, phase: "dispatched", dispatchedAt: now - 150,
+    targetRelease: witness(oldPayload), expectedSystemConfigCommit: commit,
+    workspaceCommits: { workspace: commit }, freshRuntimeStores: true,
+    plannedSharedRestore, sharedSourceExclusion: exclusion, rebuildActivationScope: null,
+  };
+  const user = placedUser(uid, builderSlug, fromGatewayId);
+  const migrationId = `mig-${compensatedId}`;
+  return {
+    ...FLEET, ...source, ...broken, ...fresh, ...user,
+    [`users/${uid}`]: {
+      ...user[`users/${uid}`],
+      provisioning: {
+        ...(user[`users/${uid}`].provisioning as Record<string, unknown>),
+        openclaw: {
+          ...((user[`users/${uid}`].provisioning as Record<string, Record<string, unknown>>).openclaw),
+          migration: { state: "moving", operationId: compensatedId },
+          restoreFence: dispatch,
+        },
+      },
+    },
+    [`users/${uid}/scheduleTransfers/${migrationId}`]: {
+      migrationId, slug: builderSlug, sourceGatewayId: fromGatewayId, targetGatewayId: oldTarget,
+      nativeExport: { agentIds: exclusion.excludedAgentIds, snapshot: { version: 1, operationId: migrationId, agentIds: exclusion.excludedAgentIds, jobs: [], scratch: [] } },
+      records: [], skipped: [], snapshotAt: savedAt,
+    },
+    [`gateways/${fromGatewayId}/assignments/${uid}`]: {
+      ...user[`gateways/${fromGatewayId}/assignments/${uid}`], state: "quiescing", updatedByOperationId: compensatedId, updatedAt: now - 250,
+    },
+    [`gateways/${oldTarget}/assignments/${uid}`]: {
+      uid, slug: builderSlug, gatewayId: oldTarget, source: "migrate-user", state: "migrating",
+      epoch: sourceAssignmentEpoch + 1, createdAt: now - 150, updatedAt: now - 150, updatedByOperationId: compensatedId,
+    },
+    ...release(fromGatewayId, 1, sourcePayload), ...release(oldTarget, 1, oldPayload), ...release(newTarget, 1, newPayload),
+    [`glmGateways/${fromGatewayId}`]: { ...source[`glmGateways/${fromGatewayId}`], ...observed("source-pod", sourcePayload.openclawSourceSha, []) },
+    [`glmGateways/${oldTarget}`]: { ...broken[`glmGateways/${oldTarget}`], ...observed("old-target-pod", oldPayload.openclawSourceSha, []) },
+    [`glmGateways/${newTarget}`]: { ...fresh[`glmGateways/${newTarget}`], ...observed("new-target-pod", newPayload.openclawSourceSha, []) },
+    ...operation(compensatedId, {
+      kind: "migrate-user", status: "pending", origin: "automatic", createdBy: "glm-controller-placement-policy",
+      inputUid: uid, gatewayId: oldTarget, createdAt: now - 400, startedAt: null, completedAt: null, steps: [], attempts: 3,
+      waitingOn: PARKED_OPERATION_WAITING_ON,
+      stallPark: {
+        parkedAt: now - 50, reason: "repeated-failure", repeatedError: "restore failed", lastError: "restore failed",
+        attempts: 3, consecutiveFailures: 3, stuckSince: now - 300, stalledSince: now - 100, queuedBehind: [], auditId: "audit-park",
+      },
+      restoreAttempt: dispatch,
+      schedulerHandoff: { uid, slug: builderSlug, migrationId, fromGatewayId, toGatewayId: oldTarget, stageAfterCutover: true },
+      sourceRuntimeRecovery: {
+        kind: "durable-rebuild", sourceEpoch: sourceAssignmentEpoch, expectedSystemConfigCommit: commit,
+        workspaceCommits: { workspace: commit }, flushStartedAt: now - 220, savedAt,
+        targetPreflight: { configRevision: commit, skippedSettings: [], targetPodUid: "old-target-pod" },
+        sharedSourceExclusionStarted: exclusion, sharedSourceExclusionConfirmed: exclusion,
+      },
+      input: {
+        uid, userSlug: builderSlug, fromGatewayId, toGatewayId: oldTarget, source: "continuous-placement-policy",
+        durableRebuild: true, expectedSourceEpoch: sourceAssignmentEpoch, sourcePodUid: "source-pod", sourcePodName: "source-pod",
+        sourceRelease: witness(sourcePayload), targetRelease: witness(oldPayload), plannedSharedRestore,
+      },
+    }),
+  };
+}
 function compensatedSharedFleet(): Seed {
   const { uid, builderSlug, fromGatewayId, toGatewayId, sourceAssignmentEpoch } = compensatedScope;
   const now = Date.now();
@@ -478,6 +564,8 @@ describe("every changing route", () => {
     },
     "POST /operations/:id/retry-shared-rebuild": { method: "post", path: sharedRetryPath,
       body: { reason: "verified rollback" }, seed: compensatedSharedFleet },
+    "POST /operations/:id/retarget-shared-rebuild": { method: "post", path: sharedRetargetPath,
+      body: { toGatewayId: "shared-c", reason: "broken target build" }, seed: parkedSharedRetargetFleet },
     "POST /operations/:id/rollback-durable-rebuild": {
       method: "post", path: `/operations/rebuild-${"a".repeat(64)}/rollback-durable-rebuild`,
       body: { reason: "recover the original disposable Builder", plan: {
@@ -545,6 +633,37 @@ describe("every changing route", () => {
     const after = h.snapshot();
     await expect(apply().then(result => result.body)).resolves.toEqual(first.body);
     expect(h.snapshot()).toEqual(after);
+  });
+
+  it("validates retarget-shared-rebuild inputs strictly and applies atomically when approved", async () => {
+    const h = harness(parkedSharedRetargetFleet());
+    const before = h.snapshot();
+    await request(h.app).post(sharedRetargetPath).send({ toGatewayId: "iso-ada", reason: "wrong class" }).expect(400);
+    await request(h.app).post(sharedRetargetPath).send({ toGatewayId: "shared-c", reason: "" }).expect(400);
+    await request(h.app).post(sharedRetargetPath).send({ toGatewayId: "shared-c", reason: "x".repeat(501) }).expect(400);
+    await request(h.app).post(sharedRetargetPath).send({ toGatewayId: "shared-c", reason: "ok", extra: true }).expect(400);
+    await request(h.app).post(`/operations/placement-${"0".repeat(32)}/retarget-shared-rebuild`)
+      .send({ toGatewayId: "shared-c", reason: "missing op" }).expect(404);
+    await request(h.app).post(sharedRetargetPath).send({ toGatewayId: "shared-b", reason: "same old target" }).expect(409);
+    expect(h.snapshot()).toBe(before);
+
+    const dry = await request(h.app).post(`${sharedRetargetPath}?dryRun=true`)
+      .send({ toGatewayId: "shared-c", reason: "broken target build" }).expect(200);
+    expect(dry.body).toMatchObject({
+      dryRun: true,
+      plans: [{ kind: "retarget-shared-rebuild", target: { operationId: compensatedId, toGatewayId: "shared-c", oldTargetGatewayId: "shared-b" } }],
+    });
+    expect(h.snapshot()).toBe(before);
+
+    const applied = await request(h.app).post(sharedRetargetPath)
+      .send({ toGatewayId: "shared-c", reason: "broken target build" }).expect(202);
+    expect(applied.body).toMatchObject({
+      operationId: compensatedId, oldTargetGatewayId: "shared-b", toGatewayId: "shared-c",
+      auditId: expect.any(String), park: { resumedBy: "operator", resumeReason: "broken target build" },
+    });
+    expect(h.snapshot()).not.toBe(before);
+    // Second call fails cleanly with 409 because operation is no longer parked.
+    await request(h.app).post(sharedRetargetPath).send({ toGatewayId: "shared-c", reason: "repeat" }).expect(409);
   });
 
   it("refuses unconfigured Shared maintenance and rejects caller-supplied observations", async () => {

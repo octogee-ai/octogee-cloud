@@ -5,7 +5,10 @@ import { describe, expect, it } from "vitest";
 import {
   requestDurableRebuildRollback, DurableRebuildRollbackRefused, advanceDurableRebuildRollback, assertDurableRebuildRollbackClaimable, reserveDurableRebuild, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableScheduleApprovalHash, durableWorkspaceApprovalHash, readDurableRebuildProgress,
   readDurableRebuildRequest, readSharedRebuildAgentIds, recordDurableRebuildTargetProgress, saveDurableRebuild, saveAutomaticSharedRebuild, reserveAutomaticSharedRebuild, recordAutomaticSharedPreflight, recordAutomaticSharedSourceExclusion, beginAutomaticSharedExclusion, armAutomaticSharedRebuild, retryRolledBackSharedRebuild, isCompensatedSharedRebuildRetryParent, canRestoreAutomaticSharedSourceAgentStores, setAutomaticSharedSourceRollback, setDurableRebuildSourceAdmission,
+  retargetParkedSharedRebuild, SharedRebuildRetargetRefused, isRetargetedSharedRebuildAfterExclusion,
 } from "./durable-user-rebuild.js";
+import { claimGatewayRetirementInStore } from "./gateway-retirement-claim.js";
+import { PARKED_OPERATION_WAITING_ON } from "./operation-stall-park.js";
 import { runNormalFleetMutation } from "./normal-fleet-mutation.js";
 import { continuousPlacementMigrationOperationId } from "./placement-migrations.js";
 import { acknowledgeUserRestore, beginUserRestore, hasBoundFreshBuilderRestoreStores, readUserRestoreAuthoritySnapshot } from "./fleet-state.js";
@@ -1097,5 +1100,204 @@ describe("parked isolated durable rebuild rollback", () => {
     await ambiguous.store.gateways.assignments.put({ gatewayId: "foreign", uid, slug, state: "serving",
       source: "migrate-user", epoch: sourceEpoch + 5, updatedByOperationId: "foreign", createdAt: now, updatedAt: now });
     await expect(ambiguous.request()).rejects.toThrow(DurableRebuildRollbackRefused);
+  });
+});
+
+describe("parked automatic Shared rebuild retarget", () => {
+  const sourceGw = "shared-source";
+  const oldTargetGw = "shared-broken";
+  const newTargetGw = "shared-healthy";
+  const retargetOpId = continuousPlacementMigrationOperationId({
+    uid, builderSlug: slug, fromGatewayId: sourceGw, toGatewayId: oldTargetGw, sourceAssignmentEpoch: sourceEpoch,
+  });
+  const sourceBuild = { imageRepository: "registry.example/octogee-gateway", imageTag: `abcdef1@sha256:${"1".repeat(64)}`, openclawSourceSha: "a".repeat(40) };
+  const oldBuild = { imageRepository: "registry.example/octogee-gateway", imageTag: `abcdef2@sha256:${"2".repeat(64)}`, openclawSourceSha: "b".repeat(40) };
+  const newBuild = { imageRepository: "registry.example/octogee-gateway", imageTag: `abcdef3@sha256:${"3".repeat(64)}`, openclawSourceSha: "c".repeat(40) };
+  const releaseWitness = (release: number, build: typeof sourceBuild) => ({
+    release, openclawSourceSha: build.openclawSourceSha, payloadHash: releasePayloadHash(build),
+  });
+  const sharedRootDoc = (gatewayId: string, release: number, extra: Record<string, unknown> = {}) => ({
+    ...root(gatewayId), gatewayClass: "shared", imageProfile: "standard", ownerUid: null, builderSlug: null,
+    latestRelease: release, desiredRelease: release, liveRelease: release, desiredStatus: "running", ...extra,
+  });
+  const sharedRuntimeDoc = (gatewayId: string, release: number, podUid: string, build: typeof sourceBuild, mountedCustomers: string[] = []) => ({
+    docKind: "runtime", gatewayId, runtime: "cluster", release, lifecycle: "serving",
+    openclawHealthyBuild: build.openclawSourceSha,
+    heartbeat: { status: "ready", lastHeartbeatAt: now - 400, mountedCustomers },
+    kubernetes: { status: "ready", totalPods: 1, readyPods: 1, observedAt: now - 400, pods: [{ uid: podUid, name: `${podUid}-name` }] },
+  });
+
+  async function parkedSharedRebuild(options: { newTargetPayload?: typeof sourceBuild } = {}) {
+    const chosenNewBuild = options.newTargetPayload ?? newBuild;
+    const migrationId = `mig-${retargetOpId}`;
+    const store = createDocumentFixtureStore({
+      [`gateways/${sourceGw}`]: sharedRootDoc(sourceGw, 1, { desiredStatus: "draining" }),
+      [`gateways/${oldTargetGw}`]: sharedRootDoc(oldTargetGw, 2),
+      [`gateways/${newTargetGw}`]: sharedRootDoc(newTargetGw, 3),
+      [`gateways/${sourceGw}/releases/1`]: { gatewayId: sourceGw, release: 1, payload: sourceBuild, payloadHash: releasePayloadHash(sourceBuild) },
+      [`gateways/${oldTargetGw}/releases/2`]: { gatewayId: oldTargetGw, release: 2, payload: oldBuild, payloadHash: releasePayloadHash(oldBuild) },
+      [`gateways/${newTargetGw}/releases/3`]: { gatewayId: newTargetGw, release: 3, payload: chosenNewBuild, payloadHash: releasePayloadHash(chosenNewBuild) },
+      [`glmGateways/${sourceGw}`]: sharedRuntimeDoc(sourceGw, 1, "src-pod", sourceBuild),
+      [`glmGateways/${oldTargetGw}`]: sharedRuntimeDoc(oldTargetGw, 2, "old-pod", oldBuild),
+      [`glmGateways/${newTargetGw}`]: sharedRuntimeDoc(newTargetGw, 3, "new-pod", chosenNewBuild),
+      [`gateways/${sourceGw}/assignments/${uid}`]: {
+        uid, slug, gatewayId: sourceGw, source: "migrate-user", state: "serving",
+        epoch: sourceEpoch, createdAt: 1, updatedAt: now - 500, updatedByOperationId: null,
+      },
+      [`users/${uid}`]: {
+        username: slug, provisioning: { status: "complete", openclaw: { slug, status: "complete", gatewayId: sourceGw } },
+        workspaceCheckpoint: { gatewayId: sourceGw, assignmentEpoch: sourceEpoch, observedAt: now - 280, commits: workspace },
+      },
+    });
+    const claimStartedAt = now - 400;
+    await store.journal.operations.create({
+      id: retargetOpId, gatewayId: oldTargetGw, inputUid: uid, kind: "migrate-user", origin: "automatic",
+      createdBy: "glm-controller-placement-policy", status: "running", createdAt: now - 450,
+      startedAt: claimStartedAt, completedAt: null, steps: [],
+      input: { uid, userSlug: slug, fromGatewayId: sourceGw, toGatewayId: oldTargetGw, source: "continuous-placement-policy" },
+    });
+    await armAutomaticSharedRebuild(store, { operationId: retargetOpId, claimStartedAt }, {
+      sourceAssignmentEpoch: sourceEpoch,
+      source: { podUid: "src-pod", podName: "src-pod-name", release: releaseWitness(1, sourceBuild) },
+      target: { podUid: "old-pod", podName: "old-pod-name", release: releaseWitness(2, oldBuild) },
+    }, now - 350);
+    await saveAutomaticSharedRebuild(store, { operationId: retargetOpId, claimStartedAt }, {
+      flushStartedAt: now - 300, systemConfigCommit: configRevision,
+      scheduleSnapshot: { version: 1, operationId: migrationId, agentIds: [`octogee-${slug}-coach`], jobs: [], scratch: [] },
+    }, now - 250);
+    await recordAutomaticSharedPreflight(store, { operationId: retargetOpId, claimStartedAt }, { configRevision, skippedSettings: [] }, now - 200);
+    const exclusion = await beginAutomaticSharedExclusion(store, { operationId: retargetOpId, claimStartedAt }, now - 180);
+    await recordAutomaticSharedSourceExclusion(store, { operationId: retargetOpId, claimStartedAt }, exclusion, now - 160);
+    await reserveAutomaticSharedRebuild(store, { operationId: retargetOpId, claimStartedAt }, exclusion, now - 140);
+    const parkedAt = now - 10;
+    await store.journal.operations.patch(retargetOpId, {
+      status: "pending", startedAt: null, attempts: 3, waitingOn: PARKED_OPERATION_WAITING_ON,
+      stallPark: {
+        parkedAt, reason: "repeated-failure", repeatedError: "restore failed on broken target",
+        lastError: "restore failed on broken target", attempts: 3, consecutiveFailures: 3,
+        stuckSince: now - 140, stalledSince: now - 60, queuedBehind: [], auditId: "audit-park",
+      },
+    });
+    const retarget = (toGatewayId = newTargetGw, approval?: Parameters<typeof retargetParkedSharedRebuild>[1]["approval"]) =>
+      store.transaction({ label: "retarget.spec", readOnly: !approval }, tx =>
+        retargetParkedSharedRebuild(tx, { operationId: retargetOpId, toGatewayId, now, approval }));
+    return { store, parkedAt, migrationId, exclusion, retarget };
+  }
+
+  it("retargets atomically, permits post-exclusion preflight + reserve on the new target, and frees the old target to retire", async () => {
+    const h = await parkedSharedRebuild();
+    const plan = await h.retarget();
+    expect(plan).toEqual({
+      operationId: retargetOpId, uid, slug, fromGatewayId: sourceGw,
+      oldTargetGatewayId: oldTargetGw, toGatewayId: newTargetGw,
+      sourceAssignmentEpoch: sourceEpoch, targetAssignmentEpoch: sourceEpoch + 1,
+      parkedAt: h.parkedAt, oldTargetRelease: releaseWitness(2, oldBuild),
+      targetRelease: releaseWitness(3, newBuild),
+      plannedSharedRestore: { targetPodUid: "new-pod", targetPodName: "new-pod-name" },
+    });
+    const committed = await h.retarget(newTargetGw, {
+      actor: "operator-1", reason: "broken target build", auditId: "audit-retarget-1", expectedParkedAt: h.parkedAt,
+    });
+    expect(committed).toMatchObject({ ...plan, auditId: "audit-retarget-1", park: { resumedBy: "operator-1", resumeAuditId: "audit-retarget-1" } });
+
+    const op = (await h.store.journal.operations.get(retargetOpId))!;
+    expect(op.gatewayId).toBe(newTargetGw);
+    expect(op.input).toMatchObject({
+      toGatewayId: newTargetGw, targetRelease: releaseWitness(3, newBuild),
+      plannedSharedRestore: { targetPodUid: "new-pod", targetPodName: "new-pod-name" },
+      retargetedFrom: {
+        toGatewayId: oldTargetGw, targetRelease: releaseWitness(2, oldBuild),
+        plannedSharedRestore: { targetPodUid: "old-pod", targetPodName: "old-pod-name" },
+        auditId: "audit-retarget-1", at: now,
+      },
+    });
+    expect(op.restoreAttempt).toBeUndefined();
+    expect(op.schedulerHandoff).toBeUndefined();
+    expect(op.waitingOn).toBeUndefined();
+    expect(op.sourceRuntimeRecovery?.targetPreflight).toBeUndefined();
+    expect(op.sourceRuntimeRecovery?.sharedSourceExclusionConfirmed).toEqual(h.exclusion);
+    expect(isRetargetedSharedRebuildAfterExclusion(op)).toBe(true);
+    expect(await h.store.gateways.assignments.get(oldTargetGw, uid)).toBeNull();
+    expect(await h.store.gateways.assignments.get(sourceGw, uid)).toMatchObject({ state: "quiescing", epoch: sourceEpoch });
+    expect((await h.store.users.records.get(uid))?.fences.restoreFence).toBeUndefined();
+    expect((await h.store.users.scheduleTransfers.get(uid, h.migrationId))?.targetGatewayId).toBe(newTargetGw);
+
+    // Old target has 0 assignments and 0 active ops, so retirement succeeds immediately.
+    await expect(claimGatewayRetirementInStore({
+      store: h.store, gatewayId: oldTargetGw, operationId: "retire-old-target", now, updatedBy: "operator-1",
+      operation: { kind: "retire-gateway", status: "pending", origin: "operator", createdBy: "operator-1", createdAt: now,
+        startedAt: null, completedAt: null, steps: [], input: { gatewayId: oldTargetGw } },
+    })).resolves.toMatchObject({ version: 1 });
+
+    // Resumed attempt runs fresh preflight + reserve against newTargetGw even if excluded source pod changed.
+    const nextClaim = now + 100;
+    const prevSourceK8s = (await h.store.fleetRegistry.get(sourceGw))!.kubernetes!;
+    await h.store.fleetRegistry.patch(sourceGw, {
+      kubernetes: { ...prevSourceK8s, observedAt: nextClaim, pods: [{ ...prevSourceK8s.pods![0], uid: "src-pod-restarted", name: "src-pod-restarted" }] },
+    });
+    await h.store.journal.operations.patch(retargetOpId, { status: "running", startedAt: nextClaim });
+    await recordAutomaticSharedPreflight(h.store, { operationId: retargetOpId, claimStartedAt: nextClaim },
+      { configRevision, skippedSettings: [] }, nextClaim);
+    const reserved = await reserveAutomaticSharedRebuild(h.store, { operationId: retargetOpId, claimStartedAt: nextClaim }, h.exclusion, nextClaim);
+    expect(reserved).toMatchObject({ targetEpoch: sourceEpoch + 1, restorePending: true });
+    expect(await h.store.gateways.assignments.get(newTargetGw, uid)).toMatchObject({ state: "migrating", epoch: sourceEpoch + 1 });
+  });
+
+  it("refuses non-existent, non-parked, post-cutover, and fresh-store-bound operations", async () => {
+    const h = await parkedSharedRebuild();
+    await expect(h.store.transaction({ label: "missing", readOnly: true }, tx =>
+      retargetParkedSharedRebuild(tx, { operationId: "placement-" + "0".repeat(32), toGatewayId: newTargetGw, now }),
+    )).rejects.toMatchObject({ name: "SharedRebuildRetargetRefused", status: 404 });
+
+    const unparked = await parkedSharedRebuild();
+    await unparked.store.journal.operations.patch(retargetOpId, { stallPark: { clear: true }, waitingOn: { clear: true } });
+    await expect(unparked.retarget()).rejects.toThrow(SharedRebuildRetargetRefused);
+
+    const committed = await parkedSharedRebuild();
+    await committed.store.journal.operations.patch(retargetOpId, { cutoverCommittedAt: now - 5 });
+    await expect(committed.retarget()).rejects.toThrow(SharedRebuildRetargetRefused);
+
+    const bound = await parkedSharedRebuild();
+    const op = (await bound.store.journal.operations.get(retargetOpId))!;
+    await bound.store.journal.operations.patch(retargetOpId, {
+      restoreAttempt: { ...op.restoreAttempt, freshRuntimeStoreReceipt: { podUid: "old-pod", reservedAt: now - 50 } },
+    });
+    await expect(bound.retarget()).rejects.toThrow(SharedRebuildRetargetRefused);
+  });
+
+  it.each([
+    "oldTarget mounts slug",
+    "oldTarget migratingIn slug",
+    "newTarget wrong shard",
+    "newTarget not ready",
+    "newTarget retired",
+    "newTarget same as source",
+    "newTarget same as old target",
+    "newTarget same payload as source",
+    "scheduleTransfer already restored",
+  ] as const)("refuses retarget when %s", async scenario => {
+    const h = await parkedSharedRebuild(scenario === "newTarget same payload as source" ? { newTargetPayload: sourceBuild } : {});
+    let destination = newTargetGw;
+    if (scenario === "oldTarget mounts slug") {
+      const oldHb = (await h.store.fleetRegistry.get(oldTargetGw))!.heartbeat;
+      await h.store.fleetRegistry.patch(oldTargetGw, { heartbeat: { ...oldHb, lastHeartbeatAt: now - 20, mountedCustomers: [slug] } });
+    } else if (scenario === "oldTarget migratingIn slug") {
+      const oldHb = (await h.store.fleetRegistry.get(oldTargetGw))!.heartbeat;
+      await h.store.fleetRegistry.patch(oldTargetGw, { heartbeat: { ...oldHb, lastHeartbeatAt: now - 20, mountedCustomers: [], migratingIn: [slug] } });
+    } else if (scenario === "newTarget wrong shard") {
+      await h.store.gateways.roots.patch(newTargetGw, { agentStoreShardId: "agent_store_02" });
+    } else if (scenario === "newTarget not ready") {
+      const newHb = (await h.store.fleetRegistry.get(newTargetGw))!.heartbeat;
+      await h.store.fleetRegistry.patch(newTargetGw, { heartbeat: { ...newHb, status: "booting", lastHeartbeatAt: now - 20, mountedCustomers: [] } });
+    } else if (scenario === "newTarget retired") {
+      await h.store.gateways.roots.patch(newTargetGw, { desiredStatus: "retired" });
+    } else if (scenario === "newTarget same as source") {
+      destination = sourceGw;
+    } else if (scenario === "newTarget same as old target") {
+      destination = oldTargetGw;
+    } else if (scenario === "scheduleTransfer already restored") {
+      await h.store.users.scheduleTransfers.patch(uid, h.migrationId, { restoredAt: now - 5, restoredTo: oldTargetGw });
+    }
+    await expect(h.retarget(destination)).rejects.toThrow(SharedRebuildRetargetRefused);
   });
 });

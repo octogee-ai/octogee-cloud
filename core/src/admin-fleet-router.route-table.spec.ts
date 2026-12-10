@@ -100,6 +100,7 @@ describe("the fleet Admin route table", () => {
         "POST /operations/:id/hold-native-return-for-shared-drain <anonymous>",
         "GET /operations/:id/rollback-durable-rebuild <anonymous>",
         "POST /operations/:id/rollback-durable-rebuild <anonymous>",
+        "POST /operations/:id/retarget-shared-rebuild <anonymous>",
         "GET /operations/parked <anonymous>",
         "POST /operations/:id/retry-shared-rebuild <anonymous>",
         "POST /operations/:id/resume-parked <anonymous>",
