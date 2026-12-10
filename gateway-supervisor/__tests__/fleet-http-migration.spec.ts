@@ -803,6 +803,42 @@ describe("createFlushHandler", () => {
     );
   });
 
+  it("proactively refreshes HTTP Git auth before migration-converge flush when ensureGitHttpAuth is configured", async () => {
+    const expectedSystemConfigCommit = "a".repeat(40);
+    const callOrder: string[] = [];
+    const ensureGitHttpAuth = vi.fn(async () => { callOrder.push("auth"); });
+    const flushLocalState = vi.fn(async () => {
+      callOrder.push("flush");
+      return {
+        ok: true,
+        durationMs: 12,
+        steps: [],
+        systemConfigCommit: "b".repeat(40),
+      };
+    });
+    const handler = createFlushHandler(mkDeps({
+      adapter: mkAdapter({ ensureGitHttpAuth }),
+      flushLocalState,
+      resumeSystemConfigWatch: vi.fn(async () => undefined),
+    }));
+    const body = {
+      migrationId: "mig-1",
+      slug: "chris",
+      reason: "migration-converge",
+      expectedSystemConfigCommit,
+    };
+    const req = mkRequest(body, {
+      signature: signForPod(body.migrationId, JSON.stringify(body)),
+    });
+    const { res, getStatus } = mkResponse();
+
+    await handler(req, res, vi.fn());
+
+    expect(getStatus()).toBe(200);
+    expect(ensureGitHttpAuth).toHaveBeenCalledExactlyOnceWith("chris");
+    expect(callOrder).toEqual(["auth", "flush"]);
+  });
+
   it("keeps the target watcher fenced when migration convergence fails", async () => {
     const expectedSystemConfigCommit = "a".repeat(40);
     const flushLocalState = vi.fn(async () => {

@@ -226,15 +226,21 @@ function systemConfigGitRunner(slug: string, customGitExec?: typeof gitExec): ty
   return (cwd, argv, keyPath, githubToken, giteaToken) => {
     const token = giteaToken ?? resolveSystemConfigHttpToken(slug, argv);
     const result = runSystemConfigGit(cwd, argv, keyPath, githubToken, token);
+    const subcommand = argv[0];
+    const isNetwork = subcommand !== undefined && SYSTEM_CONFIG_NETWORK_COMMANDS.has(subcommand);
+    const isPush = subcommand === "push";
     if (
       result === null &&
       !giteaToken &&
-      argv[0] === "push" &&
+      isNetwork &&
       typeof brokeredGitHost.ensureHttpTokenSync === "function" &&
-      !isReadOnlyGiteaHttpToken(token)
+      (!isPush || !isReadOnlyGiteaHttpToken(token))
     ) {
-      const refreshed = brokeredGitHost.ensureHttpTokenSync(slug, { forceRefresh: true });
-      if (refreshed && refreshed.token !== token?.token && !isReadOnlyGiteaHttpToken(refreshed)) {
+      const refreshed = brokeredGitHost.ensureHttpTokenSync(slug, {
+        forceRefresh: true,
+        requireWrite: isPush,
+      });
+      if (refreshed && refreshed.token !== token?.token && (!isPush || !isReadOnlyGiteaHttpToken(refreshed))) {
         return runSystemConfigGit(cwd, argv, keyPath, githubToken, refreshed);
       }
     }
@@ -1077,6 +1083,9 @@ function recoverRestoredSystemConfig(
     repoDir,
     configPath: path.join(repoDir, OPENCLAW_CONFIG_FILENAME),
     env,
+    gitExec: systemConfigGitRunner(slug),
+    keyPath: "",
+    readCommitBlob: readSystemConfigCommitBlob,
     validateConfig: opts.validateConfig ?? acceptRuntimeManagedConfig,
   });
 }
@@ -2228,10 +2237,10 @@ function convergeExpectedRemoteSystemConfig(
     configPath: context.repoConfigPath,
     expectedCommit: opts.expectedRemoteCommit,
     env: context.env,
-    gitExec: opts.gitExec,
+    gitExec: context.execGit,
     validateConfig: opts.validateConfig ?? acceptRuntimeManagedConfig,
     keyPath: context.keyPath,
-    readCommitBlob: opts.readCommitBlob,
+    readCommitBlob: opts.readCommitBlob ?? (opts.gitExec ? undefined : readSystemConfigCommitBlob),
   });
   if (convergence.outcome !== "unavailable") return null;
   if (opts.durablePolicy) {

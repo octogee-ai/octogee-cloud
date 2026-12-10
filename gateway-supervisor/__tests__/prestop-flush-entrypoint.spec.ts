@@ -123,13 +123,15 @@ describe("prestop-flush entrypoint config", () => {
     expect(releaseKey).toHaveBeenCalledWith("alice", "ssh-ed25519 OLD predecessor");
   });
 
-  it("fails loud instead of reporting cleanup when the local public key is missing", async () => {
+  it("treats an absent local SSH public key as a clean no-op on Wave 2 HTTP-auth isolated pods", async () => {
+    const releaseKey = vi.fn(async () => {});
     const release = createPreStopGiteaKeyRelease("alice", {
       readLocalUserPubKey: () => null,
       listLocalUserPubKeys: () => [],
-      releaseKey: vi.fn(async () => {}),
+      releaseKey,
     });
-    await expect(release?.()).rejects.toThrow(/local SSH public key is missing/);
+    await expect(release?.()).resolves.toBeUndefined();
+    expect(releaseKey).not.toHaveBeenCalled();
   });
 
   it("releases every exact local user key from a retiring shared gateway", async () => {
