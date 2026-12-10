@@ -3,7 +3,6 @@ import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebu
 import { readFreshRebuildRestoreSubject } from "./fresh-runtime-stores.js";
 import type { RuntimeModelPolicy, RuntimeModelPoliciesReader } from "../../lib/product-model-access.js";
 import { collectChannelBindings, CorruptStoredFieldError, defaultAgentMattermostSecret, loadSnapshot, snapshotDefaultAgentFields, storedTimeZone } from "@octogee/core/broker-user-snapshot";
-import { gatewayKeyOwnerId } from "@octogee/core/gitea-naming";
 import { heldNativeReturnBlocksOwnerDestination, readUserRestoreAuthoritySnapshot } from "@octogee/core/fleet-state";
 import { MalformedRecordError, type PlatformUserRecord, type GatewayRoot, type MattermostTokenSecret, type PlatformStateRepositories, type PlatformStateStore, type Stored } from "@octogee/core/platform-state";
 import { streamAssignmentChanges } from "../fleet-assignment-watch.js";
@@ -17,7 +16,7 @@ import type { FleetBrokerAssignmentRosterEntry, FleetBrokerConfiguredUserBootstr
 import { collectStoredProjectAgentStates } from "@octogee/core/user-snapshot-mapping";
 import { configuredUserCredentialBootstrapAllowed, projectGatewayMutableConfigForGateway } from "@octogee/core/gateway-live-release";
 import { revisionIdFromGatewayPodName } from "../../lib/gateway-pod-revision.js";
-import { FORBIDDEN, type GatewayBinding, boundGateway, configuredUserBootstrapRequest, findAssignedUidBySlug, resolveAssignedUsersRevisionGate, respondInvalidRevision } from "./auth.js";
+import { FORBIDDEN, type GatewayBinding, boundGateway, gitKeyHolder, configuredUserBootstrapRequest, findAssignedUidBySlug, resolveAssignedUsersRevisionGate, respondInvalidRevision } from "./auth.js";
 import type { ResolvedFleetBrokerRouteDeps } from "./deps.js";
 import { readBrokeredDisklessConfigPreflight, readBrokeredIsolatedConfigPreflight, readBrokeredPlannedSharedConfigPreflight } from "./diskless-config-preflight.js";
 import { readUserAccountDocument, stringAt, userCarriesAgentId } from "./shared.js";
@@ -27,7 +26,7 @@ function snapshotProvisioning(
   deps: ResolvedFleetBrokerRouteDeps,
 ): { gitKeyHolder?: string; provisionedBy?: "service" } {
   if (deps.provisioningService === null) return {};
-  const holder = bound.podName ? gatewayKeyOwnerId(bound.gatewayId, bound.podName) : bound.gatewayId;
+  const holder = gitKeyHolder(bound) ?? bound.gatewayId;
   return { gitKeyHolder: holder, provisionedBy: "service" };
 }
 
