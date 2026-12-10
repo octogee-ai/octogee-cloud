@@ -708,7 +708,10 @@ async function readEnvironmentBuilderDisposition(deps: AdminDurableRebuildDeps, 
     requireActiveBuilderOwner(user, assignment, source);
     const build = await verifyActiveOwnerBuild(tx, source, (deps.now ?? Date.now)());
     if (build.payloadHash !== request.sourcePayloadHash) throw new RebuildRequestError(409, failure);
-    if (build.openclawSourceSha !== openclawSourceSha) {
+    const builderTag = artifact.profileImages ? dualReadIsolatedProfileImage(artifact.profileImages).imageTag : "";
+    const same = immutableImageDigest(artifact.imageTag) === build.imageDigest &&
+      immutableImageDigest(builderTag) === build.isolatedImageDigest;
+    if (build.openclawSourceSha !== openclawSourceSha || !same) {
       const { sizingKey, sizingTier } = candidateSizing(source?.sizingProfile, await tx.config.orchestrator.get());
       const { gatewayId } = await chooseCandidateGateway(tx, {
         identity: [request.uid, assignment.gatewayId, assignment.epoch, manifestDigest, sizingKey, build.payloadHash],
@@ -717,10 +720,7 @@ async function readEnvironmentBuilderDisposition(deps: AdminDurableRebuildDeps, 
       return { status: "different" as const, toGatewayId: gatewayId };
     }
     await requireNoOtherPreparedDestination(tx, request.uid, assignment.gatewayId);
-    const builderTag = artifact.profileImages ? dualReadIsolatedProfileImage(artifact.profileImages).imageTag : "";
-    const same = immutableImageDigest(artifact.imageTag) === build.imageDigest &&
-      immutableImageDigest(builderTag) === build.isolatedImageDigest;
-    return { status: same ? "use-live-deploy" as const : "blocked" as const };
+    return { status: "use-live-deploy" as const };
   });
 }
 

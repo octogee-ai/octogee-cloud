@@ -23,6 +23,12 @@ const mockHost = vi.hoisted(() => ({
   ensureRepo: vi.fn(async () => undefined),
   repoExists: vi.fn(async () => true),
   archiveRepo: vi.fn(async () => undefined),
+  holdsKey: vi.fn(async () => false),
+  registerKey: vi.fn(async () => undefined),
+  registerKeyUnlessHeld: vi.fn(async () => undefined),
+  releaseKey: vi.fn(async () => undefined),
+  primaryKey: vi.fn(async () => "ssh-ed25519 AAAA primary-key"),
+  listKeys: vi.fn(async () => ["ssh-ed25519 AAAA primary-key", "ssh-ed25519 BBBB secondary-key"]),
   issueHttpToken: vi.fn(async (slug: string, opts: { gatewayId: string; scopes?: readonly string[] }) => {
     const scopeTag = (opts.scopes ?? ["write:repository"]).join(",");
     return {
@@ -51,6 +57,7 @@ function buildApp(options: {
   gatewayId?: string;
   podName?: string;
   provisioningService?: ProvisioningServiceReader | null;
+  allowLegacySshKeyCompat?: boolean;
 } = {}) {
   const gatewayId = options.gatewayId ?? "shared-blue";
   const documents = new RecordingDocuments({
@@ -112,6 +119,7 @@ function buildApp(options: {
           agentChatToken: vi.fn(async () => ({ ready: false as const, reason: "Unused", retryAfterSeconds: 5 })),
         }
       : options.provisioningService,
+    ...(options.allowLegacySshKeyCompat !== undefined ? { allowLegacySshKeyCompat: options.allowLegacySshKeyCompat } : {}),
   }));
   return app;
 }
@@ -191,14 +199,125 @@ describe("internal gitea-admin routes (HTTP short-lived bearer auth + single pro
     expect(mockHost.issueHttpToken).not.toHaveBeenCalled();
   });
 
-  it("removes legacy per-pod SSH key churn endpoints (ensure-user, release-user-key, user-pubkey, user-pubkeys)", async () => {
-    const app = buildApp({ gatewayId: "shared-blue", podName: "pod-a" });
+  it("supports rolling-upgrade SSH key endpoints for draining pre-Wave-2 gateways by default", async () => {
+    const gitWait = vi.fn(async () => ({ ready: true as const, value: undefined }));
+    const app = buildApp({
+      gatewayId: "shared-blue",
+      podName: "pod-a",
+      provisioningService: {
+        chat: vi.fn(async () => ({ ready: false as const, reason: "Unused", retryAfterSeconds: 5 })),
+        git: gitWait,
+        agentChatToken: vi.fn(async () => ({ ready: false as const, reason: "Unused", retryAfterSeconds: 5 })),
+      },
+    });
+    const pubKey = "ssh-ed25519 AAAA test-key";
 
-    const ensureRes = await request(app).post("/internal/gitea/ensure-user").send({ slug: "acme", pubKey: "ssh-ed25519 AAAA test" });
-    const releaseRes = await request(app).post("/internal/gitea/release-user-key").send({ slug: "acme", pubKey: "ssh-ed25519 AAAA test" });
-    const pubkeyRes = await request(app).get("/internal/gitea/user-pubkey").query({ slug: "acme" });
-    const pubkeysRes = await request(app).get("/internal/gitea/user-pubkeys").query({ slug: "acme" });
-    expect([ensureRes.status, releaseRes.status, pubkeyRes.status, pubkeysRes.status]).toEqual([404, 404, 404, 404]);
+    await request(app)
+      .post("/internal/gitea/ensure-user")
+      .send({ slug: "acme", pubKey })
+      .expect(204);
+    expect(gitWait).toHaveBeenCalledWith("uid-acme", null, expect.anything());
+    expect(mockHost.registerKey).toHaveBeenCalledWith("acme", pubKey, "shared-blue/pod-a");
+
+    const marked = await request(app)
+      .post("/internal/gitea/ensure-user")
+      .send({ slug: "acme", pubKey: `  ${pubKey}  `, serviceHolder: "shared-blue/pod-a" })
+      .expect(200);
+    expect(marked.body).toEqual({ registeredOn: "git-host" });
+    expect(mockHost.registerKey).toHaveBeenLastCalledWith("acme", pubKey, "shared-blue/pod-a");
+
+    mockHost.holdsKey.mockResolvedValueOnce(true);
+    mockHost.registerKey.mockClear();
+    gitWait.mockClear();
+    await request(app)
+      .post("/internal/gitea/ensure-user")
+      .send({ slug: "acme", pubKey, serviceHolder: "shared-blue/pod-a" })
+      .expect(200, { registeredOn: "git-host" });
+    expect(gitWait).not.toHaveBeenCalled();
+    expect(mockHost.registerKey).not.toHaveBeenCalled();
+
+    const standbyApp = buildApp({ gatewayId: "isolated-acme", podName: "octogee-gateway-isolated-acme-0" });
+    await request(standbyApp)
+      .post("/internal/gitea/ensure-user")
+      .send({ slug: "acme", pubKey })
+      .expect(204);
+    expect(mockHost.registerKeyUnlessHeld).toHaveBeenCalledWith(
+      "acme",
+      pubKey,
+      "isolated-acme/octogee-gateway-isolated-acme-0",
+    );
+
+    const single = await request(app).get("/internal/gitea/user-pubkey").query({ slug: "acme" }).expect(200);
+    expect(single.body).toEqual({ pubKey: "ssh-ed25519 AAAA primary-key" });
+    const many = await request(app).get("/internal/gitea/user-pubkeys").query({ slug: "acme" }).expect(200);
+    expect(many.body).toEqual({ pubKeys: ["ssh-ed25519 AAAA primary-key", "ssh-ed25519 BBBB secondary-key"] });
+
+    await request(app)
+      .post("/internal/gitea/release-user-key")
+      .send({ slug: "other", pubKey })
+      .expect(204);
+    expect(mockHost.releaseKey).toHaveBeenCalledWith("other", pubKey, "shared-blue/pod-a");
+
+    await request(app).post("/internal/gitea/ensure-user").send({ slug: "other", pubKey }).expect(403);
+    await request(app).get("/internal/gitea/user-pubkey").query({ slug: "other" }).expect(403);
+    await request(app).get("/internal/gitea/user-pubkeys").query({ slug: "other" }).expect(403);
+    await request(app).post("/internal/gitea/ensure-user").send({ slug: "acme", pubKey: "not-a-key" }).expect(400);
+
+    const podlessApp = buildApp({ gatewayId: "shared-blue" });
+    await request(podlessApp).post("/internal/gitea/ensure-user").send({ slug: "acme", pubKey }).expect(403);
+    await request(podlessApp).post("/internal/gitea/release-user-key").send({ slug: "acme", pubKey }).expect(403);
+  });
+
+  it("propagates provisioning-service pending and refused states on POST /internal/gitea/ensure-user", async () => {
+    const pubKey = "ssh-ed25519 AAAA test-key";
+    const pendingApp = buildApp({
+      gatewayId: "shared-blue",
+      podName: "pod-a",
+      provisioningService: {
+        chat: vi.fn(async () => ({ ready: false as const, reason: "Unused", retryAfterSeconds: 5 })),
+        git: vi.fn(async () => ({ ready: false as const, reason: "GitRepositoryFailed", retryAfterSeconds: 7 })),
+        agentChatToken: vi.fn(async () => ({ ready: false as const, reason: "Unused", retryAfterSeconds: 5 })),
+      },
+    });
+    const pendingRes = await request(pendingApp)
+      .post("/internal/gitea/ensure-user")
+      .send({ slug: "acme", pubKey, serviceHolder: "shared-blue/pod-a" })
+      .expect(503);
+    expect(pendingRes.headers["retry-after"]).toBe("7");
+    expect(pendingRes.body).toEqual({ error: "provisioning_pending", reason: "GitRepositoryFailed" });
+
+    const refusedApp = buildApp({
+      gatewayId: "shared-blue",
+      podName: "pod-a",
+      provisioningService: {
+        chat: vi.fn(async () => ({ ready: false as const, reason: "Unused", retryAfterSeconds: 5 })),
+        git: vi.fn(async () => ({ ready: false as const, reason: "UserBeingErased", retryAfterSeconds: 5, refused: true as const })),
+        agentChatToken: vi.fn(async () => ({ ready: false as const, reason: "Unused", retryAfterSeconds: 5 })),
+      },
+    });
+    const refusedRes = await request(refusedApp)
+      .post("/internal/gitea/ensure-user")
+      .send({ slug: "acme", pubKey, serviceHolder: "shared-blue/pod-a" })
+      .expect(422);
+    expect(refusedRes.body).toEqual({ error: "provisioning_refused", reason: "UserBeingErased" });
+    expect(mockHost.registerKey).not.toHaveBeenCalled();
+  });
+
+  it("disables legacy per-pod SSH key endpoints when GITEA_LEGACY_SSH_KEY_COMPAT is false", async () => {
+    const previous = process.env.GITEA_LEGACY_SSH_KEY_COMPAT;
+    process.env.GITEA_LEGACY_SSH_KEY_COMPAT = "false";
+    try {
+      const app = buildApp({ gatewayId: "shared-blue", podName: "pod-a" });
+      const ensureRes = await request(app).post("/internal/gitea/ensure-user").send({ slug: "acme", pubKey: "ssh-ed25519 AAAA test" });
+      const releaseRes = await request(app).post("/internal/gitea/release-user-key").send({ slug: "acme", pubKey: "ssh-ed25519 AAAA test" });
+      const pubkeyRes = await request(app).get("/internal/gitea/user-pubkey").query({ slug: "acme" });
+      const pubkeysRes = await request(app).get("/internal/gitea/user-pubkeys").query({ slug: "acme" });
+      expect([ensureRes.status, releaseRes.status, pubkeyRes.status, pubkeysRes.status]).toEqual([404, 404, 404, 404]);
+      await request(app).post("/internal/gitea/http-token").send({ slug: "acme" }).expect(200);
+    } finally {
+      if (previous === undefined) delete process.env.GITEA_LEGACY_SSH_KEY_COMPAT;
+      else process.env.GITEA_LEGACY_SSH_KEY_COMPAT = previous;
+    }
   });
 
   it("gates ensure-org and ensure-workspace-repo on provisioning-service with no legacy in-band Gitea fallback", async () => {
