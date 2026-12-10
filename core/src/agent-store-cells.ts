@@ -290,6 +290,12 @@ export function resolveAgentStoreCellAllocationFromEnv(
   };
 }
 
+function rawEnvClientCellDsns(env: NodeJS.ProcessEnv): string | undefined {
+  return env.AGENT_STORE_CELL_DSNS?.trim()
+    ? env.AGENT_STORE_CELL_DSNS
+    : env.AGENT_STORE_CELL_CLIENT_DSNS;
+}
+
 function resolveExplicitShardRuntimeDsn(
   shardId: string,
   options: AgentStoreRuntimeDsnOptions | undefined,
@@ -298,7 +304,7 @@ function resolveExplicitShardRuntimeDsn(
   const target = effectiveAgentStoreShardId(shardId);
   const overrideDsn = options?.cellDsns?.[target]?.trim();
   if (overrideDsn) return overrideDsn;
-  const envCellDsn = parseCachedEnvCellDsns(env.AGENT_STORE_CELL_DSNS)[target];
+  const envCellDsn = parseCachedEnvCellDsns(rawEnvClientCellDsns(env))[target];
   if (envCellDsn) return envCellDsn;
   const defaultEnvDsn = env.OPENCLAW_AGENT_STORE_DSN?.trim();
   if (target === DEFAULT_AGENT_STORE_SHARD_ID && defaultEnvDsn) return defaultEnvDsn;
@@ -318,7 +324,7 @@ export function resolveAgentStoreRuntimeDsn(
   if (defaultEnvDsn) return defaultEnvDsn;
   const overrideDefault = options?.cellDsns?.[DEFAULT_AGENT_STORE_SHARD_ID]?.trim();
   if (overrideDefault) return overrideDefault;
-  const envCellDefault = parseCachedEnvCellDsns(env.AGENT_STORE_CELL_DSNS)[DEFAULT_AGENT_STORE_SHARD_ID];
+  const envCellDefault = parseCachedEnvCellDsns(rawEnvClientCellDsns(env))[DEFAULT_AGENT_STORE_SHARD_ID];
   if (envCellDefault) return envCellDefault;
   throw new Error("OPENCLAW_AGENT_STORE_DSN is required for the PostgreSQL agent store");
 }

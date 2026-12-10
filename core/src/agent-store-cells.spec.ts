@@ -446,6 +446,9 @@ describe("cell-aware credentials, handoffs, erasure, and cross-cell refusal", ()
     expect(resolveAgentStoreRuntimeDsn({ shardId: "agent_store_03" }, { AGENT_STORE_CELL_DSNS: cellJson })).toBe(cell3Client);
     expect(resolveAgentStoreRuntimeDsn({ shardId: "agent_store_01" }, { AGENT_STORE_CELL_DSNS: cellJson })).toBe(CELL_1_CLIENT);
     expect(parseSpy).toHaveBeenCalledTimes(1);
+    expect(resolveAgentStoreRuntimeDsn({ shardId: "agent_store_03" }, { AGENT_STORE_CELL_CLIENT_DSNS: cellJson })).toBe(cell3Client);
+    expect(resolveAgentStoreRuntimeDsn(undefined, { AGENT_STORE_CELL_CLIENT_DSNS: cellJson })).toBe(CELL_1_CLIENT);
+    expect(parseSpy).toHaveBeenCalledTimes(1);
 
     vi.spyOn(pg, "Client").mockImplementation(function (this: unknown, config?: string | pg.ClientConfig) {
       const dsn = typeof config === "string" ? config : String(config?.connectionString ?? "");
