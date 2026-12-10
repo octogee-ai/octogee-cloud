@@ -545,6 +545,24 @@ function buildPushStateResponse(
   return base;
 }
 
+function respondEmptyPushSources(
+  res: Response,
+  body: AnchorPushRequestBody,
+  mode: MigrationTransferMode,
+  target: { targetHost: string; targetPort: number },
+): void {
+  if (mode === "keys") {
+    dlog(
+      `[migration-rsync] 🟢 push-state mode=keys migrationId=${body.migrationId} slug=${body.slug} target=${target.targetHost}:${target.targetPort} skipped (no export paths)`,
+    );
+    res.status(200).json(buildPushStateResponse(body, { anchorRequested: false }));
+    return;
+  }
+  res
+    .status(404)
+    .json({ error: "no export paths", message: `nothing to push for slug=${body.slug}` });
+}
+
 export function createPushRsyncStateHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
   const timeoutMs = deps.pushStateTimeoutMs ?? MIGRATION_TRANSFER_TIMEOUT_MS;
@@ -582,9 +600,7 @@ export function createPushRsyncStateHandler(deps: MigrationHandlerDeps): Request
     try {
       const { sourceHeld, retained, sources, postgres } = await sourceExportInventory(deps, body, mode, controller.signal);
       if (sources.length === 0) {
-        res
-          .status(404)
-          .json({ error: "no export paths", message: `nothing to push for slug=${body.slug}` });
+        respondEmptyPushSources(res, body, mode, target);
         return;
       }
       const manifestRequest = configTransferMode === USER_SYSTEM_CONFIG_TRANSFER ? { ...body, includeActivationManifest: false } : body;

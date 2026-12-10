@@ -23,6 +23,8 @@ import {
   SharedRuntimeReentryUnavailableError,
   reportMigrationProgress,
   isDefinitiveConfigRpcRejection,
+  isNoExportPathsError,
+  MigrationRpcError,
   MigrationTransportError,
 } from "./fleet-migration-client.js";
 import type { FleetBrokerUserSnapshot } from "@octogee/shared/types/fleet-broker";
@@ -557,6 +559,30 @@ describe("MigrationClient.listExportPaths", () => {
     const { client: c } = client(() => Response.json({ error: "no export paths", message: "nothing to export" }, { status: 404 }));
 
     await expect(list(c)).resolves.toEqual([]);
+  });
+
+  it("recognizes 404 no export paths across structured RPC and HTTP error shapes", () => {
+    expect(isNoExportPathsError(
+      new MigrationRpcError("/push-rsync-state/shared-a: 404", {
+        status: 404,
+        details: { error: "no export paths", message: "nothing to push for slug=lin" },
+      }),
+    )).toBe(true);
+    expect(isNoExportPathsError(
+      new Error('/push-rsync-state/shared-a: 404 {"error":"no export paths","message":"nothing to push for slug=lin"}'),
+    )).toBe(true);
+    expect(isNoExportPathsError(
+      new MigrationRpcError("/push-rsync-state/shared-a: 404", {
+        status: 404,
+        details: { error: "rsync import session not found" },
+      }),
+    )).toBe(false);
+    expect(isNoExportPathsError(
+      new Error('/push-rsync-state/shared-a: 500 {"error":"no export paths"}'),
+    )).toBe(false);
+    expect(isNoExportPathsError(
+      new Error("/push-rsync-state/shared-a: 404 not-json"),
+    )).toBe(false);
   });
 
   it.each<[string, () => Response, string]>([

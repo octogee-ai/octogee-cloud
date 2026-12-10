@@ -1057,6 +1057,65 @@ describe("createRsyncMigrationTransfer", () => {
     expect(store["mig-2__final"]).toMatchObject({ status: "succeeded", attempt: 2 });
   });
 
+  it("finishes mode=keys cleanly when an older source returns 404 no export paths, while non-keys and other 404s still fail", async () => {
+    const store: Store = {};
+    const fetchCalls: string[] = [];
+    let pushResponse: () => Response = () => jsonResponse(
+      { error: "no export paths", message: "nothing to push for slug=alice" },
+      404,
+    );
+    const fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      fetchCalls.push(url);
+      if (url.includes("/push-rsync-state/")) return pushResponse();
+      return makeFetch([])(input, init);
+    }) as typeof globalThis.fetch;
+    const transfer = createRsyncMigrationTransfer({
+      store: makeStore(store),
+      namespace: "octogee-test",
+      privateKey: FLEET_KEY_PAIR.privateKey,
+      fleetControllerPort: FLEET_CONTROLLER_PORT,
+      resolveGatewayUrl: (id) => `http://${id}`,
+      fetch,
+      runCommand: makeCommandRunner([]),
+      now: () => Date.now(),
+      workerId: "worker-1",
+    });
+
+    await expect(transfer({
+      migrationId: "mig-keys-404",
+      fromGatewayId: "gw-from",
+      toGatewayId: "gw-to",
+      slug: "alice",
+      mode: "keys",
+      includeActivationManifest: false,
+    })).resolves.toMatchObject({ migrationId: "mig-keys-404", slug: "alice", imported: true });
+    expect(store["mig-keys-404__keys"]).toMatchObject({ status: "succeeded", attempt: 1 });
+    expect(fetchCalls).toContain(`http://${TARGET_POD_IP}:3003/finish-rsync-import/gw-to`);
+    expect(fetchCalls).not.toContain(`http://${TARGET_POD_IP}:3003/abort-rsync-import/gw-to`);
+
+    await expect(transfer({
+      migrationId: "mig-pre-404",
+      fromGatewayId: "gw-from",
+      toGatewayId: "gw-to",
+      slug: "alice",
+      mode: "pre",
+      includeActivationManifest: false,
+    })).rejects.toThrow(/no export paths/);
+    expect(store["mig-pre-404__pre"]).toMatchObject({ status: "failed", attempt: 1 });
+
+    pushResponse = () => jsonResponse({ error: "rsync import session not found" }, 404);
+    await expect(transfer({
+      migrationId: "mig-keys-other-404",
+      fromGatewayId: "gw-from",
+      toGatewayId: "gw-to",
+      slug: "alice",
+      mode: "keys",
+      includeActivationManifest: false,
+    })).rejects.toThrow(/rsync import session not found/);
+    expect(store["mig-keys-other-404__keys"]).toMatchObject({ status: "failed", attempt: 1 });
+  });
+
   it("never asks the source to push when the target offers no pinned TLS certificate", async () => {
     const store: Store = {};
     const fetchCalls: string[] = [];

@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import * as http from "node:http";
-import { MigrationDrainPendingError } from "@octogee/core/fleet-migration-client";
+import { isNoExportPathsError, MigrationDrainPendingError } from "@octogee/core/fleet-migration-client";
 import {
   type FlushGatewayResponse,
   SIGNATURE_HEADER,
@@ -804,26 +804,33 @@ async function transferMode(
     if (typeof prepare.certificatePem !== "string" || prepare.certificatePem.length === 0) {
       throw new Error(`target pod ${targetPod.name} did not return a migration TLS certificate`);
     }
-    await runtime.control(sourcePod, gatewayId, "push-rsync-state", {
-      operationId,
-      body: {
-        migrationId: operationId,
-        slug,
-        rpcPhase: "push-rsync-state",
-        mode,
-        targetHost: targetPod.podIP,
-        targetPort: prepare.port,
-        targetCertificatePem: prepare.certificatePem,
-        transferUser: "migration",
-        transferKey,
-        ...(mode === "final"
-          ? {
-            configTransferMode,
-            ...(configTransferMode === "activation-manifest" ? { includeActivationManifest: true } : {}),
-          }
-          : {}),
-      },
-    });
+    try {
+      await runtime.control(sourcePod, gatewayId, "push-rsync-state", {
+        operationId,
+        body: {
+          migrationId: operationId,
+          slug,
+          rpcPhase: "push-rsync-state",
+          mode,
+          targetHost: targetPod.podIP,
+          targetPort: prepare.port,
+          targetCertificatePem: prepare.certificatePem,
+          transferUser: "migration",
+          transferKey,
+          ...(mode === "final"
+            ? {
+              configTransferMode,
+              ...(configTransferMode === "activation-manifest" ? { includeActivationManifest: true } : {}),
+            }
+            : {}),
+        },
+      });
+    } catch (error) {
+      if (!(mode === "keys" && isNoExportPathsError(error))) throw error;
+      runtime.log(
+        `[surge-handoff] push-rsync-state mode=keys pod=${sourcePod.name} slug=${slug} reported no export paths — continuing without SSH keys`,
+      );
+    }
     await runtime.control(targetPod, gatewayId, "finish-rsync-import", {
       operationId,
       body: {
