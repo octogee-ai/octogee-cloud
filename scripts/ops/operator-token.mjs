@@ -2,7 +2,7 @@
 import { readFileSync, realpathSync } from "node:fs";
 import { userInfo } from "node:os";
 import { fileURLToPath } from "node:url";
-import { signOperatorToken } from "../../core/dist/operator-token.js";
+import { signOperatorToken } from "../../core/src/operator-token.ts";
 
 export const OPERATOR_TOKEN_USAGE =
   "Usage: operator-token.mjs <private-key.pem> [operator] [--audience <audience>]";
