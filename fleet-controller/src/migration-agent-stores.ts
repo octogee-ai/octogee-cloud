@@ -56,7 +56,9 @@ function handoffGuard(
   authority: AgentStoreHandoffAuthority | undefined,
   check: ((uid: string) => Promise<void>) | undefined,
 ) {
-  if (gateway.gatewayClass !== "shared" || !check) return { assertTransfer: authority?.assertCurrent };
+  if (gateway.gatewayClass !== "shared" || !check || authority?.freshRuntimeStores) {
+    return { assertTransfer: authority?.assertCurrent };
+  }
   const assertAllowed = () => check(user.uid);
   return {
     assertAllowed,
@@ -66,14 +68,21 @@ function handoffGuard(
   };
 }
 
+type AgentStoreOwnershipTarget = {
+  gatewayClass: Gateway["gatewayClass"];
+  gatewayId: string;
+  agentStoreShardId?: string | null;
+  grantReadOnly?: true;
+};
+
 async function transferAgentStoreOwnership(
   transfer: (
     user: User,
-    target: { gatewayClass: Gateway["gatewayClass"]; gatewayId: string; agentStoreShardId?: string | null },
+    target: AgentStoreOwnershipTarget,
     assertCurrent?: () => Promise<void>,
   ) => Promise<void>,
   user: User,
-  target: { gatewayClass: Gateway["gatewayClass"]; gatewayId: string; agentStoreShardId?: string | null },
+  target: AgentStoreOwnershipTarget,
   assertTransfer?: () => Promise<void>,
 ): Promise<void> {
   try {
@@ -110,7 +119,7 @@ export function createMigrationAgentStorePreparer(deps: {
   assertSharedHandoffAllowed?(uid: string): Promise<void>;
   transferOwnership(
     user: User,
-    target: { gatewayClass: Gateway["gatewayClass"]; gatewayId: string; agentStoreShardId?: string | null },
+    target: AgentStoreOwnershipTarget,
     assertCurrent?: () => Promise<void>,
   ): Promise<void>;
 }): PrepareMigrationAgentStores {
@@ -129,15 +138,19 @@ export function createMigrationAgentStorePreparer(deps: {
     });
     await authority?.assertCurrent();
     const { assertAllowed, assertTransfer } = handoffGuard(gateway, user, authority, deps.assertSharedHandoffAllowed);
-    if (!authority?.freshRuntimeStores) await assertAllowed?.();
+    await assertAllowed?.();
     await deps.ensureCredentials(gatewayId);
     await verifyCredentialAuthority(deps, gateway, user, { gatewayId, slug, authority });
-    if (authority?.freshRuntimeStores) return;
     const explicitShard = resolvedGatewayCell.explicit || user.agentStoreShardId != null;
     await transferAgentStoreOwnership(
       deps.transferOwnership,
       user,
-      { gatewayClass: gateway.gatewayClass, gatewayId, ...(explicitShard ? { agentStoreShardId: shardId } : {}) },
+      {
+        gatewayClass: gateway.gatewayClass,
+        gatewayId,
+        ...(explicitShard ? { agentStoreShardId: shardId } : {}),
+        ...(authority?.freshRuntimeStores ? { grantReadOnly: true as const } : {}),
+      },
       assertTransfer,
     );
   };

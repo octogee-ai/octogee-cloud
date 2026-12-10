@@ -26,6 +26,16 @@ it("rejects a changed database owner or identity before inspecting history", asy
   expect(query).toHaveBeenCalledTimes(2);
 });
 
+it("checks USAGE privilege on source while still requiring ownership of target", async () => {
+  const { query, client } = fixture();
+  query.mockResolvedValueOnce({ rowCount: 1 }).mockResolvedValueOnce({ rowCount: 0 });
+  await expect(transferAgentTranscripts(client, source, target)).rejects.toThrow("identity");
+  expect(query).toHaveBeenCalledTimes(2);
+  expect(query.mock.calls[0]?.[0]).toContain("has_schema_privilege(current_user, n.nspname, 'USAGE')");
+  expect(query.mock.calls[0]?.[0]).not.toContain("n.nspowner = current_user::regrole");
+  expect(query.mock.calls[1]?.[0]).toContain("n.nspowner = current_user::regrole");
+});
+
 it("checks retained session windows for foreign keys before any insert", async () => {
   const { query, client } = fixture();
   query.mockResolvedValueOnce({ rowCount: 1 }).mockResolvedValueOnce({ rowCount: 1 })
