@@ -10,13 +10,15 @@ gateway in Docker, see [Getting started](getting-started.md).
 
 The cluster runs:
 
-- PostgreSQL, for platform state, Mattermost, Gitea and the agent stores;
+- PostgreSQL, for platform state, Mattermost, Gitea, the provisioning service
+  and the agent stores;
 - SeaweedFS, as the S3 blob store;
 - Mattermost, for chat;
 - Gitea, for git;
 - the fleet controller, with its Admin API;
 - the gateway edge;
 - the platform API;
+- the provisioning service, which creates each user's chat and git accounts;
 - the LLM broker, which holds the model provider keys;
 - a shared gateway, once you add one.
 
@@ -152,10 +154,11 @@ The script:
    images for your machine's architecture with a dedicated BuildKit builder,
    and pushes them to the local registry;
 6. generates every secret: database passwords, the secret store root key, the
-   S3 keys, the fleet signing keys, the operator key, and the Mattermost and
-   Gitea admin credentials, and stores each provider key you exported in a
-   Secret of its own;
-7. installs PostgreSQL and SeaweedFS, then the Helm chart in `charts/octogee`;
+   provisioning service's credential key, the S3 keys, the fleet signing keys,
+   the operator key, and the Mattermost and Gitea admin credentials, and stores
+   each provider key you exported in a Secret of its own;
+7. installs PostgreSQL and SeaweedFS, creates the provisioning service's
+   database, then installs the Helm chart in `charts/octogee`;
 8. points agents at models of a provider whose key it stores, described under
    [Agent models](#agent-models);
 9. creates the Mattermost admin, its access token and the `octogee` team, and

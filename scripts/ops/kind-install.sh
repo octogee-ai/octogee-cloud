@@ -61,7 +61,7 @@ case "$(uname -m)" in
 esac
 ISOLATED_SKIPPED=false
 if [[ -z "$IMAGES" ]]; then
-  IMAGES="glm-controller,octogee-api,llm-broker,gateway-edge,gateway-router,mattermost-callback-router,octogee-gateway"
+  IMAGES="glm-controller,octogee-api,llm-broker,gateway-edge,gateway-router,mattermost-callback-router,octogee-gateway,provisioning-service"
   if [[ "$PLATFORM" == linux/amd64 ]]; then IMAGES+=",octogee-gateway-builder"; else ISOLATED_SKIPPED=true; fi
 fi
 
@@ -173,26 +173,29 @@ record_digests() {
 
 image_values() {
   node --input-type=module - "$STATE/digests.json" "$IMAGE_PREFIX" \
-    "$(node -p "require('$ROOT/gateway/openclaw-tarball/current.json').sourceSha")" > "$STATE/images.yaml" <<'JS'
+    "$(node -p "require('$ROOT/gateway/openclaw-tarball/current.json').sourceSha")" "$NAMESPACE" > "$STATE/images.yaml" <<'JS'
 import { readFileSync } from "node:fs";
-const [file, prefix, openclaw] = process.argv.slice(2);
+const [file, prefix, openclaw, namespace] = process.argv.slice(2);
 const { sha, images } = JSON.parse(readFileSync(file, "utf8"));
 if (!/^[a-f0-9]{40}$/.test(sha ?? "")) throw new Error(`${file} names no source SHA; run up again without --skip-build`);
 const tag = sha.slice(0, 7);
-const required = ["glm-controller", "gateway-edge", "gateway-router", "mattermost-callback-router", "octogee-gateway"];
+const required = ["glm-controller", "gateway-edge", "gateway-router", "mattermost-callback-router", "octogee-gateway", "provisioning-service"];
 const missing = required.filter(name => !images[name]);
 if (missing.length) throw new Error(`No image was built or copied for ${missing.join(", ")}`);
 const image = name => ({ repository: `${prefix}${name}`, tag, digest: images[name] ?? `sha256:${"0".repeat(64)}` });
 const isolatedImage = images["octogee-gateway-builder"] ? "octogee-gateway-builder" : "octogee-gateway";
+const provisioningService = { url: `http://provisioning-service.${namespace}.svc.cluster.local:8080` };
 console.log(JSON.stringify({
   ...(images["vm-bridge"] ? { global: { computer: { bridge: { image: image("vm-bridge") } } } } : {}),
-  "octogee-api": { image: image("octogee-api"), ...(images["octogee-api"] ? {} : { replicas: 0 }) },
+  "octogee-api": { image: image("octogee-api"), provisioningService, ...(images["octogee-api"] ? {} : { replicas: 0 }) },
   llmBroker: images["llm-broker"] ? { image: image("llm-broker") } : { enabled: false },
   ...(images["npm-cache-proxy"] ? { npmCacheProxy: { image: image("npm-cache-proxy") } } : {}),
   "gateway-edge": { router: { image: image("gateway-router") } },
   mattermostCallbackRouter: { image: image("mattermost-callback-router") },
+  provisioningService: { enabled: true, replicas: 1, image: image("provisioning-service") },
   "glm-controller": {
     image: image("glm-controller"),
+    provisioningService,
     platformRelease: {
       sourceSha: sha,
       gatewayImageRepository: `${prefix}octogee-gateway`,
@@ -231,13 +234,14 @@ ensure_keypair() {
 }
 
 write_secrets() {
-  local postgres mattermost gitea migration runtime agent root access secret
+  local postgres mattermost gitea migration runtime agent provisioning root access secret
   postgres="$(secret_value postgres-password random_hex 16)"
   mattermost="$(secret_value mattermost-password random_hex 16)"
   gitea="$(secret_value gitea-password random_hex 16)"
   migration="$(secret_value platform-migration-password random_hex 16)"
   runtime="$(secret_value platform-runtime-password random_hex 16)"
   agent="$(secret_value agent-admin-password random_hex 16)"
+  provisioning="$(secret_value provisioning-service-password random_hex 16)"
   root="$(secret_value root-key openssl rand -base64 32)"
   access="$(secret_value s3-access-key random_hex 10)"
   secret="$(secret_value s3-secret-key random_hex 20)"
@@ -252,6 +256,11 @@ write_secrets() {
   apply_secret agent-store-postgres \
     --from-literal=admin-dsn="postgres://agent_admin:$agent@postgres.$NAMESPACE.svc.cluster.local:5432/octogee_agents?sslmode=disable" \
     --from-literal=client-dsn="postgres://agent_client@postgres.$NAMESPACE.svc.cluster.local:5432/octogee_agents?sslmode=disable"
+  apply_secret provisioning-service-postgres --from-literal=host=postgres --from-literal=port=5432 \
+    --from-literal=database=octogee_provisioning --from-literal=sslmode=disable \
+    --from-literal=user=provisioning_service --from-literal=password="$provisioning"
+  apply_secret provisioning-service-credential-key \
+    --from-literal=key="$(secret_value provisioning-service-credential-key openssl rand -base64 32)"
   apply_secret platform-root-key --from-literal=root-key="$root"
   apply_secret blob-store-s3 --from-literal=access-key-id="$access" --from-literal=secret-access-key="$secret" \
     --from-literal=s3.json="{\"identities\":[{\"name\":\"octogee\",\"credentials\":[{\"accessKey\":\"$access\",\"secretKey\":\"$secret\"}],\"actions\":[\"Admin\",\"Read\",\"Write\",\"List\",\"Tagging\"]}]}"
@@ -360,6 +369,13 @@ install_infrastructure() {
   for bucket in octogee-assets octogee-workspaces; do
     echo "s3.bucket.create -name $bucket" | k exec -i statefulset/seaweedfs -- weed shell >/dev/null
   done
+  k exec -i statefulset/postgres -- psql -U postgres -d postgres -X -v ON_ERROR_STOP=1 \
+    -v password="$(cat "$STATE/secrets/provisioning-service-password")" >/dev/null <<'SQL'
+SELECT format('CREATE ROLE provisioning_service LOGIN PASSWORD %L', :'password')
+WHERE NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'provisioning_service') \gexec
+SELECT 'CREATE DATABASE octogee_provisioning OWNER provisioning_service'
+WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = 'octogee_provisioning') \gexec
+SQL
 }
 
 install_chart() {
@@ -432,7 +448,8 @@ gitea_bootstrap() {
 }
 
 restart_platform() {
-  k rollout restart deployment/glm-controller deployment/octogee-api deployment/gateway-router >/dev/null
+  k rollout restart deployment/provisioning-service deployment/glm-controller deployment/octogee-api deployment/gateway-router >/dev/null
+  k rollout status deployment/provisioning-service --timeout=10m
   k rollout status deployment/glm-controller --timeout=10m
   k rollout status deployment/octogee-api --timeout=10m
   if k get deployment llm-broker >/dev/null 2>&1; then
