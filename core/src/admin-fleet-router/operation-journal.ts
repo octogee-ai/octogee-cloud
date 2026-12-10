@@ -14,8 +14,11 @@ import { respondToAdminFleetMutationError, type AdminFleetMutationRunner, type F
 import {
   DurableRebuildRollbackRefused,
   requestDurableRebuildRollback,
+  retargetParkedSharedRebuild,
   retryRolledBackSharedRebuild,
+  SharedRebuildRetargetRefused,
   SharedRebuildRetryRefused,
+  SHARED_REBUILD_RETARGET_MUTATION,
   SHARED_ROLLBACK_RETRY_MUTATION,
 } from "../durable-user-rebuild.js";
 import { FleetMutationIdempotencyError } from "../normal-fleet-mutation.js";
@@ -42,6 +45,7 @@ import {
 } from "./shared.js";
 
 const ERR_OPERATION_NOT_FOUND = "operation not found";
+const ERR_OPERATOR_IDENTITY_REQUIRED = "Authenticated operator identity is required";
 
 export const OPERATION_LOOKUP_MAX_IDS = 200;
 
@@ -311,7 +315,7 @@ function addDurableRebuildRollbackRoutes(router: Router, store: PlatformStateSto
   router.get(DURABLE_REBUILD_ROLLBACK_PATH, async (req, res, next) => {
     const operationId = req.params.id;
     res.set("Cache-Control", "no-store");
-    if (!(req as ActorRequest).uid) { res.status(403).json({ error: "Authenticated operator identity is required" }); return; }
+    if (!(req as ActorRequest).uid) { res.status(403).json({ error: ERR_OPERATOR_IDENTITY_REQUIRED }); return; }
     if (!rollbackOperationId(operationId)) { res.status(400).json({ error: "An exact durable rebuild operation ID is required" }); return; }
     try {
       const plan = await store.transaction({ label: "preview-durable-rebuild-rollback", readOnly: true }, tx =>
@@ -326,7 +330,7 @@ function addDurableRebuildRollbackRoutes(router: Router, store: PlatformStateSto
     const actor = (req as ActorRequest).uid;
     const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
     res.set("Cache-Control", "no-store");
-    if (!actor) { res.status(403).json({ error: "Authenticated operator identity is required" }); return; }
+    if (!actor) { res.status(403).json({ error: ERR_OPERATOR_IDENTITY_REQUIRED }); return; }
     const plan = rollbackOperationId(operationId) ? rollbackApproval(req.body?.plan, operationId) : null;
     if (!plan || !reason || reason.length > 500 || Object.keys(req.body).length !== 2) {
       res.status(400).json({ error: "An exact rollback plan and reason are required" }); return;
@@ -349,6 +353,69 @@ function addDurableRebuildRollbackRoutes(router: Router, store: PlatformStateSto
   });
 }
 
+function parseRetargetSharedRebuildBody(body: unknown): { toGatewayId: string; reason: string } | null {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) return null;
+  const keys = Object.keys(body);
+  if (keys.length !== 2 || !Object.hasOwn(body, "toGatewayId") || !Object.hasOwn(body, "reason")) return null;
+  const { toGatewayId, reason: rawReason } = body as Record<string, unknown>;
+  if (!isValidGatewayId(toGatewayId) || !toGatewayId.startsWith("shared-") || typeof rawReason !== "string") return null;
+  const reason = rawReason.trim();
+  if (!reason || reason.length > 500) return null;
+  return { toGatewayId, reason };
+}
+
+function addSharedRebuildRetargetRoute(router: Router, store: PlatformStateStore, mutate: AdminFleetMutationRunner): void {
+  router.post("/operations/:id/retarget-shared-rebuild", async (req, res, next) => {
+    const operationId = req.params.id as string;
+    const actor = (req as ActorRequest).uid;
+    res.set("Cache-Control", "no-store");
+    if (!actor) { res.status(403).json({ error: ERR_OPERATOR_IDENTITY_REQUIRED }); return; }
+    const parsed = parseRetargetSharedRebuildBody(req.body);
+    if (!parsed) {
+      res.status(400).json({ error: "A valid shared-* toGatewayId and reason (1-500 chars) are required with no extra fields" });
+      return;
+    }
+    const { toGatewayId, reason } = parsed;
+    try {
+      const plan = await store.transaction({ label: "preview-shared-rebuild-retarget", readOnly: true }, tx =>
+        retargetParkedSharedRebuild(tx, { operationId, toGatewayId, now: Date.now() }));
+      const result = await mutate({
+        req,
+        what: "retarget a parked automatic Shared rebuild",
+        why: reason,
+        target: {
+          operationId: plan.operationId,
+          uid: plan.uid,
+          fromGatewayId: plan.fromGatewayId,
+          oldTargetGatewayId: plan.oldTargetGatewayId,
+          toGatewayId: plan.toGatewayId,
+        },
+        preActionStatus: {
+          parkedAt: plan.parkedAt,
+          toGatewayId: plan.oldTargetGatewayId,
+          targetRelease: plan.oldTargetRelease,
+        },
+        mutation: { kind: SHARED_REBUILD_RETARGET_MUTATION, ...plan },
+        idempotencyScope: `${SHARED_REBUILD_RETARGET_MUTATION}:${operationId}:${plan.parkedAt}:${toGatewayId}`,
+        action: claim => store.transaction({ label: "admin-retarget-shared-rebuild" }, tx =>
+          retargetParkedSharedRebuild(tx, {
+            operationId,
+            toGatewayId,
+            now: Date.now(),
+            approval: { actor, reason, auditId: claim.auditId, expectedParkedAt: plan.parkedAt },
+          })),
+      });
+      res.status(202).json(result);
+    } catch (error) {
+      if (error instanceof SharedRebuildRetargetRefused) {
+        res.status(error.status).json({ error: error.message });
+        return;
+      }
+      respondToAdminFleetMutationError(error, req, res, next);
+    }
+  });
+}
+
 export function addAdminParkedOperationRoutes(
   router: Router,
   deps: FleetRouterDeps,
@@ -356,6 +423,7 @@ export function addAdminParkedOperationRoutes(
 ): void {
   const { store } = deps;
   addDurableRebuildRollbackRoutes(router, store, runAdminFleetMutation);
+  addSharedRebuildRetargetRoute(router, store, runAdminFleetMutation);
 
   router.get("/operations/parked", async (_req, res, next) => {
     try {
@@ -371,7 +439,7 @@ export function addAdminParkedOperationRoutes(
     const operationId = req.params.id as string;
     const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
     if (!reason) { res.status(400).json({ error: "a reason is required to retry a Shared rebuild" }); return; }
-    if (!(req as ActorRequest).uid) { res.status(403).json({ error: "Authenticated operator identity is required" }); return; }
+    if (!(req as ActorRequest).uid) { res.status(403).json({ error: ERR_OPERATOR_IDENTITY_REQUIRED }); return; }
     const witness = () => store.transaction({ label: "preview-shared-rebuild-retry", readOnly: true }, tx =>
       retryRolledBackSharedRebuild(tx, { operationId, now: Date.now() }));
     try {
@@ -405,7 +473,7 @@ export function addAdminParkedOperationRoutes(
       const reason = typeof req.body?.reason === "string" ? req.body.reason.trim() : "";
       if (reason.length === 0) { res.status(400).json({ error: "a reason is required to resume a parked operation" }); return; }
       const actor = (req as ActorRequest).uid;
-      if (!actor) { res.status(403).json({ error: "Authenticated operator identity is required" }); return; }
+      if (!actor) { res.status(403).json({ error: ERR_OPERATOR_IDENTITY_REQUIRED }); return; }
       const park = assertResumableParkedOperation(await store.journal.operations.get(operationId), operationId);
       const resumed = await runAdminFleetMutation({
         req, what: "resume a parked operation", why: reason,
