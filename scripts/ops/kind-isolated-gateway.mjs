@@ -11,6 +11,7 @@ import {
   parseArgs,
   pinModel,
   placeOnSharedGateway,
+  timedLog,
   waitFor,
   waitForUserMount,
 } from "./kind-agent-round-trip.mjs";
@@ -108,11 +109,31 @@ function blockerNote(deps, gatewayId) {
   }
 }
 
+function gatewayErrorTrace(deps, gatewayId) {
+  let reported = null;
+  const report = line => {
+    if (line === reported) return;
+    reported = line;
+    deps.log(redactSecrets(line));
+  };
+  return () => {
+    try {
+      const gateway = (deps.fleet(["gateway", "ls"]).gateways ?? []).find(entry => entry.gatewayId === gatewayId);
+      const message = gateway?.lastError?.message;
+      if (message) report(`${gatewayId} reports: ${message}`);
+    } catch (error) {
+      report(`${gatewayId}'s last error could not be read: ${error.message}`);
+    }
+  };
+}
+
 export async function waitForWorkspaceIdentities(deps, gatewayId, bootBeforePark = null) {
   let readFailure = null;
   let readFailuresInARow = 0;
+  const traceGatewayError = gatewayErrorTrace(deps, gatewayId);
   try {
     await waitFor(() => {
+      traceGatewayError();
       if (!deps.gatewayRunning(gatewayId)) {
         readFailuresInARow = 0;
         return false;
@@ -324,8 +345,11 @@ async function giveProject(deps, options, uid, name) {
   const slug = projectSlug(deps.clock.now(), name.toLowerCase());
   await api.post("/api/projects", { name, slug });
   const agentId = projectAgentId(options.user, slug);
-  await waitFor(() => deps.sql(PROJECT_AGENT_STORE_SQL, { uid, agent: agentId }).trim() === options.gateway,
-    { timeoutMs: PROJECT_TIMEOUT_MS, intervalMs: 10_000, label: `${agentId}'s store to be recorded on ${options.gateway}` }, deps.clock);
+  const traceGatewayError = gatewayErrorTrace(deps, options.gateway);
+  await waitFor(() => {
+    traceGatewayError();
+    return deps.sql(PROJECT_AGENT_STORE_SQL, { uid, agent: agentId }).trim() === options.gateway;
+  }, { timeoutMs: PROJECT_TIMEOUT_MS, intervalMs: 10_000, label: `${agentId}'s store to be recorded on ${options.gateway}` }, deps.clock);
   deps.log(`Gave ${options.user} project ${slug}; ${agentId} has a store on ${options.gateway}`);
   return { slug, agentId };
 }
@@ -451,7 +475,7 @@ export function isolatedDependencies(base, options) {
       "sh", "-c", script, "sh", ...args], { input });
   return {
     ...base,
-    log: line => console.log(`[isolated-gateway] ${line}`),
+    log: timedLog("isolated-gateway", base.clock),
     setSizingProfile: (name, profile) => {
       const file = join(base.scratch, `${name}.json`);
       writeFileSync(file, JSON.stringify(profile), { mode: 0o600 });

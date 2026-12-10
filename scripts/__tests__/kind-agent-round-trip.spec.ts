@@ -5,6 +5,7 @@ import {
   ledgerEvidence,
   parseArgs,
   run,
+  timedLog,
 } from "../ops/kind-agent-round-trip.mjs";
 
 const MODEL = "platform-openrouter/meta/muse-ember";
@@ -132,6 +133,23 @@ describe("kind agent round trip", () => {
       "no successful call to openrouter/meta/muse-ember for the user (recorded: openrouter/z-ai/glm-5.2 HTTP 200, openrouter/meta/muse-ember HTTP 503)."
         + " lin-coach replied: \"⚠️ The AI service is having trouble. Please try again in a moment.\"",
     );
+  });
+});
+
+describe("timedLog", () => {
+  it("stamps each line with the UTC time and the seconds since the line before it", () => {
+    let now = Date.UTC(2026, 11, 10, 17, 55, 51);
+    const lines: string[] = [];
+    const log = timedLog("isolated-gateway", { now: () => now }, (line: string) => lines.push(line));
+
+    log("Added user lin");
+    now += 506_400;
+    log("Gave lin project harbor");
+
+    expect(lines).toEqual([
+      "[isolated-gateway] 17:55:51Z +0s Added user lin",
+      "[isolated-gateway] 18:04:17Z +506s Gave lin project harbor",
+    ]);
   });
 });
 

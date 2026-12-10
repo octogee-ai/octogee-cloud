@@ -12,6 +12,7 @@ import {
   parseArgs,
   pinModel,
   placeOnSharedGateway,
+  timedLog,
   waitFor,
   waitForUserMount,
 } from "./kind-agent-round-trip.mjs";
@@ -180,7 +181,7 @@ export function upgradeDependencies(base, options) {
   const file = join(options.state, STATE_FILE);
   return {
     ...base,
-    log: line => console.log(`[upgrade] ${line}`),
+    log: timedLog("upgrade", base.clock),
     platformBuild: () => command("kubectl", [...kubectl, "get", "deployment", "glm-controller", "-o",
       'jsonpath={.spec.template.spec.containers[?(@.name=="glm-controller")].env[?(@.name=="BUILD_SHA")].value}']).trim(),
     saveState: state => writeFileSync(file, `${JSON.stringify(state, null, 2)}\n`, { mode: 0o600 }),
