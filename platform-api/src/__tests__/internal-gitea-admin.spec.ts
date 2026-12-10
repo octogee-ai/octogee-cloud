@@ -32,9 +32,9 @@ const mockHost = vi.hoisted(() => ({
   issueHttpToken: vi.fn(async (slug: string, opts: { gatewayId: string; scopes?: readonly string[] }) => {
     const scopeTag = (opts.scopes ?? ["write:repository"]).join(",");
     return {
-      username: `ws-${slug}`,
+      username: `gw-${slug}`,
       token: `tok-${opts.gatewayId}-${slug}-${scopeTag}`,
-      authorizationHeader: `Basic ${Buffer.from(`ws-${slug}:tok-${opts.gatewayId}-${slug}-${scopeTag}`, "utf8").toString("base64")}`,
+      authorizationHeader: `Basic ${Buffer.from(`gw-${slug}:tok-${opts.gatewayId}-${slug}-${scopeTag}`, "utf8").toString("base64")}`,
       remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
       expiresAt: Date.now() + 300_000,
     };
@@ -144,7 +144,7 @@ describe("internal gitea-admin routes (HTTP short-lived bearer auth + single pro
 
     expect(first.headers["cache-control"]).toBe("no-store");
     expect(first.body).toMatchObject({
-      username: "ws-acme",
+      username: "gw-acme",
       token: "tok-shared-blue-acme-write:repository",
       authorizationHeader: expect.stringMatching(/^Basic /),
       remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",

@@ -25,6 +25,10 @@ export function giteaUsername(slug: string): string {
   return `ws-${slug}`;
 }
 
+export function giteaGatewayUsername(slug: string): string {
+  return `gw-${slug}`;
+}
+
 export const GATEWAY_KEY_TITLE = "octogee-gateway";
 
 export function gatewayKeyOwnerId(gatewayId: string, podName: string): string {

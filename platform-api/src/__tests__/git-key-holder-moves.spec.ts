@@ -15,9 +15,9 @@ const mockHost = vi.hoisted(() => ({
   listKeys: vi.fn(async () => { throw new Error("SSH key listing must not be called"); }),
   releaseKey: vi.fn(async () => { throw new Error("SSH key release must not be called"); }),
   issueHttpToken: vi.fn(async (slug: string, opts: { gatewayId: string }) => ({
-    username: `ws-${slug}`,
+    username: `gw-${slug}`,
     token: `http-tok-${opts.gatewayId}-${slug}`,
-    authorizationHeader: `Basic ${Buffer.from(`ws-${slug}:http-tok-${opts.gatewayId}-${slug}`, "utf8").toString("base64")}`,
+    authorizationHeader: `Basic ${Buffer.from(`gw-${slug}:http-tok-${opts.gatewayId}-${slug}`, "utf8").toString("base64")}`,
     remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
     expiresAt: Date.now() + 300_000,
   })),

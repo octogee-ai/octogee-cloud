@@ -62,6 +62,7 @@ describe("user suspension sign-in wiring", () => {
       ["PUT", "https://mm.example.test/api/v4/users/mm-ada/active", "Bearer mm-token"],
       ["POST", "https://mm.example.test/api/v4/users/mm-ada/sessions/revoke/all", "Bearer mm-token"],
       ["PATCH", "https://git.example.test/api/v1/admin/users/ws-ada", "token git-token"],
+      ["PATCH", "https://git.example.test/api/v1/admin/users/gw-ada", "token git-token"],
     ]);
   });
 });
