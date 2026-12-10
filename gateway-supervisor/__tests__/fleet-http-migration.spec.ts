@@ -2980,6 +2980,78 @@ describe("queued-rsync migration control handlers", () => {
     expect(args.some((arg) => arg.includes(".octogee-migration-activation"))).toBe(false);
   });
 
+  it("createPushRsyncStateHandler returns 200 without spawning rsync when mode=keys has no export paths", async () => {
+    const adapter = mkAdapter({
+      listExportPaths: vi.fn(async () => [
+        { cwd: "/state", path: "agents/octogee-chris-coach" },
+        { cwd: "/openclaw", path: "customers/chris" },
+      ]),
+    });
+    const body: PushRsyncStateRequestBody = {
+      migrationId: "mig-keys-empty",
+      slug: "chris",
+      rpcPhase: "push-rsync-state",
+      mode: "keys",
+      targetHost: TARGET_POD_IP,
+      targetPort: 30873,
+      targetCertificatePem: TARGET_CERTIFICATE_PEM,
+      transferUser: "migration",
+      transferKey: "b".repeat(64),
+      includeActivationManifest: false,
+    };
+    const handler = createPushRsyncStateHandler(mkDeps({ adapter }));
+    const response = mkResponse();
+
+    await handler(
+      mkRequest(body, { signature: signForPod(body.migrationId, JSON.stringify(body)) }),
+      response.res,
+      vi.fn(),
+    );
+
+    expect(response.getStatus()).toBe(200);
+    expect(response.getBody()).toEqual({
+      migrationId: "mig-keys-empty",
+      slug: "chris",
+      imported: true,
+    });
+    expect(spawnMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["pre", "final"] as const)(
+    "createPushRsyncStateHandler still returns 404 no export paths when mode=%s has no export paths",
+    async (mode) => {
+      const adapter = mkAdapter({
+        listExportPaths: vi.fn(async () => []),
+      });
+      const body: PushRsyncStateRequestBody = {
+        migrationId: `mig-${mode}-empty`,
+        slug: "chris",
+        rpcPhase: "push-rsync-state",
+        mode,
+        targetHost: TARGET_POD_IP,
+        targetPort: 30873,
+        targetCertificatePem: TARGET_CERTIFICATE_PEM,
+        transferUser: "migration",
+        transferKey: "b".repeat(64),
+      };
+      const handler = createPushRsyncStateHandler(mkDeps({ adapter }));
+      const response = mkResponse();
+
+      await handler(
+        mkRequest(body, { signature: signForPod(body.migrationId, JSON.stringify(body)) }),
+        response.res,
+        vi.fn(),
+      );
+
+      expect(response.getStatus()).toBe(404);
+      expect(response.getBody()).toEqual({
+        error: "no export paths",
+        message: "nothing to push for slug=chris",
+      });
+      expect(spawnMock).not.toHaveBeenCalled();
+    },
+  );
+
   it("rejects a configured user transfer on a nonmatching gateway", async () => {
     stubUserClaim("alice");
     const body: PrepareRsyncImportRequestBody = {

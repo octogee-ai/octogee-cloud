@@ -346,6 +346,39 @@ describe("advanceUserMigrationV2", () => {
     expect(client.transferState).toHaveBeenCalledTimes(2);
   });
 
+  it.each([
+    [
+      "MigrationRpcError",
+      new MigrationRpcError("/push-rsync-state/source: 404", {
+        status: 404,
+        details: { error: "no export paths", message: "nothing to push for slug=alice" },
+      }),
+    ],
+    [
+      "HTTP push error",
+      new Error('/push-rsync-state/source: 404 {"error":"no export paths","message":"nothing to push for slug=alice"}'),
+    ],
+  ])("advances initialized past keys-sync-state when source has no SSH keys (%s)", async (_label, emptyError) => {
+    const d = deps();
+    const client = d.client as unknown as Record<string, ReturnType<typeof vi.fn>>;
+    client.transferState.mockRejectedValueOnce(emptyError);
+
+    const next = await advanceUserMigrationV2(state("initialized"), d);
+
+    expect(next.phase).toBe("keysSynced");
+    expect(client.transferState).toHaveBeenCalledWith(expect.objectContaining({ mode: "keys" }));
+  });
+
+  it("still fails pre-sync-state when source returns 404 no export paths", async () => {
+    const d = deps();
+    const client = d.client as unknown as Record<string, ReturnType<typeof vi.fn>>;
+    client.transferState.mockRejectedValueOnce(
+      new Error('/push-rsync-state/source: 404 {"error":"no export paths","message":"nothing to push for slug=alice"}'),
+    );
+
+    await expect(advanceUserMigrationV2(state("keysSynced"), d)).rejects.toThrow(/no export paths/u);
+  });
+
   it("drives the abort path: unmount target, restore source serving", async () => {
     const d = deps();
     let current = state("abortIntent");
@@ -739,6 +772,61 @@ describe("runUserMigrationV2 and restoreScheduleTransfer", () => {
     expect(h.client.unmount).toHaveBeenCalledWith({ migrationId: "m1", gatewayId: "shared-b", slug: "alice" });
     expect(h.client.resume).toHaveBeenCalledWith({ migrationId: "m1", gatewayId: "shared-a", slug: "alice" });
     expect(h.deps.setAssignmentState).toHaveBeenCalledWith({ gatewayId: "shared-a", uid: "uid-1", state: "serving" });
+  });
+
+  it("treats 404 no export paths on keys-sync-state as a clean no-op in both fresh and forward-recovery runs", async () => {
+    const emptyKeysError = () => new Error(
+      '/push-rsync-state/shared-a: 404 {"error":"no export paths","message":"nothing to push for slug=alice"}',
+    );
+    const fresh = runHarness();
+    vi.mocked(fresh.client.transferState).mockImplementation(async ({ mode, slug }) => {
+      if (mode === "keys") throw emptyKeysError();
+      return { migrationId: "m1", slug, imported: true };
+    });
+
+    await expect(runUserMigrationV2(fresh.input, fresh.deps)).resolves.toEqual({
+      success: true, finalPhase: "complete", rolledBack: false,
+    });
+
+    const recovery = runHarness();
+    vi.mocked(recovery.client.transferState).mockImplementation(async ({ mode, slug }) => {
+      if (mode === "keys") throw emptyKeysError();
+      return { migrationId: "m1", slug, imported: true };
+    });
+
+    await expect(runUserMigrationV2({
+      ...recovery.input,
+      resumeForwardRecovery: { sourceSystemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT },
+    }, recovery.deps)).resolves.toEqual({
+      success: true, finalPhase: "complete", rolledBack: false,
+    });
+  });
+
+  it("still fails keys-sync-state on other 404 errors and fails pre-sync-state on 404 no export paths", async () => {
+    const otherKeys404 = runHarness();
+    vi.mocked(otherKeys404.client.transferState).mockImplementationOnce(async () => {
+      throw new Error('/push-rsync-state/shared-a: 404 {"error":"rsync import session not found"}');
+    });
+
+    await expect(runUserMigrationV2(otherKeys404.input, otherKeys404.deps)).resolves.toMatchObject({
+      success: false,
+      finalPhase: "initialized",
+      errorAt: { phase: "initialized", error: expect.stringContaining("rsync import session not found") },
+    });
+
+    const emptyPre = runHarness();
+    vi.mocked(emptyPre.client.transferState).mockImplementation(async ({ mode, slug }) => {
+      if (mode === "pre") {
+        throw new Error('/push-rsync-state/shared-a: 404 {"error":"no export paths","message":"nothing to push for slug=alice"}');
+      }
+      return { migrationId: "m1", slug, imported: true };
+    });
+
+    await expect(runUserMigrationV2(emptyPre.input, emptyPre.deps)).resolves.toMatchObject({
+      success: false,
+      rolledBack: true,
+      errorAt: { phase: "keysSynced", error: expect.stringContaining("no export paths") },
+    });
   });
 
   it("restores schedules, attributes failures, and gates completion on custody release", async () => {

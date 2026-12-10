@@ -206,6 +206,25 @@ export class MigrationTransportError extends Error {
   }
 }
 
+export function isNoExportPathsError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const record = error as { status?: unknown; details?: unknown; body?: unknown };
+  if (record.status === 404) {
+    const payload = record.details ?? record.body;
+    return typeof payload === "object" && payload !== null && (payload as { error?: unknown }).error === "no export paths";
+  }
+  if (!(error instanceof Error)) return false;
+  const marker = ": 404 {";
+  const markerIndex = error.message.indexOf(marker);
+  if (markerIndex === -1) return false;
+  try {
+    const parsed = JSON.parse(error.message.slice(markerIndex + marker.length - 1)) as unknown;
+    return typeof parsed === "object" && parsed !== null && (parsed as { error?: unknown }).error === "no export paths";
+  } catch {
+    return false;
+  }
+}
+
 export function isDefinitiveConfigRpcRejection(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const rpc = error as { status?: unknown };
@@ -644,7 +663,7 @@ export function createMigrationClient(deps: MigrationClientDeps): MigrationClien
       });
       if (!response.ok) {
         const error = await migrationRpcError(path, response);
-        if (error.status === 404 && (error.details as { error?: unknown }).error === "no export paths") return [];
+        if (isNoExportPathsError(error)) return [];
         throw error;
       }
       const result = await readSignedJsonResponse<ExportPathsResponse>(response, path);

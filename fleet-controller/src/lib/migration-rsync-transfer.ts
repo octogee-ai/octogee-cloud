@@ -16,7 +16,7 @@ import {
 } from "@octogee/shared/types/fleet-controller";
 import { isUserActivateOperationIdFor } from "@octogee/shared/types/isolated-operation-ids";
 import type { MigrationSyncMode } from "@octogee/core/fleet-migration";
-import type { MigrationClient, TransferImportResponse } from "@octogee/core/fleet-migration-client";
+import { isNoExportPathsError, type MigrationClient, type TransferImportResponse } from "@octogee/core/fleet-migration-client";
 import { gatewayScopedJobId, sendSignedFleetHttpWithLegacyFallback } from "@octogee/core/fleet-signature";
 import { withLogContext } from "@octogee/shared/server/service-logger";
 
@@ -750,13 +750,25 @@ export function createRsyncMigrationTransfer(
         includeActivationManifest: input.includeActivationManifest,
         ...buildAnchorPayload(anchorRequested, input.workspaceAnchorCommit, input.workspaceAnchorProjectCommits),
       };
-      const pushed = await measure("source-export-and-transfer", input.fromGatewayId, () => control<TransferImportResponse>({
-        transportId: fromTransportId,
-        gatewayId: input.fromGatewayId,
-        pathSuffix: "/push-rsync-state",
-        migrationId: input.migrationId,
-        body: pushBody,
-      }));
+      const pushed = await measure("source-export-and-transfer", input.fromGatewayId, async () => {
+        try {
+          return await control<TransferImportResponse>({
+            transportId: fromTransportId,
+            gatewayId: input.fromGatewayId,
+            pathSuffix: "/push-rsync-state",
+            migrationId: input.migrationId,
+            body: pushBody,
+          });
+        } catch (error) {
+          if (mode === "keys" && isNoExportPathsError(error)) {
+            log(
+              `[migration-rsync] task=${claimed.taskId} mode=keys migrationId=${input.migrationId} slug=${input.slug} source=${input.fromGatewayId} reported no export paths — continuing without SSH keys`,
+            );
+            return { migrationId: input.migrationId, slug: input.slug, imported: true };
+          }
+          throw error;
+        }
+      });
       const finishAnchorOnly = pushedAnchorMatchesRequest(anchorRequested, input, pushed);
       await assertTransferClaim(deps.store, claimed);
       if (mode === "final" && deps.prepareAgentStores) {

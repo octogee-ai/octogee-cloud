@@ -22,6 +22,7 @@ import {
 import { assertSameAgentStoreCell, isCrossCellMigrationError } from "@octogee/shared/types/agent-store-cells";
 import {
   isDefinitiveConfigRpcRejection,
+  isNoExportPathsError,
   MigrationDrainPendingError,
   MigrationRpcError,
   MigrationTransportError,
@@ -408,6 +409,21 @@ async function transferFinalWithAnchorFallback(
   }
 }
 
+async function transferKeysAllowEmpty(
+  client: MigrationClient,
+  request: Omit<Parameters<MigrationClient["transferState"]>[0], "mode">,
+  log: (message: string) => void,
+): Promise<void> {
+  try {
+    await client.transferState({ ...request, mode: "keys" });
+  } catch (error) {
+    if (!isNoExportPathsError(error)) throw error;
+    log(
+      `[user-migration-v2] keys-sync-state skipped: source ${request.fromGatewayId} has no SSH key export paths migrationId=${request.migrationId} slug=${request.slug}`,
+    );
+  }
+}
+
 async function advancePreparation(
   state: UserMigrationV2ExecutionState,
   deps: UserMigrationV2Deps,
@@ -415,16 +431,15 @@ async function advancePreparation(
   switch (state.phase) {
     case "initialized":
       await deps.setMigrationPhase?.("preparing");
-      await deps.client.transferState({
+      await transferKeysAllowEmpty(deps.client, {
         migrationId: state.migrationId,
         fromGatewayId: state.sourceGatewayId,
         fromTransportId: state.sourceGatewayId,
         toGatewayId: state.targetGatewayId,
         toTransportId: state.targetGatewayId,
         slug: state.slug,
-        mode: "keys",
         includeActivationManifest: false,
-      });
+      }, deps.log);
       return { ...state, phase: "keysSynced" };
     case "keysSynced":
       await deps.client.transferState({
@@ -1057,15 +1072,14 @@ async function resyncForwardRecoveryKeys(execution: UnifiedExecution): Promise<U
   return runUnifiedStep(execution, "keys-sync-state", execution.phase, async () => {
     const clock = deps.now ?? Date.now;
     const startedAt = clock();
-    await deps.client.transferState({
+    await transferKeysAllowEmpty(deps.client, {
       migrationId: input.migrationId,
       fromGatewayId: input.fromGatewayId,
       toGatewayId: input.toGatewayId,
       slug: input.slug,
-      mode: "keys",
       includeActivationManifest: false,
       projectCheckoutScope: input.projectCheckoutScope,
-    });
+    }, deps.log);
     return { transferAndImportMs: clock() - startedAt };
   });
 }
@@ -1235,15 +1249,14 @@ async function runNextUnifiedPhase(execution: UnifiedExecution): Promise<UserMig
       return runUnifiedStep(execution, "keys-sync-state", "keysSynced", async () => {
         await deps.setMigrationPhase?.("preparing");
         const startedAt = clock();
-        await deps.client.transferState({
+        await transferKeysAllowEmpty(deps.client, {
           migrationId: input.migrationId,
           fromGatewayId: input.fromGatewayId,
           toGatewayId: input.toGatewayId,
           slug: input.slug,
-          mode: "keys",
           includeActivationManifest: false,
           projectCheckoutScope: input.projectCheckoutScope,
-        });
+        }, deps.log);
         return { transferAndImportMs: clock() - startedAt };
       });
     case "keysSynced":

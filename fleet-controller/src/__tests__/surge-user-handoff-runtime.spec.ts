@@ -834,6 +834,48 @@ describe("surge handoff direct pod transport", () => {
     ]);
   });
 
+  it("continues surge transfer when an older source returns 404 no export paths for mode=keys", async () => {
+    const calls: SurgeTransportCall[] = [];
+    const fetch = vi.fn(async (input: FetchInput, init?: RequestInit) => {
+      const url = String(input);
+      const body = init?.body ? JSON.parse(String(init.body)) as Record<string, unknown> : undefined;
+      calls.push({ url, body });
+      if (url.includes("/prepare-rsync-import/")) {
+        return new Response(JSON.stringify({ port: 30873, host: "0.0.0.0", module: "octogee-import", certificatePem: TARGET_CERTIFICATE_PEM }));
+      }
+      if (url.includes("/push-rsync-state/") && body?.mode === "keys") {
+        return new Response(JSON.stringify({ error: "no export paths", message: "nothing to push for slug=alice" }), { status: 404 });
+      }
+      return new Response(JSON.stringify({ imported: true }));
+    }) as unknown as typeof globalThis.fetch;
+    const transport = createSurgePodTransport({
+      privateKey: FLEET_KEY_PAIR.privateKey,
+      fetch,
+      request: requestThroughFetch(fetch),
+      randomKey: () => "transfer-key",
+      log: vi.fn(),
+    });
+
+    await expect(transport.transfer({
+      gatewayId: "default",
+      slug: "alice",
+      operationId: "surge-default-new",
+      sourcePod: source,
+      targetPod: target,
+      loadStrategy: "standard",
+      configTransferMode: "activation-manifest",
+    })).resolves.toBeUndefined();
+
+    expect(calls.map((call) => [call.url, call.body?.mode, call.body?.rpcPhase])).toEqual([
+      ["http://10.0.0.2:3003/prepare-rsync-import/default", "keys", "prepare-rsync-import"],
+      ["http://10.0.0.1:3003/push-rsync-state/default", "keys", "push-rsync-state"],
+      ["http://10.0.0.2:3003/finish-rsync-import/default", "keys", "finish-rsync-import"],
+      ["http://10.0.0.2:3003/prepare-rsync-import/default", "final", "prepare-rsync-import"],
+      ["http://10.0.0.1:3003/push-rsync-state/default", "final", "push-rsync-state"],
+      ["http://10.0.0.2:3003/finish-rsync-import/default", "final", "finish-rsync-import"],
+    ]);
+  });
+
   it("retries signed target cleanup once after a structured config hash race", async () => {
     let attempts = 0;
     const log = vi.fn();
