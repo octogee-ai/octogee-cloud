@@ -72,6 +72,8 @@ jobs:
           pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
         run: pnpm install --frozen-lockfile
       - name: Audit workspace dependencies
+        env:
+          pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
         run: pnpm audit --audit-level=moderate
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
         if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
@@ -81,6 +83,8 @@ jobs:
           restore-keys: |
             eslint-${{ runner.os }}-node24-${{ hashFiles('pnpm-lock.yaml', '**/eslint.config.*') }}-
       - name: Lint
+        env:
+          pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
         run: pnpm run lint --cache --cache-strategy content --cache-location "$RUNNER_TEMP/eslint-cache"
 
   packages:
@@ -148,6 +152,7 @@ jobs:
       - name: Typecheck and test
         env:
           PACKAGE_CHECK: ${{ matrix.name }}
+          pnpm_config_store_dir: ${{ runner.temp }}/pnpm-store
           OCTOGEE_CI_NATIVE_CACHE_DIR: ${{ matrix.name == 'core' && format('{0}/openclaw-native-cache', runner.temp) || '' }}
         run: node scripts/ci/check-packages.mjs --run "$PACKAGE_CHECK"
 
