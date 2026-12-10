@@ -91,6 +91,15 @@ export function ledgerEvidence(rows, expected, caller = "the user") {
   };
 }
 
+export function timedLog(prefix, clock, write = console.log) {
+  let previous = clock.now();
+  return line => {
+    const now = clock.now();
+    write(`[${prefix}] ${new Date(now).toISOString().slice(11, 19)}Z +${Math.round((now - previous) / 1000)}s ${line}`);
+    previous = now;
+  };
+}
+
 export async function waitFor(check, { timeoutMs, intervalMs, label }, clock) {
   const deadline = clock.now() + timeoutMs;
   for (;;) {
@@ -297,11 +306,12 @@ export async function kindDependencies(options) {
     const fleetConfig = join(scratch, "fleet-config.json");
     writeFileSync(fleetConfig, JSON.stringify(config), { mode: 0o600 });
     const fleetEnv = { ...process.env, OCTOGEE_FLEET_CONFIG: fleetConfig };
+    const clock = { now: () => Date.now(), sleep: ms => new Promise(done => setTimeout(done, ms)) };
     return {
       close,
       scratch,
-      log: line => console.log(`[agent-round-trip] ${line}`),
-      clock: { now: () => Date.now(), sleep: ms => new Promise(done => setTimeout(done, ms)) },
+      log: timedLog("agent-round-trip", clock),
+      clock,
       fleet: args => fleetJson(args, command(options.fleet, ["--env=kind", ...args, "--format=json"], { env: fleetEnv })),
       sql: (sql, variables) => command("kubectl", [...kubectl, "exec", "-i", "statefulset/postgres", "--",
         "psql", "-U", "postgres", "-d", "octogee_platform", "-X", "-A", "-t", "-v", "ON_ERROR_STOP=1",

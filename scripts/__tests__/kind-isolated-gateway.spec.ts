@@ -473,6 +473,16 @@ describe("kind isolated gateway smoke", () => {
     );
   });
 
+  it("prints what a gateway reports while the smoke waits on it, once per message and without its secrets", async () => {
+    const { deps } = cluster({ identityReadyAfterBoot: false, lastError: "project checkout still absent after 2 converge(s): harbor0 token=gitea-token-9a8b7c" });
+    const lines: string[] = [];
+
+    await expect(run({ ...deps, log: (line: string) => lines.push(line) }, options)).rejects.toThrow("Timed out after 900s");
+
+    expect(lines.filter(line => line.startsWith(`${ISOLATED} reports: `)))
+      .toEqual([`${ISOLATED} reports: project checkout still absent after 2 converge(s): harbor0 token=[redacted]`]);
+  });
+
   it("adds the pod's status, its events, the network policies that select it and the gateway log's redacted tail to a failure", async () => {
     const pod = {
       metadata: { name: `octogee-gateway-${ISOLATED}-b7db69b87-lbr56`, labels: { app: "octogee-gateway", "gateway-instance": ISOLATED } },
