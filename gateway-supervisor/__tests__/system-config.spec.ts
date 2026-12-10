@@ -43,6 +43,7 @@ import { withUserClaim } from "./helpers/user-claim.js";
 import { applyAgentStoreDatabasePatch } from "../entrypoints/pre-boot-config.js";
 
 vi.mock("../lib/git.js", () => ({
+  giteaHttpRemoteUrl: vi.fn((org: string, repo: string) => `http://gitea-http.octogee.svc.cluster.local:3000/${org}/${repo}.git`),
   userSshKeyPath: vi.fn((slug: string) => `/tmp/customer-keys/${slug}/id_ed25519`),
   generateUserSshKey: vi.fn(() => "ssh-ed25519 AAA octogee-acme@gateway"),
   gitExec: vi.fn(() => "ok"),
@@ -101,8 +102,8 @@ describe("system_config restore", () => {
     expect(readDurableSystemConfigHeadForSlug("alice", { openclawDir })).toBe(acceptedCommit);
     expect(gitExec).toHaveBeenCalledWith(
       openclawDir,
-      ["ls-remote", "git@gitea:alice/system_config.git", "refs/heads/main"],
-      "/tmp/customer-keys/alice/id_ed25519",
+      ["ls-remote", "http://gitea-http.octogee.svc.cluster.local:3000/alice/system_config.git", "refs/heads/main"],
+      "",
     );
   });
 
@@ -193,7 +194,7 @@ describe("system_config restore", () => {
       restored: true,
       configPath: path.join(repoDir, "openclaw.json"),
     });
-    expect(brokeredGitHost.registerKey).toHaveBeenCalledWith("acme", "ssh-ed25519 AAA octogee-acme@gateway");
+    expect(brokeredGitHost.registerKey).not.toHaveBeenCalled();
     expect(brokeredGitHost.ensureOwner).toHaveBeenCalledWith("acme");
     expect(brokeredGitHost.ensureRepo).toHaveBeenCalledWith("acme", { kind: "system-config" });
     expect(setRepoSshCommand).toHaveBeenCalledWith(repoDir, "acme");
@@ -660,7 +661,6 @@ describe("system_config restore", () => {
     expect(gitExec).not.toHaveBeenCalledWith(
       repoDir,
       ["push", "-u", "origin", "main"],
-      "/tmp/customer-keys/acme/id_ed25519",
     );
   });
 
@@ -709,8 +709,8 @@ describe("system_config restore", () => {
       log: () => {},
     });
 
-    expect(gitExec).toHaveBeenCalledWith(repoDir, ["fetch", "origin", "main"], "/tmp/customer-keys/acme/id_ed25519");
-    expect(gitExec).toHaveBeenCalledWith(repoDir, ["merge", "--ff-only", "origin/main"], "/tmp/customer-keys/acme/id_ed25519");
+    expect(gitExec).toHaveBeenCalledWith(repoDir, ["fetch", "origin", "main"]);
+    expect(gitExec).toHaveBeenCalledWith(repoDir, ["merge", "--ff-only", "origin/main"]);
   });
 
   it.each([
@@ -739,7 +739,7 @@ describe("system_config restore", () => {
       env: withUserClaim({ GATEWAY_CLASS: "isolated", API_PUBLIC_URL: "https://api.example.com" }, "acme") });
     expect(result.restored).toBe(restored);
     if (restored) {
-      expect(gitExec).toHaveBeenCalledWith(repoDir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "openclaw.json", ".octogee.json"], "/tmp/customer-keys/acme/id_ed25519");
+      expect(gitExec).toHaveBeenCalledWith(repoDir, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "openclaw.json", ".octogee.json"]);
       expect(JSON.parse(fs.readFileSync(path.join(repoDir, "openclaw.json"), "utf8"))).toHaveProperty("accepted", true);
     } else expect(cleared).toBe(false);
   });

@@ -3,6 +3,12 @@ import {
   COMPUTER_HOME_RESTORE_METADATA_KEY,
   ComputeOperationError,
   createGatewayVmClient,
+  warmStandbyInsertBody,
+  warmVmPoolSize,
+  WARM_CLAIMED_KEY,
+  WARM_POOL_CLAIMED_VALUE,
+  WARM_POOL_LABEL_KEY,
+  WARM_POOL_STANDBY_VALUE,
   ephemeralComputeWriterExcluded,
   instanceInsertBody,
   type ComputeRequest,
@@ -1061,5 +1067,332 @@ describe("verifyBootReplacement", () => {
   ])("refuses an incomplete or conflicting provider history %#", async data => {
     const compute = fakeCompute(() => ({ status: 200, data }));
     await expect(clientWith(compute.request).client.verifyBootReplacement(window)).resolves.toBe(false);
+  });
+});
+
+describe("warm standby GCE VM pool claiming", () => {
+  it("defaults OCTOGEE_WARM_VM_POOL_SIZE to 0 and parses valid non-negative integers", () => {
+    expect(warmVmPoolSize({})).toBe(0);
+    expect(warmVmPoolSize({ OCTOGEE_WARM_VM_POOL_SIZE: "" })).toBe(0);
+    expect(warmVmPoolSize({ OCTOGEE_WARM_VM_POOL_SIZE: "-2" })).toBe(0);
+    expect(warmVmPoolSize({ OCTOGEE_WARM_VM_POOL_SIZE: "abc" })).toBe(0);
+    expect(warmVmPoolSize({ OCTOGEE_WARM_VM_POOL_SIZE: "3" })).toBe(3);
+  });
+
+  it("builds a boot-only warm standby VM body with standby labels and unbound metadata", () => {
+    const body = warmStandbyInsertBody("octogee-test", {
+      instanceName: "octogee-warm-dev-1",
+      zones: ["us-west1-b"],
+      machineType: "e2-standard-4",
+      imageFamily: "octogee-computer",
+      diskSizeGb: 50,
+      bootDiskType: "pd-ssd",
+      provisioningModel: "SPOT",
+      desktop: "omarchy",
+      serviceAccountEmail: "gw@octogee-test.iam.gserviceaccount.com",
+      subnetwork: "regions/us-west1/subnetworks/default",
+      environment: "dev",
+      gatewayImage: "ghcr.io/octogee/gateway@sha256:" + "a".repeat(64),
+    }, "us-west1-b", "SPOT", { name: "vm-image-a", id: "111" });
+
+    expect(body.disks).toHaveLength(1);
+    expect(body.labels).toEqual({
+      [WARM_POOL_LABEL_KEY]: WARM_POOL_STANDBY_VALUE,
+      [WARM_CLAIMED_KEY]: "false",
+      "octogee-environment": "dev",
+      purpose: "octogee-computer",
+    });
+    const meta = Object.fromEntries((body.metadata as { items: Array<{ key: string; value: string }> }).items.map((item) => [item.key, item.value]));
+    expect(meta).toEqual({
+      [WARM_CLAIMED_KEY]: "false",
+      "octogee-environment": "dev",
+      "octogee-computer-desktop": "omarchy",
+      "gateway-image": "ghcr.io/octogee/gateway@sha256:" + "a".repeat(64),
+    });
+    expect(meta["gateway-id"]).toBeUndefined();
+    expect(meta["octogee-api-url"]).toBeUndefined();
+    expect(meta["octogee-owner-uid"]).toBeUndefined();
+  });
+
+  it("claims an unclaimed warm VM via optimistic setMetadata fingerprint CAS, attaches home disk before publishing gateway-id, and prevents dual claims", async () => {
+    type StoredVm = {
+      name: string;
+      zone: string;
+      id: string;
+      status: string;
+      machineType: string;
+      labels: Record<string, string>;
+      labelFingerprint: string;
+      metadata: { fingerprint: string; items: Array<{ key: string; value: string }> };
+      disks: Array<{ boot?: boolean; source?: string; deviceName?: string; autoDelete?: boolean }>;
+      networkInterfaces: Array<{ networkIP: string }>;
+      scheduling: { provisioningModel: string };
+      serviceAccounts: Array<{ email: string; scopes: string[] }>;
+    };
+    const vms = new Map<string, StoredVm>([
+      ["warm-1", {
+        name: "warm-1",
+        zone: "projects/octogee-test/zones/us-west1-b",
+        id: "9001",
+        status: "RUNNING",
+        machineType: "zones/us-west1-b/machineTypes/e2-standard-4",
+        labels: {
+          [WARM_POOL_LABEL_KEY]: WARM_POOL_STANDBY_VALUE,
+          [WARM_CLAIMED_KEY]: "false",
+          "octogee-environment": "dev",
+          purpose: "octogee-computer",
+        },
+        labelFingerprint: "lfp-1",
+        metadata: {
+          fingerprint: "mfp-1",
+          items: [
+            { key: WARM_CLAIMED_KEY, value: "false" },
+            { key: "octogee-environment", value: "dev" },
+            { key: "octogee-computer-desktop", value: "omarchy" },
+            { key: "gateway-image", value: "ghcr.io/octogee/gateway@sha256:" + "a".repeat(64) },
+          ],
+        },
+        disks: [{ boot: true, autoDelete: true, source: "projects/octogee-test/zones/us-west1-b/disks/warm-1" }],
+        networkInterfaces: [{ networkIP: "10.10.0.5" }],
+        scheduling: { provisioningModel: "SPOT" },
+        serviceAccounts: [{ email: "gw@octogee-test.iam.gserviceaccount.com", scopes: [
+          "https://www.googleapis.com/auth/cloud-platform",
+          "https://www.googleapis.com/auth/userinfo.email",
+        ] }],
+      }],
+    ]);
+    const events: string[] = [];
+    let fpSeq = 1;
+    const request: ComputeRequest = vi.fn(async ({ url, method, body }) => {
+      if (method === "GET" && url.includes("/aggregated/instances")) {
+        return { status: 200, data: { items: { "zones/us-west1-b": { instances: [...vms.values()].map((v) => structuredClone(v)) } } } };
+      }
+      if (method === "GET" && /\/instances\/([^/?]+)$/.test(url)) {
+        const name = url.split("/").at(-1)!;
+        const found = vms.get(name);
+        if (!found) throw Object.assign(new Error("not found"), { code: 404 });
+        return { status: 200, data: structuredClone(found) };
+      }
+      if (method === "POST" && url.endsWith("/setMetadata")) {
+        const name = url.split("/").at(-2)!;
+        const target = vms.get(name)!;
+        const payload = body as { fingerprint: string; items: Array<{ key: string; value: string }> };
+        if (payload.fingerprint !== target.metadata.fingerprint) {
+          events.push(`setMetadata:412:${payload.fingerprint}`);
+          throw Object.assign(new Error("Precondition Failed"), { code: 412 });
+        }
+        const meta = Object.fromEntries(payload.items.map((item) => [item.key, item.value]));
+        events.push(`setMetadata:ok:claimed=${meta[WARM_CLAIMED_KEY]}:gw=${meta["gateway-id"] ?? "none"}`);
+        fpSeq += 1;
+        target.metadata = { fingerprint: `mfp-${fpSeq}`, items: payload.items };
+        return { status: 200, data: { name: `op-meta-${fpSeq}`, status: "DONE" } };
+      }
+      if (method === "POST" && /\/zones\/[^/]+\/disks$/.test(url)) {
+        const payload = body as { name: string };
+        events.push(`createDisk:${payload.name}`);
+        return { status: 200, data: { name: "op-disk", status: "DONE" } };
+      }
+      if (method === "POST" && url.endsWith("/attachDisk")) {
+        const name = url.split("/").at(-2)!;
+        const target = vms.get(name)!;
+        const payload = body as { source: string; deviceName: string; autoDelete: boolean };
+        events.push(`attachDisk:${payload.deviceName}`);
+        target.disks.push({ boot: false, autoDelete: payload.autoDelete, deviceName: payload.deviceName, source: payload.source });
+        return { status: 200, data: { name: "op-attach", status: "DONE" } };
+      }
+      if (method === "POST" && url.endsWith("/setLabels")) {
+        const name = url.split("/").at(-2)!;
+        const target = vms.get(name)!;
+        const payload = body as { labelFingerprint: string; labels: Record<string, string> };
+        if (payload.labelFingerprint !== target.labelFingerprint) {
+          throw Object.assign(new Error("Precondition Failed"), { code: 412 });
+        }
+        events.push(`setLabels:${payload.labels[WARM_POOL_LABEL_KEY]}:${payload.labels[WARM_CLAIMED_KEY]}`);
+        target.labels = payload.labels;
+        target.labelFingerprint = "lfp-2";
+        return { status: 200, data: { name: "op-labels", status: "DONE" } };
+      }
+      throw new Error(`unexpected ${method} ${url}`);
+    });
+
+    const { client } = clientWith(request);
+    const makeClaim = (uid: string, gatewayId: string) => client.claimWarmStandby!({
+      environment: "dev",
+      zones: ["us-west1-b"],
+      machineType: "e2-standard-4",
+      desktop: "omarchy",
+      serviceAccountEmail: "gw@octogee-test.iam.gserviceaccount.com",
+      homeDiskSizeGb: 30,
+      labels: { "octogee-gateway-id": gatewayId, "octogee-owner-uid": uid, "octogee-environment": "dev", purpose: "octogee-computer" },
+      metadata: {
+        "gateway-id": gatewayId,
+        "octogee-owner-uid": uid,
+        "octogee-environment": "dev",
+        "gateway-image": "ghcr.io/octogee/gateway@sha256:" + "a".repeat(64),
+        "octogee-api-url": "http://10.0.0.1:3001",
+        "octogee-computer-desktop": "omarchy",
+      },
+    });
+
+    const [first, second] = await Promise.all([makeClaim("uid-alice", "gw-alice"), makeClaim("uid-bob", "gw-bob")]);
+    const winners = [first, second].filter((item) => item !== null);
+    expect(winners).toHaveLength(1);
+    expect(winners[0]).toMatchObject({
+      name: "warm-1",
+      zone: "us-west1-b",
+      status: "RUNNING",
+      labels: expect.objectContaining({
+        [WARM_POOL_LABEL_KEY]: WARM_POOL_CLAIMED_VALUE,
+        [WARM_CLAIMED_KEY]: "true",
+      }),
+      metadata: expect.objectContaining({
+        [WARM_CLAIMED_KEY]: "true",
+        "octogee-api-url": "http://10.0.0.1:3001",
+      }),
+    });
+    expect(events.some((event) => event.startsWith("setMetadata:412:"))).toBe(true);
+    const claimIdx = events.indexOf("setMetadata:ok:claimed=true:gw=none");
+    const attachIdx = events.indexOf("attachDisk:octogee-home");
+    const bindIdx = events.findIndex((event) => event.startsWith("setMetadata:ok:claimed=true:gw=gw-"));
+    expect(events.some((event) => event === "createDisk:gw-alice-home" || event === "createDisk:gw-bob-home")).toBe(true);
+    expect(events.some((event) => event === "createDisk:warm-1-home")).toBe(false);
+    expect(claimIdx).toBeGreaterThanOrEqual(0);
+    expect(attachIdx).toBeGreaterThan(claimIdx);
+    expect(bindIdx).toBeGreaterThan(attachIdx);
+  });
+
+  it("deletes newly created warm home disk on attachDisk failure and refuses cross-tenant 409 disk reuse", async () => {
+    const vm = {
+      name: "warm-2",
+      zone: "projects/octogee-test/zones/us-west1-b",
+      id: "9002",
+      status: "RUNNING",
+      machineType: "zones/us-west1-b/machineTypes/e2-standard-4",
+      labels: {
+        [WARM_POOL_LABEL_KEY]: WARM_POOL_STANDBY_VALUE,
+        [WARM_CLAIMED_KEY]: "false",
+        "octogee-environment": "dev",
+        purpose: "octogee-computer",
+      },
+      labelFingerprint: "lfp-1",
+      metadata: {
+        fingerprint: "mfp-1",
+        items: [
+          { key: WARM_CLAIMED_KEY, value: "false" },
+          { key: "octogee-environment", value: "dev" },
+          { key: "octogee-computer-desktop", value: "omarchy" },
+          { key: "gateway-image", value: "ghcr.io/octogee/gateway@sha256:" + "a".repeat(64) },
+        ],
+      },
+      disks: [{ boot: true, autoDelete: true, source: "projects/octogee-test/zones/us-west1-b/disks/warm-2" }],
+      networkInterfaces: [{ networkIP: "10.10.0.6" }],
+      scheduling: { provisioningModel: "SPOT" },
+      serviceAccounts: [{ email: "gw@octogee-test.iam.gserviceaccount.com", scopes: [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/userinfo.email",
+      ] }],
+    };
+    const disks = new Map<string, { name: string; labels: Record<string, string> }>([
+      ["gw-conflict-home", { name: "gw-conflict-home", labels: { "octogee-owner-uid": "uid-other" } }],
+    ]);
+    const events: string[] = [];
+    let fp = 1;
+    const request: ComputeRequest = vi.fn(async ({ url, method, body }) => {
+      if (method === "GET" && url.includes("/aggregated/instances")) {
+        return { status: 200, data: { items: { "zones/us-west1-b": { instances: [structuredClone(vm)] } } } };
+      }
+      if (method === "GET" && url.endsWith("/instances/warm-2")) {
+        return { status: 200, data: structuredClone(vm) };
+      }
+      if (method === "POST" && url.endsWith("/setMetadata")) {
+        const payload = body as { fingerprint: string; items: Array<{ key: string; value: string }> };
+        if (payload.fingerprint !== vm.metadata.fingerprint) throw Object.assign(new Error("412"), { code: 412 });
+        const meta = Object.fromEntries(payload.items.map((item) => [item.key, item.value]));
+        events.push(`setMetadata:claimed=${meta[WARM_CLAIMED_KEY]}`);
+        fp += 1;
+        vm.metadata = { fingerprint: `mfp-${fp}`, items: payload.items };
+        return { status: 200, data: { name: `op-meta-${fp}`, status: "DONE" } };
+      }
+      if (method === "POST" && /\/zones\/[^/]+\/disks$/.test(url)) {
+        const payload = body as { name: string; labels: Record<string, string> };
+        if (disks.has(payload.name)) {
+          events.push(`createDisk:409:${payload.name}`);
+          throw Object.assign(new Error("Already Exists"), { code: 409 });
+        }
+        disks.set(payload.name, { name: payload.name, labels: payload.labels });
+        events.push(`createDisk:${payload.name}`);
+        return { status: 200, data: { name: "op-disk", status: "DONE" } };
+      }
+      if (method === "GET" && /\/zones\/[^/]+\/disks\/([^/?]+)$/.test(url)) {
+        const diskName = url.split("/").at(-1)!;
+        const found = disks.get(diskName);
+        if (!found) throw Object.assign(new Error("not found"), { code: 404 });
+        events.push(`getDisk:${diskName}`);
+        return { status: 200, data: structuredClone(found) };
+      }
+      if (method === "DELETE" && /\/zones\/[^/]+\/disks\/([^/?]+)$/.test(url)) {
+        const diskName = url.split("/").at(-1)!;
+        disks.delete(diskName);
+        events.push(`deleteDisk:${diskName}`);
+        return { status: 200, data: { name: "op-del-disk", status: "DONE" } };
+      }
+      if (method === "POST" && url.endsWith("/attachDisk")) {
+        events.push("attachDisk:fail");
+        throw new Error("attachDisk transient failure");
+      }
+      throw new Error(`unexpected ${method} ${url}`);
+    });
+
+    const { client } = clientWith(request);
+    await expect(client.claimWarmStandby!({
+      environment: "dev",
+      zones: ["us-west1-b"],
+      machineType: "e2-standard-4",
+      desktop: "omarchy",
+      serviceAccountEmail: "gw@octogee-test.iam.gserviceaccount.com",
+      homeDiskSizeGb: 30,
+      labels: { "octogee-gateway-id": "gw-alice", "octogee-owner-uid": "uid-alice", "octogee-environment": "dev", purpose: "octogee-computer" },
+      metadata: {
+        "gateway-id": "gw-alice",
+        "octogee-owner-uid": "uid-alice",
+        "octogee-environment": "dev",
+        "gateway-image": "ghcr.io/octogee/gateway@sha256:" + "a".repeat(64),
+        "octogee-api-url": "http://10.0.0.1:3001",
+        "octogee-computer-desktop": "omarchy",
+      },
+    })).rejects.toThrow("attachDisk transient failure");
+    expect(events).toEqual([
+      "setMetadata:claimed=true",
+      "createDisk:gw-alice-home",
+      "attachDisk:fail",
+      "deleteDisk:gw-alice-home",
+      "setMetadata:claimed=false",
+    ]);
+    expect(disks.has("gw-alice-home")).toBe(false);
+
+    events.length = 0;
+    await expect(client.claimWarmStandby!({
+      environment: "dev",
+      zones: ["us-west1-b"],
+      machineType: "e2-standard-4",
+      desktop: "omarchy",
+      serviceAccountEmail: "gw@octogee-test.iam.gserviceaccount.com",
+      homeDiskSizeGb: 30,
+      labels: { "octogee-gateway-id": "gw-conflict", "octogee-owner-uid": "uid-bob", "octogee-environment": "dev", purpose: "octogee-computer" },
+      metadata: {
+        "gateway-id": "gw-conflict",
+        "octogee-owner-uid": "uid-bob",
+        "octogee-environment": "dev",
+        "gateway-image": "ghcr.io/octogee/gateway@sha256:" + "a".repeat(64),
+        "octogee-api-url": "http://10.0.0.1:3001",
+        "octogee-computer-desktop": "omarchy",
+      },
+    })).rejects.toThrow("belongs to another owner");
+    expect(events).toEqual([
+      "setMetadata:claimed=true",
+      "createDisk:409:gw-conflict-home",
+      "getDisk:gw-conflict-home",
+      "setMetadata:claimed=false",
+    ]);
   });
 });

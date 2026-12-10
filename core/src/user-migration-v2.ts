@@ -1,5 +1,12 @@
 import { createHash } from "node:crypto";
-import type { ScheduleTransferDoc } from "@octogee/shared/types/fleet-controller";
+import { withLogContext } from "@octogee/shared/server/service-logger";
+import type { FleetBrokerProjectCheckoutScope } from "@octogee/shared/types/fleet-broker";
+import type {
+  ScheduleRecord,
+  ScheduleRestoreFailureRecord,
+  ScheduleRestoreResult,
+  ScheduleTransferDoc,
+} from "@octogee/shared/types/fleet-controller";
 import type { WorkspaceMigrationPhase } from "@octogee/shared/types/workspace-migration";
 import type {
   UserMigrationV2GatewayRootFence,
@@ -15,18 +22,232 @@ import {
 import {
   isDefinitiveConfigRpcRejection,
   MigrationDrainPendingError,
+  MigrationRpcError,
   MigrationTransportError,
+  type CleanWorkspaceAnchor,
   type MigrationClient,
 } from "./fleet-migration-client.js";
-import { callReleasedTargetScheduler } from "./fleet-migration-runner.js";
+import { isPermanentSchedulerRefusal } from "./scheduler-custody.js";
 
 const SYSTEM_CONFIG_COMMIT = /^[0-9a-f]{40,64}$/;
+const RELEASE_ATTEMPTS = 3;
+const RELEASE_RETRY_DELAY_MS = 2_000;
+const RELEASED_TARGET_SCHEDULER_READY_TIMEOUT_MS = 300_000;
+const TARGET_SCHEDULER_READY_POLL_MS = 5_000;
+const TARGET_SCHEDULER_NOT_READY = /workspace identities are not initialized for this boot/;
+const ANCHOR_MISMATCH_ERROR = /anchor mismatch|workspace anchor/i;
+
+export function isTargetSchedulerNotReady(error: unknown): boolean {
+  return TARGET_SCHEDULER_NOT_READY.test(error instanceof Error ? error.message : String(error));
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function validProjectCommits(value: unknown): Record<string, string> | undefined {
+  if (value === undefined) return {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const out: Record<string, string> = {};
+  for (const [name, commit] of Object.entries(value as Record<string, unknown>)) {
+    if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\\")) return undefined;
+    if (typeof commit !== "string" || !SYSTEM_CONFIG_COMMIT.test(commit)) return undefined;
+    out[name] = commit;
+  }
+  return out;
+}
+
+function sameProjectCommits(left: Record<string, string>, right: Record<string, string>): boolean {
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  if (leftKeys.length !== rightKeys.length) return false;
+  return leftKeys.every((key) => left[key] === right[key]);
+}
+
+export function verifiedCleanWorkspaceAnchor(anchor: CleanWorkspaceAnchor | undefined): string | undefined {
+  if (!anchor || anchor.clean !== true) return undefined;
+  if (!SYSTEM_CONFIG_COMMIT.test(anchor.commit) || anchor.commit !== anchor.remoteCommit) return undefined;
+  if (!validProjectCommits(anchor.projectCommits)) return undefined;
+  return anchor.commit;
+}
+
+function verifiedCleanWorkspaceAnchorDetails(
+  anchor: CleanWorkspaceAnchor | undefined,
+): { commit: string; projectCommits: Record<string, string> } | undefined {
+  const commit = verifiedCleanWorkspaceAnchor(anchor);
+  if (!commit) return undefined;
+  const projectCommits = validProjectCommits(anchor?.projectCommits);
+  if (!projectCommits) return undefined;
+  return { commit, projectCommits };
+}
+
+function isAnchorMismatchFallbackError(error: unknown): boolean {
+  if (error instanceof MigrationRpcError && error.status === 409 && ANCHOR_MISMATCH_ERROR.test(error.message)) {
+    return true;
+  }
+  return error instanceof Error && /409\b/.test(error.message) && ANCHOR_MISMATCH_ERROR.test(error.message);
+}
 
 function acceptedSystemConfigCommit(value: unknown): string {
   if (typeof value !== "string" || !SYSTEM_CONFIG_COMMIT.test(value)) {
     throw new Error("user migration V2 source flush did not prove an accepted system-config commit");
   }
   return value;
+}
+
+class TargetSchedulerNotReadyError extends Error {
+  readonly retryable = true;
+}
+
+type SchedulerRequest = Parameters<MigrationClient["scheduler"]>[0];
+
+export async function callReleasedTargetScheduler(
+  deps: {
+    client: MigrationClient;
+    log: (msg: string) => void;
+    now?: () => number;
+    wait?: (delayMs: number) => Promise<void>;
+  },
+  request: SchedulerRequest,
+): Promise<void> {
+  const clock = deps.now ?? Date.now;
+  const wait = deps.wait ?? ((delayMs: number) => new Promise<void>((resolve) => setTimeout(resolve, delayMs)));
+  const deadline = clock() + RELEASED_TARGET_SCHEDULER_READY_TIMEOUT_MS;
+  while (true) {
+    try {
+      await deps.client.scheduler(request);
+      return;
+    } catch (error) {
+      if (!isTargetSchedulerNotReady(error)) throw error;
+      const message = errorText(error);
+      if (clock() >= deadline) {
+        throw new TargetSchedulerNotReadyError(
+          `target gateway ${request.gatewayId} scheduler did not become ready within ${RELEASED_TARGET_SCHEDULER_READY_TIMEOUT_MS}ms: ${message}`,
+        );
+      }
+      deps.log(`[user-migration-v2] ⏳ target gateway ${request.gatewayId} scheduler not ready for ${request.phase}; retrying: ${message}`);
+      await wait(TARGET_SCHEDULER_READY_POLL_MS);
+    }
+  }
+}
+
+export type ScheduleRestoreRecord = Pick<ScheduleTransferDoc, "restoredTo" | "restoredAt"> &
+  Required<Pick<ScheduleTransferDoc, "restoreAttemptedTo" | "restoreAttemptedAt" | "restoreFailures">>;
+
+export interface ScheduleRestoreFailure {
+  name: string;
+  agentId: string | null;
+  sourceJobId: string | null;
+  error: string;
+  transient: boolean;
+}
+
+interface ScheduleTransferScope {
+  migrationId: string;
+  slug: string;
+}
+
+interface ScheduleTransferState {
+  doc?: ScheduleTransferDoc;
+}
+
+export interface ScheduleRestoreDeps {
+  client: MigrationClient;
+  log: (msg: string) => void;
+  now?: () => number;
+  readScheduleTransfer: (migrationId: string) => Promise<ScheduleTransferDoc | null>;
+  recordScheduleRestore: (migrationId: string, restore: ScheduleRestoreRecord) => Promise<void>;
+}
+
+function scheduleName(record: ScheduleRecord): string {
+  return typeof record.job.name === "string" ? record.job.name : record.sourceJobId;
+}
+
+function attributeRestoreFailures(records: readonly ScheduleRecord[], failed: ScheduleRestoreResult["failed"]): ScheduleRestoreFailure[] {
+  return failed.map(({ name, agentId, sourceJobId, error, retryable }) => {
+    const record = records.find((candidate) => candidate.agentId === agentId && candidate.sourceJobId === sourceJobId);
+    return { name, agentId: record?.agentId ?? null, sourceJobId: record?.sourceJobId ?? null, error, transient: retryable };
+  });
+}
+
+function storedRestoreFailure({ name, agentId, sourceJobId, error }: ScheduleRestoreFailure): ScheduleRestoreFailureRecord {
+  return { name, ...(agentId === null ? {} : { agentId }), ...(sourceJobId === null ? {} : { sourceJobId }), error };
+}
+
+function logRestoreFailures(deps: Pick<ScheduleRestoreDeps, "log">, input: ScheduleTransferScope & { gatewayId: string }, failures: readonly ScheduleRestoreFailure[]): void {
+  for (const failure of failures) {
+    deps.log(
+      `[user-migration-v2] ⚠ schedule "${failure.name}" of ${failure.agentId ?? "an unknown agent"} was not restored on ${input.gatewayId} ` +
+      `migrationId=${input.migrationId} slug=${input.slug}: ${failure.error}`,
+    );
+  }
+}
+
+export function scheduleRestoreRecord(
+  gatewayId: string,
+  at: number,
+  failures: readonly ScheduleRestoreFailureRecord[],
+  custodyReleased: boolean,
+): ScheduleRestoreRecord {
+  return {
+    restoreAttemptedTo: gatewayId,
+    restoreAttemptedAt: at,
+    restoreFailures: [...failures],
+    ...(failures.length === 0 && custodyReleased ? { restoredTo: gatewayId, restoredAt: at } : {}),
+  };
+}
+
+export function awaitsOnlyCustodyRelease(doc: ScheduleTransferDoc): boolean {
+  return doc.restoredTo === undefined && doc.restoreAttemptedTo !== undefined && (doc.restoreFailures ?? []).length === 0;
+}
+
+export async function restoreScheduleTransfer(
+  deps: ScheduleRestoreDeps,
+  input: ScheduleTransferScope & { gatewayId: string; doc?: ScheduleTransferDoc; custodyReleased?: boolean },
+): Promise<ScheduleRestoreFailure[]> {
+  const { migrationId, slug, gatewayId } = input;
+  const doc = input.doc ?? await deps.readScheduleTransfer(migrationId);
+  if (!doc) {
+    deps.log(`[user-migration-v2] ⚠ no schedule transfer record migrationId=${migrationId} slug=${slug} to restore on ${gatewayId}`);
+    return [];
+  }
+  if (doc.restoredTo !== undefined) return [];
+  const custodyReleased = input.custodyReleased !== false;
+  const now = deps.now ?? Date.now;
+  const record = async (restore: ScheduleRestoreRecord) => {
+    try {
+      await deps.recordScheduleRestore(migrationId, restore);
+    } catch (error) {
+      deps.log(`[user-migration-v2] ⚠ could not record the schedule restore on ${gatewayId} migrationId=${migrationId} slug=${slug}: ${errorText(error)}`);
+    }
+  };
+  const held = () => deps.log(
+    `[user-migration-v2] schedule transfer migrationId=${migrationId} slug=${slug} stays unrestored until the scheduler custody on ${gatewayId} is released`,
+  );
+  if (awaitsOnlyCustodyRelease(doc)) {
+    if (custodyReleased) await record(scheduleRestoreRecord(gatewayId, now(), [], true));
+    else held();
+    return [];
+  }
+  let failures: ScheduleRestoreFailure[];
+  try {
+    const result = await deps.client.schedules({ migrationId, slug, gatewayId, op: "restore", records: doc.records });
+    deps.log(
+      `[user-migration-v2] schedules restored on ${gatewayId} migrationId=${migrationId} slug=${slug}: ` +
+      `${result.created} created, ${result.existing} existing, ${result.failed.length} failed`,
+    );
+    failures = attributeRestoreFailures(doc.records, result.failed);
+  } catch (error) {
+    deps.log(`[user-migration-v2] ⚠ schedule restore on ${gatewayId} failed migrationId=${migrationId} slug=${slug}: ${errorText(error)}`);
+    const cause = { error: errorText(error), transient: !isPermanentSchedulerRefusal(error) };
+    failures = doc.records.length > 0
+      ? doc.records.map((record) => ({ name: scheduleName(record), agentId: record.agentId, sourceJobId: record.sourceJobId, ...cause }))
+      : [{ name: `schedule transfer ${migrationId}`, agentId: null, sourceJobId: null, ...cause }];
+  }
+  logRestoreFailures(deps, input, failures);
+  if (failures.length === 0 && !custodyReleased) held();
+  await record(scheduleRestoreRecord(gatewayId, now(), failures.map(storedRestoreFailure), custodyReleased));
+  return failures;
 }
 
 export interface UserMigrationV2CutoverFence {
@@ -41,6 +262,11 @@ export interface UserMigrationV2CutoverFence {
   targetRelease: number;
   targetRootFence: UserMigrationV2GatewayRootFence;
 }
+
+export type UserMigrationV2ExecutionState = UserMigrationV2State & {
+  cleanWorkspaceAnchorCommit?: string;
+  cleanWorkspaceAnchorProjectCommits?: Record<string, string>;
+};
 
 function canonicalJsonValue(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonicalJsonValue);
@@ -146,21 +372,45 @@ export interface UserMigrationV2Deps {
 }
 
 export async function advanceUserMigrationV2(
-  state: UserMigrationV2State,
+  state: UserMigrationV2ExecutionState,
   deps: UserMigrationV2Deps,
-): Promise<UserMigrationV2State> {
+): Promise<UserMigrationV2ExecutionState> {
   return ADVANCE_HANDLERS[state.phase](state, deps);
 }
 
 type AdvanceHandler = (
-  state: UserMigrationV2State,
+  state: UserMigrationV2ExecutionState,
   deps: UserMigrationV2Deps,
-) => Promise<UserMigrationV2State>;
+) => Promise<UserMigrationV2ExecutionState>;
+
+async function transferFinalWithAnchorFallback(
+  client: MigrationClient,
+  request: Parameters<MigrationClient["transferState"]>[0],
+  log: (message: string) => void,
+): Promise<void> {
+  if (!request.anchorOnly || !request.workspaceAnchorCommit) {
+    await client.transferState(request);
+    return;
+  }
+  try {
+    await client.transferState(request);
+  } catch (error) {
+    if (!isAnchorMismatchFallbackError(error)) throw error;
+    log(`[user-migration-v2] anchor-only final transfer fell back to full delta migrationId=${request.migrationId} slug=${request.slug}: ${errorText(error)}`);
+    const {
+      anchorOnly: _anchorOnly,
+      workspaceAnchorCommit: _commit,
+      workspaceAnchorProjectCommits: _projectCommits,
+      ...fullDelta
+    } = request;
+    await client.transferState(fullDelta);
+  }
+}
 
 async function advancePreparation(
-  state: UserMigrationV2State,
+  state: UserMigrationV2ExecutionState,
   deps: UserMigrationV2Deps,
-): Promise<UserMigrationV2State> {
+): Promise<UserMigrationV2ExecutionState> {
   switch (state.phase) {
     case "initialized":
       await deps.setMigrationPhase?.("preparing");
@@ -192,18 +442,38 @@ async function advancePreparation(
   }
 }
 
+function buildAnchorFlushRequest(anchor: { commit: string; projectCommits: Record<string, string> } | null | undefined) {
+  if (!anchor) return {};
+  return {
+    anchorOnly: true as const,
+    expectedWorkspaceCommit: anchor.commit,
+    ...(Object.keys(anchor.projectCommits).length > 0 ? { expectedProjectCommits: anchor.projectCommits } : {}),
+  };
+}
+
+function confirmFlushedAnchor(
+  anchor: { commit: string; projectCommits: Record<string, string> } | null | undefined,
+  flush: { anchorOnly?: boolean; workspaceAnchorCommit?: string; workspaceAnchorProjectCommits?: Record<string, string> },
+): { commit: string; projectCommits: Record<string, string> } | undefined {
+  if (!anchor || flush.anchorOnly !== true || flush.workspaceAnchorCommit !== anchor.commit) return undefined;
+  const flushedProjects = validProjectCommits(flush.workspaceAnchorProjectCommits);
+  if (flushedProjects === undefined || !sameProjectCommits(flushedProjects, anchor.projectCommits)) return undefined;
+  return anchor;
+}
+
 async function advanceSourceQuiescence(
-  state: UserMigrationV2State,
+  state: UserMigrationV2ExecutionState,
   deps: UserMigrationV2Deps,
-): Promise<UserMigrationV2State> {
+): Promise<UserMigrationV2ExecutionState> {
   await deps.setMigrationPhase?.("waiting");
   let fenced = false;
+  let quiesced;
   try {
     await deps.client.quiesce({ migrationId: state.migrationId, gatewayId: state.sourceGatewayId, transportId: state.sourceGatewayId, slug: state.slug, timeoutMs: 30_000, stopMattermost: false });
     await deps.setMigrationPhase?.("transferring");
     await deps.setSourceAssignmentState("quiescing");
     fenced = true;
-    await deps.client.quiesce({ migrationId: state.migrationId, gatewayId: state.sourceGatewayId, transportId: state.sourceGatewayId, slug: state.slug, schedulerHandoff: true, timeoutMs: 30_000 });
+    quiesced = await deps.client.quiesce({ migrationId: state.migrationId, gatewayId: state.sourceGatewayId, transportId: state.sourceGatewayId, slug: state.slug, schedulerHandoff: true, timeoutMs: 30_000 });
   } catch (error) {
     if (error instanceof MigrationDrainPendingError) {
       if (fenced) await deps.client.scheduler({ migrationId: state.migrationId, slug: state.slug, gatewayId: state.sourceGatewayId, phase: "resume" });
@@ -213,24 +483,35 @@ async function advanceSourceQuiescence(
     }
     throw error;
   }
+  const anchor = verifiedCleanWorkspaceAnchorDetails(quiesced.cleanWorkspaceAnchor);
   const flush = await deps.client.flushGateway({
     migrationId: state.migrationId,
     gatewayId: state.sourceGatewayId,
     transportId: state.sourceGatewayId,
     slug: state.slug,
     reason: "migration-final",
+    ...buildAnchorFlushRequest(anchor),
   });
+  const confirmedAnchor = confirmFlushedAnchor(anchor, flush);
   return {
     ...state,
     phase: "sourceQuiesced",
     sourceSystemConfigCommit: acceptedSystemConfigCommit(flush.systemConfigCommit),
+    ...(confirmedAnchor
+      ? {
+        cleanWorkspaceAnchorCommit: confirmedAnchor.commit,
+        ...(Object.keys(confirmedAnchor.projectCommits).length > 0
+          ? { cleanWorkspaceAnchorProjectCommits: confirmedAnchor.projectCommits }
+          : {}),
+      }
+      : {}),
   };
 }
 
 async function advanceForward(
-  state: UserMigrationV2State,
+  state: UserMigrationV2ExecutionState,
   deps: UserMigrationV2Deps,
-): Promise<UserMigrationV2State> {
+): Promise<UserMigrationV2ExecutionState> {
   switch (state.phase) {
     case "preSynced":
       return advanceSourceQuiescence(state, deps);
@@ -239,7 +520,7 @@ async function advanceForward(
       const expectedSystemConfigCommit = acceptedSystemConfigCommit(
         state.sourceSystemConfigCommit,
       );
-      await deps.client.transferState({
+      await transferFinalWithAnchorFallback(deps.client, {
         migrationId: state.migrationId,
         fromGatewayId: state.sourceGatewayId,
         toGatewayId: state.targetGatewayId,
@@ -248,7 +529,16 @@ async function advanceForward(
         slug: state.slug,
         mode: "final",
         includeActivationManifest: true,
-      });
+        ...(state.cleanWorkspaceAnchorCommit
+          ? {
+            anchorOnly: true,
+            workspaceAnchorCommit: state.cleanWorkspaceAnchorCommit,
+            ...(state.cleanWorkspaceAnchorProjectCommits
+              ? { workspaceAnchorProjectCommits: state.cleanWorkspaceAnchorProjectCommits }
+              : {}),
+          }
+          : {}),
+      }, deps.log);
       await deps.setMigrationPhase?.("activating");
       await deps.client.flushGateway({
         migrationId: state.migrationId,
@@ -337,9 +627,9 @@ async function stageSchedulesOnReleasedTarget(
 }
 
 async function advanceAbort(
-  state: UserMigrationV2State,
+  state: UserMigrationV2ExecutionState,
   deps: UserMigrationV2Deps,
-): Promise<UserMigrationV2State> {
+): Promise<UserMigrationV2ExecutionState> {
   switch (state.phase) {
     case "abortIntent":
       await deps.setSourceAssignmentState("serving");
@@ -360,8 +650,8 @@ async function advanceAbort(
 }
 
 async function terminalState(
-  state: UserMigrationV2State,
-): Promise<UserMigrationV2State> {
+  state: UserMigrationV2ExecutionState,
+): Promise<UserMigrationV2ExecutionState> {
   return state;
 }
 
@@ -501,4 +791,738 @@ export function classifyUserMigrationV2Error(
   const statusClass = statusErrorClass(record.status);
   if (statusClass) return statusClass;
   return errorMessageIsRetryable(error, record) ? "retry" : "terminal";
+}
+
+export interface ReportedStep {
+  name: string;
+  status: "running" | "done" | "failed" | "skipped";
+  error?: string;
+}
+
+export interface CutoverCommit {
+  uid: string;
+  slug: string;
+  toGatewayId: string;
+  fromGatewayId: string;
+  flipMirror: boolean;
+}
+
+export type TargetSystemConfigConvergence = "source-commit" | "target-commit";
+
+export interface UserMigrationV2RunDeps {
+  client: MigrationClient;
+  commitCutover: (commit: CutoverCommit) => Promise<void>;
+  readCurrentGateway?: () => Promise<string | null>;
+  prepareRollbackTarget?: (gatewayId: string, slug: string) => Promise<void>;
+  prepareRollbackSource?: (gatewayId: string, slug: string) => Promise<void>;
+  setAssignmentState?: (input: {
+    gatewayId: string;
+    uid: string;
+    state: "serving" | "quiescing" | "migrating";
+  }) => Promise<void>;
+  readScheduleTransfer: (migrationId: string) => Promise<ScheduleTransferDoc | null>;
+  saveScheduleTransfer: (doc: ScheduleTransferDoc) => Promise<void>;
+  recordScheduleRestore: (migrationId: string, restore: ScheduleRestoreRecord) => Promise<void>;
+  finishSchedulerHandoff?: () => Promise<void>;
+  log: (msg: string) => void;
+  reportStep?: (step: ReportedStep) => Promise<void> | void;
+  setMigrationPhase?: (phase: WorkspaceMigrationPhase) => Promise<void>;
+  readTargetSystemConfigCommit?: (gatewayId: string) => Promise<string | null>;
+  persistForwardRecovery?: (state: { sourceSystemConfigCommit?: string }) => Promise<void>;
+  now?: () => number;
+  wait?: (delayMs: number) => Promise<void>;
+}
+
+export interface UserMigrationV2RunInput {
+  resumeForwardRecovery?: { sourceSystemConfigCommit?: string };
+  operationId?: string;
+  migrationId: string;
+  uid: string;
+  slug: string;
+  fromGatewayId: string;
+  toGatewayId: string;
+  crossGateway?: boolean;
+  gateAssignment?: boolean;
+  projectCheckoutScope?: FleetBrokerProjectCheckoutScope;
+  includeActivationManifest?: boolean;
+  preserveSource?: true;
+  verifyPreparedTarget?: true;
+  convergeTargetSystemConfig?: TargetSystemConfigConvergence;
+}
+
+export interface UserMigrationV2RunResult {
+  waitingForUserIdle?: boolean;
+  success: boolean;
+  finalPhase: UserMigrationV2Phase;
+  errorAt?: { phase: UserMigrationV2Phase; error: string };
+  rolledBack: boolean;
+}
+
+type StepTimings = Readonly<Record<string, number>>;
+
+interface SystemConfigConvergence {
+  convergeTarget?: TargetSystemConfigConvergence;
+  sourceCommit?: string;
+}
+
+interface UnifiedExecution {
+  input: UserMigrationV2RunInput;
+  deps: UserMigrationV2RunDeps;
+  crossGateway: boolean;
+  quiescingMarked: boolean;
+  quiesceStarted: boolean;
+  preDrainStarted: boolean;
+  schedules: ScheduleTransferState;
+  systemConfig: SystemConfigConvergence;
+  cleanWorkspaceAnchorCommit?: string;
+  cleanWorkspaceAnchorProjectCommits?: Record<string, string>;
+  phase: UserMigrationV2Phase;
+  sourceFlushed: boolean;
+  forwardOnly: boolean;
+}
+
+const WAIT_FOR_ACTIVE_WORK = "wait-for-active-work";
+const QUIESCE_SOURCE = "quiesce-source";
+const FLUSH_SOURCE = "flush-source";
+const RETURN_SOURCE_STORES = "rollback:return-source-stores";
+
+async function reportUnifiedStep(deps: UserMigrationV2RunDeps, step: ReportedStep): Promise<void> {
+  if (!deps.reportStep) return;
+  try {
+    await deps.reportStep(step);
+  } catch (err) {
+    deps.log(`[user-migration-v2] ⚠ reportStep threw — ignoring: ${errorText(err)}`);
+  }
+}
+
+async function takeScheduleSnapshot(
+  deps: UserMigrationV2RunDeps,
+  scope: ScheduleTransferScope & { sourceGatewayId: string; targetGatewayId: string },
+): Promise<ScheduleTransferDoc> {
+  const { migrationId, slug, sourceGatewayId } = scope;
+  const snapshot = await deps.client.schedules({ migrationId, slug, gatewayId: sourceGatewayId, op: "snapshot" });
+  const skipped = snapshot.skipped.map((skip) => ` ${skip.name} (${skip.reason})`).join(",");
+  deps.log(
+    `[user-migration-v2] schedules snapshotted on ${sourceGatewayId} migrationId=${migrationId} slug=${slug}: ` +
+    `${snapshot.records.length} captured, ${snapshot.skipped.length} skipped${skipped}`,
+  );
+  return {
+    migrationId, slug, sourceGatewayId, targetGatewayId: scope.targetGatewayId,
+    records: snapshot.records, skipped: snapshot.skipped, snapshotAt: (deps.now ?? Date.now)(),
+  };
+}
+
+async function removeSnapshottedSchedules(
+  deps: UserMigrationV2RunDeps,
+  scope: ScheduleTransferScope & { sourceGatewayId: string },
+  records: readonly ScheduleRecord[],
+): Promise<void> {
+  const { migrationId, slug, sourceGatewayId } = scope;
+  if (records.length === 0) return;
+  try {
+    const result = await deps.client.schedules({ migrationId, slug, gatewayId: sourceGatewayId, op: "remove", jobIds: records.map((record) => record.sourceJobId) });
+    if (result.failed.length > 0) {
+      deps.log(
+        `[user-migration-v2] ⚠ source ${sourceGatewayId} kept ${result.failed.length} of ${records.length} snapshotted schedule(s) ` +
+        `migrationId=${migrationId} slug=${slug}; they stay disabled there until the source is unmounted`,
+      );
+    }
+  } catch (error) {
+    deps.log(`[user-migration-v2] ⚠ could not remove ${records.length} snapshotted schedule(s) from ${sourceGatewayId} migrationId=${migrationId} slug=${slug}: ${errorText(error)}; they stay disabled there`);
+  }
+}
+
+async function snapshotSchedules(
+  deps: UserMigrationV2RunDeps,
+  scope: ScheduleTransferScope & { sourceGatewayId: string; targetGatewayId: string },
+  state: ScheduleTransferState,
+): Promise<void> {
+  const { migrationId, slug, sourceGatewayId } = scope;
+  let pending: ScheduleTransferDoc | null;
+  let doc: ScheduleTransferDoc;
+  try {
+    pending = await deps.readScheduleTransfer(migrationId);
+    doc = pending && pending.restoredTo === undefined ? pending : await takeScheduleSnapshot(deps, scope);
+  } catch (error) {
+    throw new Error(`Schedule snapshot failed on ${sourceGatewayId}; source retained: ${errorText(error)}`, { cause: error });
+  }
+  state.doc = doc;
+  if (doc === pending) {
+    deps.log(`[user-migration-v2] carrying ${doc.records.length} schedule(s) an earlier attempt snapshotted migrationId=${migrationId} slug=${slug}`);
+  } else {
+    try {
+      await deps.saveScheduleTransfer(doc);
+    } catch (error) {
+      throw new Error(`Could not persist schedules for ${slug}; source retained: ${errorText(error)}`, { cause: error });
+    }
+  }
+  await removeSnapshottedSchedules(deps, { migrationId, slug, sourceGatewayId }, doc.records);
+}
+
+async function convergeTargetSystemConfig(input: {
+  deps: UserMigrationV2RunDeps;
+  migrationId: string;
+  slug: string;
+  targetGatewayId: string;
+  systemConfig: SystemConfigConvergence;
+}): Promise<void> {
+  const { deps } = input;
+  const expectedSystemConfigCommit = input.systemConfig.convergeTarget === "source-commit"
+    ? input.systemConfig.sourceCommit
+    : await deps.readTargetSystemConfigCommit?.(input.targetGatewayId);
+  if (!expectedSystemConfigCommit) {
+    const holder = input.systemConfig.convergeTarget === "source-commit" ? "source" : `target ${input.targetGatewayId}`;
+    throw new Error(`${holder} has no accepted system config commit to converge ${input.slug} on`);
+  }
+  const converge = await deps.client.flushGateway({
+    migrationId: input.migrationId,
+    gatewayId: input.targetGatewayId,
+    slug: input.slug,
+    reason: "migration-converge",
+    expectedSystemConfigCommit,
+  });
+  if (!converge.ok) {
+    throw new Error(`target ${input.targetGatewayId} did not converge system config for ${input.slug}`);
+  }
+}
+
+function formatTimings(timings: StepTimings | undefined): string {
+  if (!timings) return "";
+  return Object.entries(timings).map(([key, value]) => ` ${key}=${value}`).join("");
+}
+
+async function awaitActiveWorkDrained(execution: UnifiedExecution): Promise<UserMigrationV2RunResult | null> {
+  const { input, deps } = execution;
+  await reportUnifiedStep(deps, { name: WAIT_FOR_ACTIVE_WORK, status: "running" });
+  try {
+    await deps.setMigrationPhase?.("waiting");
+    execution.preDrainStarted = true;
+    await deps.client.quiesce({
+      migrationId: input.migrationId,
+      gatewayId: input.fromGatewayId,
+      slug: input.slug,
+      timeoutMs: 30_000,
+      stopMattermost: false,
+    });
+  } catch (error) {
+    return handleUnifiedFailure(execution, WAIT_FOR_ACTIVE_WORK, execution.phase, error);
+  }
+  await reportUnifiedStep(deps, { name: WAIT_FOR_ACTIVE_WORK, status: "done" });
+  return null;
+}
+
+async function markSourceQuiescing(execution: UnifiedExecution): Promise<void> {
+  if (execution.input.gateAssignment !== true) return;
+  const { input, deps } = execution;
+  if (!deps.setAssignmentState) {
+    throw new Error("assignment-gated migration requires deps.setAssignmentState");
+  }
+  await deps.setMigrationPhase?.("transferring");
+  await deps.setAssignmentState({
+    gatewayId: input.fromGatewayId,
+    uid: input.uid,
+    state: "quiescing",
+  });
+  execution.quiescingMarked = true;
+}
+
+async function runUnifiedStep(
+  execution: UnifiedExecution,
+  name: string,
+  nextPhase: UserMigrationV2Phase,
+  work: () => Promise<StepTimings | void>,
+): Promise<UserMigrationV2RunResult | null> {
+  const phaseAtStart = execution.phase;
+  await reportUnifiedStep(execution.deps, { name, status: "running" });
+  try {
+    const timings = await work() ?? undefined;
+    await reportUnifiedStep(execution.deps, { name, status: "done" });
+    withLogContext({ phase: name, status: "done", ...timings }, () => execution.deps.log(
+      `[user-migration-v2] ${name} ok migrationId=${execution.input.migrationId} slug=${execution.input.slug} (phase ${phaseAtStart} → ${nextPhase})${formatTimings(timings)}`,
+    ));
+    execution.phase = nextPhase;
+    return null;
+  } catch (error) {
+    return handleUnifiedFailure(execution, name, phaseAtStart, error);
+  }
+}
+
+async function resyncForwardRecoveryKeys(execution: UnifiedExecution): Promise<UserMigrationV2RunResult | null> {
+  const { input, deps } = execution;
+  if (input.resumeForwardRecovery === undefined) return null;
+  return runUnifiedStep(execution, "keys-sync-state", execution.phase, async () => {
+    const clock = deps.now ?? Date.now;
+    const startedAt = clock();
+    await deps.client.transferState({
+      migrationId: input.migrationId,
+      fromGatewayId: input.fromGatewayId,
+      toGatewayId: input.toGatewayId,
+      slug: input.slug,
+      mode: "keys",
+      includeActivationManifest: false,
+      projectCheckoutScope: input.projectCheckoutScope,
+    });
+    return { transferAndImportMs: clock() - startedAt };
+  });
+}
+
+async function runUnifiedPreSyncedPhase(execution: UnifiedExecution): Promise<UserMigrationV2RunResult | null> {
+  const { input, deps } = execution;
+  if (!execution.quiesceStarted) {
+    const deferred = await awaitActiveWorkDrained(execution);
+    if (deferred) return deferred;
+    const quiesceFailed = await runUnifiedStep(execution, QUIESCE_SOURCE, "preSynced", async () => {
+      await markSourceQuiescing(execution);
+      execution.quiesceStarted = true;
+      const quiesced = await deps.client.quiesce({
+        migrationId: input.migrationId,
+        gatewayId: input.fromGatewayId,
+        slug: input.slug,
+      });
+      const anchor = verifiedCleanWorkspaceAnchorDetails(quiesced.cleanWorkspaceAnchor);
+      execution.cleanWorkspaceAnchorCommit = anchor?.commit;
+      execution.cleanWorkspaceAnchorProjectCommits = anchor && Object.keys(anchor.projectCommits).length > 0
+        ? anchor.projectCommits
+        : undefined;
+      if (execution.crossGateway) {
+        await snapshotSchedules(deps, {
+          migrationId: input.migrationId,
+          slug: input.slug,
+          sourceGatewayId: input.fromGatewayId,
+          targetGatewayId: input.toGatewayId,
+        }, execution.schedules);
+      }
+    });
+    if (quiesceFailed) return quiesceFailed;
+  }
+  return runUnifiedStep(execution, FLUSH_SOURCE, "sourceQuiesced", async () => {
+    const anchor = execution.cleanWorkspaceAnchorCommit
+      ? { commit: execution.cleanWorkspaceAnchorCommit, projectCommits: execution.cleanWorkspaceAnchorProjectCommits ?? {} }
+      : undefined;
+    const flush = await deps.client.flushGateway({
+      migrationId: input.migrationId,
+      gatewayId: input.fromGatewayId,
+      slug: input.slug,
+      reason: "migration-final",
+      ...buildAnchorFlushRequest(anchor),
+    });
+    execution.systemConfig.sourceCommit = flush.systemConfigCommit;
+    const confirmed = confirmFlushedAnchor(anchor, flush);
+    execution.cleanWorkspaceAnchorCommit = confirmed?.commit;
+    execution.cleanWorkspaceAnchorProjectCommits = confirmed && Object.keys(confirmed.projectCommits).length > 0
+      ? confirmed.projectCommits
+      : undefined;
+    execution.sourceFlushed = true;
+  });
+}
+
+async function runUnifiedSourceQuiescedPhase(
+  execution: UnifiedExecution,
+  clock: () => number,
+): Promise<UserMigrationV2RunResult | null> {
+  const { input, deps } = execution;
+  return runUnifiedStep(execution, "final-sync-state", "finalSynced", async () => {
+    if (deps.persistForwardRecovery) {
+      execution.forwardOnly = true;
+      await deps.persistForwardRecovery({
+        ...(execution.systemConfig.sourceCommit ? { sourceSystemConfigCommit: execution.systemConfig.sourceCommit } : {}),
+      });
+    }
+    const startedAt = clock();
+    await transferFinalWithAnchorFallback(deps.client, {
+      migrationId: input.migrationId,
+      fromGatewayId: input.fromGatewayId,
+      toGatewayId: input.toGatewayId,
+      slug: input.slug,
+      mode: "final",
+      includeActivationManifest: input.includeActivationManifest,
+      projectCheckoutScope: input.projectCheckoutScope,
+      ...(input.preserveSource ? { preserveSource: true as const } : {}),
+      ...(execution.cleanWorkspaceAnchorCommit
+        ? {
+          anchorOnly: true,
+          workspaceAnchorCommit: execution.cleanWorkspaceAnchorCommit,
+          ...(execution.cleanWorkspaceAnchorProjectCommits
+            ? { workspaceAnchorProjectCommits: execution.cleanWorkspaceAnchorProjectCommits }
+            : {}),
+        }
+        : {}),
+    }, deps.log);
+    const transferAndImportMs = clock() - startedAt;
+    if (!input.preserveSource && execution.systemConfig.convergeTarget) {
+      await deps.setMigrationPhase?.("activating");
+      await convergeTargetSystemConfig({
+        deps,
+        migrationId: input.migrationId,
+        slug: input.slug,
+        targetGatewayId: input.toGatewayId,
+        systemConfig: execution.systemConfig,
+      });
+    }
+    return { transferAndImportMs };
+  });
+}
+
+async function runUnifiedTargetVerifiedPhase(
+  execution: UnifiedExecution,
+  clock: () => number,
+): Promise<UserMigrationV2RunResult | null> {
+  const { input, deps } = execution;
+  return runUnifiedStep(execution, "cutover-firestore", "cutover", async () => {
+    await deps.commitCutover({
+      uid: input.uid,
+      slug: input.slug,
+      toGatewayId: input.toGatewayId,
+      fromGatewayId: input.fromGatewayId,
+      flipMirror: execution.crossGateway,
+    });
+    if (!input.preserveSource) return;
+    const startedAt = clock();
+    await deps.client.resume({ migrationId: input.migrationId, gatewayId: input.toGatewayId, slug: input.slug, role: "target" });
+    if (execution.systemConfig.convergeTarget) {
+      await convergeTargetSystemConfig({
+        deps,
+        migrationId: input.migrationId,
+        slug: input.slug,
+        targetGatewayId: input.toGatewayId,
+        systemConfig: execution.systemConfig,
+      });
+    }
+    if (input.verifyPreparedTarget) {
+      await deps.client.verifyTarget({ migrationId: input.migrationId, gatewayId: input.toGatewayId, slug: input.slug });
+    }
+    return { targetActivationMs: clock() - startedAt };
+  });
+}
+
+async function runUnifiedCutoverPhase(execution: UnifiedExecution): Promise<UserMigrationV2RunResult | null> {
+  const { input, deps } = execution;
+  await reportUnifiedStep(deps, { name: "unmount-source", status: "running" });
+  if (execution.crossGateway) {
+    try {
+      if (deps.finishSchedulerHandoff) await deps.finishSchedulerHandoff();
+      else await restoreScheduleTransfer(deps, { migrationId: input.migrationId, slug: input.slug, gatewayId: input.toGatewayId, doc: execution.schedules.doc });
+    } catch (error) {
+      const message = `migration cutover committed; destination recovery pending: status 503: ${errorText(error)}`;
+      await reportUnifiedStep(deps, { name: "unmount-source", status: "failed", error: message });
+      deps.log(`[user-migration-v2] ${message} migrationId=${input.migrationId} slug=${input.slug}`);
+      return { success: false, finalPhase: execution.phase, rolledBack: false, errorAt: { phase: execution.phase, error: message } };
+    }
+  }
+  try {
+    await deps.client.unmount({ migrationId: input.migrationId, gatewayId: input.fromGatewayId, slug: input.slug });
+    await reportUnifiedStep(deps, { name: "unmount-source", status: "done" });
+  } catch (error) {
+    const message = errorText(error);
+    await reportUnifiedStep(deps, { name: "unmount-source", status: "skipped", error: message });
+    deps.log(
+      `[user-migration-v2] ⚠ unmount-source cleanup failed after durable cutover migrationId=${input.migrationId} slug=${input.slug}: ${message} — target remains serving`,
+    );
+  }
+  execution.phase = "sourceRetired";
+  return null;
+}
+
+async function runNextUnifiedPhase(execution: UnifiedExecution): Promise<UserMigrationV2RunResult | null> {
+  const { input, deps } = execution;
+  const clock = deps.now ?? Date.now;
+  switch (execution.phase) {
+    case "initialized":
+      return runUnifiedStep(execution, "keys-sync-state", "keysSynced", async () => {
+        await deps.setMigrationPhase?.("preparing");
+        const startedAt = clock();
+        await deps.client.transferState({
+          migrationId: input.migrationId,
+          fromGatewayId: input.fromGatewayId,
+          toGatewayId: input.toGatewayId,
+          slug: input.slug,
+          mode: "keys",
+          includeActivationManifest: false,
+          projectCheckoutScope: input.projectCheckoutScope,
+        });
+        return { transferAndImportMs: clock() - startedAt };
+      });
+    case "keysSynced":
+      return runUnifiedStep(execution, "pre-sync-state", "preSynced", async () => {
+        const startedAt = clock();
+        await deps.client.transferState({
+          migrationId: input.migrationId,
+          fromGatewayId: input.fromGatewayId,
+          toGatewayId: input.toGatewayId,
+          slug: input.slug,
+          mode: "pre",
+          includeActivationManifest: input.includeActivationManifest,
+          projectCheckoutScope: input.projectCheckoutScope,
+          ...(input.preserveSource ? { preserveSource: true as const } : {}),
+        });
+        return { transferAndImportMs: clock() - startedAt };
+      });
+    case "preSynced":
+      return runUnifiedPreSyncedPhase(execution);
+    case "sourceQuiesced":
+      return runUnifiedSourceQuiescedPhase(execution, clock);
+    case "finalSynced":
+      if (input.preserveSource && !input.verifyPreparedTarget) {
+        await reportUnifiedStep(deps, { name: "verify-target", status: "skipped" });
+        execution.phase = "targetVerified";
+        return null;
+      }
+      return runUnifiedStep(execution, "verify-target", "targetVerified", async () => {
+        await deps.setMigrationPhase?.("connecting");
+        await deps.client.verifyTarget({
+          migrationId: input.migrationId,
+          gatewayId: input.toGatewayId,
+          slug: input.slug,
+        });
+      });
+    case "targetVerified":
+      return runUnifiedTargetVerifiedPhase(execution, clock);
+    case "cutover":
+      return runUnifiedCutoverPhase(execution);
+    case "sourceRetired":
+      execution.phase = "complete";
+      deps.log(
+        `[user-migration-v2] ✅ migration complete migrationId=${input.migrationId} slug=${input.slug} ${input.fromGatewayId} → ${input.toGatewayId}`,
+      );
+      return { success: true, finalPhase: "complete", rolledBack: false };
+    default:
+      return { success: true, finalPhase: execution.phase, rolledBack: false };
+  }
+}
+
+async function readRecoveryOwner(execution: UnifiedExecution, phase: UserMigrationV2Phase): Promise<
+  { owner: string | null | undefined } | { pending: UserMigrationV2RunResult }
+> {
+  try {
+    return { owner: await execution.deps.readCurrentGateway?.() };
+  } catch (error) {
+    const message = `migration ownership lookup pending: status 503: ${errorText(error)}`;
+    execution.deps.log(`[user-migration-v2] ${message}`);
+    return {
+      pending: {
+        success: false,
+        finalPhase: execution.phase,
+        rolledBack: false,
+        errorAt: { phase, error: message },
+      },
+    };
+  }
+}
+
+async function confirmRelease(
+  deps: UserMigrationV2RunDeps,
+  name: string,
+  release: () => Promise<unknown>,
+): Promise<string | null> {
+  const wait = deps.wait ?? ((delayMs: number) => new Promise<void>((resolve) => setTimeout(resolve, delayMs)));
+  await reportUnifiedStep(deps, { name, status: "running" });
+  let lastError = "";
+  for (let attempt = 1; attempt <= RELEASE_ATTEMPTS; attempt++) {
+    try {
+      await release();
+      await reportUnifiedStep(deps, { name, status: "done" });
+      return null;
+    } catch (error) {
+      lastError = errorText(error);
+      deps.log(`[user-migration-v2] ⚠ ${name} attempt ${attempt}/${RELEASE_ATTEMPTS} failed: ${lastError}`);
+      if (attempt < RELEASE_ATTEMPTS) await wait(RELEASE_RETRY_DELAY_MS);
+    }
+  }
+  await reportUnifiedStep(deps, { name, status: "failed", error: lastError });
+  return lastError;
+}
+
+async function restoreSourceServing(
+  deps: UserMigrationV2RunDeps,
+  target: { gatewayId: string; uid: string } | null,
+): Promise<void> {
+  if (!target || !deps.setAssignmentState) return;
+  try {
+    await deps.setAssignmentState({ ...target, state: "serving" });
+  } catch (err) {
+    const msg = errorText(err);
+    deps.log(
+      `[user-migration-v2] ❌ FAILED to restore assignment serving for uid=${target.uid} on ${target.gatewayId}: ${msg} — ` +
+      "the user stays quiescing (edge answers 503) until the next retry or an operator repair",
+    );
+    throw err;
+  }
+}
+
+const TARGET_HOLDS_STORES_DURING_ROLLBACK: ReadonlySet<UserMigrationV2Phase> =
+  new Set(["sourceQuiesced", "finalSynced", "targetVerified"]);
+
+async function rollbackUnifiedExecution(execution: UnifiedExecution): Promise<{ rolledBack: boolean; error?: string }> {
+  const { input, deps, phase } = execution;
+  const restoreServing = execution.quiescingMarked
+    ? { gatewayId: input.fromGatewayId, uid: input.uid }
+    : null;
+  if (phase === "initialized") {
+    await restoreSourceServing(deps, restoreServing);
+    deps.log(`[user-migration-v2] no rollback needed at phase=${phase} (source still owns)`);
+    return { rolledBack: false };
+  }
+  const hasTargetFootprint = phase === "keysSynced" || phase === "preSynced" || TARGET_HOLDS_STORES_DURING_ROLLBACK.has(phase);
+  if (!hasTargetFootprint) {
+    deps.log(`[user-migration-v2] ⚠ cannot rollback from phase=${phase} — operator must intervene`);
+    return { rolledBack: false };
+  }
+  const failures: string[] = [];
+  await reportUnifiedStep(deps, { name: "rollback:unmount-target", status: "running" });
+  try {
+    if (TARGET_HOLDS_STORES_DURING_ROLLBACK.has(phase)) {
+      await deps.prepareRollbackTarget?.(input.toGatewayId, input.slug);
+    }
+    await deps.client.unmount({ migrationId: input.migrationId, gatewayId: input.toGatewayId, slug: input.slug });
+    await reportUnifiedStep(deps, { name: "rollback:unmount-target", status: "done" });
+    deps.log("[user-migration-v2] rollback unmount-gateway ok");
+  } catch (rbErr) {
+    const msg = errorText(rbErr);
+    failures.push(`rollback:unmount-target: ${msg}`);
+    await reportUnifiedStep(deps, { name: "rollback:unmount-target", status: "failed", error: msg });
+    deps.log(`[user-migration-v2] ⚠ rollback warn: unmount-gateway failed: ${msg}`);
+  }
+  if (failures.length > 0) return { rolledBack: false, error: failures.join("; ") };
+  if (TARGET_HOLDS_STORES_DURING_ROLLBACK.has(phase) && deps.prepareRollbackSource) {
+    await reportUnifiedStep(deps, { name: RETURN_SOURCE_STORES, status: "running" });
+    try {
+      await deps.prepareRollbackSource(input.fromGatewayId, input.slug);
+      await reportUnifiedStep(deps, { name: RETURN_SOURCE_STORES, status: "done" });
+    } catch (error) {
+      const msg = errorText(error);
+      await reportUnifiedStep(deps, { name: RETURN_SOURCE_STORES, status: "failed", error: msg });
+      deps.log(`[user-migration-v2] ⚠ rollback warn: agent stores not returned to ${input.fromGatewayId}: ${msg}`);
+      return { rolledBack: false, error: `${RETURN_SOURCE_STORES}: ${msg}` };
+    }
+  }
+  if (execution.quiesceStarted) {
+    const unreleased = await confirmRelease(deps, "rollback:resume-ingress", () =>
+      deps.client.resume({ migrationId: input.migrationId, gatewayId: input.fromGatewayId, slug: input.slug }),
+    );
+    if (unreleased) {
+      return { rolledBack: false, error: `source ingress on ${input.fromGatewayId} not resumed: ${unreleased}` };
+    }
+  }
+  await restoreSourceServing(deps, restoreServing);
+  return { rolledBack: true };
+}
+
+async function deferOnDrainPending(
+  execution: UnifiedExecution,
+  name: string,
+  message: string,
+): Promise<UserMigrationV2RunResult> {
+  const { input, deps } = execution;
+  await deps.client.resume({ migrationId: input.migrationId, gatewayId: input.fromGatewayId, slug: input.slug });
+  if (execution.quiescingMarked) {
+    await deps.setAssignmentState!({ gatewayId: input.fromGatewayId, uid: input.uid, state: "serving" });
+  }
+  await deps.setMigrationPhase?.("waiting");
+  await reportUnifiedStep(deps, { name, status: "skipped", error: message });
+  return { success: false, finalPhase: execution.phase, rolledBack: false, waitingForUserIdle: true };
+}
+
+async function handleUnifiedFailure(
+  execution: UnifiedExecution,
+  name: string,
+  phaseAtStart: UserMigrationV2Phase,
+  error: unknown,
+): Promise<UserMigrationV2RunResult> {
+  const { input, deps } = execution;
+  const message = errorText(error);
+  if ((name === WAIT_FOR_ACTIVE_WORK || name === QUIESCE_SOURCE) && error instanceof MigrationDrainPendingError) {
+    return deferOnDrainPending(execution, name, message);
+  }
+  const ownership = await readRecoveryOwner(execution, phaseAtStart);
+  if ("pending" in ownership) return ownership.pending;
+  const { owner } = ownership;
+  if (owner !== undefined && owner !== input.fromGatewayId) {
+    await reportUnifiedStep(deps, { name, status: "failed", error: message });
+    return {
+      success: false,
+      finalPhase: execution.phase,
+      rolledBack: false,
+      errorAt: {
+        phase: phaseAtStart,
+        error: owner === input.toGatewayId
+          ? `migration cutover committed; destination recovery pending: status 503: ${message}`
+          : "migration owner changed; recovery left to the current assignment",
+      },
+    };
+  }
+  if (execution.forwardOnly) {
+    await reportUnifiedStep(deps, { name, status: "failed", error: message });
+    deps.log(`[user-migration-v2] forward recovery pending migrationId=${input.migrationId}: ${message}`);
+    return {
+      success: false,
+      finalPhase: execution.phase,
+      rolledBack: false,
+      errorAt: { phase: phaseAtStart, error: `migration forward recovery pending: status 503: ${message}` },
+    };
+  }
+  if (execution.preDrainStarted && !execution.quiesceStarted) {
+    await deps.client.resume({ migrationId: input.migrationId, gatewayId: input.fromGatewayId, slug: input.slug });
+  }
+  await reportUnifiedStep(deps, { name, status: "failed", error: message });
+  deps.log(`[user-migration-v2] ❌ ${name} failed at phase=${phaseAtStart}: ${message}`);
+  if (execution.schedules.doc) {
+    await restoreScheduleTransfer(deps, {
+      migrationId: input.migrationId,
+      slug: input.slug,
+      gatewayId: input.fromGatewayId,
+      doc: execution.schedules.doc,
+    });
+  }
+  const rollback = await rollbackUnifiedExecution(execution);
+  if (rollback.error) {
+    deps.log(`[user-migration-v2] ❌ rollback incomplete migrationId=${input.migrationId} slug=${input.slug}: ${rollback.error}`);
+  }
+  return {
+    success: false,
+    finalPhase: execution.phase,
+    errorAt: {
+      phase: phaseAtStart,
+      error: rollback.error ? `${message} — ${rollback.error}` : message,
+    },
+    rolledBack: rollback.rolledBack,
+  };
+}
+
+export async function runUserMigrationV2(
+  input: UserMigrationV2RunInput,
+  deps: UserMigrationV2RunDeps,
+): Promise<UserMigrationV2RunResult> {
+  return withLogContext({
+    builderSlug: input.slug,
+    ...(input.operationId ? { operationId: input.operationId } : {}),
+    migrationId: input.migrationId,
+    category: "migration",
+    gatewayId: input.toGatewayId,
+    sourceGateway: input.fromGatewayId,
+    targetGateway: input.toGatewayId,
+  }, async () => {
+    const resuming = input.resumeForwardRecovery !== undefined;
+    const execution: UnifiedExecution = {
+      input,
+      deps,
+      crossGateway: input.crossGateway ?? input.fromGatewayId !== input.toGatewayId,
+      forwardOnly: resuming,
+      quiescingMarked: resuming,
+      quiesceStarted: resuming,
+      preDrainStarted: false,
+      schedules: {},
+      systemConfig: {
+        convergeTarget: input.convergeTargetSystemConfig,
+        sourceCommit: input.resumeForwardRecovery?.sourceSystemConfigCommit,
+      },
+      phase: resuming ? "sourceQuiesced" : "initialized",
+      sourceFlushed: resuming,
+    };
+    const keysPending = await resyncForwardRecoveryKeys(execution);
+    if (keysPending) return keysPending;
+    while (true) {
+      const result = await runNextUnifiedPhase(execution);
+      if (result) return result;
+    }
+  });
 }

@@ -41,14 +41,14 @@ export function openDatabase(options: { connection: DatabaseConnection; schema: 
     table,
     write: (work) => transaction("READ COMMITTED", async (client) => {
       await client.query(`SELECT value FROM ${table("counter")} WHERE id = 1 FOR UPDATE`);
-      let notified = false;
+      const notifiedUids = new Set<string>();
       const bumpVersion = async (uid: string) => {
         const { rows } = await client.query<{ value: string }>(`UPDATE ${table("counter")} SET value = value + 1 WHERE id = 1 RETURNING value`);
         const version = BigInt(rows[0].value);
         await client.query(`INSERT INTO ${table("version_log")} (version, uid) VALUES ($1, $2)`, [version.toString(), uid]);
-        if (!notified) {
-          await client.query("SELECT pg_notify('provisioning_service_changes', '')");
-          notified = true;
+        if (!notifiedUids.has(uid)) {
+          await client.query("SELECT pg_notify('provisioning_service_changes', $1)", [uid]);
+          notifiedUids.add(uid);
         }
         return version;
       };

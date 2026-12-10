@@ -14,7 +14,6 @@
  * (chat-client, identity-client) which have no openclaw dep.
  */
 
-// @ts-expect-error — resolved at runtime via the gateway base image's openclaw install (no local types)
 import { definePluginEntry, jsonResult, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { Type } from "typebox";
 

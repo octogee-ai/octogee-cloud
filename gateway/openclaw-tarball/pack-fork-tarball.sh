@@ -61,6 +61,7 @@ node "$PACKER_DIR/../verify-broker-plugin-runtime.mjs" "$FORK_DIR" "$(git rev-pa
 mkdir -p "$OUT_DIR"
 OUT_DIR="$(cd "$OUT_DIR" && pwd -P)"
 rm -f "$OUT_DIR"/openclaw-[0-9]*.tgz
+node "$PACKER_DIR/emit-plugin-types.mjs" "$FORK_DIR" "$OUT_DIR/openclaw-plugin-types" >&2
 
 OPENCLAW_PREPACK_ALLOW_UNRELEASED_CHANGELOG=1 \
   node --import ./scripts/tsx.mjs --input-type=module -e '

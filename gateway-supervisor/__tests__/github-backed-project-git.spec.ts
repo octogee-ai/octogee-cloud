@@ -70,7 +70,7 @@ const { buildBrokeredLifecycleAdapter } = await import("../lib/user-lifecycle-br
 const SLUG = "alice";
 const GITHUB_REMOTE = "https://github.com/octogee-ai/demo.git";
 const GITHUB_REMOTE_B = "https://github.com/octogee-ai/demo2.git";
-const GITEA_SSH_REMOTE = `git@gitea:${SLUG}/demo.git`;
+const GITEA_SSH_REMOTE = `http://gitea-http.octogee.svc.cluster.local:3000/${SLUG}/demo.git`;
 const MATERIALIZED_TOKEN = "ghs_materialized_token_must_not_touch_disk";
 
 const savedEnv: Record<string, string | undefined> = {};

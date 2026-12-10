@@ -11,6 +11,11 @@ import type {
   WatchSubscription,
 } from "@octogee/core/platform-state";
 import { userPlacementDocument } from "./user-placement-document.js";
+import {
+  createFleetK8sInformerCache,
+  type FleetK8sInformerCache,
+  type K8sApiClient,
+} from "./k8s-api-client.js";
 
 export const FLEET_INFORMER_REATTACH_MS_DEFAULT = 60_000;
 
@@ -34,6 +39,7 @@ export interface FleetInformer {
   assignments(): readonly Stored<WatchRecords["assignments"]>[] | null;
   users(): readonly Stored<PlatformUserRecord>[] | null;
   usersWithoutMalformed(): MirrorWithoutMalformed<"builders"> | null;
+  k8sCache?: FleetK8sInformerCache;
   subscribe<A extends MirroredAggregate>(aggregate: A, subscriber: MirrorSubscriber<A>): () => void;
   subscribeUnassignedUsers?(wake: () => void): () => void;
   stop(): void;
@@ -43,6 +49,9 @@ export interface FleetInformerDeps {
   store: PlatformStateStore;
   log: (message: string) => void;
   reattachMs?: number;
+  k8sCache?: FleetK8sInformerCache;
+  k8sClient?: K8sApiClient;
+  k8sNamespace?: string;
 }
 
 const RECORD_KEYS: { readonly [A in MirroredAggregate]: (record: Stored<WatchRecords[A]>) => string } = {
@@ -267,6 +276,16 @@ export function createFleetInformer(deps: FleetInformerDeps): FleetInformer {
     });
   };
 
+  const k8sCache =
+    deps.k8sCache ??
+    (deps.k8sClient && deps.k8sNamespace
+      ? createFleetK8sInformerCache({
+          client: deps.k8sClient,
+          namespace: deps.k8sNamespace,
+          log,
+        })
+      : undefined);
+
   watchRecords("gateways");
   watchRecords("fleetRegistry");
   watchRecords("assignments");
@@ -279,6 +298,7 @@ export function createFleetInformer(deps: FleetInformerDeps): FleetInformer {
     assignments: () => mirrors.assignments.read(),
     users: () => mirrors.builders.read(),
     usersWithoutMalformed: () => mirrors.builders.readWithoutMalformed(),
+    ...(k8sCache ? { k8sCache } : {}),
     subscribe: <A extends MirroredAggregate>(aggregate: A, subscriber: MirrorSubscriber<A>) => {
       const registered: Set<MirrorSubscriber<A>> = subscribers[aggregate];
       registered.add(subscriber);
@@ -290,6 +310,7 @@ export function createFleetInformer(deps: FleetInformerDeps): FleetInformer {
     },
     stop: () => {
       stopped = true;
+      k8sCache?.stop();
       placementListeners.clear();
       subscribers.gateways.clear();
       subscribers.fleetRegistry.clear();

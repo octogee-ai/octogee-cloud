@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
 export const PLATFORM_CONTEXT = "platform";
 export const PRODUCT_ROOT = "product";
+export const NODE_BASE_IMAGE = "octogee-node-base";
+export const NODE_BASE_DOCKERFILE = "docker/octogee-node-base/Dockerfile";
 
 export const IMAGE_BUILDS = {
   "glm-controller": { dockerfile: "platform/fleet-controller/Dockerfile", context: PLATFORM_CONTEXT, overlays: { overlay: "fleet-controller" } },
@@ -25,13 +28,14 @@ export const overlayContexts = (overlays = {}, cwd = process.cwd()) => Object.fr
     .map(([context, pkg]) => [context, `${PRODUCT_ROOT}/${pkg}`]),
 );
 
-export function imagePlan(name, { repository, sha, builds = IMAGE_BUILDS }, cwd = process.cwd()) {
+export function imagePlan(name, { repository, sha, builds = IMAGE_BUILDS, nodeBase = "" }, cwd = process.cwd()) {
   if (!builds[name]) throw new Error(`Unknown image: ${name}`);
   if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error("A full source SHA is required");
   if (!/^[a-z0-9.-]+\/[a-z0-9-]+\/[a-z0-9-]+$/.test(repository)) throw new Error("Invalid registry repository");
   const { overlays, contexts, ...build } = builds[name];
+  const nodeContext = nodeBase && build.context === PLATFORM_CONTEXT ? nodeBaseContext(repository, nodeBase) : {};
   return {
-    ...build, contexts: { ...contexts, ...(build.context === PLATFORM_CONTEXT ? productContext(cwd) : {}), ...overlayContexts(overlays, cwd) },
+    ...build, contexts: { ...contexts, ...nodeContext, ...(build.context === PLATFORM_CONTEXT ? productContext(cwd) : {}), ...overlayContexts(overlays, cwd) },
     name, repository, buildArgs: { BUILD_SHA: sha.slice(0, 7) },
     tag: `${repository}/${name}:${sha.slice(0, 7)}`,
     labels: { "org.opencontainers.image.revision": sha },
@@ -93,3 +97,49 @@ export const gatewayBaseRecipe = (context = PLATFORM_CONTEXT) => [
   ".dockerignore", "gateway/openclaw-tarball/extract-npm.sh", ...recipe("gateway/Dockerfile.base", context),
 ];
 export const isolatedBaseRecipe = (context = PLATFORM_CONTEXT) => recipe("gateway/Dockerfile.isolated-base", context);
+export const nodeBaseRecipe = (context = PLATFORM_CONTEXT) => [
+  ".dockerignore", ...recipe(NODE_BASE_DOCKERFILE, context),
+];
+
+const sha256 = value => createHash("sha256").update(value).digest("hex");
+
+export function nodeBaseTag(context = PLATFORM_CONTEXT) {
+  const digest = sha256(
+    nodeBaseRecipe(context).sort().map(file => `${sha256(readFileSync(join(context, file)))}  ${file}\n`).join(""),
+  );
+  return `inputs-${digest}`;
+}
+
+export function nodeBaseRef(repository, tag) {
+  if (!/^[a-z0-9.-]+\/[a-z0-9-]+\/[a-z0-9-]+$/.test(repository)) throw new Error("Invalid registry repository");
+  if (!/^inputs-[a-f0-9]{64}$/.test(tag ?? "")) throw new Error("An immutable node base tag is required");
+  return `${repository}/${NODE_BASE_IMAGE}:${tag}`;
+}
+
+export function nodeBaseContext(repository, tag) {
+  return { [NODE_BASE_IMAGE]: `docker-image://${nodeBaseRef(repository, tag)}` };
+}
+
+export function nodeBaseBuildArgs(ref, context = PLATFORM_CONTEXT) {
+  return [
+    "buildx", "build", "--platform=linux/amd64", `--file=${join(context, NODE_BASE_DOCKERFILE)}`,
+    `--tag=${ref}`, "--provenance=false", "--sbom=false", "--push", context,
+  ];
+}
+
+export async function ensureNodeBase(
+  { repository, tag = nodeBaseTag(), context = PLATFORM_CONTEXT },
+  { exists, lock = (_key, task) => task(), run, now = Date.now },
+) {
+  const ref = nodeBaseRef(repository, tag);
+  if (await exists(ref)) return { image: NODE_BASE_IMAGE, tag, result: "found", seconds: 0 };
+  return lock(`node-base-${tag}`, async () => {
+    const started = now();
+    if (await exists(ref)) return { image: NODE_BASE_IMAGE, tag, result: "found", seconds: 0 };
+    await run("docker", nodeBaseBuildArgs(ref, context));
+    return { image: NODE_BASE_IMAGE, tag, result: "built", seconds: Math.round((now() - started) / 1000) };
+  });
+}
+
+export const dockerfileUsesNodeBase = dockerfilePath =>
+  existsSync(dockerfilePath) && /^ARG\s+NODE_BASE_IMAGE=octogee-node-base\b/m.test(readFileSync(dockerfilePath, "utf8"));

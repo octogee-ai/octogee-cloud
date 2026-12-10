@@ -28,6 +28,8 @@ import {
 } from "@octogee/shared/types/fleet-controller";
 
 export const EVICT_AFTER_STREAK = 2;
+export const DEFAULT_HEARTBEAT_POLL_CONCURRENCY = 32;
+export const DEFAULT_HEARTBEAT_POLL_TIMEOUT_MS = 5_000;
 
 export function createBackgroundGatewayRecovery(recover: (gatewayId: string) => Promise<void>, log: (message: string) => void): (gatewayId: string) => void {
   const pending = new Set<string>();
@@ -67,23 +69,17 @@ export interface GatewayHeartbeatRecord {
 }
 
 export interface GatewayHeartbeatPollerDeps {
-  /** Gateways the fleet controller should report for (running/desired-live). */
   listGatewayIds: () => Promise<string[]>;
-  /** Signed read of the gateway's /fleet-state; null when unreachable (do not clobber the doc). */
-  fetchFleetState: (gatewayId: string) => Promise<GatewayFleetState | null>;
-  /** Slugs assigned to this gateway in Firestore (users gatewayId==id, complete). */
+  fetchFleetState: (gatewayId: string, signal?: AbortSignal) => Promise<GatewayFleetState | null>;
   readAssignedSlugs: (gatewayId: string) => Promise<string[]>;
-  /** Persist live telemetry; the impl stamps lastHeartbeatAt. */
   writeHeartbeat: (gatewayId: string, record: GatewayHeartbeatRecord) => Promise<void>;
-  /** Reconcile a gateway whose signed fleet-state endpoint is not reachable yet. */
   onUnreachable?: (gatewayId: string) => Promise<void> | void;
   ownsEviction?: (gatewayId: string) => Promise<boolean>;
-  /** Tear down a departed user's local footprint on the gateway (pod /unmount).
-   *  Omit to disable controller-driven eviction (e.g. no fleet secret configured). */
   evictSlug?: (gatewayId: string, slug: string) => Promise<void>;
   listActiveMigrations: () => Promise<readonly { input?: { fromGatewayId?: unknown } }[]>;
-  /** Consecutive departed-observations before eviction (debounce). Default 2. */
   evictAfterStreak?: number;
+  concurrency?: number;
+  pollTimeoutMs?: number;
   log: (msg: string) => void;
 }
 
@@ -241,11 +237,84 @@ export function heartbeatRecordFrom(state: GatewayFleetState, assigned: string[]
   return record;
 }
 
+function raceWithAbort<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new Error("aborted"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new Error("aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+interface PollSingleGatewayContext {
+  deps: GatewayHeartbeatPollerDeps;
+  streaks: EvictionStreaks;
+  inFlight: EvictionInFlight;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
+async function applyPolledGatewayState(
+  ctx: PollSingleGatewayContext,
+  gatewayId: string,
+  state: NonNullable<Awaited<ReturnType<GatewayHeartbeatPollerDeps["fetchFleetState"]>>>,
+): Promise<void> {
+  const { deps, streaks, inFlight, signal } = ctx;
+  const assigned = await deps.readAssignedSlugs(gatewayId);
+  if (signal?.aborted) return;
+  await deps.writeHeartbeat(gatewayId, heartbeatRecordFrom(state, assigned));
+  if (signal?.aborted) return;
+  if (deps.ownsEviction && !(await deps.ownsEviction(gatewayId))) {
+    streaks.delete(gatewayId);
+    return;
+  }
+  await evictDepartedForGateway(
+    deps,
+    gatewayId,
+    { footprint: state.users, assigned, migratingIn: state.migratingIn ?? [] },
+    { streaks, inFlight },
+  );
+}
+
+async function pollSingleGateway(ctx: PollSingleGatewayContext, gatewayId: string): Promise<void> {
+  const { deps, timeoutMs, signal } = ctx;
+  if (signal?.aborted) return;
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  const effectiveSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
+  try {
+    const state = await raceWithAbort(deps.fetchFleetState(gatewayId, effectiveSignal), effectiveSignal);
+    if (signal?.aborted) return;
+    if (!state) {
+      await deps.onUnreachable?.(gatewayId);
+      return;
+    }
+    await applyPolledGatewayState(ctx, gatewayId, state);
+  } catch (err) {
+    if (signal?.aborted) return;
+    deps.log(`[gateway-poll] ⚠ ${gatewayId}: ${errMsg(err)} — will retry next tick`);
+  }
+}
+
 export async function pollGatewayHeartbeatsOnce(
   deps: GatewayHeartbeatPollerDeps,
   streaks: EvictionStreaks = new Map(),
   inFlight: EvictionInFlight = new Set(),
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) return;
   let gatewayIds: string[];
   try {
     gatewayIds = await deps.listGatewayIds();
@@ -253,45 +322,51 @@ export async function pollGatewayHeartbeatsOnce(
     deps.log(`[gateway-poll] ⚠ failed to list gateways: ${errMsg(err)}`);
     return;
   }
+  if (gatewayIds.length === 0 || signal?.aborted) return;
 
-  for (const gatewayId of gatewayIds) {
-    try {
-      const state = await deps.fetchFleetState(gatewayId);
-      if (!state) {
-        await deps.onUnreachable?.(gatewayId);
-        continue;
-      }
-      const assigned = await deps.readAssignedSlugs(gatewayId);
-      await deps.writeHeartbeat(gatewayId, heartbeatRecordFrom(state, assigned));
-      if (deps.ownsEviction && !(await deps.ownsEviction(gatewayId))) {
-        streaks.delete(gatewayId);
-        continue;
-      }
-      await evictDepartedForGateway(
-        deps,
-        gatewayId,
-        { footprint: state.users, assigned, migratingIn: state.migratingIn ?? [] },
-        { streaks, inFlight },
-      );
-    } catch (err) {
-      deps.log(`[gateway-poll] ⚠ ${gatewayId}: ${errMsg(err)} — will retry next tick`);
+  const requestedConcurrency = deps.concurrency ?? DEFAULT_HEARTBEAT_POLL_CONCURRENCY;
+  const concurrency = Math.max(1, Math.min(Math.floor(requestedConcurrency), gatewayIds.length));
+  const timeoutMs = Math.max(1, deps.pollTimeoutMs ?? DEFAULT_HEARTBEAT_POLL_TIMEOUT_MS);
+  const pollCtx: PollSingleGatewayContext = { deps, streaks, inFlight, timeoutMs, signal };
+
+  let nextIndex = 0;
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (!signal?.aborted) {
+      const index = nextIndex;
+      if (index >= gatewayIds.length) return;
+      nextIndex = index + 1;
+      await pollSingleGateway(pollCtx, gatewayIds[index]!);
     }
-  }
+  });
+  await Promise.all(workers);
 }
 
 export function startGatewayHeartbeatPoller(
   deps: GatewayHeartbeatPollerDeps,
   intervalMs: number,
+  signal?: AbortSignal,
 ): () => void {
   const streaks: EvictionStreaks = new Map();
   const inFlight: EvictionInFlight = new Set();
   let running = false;
+  let stopped = signal?.aborted ?? false;
   const timer = setInterval(() => {
-    if (running) return;
+    if (stopped || signal?.aborted || running) return;
     running = true;
-    void pollGatewayHeartbeatsOnce(deps, streaks, inFlight)
+    void pollGatewayHeartbeatsOnce(deps, streaks, inFlight, signal)
       .catch((error) => deps.log(`[gateway-poll] ⚠ tick failed: ${errMsg(error)}`))
       .finally(() => { running = false; });
   }, intervalMs);
-  return () => clearInterval(timer);
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    clearInterval(timer);
+    signal?.removeEventListener("abort", stop);
+  };
+  if (stopped) {
+    clearInterval(timer);
+  } else {
+    signal?.addEventListener("abort", stop, { once: true });
+  }
+  return stop;
 }

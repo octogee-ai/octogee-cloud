@@ -309,6 +309,7 @@ const FRESH_RESTORE_GIT_ACTIONS = new Set([
   "GET /internal/gitea/repo-exists",
   "POST /internal/gitea/ensure-user",
   "POST /internal/gitea/ensure-project-coach-repo",
+  "POST /internal/gitea/http-token",
 ]);
 
 export async function readHeldBuilderGitAccess(

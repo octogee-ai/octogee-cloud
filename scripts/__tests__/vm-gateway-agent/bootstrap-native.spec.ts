@@ -168,3 +168,105 @@ it("prefetches before assignment, refreshes a changed image, and reuses it witho
     await done;
   }
 });
+
+it("stays in warm standby without starting tenant containers until bound and transitions sub-second on default polling", async () => {
+  const root = await mkdtemp(`${tmpdir()}/octogee-bootstrap-warm-`);
+  roots.push(root);
+  await mkdir(`${root}/bin`);
+  for (const name of ["curl", "df", "docker", "iptables", "ufw"]) await writeFile(`${root}/bin/${name}`, mock, { mode: 0o755 });
+  const binaries = resolve(import.meta.dirname, "../../../desktop/image/rootfs/usr/local/bin");
+  await writeFile(`${root}/bin/octo-gateway-firewall`, await readFile(`${binaries}/octo-gateway-firewall`), { mode: 0o755 });
+  await writeFile(`${root}/bin/octo-desktop-control-secret`, await readFile(`${binaries}/octo-desktop-control-secret`), { mode: 0o755 });
+  const script = `${root}/bootstrap`;
+  await writeFile(
+    script,
+    (await readFile(`${binaries}/octo-gateway-agent`, "utf8"))
+      .replace("/usr/local/bin/octo-gateway-firewall", `${root}/bin/octo-gateway-firewall`)
+      .replace("/usr/local/bin/octo-desktop-control-secret", `OCTO_CONTROL_SECRET_DIR="${root}/control-secret" ${root}/bin/octo-desktop-control-secret`),
+  );
+  await writeFile(`${root}/gateway-image`, "registry.invalid/gateway@sha256:warm");
+  await writeFile(`${root}/octogee-claimed`, "false");
+  const child = spawn("bash", [script], {
+    env: { ...process.env, PATH: `${root}/bin:${process.env.PATH}`, BOOTSTRAP_FIXTURE: root, OCTO_VM_STATE_ROOT: `${root}/state` },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const done = new Promise<number | null>((accept, reject) => { child.once("close", accept); child.once("error", reject); });
+  const events = async () => (await readFile(`${root}/events`, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as string[]);
+  try {
+    await expect.poll(async () => readFile(`${root}/cached`, "utf8").catch(() => ""), { timeout: 5_000 }).toBe("registry.invalid/gateway@sha256:warm");
+    await writeFile(`${root}/octogee-claimed`, "true");
+    await new Promise((r) => setTimeout(r, 200));
+    expect((await events()).some((args) => args[0] === "run")).toBe(false);
+    const boundAt = Date.now();
+    await writeFile(`${root}/gateway-id`, "b-warm");
+    await writeFile(`${root}/octogee-api-url`, "https://api.invalid");
+    await expect.poll(async () => (await events()).some((args) => args[0] === "run"), { timeout: 1_500 }).toBe(true);
+    expect(Date.now() - boundAt).toBeLessThan(1_500);
+  } finally {
+    child.kill("SIGTERM");
+    await done;
+  }
+});
+
+it("refreshes bound cluster-pod-cidr firewall and mounts hot-attached home disk before docker run on warm bind", async () => {
+  const root = await mkdtemp(`${tmpdir()}/octogee-bootstrap-warm-bind-`);
+  roots.push(root);
+  await mkdir(`${root}/bin`);
+  for (const name of ["curl", "df", "docker", "iptables", "ufw"]) await writeFile(`${root}/bin/${name}`, mock, { mode: 0o755 });
+  await writeFile(
+    `${root}/bin/mountpoint`,
+    `#!/usr/bin/env bash\n[ -f "${root}/home-mounted" ]\n`,
+    { mode: 0o755 },
+  );
+  await writeFile(
+    `${root}/bin/octo-home-disk`,
+    `#!/usr/bin/env bash\nset -euo pipefail\necho '["octo-home-disk"]' >> "${root}/events"\nrm -rf "${root}/state/tokens" "${root}/state/volumes"\ntouch "${root}/home-mounted"\n`,
+    { mode: 0o755 },
+  );
+  const binaries = resolve(import.meta.dirname, "../../../desktop/image/rootfs/usr/local/bin");
+  await writeFile(`${root}/bin/octo-gateway-firewall`, await readFile(`${binaries}/octo-gateway-firewall`), { mode: 0o755 });
+  await writeFile(`${root}/bin/octo-desktop-control-secret`, await readFile(`${binaries}/octo-desktop-control-secret`), { mode: 0o755 });
+  const script = `${root}/bootstrap`;
+  await writeFile(
+    script,
+    (await readFile(`${binaries}/octo-gateway-agent`, "utf8"))
+      .replace("/usr/local/bin/octo-gateway-firewall", `${root}/bin/octo-gateway-firewall`)
+      .replace("/usr/local/bin/octo-desktop-control-secret", `OCTO_CONTROL_SECRET_DIR="${root}/control-secret" ${root}/bin/octo-desktop-control-secret`),
+  );
+  await writeFile(`${root}/gateway-image`, "registry.invalid/gateway@sha256:warm");
+  await writeFile(`${root}/octogee-claimed`, "false");
+  const child = spawn("bash", [script], {
+    env: {
+      ...process.env,
+      PATH: `${root}/bin:${process.env.PATH}`,
+      BOOTSTRAP_FIXTURE: root,
+      OCTO_VM_STATE_ROOT: `${root}/state`,
+      OCTO_HOME_DISK_BIN: `${root}/bin/octo-home-disk`,
+      OCTO_HOME_DEVICE: `${root}/fake-home-dev`,
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const done = new Promise<number | null>((accept, reject) => { child.once("close", accept); child.once("error", reject); });
+  const events = async () => (await readFile(`${root}/events`, "utf8").catch(() => "")).trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as string[]);
+  try {
+    await expect.poll(async () => readFile(`${root}/cached`, "utf8").catch(() => ""), { timeout: 5_000 }).toBe("registry.invalid/gateway@sha256:warm");
+    await writeFile(`${root}/fake-home-dev`, "attached");
+    await writeFile(`${root}/cluster-pod-cidr`, "10.200.0.0/16");
+    await writeFile(`${root}/gateway-id`, "b-warm-bound");
+    await writeFile(`${root}/octogee-api-url`, "https://api.invalid");
+    await expect.poll(async () => (await events()).some((args) => args[0] === "run"), { timeout: 2_000 }).toBe(true);
+    const all = await events();
+    const refreshedFwIdx = all.findIndex((args) => args[0] === "ufw" && args.includes("10.200.0.0/16"));
+    const homeDiskIdx = all.findIndex((args) => args[0] === "octo-home-disk");
+    const runIdx = all.findIndex((args) => args[0] === "run");
+    expect(refreshedFwIdx).toBeGreaterThan(-1);
+    expect(homeDiskIdx).toBeGreaterThan(-1);
+    expect(refreshedFwIdx).toBeLessThan(runIdx);
+    expect(homeDiskIdx).toBeLessThan(runIdx);
+    expect((await stat(`${root}/state/tokens`)).mode & 0o777).toBe(0o700);
+    expect((await stat(`${root}/state/volumes`)).isDirectory()).toBe(true);
+  } finally {
+    child.kill("SIGTERM");
+    await done;
+  }
+});

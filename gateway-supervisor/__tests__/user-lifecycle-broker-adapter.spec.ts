@@ -3896,132 +3896,48 @@ describe("buildBrokeredLifecycleAdapter git key give-up", () => {
     await fs.rm(userDir, { recursive: true, force: true });
   });
 
-  it.each([
-    ["with the marker of a registered key", HOLDER],
-    ["with no marker, as after a put whose wait expired before the marker was written", undefined],
-  ])("releases the service row and this pod's own host key when a migration source unmounts the user %s", async (_name, marker) => {
-    await keyOnDisk(marker);
+  it("clears legacy key directory on unmount without calling retired SSH release endpoints", async () => {
+    await keyOnDisk(HOLDER);
     const releaseGitKey = vi.fn(async () => "released" as const);
     const { adapter } = importedUser(releaseGitKey);
 
     await expect(adapter.removeImportedUserBySlug!("alice")).resolves.toMatchObject({ wasMounted: true, steps: ["config-patch-remove", "delete-dir"] });
 
-    expect(releaseGitKey).toHaveBeenCalledExactlyOnceWith("alice", PUBLIC_KEY);
-    expect(gitHostMocks.releaseKey).toHaveBeenCalledExactlyOnceWith("alice", PUBLIC_KEY);
-    expect(releaseGitKey.mock.invocationCallOrder[0]).toBeLessThan(gitHostMocks.releaseKey.mock.invocationCallOrder[0]!);
+    expect(releaseGitKey).not.toHaveBeenCalled();
+    expect(gitHostMocks.releaseKey).not.toHaveBeenCalled();
     expect(fsSync.existsSync(keyDir)).toBe(false);
   });
 
-  it("releases on the git host alone when the platform does not run the provisioning service", async () => {
-    await keyOnDisk(HOLDER);
-    const { adapter, log } = importedUser(vi.fn(async () => "not-configured" as const));
-
-    await adapter.removeImportedUserBySlug!("alice");
-
-    expect(gitHostMocks.releaseKey).toHaveBeenCalledExactlyOnceWith("alice", PUBLIC_KEY);
-    expect(fsSync.existsSync(keyDir)).toBe(false);
-    expect(log.mock.calls.some(([, fields]) => fields?.status === "failed")).toBe(false);
-  });
-
-  it("keeps the key and logs a failure when a release fails during the unmount, which still removes the user", async () => {
-    await keyOnDisk(HOLDER);
-    const { adapter, log } = importedUser(vi.fn(async () => { throw new Error("fleet-broker POST /internal/fleet/git-key/release → 502"); }));
-
-    await expect(adapter.removeImportedUserBySlug!("alice")).resolves.toMatchObject({ wasMounted: true });
-
-    expect(gitHostMocks.releaseKey).toHaveBeenCalledExactlyOnceWith("alice", PUBLIC_KEY);
-    expect(fsSync.existsSync(path.join(keyDir, "id_ed25519"))).toBe(true);
-    expect(fsSync.existsSync(userDir)).toBe(false);
-    expect(log).toHaveBeenCalledWith(expect.stringContaining("provisioning service release failed"), { status: "failed" });
-    expect(log).toHaveBeenCalledWith(expect.stringContaining("[remove:alice]"), { status: "failed" });
-  });
-
-  it("deletes an erased user's key even when its release fails, and logs the failed release", async () => {
-    await keyOnDisk(HOLDER);
-    await fs.rm(userDir, { recursive: true, force: true });
-    const configBefore = await fs.readFile(OPENCLAW_CONFIG).catch(() => null);
-    await fs.writeFile(OPENCLAW_CONFIG, JSON.stringify({ database: { families: { agent: { engine: "postgres" } } } }));
-    const log = vi.fn();
-    const agentsDetach = vi.fn(async ({ agentId }: { agentId: string }) => ({ ok: true as const, agentId, failed: [] }));
-    const rpc = mkRemovalRpc({ agents: { entries: keyedRoster(["octogee-bob-coach"]) } }, { agentsDetach });
-    const releaseGitKey = vi.fn(async () => { throw new Error("fleet-broker POST /internal/fleet/git-key/release → 502"); });
-    const adapter = buildBrokeredLifecycleAdapter({ client: mkClient({ releaseGitKey }), rpc, procRoot: path.join(testRuntime.dir, "key-proc"), log });
-    try {
-      const ids = ["octogee-alice-coach"];
-      await expect(adapter.removeImportedUserBySlug!("alice", undefined, undefined, undefined, ids)).resolves.toMatchObject({ releasedAgentIds: ids });
-    } finally {
-      if (configBefore) await fs.writeFile(OPENCLAW_CONFIG, configBefore);
-      else await fs.rm(OPENCLAW_CONFIG, { force: true });
-    }
-
-    expect(fsSync.existsSync(keyDir)).toBe(false);
-    expect(log).toHaveBeenCalledWith(expect.stringContaining("provisioning service release failed"), { status: "failed" });
-    expect(log).toHaveBeenCalledWith(expect.stringContaining("deleted the erased user's key"), { status: "failed" });
-  });
-
-  it("gives up the key on disk before a key import replaces it", async () => {
+  it("clears legacy key directory before a key import or whole-state import without SSH broker calls", async () => {
     await keyOnDisk(HOLDER);
     const releaseGitKey = vi.fn(async () => "released" as const);
     const { adapter } = importedUser(releaseGitKey);
 
     await adapter.prepareKeyImportDir("alice");
-
-    expect(releaseGitKey).toHaveBeenCalledExactlyOnceWith("alice", PUBLIC_KEY);
-    expect(gitHostMocks.releaseKey).toHaveBeenCalledExactlyOnceWith("alice", PUBLIC_KEY);
     expect(fsSync.existsSync(keyDir)).toBe(false);
-  });
 
-  it("prepares an isolated Builder key import when the provisioning service cannot be reached", async () => {
     await keyOnDisk();
-    const releaseGitKey = vi.fn(async () => { throw new TypeError("fetch failed"); });
-    const adapter = buildBrokeredLifecycleAdapter({
+    const wholeStateAdapter = buildBrokeredLifecycleAdapter({
       client: mkClient({ releaseGitKey }),
-      rpc: mkGatewayRpc(),
+      rpc: mkGatewayRpc({ agentsDetach: vi.fn(async ({ agentId }: { agentId: string }) => ({ ok: true as const, agentId })) }),
+      procRoot: path.join(testRuntime.dir, "key-proc"),
       log: vi.fn(),
-      isIsolatedGateway: () => true,
     });
-
-    await expect(adapter.prepareKeyImportDir("alice")).resolves.toBe(testRuntime.dir);
+    await wholeStateAdapter.prepareImportDir("alice", "default");
 
     expect(releaseGitKey).not.toHaveBeenCalled();
-    expect(gitHostMocks.releaseKey).toHaveBeenCalledExactlyOnceWith("alice", PUBLIC_KEY);
+    expect(gitHostMocks.releaseKey).not.toHaveBeenCalled();
     expect(fsSync.existsSync(keyDir)).toBe(false);
   });
 
-  it("refuses a key import, keeping the key on disk, when its release fails", async () => {
-    await keyOnDisk(HOLDER);
-    gitHostMocks.releaseKey.mockRejectedValue(new Error("gitea-broker POST /internal/gitea/release-user-key → 502"));
-    const { adapter, log } = importedUser(vi.fn(async () => "released" as const));
-
-    await expect(adapter.prepareKeyImportDir("alice")).rejects.toThrow("release-user-key");
-
-    expect(fsSync.existsSync(path.join(keyDir, "id_ed25519"))).toBe(true);
-    expect(log).toHaveBeenCalledWith(expect.stringContaining("git host release failed"), { status: "failed" });
-  });
-
-  it("gives up the key on disk before a whole-state import replaces it", async () => {
-    await keyOnDisk();
-    const releaseGitKey = vi.fn(async () => "released" as const);
-    const log = vi.fn();
-    const adapter = buildBrokeredLifecycleAdapter({ client: mkClient({ releaseGitKey }), rpc: mkGatewayRpc({ agentsDetach: vi.fn(async ({ agentId }: { agentId: string }) => ({ ok: true as const, agentId })) }),
-      procRoot: path.join(testRuntime.dir, "key-proc"), log });
-
-    await adapter.prepareImportDir("alice", "default");
-
-    expect(releaseGitKey).toHaveBeenCalledExactlyOnceWith("alice", PUBLIC_KEY);
-    expect(gitHostMocks.releaseKey).toHaveBeenCalledExactlyOnceWith("alice", PUBLIC_KEY);
-    expect(fsSync.existsSync(keyDir)).toBe(false);
-  });
-
-  it("gives the core unmount the same release", async () => {
+  it("returns absent from giveUpUserGitKey while removing any legacy key directory on disk", async () => {
     await keyOnDisk();
     const releaseGitKey = vi.fn(async () => "released" as const);
     const { adapter } = importedUser(releaseGitKey);
 
-    await expect(adapter.giveUpUserGitKey("alice")).resolves.toBe("released");
-
-    expect(releaseGitKey).toHaveBeenCalledExactlyOnceWith("alice", PUBLIC_KEY);
-    expect(gitHostMocks.releaseKey).toHaveBeenCalledExactlyOnceWith("alice", PUBLIC_KEY);
+    await expect(adapter.giveUpUserGitKey("alice")).resolves.toBe("absent");
+    expect(releaseGitKey).not.toHaveBeenCalled();
+    expect(gitHostMocks.releaseKey).not.toHaveBeenCalled();
     expect(fsSync.existsSync(keyDir)).toBe(false);
   });
 });

@@ -123,18 +123,26 @@ export function createApp(deps: AppDependencies): express.Express {
       throw new ApiError(400, INVALID, "expectedResourceVersion must be a resource version string");
     }
     const { outcome, resource } = await deps.store.put(uid, spec, { sourceRevision, expectedResourceVersion: expected });
-    deps.notifier.wakeAll();
+    deps.notifier.wakeAll(uid);
     response.status(WRITE_STATUS[outcome]).json(resource);
   });
 
   v1.get("/users/:uid/provisioning", requireRole("writer", "reader"), waitLimit, async (request, response) => {
     const uid = uidOf(request);
     const waitFor = integer(request.query.waitForGeneration, "waitForGeneration", 1, Number.MAX_SAFE_INTEGER);
+    const waitIfMissing = boolean(request.query.waitIfMissing, "waitIfMissing") ?? false;
     const until = waitFor === undefined ? 0 : deadline(request);
     const signal = closedSignal(request, response);
     for (;;) {
+      const epoch = deps.notifier.epochFor(uid);
       const resource = await deps.store.get(uid);
-      if (!resource) throw new ApiError(404, "not-found", "no provisioning for this user");
+      if (!resource) {
+        if (waitFor !== undefined && waitIfMissing && Date.now() < until && !signal.aborted) {
+          await deps.notifier.waitSince(epoch, until - Date.now(), signal, uid);
+          continue;
+        }
+        throw new ApiError(404, "not-found", "no provisioning for this user");
+      }
       const settled = waitFor === undefined
         || resource.status.observedGeneration >= waitFor
         || resource.status.work.state === "parked"
@@ -144,7 +152,7 @@ export function createApp(deps: AppDependencies): express.Express {
         response.json(resource);
         return;
       }
-      await deps.notifier.wait(until - Date.now(), signal);
+      await deps.notifier.waitSince(epoch, until - Date.now(), signal, uid);
     }
   });
 
@@ -152,7 +160,7 @@ export function createApp(deps: AppDependencies): express.Express {
     const uid = uidOf(request);
     const sourceRevision = parseSourceRevision(((request.body ?? {}) as { sourceRevision?: unknown }).sourceRevision);
     await deps.store.delete(uid, sourceRevision);
-    deps.notifier.wakeAll();
+    deps.notifier.wakeAll(uid);
     response.status(204).end();
   });
 
@@ -166,7 +174,7 @@ export function createApp(deps: AppDependencies): express.Express {
     const key = request.header("idempotency-key");
     if (key !== undefined && (key.length === 0 || key.length > 200)) throw new ApiError(400, INVALID, "Idempotency-Key must be 1 to 200 characters");
     const outcome = await deps.store.retry(uid, expected, key);
-    deps.notifier.wakeAll();
+    deps.notifier.wakeAll(uid);
     if (outcome.kind === "replayed") response.status(outcome.status).json(outcome.body);
     else response.status(202).json(outcome.resource);
   });
@@ -187,6 +195,7 @@ export function createApp(deps: AppDependencies): express.Express {
     const until = deadline(request);
     const signal = closedSignal(request, response);
     for (;;) {
+      const epoch = deps.notifier.epoch;
       const changes = await deps.store.changesSince(BigInt(from), limit);
       if (changes.kind === "expired") throw new ApiError(410, "resource-version-expired", "resourceVersion is outside the retained change window; list again");
       const changed = changes.items.length > 0 || changes.deleted.length > 0;
@@ -198,7 +207,7 @@ export function createApp(deps: AppDependencies): express.Express {
         } satisfies UserProvisioningWatchResponse);
         return;
       }
-      await deps.notifier.wait(until - Date.now(), signal);
+      await deps.notifier.waitSince(epoch, until - Date.now(), signal);
     }
   };
 
@@ -282,10 +291,15 @@ export function createApp(deps: AppDependencies): express.Express {
 
   app.use("/v1", v1);
   app.use((_request, response) => sendError(response, 404, "not-found", "no such route"));
+  app.use(createErrorHandler(deps.log));
 
-  app.use((error: unknown, request: Request, response: Response, _next: NextFunction) => {
+  return app;
+}
+
+function createErrorHandler(log: Logger) {
+  return (error: unknown, request: Request, response: Response, _next: NextFunction) => {
     if (response.headersSent) {
-      deps.log.error("request failed after the response started", { path: request.path, error: error instanceof Error ? error.message : String(error) });
+      log.error("request failed after the response started", { path: request.path, error: error instanceof Error ? error.message : String(error) });
       response.end();
       return;
     }
@@ -294,12 +308,10 @@ export function createApp(deps: AppDependencies): express.Express {
     if (status === 400 || status === 413 || (error as { type?: unknown }).type === "entity.parse.failed") {
       return sendError(response, 400, "invalid-request", "the request body is not valid JSON or is too large");
     }
-    deps.log.error("request failed", { method: request.method, path: request.path, error: error instanceof Error ? error.message : String(error) });
+    log.error("request failed", { method: request.method, path: request.path, error: error instanceof Error ? error.message : String(error) });
     response.setHeader("Retry-After", "5");
     sendError(response, 503, "unavailable", "the service could not complete the request; retry later");
-  });
-
-  return app;
+  };
 }
 
 export type { UserProvisioning };

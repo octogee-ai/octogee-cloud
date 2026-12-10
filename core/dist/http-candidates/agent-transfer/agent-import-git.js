@@ -6,7 +6,7 @@ import path from "node:path";
 import { acquireWorkspaceMutationLeaseSync } from "../../workspace-mutation-lease.js";
 import { classifyAgentImportArchivePath, } from "@octogee/shared/types/agent-import";
 import { getExtension, getMimeType, isTextFile } from "../../workspace/route-helpers.js";
-import { WORKSPACE_GIT_HARDENING_PINS, workspaceMutationLeaseGitDir, workspaceGitCommandArgs, workspaceGitEnvironment, } from "../../workspace/workspace-git.js";
+import { WORKSPACE_GIT_HARDENING_PINS, resolveWorkspaceGiteaHttpToken, workspaceMutationLeaseGitDir, workspaceGitCommandArgs, workspaceGitEnvironment, } from "../../workspace/workspace-git.js";
 const SHA_RE = /^[0-9a-f]{40}$/;
 const IMPORT_ID_RE = /^[A-Za-z0-9._-]{1,160}$/;
 const MAX_COMMAND_OUTPUT = 16 * 1024 * 1024;
@@ -175,10 +175,15 @@ function agentImportGitArgs(cwd, args) {
 function agentImportGitEnvironment(env, cwd) {
     return workspaceGitEnvironment(env ?? buildAgentImportGitEnvironment(), cwd);
 }
-function git(cwd, args, env, label = "git") {
+async function agentImportGitEnvironmentForCommand(cwd, args, env) {
+    const needsRemoteGiteaAuth = (args[0] === "push" || args[0] === "ls-remote") && args.includes("origin");
+    const giteaToken = needsRemoteGiteaAuth ? await resolveWorkspaceGiteaHttpToken(cwd) : null;
+    return workspaceGitEnvironment(env ?? buildAgentImportGitEnvironment(), cwd, undefined, giteaToken);
+}
+async function git(cwd, args, env, label = "git") {
     return command(GIT_COMMAND, agentImportGitArgs(cwd, args), {
         cwd,
-        env: agentImportGitEnvironment(env, cwd),
+        env: await agentImportGitEnvironmentForCommand(cwd, args, env),
         label,
     });
 }
@@ -198,10 +203,10 @@ function gitDefault(cwd, args, options = {}) {
         ...(options.maxOutput === undefined ? {} : { maxOutput: options.maxOutput }),
     });
 }
-function gitCommand(cwd, args, options = {}) {
+async function gitCommand(cwd, args, options = {}) {
     return command(GIT_COMMAND, agentImportGitArgs(cwd, args), {
         cwd,
-        env: agentImportGitEnvironment(options.env, cwd),
+        env: await agentImportGitEnvironmentForCommand(cwd, args, options.env),
         ...(options.label === undefined ? {} : { label: options.label }),
         ...(options.input === undefined ? {} : { input: options.input }),
     });

@@ -12,6 +12,7 @@ import {
 import { getExtension, getMimeType, isTextFile } from "../../workspace/route-helpers.js";
 import {
   WORKSPACE_GIT_HARDENING_PINS,
+  resolveWorkspaceGiteaHttpToken,
   workspaceMutationLeaseGitDir,
   workspaceGitCommandArgs,
   workspaceGitEnvironment,
@@ -265,10 +266,20 @@ function agentImportGitEnvironment(env?: NodeJS.ProcessEnv, cwd?: string): NodeJ
   return workspaceGitEnvironment(env ?? buildAgentImportGitEnvironment(), cwd);
 }
 
-function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, label = "git"): Promise<string> {
+async function agentImportGitEnvironmentForCommand(
+  cwd: string,
+  args: readonly string[],
+  env?: NodeJS.ProcessEnv,
+): Promise<NodeJS.ProcessEnv> {
+  const needsRemoteGiteaAuth = (args[0] === "push" || args[0] === "ls-remote") && args.includes("origin");
+  const giteaToken = needsRemoteGiteaAuth ? await resolveWorkspaceGiteaHttpToken(cwd) : null;
+  return workspaceGitEnvironment(env ?? buildAgentImportGitEnvironment(), cwd, undefined, giteaToken);
+}
+
+async function git(cwd: string, args: string[], env?: NodeJS.ProcessEnv, label = "git"): Promise<string> {
   return command(GIT_COMMAND, agentImportGitArgs(cwd, args), {
     cwd,
-    env: agentImportGitEnvironment(env, cwd),
+    env: await agentImportGitEnvironmentForCommand(cwd, args, env),
     label,
   });
 }
@@ -299,14 +310,14 @@ function gitDefault(
   });
 }
 
-function gitCommand(
+async function gitCommand(
   cwd: string,
   args: string[],
   options: { env?: NodeJS.ProcessEnv; label?: string; input?: string | Buffer } = {},
 ): Promise<string> {
   return command(GIT_COMMAND, agentImportGitArgs(cwd, args), {
     cwd,
-    env: agentImportGitEnvironment(options.env, cwd),
+    env: await agentImportGitEnvironmentForCommand(cwd, args, options.env),
     ...(options.label === undefined ? {} : { label: options.label }),
     ...(options.input === undefined ? {} : { input: options.input }),
   });

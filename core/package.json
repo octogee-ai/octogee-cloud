@@ -1,7 +1,7 @@
 {
   "name": "@octogee/core",
   "version": "1.0.0",
-  "description": "Octogee shared runtime \u2014 consumers depend on its built interface, never its source.",
+  "description": "Octogee shared runtime — consumers depend on its built interface, never its source.",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -277,10 +277,6 @@
       "types": "./dist/fleet-migration-client.d.ts",
       "default": "./dist/fleet-migration-client.js"
     },
-    "./fleet-migration-runner": {
-      "types": "./dist/fleet-migration-runner.d.ts",
-      "default": "./dist/fleet-migration-runner.js"
-    },
     "./scheduler-custody": {
       "types": "./dist/scheduler-custody.d.ts",
       "default": "./dist/scheduler-custody.js"
@@ -508,10 +504,6 @@
     "./mattermost/project-agent": {
       "types": "./dist/mattermost/project-agent.d.ts",
       "default": "./dist/mattermost/project-agent.js"
-    },
-    "./mattermost/provision": {
-      "types": "./dist/mattermost/provision.d.ts",
-      "default": "./dist/mattermost/provision.js"
     },
     "./workspace-manifest": {
       "types": "./dist/workspace-manifest.d.ts",
@@ -1159,9 +1151,6 @@
       "fleet-migration-client": [
         "dist/fleet-migration-client.d.ts"
       ],
-      "fleet-migration-runner": [
-        "dist/fleet-migration-runner.d.ts"
-      ],
       "scheduler-custody": [
         "dist/scheduler-custody.d.ts"
       ],
@@ -1311,9 +1300,6 @@
       ],
       "mattermost/nuke": [
         "dist/mattermost/nuke.d.ts"
-      ],
-      "mattermost/provision": [
-        "dist/mattermost/provision.d.ts"
       ],
       "workspace-manifest": [
         "dist/workspace-manifest.d.ts"

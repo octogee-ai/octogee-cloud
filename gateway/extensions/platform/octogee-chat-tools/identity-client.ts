@@ -1,4 +1,4 @@
-import { constants } from "node:fs";
+import { constants, type Stats } from "node:fs";
 import { lstat, open, readFile, realpath, stat, type FileHandle } from "node:fs/promises";
 import * as path from "node:path";
 
@@ -226,9 +226,9 @@ export async function readWorkspaceAvatarBase64(
 }
 
 export interface AvatarFileOps {
-  lstat(filePath: string): ReturnType<typeof lstat>;
-  realpath(filePath: string): ReturnType<typeof realpath>;
-  stat(filePath: string): ReturnType<typeof stat>;
+  lstat(filePath: string): Promise<Stats>;
+  realpath(filePath: string): Promise<string>;
+  stat(filePath: string): Promise<Stats>;
   open(filePath: string, flags: number): Promise<FileHandle>;
 }
 

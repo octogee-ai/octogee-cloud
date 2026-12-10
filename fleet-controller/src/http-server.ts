@@ -7,7 +7,7 @@ import type { GatewayArtifact } from "@octogee/core/gateway-live-release";
 
 import express, { Router, type Express, type Request, type Response, type NextFunction } from "express";
 import type { Server } from "node:http";
-import { rateLimit } from "express-rate-limit";
+import { ipKeyGenerator, rateLimit } from "express-rate-limit";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
 import { publicAppOriginsFromEnv } from "@octogee/core/public-app-origins";
 import { renderMetrics } from "./metrics.js";
@@ -102,8 +102,22 @@ export type ProductAdminRoutes = (
   },
 ) => void;
 
+export interface HttpLeaderStatus {
+  readonly isLeader: boolean;
+  readonly identity: string;
+  readonly holderIdentity: string | null;
+  readonly leaseName: string;
+  readonly transitions: number;
+}
+
+export const DEFAULT_ADMIN_RATE_LIMIT_MAX = 600;
+export const DEFAULT_ADMIN_RATE_LIMIT_WINDOW_MS = 60_000;
+
 export interface HttpServerDeps {
   addProductAdminRoutes?: ProductAdminRoutes;
+  adminRateLimitMax?: number;
+  adminRateLimitWindowMs?: number;
+  leaderStatus?: () => HttpLeaderStatus;
   userAccounts?: UserAccounts | undefined;
   discoverDeletionProductContext?: ((uid: string) => Promise<Readonly<Record<string, unknown>>>) | undefined;
   productAdminUserDetail?: AdminUserProductDetail | undefined;
@@ -432,9 +446,19 @@ function addAdminFleetEventRoute(
   });
 }
 
-function addHealthAndMetricsRoutes(app: Express): void {
+function addHealthAndMetricsRoutes(app: Express, leaderStatus?: () => HttpLeaderStatus): void {
   app.get("/healthz", (_req, res) => {
-    res.json({ ok: true, service: "glm-controller" });
+    if (!leaderStatus) {
+      res.json({ ok: true, service: "glm-controller" });
+      return;
+    }
+    const status = leaderStatus();
+    res.json({
+      ok: true,
+      service: "glm-controller",
+      role: status.isLeader ? "leader" : "standby",
+      leader: status.holderIdentity,
+    });
   });
 
   app.get("/metrics", (_req, res) => {
@@ -473,7 +497,14 @@ export function createHttpServer(deps: HttpServerDeps): Express {
   app.use(corsMiddleware);
   app.use(express.json());
 
-  addHealthAndMetricsRoutes(app);
+  addHealthAndMetricsRoutes(app, deps.leaderStatus);
+
+  const adminRateLimitWindowMs = deps.adminRateLimitWindowMs ?? DEFAULT_ADMIN_RATE_LIMIT_WINDOW_MS;
+  const adminRateLimitMax = deps.adminRateLimitMax ?? DEFAULT_ADMIN_RATE_LIMIT_MAX;
+  const rateLimitResponse = {
+    error: "rate_limit_exceeded",
+    message: "Too many admin requests; retry later",
+  };
 
   if (deps.reviewBuilderOwnerProduct) {
     const ownerRebuild = Router();
@@ -487,10 +518,25 @@ export function createHttpServer(deps: HttpServerDeps): Express {
   }
 
   const adminRouter = Router();
+  if (deps.leaderStatus) {
+    const readLeaderStatus = deps.leaderStatus;
+    adminRouter.use((_req, res, next) => {
+      const status = readLeaderStatus();
+      res.setHeader("X-Fleet-Controller-Role", status.isLeader ? "leader" : "standby");
+      if (status.holderIdentity) {
+        res.setHeader("X-Fleet-Controller-Leader", status.holderIdentity);
+      }
+      next();
+    });
+  }
   adminRouter.use(rateLimit({
-    windowMs: 60_000, limit: 1200, standardHeaders: false, legacyHeaders: false,
+    windowMs: adminRateLimitWindowMs,
+    limit: Math.max(adminRateLimitMax * 2, 1200),
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
     skipSuccessfulRequests: true,
     requestWasSuccessful: req => req.isAdmin === true,
+    message: rateLimitResponse,
   }));
   adminRouter.use(
     createRequireAdmin({
@@ -502,8 +548,12 @@ export function createHttpServer(deps: HttpServerDeps): Express {
   );
 
   adminRouter.use(rateLimit({
-    windowMs: 60_000, limit: 300, standardHeaders: "draft-7", legacyHeaders: false,
-    keyGenerator: req => req.uid!,
+    windowMs: adminRateLimitWindowMs,
+    limit: adminRateLimitMax,
+    standardHeaders: "draft-7",
+    legacyHeaders: false,
+    keyGenerator: req => req.uid ?? ipKeyGenerator(req.ip ?? ""),
+    message: rateLimitResponse,
   }));
 
   addAdminFleetEventRoute(

@@ -1599,3 +1599,76 @@ describe("createHttpServer — fleet-events watcher sharing", () => {
     expect(registry.attachCount("builders")).toBe(2);
   });
 });
+
+describe("createHttpServer — /api/admin rate limiting and leader status", () => {
+  let store: FakeStore;
+
+  beforeEach(() => {
+    store = emptyStore();
+    store.users["admin-uid"] = { email: "admin@octogee.com" };
+    store.configs["admin-uid"] = { role: "admin" };
+  });
+
+  it("returns JSON 429 before expensive admin handlers when adminRateLimitMax is exceeded", async () => {
+    let handlerCalls = 0;
+    const app = createHttpServer(buildDeps(store, {
+      adminRateLimitMax: 3,
+      adminRateLimitWindowMs: 60_000,
+      addProductAdminRoutes: (router) => {
+        router.get("/expensive", (_req, res) => {
+          handlerCalls += 1;
+          res.json({ ok: true });
+        });
+      },
+    }));
+
+    for (let i = 0; i < 3; i += 1) {
+      const ok = await request(app)
+        .get("/api/admin/expensive")
+        .set("Authorization", "Bearer admin-token");
+      expect(ok.status).toBe(200);
+    }
+
+    const blocked = await request(app)
+      .get("/api/admin/expensive")
+      .set("Authorization", "Bearer admin-token");
+    expect(blocked.status).toBe(429);
+    expect(blocked.body).toEqual({
+      error: "rate_limit_exceeded",
+      message: expect.any(String),
+    });
+    expect(handlerCalls).toBe(3);
+  });
+
+  it("serves /healthz as 200 on both leader and standby replicas with role metadata", async () => {
+    let leader = false;
+    const app = createHttpServer(buildDeps(store, {
+      leaderStatus: () => ({
+        isLeader: leader,
+        identity: "glm-controller-pod-b",
+        holderIdentity: leader ? "glm-controller-pod-b" : "glm-controller-pod-a",
+        leaseName: "glm-controller-leader",
+        transitions: 1,
+      }),
+    }));
+
+    const standbyRes = await request(app).get("/healthz");
+    expect(standbyRes.status).toBe(200);
+    expect(standbyRes.body).toEqual({
+      ok: true,
+      service: "glm-controller",
+      role: "standby",
+      leader: "glm-controller-pod-a",
+    });
+
+    leader = true;
+    const leaderRes = await request(app).get("/healthz");
+    expect(leaderRes.status).toBe(200);
+    expect(leaderRes.body).toEqual({
+      ok: true,
+      service: "glm-controller",
+      role: "leader",
+      leader: "glm-controller-pod-b",
+    });
+  });
+});

@@ -18,7 +18,7 @@ import { agentIdsFromConfig } from "./byosub-restore.js";
 import { OPENCLAW_DIR, readOpenClawConfig } from "./config.js";
 import { activationManifestTarPath, readActivationManifest } from "./migration-activation-manifest.js";
 import { withUserRemoval } from "./user-removal-exclusion.js";
-import { startGitKeyResyncForPod, type GitKeyResyncRoster } from "./git-key-resync.js";
+import type { GitKeyResyncRoster } from "./git-key-resync.js";
 import { clearLeftoverPreStopMarker, podPreStopMarker, type PreStopMarker } from "./prestop-marker.js";
 import {
   materializeBrokerProfilesForAgents,
@@ -957,15 +957,22 @@ export function materializeDeferredBrokerProfiles(
   return shared;
 }
 
+const FAST_READINESS_POLL_STEPS_MS = [50, 100, 250, 500] as const;
+
+function nextReadinessPollDelayMs(attempt: number, ceilingMs: number): number {
+  const step = FAST_READINESS_POLL_STEPS_MS[Math.min(attempt, FAST_READINESS_POLL_STEPS_MS.length - 1)]!;
+  return Math.min(step, ceilingMs);
+}
+
 export async function waitForBrokerProfilesSettled(input: {
   sweep: () => Promise<BrokerProfileReadiness>;
   sleep?: (ms: number) => Promise<void>;
 }): Promise<void> {
   const sleep = input.sleep
     ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  while (true) {
+  for (let attempt = 0; ; attempt += 1) {
     if ((await input.sweep()).settled) return;
-    await sleep(1_000);
+    await sleep(nextReadinessPollDelayMs(attempt, 1_000));
   }
 }
 
@@ -1051,7 +1058,7 @@ export async function waitForOpenClawHealthz(input: {
     ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
   const now = input.now ?? Date.now;
   const deadline = input.timeoutMs === undefined ? null : now() + input.timeoutMs;
-  while (true) {
+  for (let attempt = 0; ; attempt += 1) {
     await input.assertCurrent?.();
     if (await input.probeHealthz()) {
       const admitted = await probeNativeRpcAdmission(input.probeAdmission);
@@ -1062,7 +1069,7 @@ export async function waitForOpenClawHealthz(input: {
     if (deadline !== null && now() >= deadline) {
       throw new Error(`OpenClaw healthz did not answer within ${input.timeoutMs}ms`);
     }
-    await sleep(1_000);
+    await sleep(nextReadinessPollDelayMs(attempt, 1_000));
   }
 }
 
@@ -1648,24 +1655,11 @@ async function mountUserWithPublication(input: {
 
 export function withGitKeyResync(
   startReconcile: () => () => void,
-  adapter: UserLifecycleAdapter,
-  roster: GitKeyResyncRoster | null,
-  marker: PreStopMarker,
+  _adapter: UserLifecycleAdapter,
+  _roster: GitKeyResyncRoster | null,
+  _marker: PreStopMarker,
 ): () => () => void {
-  if (roster === null) return startReconcile;
-  return () => {
-    const stopReconcile = startReconcile();
-    const stopKeyResync = startGitKeyResyncForPod({
-      adapter,
-      mountedUsers: () => getMountObservedSlugs(adapter),
-      roster,
-      marker,
-    });
-    return () => {
-      stopKeyResync();
-      stopReconcile();
-    };
-  };
+  return startReconcile;
 }
 
 function createReconcileEnsureSlug(params: {

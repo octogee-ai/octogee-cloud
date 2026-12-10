@@ -1,4 +1,4 @@
-import { PLATFORM_CONTEXT, findReusable, productContext, publishImage } from "./image-build.mjs";
+import { NODE_BASE_DOCKERFILE, NODE_BASE_IMAGE, PLATFORM_CONTEXT, findReusable, nodeBaseRef, productContext, publishImage } from "./image-build.mjs";
 
 const BASE = "octogee-gateway-base";
 const ISOLATED_BASE = "octogee-gateway-builder-base";
@@ -18,13 +18,28 @@ const requireImmutable = (tag, label) => {
   if (!/^inputs-[a-f0-9]{64}$/.test(tag ?? "")) throw new Error(`An immutable ${label} is required`);
 };
 
-export function gatewayBakePlan({ repository, sha, base, isolatedBase, toolchain, build, edge = PLATFORM_EDGE }, cwd = process.cwd()) {
+function validateBakeInputs({ repository, sha, base, isolatedBase, nodeBase, build }) {
   if (!/^[a-f0-9]{40}$/.test(sha)) throw new Error("A full source SHA is required");
   if (!/^[a-z0-9.-]+\/[a-z0-9-]+\/[a-z0-9-]+$/.test(repository)) throw new Error("Invalid registry repository");
   requireImmutable(base, "gateway base");
-  if (!/^inputs-[a-f0-9]{64}-builder-[a-f0-9]{12}$/.test(isolatedBase ?? "") || !isolatedBase.startsWith(`${base}-`)) throw new Error("An immutable isolated base over the gateway base is required");
+  if (!/^inputs-[a-f0-9]{64}-builder-[a-f0-9]{12}$/.test(isolatedBase ?? "") || !isolatedBase.startsWith(`${base}-`)) {
+    throw new Error("An immutable isolated base over the gateway base is required");
+  }
+  if (nodeBase) requireImmutable(nodeBase, "node base");
   const unknown = build.images.filter(image => !IMAGES.includes(image));
   if (unknown.length) throw new Error(`Unknown gateway image: ${unknown.join(", ")}`);
+}
+
+function edgeDefinition(edge, { repository, nodeBase, build }) {
+  if (edge.dockerfile !== PLATFORM_EDGE.dockerfile || (edge.context ?? PLATFORM_CONTEXT) !== PLATFORM_CONTEXT) {
+    return edge;
+  }
+  const source = nodeBase && !build.nodeBase ? `docker-image://${nodeBaseRef(repository, nodeBase)}` : `target:${NODE_BASE_IMAGE}`;
+  return { ...edge, contexts: { ...edge.contexts, [NODE_BASE_IMAGE]: source } };
+}
+
+export function gatewayBakePlan({ repository, sha, base, isolatedBase, nodeBase = "", toolchain, build, edge = PLATFORM_EDGE }, cwd = process.cwd()) {
+  validateBakeInputs({ repository, sha, base, isolatedBase, nodeBase, build });
   const short = sha.slice(0, 7);
   const baseRef = { [BASE]: `${repository}/${BASE}:${base}`, [ISOLATED_BASE]: `${repository}/${ISOLATED_BASE}:${isolatedBase}` };
   const inRun = { [BASE]: build.base, [ISOLATED_BASE]: build.isolatedBase };
@@ -51,7 +66,10 @@ export function gatewayBakePlan({ repository, sha, base, isolatedBase, toolchain
       contexts: { [BASE]: from(BASE), ...systemContext },
       args: { ...systemArg, BUILDER_TOOLCHAIN_LOCK_SHA256: toolchain.lockSha256, BUILDER_TOOL_GROUPS_SHA256: toolchain.groupsSha256 },
     },
-    "gateway-edge": build.images.includes("gateway-edge") && image("gateway-edge", edge),
+    [NODE_BASE_IMAGE]: Boolean(nodeBase && build.nodeBase) && {
+      ...common, ...cached(NODE_BASE_IMAGE), dockerfile: NODE_BASE_DOCKERFILE, tags: [nodeBaseRef(repository, nodeBase)],
+    },
+    "gateway-edge": build.images.includes("gateway-edge") && image("gateway-edge", edgeDefinition(edge, { repository, nodeBase, build })),
     "octogee-gateway": build.images.includes("octogee-gateway") && image("octogee-gateway", {
       dockerfile: "gateway/Dockerfile", contexts: { [BASE]: from(BASE), ...systemContext, ...product }, args: runtimeArgs,
     }),
@@ -67,14 +85,31 @@ export function gatewayBakePlan({ repository, sha, base, isolatedBase, toolchain
       ...common, ...cached(SYSTEM), dockerfile: "gateway/Dockerfile.base", target: "gateway-system", output: ["type=cacheonly"],
     };
   }
+  if (!target[NODE_BASE_IMAGE] && Object.values(target).some(definition => definition.contexts?.[NODE_BASE_IMAGE] === `target:${NODE_BASE_IMAGE}`)) {
+    target[NODE_BASE_IMAGE] = {
+      ...common, ...cached(NODE_BASE_IMAGE), dockerfile: NODE_BASE_DOCKERFILE, output: ["type=cacheonly"],
+    };
+  }
   return { group: { default: { targets } }, target };
 }
 
-export async function buildGatewayImages({ repository, sha, base, isolatedBase, toolchain, edge, force = false, root = process.cwd() }, { exists, script, bake, prepareBase, now = Date.now }) {
+function gatewaySummaryRows({ base, isolatedBase, short, build, found, seconds }) {
+  return [
+    { image: BASE, tag: base, result: build.base ? "built" : "found", seconds: build.base ? seconds : 0 },
+    { image: ISOLATED_BASE, tag: isolatedBase, result: build.isolatedBase ? "built" : "found", seconds: build.isolatedBase ? seconds : 0 },
+    ...IMAGES.map(image => ({ image, tag: short, result: found[image].result || "built", seconds: found[image].result ? 0 : seconds })),
+  ];
+}
+
+export async function buildGatewayImages(
+  { repository, sha, base, isolatedBase, nodeBase = "", toolchain, edge, force = false, root = process.cwd() },
+  { exists, script, bake, prepareBase, now = Date.now },
+) {
   const short = sha.slice(0, 7);
   const build = {
     base: !(await exists(`${repository}/${BASE}:${base}`)),
     isolatedBase: !(await exists(`${repository}/${ISOLATED_BASE}:${isolatedBase}`)),
+    nodeBase: false,
     images: [],
   };
   const salts = { "gateway-edge": "", "octogee-gateway": base, "octogee-gateway-builder": isolatedBase };
@@ -83,7 +118,10 @@ export async function buildGatewayImages({ repository, sha, base, isolatedBase, 
     found[image] = await findReusable(image, { repository, sha, base: salt, force }, { exists, script });
     if (!found[image].result) build.images.push(image);
   }
-  const plan = gatewayBakePlan({ repository, sha, base, isolatedBase, toolchain, build, edge }, root);
+  if (nodeBase && build.images.includes("gateway-edge")) {
+    build.nodeBase = !(await exists(nodeBaseRef(repository, nodeBase)));
+  }
+  const plan = gatewayBakePlan({ repository, sha, base, isolatedBase, nodeBase, toolchain, build, edge }, root);
   const started = now();
   if (plan.group.default.targets.length) {
     if (build.base || plan.target[SYSTEM]) await prepareBase();
@@ -94,9 +132,5 @@ export async function buildGatewayImages({ repository, sha, base, isolatedBase, 
     `${repository}/octogee-gateway-builder:${short}`, String(ISOLATED_MAX_COMPRESSED_BYTES), repository.split("/")[1],
   ]);
   for (const image of IMAGES) await publishImage(image, { repository, sha }, found[image], { script });
-  return [
-    { image: BASE, tag: base, result: build.base ? "built" : "found", seconds: build.base ? seconds : 0 },
-    { image: ISOLATED_BASE, tag: isolatedBase, result: build.isolatedBase ? "built" : "found", seconds: build.isolatedBase ? seconds : 0 },
-    ...IMAGES.map(image => ({ image, tag: short, result: found[image].result || "built", seconds: found[image].result ? 0 : seconds })),
-  ];
+  return gatewaySummaryRows({ base, isolatedBase, short, build, found, seconds });
 }

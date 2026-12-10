@@ -1095,3 +1095,39 @@ describe("held Native source transport", () => {
     }
   });
 });
+
+describe("anchor-only quiesce and flush transport", () => {
+  it("preserves cleanWorkspaceAnchor from quiesce and forwards anchorOnly on flushGateway", async () => {
+    const anchor = { commit: "a".repeat(40), remoteCommit: "a".repeat(40), clean: true as const };
+    const { calls, fakeFetch } = captureFetch((call) => {
+      if (call.url.includes("/quiesce/")) {
+        return Response.json({ migrationId: "mig-1", slug: "alice", drained: true, runningCount: 0, cleanWorkspaceAnchor: anchor });
+      }
+      return Response.json({ migrationId: "mig-1", slug: "alice", ok: true, durationMs: 2, steps: [], anchorOnly: true, workspaceAnchorCommit: anchor.commit });
+    });
+    const client = createMigrationClient({
+      privateKey: PRIVATE_KEY,
+      resolveGatewayUrl: () => "https://fleet-test.example.com",
+      fetch: fakeFetch,
+      transferState: transferNotUnderTest,
+    });
+
+    const quiesced = await client.quiesce({ migrationId: "mig-1", gatewayId: "gw-a", slug: "alice" });
+    expect(quiesced.cleanWorkspaceAnchor).toEqual(anchor);
+
+    const flushed = await client.flushGateway({
+      migrationId: "mig-1",
+      gatewayId: "gw-a",
+      slug: "alice",
+      reason: "migration-final",
+      anchorOnly: true,
+      expectedWorkspaceCommit: anchor.commit,
+    });
+    expect(flushed).toMatchObject({ ok: true, anchorOnly: true, workspaceAnchorCommit: anchor.commit });
+    expect(JSON.parse(calls[1]!.body!)).toMatchObject({
+      reason: "migration-final",
+      anchorOnly: true,
+      expectedWorkspaceCommit: anchor.commit,
+    });
+  });
+});

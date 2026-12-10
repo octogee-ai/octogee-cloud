@@ -1,4 +1,3 @@
-// @ts-expect-error resolved by the OpenClaw runtime
 import { definePluginEntry, type OpenClawPluginApi } from "openclaw/plugin-sdk/core";
 import { setTimeout as sleep } from "node:timers/promises";
 import { bootstrapWorkspaceIdentities } from "@octogee/core/openclaw-workspace-bootstrap";
@@ -6,6 +5,7 @@ import { bootstrapWorkspaceIdentities } from "@octogee/core/openclaw-workspace-b
 export default definePluginEntry({
   id: "octogee-identity-tools",
   name: "Octogee Workspace Identity Initialization",
+  description: "Initialize workspace agent identities.",
   register(api: OpenClawPluginApi) {
     let controller: AbortController;
     let work: Promise<void>;

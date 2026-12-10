@@ -1,14 +1,23 @@
 import { describe, expect, it, vi } from "vitest";
-import { MigrationTransportError, type MigrationClient } from "./fleet-migration-client.js";
+import { MigrationDrainPendingError, MigrationRpcError, MigrationTransportError, type MigrationClient } from "./fleet-migration-client.js";
 import {
   advanceUserMigrationV2,
   beginUserMigrationV2Abort,
   classifyUserMigrationV2Error,
+  restoreScheduleTransfer,
+  runUserMigrationV2,
   userMigrationV2GatewayRootFence,
   isUserMigrationV2PostIntent,
   isUserMigrationV2Transition,
   type UserMigrationV2Deps,
+  type UserMigrationV2RunDeps,
+  type UserMigrationV2RunInput,
 } from "./user-migration-v2.js";
+import type {
+  ScheduleRecord,
+  ScheduleRestoreResult,
+  ScheduleTransferDoc,
+} from "@octogee/shared/types/fleet-controller";
 import type {
   UserMigrationV2Phase,
   UserMigrationV2State,
@@ -541,5 +550,221 @@ describe("durable scheduler handoff onto a held gateway VM", () => {
     expect(calls).toEqual(["source:resume"]);
     expect(d.setSourceAssignmentState).toHaveBeenCalledWith("serving");
     expect(d.client.resume).toHaveBeenCalled();
+  });
+});
+
+describe("anchor-only fast quiesce in advanceUserMigrationV2", () => {
+  const ANCHOR_COMMIT = "c".repeat(40);
+
+  it("propagates attested clean workspace anchor from quiesce through flush to final transfer", async () => {
+    const d = deps();
+    const client = d.client as unknown as Record<string, ReturnType<typeof vi.fn>>;
+    client.quiesce
+      .mockResolvedValueOnce({ migrationId: "mig-op-1", slug: "alice", drained: true, runningCount: 0 })
+      .mockResolvedValueOnce({
+        migrationId: "mig-op-1",
+        slug: "alice",
+        drained: true,
+        runningCount: 0,
+        cleanWorkspaceAnchor: { commit: ANCHOR_COMMIT, remoteCommit: ANCHOR_COMMIT, clean: true },
+      });
+    client.flushGateway.mockResolvedValueOnce({
+      migrationId: "mig-op-1",
+      slug: "alice",
+      ok: true,
+      durationMs: 1,
+      steps: [],
+      systemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT,
+      anchorOnly: true,
+      workspaceAnchorCommit: ANCHOR_COMMIT,
+    });
+
+    const quiesced = await advanceUserMigrationV2(state("preSynced"), d);
+    expect(quiesced).toMatchObject({ phase: "sourceQuiesced", cleanWorkspaceAnchorCommit: ANCHOR_COMMIT });
+    expect(client.flushGateway).toHaveBeenCalledWith(expect.objectContaining({
+      reason: "migration-final",
+      anchorOnly: true,
+      expectedWorkspaceCommit: ANCHOR_COMMIT,
+    }));
+
+    const synced = await advanceUserMigrationV2(quiesced, d);
+    expect(synced.phase).toBe("finalSynced");
+    expect(client.transferState).toHaveBeenCalledWith(expect.objectContaining({
+      mode: "final",
+      anchorOnly: true,
+      workspaceAnchorCommit: ANCHOR_COMMIT,
+    }));
+  });
+
+  it("falls back to full delta transfer when target rejects anchor-only final transfer with 409 mismatch", async () => {
+    const d = deps();
+    const client = d.client as unknown as Record<string, ReturnType<typeof vi.fn>>;
+    client.transferState
+      .mockRejectedValueOnce(new MigrationRpcError("/finish-rsync-import/target: 409 workspace anchor mismatch", { status: 409 }))
+      .mockResolvedValueOnce({ migrationId: "mig-op-1", slug: "alice", imported: true });
+
+    const synced = await advanceUserMigrationV2({ ...state("sourceQuiesced"), cleanWorkspaceAnchorCommit: ANCHOR_COMMIT }, d);
+    expect(synced.phase).toBe("finalSynced");
+    expect(client.transferState).toHaveBeenCalledTimes(2);
+    expect(client.transferState.mock.calls[0]![0]).toMatchObject({ mode: "final", anchorOnly: true, workspaceAnchorCommit: ANCHOR_COMMIT });
+    expect(client.transferState.mock.calls[1]![0].anchorOnly).toBeUndefined();
+    expect(client.transferState.mock.calls[1]![0].workspaceAnchorCommit).toBeUndefined();
+  });
+
+  it("falls back to full delta transfer when quiesce anchor commit disagrees with remoteCommit", async () => {
+    const d = deps();
+    const client = d.client as unknown as Record<string, ReturnType<typeof vi.fn>>;
+    client.quiesce
+      .mockResolvedValueOnce({ migrationId: "mig-op-1", slug: "alice", drained: true, runningCount: 0 })
+      .mockResolvedValueOnce({
+        migrationId: "mig-op-1",
+        slug: "alice",
+        drained: true,
+        runningCount: 0,
+        cleanWorkspaceAnchor: { commit: ANCHOR_COMMIT, remoteCommit: "d".repeat(40), clean: true },
+      });
+
+    const quiesced = await advanceUserMigrationV2(state("preSynced"), d);
+    expect(quiesced.cleanWorkspaceAnchorCommit).toBeUndefined();
+    expect(client.flushGateway.mock.calls[0]![0].anchorOnly).toBeUndefined();
+  });
+});
+
+describe("runUserMigrationV2 and restoreScheduleTransfer", () => {
+  const STANDUP: ScheduleRecord = {
+    sourceJobId: "job-standup",
+    agentId: "octogee-alice-coach",
+    job: { name: "standup", schedule: { kind: "every", everyMs: 60_000 } },
+  };
+  const CHECK: ScheduleRecord = {
+    sourceJobId: "job-check",
+    agentId: "octogee-alice-proj-orbit",
+    job: { name: "Proactive check", schedule: { kind: "every", everyMs: 60_000 } },
+  };
+
+  function runHarness() {
+    const transfers = new Map<string, ScheduleTransferDoc>();
+    const steps: Array<{ name: string; status: string }> = [];
+    const logs: string[] = [];
+    const client = {
+      transferState: vi.fn(async ({ slug }) => ({ migrationId: "m1", slug, imported: true })),
+      quiesce: vi.fn(async ({ slug }) => ({ migrationId: "m1", slug, drained: true, runningCount: 0 })),
+      flushGateway: vi.fn(async ({ slug }) => ({ migrationId: "m1", slug, ok: true, durationMs: 1, steps: [], systemConfigCommit: SOURCE_SYSTEM_CONFIG_COMMIT })),
+      verifyTarget: vi.fn(async ({ slug }) => ({ migrationId: "m1", slug, ready: true })),
+      unmount: vi.fn(async ({ slug }) => ({ migrationId: "m1", slug, unmounted: true })),
+      resume: vi.fn(async () => undefined),
+      schedules: vi.fn(async (body: { migrationId: string; slug: string; op: string }) => {
+        if (body.op === "snapshot") return { migrationId: body.migrationId, slug: body.slug, op: "snapshot", records: [STANDUP], skipped: [] };
+        if (body.op === "remove") return { migrationId: body.migrationId, slug: body.slug, op: "remove", removed: 1, failed: [] };
+        return { migrationId: body.migrationId, slug: body.slug, op: "restore", created: 1, existing: 0, failed: [] };
+      }),
+      scheduler: vi.fn(async ({ migrationId, phase }) => ({ operationId: migrationId, agentIds: ["octogee-alice-coach"], phase, drained: true })),
+    } as unknown as MigrationClient;
+    const input: UserMigrationV2RunInput = {
+      migrationId: "m1",
+      operationId: "op-1",
+      uid: "uid-1",
+      slug: "alice",
+      fromGatewayId: "shared-a",
+      toGatewayId: "shared-b",
+      gateAssignment: true,
+      includeActivationManifest: true,
+    };
+    const runDeps: UserMigrationV2RunDeps = {
+      client,
+      commitCutover: vi.fn(async () => undefined),
+      setAssignmentState: vi.fn(async () => undefined),
+      readScheduleTransfer: vi.fn(async (id) => transfers.get(id) ?? null),
+      saveScheduleTransfer: vi.fn(async (doc) => { transfers.set(doc.migrationId, doc); }),
+      recordScheduleRestore: vi.fn(async (id, restore) => {
+        const cur = transfers.get(id);
+        if (cur) transfers.set(id, { ...cur, ...restore });
+      }),
+      reportStep: vi.fn((step) => { steps.push({ name: step.name, status: step.status }); }),
+      log: vi.fn((msg) => { logs.push(msg); }),
+      now: vi.fn(() => 1_000),
+      wait: vi.fn(async () => undefined),
+    };
+    return { client, input, deps: runDeps, transfers, steps, logs };
+  }
+
+  it("completes a Shared-to-Shared drain on V2 phases with anchor-only fast quiesce", async () => {
+    const h = runHarness();
+    const anchor = "b".repeat(40);
+    vi.mocked(h.client.quiesce)
+      .mockResolvedValueOnce({ migrationId: "m1", slug: "alice", drained: true, runningCount: 0 })
+      .mockResolvedValueOnce({ migrationId: "m1", slug: "alice", drained: true, runningCount: 0, cleanWorkspaceAnchor: { commit: anchor, remoteCommit: anchor, clean: true } });
+    vi.mocked(h.client.flushGateway).mockResolvedValueOnce({
+      migrationId: "m1", slug: "alice", ok: true, durationMs: 2, steps: [], anchorOnly: true, workspaceAnchorCommit: anchor,
+    });
+
+    const result = await runUserMigrationV2(h.input, h.deps);
+
+    expect(result).toEqual({ success: true, finalPhase: "complete", rolledBack: false });
+    expect(h.client.flushGateway).toHaveBeenCalledWith(expect.objectContaining({
+      reason: "migration-final",
+      anchorOnly: true,
+      expectedWorkspaceCommit: anchor,
+    }));
+    expect(h.client.transferState).toHaveBeenCalledWith(expect.objectContaining({
+      mode: "final",
+      anchorOnly: true,
+      workspaceAnchorCommit: anchor,
+    }));
+    expect(h.deps.commitCutover).toHaveBeenCalledWith({
+      uid: "uid-1", slug: "alice", fromGatewayId: "shared-a", toGatewayId: "shared-b", flipMirror: true,
+    });
+  });
+
+  it("defers cleanly when source work is still draining", async () => {
+    const h = runHarness();
+    vi.mocked(h.client.quiesce).mockRejectedValueOnce(new MigrationDrainPendingError("1 turn active"));
+
+    const result = await runUserMigrationV2(h.input, h.deps);
+
+    expect(result).toMatchObject({ success: false, rolledBack: false, waitingForUserIdle: true });
+    expect(h.client.resume).toHaveBeenCalledWith({ migrationId: "m1", gatewayId: "shared-a", slug: "alice" });
+  });
+
+  it("rolls back target and resumes source when final transfer fails before cutover", async () => {
+    const h = runHarness();
+    vi.mocked(h.client.transferState).mockImplementation(async ({ mode, slug }) => {
+      if (mode === "final") throw new Error("final sync boom");
+      return { migrationId: "m1", slug, imported: true };
+    });
+
+    const result = await runUserMigrationV2(h.input, h.deps);
+
+    expect(result).toMatchObject({ success: false, rolledBack: true, errorAt: { phase: "sourceQuiesced", error: "final sync boom" } });
+    expect(h.client.unmount).toHaveBeenCalledWith({ migrationId: "m1", gatewayId: "shared-b", slug: "alice" });
+    expect(h.client.resume).toHaveBeenCalledWith({ migrationId: "m1", gatewayId: "shared-a", slug: "alice" });
+    expect(h.deps.setAssignmentState).toHaveBeenCalledWith({ gatewayId: "shared-a", uid: "uid-1", state: "serving" });
+  });
+
+  it("restores schedules, attributes failures, and gates completion on custody release", async () => {
+    const h = runHarness();
+    const doc: ScheduleTransferDoc = {
+      migrationId: "m1", slug: "alice", sourceGatewayId: "shared-a", targetGatewayId: "iso-b",
+      records: [STANDUP, CHECK], skipped: [], snapshotAt: 1,
+    };
+    h.transfers.set("m1", doc);
+    vi.mocked(h.client.schedules).mockResolvedValueOnce({
+      migrationId: "m1", slug: "alice", op: "restore", created: 1, existing: 0,
+      failed: [{ name: "Proactive check", agentId: CHECK.agentId, sourceJobId: CHECK.sourceJobId, error: "invalid cron", retryable: false }],
+    } as ScheduleRestoreResult as never);
+
+    const failures = await restoreScheduleTransfer(h.deps, { migrationId: "m1", slug: "alice", gatewayId: "iso-b" });
+    expect(failures).toEqual([{ name: "Proactive check", agentId: CHECK.agentId, sourceJobId: CHECK.sourceJobId, error: "invalid cron", transient: false }]);
+    expect(h.transfers.get("m1")?.restoredTo).toBeUndefined();
+
+    h.transfers.set("m2", { ...doc, migrationId: "m2" });
+    vi.mocked(h.client.schedules).mockResolvedValueOnce({
+      migrationId: "m2", slug: "alice", op: "restore", created: 2, existing: 0, failed: [],
+    } as ScheduleRestoreResult as never);
+    expect(await restoreScheduleTransfer(h.deps, { migrationId: "m2", slug: "alice", gatewayId: "iso-b", custodyReleased: false })).toEqual([]);
+    expect(h.transfers.get("m2")?.restoredTo).toBeUndefined();
+    expect(await restoreScheduleTransfer(h.deps, { migrationId: "m2", slug: "alice", gatewayId: "iso-b", custodyReleased: true })).toEqual([]);
+    expect(h.transfers.get("m2")?.restoredTo).toBe("iso-b");
+    expect(h.client.schedules).toHaveBeenCalledTimes(2);
   });
 });

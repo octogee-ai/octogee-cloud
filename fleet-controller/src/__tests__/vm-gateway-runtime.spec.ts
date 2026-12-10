@@ -7,7 +7,7 @@ import { MissingRecordError, type FleetRegistryRecord } from "@octogee/core/plat
 import { createDocumentFixtureStore, FIXTURE_SIZING_PROFILES } from "@octogee/core-testing/journal-store";
 import type { GatewayVmSpec, HelmInstancesMap } from "@octogee/shared/types/glm";
 import type { CreateGatewayVmInput, CreateGatewayVmResult, GatewayVmClient, GatewayVmDescription } from "../lib/compute-vm";
-import { ComputeOperationError, GATEWAY_VM_ACCESS_SCOPES } from "../lib/compute-vm";
+import { ComputeOperationError, GATEWAY_VM_ACCESS_SCOPES, WARM_CLAIMED_KEY, WARM_POOL_CLAIMED_VALUE, WARM_POOL_LABEL_KEY, WARM_POOL_STANDBY_VALUE } from "../lib/compute-vm";
 import type { HelmRunner } from "../helm-runner";
 import {
   createRuntimeDispatchingHelmRunner,
@@ -19,7 +19,7 @@ import {
   vmRoutesFromRecords,
   type VmGatewayRuntimeDeps,
 } from "../vm-gateway-runtime";
-import { RECOVERY_REPORT_MAX_AGE_AT_PARK_MS, VmCreationPendingError, gatewayVmInstanceInput } from "../vm-lifecycle";
+import { RECOVERY_REPORT_MAX_AGE_AT_PARK_MS, VmCreationPendingError, createVmLifecycle, gatewayVmInstanceInput } from "../vm-lifecycle";
 
 const renderedJson = readFileSync(new URL("./fixtures/vm-runtime-render.json", import.meta.url), "utf8");
 const concatenated = (JSON.parse(renderedJson) as unknown[]).map((item) => JSON.stringify(item)).join("\n");
@@ -31,7 +31,7 @@ const spec: GatewayVmSpec = {
 };
 
 type Docs = Record<string, Record<string, unknown>>;
-type VmClientMocks = { [K in keyof GatewayVmClient]: Mock<GatewayVmClient[K]> };
+type VmClientMocks = { [K in keyof Required<GatewayVmClient>]: Mock<NonNullable<GatewayVmClient[K]>> };
 
 function readPath(data: Record<string, unknown>, field: string): unknown {
   return field.split(".").reduce<unknown>((value, key) => (value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined), data);
@@ -115,6 +115,9 @@ function harness(
     findByLabels: vi.fn(async () => null),
     list: vi.fn(async () => []),
     bind: vi.fn(async () => {}),
+    listWarmStandby: vi.fn(async () => []),
+    createWarmStandby: vi.fn(async (input) => ({ description: { ...running, name: input.instanceName, gatewayId: null }, provisioningModel: "SPOT" as const, fellBackToStandard: false, alreadyExisted: false })),
+    claimWarmStandby: vi.fn(async () => null),
     verifyBootReplacement: vi.fn(async () => false),
     expandHome: vi.fn(async (home, _owner, sizeGb) => ({ ...home, sizeGb: Math.max(home.sizeGb, sizeGb) })),
     retainHome: vi.fn(async () => ({ projectId: "octogee-test", zone: "us-west1-b", name: "computer-home", id: "777", sizeGb: 30, diskType: "pd-ssd" as const, source: "projects/octogee-test/zones/us-west1-b/disks/computer-home" })),
@@ -3438,5 +3441,128 @@ describe("stopped retained-home boot replacement", () => {
     let checks = 0;
     await expect(h.runtime.replaceStoppedVm("b-x", "op-one", async () => { if (++checks === 2) statuses["b-x"] = "running"; })).rejects.toThrow(/paused|retired/);
     expect(h.vm.deleteRetainingHome).not.toHaveBeenCalled();
+  });
+});
+
+describe("warm standby pool lifecycle and replenishment", () => {
+  it("claims a pre-booted warm standby VM before falling back to cold creation and triggers replenishment when configured", async () => {
+    const { store } = recordingStore({
+      "glmGateways/b-warm": { docKind: "runtime", gatewayId: "b-warm", runtime: "gce-vm" },
+      "users/UidWarm": { provisioning: { openclaw: { gatewayId: "b-warm" } } },
+    });
+    const image = "us-docker.pkg.dev/octogee/octogee/gateway@sha256:" + "b".repeat(64);
+    const claimedVm: GatewayVmDescription = {
+      ...running,
+      name: "octogee-warm-test-1",
+      gatewayId: "b-warm",
+      labels: {
+        "octogee-gateway-id": "b-warm",
+        "octogee-owner-uid": "uidwarm",
+        "octogee-environment": "test",
+        purpose: "octogee-computer",
+        [WARM_POOL_LABEL_KEY]: WARM_POOL_CLAIMED_VALUE,
+        [WARM_CLAIMED_KEY]: "true",
+      },
+      metadata: {
+        "gateway-id": "b-warm",
+        "octogee-owner-uid": "UidWarm",
+        "octogee-environment": "test",
+        "gateway-image": image,
+        "octogee-api-url": "http://172.20.7.7:3001",
+        "octogee-computer-desktop": "omarchy",
+        [WARM_CLAIMED_KEY]: "true",
+      },
+    };
+    const standbyPool: GatewayVmDescription[] = [];
+    const claimWarmStandby = vi.fn(async () => claimedVm);
+    const listWarmStandby = vi.fn(async () => [...standbyPool]);
+    const createWarmStandby = vi.fn(async (input) => {
+      const created: GatewayVmDescription = {
+        ...running,
+        name: input.instanceName,
+        zone: input.zones[0]!,
+        gatewayId: null,
+        labels: { [WARM_POOL_LABEL_KEY]: WARM_POOL_STANDBY_VALUE, [WARM_CLAIMED_KEY]: "false", "octogee-environment": "test", purpose: "octogee-computer" },
+        metadata: { [WARM_CLAIMED_KEY]: "false", "gateway-image": image },
+      };
+      standbyPool.push(created);
+      return {
+        description: created,
+        provisioningModel: "SPOT" as const,
+        fellBackToStandard: false,
+        alreadyExisted: false,
+      };
+    });
+    const h = harness({}, {
+      describe: vi.fn(async () => null),
+      findByLabels: vi.fn(async () => null),
+      claimWarmStandby,
+      listWarmStandby,
+      createWarmStandby,
+    });
+    const lifecycle = createVmLifecycle({
+      store,
+      vm: h.vm,
+      environment: "test",
+      vmSpec: { ...spec, zones: ["us-west1-b", "us-west1-c"] },
+      warmPoolSize: 2,
+      readDesiredStatus: async () => "running",
+      journalBootUpgrade: async (_input, work) => work(async () => {}),
+      resolveBridge: async () => "172.20.7.7",
+      reconcileRoutes: async () => {},
+      wait: async () => {},
+      onVmRuntimeSettled: () => {},
+      now: () => 5_000,
+      log: () => {},
+    });
+
+    const state = await lifecycle.ensureVm("b-warm", image, "UidWarm", "172.20.7.7");
+
+    expect(state).toMatchObject({ instanceName: "octogee-warm-test-1", status: "RUNNING" });
+    expect(claimWarmStandby).toHaveBeenCalledTimes(1);
+    expect(h.vm.create).not.toHaveBeenCalled();
+
+    await lifecycle.ensureWarmStandbyPool(image);
+    expect(standbyPool).toHaveLength(2);
+    expect(createWarmStandby).toHaveBeenCalledTimes(2);
+    expect(await lifecycle.ensureWarmStandbyPool(image)).toEqual({ existing: 2, created: 0 });
+  });
+
+  it("does not replenish when OCTOGEE_WARM_VM_POOL_SIZE is unset (default 0) and falls back to cold create when pool is empty", async () => {
+    const previous = process.env.OCTOGEE_WARM_VM_POOL_SIZE;
+    delete process.env.OCTOGEE_WARM_VM_POOL_SIZE;
+    try {
+      const { store } = recordingStore({
+        "glmGateways/b-cold": { docKind: "runtime", gatewayId: "b-cold", runtime: "gce-vm" },
+        "users/UidCold": { provisioning: { openclaw: { gatewayId: "b-cold" } } },
+      });
+      const h = harness({}, {
+        describe: vi.fn(async () => null),
+        findByLabels: vi.fn(async () => null),
+        claimWarmStandby: vi.fn(async () => null),
+      });
+      const lifecycle = createVmLifecycle({
+        store,
+        vm: h.vm,
+        environment: "test",
+        vmSpec: spec,
+        readDesiredStatus: async () => "running",
+        journalBootUpgrade: async (_input, work) => work(async () => {}),
+        resolveBridge: async () => "172.20.7.7",
+        reconcileRoutes: async () => {},
+        wait: async () => {},
+        onVmRuntimeSettled: () => {},
+        now: () => 5_000,
+        log: () => {},
+      });
+
+      await expect(lifecycle.ensureWarmStandbyPool("ghcr.io/octogee/gateway@sha256:" + "c".repeat(64))).resolves.toEqual({ existing: 0, created: 0 });
+      expect(h.vm.listWarmStandby).not.toHaveBeenCalled();
+      expect(h.vm.createWarmStandby).not.toHaveBeenCalled();
+      await expect(lifecycle.ensureVm("b-cold", "ghcr.io/octogee/gateway@sha256:" + "c".repeat(64), "UidCold", "172.20.7.7"))
+        .rejects.toBeInstanceOf(VmCreationPendingError);
+    } finally {
+      if (previous !== undefined) process.env.OCTOGEE_WARM_VM_POOL_SIZE = previous;
+    }
   });
 });

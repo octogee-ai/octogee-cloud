@@ -477,3 +477,77 @@ describe("pollGatewayHeartbeatsOnce — controller-driven local eviction", () =>
     await firstPoll;
   });
 });
+
+describe("pollGatewayHeartbeatsOnce — bounded parallel polling", () => {
+  it("polls 128 gateways with bounded concurrency=32 in under 250ms", async () => {
+    const gatewayIds = Array.from({ length: 128 }, (_, index) => `gw-${String(index).padStart(3, "0")}`);
+    let inFlight = 0;
+    let peakInFlight = 0;
+    const deps = makeDeps({
+      listGatewayIds: vi.fn(async () => gatewayIds),
+      fetchFleetState: vi.fn(async (_id, signal) => {
+        expect(signal).toBeInstanceOf(AbortSignal);
+        inFlight += 1;
+        peakInFlight = Math.max(peakInFlight, inFlight);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        inFlight -= 1;
+        return { status: "ready", users: [] };
+      }),
+      readAssignedSlugs: vi.fn(async () => []),
+    });
+
+    const startedAt = performance.now();
+    await pollGatewayHeartbeatsOnce(deps);
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(deps.writeHeartbeat).toHaveBeenCalledTimes(128);
+    expect(peakInFlight).toBeLessThanOrEqual(32);
+    expect(peakInFlight).toBeGreaterThan(1);
+    expect(elapsedMs).toBeLessThan(250);
+  });
+
+  it("enforces per-gateway AbortSignal.timeout so a hanging pod does not stall other gateways", async () => {
+    const deps = makeDeps({
+      listGatewayIds: vi.fn(async () => ["hung", "fast-1", "fast-2"]),
+      pollTimeoutMs: 40,
+      fetchFleetState: vi.fn(async (id, signal) => {
+        if (id === "hung") {
+          return new Promise<never>(() => {
+            signal?.addEventListener("abort", () => {});
+          });
+        }
+        return { status: "ready", users: ["alice"] };
+      }),
+      readAssignedSlugs: vi.fn(async () => ["alice"]),
+    });
+
+    const startedAt = performance.now();
+    await pollGatewayHeartbeatsOnce(deps);
+    const elapsedMs = performance.now() - startedAt;
+
+    expect(elapsedMs).toBeLessThan(200);
+    expect(deps.writeHeartbeat).toHaveBeenCalledTimes(2);
+    expect(deps.writeHeartbeat).toHaveBeenCalledWith("fast-1", expect.objectContaining({ status: "ready" }));
+    expect(deps.writeHeartbeat).toHaveBeenCalledWith("fast-2", expect.objectContaining({ status: "ready" }));
+    expect(deps.log).toHaveBeenCalledWith(expect.stringContaining("hung"));
+  });
+
+  it("stops scheduling new gateway polls immediately when the leader AbortSignal aborts", async () => {
+    const controller = new AbortController();
+    const polled: string[] = [];
+    const deps = makeDeps({
+      concurrency: 1,
+      listGatewayIds: vi.fn(async () => ["gw-1", "gw-2", "gw-3"]),
+      fetchFleetState: vi.fn(async (id) => {
+        polled.push(id);
+        controller.abort(new Error("leadership lost"));
+        return { status: "ready", users: [] };
+      }),
+      readAssignedSlugs: vi.fn(async () => []),
+    });
+
+    await pollGatewayHeartbeatsOnce(deps, new Map(), new Set(), controller.signal);
+
+    expect(polled).toEqual(["gw-1"]);
+  });
+});

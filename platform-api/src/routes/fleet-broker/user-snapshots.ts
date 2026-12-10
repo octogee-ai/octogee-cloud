@@ -3,8 +3,7 @@ import { readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebu
 import { readFreshRebuildRestoreSubject } from "./fresh-runtime-stores.js";
 import type { RuntimeModelPolicy, RuntimeModelPoliciesReader } from "../../lib/product-model-access.js";
 import { collectChannelBindings, CorruptStoredFieldError, defaultAgentMattermostSecret, loadSnapshot, snapshotDefaultAgentFields, storedTimeZone } from "@octogee/core/broker-user-snapshot";
-import { mirroredState } from "@octogee/core/provisioning-mirror";
-import { holdsServiceGitKeys, routeBudget, type LegacyProvisioning } from "../../lib/legacy-provisioning.js";
+import { gatewayKeyOwnerId } from "@octogee/core/gitea-naming";
 import { heldNativeReturnBlocksOwnerDestination, readUserRestoreAuthoritySnapshot } from "@octogee/core/fleet-state";
 import { MalformedRecordError, type PlatformUserRecord, type GatewayRoot, type MattermostTokenSecret, type PlatformStateRepositories, type PlatformStateStore, type Stored } from "@octogee/core/platform-state";
 import { streamAssignmentChanges } from "../fleet-assignment-watch.js";
@@ -18,39 +17,18 @@ import type { FleetBrokerAssignmentRosterEntry, FleetBrokerConfiguredUserBootstr
 import { collectStoredProjectAgentStates } from "@octogee/core/user-snapshot-mapping";
 import { configuredUserCredentialBootstrapAllowed, projectGatewayMutableConfigForGateway } from "@octogee/core/gateway-live-release";
 import { revisionIdFromGatewayPodName } from "../../lib/gateway-pod-revision.js";
-import { FORBIDDEN, type GatewayBinding, boundGateway, configuredUserBootstrapRequest, findAssignedUidBySlug, gitKeyHolder, resolveAssignedUsersRevisionGate, respondInvalidRevision } from "./auth.js";
+import { FORBIDDEN, type GatewayBinding, boundGateway, configuredUserBootstrapRequest, findAssignedUidBySlug, resolveAssignedUsersRevisionGate, respondInvalidRevision } from "./auth.js";
 import type { ResolvedFleetBrokerRouteDeps } from "./deps.js";
 import { readBrokeredDisklessConfigPreflight, readBrokeredIsolatedConfigPreflight, readBrokeredPlannedSharedConfigPreflight } from "./diskless-config-preflight.js";
 import { readUserAccountDocument, stringAt, userCarriesAgentId } from "./shared.js";
 
-const SNAPSHOT_SERVICE_READ_MS = 3_000;
-
-async function servedThroughService(uid: string, legacyProvisioning: LegacyProvisioning, store: PlatformStateRepositories): Promise<boolean> {
-  try {
-    const chat = await legacyProvisioning.chat(uid, routeBudget(SNAPSHOT_SERVICE_READ_MS), { longPoll: false });
-    if (!chat.ready) return false;
-    return (await mirroredState(store, chat.value.resource, chat.value.chat)).state === "mirrored";
-  } catch (err) {
-    logger.error("user-snapshot: the provisioning service could not be read, so the gateway takes its own path for this mount", { err, uid });
-    return false;
-  }
-}
-
-async function snapshotProvisioning(
-  uid: string,
+function snapshotProvisioning(
   bound: GatewayBinding,
-  gateway: GatewayRoot | undefined,
   deps: ResolvedFleetBrokerRouteDeps,
-): Promise<{ gitKeyHolder?: string; provisionedBy?: "service" }> {
-  const { legacyProvisioning } = deps;
-  if (legacyProvisioning === null || !holdsServiceGitKeys(gateway)) return {};
-  const holder = gitKeyHolder(bound);
-  if (holder === null) {
-    logger.warn("user-snapshot: the caller's token binds no pod, so the gateway takes its own path for this mount", { uid, gatewayId: bound.gatewayId });
-    return {};
-  }
-  const service = await servedThroughService(uid, legacyProvisioning, deps.store);
-  return service ? { gitKeyHolder: holder, provisionedBy: "service" } : { gitKeyHolder: holder };
+): { gitKeyHolder?: string; provisionedBy?: "service" } {
+  if (deps.provisioningService === null) return {};
+  const holder = bound.podName ? gatewayKeyOwnerId(bound.gatewayId, bound.podName) : bound.gatewayId;
+  return { gitKeyHolder: holder, provisionedBy: "service" };
 }
 
 async function readAssignmentRosterForGateway(
@@ -217,7 +195,7 @@ function installUserSnapshotRoute(router: Router, deps: ResolvedFleetBrokerRoute
       res.status(404).json({ error: "not_found" });
       return;
     }
-    const provisioning = await snapshotProvisioning(uid, bound, gatewayData, deps);
+    const provisioning = snapshotProvisioning(bound, deps);
     const scopedSnapshot = await bindSnapshotToRestoreDestination(store, bound, snapshot, freshRestoreAuthority);
     if (!scopedSnapshot) {
       res.status(403).json(FORBIDDEN);

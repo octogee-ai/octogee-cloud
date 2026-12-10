@@ -89,7 +89,6 @@ export const HOUSE_MODEL_DEFAULT_AGENT_TOOLS: HouseModelDefaultAgentToolsBlock =
     "read",
     "write",
     "edit",
-    "apply_patch",
     "web_search",
     "web_fetch",
     "brave_search",
@@ -263,16 +262,14 @@ function isAgentRecord(a: unknown): a is { id?: unknown } {
 }
 
 // The strip may only remove what the platform itself wrote: an exact
-// fingerprint of HOUSE_MODEL_DEFAULT_AGENT_TOOLS. A user-authored or legacy
-// profile/alsoAllow never matches and survives the catalog convergence.
+// fingerprint of the current or previous house policy. Preserve custom lists.
 function isPlatformHouseModelToolsBlock(existing: Record<string, unknown>): boolean {
   const alsoAllow = existing.alsoAllow;
-  return (
-    existing.profile === HOUSE_MODEL_DEFAULT_AGENT_TOOLS.profile &&
-    Array.isArray(alsoAllow) &&
-    alsoAllow.length === HOUSE_MODEL_DEFAULT_AGENT_TOOLS.alsoAllow.length &&
-    HOUSE_MODEL_DEFAULT_AGENT_TOOLS.alsoAllow.every((tool, i) => alsoAllow[i] === tool)
-  );
+  if (existing.profile !== HOUSE_MODEL_DEFAULT_AGENT_TOOLS.profile || !Array.isArray(alsoAllow)) return false;
+  // Before the Shared sandbox change the platform also listed apply_patch after edit.
+  const current = HOUSE_MODEL_DEFAULT_AGENT_TOOLS.alsoAllow;
+  const policy = alsoAllow[3] === "apply_patch" ? [...current.slice(0, 3), "apply_patch", ...current.slice(3)] : current;
+  return alsoAllow.length === policy.length && policy.every((tool, i) => alsoAllow[i] === tool);
 }
 
 // Tools convergence for the agent entry, applied alongside the model update:

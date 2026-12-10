@@ -4,15 +4,21 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const transport = vi.hoisted(() => ({ ssh: "" }));
+const transport = vi.hoisted(() => ({ remote: "", remoteUrl: "" }));
 vi.mock("node:child_process", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:child_process")>();
   return {
     ...actual,
-    spawn: ((command: string, args: string[], options: Parameters<typeof actual.spawn>[2]) =>
-      actual.spawn(command, args, {
-        ...options, env: { ...options?.env, GIT_SSH_COMMAND: transport.ssh },
-      })) as typeof actual.spawn,
+    spawn: ((command: string, args: string[], options: Parameters<typeof actual.spawn>[2]) => {
+      if (command !== "/usr/bin/git" || !transport.remote || !transport.remoteUrl) {
+        return actual.spawn(command, args, options);
+      }
+      const mapped = [
+        "-c", `url.${transport.remote}.insteadOf=${transport.remoteUrl}`,
+        ...args.map((arg) => arg === "protocol.file.allow=never" ? "protocol.file.allow=always" : arg),
+      ];
+      return actual.spawn(command, mapped, options);
+    }) as typeof actual.spawn,
   };
 });
 import { commitAndPushWorkspace, gitStatus } from "./workspace-git.js";
@@ -53,7 +59,9 @@ async function checkout(kind: CheckoutKind) {
   git(repo, ["add", "."]);
   git(repo, ["-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "base"]);
   git(repo, ["push", "-u", "origin", "main"]);
-  git(repo, ["remote", "set-url", "origin", `git@gitea:alice/${layout.repo}.git`]);
+  const giteaOrigin = "http://gitea-http.octogee.svc.cluster.local:3000";
+  const giteaUrl = `${giteaOrigin}/alice/${layout.repo}.git`;
+  git(repo, ["remote", "set-url", "origin", giteaUrl]);
   await fs.mkdir(path.dirname(metadata), { recursive: true });
   await fs.rename(path.join(repo, ".git"), metadata);
   await fs.rm(path.join(metadata, "info"), { recursive: true, force: true });
@@ -61,9 +69,9 @@ async function checkout(kind: CheckoutKind) {
   gitfile = path.join(repo, ".git");
   await fs.writeFile(gitfile, `gitdir: ${metadata}\n`);
   await fs.chmod(gitfile, 0o444);
-  transport.ssh = path.join(root, "ssh");
-  await fs.writeFile(transport.ssh, `#!/bin/sh\ncase "$2" in *receive-pack*) exec /usr/bin/git-receive-pack '${remote}';; *) exec /usr/bin/git-upload-pack '${remote}';; esac\n`);
-  await fs.chmod(transport.ssh, 0o755);
+  transport.remote = remote;
+  transport.remoteUrl = giteaUrl;
+  vi.stubEnv("GITEA_URL", giteaOrigin);
   vi.stubEnv("CUSTOMERS_DIR", path.join(root, "customers"));
   const target = { slug: "alice", projectSlug: layout.projectSlug, gcsPrefix: path.posix.join("customers", ...layout.parts) };
   return { repo, remote, metadata, target };

@@ -1,9 +1,30 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
 import { execSync, spawnSync } from "child_process";
+
+const httpPushOrigin = vi.hoisted(() => ({ path: "", lastEnv: undefined as Record<string, string | undefined> | undefined }));
+vi.mock("child_process", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("child_process")>();
+  return {
+    ...actual,
+    execFileSync: ((file: string, args: string[], options?: { env?: Record<string, string | undefined> }) => {
+      if (file !== "/usr/bin/git" || !httpPushOrigin.path) {
+        return actual.execFileSync(file, args, options as never);
+      }
+      httpPushOrigin.lastEnv = options?.env;
+      const local = [
+        "-c", `url.${httpPushOrigin.path}.insteadOf=http://gitea.test/test-slug/workspace.git`,
+        ...args.map(arg => arg === "protocol.file.allow=never" ? "protocol.file.allow=always" : arg),
+      ];
+      return actual.execFileSync(file, local, options as never);
+    }) as typeof actual.execFileSync,
+  };
+});
+
 import { removePersistedRepoSshCommand } from "../lib/git.js";
+import { clearAllCachedGiteaHttpTokens, seedGiteaHttpToken } from "../lib/gitea-admin-broker-client.js";
 
 function userSshKeyPath(keysDir: string, slug: string): string {
   return path.join(keysDir, slug, "id_ed25519");
@@ -201,7 +222,6 @@ describe("pushInitialSkeleton", () => {
   let workDir: string;
   let defaultAgentDir: string;
   let originDir: string;
-  let originalGitSsh: string | undefined;
 
   beforeEach(() => {
     workDir = fs.mkdtempSync(path.join(os.tmpdir(), "init-skeleton-"));
@@ -209,20 +229,25 @@ describe("pushInitialSkeleton", () => {
     originDir = path.join(workDir, "origin.git");
     fs.mkdirSync(defaultAgentDir);
     fs.mkdirSync(originDir);
-    originalGitSsh = process.env.GIT_SSH;
-    const testSsh = path.join(workDir, "test-ssh");
-    fs.writeFileSync(testSsh, "#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n");
-    fs.chmodSync(testSsh, 0o755);
-    process.env.GIT_SSH = testSsh;
+    httpPushOrigin.path = originDir;
+    httpPushOrigin.lastEnv = undefined;
+    seedGiteaHttpToken("test-slug", {
+      username: "ws-test-slug",
+      token: "ephemeral-init-token",
+      authorizationHeader: `Basic ${Buffer.from("ws-test-slug:ephemeral-init-token", "utf8").toString("base64")}`,
+      remoteBaseUrl: "http://gitea.test",
+      expiresAt: Date.now() + 300_000,
+    });
     execSync("git init -q --bare -b main", { cwd: originDir, stdio: "pipe" });
     execSync("git init -q -b main", { cwd: defaultAgentDir, stdio: "pipe" });
     execSync(`git config user.email "test@example.com"`, { cwd: defaultAgentDir });
     execSync(`git config user.name "Test"`, { cwd: defaultAgentDir });
-    execSync(`git remote add origin "ssh://git@localhost${originDir}"`, { cwd: defaultAgentDir });
+    execSync(`git remote add origin "http://gitea.test/test-slug/workspace.git"`, { cwd: defaultAgentDir });
   });
   afterEach(() => {
-    if (originalGitSsh === undefined) delete process.env.GIT_SSH;
-    else process.env.GIT_SSH = originalGitSsh;
+    httpPushOrigin.path = "";
+    httpPushOrigin.lastEnv = undefined;
+    clearAllCachedGiteaHttpTokens();
     fs.rmSync(workDir, { recursive: true, force: true });
   });
 
@@ -238,12 +263,15 @@ describe("pushInitialSkeleton", () => {
     return execSync("git log --oneline main", { cwd: originDir }).toString();
   }
 
-  it("commits and pushes when working tree is dirty", async () => {
+  it("commits and pushes over internal HTTP with ephemeral bearer env when working tree is dirty", async () => {
     fs.writeFileSync(path.join(defaultAgentDir, "SOUL.md"), "# Soul\n");
     const { pushInitialSkeleton } = await import("../lib/git.js");
     pushInitialSkeleton(defaultAgentDir, "test-slug");
     expect(originHas("refs/heads/main")).toBe(true);
     expect(originLog()).toContain("initial workspace skeleton");
+    expect(httpPushOrigin.lastEnv?.GIT_CONFIG_KEY_0).toBe("http.http://gitea.test.extraHeader");
+    expect(httpPushOrigin.lastEnv?.GIT_CONFIG_VALUE_0).toMatch(/^Authorization: Basic /);
+    expect(fs.readFileSync(path.join(defaultAgentDir, ".git", "config"), "utf8")).not.toContain("ephemeral-init-token");
   });
 
   it("pushes existing local history when working tree is clean (recovery path)", async () => {

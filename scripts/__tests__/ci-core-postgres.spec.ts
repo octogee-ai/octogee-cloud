@@ -13,6 +13,8 @@ let integrationFails = false;
 let roleValid = true;
 let preparationFails = false;
 let startedConfiguration = "";
+let restartedConfiguration = "";
+let pinRollFails = false;
 const calls: { command: string; args: string[]; env?: NodeJS.ProcessEnv }[] = [];
 
 beforeEach(() => {
@@ -20,9 +22,11 @@ beforeEach(() => {
   vi.stubEnv("OCTOGEE_TEST_POSTGRES_DSN", "postgresql://ambient-must-not-be-used/example");
   calls.length = 0;
   directory = "";
-  drift = integrationFails = false;
+  drift = integrationFails = pinRollFails = false;
   roleValid = true;
   preparationFails = false;
+  startedConfiguration = "";
+  restartedConfiguration = "";
   exec.mockReset().mockImplementation((command: string, args: string[], options: { env?: NodeJS.ProcessEnv }) => {
     calls.push({ command: basename(command), args, env: options.env });
     if (basename(command) === "postgres") return "postgres (PostgreSQL) 16.15\n";
@@ -33,10 +37,14 @@ beforeEach(() => {
       writeFileSync(join(data, "postgresql.conf"), "");
     }
     if (basename(command) === "pg_ctl" && args.includes("start")) startedConfiguration = readFileSync(join(args[args.indexOf("-D") + 1], "postgresql.conf"), "utf8");
+    if (basename(command) === "pg_ctl" && args.includes("restart")) restartedConfiguration = readFileSync(join(args[args.indexOf("-D") + 1], "postgresql.conf"), "utf8");
     if (basename(command) === "psql" && args.includes("-At")) return roleValid ? "t\n" : "f\n";
     if (basename(command) === "git" && args.includes("diff") && drift) throw new Error("catalog drift");
     if (command === "corepack" && preparationFails) throw new Error("frozen dependency preparation failed");
     if (command === "npm" && args[0] === "test" && integrationFails) throw new Error("integration failed");
+    if (args.some((arg) => arg.includes("openclaw-state-pin-roll.spec.ts")) && pinRollFails) {
+      throw new Error("pin-roll failed");
+    }
     return "";
   });
 });
@@ -58,12 +66,13 @@ describe("required core PostgreSQL CI", () => {
     runCorePostgresChecks();
 
     const launches = exec.mock.calls.filter(([command]) => command.endsWith("runuser"));
-    expect(launches).toHaveLength(3);
+    expect(launches).toHaveLength(4);
     for (const [command, args] of launches) {
       expect(command).toBe("/usr/sbin/runuser");
       expect(args.slice(0, 3)).toEqual(["-u", "postgres", "--"]);
     }
-    expect(launches.map(([, args]) => basename(args[3]))).toEqual(["initdb", "pg_ctl", "pg_ctl"]);
+    expect(launches.map(([, args]) => basename(args[3]))).toEqual(["initdb", "pg_ctl", "pg_ctl", "pg_ctl"]);
+    expect(launches[2]![1]).toContain("restart");
     expect(launches.at(-1)![1]).toContain("stop");
     expect(calls.some(call => call.command === "npm" && call.args[0] === "test")).toBe(true);
     expect(existsSync(directory)).toBe(false);
@@ -186,5 +195,50 @@ describe("required core PostgreSQL CI", () => {
     } finally {
       rmSync(cacheDir, { recursive: true, force: true });
     }
+  });
+
+  it("isolates state pin-roll onto octogee_ci_pin_roll with raised lock capacity and cleans up even on failure", () => {
+    runCorePostgresChecks();
+
+    const octogeeCiGrants = calls.filter(
+      (call) =>
+        call.command === "psql" &&
+        call.args.includes("octogee_ci") &&
+        call.args.some((arg) => arg.includes("octogee_ci_gateway")),
+    );
+    expect(octogeeCiGrants).toEqual([]);
+
+    const integrationIndex = calls.findIndex((call) => call.command === "npm" && call.args[0] === "test");
+    const restartIndex = calls.findIndex((call) => call.command === "pg_ctl" && call.args.includes("restart"));
+    const pinRollDbIndex = calls.findIndex(
+      (call) => call.command === "createdb" && call.args.includes("octogee_ci_pin_roll"),
+    );
+    const pinRollRunIndex = calls.findIndex((call) =>
+      call.args.some((arg) => arg.includes("openclaw-state-pin-roll.spec.ts")),
+    );
+    const dropDbIndex = calls.findIndex(
+      (call) => call.command === "psql" && call.args.some((arg) => arg.includes("DROP DATABASE IF EXISTS octogee_ci_pin_roll")),
+    );
+    const dropRoleIndex = calls.findIndex(
+      (call) => call.command === "psql" && call.args.some((arg) => arg.includes("DROP ROLE IF EXISTS octogee_ci_gateway")),
+    );
+
+    expect(startedConfiguration).toMatch(/^max_locks_per_transaction = 10$/m);
+    expect(restartedConfiguration).toMatch(/^max_locks_per_transaction = 64$/m);
+    expect(restartIndex).toBeGreaterThan(integrationIndex);
+    expect(pinRollDbIndex).toBeGreaterThan(restartIndex);
+    expect(pinRollRunIndex).toBeGreaterThan(pinRollDbIndex);
+    expect(dropDbIndex).toBeGreaterThan(pinRollRunIndex);
+    expect(dropRoleIndex).toBeGreaterThan(dropDbIndex);
+
+    const pinRollDsn = new URL(calls[pinRollRunIndex].env!.OCTOGEE_TEST_POSTGRES_DSN!);
+    expect(pinRollDsn.username).toBe("octogee_ci_gateway");
+    expect(pinRollDsn.pathname).toBe("/octogee_ci_pin_roll");
+
+    calls.length = 0;
+    pinRollFails = true;
+    expect(() => runCorePostgresChecks()).toThrow(/pin-roll failed/);
+    expect(calls.some((call) => call.args.some((arg) => arg.includes("DROP DATABASE IF EXISTS octogee_ci_pin_roll")))).toBe(true);
+    expect(calls.some((call) => call.args.some((arg) => arg.includes("DROP ROLE IF EXISTS octogee_ci_gateway")))).toBe(true);
   });
 });

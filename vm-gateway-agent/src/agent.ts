@@ -92,6 +92,12 @@ export interface AgentFs {
   diskUsage(path: string): Promise<GatewayVmDiskSample>;
 }
 
+export interface WarmStandbyBinding {
+  gatewayId: string;
+  apiUrl: string;
+  gatewayImage?: string;
+}
+
 export interface VmAgentDeps {
   gatewayId: string;
   apiUrl: string;
@@ -106,6 +112,12 @@ export interface VmAgentDeps {
   now: () => number;
   log: HomeCheckpointDeps["log"];
   logError: HomeCheckpointDeps["logError"];
+  prefetchImages?: readonly string[];
+  waitForBinding?: () => Promise<WarmStandbyBinding | null>;
+}
+
+export function isAgentUnbound(deps: Pick<VmAgentDeps, "gatewayId" | "apiUrl">): boolean {
+  return deps.gatewayId.trim().length === 0 || deps.apiUrl.trim().length === 0;
 }
 
 export interface VmAgentState {
@@ -634,21 +646,15 @@ async function refreshTokensIfDue(
   return { ...next, tokensWrittenAt: now };
 }
 
-export async function convergeOnce(
-  deps: VmAgentDeps,
-  state: VmAgentState,
-  observeCheckpointCursor?: (cursor?: string) => void,
-  tokenRefresher?: TokenRefresher,
-): Promise<VmAgentState> {
-  const scheduledDue = scheduledHomeCheckpointDue(state, deps.now());
-  const fetched = await fetchRuntimeBundle(deps, scheduledDue);
-  if (fetched.kind === "not-rendered") {
-    deps.log("[vm-agent] runtime bundle not rendered yet; waiting");
-    return state;
+async function convergeUnboundStandby(deps: VmAgentDeps, state: VmAgentState): Promise<VmAgentState> {
+  if (deps.prefetchImages?.length) {
+    await ensureImages(deps, [...deps.prefetchImages]);
   }
-  const { bundle, homeCheckpoint: signal } = fetched;
-  tokenRefresher?.setBundle(bundle);
-  observeCheckpointCursor?.(fetched.checkpointCursor);
+  deps.log("[vm-agent] waiting in warm standby for gateway binding");
+  return state;
+}
+
+function logBundleDiagnostics(deps: VmAgentDeps, bundle: GatewayVmRuntimeBundle, signal: HomeCheckpointSignal): void {
   const requestedAt = outstandingCheckpointRequestedAt(signal);
   if (requestedAt !== null) {
     deps.log("[vm-agent] home checkpoint request observed", {
@@ -660,6 +666,25 @@ export async function convergeOnce(
   if (!bundle.namespace) {
     deps.log(`[vm-agent] bundle ${bundle.version} carries no namespace; VM logs stay unlabelled until the platform is upgraded`);
   }
+}
+
+export async function convergeOnce(
+  deps: VmAgentDeps,
+  state: VmAgentState,
+  observeCheckpointCursor?: (cursor?: string) => void,
+  tokenRefresher?: TokenRefresher,
+): Promise<VmAgentState> {
+  if (isAgentUnbound(deps)) return convergeUnboundStandby(deps, state);
+  const scheduledDue = scheduledHomeCheckpointDue(state, deps.now());
+  const fetched = await fetchRuntimeBundle(deps, scheduledDue);
+  if (fetched.kind === "not-rendered") {
+    deps.log("[vm-agent] runtime bundle not rendered yet; waiting");
+    return state;
+  }
+  const { bundle, homeCheckpoint: signal } = fetched;
+  tokenRefresher?.setBundle(bundle);
+  observeCheckpointCursor?.(fetched.checkpointCursor);
+  logBundleDiagnostics(deps, bundle, signal);
   const identity = await deps.metadata.instanceIdentity();
   let next = await refreshTokensIfDue(deps, bundle, state, deps.now(), tokenRefresher);
   await ensureVolumes(deps, bundle, identity.instanceId);
@@ -845,6 +870,56 @@ async function watchTokenFreshness(
   }
 }
 
+async function prefetchStandbyImages(deps: VmAgentDeps, images: readonly string[]): Promise<boolean> {
+  if (images.length === 0) return false;
+  try {
+    await ensureImages(deps, [...images]);
+    return true;
+  } catch (err) {
+    deps.log(`[vm-agent] warm standby image prefetch failed: ${err instanceof Error ? err.message : String(err)}`);
+    return false;
+  }
+}
+
+async function pollWarmStandbyBinding(deps: VmAgentDeps): Promise<VmAgentDeps | null> {
+  if (!deps.waitForBinding) return null;
+  try {
+    const binding = await deps.waitForBinding();
+    if (binding?.gatewayImage) {
+      await prefetchStandbyImages(deps, [binding.gatewayImage]);
+    }
+    const gatewayId = binding?.gatewayId.trim() ?? "";
+    const apiUrl = binding?.apiUrl.trim() ?? "";
+    if (!gatewayId || !apiUrl) return null;
+    const bound = { ...deps, gatewayId, apiUrl };
+    bound.log(`[vm-agent] warm standby bound to gateway ${bound.gatewayId}`);
+    return bound;
+  } catch (err) {
+    deps.log(`[vm-agent] warm standby binding poll failed: ${err instanceof Error ? err.message : String(err)}`);
+    return null;
+  }
+}
+
+async function waitForWarmStandbyBinding(
+  deps: VmAgentDeps,
+  opts: { intervalMs: number; sleep: (ms: number) => Promise<void>; stop?: () => boolean },
+): Promise<VmAgentDeps | null> {
+  let prefetched = false;
+  while (!opts.stop?.() && isAgentUnbound(deps)) {
+    if (!prefetched && deps.prefetchImages?.length) {
+      prefetched = await prefetchStandbyImages(deps, deps.prefetchImages);
+    }
+    if (deps.waitForBinding) {
+      const bound = await pollWarmStandbyBinding(deps);
+      if (bound) return bound;
+      await opts.sleep(Math.min(opts.intervalMs, 250));
+      continue;
+    }
+    await opts.sleep(opts.intervalMs);
+  }
+  return isAgentUnbound(deps) ? null : deps;
+}
+
 export async function runVmGatewayAgent(
   deps: VmAgentDeps,
   opts: {
@@ -854,10 +929,12 @@ export async function runVmGatewayAgent(
     tokenWatchSleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   },
 ): Promise<void> {
-  const preemption = watchPreemption(deps, opts);
-  const refresher = createTokenRefresher(deps);
+  const activeDeps = isAgentUnbound(deps) ? await waitForWarmStandbyBinding(deps, opts) : deps;
+  if (!activeDeps) return;
+  const preemption = watchPreemption(activeDeps, opts);
+  const refresher = createTokenRefresher(activeDeps);
   const tokenWatchStop = new AbortController();
-  const tokenWatch = watchTokenFreshness(deps, refresher, {
+  const tokenWatch = watchTokenFreshness(activeDeps, refresher, {
     signal: tokenWatchStop.signal,
     sleep: opts.tokenWatchSleep ?? ((ms, signal) => delay(ms, undefined, { signal }).catch(() => undefined)),
   });
@@ -865,13 +942,13 @@ export async function runVmGatewayAgent(
   try {
     while (!opts.stop?.()) {
       let checkpointCursor: string | undefined;
-      await keepJournalForwarded(deps);
+      await keepJournalForwarded(activeDeps);
       try {
-        state = await convergeOnce(deps, state, cursor => { checkpointCursor = cursor; }, refresher);
+        state = await convergeOnce(activeDeps, state, cursor => { checkpointCursor = cursor; }, refresher);
       } catch (err) {
-        deps.log(`[vm-agent] converge failed: ${err instanceof Error ? err.message : String(err)}`);
+        activeDeps.log(`[vm-agent] converge failed: ${err instanceof Error ? err.message : String(err)}`);
       }
-      await waitForAgentTick(deps, opts.sleep(opts.intervalMs), checkpointCursor);
+      await waitForAgentTick(activeDeps, opts.sleep(opts.intervalMs), checkpointCursor);
     }
   } finally {
     tokenWatchStop.abort();

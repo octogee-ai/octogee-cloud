@@ -91,7 +91,7 @@ export function createSessionContextClient(
 
   async function lookup(
     path: string,
-    input: Record<string, string>,
+    input: object,
   ): Promise<Record<string, unknown>> {
     const controller = new AbortController();
     let failureCode: SessionContextErrorCode = "unavailable";

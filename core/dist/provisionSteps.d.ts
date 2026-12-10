@@ -2,8 +2,20 @@ import { type ProductFields } from "@octogee/shared/types/user-entitlements";
 import type { MmUpdate } from "./user-lifecycle.js";
 import type { UserPatch } from "./platform-state/users.js";
 import type { PlatformStateStore } from "./platform-state/store.js";
-import type { ProvisionMattermostUserInput, ReadStoredMattermostNames } from "./mattermost/provision.js";
-import type { ManagedChannelHost } from "./channel-host/types.js";
+export interface StoredMattermostNames {
+    readonly username: string | null;
+    readonly coachChannelName: string | null;
+}
+export type ReadStoredMattermostNames = (uid: string, slug: string) => Promise<StoredMattermostNames>;
+export interface ProvisionMattermostUserInput {
+    uid: string;
+    slug: string;
+    firstName: string;
+    email: string;
+    vibe?: string | null;
+    lastName?: string;
+    photoURL?: string;
+}
 export { listTierTemplateFiles, writeTierTemplateFiles, } from "./tier-template-files.js";
 export interface AgentBinding {
     agentId: string;
@@ -74,7 +86,6 @@ export declare function buildDefaultAgentEntry(ctx: ProvisioningContext): AgentE
 export declare function buildDefaultAgentBindings(current: unknown, userDefaultAgentId: string, slug: string, mmUpdate: MmUpdate): AgentBinding[];
 export declare function buildRemoveUserConfig(current: OpenclawConfigShape & Record<string, unknown>, slug: string, agentId: string): OpenclawConfigShape & Record<string, unknown>;
 export declare function provisionMattermostUserInput(ctx: ProvisioningContext): ProvisionMattermostUserInput;
-export declare function provisionMattermost(ctx: ProvisioningContext, channelHost: ManagedChannelHost, projection: ProvisioningProjection): Promise<MmUpdate>;
 export declare function upsertMattermostBindingByAgentAndPeer(bindings: AgentBinding[], binding: AgentBinding & {
     match: {
         peer: {

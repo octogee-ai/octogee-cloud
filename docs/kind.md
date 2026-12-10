@@ -604,7 +604,30 @@ lines of its gateway container's log, and of the previous container's log when
 the container restarted. Tokens, keys, passwords and URL credentials are
 redacted from everything the job prints when it fails.
 
-Both jobs run in the `agent-round-trip` environment, which only `main` can use;
+A third job, the upgrade smoke, crosses two builds on one cluster:
+
+1. `scripts/ci/previous-build.mjs` selects the previous build: the newest
+   commit before this one whose Build main push run succeeded and still has
+   its image manifest.
+2. The job installs that build with the installer from its own checkout.
+   `kind-upgrade.mjs seed` then gets Lin a reply on `shared-a`, gives Ada an
+   isolated gateway as a pod, gets her a reply there, writes a file to its
+   home and parks it.
+3. This commit's installer runs on the same cluster. It upgrades the Helm
+   release to this commit's chart and images and restarts the platform.
+4. `kind-upgrade.mjs verify` requires the fleet controller to run this
+   commit, a new reply from Lin's agent on `shared-a`, the parked gateway to
+   resume with the file intact and reply, and Ada to return to `shared-a` and
+   get a reply there.
+
+A failure names the step and both commits. The gateways stay on the previous
+build. A shared gateway is never rolled in place, and kind has no build
+manifest service, which `octogee-fleet gateway deploy` and moves between
+gateways on different builds need. So the upgrade smoke tests users already
+on gateways of the previous build under the new platform, not a move onto
+gateways of the new build.
+
+All three jobs run in the `agent-round-trip` environment, which only `main` can use;
 the installer stores the environment's `OPENROUTER_API_KEY` secret in the
 cluster. Pull requests never run this workflow.
 

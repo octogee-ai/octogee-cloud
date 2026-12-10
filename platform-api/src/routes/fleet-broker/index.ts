@@ -27,6 +27,23 @@ export { findAssignedUserByAgentId, findAssignedOrInboundMigratingUserByAgentId,
 export { runBrokered } from "./shared.js";
 export { userIdentityForRoot } from "./builder-identity.js";
 export { storedAgentLook, configuredUserDesk } from "./user-snapshots.js";
+export {
+  PROVISIONING_LONG_POLL_SECONDS,
+  PROVISIONING_ROUTE_DEADLINE_MS,
+  createProvisioningServiceReader,
+  provisioningServiceFromEnvironment,
+  respondProvisioningNotReady,
+  respondProvisioningPending,
+  routeBudget,
+  type NotReadyAnswer,
+  type ProvisioningGitRepository,
+  type ProvisioningServiceBridgeClient,
+  type ProvisioningServiceReader,
+  type ProvisioningServiceReaderDeps,
+  type ProvisioningWait,
+  type ReadyChat,
+  type RouteBudget,
+} from "./service-provisioning.js";
 
 export function createFleetBrokerRoutes(opts: FleetBrokerRouteOptions): Router {
   const router = Router();

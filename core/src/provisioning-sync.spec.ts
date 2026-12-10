@@ -19,7 +19,6 @@ import {
 } from "./provisioning-sync.js";
 import { noProvisioningProjection, type ProvisioningProjection } from "./provisionSteps.js";
 import { mintAndPersistDefaultAgentToken } from "./mattermost/default-agent-pat.js";
-import { persistUserToken } from "./mattermost/provision.js";
 import type { UserSecretInput } from "./platform-state/secrets.js";
 
 type Data = Record<string, unknown>;
@@ -431,19 +430,28 @@ describe("platform chat secrets", () => {
 
   const leakedTokens = () => logs.filter((line) => line.includes(USER_TOKEN) || line.includes(AGENT_TOKEN));
 
-  it("writes both secrets in exactly the rows the legacy chat provisioning writes", async () => {
-    const legacy: UserSecretInput[] = [];
-    const legacySecrets = { put: async (_uid: string, row: UserSecretInput) => { legacy.push(row); } };
-    await persistUserToken(legacySecrets, "u1", "mm-user", USER_TOKEN);
+  it("writes both secrets in the canonical platform secret row shapes", async () => {
+    const expected: UserSecretInput[] = [
+      {
+        kind: "builder-mattermost",
+        secretId: "mattermost",
+        projectId: null,
+        personalToken: USER_TOKEN,
+        mattermostUserId: "mm-user",
+        createdAt: { serverNow: true },
+        rotatedAt: null,
+      },
+    ];
+    const agentSecrets = { put: async (_uid: string, row: UserSecretInput) => { expected.push(row); } };
     await mintAndPersistDefaultAgentToken(
-      { channelHost: { revokeTokens: async () => [], issueToken: async () => AGENT_TOKEN }, secrets: legacySecrets, now: () => ({ serverNow: true }) },
+      { channelHost: { revokeTokens: async () => [], issueToken: async () => AGENT_TOKEN }, secrets: agentSecrets, now: () => ({ serverNow: true }) },
       "u1",
       "mm-bot",
     );
 
     await chatReadyUser();
 
-    expect(secretPuts).toEqual(legacy);
+    expect(secretPuts).toEqual(expected);
   });
 
   it("writes the secrets before any mirrored record", async () => {

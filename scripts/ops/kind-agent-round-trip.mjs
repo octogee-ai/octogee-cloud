@@ -106,7 +106,7 @@ VALUES ('models', :'value'::jsonb, :'now'::bigint, 'kind-agent-round-trip')
 ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = EXCLUDED.updated_at, updated_by = EXCLUDED.updated_by;
 `;
 
-const LEDGER_SQL = `SELECT event::text FROM platform.model_broker_usage_events
+export const LEDGER_SQL = `SELECT event::text FROM platform.model_broker_usage_events
 WHERE owner_key = :'owner' AND created_at >= :'since'::bigint ORDER BY created_at;
 `;
 

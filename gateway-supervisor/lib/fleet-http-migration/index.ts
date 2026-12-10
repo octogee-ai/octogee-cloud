@@ -36,6 +36,7 @@ import {
 
 export { userDefaultAgentId, resolveOpenClawStateDir } from "./shared.js";
 export type { SourceMountRefusal, MigrationHandlerDeps } from "./shared.js";
+export { inspectCleanWorkspaceAnchor } from "./workspace-anchor.js";
 export { readAgentSessions, readAgentSessionsAtPath } from "./agent-sessions.js";
 export type { SessionsJson, AgentSessionEntry } from "./agent-sessions.js";
 export { migrationImportBusy, ownsFinalMigrationImport } from "./import-sessions.js";

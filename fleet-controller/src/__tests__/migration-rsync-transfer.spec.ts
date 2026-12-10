@@ -1275,3 +1275,81 @@ describe("retained source final transfer",()=>{
     expect(commands.some(command=>command.args.some(arg=>arg.includes("gateway-instance=gw-from")))).toBe(false);
   });
 });
+
+describe("anchor-only fast quiesce transfer", () => {
+  const ANCHOR = "e".repeat(40);
+
+  it("forwards anchorOnly and workspaceAnchorCommit through push-rsync-state and finish-rsync-import", async () => {
+    const store: Store = {};
+    const bodies = new Map<string, Record<string, unknown>>();
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse({ status: "ready", rsyncAttemptFencing: true });
+      if (url.endsWith("/surge-ready")) return jsonResponse({ ready: false }, 503);
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (url.includes("/prepare-rsync-import/")) {
+        bodies.set("prepare", body);
+        return jsonResponse({ migrationId: body.migrationId, slug: body.slug, imported: true, host: "0.0.0.0", port: 30873, module: "state", certificatePem: TARGET_CERTIFICATE_PEM });
+      }
+      if (url.includes("/push-rsync-state/")) {
+        bodies.set("push", body);
+        return jsonResponse({ migrationId: body.migrationId, slug: body.slug, imported: true, anchorOnly: true, workspaceAnchorCommit: ANCHOR });
+      }
+      if (url.includes("/finish-rsync-import/")) {
+        bodies.set("finish", body);
+        return jsonResponse({ migrationId: body.migrationId, slug: body.slug, imported: true, anchorOnly: true, workspaceAnchorCommit: ANCHOR });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+    const transfer = createRsyncMigrationTransfer({
+      store: makeStore(store), namespace: "octogee-test", privateKey: FLEET_KEY_PAIR.privateKey,
+      fleetControllerPort: FLEET_CONTROLLER_PORT, resolveGatewayUrl: (id) => `http://${id}`,
+      fetch: fetchImpl, runCommand: makeCommandRunner([]),
+    });
+
+    await transfer({
+      migrationId: "fast-1", fromGatewayId: "gw-from", toGatewayId: "gw-to",
+      slug: "alice", mode: "final", anchorOnly: true, workspaceAnchorCommit: ANCHOR,
+    });
+
+    expect(bodies.get("push")).toMatchObject({ mode: "final", anchorOnly: true, workspaceAnchorCommit: ANCHOR });
+    expect(bodies.get("finish")).toMatchObject({ mode: "final", anchorOnly: true, workspaceAnchorCommit: ANCHOR });
+  });
+
+  it("drops anchorOnly on finish-rsync-import when source push fell back to full delta", async () => {
+    const store: Store = {};
+    const bodies = new Map<string, Record<string, unknown>>();
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse({ status: "ready", rsyncAttemptFencing: true });
+      if (url.endsWith("/surge-ready")) return jsonResponse({ ready: false }, 503);
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if (url.includes("/prepare-rsync-import/")) {
+        return jsonResponse({ migrationId: body.migrationId, slug: body.slug, imported: true, host: "0.0.0.0", port: 30873, module: "state", certificatePem: TARGET_CERTIFICATE_PEM });
+      }
+      if (url.includes("/push-rsync-state/")) {
+        bodies.set("push", body);
+        return jsonResponse({ migrationId: body.migrationId, slug: body.slug, imported: true, anchorOnly: false });
+      }
+      if (url.includes("/finish-rsync-import/")) {
+        bodies.set("finish", body);
+        return jsonResponse({ migrationId: body.migrationId, slug: body.slug, imported: true });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+    const transfer = createRsyncMigrationTransfer({
+      store: makeStore(store), namespace: "octogee-test", privateKey: FLEET_KEY_PAIR.privateKey,
+      fleetControllerPort: FLEET_CONTROLLER_PORT, resolveGatewayUrl: (id) => `http://${id}`,
+      fetch: fetchImpl, runCommand: makeCommandRunner([]),
+    });
+
+    await transfer({
+      migrationId: "fast-fallback", fromGatewayId: "gw-from", toGatewayId: "gw-to",
+      slug: "alice", mode: "final", anchorOnly: true, workspaceAnchorCommit: ANCHOR,
+    });
+
+    expect(bodies.get("push")).toMatchObject({ anchorOnly: true, workspaceAnchorCommit: ANCHOR });
+    expect(bodies.get("finish")?.anchorOnly).toBeUndefined();
+    expect(bodies.get("finish")?.workspaceAnchorCommit).toBeUndefined();
+  });
+});
