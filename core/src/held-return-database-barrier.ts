@@ -10,9 +10,11 @@ interface WriterScope {
 }
 export interface HeldDatabaseWriterScope extends WriterScope {
   uid: string;
+  agentStoreShardId?: string | null;
 }
 export interface HeldSharedDatabaseWriterScope {
   gatewayId: string;
+  agentStoreShardId?: string | null;
   emptyPeer?: { gatewayId: string; assertPlacementExcluded: Current };
   owners: { uid: string; schemas: string[] }[];
   gatewayStateSchema: string;

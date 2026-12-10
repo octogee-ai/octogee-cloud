@@ -27,6 +27,7 @@ import { startGatewayHeartbeatPoller, type GatewayHeartbeatPollerDeps } from "..
 import { parseGiteaGatewayKeyGcMode, readFleetLiveKeyHolders, readLiveKeyHoldersReleasingDead, startGiteaGatewayKeyGc } from "../gitea-gateway-key-gc.js";
 import { startHelmRecoverySweeper } from "../helm-recovery-sweeper.js";
 import type { HelmRunner } from "../helm-runner.js";
+import type { AgentStoreCellAllocationConfig } from "@octogee/core/agent-store-cells";
 import { startHttpServer, type HttpLeaderStatus, type HttpServerDeps, type ProductAdminRoutes } from "../http-server.js";
 import type { FleetK8sInformerCache, K8sApiClient } from "../k8s-api-client.js";
 import { ISOLATED_POD_BLOCKER_OBSERVE_MS, readIsolatedPodBlocker, startIsolatedPodBlockerObserver } from "../isolated-pod-home.js";
@@ -96,6 +97,7 @@ export interface ControllerTaskComposition<D extends ControllerTaskDeps> {
 export interface ControllerBackgroundTasksInput<D extends ControllerTaskDeps> {
   addProductAdminRoutes?: ProductAdminRoutes;
   userAccounts: UserAccounts;
+  agentStoreCells?: AgentStoreCellAllocationConfig | null | undefined;
   discoverDeletionProductContext?: ((uid: string) => Promise<ProductContext>) | undefined;
   productAdminUserDetail?: AdminUserProductDetail | undefined;
   accounts: UserAccountReader;
@@ -183,6 +185,7 @@ export function startControllerHttpServer<D extends ControllerTaskDeps>(
   {
     addProductAdminRoutes,
     userAccounts,
+    agentStoreCells,
     discoverDeletionProductContext,
     productAdminUserDetail,
     accounts,
@@ -218,6 +221,7 @@ export function startControllerHttpServer<D extends ControllerTaskDeps>(
     ...(adminRateLimitMax > 0 ? { adminRateLimitMax } : {}),
     ...(leaderStatus ? { leaderStatus } : {}),
     userAccounts,
+    agentStoreCells,
     discoverDeletionProductContext,
     productAdminUserDetail,
     userSignIn: controller.buildUserSignInHosts(controller.log),

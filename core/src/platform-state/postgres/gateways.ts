@@ -2,6 +2,7 @@ import { assertGitKeysReleasedFor } from "../../gateway-root-deletion.js";
 import { isReleasePayload, upgradeReleasePayloadSchema } from "@octogee/shared/types/gateway-releases";
 import type { IsolatedGatewayAllocation } from "@octogee/shared/types/gateway-mutable-config";
 import { isGatewayVmRuntimeBundle, type GatewayVmRuntimeBundle } from "@octogee/shared/types/glm";
+import { isValidAgentStoreShardId } from "@octogee/shared/types/agent-store-cells";
 import { parseAssignmentDoc } from "../../assignment-doc.js";
 import { DuplicateRecordError, MalformedRecordError, type RecordKey } from "../errors.js";
 import type {
@@ -21,6 +22,7 @@ import {
   deleteRecord,
   equalsFence,
   insertRecord,
+  nullOrEqualsFence,
   oneOfFence,
   revisionFence,
   selectByKey,
@@ -68,6 +70,7 @@ export const GATEWAYS_TABLE: TableSpec = {
     column("ownerUid", "text", { nullAs: "null" }),
     column("builderSlug", "text", { column: "user_slug", nullAs: "null" }),
     column("modelBrokerLimits", "jsonb", { nullAs: "null" }),
+    column("agentStoreShardId", "text"),
     column("allocationLeaseId", "text"),
     column("allocationGeneration", "integer"),
     column("allocationClaimedByUid", "text"),
@@ -135,6 +138,7 @@ const RETIREMENT_VERSION = columnFor(GATEWAYS_TABLE, rootKey(""), "retirementVer
 const DESIRED_STATUS = columnFor(GATEWAYS_TABLE, rootKey(""), "desiredStatus");
 const ALLOCATION_GENERATION = columnFor(GATEWAYS_TABLE, rootKey(""), "allocationGeneration");
 const RUNTIME_RESTART_FENCE = columnFor(GATEWAYS_TABLE, rootKey(""), "runtimeRestartFence");
+const AGENT_STORE_SHARD_ID = columnFor(GATEWAYS_TABLE, rootKey(""), "agentStoreShardId");
 const LAST_ERROR_SLUG = column("lastErrorSlug", "text", { column: "last_error_slug" });
 const ASSIGNMENT_EPOCH = columnFor(GATEWAY_ASSIGNMENTS_TABLE, assignmentKey("", ""), "epoch");
 const ASSIGNMENT_UPDATED_AT = columnFor(GATEWAY_ASSIGNMENTS_TABLE, assignmentKey("", ""), "updatedAt");
@@ -160,6 +164,9 @@ function rootColumns(gatewayId: string, input: object): Fields {
   const { allocation, preemption, ...fields } = input as Fields;
   if (preemption !== undefined && preemption !== null && !isClearField(preemption)) {
     throw new MalformedRecordError(rootKey(gatewayId), `preemption ${JSON.stringify(preemption)} is not null`);
+  }
+  if (fields.agentStoreShardId !== undefined && fields.agentStoreShardId !== null && !isClearField(fields.agentStoreShardId) && !isValidAgentStoreShardId(fields.agentStoreShardId)) {
+    throw new MalformedRecordError(rootKey(gatewayId), `agentStoreShardId ${JSON.stringify(fields.agentStoreShardId)} is invalid`);
   }
   return allocation === undefined ? fields : { ...fields, ...allocationColumns(gatewayId, allocation) };
 }
@@ -213,6 +220,14 @@ function decodeVmRuntime(row: Row): Stored<GatewayVmRuntimeBundle> {
   return { ...bundle, revision: revisionOf(row) };
 }
 
+function stickyAgentStoreShardFences(agentStoreShardId: unknown): FenceCheck[] {
+  if (agentStoreShardId === undefined) return [];
+  if (agentStoreShardId === null || isClearField(agentStoreShardId)) {
+    return equalsFence("present", AGENT_STORE_SHARD_ID, null);
+  }
+  return nullOrEqualsFence("present", AGENT_STORE_SHARD_ID, agentStoreShardId);
+}
+
 function rootFences(fence: GatewayRootFence | undefined): FenceCheck[] {
   return [
     ...revisionFence(fence?.revision),
@@ -261,6 +276,9 @@ function createRootsRepository(session: PostgresSession): GatewayRootsRepository
         conditions.push(`gateway_class = ${parameters.add(filter.gatewayClass, "text")}`);
       }
       if (filter.ownerUid !== undefined) conditions.push(`owner_uid = ${parameters.add(filter.ownerUid, "text")}`);
+      if (filter.agentStoreShardId !== undefined) {
+        conditions.push(`COALESCE(agent_store_shard_id, 'agent_store_01') = ${parameters.add(filter.agentStoreShardId, "text")}`);
+      }
       return list("gateways.roots.list", conditions.length === 0 ? "" : `WHERE ${conditions.join(" AND ")}`, parameters.values);
     },
 
@@ -282,7 +300,9 @@ function createRootsRepository(session: PostgresSession): GatewayRootsRepository
     },
 
     async patch(gatewayId, patch, fence) {
-      await updateRecord(session, "gateways.roots.patch", target(gatewayId), rootColumns(gatewayId, patch), rootFences(fence));
+      const fields = rootColumns(gatewayId, patch);
+      const fences = [...rootFences(fence), ...stickyAgentStoreShardFences(patch.agentStoreShardId)];
+      await updateRecord(session, "gateways.roots.patch", target(gatewayId), fields, fences);
     },
 
     async compareAndSetRuntimeRestartFence(gatewayId, expected, next) {

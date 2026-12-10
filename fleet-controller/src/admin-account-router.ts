@@ -1,5 +1,10 @@
 import type { Request, Response, Router } from "express";
 import {
+  AgentStoreCellCapacityError,
+  selectAgentStoreShardForAdmission,
+  type AgentStoreCellAllocationConfig,
+} from "@octogee/core/agent-store-cells";
+import {
   AlreadyExistsError,
   DuplicateRecordError,
   type PlatformStateStore,
@@ -282,21 +287,33 @@ async function assertReservedAdmission(
 
 async function upsertUserRecordInTx(
   tx: PlatformStateTx,
-  uid: string,
-  existingRecord: PlatformUserRecord | null,
-  effectiveSlug: string | null,
-  input: ParsedAccountUpsert,
+  params: {
+    readonly uid: string;
+    readonly existingRecord: PlatformUserRecord | null;
+    readonly effectiveSlug: string | null;
+    readonly input: ParsedAccountUpsert;
+    readonly agentStoreCells?: AgentStoreCellAllocationConfig | null;
+  },
 ): Promise<UserRole | undefined> {
+  const { uid, existingRecord, effectiveSlug, input, agentStoreCells } = params;
   if (input.admit && input.slug !== undefined) {
     await assertReservedAdmission(tx, uid, input.slug, existingRecord);
   }
 
   if (effectiveSlug !== null && (!existingRecord || (input.admit && !existingRecord.admitted))) {
+    const agentStoreShardId = agentStoreCells
+      ? await selectAgentStoreShardForAdmission(tx, {
+          existingShardId: existingRecord?.agentStoreShardId,
+          activeCellIds: agentStoreCells.activeCellIds,
+          maxUsersPerCell: agentStoreCells.maxUsersPerCell,
+        })
+      : undefined;
     await tx.users.records.admit(uid, {
       slug: effectiveSlug,
       persona: input.persona ?? null,
       createdAt: SERVER_NOW,
       provisioningStartedAt: SERVER_NOW,
+      ...(agentStoreShardId ? { agentStoreShardId } : {}),
     });
     return input.role;
   }
@@ -364,9 +381,10 @@ async function upsertAccountInTransaction(
     readonly actor: string;
     readonly at: number;
     readonly metadataStore: ResolvedUserAccountStore;
+    readonly agentStoreCells?: AgentStoreCellAllocationConfig | null;
   },
 ): Promise<{ readonly account: UpsertedUserAccount; readonly deferredRole: UserRole | undefined }> {
-  const { uid, input, actor, at, metadataStore } = params;
+  const { uid, input, actor, at, metadataStore, agentStoreCells } = params;
   const [existingRecord, existingAccount] = await Promise.all([
     tx.users.records.get(uid),
     tx.users.accounts.get(uid),
@@ -376,7 +394,13 @@ async function upsertAccountInTransaction(
   const effectiveSlug = firstDefined([input.slug, existingRecord?.slug, existingAccount?.name]);
   const effectiveEmail = firstDefined([input.email, existingAccount?.email, priorMeta?.email]);
 
-  const deferredRole = await upsertUserRecordInTx(tx, uid, existingRecord, effectiveSlug, input);
+  const deferredRole = await upsertUserRecordInTx(tx, {
+    uid,
+    existingRecord,
+    effectiveSlug,
+    input,
+    agentStoreCells,
+  });
   await ensureUserAccountInTx(tx, uid, existingAccount, effectiveSlug, effectiveEmail);
 
   const nextMeta = mergeAccountMetadata(input, priorMeta, effectiveEmail, at, actor);
@@ -451,13 +475,24 @@ async function handlePutUserAccount(
   let result: UpsertedUserAccount;
   try {
     const txOut = await deps.store.transaction({ label: "admin.users.account.upsert" }, (tx) =>
-      upsertAccountInTransaction(tx, { uid, input: parsed.value, actor, at, metadataStore }),
+      upsertAccountInTransaction(tx, {
+        uid,
+        input: parsed.value,
+        actor,
+        at,
+        metadataStore,
+        agentStoreCells: deps.agentStoreCells,
+      }),
     );
     result = txOut.account;
     if (txOut.deferredRole !== undefined) {
       await deps.store.users.records.patch(uid, { role: txOut.deferredRole });
     }
   } catch (error) {
+    if (error instanceof AgentStoreCellCapacityError) {
+      res.status(503).json({ error: "agent_store_capacity_exhausted", message: error.message });
+      return;
+    }
     if (error instanceof AdmissionConflict) {
       res.status(409).json({ error: "conflict", field: "slug", message: error.message });
       return;
@@ -480,6 +515,7 @@ async function handlePutUserAccount(
 export interface AdminAccountRouterDeps {
   readonly store: Pick<PlatformStateStore, "transaction" | "users">;
   readonly metadata?: ResolvedUserAccountStore;
+  readonly agentStoreCells?: AgentStoreCellAllocationConfig | null;
   readonly now?: () => number;
   readonly log?: (msg: string) => void;
 }

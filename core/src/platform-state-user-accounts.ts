@@ -1,4 +1,5 @@
 import type { UserAccountCreation, UserAccounts } from "./admin-user-router.js";
+import { selectAgentStoreShardForAdmission, type AgentStoreCellAllocationConfig } from "./agent-store-cells.js";
 import { DuplicateRecordError } from "./platform-state/errors.js";
 import type { PlatformStateStore } from "./platform-state/store.js";
 import type { UserAccountRecord } from "./platform-state/users.js";
@@ -21,16 +22,27 @@ function userAccountOf(record: UserAccountRecord): UserAccount {
   return userAccountFromData(record.uid, userAccountDocument(record));
 }
 
-export function platformStateUserAccounts(store: Pick<PlatformStateStore, "transaction">): UserAccounts {
+export function platformStateUserAccounts(
+  store: Pick<PlatformStateStore, "transaction">,
+  options?: { readonly agentStoreCells?: AgentStoreCellAllocationConfig | null },
+): UserAccounts {
+  const cellConfig = options?.agentStoreCells ?? null;
   return {
     async create({ userId, name, email }): Promise<UserAccountCreation> {
       try {
         await store.transaction({ label: "users.accounts.create" }, async (transaction) => {
+          const agentStoreShardId = cellConfig
+            ? await selectAgentStoreShardForAdmission(transaction, {
+                activeCellIds: cellConfig.activeCellIds,
+                maxUsersPerCell: cellConfig.maxUsersPerCell,
+              })
+            : undefined;
           await transaction.users.records.admit(userId, {
             slug: name,
             persona: null,
             createdAt: SERVER_NOW,
             provisioningStartedAt: SERVER_NOW,
+            ...(agentStoreShardId ? { agentStoreShardId } : {}),
           });
           await transaction.users.accounts.create({ uid: userId, name, email, createdAt: SERVER_NOW });
         });

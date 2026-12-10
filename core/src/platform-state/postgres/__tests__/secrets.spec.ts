@@ -442,7 +442,7 @@ describe("postgres secrets personal_token encryption", () => {
   it("registers a backward-compatible migration for user_secrets.encrypted_personal_token", () => {
     const migration = PLATFORM_STATE_MIGRATIONS.find((entry) => entry.name === "encrypted-personal-token");
     expect(migration).toBeDefined();
-    expect(migration?.version).toBe(PLATFORM_STATE_MIGRATIONS.length);
+    expect(migration?.version).toBe(35);
     expect(migration?.sql).toContain("ADD COLUMN encrypted_personal_token text");
     expect(migration?.sql).toContain("user_secrets_personal_token_check");
   });

@@ -60,6 +60,7 @@ import {
   type RequireAdminDeps,
 } from "./middleware/auth.js";
 import { addAdminStateChangesRoutes } from "./state-changes-router.js";
+import type { AgentStoreCellAllocationConfig } from "@octogee/core/agent-store-cells";
 import { addAdminAccountRoutes } from "./admin-account-router.js";
 import { createRequireBuilderOwnerRebuild } from "./middleware/builder-owner-rebuild-auth.js";
 import { addAdminDurableRebuildRoutes, addOwnerDurableRebuildRoutes, type AdminDurableRebuildDeps } from "./admin-durable-rebuild.js";
@@ -119,6 +120,7 @@ export interface HttpServerDeps {
   adminRateLimitWindowMs?: number;
   leaderStatus?: () => HttpLeaderStatus;
   userAccounts?: UserAccounts | undefined;
+  agentStoreCells?: AgentStoreCellAllocationConfig | null | undefined;
   discoverDeletionProductContext?: ((uid: string) => Promise<Readonly<Record<string, unknown>>>) | undefined;
   productAdminUserDetail?: AdminUserProductDetail | undefined;
   userSignIn?: UserSignInHosts | undefined;
@@ -580,6 +582,7 @@ export function createHttpServer(deps: HttpServerDeps): Express {
   });
   addAdminAccountRoutes(adminRouter, {
     store: deps.store,
+    agentStoreCells: deps.agentStoreCells,
     log: deps.log,
   });
   addAdminDesiredPlacementRoutes(adminRouter, {

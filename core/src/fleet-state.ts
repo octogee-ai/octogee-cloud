@@ -1,6 +1,7 @@
 import type { RuntimeConfigRestoreOmission } from "@octogee/shared/types/fleet-controller";
 import { GATEWAY_UNREACHABLE_AFTER_MS, type ScheduleTransferDoc } from "@octogee/shared/types/fleet-controller";
 import { workspaceDefaultAgentId } from "@octogee/shared/types/identity";
+import { assertSameAgentStoreCell, isCrossCellMigrationError } from "@octogee/shared/types/agent-store-cells";
 import { ephemeralSourceMatches, excludedDisklessActivation, excludedDisklessWriter } from "./isolated-gateway-lifecycle/ephemeral-recovery-state.js";
 import { parseWorkspaceCheckpoint, unsettledUserFences } from "./gateway-schedule-checkpoint.js";
 import { readNativeSchedulerRetirementCustody } from "./placement-migrations.js";
@@ -1090,6 +1091,39 @@ export async function commitCutoverAtomic(
   );
 }
 
+function assertSameAgentStoreCellInFleetState(input: {
+  uid: string;
+  user: User | null;
+  sourceGatewayId?: string;
+  sourceRoot?: Stored<GatewayRoot> | null;
+  targetGatewayId: string;
+  targetRoot: Stored<GatewayRoot> | null;
+}): void {
+  if (
+    input.user?.agentStoreShardId == null &&
+    input.sourceRoot?.agentStoreShardId == null &&
+    input.targetRoot?.agentStoreShardId == null
+  ) {
+    return;
+  }
+  try {
+    assertSameAgentStoreCell({
+      uid: input.uid,
+      userShardId: input.user?.agentStoreShardId,
+      ...(input.sourceGatewayId !== undefined
+        ? { sourceGatewayId: input.sourceGatewayId, sourceShardId: input.sourceRoot?.agentStoreShardId }
+        : {}),
+      targetGatewayId: input.targetGatewayId,
+      targetShardId: input.targetRoot?.agentStoreShardId,
+    });
+  } catch (error) {
+    if (isCrossCellMigrationError(error)) {
+      throw new FleetStatePreconditionError(error.message);
+    }
+    throw error;
+  }
+}
+
 async function commitCutoverInStore(
   deps: CutoverDeps,
   params: CutoverCommitParams,
@@ -1101,8 +1135,18 @@ async function commitCutoverInStore(
     current?.assertCurrent(user);
     assertRestoreUnfenced(user);
     const prior = await readPriorAssignment(tx, params);
-    const targetRoot = await tx.gateways.roots.get(params.toGatewayId);
+    const [sourceRoot, targetRoot] = await Promise.all([
+      params.fromGatewayId !== params.toGatewayId ? tx.gateways.roots.get(params.fromGatewayId) : Promise.resolve(null),
+      tx.gateways.roots.get(params.toGatewayId),
+    ]);
     assertTargetAcceptsCutover(targetRoot, params.toGatewayId);
+    assertSameAgentStoreCellInFleetState({
+      uid: params.uid,
+      user,
+      ...(params.fromGatewayId !== params.toGatewayId ? { sourceGatewayId: params.fromGatewayId, sourceRoot } : {}),
+      targetGatewayId: params.toGatewayId,
+      targetRoot,
+    });
     if (params.userMigrationV2Fence) {
       const alreadyCommitted = await assertUserMigrationV2FenceCurrent({
         tx, params, user, targetRoot, prior, sizingKey: current?.sizingKey ?? null,
@@ -2210,6 +2254,14 @@ export async function commitUnavailableGatewayRecoveryInTransaction(
   }
   const targetRuntimeData = runtimeDocument(targetRuntime);
   assertRecoveryTargetReady({ params, targetRootData, targetRuntimeData, now });
+  assertSameAgentStoreCellInFleetState({
+    uid: params.uid,
+    user,
+    sourceGatewayId: params.fromGatewayId,
+    sourceRoot,
+    targetGatewayId: params.toGatewayId,
+    targetRoot,
+  });
   if (!params.validateTarget) {
     throw new Error("unavailable gateway recovery requires an atomic target admission fence");
   }

@@ -20,6 +20,7 @@ import {
 import type { OperationRecord } from "../platform-state/operations.js";
 import type { PlatformStateTransaction } from "../platform-state/store.js";
 import type { PlatformUserRecord } from "../platform-state/users.js";
+import { assertSameAgentStoreCell, isCrossCellMigrationError } from "@octogee/shared/types/agent-store-cells";
 import {
   ADMIN_FLEET_REQUEST_REASON,
   createOperation,
@@ -67,6 +68,37 @@ async function servingSharedReleaseBlocker(
 
 function userMountOf(userRecord: PlatformUserRecord | null): { currentGatewayId: string | null; builderSlug: string | null } {
   return { currentGatewayId: userRecord?.gateway?.gatewayId ?? null, builderSlug: userRecord?.slug ?? null };
+}
+
+async function crossCellMigrationRefusal(
+  store: FleetRouterDeps["store"],
+  uid: string,
+  userRecord: PlatformUserRecord | null,
+  currentGatewayId: string | null,
+  targetGatewayId: string,
+): Promise<Record<string, unknown> | null> {
+  const [sourceRoot, targetRoot] = await Promise.all([
+    currentGatewayId ? store.gateways.roots.get(currentGatewayId) : Promise.resolve(null),
+    store.gateways.roots.get(targetGatewayId),
+  ]);
+  if (userRecord?.agentStoreShardId == null && sourceRoot?.agentStoreShardId == null && targetRoot?.agentStoreShardId == null) {
+    return null;
+  }
+  try {
+    assertSameAgentStoreCell({
+      uid,
+      userShardId: userRecord?.agentStoreShardId,
+      ...(currentGatewayId ? { sourceGatewayId: currentGatewayId, sourceShardId: sourceRoot?.agentStoreShardId } : {}),
+      targetGatewayId,
+      targetShardId: targetRoot?.agentStoreShardId,
+    });
+    return null;
+  } catch (error) {
+    if (isCrossCellMigrationError(error)) {
+      return { code: error.code, error: error.message, details: error.details };
+    }
+    throw error;
+  }
 }
 
 async function setOperatorParkedIsolatedGatewayStatus(transaction: PlatformStateTransaction, gatewayId: string, input: { actor: string | undefined; uid: string; desiredStatus: "paused" | "running" }): Promise<{ dedicated: boolean; error?: string }> {
@@ -389,13 +421,19 @@ router.get(
           });
           return;
         }
-        const { currentGatewayId, builderSlug } = userMountOf(await store.users.records.get(uid));
+        const userRecord = await store.users.records.get(uid);
+        const { currentGatewayId, builderSlug } = userMountOf(userRecord);
         if (currentGatewayId === body.to) {
           res.status(409).json({
             error: "user is already mounted on the target gateway",
             uid,
             gatewayId: body.to,
           });
+          return;
+        }
+        const cellRefusal = await crossCellMigrationRefusal(store, uid, userRecord, currentGatewayId, body.to);
+        if (cellRefusal !== null) {
+          res.status(409).json(cellRefusal);
           return;
         }
         const actor = req as ActorRequest;

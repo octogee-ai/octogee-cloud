@@ -38,6 +38,7 @@ import {
 import { exactLeaseFence, userAllowsInteractiveAccess, withActivationRequestSnapshot } from "./lease.js";
 import { retireOwnedIsolatedGateway } from "./retirement.js";
 import { enqueueDemandGuestRelease } from "../parked-gateway-prewarm.js";
+import { effectiveAgentStoreShardId } from "@octogee/shared/types/agent-store-cells";
 import { GUEST_RELEASE_MODE, guestReleaseImagesMatch, guestReleaseInstalled, hasCompleteGuestRelease } from "./guest-release.js";
 import { parkedPrewarmInput, readActiveParkedPrewarm, readRetainedGuestDisks } from "./prewarm.js";
 import type { HomeReadinessFence } from "./home-readiness.js";
@@ -76,10 +77,29 @@ function isolatedRuntimeConfig(gatewayId: string, sizingTier: SizingTier): Gatew
   };
 }
 
+function resolveAllocatedShardId(
+  uid: string,
+  userShardId: string | null | undefined,
+  sourceGatewayId: string,
+  sourceShardId: string | null | undefined,
+): string | undefined {
+  if (
+    userShardId != null &&
+    sourceShardId != null &&
+    effectiveAgentStoreShardId(userShardId) !== effectiveAgentStoreShardId(sourceShardId)
+  ) {
+    throw new IsolatedGatewayFenceError(
+      `isolated gateway cell mismatch for ${uid}: user is in ${userShardId}, source ${sourceGatewayId} is in ${sourceShardId}`,
+    );
+  }
+  return userShardId ?? sourceShardId ?? undefined;
+}
+
 export function buildIsolatedGatewayConfig(
   gatewayId: string,
   request: AllocateIsolatedGatewayInput,
   sizingProfile?: GatewaySizingProfile | null,
+  agentStoreShardId?: string | null,
 ): GatewayMutableConfig {
   const ephemeralHomeGiB = ephemeralPodHomeGiB(sizingProfile);
   return {
@@ -87,6 +107,7 @@ export function buildIsolatedGatewayConfig(
     sizingProfile: request.sizingKey,
     ownerUid: request.uid,
     builderSlug: request.builderSlug,
+    ...(agentStoreShardId != null ? { agentStoreShardId } : {}),
     allocation: {
       kind: ISOLATED_GATEWAY_ALLOCATION_KIND,
       schemaVersion: 1,
@@ -666,6 +687,12 @@ export async function allocateIsolatedGateway(
     if (sharedSourceRelease(currentSource, request.sourceGatewayId) !== source.release) {
       throw new IsolatedGatewayFenceError(`isolated gateway source ${request.sourceGatewayId} changed`);
     }
+    const allocatedShardId = resolveAllocatedShardId(
+      request.uid,
+      user.agentStoreShardId,
+      request.sourceGatewayId,
+      currentSource?.agentStoreShardId,
+    );
     const lease = user.activationLease;
     if (!lease || !isolatedAllocationFenceAllows({
       request,
@@ -683,7 +710,7 @@ export async function allocateIsolatedGateway(
     if (mode === "plan") return;
     await writeInitialGatewayReleaseInTransaction(transaction, {
       gatewayId,
-      config: buildIsolatedGatewayConfig(gatewayId, request, sizingProfile),
+      config: buildIsolatedGatewayConfig(gatewayId, request, sizingProfile, allocatedShardId),
       artifact: source.artifact,
       createdBy: ISOLATED_GATEWAY_LIFECYCLE_ACTOR,
       now,

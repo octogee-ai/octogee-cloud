@@ -578,6 +578,10 @@
       "types": "./dist/agent-store-credentials.d.ts",
       "default": "./dist/agent-store-credentials.js"
     },
+    "./agent-store-cells": {
+      "types": "./dist/agent-store-cells.d.ts",
+      "default": "./dist/agent-store-cells.js"
+    },
     "./agent-transcripts": {
       "types": "./dist/agent-transcripts.d.ts",
       "default": "./dist/agent-transcripts.js"
@@ -1348,6 +1352,9 @@
       ],
       "agent-store-credentials": [
         "dist/agent-store-credentials.d.ts"
+      ],
+      "agent-store-cells": [
+        "dist/agent-store-cells.d.ts"
       ],
       "agent-transcripts": [
         "dist/agent-transcripts.d.ts"

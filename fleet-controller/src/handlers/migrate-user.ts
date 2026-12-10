@@ -80,6 +80,7 @@ import {
   type UserMigrationV2RunDeps,
   type UserMigrationV2RunResult,
 } from "@octogee/core/user-migration-v2";
+import { assertSameAgentStoreCell, isCrossCellMigrationError } from "@octogee/shared/types/agent-store-cells";
 
 const RETAINED_POD = "retained-pod";
 const SOURCE_QUIESCE_STEP = "quiesce-source";
@@ -99,6 +100,7 @@ const TARGET_CONFIG_COMMIT_POLL_MS = 5_000;
 export interface UserGatewayInfo {
   slug: string;
   currentGatewayId: string;
+  agentStoreShardId?: string | null;
 }
 
 export interface SourcePlacement {
@@ -107,10 +109,11 @@ export interface SourcePlacement {
   epoch?: number;
   assignmentMode?: "assigned" | "unassigned-live";
   rootUpdatedAt?: number;
+  agentStoreShardId?: string | null;
 }
 
 type PlacementResolution =
-  | { ok: true; release: number | null; gatewayClass: GatewayClass; ephemeralHome?: true }
+  | { ok: true; release: number | null; gatewayClass: GatewayClass; ephemeralHome?: true; agentStoreShardId?: string | null }
   | { ok: false; reason: string; blocker?: string };
 
 interface PlannedRebuildDeps {
@@ -672,6 +675,48 @@ interface MigrationTargets {
   fromEpoch: number;
   sourceAssignmentMode: "assigned" | "unassigned-live";
   sourceRootUpdatedAt?: number;
+  sourceAgentStoreShardId?: string | null;
+  targetAgentStoreShardId?: string | null;
+}
+
+function checkMigrationTargetsCell(
+  uid: string,
+  user: UserGatewayInfo,
+  source: SourcePlacement,
+  toGatewayId: string,
+  targetAgentStoreShardId: string | null | undefined,
+): { error: string; rolledBack: false } | null {
+  if (
+    user.agentStoreShardId === undefined &&
+    source.agentStoreShardId === undefined &&
+    targetAgentStoreShardId === undefined
+  ) {
+    return null;
+  }
+  try {
+    assertSameAgentStoreCell({
+      uid,
+      userShardId: user.agentStoreShardId,
+      sourceGatewayId: user.currentGatewayId,
+      sourceShardId: source.agentStoreShardId,
+      targetGatewayId: toGatewayId,
+      targetShardId: targetAgentStoreShardId,
+    });
+    return null;
+  } catch (error) {
+    if (isCrossCellMigrationError(error)) {
+      return { error: `${error.code}: ${error.message}`, rolledBack: false };
+    }
+    throw error;
+  }
+}
+
+function migrationV2ShardFields(prepared: PreparedMigration) {
+  return {
+    ...(prepared.user.agentStoreShardId !== undefined ? { userAgentStoreShardId: prepared.user.agentStoreShardId } : {}),
+    ...(prepared.targets.sourceAgentStoreShardId !== undefined ? { sourceAgentStoreShardId: prepared.targets.sourceAgentStoreShardId } : {}),
+    ...(prepared.targets.targetAgentStoreShardId !== undefined ? { targetAgentStoreShardId: prepared.targets.targetAgentStoreShardId } : {}),
+  };
 }
 
 async function resolveMigrationTargets(
@@ -679,7 +724,7 @@ async function resolveMigrationTargets(
   uid: string,
   user: UserGatewayInfo,
   toGatewayId: string,
-): Promise<{ targets: MigrationTargets } | { error: string }> {
+): Promise<{ targets: MigrationTargets } | { error: string; rolledBack?: false }> {
   if (user.currentGatewayId === toGatewayId) {
     return { error: `user already on ${toGatewayId}` };
   }
@@ -697,6 +742,8 @@ async function resolveMigrationTargets(
     const blocker = placement.blocker ? ` (${placement.blocker})` : "";
     return { error: `placement rejected for ${toGatewayId}: ${placement.reason}${blocker}` };
   }
+  const cellError = checkMigrationTargetsCell(uid, user, source, toGatewayId, placement.agentStoreShardId);
+  if (cellError !== null) return cellError;
 
   return {
     targets: {
@@ -710,6 +757,8 @@ async function resolveMigrationTargets(
       fromEpoch: source.epoch ?? 0,
       sourceAssignmentMode: source.assignmentMode ?? "assigned",
       ...(source.rootUpdatedAt !== undefined ? { sourceRootUpdatedAt: source.rootUpdatedAt } : {}),
+      ...(source.agentStoreShardId !== undefined ? { sourceAgentStoreShardId: source.agentStoreShardId } : {}),
+      ...(placement.agentStoreShardId !== undefined ? { targetAgentStoreShardId: placement.agentStoreShardId } : {}),
     },
   };
 }
@@ -2619,6 +2668,7 @@ async function executeMigrationAttempt(
       slug: prepared.user.slug,
       fromGatewayId: prepared.user.currentGatewayId,
       toGatewayId: prepared.toGatewayId,
+      ...migrationV2ShardFields(prepared),
       crossGateway: prepared.user.currentGatewayId !== prepared.toGatewayId,
       ...(heldTarget ? { convergeTargetSystemConfig: targetConvergence(prepared.targets.fromGatewayClass) } : {}),
       gateAssignment: true,

@@ -1,6 +1,7 @@
 import { MANAGED_CHANNEL_INSTALLATION } from "../channel-identities.js";
 import { clearManagedChannelIdentity, linkChannelIdentity, managedExternalUserIdOf, managedOwnerIdOf } from "./channel-identities.js";
 import { isDeepStrictEqual } from "node:util";
+import { isValidAgentStoreShardId } from "@octogee/shared/types/agent-store-cells";
 import type { AccountLifecycle } from "@octogee/shared/types/account-lifecycle";
 import type {
   ActivationLeaseFence,
@@ -94,6 +95,7 @@ const COLUMNS = {
   projectStorageNativeBoot: column("projectStorageNativeBoot", "jsonb"),
   displayName: column("displayName", "text"),
   avatarObjectPath: column("avatarObjectPath", "text"),
+  agentStoreShardId: column("agentStoreShardId", "text"),
 } as const;
 
 type GroupColumns = Readonly<Record<string, ColumnSpec>>;
@@ -104,6 +106,7 @@ const TOP_LEVEL_COLUMNS: GroupColumns = {
   role: COLUMNS.role,
   displayName: COLUMNS.displayName,
   avatarObjectPath: COLUMNS.avatarObjectPath,
+  agentStoreShardId: COLUMNS.agentStoreShardId,
   scheduleCheckpoint: COLUMNS.scheduleCheckpoint,
   workspaceCheckpoint: COLUMNS.workspaceCheckpoint,
 };
@@ -352,6 +355,7 @@ export function decodeUserRow(row: Row): Stored<PlatformUserRecord> {
     home: decodeHome(fields),
     ...present({ displayName: fields.optional<string>("display_name") }),
     ...present({ avatarObjectPath: fields.optional<string>("avatar_object_path") }),
+    ...present({ agentStoreShardId: fields.optional<string>("agent_store_shard_id") }),
     ...present({ scheduleCheckpoint: fields.map<UserScheduleCheckpoint>("schedule_checkpoint") }),
     ...present({ workspaceCheckpoint: fields.map<UserWorkspaceCheckpoint>("workspace_checkpoint") }),
     revision: revisionOf(row),
@@ -700,6 +704,9 @@ function userRecordReads(session: PostgresSession): Pick<UserRecordsRepository, 
 }
 
 function admitStatement(uid: string, input: AdmitUserInput, now: number | undefined): UserStatement {
+  if (input.agentStoreShardId !== undefined && input.agentStoreShardId !== null && !isValidAgentStoreShardId(input.agentStoreShardId)) {
+    throw new MalformedRecordError(userKey(uid), `agentStoreShardId ${JSON.stringify(input.agentStoreShardId)} is invalid`);
+  }
   const parameters = new SqlParameters();
   const key = userKey(uid);
   const values = [
@@ -708,20 +715,27 @@ function admitStatement(uid: string, input: AdmitUserInput, now: number | undefi
     encodeValue(COLUMNS.persona, input.persona, parameters, now),
     encodeValue(COLUMNS.createdAt, input.createdAt, parameters, now),
     encodeValue(COLUMNS.provisioningStartedAt, input.provisioningStartedAt, parameters, now),
+    encodeValue(COLUMNS.agentStoreShardId, input.agentStoreShardId ?? null, parameters, now),
   ];
   return {
     uid,
-    text: `INSERT INTO $schema.users AS b (uid, slug, persona, created_at, provisioning_started_at, admitted, provisioning_status)
+    text: `INSERT INTO $schema.users AS b (uid, slug, persona, created_at, provisioning_started_at, agent_store_shard_id, admitted, provisioning_status)
              VALUES (${values.join(", ")}, true, 'in_progress')
            ON CONFLICT (uid) DO UPDATE SET slug = COALESCE(b.slug, EXCLUDED.slug), persona = EXCLUDED.persona,
              created_at = COALESCE(b.created_at, EXCLUDED.created_at),
-             provisioning_started_at = EXCLUDED.provisioning_started_at, admitted = true, provisioning_status = EXCLUDED.provisioning_status
+             provisioning_started_at = EXCLUDED.provisioning_started_at,
+             agent_store_shard_id = COALESCE(b.agent_store_shard_id, EXCLUDED.agent_store_shard_id),
+             admitted = true, provisioning_status = EXCLUDED.provisioning_status
            WHERE b.provisioning_status IS NULL AND (b.slug IS NULL OR b.slug = EXCLUDED.slug)
+             AND (b.agent_store_shard_id IS NULL OR EXCLUDED.agent_store_shard_id IS NULL OR b.agent_store_shard_id = EXCLUDED.agent_store_shard_id)
            RETURNING b.revision`,
     values: parameters.values,
     explain: (current) => {
       if (current.provisioning.status !== undefined) throw fenceMismatch(key, "provisioningStatus", null, current.provisioning.status);
       if (current.slug !== null && current.slug !== input.slug) throw fenceMismatch(key, "slug", input.slug, current.slug);
+      if (current.agentStoreShardId != null && input.agentStoreShardId != null && current.agentStoreShardId !== input.agentStoreShardId) {
+        throw fenceMismatch(key, "agentStoreShardId", input.agentStoreShardId, current.agentStoreShardId);
+      }
     },
   };
 }
@@ -733,21 +747,40 @@ function userRecordWrites(session: PostgresSession): Omit<UserRecordsRepository,
   };
   return {
     async create(record) {
+      if (record.agentStoreShardId !== undefined && record.agentStoreShardId !== null && !isValidAgentStoreShardId(record.agentStoreShardId)) {
+        throw new MalformedRecordError(userKey(record.uid), `agentStoreShardId ${JSON.stringify(record.agentStoreShardId)} is invalid`);
+      }
       const parameters = new SqlParameters();
       const createdAt = encodeValue(COLUMNS.createdAt, record.createdAt, parameters, undefined);
-      const text = `INSERT INTO $schema.users (uid, created_at) VALUES (${parameters.add(record.uid, "text")}, ${createdAt})
-        ON CONFLICT (uid) DO UPDATE SET created_at = EXCLUDED.created_at`;
+      const shardId = encodeValue(COLUMNS.agentStoreShardId, record.agentStoreShardId ?? null, parameters, undefined);
+      const text = `INSERT INTO $schema.users AS b (uid, created_at, agent_store_shard_id)
+        VALUES (${parameters.add(record.uid, "text")}, ${createdAt}, ${shardId})
+        ON CONFLICT (uid) DO UPDATE SET created_at = EXCLUDED.created_at,
+          agent_store_shard_id = COALESCE(b.agent_store_shard_id, EXCLUDED.agent_store_shard_id)`;
       await writeUser(session, "builders.records.create", record.uid, text, parameters.values);
     },
 
     async patch(uid, patch, fence) {
       const operation = "builders.records.patch";
+      if (patch.agentStoreShardId !== undefined && !isValidAgentStoreShardId(patch.agentStoreShardId)) {
+        throw new MalformedRecordError(userKey(uid), `agentStoreShardId ${JSON.stringify(patch.agentStoreShardId)} is invalid`);
+      }
       const { mattermostUserId, ...fields } = patch;
       const assignments = patchAssignments(fields);
       const applyFields = async (target: PostgresSession) => {
         const now = await resolveNow(target, jsonValuesOf(assignments));
         const user = new UserUpdate(uid, now);
-        const fenced = user.set(assignments).where(userFenceConditions(fence, user.parameters), explainUserFence(uid, fence));
+        const conditions = userFenceConditions(fence, user.parameters);
+        if (patch.agentStoreShardId !== undefined) {
+          const wanted = user.parameters.add(patch.agentStoreShardId, "text");
+          conditions.push(`(agent_store_shard_id IS NULL OR agent_store_shard_id = ${wanted})`);
+        }
+        const fenced = user.set(assignments).where(conditions, (current) => {
+          explainUserFence(uid, fence)(current);
+          if (patch.agentStoreShardId !== undefined && current.agentStoreShardId != null && current.agentStoreShardId !== patch.agentStoreShardId) {
+            throw fenceMismatch(userKey(uid), "agentStoreShardId", patch.agentStoreShardId, current.agentStoreShardId);
+          }
+        });
         await runUserStatement(target, operation, fenced.statement());
       };
       if (mattermostUserId === undefined) {

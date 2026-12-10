@@ -1,6 +1,6 @@
 import { isIPv4 } from "node:net";
 import { isDeepStrictEqual } from "node:util";
-import { createHeldReturnStoreCustodyVerifier } from "@octogee/core/agent-store-credentials";
+import { createHeldReturnStoreCustodyVerifier, type AgentStoreAdminSource } from "@octogee/core/agent-store-credentials";
 import type { PlatformStateStore } from "@octogee/core/platform-state";
 import type { GatewayVmClient } from "./compute-vm.js";
 import type { MigrationClient } from "@octogee/core/fleet-migration-client";
@@ -41,18 +41,18 @@ export function createCompensatingNativeReturnActions(deps: {
 }
 
 export function createCompensatingNativeSourceStoreVerifier(
-  store: PlatformStateStore, adminDsn: string, targetState: "retired" | "active",
+  store: PlatformStateStore, adminDsn: AgentStoreAdminSource, targetState: "retired" | "active",
 ): (scope: OldTargetExclusionScope, assertCurrent: () => Promise<void>) => Promise<void> {
   const verify = createHeldReturnStoreCustodyVerifier(adminDsn, targetState === "retired"
     ? { targetState: "retired" } : { serializeCredentialChanges: true });
   return async (authority, assertCurrent) => {
     await assertCurrent();
     const read = () => store.users.agentStores.list(authority.uid);
-    const before = await read();
+    const [before, owner] = await Promise.all([read(), store.users.records.get(authority.uid)]);
     if (!before.length || before.some(row => row.gatewayId !== authority.sourceGatewayId)) {
       throw new Error("Compensating Native return original agent-store inventory is unavailable or changed");
     }
-    await verify({ ...authority, schemas: before.map(row => row.schema) });
+    await verify({ ...authority, schemas: before.map(row => row.schema), agentStoreShardId: owner?.agentStoreShardId });
     if (!isDeepStrictEqual(await read(), before)) {
       throw new Error("Compensating Native return original agent-store inventory changed during verification");
     }

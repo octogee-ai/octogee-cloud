@@ -210,6 +210,7 @@ export interface PlatformUserRecord {
   readonly home: UserHomeState;
   readonly displayName?: string | null;
   readonly avatarObjectPath?: string | null;
+  readonly agentStoreShardId?: string | null;
   readonly scheduleCheckpoint?: UserScheduleCheckpoint;
   readonly workspaceCheckpoint?: UserWorkspaceCheckpoint;
 }
@@ -217,6 +218,7 @@ export interface PlatformUserRecord {
 export interface NewUserRecord {
   readonly uid: string;
   readonly createdAt: TimeInput;
+  readonly agentStoreShardId?: string | null;
 }
 
 export interface AdmitUserInput {
@@ -224,6 +226,7 @@ export interface AdmitUserInput {
   readonly persona: UserPersona | null;
   readonly createdAt: TimeInput;
   readonly provisioningStartedAt: TimeInput;
+  readonly agentStoreShardId?: string | null;
 }
 
 export interface UserPatch {
@@ -231,6 +234,7 @@ export interface UserPatch {
   readonly mattermostUserId?: Clearable<string>;
   readonly workspaceId?: Clearable<string>;
   readonly role?: Clearable<UserRole>;
+  readonly agentStoreShardId?: string;
   readonly provisioning?: RecordPatch<Omit<UserProvisioning, "startedAt" | "gitCreatedAt">> & {
     readonly startedAt?: Clearable<TimeInput>;
     readonly gitCreatedAt?: Clearable<TimeInput>;

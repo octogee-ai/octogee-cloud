@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import type { Request, Router } from "express";
 import { accountAllowsInteractiveAccess } from "@octogee/shared/types/account-lifecycle";
+import { AgentStoreCellCapacityError } from "@octogee/shared/types/agent-store-cells";
 import { usernameValidationError } from "@octogee/shared/types/identity";
 import type { ManagedChannelHost } from "./channel-host/types.js";
 import type { ManagedGitHost } from "./git-host/types.js";
@@ -140,6 +141,10 @@ export function addAdminUserRoutes(router: Router, deps: AdminUserRouterDeps): v
       }
       res.status(201).json({ userId: creation.userId, operationId });
     } catch (error) {
+      if (error instanceof AgentStoreCellCapacityError) {
+        res.status(503).json({ error: "agent_store_capacity_exhausted", message: error.message });
+        return;
+      }
       next(error);
     }
   });

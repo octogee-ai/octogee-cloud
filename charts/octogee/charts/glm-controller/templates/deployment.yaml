@@ -74,6 +74,40 @@ spec:
                 secretKeyRef:
                   name: agent-store-postgres
                   key: client-dsn
+            {{- $agentStoreCells := .Values.agentStoreCells | default ((.Values.global).agentStoreCells | default dict) }}
+            {{- if and (kindIs "map" $agentStoreCells) (gt (len $agentStoreCells) 0) }}
+            {{- with $agentStoreCells.secretName }}
+            - name: AGENT_STORE_CELL_ADMIN_DSNS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: {{ $agentStoreCells.adminDsnsKey | default "admin-dsns" | quote }}
+            - name: AGENT_STORE_CELL_DSNS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ . | quote }}
+                  key: {{ $agentStoreCells.clientDsnsKey | default "client-dsns" | quote }}
+            {{- end }}
+            {{- $activeCells := list }}
+            {{- if $agentStoreCells.activeCells }}
+            {{- $activeCells = $agentStoreCells.activeCells }}
+            {{- else if $agentStoreCells.cells }}
+            {{- range $cellId := (keys $agentStoreCells.cells | sortAlpha) }}
+            {{- $cell := index $agentStoreCells.cells $cellId }}
+            {{- if or (not (kindIs "map" $cell)) (not (hasKey $cell "active")) $cell.active }}
+            {{- $activeCells = append $activeCells $cellId }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- if gt (len $activeCells) 0 }}
+            - name: AGENT_STORE_ACTIVE_CELLS
+              value: {{ join "," ($activeCells | sortAlpha) | quote }}
+            {{- end }}
+            {{- with $agentStoreCells.maxUsersPerCell }}
+            - name: AGENT_STORE_MAX_USERS_PER_CELL
+              value: {{ . | quote }}
+            {{- end }}
+            {{- end }}
             - name: LOG_LEVEL
               value: {{ (.Values.global).logLevel | default "info" | quote }}
             - name: LOG_KEEP_LONG_IDENTIFIERS

@@ -18,6 +18,7 @@ import {
   type GlmOperationRecord,
 } from "@octogee/shared/types/glm";
 import { USER_DELETION_JOBS_COLLECTION } from "@octogee/shared/types/account-lifecycle";
+import { effectiveAgentStoreShardId, isValidAgentStoreShardId } from "@octogee/shared/types/agent-store-cells";
 import { MODEL_BROKER_GATEWAY_POINTERS_COLLECTION, MODEL_BROKER_TOKENS_COLLECTION } from "@octogee/shared/types/model-broker-usage";
 import { requireSizingProfile, type GatewaySizingProfile } from "@octogee/shared/types/sizing-profile";
 import { placementReceiptDocId, type PlacementReceipt } from "@octogee/shared/types/placement-receipts";
@@ -547,15 +548,33 @@ function gatewayRepositories(documents: FixtureDocuments, write: Write): Gateway
           const root = decodeRoot(id);
           if (root === null) return [];
           if (filter.gatewayClass !== undefined && root.gatewayClass !== filter.gatewayClass) return [];
+          if (filter.agentStoreShardId !== undefined && effectiveAgentStoreShardId(root.agentStoreShardId) !== filter.agentStoreShardId) return [];
           return filter.ownerUid === undefined || root.ownerUid === filter.ownerUid ? [root] : [];
         }),
       create: async (root) => {
         if (documents.get(rootPath(root.gatewayId)) !== undefined) throw new AlreadyExistsError(rootKey(root.gatewayId));
+        if (root.agentStoreShardId !== undefined && root.agentStoreShardId !== null && !isValidAgentStoreShardId(root.agentStoreShardId)) {
+          throw new MalformedRecordError(rootKey(root.gatewayId), `agentStoreShardId ${JSON.stringify(root.agentStoreShardId)} is invalid`);
+        }
         write(() => documents.set(rootPath(root.gatewayId), withoutIdentity(root)));
       },
       patch: async (id, patch, fence) => {
         const current = presentRoot(id);
         if (fence !== undefined) assertRootFence(id, fence, current);
+        if (patch.agentStoreShardId !== undefined) {
+          if (patch.agentStoreShardId === null || isClear(patch.agentStoreShardId)) {
+            if (current.agentStoreShardId != null) {
+              throw new FenceMismatchError(rootKey(id), "present", { agentStoreShardId: null }, { agentStoreShardId: current.agentStoreShardId });
+            }
+          } else {
+            if (!isValidAgentStoreShardId(patch.agentStoreShardId)) {
+              throw new MalformedRecordError(rootKey(id), `agentStoreShardId ${JSON.stringify(patch.agentStoreShardId)} is invalid`);
+            }
+            if (current.agentStoreShardId != null && current.agentStoreShardId !== patch.agentStoreShardId) {
+              throw new FenceMismatchError(rootKey(id), "present", { agentStoreShardId: patch.agentStoreShardId }, { agentStoreShardId: current.agentStoreShardId });
+            }
+          }
+        }
         updateRoot(id, patch);
       },
       compareAndSetRuntimeRestartFence: async (id, expected, next) => {
@@ -747,6 +766,24 @@ function fixtureUserRecord(documents: FixtureDocuments, uid: string, row: Record
   return { ...userRecordFromData(uid, structuredClone(row), 0, role), revision: userRowRevision(row) };
 }
 
+function assertValidOptionalShardId(recordKey: RecordKey, shardId: unknown): void {
+  if (shardId !== undefined && shardId !== null && !isValidAgentStoreShardId(shardId)) {
+    throw new MalformedRecordError(recordKey, `agentStoreShardId ${JSON.stringify(shardId)} is invalid`);
+  }
+}
+
+function resolveStickyShardId(
+  recordKey: RecordKey,
+  currentShardId: string | null | undefined,
+  nextShardId: string | null | undefined,
+): string | undefined {
+  assertValidOptionalShardId(recordKey, nextShardId);
+  if (currentShardId != null && nextShardId != null && currentShardId !== nextShardId) {
+    throw new FenceMismatchError(recordKey, "absent", { agentStoreShardId: nextShardId }, { agentStoreShardId: currentShardId });
+  }
+  return currentShardId ?? nextShardId ?? undefined;
+}
+
 function userRecordRepository(
   documents: FixtureDocuments,
   write: Write,
@@ -819,10 +856,16 @@ function userRecordRepository(
       return [...new Map([...byAgentId, ...byRoster].map((record) => [record.uid, record])).values()];
     },
     create: async (record) => {
-      write(() => documents.set(path(record.uid), {
-        ...documents.get(path(record.uid)),
-        createdAt: resolveServerNow(record.createdAt),
-      }));
+      assertValidOptionalShardId(key(record.uid), record.agentStoreShardId);
+      write(() => {
+        const existing = documents.get(path(record.uid));
+        const shardId = existing?.agentStoreShardId ?? record.agentStoreShardId;
+        documents.set(path(record.uid), {
+          ...existing,
+          createdAt: resolveServerNow(record.createdAt),
+          ...(shardId != null ? { agentStoreShardId: shardId } : {}),
+        });
+      });
     },
     admit: async (uid, input) => {
       const path = `users/${uid}`;
@@ -832,11 +875,13 @@ function userRecordRepository(
         new FenceMismatchError({ aggregate: "builder", key: uid }, "absent", { [field]: expected }, { [field]: actual });
       if (current?.provisioning.status !== undefined) throw fence("provisioningStatus", null, current.provisioning.status);
       if (current !== null && current.slug !== null && current.slug !== input.slug) throw fence("slug", input.slug, current.slug);
+      const shardId = resolveStickyShardId(key(uid), current?.agentStoreShardId, input.agentStoreShardId);
       const persona = input.persona as { vibe?: unknown; timeZone?: unknown } | null;
       write(() => documents.set(path, withDottedFields(row ?? {}, {
         createdAt: row?.createdAt ?? resolveServerNow(input.createdAt),
         onboardingStep: ADMITTED_STEP,
         [SLUG_PATH]: current?.slug ?? input.slug,
+        ...(shardId === undefined ? {} : { agentStoreShardId: shardId }),
         ...(persona?.vibe === undefined ? {} : { "onboarding.vibe": persona.vibe }),
         ...(persona?.timeZone === undefined ? {} : { "preferences.timeZone": persona.timeZone }),
         "provisioning.status": "in_progress",
@@ -881,7 +926,9 @@ function userRecordRepository(
       return found[0] ?? null;
     },
     patch: async (uid, patch, fence) => {
-      assertUserFence(uid, present(uid), fence);
+      const current = present(uid);
+      assertUserFence(uid, current, fence);
+      if (patch.agentStoreShardId !== undefined) resolveStickyShardId(key(uid), current.agentStoreShardId, patch.agentStoreShardId);
       update(uid, userPatchPaths(patch));
       if (patch.role !== undefined) {
         const configPath = `users/${uid}/system/config`;

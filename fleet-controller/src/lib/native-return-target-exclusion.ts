@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from "node:util";
-import { createHeldReturnStoreCustodyVerifier } from "@octogee/core/agent-store-credentials";
+import { createHeldReturnStoreCustodyVerifier, type AgentStoreAdminSource } from "@octogee/core/agent-store-credentials";
 import { NATIVE_RETURN_TARGET_EXCLUSION, nativeReturnTargetExclusionId, readHeldNativeReturnForTargetExclusion, readNativeOldTargetRetirement,
   type HeldNativeReturnSelection } from "@octogee/core/fleet-state";
 import { buildOperationAuditIntent } from "@octogee/core/operation-audit";
@@ -477,7 +477,7 @@ export function createNativeOldTargetPhysicalProvider(deps: {
   privateKey: string;
   runKubectl: SurgeKubectl;
   store: PlatformStateStore;
-  agentStoreAdminDsn: string;
+  agentStoreAdminDsn: AgentStoreAdminSource;
   readRetainedCompletion: Providers["readRetainedCompletion"];
   verifyWholeRetirement?: Providers["verifyWholeRetirement"];
 }): Providers {
@@ -491,8 +491,8 @@ export function createNativeOldTargetPhysicalProvider(deps: {
     async verifyStores(scope, assertCurrent) {
       await assertCurrent();
       const read = () => deps.store.users.agentStores.list(scope.uid);
-      const before = await read();
-      await verifyStores({ ...scope, schemas: before.map(item => item.schema) });
+      const [before, owner] = await Promise.all([read(), deps.store.users.records.get(scope.uid)]);
+      await verifyStores({ ...scope, schemas: before.map(item => item.schema), agentStoreShardId: owner?.agentStoreShardId });
       requireExclusion(isDeepStrictEqual(await read(), before), "owner PostgreSQL inventory changed");
       await assertCurrent();
     },

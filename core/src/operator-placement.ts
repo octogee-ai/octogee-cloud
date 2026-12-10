@@ -1,6 +1,7 @@
 import { resolveDefaultPlacementEligibility } from "@octogee/shared/types/orchestrator-placement";
 import { hasFreshReadyKubernetesObservation, projectGatewayDesiredRootForGateway, type AssignmentSource } from "@octogee/shared/types/gateway-releases";
 import { GATEWAY_UNREACHABLE_AFTER_MS } from "@octogee/shared/types/fleet-controller";
+import { effectiveAgentStoreShardId } from "@octogee/shared/types/agent-store-cells";
 import { isolatedRuntimeMutationFenced } from "./gateway-retirement-claim.js";
 import { readSharedGatewayAutoscalingConfigInStore } from "./shared-gateway-pool-read.js";
 import type { FleetRegistryRecord, GatewayRoot } from "./platform-state/index.js";
@@ -25,7 +26,8 @@ export type OperatorPlacementRefusalReason =
   | "gateway-not-ready"
   | "gateway-at-capacity"
   | "gateway-load-changed"
-  | "initial-placement-blocked";
+  | "initial-placement-blocked"
+  | "agent-store-cell-mismatch";
 
 export interface OperatorPlacementRefusal {
   kind: "refused";
@@ -92,6 +94,7 @@ function userRefusal(user: Stored<PlatformUserRecord>): OperatorPlacementRefusal
 async function sharedTargetRefusal(
   reader: PlatformStateRepositories,
   gatewayId: string,
+  user?: Stored<PlatformUserRecord>,
 ): Promise<OperatorPlacementRefusal | null> {
   const stored = await reader.gateways.roots.get(gatewayId);
   if (stored === null) return refused("gateway-not-found", `gateway ${gatewayId} does not exist`);
@@ -103,6 +106,13 @@ async function sharedTargetRefusal(
   if (root.desiredStatus !== "running") {
     return refused("gateway-not-running", `gateway ${gatewayId} is ${root.desiredStatus}, not running`);
   }
+  if (user !== undefined) {
+    const userShard = effectiveAgentStoreShardId(user.agentStoreShardId);
+    const targetShard = effectiveAgentStoreShardId(root.agentStoreShardId);
+    if (userShard !== targetShard) {
+      return refused("agent-store-cell-mismatch", `user ${user.uid} is pinned to ${userShard} but gateway ${gatewayId} is in ${targetShard}`);
+    }
+  }
   return null;
 }
 
@@ -113,7 +123,7 @@ export async function planOperatorPlacement(
   const { uid, gatewayId } = input;
   const user = await reader.users.records.get(uid);
   if (user === null) return refused("user-not-found", `user ${uid} does not exist`);
-  const targetRefusal = await sharedTargetRefusal(reader, gatewayId);
+  const targetRefusal = await sharedTargetRefusal(reader, gatewayId, user);
   if (targetRefusal !== null) return targetRefusal;
   const slug = userRefusal(user);
   if (typeof slug !== "string") return slug;
@@ -191,22 +201,30 @@ function acceptsFirstPlacement(root: GatewayRoot, runtime: FleetRegistryRecord |
 async function initialTargetRefusal(
   tx: PlatformStateRepositories,
   { gatewayId, expectedTargetUsersAtMost, now }: InitialPlacementRequest,
-): Promise<OperatorPlacementRefusal | null> {
+  user: Stored<PlatformUserRecord>,
+): Promise<{ refusal: OperatorPlacementRefusal } | { targetShardId: string | null }> {
   const [root, runtime, assignments, active, pool] = await Promise.all([
     tx.gateways.roots.get(gatewayId), tx.fleetRegistry.get(gatewayId), tx.gateways.assignments.list(gatewayId),
     tx.journal.operations.listByStatus(["pending", "running"]), readSharedGatewayAutoscalingConfigInStore(tx),
   ]);
-  if (root === null) return refused("gateway-not-found", `gateway ${gatewayId} does not exist`);
-  if (!acceptsFirstPlacement(root, runtime, now)) return refused("gateway-not-ready", `gateway ${gatewayId} is not accepting first placements`);
+  if (root === null) return { refusal: refused("gateway-not-found", `gateway ${gatewayId} does not exist`) };
+  if (!acceptsFirstPlacement(root, runtime, now)) return { refusal: refused("gateway-not-ready", `gateway ${gatewayId} is not accepting first placements`) };
+  const targetShardId = effectiveAgentStoreShardId(root.agentStoreShardId);
+  if (user.agentStoreShardId != null) {
+    const userShardId = effectiveAgentStoreShardId(user.agentStoreShardId);
+    if (userShardId !== targetShardId) {
+      return { refusal: refused("agent-store-cell-mismatch", `user ${user.uid} is pinned to ${userShardId} but gateway ${gatewayId} is in ${targetShardId}`) };
+    }
+  }
   const users = new Set(assignments.map(assignment => assignment.uid));
   for (const operation of active) {
     if (operation.kind === "migrate-user" && operation.input.toGatewayId === gatewayId) {
       users.add(typeof operation.input.uid === "string" ? operation.input.uid : operation.id);
     }
   }
-  if (users.size >= pool.buildersPerGateway) return refused("gateway-at-capacity", `gateway ${gatewayId} reached its assignment limit`);
-  if (users.size > expectedTargetUsersAtMost) return refused("gateway-load-changed", `gateway ${gatewayId} load increased after selection`);
-  return null;
+  if (users.size >= pool.buildersPerGateway) return { refusal: refused("gateway-at-capacity", `gateway ${gatewayId} reached its assignment limit`) };
+  if (users.size > expectedTargetUsersAtMost) return { refusal: refused("gateway-load-changed", `gateway ${gatewayId} load increased after selection`) };
+  return { targetShardId: root.agentStoreShardId ?? null };
 }
 
 async function writeServingAssignment(
@@ -241,8 +259,11 @@ export async function commitInitialPlacement(store: PlatformStateStore, input: I
     if (isReplay) return { kind: "already-assigned" };
     if (mirrored !== undefined || assignments.length > 0) return refused("assigned-elsewhere", "user already has placement authority");
     if (user.provisioning.status !== "in_progress") return refused("initial-placement-blocked", "user is not pending provisioning");
-    const targetRefusal = await initialTargetRefusal(tx, input);
-    if (targetRefusal) return targetRefusal;
+    const targetCheck = await initialTargetRefusal(tx, input, user);
+    if ("refusal" in targetCheck) return targetCheck.refusal;
+    if (user.agentStoreShardId == null && targetCheck.targetShardId != null) {
+      await tx.users.records.patch(uid, { agentStoreShardId: targetCheck.targetShardId });
+    }
     await tx.users.records.setGatewayMirror(uid, { gatewayId, ...SHARED_GATEWAY_MIRROR });
     await writeServingAssignment(tx, input, "onboarding", now);
     return { kind: "assigned" };

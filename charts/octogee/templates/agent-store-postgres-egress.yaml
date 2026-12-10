@@ -1,4 +1,14 @@
 {{- if or .Values.networkPolicy.enforceDefaultDeny .Values.networkPolicy.agentStorePostgresCidr }}
+{{- $primaryCidr := required "networkPolicy.privateServicesCidr is required" (.Values.networkPolicy.agentStorePostgresCidr | default .Values.networkPolicy.privateServicesCidr) -}}
+{{- $cellConfig := .Values.agentStoreCells | default ((.Values.global).agentStoreCells | default dict) -}}
+{{- $cells := $cellConfig.cells | default dict -}}
+{{- $cellCidrs := list -}}
+{{- range $cellId := (keys $cells | sortAlpha) -}}
+{{- $cell := index $cells $cellId -}}
+{{- if and (kindIs "map" $cell) $cell.cidr (ne $cell.cidr $primaryCidr) -}}
+{{- $cellCidrs = append $cellCidrs $cell.cidr -}}
+{{- end -}}
+{{- end }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -17,7 +27,11 @@ spec:
   egress:
     - to:
         - ipBlock:
-            cidr: {{ required "networkPolicy.privateServicesCidr is required" (.Values.networkPolicy.agentStorePostgresCidr | default .Values.networkPolicy.privateServicesCidr) }}
+            cidr: {{ $primaryCidr }}
+{{- range $cidr := ($cellCidrs | uniq) }}
+        - ipBlock:
+            cidr: {{ $cidr }}
+{{- end }}
       ports:
         - protocol: TCP
           port: 5432
