@@ -4,7 +4,7 @@ import { createNativeReturnTargetExclusion, retiredTargetRoutesAbsent } from "..
 import { createCompensatingNativeReturn } from "../lib/compensating-native-return.js";
 import { gatewayRoot } from "@octogee/core-testing/admin-dry-run-app";
 import { claimGatewayRetirementInStore } from "@octogee/core/gateway-retirement-claim";
-import { gatewayScopedJobId, verifyFleetHttpRequest } from "@octogee/core/fleet-signature";
+import { gatewayScopedJobId, verifyFleetHttpRequest, verifyFleetRequest } from "@octogee/core/fleet-signature";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
 import { releasePayloadHash } from "@octogee/shared/types/gateway-releases";
 import { createHeldNativeReturnDestinationVerifier } from "../lib/held-native-return-destination.js";
@@ -396,6 +396,33 @@ it("witnesses the exact held owner over retained Pod loopback while migration in
   observedUid = "different";
   await expect(verify({ ...selection, slug }, async () => {})).rejects.toThrow(/exactly one ready pod/);
   expect(execute).toHaveBeenCalledOnce();
+});
+
+it("retries held Native destination attestation once with a legacy signature on 401", async () => {
+  const { privateKey, publicKey } = FLEET_KEY_PAIR;
+  const runKubectl = vi.fn(async () => ({
+    code: 0, stderr: "", stdout: JSON.stringify({ items: [{
+      metadata: { uid: "pod-legacy", name: "destination-pod" },
+      status: { phase: "Running", podIP: "10.1.2.3", conditions: [{ type: "Ready", status: "True" }] },
+    }] }),
+  }));
+  const verify = createHeldNativeReturnDestinationVerifier({ namespace: "test", privateKey, runKubectl });
+  const expectedJobId = gatewayScopedJobId(schedulerMigrationId, targetGatewayId);
+  const http = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    const body = String(init?.body);
+    const sig = new Headers(init?.headers).get(SIGNATURE_HEADER) ?? undefined;
+    if (verifyFleetRequest(publicKey, expectedJobId, body, sig)) {
+      return Response.json({ ...JSON.parse(body), held: true });
+    }
+    expect(verifyFleetHttpRequest(publicKey, { method: "POST", path: `/target-import-hold/${targetGatewayId}`, jobId: expectedJobId, rawBody: body }, sig)).toBe(true);
+    return new Response(JSON.stringify({ error: "invalid signature" }), { status: 401 });
+  });
+  try {
+    await expect(verify({ ...selection, slug }, async () => {})).resolves.toBeUndefined();
+    expect(http).toHaveBeenCalledTimes(2);
+  } finally {
+    http.mockRestore();
+  }
 });
 
 function sharedMaintenanceFixture() {

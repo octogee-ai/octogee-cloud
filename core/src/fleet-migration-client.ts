@@ -293,10 +293,14 @@ function createSignedGatewayPoster(deps: {
     const rawBody = JSON.stringify(request.body);
     const jobId = request.jobId ?? gatewayScopedJobId(request.migrationId, request.gatewayId);
     const url = `${deps.resolveGatewayUrl(request.transportId)}${path}`;
+    const deadline = Date.now() + timeoutMs;
+    let attempt = 0;
     return sendSignedFleetHttpWithLegacyFallback(
       deps.privateKey,
       { method: "POST", path, jobId, rawBody },
       async (signature) => {
+        const attemptTimeoutMs = attempt === 0 ? timeoutMs : Math.max(1, deadline - Date.now());
+        attempt += 1;
         const response = await deps.fetchWithTimeout(
           path,
           url,
@@ -309,7 +313,7 @@ function createSignedGatewayPoster(deps: {
             body: rawBody,
             ...(request.signal ? { signal: request.signal, redirect: "error" } : {}),
           },
-          timeoutMs,
+          attemptTimeoutMs,
         );
         return {
           status: response.status,

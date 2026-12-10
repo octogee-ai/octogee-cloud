@@ -256,4 +256,32 @@ describe("sendSignedFleetHttpWithLegacyFallback", () => {
     expect(drainFirst).toHaveBeenCalledTimes(1);
     expect(drainSecond).not.toHaveBeenCalled();
   });
+
+  it("disables the legacy retry when FLEET_HTTP_LEGACY_SIGNATURE_FALLBACK is false or option disables it", async () => {
+    const drain = vi.fn(async () => undefined);
+    const send = vi.fn(async () => ({ status: 401, result: "unauthorized", drain }));
+
+    const optionDisabled = await sendSignedFleetHttpWithLegacyFallback(
+      PRIVATE_KEY,
+      request,
+      send,
+      { allowLegacyFallback: false },
+    );
+    expect(optionDisabled).toBe("unauthorized");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(drain).not.toHaveBeenCalled();
+
+    const prev = process.env.FLEET_HTTP_LEGACY_SIGNATURE_FALLBACK;
+    process.env.FLEET_HTTP_LEGACY_SIGNATURE_FALLBACK = "false";
+    try {
+      send.mockClear();
+      const envDisabled = await sendSignedFleetHttpWithLegacyFallback(PRIVATE_KEY, request, send);
+      expect(envDisabled).toBe("unauthorized");
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(drain).not.toHaveBeenCalled();
+    } finally {
+      if (prev === undefined) delete process.env.FLEET_HTTP_LEGACY_SIGNATURE_FALLBACK;
+      else process.env.FLEET_HTTP_LEGACY_SIGNATURE_FALLBACK = prev;
+    }
+  });
 });

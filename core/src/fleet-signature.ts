@@ -134,6 +134,17 @@ export function heldNativeSourceReconcileJobId(migrationId: string, gatewayId: s
   return gatewayScopedJobId(`held-native-source-reconcile/${migrationId}`, gatewayId);
 }
 
+export interface FleetHttpLegacyFallbackOptions {
+  readonly allowLegacyFallback?: boolean;
+}
+
+function isLegacyHttpFallbackEnabled(options?: FleetHttpLegacyFallbackOptions): boolean {
+  if (options?.allowLegacyFallback !== undefined) {
+    return options.allowLegacyFallback;
+  }
+  return process.env.FLEET_HTTP_LEGACY_SIGNATURE_FALLBACK?.trim().toLowerCase() !== "false";
+}
+
 export async function sendSignedFleetHttpWithLegacyFallback<T>(
   privateKeyPem: string,
   request: FleetHttpRequest,
@@ -142,9 +153,10 @@ export async function sendSignedFleetHttpWithLegacyFallback<T>(
     readonly result: T;
     readonly drain?: () => Promise<void>;
   }>,
+  options?: FleetHttpLegacyFallbackOptions,
 ): Promise<T> {
   const first = await send(signFleetHttpRequest(privateKeyPem, request));
-  if (first.status !== 401) {
+  if (first.status !== 401 || !isLegacyHttpFallbackEnabled(options)) {
     return first.result;
   }
   await first.drain?.();

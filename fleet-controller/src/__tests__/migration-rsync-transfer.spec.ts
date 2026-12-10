@@ -8,7 +8,7 @@ import type { PlatformStateStore } from "@octogee/core/platform-state";
 import { createJournalFixtureStore, journalRowsIn } from "@octogee/core-testing/journal-store";
 import { GLM_MIGRATION_TRANSFER_TASKS_COLLECTION } from "@octogee/shared/types/glm";
 import { createMigrationClient } from "@octogee/core/fleet-migration-client";
-import { gatewayScopedJobId, verifyFleetHttpRequest } from "@octogee/core/fleet-signature";
+import { gatewayScopedJobId, verifyFleetHttpRequest, verifyFleetRequest } from "@octogee/core/fleet-signature";
 import { FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
 import { readTransferAttemptForCleanup } from "../lib/migration-transfer-lease.js";
 import {
@@ -1351,5 +1351,45 @@ describe("anchor-only fast quiesce transfer", () => {
     expect(bodies.get("push")).toMatchObject({ anchorOnly: true, workspaceAnchorCommit: ANCHOR });
     expect(bodies.get("finish")?.anchorOnly).toBeUndefined();
     expect(bodies.get("finish")?.workspaceAnchorCommit).toBeUndefined();
+  });
+
+  it("retries signed rsync RPCs once with a legacy signature when a pre-v1 gateway returns 401", async () => {
+    const store: Store = {};
+    const attemptsByPath = new Map<string, string[]>();
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/health")) return jsonResponse({ status: "ready", rsyncAttemptFencing: true });
+      if (url.endsWith("/surge-ready")) return jsonResponse({ ready: false }, 503);
+      const pathname = new URL(url).pathname;
+      const rawBody = String(init?.body ?? "{}");
+      const body = JSON.parse(rawBody) as { migrationId: string; slug: string };
+      const gatewayId = pathname.split("/").at(-1)!;
+      const sig = (init?.headers as Record<string, string>)[SIGNATURE_HEADER] ?? "";
+      const seen = attemptsByPath.get(pathname) ?? [];
+      seen.push(sig);
+      attemptsByPath.set(pathname, seen);
+      const jobId = gatewayScopedJobId(body.migrationId, gatewayId);
+      if (!verifyFleetRequest(FLEET_KEY_PAIR.publicKey, jobId, rawBody, sig)) {
+        expect(verifyFleetHttpRequest(FLEET_KEY_PAIR.publicKey, { method: "POST", path: pathname, jobId, rawBody }, sig)).toBe(true);
+        return jsonResponse({ error: "invalid signature" }, 401);
+      }
+      if (pathname.startsWith("/prepare-rsync-import/")) {
+        return jsonResponse({ migrationId: body.migrationId, slug: body.slug, imported: true, host: "0.0.0.0", port: 30873, module: "state", certificatePem: TARGET_CERTIFICATE_PEM });
+      }
+      return jsonResponse({ migrationId: body.migrationId, slug: body.slug, imported: true });
+    }) as typeof fetch;
+    const transfer = createRsyncMigrationTransfer({
+      store: makeStore(store), namespace: "octogee-test", privateKey: FLEET_KEY_PAIR.privateKey,
+      fleetControllerPort: FLEET_CONTROLLER_PORT, resolveGatewayUrl: (id) => `http://${id}`,
+      fetch: fetchImpl, runCommand: makeCommandRunner([]),
+    });
+
+    await expect(transfer({
+      migrationId: "legacy-rsync-1", fromGatewayId: "gw-from", toGatewayId: "gw-to", slug: "alice", mode: "keys",
+    })).resolves.toMatchObject({ imported: true });
+
+    for (const path of ["/prepare-rsync-import/gw-to", "/push-rsync-state/gw-from", "/finish-rsync-import/gw-to"]) {
+      expect(attemptsByPath.get(path)).toHaveLength(2);
+    }
   });
 });
