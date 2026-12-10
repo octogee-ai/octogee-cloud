@@ -126,7 +126,7 @@ async function reportResumedTargetProvisioned(
 
 export function createResumeHandler(deps: MigrationHandlerDeps): RequestHandler {
   const log = deps.log ?? provisionerLog;
-  return (req, res) => withLogContext({}, async () => {
+  return (req, res, _next) => withLogContext({}, async () => {
     const body = parseAndVerifyJsonBody<MigrationRequestBody & { role?: "target" }>(req, res, deps, log);
     if (!body) return;
     try {

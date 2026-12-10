@@ -9,6 +9,7 @@ import {
   ensureGiteaHttpToken,
   ensureGiteaHttpTokenSync,
   getCachedGiteaHttpToken,
+  giteaHttpTokenIsReadOnly,
   parseGiteaHttpToken,
 } from "../lib/gitea-admin-broker-client.js";
 
@@ -225,6 +226,143 @@ describe("brokeredGitHost → Gitea admin broker (HTTP short-lived bearer auth)"
 
       const refreshed = ensureGiteaHttpTokenSync("acme", { forceRefresh: true });
       expect(refreshed?.token).toBe("sync-tok-2");
+    } finally {
+      child.kill("SIGTERM");
+    }
+  });
+
+  it("refreshes a cached read-only standby token when requireWrite is requested (async and sync)", async () => {
+    const now = 1_700_000_000_000;
+    mockFetch
+      .mockResolvedValueOnce(reply(200, {
+        username: "ws-acme",
+        token: "standby-ro-tok",
+        authorizationHeader: "Basic d3MtYWNtZTpzdGFuZGJ5LXJvLXRvaw==",
+        remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+        expiresAt: now + 300_000,
+        scopes: ["read:repository"],
+      }))
+      .mockResolvedValueOnce(reply(200, {
+        username: "ws-acme",
+        token: "serving-rw-tok",
+        authorizationHeader: "Basic d3MtYWNtZTpzZXJ2aW5nLXJ3LXRvaw==",
+        remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+        expiresAt: now + 300_000,
+        scopes: ["write:repository"],
+      }));
+
+    const ro = await ensureGiteaHttpToken("acme", { now });
+    expect(giteaHttpTokenIsReadOnly(ro)).toBe(true);
+    expect(ro.scopes).toEqual(["read:repository"]);
+
+    const stillCached = await ensureGiteaHttpToken("acme", { now: now + 10_000 });
+    expect(stillCached.token).toBe("standby-ro-tok");
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+
+    const upgraded = await ensureGiteaHttpToken("acme", { now: now + 10_000, requireWrite: true });
+    expect(upgraded.token).toBe("serving-rw-tok");
+    expect(giteaHttpTokenIsReadOnly(upgraded)).toBe(false);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    const cachedRw = await ensureGiteaHttpToken("acme", { now: now + 20_000, requireWrite: true });
+    expect(cachedRw.token).toBe("serving-rw-tok");
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+
+    expect(() => parseGiteaHttpToken({
+      username: "ws-acme",
+      token: "tok",
+      authorizationHeader: "Basic d3MtYWNtZTp0b2s=",
+      remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+      expiresAt: now + 60_000,
+      scopes: ["read:repository\r\n"],
+    })).toThrow(/invalid scopes/);
+  });
+
+  it("re-fetches for requireWrite when an in-flight request resolves to a read-only token", async () => {
+    const now = 1_700_000_000_000;
+    let resolveReadOnly!: (resp: Response) => void;
+    const readOnlyDeferred = new Promise<Response>((resolve) => { resolveReadOnly = resolve; });
+    mockFetch
+      .mockImplementationOnce(() => readOnlyDeferred)
+      .mockResolvedValueOnce(reply(200, {
+        username: "ws-acme",
+        token: "serving-rw-after-race",
+        authorizationHeader: "Basic d3MtYWNtZTpzZXJ2aW5nLXJ3LWFmdGVyLXJhY2U=",
+        remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+        expiresAt: now + 300_000,
+        scopes: ["write:repository"],
+      }));
+
+    const inFlightRead = ensureGiteaHttpToken("acme", { now });
+    const concurrentWrite = ensureGiteaHttpToken("acme", { now, requireWrite: true });
+    await vi.waitFor(() => expect(mockFetch).toHaveBeenCalledTimes(1));
+
+    resolveReadOnly(reply(200, {
+      username: "ws-acme",
+      token: "standby-ro-during-race",
+      authorizationHeader: "Basic d3MtYWNtZTpzdGFuZGJ5LXJvLWR1cmluZy1yYWNl",
+      remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+      expiresAt: now + 300_000,
+      scopes: ["read:repository"],
+    }));
+
+    expect((await inFlightRead).token).toBe("standby-ro-during-race");
+    expect((await concurrentWrite).token).toBe("serving-rw-after-race");
+    expect(giteaHttpTokenIsReadOnly(await concurrentWrite)).toBe(false);
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it("synchronously refreshes a cached read-only standby token when requireWrite is requested", async () => {
+    const brokerScript = `
+      import * as http from "node:http";
+      let count = 0;
+      const server = http.createServer((req, res) => {
+        const chunks = [];
+        req.on("data", (c) => chunks.push(c));
+        req.on("end", () => {
+          count += 1;
+          const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+          const scopes = count === 1 ? ["read:repository"] : ["write:repository"];
+          const tok = count === 1 ? "sync-ro-tok" : "sync-rw-tok";
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({
+            username: "ws-" + body.slug,
+            token: tok,
+            authorizationHeader: "Basic " + Buffer.from("ws-" + body.slug + ":" + tok, "utf8").toString("base64"),
+            remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+            expiresAt: Date.now() + 300000,
+            scopes,
+          }));
+        });
+      });
+      server.listen(0, "127.0.0.1", () => {
+        process.stdout.write(String(server.address().port) + "\\n");
+      });
+    `;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", brokerScript], {
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const port = await new Promise<number>((resolve, reject) => {
+      let out = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        out += chunk.toString("utf8");
+        if (out.includes("\n")) resolve(Number(out.trim()));
+      });
+      child.once("error", reject);
+      child.once("exit", (code) => reject(new Error(`broker exited early: ${String(code)}`)));
+    });
+    try {
+      process.env.GITEA_ADMIN_BROKER_URL = `http://127.0.0.1:${port}`;
+      const ro = ensureGiteaHttpTokenSync("acme");
+      expect(ro?.token).toBe("sync-ro-tok");
+      expect(giteaHttpTokenIsReadOnly(ro)).toBe(true);
+
+      const stillRo = ensureGiteaHttpTokenSync("acme");
+      expect(stillRo?.token).toBe("sync-ro-tok");
+
+      const upgraded = ensureGiteaHttpTokenSync("acme", { requireWrite: true });
+      expect(upgraded?.token).toBe("sync-rw-tok");
+      expect(giteaHttpTokenIsReadOnly(upgraded)).toBe(false);
     } finally {
       child.kill("SIGTERM");
     }

@@ -413,9 +413,12 @@ function slugFromGiteaUrlArg(argv: readonly string[]): string | null {
   return null;
 }
 
-function ensureGiteaHttpTokenSyncForOp(slug: string): GiteaHttpToken | null {
+function ensureGiteaHttpTokenSyncForOp(
+  slug: string,
+  opts?: { forceRefresh?: boolean; requireWrite?: boolean },
+): GiteaHttpToken | null {
   if (typeof brokeredGitHost.ensureHttpTokenSync === "function") {
-    return brokeredGitHost.ensureHttpTokenSync(slug);
+    return opts ? brokeredGitHost.ensureHttpTokenSync(slug, opts) : brokeredGitHost.ensureHttpTokenSync(slug);
   }
   return cachedGiteaHttpToken(slug);
 }
@@ -837,9 +840,12 @@ function githubHttpsRemoteUrl(owner: string, repo: string): string {
   return `https://github.com/${owner}/${repo}.git`;
 }
 
-async function ensureGiteaHttpTokenForOp(slug: string): Promise<GiteaHttpToken | null> {
+async function ensureGiteaHttpTokenForOp(
+  slug: string,
+  opts?: { forceRefresh?: boolean; requireWrite?: boolean },
+): Promise<GiteaHttpToken | null> {
   if (typeof brokeredGitHost.ensureHttpToken === "function") {
-    return brokeredGitHost.ensureHttpToken(slug);
+    return opts ? brokeredGitHost.ensureHttpToken(slug, opts) : brokeredGitHost.ensureHttpToken(slug);
   }
   if (typeof brokeredGitHost.issueHttpToken === "function") {
     return brokeredGitHost.issueHttpToken(slug);
@@ -868,7 +874,8 @@ function resolveGiteaTokenForGitExec(
   const isNetwork = subcommand !== undefined && GIT_NETWORK_COMMANDS.has(subcommand);
   const slugForAuth = userGitIdentity(cwd)?.slug ?? (isNetwork ? slugFromGiteaUrlArg(argv) : null);
   if (!slugForAuth) return null;
-  return isNetwork ? ensureGiteaHttpTokenSyncForOp(slugForAuth) : cachedGiteaHttpToken(slugForAuth);
+  if (!isNetwork) return cachedGiteaHttpToken(slugForAuth);
+  return ensureGiteaHttpTokenSyncForOp(slugForAuth, subcommand === "push" ? { requireWrite: true } : undefined);
 }
 
 function buildGitExecEnvironment(
@@ -2173,7 +2180,7 @@ export async function initWorkspaceRepo(
   let giteaToken: GiteaHttpToken | null = null;
   if (!deps.workspaceRemoteUrl) {
     try {
-      giteaToken = await ensureGiteaHttpTokenForOp(slug);
+      giteaToken = await ensureGiteaHttpTokenForOp(slug, { requireWrite: true });
     } catch (err) {
       log(`⚠ [git] Failed to fetch Gitea HTTP token for ${slug}: ${errMessage(err)}`);
       return null;

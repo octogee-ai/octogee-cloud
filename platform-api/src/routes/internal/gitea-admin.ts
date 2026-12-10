@@ -297,7 +297,7 @@ router.post("/http-token", async (req: Request, res: Response) => {
       scopes,
       host: gitHost(),
     });
-    res.json(issued);
+    res.json({ ...issued, scopes: issued.scopes ?? scopes });
   } catch (err) {
     logger.error("internal/gitea http-token failed", { err, slug, gatewayId: authorized.caller.gatewayId });
     res.status(502).json({ error: err instanceof Error ? err.message : String(err) });

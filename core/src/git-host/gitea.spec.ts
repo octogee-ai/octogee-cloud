@@ -768,6 +768,7 @@ describe("createGiteaGitHost — managed Gitea admin operations", () => {
         authorizationHeader: `Basic ${Buffer.from("ws-alice:tok-secret-123", "utf8").toString("base64")}`,
         remoteBaseUrl: "http://gitea.test:3000",
         expiresAt: now + 120_000,
+        scopes: ["write:repository"],
       });
 
       const calls = callsTo(fetchMock);
@@ -828,6 +829,7 @@ describe("createGiteaGitHost — managed Gitea admin operations", () => {
       });
 
       expect(issued.token).toBe("tok-admin-basic");
+      expect(issued.scopes).toEqual(["read:repository"]);
       const calls = callsTo(fetchMock);
       expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
         `GET ${BASE}/users/ws-alice`,

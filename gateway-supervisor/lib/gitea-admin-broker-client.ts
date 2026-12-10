@@ -17,6 +17,7 @@ export interface GiteaHttpToken {
   readonly authorizationHeader: string;
   readonly remoteBaseUrl: string;
   readonly expiresAt: number;
+  readonly scopes?: readonly string[];
 }
 
 export type BrokeredGitHost = Pick<
@@ -24,8 +25,8 @@ export type BrokeredGitHost = Pick<
   "registerKey" | "listKeys" | "releaseKey" | "ensureOwner" | "ensureRepo" | "repoExists" | "archiveRepo"
 > & {
   issueHttpToken(slug: string): Promise<GiteaHttpToken>;
-  ensureHttpToken?: (slug: string, opts?: { forceRefresh?: boolean; now?: number }) => Promise<GiteaHttpToken>;
-  ensureHttpTokenSync?: (slug: string, opts?: { forceRefresh?: boolean; now?: number; timeoutMs?: number }) => GiteaHttpToken | null;
+  ensureHttpToken?: (slug: string, opts?: { forceRefresh?: boolean; requireWrite?: boolean; now?: number }) => Promise<GiteaHttpToken>;
+  ensureHttpTokenSync?: (slug: string, opts?: { forceRefresh?: boolean; requireWrite?: boolean; now?: number; timeoutMs?: number }) => GiteaHttpToken | null;
   cachedHttpToken?: (slug: string, now?: number) => GiteaHttpToken | null;
   seedHttpToken?: (slug: string, token: GiteaHttpToken) => void;
   clearCachedHttpToken?: (slug: string) => void;
@@ -149,11 +150,24 @@ function parseOriginOnlyUrl(raw: string): string {
   return parsed.origin;
 }
 
+export function giteaHttpTokenIsReadOnly(token: GiteaHttpToken | null | undefined): boolean {
+  if (!token?.scopes || token.scopes.length === 0) return false;
+  return !token.scopes.some((scope) => scope === "write:repository" || scope === "all");
+}
+
+function parseGiteaTokenScopes(raw: unknown): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.some((item) => !isNonEmptyString(item) || hasAsciiControlChar(item))) {
+    throw new Error("gitea-broker POST /internal/gitea/http-token → invalid scopes");
+  }
+  return [...raw];
+}
+
 export function parseGiteaHttpToken(value: unknown): GiteaHttpToken {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("gitea-broker POST /internal/gitea/http-token → malformed response");
   }
-  const { username, token, authorizationHeader, remoteBaseUrl, expiresAt } = value as Record<string, unknown>;
+  const { username, token, authorizationHeader, remoteBaseUrl, expiresAt, scopes } = value as Record<string, unknown>;
   if (
     !isNonEmptyString(username) ||
     !isNonEmptyString(token) ||
@@ -172,12 +186,14 @@ export function parseGiteaHttpToken(value: unknown): GiteaHttpToken {
   ) {
     throw new Error("gitea-broker POST /internal/gitea/http-token → token field contains forbidden characters");
   }
+  const parsedScopes = parseGiteaTokenScopes(scopes);
   return {
     username,
     token,
     authorizationHeader,
     remoteBaseUrl: parseOriginOnlyUrl(remoteBaseUrl),
     expiresAt,
+    ...(parsedScopes ? { scopes: parsedScopes } : {}),
   };
 }
 
@@ -232,20 +248,41 @@ export function clearAllCachedGiteaHttpTokens(): void {
   inFlightHttpTokens.clear();
 }
 
+async function joinInFlightGiteaHttpToken(
+  slug: string,
+  existing: Promise<GiteaHttpToken>,
+  opts: { forceRefresh?: boolean; requireWrite?: boolean },
+): Promise<GiteaHttpToken | null> {
+  if (!opts.forceRefresh && !opts.requireWrite) return existing;
+  const resolved = await existing.catch(() => null);
+  if (!opts.forceRefresh && resolved && !giteaHttpTokenIsReadOnly(resolved)) {
+    return resolved;
+  }
+  const afterExisting = inFlightHttpTokens.get(slug);
+  if (!opts.forceRefresh && afterExisting && afterExisting !== existing) {
+    return afterExisting;
+  }
+  return null;
+}
+
 async function resolveGiteaHttpToken(
   slug: string,
   issuer: (slug: string) => Promise<GiteaHttpToken>,
-  opts: { forceRefresh?: boolean; now?: number } = {},
+  opts: { forceRefresh?: boolean; requireWrite?: boolean; now?: number } = {},
 ): Promise<GiteaHttpToken> {
   const now = opts.now ?? Date.now();
   if (!opts.forceRefresh) {
     const cached = httpTokenCache.get(slug);
-    if (cached && now < cached.expiresAt - HTTP_TOKEN_REFRESH_MARGIN_MS) {
+    const needsWriteRefresh = Boolean(opts.requireWrite && giteaHttpTokenIsReadOnly(cached));
+    if (cached && !needsWriteRefresh && now < cached.expiresAt - HTTP_TOKEN_REFRESH_MARGIN_MS) {
       return cached;
     }
   }
   const existing = inFlightHttpTokens.get(slug);
-  if (existing) return existing;
+  if (existing) {
+    const joined = await joinInFlightGiteaHttpToken(slug, existing, opts);
+    if (joined) return joined;
+  }
   const generation = cacheGenerations.get(slug) ?? 0;
   const pending = issuer(slug)
     .then((issued) => {
@@ -266,7 +303,7 @@ async function resolveGiteaHttpToken(
 
 export async function ensureGiteaHttpToken(
   slug: string,
-  opts: { forceRefresh?: boolean; now?: number } = {},
+  opts: { forceRefresh?: boolean; requireWrite?: boolean; now?: number } = {},
 ): Promise<GiteaHttpToken> {
   return resolveGiteaHttpToken(slug, (s) => brokeredGitHost.issueHttpToken(s), opts);
 }
@@ -281,12 +318,13 @@ function syncBrokerConfigured(): boolean {
 
 export function ensureGiteaHttpTokenSync(
   slug: string,
-  opts: { forceRefresh?: boolean; now?: number; timeoutMs?: number } = {},
+  opts: { forceRefresh?: boolean; requireWrite?: boolean; now?: number; timeoutMs?: number } = {},
 ): GiteaHttpToken | null {
   if (!isValidUsername(slug)) return null;
   const now = opts.now ?? Date.now();
   const cached = getCachedGiteaHttpToken(slug, now);
-  if (!opts.forceRefresh && cached && now < cached.expiresAt - HTTP_TOKEN_REFRESH_MARGIN_MS) {
+  const needsWriteRefresh = Boolean(opts.requireWrite && giteaHttpTokenIsReadOnly(cached));
+  if (!opts.forceRefresh && !needsWriteRefresh && cached && now < cached.expiresAt - HTTP_TOKEN_REFRESH_MARGIN_MS) {
     return cached;
   }
   if (!syncBrokerConfigured()) return cached;

@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -49,9 +49,20 @@ function harness(input: {
   env?: NodeJS.ProcessEnv;
   confirmOutput?: OpenClawCommandResult;
   start?: "container" | "isolated-pod";
+  stateStore?: "present" | "absent" | "dangling-symlink" | "state-dir-is-file";
 }) {
   const stateDir = mkdtempSync(path.join(tmpdir(), "stopped-gateway-locks-"));
   stateDirs.push(stateDir);
+  const stateStore = input.stateStore ?? "present";
+  if (stateStore === "present") {
+    mkdirSync(path.join(stateDir, "state"), { recursive: true });
+    writeFileSync(path.join(stateDir, "state", "openclaw.sqlite"), "");
+  } else if (stateStore === "dangling-symlink") {
+    mkdirSync(path.join(stateDir, "state"), { recursive: true });
+    symlinkSync(path.join(stateDir, "state", "missing-target.sqlite"), path.join(stateDir, "state", "openclaw.sqlite"));
+  } else if (stateStore === "state-dir-is-file") {
+    writeFileSync(path.join(stateDir, "state"), "not-a-directory");
+  }
   if (input.record !== undefined) {
     writeFileSync(path.join(stateDir, RECORD), typeof input.record === "string" ? input.record : JSON.stringify(input.record));
   }
@@ -191,6 +202,42 @@ describe("recoverRestartedGatewayContainerLocks", () => {
 
     await expect(recover()).rejects.toThrow("Gateway lock recovery did not report a recovery");
   });
+
+  it("returns absent without running OpenClaw when a restarted container has no state/openclaw.sqlite yet", async () => {
+    const { recover, calls, logs, record } = harness({
+      record: { host: THIS_POD, pidNamespaces: [FIRST_INSTANCE] },
+      stateStore: "absent",
+    });
+
+    await expect(recover()).resolves.toBe("absent");
+
+    expect(calls).toEqual([]);
+    expect(record()).toEqual({ host: THIS_POD, pidNamespaces: [FIRST_INSTANCE, SECOND_INSTANCE] });
+    expect(logs.join("\n")).toContain("OpenClaw state store is absent; skipping Gateway lock recovery");
+  });
+
+  it("does not treat a dangling symlink at state/openclaw.sqlite as absent", async () => {
+    const { recover, calls } = harness({
+      holders: [],
+      record: { host: THIS_POD, pidNamespaces: [FIRST_INSTANCE] },
+      stateStore: "dangling-symlink",
+    });
+
+    await expect(recover()).resolves.toBe("absent");
+
+    expect(calls.map((call) => call.args)).toEqual([["gateway", "recover-lock", "--json"]]);
+  });
+
+  it("propagates non-ENOENT errors when checking state/openclaw.sqlite", async () => {
+    const { recover, calls } = harness({
+      record: { host: THIS_POD, pidNamespaces: [FIRST_INSTANCE] },
+      stateStore: "state-dir-is-file",
+    });
+
+    await expect(recover()).rejects.toThrow(/ENOTDIR/);
+
+    expect(calls).toEqual([]);
+  });
 });
 
 describe("recoverIsolatedPodGatewayLocks", () => {
@@ -264,5 +311,19 @@ describe("recoverIsolatedPodGatewayLocks", () => {
     await expect(recover()).rejects.toThrow("GATEWAY_ID is required");
 
     expect(calls).toEqual([]);
+  });
+
+  it("returns absent without running OpenClaw when an isolated pod has no state/openclaw.sqlite yet", async () => {
+    const { recover, calls, logs } = harness({
+      start: "isolated-pod",
+      hostname: ISOLATED_POD,
+      env: ISOLATED,
+      stateStore: "absent",
+    });
+
+    await expect(recover()).resolves.toBe("absent");
+
+    expect(calls).toEqual([]);
+    expect(logs.join("\n")).toContain("OpenClaw state store is absent; skipping Gateway lock recovery");
   });
 });

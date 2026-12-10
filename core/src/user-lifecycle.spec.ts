@@ -14,6 +14,7 @@ import {
   pubKeysMatch,
   removeUserFromGateway,
   restoreUserRuntimeFromSnapshot,
+  resyncSshKeyIfDrifted,
   type UserLifecycleAdapter,
   type ProjectCloneOptions,
   type ProjectCloneTarget,
@@ -3015,6 +3016,7 @@ const ADAPTER_REPO_TOUCHING: Record<keyof UserLifecycleAdapter, boolean> = {
     deleteDepartedUserState: false,
     hasUserSshKey: false,
     generateUserSshKey: false,
+    ensureGitHttpAuth: false,
     gitHost: false,
     readLocalUserPubKey: false,
     giveUpUserGitKey: false,
@@ -3597,5 +3599,55 @@ describe("removeUserFromGateway — whatever path registered the key", () => {
     const result = await removeUserFromGateway(adapter, "uid-test");
 
     expect(result.steps).toEqual(["config-patch-remove", "delete-dir"]);
+  });
+});
+
+describe("HTTP-token Git auth mode (ensureGitHttpAuth)", () => {
+  it("restores a migrated user cleanly when ensureGitHttpAuth is provided and readLocalUserPubKey returns null", async () => {
+    const snapshot = snap({
+      status: "complete",
+      repoUrl: "http://gitea-http.octogee.svc.cluster.local:3000/test/workspace.git",
+      mattermostUserId: "mm-1",
+    });
+    const state = makeState(snapshot, emptyDisk());
+    const adapter = makeAdapter(state);
+    const ensureGitHttpAuth = vi.fn(async (_slug: string) => {});
+    adapter.hasUserSshKey = () => true;
+    adapter.readLocalUserPubKey = () => null;
+    adapter.ensureGitHttpAuth = ensureGitHttpAuth;
+
+    const result = await restoreUserRuntimeFromSnapshot(adapter, snapshot);
+
+    expect(ensureGitHttpAuth).toHaveBeenCalledExactlyOnceWith("test");
+    expect(result.steps).not.toContain("ssh-key");
+    expect(result.steps).not.toContain("ssh-key-resync");
+    expect(state.calls).not.toContain("generateUserSshKey");
+    expect(state.calls).not.toContain("registerKey");
+    expect(state.calls).not.toContain("giveUpUserGitKey");
+  });
+
+  it("mounts a user via addUserToGateway and service provisioning cleanly in HTTP-token mode with no local SSH pubkey", async () => {
+    const state = makeState(snap({ provisionedBy: "service", gitKeyHolder: HOLDER }), emptyDisk());
+    const adapter = makeAdapter(state);
+    const service: ServiceProvisioningAdapter = {
+      readiness: vi.fn(async () => ({ ready: true as const })),
+      serviceGitKey: vi.fn(() => ({ publicKey: "ssh-service-pubkey", registered: () => {} })),
+      registerGitKey: vi.fn(async () => ({ ready: true as const })),
+    };
+    adapter.provisioningService = service;
+    const ensureGitHttpAuth = vi.fn(async (_slug: string) => {});
+    adapter.hasUserSshKey = () => true;
+    adapter.readLocalUserPubKey = () => null;
+    adapter.ensureGitHttpAuth = ensureGitHttpAuth;
+
+    await addUserToGateway(adapter, "uid-test");
+
+    expect(ensureGitHttpAuth).toHaveBeenCalledWith("test");
+    expect(service.registerGitKey).not.toHaveBeenCalled();
+    expect(state.calls).not.toContain("giveUpUserGitKey");
+
+    const resyncSteps = await resyncSshKeyIfDrifted(adapter, "test", true);
+    expect(resyncSteps).toEqual([]);
+    expect(ensureGitHttpAuth).toHaveBeenCalledTimes(2);
   });
 });

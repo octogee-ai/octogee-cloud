@@ -214,6 +214,7 @@ export interface UserLifecycleAdapter {
 
   hasUserSshKey: (slug: string) => boolean;
   generateUserSshKey: (slug: string) => string;
+  ensureGitHttpAuth?: (slug: string) => Promise<void>;
   gitHost: Pick<ManagedGitHost, "registerKey" | "listKeys" | "ensureOwner" | "ensureRepo">;
 
 readLocalUserPubKey: (slug: string) => string | null;
@@ -1067,6 +1068,10 @@ async function ensureServiceGitKey(
   signal: AbortSignal | undefined,
 ): Promise<AddUserStep[]> {
   const { uid, slug, gitKeyHolder } = snapshot;
+  if (adapter.ensureGitHttpAuth) {
+    await adapter.ensureGitHttpAuth(slug);
+    return [];
+  }
   if (!gitKeyHolder) {
     return failServiceWait(adapter, `[add:${slug}] the snapshot names no git key holder for this pod, so the service cannot register its key`);
   }
@@ -1170,6 +1175,10 @@ async function ensureSshKeyAndGitea(
   slug: string,
   reclaimExistingSshKey = false,
 ): Promise<AddUserStep[]> {
+  if (adapter.ensureGitHttpAuth) {
+    await adapter.ensureGitHttpAuth(slug);
+    return [];
+  }
   if (!adapter.hasUserSshKey(slug)) {
     await registerFirstTimeSshKey(adapter, slug);
     return ["ssh-key"];
@@ -1201,10 +1210,14 @@ async function registerFirstTimeSshKey(
 }
 
 export async function resyncSshKeyIfDrifted(
-  adapter: Pick<UserLifecycleAdapter, "readLocalUserPubKey" | "giveUpUserGitKey" | "gitHost" | "log">,
+  adapter: Pick<UserLifecycleAdapter, "readLocalUserPubKey" | "giveUpUserGitKey" | "gitHost" | "log" | "ensureGitHttpAuth">,
   slug: string,
   reclaimExistingSshKey: boolean,
 ): Promise<AddUserStep[]> {
+  if (adapter.ensureGitHttpAuth) {
+    await adapter.ensureGitHttpAuth(slug);
+    return [];
+  }
   const localPub = adapter.readLocalUserPubKey(slug);
   if (localPub === null) {
     await adapter.giveUpUserGitKey(slug);

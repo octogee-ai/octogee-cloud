@@ -35,7 +35,7 @@ import {
   systemConfigRepoName,
   workspaceGiteaOrg,
 } from "./gitea-naming.js";
-import { brokeredGitHost } from "./gitea-admin-broker-client.js";
+import { brokeredGitHost, type GiteaHttpToken } from "./gitea-admin-broker-client.js";
 import { systemConfigFingerprint } from "./system-config-watcher.js";
 import {
   mattermostAccountSecretRef,
@@ -185,22 +185,60 @@ function noSshKeyPath(_slug: string): string {
 
 const SYSTEM_CONFIG_NETWORK_COMMANDS = new Set(["clone", "fetch", "push", "ls-remote", "pull"]);
 
+function isReadOnlyGiteaHttpToken(token: GiteaHttpToken | null | undefined): boolean {
+  if (!token?.scopes || token.scopes.length === 0) return false;
+  return !token.scopes.some((scope) => scope === "write:repository" || scope === "all");
+}
+
+function hasReadOnlyGiteaHttpToken(slug: string): boolean {
+  const token = typeof brokeredGitHost.cachedHttpToken === "function"
+    ? brokeredGitHost.cachedHttpToken(slug)
+    : null;
+  return isReadOnlyGiteaHttpToken(token);
+}
+
 function resolveSystemConfigHttpToken(slug: string, argv: readonly string[]) {
-  const isNetwork = argv.length > 0 && SYSTEM_CONFIG_NETWORK_COMMANDS.has(argv[0]!);
+  const subcommand = argv[0];
+  const isNetwork = subcommand !== undefined && SYSTEM_CONFIG_NETWORK_COMMANDS.has(subcommand);
   if (isNetwork && typeof brokeredGitHost.ensureHttpTokenSync === "function") {
-    return brokeredGitHost.ensureHttpTokenSync(slug);
+    return subcommand === "push"
+      ? brokeredGitHost.ensureHttpTokenSync(slug, { requireWrite: true })
+      : brokeredGitHost.ensureHttpTokenSync(slug);
   }
   return typeof brokeredGitHost.cachedHttpToken === "function" ? brokeredGitHost.cachedHttpToken(slug) : null;
+}
+
+function runSystemConfigGit(
+  cwd: string,
+  argv: string[],
+  keyPath?: string,
+  githubToken?: string | null,
+  token?: GiteaHttpToken | null,
+): string | null {
+  if (token) return gitExec(cwd, argv, keyPath, githubToken, token);
+  if (githubToken !== undefined) return gitExec(cwd, argv, keyPath, githubToken);
+  if (keyPath !== undefined) return gitExec(cwd, argv, keyPath);
+  return gitExec(cwd, argv);
 }
 
 function systemConfigGitRunner(slug: string, customGitExec?: typeof gitExec): typeof gitExec {
   if (customGitExec) return customGitExec;
   return (cwd, argv, keyPath, githubToken, giteaToken) => {
     const token = giteaToken ?? resolveSystemConfigHttpToken(slug, argv);
-    if (token) return gitExec(cwd, argv, keyPath, githubToken, token);
-    if (githubToken !== undefined) return gitExec(cwd, argv, keyPath, githubToken);
-    if (keyPath !== undefined) return gitExec(cwd, argv, keyPath);
-    return gitExec(cwd, argv);
+    const result = runSystemConfigGit(cwd, argv, keyPath, githubToken, token);
+    if (
+      result === null &&
+      !giteaToken &&
+      argv[0] === "push" &&
+      typeof brokeredGitHost.ensureHttpTokenSync === "function" &&
+      !isReadOnlyGiteaHttpToken(token)
+    ) {
+      const refreshed = brokeredGitHost.ensureHttpTokenSync(slug, { forceRefresh: true });
+      if (refreshed && refreshed.token !== token?.token && !isReadOnlyGiteaHttpToken(refreshed)) {
+        return runSystemConfigGit(cwd, argv, keyPath, githubToken, refreshed);
+      }
+    }
+    return result;
   };
 }
 
@@ -653,7 +691,7 @@ async function ensureIdentityAndRepo(slug: string, log: (msg: string) => void): 
   await brokeredGitHost.ensureOwner(slug);
   await brokeredGitHost.ensureRepo(slug, { kind: "system-config" });
   if (typeof brokeredGitHost.ensureHttpToken === "function") {
-    await brokeredGitHost.ensureHttpToken(slug);
+    await brokeredGitHost.ensureHttpToken(slug, { requireWrite: true });
   } else if (typeof brokeredGitHost.issueHttpToken === "function") {
     const issued = await brokeredGitHost.issueHttpToken(slug);
     brokeredGitHost.seedHttpToken?.(slug, issued);
@@ -726,7 +764,15 @@ function retryRetainedInitialSeedPush(
   const execGit = systemConfigGitRunner(slug);
   if (!retainedSeedGitStateMatches(repoDir, "", execGit)) return false;
   if (!retainedSeedFilesMatch(repoDir, templatePath, env)) return false;
+  if (hasReadOnlyGiteaHttpToken(slug)) {
+    log(`[system_config] retained initial commit for ${slug}/${systemConfigRepoName()}; deferring push until serving write access`);
+    return true;
+  }
   if (execGit(repoDir, ["push", "-u", "origin", "main"]) === null) {
+    if (hasReadOnlyGiteaHttpToken(slug)) {
+      log(`[system_config] retained initial commit for ${slug}/${systemConfigRepoName()}; deferring push until serving write access`);
+      return true;
+    }
     log(`[system_config] retained initial push retry failed for ${slug}/${systemConfigRepoName()}`);
     return false;
   }
@@ -995,8 +1041,16 @@ function seedSystemConfigIfMissing(
   if (committed === null) {
     throw new Error(`[system_config] initial commit failed for ${slug}`);
   }
+  if (hasReadOnlyGiteaHttpToken(slug)) {
+    log(`[system_config] seeded ${slug}/${systemConfigRepoName()} locally; deferring initial push until serving write access`);
+    return true;
+  }
   const pushed = systemConfigGitRunner(slug)(repoDir, ["push", "-u", "origin", "main"]);
   if (pushed === null) {
+    if (hasReadOnlyGiteaHttpToken(slug)) {
+      log(`[system_config] seeded ${slug}/${systemConfigRepoName()} locally; deferring initial push until serving write access`);
+      return true;
+    }
     throw new Error(`[system_config] initial push failed for ${slug}`);
   }
   log(`[system_config] seeded ${slug}/${systemConfigRepoName()} with openclaw.json template`);

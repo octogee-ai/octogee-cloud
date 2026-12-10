@@ -149,6 +149,7 @@ describe("internal gitea-admin routes (HTTP short-lived bearer auth + single pro
       authorizationHeader: expect.stringMatching(/^Basic /),
       remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
       expiresAt: expect.any(Number),
+      scopes: ["write:repository"],
     });
 
     const second = await request(app)
@@ -170,6 +171,7 @@ describe("internal gitea-admin routes (HTTP short-lived bearer auth + single pro
       .expect(200);
 
     expect(standby.body.token).toBe("tok-isolated-acme-acme-read:repository");
+    expect(standby.body.scopes).toEqual(["read:repository"]);
     expect(mockHost.issueHttpToken).toHaveBeenCalledTimes(2);
     expect(mockHost.issueHttpToken).toHaveBeenLastCalledWith("acme", expect.objectContaining({
       gatewayId: "isolated-acme",

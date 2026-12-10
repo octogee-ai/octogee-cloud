@@ -3430,6 +3430,14 @@ export function buildBrokeredLifecycleAdapter(
     provisioningService: brokeredServiceProvisioning(opts.client),
     hasUserSshKey: () => true,
     generateUserSshKey,
+    ensureGitHttpAuth: async (slug) => {
+      if (typeof brokeredGitHost.ensureHttpToken === "function") {
+        await brokeredGitHost.ensureHttpToken(slug, { forceRefresh: true });
+      } else if (typeof brokeredGitHost.issueHttpToken === "function") {
+        const issued = await brokeredGitHost.issueHttpToken(slug);
+        brokeredGitHost.seedHttpToken?.(slug, issued);
+      }
+    },
     gitHost: brokeredGitHost,
     readLocalUserPubKey,
     giveUpUserGitKey: (slug) => giveUpGitKey(ctx, slug),

@@ -188,6 +188,11 @@ export async function ensureMigrationGiteaKey(
   slug: string,
   phase: "source-flush" | "target-activation" | "source-resume",
 ): Promise<void> {
+  if (deps.adapter.ensureGitHttpAuth) {
+    await deps.adapter.ensureGitHttpAuth(slug);
+    deps.log?.(`[migration-http] Gitea HTTP auth refreshed slug=${slug} phase=${phase}`);
+    return;
+  }
   const pubKey = deps.adapter.readLocalUserPubKey(slug);
   if (pubKey === null) {
     throw new Error(`[migration-http] local SSH public key is missing for ${slug}`);

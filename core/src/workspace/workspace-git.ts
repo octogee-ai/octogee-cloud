@@ -962,6 +962,7 @@ export interface WorkspaceGiteaHttpToken {
   readonly authorizationHeader: string;
   readonly remoteBaseUrl: string;
   readonly expiresAt: number;
+  readonly scopes?: readonly string[];
 }
 
 const SAFE_AUTH_HEADER_RE = /^(?:Basic|Bearer) \S+$/u;
@@ -1036,11 +1037,24 @@ function parseWorkspaceGiteaOriginOnly(raw: string): string {
   return parsed.origin;
 }
 
+function parseWorkspaceGiteaTokenScopes(raw: unknown): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw) || raw.some((item) => !isNonEmptyString(item) || hasAsciiControlChar(item))) {
+    throw new Error("workspace gitea http-token response contains invalid scopes");
+  }
+  return [...raw];
+}
+
+function workspaceGiteaHttpTokenIsReadOnly(token: WorkspaceGiteaHttpToken | null | undefined): boolean {
+  if (!token?.scopes || token.scopes.length === 0) return false;
+  return !token.scopes.some((scope) => scope === "write:repository" || scope === "all");
+}
+
 function parseWorkspaceGiteaHttpToken(value: unknown): WorkspaceGiteaHttpToken {
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("workspace gitea http-token response is malformed");
   }
-  const { username, token, authorizationHeader, remoteBaseUrl, expiresAt } = value as Record<string, unknown>;
+  const { username, token, authorizationHeader, remoteBaseUrl, expiresAt, scopes } = value as Record<string, unknown>;
   if (
     !isNonEmptyString(username) ||
     !isNonEmptyString(token) ||
@@ -1054,12 +1068,14 @@ function parseWorkspaceGiteaHttpToken(value: unknown): WorkspaceGiteaHttpToken {
   if (hasAsciiControlChar(username) || hasAsciiControlChar(token) || !isSafeAuthHeader(authorizationHeader)) {
     throw new Error("workspace gitea http-token response contains forbidden characters");
   }
+  const parsedScopes = parseWorkspaceGiteaTokenScopes(scopes);
   return {
     username,
     token,
     authorizationHeader,
     remoteBaseUrl: parseWorkspaceGiteaOriginOnly(remoteBaseUrl),
     expiresAt,
+    ...(parsedScopes ? { scopes: parsedScopes } : {}),
   };
 }
 
@@ -1157,9 +1173,26 @@ function fetchWorkspaceGiteaHttpToken(
   return pending;
 }
 
+async function joinInFlightWorkspaceHttpToken(
+  slug: string,
+  existing: Promise<WorkspaceGiteaHttpToken>,
+  opts: { forceRefresh?: boolean; requireWrite?: boolean },
+): Promise<WorkspaceGiteaHttpToken | null> {
+  if (!opts.forceRefresh && !opts.requireWrite) return existing;
+  const resolved = await existing.catch(() => null);
+  if (!opts.forceRefresh && resolved && !workspaceGiteaHttpTokenIsReadOnly(resolved)) {
+    return resolved;
+  }
+  const afterExisting = workspaceInFlightHttpTokens.get(slug);
+  if (!opts.forceRefresh && afterExisting && afterExisting !== existing) {
+    return afterExisting;
+  }
+  return null;
+}
+
 export async function resolveWorkspaceGiteaHttpToken(
   cwd: string,
-  opts: { now?: number; forceRefresh?: boolean; fetchImpl?: typeof fetch } = {},
+  opts: { now?: number; forceRefresh?: boolean; requireWrite?: boolean; fetchImpl?: typeof fetch } = {},
 ): Promise<WorkspaceGiteaHttpToken | null> {
   const identity = userGitIdentity(cwd);
   if (!identity || isTrustedGithubUserCheckout(cwd)) return null;
@@ -1167,14 +1200,17 @@ export async function resolveWorkspaceGiteaHttpToken(
   const now = opts.now ?? Date.now();
   if (!opts.forceRefresh) {
     const fresh = readCachedWorkspaceHttpToken(slug, now, WORKSPACE_HTTP_TOKEN_REFRESH_MARGIN_MS, true);
-    if (fresh) return fresh;
+    if (fresh && !(opts.requireWrite && workspaceGiteaHttpTokenIsReadOnly(fresh))) return fresh;
   }
   const base = workspaceGiteaTokenBrokerBaseUrl();
   if (!base) {
     return readCachedWorkspaceHttpToken(slug, now, WORKSPACE_HTTP_TOKEN_MIN_REMAINING_MS, false);
   }
   const existing = workspaceInFlightHttpTokens.get(slug);
-  if (existing) return existing;
+  if (existing) {
+    const joined = await joinInFlightWorkspaceHttpToken(slug, existing, opts);
+    if (joined) return joined;
+  }
   const generation = workspaceHttpTokenGenerations.get(slug) ?? 0;
   const pending = fetchWorkspaceGiteaHttpToken(base, slug, generation, opts.fetchImpl);
   workspaceInFlightHttpTokens.set(slug, pending);
@@ -1619,7 +1655,7 @@ async function runGit(
   let giteaToken: WorkspaceGiteaHttpToken | null | undefined = options.giteaToken;
   if (!giteaToken && !options.githubToken && WORKSPACE_NETWORK_GIT_COMMANDS.has(args[0] ?? "")) {
     try {
-      giteaToken = await resolveWorkspaceGiteaHttpToken(cwd);
+      giteaToken = await resolveWorkspaceGiteaHttpToken(cwd, args[0] === "push" ? { requireWrite: true } : undefined);
     } catch (err) {
       return {
         ok: false,

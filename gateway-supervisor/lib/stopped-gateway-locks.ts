@@ -4,7 +4,7 @@ import path from "node:path";
 import { dualReadGatewayClassValue } from "@octogee/shared/types/glm";
 import { recoverStoppedGatewayLocks } from "./gateway-lock-recovery.js";
 import type { OpenClawCommand } from "./openclaw-cli.js";
-import { clusterIsolatedGateway, openclawStateRoot } from "./openclaw-state-store.js";
+import { clusterIsolatedGateway, localStateStorePath, openclawStateRoot } from "./openclaw-state-store.js";
 
 const RECORD_FILE = ".gateway-container-pid-namespaces.json";
 const PID_NAMESPACE = /^\d+$/u;
@@ -82,6 +82,17 @@ async function earlierContainerNamespaces(file: string, start: GatewayContainerS
     : [];
 }
 
+async function stateStoreFileAbsent(env: NodeJS.ProcessEnv): Promise<boolean> {
+  const stateFile = localStateStorePath(openclawStateRoot(env));
+  try {
+    await fs.lstat(stateFile);
+    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return true;
+    throw error;
+  }
+}
+
 export async function recoverRestartedGatewayContainerLocks(
   start: GatewayContainerStart,
 ): Promise<"not-a-pod" | "first-start" | "absent" | "held" | "recovered"> {
@@ -93,6 +104,10 @@ export async function recoverRestartedGatewayContainerLocks(
   if (!earlier.length) {
     start.log(`[gateway-locks] pod ${start.hostname}: recorded gateway container PID namespace ${start.pidNamespace}`);
     return "first-start";
+  }
+  if (await stateStoreFileAbsent(start.env)) {
+    start.log(`[gateway-locks] pod ${start.hostname}: OpenClaw state store is absent; skipping Gateway lock recovery`);
+    return "absent";
   }
   return recoverStoppedGatewayLocks({
     env: start.env,
@@ -107,13 +122,18 @@ export async function recoverIsolatedPodGatewayLocks(
 ): Promise<"not-an-isolated-pod" | "absent" | "held" | "recovered"> {
   const gatewayId = singlePodHomeGatewayId(start.env);
   if (!gatewayId) return "not-an-isolated-pod";
+  const earlier = await earlierContainerNamespaces(recordFile(start.env), start);
+  if (await stateStoreFileAbsent(start.env)) {
+    start.log(`[gateway-locks] pod ${start.hostname}: OpenClaw state store is absent; skipping Gateway lock recovery`);
+    return "absent";
+  }
   return recoverStoppedGatewayLocks({
     env: start.env,
     run: start.run,
     log: start.log,
     stopped: {
       hostname: start.hostname,
-      earlierContainerNamespaces: await earlierContainerNamespaces(recordFile(start.env), start),
+      earlierContainerNamespaces: earlier,
       singlePodHomeGatewayId: gatewayId,
     },
   });
