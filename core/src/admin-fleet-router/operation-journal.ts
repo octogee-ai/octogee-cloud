@@ -364,7 +364,8 @@ function parseRetargetSharedRebuildBody(body: unknown): { toGatewayId: string; r
   return { toGatewayId, reason };
 }
 
-function addSharedRebuildRetargetRoute(router: Router, store: PlatformStateStore, mutate: AdminFleetMutationRunner): void {
+function addSharedRebuildRetargetRoute(router: Router, deps: FleetRouterDeps, mutate: AdminFleetMutationRunner): void {
+  const { store } = deps;
   router.post("/operations/:id/retarget-shared-rebuild", async (req, res, next) => {
     const operationId = req.params.id as string;
     const actor = (req as ActorRequest).uid;
@@ -379,6 +380,13 @@ function addSharedRebuildRetargetRoute(router: Router, store: PlatformStateStore
     try {
       const plan = await store.transaction({ label: "preview-shared-rebuild-retarget", readOnly: true }, tx =>
         retargetParkedSharedRebuild(tx, { operationId, toGatewayId, now: Date.now() }));
+      const isApplyRequest = req.query.dryRun === undefined || req.query.dryRun === "false";
+      if (isApplyRequest && plan.uncommittedFreshStoreCleanup && !deps.cleanupUncommittedSharedRebuildStores) {
+        res.status(503).json({
+          error: "Shared rebuild retarget with uncommitted fresh runtime stores requires agent-store admin cleanup",
+        });
+        return;
+      }
       const result = await mutate({
         req,
         what: "retarget a parked automatic Shared rebuild",
@@ -389,6 +397,9 @@ function addSharedRebuildRetargetRoute(router: Router, store: PlatformStateStore
           fromGatewayId: plan.fromGatewayId,
           oldTargetGatewayId: plan.oldTargetGatewayId,
           toGatewayId: plan.toGatewayId,
+          ...(plan.uncommittedFreshStoreCleanup
+            ? { uncommittedFreshStoreCleanup: plan.uncommittedFreshStoreCleanup }
+            : {}),
         },
         preActionStatus: {
           parkedAt: plan.parkedAt,
@@ -397,13 +408,50 @@ function addSharedRebuildRetargetRoute(router: Router, store: PlatformStateStore
         },
         mutation: { kind: SHARED_REBUILD_RETARGET_MUTATION, ...plan },
         idempotencyScope: `${SHARED_REBUILD_RETARGET_MUTATION}:${operationId}:${plan.parkedAt}:${toGatewayId}`,
-        action: claim => store.transaction({ label: "admin-retarget-shared-rebuild" }, tx =>
-          retargetParkedSharedRebuild(tx, {
-            operationId,
-            toGatewayId,
-            now: Date.now(),
-            approval: { actor, reason, auditId: claim.auditId, expectedParkedAt: plan.parkedAt },
-          })),
+        action: async claim => {
+          let freshStoreCleanup: Awaited<ReturnType<NonNullable<FleetRouterDeps["cleanupUncommittedSharedRebuildStores"]>>> | undefined;
+          if (plan.uncommittedFreshStoreCleanup) {
+            if (!deps.cleanupUncommittedSharedRebuildStores) {
+              throw new SharedRebuildRetargetRefused(
+                "Shared rebuild retarget with uncommitted fresh runtime stores requires agent-store admin cleanup",
+                503,
+              );
+            }
+            const expectedCleanup = plan.uncommittedFreshStoreCleanup;
+            freshStoreCleanup = await deps.cleanupUncommittedSharedRebuildStores({
+              uid: plan.uid,
+              slug: plan.slug,
+              oldTargetGatewayId: plan.oldTargetGatewayId,
+              agentStoreShardId: expectedCleanup.agentStoreShardId,
+              sourceSchemas: expectedCleanup.sourceSchemas,
+              assertCurrent: async () => {
+                const current = await store.transaction({ label: "verify-shared-rebuild-retarget-custody", readOnly: true }, tx =>
+                  retargetParkedSharedRebuild(tx, { operationId, toGatewayId, now: Date.now() }));
+                if (
+                  current.parkedAt !== plan.parkedAt ||
+                  current.oldTargetGatewayId !== plan.oldTargetGatewayId ||
+                  current.uncommittedFreshStoreCleanup?.oldTargetPodUid !== expectedCleanup.oldTargetPodUid ||
+                  current.uncommittedFreshStoreCleanup?.reservedAt !== expectedCleanup.reservedAt
+                ) {
+                  throw new SharedRebuildRetargetRefused("Shared rebuild state changed during uncommitted fresh store cleanup");
+                }
+              },
+            });
+          }
+          return store.transaction({ label: "admin-retarget-shared-rebuild" }, tx =>
+            retargetParkedSharedRebuild(tx, {
+              operationId,
+              toGatewayId,
+              now: Date.now(),
+              approval: {
+                actor,
+                reason,
+                auditId: claim.auditId,
+                expectedParkedAt: plan.parkedAt,
+                ...(freshStoreCleanup ? { uncommittedFreshStoreCleanup: freshStoreCleanup } : {}),
+              },
+            }));
+        },
       });
       res.status(202).json(result);
     } catch (error) {
@@ -423,7 +471,7 @@ export function addAdminParkedOperationRoutes(
 ): void {
   const { store } = deps;
   addDurableRebuildRollbackRoutes(router, store, runAdminFleetMutation);
-  addSharedRebuildRetargetRoute(router, store, runAdminFleetMutation);
+  addSharedRebuildRetargetRoute(router, deps, runAdminFleetMutation);
 
   router.get("/operations/parked", async (_req, res, next) => {
     try {

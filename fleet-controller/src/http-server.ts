@@ -164,6 +164,7 @@ export interface HttpServerDeps {
   gatewayGitKeys: GatewayGitKeyRelease | null;
   provisioningReadiness?: FleetRouterDeps["provisioningReadiness"];
   provisioningSync?: AdminProvisioningRouterDeps["sync"];
+  cleanupUncommittedSharedRebuildStores?: FleetRouterDeps["cleanupUncommittedSharedRebuildStores"];
 }
 
 function adaptLogger(log: (msg: string) => void): FleetLogger {
@@ -641,6 +642,9 @@ export function createHttpServer(deps: HttpServerDeps): Express {
     provisioningReadiness: deps.provisioningReadiness,
     proveSharedDrainMove: proveSupersedableSharedDrainMove,
     ...(deps.strandedSource ? { strandedSource: deps.strandedSource } : {}),
+    ...(deps.cleanupUncommittedSharedRebuildStores
+      ? { cleanupUncommittedSharedRebuildStores: deps.cleanupUncommittedSharedRebuildStores }
+      : {}),
   });
   addAdminProvisioningRoutes(adminRouter, {
     provisioning: deps.provisioning ?? null,

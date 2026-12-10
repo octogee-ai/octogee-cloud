@@ -102,6 +102,14 @@ secrets:
     secretName: gitea-token
     secretKey: token
     optional: true
+  - envName: GITEA_ADMIN_USER
+    secretName: gitea-admin
+    secretKey: username
+    optional: true
+  - envName: GITEA_ADMIN_PASSWORD
+    secretName: gitea-admin
+    secretKey: password
+    optional: true
   - envName: MM_ADMIN_TOKEN
     secretName: mattermost-gateway
     secretKey: admin_token
