@@ -234,7 +234,7 @@ its desired state, including recreating a preempted virtual machine.
 | Users, gateways, assignments, operations journal, schedule and VM approval ledgers, platform configuration | PostgreSQL, through `PlatformStateStore` in `core/src/platform-state/` |
 | Secrets the platform creates | AAD-encrypted rows in PostgreSQL (including encrypted `user_secrets` and Mattermost `personal_token` bound to `${table}:${uid}:${secretId}`) under the root key / Cloud KMS, or Google Secret Manager |
 | Provisioning specs, work, encrypted chat credentials and legacy Git key holders | The provisioning service's PostgreSQL schema |
-| Each agent's store | Horizontal PostgreSQL agent-store cells (`agentStoreShardId` `agent_store_01..N`, ~1,750 users per cell via a least-loaded sticky allocator, with same-cell Shared placement). Each Shared gateway slot uses its own `octogee_shared_<hash>` owner role (preserving the legacy pool role only for draining pre-Wave-1 logins), per-gateway logins enforce `CONNECTION LIMIT 16`, and `CREATE ON DATABASE` is revoked on retirement and erasure. |
+| Each agent's store | Horizontal PostgreSQL agent-store cells (`agentStoreShardId` `agent_store_01..N`, ~1,750 users per cell via a least-loaded sticky allocator, with same-cell Shared placement). Each Shared gateway slot uses its own `octogee_shared_<hash>` owner role (preserving the legacy pool role only for draining pre-Wave-1 logins), per-gateway logins enforce `CONNECTION LIMIT 40`, and `CREATE ON DATABASE` is revoked on retirement and erasure. |
 | Users' files and home checkpoints | S3-compatible object storage |
 | Chat history | Mattermost's own database (stock Mattermost Team Edition, under 250 human users) |
 | Repositories | Gitea |

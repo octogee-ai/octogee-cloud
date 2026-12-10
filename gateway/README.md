@@ -66,7 +66,7 @@ virtual machine, the same containers run in Docker on the VM; see
 | Mattermost | Each agent's bot account, over the Mattermost API and WebSocket |
 | The platform API | The provisioner's fleet broker calls (including short-lived Gitea HTTP tokens), and the brokers/ledgers behind the platform's OpenClaw extensions |
 | The LLM broker | Model calls, with the agent's own credential |
-| PostgreSQL | Each agent's store in the user's assigned agent-store cell (`agent_store_01..N`), using per-slot `octogee_shared_<hash>` owner roles on shared gateways and per-gateway logins (`CONNECTION LIMIT 16`) |
+| PostgreSQL | Each agent's store in the user's assigned agent-store cell (`agent_store_01..N`), using per-slot `octogee_shared_<hash>` owner roles on shared gateways and per-gateway logins (`CONNECTION LIMIT 40`) |
 | The fleet controller | It polls the provisioner on the fleet port, 3003 by default, and drives `user-migration-v2` moves through v1 method/path/timestamp-bound HMAC RPCs |
 
 ## Test
