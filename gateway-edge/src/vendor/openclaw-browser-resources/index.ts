@@ -912,7 +912,7 @@ function Be(e) {
 function F(e, n) {
   return n.map((a) => [a, e]);
 }
-var Qa = new Map([
+var nd = new Map([
   // A launched subagent is a worker, not one more operation of the launcher.
   ...F("subagents", ["sessions_spawn"]),
   ...F("commands", ["exec", "bash", "shell", "run_command", "run_terminal_cmd"]),
@@ -2831,7 +2831,7 @@ var gt = /* @__PURE__ */ new Set([
   "knowledge_edit_body",
   "knowledge_save_page",
   "knowledge_create_claim"
-]), md = new Map([
+]), bd = new Map([
   ["skills_read", "reads"],
   ["skills_search", "searches"],
   ["memory_search", "searches"],
@@ -3072,11 +3072,11 @@ function cn(e, n) {
 }
 
 // gateway-edge/openclaw-browser-resources/entry.ts
-function Bd(e, n) {
+function Gd(e, n) {
   return [...cn(e, []).values()].filter((l) => l.tab.target === "host" && l.tab.profile === n).at(-1) ?? null;
 }
 export {
-  Bd as latestNativeBrowserTab
+  Gd as latestNativeBrowserTab
 };
 /*!
 TypeBox

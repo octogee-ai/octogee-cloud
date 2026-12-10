@@ -339,6 +339,78 @@ once the workflow qualifies it.
 
 ## Current Gateway overlay
 
+### December 10 refresh
+
+OpenClaw `2026.12.7` was frozen at `23778b49040a2d9d0f74208421219903d0bd7ae0`.
+CI at that tip was cancelled before jobs ran. The last green scheduled full
+run passed 151 jobs at `442b2db488921f0a9fc4130ab9c07ddf9633fede`.
+[Exact-tip CI](https://github.com/openclaw/openclaw/actions/runs/48566812021) ·
+[Full CI](https://github.com/openclaw/openclaw/actions/runs/47672942747)
+
+The overlay at `60f3528381c742338e76c736e2a1e9f239b0db01` rebases the ten signed-off
+Wave 3 commits from `3276e4c92629..4ab49374d3c`. The range comparison pairs six
+unchanged and four adapted commits. Use `--creation-factor=90` to pair the
+detach topic after native moved the generated validators out of Git. Protocol
+generation picks up the retained agent and session schemas. The cron topic
+preserves the native agent-upgrade diagnostics alongside lazy migration imports.
+The channel topic uses native account normalization. The Mattermost topic keeps
+live visibility checks for both `invited` and `none` membership and regenerates
+the config baselines and worker inventory.
+[Overlay branch](https://github.com/ceckert/openclaw/tree/gateway-refresh-20261210) ·
+[Wave 3 source](https://github.com/ceckert/openclaw/pull/15)
+
+The previous base already includes the native agent removal, config recovery,
+PostgreSQL idle reconnect and schema-40 predecessor fixes. The overlay carries
+the separate transcript pre-transaction admission refresh and removes the
+obsolete schema-39 documentation hunk. Native config recovery and PostgreSQL
+connection controls passed 61 tests. The closed voice consult steering change
+is absent. Wave 3 uses the platform schedule and approval owners and drops the
+fork requester fields and Dashboard participant-label patch.
+[#191463](https://github.com/openclaw/openclaw/pull/191463) ·
+[#193596](https://github.com/openclaw/openclaw/pull/193596) ·
+[#193875](https://github.com/openclaw/openclaw/pull/193875) ·
+[#197425](https://github.com/openclaw/openclaw/pull/197425) ·
+[#189418](https://github.com/openclaw/openclaw/pull/189418)
+
+The full package build used Node 24.22.2 and pinned pnpm 12.15.0 with a frozen
+lockfile. Both archives identify the final clean overlay HEAD. Config, protocol,
+worker inventory, production, script and root test typechecks passed. The focused
+overlay test runs passed 336 tests and skipped one platform-specific test.
+The root archive integrity check, three plugin source contracts, broker runtime
+contract and both sets of 25 npm distribution controls passed.
+`@octogee/openclaw-plugin-types` was regenerated from the packer. Its declarations
+match the previous package, and its version and provenance identify today's
+source. Gateway-edge Browser resources use that same source.
+
+Both write-once package objects and the GitHub mirror were read back and
+verified against their full hashes.
+[Prerelease](https://github.com/ceckert/openclaw/releases/tag/gateway-60f3528381c7-20261210)
+
+| Object | Generation | SHA-256 |
+| --- | --- | --- |
+| `openclaw-fork-b1a0c998.tgz` | `1796914592068912` | `b1a0c998f262501620a0ae7602a7d5dd770f92d8f87d91d51aa59f137faaede2` |
+| `openclaw-mattermost-59c647dc.tgz` | `1796914527561823` | `59c647dcc5008bd9ba756b6e5027faa0b0e2578b49debd01b0e2b27b07218410` |
+
+Installer qualification passed for the source-matched OpenClaw, Codex, Parallel,
+and Mattermost packages, the staged and installed npm controls, and the Linux
+AMD64 full plugin installer.
+[Installer qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/621ab6ba-0b3c-4de6-86de-e110ab784316)
+
+PostgreSQL 16 qualification passed for 15 routines, 19 triggers, and 326
+expressions. The definitions match the previous catalog. The restricted-role
+pin roll from `e9c9cd30` passed, and the Builder memory test preserved private
+recall through two fresh restores and a retry. Cloud libraries rebuilt with
+the source-stamped catalog from generation `1796915141586524`.
+[PostgreSQL qualification](https://console.cloud.google.com/cloud-build/builds;region=us-central1/206696ad-e489-4ac4-bd02-02718695ff8c)
+
+Cloud lint, gateway-edge typecheck, and 63 focused release, packaging, SDK and
+Browser provenance tests passed.
+
+The separately qualified workspace UI snapshot updates Computer reconnect focus
+and the shared native client and tool display bundles. Its independent app pin
+matches the generated provenance.
+[Workspace UI PR](https://github.com/octogee-ai/octogee/pull/6276)
+
 ### Wave 3 slim mobility overlay (`octogee/wave3-slim-mobility-overlay`)
 
 Based on frozen OpenClaw `2026.12.6` (`3276e4c9262960703e50580b3e2546457b52667a`),
@@ -361,9 +433,9 @@ single-purpose DCO-signed topic commits:
 9. Mattermost channel parity (`threadSessionScope: channel`, `none`-policy channel membership sync, inbound parity `#186891`, message actions/multi-file `#186893`, plus regenerated Gateway validators, config baselines, and worker inventory)
 10. Gateway voice relay transport (`gatewayRelayTransport`), desktop control bounds, and pinned CUA 0.38.0 / security dependency overrides
 
-`current.json` stays pinned at `1cafbc5bfaa0135650fb5d6cba3be88593004ee4` until
-the slimmed overlay archives are published to GCS and GitHub releases. `@octogee/openclaw-plugin-types`
-is verified identical across both `1cafbc5bfaa0` and `octogee/wave3-slim-mobility-overlay`.
+The December 10 refresh publishes this series on the next frozen upstream tip.
+The original Wave 3 declaration bytes matched the December 9 pin
+`1cafbc5bfaa0`.
 
 ### December 9 refresh
 
