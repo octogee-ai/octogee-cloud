@@ -69,7 +69,7 @@ jobs:
           set -euo pipefail
           gh run list -R "$GITHUB_REPOSITORY" --workflow=kind-smoke.yml --limit=200 \
             --json databaseId,displayTitle,status,conclusion > "$RUNNER_TEMP/kind-smoke-runs.json"
-          node scripts/ci/release-runs.mjs --sha="$SOURCE_SHA" --runs="$RUNNER_TEMP/kind-smoke-runs.json"
+          node scripts/ci/release-runs.mjs --sha="$SOURCE_SHA" --runs="$RUNNER_TEMP/kind-smoke-runs.json" --repository="$GITHUB_REPOSITORY"
       - name: Check the octogee-fleet release the kind smokes tested
         id: fleet
         env:
