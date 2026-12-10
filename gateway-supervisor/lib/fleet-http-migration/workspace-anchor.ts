@@ -150,34 +150,66 @@ function isHttpRemoteUrl(remoteUrl: string | null): boolean {
 
 async function resolveAnchorGiteaToken(
   options: InspectCleanWorkspaceAnchorOptions,
+  forceRefresh = false,
 ): Promise<GiteaHttpToken | null> {
-  if (options.giteaToken !== undefined) return options.giteaToken;
+  if (options.giteaToken !== undefined) return forceRefresh ? null : options.giteaToken;
   if (options.slug && typeof brokeredGitHost.ensureHttpToken === "function") {
-    return brokeredGitHost.ensureHttpToken(options.slug).catch(() => null);
+    return brokeredGitHost.ensureHttpToken(options.slug, forceRefresh ? { forceRefresh: true } : undefined).catch(() => null);
   }
   return null;
 }
 
+interface AnchorHttpAuthResolver {
+  resolve: (repoDir: string) => Promise<{ isHttp: boolean; env: Record<string, string> | undefined }>;
+  refresh: () => Promise<Record<string, string> | undefined>;
+}
+
 function createAnchorHttpAuthResolver(
   options: InspectCleanWorkspaceAnchorOptions,
-): (repoDir: string) => Promise<Record<string, string> | undefined> {
+): AnchorHttpAuthResolver {
   let resolved = false;
+  let cachedToken: GiteaHttpToken | null = null;
   let cachedEnv: Record<string, string> | undefined;
-  return async (repoDir: string) => {
-    const remoteUrl = await runGitCommand(repoDir, ["remote", "get-url", "origin"]);
-    if (!isHttpRemoteUrl(remoteUrl)) return undefined;
-    if (resolved) return cachedEnv;
-    resolved = true;
-    cachedEnv = giteaHttpCredentialEnv(await resolveAnchorGiteaToken(options));
-    return cachedEnv;
+  return {
+    async resolve(repoDir: string) {
+      const remoteUrl = await runGitCommand(repoDir, ["remote", "get-url", "origin"]);
+      if (!isHttpRemoteUrl(remoteUrl)) return { isHttp: false, env: undefined };
+      if (resolved) return { isHttp: true, env: cachedEnv };
+      resolved = true;
+      cachedToken = await resolveAnchorGiteaToken(options, false);
+      cachedEnv = giteaHttpCredentialEnv(cachedToken);
+      return { isHttp: true, env: cachedEnv };
+    },
+    async refresh() {
+      if (options.giteaToken !== undefined) return undefined;
+      const refreshed = await resolveAnchorGiteaToken(options, true);
+      if (!refreshed || refreshed.token === cachedToken?.token) return undefined;
+      cachedToken = refreshed;
+      cachedEnv = giteaHttpCredentialEnv(refreshed);
+      return cachedEnv;
+    },
   };
+}
+
+async function lsRemoteBranchHead(
+  repoDir: string,
+  branch: string,
+  httpAuth: AnchorHttpAuthResolver,
+): Promise<string | null> {
+  const auth = await httpAuth.resolve(repoDir);
+  const remoteOutput = await runGitCommand(repoDir, ["ls-remote", "--heads", "origin", `refs/heads/${branch}`], true, auth.env);
+  if (remoteOutput !== null || !auth.isHttp) return remoteOutput;
+  const refreshedEnv = await httpAuth.refresh();
+  return refreshedEnv
+    ? runGitCommand(repoDir, ["ls-remote", "--heads", "origin", `refs/heads/${branch}`], true, refreshedEnv)
+    : null;
 }
 
 async function inspectCleanGitRepo(
   repoDir: string,
   allowedIgnored: ReadonlySet<string>,
   allowEmptyBlobsDir: boolean,
-  resolveHttpAuthEnv: (repoDir: string) => Promise<Record<string, string> | undefined>,
+  httpAuth: AnchorHttpAuthResolver,
 ): Promise<{ commit: string; remoteCommit: string } | null> {
   let stat: Awaited<ReturnType<typeof fs.lstat>>;
   try {
@@ -193,8 +225,7 @@ async function inspectCleanGitRepo(
   if (!await gitWorktreeCleanForAnchor(repoDir, allowedIgnored, allowEmptyBlobsDir)) return null;
   const ahead = await runGitCommand(repoDir, ["rev-list", "--count", "@{u}..HEAD"]);
   if (ahead !== "0") return null;
-  const httpAuthEnv = await resolveHttpAuthEnv(repoDir);
-  const remoteOutput = await runGitCommand(repoDir, ["ls-remote", "--heads", "origin", `refs/heads/${branch}`], true, httpAuthEnv);
+  const remoteOutput = await lsRemoteBranchHead(repoDir, branch, httpAuth);
   const remoteCommit = remoteOutput?.split(/\s+/)[0] ?? "";
   if (!SYSTEM_CONFIG_COMMIT.test(remoteCommit) || remoteCommit !== commit) return null;
   return { commit, remoteCommit };

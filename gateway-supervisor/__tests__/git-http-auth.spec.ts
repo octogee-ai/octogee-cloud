@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const paths = vi.hoisted(() => ({ root: `/tmp/octogee-git-http-auth-${process.pid}` }));
@@ -56,6 +56,7 @@ const {
   giteaHttpCredentialEnv,
   giteaHttpRemoteUrl,
   gitExec,
+  pushInitialSkeleton,
   setRepoSshCommand,
 } = await import("../lib/git.js");
 const { readDurableSystemConfigHeadForSlug } = await import("../lib/system-config.js");
@@ -286,6 +287,169 @@ describe("Internal Git HTTP short-lived bearer auth (zero SSH key churn, zero to
       if (previousGiteaUrl === undefined) delete process.env.GITEA_URL;
       else process.env.GITEA_URL = previousGiteaUrl;
       fs.rmSync(bare, { recursive: true, force: true });
+    }
+  });
+
+  async function startChildGitHttpServer(bareRoot: string, expectedAuth: string, logPath: string): Promise<{ origin: string; close: () => Promise<void> }> {
+    const backendPath = path.join(execFileSync("/usr/bin/git", ["--exec-path"], { encoding: "utf8" }).trim(), "git-http-backend");
+    const serverScript = `
+      import http from "node:http";
+      import fs from "node:fs";
+      import { spawn } from "node:child_process";
+      const bareRoot = process.env.TEST_BARE_ROOT;
+      const expectedAuth = process.env.TEST_EXPECTED_AUTH;
+      const backendPath = process.env.TEST_BACKEND_PATH;
+      const logPath = process.env.TEST_LOG_PATH;
+      const server = http.createServer((req, res) => {
+        fs.appendFileSync(logPath, JSON.stringify(req.headers.authorization ?? null) + "\\n");
+        if (req.headers.authorization !== expectedAuth) {
+          res.writeHead(401, { "WWW-Authenticate": 'Basic realm="git"' });
+          res.end("unauthorized");
+          return;
+        }
+        const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+        const backend = spawn(backendPath, [], {
+          env: {
+            ...process.env,
+            GIT_PROJECT_ROOT: bareRoot,
+            GIT_HTTP_EXPORT_ALL: "1",
+            PATH_INFO: parsed.pathname,
+            QUERY_STRING: parsed.search.slice(1),
+            REQUEST_METHOD: req.method ?? "GET",
+            CONTENT_TYPE: req.headers["content-type"] ?? "",
+            CONTENT_LENGTH: req.headers["content-length"] ?? "",
+            REMOTE_USER: "ws-alice",
+          },
+          stdio: ["pipe", "pipe", "pipe"],
+        });
+        req.pipe(backend.stdin);
+        const chunks = [];
+        backend.stdout.on("data", (chunk) => chunks.push(chunk));
+        backend.on("close", () => {
+          const raw = Buffer.concat(chunks);
+          const sep = raw.indexOf("\\r\\n\\r\\n");
+          const headerText = sep >= 0 ? raw.subarray(0, sep).toString("utf8") : "";
+          const body = sep >= 0 ? raw.subarray(sep + 4) : raw;
+          const headers = {};
+          let status = 200;
+          for (const line of headerText.split(/\\r?\\n/)) {
+            const idx = line.indexOf(":");
+            if (idx <= 0) continue;
+            const name = line.slice(0, idx).trim();
+            const value = line.slice(idx + 1).trim();
+            if (name.toLowerCase() === "status") status = Number.parseInt(value, 10) || 200;
+            else headers[name] = value;
+          }
+          res.writeHead(status, headers);
+          res.end(body);
+        });
+      });
+      server.listen(0, "127.0.0.1", () => {
+        process.stdout.write(String(server.address().port) + "\\n");
+      });
+    `;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", serverScript], {
+      env: {
+        ...process.env,
+        TEST_BARE_ROOT: bareRoot,
+        TEST_EXPECTED_AUTH: expectedAuth,
+        TEST_BACKEND_PATH: backendPath,
+        TEST_LOG_PATH: logPath,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const port = await new Promise<number>((resolve, reject) => {
+      let buf = "";
+      child.stdout.on("data", (chunk: Buffer) => {
+        buf += chunk.toString("utf8");
+        const nl = buf.indexOf("\n");
+        if (nl >= 0) resolve(Number.parseInt(buf.slice(0, nl), 10));
+      });
+      child.once("error", reject);
+      child.once("exit", (code) => reject(new Error(`child git http server exited early (${code})`)));
+    });
+    return {
+      origin: `http://127.0.0.1:${port}`,
+      close: async () => {
+        child.kill("SIGTERM");
+        await new Promise<void>((resolve) => child.once("exit", () => resolve()));
+      },
+    };
+  }
+
+  it("retries failed gitExec network commands once with a force-refreshed HTTP token", async () => {
+    const staleAuth = `Basic ${Buffer.from("ws-alice:stale-tok", "utf8").toString("base64")}`;
+    const freshAuth = `Basic ${Buffer.from("ws-alice:fresh-tok", "utf8").toString("base64")}`;
+    const bareRoot = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-git-retry-root-"));
+    const logPath = path.join(bareRoot, "auth.log");
+    const bare = path.join(bareRoot, "alice", "workspace.git");
+    fs.mkdirSync(path.dirname(bare), { recursive: true });
+    execFileSync("/usr/bin/git", ["init", "--bare", "--initial-branch=main", bare]);
+
+    const server = await startChildGitHttpServer(bareRoot, freshAuth, logPath);
+    const prevGiteaUrl = process.env.GITEA_URL;
+    process.env.GITEA_URL = server.origin;
+    mockEnsureHttpTokenSync.mockImplementation((slug: string, opts?: { forceRefresh?: boolean }) => ({
+      username: `ws-${slug}`,
+      token: opts?.forceRefresh ? "fresh-tok" : "stale-tok",
+      authorizationHeader: opts?.forceRefresh ? freshAuth : staleAuth,
+      remoteBaseUrl: server.origin,
+      expiresAt: Date.now() + 300_000,
+    }));
+
+    try {
+      const output = gitExec(paths.root, ["ls-remote", `${server.origin}/alice/workspace.git`, "refs/heads/main"]);
+      expect(output).toBe("");
+      const seenAuth = fs.readFileSync(logPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+      expect(seenAuth).toEqual([staleAuth, freshAuth]);
+      expect(mockEnsureHttpTokenSync).toHaveBeenCalledWith("alice", { forceRefresh: true, requireWrite: false });
+    } finally {
+      if (prevGiteaUrl === undefined) delete process.env.GITEA_URL;
+      else process.env.GITEA_URL = prevGiteaUrl;
+      await server.close();
+      fs.rmSync(bareRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("pushInitialSkeleton requests a write-scoped HTTP token via ensureHttpTokenSync and retries on expired push auth", async () => {
+    const staleAuth = `Basic ${Buffer.from("ws-alice:stale-rw", "utf8").toString("base64")}`;
+    const freshAuth = `Basic ${Buffer.from("ws-alice:fresh-rw", "utf8").toString("base64")}`;
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-skeleton-retry-"));
+    const logPath = path.join(root, "auth.log");
+    const bareRoot = path.join(root, "bare");
+    const bare = path.join(bareRoot, "alice", "workspace.git");
+    const workDir = path.join(root, "work");
+    fs.mkdirSync(path.dirname(bare), { recursive: true });
+    fs.mkdirSync(workDir, { recursive: true });
+    execFileSync("/usr/bin/git", ["init", "--bare", "--initial-branch=main", bare]);
+    execFileSync("/usr/bin/git", ["--git-dir", bare, "config", "http.receivepack", "true"]);
+    execFileSync("/usr/bin/git", ["init", "-b", "main", workDir]);
+    execFileSync("/usr/bin/git", ["-C", workDir, "config", "user.email", "alice@octogee.com"]);
+    execFileSync("/usr/bin/git", ["-C", workDir, "config", "user.name", "Octo (alice)"]);
+    fs.writeFileSync(path.join(workDir, "SOUL.md"), "# Soul\n");
+
+    const server = await startChildGitHttpServer(bareRoot, freshAuth, logPath);
+    execFileSync("/usr/bin/git", ["-C", workDir, "remote", "add", "origin", `${server.origin}/alice/workspace.git`]);
+    mockEnsureHttpTokenSync.mockImplementation((slug: string, opts?: { forceRefresh?: boolean }) => ({
+      username: `ws-${slug}`,
+      token: opts?.forceRefresh ? "fresh-rw" : "stale-rw",
+      authorizationHeader: opts?.forceRefresh ? freshAuth : staleAuth,
+      remoteBaseUrl: server.origin,
+      expiresAt: Date.now() + 300_000,
+      scopes: ["write:repository"],
+    }));
+
+    try {
+      pushInitialSkeleton(workDir, "alice");
+      expect(mockEnsureHttpTokenSync).toHaveBeenCalledWith("alice", { requireWrite: true });
+      expect(mockEnsureHttpTokenSync).toHaveBeenCalledWith("alice", { forceRefresh: true, requireWrite: true });
+      const seenAuth = fs.readFileSync(logPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+      expect(seenAuth).toContain(staleAuth);
+      expect(seenAuth).toContain(freshAuth);
+      expect(execFileSync("/usr/bin/git", ["--git-dir", bare, "rev-parse", "--verify", "refs/heads/main"], { encoding: "utf8" }).trim()).toMatch(/^[0-9a-f]{40}$/);
+    } finally {
+      await server.close();
+      fs.rmSync(root, { recursive: true, force: true });
     }
   });
 });

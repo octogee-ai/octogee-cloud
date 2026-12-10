@@ -16,6 +16,7 @@ import {
   type MigrationHandlerDeps,
 } from "../lib/fleet-http-migration/index.js";
 import { gatewayScopedJobId, signFleetHttpRequest } from "../lib/fleet-signature.js";
+import { brokeredGitHost } from "../lib/gitea-admin-broker-client.js";
 import { SIGNATURE_HEADER } from "@octogee/shared/types/fleet-controller";
 import type { UserLifecycleAdapter } from "../lib/user-lifecycle.js";
 import { FLEET_KEY_PAIR } from "./fixtures/fleet-keys.js";
@@ -551,6 +552,32 @@ describe("anchor-only fast quiesce", () => {
       });
       expect(authHeaders).toContain(undefined);
       expect(authHeaders).toContain(expectedAuth);
+
+      // Stale cached HTTP token receives 401 -> workspace-anchor retries once with forceRefresh: true.
+      const staleAuth = `Basic ${Buffer.from("ws-chris:tok-anchor-stale", "utf8").toString("base64")}`;
+      const ensureSpy = vi.spyOn(brokeredGitHost, "ensureHttpToken").mockImplementation(
+        async (_slug: string, opts?: { forceRefresh?: boolean }) => ({
+          username: "ws-chris",
+          token: opts?.forceRefresh ? "tok-anchor-1" : "tok-anchor-stale",
+          authorizationHeader: opts?.forceRefresh ? expectedAuth : staleAuth,
+          remoteBaseUrl: origin,
+          expiresAt: Date.now() + 300_000,
+        }),
+      );
+      try {
+        authHeaders.length = 0;
+        await expect(inspectCleanWorkspaceAnchor(workspaceDir, { slug: "chris" })).resolves.toEqual({
+          commit: head,
+          remoteCommit: head,
+          clean: true,
+          projectCommits: {},
+        });
+        expect(ensureSpy).toHaveBeenCalledWith("chris", undefined);
+        expect(ensureSpy).toHaveBeenCalledWith("chris", { forceRefresh: true });
+        expect(authHeaders).toEqual([staleAuth, expectedAuth]);
+      } finally {
+        ensureSpy.mockRestore();
+      }
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

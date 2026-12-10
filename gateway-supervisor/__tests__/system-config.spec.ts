@@ -1971,33 +1971,273 @@ describe("system_config restore", () => {
     expect(fs.existsSync(lockPath)).toBe(false);
   });
 
-  it("keeps the default text git executor out of exact remote blob recovery", () => {
+  it("passes HTTP-authenticated gitExec and exact binary blob reader into remote convergence", () => {
     const configPath = path.join(repoDir, "openclaw.json");
     writeJson(configPath, { version: 1 });
     fs.writeFileSync(path.join(repoDir, ".octogee.json"), '{"schemaVersion":1}\n');
     fs.writeFileSync(path.join(repoDir, ".gitignore"), "*.bak\n*.tmp\n");
     const sourceCommit = "a".repeat(40);
     const targetCommit = "b".repeat(40);
+    const token = {
+      username: "ws-acme",
+      token: "converge-http-tok",
+      authorizationHeader: "Basic d3MtYWNtZTpjb252ZXJnZS1odHRwLXRvaw==",
+      remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+      expiresAt: Date.now() + 300_000,
+      scopes: ["write:repository"] as readonly string[],
+    };
+    const brokerMutable = brokeredGitHost as unknown as Record<string, unknown>;
+    const prevEnsureSync = brokerMutable.ensureHttpTokenSync;
+    brokerMutable.ensureHttpTokenSync = vi.fn(() => token);
     const convergeRemoteCommit = vi.fn((options) => {
-      expect(options.gitExec).toBeUndefined();
+      expect(options.gitExec).toBeTypeOf("function");
+      expect(options.readCommitBlob).toBe(readSystemConfigCommitBlob);
+      options.gitExec?.(options.repoDir, ["fetch", "origin", "main"], options.keyPath);
       return { outcome: "adopted" as const, adoptedCommit: sourceCommit };
     });
     vi.mocked(gitExec).mockImplementation((_cwd: string, argsArgv: string[]) => {
       const args = argsArgv.join(" ");
+      if (args === "fetch origin main") return "";
       if (args === "status --porcelain -- openclaw.json .octogee.json .gitignore") return "";
       if (args === "push origin main") return "";
       if (args === "rev-parse HEAD") return targetCommit;
       return null;
     });
 
-    expect(syncSystemConfigForSlug("acme", {
-      openclawDir,
-      expectedRemoteCommit: sourceCommit,
-      convergeRemoteCommit,
-      log: () => {},
-      setRepoSshCommand: vi.fn(),
-      userSshKeyPath: () => "/tmp/key",
-    })).toMatchObject({ pushed: true, acceptedCommit: targetCommit });
+    try {
+      expect(syncSystemConfigForSlug("acme", {
+        openclawDir,
+        expectedRemoteCommit: sourceCommit,
+        convergeRemoteCommit,
+        log: () => {},
+        setRepoSshCommand: vi.fn(),
+        userSshKeyPath: () => "/tmp/key",
+      })).toMatchObject({ pushed: true, acceptedCommit: targetCommit });
+      expect(gitExec).toHaveBeenCalledWith(repoDir, ["fetch", "origin", "main"], "/tmp/key", undefined, token);
+    } finally {
+      brokerMutable.ensureHttpTokenSync = prevEnsureSync;
+    }
+  });
+
+  it("checkpointDurableSystemConfigForSlug with expectedRemoteCommit and no custom gitExec attaches Wave 2 HTTP token on fetch and preserves raw blob adoption", () => {
+    const remote = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-converge-remote-"));
+    const localCheckout = systemConfigDir(openclawDir);
+    fs.rmSync(localCheckout, { recursive: true, force: true });
+    const env = withUserClaim({
+      OPENCLAW_DIR: openclawDir,
+      GATEWAY_CLASS: "isolated",
+      GATEWAY_ID: "builder-acme",
+      API_PUBLIC_URL: "https://api.example.test",
+    }, "acme");
+    const runRealGit = (cwd: string, args: string[]) =>
+      execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+
+    const token = {
+      username: "ws-acme",
+      token: "serving-converge-tok",
+      authorizationHeader: "Basic d3MtYWNtZTpzZXJ2aW5nLWNvbnZlcmdlLXRvaw==",
+      remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+      expiresAt: Date.now() + 300_000,
+      scopes: ["write:repository"] as readonly string[],
+    };
+    const brokerMutable = brokeredGitHost as unknown as Record<string, unknown>;
+    const prevEnsureSync = brokerMutable.ensureHttpTokenSync;
+    brokerMutable.ensureHttpTokenSync = vi.fn(() => token);
+
+    try {
+      runRealGit(remote, ["init", "--bare", "--initial-branch=main"]);
+      runRealGit(openclawDir, ["clone", remote, "system_config"]);
+      runRealGit(localCheckout, ["config", "user.name", "Octo (acme)"]);
+      runRealGit(localCheckout, ["config", "user.email", "acme@octogee.com"]);
+      const seedConfig: Record<string, unknown> = { agents: { list: [] } };
+      reconcilePlatformInvariants(seedConfig, env);
+      writeJson(path.join(localCheckout, "openclaw.json"), seedConfig);
+      fs.writeFileSync(path.join(localCheckout, ".octogee.json"), `${JSON.stringify({ schemaVersion: CURRENT_SYSTEM_CONFIG_SCHEMA_VERSION })}\n`);
+      fs.writeFileSync(path.join(localCheckout, ".gitignore"), "*.bak\n*.tmp\n");
+      runRealGit(localCheckout, ["add", "openclaw.json", ".octogee.json", ".gitignore"]);
+      runRealGit(localCheckout, ["commit", "-m", "initial"]);
+      runRealGit(localCheckout, ["push", "-u", "origin", "main"]);
+
+      // Simulate source gateway pushing a newer commit to origin/main that the target checkout does not yet have.
+      const sourceClone = fs.mkdtempSync(path.join(os.tmpdir(), "octogee-converge-source-"));
+      try {
+        runRealGit(sourceClone, ["clone", remote, "repo"]);
+        const sourceRepo = path.join(sourceClone, "repo");
+        runRealGit(sourceRepo, ["config", "user.name", "Octo (acme)"]);
+        runRealGit(sourceRepo, ["config", "user.email", "acme@octogee.com"]);
+        const updatedConfig: Record<string, unknown> = { agents: { list: [] }, customFlag: "from-source" };
+        reconcilePlatformInvariants(updatedConfig, env);
+        writeJson(path.join(sourceRepo, "openclaw.json"), updatedConfig);
+        runRealGit(sourceRepo, ["add", "openclaw.json"]);
+        runRealGit(sourceRepo, ["commit", "-m", "source-final"]);
+        runRealGit(sourceRepo, ["push", "origin", "main"]);
+        const expectedCommit = runRealGit(sourceRepo, ["rev-parse", "HEAD"]);
+
+        const fetchTokens: unknown[] = [];
+        vi.mocked(gitExec).mockImplementation((cwd, args, _keyPath, _ghToken, giteaToken) => {
+          if (args[0] === "fetch") fetchTokens.push(giteaToken);
+          try {
+            return runRealGit(cwd, args);
+          } catch {
+            return null;
+          }
+        });
+
+        const result = checkpointDurableSystemConfigForSlug("acme", {
+          openclawDir,
+          expectedRemoteCommit: expectedCommit,
+          env,
+          setRepoSshCommand: vi.fn(),
+          log: () => {},
+        });
+
+        expect(result.pushed).toBe(true);
+        expect(result.acceptedCommit).toBe(expectedCommit);
+        expect(fetchTokens).toEqual([token]);
+        expect(JSON.parse(fs.readFileSync(path.join(localCheckout, "openclaw.json"), "utf8"))).toMatchObject({
+          customFlag: "from-source",
+        });
+      } finally {
+        fs.rmSync(sourceClone, { recursive: true, force: true });
+      }
+    } finally {
+      brokerMutable.ensureHttpTokenSync = prevEnsureSync;
+      fs.rmSync(remote, { recursive: true, force: true });
+    }
+  });
+
+  it("refreshes expired HTTP tokens on failed fetch/ls-remote (including standby read-only tokens) and push without retrying read-only pushes", () => {
+    const configPath = path.join(repoDir, "openclaw.json");
+    writeJson(configPath, { version: 1 });
+    fs.writeFileSync(path.join(repoDir, ".octogee.json"), '{"schemaVersion":1}\n');
+    fs.writeFileSync(path.join(repoDir, ".gitignore"), "*.bak\n*.tmp\n");
+    const expectedCommit = "a".repeat(40);
+    const staleReadOnly = {
+      username: "ws-acme",
+      token: "stale-ro-tok",
+      authorizationHeader: "Basic d3MtYWNtZTpzdGFsZS1yby10b2s=",
+      remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+      expiresAt: Date.now() + 300_000,
+      scopes: ["read:repository"] as readonly string[],
+    };
+    const freshReadOnly = {
+      ...staleReadOnly,
+      token: "fresh-ro-tok",
+      authorizationHeader: "Basic d3MtYWNtZTpmcmVzaC1yby10b2s=",
+    };
+    const staleWrite = {
+      ...staleReadOnly,
+      token: "stale-rw-tok",
+      authorizationHeader: "Basic d3MtYWNtZTpzdGFsZS1ydy10b2s=",
+      scopes: ["write:repository"] as readonly string[],
+    };
+    const freshWrite = {
+      ...staleWrite,
+      token: "fresh-rw-tok",
+      authorizationHeader: "Basic d3MtYWNtZTpmcmVzaC1ydy10b2s=",
+    };
+
+    const brokerMutable = brokeredGitHost as unknown as Record<string, unknown>;
+    const prevEnsureSync = brokerMutable.ensureHttpTokenSync;
+    try {
+      // 1. Standby read-only token expires on fetch -> refreshes with forceRefresh: true, requireWrite: false and succeeds.
+      const ensureSyncFetch = vi.fn((_slug: string, opts?: { forceRefresh?: boolean; requireWrite?: boolean }) =>
+        opts?.forceRefresh ? freshReadOnly : staleReadOnly,
+      );
+      brokerMutable.ensureHttpTokenSync = ensureSyncFetch;
+      const fetchTokens: unknown[] = [];
+      vi.mocked(gitExec).mockImplementation((_cwd, args, _keyPath, _gh, tok) => {
+        if (args[0] === "fetch") {
+          fetchTokens.push(tok?.token);
+          return tok?.token === freshReadOnly.token ? "" : null;
+        }
+        if (args.join(" ") === "rev-parse FETCH_HEAD") return expectedCommit;
+        if (args.join(" ") === "rev-parse HEAD") return expectedCommit;
+        if (args[0] === "status") return "";
+        if (args[0] === "push") return null;
+        if (args[0] === "pull") return null;
+        return "";
+      });
+
+      const readOnlyResult = syncSystemConfigForSlug("acme", {
+        openclawDir,
+        expectedRemoteCommit: expectedCommit,
+        log: () => {},
+        setRepoSshCommand: vi.fn(),
+      });
+      expect(fetchTokens).toEqual(["stale-ro-tok", "fresh-ro-tok"]);
+      expect(ensureSyncFetch).toHaveBeenCalledWith("acme", { forceRefresh: true, requireWrite: false });
+      // Read-only token must NOT trigger a forceRefresh retry on push.
+      expect(ensureSyncFetch).not.toHaveBeenCalledWith("acme", { forceRefresh: true, requireWrite: true });
+      expect(readOnlyResult.pushed).toBe(false);
+
+      // 2. Write token expires on push -> refreshes with forceRefresh: true, requireWrite: true and succeeds.
+      const ensureSyncPush = vi.fn((_slug: string, opts?: { forceRefresh?: boolean; requireWrite?: boolean }) =>
+        opts?.forceRefresh ? freshWrite : staleWrite,
+      );
+      brokerMutable.ensureHttpTokenSync = ensureSyncPush;
+      const pushTokens: unknown[] = [];
+      vi.mocked(gitExec).mockImplementation((_cwd, args, _keyPath, _gh, tok) => {
+        if (args[0] === "status") return "";
+        if (args[0] === "push") {
+          pushTokens.push(tok?.token);
+          return tok?.token === freshWrite.token ? "" : null;
+        }
+        if (args.join(" ") === "rev-parse HEAD") return expectedCommit;
+        return "";
+      });
+
+      const writeResult = syncSystemConfigForSlug("acme", {
+        openclawDir,
+        log: () => {},
+        setRepoSshCommand: vi.fn(),
+      });
+      expect(writeResult.pushed).toBe(true);
+      expect(pushTokens).toEqual(["stale-rw-tok", "fresh-rw-tok"]);
+      expect(ensureSyncPush).toHaveBeenCalledWith("acme", { forceRefresh: true, requireWrite: true });
+    } finally {
+      brokerMutable.ensureHttpTokenSync = prevEnsureSync;
+    }
+  });
+
+  it("passes HTTP-authenticated gitExec and binary blob reader into restore head recovery", async () => {
+    fs.writeFileSync(templatePath, '{"agents":{"list":[]}}\n');
+    const token = {
+      username: "ws-acme",
+      token: "recovery-rw-tok",
+      authorizationHeader: "Basic d3MtYWNtZTpyZWNvdmVyeS1ydy10b2s=",
+      remoteBaseUrl: "http://gitea-http.octogee.svc.cluster.local:3000",
+      expiresAt: Date.now() + 300_000,
+      scopes: ["write:repository"] as readonly string[],
+    };
+    const brokerMutable = brokeredGitHost as unknown as Record<string, unknown>;
+    const prevEnsureSync = brokerMutable.ensureHttpTokenSync;
+    brokerMutable.ensureHttpTokenSync = vi.fn(() => token);
+    const recover = vi.fn((options) => {
+      expect(options.gitExec).toBeTypeOf("function");
+      expect(options.keyPath).toBe("");
+      expect(options.readCommitBlob).toBe(readSystemConfigCommitBlob);
+      options.gitExec?.(options.repoDir, ["push", "origin", "main"], options.keyPath);
+      writeJson(options.configPath, { agents: { list: [] } });
+      fs.writeFileSync(path.join(options.repoDir, ".octogee.json"), `${JSON.stringify({ schemaVersion: CURRENT_SYSTEM_CONFIG_SCHEMA_VERSION })}\n`);
+      fs.writeFileSync(path.join(options.repoDir, ".gitignore"), "*.bak\n*.tmp\n");
+      return { outcome: "accepted" as const, acceptedCommit: "a".repeat(40) };
+    });
+
+    try {
+      const restored = await restoreSystemConfigForSlug("acme", {
+        openclawDir,
+        templatePath,
+        env: {},
+        log: () => {},
+        recover,
+      });
+      expect(restored.restored).toBe(true);
+      expect(recover).toHaveBeenCalledOnce();
+      expect(gitExec).toHaveBeenCalledWith(repoDir, ["push", "origin", "main"], "", undefined, token);
+    } finally {
+      brokerMutable.ensureHttpTokenSync = prevEnsureSync;
+    }
   });
 
   it("fails the checkpoint without pushing when pinned remote adoption is unavailable", () => {

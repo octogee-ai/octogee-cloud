@@ -413,6 +413,11 @@ function slugFromGiteaUrlArg(argv: readonly string[]): string | null {
   return null;
 }
 
+function isReadOnlyGiteaHttpToken(token: GiteaHttpToken | null | undefined): boolean {
+  if (!token?.scopes || token.scopes.length === 0) return false;
+  return !token.scopes.some((scope) => scope === "write:repository" || scope === "all");
+}
+
 function ensureGiteaHttpTokenSyncForOp(
   slug: string,
   opts?: { forceRefresh?: boolean; requireWrite?: boolean },
@@ -421,6 +426,33 @@ function ensureGiteaHttpTokenSyncForOp(
     return opts ? brokeredGitHost.ensureHttpTokenSync(slug, opts) : brokeredGitHost.ensureHttpTokenSync(slug);
   }
   return cachedGiteaHttpToken(slug);
+}
+
+function runFreshUserGitOnce(
+  repoDir: string,
+  gitDir: string,
+  slug: string,
+  argv: string[],
+  auth: FreshUserGitAuth,
+): string {
+  return execFileSync(
+    GIT_BINARY,
+    [
+      ...gitHardeningArgs(),
+      ...githubCredentialArgs(auth.githubToken),
+      "--git-dir",
+      gitDir,
+      "--work-tree",
+      repoDir,
+      ...argv,
+    ],
+    {
+      cwd: repoDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      env: userGitEnvironmentForRefresh(slug, auth.githubToken, auth.giteaToken),
+    },
+  ).trim();
 }
 
 function userGitEnvironmentForRefresh(
@@ -458,24 +490,26 @@ function runFreshUserGit(
   argv: string[],
   auth: FreshUserGitAuth = {},
 ): string {
-  return execFileSync(
-    GIT_BINARY,
-    [
-      ...gitHardeningArgs(),
-      ...githubCredentialArgs(auth.githubToken),
-      "--git-dir",
-      gitDir,
-      "--work-tree",
-      repoDir,
-      ...argv,
-    ],
-    {
-      cwd: repoDir,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-      env: userGitEnvironmentForRefresh(slug, auth.githubToken, auth.giteaToken),
-    },
-  ).trim();
+  const subcommand = gitSubcommand(argv);
+  const isNetwork = subcommand !== undefined && GIT_NETWORK_COMMANDS.has(subcommand);
+  const initialToken = auth.giteaToken ?? (auth.githubToken ? null : ensureGiteaHttpTokenSyncForOp(slug));
+  try {
+    return runFreshUserGitOnce(repoDir, gitDir, slug, argv, {
+      githubToken: auth.githubToken,
+      giteaToken: initialToken,
+    });
+  } catch (err) {
+    if (!auth.githubToken && isNetwork) {
+      const refreshed = ensureGiteaHttpTokenSyncForOp(slug, { forceRefresh: true });
+      if (refreshed && refreshed.token !== initialToken?.token) {
+        return runFreshUserGitOnce(repoDir, gitDir, slug, argv, {
+          githubToken: auth.githubToken,
+          giteaToken: refreshed,
+        });
+      }
+    }
+    throw err;
+  }
 }
 
 function initializeFreshUserGit(
@@ -862,20 +896,41 @@ function redactGitLogSecrets(text: string): string {
 
 const STANDALONE_GIT_COMMANDS = new Set(["config", "init", "clone"]);
 
+interface ResolvedGitExecAuth {
+  token: GiteaHttpToken | null;
+  slugForAuth: string | null;
+  isNetwork: boolean;
+  isPush: boolean;
+}
+
 function resolveGiteaTokenForGitExec(
   cwd: string,
   argv: string[],
   githubToken: string | null | undefined,
   giteaToken: GiteaHttpToken | null | undefined,
-): GiteaHttpToken | null {
-  if (giteaToken) return giteaToken;
-  if (githubToken) return null;
+): ResolvedGitExecAuth {
   const subcommand = gitSubcommand(argv);
   const isNetwork = subcommand !== undefined && GIT_NETWORK_COMMANDS.has(subcommand);
+  const isPush = subcommand === "push";
+  if (giteaToken) return { token: giteaToken, slugForAuth: null, isNetwork, isPush };
+  if (githubToken) return { token: null, slugForAuth: null, isNetwork, isPush };
   const slugForAuth = userGitIdentity(cwd)?.slug ?? (isNetwork ? slugFromGiteaUrlArg(argv) : null);
-  if (!slugForAuth) return null;
-  if (!isNetwork) return cachedGiteaHttpToken(slugForAuth);
-  return ensureGiteaHttpTokenSyncForOp(slugForAuth, subcommand === "push" ? { requireWrite: true } : undefined);
+  if (!slugForAuth) return { token: null, slugForAuth: null, isNetwork, isPush };
+  if (!isNetwork) return { token: cachedGiteaHttpToken(slugForAuth), slugForAuth, isNetwork, isPush };
+  const token = ensureGiteaHttpTokenSyncForOp(slugForAuth, isPush ? { requireWrite: true } : undefined);
+  return { token, slugForAuth, isNetwork, isPush };
+}
+
+function refreshGiteaTokenForGitExecRetry(auth: ResolvedGitExecAuth): GiteaHttpToken | null {
+  if (!auth.isNetwork || !auth.slugForAuth) return null;
+  if (auth.isPush && isReadOnlyGiteaHttpToken(auth.token)) return null;
+  const refreshed = ensureGiteaHttpTokenSyncForOp(auth.slugForAuth, {
+    forceRefresh: true,
+    requireWrite: auth.isPush,
+  });
+  if (!refreshed || refreshed.token === auth.token?.token) return null;
+  if (auth.isPush && isReadOnlyGiteaHttpToken(refreshed)) return null;
+  return refreshed;
 }
 
 function buildGitExecEnvironment(
@@ -899,6 +954,20 @@ function buildGitExecEnvironment(
   };
 }
 
+function runGitExecProcess(
+  cwd: string,
+  fullArgv: string[],
+  effectiveGiteaToken: GiteaHttpToken | null,
+  githubToken?: string | null,
+): string {
+  return execFileSync(GIT_BINARY, fullArgv, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["pipe", "pipe", "pipe"],
+    env: buildGitExecEnvironment(effectiveGiteaToken, githubToken),
+  }).trim();
+}
+
 export function gitExec(
   cwd: string,
   argv: string[],
@@ -906,33 +975,38 @@ export function gitExec(
   githubToken?: string | null,
   giteaToken?: GiteaHttpToken | null,
 ): string | null {
+  const isStandalone = STANDALONE_GIT_COMMANDS.has(argv[0] ?? "");
+  if (!isStandalone) {
+    const unsafeConfigKey = unsafeLocalRepositoryConfigKey(cwd);
+    if (unsafeConfigKey) {
+      log(`⚠ [git] refusing repository with unsafe local config: ${unsafeConfigKey}`);
+      return null;
+    }
+  }
+  const auth = resolveGiteaTokenForGitExec(cwd, argv, githubToken, giteaToken);
+  const gitDir = trustedGitDir(cwd);
+  const repositoryArgs = gitDir && !isStandalone ? ["--git-dir", gitDir, "--work-tree", cwd] : [];
+  const fullArgv = [
+    ...gitHardeningArgs(),
+    ...githubCredentialArgs(githubToken),
+    ...repositoryArgs,
+    ...argv,
+  ];
   try {
-    const isStandalone = STANDALONE_GIT_COMMANDS.has(argv[0] ?? "");
-    if (!isStandalone) {
-      const unsafeConfigKey = unsafeLocalRepositoryConfigKey(cwd);
-      if (unsafeConfigKey) {
-        log(`⚠ [git] refusing repository with unsafe local config: ${unsafeConfigKey}`);
-        return null;
+    return runGitExecProcess(cwd, fullArgv, auth.token, githubToken);
+  } catch (err: unknown) {
+    let failure: unknown = err;
+    const refreshed = refreshGiteaTokenForGitExecRetry(auth);
+    if (refreshed) {
+      try {
+        return runGitExecProcess(cwd, fullArgv, refreshed, githubToken);
+      } catch (retryErr: unknown) {
+        failure = retryErr;
       }
     }
-    const effectiveGiteaToken = resolveGiteaTokenForGitExec(cwd, argv, githubToken, giteaToken);
-    const gitDir = trustedGitDir(cwd);
-    const repositoryArgs = gitDir && !isStandalone ? ["--git-dir", gitDir, "--work-tree", cwd] : [];
-    return execFileSync(GIT_BINARY, [
-      ...gitHardeningArgs(),
-      ...githubCredentialArgs(githubToken),
-      ...repositoryArgs,
-      ...argv,
-    ], {
-      cwd,
-      encoding: "utf8",
-      stdio: ["pipe", "pipe", "pipe"],
-      env: buildGitExecEnvironment(effectiveGiteaToken, githubToken),
-    }).trim();
-  } catch (err: unknown) {
     const detail =
-      [execErrStderr(err), execErrStdout(err)].filter(Boolean).join(" | ") || errMessage(err);
-    const code = execErrCode(err);
+      [execErrStderr(failure), execErrStdout(failure)].filter(Boolean).join(" | ") || errMessage(failure);
+    const code = execErrCode(failure);
     const safeArgs = redactGitLogSecrets(argv.join(" "));
     const safeDetail = redactGitLogSecrets(detail);
     log(`⚠ [git] exec failed: git ${safeArgs} → code=${code ?? "?"} ${safeDetail}`);
@@ -2254,8 +2328,15 @@ export function pushInitialSkeleton(
       log(`⚠ [git] ${slug} initial commit failed — sync will retry`);
     }
   }
-  const giteaToken = cachedGiteaHttpToken(slug);
-  if (gitExec(defaultAgentDir, ["push", "-u", "origin", "main"], sshKeyPath, null, giteaToken) === null) {
+  const giteaToken = ensureGiteaHttpTokenSyncForOp(slug, { requireWrite: true });
+  let pushed = gitExec(defaultAgentDir, ["push", "-u", "origin", "main"], sshKeyPath, null, giteaToken);
+  if (pushed === null && !isReadOnlyGiteaHttpToken(giteaToken)) {
+    const refreshed = ensureGiteaHttpTokenSyncForOp(slug, { forceRefresh: true, requireWrite: true });
+    if (refreshed && refreshed.token !== giteaToken?.token && !isReadOnlyGiteaHttpToken(refreshed)) {
+      pushed = gitExec(defaultAgentDir, ["push", "-u", "origin", "main"], sshKeyPath, null, refreshed);
+    }
+  }
+  if (pushed === null) {
     log(`⚠ [git] ${slug} initial push failed — sync will retry`);
   } else {
     log(`[git] ${slug} initial push: OK`);
