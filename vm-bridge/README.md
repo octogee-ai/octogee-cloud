@@ -36,10 +36,11 @@ configuration into the ConfigMap `octogee-vm-bridge-nginx` and mounts it over
 A NetworkPolicy admits connections only from `global.computer.cidr` on those
 ports and lets the bridge connect only to DNS and to those services.
 
-The same template binds the `system:auth-delegator` cluster role to the
-virtual machines' Google service account, `global.computer.serviceAccountEmail`,
-so a gateway on a virtual machine can have the cluster review Kubernetes
-service account tokens.
+The same template binds the narrow `octogee-computer-tokenreviewer-<namespace>`
+cluster role (`create` on `authentication.k8s.io/tokenreviews` only, rather than
+`system:auth-delegator`) to the virtual machines' Google service account,
+`global.computer.serviceAccountEmail`, so `gateway-edge` on a virtual machine
+can review Kubernetes service account tokens without broader cluster-auth access.
 
 ## Configuration
 

@@ -26,19 +26,20 @@ on Google Compute Engine.
 
 ## How it runs
 
-The fleet controller creates the virtual machine from an image in the family
-named by the platform chart's `global.computer.vmSpec` (`imageFamily`),
-with an attached home disk, and writes the gateway's identity and image into
-the instance metadata. At boot, systemd units from `image/rootfs/` mount the
-home disk at `/srv/octogee`, start Docker and the desktop, and start
+The fleet controller creates the virtual machine (or claims a pre-booted warm
+standby VM via atomic `instances.setMetadata` fingerprint compare-and-swap) from
+an image in the family named by the platform chart's `global.computer.vmSpec`
+(`imageFamily`), with an attached home disk, and writes the gateway's identity
+and image into the instance metadata. At boot, systemd units from `image/rootfs/`
+mount the home disk at `/srv/octogee`, start Docker and the desktop, and start
 `octo-gateway-agent.service`. That service waits for the `gateway-id`,
 `gateway-image` and `octogee-api-url` metadata, pulls the gateway image with
 the VM's service account, and runs the VM gateway agent
 ([`vm-gateway-agent/`](../vm-gateway-agent/), which the gateway image carries at
 `/octogee/scripts/lib/vm-gateway-agent/`) from that
-image against the host Docker socket. The agent runs the gateway and
-gateway-edge containers. [`image/README.md`](image/README.md#what-runs-on-the-vm-at-boot)
-lists every unit.
+image against the host Docker socket. The agent writes host token files with
+mode `0o400` and runs the gateway and gateway-edge containers.
+[`image/README.md`](image/README.md#what-runs-on-the-vm-at-boot) lists every unit.
 
 The desktop session runs as the user `octo`: Hyprland on a virtual display,
 wayvnc, noVNC, Chromium and a control API on `127.0.0.1:7777`. Everything it
@@ -87,22 +88,20 @@ providers.
 [`image/README.md`](image/README.md) covers the build
 steps, the pins, acceptance and publication to the image family.
 
-The tests that need no VM run in the `scripts` package:
+The tests that need no VM run in the `@octogee/scripts` workspace package:
 
 ```bash
-cd scripts
-npm ci
-npx vitest run __tests__/desktop-*.spec.ts __tests__/vm-gateway-agent
+pnpm install --frozen-lockfile
+pnpm run build:libs
+pnpm --filter @octogee/scripts exec vitest run __tests__/desktop-*.spec.ts __tests__/vm-gateway-agent
 ```
 
 Those specs run the Python tests under `image/` with `python3` and check the
 session scripts and image build scripts. The VM agent's own specs run in its
-package:
+workspace package:
 
 ```bash
-cd vm-gateway-agent
-npm ci
-npm test
+pnpm --filter @octogee/vm-gateway-agent test
 ```
 
 To run the session in Docker on an x86_64 Linux host:

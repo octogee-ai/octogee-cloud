@@ -3,7 +3,10 @@
 The fleet controller makes no decision about when to add, drain or retire a
 shared gateway. A program that does, such as a product's own controller, is an
 Admin API client like `octogee-fleet`. It sends an OIDC ID token whose
-verified email is in the fleet controller's `fleetIdentity.operatorEmails`.
+verified email is in the fleet controller's `fleetIdentity.operatorEmails`, or
+an operator JWT bound to `FLEET_OPERATOR_TOKEN_AUDIENCE`. `/api/admin/*`
+enforces pre-auth and post-auth rate limits (`DEFAULT_ADMIN_RATE_LIMIT_MAX = 600`
+requests/minute per authenticated operator).
 The [`octogee-fleet` Admin API contract](https://github.com/octogee-ai/octogee-fleet/blob/main/docs/admin-api.md)
 covers identity, errors, `Idempotency-Key` and `dryRun`, which apply here too.
 
@@ -982,15 +985,18 @@ user's assignment `quiescing` there and cannot finish. It covers two shapes:
   source. It ends `failed` and leaves the
   user's migration fence naming it, so the user gets no answer and a new move
   is refused.
-- **Final copy failed between shared gateways.** A move from one shared
+- **Final copy failed between shared gateways.** A legacy move from one shared
   gateway to another flushed the source, then failed at `final-sync-state`,
   and recorded a `source-flushed` forward recovery checkpoint. Forward recovery
   retries only the key copy, so when the source can no longer export the
   user's home (for example after its pod was replaced) the move stays
   `pending` and retries without end; when it ran out of attempts it is
-  `failed` without a rollback. Both shared gateways use the same database role
-  for agent stores, so the final copy never handed the stores to another
-  owner and the source can serve them again.
+  `failed` without a rollback. Each shared gateway slot now uses its own
+  `octogee_shared_<hash>` database role (preserving the legacy shared pool role
+  only while draining pre-Wave-1 logins), and `user-migration-v2` Shared-to-Shared
+  moves use anchor-only fast quiesce and restore source schema ownership on
+  rollback; for a legacy move stopped at `final-sync-state`, schema ownership had
+  not yet been handed to another owner, so the source can serve the stores again.
 
 This route works whoever owns placement, and only on a fleet controller: a
 host that cannot call a gateway does not mount it.

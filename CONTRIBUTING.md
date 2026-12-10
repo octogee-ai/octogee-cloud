@@ -18,13 +18,14 @@ Follow the [code of conduct](CODE_OF_CONDUCT.md) in all project spaces.
 
 ## Set up a checkout
 
-Install Node.js 24, npm, and Git. Fork the repository on GitHub, clone your
-fork, and create a branch for your change:
+Install Node.js 24, `pnpm` 12.23.0 (for example via `corepack enable`), and Git.
+Fork the repository on GitHub, clone your fork, and create a branch for your change:
 
 ```bash
 git clone https://github.com/YOUR-USERNAME/octogee-cloud.git
 cd octogee-cloud
 git switch -c docs/clarify-getting-started
+pnpm install --frozen-lockfile
 ```
 
 Read [AGENTS.md](AGENTS.md) for the package map and engineering conventions.
@@ -32,23 +33,26 @@ Read [AGENTS.md](AGENTS.md) for the package map and engineering conventions.
 
 ## Run the relevant checks
 
-Each package has its own dependencies and commands. For example, from the
-repository root, you can check the shared library without cloud credentials
-or a model provider key:
+The repository uses a single `pnpm@12.23.0` workspace with root `pnpm-lock.yaml`
+and TypeScript Project References. Build the shared workspace libraries first,
+then run the workspace or package checks without cloud credentials or a model
+provider key:
 
 ```bash
-npm ci --prefix shared
-npm test --prefix shared
-npm run typecheck --prefix shared
+pnpm run build:libs
+pnpm --filter @octogee/shared test
+pnpm --filter @octogee/shared run typecheck
+pnpm run lint
 ```
 
-For your change, use the owning package's `package.json` and the installation
-order in [Checks](.github/workflows/checks.yml) and
+From the repository root, `pnpm run typecheck` and `pnpm test` build the
+workspace libraries and run checks across packages. CI selects affected package
+checks via [Checks](.github/workflows/checks.yml) and
 [`.github/check-packages.json`](.github/check-packages.json).
 
 For documentation changes, check links, command accuracy, and the diff. Add
-behavioral tests when changing code behavior. When changing source in `core`
-or `shared`, rebuild and include its committed `dist/` output.
+behavioral tests when changing code behavior. Do not commit generated `dist/`
+directories or `package-lock.json` files.
 
 ## Open a pull request
 

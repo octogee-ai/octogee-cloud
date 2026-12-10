@@ -1,9 +1,12 @@
 # provisioning-service
 
-Converges each user's chat host and git host resources to the spec its callers
-write. It decides nothing about when: it acts on a spec, retries with backoff,
-parks what keeps failing, and reports it. It never touches a gateway, a user's
-home or OpenClaw; mounting a user stays with the gateway supervisor.
+Single provisioning owner that converges each user's chat host and git host
+resources to the spec its callers write (retiring the legacy in-band
+`core/src/mattermost/provision.ts` and `platform-api` compatibility shim, and
+running on `kind`, GKE and EKS alike). It decides nothing about when: it acts on
+a spec, retries with backoff, parks what keeps failing, and reports it. It never
+touches a gateway, a user's home or OpenClaw; mounting a user stays with the
+gateway supervisor.
 
 The types are `@octogee/shared/types/provisioning-service`.
 
@@ -84,11 +87,12 @@ permission to create TokenReviews.
 
 ## Git keys
 
-The platform API puts and releases keys for gateways that use the provisioning
-service. Rows are keyed by user and pod holder. The fleet controller releases
-rows for vanished holders and retired gateways. The API also supports the
-direct Git-host path for gateways using the earlier provisioning path and for
-re-registering a key the same pod already holds during migration rollback.
+Gateways authenticate Git operations over HTTP using short-lived Gitea tokens
+minted by `platform-api` (`POST /internal/gitea/http-token`). The service retains
+`git-keys` rows keyed by user and pod holder (`<gatewayId>/<podName>`) for
+explicit key holders and for rolling-upgrade SSH key drain compatibility
+(`GITEA_LEGACY_SSH_KEY_COMPAT`, default-enabled on `platform-api`), while the
+fleet controller releases rows for vanished holders and retired gateways.
 
 Keys registered by the earlier path carry another title. When a GitKey is put
 and the user's own git account already holds the identical public key under
@@ -192,7 +196,8 @@ entries.
 ## Chat accounts
 
 The chat host adapter adopts an existing chat account found by username or by
-email, as the earlier provisioning path did. The service assumes the email in a
+email, and enrolls users on their workspace team with the `team_user` role
+(never `team_admin`). The service assumes the email in a
 spec is verified by the caller; if a platform admits unverified emails, adoption
 by email would let one user take over another's chat account.
 
@@ -326,14 +331,17 @@ A missing required setting stops startup with an error naming it.
 
 ## Development
 
+From the repository root (`pnpm@12.23.0` workspace):
+
 ```bash
-npm ci
-npm run typecheck
-npm test
+pnpm install --frozen-lockfile
+pnpm run build:libs
+pnpm --filter @octogee/provisioning-service run typecheck
+pnpm --filter @octogee/provisioning-service test
 ```
 
 Tests that need PostgreSQL read `OCTOGEE_TEST_POSTGRES_DSN` and are skipped
-without it. `node ../scripts/ci/provisioning-service-postgres.mjs` starts a
+without it. `node scripts/ci/provisioning-service-postgres.mjs` starts a
 private PostgreSQL 16 and runs them and the conformance suite, as the checks
 workflow does.
 
@@ -347,13 +355,13 @@ controller keep their tables in the `platform` schema. The tool's usage text
 holds the query and the environment it reads:
 
 ```bash
-npm run build
-node dist/src/tools/verify-existing.js --help
+pnpm --filter @octogee/provisioning-service build
+node provisioning-service/dist/src/tools/verify-existing.js --help
 ```
 
 ## Conformance suite
 
-`npm run conformance` tests an implementation from outside, over HTTP only. It
+`pnpm --filter @octogee/provisioning-service run conformance` tests an implementation from outside, over HTTP only. It
 starts a fake TokenReview endpoint, empties the database named by
 `PROVISIONING_CONFORMANCE_DSN` (it runs `DROP OWNED BY CURRENT_USER`, so give it
 a database and a non-superuser role of its own), and starts the implementation

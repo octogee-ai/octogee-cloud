@@ -2,17 +2,20 @@
 
 ## Provisioning service
 
-The provisioning service creates each user's chat and git presence and issues
-their chat credentials. It is off by default; set `provisioningService.enabled:
-true` with an image to run it. While it is off the chart renders exactly what it
-rendered before the service existed.
+The provisioning service is the platform's single owner for creating each
+user's chat and git presence and issuing their chat credentials (the legacy
+in-band `platform-api` provisioning path is retired). In raw chart defaults
+`provisioningService.enabled` starts `false` until its Secrets exist; the
+`kind`, `gke` and `eks` installers enable `provisioningService.enabled: true`
+with an image and create the Secrets below.
 
 Set both `glm-controller.provisioningService.url` and
-`octogee-api.provisioningService.url` to the service's in-cluster HTTP URL
-to use it for provisioning, for example
-`http://provisioning-service.<namespace>.svc.cluster.local:8080` at the
-default port. The controller writes specs and mirrors results. The API
-reads those results and manages per-pod Git keys through the service.
+`octogee-api.provisioningService.url` to the service's in-cluster HTTP URL,
+for example `http://provisioning-service.<namespace>.svc.cluster.local:8080` at
+the default port. The controller writes specs and mirrors results. The API
+reads those results, mints short-lived Gitea HTTP tokens for gateways, and
+retains `/internal/gitea/*` per-pod SSH key management (`GITEA_LEGACY_SSH_KEY_COMPAT`)
+so draining gateways on older builds can release keys cleanly during rolling upgrades.
 
 It runs two replicas behind a cluster-internal Service. Only the fleet
 controller and the platform API may call it, and they authenticate with
@@ -114,3 +117,14 @@ from `35.191.0.0/16` and `130.211.0.0/22` and health checks from
 ([firewall rules](https://docs.cloud.google.com/load-balancing/docs/firewall-rules)).
 With `networkPolicy.enforceDefaultDeny`, `octogee-api-ingress` already allows
 those ranges on the API port, so the gateway needs no further policy.
+
+## Edge ingress and VM TokenReview hardening
+
+- When `edgeIngress.enabled` is true, `octogee-edge-ingress` points its
+  `defaultBackend` at `octogee-edge-default-backend` (a zero-privilege 404
+  responder) rather than `octogee-api`, keeping unmatched paths from reaching
+  `/metrics` or `/internal/*`.
+- When `global.computer.enabled` is true, `templates/vm-bridge.yaml` binds the
+  VM Google service account (`global.computer.serviceAccountEmail`) to the
+  narrow `ClusterRole` `octogee-computer-tokenreviewer-<namespace>` (`create` on
+  `authentication.k8s.io/tokenreviews` only) rather than `system:auth-delegator`.

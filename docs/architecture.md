@@ -12,9 +12,9 @@ flowchart TB
   provider([Model provider])
 
   subgraph services[Platform services]
-    controller[Fleet controller<br/>and Admin API]
+    controller[Fleet controller<br/>2-replica Lease HA + Admin API]
     api[Platform API]
-    provisioning[Provisioning service<br/>when enabled]
+    provisioning[Provisioning service<br/>single provisioning owner]
     broker[LLM broker]
   end
 
@@ -25,15 +25,15 @@ flowchart TB
     isolated[Isolated gateway<br/>one user, full OpenClaw]
   end
 
-  state[(PostgreSQL and<br/>object storage)]
+  state[(PostgreSQL cells and<br/>object storage)]
 
   operator -->|octogee-fleet| controller
   user -->|chat and git| hosts
   controller -->|adds, retires,<br/>moves users| gateways
   hosts <-->|messages| gateways
-  gateways -->|mount data and per-pod Git keys| api
+  gateways -->|mount data and short-lived Git HTTP tokens| api
   controller -->|writes provisioning specs| provisioning
-  api -->|reads credentials and registers Git keys| provisioning
+  api -->|reads credentials and mints Git tokens| provisioning
   provisioning -->|reconciles accounts and resources| hosts
   gateways -->|model calls| broker
   broker --> provider
@@ -99,8 +99,9 @@ is good for one agent and that the platform can revoke.
 
 ### Adding a user
 
-With the provisioning service enabled, the fleet controller writes the user's
-desired resources when it admits the user and assigns a serving gateway.
+The fleet controller writes the user's desired resources to the provisioning
+service when it admits the user (assigning a sticky PostgreSQL agent-store cell
+via the least-loaded allocator) and assigns a serving gateway in the same cell.
 
 ```mermaid
 sequenceDiagram
@@ -112,15 +113,15 @@ sequenceDiagram
   participant Hosts as Mattermost<br/>and Gitea
 
   Operator->>Controller: octogee-fleet user add
-  Controller->>Controller: records the user
+  Controller->>Controller: records the user and allocates agent-store cell
   Operator->>Controller: octogee-fleet user assign
   Controller->>Controller: records the assignment,<br/>journals it
   Controller->>Service: writes desired chat and Git resources
   Service->>Hosts: reconciles accounts, channels,<br/>agent bot and repositories
   Provisioner->>API: who is assigned<br/>to this gateway?
   API-->>Provisioner: assignments
-  Provisioner->>API: get credentials and register the pod's Git key
-  API->>Service: reads provisioning results and registers the key
+  Provisioner->>API: get credentials and short-lived Git HTTP token
+  API->>Service: reads provisioning results
   Provisioner->>Provisioner: adds the user's agent<br/>to OpenClaw
 ```
 
@@ -137,41 +138,45 @@ sequenceDiagram
   participant Target as Target gateway
 
   Operator->>Controller: octogee-fleet user migrate
-  Controller->>Target: creates it, if the move is<br/>to a new isolated gateway
-  Source->>Target: keys, then a first copy<br/>of the user's state
+  Controller->>Target: creates or claims warm standby VM,<br/>if moving to an isolated gateway
+  Source->>Target: keys, then a pre-sync copy<br/>when non-PostgreSQL files move
   Controller->>Source: quiesce: stop serving<br/>this user
-  Controller->>Source: flush what is<br/>still in memory
-  Source->>Target: final copy of what changed
+  Controller->>Source: flush and hand off<br/>durable anchors/stores
+  Source->>Target: final delta copy (skipped on<br/>anchor-only Shared-to-Shared fast path)
   Controller->>Target: verify the user's<br/>state arrived
   Controller->>Controller: cut over: the assignment<br/>now names the target
   Target->>Target: serves the user
   Controller->>Source: unmount the user
 ```
 
-A user's agents, channels, repositories, agent stores and schedules are records
-the fleet controller owns, which is what makes the move possible. The source
-stops before the final copy, so one gateway serves the user at a time. Each
-phase is recorded, so an interrupted move continues from where it stopped.
-
+A single migration engine (`core/src/user-migration-v2.ts`) drives all moves:
+Shared-to-Shared moves use an anchor-only fast quiesce path (`<2s` pause) within
+the user's assigned PostgreSQL agent-store cell, and Shared-to-Isolated VM moves
+can claim pre-booted warm standby Compute Engine VMs via atomic
+`instances.setMetadata` fingerprint compare-and-swap. A user's agents, channels,
+repositories, agent stores and schedules are records the fleet controller owns,
+which is what makes the move possible. The source stops before the final handoff,
+so one gateway serves the user at a time. Each phase is recorded, so an
+interrupted move continues from where it stopped.
 
 ## Services
 
 | Service | Directory | Runs as | What it does |
 | --- | --- | --- | --- |
-| Fleet controller | [`fleet-controller/`](../fleet-controller/README.md) | Deployment `glm-controller` | Owns the fleet: which gateways exist, which user is on which, and every move between them. Serves the Admin API that [`octogee-fleet`](https://github.com/octogee-ai/octogee-fleet) calls. Installs gateways with Helm, and creates the virtual machine when an isolated gateway runs on one. Writes an operations-journal entry for every change it makes. |
-| Platform API | `platform-api/` | Deployment `octogee-api` | Serves most HTTP routes and brokers chat credentials and per-pod Git keys for gateways. |
-| Provisioning service | [`provisioning-service/`](../provisioning-service/README.md) | Deployment `provisioning-service`, when enabled | Reconciles chat and Git resources from specs written by the fleet controller. Adopts an existing bot by its recorded ID, issues chat credentials and manages per-pod Git keys. |
-| LLM broker | `llm-broker/` | Deployment `llm-broker`, from the `llm-broker` image | Holds the model provider keys and meters every call. An agent calls it with a credential the platform issued to that agent. |
+| Fleet controller | [`fleet-controller/`](../fleet-controller/README.md) | Deployment `glm-controller` (2 replicas, Lease `glm-controller-leader`) | Owns the fleet: which gateways exist, which user is on which, and every move between them. Serves the rate-limited Admin API that [`octogee-fleet`](https://github.com/octogee-ai/octogee-fleet) calls. Renders gateway charts and applies resources through an in-process Node 24 Kubernetes REST/Watch/Server-Side Apply client, claims or creates virtual machines, polls gateway heartbeats with `p-limit(32)` concurrency, multiplexes PostgreSQL notifications through a single `PostgresWatch` `LISTEN/NOTIFY` connection, and writes an operations-journal entry for every change. |
+| Platform API | `platform-api/` | Deployment `octogee-api` | Serves user and internal HTTP routes (behind fail-closed `tenantEnforcementMiddleware`), brokers chat credentials and short-lived Gitea HTTP tokens (plus the `/internal/gitea/*` legacy SSH key drain bridge `GITEA_LEGACY_SSH_KEY_COMPAT`), and maintains the platform schedule and single-use VM approval ledgers. |
+| Provisioning service | [`provisioning-service/`](../provisioning-service/README.md) | Deployment `provisioning-service` | Single owner that reconciles chat and Git resources from specs written by the fleet controller. Adopts an existing bot by its recorded ID, configures Mattermost `team_user` memberships, and issues encrypted chat credentials. |
+| LLM broker | [`llm-broker/`](../llm-broker/README.md) | Deployment `llm-broker`, from the `llm-broker` image | Holds the model provider keys, verifies live gateway assignment and cached owner grants (30s LRU), reserves per-owner in-flight capacity, and meters every call in `finally` (aborting upstream streams on client disconnect). |
 | npm cache proxy | `npm-cache-proxy/` | Deployment `octogee-npm-cache-proxy`, from the `npm-cache-proxy` image | An npm registry proxy with a cache. It serves a gateway only with a capability the platform API issued. |
-| Edge | `gateway-edge/` | Container `gateway-edge` in each gateway pod | Serves the user's workspace files and proxies the Mattermost WebSocket. |
+| Edge | `gateway-edge/` | Container `gateway-edge` in each gateway pod | Serves the user's workspace files and proxies allowlisted Mattermost `/api/v4/*` routes and WebSockets. |
 | Gateway router | `gateway-router/` | Deployment `gateway-router`, from the `gateway-router` image | Sends public `/g/<gatewayId>/*` traffic to that gateway's edge sidecar, or to its VM's edge for a gateway on a virtual machine. |
 | Mattermost callback router | `mattermost-callback-router/` | Deployment `mattermost-callback-router`, from the `mattermost-callback-router` image | Receives Mattermost's interaction callbacks and slash commands, signs each with the agent control router key, and forwards it to that gateway's edge, its VM's edge, or the platform API. |
-| Gateway image | [`gateway/`](../gateway/README.md) | Container `gateway` in each gateway pod, one Helm release of `charts/octogee-gateway` per gateway | OpenClaw, the gateway supervisor, and the platform's OpenClaw extensions under `gateway/extensions/platform/`. [OpenClaw compatibility](openclaw-compatibility.md) lists the patches the OpenClaw build carries. |
+| Gateway image | [`gateway/`](../gateway/README.md) | Container `gateway` in each gateway pod, one release of `charts/octogee-gateway` per gateway | OpenClaw, the gateway supervisor, and the 9 platform OpenClaw extensions under `gateway/extensions/platform/` (strictly typed against `@octogee/openclaw-plugin-types`). [OpenClaw compatibility](openclaw-compatibility.md) lists the patches the OpenClaw build carries. |
 | Gateway supervisor | [`gateway-supervisor/`](../gateway-supervisor/README.md) | Boot steps and runners in the `gateway` container, installed at `/octogee/scripts` | The pod's boot steps and the runners that supervise OpenClaw and set up each user. Its README lists each entrypoint and what starts it. |
-| Provisioner | [`gateway-supervisor/entrypoints/provisioner.ts`](../gateway-supervisor/README.md#the-provisioner) | A process in the `gateway` container | Mounts assigned users, configures OpenClaw and registers each pod's Git key through the platform API. When the provisioning service is disabled, it also requests chat and Git setup through the fleet broker. |
-| VM agent | [`vm-gateway-agent/`](../vm-gateway-agent/src/main.ts) | A container on an isolated gateway's virtual machine, run from the gateway image, which copies the package to `/octogee/scripts/lib/vm-gateway-agent/` | Mounts the VM's home disk, starts the gateway container and reports to the platform API. |
-| Isolated gateway VM image | [`desktop/`](../desktop/README.md) | A Google Cloud virtual machine | The virtual machine image for an isolated gateway that runs on a VM, which adds a desktop. Google Cloud only today. |
-| VM bridge | [`vm-bridge/`](../vm-bridge/README.md) | Deployment `octogee-vm-bridge` | A TCP proxy through which a gateway on a virtual machine reaches the platform API, the LLM broker, the npm cache proxy, Mattermost and Gitea. Installed only when `global.computer.enabled` is set. |
+| Provisioner | [`gateway-supervisor/entrypoints/provisioner.ts`](../gateway-supervisor/README.md#the-provisioner) | A process in the `gateway` container | Mounts assigned users, configures OpenClaw (enforcing the 26-tool deny policy, `commands.restart: false`, `core.symlinks=false`, and `O_NOFOLLOW` context-file writes on shared gateways), and obtains short-lived Gitea HTTP tokens through the platform API. |
+| VM agent | [`vm-gateway-agent/`](../vm-gateway-agent/src/main.ts) | A container on an isolated gateway's virtual machine, run from the gateway image, which copies the package to `/octogee/scripts/lib/vm-gateway-agent/` | Mounts the VM's home disk, writes mode `0o400` host tokens, starts the gateway container and reports to the platform API. |
+| Isolated gateway VM image | [`desktop/`](../desktop/README.md) | A Google Cloud virtual machine | The virtual machine image for an isolated gateway that runs on a VM, which adds a desktop with `octo-desktop-control` bound to `127.0.0.1:7777`. Google Cloud only today. |
+| VM bridge | [`vm-bridge/`](../vm-bridge/README.md) | Deployment `octogee-vm-bridge` | A TCP proxy through which a gateway on a virtual machine reaches the platform API, the LLM broker, the npm cache proxy, Mattermost and Gitea, paired with the narrow `octogee-computer-tokenreviewer-<namespace>` `ClusterRole`. Installed only when `global.computer.enabled` is set. |
 
 The names under "Runs as" are what `kubectl` shows. Two of them,
 `glm-controller` and `octogee-api`, are from before the directories were
@@ -226,12 +231,12 @@ its desired state, including recreating a preempted virtual machine.
 
 | State | Where |
 | --- | --- |
-| Users, gateways, assignments, operations journal, platform configuration | PostgreSQL, through `PlatformStateStore` in `core/src/platform-state/` |
-| Secrets the platform creates | Encrypted rows in PostgreSQL under the root key, or Google Secret Manager |
-| Provisioning specs, work, encrypted chat credentials and Git key holders | The provisioning service's PostgreSQL schema |
-| Each agent's store | Its own PostgreSQL schema. Database logins are per gateway. |
+| Users, gateways, assignments, operations journal, schedule and VM approval ledgers, platform configuration | PostgreSQL, through `PlatformStateStore` in `core/src/platform-state/` |
+| Secrets the platform creates | AAD-encrypted rows in PostgreSQL (including encrypted `user_secrets` and Mattermost `personal_token` bound to `${table}:${uid}:${secretId}`) under the root key / Cloud KMS, or Google Secret Manager |
+| Provisioning specs, work, encrypted chat credentials and legacy Git key holders | The provisioning service's PostgreSQL schema |
+| Each agent's store | Horizontal PostgreSQL agent-store cells (`agentStoreShardId` `agent_store_01..N`, ~1,750 users per cell via a least-loaded sticky allocator, with same-cell Shared placement). Each Shared gateway slot uses its own `octogee_shared_<hash>` owner role (preserving the legacy pool role only for draining pre-Wave-1 logins), per-gateway logins enforce `CONNECTION LIMIT 40`, and `CREATE ON DATABASE` is revoked on retirement and erasure. |
 | Users' files and home checkpoints | S3-compatible object storage |
-| Chat history | Mattermost's own database |
+| Chat history | Mattermost's own database (stock Mattermost Team Edition, under 250 human users) |
 | Repositories | Gitea |
 
 The platform needs no Firebase project. `scripts/__tests__/firebase-reach.spec.ts`
@@ -239,14 +244,19 @@ fails if a platform entrypoint loads the Firebase SDK.
 
 ## Who authenticates how
 
-- **Operators** reach the Admin API with a Google sign-in or a token signed with
-  the operator key.
+- **Operators** reach the Admin API with a Google sign-in or a short-lived JWT
+  signed with the operator key and bound to `FLEET_OPERATOR_TOKEN_AUDIENCE`.
 - **Users** are known to the platform API by their Mattermost session or
   personal access token.
 - **Services** authenticate to each other with Kubernetes service account
-  tokens bound to the calling gateway, plus dedicated bearers and HMAC
-  signatures. A broker releases a credential only after checking which gateway
-  is asking and which user that gateway serves.
+  tokens bound to the calling gateway (`TokenReview`), pod-UID-matched
+  capability tokens, fail-closed `tenantEnforcementMiddleware` on `/internal/*`,
+  and v1 method/path/timestamp-bound HMAC signatures (`signFleetHttpRequest` /
+  `verifyFleetHttpRequest`, with a controller-side single legacy-signature retry
+  on `401` during rolling upgrades). Public `octogee-edge-ingress` routes
+  unmatched paths to a dedicated zero-privilege 404 default backend. A broker
+  releases a credential only after checking which gateway is asking and which
+  user that gateway currently serves.
 
 ### User authentication without Firebase
 
@@ -295,12 +305,12 @@ with its additions:
 | LLM broker | `createLlmBrokerApp()` in `llm-broker/src/app.ts` | A rail registry: how each call is gated, metered and charged |
 | Edge | `createApp()` in `gateway-edge/src/index.ts` | Nothing; the edge serves only its own gateway's routes |
 
-`scripts/ops/overlay.mjs` assembles the build. It copies the platform tree,
-adds the product's files beside the platform's, and refuses any product file
-that would replace a platform file other than a composition root.
-
-The overlay's in-process interfaces track the platform commit the product
-pins. Releases publish versioned libraries, images and charts. See
+`scripts/src/main.ts` exposes an extension hook (`OCTOGEE_SCRIPTS_EXTENSION_MODULE`)
+that loads a product's CLI commands, deployment targets and entitlement resolvers
+at runtime (`registerScriptsExtension`), replacing the retired source-overlay step.
+Service container images share the deterministic Node/pnpm/patched-npm base in
+[`docker/octogee-node-base/Dockerfile`](../docker/octogee-node-base/Dockerfile).
+Releases publish versioned libraries, images and charts. See
 [Releasing](releasing.md) for the published package list.
 
 Placement automation can run in a separate process and call the controller's

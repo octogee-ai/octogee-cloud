@@ -16,9 +16,8 @@ preemption.
 It is not responsible for:
 
 - creating a user's resources in Mattermost and Gitea. The controller writes
-  the user's desired spec to the [provisioning service](../provisioning-service/README.md)
-  when enabled. The gateway provisioner uses the fleet broker on installations
-  that leave the service disabled;
+  the user's desired spec to the [provisioning service](../provisioning-service/README.md),
+  which is the single owner of chat and Git account/repository convergence;
 - deciding when to add, drain or retire a shared gateway; a product or an
   Admin API client decides, see [Admin API routes for automation](../docs/admin-api-automation.md);
 - serving users, agents or model calls.
@@ -29,8 +28,8 @@ It is not responsible for:
 
 | What | Where |
 | --- | --- |
-| Image | `ghcr.io/octogee-ai/octogee-cloud/glm-controller`, built from [`Dockerfile`](Dockerfile) with the repository root as the build context |
-| Workload | Deployment `glm-controller`, one replica with the `Recreate` strategy, service account `glm-controller`, Service `glm-controller` on port 8080 |
+| Image | `ghcr.io/octogee-ai/octogee-cloud/glm-controller`, built from [`Dockerfile`](Dockerfile) on `docker/octogee-node-base/Dockerfile` with the repository root as the build context |
+| Workload | Deployment `glm-controller`, two replicas (`RollingUpdate`, `maxUnavailable: 0`, `maxSurge: 1`) coordinated via Kubernetes `Lease` leader election (`glm-controller-leader`), service account `glm-controller`, Service `glm-controller` on port 8080 |
 | Chart | the `glm-controller` subchart of the platform chart, [`charts/octogee/charts/glm-controller/`](../charts/octogee/charts/glm-controller/) |
 | Entrypoint | `node dist/fleet-controller/src/main.js` under `tini` |
 
@@ -42,13 +41,19 @@ The deployed names are from before the directory was renamed;
 supplies its own `main.ts` and passes a `ControllerProduct`, see
 [How a product builds on top](../docs/architecture.md#how-a-product-builds-on-top).
 
-At start it loads platform state, records the gateway build it was deployed
-with, resumes operations a previous instance left running, and starts its
-background loops: the reconciler that converges each gateway's Helm release
-or virtual machine to its desired state, the operation worker that runs queued
-operations, a poller that reads each gateway's signed fleet report, the reaper
-for stuck operations, and the sweep that removes Gitea SSH keys of gateways
-that no longer exist.
+Both replicas serve read/write HTTP traffic and watch PostgreSQL changes over a
+single `PostgresWatch` `LISTEN/NOTIFY` multiplexer, while the replica holding
+the `glm-controller-leader` Kubernetes `Lease` (15s duration, 10s renew deadline,
+2s retry) drives the active background loops: the reconciler that renders gateway
+manifests with `helm` and converges cluster state through a zero-spawn Node 24
+Kubernetes REST/Watch/Server-Side Apply (`k8s-api-client.ts`) client (or claims
+warm standby / creates Compute Engine VMs via `instances.setMetadata` CAS), the
+operation worker running the single migration engine (`core/src/user-migration-v2.ts`,
+including `<2s` anchor-only Shared-to-Shared fast quiesce and same-`openclawSourceSha`
+verified container-digest active Builder durable rebuilds), a `p-limit(32)`
+concurrent poller that reads each gateway's signed fleet report, the reaper for
+stuck operations, and the sweep that removes stale Gitea SSH keys of retired
+gateways.
 
 The same image runs two more workloads from the subchart:
 
@@ -59,7 +64,7 @@ The same image runs two more workloads from the subchart:
 
 The image carries pinned `helm` and `kubectl` binaries, and bakes the
 `charts/octogee` and `charts/octogee-gateway` charts in at `/charts`, so a
-controller always installs gateways from the chart of its own build.
+controller always renders gateways from the chart of its own build.
 
 ## What it serves
 
@@ -67,9 +72,9 @@ All routes are in [`src/http-server.ts`](src/http-server.ts).
 
 | Route | What it is |
 | --- | --- |
-| `GET /healthz` | Liveness |
-| `GET /metrics` | Prometheus metrics: reconciler ticks and failures, gateway health, VM disk use |
-| `/api/admin/*` | The Admin API. Every request needs an operator identity. |
+| `GET /healthz` | Liveness and leader-election status |
+| `GET /metrics` | Prometheus metrics: reconciler ticks and failures, leader state, gateway health, VM disk use |
+| `/api/admin/*` | The Admin API, protected by pre-auth and post-auth rate limits (`DEFAULT_ADMIN_RATE_LIMIT_MAX = 600` req/min). Every request needs an operator identity. |
 
 The Admin API routes themselves live in `@octogee/core`:
 `core/src/admin-fleet-router.ts` (gateways, users, migrations, releases),
@@ -94,10 +99,10 @@ An operator identity is one of:
 
 | Peer | Over | For |
 | --- | --- | --- |
-| PostgreSQL | `@octogee/core/platform-state` | Users, gateways, assignments, operations and the journal. Agent store databases, through `OPENCLAW_AGENT_STORE_ADMIN_DSN`. |
-| Kubernetes API | `helm` and `kubectl` with its own service account | Gateway releases, Secrets, Services, NetworkPolicies and Ingress paths in its namespace ([`role.yaml`](../charts/octogee/charts/glm-controller/templates/role.yaml)) |
-| Each gateway | HTTP to the gateway pod's fleet port (3003 by default), signed with the controller's key | The gateway's report of the users it serves, unmounting a user who left, and the steps of a migration |
-| Google Compute Engine | REST | Virtual machines and home disks of isolated gateways that run on a VM |
+| PostgreSQL | `@octogee/core/platform-state` | Users, gateways, assignments, operations, the journal and `PostgresWatch` `LISTEN/NOTIFY`. Horizontal agent-store cells (`agent_store_01..N`), through `OPENCLAW_AGENT_STORE_ADMIN_DSN` / `AGENT_STORE_ADMIN_CELL_DSNS`. |
+| Kubernetes API | Node 24 REST/Watch/Server-Side Apply (`src/k8s-api-client.ts`) and `helm` chart rendering under its service account | Leader election `Lease` (`glm-controller-leader`), gateway deployments, informers, Secrets, Services, NetworkPolicies and Ingress paths in its namespace ([`role.yaml`](../charts/octogee/charts/glm-controller/templates/role.yaml)) |
+| Each gateway | HTTP to the gateway pod's fleet port (3003 by default), signed with v1 method/path/timestamp-bound `fleet-signature` HMACs (retrying once with the legacy signature on `401` during rolling upgrades) | The gateway's report of the users it serves (`p-limit(32)`), unmounting a user who left, and the steps of a `user-migration-v2` move |
+| Google Compute Engine | REST | Virtual machines (including warm standby pool claiming via `instances.setMetadata` CAS) and home disks of isolated gateways that run on a VM |
 | Platform API | HTTP to `/internal/model-keys/issue` and `/internal/model-keys/revoke` | A model credential for each gateway |
 | Provisioning service | HTTP with a projected Kubernetes service account token | Writes user specs, reads results and retires Git key holders |
 | Mattermost and Gitea | Their admin APIs | Cleanup when a user is erased, and the Gitea SSH key sweep |
@@ -131,26 +136,26 @@ Platform state connects with the `PLATFORM_DB_*` variables from the
 
 ## Build and test
 
-The package builds from this directory plus `core`, `core-testing` and
-`shared`, which it installs as `file:` dependencies.
+The package is part of the root `pnpm@12.23.0` workspace and links `@octogee/core`,
+`@octogee/core-testing` and `@octogee/shared` via `workspace:*` and TypeScript
+Project References:
 
 ```bash
-cd fleet-controller
-npm ci
-npm run typecheck
-npm test
-npm run build
+pnpm install --frozen-lockfile
+pnpm run build:libs
+pnpm --filter @octogee/fleet-controller run typecheck
+pnpm --filter @octogee/fleet-controller test
+pnpm --filter @octogee/fleet-controller build
 ```
 
-Before `build`, `typecheck` and `test`, npm runs
-`scripts/ops/sync-local-file-deps.mjs`, which refreshes the installed copies of
-those libraries from their directories. It uses only Node built-ins, so
-`scripts/` needs no install for it. `npm run dev` starts the controller from
+`pnpm --filter @octogee/fleet-controller run dev` starts the controller from
 source with `tsx`.
 
-To build the image, from the repository root:
+To build the image, from the repository root (after building `octogee-node-base`
+from `docker/octogee-node-base/Dockerfile`):
 
 ```bash
+docker build -f docker/octogee-node-base/Dockerfile -t octogee-node-base .
 docker build -f fleet-controller/Dockerfile .
 ```
 
@@ -162,9 +167,11 @@ by the Helm specs under `tests/specs/`.
 | File | What it holds |
 | --- | --- |
 | `src/index.ts` | `main(product)`, the runtime wiring and the background loops |
-| `src/http-server.ts` | The HTTP server and the Admin API mount |
-| `src/handlers/` | One handler per operation: add, restart, recycle, roll out and retire a gateway; migrate, suspend, deprovision and erase a user |
-| `src/converge-gateway.ts`, `src/reconcile-plan.ts`, `src/helm-runner.ts` | Converging a gateway's Helm release to its desired state |
-| `src/vm-lifecycle.ts`, `src/lib/compute-vm.ts` | Isolated gateways on virtual machines |
-| `src/gateway-heartbeat-poller.ts` | Reading each gateway's fleet report |
-| `src/middleware/auth.ts` | Operator authentication |
+| `src/leader-election.ts`, `src/k8s-api-client.ts` | Kubernetes `Lease` leader election (`glm-controller-leader`) and zero-spawn Node 24 REST/Watch/SSA client |
+| `src/http-server.ts` | The HTTP server, `/api/admin/*` rate limits and the Admin API mount |
+| `src/handlers/` | One handler per operation: add, restart, recycle, roll out and retire a gateway; migrate (`user-migration-v2`), suspend, deprovision and erase a user |
+| `src/converge-gateway.ts`, `src/reconcile-plan.ts`, `src/helm-runner.ts` | Rendering a gateway's chart and converging its Kubernetes resources via Server-Side Apply |
+| `src/admin-durable-rebuild.ts` | Planned Shared and Builder durable rebuilds (including same-`openclawSourceSha` verified container-digest changes) |
+| `src/vm-lifecycle.ts`, `src/lib/compute-vm.ts` | Isolated gateways on virtual machines and warm standby VM claiming |
+| `src/gateway-heartbeat-poller.ts` | Bounded concurrent (`p-limit(32)`) polling of each gateway's signed fleet report |
+| `src/middleware/auth.ts` | Operator authentication (`FLEET_OPERATOR_TOKEN_AUDIENCE`) |

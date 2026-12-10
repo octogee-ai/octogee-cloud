@@ -76,12 +76,12 @@ Started by something else:
 The provisioner runs in every gateway, started by
 [`gateway/entrypoint.sh`](../gateway/entrypoint.sh) under the runner
 supervisor (`entrypoints/supervise-runner.ts`). It reads which users are
-assigned to its gateway, retrieves their provisioning data through the
-platform API's fleet broker, registers its pod's Git key and mounts the user
-in OpenClaw. The [provisioning service](../provisioning-service/README.md)
-creates chat and Git resources when enabled. On other installations the
-provisioner requests that setup through the fleet broker. When the fleet
-controller tells it a user has left, it removes their local footprint.
+assigned to its gateway, retrieves their provisioning data and short-lived Gitea
+HTTP tokens through the platform API's fleet broker, hardens workspace Git
+checkouts (`core.symlinks=false` and `O_NOFOLLOW` context-file convergence), and
+mounts the user in OpenClaw. The [provisioning service](../provisioning-service/README.md)
+is the single owner that creates chat and Git resources. When the fleet
+controller tells the provisioner a user has left, it removes their local footprint.
 
 It holds no admin credentials and no database login. It calls the fleet
 broker at `FLEET_BROKER_URL`, by default the platform API's in-cluster
@@ -92,7 +92,9 @@ It serves the gateway's fleet port, `FLEET_CONTROLLER_PORT` (3003 by default):
 health and readiness, the signed report of the users it serves that the fleet
 controller polls, and the routes the fleet controller drives a migration
 through (`registerMigrationRoutes` in
-[`lib/fleet-provisioner.ts`](lib/fleet-provisioner.ts)).
+[`lib/fleet-provisioner.ts`](lib/fleet-provisioner.ts), authenticated with v1
+method/path/timestamp-bound `verifyFleetHttpRequest` HMACs and fail-closed
+device-auth checks).
 
 `gateway/entrypoint.sh` supervises it under the runner name `fleet-controller`,
 and some log lines use that name, from before the provisioner and the fleet
@@ -101,9 +103,9 @@ controller were separate. Other names that keep an earlier spelling are in
 
 ## What it talks to
 
-- The platform API's fleet broker for assignments, chat credentials, Git key
-  registration, object storage and secrets. When the provisioning service is
-  disabled, the broker also handles chat and Git resource setup.
+- The platform API's fleet broker for assignments, chat credentials, short-lived
+  Gitea HTTP tokens (plus legacy per-pod SSH key drain release when enabled),
+  object storage and secrets.
 - OpenClaw on the same gateway, over its local RPC port and its files under
   `~/.openclaw`.
 - The gateway's home volume: user directories, markers, locks, journals and
@@ -117,13 +119,13 @@ environment. The provisioner reads `GATEWAY_ID`, `GATEWAY_CLASS`,
 `OPENCLAW_GATEWAY_TOKEN` and `OPENCLAW_STATE_DIR`; `lib/config.ts` holds the
 rest.
 
-A product overrides files under `entrypoints/` or `lib/` through the overlay in
-`scripts/ops/overlay.mjs`.
-
 ## Build and test
 
+From the repository root:
+
 ```bash
-npm ci
-npm run typecheck
-npm test
+pnpm install --frozen-lockfile
+pnpm run build:libs
+pnpm --filter @octogee/gateway-supervisor run typecheck
+pnpm --filter @octogee/gateway-supervisor test
 ```

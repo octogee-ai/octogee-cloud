@@ -14,11 +14,16 @@ Project calls require current project membership and the project agent's own
 credential. They do not advertise or forward workspace surface controls. Project
 owners choose and preview the agent's voice in Project settings.
 
-After building Octogee `core` and `shared`, run:
+After installing workspace dependencies and building libraries (`pnpm install --frozen-lockfile && pnpm run build:libs`), run:
 
 ```sh
-npm run typecheck -- /path/to/clean-openclaw-checkout <full-source-sha>
+pnpm --filter octogee-voice-tools test
+pnpm --filter octogee-voice-tools run typecheck -- /path/to/clean-openclaw-checkout <full-source-sha>
 ```
+
+All 9 extensions under `gateway/extensions/platform/*` also compile strictly
+(`tsc --noEmit`, zero `@ts-expect-error`) against the emitted
+`@octogee/openclaw-plugin-types` package without a separate OpenClaw checkout.
 
 The selected checkout must have its own installed dependencies and be clean at
 that exact commit. The native tarball packer runs this check before packaging.
