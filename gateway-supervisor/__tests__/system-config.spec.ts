@@ -35,7 +35,9 @@ import {
   systemConfigDir,
   defaultSystemConfigTemplatePath,
 } from "../lib/system-config.js";
-import { systemConfigFingerprint } from "../lib/system-config-watcher.js";
+import { createSystemConfigWatcher, systemConfigFingerprint } from "../lib/system-config-watcher.js";
+import { runSystemConfigWatch } from "../entrypoints/system-config-watch.js";
+import { resolveUserIdentityBoot } from "../entrypoints/user-identity.js";
 import { disableSystemConfigWatch } from "../lib/system-config-watch-state.js";
 import { buildProjectAgents } from "../lib/openclaw-config-users.js";
 import {
@@ -800,6 +802,61 @@ describe("system_config restore", () => {
       brokerMutable.cachedHttpToken = prevCached;
       brokerMutable.ensureHttpToken = prevEnsure;
       brokerMutable.ensureHttpTokenSync = prevEnsureSync;
+    }
+  });
+
+  it("keeps a fresh prelaunch Builder on the published config while boot edits are present", async () => {
+    const slug = "alice";
+    const remote = path.join(dir, "published-system-config.git");
+    const remoteUrl = "http://gitea-http.octogee.svc.cluster.local:3000/alice/system_config.git";
+    execFileSync("git", ["init", "--bare", "--initial-branch=main", remote], { stdio: "pipe" });
+    fs.rmSync(repoDir, { recursive: true });
+    writeJson(templatePath, { agents: { entries: {} } });
+
+    let standby = false;
+    vi.mocked(gitExec).mockImplementation((cwd, args) => {
+      if (standby && args[0] === "push") return null;
+      try {
+        return execFileSync("git", args.map(arg => arg === remoteUrl ? remote : arg),
+          { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+      } catch { return null; }
+    });
+    // The first Builder has already published main. The follow-up Builder has a new home.
+    await restoreSystemConfigForSlug(slug, { openclawDir, templatePath, env: {}, log: () => {} });
+    const accepted = readDurableSystemConfigHeadForSlug(slug, { openclawDir });
+    fs.rmSync(repoDir, { recursive: true });
+    standby = true;
+
+    const configPath = systemConfigPath(openclawDir);
+    const env = {
+      GATEWAY_CLASS: "isolated", GATEWAY_RUNTIME_KIND: "cluster", GATEWAY_ID: "second-builder",
+      API_PUBLIC_URL: "https://api.example.test", OPENCLAW_DIR: openclawDir, OPENCLAW_CONFIG_PATH: configPath,
+    };
+    await expect(resolveUserIdentityBoot({
+      env, now: Date.now, log: () => {},
+      fetchIdentity: async () => ({
+        state: "claimed", gatewayId: env.GATEWAY_ID, ownerUid: "uid-alice", builderSlug: slug,
+        leaseId: "lease-2", generation: 2, bootMode: "prelaunch",
+      }),
+    })).resolves.toMatchObject({ exitCode: 0 });
+
+    await expect(restoreSystemConfigForSlug(slug, { openclawDir, templatePath, env, log: () => {} }))
+      .resolves.toMatchObject({ restored: true, seeded: false });
+    const config = JSON.parse(fs.readFileSync(configPath, "utf8"));
+    config.cron = { ...config.cron, enabled: false };
+    writeJson(configPath, config);
+
+    // Auxiliary startup can flush the watcher while the supervisor is still preparing stores.
+    const createWatcher = vi.fn((options: Parameters<typeof createSystemConfigWatcher>[0]) =>
+      createSystemConfigWatcher({ ...options, watch: () => ({ close() {} }), pollMs: 0 }));
+    runSystemConfigWatch({ env, createWatcher, installSignalHandlers: false });
+    const watcher = createWatcher.mock.results[0]!.value;
+    try {
+      await watcher.flush();
+      expect(ensureBuilderHandoffSystemConfigCommit(slug, openclawDir)).toBe(accepted);
+      expect(readDurableSystemConfigHeadForSlug(slug, { openclawDir })).toBe(accepted);
+    } finally {
+      watcher.close();
     }
   });
 

@@ -1345,7 +1345,8 @@ export function ensureBuilderHandoffSystemConfigCommit(
   if (!acceptedCommit) throw new Error(`durable system config head unavailable for ${slug}`);
   const localCommit = execGit(repoDir, GIT_REV_PARSE_HEAD);
   if (localCommit !== acceptedCommit) {
-    throw new Error(`Builder handoff local system config for ${slug} is not the accepted revision`);
+    const local = localCommit && GIT_SHA_RE.test(localCommit) ? localCommit : "unavailable";
+    throw new Error(`Builder handoff local system config for ${slug} is not the accepted revision (local ${local}, accepted ${acceptedCommit})`);
   }
   return acceptedCommit;
 }
