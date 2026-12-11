@@ -199,21 +199,22 @@ describe("public platform image plan", () => {
 
 describe("public platform image manifest", () => {
   const perPlatform = (names: string[], offset: number) => Object.fromEntries(names.map((name, index) => [name, digest(index + offset)]));
-  const digests = { "linux/amd64": perPlatform(amd64Images, 0), "linux/arm64": perPlatform(images, 7) };
+  const digests = { "linux/amd64": perPlatform(amd64Images, 0) };
 
   it("reads each pushed digest from the bake metadata", () => {
     expect(digestsFromMetadata({ "gateway-edge": { "containerimage.digest": digest(1) } }, ["gateway-edge"])).toEqual({ "gateway-edge": digest(1) });
     expect(() => digestsFromMetadata({}, ["gateway-edge"])).toThrow("No pushed digest for gateway-edge");
   });
 
-  it("joins both platforms into one tagged index per image", () => {
+  it("tags one index per image from its amd64 digest, and publishes no arm64 image", () => {
     const commands = mergeCommands({ registry, sha, digests });
     expect(commands).toHaveLength(amd64Images.length);
     expect(commands[0]).toEqual([
       "buildx", "imagetools", "create", `--tag=${registry}/glm-controller:${sha}`, `--tag=${registry}/glm-controller:aaaaaaa`,
-      `${registry}/glm-controller@${digest(0)}`, `${registry}/glm-controller@${digest(7)}`,
+      `${registry}/glm-controller@${digest(0)}`,
     ]);
-    expect(() => mergeCommands({ registry, sha, digests: { "linux/amd64": digests["linux/amd64"] } })).toThrow("Missing linux/arm64 digests");
+    expect(mergeCommands({ registry, sha, digests: { ...digests, "linux/arm64": perPlatform(images, 7) } })).toEqual(commands);
+    expect(() => mergeCommands({ registry, sha, digests: {} })).toThrow("Missing linux/amd64 digests");
   });
 
   it("indexes the isolated gateway image from its amd64 digest alone", () => {
@@ -230,7 +231,7 @@ describe("public platform image manifest", () => {
     expect(Object.keys(manifest.images)).toEqual(amd64Images);
     expect(manifest.images["vm-bridge"]).toEqual({
       image: `${registry}/vm-bridge@${digest(9)}`, tag: `${registry}/vm-bridge:${sha}`, digest: digest(9),
-      platforms: { "linux/amd64": digest(6), "linux/arm64": digest(12) },
+      platforms: { "linux/amd64": digest(6) },
     });
     expect(manifest.images["octogee-gateway-builder"].platforms).toEqual({ "linux/amd64": digest(5) });
     expect(() => imageManifest({ registry, sha, digests, indexes: {} })).toThrow("No index digest");

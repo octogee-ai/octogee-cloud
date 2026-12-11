@@ -59,6 +59,9 @@ case "$(uname -m)" in
   arm64|aarch64) PLATFORM=linux/arm64 ;;
   *) PLATFORM=linux/amd64 ;;
 esac
+if $PULL && [[ "$PLATFORM" != linux/amd64 ]]; then
+  die "Images are published for linux/amd64 only; on this $PLATFORM host, run up without --pull to build them from the checkout"
+fi
 ISOLATED_SKIPPED=false
 if [[ -z "$IMAGES" ]]; then
   IMAGES="glm-controller,octogee-api,llm-broker,gateway-edge,gateway-router,mattermost-callback-router,octogee-gateway,provisioning-service"

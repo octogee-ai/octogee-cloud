@@ -56,14 +56,10 @@ jobs:
             "$run_id" "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$run_id" "$sha" >> "$GITHUB_STEP_SUMMARY"
 
   trivy:
-    name: Trivy (${{ matrix.arch }})
+    name: Trivy
     needs: source
     runs-on: ubuntu-24.04
     timeout-minutes: 35
-    strategy:
-      fail-fast: false
-      matrix:
-        arch: [amd64, arm64]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -84,15 +80,14 @@ jobs:
       - name: Scan GHCR image digests
         env:
           SOURCE_SHA: ${{ needs.source.outputs.sha }}
-          ARCH: ${{ matrix.arch }}
           TRIVY_CACHE_DIR: ${{ runner.temp }}/trivy-cache
         run: |
           bash scripts/ci/scan-cloud-images.sh "$RUNNER_TEMP/manifest/image-manifest.json" \
-            "$SOURCE_SHA" "linux/$ARCH" "$RUNNER_TEMP/reports"
+            "$SOURCE_SHA" linux/amd64 "$RUNNER_TEMP/reports"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() }}
         with:
-          name: image-security-${{ needs.source.outputs.sha }}-${{ matrix.arch }}-attempt-${{ github.run_attempt }}
+          name: image-security-${{ needs.source.outputs.sha }}-amd64-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/reports/
           if-no-files-found: error
           retention-days: 90
