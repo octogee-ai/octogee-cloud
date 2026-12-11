@@ -99,7 +99,9 @@ stores. Unset any key you want to keep out of this cluster.
 
 ### Use published images
 
-Pulling images is the quickest path. Select the latest `main` commit whose
+Pulling images is the quickest path on an amd64 host. The published images are
+`linux/amd64` only, so on an arm64 host, such as an Apple Silicon Mac, use the
+source build below. Select the latest `main` commit whose
 kind smoke passed, and check that its checkout has Project home’s port-forward
 helper before switching to it.
 
@@ -147,8 +149,8 @@ The script:
 3. creates the kind cluster `octogee` with its own kubeconfig, so your current
    kubectl context does not change. kind reports that it set the context
    `kind-octogee`; it set it only in that kubeconfig;
-4. with `--pull`, copies each published image for your machine's architecture
-   into the local registry, keeping its digest, except `vm-bridge`;
+4. with `--pull`, copies each published `linux/amd64` image into the local
+   registry, keeping its digest, except `vm-bridge`;
 5. without `--pull`, downloads the pinned OpenClaw build, checks its sha256
    against `gateway/openclaw-tarball/current.json`, builds the platform
    images for your machine's architecture with a dedicated BuildKit builder,
@@ -182,7 +184,7 @@ port 18080.
 | Flag | Effect |
 | --- | --- |
 | `--name=<name>` | Name of the cluster and of its state directory. The default is `octogee`. |
-| `--pull` | Copy the images that Build main published for the checkout's commit instead of building them. |
+| `--pull` | Copy the images that Build main published for the checkout's commit instead of building them. On an arm64 host it stops and tells you to build instead. |
 | `--sha=<sha>` | With `--pull`, copy the images published for this full commit SHA. |
 | `--manifest=<file>` | With `--pull`, copy the exact image digests from an extracted Build main manifest. Its SHA must match the selected commit. |
 | `--skip-build` | Reinstall the images from the last build or copy, under that commit. |
@@ -327,7 +329,7 @@ teammate](team-project.md#create-and-share-a-private-project).
 
 On an amd64 host, kind can give a user a gateway of their own. It runs as a
 Kubernetes pod with its own home claim, and has no desktop or computer; those
-need a VM. The isolated gateway image is published for `linux/amd64` only, so
+need a VM. The isolated gateway image builds for `linux/amd64` only, so
 on an arm64 host, such as an Apple Silicon Mac, the install leaves it out and a
 given gateway never starts. `gateway inspect` then shows, as its last error,
 that the isolated gateway image is linux/amd64 only and the cluster has no
@@ -546,16 +548,15 @@ with its cache; remove it with `docker buildx rm octogee-cloud-kind`.
 ## Images from GitHub
 
 The Build main workflow (`.github/workflows/build-main.yml`) builds the same
-images for `linux/amd64` and `linux/arm64` on every push to `main`, together
-with the two that only an install with isolated gateways runs: the VM bridge
-(`vm-bridge`) and the isolated gateway image (`octogee-gateway-builder`).
-The isolated gateway image is `linux/amd64` only. On arm64 clusters, schedule
-it on amd64 nodes. On arm64 laptops, it will not run in kind. The
-workflow pushes every image to `ghcr.io/octogee-ai/octogee-cloud/<image>`,
-tagged with the full and short commit SHA, and keeps an image manifest of every
-digest as a workflow artifact named `image-manifest-<sha>`. The manifest lists
-each image's platforms. A running image build always finishes; a newer push's
-image build waits behind it and replaces any that was already waiting. The
+images for `linux/amd64` on every push to `main`, together with the two that
+only an install with isolated gateways runs: the VM bridge (`vm-bridge`) and
+the isolated gateway image (`octogee-gateway-builder`). It publishes no
+`linux/arm64` images: an arm64 host builds its own from the checkout, without
+the isolated gateway image. The workflow pushes every image to
+`ghcr.io/octogee-ai/octogee-cloud/<image>`, tagged with the full and short
+commit SHA, and keeps an image manifest of every digest as a workflow artifact
+named `image-manifest-<sha>`. A running image build always finishes; a newer
+push's image build waits behind it and replaces any that was already waiting. The
 scans that follow publication do not hold up the next build, and a successful
 Build main run means its images were built, published and scanned. A release adds its
 `vX.Y.Z` tag to each image, attaches the manifest, and publishes the charts
@@ -653,8 +654,8 @@ node scripts/ci/cloud-build.mjs tripwire --registry=localhost:5001/octogee \
 
 ### Verify published images
 
-The Build main workflow records provenance for each multi-platform image and
-each platform digest. To verify an image, use its `image` reference from the
+The Build main workflow records provenance for each image index and its
+`linux/amd64` digest. To verify an image, use its `image` reference from the
 workflow's `image-manifest-<sha>` artifact:
 
 ```bash
@@ -665,7 +666,7 @@ gh attestation verify "oci://$image" --repo octogee-ai/octogee-cloud \
 ```
 
 The `image-security-*` artifacts include the source manifest, one Trivy JSON
-report, and one CycloneDX SBOM per image for the named architecture. Findings
+report, and one CycloneDX SBOM per image. Findings
 are reported in the run summary and do not fail publication. Scanner errors,
 missing digests, or missing reports fail the scan job. The weekly scan reuses
 the latest published Build main manifest from a push to `main` and uses current

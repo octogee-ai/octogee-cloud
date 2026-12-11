@@ -22,25 +22,15 @@ env:
 
 jobs:
   images:
-    name: Images (${{ matrix.platform }})
+    name: Images
     if: github.repository == 'octogee-ai/octogee-cloud' && !inputs.rescan-latest
     concurrency:
-      group: build-main-images-${{ matrix.arch }}-${{ github.event_name == 'push' && 'automatic' || github.run_id }}
-    runs-on: ${{ matrix.runner }}
+      group: build-main-images-${{ github.event_name == 'push' && 'automatic' || github.run_id }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
       contents: read
       packages: write
-    strategy:
-      fail-fast: true
-      matrix:
-        include:
-          - platform: linux/amd64
-            runner: ubuntu-24.04
-            arch: amd64
-          - platform: linux/arm64
-            runner: ubuntu-24.04-arm
-            arch: arm64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -61,29 +51,29 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Build and push by digest
         env:
-          PLATFORM: ${{ matrix.platform }}
+          PLATFORM: linux/amd64
         run: |
           node scripts/ci/cloud-build.mjs plan --registry="$REGISTRY" --sha="$GITHUB_SHA" --platform="$PLATFORM" --cache=gha > "$RUNNER_TEMP/bake.json"
           docker buildx bake --file="$RUNNER_TEMP/bake.json" --metadata-file="$RUNNER_TEMP/metadata.json"
           mkdir -p "$RUNNER_TEMP/digests"
-          node scripts/ci/cloud-build.mjs digests --platform="$PLATFORM" --metadata="$RUNNER_TEMP/metadata.json" > "$RUNNER_TEMP/digests/${{ matrix.arch }}.json"
+          node scripts/ci/cloud-build.mjs digests --platform="$PLATFORM" --metadata="$RUNNER_TEMP/metadata.json" > "$RUNNER_TEMP/digests/amd64.json"
       - name: Check the images carry only platform source
         if: ${{ !inputs.benchmark-tripwire }}
-        run: node scripts/ci/cloud-build.mjs tripwire --registry="$REGISTRY" --digests="$RUNNER_TEMP/digests/${{ matrix.arch }}.json" --root=. --buildkit
+        run: node scripts/ci/cloud-build.mjs tripwire --registry="$REGISTRY" --digests="$RUNNER_TEMP/digests/amd64.json" --root=. --buildkit
       - name: Compare image inspection on the same digests
         if: inputs.benchmark-tripwire
-        run: node scripts/ci/benchmark-image-paths.mjs "$RUNNER_TEMP/digests/${{ matrix.arch }}.json" "$REGISTRY" "$RUNNER_TEMP/inspection"
+        run: node scripts/ci/benchmark-image-paths.mjs "$RUNNER_TEMP/digests/amd64.json" "$REGISTRY" "$RUNNER_TEMP/inspection"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() && inputs.benchmark-tripwire }}
         with:
-          name: image-inspection-${{ matrix.arch }}
+          name: image-inspection-amd64
           path: ${{ runner.temp }}/inspection/
           if-no-files-found: error
           retention-days: 7
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: digests-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digests/${{ matrix.arch }}.json
+          name: digests-amd64
+          path: ${{ runner.temp }}/digests/amd64.json
           if-no-files-found: error
           retention-days: 7
 
@@ -119,7 +109,7 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Tag multi-platform images and write the image manifest
+      - name: Tag images and write the image manifest
         run: |
           node scripts/ci/cloud-build.mjs publish --registry="$REGISTRY" --sha="$GITHUB_SHA" --digests="$RUNNER_TEMP/digests" > "$RUNNER_TEMP/image-manifest.json"
           jq -r '.registry as $registry | .images | to_entries[] |

@@ -9,6 +9,7 @@ import { gatewayBakePlan } from "./gateway-bake.mjs";
 
 export const PLATFORM_IMAGES = ["glm-controller", "octogee-api", "llm-broker", "gateway-edge", "octogee-gateway", "octogee-gateway-builder", "vm-bridge", "provisioning-service", "npm-cache-proxy", "gateway-router", "mattermost-callback-router"];
 export const PLATFORMS = ["linux/amd64", "linux/arm64"];
+export const PUBLISHED_PLATFORMS = ["linux/amd64"];
 export const SOURCE_REPOSITORY = "https://github.com/octogee-ai/octogee-cloud";
 export const CACHE_PREFIX = "octogee-cloud";
 
@@ -172,10 +173,10 @@ export function digestsFromMetadata(metadata, images = PLATFORM_IMAGES) {
 
 export function mergeCommands({ registry, sha, digests }) {
   const platforms = Object.keys(digests);
-  for (const platform of PLATFORMS) if (!platforms.includes(platform)) throw new Error(`Missing ${platform} digests`);
+  for (const platform of PUBLISHED_PLATFORMS) if (!platforms.includes(platform)) throw new Error(`Missing ${platform} digests`);
   return PLATFORM_IMAGES.map(name => [
     "buildx", "imagetools", "create", `--tag=${registry}/${name}:${sha}`, `--tag=${registry}/${name}:${sha.slice(0, 7)}`,
-    ...platformsOf(name).map(platform => {
+    ...PUBLISHED_PLATFORMS.map(platform => {
       const digest = digests[platform][name];
       if (!digest) throw new Error(`Missing ${platform} digest for ${name}`);
       return `${registry}/${name}@${digest}`;
@@ -190,7 +191,7 @@ export function imageManifest({ registry, sha, digests, indexes }) {
       if (!/^sha256:[a-f0-9]{64}$/.test(indexes[name] ?? "")) throw new Error(`No index digest for ${name}`);
       return [name, {
         image: `${registry}/${name}@${indexes[name]}`, tag: `${registry}/${name}:${sha}`, digest: indexes[name],
-        platforms: Object.fromEntries(platformsOf(name).map(platform => [platform, digests[platform][name]])),
+        platforms: Object.fromEntries(PUBLISHED_PLATFORMS.map(platform => [platform, digests[platform][name]])),
       }];
     })),
   };
@@ -200,7 +201,7 @@ export function readDigestDirectory(directory) {
   const digests = {};
   for (const file of readdirSync(directory).filter(entry => entry.endsWith(".json"))) {
     const { platform, images } = JSON.parse(readFileSync(join(directory, file), "utf8"));
-    if (!PLATFORMS.includes(platform) || digests[platform]) throw new Error(`Unexpected digest file ${file}`);
+    if (!PUBLISHED_PLATFORMS.includes(platform) || digests[platform]) throw new Error(`Unexpected digest file ${file}`);
     digests[platform] = images;
   }
   return digests;

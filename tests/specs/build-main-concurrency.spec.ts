@@ -16,7 +16,7 @@ it("lets a running image build or publish finish while only the newest push wait
   for (const name of ["images", "publish"]) expect(jobs[name].concurrency?.["cancel-in-progress"] ?? false).toBe(false);
 });
 
-it("queues each platform's image build apart, and gives every dispatched build its own groups", () => {
-  expect(jobs.images.concurrency?.group).toBe(`build-main-images-\${{ matrix.arch }}-${queue}`);
+it("queues the image build and the publish apart, and gives every dispatched build its own groups", () => {
+  expect(jobs.images.concurrency?.group).toBe(`build-main-images-${queue}`);
   expect(jobs.publish.concurrency?.group).toBe(`build-main-publish-${queue}`);
 });

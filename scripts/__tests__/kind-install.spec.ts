@@ -13,13 +13,11 @@ const AMD64_IMAGES = [...IMAGES, "octogee-gateway-builder"];
 const PUBLISHED = "b".repeat(40);
 const CHECKOUT = "c".repeat(40);
 const AMD64 = `sha256:${"1".repeat(64)}`;
-const ARM64 = `sha256:${"2".repeat(64)}`;
 const INDEX = JSON.stringify({
   schemaVersion: 2,
   mediaType: "application/vnd.oci.image.index.v1+json",
   manifests: [
     { mediaType: "application/vnd.oci.image.manifest.v1+json", digest: AMD64, size: 1, platform: { os: "linux", architecture: "amd64" } },
-    { mediaType: "application/vnd.oci.image.manifest.v1+json", digest: ARM64, size: 1, platform: { os: "linux", architecture: "arm64" } },
   ],
 });
 
@@ -72,7 +70,7 @@ describe("kind-install.sh", () => {
     rmSync(state, { recursive: true, force: true });
   });
 
-  const run = (args: string[], machine = "arm64") => {
+  const run = (args: string[], machine = "x86_64") => {
     host.stub("uname", `echo ${machine}`);
     return host.run(SCRIPT, args, { env: { OCTOGEE_KIND_STATE: state, INDEX, OPENROUTER_API_KEY: "sk-or-kind-test" } });
   };
@@ -87,19 +85,18 @@ describe("kind-install.sh", () => {
     expect(result.stderr).toContain("--pull");
   });
 
-  it("installs the images published for a commit, copying the host platform's manifests instead of building", () => {
+  it("installs the images published for a commit, copying their amd64 manifests instead of building", () => {
     const result = run(["up", "--pull", `--sha=${PUBLISHED}`]);
     expect(result.stderr).not.toContain("kind-install:");
     expect(result.status).toBe(0);
-    expect(result.stdout).toContain("Skipping octogee-gateway-builder: the isolated gateway image is published only for linux/amd64, so isolated gateways will not run on this linux/arm64 host");
-    expect(inspected()).toEqual(IMAGES.map(name => `docker KUBECONFIG=unset buildx imagetools inspect ${REGISTRY}/${name}:${PUBLISHED} --raw`));
-    expect(copies().sort()).toEqual(IMAGES.map(name =>
-      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:bbbbbbb ${REGISTRY}/${name}@${ARM64}`).sort());
+    expect(inspected()).toEqual(AMD64_IMAGES.map(name => `docker KUBECONFIG=unset buildx imagetools inspect ${REGISTRY}/${name}:${PUBLISHED} --raw`));
+    expect(copies().sort()).toEqual(AMD64_IMAGES.map(name =>
+      `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:bbbbbbb ${REGISTRY}/${name}@${AMD64}`).sort());
     expect(host.calls().filter(call => call.includes(" bake "))).toEqual([]);
-    expect(json("digests.json")).toEqual({ platform: "linux/arm64", sha: PUBLISHED, images: Object.fromEntries(IMAGES.map(name => [name, ARM64])) });
+    expect(json("digests.json")).toEqual({ platform: "linux/amd64", sha: PUBLISHED, images: Object.fromEntries(AMD64_IMAGES.map(name => [name, AMD64])) });
     const values = json("images.yaml");
-    expect(values["glm-controller"].image).toEqual({ repository: "localhost:5001/octogee/glm-controller", tag: "bbbbbbb", digest: ARM64 });
-    expect(values["glm-controller"].platformRelease).toMatchObject({ sourceSha: PUBLISHED, gatewayImageTag: `bbbbbbb@${ARM64}` });
+    expect(values["glm-controller"].image).toEqual({ repository: "localhost:5001/octogee/glm-controller", tag: "bbbbbbb", digest: AMD64 });
+    expect(values["glm-controller"].platformRelease).toMatchObject({ sourceSha: PUBLISHED, gatewayImageTag: `bbbbbbb@${AMD64}` });
     expect(values["octogee-api"].replicas).toBeUndefined();
     expect(values).not.toHaveProperty("mattermost");
     expect(values).not.toHaveProperty("npmCacheProxy");
@@ -111,7 +108,7 @@ describe("kind-install.sh", () => {
       registry: REGISTRY,
       sha,
       images: Object.fromEntries(images.map((name, index) => [name, {
-        platforms: { "linux/amd64": `sha256:${(index + 3).toString(16).repeat(64)}`, "linux/arm64": ARM64 },
+        platforms: { "linux/amd64": `sha256:${(index + 3).toString(16).repeat(64)}` },
       }])),
     }));
     return file;
@@ -151,11 +148,11 @@ describe("kind-install.sh", () => {
     expect(json("images.yaml").npmCacheProxy).toEqual({ image: { repository: "localhost:5001/octogee/npm-cache-proxy", tag: "ccccccc", digest: `sha256:${"b".repeat(64)}` } });
   });
 
-  it("refuses the isolated gateway image on an arm64 host before copying any image", () => {
-    const result = run(["up", "--pull", `--sha=${PUBLISHED}`, "--images=glm-controller,octogee-gateway-builder"]);
+  it("refuses to copy published images on an arm64 host, where only a build from the checkout can install", () => {
+    const result = run(["up", "--pull", `--sha=${PUBLISHED}`], "arm64");
     expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("octogee-gateway-builder is not published for linux/arm64");
-    expect(copies()).toEqual([]);
+    expect(result.stderr).toContain("Images are published for linux/amd64 only; on this linux/arm64 host, run up without --pull to build them from the checkout");
+    expect(host.calls().filter(call => call.startsWith("docker ") || call.startsWith("kind "))).toEqual([]);
   });
 
   it("refuses a manifest from another build instead of pulling from tags", () => {
@@ -169,7 +166,7 @@ describe("kind-install.sh", () => {
   it("refuses a manifest missing a selected digest before copying any image", () => {
     const result = run(["up", "--pull", `--manifest=${manifest(CHECKOUT, IMAGES.slice(0, -1))}`]);
     expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain("provisioning-service has no valid linux/arm64 digest");
+    expect(result.stderr).toContain("provisioning-service has no valid linux/amd64 digest");
     expect(inspected()).toEqual([]);
     expect(copies()).toEqual([]);
   });
@@ -195,7 +192,7 @@ describe("kind-install.sh", () => {
   it("runs the LLM broker from its own image", () => {
     expect(run(["up", "--pull", `--sha=${PUBLISHED}`]).status).toBe(0);
     expect(json("images.yaml").llmBroker).toEqual({
-      image: { repository: "localhost:5001/octogee/llm-broker", tag: "bbbbbbb", digest: ARM64 },
+      image: { repository: "localhost:5001/octogee/llm-broker", tag: "bbbbbbb", digest: AMD64 },
     });
   });
 
@@ -205,7 +202,7 @@ describe("kind-install.sh", () => {
     expect(values.provisioningService).toEqual({
       enabled: true,
       replicas: 1,
-      image: { repository: "localhost:5001/octogee/provisioning-service", tag: "bbbbbbb", digest: ARM64 },
+      image: { repository: "localhost:5001/octogee/provisioning-service", tag: "bbbbbbb", digest: AMD64 },
     });
     const callers = { url: "http://provisioning-service.octogee-local.svc.cluster.local:8080" };
     expect(values["glm-controller"].provisioningService).toEqual(callers);
@@ -261,7 +258,7 @@ ${KUBECTL}`);
   });
 
   const upWithoutExportedKey = (env: Record<string, string> = {}) => {
-    host.stub("uname", "echo arm64");
+    host.stub("uname", "echo x86_64");
     return host.run(SCRIPT, ["up", "--pull", `--sha=${PUBLISHED}`], { env: { OCTOGEE_KIND_STATE: state, INDEX, ...env } });
   };
   const startedInstalling = () => host.calls().filter(call =>
@@ -323,7 +320,7 @@ if [[ " $* " == *" exec -i statefulset/postgres -- psql "* ]]; then
 fi
 ${KUBECTL}`);
     const up = (env: Record<string, string> = {}, owner = "") => {
-      host.stub("uname", "echo arm64");
+      host.stub("uname", "echo x86_64");
       return host.run(SCRIPT, ["up", "--pull", `--sha=${PUBLISHED}`], { env: { OCTOGEE_KIND_STATE: state, INDEX, CLUSTERS: "octogee", SQL_DIR: sqlDir, OWNER: owner, ...env } });
     };
     const statements = () => {
