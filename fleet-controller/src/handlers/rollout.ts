@@ -1,5 +1,5 @@
 import { isUnstartedEnvironmentBuilderRollout } from "../operation-queue.js";
-import { immutableImageDigest, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
+import { immutableImageDigest, readVerifiedPausedIsolatedOpenClawBuild, type VerifiedOpenClawBuild } from "../lib/verified-openclaw-build.js";
 import { readGatewayArtifactInStore, readGatewayAuthorizationInStore } from "@octogee/core/gateway-live-release";
 import type { GatewayRootPatch, PlatformStateStore, PlatformStateTransaction } from "@octogee/core/platform-state";
 import { withGatewayRuntimeMutation } from "../lib/gateway-runtime-mutation.js";
@@ -137,10 +137,15 @@ async function canReuseIsolatedBuild(tx: PlatformStateTransaction, gateway: Gate
     gateway.liveRelease === null ? null : readBuild?.(tx, gateway.gatewayId, gateway.liveRelease),
     readGatewayArtifactInStore(tx, gateway.gatewayId, targetRelease),
   ]);
+  const verifiedLive = live ?? (gateway.liveRelease !== null && gateway.desiredStatus === "paused"
+    ? await readVerifiedPausedIsolatedOpenClawBuild(tx, gateway.gatewayId, gateway.liveRelease)
+    : null);
   const targetIsolatedDigest = target?.profileImages
     ? immutableImageDigest(dualReadIsolatedProfileImage(target.profileImages).imageTag) : null;
-  return Boolean(target && live && live.release === gateway.liveRelease && target.openclawSourceSha === live.openclawSourceSha &&
-    immutableImageDigest(target.imageTag) === live.imageDigest && targetIsolatedDigest === live.isolatedImageDigest);
+  return Boolean(target && verifiedLive && verifiedLive.release === gateway.liveRelease &&
+    target.openclawSourceSha === verifiedLive.openclawSourceSha &&
+    immutableImageDigest(target.imageTag) === verifiedLive.imageDigest &&
+    targetIsolatedDigest === verifiedLive.isolatedImageDigest);
 }
 
 export async function closeUnstartedCrossBuildEnvironmentRollout(tx: PlatformStateTransaction, op: Operation, now: number): Promise<boolean> {

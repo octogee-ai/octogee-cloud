@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import type { Request, Router } from "express";
 import { resolveImmutableGatewayRelease, type CentralReleaseAuthority } from "@octogee/core/artifact-registry";
 import { createAdminFleetMutationRunner, respondToAdminFleetMutationError } from "@octogee/core/admin-fleet-router";
-import { builderHasActiveEnvironmentRollout, builderHasDurableReleaseSelection, builderHasPreparedRebuildDestination, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableRebuildPreparationExpired, readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
+import { builderHasActiveEnvironmentRollout, builderHasDurableReleaseSelection, builderHasPreparedRebuildDestination, durableRebuildAllowsSourceHome, durableRebuildCandidateRuntime, durableRebuildPreparationExpired, durableRebuildSourceLeaseMatches, readDurableRebuildCandidateHome } from "@octogee/core/durable-user-rebuild";
 import { initialGatewayReleaseDocuments, readGatewayArtifactInStore, writeInitialGatewayReleaseInTransaction } from "@octogee/core/gateway-live-release";
 import { hasComputerShape, operatorIsolatedGatewayConfig } from "@octogee/core/operator-isolated-gateway";
 import { admitAdminDryRunMarker } from "@octogee/core/admin-dry-run";
@@ -236,15 +236,24 @@ async function readOwnerRebuildSource(deps: AdminDurableRebuildDeps, uid: string
   });
 }
 
+function requiresActiveBuilderLease(input: { ownerRequested?: true; environmentBuilderRollout?: true }): boolean {
+  return input.ownerRequested === true || input.environmentBuilderRollout === true;
+}
+
 async function readSourceIdentity(tx: PlatformStateTransaction, user: PlatformUserRecord, assignment: GatewayAssignment,
-  gateway: { source: GatewayRoot | null; runtime: FleetRegistryRecord | null }, now: number) {
-  const { source, runtime } = gateway;
+  gateway: { source: GatewayRoot | null; runtime: FleetRegistryRecord | null; requireActiveLease?: boolean }, now: number) {
+  const { source, runtime, requireActiveLease = false } = gateway;
   if (source?.desiredStatus !== "running" || source.retirementClaim || source.runtimeRestartFence) {
     throw new RebuildRequestError(409, "Source gateway changed before destination preparation");
   }
   if (source.gatewayClass === "isolated") {
     const sourceInstanceId = nativeSourceInstance(source, runtime, user.uid);
     if (!sourceInstanceId) throw new RebuildRequestError(409, "A running persistent Builder VM is required for a planned rebuild");
+    if (!durableRebuildSourceLeaseMatches({
+      lease: user.activationLease, fromGatewayId: assignment.gatewayId, isSharedSource: false, requireActiveLease,
+    })) {
+      throw new RebuildRequestError(409, "The Builder source has an active or conflicting activation lease");
+    }
     if (!durableRebuildAllowsSourceHome(user, assignment.gatewayId)) {
       throw new RebuildRequestError(409, "The native source has unsettled or changed home preparation custody");
     }
@@ -381,7 +390,8 @@ async function prepareCandidate(deps: AdminDurableRebuildDeps,
     const { gatewayId: sourceGatewayId, epoch: sourceAssignmentEpoch } = assignment;
     const [source, sourceRuntime] = await Promise.all([tx.gateways.roots.get(sourceGatewayId), tx.fleetRegistry.get(sourceGatewayId)]);
     await verifyScopedPreparationSource(tx, request, { user, assignment, source }, (deps.now ?? Date.now)());
-    const identity = await readSourceIdentity(tx, user, assignment, { source, runtime: sourceRuntime }, (deps.now ?? Date.now)());
+    const identity = await readSourceIdentity(tx, user, assignment,
+      { source, runtime: sourceRuntime, requireActiveLease: requiresActiveBuilderLease(request) }, (deps.now ?? Date.now)());
     if (wakeLease && !identity.sourcePodUid) throw new RebuildRequestError(409, "Pinned wake requires a Shared source");
     if (wakeLease) assertWakeLease(user, wakeLease);
     const sizingKey = identity.sourcePodUid ? request.sizingProfile : source?.sizingProfile;
@@ -469,7 +479,8 @@ async function readScope(transaction: PlatformStateTransaction, selected: Select
     transaction.gateways.roots.get(fromGatewayId), transaction.fleetRegistry.get(fromGatewayId),
   ]);
   const ownerBuild = await readScopedOwnerBuild(transaction, selected, { user, assignment: sourceAssignment, source }, now);
-  const sourceIdentity = await readSourceIdentity(transaction, user, sourceAssignment, { source, runtime: sourceRuntime }, now);
+  const sourceIdentity = await readSourceIdentity(transaction, user, sourceAssignment,
+    { source, runtime: sourceRuntime, requireActiveLease: requiresActiveBuilderLease(selected) }, now);
   const { release: installedRelease, instanceId } = heldTarget(target, targetRuntime, targetEmpty, { uid, slug, sourceInstanceId: sourceIdentity.sourceInstanceId });
   if (user.activationLease && !candidateAllocationMatches(target, user.activationLease)) {
     throw new RebuildRequestError(409, "The prepared destination belongs to a different activation lease");

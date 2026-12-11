@@ -3,6 +3,7 @@ import {
   gatewayDeploymentIntentFingerprint,
   fleetControllerMayMarkGatewayLive,
   deploymentIntentFingerprintForComparison,
+  deploymentIntentMatchesWithReplicas,
   gatewayReleaseAuthorizesChartDrift,
   gatewayUpsertOptsFromRelease,
   markLiveRuntimePatch,
@@ -569,6 +570,59 @@ describe("gatewayUpsertOptsFromRelease", () => {
       observedDeploymentIntentFingerprint: undefined,
       applyChartDrift: false,
     })).toBe(desired.deploymentIntentFingerprint);
+  });
+
+  it("matches paused or running VM intent across ambient chart drift only when non-replica intent is unchanged", () => {
+    const gw = gateway({ gatewayClass: "isolated", imageProfile: "isolated", sizingTier: "m", ownerUid: "u1", builderSlug: "alice" });
+    const paused = gatewayUpsertOptsFromRelease({
+      namespace: "octogee",
+      gateway: gw,
+      artifact: artifact(),
+      replicas: 0,
+      chartPath: "/charts/octogee-gateway",
+      chartFingerprint: "chart-pre-wave1",
+    });
+    const waking = gatewayUpsertOptsFromRelease({
+      namespace: "octogee",
+      gateway: gw,
+      artifact: artifact(),
+      replicas: 1,
+      chartPath: "/charts/octogee-gateway",
+      chartFingerprint: "chart-wave1",
+    });
+    const resized = gatewayUpsertOptsFromRelease({
+      namespace: "octogee",
+      gateway: { ...gw, sizingTier: "l" },
+      artifact: artifact(),
+      replicas: 1,
+      chartPath: "/charts/octogee-gateway",
+      chartFingerprint: "chart-wave1",
+    });
+
+    expect(deploymentIntentMatchesWithReplicas({
+      desired: waking,
+      observedChartFingerprint: "chart-pre-wave1",
+      observedDeploymentIntentFingerprint: paused.deploymentIntentFingerprint,
+      replicas: 0,
+    })).toBe(true);
+    expect(deploymentIntentMatchesWithReplicas({
+      desired: waking,
+      observedChartFingerprint: "chart-pre-wave1",
+      observedDeploymentIntentFingerprint: paused.deploymentIntentFingerprint,
+      replicas: 1,
+    })).toBe(false);
+    expect(deploymentIntentMatchesWithReplicas({
+      desired: resized,
+      observedChartFingerprint: "chart-pre-wave1",
+      observedDeploymentIntentFingerprint: paused.deploymentIntentFingerprint,
+      replicas: 0,
+    })).toBe(false);
+    expect(deploymentIntentMatchesWithReplicas({
+      desired: waking,
+      observedChartFingerprint: "chart-pre-wave1",
+      observedDeploymentIntentFingerprint: undefined,
+      replicas: 0,
+    })).toBe(false);
   });
 
   it("resolves user access from the owner", () => {

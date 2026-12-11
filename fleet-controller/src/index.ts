@@ -115,6 +115,7 @@ import {
   gatewayUpsertOptsFromRelease,
   markLiveRuntimePatch,
   deploymentIntentFingerprintForComparison,
+  deploymentIntentMatchesWithReplicas,
   planGatewayConvergence,
   provisioningRuntimeDoc,
   requiresSurgeUserMigration,
@@ -983,6 +984,7 @@ interface GatewayConvergencePassDeps {
   retirementUninstallPolicy?: GatewayRetirementUninstallPolicy;
   assertVmPauseNotPending?: (gatewayId: string, ownerUid?: string) => void;
   pauseVm?: (gatewayId: string, ownerUid?: string) => Promise<void>;
+  resumeVm?: VmGatewayRuntime["resumeVm"];
   helm: HelmRunner;
   kubeOps: KubeOps;
   chartFingerprint: string;
@@ -1388,7 +1390,9 @@ async function convergeAvailableGateway(
     desiredOpts,
     action: initialAction,
   });
-  await applyGatewayConvergenceAction(passDeps, { gateway, artifact, runtime, desiredOpts, helmObserved, liveAdmission, action });
+  await applyGatewayConvergenceAction(passDeps, {
+    gateway, artifact, runtime, desiredOpts, helmObserved, desiredDeploymentIntentFingerprint, liveAdmission, action,
+  });
 }
 
 async function applyGatewayConvergenceAction(
@@ -1399,6 +1403,7 @@ async function applyGatewayConvergenceAction(
     runtime: ConvergingGatewayRuntime | undefined;
     desiredOpts: GatewayUpsertOpts | null;
     helmObserved: ObservedHelmInstance | null;
+    desiredDeploymentIntentFingerprint: string | undefined;
     liveAdmission: Awaited<ReturnType<typeof beginLiveStandbyAdmission>>;
     action: GatewayConvergenceAction;
   },
@@ -1408,12 +1413,7 @@ async function applyGatewayConvergenceAction(
     case "steady":
       return;
     case "hold-unreleased-chart":
-      if (passDeps.pauseVm && observedVmNeedsPause(input)) {
-        if (await gatewayRuntimeMutationAllowed(passDeps.store, gateway.gatewayId)) {
-          await passDeps.pauseVm(gateway.gatewayId, gateway.ownerUid ?? undefined);
-        }
-        return;
-      }
+      if (await handleUnreleasedChartVmLifecycle(passDeps, input)) return;
       throw new Error(action.error);
     case "hold-missing-release":
       throw new Error(action.error);
@@ -1441,6 +1441,36 @@ async function applyGatewayConvergenceAction(
   }
 }
 
+async function handleUnreleasedChartVmLifecycle(
+  passDeps: GatewayConvergencePassDeps,
+  input: {
+    gateway: DurableGateway;
+    artifact: ReleasePayload | null;
+    runtime: ConvergingGatewayRuntime | undefined;
+    desiredOpts: GatewayUpsertOpts | null;
+    helmObserved: ObservedHelmInstance | null;
+    desiredDeploymentIntentFingerprint: string | undefined;
+  },
+): Promise<boolean> {
+  if (passDeps.pauseVm && observedVmNeedsPause(input)) {
+    if (await gatewayRuntimeMutationAllowed(passDeps.store, input.gateway.gatewayId)) {
+      await passDeps.pauseVm(input.gateway.gatewayId, input.gateway.ownerUid ?? undefined);
+    }
+    return true;
+  }
+  if (observedVmAlreadyPaused(input)) return true;
+  if (passDeps.resumeVm && observedVmNeedsResume(input)) {
+    await resumeGatewayVm(passDeps, {
+      gateway: input.gateway,
+      artifact: input.artifact,
+      desiredOpts: input.desiredOpts,
+      deploymentIntentFingerprint: input.desiredDeploymentIntentFingerprint,
+    });
+    return true;
+  }
+  return false;
+}
+
 function observedVmNeedsPause(input: {
   gateway: DurableGateway;
   runtime: ConvergingGatewayRuntime | undefined;
@@ -1448,6 +1478,93 @@ function observedVmNeedsPause(input: {
 }): boolean {
   return input.gateway.desiredStatus === "paused" &&
     input.runtime?.runtime === "gce-vm" && input.helmObserved?.replicas === 1;
+}
+
+function observedVmMatchesPinnedIntent(input: {
+  gateway: DurableGateway;
+  artifact: ReleasePayload | null;
+  desiredOpts: GatewayUpsertOpts | null;
+  helmObserved: ObservedHelmInstance | null;
+}, allowedReplicas: readonly number[]): boolean {
+  const { gateway, artifact, desiredOpts, helmObserved } = input;
+  if (!artifact || !desiredOpts || !helmObserved) return false;
+  const image = gatewayImageFor(gateway, artifact);
+  if (helmObserved.imageRepository !== image.imageRepository || helmObserved.imageTag !== image.imageTag) {
+    return false;
+  }
+  return allowedReplicas.some((replicas) => deploymentIntentMatchesWithReplicas({
+    desired: desiredOpts,
+    observedChartFingerprint: helmObserved.chartFingerprint,
+    observedDeploymentIntentFingerprint: helmObserved.deploymentIntentFingerprint ?? undefined,
+    replicas,
+  }));
+}
+
+function observedVmAlreadyPaused(input: {
+  gateway: DurableGateway;
+  artifact: ReleasePayload | null;
+  runtime: ConvergingGatewayRuntime | undefined;
+  desiredOpts: GatewayUpsertOpts | null;
+  helmObserved: ObservedHelmInstance | null;
+}): boolean {
+  return input.gateway.desiredStatus === "paused" &&
+    input.runtime?.runtime === "gce-vm" &&
+    input.helmObserved?.replicas === 0 &&
+    observedVmMatchesPinnedIntent(input, [0, 1]);
+}
+
+function observedVmNeedsResume(input: {
+  gateway: DurableGateway;
+  artifact: ReleasePayload | null;
+  runtime: ConvergingGatewayRuntime | undefined;
+  desiredOpts: GatewayUpsertOpts | null;
+  helmObserved: ObservedHelmInstance | null;
+}): boolean {
+  return input.gateway.desiredStatus === "running" &&
+    input.runtime?.runtime === "gce-vm" &&
+    input.helmObserved?.replicas === 0 &&
+    observedVmMatchesPinnedIntent(input, [0, 1]);
+}
+
+async function resumeGatewayVm(
+  passDeps: GatewayConvergencePassDeps,
+  input: {
+    gateway: DurableGateway;
+    artifact: ReleasePayload | null;
+    desiredOpts: GatewayUpsertOpts | null;
+    deploymentIntentFingerprint: string | undefined;
+  },
+): Promise<void> {
+  const { store, log, resumeVm } = passDeps;
+  const { gateway, artifact, desiredOpts, deploymentIntentFingerprint } = input;
+  if (!resumeVm || !artifact || !desiredOpts) return;
+  if (!(await gatewayRuntimeMutationAllowed(store, gateway.gatewayId))) return;
+  if (gateway.gatewayClass === "isolated") {
+    await assertIsolatedRuntimeStorage({ store, runtime: "gce-vm", ownerUid: gateway.ownerUid });
+  }
+  log(
+    `[converge-gateway] ${gateway.gatewayId} resuming parked VM on release ${gateway.desiredRelease} ` +
+      `(${desiredOpts.imageTag}) without applying unreleased chart drift`,
+  );
+  await store.transaction({ label: "converge-gateway.resume-vm-runtime" }, async (transaction) => {
+    const current = await transaction.fleetRegistry.get(gateway.gatewayId);
+    if (!current) throw new MissingRecordError({ aggregate: "fleet-registry", key: gateway.gatewayId });
+    const { docKind: _docKind, gatewayId: _gatewayId, createdAt: _createdAt, ...runtimePatch } = provisioningRuntimeDoc({
+      gateway,
+      artifact,
+      existing: current,
+      now: Date.now(),
+    });
+    await transaction.fleetRegistry.patch(gateway.gatewayId, runtimePatch, { revision: current.revision });
+  });
+  if (!(await gatewayRuntimeMutationAllowed(store, gateway.gatewayId))) return;
+  await resumeVm({
+    gatewayId: gateway.gatewayId,
+    imageRepository: desiredOpts.imageRepository,
+    imageTag: desiredOpts.imageTag,
+    ownerUid: gateway.ownerUid ?? undefined,
+    deploymentIntentFingerprint,
+  });
 }
 
 function readPendingGatewayArtifact(store: PlatformStateStore, gateway: DurableGateway, artifact: ReleasePayload | null) {
@@ -2886,6 +3003,7 @@ async function createControllerRuntime(
       store,
       assertVmPauseNotPending: vmRuntime?.assertVmPauseNotPending,
       pauseVm: vmRuntime?.pauseVm,
+      resumeVm: vmRuntime?.resumeVm,
       helm,
       kubeOps,
       chartFingerprint,

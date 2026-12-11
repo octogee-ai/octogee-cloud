@@ -321,6 +321,61 @@ describe("planned durable rebuild transaction", () => {
     expect(await h.store.gateways.assignments.get(toGatewayId, uid)).toBeNull();
   });
 
+  it.each(["parked", "failed"] as const)(
+    "completes an operator Builder rebuild end-to-end when the user has a settled %s activation lease on an operator-placed Builder",
+    async (leaseStatus) => {
+      const h = await fixture();
+      const source = (await h.store.gateways.roots.get(fromGatewayId))!;
+      await h.store.gateways.roots.patch(fromGatewayId, {
+        allocation: { ...source.allocation!, leaseId: "operator-11111111-1111-4111-8111-111111111111", generation: 1 },
+      });
+      await h.store.users.records.setActivationLease(uid, {
+        leaseId: "one", generation: 5, status: leaseStatus, targetGatewayId: "older-retired-gw", entitlementTier: "pro",
+      }, { leaseId: "one", generation: 5, status: ["active"] });
+
+      await h.quiesce();
+      await h.save();
+      await reserveDurableRebuild(h.store, h.input, writers.source, now + 1);
+      const op = (await h.store.journal.operations.get(operationId))!;
+      const intent = op.restoreAttempt!;
+      await h.store.journal.operations.patch(operationId, { restoreAttempt: {
+        ...intent, freshRuntimeStoreReceipt: { boundAt: now + 2, anchors: [{ storeId: "fresh" }] },
+      } });
+      await acknowledgeUserRestore({ store: h.store, now: () => new Date(now + 3) }, {
+        uid, slug, gatewayId: toGatewayId, fromGatewayId, assignmentEpoch: sourceEpoch + 1, operationId,
+        claimStartedAt: h.input.claimStartedAt, attemptId: intent.attemptId as string,
+      });
+      const user = await h.store.users.records.get(uid);
+      expect(user?.gateway?.gatewayId).toBe(toGatewayId);
+      expect(user?.home.homeDisk).toEqual(candidateHome);
+      expect(user?.activationLease).toMatchObject({ leaseId: "one", generation: 5, status: leaseStatus, targetGatewayId: toGatewayId });
+      await recordDurableRebuildTargetProgress(h.store, h.input, "scheduler-activated", now + 4);
+      await recordDurableRebuildTargetProgress(h.store, h.input, "serving", now + 5);
+    },
+  );
+
+  it.each([
+    ["returning", { leaseId: "one", generation: 5, status: "returning" as const, targetGatewayId: fromGatewayId }],
+    ["activating", { leaseId: "one", generation: 5, status: "activating" as const, targetGatewayId: fromGatewayId }],
+    ["requested", { leaseId: "one", generation: 5, status: "requested" as const, targetGatewayId: fromGatewayId }],
+    ["active-other-gateway", { leaseId: "one", generation: 5, status: "active" as const, targetGatewayId: "other-gw" }],
+    ["active-with-return-op", { leaseId: "one", generation: 5, status: "active" as const, targetGatewayId: fromGatewayId, returnOperationId: "ret-1" }],
+  ])("still rejects an operator Builder rebuild when the activation lease is %s", async (_name, lease) => {
+    const h = await fixture();
+    await h.store.users.records.setActivationLease(uid, lease, { leaseId: "one", generation: 5, status: ["active"] });
+    await expect(h.quiesce()).rejects.toThrow("source activation ownership changed");
+  });
+
+  it("still requires an active activation lease for owner-requested Builder rebuilds", async () => {
+    const h = await fixture();
+    const op = (await h.store.journal.operations.get(operationId))!;
+    await h.store.journal.operations.patch(operationId, { input: { ...op.input, ownerRequested: true } });
+    await h.store.users.records.setActivationLease(uid, {
+      leaseId: "one", generation: 5, status: "parked", targetGatewayId: fromGatewayId,
+    }, { leaseId: "one", generation: 5, status: ["active"] });
+    await expect(h.quiesce()).rejects.toThrow("source activation ownership changed");
+  });
+
   it("rejects verified restore acknowledgement if activation ownership changed while the destination was held", async () => {
     const h = await fixture();
     await h.quiesce();
@@ -1137,6 +1192,44 @@ describe("parked isolated durable rebuild rollback", () => {
       source: "migrate-user", epoch: sourceEpoch + 5, updatedByOperationId: "foreign", createdAt: now, updatedAt: now });
     await expect(ambiguous.request()).rejects.toThrow(DurableRebuildRollbackRefused);
   });
+
+  it.each(["parked", "failed"] as const)(
+    "allows operator rollback to arm and complete under a settled %s lease, while rejecting owner-requested or environment rollback",
+    async (leaseStatus) => {
+      const h = await parked();
+      await h.store.users.records.setActivationLease(uid, {
+        leaseId: "one", generation: 5, status: leaseStatus, targetGatewayId: "older-gw",
+      }, { leaseId: "one", generation: 5, status: ["active"] });
+
+      // Owner-requested and environment-rollout rollbacks still reject settled non-active leases.
+      for (const scopedField of [{ ownerRequested: true }, { environmentBuilderRollout: true }]) {
+        const currentOp = (await h.store.journal.operations.get(operationId))!;
+        await h.store.journal.operations.patch(operationId, { input: { ...currentOp.input, ...scopedField } });
+        await expect(h.request()).rejects.toThrow(DurableRebuildRollbackRefused);
+        await h.store.journal.operations.patch(operationId, { input: currentOp.input });
+      }
+
+      const plan = await h.request();
+      await h.request({ ...plan, actor: "test-admin", reason: "recover operator source", auditId: "approval-settled" });
+      await h.store.transaction({ label: "reclaim settled rollback" }, async tx =>
+        assertDurableRebuildRollbackClaimable(tx, (await tx.journal.operations.get(operationId))!));
+      const claim = h.parkedAt + 12;
+      await h.store.journal.operations.patch(operationId, { status: "running", startedAt: claim });
+      const terminated = { instanceId: writers.target.instanceId, status: "TERMINATED" as const,
+        bootDiskId: "4", homeDiskId: "3", observedAt: claim + 1 };
+      await advanceDurableRebuildRollback(h.store, {
+        operationId, claimStartedAt: claim, observedPhase: "armed", now: claim + 2, targetExclusion: terminated,
+      });
+      for (const phase of ["target-excluded", "scheduler-resumed", "ingress-resumed"] as const) {
+        await advanceDurableRebuildRollback(h.store, { operationId, claimStartedAt: claim, observedPhase: phase, now: claim + 10 });
+      }
+      expect(await h.store.users.records.get(uid)).toMatchObject({
+        gateway: { gatewayId: fromGatewayId },
+        fences: {},
+        activationLease: { leaseId: "one", generation: 5, status: leaseStatus, targetGatewayId: "older-gw" },
+      });
+    },
+  );
 });
 
 describe("parked automatic Shared rebuild retarget", () => {

@@ -290,6 +290,21 @@ export function deploymentIntentFingerprintForComparison(input: {
   });
 }
 
+export function deploymentIntentMatchesWithReplicas(input: {
+  desired: GatewayUpsertOpts;
+  observedChartFingerprint: string | undefined;
+  observedDeploymentIntentFingerprint: string | undefined;
+  replicas: number;
+}): boolean {
+  if (!input.observedDeploymentIntentFingerprint || !input.observedChartFingerprint) return false;
+  return input.observedDeploymentIntentFingerprint === gatewayDeploymentIntentFingerprint({
+    ...input.desired,
+    replicas: input.replicas,
+    chartFingerprint: input.observedChartFingerprint,
+    deploymentIntentFingerprint: undefined,
+  });
+}
+
 // Tenant identity (KSA, secrets, GATEWAY_ID) and every resource name key off
 // the bare gatewayId — the chart's revisionId value defaults to it.
 export function gatewayUpsertOptsFromRelease(input: {

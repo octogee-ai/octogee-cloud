@@ -360,7 +360,7 @@ function requireSourcePlacement(state: RebuildState, input: DurableRebuildReques
   ].every(Boolean) || hasForeignSourceFence(state, input)) {
     throw new Error("durable rebuild source placement changed");
   }
-  if (!sourceLeaseMatches(user, input) || !targetLeaseMatches(state.target, user)) {
+  if (!sourceLeaseMatches(user, input, op) || !targetLeaseMatches(state.target, user)) {
     throw new Error("durable rebuild source activation ownership changed");
   }
   return sourceAssignment;
@@ -379,15 +379,42 @@ function hasForeignSourceFence(state: RebuildState, input: DurableRebuildRequest
   return unsettledUserFences(state.user.fences).some(name => name !== "migration" &&
     (name !== "computerRecovery" || !state.saved || state.user.fences.computerRecovery?.operationId !== input.operationId));
 }
-function sourceLeaseMatches(user: RebuildUser, input: DurableRebuildRequest): boolean {
-  const lease = user.activationLease;
-  if (input.wakeLease) {
-    return lease?.leaseId === input.wakeLease.leaseId && lease.generation === input.wakeLease.generation && lease.status === "requested";
-  }
-  if (!lease) return true;
-  if (!input.sourcePodUid) return lease.status === "active" && lease.targetGatewayId === input.fromGatewayId;
+function activeSourceLeaseMatches(lease: RebuildUser["activationLease"], fromGatewayId: string): boolean {
+  return lease?.status === "active" && lease.targetGatewayId === fromGatewayId && lease.returnOperationId === undefined;
+}
+
+function sharedSourceLeaseMatches(lease: NonNullable<RebuildUser["activationLease"]>, toGatewayId: string | undefined): boolean {
   return lease.status === "parked" || lease.status === "requested" ||
-    (lease.status === "provisioning" && lease.targetGatewayId === input.toGatewayId);
+    (lease.status === "provisioning" && toGatewayId !== undefined && lease.targetGatewayId === toGatewayId);
+}
+
+export function durableRebuildSourceLeaseMatches(input: {
+  lease: RebuildUser["activationLease"];
+  fromGatewayId: string;
+  toGatewayId?: string;
+  isSharedSource: boolean;
+  wakeLease?: DurableRebuildRequest["wakeLease"];
+  requireActiveLease?: boolean;
+}): boolean {
+  const { lease, fromGatewayId, toGatewayId, isSharedSource, wakeLease, requireActiveLease } = input;
+  if (wakeLease) {
+    return lease?.leaseId === wakeLease.leaseId && lease.generation === wakeLease.generation && lease.status === "requested";
+  }
+  if (requireActiveLease) return activeSourceLeaseMatches(lease, fromGatewayId);
+  if (!lease) return true;
+  if (isSharedSource) return sharedSourceLeaseMatches(lease, toGatewayId);
+  return activeSourceLeaseMatches(lease, fromGatewayId) || lease.status === "parked" || lease.status === "failed";
+}
+
+function sourceLeaseMatches(user: RebuildUser, input: DurableRebuildRequest, op: Pick<OperationRecord, "input">): boolean {
+  return durableRebuildSourceLeaseMatches({
+    lease: user.activationLease,
+    fromGatewayId: input.fromGatewayId,
+    toGatewayId: input.toGatewayId,
+    isSharedSource: input.sourcePodUid !== undefined,
+    wakeLease: input.wakeLease,
+    requireActiveLease: op.input.ownerRequested === true || op.input.environmentBuilderRollout === true,
+  });
 }
 
 function targetLeaseMatches(target: GatewayRoot, user: RebuildUser): boolean {
@@ -1471,7 +1498,7 @@ async function readParkedIsolatedRollback(tx: PlatformStateTransaction, op: Stor
   requireRollback([
     assignments.length === 2, isOwnQuiesce(state, input), savedExclusionMatches(state, input, sourceWriter, schedule),
     unsettledUserFences(user.fences).every(name => ["migration", "restoreFence", "computerRecovery"].includes(name)),
-    sourceLeaseMatches(user, input), targetLeaseMatches(target, user),
+    sourceLeaseMatches(user, input, op), targetLeaseMatches(target, user),
   ].every(Boolean), "Rollback source, destination or lease ownership changed");
   const fence = user.fences.restoreFence;
   requireRollback(fence && isDeepStrictEqual(fence, intent), "Rollback target does not own its exact dispatched restore");
@@ -1589,9 +1616,9 @@ function assertRollbackRoots(source: GatewayRoot, target: GatewayRoot, input: Du
 }
 
 function assertRollbackOwner(user: RebuildUser, target: GatewayRoot, scope: {
-  receipt: DurableRebuildRollbackReceipt; input: DurableRebuildRequest; sourceVm: DurableRebuildVm;
+  op: Pick<OperationRecord, "input">; receipt: DurableRebuildRollbackReceipt; input: DurableRebuildRequest; sourceVm: DurableRebuildVm;
 }) {
-  const { receipt, input, sourceVm } = scope;
+  const { op, receipt, input, sourceVm } = scope;
   const { migration, computerRecovery, restoreFence } = user.fences;
   const ownRecovery = [
     migration?.operationId === input.operationId, computerRecovery?.operationId === input.operationId,
@@ -1600,7 +1627,7 @@ function assertRollbackOwner(user: RebuildUser, target: GatewayRoot, scope: {
   ].every(Boolean);
   requireRollback([
     user.slug === input.slug, user.gateway?.gatewayId === input.fromGatewayId, user.openclaw.status === "complete",
-    user.openclaw.managedBy !== "operator", sourceLeaseMatches(user, input), targetLeaseMatches(target, user),
+    user.openclaw.managedBy !== "operator", sourceLeaseMatches(user, input, op), targetLeaseMatches(target, user),
     accountAllowsInteractiveAccess({ accountLifecycle: user.accountLifecycle ?? undefined }), !restoreFence,
     receipt.phase === "complete" ? !computerRecovery && !migration : ownRecovery,
     unsettledUserFences(user.fences).every(name => name === "migration" || name === "computerRecovery"),
@@ -1643,7 +1670,7 @@ async function readDurableRebuildRollbackState(tx: PlatformStateTransaction, op:
     "Durable rebuild rollback target physical exclusion receipt changed");
   assertRollbackAssignments(assignments, receipt, input, sourceAssignment, targetAssignment);
   assertRollbackRoots(source, target, input, receipt);
-  assertRollbackOwner(user, target, { receipt, input, sourceVm });
+  assertRollbackOwner(user, target, { op, receipt, input, sourceVm });
   const schedule = parseScheduleCheckpoint(transfer?.nativeExport?.snapshot);
   requireRollback([
     candidateCustodyMatches(candidate, user, originalHome, input, op), durableRebuildAllowsSourceHome(user, source.gatewayId),

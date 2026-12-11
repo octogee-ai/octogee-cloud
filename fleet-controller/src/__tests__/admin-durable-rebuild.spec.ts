@@ -757,4 +757,98 @@ describe("prepared Builder candidate lifetime", () => {
     expect((await store.gateways.roots.get(to))?.desiredStatus).toBe(confirmed ? "running" : "retired");
     expect(await store.gateways.assignments.get(from, uid)).toMatchObject({ state: "serving", epoch: 4 });
   });
+
+  it("aligns prepare, preview, and confirm lease checks with durable rebuild execution for operator-placed Builders", async () => {
+    const { store, call } = fixture(evidence, false, false, false);
+    const sourceRoot = (await store.gateways.roots.get(from))!;
+    await store.gateways.roots.patch(from, {
+      allocation: { ...sourceRoot.allocation!, leaseId: "operator-11111111-1111-4111-8111-111111111111", generation: 1 },
+    });
+
+    // In-flight or conflicting activation leases are rejected up front instead of failing transiently after confirm.
+    let expectedFence: { leaseId: string | null; generation: number | null } = { leaseId: null, generation: null };
+    for (const badLease of [
+      { leaseId: "lease-x", generation: 3, status: "returning" as const, targetGatewayId: from },
+      { leaseId: "lease-x", generation: 3, status: "requested" as const, targetGatewayId: from },
+      { leaseId: "lease-x", generation: 3, status: "active" as const, targetGatewayId: "other-builder" },
+    ]) {
+      await store.users.records.setActivationLease(uid, badLease, expectedFence);
+      expectedFence = { leaseId: badLease.leaseId, generation: badLease.generation };
+      const res = await call("prepare", { sourceSha: manifest.sourceSha, manifestDigest: selection.manifestDigest }).expect(409);
+      expect(res.body.error).toContain("activation lease");
+    }
+
+    // Settled parked lease on an operator-placed Builder succeeds through prepare -> preview -> confirm.
+    await store.users.records.setActivationLease(uid, {
+      leaseId: "lease-x", generation: 3, status: "parked", targetGatewayId: "older-builder",
+    }, expectedFence);
+    const prepared = await call("prepare", { sourceSha: manifest.sourceSha, manifestDigest: selection.manifestDigest }).expect(202);
+    const targetId = prepared.body.toGatewayId as string;
+    const targetRoot = (await store.gateways.roots.get(targetId))!;
+    expect(targetRoot.allocation).toMatchObject({ leaseId: "lease-x", generation: 3 });
+
+    // Simulate the prepared VM booting held so preview and confirm can run against it.
+    await store.gateways.roots.patch(targetId, { liveRelease: 1 });
+    const targetRuntime = (await store.fleetRegistry.get(targetId))!;
+    const builderDigest = manifest.surfaces.gateway["octogee-gateway-builder"];
+    const edgeDigest = manifest.surfaces.gateway["gateway-edge"];
+    const tag = `${manifest.sourceSha.slice(0, 7)}-oc${manifest.openclawVersion}`;
+    const now = Date.now();
+    await store.fleetRegistry.patch(targetId, {
+      vm: {
+        status: "RUNNING", instanceId: "333", instanceName: targetId, zone: "us-central1-a",
+        internalIp: "192.0.2.20", startedAt: now - 500, provisioningModel: "STANDARD", stopReason: null, updatedAt: now,
+      },
+      heartbeat: {
+        ...targetRuntime.heartbeat,
+        status: "booting",
+        configuredBuilder: { state: "claimed", generation: 3 },
+        startedAt: now - 400,
+        version: tag,
+        lastHeartbeatAt: now,
+        mountedCustomers: [],
+        openclawProcess: { state: "held", migrationId: null },
+      },
+      vmImages: {
+        instanceId: "333",
+        observedAt: now,
+        containers: [
+          { name: "gateway", running: true, imageReference: `${manifest.repository}/octogee-gateway-builder:${tag}@${builderDigest}`, digests: [`${manifest.repository}/octogee-gateway-builder@${builderDigest}`] },
+          { name: "gateway-edge", running: true, imageReference: `${manifest.repository}/gateway-edge:${tag}@${edgeDigest}`, digests: [`${manifest.repository}/gateway-edge@${edgeDigest}`] },
+        ],
+      },
+      vmHome: {
+        durableRebuildCandidate: {
+          ...(targetRuntime.vmHome?.durableRebuildCandidate as Record<string, unknown>),
+          instanceId: "333",
+          home: { projectId: "test", zone: "us-central1-a", name: "target-home-333", id: "433",
+            source: "projects/test/zones/us-central1-a/disks/target-home-333", sizeGb: 20, diskType: "pd-balanced" },
+        },
+      },
+    });
+
+    const preview = await call("preview", { toGatewayId: targetId, sourceSha: manifest.sourceSha, manifestDigest: selection.manifestDigest }).expect(200);
+    expect(preview.body).toMatchObject({ status: "ready", fromGatewayId: from });
+    const confirmed = await call("confirm", {
+      toGatewayId: targetId, sourceSha: manifest.sourceSha, manifestDigest: selection.manifestDigest, previewId: preview.body.previewId,
+    }).expect(202);
+    expect(confirmed.body.operationId).toBe(preview.body.previewId);
+  });
+
+  it("still rejects owner-requested and environment rebuild admission when the activation lease is parked", async () => {
+    const { app, store, sourcePayloadHash } = fixture(evidence, false, false, true);
+    await store.users.records.setActivationLease(uid, {
+      leaseId: "one", generation: 1, status: "parked", targetGatewayId: from,
+    }, { leaseId: "one", generation: 1, status: ["active"] });
+    const scopedBody = {
+      sourceSha: manifest.sourceSha,
+      manifestDigest: selection.manifestDigest,
+      sourceGatewayId: from,
+      sourceAssignmentEpoch: 4,
+      sourcePayloadHash,
+    };
+
+    await request(app).post("/owner/prepare").set("x-test-operator", uid).send(scopedBody).expect(403);
+    await request(app).post(`/users/${uid}/durable-rebuild/environment`).send(scopedBody).expect(403);
+  });
 });
