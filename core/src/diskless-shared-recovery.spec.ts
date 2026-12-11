@@ -83,13 +83,27 @@ describe("atomic diskless Shared recovery", () => {
     const { deps, store } = await harness();
     const result = await commitDisklessSharedRecovery(deps, input);
     expect(result).toMatchObject({ targetEpoch: 5, restorePending: true, workspaceCommits: commits,
-      scheduler: { snapshot: { operationId: migrationId } } });
+      scheduler: { snapshot: { operationId: migrationId } }, schedulerMigrationId: `${migrationId}-declarations` });
     expect(await store.gateways.assignments.get(fromGatewayId, uid)).toBeNull();
     expect(await store.gateways.assignments.get(toGatewayId, uid)).toMatchObject({ epoch: 5, updatedByOperationId: operationId });
     expect(await store.gateways.roots.get(fromGatewayId)).toMatchObject({ desiredStatus: "paused" });
     expect(await readUserRestoreAuthoritySnapshot(deps, { uid, slug, gatewayId: toGatewayId })).toMatchObject({ migrationId, assignmentEpoch: 5 });
     expect(await store.users.scheduleTransfers.listUnrestored()).toEqual([]);
     await expect(commitDisklessSharedRecovery(deps, input)).resolves.toEqual(result);
+
+    const op = (await store.journal.operations.get(operationId))!;
+    expect(op.sourceRuntimeRecovery?.targetSchedulerMigrationId).toBe(`${migrationId}-declarations`);
+    await store.journal.operations.patch(operationId, { sourceRuntimeRecovery: { clear: true } });
+    await expect(commitDisklessSharedRecovery(deps, input)).resolves.toEqual(result);
+    expect((await store.journal.operations.get(operationId))?.sourceRuntimeRecovery?.targetSchedulerMigrationId).toBe(`${migrationId}-declarations`);
+
+    await store.journal.operations.patch(operationId, {
+      restoreAttempt: { ...op.restoreAttempt, phase: "acknowledged" },
+      sourceRuntimeRecovery: { clear: true },
+    });
+    const legacyAcknowledged = await commitDisklessSharedRecovery(deps, input);
+    expect(legacyAcknowledged).toMatchObject({ restorePending: false });
+    expect(legacyAcknowledged).not.toHaveProperty("schedulerMigrationId");
   });
 
   it.each(["original", "another-pod"])("journals only the excluded writer's confirmed config revision (%s)", async podUid => {

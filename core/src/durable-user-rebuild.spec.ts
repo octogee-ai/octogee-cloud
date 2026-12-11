@@ -493,6 +493,42 @@ describe("automatic Shared durable source checkpoint", () => {
     return { h, originalId, rollbackSteps };
   }
 
+  it("journals targetSchedulerMigrationId on reserve, upgrades pending legacy attempts, and keeps committed legacy attempts intact", async () => {
+    const h = await sharedCheckpoint();
+    await h.save();
+    await h.authorizeTarget();
+    await h.beginExclusion();
+    await h.confirmExclusion();
+
+    const first = await h.reserve();
+    expect(first).toMatchObject({ targetEpoch: sourceEpoch + 1, restorePending: true, schedulerMigrationId: "mig-op-1-declarations" });
+    const savedRecovery = (await h.store.journal.operations.get(operationId))!.sourceRuntimeRecovery!;
+    expect(savedRecovery.targetSchedulerMigrationId).toBe("mig-op-1-declarations");
+
+    const { targetSchedulerMigrationId: _legacyPending, ...legacyPendingRecovery } = savedRecovery;
+    await h.store.journal.operations.patch(operationId, { sourceRuntimeRecovery: legacyPendingRecovery });
+    await expect(h.reserve()).resolves.toMatchObject({ restorePending: true, schedulerMigrationId: "mig-op-1-declarations" });
+    expect((await h.store.journal.operations.get(operationId))?.sourceRuntimeRecovery?.targetSchedulerMigrationId).toBe("mig-op-1-declarations");
+
+    const currentOp = (await h.store.journal.operations.get(operationId))!;
+    await h.store.gateways.assignments.delete(fromGatewayId, uid);
+    await h.store.gateways.assignments.patch(toGatewayId, uid, { state: "serving" });
+    await h.store.users.records.setGatewayMirror(uid, { gatewayId: toGatewayId, gatewayAssignedAt: now + 2, gatewayProfile: "standard", controlUiEnabled: true });
+    await h.store.users.records.setFence(uid, "restoreFence", { clear: true });
+    await h.store.journal.operations.patch(operationId, {
+      cutoverCommittedAt: now + 2,
+      restoreAttempt: { ...currentOp.restoreAttempt, phase: "acknowledged", acknowledgedAt: now + 2 },
+    });
+    await expect(h.reserve()).resolves.toMatchObject({ restorePending: false, schedulerMigrationId: "mig-op-1-declarations" });
+
+    const committedRecovery = (await h.store.journal.operations.get(operationId))!.sourceRuntimeRecovery!;
+    const { targetSchedulerMigrationId: _legacyCommitted, ...legacyCommittedRecovery } = committedRecovery;
+    await h.store.journal.operations.patch(operationId, { sourceRuntimeRecovery: legacyCommittedRecovery });
+    const legacyCommitted = await h.reserve();
+    expect(legacyCommitted).toMatchObject({ restorePending: false });
+    expect(legacyCommitted).not.toHaveProperty("schedulerMigrationId");
+  });
+
   it.each([false, true])("creates a fresh attempt after full rollback with saved transfer %s", async saveSource => {
     const { h, originalId } = await compensatedSharedFixture(saveSource);
     const originalTransfer = await h.store.users.scheduleTransfers.get(uid, `mig-${originalId}`);
@@ -1215,6 +1251,7 @@ describe("parked automatic Shared rebuild retarget", () => {
     expect(op.schedulerHandoff).toBeUndefined();
     expect(op.waitingOn).toBeUndefined();
     expect(op.sourceRuntimeRecovery?.targetPreflight).toBeUndefined();
+    expect(op.sourceRuntimeRecovery?.targetSchedulerMigrationId).toBeUndefined();
     expect(op.sourceRuntimeRecovery?.sharedSourceExclusionConfirmed).toEqual(h.exclusion);
     expect(isRetargetedSharedRebuildAfterExclusion(op)).toBe(true);
     expect(await h.store.gateways.assignments.get(oldTargetGw, uid)).toBeNull();
@@ -1239,7 +1276,7 @@ describe("parked automatic Shared rebuild retarget", () => {
     await recordAutomaticSharedPreflight(h.store, { operationId: retargetOpId, claimStartedAt: nextClaim },
       { configRevision, skippedSettings: [] }, nextClaim);
     const reserved = await reserveAutomaticSharedRebuild(h.store, { operationId: retargetOpId, claimStartedAt: nextClaim }, h.exclusion, nextClaim);
-    expect(reserved).toMatchObject({ targetEpoch: sourceEpoch + 1, restorePending: true });
+    expect(reserved).toMatchObject({ targetEpoch: sourceEpoch + 1, restorePending: true, schedulerMigrationId: `mig-${retargetOpId}-declarations` });
     expect(await h.store.gateways.assignments.get(newTargetGw, uid)).toMatchObject({ state: "migrating", epoch: sourceEpoch + 1 });
   });
 

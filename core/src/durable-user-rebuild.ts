@@ -623,7 +623,7 @@ function withTargetRebuildScheduler(op: Stored<OperationRecord>) {
 }
 
 async function resumeTargetRebuildScheduler(
-  tx: PlatformStateTransaction, op: Stored<OperationRecord>, claim: { status: readonly ["running"]; startedAt: number },
+  tx: PlatformStateTransaction, op: Stored<OperationRecord>, claim: { revision?: Stored<OperationRecord>["revision"]; status: readonly ["running"]; startedAt: number },
   restore: DurableRebuildRestore, sourceRuntimeRecovery: ReturnType<typeof withTargetRebuildScheduler>,
 ): Promise<DurableRebuildRestore> {
   if (op.sourceRuntimeRecovery?.targetSchedulerMigrationId === undefined) {
@@ -869,10 +869,13 @@ export async function reserveAutomaticSharedRebuild(
       committed ? source === null : sourceIsQuiescing].every(Boolean)) {
       throw new Error("automatic Shared rebuild destination reservation changed");
     }
+    const sourceRuntimeRecovery = withTargetRebuildScheduler(op);
+    const schedulerMigrationId = sourceRuntimeRecovery.targetSchedulerMigrationId;
+    const claimGuard = { revision: op.revision, status: ["running"] as const, startedAt: claimStartedAt };
     if (intent) {
       if (!committed) await assertAutomaticSharedDispatchSourceFences(tx, user, op.id);
       assertExistingAutomaticSharedDispatch(scope, { target, intent, user, committed, exclusion });
-      return { ...restore, restorePending: !committed };
+      return resumeTargetRebuildScheduler(tx, op, claimGuard, { ...restore, restorePending: !committed }, sourceRuntimeRecovery);
     }
     const excluded = saved?.sharedSourceExclusionConfirmed;
     const [roster, assignments] = await Promise.all([
@@ -897,9 +900,9 @@ export async function reserveAutomaticSharedRebuild(
     await tx.users.records.setFence(uid, "restoreFence", dispatch, "absent");
     await tx.journal.operations.patch(operationId, {
       restoreAttempt: dispatch, schedulerHandoff: { uid, slug, migrationId, fromGatewayId, toGatewayId, stageAfterCutover: true },
-      lastProgressAt: now,
-    }, { revision: op.revision, status: ["running"], startedAt: claimStartedAt });
-    return { ...restore, restorePending: true };
+      sourceRuntimeRecovery, lastProgressAt: now,
+    }, claimGuard);
+    return { ...restore, restorePending: true, schedulerMigrationId };
   });
 }
 
@@ -2351,7 +2354,7 @@ export async function retargetParkedSharedRebuild(
       "Shared rebuild uncommitted fresh runtime stores must be cleaned up before retargeting",
     );
   }
-  const { targetPreflight: _clearedPreflight, ...nextRecovery } = saved;
+  const { targetPreflight: _clearedPreflight, targetSchedulerMigrationId: _clearedScheduler, ...nextRecovery } = saved;
   const nextInput = {
     ...op.input,
     toGatewayId,

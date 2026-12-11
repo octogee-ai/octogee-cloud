@@ -87,3 +87,27 @@ it("refuses raw Native jobs and excludes held source rows from the stage", () =>
   });
   expect(held.retained).toEqual([expect.objectContaining({ sourceJobId: "different-user" })]);
 });
+
+it("merges matching native jobs and disabled declarations with both scratch sets when allowNativeJobs is true", () => {
+  const canonical = ownerAutomationDefinition({ ...owner, agentId, coachChannelId, ownerMattermostUserId: "mm-alice" },
+    { key: "briefing", name: "Briefing", prompt: "Summarize my calendar", schedule: { expr: "0 9 * * *", tz: "UTC" } });
+  const native = job("shared-service", { name: "Native job" });
+  const managed = job("hobby-edge", canonical);
+  const manual = job("different-user", { name: "Manual job" });
+  const recovery = plan([native, managed, manual]);
+  const staged = stageDisklessScheduleRecovery(recovery, "child", { allowNativeJobs: true });
+  expect(staged).toEqual({
+    version: 1,
+    operationId: "child",
+    agentIds: [agentId],
+    jobs: [
+      native,
+      { ...canonical, id: "hobby-edge", agentId, enabled: false, state: {}, createdAtMs: 0, updatedAtMs: 0 },
+    ],
+    scratch: [
+      { jobId: "shared-service", content: "scratch for shared-service", revision: 1, updatedAtMs: 42, sourceSha256: null },
+      { jobId: "hobby-edge", content: "scratch for hobby-edge", revision: 1, updatedAtMs: 42, sourceSha256: null },
+    ],
+  });
+  expect(recovery.declarations[0].job.enabled).toBe(true);
+});
