@@ -8,7 +8,6 @@ const LINUX_HOST_SPECS = [
 ];
 
 const PRODUCT_CHECKOUT_SPECS = [
-  "__tests__/directory-dependency-contract.spec.ts",
   "__tests__/image-fingerprint-reuse.spec.ts",
   "__tests__/mattermost-capability-artifact.spec.ts",
   "__tests__/platform-boundary.spec.ts",
