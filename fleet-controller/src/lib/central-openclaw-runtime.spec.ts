@@ -59,12 +59,16 @@ async function oversizedExpandedLayer(byteCount: number) {
 async function registryFixture(options?: {
   changed?: Entry[]; environment?: string[]; tamper?: boolean; ancestorMode?: number;
   fixtureId?: string; platformIndex?: boolean; declaredTargetLayerSize?: number;
+  distinctBaseLayers?: boolean;
   targetSuffix?: { diffId: string; gzip: Buffer };
 }) {
-  const base = await layer([{ path: plugin, contents: "bundled plugin" }]);
+  const sharedBase = await layer([{ path: plugin, contents: "bundled plugin" }]);
   const fetchable = new Map<string, Buffer>();
   const references: string[] = [];
   for (const side of ["source", "target"] as const) {
+    const base = options?.distinctBaseLayers && side === "target"
+      ? await layer([{ path: plugin, contents: "different base layer" }])
+      : sharedBase;
     const suffix = side === "target" && options?.targetSuffix
       ? options.targetSuffix
       : await layer([
@@ -129,10 +133,18 @@ describe("CENTRAL OpenClaw runtime comparison", () => {
     { path: "usr/local/lib/node_modules/openclaw/.wh..wh..opq" },
     { path: "usr/local/lib", type: "symlink" as const, linkname: "/mutable" },
     { path: plugin, type: "link" as const, linkname: "/mutable/mattermost" },
-  ])("rejects unsupported runtime overlay %j before it can prove compatibility", async entry => {
+  ])("classifies unsupported runtime overlay %j as budget-exceeded so compatibility cannot be proven", async entry => {
     const { compare, log, references } = await registryFixture({ changed: [entry] });
-    expect(await compare(...references)).toBe("unknown");
+    expect(await compare(...references)).toBe("budget-exceeded");
     expect(log).toHaveBeenCalledOnce();
+  });
+
+  it("classifies image pairs with no shared layer prefix as budget-exceeded and caches the result", async () => {
+    const { compare, log, request, references } = await registryFixture({ distinctBaseLayers: true });
+    expect(await compare(...references)).toBe("budget-exceeded");
+    expect(await compare(...references)).toBe("budget-exceeded");
+    expect(request).toHaveBeenCalledTimes(4);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("lack a shared layer prefix"));
   });
 
   it("does not accept a changed traversal policy on a protected ancestor directory", async () => {
@@ -223,18 +235,18 @@ describe("CENTRAL OpenClaw runtime comparison", () => {
     expect(log).toHaveBeenCalledWith(expect.stringContaining("exceeds the compressed descriptor size"));
   });
 
-  it("rejects runtime search path changes and registry content mismatches", async () => {
+  it("classifies runtime search path changes as different and keeps registry content mismatches unknown", async () => {
     const env = await registryFixture({ environment: ["NODE_PATH=/mutable/node_modules"] });
-    expect(await env.compare(...env.references)).toBe("unknown");
+    expect(await env.compare(...env.references)).toBe("different");
     expect(env.request).toHaveBeenCalledTimes(4);
     const corrupted = await registryFixture({ tamper: true });
     expect(await corrupted.compare(...corrupted.references)).toBe("unknown");
     expect(corrupted.log).toHaveBeenCalledOnce();
   });
 
-  it("requires an observed platform manifest and does not guess at an OCI index platform", async () => {
+  it("requires an observed platform manifest and classifies an OCI index as budget-exceeded", async () => {
     const { compare, log, references } = await registryFixture({ platformIndex: true });
-    expect(await compare(...references)).toBe("unknown");
+    expect(await compare(...references)).toBe("budget-exceeded");
     expect(log).toHaveBeenCalledWith(expect.stringContaining("observed platform image manifest"));
   });
 

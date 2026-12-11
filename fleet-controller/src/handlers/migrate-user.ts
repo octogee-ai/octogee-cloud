@@ -2231,7 +2231,8 @@ async function compareSharedPlacementBuilds(
   const comparison = await compareVerifiedOpenClawBuilds(source, target, deps.compareInstalledOpenClaw);
   if (comparison !== "budget-exceeded") return comparison;
   if (targets.fromGatewayClass !== "shared" || targets.toGatewayClass !== "shared" || !source || !target) return "unknown";
-  return await deps.comparePairedSharedRuntime?.({ fromGatewayId: targets.fromGatewayId, toGatewayId: targets.toGatewayId, source, target }) ?? "unknown";
+  const paired = await deps.comparePairedSharedRuntime?.({ fromGatewayId: targets.fromGatewayId, toGatewayId: targets.toGatewayId, source, target });
+  return paired === "same" || paired === "unavailable" ? paired : "budget-exceeded";
 }
 
 async function confirmMeasuredOpenClawPair(
@@ -2289,19 +2290,6 @@ async function assertPreparationOpenClawBuild(deps: MigrateUserDeps, op: Operati
   await assertLiveHandoffOpenClawBuild(deps, targets, op.schedulerHandoff === undefined ? "wait" : "refuse");
 }
 
-function requiresAutomaticSharedRebuild(
-  relation: Awaited<ReturnType<typeof compareSharedPlacementBuilds>>,
-  deps: MigrateUserDeps,
-  sourceBuild: VerifiedOpenClawBuild,
-  targetBuild: VerifiedOpenClawBuild,
-): boolean {
-  if (relation === "different") return true;
-  return relation === "unknown" &&
-    Boolean(deps.compareInstalledOpenClaw) &&
-    sourceBuild.imageDigest !== targetBuild.imageDigest &&
-    [sourceBuild, targetBuild].every(build => /^[a-f0-9]{40}$/.test(build.openclawSourceSha) && Boolean(build.observedImageReference));
-}
-
 async function selectAutomaticSharedRebuild(deps: MigrateUserDeps, operation: Operation, targets: MigrationTargets,
 ): Promise<AutomaticSharedSelection | null> {
   if (targets.toRelease === null || ![
@@ -2321,7 +2309,7 @@ async function selectAutomaticSharedRebuild(deps: MigrateUserDeps, operation: Op
   }
   const relation = await compareSharedPlacementBuilds(deps, targets, sourceBuild, targetBuild);
   if (relation === "same") return null;
-  if (!requiresAutomaticSharedRebuild(relation, deps, sourceBuild, targetBuild)) {
+  if (relation !== "different" && relation !== "budget-exceeded") {
     throw new GatewayCompatibilityPendingError("gateway compatibility pending: status 503: Shared runtime comparison is unavailable");
   }
   const [sourceAgain, targetAgain] = await readPair();

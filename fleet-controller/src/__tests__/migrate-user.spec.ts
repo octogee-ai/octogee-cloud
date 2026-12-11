@@ -5157,10 +5157,10 @@ describe("live handoff runtime identity", () => {
     expect(h.deps.commitCutover).not.toHaveBeenCalled();
   });
 
-  it("keeps transient registry unavailability pending without taking custody or triggering durable rebuild", async () => {
+  it.each(["unavailable", "unknown"] as const)("keeps automatic Shared placement pending on comparator %s without taking custody or triggering durable rebuild", async comparison => {
     const h = mkDeps({ sourceGatewayId: "shared-blue" });
     const automaticSharedRebuild = vi.fn(async () => ({ success: true, steps: [] }));
-    h.deps.compareInstalledOpenClaw = vi.fn(async () => "unavailable" as const);
+    h.deps.compareInstalledOpenClaw = vi.fn(async () => comparison);
     vi.mocked(h.deps.resolveSourcePlacement).mockResolvedValue({ release: 1, epoch: 4, assignmentMode: "assigned", gatewayClass: "shared" });
     vi.mocked(h.deps.resolveTargetPlacement).mockResolvedValue({ ok: true, release: 2, gatewayClass: "shared" });
     vi.mocked(h.deps.readOpenClawBuild).mockImplementation(async (id, release) => {
@@ -5211,7 +5211,7 @@ describe("live handoff runtime identity", () => {
   it.each([
     { label: "budget-exceeded without paired comparator", comparison: "budget-exceeded" as const, paired: undefined },
     { label: "budget-exceeded with unapproved paired comparator", comparison: "budget-exceeded" as const, paired: "unknown" as const },
-    { label: "deterministic unknown from registry comparison", comparison: "unknown" as const, paired: undefined },
+    { label: "different installed runtime or launch identity", comparison: "different" as const, paired: undefined },
   ])("routes automatic Shared placement to durable rebuild on $label", async scenario => {
     const h = mkDeps({ sourceGatewayId: "shared-blue" });
     const automaticSharedRebuild = vi.fn(async () => ({ success: true, rolledBack: false, steps: [] }));
@@ -5294,7 +5294,7 @@ describe("live handoff runtime identity", () => {
     expect(h.client.quiesce).not.toHaveBeenCalled();
   });
 
-  it.each(["budget-exceeded", "unknown"] as const)("strictly refuses manual live handoff when installed runtime comparison returns %s", async comparison => {
+  it.each(["budget-exceeded", "different", "unknown"] as const)("strictly refuses manual live handoff when installed runtime comparison returns %s", async comparison => {
     const h = mkDeps({ sourceGatewayId: "shared-blue" });
     h.deps.compareInstalledOpenClaw = vi.fn(async () => comparison);
     h.deps.readSharedOpenClawLaunch = vi.fn(async () => "equal-launch");
