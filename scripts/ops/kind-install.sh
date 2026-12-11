@@ -97,9 +97,21 @@ ensure_registry() {
 
 ensure_cluster() {
   if ! grep -qx "$NAME" <<< "$1"; then
+    local pull_config=""
+    if [[ "$2" == true ]]; then
+      # One disposable node serves every workload. Bound simultaneous
+      # downloads so the large images don't block every smaller pod.
+      pull_config='kubeadmConfigPatches:
+  - |-
+    apiVersion: kubelet.config.k8s.io/v1beta1
+    kind: KubeletConfiguration
+    serializeImagePulls: false
+    maxParallelImagePulls: 3'
+    fi
     kind create cluster --name "$NAME" --kubeconfig "$KUBECONFIG_FILE" --config - <<EOF
 kind: Cluster
 apiVersion: kind.x-k8s.io/v1alpha4
+$pull_config
 nodes:
   - role: control-plane
     labels:
@@ -449,12 +461,16 @@ gitea_bootstrap() {
 }
 
 restart_platform() {
+  local broker=false
   k rollout restart deployment/provisioning-service deployment/glm-controller deployment/octogee-api deployment/gateway-router >/dev/null
+  if k get deployment llm-broker >/dev/null 2>&1; then
+    k rollout restart deployment/llm-broker >/dev/null
+    broker=true
+  fi
   k rollout status deployment/provisioning-service --timeout=10m
   k rollout status deployment/glm-controller --timeout=10m
   k rollout status deployment/octogee-api --timeout=10m
-  if k get deployment llm-broker >/dev/null 2>&1; then
-    k rollout restart deployment/llm-broker >/dev/null
+  if $broker; then
     k rollout status deployment/llm-broker --timeout=5m
   fi
 }
@@ -502,7 +518,7 @@ up() {
     copy_pid=$!
     trap 'wait || true' EXIT
   fi
-  ensure_cluster "$clusters"
+  ensure_cluster "$clusters" "$fresh"
   if ($PULL || $BUILD) && $ISOLATED_SKIPPED; then
     printf 'Skipping octogee-gateway-builder: the isolated gateway image is published only for linux/amd64, so isolated gateways will not run on this %s host\n' "$PLATFORM"
   fi

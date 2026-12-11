@@ -168,7 +168,11 @@ export async function waitForWorkspaceIdentities(deps, gatewayId, bootBeforePark
         if (readFailuresInARow < MARKER_READ_FAILURE_LIMIT) return false;
         throw new Error(`${gatewayId}'s gateway container is running, but its identity markers could not be read ${readFailuresInARow} times in a row`);
       }
-    }, { timeoutMs: BOOT_TIMEOUT_MS, intervalMs: 10_000, label: `${gatewayId} to mark its workspace identities ready for this boot` }, deps.clock);
+    }, {
+      // Keep the three-read tolerance for transient kubectl exec failures.
+      timeoutMs: BOOT_TIMEOUT_MS, initialIntervalMs: 10_000, intervalMs: 10_000,
+      label: `${gatewayId} to mark its workspace identities ready for this boot`,
+    }, deps.clock);
   } catch (error) {
     const notes = [
       error.message,

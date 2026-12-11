@@ -42,7 +42,7 @@ esac`;
 const KIND = `case "$1 $2" in
   "get clusters") printf '%s\\n' "\${CLUSTERS:-}" ;;
   "get nodes") echo octogee-control-plane ;;
-  "create cluster") cat >/dev/null ;;
+  "create cluster") cat > "$HOME/cluster.yaml" ;;
 esac`;
 
 const SSH_KEYGEN = `while [ $# -gt 0 ]; do [ "$1" = -f ] && file="$2"; shift; done
@@ -106,6 +106,7 @@ describe("kind-install.sh", () => {
     const result = run(["up", "--pull", `--sha=${PUBLISHED}`]);
     expect(result.stderr).not.toContain("kind-install:");
     expect(result.status).toBe(0);
+    expect(parse(readFileSync(join(host.home, "cluster.yaml"), "utf8"))).not.toHaveProperty("kubeadmConfigPatches");
     expect(inspected()).toEqual(AMD64_IMAGES.map(name => `docker KUBECONFIG=unset buildx imagetools inspect ${REGISTRY}/${name}:${PUBLISHED} --raw`));
     expect(copies().sort()).toEqual(AMD64_IMAGES.map(name =>
       `docker KUBECONFIG=unset buildx imagetools create --prefer-index=false --tag=localhost:5001/octogee/${name}:bbbbbbb ${REGISTRY}/${name}@${AMD64}`).sort());
@@ -153,7 +154,15 @@ describe("kind-install.sh", () => {
     ${KUBECTL}`);
     const result = smoke("upgrade");
     expect(result.status, result.stderr).toBe(0);
+    const config = parse(readFileSync(join(host.home, "cluster.yaml"), "utf8"));
+    expect(parse(config.kubeadmConfigPatches[0])).toMatchObject({
+      kind: "KubeletConfiguration", serializeImagePulls: false, maxParallelImagePulls: 3,
+    });
     const calls = host.calls();
+    const broker = calls.findIndex(call => call.endsWith("rollout restart deployment/llm-broker"));
+    expect(broker).toBeGreaterThan(-1);
+    expect(broker).toBeLessThan(calls.findIndex(call => call.includes("rollout status deployment/provisioning-service")));
+    expect(calls.some(call => call.includes("rollout status deployment/llm-broker"))).toBe(true);
     expect(calls.findIndex(call => call.startsWith("helm "))).toBeGreaterThan(calls.findLastIndex(call => call.includes("imagetools create")));
     const pulls = () => host.calls().filter(call => call.startsWith("docker ") && call.includes(" crictl pull "));
     expect(pulls()).toEqual([

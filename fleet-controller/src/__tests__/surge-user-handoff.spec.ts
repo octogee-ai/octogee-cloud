@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { MigrationDrainPendingError } from "@octogee/core/fleet-migration-client";
+import { GATEWAY_RECHECK_MS, startReconcileLoop, type ReconcileTickRequests } from "../background/reconciler.js";
 import { createDocumentFixtureStore } from "@octogee/core-testing/journal-store";
 import { readSurgeAssignments } from "../surge-orphan-assignment.js";
 import { reconcileSurgeUserHandoff, assertSurgeAssignmentCoverage,
@@ -258,6 +259,37 @@ describe("surge user handoff", () => {
     })).resolves.toEqual({ ready: false });
 
     expect(h.events).toEqual(["release:target-uid"]);
+  });
+
+  it("resumes a parked Builder without another informer event when health arrives after the first pass", async () => {
+    vi.useFakeTimers();
+    const input = { gatewayId: "default", desiredImageTag: "new-sha", requiresUserMigration: false, isolatedGateway: true, resumingIsolatedPod: true };
+    const pods: SurgePod[] = [];
+    const unreachableUids = [targetPod.uid];
+    const h = harness({ pods, unreachableUids, assignments: [assignment("u1", "alice")],
+      bootingUids: [targetPod.uid], prelaunchByUid: { [targetPod.uid]: "held" } });
+    const tickRequests: ReconcileTickRequests = {};
+    const reconcile = async () => { await reconcileSurgeUserHandoff(h.deps, input); };
+    const reconcileAll = vi.fn(async () => {});
+    const stop = startReconcileLoop({
+      tickRequests, informer: { subscribe: () => () => {} }, retryMs: 1_000, log: vi.fn(),
+      safetyRefreshMs: 600_000, reconcileAll, reconcileGateways: reconcile,
+    });
+    try {
+      h.deps.recheckGatewayLater = tickRequests.recheck!;
+      await reconcile();
+      pods.push(targetPod);
+      await vi.advanceTimersByTimeAsync(GATEWAY_RECHECK_MS + 1_000);
+      expect(h.deps.readPodHealth).toHaveBeenCalledOnce();
+      expect(h.events).toEqual([]);
+      unreachableUids.length = 0;
+      await vi.advanceTimersByTimeAsync(2 * (GATEWAY_RECHECK_MS + 1_000));
+      expect(h.events).toEqual(["hold-target:target-uid:alice", "release:target-uid"]);
+      expect(reconcileAll).not.toHaveBeenCalled();
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
   });
 
   it("keeps a sourceless user held if another physical pod appears before release", async () => {

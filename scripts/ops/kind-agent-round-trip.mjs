@@ -100,13 +100,18 @@ export function timedLog(prefix, clock, write = console.log) {
   };
 }
 
-export async function waitFor(check, { timeoutMs, intervalMs, label }, clock) {
+export async function waitFor(check, { timeoutMs, intervalMs, label, initialIntervalMs = 1_000 }, clock) {
   const deadline = clock.now() + timeoutMs;
+  // Sample short transitions promptly, then return to the normal cadence
+  // during long boots and migrations.
+  let delay = Math.min(initialIntervalMs, intervalMs);
   for (;;) {
     const result = await check();
     if (result) return result;
-    if (clock.now() >= deadline) throw new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for ${label}`);
-    await clock.sleep(intervalMs);
+    const remaining = deadline - clock.now();
+    if (remaining <= 0) throw new Error(`Timed out after ${Math.round(timeoutMs / 1000)}s waiting for ${label}`);
+    await clock.sleep(Math.min(delay, remaining));
+    delay = Math.min(delay + 1_000, intervalMs);
   }
 }
 

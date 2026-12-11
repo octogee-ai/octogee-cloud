@@ -627,9 +627,17 @@ A third job, the upgrade smoke, crosses two builds on one cluster:
 The two jobs that run Builders skip disk cleanup when the runner has at least
 64 GiB free. On a fresh smoke cluster, the installer copies the pinned images
 to the local registry while kind, PostgreSQL and SeaweedFS start. Both must
-succeed before Helm runs. The node also pulls the gateway digests during
+succeed before Helm runs. On these fresh runners kubelet pulls up to three
+images concurrently. The node also pulls the gateway digests during
 platform startup. Kubelet can retry a failed prefetch. The candidate roll
 uses the regular installer path on the seeded cluster.
+
+When a parked Builder resumes, the controller schedules a gateway recheck
+after five seconds. It keeps checking while the assigned pod has no health
+report, even if the fleet watch stays quiet. The controller still verifies
+the pod and serving assignment before releasing OpenClaw. The smoke requires
+a new boot marker and a matching identity marker. Its timing line measures
+the whole wait after the container starts, including any time spent held.
 
 Each job covers a different transition. Shared verifies a clean install and
 owner billing. Isolated verifies project access, gateway billing, archive,

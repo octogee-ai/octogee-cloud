@@ -319,6 +319,29 @@ describe("gateway convergence surge wiring", () => {
     });
   });
 
+  it("requests resume retries only for a provisioning same-release Builder pod", async () => {
+    const builder: DurableGateway = {
+      ...gateway(), gatewayClass: "isolated", profile: "isolated", imageProfile: "isolated", liveRelease: 2,
+      ownerUid: "uid-walter", builderSlug: "walter",
+      allocation: { kind: "disposable-builder", schemaVersion: 1, leaseId: "lease-walter", generation: 1, claimedByUid: "uid-walter" },
+    };
+    const image = { imageRepository: userRepository, imageTag: artifact.imageTag };
+    const check = async (computer: "cluster" | "gce-vm", lifecycle: "provisioning" | "serving") => {
+      const reconcileSurgeHandoff = vi.fn(async () => ({ ready: false }));
+      await refineGatewayConvergenceAction({
+        passDeps: passDeps(reconcileSurgeHandoff, builder), gateway: builder,
+        artifact: { ...artifact, profileImages: { builder: image } },
+        runtime: { ...runtime(artifact.imageTag), runtime: computer, lifecycle },
+        helmObserved: { ...image, replicas: 1 }, action: { kind: "steady" },
+      });
+      expect(reconcileSurgeHandoff).toHaveBeenCalledOnce();
+      return reconcileSurgeHandoff.mock.calls[0];
+    };
+    expect(await check("cluster", "provisioning")).toMatchObject([{ resumingIsolatedPod: true, requiresUserMigration: false }]);
+    expect(await check("cluster", "serving")).not.toMatchObject([{ resumingIsolatedPod: true }]);
+    expect(await check("gce-vm", "provisioning")).not.toMatchObject([{ resumingIsolatedPod: true }]);
+  });
+
   it("marks an empty held disposable isolated live from its boot heartbeat", async () => {
     const builderImageTag = `def5678-oc2026.7.1@sha256:${"b".repeat(64)}`;
     const isolatedGateway = {

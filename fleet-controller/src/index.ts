@@ -989,6 +989,7 @@ interface GatewayConvergencePassDeps {
     desiredImageTag: string;
     requiresUserMigration: boolean;
     isolatedGateway: boolean;
+    resumingIsolatedPod?: boolean;
     ownerlessOperatorPrewarm: boolean;
     recoverSharedPodAfter?: number;
   }) => Promise<SurgeUserHandoffResult>;
@@ -1044,6 +1045,12 @@ function reportsDesiredBuildOrVerifiedInitialPrelaunch(input: {
   );
 }
 
+function isResumingIsolatedPod(gateway: DurableGateway, runtime?: ConvergingGatewayRuntime): boolean {
+  return isIsolatedGateway(gateway) && gateway.desiredStatus === "running" &&
+    gateway.liveRelease === gateway.desiredRelease && runtime?.runtime === "cluster" &&
+    runtime.lifecycle === "provisioning";
+}
+
 function reconcileGatewaySurgeHandoff(input: {
   passDeps: Pick<GatewayConvergencePassDeps, "reconcileSurgeHandoff" | "requiresInitialGatewayRelease">;
   gateway: DurableGateway;
@@ -1077,6 +1084,7 @@ function reconcileGatewaySurgeHandoff(input: {
     desiredImageTag: input.readyImageTag,
     requiresUserMigration: !input.prelaunchRefresh && requiresSurgeUserMigration(gateway),
     isolatedGateway: isIsolatedGateway(gateway) || (gateway.gatewayClass === "isolated" && input.hobbyCheckpoint?.slotId === gateway.gatewayId),
+    ...(isResumingIsolatedPod(gateway, input.runtime) ? { resumingIsolatedPod: true } : {}),
     ...(input.hobbyCheckpoint?.mode === "cold" ? { desiredCheckpointRelease: gateway.desiredRelease } : {}),
     ownerlessOperatorPrewarm: false,
     ...(recoverSharedPodAfter === undefined ? {} : { recoverSharedPodAfter }),
@@ -1675,6 +1683,13 @@ async function upsertGateway(
     ...(runtimeKind === "gce-vm" && replicas === 0 ? { deferVmPause: true } : {}),
     ...runtimeUserIdentity(gateway),
   });
+  if (isolatedPod) recheckAfterScaleUp(gateway, runtime, replicas);
+}
+
+function recheckAfterScaleUp(gateway: DurableGateway, runtime: ConvergingGatewayRuntime | undefined, replicas: number): void {
+  if (isIsolatedGateway(gateway) && replicas === 1 && runtime?.helm.replicas === 0) {
+    requestGatewayRecheck(gateway.gatewayId);
+  }
 }
 
 function runtimeUserIdentity(gateway: DurableGateway): { builderIdentity?: RuntimeUserIdentity } {
